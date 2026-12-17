@@ -8,9 +8,7 @@
 //! - [cert_builder_finish] seals the complete body with `compute_stream_fuse_cert_digest`.
 
 import hash.digest.{Digest, digest_zero};
-
 import verify.stream_fuse_check_codec.{compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest};
-
 import verify.stream_fuse_check_types.{StreamFuseCert, StreamFuseStep, StreamFuseStepKind};
 
 /// Incrementally builds a cryptographically chained `StreamFuseCert` (`StreamFuseCertBuilder`).

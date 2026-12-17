@@ -6,7 +6,6 @@
 //! $lo \le f(x) \le hi$ holds over the real numbers in $O(1)$ per point.
 
 import verify.fptaylor.format.{rat_div_or_zero, rat_inv_pow2, rat_pow2};
-
 import verify.fptaylor.interval_base.{
   RatInterval,
   rat_iv_add,
@@ -15,11 +14,8 @@ import verify.fptaylor.interval_base.{
   round_down_if_wide,
   round_up_if_wide,
 };
-
 import verify.fptaylor.model.{DomainViolErr, FpTaylorError};
-
 import num.rat.{Rat, rat_abs, rat_add, rat_is_negative, rat_is_positive, rat_mul, rat_one, rat_sub, rat_zero};
-
 import verify.codec_int.{
   int_abs,
   int_bit_len,

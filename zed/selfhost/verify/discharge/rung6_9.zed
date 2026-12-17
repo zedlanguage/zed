@@ -7,27 +7,16 @@
 //! non-negative values.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{sym_id};
-
 import verify.discharge.eval.{eval_implication};
-
 import verify.discharge.expr_mat.{advance_odometer, materialize_finite_domain};
-
 import verify.discharge.expr_ops.{ValEnv, int_to_dec_str, val_env_new, val_env_set};
-
 import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, combine_premises_goal};
-
 import verify.discharge.lattice.{BoundedGrade, CheckedExhaustiveGrade, ObligatedGrade};
-
 import verify.discharge.rung7_sampling.{sample_case};
-
 import verify.discharge.rung7_shrink.{shrink_assignment};
-
 import verify.discharge.rung8_err.{proof_error_display};
-
 import verify.discharge.types.{
   CounterexampleWitness,
   DischargeConfig,
@@ -35,22 +24,16 @@ import verify.discharge.types.{
   OptLawContext,
   SymValBinding,
 };
-
 import verify.discharge.types_ops.{
   binder_domain_contains_parametric,
   binder_domain_finite_cardinality,
   binder_domain_is_empty,
   binder_domain_is_unbounded,
 };
-
 import verify.grade.{Grade};
-
 import verify.proof_kernel.check.{proof_kernel_verify};
-
 import verify.proof_kernel.context.{law_context_new, theorem_digest, theorem_grade};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
-
 import verify.proof_kernel.term.{ProofTerm};
 
 /// Result of [run_rung8] (`Result<(Grade, Digest), String>`).

@@ -10,11 +10,8 @@
 //! - Phase 2 reconstructs the final cons list right-to-left from `frames` atop `final_base`.
 
 import opt.rec_fuse.analyze_core.{TrmcStageCand};
-
 import opt.rec_fuse.analyze_helpers.{topo_nodes};
-
 import opt.rec_fuse.zir_ops.{rf_edge_fact, rf_empty_region, rf_node_inputs, rf_node_outputs};
-
 import opt.rec_fuse_builder.{
   OptCloneScratch,
   OptEmitter,
@@ -26,21 +23,13 @@ import opt.rec_fuse_builder.{
   opt_emitter_map_val,
   opt_emitter_set_region_results,
 };
-
 import opt.rec_fuse_lower.{clone_node_opt};
-
 import opt.rec_fuse_lower_trmc_phase2.{emit_opt_trmc_phase2};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Builds initial carried inputs and facts for the Phase-1 TRMC `Theta` (`build_opt_trmc_header`).

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-syntax/src/ast/remap.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Single key or value binder inside a calculus-register `as` pattern.

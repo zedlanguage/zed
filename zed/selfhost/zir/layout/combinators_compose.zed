@@ -9,9 +9,7 @@
 //! `zir.layout.combinators`.
 
 import zir.layout.core.{ZirLayout, zir_layout_is_affine};
-
 import zir.layout.cosize.{compute_cosize_from_leaves};
-
 import zir.layout.dim.{
   LayoutDim,
   layout_dim_as_static,
@@ -22,15 +20,10 @@ import zir.layout.dim.{
   layout_dim_show,
   layout_dim_zero,
 };
-
 import zir.layout.dim_arith.{layout_dim_div_exact, layout_dim_dominates, layout_dim_mul};
-
 import zir.layout.error.{LayoutError};
-
 import zir.layout.eval.{FlatLeaf, flatten_leaves, zir_layout_total_size};
-
 import zir.layout.mode.{LayoutMode, OptSymId, layout_mode_leaf};
-
 import zir.layout.witness.{validate_layout_structure, verify_leaves_injective};
 
 /// Sentinel [FlatLeaf] for total array defaults.

@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/patch_eval.rs
 
 import zir.patch.{PatchEditSpec, PatchPlan, SplicePlan};
-
 import zir.patch_eval.ordered.{ordered_divergent_keys, ordered_map_entries};
-
 import zir.patch_eval.fn_overlay.{
   EvalFnOverrideEntry,
   EvalFunctionOverlay,
@@ -18,9 +16,7 @@ import zir.patch_eval.fn_overlay.{
   eval_fn_overlay_eq,
   eval_fn_override_insert,
 };
-
 import zir.patch_eval.seq.{eval_seq_patch_raw, eval_seq_splice_raw, next_key_group};
-
 import zir.patch_eval.val.{
   EvalMapEntry,
   EvalSeqEntry,
@@ -34,11 +30,8 @@ import zir.patch_eval.val.{
   fold_eval_edits_slice,
   patch_eval_val_eq,
 };
-
 import zir.patch_validate.{validate_patch_plan, validate_splice_plan};
-
 import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
-
 import zir.arr.{opt_int_or};
 
 /// Base function table carrier for `PatchEvalInput::#functionOverride`.

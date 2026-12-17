@@ -8,23 +8,14 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_clone.rs.
 
 import zir.ad_jvp.shared.{jvp_math_catalog_lookup_func, scalar_carrier_of};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.ad_vjp.lift_outer_scan.{direct_child_regions};
-
 import zir.ad_vjp.maps.{IntIntMap, iimap_contains, iimap_new, iimap_set, iimap_sorted_keys};
-
 import zir.ad_vjp.types.{ImpureNodeErr, NonScalarGradErr, VjpCheckRes, VjpConfig};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{OptInt};
-
 import intern.interner.{sym_id};
 
 /// Sentinel [Region] for unreachable out-of-bounds fallbacks.

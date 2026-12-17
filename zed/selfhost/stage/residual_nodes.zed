@@ -4,35 +4,20 @@
 //! Mirrors: crates/zed-stage/src/residual_nodes.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_load_param, builder_emit_prim};
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
-
 import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, ParBoolOp, PrimOp};
-
 import stage.core_const as core_c;
-
 import stage.eval_ops.{eval_zir_prim_const};
-
 import stage.residual_fold.{fold_direct_pure_call};
-
 import stage.residual_fold_eval.{
   FoldCache,
   ResidualBudget,
@@ -41,7 +26,6 @@ import stage.residual_fold_eval.{
   residual_budget_max_pow_bits,
   residual_budget_tick,
 };
-
 import stage.residual_topo.{StageTag};
 
 /// Reference to a known constant either in source `ZirModule.consts` or folded into `side_table`.

@@ -7,7 +7,6 @@
 //! is invertible.
 
 import verify.bilinear.accum.{AccTerm, acc_term_default, accumulate_ranks, count_product_terms};
-
 import verify.bilinear.codec.{
   bilinear_cert_digest,
   bilinear_cert_hash_tag,
@@ -15,7 +14,6 @@ import verify.bilinear.codec.{
   encode_bilinear_cert,
   kind_bilinear_cert,
 };
-
 import verify.bilinear.types.{
   BilinearCert,
   BilinearDecodeRes,
@@ -38,7 +36,6 @@ import verify.bilinear.types.{
   tensor_entry_coords,
   tensor_entry_default,
 };
-
 import hash.digest.{Digest};
 
 /// Optional [AccTerm] used to track the earliest lexicographic spurious entry.

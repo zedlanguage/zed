@@ -8,17 +8,11 @@
 //! in bottom-up call-SCC order. The per-node-kind wiring lives in `zir.share_analyze_wire`.
 
 import ds.graph.{digraph_builder_build, digraph_builder_with_nodes, digraph_successors};
-
 import ds.id.{fill_bools, node_id, set_bool};
-
 import hash.digest.{digest_zero};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.share.{FuncShareSummary, ShareMode, SharePlan, ShareRoots, share_id_set_sorted};
-
 import zir.share_analyze_wire.{
   ShareSolver,
   share_link_bi,
@@ -36,26 +30,18 @@ import zir.share_analyze_wire.{
   share_wire_prim,
   share_wire_theta,
 };
-
 import zir.share_digest.{share_plan_compute_digest};
-
 import zir.share_error.{ShareError, share_roots_validate};
-
 import zir.share_graph.{
   RegionShareMeta,
   build_region_share_meta,
   crossed_lambda_span,
   crosses_parallel_boundary,
 };
-
 import zir.share_lift.{emit_lambda_nesting_edges};
-
 import zir.share_promote.{collect_required_promote_sites};
-
 import zir.validate.{validate_module};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Runs the $O(V + E)$ static thread-escape and share-point analysis over [m] (Rust `analyze_share`).

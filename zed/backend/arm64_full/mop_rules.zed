@@ -14,13 +14,9 @@ import consts.{
   a64_is_frame_reg,
   a64_scaled_add_imm,
 };
-
 import decode.{decode_word};
-
 import encode.{ArmInst};
-
 import encode_clever.{A64_CLEVER_OP, a64_op_is_ccmp_reg};
-
 import isa_tiers.{gi};
 
 struct MeetsStep { sp_d: int, fp_s: int, fp_set: int, ph: int, fp_slot: int, lr_slot: int, err: int }

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zedc/src/info_and_test/property.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.text_util.{diag_int_dec};
-
 import domains.interval.{iv_closed, iv_meet};
-
 import domains.product.{IntDomain, idom_reduce};
-
 import ds.id.{set_int};
-
 import hash.util.{splitmix64_new};
-
 import zedc.core.text.{str_join};
 
 /// CLI options for seeded integer property tests.

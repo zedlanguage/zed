@@ -20,9 +20,7 @@
 //!   unproved `Div`/`Mod`/`ArrayGet`.
 
 import num.int.{I64_MIN};
-
 import zir.facts.{DomainSummary, IntInterval, Purity, ZirType};
-
 import zir.ir_ops.{PrimOp};
 
 /// Optional [OptDomainSummary] for LICM operand proofs.

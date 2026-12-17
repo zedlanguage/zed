@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/error.rs
 
 import ds.id.{int_to_str};
-
 import syntax.user_grammar.compile.{compiled_user_grammar_compile};
-
 import syntax.user_grammar.compile_types.{CompiledUserGrammar};
-
 import syntax.user_grammar.engine_doc.{join_str_parts};
-
 import syntax.user_grammar.error.{
   GrammarExecError,
   GrammarParseError,
@@ -17,9 +13,7 @@ import syntax.user_grammar.error.{
   GrammarVerifyError,
   grammar_exec_error_display,
 };
-
 import syntax.user_grammar.ir.{RuleKind, UserGrammarSpec};
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
 
 /// Formats a boolean as `"true"` or `"false"`.

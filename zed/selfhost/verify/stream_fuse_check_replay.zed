@@ -8,17 +8,11 @@
 //! bit-for-bit.
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import verify.stream_fuse_check_codec.{compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest};
-
 import verify.stream_fuse_check_distinct.{replay_phase_elide_distinct};
-
 import verify.stream_fuse_check_fuse.{replay_phase_push_pull};
-
 import verify.stream_fuse_check_onesided.{replay_phase_one_sided};
-
 import verify.stream_fuse_check_types.{
   ReplayPlanRes,
   StreamFuseAuditReport,
@@ -34,15 +28,10 @@ import verify.stream_fuse_check_types.{
   stream_fuse_step_kind_phase_order,
   stream_stage_default,
 };
-
 import zir.arr.{get_int};
-
 import zir.stream_ir.{StageArrangementInfo, StreamPlan, StreamStage};
-
 import zir.stream_ir_hash.{compute_arrangement_key, compute_stage_alpha_digests, compute_stream_plan_digest};
-
 import zir.stream_ir_ops.{stream_effect_is_impure};
-
 import zir.stream_ir_validate.{validate_stream_plan};
 
 /// Optional extracted `Arrangement` payload returned by [extract_arrangement_info].

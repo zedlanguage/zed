@@ -7,11 +7,8 @@
 //! `impl_zir_id!` in `crates/zed-zir/src/ir.rs`.
 
 import zir.error_show.{zir_error_show};
-
 import zir.rc_model.{RcOp, RcPlanError};
-
 import zir.rc_plan.{OwnershipMode};
-
 import num.error.{int_dec_str};
 
 /// Formats an optional `NodeId` in Rust `Debug` style (`"None"` or `"Some(NodeId(n))"`).

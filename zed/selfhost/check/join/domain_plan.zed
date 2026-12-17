@@ -12,15 +12,10 @@ import check.join.policy.{
   write_join_policy,
   write_join_type_id,
 };
-
 import check.s3_core.order_types.{SeqOrderFact, seq_order_fact_digest};
-
 import diag.model.{DiagDoc};
-
 import hash.digest.{ContentAddress, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Framed digest tag for binary 3-region join plans.

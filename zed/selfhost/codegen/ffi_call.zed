@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call.rs
 
 import codegen.c_abi.layout.{LayoutCache};
-
 import codegen.c_abi.target.{Endianness};
-
 import codegen.c_abi.types.{CTypeArena};
-
 import codegen.ffi_call.elf_note.{
   NativeNotePayload,
   build_native_note_section,
@@ -17,9 +14,7 @@ import codegen.ffi_call.elf_note.{
   native_note_payload_new,
   verify_native_note_section,
 };
-
 import codegen.ffi_call.error.{FfiCallError, ffi_call_error_show};
-
 import codegen.ffi_call.native_lock.{
   NativeAuditMode,
   NativeClosureReport,
@@ -28,27 +23,21 @@ import codegen.ffi_call.native_lock.{
   format_native_bundle_lock,
   parse_native_bundle_lock,
 };
-
 import codegen.ffi_call.plan.{lower_foreign_call};
-
 import codegen.ffi_call.plan_digest.{
   ForeignCallPlanCache,
   foreign_call_cache_insert,
   foreign_call_cache_lookup,
   foreign_call_cache_new,
 };
-
 import codegen.ffi_call.plan_types.{ForeignCallLoweringPlan, ForeignImportDecl};
-
 import codegen.ffi_call.seal.{
   ObjectSymbolRecord,
   SealedBoundaryPolicy,
   SealedBoundaryReport,
   audit_sealed_object_with_rpaths,
 };
-
 import codegen.ffi_call.seal_paths.{audit_link_plan_paths};
-
 import codegen.ffi_call.variants.{
   VariantExportSig,
   compute_variant_manifest_digest,
@@ -57,7 +46,6 @@ import codegen.ffi_call.variants.{
   variant_table_lookup,
   verify_variant_interface_parity,
 };
-
 import hash.digest.{Digest};
 
 /// Lowers [decl], caches it, and verifies cache round-trip lookup.

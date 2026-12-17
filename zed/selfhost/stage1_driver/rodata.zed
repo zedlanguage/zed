@@ -7,7 +7,6 @@
 //! allocation.
 
 import bytes_util.{align_pad, push_u64, push_zeros};
-
 import span.source_file.{utf8_byte_slice};
 
 /// ASCII byte codes used by string escape decoding in `.rodata`.

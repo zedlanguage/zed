@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
-
 import rt.keypath_fmt.{
   format_keypath_steps,
   format_word_diag,
@@ -14,11 +13,8 @@ import rt.keypath_fmt.{
   step_seq_key,
   step_site_rank,
 };
-
 import rt.objects.{heap_alloc_tuple};
-
 import rt.rope.{heap_alloc_rope_str};
-
 import rt.word.{word_atom, word_int, word_unit};
 
 /// Exercises `keypath_fmt` step formatting, diagnostic word formatting, and user atom checks.

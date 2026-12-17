@@ -12,17 +12,11 @@
 //! subterms are shared.
 
 import ds.id.{set_int};
-
 import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_len, fast_set_new};
-
 import num.float.{CanonF64, canon_f64_is_finite};
-
 import num.float32.{CanonF32, canon_f32_is_finite};
-
 import num.rat.{rat_is_zero};
-
 import opt.symbolic.arena.{SymArena, sym_arena_carrier, sym_arena_get};
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_add,
@@ -47,18 +41,14 @@ import opt.symbolic.arena_node.{
   sym_node_children,
   sym_tag_is_unary,
 };
-
 import opt.symbolic.arena_pred.{sym_is_const_nonneg_int};
-
 import opt.symbolic.assumptions.{
   BinderAssumptions,
   binder_assumptions_is_nonzero,
   binder_assumptions_is_positive,
   binder_assumptions_may_fail,
 };
-
 import opt.symbolic.fmt_ops.{cf32_is_zero, cf32_to_str, cf64_is_zero, cf64_to_str, int_to_str, rat_to_str};
-
 import opt.symbolic.types.{
   carrier_int,
   carrier_is_exact_numeric,
@@ -66,7 +56,6 @@ import opt.symbolic.types.{
   laws_reals,
   laws_strict_ieee,
 };
-
 import zir.arr.{get_int};
 
 /// Pushes [val] onto an $O(1)$ cursor-indexed integer stack `(stk, sp)` in-place when `sp < stk.len`.

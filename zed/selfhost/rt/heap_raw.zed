@@ -29,9 +29,7 @@ import rt.heap_tags.{
   rt_err_not_heap_ptr,
   rt_err_out_of_memory,
 };
-
 import rt.word.{Word, word_from_addr, word_heap_addr};
-
 import rt.word_atoms.{u32_max};
 
 /// Fixed 24-byte C-ABI header prefixed to every heap-allocated runtime object.

@@ -2,13 +2,9 @@
 //! Slice 1 deep audit (`taint.path_map_a`, `order.lattice_a`, `witness.diag`).
 
 import check.order.lattice_a.{order_key_identity, order_key_surface_lambda_hint, order_key_tuple_index};
-
 import check.taint.path_map_a.{sym_path_key};
-
 import check.witness.diag.{format_witness_val};
-
 import domains.injective.types.{WitnessVal};
-
 import intern.interner.{SymId, interner_new};
 
 /// Entry point returning `0` when all lightweight Slice 1 4-way differential checks pass.

@@ -2,7 +2,6 @@
 //! `--self-check`, differential parity tests, and linear PMU scaling benchmarks.
 
 import cert_codec.{encode_cert_bundle};
-
 import cert_format.{
   CERT_WIRE,
   CertBundle,
@@ -15,11 +14,8 @@ import cert_format.{
   RelSegment,
   compute_slice_digest,
 };
-
 import cryptosafe_trace.{CT_OP};
-
 import elf_reader.{build_synthetic_elf64};
-
 import mop_check.{MOP_OP, MOP_LIMIT};
 
 /// Default synthetic `.text` and relational-segment fixture parameters.

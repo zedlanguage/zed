@@ -4,19 +4,12 @@
 //! `step_conj_diff_goal` from `crates/zed-types/src/empty_mu_steps.rs` in `SyntaxMode::DotAssign`.
 
 import domains.finite_set.{FiniteSet, fs_contains, fs_from_vec};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_full_carriers};
-
 import types.carrier.{carrier_mask_diff, carrier_mask_empty, carrier_mask_intersects};
-
 import types.dnf.indices.{arena_has_invalid_mu, raw_ids};
-
 import types.dnf_eval.{normalize_conj_diff_dnf, normalize_diff_dnf, normalize_dnf};
-
 import types.empty.coind.{CoindState, coind_has_active_hyps};
-
 import types.empty.coind_key.{CoindKey};
-
 import types.empty.goal.{
   WorkCtx,
   arr_contains_int,
@@ -26,13 +19,9 @@ import types.empty.goal.{
   work_push_node,
   work_push_val,
 };
-
 import types.empty.states.{opt_memo_none, opt_memo_some};
-
 import types.empty_fast.{OptBool, quick_empty_check, quick_subtype_pair};
-
 import types.empty_mu.{coind_enter};
-
 import types.error.{TypeRefusal, refusal_recursive_budget_exceeded};
 
 /// Canonicalization outcome for `$(\bigcap \text{pos}) \setminus (\bigcup \text{neg})$`.

@@ -13,9 +13,7 @@ import syntax.consts.{
   ASCII_RPAREN,
   ASCII_SPACE,
 };
-
 import syntax.format.text_util.{is_ascii_ws_byte, join_balanced};
-
 import syntax.lexer.scanner.{bytes_text, is_ascii_digit, utf8_char_at};
 
 local MAX_SHORT_LINK_INNER = 40;

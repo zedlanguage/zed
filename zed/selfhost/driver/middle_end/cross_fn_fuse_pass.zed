@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-driver/src/middle_end/cross_fn_fuse_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.ddg_emit.{emit_module_ddg_ranks};
-
 import driver.middle_end.guard.{plan_and_verify_opt_rc};
-
 import driver.s1_core.error.{driver_error_display};
-
 import driver.s2_core.types.{DriverError};
-
 import intern.interner.{StringInterner};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.validate.{validate_module};
 
 /// Summary counters returned by [run_cross_fn_fuse_pass] (`CrossFnFusePassStats`).

@@ -17,15 +17,10 @@ import codegen.simd.types.{
   simd_tail_mode_tag,
   simd_vec_bin_op_tag,
 };
-
 import codegen.strategy.profiles.{target_profile};
-
 import codegen.strategy.targets.{TargetKind, target_kind_tag};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import rt.word_atoms.{i64_to_u64_bits};
 
 /// Content-addressed, target-validated native SIMD lowering plan.

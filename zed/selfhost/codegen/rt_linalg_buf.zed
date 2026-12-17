@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/rt_linalg_buf.rs
 
 import codegen.rt_coll.{seq_items_vec};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import num.float.{f64_from_bits};
-
 import rt.heap.{heap_header};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
-
 import rt.heap_tags.{obj_tag_array, obj_tag_flat_f64, obj_tag_flat_i64, obj_tag_pvec_root, obj_tag_record};
 
 /// Returns `true` iff heap tag [t] is a flat or persistent sequence (`PVec`/`Array`/`Flat*`).
@@ -21,11 +16,8 @@ local is_seq_tag(t: int) -> bool = t == obj_tag_pvec_root()
   || t == obj_tag_flat_f64();
 
 import rt.pvec.{heap_alloc_pvec};
-
 import rt.word.{Word, word_as_f64_bits, word_atom, word_unit};
-
 import rt.word_atoms.{tag_f64};
-
 import rt.word_f64.{f64_to_bits};
 
 /// Decoded rectangular 2D `f64` matrix buffer `(rows, cols, row_major_data)`.

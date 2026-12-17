@@ -9,9 +9,7 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/lift_outer.rs.
 
 import zir.builder.{ParamSpec};
-
 import zir.facts.{ZirRecordField, ZirType, edge_fact_unknown};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -24,15 +22,10 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import zir.ad_vjp.maps.{IntIntMap, iimap_contains, iimap_new, iimap_set, iimap_sorted_keys};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import span.types.{span_synthetic};
-
 import intern.interner.{sym_id};
 
 /// Sentinel [Region] for unreachable out-of-bounds fallbacks.

@@ -16,19 +16,12 @@ import opt.fuse.analyze_loop.{
   match_source_read,
   resolve_param_alias,
 };
-
 import opt.fuse.analyze_types.{AppShape, FilterMapShape, FlatMapShape};
-
 import opt.fuse.guards.{const_i64_val, value_exclusively_consumed};
-
 import opt.fuse.ir_util.{gamma_brs, has_edge_fact, node_ins, node_outs, read_edge_fact};
-
 import opt.laws.index.{ModuleIndex, idx_is_single_use, idx_producer};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Node, Region, ZirModule};
 
 /// Result of matching an `#appender` loop body shape (`AppMatchOut`).

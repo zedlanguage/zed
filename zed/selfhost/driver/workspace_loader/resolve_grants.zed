@@ -5,9 +5,7 @@
 //! (`PortCaps = []`).
 
 import driver.workspace_fs.{join_unit_path};
-
 import resolve.manifest_model.{PackageManifest};
-
 import resolve.model.{UnitId};
 
 /// Selects the explicit manifest-configured prelude `UnitId` list when [manifest] binds `prelude` and its

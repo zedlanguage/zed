@@ -15,7 +15,6 @@ import domains.units.base_exp.{
   bexp_rational_ratio_to,
   bexp_scaled,
 };
-
 import domains.units.def.{
   OptAxisId,
   OptResolvedDef,
@@ -34,7 +33,6 @@ import domains.units.def.{
   unit_def_validate_laws,
   unit_op_context_empty,
 };
-
 import domains.units.expand.{
   ExpandResult,
   ResolveFullResult,
@@ -46,13 +44,9 @@ import domains.units.expand.{
   reg_resolve_text_full,
   reg_verify_lookalike_collision_free,
 };
-
 import domains.units.expand_eval.{UnitResolveResult};
-
 import domains.units.ext_intern.{interner_new};
-
 import domains.units.ext_rat.{rat_from_int};
-
 import domains.units.infer.{
   UnitInferSolver,
   UnitSolveResult,
@@ -66,7 +60,6 @@ import domains.units.infer.{
   solver_new,
   solver_solve,
 };
-
 import domains.units.infer_terms.{
   UnitConstraint,
   UnitSolution,
@@ -85,17 +78,11 @@ import domains.units.infer_terms.{
   uterm_sqrt,
   uterm_var,
 };
-
 import domains.units.ops.{check_unit_cmp, check_unit_op};
-
 import domains.units.ops_rules.{OptRat, UnitOp, UnitOpResult, opt_rat_none, opt_rat_some};
-
 import domains.units.parse.{is_valid_unit_name, parse_fold_unit_lookalikes, parse_unit_text};
-
 import domains.units.parse_factors.{ParseUnitTextResult, ParsedUnitFactor, ParsedUnitLinear, ParsedUnitText};
-
 import domains.units.parse_num.{fold_unit_lookalikes};
-
 import domains.units.prefix.{
   OptInt,
   OptStr,
@@ -105,7 +92,6 @@ import domains.units.prefix.{
   prefix_factor,
   si_iec_prefixes,
 };
-
 import domains.units.prelude.{
   PreludeBuildResult,
   PreludeIds,
@@ -115,7 +101,6 @@ import domains.units.prelude.{
   prelude_total_spelling_count,
   register_prelude_into,
 };
-
 import domains.units.registry.{
   UnitRegistry,
   reg_axis_count,
@@ -130,16 +115,13 @@ import domains.units.registry.{
   reg_resolved_decl,
   reg_spelling_count,
 };
-
 import domains.units.registry_register.{
   RegisterDefResult,
   RegisterSpellingResult,
   reg_register_def,
   reg_register_spelling,
 };
-
 import domains.units.repairs.{suggest_undeclared_repairs};
-
 import domains.units.types.{
   GradedUnit,
   LogBase,
@@ -162,7 +144,6 @@ import domains.units.types.{
   unit_one,
   unit_point,
 };
-
 import domains.units.vec.{
   UnitVec,
   UnitVecEntry,

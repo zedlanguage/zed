@@ -8,16 +8,13 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/arith.rs.
 
 import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_expect_1, jb_expect_2};
-
 import zir.ad_jvp.shared.{
   ScalarCarrier,
   join_scalar_tangent_ty,
   scalar_carrier_is_float,
   scalar_carrier_to_zir_type,
 };
-
 import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_inc_zero_elided, jvp_lookup_dual};
-
 import zir.ad_jvp.types.{
   JvpUnitRes,
   MalformedOperandErr,
@@ -26,13 +23,9 @@ import zir.ad_jvp.types.{
   tangent_val_is_unit,
   tangent_val_is_zero,
 };
-
 import zir.ad_jvp.zero.{is_finite_scalar_const, is_positive_finite_const, materialize_tangent};
-
 import zir.facts.{ZirType};
-
 import zir.ir_ops.{PrimOp};
-
 import span.types.{Span};
 
 /// Rejects discrete `TangentVal::#unit` operands passed to continuous scalar arithmetic.

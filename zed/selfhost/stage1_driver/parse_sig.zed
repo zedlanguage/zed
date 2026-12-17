@@ -4,25 +4,15 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
 
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_decl};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{DeclStruct, StructField, StructFieldTyped};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.token.{tok_describe};
-
 import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_merge, fp_parse_simple_arg_list, fp_span};
-
 import stage1_driver.parse_expr.{parse_expr_iter};
-
 import stage1_driver.parse_types.{fp_parse_type};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Parses zero or more leading `@name[(args...)]` annotations.

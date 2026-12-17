@@ -10,9 +10,7 @@
 //! bind tighter. All functions are `O(1)`.
 
 import syntax.token.{TokenKind};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.ast.expr_ops.{ParBoolOp};
 
 /// Binding power of `||` and `|||` (lowest infix tier; higher binds tighter).

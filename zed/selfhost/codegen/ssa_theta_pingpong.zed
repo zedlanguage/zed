@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_theta_pingpong.rs
 
 import codegen.match_plan.range.{is_cryptosafe_switch_scope};
-
 import codegen.s3_core.abi.{SsaVal};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -20,30 +18,20 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan};
-
 import codegen.s3_core.zir_nav.{s3_region_at};
-
 import codegen.ssa_flat_vec.{flat_cap_off, flat_data_off, flat_len_off, flat_rc_off, flat_tag_off};
-
 import codegen.ssa_theta_pingpong_plan.{
   BoundSource,
   compute_trip_count_ir,
   eval_bound_source_ir,
   match_outer_slot,
 };
-
 import rt.flat_vec_prealloc.{array_prealloc_flat_f64, array_prealloc_flat_i64};
-
 import rt.word_atoms.{tag_heap_ptr, tag_unit};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.rc_model.{ModuleRcPlan, RcOp};
 
 /// Registered seed `ArrayMake` consumer metadata mirroring `PingPongConsumer`.

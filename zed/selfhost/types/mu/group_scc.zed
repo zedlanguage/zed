@@ -5,19 +5,12 @@
 //! `crates/zed-types/src/mu_group.rs`.
 
 import hash.fx.{fx_hasher_new};
-
 import domains.core_ds.{set_int};
-
 import types.arena_node.{MuGroupEq, TypeArena, TypeId};
-
 import types.carrier.{carrier_mask_empty};
-
 import types.error.{TypeRefusal};
-
 import types.mu.member.{SolverInternOut, alloc_mu_group_member};
-
 import types.mu.subst_steps.{VarRewrite};
-
 import types.mu_subst.{rewrite_mu_vars};
 
 /// Result of rewriting a mutual SCC's equation bodies into local indices `0..m`.

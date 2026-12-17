@@ -8,25 +8,15 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/ctrl_regions.rs.
 
 import zir.ad_jvp.carrier.{tangent_zir_type};
-
 import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
-
 import zir.ad_jvp.shared.{attach_not_diff_atom, is_differentiable_zir_type};
-
 import zir.ad_jvp.state.{JvpState, jvp_lookup_dual, jvp_record_dual};
-
 import zir.ad_jvp.types.{TangentVal, jvp_config_not_diff_atom};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.arr.{concat_ints};
-
 import zir.builder.{ParamSpec, param_spec_new, param_spec_typed};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{Region, zir_edge_fact};
-
 import span.types.{Span};
 
 /// Forwarded dual values, parameter specs, and tangent types for structured regions.

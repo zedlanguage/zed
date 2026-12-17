@@ -15,7 +15,6 @@ import domains.core_float_arith.{
   f64_mul_rn,
   f64_sub_rn,
 };
-
 import domains.core_float_bits.{
   FloatKind,
   bits_is_infinite,
@@ -28,9 +27,7 @@ import domains.core_float_bits.{
   f64_pos_inf_bits,
   f64_sign_bit,
 };
-
 import domains.core_num.{Ordering, int_cmp, ordering_rev};
-
 import domains.float_interval.carrier.{
   CanonFloat,
   FloatInterval,

@@ -4,17 +4,11 @@
 //! Mirrors: crates/zedc/src/abi_and_proof.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId};
-
 import zedc.abi_and_proof.artifact.{default_proof_path};
-
 import zedc.abi_and_proof.c_export.{
   AbiStandard,
   CAbiTarget,
@@ -25,7 +19,6 @@ import zedc.abi_and_proof.c_export.{
   emit_c_header_spec,
   sanitize_c_prefix,
 };
-
 import zedc.abi_and_proof.c_spec.{
   build_export_spec_checked,
   build_export_spec_checked_from_source,
@@ -33,17 +26,13 @@ import zedc.abi_and_proof.c_spec.{
   parse_abi_standard,
   parse_target_abi,
 };
-
 import zedc.abi_and_proof.egraph_cert.{
   inspect_egraph_proof_pure,
   update_egraph_proof_pure,
   verify_egraph_proof_pure,
 };
-
 import zedc.abi_and_proof.egraph_cert_codec.{EGraphCertEntry};
-
 import zedc.commands.{zedc_version};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_obj,

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc_hash/effect.rs
 
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import check.erased.purity.scan.{push_non_block_children};
-
 import check.obligations.call_loc_hash.defaults.{
   has_annot,
   is_hof_combinator_name,
@@ -14,9 +12,7 @@ import check.obligations.call_loc_hash.defaults.{
   peel_annots,
   sym_str,
 };
-
 import check.obligations.call_loc_hash.effect_scope.{bind_pat_unknown, collect_indexed_exprs};
-
 import check.obligations.call_loc_hash.env.{
   ScopedDiagEnv,
   is_diag_push_target,
@@ -31,13 +27,9 @@ import check.obligations.call_loc_hash.env.{
   scoped_env_push_scope,
   scoped_env_set_local_var,
 };
-
 import check.obligations.call_loc_hash.nested.{CbFrame, is_hof_cb_arg_pos, push_match_else_cb_frames};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{ExprId, PatId, StmtId};
 
 /// Worklist frame for strictly iterative subtree effect checking.

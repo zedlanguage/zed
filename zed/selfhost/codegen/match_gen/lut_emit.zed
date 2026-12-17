@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/match_gen/lut_emit.rs
 
 import codegen.match_gen.lut.{LutTable, PreparedLut, ScalarLutKind};
-
 import codegen.s2_core.abi.{ValRepr};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{
   ClifFunc,
   ClifModule,

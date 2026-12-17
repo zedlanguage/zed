@@ -5,7 +5,6 @@
 //! deterministic ascending-ID enumeration, and strict `u32::MAX` sentinel reservation.
 
 import ds.error.{DsError, ds_error_capacity_overflow};
-
 import ds.id.{ints_eq, set_int, set_str, u32_max};
 
 /// Validates that [len] can allocate a fresh arena handle strictly below `u32::MAX`.

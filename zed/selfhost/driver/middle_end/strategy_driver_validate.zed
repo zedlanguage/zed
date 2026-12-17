@@ -15,25 +15,15 @@ import driver.middle_end.strategy_driver_tables.{
   target_kind_tag,
   unlock_cryptosafe_admissible,
 };
-
 import driver.s2_core.types.{DriverError};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.arr.{get_int};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.theta.{theta_retention_frames, theta_step_count_min_steps};
 
 /// Default e-graph saturation iteration and node-budget encoding for strategy digesting.

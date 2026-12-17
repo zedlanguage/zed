@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/error_bounds/plan.rs
 
 import check.error_bounds.eval.{EvalSummary, worst_corner};
-
 import check.error_bounds.eval_run.{eval_dag};
-
 import check.error_bounds.interval.{
   ApproxSpec,
   BoundInterval,
@@ -28,9 +26,7 @@ import check.error_bounds.interval.{
   rat_inv_pow2,
   req_int_bits,
 };
-
 import num.error.{ord_to_int};
-
 import num.rat.{Rat, rat_cmp, rat_is_positive, rat_mul, rat_zero};
 
 /// Looks up remapped operand index [id] in [remap].

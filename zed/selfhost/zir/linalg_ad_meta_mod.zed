@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-zir/src/linalg_ad_meta.rs
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import span.types.{u32_max};
-
 import zir.arr.{OptInt};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.error.{ZirError};
-
 import zir.hash.sort_util.{sort_digests};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.layout.core_ops.{zir_layout_digest};
-
 import zir.linalg_ad_meta.{
   ZirAdSite,
   ZirLinalgOp,

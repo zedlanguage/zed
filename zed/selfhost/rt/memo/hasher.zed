@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/memo/hasher.rs
 
 import hash.blake3.{blake3_hash, blake3_new_derive_key};
-
 import rt.memo.{FactAddr, fact_addr_from_bytes};
-
 import rt.memo.framing.{framing_tags, push_le_bytes, str_to_utf8_bytes};
-
 import rt.word_atoms.{mask_u64, u64_max};
 
 /// Typed domain-separation context for [FactHasher].

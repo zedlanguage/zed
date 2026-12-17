@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-opt/src/vmap_batch_lift.rs
 
 import hash.digest.{Digest};
-
 import intern.interner.{sym_id};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import opt.ad_opt.revolve.{revolve_num_forward_steps};
-
 import opt.ml_view.{
   AccSlot,
   MlView,
@@ -26,28 +22,19 @@ import opt.ml_view.{
   ml_view_read,
   ml_view_thetas,
 };
-
 import opt.ml_view_loops.{
   ml_view_accumulators,
   ml_view_is_index,
   ml_view_is_push_builder,
   ml_view_subtree_nodes,
 };
-
 import span.types.{span_synthetic};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.error.{ZirError};
-
 import zir.ir.{zir_is_cryptosafe_func, FuncDef, ZirModule, zir_node_outputs};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.linalg_ad_meta.{ZirAdSite};
-
 import zir.ml_kernel.{plans_digest};
-
 import zir.ml_kernel_fusion.{
   BATCH_PLAN_TAG,
   BatchLiftPlan,
@@ -61,7 +48,6 @@ import zir.ml_kernel_fusion.{
   phys_dim_per,
   scan_checkpoint_plan_digest,
 };
-
 import zir.validate.{validate_module};
 
 /// Configuration for [plan_batch_lifts] and [plan_scan_checkpoints].

@@ -5,7 +5,6 @@
 //! time and memory.
 
 import bytes_util.{gi, si};
-
 import ir.{
   IR_BLOCK_PARAM,
   IR_BR_IF,
@@ -22,7 +21,6 @@ import ir.{
   IrFunc,
   TY_I64,
 };
-
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
 
 /// Mutable flat-arena SSA CFG builder threaded purely through lowering passes.

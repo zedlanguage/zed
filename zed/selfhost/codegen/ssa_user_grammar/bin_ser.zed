@@ -8,7 +8,6 @@
 //! `zed_rt_user_grammar_serialize` on type or range mismatch.
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -22,9 +21,7 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_user_grammar.bin_parse.{emit0_clean, pack_words_clean, seal_block_clean};
-
 import codegen.ssa_user_grammar.plan.{
   BinStep,
   BinaryStructPlan,
@@ -33,11 +30,8 @@ import codegen.ssa_user_grammar.plan.{
   RtScalarType,
   plan_binary_struct,
 };
-
 import rt.heap_tags.{obj_tag_record};
-
 import rt.word_atoms.{tag_bool, tag_f64, tag_heap_ptr, tag_int, tag_small_bytes};
-
 import zir.ir_ids.{ValueId};
 
 /// Total constant map for binary `Record` layout offsets and inline `SmallBytes` cap.

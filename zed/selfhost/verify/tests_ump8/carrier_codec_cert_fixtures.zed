@@ -1,11 +1,8 @@
 //! Shared ZIR and certificate fixture builders for UMP-8G `carrier_codec_cert` tests.
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{interner_new, sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.carrier_codec_cert.{
   CarrierCodecFusionCert,
   CarrierKind,
@@ -14,11 +11,8 @@ import verify.carrier_codec_cert.{
   build_carrier_codec_cert,
   compute_carrier_codec_cert_digest,
 };
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ops.{IdSpan, PrimOp};
 
 /// Fuel cost per stage in synthetic test pipelines (`10`).

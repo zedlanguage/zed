@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-codegen/src/math_fast.rs
 
 import num.float.{canon_f64_new};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{NodeKind};
 
 /// Scalar `f64 -> f64` transcendental fast-call kind mirroring `math_fast::FastMathOp`.

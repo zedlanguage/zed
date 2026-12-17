@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-driver/src/ml_pass.rs
 
 import opt.online_reduce_fuse.{plan_reduce_fusion, reduce_fuse_config_default};
-
 import opt.quant_gemm_fuse.{plan_quant_kernels};
-
 import opt.quant_gemm_fuse.bound.{quant_fuse_config_default};
-
 import opt.vmap_batch_lift.{batch_lift_config_default, plan_batch_lifts};
-
 import zir.ir.{ZirModule};
 
 /// Summary counts from the Step 9B ML compiler-pushdown planners (`ml_pass.rs::MlPlanCounts`).

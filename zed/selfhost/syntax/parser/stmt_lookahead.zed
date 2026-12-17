@@ -10,17 +10,11 @@
 //! number of tokens it inspects.
 
 import intern.interner.{SymId, interner_resolve};
-
 import syntax.token.{TokenKind};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{find_matching_paren, peek, peek_at};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.display_lookahead.{ScanStatus, kind_at, kind_at_is};
 
 /// Reports whether [kind] is `->`, `=`, or `{`, the tokens that may follow a function or method head.

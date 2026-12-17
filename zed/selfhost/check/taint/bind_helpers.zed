@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/taint/bind_helpers.rs
 
 import check.taint.bind_helpers_a.{record_local_capture_flow};
-
 import check.taint.bind_helpers_b.{BindLocalState, insert_local_taint};
-
 import check.taint.closure_env_map.{cenv_copy_expr_to_local};
-
 import check.taint.sink_flow_a.{binder_def_key};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean};
-
 import span.types.{Span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{ExprId};
 
 /// Binds local taint, capture flows, and closure environments for a `for` generator clause.

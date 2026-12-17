@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/tensor/lower.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.lit.{parse_int_lexeme};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.interval.{iv_at_least, iv_from_i64};
-
 import domains.shapes.expr.{SizeVarId, aff_const, aff_neg, aff_zero};
-
 import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none};
-
 import domains.shapes.size_expr.{
   SizeExpr,
   size_add,
@@ -25,23 +19,14 @@ import domains.shapes.size_expr.{
   size_to_affine,
   size_var,
 };
-
 import domains.shapes.unify.{ShapeUnifier, unifier_fresh_var};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.int.{int_as_small};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_bounded_morphism, arena_int_interval};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Permanent diagnostic code for negative, non-integer, or malformed tensor dimension expressions (`§8.4`).

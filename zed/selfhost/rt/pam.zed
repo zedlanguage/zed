@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/pam.rs
 
 import rt.pam_monoid.{PamMonoid, PamSummary, monoid_size_only};
-
 import rt.pam_node.{
   alloc_node,
   is_unique_ptr,
@@ -13,9 +12,7 @@ import rt.pam_node.{
   release_opt,
   retain_live_opt,
 };
-
 import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
-
 import rt.pam_types.{PamBudget, PamError, PamOrdFn, PamVal, wb_delta};
 
 /// Persistent weight-balanced (`WB(3, 2)`) augmented tree handle (`PamTree`).

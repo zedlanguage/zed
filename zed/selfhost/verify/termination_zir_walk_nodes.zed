@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_walk.rs
 
 import intern.interner.{sym_id};
-
 import verify.linear.{LinearIneq};
-
 import verify.termination_error.{IntMap};
-
 import zir.arr.{get_int};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_arith.{
   I64Bound,
   i64_bounds_get,
@@ -25,19 +20,12 @@ import verify.termination_zir_arith.{
   zir_outputs_or_empty,
   zir_regions_or_empty,
 };
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, OptRegionId};
-
 import verify.termination_zir_ineq.{affine_arena_push_const, val_models_get, val_models_insert};
-
 import verify.termination_zir_ineq_ext.{VarTarget};
-
 import verify.termination_zir_theta.{extract_theta_info};
-
 import verify.termination_zir_walk_state.{ZirWalkState};
-
 import verify.termination_zir_walk_ext.{
   push_region,
   record_apply,
@@ -45,7 +33,6 @@ import verify.termination_zir_walk_ext.{
   schedule_gamma,
   walk_add_unique,
 };
-
 import verify.termination_zir_walk_types.{ZirMemberFacts};
 
 /// Marks `state.facts.has_heap_alloc = true`.

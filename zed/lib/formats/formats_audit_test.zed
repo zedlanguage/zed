@@ -2,13 +2,9 @@
 //! (`PortCaps = []`).
 
 import codec_wire.{JsonStats, json_validate_bytes};
-
 import formats.csv_tsv.{CsvtTable, csvt_encode_table};
-
 import formats.msgpack_cbor.{MpcbStats, mpcb_cbor_validate, mpcb_mp_validate};
-
 import formats.toml.{TomlStats, tcfg_parse_toml};
-
 import formats.yaml_safe.{TcfgStats, yaml_parse_safe};
 
 /// Verifies `yaml_parse_safe` caps deeply nested flow collections (`[[[[...]]]]`) and negative limits.

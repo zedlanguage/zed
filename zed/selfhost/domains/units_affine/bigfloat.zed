@@ -19,9 +19,7 @@ import domains.consts.{
   F64_SUBNORMAL_OFFSET,
   HEX_BASE,
 };
-
 import domains.units.ext_intern.{CanonF32, CanonF64};
-
 import domains.units.ext_num.{
   Ordering,
   div_euclid,
@@ -33,9 +31,7 @@ import domains.units.ext_num.{
   mul_pow2,
   safe_shr,
 };
-
 import domains.units.ext_rat.{Rat, rat_from_int, rat_is_neg, rat_is_zero, rat_new, rat_zero};
-
 import domains.units_affine.float_core.{
   f32_neg_inf,
   f32_neg_zero,

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/join/diag.rs
 
 import check.join.policy.{JoinRegion, join_region_label};
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import diag.model.{
   DiagDoc,
   diag_error,
@@ -15,17 +13,11 @@ import diag.model.{
   diag_with_primary_label,
   diag_with_secondary_label,
 };
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.coll.key_valid.{KeyValidity};
-
 import types.float_domain.{FloatKind};
-
 import types.print.{format_type};
 
 /// Join operand is not a collection, morphism, array, set, or range type.

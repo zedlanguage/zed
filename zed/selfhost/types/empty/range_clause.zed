@@ -5,15 +5,10 @@
 //! Mirrors the `Range(T)` part of `crates/zed-types/src/empty_set.rs`.
 
 import types.arena_node.{TypeArena};
-
 import types.empty.coll_parts.{elem_covered_node, fin_is};
-
 import types.empty.fast_classify.{ConjFiniteness, classify_conj_finiteness};
-
 import types.empty.goal.{GoalNode, GoalPool, SchedOut, goal_alloc};
-
 import types.empty.goal_build.{goal_all_nodes, goal_any_nodes, goal_any_rev};
-
 import types.empty_set.{id_set};
 
 /// Element type and finiteness flag of one `Range` literal.

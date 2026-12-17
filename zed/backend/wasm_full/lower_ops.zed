@@ -5,9 +5,7 @@
 //! opcode constants exclusively.
 
 import consts.{WASM_ALIGN, WASM_OP, ZED_STD_GC_TYPE_COUNT};
-
 import opcodes_ext.{GC_OP};
-
 import leb128.{
   WASM_MAX_I32,
   WASM_MAX_I64,
@@ -20,9 +18,7 @@ import leb128.{
   push_sleb_unchecked,
   push_uleb_unchecked,
 };
-
 import lower_ir.{LowerErr, ZIR_OP, is_valid_block_type, is_valid_gc_op_args, map_simple_core_op};
-
 import wasmgc.{GC_PREFIX};
 
 /// Canonical IEEE-754 quiet NaN (`0x7FF8_0000_0000_0000`) high-byte 6 (`0xF8`).

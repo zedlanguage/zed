@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_record.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops.{CallArg, FieldUpdate, RecordField};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{ValueId};
-
 import check.elab.{ArgPun, ArgSource};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -30,11 +22,8 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.s4_core.check_types.{AtomBubblePolicy, StructFieldInfo, StructInfo};
-
 import check.s4_core.util.{get_int_or};
-
 import check.s4_core.zir_step_types.{RecordStep};
 
 /// Emits a boolean ZIR predicate testing whether runtime value [val] should bubble out under [policy].

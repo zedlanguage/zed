@@ -6,15 +6,10 @@
 //! deterministic, zero-wall-clock, and strictly iterative.
 
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
-
 import verify.discharge.engine.{BuildArtifactRes, build_witness_artifact, discharge_obligation};
-
 import verify.discharge.lattice.{BuildPolicy, ObligationCategory, TierAction, evaluate_tier_policy};
-
 import verify.discharge.poly_core.{SparsePoly};
-
 import verify.discharge.rung7_shrink.{
   ShrinkColIntRes,
   ShrinkColValRes,
@@ -23,13 +18,9 @@ import verify.discharge.rung7_shrink.{
   shrink_collection_halving_vals,
   shrink_int_halving,
 };
-
 import verify.discharge.stirling.{StirlingCongruenceResult, decide_stirling_congruence, stirling_second_kind};
-
 import verify.discharge.types.{DischargeConfig, DischargeRequest, ObligationBinder, obligation_hash_tag};
-
 import verify.discharge.verdict.{DischargeVerdict, compute_obligation_digest};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
 
 /// Re-exports `OBLIGATION_HASH_TAG` (`"zed.verify.discharge.obligation.v1"`).

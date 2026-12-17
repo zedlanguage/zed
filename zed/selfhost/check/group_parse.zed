@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/group_parse.rs
 
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import span.types.{FileId, span_synthetic};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.token.{Token};
-
 import zir.remap.{EmptyLevelPolicy};
 
 /// ASCII `'('` byte code.

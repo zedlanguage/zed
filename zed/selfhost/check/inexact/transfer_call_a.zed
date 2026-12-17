@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/inexact/transfer_call.rs
 
 import check.inexact.ast_parse.{expr_float_kind, expr_int_interval};
-
 import domains.units.parse_num_utf8.{str_ends_with, str_starts_with};
-
 import check.inexact.ast_parse_a.{expr_exact_const_rat};
-
 import check.inexact.diag.{diag_precision_leak, diag_precision_non_removable};
-
 import check.inexact.lattice.{
   PrecisionSummary,
   PrecisionTable,
@@ -21,14 +17,12 @@ import check.inexact.lattice.{
   is_widening_float_cast,
   parse_decimal_rat_exact,
 };
-
 import check.inexact.lattice_a.{
   PrecisionOriginKind,
   origin_arena_push_site,
   precision_is_inexact,
   precision_le,
 };
-
 import check.inexact.transfer_a.{
   CallArgEval,
   TransferCtx,
@@ -42,19 +36,12 @@ import check.inexact.transfer_a.{
   val_info_exact,
   val_info_join,
 };
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.float_domain.{FloatKind};
 
 /// Marks [val] as `#quantized` with origin category [kind].

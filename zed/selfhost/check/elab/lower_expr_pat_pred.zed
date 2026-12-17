@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_pat_pred.rs
 
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_pat};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{PatId};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
-
 import check.s4_core.util.{parse_float_lexeme, parse_int_lexeme, parse_rat_lit, unescape_string_lit};
 
 /// Emits boolean conjunction `a && b` via `#and` in `ctx.cur_region`.

@@ -5,17 +5,11 @@
 //! (`R9-05/aot-cli-stdio`, `design/03-06 §6.4`).
 
 import driver.oracle.{MainLimits, assert_parity, check_standalone_aot_size, main_limits_effective};
-
 import driver.s2_core.types.{DriverError, OptStats, PortCaps};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import kernel.value_types.{RecordEntry, ValArena, ValId, val_family_raw, val_record_raw, val_str, val_tuple};
-
 import resolve.deps.text.{int_to_str};
-
 import zir.arr.{get_str};
-
 import zir.ir.{ZirModule};
 
 /// Standard JIT execution result (`zed_driver::RunOutput`).

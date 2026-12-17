@@ -12,11 +12,8 @@
 //!   bit-identical to Rust `zed-opt`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import num.int.convert.{I128_MAX, I128_MIN, U64_MAX};
-
 import opt.vectorize.types.{
   SimdElemKind,
   SimdTargetSpec,
@@ -27,9 +24,7 @@ import opt.vectorize.types.{
   simd_isa_tag,
   simd_target_lanes_for,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{DomainSummary, EdgeFact, int_interval_is_inverted};
 
 /// Fail-closed bounds-check lowering classification (`BoundsCheckPlan`, `design/05-03 §6.4(4)`).

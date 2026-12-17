@@ -10,7 +10,6 @@
 //! `limbs.len == 0` (representing $0$) or its most significant limb `limbs[limbs.len - 1] > 0`.
 
 import num.consts.{ASCII_DIGIT_0, ASCII_DIGIT_9, BITS_16, BITS_64, DEC_BASE, DEC_CHUNK_DIGITS, POW2_16};
-
 import num.error.{Ord, ord_cmp_int};
 
 /// Bit width of one unsigned magnitude limb ($30$ bits).

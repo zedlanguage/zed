@@ -4,33 +4,19 @@
 //! `agent_api`, and `tooling_tests/merge_driver`, including negative and boundary controls.
 
 import agent_api.mcp_stdio.{mcp_parse_stdio_frame};
-
 import agent_api.repair_rpc.{rpc_hex8};
-
 import agent_review.codec.{int_to_dec};
-
 import agent_review.interval_probe.{IntervalAtom, apply_interval_atom, default_int_domain, exclude_point};
-
 import doc_cover.cover_mutate.{mutant_suppression_hash};
-
 import doc_cover.test_shrink.{prop_gen_int, prop_rng_new, shrink_int_to_min, shrink_list_sum_gt};
-
 import doc_cover.verdict_cache.{compute_alpha_zir_hash};
-
 import live_debug.nan_origin.{NanStage, nan_origin_to_json, nan_run_pipeline};
-
 import live_debug.provenance.{ProvNode, ProvStep, prov_format_fact_addr};
-
 import lsp_core.{lsp_parse_frame_header};
-
 import agent_api.semantic_diff.{UnitSnapshot, sdiff_alpha_unchanged_fast};
-
 import lsp_handlers.watch_probes.{wp_eval_probe_slice};
-
 import repl.parse.{rparse_cell_bytes};
-
 import sketchbook.vscode_proto.{vsp_decode_notification};
-
 import tooling_tests.merge_driver.{MergeItem, md_merge_units};
 
 local str_has_sub(hay: Utf8String, needle: Utf8String) -> bool {

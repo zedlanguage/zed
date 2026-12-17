@@ -7,7 +7,6 @@
 //! bytes.
 
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Reader,
   reader_byte,
@@ -20,14 +19,12 @@ import verify.codec.{
   reader_u32v,
   reader_uvarint,
 };
-
 import verify.stream_fuse_check_codec.{
   read_stream_bool,
   read_stream_opt_stage,
   read_stream_opt_witness,
   read_stream_order_tag,
 };
-
 import verify.stream_fuse_check_types.{
   ElideDistinctStep,
   OneSidedJoinStep,

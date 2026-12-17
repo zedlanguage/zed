@@ -15,7 +15,6 @@
 //! Complexity: $O(p + k)$ per plan for pattern size $p$ and $k$ emitted steps.
 
 import opt.egraph.cert.convert.{cert_node_with_children};
-
 import opt.egraph.cert.emit_core.{
   CertEmitter,
   em_cached_term,
@@ -28,33 +27,19 @@ import opt.egraph.cert.emit_core.{
   em_term_of,
   orient_edge,
 };
-
 import opt.egraph.cert.policy.{cj_ac_canon, cj_congruence, cj_rule};
-
 import opt.egraph.cert.term.{cn_ac_multi};
-
 import opt.egraph.cert.types.{CertEmitError, ce_err_is_ok, ce_err_ok};
-
 import opt.egraph.cert.witness.{CongruencePlan};
-
 import opt.egraph.cert.witness_fold.{raw_child_reps};
-
 import opt.egraph.cert.witness_rule.{RulePlan};
-
 import opt.egraph.cert.witness_rule_search.{MatchedPat, matched_pat_empty, var_index};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_raw_node};
-
 import opt.egraph.node.{ENode};
-
 import opt.egraph.proof_log.{ProofEdge};
-
 import ds.id.{fill_ints, set_int};
-
 import verify.egraph_verify.term.{self_equal_step};
-
 import zir.arr.{get_int};
 
 /// Materializes a congruence plan as one `Congruence` step, or a `Congruence` + `AcCanonicalize` chain

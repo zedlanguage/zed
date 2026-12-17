@@ -14,7 +14,6 @@
 //! lookup, plus the cost of the emitted proofs.
 
 import opt.egraph.cert.convert.{cert_node_with_children};
-
 import opt.egraph.cert.emit_core.{
   CertEmitter,
   em_chain_steps,
@@ -24,11 +23,8 @@ import opt.egraph.cert.emit_core.{
   em_step_into,
   em_term_of,
 };
-
 import opt.egraph.cert.emit_edges.{em_node_path_ensuring};
-
 import opt.egraph.cert.policy.{cj_ac_canon, cj_congruence};
-
 import opt.egraph.cert.types.{
   CertEmitError,
   ce_err_egraph,
@@ -38,33 +34,19 @@ import opt.egraph.cert.types.{
   ce_err_not_equivalent,
   ce_err_ok,
 };
-
 import opt.egraph.cert.witness_fold.{class_rep};
-
 import opt.egraph.analysis.{eclass_data_empty};
-
 import opt.egraph.core.{EGraph, eg_find_imm};
-
 import opt.egraph.core_ops.{eg_node, eg_raw_node};
-
 import opt.egraph.extract.model.{ex_err_is_ok};
-
 import opt.egraph.extract.model_dag.{ExtractedDag, ExtractedNode, extracted_node_empty};
-
 import opt.egraph.extract.verify.{extracted_dag_is_postorder, verify_extracted_dag_acyclic};
-
 import opt.egraph.node.{ENode};
-
 import opt.egraph.node_limits.{eg_err_is_ok};
-
 import opt.egraph.node_ops.{enode_canonicalize_imm, enode_eq};
-
 import ds.id.{fill_ints, set_int};
-
 import ds.union_find.{uf_find_immutable};
-
 import verify.egraph_verify.term.{self_equal_step};
-
 import zir.arr.{get_int};
 
 /// Per-extracted-node bridging state (`ExtractedState`).

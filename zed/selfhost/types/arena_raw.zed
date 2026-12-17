@@ -4,13 +4,9 @@
 //! Mirrors `TypeArena::try_intern_raw_node` from `crates/zed-types/src/arena.rs`.
 
 import types.arena_hash.{type_node_eq, type_node_hash};
-
 import types.arena_mu_hooks.{compute_mu_meta, is_contractive_mu};
-
 import types.arena_node.{MuMeta, TypeArena, TypeId, TypeNode, arena_get};
-
 import types.arena_repr.{compute_node_carriers};
-
 import types.error.{TypeRefusal, refusal_capacity_overflow};
 
 /// Internal result carrying `(arena, id, pending_unfold)` during raw interning.

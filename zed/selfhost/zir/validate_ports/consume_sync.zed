@@ -4,17 +4,11 @@
 //! crates/zed-zir/src/validate_ports/consume_ctrl.rs
 
 import zir.arr.{OptInt, get_int};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{zir_node_outputs};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.port_ops.{is_store_txn_borrower, is_store_txn_consumer, port_sync_op_code};
-
 import zir.validate_ports.consume_checks.{check_exposed_outputs, check_slot_agreement};
-
 import zir.validate_ports.consume_types.{
   ConsumeState,
   ConsumeViolation,
@@ -25,7 +19,6 @@ import zir.validate_ports.consume_types.{
   read_ctx_record,
   read_ctx_spec_of,
 };
-
 import zir.validate_ports.state_graph_ext.{canon_val};
 
 /// Validates linear `mustConsume` operands on `#portCall(_, #sync)`.

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/order/check.rs
 
 import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
-
 import check.order.check_a.{
   check_chunk_by_method,
   check_filter_method,
@@ -13,25 +12,15 @@ import check.order.check_a.{
   check_sort_method,
   extract_call_arg_exprs,
 };
-
 import check.order.check_helpers.{extract_order_coll_shape};
-
 import check.order.check_slice.{check_range_arg_slice, check_slice_by_key_method, check_take_drop_method};
-
 import check.order.check_slice_a.{OrderCallCtx, wrap_order_atoms};
-
 import check.order.field_alg.{bytes_shape};
-
 import check.shared_s1.typed_ctx.{ResolvedCallArg};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// Checks built-in static-order sequence methods (`sort`, `sortBy`, `sortByDesc`, `chunkBy`, `sliceByKey`,

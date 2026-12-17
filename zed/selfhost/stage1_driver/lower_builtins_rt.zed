@@ -2,13 +2,9 @@
 //! (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
 
 import stage1_driver.ir_build.{irb_const_i64};
-
 import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_word};
-
 import stage1_driver.lower_frames.{Emit, LowerVal};
-
 import stage1_driver.s1_types.{S1Type, atom_tag_id};
-
 import stage1_driver.types.{CompileErr};
 
 /// Float unary operation codes matching `s1_f64_bits_unary` in `rt_shim.c`.

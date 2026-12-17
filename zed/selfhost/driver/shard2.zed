@@ -5,103 +5,54 @@
 //! `rt_compile_jit*`, `skills`, `test_runner`, `unit_link*`, `value_codec*`, and `workspace_*`.
 
 import driver.live_patch.{live_patch_self_check};
-
 import driver.middle_end.{compile_config_default, middle_end_report_new};
-
 import driver.middle_end.sm_fuse_pass.{sm_fuse_pass_can_run};
-
 import driver.middle_end.ump_interproc_sroa_pass.{ump_interproc_sroa_can_run};
-
 import driver.middle_end.ump_rc_spec_pass.{ump_rc_spec_can_run};
-
 import driver.oracle.{oracle_config_default, sanitize_oracle_tag};
-
 import driver.oracle.errs_norm.{normalize_any_canon, normalize_errs_set_canonical};
-
 import driver.oracle.fuel_bridge.{fuel_limits_new};
-
 import driver.oracle.tree_shake_bridge.{build_func_remap_from_reach};
-
 import driver.oracle.wire_norm.{normalize_canonical_typed};
-
 import driver.oracle_cli.{classify_cli_exit};
-
 import driver.oracle_opt.{ensure_proved_grade, r3_opt_oracle_config_default};
-
 import driver.oracle_port.{verify_port_replay_outputs};
-
 import driver.pin_ops.{find_hash_literal_span};
-
 import driver.pin_workflow.{check_blocking_pin_errors};
-
 import driver.pipeline.{build_config_new, check_zero_leaks, run_config_default};
-
 import driver.port_replay.{classify_continue_tier};
-
 import driver.port_replay.exec.{ReplayWaveStamp, mock_host_new, wave_stamp_cmp};
-
 import driver.prelude.{embedded_prelude_exports};
-
 import driver.prelude_scan.{might_reference_embedded_prelude};
-
 import driver.proof_discharge.{proof_discharge_smoke};
-
 import driver.proof_discharge.callsites.{relational_admission_new};
-
 import driver.proof_discharge.linear_ast.{lin_ast_alloc, lin_ast_arena_new};
-
 import driver.proof_discharge.solver.{split_linear_goals};
-
 import driver.r9_04b_pipeline.{r9_04b_driver_smoke};
-
 import driver.remarks.{remark_filter_as_str};
-
 import driver.replay_host.{port_recorder_new};
-
 import driver.rpc_split.{rpc_split_self_check};
-
 import driver.rt_compile_jit.{rt_jit_engine_new};
-
 import driver.rt_compile_jit.invoke.{host_default_target};
-
 import driver.rt_compile_jit.surface.{parse_and_admit_compile_expr};
-
 import driver.s2_core.types.{port_caps_deny_all};
-
 import driver.skills.{active_ring, find_skill_topic};
-
 import driver.test_runner.{format_test_args};
-
 import driver.unit_link.{overload_registry_is_empty};
-
 import driver.unit_link.build.{build_is_release_opt};
-
 import driver.unit_link.frontier.{compute_import_frontiers};
-
 import driver.unit_link.interp.{format_zed_str_lit};
-
 import driver.unit_link_map.{demangle_linker_text, linked_span_map_new};
-
 import driver.unit_link_shims.{overload_shim_registry_new};
-
 import driver.unit_link_ufcs.{build_mangle_table};
-
 import driver.value_codec.{format_val_canonical};
-
 import driver.value_codec_typed.{write_bytes_surface};
-
 import driver.workspace_atomic.{virtual_fs_new};
-
 import driver.workspace_diags.{reserved_ident_prefix};
-
 import driver.workspace_ext.{canonicalize_import_segs};
-
 import driver.workspace_fs.{find_ident_offset};
-
 import driver.workspace_loader.{package_config_default};
-
 import kernel.value_types.{val_arena_new, val_i64};
-
 import types.arena_intern.{arena_new};
 
 /// Runs a compact end-to-end smoke check verifying every Shard 2 subsystem links and evaluates cleanly.

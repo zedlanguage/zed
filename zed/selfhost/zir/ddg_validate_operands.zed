@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-zir/src/ddg_validate.rs
 
 import zir.ddg_rank.{VersionRank, version_rank_strictly_precedes};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.par_fork_io.{par_node_fwd_inputs};
 
 /// Reports whether a DDG validation step succeeded.

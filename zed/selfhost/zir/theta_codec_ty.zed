@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/theta_codec_ty.rs
 
 import zir.theta_validate.{ThetaError};
-
 import zir.arr.{concat_ints, slice_ints};
-
 import zir.bytes.{byte_list_to_str, int_to_le_bytes, le_bytes_to_uint, str_to_byte_list};
-
 import span.types.{u32_max};
 
 /// Maximum item count accepted by [reader_read_count] (`1 << 20 = 1,048,576`).

@@ -20,21 +20,13 @@ import domains.acyclic_lin_unary.{
   tighten_unary,
   update_bound_sum,
 };
-
 import domains.congruence.{Congruence, cong_add, cong_meet, cong_new, cong_singleton, cong_sub, cong_top};
-
 import domains.constraint.{CmpOp, LinearTerm};
-
 import domains.core_ds.{get_int};
-
 import domains.core_num.{default_crt_max_bits, floor_div, int_egcd, rem_positive};
-
 import domains.core_rat.{Rat, rat_add, rat_sub, rat_zero};
-
 import domains.interval.{Interval, iv_as_singleton, iv_eq, iv_is_empty};
-
 import domains.product.{dp_reduce};
-
 import domains.refusal.{DomainRefusal, refusal_modulus_overflow};
 
 /// Outcome of congruence or forest propagation.

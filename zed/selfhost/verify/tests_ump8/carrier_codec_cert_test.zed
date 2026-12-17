@@ -4,15 +4,10 @@
 //! distinct forged certificates fail-closed with exact `CarrierCodecCertError` variants.
 
 import hash.digest.{digest_eq, digest_zero};
-
 import intern.interner.{interner_new, sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.carrier_codec_cert.{CARRIER_CODEC_CERT_TAG, CarrierKind, FusionStageWitness};
-
 import verify.carrier_codec_cert_check.{verify_carrier_codec_cert, verify_carrier_codec_cert_body};
-
 import verify.tests_ump8.carrier_codec_cert_fixtures.{
   NO_LINK,
   STAGE_FUEL,
@@ -21,11 +16,8 @@ import verify.tests_ump8.carrier_codec_cert_fixtures.{
   mk_two_stage_fixture,
   resign_cert,
 };
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{Node, Region};
-
 import zir.ir_ops.{IdSpan};
 
 /// Tampered constant used to forge a pre/post ZIR structural digest (`255`).

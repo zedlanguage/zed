@@ -10,9 +10,7 @@
 //! call sites.
 
 import num.int.{I64_MAX, I64_MIN, int_from_zed};
-
 import span.types.{u32_max};
-
 import num.rat.{Rat, rat_new, rat_zero};
 
 local K = {

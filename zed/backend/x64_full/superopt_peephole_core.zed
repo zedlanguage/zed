@@ -3,19 +3,12 @@
 //! `BZHI`, `RORX`), and `@cryptosafe` DOIT `CMOVcc` into `lower.zed`. Pure (`PortCaps = []`).
 
 import x64_enc_consts.{WIDTH};
-
 import bytes_util.{append_ints, fits_i32, gi};
-
 import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, mk_inst};
-
 import ir.{IR, IrFunc, RegAllocPlan, ir_is_call};
-
 import isa_tiers.{FEAT, isa_has_features};
-
 import liveness.{compute_liveness};
-
 import par_copy.{emit1, load_gpr, store_gpr};
-
 import superopt.{
   BMI,
   x64_lower_add3,

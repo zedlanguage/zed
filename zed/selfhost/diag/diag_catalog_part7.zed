@@ -3,7 +3,6 @@
 //! parity across every field.
 
 import diag.diag_catalog_decode.{decode_rule_blob};
-
 import diag.diag_catalog_types.{RuleExplain};
 
 /// Encoded catalog rows `E_JOIN_NWAY_TOO_FEW` through `E_LINALG_SHAPE_MISMATCH` (11 rules).

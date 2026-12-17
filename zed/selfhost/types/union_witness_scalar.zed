@@ -4,33 +4,19 @@
 //! Mirrors `crates/zed-types/src/union_witness_scalar.rs` line-by-line.
 
 import domains.core_num.{rem_positive};
-
 import domains.core_rat.{Rat, rat_eq, rat_from_int};
-
 import domains.interval.{iv_hi, iv_lo};
-
 import domains.product.{IntDomain, idom_contains};
-
 import intern.interner.{StringInterner};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.dnf.{Dnf};
-
 import types.dnf.domain_parts.{diff_empty, float_preferred_keys, format_float_key, int_domain_empty_fallback};
-
 import types.dnf.indices.{symbol_text};
-
 import types.dnf.scalar_float.{FloatSet};
-
 import types.dnf_scalar.{IntSet, int_clause_empty};
-
 import types.error.{TypeRefusal};
-
 import types.float_domain.{FloatKind, KeyRange};
-
 import types.int_set.{IntSpan, int_span_contains};
-
 import types.union.witness_data.{TypeWitness, WitnessHints, witness_leaf};
 
 /// Fallible optional scalar [TypeWitness] result.

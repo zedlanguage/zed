@@ -8,19 +8,12 @@
 //! [scan_lower_ops_atomic](scan_lower_ops_atomic.zed).
 
 import zir.facts.{edge_fact_typed};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
-
 import zir.scan_lower_emitter.{ScanEmitter, scan_emitter_emit_prim};
-
 import zir.scan_lower_ext.{emit_ext_add, emit_ext_extremum, emit_float_extremum, emit_gamma_select};
-
 import zir.scan_lower_ext_types.{scalar_zir_type, uses_extended_carrier};
-
 import span.types.{Span};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Emits `min`/`max` of two scalars: IEEE-aware for floats, else a comparison plus a `Gamma` select.

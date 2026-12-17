@@ -6,15 +6,10 @@
 //! `verify.discharge.rung4_5`.
 
 import verify.discharge.expr_util.{ProvedOutcome, RungOutcome};
-
 import verify.discharge.rung4_5.{discharge_subgoal};
-
 import verify.discharge.rung4_util.{negate_cond, rung_cert};
-
 import verify.discharge.rung5_dl.{decide_ordered_decision_list};
-
 import verify.discharge.rung5_split.{IfSplitRes, split_earliest_if_iter};
-
 import verify.discharge.types.{
   CounterexampleWitness,
   DischargeConfig,
@@ -23,9 +18,7 @@ import verify.discharge.types.{
   RewriteLawSpec,
   StructuralRefusal,
 };
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.proof_kernel.hash.{expr_digest};
 
 /// Result of one iteration of the Rung 5 linear conditional-split loop.

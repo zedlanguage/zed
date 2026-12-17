@@ -15,9 +15,7 @@ import zir.ad_jvp.shared.{
   scalar_carrier_to_zir_type,
   scalar_carrier_two_const,
 };
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_emit_apply,
   vb_emit_const_ty,
@@ -26,7 +24,6 @@ import zir.ad_vjp.builder.{
   vb_expect_2,
   vb_expect_3,
 };
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   CotanVal,
@@ -36,15 +33,10 @@ import zir.ad_vjp.cotan.{
   cotan_map_get_with_ty,
   materialize_cotan,
 };
-
 import zir.ad_vjp.kink.{kink_emit_minmax_vjp_raw, kink_emit_primal_minmax};
-
 import zir.ad_vjp.op_ctx.{VjpCotanRes, emit_mul_term};
-
 import zir.ad_vjp.state.{RevCtx, VjpState, rev_ctx_primal, vjp_lookup_primal_math_func};
-
 import zir.ad_vjp.types.{MalformedOpErr, MissingMathErr, VjpError, vjp_config_not_diff_atom};
-
 import span.types.{Span};
 
 /// Fallible result pairing updated [VjpState] with a single emitted `ValueId`.

@@ -10,9 +10,7 @@ import syntax.user_grammar.charset.{
   charset_intersects,
   charset_union,
 };
-
 import syntax.user_grammar.error.{GrammarVerifyError, is_no_verify_err};
-
 import syntax.user_grammar.ir.{
   GExprId,
   GrammarFacet,
@@ -22,15 +20,10 @@ import syntax.user_grammar.ir.{
   spec_item_facets,
   spec_sym_str,
 };
-
 import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx, DisjointFrame, overlap_err, push_item_children};
-
 import syntax.user_grammar.verify_disjoint_lr.{check_choice_alts};
-
 import syntax.user_grammar.verify_disjoint_seq.{disjoint_seqs};
-
 import syntax.user_grammar.verify_rule_index.{rule_index_lookup};
-
 import syntax.user_grammar.verify_sets.{compute_prefix_shape, prefix_shapes_disjoint};
 
 /// Checks emission-disjointness for ordered choices, optional/repeated items, LR extensions,

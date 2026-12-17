@@ -3,35 +3,20 @@
 //! Mirrors: crates/zed-check/src/elab/lower_unit_rw.rs
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import num.float.{canon_f64_from_bits};
-
 import num.float32.{canon_f32_from_bits};
-
 import num.int.{int_to_zed};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp};
-
 import check.elab.{ElabError};
-
 import check.s4_core.check_facets.{RwConst, RwOp, UnitRewrite, rw_op_yields_bool};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_selected_call, typed_unit_rewrite};
-
 import check.s4_core.util.{get_int_or};
 
 /// Unit-rewrite worklist steps.

@@ -1,7 +1,6 @@
 //! Canonical CFG Low-ZIR control-flow, FP, and multi-arg call program builders (`PortCaps = []`).
 
 import ir.{IrFunc, vty_f64, vty_i64, vty_void, vty_word_pair};
-
 import isa_tiers.{fill_i, tier_armv8_4_dit};
 
 /// Builds a baseline `IrFunc` helper with default full ARMv8.4-DIT feature mask and empty tables.

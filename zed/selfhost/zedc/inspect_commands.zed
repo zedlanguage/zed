@@ -4,9 +4,7 @@
 //! Mirrors: crates/zedc/src/inspect_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.diag_catalog.{all_rules, lookup_rule, render_all_rules_json};
-
 import diag.diag_catalog_types.{rule_explain_render_json, rule_explain_render_plain};
-
 import diag.target_blocker.{
   TargetBlocker,
   target_blocker_new,
@@ -14,9 +12,7 @@ import diag.target_blocker.{
   target_blocker_stage_as_str,
   target_blocker_with_required_mode,
 };
-
 import zedc.commands.{CliOptLevel};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_obj,
@@ -27,9 +23,7 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{eq_ascii_ci, str_join, str_to_ascii_lower};
-
 import zedc.pure_zed_cmd.{
   parse_explicit_release_triple,
   render_release_target_check,

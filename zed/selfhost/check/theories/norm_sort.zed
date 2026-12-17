@@ -16,9 +16,7 @@ import check.theories.expr.{
   theory_unary,
   theory_unop_tag,
 };
-
 import check.theories.norm_sort_cmp.{cmp_int_ord, cmp_theory_expr_total, hash_val, mix64, rotl64};
-
 import intern.interner.{SymId};
 
 /// Bit shift for separating expression kind tags from symbol/operator IDs.

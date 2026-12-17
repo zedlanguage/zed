@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/emit.rs
 
 import codegen.c_abi.error.{CLayoutError};
-
 import codegen.c_abi.layout.{LayoutCache, layout_cache_get};
-
 import codegen.c_abi.prim.{c_prim_tag};
-
 import codegen.c_abi.target.{field_endian_tag};
-
 import codegen.c_abi.types.{
   CEnumVariant,
   CFieldDef,
@@ -25,7 +21,6 @@ import codegen.c_abi.types.{
   c_type_arena_get,
   hfa_base_tag,
 };
-
 import hash.hasher.{Hasher};
 
 /// Default empty [FieldLayout] for unreachable bounds fallback.

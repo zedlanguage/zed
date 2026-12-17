@@ -7,19 +7,12 @@
 //! Rust's `unwrap_or(ValueId(0))` fallbacks for absent `Option<ValueId>` arguments are kept.
 
 import zir.facts.{ZirType};
-
 import zir.rec.emit_types.{EulerTypes, pure_fact};
-
 import zir.rec.emitter.{RecEmitter, rec_emit_apply, rec_emit_const, rec_emit_prim};
-
 import zir.rec.types.{EulerTourPlan, EulerVariantSpec};
-
 import intern.interner.{SymId, sym_id};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Rebuilds the variant's tagged value from its payload slots, mapped slots, and popped children (Rust

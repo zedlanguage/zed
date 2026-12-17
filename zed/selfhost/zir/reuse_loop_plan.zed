@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop.rs
 
 import zir.ir.{ZirModule};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_liveness.{analyze_liveness};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_reuse.layout_infer.{infer_value_layouts};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.reuse_loop_codec.{compute_reuse_loop_digest};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_escape.{analyze_frame_callables_with_liveness};
-
 import zir.reuse_loop_pair.{classify_reuse_sites, scrub_frame_callable_reuses};
-
 import zir.reuse_loop_types.{ReuseLoopPlan, TrmcLoweredFunc, compute_stats};
-
 import zir.reuse_loop_verify.{verify_reuse_loop_plan};
-
 import zir.validate.{validate_module};
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner};
 
 /// Computes a verified reuse-loop plan and the scrubbed RC plan for [m], with no TRMC witnesses (Rust

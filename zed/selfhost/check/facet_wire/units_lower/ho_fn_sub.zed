@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/facet_wire/units_lower/ho_fn_sub.rs
 
 import check.facet_wire.units_lower.rewrites.{extract_lambda_ho_units};
-
 import check.facet_wire.units_lower.ho_fn.{
   E_HO_UNIT_MISMATCH,
   HoCalleeSlots,
@@ -18,29 +17,17 @@ import check.facet_wire.units_lower.ho_fn.{
   opt_graded,
   opt_numeric_ok,
 };
-
 import check.facet_wire.units_lower.sigs.{UnitWalkShared};
-
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.unit_check.model.{describe_opt_graded, fn_param_subtype_ok, fn_return_subtype_ok};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.ext_intern as dom_it;
-
 import domains.units.types.{GradedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{ExprId};
 
 /// Formats a parameter unit-subtyping error diagnostic.

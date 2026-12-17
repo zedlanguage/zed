@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/gen/bounds_prop_ext.rs
 
 import check.gen.boundary_expr.{extract_const_i64};
-
 import check.s5a_core.types_aux.{CollectionOp};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{
   DomainSummary,
   EdgeFact,
@@ -20,11 +15,8 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Sound runtime upper bound (`1 << 60`) for any in-memory collection `.len`/`.count` on 64-bit targets.

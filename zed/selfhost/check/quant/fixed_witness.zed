@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/quant/fixed_witness.rs
 
 import check.shared_s1.arr.{s1_int_to_str, s1_join_strs, s1_set_bool, s1_set_int};
-
 import check.shared_s1.error_bounds_a.{e_fixed_overflow};
-
 import check.shared_s1.rat_fmt.{crat_abs, crat_is_positive, crat_le, crat_lt, crat_to_string};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import domains.core_rat.{Rat, rat_is_negative, rat_mul, rat_zero};
-
 import span.types.{Span};
-
 import types.quant.fixed.{FixedSpec, fixed_spec_display, fixed_spec_max_rat, fixed_spec_min_rat};
 
 /// Bounded input payload for `#input` in [FixedExpr].

@@ -11,9 +11,7 @@
 //!   targets.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import opt.vectorize.slp_plan_core.{
   SlpPack,
   SlpPackOp,
@@ -25,7 +23,6 @@ import opt.vectorize.slp_plan_core.{
   slp_pack_op_from_tag,
   slp_pack_op_tag,
 };
-
 import opt.vectorize.types.{
   SimdTargetSpec,
   VecError,
@@ -34,19 +31,12 @@ import opt.vectorize.types.{
   simd_target_lanes_for,
   slp_plan_domain,
 };
-
 import zir.arr.{get_int, sort_dedup_ints, sort_ints};
-
 import zir.error_show.{zir_error_show};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.ir_ops.{PrimOp, id_span_empty};
-
 import zir.remap.{NodeRemapInfo, zir_cert_is_affine};
-
 import zir.validate.{validate_module};
 
 /// Mutable accumulator threaded across SLP region buckets.

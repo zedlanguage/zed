@@ -2,21 +2,13 @@
 //! (`cost_check/derive_finish`, `where_refine/normalize_float`, `member_res`, and `error_bounds`).
 
 import check.cost_check.derive_finish.{finish_block_costs, finish_seq};
-
 import check.cost_check.derive_size.{DerivedCost, dc_const_one};
-
 import check.error_bounds.{ext_float_abs_floor, ext_float_unit_roundoff};
-
 import check.member_res.{member_res_table_get, member_res_table_insert, member_res_table_new};
-
 import check.where_refine.normalize_float.{float_finite_domain, try_apply_float_cmp};
-
 import domains.low_float.{FloatFormat};
-
 import intern.interner.{SymId};
-
 import num.int.{Int};
-
 import types.arena.{ty_arena_new, ty_float};
 
 /// IEEE-754 `f64` bit representation of `1.0`.

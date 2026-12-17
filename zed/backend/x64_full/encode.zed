@@ -5,11 +5,8 @@
 //! encoding to `encode_simd.zed`. Pure module (`PortCaps = []`).
 
 import bytes_util.{EXT_OP, fits_i32, fits_i8, fits_u32, push_u32, push_u64};
-
 import encode_simd.{calc_modrm_rr, emit_modrm_mem, enc_bmi_ext, enc_simd_ext, enc_sse2, push_opt_rex, reg_ok};
-
 import inst.{OP, REG, X64Inst};
-
 import x64_enc_consts.{MODRM, OPC, OPC_0F, PFX, REGBITS, REX, SIB, WIDTH};
 
 local emit_modrm_sib(buf: [int], reg: int, base: int, index: int, scale: int, disp: int) -> [int] {

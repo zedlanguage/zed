@@ -3,16 +3,13 @@
 //! Mirrors: crates/zed-verify/src/trace_order_tier3.rs
 
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_arith.{
   zir_empty_node,
   zir_empty_region,
   zir_empty_value_def,
   zir_inputs_or_empty,
 };
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
 
 /// Returns `true` iff [value] originates as an output of node [target].

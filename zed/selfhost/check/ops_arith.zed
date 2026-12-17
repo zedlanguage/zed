@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/ops.rs
 
 import check.ops_num.{extract_float_domain, extract_int_domain, synth_float_arith, synth_int_pow_arena};
-
 import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag};
-
 import check.s5b_core.env.{TypeEnv, env_is_disjoint, env_is_subtype};
-
 import check.s5b_core.types_base.{DivZeroOrigin};
-
 import domains.congruence.{cong_top};
-
 import domains.interval.{iv_as_singleton, iv_at_least, iv_is_empty, iv_meet, iv_rem_euclid};
-
 import domains.product.{
   IntDomain,
   idom_add,
@@ -25,15 +19,10 @@ import domains.product.{
   idom_sub,
   idom_top,
 };
-
 import intern.interner.{StringInterner, interner_get};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{
   arena_array,
   arena_array_len,
@@ -43,13 +32,9 @@ import types.arena_ctors.{
   arena_int_interval,
   arena_int_singleton,
 };
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.float_domain.{float_domain_kind, float_kind_eq};
-
 import types.subtype.{is_subtype};
 
 /// Maximum exponent evaluated by constant integer exponentiation.

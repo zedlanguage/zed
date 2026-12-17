@@ -10,19 +10,12 @@ import driver.agent_edit_verify.{
   pat_last_matches,
   type_last_matches,
 };
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.sort.{AppliedRun, ByteEdit};
-
 import driver.s1_core.text.{str_split_once};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import resolve.model.{DefInfo, OverloadSet, Resolution, UnitId};
-
 import span.types.{FileId};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat_span, arena_type_span};
 
 /// Exact originating source identity `(file, start, end)` of a user-unit definition.

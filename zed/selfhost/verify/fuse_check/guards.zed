@@ -5,9 +5,7 @@
 //! `#loadParam` alias resolution.
 
 import intern.interner.{SymId};
-
 import verify.fuse_check.error.{FuseCheckError};
-
 import verify.fuse_check.guards_base.{
   const_i64_val_core,
   lambda_arity_core,
@@ -17,23 +15,14 @@ import verify.fuse_check.guards_base.{
   resolve_region_param_alias_core,
   static_failure_atom_core,
 };
-
 import verify.fuse_check.guards_safe.{check_region_fuse_safe_impl};
-
 import verify.fuse_check.guards_type.{type_admits_atom};
-
 import verify.fuse_check.index.{VerifyIndex, idx_producer};
-
 import verify.fuse_check.index_base.{collect_child_regions, node_outs};
-
 import verify.fuse_check.purity_prim.{node_pure_total_with_tables};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.facts.{ZirType, edge_fact_unknown};
-
 import zir.ir.{Region, ZirModule};
 
 /// Internal state when scanning a single region for impure barriers in [first_impure_node].

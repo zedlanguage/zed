@@ -12,9 +12,7 @@ import check.algebras.ast_check_walk_a.{
   lower_named_algebra_type,
   validate_div_alg_unit,
 };
-
 import check.algebras.laws.{embed_same_carrier};
-
 import check.algebras.model.{
   AlgebraType,
   DivisionAlgebraKind,
@@ -23,35 +21,20 @@ import check.algebras.model.{
   div_alg_rank,
   e_alg_invalid_op,
 };
-
 import check.algebras.ops_a.{opt_unit_eq, unit_mismatch_diag};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{diag_error};
-
 import domains.interval.{Interval, iv_eq};
-
 import domains.units.ext_intern as unit_it_m;
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_ty};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{FieldUpdate, MatchArm, RecordField};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.ty_pat.{TypeArg};
 
 /// Local alias for unit `StringInterner`.

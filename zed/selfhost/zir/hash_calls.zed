@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-zir/src/hash.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.scc_dead_scan.{all_child_regions};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{NodeKind};
-
 import ds.graph.{
   DiGraph,
   DiGraphBuilder,
@@ -18,9 +14,7 @@ import ds.graph.{
   digraph_builder_build,
   digraph_builder_with_nodes,
 };
-
 import ds.id.{fill_ints, node_id, set_int};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 /// Returns the callee of a direct call node, or `-1` for any other node kind.

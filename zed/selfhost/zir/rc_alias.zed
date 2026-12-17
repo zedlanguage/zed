@@ -10,7 +10,6 @@
 //!    branch yields a statically `#unique` value.
 
 import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
-
 import zir.ir.{
   Node,
   Region,
@@ -21,25 +20,15 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, NodeKind};
-
 import zir.prim_meta.{prim_produces_unique};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs, value_needs_rc};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_model.{ModuleRcPlan, RcOp, RegionRcPlan, rc_plan_alias, region_rc_plan_empty};
-
 import zir.rc_plan.{OwnershipMode};
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import intern.interner.{sym_id};
 
 /// Returns `true` iff [a] is `#unknown`.

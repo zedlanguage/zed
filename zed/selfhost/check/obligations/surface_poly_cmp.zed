@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/obligations/surface_poly.rs
 
 import check.contracts.require.{integer_domain};
-
 import check.obligations.surface_poly.{
   Poly,
   SurfaceEvalOutcome,
@@ -14,7 +13,6 @@ import check.obligations.surface_poly.{
   poly_parse_mono,
   poly_sub,
 };
-
 import domains.interval.{
   Interval,
   iv_add,
@@ -26,13 +24,9 @@ import domains.interval.{
   iv_singleton,
   iv_top,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat, arena_ty};
-
 import syntax.ast.expr_ops.{BinOp, Param};
-
 import syntax.ast.ids.{ExprId, PatId, TypeId};
 
 /// Maximum unsigned 8-bit integer value (`255`).

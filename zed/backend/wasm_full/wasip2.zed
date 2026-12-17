@@ -1,12 +1,10 @@
 import consts.{WASM_HDR};
-
 //! WASI Preview 2 Component Model binary wrapper (`0x00 0x61 0x73 0x6D 0x0D 0x00 0x01 0x00`),
 //! capability-scoped `wasi:cli/stdout`, `wasi:clocks/monotonic-clock`, and `wasi:random/random` interface
 //! imports with Canonical ABI `canon lower` / `canon lift` metadata, plus the standalone browser Zed0
 //! micro-compiler Wasm bundle emitter (`PortCaps = []`).
 
 import leb128.{append_bytes, decode_uleb32, get_byte, push_uleb_unchecked};
-
 import sections.{
   VAL_I32,
   VAL_I64,
@@ -24,7 +22,6 @@ import sections.{
   validate_core_module,
   wasm_core_header,
 };
-
 import wasip2_browser.{browser_zed0_self_check, eval_expr_wasm};
 
 /// Structured validation failure atoms returned by [validate_component_binary].

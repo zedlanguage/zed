@@ -12,13 +12,9 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId, node_id};
-
 import ds.scc.{tarjan_scc};
-
 import stage.bta.hints.{RegionSubtreeSummary, RegionTreeMeta, region_subtree_merge, region_subtree_pure};
-
 import stage.bta.types.{
   BtaSeeds,
   FuncBtaSummary,
@@ -27,15 +23,10 @@ import stage.bta.types.{
   value_bta_normalized,
   value_bta_static,
 };
-
 import stage.core_arr.{int_set_from_list, get_int_or, u32_sentinel};
-
 import zir.ffi_meta_mod.{zir_is_foreign_import};
-
 import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
 
 /// Perceus `RC=1` replacement on `[RegionSubtreeSummary]`.

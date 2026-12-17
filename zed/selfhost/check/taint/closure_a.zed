@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/taint/closure.rs
 
 import check.taint.bind_helpers_a.{record_def_var_taint, record_value_bind_taint};
-
 import check.taint.eval.{eval_expr_tree};
-
 import check.taint.flow_worklist.{join_summary, resolve_all_sink_and_fn_flows, summary_changed};
-
 import check.taint.hof_carry.{lambda_param_key};
-
 import check.taint.hof_carry_a.{record_def_outer_capture};
-
 import check.taint.lattice_a.{taint_set_clean, taint_set_is_clean, taint_set_join};
-
 import check.taint.param_mask.{
   ParamMask,
   outer_captures_empty,
@@ -26,11 +20,8 @@ import check.taint.param_mask.{
   param_mask_to_u64_saturated,
   param_mask_union,
 };
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{CallableMeta, TaintSummary, sentinel_param_taint_info, taint_summary_clean};
-
 import check.taint.transfer_a.{
   TaintVal,
   extract_secret_subset,
@@ -39,15 +30,10 @@ import check.taint.transfer_a.{
   taint_val_strip_param_masks,
   taint_val_with_param_bit,
 };
-
 import ds.graph.{DiGraph, digraph_successors};
-
 import ds.id.{NodeId};
-
 import hash.digest.{digest_zero};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
 
 /// Resolves all Phase-1 local/top-level callable and sink value flows to fixed point.

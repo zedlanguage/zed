@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/gen/widen.rs
 
 import check.gen.loop_init_bind.{widen_carrier_type};
-
 import types.arena_ctors.{
   arena_array,
   arena_atom,
@@ -14,13 +13,9 @@ import types.arena_ctors.{
   arena_range,
   arena_set,
 };
-
 import types.arena_node.{ArenaId, TypeArena, TypeId, arena_carriers, arena_get};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.carrier.{
   CarrierMask,
   carrier_from_bit,
@@ -28,7 +23,6 @@ import types.carrier.{
   carrier_mask_is_empty,
   carrier_mask_union,
 };
-
 import types.subtype.{is_subtype};
 
 /// Compound container wrapper tag for round-0 structural joining.

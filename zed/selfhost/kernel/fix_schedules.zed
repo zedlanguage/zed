@@ -7,17 +7,11 @@
 //! Mirrors: crates/zed-kernel/src/fix.rs
 
 import hash.util.{SplitMix64, splitmix64_new};
-
 import kernel.eval_hooks.{EvalHooks, call_attempt_definedness_key};
-
 import kernel.eval_state.{EvalSession};
-
 import kernel.eval_types.{DefinednessSpec, EvalBreak};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.fix_tx.{session_insert_defined_entry, session_lookup_defined_entry};
-
 import kernel.fix_waiter.{
   CommittedPortBatch,
   WaiterGraph,
@@ -26,9 +20,7 @@ import kernel.fix_waiter.{
   waiter_graph_new,
   waiter_graph_register_deferred,
 };
-
 import kernel.port.{BufferedPush};
-
 import kernel.value_types.{FamilyId, ValId};
 
 /// Result of running one definedness `fix` schedule over a demanded cone.

@@ -4,19 +4,12 @@
 //! Mirrors `crates/zed-domains/src/units/prelude.rs` line-for-line in pure `DotAssign` Zed.
 
 import domains.units.def.{UnitDef, UnitSpelling, unit_def_base, unit_def_derived};
-
 import domains.units.expand.{reg_ensure_expanded, reg_verify_lookalike_collision_free};
-
 import domains.units.ext_intern.{StringInterner, SymId, interner_intern};
-
 import domains.units.prelude_ext.{extra_scaled_defs, rat_i};
-
 import domains.units.prefix.{OptStr, opt_str_none, opt_str_some};
-
 import domains.units.registry.{UnitRegistry, reg_axis_of, reg_lookup_name, reg_new};
-
 import domains.units.registry_register.{reg_register_def, reg_register_spelling};
-
 import domains.units.types.{UnitAxisId, UnitError};
 
 /// Normative count of physical unit spellings in the prelude (`§4.4` rule 3: `877`).

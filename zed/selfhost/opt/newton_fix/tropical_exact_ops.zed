@@ -9,13 +9,9 @@
 //!   `max_scc_dim` caps, and fails closed with `#overflow` on sticky `#trop128Overflow`.
 
 import opt.newton_fix.poly.{NewtonConfig, NewtonError, NewtonSolveOut, PolySystem};
-
 import opt.newton_fix.semiring.{SemiVal, SemiringKind};
-
 import opt.newton_fix.solver.{solve_kleene_naive, solve_newton};
-
 import opt.newton_fix.solver_ops.{kleene_star_matrix_tropical_i128};
-
 import opt.newton_fix.tropical_exact.{lift_system, project_trop128};
 
 /// Computes exact Kleene star closure of a validated signed-tropical matrix via `#trop128` lifting.

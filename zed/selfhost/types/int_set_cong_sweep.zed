@@ -7,23 +7,14 @@
 //! witnesses (`#ok(false)`).
 
 import domains.bound.{Bound, bound_gt, bound_le, bound_lt};
-
 import domains.congruence.{Congruence, cong_contains};
-
 import domains.finite_set.{FiniteSet, fs_contains};
-
 import domains.injective.types_ops.{sort_ints};
-
 import domains.interval.{iv_as_singleton, iv_closed, iv_is_empty};
-
 import domains.product.{dp_reduce};
-
 import types.error.{TypeRefusal};
-
 import types.int_set.{IntSpan};
-
 import types.int_set_cong_seg.{IntDiffRes, dedup_congruences, uniform_segment_covered};
-
 import types.int_set_cover_sweep.{SpanCongEntry};
 
 /// Coordinate sweep event entering (`is_enter == true`) or leaving a partial negative span.

@@ -5,29 +5,17 @@
 //! closure-free data handles.
 
 import kernel.coll_store.{CollStore};
-
 import kernel.error.{BuiltinAtoms};
-
 import kernel.eval_hooks.{EvalValRes};
-
 import kernel.eval_lite.{eval_hooks_lite, eval_session_eval_lite, eval_session_eval_raw_lite};
-
 import kernel.eval_state.{eval_session_new, eval_session_with_families};
-
 import kernel.eval_types.{EvalConfig, eval_config_default};
-
 import kernel.family.{FamilyArena, family_is_unbounded};
-
 import kernel.family_demand.{demand_lookup};
-
 import kernel.port.{memory_ports_new};
-
 import kernel.term.{TermArena};
-
 import kernel.tests.probe_eval_util.{ctx_int, ctx_new, ctx_sym, ctx_term};
-
 import kernel.value_coll_sort.{val_family_get};
-
 import kernel.value_types.{
   FamilyEntry,
   FamilyId,
@@ -39,7 +27,6 @@ import kernel.value_types.{
   val_get,
   val_i64,
 };
-
 import num.int.convert.{int_to_i64};
 
 /// Pure closure-free pre-built evaluator AST and arenas constructed outside timed closures.

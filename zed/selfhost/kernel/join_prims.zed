@@ -7,21 +7,13 @@
 //! Mirrors: crates/zed-kernel/src/join_prims.rs
 
 import kernel.coll_store.{CollRes, CollStore, coll_from_val_res};
-
 import kernel.error.{BuiltinAtoms, KernelError, OptInterner, OptVal, opt_val_none, opt_val_some};
-
 import kernel.remap_prims.{MatEntriesRes, materialize_coll_entries};
-
 import kernel.scan_prims.{expect_i64};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_ord.{cmp_keys_opt, sort_family_entries};
-
 import kernel.value_types.{
   FamilyEntry,
   ValArena,
@@ -32,7 +24,6 @@ import kernel.value_types.{
   val_is_atom,
   val_tuple,
 };
-
 import num.error.{Ord, ord_is_eq, ord_is_lt};
 
 /// `Join3` bitmask flag: custom handlers present (`1024`).

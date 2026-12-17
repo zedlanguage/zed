@@ -9,15 +9,10 @@
 //!   rollback.
 
 import check.s5b_core.types_base.{DeadBranchEntry, DeadBranchTable, dead_branch_restore_root};
-
 import domains.product_scalar.{ScalarDomain};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Snapshot handle returned by [tx_begin] and consumed by commit or rollback operations.

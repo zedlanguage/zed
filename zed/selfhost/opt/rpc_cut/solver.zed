@@ -10,9 +10,7 @@
 //! - [solve_rpc_cut] returns the unique minimal minimum-cut partition sorted by `cut_edge_cmp`.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import hash.digest.{digest_zero};
-
 import opt.rpc_cut.dinic.{
   dinic_add_directed,
   dinic_add_undirected,
@@ -21,7 +19,6 @@ import opt.rpc_cut.dinic.{
   dinic_new,
   dinic_reachable_from,
 };
-
 import opt.rpc_cut.model.{
   CutDirection,
   CutEdge,
@@ -40,7 +37,6 @@ import opt.rpc_cut.model.{
   rpc_graph_validate,
   sat_add_u64,
 };
-
 import zir.arr.{get_bool, get_int};
 
 /// Uncuttable edge hard-constraint class (`0` = cuttable, `1` = secret, `2` = capability, `3` = non-ser).

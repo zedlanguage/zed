@@ -5,11 +5,8 @@
 //! over live `ZirModule` and `zir.facts_repr.edge_fact_value_repr`.
 
 import intern.interner.{SymId, sym_id};
-
 import opt.laws.clone.{node_span, set_region_results};
-
 import opt.laws.group_a1.{collect_prim_nodes};
-
 import opt.laws.guards.{
   debug_filter_allows,
   is_pure_total_lambda_val,
@@ -17,9 +14,7 @@ import opt.laws.guards.{
   type_admits_atom,
   value_non_atom_pure,
 };
-
 import opt.laws.index.{ModuleIndex, RegionNodePair, idx_is_single_use, idx_producer, idx_remap_of};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -30,7 +25,6 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{
   batch_create_region,
   batch_emit_apply_indirect,
@@ -39,25 +33,15 @@ import opt.laws.index_emit.{
   batch_emit_node,
   batch_emit_prim,
 };
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, ZirRecordField, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Applies Law 25 to every `#mapGet` (`apply_lookup_through_group`).

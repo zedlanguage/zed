@@ -16,23 +16,14 @@ import zir.contify_types.{
   PlannedContify,
   TailCallSite,
 };
-
 import zir.contify_types_ops.{rid_idx, vid_idx};
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.keypath.{KeyStep, ValueKeyPath, keypath_from_steps, origin_synthetic};
-
 import zir.par_fork.{ParForkPlan};
-
 import zir.remap.{NodeRemapInfo};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{sort_dedup_ints};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// `O(R + E log E)` Euler-tour reachability index over the tail-lowering forest so the rewriter peels

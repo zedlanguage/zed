@@ -3,20 +3,15 @@
 //! Mirrors: crates/zed-check/src/inexact/eval_finish.rs
 
 import check.inexact.ast_parse.{ast_type_is_float, type_float_kind};
-
 import check.inexact.ast_parse_a.{
   ParsedPrecisionAnnot,
   ast_type_is_quant,
   extract_type_precision,
   parsed_type_precision_default,
 };
-
 import check.inexact.diag.{diag_precision_invalid_approx, diag_precision_leak};
-
 import check.inexact.eval_stmt_a.{EvalState, pop_val, record_expr_val};
-
 import check.inexact.lattice.{PrecisionTable};
-
 import check.inexact.lattice_a.{
   PrecisionLevel,
   origin_arena_push_site,
@@ -24,23 +19,14 @@ import check.inexact.lattice_a.{
   precision_join,
   precision_le,
 };
-
 import check.inexact.transfer_a.{TransferCtx, ValInfo, val_info_exact, val_info_join};
-
 import check.shared_s1.typed_ctx.{PunSite, typed_def_ty};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Maximum parameter bit index tracked in inexact-flow bitmasks.

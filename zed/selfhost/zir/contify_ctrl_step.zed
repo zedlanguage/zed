@@ -5,7 +5,6 @@
 //! `step_lambda`, `step_tail_indirect_apply`, `inline_single_call_tail`, `lower_group_tail_call`).
 
 import zir.builder_emit.{builder_emit_load_param, builder_emit_return};
-
 import zir.contify_ctrl.{
   rewriter_collect_lambda_param_bindings,
   rewriter_collect_real_args,
@@ -13,22 +12,16 @@ import zir.contify_ctrl.{
   rewriter_map_node_inputs,
   rewriter_remap_node_out_facts,
 };
-
 import zir.contify_dispatch_loop.{rewriter_push_theta_loop};
-
 import zir.contify_lower.{exit_table_is_direct};
-
 import zir.contify_lower_emit.{rewriter_emit_exit_for_group_call};
-
 import zir.contify_meta_rw.{rewriter_is_contified_lambda_val, rewriter_peel_exit_for_group};
-
 import zir.contify_region_ops.{
   make_param_specs,
   pair_params,
   rewriter_bind_old_outputs,
   rewriter_direct_exit_for_region,
 };
-
 import zir.contify_rewrite_types.{
   DeliverTarget,
   LambdaFinish,
@@ -44,19 +37,12 @@ import zir.contify_rewrite_types.{
   rewriter_record,
   rewriter_src_region_params,
 };
-
 import zir.contify_types.{ContifyDecision, ContifyPlanEntry, OptMemberGroup, OptValueId, ValFlow};
-
 import zir.contify_types_ops.{lookup_lambda};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{zir_node_inputs};
-
 import zir.arr.{set_opt_int, slice_ints};
-
 import span.types.{Span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns the first remapped output fact of source node [nid], or the unknown fact.

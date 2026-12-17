@@ -2,11 +2,8 @@
 //! dispatch helpers for the pure-Zed live web server engine (`zed/lib/net/server_conn.zed`, `PortCaps = []`).
 
 import net.http1.{http1_find_header, http1_request_body, http1_serialize_response};
-
 import net.http1_multipart.{http1_extract_boundary, http1_parse_multipart, http1_stream_upload_stats};
-
 import net.http2.{H2Conn, h2_conn_new};
-
 import net.http_types.{
   ByteSpan,
   HttpHeader,
@@ -18,9 +15,7 @@ import net.http_types.{
   http_bytes_starts_with,
   http_str_bytes,
 };
-
 import net.router.{Router, StaticEntry, http_compress_response, router_match, router_method_id, static_serve};
-
 import net.websocket.{WsDelivery, WsRoom};
 
 /// Default server configuration constants grouped in a total atom-keyed constant map.

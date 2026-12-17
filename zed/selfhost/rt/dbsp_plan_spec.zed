@@ -5,7 +5,6 @@
 //! consume a node index, and ports are named `in<k>` / `out<k>`.
 
 import rt.dbsp.{DbspError};
-
 import rt.dbsp_plan.{
   AddOp,
   CompiledDbspPlan,
@@ -23,7 +22,6 @@ import rt.dbsp_plan.{
   plan_builder_output,
   plan_builder_push,
 };
-
 import rt.rt_core_io_ports_rvc_owned.{int_to_dec};
 
 /// Width in `int` words of one plan spec record.

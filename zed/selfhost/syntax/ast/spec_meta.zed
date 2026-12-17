@@ -6,11 +6,8 @@
 //! vectors; Zed keeps them as maps keyed by declaration handle.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Algebraic law entry nested inside a `struct` declaration.

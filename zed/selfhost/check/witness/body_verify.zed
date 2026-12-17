@@ -4,43 +4,24 @@
 //! Mirrors: crates/zed-check/src/witness/body_verify.rs
 
 import check.lit.{eval_const_int, lower_builtin_type_name};
-
 import check.witness.diag.{format_witness_val};
-
 import check.witness.domain.{build_coord_domains};
-
 import check.witness.extract.{extract_key_expr};
-
 import check.witness.types_ctx.{InjectiveFnInfo, WitnessContext};
-
 import domains.bound.{Bound};
-
 import domains.injective.{check_injective};
-
 import domains.injective.types.{FacetProofGrade};
-
 import domains.interval.{iv_closed, iv_is_empty};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena.{ty_arena_new};
-
 import types.arena_ctors.{arena_int_interval, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Outcome of verifying a surface `@injective` or `@bijective` function body.

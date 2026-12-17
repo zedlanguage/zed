@@ -4,26 +4,18 @@
 //! Mirrors: crates/zed-driver/src/agent_explain.rs
 
 import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_warning_count};
-
 import diag.diag_catalog.{all_rules, lookup_rule, render_all_rules_json};
-
 import diag.diag_catalog_types.{RuleExplain, rule_explain_render_json, rule_explain_render_plain};
-
 import diag.fix_plan.{
   DiagnosticFixPlan,
   fix_plan_from_diagnostics,
   fix_plan_render_json,
   fix_plan_render_plain,
 };
-
 import diag.model.{DiagCode, DiagDoc, diag_code_new, severity_as_str};
-
 import diag.repair.{RepairSafety, repair_safety_all, repair_safety_as_str, repair_safety_parse};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.text.{dec_str, str_eq_ignore_ascii, str_join, str_pad_right, str_trim_end_nl};
-
 import span.source.{SourceMap};
 
 /// Looks up a single permanent diagnostic rule code offline (`O(log R)`) and renders it in plain text or

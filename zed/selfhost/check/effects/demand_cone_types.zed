@@ -5,21 +5,13 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone.rs
 
 import check.effects.par_bool_diag.{EffectSiteKind};
-
 import check.effects.types.{EffectTable};
-
 import check.s3_core.env.{CheckEnv, ResolvedView};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{ParBoolOp};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Dense identifier for one direct external-effect site inside a checked body.

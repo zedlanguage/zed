@@ -6,7 +6,6 @@
 //! lexicographic ordering and zero-cancellation.
 
 import verify.codec_int.{int_cmp};
-
 import verify.proof_kernel.expr.{BinOp};
 
 /// Single factor $x_{\text{var}}^{\text{exp}}$ in a canonical [Monomial].

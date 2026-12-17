@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-verify/src/domain_fact.rs (`verify_congruence` and `sound_congruence`) 1-to-1.
 
 import verify.cert.{DomainFactKind};
-
 import verify.codec_int.{int_div_rem_euclid};
-
 import verify.domain_fact_bounds.{OptLinearProblem, fits_i64, literal_int, producer_of};
-
 import verify.domain_fact_checks.{DfRes, df_mismatch, opt_problem_matches};
-
 import verify.domain_fact_problems.{congruence_mod_problem, congruence_neq_problem};
-
 import verify.linear.{LinearProblem};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.ir.{Node, ZirModule, zir_const_val, zir_edge_fact};
-
 import zir.ir_ids.{ConstId, ValueId};
-
 import zir.ir_ops.{PrimOp, id_span_empty};
 
 /// Congruence witness pair `(rem, modulus)` derived from a sound IR operand.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/live_eval/interp_prim.rs
 
 import driver.live_eval.cap.{LiveEvalError};
-
 import driver.live_eval.interp_cast_str.{
   LiveAtomVal,
   LiveAtoms,
@@ -12,11 +11,8 @@ import driver.live_eval.interp_cast_str.{
   live_val_atom,
   live_val_is_atom,
 };
-
 import driver.s1_core.text.{dec_str};
-
 import zir.bytes.{byte_list_to_str};
-
 import zir.ir_ops.{PrimOp};
 
 /// Checks [needed] bytes against [remaining] memory budget.

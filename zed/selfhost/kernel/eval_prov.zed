@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-kernel/src/lineage_hooks.rs
 
 import kernel.eval_state.{EvalSession};
-
 import kernel.eval_types.{OptProvenance};
-
 import kernel.family.{OptFamilyId, family_get};
-
 import kernel.keypath.{KeyPath, KeyStep, OriginKind};
-
 import kernel.lineage_hooks.{
   OptTermId,
   opt_term_id_none,
@@ -26,7 +22,6 @@ import kernel.lineage_hooks.{
   prov_record_fold,
   prov_record_reindex,
 };
-
 import kernel.value_types.{FamilyId, TermId, ValId};
 
 /// Resolves the producer body [TermId] of [fid] for exact upstream provenance edges (`producer_term_of`).

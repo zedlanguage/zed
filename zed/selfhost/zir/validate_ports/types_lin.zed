@@ -6,9 +6,7 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/linearity.rs
 
 import zir.validate_ports.state_graph.{CallableIndex};
-
 import zir.validate_ports.state_graph_ext.{canon_val};
-
 import zir.validate_ports.tokens.{
   LinearToken,
   TokenSet,
@@ -18,7 +16,6 @@ import zir.validate_ports.tokens.{
   token_set_empty,
   token_set_insert,
 };
-
 import zir.validate_ports.types.{
   CallableSummary,
   MSG_ALIAS_CHILD,
@@ -27,13 +24,9 @@ import zir.validate_ports.types.{
   poly_viol_table_set_if_absent,
   port_err,
 };
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
 
 /// Read-only linearity-checking context threaded across node checks, mirroring `validate_ports::LinCtx`.

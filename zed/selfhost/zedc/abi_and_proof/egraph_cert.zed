@@ -4,17 +4,11 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/egraph_cert.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.text_util.{diag_int_dec, str_cmp_bytes};
-
 import verify.egraph_verify.codec.{encode_egraph_cert, verify_egraph_cert_digest};
-
 import verify.egraph_verify.decode.{decode_egraph_cert};
-
 import verify.egraph_verify.error.{EGraphVerifyReport};
-
 import verify.egraph_verify.policy.{verify_policy_strict_default, verify_policy_with_secret_vars};
-
 import verify.egraph_verify.replay.{verify_egraph_cert};
-
 import zedc.abi_and_proof.egraph_cert_codec.{
   EGraphCertEntry,
   EGraphCertRecord,

@@ -5,19 +5,12 @@
 //! supporting full multi-interval unions (`#or([#range(...), ...])`) in both type annotations and `is` tests.
 
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_expr, arena_alloc_type};
-
 import syntax.ast.expr.{ExprUnary};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{ExprId, TypeId};
-
 import syntax.ast.ty_pat.{TypeRange};
-
 import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_find_close, fp_intern_span, fp_merge, fp_span};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Skips balanced brackets `[ ... ]` in `O(1)` using `p.jump` when an unrecognized bracketed type suffix

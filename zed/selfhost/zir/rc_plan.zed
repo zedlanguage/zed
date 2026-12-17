@@ -8,13 +8,9 @@
 //! flat-arena RVSDG `ZirModule` lives in `zir.rc_plan_lower`.
 
 import zir.error.{ZirError};
-
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_with_domain};
-
 import zir.ir_ids.{NodeId};
 
 /// Ownership mode assigned by static last-use and Perceus RC planning.

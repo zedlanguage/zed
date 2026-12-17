@@ -6,19 +6,12 @@
 //! (`compile_binary`).
 
 import ds.id.{fill_ints, set_int, u32_max};
-
 import syntax.user_grammar.compile_binary.{lower_binary_rule};
-
 import syntax.user_grammar.compile_binary_pure.{compute_pure_binary_rules};
-
 import syntax.user_grammar.compile_lower.{lower_expr_iterative};
-
 import syntax.user_grammar.compile_types.{BinaryRulePlan, CompiledUserGrammar, CompiledUserRule};
-
 import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrInvalidFacet, is_no_verify_err};
-
 import syntax.user_grammar.ir.{RuleKind, UserGrammarSpec, spec_sym_str};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
 
 /// Verifies and compiles a [UserGrammarSpec] into flat arena tables.

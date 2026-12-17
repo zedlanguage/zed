@@ -7,33 +7,19 @@
 //! `emit_par_fork`, `emit_dag_schedule`) live in `zir.builder_emit`.
 
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.intrinsics.{IntrinsicId};
-
 import zir.intrinsics_tiers.{IntrinsicTag};
-
 import zir.ir.{FuncDef, Node, Region, RegionKind, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ops.{ConstVal, IdSpan, NodeKind, id_span_new};
-
 import zir.keypath.{ValueKeyPath};
-
 import zir.remap.{NodeRemapInfo};
-
 import zir.keypath_hash.{validate_keypath_entry};
-
 import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.arr.{contains_int};
-
 import zir.bytes.{int_fits_u32};
-
 import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
 
 /// Parameter descriptor passed when creating an RVSDG region.

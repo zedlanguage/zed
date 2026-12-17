@@ -9,9 +9,7 @@
 //!   strictly $O(V + E)$ time.
 
 import ds.id.{fill_ints, set_bool, set_int};
-
 import intern.interner.{sym_id};
-
 import opt.placement.input.{
   PlacementUnlockReport,
   WorkOverride,
@@ -21,15 +19,10 @@ import opt.placement.input.{
   sat_add_u64,
   sat_mul_u64,
 };
-
 import opt.placement.model.{PlacementConfig};
-
 import opt.placement.taint.{propagate_secret_taint};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact};
 
 /// Compressed sparse row representation of `module.ddg_ranks` dependence edges.

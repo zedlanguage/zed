@@ -5,7 +5,6 @@
 //! 9 repair builder functions.
 
 import diag.repair.{RepairOption, RepairSafety, TextEdit, repair_multi, repair_single, repair_with_safety};
-
 import span.types.{Span};
 
 /// Retired `local` keyword inside a block body.

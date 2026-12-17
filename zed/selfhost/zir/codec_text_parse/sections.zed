@@ -14,27 +14,16 @@ import zir.codec_text_lex.{
   text_lexer_parse_u32,
   text_lexer_peek_lparen,
 };
-
 import zir.codec_text_parse.frames.{expect_head};
-
 import zir.ddg_text.{parse_ddg_ranks_body};
-
 import zir.ddg_text_plans.{parse_attached_plans_body};
-
 import zir.error.{CodecError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.keypath_text.{parse_keypaths_body};
-
 import zir.remap_text_parse.{parse_remaps_body};
-
 import intern.interner.{StringInterner};
-
 import num.error.{int_dec_str};
-
 import span.types.{u32_max};
 
 /// Current text format version emitted by `zir.codec_text.encode_text` and accepted by

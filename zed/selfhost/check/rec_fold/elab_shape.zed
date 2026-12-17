@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/rec_fold/elab_shape.rs
 
 import check.rec_fold.elab_shape_ast.{lower_decl_shape};
-
 import check.rec_fold.elab_shape_euler.{extract_euler_scc};
-
 import check.rec_fold.elab_shape_map.{build_map_graph, rec_to_zir_ty};
-
 import check.rec_fold.elab_shape_types.{
   AbortAtomCheck,
   RecMemberShape,
@@ -18,27 +15,16 @@ import check.rec_fold.elab_shape_types.{
   collect_root_atom_tags,
   lower_type_node_shape,
 };
-
 import check.rec_fold.index_build.{RecFoldTable};
-
 import check.rec_fold.types.{RecFoldPlan, split_loose_atoms};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.subtype.{is_subtype};
-
 import zir.rec.types.{ZirRecFoldOp};
 
 /// Source of one ordered call argument for recursive `.fold`/`.map` elaboration.

@@ -46,7 +46,6 @@ import domains.consts.{
   U16_SIGN_BIT,
   U32_SIGN_SHIFT,
 };
-
 import domains.core_num.{Ordering, int_bit_len, int_cmp};
 
 /// IEEE 754 floating-point precision tag shared by all canonical carriers.

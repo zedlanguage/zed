@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/port_policy.rs
 
 import hash.util.{splitmix64_new};
-
 import rt.port_io_reason.{IoReason, io_reason_is_retryable};
-
 import rt.word_atoms.{u64_max};
 
 /// Saturating unsigned 64-bit addition (`min(u64_max, a + b)`).

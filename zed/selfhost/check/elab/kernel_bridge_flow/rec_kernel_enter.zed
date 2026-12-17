@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel_enter.rs
 
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
-
 import check.elab.kernel_bridge_flow.gen_loop.{kprim};
-
 import check.elab.kernel_bridge_flow.rec_kernel_ops.{kpush_frame, tail_step};
-
 import check.elab.kernel_bridge_step.{KernelLowerer};
 
 /// Emits kernel enter-step transition for an array container slot in a recursive shape graph.

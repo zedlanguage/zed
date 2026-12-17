@@ -7,19 +7,12 @@
 //! Mirrors: crates/zed-check/src/diag_constraints.rs
 
 import check.s5a_core.arr.{s5a_contains_str, s5a_str_cmp};
-
 import check.s5a_core.env_ops.{is_refined_domain_type};
-
 import check.s5a_core.types.{TypeEnv};
-
 import diag.model.{DiagDoc, diag_with_active_constraint};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import types.arena_node.{TypeArena, TypeId, type_id_eq};
-
 import types.print.{format_type};
 
 /// Maximum number of active domain/narrowing premises attached to one diagnostic (`8`).

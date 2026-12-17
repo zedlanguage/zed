@@ -5,15 +5,10 @@
 //! `quant_spec_packed_storage_bytes` and bit-identical `stochastic_prng_u64` mixing.
 
 import domains.core_rat.{Rat, rat_add, rat_from_int, rat_new, rat_zero};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import hash.util.{splitmix64_new};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.quant.elem.{
   QuantElem,
   quant_elem_bits_per_elem,
@@ -23,9 +18,7 @@ import types.quant.elem.{
   quant_elem_is_storage_only,
   quant_elem_write_hash,
 };
-
 import types.quant.error.{QuantTypeError, dom_tag_quant_spec};
-
 import types.quant.scale.{
   QuantScale,
   ScaleCarrier,

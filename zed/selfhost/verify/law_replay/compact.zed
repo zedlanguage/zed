@@ -6,21 +6,13 @@
 //! breadth-first numbering.
 
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.fuse_check.compact.{compact_flat_edits};
-
 import verify.fuse_check.index_edits.{EditBatch, InsertBefore};
-
 import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases};
-
 import verify.law_replay.index_batch.{ReplayBatch, replay_batch_new};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ops.{id_span_new};
 
 /// Sentinel ID used when a lookup or substitution entry is absent (`-1`).

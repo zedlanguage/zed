@@ -2,31 +2,23 @@
 //! Core-0 Hardware-PMU scaling test driver for `zed/selfhost/verify/**`.
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{interner_new, sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.memory_plan_check.{
   build_memory_plan_cert,
   card_is_sound_demotion,
   placement_is_sound_demotion,
   verify_memory_plan_cert_against_truth,
 };
-
 import verify.rc_spec_check.{
   RcSpecCloneEntry,
   build_rc_spec_cert,
   compute_rc_spec_cert_digest,
   verify_rc_spec_cert_commitments,
 };
-
 import verify.trace_order_error.{trace_int_dec};
-
 import zir.ffi_meta.{ZirCExport};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_module_new};
-
 import zir.memory_plan.{StaticCard, StaticMemoryPlan, StaticMemoryPlanStats};
 
 /// Module-local constant map.

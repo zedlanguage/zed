@@ -5,7 +5,6 @@
 //! `verify_div_by_zero`, `verify_overflow`) 1-to-1.
 
 import verify.cert.{DomainFactKind};
-
 import verify.domain_fact_bounds.{
   ClosedIntBounds,
   OptClosedIntBounds,
@@ -17,7 +16,6 @@ import verify.domain_fact_bounds.{
   i64_min,
   sound_coll_len,
 };
-
 import verify.domain_fact_problems.{
   bounds_check_problem,
   law_in_half_open_range_problem,
@@ -25,17 +23,11 @@ import verify.domain_fact_problems.{
   overflow_check_problem,
   slice_bounds_problem,
 };
-
 import verify.farkas.{FarkasError};
-
 import verify.linear.{LinearProblem, linear_problem_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Rejection reasons raised by semantic IR binding verification of `#justDomainFact` steps.

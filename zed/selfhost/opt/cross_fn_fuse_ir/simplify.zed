@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/simplify.rs.
 
 import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
-
 import opt.cross_fn_fuse_ir.ir_util.{
   collect_subtree_regions,
   compute_subtree_uses,
@@ -22,7 +21,6 @@ import opt.cross_fn_fuse_ir.ir_util.{
   topo_reorder_region,
   use_count_of,
 };
-
 import opt.cross_fn_fuse_ir.types.{
   BINOP_ARITY,
   GAMMA_BOOL_BRANCHES,
@@ -33,17 +31,11 @@ import opt.cross_fn_fuse_ir.types.{
   NO_IDX,
   UNOP_ARITY,
 };
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{Node, ValueDef, ZirModule, zir_const_val, zir_edge_fact, zir_node_span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_empty, id_span_new};
 
 /// Extracts a constant integer from [vid], or `#none`.

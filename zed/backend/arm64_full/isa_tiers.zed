@@ -2,7 +2,6 @@
 //! ARMv8.4-DIT whitelist, and `RC=1` array/byte utilities (`PortCaps = []`).
 
 import encode_clever.{A64_CLEVER_OP};
-
 import consts.{A64_OP};
 
 // --- 1. ARM64 ISA Feature Bitmasks ---

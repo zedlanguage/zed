@@ -5,11 +5,8 @@
 //! Pure module (`PortCaps = []`). Operates strictly over the compact 2-field [Emit] `(b, exts)`.
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.decl.{PushTarget};
-
 import stage1_driver.ir_build.{irb_const_i64, irb_load_i64, irb_store_i64};
-
 import stage1_driver.lower_box.{
   box_val_to_word,
   coerce_and_box_word,
@@ -18,11 +15,8 @@ import stage1_driver.lower_box.{
   s1_map_key_kind,
   val_type_of,
 };
-
 import stage1_driver.lower_frames.{Emit, LowerVal};
-
 import stage1_driver.lower_rt_coll.{lower_arr_slice_or_ext, lower_bytes_ctor, lower_map_contains_or_remove};
-
 import stage1_driver.lower_rt_str.{
   expect_str_vreg,
   lower_abs_builtin,
@@ -31,19 +25,12 @@ import stage1_driver.lower_rt_str.{
   lower_len_builtin,
   lower_str_bytes_method,
 };
-
 import stage1_driver.lower_surface.{try_lower_math_builtin};
-
 import stage1_driver.lower_surface_ext.{lower_map_map_method, lower_port_push_arr, lower_str_num_parse};
-
 import stage1_driver.lower_util.{expect_int_vreg};
-
 import stage1_driver.rc_lower.{emit_mark_tagged_ty, unwrap_tagged_container_hit};
-
 import stage1_driver.rc_meta.{s1_type_word_is_rc, WORD_BYTES};
-
 import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_merge};
-
 import stage1_driver.types.{CompileErr, ModuleEnv, err_check, err_lower};
 
 /// Byte size of a 2-word runtime tuple allocation.

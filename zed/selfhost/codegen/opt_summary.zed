@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/opt_summary.rs
 
 import codegen.proof_fold.{OptStats, opt_stats_zero};
-
 import codegen.proof_fold_cfg.{push_child_regions_rev};
-
 import codegen.proof_opts.{ModuleOptPlan, analyze_module_opts, module_opt_node, module_opt_repr};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.ir.{Node, Region, ZirModule, zir_node_outputs};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Per-function optimization summary paired with its declaration span.

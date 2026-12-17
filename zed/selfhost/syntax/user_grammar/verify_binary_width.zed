@@ -6,7 +6,6 @@
 //! explicit post-order evaluation stack.
 
 import ds.id.{fill_ints, set_int};
-
 import syntax.user_grammar.ir.{
   GExprId,
   GrammarFacet,
@@ -15,7 +14,6 @@ import syntax.user_grammar.ir.{
   spec_child_slice,
   spec_item_facets,
 };
-
 import syntax.user_grammar.verify_rule_index.{RuleIndex, rule_index_lookup};
 
 local U64_MAX = 0xFFFF_FFFF_FFFF_FFFF;

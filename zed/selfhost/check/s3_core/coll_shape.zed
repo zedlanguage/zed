@@ -7,23 +7,14 @@
 //! Mirrors: crates/zed-check/src/record.rs
 
 import domains.bound.{Bound};
-
 import domains.interval.{Interval, iv_as_singleton, iv_at_least, iv_closed};
-
 import domains.product.{IntDomain};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_array_len, arena_bounded_morphism, arena_int_interval};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// Normalized collection/morphism shape extracted from a receiver type.

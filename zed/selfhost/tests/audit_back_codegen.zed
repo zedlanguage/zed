@@ -1,21 +1,13 @@
 //! Regression tests for confirmed `zed/selfhost/codegen/` bugs (CG-01..CG-06).
 
 import codegen.abi_dual.codec.{decode_niche_word, encode_niche_word};
-
 import codegen.abi_dual.model.{DualNichePlan};
-
 import codegen.ffi_call.native_lock.{parse_native_bundle_lock};
-
 import codegen.ffi_export.header.{escape_json};
-
 import codegen.match_gen.interval_set.{emit_rodata_bitset_raw};
-
 import codegen.s1_core.bytes_util.{decode_sleb128};
-
 import codegen.s2_core.abi.{atom_table_default};
-
 import codegen.s2_core.clif.{clif_func_new, clif_module_new};
-
 import rt.word_atoms.{tag_f64};
 
 /// CG-01: 10-byte negative SLEB128 (`-2^63`) must decode with sign extension.

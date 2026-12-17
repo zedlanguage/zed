@@ -6,34 +6,22 @@
 //! unread checks upon unit completion.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{ast_decl, ast_decl_span, ast_expr};
-
 import resolve.deps.ast_decl.{AstDeclIndexedDef};
-
 import resolve.imports.{bind_single_import, import_decl_to_spec};
-
 import resolve.scopes_core.{env_is_bound_in_current_scope};
-
 import resolve.walk_aux.{ctx_step_pat, ctx_step_type};
-
 import resolve.walk_bind.{ctx_bind_nested_value, decl_span_or};
-
 import resolve.walk_ctx.{WalkCtx, Work, arena_decl_dot_meta, dummy_work};
-
 import resolve.walk_decl.{step_struct_decl, try_step_callable};
-
 import resolve.walk_dot.{
   ctx_step_decl_bind,
   ctx_step_decl_push,
   ctx_step_indexed_def_with_meta,
   ctx_step_type_alias_decl,
 };
-
 import resolve.walk_expr.{ctx_step_expr, ctx_step_stmt};
-
 import resolve.walk_push.{push_annot_args, wpush};
-
 import resolve.walk_ref.{
   ctx_bind_pat_var,
   ctx_resolve_value_ref,
@@ -43,9 +31,7 @@ import resolve.walk_ref.{
   step_bind_param,
   step_resolve_annots,
 };
-
 import resolve.walk_spec.{ctx_step_spec_decl};
-
 import resolve.walk_unused.{
   ctx_check_unread_since,
   ctx_enter_active_decl,
@@ -53,7 +39,6 @@ import resolve.walk_unused.{
   ctx_exit_tracked_scope,
   ctx_leave_active_decl,
 };
-
 import span.types.{Span, span_synthetic};
 
 /// Unwraps chained `@annot` wrappers around [first_inner], keeping callable annotations inside the callable's

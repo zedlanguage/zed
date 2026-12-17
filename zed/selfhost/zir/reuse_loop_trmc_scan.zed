@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_trmc.rs
 
 import zir.arr.{concat_ints, contains_int, get_bool, get_int};
-
 import zir.ir.{Region, ZirModule, zir_node_inputs};
-
 import zir.rc_liveness.{collect_child_regions};
-
 import zir.rc_liveness.tree_build.{def_empty_region};
-
 import zir.reuse_loop_trmc_emit_ctx.{trmc_node_kind};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Returns [m]`.regions[rid]`, or an empty region when [rid] is out of range.

@@ -13,7 +13,6 @@ import driver.zedi_cache.{
   zedi_disk_cache_put,
   zedi_lru_contains,
 };
-
 import driver.zedi_codec.{
   ZEDI_ABI_TAG,
   ZediDepDigest,
@@ -26,7 +25,6 @@ import driver.zedi_codec.{
   encode_zedi,
   interface_cutoff_unchanged,
 };
-
 import hash.digest.{digest_eq, digest_zero};
 
 /// Sample `S0` payload bytes.

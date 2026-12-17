@@ -1,17 +1,11 @@
 //! Extracted `user_eval` operator and pattern helpers (`s5a_core.user_eval_ops`).
 
 import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
-
 import check.s5a_core.bridge.{parse_int_lexeme};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr_span, arena_pat, arena_pat_span};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
-
 import syntax.ast.ids.{ExprId, PatId};
 
 /// A value of the closed checker-side evaluation fragment.

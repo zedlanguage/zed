@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone.rs
 
 import check.effects.demand_cone_keys.{dk_check_and_insert_slice, dk_checker_new};
-
 import check.effects.demand_cone_state.{
   describe_effect_expr,
   rs_alloc_site,
@@ -14,7 +13,6 @@ import check.effects.demand_cone_state.{
   rs_merge_dk_spans,
   rs_push_dk_hit,
 };
-
 import check.effects.demand_cone_types.{
   ChainState,
   DistinctKeyHit,
@@ -27,15 +25,10 @@ import check.effects.demand_cone_types.{
   SiteId,
   expr_cone_empty,
 };
-
 import check.effects.par_bool_diag.{emit_concurrent_external_effect};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Merges two causal `ChainState` values without emitting diagnostics.

@@ -10,13 +10,9 @@
 //! Mirrors: crates/zed-stage/src/rt_compile/futamura.rs
 
 import intern.interner.{interner_new};
-
 import stage.bta.types.{bta_seeds_default};
-
 import stage.core_types.{spec_mask_from_indices, stage_limits_default};
-
 import stage.memo.{mix_cache_default};
-
 import stage.rt_compile.{
   rt_coge_generate,
   rt_compile_via_handle,
@@ -26,7 +22,6 @@ import stage.rt_compile.{
   rt_second_projection,
   rt_third_projection,
 };
-
 import stage.rt_compile.cache.{
   RtCompileCache,
   RtCompileKey,
@@ -35,9 +30,7 @@ import stage.rt_compile.cache.{
   rt_cache_lookup_hex,
   rt_cache_state_digest,
 };
-
 import stage.rt_compile.futamura.{SecondProjectionRequest};
-
 import stage.rt_compile.policy.{
   capability_grant_new,
   capability_grant_revoke,
@@ -47,9 +40,7 @@ import stage.rt_compile.policy.{
   static_input_secret,
   static_input_untrusted,
 };
-
 import stage.rt_compile.project.{RtCompileRequest, rt_outcome_is_compiled};
-
 import zir.codec_bin.{decode_binary};
 
 /// Runs 1st, 2nd, and 3rd Futamura projections on binary ZIR bytes, returning

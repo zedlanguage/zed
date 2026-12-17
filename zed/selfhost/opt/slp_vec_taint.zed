@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
 
 import hash.fast_map.{FastHashSet, fast_set_contains, fast_set_insert, fast_set_new};
-
 import opt.slp_vec.{push_child_regions};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Collects every `ValueId` referenced inside nested child regions of node [nid].

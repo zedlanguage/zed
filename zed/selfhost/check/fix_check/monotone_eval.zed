@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/fix_check/monotone.rs
 
 import check.fix_check.guards.{unwrap_single_expr_block_opt};
-
 import check.gen.boundary_expr.{extract_const_i64};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, Param, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
 
 /// Minimum signed 64-bit integer bound for checked negation in `extract_var_plus_const`.

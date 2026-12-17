@@ -7,7 +7,6 @@
 //! cleanly under 500 LOC with an acyclic dependency graph.
 
 import domains.units.base_exp.{bexp_one};
-
 import domains.units.def.{
   OptAxisId,
   OptResolvedDef,
@@ -25,7 +24,6 @@ import domains.units.def.{
   opt_unit_none,
   unit_def_classify,
 };
-
 import domains.units.types.{Unit, UnitAxisId, UnitDeclId};
 
 /// Top-level unit declaration registry and whole-name spelling table (`§4.3`–`§4.6`).

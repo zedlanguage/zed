@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/role_scan.rs.
 
 import opt.cross_fn_fuse.{CollectionRole, role_consumed_param, role_is_producer};
-
 import opt.cross_fn_fuse_ir.ir_util.{
   collect_subtree_regions,
   get_node_at,
@@ -16,7 +15,6 @@ import opt.cross_fn_fuse_ir.ir_util.{
   node_ins,
   region_pool_list,
 };
-
 import opt.cross_fn_fuse_ir.types.{
   BINOP_ARITY,
   GAMMA_BOOL_BRANCHES,
@@ -24,11 +22,8 @@ import opt.cross_fn_fuse_ir.types.{
   NO_IDX,
   THETA_RESULT_OFFSET,
 };
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns `true` when [vid] in [m] is defined by an empty `#arrayMake` node.

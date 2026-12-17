@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_remap_key.rs
 
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.remap.{RemapClause};
-
 import types.arena_node.{TypeId};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.keypath.{LineageTransform};
-
 import zir.remap.{EmptyLevelPolicy, RemapMoveKind};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_bind_def,
@@ -40,15 +26,10 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.s4_core.ast_walk.{push_expr_children, resolved_expr_res};
-
 import check.s4_core.closure_types.{CaptureScratch, CaptureSet};
-
 import check.s4_core.plan_types.{InjectivityCertificate};
-
 import check.s4_core.zir_step_types.{SavedLambdaEnv};
 
 /// Standard algebraic monoid reducer operator on a calculus-register `as`/`into` leaf (`>< op`).

@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/elab/lower_as_into.rs
 
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import kernel.term.{TermArena, term_arena_new};
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
-
 import zir.builder.{
   builder_attach_keypath,
   ModuleBuilder,
@@ -23,15 +19,10 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_named,
 };
-
 import zir.builder_emit.{builder_emit_lambda, builder_emit_prim};
-
 import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.keypath.{
   KeyPath,
   OriginDescriptor,
@@ -40,22 +31,16 @@ import zir.keypath.{
   origin_with_span,
   value_keypath_derived,
 };
-
 import zir.remap.{NodeRemapInfo, ZirInjectivityCert, ZirReindexMeta};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_as_into_fold.{
   ReducerOp,
   emit_as_into_reducer_lambda,
   nested_map_zir_type,
   reducer_op_parse,
 };
-
 import check.elab.lower_as_into_kernel.{build_as_into_kernel_term};
-
 import check.s4_core.plan_types.{CheckedAsInto, IntoKeyLevel};
-
 import check.s4_core.util.{get_int_or};
 
 /// Dual ZIR + kernel elaboration bundle for a checked `as ... into ...` clause.

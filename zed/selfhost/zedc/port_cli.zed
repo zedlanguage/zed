@@ -4,25 +4,15 @@
 //! Mirrors: crates/zedc/src/port_cli.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId};
-
 import zedc.cover_and_ports.{audit_zir_ports};
-
 import zedc.doc_commands.{collect_public_doc_items, has_doc_hidden};
-
 import zedc.lsp_reflow.{reflow_comment_for_lsp};
-
 import zedc.merge_driver.{merge_three_way_sources};
-
 import zedc.port_cli_log as log_mod;
-
 import zedc.port_cli_log.{ReplayLog, RunPortArgs};
-
 import zir.ir.{ZirModule};
 
 /// Returns default empty `RunPortArgs` (`port_cli::RunPortArgs::default`).

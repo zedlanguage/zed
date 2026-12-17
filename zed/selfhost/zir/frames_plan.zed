@@ -12,21 +12,13 @@ import zir.frames.{
   frame_vars_with_sentinels,
   infer_bounds_proof_with_breaks,
 };
-
 import zir.frames_hash.{compute_frame_window_digest};
-
 import zir.frames_validate.{validate_frame_window_plan};
-
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.theta_validate.{validate_theta_plan};
-
 import zir.theta.{ThetaLoopPlan, ThetaStepCountSpec, theta_step_count_min_steps};
-
 import hash.digest.{digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
 
 /// Constructs, hashes, and fail-closed validates a [FrameWindowPlan] (`FrameWindowPlan::new`).

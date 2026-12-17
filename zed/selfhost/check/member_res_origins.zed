@@ -9,25 +9,15 @@ import check.member_res.{
   member_res_table_insert,
   member_res_table_insert_struct_origin,
 };
-
 import check.member_res_seed.{ensure_seeded, lookup_binder_def};
-
 import check.s5b_core.env.{TypeEnv};
-
 import check.s5b_core.types_base.{StructFieldInfo, StructInfo};
-
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_expr_resolution, lookup_pat_resolution};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat, arena_pat_span};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import types.arena_node.{TypeId};
 
 /// Finds field metadata for [field] inside [sinfo], or `#none`.

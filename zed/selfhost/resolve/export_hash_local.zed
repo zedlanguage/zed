@@ -4,23 +4,14 @@
 //! from `crates/zed-resolve/src/export_hash_local.rs` 1-to-1.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.ds.{DiGraph, digraph_add_edge, digraph_build, digraph_builder_new, tarjan_scc};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
-
 import resolve.export_hash_common.{decl_bound_syms, is_local_decl, strip_annots};
-
 import resolve.export_hash_core.{LocalHashEnv, RefCollectEnv};
-
 import resolve.export_hash_local_sort.{DigestIdx, NamedSym, sort_digest_idxs, sort_named_syms};
-
 import resolve.export_hash_local_wl.{
   DeclEntry,
   SccHashCtx,
@@ -29,7 +20,6 @@ import resolve.export_hash_local_wl.{
   hash_local_decl_group,
   refine_scc_colors,
 };
-
 import resolve.export_hash_refs.{collect_decl_referenced_syms};
 
 local K = { #tag_scc_canon_comp -> 0xE6, #scc_wl_fallback_threshold -> 16 };

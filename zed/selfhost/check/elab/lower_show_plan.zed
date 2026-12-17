@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/lower_show_plan.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import zir.type_test_types.{TypeTestCarrier, TypeTestNode, TypeTestSpec};
-
 import check.elab.lower_is.{build_type_test_spec};
 
 /// Maximum structural nesting depth expanded inline for `show(x)`.

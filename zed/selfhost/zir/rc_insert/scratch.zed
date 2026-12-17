@@ -6,13 +6,9 @@
 //! touched `ValueId`s in $O(\text{deg}(n))$ per step.
 
 import zir.rc_plan.{OwnershipMode};
-
 import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
-
 import ds.id.{fill_ints, set_int};
-
 import span.types.{u32_max};
-
 import zir.ir_ids.{ValueId};
 
 /// Reusable `O(1)`-reset per-step use-tally scratch buffer for region RC planning.

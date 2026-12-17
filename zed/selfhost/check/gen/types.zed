@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/gen.rs
 
 import check.gen.boundary_types.{BoundaryCoverageResult, DisjointnessProof, MultiDimObligation};
-
 import check.s3_core.env.{CheckEnv, check_env_push_diag};
-
 import diag.model.{diag_error, diag_with_note};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import types.arena_node.{TypeId};
 
 /// Illegal field/value read of enclosing loop's own binding inside its body (`walk.x`).

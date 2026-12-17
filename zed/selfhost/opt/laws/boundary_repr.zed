@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-opt/src/laws/guards.rs
 
 import ds.id.{fill_ints, set_int};
-
 import opt.laws.op_mask.{
   default_else_arm,
   edge_fact_of,
@@ -12,17 +11,11 @@ import opt.laws.op_mask.{
   node_outputs_arr,
   region_slice_arr,
 };
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.facts.{ValueRepr, ZirType, edge_fact_typed};
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
-
 import zir.ir.{Region, ValueDef, ZirModule};
-
 import zir.ir_ops.{NodeKind};
 
 /// Requirement bit flagging that a boundary expects a heap-RC value representation.

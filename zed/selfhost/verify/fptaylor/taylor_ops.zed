@@ -12,7 +12,6 @@ import verify.fptaylor.dyadic.{
   dyadic_mul_hi,
   dyadic_mul_lo,
 };
-
 import verify.fptaylor.dyadic_base.{
   Dyadic,
   dyadic_is_negative,
@@ -21,7 +20,6 @@ import verify.fptaylor.dyadic_base.{
   dyadic_pow2,
   dyadic_zero,
 };
-
 import verify.fptaylor.dyadic_iv.{
   DyadicInterval,
   DyadicIvRes,
@@ -47,7 +45,6 @@ import verify.fptaylor.dyadic_iv.{
   dyadic_iv_unit,
   dyadic_iv_zero,
 };
-
 import verify.fptaylor.model.{DerivSingErr, DomainViolErr, FpOp, FpTaylorError};
 
 /// Forward perturbed step bounds `(delta_g, nl_rem)` for one DAG operation.

@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/effects/idempotent.rs
 
 import check.s3_core.lit_eval.{int_to_dec};
-
 import hash.digest.{Digest, digest_eq};
-
 import span.types.{Span, span_synthetic};
 
 /// Odd 32-bit hash multiplier for port IDs.

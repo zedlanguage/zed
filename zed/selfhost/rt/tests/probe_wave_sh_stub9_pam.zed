@@ -11,9 +11,7 @@ import rt.pam.{
   pam_tree_share,
   pam_tree_to_entries,
 };
-
 import rt.pam_node_budget.{pam_arena_with_node_bytes, pam_node_layout_bytes};
-
 import rt.pam_ord_api.{
   pam_tree_check_invariants,
   pam_tree_insert_budgeted,
@@ -24,7 +22,6 @@ import rt.pam_ord_api.{
   pam_tree_remove_budgeted,
   pam_tree_split_budgeted,
 };
-
 import rt.pam_types.{PamBudget};
 
 /// Verifies `pam` / `pam_by_api` / `pam_ord_api` insert, share, nth, rank, split, join2, remove, range.

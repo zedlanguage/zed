@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call/error.rs
 
 import codegen.c_abi.error.{CLayoutError, c_layout_error_show};
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Fail-closed error produced by `@foreign` lowering, sealing, locking, and variant resolution.

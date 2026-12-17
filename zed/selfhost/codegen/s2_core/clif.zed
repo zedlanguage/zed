@@ -3,11 +3,8 @@
 //! Provides textual CLIF SSA construction (`ClifFunc`, `ClifModule`) and pure RC `SimHeap` (`PortCaps = []`).
 
 import codegen.s2_core.bits.{int_str, str_join};
-
 import num.int.{Int};
-
 import num.rat.{Rat};
-
 import rt.word.{Word, word_from_addr, word_is_heap_ptr};
 
 /// Named read-only data blob emitted alongside a lowered CLIF module.

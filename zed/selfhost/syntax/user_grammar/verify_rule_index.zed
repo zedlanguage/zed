@@ -6,15 +6,10 @@
 //! post-order expression lists for strictly `O(V + E)` dataflow.
 
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId, fill_ints, set_int, u32_max};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{SymId};
-
 import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrName};
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_sym_str};
 
 /// Dense lookup table mapping `SymId.raw` to rule index (`u32_max()` if absent).

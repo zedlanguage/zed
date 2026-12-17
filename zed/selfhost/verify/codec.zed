@@ -5,9 +5,7 @@
 //! per value so `encode(decode(bytes)) == bytes`.
 
 import hash.digest.{Digest, digest_from_bytes};
-
 import verify.cert_error.{CertError};
-
 import verify.codec_int.{
   arr_eq_int,
   int_from_signed_le,
@@ -15,7 +13,6 @@ import verify.codec_int.{
   int_to_signed_le_minimal,
   safe_shl,
 };
-
 import zir.arr.{concat_ints, get_int, slice_ints};
 
 /// Named constant `CERT_MAGIC_BYTES`.

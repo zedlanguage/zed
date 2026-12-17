@@ -6,23 +6,16 @@
 //! `zir.contify_dispatch_loop`.
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.contify_ctrl.{rewriter_collect_lambda_real_bindings};
-
 import zir.contify_dispatch_loop.{rewriter_emit_guarded_loop_entry, rewriter_push_theta_loop};
-
 import zir.contify_lower.{ExitId, enter_tag_fact, exit_table_exit_facts, exit_table_widened_facts};
-
 import zir.contify_lower_emit.{rewriter_emit_exit_for_direct, rewriter_wrap_direct_chain};
-
 import zir.contify_meta_rw.{
   region_finish_wrap_if_needed,
   rewriter_peel_exit_for_group,
   rewriter_peel_exit_for_region,
 };
-
 import zir.contify_region_ops.{rewriter_deliver_to_parent_tail, rewriter_member_branch_specs};
-
 import zir.contify_rewrite_types.{
   DeliverTarget,
   GammaFinish,
@@ -35,13 +28,9 @@ import zir.contify_rewrite_types.{
   rewriter_push_work,
   rewriter_set_region_results,
 };
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.arr.{concat_ints, slice_ints};
-
 import span.types.{Span};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Applies [finish] to the lowered outputs [vals] of a region.

@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-codegen/src/loop_gen_ref.rs
 
 import codegen.loop_gen_body.{LoopBodyProgram, LoopGenError, OptFailTrigger};
-
 import codegen.loop_gen_body_ssa.{eval_loop_body_ref};
-
 import codegen.s2_core.bits.{fits_i64, i64_trunc_div, i64_wrapping_add, i64_wrapping_mul};
-
 import codegen.s2_core.wavefront.{CellOutcome, edit_distance_memo_pull};
-
 import ds.id.{fill_ints, set_int};
 
 /// Checks [val] against optional threshold `(limit, atom_id)`.

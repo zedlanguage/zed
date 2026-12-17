@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/interleave/waiter_ops.rs (core state & contamination helpers).
 
 import ds.id as dsid;
-
 import zir.arr.{get_bool, get_int};
-
 import stage.interleave.{CanonicalNodeKey};
-
 import stage.p2_core.arr.{HeapItem, min_heap_push_item, pack_u32_pair_tag};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,
@@ -27,7 +23,6 @@ import stage.p2_core.dag_types.{
   node_status_is_ready_check,
   node_status_is_settled,
 };
-
 import stage.p2_core.limits.{StageError, StageLimits};
 
 /// Parallel-ready zero-duplication [CompileDag] scheduler state with deterministic `DynamicDemand` waiters.

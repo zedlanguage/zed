@@ -4,9 +4,7 @@
 //! Pure module (`PortCaps = []`). Consumed by `suite_emit.zed`.
 
 import inst.{CC};
-
 import ir.{IR, IrFunc, TY};
-
 import isa_tiers.{TIER_BASELINE_MASK};
 
 /// Base IR suite symbol indices.

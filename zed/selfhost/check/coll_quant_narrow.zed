@@ -4,39 +4,22 @@
 //! Mirrors: crates/zed-check/src/coll_quant_narrow.rs
 
 import check.coll_ops.map_guarantee.{narrow_map_cond};
-
 import check.narrow_core.{NarrowCtx, apply_narrowed_type, lower_is_test_type, resolve_single_var};
-
 import check.s5b_core.env.{TypeEnv, env_effective_type};
-
 import check.s5b_core.env_tx.{env_mark_unreachable};
-
 import domains.congruence.{cong_top};
-
 import domains.interval.{iv_at_least};
-
 import domains.product.{IntDomain, idom_reduce, idom_singleton};
-
 import domains.core_num.{default_crt_max_bits};
-
 import domains.product.{idom_meet};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_array_len, arena_set};
-
 import types.arena_intern.{arena_intern};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_diff, ty_inter};
 
 /// Combined collection narrowing entrypoint: runs map-guarantee narrowing and collection-quantifier

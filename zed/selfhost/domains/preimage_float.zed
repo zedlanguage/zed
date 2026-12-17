@@ -5,7 +5,6 @@
 //! carriers (`f64`, `f32`, `f16`, `bf16`).
 
 import domains.constraint.{CmpOp, cmp_eq, cmp_flip};
-
 import domains.float_interval.{
   fiv_bounds,
   fiv_closed,
@@ -17,7 +16,6 @@ import domains.float_interval.{
   fiv_nan_only,
   fiv_singleton,
 };
-
 import domains.float_interval.carrier.{
   CanonFloat,
   FloatInterval,
@@ -30,7 +28,6 @@ import domains.float_interval.carrier.{
   cf_pos_inf,
   cf_pos_zero,
 };
-
 import domains.product_scalar.{
   ScalarDomain,
   sdom_bf16,

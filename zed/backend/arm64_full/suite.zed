@@ -2,17 +2,11 @@
 //! `Meets`/`CT` verifier check harness for `arm64_full` (`PortCaps = []`).
 
 import cr4_probes.{verify_arm64_cr4_sweep};
-
 import isa_tiers.{gi};
-
 import lib.{emit_all_76_sample_words, probe_bitflip_bijection, verify_all_roundtrips};
-
 import lower.{Arm64UnitImage, arm64_compile_cfg_fn, concat_unit_images};
-
 import lower_ctrl.{arm64_patch_branch26};
-
 import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
-
 import programs.{
   prog_adv_cs_tail2,
   prog_adv_dead_phi,
@@ -26,7 +20,6 @@ import programs.{
   prog_theta_fact,
   prog_theta_fib,
 };
-
 import programs_ext.{
   prog_cryptosafe_select,
   prog_guarded_sdiv,
@@ -35,9 +28,7 @@ import programs_ext.{
   prog_rodata_switch,
   prog_tail_fact,
 };
-
 import r8_probes.{verify_arm64_r8_sweep};
-
 import suite_neg.{neg_verify_adversarial_hardening, neg_verify_verifiers};
 
 /// Compiles the 10-function multi-workload suite into one combined `Arm64UnitImage`.

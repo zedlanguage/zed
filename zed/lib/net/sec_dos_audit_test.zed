@@ -2,7 +2,6 @@
 //! dynamic-table size updates (`LIB-013`), and LLaMA GGUF/KV-cache OOM bounds (`LIB-018`).
 
 import net.hpack.{hpack_context_new, hpack_decode, hpack_encode, hpack_set_max_size};
-
 import net.http2.{
   H2_CONTINUATION,
   H2_FLAG_END_HEADERS,
@@ -15,7 +14,6 @@ import net.http2.{
   h2_rst_stream_frame,
   h2_window_update_frame,
 };
-
 import net.http_types.{HttpHeader, http_str_bytes};
 
 /// LIB-010: CONTINUATION header-block byte cap and frame-count cap fail closed with `#h2ProtocolError`.

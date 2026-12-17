@@ -6,15 +6,10 @@
 //! scanning over large keyword/literal alternations.
 
 import syntax.user_grammar.charset.{CharSet256, charset_contains_byte, charset_empty, charset_intersects};
-
 import syntax.user_grammar.error.{GrammarVerifyError, is_no_verify_err};
-
 import syntax.user_grammar.ir.{GExprId};
-
 import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx, has_hint_alt, overlap_err};
-
 import syntax.user_grammar.verify_disjoint_seq.{disjoint_seqs};
-
 import syntax.user_grammar.verify_sets.{
   PrefixShape,
   compute_prefix_shape,

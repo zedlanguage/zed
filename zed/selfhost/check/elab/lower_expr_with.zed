@@ -4,39 +4,22 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_with.rs
 
 import intern.interner.{StringInterner, SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{FieldUpdate};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.builder.{builder_finish};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr_decl.{lower_registered_decls_filtered, register_top_decls_filtered};
-
 import check.elab.lower_expr_step.{ZirLowerer, drain_vals, pop_val, zir_emit_prim, zir_lowerer_new};
-
 import check.elab.reach.{ElabReachRoots, compute_live_top_decls};
-
 import check.s4_core.check_facets.{build_with_tree};
-
 import check.s4_core.typed_unit.{TypedUnit};
-
 import check.s4_core.util.{get_int_or};
 
 /// Lowered ZIR module, callable `DefId -> FuncId` map, and per-site `mustConsume` value seeds.

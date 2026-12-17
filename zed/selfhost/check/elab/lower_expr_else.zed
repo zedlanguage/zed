@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_else.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops as zops;
-
 import check.elab.block_elab.stdio_push.{emit_if_gamma_with_ports, inherit_parent_port_states};
-
 import check.elab.lower_expr_else.shared.{collect_else_arm_tags, else_arm_is_default};
-
 import check.elab.lower_expr_pat.{emit_pat_predicate_ty};
-
 import check.elab.lower_expr_pat_bind.{bind_pat_value};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -36,13 +25,9 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_intrinsic.{seed_match_arm_ports};
-
 import check.elab.reach_walk.{is_pruned_else_arm, is_pruned_match_arm};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
-
 import check.s4_core.zir_step_types.{ElseBuildState, MatchBuildState, PendingElseTag};
 
 /// Advances one step of `Expr::Else` lowering into a ZIR `ElseHandle` node.

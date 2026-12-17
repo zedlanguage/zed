@@ -6,23 +6,14 @@
 //! scheduling + `@cryptosafe` barrier invariants.
 
 import call_frame.{synthesize_call_frame};
-
 import consts.{A64_ARCH, A64_GPR, A64_VEC, ABI_GEOM, NO_REG, X64_ARCH, X64_GPR, X64_XMM};
-
 import reg_model.{OP_CLASS, arch_reg_model_from_abi};
-
 import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc};
-
 import regalloc_heap.{lower_par_copy, verify_par_copy_semantics};
-
 import sched.{schedule_block};
-
 import sched_model.{SOP, SchedBlock, arch_sched_model_from_reg, verify_schedule};
-
 import spec.{TARGET_ID, abi_spec_for_profile, abi_spec_for_target};
-
 import util.{gi, si};
-
 import self_test_profiles.{verify_arm64_and_wasm_profiles, verify_x64_abi_profiles};
 
 local TEST_EXPECT = {

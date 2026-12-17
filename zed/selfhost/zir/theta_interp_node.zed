@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-zir/src/theta_interp.rs
 
 import zir.theta_interp_ops.{RtVal, eval_const, eval_prim};
-
 import zir.theta_validate.{ThetaError};
-
 import zir.ir.{Region, ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Interpreter frame for one region activation (`Frame`).

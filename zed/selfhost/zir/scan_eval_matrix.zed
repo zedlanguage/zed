@@ -7,7 +7,6 @@
 //! zero in that case instead.
 
 import zir.arr.{get_int};
-
 import zir.scan_eval.{
   ExtInt,
   ext_int_semiring_add,
@@ -15,7 +14,6 @@ import zir.scan_eval.{
   ext_int_semiring_one,
   ext_int_semiring_zero,
 };
-
 import zir.scan_types.{ScanSemiring};
 
 /// Row-major `dim × dim` semiring matrix for coupled linear and tropical prefix scans.

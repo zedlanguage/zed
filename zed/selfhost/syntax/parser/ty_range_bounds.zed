@@ -8,21 +8,13 @@
 //! `ParseHooks`. Building a range union allocates one type per item, so it is linear in the item count.
 
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_type};
-
 import syntax.ast.ids.{ExprId, TypeId};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ty_pat.{Type, TypeRange};
-
 import syntax.ast.ty_pat_refine.{BracketRefineItem};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{at, bump, current, eat, error_unexpected};
-
 import syntax.parser.hooks.{ParseHooks};
 
 /// Parses the bounds `lo..hi` of a range item; `_` stands for an absent bound.

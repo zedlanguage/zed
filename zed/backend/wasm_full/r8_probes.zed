@@ -2,13 +2,9 @@
 //! (`PortCaps = []`).
 
 import consts.{WASM_ALIGN, WASM_EXT, WASM_FLAGS, WASM_OP, WASM_SEC, WASM_TY, WASM_VAL};
-
 import opcodes_ext.{GC_OP, MISC_OP};
-
 import leb128.{append_bytes};
-
 import r8_probes_ct.{verify_r8_ct_hi, verify_r8_ct_lo};
-
 import sections.{
   VAL_I32,
   emit_code_section,

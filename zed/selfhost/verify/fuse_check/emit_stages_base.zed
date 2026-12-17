@@ -7,13 +7,9 @@
 //! import each other; moving the shared items here breaks that cycle.
 
 import verify.fuse_check.analyze_types.{CountedLoop};
-
 import verify.fuse_check.index_base.{set_region_results};
-
 import verify.fuse_check.index_edits.{EditBatch, edit_batch_create_region};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// `HighReindex` stage payload mirroring `ProducerStage::HighReindex`.

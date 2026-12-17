@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/erased/recv_block.rs
 
 import check.erased.index.{CallableOrigin, ErasedIndex, WalkState, WalkTask};
-
 import check.erased.model.{SpecContext};
-
 import check.erased.type_scope.{FlattenedStructField, RecvKind, TypeTarget, scoped_struct_get, scoped_ty_get};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
 
 /// Projection step collected while peeling an expression chain inside a block.

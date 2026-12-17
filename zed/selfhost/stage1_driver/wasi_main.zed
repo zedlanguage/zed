@@ -16,7 +16,6 @@
 //! - `zedc-wasi emit-summary <in.zed>`
 
 import span.types.{span_int_to_dec};
-
 import stage1_driver.cli_post_retire.{
   parse_check_args,
   parse_fmt_args,
@@ -24,13 +23,9 @@ import stage1_driver.cli_post_retire.{
   render_targets_json,
   render_targets_list,
 };
-
 import stage1_driver.compiler.{check_source, compile_source_to_elf64_obj};
-
 import stage1_driver.fmt.{format_source_canon};
-
 import stage1_driver.test_runner.{run_source_main, run_source_tests};
-
 import stage1_driver.types.{CheckSummary, compile_err_message};
 
 /// Expected argv length for `<cmd> <input.zed> <flag-or-output>`.

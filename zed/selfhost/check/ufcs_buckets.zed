@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/ufcs_buckets.rs
 
 import check.repairs.{wrap_span_repair};
-
 import check.s5b_core.diag_helpers.{e_infix_precedence};
-
 import check.s5b_core.env.{TypeEnv, env_push_diag};
-
 import check.s5b_core.types_base.{FnSig, OverloadBuckets, ParamBucket, dummy_param_sig};
-
 import diag.model.{diag_error, diag_with_repair};
-
 import domains.interval.{iv_as_singleton, iv_is_empty};
-
 import domains.product.{idom_contains};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
-
 import types.carrier.{Carrier, carrier_bit_index, carrier_from_bit};
 
 /// Classifies a parameter `TypeId` into its finest sound first-argument [ParamBucket].

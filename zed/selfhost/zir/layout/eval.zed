@@ -8,21 +8,13 @@
 //! importing `zir.layout`).
 
 import zir.layout.core.{ZirLayout};
-
 import zir.layout.dim.{LayoutDim, layout_dim_eq, layout_dim_eval, layout_dim_one, layout_dim_zero};
-
 import zir.layout.dim_arith.{layout_dim_mul};
-
 import zir.layout.error.{LayoutError};
-
 import zir.layout.mode.{LayoutMode, OptSymId, layout_mode_leaf, opt_sym_eq};
-
 import zir.layout.swizzle.{layout_swizzle_apply_int};
-
 import num.error.{int_dec_str};
-
 import num.int.{I64_MAX};
-
 import zir.arr.{sort_ints};
 
 /// Flattened leaf `(name, shape, stride)` entry extracted iteratively from a [LayoutMode].

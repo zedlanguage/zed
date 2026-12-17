@@ -12,21 +12,13 @@
 //! - Aliased nodes are marked dead without double-counting in `dead_nodes_eliminated`.
 
 import intern.interner.{sym_id};
-
 import opt.ad_opt.builder.{ad_builder_finish, empty_zir_region};
-
 import opt.ad_opt.cleanup_fold.{RegionFoldState, is_dce_safe_node, try_alias_node};
-
 import opt.ad_opt.rebuild.{rebuild_module_into_builder, resolve_alias};
-
 import opt.ad_opt.types.{AdOptConfig, AdOptError, AdOptResult, AdOptStats, ad_opt_stats_new};
-
 import opt.laws.cryptosafe.{build_cryptosafe_regions};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -36,9 +28,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, id_span_empty};
-
 import zir.validate.{validate_module};
 
 /// Returns a default empty `FuncDef` sentinel for safe out-of-bounds reads.

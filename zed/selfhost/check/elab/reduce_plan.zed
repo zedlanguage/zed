@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/elab/reduce_plan.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import kernel.term_prim.{Prim};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import check.s4_core.ast_walk.{resolved_expr_res};
-
 import zir.intrinsics.{IntrinsicId};
-
 import zir.par_fold_flags.{
   par_fold_op_add,
   par_fold_op_and,

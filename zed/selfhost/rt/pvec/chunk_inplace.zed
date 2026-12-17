@@ -1,13 +1,9 @@
 //! Mirrors: crates/zed-rt/src/pvec/chunk_inplace.rs
 
 import rt.heap.{heap_bump_reuse_count};
-
 import rt.heap_coll.{PVecRootBody, heap_is_unique_ptr, heap_set_header_len, heap_write_pvec_root};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pvec.chunk_tree.{
   ChunkPayload,
   chunk_slot_elems,
@@ -16,7 +12,6 @@ import rt.pvec.chunk_tree.{
   chunk_slot_shift,
   read_chunk_node,
 };
-
 import rt.pvec_node.{
   heap_alloc_pvec_node,
   max_pvec_depth,
@@ -29,7 +24,6 @@ import rt.pvec_node.{
   pvec_replace_node_slot_in_place,
   pvec_write_word_at,
 };
-
 import rt.word.{Word, word_as_int, word_int, word_unit};
 
 /// Maximum radix shift allowed for an in-place chunk root (`(MAX_PVEC_DEPTH - 1) * 5 = 35`).

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/simd/emit.rs
 
 import codegen.s3_core.abi.{OptLevel};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   IrModule,
@@ -15,19 +14,14 @@ import codegen.s3_core.clif_ir.{
   ir_module_define_func,
   ir_module_new,
 };
-
 import codegen.simd.ir_fastdiv_bounds.{
   build_fastdiv_loop_ir,
   build_slp_packed_ir,
   build_unsigned_bounds_read_ir,
 };
-
 import codegen.simd.ir_reduce_evl.{build_canonical_tree_reduce_ir, build_masked_evl_ir};
-
 import codegen.simd.ir_vec.{build_axpy_ir, build_map_affine_ir, build_stencil_1d_ir, simd_kernel_sig};
-
 import codegen.simd.plan.{SimdCodegenInspection, SimdKernelPlan, simd_kernel_plan_validate};
-
 import codegen.simd.types.{SimdKernelOp, SimdLowerError};
 
 /// Compiled pure-Zed SIMD kernel holding its validated [SimdKernelPlan] and lowered [IrFunc].

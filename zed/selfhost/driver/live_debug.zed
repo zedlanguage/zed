@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/live_debug.rs
 
 import driver.agent_json.{hash_source};
-
 import driver.live_debug.checkpoints.{
   LiveDebugTimeline,
   ReplayContinueMode,
@@ -14,7 +13,6 @@ import driver.live_debug.checkpoints.{
   replay_continue_render_json,
   timeline_find_checkpoint_by_epoch,
 };
-
 import driver.live_debug.nan_origin.{
   NanOriginConfig,
   NanOriginReport,
@@ -28,11 +26,8 @@ import driver.live_debug.nan_origin.{
   nan_origin_render_plain,
   nan_origin_report_disabled,
 };
-
 import driver.live_debug.nan_trace.{inspect_nan_origin_zir};
-
 import driver.pipeline.{check_zero_leaks};
-
 import driver.port_replay.{
   ContinueTier,
   ReplayBoundaryMode,
@@ -41,27 +36,16 @@ import driver.port_replay.{
   record_waves,
   replay_waves,
 };
-
 import driver.port_replay.exec.{MockHostState, ReplayWaveStamp, mock_host_new};
-
 import driver.s2_core.types.{DriverError, PortCaps, driver_error_display, port_caps_deny_all};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, interner_new};
-
 import span.source.{SourceMap, source_map_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.error.{syntax_error_display};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zir.ir.{ZirModule};
 
 /// Configuration for [LiveDebugSession].

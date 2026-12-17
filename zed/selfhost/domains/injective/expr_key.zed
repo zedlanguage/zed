@@ -5,13 +5,9 @@
 //! identical across all fields, intervals, and subtrees.
 
 import domains.injective.bit_swizzle_eval.{OptOuterAffine};
-
 import domains.injective.types.{IntTerm, KeyExpr, PieceBranch, RatTerm, facet_grade_name};
-
 import domains.shapes.ext_dom.{Bound, Interval};
-
 import domains.units.ext_num.{int_to_dec};
-
 import domains.units.ext_rat.{rat_to_dec, rat_zero};
 
 /// Serializes an extended `Bound` canonically.

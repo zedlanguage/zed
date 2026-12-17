@@ -5,9 +5,7 @@
 //! It imports only the parser, so the 4-way test compiles the smallest program that parses a module.
 
 import span.types.{FileId, Span, file_id_new};
-
 import intern.interner.{interner_len, interner_new};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// File id of every parsed text.

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{MatchArm, pat_alloc};
-
 import kernel.value_types.{PatId, TermId, val_unit};
-
 import span.types.{Span};
-
 import check.elab.kernel_bridge_flow.gen_loop.{kint, klet, kprim, ktuple_get, kvar};
-
 import check.elab.kernel_bridge_flow.rec_kernel_ops.{
   REC_KERNEL_OP,
   RecStepSyms,
@@ -26,11 +21,8 @@ import check.elab.kernel_bridge_flow.rec_kernel_ops.{
   tail_step_call,
   wrap_kabort_check,
 };
-
 import check.elab.kernel_bridge_rec.{wrap_z_combinator};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
-
 import check.s4_core.plan_types.{RecShapeGraph, ShapeNode};
 
 /// Zero integer constant for empty worklist checks and slot 0.

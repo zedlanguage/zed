@@ -9,31 +9,25 @@ import driver.middle_end.{
   middle_end_report_new,
   plan_middle_end_run,
 };
-
 import driver.oracle.{
   sanitize_oracle_tag,
   verify_kernel_wire_parity_typed,
   verify_kernel_wire_parity_untyped,
   verify_oracle_invariants,
 };
-
 import driver.oracle.errs_norm.{normalize_any_canon, normalize_errs_set_canonical};
-
 import driver.oracle.fuel_bridge.{
   build_scc_fuel_limits,
   extract_kernel_fuel_entries,
   fuel_limits_insert,
   fuel_limits_new,
 };
-
 import driver.oracle.tree_shake_bridge.{
   build_func_remap_from_reach,
   has_executable_entry,
   remap_unit_fuel_limits,
 };
-
 import driver.oracle.wire_norm.{normalize_canonical_typed};
-
 import driver.oracle_cli.{
   CliOracleReport,
   assert_cli_four_way_parity,
@@ -42,11 +36,8 @@ import driver.oracle_cli.{
   cli_exit_code_o1,
   entry_arity_zir,
 };
-
 import driver.oracle_opt.{check_r3_opt_min_steps, ensure_proved_grade, verify_r3_opt_outcomes};
-
 import driver.oracle_port.{verify_port_replay_outputs, verify_print_mode_outputs};
-
 import driver.value_codec.{
   RangeBodySpec,
   format_range_surface,
@@ -54,7 +45,6 @@ import driver.value_codec.{
   format_val_surface,
   surface_eq_and_format,
 };
-
 import driver.value_codec_typed.{
   classify_family_type,
   classify_seq_type,
@@ -62,17 +52,11 @@ import driver.value_codec_typed.{
   write_bytes_surface,
   write_interval_set_surface,
 };
-
 import intern.interner.{interner_new};
-
 import kernel.value_types.{ClosedI64, val_arena_new, val_f64, val_i64, val_tuple};
-
 import num.float.{canon_f64_from_bits, canon_f64_new};
-
 import types.arena_ctors.{arena_array, arena_set, arena_tuple};
-
 import types.arena_intern.{arena_new};
-
 import zir.ir.{zir_module_new};
 
 /// Differential probe invoking `normalize_errs_set_canonical` byte-for-byte.

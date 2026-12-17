@@ -1,13 +1,9 @@
 //! Mirrors: crates/zed-rt/src/pam_monoid.rs
 
 import rt.pam_f64.{ExactF64Acc, NumericWordError};
-
 import rt.pam_types.{PamVal, pam_val_cmp};
-
 import rt.word.{Word, word_as_f64_bits, word_as_int, word_atom, word_int};
-
 import rt.word_atoms.{tag_atom, tag_f64, tag_heap_ptr, tag_int, tag_small_bytes, tag_small_str, tag_unit};
-
 import rt.word_f64.{f64_to_bits};
 
 /// Bit width of signed `i128` wrapping summation (`128`).

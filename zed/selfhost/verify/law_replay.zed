@@ -8,53 +8,31 @@
 //! Farkas `LinearWitness` obligations, and single-step or incremental replay.
 
 import ds.id.{fill_ints, set_int, u32_max};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import num.int.{I64_MAX};
-
 import verify.cert.{LawJust, RewriteStep, VerifyCert, step_justification_law_parts, step_justification_rule};
-
 import verify.cert_validate.{validate_verify_cert};
-
 import verify.codec_int.{arr_is_strictly_ascending};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.grade.{Grade};
-
 import verify.law_replay.compact.{compact_module};
-
 import verify.law_replay.dispatch.{check_linear_obligations, dispatch_law};
-
 import verify.law_replay.error.{LawReplayContext, LawReplayError};
-
 import verify.law_replay.incremental.{verify_law_cert_incremental};
-
 import verify.law_replay.incremental_validate.{MatchedTranslation};
-
 import verify.law_replay.incremental_validate_ops.{
   MatchedSortEntry,
   default_sort_entry,
   sort_matched_entries,
 };
-
 import verify.law_replay.index.{replay_index_build};
-
 import verify.law_replay.index_batch.{replay_batch_first_uncovered, replay_batch_new};
-
 import zir.arr.{get_int};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule, zir_module_new};
-
 import zir.validate.{validate_module};
 
 /// Parallel `(region_id, region_rank)` lookup tables populated while ordering raw matched node IDs.

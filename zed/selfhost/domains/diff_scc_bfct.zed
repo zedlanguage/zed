@@ -10,9 +10,7 @@
 //!    any contracted edge remains violated.
 
 import domains.core_ds.{SccResult, get_bool, get_int, repeat_bool, repeat_int, set_bool, set_int, tarjan_scc};
-
 import domains.diff_csr.{DiffUnsatWitness, SccFailure, WeightedCsr, build_weighted_csr};
-
 import domains.diff_scc_eq.{
   ContractedEdge,
   EqForest,
@@ -21,7 +19,6 @@ import domains.diff_scc_eq.{
   dummy_contracted_edge,
   lift_contracted_cycle,
 };
-
 import domains.refusal.{refusal_coupled_dense_system};
 
 /// Extracts all internal edges of SCC [cid] as a local `WeightedCsr` over vertices $0 \dots k - 1$.

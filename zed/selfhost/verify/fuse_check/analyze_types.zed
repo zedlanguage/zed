@@ -8,11 +8,8 @@
 //! `analyze_loop`, `roles_ext`, `roles`, `analyze_high`, and `analyze` form a strictly acyclic module DAG.
 
 import verify.cert.{BuilderKind};
-
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
-
 import zir.facts.{EdgeFact};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Algebraic summary of `Merger` accumulator slots for order-independence checks.

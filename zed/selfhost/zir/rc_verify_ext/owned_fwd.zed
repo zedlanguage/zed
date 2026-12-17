@@ -8,32 +8,21 @@
 //! the matching handler params are marked dead on entry.
 
 import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError, rc_plan_node, rc_plan_region};
-
 import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
-
 import zir.rc_outcomes_types.{ModuleOutcomes};
-
 import zir.rc_verify.base.{VerifyExt, mode_err, mode_is_owned_at, node_region};
-
 import zir.rc_verify.query.{
   else_body_result_node,
   outer_live_contains,
   single_owned_call_slot,
   value_used_after_node_in_region,
 };
-
 import intern.interner.{SymId, sym_id, sym_id_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Result of a step that updates the verifier tables.

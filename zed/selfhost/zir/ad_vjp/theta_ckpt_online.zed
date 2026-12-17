@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/theta_ckpt_online.rs 1-to-1.
 
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_create_region,
   vb_emit_apply,
@@ -16,11 +14,8 @@ import zir.ad_vjp.builder.{
   vb_emit_theta,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.state.{VjpState};
-
 import zir.ad_vjp.theta_revolve.{CkptTypes, emit_select_int};
-
 import span.types.{Span};
 
 /// Stumm-Walther online binomial checkpoint update: fills until `max_slots`, then evicts the leftmost

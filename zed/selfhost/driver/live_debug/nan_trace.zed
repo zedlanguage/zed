@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/live_debug/nan_trace.rs
 
 import driver.live_debug.nan_ops.{TraceVal, canon_f64_bits, eval_trace_prim, prim_op_label, trace_val_as_f64};
-
 import driver.live_debug.nan_origin.{
   NanOriginConfig,
   NanOriginReport,
@@ -12,7 +11,6 @@ import driver.live_debug.nan_origin.{
   float_class_classify,
   nan_origin_report_disabled,
 };
-
 import driver.live_debug.nan_trace_frame.{
   TraceFrame,
   TraceState,
@@ -21,21 +19,13 @@ import driver.live_debug.nan_trace_frame.{
   lookup_trace_val,
   make_frame,
 };
-
 import driver.s1_core.text.{dec_str};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.float.{canon_f64_get};
-
 import num.float32.{canon_f32_to_f64};
-
 import span.source.{SourceMap, source_map_get};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -47,9 +37,7 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
 
 /// Records exact first NaN and numerical anomaly provenance with resolved 1-based source line/column.

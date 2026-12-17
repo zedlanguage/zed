@@ -8,11 +8,8 @@
 //! value dominance in `zir.validate_scope_tour`, and port-state linearity in `zir.validate_ports`.
 
 import zir.ddg_validate.{check_ddg_ranks};
-
 import zir.ddg_validate_plans.{check_attached_plans};
-
 import zir.error.{ZirError};
-
 import zir.facts.{
   DomainSummary,
   EdgeFact,
@@ -22,43 +19,24 @@ import zir.facts.{
   cost_hint_is_valid,
   int_interval_is_inverted,
 };
-
 import zir.ffi_meta_mod.{validate_ffi_metadata};
-
 import zir.intrinsics_tiers_mod.{validate_intrinsics_metadata};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
-
 import zir.keypath_hash.{validate_keypath_entry};
-
 import zir.linalg_ad_meta_mod.{validate_linalg_ad_metadata};
-
 import zir.remap.{NodeRemapInfo};
-
 import zir.remap_validate.{validate_remap_entry};
-
 import zir.validate.repr.{check_boundary_reprs};
-
 import zir.validate_arena.{check_arena_bounds_and_ownership, get_node};
-
 import zir.validate_arity.{validate_all_arities};
-
 import zir.validate_ports.{validate_port_linearity};
-
 import zir.validate_scope.{build_region_dominators, check_intra_region_acyclicity};
-
 import zir.validate_scope_tour.{check_dominance_and_scoping};
-
 import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{ValueId};
 
 /// Validates [m] completely without native recursion, mirroring `validate_module`.

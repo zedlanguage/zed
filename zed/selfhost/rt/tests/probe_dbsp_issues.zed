@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.dbsp.{DbspError, dbsp_from_zset};
-
 import rt.dbsp_fix.{
   FiniteLatticeWitness,
   FixConfig,
@@ -10,7 +9,6 @@ import rt.dbsp_fix.{
   fix_config_with_witness,
   fix_witness_step_bound,
 };
-
 import rt.dbsp_fix_reach.{
   MutableReach,
   fact_map_change_delta,
@@ -18,7 +16,6 @@ import rt.dbsp_fix_reach.{
   mutable_reach_new,
   mutable_reach_step,
 };
-
 import rt.dbsp_plan.{
   CompiledDbspPlan,
   DbspPlanBuilder,
@@ -31,7 +28,6 @@ import rt.dbsp_plan.{
   plan_builder_output,
   plan_builder_push,
 };
-
 import rt.dbsp_plan_exec.{
   DbspPlanHandle,
   plan_handle_commit,
@@ -41,19 +37,12 @@ import rt.dbsp_plan_exec.{
   plan_handle_step,
   plan_instantiate,
 };
-
 import rt.dbsp_plan_spec.{decode_plan_spec};
-
 import rt.dbsp_plan_view.{plan_handle_output_snapshot, plan_handle_outputs, plan_handle_snapshot_state};
-
 import rt.dbsp_wave.{wave_stamp_root};
-
 import rt.word.{word_as_int, word_int};
-
 import rt.zset.{zbatch_from_unsorted};
-
 import rt.zset_trace.{zbatch_same};
-
 import rt.zset_types.{ZBatch, ZEntry, zbatch_empty, zentry_at};
 
 /// Canonical batch from `(k, v, w)` triples (empty on overflow).

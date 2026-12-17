@@ -6,15 +6,10 @@
 //! `clip_int_domain_ge`, `nonneg_int_domain`, and `is_unconstrained_nonneg`).
 
 import domains.congruence.{cong_is_top, cong_top};
-
 import domains.finite_set.{fs_from_vec};
-
 import domains.interval.{iv_at_least, iv_is_empty, iv_is_top, iv_meet};
-
 import domains.product.{IntDomain, idom_reduce, idom_top};
-
 import types.arena_mu_hooks.{CarrierPair, compute_mu_carriers_and_full};
-
 import types.arena_node.{
   TypeArena,
   TypeId,
@@ -25,7 +20,6 @@ import types.arena_node.{
   arena_unfolded_mu,
   record_type_is_any_struct,
 };
-
 import types.carrier.{
   CarrierMask,
   ValueRepr,
@@ -39,7 +33,6 @@ import types.carrier.{
   carrier_mask_union,
   value_repr_union,
 };
-
 import types.float_domain.{float_domain_carrier, float_domain_is_top};
 
 /// Computes both `(carriers, full_carriers)` for a newly interned `TypeNode`.

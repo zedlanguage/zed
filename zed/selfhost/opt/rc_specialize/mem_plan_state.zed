@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-opt/src/rc_specialize/mod.rs.
 
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.memory_plan.{
   NodeElisionPlan,
   RegionElisionPlan,
@@ -21,11 +17,8 @@ import zir.memory_plan.{
   static_card_join,
   static_card_tag,
 };
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_model.{RcOp};
-
 import zir.rc_plan.{OwnershipMode};
 
 /// Maximum drop bitmask bit index (`64`).

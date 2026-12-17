@@ -4,9 +4,7 @@
 //! `PortCaps = []`).
 
 import arch.linux.{linux_intrinsics};
-
 import arch.macos.{macos_intrinsics, macos_mangle_symbol};
-
 import arch.target.{
   AbiKind,
   ArchTarget,
@@ -16,9 +14,7 @@ import arch.target.{
   arch_pe_select_subsystems,
   arch_target_info,
 };
-
 import arch.wasi.{wasi_intrinsics};
-
 import arch.windows.{windows_intrinsics};
 
 /// Lowered FFI call convention plan for one foreign symbol on one [ArchTarget].

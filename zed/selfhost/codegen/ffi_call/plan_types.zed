@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call/plan_types.rs
 
 import codegen.c_abi.classify_targets.{CallAbiPlan};
-
 import codegen.c_abi.target.{CAbiTarget};
-
 import codegen.c_abi.types.{CFnPtrSig};
-
 import hash.digest.{Digest};
 
 /// Execution placement of a `@foreign` call (`design/05-06 §§1.1, 6, 7`).

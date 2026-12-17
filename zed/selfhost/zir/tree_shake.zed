@@ -5,23 +5,14 @@
 //! `tree_shake.{types,reach,tables,meta,meta_plans,rebuild,rebuild_nodes}`.
 
 import intern.interner.{StringInterner, interner_new};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{RcPlanError};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.tree_shake.reach.{compute_reachability};
-
 import zir.tree_shake.rebuild.{rebuild_shaken_module};
-
 import zir.tree_shake.types.{
   ReachFuncsRes,
   TreeShakeRcRes,
@@ -33,7 +24,6 @@ import zir.tree_shake.types.{
   tree_shake_stats_is_reachable,
   tree_shake_stats_remapped_func,
 };
-
 import zir.arr.{OptInt};
 
 /// Computes which functions in [m] are transitively reachable from [roots] in $O(V + E)$.

@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/fold_ops.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.builder.{builder_set_region_results};
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -17,23 +14,14 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_return,
 };
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, NodeKind, PrimOp};
-
 import stage.eval_ops.{eval_zir_prim_const};
-
 import stage.residual_fold.{fold_direct_pure_call};
-
 import stage.residual_fold_eval.{residual_budget_can_fit, residual_budget_max_pow_bits, residual_budget_tick};
-
 import stage.spec_dedup.fold_regions.{cf_finish_structured, cf_step_structured};
-
 import stage.spec_dedup.fold_regions_ops.{
   CandidateFolder,
   DedupRegionWork,

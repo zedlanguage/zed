@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/pvec/chunk_tree.rs
 
 import rt.heap.{heap_alloc_raw, heap_release_live, heap_retain_live};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_slot_at_known_address, heap_word_from_ptr, rc_header_new};
-
 import rt.heap_tags.{RtError, obj_tag_tuple};
-
 import rt.word.{Word, word_as_int, word_int, word_unit};
 
 /// Proven Hirai-Yamamoto / Blelloch-Ferizovic-Sun weight-balance ratio `Delta = 3`.

@@ -8,25 +8,15 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix/lower_emit.rs
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import stage.core_arr.{sat_add_u64};
-
 import stage.core_types.{StageLimits};
-
 import syntax.user_grammar.compile_types.{CompiledUserGrammar};
-
 import syntax.user_grammar.error.{GrammarExecError, GrammarParseError, GrammarVerifyError};
-
 import syntax.user_grammar.ir.{GrammarMode, RelationalConstraint, RuleKind, UserGrammarSpec};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport};
-
 import zir.builder.{ModuleBuilder, ParamSpec, builder_create_region, builder_set_region_results};
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -34,15 +24,10 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_theta,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.ir.{RegionKind, ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, PrimOp};
 
 /// Domain separation tag for staged user-grammar plan BLAKE3 digests (`0x7A`).

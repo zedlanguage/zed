@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/facet/laws_sound.rs
 
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.facet_sound_aux.{
   E_FACET_LAW_VIOLATION,
   FacetLawKind,
@@ -17,13 +16,9 @@ import check.s5a_core.facet_sound_aux.{
   spec_proj1_aux,
   spec_proj2_aux,
 };
-
 import diag.model.{DiagDoc};
-
 import span.types.{Span};
-
 import types.facet.lattice.{lattice_len, lattice_top};
-
 import types.facet.target.{
   FacetOpBinary,
   FacetOpUnary,

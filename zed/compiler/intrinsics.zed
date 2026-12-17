@@ -3,9 +3,7 @@
 //! ambient host capabilities (`PortCaps = []`).
 
 import intrinsics.catalog as tic;
-
 import intrinsics.query_check as tiq;
-
 import intrinsics.stage as tis;
 
 // --- Public Catalog, Query-Check & Staging Facade ---

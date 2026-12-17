@@ -7,7 +7,6 @@
 //! `syntax.diag_convert_order`.
 
 import span.types.{Span, span_int_to_dec, span_new, span_synthetic};
-
 import syntax.diag.{
   SyntaxDiag,
   SyntaxEdit,
@@ -17,15 +16,10 @@ import syntax.diag.{
   syntax_repair_single,
   syntax_repair_with_safety,
 };
-
 import syntax.diag_convert_lex.{hygiene_error_to_diag};
-
 import syntax.diag_convert_order.{syntax_diags_sort_dedup};
-
 import syntax.diag_dot_assign.{dot_assign_error_to_diag};
-
 import syntax.error.{SyntaxError, format_diag_char, syntax_error_display, syntax_error_span};
-
 import syntax.error_payload.{
   SyntaxErrorInvalidAtom,
   SyntaxErrorMixedParSeqBool,

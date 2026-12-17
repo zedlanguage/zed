@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone.rs
 
 import check.effects.dead_types.{dead_is_branch_dead};
-
 import check.effects.demand_cone_collect.{rc_step_block_work};
-
 import check.effects.demand_cone_eval.{
   rc_enter_name_expr,
   rc_enter_unordered_expr,
@@ -15,15 +13,10 @@ import check.effects.demand_cone_eval.{
   rc_finish_branches,
   rc_finish_unordered,
 };
-
 import check.effects.demand_cone_materialize.{rc_chain_pred_with_cone, rc_join_after_targets_cone};
-
 import check.effects.demand_cone_par.{rc_finish_par_bool};
-
 import check.effects.demand_cone_roots.{collect_region_roots};
-
 import check.effects.demand_cone_state.{extract_after_local_targets};
-
 import check.effects.demand_cone_types.{
   ChainState,
   DStep,
@@ -35,23 +28,14 @@ import check.effects.demand_cone_types.{
   expr_cone_is_empty,
   region_state_new,
 };
-
 import check.effects.par_bool_diag.{emit_cryptosafe_full_scan_note};
-
 import check.effects.types.{EffectTable};
-
 import check.s3_core.env.{CheckEnv, ResolvedView};
-
 import intern.interner.{StringInterner};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_count, arena_expr_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{ParBoolOp};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Schedules a sequential-first expression (`cond` + branches, `lhs` + `rhs`, etc.).

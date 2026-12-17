@@ -17,19 +17,12 @@ import zir.contify_types.{
   TailCallSite,
   ValFlow,
 };
-
 import zir.contify_types_ops.{rid_idx, vid_idx};
-
 import zir.ir.{Node, Region, ZirModule, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.arr.{concat_ints, sort_ints};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import ds.dense_map.{DenseMap, dense_map_insert, dense_map_with_capacity};
 
 /// Single `(host_region, sorted_members)` entry produced by [collect_host_entries].

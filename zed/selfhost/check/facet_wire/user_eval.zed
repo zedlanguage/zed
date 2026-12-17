@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/facet_wire/user_eval.rs
 
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.bridge.{parse_int_lexeme};
-
 import check.s5a_core.user_eval_ops.{
   EvalErr,
   UserVal,
@@ -17,15 +15,10 @@ import check.s5a_core.user_eval_ops.{
   uval_eval_unary,
   uval_outside_err,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.expr_ops.{BinOp, MatchArm, UnaryOp};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Formats [v] in canonical Zed surface syntax.

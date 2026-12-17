@@ -4,18 +4,14 @@
 //! time.
 
 import verify.egraph_verify.analysis.{analyze_and_validate_terms};
-
 import verify.egraph_verify.codec.{compute_term_dag_digest, verify_egraph_cert_digest};
-
 import verify.egraph_verify.error.{EGraphVerifyError, EGraphVerifyReport, EndpointErr, LimitErr, StepPairErr};
-
 import verify.egraph_verify.eval.{
   StepCheckRes,
   StepVerifyCtx,
   verify_ac_canonicalize_step,
   verify_constant_fold_step,
 };
-
 import verify.egraph_verify.policy.{
   BoundSorts,
   CertPat,
@@ -23,9 +19,7 @@ import verify.egraph_verify.policy.{
   VerifyPolicy,
   bound_sorts_default,
 };
-
 import verify.egraph_verify.rules.{RuleStepArgs, verify_rule_step};
-
 import verify.egraph_verify.term.{
   CertNode,
   cert_ac_tag,
@@ -37,11 +31,8 @@ import verify.egraph_verify.term.{
   secret_taint_is_secret,
   self_equal_step,
 };
-
 import verify.egraph_verify.term_ops.{cert_node_arity, cert_node_children};
-
 import verify.egraph_verify.types.{CertStep, EGraphCert};
-
 import verify.egraph_verify.uf.{
   EClassUnionFind,
   TermAnalysis,
@@ -52,7 +43,6 @@ import verify.egraph_verify.uf.{
   ec_uf_union_checked,
   unify_sorts,
 };
-
 import zir.arr.{get_bool, get_int};
 
 /// Result of [verify_egraph_cert] and [verify_egraph_cert_bound].

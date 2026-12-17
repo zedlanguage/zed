@@ -7,9 +7,7 @@
 //! root digest fails closed with the exact tampered index.
 
 import b3_compress.{b3_digest_hex, b3_keyed_hash_bytes};
-
 import codec.{json_field_bool, json_field_int, json_field_str, push_u32_le, push_u64_le, str_to_byte_ints};
-
 import sort_util.{set_int, str_cmp};
 
 /// Canonical magic header identifying tamper-evident `ZEDRLOG3` replay bundles.

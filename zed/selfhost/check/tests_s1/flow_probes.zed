@@ -1,13 +1,9 @@
 //! Deterministic differential probes for `taint`, `order`, and `order_facet`.
 
 import check.order.{order_check_slice_by_key, order_discharge_sort, order_synthesize_chunk_by};
-
 import check.order.chunk.{chunk_by_cert_is_global_unique, chunk_by_cert_verify_digest};
-
 import check.order.discharge.{sort_decision_hash_tag, sort_plan_verify_digest, sort_request_stable};
-
 import check.order.lattice.{seq_order_join};
-
 import check.order.lattice_a.{
   order_key_field_path,
   order_key_identity,
@@ -15,30 +11,20 @@ import check.order.lattice_a.{
   order_rel_strict_asc,
   order_rel_strict_desc,
 };
-
 import check.order.slice_diag.{SliceByKeyDiagCtx, range_slice_plan_verify_digest};
-
 import check.order_facet.{order_facet_check_join, order_facet_check_without};
-
 import check.order_facet.nonblocking.{nonblocking_is_blocking, nonblocking_join};
-
 import check.order_facet.order_rules_a.{order_facet_canonical_label};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.taint.{taint_check_without_rejected, taint_standard_config, taint_standard_lattice};
-
 import check.taint.lattice.{taint_lattice_format_set};
-
 import check.taint.lattice_a.{
   taint_lattice_label_set_or_top,
   taint_set_ideal_size,
   taint_set_join,
   taint_set_le,
 };
-
 import check.taint.param_mask.{param_mask_bits, param_mask_contains, param_mask_single, param_mask_union};
-
 import span.types.{span_synthetic};
 
 /// Probes `taint` 128-bit lattice join/ordering, 60-bit-word `ParamMask` high indices, and `without` refusal.

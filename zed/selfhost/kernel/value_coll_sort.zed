@@ -5,11 +5,8 @@
 //! semantics with zero native recursion.
 
 import intern.interner.{SymId};
-
 import kernel.value_ord_traits.{val_cmp, val_eq};
-
 import kernel.value_types.{FamilyEntry, RecordEntry, ValArena, ValId, val_family_raw, val_record_raw};
-
 import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
 
 /// Merges two adjacent sorted [RecordEntry] runs inside [cur] (`[lo..mid)` and `[mid..hi)`).

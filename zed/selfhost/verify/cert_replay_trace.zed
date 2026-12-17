@@ -6,11 +6,8 @@
 //! `verify_combined_trace_impl` so every `verify.cert_replay*` module stays under 500 LOC and acyclic.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{LawJust, RewriteStep, VerifyCert};
-
 import verify.cert_replay_error.{
   CombinedAuditReport,
   CombinedAuditRes,
@@ -18,25 +15,15 @@ import verify.cert_replay_error.{
   CombinedReplayError,
   lift_domain_fact_error,
 };
-
 import verify.cert_validate.{validate_verify_cert};
-
 import verify.domain_fact.{verify_domain_fact_step};
-
 import verify.fuse_check.{check_rc_balance_only, check_unique_aliases_only, verify_single_fusion_final};
-
 import verify.fuse_check.step_audit.{FusionAuditReport};
-
 import verify.law_replay.{replay_step_inner};
-
 import verify.law_replay.incremental_state.{IncrementalReplayState};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule, zir_module_new};
-
 import zir.validate.{validate_module};
 
 /// Optional materialized `ZirModule` tracked across mixed steps.

@@ -5,7 +5,6 @@
 //! live in `zir.prim_meta_reuse`.
 
 import zir.ir_ops.{PrimOp};
-
 import zir.prim_meta_ext.{PrimSimpleMeta, prim_ext_simple_meta, prim_from_ext_tag, prim_from_ext_text};
 
 /// Returns `(binary_tag, text_name)` for every payload-free [PrimOp], or `#none` for the six parameterized

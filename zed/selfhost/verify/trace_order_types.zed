@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-verify/src/trace_order.rs
 
 import hash.digest.{Digest};
-
 import verify.grade.{Grade};
-
 import verify.termination.{TerminationCert};
-
 import zir.ddg_rank.{VersionRank, version_rank_strictly_precedes};
 
 /// Binary certificate kind tag (`6`) for `TraceOrderCert` inside `b"ZEDVCERT"`.

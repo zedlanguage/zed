@@ -2,15 +2,10 @@
 //! synthetic `span.types.Span` predicates shared across facet/domain checker modules.
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import domains.core_rat as crat;
-
 import domains.units.ext_rat as erat;
-
 import num.error.{NumError};
-
 import num.rat as nrat;
-
 import span.types.{Span, file_id_synthetic};
 
 /// Local alias for `domains.core_rat.Rat`.

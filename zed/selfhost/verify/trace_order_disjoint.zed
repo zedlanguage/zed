@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-verify/src/trace_order_disjoint.rs
 
 import ds.id.{ints_eq};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
-
 import verify.termination_zir_arith.{zir_empty_node, zir_empty_value_def, zir_inputs_or_empty};
-
 import verify.trace_order_error.{ToIdDetailErr, ToValIdDetailErr, TraceCheckRes, TraceOrderError};
-
 import verify.trace_order_types.{DisjointWriteWitness};
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Per-region extracted constant keyed-write entry.

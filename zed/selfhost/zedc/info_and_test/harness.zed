@@ -3,27 +3,16 @@
 //! Mirrors: crates/zedc/src/info_and_test/harness.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner, interner_contains, interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
-
 import syntax.ast.decl_item.{TestCase};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.format.{format_expr_with_mode};
-
 import syntax.format.text_util.{str_starts_with};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.core.text.{str_join};
-
 import zedc.doc_commands.{unwrap_annotated_id};
 
 /// One planned zero-argument harness case pairing an actual wrapper and an expected wrapper.

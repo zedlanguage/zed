@@ -12,19 +12,12 @@ import zir.validate_ports.consume_hubs.{
   is_unknown_ty,
   tag_edge,
 };
-
 import zir.validate_ports.consume_types.{ConsumeViolation, MustConsumeSpec, ValSet};
-
 import zir.port_ops.{atom_bubble_guarded_val};
-
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir.{
   Region,
   ZirModule,
@@ -34,13 +27,9 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.hash.util.{default_region};
-
 import zir.validate_ports.state_graph_ext.{func_get, node_get, region_get};
-
 import zir.par_fork_io.{par_node_fwd_inputs};
-
 import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, NodeKind, OptRegionId};
 
 /// Forwarding layout of one child region: [p_off] (first param), [r_off] (first result), [back] (loop back

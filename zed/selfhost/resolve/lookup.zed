@@ -6,17 +6,11 @@
 //! [ResolvedUnit], and [ResolvedWorkspace].
 
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.intern.{StringInterner, SymId};
-
 import resolve.imports.{extract_imports_from_ast};
-
 import resolve.imports_ws.{WorkspaceUnitInput, build_workspace_topo_graph, register_workspace_inputs};
-
 import resolve.model.{DefId, DefInfo, OverloadSetId, Resolution, Scope, ScopeId, UnitId};
-
 import resolve.model_err.{ResolveError, sort_resolve_errors};
-
 import resolve.overload_arena.{
   ChainSlice,
   OverloadArena,
@@ -25,21 +19,13 @@ import resolve.overload_arena.{
   overload_arena_get,
   overload_into_arena,
 };
-
 import resolve.overload_slice.{CandidateView};
-
 import resolve.prelude.{PreludeConfig};
-
 import resolve.prelude_tier.{UnitPreludeSource, collect_prelude_reach, order_prelude_first};
-
 import resolve.scopes.{lexical_env_with_prelude};
-
 import resolve.scopes_types.{dummy_def_info, dummy_scope};
-
 import resolve.unit_exports.{ImportSpec, UnitExports, exports_lookup_public_doc};
-
 import resolve.units.{UnitGraph, unit_graph_get, unit_graph_new, unit_graph_set, unit_graph_topo_order};
-
 import resolve.walk_tables.{
   ResolutionTables,
   UnitResolution,

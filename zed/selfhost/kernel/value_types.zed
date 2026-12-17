@@ -9,11 +9,8 @@
 //! Mirrors: crates/zed-kernel/src/term.rs
 
 import intern.interner.{SymId};
-
 import num.error.{Ord, ord_cmp_int, ord_is_eq, ord_is_gt, ord_is_lt};
-
 import num.float.{CanonF64};
-
 import num.int.{
   Int,
   int_add,
@@ -26,7 +23,6 @@ import num.int.{
   int_sub,
   int_zero,
 };
-
 import num.rat.{Rat};
 
 /// Compact handle for a kernel term inside `TermArena`.

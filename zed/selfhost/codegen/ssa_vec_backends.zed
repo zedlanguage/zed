@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/ssa_vec_backends.rs
 
 import codegen.approx_math.model.{ApproxMathPlan};
-
 import codegen.approx_math.types.{bilinear_float_kind};
-
 import codegen.quant_simd.plan.{QuantKernelPlan};
-
 import codegen.s2_core.target.{TargetKind};
-
 import codegen.s3_core.error.{CodegenError, codegen_backend_err};
-
 import codegen.simd.plan.{SimdKernelPlan};
-
 import codegen.simd.types.{simd_elem_is_float, simd_kernel_op_elem};
-
 import codegen.ssa_par_fork.{ParForkAuditSummary, audit_module_par_forks, par_fork_audit_summary_empty};
-
 import codegen.ssa_vec_backends.isa_gate.{
   X86IsaTier,
   active_x86_isa_tier,
@@ -25,11 +17,8 @@ import codegen.ssa_vec_backends.isa_gate.{
   validate_quant_isa_gate,
   validate_simd_isa_gate,
 };
-
 import zir.intrinsics_tiers.{cpu_tier_baseline};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Optional bundle of validated SIMD, quantized SIMD, `@approx`, and Dual-Strategy descriptors.

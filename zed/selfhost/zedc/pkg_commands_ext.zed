@@ -5,13 +5,9 @@
 //! (`cmd_check_pkg --incremental`, `report_nan_origin`).
 
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zedc.incremental_cmd.{run_incremental_check_pure};
-
 import zedc.live_debug_commands.{inspect_nan_origin_source_pure, nan_origin_config_enabled};
-
 import zedc.live_debug_report.{NanOriginReport, render_nan_origin_plain};
-
 import zedc.pkg_commands.{CheckOpts, detect_nan_origin_msg, format_check_summary};
 
 /// Formats the `zedc check` summary with an optional `[incremental ...]` suffix when `--incremental` ran.

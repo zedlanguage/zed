@@ -8,15 +8,10 @@
 //! `DbspBilinear`).
 
 import rt.dbsp.{DbspError};
-
 import rt.dbsp_fix.{FixConfig, FixOutcome, FixRelation, fix_witness_validate};
-
 import rt.dbsp_wave.{WaveStamp, wave_stamp_cmp_lex, wave_stamp_enter_scope};
-
 import rt.zset_ops.{zbatch_add, zbatch_sub};
-
 import rt.zset_trace.{zarr_diff_distinct, zarr_to_distinct, zbatch_same};
-
 import rt.zset_types.{ZBatch, ZSetError, zbatch_empty};
 
 /// Incremental nested `fix` runner with per-iteration persistent traces.

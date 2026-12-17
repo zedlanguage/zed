@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-check/src/scan/check_ty.rs
 
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
-
 import check.s3_core.lit_eval.{str_ends_with};
-
 import check.scan.ast_walk.{push_expr_children_full};
-
 import intern.interner.{interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_atom, arena_tuple};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops_inter.{arena_record};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms};
-
 import types.subtype.{is_subtype};
 
 /// Iterative worklist frame for [peek_init_acc_type].

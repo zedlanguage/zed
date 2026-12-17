@@ -4,20 +4,15 @@
 //! Mirrors: crates/zed-stage/src/reactive/lattice.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_bools, set_bool};
-
 import stage.core_arr.{get_bool_or};
-
 import stage.reactive.cost.{
   compute_downstream_costs,
   compute_region_meta,
   compute_region_topo_orders,
   estimate_node_eval_cost,
 };
-
 import stage.reactive.lattice_ctrl.{RegionWorklist, propagate_node_outputs, wl_enqueue};
-
 import stage.reactive.model.{ChangeStratum, ReactivePlanError, WaveRootSpec, stratum_join};
-
 import stage.reactive.seed.{
   ValueState,
   build_value_consumers,
@@ -26,13 +21,9 @@ import stage.reactive.seed.{
   set_stratum,
   validate_root_spec,
 };
-
 import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.validate.{validate_module};
 
 /// Derived structural, stratum, taint, and downstream-cost tables for a `ZirModule`.

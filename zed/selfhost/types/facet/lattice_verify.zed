@@ -5,9 +5,7 @@
 //! time.
 
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.facet.error.{FacetError, LatticeLawKind, LatticeLawViolationErr};
-
 import types.facet.lattice.{
   FiniteLattice,
   lattice_join,

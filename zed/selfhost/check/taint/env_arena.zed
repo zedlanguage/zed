@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/taint/env_arena.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.taint.env_arena_a.{
   ClosureBinding,
   ClosureEnvArena,
@@ -26,22 +25,16 @@ import check.taint.env_arena_a.{
   path_binding_map_empty,
   slot_set_id_empty,
 };
-
 import check.taint.env_arena_b.{
   arena_merge_opt,
   arena_project,
   collect_subst_postorder,
   path_binding_map_merge_one,
 };
-
 import check.taint.param_mask.{param_mask_bits, param_mask_is_empty};
-
 import check.taint.path_map_a.{path_is_excluded};
-
 import check.taint.transfer_a.{taint_val_clean, taint_val_join, taint_val_strip_param_masks};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
 
 /// Removes excluded paths from one node [env_id].

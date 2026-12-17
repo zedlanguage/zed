@@ -6,15 +6,10 @@
 //! classes (`ARM64-CT-1..4`).
 
 import consts.{A64_OP, A64_REG, CT_ERR, MEETS_ERR};
-
 import cr4_probes_ir.{verify_cr4_ir_probes};
-
 import ct_verify.{verify_ct_dit, verify_ct_dit_with_relocs};
-
 import encode.{encode_inst, mk_inst};
-
 import isa_tiers.{cond_eq, cond_ne};
-
 import mop_verify.{verify_meets};
 
 /// Runs all 8 CR4 `Meets` frame-lock/epilogue/`X29`/div-guard probes (`255` when all 8 fail closed).

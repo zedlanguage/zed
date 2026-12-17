@@ -9,13 +9,9 @@
 //! - Strict IEEE 754 float carriers never admit silent bilinear rewrites.
 
 import hash.digest.{Digest};
-
 import num.rat.{Rat};
-
 import opt.bilinear_lower.num_ext.{int_coprime_u64};
-
 import verify.bilinear.types.{BilinearError, BilinearReport, RingScope};
-
 import verify.fptaylor.{ErrorBudget, FpFormat, FpTaylorCert, FpTaylorError, OptRat, RatInterval};
 
 /// BLAKE3 domain tag for canonical exact-ring bilinear lowering decisions.

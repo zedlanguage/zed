@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/abi_dual.rs
 
 import codegen.abi_dual.clif.{ClifDualArtifact, emit_dual_strategy_clif, emit_niche_boundary_clif};
-
 import codegen.abi_dual.codec.{TaggedWord, decode_niche_word, encode_niche_word, niche_raw_skips_rc};
-
 import codegen.abi_dual.model.{
   AbiDualError,
   BuildProfile,
@@ -20,13 +18,9 @@ import codegen.abi_dual.model.{
   dual_lowering_config_new,
   dual_niche_context_default,
 };
-
 import codegen.abi_dual.niche.{classify_dual_niche, compute_layout_witness, seal_result_row};
-
 import codegen.abi_dual.plan.{plan_module_dual_lowering, verify_dual_lowering_plan, verify_one_repr_per_type};
-
 import zir.facts.{OptDomainSummary, ZirType};
-
 import zir.ir.{ZirModule};
 
 /// Combined Dual-Strategy plan and CLIF emission bundle.

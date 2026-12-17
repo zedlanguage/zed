@@ -13,18 +13,14 @@ import zir.validate_ports.state_graph.{
   is_concrete_non_state,
   is_state_value_ty,
 };
-
 import zir.validate_ports.state_graph_ext.{CallableInfo};
-
 import zir.validate_ports.type_check.{fn_state_types_compatible, fn_type_has_state, state_slot_type_mismatch};
-
 import zir.validate_ports.type_check_ext.{
   solver_check_fn_state_transfer,
   solver_is_bad_concrete_val,
   solver_is_pair_state_err,
   solver_is_slot_ty_mismatch,
 };
-
 import zir.validate_ports.types.{
   MSG_BAD_IN,
   MSG_BAD_OUT,
@@ -39,19 +35,12 @@ import zir.validate_ports.types.{
   port_err,
   port_violation_into_err,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.error.{ZirError};
-
 import zir.facts.{ZirType};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ir_ops.{ApplyTarget};
 
 /// Returns the edge-fact type of [v], or `#none` when it has no fact.

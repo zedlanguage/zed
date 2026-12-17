@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/keypath_check.rs
 
 import check.remap_expr.{CheckedRemapExpr};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_atom};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_carriers, arena_get};
-
 import types.arena_ops_inter.{arena_record};
-
 import types.carrier.{carrier_mask_contains};
-
 import types.subtype.{is_subtype};
 
 /// Diagnostic code for forbidden equality, ordering, pattern-match, or field inspection on opaque `Origin`.

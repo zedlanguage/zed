@@ -7,35 +7,20 @@
 //! Covers `Cli`, `Command`, and `BuildCliArgs`.
 
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zedc.abi_and_proof.{AbiArgs, ProofArgs};
-
 import zedc.agent_commands.{DevArgs, EditArgs, QueryArgs, SkillsArgs, ViewArgs};
-
 import zedc.agent_review_cmd.{CheckExeArgs, ContextArgs, SkillArgs, SpecArgs};
-
 import zedc.commands.{CliDiagFormat, CliOptLevel, CliOutputMode};
-
 import zedc.cover_and_ports.{CoverArgs, PortsArgs};
-
 import zedc.diff_commands.{DiffArgs};
-
 import zedc.doc_commands.{DocArgs};
-
 import zedc.gpu_commands.{DeviceArgs};
-
 import zedc.info_and_test.{InfoArgs, TestArgs};
-
 import zedc.inspect_commands.{ExplainArgs, InspectArgs, MemArgs, SizeArgs, TargetsArgs};
-
 import zedc.live_debug_commands.{LiveDebugArgs};
-
 import zedc.lsp_commands.{LspArgs};
-
 import zedc.merge_driver.{MergeDriverArgs};
-
 import zedc.protocol_commands.{KernelArgs, McpArgs};
-
 import zedc.rewrite_commands.{RewriteArgs};
 
 /// Closed 35-variant tag for `O(1)` zero-allocation `zedc` subcommand lookup.

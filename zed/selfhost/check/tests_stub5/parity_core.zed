@@ -10,18 +10,14 @@ import check.cost_check.derive_finish.{
   finish_loop,
   finish_seq,
 };
-
 import check.cost_check.derive_size.{dc_const_one};
-
 import check.cost_check.expr.{cost_constant};
-
 import check.effects.cryptosafe_sec73.{
   sec73_is_alloc_key_method,
   sec73_is_float_conv,
   sec73_is_port_method,
   sec73_rejects_binary,
 };
-
 import check.error_bounds.{
   eb_rat_inv_pow2,
   ext_carrier_label,
@@ -30,7 +26,6 @@ import check.error_bounds.{
   ext_float_max_finite,
   ext_float_unit_roundoff,
 };
-
 import check.member_res.{
   MemberResolution,
   member_res_table_expr_struct_owner,
@@ -42,9 +37,7 @@ import check.member_res.{
   member_res_table_len,
   member_res_table_new,
 };
-
 import check.store_schema.migration.{migration_plan_empty};
-
 import check.where_refine.normalize_float.{
   apply_float_class_finite,
   cmp_to_int_interval,
@@ -53,19 +46,12 @@ import check.where_refine.normalize_float.{
   refine_cmp_to_where,
   try_apply_float_cmp,
 };
-
 import domains.low_float.{FloatFormat};
-
 import intern.interner.{SymId};
-
 import num.int.{Int};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import types.arena.{ty_arena_new, ty_float};
-
 import types.float_domain.{float_domain_is_empty};
 
 /// IEEE-754 `f64` bit representation of `1.0`.

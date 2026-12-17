@@ -10,19 +10,12 @@
 //!   `m.keypaths`.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import opt.fuse.ir_util.{collect_child_regions, node_ins};
-
 import opt.laws.index_batch.{InsertBefore, RewriteBatch, batch_is_dead, batch_resolve};
-
 import opt.laws.op_mask.{default_keypath};
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.hash.util.{default_func_def, default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
 
 /// Groups pending `insert_before` helper `NodeId`s by their target `RegionId`.

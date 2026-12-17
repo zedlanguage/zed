@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/mix/dce_par.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{set_int};
-
 import span.types.{Span};
-
 import zir.arr.{OptInt};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.builder_emit.{
   builder_emit_dag_schedule,
   builder_emit_else_handle,
@@ -20,17 +16,11 @@ import zir.builder_emit.{
   builder_emit_par_fork,
   builder_emit_theta,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{zir_edge_fact, ZirModule, zir_dag_schedule_plan, zir_par_fork_plan_for, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, ForkMode, IdSpan, JoinMode, NodeKind, OptRegionId, ParBoolOp};
-
 import zir.par_fork.{
   DagChunkEdge,
   DagChunkMeta,

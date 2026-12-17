@@ -5,11 +5,8 @@
 //! $O(\log N + k \log N)$ iterative overlap and point-containment queries (zero recursion).
 
 import domains.bound.{Bound, bound_le, bound_lt, bound_max};
-
 import domains.congruence.{Congruence, cong_contains};
-
 import types.int_set.{IntSpan};
-
 import types.int_set_cover_sweep.{SpanCongEntry};
 
 /// Static max-endpoint augmented binary tree over `SpanCongEntry` sorted by `span.lo`.

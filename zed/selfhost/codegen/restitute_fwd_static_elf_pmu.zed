@@ -6,7 +6,6 @@ import codegen.ssa_restitute_fwd.{
   REST_FORWARD_MIN_NODES,
   region_tree_node_count_capped,
 };
-
 import codegen.static_syscall_elf.{
   arch_e_machine,
   arch_write_stub_bytes,
@@ -14,9 +13,7 @@ import codegen.static_syscall_elf.{
   is_tier0_verbatim_ascii,
   limits_allow_static_fast_path,
 };
-
 import zir.ir.{Node, Region, zir_module_new};
-
 import zir.ir_ops.{IdSpan};
 
 /// Constant iteration count for `O(1)` zero-allocation check (`256`).

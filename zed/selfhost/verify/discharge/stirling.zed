@@ -10,11 +10,8 @@
 //! $0..\!=\kappa^*$.
 
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{SymId, sym_id};
-
 import verify.codec_int.{int_div_rem_euclid};
-
 import verify.discharge.poly_core.{
   MonoFactor,
   Monomial,
@@ -27,7 +24,6 @@ import verify.discharge.poly_core.{
   poly_add_term,
   poly_zero,
 };
-
 import zir.arr.{get_int};
 
 /// Maximum per-variable degree supported before structural refusal (`anti-blowup`).

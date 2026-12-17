@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-stage/src/spec/mask_flow.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{ExprId, PatId, StmtId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import stage.p2_core.arr.{pack_u32_pair};
-
 import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs};
 
 /// Accumulated reverse local def-use edges and direct demand seeds for `MaskBuilder`.

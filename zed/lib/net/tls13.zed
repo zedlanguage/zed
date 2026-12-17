@@ -1,6 +1,5 @@
 //! TLSCiphertext protection for TLS_CHACHA20_POLY1305_SHA256.
 import crypto.aead.{AeadSealed, aead_chacha20_poly1305_seal, aead_chacha20_poly1305_open};
-
 import crypto.{sha256_bytes, hmac_sha256, hkdf_extract, hkdf_expand, ct_eq_bytes, valid_octets};
 
 /// RFC 8446 application-data content type (`23`; unboxed scalar for zero-alloc header checks).

@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/codec_bin/frame.rs
 
 import rt.bytes.{heap_bytes_slice_from_ptr};
-
 import rt.codec_bin_core.{
   BinCodecError,
   BinCursor,
@@ -17,23 +16,14 @@ import rt.codec_bin_core.{
   bin_err_truncated,
   length_width_byte_len,
 };
-
 import rt.heap.{heap_alloc_raw, heap_inc_rc, heap_new, heap_with_memory_limit};
-
 import rt.heap_coll.{BytesSliceBody, heap_expect_slot_tag, slot_read_bytes_slice};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_word_from_ptr, rc_header_new};
-
 import rt.heap_tags.{RtError, obj_tag_bytes_slice};
-
 import rt.owned.{heap_alloc_bytes_owned};
-
 import rt.owned_core.{OwnedWord, heap_check_owned, heap_wrap_allocated};
-
 import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
-
 import rt.word.{Word, word_unit};
-
 import rt.word_atoms.{mask_u64, u64_max};
 
 /// Fixed allocation size in bytes for a `BytesSlice` descriptor header (`32`).

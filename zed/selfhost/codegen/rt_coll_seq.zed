@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-codegen/src/rt_coll_seq.rs
 
 import codegen.rt_coll.{clamp_slice_words, or_rt_err, propagate_borrowed_atoms, rt_err_atom};
-
 import codegen.rt_owned.{int_to_word_with_atom, user_atom_id_of, word_bool, word_to_int};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.bytes as rt_bytes;
-
 import rt.bytes.{heap_bytes_slice_from_ptr};
-
 import rt.heap.{heap_alloc_raw, heap_header};
-
 import rt.heap_coll.{range_flag_inclusive, range_flag_open};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_word_from_ptr, rc_header_new};
-
 import rt.heap_tags.{obj_tag_bytes_buf, obj_tag_bytes_slice, obj_tag_range};
-
 import rt.range.{exact_finite_len, heap_alloc_range, heap_range_body};
-
 import rt.word.{Word, word_atom, word_int, word_unit};
-
 import rt.word_small.{word_is_small_bytes, word_unpack_small_bytes};
 
 /// Allocates a `Bytes` buffer from integer words (each must lie in `0..=255`).

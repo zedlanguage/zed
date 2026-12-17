@@ -15,13 +15,9 @@ import opt.ml_view.{
   ml_view_prim,
   ml_view_producer,
 };
-
 import zir.arr.{OptInt, contains_int, get_int, sort_dedup_ints};
-
 import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Body params whose next value is `param + 1` (`MlView::inductions`).

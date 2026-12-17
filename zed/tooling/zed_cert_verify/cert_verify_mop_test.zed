@@ -4,9 +4,7 @@
 //! `PartialEquiv` relational segments, and DOIT/DIT/`Zkt` constant-time trace verification.
 
 import cert_format.{CERT_ISA, MOpStep, RelSegment};
-
 import cryptosafe_trace.{CT_OP, verify_cryptosafe_trace};
-
 import mop_check.{MOP_OP, MOP_LIMIT, verify_all_mops, verify_rel_segments};
 
 /// Constructs a concise [MOpStep] for unit tests.

@@ -4,21 +4,13 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr.{ExprBinary, ExprCall, ExprIndex, ExprMethodCall, ExprUnary, ExprWith};
-
 import syntax.ast.expr_ops.{CallArg, FieldUpdate, RecordField};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.token.{tok_describe};
-
 import stage1_driver.parse_core.{fp_bump, fp_cur, fp_merge, fp_span, fp_tok_at};
-
 import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, pop_expr};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Steps `#mkIndex`, `#withNext`, and `#withPush` frames.

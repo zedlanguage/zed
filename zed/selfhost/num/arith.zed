@@ -5,7 +5,6 @@
 //! keep every file strictly under 500 LOC).
 
 import num.error.{NumError};
-
 import num.int.{
   Int,
   int_abs,
@@ -24,11 +23,8 @@ import num.int.{
   int_to_signed_limbs,
   int_zero,
 };
-
 import num.int.bigint.{nonneg_bit_len};
-
 import num.int.bigint_div.{limbs_iroot, limbs_isqrt};
-
 import num.int.ops.{int_div_floor, int_div_floor_nonzero, int_gcd, int_lcm, int_mod_floor_nonzero};
 
 /// Default maximum combined modulus bit width accepted by [crt] and `crt_many` ($4096$ bits).

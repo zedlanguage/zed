@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-driver/src/live_patch/wx_bridge.rs
 
 import driver.live_eval.cap.{EpochPin, WxPageId, live_table_config_default};
-
 import driver.live_eval.table.{live_is_page_resident, live_table_new};
-
 import driver.live_eval.table.promote.{table_drain_epochs, table_unpin_epoch};
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.live_eval.wx_page.{LiveFnHandle};
-
 import driver.live_patch.types.{Epoch, FnSlotId, LivePatchError};
-
 import driver.live_patch.wx_page.{
   EvalCodeTable,
   EvalEpochPin,
@@ -24,7 +18,6 @@ import driver.live_patch.wx_page.{
   WxRetiredPage,
   wx_page_id,
 };
-
 import zir.arr.{get_int};
 
 /// Unified live code table binding `live_patch` slots directly onto an executable `EvalCodeTable` with

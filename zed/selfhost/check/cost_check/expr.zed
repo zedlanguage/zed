@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/cost_check/expr.rs
 
 import num.error.{ord_to_int};
-
 import num.int.{Int, int_bit_len, int_cmp, int_from_zed, int_mul, int_to_zed};
-
 import num.rat.{Rat, rat_add, rat_ceil, rat_floor, rat_from_int, rat_is_positive, rat_one};
 
 /// Maximum monomial terms permitted in one canonical [CostExpr].

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/elab/verify.rs (4-way standalone probe).
 
 import check.elab.lower_mut_method.{peel_annot_expr};
-
 import check.tests_s4.probe_core.{
   probe_cast_and_stdio,
   probe_certs_theta_and_schedule,
@@ -13,7 +12,6 @@ import check.tests_s4.probe_core.{
   probe_monotone_cert_digest,
   probe_reorder_and_call_args,
 };
-
 import check.tests_s4.probe_elab.{probe_end_to_end_elab};
 
 /// Runs every core and end-to-end elaboration probe and returns their deterministic checksum.

@@ -9,15 +9,10 @@
 //! `zed-syntax`.
 
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.format.{format_module_with_mode};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.format.comment_reflow.{reflow_comment_block};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Canonically formats [src] in `DotAssign` mode with full AST-equality and comment-anchor verification.

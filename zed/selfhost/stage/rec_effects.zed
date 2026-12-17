@@ -7,25 +7,15 @@
 //! independently replayed through `verify.termination_check.verify_termination_cert`.
 
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
-
 import verify.termination.{TerminationCert};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import stage.p2_core.ast_util.{StageResolvedView};
-
 import stage.p2_core.check_types.{
   DefTerminationVerdict,
   IterationOrder,
@@ -35,13 +25,9 @@ import stage.p2_core.check_types.{
   e_preallocated_unbounded,
   e_total_unproved_termination,
 };
-
 import stage.p2_core.dag_types.{CompileDag};
-
 import stage.rec_effects_ast.{scan_callable_decls};
-
 import stage.rec_effects_cert.{CertBuildCtx, build_scc_termination_cert, group_verdicts_into_sccs};
-
 import stage.rec_effects_pub.{
   ensure_scc_effects_node,
   map_defs_to_existing_effects_nodes,
@@ -49,7 +35,6 @@ import stage.rec_effects_pub.{
   publish_state_new,
   publish_state_publish_scc,
 };
-
 import stage.rec_effects_pub.zir_reverify.{
   CompiledRecEffect,
   RecEffectsTable,

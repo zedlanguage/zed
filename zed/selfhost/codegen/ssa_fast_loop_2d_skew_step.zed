@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_skew_step.rs
 
 import codegen.ssa_fast_loop_2d_match.{zir_get_region};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Maximum number of carried scalar slots eligible for shift-register coalescing.

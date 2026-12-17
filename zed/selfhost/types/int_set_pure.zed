@@ -4,11 +4,8 @@
 //! `crates/zed-types/src/int_set.rs` so `types.int_set` stays well under the 500-LOC cap.
 
 import domains.bound.{bound_cmp};
-
 import domains.congruence.{Congruence};
-
 import domains.product.{IntDomain};
-
 import types.int_set.{IntSpan, int_span_from_interval, merge_int_spans, spans_covered_by};
 
 /// Lexicographically compares two `[int]` slices (`-1`, `0`, or `1`).

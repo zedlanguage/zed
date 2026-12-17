@@ -8,13 +8,9 @@
 //! (`ZED_RT_ASSERT_UNIQUE=1`) is enabled.
 
 import codegen.ssa_ump_elide.{UmpElideCtx, UmpLowerState, restitute_guard_key, ump_is_stack_excluded};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.memory_plan.{StaticMemoryPlan, node_elision_plan_empty};
-
 import zir.rc_model.{ModuleRcPlan, RcOp};
 
 /// Target runtime symbol selected by `UMP-1B-WIRE2` reuse, take, or drop-residual lowering.

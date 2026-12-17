@@ -1,11 +1,8 @@
 //! CR4 adversarial IR/SSA/dominance/type-class/taint probes for `zed/backend/arm64_full/` (`PortCaps = []`).
 
 import ir.{IrFunc, vty_f64, vty_i64, vty_void};
-
 import isa_tiers.{fill_i};
-
 import lower.{arm64_compile_cfg_fn};
-
 import programs.{mk_base_fn};
 
 /// CR4 negative IR probe selectors (`0..=12`).

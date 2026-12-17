@@ -5,7 +5,6 @@
 //! (`read_dbsp_val`, `write_dbsp_val`, `DbspVal`).
 
 import kernel.value_types.{ValArena, ValId, val_bool, val_get, val_i64, val_tuple, val_unit};
-
 import num.int.{int_as_small};
 
 /// Pure carrier tree mirroring `zed_rt::abi_dbsp_word::DbspVal`.

@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/elab/lower_closure_walk.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_pat, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, Param, RecordField};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import check.elab.{unwrap_annotated};
-
 import check.s4_core.closure_types.{CapWork, CaptureInputs, CaptureScratch, scratch_mark_bound};
-
 import check.s4_core.util.{sym_span_key};
 
 /// Pushes child work items for compound expression [expr] onto [work].

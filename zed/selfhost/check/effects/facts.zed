@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/effects/facts.rs
 
 import check.effects.direct.{direct_expr_effect_detail};
-
 import check.effects.facts_helpers.{
   extract_annot_facts,
   extract_expr_with_facet_facts,
@@ -12,21 +11,13 @@ import check.effects.facts_helpers.{
   record_facet_clause_facts,
   stmt_direct_push_grant,
 };
-
 import check.effects.graph_types.{GraphBuild};
-
 import check.effects.port_policy.{DirectEffectDetail};
-
 import check.effects.types.{FactSummary, eff_is_pure, fact_insert_grant, fact_summary_join};
-
 import check.s3_core.env.{rv_expr_resolution};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{ExprId, StmtId, TypeId};
 
 /// Computes the direct (non-recursive) `FactSummary` contributed by a single live expression [eid].

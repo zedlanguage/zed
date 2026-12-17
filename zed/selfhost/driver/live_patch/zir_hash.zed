@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-driver/src/live_patch/zir_hash.rs 1-to-1 over live `zir.ir.ZirModule`.
 
 import driver.live_patch.types.{LivePatchError};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import span.types.{u32_max};
-
 import zir.arr.{get_int, get_str};
-
 import zir.hash_facts.{hash_prim_op, hash_region_kind};
-
 import zir.hash_facts_core.{hash_const, hash_type};
-
 import zir.ir.{
   Region,
   ZirModule,
@@ -27,9 +19,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PortOp};
 
 /// Returns the wire discriminant byte for a ZIR `PortOp`.

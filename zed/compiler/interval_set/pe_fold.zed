@@ -5,9 +5,7 @@
 //! `design/05-04 §5c.1`).
 
 import libzed.core.ds as lds;
-
 import interval_set.algebra as isa;
-
 import interval_set.plan as isp;
 
 // --- PE IR Operation & Static Value Kind Tags ---

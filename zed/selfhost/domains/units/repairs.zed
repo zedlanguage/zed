@@ -5,9 +5,7 @@
 //! so `def.zed`, `expand.zed`, and `units_affine/*` share it cleanly without circular module dependencies.
 
 import domains.units.parse_num.{fold_unit_lookalikes};
-
 import domains.units.parse_num_utf8.{is_ascii_digit, str_ends_with, utf8_decode_at};
-
 import domains.units.registry.{UnitRegistry, reg_lookup_name};
 
 /// Split result for implicit trailing integer power spellings (e.g. `"m2"` -> `("m", "2")`).

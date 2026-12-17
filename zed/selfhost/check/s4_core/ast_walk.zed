@@ -5,23 +5,14 @@
 //! crates/zed-check/src/order.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId, Resolution};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, StringPart};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
-
 import types.carrier.{carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
 
 /// Looks up the `Resolution` recorded for expression [eid] in [resolved].

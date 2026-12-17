@@ -3,38 +3,24 @@
 //! Mirrors: crates/zed-check/src/obligations/check.rs
 
 import check.contracts.require.{require_predicate};
-
 import check.obligations.call_loc_hash.defaults.{sym_str};
-
 import check.obligations.check.under_require.{under_require_proves};
-
 import check.obligations.check_diag.{CollectorState, collector_process_prop, collector_record_outcome};
-
 import check.obligations.model.{
   AlgebraicClaimKind,
   E_OBLIGATION_NON_BOOL,
   SurfaceObligationKind,
   algebraic_claim_as_str,
 };
-
 import check.obligations.nested_walk.{waiver_for};
-
 import check.obligations.surface_eval.{check_algebraic_claim};
-
 import check.obligations.surface_poly.{SurfaceEvalOutcome, type_name};
-
 import check.obligations.surface_poly_cmp.{check_exhaustive_expr};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId, TypeId};
 
 /// Formats a non-negative integer for obligation naming.

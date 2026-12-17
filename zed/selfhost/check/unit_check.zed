@@ -5,43 +5,24 @@
 //! Mirrors: crates/zed-check/src/unit_check.rs
 
 import check.unit_check.ast_bridge as ab;
-
 import check.unit_check.ast_bridge_a as ab_a;
-
 import check.unit_check.attach as att;
-
 import check.unit_check.bidir as bd;
-
 import check.unit_check.bidir_eval as be;
-
 import check.unit_check.convert_a as cv_a;
-
 import check.unit_check.model as md;
-
 import check.unit_check.model_a as md_a;
-
 import check.unit_check.ops as uo;
-
 import check.unit_check.ops_bin_a as ub_a;
-
 import check.unit_check.poly as pl;
-
 import check.unit_check.poly_call as pc;
-
 import check.unit_check.user_facet as uf;
-
 import diag.model.{DiagDoc};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{Unit, UnitError};
-
 import intern.interner as ast_it_m;
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
 
 /// Local alias for AST `StringInterner`.

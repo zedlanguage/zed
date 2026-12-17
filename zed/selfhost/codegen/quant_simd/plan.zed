@@ -15,13 +15,9 @@ import codegen.quant_simd.types.{
   quant_op_requires_pshufb_tbl,
   ternary_pack_tag,
 };
-
 import codegen.s2_core.bits.{is_ascii_ident_char, is_ascii_ident_start};
-
 import codegen.s2_core.target.{TargetKind, target_kind_tag, target_profile};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_with_domain};
 
 /// Content-addressed, target-validated native Cranelift quantized SIMD lowering plan.

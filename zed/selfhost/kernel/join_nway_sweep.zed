@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-kernel/src/join_nway_prims.rs
 
 import kernel.error.{OptInterner};
-
 import kernel.remap_prims.{bsearch_node_idx, sort_dedup_nodes};
-
 import kernel.value_ord.{cmp_keys_opt};
-
 import kernel.value_types.{ValArena, ValId, val_tuple};
-
 import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
 
 /// Range-algebra union mode (`4`).

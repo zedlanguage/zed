@@ -4,20 +4,15 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/array_ops.rs 1-to-1.
 
 import zir.ad_jvp.shared.{is_differentiable_zir_type};
-
 import zir.builder.{param_spec_typed};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.ad_vjp.array_ops_seq.{
   emit_array_concat_vjp,
   emit_array_pop_vjp,
   emit_array_push_vjp,
   emit_array_slice_vjp,
 };
-
 import zir.ad_vjp.builder.{
   VbValOut,
   VjpBuilder,
@@ -29,9 +24,7 @@ import zir.ad_vjp.builder.{
   vb_expect_3,
   vb_set_region_results,
 };
-
 import zir.ad_jvp.carrier_kink.{join_tangent_types};
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   cotan_is_zero_or_unit,
@@ -40,15 +33,10 @@ import zir.ad_vjp.cotan.{
   cotan_type_for,
   materialize_cotan,
 };
-
 import zir.ad_vjp.op_ctx.{PrimVjpCtx, VjpTryCotanRes};
-
 import zir.ad_vjp.state.{VjpState, rev_ctx_primal, vjp_orig_ty};
-
 import zir.ad_vjp.types.{vjp_config_not_diff_atom};
-
 import zir.ad_vjp.zero_emit.{elem_ty_of, emit_is_nonempty_arr, emit_zero_array_by_len, emit_zero_for_type};
-
 import span.types.{Span};
 
 /// Re-exports [emit_is_nonempty_arr] from [zir.ad_vjp.zero_emit].

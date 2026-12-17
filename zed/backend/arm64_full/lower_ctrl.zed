@@ -2,17 +2,11 @@
 //! Patchable `UnitImage` branch hot-patching (`PortCaps = []`).
 
 import consts.{A64_REG, A64_ENC, A64_OP};
-
 import encode.{encode_inst, mk_inst};
-
 import ir.{IrFunc, ir_op_is_fp_dst, vty_word_pair};
-
 import ir_consts.{FX_KIND, IR_OP};
-
 import isa_tiers.{gi, push_u64, set_i};
-
 import lower_ops.{emit_epilogue_ex, emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
-
 import regalloc.{RegAllocResult};
 
 /// Byte truncation mask for `.rodata` emission.

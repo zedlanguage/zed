@@ -4,9 +4,7 @@
 //! in pure `SyntaxMode::DotAssign` Zed.
 
 import domains.injective.types.{IntTerm, KeyExpr, RatTerm};
-
 import domains.injective.types_ops.{int_bsearch, sort_dedup_ints};
-
 import domains.units.ext_rat.{rat_zero};
 
 /// Appends [coord] to [out] iff [coord] is present in sorted array [active].

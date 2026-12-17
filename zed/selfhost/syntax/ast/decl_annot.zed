@@ -7,9 +7,7 @@
 //! types, which in turn import the expression records.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg};
 
 /// Surface annotation `@checked`, `@ensure(x > 0)`, `@invariant(a <= b)`.

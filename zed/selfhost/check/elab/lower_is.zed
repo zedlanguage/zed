@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/elab/lower_is.rs
 
 import domains.product.{IntDomain};
-
 import kernel.term.{term_alloc_spanned};
-
 import kernel.value_types.{TermId, val_bytes};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.type_test.{type_test_spec_encode};
-
 import zir.type_test_types.{TypeTestFieldReq, TypeTestNode, TypeTestSpec};
-
 import check.elab.{ElabError};
-
 import check.elab.kernel_bridge_step.{KernelLowerer};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
-
 import check.s4_core.typed_unit.{TypedUnit};
 
 /// Worklist frame for strictly iterative semantic `TypeId -> TypeTestNode` lowering.

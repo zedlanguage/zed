@@ -9,17 +9,11 @@
 //! - Both explicit `config.secret_values` and `#parBool(_, true, _)` nodes seed the lattice.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import opt.placement.input.{empty_value_ddg_rank, seed_subtree_values};
-
 import opt.placement.model.{PlacementConfig};
-
 import opt.placement.taint_edges.{TaintEdges, empty_zir_node, push_checked, push_val_node_edges};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{ZirModule, zir_region_pool_slice};
-
 import zir.par_fork.{ParForkPlan};
 
 /// Runs $O(V + E)$ CSR BFS reachability over taint [edges] from [seeds].

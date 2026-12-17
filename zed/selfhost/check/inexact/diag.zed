@@ -17,7 +17,6 @@ import check.inexact.lattice_a.{
   w_inexact_map_key,
   w_inexact_rounded_eq,
 };
-
 import diag.model.{
   DiagDoc,
   diag_error,
@@ -26,9 +25,7 @@ import diag.model.{
   diag_with_note,
   diag_with_repair,
 };
-
 import diag.repair.{RepairOption, TextEdit};
-
 import span.types.{Span};
 
 /// Iteratively collects all distinct provenance sites reachable from [root] in $O(\text{reachable})$ time.

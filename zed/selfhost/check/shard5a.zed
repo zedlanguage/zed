@@ -4,13 +4,9 @@
 //! `PortCaps = []` and leaving `zed/selfhost/check/lib.zed` untouched for clean shard integration.
 
 import check.ad.{ad_classify, ad_tangent_space};
-
 import check.arrow_names.{check_arrow_name_compat, join_arrow_shapes};
-
 import check.atom_bubble.{merge_operand_atoms, split_arg_atoms};
-
 import check.atom_split_policy.{AtomSplitOut, conservative_bubble_all_atoms, has_any_atom_carrier};
-
 import check.call_bound.{
   CallBound,
   EndingVerdict,
@@ -20,7 +16,6 @@ import check.call_bound.{
   static_frame_bytes,
   synthesize_call_and_memory_bounds,
 };
-
 import check.codec.{
   CodecClass,
   CodecErrorMask,
@@ -30,9 +25,7 @@ import check.codec.{
   codec_err_mask_bad_encoding,
   codec_spec_new,
 };
-
 import check.codec.compose.{check_codec_class_requirement, compose_codec_chain};
-
 import check.codec.offset.{
   OffsetMapError,
   OffsetStack,
@@ -41,13 +34,9 @@ import check.codec.offset.{
   offset_stack_new,
   offset_stack_push,
 };
-
 import check.codec.surface.{CodecFacts, codec_facts_new, codec_surface_constructor};
-
 import check.codec.via.{CheckedViaPort, ViaViewCheck, check_port_via_codec};
-
 import check.compat.{CheckError, CheckSession, CheckedExpr, check_session_check_expr, check_session_new};
-
 import check.cone.{
   ConstVal,
   PendingPeBarrier,
@@ -55,39 +44,22 @@ import check.cone.{
   extract_singleton_const,
   pending_barrier_new,
 };
-
 import check.diag.{E_NON_EXHAUSTIVE_MATCH, E_TYPE_MISMATCH, E_UNHANDLED_FAILURE};
-
 import check.env.{type_env_effective_type, typed_unit_expr_type};
-
 import check.facet.{facet_check_stage, facet_diag_codes, facet_verify_laws};
-
 import check.facet.stage.{CheckerStageProfile, ProofGrade};
-
 import check.group_as_into.{check_as_into_source};
-
 import check.group_parse.{AsIntoClause, parse_as_into_clause};
-
 import check.infer_decl.{check_unit, check_unit_with_config};
-
 import check.s5a_core.facet_sound_aux.{FiniteFacetSpec};
-
 import check.s5a_core.types.{FnSig, ResolvedUnitView, TypeEnv, TypedUnit};
-
 import check.s5a_core.types_aux.{ArrowNameMismatch, ArrowNameShape, CheckConfig};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{FileId, Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.compat as compat_syn;
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Runs the full Shard 5A unit checker over [ast], [top_decls], and [resolved] with [config].

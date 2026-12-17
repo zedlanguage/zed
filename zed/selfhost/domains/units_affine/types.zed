@@ -6,11 +6,8 @@
 //! `domains.units_affine.*` imports these types without circular dependencies.
 
 import domains.units.ext_intern.{CanonF32, CanonF64, f32_from_bits, f64_from_bits};
-
 import domains.units.ext_num.{Ordering};
-
 import domains.units.ext_rat.{Rat, rat_zero};
-
 import domains.units.types.{LogBase, Unit, unit_one};
 
 /// Scalar numeric representation carrying a unit (`§4.7`, `§4.9`, `§4.11`, `§4.12`).

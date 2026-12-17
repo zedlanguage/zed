@@ -9,9 +9,7 @@
 //! as Rust clamps with `u32::try_from(len).unwrap_or(u32::MAX)`.
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
 
 /// Arena handle of an expression node in [AstArena].

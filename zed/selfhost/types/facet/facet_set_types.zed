@@ -6,9 +6,7 @@
 //! `crates/zed-types/src/facet/registry.rs`.
 
 import hash.digest.{Digest};
-
 import types.facet.arg.{FacetArg, facet_arg_cmp, facet_arg_eq};
-
 import types.facet.types.{FacetId, facet_id_cmp, facet_id_eq};
 
 /// Provenance of a carried fact on a value or type (`design/04-04 §2.3.3`).

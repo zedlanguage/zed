@@ -5,25 +5,15 @@
 //! that invoke `run_forward_nodes` live in [zir.ad_vjp.theta_step] to keep the module graph strictly acyclic.
 
 import zir.ad_jvp.shared.{is_differentiable_zir_type};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_unknown};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.ad_vjp.builder.{vb_create_region, vb_emit_theta};
-
 import zir.ad_vjp.cotan.{CotanMap};
-
 import zir.ad_vjp.ctrl_flow.{vjp_primal_zir_type};
-
 import zir.ad_vjp.lift_outer_scan.{direct_child_regions, region_needs_vjp_fn_types};
-
 import zir.ad_vjp.maps.{iimap_contains, iimap_new, iimap_set};
-
 import zir.ad_vjp.state.{
   FwdRegionState,
   RevCtx,
@@ -38,17 +28,11 @@ import zir.ad_vjp.state.{
   vjp_orig_ty,
   vjp_push_job,
 };
-
 import zir.ad_vjp.theta_ckpt.{fwd_theta_checkpointed};
-
 import zir.ad_vjp.theta_ckpt_rev.{rev_theta_checkpointed};
-
 import zir.ad_vjp.theta_linear.{fwd_theta_linear, rev_theta_linear};
-
 import zir.ad_vjp.types.{vjp_config_not_diff_atom};
-
 import span.types.{Span, span_synthetic};
-
 import intern.interner.{sym_id};
 
 /// Sentinel [Region] for unreachable out-of-bounds fallbacks.

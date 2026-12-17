@@ -1,7 +1,6 @@
 //! Pure-Zed differential & scaling probes for `ffi_call/*` and `ffi_export/*`.
 
 import codegen.c_abi.layout.{layout_cache_new};
-
 import codegen.c_abi.types.{
   CFnPtrSig,
   c_arena_prim,
@@ -11,24 +10,17 @@ import codegen.c_abi.types.{
   c_type_arena_new,
   layout_attr_default,
 };
-
 import codegen.ffi_call.{
   ffi_call_audit_closure_and_note,
   ffi_call_audit_sealed_link,
   ffi_call_lower_and_cache,
   ffi_call_verify_variant,
 };
-
 import codegen.ffi_call.native_lock.{NativeLibraryArtifact, hash_native_bytes};
-
 import codegen.ffi_call.plan_types.{ForeignImportDecl, OwnedHandleReturn};
-
 import codegen.ffi_call.seal.{ObjectSymbolRecord, sealed_policy_with_standard_os_abi};
-
 import codegen.ffi_call.variants.{VariantExportSig, parse_variants_spec, variant_table_lookup};
-
 import codegen.ffi_export.{ffi_export_build_all};
-
 import codegen.ffi_export.spec.{
   DlDataType,
   DlPackReturnInfo,
@@ -38,9 +30,7 @@ import codegen.ffi_export.spec.{
   dl_device_cpu,
   export_param_plain,
 };
-
 import codegen.s1_core.str_util.{fmt_int, str_contains};
-
 import hash.digest.{digest_from_bytes};
 
 /// Lowers a canonical `@foreign("sqlite3", "sqlite3_open")` call and returns `"<pro>:<epi>:<64-hex>"`.

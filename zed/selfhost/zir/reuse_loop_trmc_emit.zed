@@ -10,19 +10,12 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_trmc_emit.rs
 
 import zir.arr.{concat_ints, get_int, slice_ints};
-
 import zir.builder.{ParamSpec};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{Region, ZirModule, zir_node_inputs};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_liveness.tree_build.{def_empty_region};
-
 import zir.reuse_loop_clone.{CloneScratch, clone_node_iterative, region_topo_nodes};
-
 import zir.reuse_loop_emit.{
   TrmcEmitter,
   trmc_emitter_create_region,
@@ -33,7 +26,6 @@ import zir.reuse_loop_emit.{
   trmc_emitter_map_val,
   trmc_emitter_set_region_results,
 };
-
 import zir.reuse_loop_trmc_emit_ctx.{
   TrmcEmitCtx,
   build_emit_ctx,
@@ -45,13 +37,9 @@ import zir.reuse_loop_trmc_emit_ctx.{
   trmc_value_facts,
   unk_param_specs,
 };
-
 import zir.reuse_loop_trmc_emit_rec.{emit_trmc_branch_rec};
-
 import zir.reuse_loop_types.{TrmcCandidate};
-
 import span.types.{Span, span_synthetic};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Source and destination regions of one function being lowered (Rust `TrmcFuncTarget`).

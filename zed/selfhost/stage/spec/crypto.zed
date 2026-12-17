@@ -6,21 +6,13 @@
 //! static pruning of public compile-time constants.
 
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs, push_expr_children};
-
 import stage.spec.crypto_facets.{cf_annots_has, cf_ast_type_has_taint, cf_facet_is_taint};
-
 import stage.spec.crypto_walk.{crypto_drain_expr_work, crypto_scan_acc_new, crypto_scan_decl};
 
 /// Pre-scanned `@cryptosafe` function set and secret-tainted definitions.

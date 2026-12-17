@@ -7,9 +7,7 @@
 //! All functions are strictly iterative, `O(n)` in input size, and carry zero ambient capabilities.
 
 import diag.text_util.{diag_int_dec, str_cmp_bytes, str_trim};
-
 import syntax.format.text_util.{join_balanced, str_ends_with, str_starts_with, str_strip_prefix};
-
 import syntax.lexer.scanner.{bytes_text};
 
 /// Extracts raw UTF-8 substring `s[start..end]` clamped safely to `[0, s.byte_len]`.

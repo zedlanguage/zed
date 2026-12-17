@@ -18,43 +18,24 @@
 //! `N` function nodes.
 
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner, SymId};
-
 import opt.egraph.cert.emitter.{emit_egraph_cert_for_extracted};
-
 import opt.egraph.cert.policy.{egraph_cert_empty};
-
 import opt.egraph.cert.types.{ce_err_is_ok};
-
 import opt.egraph.core.{EGraph, eg_with_capacity};
-
 import opt.egraph.extract.knuth.{extract_acyclic};
-
 import opt.egraph.extract.model.{default_cost_model, ex_err_is_ok};
-
 import opt.egraph.extract.model_dag.{ExtractedDag, extracted_dag_empty};
-
 import opt.egraph.fold_ops.{SaturationReport, sat_err_is_ok, saturation_report_zero};
-
 import opt.egraph.hash.{cd_class_digest, compute_canonical_digests};
-
 import opt.egraph.node_limits.{eg_err_is_ok};
-
 import opt.egraph.pat.{em_err_is_ok};
-
 import opt.egraph.rebuild.{eg_rebuild};
-
 import opt.egraph.rules.{EGraphRewriteRule};
-
 import opt.egraph.rules_catalog.{distributive_rule, standard_algebraic_rules};
-
 import opt.egraph.scheduler.{backoff_saturate, backoff_scheduler_new};
-
 import opt.egraph.zir_bridge.emitter as zb_emit;
-
 import opt.egraph.zir_bridge.lower as zb_lower;
-
 import opt.egraph.zir_bridge.types.{
   ZirBridgeError,
   ZirConvergeConfig,
@@ -66,15 +47,10 @@ import opt.egraph.zir_bridge.types.{
   zbe_ok,
   zbe_saturation,
 };
-
 import verify.egraph_verify.types.{EGraphCert};
-
 import zir.arr.{get_int, sort_dedup_ints};
-
 import zir.facts.{ZirType, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_module_new};
-
 import zir.ir_ids.{FuncId};
 
 /// Fully converged single-function result (`ZirConvergeResult`).

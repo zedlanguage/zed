@@ -5,7 +5,6 @@
 //! iterative LIFO stack order in [facet_arg_write_hash].
 
 import hash.hasher.{FramedHasher};
-
 import types.core_rt.fmt_num.{bool_to_str, int_to_str, join_strs};
 
 local K = {

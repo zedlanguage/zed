@@ -9,9 +9,7 @@
 //! - Transitive forward secret propagation runs in $O(V + E)$ via CSR adjacency BFS.
 
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{StringInterner};
-
 import opt.rpc_cut.model.{
   AuthorityPin,
   RpcCutError,
@@ -23,17 +21,11 @@ import opt.rpc_cut.model.{
   rpc_graph_add_node,
   rpc_graph_new,
 };
-
 import opt.rpc_cut.zir_bridge_ctrl.{wire_node_dataflow};
-
 import opt.rpc_cut.zir_bridge_types.{zir_type_contains_state};
-
 import opt.rpc_cut.zir_bridge_wire.{BridgeCtx, rpc_set_node};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.keypath_ops.{keypath_show};
 
 /// Builds a forward CSR adjacency structure `(offsets, neighbors)` over directed edges of [graph].

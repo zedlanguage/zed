@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-codegen/src/rt_cli_pure.rs
 
 import codegen.rt_atoms.{rt_record_make, user_atom_id_of};
-
 import codegen.rt_cmp.{format_word_canonical};
-
 import codegen.s2_core.bits.{push_u32_le, u32_max};
-
 import codegen.s2_core.clif.{SimField, SimHeap, sim_alloc, sim_dec_rc};
-
 import codegen.s2_core.port_caps.{
   PortCaps,
   ProcGrant,
@@ -23,7 +19,6 @@ import codegen.s2_core.port_caps.{
   proc_grant_allow_env,
   proc_grant_new,
 };
-
 import rt.word.{Word, word_as_int, word_is_unit};
 
 /// Compact 32-byte `.rodata` descriptor emitted for `main(m: MainArgs)`.

@@ -6,9 +6,7 @@
 //! taking integer values. A final row `0 <= b` with `b < 0` proves unsatisfiability.
 
 import ds.id.{fill_ints, set_int};
-
 import verify.codec_int.{int_div_floor};
-
 import verify.linear.{
   Combine,
   FarkasCert,
@@ -23,7 +21,6 @@ import verify.linear.{
   linear_ineq_is_contradiction,
   weighted_sum,
 };
-
 import zir.arr.{get_int};
 
 /// Conclusion established by an accepted linear certificate.

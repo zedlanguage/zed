@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/trmc_validate/flow.rs
 
 import codegen.s3_core.error.{CodegenError};
-
 import codegen.s3_core.zir_nav.{
   s3_branches,
   s3_else_arms,
@@ -12,19 +11,14 @@ import codegen.s3_core.zir_nav.{
   s3_node_outs,
   s3_region_at,
 };
-
 import codegen.trmc_validate.flow_loopback.{
   trmc_const_val_of,
   trmc_is_unit_const,
   validate_hole_param_loopbacks,
 };
-
 import intern.interner.{sym_id};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, NodeKind};
 
 /// Directed value-flow adjacency graph inside one `Theta` body.

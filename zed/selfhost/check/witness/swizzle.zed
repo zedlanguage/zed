@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/witness/swizzle.rs
 
 import check.lit.{parse_int_lexeme};
-
 import check.witness.swizzle_ops.{
   BitOp,
   BitVal,
@@ -13,21 +12,13 @@ import check.witness.swizzle_ops.{
   finalize_bit_val,
   identity_sym_vec,
 };
-
 import check.witness.types_ctx.{WitnessContext, resolved_expr_def};
-
 import domains.injective.types.{KeyDomain, KeyExpr};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.lookup.{resolved_unit_def};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Iterative abstract-evaluation worklist frame for GF(2) bit-swizzle extraction.

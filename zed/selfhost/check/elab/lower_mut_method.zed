@@ -9,19 +9,12 @@
 //! Mirrors: crates/zed-check/src/elab/lower_mut_method/kernel.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_array_len, arena_bounded_morphism};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops_union.{arena_union};
-
 import types.record_ops_with.{record_with_field};
-
 import types.subtype.{is_subtype};
 
 /// One projection hop from the root generation variable to the mutated leaf.

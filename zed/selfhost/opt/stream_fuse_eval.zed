@@ -15,11 +15,8 @@
 //! - Feedback pushes run after every stage of the wave has been evaluated, in stage order.
 
 import opt.stream_fuse_eval_ops.{expect_batch};
-
 import opt.stream_fuse_eval_stage.{StageOut, StageState, eval_stage};
-
 import opt.stream_fuse_eval_state.{WindowState, delay_ring_new, delay_ring_step};
-
 import opt.stream_fuse_eval_types.{
   StreamEvalError,
   StreamEvalOutcome,
@@ -30,11 +27,8 @@ import opt.stream_fuse_eval_types.{
   eval_outcome_eq,
   stream_eval_stats_default,
 };
-
 import verify.stream_fuse_check_types.{stream_stage_default};
-
 import zir.stream_ir.{StreamPlan, StreamStageKind};
-
 import zir.stream_ir_validate.{validate_stream_plan};
 
 /// Stateful wave-by-wave executor for a validated `StreamPlan`.

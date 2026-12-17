@@ -18,7 +18,6 @@ import syntax.consts.{
   ASCII_UPPER_A,
   ASCII_UPPER_Z,
 };
-
 import syntax.peg.types.{
   PegErrorSyntax,
   PegExpr,

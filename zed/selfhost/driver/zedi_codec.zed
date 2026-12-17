@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-driver/src/zedi_codec.rs
 
 import driver.s1_core.text.{bytes_find_byte_from, bytes_slice_str, dec_str, is_ascii_ws, str_cmp};
-
 import hash.digest.{Digest, digest_eq, digest_from_bytes, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import zir.arr.{get_int, get_str};
 
 /// Wire magic bytes (`"ZEDI"`).

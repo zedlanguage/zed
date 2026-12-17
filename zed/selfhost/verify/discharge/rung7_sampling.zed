@@ -4,13 +4,9 @@
 //! one deterministic assignment for property-test case `case_idx`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{sym_id};
-
 import verify.discharge.types.{BinderDomain, ObligationBinder, SymValBinding};
-
 import verify.proof_kernel.expr.{ProofVal};
 
 /// Module-local constant map.

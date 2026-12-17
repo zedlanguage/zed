@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/cost_check/derive_coll.rs
 
 import check.cost_check.derive_size.{DerivedCost, dc_seq, dc_unbounded};
-
 import check.cost_check.expr.{CostExpr, cost_constant, cost_is_zero, cost_zero};
-
 import check.cost_check.expr_ops.{cost_add, cost_log_upper, cost_log_upper_coeff_sum, cost_mul};
 
 /// Combines lazy pipeline stages (`map`, `filter`, `rev`).

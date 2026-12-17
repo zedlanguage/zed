@@ -14,7 +14,6 @@ import check.erased.index.{
   walk_state_pop_scope,
   walk_state_push_scope,
 };
-
 import check.erased.model.{
   ErasedImpureInfo,
   ErasedRuntimeReadInfo,
@@ -23,35 +22,20 @@ import check.erased.model.{
   spec_context_allows_erased_read,
   spec_context_requires_pure,
 };
-
 import check.erased.nested_decls.{push_indexed_def_tasks, push_push_stmt_tasks, step_nested_decl};
-
 import check.erased.recv.{infer_receiver_kind, step_pat};
-
 import check.erased.struct_coerce.{check_struct_to_record_coercion};
-
 import check.erased.type_scope.{RecvKind, scoped_struct_bind, scoped_ty_bind_alias, scoped_ty_bind_struct};
-
 import check.erased.walk.call_purity.{push_annot_tasks};
-
 import check.erased.walk.origin.{expr_callable_origin};
-
 import check.erased.walk_step.{step_expr, step_stmt};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.remap.{RemapClause};
 
 /// Binds a lexically scoped `struct` declaration [sym] -> [decl_id] in [st], shadowing any variable with the

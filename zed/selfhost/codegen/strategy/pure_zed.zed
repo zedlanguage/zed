@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/strategy/pure_zed.rs
 
 import codegen.strategy.catalog.{ComplexityClass, LoweringPhase, lowering_phase_rank};
-
 import codegen.strategy.profiles.{target_profile};
-
 import codegen.strategy.targets.{
   DitSupport,
   TargetKind,
@@ -14,11 +12,8 @@ import codegen.strategy.targets.{
   target_kind_tag,
   validate_speculation_policy,
 };
-
 import codegen.strategy.validate.{StrategyValidationError};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
 
 /// Canonical BLAKE3 domain tag for [ValidatedPureZedPlan] digests.

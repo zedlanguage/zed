@@ -4,26 +4,18 @@
 //! `bind_existing_type` in `crates/zed-resolve/src/scopes.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.intern.{SymId, sym_set_insert, sym_set_new};
-
 import resolve.deps.spelling.{spelling_index_new};
-
 import resolve.model.{DefId, DefInfo, DefKind, ScopeId, UnitId, Visibility};
-
 import resolve.model_err.{ErrAmbiguousName, ErrDuplicateDef, ResolveError};
-
 import resolve.overload.{
   overload_append_or_fork,
   overload_interner_new,
   overload_list_slice,
   overload_new_list,
 };
-
 import resolve.prelude.{PreludeConfig};
-
 import resolve.scopes_core.{env_alloc_def, env_current_scope, env_current_unit, env_enter_scope};
-
 import resolve.scopes_types.{
   LexicalEnv,
   TyEntry,
@@ -34,7 +26,6 @@ import resolve.scopes_types.{
   dummy_ty_entry,
   val_entry_new,
 };
-
 import span.types.{Span, span_synthetic};
 
 /// Result of defining a new symbol in `LexicalEnv`.

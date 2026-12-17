@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/ports_consume/unit_visit.rs
 
 import check.ports.{PortSpec};
-
 import check.descent.numeric_expr.{extract_affine_expr};
-
 import check.ports.{
   PushAckCheck,
   check_port_descriptor,
@@ -13,11 +11,8 @@ import check.ports.{
   check_push_ack_bubbling,
   check_retry_or_hedge_allowed,
 };
-
 import check.ports_consume.{parse_must_consume_facet};
-
 import check.ports_consume.facets.{extract_port_spec_from_facets};
-
 import check.ports_consume.walk.{
   EnterForBodyStep,
   PortStep,
@@ -30,23 +25,14 @@ import check.ports_consume.walk.{
   port_facet_name_tag,
   unwrap_facet_chain,
 };
-
 import diag.text_util.{str_slice_bytes};
-
 import intern.interner.{SymId, interner_get, interner_resolve};
-
 import kernel.value_types.{PureRegionKind};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId};
 
 /// ASCII byte for apostrophe/prime (`'`).

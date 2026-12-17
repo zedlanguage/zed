@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/abi_dual/codec.rs
 
 import codegen.abi_dual.model.{AbiDualError, DualNichePlan, dual_niche_plan_atoms};
-
 import codegen.s1_core.str_util.{binary_search_int};
-
 import ds.id.{u32_max};
-
 import num.float.{CANON_F32_NAN_BITS, F64_ABS_MASK, F64_POS_INF_BITS, f32_bits_to_f64, f64_to_bits};
-
 import rt.word.{Word};
-
 import rt.word_atoms.{
   canon_nan_bits,
   i64_to_u64_bits,

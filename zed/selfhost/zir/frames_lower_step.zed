@@ -9,13 +9,9 @@
 //! Mirrors: crates/zed-zir/src/frames_lower.rs
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.frames.{FrameWindowPlan};
-
 import zir.frames_lower_access.{arr_int_fact, bool_fact, emit_slice_last_k_zir, int_fact, rings_arr_fact};
-
 import zir.theta_lower.{
   ZirAppender,
   appender_begin_function,
@@ -27,13 +23,9 @@ import zir.theta_lower.{
   appender_emit_theta,
   appender_set_region_results,
 };
-
 import zir.theta.{ThetaRetentionSpec};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Returns element [i] of an SSA value list, or `0` when absent.

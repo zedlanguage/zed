@@ -8,9 +8,7 @@
 //! these tables.
 
 import intern.interner.{StringInterner, interner_get};
-
 import ds.id.{u32_max};
-
 import syntax.peg.types.{peg_int_dec};
 
 /// Compact handle for a compiled PEG rule (its index in declaration order).

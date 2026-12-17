@@ -4,15 +4,10 @@
 //! Pure module (`PortCaps = []`). Every byte is emitted strictly via `par_copy.emit1`.
 
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{WIDTH};
-
 import bytes_util.{fits_i32, gi, patch_i32};
-
 import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
-
 import ir.{IR, IrFunc, RegAllocPlan, TY};
-
 import par_copy.{
   emit_par_copy_pair,
   vreg_loc_id,

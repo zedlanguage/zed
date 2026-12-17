@@ -5,17 +5,11 @@
 //! layout resolution and `RecordWithRefillIndex` live in `zir.rc_dismantle_layout_rw`.
 
 import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.ir.{Node, ValueDef, ZirModule, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ops.{IdSpan, PrimOp};
-
 import intern.interner.{SymId, sym_id, sym_id_eq};
-
 import num.int.convert.{U64_MAX};
-
 import zir.ir_ids.{ValueId};
 
 /// Bitmask of refcounted ownership slots inside a heap aggregate (`Record` or `Tuple`).

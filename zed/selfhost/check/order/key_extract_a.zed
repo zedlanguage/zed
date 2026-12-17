@@ -4,43 +4,24 @@
 //! Mirrors: crates/zed-check/src/order/key_extract.rs
 
 import check.order.ast_walk_a.{OrderCheckInputs, contains_control_or_discarded_stmt};
-
 import check.order.field_alg.{fold_field_algebra, resolve_field_path_type};
-
 import check.order.field_alg_a.{ParamRef, canonicalize_key_expr, matches_param, unwrap_trivial_blocks};
-
 import check.order.lattice_a.{OrderKeyId, order_key_field_path, order_key_from_canonical, order_key_identity};
-
 import check.order.mono_alg.{Monotonicity, monotonicity_is_monotone};
-
 import check.order.monotone.{classify_key_expr_monotonicity};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.lit.{parse_int_lexeme};
-
 import domains.injective.{check_injective};
-
 import domains.injective.types.{InjectivityWitness, IntTerm, KeyDomain, KeyExpr, OptRat};
-
 import domains.interval as dom_iv;
-
 import domains.shapes.ext_dom.{Bound, iv_closed};
-
 import domains.shapes.ext_dom_int.{IntDomain, OptFiniteSet, cong_top};
-
 import domains.units.ext_rat.{Rat};
-
 import intern.interner.{SymId, interner_resolve};
-
 import num.int.{int_as_small, int_to_string};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
 /// Canonicalized key extractor extracted from a surface lambda or function reference.

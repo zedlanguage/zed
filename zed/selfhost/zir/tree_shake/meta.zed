@@ -7,36 +7,23 @@
 //! closed with a `ZirError`.
 
 import intern.interner.{StringInterner};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.ddg_rank.{ValueDdgRank};
-
 import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
-
 import zir.par_fork.{DagChunkMeta, DagSchedulePlan};
-
 import zir.remap.{NodeRemapInfo};
-
 import zir.ffi_meta_mod.{remap_ffi_metadata};
-
 import zir.intrinsics_tiers_mod.{remap_intrinsics_metadata};
-
 import zir.ir_ids.{ValueId};
-
 import zir.linalg_ad_meta_mod.{remap_linalg_ad_metadata};
-
 import zir.tree_shake.meta_plans.{
   remap_live_value_or_err,
   remap_par_fork_plans,
   remap_patch_plans,
   remap_splice_plans,
 };
-
 import zir.tree_shake.tables.{RemapTables, remap_region};
-
 import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
 
 /// Result of compacting `dag_schedules`, with the old-to-new schedule index remap.

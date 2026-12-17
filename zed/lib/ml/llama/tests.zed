@@ -14,7 +14,6 @@ import gguf.{
   gguf_parse_verified,
   gguf_serialize,
 };
-
 import gguf_wire.{
   GGML_TYPE_TAG,
   GGUF_SPEC,
@@ -27,7 +26,6 @@ import gguf_wire.{
   gguf_le_bytes,
   gguf_value_type_from_tag,
 };
-
 import model.{
   LlamaModel,
   llama_forward_token,
@@ -36,7 +34,6 @@ import model.{
   llama_model_to_gguf,
   make_toy_llama_model,
 };
-
 import num.{
   cos_f64,
   e8m0_to_f64,
@@ -57,9 +54,7 @@ import num.{
   sin_f64,
   softmax_f64,
 };
-
 import ops.{gqa_attention, kv_cache_init, kv_cache_update, rms_norm, rope_apply, swiglu_mlp};
-
 import quant.{
   QUANT_BLOCK_BYTES,
   QUANT_BLOCK_ELEMS,
@@ -86,7 +81,6 @@ import quant.{
   q8_0_encode_bytes,
   q8_0_quantize_block,
 };
-
 import sampler.{SamplerRng, sample_greedy, sample_top_p};
 
 /// Checks approximate equality `|a - b| <= tol`.

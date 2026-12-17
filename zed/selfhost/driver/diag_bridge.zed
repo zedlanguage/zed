@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/diag_bridge.rs
 
 import diag.bag.{DiagBag, diag_bag_new, diag_bag_push, diag_bag_sort_and_dedup};
-
 import diag.model.{
   DiagDoc,
   Label,
@@ -15,29 +14,17 @@ import diag.model.{
   diag_with_repair,
   diag_with_secondary_label,
 };
-
 import diag.render_json.{render_json_batch};
-
 import diag.render_text.{render_ansi_batch, render_plain_batch};
-
 import diag.repair.{RepairOption, RepairSafety, TextEdit, repair_multi, repair_single, repair_with_safety};
-
 import driver.s1_core.text.{dec_str, str_join};
-
 import intern.interner.{StringInterner, interner_resolve, sym_id};
-
 import resolve.model.{Namespace, TypoSuggestion};
-
 import resolve.model_err.{ResolveError, resolve_error_span};
-
 import span.source.{SourceMap};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.diag.{SyntaxDiag, SyntaxEdit, SyntaxLabel, SyntaxRepair, SyntaxRepairSafety};
-
 import syntax.diag_convert.{syntax_errors_to_diags};
-
 import syntax.error.{SyntaxError};
 
 /// Diagnostic rendering output format for `zedc check` and IDE/agent tooling.

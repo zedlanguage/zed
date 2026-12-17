@@ -12,9 +12,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 
 /// Maximum alias-resolution hops for region-forwarding and `LoadParam` chains.

@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import stage.core_arr.{max_int, sat_add_u64, sat_mul_u64};
-
 import stage.core_types.{StageLimits};
-
 import stage.grammar_mix.digest.{compute_combined_plan_digest, compute_spec_digest};
-
 import stage.grammar_mix.lower.{lower_grammar_zir_plans};
-
 import stage.grammar_mix.types.{
   GrammarMixCache,
   GrammarMixError,
@@ -23,21 +19,13 @@ import stage.grammar_mix.types.{
   grammar_mix_cache_get,
   grammar_mix_cache_insert,
 };
-
 import syntax.user_grammar.compile.{compiled_user_grammar_compile_with_report};
-
 import syntax.user_grammar.compile_types.{CompiledUserGrammar};
-
 import syntax.user_grammar.error.{GrammarVerifyError};
-
 import syntax.user_grammar.ir.{UserGrammarSpec};
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.validate.{validate_module};
 
 /// Narrows `GrammarVerifyReport | GrammarVerifyError` into `#ok(report) | #err(#verifyErr(e))`.

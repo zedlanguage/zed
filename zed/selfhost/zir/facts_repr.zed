@@ -13,7 +13,6 @@ import zir.facts.{
   value_repr_needs_rc,
   value_repr_union,
 };
-
 import num.int.{I64_MAX, I64_MIN};
 
 /// Returns `true` iff closed range `[lo, hi]` fits inside signed 64-bit `i64`.

@@ -4,15 +4,10 @@
 //! `extract_witness_or_resolve_gray`, `bounded_gray_box_search`).
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import verify.codec_int.{int_div_floor};
-
 import verify.linear.{LinearIneq, LinearTerm, ineq_const};
-
 import verify.tactics.omega_prune.{verify_integer_assignment};
-
 import verify.tactics.omega_state.{SolverState, TrackedRow, tracked_row_empty};
-
 import zir.arr.{get_int};
 
 /// Hard cap on Gray-box sampling probes per witness search.

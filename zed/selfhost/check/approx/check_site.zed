@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/approx/check_site.rs
 
 import check.approx.budget.{verify_expr_direct};
-
 import check.approx.check_site_a.{
   ApproxChecker,
   ApproxCtx,
@@ -15,7 +14,6 @@ import check.approx.check_site_a.{
   sentinel_approx_owner,
   target_enters_cryptosafe,
 };
-
 import check.approx.compat.{
   below_roundoff,
   declared_target,
@@ -24,7 +22,6 @@ import check.approx.compat.{
   strategy_mismatch,
   target_conflict,
 };
-
 import check.approx.compat_a.{
   DeclaredTarget,
   def_ret_carrier,
@@ -32,9 +29,7 @@ import check.approx.compat_a.{
   scan_op_families,
   site_carrier,
 };
-
 import check.approx.spec.{parse_approx_args};
-
 import check.approx.spec_a.{
   ApproxAnnotSpec,
   ApproxSiteKind,
@@ -51,23 +46,14 @@ import check.approx.spec_a.{
   e_approx_unverified_budget,
   w_approx_prefer_unsatisfiable,
 };
-
 import check.shared_s1.effects.{effect_table_expr_effects};
-
 import check.shared_s1.error_bounds_a.{NumericCarrier, carrier_unit_roundoff};
-
 import diag.bag.{diag_bag_push};
-
 import diag.model.{diag_error, diag_warning, diag_with_note, diag_with_repair};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import num.rat.{rat_to_string};
-
 import resolve.model.{DefId};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{ExprId, TypeId};
 
 /// Validates context rules (`@cryptosafe`, `#secret` dependency, numeric carrier, purity) on a site.

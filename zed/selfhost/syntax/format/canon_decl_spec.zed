@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-syntax/src/format/decl_spec.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_item.{Decl, InterfaceMember, TypeParamDecl};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.spec_meta.{StructLaw};
-
 import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_is_erased_param};
-
 import syntax.format.canon_core.{
   CanonFmt,
   canon_begin_frame,
@@ -38,9 +30,7 @@ import syntax.format.canon_core.{
   canon_push_ty,
   canon_push_type_param_decls,
 };
-
 import syntax.format.canon_items.{canon_push_decl_params, canon_push_expr_call_args, canon_push_type_args};
-
 import syntax.format.prec_const.{prec_lambda, prec_reduce, tprec_bounds};
 
 /// Returns the source span of an [InterfaceMember].

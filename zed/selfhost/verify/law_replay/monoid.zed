@@ -7,15 +7,10 @@
 //! and identity analyzers.
 
 import intern.interner.{SymId};
-
 import verify.law_replay.error.{LawReplayContext, PortCommutePolicy};
-
 import verify.law_replay.guards_core.{const_i64};
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
-
 import verify.law_replay.keypath.{node_inputs_arr};
-
 import verify.law_replay.monoid_port.{
   build_distinct_ints_problem,
   build_in_half_open_range_problem,
@@ -23,7 +18,6 @@ import verify.law_replay.monoid_port.{
   extract_port_const_int_key,
   verify_port_commutation,
 };
-
 import verify.law_replay.monoid_types.{
   Carrier,
   IdentityKind,
@@ -35,17 +29,11 @@ import verify.law_replay.monoid_types.{
   const_matches_identity,
   monoid_kind_of,
 };
-
 import verify.linear.{LinearProblem};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.facts.{ZirType};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Module-local constant map.

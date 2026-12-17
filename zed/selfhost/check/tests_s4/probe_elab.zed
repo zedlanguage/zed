@@ -4,53 +4,29 @@
 //! Mirrors: crates/zed-check/src/elab/verify.rs (end-to-end pipeline probes).
 
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId, DefInfo, DefKind, OverloadSetId, Resolution, ScopeId, UnitId, Visibility};
-
 import resolve.overload_arena.{OverloadArena};
-
 import resolve.unit_exports.{unit_exports_new};
-
 import resolve.walk_tables.{ResolutionTables};
-
 import span.types.{BytePos, FileId, Span, span_int_to_dec, span_new};
-
 import syntax.ast.{AstArena, arena_alloc_decl, arena_alloc_expr, arena_new};
-
 import syntax.ast.decl_item.{DeclFunction};
-
 import syntax.ast.expr.{ExprBinary, ExprCall, ExprLambda};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_intern as tai;
-
 import types.arena_node.{TypeArena, TypeId};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
-
 import check.elab.{build_binder_index};
-
 import check.elab.kernel_bridge.{lower_unit_to_kernel};
-
 import check.elab.lower_closure.{compute_lambda_captures};
-
 import check.elab.lower_expr_with.{lower_unit_to_zir};
-
 import check.elab.reach.{compute_live_top_decls};
-
 import check.elab.verify.{elaborate_unit_checked};
-
 import check.s4_core.closure_types.{CaptureInputs, capture_scratch_with_defs};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_unit_new};
-
 import check.shard4.{elab_subsystem_module_count};
 
 /// Pre-built checked N-function chain fixture (`f_0 .. f_{n-1}`, `main`, plus one unreachable private helper

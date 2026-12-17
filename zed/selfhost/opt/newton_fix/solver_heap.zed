@@ -11,11 +11,8 @@
 //! - Every array update uses `set_int` to maintain Perceus `RC=1` in-place writes.
 
 import opt.newton_fix.semiring.{SemiVal, SemiringKind};
-
 import opt.newton_fix.semiring_ops.{get_semi, semi_cmp_better, semi_zero};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
 
 /// Indexed binary min-heap supporting $O(\log V)$ push and decrease-key with zero stale entries.

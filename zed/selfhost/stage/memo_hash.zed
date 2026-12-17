@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/memo.rs (canonical hashing & sorting split for `<= 500` LOC).
 
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import stage.core_arr.{max_int, min_int};
-
 import stage.core_const.{hash_const_val};
-
 import stage.core_types.{
   CanonicalSpecHash,
   CanonicalSpecId,
@@ -24,7 +18,6 @@ import stage.core_types.{
   canon_spec_hash_cmp,
   spec_mask_is_relevant,
 };
-
 import zir.ir_ids.{FuncId};
 
 /// Overhead in bytes charged for a Level-1 key mapping entry (`96` bytes).

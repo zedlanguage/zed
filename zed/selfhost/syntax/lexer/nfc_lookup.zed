@@ -12,7 +12,6 @@ import syntax.lexer.nfc_tables.{
   CCC_RANGES_HEX,
   CANON_DECOMP_IDX_HEX,
 };
-
 import syntax.lexer.nfc_tables_comp.{CANON_COMP_HEX};
 
 /// The NFC tables as bytes, converted once per `find_non_nfc_spans` call.

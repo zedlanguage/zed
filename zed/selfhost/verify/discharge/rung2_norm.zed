@@ -7,15 +7,10 @@
 //! `verify.discharge.rung2_subst`.
 
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId};
-
 import verify.discharge.types.{OptSym};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_bool};
-
 import verify.proof_kernel.hash.{expr_digest};
 
 /// Largest representable work or multiplicity value, $2^{63} - 1$.

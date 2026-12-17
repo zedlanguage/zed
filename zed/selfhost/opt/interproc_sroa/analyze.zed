@@ -21,9 +21,7 @@ import opt.interproc_sroa.analyze_cands.{
   fact_or_unknown,
   node_ins,
 };
-
 import opt.interproc_sroa.scan.{OptEdgeFact, merge_field_fact, repr_conflict, scan_module, val_repr};
-
 import opt.interproc_sroa.shape.{
   MAX_INTERPROC_SROA_FIELDS,
   MAX_INTERPROC_SROA_MAP_KEYS,
@@ -31,15 +29,10 @@ import opt.interproc_sroa.shape.{
   projection_field_index,
   sroa_shape_eq,
 };
-
 import verify.interproc_sroa_check.{InterprocSroaEntry, SroaAggShape, sroa_shape_field_count};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// File-local numeric constants.

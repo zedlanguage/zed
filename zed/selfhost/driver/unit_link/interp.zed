@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-driver/src/unit_link/interp.rs byte-for-byte in pure `DotAssign` Zed.
 
 import diag.text_util.{utf8_decode_at};
-
 import driver.workspace_fs.{TextSpanEdit, push_valid_edit};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import resolve.deps.text.{str_byte, str_slice_bytes};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zir.arr.{get_str};
 
 /// Accumulated extra `Utf8String` identity and `Never` shims required by cross-unit interpolated strings.

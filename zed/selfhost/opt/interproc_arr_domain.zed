@@ -13,7 +13,6 @@
 //! - Leaves `@cryptosafe` functions, exported functions, and overflowing `BigInt` intervals untouched.
 
 import opt.int_interval_prop.{IntInterval, interval_fits_i64};
-
 import opt.interproc_arr_domain_eval.{
   ArrIv,
   OptArrIv,

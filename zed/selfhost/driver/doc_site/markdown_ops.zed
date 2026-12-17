@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/doc_site/markdown.rs
 
 import driver.doc_site.md_inline.{MdInline, inlines_plain_text, parse_inlines};
-
 import driver.s1_core.text.{
   is_ascii_digit,
   parse_uint_ascii,

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/witness/swizzle_ops.rs
 
 import domains.injective.bit_swizzle.{width_mask};
-
 import domains.injective.bit_swizzle_eval.{opt_outer_none, opt_outer_some};
-
 import domains.injective.types.{KeyDomain, KeyExpr};
-
 import domains.interval.{iv_hi, iv_lo};
-
 import ds.id.{fill_ints, set_int};
-
 import syntax.ast.expr_ops.{BinOp};
 
 /// Width in bits of a 64-bit swizzle word and its half-word split.

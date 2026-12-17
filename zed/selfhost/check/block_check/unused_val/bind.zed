@@ -16,25 +16,15 @@ import check.block_check.unused_val.collect.{
   ug_record_loop_update,
   ug_set_def_depth,
 };
-
 import check.block_check.unused_val.diag.{BinderKind, BinderRecord, RecordFieldMeta};
-
 import check.s3_core.env.{CheckInputs};
-
 import intern.interner.{SymId, interner_get};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.dot_assign.{DotBindMeta, dot_bind_meta_target_exposed};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{ExprId};
 
 /// Finds `DefId` matching `(sym, span)` in `inputs.resolved.defs`.

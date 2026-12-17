@@ -1,9 +1,7 @@
 //! Differential probe support for `keypath`, `keypath_hash`, and `keypath_diag`.
 
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_intern, interner_new};
-
 import kernel.keypath.{
   fact_addr_child,
   fact_addr_digest,
@@ -21,11 +19,8 @@ import kernel.keypath.{
   origin_new,
   origin_show,
 };
-
 import kernel.tests.probe_fold.{probe_str_bytes};
-
 import kernel.value_types.{val_arena_new, val_i64};
-
 import span.types.{span_synthetic};
 
 /// Probes `KeyPath`, `FactAddr`, `Origin`, Widen/Repack/Truncate, digests, shard, and PRNG seed.

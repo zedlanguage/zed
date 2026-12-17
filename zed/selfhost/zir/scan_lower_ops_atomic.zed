@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-zir/src/scan_lower_ops.rs (atomic lift, combine, project)
 
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.scan_types.{ScanScalarCarrier, ScanSemiring};
-
 import zir.scan_plan.{AtomicCombiner};
-
 import zir.scan_lower_emitter.{ScanEmitter, scan_emitter_emit_const, scan_emitter_emit_prim};
-
 import zir.scan_lower_ext.{emit_semiring_finite, emit_semiring_one, emit_semiring_zero};
-
 import zir.scan_lower_ext_types.{
   atomic_lifted_type,
   atomic_state_type,
@@ -20,11 +15,8 @@ import zir.scan_lower_ext_types.{
   semiring_entry_type,
   uses_extended_carrier,
 };
-
 import zir.scan_lower_ops.{emit_monoid_op, emit_semiring_oplus, emit_semiring_otimes};
-
 import span.types.{Span};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Emits lifted modular transition table entries `s -> (s + elem) mod states`.

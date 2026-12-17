@@ -4,23 +4,14 @@
 //! `crates/zed-types/src/arena.rs` and `crates/zed-types/src/arena_repr.rs`.
 
 import domains.congruence.{Congruence, cong_top};
-
 import domains.finite_set.{FiniteSet};
-
 import domains.interval.{Interval, iv_top};
-
 import domains.product.{IntDomain, idom_reduce, idom_singleton};
-
 import types.arena_finite.{is_finite_type};
-
 import types.arena_intern.{arena_intern_raw};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId, type_id_eq};
-
 import types.arena_repr.{clip_int_domain_ge, is_int_top, is_unconstrained_nonneg};
-
 import domains.float_interval.carrier.{FloatInterval};
-
 import types.float_domain.{FloatDomain, float_domain_is_empty, float_domain_is_top, float_domain_kind};
 
 /// Interns a refined `FloatDomain` (collapsing empty to `never`, top to pre-interned float).

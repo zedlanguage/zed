@@ -7,20 +7,15 @@
 //! `match_union_dist`. Law 4 lives in `group_a2`.
 
 import verify.law_replay.clone.{is_key_only_binary_pred};
-
 import verify.law_replay.group_a1.{emit_composed_key_only_pred, emit_composed_unary_lambda};
-
 import verify.law_replay.group_util.{arity_is, fact_at, node_is_prim, node_opt, node_region};
-
 import verify.law_replay.guards.{
   is_bool_selector_lambda,
   is_pure_total_lambda_val,
   is_pure_total_node,
   region_cannot_fail,
 };
-
 import verify.law_replay.guards_core.{lambda_arity, lambda_body_of};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -32,24 +27,17 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{
   ReplayIndex,
   replay_index_is_single_use,
   replay_index_producer,
   replay_index_remap_of,
 };
-
 import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_prim};
-
 import span.types.{Span};
-
 import verify.law_replay.keypath.{emit_site_before, node_inputs_arr, node_outputs_arr};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Law 5 (`DiscardReindexCommutation`): `discard(reindex(f, r, v), p) == reindex(discard(f, p . r), r, v)`.

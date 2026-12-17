@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/effects/walk.rs
 
 import check.effects.dead_types.{DeadBranchTable, dead_is_branch_dead};
-
 import check.s3_core.lit_eval.{str_ends_with};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.remap.{remap_child_exprs};
 
 /// Collected items discovered during an iterative live-body traversal.

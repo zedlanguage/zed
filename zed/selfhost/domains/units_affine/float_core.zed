@@ -26,7 +26,6 @@ import domains.consts.{
   F64_SIGN_BIT,
   F64_SIG_BITS,
 };
-
 import domains.units.ext_intern.{
   CanonF32,
   CanonF64,
@@ -41,7 +40,6 @@ import domains.units.ext_intern.{
   f64_is_sign_neg,
   f64_is_zero,
 };
-
 import domains.units.ext_num.{
   Ordering,
   div_euclid,
@@ -53,7 +51,6 @@ import domains.units.ext_num.{
   safe_shl,
   safe_shr,
 };
-
 import domains.units.ext_rat.{
   Rat,
   rat_add,

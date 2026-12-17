@@ -14,19 +14,12 @@
 //! id. Every helper is linear in the lengths of the lists it compares.
 
 import ds.id.{int_to_str, u32_max};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.dot_assign.{BindDestructShape, DotBindMeta, RecDestructField};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
-
 import syntax.ast.ty_pat.{TypeArg};
 
 /// Concrete structural difference found by the module or expression comparison.

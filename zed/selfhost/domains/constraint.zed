@@ -6,9 +6,7 @@
 //! ([UtvpiConstraint]), and canonical sorted linear constraints ([LinearTerm], [LinearConstraint]).
 
 import domains.core_ds.{get_int};
-
 import domains.core_num.{int_to_str};
-
 import domains.core_rat.{Rat, rat_add, rat_is_zero};
 
 /// Compact zero-based variable identifier for relational domain constraints.

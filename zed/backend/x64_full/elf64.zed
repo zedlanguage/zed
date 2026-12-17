@@ -6,13 +6,9 @@
 //! `.note.GNU-stack`. Pure module (`PortCaps = []`).
 
 import bytes_util.{align_pad, append_ints, fits_i32, gi, patch_i32, patch_i64, push_u64, push_zeros};
-
 import elf64_consts.{ELF, SHN, SYM_INFO, emit_all_shdrs, emit_ehdr, emit_sym};
-
 import lower.{RELOC, UnitImage};
-
 import lower_bigint.{BI_RELOC, reloc_helper_sym_name};
-
 import x64_enc_consts.{OPC, WIDTH};
 
 // --- 1. String Table & Patchable `UnitImage` Helpers ---

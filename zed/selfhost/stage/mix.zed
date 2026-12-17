@@ -4,41 +4,23 @@
 //! Mirrors: crates/zed-stage/src/mix.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.bta.{analyze_bta};
-
 import stage.bta.types.{BtaConfig, BtaSeeds, BtaSummary, stage_level_compile_time};
-
 import stage.core_types.{ResidualZir, SpecArg, SpecDedupTable, spec_arg_is_dynamic, plan_and_verify_rc};
-
 import stage.interval_set_pe.{fold_static_interval_sets};
-
 import stage.memo.{MixResidualCache, dom_mix_l1_key, mix_cache_absorb_spec_dedup, mix_cache_state_digest};
-
 import stage.mix.dce.{compact_dead_pure_nodes};
-
 import stage.mix.engine.{run_mix_pass};
-
 import stage.mix.types.{MixConfig, MixError, MixOutput, MixRunRaw};
-
 import stage.tree_shake.{shake_mix_module};
-
 import zir.facts.{EdgeFact, edge_fact_unknown, edge_fact_with_alias};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{FuncDef, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.tree_shake.types.{tree_shake_stats_remapped_func};
-
 import zir.validate.{validate_module};
 
 /// Runs direct memoized partial evaluation (`mix`) over an entire `PreSpecZir` module, driven by

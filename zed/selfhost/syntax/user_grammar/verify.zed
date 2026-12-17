@@ -7,37 +7,21 @@
 //! computation, and emission-disjointness verification.
 
 import ds.id.{fill_ints};
-
 import syntax.user_grammar.charset.{CharSet256, charset_empty};
-
 import syntax.user_grammar.error.{GrammarVerifyError};
-
 import syntax.user_grammar.ir.{GrammarMode, RelationalConstraint, RuleKind, UserGrammarSpec, spec_sym_str};
-
 import syntax.user_grammar.verify_binary.{analyze_binary_layouts};
-
 import syntax.user_grammar.verify_continue.{compute_continuation_sets};
-
 import syntax.user_grammar.verify_disjoint.{check_emission_disjointness};
-
 import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx};
-
 import syntax.user_grammar.verify_first.{compute_first_sets};
-
 import syntax.user_grammar.verify_follow.{compute_follow_sets};
-
 import syntax.user_grammar.verify_invert.{check_invertibility};
-
 import syntax.user_grammar.verify_lr.{verify_left_recursion};
-
 import syntax.user_grammar.verify_lr_ext.{compute_lr_ext_sets};
-
 import syntax.user_grammar.verify_mode.{check_undefined_refs, verify_strict_mode};
-
 import syntax.user_grammar.verify_null.{compute_nullability};
-
 import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, build_rule_graph, build_rule_index};
-
 import syntax.user_grammar.verify_tok_chars.{compute_ws_delimited_tokens};
 
 /// Verified per-rule static summary produced by [verify_user_grammar].

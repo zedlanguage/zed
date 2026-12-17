@@ -6,68 +6,42 @@
 //! `verify.law_replay` share `dispatch_law` and `check_linear_obligations` in a strictly acyclic module DAG.
 
 import hash.hasher.{hasher_hash_bytes};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{AlgebraLawId, LinearWitness, linear_witness_default};
-
 import verify.cert_codec_enc.{write_problem};
-
 import verify.cert_validate.{verify_linear_witness};
-
 import verify.codec.{writer_into_bytes, writer_new};
-
 import verify.law_replay.error.{LawReplayContext, LawReplayError};
-
 import verify.law_replay.group_a1.{replay_identity_reindex, replay_reindex_fusion};
-
 import verify.law_replay.group_a1_fam.{replay_fam_reindex_fusion};
-
 import verify.law_replay.group_a2.{replay_discard_identity_fusion};
-
 import verify.law_replay.group_a2_ext.{
   replay_discard_reindex_commutation,
   replay_disjoint_union_distribution,
 };
-
 import verify.law_replay.group_b1.{replay_empty_fold, replay_singleton_fold};
-
 import verify.law_replay.group_b1_fold.{replay_fold_disjoint_union};
-
 import verify.law_replay.group_b2.{replay_map_reduce_fusion};
-
 import verify.law_replay.group_b2_prune.{replay_dead_pruning};
-
 import verify.law_replay.group_c1.{replay_fix_fusion, replay_fix_unfolding};
-
 import verify.law_replay.group_c2.{replay_gen_key_only_split, replay_gen_unfolding_peel};
-
 import verify.law_replay.group_c3.{
   replay_conditional_commuting,
   replay_else_recovery,
   replay_failure_bubbling,
 };
-
 import verify.law_replay.group_d1.{replay_discard_fam_fusion, replay_empty_singleton_fam};
-
 import verify.law_replay.group_d1b.{replay_join_equivalence};
-
 import verify.law_replay.group_d2.{replay_port_commutation_barrier, replay_predicate_pushdown};
-
 import verify.law_replay.group_d3.{replay_lookup_through_fam, replay_lookup_through_group};
-
 import verify.law_replay.group_d4.{
   replay_order_preserving_reindex,
   replay_order_reversal_dual_fold,
   replay_rank_pass_bijection,
 };
-
 import verify.law_replay.index_batch.{BatchModOut, ReplayBatch};
-
 import verify.law_replay.index_core.{ReplayIndex};
-
 import verify.linear.{LinearProblem, linear_problem_default, linear_problem_eq};
-
 import zir.ir.{ZirModule};
 
 /// Bucketed exact set of [LinearProblem] values keyed by canonical BLAKE3 hex digest.

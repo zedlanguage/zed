@@ -7,17 +7,11 @@
 //! Mirrors: crates/zed-kernel/src/family_ops.rs
 
 import kernel.error.{KernelError, OptInterner};
-
 import kernel.family_trie.{kp_trie_insert, kp_trie_merge_family_into, kp_trie_new, kp_trie_to_entries};
-
 import kernel.value_ord.{cmp_keys_opt};
-
 import kernel.value_ord_traits.{val_cmp};
-
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_family_raw, val_get, val_unbound_key};
-
 import num.error.{Ord, ord_is_eq, ord_is_gt, ord_is_lt};
-
 import num.int.{int_eq, int_from_zed, int_sub};
 
 /// Tagged result for fallible extensional map operations (`#ok(va, entries) | #err(err)`).

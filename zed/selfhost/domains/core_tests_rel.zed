@@ -2,7 +2,6 @@
 //! narrowing (`domains.core_tests_rel`).
 
 import domains.acyclic_lin.{acyclic_lin_add, acyclic_lin_new, acyclic_lin_solve};
-
 import domains.constraint.{
   DiffConstraint,
   LinearTerm,
@@ -18,33 +17,19 @@ import domains.constraint.{
   utvpi_sum,
   utvpi_upper,
 };
-
 import domains.core_ds.{digraph_from_edges, get_int};
-
 import domains.core_rat.{rat_from_int};
-
 import domains.diff_graph.{DiffGraph, diff_graph_add, diff_graph_new, diff_graph_solve};
-
 import domains.float_interval.{fiv64_closed};
-
 import domains.float_interval.carrier.{cf_neg_zero, cf_pos_zero};
-
 import domains.interval.{Interval, iv_add, iv_empty, iv_from_i64, iv_join, iv_meet};
-
 import domains.preimage.{narrow_guard, narrow_guards};
-
 import domains.preimage_float.{narrow_float_cmp_const};
-
 import domains.preimage_int.{Guard, guard_to_utvpi};
-
 import domains.product_scalar.{ScalarDomain, sdom_float64, sdom_int_interval};
-
 import domains.refusal.{RefusalKind};
-
 import domains.utvpi.{UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
-
 import domains.wto_solver.{solve_wto, solve_wto_all};
-
 import domains.wto_val.{get_wval, wto_bot_interval};
 
 /// Maps `RefusalKind` to a stable integer code `1..=6`.

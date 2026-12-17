@@ -5,27 +5,16 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_items.rs
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.expr_ops.{CallArg, Param, SortDir, StringPart, call_arg_is_rest, sort_dir_as_str};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.spec_meta_arena.{arena_is_erased_param};
-
 import syntax.ast.ty_pat.{TypeArg};
-
 import syntax.format.where_match_fmt.{canon_try_expand_for_where_match};
-
 import syntax.format.canon_core.{
   CanonFmt,
   canon_begin_frame,
@@ -44,9 +33,7 @@ import syntax.format.canon_core.{
   canon_push_ty,
   canon_sym,
 };
-
 import syntax.format.canon_trivia.{canon_has_comments_in};
-
 import syntax.format.options.{
   ParamPatSource,
   SortDirSource,
@@ -54,13 +41,9 @@ import syntax.format.options.{
   lookup_param_pat,
   lookup_sort_dir,
 };
-
 import syntax.format.prec.{ends_with_else_of, comma_item_min_prec_of};
-
 import syntax.format.prec_lead.{annot_operand_needs_parens};
-
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
-
 import syntax.format.text_util.{interp_literal_escaped};
 
 /// Formats parenthesized type arguments `(A, name: B)` with Wadler–Lindig wrapping.

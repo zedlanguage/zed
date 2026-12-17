@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/word.rs
 
 import num.float.{CanonF64, canon_f64_total_order_key};
-
 import rt.word_atoms.{Ord, canon_nan_bits, cmp_int, mask_u64};
 
 /// Bit position of the IEEE-754 `f64` sign bit (`63`).

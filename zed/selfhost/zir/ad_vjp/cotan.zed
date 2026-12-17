@@ -11,29 +11,17 @@ import zir.ad_jvp.shared.{
   is_differentiable_zir_type,
   scalar_carrier_is_float,
 };
-
 import zir.facts.{ZirType};
-
 import intern.interner.{SymId};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ad_vjp.builder.{VbValOut, VbValsOut, VjpBuilder, vb_emit_const_ty, vb_emit_prim_ty};
-
 import zir.ad_jvp.carrier.{tangent_zir_type};
-
 import zir.ad_vjp.cotan_add.{emit_cotan_add};
-
 import zir.ad_vjp.cotan_norm.{normalize_sparse_array_cotan, type_contains_array};
-
 import zir.ad_vjp.maps.{IntIntMap, iimap_get, iimap_new, iimap_set};
-
 import zir.ad_vjp.state.{VjpState};
-
 import zir.ad_vjp.types.{vjp_config_not_diff_atom};
-
 import zir.ad_vjp.zero_emit.{emit_zero_array_by_len, emit_zero_for_type};
-
 import span.types.{Span};
 
 /// Representation of a source value's accumulated reverse-mode cotangent.

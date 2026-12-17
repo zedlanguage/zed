@@ -1,11 +1,8 @@
 //! Byte encoding, LEB128 varint codecs, hex conversion, and alignment utilities for `codegen` Shard 1.
 
 import ds.id.{set_int};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.arr.{get_int};
-
 import zir.bytes.{int_to_le_bytes, le_bytes_to_sint, le_bytes_to_uint};
 
 /// Fixed-width byte-packing masks, widths, shifts, and hexadecimal ASCII offsets (zero-alloc scalars).

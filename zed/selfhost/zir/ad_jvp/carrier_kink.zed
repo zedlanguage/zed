@@ -5,11 +5,8 @@
 //! share them. Higher-order primal function dualization lives in `zir.ad_jvp.carrier_dual`.
 
 import zir.ad_jvp.shared.{attach_not_diff_atom, type_has_atom_union};
-
 import zir.ad_jvp.shared_ty.{record_field_names, split_tail_types, zip_rec_fields, zir_type_eq};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import intern.interner.{SymId, sym_id};
 
 /// Explicit work frame for iterative structural tangent-type joins.

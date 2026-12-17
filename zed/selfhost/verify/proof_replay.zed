@@ -11,15 +11,10 @@ import verify.proof_replay.cache_key.{
   proof_cache_key_is_canonical,
   proof_cache_key_new,
 };
-
 import verify.proof_replay.codec.{decode_proof_artifact, encode_proof_artifact, proof_artifact_digest};
-
 import verify.proof_replay.context.{ReplayContext, replay_context_new};
-
 import verify.proof_replay.pin.{format_proof_pin, parse_proof_pin, verify_proof_pin};
-
 import verify.proof_replay.text_codec.{decode_proof_artifact_text, encode_proof_artifact_text};
-
 import verify.proof_replay.types.{
   ProofCacheKey,
   ProofPinLine,
@@ -43,16 +38,13 @@ import verify.proof_replay.types.{
   witness_block_hash_tag,
   witness_block_new,
 };
-
 import verify.proof_replay.verify.{
   ProofArtifactCache,
   proof_artifact_cache_from_verified,
   proof_artifact_cache_lookup_key,
   verify_proof_artifact_replay_only,
 };
-
 import verify.cert_error.{CertError};
-
 import hash.digest.{Digest};
 
 /// Returns `KIND_PROOF_ARTIFACT = 11`.

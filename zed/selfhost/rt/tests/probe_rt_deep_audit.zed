@@ -1,37 +1,21 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.dbsp_plan.{plan_builder_input, plan_builder_new, plan_builder_push};
-
 import rt.flat_slab.{flat_slab_new, flat_slab_pop_recycled};
-
 import rt.flat_vec.{heap_alloc_flat_i64, heap_flat_get, heap_flat_set};
-
 import rt.heap.{heap_new};
-
 import rt.heap_atomic.{heap_is_atomic_rc, heap_promote_rc_atomic};
-
 import rt.heap_coll.{RtInterval};
-
 import rt.heap_tags.{obj_tag_flat_i64};
-
 import rt.interval_set.{merge_union_slices};
-
 import rt.iter_drop_raw.{intrusive_queue_new};
-
 import rt.map_fast.{flat_map_empty, flat_map_get, flat_map_insert, flat_map_remove};
-
 import rt.pair_slab.{pair_slab_alloc, pair_slab_dec_rc, pair_slab_inc_rc, pair_slab_new};
-
 import rt.pam.{pam_tree_new_size_only, pam_tree_to_entries};
-
 import rt.pam_node_budget.{pam_arena_with_node_bytes, pam_node_layout_bytes};
-
 import rt.pam_ord_api.{pam_tree_check_invariants, pam_tree_insert_budgeted};
-
 import rt.pam_types.{PamBudget};
-
 import rt.wavefront_tile.{TileSpec, edit_distance_tiled_pure};
-
 import rt.word.{word_as_int, word_int};
 
 /// Verifies Perceus RC=1 `map_fast` insert, update, grow, and backward-shift delete.

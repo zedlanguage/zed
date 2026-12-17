@@ -8,7 +8,6 @@
 //! - `digraph_reverse`: `$O(V + E)$` CSR transpose.
 
 import ds.error.{DsError, ds_error_capacity_overflow, ds_error_node_out_of_bounds};
-
 import ds.id.{NodeId, fill_ints, fill_nodes, ints_eq, nodes_eq, set_int, set_node, u32_max};
 
 /// Maximum addressable vertex count in a CSR [DiGraph] (`u32::MAX - 1`), giving valid vertex IDs

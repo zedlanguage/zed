@@ -4,19 +4,12 @@
 //! from `crates/zed-types/src/arena_ops.rs`.
 
 import domains.congruence.{cong_top};
-
 import domains.finite_set.{fs_from_vec};
-
 import domains.injective.types_ops.{sort_dedup_ints};
-
 import domains.interval.{iv_top};
-
 import domains.product.{IntDomain, idom_contains, idom_is_subset_of, idom_reduce};
-
 import types.arena_ctors.{arena_int_domain};
-
 import types.arena_intern.{arena_intern_raw, arena_neg};
-
 import types.arena_node.{
   ArenaId,
   TypeArena,
@@ -27,9 +20,7 @@ import types.arena_node.{
   arena_get,
   type_id_eq,
 };
-
 import types.arena_union_merge.{merge_union_members};
-
 import types.carrier.{carrier_mask_diff, carrier_mask_intersects, carrier_mask_is_empty};
 
 /// Exact integer-difference shortcut outcome (`#unresolved | #empty | #some(IntDomain)`).

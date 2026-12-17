@@ -9,9 +9,7 @@ import codegen.quant_simd.types.{
   lut_format_elems_per_byte,
   lut_format_elems_per_nibble,
 };
-
 import codegen.s2_core.bits.{div_ceil_nonneg, fits_i64, u16_wrap};
-
 import ds.id.{fill_ints, set_int};
 
 /// Number of bits in one byte (standalone singleton for `div`/`mod` narrowing).

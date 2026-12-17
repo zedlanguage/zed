@@ -7,21 +7,15 @@
 //! Mirrors: crates/zed-check/src/theories_wire.rs
 
 import check.theories.error.{theory_error_to_diag};
-
 import check.theories.model.{TheoryDecl, TheoryEvidenceGrade, TheoryLaw, TheoryOpSpec};
-
 import check.theories.registry.{theory_registry_interface_digest, theory_registry_register_batch};
-
 import check.theories_wire.chain_parse.{check_unit_chains_and_reflects, expr_has_chain_or_reflect};
-
 import check.theories_wire.lower.{
   ast_expr_to_theory_expr,
   classify_theory_law_kind,
   peel_implication_premises,
 };
-
 import check.theories_wire.models.{check_unit_models};
-
 import check.theories_wire.types.{
   TheoriesWireSummary,
   WiredDecidesDecl,
@@ -33,25 +27,15 @@ import check.theories_wire.types.{
   peel_decl_annots,
   theories_wire_summary_new,
 };
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{InterfaceMember, TypeParamDecl};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{TypeArena};
 
 /// Lowers one `@theory` `interface` declaration into a `(TheoryDecl, base_import_names)` pair.

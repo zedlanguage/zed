@@ -22,7 +22,6 @@ import syntax.peg.compile_types.{
   compiled_peg_rule_count,
   compiled_peg_rule_id,
 };
-
 import syntax.peg.engine_types.{
   PegParseResult,
   PegParseStats,
@@ -33,7 +32,6 @@ import syntax.peg.engine_types.{
   memo_entry_to_outcome,
   rule_outcome_signed_len,
 };
-
 import syntax.peg.memo.{
   memo_bump_version,
   memo_entry_mut,
@@ -43,11 +41,8 @@ import syntax.peg.memo.{
   memo_store,
   memo_version,
 };
-
 import syntax.peg.tree.{raw_tree_alloc, raw_tree_new};
-
 import syntax.peg.types.{peg_is_utf8_cont, peg_utf8_width};
-
 import syntax.peg.engine_state.{PegEngine, finish_parse, match_char_class, match_literal, stack_push};
 
 local I32_MAX = 2147483647;

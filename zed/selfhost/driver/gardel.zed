@@ -8,36 +8,30 @@ import driver.doc_site.trust_box.{
   render_trust_boundary_markdown,
   trust_boundary_is_pure_closed,
 };
-
 import driver.gardel.black_box.{
   BlackBoxReport,
   BlackBoxViolation,
   e_black_box_private_access,
   render_black_box_report,
 };
-
 import driver.gardel.compat_diff.{
   CompatDiffReport,
   build_compat_diff_report,
   render_compat_diff_json,
   render_compat_diff_plain,
 };
-
 import driver.gardel.compat_diff_compare.{
   classify_param_domain,
   classify_return_domain,
   count_breaking_changes,
 };
-
 import driver.gardel.compat_diff_decls.{classify_foreign_struct_delta, classify_struct_field_add};
-
 import driver.gardel.compat_diff_extract.{
   CompatStructLayout,
   compat_align_up,
   port_name_from_field,
   solve_compat_struct_layout,
 };
-
 import driver.gardel.compat_diff_types.{
   CompatChange,
   CompatClass,
@@ -46,13 +40,9 @@ import driver.gardel.compat_diff_types.{
   compat_range_is_subtype,
   fixed_int_bounds,
 };
-
 import driver.gardel.cursor.{AstDeclSlot, ast_cursor_child_count, ast_cursor_from_slots, ast_cursor_to_json};
-
 import driver.gardel.relevant_laws.{LawCategory, RelevantLaw, law_category_str, render_relevant_laws_json};
-
 import driver.gardel.relevant_laws_scan.{laws_for_annotation, laws_for_binop};
-
 import driver.gardel.trace_replay.{
   TraceCheckReport,
   TraceDivergence,
@@ -60,9 +50,7 @@ import driver.gardel.trace_replay.{
   compute_trace_commitment,
   render_trace_check_json,
 };
-
 import driver.gardel.trace_replay_codec.{encode_trace_event_line, encode_trace_footer_line};
-
 import driver.gardel.value_cursor.{ValueFieldCursor, ValueFieldEntry, value_cursor_get_field};
 
 /// Smoke probe verifying all six Gardel Tier-A driver modules compose cleanly (`PortCaps = []`).

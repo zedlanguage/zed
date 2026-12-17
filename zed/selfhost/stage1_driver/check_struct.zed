@@ -1,17 +1,11 @@
 //! `@grammar(...)` struct layout construction helper (`PortCaps = []`) for `check_ext.zed`.
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.ast.side.{arena_struct_grammar};
-
 import stage1_driver.lower_compat.{extract_grammar_field_names};
-
 import stage1_driver.s1_types.{S1Type};
-
 import stage1_driver.types.{StructLayout};
 
 /// Builds a [StructLayout] from `@grammar(...)` field names when a struct declares no explicit fields.

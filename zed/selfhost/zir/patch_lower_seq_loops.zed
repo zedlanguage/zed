@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-zir/src/patch_lower_seq_loops.rs
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.patch.{PatchEditSpec};
-
 import zir.theta_lower.{
   ZirAppender,
   pure_bool_fact,
@@ -24,13 +21,11 @@ import zir.theta_lower.{
   appender_emit_theta,
   appender_set_region_results,
 };
-
 import zir.patch_lower.seq_splice_loop.{
   assemble_seq_splice_theta_impl,
   emit_keep_unless_deleted,
   emit_seq_tail_inserts_impl,
 };
-
 import span.types.{Span};
 
 /// Emits a `Gamma`-guarded `Theta` loop indexing `(origin_key, val)` pairs into `Map(K, Int)` mapping each

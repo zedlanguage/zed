@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/unit_check/user_facet.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.facet_ops.{apply_reductions};
-
 import check.shared_s1.facet_ops_a.{
   AttachmentResolution,
   CheckerStageProfile,
@@ -19,29 +17,17 @@ import check.shared_s1.facet_ops_a.{
   evidence_licenses_rewrite,
   is_reduction_monotone,
 };
-
 import check.unit_check.model_a.{e_unit_user_facet_law};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.facet.arg.{FacetArg};
-
 import types.facet.defs.{FacetDef, ReductionDef, reduction_def_apply};
-
 import types.facet.error.{facet_error_display};
-
 import types.facet.facet_set.{AttachOutcome, FacetAttachment, FacetSet};
-
 import types.facet.lattice.{lattice_le};
-
 import types.facet.prelude.{prelude_facet_defs};
-
 import types.facet.registry.{
   FacetRegistry,
   facet_registry_get_by_id,
@@ -49,9 +35,7 @@ import types.facet.registry.{
   facet_registry_register_facet,
   facet_registry_register_reduction,
 };
-
 import types.facet.target.{FacetTarget};
-
 import types.facet.types.{
   FacetId,
   FacetKind,

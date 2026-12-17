@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/unit_check/ops.rs
 
 import check.unit_check.convert_a.{affine_error_to_diag};
-
 import check.unit_check.model.{make_derived_qty, unit_error_to_diag};
-
 import check.unit_check.model_a.{
   AssumedFlagOp,
   QuantityType,
@@ -21,39 +19,22 @@ import check.unit_check.model_a.{
   qty_unitless_const,
   unit_env_format_diag,
 };
-
 import check.unit_check.ops_bin.{check_binary_op};
-
 import check.unit_check.ops_bin_a.{BinaryUnitOp};
-
 import diag.model.{DiagDoc, diag_error, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import domains.units.expand.{expand_vec_to_base};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_rat.{rat_is_one, rat_neg};
-
 import domains.units.ops.{check_unit_op};
-
 import domains.units.ops_rules.{UnitOp};
-
 import domains.units.prefix.{opt_int_none, opt_int_some};
-
 import domains.units.registry.{reg_op_context};
-
 import domains.units.types.{LogBase, Unit, unit_axis, unit_is_log, unit_is_point, unit_one};
-
 import domains.units.vec.{uvec_as_single_axis};
-
 import domains.units_affine.log_ops.{LogUnitOp, check_log_op};
-
 import domains.units_affine.point_ops.{AffinePointOp, check_point_op};
-
 import domains.units_affine.types.{cval_from_f32_bits, cval_from_f64_bits, NumericKind, opt_unit_none};
-
 import span.types.{Span};
 
 /// IEEE 754 `f64` sign-bit mask (`0x8000_0000_0000_0000`).

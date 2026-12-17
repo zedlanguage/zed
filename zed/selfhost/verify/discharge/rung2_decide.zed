@@ -6,15 +6,10 @@
 //! 1-to-1. The entry point `run_rung2` and its pre-processing live in `verify.discharge.rung2`.
 
 import intern.interner.{SymId, sym_id};
-
 import verify.discharge.eval.{eval_ground, eval_implication};
-
 import verify.discharge.expr_domain.{default_domain_val, val_in_domain};
-
 import verify.discharge.expr_ops.{ValEnv, val_env_get, val_env_set};
-
 import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, collect_vars};
-
 import verify.discharge.poly_core.{
   MonoFactor,
   Monomial,
@@ -24,21 +19,13 @@ import verify.discharge.poly_core.{
   is_const_nonneg,
   poly_sub,
 };
-
 import verify.discharge.poly_norm.{normalize_poly};
-
 import verify.discharge.rung2_environment.{Rung2Ctx, seed_env};
-
 import verify.discharge.rung2_norm.{rung2_norm_cert};
-
 import verify.discharge.rung2_norm_decide.{OptRungOutcome};
-
 import verify.discharge.rung2_poly.{check_bilinear_discharge, collect_nonneg_premises};
-
 import verify.discharge.rung2_subst.{EqStep};
-
 import verify.discharge.stirling.{StirlingWitnessEntry, decide_stirling_congruence};
-
 import verify.discharge.types.{
   BinderDomain,
   CounterexampleWitness,
@@ -47,7 +34,6 @@ import verify.discharge.types.{
   StructuralRefusal,
   SymValBinding,
 };
-
 import verify.proof_kernel.expr.{ProofExpr};
 
 /// Optional validated binding list returned by [validate_refutation].

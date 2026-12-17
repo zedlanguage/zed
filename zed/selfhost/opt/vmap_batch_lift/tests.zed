@@ -3,24 +3,17 @@
 //! Mirrors: crates/zed-opt/src/vmap_batch_lift/tests.rs
 
 import num.float.{f64_to_bits};
-
 import opt.ad_opt.revolve.{plan_revolve};
-
 import opt.ad_opt.types.{RevolveAction};
-
 import opt.fold_plan_exec_neumaier.{get_f64};
-
 import opt.vmap_batch_lift.{batch_lift_config_default, ceil_log2, plan_batch_lifts, plan_scan_checkpoints};
-
 import opt.vmap_batch_lift.kernel.{
   batched_contract_lifted,
   batched_contract_reference,
   scan_vjp_checkpointed,
   scan_vjp_full_tape,
 };
-
 import zir.ir.{zir_module_new};
-
 import zir.ml_kernel_fusion.{BatchLiftPlan, LiftDecision};
 
 /// Builds a `BatchLiftPlan` with [decision].

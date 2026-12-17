@@ -6,35 +6,20 @@
 //! Mirrors: crates/zed-check/src/algebras.rs
 
 import check.algebras.ast_check as aac;
-
 import check.algebras.ast_check_walk_a as aaw_a;
-
 import check.algebras.elem_ops_a as aeo_a;
-
 import check.algebras.eval as aev;
-
 import check.algebras.eval_rat as aer;
-
 import check.algebras.int_ops as aio;
-
 import check.algebras.laws as alw;
-
 import check.algebras.model as amd;
-
 import check.algebras.ops_a as aop_a;
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc};
-
 import domains.units.ext_intern.{StringInterner};
-
 import intern.interner as ast_it_m;
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
 
 /// Local alias for AST `StringInterner`.

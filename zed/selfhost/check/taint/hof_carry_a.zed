@@ -11,11 +11,8 @@ import check.taint.env_arena_a.{
   arena_alloc_slots,
   mapped_arg_slot_plain,
 };
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join, taint_set_top};
-
 import check.taint.param_flow.{ParamFnCallArg};
-
 import check.taint.param_mask.{
   OuterCaptures,
   ParamMask,
@@ -27,15 +24,10 @@ import check.taint.param_mask.{
   param_mask_empty,
   param_mask_union,
 };
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_flow_a.{TaintSummary};
-
 import check.taint.sinks_a.{TaintViolation, e_taint_invalid_facet};
-
 import check.taint.transfer.{is_domain_taint_method};
-
 import check.taint.transfer_a.{
   TaintVal,
   taint_val_clean,
@@ -43,19 +35,12 @@ import check.taint.transfer_a.{
   taint_val_from_set,
   taint_val_join,
 };
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Maps callable parameter index [idx] to its legacy 64-bit public summary bit.

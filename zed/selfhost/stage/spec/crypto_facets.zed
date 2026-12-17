@@ -4,13 +4,9 @@
 //! pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{TypeId};
 
 /// Returns `true` iff annotation list [annots] contains an annotation named [target].

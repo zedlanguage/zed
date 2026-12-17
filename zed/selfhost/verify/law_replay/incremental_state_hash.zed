@@ -6,21 +6,13 @@
 //! single-function extraction fallback, and canonical `FuncDigestTrie` digest verification.
 
 import ds.id.{fill_bools, fill_ints, set_bool};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import verify.law_replay.btree_seq_types.{RegionNodeTree};
-
 import verify.law_replay.incremental_edits_tables.{fill_int_buckets};
-
 import verify.law_replay.incremental_extract.{extract_single_func_module};
-
 import verify.law_replay.incremental_hash.{module_digest_from_trie};
-
 import verify.law_replay.incremental_hash_types.{DigestMultiset};
-
 import verify.law_replay.incremental_state_arr.{
   OptDigest,
   fill_digest_multisets,
@@ -28,21 +20,13 @@ import verify.law_replay.incremental_state_arr.{
   fill_opt_digests,
   set_digest_slot,
 };
-
 import verify.law_replay.incremental_state_tier1.{Tier1Tables, init_func_tier1};
-
 import verify.law_replay.index_core.{ReplayIndex};
-
 import zir.arr.{get_bool};
-
 import zir.hash.{alpha_hash_func};
-
 import zir.hash.merkle.{func_digest_trie_from_entries, func_digest_trie_new};
-
 import zir.hash.merkle_ops.{FuncDigestEntry, FuncDigestTrie};
-
 import zir.hash.util.{default_func_def};
-
 import zir.ir.{ZirModule};
 
 /// Initialized 3-tier hash and reachability state produced by [init_replay_hashes].

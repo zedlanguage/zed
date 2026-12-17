@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-verify/src/termination_check.rs
 
 import ds.id.{fill_bools, set_bool};
-
 import zir.arr.{get_bool};
-
 import verify.termination.{
   AffineMeasure,
   CombinatorSiteWitness,
@@ -25,16 +23,13 @@ import verify.termination.{
   term_call_edge_numeric_witness_for,
   termination_member_default,
 };
-
 import verify.termination_check_shape.{term_ok};
-
 import verify.termination_linear.{
   check_affine_measure,
   verify_measure_decrease_witness,
   verify_measure_floor_witness,
   verify_strict_numeric_edge_witness,
 };
-
 import verify.termination_linear_goals.{TermUnitRes};
 
 /// Checks the shared preconditions of a member-0 descent proof.

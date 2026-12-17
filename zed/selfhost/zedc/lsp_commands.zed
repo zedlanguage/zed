@@ -4,15 +4,10 @@
 //! Mirrors: crates/zedc/src/lsp_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.format.text_util.{join_balanced};
-
 import zedc.commands.{zedc_version};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_field_obj,
@@ -24,13 +19,9 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_str_val,
 };
-
 import zedc.core.text.{str_replace_range};
-
 import zedc.lsp_diagnostics.{write_diagnostic_capability};
-
 import zedc.lsp_json.{full_doc_end_position, lsp_pos_to_byte_offset, read_lsp_frame_at, write_lsp_frame_str};
-
 import zedc.lsp_json_lex.{
   JsonDoc,
   RpcId,
@@ -41,9 +32,7 @@ import zedc.lsp_json_lex.{
   json_is_obj,
   rpc_id_from_node,
 };
-
 import zedc.lsp_json_parse.{parse_json};
-
 import zedc.lsp_reflow.{
   LspReflowResult,
   begin_rpc_response,
@@ -54,14 +43,12 @@ import zedc.lsp_reflow.{
   render_reflow_comment_resp,
   write_text_edit,
 };
-
 import zedc.lsp_workspace.{
   discover_roots_for_doc_uri,
   extract_workspace_roots,
   flush_dirty_docs_into_session,
   merge_workspace_roots,
 };
-
 import zedc.lsp_session_rpc.{
   LspWorkspaceSession,
   dispatch_session_request,

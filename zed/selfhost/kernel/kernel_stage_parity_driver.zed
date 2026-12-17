@@ -3,15 +3,10 @@
 //! `f64 -> f32` narrowing, Euclidean `div`/`mod`, and signed `i64::MIN` bit-length parity.
 
 import kernel.prim_cast.{f64_bits_to_f32_bits};
-
 import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
-
 import kernel.type_test_dag.{is_acyclic_dag};
-
 import num.float.{CANON_F32_NAN_BITS, canon_f64_get, canon_f64_new, canon_f64_to_bits};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
-
 import num.int.{int_bit_len, int_from_zed};
 
 /// Named IEEE-754 `f32` bit patterns for 4-way differential parity verification.

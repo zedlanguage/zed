@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix/lower.rs (LR SCC analysis and lowering split for `<= 500` LOC).
 
 import intern.interner.{StringInterner, interner_intern};
-
 import span.types.{span_synthetic};
-
 import stage.grammar_mix.lower_scan_leaf.{gm_bytes_fact, gm_emit_i, gm_int_fact, gm_nth_or};
-
 import stage.grammar_mix.scc_heads.{compute_scc_heads};
-
 import stage.grammar_mix.types.{
   FieldDesc,
   GrammarMixError,
@@ -21,15 +17,10 @@ import stage.grammar_mix.types.{
   em_emit_prim,
   em_set_results,
 };
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_item_facets, spec_sym_str};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport};
-
 import zir.builder.{ModuleBuilder, ParamSpec, builder_begin_function, param_spec_new};
-
 import zir.facts.{ZirType};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Declared LR SCC member handle.

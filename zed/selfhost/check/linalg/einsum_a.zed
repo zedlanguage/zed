@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/linalg/einsum.rs
 
 import check.linalg.contraction_a.{check_same_carrier, unify_axis_pair};
-
 import check.linalg.structure.{e_linalg_contract_index, e_linalg_shape_mismatch};
-
 import check.shared_s1.arr.{s1_int_to_str, s1_set_bool, s1_sort_ints};
-
 import check.tensor.ops_a.{shape_error_to_diag};
-
 import check.tensor.units.{check_uniform_single_map};
-
 import check.tensor.units_a.{LevelUnitMap, TensorType, tensor_validate_level_units, unit_mul};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{
   ShapeAxis,
   opt_sym_none,
@@ -26,15 +18,10 @@ import domains.shapes.shape_type.{
   shape_scalar,
   shape_validate_static_nonneg,
 };
-
 import domains.shapes.size_expr.{size_from_int};
-
 import domains.shapes.unify.{ShapeUnifier};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{Unit, unit_one};
-
 import span.types.{Span};
 
 /// Parsed explicit-index contraction specification (e.g. `"bij,bjk->bik"`).

@@ -5,13 +5,9 @@
 //! Pure module (`PortCaps = []`).
 
 import call_frame_helpers.{build_arm64_alloc, push_arm_if, push_arm_sp_adj, synth_wasm_frame_raw};
-
 import consts.{A64_ARCH, A64_GPR, A64_VEC, ABI_GEOM, CODEC, NO_REG, X64_GPR, X64_XMM};
-
 import inst_arm64.{ARM_OP, ArmInst, arm64_encode_and_verify, emit_win_arm64_chkstk};
-
 import inst_x64.{X64Inst, X64_OP, emit_win64_chkstk, x64_encode_and_verify};
-
 import seh_cfi.{
   CfiData,
   SehUnwindData,
@@ -20,9 +16,7 @@ import seh_cfi.{
   emit_win_arm64_seh_out,
   verify_seh_unwind,
 };
-
 import spec.{ABI_PROFILE, AbiSpec, ISA_KIND, abi_chkstk_arg_value, abi_effective_red_zone, abi_needs_chkstk};
-
 import util.{align_up, gi};
 
 // --- 1. Private Frame Sizing & Wasm32 Opcode Constants ---

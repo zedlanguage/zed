@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/order/monotone.rs
 
 import check.order.mono_alg.{Monotonicity};
-
 import domains.injective.types.{IntTerm, KeyDomain, KeyExpr, PieceBranch, RatTerm};
-
 import domains.shapes.ext_dom.{
   Bound,
   Interval,
@@ -21,9 +19,7 @@ import domains.shapes.ext_dom.{
   iv_mul_const,
   iv_singleton,
 };
-
 import domains.shapes.ext_dom_int.{cong_top};
-
 import domains.units.ext_rat.{Rat, rat_add, rat_is_zero, rat_zero};
 
 /// Classifies integer slope `slope` into `#constant`, `#strictIncreasing`, or `#strictDecreasing`.

@@ -4,13 +4,9 @@
 //! on `SolverState`).
 
 import ds.id.{set_bool};
-
 import verify.codec_int.{int_div_floor, int_gcd};
-
 import verify.linear.{LinearProblem, LinearTerm, check_row, farkas_step_add_scaled, ineq_const, weighted_sum};
-
 import verify.tactics.omega_heap.{HeapEntry, coeff_of, heap_pop, heap_push, negate_int_ineq};
-
 import verify.tactics.omega_state.{
   SolverState,
   TrackedRow,
@@ -19,7 +15,6 @@ import verify.tactics.omega_state.{
   state_push_step,
   tracked_row_empty,
 };
-
 import verify.tactics.types.{OmegaRefusal};
 
 /// Validates premises and optional goal of [problem] before ingestion.

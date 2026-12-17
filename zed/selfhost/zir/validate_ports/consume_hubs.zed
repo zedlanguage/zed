@@ -6,11 +6,8 @@
 //! crates/zed-zir/src/validate_ports/par_fork_consume.rs.
 
 import zir.validate_ports.par_fork_dag.{empty_chunk_meta};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir.{
   Region,
   ZirModule,
@@ -19,15 +16,10 @@ import zir.ir.{
   zir_node_inputs,
   zir_region_pool_slice,
 };
-
 import zir.hash.util.{default_region};
-
 import zir.validate_ports.state_graph_ext.{node_get, region_get};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.par_fork.{DagChunkMeta, DagOutputSource, DagSchedulePlan};
-
 import zir.par_fork_io.{ParDirectedEdge, par_or_dag_directed_edges};
 
 /// Result-slot hub node layout appended after the value nodes, mirroring `HubLayout`.

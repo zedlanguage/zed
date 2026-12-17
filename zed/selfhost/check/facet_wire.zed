@@ -5,33 +5,19 @@
 //! Mirrors: crates/zed-check/src/facet_wire.rs
 
 import check.facet_wire.families.{FacetUse, check_env_families, check_typed_families, facet_use_empty};
-
 import check.facet_wire.shapes.{check_call_shapes};
-
 import check.facet_wire.units_lower.{check_unit_bodies};
-
 import check.facet_wire.user_facets.{check_user_facets, is_facet_type, register_user_facet_decl_type};
-
 import check.facet_wire.user_flow.{check_user_facet_flow};
-
 import check.s5a_core.arr.{s5a_contains_str};
-
 import check.s5a_core.types.{CheckInputs, ResolvedUnitView, TypeEnv, TypedUnit};
-
 import check.s5a_core.types_aux.{RwProgram};
-
 import check.s5a_core.types_ops.{span_key, unit_check_env_with_prelude};
-
 import diag.bag.{diag_bag_push};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.ast.side.{arena_array_type_dims, arena_type_facets};
 
 /// Division-algebra type names (`design/04-04 §8.3`).

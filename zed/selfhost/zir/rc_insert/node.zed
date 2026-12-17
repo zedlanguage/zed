@@ -7,11 +7,8 @@
 //! [InsertBuffers] tuple so every row update runs in place.
 
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs, value_needs_rc};
-
 import zir.rc_insert.scratch.{
   RegionInsertScratch,
   scratch_begin_step,
@@ -22,7 +19,6 @@ import zir.rc_insert.scratch.{
   scratch_owned_count,
   scratch_tally,
 };
-
 import zir.rc_liveness.{
   LastUseSite,
   ModuleLiveness,
@@ -30,22 +26,16 @@ import zir.rc_liveness.{
   liveness_last_use,
   liveness_top_captures,
 };
-
 import zir.rc_model.{RcOp, RcPlanError};
-
 import zir.rc_plan.{OwnershipMode};
-
 import zir.rc_restitute_plan.core.{
   RestitutionPlan,
   mode_is_owned,
   restitution_plan_is_owned_outer,
   restitution_plan_is_restituted_in,
 };
-
 import zir.rc_restitute_plan.last_use.{is_live_after_in};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Read-only analyses shared by every region step (the shared fields of Rust `RegionPlanCtx`).

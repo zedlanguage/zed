@@ -7,23 +7,14 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/lift_outer.rs.
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Region, ZirModule, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import zir.ad_vjp.builder.{VjpBuilder, vb_create_region, vb_emit_gamma, vb_emit_lambda, vb_emit_theta};
-
 import zir.ad_vjp.builder_else.{vb_emit_else_handle};
-
 import zir.ad_vjp.lift_outer_scan.{region_specs_with_extra, union_child_free};
-
 import zir.ad_vjp.maps.{IntIntMap, iimap_get};
-
 import span.types.{Span};
-
 import zir.arr.{OptInt, concat_ints, opt_int_or, slice_ints};
-
 import intern.interner.{sym_id};
 
 /// Single deferred region lifting task on the iterative worklist.

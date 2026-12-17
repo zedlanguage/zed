@@ -6,18 +6,14 @@
 //! Mirrors: crates/zed-zir/src/contify_par.rs
 
 import zir.contify_ctrl.{rewriter_remap_node_out_facts};
-
 import zir.contify_lower.{exit_table_exit_facts, exit_table_is_direct};
-
 import zir.contify_meta_rw.{rewriter_map_or_unit};
-
 import zir.contify_region_ops.{
   rewriter_create_else_regions,
   rewriter_create_mapped_region,
   rewriter_push_else_children,
   rewriter_push_mapped_child,
 };
-
 import zir.contify_rewrite_types.{
   DagScheduleFinish,
   DeliverTarget,
@@ -32,17 +28,11 @@ import zir.contify_rewrite_types.{
   rewriter_map_val,
   rewriter_push_work,
 };
-
 import zir.contify_types.{OptRegionId, OptValueId};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{RegionKind, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, ForkMode, IdSpan, JoinMode, NodeKind, ParBoolOp};
-
 import span.types.{Span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Applies `map_or_unit` to the inputs of source node [nid] from index [start] onward.

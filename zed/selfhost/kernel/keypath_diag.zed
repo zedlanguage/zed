@@ -6,21 +6,13 @@
 //! Mirrors: crates/zed-kernel/src/keypath_hash.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import kernel.error.{opt_interner_some};
-
 import kernel.keypath_hash.{HashNamedSym, sort_hash_sym_entries};
-
 import kernel.value_debug.{debug_escape_str};
-
 import kernel.value_types.{ValArena, ValId, val_get};
-
 import num.error.{int_dec_str};
-
 import num.float.display.{canon_f64_to_string};
-
 import num.int.{int_to_string};
-
 import num.rat.{rat_to_string};
 
 /// Worklist task for iterative diagnostic value formatting (`keypath_hash.rs::DiagTask`).

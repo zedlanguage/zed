@@ -5,23 +5,14 @@
 //! `push_scan_ctrl_children` in `crates/zed-resolve/src/walk_spec.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_expr};
-
 import resolve.deps.ast_decl.{AstDecl};
-
 import resolve.deps.ast_expr.{AstElseArm, AstExpr, AstFieldUpdate, AstForGen, AstMatchArm};
-
 import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.deps.str_decode.{decode_string_literal};
-
 import resolve.grants_model.{DirectCapabilityUse};
-
 import resolve.manifest_model.{Capability, capability_parse};
-
 import span.types.{Span, span_synthetic};
 
 /// Iterative worklist item for AST capability and callee scanning.

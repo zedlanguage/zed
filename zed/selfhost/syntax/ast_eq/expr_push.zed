@@ -11,11 +11,8 @@
 //! Every helper is linear in the lengths of the lists it compares and pushes in the Rust order.
 
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.side.{arena_call_arg_sort_dir};
-
 import syntax.ast_eq.ctx.{EqCtx, EqTask, clamp_u32_index, ctx_opt_sym_eq, ctx_push_call_arg_val};
 
 /// Compares the call arguments of two call-like expressions, including their sort-direction entries.

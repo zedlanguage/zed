@@ -4,13 +4,9 @@
 //! `ProofError::Display` from `crates/zed-verify/src/proof_kernel/error.rs`).
 
 import verify.discharge.expr_ops.{int_to_dec_str};
-
 import verify.farkas.{FarkasError};
-
 import verify.grade.{Grade};
-
 import verify.linear.{RowDefect};
-
 import verify.proof_kernel.error.{ProofError};
 
 /// Formats a [RowDefect] matching Rust `Debug` output used by `FarkasError`.

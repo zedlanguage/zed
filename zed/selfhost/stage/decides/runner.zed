@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-stage/src/decides/runner.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import verify.grade.{Grade, grade_min};
-
 import verify.proof_kernel.check.{proof_kernel_verify};
-
 import verify.proof_kernel.context.{LawContext, Theorem, theorem_grade};
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.proof_kernel.expr_ops.{expr_eq};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_kernel.term.{LawId, ProofTerm, ReflectTerm};
-
 import verify.proof_replay.cache_key.{proof_cache_key_digest, proof_cache_key_from_provider};
-
 import verify.proof_replay.types.{ProofCacheKey};
-
 import stage.decides.{DecidesError, DecidesId, decides_verdict_hash_tag};
-
 import stage.decides.kernel_exec.{
   ReflectMeter,
   estimate_expr_bytes,
@@ -37,20 +24,15 @@ import stage.decides.kernel_exec.{
   reflect_meter_tick,
   run_staged_kernel_decider,
 };
-
 import stage.decides.norm_chain.{run_monoid_normalizer};
-
 import stage.decides.norm_sort.{MonoidNormConfig};
-
 import stage.decides.phase.{MixQuiescenceProof};
-
 import stage.decides.registry.{
   DecidesRegistry,
   RegisteredDecides,
   decides_registry_get,
   verify_soundness_law,
 };
-
 import stage.p2_core.limits.{StageLimits};
 
 /// Input request to execute a registered `@decides` normalizer on a `#reflect` obligation.

@@ -5,30 +5,20 @@
 //! `find_single_body_agg_get`, `check_handler_agg_access`).
 
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.rc_dismantle_layout.{
   AggregateOwnershipLayout,
   FieldSlotInfo,
   OptFieldSlotInfo,
   aggregate_layout_field_for_op,
 };
-
 import zir.rc_dismantle_types.{DismantleCtx};
-
 import zir.rc_liveness.{liveness_is_live_after, liveness_last_use};
-
 import zir.rc_model.{RcOp, region_rc_plan_empty};
-
 import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
-
 import zir.rc_restitute_plan.core.{node_children_mention};
-
 import intern.interner.{SymId};
-
 import zir.arr.{contains_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Single field take inside an `ElseBody` that feeds the consumed slot of the body's fallible call.

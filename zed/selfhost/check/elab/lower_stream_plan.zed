@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-check/src/elab/lower_stream_plan.rs
 
 import hash.hasher.{hasher_new};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.remap.{ZirCatalogEntry, ZirEdgeInvertibility, zir_catalog_entry_number};
-
 import zir.stream_ir.{
   OptStreamWitness,
   StageArrangementInfo,
@@ -26,11 +22,8 @@ import zir.stream_ir.{
   StreamStageKind,
   stage_use_counts,
 };
-
 import zir.stream_ir_ops.{StreamMapOp, StreamPredOp};
-
 import zir.stream_ir_validate.{validate_stream_plan};
-
 import check.s4_core.util.{sort_ints};
 
 /// Total singleton-key map for stream/ZSet operator discriminant tags (`3..=19`).

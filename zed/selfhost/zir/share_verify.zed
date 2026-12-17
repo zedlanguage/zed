@@ -9,9 +9,7 @@
 //! Mirrors: crates/zed-zir/src/share_verify.rs
 
 import hash.digest.{digest_eq};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.share.{
   SharePlan,
   ShareRoots,
@@ -19,20 +17,15 @@ import zir.share.{
   share_mode_is_local,
   share_plan_is_region_parallel,
 };
-
 import zir.share_digest.{share_plan_compute_digest};
-
 import zir.share_error.{PlanSizeErr, RegionParallelErr, ShareError, ClosureShareErr, share_roots_validate};
-
 import zir.share_graph.{
   build_region_share_meta,
   compute_deepest_shared_lambdas,
   crosses_parallel_boundary,
   deepest_shared_crossed_lambda,
 };
-
 import zir.share_graph_walk.{OptNodeId};
-
 import zir.share_verify_ctx.{
   ShareCheck,
   VerifyCtx,
@@ -41,15 +34,10 @@ import zir.share_verify_ctx.{
   verify_mode,
   verify_require_shared,
 };
-
 import zir.share_verify_nodes.{verify_node};
-
 import zir.share_verify_sites.{verify_func_summaries, verify_promote_sites};
-
 import zir.validate.{validate_module};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Independently verifies every soundness invariant of [plan] for [m] and [roots] (Rust `verify_share_plan`).

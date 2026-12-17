@@ -7,9 +7,7 @@
 //! start is produced in one linear pass.
 
 import link_bytes.{align_up, append, gb, pad_len, pad_to, patch_u32, push_cstr, push_u16, push_u32, push_u64};
-
 import macho_consts.{MACHO_DYLD};
-
 import wasm_link_consts.{LINK_BITS};
 
 /// Mach-O segment page size (`16 KiB`, valid on both x86-64 and Apple Silicon kernels).

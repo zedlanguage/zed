@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/approx/budget.rs
 
 import check.approx.oracle.{oracle_value_from_f64_bits};
-
 import check.approx.spec_a.{ApproxAnnotSpec, BudgetVerdict, w_approx_budget_unverified};
-
 import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
-
 import check.shared_s1.error_bounds_a.{
   ErrorBoundRefusal,
   e_approx_budget_exceeded,
@@ -17,41 +14,23 @@ import check.shared_s1.error_bounds_a.{
   e_fixed_overflow,
   refusal_to_diag,
 };
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup, typed_def_ty};
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{diag_warning};
-
 import domains.float_interval.{fiv_bounds};
-
 import domains.float_interval.carrier.{cf_is_infinite, cf_to_f64_bits};
-
 import domains.interval.{iv_hi, iv_lo};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.int.{int_from_zed};
-
 import num.rat.{Rat, rat_from_int, rat_zero};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node as ty_node;
-
 import types.arena_node.{arena_get};
-
 import verify.fptaylor.{ErrorBudget, FpFormat, FpOp, FpTaylorDag, fp_node_new, fp_taylor_dag_push};
-
 import verify.fptaylor.interval_base.{RatInterval, rat_iv_new};
-
 import verify.fptaylor.model.{BothBudget, FpBinOp, FpFmaOp, FpInputOp};
 
 /// Local alias for semantic `TypeId`.

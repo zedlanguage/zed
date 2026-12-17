@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/inexact/eval_finish.rs
 
 import check.inexact.eval_finish_a.{exit_scope};
-
 import check.inexact.eval_stmt_a.{ArgSpec, EvalState, pop_val, record_expr_val};
-
 import check.inexact.lattice.{PrecisionTable};
-
 import check.inexact.lattice_a.{PrecisionLevel, origin_arena_push_site, precision_is_inexact, precision_join};
-
 import check.inexact.transfer_a.{
   CallArgEval,
   TransferCtx,
@@ -18,15 +14,10 @@ import check.inexact.transfer_a.{
   val_info_exact,
   val_info_join,
 };
-
 import check.inexact.transfer_call_a.{transfer_call, transfer_method_call};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Finishes a lambda body, joining explicit `return`s and restoring outer scope.

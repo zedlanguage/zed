@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/quant_simd/exec.rs
 
 import codegen.quant_simd.emit_qs.{CompiledQuantKernel};
-
 import codegen.quant_simd.reference.{
   eval_fixed_i16_ref,
   eval_fixed_i32_ref,
@@ -14,11 +13,8 @@ import codegen.quant_simd.reference.{
   eval_lut_quant_dot_ref,
   eval_t1_58_dot_ref,
 };
-
 import codegen.quant_simd.types.{QuantLowerError, fixed_format_storage};
-
 import codegen.s2_core.bits.{div_ceil_nonneg, i16_wrap, i32_wrap, u8_wrap};
-
 import ds.id.{set_int};
 
 /// Executes a compiled `#i1` bit-packed XNOR + POPCNT binary dot product over [n_bits].

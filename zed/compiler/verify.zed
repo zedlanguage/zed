@@ -4,11 +4,8 @@
 //! contradiction replayer, `BilinearCert` sparse tensor identity replayer, and e-graph rewrite verifier.
 
 import libzed.core.ds as lds;
-
 import libzed.algo.graph as lg;
-
 import libzed.math.num as lnum;
-
 import verify.certs.{
   BilinearCheckResult,
   EGraphCheckResult,

@@ -16,11 +16,8 @@ import rt.heartbeat.{
   worker_ctx_should_promote_coarse,
   worker_ctx_worker_count,
 };
-
 import rt.heartbeat_clock.{heartbeat_config_deterministic, heartbeat_config_with_workers};
-
 import rt.heartbeat_pool.{heartbeat_scheduler_new};
-
 import rt.word_f64.{f64_to_bits};
 
 /// Iterative worklist frame for `f64` canonical tree reduction.

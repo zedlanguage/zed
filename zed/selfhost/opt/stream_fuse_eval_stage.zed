@@ -17,7 +17,6 @@
 //! - A failure atom from an upstream stage passes through unchanged, with no counter change.
 
 import opt.stream_fuse_eval_join.{eval_arrangement, eval_join_stage};
-
 import opt.stream_fuse_eval_ops.{
   eval_flatmap_batch,
   eval_fold_batch,
@@ -28,7 +27,6 @@ import opt.stream_fuse_eval_ops.{
   expect_batch,
   failure_tag_of,
 };
-
 import opt.stream_fuse_eval_state.{
   DelayRing,
   WindowState,
@@ -38,7 +36,6 @@ import opt.stream_fuse_eval_state.{
   eval_integrate_trace,
   eval_tumbling_window,
 };
-
 import opt.stream_fuse_eval_types.{
   StreamEvalError,
   StreamEvalOutcome,
@@ -47,9 +44,7 @@ import opt.stream_fuse_eval_types.{
   canonicalize_rows,
   empty_batch_outcome,
 };
-
 import zir.stream_ir.{OptTerminalFold, StreamStage};
-
 import zir.stream_ir_ops.{FusedChainStep, StreamEffect};
 
 /// Per-stage executor state (Rust `StageState`).

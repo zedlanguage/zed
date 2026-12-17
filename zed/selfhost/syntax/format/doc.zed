@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-syntax/src/format/doc.rs
 
 import ds.id.{u32_max};
-
 import syntax.format.text_util.{str_contains_byte};
 
 /// Opinionated non-configurable target line width in Unicode scalar columns (`110`).

@@ -6,7 +6,6 @@
 //! [RelationalConstraint] entries for the verified grammar report.
 
 import intern.interner.{SymId};
-
 import syntax.user_grammar.error.{
   GrammarVerifyError,
   VerifyErrInvalidFacet,
@@ -14,7 +13,6 @@ import syntax.user_grammar.error.{
   VerifyErrTagCount,
   is_no_verify_err,
 };
-
 import syntax.user_grammar.ir.{
   FieldCountConstraint,
   GExprId,
@@ -26,7 +24,6 @@ import syntax.user_grammar.ir.{
   spec_child_slice,
   spec_sym_str,
 };
-
 import syntax.user_grammar.verify_binary_facets.{
   ItemFacetFlags,
   advance_alignment,
@@ -34,9 +31,7 @@ import syntax.user_grammar.verify_binary_facets.{
   sort_unique_tags,
   validate_binary_leaf,
 };
-
 import syntax.user_grammar.verify_binary_width.{fixed_expr_bit_width};
-
 import syntax.user_grammar.verify_rule_index.{RuleIndex};
 
 /// Validates a plain (non-length, non-tagged, non-terminated) binary item.

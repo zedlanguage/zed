@@ -16,9 +16,7 @@
 //! - `stage1 emit-obj <in.zed> <out.o>`
 
 import span.types.{span_int_to_dec};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import stage1_driver.cli_post_retire.{
   BuildOpts,
   check_exe_bytes,
@@ -31,15 +29,10 @@ import stage1_driver.cli_post_retire.{
   render_targets_json,
   render_targets_list,
 };
-
 import stage1_driver.compiler.{check_workspace, compile_workspace_to_elf64_obj};
-
 import stage1_driver.fmt.{format_source_canon};
-
 import stage1_driver.fs_io.{load_workspace_from_disk, read_binary_file, read_source_file, write_binary_file};
-
 import stage1_driver.test_runner.{run_source_main, run_source_tests};
-
 import stage1_driver.types.{CheckSummary, compile_err_message};
 
 /// ASCII hyphen byte (`'-'`) for `--flag=value` CLI expansion.

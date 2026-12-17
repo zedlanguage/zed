@@ -9,17 +9,11 @@
 //! - Rejects every TRMC/callback primitive with `#impureOrUnbounded`.
 
 import intern.interner.{SymId, sym_id, sym_id_eq};
-
 import opt.par_fork_plan.quantum_order.{pf_empty_node, pf_empty_value_def};
-
 import opt.par_fork_plan.types.{SpecArmReject};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirRecordField};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ops.{PrimOp};
 
 /// Returns `true` iff [op] is in the fail-closed pure, total, non-callback speculation allowlist.

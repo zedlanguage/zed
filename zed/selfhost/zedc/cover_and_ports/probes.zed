@@ -3,23 +3,14 @@
 //! Mirrors: crates/zedc/src/cover_and_ports/probes.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import kernel.term.{MatchArm, Term, TermArena, term_alloc, term_alloc_spanned, term_get, term_len, term_span};
-
 import kernel.value_types.{TermId, ValArena, term_id, val_int};
-
 import num.int.{int_from_zed};
-
 import span.source_file.{SourceFile};
-
 import span.types.{Span, span_eq};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.ids.{DeclId};
-
 import zedc.doc_commands.{unwrap_annotated_id};
 
 /// Single instrumented function-entry or branch coverage site.

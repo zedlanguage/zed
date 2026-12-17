@@ -3,11 +3,8 @@
 //! Pure compiler test probe (`PortCaps = []`) consumed by `r8_selfhost_port_driver_s2*.rs`.
 
 import diag.bag.{diag_bag_new};
-
 import driver.unit_link.{LinkUnitBundle, link_workspace_units_mapped, overload_registry_is_empty};
-
 import driver.unit_link.frontier.{compute_import_frontiers};
-
 import driver.unit_link.interp.{
   emit_inter_hole_edits,
   format_zed_str_lit,
@@ -15,29 +12,22 @@ import driver.unit_link.interp.{
   interp_shims_record_identity,
   interp_shims_record_never,
 };
-
 import driver.unit_link_map.{apply_edits_tracked, demangle_linker_text, linked_span_map_remap_span};
-
 import driver.unit_link_shims.{
   find_method_header_end,
   find_struct_import_span,
   overload_shim_intern,
   overload_shim_registry_new,
 };
-
 import driver.unit_link_ufcs.{MangleDefInfo, UnitDraftSpec, build_mangle_table, zir_type_has_field};
-
 import driver.workspace_atomic.{FileWriteSpec, atomic_write_batch_virtual, virtual_fs_new};
-
 import driver.workspace_diags.{check_reserved_decl_names, missing_manifest_doc};
-
 import driver.workspace_ext.{
   apply_erased_decl_spans,
   canonicalize_import_segs,
   compute_reachable_defs_bfs,
   span_in_erased,
 };
-
 import driver.workspace_fs.{
   TextSpanEdit,
   apply_non_overlapping_edits,
@@ -46,7 +36,6 @@ import driver.workspace_fs.{
   resolve_user_lock_dir,
   unit_path_from_file,
 };
-
 import driver.workspace_loader.{
   LoadedUnit,
   load_virtual_workspace,
@@ -55,17 +44,11 @@ import driver.workspace_loader.{
   precheck_tampered_dep_bytes,
   should_hash_dep_bytes,
 };
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{SymId};
-
 import resolve.deps.text.{str_join};
-
 import resolve.model.{UnitId};
-
 import span.types.{BytePos, FileId, Span, span_new, span_synthetic};
-
 import zir.facts.{ZirRecordField};
 
 /// Differential probe invoking `demangle_linker_text` byte-for-byte.

@@ -11,13 +11,9 @@
 //! function.
 
 import num.float.{CanonF64, canon_f64_from_bits};
-
 import num.float32.{CanonF32, canon_f32_from_bits};
-
 import num.rat.{Rat, rat_eq, rat_zero};
-
 import opt.egraph.node.{ENODE_TAG, ENode, enode_is_wipe};
-
 import opt.egraph.node_limits.{
   EGraphError,
   eg_err_ok,

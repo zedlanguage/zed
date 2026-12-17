@@ -12,20 +12,15 @@ import rt.flat_slab.{
   flat_slab_pop_recycled,
   flat_slab_try_recycle,
 };
-
 import rt.flat_vec_prealloc.{
   array_prealloc_boxed,
   array_prealloc_flat_f64,
   array_prealloc_flat_i64,
   heap_alloc_array_with_capacity,
 };
-
 import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{header_size, obj_tag_flat_f64, obj_tag_flat_i64};
-
 import rt.iter_drop_raw.{intrusive_queue_new};
 
 /// Verifies `FlatSlab` bucket mapping, cross-tag recycling, and teardown draining on dead slots.

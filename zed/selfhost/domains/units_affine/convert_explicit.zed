@@ -5,19 +5,12 @@
 //! `convert.zed` stay strictly below 450 LOC.
 
 import domains.units.base_exp.{BaseExpansion, bexp_one, bexp_rational_ratio_to};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_rat.{Rat, rat_is_int, rat_is_one, rat_is_zero};
-
 import domains.units.registry.{UnitRegistry, reg_axis_name};
-
 import domains.units.types.{Unit, UnitAxisId, unit_is_linear, unit_is_log};
-
 import domains.units.vec.{uvec_as_single_axis};
-
 import domains.units_affine.convert_log.{plan_log_conversion};
-
 import domains.units_affine.convert_types.{
   ConversionPlan,
   ConversionPlanResult,
@@ -25,13 +18,9 @@ import domains.units_affine.convert_types.{
   describe_irrational_factor,
   eval_offset_float,
 };
-
 import domains.units_affine.float_core.{rat_to_f32_exact, rat_to_f64_exact};
-
 import domains.units_affine.float_exact.{eval_expansion_factor_f32, eval_expansion_factor_f64};
-
 import domains.units_affine.print_core.{print_canonical_base_form};
-
 import domains.units_affine.types.{NumericKind, nkind_is_float};
 
 /// Returns `true` iff [src] is exact linear `bit^1` and [dst] is exact linear `B^1` (the normative `§4.9`

@@ -5,11 +5,8 @@
 //! equality helpers reside in `domains.injective.types_ops` so every module remains strictly below 500 LOC.
 
 import domains.injective.bit_swizzle_eval.{OptOuterAffine};
-
 import domains.shapes.ext_dom.{DomainRefusal, Interval};
-
 import domains.shapes.ext_dom_int.{IntDomain};
-
 import domains.units.ext_rat.{Rat};
 
 /// Spec-versioned identifier of the fixed 10-entry injectivity witness catalog (`2`).

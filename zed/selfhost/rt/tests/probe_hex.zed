@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.codec_bin_core.{bin_codec_error_display};
-
 import rt.codec_hex.{
   decode_hex,
   decode_hex_into,
@@ -10,11 +9,8 @@ import rt.codec_hex.{
   hex_decoder_new,
   hex_decoder_push_chunk,
 };
-
 import rt.heap.{heap_new, heap_with_memory_limit};
-
 import rt.tests.probe_util_join_parts.{push_ints};
-
 import rt.text_ws.{utf8_bytes};
 
 /// Records one-shot output, re-encoding, streamed output, and the status after each feed and finish.

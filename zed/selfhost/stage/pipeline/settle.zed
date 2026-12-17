@@ -5,43 +5,26 @@
 //! Mirrors: crates/zed-stage/src/pipeline/settle.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.model.{DiagDoc};
-
 import ds.graph.{DiGraph};
-
 import ds.wto.{WtoElem};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import zir.intrinsics_tiers.{CpuTierSpec, cpu_tier_baseline, target_arch_host};
-
 import zir.ir.{ZirModule, zir_has_attached_plans, zir_has_par_fork_plans};
-
 import stage.dag_cycle.{walk_wto_scc_members};
-
 import stage.decides_wire.{DecidesWireSummary, TheoriesWireSummary, run_unit_decides};
-
 import stage.fact_wave.{FactWaveError, FactWaveReport};
-
 import stage.interleave.residual_query.{CallableResidualView};
-
 import stage.intrinsics_stage.{
   IntrinsicStageReport,
   stage_intrinsics_multi_tier,
   stage_intrinsics_single_target,
 };
-
 import stage.p2_core.check_types.{ExternalEffects, TerminationTable};
-
 import stage.p2_core.dag_types.{CompileDag, CompileNodeId, compile_dag_build_iterable_subgraph};
-
 import stage.p2_core.limits.{StageError, StageLimits, stage_error_is_budget_limit};
-
 import stage.pe_barrier.{ScheduleMetrics};
-
 import stage.residual.{ResidualZir};
-
 import stage.tree_shake.{compose_tree_shake_stats};
 
 /// Results of the production partial evaluator, intrinsics staging, fact waves, residual queries, and

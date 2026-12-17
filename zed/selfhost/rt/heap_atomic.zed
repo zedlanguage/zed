@@ -4,7 +4,6 @@
 //! accessors over an explicit `RtHeap` snapshot.
 
 import rt.heap_raw.{RtHeap, drop_telemetry_zero, heap_opt_ptr, heap_ptr_of, heap_slot_get, heap_slot_set};
-
 import rt.heap_tags.{
   RtErr,
   RtError,
@@ -18,9 +17,7 @@ import rt.heap_tags.{
   rt_err_ref_count,
   rt_err_tag_mismatch,
 };
-
 import rt.iter_drop.{drain_intrusive_queue};
-
 import rt.iter_drop_raw.{
   dealloc_dead_node,
   dec_header_atomic_raw,
@@ -32,9 +29,7 @@ import rt.iter_drop_raw.{
   rc_is_atomic,
   read_indexed_child_word,
 };
-
 import rt.heap_coll.{slot_read_pmap_node};
-
 import rt.word.{Word, word_as_int, word_is_scalar, word_is_unit, word_unit};
 
 /// Default zeroed `RtErr` sentinel for loop error accumulators.

@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-stage/src/mix/spec_call.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{set_int};
-
 import intern.interner.{interner_intern, interner_resolve, sym_id};
-
 import num.error.{int_dec_str};
-
 import span.types.{Span, span_synthetic};
-
 import stage.bta.types.{bta_summary_func_summary, bta_summary_trick_for_consumer};
-
 import stage.core_arr.{get_int_or};
-
 import stage.core_topo.{find_region_return_span};
-
 import stage.core_types.{SpecArg, spec_arg_eq, spec_arg_is_dynamic, spec_args_eq, spec_mask_project};
-
 import stage.memo.{MixL1Key, mix_cache_lookup_l1, mix_l1_key_compute, mix_l1_key_eq, mix_l1_key_hex};
-
 import stage.mix.env.{
   eng_bind_const,
   eng_bind_entry,
@@ -33,13 +24,9 @@ import stage.mix.env.{
   eng_topo_nodes,
   eng_undo_mark,
 };
-
 import stage.mix.local_hash.{project_spec_params};
-
 import stage.mix.spec_call_emit.{emit_plain_apply, emit_projected_call, eng_finish_spec_func_impl};
-
 import stage.mix.trick_emit.{eng_start_apply_trick};
-
 import stage.mix.types.{
   ActiveSpecFrame,
   MixEngine,
@@ -49,15 +36,10 @@ import stage.mix.types.{
   mix_region_work_normal,
   node_arena_bytes,
 };
-
 import zir.builder.{builder_begin_function};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{FuncDef, Region};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, ConstVal};
 
 /// Finalizes a specialized callee clone (delegates to `spec_call_emit`).

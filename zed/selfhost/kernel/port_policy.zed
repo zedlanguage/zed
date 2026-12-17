@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-kernel/src/port_policy.rs
 
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId};
-
 import kernel.error.{KernelError, OptInterner};
-
 import kernel.keypath_hash.{hash_value_iter_opt};
-
 import kernel.value_types.{Commutes, PureRegionCtx, PureRegionKind, ValArena, ValId};
-
 import num.int.{Int, int_add, int_from_zed, int_mul};
 
 /// Tagged result for pure-region port policy checks (`#ok(0) | #err(KernelError)`).

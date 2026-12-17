@@ -7,11 +7,8 @@
 //! references.
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_intersects, charset_union};
-
 import syntax.user_grammar.compile_types.{
   CompiledClauseCapture,
   CompiledClauseChoice,
@@ -25,9 +22,7 @@ import syntax.user_grammar.compile_types.{
   ug_push_str_bytes,
   ug_rule_id_by_sym,
 };
-
 import syntax.user_grammar.ir.{GExprId, RepeatKind, UserGrammarSpec, spec_child_slice};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport};
 
 /// Payload of `#enter` work item in [LowerStep].

@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-driver/src/agent_size_chains.rs
 
 import driver.agent_mem.{collect_func_regions_iter};
-
 import driver.s1_core.text.{dec_str};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{sort_dedup_ints};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_const_val};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{IdSpan, PrimOp};
 
 /// Maximum hops printed verbatim before middle-elision (`6`).

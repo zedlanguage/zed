@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/interval_set_pe.rs (primitive static evaluation split for `<= 500` LOC).
 
 import ds.id.{set_bool};
-
 import stage.core_const.{const_to_edge_fact};
-
 import stage.interval_set_pe_rewrite.{IntervalSetRewrite};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.interval_set.{
   TestIntervalSetSpec,
   decode_test_interval_set_value,
@@ -19,7 +15,6 @@ import zir.interval_set.{
   test_interval_set_new,
   test_interval_set_total_len,
 };
-
 import zir.interval_set_ops.{
   ZirInterval,
   normalize_zir_intervals,
@@ -30,11 +25,8 @@ import zir.interval_set_ops.{
   zir_intervals_intersect,
   zir_intervals_union,
 };
-
 import zir.ir.{ValueDef, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Static compile-time value tracked for interval-set folding.

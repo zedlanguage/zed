@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/word_small.rs
 
 import rt.word.{Word};
-
 import rt.word_atoms.{
   small_inline_cap,
   tag_atom,

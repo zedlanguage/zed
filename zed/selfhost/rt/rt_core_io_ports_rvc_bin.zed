@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/codec_bin/scalar.rs
 
 import rt.codec_bin_core.{Endian};
-
 import rt.word_atoms.{i64_to_u64_bits, mask_u32, mask_u64};
 
 /// Appends [n] bytes of unsigned [val] to [out] in big- or little-endian order.

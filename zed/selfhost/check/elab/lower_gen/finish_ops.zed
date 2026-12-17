@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/finish_ops.rs
 
 import intern.interner.{interner_get, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder_emit.{builder_emit_gamma};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -28,17 +22,11 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.loop_guards.{maybe_append_broken_post_theta_frame_guarded};
-
 import check.elab.lower_gen.loop_init_helpers.{emit_per_step_fallback, materialize_fresh_facet_val};
-
 import check.elab.lower_gen.unpacked.{LoopGenOutput, LoopThetaOutputs, int_const_fact, read_loop_gen_val};
-
 import check.s4_core.plan_types.{GenLoopPlan};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
-
 import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Site where a Form 1/3 bare loop return expression evaluates after a generation `Theta` exits.

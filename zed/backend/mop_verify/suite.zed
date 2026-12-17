@@ -4,11 +4,8 @@
 //! otherwise. Pure module (`PortCaps = []`).
 
 import a64.{A64Inst, a64_decode, a64_encode, a64_eq, a64_inst, a64_samples};
-
 import consts.{A64_LIM, A64_REG, INT_SPEC, MOP_WIRE, X64_REG};
-
 import mop.{MOp, cert_decode, cert_encode, mk_mop, mops_eq};
-
 import x64.{X64Inst, x64_decode_at, x64_encode_into, x64_eq, x64_inst, x64_samples};
 
 /// Round-trip suite word width and digest packing multiplier.

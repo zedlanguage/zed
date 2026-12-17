@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-stage/src/decides/registry.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import kernel.term.{TermArena};
-
 import kernel.value_types.{TermId, ValArena};
-
 import span.types.{Span};
-
 import verify.grade.{Grade, grade_ge};
-
 import verify.proof_kernel.context.{LawContext, law_context_get, law_context_reflect_proc};
-
 import verify.proof_kernel.expr.{expr_call, expr_var};
-
 import verify.proof_kernel.expr_ops.{expr_eq};
-
 import verify.proof_kernel.term.{LawId, ReflectProc};
-
 import stage.decides.{DecidesError, DecidesId, decides_proc_hash_tag};
-
 import stage.decides.kernel_exec.{EncodeTags, compute_kernel_term_digest, encode_tags_from_interner};
-
 import stage.p2_core.check_types.{CheckerStageProfile, check_extension_stage};
 
 /// Payload for `#monoidFlatten` in [DecidesNormalizerKind].

@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-driver/src/r7_wire_eval.rs
 
 import driver.r7_wire_eval_grammar_codec.{RtGrammarVal, grammar_val_to_kernel_iter, kernel_to_grammar_val};
-
 import driver.r7_wire_eval_store.{PersistStoreState, eval_store_impl};
-
 import intern.interner.{SymId, sym_id};
-
 import kernel.error.{BuiltinAtoms};
-
 import kernel.value_types.{
   RecordEntry,
   ValArena,
@@ -23,7 +19,6 @@ import kernel.value_types.{
   val_str,
   val_tuple,
 };
-
 import zir.arr.{get_int};
 
 /// Grammar wire mode mirroring `zed_rt::RtGrammarMode`.

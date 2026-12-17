@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-stage/src/lib.rs (shared Part 2 linear-ownership collection utilities).
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import intern.interner.{SymId};
-
 import zir.arr.{get_int};
 
 /// Keyed `(prio, payload)` item stored in a deterministic binary min-heap.

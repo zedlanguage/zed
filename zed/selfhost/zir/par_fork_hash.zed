@@ -8,21 +8,15 @@
 //! Mirrors: crates/zed-zir/src/par_fork_hash.rs
 
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule, zir_dag_schedule_plan, zir_region_pool_slice};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind};
-
 import zir.par_fork.{DagSchedulePlan, ParForkPlan, fork_mode_to_tag, join_mode_to_tag};
-
 import zir.par_fork_hash_plans.{
   compute_dag_schedule_plan_digest_impl,
   compute_par_fork_plan_digest_impl,
   mix_par_fork_plans_digest_impl,
 };
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher};
 
 /// Domain tag for `#parFork` nodes (`14`).

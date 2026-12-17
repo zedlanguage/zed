@@ -9,9 +9,7 @@
 //!   `refusal_coupled_dense_system`.
 
 import domains.acyclic_lin_sub.{substitute_singletons_fixpoint};
-
 import domains.acyclic_lin_tree.{propagate_forest_ordered};
-
 import domains.acyclic_lin_unary.{
   ActiveRow,
   check_diseq_if_all_singletons,
@@ -23,17 +21,11 @@ import domains.acyclic_lin_unary.{
   get_iv,
   tighten_unary,
 };
-
 import domains.constraint.{LinearConstraint, linear_constraint_new};
-
 import domains.core_ds.{get_bool, get_int, repeat_bool, repeat_int, set_bool, set_int};
-
 import domains.core_rat.{rat_is_zero, rat_zero};
-
 import domains.core_uf_heap.{heap_empty, heap_pop, heap_push, uf_find, uf_new, uf_union};
-
 import domains.interval.{Interval, iv_is_empty};
-
 import domains.refusal.{
   DomainRefusal,
   refusal_coupled_dense_system,

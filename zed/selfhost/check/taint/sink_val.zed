@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/taint/sink_val.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_call_arg_pun, resolved_expr_lookup};
-
 import check.taint.closure_env_map.{ParamFnCall};
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_eq};
-
 import check.taint.param_flow.{ParamFnCallArg};
-
 import check.taint.param_mask.{
   OuterCaptureEntry,
   ParamMask,
@@ -24,13 +19,9 @@ import check.taint.param_mask.{
   param_mask_single,
   param_mask_union,
 };
-
 import check.taint.path_map_a.{sym_path_eq};
-
 import check.taint.sink_flow.{TaintBuilder, scatter_param_fn_args, taint_builder_node};
-
 import check.taint.sink_flow_a.{ParamTaintInfo, sentinel_param_taint_info};
-
 import check.taint.transfer_a.{
   TaintVal,
   extract_secret_subset,
@@ -39,15 +30,10 @@ import check.taint.transfer_a.{
   taint_val_from_set,
   taint_val_with_param_bit,
 };
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// ASCII byte for apostrophe/prime (`'`).

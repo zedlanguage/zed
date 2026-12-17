@@ -7,7 +7,6 @@
 //! `DischargeRequest::soundness`) 1-to-1.
 
 import intern.interner.{SymId};
-
 import verify.discharge.types.{
   BinderDomain,
   DischargeConfig,
@@ -18,9 +17,7 @@ import verify.discharge.types.{
   OptBmcBound,
   RungId,
 };
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.tactics.types.{omega_work_budget_default};
 
 /// Module-local constant map.

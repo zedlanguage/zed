@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_unit_rw.rs
 
 import kernel.term.{TermArena, term_alloc_spanned};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{TermId, ValArena, ValId, val_atom, val_bool, val_f64, val_int, val_rat, val_str};
-
 import num.float.{canon_f64_from_bits, canon_f64_new};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
-
 import span.types.{Span};
-
 import check.s4_core.check_facets.{RwConst, RwOp, UnitRewrite};
 
 /// Maps a unit-rewrite operator [op] to its kernel `Prim`.

@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/effects/params.rs
 
 import check.effects.direct.{is_hof_call_expr};
-
 import check.effects.direct_pure.{is_pure_hof_combinator};
-
 import check.effects.graph_types.{
   GraphBuild,
   gb_match_arg_param_idx,
@@ -16,17 +14,11 @@ import check.effects.graph_types.{
   gb_resolve_expr_param_owner,
   gb_resolve_method_callees,
 };
-
 import check.effects.walk.{collect_live_body_items};
-
 import ds.id.{set_int};
-
 import intern.interner.{interner_resolve};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Vertex in the Horn-clause parameter invocation graph.

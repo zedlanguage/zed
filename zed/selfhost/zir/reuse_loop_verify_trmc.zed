@@ -5,19 +5,12 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_verify.rs (`verify_trmc_funcs`).
 
 import zir.arr.{get_bool};
-
 import zir.ir.{ZirModule};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_trmc_purity.{verify_trmc_single_pass_structure};
-
 import zir.reuse_loop_trmc_scan.{region_has_self_call};
-
 import zir.reuse_loop_types.{TrmcLoweredFunc, layout_arity};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.ir_ids.{RegionId};
 
 /// Checks every TRMC witness of [trmc_funcs] against [m] (Rust `verify_trmc_funcs`).

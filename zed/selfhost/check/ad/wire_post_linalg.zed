@@ -4,39 +4,22 @@
 //! Helper split from `check.ad.wire_post` (Mirrors: crates/zed-check/src/ad/wire_post.rs#linalg).
 
 import check.ad.units.{AdShape, ad_shape_new};
-
 import check.ad.wire_types.{LinalgAdUnitData, LinalgCallSite};
-
 import check.layout.ast_bridge.{AstLayoutCheckReport};
-
 import check.linalg.ast_enter_a.{AstLinalgCheckReport};
-
 import check.s3_core.lit_eval.{eval_const_int};
-
 import domains.shapes.shape_type.{TensorShape};
-
 import domains.shapes.size_expr.{SizeExpr, size_as_const};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_ty};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.side.{arena_array_type_dims, arena_type_facets};
-
 import zir.layout.core.{ZirLayout};
-
 import zir.layout.dim.{layout_dim_as_static};
-
 import zir.layout.eval.{flatten_leaves};
 
 /// Local alias for AST `TypeId`.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/mlir/graph.rs
 
 import codegen.mlir.control.{mlir_lower_region};
-
 import codegen.mlir.primitive.{
   MlirFunction,
   MlirLowerError,
@@ -12,13 +11,9 @@ import codegen.mlir.primitive.{
   mlir_declare,
   mlir_prim_supported,
 };
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.rc_insert.{plan_module_rc};
 
 /// Checks that every node in [z] belongs to the MLIR-lowerable subset.

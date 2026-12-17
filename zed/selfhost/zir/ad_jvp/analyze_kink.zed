@@ -8,21 +8,13 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/analyze.rs.
 
 import zir.ad_jvp.analyze.{collect_reachable_regions, for_each_child_region};
-
 import zir.ad_jvp.shared.{OptMathOp, jvp_math_catalog_lookup_func, scalar_carrier_of};
-
 import zir.ad_jvp.types.{JvpConfig, jvp_config_not_diff_atom};
-
 import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan};
-
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
 
 /// Result of bidirectional interprocedural kink analysis over the target slice.

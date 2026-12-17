@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/obligations.rs
 
 import check.obligations.call_loc_hash.{semantic_ast_digest_erasing_call_location};
-
 import check.obligations.check.{check_unit_obligations};
-
 import check.obligations.model.{
   AlgebraicClaimKind,
   CallLocationEscapeKind,

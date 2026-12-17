@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/quant_simd/ir_fixed.rs
 
 import codegen.quant_simd.ir_bits_i8.{init_quant_sig};
-
 import codegen.quant_simd.types.{
   FixedBinOp,
   FixedFormat,
@@ -11,9 +10,7 @@ import codegen.quant_simd.types.{
   fixed_format_storage,
   fixed_storage_lanes_128,
 };
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
 
 /// Emits native 128-bit zero-FPU SIMD loop + scalar remainder for `Fixed(m, n)` add/sub/mul.

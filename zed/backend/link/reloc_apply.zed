@@ -5,9 +5,7 @@
 //! in-place byte updates.
 
 import link_bytes.{align_up, append, fill, gb, patch_u32, patch_u64, read_u32, sb};
-
 import unit_image.{GcResult, SectLayout, UI_RELOC, UI_SEC, UI_TGT, UnitImage};
-
 import wasm_link_consts.{ISA_ENC, LINK_BITS};
 
 /// Resolved addresses every relocation may reference.

@@ -7,57 +7,33 @@
 //! Tier-3 full compaction.
 
 import ds.id.{set_bool};
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{AlgebraLawId};
-
 import verify.law_replay.btree_seq.{region_node_tree_collect_region};
-
 import verify.law_replay.compact.{compact_module, flatten_substitutions};
-
 import verify.law_replay.error.{LawReplayError};
-
 import verify.law_replay.incremental_commit_eligible.{eligible_deferred, eligible_tier1, eligible_tier2};
-
 import verify.law_replay.incremental_commit_tier1.{commit_tier1};
-
 import verify.law_replay.incremental_edits.{
   apply_in_place_edits,
   refresh_tier1_purity,
   sync_all_dirty_regions,
 };
-
 import verify.law_replay.incremental_extract.{extract_single_func_module};
-
 import verify.law_replay.incremental_hash.{module_digest_from_trie};
-
 import verify.law_replay.incremental_state.{IncrementalReplayState, incremental_state_from_owned};
-
 import verify.law_replay.incremental_state_arr.{set_digest_slot};
-
 import verify.law_replay.incremental_validate.{validate_deferred_edits_inc};
-
 import verify.law_replay.index_batch.{ReplayBatch};
-
 import verify.law_replay.index_emit.{set_region_slot};
-
 import verify.law_replay.purity_cache.{purity_cache_refresh_func};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_func, alpha_hash_module};
-
 import zir.hash.merkle.{func_digest_trie_update};
-
 import zir.hash.util.{default_func_def, default_node, default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Maps a unit `ZirError` result into a `LawReplayError::InvalidReplayedZir` at [step].

@@ -4,13 +4,9 @@
 //! oracle for 5-way bit-exact parity.
 
 import leb128.{get_byte, set_byte};
-
 import lower.{lower_zir_module};
-
 import lower_ir.{ZirFunc, ZirModule, zb_finish, zb_new, zb_push_code};
-
 import consts.{WASM_VAL};
-
 import sections.{validate_core_module};
 
 /// NTT prime modulus (`p = 998244353 = 119 * 2^23 + 1`, primitive root `g = 3`).

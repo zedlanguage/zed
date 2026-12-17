@@ -3,20 +3,15 @@
 //! Mirrors: crates/zed-codegen/src/wasm/lower.rs
 
 import codegen.s3_core.abi.{AtomTable};
-
 import codegen.s3_core.zir_nav.{s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
-
 import codegen.tail_call.{
   FuncTailPlan,
   analyze_func_tail_calls_unopt,
   func_tail_plan_is_empty,
   func_tail_plan_is_self_tail,
 };
-
 import codegen.wasm.control.{WasmWork, wasm_broadcast_vals, wasm_plan_control, wasm_push_seq};
-
 import codegen.wasm.prim.{wasm_emit_prim};
-
 import codegen.wasm.simd.{
   WasmFuncState,
   WasmLowerError,
@@ -30,13 +25,9 @@ import codegen.wasm.simd.{
   wf_set,
   wf_word,
 };
-
 import num.error.{int_dec_str};
-
 import zir.ir.{ZirModule, value_id_show, zir_const_val};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_region};
 
 /// Maximum nested region depth accepted by Wasm lowering.

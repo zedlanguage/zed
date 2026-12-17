@@ -14,29 +14,17 @@ import check.s5a_core.types_aux.{
   EffectTable,
   UnitRewrite,
 };
-
 import check.typed_holes.types.{HoleEnvState, TypedHoleRecord};
-
 import diag.bag.{DiagBag};
-
 import diag.model.{DiagDoc};
-
 import domains.product_scalar.{ScalarDomain};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId, DefInfo, OverloadSet, Resolution};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import zir.keypath.{LineageTransform};
-
 import zir.remap.{EmptyLevelPolicy, ZirClassesMode};
 
 /// Single parameter signature metadata stored on a callable definition.

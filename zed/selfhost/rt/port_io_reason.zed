@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/port_io_reason.rs
 
 import num.error.{int_dec_str};
-
 import rt.port_io_reason_errno.{errno_to_io_reason};
-
 import rt.word.{Word, word_atom};
-
 import rt.word_atoms.{atom_io_error, atom_not_found, u64_max};
 
 /// Built-in atom ID for `#timeout` (`10`).

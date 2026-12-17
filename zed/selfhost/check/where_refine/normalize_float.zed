@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/where_refine/normalize_float.rs
 
 import check.where_refine.predicate.{WhereBinOp};
-
 import domains.core_float_bits.{bits_is_nan, bits_total_order_key, f64_sign_bit};
-
 import domains.float_interval.carrier.{
   cf_from_f64_down,
   cf_from_f64_up,
@@ -14,17 +12,11 @@ import domains.float_interval.carrier.{
   cf_pos_zero,
   cf_to_f64_bits,
 };
-
 import domains.interval.{Interval, iv_at_least, iv_at_most, iv_singleton};
-
 import syntax.ast.ty_pat_refine.{RefineCmpOp};
-
 import types.arena.{ty_arena_get, ty_float};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_diff, ty_inter};
-
 import types.float_domain.{
   FloatDomain,
   FloatKind,
@@ -35,7 +27,6 @@ import types.float_domain.{
   float_kind_neg_inf_key,
   float_kind_pos_inf_key,
 };
-
 import types.subtype.{arena_is_subtype};
 
 /// Intermediate key-cut inputs extracted for one IEEE-754 float carrier.

@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-driver/src/agent_edit_ws.rs
 
 import driver.agent_edit_ops.{plan_rename, plan_replace_decl};
-
 import driver.agent_edit_param.{EditPlanCtx, plan_add_param, select_decl_for_edit};
-
 import driver.agent_edit_sel.{SibCaptureCheck, verify_sibling_rename_capture_resolved};
-
 import driver.agent_edit_sib.{SiblingPlanCtx, plan_sibling_add_param, plan_sibling_rename};
-
 import driver.agent_handles.{DeclEntry, decl_entry_sentinel, unwrap_annotated};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.sort.{ByteEdit, apply_edits_tracked, apply_non_overlapping_edits};
-
 import driver.s1_core.text.{str_join, str_split_once};
-
 import intern.interner.{SymId, interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{arena_decl};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.parser.{parse_module};
 
 /// Checked semantic edit operation applied to a canonical `.zed` unit.

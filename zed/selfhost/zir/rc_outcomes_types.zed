@@ -10,9 +10,7 @@
 //! whose keys iterate in ascending order; a `SymId` key or key element is stored as its `raw` int.
 
 import ds.bitset.{BitSet, bitset_contains};
-
 import intern.interner.{SymId, sym_id};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Published per-function outcome-conditioned untouched-parameter summary (§2.4.1).

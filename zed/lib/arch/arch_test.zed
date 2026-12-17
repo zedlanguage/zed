@@ -13,7 +13,6 @@ import arch.ffi_bridge.{
   utf16le_to_utf8_checked,
   utf8_to_utf16le_checked,
 };
-
 import arch.linux.{
   linux_check_path_confined,
   linux_doit_desc,
@@ -21,7 +20,6 @@ import arch.linux.{
   linux_pmu_query,
   linux_syscall_nr,
 };
-
 import arch.macos.{
   MACOS_F_GETPATH,
   MACOS_MAP_JIT,
@@ -31,7 +29,6 @@ import arch.macos.{
   macos_fs_confinement,
   macos_pmu_query,
 };
-
 import arch.target.{
   arch_all_targets,
   arch_default_profile,
@@ -39,9 +36,7 @@ import arch.target.{
   arch_single_core_profile,
   arch_target_info,
 };
-
 import arch.wasi.{wasi_check_preopen_path, wasi_fs_confinement, wasi_pmu_query, wasi_require_op};
-
 import arch.windows.{
   WIN_CP_UTF8,
   WIN_FILE_FLAG_OPEN_REPARSE_POINT,

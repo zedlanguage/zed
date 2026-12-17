@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/gen/disjoint_cross.rs
 
 import check.gen.boundary_types.{PiecewiseCollision};
-
 import check.gen.disjoint_horizon.{SymEntry, arm_horizon_find_conflict, arm_horizon_insert, arm_horizon_new};
-
 import check.gen.disjoint_tries.{
   bridge_trie_find_excluding,
   bridge_trie_insert,
@@ -14,11 +12,8 @@ import check.gen.disjoint_tries.{
   diag_trie_insert,
   diag_trie_new,
 };
-
 import check.s3_core.lit_eval.{sort_dedup_ints};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
 
 /// Indexed symbolic or concrete interval item for deterministic collision ordering.

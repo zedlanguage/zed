@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-syntax/src/format/remap.rs
 
 import syntax.ast.remap.{RemapBinder, RemapClause};
-
 import syntax.format.canon_core.{CanonFmt, canon_push_expr, canon_push_sym, canon_push_text};
-
 import syntax.format.fmt_core.{Fmt, fmt_push_expr, fmt_push_str, fmt_push_sym};
-
 import syntax.format.prec_const.{prec_postfix, prec_reduce};
 
 /// Formats one [RemapBinder] onto [f] (symbol name or `_`).

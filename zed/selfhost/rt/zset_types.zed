@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/zset.rs
 
 import rt.pam_types.{PamErr};
-
 import rt.word.{Word, word_unit};
-
 import rt.word_atoms.{Ord, i64_max, i64_min};
 
 /// Error payload of the checked weighted batch operations.

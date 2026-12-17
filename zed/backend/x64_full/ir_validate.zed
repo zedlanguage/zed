@@ -5,11 +5,8 @@
 //! SysV register limits, Lemire ISA feature gates, and `#secret` flow.
 
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{REGBITS};
-
 import bytes_util.{fill_ints, fits_i32, gi};
-
 import ir.{
   IR,
   IrFunc,
@@ -23,9 +20,7 @@ import ir.{
   ir_uses_a2,
   ir_uses_call_args,
 };
-
 import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates, ir_op_types_ok};
-
 import isa_tiers.{FEAT, isa_has_features};
 
 /// Typed empty integer array fallback for proven-in-bounds `.set` updates.

@@ -6,11 +6,8 @@
 //! descriptor is deterministically released on both success and failure paths.
 
 import stage1_driver.manifest_roots.{parse_manifest_dep_roots, split_mod_pkg_prefix};
-
 import stage1_driver.mod_topo.{extract_imports_for, join_dir_rel, split_path_dir_stem};
-
 import stage1_driver.parse_decl.{parse_stage1_module};
-
 import stage1_driver.types.{CompileErr};
 
 @foreign("c", "malloc")

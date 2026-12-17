@@ -6,15 +6,10 @@
 //! rationals from `domains.core_rat`.
 
 import domains.core_num.{floor_div};
-
 import domains.core_rat.{Rat, rat_cmp, rat_from_int, rat_mul, rat_new, rat_zero};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.quant.error.{QuantTypeError, dom_tag_fixed_spec, max_fixed_total_bits};
 
 local K = {

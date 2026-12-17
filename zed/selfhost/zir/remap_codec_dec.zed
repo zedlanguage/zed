@@ -16,9 +16,7 @@ import zir.remap.{
   ZirWitnessDetail,
   zir_catalog_entry_from_number,
 };
-
 import zir.remap_codec_tags.{decode_grade, decode_inv, read_bit_swizzle_detail};
-
 import zir.codec_bin_dec_reader.{
   BinReader,
   bin_reader_read_bool,
@@ -31,17 +29,11 @@ import zir.codec_bin_dec_reader.{
   bin_reader_remaining,
   max_type_depth,
 };
-
 import zir.error.{CodecError};
-
 import hash.digest.{digest_from_bytes, digest_zero};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath_codec.{read_transform};
-
 import intern.interner.{SymId};
-
 import zir.bytes.{rat_from_ints};
 
 /// Minimum encoded byte width of one [ZirInjectivityCert](remap.zed) node (`44` bytes).

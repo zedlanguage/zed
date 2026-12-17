@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/layout/ast_walk.rs
 
 import check.shared_s1.effects.{push_non_block_children, push_stmt_body_exprs};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_stmt, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{Decl, TestCase};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.side.{arena_array_type_dims, arena_arrow_domain_upper, arena_type_bounds};
-
 import syntax.ast.ty_pat.{ArrowParam, ShapeDim, Type, TypeArg, TypeBound, TypeField};
 
 /// Local alias for AST `TypeId`.

@@ -10,11 +10,8 @@
 //! of arity $a$.
 
 import opt.egraph.analysis.{CL_TAG, EClassData, eclass_data_empty, mr_const_fold, rs_secret_safe};
-
 import opt.egraph.core.{EGraph, eg_add};
-
 import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_nodes_of};
-
 import opt.egraph.fold_ops.{
   STOP_REASON,
   SaturationError,
@@ -31,15 +28,10 @@ import opt.egraph.fold_ops.{
   taint_is_float,
   taint_is_wipe,
 };
-
 import opt.egraph.node.{EAC_OP, EBOP, ENODE_TAG, EUOP, ENode, enode_const_bool, enode_const_int, enode_empty};
-
 import opt.egraph.node_limits.{eg_err_is_ok};
-
 import opt.egraph.rebuild.{eg_union};
-
 import ds.union_find.{uf_find_immutable};
-
 import zir.arr.{get_int};
 
 /// Maximum bit-length permitted for exact integer constant folding (`4096`).

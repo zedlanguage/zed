@@ -8,15 +8,10 @@
 //! other in a cycle.
 
 import intern.interner.{SymId};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_liveness.tree_build.{def_empty_node};
 
 /// Extracts `(failure_atom, untouched_slot_mask)` for an `ArraySet` or `ArrayPop` primitive whose sole union

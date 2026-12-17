@@ -11,9 +11,7 @@ import driver.r7_wire_eval_store_codec.{
   store_sym_table_decode,
   store_val_to_kernel,
 };
-
 import kernel.error.{BuiltinAtoms};
-
 import kernel.value_types.{ValArena, ValId, val_atom};
 
 /// One staged write or deletion recorded inside an open [StoreTxnState].

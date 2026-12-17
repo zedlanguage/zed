@@ -7,15 +7,10 @@
 //! sort and dedup). The re-exported `scan_unit_direct_capabilities` lives in `grants_scan.zed`.
 
 import resolve.deps.intern.{StringInterner};
-
 import resolve.deps.text.{str_join};
-
 import resolve.grants_check.{check_reached_decl_caps};
-
 import resolve.grants_dp.{GrantCheckCtx, check_fallback_caps};
-
 import resolve.grants_graph.{build_decl_graph};
-
 import resolve.grants_model.{
   GrantPolicy,
   GrantViolation,
@@ -24,17 +19,11 @@ import resolve.grants_model.{
   index_pkg_manifests,
   manifest_grant_index_from,
 };
-
 import resolve.grants_reach.{bfs_reached_parents, build_reached_call_dag, collect_entry_roots};
-
 import resolve.grants_sort.{sort_dedup_violations};
-
 import resolve.lookup.{ResolvedWorkspace};
-
 import resolve.manifest_model.{PackageManifest, manifest_default};
-
 import resolve.model.{UnitId};
-
 import resolve.units.{UnitGraph};
 
 /// Verifies explicit capability grants along the multi-unit reached call DAG.

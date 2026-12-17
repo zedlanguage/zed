@@ -1,15 +1,10 @@
 //! Differential probe support for `value`, `value_ord`, `value_traits`, `value_debug`, and `keypath_hash`.
 
 import intern.interner.{interner_intern, interner_new};
-
 import kernel.error.{builtin_atoms_from_interner, opt_interner_some};
-
 import kernel.keypath_diag.{format_value_diag};
-
 import kernel.keypath_hash.{try_value_digest};
-
 import kernel.tests.probe_fold.{probe_rat, probe_str_bytes};
-
 import kernel.value.{
   SurfaceOrdering,
   ieee_order,
@@ -20,19 +15,12 @@ import kernel.value.{
   surface_order,
   try_surface_eq,
 };
-
 import kernel.value_coll_sort.{val_family_new, val_record_new};
-
 import kernel.value_debug.{val_debug};
-
 import kernel.value_ord.{canonical_value_cmp};
-
 import kernel.value_ord_sort.{canonical_first_entry, canonical_last_entry};
-
 import kernel.value_ord_traits.{val_cmp, val_eq};
-
 import kernel.value_traits.{val_container_count_iterative, val_deep_clone};
-
 import kernel.value_types.{
   FamilyEntry,
   RecordEntry,
@@ -47,9 +35,7 @@ import kernel.value_types.{
   val_tuple,
   val_unit,
 };
-
 import num.error.{Ord};
-
 import num.float.{canon_f64_from_bits};
 
 /// Encodes `Ord` to `-1`, `0`, or `1`.

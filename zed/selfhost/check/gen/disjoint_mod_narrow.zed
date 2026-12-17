@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/gen/disjoint_mod.rs
 
 import check.gen.boundary_types.{ExclusiveArm, PiecewiseCollision};
-
 import check.gen.disjoint_horizon.{
   ArmHorizon,
   ResidueEntry,
@@ -11,11 +10,8 @@ import check.gen.disjoint_horizon.{
   arm_horizon_insert,
   arm_horizon_new,
 };
-
 import check.s3_core.lit_eval.{sort_dedup_ints};
-
 import domains.core_num.{floor_div};
-
 import span.types.{Span, span_synthetic};
 
 /// Split residue piece for a narrow interval (`width < m`).

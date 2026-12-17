@@ -6,11 +6,8 @@
 //! `inner_already_sorted`, `same_concrete_carrier`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
 
 import opt.laws.clone.{node_span};
-
 import opt.laws.group_b2.{b2_const_i64, b2_zir_type_eq};
-
 import opt.laws.guards.{debug_filter_allows, is_pure_total_lambda_val};
-
 import opt.laws.index.{
   ModuleIndex,
   RegionNodePair,
@@ -20,7 +17,6 @@ import opt.laws.index.{
   idx_remap_of,
   prim_op_eq,
 };
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -31,25 +27,15 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_prim};
-
 import opt.laws.op_mask.{default_remap_info, edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import verify.cert.{AlgebraLawId};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.remap.{NodeRemapInfo};
 
 /// `#seqSort` flag: descending order (`SORT_FLAG_DESC`).

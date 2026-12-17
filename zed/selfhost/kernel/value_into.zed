@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-kernel/src/value_into.rs
 
 import intern.interner.{SymId};
-
 import kernel.value_types.{
   Closure,
   FamilyEntry,
@@ -15,9 +14,7 @@ import kernel.value_types.{
   int_range_open,
   val_get,
 };
-
 import num.int.{Int, int_zero};
-
 import num.rat.{Rat, rat_zero};
 
 /// Replaces the slot at [id] in [va] with [replacement] in `O(1)` at Perceus `RC=1`.

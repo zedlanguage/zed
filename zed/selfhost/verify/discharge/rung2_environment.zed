@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-verify/src/discharge/rung2.rs (`Rung2Ctx` and environment seeding).
 
 import intern.interner.{sym_id};
-
 import verify.discharge.expr_ops.{ValEnv, val_env_new, val_env_set};
-
 import verify.discharge.rung2_subst.{EqStep, ResidueEntry, residue_list_get};
-
 import verify.discharge.types.{DischargeConfig, ObligationBinder, SymValBinding};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
 
 /// Shared read-only context of the Rung 2 deciders.

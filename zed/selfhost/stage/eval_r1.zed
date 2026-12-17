@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/eval_r1.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import kernel.error.{BuiltinAtoms};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_cache.{PeEvalOutcome, ResidualReason};
-
 import stage.eval_ops.{
   ScopeFrames,
   const_val_mem_bytes,
@@ -33,16 +25,13 @@ import stage.eval_ops.{
   scope_frames_push_block,
   scope_frames_push_call,
 };
-
 import stage.eval_r1_call.{build_call_frame, decl_params, first_bubbled_atom_arg};
-
 import stage.eval_r1_kernel.{
   builtin_atoms_from_ref,
   eval_binary_metered,
   eval_prelude_metered,
   eval_unary_metered,
 };
-
 import stage.eval_r1_table.{
   EvalBudget,
   PureFnEntry,
@@ -54,9 +43,7 @@ import stage.eval_r1_table.{
   eval_budget_remaining_kernel_limits,
   eval_budget_tick,
 };
-
 import stage.p2_core.ast_util.{StageResolvedView, unescape_string_lit_str};
-
 import stage.p2_core.limits.{StageLimits};
 
 /// Explicit evaluation worklist instruction for iterative R1 partial evaluation.

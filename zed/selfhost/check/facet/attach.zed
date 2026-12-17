@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/facet/attach.rs
 
 import check.s5a_core.arr.{s5a_int_to_str, s5a_str_cmp};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_atom};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.facet.arg.{FacetArg, facet_arg_display};
-
 import types.facet.defs.{TypeChangeKind};
-
 import types.facet.error.{FacetError, facet_error_display};
-
 import types.facet.facet_set.{
   AttachOutcome,
   FacetAttachment,
@@ -31,9 +21,7 @@ import types.facet.facet_set.{
   facet_set_attach,
   facet_set_remove_without,
 };
-
 import types.facet.registry.{FacetRegistry, facet_registry_get_by_id};
-
 import types.facet.target.{
   FacetTarget,
   facet_target_contains,
@@ -46,7 +34,6 @@ import types.facet.target.{
   facet_target_union,
   facet_target_value,
 };
-
 import types.facet.types.{FacetId, facet_id_display};
 
 /// Permanent diagnostic code for attaching a fact to an unsupported target category (`design/04-04 §2.3.2`).

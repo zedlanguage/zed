@@ -10,7 +10,6 @@
 //! Complexity: $O(1)$ bit/float checks; exact `CanonF32` arithmetic is bounded by 276-bit rationals.
 
 import num.error.{NumError, int_dec_str};
-
 import num.float.{
   CANON_F32_NAN_BITS,
   CanonF64,
@@ -24,13 +23,9 @@ import num.float.{
   canon_f64_is_nan,
   canon_f64_new,
 };
-
 import num.float.display.{canon_f32_to_string, canon_f64_to_string};
-
 import num.float32.{CanonF32, canon_f32_from_bits, canon_f32_is_finite, canon_f32_is_nan, canon_f32_to_f64};
-
 import num.rat.{Rat, rat_add, rat_div, rat_mul, rat_sub, rat_to_string, rat_zero};
-
 import num.rat.float_conv.{rat_from_f32_bits, rat_to_f32_rne_bits};
 
 /// Formats an arbitrary-precision signed integer [n] in canonical base-10 notation.

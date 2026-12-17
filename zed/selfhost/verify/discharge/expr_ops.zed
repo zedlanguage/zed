@@ -5,9 +5,7 @@
 //! directly to live `verify.proof_kernel.expr` and native Zed `Map`.
 
 import ds.id.{int_to_str};
-
 import intern.interner.{SymId, sym_id};
-
 import verify.proof_kernel.expr.{
   BinOp,
   ProofExpr,

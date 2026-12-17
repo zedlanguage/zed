@@ -22,9 +22,7 @@ import check.taint.env_arena_a.{
   path_closure_env_is_empty,
   slot_set_id_empty,
 };
-
 import check.taint.path_map_a.{sym_path_eq, sym_path_key, sym_path_starts_with, sym_path_tail};
-
 import intern.interner.{SymId};
 
 /// Merges `(path, bindings)` into [m], returning `(next_arena, next_m, changed)`.

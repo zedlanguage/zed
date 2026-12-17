@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/witness/algebra.rs
 
 import domains.core_rat.{Rat, rat_add, rat_from_int, rat_is_zero, rat_mul, rat_neg, rat_one, rat_zero};
-
 import domains.injective.types.{IntTerm, KeyExpr, PieceBranch, RatTerm};
-
 import domains.injective.types_ops.{sort_dedup_ints};
-
 import syntax.ast.expr_ops.{BinOp};
 
 /// Empty opaque key expression carrying no value or coordinate dependencies.

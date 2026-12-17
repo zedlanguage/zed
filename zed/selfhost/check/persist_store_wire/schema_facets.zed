@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/persist_store_wire/schema_check.rs
 
 import check.s5b_core.ports_meta.{CodecClass};
-
 import check.store_schema.ast_extract.{extract_store_facet_from_ast};
-
 import check.store_schema.binding.{check_store_binding};
-
 import check.store_schema.types.{ProgramColumnSpec, StoreBindingSpec, StoreColumnSpec, VersionedStoreSchema};
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeArena};
 
 /// Flat `$O(N \log N)` (`RC=1`) bottom-up merge sort for `(Span, DefId)` slices.

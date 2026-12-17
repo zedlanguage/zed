@@ -10,7 +10,6 @@
 //! per program run, plus $O(N)$ to build the index in `run_ematch`.
 
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.ematch.{
   EI_TAG,
   EmatchConfig,
@@ -20,7 +19,6 @@ import opt.egraph.ematch.{
   ematch_config_validate,
   ematch_inst_empty,
 };
-
 import opt.egraph.ematch_vm_ops.{
   EGraphIndex,
   EmatchHit,
@@ -30,13 +28,9 @@ import opt.egraph.ematch_vm_ops.{
   hit_set_insert,
   hit_set_new,
 };
-
 import opt.egraph.node.{ENODE_TAG, enode_empty};
-
 import opt.egraph.pat.{EmatchError, em_err_is_ok, em_err_ok};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
 
 /// Maximum `AcMulti` pattern arity for full distinct-slot permutation matching (`4`).

@@ -5,15 +5,10 @@
 //! `RelSegment` verification, and `@cryptosafe` trace checking.
 
 import cert_codec.{decode_cert_bundle};
-
 import cert_format.{CERT_WIRE, CertBundle, CERT_ISA, compute_slice_digest};
-
 import cryptosafe_trace.{verify_cryptosafe_trace};
-
 import elf_reader.{ElfImageInfo, parse_elf64};
-
 import mop_check.{verify_all_mops, verify_rel_segments};
-
 import presburger_check.{verify_all_edge_facts, verify_all_presburger};
 
 /// Decimal base used for pure integer-to-string formatting.

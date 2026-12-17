@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/map_fast.rs
 
 import rt.word.{Word, word_as_int, word_raw_eq, word_unit};
-
 import rt.word_atoms.{mask_u64, tag_atom, tag_bool, tag_f64, tag_unit};
-
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
 
 /// SplitMix64, FNV-1a, per-tag domain seeds, and open-addressing load constants.

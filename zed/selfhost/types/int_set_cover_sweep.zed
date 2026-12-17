@@ -6,11 +6,8 @@
 //! min-heap over `(Bound, entry_idx)` and active modulus-to-residue reference-count maps.
 
 import domains.bound.{Bound, bound_cmp, bound_ge, bound_gt};
-
 import domains.congruence.{Congruence};
-
 import domains.core_num.{rem_positive};
-
 import types.int_set.{IntSpan};
 
 /// A single bounded congruence span pairing an `IntSpan` with its `Congruence`.

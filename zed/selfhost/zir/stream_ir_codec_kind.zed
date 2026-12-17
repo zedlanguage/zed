@@ -15,13 +15,9 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u32,
   bin_reader_read_u8,
 };
-
 import zir.codec_bin_wire.{write_len, write_u16, write_u32, write_u64};
-
 import num.error.{int_dec_str};
-
 import zir.error.{CodecError};
-
 import zir.stream_ir.{
   OptTerminalFold,
   StageArrangementInfo,
@@ -34,7 +30,6 @@ import zir.stream_ir.{
   StreamStageId,
   StreamStageKind,
 };
-
 import zir.stream_ir_codec_ops.{
   read_effect,
   read_fold_op,
@@ -53,7 +48,6 @@ import zir.stream_ir_codec_ops.{
   write_pred_op,
   write_witness,
 };
-
 import zir.stream_ir_ops.{FusedChainStep, FusedTerminalFold};
 
 /// Formats [err] identically to Rust `StreamIrError`'s `Display` implementation.

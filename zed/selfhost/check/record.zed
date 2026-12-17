@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-check/src/record.rs
 
 import check.lit.{lower_builtin_type_name};
-
 import check.s5b_core.diag_helpers.{e_duplicate_field};
-
 import check.s5b_core.env.{TypeEnv, env_is_equiv, env_push_diag};
-
 import check.s5b_core.env_tx.{env_set_def_type};
-
 import check.s5b_core.types_base.{StructFieldInfo, StructInfo};
-
 import check.struct_import.raw.{RawStructField, StructLowerPlan, collect_raw_fields, struct_import_cache_new};
-
 import check.ty_lower.{lower_type};
-
 import diag.model.{diag_error, diag_with_secondary_label};
-
 import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{RecordField, TypeId};
-
 import types.print.{format_type};
-
 import types.record.{rec_open};
 
 /// Grouped prefix tree node for `base with { path = expr, ... }` updates.

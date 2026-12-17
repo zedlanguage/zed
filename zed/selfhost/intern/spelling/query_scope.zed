@@ -4,7 +4,6 @@
 //! `crates/zed-intern/src/spelling/query.rs`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import intern.rolling.{
   PrefixHash,
   hash_folded,
@@ -16,7 +15,6 @@ import intern.rolling.{
   prefix_hash_full_hash,
   prefix_hash_swap_adjacent,
 };
-
 import intern.spelling.buckets.{
   OrderedBuckets,
   SpellingKey,
@@ -26,7 +24,6 @@ import intern.spelling.buckets.{
   spelling_key_exact,
   spelling_key_folded,
 };
-
 import intern.spelling.rank.{
   SeenSyms,
   Suggestion,
@@ -35,7 +32,6 @@ import intern.spelling.rank.{
   seen_syms_insert,
   top_matches_push,
 };
-
 import intern.sym_set.{SymSet, sym_set_contains, sym_set_has_any_in_range, sym_set_iter, sym_set_len};
 
 /// Immutable parameters for one spelling query.

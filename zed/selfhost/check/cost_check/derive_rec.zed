@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/cost_check/derive_rec.rs
 
 import check.cost_check.annot_expr.{SizeScope};
-
 import check.cost_check.derive_call.{bind_call_args_to_slots};
-
 import check.cost_check.derive_size.{DerivedCost, dc_unbounded};
-
 import check.cost_check.expr.{
   COST_U64_MAX,
   CostExpr,
@@ -17,21 +14,13 @@ import check.cost_check.expr.{
   cost_log_var,
   cost_var,
 };
-
 import check.cost_check.expr_ops.{cost_add, cost_mul};
-
 import check.cost_check.scc.{push_expr_children};
-
 import check.descent.annots.{const_eval_int};
-
 import intern.interner.{StringInterner, SymId};
-
 import num.int.{int_from_zed};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Pushes all argument value expressions in [args] onto [stk] with loop flag [in_loop].

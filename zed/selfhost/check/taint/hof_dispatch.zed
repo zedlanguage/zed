@@ -4,39 +4,22 @@
 //! Mirrors: crates/zed-check/src/taint/hof_dispatch.rs
 
 import check.shared_s1.struct_table.{supplied_struct_fields};
-
 import check.taint.call_chains.{CallChainMap};
-
 import check.taint.closure_env_map.{ClosureEnvMap, cenv_attach_expr_field, closure_env_map_is_empty};
-
 import check.taint.closure_env_ret.{propagate_atom_ctor_closure_envs};
-
 import check.taint.closure_env_ret_a.{collect_struct_default_closure_env, dispatch_struct_default_calls};
-
 import check.taint.dispatch_work_a.{DispatchCtx};
-
 import check.taint.env_arena.{arena_instantiate};
-
 import check.taint.env_arena_a.{EnvId, MappedArgSlot, env_id_empty, env_id_is_empty};
-
 import check.taint.hof_carry.{apply_captured_outer};
-
 import check.taint.hof_carry_a.{combine_hof_value, finish_domain_hof_val, hof_callback_pmask};
-
 import check.taint.hof_dispatch_b.{seed_struct_ctor_env};
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join};
-
 import check.taint.outer_calls_b.{apply_closure_env_captures};
-
 import check.taint.param_flow_a.{ParamPathBind};
-
 import check.taint.param_mask.{outer_captures_join, param_mask_bits, param_mask_empty, param_mask_is_empty};
-
 import check.taint.sink_demand_a.{check_single_param_bound, check_target_param_slot};
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{
   ParamTaintInfo,
   TaintSummary,
@@ -44,31 +27,20 @@ import check.taint.sink_flow_a.{
   struct_field_key,
   taint_summary_effective,
 };
-
 import check.taint.sink_unresolved_a.{record_lambda_param_taint};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.struct_defaults.{map_ctor_arg_slots};
-
 import check.taint.struct_defaults_a.{
   build_struct_default_prev_slots,
   eval_struct_default_scalar_val,
   resolve_struct_ctor_decl,
 };
-
 import check.taint.transfer.{is_domain_taint_method};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_join};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Evaluates one omitted struct field default [dnid] with sibling sink demands and closure captures.

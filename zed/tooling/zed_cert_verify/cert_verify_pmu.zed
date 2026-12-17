@@ -6,11 +6,8 @@
 //! - Full `MOp` + 1-bit `@cryptosafe` DOIT/DIT/`Zkt` trace verification (`bench_cryptosafe_trace_linear`)
 
 import cert_format.{EdgeFactHint, CERT_ISA, MOpStep, PresburgerCert, PresburgerRow, RelSegment};
-
 import cryptosafe_trace.{CT_OP, verify_cryptosafe_trace};
-
 import mop_check.{MOP_OP, MOP_LIMIT, verify_mop_step};
-
 import presburger_check.{verify_edge_fact, verify_presburger_cert};
 
 /// Benchmark fixture sizing and modulus constants.

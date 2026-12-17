@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/gen/hyperplane.rs
 
 import check.gen.hyperplane_simplex.{solve_simplex_nd};
-
 import domains.core_num.{int_gcd};
 
 /// Signed 64-bit bounds for primitive normal extraction.

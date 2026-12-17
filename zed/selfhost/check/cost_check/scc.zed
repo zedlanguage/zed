@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-check/src/cost_check/scc.rs
 
 import check.erased.purity.scan.{push_non_block_children, push_stmt_body_exprs};
-
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId};
-
 import ds.scc.{tarjan_scc};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
 
 /// Domain-separation tag for canonical function subject digests bound in `CostCert`.

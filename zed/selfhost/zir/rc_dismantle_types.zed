@@ -5,25 +5,15 @@
 //! `replace_drop_with_residual`).
 
 import zir.facts.{AliasClass};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{IdSpan, OptRegionId};
-
 import zir.rc_dismantle_layout.{FieldSlotInfo, SlotMask};
-
 import zir.rc_dismantle_layout_rw.{RecordWithRefillIndex};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_model.{RcOp, RefillSiteEntry, RegionRcPlan, region_rc_plan_empty};
-
 import zir.rc_outcomes_types.{CalleeRestituteMap, ModuleOutcomes, RestitutedCallSite, ShellRefill};
-
 import intern.interner.{SymId};
-
 import zir.arr.{sort_ints};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Candidate `#dismantleTake` site discovered on a dying owned aggregate.

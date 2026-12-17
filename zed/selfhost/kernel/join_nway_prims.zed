@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-kernel/src/join_nway_prims.rs
 
 import kernel.coll_store.{CollRes, CollStore, coll_from_val_res};
-
 import kernel.error.{BuiltinAtoms, KernelError, OptInterner};
-
 import kernel.join_nway_sweep.{
   IvTriple,
   ValSpan,
@@ -18,25 +16,15 @@ import kernel.join_nway_sweep.{
   sort_iv_triples,
   sweep_interval_overlaps,
 };
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.remap_prims.{materialize_coll_entries};
-
 import kernel.scan_prims.{expect_i64};
-
 import kernel.seq_prims.{extract_ordered_elems};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_coll_sort.{val_family_get, val_family_new};
-
 import kernel.value_ord.{cmp_keys_opt};
-
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_atom, val_is_atom, val_tuple};
-
 import num.error.{ord_is_eq, ord_is_lt};
 
 /// N-way inner join mode (`0`).

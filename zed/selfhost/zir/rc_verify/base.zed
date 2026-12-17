@@ -16,17 +16,11 @@
 //! live in this leaf unit and every verifier unit imports them from here.
 
 import zir.ir.{ZirModule};
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_model.{RcOp, RcPlanError};
-
 import zir.rc_outcomes_types.{CalleeRestituteMap};
-
 import zir.rc_plan.{OwnershipMode};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Result of a verifier check that carries no value (Rust `Result<(), RcPlanError>`).

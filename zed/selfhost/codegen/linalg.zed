@@ -14,7 +14,6 @@ import codegen.linalg.desc_la.{
   tile_config_default,
   vec_desc_contiguous,
 };
-
 import codegen.linalg.emit_la.{
   CompiledLinalgKernel,
   compile_linalg_kernel_jit,
@@ -22,7 +21,6 @@ import codegen.linalg.emit_la.{
   emit_linalg_bundle_object,
   emit_linalg_kernel_object,
 };
-
 import codegen.linalg.plan.{
   BufferSpan,
   LinalgKernelOp,
@@ -32,7 +30,6 @@ import codegen.linalg.plan.{
   plan_swizzle_addr_eval,
   plan_tiled_matmul,
 };
-
 import codegen.linalg.reference.{
   eval_batched_gemm_f64_ref,
   eval_dot_f64_ref,
@@ -45,7 +42,6 @@ import codegen.linalg.reference.{
   eval_structured_matmul_f64_ref,
   eval_structured_matvec_f64_ref,
 };
-
 import codegen.linalg.tiling.{
   LayoutAccessPlan,
   SwizzleAddrMode,
@@ -55,7 +51,6 @@ import codegen.linalg.tiling.{
   validate_stride_step_eligible,
   verify_tiled_layout_partition,
 };
-
 import codegen.linalg.ml_pushdown.{encode_ml_dim, eval_ml_rms_norm_ref, is_ml_pushdown_op, ml_pushdown_smoke};
 
 /// Smoke-checks dense GEMM planning, CLIF dump, and reference evaluation end-to-end.

@@ -3,26 +3,18 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export/header.rs
 
 import codegen.c_abi.classify_targets.{CallAbiPlan};
-
 import codegen.c_abi.emit_cg.{emit_abi_hash_define, emit_static_asserts};
-
 import codegen.c_abi.emit_decl.{emit_c_type_decl};
-
 import codegen.c_abi.emit_declarator.{emit_c_declarator};
-
 import codegen.c_abi.layout.{LayoutCache, layout_cache_get};
-
 import codegen.c_abi.target.{AbiStandard, CAbiTarget};
-
 import codegen.c_abi.types.{CTypeArena, c_type_arena_get};
-
 import codegen.ffi_export.header_layout.{
   assert_keyword,
   emit_dlpack_sizeof_asserts,
   emit_wrapper_struct_asserts,
   format_json_fields,
 };
-
 import codegen.ffi_export.spec.{
   ExportFnSpec,
   ExportManifest,
@@ -39,11 +31,8 @@ import codegen.ffi_export.spec.{
   export_param_plain,
   fp_isolation_name,
 };
-
 import codegen.s1_core.bytes_util.{nibble_hex};
-
 import codegen.s1_core.str_util.{fmt_int, str_to_upper_ascii};
-
 import hash.digest.{digest_zero};
 
 /// Emits the C11/C++11 include guard, version, ABI hash, and `_LAYOUT`/`_FIELD` macros.

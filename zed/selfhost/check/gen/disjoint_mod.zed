@@ -4,22 +4,16 @@
 //! Mirrors: crates/zed-check/src/gen/disjoint_mod.rs
 
 import check.gen.boundary_types.{ExclusiveArm, PiecewiseCollision};
-
 import check.gen.disjoint_crt.{first_congruent_in_range, gcd_i64, sweep_crt_sorted};
-
 import check.gen.disjoint_horizon.{
   ResidueEntry,
   arm_horizon_find_conflict,
   arm_horizon_insert,
   arm_horizon_new,
 };
-
 import check.gen.disjoint_mod_narrow.{NarrowPiece, sweep_narrow_intervals_vs_residues};
-
 import check.s3_core.lit_eval.{sort_ints};
-
 import domains.core_num.{floor_div};
-
 import span.types.{Span, span_synthetic};
 
 /// Maximum distinct residue moduli checked exactly before failing closed to `#assertEmpty`.

@@ -19,13 +19,9 @@ import check.facet.attach.{
   validate_and_resolve_attachment,
   validate_export_repeatable_set,
 };
-
 import check.facet.laws.{facet_laws_code, verify_facet_laws, verify_reduction_laws};
-
 import check.facet.laws_sound.{law_counterexample_to_diag};
-
 import check.s5a_core.facet_sound_aux.{E_FACET_LAW_VIOLATION, FiniteFacetSpec, LawCounterexample};
-
 import check.facet.reduce.{
   E_FACET_REDUCTION_NON_MONOTONE,
   FacetStateEntry,
@@ -33,7 +29,6 @@ import check.facet.reduce.{
   apply_reductions,
   is_reduction_monotone,
 };
-
 import check.facet.stage.{
   CheckerStageProfile,
   E_FACET_CHECKER_STAGE,
@@ -41,27 +36,16 @@ import check.facet.stage.{
   check_extension_stage,
   evidence_licenses_rewrite,
 };
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.facet.arg.{FacetArg};
-
 import types.facet.defs.{ReductionDef, TypeChangeKind};
-
 import types.facet.facet_set.{FacetAttachment, FacetSet, RepeatablePairValidator};
-
 import types.facet.lattice.{FiniteLattice};
-
 import types.facet.registry.{FacetRegistry};
-
 import types.facet.target.{FacetTarget};
-
 import types.facet.types.{FacetId};
 
 /// Permanent diagnostic code for an unknown `with name(...)` facet (`design/04-04 §2.3`).

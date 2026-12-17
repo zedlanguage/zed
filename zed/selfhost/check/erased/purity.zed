@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/erased/purity.rs
 
 import check.erased.purity.run.{is_primed_loop_push, scan_expr_impurity, scan_struct_defaults};
-
 import check.erased.purity.scan.{collect_top_meta, push_param_default_exprs};
-
 import check.erased.type_scope.{FlattenedStructField, peel_decl_annots_list};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Unit-wide purity summary produced in a single `O(V + E)` reverse-dependency fixpoint.

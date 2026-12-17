@@ -15,7 +15,6 @@ import check.taint.lattice_a.{
   taint_set_le,
   taint_set_top,
 };
-
 import check.taint.param_mask.{
   OuterCaptures,
   ParamMask,
@@ -27,23 +26,14 @@ import check.taint.param_mask.{
   param_mask_single,
   param_mask_union,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{TypeId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import syntax.ast.ty_pat as atp;
-
 import syntax.ast.ty_pat.{TypeArg, TypeFacet, TypeField};
 
 /// ASCII byte for double quote (`"`).

@@ -5,31 +5,18 @@
 //! domain formatters to `types.print.domain_fmt`).
 
 import domains.interval.{iv_as_singleton};
-
 import domains.product.{IntDomain};
-
 import domains.units.ext_intern.{str_cmp};
-
 import intern.interner.{StringInterner};
-
 import types.arena_node.{RecordField, RecordType, TypeId};
-
 import types.carrier.{carrier_name};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.dnf.carrier_bits.{carrier_at};
-
 import types.dnf.domain_parts.{domain_has_members, domain_members, order_sign};
-
 import types.dnf.indices.{symbol_text};
-
 import types.error.{TypeRefusal, refusal_display};
-
 import types.float_domain.{FloatDomain};
-
 import types.print.domain_fmt.{fmt_float_domain, fmt_int_domain, format_int_domain_constraint, join_int_dec};
-
 import types.print.tydoc_pool.{
   TyDocIdRes,
   TyDocPool,

@@ -5,23 +5,14 @@
 //! Part of the 1-to-1 port of `crates/zed-verify/src/fuse_check/roles.rs`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import verify.fuse_check.analyze_loop_uses.{acc_used_only_at_sites};
-
 import verify.fuse_check.error.{FuseCheckError};
-
 import verify.fuse_check.guards.{resolve_region_param_alias};
-
 import verify.fuse_check.index.{VerifyIndex};
-
 import verify.fuse_check.index_base.{node_ins};
-
 import verify.fuse_check.roles_base.{init_has_unique_alias, kind_is_prim, produced_by_push, producer_kind};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty, zir_else_arms_or_empty};
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ops.{ElseArm, IdSpan};
 
 /// Matches a Dict/GroupMerger: `#mapSet(acc, k, v)` with a `#notFound`-guarded `#mapGet` on `acc`.

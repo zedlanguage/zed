@@ -8,13 +8,9 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/analyze.rs.
 
 import zir.ad_jvp.analyze.{collect_reachable_regions};
-
 import zir.ad_jvp.types.{ImpurePortCallErr, JvpConfig, JvpError, JvpUnitRes, OptJvpError, StateTokenErr};
-
 import zir.arr.{OptInt};
-
 import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan};
 
 /// Returns an empty sentinel [Region] for unreachable bounds-check fallbacks.

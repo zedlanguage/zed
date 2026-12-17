@@ -4,19 +4,12 @@
 //! Mirrors hashing functions from `crates/zed-resolve/src/{export_hash_gen, walk_spec}.rs` bit-for-bit.
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast_expr.{AstElseArm, AstExpr, AstForGen, AstMatchArm};
-
 import resolve.deps.ast_ops.{AstCallArg, BindTarget};
-
 import resolve.deps.ast_stmt.{AstBoundaryItem, AstIndexKey, AstInitTarget, AstPushTarget};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.export_hash_common.{hash_call_args, hash_ident_ref, hash_sym_slice};
-
 import resolve.export_hash_core.{
   AlphaScope,
   HashWork,
@@ -25,7 +18,6 @@ import resolve.export_hash_core.{
   dummy_index_key,
   push_hw,
 };
-
 import span.types.{span_synthetic};
 
 local K = {

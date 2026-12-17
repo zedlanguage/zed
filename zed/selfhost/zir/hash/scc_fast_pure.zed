@@ -17,13 +17,9 @@ import zir.hash.scc_types.{
   peer_edge_eq,
   sort_round_entries,
 };
-
 import ds.union_find.{UnionFind, uf_find};
-
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
 
 /// Domain tag for canonical multi-edge SCC digest (`0x13`).

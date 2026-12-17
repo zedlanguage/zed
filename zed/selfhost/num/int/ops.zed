@@ -5,9 +5,7 @@
 //! keep every source file strictly under 500 LOC.
 
 import num.consts.{I64_SIGN_SHIFT};
-
 import num.error.{NumError};
-
 import num.int.{
   Int,
   int_abs,
@@ -23,9 +21,7 @@ import num.int.{
   int_to_signed_limbs,
   int_zero,
 };
-
 import num.int.bigint.{limbs_from_nonneg, limbs_shl, limbs_shr};
-
 import num.int.bigint_div.{limbs_div_rem, limbs_gcd, limbs_pow};
 
 /// Computes truncating quotient and remainder `(q, r)` satisfying `a = q * b + r` (`sign(r) == sign(a)`).

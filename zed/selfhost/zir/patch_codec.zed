@@ -17,13 +17,9 @@ import zir.theta_codec_ty.{
   reader_read_u16,
   reader_read_u8,
 };
-
 import zir.theta_codec_ty_zir.{decode_zir_type, encode_zir_type};
-
 import zir.facts.{ZirType};
-
 import hash.digest.{Digest, digest_eq};
-
 import zir.patch.{
   DynamicPatchSpec,
   PatchDomainPrune,
@@ -37,21 +33,13 @@ import zir.patch.{
   patch_target_kind_from_tag,
   patch_target_kind_tag,
 };
-
 import zir.patch_codec_edits.{decode_edits, decode_opt_u64, encode_edit_spec, push_opt_u64};
-
 import zir.patch_dynamic.{decode_dynamic_patch_spec, encode_dynamic_patch_spec, map_theta_codec_err};
-
 import zir.patch_hash.{compute_patch_plan_digest};
-
 import zir.patch_validate.{validate_patch_plan, validate_splice_plan};
-
 import zir.patch_validate.error.{PatchPlanError};
-
 import intern.interner.{StringInterner};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{concat_ints};
 
 /// Result of decoding a [PatchPlan] alongside the updated `StringInterner`.

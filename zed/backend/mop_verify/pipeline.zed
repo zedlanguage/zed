@@ -6,11 +6,8 @@
 //! decoders below, the `MOp` semantics, and the two checkers are trusted. Pure module (`PortCaps = []`).
 
 import a64.{a64_decode, a64_lower_exact};
-
 import consts.{MOP_WIRE};
-
 import mop.{MOP_KIND, MOp, SYS_FLAG, mk_mop};
-
 import x64.{X64Inst, x64_decode_at, x64_inst, x64_lower_exact};
 
 /// Decoded x86-64 instruction stream with byte offsets.

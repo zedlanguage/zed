@@ -5,11 +5,8 @@
 //! `SyntaxMode::DotAssign`.
 
 import domains.finite_set.{FiniteSet, fs_contains};
-
 import types.empty.coind_key.{ActiveHyp, CoindKey, active_hyp_empty, is_sorted_subset};
-
 import types.empty.states.{OptionalBound, opt_int_none, opt_int_some};
-
 import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
 
 /// Indexed coinductive hypothesis lookup and `$O(1)` polynomial-boundary counters.

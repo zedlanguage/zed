@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.codec_bin_core.{Endian};
-
 import rt.rt_core_io_ports_rvc_bin.{encode_i16, encode_i64, encode_u16, encode_u32, encode_u64};
 
 /// Encodes fixed-width scalars in both byte orders.

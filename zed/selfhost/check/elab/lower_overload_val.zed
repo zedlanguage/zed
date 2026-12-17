@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/lower_overload_val.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{term_alloc_spanned};
-
 import kernel.value_types.{TermId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import check.elab.{ElabError};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, def_sym, kfresh_sym};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -30,11 +20,8 @@ import check.elab.lower_expr_step.{
   zir_emit_lambda,
   zir_set_region_results,
 };
-
 import check.s4_core.ast_walk.{resolved_call_arg_pun, resolved_record_field_pun};
-
 import check.s4_core.check_types.{PunSite};
-
 import check.s4_core.typed_unit.{typed_selected_pun_entry};
 
 /// Resolves fallback pun target from resolver tables or lexical scope when no typed selection exists.

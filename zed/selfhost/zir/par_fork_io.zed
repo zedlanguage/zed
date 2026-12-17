@@ -10,13 +10,9 @@
 //! Mirrors: crates/zed-zir/src/par_fork_io.rs
 
 import zir.ir.{Region, ZirModule, zir_dag_schedule_plan, zir_edge_fact, zir_region_pool_slice};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind};
-
 import zir.par_fork.{DagChunkMeta, DagInputSource, DagOutputSource, work_quantum_zero};
-
 import zir.arr.{slice_ints};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Directed value-transfer edge `(src, dst, is_output_edge)` across a `#parFork` or `#dagSchedule` boundary.

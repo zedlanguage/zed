@@ -5,11 +5,8 @@
 //! pointers, operation presence bitmask, and bottom-up `PurityCache` in strictly `O(V + E)`.
 
 import ds.id.{fill_ints, set_int};
-
 import opt.laws.boundary_repr.{build_boundary_repr_reqs};
-
 import opt.laws.cryptosafe.{build_cryptosafe_regions};
-
 import opt.laws.op_mask.{
   classify_node_mask,
   default_keypath,
@@ -17,23 +14,14 @@ import opt.laws.op_mask.{
   node_child_regions,
   node_inputs_arr,
 };
-
 import opt.laws.purity_cache.{PurityCache, purity_cache_build};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.hash.util.{default_node, default_region, default_value_def};
-
 import zir.intrinsics.{intrinsic_to_u16};
-
 import zir.ir.{Region, ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal, PrimOp};
-
 import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Region-and-node pair returned when collecting candidate nodes for a law sweep.

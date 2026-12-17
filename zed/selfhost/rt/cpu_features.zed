@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/cpu_features.rs
 
 import rt.text_ws.{trim_ws_bytes, utf8_bytes};
-
 import rt.word_atoms.{mask_u64, u64_max};
 
 /// Bit 63 sentinel marking `HOST_CPU_FEATURES` as initialized (`1 << 63`).

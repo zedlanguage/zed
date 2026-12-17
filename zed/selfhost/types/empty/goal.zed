@@ -5,9 +5,7 @@
 //! child goals via integer IDs inside [GoalPool].
 
 import types.dnf.{Dnf};
-
 import types.dnf.payload_expr.{PayloadExpr};
-
 import types.empty.states.{
   ArrayPartitionState,
   FnDisjState,
@@ -17,7 +15,6 @@ import types.empty.states.{
   OptMemo,
   TupleWorkState,
 };
-
 import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
 
 /// Explicit iterative worklist goal node stored inside [GoalPool].

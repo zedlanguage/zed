@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/quant/parse_expr_spec.rs
 
 import check.quant.guard_a.{e_quant_invalid_spec, quant_type_error_to_diag};
-
 import check.quant.parse_expr_spec_a.{parse_rounding_expr, parse_scale_expr};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import types.quant.elem.{QuantElem, quant_elem_parse};
-
 import types.quant.scale.{QuantScale};
-
 import types.quant.spec.{QuantRounding, QuantSpec, quant_spec_new};
 
 /// Parses an inline `Quant(elem:, scale:, rounding:)` call-expression argument list into `QuantSpec`.

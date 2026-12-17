@@ -5,9 +5,7 @@
 //! `Digest`, `(&str, SymId)`, `ExportSummary`, and `BTreeMap<(&str, &str), Vec<Digest>>`.
 
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.export_hash_core.{ExportSummary};
 
 /// Pair `(digest, idx)` sorted stably by `digest` during 1-WL color refinement.

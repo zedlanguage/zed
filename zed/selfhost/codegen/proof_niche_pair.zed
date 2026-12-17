@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-codegen/src/proof_niche_pair.rs
 
 import codegen.abi_map.{ValRepr};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{
   ZirModule,
   zir_const_val,
@@ -16,13 +14,9 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, NodeKind};
-
 import zir.niche.{classify_canonical_niche, niche_context_default};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_node};
 
 /// Required arity of the recursive tuple constructor in a niched pair-tree union (`2`).

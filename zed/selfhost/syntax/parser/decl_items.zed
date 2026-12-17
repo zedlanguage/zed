@@ -11,15 +11,10 @@
 //! and costs `O(1)` per consumed token plus the cost of the hooks it calls.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.ast.{arena_alloc_decl};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.ast.decl_item.{
   Decl,
   DeclBind,
@@ -32,13 +27,9 @@ import syntax.ast.decl_item.{
   ImportKindSelective,
   ImportKindUnit,
 };
-
 import syntax.ast.side.{arena_set_import_pin_annot};
-
 import syntax.ast.spec_meta_arena.{arena_set_decl_proofs};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -55,9 +46,7 @@ import syntax.parser.core_cursor.{
   peek_at,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{finish_delim_item, sync_to_decl, sync_to_delim_item};
 
 /// Allocates a declaration node in the parser's arena.

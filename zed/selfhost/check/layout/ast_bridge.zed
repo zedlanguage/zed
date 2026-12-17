@@ -10,7 +10,6 @@ import check.layout.ast_parse.{
   layout_error_to_diag,
   parse_layout_facet_args,
 };
-
 import check.layout.ast_walk.{
   WalkQueues,
   push_call,
@@ -18,9 +17,7 @@ import check.layout.ast_walk.{
   push_expr_children,
   push_type_children,
 };
-
 import check.layout.facet_check.{check_no_runtime_layout_branch};
-
 import check.layout.facet_check_a.{
   LayoutHintInfo,
   check_flat_axis_layout,
@@ -28,37 +25,21 @@ import check.layout.facet_check_a.{
   check_standalone_layout,
   tensor_shape_to_layout_dims,
 };
-
 import check.tensor.lower.{lower_shape_dims};
-
 import check.tensor.lower_a.{size_var_scope_new};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.unify.{unifier_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.side.{arena_array_type_dims, arena_type_facets};
-
 import syntax.ast.ty_pat.{TypeFacet};
-
 import zir.layout.core.{zir_layout_new, zir_layout_with_swizzle};
-
 import zir.layout.core_ops.{zir_layout_row_major};
-
 import zir.layout.dim.{LayoutDim, layout_dim_from_usize, layout_dim_var};
-
 import zir.layout.mode.{OptSymId, layout_mode_leaf};
 
 /// Local alias for AST `TypeId`.

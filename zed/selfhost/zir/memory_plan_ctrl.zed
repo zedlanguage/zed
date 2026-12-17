@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-zir/src/memory_plan_ctrl.rs
 
 import ds.id.{fill_bools};
-
 import zir.arr.{get_bool};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, NodeKind, PrimOp};
-
 import zir.memory_plan.{
   NodeElisionPlan,
   RegionElisionPlan,
@@ -25,7 +20,6 @@ import zir.memory_plan.{
   static_card_is_unique,
   static_card_tag,
 };
-
 import zir.memory_plan_ops.{
   LiveState,
   OptCallCards,
@@ -44,15 +38,10 @@ import zir.memory_plan_ops.{
   live_state_unique,
   set_bool_rc1,
 };
-
 import zir.memory_plan_rc.{Analyzer, UndoEntry, define_val, mark_stack_disqualified, write_live};
-
 import zir.memory_plan_seeds.{build_external_root_mask, build_func_seed_tables, record_call_site_cards};
-
 import zir.rc_borrow_init.{borrow_value_needs_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_plan.{OwnershipMode};
 
 /// Creates a length-[n] array of [LiveState] initialized to [v].

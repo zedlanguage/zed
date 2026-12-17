@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/decides/bridge.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import verify.grade.{grade_rank};
-
 import verify.proof_kernel.check.{proof_kernel_verify};
-
 import verify.proof_kernel.context.{
   LawContext,
   Theorem,
@@ -14,11 +12,8 @@ import verify.proof_kernel.context.{
   law_context_register_checked_law,
   theorem_grade,
 };
-
 import verify.proof_kernel.expr.{ProofExpr, expr_binary, expr_bool, expr_implies};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_kernel.term.{
   AssumeTerm,
   ChainKind,
@@ -33,16 +28,13 @@ import verify.proof_kernel.term.{
   SymExprBind,
   UseTerm,
 };
-
 import stage.decides.{DecidesError};
-
 import stage.decides.bridge_lower.{
   lower_rewrite_dir,
   lower_theory_binop,
   lower_theory_expr,
   lower_theory_path,
 };
-
 import stage.p2_core.check_types.{
   ChainDerivation,
   ChainLinkKind,

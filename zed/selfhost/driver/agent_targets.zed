@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-driver/src/agent_targets.rs
 
 import diag.model.{target_blocker_to_diag};
-
 import diag.render_json.{render_json};
-
 import diag.render_text.{render_plain};
-
 import diag.target_blocker.{TargetBlocker, target_blocker_new, target_blocker_with_required_mode};
-
 import driver.agent_json.{
   JsonWriter,
   json_begin_field_arr,
@@ -24,7 +20,6 @@ import driver.agent_json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.agent_targets_data.{
   BackendSpec,
   TargetSpec,
@@ -33,9 +28,7 @@ import driver.agent_targets_data.{
   dummy_target_spec,
   seven_targets_table,
 };
-
 import driver.agent_targets_triples.{append_release_targets_plain, write_release_targets_json};
-
 import driver.s1_core.text.{
   bytes_slice_str,
   str_eq_ignore_ascii,
@@ -44,9 +37,7 @@ import driver.s1_core.text.{
   str_trim,
   str_trim_end_nl,
 };
-
 import span.source.{source_map_new};
-
 import span.types.{span_synthetic};
 
 /// ASCII `_` byte constant for target slug normalization.

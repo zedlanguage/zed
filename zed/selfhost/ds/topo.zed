@@ -6,7 +6,6 @@
 //!   without recursion.
 
 import ds.graph.{DiGraph, digraph_node_count};
-
 import ds.id.{NodeId, fill_ints, reverse_nodes, set_int, u32_max};
 
 /// Result of deterministic topological sorting via [topo_sort].

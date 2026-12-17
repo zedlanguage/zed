@@ -7,21 +7,13 @@
 //! Mirrors: crates/zed-zir/src/par_fork_validate.rs
 
 import zir.ddg_rank.{VersionRank};
-
 import zir.error.{ZirError};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{Region, ZirModule, zir_dag_schedule_plan, zir_edge_fact, zir_region_pool_slice};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind};
-
 import zir.par_fork_io_dag.{MAX_TRANSITIVE_REDUCE_CHUNKS};
-
 import zir.par_fork_validate_plans.{check_par_fork_and_dag_plans_impl, validate_dag_schedule_plan};
-
 import span.types.{u32_max};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Computes `32 - (x as u32).leading_zeros()` for a 32-bit unsigned bitmask [x].

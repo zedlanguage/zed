@@ -4,24 +4,17 @@
 //! Mirrors: crates/zed-syntax/src/format/gen.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.expr_ops.{CallArg, ParBoolOp, RangeKind, par_bool_op_as_str, range_kind_as_str};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.ty_pat_refine.{
   BracketRefineItem,
   float_class_as_str,
   refine_cmp_op_as_str,
   refine_measure_as_str,
 };
-
 import syntax.format.fmt_core.{Fmt, fmt_push_expr, fmt_push_expr_call_args, fmt_push_str, fmt_push_sym};
-
 import syntax.format.prec_const.{par_bool_prec, prec_add, prec_lambda, prec_postfix, prec_reduce};
-
 import syntax.format.ty_helpers.{is_point_range};
 
 /// Formats a parallel boolean chain `a &&& b` / `a ||| b`.

@@ -18,7 +18,6 @@ import opt.intrinsic_vec_caps.{
   tier_intrinsic_all,
   tier_supports_intrinsic,
 };
-
 import opt.intrinsic_vec_opt.{
   OptLoopVecPlan,
   OptSlpPackPlan,
@@ -27,13 +26,9 @@ import opt.intrinsic_vec_opt.{
   split_loop_res,
   split_slp_res,
 };
-
 import opt.vectorize.loop_plan.{plan_module_loop_vectorization};
-
 import opt.vectorize.loop_plan_core.{LoopDdgInput};
-
 import opt.vectorize.slp_plan.{plan_module_slp_packs};
-
 import opt.vectorize.types.{
   SimdElemKind,
   SimdTargetSpec,
@@ -45,7 +40,6 @@ import opt.vectorize.types.{
   simd_target_scalar_only,
   simd_target_wasm_simd128,
 };
-
 import zir.intrinsics.{
   IntrinsicId,
   cpu_feat_arm_sve2,
@@ -54,9 +48,7 @@ import zir.intrinsics.{
   cpu_feat_wasm_simd128,
   cpu_feat_x86_v4_plus,
 };
-
 import zir.intrinsics_tiers.{CpuTierSpec, TargetArch};
-
 import zir.ir.{ZirModule};
 
 /// Per-tier auto-vectorization, unroll, and tiling strategy (`TierVectorPlan`).

@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-check/src/block_check/post.rs
 
 import check.block_check.ast_kids.{push_exprs, push_non_block_exprs, unwrap_decl_id};
-
 import check.block_check.diags.{emit_empty_block_value};
-
 import check.block_check.post.indexed.{collect_indexed_def_slots, push_indexed_def_exprs};
-
 import check.block_check.prepass_unclassified.{is_unclassified_empty_expr};
-
 import check.block_check.types.{BlockTable, block_table_is_empty};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, rv_expr_resolution, rv_overload_candidates};
-
 import span.types.{Span, span_new, span_synthetic};
-
 import syntax.ast.{
   arena_decl,
   arena_decl_span,
@@ -25,7 +18,6 @@ import syntax.ast.{
   arena_stmt_span,
   arena_type_span,
 };
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Lightweight summary of external-effect and pruned-branch facts consumed by post-effect block validation.

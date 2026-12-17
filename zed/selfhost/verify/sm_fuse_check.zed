@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-verify/src/sm_fuse_check.rs Mirrors: crates/zed-verify/src/sm_fuse_check_ir.rs
 
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import verify.grade.{Grade};
 
 /// Domain-separation version tag for [SmFuseCert] BLAKE3 commitments.

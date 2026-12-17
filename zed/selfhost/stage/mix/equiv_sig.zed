@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-stage/src/mix/equiv_domain.rs (signature checking split for `<= 500` LOC).
 
 import ds.id.{ints_eq};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, interner_resolve, sym_id};
-
 import num.error.{int_dec_str};
-
 import span.types.{span_synthetic};
-
 import stage.bta.types.{BtaSeeds, bta_seeds_default};
-
 import stage.core_arr.{min_int};
-
 import stage.core_types.{StageLimits, stage_limits_default};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.facts.{DomainSummary};
-
 import zir.hash_facts_core.{utf8_cmp};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import zir.ir_ops.{ConstVal};
 
 /// Default maximum Cartesian product cardinality for exhaustive finite-domain certification (`64`).

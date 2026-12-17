@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/theories/chain_step.rs
 
 import check.theories.error.{ErrChainStep, TheoryError};
-
 import check.theories.expr.{
   TheoryBinOp,
   TheoryExpr,
@@ -12,23 +11,14 @@ import check.theories.expr.{
   theory_binary,
   theory_bool_lit,
 };
-
 import check.theories.expr_rewrite.{rewrite_at_path};
-
 import check.theories.expr_subst.{expr_digest, subst_expr};
-
 import check.theories.expr_traits.{theory_expr_eq};
-
 import check.theories.hash.{sym_str};
-
 import check.theories.model.{TheoryEvidenceGrade, TheoryLaw, theory_grade_is_proof_grade};
-
 import diag.text_util.{diag_int_dec};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
 
 /// Framed `Domain::Cert` BLAKE3 tag for verified `#chain` derivation digests.

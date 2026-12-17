@@ -5,59 +5,34 @@
 //! Mirrors: crates/zed-stage/src/pipeline.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.model.{DiagDoc};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
-
 import zir.intrinsics_tiers.{CpuTierSpec};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.tree_shake.types.{TreeShakeRoots};
-
 import stage.dag_cycle.{walk_wto_scc_members};
-
 import stage.decides_wire.{TheoriesWireSummary};
-
 import stage.eval_cache.{pe_cache_new};
-
 import stage.eval_r1_table.{PureFnTable};
-
 import stage.fact_wave.{FactWaveInput};
-
 import stage.fact_wave.solve.{run_fact_waves};
-
 import stage.interleave.residual_query.{CallableResidualView};
-
 import stage.intrinsics_stage.{IntrinsicStageReport};
-
 import stage.p2_core.ast_util.{StageResolvedView};
-
 import stage.p2_core.check_types.{ExternalEffects, KnownFacts, TerminationTable, known_facts_new};
-
 import stage.p2_core.dag_types.{CompileDag};
-
 import stage.p2_core.limits.{StageError, StageLimits};
-
 import stage.pe_barrier.{ScheduleMetrics, pe_barrier_run, pe_barrier_scheduler_new};
-
 import stage.pipeline.queries.{
   audit_residual_queries,
   protected_callables_from_ast,
   publish_residual_queries,
 };
-
 import stage.pipeline.settle.{
   ProductionStaging,
   is_settle_budget_limit,
@@ -67,19 +42,12 @@ import stage.pipeline.settle.{
   settle_attach_facts_and_views,
   settle_run_decides,
 };
-
 import stage.pipeline_pe.{run_unit_specialization};
-
 import stage.rec_effects_pub.zir_reverify.{RecEffectsTable, rec_effects_table_empty};
-
 import stage.residual.{ResidualZir, build_residual_zir_with_limits_and_impure, shake_residual_zir_p2};
-
 import stage.spec.{SpecializedUnit};
-
 import stage.spec_dedup.{DeduplicatedSpecUnit, deduplicated_spec_unit_empty};
-
 import stage.spec_dedup.meta.{SpecDedupInput};
-
 import stage.spec_dedup.rec_cert.{deduplicate_specializations};
 
 /// Full output of the pure-Zed interleaved staging pipeline.

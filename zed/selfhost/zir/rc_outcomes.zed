@@ -8,35 +8,20 @@
 //! callee restitution map in `rc_outcomes_map`, and the types in `rc_outcomes_types`.
 
 import ds.bitset.{BitSet};
-
 import intern.interner.{SymId, sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.error.{ZirError};
-
 import zir.ir.{FuncDef, ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.linalg_ad_meta_mod.{zir_linalg_tag_of};
-
 import zir.ir_ids.{NodeId};
-
 import zir.rc_borrow.{BorrowPlan};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_liveness.tree_build.{def_empty_node};
-
 import zir.rc_outcomes_atoms.{AtomSet, build_call_graph_sccs, scc_worklist_with_capacity};
-
 import zir.rc_outcomes_prim.{extract_prim_untouched, zir_type_is_non_atom};
-
 import zir.rc_outcomes_scc.{OutcomeCtx, solve_scc_outcomes};
-
 import zir.rc_outcomes_sets.{compute_region_atom_sets};
-
 import zir.rc_outcomes_types.{
   FuncOutcomeSummary,
   ModuleOutcomes,

@@ -6,9 +6,7 @@
 //! `verify.proof_kernel.eval_ops`.
 
 import verify.proof_kernel.context.{max_eval_steps};
-
 import verify.proof_kernel.error.{ProofError};
-
 import verify.proof_kernel.eval_ops.{
   StrictBinOp,
   apply_binary,
@@ -17,9 +15,7 @@ import verify.proof_kernel.eval_ops.{
   eval_err,
   to_strict_binop,
 };
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr, ProofVal, UnOp, expr_bool};
-
 import intern.interner.{SymId};
 
 /// Worklist task for strictly iterative [eval_expr].

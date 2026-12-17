@@ -1,15 +1,10 @@
 //! Call, method, FFI, tail-call, return ABI, atom ctor, and bitwise builtin lowering (`PortCaps = []`).
 
 import bytes_util.{gi};
-
 import intern.interner.{SymId};
-
 import ir.{IR_CALL, IR_SAR, IR_SHL, IR_TAIL_CALL, TY_F64, TY_I64};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import stage1_driver.ir_build.{
   irb_close_block,
   irb_const_i64,
@@ -19,11 +14,8 @@ import stage1_driver.ir_build.{
   irb_emit_ret_word_checked,
   irb_push_call_args,
 };
-
 import stage1_driver.lower_agg.{emit_atom_ctor, finish_field_or_prop, finish_struct_ctor, make_struct_agg};
-
 import stage1_driver.lower_compat.{pad_default_args};
-
 import stage1_driver.lower_builtins_ext.{
   emit_serialize_prop,
   coerce_f64_vreg,
@@ -32,7 +24,6 @@ import stage1_driver.lower_builtins_ext.{
   try_lower_any_method,
   try_lower_ext_builtin_call,
 };
-
 import stage1_driver.lower_box.{
   box_val_to_word,
   coerce_and_box_word,
@@ -44,17 +35,11 @@ import stage1_driver.lower_box.{
   unbox_word_to_val,
   val_type_of,
 };
-
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerSt, LowerVal};
-
 import stage1_driver.lower_rt.{try_lower_builtin_call, try_lower_builtin_method};
-
 import stage1_driver.rc_lower.{emit_scalar_ret_em};
-
 import stage1_driver.lower_rt_str.{is_const_str_idx_total};
-
 import stage1_driver.overload.{resolve_fn_overload};
-
 import stage1_driver.lower_util.{
   unwrap_tagged_single_val,
   expect_int_vreg,
@@ -62,7 +47,6 @@ import stage1_driver.lower_util.{
   flatten_lower_val,
   is_pure_bitwise_builtin,
 };
-
 import stage1_driver.s1_types.{
   S1Type,
   s1_assignable_env,
@@ -70,7 +54,6 @@ import stage1_driver.s1_types.{
   s1_type_is_tagged,
   s1_union_members_env,
 };
-
 import stage1_driver.types.{
   CompileErr,
   FnSig,

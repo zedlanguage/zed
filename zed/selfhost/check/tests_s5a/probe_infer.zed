@@ -3,13 +3,9 @@
 //! transitively linking all 75 Shard 5A modules via `check.shard5a`.
 
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.types.{ResolvedUnitView};
-
 import check.s5a_core.types_ops.{check_config_default, resolved_view_empty};
-
 import check.shard5a.{shard5a_check_unit, shard5a_summary_codes};
-
 import check.tests_s5a.probe_core.{
   probe_ad_tangent,
   probe_atom_bubble,
@@ -17,23 +13,14 @@ import check.tests_s5a.probe_core.{
   probe_codec_all,
   probe_compat_and_group,
 };
-
 import check.tests_s5a.probe_facets_arrow.{probe_arrow_names, probe_cone_and_env_tx, probe_facet_laws};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{interner_new};
-
 import resolve.model.{DefId, DefInfo, ScopeId, UnitId};
-
 import span.types.{file_id_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.parser.{parse_module};
-
 import types.print.{format_type};
 
 /// Builds a lightweight [ResolvedUnitView] indexing top-level functions and bindings by symbol name for

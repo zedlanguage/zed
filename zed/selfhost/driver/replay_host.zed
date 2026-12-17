@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-driver/src/replay_host.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.pipeline.{ReplayOutput, RunOutput};
-
 import driver.s2_core.text.{bytes_list_eq};
-
 import driver.s2_core.types.{DriverError, PortCaps};
-
 import resolve.deps.text.{int_to_str};
-
 import zir.arr.{get_int};
 
 /// One recorded runtime port interaction event inside a deterministic replay stream.

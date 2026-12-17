@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/strategy/profiles.rs
 
 import codegen.strategy.spec_policy.{hash_speculation, spec_disabled, spec_multicore_cpu};
-
 import codegen.strategy.targets.{
   MIN_TAU_FORK_US,
   TargetHooks,
@@ -22,9 +21,7 @@ import codegen.strategy.targets.{
   target_hooks_support_for,
   target_kind_tag,
 };
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
 
 /// Converts a boolean to `1` or `0` for canonical manifest byte encoding.

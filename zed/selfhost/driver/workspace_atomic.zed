@@ -5,13 +5,9 @@
 //! preservation on double-failure.
 
 import driver.s2_core.text.{str_rfind_byte, uint_to_hex_padded};
-
 import driver.s2_core.types.{DriverError};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import resolve.deps.text.{int_to_str, str_join, str_slice_bytes};
-
 import zir.arr.{get_int, get_str};
 
 /// Path delimiter, hex width, and temp-file retry constants for atomic writes.

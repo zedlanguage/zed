@@ -2,9 +2,7 @@
 //! `family_ops` (`zed/selfhost/kernel/tests/probe_eval_aot_fam.zed`).
 
 import kernel.family_ops.{disjoint_union_maps, is_contiguous_int_interval};
-
 import kernel.value_types.{FamilyEntry, ValId, val_arena_new, val_get, val_i64};
-
 import num.int.convert.{int_to_i64};
 
 /// Probes `family_ops` (`is_contiguous_int_interval`, `disjoint_union_maps`) including collision rejection

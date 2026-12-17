@@ -1,7 +1,6 @@
 //! Pure-Zed differential probes for Shard 3 runtime helpers (`rt_*`) and `shard3_umbrella_smoke`.
 
 import codegen.rt_coll.{zed_jit_pvec_concat_owned, zed_jit_pvec_push_owned, zed_jit_pvec_set_owned};
-
 import codegen.rt_coll_map.{
   fmt_byte_list_canonical,
   fmt_interval_set_canonical,
@@ -11,55 +10,35 @@ import codegen.rt_coll_map.{
   zed_jit_pset_binary_owned,
   zed_jit_pset_make_owned,
 };
-
 import codegen.rt_coll_seq.{
   zed_jit_bytes_make_owned,
   zed_jit_range_contains,
   zed_jit_range_get,
   zed_jit_range_make_owned,
 };
-
 import codegen.rt_discard.{zed_jit_discard_owned};
-
 import codegen.rt_join_nway.{zed_jit_join_nway_owned};
-
 import codegen.rt_join_ops.{zed_jit_join3_owned, zed_jit_join_diff_owned};
-
 import codegen.rt_join_scan.{ieee_max_f64_bits, ieee_min_f64_bits, prefix_scan_int_add_fast};
-
 import codegen.rt_join_seq.{zed_jit_seq_concat_owned, zed_jit_seq_make_owned};
-
 import codegen.rt_join_seq_ops.{alloc_clamped_int_seq, zed_jit_seq_chunk_by_owned, zed_jit_seq_sort_owned};
-
 import codegen.rt_join_seq_slice.{zed_jit_seq_slice_by_key_owned};
-
 import codegen.rt_join_summary.{zed_jit_seq_range_summary_owned};
-
 import codegen.rt_owned.{word_bool, word_to_int};
-
 import codegen.rt_remap.{zed_jit_map_image_owned, zed_jit_map_inverse_owned};
-
 import codegen.rt_restitute.{zed_jit_pvec_pop_restitute, zed_jit_pvec_set_restitute};
-
 import codegen.rt_shims.{zed_jit_array_new_owned, zed_jit_len, zed_jit_tuple_new_owned};
-
 import codegen.rt_str.{
   zed_jit_str_byte_at,
   zed_jit_str_from_bytes_owned,
   zed_jit_str_from_codepoint_owned,
   zed_jit_str_len,
 };
-
 import codegen.s3_core.abi.{AtomTable, atom_table_default};
-
 import codegen.shard3.{shard3_umbrella_smoke};
-
 import rt.heap.{heap_new};
-
 import rt.heap_coll.{RtInterval};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.word.{Word, word_as_bool, word_int};
 
 /// Runs string, bytes, tuple, array, `PVec`, and restitution checks, returning `(heap, sum)`.

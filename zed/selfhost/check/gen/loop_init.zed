@@ -4,34 +4,22 @@
 //! Mirrors: crates/zed-check/src/gen/loop_init.rs
 
 import check.gen.boundary.{check_1d_boundary_collisions};
-
 import check.gen.boundary_expr.{extract_index_key_const_interval, push_expr_children};
-
 import check.gen.boundary_types.{Boundary1D, boundary_1d_point, boundary_1d_range};
-
 import check.gen.flow_types.{collect_inner_loop_shadows};
-
 import check.gen.types.{
   E_GEN_BOUNDARY_COLLISION,
   E_GEN_CARRY_FORWARD_KEYED,
   E_GEN_INITIAL_SCOPE,
   emit_gen_error,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs, rv_def, rv_expr_resolution};
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.gen.{LoopSyntaxSummary, primed_base_name};
-
 import syntax.ast.gen_keys.{InitTarget, init_target_is_keyed};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Builds the set of raw `SymId`s belonging to the loop itself (forbidden inside `initial` RHS).

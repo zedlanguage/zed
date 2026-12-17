@@ -7,21 +7,13 @@
 //! lives in `replay_horiz_summary` and cluster emission in `replay_horiz_emit`.
 
 import verify.cert.{BuilderKind};
-
 import verify.cert_codec_enc.{builder_tag};
-
 import verify.fuse_check.analyze_types.{AnalyzedNode, CountedLoop, loop_role_builder_kind};
-
 import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.index.{VerifyIndex};
-
 import verify.fuse_check.index_edits.{edit_batch_new};
-
 import verify.fuse_check.replay_base.{ReplayedFusion, finish_replay};
-
 import verify.fuse_check.replay_horiz_emit.{HorizState, emit_horizontal_cluster};
-
 import verify.fuse_check.replay_horiz_summary.{
   ModuleHorizSummary,
   horiz_earliest_use,
@@ -30,9 +22,7 @@ import verify.fuse_check.replay_horiz_summary.{
   horiz_summary_build,
   no_pos,
 };
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.ir.{ZirModule};
 
 /// One loop of a horizontal group with its producer flag (Rust `(&CountedLoop, bool)`).

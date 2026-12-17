@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/order/check.rs
 
 import check.order.ast_walk.{callback_body_has_atoms};
-
 import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
-
 import check.order.check_helpers.{choose_sort_by_plan, extract_order_coll_shape};
-
 import check.order.check_slice_a.{OrderCallCtx, resolve_receiver_order, wrap_order_atoms};
-
 import check.order.chunk.{synthesize_chunk_by_cert};
-
 import check.order.discharge.{SortRequest, discharge_sort_pruning, sort_request_stable};
-
 import check.order.field_alg.{
   array_len_bounds,
   bytes_shape,
@@ -22,43 +16,24 @@ import check.order.field_alg.{
   preserve_array_len_type,
   preserve_recv_key_type,
 };
-
 import check.order.key_extract.{extract_first_arg_key};
-
 import check.order.lattice.{seq_order_meet, seq_order_reverse};
-
 import check.order.lattice_a.{OrderDir, order_key_identity, order_rel_strict_asc};
-
 import check.shared_s1.typed_ctx.{ResolvedCallArg};
-
 import diag.bag.{diag_bag_push};
-
 import diag.model.{diag_error};
-
 import domains.congruence.{cong_top};
-
 import domains.interval.{iv_at_least};
-
 import domains.product.{idom_reduce};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_array_exact_len, arena_array_len, arena_set};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{arena_is_subtype};
 
 /// Collects present value expressions from call arguments [args].

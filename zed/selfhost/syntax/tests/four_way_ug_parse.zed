@@ -5,7 +5,6 @@
 //! Imports only `parse_spec` and `ir` so its stripped standalone AOT ELF stays well under 1 MB.
 
 import syntax.user_grammar.ir.{RuleKind};
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
 
 /// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.

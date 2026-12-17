@@ -7,22 +7,16 @@
 //! submodules under `verify.fuse_check.*` are imported directly.
 
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{FusionCert, RewriteStep, VerifyCert};
-
 import verify.cert_validate.{validate_verify_cert};
-
 import verify.fuse_check.audit.{
   audit_rc_module,
   check_function_signatures,
   check_no_multi_use_unique,
   validate_fusion_step_sets,
 };
-
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
-
 import verify.fuse_check.step_audit.{
   FusionAuditReport,
   extract_fusion_cert,
@@ -32,7 +26,6 @@ import verify.fuse_check.step_audit.{
   verify_step_body,
   zir_check,
 };
-
 import zir.ir.{ZirModule};
 
 /// Independently verifies one fusion transition `(before -> after)` against [step].

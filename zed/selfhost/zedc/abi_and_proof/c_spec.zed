@@ -4,27 +4,16 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/c_spec.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.text_util.{str_trim};
-
 import intern.interner.{StringInterner, interner_new, interner_resolve, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{AstArena, arena_decl, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, TypeId};
-
 import syntax.format.text_util.{str_starts_with};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.abi_and_proof.bindings.{is_valid_c11_ident};
-
 import zedc.abi_and_proof.c_export.{
   AbiStandard,
   CAbiTarget,
@@ -37,9 +26,7 @@ import zedc.abi_and_proof.c_export.{
   c_arena_prim,
   c_type_arena_new,
 };
-
 import zedc.abi_and_proof.c_spec_structs.{lower_all_structs_topo};
-
 import zedc.abi_and_proof.c_spec_types.{
   LowerSpecCtx,
   extract_bool_named,
@@ -50,9 +37,7 @@ import zedc.abi_and_proof.c_spec_types.{
   lower_surface_to_c_checked,
   unwrap_decl_annots,
 };
-
 import zedc.commands.{zedc_version};
-
 import zedc.core.text.{str_to_ascii_lower};
 
 /// Returns the default pure compile-host [CAbiTarget] (`#sysvAmd64`).

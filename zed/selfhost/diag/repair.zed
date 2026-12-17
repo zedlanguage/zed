@@ -5,11 +5,8 @@
 //! and non-mutating verified patching (`repair_apply`) in `O(n + e log e)`.
 
 import span.types.{FileId, Span, span_synthetic};
-
 import span.source_file.{bytes_utf8_slice};
-
 import span.utf8.{is_char_boundary};
-
 import diag.text_util.{str_cmp_bytes, str_trim};
 
 local K = {

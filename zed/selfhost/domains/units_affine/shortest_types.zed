@@ -5,13 +5,9 @@
 //! `shortest.zed` stay strictly below 450 LOC.
 
 import domains.units.ext_intern.{SymId, str_cmp};
-
 import domains.units.ext_num.{Ordering, int_cmp, int_to_dec, ord_then};
-
 import domains.units.ext_rat.{rat_inv, rat_mul, rat_one, rat_zero};
-
 import domains.units.types.{UnitAxisId};
-
 import domains.units.vec.{UnitVec, UnitVecEntry, uvec_one};
 
 /// Sentinel prelude rank index assigned to program-defined aliases (`999999`).

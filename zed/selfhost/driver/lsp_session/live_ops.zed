@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-driver/src/lsp_session/live_ops.rs
 
 import driver.live_eval.cap as exec_cap;
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_eval.table.{live_add_fn, live_invoke, live_replace_fn, live_slot_snapshot};
-
 import driver.live_eval.table.promote as exec_tbl;
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.live_patch.code_table.{code_table_drain_retired, code_table_live_add_fn};
-
 import driver.live_patch.diff.{SlotEdit, apply_reactive_specs};
-
 import driver.live_patch.engine.{LivePatchEngine};
-
 import driver.live_patch.types.{ChangeCheckpoint, LivePatchCap};
-
 import driver.live_patch.zir_extract.{extract_validated_zir_specs};
-
 import driver.lsp_session.state.{LspWorkspaceSession, WorkspaceUnitSlot, compile_unit_state};
-
 import driver.lsp_session.types.{
   LiveFunctionPatchReport,
   LspSessionError,
@@ -32,16 +21,13 @@ import driver.lsp_session.types.{
   UnitPatchResult,
   UnitReloc,
 };
-
 import driver.lsp_session.unit_image.{
   PatchableUnitImage,
   unit_atom_sentinel,
   unit_image_atom_index_by_name,
   unit_image_hot_patch_atom,
 };
-
 import hash.digest.{Digest, digest_eq};
-
 import resolve.deps.sort.{sort_dedup_ints};
 
 /// Checks structural equality between two [UnitReloc] lists.

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/proof_taint.rs
 
 import codegen.proof_fold_cfg.{compute_region_has_calls};
-
 import codegen.proof_taint_graph.{ConsumerGraph, ResSite, UseSite, build_consumer_graph};
-
 import codegen.proof_taint_refine.{
   AtomBits,
   atom_bits_intern,
@@ -26,13 +24,9 @@ import codegen.proof_taint_refine.{
   seed_prim_output_taint,
   untracked_bit,
 };
-
 import ds.id.{fill_ints};
-
 import intern.interner.{sym_id};
-
 import zir.ffi_meta_mod.{zir_is_foreign_import};
-
 import zir.ir.{
   Node,
   Region,
@@ -44,11 +38,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Result of module-wide call detection and failure-atom boxing analysis.

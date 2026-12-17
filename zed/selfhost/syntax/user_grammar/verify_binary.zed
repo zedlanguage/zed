@@ -5,9 +5,7 @@
 //! Drives fixed bit-width analysis and per-rule binary layout verification across all binary rules.
 
 import intern.interner.{SymId};
-
 import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrInvalidFacet, is_no_verify_err};
-
 import syntax.user_grammar.ir.{
   GExprId,
   GrammarFacet,
@@ -20,21 +18,17 @@ import syntax.user_grammar.ir.{
   spec_item_facets,
   spec_sym_str,
 };
-
 import syntax.user_grammar.verify_binary_facets.{
   advance_alignment,
   collect_facet_flags,
   require_byte_aligned,
 };
-
 import syntax.user_grammar.verify_binary_rel.{
   validate_length_item,
   validate_plain_binary_item,
   validate_tagged_facet,
 };
-
 import syntax.user_grammar.verify_binary_width.{compute_fixed_bit_widths};
-
 import syntax.user_grammar.verify_rule_index.{RuleIndex};
 
 /// Validates explicit binary wire layout and derives per-rule fixed bit widths and constraints.

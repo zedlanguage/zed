@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-kernel/src/eval.rs
 
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner, SymId};
-
 import kernel.coll_store.{CollStore, coll_store_from_vals};
-
 import kernel.error.{BuiltinAtoms, KernelError, OptInterner, ValRes, opt_interner_none, opt_interner_some};
-
 import kernel.eval_types.{
   ActiveFixEntry,
   CacheUndo,
@@ -32,7 +28,6 @@ import kernel.eval_types.{
   func_memo_table_new,
   opt_fix_disc_none,
 };
-
 import kernel.family.{
   FamilyArena,
   OptFamilyId,
@@ -41,21 +36,13 @@ import kernel.family.{
   family_sync_store,
   opt_family_id_none,
 };
-
 import kernel.lineage.{LineageMap, lineage_new};
-
 import kernel.lineage_hooks.{prov_new};
-
 import kernel.port.{MemoryPorts, PortsValRes, ports_sync};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.term.{TermArena};
-
 import kernel.value_ord.{cmp_keys_opt};
-
 import kernel.value_types.{FamilyId, PureRegionCtx, PureRegionKind, ValArena, ValId, ValNode, val_alloc};
-
 import num.error.{Ord, ord_is_gt};
 
 /// Result of a host-supplied persistent `StoreOp` evaluator callback.

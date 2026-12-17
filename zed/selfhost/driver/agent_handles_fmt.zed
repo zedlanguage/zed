@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-driver/src/agent_handles.rs
 
 import driver.s1_core.text.{dec_str, str_join};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.decl_item.{Decl, ImportKind, StructField, TypeParamDecl};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, TypeId};
-
 import syntax.format.{format_expr, format_type};
 
 /// Extracts `(kind, name, is_local, signature)` for one unwrapped declaration.

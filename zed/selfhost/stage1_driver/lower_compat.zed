@@ -1,29 +1,17 @@
 //! Stage1 compatibility helpers for default function arguments and grammar-defined struct fields.
 
 import stage1_driver.ir_build.{irb_const_i64};
-
 import stage1_driver.ir_build_ext.{irb_const_f64};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import bytes_util.{gi};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.dot_assign_arena.{arena_is_stmt_exposed, arena_stmt_exposed_names};
-
 import syntax.ast.gen.{primed_base_of};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
-
 import stage1_driver.s1_types.{S1Type, atom_tag_id};
-
 import stage1_driver.parse_f64.{parse_f64_lit_bits};
-
 import stage1_driver.types.{FnSig, parse_int_lit_signed};
 
 /// Emits a zero fallback default value of type [pty].

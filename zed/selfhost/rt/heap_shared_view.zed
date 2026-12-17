@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/heap_atomic.rs
 
 import rt.heap_coll.{heap_expect_slot_tag, slot_read_pam_seq_node, slot_read_pvec_root};
-
 import rt.heap_raw.{HeapSlot, RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_get};
-
 import rt.heap_tags.{RtError, obj_tag_pam_seq, obj_tag_pvec_root, rt_err_out_of_bounds};
-
 import rt.word.{Word, word_as_int, word_is_unit, word_unit};
 
 /// Persistent radix-32 branching bit width (`5` bits = 32-way fanout).

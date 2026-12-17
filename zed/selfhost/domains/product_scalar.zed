@@ -5,9 +5,7 @@
 //! well below the 500 LOC ceiling.
 
 import domains.congruence.{Congruence, cong_top};
-
 import domains.finite_set.{FiniteSet};
-
 import domains.float_interval.{
   fiv_eq,
   fiv_is_empty,
@@ -17,11 +15,8 @@ import domains.float_interval.{
   fiv_narrow,
   fiv_widen,
 };
-
 import domains.float_interval.carrier.{FloatInterval};
-
 import domains.interval.{Interval, iv_top};
-
 import domains.product.{
   IntDomain,
   OptFinite,
@@ -33,7 +28,6 @@ import domains.product.{
   idom_reduce,
   idom_widen,
 };
-
 import domains.refusal.{DomainRefusal};
 
 /// Unified scalar refinement domain combining reduced-product integers and exact IEEE 754 `totalOrder`

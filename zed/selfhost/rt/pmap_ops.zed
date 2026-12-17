@@ -1,22 +1,16 @@
 //! Mirrors: crates/zed-rt/src/pmap_ops.rs
 
 import rt.heap.{heap_release_live, heap_retain_live};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pmap_join.{heap_avl_join2_owned, heap_avl_join_owned};
-
 import rt.pmap_node.{
   heap_alloc_tree_wrapper,
   heap_pmap_node_meta,
   heap_pmap_node_read,
   heap_tree_wrapper_root,
 };
-
 import rt.pmap_split.{heap_avl_split_kv};
-
 import rt.word.{Word, word_is_unit, word_raw_eq, word_unit};
 
 /// Combine operation code for right-biased union (`a ∪ b`, `0`).

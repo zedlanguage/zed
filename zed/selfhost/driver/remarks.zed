@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-driver/src/remarks.rs (`P13(2)`: zero overhead when disabled) in pure `DotAssign` Zed.
 
 import diag.model.{DiagDoc, diag_remark, diag_with_note};
-
 import driver.middle_end.reactive_pass.{ReactivePassStats, reactive_stats_has_remarks};
-
 import driver.middle_end.reactive_remarks.{reactive_stats_to_diag_docs};
-
 import driver.s2_core.json.{
   json_begin_field_arr,
   json_begin_field_obj,
@@ -20,13 +17,9 @@ import driver.s2_core.json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.s2_core.text.{str_trim_end_ascii};
-
 import driver.s2_core.types.{DriverError, EmitKind, OptLevel, OptStats, emit_kind_as_str};
-
 import resolve.deps.text.{int_to_str};
-
 import span.types.{Span};
 
 /// Opt-in filter controlling emission of optimization-dependent `#remark` diagnostics (`RemarkFilter`).

@@ -13,11 +13,8 @@ import check.effects.port_policy.{
   detail_writes_non_keypath,
   is_keypath_builtin_write_name,
 };
-
 import check.s3_core.env.{ResolvedView, rv_def, rv_expr_resolution};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
 /// Canonical built-in void statement-only external write-sink names used by Form 0 block classification.

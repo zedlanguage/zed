@@ -5,11 +5,8 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix/lower_scan.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import span.types.{span_synthetic};
-
 import stage.core_arr.{str_utf8_bytes};
-
 import stage.grammar_mix.digest.{emit_check_at_offset, finish_leaf_far, inspect_item_facets};
-
 import stage.grammar_mix.lower_scan_bin.{
   CountedClose,
   GuardClose,
@@ -21,7 +18,6 @@ import stage.grammar_mix.lower_scan_bin.{
   open_guard,
   open_guard_plain,
 };
-
 import stage.grammar_mix.lower_scan_leaf.{
   emit_match_bytes,
   emit_match_char_class,
@@ -31,7 +27,6 @@ import stage.grammar_mix.lower_scan_leaf.{
   gm_bool_fact,
   gm_emit_i,
 };
-
 import stage.grammar_mix.lower_scan_loop.{
   AdvanceOut,
   ChoiceState,
@@ -48,11 +43,8 @@ import stage.grammar_mix.lower_scan_loop.{
   step_seq_advance,
   step_tagged_advance,
 };
-
 import stage.grammar_mix.types.{ScanCtx, ScanEnv, ZirEmitter, em_emit_prim};
-
 import syntax.user_grammar.ir.{GExprId, RepeatKind, spec_child_slice, spec_item_facets};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Explicit trampoline continuation frame for iterative expression lowering.

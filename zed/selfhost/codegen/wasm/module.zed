@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/wasm/module.rs
 
 import codegen.s3_core.abi.{AtomTable};
-
 import codegen.s3_core.wasm_wat.{
   wat_template_argv,
   wat_template_core,
@@ -12,11 +11,8 @@ import codegen.s3_core.wasm_wat.{
   wat_template_simd,
   wat_template_wasi,
 };
-
 import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_region_at};
-
 import codegen.wasm.lower.{wasm_emit_func};
-
 import codegen.wasm.simd.{
   WASM_ALIGN_BYTES,
   WASM_MAX_MEM32_PAGES,
@@ -28,19 +24,12 @@ import codegen.wasm.simd.{
   wf_atom_word,
   wf_val_ty,
 };
-
 import intern.interner.{StringInterner, interner_get};
-
 import num.error.{int_dec_str};
-
 import zir.facts.{ZirType};
-
 import zir.intrinsics_tiers.{IntrinsicTag};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Decimal digit cutoff for hex nibble encoding.

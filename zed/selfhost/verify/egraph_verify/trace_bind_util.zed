@@ -6,31 +6,18 @@
 //! `reverify_cert_bound`).
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import verify.egraph_verify.error.{EGraphVerifyError};
-
 import verify.egraph_verify.eval.{StepCheckRes};
-
 import verify.egraph_verify.policy.{BoundOpSig, BoundSorts, VerifyPolicy, bound_sorts_get_op};
-
 import verify.egraph_verify.replay.{VerifyEGraphRes, verify_egraph_cert_bound};
-
 import verify.egraph_verify.term.{CertNode, CertSort, cert_sort_eq, cert_sort_tag};
-
 import verify.egraph_verify.term_ops.{cert_node_children};
-
 import verify.egraph_verify.trace_bind_facts.{hash_refined_fields, is_refined_edge_fact};
-
 import verify.egraph_verify.types.{EGraphCert, VarSortEntry};
-
 import verify.egraph_verify.uf.{get_sort};
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Maximum unsigned 32-bit integer value.

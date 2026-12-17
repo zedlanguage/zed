@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/kernel_port_bridge_ext.rs
 
 import driver.kernel_port_bridge_ext_policy.{dispatch_policy_sync_impl};
-
 import driver.kernel_port_bridge_host.{
   host_net_close,
   host_net_local_addr,
@@ -17,7 +16,6 @@ import driver.kernel_port_bridge_host.{
   host_net_udp_recv_from,
   host_net_udp_send_to,
 };
-
 import driver.kernel_port_bridge_state.{
   KernelRtPortBridge,
   SyncStepRes,
@@ -34,7 +32,6 @@ import driver.kernel_port_bridge_state.{
   sync_arg_fail,
   sync_atom_fail,
 };
-
 import driver.kernel_port_bridge_tables.{
   rt_store_begin,
   rt_store_commit,
@@ -45,13 +42,9 @@ import driver.kernel_port_bridge_tables.{
   rt_store_put,
   rt_store_rollback,
 };
-
 import driver.s2_core.text.{str_to_byte_list};
-
 import kernel.value_types.{ValArena, ValId, val_atom, val_bytes, val_is_atom, val_str, val_tuple};
-
 import rt.word_atoms.{u64_max};
-
 import zir.port_ops.{
   op_net_close,
   op_net_local_addr,

@@ -5,9 +5,7 @@
 //! and active cross-edges, and contracts inner loop bodies with [UnionFind].
 
 import ds.id.{fill_bools, fill_ints, iota_ints, set_bool, set_int};
-
 import ds.union_find.{UnionFind, uf_find, uf_union, uf_with_len};
-
 import ds.wto_dfs.{DfsForest};
 
 /// Ramalingam loop-nesting forest state over 1-indexed DFS numbers `1..=k`.

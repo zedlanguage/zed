@@ -6,9 +6,7 @@
 //! iteration, guaranteeing zero displacement miscalculation even when an earlier branch cascades.
 
 import bytes_util.{fits_i32, fits_i8, gi, push_u32, read_i32_le, si, sign_extend_8};
-
 import inst.{CC};
-
 import x64_enc_consts.{OPC, OPC_0F, PFX, REGBITS, WIDTH};
 
 /// Short/long branch encoding lengths and relaxation item kinds.

@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-check/src/coll_seq.rs
 
 import check.diag.{E_ARITY_MISMATCH, invalid_op_diag, non_finite_op_diag};
-
 import check.env.{type_env_push_diag};
-
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
-
 import check.s5a_core.types_aux.{CollectionOp};
-
 import check.s5a_core.types_ops.{span_key};
-
 import diag.model.{diag_error};
-
 import domains.interval.{iv_at_least, iv_from_i64};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_int_domain, arena_int_interval};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.coll_rules.{is_finite_iterable};
-
 import types.subtype.{arena_is_subtype};
 
 /// Maximum unsigned 8-bit integer value (`255`).

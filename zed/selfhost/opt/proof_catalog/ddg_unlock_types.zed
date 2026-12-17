@@ -10,17 +10,11 @@
 //! Complexity: $O(1)$ for all constructors.
 
 import hash.digest.{Digest, digest_zero};
-
 import verify.trace_order_error.{TraceOrderError};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.error.{ZirError};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{id_span_empty};
 
 /// Canonical BLAKE3 domain tag for `DdgUnlockReport.report_digest`.

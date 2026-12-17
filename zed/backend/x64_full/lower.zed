@@ -5,21 +5,13 @@
 //! bytes and structured relocations (`R_X86_64_64`, `R_X86_64_PC32`, `R_X86_64_PLT32`).
 
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{WIDTH};
-
 import bytes_util.{append_ints, fill_ints, fits_i32, gi, si};
-
 import isa_tiers.{FEAT, isa_has_features};
-
 import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
-
 import ir.{IR, IrFunc, RegAllocPlan, TY, ra_sysv_gpr_arg};
-
 import lower_bigint.{BI_RELOC, BiEmitOut, is_checked_int_op, lower_checked_int_op};
-
 import clever_opt.{x64_emit_early_return_prefix};
-
 import lower_clever.{
   X64CleverPlan,
   x64_analyze_clever_plan,
@@ -28,7 +20,6 @@ import lower_clever.{
   x64_lower_load_i64,
   x64_next_emitted_blk,
 };
-
 import lower_ops.{
   emit_const_f64,
   emit_const_gpr,
@@ -37,7 +28,6 @@ import lower_ops.{
   lower_f64_op,
   patch_branch_fixups,
 };
-
 import par_copy.{
   emit1,
   emit_par_copy_pair,
@@ -48,7 +38,6 @@ import par_copy.{
   store_xmm,
   vreg_loc_id,
 };
-
 import superopt_peephole_core.{X64SuperoptAna, analyze_x64_superopt_core};
 
 /// ELF64 relocation kinds and synthetic runtime symbol indices.

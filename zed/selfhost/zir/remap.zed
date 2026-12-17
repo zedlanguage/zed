@@ -7,17 +7,11 @@
 //! order so bijective permutations and affine remaps compose without materialization.
 
 import hash.digest.{Digest};
-
 import zir.keypath.{LineageTransform, ValueKeyPath};
-
 import zir.ir_ops.{PrimOp};
-
 import intern.interner.{SymId};
-
 import num.rat.{Rat};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId};
 
 /// Spec-versioned catalog identifier matching `INJECTIVITY_CATALOG_VERSION` (`2`).

@@ -7,18 +7,14 @@
 //! branch-pool fix (cloning all branches before reserving `region_pool` span).
 
 import opt.laws.boundary_repr.{region_inline_preserves_boundary_repr};
-
 import opt.laws.clone.{clone_region_tree, inline_region_into, node_span, set_region_results};
-
 import opt.laws.guards.{
   debug_filter_allows,
   is_hard_bubbling_boundary,
   is_pure_total_node,
   value_non_atom_pure,
 };
-
 import opt.laws.index.{ModuleIndex, idx_const_of, idx_is_single_use, idx_producer, idx_remap_of};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -29,25 +25,15 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_node, batch_emit_prim};
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr, region_slice_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{IdSpan, PrimOp, id_span_in_bounds};
 
 /// Pushes strict primitives into single-use `#gamma` branches in every region

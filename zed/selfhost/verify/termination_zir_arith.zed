@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_arith.rs
 
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.termination.{OptIntVal};
-
 import zir.arr.{get_int};
-
 import zir.facts.{DomainSummary, EdgeFact, OptInt, edge_fact_unknown};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -25,7 +20,6 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, IdSpan, PrimOp};
 
 /// Minimum signed 64-bit machine integer (`-2^63`).

@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-check/src/prelude_seed.rs
 
 import check.prelude_corpus.{lower_corpus_prelude_type};
-
 import check.prelude_seed_ports.{PORT_PRELUDE_FUNCS, seed_port_prelude_sig};
-
 import check.stream_ops_types.{STREAM_PRELUDE_FUNCS};
-
 import check.s5b_core.env.{TypeEnv};
-
 import check.s5b_core.types_base.{FnSig, ParamSig};
-
 import domains.interval.{iv_at_least, iv_from_i64};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_intern, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId, DefInfo};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_ctors.{
   arena_array,
   arena_atom,
@@ -31,11 +21,8 @@ import types.arena_ctors.{
   arena_range,
   arena_set,
 };
-
 import types.arena_node.{RecordField, TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.record.{rec_closed};
 
 /// Highest Unicode scalar value below the UTF-16 surrogate range (`U+D7FF`).

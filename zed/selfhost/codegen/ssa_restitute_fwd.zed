@@ -8,9 +8,7 @@
 //! `zed_fn_{fid}_rest(params..., 0)` instead of duplicating the full function body in native AOT binaries.
 
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
-
 import zir.ir_ops.{NodeKind};
 
 /// Minimum ZIR node count in a function's region tree before `zed_fn_{fid}` forwards to

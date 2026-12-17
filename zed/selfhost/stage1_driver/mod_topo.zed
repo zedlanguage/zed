@@ -4,19 +4,12 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero host filesystem I/O.
 
 import bytes_util.{fill_ints, gi, si};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.source_file.{utf8_byte_slice};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.ids.{DeclId};
-
 import stage1_driver.const_eval.{unwrap_decl_annots};
-
 import stage1_driver.manifest_roots.{canonicalize_import_mod, mod_name_to_rel_path};
-
 import stage1_driver.types.{CompileErr, err_check, err_import_cycle};
 
 /// ASCII dot byte (`'.'`).

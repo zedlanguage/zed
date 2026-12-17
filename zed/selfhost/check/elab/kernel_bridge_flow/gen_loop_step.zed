@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{GuardPos};
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
-
 import check.elab.block_elab.kloop.{KLoopMode, build_kloop_value};
-
 import check.elab.kernel_bridge_flow.gen_loop.{kint, kprim, kvar};
-
 import check.elab.kernel_bridge_flow.gen_loop_init.{append_kloop_step_frame};
-
 import check.elab.kernel_bridge_flow.gen_loop_step_ops.{emit_klazy_guards_from_terms, wrap_klets};
-
 import check.elab.kernel_bridge_rec.{wrap_z_combinator};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
-
 import check.s4_core.plan_types.{GenLoopPlan};
 
 /// Zero integer constant for step clock start and slot 0.

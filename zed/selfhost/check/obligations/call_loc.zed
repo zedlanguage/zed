@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc.rs
 
 import syntax.ast.expr_ops.{CallArg};
-
 import check.obligations.call_loc_hash.defaults.{expr_is_tainted, has_annot, peel_annots};
-
 import check.obligations.call_loc_hash.effect.{call_has_diag_effect, classify_local_rhs_callable};
-
 import check.obligations.call_loc_hash.env.{
   is_diag_push_target,
   is_primed_loop_push,
@@ -20,9 +17,7 @@ import check.obligations.call_loc_hash.env.{
   scoped_env_push_scope,
   scoped_env_set_local_var,
 };
-
 import check.obligations.call_loc_hash.scan.{collect_diag_fn_index};
-
 import check.obligations.call_loc_nested.{
   CallLocTask,
   CallLocWalkCtx,
@@ -37,22 +32,16 @@ import check.obligations.call_loc_nested.{
   use_role_allows_diag_sink,
   use_role_into_value,
 };
-
 import check.obligations.call_loc_walk.{
   push_iife_call_tasks,
   step_expr_compound,
   step_nested_decl,
   step_stmt,
 };
-
 import check.obligations.model.{CallLocationViolation};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Result of scanning a compilation unit for `callLocation` usage.

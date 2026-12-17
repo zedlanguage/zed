@@ -5,23 +5,14 @@
 //! `BTreeMap`/`BTreeSet` `(KeyPath, Digest)` canonical order.
 
 import hash.digest.{Digest, digest_cmp};
-
 import intern.interner.{SymId};
-
 import kernel.error.{opt_interner_none};
-
 import kernel.keypath.{FactAddr, KeyPath, KeyStep, fact_addr_cmp, keypath_cmp, keypath_root};
-
 import kernel.keypath_hash.{value_digest_iter};
-
 import kernel.value_types.{ValArena, ValId, val_get};
-
 import num.error.{int_dec_str, ord_is_eq, ord_is_gt, ord_is_lt};
-
 import num.float.{canon_f64_to_bits};
-
 import num.int.{int_to_string};
-
 import num.rat.{rat_den, rat_num};
 
 /// Forensic failure entry keyed by exact [FactAddr].

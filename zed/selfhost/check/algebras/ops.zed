@@ -11,21 +11,13 @@ import check.algebras.model.{
   scalar_carrier_is_float,
   scalar_carrier_supports_div,
 };
-
 import check.algebras.ops_a.{normalize_algebra_unit};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_rat.{rat_from_int};
-
 import domains.units.types.{Unit, unit_linear};
-
 import domains.units.vec.{uvec_div, uvec_is_one, uvec_one, uvec_pow};
-
 import span.types.{Span};
 
 /// Checks a unary operation (`-`, `conj`, `re`, `im`, `abs`, `normSq`, `inv`) on a division algebra (`§8.1`).

@@ -14,11 +14,8 @@ import check.fix_check.monotone_eval.{
   monotone_is_prelude_builtin,
   verify_monotone_body,
 };
-
 import check.rec.calls.{push_expr_children_with_owner};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import ds.graph.{
   DiGraph,
   digraph_builder_add_edge,
@@ -26,19 +23,12 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Diagnostic code emitted when an `@monotone` callable fails static monotonicity verification.

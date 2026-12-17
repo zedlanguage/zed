@@ -8,11 +8,8 @@
 //! ownership and returns the updated copies.
 
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir.{ZirModule};
 
 /// Sentinel `u32::MAX` symbol recorded as the callee of an indirect closure call.

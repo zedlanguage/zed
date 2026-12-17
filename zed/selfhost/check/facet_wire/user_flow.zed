@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-check/src/facet_wire/user_flow.rs
 
 import check.facet_wire.user_eval.{user_eval_apply};
-
 import check.facet_wire.user_spec.{UserFacet, user_facet_le, user_facet_top};
-
 import check.s5a_core.arr.{s5a_sort_dedup_ints};
-
 import check.s5a_core.types.{ResolvedUnitView};
-
 import check.s5a_core.types_aux.{AstTypeId, RwProgram, UnitRewrite};
-
 import check.s5a_core.types_ops.{resolved_view_decl_def, resolved_view_def, resolved_view_expr};
-
 import check.s5a_core.user_flow_derive.{FlowSig, uflow_arg_elem, uflow_derive_elem, uflow_eval_int_lit};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import types.arena_node.{TypeArena};
 
 /// Diagnostic code when a literal directly refutes a user facet `holds` obligation.

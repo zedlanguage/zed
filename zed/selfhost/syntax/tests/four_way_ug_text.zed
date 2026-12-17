@@ -6,11 +6,8 @@
 //! 1 MB.
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_from_char_class, charset_insert_byte};
-
 import syntax.user_grammar.compile_types.{
   CompiledClauseCapture,
   CompiledClauseChoice,
@@ -20,11 +17,8 @@ import syntax.user_grammar.compile_types.{
   CompiledUserGrammar,
   CompiledUserRule,
 };
-
 import syntax.user_grammar.engine.{vm_run_root};
-
 import syntax.user_grammar.engine_state.{vm_new};
-
 import syntax.user_grammar.ir.{RuleKind};
 
 /// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.

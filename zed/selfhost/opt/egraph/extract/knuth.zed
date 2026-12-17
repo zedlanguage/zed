@@ -12,11 +12,8 @@
 //! $O((V + E) \log V)$ time for the heap walk; $O(V + E)$ for materialization.
 
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.extract.heap.{heap_new, heap_pop, heap_push};
-
 import opt.egraph.extract.knuth_snap.{ExtractSnapshot, build_snapshot, unset_idx};
-
 import opt.egraph.extract.model.{
   DefaultCostModel,
   ExtractConfig,
@@ -28,7 +25,6 @@ import opt.egraph.extract.model.{
   ex_err_node_limit,
   ex_err_ok,
 };
-
 import opt.egraph.extract.model_dag.{
   ExtractResult,
   ExtractedDag,
@@ -36,13 +32,9 @@ import opt.egraph.extract.model_dag.{
   extracted_dag_empty,
   extracted_node_is_wipe,
 };
-
 import opt.egraph.extract.verify.{verify_extracted_dag_acyclic};
-
 import opt.egraph.node.{ENode, enode_empty};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_int};
 
 // --- Settled Knuth-Dijkstra Solution & Binary Min-Heap ---

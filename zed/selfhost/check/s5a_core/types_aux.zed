@@ -4,21 +4,13 @@
 //! imported by `s5a_core.types` and downstream Shard 5A modules (`PortCaps = []`).
 
 import domains.units.ext_rat.{Rat};
-
 import domains.units.registry.{UnitRegistry};
-
 import domains.units.types.{Unit};
-
 import domains.units_affine.types.{NumericKind};
-
 import intern.interner.{SymId};
-
 import kernel.value_types.{Commutes};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// AST type-node handle alias (`syntax.ast.ids.TypeId`, distinct from `types.arena_node.TypeId`).

@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-kernel/src/term.rs
 
 import intern.interner.{SymId};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{surface_eq};
-
 import kernel.value_types.{PatId, TermId, ValArena, ValId, val_get, val_tuple};
-
 import span.types.{Span, span_synthetic};
 
 /// Witness attached to a `Reindex` term (`term.rs::ReindexWitness`).

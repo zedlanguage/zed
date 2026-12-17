@@ -9,13 +9,9 @@
 //! Mirrors: crates/zed-zir/src/hash/scc/dead.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.captures_topo.{topo_order_region};
-
 import zir.hash.scc_dead_final.{finalize_dead_calls};
-
 import zir.hash.scc_dead_node.{DeadCollector, mark_param_keypaths, process_node, record_region_results};
-
 import zir.hash.scc_dead_types.{
   ChildRole,
   DeadCallRecord,
@@ -29,23 +25,14 @@ import zir.hash.scc_dead_types.{
   live_slot_of,
   tag_dead_root,
 };
-
 import zir.hash.scc_types.{DeadScratch};
-
 import zir.hash.util.{default_node, default_region, nth_child_region};
-
 import zir.hash_region_state.{region_hasher_control_capture_deps, region_hasher_keypath_index};
-
 import zir.ir.{Node, Region, zir_else_arms};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import hash.digest.{digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_resolve_or_empty, sym_id};
-
 import zir.ir_ids.{NodeId, RegionId};
 
 /// Child region selected by the walk together with its structural role.

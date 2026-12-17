@@ -4,43 +4,24 @@
 //! Mirrors: crates/zed-check/src/lib.rs
 
 import check.s5b_core.env.{env_new};
-
 import check.s5b_core.types_base.{FnSig, ParamSig};
-
 import check.ufcs_buckets.{buckets_collect_for_arg0, build_overload_buckets};
-
 import check.ufcs_coherence.{check_overload_group, compute_overload_set_type};
-
 import check.ufcs_coherence.partition.{sweep_int_pairs};
-
 import check.witness.{cert_from_witness, cert_verify_digest};
-
 import check.witness.algebra.{combine_binary};
-
 import check.witness.cert.{hash_witness_certificate};
-
 import check.witness.diag.{catalog_entry_name};
-
 import check.witness.domain.{type_to_key_domain};
-
 import domains.bound.{Bound};
-
 import domains.injective.{check_injective};
-
 import domains.injective.types.{KeyExpr};
-
 import domains.interval.{iv_from_i64};
-
 import ds.id.{int_to_str};
-
 import intern.interner.{interner_intern, interner_new};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import types.arena_ctors.{arena_int_interval, arena_int_singleton};
-
 import types.print.{format_type};
 
 /// Probes `witness.cert.hash_witness_certificate` over an affine monotone integer witness `a * k + b`.

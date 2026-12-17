@@ -10,7 +10,6 @@
 //! - Out-of-range node or region identifiers conservatively return `false`.
 
 import intern.interner.{SymId};
-
 import opt.laws.op_mask.{
   decode_join3_flags,
   default_else_arm,
@@ -22,19 +21,12 @@ import opt.laws.op_mask.{
   policy_assert_empty,
   region_slice_arr,
 };
-
 import verify.domain_fact_problems.{proved_nonzero_int_value};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.hash.util.{default_node};
-
 import zir.intrinsics.{IntrinsicId};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Returns the body `RegionId` when [val] is produced by a `#lambda` node, or `-1`.

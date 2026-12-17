@@ -14,7 +14,6 @@
 //!   `#trop128Overflow` poison.
 
 import num.int.{I64_MAX, I64_MIN};
-
 import opt.newton_fix.semiring.{
   OptSignedI128,
   SemiOrdering,

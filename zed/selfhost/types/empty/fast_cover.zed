@@ -5,13 +5,9 @@
 //! `SyntaxMode::DotAssign`.
 
 import domains.bound.{Bound, bound_le, bound_lt, bound_max};
-
 import domains.congruence.{cong_is_top};
-
 import domains.interval.{iv_hi, iv_is_empty, iv_lo};
-
 import types.arena_node.{TypeArena};
-
 import types.dnf.domain_parts.{domain_has_members};
 
 /// Inclusive pure integer interval bounds `(lo, hi)` optionally extracted from a `TypeId`.

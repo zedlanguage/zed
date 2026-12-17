@@ -10,15 +10,10 @@ import net.tls13.{
   tls_open,
   tls_finished_verify_data,
 };
-
 import net.tls13.hello.{tls_read_hello, tls_write_hello, hello_message};
-
 import net.tls13.x509.{tls_parse_certificate};
-
 import net.tls13.signature.{tls_verify_server_signature, tls_server_signature_input};
-
 import crypto.{valid_octets, sha256_bytes, ct_eq_bytes};
-
 import crypto.x25519.{x25519, x25519_public_key};
 
 /// Auto-total map of RFC 8446 handshake wire constants, message types, phases, and bounds.

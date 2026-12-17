@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-codegen/src/rt_low_float.rs
 
 import codegen.s2_core.abi.{AtomTable};
-
 import codegen.s2_core.clif.{SimHeap, sim_dec_rc, sim_get_slot};
-
 import num.float.{f64_from_bits, f64_to_bits};
-
 import num.int.{int_from_zed};
-
 import num.low_float.{round_f64_by_format_tag, round_int_by_format_tag, round_rat_by_format_tag};
-
 import rt.word.{Word, word_as_f64_bits, word_as_int, word_atom};
 
 /// Total number of floating-point formats supported by `zed_jit_cast_float_format`.

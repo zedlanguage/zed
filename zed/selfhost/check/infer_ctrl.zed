@@ -3,43 +3,24 @@
 //! Mirrors: crates/zed-check/src/infer_ctrl.rs
 
 import check.arrow_names.expr_shapes.{propagate_block_shape, propagate_if_shape};
-
 import check.arrow_names.sites.{check_fn_ret_arrow_compat, finish_bind_arrow_shape};
-
 import check.diag.{E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.{type_env_bind_scope_sym, type_env_binder_def};
-
 import check.env.tx_ops.{type_env_rollback_branch_narrowings, type_env_set_def_type, type_env_set_expr_type};
-
 import check.failure.{CheckExpectation, check_subtype_with_repairs};
-
 import check.infer_ctrl.wild.{collect_discarded_block_atoms};
-
 import check.s5a_core.env_ops.{unwrap_annotated_expr};
-
 import check.s5a_core.types.{CallableFrame, CheckInputs, TxMark, TypeEnv};
-
 import check.s5a_core.types_ops.{span_key};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{arena_is_subtype};
-
 import types.union_project.{project_tuple_elem};
 
 /// Binds single or multi-target binding targets (`x = e;` or `a, b = e;`) to [val_ty] in [env0].

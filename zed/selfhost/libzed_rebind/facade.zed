@@ -5,13 +5,9 @@
 //! (`PortCaps = []`).
 
 import driver.oracle.tree_shake_bridge.{build_func_remap_from_reach};
-
 import driver.remarks.{remark_filter_as_str};
-
 import driver.unit_link_map.{demangle_linker_text};
-
 import driver.workspace_ext.{canonicalize_import_segs};
-
 import libzed_rebind.codec_vfs.{
   rebind_bin_frame_roundtrip,
   rebind_codec_u32_pack,
@@ -20,7 +16,6 @@ import libzed_rebind.codec_vfs.{
   rebind_vfs_clean_and_slice,
   rebind_vfs_normalize_len,
 };
-
 import libzed_rebind.core_math_algo.{
   rebind_blake3_hex,
   rebind_core_linear_bench,
@@ -31,7 +26,6 @@ import libzed_rebind.core_math_algo.{
   rebind_topo_and_scc,
   rebind_uf_components,
 };
-
 import libzed_rebind.text_sys_proto.{
   rebind_cli_flag_split,
   rebind_diag_json_len,

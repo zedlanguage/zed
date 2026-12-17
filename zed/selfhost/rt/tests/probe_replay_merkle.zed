@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.port_cap.{ClockReading};
-
 import rt.replay_merkle.{
   ReplayLog,
   ReplayMerkleChain,

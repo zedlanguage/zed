@@ -5,27 +5,16 @@
 //! with zero shadow copies (`PortCaps = []`).
 
 import check.shared_s1.lit.{parse_int_lexeme, parse_rat_lit};
-
 import check.shared_s1.rat_fmt.{nrat_or_zero};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import num.int.{Int, int_from_zed, int_mul, int_one, int_sub};
-
 import num.rat.{Rat, rat_from_int, rat_new, rat_zero};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import verify.fptaylor.{
   FpFormat,
   fixed_format_signed,
@@ -33,7 +22,6 @@ import verify.fptaylor.{
   fp_format_abs_floor,
   fp_format_unit_roundoff,
 };
-
 import verify.fptaylor.format.{is_exact_const_in_format};
 
 /// Permanent diagnostic code for invalid `@approx` budgets (`design/04-05 §4.1`).

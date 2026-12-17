@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/where_refine/opaque_hash.rs
 
 import check.where_refine.predicate.{WhereBinOp, WhereExpr, WhereUnaryOp};
-
 import diag.text_util.{diag_int_dec};
-
 import domains.interval.{iv_from_i64};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import types.arena.{ty_int_interval};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.print.{format_type};
 
 /// Binary operator discriminant tags for opaque predicate hashing.

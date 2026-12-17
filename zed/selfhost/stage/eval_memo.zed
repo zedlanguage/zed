@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/eval_memo.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.arr.{get_int, sort_dedup_ints};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_cache.{
   PeCache,
   PeEvalOutcome,
@@ -31,15 +23,10 @@ import stage.eval_cache.{
   pe_cache_key_for_staged_call,
   pe_cache_key_for_staged_eval,
 };
-
 import stage.eval_r1.{eval_r1_expr};
-
 import stage.eval_r1_table.{PureFnTable};
-
 import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs};
-
 import stage.p2_core.check_types.{KnownFacts};
-
 import stage.p2_core.limits.{StageLimits};
 
 /// Collects all direct and transitive `DefId` references reachable from [seeds] across [active_pure_fns].

@@ -3,34 +3,22 @@
 //!
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_hash_region.rs
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty, sym_id};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{
   collect_kind_children,
   node_inputs_or_empty,
   node_outputs_or_empty,
   topo_nodes,
 };
-
 import zir.arr.{get_int};
-
 import zir.hash.sort_util.{SortedElseArm, sort_digests, sort_else_arms};
-
 import zir.hash_facts.{hash_prim_op, hash_region_kind};
-
 import zir.hash_facts_core.{hash_const, hash_edge_fact};
-
 import zir.ir.{ValueDef, ZirModule, zir_const_val, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, OptRegionId, PortOp};
-
 import zir.par_bool.{par_bool_to_tag};
 
 /// Domain tag opening a region digest (`0x20`).

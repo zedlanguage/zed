@@ -10,9 +10,7 @@ import check.where_refine.normalize_cmp.{
   refined_unrefined,
   try_eval_transparent_cmp,
 };
-
 import check.where_refine.normalize_float.{apply_polarity};
-
 import check.where_refine.opaque.{
   OpaqueFormula,
   opaque_and,
@@ -21,29 +19,17 @@ import check.where_refine.opaque.{
   opaque_is_top,
   opaque_or,
 };
-
 import check.where_refine.opaque_hash.{compute_opaque_atom_id};
-
 import check.where_refine.predicate.{E_WHERE_ALWAYS_FAILING, WhereExpr};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.finite_set.{fs_from_vec};
-
 import domains.interval.{iv_from_i64};
-
 import domains.product.{IntDomain, idom_join, idom_meet};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import types.arena.{ty_int_interval, ty_int_set};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_inter, ty_union};
-
 import types.subtype.{arena_is_subtype};
 
 /// Maximum interval count retained when meeting integer domains.

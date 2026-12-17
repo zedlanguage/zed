@@ -16,7 +16,6 @@
 //! ```
 
 import types.arena_node.{TypeArena};
-
 import types.empty.fn_goals.{
   empty_domain_ret_goal,
   fast_params_carrier_disjoint,
@@ -26,7 +25,6 @@ import types.empty.fn_goals.{
   params_empty_goal,
   params_sub_goal,
 };
-
 import types.empty.goal.{
   GoalPool,
   PoolGoal,
@@ -38,13 +36,9 @@ import types.empty.goal.{
   work_push_node,
   work_push_val,
 };
-
 import types.empty.goal_build.{goal_any_ids};
-
 import types.empty.states.{ArrowSig, FnPhase, FnWorkState, NegArrowStep, arrow_sig_empty};
-
 import types.empty_fn_fast.{active_arrows_fast_pairwise_disjoint, all_arrows_fast_pairwise_disjoint};
-
 import types.error.{refusal_overlapping_arrow_intersection};
 
 /// Advances the overload state machine by one step.

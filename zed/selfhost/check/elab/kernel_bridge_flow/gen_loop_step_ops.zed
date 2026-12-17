@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step_ops.rs
 
 import intern.interner.{SymId, interner_get, interner_resolve};
-
 import kernel.term.{MatchArm, pat_alloc};
-
 import kernel.value_types.{TermId, val_bool};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.block_elab.kloop.{KLoopMode, build_kloop_value, call_kexit_bare};
-
 import check.elab.kernel_bridge_flow.gen_loop.{
   KActiveLoop,
   KGenState,
@@ -28,9 +20,7 @@ import check.elab.kernel_bridge_flow.gen_loop.{
   kprim,
   kvar,
 };
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kbind_scope, kfresh_sym};
-
 import check.s4_core.plan_types.{GenLoopPlan};
 
 /// Zero integer constant.

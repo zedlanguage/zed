@@ -10,7 +10,6 @@
 //! hashing and comparison; amortized $O(1)$ table doubling; $O(n \log n)$ comparisons for the final sort.
 
 import ds.id.{fill_ints, ints_eq, set_int};
-
 import zir.arr.{get_int};
 
 /// File-local numeric constants.

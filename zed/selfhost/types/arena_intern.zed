@@ -5,9 +5,7 @@
 //! from `crates/zed-types/src/arena.rs`.
 
 import domains.product.{idom_top};
-
 import types.arena_mu_unfold.{drain_pending_mu_unfoldings};
-
 import types.arena_node.{
   ArenaId,
   ArenaIdRes,
@@ -19,9 +17,7 @@ import types.arena_node.{
   arena_get,
   type_id_eq,
 };
-
 import types.arena_raw.{arena_try_intern_raw_node};
-
 import types.float_domain.{float_domain_is_empty, float_domain_top};
 
 /// Interns raw [node] and drains any queued closed contractive `Mu` unfoldings.

@@ -6,36 +6,25 @@
 //! Mirrors: crates/zed-kernel/src/family_demand.rs
 
 import intern.interner.{SymId};
-
 import kernel.eval_hooks.{EvalHooks};
-
 import kernel.eval_prov.{
   session_record_discard_prov,
   session_record_entry_prov,
   session_record_entry_prov_from,
 };
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_miss_atom_for, session_with_va};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{opt_family_id_some};
-
 import kernel.family_discard.{decision_to_value, eval_discard_entry, eval_entry_body};
-
 import kernel.fix_tx.{
   session_cache_discard_entry,
   session_cache_fam_entry,
   session_cache_map_entry,
   session_in_fix_discovery,
 };
-
 import kernel.keypath.{keypath_from_value};
-
 import kernel.lineage.{OptSym, opt_sym_none};
-
 import kernel.term.{DiscardMode};
-
 import kernel.value_types.{FamilyId, RecordEntry, TermId, ValId};
 
 /// Unpacked `Map` layer descriptor for `O(depth)` map-chain unwinding.

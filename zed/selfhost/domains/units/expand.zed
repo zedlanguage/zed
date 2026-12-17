@@ -5,30 +5,20 @@
 //! `registry.rs::verify_lookalike_collision_free` in pure `DotAssign` Zed.
 
 import domains.units.base_exp.{BaseExpansion};
-
 import domains.units.def.{opt_sym_id_some};
-
 import domains.units.expand_dfs.{NodeKey, dfs_expand_from};
-
 import domains.units.expand_eval.{
   UnitResolveResult,
   reg_eval_parsed_text,
   reg_expand_unit_to_base,
   reg_expand_vec_to_base,
 };
-
 import domains.units.ext_intern.{StringInterner, interner_intern, str_cmp};
-
 import domains.units.ext_num.{ord_then};
-
 import domains.units.parse.{parse_unit_text};
-
 import domains.units.parse_num.{fold_unit_lookalikes};
-
 import domains.units.registry.{UnitRegistry, reg_target_unit};
-
 import domains.units.types.{Unit, UnitError, unit_eq, unit_one};
-
 import domains.units.vec.{UnitVec};
 
 /// Result of expanding a `UnitRegistry` or verifying lookalike collision-freedom.

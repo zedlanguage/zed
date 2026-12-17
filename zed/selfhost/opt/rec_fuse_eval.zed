@@ -10,7 +10,6 @@
 //! - Mid-chain failures release all allocated cells via `drop_chain` so `live_objects == 0`.
 
 import ds.id.{ints_eq};
-
 import opt.rec_fuse.eval_core.{
   RecFuseChainSpec,
   RecFuseEvalResult,
@@ -29,11 +28,8 @@ import opt.rec_fuse.eval_core.{
   push_hole_node,
   set_hole_node,
 };
-
 import opt.rec_fuse.types.{RecFuseError};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.reuse_loop_eval_types.{ValueHoleNode};
 
 /// File-local numeric constants.

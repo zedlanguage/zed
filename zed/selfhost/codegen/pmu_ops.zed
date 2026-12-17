@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/pmu_ops.rs
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -17,25 +16,15 @@ import codegen.s3_core.clif_ir.{
   ir_module_declare_func,
   unbox_from_word_ir,
 };
-
 import codegen.s3_core.error.{CodegenError, codegen_backend_err};
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
-
 import codegen.ssa_ports.{emit_port_call, translate_port_word};
-
 import codegen.ssa_share.{ShareLowerIndex, emit_port_promotions, share_rc_dec_sym, share_rc_inc_sym};
-
 import intern.interner.{SymId};
-
 import num.error.{int_dec_str};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PortOp};
-
 import zir.port_ops.{port_sync_op_code};
 
 /// `PortOp::Sync` sub-op code for `pmu_open()` (`90`).

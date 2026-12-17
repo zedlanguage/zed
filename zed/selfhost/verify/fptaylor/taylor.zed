@@ -5,9 +5,7 @@
 //! 1-to-1 using outward-rounded `DyadicInterval` passes and fail-closed overflow and range checks.
 
 import verify.fptaylor.dyadic.{dyadic_add_hi, dyadic_div_hi, dyadic_mul_hi, dyadic_to_rat_hi};
-
 import verify.fptaylor.dyadic_base.{Dyadic, OptDyadic, dyadic_is_overflow, dyadic_is_positive, dyadic_zero};
-
 import verify.fptaylor.dyadic_iv.{
   DyadicInterval,
   dyadic_iv_is_overflow,
@@ -18,9 +16,7 @@ import verify.fptaylor.dyadic_iv.{
   dyadic_iv_to_rat_interval,
   dyadic_iv_zero,
 };
-
 import verify.fptaylor.model.{ErrorBudget, FpTaylorDag, FpTaylorError, OptRat, fp_node_default, overflow_err};
-
 import verify.fptaylor.taylor_check.{
   FpTaylorReport,
   check_budget_against_report,
@@ -29,7 +25,6 @@ import verify.fptaylor.taylor_check.{
   validate_budget,
   validate_node_operands,
 };
-
 import verify.fptaylor.taylor_ops.{backprop_adjoints, eval_exact_node, eval_perturbed_step};
 
 /// Fallible result of [analyze_fptaylor_dag] and [verify_fptaylor_dag].

@@ -3,35 +3,20 @@
 //! Mirrors: crates/zedc/src/info_and_test/mutate_sites.rs
 
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.info_and_test.mutate_sites_core as core;
-
 import intern.interner.{SymId, interner_intern};
-
 import span.types.{Span, byte_pos_new, span_new};
-
 import syntax.ast.{arena_alloc_decl, arena_alloc_expr, arena_alloc_stmt, arena_alloc_type, arena_new};
-
 import syntax.ast.decl.{PushTarget, StmtPush};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{Decl, DeclAnnotated, DeclFunction};
-
 import syntax.ast.expr.{ExprBinary, ExprBlock, ExprIf, ExprUnary};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
-
 import zedc.info_and_test.mutate_sites_core.{collect_mutation_sites_from_ast};
 
 /// One deterministic single-site source mutation splice on bytes `[start..end)`.

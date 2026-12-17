@@ -9,7 +9,6 @@
 //! - [set_hole_node] preserves Perceus `RC=1` linear ownership via an empty typed fallback.
 
 import zir.arr.{OptInt};
-
 import zir.reuse_loop_eval_types.{ValueHoleNode};
 
 /// File-local numeric constants.

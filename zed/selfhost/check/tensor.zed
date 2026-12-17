@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-check/src/tensor.rs
 
 import check.tensor.ast_bridge as tab;
-
 import check.tensor.lower_a as tlow_a;
-
 import check.tensor.ops as tops;
-
 import check.tensor.ops_a as tops_a;
-
 import check.tensor.units_a as tunits_a;
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc};
-
 import domains.shapes.unify.{ShapeUnifier};
-
 import domains.units.ext_intern.{StringInterner};
-
 import span.types.{Span};
 
 /// Re-exported size-variable scope (`tlow_a.SizeVarScope`).

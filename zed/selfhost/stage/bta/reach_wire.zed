@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/bta/reach_wire.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.graph.{DiGraph, digraph_builder_build};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.bta.hints.{RegionTreeMeta, rmeta_is_inside};
-
 import stage.bta.reach_par.{
   ValueWireState,
   WireData,
@@ -26,9 +22,7 @@ import stage.bta.reach_par.{
   wire_seed_val,
   wire_set_indirect_callee,
 };
-
 import stage.bta.reach_wire_ctrl.{wire_branch_list, wire_else, wire_gamma, wire_lambda, wire_theta};
-
 import stage.bta.types.{
   BtaConfig,
   BtaError,
@@ -43,9 +37,7 @@ import stage.bta.types.{
   value_bta_normalized,
   value_bta_static,
 };
-
 import stage.core_arr.{sat_add_u64};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -57,9 +49,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
 
 /// Builds the full flattened RVSDG value-dependency graph and initial seed arrays in $O(V + E)$.

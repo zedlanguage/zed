@@ -5,25 +5,15 @@
 //! `crates/zed-types/src/union_tracker_spans.rs` (span/range set operations live in `types.union.spans_int`).
 
 import domains.core_rat.{Rat, rat_eq, rat_from_int};
-
 import domains.finite_set.{fs_from_vec};
-
 import domains.injective.types_ops.{sort_ints};
-
 import types.arena_ctors.{arena_atom, arena_atom_payload, arena_float};
-
 import types.arena_node.{RecordField, TypeArena, TypeId};
-
 import types.arena_ops_union.{arena_union};
-
 import types.dnf.{Dnf};
-
 import types.dnf.indices.{ArenaTy, field_index, push_raw_ids, raw_ids, raw_result, typed_ids};
-
 import types.dnf.scalar_float.{FloatSet};
-
 import types.float_domain.{FloatKind, KeyRange, float_domain_from_key_range};
-
 import types.union.pat.{PatArena, pat_get};
 
 /// Result of [try_index_discriminated_records].

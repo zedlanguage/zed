@@ -4,11 +4,8 @@
 //! Mirrors: crates/zedc/src/pure_zed_cmd.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.target_blocker.{TargetBlocker, target_blocker_new};
-
 import diag.text_util.{diag_int_dec, str_trim};
-
 import zedc.commands.{BuildArgs};
-
 import zedc.core.json_writer.{
   jw_begin_obj,
   jw_end_obj,
@@ -18,7 +15,6 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{eq_ascii_ci, str_slice_bytes_safe};
 
 /// Canonical zero-external-SDK release cross-compilation target triple.

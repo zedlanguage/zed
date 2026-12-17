@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/unit_link_ufcs.rs (`R2-04`) in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.prelude_scan.{prelude_mangle_prefix};
-
 import driver.unit_link_map.{
   AppliedRun,
   LinkedSpanMap,
@@ -11,21 +10,13 @@ import driver.unit_link_map.{
   linked_span_map_new,
   record_unit_segments,
 };
-
 import driver.workspace_fs.{TextSpanEdit};
-
 import resolve.deps.sort.{binary_search_str_contains};
-
 import resolve.deps.text.{int_to_str, str_byte, str_slice_bytes, str_strip_prefix, str_trim};
-
 import resolve.prelude_names.{embedded_prelude_export_names, embedded_prelude_struct_names};
-
 import span.types.{FileId};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
 
 /// ASCII whitespace bytes (`' '`, `'\t'`, `'\n'`, `'\r'`).

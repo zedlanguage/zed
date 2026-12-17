@@ -3,39 +3,22 @@
 //! Mirrors: crates/zedc/src/lib.rs (end-to-end pure-Zed probe suite).
 
 import diag.text_util.{diag_int_dec};
-
 import domains.congruence.{cong_top};
-
 import domains.interval.{iv_closed};
-
 import domains.product.{IntDomain};
-
 import hash.digest.{digest_zero};
-
 import hash.hasher.{hasher_hash_str};
-
 import intern.interner.{interner_new, sym_id};
-
 import num.rat.{rat_one, rat_zero};
-
 import span.types.{file_id_new};
-
 import syntax.parser.{parse_module_with_mode};
-
 import verify.fptaylor.interval_base.{RatInterval};
-
 import verify.proof_kernel.{kernel_law_context_new};
-
 import zedc.abi_and_proof.{AbiArgs, AbiDumpArgs, cmd_abi_pure};
-
 import zedc.abi_and_proof.artifact.{default_proof_path, proof_schema};
-
 import zedc.abi_and_proof.bundle.{proof_cache_key_for, subjects_new};
-
 import zedc.abi_and_proof.cost.{CheckCostFacets, CheckMemoryContract, CheckedCostFn, checked_fn_to_cert};
-
 import zedc.abi_and_proof.goals.{Goal, goal_witness_bytes, lower_contract_goals};
-
 import zedc.abi_and_proof.numeric.{
   ApproxSpec,
   LoweredNode,
@@ -43,31 +26,18 @@ import zedc.abi_and_proof.numeric.{
   lowered_to_fptaylor,
   spec_to_budget,
 };
-
 import zedc.agent_commands.{parse_param_spec, render_skills_list_pure};
-
 import zedc.commands.{format_json_error_payload, normalize_top_level_format_args};
-
 import zedc.cover_and_ports.{audit_zir_ports, render_ports_json};
-
 import zedc.cover_and_ports.probes.{owners_of};
-
 import zedc.cover_and_ports.runtime.{collect_failure_exits, count_gamma_nodes, render_cover_report};
-
 import zedc.diff_commands.{compute_semantic_diff, render_diff_json};
-
 import zedc.doc_commands.{collect_public_doc_items, render_doc_json};
-
 import zedc.gpu_commands.{admit_karatsuba_cert, is_mlir, target_id, zir_has_float_ops};
-
 import zedc.info_and_test.{collect_mutation_sites, target_triple_for};
-
 import zedc.info_and_test.harness.{plan_test_harness};
-
 import zedc.info_and_test.property.{PropertyOptions, integer_samples_new, run_property_trials};
-
 import zedc.info_and_test.runner.{case_selected, tally_suite_report};
-
 import zedc.info_and_test.verdict.{
   cache_options_default,
   unit_keys_build,
@@ -77,39 +47,22 @@ import zedc.info_and_test.verdict.{
   verdict_cache_write,
   verdict_checksum_for,
 };
-
 import zedc.inspect_commands.{ExplainArgs, TargetsArgs, cmd_explain_pure, cmd_targets_pure};
-
 import zedc.lsp_commands.{lsp_handle_message, lsp_reflow_comment, lsp_serve_transcript, lsp_server_new};
-
 import zedc.lsp_json.{full_doc_end_position, read_lsp_frame_at, write_lsp_frame_str};
-
 import zedc.merge_driver.{merge_three_way_sources, render_merge_json};
-
 import zedc.pkg_commands.{format_check_summary, parse_remark_filter, resolve_build_target};
-
 import zedc.protocol_commands.{extract_json_id, handle_kernel_msg, handle_mcp_request};
-
 import zedc.repl.{ReplArgs, repl_run_transcript};
-
 import zedc.repl.cli.{route_augmented_cli};
-
 import zedc.repl.native.{check_heap_zero, is_runtime_failure_name};
-
 import zedc.repl.session.{ReplQueryEntry, repl_session_new};
-
 import zedc.rewrite_commands.{equiv_status_label, render_rewrite_json};
-
 import zedc.zedc_entry.{zedc_entry_smoke};
-
 import zedc.zedc_lib.{command_wants_json, run_cli_pure};
-
 import zedc.zedc_lib_parse.{parse_cli_args};
-
 import zedc.zedc_lib_types.{lookup_subcommand_kind};
-
 import zedc.zedc_main.{zedc_main_run};
-
 import zir.ir.{zir_module_new};
 
 /// Exercises CLI parsing, format normalization, `zedc_main`, `explain`, `targets`, `pkg`, and `rewrite`.

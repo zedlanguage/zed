@@ -5,20 +5,15 @@
 //! sub-matchers to `tuple_parts.zed` and component partitioning to `tuple_groups.zed`).
 
 import domains.injective.affine_peel.{fill_ints};
-
 import domains.injective.eval_verify.{
   OptCollision,
   dropped_or_refuse,
   opt_collision_none,
   verify_collision_pair,
 };
-
 import domains.injective.expr_coords.{referenced_active_coords};
-
 import domains.injective.packing_stride.{OptOutcome};
-
 import domains.injective.tuple_groups.{MultiGroup, partition_component_groups};
-
 import domains.injective.tuple_parts.{
   flatten_tuple,
   try_euclidean_unpack,
@@ -27,7 +22,6 @@ import domains.injective.tuple_parts.{
   try_tuple_permute,
   wrap_residue,
 };
-
 import domains.injective.types.{
   CheckMode,
   CollisionCounterexample,

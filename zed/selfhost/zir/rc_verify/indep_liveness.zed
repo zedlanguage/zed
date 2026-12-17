@@ -7,17 +7,11 @@
 //! verification. The region tree, Euler tour and lifting table live in `zir.rc_verify.indep_tree`.
 
 import zir.ir.{Region, ZirModule, zir_node_inputs};
-
 import zir.rc_model.{RcOp};
-
 import zir.rc_verify.base.{VerifyExt, verify_ext_else_shells_for_region, verify_ext_moved_outer_for};
-
 import zir.rc_verify.indep_tree.{IndepTree, indep_lift_to, indep_tree_build, map_list_get, map_list_push};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.arr.{get_bool, get_int, sort_dedup_ints, sort_ints};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Independently computed region postorder, lifting tree, Euler-tour use index, and per-region outer capture

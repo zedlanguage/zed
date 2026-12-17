@@ -6,27 +6,16 @@
 //! synthesis APIs.
 
 import verify.fptaylor.cert;
-
 import verify.fptaylor.cert_dec;
-
 import verify.fptaylor.cert_enc;
-
 import verify.fptaylor.fixed;
-
 import verify.fptaylor.fixed_base;
-
 import verify.fptaylor.format;
-
 import verify.fptaylor.interval;
-
 import verify.fptaylor.model;
-
 import verify.fptaylor.taylor;
-
 import verify.fptaylor.taylor_check;
-
 import hash.digest.{Digest};
-
 import num.rat.{Rat};
 
 /// Re-export of [format.OptInt].

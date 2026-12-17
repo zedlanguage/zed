@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/arrow_names/expr_shapes.rs
 
 import check.arrow_names.{arrow_shape_is_none, join_arrow_shapes};
-
 import check.arrow_names.dispatch.{expected_indirect_call_arg_types, match_labeled_sig_arg_types};
-
 import check.arrow_names.sites.{check_direct_call_arrow_shapes, resolve_expr_shape, set_expected_expr_shape};
-
 import check.arrow_names.slots.{assign_sig_slots};
-
 import check.env.{type_env_binder_def};
-
 import check.s5a_core.arr.{s5a_set_bool};
-
 import check.s5a_core.types.{CheckInputs, FnSig, ResolvedCallArg, TypeEnv};
-
 import check.s5a_core.types_aux.{ArrowNameShape};
-
 import check.s5a_core.types_ops.{resolved_view_expr, resolved_view_overload};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{CallArg, FieldUpdate, Param, RecordField};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Attaches expected parameter/return `ArrowNameShape` when entering a lambda expression.

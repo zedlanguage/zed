@@ -9,7 +9,6 @@ import syntax.format.comment_reflow_pred.{
   strip_blockquote_depth,
   strip_comment_body,
 };
-
 import syntax.format.text_util.{split_unicode_ws};
 
 /// Classifies a comment's anchor kind (`0` verbatim, `1` `//`, `2` `///`, `3` `//!`) and prefix.

@@ -6,15 +6,10 @@
 //! `rc_outcomes_join`. Rust `BTreeSet<SymId>` becomes a `SymId` array sorted by `raw`.
 
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{get_bool};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{OptRegionId};
-
 import zir.rc_outcomes_atoms.{AtomSet, sym_set_contains, sym_set_from};
-
 import zir.rc_outcomes_join.{region_may_emit};
 
 /// Joins `body`, arm handler, and optional default-arm `Present` atom sets across an `ElseHandle` node in

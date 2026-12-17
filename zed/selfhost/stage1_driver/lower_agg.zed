@@ -1,19 +1,12 @@
 //! Non-recursive helpers for structs, `[T]` arrays, field projection, and bounds-checked indexing.
 
 import bytes_util.{gi};
-
 import intern.interner.{SymId, interner_resolve_or_empty};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import stage1_driver.ir_build.{irb_const_i64, irb_load_i64};
-
 import stage1_driver.lower_builtins_ext.{lower_any_index, reorder_atom_args, try_lower_any_field};
-
 import stage1_driver.rc_lower.{
   emit_alloc_words_rc,
   emit_load_typed_word,
@@ -22,9 +15,7 @@ import stage1_driver.rc_lower.{
   emit_temp_words_buf,
   unwrap_tagged_container_hit,
 };
-
 import stage1_driver.rc_meta.{s1_type_word_is_rc, s1_types_rc_flags, WORD_BYTES};
-
 import stage1_driver.lower_box.{
   box_val_to_word,
   coerce_and_box_word,
@@ -37,17 +28,11 @@ import stage1_driver.lower_box.{
   unbox_word_to_val,
   val_type_of,
 };
-
 import stage1_driver.lower_rt_coll.{finish_val_prop};
-
 import stage1_driver.lower_surface.{lower_map_index, try_lower_arr_surface_prop};
-
 import stage1_driver.lower_frames.{AggVal, Emit, LowerRo, LowerVal};
-
 import stage1_driver.lower_util.{expect_int_vreg};
-
 import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_merge};
-
 import stage1_driver.types.{CompileErr, StructLayout, err_check, err_lower, parse_int_lit};
 
 /// Sentinel value indicating no static constant element was found.

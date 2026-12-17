@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/taint/sink_unresolved.rs
 
 import check.taint.env_arena_a.{ResolvedCallArg, mapped_arg_slot_plain};
-
 import check.taint.hof_carry.{apply_captured_outer};
-
 import check.taint.lattice_a.{taint_set_clean, taint_set_join};
-
 import check.taint.param_mask.{
   outer_captures_empty,
   outer_captures_join,
@@ -17,13 +14,9 @@ import check.taint.param_mask.{
   param_mask_is_empty,
   param_mask_union,
 };
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{TaintSummary, taint_summary_clean, taint_summary_effective};
-
 import check.taint.sink_unresolved_b.{map_hof_callback_param_slots};
-
 import check.taint.transfer_a.{
   TaintVal,
   extract_secret_subset,
@@ -31,9 +24,7 @@ import check.taint.transfer_a.{
   taint_val_effective,
   taint_val_from_set,
 };
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
 
 /// Evaluates base return taint for a dispatched HOF callback [tid].

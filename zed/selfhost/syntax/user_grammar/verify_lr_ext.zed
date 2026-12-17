@@ -6,9 +6,7 @@
 //! emission-disjointness verification over guarded left-recursive SCCs.
 
 import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_union};
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
-
 import syntax.user_grammar.verify_rule_index.{RuleIndex, push_expr_slice, rule_index_lookup};
 
 /// Computes the leading `FIRST` character set and nullability of sequence [tail].

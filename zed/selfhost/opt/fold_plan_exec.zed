@@ -10,13 +10,9 @@
 //! - [neumaier_f64_tree_finish] preserves `-0.0` whenever `sum` is non-finite or `comp == 0.0`.
 
 import num.float.{CANON_F64_NAN_BITS, f64_from_bits};
-
 import opt.fold_plan.{FoldPlan, FoldPlanError, MonoidOp};
-
 import opt.fold_plan_exact.{exact_f64_identity, exact_f64_push, exact_f64_to_f64};
-
 import opt.fold_plan_exec_neumaier as neu;
-
 import opt.fold_plan_exec_neumaier.{
   NeumaierF64Tree,
   NeumaierPair,
@@ -27,13 +23,9 @@ import opt.fold_plan_exec_neumaier.{
   get_f64,
   set_f64,
 };
-
 import opt.fold_plan_exec_tree as tree_exec;
-
 import opt.fold_plan_exec_tree.{FoldExecError, FoldVal, OptFoldVal};
-
 import opt.fold_plan_f32 as f32_exec;
-
 import opt.fold_plan_f32.{OptF32};
 
 /// Optional `f64` value avoiding mixed `HeapRc | #none` signatures.

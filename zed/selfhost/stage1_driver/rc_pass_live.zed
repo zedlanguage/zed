@@ -4,7 +4,6 @@
 //! Pure module (`PortCaps = []`). Shared helper for [stage1_driver.rc_pass_emit].
 
 import bytes_util.{gi};
-
 import ir.{
   IR_BR_IF,
   IR_CALL,
@@ -22,13 +21,9 @@ import ir.{
   IR_CMP,
   IR_NEG,
 };
-
 import stage1_driver.ir_build.{IrBuilder};
-
 import stage1_driver.lower_frames.{ExtPool};
-
 import stage1_driver.rc_meta.{RC_INT, RC_NONE, rt_call_rc_sig};
-
 import stage1_driver.rc_pass.{RcAnalysis};
 
 /// Returns a typed empty `Set(int)`.

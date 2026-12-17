@@ -4,40 +4,25 @@
 //! Mirrors: crates/zed-stage/src/intrinsics_stage.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import stage.core_arr.{int_set_from_list};
-
 import ds.id as dsid;
-
 import intern.interner.{StringInterner, interner_intern, interner_resolve_or_empty};
-
 import zir.arr.{get_int};
-
 import zir.intrinsics.{IntrinsicId};
-
 import zir.intrinsics_tiers.{CpuTierSpec, TierVariantEntry, cpu_tier_baseline, target_arch_host};
-
 import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
-
 import zir.ir.{ZirModule, zir_is_cryptosafe_func};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.tree_shake.{tree_shake_with_rc, ts_roots_entry_and_exported, ts_roots_explicit};
-
 import zir.tree_shake.types.{TreeShakeStats};
-
 import stage.intrinsics_stage.clone_fn.{clone_func_for_tier, specialize_func_body_in_place};
-
 import stage.intrinsics_stage.clone_kind.{SideTableIndex, side_table_index_build};
-
 import stage.intrinsics_stage.scan.{
   build_intrinsic_map,
   prune_native_only_fallbacks,
   scan_func_intrinsics,
   tier_lowers_intrinsic_natively_impl,
 };
-
 import stage.p2_core.limits.{StageError};
 
 /// Deterministic report summarizing staging-time intrinsic pruning, multi-tier specialization, and

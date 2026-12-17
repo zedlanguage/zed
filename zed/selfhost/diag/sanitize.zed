@@ -4,9 +4,7 @@
 //! Mirrors `crates/zed-diag/src/sanitize.rs` 1-to-1.
 
 import span.source_file.{bytes_utf8_slice};
-
 import span.utf8.{ceil_char_boundary, floor_char_boundary};
-
 import diag.text_util.{
   join_str_chunks,
   int_to_hex_upper,
@@ -15,7 +13,6 @@ import diag.text_util.{
   scalar_to_str,
   utf8_decode_at,
 };
-
 import diag.unicode_width.{display_cell_width};
 
 local K = {

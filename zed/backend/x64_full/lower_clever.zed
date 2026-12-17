@@ -4,7 +4,6 @@
 //! detection, and straight-line exact-width store-to-load forwarding into a single `O(B + N)` plan.
 
 import bytes_util.{append_ints, fill_ints, gi, si};
-
 import clever_opt.{
   OPT_K,
   X64EarlyReturnPlan,
@@ -14,17 +13,11 @@ import clever_opt.{
   x64_detect_early_return_prefix,
   x64_lower_if_conv,
 };
-
 import inst.{OP, REG, inst_mem, mk_inst};
-
 import ir.{IR, IrFunc, RegAllocPlan};
-
 import lower_ops.{LOWER_OPT_FLAG, lower_dyn_urem_pow2_op, lower_int_op, lower_signed_bounds_guard_8_op};
-
 import superopt_peephole_core.{X64SuperoptAna, try_lower_x64_superopt_core};
-
 import par_copy.{emit1, load_gpr, store_gpr};
-
 import x64_enc_consts.{WIDTH};
 
 /// Sentinel and arity constants for CFG if-conversion detection.

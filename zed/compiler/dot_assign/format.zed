@@ -45,7 +45,6 @@ import dot_assign.model.{
   da_push_slice,
   da_slice_eq,
 };
-
 import dot_assign.syntax.{da_parse_module};
 
 /// Appends literal ASCII byte slice [bs] onto output buffer [o].

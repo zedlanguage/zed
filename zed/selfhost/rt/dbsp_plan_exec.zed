@@ -5,9 +5,7 @@
 //! rolled-back handle together with the error, so committed state is always bit-identical to the last commit.
 
 import rt.dbsp.{DbspError};
-
 import rt.dbsp_plan.{CompiledDbspPlan, JoinOp, PlanOp};
-
 import rt.dbsp_plan_ops.{
   NodeState,
   Staged,
@@ -26,13 +24,9 @@ import rt.dbsp_plan_ops.{
   staged_integrate,
   staged_new,
 };
-
 import rt.zset.{zbatch_from_unsorted};
-
 import rt.zset_trace.{zentries_append};
-
 import rt.zset_ops.{zbatch_add};
-
 import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
 
 /// Decision of a cooperative abort hook after each staged node.

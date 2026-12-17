@@ -6,7 +6,6 @@
 //! elision checks.
 
 import verify.egraph_verify.policy.{CertPat, CertPatNode, VerifiedCustomRule};
-
 import verify.egraph_verify.term.{
   CertNode,
   TotalityFact,
@@ -15,11 +14,8 @@ import verify.egraph_verify.term.{
   cert_unary_tag,
   max_cert_arity,
 };
-
 import verify.egraph_verify.uf.{TermAnalysis};
-
 import num.rat.{rat_eq};
-
 import zir.arr.{contains_int, get_bool, get_int};
 
 /// Maximum number of explicit backtracking frames spawned for 2-arg `AcMulti` symmetry.

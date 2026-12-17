@@ -4,7 +4,6 @@
 //! allocation bytes from `n` to `8 * n`.
 
 import ode.{odeint_rk4};
-
 import transforms.{get_f64, scan_f64, vmap_f64};
 
 /// Builds a deterministic `[f64]` vector of length [n].

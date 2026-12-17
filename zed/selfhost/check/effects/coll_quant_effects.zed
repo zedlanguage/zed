@@ -5,28 +5,19 @@
 //! Mirrors: crates/zed-check/src/effects/coll_quant_effects.rs
 
 import check.effects.cryptosafe_bind.{CryptoScan};
-
 import check.effects.cryptosafe_prop.{expr_secret_mask};
-
 import check.effects.par_bool_diag.{
   EffectSiteKind,
   OperandEffectTrace,
   emit_cryptosafe_full_scan_note,
   emit_par_bool_effect_error,
 };
-
 import check.s3_core.env.{CheckEnv, ResolvedView, rv_expr_resolution};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_count, arena_expr_span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{ParBoolOp};
-
 import syntax.ast.ids.{ExprId};
 
 /// Quantifier effect entry supplied by the typechecker for parallel effect validation.

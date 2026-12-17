@@ -12,7 +12,6 @@ import check.gen.boundary_sym_parse.{
   set_pax,
   subtract_sym_box,
 };
-
 import check.gen.boundary_types.{
   MultiDimObligation,
   SymAxisInterval,
@@ -21,19 +20,12 @@ import check.gen.boundary_types.{
   sym_ep_const,
   sym_ep_shift,
 };
-
 import domains.constraint.{VarId, utvpi_diff, utvpi_lower, utvpi_upper};
-
 import domains.utvpi.{UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.ids.{ExprId};
 
 /// Multi-dimensional (or 1D symbolic) boundary box with `SymAxisInterval` bounds.

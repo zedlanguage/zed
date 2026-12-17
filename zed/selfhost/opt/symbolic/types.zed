@@ -9,9 +9,7 @@
 //! `FloatRealLaws`; a refusal with tag `0` means success. Complexity: $O(1)$ for every constructor and query.
 
 import hash.digest.{Digest, digest_zero};
-
 import num.int.{DEFAULT_POW_MAX_BITS};
-
 import zir.facts.{ZirType};
 
 // --- Constants & Scalar Carriers (`SymCarrier`) ---

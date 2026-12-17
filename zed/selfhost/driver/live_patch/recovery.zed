@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/live_patch/recovery.rs (`design/05-08 §4.3`, `design/05-09 §4(3)`).
 
 import driver.live_patch.code_table.{LiveCodeTable, code_table_pin_epoch, code_table_resolve_callable};
-
 import driver.live_patch.stack_osr.{
   LiveFrame,
   LiveStackSnapshot,
@@ -18,7 +17,6 @@ import driver.live_patch.stack_osr.{
   live_frame_release_all_words,
   live_frame_release_locals_only,
 };
-
 import driver.live_patch.types.{
   Epoch,
   IrreversibleEffectPolicy,
@@ -28,9 +26,7 @@ import driver.live_patch.types.{
   RecoveryTier,
   SandboxedReplayHost,
 };
-
 import hash.digest.{Digest, digest_eq};
-
 import resolve.deps.text.{int_to_str};
 
 /// Bundled read-only recovery inputs for [recover_paused_stack].

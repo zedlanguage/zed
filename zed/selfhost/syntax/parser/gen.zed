@@ -9,21 +9,13 @@
 //! whose name turned out to have an `initial`.
 
 import intern.interner.{SymId, interner_intern, interner_resolve};
-
 import span.types.{Span, span_new};
-
 import syntax.token.{Token};
-
 import syntax.error_payload.{SyntaxErrorBreakWithValue, SyntaxErrorDotOnStateUpdate, SyntaxErrorLocalInitial};
-
 import syntax.ast.{arena_alloc_expr, arena_alloc_stmt, arena_expr_span};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.ast.expr.{ExprLoop, ExprMutMethodCall, ExprWithFacet};
-
 import syntax.parser.core.{LoopFrame, Parser, is_dot_assign};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -39,11 +31,8 @@ import syntax.parser.core_cursor.{
   prev_span,
   push_error,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{sync_to_block_start};
-
 import syntax.parser.gen_index.{expect_semi_or_sync};
 
 /// Parses `loop [t] { ... }` (`syntax.peg:236`).

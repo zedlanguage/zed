@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/memory_plan_ops.rs
 
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import zir.memory_plan.{
   NodeElisionPlan,
   StaticCard,
@@ -17,11 +14,8 @@ import zir.memory_plan.{
   static_card_join,
   static_card_tag,
 };
-
 import zir.rc_borrow_init.{borrow_value_needs_rc};
-
 import zir.rc_model.{RcOp};
-
 import zir.rc_plan.{OwnershipMode};
 
 local K = { #drop_mask_bits -> 64, #min_shared_rc -> 2 };

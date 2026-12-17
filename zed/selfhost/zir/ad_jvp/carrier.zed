@@ -5,11 +5,8 @@
 //! so the reverse-mode pass can share it.
 
 import zir.ad_jvp.shared.{attach_not_diff_atom};
-
 import zir.ad_jvp.shared_ty.{record_field_names, split_tail_types, zip_rec_fields, zir_type_eq};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import intern.interner.{SymId, sym_id};
 
 /// Explicit work frame for strictly iterative [tangent_zir_type] projection.

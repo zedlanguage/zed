@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/approx/spec.rs
 
 import check.inexact.lattice_a.{ApproxBounds, PrecisionLevel, approx_bounds_new};
-
 import check.shared_s1.error_bounds_a.{CheckedApproxSite, NumericCarrier};
-
 import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_new};
-
 import num.rat.{Rat, rat_abs, rat_add, rat_mul, rat_zero};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// ASCII byte for hash (`#`).

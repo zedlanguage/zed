@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/order/check_slice.rs
 
 import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
-
 import check.order.check_helpers.{check_key_slice_bounds};
-
 import check.order.check_slice_a.{
   OrderCallCtx,
   extract_slice_key_cb,
@@ -16,7 +14,6 @@ import check.order.check_slice_a.{
   slice_result_type,
   wrap_order_atoms,
 };
-
 import check.order.field_alg.{
   is_callable_arg,
   is_int_at_most_one,
@@ -24,7 +21,6 @@ import check.order.field_alg.{
   preserve_recv_key_type,
   slice_span_text,
 };
-
 import check.order.lattice_a.{
   OrderKeyId,
   order_key_eq,
@@ -32,23 +28,14 @@ import check.order.lattice_a.{
   order_key_is_identity,
   seq_order_is_trivial,
 };
-
 import check.order.slice_diag.{SliceByKeyDiagCtx, range_slice_plan_positional};
-
 import check.shared_s1.typed_ctx.{ResolvedCallArg};
-
 import diag.bag.{diag_bag_push};
-
 import diag.model.{diag_error};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_finite_range};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{arena_is_subtype};
 
 /// Checks `.sliceByKey(...)` order precondition and records a `RangeSlicePlan`.

@@ -11,19 +11,12 @@ import check.arrow_names.{
   check_arrow_name_compat,
   shape_from_fn_sig,
 };
-
 import check.arrow_names.sites.{call_ast_args, resolve_call_arg_shape, resolve_expr_shape};
-
 import check.arrow_names.slots.{assign_named_slots, emit_slot_error_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.arr.{s5a_set_bool, s5a_set_int};
-
 import check.s5a_core.arrow_ambig.{arrow_emit_ambig_by_names, arrow_sym_lists_eq};
-
 import check.s5a_core.env_ops.{peel_mu_head};
-
 import check.s5a_core.types.{
   CallSite,
   CheckInputs,
@@ -33,25 +26,15 @@ import check.s5a_core.types.{
   ResolvedCallArg,
   TypeEnv,
 };
-
 import check.s5a_core.types_aux.{ArrowNameMismatch, ArrowNameShape};
-
 import check.s5a_core.types_ops.{resolved_view_overload};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId, OverloadSetId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.subtype.{arena_is_subtype};
 
 /// Resolves slot assignments for a single-arrow indirect call (`cb(b: 2, a: 1)`), recording

@@ -3,15 +3,12 @@
 //! Mirrors: crates/zed-check/src/store_schema/migration.rs
 
 import check.s5b_core.ports_meta.{StoreBackendKind};
-
 import check.store_schema.migration_checks.{
   check_column_evolution,
   check_primary_key_evolution,
   check_unique_index_evolution,
 };
-
 import check.store_schema.migration_plan.{index_plan_steps};
-
 import check.store_schema.types.{
   MigrationChange,
   MigrationChangeKind,
@@ -23,15 +20,10 @@ import check.store_schema.types.{
   e_store_migration_breaking,
   sym_name,
 };
-
 import check.store_schema.validate.{validate_store_schema};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_node.{TypeArena};
 
 /// ASCII codepoint for `'0'`.

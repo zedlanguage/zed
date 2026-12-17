@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/rt_par_fold.rs
 
 import codegen.rt_join_seq.{extract_seq_words_res};
-
 import codegen.rt_owned.{int_to_word_with_atom, word_to_int};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.word.{Word, word_atom, word_int, word_unit};
-
 import zir.par_fold_flags.{
   par_fold_op_add,
   par_fold_op_bit_and,

@@ -9,11 +9,8 @@
 //! `r8_selfhost_port_syntax_format_scaling`.
 
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
-
 import syntax.ast.gen.{primed_base_of};
-
 import syntax.format.comment_reflow.{prepend_blockquote, reflow_comment_block};
-
 import syntax.format.text_util.{join_balanced, repeat_spaces, trim_end_hs};
 
 /// Reflow line width matching Zed canonical formatter column limit.

@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/gen/boundary.rs
 
 import check.effects.idempotent.{compose_effect_sequence, effect_op_write};
-
 import check.effects.idempotent_compose.{EffectOpNode, IdempotentWriteSummary};
-
 import check.effects.idempotent_ops.{check_dce_cannot_elide_idempotent_write};
-
 import check.effects.idempotent_plan.{CoalesceStep, plan_adjacent_write_coalescing};
-
 import check.gen.boundary.{check_1d_boundary_collisions, check_1d_boundary_coverage};
-
 import check.gen.boundary_types.{Boundary1D, PiecewiseDomain, SelfRead1D};
-
 import check.gen.disjoint.{check_piecewise_disjointness};
-
 import hash.digest.{digest_from_bytes};
-
 import span.types.{span_synthetic};
 
 /// Fixture holding `n` disjoint 1D boundary intervals and `n` covered self-reads.

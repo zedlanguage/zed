@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-syntax/src/token.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
 
 /// All 36 reserved keywords defined by `zed/grammar/lexical.peg`.

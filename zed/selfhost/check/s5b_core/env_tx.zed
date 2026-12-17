@@ -3,16 +3,13 @@
 //! Mirrors: crates/zed-check/src/lib.rs
 
 import check.ops_num.{type_to_scalar_domain};
-
 import check.s5b_core.env.{TypeEnv, TypedUnit};
-
 import check.s5b_core.types_base.{
   DeadBranchReason,
   dead_branch_clear_tracked,
   dead_branch_record_tracked,
   dead_branch_table_is_empty,
 };
-
 import check.tx.{
   TrialTx,
   TxMark,
@@ -25,17 +22,11 @@ import check.tx.{
   tx_rollback,
   tx_rollback_narrowings,
 };
-
 import diag.bag.{diag_bag_extend, diag_bag_new, diag_bag_sort_and_dedup};
-
 import domains.product_scalar.{ScalarDomain};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Returns `true` when [env] is inside an active speculative transaction.

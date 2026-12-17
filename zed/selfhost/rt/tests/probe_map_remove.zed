@@ -1,15 +1,10 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
-
 import rt.heap_tags.{obj_tag_pmap};
-
 import rt.pmap_node.{heap_alloc_pmap_node_owned, heap_alloc_tree_wrapper};
-
 import rt.pmap_query.{AvlPathResult};
-
 import rt.pmap_remove.{heap_remove_at_path};
-
 import rt.word.{word_int, word_unit};
 
 /// Removes a key from a one-node tree and observes the returned value and release count.

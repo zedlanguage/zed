@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/lib.rs
 
 import check.match_check.{complete_match_arm, finish_match, prepare_match_arm, start_match};
-
 import check.narrow_core.{apply_var_cmp_const, flip_cmp, negate_cmp};
-
 import check.narrow_float.{try_narrow_float_cmp};
-
 import check.narrow_union.{try_narrow_const_cmp};
-
 import check.record_ctor.{build_with_tree};
-
 import check.s5b_core.env.{env_effective_type, env_new};
-
 import check.s5b_core.env_tx.{env_set_def_type};
-
 import check.struct_import.collect.{
   scoped_struct_map_bind,
   scoped_struct_map_get,
@@ -24,21 +17,13 @@ import check.struct_import.collect.{
   scoped_struct_map_pop,
   scoped_struct_map_push,
 };
-
 import ds.id.{int_to_str};
-
 import intern.interner.{interner_intern, interner_new};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.expr_ops.{FieldUpdate};
-
 import types.arena_ctors.{arena_int_interval};
-
 import types.print.{format_type};
-
 import domains.interval.{iv_from_i64};
 
 /// Probes `apply_var_cmp_const` integer narrowing (`x >= lo` and `x != hole`) and unreachability.

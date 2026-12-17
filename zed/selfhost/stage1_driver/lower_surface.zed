@@ -6,17 +6,11 @@
 //! `**` exponentiation, and `in`/`not in` membership checks.
 
 import inst.{CC_E, CC_NE};
-
 import ir.{IR_AND, IR_CMP, IR_OR, IR_SUB, TY_I64};
-
 import bytes_util.{gi};
-
 import syntax.ast.expr.{Expr, ExprParBool};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
-
 import stage1_driver.lower_box.{
   box_val_to_word,
   emit_rt_call,
@@ -27,9 +21,7 @@ import stage1_driver.lower_box.{
   val_type_of,
   s1_map_key_kind,
 };
-
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine, TupleElemsFrame};
-
 import stage1_driver.lower_surface_ext.{
   lower_char32_tagged,
   resolve_builtin_fn_ident,
@@ -38,13 +30,9 @@ import stage1_driver.lower_surface_ext.{
   try_lower_arr_prop_ext,
   try_lower_str_prop_ext,
 };
-
 import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
-
 import stage1_driver.lower_util.{expect_int_vreg, lower_val_type};
-
 import stage1_driver.s1_types.{S1Type, atom_tag_id};
-
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
 /// Maximum argument count accepted by `scan` (init, fn, optional step).

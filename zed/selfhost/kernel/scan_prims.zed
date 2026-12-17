@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-kernel/src/scan_prims.rs
 
 import kernel.coll_seq_prims.{clamp_slice_bounds};
-
 import kernel.coll_store.{CollRes, CollStore, coll_from_val_res};
-
 import kernel.error.{
   BuiltinAtoms,
   KernelError,
@@ -27,26 +25,18 @@ import kernel.error.{
   opt_val_none,
   opt_val_some,
 };
-
 import kernel.prim.{eval_prim_scalar};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.reduce.{
   CanonicalTreeFold,
   canonical_tree_fold_current_prefix_with,
   canonical_tree_fold_new,
   canonical_tree_fold_push_with,
 };
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_types.{IntRange, ValArena, ValId, val_bool, val_get, val_i64, val_int, val_is_atom};
-
 import num.int.{I64_MAX, int_add, int_one};
-
 import num.int.convert.{int_to_i64};
 
 /// Exclusive prefix-scan direction flag.

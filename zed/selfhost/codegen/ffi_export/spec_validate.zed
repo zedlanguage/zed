@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export/spec_validate.rs
 
 import codegen.c_abi.target.{is_valid_alignment};
-
 import codegen.c_abi.types.{CTypeArena, c_type_arena_get};
-
 import codegen.ffi_export.spec.{
   ExportFnSpec,
   ExportModuleSpec,
@@ -15,7 +13,6 @@ import codegen.ffi_export.spec.{
   export_param_plain,
   max_dlpack_rank,
 };
-
 import codegen.s1_core.str_util.{binary_search_str, is_ascii_upper, is_c_ident_continue, is_c_ident_start};
 
 /// First half of sorted reserved ISO C11/C++23 keyword table (`_Alignas..=mutable`).

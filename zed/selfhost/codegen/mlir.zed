@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-codegen/src/mlir.rs
 
 import codegen.mlir.emit_mlir.{emit_mlir_forks, emit_mlir_module};
-
 import codegen.mlir.graph.{mlir_build_program};
-
 import codegen.mlir.primitive.{MlirLowerError};
-
 import codegen.mlir.runtime.{mlir_runtime_host, mlir_runtime_operations};
-
 import codegen.mlir.tools.{
   MlirToolStep,
   ScratchPlan,
@@ -18,13 +14,9 @@ import codegen.mlir.tools.{
   mlir_translate_step,
   scratch_plan_new,
 };
-
 import codegen.s2_core.abi.{AtomTable};
-
 import codegen.s2_core.bits.{int_str};
-
 import intern.interner.{StringInterner};
-
 import zir.ir.{ZirModule};
 
 /// Complete pure-Zed compilation plan produced for `compile_mlir` (zero ambient OS I/O).

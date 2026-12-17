@@ -13,9 +13,7 @@ import verify.codec.{
   reader_take,
   reader_u32v,
 };
-
 import verify.egraph_verify.error.{EGraphVerifyError, LimitErr};
-
 import verify.egraph_verify.term.{
   CertAcNode,
   CertBinaryNode,
@@ -29,15 +27,10 @@ import verify.egraph_verify.term.{
   max_cert_arity,
   max_cert_terms,
 };
-
 import verify.egraph_verify.term_ops.{canon_f32_bits, canon_f64_bits};
-
 import verify.egraph_verify.types.{CertRewriteSafety, safety_from_tag};
-
 import num.rat.{rat_zero};
-
 import verify.codec_int.{rat_den_zed, rat_new_zed, rat_num_zed};
-
 import zir.bytes.{le_bytes_to_uint};
 
 /// Decoded integer paired with updated [Reader] under [EGraphVerifyError].

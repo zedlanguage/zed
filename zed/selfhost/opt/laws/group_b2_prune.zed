@@ -4,13 +4,9 @@
 //! directly over live `ZirModule`. Split from `group_b2` to keep each file under 500 LOC.
 
 import ds.id.{set_int};
-
 import opt.laws.clone.{node_span};
-
 import opt.laws.guards.{debug_filter_allows, is_pure_total_node, proved_nonzero_int_witness};
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_can_accept_linear,
@@ -18,19 +14,12 @@ import opt.laws.index_batch.{
   batch_mark_dead,
   batch_record_fire,
 };
-
 import opt.laws.linear.{prove_nonzero_int};
-
 import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import verify.cert.{OptLinearWitness};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
 
 /// Decrements `uses[vid]` saturating at zero when [vid] is in bounds.

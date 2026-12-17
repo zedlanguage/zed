@@ -4,45 +4,25 @@
 //! Mirrors: crates/zed-driver/src/incremental_session_graph.rs
 
 import driver.agent_ast_walk.{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
-
 import driver.agent_handles.{extract_decl_entries, module_interface_fingerprint, unwrap_annotated};
-
 import driver.agent_handles_fmt.{describe_decl};
-
 import driver.dirty_cone.{DirtyConeError};
-
 import driver.dirty_cone.graph.{fh_write_u8};
-
 import driver.dirty_cone.stage.{stage_hash_int_val};
-
 import driver.s1_core.sort.{sort_strs};
-
 import driver.s1_core.text.{dec_str};
-
 import hash.digest.{Digest, digest_from_bytes};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-
 import rt.memo.{FactAddr};
-
 import rt.memo.framing.{framing_tags, str_to_utf8_bytes};
-
 import rt.memo.hasher.{FactDomain, fact_hasher_finish, fact_hasher_new, fact_hasher_write_len};
-
 import span.source.{source_map_get, source_map_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.format.{format_module};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// One unit registered in an `IncrementalWorkspaceSession`.

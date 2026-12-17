@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-zir/src/hash_region.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.sort_util.{sort_digests};
-
 import zir.hash.util.{is_order_sensitive, module_fact, module_inputs, module_outputs};
-
 import zir.hash_facts.{hash_region_kind};
-
 import zir.hash_facts_core.{hash_edge_fact};
-
 import zir.hash_region_state.{RegionHasher, hash_opt_keypath, lookup_scoped_value};
-
 import zir.ir.{Region};
-
 import zir.keypath_hash.{outputs_keypath_deps};
-
 import ds.id.{set_int};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import zir.arr.{concat_ints};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Domain tag opening every region digest (`TAG_REGION`).

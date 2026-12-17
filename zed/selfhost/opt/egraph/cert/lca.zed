@@ -11,13 +11,9 @@
 //! extraction.
 
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_proof_edges};
-
 import opt.egraph.proof_log.{ProofEdge, ProofStep, proof_edge_empty, proof_step_empty};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
 
 /// Sentinel component id marking an unvisited vertex during spanning-forest construction (`-1`).

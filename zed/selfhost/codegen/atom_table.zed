@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/atom_table.rs
 
 import codegen.s1_core.bytes_util.{push_u32_le};
-
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, interner_intern};
 
 /// Built-in failure and structural atom IDs used by JIT and AOT compiled code (`168` bytes LE).

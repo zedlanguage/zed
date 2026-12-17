@@ -1,7 +1,6 @@
 //! Pure-Zed unit tests and negative controls for `zed/backend/x64_full/clever_opt.zed` (`PortCaps = []`).
 
 import bytes_util.{gi};
-
 import clever_opt.{
   X64IfConvSpec,
   x64_analyze_store_to_load,
@@ -12,15 +11,10 @@ import clever_opt.{
   x64_lower_if_conv,
   x64_lower_signed_bounds_guard_8,
 };
-
 import decode.{decode_stream};
-
 import inst.{CC, OP, REG};
-
 import ir.{IR, IrFunc, TY};
-
 import regalloc.{regalloc_fn};
-
 import x64_abi_consts.{ABI};
 
 /// Expected counts and return-value constants for clever-opt tests.

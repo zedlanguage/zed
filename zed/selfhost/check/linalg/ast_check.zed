@@ -5,31 +5,18 @@
 //! Mirrors: crates/zed-check/src/linalg/ast_check.rs
 
 import check.linalg.ast_enter_a.{AstLinalgCheckReport, AstLinalgType, ast_linalg_report_empty};
-
 import check.linalg.ast_enter_b.{lower_ast_linalg_type};
-
 import check.linalg.ast_eval.{eval_linalg_body_iter};
-
 import check.shared_s1.effects.{unwrap_decl_id};
-
 import check.tensor.lower_a.{SizeVarScope, size_var_scope_new};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import domains.shapes.unify.{ShapeUnifier, unifier_new};
-
 import domains.units.ext_intern as unit_it_m;
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId};
 
 /// Local alias for unit `StringInterner`.

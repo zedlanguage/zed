@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/gpu.rs
 
 import codegen.atom_table.{AtomTable};
-
 import codegen.gpu.schedule.{GpuFunction, GpuProgram, gpu_emit_device, gpu_unfold};
-
 import codegen.s1_core.bytes_util.{bytes_eq};
-
 import codegen.s1_core.str_util.{fmt_int, is_ascii_digit, str_starts_with};
 
 /// Device artifact format mirroring `zed_codegen::gpu::GpuTarget`.

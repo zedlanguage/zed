@@ -6,21 +6,13 @@
 //! `zir.ir_ops`.
 
 import opt.fold_plan.{FoldCarrier, FoldIdentity, MonoidOp, classify_monoid};
-
 import opt.laws.guards.{is_pure_total_region};
-
 import opt.laws.index.{ModuleIndex, idx_producer};
-
 import opt.laws.op_mask.{node_inputs_arr};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Classified monoid combiner descriptor mirroring `Option<(MonoidSpec, PrimOp)>`.

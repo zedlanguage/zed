@@ -5,49 +5,27 @@
 //! Mirrors: crates/zed-check/src/infer_local_decl.rs
 
 import check.diag.{E_CONTRACT_NOT_BOOL, MismatchDiag, type_mismatch_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.{type_env_bind_scope_sym, type_env_binder_def};
-
 import check.env.tx_ops.{type_env_set_def_type};
-
 import check.infer_decl.order.{invalidate_overload_cache};
-
 import check.infer_local_decl.prepass.{lower_local_callable_sig};
-
 import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.env_ops.{unwrap_annotated_decl};
-
 import check.s5a_core.types.{CheckInputs, FnSig, TypeEnv};
-
 import check.s5a_core.types_aux.{AstTypeId};
-
 import check.s5a_core.types_ops.{resolved_view_decl_def};
-
 import check.typed_holes.{ast_type_hole_id, lower_bind_ann_or_hole};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_type_span};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_ctors.{arena_func};
-
 import types.arena_node.{TypeId};
-
 import types.atoms.{without_atoms};
-
 import types.subtype.{arena_is_subtype};
 
 /// Action returned by [prepare_local_decl] for `check.infer` to schedule iteratively.

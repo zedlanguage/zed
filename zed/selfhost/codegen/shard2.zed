@@ -3,23 +3,14 @@
 //! Unifies all 66 mirrored Shard 2 codegen modules and `s2_core` helpers (`PortCaps = []`).
 
 import codegen.linalg.{linalg_module_smoke};
-
 import codegen.lld_link.{build_link_args, link_config_new, plan_link_executable, safe_cc_path};
-
 import codegen.loop_gen.{classify_loop_exec_plan, loop_gen_plan_verify_digest};
-
 import codegen.loop_gen_body.{compute_loop_body_digest, compute_loop_gen_digest};
-
 import codegen.loop_gen_body_extract.{classify_loop_body_exec_plan, extract_loop_body};
-
 import codegen.loop_gen_body_ssa.{eval_loop_body_ref};
-
 import codegen.loop_gen_emit.{compile_loop_kernel_jit, dump_loop_kernel_clif, emit_loop_kernel_object};
-
 import codegen.loop_gen_exec.{exec_direct_ring_jit, exec_stencil_1d_jit, exec_stencil_1d_step_in_ring};
-
 import codegen.loop_gen_exec_par.{exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_2d_jit};
-
 import codegen.loop_gen_ref.{
   eval_direct_ring_ref,
   eval_edit_distance_ref,
@@ -27,78 +18,49 @@ import codegen.loop_gen_ref.{
   eval_stencil_1d_ref,
   eval_stencil_2d_ref,
 };
-
 import codegen.low_float_emit.{gpu_cap_bit, gpu_cap_contains};
-
 import codegen.low_float_emit.encoders.{emit_cuda_low_float_encoders};
-
 import codegen.math_fast.{classify_prelude_math_func, fast_math_rt_symbol_name};
-
 import codegen.match_gen.{analyze_module_switch_plans, dump_switch_plan_clif, should_use_br_table};
-
 import codegen.match_plan.{collect_switch_chain};
-
 import codegen.match_plan.skip.{is_skippable_pred_node};
-
 import codegen.mlir.{lower_mlir, plan_compile_mlir};
-
 import codegen.obj_emit.{
   aot_config_default,
   check_standalone_elf_summary,
   compiler_symbol_denylist,
   emit_module_object_plan,
 };
-
 import codegen.opt_summary.{summarize_func_opt_stats};
-
 import codegen.par_fork.{
   declare_par_fork_thunks,
   define_par_fork_thunks,
   emit_par_fork_or_dag,
   validate_module_par_fork_policy,
 };
-
 import codegen.proof_opts.{analyze_module_opts};
-
 import codegen.quant_simd.{quant_simd_module_smoke};
-
 import codegen.rt_archive.{archive_output_path, compute_archive_key_from_inputs};
-
 import codegen.rt_arith.{decode_rat_blob, encode_rat_blob, rt_i64_div_euclid, rt_prim_binary, rt_prim_unary};
-
 import codegen.rt_atoms.{decode_atom_payload, encode_atom_payload, rt_record_make, rt_translate_port_word};
-
 import codegen.rt_atoms_hole.{rt_write_hole_slot};
-
 import codegen.rt_cast_str.{rt_cast_to_f64, rt_cast_to_int, rt_cast_to_str, rt_str_lower, rt_str_trim};
-
 import codegen.rt_cli.{
   aot_cli_spec_to_le_bytes,
   build_main_args_record_sim,
   decode_grant_table,
   finish_aot_exit_code,
 };
-
 import codegen.rt_cmp.{format_word_canonical, word_ieee_order, word_surface_eq};
-
 import codegen.scalar_ret.{is_unboxed_scalar_repr};
-
 import codegen.ssa_bytes_fast.{bytes_tag_off};
-
 import codegen.ssa_flat_field_load.{bytes_slice_buf_tag_off};
-
 import codegen.ssa_flat_licm.{max_hoisted_per_theta};
-
 import codegen.ssa_flat_mut.{rec_payload_off};
-
 import codegen.ssa_loop_prealloc.{prealloc_kind_for_repr};
-
 import codegen.ssa_prim_domain.{congruence_divisible_by};
-
 import codegen.ssa_range_opt.{is_redundant_bitmask};
-
 import codegen.ssa_slp.{slp_carrier_lanes};
-
 import codegen.ssa_theta_dispatch.{mut_flat_licm_max_params};
 
 /// Verifies Shard 2 umbrella smoke checks across linalg and quant_simd subsystems.

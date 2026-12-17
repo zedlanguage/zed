@@ -5,37 +5,21 @@
 //! Mirrors: crates/zed-check/src/taint/collect.rs
 
 import check.shared_s1.effects.{push_non_block_children, push_stmt_body_exprs};
-
 import check.shared_s1.struct_table.{UnitStructIndex, unit_struct_index_from_unit};
-
 import check.taint.bind_helpers_a.{collect_bind_decl, record_bind_meta, register_top_expr};
-
 import check.taint.bind_helpers_b.{collect_indexed_decl};
-
 import check.taint.collect_a.{build_param_infos, collect_pat_flow_binds, register_fn};
-
 import check.taint.hof_carry_a.{push_indexed_extra_exprs};
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_intern_node_with_parent};
-
 import check.taint.sink_flow_a.{CallableMeta, sentinel_param_taint_info};
-
 import check.taint.struct_defaults_a.{collect_struct_decl};
-
 import check.taint.transfer_a.{DeclTaintAnnots, extract_decl_taint_annots};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Returns `true` iff [expr] enters a `@cryptosafe` scope via facet or annotation.

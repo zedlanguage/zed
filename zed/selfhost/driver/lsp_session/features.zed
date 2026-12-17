@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-driver/src/lsp_session/features.rs, crates/zed-driver/src/lsp_session/span_lookup.rs
 
 import driver.agent_ast_walk.{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
-
 import driver.agent_handles.{DeclEntry, decl_entry_sentinel};
-
 import driver.live_patch.engine.{LivePatchEngine};
-
 import driver.live_patch.types.{CodeTier};
-
 import driver.lsp_session.features_sort.{
   InlayFact,
   SpanFactEntry,
@@ -22,17 +18,11 @@ import driver.lsp_session.features_sort.{
   sort_span_facts,
   span_fact_sentinel,
 };
-
 import driver.lsp_session.watch.{WatchProbeResult};
-
 import driver.s1_core.text.{dec_str, is_ascii_alpha, is_ascii_digit, str_join, str_slice_byte, str_trim_end};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import span.source_file.{SourceFile};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{DeclId};
 
 /// Structured hover card returned by `textDocument/hover`.

@@ -4,7 +4,6 @@
 //! Pure formatting module (`PortCaps = []`) emitting deterministic, byte-identical output across all tiers.
 
 import table.{Table, get_cell, table_cell_str};
-
 import util.{b_get, b_str, get_int, get_str, pad_cell, repeat_str};
 
 /// ASCII code for `'"'`.

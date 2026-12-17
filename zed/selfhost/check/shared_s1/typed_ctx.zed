@@ -5,19 +5,12 @@
 //! `syntax.ast`, `types.arena_node`, `resolve.model`, `diag.bag`, `span.types`, and `intern.interner`.
 
 import check.shared_s1.effects.{EffectTable, effect_table_empty};
-
 import diag.bag.{DiagBag, diag_bag_new};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId, DefKind, Resolution};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena.{ty_arena_new};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Site of a punned identifier (struct constructor field, record literal field, or call argument).

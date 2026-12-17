@@ -11,23 +11,14 @@
 //! Mirrors: crates/zed-stage/src/mix/structured.rs
 
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{Span, span_synthetic};
-
 import stage.core_arr.{fill_int_buckets, get_int_or, push_int_bucket};
-
 import stage.core_topo_kahn.{kahn_topo_order_region_nodes};
-
 import stage.core_types.{StageSideTable};
-
 import zir.builder.{ParamSpec};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -41,11 +32,8 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
 
 /// Precomputed $O(V + E)$ inter-region capture and keypath producer dependencies for a `ZirModule`.

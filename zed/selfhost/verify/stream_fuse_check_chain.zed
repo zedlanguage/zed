@@ -3,18 +3,14 @@
 //! Mirrors: crates/zed-verify/src/stream_fuse_check_fuse.rs
 
 import ds.id.{set_bool};
-
 import verify.stream_fuse_check_types.{
   StreamFuseCheckError,
   StreamFuseStep,
   order_tag_eq,
   stream_stage_default,
 };
-
 import zir.arr.{get_bool, get_int, slice_ints};
-
 import zir.stream_ir.{OptTerminalFold, StreamPlan, StreamStage, StreamStageKind};
-
 import zir.stream_ir_ops.{
   FusedChainStep,
   FusedTerminalFold,

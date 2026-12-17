@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-resolve/src/prelude_interface.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_hash_str};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{ast_decl_span};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_intern, interner_new, interner_resolve_or_empty};
-
 import resolve.deps.sort.{binary_search_str_contains, sort_dedup_ints, sort_dedup_strs};
-
 import resolve.prelude.{
   PreludeConfig,
   prelude_config_add_unit_struct,
@@ -22,11 +16,8 @@ import resolve.prelude.{
   prelude_config_standard,
   sort_dedup_syms,
 };
-
 import resolve.prelude_interface_codec.{decode_interface};
-
 import resolve.prelude_interface_enc.{compute_interface_integrity_digest, encode_interface};
-
 import resolve.prelude_interface_types.{
   PreludeDeclInterface,
   PreludeInterface,
@@ -41,7 +32,6 @@ import resolve.prelude_interface_types.{
   prelude_interface_version,
   prelude_unit_interface_empty,
 };
-
 import resolve.prelude_interface_verify.{
   DeclIdentity,
   decl_identities,
@@ -49,11 +39,8 @@ import resolve.prelude_interface_verify.{
   resolve_sorted_names,
   verify_against_unit_sources,
 };
-
 import resolve.prelude_load.{load_prelude_units};
-
 import resolve.prelude_load_core.{LoadedPrelude, PreludeUnitData};
-
 import resolve.prelude_tables.{is_decl_unary_callable};
 
 /// Compiles one loaded prelude unit into its `PreludeUnitInterface` and appends its declarations.

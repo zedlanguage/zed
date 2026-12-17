@@ -5,9 +5,7 @@
 //! RC liveness sets (`live_in`, `live_out`) and predecessor counts.
 
 import bytes_util.{gi, si};
-
 import lower_bigint.{IR_INT_CHECKED, is_checked_int_op};
-
 import ir.{
   IR_BLOCK_PARAM,
   IR_BR_IF,
@@ -28,13 +26,9 @@ import ir.{
   IR_CMP,
   IR_NEG,
 };
-
 import stage1_driver.ir_build.{IrBuilder};
-
 import stage1_driver.ir_build_ext.{irb_flush_rc_tables};
-
 import stage1_driver.lower_frames.{ExtPool};
-
 import stage1_driver.rc_meta.{
   RC_INT,
   RC_NONE,
@@ -46,11 +40,8 @@ import stage1_driver.rc_meta.{
   s1_tagged_rc_info,
   s1_type_word_is_rc,
 };
-
 import stage1_driver.rodata.{RodataPool, rodata_intern_u64s};
-
 import stage1_driver.s1_types.{s1_expand_alias, s1_type_is_tagged};
-
 import stage1_driver.types.{ModuleEnv, empty_fn_sig};
 
 /// Complete RC metadata and CFG liveness analysis result for one lowered [IrBuilder].

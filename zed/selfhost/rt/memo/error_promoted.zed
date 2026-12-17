@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/memo.rs
 
 import rt.heap.{heap_ensure_id};
-
 import rt.heap_atomic.{heap_dec_rc_atomic, heap_inc_rc_atomic, heap_is_atomic_rc, heap_promote_rc_atomic};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtErr};
-
 import rt.owned_core.{OwnedWord, heap_check_owned};
-
 import rt.word.{Word, word_is_heap_ptr, word_is_scalar};
 
 /// `MemoErr` discriminant for `BudgetExceeded`.

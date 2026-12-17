@@ -1,9 +1,7 @@
 //! Pure-Zed differential & scaling probes for `c_abi/*`, `dwarf5/*`, and `dwarf5_read`.
 
 import codegen.c_abi.{c_abi_build_type_bundle, c_abi_inspect_arena, c_abi_plan_and_hash_call};
-
 import codegen.c_abi.target.{AbiStandard, CAbiTarget};
-
 import codegen.c_abi.types.{
   CEnumVariant,
   CFieldDef,
@@ -27,15 +25,10 @@ import codegen.c_abi.types.{
   layout_attr_default,
   layout_attr_packed,
 };
-
 import codegen.dwarf5.{FuncDebugRecord, FuncLineLoc, emit_dwarf5_sections, resolve_reloc_symbol};
-
 import codegen.dwarf5.frame.{SysVUnwindRecord, sysv_x86_64_cie};
-
 import codegen.dwarf5_read.{apply_debug_reloc_patch, inspect_dwarf5_line_section};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import span.types.{span_synthetic};
 
 /// Selects [CAbiTarget] from integer index `0..=7`.

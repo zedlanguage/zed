@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/join/domain.rs
 
 import check.join.diag.{diag_assert_empty_violated};
-
 import check.join.domain_plan.{Join3CheckOutcome, Join3DomainBounds, Join3Plan, hash_join3_plan};
-
 import check.join.helpers.{
   JoinAtomSyms,
   is_empty_sound,
@@ -16,9 +14,7 @@ import check.join.helpers.{
   validate_binary_shapes,
   wrap_absence_with_syms,
 };
-
 import check.join.order.{propagate_binary_join_order};
-
 import check.join.policy.{
   AbsenceTag,
   Join3Policy,
@@ -30,23 +26,14 @@ import check.join.policy.{
   region_policy_eq,
   region_presence_eq,
 };
-
 import check.s3_core.coll_shape.{CollShape};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_atom, arena_atom_payload, arena_bounded_morphism, arena_tuple};
-
 import types.arena_finite.{is_finite_type};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_diff, arena_union};
 
 /// Intermediate effective region computation state.

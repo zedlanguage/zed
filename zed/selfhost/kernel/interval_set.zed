@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-kernel/src/interval_set.rs
 
 import kernel.error.{BuiltinAtoms, KernelError, ValRes};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_types.{
   ClosedI64,
   IntRange,
@@ -21,9 +18,7 @@ import kernel.value_types.{
   val_interval_set,
   val_is_atom,
 };
-
 import num.int.{I64_MAX, I64_MIN, Int, int_add, int_from_zed, int_zero};
-
 import num.int.convert.{int_to_i64};
 
 /// Canonical 8-byte `ZEDIS\x01\x00\x00` wire magic header (`b"ZEDIS\x01\x00\x00"`).

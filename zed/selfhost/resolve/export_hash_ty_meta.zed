@@ -5,23 +5,14 @@
 //! from `crates/zed-resolve/src/{export_hash_expr/data,export_hash_gen}.rs`.
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.ast_decl.{AstTypeBound, AstTypeFacet};
-
 import resolve.deps.ast_ops.{float_class_tag, range_kind_tag, refine_cmp_op_tag, refine_measure_tag};
-
 import resolve.deps.ast_stmt.{AstBracketRefineItem, AstTypeWhereRefine};
-
 import resolve.deps.ast_ty.{AstArrowParam};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.export_hash_common.{hash_call_args};
-
 import resolve.export_hash_core.{HashWork, push_hw};
-
 import span.types.{span_synthetic};
 
 local K = {

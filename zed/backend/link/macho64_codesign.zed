@@ -6,9 +6,7 @@
 //! digest so 16 KiB-aligned images sign in `O(file bytes)`.
 
 import link_bytes.{fill, gb, pad_to, push_str, push_u32_be, push_u64_be};
-
 import macho_consts.{MACHO_CS};
-
 import sha256.{sha256_range};
 
 /// `CS_MAGIC_EMBEDDED_SIGNATURE` (`0xFADE0CC0`).

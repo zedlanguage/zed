@@ -12,13 +12,9 @@ import kernel.eval_hooks.{
   EvalOutcomeRes,
   call_family_contains_key,
 };
-
 import kernel.eval_state.{EvalSession, session_miss_atom_for};
-
 import kernel.eval_types.{CacheUndo};
-
 import kernel.family.{family_get, opt_family_id_none};
-
 import kernel.fix_tx.{
   session_fix_pending_atom,
   session_in_fix_discovery,
@@ -27,13 +23,9 @@ import kernel.fix_tx.{
   session_try_record_fix_dep,
   value_contains_fix_pending,
 };
-
 import kernel.port.{PortTxMark};
-
 import kernel.port_tx.{ports_rollback_tx, ports_take_tx};
-
 import kernel.value_ord_traits.{val_eq};
-
 import kernel.value_types.{FamilyId, ValArena, ValId};
 
 /// Checks whether [deps] already contains a value equal to [key].

@@ -4,7 +4,6 @@
 //! `PrimOp` variants across two tag-encoding helpers so every function stays strictly under 80 LOC.
 
 import zir.intrinsics.{IntrinsicId, intrinsic_to_u16};
-
 import zir.ir_ops.{PrimOp};
 
 /// Upper half of `PrimOp` (key tags `49..=107`), the variants `prim_op_key` delegates to `prim_op_key_hi`.

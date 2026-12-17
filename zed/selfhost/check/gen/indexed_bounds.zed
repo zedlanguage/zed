@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/gen/indexed_bounds.rs
 
 import check.gen.boundary.{check_1d_boundary_coverage};
-
 import check.gen.boundary_expr.{push_expr_children};
-
 import check.gen.boundary_sym.{
   SymBoundaryBox,
   SymReadDemand,
@@ -14,7 +12,6 @@ import check.gen.boundary_sym.{
   extract_index_key_sym_interval,
   extract_sym_endpoint,
 };
-
 import check.gen.boundary_types.{
   Boundary1D,
   BoundaryCoverageResult,
@@ -24,33 +21,21 @@ import check.gen.boundary_types.{
   SymEndpoint,
   boundary_1d_range,
 };
-
 import check.gen.indexed_bounds_1d.{
   classify_1d_self_read,
   collect_1d_boundaries,
   report_1d_boundary_collisions,
 };
-
 import check.gen.indexed_bounds_md.{check_indexed_def_multi_dim};
-
 import check.gen.indexed_bounds_md_scan.{piecewise_domain_to_sym_interval};
-
 import check.gen.state.{GenTable, IndexedDefState, encode_scope_key, gen_table_current_block};
-
 import check.gen.types.{E_GEN_MISSING_BOUNDARY, E_GEN_UNBOUNDED_LOOKBACK, emit_gen_error};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.ids.{ExprId};
 
 /// Extracts lower endpoint of an open range key `lo..`.

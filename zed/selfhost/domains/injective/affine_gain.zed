@@ -5,15 +5,10 @@
 //! `crates/zed-domains/src/injective/affine.rs` in pure `SyntaxMode::DotAssign` Zed.
 
 import domains.injective.affine_peel.{AffineRow, AffineTerm, fill_ints, row_terms_at};
-
 import domains.injective.types.{OptRat};
-
 import domains.injective.types_ops.{injective_crt_max_bits, opt_rat_none, opt_rat_some};
-
 import domains.shapes.ext_dom.{DomainRefusal, refusal_modulus_overflow};
-
 import domains.units.ext_num.{floor_div, gcd, int_bit_len, lcm_checked};
-
 import domains.units.ext_rat.{Rat, rat_eq, rat_mul, rat_new, rat_one, rat_zero};
 
 /// Weighted directed edge $x_{\text{to}} = \text{weight} \cdot x_u$ in a 2-variable gain graph.

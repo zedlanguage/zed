@@ -5,15 +5,10 @@
 //! `crates/zed-types/src/mu_group.rs` (`$O(V + E)$`, zero native recursion).
 
 import domains.core_ds.{set_int};
-
 import domains.injective.types_ops.{sort_ints};
-
 import types.arena_node.{MuGroupEq, TypeArena, TypeId, arena_mu_free_depth};
-
 import types.carrier.{carrier_mask_empty};
-
 import types.mu.check_graph.{collect_unguarded_group_edges};
-
 import types.mu.group_carriers.{ResolvedVarMasks, compute_mu_carriers_with_vars, push_all_children};
 
 /// Mutable state threaded through iterative reverse-topological Tarjan SCC.

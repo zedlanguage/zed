@@ -6,22 +6,16 @@
 //! `table_pin_epoch`/`table_drain_epochs`, and `live_remove_fn`).
 
 import driver.live_eval.{compile_zir_to_native, interpret_zir, run_native_handle, verify_external_zir};
-
 import driver.live_eval.cap.{
   eval_cap_pure,
   live_patch_cap_new,
   live_table_config_for_profile,
   profile_break_even_threshold,
 };
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_eval.table.{live_remove_fn, live_replace_fn, live_table_new};
-
 import driver.live_eval.table.promote.{table_drain_epochs, table_pin_epoch, table_unpin_epoch};
-
 import intern.interner.{interner_new};
-
 import zir.codec_bin.{decode_binary};
 
 /// Summary of an end-to-end M3/M4 inverse-Futamura & QSBR W^X table execution over real binary ZIR.

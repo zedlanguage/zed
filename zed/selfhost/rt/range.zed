@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/range.rs
 
 import rt.heap.{heap_alloc_raw};
-
 import rt.heap_coll.{RangeBody, heap_expect_slot_tag, range_flag_inclusive, range_flag_open, slot_read_range};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_word_from_ptr, rc_header_new};
-
 import rt.heap_tags.{RtError, obj_tag_range, rt_err_invalid_range};
-
 import rt.word.{Word};
-
 import rt.word_atoms.{Ord, cmp_int};
 
 /// Computes exact finite cardinality of [body], returning `-1` when open-ended.

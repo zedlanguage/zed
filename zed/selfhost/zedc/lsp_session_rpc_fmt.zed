@@ -4,7 +4,6 @@
 //! hints, watch probes, livePatch, liveStatus, and fastDevLink).
 
 import diag.text_util.{diag_int_dec};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_field_obj,
@@ -18,13 +17,9 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_raw_val,
 };
-
 import zedc.lsp_json.{line_span_at, scalar_col_to_utf16_col};
-
 import zedc.lsp_json_lex.{RpcId};
-
 import zedc.lsp_reflow.{begin_rpc_response};
-
 import zedc.lsp_session_rpc_index.{InlayFact, LspHoverInfo, LspLocation, SemanticTokenEntry, WatchProbeEntry};
 
 /// Encodes a `textDocument/hover` response envelope for [info].

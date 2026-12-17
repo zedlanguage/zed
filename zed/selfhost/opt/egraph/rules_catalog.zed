@@ -10,7 +10,6 @@
 //! term-acyclic. Complexity: $O(1)$, since the catalog has a fixed size.
 
 import opt.egraph.analysis.{rs_public_only, rs_secret_safe};
-
 import opt.egraph.node.{
   eac_add,
   eac_and,
@@ -23,7 +22,6 @@ import opt.egraph.node.{
   euop_neg,
   euop_not,
 };
-
 import opt.egraph.pat_builder.{
   epb_ac_multi,
   epb_binary,
@@ -36,7 +34,6 @@ import opt.egraph.pat_builder.{
   epb_unary,
   epb_var,
 };
-
 import opt.egraph.rules.{
   EGraphRewriteRule,
   plf_approx_reals,
@@ -48,11 +45,8 @@ import opt.egraph.rules.{
   rg_non_float,
   rule_from_valid,
 };
-
 import num.float.{canon_f64_from_bits};
-
 import opt.egraph.rules_catalog_pass2.{push_pass2_rules};
-
 import opt.egraph.rules_catalog_pass4.{push_pass4_rules};
 
 // --- Rule Pattern Construction Helpers ---

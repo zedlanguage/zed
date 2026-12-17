@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-check/src/rec/wto.rs
 
 import check.rec.calls.{push_decl_exprs, push_expr_children_with_owner};
-
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId};
-
 import ds.scc.{tarjan_scc};
-
 import ds.wto.{WtoElem, bourdoncle_wto_all};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Metadata recorded for a recursive function or binding SCC checked via Bourdoncle WTO.

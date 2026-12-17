@@ -9,17 +9,11 @@ import check.gen.boundary_expr.{
   extract_const_range_interval,
   push_expr_children,
 };
-
 import check.gen.boundary_types.{ExclusiveArm, PiecewiseDomain};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.gen_keys.{IndexKey, index_key_span};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Violation emitted when a `*.` mutating call does not depend on any bound loop key (`§4.1`).

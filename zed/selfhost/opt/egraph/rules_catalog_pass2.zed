@@ -6,7 +6,6 @@
 //! `@cryptosafe` safety levels, `NonFloatClass` guards, and `ProofLawFlag` requirements.
 
 import opt.egraph.analysis.{rs_public_only, rs_secret_safe};
-
 import opt.egraph.node.{
   eac_bit_and,
   eac_bit_or,
@@ -18,7 +17,6 @@ import opt.egraph.node.{
   ebop_sub,
   euop_bit_not,
 };
-
 import opt.egraph.pat_builder.{
   epb_ac_multi,
   epb_binary,
@@ -28,7 +26,6 @@ import opt.egraph.pat_builder.{
   epb_unary,
   epb_var,
 };
-
 import opt.egraph.rules.{EGraphRewriteRule, plf_exact_bool_bit, plf_exact_int, rg_non_float, rule_from_valid};
 
 /// Builds `Binary(op, ?v0, ConstInt(val)) -> ?v0` (`SecretSafe`, `NonFloatClass`).

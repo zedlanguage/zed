@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import hash.det.{det_hasher_hash_one_bytes};
-
 import rt.memo.hasher.{
   fact_domain_custom,
   fact_domain_value,

@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/coll_ops/patch_splice.rs
 
 import check.coll_ops.{check_key_type};
-
 import check.coll_ops.splice.{
   analyze_edit_type,
   check_rank_int_keys,
@@ -13,31 +12,18 @@ import check.coll_ops.splice.{
   prune_rank_oob,
   unpack_delta_map,
 };
-
 import check.coll_seq.{expect_arity, split_arg};
-
 import check.diag.{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
-
 import domains.product.{IntDomain};
-
 import intern.interner.{StringInterner, interner_get};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_array_len, arena_atom, arena_func, arena_map};
-
 import types.arena_node.{TypeArena, TypeId, type_id_eq};
-
 import types.arena_ops.{ty_inter, ty_union};
-
 import types.empty.{is_empty};
-
 import types.subtype.{arena_is_subtype};
 
 /// Checks `m.patch(delta)` on `Map` / `Morphism` (`design/03-04 §4.5`).

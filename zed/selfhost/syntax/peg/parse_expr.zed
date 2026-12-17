@@ -23,7 +23,6 @@ import syntax.consts.{
   ASCII_STAR,
   ASCII_TILDE,
 };
-
 import syntax.peg.parse_cursor.{
   ExprParser,
   enter_depth,
@@ -36,7 +35,6 @@ import syntax.peg.parse_cursor.{
   read_ident,
   skip_ws,
 };
-
 import syntax.peg.types.{
   PegErrorSyntax,
   PegExpr,

@@ -9,13 +9,9 @@
 //!   the returned updated [OptCallerOrder].
 
 import opt.rec_fuse.analyze_core.{OptEffect, opt_effect_eq};
-
 import opt.rec_fuse_analyze_effects.{node_subtree_effect};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId};
 
 /// Precomputed `O(1)` node-position and lazy non-`#totalPure` prefix-sum index (`OptCallerOrder`).

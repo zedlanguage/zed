@@ -5,15 +5,10 @@
 //! `.xdata` unwind bitfields, and AArch64 DWARF CFI ULEB128 / `DW_CFA_offset_extended` encodings.
 
 import call_frame.{synthesize_call_frame};
-
 import consts.{A64_ARCH, A64_GPR, A64_VEC, ABI_GEOM, NO_REG, X64_GPR, X64_XMM};
-
 import inst_arm64.{ARM_OP, ArmInst, arm64_decode_word, arm64_encode_word};
-
 import inst_x64.{X64_OP, x64_decode_inst};
-
 import seh_arm64.{ARM64_SEH, ARM64_UW};
-
 import seh_cfi.{
   DW_CFA,
   emit_dwarf_cfi_data,
@@ -22,9 +17,7 @@ import seh_cfi.{
   verify_seh_unwind,
   x64_dwarf_reg,
 };
-
 import spec.{TARGET_ID, abi_spec_for_target};
-
 import util.{gi, read_u32_le};
 
 local ISA_AUDIT = {

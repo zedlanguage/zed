@@ -5,27 +5,16 @@
 //! `PureFnTable` registration and finalization state consumed by `dag_build.zed`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve, sym_id};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def, resolved_unit_overload_candidates};
-
 import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
-
 import resolve.model.{DefId, Resolution};
-
 import resolve.overload_slice.{candidate_view_to_vec};
-
 import span.types.{span_synthetic};
-
 import stage.ast_walk.{decl_has_pe_barrier_annot, push_expr_children, unwrap_decl_id};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.ast.ty_pat.{TypeField};
-
 import zir.facts.{Purity};
 
 /// Pure callable entry recorded in [PureFnTable].

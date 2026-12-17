@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/facet_wire/families.rs
 
 import check.s5a_core.types.{TypedUnit};
-
 import check.s5a_core.types_aux.{RwProgram, UnitCheckEnv};
-
 import intern.interner.{StringInterner, interner_intern, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{arena_get};
 
 /// Facet families a parsed unit mentions anywhere in its AST.

@@ -6,13 +6,9 @@
 //!
 //! Mirrors: crates/zed-zir/src/patch.rs
 import zir.facts.{ZirType};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.ir_ids.{FuncId, ValueId};
 
 /// Dynamic RVSDG-keyed batch descriptor attached to `PatchPlan` / `SplicePlan` (`F-15`).

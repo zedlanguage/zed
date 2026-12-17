@@ -6,37 +6,21 @@
 //! exporting every public API.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.intern.{StringInterner, SymId};
-
 import resolve.deps.sort.{sort_ints};
-
 import resolve.imports.{bind_unit_imports};
-
 import resolve.imports_top.{collect_top_decls};
-
 import resolve.imports_ws.{WorkspaceUnitInput};
-
 import resolve.model.{DefId, OverloadSetId, Resolution, ScopeId};
-
 import resolve.model_err.{ResolveError, sort_resolve_errors};
-
 import resolve.overload_arena.{ArenaEntry, ChainSlice, OverloadArena};
-
 import resolve.prelude_tier.{UnitPreludeSource, bind_unit_prelude_tier};
-
 import resolve.scopes_core.{env_enter_scope, env_exit_scope};
-
 import resolve.scopes_types.{LexicalEnv};
-
 import resolve.unit_exports.{ImportSpec, UnitExports, unit_exports_new};
-
 import resolve.units.{UnitGraph};
-
 import resolve.walk.{ctx_resolve_top_decls};
-
 import resolve.walk_ctx.{walk_ctx_new};
-
 import span.types.{span_synthetic};
 
 /// Immutable per-unit AST node resolution tables shared by `ResolvedUnit` and [UnitResolution].

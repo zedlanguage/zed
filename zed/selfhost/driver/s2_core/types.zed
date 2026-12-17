@@ -3,9 +3,7 @@
 //! Pure compiler module (`PortCaps = []`) consumed by the `zed/selfhost/driver/` Shard 2 port.
 
 import resolve.deps.sort.{sort_dedup_strs};
-
 import resolve.deps.text.{str_join};
-
 import zir.arr.{get_str};
 
 /// Default runtime call-frame recursion depth limit (`4096`).

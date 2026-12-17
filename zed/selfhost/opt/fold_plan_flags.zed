@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-opt/src/fold_plan_lower.rs
 
 import opt.fold_plan.{Determinism, FoldCarrier, FoldPlanError, MonoidOp, PolicyRequest, fold_plan_new};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{ValueId};
 
 /// File-local numeric constants.

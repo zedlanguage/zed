@@ -14,13 +14,9 @@ import zir.theta_codec_dec.{
   encode_retention,
   encode_step_count,
 };
-
 import zir.theta_validate.{ThetaError, validate_theta_plan};
-
 import zir.theta_hash.{compute_theta_plan_digest};
-
 import zir.theta_codec_ty_zir.{encode_zir_type};
-
 import zir.theta_codec_ty.{
   Reader,
   push_bool,
@@ -41,7 +37,6 @@ import zir.theta_codec_ty.{
   reader_read_u16,
   reader_read_u8,
 };
-
 import zir.theta.{
   ThetaCheckpointSlot,
   ThetaGenVarSpec,
@@ -54,15 +49,10 @@ import zir.theta.{
   theta_loop_kind_tag,
   theta_stop_kind_tag,
 };
-
 import zir.arr.{concat_ints};
-
 import zir.bytes.{bytes_eq4};
-
 import hash.digest.{digest_eq, digest_from_bytes};
-
 import intern.interner.{StringInterner};
-
 import span.types.{span_synthetic};
 
 local K = {

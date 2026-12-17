@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/descent/bkn07.rs
 
 import check.descent.model.{DescentOrigin, SizeChangeGraph, SizeRel};
-
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId, fill_bools, set_bool};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{SymId};
 
 /// Homogeneous well-founded order domain required across a single BKN07 level.

@@ -4,7 +4,6 @@
 //! `ObjTag::FlatF64`).
 
 import rt.heap_raw.{RtHeap, heap_empty_slot, heap_slot_set, object_layout};
-
 import rt.heap_tags.{
   header_size,
   obj_tag_flat_f64,
@@ -13,7 +12,6 @@ import rt.heap_tags.{
   obj_tag_pset,
   obj_tag_tuple,
 };
-
 import rt.iter_drop_raw.{
   IntrusiveDropQueue,
   intrusive_queue_new,

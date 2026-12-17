@@ -11,33 +11,19 @@ import zir.ad_jvp.shared.{
   scalar_carrier_to_zir_type,
   scalar_carrier_zero_const,
 };
-
 import zir.ad_jvp.carrier_num.{canon_f32_from_val, canon_f64_from_val, scalar_carrier_int_const};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.ad_vjp.builder.{vb_emit_apply, vb_emit_const_ty, vb_emit_prim_ty, vb_expect_1, vb_expect_2};
-
 import zir.ad_jvp.zero.{lookup_const_val};
-
 import zir.ad_vjp.cotan.{CotanMap, CotanVal, can_elide_zero_cotan, cotan_map_add_contrib, materialize_cotan};
-
 import zir.ad_vjp.op_ctx.{ScalarVjpCtx, VjpCotanRes, require_diff_input, take_out_cotan};
-
 import zir.ad_vjp.state.{VjpState, rev_ctx_primal, vjp_lookup_primal_math_func};
-
 import zir.ad_vjp.types.{MalformedOpErr, MissingMathErr, UnsupportedPrimErr, vjp_config_not_diff_atom};
-
 import num.float.{canon_f64_get};
-
 import num.float32.{canon_f32_to_f64};
-
 import num.rat.{rat_is_zero, rat_one, rat_sub};
-
 import span.types.{Span};
 
 /// Optional decremented constant exponent `(ConstVal, ZirType)` pair.

@@ -14,7 +14,6 @@ import opt.cross_fn_fuse_ir.ir_util.{
   region_pool_list,
   use_count_of,
 };
-
 import opt.cross_fn_fuse_ir.types.{
   ArrayPushProducer,
   BINOP_ARITY,
@@ -24,15 +23,10 @@ import opt.cross_fn_fuse_ir.types.{
   THETA_COND_RESULT,
   THETA_RESULT_OFFSET,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind, PrimOp};
 
 /// Matched indexable `ArrayPush` producer metadata.

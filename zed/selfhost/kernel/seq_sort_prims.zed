@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-kernel/src/seq_prims.rs
 
 import kernel.coll_store.{CollRes, CollStore, ValidatedArg, coll_propagate_args};
-
 import intern.interner.{interner_new};
-
 import kernel.error.{
   BuiltinAtoms,
   KernelError,
@@ -19,19 +17,12 @@ import kernel.error.{
   opt_val_none,
   opt_val_some,
 };
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.scan_prims.{expect_i64};
-
 import kernel.seq_prims.{eval_seq_reverse_only, extract_ordered_kv, is_ordered_coll, is_sliceable};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_ord.{cmp_keys_opt};
-
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get, val_is_atom};
-
 import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
 
 /// Sort flag bitmask: descending order (`1`).

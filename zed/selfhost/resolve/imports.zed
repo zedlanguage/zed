@@ -6,25 +6,15 @@
 //! `imports_top.zed`.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span};
-
 import resolve.deps.ast_ops.{ImportKind};
-
 import resolve.deps.ds.{digraph_add_edge, digraph_build, digraph_builder_new, topo_sort};
-
 import resolve.deps.intern.{SymId, interner_resolve_or_empty};
-
 import resolve.deps.sort.{sort_ints};
-
 import resolve.model.{DefId, UnitId};
-
 import resolve.model_err.{ErrPrivateItem, ErrUnknownImportItem, ErrUnknownUnit, ResolveError};
-
 import resolve.scopes.{env_register_method};
-
 import resolve.suggest_tier.{env_bind_selective_type, env_bind_selective_value, env_define_unit_alias};
-
 import resolve.unit_exports.{
   ImportItem,
   ImportSpec,
@@ -37,13 +27,9 @@ import resolve.unit_exports.{
   exports_suggest_public,
   import_spec_qualifier,
 };
-
 import resolve.units.{unit_graph_get, unit_graph_lookup_path};
-
 import resolve.walk_bind.{unwrap_annotated_decl};
-
 import resolve.walk_ctx.{WalkCtx, ctx_push_error, max_typo_suggestions};
-
 import span.types.{Span, span_synthetic};
 
 /// Result of [verify_acyclic_imports] checking a legacy `SymId` import graph.

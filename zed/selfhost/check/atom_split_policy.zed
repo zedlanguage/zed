@@ -6,29 +6,17 @@
 //! Mirrors: crates/zed-check/src/atom_split_policy.rs
 
 import check.diag.{refusal_diag};
-
 import check.env.{type_env_push_diag};
-
 import check.s5a_core.types.{TypeEnv};
-
 import check.s5a_core.types_aux.{AtomBubblePolicy};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_atom, arena_atom_any_payload};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.carrier.{carrier_mask_contains};
-
 import types.empty.{BoolRes, is_empty};
-
 import types.error.{TypeRefusal};
 
 /// Returns `true` when [ty] may carry an open-ended atom carrier (`AnyAtom`, `Any`, or negated types).

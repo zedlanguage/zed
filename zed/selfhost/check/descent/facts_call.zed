@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/descent/facts_call.rs
 
 import syntax.ast.expr_ops.{CallArg};
-
 import check.descent.facts_pat.{
   SlotArg,
   SubtermFact,
@@ -11,9 +10,7 @@ import check.descent.facts_pat.{
   is_structural_descent_type,
   map_call_args_to_slots,
 };
-
 import check.descent.model.{DescentFnSig, DescentOrigin, SizeChangeEdge, SizeChangeGraph, SizeRel};
-
 import check.descent.numeric.{
   NumericSiteCtx,
   NumericSolveOutcome,
@@ -22,7 +19,6 @@ import check.descent.numeric.{
   solved_finite_lower_bound,
   solved_prove_param_relation,
 };
-
 import check.descent.numeric_expr.{
   AffineExpr,
   AffineVarOffset,
@@ -30,27 +26,16 @@ import check.descent.numeric_expr.{
   extract_affine_expr,
   substitute_affine,
 };
-
 import check.descent.numeric_measure.{solved_verify_measure};
-
 import domains.bound.{bound_as_finite};
-
 import domains.interval.{Interval, iv_lo};
-
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Checks whether [syms] contains symbol [target].

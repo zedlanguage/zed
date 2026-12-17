@@ -3,9 +3,7 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/bindings.rs
 
 import diag.text_util.{diag_int_dec};
-
 import syntax.format.text_util.{join_balanced};
-
 import zedc.core.text.{str_join};
 
 local K = { #size_1 -> 1, #size_2 -> 2, #size_4 -> 4, #size_8 -> 8, #size_16 -> 16 };

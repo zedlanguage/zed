@@ -9,21 +9,13 @@ import driver.agent_ast_walk.{
   push_expr_children,
   push_stmt_children,
 };
-
 import driver.agent_handles.{DeclEntry, decl_entry_sentinel, unwrap_annotated};
-
 import driver.agent_query_render.{QueryHit, expr_matches_port_sem, expr_name, push_target_matches, sort_hits};
-
 import driver.s1_core.text.{str_trim};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import resolve.model.{DefInfo, OverloadSet, Resolution};
-
 import span.source_file.{SourceFile};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -33,7 +25,6 @@ import syntax.ast.{
   arena_stmt,
   arena_stmt_span,
 };
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Pre-resolved query context passed across structural query scans.

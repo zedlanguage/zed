@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/intrinsics_emit.rs
 
 import codegen.abi_map.{ValRepr};
-
 import codegen.intrinsics.{X86IsaFlags, active_tier_for_func, effective_intrinsic_lowering, func_tier_index};
-
 import codegen.intrinsics_emit.dispatch.{
   TierDispatcherPlan,
   TierVariantIndex,
@@ -16,13 +14,9 @@ import codegen.intrinsics_emit.dispatch.{
   tier_index_is_cryptosafe,
   tier_index_tier_of,
 };
-
 import codegen.s1_core.clif_ir.{ClifFunction, ClifInst};
-
 import rt.word_atoms.{tag_f64, tag_int, u64_max};
-
 import zir.arr.{contains_int};
-
 import zir.intrinsics.{
   IntrinsicId,
   cpu_feat_avx,
@@ -37,7 +31,6 @@ import zir.intrinsics.{
   cpu_feat_sse42,
   cpu_feat_ssse3,
 };
-
 import zir.intrinsics_tiers.{
   IntrinsicTag,
   TargetArch,
@@ -45,11 +38,8 @@ import zir.intrinsics_tiers.{
   cpu_tier_from_host_mask,
   target_arch_host,
 };
-
 import zir.intrinsics_tiers_mask.{required_feature_mask};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Scalar intrinsic operation classification mirroring `intrinsics_emit::ScalarOp`.

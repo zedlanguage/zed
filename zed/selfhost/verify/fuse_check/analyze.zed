@@ -6,41 +6,28 @@
 //! (`CountedLoop`, `HighNode`, `AnalyzedNode`, ...) live in `verify.fuse_check.analyze_types`.
 
 import intern.interner.{StringInterner};
-
 import verify.fuse_check.analyze_high.{analyze_high_node};
-
 import verify.fuse_check.analyze_loop.{
   find_sole_theta_in_region,
   match_induction_step,
   match_len_positive_guard,
   match_source_read,
 };
-
 import verify.fuse_check.analyze_loop_uses.{body_uses_idx_outside_skip};
-
 import verify.fuse_check.analyze_types.{AnalyzedNode, CountedLoop};
-
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.guards.{
   check_region_fuse_safe,
   const_i64_val,
   first_impure_node,
   proved_positive_int,
 };
-
 import verify.fuse_check.index.{VerifyIndex, idx_node_pos, idx_producer};
-
 import verify.fuse_check.index_base.{gamma_brs, node_ins, node_outs};
-
 import verify.fuse_check.roles.{ClassifiedRole, classify_loop_role};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Theta loop site under analysis, mirroring `analyze::ThetaSite`.

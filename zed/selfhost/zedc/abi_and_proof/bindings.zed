@@ -24,15 +24,10 @@ import zedc.abi_and_proof.bindings_abi.{
   layout_attr_packed,
   plan_bindings_manifest,
 };
-
 import diag.text_util.{diag_int_dec};
-
 import syntax.format.text_util.{join_balanced, str_ends_with};
-
 import zedc.abi_and_proof.bindings_py.{emit_python_bindings};
-
 import zedc.abi_and_proof.bindings_py_types.{cprim_to_ctypes, pascal_case, py_ident, str_to_ascii_upper};
-
 import zedc.core.text.{str_contains, str_join, str_slice_bytes_safe, str_to_ascii_lower, str_trim_end_crlf};
 
 local K = { #test_pack_align -> 4, #test_enum_one -> 1, #test_struct_size -> 16 };

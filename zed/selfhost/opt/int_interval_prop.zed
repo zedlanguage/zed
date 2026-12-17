@@ -10,11 +10,8 @@
 //! Mirrors: crates/zed-opt/src/contify_scc_cov_tests.rs
 
 import zir.facts.{EdgeFact, ZirType, domain_summary_from_interval, edge_fact_typed, int_interval_closed};
-
 import zir.ir.{Node, ValueDef, ZirModule, zir_const_val, zir_edge_fact};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{IdSpan, PrimOp};
 
 /// Inclusive signed `i64` interval `[lo, hi]`.

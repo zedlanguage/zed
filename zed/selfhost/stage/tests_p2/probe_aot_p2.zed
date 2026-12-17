@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/dag_cycle.rs
 
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import stage.dag_cycle.{extract_once_cycle_witnesses};
-
 import stage.p2_core.dag_types.{CheckDeclNode, compile_dag_add_edge, compile_dag_add_node, compile_dag_new};
 
 /// Probes `stage.dag_cycle::extract_once_cycle_witnesses` on a deterministic 2-node `#once` cycle.

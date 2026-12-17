@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-zir/src/ad_splice.rs
 
 import span.types.{span_synthetic};
-
 import zir.ad_splice_kind.{SpliceMaps, copy_mapped_pool, map_spliced_kind, splice_u32_idx};
-
 import zir.arr.{get_int};
-
 import zir.error.{ZirError};
-
 import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Node, Region, ValueDef, ValueOrigin, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{id_span_empty};
 
 /// Bounds-checked `RC=1` in-place setter on `[Region]`.

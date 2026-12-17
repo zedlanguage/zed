@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-opt/src/r3_cov_opt4_tests.rs
 
 import opt.fuse.analyze_loop.{acc_used_only_at_sites};
-
 import opt.fuse.guards.{prefix_scan_sound_to_sequentialize, proved_positive_int};
-
 import opt.fuse.prune as fuse_prune;
-
 import opt.fuse.types.{fuse_config_default};
-
 import opt.laws.guards.{proved_nonzero_int, proved_nonzero_int_witness};
-
 import opt.laws.index.{module_index_build};
-
 import opt.laws.linear.{port_const_int_key};
-
 import opt.laws.types.{law_config_release};
-
 import opt.r3_cov_opt4_tests_b.{
   alias_is_shared,
   alias_is_unique,
@@ -28,20 +20,15 @@ import opt.r3_cov_opt4_tests_b.{
   mod_set_node_in_len,
   mod_set_region_pool,
 };
-
 import opt.r3_cov_opt4_tests_c.{
   build_d123_fixture,
   build_fold_disjoint_fixture,
   build_forged_pos_fixture,
   build_port_laws_fixture,
 };
-
 import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_func_def, default_node};
-
 import zir.ir.{ZirModule};
 
 /// Finds `branches.start` for the first `#gamma` node in [m], or `-1` if absent.

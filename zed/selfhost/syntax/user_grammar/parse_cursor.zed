@@ -6,15 +6,10 @@
 //! iterative binary-marker scanning helpers.
 
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.token.{Token, TokenKind, tok_describe};
-
 import syntax.user_grammar.error.{GrammarParseError, GrammarParseInvalidFacet, GrammarParseUnexpectedToken};
-
 import syntax.user_grammar.ir.{
   GExpr,
   GExprId,

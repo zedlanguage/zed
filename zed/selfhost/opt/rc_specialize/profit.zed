@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-opt/src/rc_specialize/profit.rs
 
 import ds.id.{fill_bools};
-
 import opt.vectorize.loop_plan_core.{push_child_regions};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import zir.memory_plan.{
   NodeElisionPlan,
   RegionElisionPlan,
@@ -22,7 +16,6 @@ import zir.memory_plan.{
   node_elision_plan_empty,
   region_elision_plan_empty,
 };
-
 import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
 
 /// Isolation boolean masks for a module's functions.

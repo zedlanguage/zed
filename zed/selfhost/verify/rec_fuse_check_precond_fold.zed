@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_stream.rs
 
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{node_inputs_or_empty, node_outputs_or_empty, topo_nodes};
-
 import verify.rec_fuse_check_precond_prim.{OptNodeId, value_def_empty};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_const_val};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Extracted canonical `0..len` `ArrayGet` fold `Theta` structure.

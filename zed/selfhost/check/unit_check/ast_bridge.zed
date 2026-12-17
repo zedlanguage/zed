@@ -14,34 +14,22 @@ import check.unit_check.ast_bridge_a.{
   extract_single_str_arg,
   record_decl_unit_pair,
 };
-
 import check.unit_check.ast_bridge_walk.{push_expr_children};
-
 import check.unit_check.ast_bridge_walk_a.{
   AstWorkQueues,
   ast_queues_is_empty,
   push_decl_children,
   push_type_children,
 };
-
 import check.unit_check.model_a.{UnitCheckEnv, e_unit_invalid_text};
-
 import diag.model.{diag_error};
-
 import domains.units.ext_intern as unit_it_m;
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_ty};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import types.arena.{ty_arena_new};
 
 /// Local alias for unit `StringInterner`.

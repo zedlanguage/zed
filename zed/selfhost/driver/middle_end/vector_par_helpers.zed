@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/middle_end/vector_par_helpers.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.vector_par_forks as forks;
-
 import driver.middle_end.vector_par_types.{
   BilinearCandidate,
   FloatStrassenSpec,
@@ -17,21 +16,13 @@ import driver.middle_end.vector_par_types.{
   active_x86_isa_tier,
   x86_tier_to_cpu_tier_spec,
 };
-
 import driver.s2_core.types.{DriverError};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.arr.{get_int};
-
 import zir.intrinsics.{cpu_feat_dit_doit, cpu_feat_sse2, intrinsic_to_u16};
-
 import zir.intrinsics_tiers.{CpuTierSpec, cpu_tier_from_host_mask, target_arch_host};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -42,11 +33,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.par_fork.{WorkQuantum};
 
 /// Minimum parallel fork work-quantum threshold in microseconds (`MIN_TAU_FORK_US = 30`).

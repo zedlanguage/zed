@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-verify/src/egraph_verify/codec.rs bit-for-bit (encoding and term-DAG digest halves).
 
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import verify.codec.{
   Writer,
   cert_magic,
@@ -21,9 +19,7 @@ import verify.codec.{
   writer_u32v,
   writer_uvarint,
 };
-
 import verify.codec_int.{rat_den_zed, rat_num_zed, u16_to_le_bytes, u32_to_le_bytes, u64_to_le_bytes};
-
 import verify.egraph_verify.term.{
   CertNode,
   cert_ac_tag,
@@ -34,9 +30,7 @@ import verify.egraph_verify.term.{
   egraph_term_hash_tag,
   kind_egraph_cert,
 };
-
 import verify.egraph_verify.term_ops.{cert_node_children};
-
 import verify.egraph_verify.types.{
   CertStep,
   EGraphCert,
@@ -45,9 +39,7 @@ import verify.egraph_verify.types.{
   VersionPreservationEntry,
   safety_tag,
 };
-
 import zir.arr.{get_int};
-
 import zir.ddg_rank.{VersionRank};
 
 /// Merges two sorted `Digest` slices by ascending byte order.

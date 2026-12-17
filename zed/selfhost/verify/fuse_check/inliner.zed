@@ -5,21 +5,13 @@
 //! `lookup_mapped`, and `eval_lambda_in_region`.
 
 import span.types.{Span};
-
 import verify.fuse_check.index.{VerifyIndex, idx_producer};
-
 import verify.fuse_check.index_base.{node_ins, node_outs, set_region_results};
-
 import verify.fuse_check.index_edits.{EditBatch, edit_batch_resolve};
-
 import verify.fuse_check.inliner_clone.{CloneCtx, ClonedNode, clone_map_or_resolve, clone_single_node};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
 
 /// Extra value substitution entry `(old_val, new_val)` passed to region inliners.

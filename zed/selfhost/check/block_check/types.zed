@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/block_check.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.dot_assign_arena.{arena_syntax_mode};
-
 import syntax.ast.ids.{ExprId};
 
 /// Form 0 block or Form 0 conditional/call used in a value-requiring position.

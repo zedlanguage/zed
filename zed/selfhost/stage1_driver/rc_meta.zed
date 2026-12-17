@@ -6,7 +6,6 @@
 //! `> 48` words), and `rt_shim.c` call ownership signatures.
 
 import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias, s1_union_members_env};
-
 import stage1_driver.types.{ModuleEnv, StructLayout, empty_struct_layout};
 
 /// Non-refcounted scalar word (int, f64, bool, unit, void, raw code/rodata table pointer).

@@ -4,36 +4,23 @@
 //! Mirrors: crates/zed-check/src/linalg/einsum.rs
 
 import check.linalg.contraction_a.{CheckedLinalgResult};
-
 import check.linalg.dispatch.{plan_dispatch};
-
 import check.linalg.einsum_a.{
   EinsumSpec,
   collect_einsum_operands,
   fold_einsum_contracted_units,
   multiply_level_map_list,
 };
-
 import check.linalg.structure.{e_linalg_contract_index};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.ops_a.{shape_error_to_diag};
-
 import check.tensor.units_a.{LevelUnitMap, TensorType};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{ShapeAxis, shape_new, shape_scalar};
-
 import domains.shapes.unify.{ShapeUnifier};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{unit_one};
-
 import span.types.{Span};
 
 /// Checks an explicit-index `einsum` contraction in $O((V + E) \log V)$ time (`§8.4`).

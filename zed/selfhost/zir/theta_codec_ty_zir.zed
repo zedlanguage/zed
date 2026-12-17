@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-zir/src/theta_codec_ty.rs
 
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.codec_bin_dec_reader.{max_type_depth};
-
 import zir.theta_codec_ty.{
   Reader,
   push_str,
@@ -17,9 +15,7 @@ import zir.theta_codec_ty.{
   reader_read_u8,
   reader_remaining,
 };
-
 import zir.theta_validate.{ThetaError};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve_or_empty, sym_id};
 
 /// Pushes every type in [xs] onto [stk] in reverse order for LIFO DFS traversal.

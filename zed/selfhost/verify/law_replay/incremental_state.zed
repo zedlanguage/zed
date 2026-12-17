@@ -10,17 +10,11 @@
 //! `incremental_commit`, and top-level `incremental` compose in a strictly acyclic import DAG.
 
 import ds.id.{fill_bools, set_bool};
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{DomainFactKind, LinearWitness, RewriteStep};
-
 import verify.domain_fact.{DomainFactRes};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.law_replay.btree_seq.{
   Fenwick,
   fenwick_build,
@@ -28,41 +22,23 @@ import verify.law_replay.btree_seq.{
   region_node_tree_collect_region,
   region_node_tree_region_len,
 };
-
 import verify.law_replay.btree_seq_types.{RegionNodeTree};
-
 import verify.law_replay.compact.{compact_module};
-
 import verify.law_replay.error.{LawReplayError};
-
 import verify.law_replay.incremental_edits_tables.{build_bfs_regions, build_use_and_call_tables};
-
 import verify.law_replay.incremental_hash_types.{DigestMultiset};
-
 import verify.law_replay.incremental_state_arr.{OptDigest};
-
 import verify.law_replay.incremental_state_hash.{init_replay_hashes};
-
 import verify.law_replay.incremental_validate.{verify_domain_fact_inc};
-
 import verify.law_replay.index.{replay_index_build};
-
 import verify.law_replay.index_batch.{replay_batch_new};
-
 import verify.law_replay.index_core.{ReplayIndex};
-
 import verify.law_replay.index_emit.{set_region_slot};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.hash.merkle_ops.{FuncDigestTrie};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Persistent mutable state threaded across multi-step incremental certificate replay.

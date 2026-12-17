@@ -10,25 +10,15 @@
 //! 3. Post-sweep constant-map modules (`par_fold_flags`, `memory_plan`, `intrinsics_tiers`, `bytes`).
 
 import hash.digest.{digest_eq, digest_zero};
-
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import zir.bytes.{int_fits_i64, int_fits_u32};
-
 import zir.ir_ops.{prim_op_arity};
-
 import zir.memory_plan.{static_card_is_unique, static_card_join, static_card_tag};
-
 import zir.par_fold_flags.{par_fold_flags_decode, par_fold_op_max, par_fold_op_par_or};
-
 import zir.patch.{DynamicPatchSpec, PatchDomainPrune, patch_plan_make};
-
 import zir.patch_hash.{compute_patch_plan_digest};
-
 import zir.prim_meta.{prim_is_non_retaining_read};
-
 import zir.prim_meta_ext.{prim_ext_simple_meta, prim_from_ext_tag, prim_from_ext_text};
 
 local K = {

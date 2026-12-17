@@ -12,21 +12,13 @@
 //! order, and each helper is linear in the lengths of the lists it compares.
 
 import syntax.ast.{arena_decl};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{Decl, ImportKind, StructField, TestCase};
-
 import syntax.ast.dot_assign_arena.{arena_decl_dot_meta};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.ast.side.{arena_import_pin_annot, arena_struct_grammar};
-
 import syntax.ast.spec_meta_arena.{arena_struct_laws};
-
 import syntax.ast_eq.ctx.{
   EqCtx,
   EqStep,
@@ -40,7 +32,6 @@ import syntax.ast_eq.ctx.{
   id_debug,
   mismatch,
 };
-
 import syntax.ast_eq.decl_push.{
   ctx_push_callable_tail,
   ctx_push_decl_annot,
@@ -48,9 +39,7 @@ import syntax.ast_eq.decl_push.{
   ctx_push_struct_field,
   ctx_push_type_param_decls,
 };
-
 import syntax.ast_eq.decl_spec.{ctx_push_decl_proofs, ctx_push_struct_laws, ctx_step_decl_spec};
-
 import syntax.ast_eq.stmt.{
   ctx_push_bind_targets,
   ctx_push_boundaries,

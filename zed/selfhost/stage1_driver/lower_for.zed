@@ -6,17 +6,11 @@
 //! array matching host `zed-kernel` bit-for-bit.
 
 import inst.{CC_L, CC_LE};
-
 import intern.interner.{interner_resolve_or_empty};
-
 import ir.{IR_ADD, IR_CMP, IR_SUB, TY_I64};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{ExprFor, ForGen};
-
 import stage1_driver.ir_build.{
   irb_block_param,
   irb_const_i64,
@@ -28,19 +22,12 @@ import stage1_driver.ir_build.{
   irb_patch_br_else,
   irb_patch_jmp_phi,
 };
-
 import stage1_driver.lower_box.{box_val_to_word, emit_rt_call, unbox_word_to_val, val_type_of};
-
 import stage1_driver.lower_frames.{Emit, ForActiveLoop, ForFrame, LowerFrame, LowerRo, LowerVal, Machine};
-
 import stage1_driver.lower_util.{expect_bool_vreg, expect_int_vreg, pop_val};
-
 import stage1_driver.rc_lower.{emit_mark_word_ty};
-
 import stage1_driver.rc_meta.{s1_type_word_is_rc};
-
 import stage1_driver.s1_types.{S1Type};
-
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
 /// Refines `#any` element type [old_ty] using [got_ty] on first pushed element.

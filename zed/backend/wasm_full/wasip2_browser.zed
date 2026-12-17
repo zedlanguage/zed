@@ -6,9 +6,7 @@
 //! `64`, and comment-aware lexer).
 
 import consts.{WASM_EXT, WASM_OP};
-
 import leb128.{append_bytes, decode_hex_bytes, push_sleb_unchecked};
-
 import sections.{
   VAL_I32,
   VAL_I64,

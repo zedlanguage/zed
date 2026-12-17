@@ -26,17 +26,11 @@ import num.consts.{
   U16_SIGN_SHIFT,
   U32_SIGN_SHIFT,
 };
-
 import num.bfloat16.{CanonBf16, canon_bf16_from_bits, canon_bf16_to_f32_bits};
-
 import num.error.{NumError, Ord, ord_cmp_int, ord_is_lt};
-
 import num.float.{CanonF64, F64_FRAC_MASK, canon_f64_get, f32_bits_to_f64, f64_from_bits, f64_to_bits};
-
 import num.float32.{CanonF32, canon_f32_to_bits};
-
 import num.float16.{CanonF16, canon_f16_from_bits, canon_f16_to_f32_bits};
-
 import num.int.{
   Int,
   int_abs,
@@ -51,9 +45,7 @@ import num.int.{
   int_sub,
   int_to_zed,
 };
-
 import num.int.ops.{int_pow2, int_shl, int_shr_mag};
-
 import num.rat.{Rat, rat_cmp, rat_is_negative, rat_is_zero, rat_zero};
 
 /// Counts trailing zero bits in a positive integer [x] (`x > 0`).

@@ -4,28 +4,19 @@
 //! Mirrors: crates/zed-check/src/unit_check/poly_call.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.unit_check.model_a.{QuantityType, UnitCheckEnv, e_unit_polymorphic_error};
-
 import check.unit_check.poly.{InstantiatedCall, PolyParamSpec, PolyUnitScheme, poly_unit_var};
-
 import check.unit_check.poly_call_a.{
   CallInstState,
   bind_one_arg,
   materialize_ret_unit,
   poly_call_mismatch_diag,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.ext_intern.{StringInterner, SymId};
-
 import domains.units.infer.{solver_ensure_vars, solver_new, solver_solve};
-
 import domains.units.infer_terms.{UnitSolution, usol_get, uterm_is_concrete};
-
 import domains.units.types.{GradedUnit, Unit, UnitVarId, unit_linear, unit_one};
-
 import span.types.{Span};
 
 /// Instantiates a polymorphic `PolyUnitScheme` against concrete call arguments (`§4.1`, `§4.7`, `§4.10.3`).

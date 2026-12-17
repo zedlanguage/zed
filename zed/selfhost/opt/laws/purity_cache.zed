@@ -6,17 +6,11 @@
 //! `region_plain_fuse_safe` in strictly `O(V + E)` time.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import opt.laws.op_mask.{edge_fact_of, node_child_regions, type_admits_atom_impl};
-
 import opt.laws.purity_fuse.{node_plain_fuse_safe};
-
 import opt.laws.purity_node.{node_pure_total_with_table, outer_lambda_bodies, static_failure_atom_raw};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.util.{default_func_def, default_region};
-
 import zir.ir.{Region, ZirModule};
 
 /// Precomputed `O(1)`-query region purity and fuse-safety tables built in `O(V + E)`.

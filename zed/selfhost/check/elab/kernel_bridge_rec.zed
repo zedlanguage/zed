@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_rec.rs
 
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{NodeId, node_id};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{SymId};
-
 import kernel.value_types.{TermId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import check.elab.kernel_bridge_rec.callees.{collect_direct_callees};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 
 /// Wraps a self-recursive kernel lambda `fn_term` (whose body references `self_sym`) with the strict

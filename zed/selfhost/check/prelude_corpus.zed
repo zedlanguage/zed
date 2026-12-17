@@ -4,35 +4,20 @@
 //! Mirrors: crates/zed-check/src/prelude_corpus.rs
 
 import check.atom_fields.{AtomFieldTable, atom_field_register_type_fields};
-
 import check.prelude_corpus_parse.{prune_const_cast_invalid};
-
 import check.s5a_core.env_ops.{peel_mu_head};
-
 import check.s5a_core.types.{FnSig, ParamSig};
-
 import check.s5b_core.types_base.{ResolvedCallArg};
-
 import domains.interval.{iv_at_least, iv_from_i64};
-
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_pat_resolution};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat, arena_pat_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId};
-
 import syntax.ast.side.{arena_decl_param_pat, arena_expr_param_pat};
-
 import types.arena_ctors.{
   arena_array,
   arena_atom_payload,
@@ -41,17 +26,11 @@ import types.arena_ctors.{
   arena_map,
   arena_tuple,
 };
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{without_atoms};
-
 import types.carrier.{carrier_mask, carrier_mask_contains, carrier_mask_diff, carrier_mask_is_empty};
-
 import types.subtype.{is_subtype};
-
 import types.union_project.{project_record_field, project_tuple_elem};
 
 /// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.

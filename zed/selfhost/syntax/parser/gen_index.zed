@@ -9,25 +9,15 @@
 //! `IndexedDef` lookahead is `O(number of groups)`.
 
 import intern.interner.{SymId, interner_intern};
-
 import span.types.{Span};
-
 import syntax.token.{TokenKind};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.ast.{arena_alloc_decl, arena_alloc_stmt, arena_expr_span};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyBound, IndexKeyExpr};
-
 import syntax.ast.decl.{StmtIndexedDef};
-
 import syntax.ast.decl_item.{DeclIndexedDef};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_kw,
@@ -43,9 +33,7 @@ import syntax.parser.core_cursor.{
   peek_at,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{sync_to_decl, sync_to_stmt};
 
 /// Expects `;` and resynchronizes to the next statement when it is missing.

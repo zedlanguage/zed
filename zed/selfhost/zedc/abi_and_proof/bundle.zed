@@ -3,29 +3,17 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/bundle.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_cmp, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{LinearWitness};
-
 import verify.cert_codec.{decode_linear_witness};
-
 import verify.cert_codec_enc.{encode_linear_witness};
-
 import verify.cost_cert.{cost_digest, cost_encode};
-
 import verify.cost_cert.types.{CostCert};
-
 import verify.fptaylor.{certify_fptaylor, decode_fptaylor_cert, encode_fptaylor_cert};
-
 import verify.fptaylor.model.{ErrorBudget, FpTaylorDag};
-
 import verify.farkas.{verify_farkas};
-
 import verify.proof_kernel.{kernel_law_context_new};
-
 import verify.proof_kernel.context.{LawContext};
-
 import verify.proof_replay.{
   replay_build_artifact,
   replay_cache_key,
@@ -34,7 +22,6 @@ import verify.proof_replay.{
   replay_verify_only,
   replay_witness_block,
 };
-
 import verify.proof_replay.context.{
   ProofKernelReplayInput,
   ReplayContext,
@@ -45,15 +32,10 @@ import verify.proof_replay.context.{
   replay_context_with_proof_kernel_input,
   replay_context_with_trace_order_input,
 };
-
 import verify.proof_replay.types.{ProofCacheKey, WitnessBlock, WitnessKind, ZedProofArtifact};
-
 import verify.trace_order.{trace_order_encode_cert};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zedc.abi_and_proof.goals.{Goal, goal_witness_bytes};
-
 import zir.ir.{ZirModule};
 
 /// Discriminated proof verification subject stored inside [Subjects].

@@ -5,15 +5,10 @@
 //! Mirrors `crates/zed-types/src/union_project.rs` line-by-line (zero native recursion).
 
 import types.arena_node.{TypeArena, TypeId, TypeNode, arena_carriers};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_union};
-
 import types.carrier.{carrier_bit_index, carrier_mask_contains};
-
 import types.dnf.carrier_bits.{carrier_at};
-
 import types.dnf.indices.{
   ArenaTy,
   field_index,
@@ -23,7 +18,6 @@ import types.dnf.indices.{
   typed_ids,
   unfolded_index,
 };
-
 import types.value_stack.{pop_ids};
 
 /// Component projection target kind.

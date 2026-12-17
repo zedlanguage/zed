@@ -12,11 +12,8 @@
 //! `syntax.parser.if_expr_block`.
 
 import span.types.{Span, span_new};
-
 import syntax.ast.{arena_alloc_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.error_payload.{
   MixedIfRepair,
   MixedIfRepairInsertThenBeforeBlock,
@@ -24,15 +21,10 @@ import syntax.error_payload.{
   SyntaxErrorIfThenMissingElse,
   SyntaxErrorMixedIfBranchForm,
 };
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{at, at_kw, bump, current, enter_depth, leave_depth, prev_span, push_error};
-
 import syntax.parser.core_ops.{bp_or};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.if_expr_block.{build_if_chain, is_ident_word, parse_block_if_chain};
 
 /// Parses `if cond { ... } [else ...]` or `if cond then a else b`.

@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_trmc.rs
 
 import intern.interner.{SymId};
-
 import verify.codec_int.{arr_eq_int};
-
 import verify.fuse_check.zir_eq.{func_def_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{node_inputs_or_empty, topo_nodes};
-
 import verify.rec_fuse_check_precond.{
   PrecondCtx,
   TrmcListFuncInfo,
@@ -19,16 +15,13 @@ import verify.rec_fuse_check_precond.{
   classify_node_subtree_effect,
   classify_region_effect,
 };
-
 import verify.rec_fuse_check_precond_pair.{
   PrecondUnitRes,
   check_caller_pair_order_pos,
   check_trmc_stage_failure_safety,
   verify_direct_call_pair,
 };
-
 import verify.rec_fuse_check_precond_prim.{OptNodeId};
-
 import verify.rec_fuse_check_precond_trmc_match.{
   extract_cons_unpack,
   find_structural_cons_tail,
@@ -37,7 +30,6 @@ import verify.rec_fuse_check_precond_trmc_match.{
   match_trmc_list_struct,
   nil_dispatch_body_ok,
 };
-
 import verify.rec_fuse_check_types.{
   RecFuseCheckError,
   RecFuseWitness,
@@ -46,11 +38,8 @@ import verify.rec_fuse_check_types.{
   err_trmc,
   err_witness,
 };
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, ValueId};
 
 /// Result of verifying a TRMC list-building function.

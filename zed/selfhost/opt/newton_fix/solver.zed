@@ -14,9 +14,7 @@
 //!   and `max_scc_dim` bounds, and project back with fail-closed `#overflow` detection.
 
 import ds.id.{fill_ints, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import opt.newton_fix.poly.{
   NewtonConfig,
   NewtonError,
@@ -27,11 +25,8 @@ import opt.newton_fix.poly.{
   newton_config_validate,
   poly_system_validate,
 };
-
 import opt.newton_fix.poly_ops.{eval_jacobian_block, poly_system_eval_at, poly_system_eval_var_at};
-
 import opt.newton_fix.semiring.{SemiVal};
-
 import opt.newton_fix.semiring_ops.{
   fill_semi,
   get_semi,
@@ -44,11 +39,8 @@ import opt.newton_fix.semiring_ops.{
   semi_zero,
   set_semi,
 };
-
 import opt.newton_fix.solver_ops.{build_dep_graph, group_scc_components, kleene_star_matrix_valid};
-
 import opt.newton_fix.tropical_exact.{lift_system, project_trop128};
-
 import zir.arr.{get_bool, get_int};
 
 /// Result of solving a single cyclic SCC via Newton iteration (`solve_newton_scc`).

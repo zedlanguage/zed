@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_record.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{TermField};
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops.{CallArg, RecordField};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
-
 import check.elab.{ArgPun, ArgSource};
-
 import check.elab.kernel_bridge_step.{
   KRecordStep,
   KStep,
@@ -28,9 +20,7 @@ import check.elab.kernel_bridge_step.{
   kfresh_sym,
   pop_term,
 };
-
 import check.elab.kernel_bridge_with.{wrap_atom_passthrough};
-
 import check.s4_core.check_types.{AtomBubblePolicy, StructFieldInfo, StructInfo, atom_bubble_is_none};
 
 /// Schedules kernel lowering for a record literal `{ f1: e1, f2: }`.

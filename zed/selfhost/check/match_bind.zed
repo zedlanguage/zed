@@ -3,41 +3,23 @@
 //! Mirrors: crates/zed-check/src/match_bind.rs
 
 import check.match_or.{OrSiteInfo, pat_has_binders};
-
 import check.atom_fields.{AtomFieldSlotPlan, project_atom_field_ty};
-
 import check.match_pat.{LoweredArmPat};
-
 import check.narrow_core.{lower_is_test_type};
-
 import check.s5b_core.env.{TypeEnv, env_push_diag};
-
 import check.s5b_core.env_tx.{env_set_def_type, env_set_scope_sym};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_pat, arena_pat_span};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import types.arena_node.{TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.union.{narrow_union_type};
-
 import types.union.pat.{PatArena, pat_types};
-
 import types.union_project.{project_atom_payload, project_record_field, project_tuple_elem};
 
 /// Appends all type handles in [items] onto [dst] in-place (`RC=1`).

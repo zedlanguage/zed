@@ -6,38 +6,24 @@
 //! skipped under `@fuel` (`!allow_rec_transform`) or `@cryptosafe` isolation.
 
 import driver.ddg_emit.{emit_module_ddg_ranks};
-
 import driver.s1_core.error.{DriverError};
-
 import intern.interner.{StringInterner};
-
 import verify.grade.{Grade};
-
 import verify.memory_plan_check.{
   MemoryPlanCert,
   MemoryPlanCertError,
   build_memory_plan_cert,
   verify_memory_plan_cert_against_truth,
 };
-
 import verify.rc_spec_check.{RcSpecCert, RcSpecCertError, verify_rc_spec_cert_commitments};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.memory_plan.{StaticCard, StaticMemoryPlan};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
 
 /// Candidate UMP-2 polyvariant specialization bundle verified fail-closed by [run_ump_rc_spec_pass].

@@ -5,13 +5,9 @@
 //! `convert_apply.zed`, and shared conversion types/relations live in `convert_types.zed`.
 
 import domains.units.base_exp.{BaseExpansion, FracFactor, bexp_mul_pow, bexp_one, bexp_rational_ratio_to};
-
 import domains.units.expand.{expand_vec_to_base};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_num.{div_euclid, floor_div, gcd, int_bit_len, rem_euclid};
-
 import domains.units.ext_rat.{
   Rat,
   rat_from_int,
@@ -24,13 +20,9 @@ import domains.units.ext_rat.{
   rat_pow_checked,
   rat_zero,
 };
-
 import domains.units.registry.{UnitRegistry};
-
 import domains.units.types.{LogBase, Unit, unit_linear};
-
 import domains.units.vec.{uvec_div, uvec_eq};
-
 import domains.units_affine.bigfloat.{
   BigFloat,
   bf_div,
@@ -41,13 +33,9 @@ import domains.units_affine.bigfloat.{
   bf_to_f64,
   bf_zero,
 };
-
 import domains.units_affine.bigfloat_trans.{eval_expansion_ln};
-
 import domains.units_affine.convert_types.{ConversionPlan, ConversionPlanResult};
-
 import domains.units_affine.print_core.{print_canonical_base_form};
-
 import domains.units_affine.types.{
   NumericKind,
   OptRat,

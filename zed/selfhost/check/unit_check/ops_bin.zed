@@ -11,7 +11,6 @@ import check.unit_check.model_a.{
   qty_strict,
   qty_unitless,
 };
-
 import check.unit_check.ops_bin_a.{
   BinaryUnitOp,
   CheckedBinaryOp,
@@ -20,15 +19,10 @@ import check.unit_check.ops_bin_a.{
   check_point_binary,
   resolve_binary_operands,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{unit_axis, unit_is_log, unit_is_point};
-
 import domains.units_affine.types.{nkind_name};
-
 import span.types.{Span};
 
 /// Checks one binary physical-unit operator and surfaces any affine point scale factor (`§4.10`).

@@ -4,33 +4,21 @@
 //! Mirrors: crates/zed-check/src/ufcs_coherence.rs
 
 import check.s5b_core.diag_helpers.{e_overload_overlap};
-
 import check.s5b_core.env.{TypeEnv, env_is_disjoint, env_is_empty, env_is_subtype, env_push_diag};
-
 import check.s5b_core.types_base.{FnSig, dummy_fn_sig, dummy_param_sig};
-
 import check.ufcs_buckets.{format_fn_sig_brief};
-
 import check.ufcs_coherence.multi_bucket.{
   collect_aligned_candidate_pairs,
   collect_ordered_candidate_pairs,
   ordered_pair,
 };
-
 import diag.model.{diag_error, diag_with_secondary_label};
-
 import intern.interner.{StringInterner};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def};
-
 import resolve.model.{DefId};
-
 import types.arena_ctors.{arena_func, arena_tuple};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.arena_ops.{ty_diff, ty_inter, ty_union};
-
 import types.print.{format_type};
 
 /// Computes the minimum required parameter count of [sig] (excluding defaulted parameters).

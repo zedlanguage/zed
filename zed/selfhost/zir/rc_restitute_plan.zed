@@ -15,24 +15,17 @@
 //! `ElseHandle` planners live in `zir.rc_restitute_gamma` and `zir.rc_restitute_else`.
 
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_region_params, value_needs_rc};
-
 import zir.rc_liveness.{
   ModuleLiveness,
   liveness_collect_child_uses_for_tracked,
   liveness_region,
   liveness_top_captures,
 };
-
 import zir.rc_liveness.tree_sort.{ChildTrackedUses};
-
 import zir.rc_outcomes_map.{detect_gamma_tag_guard};
-
 import zir.rc_outcomes_types.{ModuleOutcomes};
-
 import zir.rc_restitute_plan.core.{
   RestituteAcc,
   RestituteEntry,
@@ -43,25 +36,17 @@ import zir.rc_restitute_plan.core.{
   restitution_plan_push_moved_outer,
   restitution_plan_push_owned_outer,
 };
-
 import zir.rc_restitute_plan.ctx.{RegionRestituteCtx, ctx_owns};
-
 import zir.rc_restitute_plan.demand.{
   OwnedDemandIndex,
   owned_demand_index_branches_demand_owned,
   owned_demand_index_build,
 };
-
 import zir.rc_restitute_plan.last_use.{compute_local_outer_last_use, is_live_after_in};
-
 import zir.rc_restitute_gamma.{try_gamma_tag_restitution};
-
 import zir.rc_restitute_gamma_idx.{OptRegionUseIndex, region_use_index_build};
-
 import zir.rc_restitute_else.{plan_else_node};
-
 import zir.arr.{concat_ints, get_int, sort_dedup_ints};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Builds the module restitution plan and applies the mode changes it implies to [borrows] (Rust

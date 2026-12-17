@@ -10,15 +10,10 @@
 //! - [eval_lambda_in_region] resolves every argument through `batch_resolve` before indirect fallback apply.
 
 import opt.fuse.emit_source.{SourceIter};
-
 import opt.fuse.ir_util.{node_ins};
-
 import opt.laws.clone.{inline_region_into, set_region_results};
-
 import opt.laws.index.{ModuleIndex, idx_producer};
-
 import opt.laws.index_batch.{RewriteBatch, batch_resolve};
-
 import opt.laws.index_emit.{
   batch_create_region,
   batch_emit_apply_indirect,
@@ -26,17 +21,11 @@ import opt.laws.index_emit.{
   batch_emit_node,
   batch_emit_prim,
 };
-
 import span.types.{Span};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Output returned by [emit_step_advance].

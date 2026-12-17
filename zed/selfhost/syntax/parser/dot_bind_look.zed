@@ -9,11 +9,8 @@
 //! is linear in the number of tokens and groups it passes at the outer level.
 
 import syntax.parser.core.{Parser, is_dot_assign};
-
 import syntax.parser.core_cursor.{find_matching_paren};
-
 import syntax.parser.display_lookahead.{ScanStatus, kind_at, kind_at_ident, kind_at_is};
-
 import syntax.parser.hooks.{ParseHooks};
 
 /// Reports whether `'.'? '(' BindTarget ',' ... ')' (':' Type)? '='` (tuple destructuring) starts at [start].

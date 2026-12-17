@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-driver/src/live_eval/verify.rs
 
 import driver.live_eval.cap.{LiveEvalError};
-
 import intern.interner.{StringInterner};
-
 import verify.trace_order.{trace_order_new_cert};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.ddg_rank.{ValueDdgRank};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Returns `true` when [module] carries `@cryptosafe` full-scan `ParBool`, `ParFork`, or padded `Theta`

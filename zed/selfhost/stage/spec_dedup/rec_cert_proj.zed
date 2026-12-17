@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/rec_cert_proj.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import verify.termination.{
   LexLevelSpec,
   NumericDescentProof,
@@ -15,15 +14,10 @@ import verify.termination.{
   TerminationProofWitness,
   TerminationSccCert,
 };
-
 import verify.termination_check.{verify_termination_cert};
-
 import verify.termination_codec.{encode_termination_cert, termination_cert_new};
-
 import verify.termination_decode.{decode_termination_cert};
-
 import zir.arr.{get_int};
-
 import stage.spec_dedup.{SpecDedupEntry};
 
 /// Remaps old parameter index [old_p] through dense parameter remap table (`-1` means eliminated).

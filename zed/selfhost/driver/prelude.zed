@@ -11,19 +11,12 @@ import driver.prelude_scan.{
   rewrite_prelude_decl,
   scan_code_ident_tokens,
 };
-
 import driver.s2_core.text.{str_contains_substr};
-
 import hash.digest.{Digest};
-
 import resolve.deps.sort.{sort_dedup_ints};
-
 import resolve.deps.text.{str_trim};
-
 import resolve.prelude_load.{compute_embedded_prelude_hash};
-
 import resolve.prelude_names.{embedded_prelude_export_names};
-
 import zir.arr.{get_int, get_str};
 
 /// ASCII newline byte (`'\n'`) used to preserve user byte offsets when appending prelude.

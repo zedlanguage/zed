@@ -5,19 +5,12 @@
 //! `check_else_handle`, `expect_in`, `expect_out`, `check_reg_arity`).
 
 import zir.error.{ZirError};
-
 import zir.ir.{FuncDef, ZirModule, zir_edge_fact, zir_else_arms};
-
 import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan};
-
 import zir.validate_arena.{get_node, get_region, get_value};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
 
 /// Checks a `#lambda` node: one output, and a body whose parameters cover the declared parameters plus the

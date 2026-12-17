@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/infer_else.rs
 
 import check.env.tx_ops.{type_env_rollback_branch_narrowings, type_env_set_expr_type};
-
 import check.failure.{apply_else_arm_pat, classify_else_pat};
-
 import check.s5a_core.arr.{s5a_contains_int};
-
 import check.diag.{invalid_op_diag};
-
 import check.s5a_core.types.{CheckInputs, TxMark, TypeEnv};
-
 import syntax.ast.{AstArena, arena_expr_span};
-
 import syntax.ast.expr_ops.{BinOp, ElseArm, bin_op_as_str};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import types.arena_ctors.{arena_atom};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{atom_tags, extract_atoms, without_atoms};
-
 import types.carrier.{carrier_mask_contains};
-
 import types.subtype.{arena_is_subtype};
 
 /// Splits [base_ty] into `(arena, non_atom_part, remaining_atoms)` for `else` chain checking.

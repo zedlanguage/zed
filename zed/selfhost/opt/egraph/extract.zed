@@ -13,11 +13,8 @@
 //! DAG-aware extraction adds at most `dag_refine_passes` refinement passes.
 
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.extract.dag.{extract_dag_aware};
-
 import opt.egraph.extract.knuth.{extract_acyclic};
-
 import opt.egraph.extract.model.{
   DefaultCostModel,
   ExtractConfig,
@@ -30,7 +27,6 @@ import opt.egraph.extract.model.{
   extract_config_default,
   extract_config_validate,
 };
-
 import opt.egraph.extract.model_dag.{
   ExtractResult,
   ExtractedDag,
@@ -38,14 +34,12 @@ import opt.egraph.extract.model_dag.{
   extracted_dag_empty,
   extracted_node_is_wipe,
 };
-
 import opt.egraph.extract.verify.{
   cmp_enode_canonical,
   extracted_dag_is_postorder,
   extracted_node_eq,
   verify_extracted_dag_acyclic,
 };
-
 import opt.egraph.node.{ENode};
 
 /// Returns the default `ExtractConfig` (`max_nodes = 100000`, `dag_refine_passes = 4`).

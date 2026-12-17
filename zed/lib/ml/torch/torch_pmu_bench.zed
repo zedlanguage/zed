@@ -4,7 +4,6 @@
 //! in retired instructions and heap allocation bytes from `n` to `8 * n`.
 
 import optim.{AdamWConfig, adamw_init, adamw_step};
-
 import tensor.{tensor_add, tensor_arange, tensor_scale, tensor_sum};
 
 /// Linear `O(n)` elementwise tensor add + scale + reduction benchmark.

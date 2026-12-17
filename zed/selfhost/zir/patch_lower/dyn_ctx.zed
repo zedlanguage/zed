@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-zir/src/patch_dynamic_lower.rs
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.patch.{DynamicPatchSpec, PatchPlan};
-
 import zir.theta_lower.{
   ZirAppender,
   pure_bool_fact,
@@ -24,9 +21,7 @@ import zir.theta_lower.{
   appender_emit_prim,
   appender_set_region_results,
 };
-
 import zir.patch_lower.types.{LowerAtoms};
-
 import span.types.{Span};
 
 /// Shared lowering context threaded across dynamic `Map`, `RankArray`, and `Seq` steps.

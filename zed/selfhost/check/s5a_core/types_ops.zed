@@ -2,7 +2,6 @@
 //! `ResolvedUnitView`, `ArrowShapeTable`, `FnContext`, `UnitCheckEnv`).
 
 import check.s5a_core.types.{CallableFrame, FnContext, ResolvedUnitView};
-
 import check.s5a_core.types_aux.{
   ArrowShapeTable,
   BlockTable,
@@ -13,23 +12,14 @@ import check.s5a_core.types_aux.{
   UnitCheckEnv,
   UnitOrigin,
 };
-
 import domains.units.ext_intern.{interner_new};
-
 import domains.units.prelude.{build_prelude_registry};
-
 import domains.units.registry.{reg_new};
-
 import domains.units.types.{Unit, unit_one};
-
 import domains.units_affine.types.{NumericKind};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId, DefInfo, OverloadSet, OverloadSetId, Resolution};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId};
 
 /// Creates a pure `ExternalEffects` summary (`reads_external = false`, `writes_external = false`).

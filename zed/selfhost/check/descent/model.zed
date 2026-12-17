@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/descent.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Stable diagnostic code: `@total` function could not be proved terminating.

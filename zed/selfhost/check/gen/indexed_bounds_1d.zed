@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/gen/indexed_bounds_1d.rs
 
 import check.gen.boundary.{check_1d_boundary_collisions};
-
 import check.gen.boundary_expr.{classify_relative_offset_typed, extract_index_key_const_interval};
-
 import check.gen.boundary_sym.{
   SymBoundaryBox,
   SymReadDemand,
@@ -16,7 +14,6 @@ import check.gen.boundary_sym.{
   extract_sym_endpoint,
   is_1d_sym_point_covered,
 };
-
 import check.gen.boundary_types.{
   Boundary1D,
   SelfRead1D,
@@ -28,9 +25,7 @@ import check.gen.boundary_types.{
   sym_ep_const,
   sym_ep_shift,
 };
-
 import check.gen.state.{IndexedDefState};
-
 import check.gen.types.{
   E_GEN_BOUNDARY_COLLISION,
   E_GEN_FORWARD_READ,
@@ -40,15 +35,10 @@ import check.gen.types.{
   E_GEN_UNVERSIONED_SELF_READ,
   emit_gen_error,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
 
 /// Collects constant and symbolic 1D boundaries from [state].

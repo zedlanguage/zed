@@ -18,7 +18,6 @@ import domains.injective.types.{
   facet_grade_name,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{opt_domain_refusal_none};
 
 /// Checks Catalog Entry 9 (`@injective` verified function call).

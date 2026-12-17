@@ -7,19 +7,12 @@
 //! (`r8_selfhost_port_stage_p2_scaling.rs`).
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, interner_new};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import stage.fact_wave.{FactWaveInput, FactWaveReport, LiveSpecEdge, SpecFactSeed, fact_wave_report_get};
-
 import stage.fact_wave.solve.{run_fact_waves};
-
 import stage.p2_core.check_types.{ExternalEffects, FactSummary, fact_summary_empty};
-
 import stage.p2_core.dag_types.{
   CheckDeclNode,
   CompileDag,
@@ -29,23 +22,16 @@ import stage.p2_core.dag_types.{
   compile_dag_add_node,
   compile_dag_new,
 };
-
 import stage.p2_core.limits.{stage_limits_default};
-
 import stage.part2.{stage_part2_smoke};
-
 import stage.pe_barrier.{pe_barrier_run, pe_barrier_scheduler_new};
-
 import stage.spec_dedup.{CanonicalSpecHash, CanonicalSpecId};
-
 import stage.tests_p2.probe_barriers_interleave.{
   probe_fact_waves_and_cutoff,
   probe_interleave_scheduler,
   probe_pe_barrier_and_cycles,
 };
-
 import stage.tests_p2.probe_eval_residual_spec.{probe_eval_ops_and_cache, probe_residual_and_spec};
-
 import stage.tests_p2.probe_rec_intr_decides.{probe_decides_and_pipeline, probe_rec_effects_and_intrinsics};
 
 /// Prime modulus shared with Rust checksum verification (`1_000_000_007`).

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zedc/src/lib.rs (inspect and rewrite subcommand flag parsing).
 
 import zedc.commands.{cli_opt_level_parse};
-
 import zedc.core.text.{parse_uint_dec};
-
 import zedc.inspect_commands.{ExplainArgs, InspectArgs, MemArgs, SizeArgs, TargetsArgs};
-
 import zedc.rewrite_commands.{RewriteArgs, default_mem_limit_bytes, default_work_limit};
-
 import zedc.zedc_lib_parse_tools.{cli_is_flag, cli_need_val, parse_file_json_dot};
-
 import zedc.zedc_lib_types.{Command};
 
 /// Parses `zedc targets` flags.

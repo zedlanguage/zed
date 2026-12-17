@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/par_fork.rs
 
 import codegen.par_fork.admit.{admit_par_node, par_fork_plan_index};
-
 import codegen.par_fork.dag.{define_one_dag_chunk_thunk, emit_dag_schedule};
-
 import codegen.par_fork.inline.{
   DagChunkThunkMeta,
   DagScheduleMeta,
@@ -14,15 +12,10 @@ import codegen.par_fork.inline.{
   ParForkMeta,
   par_fork_lower_state_empty,
 };
-
 import codegen.par_fork.lower.{define_one_par_fork_thunk, emit_par_fork};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.strategy.target_spec.{ParLowering};
-
 import codegen.s2_core.clif.{ClifFunc, ClifModule, clif_emit};
-
 import codegen.s2_core.target.{
   SpeculativeRejectReason,
   SpeculativeSelectCandidate,
@@ -31,15 +24,10 @@ import codegen.s2_core.target.{
   evaluate_speculative_select,
   target_profile,
 };
-
 import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.par_bool.{collect_branch_outer_captures};
-
 import zir.par_fork.{ParForkPlan};
 
 /// Target-checked speculative-select lowering verdict bridged to `SpeculationPolicy`.

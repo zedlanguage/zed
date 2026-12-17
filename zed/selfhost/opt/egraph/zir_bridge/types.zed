@@ -18,19 +18,12 @@
 //! Complexity: every function in this module runs in $O(1)$ time apart from record copies.
 
 import opt.egraph.cert.types.{CertEmitConfig, CertEmitError, ce_err_ok, cert_emit_config_default};
-
 import opt.egraph.extract.model.{ExtractConfig, ExtractError, ex_err_ok, extract_config_default};
-
 import opt.egraph.fold_ops.{SaturationError, SchedulerConfig, sat_err_ok, scheduler_config_default};
-
 import opt.egraph.node_limits.{EGraphError, EGraphLimits, eg_err_ok, egraph_limits_default};
-
 import opt.egraph.pat.{EmatchError, em_err_ok};
-
 import opt.egraph.rules.{EGraphRewriteRule};
-
 import zir.error.{ZirError};
-
 import zir.facts.{ZirType};
 
 // --- Non-Associative IEEE 754 Op Tags ---

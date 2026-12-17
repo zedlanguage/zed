@@ -8,9 +8,7 @@
 //! extended integers, affine elements, semiring matrices, and FSM maps.
 
 import zir.scan_eval.{AffineElem, ExtInt};
-
 import zir.scan_eval_matrix.{FsmMap, SemiringMatrix};
-
 import zir.scan_types.{ScanDirection};
 
 /// Element of a reference scan.

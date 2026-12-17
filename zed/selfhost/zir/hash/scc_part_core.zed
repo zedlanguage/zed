@@ -14,11 +14,8 @@ import zir.hash.scc_part_ops.{
   slice_bools,
   sort_rank_vertices,
 };
-
 import zir.hash.scc_types.{PeerGraph};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{slice_ints};
 
 /// Mutable ordered vertex partition with $O((k + E) \log k)$ equitable refinement and stack-based undo

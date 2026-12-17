@@ -8,9 +8,7 @@
 //! `O(1)` call stack.
 
 import ds.id.{int_to_str, u32_max};
-
 import syntax.user_grammar.charset.{charset_empty, charset_union};
-
 import syntax.user_grammar.compile_types.{
   CompiledClauseSlice,
   CompiledUserGrammar,
@@ -20,18 +18,14 @@ import syntax.user_grammar.compile_types.{
   ug_rule_name,
   ug_sym_str,
 };
-
 import syntax.user_grammar.engine_doc.{join_str_parts};
-
 import syntax.user_grammar.engine_leaf.{decode_lit_bytes_utf8};
-
 import syntax.user_grammar.error.{
   ExecErrModeMismatch,
   ExecErrSerializeMismatch,
   ExecErrUnknownRule,
   GrammarExecError,
 };
-
 import syntax.user_grammar.print_state.{
   PrintClauseTask,
   PrintListTask,
@@ -42,7 +36,6 @@ import syntax.user_grammar.print_state.{
   printer_push_task,
   printer_token_text,
 };
-
 import syntax.user_grammar.value.{ParsedDocument, ParsedValueId, doc_field_by_name, doc_node, doc_sym_str};
 
 /// Deterministically serializes [doc] to canonical text under compiled text grammar [gram].

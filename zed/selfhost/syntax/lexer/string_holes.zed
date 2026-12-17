@@ -18,21 +18,13 @@ import syntax.consts.{
   ASCII_SLASH,
   ASCII_STAR,
 };
-
 import span.types.{FileId};
-
 import intern.interner.{StringInterner};
-
 import syntax.token.{Token};
-
 import syntax.error.{SyntaxError};
-
 import syntax.lexer.{Lexed};
-
 import syntax.lexer.scanner.{Scanner, make_tok};
-
 import syntax.lexer.scan.{scanner_run};
-
 import syntax.lexer.string_holes_bytes.{
   hole_byte,
   is_char_boundary,

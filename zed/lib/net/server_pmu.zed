@@ -2,13 +2,9 @@
 //! sharded web server engine (`zed/lib/net/server_pmu.zed`, granted `port(Pmu)`).
 
 import net.http_types.{http_str_bytes};
-
 import net.router.{Router, router_add};
-
 import net.server.{server_accept, server_close, server_drain_write, server_feed_bytes, server_new};
-
 import net.server_conn.{ServerConfig, server_config_default};
-
 import net.server_shard.{ServerShard, WebServer};
 
 /// Scaling verdict for a `1x -> 8x` hardware-PMU measurement.

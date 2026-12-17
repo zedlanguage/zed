@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/abi_rpc_split.rs
 
 import hash.blake3.{blake3_hash};
-
 import rt.memo.framing.{push_le_bytes, str_to_utf8_bytes};
-
 import rt.word_atoms.{
   atom_invalid_utf8,
   atom_not_found,

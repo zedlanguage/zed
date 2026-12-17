@@ -10,9 +10,7 @@ import domains.injective.eval.{
   eval_key_expr,
   pick_two_distinct_vals,
 };
-
 import domains.injective.expr_coords.{push_key_exprs, referenced_active_coords};
-
 import domains.injective.types.{
   CatalogEntry,
   CheckMode,
@@ -24,9 +22,7 @@ import domains.injective.types.{
   WitnessVal,
   check_mode_wants_collision,
 };
-
 import domains.injective.types_ops.{int_bsearch, opt_domain_refusal_none, witness_val_eq, witness_vec_eq};
-
 import domains.units.ext_num.{int_to_dec};
 
 /// Optional verified `CollisionCounterexample` passed cleanly across call boundaries.

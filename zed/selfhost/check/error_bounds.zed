@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/error_bounds.rs
 
 import check.error_bounds.annot.{parse_approx_annot};
-
 import check.error_bounds.eval.{EvalSummary};
-
 import check.error_bounds.eval_run.{eval_dag};
-
 import check.error_bounds.interval.{
   ApproxPrefer,
   ApproxSpec,
@@ -30,35 +27,20 @@ import check.error_bounds.interval.{
   rat_or_zero,
   rat_pow2,
 };
-
 import check.error_bounds.lower.{ErrorBoundReport, refusal_to_diag, validate_approx_budget};
-
 import check.error_bounds.lower_unit.{check_ast_approx_bounds};
-
 import check.error_bounds.lower_util.{is_exact_const_in_carrier};
-
 import check.error_bounds.plan.{check_lowered_dag, plan_fixed_auto, verify_fixed_carrier};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner};
-
 import num.error.{ord_to_int};
-
 import num.int.{int_mul, int_one, int_sub};
-
 import num.int.ops.{int_pow2};
-
 import num.low_float.{FloatFormat, float_format_spec};
-
 import num.rat.{Rat, rat_cmp, rat_from_int, rat_is_positive, rat_is_zero, rat_new, rat_to_string, rat_zero};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Permanent diagnostic code for invalid/non-positive/sub-ULP `@approx` budgets (`§4.1` rule 1).

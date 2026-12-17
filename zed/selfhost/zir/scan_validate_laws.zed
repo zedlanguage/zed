@@ -4,7 +4,6 @@
 //! `is_valid_semiring_carrier`, `canonical_monoid_identity`).
 
 import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
-
 import zir.scan_plan.{ScanIdentity};
 
 /// Tests whether the operator accepts the carrier.

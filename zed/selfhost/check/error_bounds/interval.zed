@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/error_bounds/interval.rs
 
 import num.error.{NumError, ord_to_int};
-
 import num.int.{
   Int,
   int_add,
@@ -19,11 +18,8 @@ import num.int.{
   int_to_signed_limbs,
   int_zero,
 };
-
 import num.int.bigint.{limbs_shr};
-
 import num.int.ops.{int_div_floor_nonzero, int_pow2, int_shl};
-
 import num.rat.{
   Rat,
   rat_abs,
@@ -43,7 +39,6 @@ import num.rat.{
   rat_sub,
   rat_zero,
 };
-
 import span.types.{Span};
 
 /// Maximum rational bit-width before outward rounding triggers.

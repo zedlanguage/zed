@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/hash_plan.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import zir.arr.{get_int};
-
 import zir.ir.{
   ZirModule,
   zir_const_val,
@@ -23,21 +17,13 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind};
-
 import stage.eval_cache.{hash_const_val};
-
 import stage.p2_core.arr.{HeapItem, sort_heap_items};
-
 import stage.p2_core.check_types.{external_effects_pure, fact_summary_empty};
-
 import stage.residual_topo.{ModuleTopoDeps, topo_order_region_nodes_with_deps};
-
 import stage.spec.{SpecOutcome, spec_key_map_str};
-
 import stage.spec_dedup.{
   CanonicalSpecHash,
   CanonicalSpecId,
@@ -46,9 +32,7 @@ import stage.spec_dedup.{
   canonical_spec_hash_eq,
   spec_dedup_table_new,
 };
-
 import stage.spec_dedup.fold.{CandidateOutput};
-
 import stage.spec_dedup.meta.{SpecDedupInput};
 
 /// Auto-total map of specialization deduplication domain hash tags.

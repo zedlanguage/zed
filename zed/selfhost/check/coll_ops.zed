@@ -4,43 +4,24 @@
 //! Mirrors: crates/zed-check/src/coll_ops.rs
 
 import check.atom_bubble.{merge_operand_atoms};
-
 import check.diag.{invalid_key_type_diag, invalid_op_diag, non_finite_op_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.types.{TypeEnv};
-
 import check.s5a_core.types_aux.{CollectionOp};
-
 import domains.interval.{iv_as_singleton};
-
 import intern.interner.{StringInterner};
-
 import check.coll_ops.map_guarantee.{try_lookup_const_map_display};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.coll.key_valid.{MissAtomKind, is_valid_key_type, is_valid_key_type_declared_fields};
-
 import types.coll.key_valid.{LookupOutcome};
-
 import types.coll_lookup.{classify_lookup};
-
 import types.coll_rules.{is_finite_collection};
-
 import types.float_domain.{FloatKind};
 
 /// Returns `true` when [name] is one of the built-in polymorphic collection constructor names.

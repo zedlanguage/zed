@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/live_patch/wx_bridge.rs
 
 import driver.live_eval.{compile_zir_to_native};
-
 import driver.live_eval.table.{
   live_add_fn,
   live_remove_fn,
@@ -12,26 +11,18 @@ import driver.live_eval.table.{
   live_slot_page_id,
   live_slot_snapshot,
 };
-
 import driver.live_eval.table.promote.{table_stats};
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.live_eval.wx_page.{LiveFnHandle};
-
 import driver.live_patch.code_table.{FnPatchSpec, verify_patch_authority};
-
 import driver.live_patch.diff.{ReactiveDiffPlan};
-
 import driver.live_patch.types.{CodeTier, Epoch, FnSlotId, LivePatchError};
-
 import driver.live_patch.wx_bridge_ops.{
   WxCodeTable,
   wx_code_table_resolve_callable,
   wx_code_table_set_callees,
   wx_eval_live_handle_for_slot,
 };
-
 import driver.live_patch.wx_bridge_undo.{
   EvalUndoOp,
   WxPatchCap,
@@ -41,7 +32,6 @@ import driver.live_patch.wx_bridge_undo.{
   to_eval_tier,
   wx_patch_cap_to_eval,
 };
-
 import driver.live_patch.wx_page.{
   EvalCodeTable,
   EvalFnSlotId,
@@ -51,9 +41,7 @@ import driver.live_patch.wx_page.{
   wx_page_from_live_handle,
   wx_page_retire,
 };
-
 import resolve.deps.sort.{sort_dedup_ints};
-
 import zir.arr.{get_int};
 
 /// Inserts all integer IDs from [items] into [target].

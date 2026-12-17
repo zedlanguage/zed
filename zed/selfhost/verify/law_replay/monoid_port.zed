@@ -7,24 +7,17 @@
 //! `port_keypaths_disjoint`.
 
 import intern.interner.{SymId};
-
 import verify.law_replay.error.{LawReplayContext, PortCommutePolicy, law_replay_context_port_policy};
-
 import verify.law_replay.index_core.{
   ReplayIndex,
   replay_index_const_of,
   replay_index_keypath_of,
   replay_index_producer,
 };
-
 import verify.law_replay.keypath.{const_val_eq, node_inputs_arr, origin_descriptor_eq};
-
 import verify.linear.{LinearIneq, LinearProblem, LinearTerm, ineq_single};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{KeyStep};
 
 /// Builds the canonical [LinearProblem] asserting `val != 0`.

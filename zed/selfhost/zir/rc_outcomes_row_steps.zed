@@ -9,33 +9,19 @@
 //! Rust `BTreeSet<SymId>` becomes a `SymId` array sorted by `raw`.
 
 import ds.bitset.{bitset_contains};
-
 import intern.interner.{SymId};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_region, liveness_region_subtree_uses};
-
 import zir.rc_liveness.tree_build.{def_empty_region};
-
 import zir.rc_outcomes_atoms.{AtomSet};
-
 import zir.rc_outcomes_join.{else_body_transfers_owned};
-
 import zir.rc_outcomes_prim.{extract_prim_untouched};
-
 import zir.rc_outcomes_types.{FuncOutcomeSummary, func_outcome_untouched_tags_for_param};
-
 import zir.rc_restitute_plan.core.{modes_slot_owned};
-
 import zir.rc_restitute_plan.demand.{region_demands_owned};
 
 /// Read-only inputs of one per-parameter row evaluation.

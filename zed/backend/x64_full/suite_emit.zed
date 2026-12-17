@@ -5,25 +5,15 @@
 //! linkable ELF64 `.o` object file for live Linux x86-64 hardware execution.
 
 import bytes_util.{gi, push_u64, read_i32_le, read_i64_le};
-
 import elf64.{Elf64Input, compose_units, elf64_emit_object, unit_patch_abs64, unit_patch_rel32};
-
 import encode.{encode_inst_into};
-
 import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
-
 import ir.{IR, IrFunc, TY};
-
 import isa_tiers.{TIER_BASELINE_MASK};
-
 import lower.{UnitImage};
-
 import mop_verify.{verify_machine_code};
-
 import pipeline.{compile_and_verify_fn, compile_ir_func};
-
 import suite_ir.{ir_caller8, ir_classify, ir_collatz, ir_fact, ir_fib, ir_hypot_cmp, ir_sum8};
-
 import suite_ir_ext.{
   ir_apply_closure,
   ir_crypto_select,
@@ -32,7 +22,6 @@ import suite_ir_ext.{
   ir_rt_pipeline,
   ir_tail_sum,
 };
-
 import x64_abi_consts.{ABI};
 
 /// Emission suite fixture constants and patch targets.

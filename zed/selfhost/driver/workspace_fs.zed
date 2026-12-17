@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-driver/src/workspace_fs.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.s2_core.text.{str_find_substr_from, str_rfind_byte};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import resolve.deps.text.{
   is_ascii_alnum,
   str_byte,
@@ -19,15 +15,10 @@ import resolve.deps.text.{
   str_strip_prefix,
   str_strip_suffix,
 };
-
 import resolve.manifest_model.{is_valid_zed_name};
-
 import span.types.{FileId};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.parser.{ParseOutput, parse_module_with_mode};
-
 import zir.arr.{get_str};
 
 /// ASCII delimiter and lockfile hash-prefix length constants.

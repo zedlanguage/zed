@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-opt/src/r3_cov_opt2_tests.rs
 
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import num.float.{canon_f64_new};
-
 import opt.fuse.{fuse_module};
-
 import opt.fuse.guards.{prefix_scan_sound_to_sequentialize};
-
 import opt.fuse.prune.{downgrade_shared_container_aliases};
-
 import opt.fuse.types.{fuse_config_default};
-
 import opt.laws.{apply_law};
-
 import opt.laws.guards.{lambda_arity, lambda_body_of, static_failure_atom};
-
 import opt.laws.index.{module_index_build};
-
 import opt.laws.linear.{port_const_int_key};
-
 import opt.laws.types.{LawConfig, law_config_release};
-
 import opt.r3_cov_opt_tests_helpers.{
   TestBuild,
   add_keypath,
@@ -57,19 +46,12 @@ import opt.r3_cov_opt_tests_helpers.{
   tb_results,
   tb_theta,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm};
-
 import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Parameters of one Law 8 bitwise/boolean fast-op test case.

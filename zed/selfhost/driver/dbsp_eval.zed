@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-driver/src/dbsp_eval.rs
 
 import driver.dbsp_eval_codec.{DbspFail, DbspVal, read_dbsp_val, write_dbsp_val};
-
 import kernel.error.{BuiltinAtoms};
-
 import kernel.value_types.{ValArena, ValId, val_atom, val_get};
-
 import rt.word.{word_as_int, word_int};
-
 import rt.word_atoms.{i64_max, i64_min};
-
 import rt.zset.{zbatch_from_unsorted};
-
 import rt.zset_ops.{zbatch_add, zbatch_distinct_batch, zbatch_negate, zbatch_sub};
-
 import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
 
 /// Extracts `(k, v, w)` integer triple from [v], or `#err(#dbInvalid)`.

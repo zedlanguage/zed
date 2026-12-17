@@ -6,15 +6,10 @@
 //! stack/event manipulation and zero recursion depth.
 
 import intern.interner.{SymId};
-
 import syntax.user_grammar.compile_types.{UserClauseId};
-
 import syntax.user_grammar.engine_doc.{doc_alloc_list, doc_alloc_node};
-
 import syntax.user_grammar.engine_leaf.{skip_ascii_ws};
-
 import syntax.user_grammar.engine_memo.{vm_resume_rule_memo};
-
 import syntax.user_grammar.engine_state.{
   EvalFrame,
   FrameCapture,
@@ -36,7 +31,6 @@ import syntax.user_grammar.engine_state.{
   vm_take_or_wrap_value,
   vm_truncate_events,
 };
-
 import syntax.user_grammar.value.{ParsedValueId};
 
 /// Dispatches resumption of popped continuation [frame] given child match outcome [res].

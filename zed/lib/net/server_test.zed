@@ -2,17 +2,11 @@
 //! (`zed/lib/net/server_test.zed`, `PortCaps = []`).
 
 import net.grpc.{grpc_encode_frame};
-
 import net.hpack.{hpack_context_new, hpack_encode};
-
 import net.http2.{H2_DATA, H2_FLAG_END_HEADERS, H2_FLAG_END_STREAM, H2_HEADERS, H2Frame, h2_encode_frame};
-
 import net.http3.{h3_encode_message_quic, qpack_table_new};
-
 import net.http_types.{HttpHeader, http_append_bytes, http_str_bytes};
-
 import net.router.{Router, StaticEntry, router_add, static_etag};
-
 import net.server.{
   server_accept,
   server_close,
@@ -24,11 +18,8 @@ import net.server.{
   server_run_reactor,
   server_tick,
 };
-
 import net.server_shard.{ServerShard};
-
 import net.server_conn.{ServerConfig, WIRE_K, server_config_default, server_shard_for_conn};
-
 import net.websocket.{ws_encode_frame};
 
 /// Named test constants grouped in a total atom-keyed map.

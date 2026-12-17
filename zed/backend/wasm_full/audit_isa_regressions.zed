@@ -4,9 +4,7 @@
 //! (`0xFB 0x08`) instructions emitted by `wasmgc.emit_array_new_fixed` and rejects stack underflow.
 
 import consts.{WASM_EXT, WASM_OP, ZED_STD_GC_TYPE_COUNT};
-
 import leb128.{append_bytes};
-
 import sections.{
   ModuleValidation,
   VAL_I32,
@@ -20,7 +18,6 @@ import sections.{
   validate_core_module,
   wasm_core_header,
 };
-
 import wasmgc.{emit_array_len, emit_array_new_fixed, emit_zed_std_gc_rec_group};
 
 local build_array_new_fixed_mod(elem_count: int[0..], push_count: int[0..]) -> [int] {

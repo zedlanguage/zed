@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_zip.rs
 
 import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
-
 import opt.cross_fn_fuse_ir.ir_util.{
   append_value_pool,
   collect_subtree_regions,
@@ -19,9 +18,7 @@ import opt.cross_fn_fuse_ir.ir_util.{
   rewrite_value_in_regions,
   topo_reorder_region,
 };
-
 import opt.cross_fn_fuse_ir.types.{ArrayPushProducer, BINOP_ARITY, GAMMA_BOOL_BRANCHES, NO_IDX, UNOP_ARITY};
-
 import opt.hoist_zip_match.{
   IndexableProducer,
   arr_contains,
@@ -29,17 +26,11 @@ import opt.hoist_zip_match.{
   push_all,
   sanitized_edge_fact,
 };
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact, zir_else_arms};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
 
 /// Exclusive read use of the intermediate produced array `mid`.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/abi_dual/model.rs
 
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import zir.ir_ids.{FuncId, ValueId};
 
 /// Canonical BLAKE3 domain tag for `LayoutWitnessTable.layout_digest`.

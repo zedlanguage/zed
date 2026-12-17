@@ -5,17 +5,11 @@
 //! `zir.prim_meta`.
 
 import verify.fuse_check.guards_type.{type_admits_atom};
-
 import verify.fuse_check.zir_eq.{node_empty};
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ValueDef, ZirModule};
-
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import zir.prim_meta.{prim_is_non_retaining_read};
 
 /// Slot-aware non-retaining read predicate mirroring `zed_zir::prim_is_non_retaining_read`.

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-stage/src/residual.rs
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_new};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -23,41 +18,23 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_typed,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_cache.{pe_cache_get, pe_cache_insert, pe_cache_key_for_expr, pe_cache_new};
-
 import stage.eval_memo.{eval_cached_expr};
-
 import stage.eval_ops.{apply_binary, apply_unary, const_val_mem_bytes, eval_zir_prim_const};
-
 import stage.eval_r1.{eval_r1_expr};
-
 import stage.eval_r1_table.{pure_fn_table_new};
-
 import stage.p2_core.ast_util.{stage_resolved_view_empty};
-
 import stage.p2_core.check_types.{external_effects_pure, fact_summary_empty, known_facts_new};
-
 import stage.p2_core.dag_types.{compile_dag_new};
-
 import stage.p2_core.limits.{stage_limits_default};
-
 import stage.residual.{build_residual_zir};
-
 import stage.residual_topo.{module_topo_deps_build};
-
 import stage.spec.{compute_spec_key, default_k_spec, spec_mask_from_indices, spec_mask_project};
-
 import stage.spec.solve.{specialize_unit};
-
 import stage.spec_dedup.{compute_canonical_spec_hash, hash_canonical_facts};
 
 /// Exercises `eval_ops`, `eval_cache`, `eval_r1`, and `eval_memo` on scalar arithmetic, Euclidean

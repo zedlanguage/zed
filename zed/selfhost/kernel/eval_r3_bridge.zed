@@ -6,17 +6,11 @@
 //! via `apply_closure_with_fuel` while keeping `CollStore` and `FamilyArena` synchronized 1-to-1.
 
 import kernel.coll_part_win_eval.{eval_coll_part_win_non_cb};
-
 import kernel.coll_prims.{eval_codec_apply, eval_coll_prim};
-
 import kernel.coll_store.{CollRes, CollStore, coll_store_pbytes_root, coll_store_pvec_root};
-
 import kernel.error.{OptVal, ValRes, opt_val_none, opt_val_some};
-
 import kernel.eval_frames.{break_to_outcome};
-
 import kernel.eval_fuel.{apply_closure_with_fuel};
-
 import kernel.eval_hooks.{
   EvalBreakOutcomeRes,
   EvalBreakValRes,
@@ -24,34 +18,22 @@ import kernel.eval_hooks.{
   EvalOutcomeRes,
   call_materialize_family_id,
 };
-
 import kernel.eval_host_prims.{
   eval_dbsp_apply_prim,
   eval_grammar_prim,
   eval_rt_compile_prim,
   eval_store_prim,
 };
-
 import kernel.eval_state.{EvalSession, session_with_va};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{family_get, family_is_unbounded, family_sync_store};
-
 import kernel.family_mat.{materialize_value, normalize_key_if_lazy};
-
 import kernel.family_range_slice.{as_range_val, slice_range_by_key};
-
 import kernel.join_diff.{eval_join_diff};
-
 import kernel.join_nway_prims.{eval_join_nway};
-
 import kernel.join_prims.{eval_join3_with};
-
 import kernel.keypath_prims.{eval_keypath_prim};
-
 import kernel.scan_prims.{check_scan_arg_atoms, eval_prefix_scan_elems, expect_i64, scan_cfg_decode};
-
 import kernel.seq_prims.{
   eval_seq_concat,
   eval_seq_make,
@@ -60,7 +42,6 @@ import kernel.seq_prims.{
   eval_seq_slice,
   extract_ordered_elems,
 };
-
 import kernel.seq_slice_key.{
   SLICE_KEY_FLAG_DESC,
   SLICE_KEY_FLAG_HAS_KEY_FN,
@@ -69,15 +50,10 @@ import kernel.seq_slice_key.{
   eval_seq_slice_by_key_with,
   parse_key_slice_args,
 };
-
 import kernel.seq_sort_prims.{eval_seq_chunk_by_with, eval_seq_sort_with_atoms};
-
 import kernel.term_prim.{Prim, prim_is_coll_prim};
-
 import kernel.type_test.{eval_test_or_interval_set};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_types.{ValArena, ValId, val_family_raw, val_get, val_is_atom};
 
 /// Materializes [val] into a concrete `Value::Family` when it is a non-`PMap`/`PVec`/`PBytes` lazy family.

@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/effects/dead_branch.rs
 
 import syntax.ast.{AstArena, arena_expr, arena_pat};
-
 import syntax.ast.ids.{ExprId, PatId};
 
 /// Static reason why a branch, handler, or short-circuit operand is unreachable (`design/05-02 §2.5`).

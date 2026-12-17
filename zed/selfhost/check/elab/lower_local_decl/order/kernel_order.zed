@@ -3,29 +3,17 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/order/kernel_order.rs
 
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId};
-
 import ds.topo.{topo_sort};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import check.elab.{ArgPun, ArgSource};
-
 import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
-
 import check.s4_core.ast_walk.{resolved_decl_def};
-
 import check.s4_core.typed_unit.{TypedUnit};
 
 /// Orders block statements [stmts] into dependency-respecting evaluation indices using Kahn's algorithm while

@@ -11,15 +11,10 @@ import codegen.s1_core.clif_ir.{
   clif_function_display,
   clif_sig_sysv,
 };
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty, sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.ir.{FuncDef, Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Requested compiler inspection output tier (`clif` or `vcode`).

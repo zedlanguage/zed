@@ -3,57 +3,31 @@
 //! Pure compiler package with `PortCaps = []`, unifying all 67 Shard 1 mirrored modules.
 
 import codegen.abi_dual.{abi_dual_classify_default, abi_dual_roundtrip_word};
-
 import codegen.abi_dual.codec.{tagged_word_int};
-
 import codegen.abi_map.{closure_trampoline_sig, const_blob_pool_new};
-
 import codegen.approx_math.{approx_reference_smoke};
-
 import codegen.atom_table.{atom_table_default, atom_table_to_le_bytes};
-
 import codegen.c_abi.{c_abi_build_type_bundle};
-
 import codegen.c_abi.types.{c_arena_prim, c_arena_struct, c_field_new, c_type_arena_new, layout_attr_default};
-
 import codegen.closure_gen.{declare_lambdas};
-
 import codegen.code_inspect.{emit_kind_as_str, inspect_config_default, inspect_module_codegen};
-
 import codegen.codegen_lib.{RootI64Graph, eval_root_i64};
-
 import codegen.coll_ops.{coll_decl_specs};
-
 import codegen.dwarf5.{FuncDebugRecord, FuncLineLoc, emit_dwarf5_sections};
-
 import codegen.dwarf5_read.{inspect_dwarf5_line_section};
-
 import codegen.ffi_call.{ffi_call_audit_sealed_link};
-
 import codegen.ffi_call.seal.{ObjectSymbolRecord, sealed_policy_with_standard_os_abi};
-
 import codegen.ffi_export.{ffi_export_build_all};
-
 import codegen.ffi_export.spec.{ExportFnSpec, ExportModuleSpec, export_param_plain};
-
 import codegen.gpu.{validate_cuda_arch};
-
 import codegen.intrinsics.{target_intrinsic_lowering};
-
 import codegen.intrinsics_emit.{scalar_op_from_id};
-
 import codegen.jit.{jit_compile_plan, jit_config_default};
-
 import codegen.join_ops.{join_decl_specs};
-
 import span.types.{span_synthetic};
-
 import zir.facts.{domain_summary_from_interval, int_interval_closed};
-
 import zir.intrinsics.{cpu_feat_popcnt};
-
 import zir.ir.{zir_module_new};
-
 import zir.rc_model.{module_rc_plan_empty};
 
 /// Sub-probe covering `c_abi`, `dwarf5`, `ffi_call`, and `ffi_export` for [shard1_smoke_checksum].

@@ -9,7 +9,6 @@
 //!   calibrated wire byte costs (`1..=128`).
 
 import intern.interner.{sym_id};
-
 import zir.facts.{ZirRecordField, ZirType};
 
 /// Wire serialization descriptor returned by [zir_type_wire_info].

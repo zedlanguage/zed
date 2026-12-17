@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/lib.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import stage.dag_cycle.{walk_wto_scc_members};
-
 import stage.decides_wire.{e_decides_reflect_failed};
-
 import stage.eval_r1_kernel.{synthetic_builtin_atoms};
-
 import stage.intrinsics_stage.{tier_lowers_intrinsic_natively};
-
 import stage.p2_core.limits.{
   BindingTime,
   StageError,
@@ -19,19 +15,12 @@ import stage.p2_core.limits.{
   default_work_limit,
   stage_limits_default,
 };
-
 import stage.part2.{stage_part2_smoke};
-
 import stage.pipeline.{pipeline_empty_known};
-
 import stage.stage_guard.{limit_err_from_reason};
-
 import stage.tree_shake.{identity_tree_shake_stats};
-
 import stage.unit_env.{stage_header_table_new};
-
 import stage.unit_env_prune.{type_contains_collection};
-
 import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion, zir_graph_validate};
 
 /// Default work limit `W = 10^8` steps for partial evaluation.

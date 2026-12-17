@@ -9,7 +9,6 @@
 //! `cost_model_node_cost` is $O(k)$ in the child count; everything else is $O(1)$.
 
 import opt.egraph.node.{ENODE_TAG, ENode, eac_mul, ebop_div, ebop_mod, ebop_pow, enode_is_wipe};
-
 import zir.arr.{get_int};
 
 /// Default maximum extracted DAG nodes before failing closed.

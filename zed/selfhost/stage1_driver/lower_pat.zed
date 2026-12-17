@@ -4,40 +4,25 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
 
 import bytes_util.{gi};
-
 import inst.{CC_G, CC_L};
-
 import intern.interner.{interner_resolve_or_empty};
-
 import ir.{IR_ADD, IR_CMP, IR_DIV, IR_MOD, IR_MUL, IR_SELECT, IR_SUB, TY_I64};
-
 import lower_bigint.{IR_INT_CHECKED};
-
 import syntax.ast.{arena_pat};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.ast.ids.{PatId};
-
 import stage1_driver.rc_lower.{emit_load_typed_word};
-
 import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit, irb_load_i64};
-
 import stage1_driver.lower_box.{unbox_word_to_val, val_type_of};
-
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
-
 import stage1_driver.lower_is.{
   all_pats_irrefutable,
   bind_ctor_fields_em,
   pat_range_int_bounds,
   resolve_is_target_s1_type,
 };
-
 import stage1_driver.lower_pat_bind.{bind_named_atom_pat_fields, bind_record_pat_fields};
-
 import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_members_env};
-
 import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
 
 /// Emits exact Euclidean integer division `a div b` (`a.div_euclid(b)`) matching host `zedc` bit-for-bit.

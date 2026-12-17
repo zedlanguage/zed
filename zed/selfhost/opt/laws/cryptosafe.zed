@@ -5,17 +5,11 @@
 //! time (empty array in $O(1)$ when `m.cryptosafe_funcs` is empty).
 
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{SymId};
-
 import opt.laws.op_mask.{node_child_regions};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{FuncDef, Region, ZirModule};
 
 /// Sentinel `FuncDef` for typed `#outOfBounds` guards.

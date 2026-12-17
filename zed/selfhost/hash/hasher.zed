@@ -6,9 +6,7 @@
 //! making every structured write stream LL(1)-injective and bit-for-bit identical to Rust `zed_hash::Hasher`.
 
 import hash.blake3.{Blake3Hasher, blake3_new, blake3_new_derive_key};
-
 import hash.digest.{ContentAddress, Digest, digest_from_bytes};
-
 import hash.domain.{Domain, domain_as_str};
 
 local K = {

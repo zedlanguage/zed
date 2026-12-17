@@ -1,9 +1,7 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.codec_bin_core.{BinCodecError, bin_codec_error_display};
-
 import rt.tests.probe_util_join_parts.{push_ints};
-
 import rt.text_ws.{utf8_bytes};
 
 /// Appends a status as UTF-8 followed by a negative delimiter.

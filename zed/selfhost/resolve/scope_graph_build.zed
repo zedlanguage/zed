@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-resolve/src/scope_graph_build.rs
 
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId, DefInfo, DefKind, Namespace, ScopeId};
-
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.intern.{StringInterner};
-
 import resolve.scope_graph.{
   ScopeDeclEdge,
   ScopeEdgeKind,
@@ -18,11 +14,8 @@ import resolve.scope_graph.{
   ScopeRefRecord,
   scope_edge_specificity_rank,
 };
-
 import resolve.scope_graph_capture.{def_kind_namespace};
-
 import resolve.scope_graph_foreign.{extract_foreign_scope_nodes};
-
 import span.types.{Span};
 
 /// Computes iterative lexical nesting depths from a flat [parents] table in `O(S)`.

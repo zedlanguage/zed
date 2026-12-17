@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/rec_fold/elab_shape_ast.rs
 
 import check.rec_fold.elab_shape_types.{ShapeNode, VariantDisc, pop_shape_ids, push_shape};
-
 import check.rec_fold.index_build.{RecFoldTable, decl_type_params};
-
 import check.s3_core.env.{CheckInputs, rv_type_resolution};
-
 import intern.interner.{SymId, interner_resolve};
-
 import syntax.ast.{arena_decl, arena_ty};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.ast.ty_pat.{TypeArg};
 
 /// Iterative worklist frame for [lower_ast_type_shape].

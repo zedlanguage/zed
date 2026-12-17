@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/linalg/ast_enter.rs
 
 import check.linalg.ast_enter_a.{LinalgEvalCtx, ast_linalg_dense};
-
 import check.linalg.ast_enter_b.{
   bind_params_and_defaults,
   collect_call_args,
@@ -12,23 +11,14 @@ import check.linalg.ast_enter_b.{
   enter_expr_discard_forms,
   push_stmt,
 };
-
 import check.tensor.units_a.{tensor_type_plain};
-
 import domains.shapes.shape_type.{shape_scalar};
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId};
 
 /// Local alias for AST `StringInterner`.

@@ -6,13 +6,9 @@
 //! `$O(V + E)$` iterative validation.
 
 import consts.{A64_REG, A64_ENC};
-
 import ir_cfg_dom.{build_cfg_dom};
-
 import ir_cfg_verify.{verify_cryptosafe_cfg, verify_ssa_types_and_dom};
-
 import ir_consts.{IR_OP, IR_INTRIN_ID, IR_LIMIT, IR_RC, VTY, ir_op_is_any_call, ir_op_is_fp_op};
-
 import isa_tiers.{
   feat_crypto_pmull,
   feat_dit,
@@ -24,7 +20,6 @@ import isa_tiers.{
   set_i,
   tier_has_features,
 };
-
 import phi_moves.{ir_op_uses_mask, propagate_ir_taint_o_ve};
 
 // --- 1. Value Type Constants (`0..=3`, `-1` for non-value ops) ---

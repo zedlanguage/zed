@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/agent_query_render.rs
 
 import driver.agent_handles.{DeclEntry, unwrap_annotated};
-
 import driver.agent_json.{
   JsonWriter,
   json_begin_field_arr,
@@ -18,21 +17,13 @@ import driver.agent_json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.s1_core.text.{dec_str, str_cmp, str_trim_end_nl};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty, sym_id};
-
 import resolve.model.{DefInfo, Resolution};
-
 import span.types.{Span, span_eq};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_ty};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
 
 /// Type-directed query payload (`F <: Q`) with optional purity and no-writes filters.

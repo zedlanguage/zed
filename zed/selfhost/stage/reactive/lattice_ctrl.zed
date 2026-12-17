@@ -5,19 +5,12 @@
 //! LOC compliance).
 
 import ds.id.{set_bool};
-
 import stage.core_arr.{get_bool_or};
-
 import stage.reactive.effects.{collect_child_regions};
-
 import stage.reactive.model.{ChangeStratum, stratum_eq, stratum_join};
-
 import stage.reactive.seed.{ValueState, get_stratum, set_stratum, value_state_bump};
-
 import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind};
 
 /// Per-region control-dependence stratum/taint floor and node worklist state.

@@ -5,21 +5,13 @@
 //! `crates/zed-resolve/src/lookup.rs` and `crates/zed-resolve/src/imports_walk.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_arena_new};
-
 import resolve.deps.intern.{SymId, sym_set_sorted};
-
 import resolve.deps.text.{int_to_str};
-
 import resolve.imports.{extract_imports_from_ast};
-
 import resolve.imports_walk.{extract_all_imports_from_ast};
-
 import resolve.model.{UnitId};
-
 import resolve.unit_exports.{ImportSpec};
-
 import resolve.units.{
   UnitGraph,
   dummy_unit_info,
@@ -30,7 +22,6 @@ import resolve.units.{
   unit_graph_new,
   unit_graph_require_capability,
 };
-
 import span.types.{Span, span_synthetic};
 
 /// Per-unit AST input slice for multi-unit workspace resolution (`WorkspaceUnitInput`).

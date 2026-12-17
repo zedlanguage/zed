@@ -8,13 +8,9 @@
 //! - A value-dependent predicate over `#mapMake` with two or more pairs requires statically distinct keys.
 
 import opt.laws.clone.{node_span};
-
 import opt.laws.group_a1.{collect_prim_nodes};
-
 import opt.laws.group_d1_pred.{StaticIntPred, analyze_static_int_pred, eval_static_int_val, eval_static_pred};
-
 import opt.laws.guards.{debug_filter_allows, value_non_atom_pure};
-
 import opt.laws.index.{
   ModuleIndex,
   RegionNodePair,
@@ -23,7 +19,6 @@ import opt.laws.index.{
   idx_producer,
   idx_remap_of,
 };
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -34,23 +29,14 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_const, batch_emit_prim};
-
 import opt.laws.op_mask.{const_val_eq, edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ConstVal};
 
 /// Returns `true` iff [needle] already appears in constant array [seen].

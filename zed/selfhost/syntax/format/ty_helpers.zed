@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_ty_pat.rs
 
 import syntax.ast.{AstArena, arena_ty};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{ExprId, TypeId};
-
 import syntax.ast.side.{arena_type_bounds, arena_type_facets, arena_type_matching_grammar};
-
 import syntax.ast.ty_pat.{Type};
-
 import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
-
 import syntax.format.prec_const.{
   tprec_and,
   tprec_arrow,

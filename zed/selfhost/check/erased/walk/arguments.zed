@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/erased/walk/arguments.rs
 
 import check.erased.index.{WalkState, WalkTask, index_is_top_impure_sym};
-
 import check.erased.model.{
   ErasedImpureInfo,
   ErasedRuntimeReadInfo,
@@ -12,15 +11,10 @@ import check.erased.model.{
   spec_context_allows_erased_read,
   spec_context_requires_pure,
 };
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId};
-
 import check.erased.index.{ErasedIndex};
 
 /// Checks a bare or punned name read [sym] against `@erased` read discipline and purity.

@@ -5,7 +5,6 @@
 //! `egraph_verify.analysis` so module imports stay strictly acyclic.
 
 import verify.egraph_verify.error.{EGraphVerifyError, StepPairErr};
-
 import verify.egraph_verify.term.{
   CertNode,
   CertSort,
@@ -16,11 +15,8 @@ import verify.egraph_verify.term.{
   secret_taint_is_secret,
   secret_taint_join,
 };
-
 import verify.egraph_verify.term_ops.{cert_node_children};
-
 import ds.id.{fill_ints, set_bool, set_int};
-
 import zir.arr.{get_bool, get_int};
 
 /// Monotone bottom-up derived per-term carrier, totality, taint, and structural metadata.

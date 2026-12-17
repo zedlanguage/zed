@@ -8,17 +8,11 @@
 //! 5. Exact-width straight-line store-to-load forwarding.
 
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{WIDTH};
-
 import bytes_util.{fill_ints, fits_i32, gi, patch_i32, si};
-
 import inst.{CC, OP, REG, inst_ri, inst_rr, inst_zero, mk_inst};
-
 import ir.{IR, IrFunc, RegAllocPlan, TY, ra_sysv_gpr_arg};
-
 import lower_ops.{emit_const_gpr, lower_int_op};
-
 import par_copy.{emit1, load_gpr, store_gpr};
 
 /// If-conversion, bounds-check, and shrink-wrap optimizer thresholds.

@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_ineq.rs
 
 import verify.linear.{LinearIneq, LinearTerm, linear_ineq_default};
-
 import zir.ir_ops.{PrimOp};
-
 import verify.termination_zir_ineq.{
   AffineArena,
   CoeffEntry,

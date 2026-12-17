@@ -8,25 +8,15 @@
 //! Mirrors: crates/zed-zir/src/hash/scc.rs.
 
 import zir.hash.scc_types.{TiedSccScratch};
-
 import zir.hash.util.{default_value_def, is_order_sensitive};
-
 import zir.hash_facts_core.{utf8_cmp};
-
 import zir.ir.{ValueDef, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, NodeKind};
-
 import zir.keypath.{ValueKeyPath};
-
 import zir.keypath_hash.{default_value_keypath, keypath_deps, outputs_keypath_deps};
-
 import ds.id.{set_int};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import span.types.{u32_max};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Pending item of the live walk (Rust `WalkTarget`).

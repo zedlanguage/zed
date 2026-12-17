@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-check/src/elab/lower_r3_finish.rs (scan identity synthesis).
 
 import intern.interner.{SymId};
-
 import num.float.{CanonF64, F32_POS_INF_BITS, F32_SIGN_MASK, F64_POS_INF_BITS, F64_SIGN_MASK};
-
 import num.float32.{CanonF32};
-
 import num.rat.{rat_one, rat_zero};
-
 import span.types.{Span};
-
 import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.scan_plan.{ScanIdentity};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
 
 /// IEEE-754 `f64` bit pattern for `1.0` (`0x3ff0_0000_0000_0000`).

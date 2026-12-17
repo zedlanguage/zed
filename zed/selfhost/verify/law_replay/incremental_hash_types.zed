@@ -7,25 +7,15 @@
 //! `hash_edge_fact_no_region` helpers over live `zir`.
 
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
-
 import hash.hasher.{Hasher};
-
 import intern.interner.{StringInterner};
-
 import verify.codec_int.{hasher_begin_slice, hasher_begin_variant, hasher_write_end};
-
 import verify.law_replay.keypath.{remap_may_collide};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.merkle.{func_digest_trie_insert, func_digest_trie_new, func_digest_trie_remove};
-
 import zir.hash.merkle_ops.{FuncDigestTrie};
-
 import zir.hash_facts_core.{hash_edge_fact, hash_int};
-
 import zir.keypath.{LineageTransform};
-
 import zir.remap.{NodeRemapInfo, ZirEdgeInvertibility, ZirInjectivityCert, zir_catalog_entry_number};
 
 /// Maps [inv] to its canonical wire tag byte (`1..=4`).

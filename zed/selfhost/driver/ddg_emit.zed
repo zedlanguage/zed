@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-driver/src/ddg_emit.rs
 
 import driver.ddg_emit_disjoint.{ddg_classify_node_edge, ddg_is_branch_region};
-
 import driver.ddg_emit_rec.{collect_verified_rec_certs};
-
 import driver.ddg_emit_tier3.{apply_tier2_and_tier3_witnesses};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.types.{RecEffectsTable};
-
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
-
 import verify.trace_order.{trace_order_new_cert_with_bindings, verify_trace_order_cert};
-
 import verify.trace_order_types.{TraceOrderCert, TraceOrderReport};
-
 import zir.ddg_rank.{DdgEdgeRank, OptValueId, ValueDdgRank, VersionRank, version_rank_new};
-
 import zir.error_show.{zir_error_show};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -40,9 +27,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
 
 /// Parameter source descriptor `(parent_node_id, input_offset, param_offset)`.

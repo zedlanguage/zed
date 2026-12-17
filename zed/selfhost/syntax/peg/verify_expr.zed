@@ -9,9 +9,7 @@
 //! code does.
 
 import ds.id.{set_int};
-
 import syntax.peg.rule_index.{RuleIndex, rule_index_lookup_rule};
-
 import syntax.peg.types.{PegExpr, drain_peg_children};
 
 /// Appends every nonterminal reference inside [expr] to [out] in pre-order, left to right.

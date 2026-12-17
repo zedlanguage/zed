@@ -6,11 +6,8 @@
 //! Mirrors: crates/zed-zir/src/codec_bin_nodes.rs
 
 import zir.codec_bin_wire.{SymEncoder, sym_encoder_lookup, write_len, write_opt_u32, write_span, write_u32};
-
 import zir.error.{CodecError};
-
 import zir.intrinsics.{intrinsic_to_u16};
-
 import zir.ir.{
   ZirModule,
   zir_else_arms,
@@ -19,19 +16,12 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, PrimOp};
-
 import zir.par_bool.{write_par_bool_bin};
-
 import zir.par_fork_codec.{write_dag_schedule_bin, write_par_fork_bin};
-
 import zir.prim_meta.{prim_simple_meta};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{RegionId};
-
 import intern.interner.{sym_id};
 
 /// Appends every id of [ids] as a little-endian `u32` after a length prefix.

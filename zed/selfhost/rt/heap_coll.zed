@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/heap_coll.rs
 
 import rt.heap_raw.{HeapSlot, RtHeap, heap_slot_at_known_address, heap_slot_get, heap_slot_set};
-
 import rt.heap_tags.{
   RtError,
   obj_tag_array,
@@ -29,7 +28,6 @@ import rt.heap_tags.{
   rt_err_ref_count,
   rt_err_tag_mismatch,
 };
-
 import rt.word.{Word, word_unit};
 
 /// Flag bit indicating an inclusive range bound (`start..=end`).

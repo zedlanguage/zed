@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/types.rs
 
 import codegen.c_abi.prim.{CPrim};
-
 import codegen.c_abi.target.{FieldEndian};
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Compact handle for a [CType] entry inside [CTypeArena].

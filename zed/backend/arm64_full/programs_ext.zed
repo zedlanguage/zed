@@ -3,9 +3,7 @@
 //! parametric `N`-op scaling workloads (`PortCaps = []`).
 
 import ir.{IrFunc, vty_f64, vty_i64, vty_ptr, vty_void, vty_word_pair};
-
 import isa_tiers.{fill_i};
-
 import programs.{mk_base_fn};
 
 /// Builds zero-frame self tail-call `tail_fact(n, acc)` (`O(1)` native stack frames!).

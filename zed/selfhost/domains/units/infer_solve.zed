@@ -5,9 +5,7 @@
 //! tie-breaking, and $O(n \log n)$ sparse complexity.
 
 import domains.units.ext_rat.{Rat, rat_abs, rat_inv, rat_is_one, rat_mul, rat_neg, rat_one, rat_zero};
-
 import domains.units.infer_heap.{HeapEntry, heap_pop, heap_push};
-
 import domains.units.infer_terms.{
   UnitSolution,
   UnitTerm,
@@ -20,9 +18,7 @@ import domains.units.infer_terms.{
   uterm_one,
   uterm_var,
 };
-
 import domains.units.types.{UnitError, UnitVarId};
-
 import domains.units.vec.{UnitVec, uvec_add_scaled, uvec_is_one, uvec_one, uvec_pow};
 
 /// One sparse linear equation row $\sum c_j v_j = \text{rhs}$ during elimination.

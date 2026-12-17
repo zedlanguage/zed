@@ -9,19 +9,12 @@ import check.cost_check.expr.{
   cost_is_unbounded,
   cost_is_zero,
 };
-
 import check.cost_check.expr_dom.{at_most_dominates, big_o_dominates, little_o_dominates};
-
 import check.cost_check.expr_ops.{to_zir_cost_hint};
-
 import diag.model.{DiagDoc, diag_error, diag_warning, diag_with_repair};
-
 import diag.repair.{repair_single};
-
 import diag.text_util.{diag_int_dec, str_trim};
-
 import span.types.{Span};
-
 import zir.facts.{CostHint};
 
 /// Bare `@cost(expr)` without `O(...)`, `o(...)`, or `atMost(...)` wrapper.

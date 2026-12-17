@@ -5,11 +5,8 @@
 //! integer and IEEE 754 float carriers.
 
 import domains.congruence.{cong_new};
-
 import domains.constraint.{CmpOp, VarId, cmp_eq};
-
 import domains.core_num.{default_crt_max_bits};
-
 import domains.interval.{
   iv_add,
   iv_as_singleton,
@@ -20,9 +17,7 @@ import domains.interval.{
   iv_sub,
   iv_top,
 };
-
 import domains.preimage_float.{narrow_float_same_var, narrow_float_var_cmp_var};
-
 import domains.preimage_int.{
   Guard,
   check_env_var,
@@ -34,13 +29,9 @@ import domains.preimage_int.{
   set_sdom,
   store_int_opt,
 };
-
 import domains.preimage_rel.{solve_relational_guards, validate_linear_guard};
-
 import domains.product.{idom_meet, idom_reduce};
-
 import domains.product_scalar.{ScalarDomain, sdom_is_bottom, sdom_meet};
-
 import domains.refusal.{DomainRefusal, refusal_invalid_constraint};
 
 /// Result of backward preimage narrowing over a `ScalarDomain` environment.

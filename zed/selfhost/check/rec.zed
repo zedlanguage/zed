@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/rec.rs
 
 import check.fix_check.guards.{FixClassification};
-
 import check.rec.calls.{NonTotalCallSite, NonTotalReason, collect_negative_rec_call_sites};
-
 import check.rec.types.{
   E_REC_BUDGET_EXCEEDED,
   E_REC_NON_CONTRACTIVE,
@@ -14,15 +12,10 @@ import check.rec.types.{
   RecTypeSccInfo,
   lower_all_type_sccs,
 };
-
 import check.rec.types_split.{StructFieldSplitInfo};
-
 import check.rec.widen.{widen_type};
-
 import check.rec.wto.{FnSccInfo, check_ordered_decl_sccs};
-
 import types.arena.{ty_arena_new, ty_arena_unfolded_mu};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Unit-level recursion, field-splitting, WTO fixpoint, and non-total call summary.

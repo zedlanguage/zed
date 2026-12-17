@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-verify/src/contify_scc_preserve.rs
 
 import verify.fuse_check.zir_eq.{apply_target_eq, port_op_eq};
-
 import verify.fuse_check.zir_prim_eq.{zir_prim_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir.{
   ZirModule,
   zir_const_val,
@@ -17,11 +14,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.keypath_ops.{const_val_eq};
 
 /// Verifies every node inside one paired region, updating the SSA value map and region stack.

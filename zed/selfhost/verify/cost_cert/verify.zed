@@ -5,13 +5,11 @@
 //! memory/resource contracts (`@noalloc`, `@preallocated`, `@fused`, `@stack`).
 
 import verify.cost_cert.codec_enc.{cost_cert_digest};
-
 import verify.cost_cert.dominance.{
   check_claim_dominates_zero_alloc,
   cost_at_most_dominates,
   cost_depth_within_work,
 };
-
 import verify.cost_cert.expr.{
   CostExpr,
   cost_expr_eval_const_u64,
@@ -20,7 +18,6 @@ import verify.cost_cert.expr.{
   cost_expr_is_zero,
   cost_expr_validate_canonical,
 };
-
 import verify.cost_cert.types.{
   ClaimNotSatisfiedErr,
   CostCert,
@@ -34,9 +31,7 @@ import verify.cost_cert.types.{
   cost_bounds_summary_to_zir_cost_hint,
   max_reason_bytes,
 };
-
 import hash.digest.{Digest, digest_eq};
-
 import verify.codec_int.{safe_shl};
 
 /// Module-local constant map.

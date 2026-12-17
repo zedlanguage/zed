@@ -5,7 +5,6 @@
 //! `<= 500` LOC compliance).
 
 import ds.id.{set_int};
-
 import hash.digest.{Digest};
 
 /// Local integer constants.

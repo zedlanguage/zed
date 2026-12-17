@@ -3,44 +3,27 @@
 //! Mirrors: crates/zed-check/src/ufcs_buckets/alias_call.rs
 
 import check.remap_filter.{e_arity_mismatch};
-
 import check.s5b_core.diag_helpers.{
   merge_operand_atoms,
   push_constrained_diag,
   split_arg_atoms,
   type_mismatch_diag,
 };
-
 import check.s5b_core.env.{TypeEnv, env_is_subtype};
-
 import check.s5b_core.env_tx.{env_set_expr_type};
-
 import check.s5b_core.types_base.{AtomBubblePolicy, ResolvedCallArg};
-
 import check.ufcs.{CallSite, resolve_overload_set};
-
 import check.ufcs_buckets.value_sel.{TopOverloadAliases};
-
 import diag.model.{diag_error};
-
 import ds.id.{int_to_str};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
-
 import resolve.overload_slice.{candidate_view_to_vec};
-
 import resolve.model.{OverloadSetId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{without_atoms};
 
 /// Extracts expected parameter types when alias [callee_ty] has a declared `#fnTy` annotation.

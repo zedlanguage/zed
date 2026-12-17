@@ -8,11 +8,8 @@
 //! `$O(1)$` expected lookup and update.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{ExprId, TypeId};
 
 /// Comparison operator allowed inside bracket type refinements (`f64[> 0.0]`, `int[x <= 5]`).

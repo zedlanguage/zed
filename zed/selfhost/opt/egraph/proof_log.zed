@@ -10,9 +10,7 @@
 //! exactly two half-edges. Complexity: $O(1)$ amortized per merge; $O(V)$ per path extraction.
 
 import ds.id.{set_int};
-
 import opt.egraph.analysis.{MergeReason, mr_congruence};
-
 import zir.arr.{get_int};
 
 /// Sentinel indicating the end of an intrusive adjacency half-edge list (`-1`).

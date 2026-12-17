@@ -16,13 +16,9 @@
 //! per step or term, $O(k)$ for a chain of $k$ steps.
 
 import opt.egraph.cert.convert.{CertTermBuilder, ctb_intern, ctb_new, materialize_raw_node};
-
 import opt.egraph.cert.convert_witness.{extract_secret_annotations};
-
 import opt.egraph.cert.lca.{ProofTreeIndex, pti_build, pti_explain_lca};
-
 import opt.egraph.cert.policy.{cert_step_empty, cj_chain, cj_refl, egraph_cert_build};
-
 import opt.egraph.cert.types.{
   CertEmitConfig,
   CertEmitError,
@@ -32,21 +28,13 @@ import opt.egraph.cert.types.{
   ce_err_ok,
   ce_err_witness_not_found,
 };
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_proof_edges};
-
 import opt.egraph.proof_log.{ProofEdge, ProofStep};
-
 import opt.egraph.rules.{EGraphRewriteRule};
-
 import ds.id.{fill_ints};
-
 import verify.egraph_verify.term.{CertNode, max_cert_chain_len};
-
 import verify.egraph_verify.types.{CertJustification, CertStep, EGraphCert, TraceOrderPreservationWitness};
-
 import zir.arr.{get_int};
 
 /// Strictly iterative memoized union-explanation certificate emitter.

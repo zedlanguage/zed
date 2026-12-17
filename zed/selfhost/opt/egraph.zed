@@ -11,42 +11,26 @@
 //! `egraph_saturate` are bounded by the configured step limits.
 
 import opt.egraph.acyclicity.{AcyclicityResult, check_weak_term_acyclicity};
-
 import opt.egraph.analysis.{MergeReason};
-
 import opt.egraph.core.{EGraph, EgIdResult, eg_add, eg_add_secret, eg_find, eg_mark_secret, eg_new};
-
 import opt.egraph.core_ac.{eg_add_ac_flattened};
-
 import opt.egraph.core_ops.{eg_equiv, eg_explain_classes, eg_explain_nodes, eg_num_nodes};
-
 import opt.egraph.ematch.{EmatchConfig, EmatchProgram, ematch_compile, ematch_config_default};
-
 import opt.egraph.ematch_vm.{EmatchRunResult, run_ematch};
-
 import opt.egraph.fold_ops.{
   SchedulerConfig,
   sat_err_ematch,
   saturation_report_zero,
   scheduler_config_default,
 };
-
 import opt.egraph.hash.{CanonicalDigests, compute_canonical_digests, eg_canonical_digest};
-
 import opt.egraph.hash_ops.{egraph_hash_domain};
-
 import opt.egraph.node.{ENode};
-
 import opt.egraph.pat.{EPat};
-
 import opt.egraph.rebuild.{EgRebuildResult, EgUnionResult, eg_rebuild, eg_union};
-
 import opt.egraph.rules.{EGraphRewriteRule};
-
 import opt.egraph.rules_catalog.{distributive_rule, standard_algebraic_rules};
-
 import hash.digest.{Digest};
-
 import opt.egraph.scheduler.{SaturationResult, backoff_saturate, backoff_scheduler_new};
 
 /// Returns the canonical BLAKE3 domain separation tag for e-graph digests (`"zed.opt.egraph.v1"`).

@@ -6,7 +6,6 @@
 //! borrowed-read ordering, and `unique_use_sites_conflict`.
 
 import zir.arr.{get_int};
-
 import zir.ir.{ValueDef, ZirModule};
 
 /// Region ownership metadata built in one BFS pass over a `ZirModule`.

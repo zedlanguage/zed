@@ -2,7 +2,6 @@
 //! (`ssa_prim_euclid`, `ssa_prim_small_int`, `ssa_stack_fast`, `ssa_str_fast`, `ssa_flat_push`).
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   IrSig,
@@ -14,7 +13,6 @@ import codegen.s3_core.clif_ir.{
   ir_iconst,
   ir_switch_to_block,
 };
-
 import codegen.ssa_flat_push.{
   classify_push_elem,
   emit_array_push_fast,
@@ -24,7 +22,6 @@ import codegen.ssa_flat_push.{
   flat_elem_tag_and_stride,
   is_guaranteed_heap_array,
 };
-
 import codegen.ssa_prim_euclid.{
   emit_atom_is_inline_word,
   emit_guarded_euclid_div,
@@ -36,7 +33,6 @@ import codegen.ssa_prim_euclid.{
   try_emit_small_const,
   try_emit_small_word_eq,
 };
-
 import codegen.ssa_prim_small_int.{
   cmp_cc_name,
   is_small_int_fast_op,
@@ -45,7 +41,6 @@ import codegen.ssa_prim_small_int.{
   try_emit_boxed_unary_fast,
   try_emit_word_small_int_binop,
 };
-
 import codegen.ssa_stack_fast.{
   emit_stack_enter_fast,
   emit_stack_leave_inline,
@@ -55,7 +50,6 @@ import codegen.ssa_stack_fast.{
   stack_fast_limit_off,
   stack_peak_off,
 };
-
 import codegen.ssa_str_fast.{
   emit_rope_concat_flatten,
   emit_str_byte_at_fast,
@@ -64,9 +58,7 @@ import codegen.ssa_str_fast.{
   rope_flat_stack_cap,
   rope_total_bytes_off,
 };
-
 import rt.heap_tags.{obj_tag_array, obj_tag_flat_f64, obj_tag_flat_i64};
-
 import zir.ir_ops.{PrimOp};
 
 ZERO_VAL = 0;

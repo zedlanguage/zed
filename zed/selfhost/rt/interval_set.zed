@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/interval_set.rs
 
 import rt.heap.{heap_alloc_raw};
-
 import rt.heap_coll.{RtInterval, heap_expect_slot_tag, heap_write_interval_set, slot_read_interval_set};
-
 import rt.heap_raw.{
   RtHeap,
   heap_ptr_of,
@@ -12,11 +10,8 @@ import rt.heap_raw.{
   len_to_u32,
   rc_header_new,
 };
-
 import rt.heap_tags.{RtError, obj_tag_interval_set};
-
 import rt.word.{Word};
-
 import rt.word_atoms.{Ord, cmp_int, i64_max};
 
 /// Maximum disjoint interval count searched linearly before `O(log K)` binary search (`4`).

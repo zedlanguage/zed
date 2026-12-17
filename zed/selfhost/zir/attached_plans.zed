@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-zir/src/attached_plans.rs
 
 import zir.arr.{OptInt};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.frames.{FrameWindowPlan};
-
 import intern.interner.{StringInterner, interner_new};
-
 import zir.ir.{ZirModule};
-
 import zir.patch_hash.{compute_patch_plan_digest};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import zir.keypath.{key_step_dynamic_value};
-
 import zir.patch.{DynamicPatchSpec, PatchPlan, SplicePlan};
-
 import zir.stream_ir.{StreamPlan};
-
 import zir.theta.{ThetaLoopPlan};
 
 /// Mode flag bit `0` on `#collPatch`: atomic-wave `splice`.

@@ -11,25 +11,17 @@
 //! stops at the first item not followed by `,`, so the work is linear in the tokens plus the nested parses.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.token.{TokenKind};
-
 import syntax.ast.{arena_alloc_type, arena_type_span};
-
 import syntax.ast.ids.{ExprId, TypeId};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ty_pat.{Type, TypeRange};
-
 import syntax.ast.ty_pat_arena.{
   arena_push_type_bracket_refine,
   arena_push_type_where_refine,
   arena_set_type_span,
 };
-
 import syntax.ast.ty_pat_refine.{
   BracketRefineItem,
   BracketRefineItemCmp,
@@ -44,9 +36,7 @@ import syntax.ast.ty_pat_refine.{
   TypeWhereRefine,
   refine_measure_from_name,
 };
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -63,9 +53,7 @@ import syntax.parser.core_cursor.{
   prev_span,
   slice_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.ty_range_bounds.{build_plain_range_type, parse_range_item_bounds};
 
 /// Parses `[r]` or comma-separated refinements `[r1, r2, ...]` after a primary type [base].

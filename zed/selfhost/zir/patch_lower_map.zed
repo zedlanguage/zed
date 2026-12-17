@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-zir/src/patch_lower_map.rs
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.patch.{PatchEditSpec, PatchPlan, PatchUpdateOp};
-
 import zir.theta_lower.{
   ZirAppender,
   atom_fact,
@@ -25,15 +22,10 @@ import zir.theta_lower.{
   appender_emit_prim,
   appender_set_region_results,
 };
-
 import zir.patch_lower.slot_folds.{emit_update_op};
-
 import zir.patch_lower.types.{LowerAtoms, elem_val_fact};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import zir.arr.{opt_int_or};
 
 /// Per-edit accumulator threading builder state and the current map `ValueId`.

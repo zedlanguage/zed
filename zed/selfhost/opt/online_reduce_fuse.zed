@@ -7,11 +7,8 @@
 //! supports opt-in `@approx` single-pass online rescaling for softmax chains.
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import opt.ml_view.{
   AccSlot,
   MlView,
@@ -26,7 +23,6 @@ import opt.ml_view.{
   ml_view_in_cryptosafe,
   ml_view_thetas,
 };
-
 import opt.ml_view_loops.{
   ml_view_accumulators,
   ml_view_free_uses,
@@ -36,21 +32,13 @@ import opt.ml_view_loops.{
   ml_view_loops_feeding,
   ml_view_subtree_nodes,
 };
-
 import opt.quant_gemm_fuse.{strip_offset};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{OptInt, get_int, sort_dedup_ints};
-
 import zir.error.{ZirError};
-
 import zir.ir.{FuncDef, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ml_kernel.{plans_digest};
-
 import zir.ml_kernel_fusion.{
   REDUCE_PLAN_TAG,
   ReduceChainKind,
@@ -59,7 +47,6 @@ import zir.ml_kernel_fusion.{
   reduce_fusion_plan_digest,
   reduce_fusion_plan_validate,
 };
-
 import zir.validate.{validate_module};
 
 /// Unsigned 32-bit bitmask (`2^32 - 1`) for unpacking `(buf_id, theta_id)` keys.

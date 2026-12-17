@@ -5,23 +5,14 @@
 //! propagates element kink unions cleanly through structural [join_tangent_types].
 
 import zir.ad_jvp.carrier.{tangent_zir_type};
-
 import zir.ad_jvp.carrier_kink.{join_tangent_types};
-
 import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_expect_1, jb_expect_2, jb_expect_3};
-
 import zir.ad_jvp.shared.{OptZirType, attach_not_diff_atom, type_has_atom_union};
-
 import zir.ad_jvp.state.{DualOut, JvpState, jvp_lookup_dual};
-
 import zir.ad_jvp.types.{jvp_config_not_diff_atom};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.ir_ops.{PrimOp};
-
 import span.types.{Span};
 
 /// Optional [DualOut] returned by [try_emit_array_prim_jvp].

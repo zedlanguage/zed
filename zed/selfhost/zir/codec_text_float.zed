@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-zir/src/codec_text_ops.rs
 
 import zir.codec_text_float_parse.{int_bit_len, pow_int};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
 
 local K = {

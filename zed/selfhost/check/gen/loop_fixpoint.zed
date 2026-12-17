@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/gen/loop_fixpoint.rs
 
 import check.gen.loop_fixpoint_deps.{LoopDepGraph, build_loop_dep_graph, build_scc_digraph};
-
 import check.gen.loop_init_bind.{build_prelim_frame_ty};
-
 import check.gen.loop_plan_synth.{collect_all_gen_var_types};
-
 import check.gen.state.{GenTable, LoopBodyState};
-
 import check.gen.widen.{widen_gen_carrier};
-
 import check.gen.widen_update.{resolve_gen_update_type};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import ds.graph.{DiGraph, digraph_successors};
-
 import ds.id.{NodeId, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import types.arena_node.{TypeId};
-
 import types.arena_ops_union.{arena_union};
-
 import types.subtype.{is_subtype};
 
 /// Carrier fixpoint summary produced by SCC decomposition over a loop body.

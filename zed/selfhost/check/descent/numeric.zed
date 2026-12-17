@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/descent/numeric.rs
 
 import check.descent.model.{DescentOrigin, SizeRel};
-
 import check.descent.numeric_expr.{AffineExpr, NumericGuard};
-
 import domains.bound.{bound_as_finite};
-
 import domains.constraint.{
   UtvpiConstraint,
   VarId,
@@ -17,11 +14,8 @@ import domains.constraint.{
   utvpi_sum,
   utvpi_upper,
 };
-
 import domains.interval.{Interval, iv_hi, iv_lo};
-
 import domains.utvpi.{utvpi_add, utvpi_new, utvpi_solve};
-
 import intern.interner.{SymId};
 
 /// Numeric context at one call site (parameter intervals + active guards + local defs).

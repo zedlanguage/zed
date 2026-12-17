@@ -9,11 +9,8 @@
 //!   `step_hint` parameters.
 
 import intern.interner.{SymId};
-
 import zir.ad_jvp.shared.{JvpMathCatalog, JvpMode};
-
 import zir.ad_jvp.types.{JvpError, JvpStats};
-
 import zir.ad_vjp.types.{
   CkptPolicyData,
   VjpConfig,
@@ -23,9 +20,7 @@ import zir.ad_vjp.types.{
   vjp_config_reals,
   vjp_config_strict_ieee,
 };
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
 
 /// Errors returned by AD optimization, Revolve planning, or HVP composition (`AdOptError`).

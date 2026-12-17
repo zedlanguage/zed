@@ -10,11 +10,8 @@ import zir.ad_jvp.shared.{
   scalar_carrier_to_zir_type,
   scalar_carrier_zero_const,
 };
-
 import zir.builder.{param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_create_region,
   vb_emit_const_ty,
@@ -24,7 +21,6 @@ import zir.ad_vjp.builder.{
   vb_expect_2,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   cotan_is_zero_or_unit,
@@ -32,7 +28,6 @@ import zir.ad_vjp.cotan.{
   cotan_map_get_with_ty,
   materialize_cotan,
 };
-
 import zir.ad_vjp.kink_minmax.{
   MinMaxVjpOut,
   emit_kink_val,
@@ -40,11 +35,8 @@ import zir.ad_vjp.kink_minmax.{
   emit_primal_minmax,
   kink_out_ty,
 };
-
 import zir.ad_vjp.op_ctx.{VjpCotanRes, require_diff_input};
-
 import zir.ad_vjp.state.{RevCtx, VjpState, rev_ctx_primal};
-
 import span.types.{Span};
 
 /// Emits reverse-mode `Abs(x)` preserving IEEE `NaN` and `#notDifferentiable` at `x == 0`.

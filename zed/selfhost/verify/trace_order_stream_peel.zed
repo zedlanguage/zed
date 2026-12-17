@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-verify/src/trace_order_stream_peel.rs
 
 import ds.id.{fill_ints, set_int};
-
 import verify.termination.{OptIntVal};
-
 import verify.trace_order_error.{ToStreamCycleErr, TraceCheckRes};
-
 import zir.arr.{get_int};
-
 import zir.stream_ir.{StreamStage, StreamStageKind, stage_inputs};
 
 /// Maximum `u16` wave scope sentinel used when computing minimum SCC scope depth.

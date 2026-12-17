@@ -5,13 +5,9 @@
 //! `crates/zed-resolve/src/{export_hash_expr,export_hash_local,export_hash_ty}.rs`.
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_is_erased_param};
-
 import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam, AstTypeParamDecl, BindTarget};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.export_hash_core.{
   AlphaScope,
   HashWork,

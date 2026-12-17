@@ -14,19 +14,12 @@ import zir.remap.{
   ZirRemapOp,
   zir_remap_op_expected_prim,
 };
-
 import zir.remap_validate.{validate_remap_entry};
-
 import zir.builder.{ModuleBuilder, builder_attach_keypath, builder_push_remap_unchecked};
-
 import zir.builder_emit.{builder_emit_prim};
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact};
-
 import span.types.{Span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Attaches a validated [NodeRemapInfo](remap.zed) descriptor to an existing RVSDG node on [b].

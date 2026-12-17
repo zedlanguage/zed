@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/wasm/range.rs
 
 import codegen.wasm.simd.{WasmFuncState, wf_get, wf_gets, wf_ins};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Lowers integer range ZIR primitives into Wasm32 WAT instructions.

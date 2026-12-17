@@ -5,7 +5,6 @@
 //! sibling scopes, reclaiming freed AVL nodes on [spelling_scope_exit_scope].
 
 import intern.interner.{StringInterner, SymId};
-
 import intern.spelling.{
   SpellingIndex,
   spelling_index_clear,
@@ -20,7 +19,6 @@ import intern.spelling.{
   spelling_index_suggest_typos,
   spelling_index_with_capacity,
 };
-
 import intern.spelling.rank.{Suggestion};
 
 /// Reversible lexical scope-sweep wrapper around [SpellingIndex].

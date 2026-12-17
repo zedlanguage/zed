@@ -4,7 +4,6 @@
 //! `verify.fuse_check.unique_alias` over live `ZirModule`.
 
 import verify.fuse_check.unique_alias;
-
 import zir.ir.{ZirModule};
 
 /// Returns every `AliasClass::Unique` `ValueId` whose live uses conflict in `O(V + E)` time.

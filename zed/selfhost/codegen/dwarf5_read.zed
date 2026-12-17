@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/dwarf5_read.rs
 
 import codegen.dwarf5.{DecodedLineEntry};
-
 import codegen.s1_core.bytes_util.{
   decode_sleb128,
   decode_uleb128,
@@ -12,13 +11,9 @@ import codegen.s1_core.bytes_util.{
   read_u64_le,
   read_u8,
 };
-
 import codegen.s1_core.clif_ir.{CodegenError};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import ds.id.{set_int};
-
 import zir.bytes.{byte_list_to_str, int_to_le_bytes};
 
 /// DWARF5 `DW_FORM_*` attribute encoding codes and fixed byte widths.

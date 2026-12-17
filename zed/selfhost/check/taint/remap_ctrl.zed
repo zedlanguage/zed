@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-check/src/taint/eval.rs
 
 import check.shared_s1.effects.{effect_table_is_branch_dead, unwrap_decl_id};
-
 import check.taint.field_flow_a.{live_expr_val};
-
 import check.taint.lattice_a.{taint_set_join};
-
 import check.taint.param_flow_a.{PatFlowBind};
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_flow_a.{binder_def_key};
-
 import check.taint.sink_val.{targets_have_prime};
-
 import check.taint.transfer_a.{TaintVal, taint_val_effective, taint_val_join};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr, ExprElse, ExprIf, ExprMatch, ForGen};
-
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId, PatId, StmtId};
-
 import syntax.ast.remap.{RemapBinder, RemapClause, RemapOutLevel};
 
 /// ASCII byte for apostrophe/prime (`'`).

@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/prelude_seed_ports.rs
 
 import intern.interner.{StringInterner, interner_get, interner_intern};
-
 import types.arena_ctors.{arena_array, arena_atom, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
 
 /// Phase-2 capability port, transactional `Store`/`StoreTxn`, and resilience policy prelude function names.

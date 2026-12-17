@@ -8,9 +8,7 @@
 //! 4. Exact $O(V + E)$ 2-SAT half-integral rounding + final model verification.
 
 import domains.acyclic_lin_unary.{default_top_bounds, get_iv, set_iv};
-
 import domains.bound.{bound_as_finite};
-
 import domains.constraint.{
   UtvpiConstraint,
   VarId,
@@ -19,17 +17,11 @@ import domains.constraint.{
   diff_constraint_upper,
   utvpi_satisfied_by,
 };
-
 import domains.core_num.{floor_div};
-
 import domains.diff_graph.{DiffGraph, diff_graph_new, diff_graph_push_checked, diff_graph_solve};
-
 import domains.interval.{Interval, iv_at_least, iv_at_most, iv_hi, iv_is_empty, iv_lo, iv_meet, iv_neg};
-
 import domains.refusal.{DomainRefusal, refusal_invalid_constraint, refusal_var_out_of_bounds};
-
 import domains.utvpi_model.{solve_integer_model_2sat, tighten_same_pair_bounds};
-
 import domains.utvpi_tight.{tighten_derived_diagonals};
 
 /// Maximum valid UTVPI variable count (`(u32::MAX as usize) / 2 == 2_147_483_647`).

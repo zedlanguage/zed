@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_prim.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -15,11 +14,8 @@ import codegen.s3_core.clif_ir.{
   ir_iconst,
   unbox_from_word_ir,
 };
-
 import codegen.s3_core.error.{CodegenError, codegen_backend_err};
-
 import codegen.s3_core.opt_plan.{ConstScalar, NodeOptInfo};
-
 import codegen.ssa_coll.{
   emit_array_get,
   emit_array_slice,
@@ -30,7 +26,6 @@ import codegen.ssa_coll.{
   emit_tuple_get,
   emit_word_seq_alloc,
 };
-
 import codegen.ssa_fast_div.{
   emit_const_euclid_div_ir,
   emit_const_euclid_mod_ir,
@@ -41,25 +36,15 @@ import codegen.ssa_fast_div.{
   try_emit_bv_peephole_ir,
   try_emit_word_const_fast_ir,
 };
-
 import codegen.ssa_prim_boxed.{try_emit_boxed_int_fast};
-
 import codegen.ssa_restitute_ops.{has_dismantle_take};
-
 import intern.interner.{sym_id};
-
 import rt.text_ws.{utf8_bytes};
-
 import rt.word_small.{word_small_bytes, word_small_str_from_bytes};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.ir.{ZirModule, zir_const_val};
-
 import zir.ir_ids.{ConstId, NodeId, ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Encodes a scalar/boxed `PrimOp` into its compact C-ABI opcode (`1..=24`), fail-closed on others.

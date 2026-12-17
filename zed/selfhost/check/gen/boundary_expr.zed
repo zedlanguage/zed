@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/gen/boundary_expr.rs
 
 import check.gen.boundary_walk.{expr_mentions_sym_impl, push_expr_children_impl};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
-
 import check.s3_core.lit_eval.{parse_int_lexeme};
-
 import domains.interval.{iv_hi, iv_lo};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
 /// Classification of an index expression relative to a loop/family index variable.

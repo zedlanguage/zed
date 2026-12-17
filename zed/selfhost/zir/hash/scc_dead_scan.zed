@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-zir/src/hash/scc.rs.
 
 import zir.hash.scc_types.{TiedSccScratch};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, NodeKind};
-
 import ds.id.{set_int};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import intern.interner.{sym_id};
 
 /// Returns every child region of a node of [kind] in `for_each_child_region` order, skipping an out-of-range

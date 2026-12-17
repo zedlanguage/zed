@@ -16,7 +16,6 @@ import blake3_pins.{
   bp_hash_pkg_entries,
   bp_set,
 };
-
 import pin_parse.{
   DepEdge,
   DiamondReject,

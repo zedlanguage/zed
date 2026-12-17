@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs
 
 import span.types.{Span};
-
 import zir.facts.{edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -18,9 +15,7 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.rec_zir_work_ops.{push_frame, rec_op_collect, rec_op_enter};
-
 import check.elab.lower_gen.rec_zir_work_types.{
   WORK_OP,
   ONE_INT,
@@ -33,9 +28,7 @@ import check.elab.lower_gen.rec_zir_work_types.{
   work_types_step_facts,
   zir_emit_gamma_multi,
 };
-
 import check.s4_core.plan_types.{RecShapeGraph, ShapeNode, VariantDisc};
-
 import check.s4_core.util.{get_int_or};
 
 /// Builds the full `WORK_OP[#enter]` gamma branch dispatching over every node in `shape.nodes`.

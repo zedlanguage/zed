@@ -5,7 +5,6 @@
 //! stays strictly below 500 LOC.
 
 import domains.shapes.errors.{ShapeError, shape_res_is_ok, witness_constant};
-
 import domains.shapes.expr.{
   AffineSize,
   AffineTerm,
@@ -15,15 +14,10 @@ import domains.shapes.expr.{
   aff_zero,
   size_var_display,
 };
-
 import domains.shapes.ext_acyclic_ops.{tighten_unary};
-
 import domains.shapes.ext_dom.{Interval, iv_as_singleton, iv_contains, iv_eq, iv_top};
-
 import domains.shapes.ext_dom_int.{CmpOp, LinearTerm, VarId};
-
 import domains.units.ext_num.{floor_div, gcd, int_to_dec, rem_euclid};
-
 import domains.units.ext_rat.{rat_div, rat_floor, rat_from_int, rat_is_int};
 
 /// Linear inequality pair `expr op 0`.

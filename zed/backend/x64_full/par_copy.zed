@@ -6,13 +6,9 @@
 //! AMD64 call argument marshaling).
 
 import bytes_util.{fill_ints, gi, si};
-
 import encode.{encode_inst_into};
-
 import inst.{OP, REG, X64Inst, inst_mem, inst_rr};
-
 import ir.{RegAllocPlan};
-
 import x64_abi_consts.{ABI};
 
 /// Encodes one canonical `X64Inst` into [buf], failing closed on `#invalidInst` by appending `0x06` (invalid

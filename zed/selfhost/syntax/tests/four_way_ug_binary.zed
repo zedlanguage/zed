@@ -7,17 +7,11 @@
 //! stays well under 1 MB.
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
-
 import syntax.user_grammar.binary_encode.{compiled_ug_serialize_bytes};
-
 import syntax.user_grammar.binary_validate.{compiled_ug_lookup_tagged_alt, compiled_ug_validate_bytes};
-
 import syntax.user_grammar.charset.{charset_empty};
-
 import syntax.user_grammar.compile_types.{
   BinItemAtOffset,
   BinItemCountedRepeat,
@@ -29,11 +23,8 @@ import syntax.user_grammar.compile_types.{
   CompiledUserGrammar,
   CompiledUserRule,
 };
-
 import syntax.user_grammar.ir.{Endianness, ScalarType};
-
 import syntax.user_grammar.value.{doc_node_count};
-
 import syntax.user_grammar.value_eq.{documents_equal};
 
 /// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.

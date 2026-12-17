@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/middle_end/egraph_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.egraph_newton.{NewtonConfig, newton_config_default};
-
 import verify.egraph_verify.{egraph_strict_policy};
-
 import verify.egraph_verify.policy.{
   VerifiedCustomRule,
   VerifyPolicy,
@@ -15,9 +13,7 @@ import verify.egraph_verify.policy.{
   verify_policy_with_secret_vars,
   verify_policy_with_var_sorts,
 };
-
 import verify.egraph_verify.term.{CertSort};
-
 import verify.egraph_verify.types.{
   CertLawFlags,
   VarSortEntry,
@@ -27,15 +23,10 @@ import verify.egraph_verify.types.{
   law_flags_from_bits,
   law_flags_with_bits,
 };
-
 import zir.arr.{get_int, sort_dedup_ints};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Classification of e-graph bridge error kinds for fail-closed middle-end admission.

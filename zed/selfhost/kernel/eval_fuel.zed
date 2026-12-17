@@ -7,23 +7,14 @@
 //! Mirrors: crates/zed-kernel/src/eval_fuel.rs
 
 import intern.interner.{SymId};
-
 import kernel.eval_hooks.{EvalHooks, EvalOutcomeRes, FrameStepRes, call_eval_term_internal};
-
 import kernel.eval_memo.{session_lookup_memo_call_with_captures};
-
 import kernel.eval_prov.{session_unwind_nested_prov};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_pop_cap_fid, session_pop_pure_ctx};
-
 import kernel.eval_types.{ActiveFuelScope, Frame, FuelBoundary, FuncFuelEntry, FuncFuelState, OptFuncFuel};
-
 import kernel.family.{opt_family_id_none};
-
 import kernel.fix_tx.{restore_env_binding};
-
 import kernel.term.{TermArena, term_get};
-
 import kernel.value_types.{RecordEntry, TermId, ValId, val_get, val_is_atom};
 
 /// Result of checking per-function/SCC `@fuel(n)` on closure entry (`eval_fuel.rs::FuelCallAction`).

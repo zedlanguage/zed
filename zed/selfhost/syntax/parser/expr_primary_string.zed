@@ -10,29 +10,17 @@
 //! string is linear in its length plus the cost of parsing its holes.
 
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import span.types.{FileId, Span, byte_pos_new, span_new, u32_max};
-
 import syntax.token.{Token};
-
 import syntax.error.{SyntaxError};
-
 import syntax.error_payload.{SyntaxErrorUnexpectedToken};
-
 import syntax.ast.{AstArena, arena_alloc_expr, arena_new};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.expr.{Expr, ExprStringInterp};
-
 import syntax.ast.expr_ops.{StringPart};
-
 import syntax.ast.dot_assign_arena.{arena_syntax_mode};
-
 import syntax.lexer.string_decode.{PlannedInterpEntry, RawStringSegment, extract_string_segments};
-
 import syntax.parser.core.{Parser, precompute_matching_close, take_planned_segments};
-
 import syntax.parser.core_cursor.{
   at_eof,
   current,
@@ -42,7 +30,6 @@ import syntax.parser.core_cursor.{
   leave_depth,
   push_error,
 };
-
 import syntax.parser.hooks.{ParseHooks};
 
 /// Interpolation plan and cursor saved while the plan of a string's nested strings is installed.

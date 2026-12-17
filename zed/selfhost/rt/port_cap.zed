@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/port_cap.rs
 
 import rt.word.{Word, word_atom};
-
 import rt.word_atoms.{
   atom_alloc_failed,
   atom_io_error,

@@ -6,17 +6,11 @@
 //! deterministically with shortest-cycle BFS witnesses.
 
 import ds.id as dsid;
-
 import ds.wto.{WtoElem};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.dag_cycle.{compute_initial_degrees, propagate_initial_pe_dirty, walk_wto_scc_members};
-
 import stage.p2_core.arr.{HeapItem, min_heap_pop_item};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,
@@ -28,7 +22,6 @@ import stage.p2_core.dag_types.{
   node_status_is_ready_check,
   node_status_is_ready_pe,
 };
-
 import stage.pe_barrier_ops.{
   PeBarrierScheduler,
   pe_drain_poison_queue,

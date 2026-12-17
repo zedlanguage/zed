@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/loop_gen_ir.rs
 
 import codegen.loop_gen_body.{LoopBodyProgram, OptFailTrigger};
-
 import codegen.loop_gen_body_ssa.{FailSink, emit_body_ssa};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val, clif_func_new};
 
 /// Creates a `(i64, ..., i64) -> i64` CLIF signature for a loop kernel.

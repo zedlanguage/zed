@@ -3,20 +3,15 @@
 //! `driver.middle_end.ump_interproc_sroa_pass` and `driver.middle_end.sm_fuse_pass`.
 
 import driver.middle_end.sm_fuse_pass.{sm_fuse_pass_can_run};
-
 import driver.middle_end.ump_interproc_sroa_pass.{
   MAX_TAIL_RETURN_REGS,
   count_distinct_funcs,
   region_contains_apply,
   ump_interproc_sroa_can_run,
 };
-
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{BytePos, FileId, Span, span_new};
-
 import verify.interproc_sroa_check.{InterprocSroaEntry};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -25,15 +20,10 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{builder_emit_const};
-
 import zir.error.{ZirError};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Sentinel invalid index.

@@ -5,9 +5,7 @@
 //! + `B imm26` (`±128 MiB`) trampolines until convergence.
 
 import consts.{A64_OP, A64_ENC};
-
 import encode_ext.{bf, enc_ctrl_fields, in_signed, ok_r, sbf};
-
 import isa_tiers.{gi, set_i};
 
 /// Branch-relaxation item and branch kinds (`0..=8`).

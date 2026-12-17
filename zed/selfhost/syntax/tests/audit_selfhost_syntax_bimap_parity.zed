@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-syntax/src/ (BiMap, Wave Q1/Q3, PEG, User Grammar)
 
 import ds.id.{int_to_str};
-
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{arena_expr_count, arena_type_count};
-
 import syntax.ast.side_bimap.{arena_is_bimap_expr, arena_is_bimap_type, arena_is_par_op_func_expr};
-
 import syntax.ast_eq.{ast_structurally_equal, check_modules_structurally_equal_with_mode};
-
 import syntax.format.{format_module_with_mode};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.parser.{parse_module_with_mode};
-
 import syntax.peg.{syntax_external_rules};
-
 import syntax.peg.parse.{parse_peg};
-
 import syntax.peg.verify.{verify_peg};
-
 import syntax.token.{tok_describe};
-
 import syntax.token_eq.{tok_kind_eq, tok_kind_tag};
 
 /// Counts `#bimap` expression markers in [src] after parsing in `#dotAssign` mode.

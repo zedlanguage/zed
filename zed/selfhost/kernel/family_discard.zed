@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-kernel/src/family_discard.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{
   EvalBreakMapRes,
   EvalBreakValRes,
@@ -20,7 +18,6 @@ import kernel.eval_hooks.{
   call_next_cursor_item,
   call_open_cursor,
 };
-
 import kernel.eval_state.{
   EvalSession,
   session_alloc_val,
@@ -29,9 +26,7 @@ import kernel.eval_state.{
   session_push_pure_ctx,
   session_with_va,
 };
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{
   DiscardDecision,
   StreamCursor,
@@ -41,13 +36,9 @@ import kernel.family.{
   family_origin_keypath,
   opt_family_id_some,
 };
-
 import kernel.fix_tx.{session_cache_drop_first_kept};
-
 import kernel.term.{DiscardMode};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_types.{
   FamilyEntry,
   FamilyId,
@@ -59,7 +50,6 @@ import kernel.value_types.{
   val_atom,
   val_get,
 };
-
 import num.int.convert.{int_to_i64};
 
 /// Break-propagating result carrying a [DiscardDecision].

@@ -8,35 +8,20 @@ import check.atom_fields.{
   atom_field_resolve_pat_slot_plan,
   atom_field_table_new,
 };
-
 import check.coll_search.methods.{check_foldr_method, check_reduce_method};
-
 import check.failure.{apply_else_arm_pat};
-
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.env_ops.{type_env_new};
-
 import check.s5a_core.types.{ResolvedCallArg};
-
 import check.s5a_core.types_ops.{resolved_view_empty};
-
 import domains.product.{idom_singleton};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_alloc_pat, arena_new};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatAtom, PatField};
-
 import types.arena_ctors.{arena_array, arena_array_len, arena_atom, arena_func, arena_tuple};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
 
 /// Verifies `check_acc_ret_subtype` across `foldr`, 2-arg `reduce`, and 1-arg `reduce`.

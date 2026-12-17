@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/port_policy.rs
 
 import rt.port_policy.{PolicyError, policy_sat_sub_u64};
-
 import rt.word_atoms.{u32_max};
 
 /// Deterministic state of a [CircuitBreaker].

@@ -5,27 +5,16 @@
 //! digest for `O(1)` cached hits.
 
 import diag.text_util.{str_trim};
-
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr_span};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.text_util.{str_starts_with, str_strip_prefix, trim_start_ws};
-
 import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
-
 import zedc.core.text.{sort_strings, str_join, str_replace_range, str_slice_bytes_safe, str_trim_end_semi};
-
 import zedc.doc_commands.{unwrap_annotated_id};
-
 import zedc.repl_cmd.{
   FutamuraState,
   futamura_check_four_mode_parity,

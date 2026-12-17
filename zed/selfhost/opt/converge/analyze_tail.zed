@@ -16,15 +16,10 @@ import opt.converge.analyze_util.{
   peel_load_param,
   resolve_in_region,
 };
-
 import opt.converge.types.{FixpointMatch, ModuleSummary, fixpoint_match_none};
-
 import opt.laws.op_mask.{edge_fact_of, region_slice_arr};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{Region, ZirModule};
 
 /// Extracted guard shape of a tail-recursive fixpoint `#gamma`.

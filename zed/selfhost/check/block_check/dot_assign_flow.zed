@@ -5,17 +5,11 @@
 //! crates/zed-check/src/block_check/dot_assign.rs
 
 import check.block_check.ast_kids.{unwrap_decl_id};
-
 import check.block_check.sinks.{is_builtin_or_unresolved_callee};
-
 import check.block_check.types.{BlockTable, unwrap_annotated_id};
-
 import check.s3_core.env.{CheckInputs};
-
 import intern.interner.{interner_resolve};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Extracts the direct expression evaluated by [sid] (`#expr`, `#bind`, or `@annot`-wrapped decl).

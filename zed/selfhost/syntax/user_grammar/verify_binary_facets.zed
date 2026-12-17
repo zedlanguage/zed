@@ -6,7 +6,6 @@
 //! iterative `O(n log n)` tag sorting with duplicate rejection.
 
 import intern.interner.{SymId};
-
 import syntax.user_grammar.error.{
   GrammarVerifyError,
   VerifyErrDupTag,
@@ -16,7 +15,6 @@ import syntax.user_grammar.error.{
   VerifyErrUnalignedBits,
   is_no_verify_err,
 };
-
 import syntax.user_grammar.ir.{
   GExprId,
   GrammarFacet,

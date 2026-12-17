@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_keypath.rs
 
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder.{builder_attach_keypath};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.keypath.{keypath_root, origin_with_span, value_keypath_derived};
-
 import check.elab.lower_expr_step.{ZirLowerer, drain_vals, pop_val, zir_emit_const, zir_emit_prim};
 
 /// Single AST step in a checked keypath query (`#index(expr)` or `#field(name)`).

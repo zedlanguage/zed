@@ -5,9 +5,7 @@
 //! `imports_walk.zed` stays cleanly under 500 LOC.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_expr};
-
 import resolve.deps.ast_expr.{
   AstElseArm,
   AstExpr,
@@ -17,13 +15,9 @@ import resolve.deps.ast_expr.{
   AstRecordField,
   AstStringPart,
 };
-
 import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.walk_remap.{remap_child_exprs_rev};
-
 import span.types.{span_synthetic};
 
 /// Explicit LIFO worklist item for exhaustive AST import extraction.

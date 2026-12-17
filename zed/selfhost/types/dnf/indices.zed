@@ -3,7 +3,6 @@
 //! Mirrors `crates/zed-types/src/arena.rs`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import types.arena_node.{
   ArenaId,
   RecordType,
@@ -13,7 +12,6 @@ import types.arena_node.{
   arena_mu_meta_of,
   record_type_field,
 };
-
 import types.error.{TypeRefusal};
 
 /// A solver stack index and the arena in which it is interned.

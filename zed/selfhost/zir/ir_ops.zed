@@ -9,15 +9,10 @@
 //! variants is faithfully represented in pure `SyntaxMode::DotAssign`.
 
 import zir.intrinsics.{IntrinsicId};
-
 import intern.interner.{SymId};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import num.rat.{Rat};
-
 import zir.ir_ids.{ConstId, FuncId, RegionId};
 
 /// Half-open contiguous range `[start .. start + len)` inside a flat module pool.

@@ -8,7 +8,6 @@
 //! directly to inline SSA with cold C-ABI fallback.
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -20,21 +19,13 @@ import codegen.s3_core.clif_ir.{
   ir_module_declare_func,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_user_grammar.bin_parse.{pack_words_clean, try_emit_binary_parse};
-
 import codegen.ssa_user_grammar.bin_ser.{try_emit_binary_serialize};
-
 import codegen.ssa_user_grammar.plan.{RtGrammarProgram, decode_zug1_header_program};
-
 import codegen.ssa_user_grammar.text_parse.{try_emit_text_parse};
-
 import codegen.ssa_user_grammar.text_ser.{try_emit_text_serialize};
-
 import zir.ir.{ZirModule, zir_const_val, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Total constant map for `ZUG1` constant-resolution hop limits and arity.

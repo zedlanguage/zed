@@ -12,17 +12,11 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.scc.{tarjan_scc};
-
 import ds.id.{fill_bools, node_id, set_bool};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.share.{ShareRoots};
-
 import zir.share_graph_walk.{
   OptFuncId,
   OptLambdaIdx,
@@ -31,13 +25,9 @@ import zir.share_graph_walk.{
   ShareLambdaInfo,
   collect_region_forest,
 };
-
 import zir.share_walk.{walk_region_forest};
-
 import zir.ir_ops.{OptRegionId};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Slot recorded for uncaptured outer-region references crossing a boundary (`u32::MAX`).

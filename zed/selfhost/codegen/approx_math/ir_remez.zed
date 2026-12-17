@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/approx_math/ir_remez.rs
 
 import codegen.approx_math.ir_common.{build_unary_simd_loop_clif, elementary_specials_tag, lane_ctx_new};
-
 import codegen.approx_math.types.{ApproxFloatKind, PolyEvalScheme, RemezFuncKind, f64_fma};
-
 import codegen.s1_core.clif_ir.{ClifFunction, ClifInst};
-
 import num.float.{f64_from_bits};
 
 /// Compact lowering configuration mirroring `approx_math::ir_remez::RemezIrCfg`.

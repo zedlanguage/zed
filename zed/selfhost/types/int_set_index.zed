@@ -6,21 +6,13 @@
 //! `types.int_set_cover_sweep`).
 
 import domains.bound.{bound_eq};
-
 import domains.congruence.{Congruence};
-
 import domains.core_num.{rem_positive};
-
 import domains.interval.{Interval};
-
 import domains.product.{IntDomain};
-
 import types.int_set.{IntSpan, int_span_from_interval, merge_int_spans, spans_contain};
-
 import types.int_set_cover.{covers_all_sorted_indexed};
-
 import types.int_set_cover_sweep.{ModResidues, SpanCongEntry};
-
 import types.int_set_index_math.{
   DivisorChainClasses,
   combined_density_lt_one_impl,
@@ -29,7 +21,6 @@ import types.int_set_index_math.{
   is_divisor_chain_impl,
   is_unbounded_impl,
 };
-
 import types.int_set_index_tree.{SpanCongTree, span_cong_tree_any_contains, span_cong_tree_new};
 
 /// Minimum distinct residues for a bounded modulus to use direct hash-bucket dispatch (`4`).

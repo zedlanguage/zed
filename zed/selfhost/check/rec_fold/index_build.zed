@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/rec_fold/index.rs
 
 import check.rec_fold.types.{RecFoldPlan, RecMapPlan, TypeSccInfo};
-
 import check.s3_core.env.{CheckInputs, rv_decl_def};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_count, arena_stmt, arena_stmt_count, arena_stmt_span};
-
 import syntax.ast.decl_item.{TypeParamDecl};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Lazily built `O(D + S)` lookup index over declarations, type parameters, variable AST annotations, and

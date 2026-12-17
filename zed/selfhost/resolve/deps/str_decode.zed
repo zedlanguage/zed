@@ -9,7 +9,6 @@
 //! instead.
 
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve};
-
 import resolve.deps.text.{str_byte, str_slice_bytes, str_strip_prefix, str_strip_suffix};
 
 local K = {

@@ -8,13 +8,9 @@
 //! Mirrors: crates/zed-zir/src/patch_hash.rs
 
 import zir.facts.{ZirType};
-
 import zir.hash_facts_core.{hash_type};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.patch.{
   DynamicPatchSpec,
   PatchDomainPrune,
@@ -31,13 +27,9 @@ import zir.patch.{
   patch_target_kind_tag,
   patch_update_op_tag,
 };
-
 import zir.patch_dynamic.{write_dynamic_patch_alpha_hash, write_dynamic_patch_hash};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import zir.arr.{OptInt};
 
 /// Returns the domain-separation version tag for [PatchPlan] / [SplicePlan] digests.

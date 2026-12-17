@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_rt_compile.rs
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -16,23 +15,18 @@ import codegen.s3_core.clif_ir.{
   ir_module_declare_func,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_coll.{pack_words_to_slot_ir};
-
 import codegen.ssa_persist_store.{
   PersistStoreRtSymbols,
   declare_persist_store_symbols,
   emit_persist_store_op,
 };
-
 import codegen.ssa_user_grammar.{
   UserGrammarRtSymbols,
   declare_user_grammar_symbols,
   try_emit_user_grammar_prim,
 };
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Grouped `IrModule` handles for `R7` `rt-compile`, `user-grammar`, and `persist-store` symbols.

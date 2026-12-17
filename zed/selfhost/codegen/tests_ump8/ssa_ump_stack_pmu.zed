@@ -2,7 +2,6 @@
 //! controls for `codegen.ssa_ump_stack`.
 
 import codegen.ssa_lower_frame.{FrameLowerIndex};
-
 import codegen.ssa_ump_stack.{
   MAX_STACK_ORIGIN_DEPTH,
   StackOriginTracker,
@@ -11,11 +10,8 @@ import codegen.ssa_ump_stack.{
   stack_origin_mark_func_stack_resident,
   stack_origin_tracker_build,
 };
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -25,13 +21,9 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim, builder_emit_theta};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{ValueId};
 
 /// Named benchmark constants avoiding bare magic literals.

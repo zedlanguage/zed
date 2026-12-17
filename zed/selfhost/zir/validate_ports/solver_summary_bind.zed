@@ -6,13 +6,11 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/summary.rs.
 
 import zir.validate_ports.solver.{solver_union};
-
 import zir.validate_ports.type_check_ext.{
   solver_attach_violation,
   solver_mark_concrete_non_state,
   solver_mark_fixed_state,
 };
-
 import zir.validate_ports.types.{
   ParametricSolver,
   PolyViolTable,
@@ -20,11 +18,8 @@ import zir.validate_ports.types.{
   empty_callable_summary,
   poly_viol_table_empty,
 };
-
 import ds.id.{set_int};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{ValueId};
 
 /// Instantiates the summary of an already-solved callee [cid] at one call site, mirroring

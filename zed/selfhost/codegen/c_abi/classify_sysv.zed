@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/classify_targets.rs
 
 import codegen.c_abi.layout.{LayoutCache, layout_cache_get};
-
 import codegen.c_abi.types.{
   CType,
   CTypeArena,
@@ -13,7 +12,6 @@ import codegen.c_abi.types.{
   c_field_new,
   c_type_arena_get,
 };
-
 import ds.id.{set_int};
 
 /// System V AMD64 eightbyte size in bytes (standalone singleton for `div` narrowing).

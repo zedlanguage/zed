@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-driver/src/agent_elf.rs
 
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.sort.{sort_dedup_strs};
-
 import driver.s1_core.text.{str_cmp, str_contains, str_starts_with, str_to_lower_ascii};
-
 import driver.s1_core.types.{max_standalone_aot_bytes};
 
 /// ELF64 magic bytes (`\x7fELF`) and identification header offsets.

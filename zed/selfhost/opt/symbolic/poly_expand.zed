@@ -9,15 +9,10 @@
 //! worklist steps plus the polynomial arithmetic, which the budget bounds.
 
 import hash.digest.{digest_eq, digest_zero};
-
 import opt.symbolic.arena.{SymArena, sym_arena_digest, sym_arena_get};
-
 import opt.symbolic.arena_node.{sn_add, sn_div, sn_mul, sn_neg, sn_pow, sn_sub};
-
 import opt.symbolic.arena_ops.{sym_contains_float};
-
 import opt.symbolic.poly.{poly_to_sym_expr};
-
 import opt.symbolic.poly_expand_eval.{
   ChainItem,
   PolyMemo,
@@ -31,9 +26,7 @@ import opt.symbolic.poly_expand_eval.{
   pmemo_insert,
   pmemo_new,
 };
-
 import opt.symbolic.poly_ops.{Poly, PolyOutcome, poly_empty};
-
 import opt.symbolic.types.{
   SymRefusal,
   SymRewriteStep,

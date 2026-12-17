@@ -15,30 +15,20 @@ import domains.injective.bit_swizzle.{
   verify_gf2_inverse,
   width_mask,
 };
-
 import domains.injective.bit_swizzle_check.{check_bit_swizzle};
-
 import domains.injective.bit_swizzle_eval.{
   OptInt,
   OptOuterAffine,
   eval_bit_swizzle_int,
   invert_bit_swizzle_int,
 };
-
 import domains.injective.eval_verify.{constant_collision, dropped_or_refuse};
-
 import domains.injective.facet.{check_unique_field, check_verified_call};
-
 import domains.injective.packing.{check_contiguous_mod, check_div_alone};
-
 import domains.injective.packing_stride.{check_euclidean_packing};
-
 import domains.injective.piecewise.{check_piecewise_monotone};
-
 import domains.injective.power.{check_int_pow};
-
 import domains.injective.tuple.{check_tuple_expr};
-
 import domains.injective.types.{
   CheckMode,
   EdgeInvertibility,
@@ -51,9 +41,7 @@ import domains.injective.types.{
   edge_invertibility_meet,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{key_domain_is_empty, key_domain_is_singleton, trivial_identity_witness};
-
 import domains.units.ext_rat.{Rat, rat_add, rat_zero};
 
 /// Checks Catalog Entry 1 (`#tag(tag_id, inner)`) iteratively by unwinding nested `#tag` layers, verifying

@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/theories_wire/poly.rs
 
 import check.theories.expr.{TheoryBinOp, TheoryExpr};
-
 import check.theories.expr_subst.{expr_digest};
-
 import check.theories.expr_traits.{theory_expr_eq};
-
 import check.theories.model.{TheoryLaw};
-
 import check.theories_wire.lower_inline.{ModelOpBody, inline_model_ops};
-
 import diag.text_util.{diag_int_dec};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
 
 /// Deterministic polynomial term ceiling preventing expansion blowup.

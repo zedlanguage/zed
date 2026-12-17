@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/order/field_alg.rs
 
 import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
-
 import check.order.field_alg_a.{
   FoldStep,
   ParamRef,
@@ -14,41 +13,23 @@ import check.order.field_alg_a.{
   str_arr_eq,
   unwrap_trivial_blocks,
 };
-
 import check.order.lattice_a.{OrderDir, SeqOrderFact};
-
 import check.shared_s1.lit.{parse_int_lexeme};
-
 import check.shared_s1.rat_fmt.{s1_span_is_synthetic};
-
 import check.shared_s1.typed_ctx.{CollShape, ResolvedCallArg};
-
 import diag.bag.{diag_bag_push};
-
 import diag.model.{diag_error};
-
 import domains.injective.types.{KeyExpr};
-
 import domains.interval.{iv_as_singleton, iv_at_least, iv_from_i64, iv_hi, iv_lo};
-
 import domains.product.{IntDomain, idom_join};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import num.int.{int_as_small};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_array_len, arena_int_interval};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.atoms.{without_atoms};
-
 import types.record_ops.{record_field_type};
 
 /// Maximum unsigned 8-bit integer value (`255`).

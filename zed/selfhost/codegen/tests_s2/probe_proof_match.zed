@@ -3,25 +3,15 @@
 //! Reaches `proof_*`, `opt_summary`, `match_plan`, `match_gen`, `interval_set`, and `lut*`.
 
 import codegen.match_gen.{analyze_module_switch_plans, dump_switch_plan_clif, should_use_br_table};
-
 import codegen.match_gen.interval_set.{emit_test_interval_set_ssa};
-
 import codegen.match_gen.lut.{fill_u64_table, intern_str_entry, sort_cases};
-
 import codegen.opt_summary.{summarize_func_opt_stats};
-
 import codegen.proof_fold.{domain_fits_signed_i64, domain_singleton_i64};
-
 import codegen.proof_opts.{analyze_module_opts};
-
 import codegen.s2_core.bits.{str_contains};
-
 import codegen.s2_core.clif.{clif_func_new, clif_module_new, clif_render_func};
-
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import zir.builder.{
   builder_begin_function,
   builder_finish,
@@ -29,15 +19,10 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.facts.{domain_summary_from_interval, edge_fact_typed, edge_fact_with_domain, int_interval_closed};
-
 import zir.interval_set.{test_interval_set_new};
-
 import zir.interval_set_ops.{ZirInterval};
-
 import zir.rc_insert.{plan_module_rc};
 
 /// Probes `proof_opts` constant folding, overflow elision, and `opt_summary` on a small ZIR module.

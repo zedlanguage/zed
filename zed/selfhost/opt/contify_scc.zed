@@ -15,13 +15,9 @@
 //! Mirrors: crates/zed-opt/src/contify_scc_analyze_tests.rs
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id as ds_id;
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner};
-
 import verify.contify_scc_check.{
   ContifySccCert,
   ContifySccCheckError,
@@ -30,15 +26,10 @@ import verify.contify_scc_check.{
   compute_contify_scc_cert_digest,
   verify_contify_scc_cert,
 };
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.ir.{
   ZirModule,
   zir_else_arms,
@@ -49,7 +40,6 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.validate.{validate_module};
 
 /// Default upper bound on combined ZIR nodes per contified SCC (`DEFAULT_MAX_SCC_NODES`).

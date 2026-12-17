@@ -8,19 +8,12 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl.rs.
 
 import zir.ad_jvp.shared.{JvpMathOp, OptZirType, jvp_math_op_name};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ad_vjp.builder.{VjpBuilder};
-
 import zir.ad_vjp.maps.{IntIntMap, ValListMap, iimap_get, iimap_new, iimap_set, vlm_new, vlm_set};
-
 import zir.ad_vjp.types.{VjpConfig, VjpError, VjpStats};
-
 import zir.arr.{OptInt, opt_int_or, set_opt_int};
-
 import intern.interner.{SymId, sym_id};
 
 /// Cached pure-integer ZIR helper functions for binomial Revolve checkpointing.

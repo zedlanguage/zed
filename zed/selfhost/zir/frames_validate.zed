@@ -7,11 +7,8 @@
 //! Mirrors: crates/zed-zir/src/frames_validate.rs
 
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.frames.{FrameAccessSite, FrameVarWindowSpec, FrameWindowPlan};
-
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.theta.{
   ThetaRetentionSpec,
   ThetaStepCountSpec,
@@ -20,13 +17,9 @@ import zir.theta.{
   theta_step_count_has_proven_upper_bound,
   theta_step_count_min_steps,
 };
-
 import intern.interner.{StringInterner, SymId, interner_get, sym_id};
-
 import num.int.{I64_MAX};
-
 import num.int.convert.{U64_MAX};
-
 import span.types.{span_synthetic, u32_max};
 
 /// Computes saturating subtraction `max(0, a - b)` for non-negative counters.

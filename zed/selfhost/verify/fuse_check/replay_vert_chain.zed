@@ -5,13 +5,9 @@
 //! consumer ordering of `collect_sorted_consumers` from `crates/zed-verify/src/fuse_check/replay_vert.rs`.
 
 import verify.fuse_check.analyze_loop.{check_loop_len_guard_exclusive};
-
 import verify.fuse_check.analyze_types.{AnalyzedNode, CountedLoop, HighNode};
-
 import verify.fuse_check.emit_stages_base.{HighDiscardStage, HighReindexStage, ProducerStage};
-
 import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.guards_algebra.{
   LayoutFlags,
   layout_flags_merge,
@@ -19,13 +15,9 @@ import verify.fuse_check.guards_algebra.{
   reindex_is_strictly_order_preserving,
   remap_layout_flags,
 };
-
 import verify.fuse_check.index.{VerifyIndex, idx_producer, idx_use_count};
-
 import verify.fuse_check.replay_base.{VerticalChain, verify_stage_properties};
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.ir.{ZirModule};
 
 /// Chain accumulator mirroring `replay_vert::ChainAccum`.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/block_check/unused_val.rs
 
 import check.block_check.unused_val.collect.{ROOT_NODE, UnusedGraph};
-
 import ds.id.{fill_bools, set_bool};
 
 /// Drains iterative DFS reachability from [stack] respecting `decl_depth[v] >= min_depth`.

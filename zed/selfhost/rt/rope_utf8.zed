@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/rope.rs
 
 import rt.heap.{heap_alloc_raw, heap_header};
-
 import rt.heap_coll.{RopeConcatBody, slot_read_concat};
-
 import rt.heap_raw.{
   RtHeap,
   heap_ptr_of,
@@ -13,13 +11,9 @@ import rt.heap_raw.{
   len_to_u32,
   rc_header_new,
 };
-
 import rt.heap_tags.{RtError, obj_tag_rope_concat, obj_tag_rope_leaf, rt_err_tag_mismatch};
-
 import rt.text_ws.{utf8_bytes};
-
 import rt.word.{Word, word_unit};
-
 import span.utf8.{is_utf8_cont_byte};
 
 /// Maximum byte length of a coalesced or tail `RopeLeaf` chunk (`512` bytes).

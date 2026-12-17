@@ -1,18 +1,14 @@
 //! Pure-Zed differential probes for `codegen.simd` (`FastDivParams`, `SimdKernelPlan`, reference, IR).
 
 import codegen.simd.{simd_compile, simd_facade_smoke, simd_fast_div, simd_inspect, simd_plan_create};
-
 import codegen.simd.exec.{exec_fastdiv_loop, exec_map_affine_int, exec_reduce_int, exec_unsigned_bounds_read};
-
 import codegen.simd.reference.{
   eval_canonical_tree_reduce_ref_i64,
   eval_map_affine_ref_i64,
   eval_slp_ref_i64,
   eval_stencil_1d_ref_i64,
 };
-
 import codegen.simd.types.{SimdKernelOp, fast_div_params_eval_ref};
-
 import num.error.{int_dec_str};
 
 /// Computes `FastDivParams` for [divisor] and evaluates `(q, r)` on [dividend].

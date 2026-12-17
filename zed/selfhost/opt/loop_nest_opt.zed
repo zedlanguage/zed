@@ -33,9 +33,7 @@ import opt.vectorize.types.{
   simd_target_neon,
   simd_target_scalar_only,
 };
-
 import zir.facts.{Purity};
-
 import zir.ir_ops.{PrimOp};
 
 /// Default minimum work quantum (`65_536`) before dispatching multi-core parallel loop chunks.

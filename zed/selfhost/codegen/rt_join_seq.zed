@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-codegen/src/rt_join_seq.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, seq_items_vec};
-
 import codegen.rt_owned.{word_to_int};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap.{heap_header};
-
 import rt.heap_pam_seq.{heap_alloc_pam_seq, heap_pam_seq_to_vec};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{
   obj_tag_array,
   obj_tag_flat_f64,
@@ -23,15 +17,10 @@ import rt.heap_tags.{
   obj_tag_pset,
   obj_tag_pvec_root,
 };
-
 import rt.pmap.{heap_pmap_entries};
-
 import rt.pset.{heap_pset_to_vec};
-
 import rt.word.{Word, word_atom, word_int, word_unit};
-
 import rt.word_atoms.{Ord};
-
 import rt.word_cmp.{heap_cmp_words};
 
 /// Conversion failure kind returned by sequence/key-value extraction helpers.

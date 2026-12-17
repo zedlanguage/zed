@@ -18,11 +18,8 @@ import verify.fptaylor.dyadic_base.{
   int_ashr,
   int_shl_signed,
 };
-
 import verify.fptaylor.format.{rat_inv_pow2};
-
 import num.rat.{Rat, rat_is_negative, rat_is_zero, rat_neg, rat_zero};
-
 import verify.codec_int.{
   int_bit_len,
   int_div_floor,

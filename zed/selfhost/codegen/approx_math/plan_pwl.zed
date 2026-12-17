@@ -10,11 +10,8 @@ import codegen.approx_math.model.{
   approx_budget_validate,
   approx_domain_new,
 };
-
 import codegen.approx_math.plan.{check_symbol, check_target_float_simd, finish_plan};
-
 import codegen.approx_math.reference.{eval_approx_func_exact, ref_exp_f64};
-
 import codegen.approx_math.types.{
   ApproxBudget,
   ApproxDomain,
@@ -26,9 +23,7 @@ import codegen.approx_math.types.{
   f64_is_finite,
   float_kind_unit_roundoff,
 };
-
 import codegen.s1_core.target_info.{TargetKind};
-
 import num.float.{int_to_f64_exact};
 
 /// Conservative upper bound `M_1` on `|f'(x)|` over [domain].

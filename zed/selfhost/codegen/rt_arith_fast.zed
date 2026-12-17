@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-codegen/src/rt_arith_fast.rs
 
 import rt.word.{Word, word_bool, word_int};
-
 import rt.word_atoms.{tag_bool, tag_int};
 
 /// Compact opcode and signed 64-bit integer range constants for the inline scalar fast path.

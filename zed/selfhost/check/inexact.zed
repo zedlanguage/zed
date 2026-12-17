@@ -6,29 +6,17 @@
 //! Mirrors: crates/zed-check/src/inexact.rs
 
 import check.inexact.diag as idiag;
-
 import check.inexact.flow as iflow;
-
 import check.inexact.lattice as ilat;
-
 import check.inexact.lattice_a as ilat_a;
-
 import check.inexact.transfer_a as itran_a;
-
 import check.shared_s1.effects.{DeadBranchTable};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId};
-
 import num.rat.{Rat};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
 
 /// Re-exported approximate bounds (`ilat_a.ApproxBounds`).

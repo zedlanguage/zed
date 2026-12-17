@@ -1,53 +1,34 @@
 //! Pure-Zed behavioral probes for Shard 5A `facet*`, `arrow_names*`, `cone*`, `diag*`, and `env*`.
 
 import check.arrow_names.{check_arrow_name_compat, join_arrow_shapes};
-
 import check.arrow_names.slots.{assign_sig_slots};
-
 import check.cone.{
   const_val_to_type,
   extract_singleton_const,
   pending_barrier_block_def,
   pending_barrier_new,
 };
-
 import check.env.{type_env_effective_type};
-
 import check.env.tx_ops.{
   type_env_begin_tx,
   type_env_rollback_branch_narrowings,
   type_env_set_def_type,
   type_env_set_narrowed,
 };
-
 import check.facet.{facet_check_stage, facet_diag_codes, facet_verify_laws};
-
 import check.facet.stage.{CheckerStageProfile};
-
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.env_ops.{type_env_new};
-
 import check.s5a_core.facet_sound_aux.{FiniteFacetSpec};
-
 import check.s5a_core.types.{FnSig, ParamSig, ResolvedCallArg};
-
 import check.s5a_core.types_aux.{ArrowNameShape};
-
 import check.s5a_core.types_ops.{resolved_view_empty};
-
 import intern.interner.{interner_intern, interner_new};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import types.arena.{ty_arena_new};
-
 import types.facet.defs.{FacetDefInput, facet_def_new};
-
 import types.facet.lattice.{lattice_flat};
-
 import types.facet.target.{FacetOpBinary, FacetOpUnary, facet_target_value};
 
 /// Probes `facet` law verification (sound parity facet passes; broken transfer fails closed with witness).

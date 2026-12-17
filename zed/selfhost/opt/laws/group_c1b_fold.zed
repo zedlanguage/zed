@@ -4,19 +4,12 @@
 //! `SyntaxMode::DotAssign` Zed directly over live `ZirModule`.
 
 import opt.laws.group_b2.{b2_const_i64};
-
 import opt.laws.group_b2_helpers.{prim_inputs};
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Returns the first output `ValueId` of [nid], or `-1`.

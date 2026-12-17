@@ -9,21 +9,13 @@ import check.gen.boundary_expr.{
   classify_relative_offset_typed,
   extract_const_i64,
 };
-
 import check.gen.flow_types.{LoopFlowAnalysis};
-
 import check.gen.types.{RetentionWindow, retention_max_frames};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.gen.{LoopSyntaxSummary};
 
 /// Validation result for `with bound(n)` on a `::frames` expression (`§4.4`).

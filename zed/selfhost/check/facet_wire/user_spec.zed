@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-check/src/facet_wire/user_spec.rs
 
 import check.facet.{E_FACET_DECL_INVALID, E_FACET_UNCHECKABLE};
-
 import check.facet.laws.{verify_facet_laws};
-
 import check.facet.laws_sound.{law_counterexample_to_diag};
-
 import check.facet.stage.{CheckerStageProfile, check_extension_stage};
-
 import check.facet_wire.user_eval.{user_eval_apply, user_val_display};
-
 import check.s5a_core.arr.{s5a_contains_str};
-
 import check.s5a_core.facet_sound_aux.{FiniteFacetSpec};
-
 import check.s5a_core.user_eval_ops.{UserVal};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{ExprId};
-
 import types.facet.defs.{FacetDef, FacetDefInput, facet_def_new};
-
 import types.facet.error.{facet_error_display};
-
 import types.facet.lattice.{lattice_flat};
-
 import types.facet.target.{
   FacetOpBinary,
   FacetOpUnary,
@@ -44,7 +28,6 @@ import types.facet.target.{
   facet_target_union,
   facet_target_value,
 };
-
 import types.facet.types.{FacetKind};
 
 /// Evaluated field names supported on user `Facet(...)` declarations.

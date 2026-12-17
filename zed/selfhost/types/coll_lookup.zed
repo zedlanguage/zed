@@ -5,19 +5,12 @@
 //! lookup classifiers).
 
 import domains.interval.{iv_at_least};
-
 import types.arena_ctors.{arena_atom, arena_int_interval};
-
 import types.arena_node.{RecordField, RecordType, TypeArena, TypeId};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_union};
-
 import types.arena_repr.{nonneg_int_domain};
-
 import types.coll.key_valid.{LookupOutcome, MissAtomKind};
-
 import types.coll.lookup_helpers.{
   LookupOut,
   OptMissKind,
@@ -29,11 +22,8 @@ import types.coll.lookup_helpers.{
   merge_miss_kind,
   narrow_array_with_negations,
 };
-
 import types.dnf.indices.{raw_ids, raw_result, typed_ids};
-
 import types.mu.unfold.{unfold_head};
-
 import types.subtype.{is_disjoint, is_subtype};
 
 /// Extracts the accumulated [MissAtomKind] from [opt], defaulting to `#notFound`.

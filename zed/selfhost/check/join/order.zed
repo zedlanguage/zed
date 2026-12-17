@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/join/order.rs
 
 import check.join.policy.{DiffMode, Join3Policy, NWayJoinKind, region_policy_eq};
-
 import check.s3_core.order_types.{
   OrderKeyId,
   OrderRelation,

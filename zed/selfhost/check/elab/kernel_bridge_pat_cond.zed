@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat_cond.rs
 
 import intern.interner.{SymId, interner_resolve};
-
 import kernel.term.{MatchArm, PatNode, pat_alloc};
-
 import kernel.value_types.{TermId, ValId, val_atom, val_bool, val_f64, val_int, val_rat, val_str, val_unit};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_pat, arena_ty};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{PatId, TypeId};
-
 import check.elab.{ElabError};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
-
 import check.s4_core.util.{parse_float_lexeme, parse_int_lexeme, parse_rat_lit, unescape_string_lit};
 
 /// Default zero fallback for malformed integer literal patterns.

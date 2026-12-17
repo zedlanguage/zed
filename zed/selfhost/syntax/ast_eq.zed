@@ -13,23 +13,14 @@
 //! Every node pair is visited at most once, so a comparison is linear in the size of the smaller tree.
 
 import ds.id.{int_to_str};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast_eq.ctx.{AstMismatch, EqCtx, EqStep, EqTask, ctx_new, ctx_with_pun_equiv, mismatch};
-
 import syntax.ast_eq.decl.{ctx_step_decl};
-
 import syntax.ast_eq.expr.{ctx_step_expr};
-
 import syntax.ast_eq.stmt.{ctx_step_stmt};
-
 import syntax.ast_eq.ty_pat.{ctx_step_pat, ctx_step_ty};
 
 /// Runs one task.

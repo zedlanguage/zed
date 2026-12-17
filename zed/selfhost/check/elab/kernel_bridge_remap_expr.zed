@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_remap_expr.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{ReindexWitness, term_alloc_spanned};
-
 import kernel.value_types.{TermId, val_int};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.{ElabError};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, def_sym, drain_terms, kfresh_sym};
-
 import check.elab.lower_expr_remap_key.{CheckedRemapExpr};
 
 /// Kernel lowering completion frame for surface `Expr::Remap`.

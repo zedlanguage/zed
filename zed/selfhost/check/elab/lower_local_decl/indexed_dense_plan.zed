@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_plan.rs
 
 import intern.interner.{StringInterner, SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyBound, IndexKeyExpr};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.lower_expr_step.{ZirLowerer};
-
 import check.elab.lower_local_decl.indexed_dense_ops.{OptDenseMax};
-
 import check.elab.lower_local_decl.indexed_dense_plan_axis.{
   all_reads_match_row_hi,
   all_reads_match_row_or_col_hi,
@@ -33,9 +24,7 @@ import check.elab.lower_local_decl.indexed_dense_plan_axis.{
   is_ascending_row_major_2d,
   parse_closed_range_impl,
 };
-
 import check.elab.lower_local_decl.indexed_dense_scalar.{ScalarRing1DPlan};
-
 import check.elab.lower_local_decl.indexed_dense_scan.{
   HiSpec,
   all_expr_refs_full_index,
@@ -43,13 +32,9 @@ import check.elab.lower_local_decl.indexed_dense_scan.{
   hi_spec_eq,
   scan_block_family_reads,
 };
-
 import check.elab.lower_local_decl.indexed_sched.{derive_indexed_axis_schedule};
-
 import check.gen.boundary_expr.{extract_const_i64};
-
 import check.gen.bounds_prop.{infer_2d_family_retention};
-
 import check.s4_core.typed_unit.{TypedUnit};
 
 /// Maximum safe `i64` bound (`i64::MAX - 4`) leaving headroom for offset/length arithmetic.

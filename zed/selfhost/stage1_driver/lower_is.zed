@@ -6,35 +6,20 @@
 //! `@cryptosafe` functions.
 
 import bytes_util.{gi};
-
 import inst.{CC_E, CC_GE, CC_L, CC_LE, CC_NE};
-
 import ir.{IR_AND, IR_CMP, IR_FCMP, IR_OR, TY_I64};
-
 import intern.interner.{interner_resolve_or_empty};
-
 import syntax.ast.{arena_expr, arena_pat, arena_ty};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{ExprId, PatId, TypeId};
-
 import syntax.ast.ty_pat.{PatCtor, PatFloat, PatIs, PatRange};
-
 import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit};
-
 import stage1_driver.ir_build_ext.{irb_const_f64};
-
 import stage1_driver.lower_box.{val_type_of};
-
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine};
-
 import stage1_driver.lower_util.{pop_val};
-
 import stage1_driver.parse_f64.{parse_f64_lit_bits};
-
 import stage1_driver.s1_type_res.{resolve_s1_type};
-
 import stage1_driver.s1_types.{
   S1Type,
   atom_tag_id,
@@ -42,7 +27,6 @@ import stage1_driver.s1_types.{
   s1_type_is_tagged,
   s1_union_members_env,
 };
-
 import stage1_driver.types.{CompileErr, err_check, err_lower, parse_int_lit_signed};
 
 /// Sentinel upper bound for open-ended integer range predicates.

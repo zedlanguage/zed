@@ -5,21 +5,13 @@
 //! branch/rodata/jump-table patching, and multi-function `UnitImage` packing.
 
 import consts.{A64_REG, A64_ENC};
-
 import encode.{words_to_bytes};
-
 import ir.{IrFunc, validate_ir_func};
-
 import ir_consts.{IR_OP, ir_op_is_checked_int, ir_op_is_val_inst};
-
 import isa_tiers.{append_i, fill_i, gi, set_i};
-
 import lower_ctrl.{apply_fixups, build_rodata, emit_simple_op};
-
 import lower_bigint.{lower_checked_int_op};
-
 import lower_ops.{emit_fp_op, emit_int_alu, emit_intrin_op, emit_prologue};
-
 import lower_step.{
   EmitStats,
   FixupBuf,
@@ -29,9 +21,7 @@ import lower_step.{
   step_ctrl,
   step_rodata_or_call,
 };
-
 import regalloc.{RegAllocResult, arm64_regalloc_cfg};
-
 import superopt_peephole.{analyze_arm64_superopt, try_lower_arm64_superopt};
 
 /// Relocatable, hot-patchable AArch64 compiled image (`code`, `words`, `.rodata`, relocs, stats).

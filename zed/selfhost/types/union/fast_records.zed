@@ -4,23 +4,14 @@
 //! Mirrors the `check_fast_records` part of `crates/zed-types/src/union_tracker_fast.rs`.
 
 import domains.injective.types_ops.{sort_ints};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.carrier.{carrier_mask_contains};
-
 import types.dnf.indices.{raw_result, typed_ids};
-
 import types.empty.{empty_engine_new, engine_is_empty};
-
 import types.error.{TypeRefusal};
-
 import types.union.{narrow_union_type};
-
 import types.union_tracker_fast.{FastArmOut, FastArmRes};
-
 import types.union_tracker_spans.{extract_record_disc_tags};
 
 /// Wraps a `#fastDiscrimRecords` arm result.

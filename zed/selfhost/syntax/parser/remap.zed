@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-syntax/src/parser/remap.rs
 
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.remap.{RemapBinder, RemapClause};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -26,11 +22,8 @@ import syntax.parser.core_cursor.{
   leave_depth,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.remap_out.{paren_contains_top_arrow, parse_remap_out_clause, remap_alloc_expr};
-
 import syntax.token.{Keyword};
 
 /// Parses `as <in_pattern> into <out_pattern>` at `bp_reduce()` precedence.

@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-codegen/src/rt_join_summary.rs
 
 import codegen.rt_coll.{propagate_borrowed_atoms};
-
 import codegen.rt_join_seq.{conv_err_word, extract_seq_words_res, resolve_pos_bounds};
-
 import codegen.rt_owned.{int_to_word_with_atom, try_rat_to_word, word_to_int, word_to_rat};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.word.{Word, word_as_f64_bits, word_atom, word_int, word_unit};
-
 import rt.word_atoms.{tag_f64};
 
 /// Numeric carrier classification for range-summary summation.

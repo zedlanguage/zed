@@ -5,17 +5,11 @@
 //! live in `verify.discharge.types_ops`.
 
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
-
 import verify.discharge.lattice.{ObligationCategory, WaiverRecord};
-
 import verify.proof_kernel.context.{LawContext};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
-
 import verify.proof_kernel.term.{LawId, ProofTerm};
-
 import verify.tactics.types.{OmegaWorkBudget};
 
 /// Returns the framed `Domain::Cert` BLAKE3 tag for obligation content addresses.

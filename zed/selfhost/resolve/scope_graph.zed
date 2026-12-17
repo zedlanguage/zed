@@ -6,9 +6,7 @@
 //! wildcard/prelude) with strict specificity order `D < P < I < W` (`design/02-02 §2.5`).
 
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId, Namespace, Resolution, ScopeId, UnitId};
-
 import span.types.{Span, span_synthetic};
 
 local SG_MAX_PATH_LEN = 2147483647;

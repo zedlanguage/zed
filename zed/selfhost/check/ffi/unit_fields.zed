@@ -3,35 +3,22 @@
 //! Mirrors: crates/zed-check/src/ffi/unit_fields.rs
 
 import check.descent.annots.{parse_int_lexeme};
-
 import check.ffi.diag.{FfiDetailInfo, FfiViolation};
-
 import check.ffi.model.{FfiTargetAbi, ffi_target_c_long_size};
-
 import check.ffi.represent_agg.{align_up_checked, is_pow2, u64_add_checked};
-
 import check.ffi.struct_layout.{
   StructLayoutCursor,
   struct_cursor_advance_normal,
   struct_cursor_place_bit_field,
 };
-
 import check.ffi.unit_helpers.{ParsedStructAnnots};
-
 import diag.text_util.{diag_int_dec};
-
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.ty_pat.{TypeFacet};
 
 /// Maximum unsigned 8-bit integer value (`255`).

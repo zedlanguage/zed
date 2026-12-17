@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/gen/single_write/nested.rs
 
 import check.gen.single_write.diag.{emit_duplicate_write};
-
 import check.gen.single_write.env.{
   WriteDelta,
   we_begin_branch,
@@ -15,19 +14,12 @@ import check.gen.single_write.env.{
   we_rollback_arm,
   we_snapshot_delta_since,
 };
-
 import check.gen.single_write.state.{InnerLoopFrame, LoopTransfer, NestedTask};
-
 import check.gen.single_write.trip.{collect_direct_initial_vars, for_trip_bound, loop_trip_bound};
-
 import check.gen.single_write.writes.{lt_finish_keyed_write, lt_record_whole_write};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Returns `true` when any enclosing `InnerLoopFrame` is `#multiTrip`.

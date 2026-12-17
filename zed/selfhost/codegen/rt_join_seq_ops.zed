@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/rt_join_seq_ops.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms};
-
 import codegen.rt_join_seq.{cmp_words_canon, conv_err_word, extract_seq_words_res};
-
 import codegen.rt_owned.{user_atom_id_of};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap.{heap_release_live};
-
 import rt.heap_pam_seq.{heap_alloc_pam_seq};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.word.{Word, word_int, word_unit};
-
 import rt.word_atoms.{Ord};
 
 /// Merges sorted `(key, elem)` runs `cur[lo..mid]` and `cur[mid..hi]` stably into [dst].

@@ -13,11 +13,8 @@ import stage.core_arr.{
   sat_sub_u64,
   u64_max,
 };
-
 import stage.reactive.effects.{is_narrow_waist};
-
 import stage.reactive.lattice.{LatticeAnalysis};
-
 import stage.reactive.model.{
   ChangeStratum,
   ReactiveAction,
@@ -26,9 +23,7 @@ import stage.reactive.model.{
   ReactivityProfile,
   WaveRootSpec,
 };
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId};
 
 /// Auto-total map of memoization cost-model parameters and scaling factors.

@@ -6,17 +6,11 @@
 //! [ShareError] and `zir.share` cannot import this unit back without an import cycle.
 
 import zir.error.{ZirError};
-
 import zir.error_show.{zir_error_show};
-
 import hash.digest.{Digest};
-
 import zir.ir.{ZirModule, func_id_show, node_id_show, region_id_show, value_id_show};
-
 import zir.share.{PromoteKind, PromoteSite, ShareRoots, share_id_set_sorted};
-
 import num.error.{int_dec_str};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Payload for [ShareError] `#invalidRoot`.

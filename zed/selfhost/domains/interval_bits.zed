@@ -15,9 +15,7 @@ import domains.bound.{
   bound_min,
   bound_mul_endpoint,
 };
-
 import domains.core_num.{int_bit_len};
-
 import domains.interval.{Interval, iv_closed};
 
 /// Maximum shift/width budget matching Rust `u16::MAX`.

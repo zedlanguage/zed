@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-kernel/src/value.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{BuiltinAtoms};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_ord_sort.{val_contains_closure};
-
 import kernel.value_ord_traits.{cmp_bool, cmp_int_slice, cmp_interval_slice, cmp_str, val_cmp, val_eq};
-
 import kernel.value_types.{
   FamilyEntry,
   RecordEntry,
@@ -27,13 +22,9 @@ import kernel.value_types.{
   val_get,
   val_is_atom,
 };
-
 import num.error.{Ord, ord_is_eq, ord_is_gt, ord_is_lt};
-
 import num.float.{CANON_F64_NAN_BITS, canon_f64_cmp, canon_f64_from_bits, canon_f64_get, canon_f64_is_nan};
-
 import num.int.{int_cmp, int_eq};
-
 import num.rat.{rat_cmp, rat_eq};
 
 /// Result of comparing two values under surface or IEEE relational ordering semantics.

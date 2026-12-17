@@ -6,11 +6,8 @@
 //! value-sound port commutation + keypath disjointness checks.
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, SymId};
-
 import opt.laws.index.{ModuleIndex, idx_const_of, idx_keypath_of, idx_producer};
-
 import opt.laws.op_mask.{
   Join3Flags,
   const_val_eq,
@@ -34,30 +31,20 @@ import opt.laws.op_mask.{
   policy_drop,
   policy_keep,
 };
-
 import opt.laws.types.{LawConfig, PortCommutativity, law_config_port_policy};
-
 import span.types.{span_eq};
-
 import verify.cert.{AlgebraLawId, LinearWitness, OptLinearWitness};
-
 import verify.linear.{FarkasCert, LinearIneq, LinearProblem, LinearTerm, VarDomain, farkas_step_add_scaled};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{KeyStep, OriginDescriptor};
-
 import zir.remap.{
   OptInjectivityCert,
   ZirEdgeInvertibility,
   ZirInjectivityCert,
   zir_injectivity_catalog_version,
 };
-
 import zir.remap_hash.{hash_cert_canonical};
 
 /// Re-exports `policy_drop()` (`0`) matching `linear::POLICY_DROP`.

@@ -8,21 +8,13 @@
 //! Mirrors: crates/zed-check/src/rec/wto_bridge.rs
 
 import check.rec.widen.{widen_type};
-
 import domains.core_ds.{DiGraph, digraph_reverse, digraph_succs};
-
 import domains.core_wto.{WtoForest, bourdoncle_wto_all};
-
 import domains.wto_val.{WtoConfig, collect_wto_component_nodes, pop_int, wto_config_new};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.subtype.{arena_is_subtype};
 
 /// Exact unrolling steps before deterministic widening engages at WTO heads.

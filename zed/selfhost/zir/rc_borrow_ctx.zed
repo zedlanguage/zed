@@ -6,7 +6,6 @@
 //! LOC and every function `<= 80` LOC.
 
 import zir.error.{ZirError};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -17,29 +16,17 @@ import zir.ir.{
   zir_node_inputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.prim_meta.{prim_consumes_slot};
-
 import zir.rc_borrow_init.{collect_fixed_borrowed, compute_root_ctrl_nodes};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_last_use};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_liveness.topo.{local_graph};
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.id.{node_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{contains_int};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import intern.interner.{sym_id};
 
 /// Mutable reverse-dependency collection state for Perceus borrow inference.

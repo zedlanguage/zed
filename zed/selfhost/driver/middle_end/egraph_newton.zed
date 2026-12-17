@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-driver/src/middle_end/egraph_newton.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.egraph_splice as splice;
-
 import driver.s2_core.types.{DriverError};
-
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId, fill_bools, fill_ints, set_bool, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import num.int.convert.{U64_MAX};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Re-exported pre-splice function boundary snapshot record.

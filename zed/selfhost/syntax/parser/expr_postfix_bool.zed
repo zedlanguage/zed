@@ -11,23 +11,14 @@
 //! table.
 
 import intern.interner.{SymId, interner_intern, interner_resolve};
-
 import span.types.{Span, u32_max};
-
 import syntax.token.{TokenKind};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.error_payload.{SyntaxErrorMixedParSeqBool};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr.{ExprAnnotated, ExprBinary, ExprParBool};
-
 import syntax.ast.expr_ops.{
   BinOp,
   ParBoolOp,
@@ -36,9 +27,7 @@ import syntax.ast.expr_ops.{
   par_bool_op_as_str,
   par_bool_op_seq_str,
 };
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   bump,
   enter_depth,
@@ -49,13 +38,9 @@ import syntax.parser.core_cursor.{
   prev_span,
   push_error,
 };
-
 import syntax.parser.core_ops.{par_bool_op};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.display_lookahead.{kind_at};
-
 import syntax.parser.expr_postfix.{alloc_expr};
 
 /// Records a `#mixedParSeqBool` error for an operand chain that mixes sequential and parallel operators.

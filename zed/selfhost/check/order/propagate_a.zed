@@ -5,19 +5,12 @@
 //! Mirrors: crates/zed-check/src/order/propagate.rs
 
 import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs, order_table_expr_fact};
-
 import check.order.check_a.{extract_call_arg_exprs};
-
 import check.order.check_helpers.{extract_single_coll_shape};
-
 import check.order.check_slice_a.{intrinsic_type_order};
-
 import check.order.field_alg.{is_type_len_le_one, preserve_recv_key_type};
-
 import check.order.key_extract.{propagate_map_lambda_order};
-
 import check.order.lattice.{seq_order_join};
-
 import check.order.lattice_a.{
   SeqOrderFact,
   order_key_as_field_path,
@@ -26,25 +19,15 @@ import check.order.lattice_a.{
   order_rel_strict_asc,
   seq_order_is_trivial,
 };
-
 import check.order.slice_diag.{range_slice_plan_positional};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{without_atoms};
 
 /// Returns `true` iff [id] has checked type `#never` in `env.expr_types`.

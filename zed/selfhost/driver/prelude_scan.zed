@@ -7,7 +7,6 @@
 //! `@annotation` names identically to `zed-syntax`.
 
 import resolve.deps.sort.{binary_search_str_contains};
-
 import resolve.deps.text.{
   is_ascii_alnum,
   is_ascii_alpha,
@@ -16,9 +15,7 @@ import resolve.deps.text.{
   str_strip_prefix,
   str_trim,
 };
-
 import resolve.prelude_names.{embedded_prelude_export_names};
-
 import span.types.{Span};
 
 /// Lexical byte constants for scanning Zed prelude references.

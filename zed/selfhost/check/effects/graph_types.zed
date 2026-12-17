@@ -5,11 +5,8 @@
 //! Mirrors: crates/zed-check/src/effects/graph.rs
 
 import check.effects.dead_types.{DeadBranchTable};
-
 import check.effects.facts_helpers.{extract_type_facts};
-
 import check.effects.port_policy.{PortCommuteFacet, extract_type_port_policy, is_clock_name};
-
 import check.effects.types.{
   ExternalEffects,
   FactSummary,
@@ -18,7 +15,6 @@ import check.effects.types.{
   fact_summary_is_empty,
   fact_summary_join,
 };
-
 import check.s3_core.env.{
   CheckEnv,
   ResolvedView,
@@ -26,17 +22,11 @@ import check.s3_core.env.{
   rv_expr_resolution,
   rv_overload_candidates,
 };
-
 import check.s3_core.ports_types.{PortDirection};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{ExprId, TypeId};
 
 /// Identifies a callable node in the effect inference graph.

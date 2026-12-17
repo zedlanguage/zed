@@ -6,13 +6,9 @@
 //! SSE2/VEX/EVEX decoding to `decode_mem.zed` and `decode_simd.zed`. Pure module (`PortCaps = []`).
 
 import bytes_util.{EXT_OP, fits_i8, read_i32_le, read_i64_le, read_u32_le, sign_extend_8};
-
 import decode_mem.{DecodeResult, byte_at, check_len, dec_two_byte_0f, decode_mem_op};
-
 import decode_simd.{dec_evex, dec_f3_bitmanip, dec_sse_66, dec_sse_f2, dec_vex2, dec_vex3};
-
 import inst.{OP, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
-
 import x64_enc_consts.{EVEX, MODRM, OPC, PFX, REGBITS, REX, VEX, WIDTH};
 
 /// Decodes register-register GPR ALU and memory load/store/lea instructions.

@@ -6,11 +6,8 @@
 //! `loop`, structs/records, tuples, and arrays.
 
 import syntax.ast.expr.{ExprCall, ExprField, ExprIs, ExprMethodCall};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.token.{tok_describe};
-
 import stage1_driver.parse_core.{
   FastP,
   fp_bump,
@@ -22,11 +19,8 @@ import stage1_driver.parse_core.{
   fp_tok_at,
   fp_tok_binop,
 };
-
 import stage1_driver.parse_ctrl.{step_ctrl_frames};
-
 import stage1_driver.parse_delim.{step_delim_frames};
-
 import stage1_driver.parse_for_lam.{
   fp_looks_like_paren_lambda,
   step_for_lam_frames,
@@ -34,13 +28,9 @@ import stage1_driver.parse_for_lam.{
   step_start_ident_lambda,
   step_start_paren_lambda,
 };
-
 import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, fp_looks_like_else_arm, pop_expr};
-
 import stage1_driver.parse_match.{fp_parse_pat, step_match_else_frames};
-
 import stage1_driver.parse_types.{fp_parse_type};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Operator precedence for `is [not] Type` type-test expressions.

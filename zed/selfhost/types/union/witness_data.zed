@@ -5,21 +5,13 @@
 //! `crates/zed-types/src/union_witness.rs` and `union_witness_compound.rs` with zero native recursion.
 
 import domains.core_rat.{Rat, rat_eq};
-
 import domains.units.ext_intern.{str_cmp};
-
 import types.arena_ctors.{arena_atom, arena_atom_payload, arena_int_singleton, arena_tuple};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_bool_lit};
-
 import types.arena_ops_inter.{arena_closed_record};
-
 import types.dnf.domain_parts.{order_sign};
-
 import types.dnf.indices.{ArenaTy, raw_result, typed_ids};
-
 import types.float_domain.{float_kind_eq, FloatKind};
-
 import types.value_stack.{pop_ids};
 
 /// Single node inside a flat [TypeWitness] node pool.

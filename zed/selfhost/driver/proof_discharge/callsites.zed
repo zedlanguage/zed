@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-driver/src/proof_discharge/callsites.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{diag_error};
-
 import driver.proof_discharge.linear_ast.{LinAstArena, ast_conj_to_linear_rows, extend_linear_rows};
-
 import driver.proof_discharge.solver.{ParamIntDomain, build_param_domain_rows, subst_lin_ast};
-
 import span.types.{Span};
-
 import verify.linear.{LinearProblem};
-
 import zir.arr.{get_int};
 
 /// Admitted callable carrying one or more relational linear `@require` predicates.

@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/pvec/chunk_tree.rs
 
 import rt.heap.{heap_release_live, heap_retain_live};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pvec.chunk_tree.{
   ChunkJoinStep,
   ChunkPayload,
@@ -18,7 +15,6 @@ import rt.pvec.chunk_tree.{
   is_wb_balanced,
   read_chunk_node,
 };
-
 import rt.word.{Word, word_unit};
 
 /// Concatenates two owned `WB(3, 2)` chunk trees [left] and [right] in `O(|log |L| - log |R||)`.

@@ -6,13 +6,9 @@
 //! $O(F + R + N + V)$ time with fail-closed bounds checks.
 
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.tree_shake.types.{Reachability};
-
 import zir.arr.{OptInt, opt_int_or};
 
 /// Dense old-to-new handle lookup tables built in $O(F + R + N + V)$ (Rust `RemapTables`).

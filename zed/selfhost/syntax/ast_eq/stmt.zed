@@ -11,17 +11,11 @@
 //! order, and each helper is linear in the lengths of the lists it compares.
 
 import syntax.ast.{arena_stmt};
-
 import syntax.ast.decl.{PushTarget, Stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.dot_assign_arena.{arena_stmt_dot_meta};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
-
 import syntax.ast.ids.{StmtId};
-
 import syntax.ast_eq.ctx.{
   EqCtx,
   EqStep,
@@ -35,7 +29,6 @@ import syntax.ast_eq.ctx.{
   id_debug,
   mismatch,
 };
-
 import syntax.ast_eq.expr_push.{ctx_push_expr_slice};
 
 /// Compares two bind-target lists (`name` or `_`).

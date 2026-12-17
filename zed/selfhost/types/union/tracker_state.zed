@@ -4,13 +4,9 @@
 //! Mirrors the type declarations of `crates/zed-types/src/union_tracker.rs`.
 
 import domains.core_rat.{Rat};
-
 import types.arena_node.{TypeArena};
-
 import types.error.{TypeRefusal};
-
 import types.union_tracker_cover.{CoverIndex};
-
 import types.union_tracker_fast.{TrackerMode};
 
 /// Outcome returned by `types.union_tracker.tracker_check_arm` for one `match` arm.

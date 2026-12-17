@@ -18,9 +18,7 @@ import linalg.{
   mat_mul,
   mat_transpose,
 };
-
 import ode.{odeint_rk4, vmap_odeint_rk4};
-
 import transforms.{
   get_f64,
   get_row,

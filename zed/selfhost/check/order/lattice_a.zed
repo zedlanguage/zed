@@ -8,9 +8,7 @@
 //! `<= Ordered(strict: false, stable: false) <= Unknown`.
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import hash.digest.{ContentAddress, digest_eq};
-
 import hash.hasher.{hasher_new};
 
 /// Framed BLAKE3 domain tag for canonical order key digests.

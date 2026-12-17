@@ -7,29 +7,17 @@
 //! Mirrors: crates/zed-check/src/infer_ctrl/wild.rs
 
 import check.failure.{CheckExpectation, check_subtype_with_repairs};
-
 import check.infer_ctrl.wild_memo.{has_explicit_loose_atoms_memo};
-
 import check.s5a_core.env_ops.{expr_always_returns, unwrap_annotated_decl};
-
 import check.s5a_core.types.{CheckInputs, TypeEnv};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, arena_unfolded_mu, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{atom_tags, extract_atoms, has_atoms, without_atoms};
-
 import types.carrier.{carrier_mask_contains};
-
 import types.union_project.{project_tuple_elem};
 
 /// Appends all type handles in [items] onto [dst] in-place (`RC=1`).

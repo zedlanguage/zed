@@ -4,41 +4,23 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/meta.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{int_to_str};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.builder.{ModuleBuilder, builder_attach_keypath};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
-
 import stage.core_arr.{sat_add_u64};
-
 import stage.p2_core.ast_util.{StageResolvedView, push_expr_children, unwrap_decl_id};
-
 import stage.p2_core.limits.{StageError, StageLimits};
-
 import stage.residual.{ResidualZir};
-
 import stage.residual_fold_eval.{ResidualBudget, residual_budget_new};
-
 import stage.spec.{SpecializedUnit};
-
 import stage.spec.crypto.{ast_type_is_secret};
 
 /// Fixed byte weight charged per lowered candidate RVSDG node (`48`).

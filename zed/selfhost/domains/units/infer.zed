@@ -5,11 +5,8 @@
 //! `infer_terms.zed`.
 
 import domains.units.ext_rat.{Rat, rat_from_int, rat_zero};
-
 import domains.units.infer_heap.{HeapEntry, heap_push};
-
 import domains.units.infer_solve.{SparseRow, back_substitute, forward_eliminate};
-
 import domains.units.infer_terms.{
   UnitConstraint,
   UnitSolution,
@@ -24,9 +21,7 @@ import domains.units.infer_terms.{
   uterm_pow,
   uterm_sqrt,
 };
-
 import domains.units.types.{UnitError, UnitVarId};
-
 import domains.units.vec.{uvec_div, uvec_is_one};
 
 /// Exact sparse Gaussian elimination unit-inference solver over $\mathbb{Q}$ (`§4.1`).

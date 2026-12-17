@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/heap.rs
 
 import rt.heap_atomic.{heap_inc_rc_atomic_ptr};
-
 import rt.heap_raw.{
   HeapSlot,
   RcHeader,
@@ -14,15 +13,10 @@ import rt.heap_raw.{
   object_layout,
   rt_stats_zero,
 };
-
 import rt.heap_tags.{RtError, rc_count_mask, rc_frame_immortal, rt_err_out_of_memory, rt_err_ref_count};
-
 import rt.iter_drop.{heap_iter_drop_word_mut};
-
 import rt.rc_fast.{try_dec_rc_fast, try_inc_rc_fast};
-
 import rt.iter_drop_raw.{rc_count_of, rc_is_atomic};
-
 import rt.word.{Word, word_is_scalar};
 
 /// Creates an isolated unbounded heap. Use `heap_fresh` with a shared identity supply for multiple heaps.

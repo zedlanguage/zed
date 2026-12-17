@@ -4,9 +4,7 @@
 //! from `verify.proof_replay.types` so every module stays strictly under `500` LOC.
 
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import verify.proof_replay.types.{
   ProofCacheKey,
   ProofSubjectBinding,

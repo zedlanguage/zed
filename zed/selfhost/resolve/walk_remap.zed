@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-resolve/src/walk_remap.rs
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.ast_expr.{AstRemapBinder, AstRemapClause, AstRemapOutLevel};
-
 import resolve.deps.ast_ops.{BindTarget};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.export_hash_core.{HashWork, RefWork};
-
 import resolve.walk_ctx.{Work, WorkBindLocal};
-
 import resolve.walk_push.{wpush};
-
 import span.types.{Span, span_synthetic};
 
 local TAG_REMAP_RECORD = 0x5E;

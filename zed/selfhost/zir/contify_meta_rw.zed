@@ -7,9 +7,7 @@
 //! `&mut self` method takes and returns the [Rewriter] value.
 
 import zir.builder.{builder_attach_keypath};
-
 import zir.contify_lower.{ExitId, WrapStep, exit_table_get};
-
 import zir.contify_meta.{
   meta_keypath_index,
   meta_remap_index,
@@ -17,7 +15,6 @@ import zir.contify_meta.{
   tail_reach_group_can_reach_group,
   tail_reach_region_can_reach_group,
 };
-
 import zir.contify_rewrite_types.{
   RegionFinish,
   Rewriter,
@@ -27,15 +24,10 @@ import zir.contify_rewrite_types.{
   rewriter_map_val,
   rewriter_record,
 };
-
 import zir.contify_types.{ValFlow};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.remap_emit.{builder_attach_remap};
-
 import span.types.{Span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Wraps [next] in a `#wrapExit` finish when [wrap_steps] is non-empty (Rust `RegionFinish::wrap_if_needed`).

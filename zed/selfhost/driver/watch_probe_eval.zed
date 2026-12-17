@@ -3,26 +3,18 @@
 //! Mirrors: crates/zed-driver/src/watch_probe.rs
 
 import driver.agent_handles.{unwrap_annotated};
-
 import driver.live_eval.interp_cast_str.{LiveAtomVal, LiveVal};
-
 import driver.watch_probe_fmt.{
   apply_probe_binary,
   apply_probe_unary,
   decode_probe_str_lit,
   parse_probe_int_lit,
 };
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_item.{DeclFunction};
-
 import syntax.ast.expr.{ExprCall};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Explicit continuation frame for the iterative pure AST probe evaluator.

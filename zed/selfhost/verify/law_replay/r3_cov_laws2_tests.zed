@@ -4,40 +4,25 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws2_tests.rs
 
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import num.float.{CanonF64};
-
 import span.types.{span_synthetic};
-
 import verify.fuse_check.error.{fuse_check_context_relaxed, fuse_check_context_strict};
-
 import verify.fuse_check.guards_algebra.{check_prefix_scan_sound};
-
 import verify.fuse_check.index.{verify_index_build};
-
 import verify.fuse_check.purity_cache.{verify_purity_cache_build};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.law_replay.error.{law_replay_context_strict};
-
 import verify.law_replay.group_b1_scan.{StepSimplify, simplify_step};
-
 import verify.law_replay.guards.{
   guard_compose_certs,
   guard_lambda_arity,
   guard_lambda_body_of,
   guard_static_failure_atom,
 };
-
 import verify.law_replay.index.{replay_index_build};
-
 import verify.law_replay.index_batch.{BatchModOut, replay_batch_new};
-
 import verify.law_replay.keypath.{emit_site_before};
-
 import verify.law_replay.monoid.{port_const_int_key};
-
 import verify.law_replay.r3_cov_laws_helpers.{
   TestBuild,
   bit_if,
@@ -67,13 +52,9 @@ import verify.law_replay.r3_cov_laws_helpers.{
   tb_results,
   tb_theta,
 };
-
 import zir.arr.{contains_int, get_int};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{keypath_from_steps, origin_synthetic, value_keypath_derived};
 
 /// Fixture holding the shared multi-lambda module and key IDs for laws2 unit checks.

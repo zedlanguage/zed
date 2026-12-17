@@ -4,9 +4,7 @@
 //! Mirrors: crates/zedc/src/lsp_diagnostics.rs
 
 import syntax.lexer.scanner.{utf8_char_at};
-
 import zedc.commands.{zedc_version};
-
 import zedc.core.json_writer.{
   JsonWriter,
   jw_begin_field_arr,
@@ -21,9 +19,7 @@ import zedc.core.json_writer.{
   jw_new,
   jw_str_val,
 };
-
 import zedc.lsp_json_lex.{RpcId};
-
 import zedc.lsp_reflow.{begin_rpc_response, write_text_edit};
 
 local K = {

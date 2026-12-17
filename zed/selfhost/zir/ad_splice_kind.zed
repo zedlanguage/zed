@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-zir/src/ad_splice_kind.rs
 
 import span.types.{u32_max};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, id_span_new};
 
 /// Old-to-new handle remapping tables threaded across one subgraph extraction or splice.

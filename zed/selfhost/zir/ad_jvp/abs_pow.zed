@@ -6,7 +6,6 @@
 //! `#notDifferentiable` (or `0` under `#zeroSubgradient`) at `x == 0`.
 
 import zir.ad_jvp.arith_ops.{require_diff_tan};
-
 import zir.ad_jvp.jvp_emit.{
   jb_create_region,
   jb_emit_const_ty,
@@ -15,9 +14,7 @@ import zir.ad_jvp.jvp_emit.{
   jb_expect_2,
   jb_set_region_results,
 };
-
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_gamma};
-
 import zir.ad_jvp.shared.{
   ScalarCarrier,
   attach_not_diff_atom,
@@ -26,17 +23,11 @@ import zir.ad_jvp.shared.{
   scalar_carrier_to_zir_type,
   scalar_carrier_zero_const,
 };
-
 import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_inc_kinks_guarded, jvp_lookup_dual};
-
 import zir.ad_jvp.types.{jvp_config_not_diff_atom};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import span.types.{Span};
 
 /// Emits dual-number `Abs(x)` preserving IEEE `NaN` propagation and `#notDifferentiable` at `x == 0`.

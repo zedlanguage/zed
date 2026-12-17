@@ -1,19 +1,12 @@
 //! Mirrors: crates/zed-rt/src/pvec_pop.rs
 
 import rt.pvec.lazy_flat.{pvec_mode_lazy_flat};
-
 import rt.pvec.lazy_flat_seq.{lazy_flat_pop};
-
 import rt.heap.{heap_bump_reuse_count, heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{PVecRootBody, heap_is_unique_ptr, heap_set_header_len, heap_write_pvec_root};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError, rt_err_out_of_bounds};
-
 import rt.pvec.chunk_ops.{pvec_pop_chunk_tree};
-
 import rt.pvec_node.{
   PVecTarget,
   heap_alloc_pvec_empty,
@@ -30,7 +23,6 @@ import rt.pvec_node.{
   pvec_replace_node_slot_in_place,
   pvec_unique_prefix,
 };
-
 import rt.word.{Word, word_is_unit, word_raw_eq, word_unit};
 
 /// Pops the last element from persistent vector [old], returning `(heap, new_vec, popped)`.

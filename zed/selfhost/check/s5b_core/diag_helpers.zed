@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/lib.rs
 
 import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
-
 import check.s5b_core.types_base.{AtomBubblePolicy};
-
 import diag.model.{
   DiagDoc,
   diag_error,
@@ -14,31 +12,18 @@ import diag.model.{
   diag_with_note,
   diag_with_secondary_label,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_atom, arena_atom_any_payload, arena_atom_payload, arena_tuple};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_inter, ty_union};
-
 import types.atoms.{atom_tags, extract_atoms};
-
 import types.carrier.{carrier_mask};
-
 import types.coll_rules.{is_finite_type};
-
 import types.print.{format_type};
-
 import types.subtype.{is_subtype};
 
 /// Diagnostic code for type mismatches.

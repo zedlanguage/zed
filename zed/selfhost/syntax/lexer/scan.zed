@@ -8,7 +8,6 @@
 //! `syntax.lexer.literal` and `syntax.lexer.literal_string`.
 
 import intern.interner.{StringInterner, interner_intern};
-
 import syntax.consts.{
   ASCII_AMP,
   ASCII_AT,
@@ -43,16 +42,13 @@ import syntax.consts.{
   ASCII_UNDERSCORE,
   UNICODE_REPLACEMENT,
 };
-
 import syntax.token.{TokenKind, keyword_lookup};
-
 import syntax.error_payload.{
   SyntaxErrorInvalidAtom,
   SyntaxErrorUnexpectedChar,
   SyntaxErrorInvalidInfix,
   SyntaxErrorForbiddenBidiChar,
 };
-
 import syntax.lexer.scanner.{
   Scanner,
   scanner_peek,
@@ -70,9 +66,7 @@ import syntax.lexer.scanner.{
   is_ascii_digit,
   is_bidi_control,
 };
-
 import syntax.lexer.literal.{scan_number};
-
 import syntax.lexer.literal_string.{scan_string};
 
 /// Scans tokens until the end of the scanner's bytes.

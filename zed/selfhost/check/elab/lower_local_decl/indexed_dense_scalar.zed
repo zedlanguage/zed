@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_scalar_lower.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -23,9 +18,7 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.unpacked.{int_const_fact};
-
 import check.elab.lower_local_decl.indexed_dense_scan.{HiSpec};
 
 /// Maximum constant lag (and constant base-point count) carried in scalar registers.

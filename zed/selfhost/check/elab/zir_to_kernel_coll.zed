@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/elab/zir_to_kernel_coll.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{DiscardMode, FoldPolicy, MatchArm, pat_alloc};
-
 import kernel.term_prim.{ClassesMode, Prim};
-
 import kernel.value_types.{TermId, val_atom, val_bool, val_f64, val_int, val_unit};
-
 import num.float.{canon_f64_new};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{
   ZirModule,
   zir_const_val,
@@ -26,15 +18,10 @@ import zir.ir.{
   zir_region_pool_slice,
   zir_remap_of,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.interval_set.{decode_test_interval_set_value, is_interval_set_make_value};
-
 import zir.ir_ops.{IdSpan, ParBoolOp, PrimOp};
-
 import zir.type_test.{type_test_spec_bytes};
-
 import zir.par_fold_flags.{
   ParFoldFlags,
   par_fold_carrier_auto,
@@ -53,9 +40,7 @@ import zir.par_fold_flags.{
   par_fold_op_or,
   par_fold_policy_canonical_tree,
 };
-
 import check.elab.{ElabError};
-
 import check.elab.zir_to_kernel_ops.{ZirKernelCtx, zk_alloc, zk_fresh_sym, zk_val_var, zk_var, zk_wrap_lets};
 
 /// Builds `#unsupportedExpr` for an unsupported `PrimOp` at [sp].

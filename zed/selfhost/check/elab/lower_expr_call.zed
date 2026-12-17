@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_call.rs
 
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import check.elab.{ArgSource, match_call_args_at};
-
 import check.elab.call_reorder.{reorder_zir_vals};
-
 import check.elab.lower_call_args.{raw_arg_sources};
-
 import check.elab.lower_cast.{
   PreludeCastKind,
   classify_prelude_cast,
@@ -36,9 +23,7 @@ import check.elab.lower_cast.{
   reject_if_ambient_stdio,
   resolve_arg_source_type,
 };
-
 import check.elab.lower_expr_record.{enter_struct_ctor};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -48,11 +33,8 @@ import check.elab.lower_expr_step.{
   zir_emit_const,
   zir_emit_prim,
 };
-
 import check.elab.lower_intrinsic.{classify_target_has_intrinsic_call};
-
 import check.s4_core.ast_walk.{prelude_arg_flags, resolved_call_arg_pun, resolved_expr_res};
-
 import check.s4_core.typed_unit.{
   typed_expr_type,
   typed_indirect_call_arg_order,
@@ -60,9 +42,7 @@ import check.s4_core.typed_unit.{
   typed_selected_pun_entry,
   typed_struct_info,
 };
-
 import check.s4_core.util.{get_int_or, sym_span_key};
-
 import check.s4_core.zir_step_types.{CallFinishKind};
 
 /// Schedules ZIR lowering for a call expression `callee(args...)` or method call `recv.m(args...)`.

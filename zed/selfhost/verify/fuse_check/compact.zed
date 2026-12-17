@@ -6,19 +6,12 @@
 //! arenas, and remaps surviving metadata.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import verify.fuse_check.compact_emit.{allocate_skeleton_arenas, materialize_regions_and_nodes};
-
 import verify.fuse_check.compact_remap.{CompactMaps, remap_metadata};
-
 import verify.fuse_check.index_base.{collect_kind_children, node_outs};
-
 import verify.fuse_check.index_edits.{EditBatch, InsertBefore, edit_batch_is_dead};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_module_new};
 
 /// Output record of [compact_module_with_node_map].

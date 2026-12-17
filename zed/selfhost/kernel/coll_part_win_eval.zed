@@ -20,19 +20,12 @@ import kernel.coll_part_win_prims.{
   cpw_windows,
   window_count,
 };
-
 import kernel.coll_store.{CollRes, CollStore};
-
 import kernel.error.{BuiltinAtoms, OptInterner};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.remap_prims.{materialize_coll_entries};
-
 import kernel.scan_prims.{expect_i64};
-
 import kernel.value_ord.{canonical_sorted_entries, cmp_keys_opt};
-
 import kernel.value_types.{
   FamilyEntry,
   ValArena,
@@ -44,9 +37,7 @@ import kernel.value_types.{
   val_is_atom,
   val_tuple,
 };
-
 import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
-
 import num.int.{int_from_zed};
 
 /// Replaces the `vals` arena of [store] with [va].

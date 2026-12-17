@@ -21,19 +21,12 @@ import opt.ad_opt.cleanup_pred.{
   is_const_zero,
   same_edge_type,
 };
-
 import opt.ad_opt.rebuild.{resolve_alias};
-
 import opt.ad_opt.types.{AdOptConfig, AdOptStats};
-
 import zir.ad_jvp.shared.{JvpMode};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{Node, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{ConstVal, PrimOp, id_span_empty};
 
 /// Returns a default empty `Node` sentinel for safe out-of-bounds reads.

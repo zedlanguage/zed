@@ -8,13 +8,9 @@
 //! `(base_func -> spec_func)` direct call rewires outside parallel regions).
 
 import intern.interner.{sym_id_eq};
-
 import verify.fuse_check.zir_eq.{apply_target_eq, port_op_eq, region_kind_eq};
-
 import verify.fuse_check.zir_prim_eq.{zir_prim_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir.{
   ZirModule,
   zir_const_val,
@@ -23,11 +19,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, ElseArm, ForkMode, IdSpan, JoinMode, NodeKind, OptRegionId, ParBoolOp};
-
 import zir.keypath_ops.{const_val_eq};
 
 /// Allowed direct-call rewrite policy during [check_region_iso].

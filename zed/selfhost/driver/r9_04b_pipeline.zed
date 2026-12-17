@@ -11,13 +11,9 @@ import driver.oracle.tree_shake_bridge.{
   executable_entry_roots,
   has_executable_entry,
 };
-
 import intern.interner.{interner_intern, interner_new, sym_id};
-
 import rt.heap.{heap_new};
-
 import rt.heap_coll.{RtInterval};
-
 import rt.interval_set.{
   coalesce_rt_intervals,
   heap_alloc_interval_set,
@@ -25,11 +21,8 @@ import rt.interval_set.{
   heap_interval_set_contains_ct,
   heap_interval_set_total_len,
 };
-
 import span.types.{span_synthetic};
-
 import types.interval_set.{ClosedInterval, closed_interval_width_u128};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -41,11 +34,8 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_typed,
 };
-
 import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_gamma, builder_emit_prim};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.interval_set.{
   TestIntervalSetSpec,
   interval_set_make_magic,
@@ -54,23 +44,14 @@ import zir.interval_set.{
   test_interval_set_eval_i64,
   test_interval_set_new,
 };
-
 import zir.interval_set_ops.{ZirInterval};
-
 import zir.intrinsics.{cpu_feat_x86_v3_plus};
-
 import zir.intrinsics_tiers.{cpu_tier_parse_tier_list};
-
 import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.tree_shake.{compute_reachable_funcs, tree_shake_with_rc, ts_roots_entry_and_exported};
-
 import zir.validate.{validate_module};
 
 /// Appends one constant-returning helper function to builder [b0] with symbol id [sym_raw] and value [val].

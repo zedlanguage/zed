@@ -7,11 +7,8 @@
 //! ordering (`resolve_error_sort_key`).
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.deps.text.{int_to_str};
-
 import span.types.{Span};
 
 /// Unique identifier for a resolved binding in legacy `ScopeStack`.

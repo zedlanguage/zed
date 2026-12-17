@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/theories/quality.rs
 
 import check.theories.expr.{TheoryBinOp, TheoryExpr, TheoryUnOp, TheoryVal, theory_bool_lit, theory_unary};
-
 import check.theories.expr_traits.{theory_expr_eq, theory_val_eq};
-
 import check.theories.model.{TheoryLaw, TheoryOpSpec};
-
 import intern.interner.{SymId};
 
 /// Finding describing a vacuous law whose premises are statically unsatisfiable.

@@ -5,21 +5,13 @@
 //! Mirrors: crates/zed-stage/src/lib.rs (Part 2 boundary carrier types for `zed-check` integration).
 
 import diag.model.{DiagDoc, diag_error};
-
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.p2_core.arr.{insert_sorted_sym, merge_sorted_syms, sorted_syms_contains};
 
 /// Monotone two-bit lattice of implicit external-effect facts (`design/03-06 §6.1`).

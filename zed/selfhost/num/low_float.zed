@@ -34,11 +34,8 @@ import num.consts.{
   I64_SIGN_SHIFT,
   U8_MASK,
 };
-
 import num.bfloat16.{canon_bf16_from_f64, canon_bf16_to_f64};
-
 import num.error.{Ord, ord_is_lt};
-
 import num.float.{
   F64_ABS_MASK,
   F64_FRAC_MASK,
@@ -49,9 +46,7 @@ import num.float.{
   canon_f64_new,
   canon_f64_to_bits,
 };
-
 import num.float16.{canon_f16_from_f64, canon_f16_to_f64};
-
 import num.int.{
   Int,
   int_abs,
@@ -67,11 +62,8 @@ import num.int.{
   int_sub,
   int_to_zed,
 };
-
 import num.int.ops.{int_shl, int_shr_mag};
-
 import num.rat.{Rat};
-
 import num.rat.float_conv.{rat_to_f64_rne};
 
 /// Overflow rounding disposition when encoding values exceeding `max_finite`.

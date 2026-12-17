@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-syntax/src/format/canon.rs
 
 import intern.interner.{StringInterner, interner_new};
-
 import span.types.{FileId};
-
 import syntax.ast.{AstArena, arena_expr_span};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.dot_assign_arena.{arena_syntax_mode};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.ast_eq.{check_modules_structurally_equal, check_modules_structurally_equal_with_mode};
-
 import syntax.diag.{diag_stable_order};
-
 import syntax.format.canon_core.{
   BuildTask,
   CanonFmt,
@@ -29,22 +21,16 @@ import syntax.format.canon_core.{
   canon_new,
   canon_sym,
 };
-
 import syntax.format.canon_decl.{canon_expand_decl, canon_expand_module, canon_expand_stmt};
-
 import syntax.format.canon_error.{
   CanonicalFormatError,
   CanonicalFormatErrorAstMismatch,
   CanonicalFormatErrorCommentRelocated,
   CanonicalFormatErrorReparseFailed,
 };
-
 import syntax.format.canon_expr.{canon_expand_expr};
-
 import syntax.format.canon_pat.{canon_expand_pat};
-
 import syntax.format.canon_anchors.{first_anchor_mismatch};
-
 import syntax.format.canon_trivia.{
   canon_drain_before_expr,
   canon_exec_drain_between,
@@ -54,15 +40,10 @@ import syntax.format.canon_trivia.{
   canon_exec_drain_remaining,
   canon_exec_drain_trailing,
 };
-
 import syntax.format.canon_ty_pat.{canon_expand_ty};
-
 import syntax.format.doc.{doc_hard_line, doc_if_break, doc_line, doc_soft_line, doc_text};
-
 import syntax.format.doc_render.{doc_render};
-
 import syntax.format.options.{FormatOptions, format_options_for_mode};
-
 import syntax.format.trivia.{
   SourceTrivia,
   comment_anchors,
@@ -70,9 +51,7 @@ import syntax.format.trivia.{
   source_trivia_empty,
   source_trivia_extract,
 };
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.parser.{parse_module, parse_module_with_mode};
 
 /// Verified output of canonical source formatting.

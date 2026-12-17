@@ -8,32 +8,21 @@
 //! here against the body call and the planner-independent outcome summary.
 
 import zir.ir.{ZirModule, zir_else_arms};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_region_owner};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError};
-
 import zir.rc_outcomes.{module_outcomes_is_node_slot_untouched, module_outcomes_node_possible_atoms};
-
 import zir.rc_outcomes_types.{ModuleOutcomes};
-
 import zir.rc_restitute_plan.core.{syms_contain};
-
 import zir.rc_verify.base.{RcCheck, VerifyExt, check_rc_target, rest_err};
-
 import zir.rc_verify.query.{
   else_body_result_node,
   resolve_else_body_value,
   single_owned_call_slot,
   value_used_after_node_in_region,
 };
-
 import intern.interner.{SymId, sym_id, sym_id_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Checks that every failure atom reaching the default arm leaves the call slot untouched (Rust

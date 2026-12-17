@@ -3,37 +3,26 @@
 //! Mirrors: crates/zed-check/src/erased/nested_decls.rs
 
 import check.erased.index.{ErasedIndex, WalkState, WalkTask, body_spec_context};
-
 import check.erased.model.{
   ErasedImpureInfo,
   SpecContext,
   spec_context_allows_erased_read,
   spec_context_requires_pure,
 };
-
 import check.erased.purity.run.{is_primed_loop_push};
-
 import check.erased.recv_block.{collect_struct_default_tasks};
-
 import check.erased.type_scope.{
   UnitStructTypeTable,
   scoped_struct_bind,
   scoped_ty_bind_alias,
   scoped_ty_bind_struct,
 };
-
 import check.erased.walk.call_purity.{push_annot_tasks, push_scoped_params, step_bind_targets};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Propagates `@erased` fields from imported base structs to importing structs in `O(V + E)`.

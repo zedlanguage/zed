@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.par_fold.{resolve_par_fold_workers, resolve_par_fold_workers_with_env};
-
 import rt.wavefront_tile.{
   TileSpec,
   default_tile_cols,
@@ -16,7 +15,6 @@ import rt.wavefront_tile.{
   tile_spec_or_default,
   wavefront_min_work_quantum,
 };
-
 import rt.worker_env.{
   parse_worker_count_str,
   resolve_env_workers_from,

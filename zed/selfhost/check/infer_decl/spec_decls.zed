@@ -4,43 +4,24 @@
 //! Mirrors: crates/zed-check/src/infer_decl/spec_decls.rs
 
 import check.diag.{E_CONTRACT_NOT_BOOL, E_DUPLICATE_FIELD, MismatchDiag, type_mismatch_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.{type_env_bind_scope_sym, type_env_binder_def};
-
 import check.env.tx_ops.{type_env_begin_tx, type_env_rollback_branch_narrowings, type_env_set_def_type};
-
 import check.infer.{check_expr_iter};
-
 import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.env_ops.{unwrap_annotated_decl};
-
 import check.s5a_core.types.{CheckInputs, ParamSig, TypeEnv};
-
 import check.s5a_core.types_ops.{fn_context_default, resolved_view_decl_def};
-
 import diag.model.{diag_error};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span};
-
 import syntax.ast.decl_item.{InterfaceMember};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{RecordField, TypeId, arena_get, type_id_eq};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.record.{rec_open};
-
 import types.subtype.{arena_is_subtype};
 
 /// Diagnostic code emitted when a `law` body leaks an unhandled failure atom.

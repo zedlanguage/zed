@@ -11,13 +11,9 @@
 //! - Optional `ZED_RT_ASSERT_UNIQUE` debug-poison hook (`call zed_rt_assert_unique`).
 
 import bytes_util.{gi, patch_i32};
-
 import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, mk_inst};
-
 import par_copy.{emit1};
-
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{WIDTH};
 
 /// UMP-1C relocation kinds, drop-plan codes, and inline RC decrement encoding constants.

@@ -15,15 +15,10 @@
 //! Complexity: $O(E + P)$ over the proof edges $E$ and the total explanation path length $P$.
 
 import opt.egraph.cert.emit_core.{CertEmitter, em_chain_steps, em_push_step, em_term_of};
-
 import opt.egraph.cert.emit_steps.{finish_congruence, finish_rule};
-
 import opt.egraph.cert.emit_steps_ac.{finish_ac_canon, finish_fold};
-
 import opt.egraph.cert.lca.{pti_explain_lca};
-
 import opt.egraph.cert.policy.{cj_refl};
-
 import opt.egraph.cert.types.{
   CertEmitError,
   ce_err_is_ok,
@@ -31,7 +26,6 @@ import opt.egraph.cert.types.{
   ce_err_ok,
   ce_err_witness_not_found,
 };
-
 import opt.egraph.cert.witness.{
   EdgePlan,
   edge_plan_collect_subpaths,
@@ -41,13 +35,9 @@ import opt.egraph.cert.witness.{
   edge_plan_rule,
   plan_edge_witness,
 };
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.proof_log.{ProofEdge, ProofStep, proof_edge_empty, proof_step_empty};
-
 import ds.id.{set_int};
-
 import zir.arr.{get_int};
 
 /// Emits (and ensures) a proof connecting `term_of(src) == term_of(dst)`, proving every path edge on demand

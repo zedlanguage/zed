@@ -1,17 +1,11 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
-
 import rt.keypath_hash.{i64_canon_signed_bytes_le};
-
 import rt.keypath_shard.{compute_keypath_shard, hash_word_kernel_compat};
-
 import rt.memo.{fact_addr_u64_prefix};
-
 import rt.objects.{heap_alloc_tuple};
-
 import rt.rope_utf8.{alloc_rope_leaf_bytes, utf8_string_to_bytes};
-
 import rt.word.{word_int, word_unit};
 
 /// Exercises `keypath_shard` and `keypath_hash` canonical hashing and prefix sharding.

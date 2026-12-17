@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/block_check/unused_val/decls.rs
 
 import check.block_check.dot_assign.{unwrap_annotated};
-
 import check.block_check.sinks.{is_statement_only_expr};
-
 import check.block_check.unused_val.bind.{find_binder_def, handle_bind, handle_indexed_def};
-
 import check.block_check.unused_val.collect.{
   CollectCtx,
   ROOT_NODE,
@@ -25,29 +22,17 @@ import check.block_check.unused_val.collect.{
   ug_record_loop_update,
   ug_set_def_depth,
 };
-
 import check.block_check.unused_val.diag.{BinderRecord, ExprStmtRecord};
-
 import check.s3_core.env.{check_env_expr_ty, rv_decl_def};
-
 import intern.interner.{SymId, interner_get, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_item.{DeclFunction};
-
 import syntax.ast.dot_assign.{dot_bind_meta_target_exposed};
-
 import syntax.ast.dot_assign_arena.{arena_decl_ack_target, arena_decl_dot_meta};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{type_id_eq};
 
 /// Records [expr_id] as an unused expression statement when it is live, non-statement-only, and typed as

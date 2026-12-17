@@ -6,11 +6,8 @@
 //! `acyclic_lin.rs` and `acyclic_lin_tree.rs`.
 
 import domains.bound.{Bound, bound_as_finite, bound_eq};
-
 import domains.congruence.{Congruence, cong_top};
-
 import domains.constraint.{CmpOp, LinearConstraint, LinearTerm, VarId, cmp_flip};
-
 import domains.core_rat.{
   Rat,
   rat_add,
@@ -26,7 +23,6 @@ import domains.core_rat.{
   rat_sub,
   rat_zero,
 };
-
 import domains.interval.{
   Interval,
   iv_as_singleton,

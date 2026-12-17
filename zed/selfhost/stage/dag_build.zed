@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/dag_build.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, interner_resolve, sym_id};
-
 import num.error.{int_dec_str};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_decl_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import stage.ast_walk.{unwrap_decl_id};
-
 import stage.dag.{CompileDag, CompileNodeId, compile_dag_add_edge, compile_dag_add_node, compile_dag_new};
-
 import stage.dag_build_if.{
   DagBuilderState,
   ExprNodeEntry,
@@ -27,17 +19,11 @@ import stage.dag_build_if.{
   add_if_chain_nodes,
   collect_if_chain,
 };
-
 import stage.dag_build_wire.{wire_dependencies};
-
 import stage.purity.{PureFnTable, pure_fn_table_finalize, pure_fn_table_new, pure_fn_table_register_decl};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Result produced by [build_unit_compile_dag].

@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/pvec_push.rs
 
 import rt.heap.{heap_bump_reuse_count, heap_header, heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{PVecRootBody, heap_is_unique_ptr, heap_set_header_len, heap_write_pvec_root};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pvec.chunk_ops.{pvec_push_chunk_tree};
-
 import rt.pvec_node.{
   PVecTarget,
   heap_alloc_pvec_node,
@@ -28,7 +23,6 @@ import rt.pvec_node.{
   pvec_unique_prefix,
   pvec_write_word_at,
 };
-
 import rt.word.{Word, word_is_scalar, word_is_unit, word_raw_eq, word_unit};
 
 /// Appends [val] to the end of persistent vector [old] in `O(1)` amortized time.

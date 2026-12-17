@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-zir/src/ffi_meta.rs
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{u32_max};
-
 import zir.arr.{OptInt};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.error.{ZirError};
-
 import zir.ffi_meta.{ZirCExport, ZirForeignImport, zir_ffi_prim_tag};
-
 import zir.hash.sort_util.{sort_digests};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Records one `@foreign` import side-table entry on builder [b].

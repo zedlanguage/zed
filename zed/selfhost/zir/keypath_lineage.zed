@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-zir/src/keypath_lineage.rs
 
 import zir.error.{ZirError};
-
 import zir.hash.{compute_module_value_digests};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{FactAddr, LineageTransform, OriginDescriptor, fact_addr_new};
-
 import zir.keypath_hash.{build_keypath_index, default_value_keypath};
-
 import zir.keypath_ops.{fact_addr_show, origin_show};
-
 import zir.validate.{validate_module};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import zir.ir_ids.{ValueId};
 
 /// Diagnostic provenance for one value.

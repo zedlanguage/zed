@@ -11,25 +11,15 @@ import zir.contify_flow_state.{
   flow_state_propagate_escape,
   flow_state_set_flow,
 };
-
 import zir.contify_flow_uses.{UseGraph, ValUse, use_graph_uses_of};
-
 import zir.contify_types.{LambdaInfo, ValFlow};
-
 import zir.contify_types_ops.{lookup_lambda, rid_idx, vid_idx};
-
 import zir.ir.{Region, ValueDef, ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.validate_arena.{get_node};
-
 import ds.bitset.{bitset_remove};
-
 import ds.dense_map.{DenseMap};
-
 import intern.interner.{sym_id};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Synthetic fallback [LambdaInfo] used strictly for total bounds-checked reads.

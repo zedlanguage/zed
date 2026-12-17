@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_ineq.rs
 
 import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
-
 import verify.termination.{OptIntVal};
 
 /// One nonzero `(var, coeff)` entry in a sparse affine coefficient map.

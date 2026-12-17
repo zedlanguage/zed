@@ -4,7 +4,6 @@
 //! Zed. Every operation executes in $O(|u| + |w|)$ time over canonical sparse exponent vectors.
 
 import domains.units.ext_rat.{rat_inv};
-
 import domains.units.types.{
   LogBase,
   Unit,
@@ -15,9 +14,7 @@ import domains.units.types.{
   unit_log,
   unit_one,
 };
-
 import domains.units.vec.{uvec_div, uvec_inv, uvec_mul, uvec_pow};
-
 import domains.units_affine.types.{
   CmpKind,
   OptRat,

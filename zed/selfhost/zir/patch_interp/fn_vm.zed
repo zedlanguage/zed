@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-zir/src/patch_interp/fn_vm.rs
 
 import zir.ir.{ZirModule};
-
 import zir.patch.{PatchEditSpec};
-
 import zir.patch_eval.ordered.{ordered_divergent_keys, ordered_map_entries};
-
 import zir.patch_eval.{PatchEvalInput, PatchEvalRes};
-
 import zir.patch_eval.fn_overlay.{
   EvalFnAtRes,
   EvalFnOverrideEntry,
@@ -22,11 +18,8 @@ import zir.patch_eval.fn_overlay.{
   eval_fn_override_insert,
   eval_lowered_fn_exec_at,
 };
-
 import zir.patch_eval.seq.{next_key_group};
-
 import zir.patch_eval.val.{EvalMapEntry, PatchEvalAtoms};
-
 import zir.patch_interp.types.{
   InterpAtomMap,
   LoweredFnOverlayExec,
@@ -38,9 +31,7 @@ import zir.patch_interp.types.{
   vm_to_eval_val,
   vm_val_sentinel,
 };
-
 import zir.patch_lower.types.{PatchLoweredIr};
-
 import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
 
 /// Result of decoding eager `(Bool, val)` entries from a closure's capture map.

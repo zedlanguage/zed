@@ -6,11 +6,8 @@
 //! [BinaryRulePlan], [UserParseStats], and flat-arena builder/lookup helpers.
 
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
-
 import syntax.user_grammar.charset.{CharSet256};
-
 import syntax.user_grammar.ir.{
   BitOrder,
   CharClass,

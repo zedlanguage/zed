@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/simd/exec.rs
 
 import codegen.simd.emit_simd.{CompiledSimdKernel};
-
 import codegen.simd.reference.{
   eval_axpy_ref_f64,
   eval_axpy_ref_i32,
@@ -21,9 +20,7 @@ import codegen.simd.reference.{
   eval_stencil_1d_ref_i32,
   eval_stencil_1d_ref_i64,
 };
-
 import codegen.simd.types.{SimdElem, SimdLowerError, fast_div_params_eval_ref};
-
 import rt.word_atoms.{i64_max};
 
 /// Checks that two slice lengths agree and fit in signed 64-bit length bounds.

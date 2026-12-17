@@ -8,28 +8,19 @@
 //! `UnitResolution | #none` and `ResolvedWorkspace | #none` with the same meaning.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_expr};
-
 import resolve.deps.intern.{StringInterner, interner_resolve_or_empty};
-
 import resolve.lookup.{ResolvedWorkspace};
-
 import resolve.lookup_tables.{lookup_expr_resolution};
-
 import resolve.model.{DefId, Resolution};
-
 import resolve.overload_arena.{overload_arena_get};
-
 import resolve.overload_slice.{
   CandidateView,
   candidate_view_new,
   candidate_view_to_raw_vec,
   candidate_view_to_vec,
 };
-
 import resolve.scopes_types.{dummy_def_info};
-
 import resolve.walk_tables.{UnitResolution};
 
 /// Returns `true` iff [raw] names a `#dkPrelude` definition in [ws].

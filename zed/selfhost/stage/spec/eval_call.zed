@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-stage/src/spec/eval_call.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.p2_core.ast_util.{StageResolvedView};
-
 import stage.p2_core.check_types.{ExternalEffects, FactSummary, external_effects_pure, fact_summary_empty};
-
 import stage.spec.{SpecArg};
-
 import stage.spec.crypto.{CryptoInfo, crypto_info_expr_is_secret};
-
 import stage.spec.eval_facts.{builtin_call_effects, is_pure_hof_combinator};
-
 import stage.spec.mask.{FnParamInfo, match_arg_param_slot, resolve_direct_fn};
 
 /// A single live (non-pruned) call site discovered inside a specialized body.

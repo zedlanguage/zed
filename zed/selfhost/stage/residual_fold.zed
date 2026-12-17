@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-stage/src/residual_fold.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_cache.{hash_const_val};
-
 import stage.eval_ops.{const_val_mem_bytes, eval_zir_prim_const};
-
 import stage.residual_fold_eval.{
   FoldCache,
   ResidualBudget,

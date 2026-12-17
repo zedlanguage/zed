@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-kernel/src/diff_eq.rs
 
 import intern.interner.{SymId};
-
 import kernel.coll_store.{
   CollRes,
   CollStore,
@@ -18,7 +17,6 @@ import kernel.coll_store.{
   coll_store_resolve_pvec,
   materialize_seq_to_family,
 };
-
 import kernel.error.{
   DIFF_CARRIER_F64,
   DIFF_CARRIER_INT,
@@ -32,21 +30,13 @@ import kernel.error.{
   OptVal,
   ValRes,
 };
-
 import kernel.pmap.{pmap_to_entries};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.pseq.{pseq_to_vec};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_ord.{cmp_keys_opt, sort_family_entries};
-
 import kernel.value_ord_traits.{cmp_int_slice, cmp_interval_slice, val_eq};
-
 import kernel.value_types.{
   FamilyEntry,
   FamilyId,
@@ -60,13 +50,9 @@ import kernel.value_types.{
   val_is_atom,
   val_rat,
 };
-
 import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
-
 import num.float.{F64_SIGN_MASK, canon_f64_from_bits, canon_f64_to_bits};
-
 import num.int.{int_cmp, int_zero};
-
 import num.rat.{rat_cmp, rat_zero};
 
 /// Normalized structural view of a value for `Map.diff` equality.

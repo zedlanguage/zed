@@ -15,17 +15,11 @@ import zir.validate_ports.consume_checks.{
   order_func_roots_callees_first,
   partition_region_vals,
 };
-
 import zir.validate_ports.consume_ctrl.{check_gamma, check_lambda, check_theta};
-
 import zir.validate_ports.consume_else.{check_else};
-
 import zir.port_ops.{module_ids_in_bounds};
-
 import zir.validate_ports.consume_graph.{malformed_module_violation, propagate_must_consume_tags};
-
 import zir.validate_ports.consume_sync.{check_port_sync_consume};
-
 import zir.validate_ports.consume_types.{
   CONSUME_INDIRECT_CALLEE,
   ConsumeRegionSummary,
@@ -44,23 +38,14 @@ import zir.validate_ports.consume_types.{
   record_if_tagged,
   sort_consume_violations,
 };
-
 import zir.validate_ports.par_fork_consume.{check_par_or_dag_consume};
-
 import zir.validate_ports.state_graph_ext.{canon_val, compute_region_postorder, func_get, node_get};
-
 import intern.interner.{sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.hash.util.{default_func_def, default_region};
-
 import zir.par_fork_io.{par_node_fwd_inputs};
-
 import zir.ir_ops.{ApplyTarget};
 
 /// Builds the per-spec consumer sets and the tag index, recording `#emptyConsumerSet` for specs with no

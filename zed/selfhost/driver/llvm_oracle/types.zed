@@ -6,11 +6,8 @@
 //! hygiene checks).
 
 import driver.oracle.{OracleConfig, oracle_config_default};
-
 import driver.s2_core.types.{DriverError, SyntaxMode, driver_error_display};
-
 import hash.digest.{Digest};
-
 import resolve.deps.text.{int_to_str};
 
 /// Fail-closed error union for the MLIR/LLVM differential oracle and `--replay-only` self-proof verifier.

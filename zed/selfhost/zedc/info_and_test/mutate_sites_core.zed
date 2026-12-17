@@ -3,21 +3,13 @@
 //! Mirrors: crates/zedc/src/info_and_test/mutate_sites.rs
 
 import diag.text_util.{str_cmp_bytes};
-
 import intern.interner.{StringInterner, interner_resolve, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{BinOp, Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.format.text_util.{str_starts_with};
-
 import zedc.core.text.{str_slice_bytes_safe};
-
 import zedc.info_and_test.mutate_sites_walk.{WalkNode, body_has_port_push, push_expr_kids, push_stmt_kids};
 
 local K = {

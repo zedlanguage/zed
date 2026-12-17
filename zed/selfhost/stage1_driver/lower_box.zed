@@ -5,11 +5,8 @@
 //! `IrBuilder`) so zero 14-field `LowerSt` values flow into low-level emitters.
 
 import bytes_util.{gi};
-
 import inst.{CC_E};
-
 import ir.{IR_CALL, IR_CMP, TY_F64, TY_I64};
-
 import stage1_driver.ir_build.{
   IrBuilder,
   irb_block_param,
@@ -27,9 +24,7 @@ import stage1_driver.ir_build.{
   irb_push_call_args,
   irb_store_i64,
 };
-
 import stage1_driver.ir_build_ext.{irb_param_ty};
-
 import stage1_driver.rc_lower.{
   emit_alloc_words_rc,
   emit_box_pair_for_ty,
@@ -38,11 +33,8 @@ import stage1_driver.rc_lower.{
   emit_mark_tagged_ty,
   emit_mark_word_ty,
 };
-
 import stage1_driver.rc_meta.{s1_types_rc_flags, WORD_BYTES};
-
 import stage1_driver.lower_frames.{AggVal, Emit, LowerVal, ext_pool_intern};
-
 import stage1_driver.s1_types.{
   S1Type,
   s1_assignable_env,
@@ -51,7 +43,6 @@ import stage1_driver.s1_types.{
   s1_union_members_env,
   s1_union_merge,
 };
-
 import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, empty_struct_layout, err_check};
 
 /// Maximum arity for unboxed multi-word scalar tuple passing.

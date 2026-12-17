@@ -4,11 +4,8 @@
 //! Mirrors `crates/zed-resolve/src/manifest_parse.rs` 1-to-1.
 
 import resolve.deps.intern.{SymId, interner_intern, interner_new, interner_resolve, sym_set_new};
-
 import resolve.deps.spelling.{SpellingSuggestion, spelling_index_insert, spelling_index_new, spelling_query};
-
 import resolve.deps.str_decode.{decode_string_literal};
-
 import resolve.deps.text.{
   is_ascii_digit,
   is_ascii_lower,
@@ -19,7 +16,6 @@ import resolve.deps.text.{
   str_strip_suffix,
   str_trim,
 };
-
 import resolve.manifest_model.{
   Capability,
   CapabilityParseError,
@@ -33,7 +29,6 @@ import resolve.manifest_model.{
   is_valid_zed_name,
   manifest_keys,
 };
-
 import span.types.{Span};
 
 local K = {

@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-zir/src/theta_codec.rs
 
 import zir.theta_validate.{ThetaError};
-
 import zir.theta_codec_ty.{
   Reader,
   push_bool,
@@ -20,9 +19,7 @@ import zir.theta_codec_ty.{
   reader_read_u64,
   reader_read_u8,
 };
-
 import zir.theta_codec_ty_zir.{decode_zir_type};
-
 import zir.theta.{
   ThetaCheckpointSlot,
   ThetaGenVarSpec,
@@ -35,7 +32,6 @@ import zir.theta.{
   theta_step_count_tag,
   theta_stop_kind_from_tag,
 };
-
 import intern.interner.{StringInterner, SymId, interner_intern};
 
 /// Appends [ret] onto [buf] (`encode_retention`).

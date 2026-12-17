@@ -4,7 +4,6 @@
 //! Mirrors `crates/zed-types/src/dnf.rs` line-by-line (18 disjoint carriers).
 
 import types.carrier.{CarrierMask, carrier_bit_index, carrier_mask, carrier_mask_empty, carrier_mask_union};
-
 import types.dnf.scalar_float.{
   FloatSet,
   float_set_empty,
@@ -15,7 +14,6 @@ import types.dnf.scalar_float.{
   float_set_neg,
   float_set_push_unmerged,
 };
-
 import types.dnf_atom.{
   AtomSet,
   atom_set_all,
@@ -25,7 +23,6 @@ import types.dnf_atom.{
   atom_set_is_syntactically_empty,
   atom_set_union,
 };
-
 import types.dnf_compound.{
   CompoundDnf,
   compound_dnf_full,
@@ -34,7 +31,6 @@ import types.dnf_compound.{
   compound_dnf_neg,
   compound_dnf_union,
 };
-
 import types.dnf_scalar.{
   IntSet,
   int_set_complement,
@@ -44,7 +40,6 @@ import types.dnf_scalar.{
   int_set_is_syntactically_empty,
   int_set_union_many,
 };
-
 import types.error.{TypeRefusal};
 
 local K = { #dnf_bool_both -> 3, #dnf_bool_true_bit -> 2 };

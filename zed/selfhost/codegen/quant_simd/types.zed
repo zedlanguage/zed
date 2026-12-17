@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/quant_simd/types.rs
 
 import codegen.s2_core.error.{CodegenError};
-
 import codegen.s2_core.target.{TargetKind};
 
 /// Canonical BLAKE3 domain tag for `QuantKernelPlan.plan_digest`.

@@ -6,7 +6,6 @@
 //! [RatInterval] without dependency cycles.
 
 import verify.fptaylor.format.{rat_inv_pow2};
-
 import num.rat.{
   Rat,
   rat_abs,
@@ -20,7 +19,6 @@ import num.rat.{
   rat_sub,
   rat_zero,
 };
-
 import verify.codec_int.{
   int_bit_len,
   int_div_floor,

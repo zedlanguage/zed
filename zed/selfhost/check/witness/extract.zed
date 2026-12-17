@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/witness/extract.rs
 
 import check.lit.{eval_const_int, parse_int_lexeme, parse_rat_lit};
-
 import check.witness.algebra.{combine_binary, merge_opaque, negate_key_expr, opaque_empty};
-
 import check.witness.cert.{CanonicalIdTable};
-
 import check.witness.extract_opaque.{
   Frame,
   dispatch_block,
@@ -22,19 +19,12 @@ import check.witness.extract_opaque.{
   dispatch_with,
   push_opaque_children,
 };
-
 import check.witness.piecewise_ast.{try_extract_if_piecewise};
-
 import check.witness.types_ctx.{WitnessContext, resolved_expr_def};
-
 import domains.injective.types.{KeyExpr};
-
 import intern.interner.{SymId, interner_resolve};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{arena_get};
 
 /// Resolves an identifier expression [eid] / [sym] against [locals], key params, or value param.

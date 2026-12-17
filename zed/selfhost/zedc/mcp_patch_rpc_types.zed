@@ -6,11 +6,8 @@
 //! decoding).
 
 import diag.repair.{RepairSafety, repair_safety_parse};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_as_usize, json_get, json_node};
-
 import zedc.lsp_json_parse.{parse_json};
 
 /// Single byte-span text replacement edit supplied to `patch_apply`.

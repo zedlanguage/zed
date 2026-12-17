@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/trmc_validate.rs
 
 import codegen.s3_core.error.{CodegenError, codegen_backend_err};
-
 import codegen.s3_core.zir_nav.{
   s3_branches,
   s3_else_arms,
@@ -15,19 +14,12 @@ import codegen.s3_core.zir_nav.{
   s3_region_at,
   s3_vdef_at,
 };
-
 import codegen.trmc_validate.flow.{analyze_theta_carried_cells};
-
 import codegen.trmc_validate.flow_loopback.{trmc_const_val_of, trmc_is_unit_const};
-
 import intern.interner.{sym_id};
-
 import zir.arr.{contains_int};
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{ElseArm, NodeKind};
 
 /// Returns `true` when [kind] is `#boxAllocZeroed` or `#writeHoleSlot`.

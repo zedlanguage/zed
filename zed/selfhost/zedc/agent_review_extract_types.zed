@@ -5,23 +5,14 @@
 //! and annotation helpers).
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.format.{format_expr};
-
 import zedc.core.text.{sort_strings, str_join};
-
 import zedc.cover_and_ports.{port_op_label, push_child_regions};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId};
 
 /// Single function parameter in a compiler-extracted specification.

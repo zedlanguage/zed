@@ -5,16 +5,13 @@
 //! `crates/zed-domains/src/injective/packing.rs` in pure `SyntaxMode::DotAssign` Zed.
 
 import domains.injective.bit_swizzle_eval.{OptInt, opt_int_none, opt_int_some};
-
 import domains.injective.eval.{default_witness_vec, pick_two_ints_with_diff};
-
 import domains.injective.eval_verify.{
   OptCollision,
   opt_collision_none,
   set_witness_at,
   verify_collision_pair,
 };
-
 import domains.injective.types.{
   CheckMode,
   InjectivityOutcome,
@@ -25,11 +22,8 @@ import domains.injective.types.{
   check_mode_wants_collision,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{int_bsearch};
-
 import domains.shapes.ext_dom.{iv_hi, iv_lo};
-
 import domains.units.ext_num.{floor_div, gcd};
 
 /// Optional `InjectivityOutcome` returned by speculative catalog matchers.

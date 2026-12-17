@@ -6,7 +6,6 @@
 //! The payload records of every struct variant and the `MixedIfRepair` union live in `syntax.error_payload`.
 
 import span.types.{Span, span_int_to_dec};
-
 import syntax.error_payload.{
   SyntaxErrorUnexpectedChar,
   SyntaxErrorForbiddenBidiChar,

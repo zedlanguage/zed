@@ -6,19 +6,12 @@
 //! and `zir.contify_flow_prop`.
 
 import zir.contify_flow_prop.{flow_state_solve};
-
 import zir.contify_flow_state.{flow_state_new};
-
 import zir.contify_flow_uses.{build_value_uses};
-
 import zir.contify_hierarchy.{build_region_hierarchy, classify_calls, discover_lambdas};
-
 import zir.contify_types.{FlowAnalysis};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_liveness.{analyze_liveness};
 
 /// Runs Stage 1 discovery, liveness, region hierarchy with LCA table, and monotone value-flow analysis.

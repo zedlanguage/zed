@@ -2,7 +2,6 @@
 //! `cache_buckets` insertion scaling and `O(1)` zero-allocation bucket-capacity probing.
 
 import hash.digest.{digest_zero};
-
 import stage.rt_compile.cache_buckets.{bucket_next_cap, bucket_put_slot};
 
 /// Benchmark sizing constants.

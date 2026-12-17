@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_f64_conv.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   box_to_word_ir,
@@ -17,7 +16,6 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import rt.word_atoms.{tag_f64, tag_int};
 
 /// Exact IEEE-754 `f64` lower bound `-2^63` (`i64::MIN`, inclusive).

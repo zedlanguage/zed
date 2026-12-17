@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/fix_check/polarity.rs
 
 import check.fix_check.monotone.{is_prelude_monotone_builtin};
-
 import check.fix_check.orders.{VarOrder};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
 
 /// Monotonicity polarity of an expression with respect to the loop's product lattice order.

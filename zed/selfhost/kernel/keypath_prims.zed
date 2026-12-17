@@ -8,31 +8,18 @@
 //! Mirrors: crates/zed-kernel/src/keypath_prims.rs
 
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, interner_new};
-
 import kernel.coll_store.{coll_store_pvec_root};
-
 import kernel.error.{KernelError, OptInterner};
-
 import kernel.eval_hooks.{EvalBreakValRes, EvalHooks};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family_mat.{materialize_value};
-
 import kernel.keypath_diag.{format_value_diag};
-
 import kernel.keypath_hash.{value_digest_iter};
-
 import kernel.pseq.{pseq_len};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_ord.{canonical_sorted_entries};
-
 import kernel.value_types.{
   FamilyEntry,
   ValArena,
@@ -44,11 +31,8 @@ import kernel.value_types.{
   val_str,
   val_tuple,
 };
-
 import num.error.{int_dec_str};
-
 import num.int.convert.{int_to_i64};
-
 import num.int.{int_from_zed, int_to_zed};
 
 /// Keypath step-kind tags matching `keypath_prims.rs::STEP_*`.

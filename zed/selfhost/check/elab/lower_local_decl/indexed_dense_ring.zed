@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_ring.rs
 
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder.{param_spec_named, param_spec_new};
-
 import zir.builder_emit.{builder_emit_gamma};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.theta.{ThetaWavefrontSpec};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_bind_def,
@@ -33,9 +23,7 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.unpacked.{int_const_fact};
-
 import check.elab.lower_local_decl.indexed_dense_ops.{
   OptDenseMax,
   bounded_int_fact,
@@ -44,20 +32,15 @@ import check.elab.lower_local_decl.indexed_dense_ops.{
   emit_offset_idx,
   emit_prefill_array,
 };
-
 import check.elab.lower_local_decl.indexed_dense_plan.{DenseAxisPlan, Ring2ColBoundary, Ring2Row0Boundary};
-
 import check.elab.lower_local_decl.indexed_dense_read.{DenseFamilyEntry};
-
 import check.elab.lower_local_decl.indexed_dense_ring_ops.{
   apply_all_col_boundaries,
   apply_all_row0_boundaries,
   emit_ring2_1d_row_theta,
   lower_axis_hi,
 };
-
 import check.elab.lower_local_decl.indexed_dense_scan.{attach_family_theta_plan};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
 
 /// Fixed ring size (`2` rows) for lag-1 2D ping-pong families (`W6`).

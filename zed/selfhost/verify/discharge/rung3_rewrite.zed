@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-verify/src/discharge/rung3.rs (`apply_one_rewrite_iter`, `match_pattern`) 1-to-1.
 
 import intern.interner.{SymId};
-
 import verify.discharge.expr_eq.{proof_expr_eq, proof_val_eq};
-
 import verify.discharge.expr_ops.{
   ExprEnv,
   OptProofExpr,
@@ -20,13 +18,9 @@ import verify.discharge.expr_ops.{
   pe_unary,
   sym_list_contains,
 };
-
 import verify.discharge.expr_util.{subst_expr};
-
 import verify.discharge.types.{RewriteLawSpec};
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp, binop_eq, unop_eq};
-
 import verify.proof_kernel.term.{LawId};
 
 /// Optional `ExprEnv` returned by [match_pattern].

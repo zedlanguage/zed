@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/codec_bin.rs
 
 import rt.heap.{heap_check_budget};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.rt_core_io_ports_rvc_owned.{int_to_dec, saturating_add_u64};
-
 import rt.word_atoms.{u64_max};
 
 /// Mandatory explicit byte order for multi-byte binary codecs (`design/03-03 §3.8`).

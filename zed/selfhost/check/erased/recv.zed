@@ -3,26 +3,18 @@
 //! Mirrors: crates/zed-check/src/erased/recv.rs
 
 import check.erased.index.{ErasedIndex, WalkState, WalkTask, index_owner_for_erased_field};
-
 import check.erased.model.{
   ErasedRuntimeReadInfo,
   SpecContext,
   erased_sym_str,
   spec_context_allows_erased_read,
 };
-
 import check.erased.recv_block.{resolve_block_recv_kind};
-
 import check.erased.type_scope.{RecvKind, resolve_type_kind, scoped_struct_get};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId};
-
 import syntax.ast.ty_pat.{PatField};
 
 /// Combines explicit annotation [RecvKind] with inferred RHS [RecvKind].

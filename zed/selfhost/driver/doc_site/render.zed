@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/doc_site/render.rs
 
 import driver.doc_site.assets.{build_search_index_json, search_js, style_css};
-
 import driver.doc_site.code_fmt.{highlight_zed_code};
-
 import driver.doc_site.extract.{
   DocItem,
   DocItemKind,
@@ -16,9 +14,7 @@ import driver.doc_site.extract.{
   doc_item_sentinel,
   doc_module_sentinel,
 };
-
 import driver.doc_site.extract_sig.{DocLaw};
-
 import driver.doc_site.links.{
   LinkContext,
   LinkIndex,
@@ -29,21 +25,13 @@ import driver.doc_site.links.{
   safe_path_segment,
   tparam_anchor_id,
 };
-
 import driver.doc_site.markdown_ops.{MdBlock};
-
 import driver.doc_site.parse_doc.{DocEntry, DocField, DocSections};
-
 import driver.doc_site.render_html.{HtmlRenderCtx, render_blocks_html, render_inlines_html};
-
 import driver.doc_site.verify.{DocIssue, format_doc_issue, validate_workspace_links_and_sections};
-
 import driver.s1_core.error.{CompileFailedInfo, DriverError};
-
 import driver.s1_core.sort.{sort_dedup_strs};
-
 import driver.s1_core.text.{dec_str, str_join, xml_escape};
-
 import syntax.ast.dot_assign.{SyntaxMode};
 
 /// Outcome report returned by [build_doc_site_in_memory] containing every emitted virtual file.

@@ -13,7 +13,6 @@ import syntax.user_grammar.error.{
   is_no_verify_err,
   is_verify_ok,
 };
-
 import syntax.user_grammar.ir.{
   GExprId,
   GrammarMode,
@@ -24,7 +23,6 @@ import syntax.user_grammar.ir.{
   spec_item_facets,
   spec_sym_str,
 };
-
 import syntax.user_grammar.verify_rule_index.{RuleIndex, push_expr_slice, rule_index_lookup};
 
 /// Checks all rule references are defined and rejects optional items combined with `sep`.

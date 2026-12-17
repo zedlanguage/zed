@@ -12,7 +12,6 @@ import zir.remap.{
   zir_catalog_entry_from_number,
   zir_catalog_entry_number,
 };
-
 import zir.codec_bin_dec_reader.{
   BinReader,
   bin_reader_read_bool,
@@ -22,17 +21,11 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u64,
   bin_reader_read_u8,
 };
-
 import zir.arr.{concat_ints};
-
 import zir.codec_bin_wire.{write_u32, write_u64};
-
 import zir.error.{CodecError};
-
 import hash.digest.{digest_from_bytes};
-
 import zir.stream_ir.{OptStreamWitness, OrderTag, StreamInjectivityWitness};
-
 import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect, StreamFoldOp, StreamMapOp, StreamPredOp};
 
 /// Encodes [order] onto byte buffer [out] with tags `0..=3`.

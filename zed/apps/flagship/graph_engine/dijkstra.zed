@@ -4,7 +4,6 @@
 //! by smaller vertex ID.
 
 import csr.{CsrGraph};
-
 import util.{fill_bools, fill_f64s, fill_ints, get_bool, get_f64, get_int, set_bool, set_f64, set_int};
 
 /// Single-source shortest-path tree produced by [dijkstra_shortest_paths].

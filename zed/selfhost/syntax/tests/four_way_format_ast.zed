@@ -8,15 +8,10 @@
 //! stays well under 1 MB while verifying formatter analysis parity against live Rust `zed_syntax::format`.
 
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{byte_pos_new, file_id_new, span_new};
-
 import syntax.ast.{arena_alloc_expr, arena_new};
-
 import syntax.ast.dot_assign_arena.{arena_set_if_style, arena_set_syntax_mode};
-
 import syntax.ast.expr.{ExprBinary, ExprIf, ExprUnary};
-
 import syntax.format.prec.{
   ends_with_open_if_of,
   expr_prec_of,
@@ -24,7 +19,6 @@ import syntax.format.prec.{
   infix_operand_needs_parens,
   starts_with_block_of,
 };
-
 import syntax.format.prec_lead.{leading_token_of};
 
 /// Folds integer [v] into [acc] modulo `1_000_000_007`.

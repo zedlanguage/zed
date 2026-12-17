@@ -8,23 +8,14 @@
 //! replaces native recursion, as in Rust.
 
 import intern.interner.{SymId};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{ValueDef, ZirModule, zir_const_val, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan};
-
 import zir.rc_borrow.{borrow_plan_node_inputs};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_outcomes_join.{join_gamma_present, node_inputs_or_empty, value_live_after_node_in};
-
 import zir.rc_outcomes_join_else.{join_else_present};
-
 import zir.rc_outcomes_row_steps.{
   RowEvalCtx,
   RowStep,
@@ -34,7 +25,6 @@ import zir.rc_outcomes_row_steps.{
   push_gamma_row_steps,
   region_outer_mentions,
 };
-
 import zir.rc_restitute_plan.core.{modes_slot_owned};
 
 /// Evaluates the 2-point row of one formal parameter over [root_rid] with an explicit work stack.

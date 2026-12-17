@@ -6,19 +6,12 @@
 //! `get_value`). The node-kind handle checks live in `zir.validate_arena_kinds`.
 
 import zir.error.{ZirError};
-
 import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_in_bounds};
-
 import zir.validate_arena_kinds.{check_node_kind_handles};
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import intern.interner.{sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// One direct child region of a structural node together with the region kind the parent requires.

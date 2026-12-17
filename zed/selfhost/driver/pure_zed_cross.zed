@@ -14,7 +14,6 @@ import driver.agent_json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.agent_targets_triples.{
   BuildEnv,
   ReleaseTargetTriple,
@@ -23,9 +22,7 @@ import driver.agent_targets_triples.{
   release_triple_as_str,
   release_triple_can_execute_on_host,
 };
-
 import driver.s2_core.types.{AotOutputMode};
-
 import hash.hasher.{hasher_with_domain};
 
 /// Configuration for zero-external-SDK 7-target cross-compilation.

@@ -5,17 +5,11 @@
 //! keeping `dead_nodes` and `subst` tables synchronized automatically.
 
 import opt.laws.index_batch.{RewriteBatch, batch_insert_before};
-
 import span.types.{Span};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
 
 /// Extends [xs] with [val] until `xs.len >= target_len`.

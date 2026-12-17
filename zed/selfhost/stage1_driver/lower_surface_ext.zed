@@ -1,25 +1,15 @@
 //! Part 2 full-surface lowering extensions (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
 
 import bytes_util.{gi};
-
 import inst.{CC_E, CC_NE};
-
 import intern.interner.{interner_resolve_or_empty};
-
 import ir.{IR_CMP, IR_OR, TY_I64};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_pat};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import syntax.ast.ty_pat.{Pat};
-
 import stage1_driver.ir_build.{
   irb_const_i64,
   irb_emit,
@@ -27,9 +17,7 @@ import stage1_driver.ir_build.{
   irb_load_i64,
   irb_open_block,
 };
-
 import stage1_driver.ir_build_ext.{irb_const_f64};
-
 import stage1_driver.lower_box.{
   box_val_to_word,
   emit_rt_call,
@@ -38,19 +26,12 @@ import stage1_driver.lower_box.{
   s1_map_key_kind,
   val_type_of,
 };
-
 import stage1_driver.lower_frames.{CallArgsFrame, ElseFrame, Emit, LowerRo, LowerVal, Machine};
-
 import stage1_driver.lower_pat.{strip_all_atoms_from_type, strip_atom_from_type};
-
 import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
-
 import stage1_driver.lower_util.{expect_int_vreg};
-
 import stage1_driver.rc_lower.{emit_mark_tagged_ty};
-
 import stage1_driver.s1_types.{S1Type, atom_tag_id};
-
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
 /// Runtime operator-closure opcodes for `/`, `min`, `max`, `&&`, `||`.

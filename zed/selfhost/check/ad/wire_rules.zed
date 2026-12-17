@@ -10,31 +10,18 @@ import check.ad.check.{
   JvpCheckRequest,
   check_jvp_call,
 };
-
 import check.ad.tangent.{AdCheckError, classify_differentiability, tangent_space_type};
-
 import check.ad.wire_types.{AdInvokeMode, AdOptions, AdSurfaceKind, E_SYM_FLOAT_LAWS, ad_kind_name};
-
 import check.s5a_core.types_ops.{external_effects_pure};
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{diag_error};
-
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_atom, arena_func, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{without_atoms};
-
 import types.subtype.{is_subtype};
 
 /// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.

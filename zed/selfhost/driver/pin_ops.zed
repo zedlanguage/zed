@@ -4,29 +4,17 @@
 //! `driver.workspace_fs`, and `driver.workspace_diags`.
 
 import diag.model.{DiagDoc, diag_error};
-
 import driver.pin_ops_diamond.{push_diags, push_mismatches, verify_hash_scoped_lockfile_entries};
-
 import driver.s2_core.text.{str_find_byte_from, str_rfind_byte};
-
 import driver.workspace_diags.{pin_mismatch_to_doc, pin_parse_error_to_doc};
-
 import driver.workspace_fs.{TextSpanEdit, apply_non_overlapping_edits};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import resolve.deps.text.{str_byte, str_slice_bytes};
-
 import resolve.manifest_parse.{unescape_zed_string};
-
 import resolve.pins.{pin_file_index, pin_file_new, pin_file_parse, pin_index_contains};
-
 import resolve.pins_hash.{PackageByteEntry, hash_package_byte_entries};
-
 import resolve.pins_model.{PinEntry, PinFile, PinKind, PinMismatch, PinSource, parse_strict_lowercase_hex};
-
 import span.types.{BytePos, FileId, Span, span_new, span_synthetic};
-
 import zir.arr.{get_str};
 
 /// ASCII delimiter bytes for inline `@hash` and dotted unit key scanning.

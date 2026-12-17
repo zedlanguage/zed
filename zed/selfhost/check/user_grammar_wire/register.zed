@@ -4,54 +4,32 @@
 //! Mirrors: crates/zed-check/src/user_grammar_wire/register.rs
 
 import check.s5a_core.arr.{s5a_join_strs};
-
 import check.s5a_core.types.{StructInfo};
-
 import check.user_grammar_encode.{encode_zug1};
-
 import check.user_grammar_wire.register_types.{RawGrammarDecl, update_rule_types_pass};
-
 import check.user_grammar_wire.types.{
   CheckedGrammarRule,
   E_USER_GRAMMAR_INVALID,
   UnitGrammarTable,
   unit_grammar_table_new,
 };
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_decl_def};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.ast.side.{arena_struct_grammar, arena_type_matching_grammar};
-
 import syntax.user_grammar.compile.{compiled_user_grammar_compile_with_report};
-
 import syntax.user_grammar.compile_types.{CompiledUserGrammar};
-
 import syntax.user_grammar.ir.{UserGrammarSpec, spec_sym_str};
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
-
 import types.arena_ctors.{arena_atom_payload};
-
 import types.arena_node.{RecordField, TypeArena, TypeId};
-
 import types.arena_ops_inter.{arena_record};
 
 /// Local alias for AST `TypeId`.

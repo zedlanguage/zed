@@ -3,9 +3,7 @@
 //! capabilities (`PortCaps = []`).
 
 import interval_set.algebra as isa;
-
 import interval_set.plan as isp;
-
 import interval_set.pe_fold as ispe;
 
 // --- Public Algebra, Strategy Classification, Codec & PE Folding Facade ---

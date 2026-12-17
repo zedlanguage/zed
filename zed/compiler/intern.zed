@@ -3,11 +3,8 @@
 //! `libzed.core.intern`.
 
 import libzed.core.brand as lb;
-
 import libzed.core.brand.{SymIdx};
-
 import libzed.core.intern as li;
-
 import libzed.core.intern.{RollingHash, SpellingEntry, StringInterner, SymMap, SymSet};
 
 // --- Branded Symbol Handles & Interner ---

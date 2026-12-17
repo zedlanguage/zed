@@ -12,37 +12,21 @@
 //!   replay checker and maps errors into `ReuseOptError`.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import num.error.{int_dec_str};
-
 import opt.reuse_types.{ReuseOptConfig, ReuseOptError, ReuseOptResult, ReuseOptStats};
-
 import verify.reuse_check;
-
 import verify.reuse_check.{ReuseAuditReport, ReuseOptCert};
-
 import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.reuse_loop_codec.{compute_reuse_loop_digest, encode_reuse_loop_plan};
-
 import zir.reuse_loop_plan.{plan_reuse_loop_with_trmc};
-
 import zir.reuse_loop_trmc.{lower_trmc_module};
-
 import zir.reuse_loop_types.{FuncEscapeSummary, ReuseLoopPlan, TrmcLoweredFunc};
-
 import zir.reuse_loop_verify.{verify_reuse_loop_plan};
-
 import zir.validate.{validate_module};
 
 /// Returns the domain-separation tag for `ReuseOptCert` commitments (`REUSE_OPT_CERT_HASH_TAG`).

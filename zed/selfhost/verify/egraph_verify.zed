@@ -11,19 +11,12 @@
 //! `trace_bind_lower`, `trace_bind_util`, `trace_bind`, and `trace_preserve`).
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import verify.egraph_verify.cert_build.{egraph_cert_new};
-
 import verify.egraph_verify.codec.{compute_egraph_cert_digest, compute_term_dag_digest, encode_egraph_cert};
-
 import verify.egraph_verify.decode.{DecodeEGraphRes, decode_egraph_cert};
-
 import verify.egraph_verify.policy.{VerifyPolicy, verify_policy_strict_default};
-
 import verify.egraph_verify.replay.{VerifyEGraphRes, verify_egraph_cert};
-
 import verify.egraph_verify.term.{
   CertNode,
   egraph_cert_hash_tag,
@@ -36,13 +29,9 @@ import verify.egraph_verify.term.{
   max_cert_terms,
   self_equal_step,
 };
-
 import verify.egraph_verify.trace_preserve.{VerifyEGraphTraceRes, verify_egraph_cert_with_trace_order};
-
 import verify.egraph_verify.types.{CertStep, EGraphCert};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.ir.{ZirModule};
 
 /// Returns the binary certificate kind discriminant (`12`) for `EGraphCert`.

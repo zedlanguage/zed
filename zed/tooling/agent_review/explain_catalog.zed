@@ -5,7 +5,6 @@
 //! covering Zed's core capability, effect, verification, hole, real-time, and replay rules.
 
 import codec.{json_field_bool, json_field_str, json_str_array, poly_str_hash};
-
 import sort_util.{str_cmp};
 
 /// One structured offline diagnostic explanation entry in the permanent Zed catalog.

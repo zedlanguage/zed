@@ -7,15 +7,10 @@
 //! so a builder error surfaces from [rec_emitter_finish](emitter.zed) instead of a panic.
 
 import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.rec.driver.{rec_tail_from};
-
 import zir.rec.exit_slots.{build_variant_tagged_val};
-
 import zir.rec.emit_types.{EulerTypes, callable_facts, callable_param_specs, pure_fact};
-
 import zir.rec.emitter.{
   RecEmitter,
   rec_begin_function,
@@ -26,15 +21,10 @@ import zir.rec.emitter.{
   rec_emit_prim,
   rec_set_region_results,
 };
-
 import zir.rec.types.{EulerMemberSpec, EulerTourPlan, EulerVariantSpec, euler_variant_recursive_child_count};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import span.types.{Span};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Wraps each fact in an unnamed parameter spec.

@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/iter_drop_raw.rs
 
 import rt.heap_coll.{slot_child_words};
-
 import rt.heap_raw.{
   HeapSlot,
   RtHeap,
@@ -11,7 +10,6 @@ import rt.heap_raw.{
   heap_slot_set,
   object_layout,
 };
-
 import rt.heap_tags.{
   RtError,
   obj_tag_array,
@@ -33,7 +31,6 @@ import rt.heap_tags.{
   rt_err_out_of_memory,
   rt_err_ref_count,
 };
-
 import rt.word.{Word, word_unit};
 
 /// Returns `true` iff raw refcount [raw] denotes an atomically reference-counted object.

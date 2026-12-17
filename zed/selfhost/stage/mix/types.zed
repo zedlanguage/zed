@@ -10,15 +10,10 @@
 //! Mirrors: crates/zed-stage/src/mix/env.rs
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import stage.bta.types.{BtaConfig, BtaError, BtaSeeds, BtaSummary, bta_config_default};
-
 import stage.core_arr.{sat_add_u64, sat_sub_u64};
-
 import stage.core_types.{
   ResidualZir,
   SpecArg,
@@ -28,23 +23,14 @@ import stage.core_types.{
   default_k_spec,
   stage_limits_default,
 };
-
 import stage.core_topo.{ModuleTopoDeps};
-
 import stage.memo.{MixL1Key, MixResidualCache};
-
 import stage.memo_hash.{MixCacheTelemetry, mix_cache_telemetry_zero};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, ForkMode, IdSpan, JoinMode, ParBoolOp, PrimOp};
-
 import zir.par_fork.{DagChunkEdge, DagChunkMeta, DagOutputSource, WorkQuantum};
 
 /// Default recursive varying-argument unfolding depth `D_spec` (`4`).

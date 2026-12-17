@@ -17,25 +17,15 @@ import zir.builder.{
   builder_emit_node,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim};
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{RegionKind, ZirModule, zir_module_new};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp};
-
 import zir.theta_lower.{OptZirError, pure_int_fact};
-
 import ds.bitset.{bitset_with_capacity};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
 
 /// Result of finishing a [FnEmitter].

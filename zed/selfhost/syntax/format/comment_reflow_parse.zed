@@ -14,7 +14,6 @@ import syntax.format.comment_reflow_pred.{
   parse_fence_open,
   parse_list_marker,
 };
-
 import syntax.format.text_util.{str_ends_with, str_starts_with, trim_start_ws};
 
 /// Payload of `#listItem` in [CommentSegment].

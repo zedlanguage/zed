@@ -5,29 +5,17 @@
 //! `types.union.witness_data`).
 
 import diag.text_util.{hex_nibble_lower, scalar_to_str, utf8_decode_at};
-
 import domains.units.ext_intern.{str_cmp};
-
 import intern.interner.{StringInterner};
-
 import domains.core_rat.{Rat};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops_union.{arena_diff};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.dnf.domain_parts.{order_sign};
-
 import types.dnf.indices.{solver_capacity, raw_result, symbol_text};
-
 import types.error.{TypeRefusal};
-
 import types.float_domain.{float_kind_name, FloatKind};
-
 import types.print.{format_type};
-
 import types.union.witness_data.{
   TypeWitness,
   WitnessHints,
@@ -36,7 +24,6 @@ import types.union.witness_data.{
   witness_leaf,
   witness_to_exact_type,
 };
-
 import types.union_witness_synth.{synth_witness_iter};
 
 local K = {

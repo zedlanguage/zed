@@ -7,21 +7,13 @@
 //! Mirrors: crates/zed-kernel/src/lib.rs
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import kernel.error.{BuiltinAtoms, KernelError};
-
 import kernel.eval.{eval_session_eval_raw_with_hooks, eval_session_eval_with_hooks, eval_term_internal};
-
 import kernel.eval_fold_nested.{start_fold_closure};
-
 import kernel.eval_gen.{step_apply_generator_frame};
-
 import kernel.eval_hooks.{EvalHooks, EvalValRes};
-
 import kernel.eval_r3_bridge.{eval_prim_coll_r3};
-
 import kernel.eval_state.{
   EvalSession,
   eval_session_lineage,
@@ -29,37 +21,21 @@ import kernel.eval_state.{
   eval_session_with_interner,
   eval_session_with_provenance,
 };
-
 import kernel.eval_group_lattice.{start_lattice_fix};
-
 import kernel.eval_types.{EvalConfig, eval_config_default};
-
 import kernel.family_demand.{demand_lookup, family_contains_key};
-
 import kernel.family_fold.{eval_fold_prim};
-
 import kernel.family_reindex.{ensure_reindex_materialized};
-
 import kernel.family_mat.{materialize_family_id, materialize_value_with_mode};
-
 import kernel.family_prims.{eval_family_prim};
-
 import kernel.family_queries.{count_family_domain, last_family_value};
-
 import kernel.family_stream.{open_cursor};
-
 import kernel.family_stream_step.{next_cursor_item};
-
 import kernel.fix.{attempt_definedness_key, materialize_definedness_fix, resolve_definedness_key};
-
 import kernel.gen_eval.{ensure_gen_frame};
-
 import kernel.lineage.{LineageMap};
-
 import kernel.port.{MemoryPorts, memory_ports_new};
-
 import kernel.term.{TermArena};
-
 import kernel.value_types.{TermId, ValArena, ValId};
 
 /// Result of [kernel_eval_with_provenance], carrying the session, materialized value, and [LineageMap].

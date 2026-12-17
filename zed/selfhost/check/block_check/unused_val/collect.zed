@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/block_check/unused_val/collect.rs
 
 import check.block_check.post_slots.{BlockEffectSummary};
-
 import check.block_check.types.{BlockTable};
-
 import check.block_check.unused_val.diag.{BinderRecord, ExprStmtRecord};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, rv_def, rv_overload_candidates};
-
 import check.s3_core.lit_eval.{str_starts_with};
-
 import ds.id.{set_int};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId, Resolution};
-
 import span.types.{Span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{StructField, TestCase};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Sink node representing observable external consumers (returns, exposures, writes, guards, discards).

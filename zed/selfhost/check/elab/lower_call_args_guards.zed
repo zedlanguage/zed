@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/elab/lower_call_args.rs (guard & dependency helpers).
 
 import intern.interner.{sym_id};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{Resolution};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_record.{emit_atom_bubble_pred};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_bind_def,
@@ -36,18 +24,14 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.s4_core.ast_walk.{
   push_expr_children,
   resolved_call_arg_pun,
   resolved_expr_res,
   resolved_record_field_pun,
 };
-
 import check.s4_core.check_types.{AtomBubblePolicy, atom_bubble_is_none, atom_bubble_should_bubble};
-
 import check.s4_core.util.{sym_span_key};
-
 import check.s4_core.zir_step_types.{CallFinishKind, ScopeMark};
 
 /// Full iterative ZIR worklist state for Option 2 two-phase call-argument lowering with Phase-1 atom-bubbling

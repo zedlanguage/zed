@@ -17,9 +17,7 @@ import check.order.lattice_a.{
   order_rel_describe,
   order_rel_reversed,
 };
-
 import hash.digest.{ContentAddress};
-
 import hash.hasher.{Hasher, hasher_new};
 
 /// Least upper bound (`join`) across control-flow branches.

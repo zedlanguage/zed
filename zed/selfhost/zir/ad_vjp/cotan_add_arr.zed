@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/cotan_add.rs.
 
 import zir.builder.{param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import intern.interner.{SymId};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ad_vjp.builder.{
   VjpBuilder,
   vb_create_region,
@@ -24,9 +20,7 @@ import zir.ad_vjp.builder.{
   vb_module,
   vb_set_region_results,
 };
-
 import zir.ad_jvp.carrier_kink.{join_tangent_types};
-
 import span.types.{Span};
 
 /// Deferred completion state for one elementwise array cotangent addition loop.

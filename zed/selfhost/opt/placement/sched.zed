@@ -9,9 +9,7 @@
 //! - Applies calibrated `tau_fork_us`, `f64`, non-affine, and `ParBool` GPU guards fail-closed.
 
 import opt.placement.input.{empty_value_ddg_rank, sat_add_u64};
-
 import opt.placement.metrics.{NodeMetrics, UnlockSets, type_uses_f64, value_par_bool_code};
-
 import opt.placement.model.{
   AntichainLevel,
   DeviceAssignment,
@@ -22,7 +20,6 @@ import opt.placement.model.{
   empty_node_placement,
   target_allows_parallel,
 };
-
 import opt.placement.sched_ds.{
   LaneHeap,
   lane_heap_assign,
@@ -30,11 +27,8 @@ import opt.placement.sched_ds.{
   sort_bucket,
   sort_placements_by_value,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ddg_rank.{DdgEdgeRank};
-
 import zir.ir.{ZirModule, zir_edge_fact};
 
 /// Result of evaluating GPU offload eligibility for one SSA value.

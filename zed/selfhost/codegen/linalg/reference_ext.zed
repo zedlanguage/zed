@@ -11,7 +11,6 @@ import codegen.linalg.desc_la.{
   vec_desc_required_elems,
   vec_desc_validate,
 };
-
 import codegen.s2_core.bits.{set_f64};
 
 /// Computes linear buffer index for `(r, c)` in strided [d].

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/algebras/ops.rs
 
 import check.algebras.laws.{embed_same_carrier};
-
 import check.algebras.model.{
   AlgebraBinOp,
   AlgebraType,
@@ -17,23 +16,14 @@ import check.algebras.model.{
   scalar_carrier_display,
   scalar_carrier_supports_div,
 };
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_rat.{rat_from_int};
-
 import domains.units.types.{Unit, unit_eq, unit_is_dimensionless_unkinded, unit_is_linear, unit_linear};
-
 import domains.units.vec.{uvec_div, uvec_is_one, uvec_mul, uvec_one, uvec_pow};
-
 import span.types.{Span};
 
 /// Formats an optional `Unit` for algebra diagnostics (`"1"` when absent).

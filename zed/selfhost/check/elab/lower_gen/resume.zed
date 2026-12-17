@@ -5,17 +5,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/resume.rs
 
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -26,28 +20,21 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.finish_ops.{
   PostThetaBareExecFrame,
   PostThetaBareFrame,
   finish_post_theta_bare_expr,
 };
-
 import check.elab.lower_gen.lookback.{FullActiveLoopCtx, emit_oob_map_index, emit_self_lookback_field};
-
 import check.elab.lower_gen.lookback_inline.{
   InlineLoopCallFinishPlan,
   emit_self_lookback_frame,
   finish_inline_loop_call,
   finish_inline_loop_call_args,
 };
-
 import check.elab.lower_gen.rec_zir.{emit_rec_fold_or_map_zir};
-
 import check.elab.lower_gen_body.{LoopLowerState, advance_loop_theta};
-
 import check.elab.lower_gen_for.{ForLowerState, finish_for_theta_push};
-
 import check.s4_core.plan_types.{RecShapeGraph};
 
 /// Kind of active generation/comprehension/lookback/recursion frame suspended on `GenLowerState`.

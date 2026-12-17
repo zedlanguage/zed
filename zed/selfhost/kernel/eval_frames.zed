@@ -6,11 +6,8 @@
 //! Mirrors: crates/zed-kernel/src/eval_frames.rs
 
 import intern.interner.{SymId};
-
 import kernel.coll_store.{coll_store_pbytes_root, coll_store_pvec_root};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{
   EvalBreakFrameRes,
   EvalBreakOutcomeRes,
@@ -19,19 +16,12 @@ import kernel.eval_hooks.{
   FrameStepRes,
   StepTargetRes,
 };
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
-
 import kernel.eval_types.{Frame};
-
 import kernel.lineage_hooks.{OptTermId, opt_term_id_none, opt_term_id_some};
-
 import kernel.pseq.{pseq_get, pseq_len, pseq_to_vec};
-
 import kernel.term.{MatchArm, PatBind, PatWork, TermArena, TermField, match_atom_payload, pat_get, term_get};
-
 import kernel.value.{merge_failure_atoms, surface_eq};
-
 import kernel.value_types.{
   PatId,
   RecordEntry,

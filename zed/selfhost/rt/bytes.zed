@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/bytes.rs
 
 import rt.heap.{heap_alloc_raw};
-
 import rt.heap_coll.{BytesSliceBody, slot_read_bytes_slice};
-
 import rt.heap_raw.{
   RtHeap,
   heap_opt_ptr,
@@ -12,11 +10,8 @@ import rt.heap_raw.{
   len_to_u32,
   rc_header_new,
 };
-
 import rt.heap_tags.{RtError, obj_tag_bytes_buf, obj_tag_bytes_slice};
-
 import rt.word.{Word, word_unit};
-
 import rt.word_atoms.{Ord, cmp_int};
 
 /// Allocates a raw `ObjTag::BytesBuf` storing immutable byte payload [data].

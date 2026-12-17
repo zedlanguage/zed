@@ -13,11 +13,8 @@ import driver.doc_site.extract.{
   doc_item_sentinel,
   doc_module_sentinel,
 };
-
 import driver.doc_site.parse_doc.{DocField};
-
 import driver.s1_core.sort.{sort_dedup_strs};
-
 import driver.s1_core.text.{
   bytes_rfind_byte,
   bytes_slice_str,
@@ -29,9 +26,7 @@ import driver.s1_core.text.{
   str_strip_prefix,
   str_trim,
 };
-
 import ds.id.{fill_ints, set_int};
-
 import syntax.lexer.scanner.{utf8_char_at};
 
 /// ASCII underscore (`'_'`) and hyphen (`'-'`) bytes allowed in anchor slugs.

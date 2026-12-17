@@ -5,9 +5,7 @@
 //! branches to [zir.ad_vjp.theta_ckpt_rev_adv].
 
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_create_region,
   vb_emit_const_ty,
@@ -16,7 +14,6 @@ import zir.ad_vjp.builder.{
   vb_emit_theta,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   cotan_map_add_contrib,
@@ -27,15 +24,10 @@ import zir.ad_vjp.cotan.{
   packed_tuple_type,
   unpack_tuple_values,
 };
-
 import zir.ad_vjp.state.{RevCtx, VjpState, vjp_orig_ty};
-
 import zir.ad_vjp.theta_ckpt_rev_adv.{CkptRevTypes, apply_step_vjp, emit_ckpt_advance_branch};
-
 import zir.ad_vjp.theta_revolve.{ensure_revolve_helpers};
-
 import zir.ad_vjp.types.{vjp_config_not_diff_atom};
-
 import span.types.{Span};
 
 /// Reverse pass for checkpointed `Theta`: unwinds `cur_t = T - 1` down to `0` using at most [max_slots]

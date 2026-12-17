@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/gpu/tiled.rs
 
 import codegen.gpu.ozaki.{VerifiedOzakiCert};
-
 import codegen.gpu.tiled_cuda.{
   TiledKernelSpec,
   emit_cuda_ozaki2_crt_gemm,
@@ -13,9 +12,7 @@ import codegen.gpu.tiled_cuda.{
   emit_cuda_tiled_gemm,
   emit_cuda_warp_reduce,
 };
-
 import codegen.gpu.tiled_plan.{GpuArch, TiledGpuError, arch_limits};
-
 import codegen.gpu.tiled_spirv.{
   emit_spv_mxfp8_dequant,
   emit_spv_ozaki_residue_gemm,

@@ -2,7 +2,6 @@
 //! forward/generation loops (`PortCaps = []`).
 
 import gguf.{GgufFile, gguf_align_up, gguf_get_kv, gguf_get_tensor, gguf_parse, gguf_serialize};
-
 import gguf_wire.{
   GGUF_SPEC,
   GgufError,
@@ -13,9 +12,7 @@ import gguf_wire.{
   gguf_read_le,
   gguf_zero_pad,
 };
-
 import num.{f32_bits_to_f64, f64_to_f32_bits, get_f64, get_int, is_finite_f64};
-
 import ops.{
   KvCache,
   gqa_attention,
@@ -28,7 +25,6 @@ import ops.{
   swiglu_mlp,
   vec_add_f64,
 };
-
 import sampler.{SamplerRng, sample_greedy, sample_top_p};
 
 // --- 1. Model Configuration & Weight Structures ---

@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/error_bounds/lower.rs
 
 import check.error_bounds.annot.{collect_approx_annots, infer_fn_carrier, parse_approx_annot};
-
 import check.error_bounds.interval.{CheckedApproxSite, ErrorBoundRefusal};
-
 import check.error_bounds.lower.{ErrorBoundReport, lower_fn_body, refusal_to_diag, validate_approx_budget};
-
 import check.error_bounds.plan.{check_lowered_dag};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Audits all top-level `@approx(...)` declarations in [top_decls] using parameter intervals.

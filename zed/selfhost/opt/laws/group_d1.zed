@@ -5,17 +5,11 @@
 //! family discard fusion (Law 20) to `opt.laws.group_d1_fam`.
 
 import opt.laws.clone.{node_span};
-
 import opt.laws.group_a1.{collect_prim_nodes};
-
 import opt.laws.group_b2_helpers.{static_empty_collection};
-
 import opt.laws.group_d1_fam.{apply_discard_fam_fusion_impl};
-
 import opt.laws.guards.{debug_filter_allows, static_failure_atom, value_non_atom_pure};
-
 import opt.laws.index.{ModuleIndex, RegionNodePair, idx_const_i64, idx_const_of, idx_producer, prim_op_eq};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_can_visit,
@@ -24,23 +18,14 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_const};
-
 import opt.laws.op_mask.{const_val_eq, edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Re-exports `static_empty_collection` for Group D1b join equivalence helpers.

@@ -4,7 +4,6 @@
 //! saturating vs. non-saturating overflow, and Int/Rat rounding.
 
 import num.int.{int_from_zed};
-
 import num.low_float.{
   FloatFormat,
   decode_format_tag,
@@ -17,7 +16,6 @@ import num.low_float.{
   round_int_by_format_tag,
   round_rat_by_format_tag,
 };
-
 import num.rat.{Rat};
 
 /// Verifies all 15 `FloatFormat` tags round-trip cleanly and invalid tags return `#none`.

@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_clone.rs
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, NodeKind, OptRegionId};
-
 import zir.keypath.{KeyStep, ValueKeyPath, keypath_as_slice, keypath_from_steps};
-
 import zir.reuse_loop_emit.{
   TrmcEmitter,
   trmc_emitter_emit_else_handle,
@@ -20,13 +16,9 @@ import zir.reuse_loop_emit.{
   trmc_emitter_emit_theta,
   trmc_emitter_map_val,
 };
-
 import zir.arr.{get_int, slice_ints};
-
 import ds.dense_map.{DenseMap, dense_map_get};
-
 import span.types.{Span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Re-emits a compound node (`Lambda`, `Gamma`, `Theta` or `ElseHandle`) into [dst_rid] with its child

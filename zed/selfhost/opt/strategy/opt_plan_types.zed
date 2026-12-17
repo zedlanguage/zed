@@ -9,11 +9,8 @@
 //! - All 4 [OptStrategyMode] tags (`1..=4`) and 7 [OptPhase] tags (`0..=6`) match Rust verbatim.
 
 import hash.digest.{Digest};
-
 import opt.strategy.complexity_floor.{ComplexityFloorError};
-
 import opt.strategy.proof_unlocks_types.{OptimizationUnlockId};
-
 import opt.strategy.types.{ClassicalPassId, PassComplexity};
 
 /// Exhaustive compilation optimization strategy modes.

@@ -6,7 +6,6 @@
 //! $O((k + m) \log k)$ independent of `env.len`.
 
 import domains.acyclic_lin.{acyclic_lin_add, acyclic_lin_solve, acyclic_lin_with_bounds};
-
 import domains.constraint.{
   LinearConstraint,
   LinearTerm,
@@ -19,21 +18,13 @@ import domains.constraint.{
   utvpi_sum,
   utvpi_upper,
 };
-
 import domains.core_ds.{get_int};
-
 import domains.core_rat.{rat_is_zero, rat_zero};
-
 import domains.interval.{Interval, iv_eq, iv_hi, iv_lo, iv_meet, iv_top};
-
 import domains.preimage_int.{Guard, get_sdom, guard_to_utvpi, set_sdom};
-
 import domains.product.{idom_eq, idom_reduce};
-
 import domains.product_scalar.{ScalarDomain, sdom_int_interval, sdom_is_bottom};
-
 import domains.refusal.{DomainRefusal, refusal_invalid_constraint, refusal_var_out_of_bounds};
-
 import domains.utvpi.{UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
 
 /// Maximum alternating UTVPI <-> AcyclicLinear tightening rounds.

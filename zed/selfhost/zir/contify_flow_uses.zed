@@ -5,15 +5,10 @@
 //! `build_value_uses`).
 
 import zir.contify_types_ops.{rid_idx, vid_idx};
-
 import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.validate_arena.{ChildRegionRef, child_region_list, get_node};
-
 import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// One use site of an SSA value.

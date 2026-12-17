@@ -10,19 +10,12 @@
 //! recording helpers live in `syntax.ast.gen_walk_state` and `syntax.ast.gen_walk_record`.
 
 import intern.interner.{StringInterner};
-
 import intern.sym_set.{sym_set_new};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl.{Stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr, ExprBlock, ForGen};
-
 import syntax.ast.gen.{
   GenVarUpdate,
   LoopKindLoop,
@@ -30,13 +23,11 @@ import syntax.ast.gen.{
   extract_mut_root_var,
   loop_syntax_summary_default,
 };
-
 import syntax.ast.gen_walk_expr.{
   walker_push_call_arg_values,
   walker_push_generic_expr_children,
   walker_try_visit_frames_lookback,
 };
-
 import syntax.ast.gen_walk_record.{
   walker_push_indexed_children,
   walker_record_bind_targets,
@@ -45,7 +36,6 @@ import syntax.ast.gen_walk_record.{
   walker_visit_decl,
   walker_visit_initial,
 };
-
 import syntax.ast.gen_walk_state.{
   LoopWalker,
   WalkTask,
@@ -59,7 +49,6 @@ import syntax.ast.gen_walk_state.{
   walker_push_task,
   walker_record_gen_var,
 };
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Inspects a `loop` or `for` expression and classifies its generation variables, step locals, `local`-hidden

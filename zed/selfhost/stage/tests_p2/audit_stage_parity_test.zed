@@ -2,23 +2,14 @@
 //! `O(1)` `remaps_by_node` preservation fix and post-sweep constant-map parity.
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import stage.bta.types.{BtaSummary, bta_seeds_default, shape_trigger_table_new};
-
 import stage.core_const.{const_val_mem_bytes};
-
 import stage.memo.{mix_cache_default};
-
 import stage.mix.engine.{run_mix_pass};
-
 import stage.mix.types.{mix_config_default};
-
 import stage.rt_compile.cache_buckets.{bucket_next_cap};
-
 import zir.builder.{
   ParamSpec,
   builder_begin_function,
@@ -27,17 +18,11 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{builder_emit_prim, builder_emit_return};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo, ZirReindexMeta};
-
 import zir.remap_emit.{builder_attach_remap};
-
 import zir.validate.{validate_module};
 
 /// Test fixture constants.

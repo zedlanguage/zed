@@ -12,7 +12,6 @@ import verify.fuse_check.guards_base.{
   proved_nonzero_int_val,
   remap_may_collide,
 };
-
 import verify.fuse_check.index_base.{
   VerifyIndexCore,
   collect_child_regions,
@@ -21,13 +20,9 @@ import verify.fuse_check.index_base.{
   node_ins,
   node_outs,
 };
-
 import verify.fuse_check.zir_eq.{node_empty};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Module-local constant map.

@@ -9,17 +9,11 @@
 //! left-to-right fallible error order, and `@fuel` accounting under `CARRIER_CODEC_CERT_TAG`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Canonical domain-separated BLAKE3-256 version tag for multi-carrier & codec fusion certificates.

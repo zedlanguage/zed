@@ -17,13 +17,9 @@ import driver.live_eval.cap.{
   live_table_config_effective_threshold,
   wx_page_id,
 };
-
 import driver.live_eval.interp.{eval_zir_artifact_with_topo};
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_eval.interp_topo.{compute_module_topo_orders};
-
 import driver.live_eval.table.promote.{
   LiveCodeTable,
   LiveFnSlot,
@@ -36,11 +32,8 @@ import driver.live_eval.table.promote.{
   table_revoke_slots_for_grant,
   table_try_promote_slot,
 };
-
 import driver.live_eval.types.{LiveSlotSnapshot, VerifiedZirArtifact};
-
 import driver.live_eval.verify.{reverify_artifact_for_cap};
-
 import driver.live_eval.wx_page.{
   LiveFnHandle,
   WxCodePage,
@@ -48,9 +41,7 @@ import driver.live_eval.wx_page.{
   wx_page_invoke_i64,
   wx_page_invoke_values,
 };
-
 import driver.s1_core.text.{dec_str};
-
 import hash.digest.{digest_eq};
 
 /// Creates an empty [LiveCodeTable] configured by [config].

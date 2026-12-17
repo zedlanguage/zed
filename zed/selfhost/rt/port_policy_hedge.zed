@@ -11,9 +11,7 @@ import rt.port_policy.{
   policy_err_is_retryable,
   policy_sat_add_u64,
 };
-
 import rt.port_types.{CommitStrength, commit_strength_allows_retry_or_hedge, commit_strength_atom_name};
-
 import rt.word.{Word};
 
 /// Which hedged leg won the race in [hedge_policy_execute_raced].

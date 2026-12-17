@@ -4,7 +4,6 @@
 //! `libzed.graph.DiGraph`.
 
 import libzed.core.ds as lds;
-
 import libzed.algo.graph as lg;
 
 /// Acyclic import-graph topology pairing bottom-up compilation order with forward/reverse adjacency lists.

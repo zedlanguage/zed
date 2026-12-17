@@ -15,7 +15,6 @@
 //! - Preserves `validate_module` and α-invariant module digests.
 
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.facts.{
   Congruence,
   DomainSummary,
@@ -26,7 +25,6 @@ import zir.facts.{
   OptInterval,
   domain_summary_bottom,
 };
-
 import zir.ir_ops.{PrimOp};
 
 /// Optional [OptDomainSummary] input to [refine_domain].

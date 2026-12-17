@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-syntax/src/format/dot_assign.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{arena_decl};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.dot_assign.{
   DotBindMeta,
   RecDestructField,
@@ -17,7 +13,6 @@ import syntax.ast.dot_assign.{
   dot_bind_meta_plain,
   dot_bind_meta_target_exposed,
 };
-
 import syntax.ast.dot_assign_arena.{
   arena_decl_ack_target,
   arena_decl_dot_meta,
@@ -26,11 +21,8 @@ import syntax.ast.dot_assign_arena.{
   arena_stmt_dot_meta,
   arena_stmt_target_exposed,
 };
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
-
 import syntax.format.fmt_core.{
   Fmt,
   fmt_in_block_decl,
@@ -40,13 +32,9 @@ import syntax.format.fmt_core.{
   fmt_push_sym,
   fmt_push_ty,
 };
-
 import syntax.format.gen.{fmt_push_index_keys, fmt_push_indexed_def};
-
 import syntax.format.options.{decl_prints_local};
-
 import syntax.format.prec.{then_else_arm_needs_parens_of};
-
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
 
 /// Formats one `then`/`else` arm of a `thenElse` `if`, wrapping in `(...)` when reparse safety requires it.

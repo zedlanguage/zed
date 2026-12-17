@@ -3,27 +3,16 @@
 //! `@cryptosafe` zero-relocation isolation).
 
 import consts.{A64_OP, A64_ENC};
-
 import decode.{decode_bytes, roundtrip_ok};
-
 import encode.{encode_inst, mk_inst};
-
 import encode_clever.{A64_CLEVER_OP};
-
 import ir.{IrFunc};
-
 import ir_consts.{IR_OP, IR_LIMIT, VTY};
-
 import isa_tiers.{gi, tier_armv8_4_dit};
-
 import lower.{Arm64UnitImage, arm64_compile_cfg_fn};
-
 import lower_bigint.{RT_SYM_BI, has_bigint_reloc};
-
 import mop_verify.{verify_meets_with_relocs};
-
 import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
-
 import regalloc.{arm64_regalloc_cfg};
 
 /// Checks whether ASCII substring [needle] occurs anywhere inside byte buffer [hay].

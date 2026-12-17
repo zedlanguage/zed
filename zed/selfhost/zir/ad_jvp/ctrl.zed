@@ -8,35 +8,20 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/ctrl.rs.
 
 import zir.ad_jvp.analyze.{collect_target_funcs};
-
 import zir.ad_jvp.analyze_kink.{analyze_kink_propagation};
-
 import zir.ad_jvp.analyze_state.{check_no_state_tokens};
-
 import zir.ad_jvp.clone_math.{clone_region_verbatim};
-
 import zir.ad_jvp.ctrl_nodes.{translate_node};
-
 import zir.ad_jvp.ctrl_predeclare.{predeclare_jvp_funcs, predeclare_math_clones};
-
 import zir.ad_jvp.ctrl_results.{build_region_dual_results};
-
 import zir.ad_jvp.jvp_emit.{jb_finish, jb_has_err, jb_set_entry, jb_set_region_results};
-
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_return};
-
 import zir.validate.{validate_module};
-
 import zir.ad_jvp.state.{JvpState, RegionDualMode, StateRes, VerbatimRegionJob, jvp_state_init};
-
 import zir.ad_jvp.types.{ImpureNodeErr, JvpConfig, JvpError, JvpResult, JvpRunRes, JvpUnitRes, OptJvpError};
-
 import zir.arr.{OptInt};
-
 import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import span.types.{span_synthetic};
 
 /// Entry point shared by `jvp_module` and `jvp_function`.

@@ -1,21 +1,13 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_fresh, heap_release_live, rt_heap_live_objects};
-
 import rt.heap_pam_seq.{heap_alloc_pam_seq};
-
 import rt.interval_set.{heap_interval_set_slice};
-
 import rt.interval_set_ops.{heap_interval_set_from_words_owned};
-
 import rt.owned_core.{heap_wrap_allocated};
-
 import rt.pvec.{heap_alloc_pvec};
-
 import rt.tests.probe_util_join_parts.{push_ints};
-
 import rt.text_ws.{utf8_bytes};
-
 import rt.word.{word_int};
 
 /// Builds a collection, then checks the owned result through the same or a different heap.

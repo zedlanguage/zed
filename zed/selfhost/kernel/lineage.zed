@@ -7,11 +7,8 @@
 //! Mirrors: crates/zed-kernel/src/lineage.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId};
-
 import kernel.keypath.{
   FactAddr,
   KeyPath,
@@ -24,7 +21,6 @@ import kernel.keypath.{
   opt_keypath_none,
   origin_new,
 };
-
 import kernel.lineage_key.{
   FailureAddrRec,
   fact_addr_struct_key,
@@ -33,9 +29,7 @@ import kernel.lineage_key.{
   sort_dedup_keypaths,
   sort_fact_addrs,
 };
-
 import kernel.value_types.{ValArena};
-
 import span.types.{span_synthetic};
 
 /// Monomorphic optional `SymId` for failure atom tagging on [LineageEntry].

@@ -9,15 +9,10 @@ import verify.proof_replay.cache_key.{
   proof_cache_key_digest,
   proof_cache_key_is_canonical,
 };
-
 import verify.proof_replay.codec.{proof_artifact_digest};
-
 import verify.proof_replay.context.{ReplayContext};
-
 import verify.proof_replay.dispatch.{replay_single_witness};
-
 import verify.proof_replay.pin.{verify_proof_pin};
-
 import verify.proof_replay.types.{
   ProofCacheKey,
   ProofSubjectBinding,
@@ -28,11 +23,8 @@ import verify.proof_replay.types.{
   ZedProofArtifact,
   witness_block_digest,
 };
-
 import verify.grade.{Grade, grade_min};
-
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_cmp, digest_eq};
 
 /// Validates canonical witness ordering and BLAKE3 digests, indexing witnesses by hex digest.

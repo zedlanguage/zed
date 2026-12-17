@@ -5,19 +5,12 @@
 //! hiding/restoration of `#induction` guards, and monotonic `Grade` lowering.
 
 import verify.proof_kernel.context.{LawContext};
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr, ProofVal, expr_binary, expr_bool, expr_unary};
-
 import verify.proof_kernel.expr_ops.{expr_eq};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_kernel.linear_bind.{is_nonneg_guard};
-
 import verify.proof_kernel.term.{CaseArm, ChainKind, LawId, ProofTerm};
-
 import intern.interner.{SymId};
-
 import verify.grade.{Grade, grade_min};
 
 /// One hypothesis entry stored inside a digest bucket with multiplicity count.

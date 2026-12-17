@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/iter_drop.rs
 
 import rt.heap_raw.{DropTelemetry, RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_get, object_layout};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.iter_drop_raw.{
   IntrusiveDropQueue,
   dealloc_dead_node,
@@ -16,9 +14,7 @@ import rt.iter_drop_raw.{
   layout_on_cycle,
   read_indexed_child_word,
 };
-
 import rt.rc_fast.{try_dec_rc_atomic_fast};
-
 import rt.word.{Word, word_is_scalar, word_unit};
 
 /// Frees a dead strictly acyclic leaf slot directly and updates [DropTelemetry].

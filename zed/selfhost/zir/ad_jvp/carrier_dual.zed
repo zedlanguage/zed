@@ -4,11 +4,8 @@
 //! stack (zero native recursion).
 
 import zir.ad_jvp.carrier.{dual_function_zir_type};
-
 import zir.ad_jvp.shared_ty.{record_field_names, split_tail_types, zip_rec_fields};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import intern.interner.{SymId, sym_id};
 
 /// Explicit work frame for iterative higher-order primal function dualization.

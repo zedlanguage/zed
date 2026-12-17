@@ -4,39 +4,22 @@
 //! Mirrors: crates/zed-check/src/match_pat.rs
 
 import check.lit.{e_invalid_range, parse_int_lexeme};
-
 import check.s5b_core.diag_helpers.{e_duplicate_field, e_unknown_field};
-
 import check.s5b_core.env.{TypeEnv, env_push_diag};
-
 import check.s5b_core.types_base.{StructFieldInfo};
-
 import diag.model.{diag_error};
-
 import domains.bound.{Bound};
-
 import domains.interval.{iv_closed};
-
 import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_pat};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import types.arena_ctors.{arena_int_interval};
-
 import types.arena_node.{TypeId};
-
 import types.union.pat.{PatNode};
 
 /// Dummy struct field used as `#outOfBounds` fallback.

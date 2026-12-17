@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc_hash/scan.rs
 
 import check.obligations.call_loc_hash.defaults.{fn_default_meta_from_params, has_annot, peel_annots};
-
 import check.obligations.call_loc_hash.effect_scope.{collect_indexed_exprs};
-
 import check.obligations.call_loc_hash.env.{DiagFnIndex};
-
 import check.obligations.call_loc_hash.scan_refs.{
   FnOwner,
   TopClass,
@@ -17,7 +14,6 @@ import check.obligations.call_loc_hash.scan_refs.{
   top_class_empty,
   unit_scan_new,
 };
-
 import check.obligations.call_loc_hash.scan_step.{
   ScanTask,
   push_annot_arg_tasks,
@@ -25,13 +21,9 @@ import check.obligations.call_loc_hash.scan_step.{
   push_struct_default_tasks,
   run_scan,
 };
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId};
 
 /// Registers one top-level callable (`function` or `method`) into [top].

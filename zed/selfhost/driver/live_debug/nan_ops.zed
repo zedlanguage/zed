@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-driver/src/live_debug/nan_ops.rs
 
 import driver.live_eval.interp_ctrl.{topo_pack_csr_edges, topo_run_kahn_csr};
-
 import ds.id.{fill_ints, set_int};
-
 import num.convert_cast.{f64_to_int_trunc, int_to_f32_round_bits, int_to_f64_round};
-
 import num.float.{
   CANON_F32_NAN_BITS,
   F32_POS_INF_BITS,
@@ -18,19 +15,12 @@ import num.float.{
   f64_scale_pow2,
   f64_to_bits,
 };
-
 import num.float.pow.{float_pow_int};
-
 import num.int.{int_from_zed, int_to_zed};
-
 import rt.word_atoms.{canon_nan_bits, mask_u64, u64_bits_to_i64};
-
 import zir.arr.{get_int};
-
 import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// IEEE 754 binary64/binary32 bit-layout shifts, masks, and exponent biases.

@@ -12,7 +12,6 @@
 //! $C = 256$.
 
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.extract.dag_ops.{
   CycleGuardState,
   all_children_settled,
@@ -24,17 +23,11 @@ import opt.egraph.extract.dag_ops.{
   marginal_cost_candidate,
   marginal_cost_current,
 };
-
 import opt.egraph.extract.knuth.{KnuthSolution, materialize_dag, run_knuth_dijkstra};
-
 import opt.egraph.extract.knuth_snap.{ExtractSnapshot, build_snapshot};
-
 import opt.egraph.extract.model.{DefaultCostModel, ExtractConfig, ex_err_is_ok, ex_err_no_acyclic};
-
 import opt.egraph.extract.model_dag.{ExtractResult, extracted_dag_empty};
-
 import ds.id.{set_int};
-
 import zir.arr.{get_int, sorted_contains_int};
 
 /// Searches alternative admissible nodes in class [c_idx] for a strictly cheaper cycle-free swap.

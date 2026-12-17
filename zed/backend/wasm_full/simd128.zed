@@ -10,9 +10,7 @@ import consts.{WASM_OP};
 local SIMD_V128_BYTES = 16;
 
 import opcodes_ext.{SIMD_OP};
-
 import leb128.{append_bytes, decode_hex_bytes, push_f64_bits_le, push_uleb_unchecked};
-
 import sections.{
   VAL_F64,
   VAL_I32,

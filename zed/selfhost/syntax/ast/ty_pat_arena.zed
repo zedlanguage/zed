@@ -6,11 +6,8 @@
 //! push and lookup is `$O(1)$` expected plus the cost of appending to the per-type list.
 
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{TypeId};
-
 import syntax.ast.ty_pat_refine.{BracketRefineItem, TypeWhereRefine};
 
 /// Updates the recorded source span of a type node.

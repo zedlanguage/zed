@@ -14,7 +14,6 @@ import verify.discharge.poly_core.{
   poly_var,
   poly_zero,
 };
-
 import verify.proof_kernel.expr.{ProofExpr};
 
 /// Binary polynomial operation scheduled on the normalization worklist.

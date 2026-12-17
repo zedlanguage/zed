@@ -10,7 +10,6 @@
 //! $O(\log n)$ per push and pop.
 
 import ds.id.{set_int};
-
 import zir.arr.{get_int};
 
 /// Flat binary min-heap keyed lexicographically by `(cost, node_idx)`.

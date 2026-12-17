@@ -14,7 +14,6 @@ import codegen.approx_math.types.{
   f64_is_finite,
   float_kind_unit_roundoff,
 };
-
 import codegen.s1_core.target_info.{TargetKind};
 
 /// Precomputed uniform piecewise-linear (PWL) LUT packed as interleaved `[y0_i, dy_i]`.

@@ -6,33 +6,19 @@
 //! Mirrors: crates/zed-check/src/elab/lower_coll_part_win.rs
 
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.remap.{RemapClause};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.keypath.{keypath_root, origin_with_span, value_keypath_derived};
-
 import zir.remap.{ReindexEmitSpec};
-
 import zir.remap_emit.{builder_emit_reindex};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr_remap_key.{CheckedRemapExpr, OutKeySpec, build_key_lambda, build_val_lambda};
-
 import check.elab.lower_expr_step.{ZirLowerer, pop_val};
-
 import check.elab.lower_remap.{lower_cert_to_zir};
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.s4_core.plan_types.{synthesize_identity_cert};
 
 /// Completion frame for surface `Expr::Remap` ZIR lowering.

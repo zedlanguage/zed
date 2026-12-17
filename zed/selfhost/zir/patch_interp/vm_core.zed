@@ -18,13 +18,9 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{IdSpan, id_span_empty};
-
 import zir.patch_eval.val.{sorted_set_contains};
-
 import zir.patch_interp.prims.{eval_prim};
-
 import zir.patch_interp.types.{
   InterpAtomMap,
   VmClosure,
@@ -35,13 +31,9 @@ import zir.patch_interp.types.{
   vm_map_get,
   vm_val_sentinel,
 };
-
 import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
-
 import span.types.{span_synthetic};
-
 import intern.interner.{sym_id};
-
 import num.int.{I64_MAX, I64_MIN};
 
 /// Iteration counter and body region tracked for an active `Theta` loop frame.

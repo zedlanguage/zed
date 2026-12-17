@@ -6,9 +6,7 @@
 //! stay concise and well within the file-size budget.
 
 import ds.id.{u32_max};
-
 import span.types.{Span, span_int_to_dec, span_new};
-
 import syntax.diag.{
   SyntaxDiag,
   SyntaxRepair,
@@ -16,7 +14,6 @@ import syntax.diag.{
   syntax_repair_single,
   syntax_repair_with_safety,
 };
-
 import syntax.error.{SyntaxError, error_hex_upper4, syntax_error_display, syntax_error_span};
 
 /// Builds an error diagnostic with one primary label and at most one note.

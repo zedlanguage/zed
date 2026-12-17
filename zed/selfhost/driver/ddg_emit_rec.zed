@@ -8,27 +8,16 @@ import driver.ddg_emit_disjoint.{
   extract_disjoint_write_witnesses_impl,
   upgrade_rec_cert_with_thetas,
 };
-
 import driver.s1_core.types.{RecEffectScc, RecEffectsTable};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import verify.termination.{TerminationCert, TerminationMemberSpec};
-
 import verify.termination_zir_ctx_api.{verify_termination_certs_against_zir};
-
 import verify.trace_order_types.{DisjointWriteWitness};
-
 import zir.arr.{concat_ints};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Unique-by-name function index entry `(fid, arity)` or `#ambiguous`.

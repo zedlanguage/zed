@@ -12,7 +12,6 @@
 //! `decode_aux`, `decode`, `codec_write`, and `codec`).
 
 import verify.proof_kernel.check.{proof_kernel_verify};
-
 import verify.proof_kernel.codec.{
   decode_proof_term,
   encode_proof_term,
@@ -20,7 +19,6 @@ import verify.proof_kernel.codec.{
   proof_term_digest,
   proof_term_hash_tag,
 };
-
 import verify.proof_kernel.context.{
   LawContext,
   LawRegOut,
@@ -34,19 +32,12 @@ import verify.proof_kernel.context.{
   max_eval_points,
   theorem_hash_tag,
 };
-
 import verify.proof_kernel.error.{ProofError};
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_kernel.term.{LawId, ProofTerm, ReflectProc};
-
 import verify.cert_error.{CertError};
-
 import intern.interner.{SymId};
-
 import hash.digest.{Digest};
 
 /// Hard ceiling on total finite-domain points evaluated by one `#eval` (`65_536`).

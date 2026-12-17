@@ -10,19 +10,14 @@
 //!   digest to Rust `opt_strategy_digest()`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import opt.strategy.catalog.{survey_digest};
-
 import opt.strategy.complexity_floor.{
   AlgebraicRewriteKind,
   canonical_opt_complexity_floor,
   validate_complexity_floor,
 };
-
 import opt.strategy.opt_plan_data.{opt_pipeline_for_mode, opt_stage_descriptor};
-
 import opt.strategy.opt_plan_types.{
   OptPhase,
   OptStageDescriptor,
@@ -39,11 +34,8 @@ import opt.strategy.opt_plan_types.{
   opt_strategy_mode_eq,
   opt_strategy_mode_tag,
 };
-
 import opt.strategy.proof_unlocks.{proof_catalog_digest};
-
 import opt.strategy.proof_unlocks_types.{optimization_unlock_index};
-
 import opt.strategy.types.{PassComplexity, classical_pass_index, pass_complexity_max, pass_complexity_tag};
 
 /// Returns the canonical BLAKE3 domain tag for [opt_strategy_digest].

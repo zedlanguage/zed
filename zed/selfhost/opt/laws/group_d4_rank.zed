@@ -5,9 +5,7 @@
 //! `affine_reindex_params`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed directly over live `ZirModule`.
 
 import opt.laws.clone.{node_span};
-
 import opt.laws.group_b2.{b2_const_i64};
-
 import opt.laws.group_d4.{
   fire_substitute,
   input_const_i64,
@@ -17,9 +15,7 @@ import opt.laws.group_d4.{
   sort_flag_has_key_fn,
   sort_flag_reverse_only,
 };
-
 import opt.laws.guards.{debug_filter_allows, is_pure_total_lambda_val};
-
 import opt.laws.index.{
   ModuleIndex,
   RegionNodePair,
@@ -28,7 +24,6 @@ import opt.laws.index.{
   idx_producer,
   idx_remap_of,
 };
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -37,17 +32,11 @@ import opt.laws.index_batch.{
   batch_mark_dead,
   batch_resolve,
 };
-
 import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
 
 /// Law 27 (`RankPassBijection`): `ELIDE_NOOP` sorts, double reverses, and inverse affine reindexes cancel.

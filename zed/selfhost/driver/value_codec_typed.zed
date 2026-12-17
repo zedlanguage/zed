@@ -6,7 +6,6 @@
 //! 1-to-1 over live `types.arena_node`, `kernel.value_types`, and `rt.heap_coll`.
 
 import driver.s2_core.types.{DriverError};
-
 import driver.value_codec_typed_rt.{
   decode_range_body_impl,
   values_bit_identical_impl,
@@ -14,13 +13,9 @@ import driver.value_codec_typed_rt.{
   write_interval_set_surface_impl,
   write_range_surface_impl,
 };
-
 import kernel.value_ord_traits.{val_eq};
-
 import kernel.value_types.{ClosedI64, FamilyEntry, IntRange, ValArena, ValId, val_get, val_is_atom};
-
 import rt.heap_coll.{RangeBody};
-
 import types.arena_node.{TypeArena, TypeId, TypeNode, arena_get, record_type_field, type_id_eq};
 
 /// Sequence container classification derived from a static `TypeId`.

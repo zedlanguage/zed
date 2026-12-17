@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled.rs
 
 import codegen.s2_core.wavefront.{SkewSchedule2D};
-
 import codegen.strategy.profiles.{target_profile};
-
 import codegen.strategy.targets.{TargetKind, scheduler_allows_cpu_threads};
-
 import rt.wavefront_tile.{
   TileRegion,
   classify_tile_region,
@@ -17,13 +14,9 @@ import rt.wavefront_tile.{
   tile_spec_new,
   wavefront_min_work_quantum,
 };
-
 import zir.ddg_rank.{DdgEdgeRank};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind};
 
 /// Target and threading policy controlling automatic 2D tiled wavefront dispatch.

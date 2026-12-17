@@ -6,7 +6,6 @@
 //! `crates/zed-domains/src/injective.rs`.
 
 import domains.injective.bit_swizzle.{is_diagonal_identity_basis};
-
 import domains.injective.types.{
   EdgeInvertibility,
   InjectivityWitness,
@@ -16,11 +15,8 @@ import domains.injective.types.{
   WitnessVal,
   injectivity_catalog_version,
 };
-
 import domains.shapes.ext_dom.{DomainRefusal, iv_as_singleton};
-
 import domains.units.ext_num.{int_pow2};
-
 import domains.units.ext_rat.{Rat, rat_eq, rat_zero};
 
 /// Default CRT modulus bit-width bound matching Rust `zed_num::DEFAULT_CRT_MAX_BITS` (`4096`).

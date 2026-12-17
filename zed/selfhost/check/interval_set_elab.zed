@@ -4,32 +4,21 @@
 //! Mirrors: crates/zed-check/src/interval_set_elab.rs
 
 import check.interval_set.{extract_or_pat_spec};
-
 import check.s5b_core.types_base.{CollectionOp};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{PatId};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.interval_set.{
   TestIntervalSetSpec,
   interval_set_make_magic,
   test_interval_set_encode,
   test_interval_set_with_constant_time,
 };
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Encoded kernel term representation for interval-set lowering.

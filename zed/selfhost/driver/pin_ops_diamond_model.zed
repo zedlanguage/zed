@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/pin_ops_diamond_model.rs (`R9-02c/ecosys-audit`, `design/03-06`).
 
 import driver.s2_core.text.{str_find_byte_from};
-
 import hash.digest.{Digest, digest_eq};
-
 import resolve.deps.text.{
   byte_hex,
   int_to_str,
@@ -16,9 +14,7 @@ import resolve.deps.text.{
   str_join,
   str_split_once_byte,
 };
-
 import resolve.pins_hash.{PackageByteEntry, hash_package_byte_entries};
-
 import resolve.pins_model.{PinFile, PinParseError};
 
 /// ASCII and hex constants for `<pkg>@<hash8>` parsing and prefix checks.

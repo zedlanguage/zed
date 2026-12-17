@@ -18,21 +18,13 @@ import opt.cross_fn_fuse_ir.ir_util.{
   rewrite_value_in_regions,
   topo_reorder_region,
 };
-
 import opt.cross_fn_fuse_ir.types.{NO_IDX, default_func_def};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule, zir_edge_fact, zir_else_arms, zir_node_span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_new};
 
 /// Pending child-region copy job on the iterative clone worklist.

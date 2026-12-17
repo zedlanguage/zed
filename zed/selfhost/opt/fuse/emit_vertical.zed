@@ -13,7 +13,6 @@
 //!   `budget_hit` ONLY when a real vertical fusion opportunity exists.
 
 import ds.id.{fill_bools};
-
 import opt.fuse.analyze_types.{
   CountedLoop,
   ModuleFuseView,
@@ -25,13 +24,9 @@ import opt.fuse.analyze_types.{
   loop_role_is_order_independent,
   loop_role_preserves_unique_reuse,
 };
-
 import opt.fuse.emit_common.{close_guarded_theta, open_guarded_theta};
-
 import opt.fuse.emit_source.{emit_source_elem, emit_source_setup, source_kind_of};
-
 import opt.fuse.emit_stages.{emit_pipeline_body};
-
 import opt.fuse.emit_vertical_chain.{
   ProducerChain,
   collect_producer_chain,
@@ -39,25 +34,15 @@ import opt.fuse.emit_vertical_chain.{
   loop_len_and_guard_exclusive,
   mark_claimed,
 };
-
 import opt.fuse.emit_vertical_high.{FuseTryOut, empty_pending_fusion, try_fuse_high_consumer};
-
 import opt.fuse.guards.{fusion_budget};
-
 import opt.fuse.types.{FuseConfig, PendingFusion};
-
 import opt.laws.clone.{node_span};
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.index_batch.{RewriteBatch, batch_is_dead, batch_mark_dead, batch_resolve, batch_substitute};
-
 import verify.cert.{BuilderKind};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Output returned by [run_vertical_fusion_sweep].

@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/fact_wave/dag_wave.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id as dsid;
-
 import zir.arr.{get_int};
-
 import stage.dag_cycle.{walk_wto_scc_members};
-
 import stage.fact_wave.{FactWaveError};
-
 import stage.fact_wave.dag_wave_guards.{NormalizedWave, WaveBudget, wave_budget_tick, wave_seed_fallback};
-
 import stage.fact_wave.scc_linear.{solve_dirty_subgraph_sccs, solve_scc_facts_linear};
-
 import stage.p2_core.check_types.{FactSummary, fact_summary_empty, fact_summary_join};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,
@@ -27,7 +19,6 @@ import stage.p2_core.dag_types.{
   compile_dag_add_node,
   compile_dag_new,
 };
-
 import stage.pe_barrier.{pe_barrier_run, pe_barrier_scheduler_new};
 
 /// Single-wave execution statistics confirming barrier quiescence (`quiescence_ok == true`).

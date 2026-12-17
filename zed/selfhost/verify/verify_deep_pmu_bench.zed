@@ -1,13 +1,9 @@
 //! Hardware-PMU `1x -> 8x` scaling benchmarks for `zed/selfhost/verify/**` `O(n^2) -> O(n)` & `RC=1` fixes.
 
 import intern.interner.{sym_id};
-
 import verify.discharge.expr_ops.{pe_binary, pe_int, pe_var};
-
 import verify.discharge.rung2_decide.{contains_nonlinear_poly};
-
 import verify.egraph_verify.sort_uf.{sort_uf_new, sort_uf_set_class, sort_uf_union};
-
 import verify.proof_kernel.expr.{ProofExpr};
 
 /// Builds a left-nested addition chain of length [n].

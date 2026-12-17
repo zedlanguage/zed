@@ -7,24 +7,17 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/ctrl_nodes.rs.
 
 import zir.ad_jvp.carrier.{dual_result_types};
-
 import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
-
 import zir.ad_jvp.ctrl_results.{unpack_callable_outputs};
-
 import zir.ad_jvp.jvp_emit.{jb_expect_1, jb_latch_err, jb_module};
-
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_apply};
-
 import zir.ad_jvp.math.{emit_math_call_jvp};
-
 import zir.ad_jvp.shared.{
   ScalarCarrier,
   jvp_math_catalog_lookup_func,
   scalar_carrier_of,
   type_has_atom_union,
 };
-
 import zir.ad_jvp.state.{
   JvpState,
   StateRes,
@@ -33,19 +26,12 @@ import zir.ad_jvp.state.{
   jvp_lookup_dual,
   jvp_record_dual,
 };
-
 import zir.ad_jvp.types.{MalformedOperandErr, jvp_config_not_diff_atom};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.arr.{OptInt};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ir_ops.{ApplyTarget};
-
 import span.types.{Span};
 
 /// Translates direct (math-catalog or user function) and indirect closure calls.

@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/scan/carrier.rs
 
 import domains.finite_set.{fs_len};
-
 import domains.interval.{iv_as_singleton};
-
 import domains.product.{IntDomain, idom_contains};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops_union.{arena_union};
-
 import zir.scan_types.{ScanScalarCarrier, scan_scalar_carrier_tag};
-
 import zir.scan_validate_types.{MAX_FSM_STATES};
 
 /// Worklist step for iterative [finite_state_cardinality].

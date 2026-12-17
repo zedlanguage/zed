@@ -4,9 +4,7 @@
 //! Mirrors the shape-rule functions of `crates/zed-domains/src/shapes/ops.rs`.
 
 import domains.shapes.errors.{ShapeError, shape_res_is_ok};
-
 import domains.shapes.expr.{aff_const};
-
 import domains.shapes.shape_type.{
   ShapeAxis,
   TensorShape,
@@ -16,11 +14,8 @@ import domains.shapes.shape_type.{
   shape_transpose_2m,
   shape_validate_static_nonneg,
 };
-
 import domains.shapes.size_expr.{SizeExpr, size_as_const, size_display, size_from_int};
-
 import domains.shapes.unify.{ShapeUnifier, sol_resolved_const, unifier_solve, unifier_unify_size};
-
 import domains.units.ext_num.{int_to_dec};
 
 /// Appends axes `src[from..]` onto [dst] in place.

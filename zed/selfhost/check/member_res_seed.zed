@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-check/src/member_res.rs (origin seeding helpers)
 
 import check.member_res.{MemberOriginState};
-
 import check.s5b_core.env.{TypeEnv};
-
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_decl_def, lookup_type_resolution};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -25,11 +18,8 @@ import syntax.ast.{
   arena_stmt_count,
   arena_stmt_span,
 };
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Looks up a binder `DefId` in [env] by `(sym, span)`.

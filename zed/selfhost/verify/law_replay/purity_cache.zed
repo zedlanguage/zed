@@ -6,25 +6,17 @@
 //! with the node/primitive classifiers in `verify.law_replay.purity_classify`.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import verify.law_replay.guards_core.{static_failure_atom, type_admits_atom};
-
 import verify.law_replay.index_core.{ReplayIndex};
-
 import verify.law_replay.keypath.{ReplayPurityCache, purity_cache_empty, purity_cache_update_node_purity};
-
 import verify.law_replay.purity_classify.{
   for_each_child_region_ids,
   node_pure_total_with_table,
   outer_lambda_bodies_of_node,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{ZirModule};
 
 /// Pushes unvisited region IDs from [rids] onto DFS [stack] with `expanded = false`.

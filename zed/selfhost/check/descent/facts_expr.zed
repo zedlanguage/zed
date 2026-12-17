@@ -10,29 +10,17 @@ import check.descent.facts_expr.alloc_ops.{
   is_fold_eligible_ty,
   is_heap_allocating_method_name,
 };
-
 import check.descent.facts_pat.{is_finite_collection_ty};
-
 import check.s3_core.env.{ResolvedView, rv_decl_def, rv_def, rv_expr_resolution};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{CallArg, Param, StringPart};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.remap.{remap_child_exprs};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Classification of a built-in method call for termination and `@preallocated` tracking.

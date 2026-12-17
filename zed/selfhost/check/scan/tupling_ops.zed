@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/scan/tupling.rs
 
 import check.s3_core.env.{CheckInputs, rv_expr_resolution};
-
 import check.scan.ast_util.{
   AccRef,
   LocalSubst,
@@ -15,25 +14,15 @@ import check.scan.ast_util.{
   local_subst_new,
   unwrap_trivial_block,
 };
-
 import check.scan.ast_walk.{push_expr_children_full};
-
 import check.scan.carrier.{scalar_carrier_of_type};
-
 import check.scan.types.{ScanRefusalReason};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import zir.scan_plan.{AssociativeCombiner, ScanIdentity};
-
 import zir.scan_types.{ScanScalarCarrier};
 
 /// Schema for one top-level accumulator slot in a tuple or record state.

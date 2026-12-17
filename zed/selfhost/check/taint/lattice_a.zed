@@ -8,7 +8,6 @@
 //! zero `BigInt` allocations.
 
 import check.shared_s1.arr.{s1_sort_strs};
-
 import ds.bit_ops.{bs_word_mask, bs_word_not, bs_word_popcount};
 
 /// ASCII byte for hash (`#`).

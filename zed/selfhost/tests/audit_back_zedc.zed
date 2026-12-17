@@ -1,21 +1,13 @@
 //! Regression tests for confirmed `zed/selfhost/zedc/` bugs (ZC-01..ZC-03).
 
 import domains.product.{idom_top};
-
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{byte_pos_new, file_id_new, span_new};
-
 import syntax.ast.{arena_alloc_decl, arena_alloc_type, arena_new};
-
 import syntax.ast.decl_item.{DeclStruct, StructFieldTyped};
-
 import zedc.abi_and_proof.c_export.{c_type_arena_new};
-
 import zedc.abi_and_proof.c_spec_structs.{lower_all_structs_topo};
-
 import zedc.abi_and_proof.c_spec_types.{lower_spec_ctx_new};
-
 import zedc.info_and_test.hardening_probe.{int_boundary_samples};
 
 /// ZC-01: Self-referential value struct `struct Node { next: Node }` must be rejected as a cycle.

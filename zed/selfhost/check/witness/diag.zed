@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/witness/diag.rs
 
 import diag.model.{DerivationStep, DiagCode, DiagDoc, derivation_step_new, label_primary};
-
 import diag.repair.{RepairOption, repair_single, repair_with_safety};
-
 import domains.injective.types.{
   CatalogEntry,
   CollisionCounterexample,
@@ -14,11 +12,8 @@ import domains.injective.types.{
   WitnessVal,
   catalog_entry_number,
 };
-
 import ds.id.{int_to_str};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
 
 /// Stable diagnostic code: concrete key collision proved on a remap key map.

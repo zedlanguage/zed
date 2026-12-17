@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/rec_effects_proof.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{ExprId};
-
 import verify.termination.{
   AffineMeasure,
   CombinatorSiteWitness,
@@ -26,17 +22,11 @@ import verify.termination.{
   TermCallEdge,
   TerminationProofWitness,
 };
-
 import zir.arr.{get_int};
-
 import stage.p2_core.arr.{pack_u32_pair};
-
 import stage.p2_core.check_types.{DefTerminationVerdict, IterationOrder, LexRankLevel, LexRankSlot};
-
 import stage.rec_effects_affine.{extract_affine_measure};
-
 import stage.rec_effects_ast.{DeclCertInfo};
-
 import stage.rec_effects_witness.{
   CallSiteFacts,
   build_loop_numeric_witness,

@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_loop_ops.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{
   EdgeFact,
   domain_summary_from_interval,
@@ -17,15 +14,10 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_bind_def, zir_emit_const, zir_emit_prim, zir_expr_fact};
-
 import check.elab.lower_gen_parse.{ParsedLoopBody};
-
 import check.s4_core.plan_types.{GenLoopPlan};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
 
 /// Step increment constant `1` for generation loop step counters.

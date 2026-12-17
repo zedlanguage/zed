@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-driver/src/agent_edit_member.rs
 
 import check.member_res.{MemberResTable, MemberResolution, member_res_table_get};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.sort.{ByteEdit};
-
 import driver.s1_core.text.{str_ends_with};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.model.{DefId, DefInfo, Namespace};
-
 import resolve.scope_graph.{ScopeGraph, capture_conflict_as_str};
-
 import resolve.scope_graph_capture.{would_capture_rename};
-
 import syntax.ast.ids.{ExprId};
 
 /// Module constant/helper `ASCII_TAB`.

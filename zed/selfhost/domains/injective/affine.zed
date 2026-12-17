@@ -5,7 +5,6 @@
 //! Mirrors `crates/zed-domains/src/injective/affine.rs` in pure `SyntaxMode::DotAssign` Zed.
 
 import domains.injective.affine_gain.{solve_two_var_local};
-
 import domains.injective.affine_peel.{
   AffineRow,
   AffineTerm,
@@ -15,13 +14,9 @@ import domains.injective.affine_peel.{
   peel_degree_one_rows,
   row_terms_at,
 };
-
 import domains.injective.eval.{default_witness_vec, pick_two_ints_with_diff};
-
 import domains.injective.eval_verify.{opt_collision_none, set_witness_at, verify_collision_pair};
-
 import domains.injective.packing_stride.{OptOutcome, opt_outcome_is_none};
-
 import domains.injective.types.{
   CheckMode,
   EdgeInvertibility,
@@ -33,13 +28,9 @@ import domains.injective.types.{
   check_mode_wants_collision,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{opt_domain_refusal_none, opt_domain_refusal_some};
-
 import domains.shapes.ext_dom.{refusal_coupled_dense};
-
 import domains.units.ext_intern.{uf_find, uf_new, uf_union};
-
 import domains.units.ext_num.{int_to_dec};
 
 /// Constructs a proven Catalog Entry 8 (`#fullColumnRankAffine`) witness.

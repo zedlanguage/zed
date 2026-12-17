@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/rec_fold.rs
 
 import check.rec_fold.elab_shape.{build_rec_shape_graph, ordered_rec_call_sources};
-
 import check.rec_fold.fold.{check_rec_fold};
-
 import check.rec_fold.index.{ensure_rec_fold_indexed, resolve_receiver_target, split_receiver_atoms};
-
 import check.rec_fold.index_build.{RecFoldTable, decl_type_params, rec_fold_table_new};
-
 import check.rec_fold.map.{check_rec_map};
-
 import check.rec_fold.types.{
   E_REC_FOLD_ALG_MISMATCH,
   E_REC_FOLD_INELIGIBLE,
@@ -20,9 +15,7 @@ import check.rec_fold.types.{
   E_REC_MAP_INELIGIBLE,
   split_loose_atoms,
 };
-
 import check.s3_core.coll_shape.{extract_collection_shape};
-
 import check.s3_core.env.{
   CallSite,
   CheckEnv,
@@ -31,19 +24,12 @@ import check.s3_core.env.{
   check_env_new,
   resolved_view_empty,
 };
-
 import intern.interner.{interner_intern, interner_new, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr, arena_new};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_atom};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
 
 /// Output of [try_check_rec_fold_or_map].

@@ -18,11 +18,8 @@ import codegen.strategy.catalog.{
   mlir_default_pipeline,
   proof_impact_tag,
 };
-
 import codegen.strategy.targets.{BackendKind, backend_kind_tag};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_with_domain};
 
 /// Constructs a [PassDescriptor] from its 9 explicit metadata fields.

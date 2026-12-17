@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-opt/src/rc_specialize/clone.rs
 
 import intern.interner.{SymId};
-
 import opt.vectorize.loop_plan_core.{push_child_regions};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -26,9 +21,7 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Internal return record for recursive region cloning.

@@ -9,9 +9,7 @@
 //! Mirrors: crates/zed-opt/src/codec_fuse/graph.rs, crates/zed-opt/src/codec_fuse/scan.rs.
 
 import opt.carrier_fuse_guards.{NO_IDX, RejectReason};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// File-local numeric constants.

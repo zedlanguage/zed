@@ -17,9 +17,7 @@ import libzed.codec.archive.{
   archive_unpack_auto,
   detect_archive,
 };
-
 import libzed.codec.archive_base.{ArchiveEntry, ArchiveLimits, archive_limits_default, archive_validate_path};
-
 import libzed.codec.compress.{
   COMP_BZIP2,
   COMP_GZIP,
@@ -28,7 +26,6 @@ import libzed.codec.compress.{
   comp_encode,
   detect_compression,
 };
-
 import libzed.codec.crc.{crc32_ieee};
 
 /// Re-exports `libzed.codec.crc::crc32_ieee` over [data].

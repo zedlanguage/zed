@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call/elf_note.rs
 
 import codegen.c_abi.target.{Endianness};
-
 import codegen.ffi_call.error.{FfiCallError};
-
 import codegen.s1_core.bytes_util.{
   bytes_eq,
   push_bytes,
@@ -15,9 +13,7 @@ import codegen.s1_core.bytes_util.{
   read_u16_le,
   read_u32_le,
 };
-
 import codegen.s1_core.str_util.{fmt_hex_u32, fmt_int};
-
 import hash.digest.{Digest, digest_from_bytes};
 
 /// Byte-packing masks, shifts, and radix multipliers for big-endian integer codecs.

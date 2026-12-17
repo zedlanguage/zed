@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-zir/src/theta_interp.rs
 
 import zir.theta_interp_ops.{RtVal, rt_items_to_theta, theta_to_rt, unpack_gen_state, unpack_locals_buf};
-
 import zir.theta_interp_node.{
   Frame,
   OptRtVal,
@@ -16,19 +15,12 @@ import zir.theta_interp_node.{
   region_at,
   step_node,
 };
-
 import zir.theta_lower_ir.{ThetaLoweredIr};
-
 import zir.theta.{theta_plan_max_checkpoint_level};
-
 import zir.theta_eval_types.{ThetaBreakTrigger, ThetaEvalInput, ThetaEvalResult, ThetaVal};
-
 import zir.theta_validate.{ThetaError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import num.int.{I64_MAX};
 
 /// Result of finishing a frame: continue with the new values and stack, or return the function result.

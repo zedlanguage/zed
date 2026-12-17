@@ -3,29 +3,17 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_reindex_bind.rs
 
 import hash.digest.{digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{node_inputs_or_empty};
-
 import verify.rec_fuse_check_precond_prim.{value_def_empty};
-
 import verify.rec_fuse_check_reindex_swizzle.{verify_bit_swizzle_body};
-
 import zir.arr.{get_int};
-
 import zir.hash.{alpha_hash_cert};
-
 import zir.ir.{ZirModule, zir_const_val};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.remap.{ZirInjectivityCert};
-
 import zir.remap_validate.{zir_cert_verify_structure};
 
 /// Symbolic affine expression `a * k + b`.

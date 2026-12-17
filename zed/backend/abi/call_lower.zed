@@ -8,9 +8,7 @@
 //! out-pointer).
 
 import consts.{ABI_GEOM, NO_REG};
-
 import spec.{AbiSpec, ISA_KIND};
-
 import util.{align_up, gi};
 
 /// Calling convention tags (`#c` external OS ABI vs `#fastcc` internal Zed ABI).

@@ -5,15 +5,10 @@
 //! Mirrors: crates/zed-driver/src/ad_lower.rs
 
 import driver.ad_lower_sym.{lower_symbolic_site_real};
-
 import driver.ad_lower_revolve.{RevolveCheckReport, simulate_revolve_schedule, verify_revolve_schedules};
-
 import driver.s2_core.types.{DriverError};
-
 import intern.interner.{StringInterner, SymId, interner_get, sym_id};
-
 import zir.ad_jvp.{jvp_func_of, jvp_function};
-
 import zir.ad_jvp.shared.{
   JvpKinkPolicy,
   JvpMathCatalog,
@@ -21,33 +16,19 @@ import zir.ad_jvp.shared.{
   jvp_math_catalog_from_module,
   jvp_math_catalog_lookup_op,
 };
-
 import zir.ad_jvp.types.{JvpConfig};
-
 import zir.ad_splice.{compact_module_funcs, extract_func_subgraph, splice_func_no_compact_seeded};
-
 import zir.ad_vjp.{gradient_function, vjp_function};
-
 import zir.ad_vjp.types.{CkptPolicyData, VjpConfig, VjpTapePolicy, vjp_result_vjp_func_of};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.linalg_ad_meta.{ZirAdSite};
-
 import zir.linalg_ad_meta_mod.{ad_helper_sym_seed, zir_has_pending_ad_sites};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
 
 /// Symbolic transform kind selected for a pending symbolic AD site.

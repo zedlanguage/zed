@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_body.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.zloop.{LoopBodyMode};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
-
 import check.elab.lower_gen_body_helpers.{
   bind_local_slot_val,
   break_level_map,
@@ -30,7 +23,6 @@ import check.elab.lower_gen_body_helpers.{
   primed_update_target_expr,
   reverse_ints,
 };
-
 import check.elab.lower_gen_branch.{
   GenTreeState,
   gen_tree_state_new_break,
@@ -38,21 +30,13 @@ import check.elab.lower_gen_branch.{
   resume_gen_tree_val,
   start_gen_tree,
 };
-
 import check.elab.lower_gen_branch.helpers.{TreeStep};
-
 import check.elab.lower_gen_loop_ops.{record_evaluated_init_val};
-
 import check.elab.lower_gen_parse.{BreakEntry, ParsedLoopBody};
-
 import check.elab.lower_gen_plan.{topo_sort_step_local_slots};
-
 import check.elab.lower_gen_tree.{commit_primed_val, find_gen_var_slot};
-
 import check.s4_core.plan_types.{GenLoopPlan};
-
 import check.s4_core.util.{get_int_or, set_bool_at};
-
 import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Sentinel invalid AST or slot handle.

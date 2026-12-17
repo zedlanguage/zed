@@ -4,26 +4,18 @@
 //! Mirrors: crates/zed-driver/src/middle_end/stream_fuse_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.guard.{ensure_proved_grade};
-
 import driver.s2_core.types.{DriverError};
-
 import hash.digest.{digest_zero};
-
 import verify.stream_fuse_check.{
   sf_compute_cert_digest,
   sf_compute_plan_digest,
   sf_validate_plan,
   sf_verify_cert,
 };
-
 import verify.stream_fuse_check_types.{StreamFuseAuditReport, StreamFuseCert, StreamFuseCheckError};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.stream_ir.{StreamPlan};
-
 import zir.validate.{validate_module};
 
 /// Summary counters returned by [run_stream_fuse_pass] (`StreamFusePassReport`).

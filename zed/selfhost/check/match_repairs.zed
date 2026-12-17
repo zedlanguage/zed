@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/match_repairs.rs
 
 import diag.repair.{RepairOption, repair_apply, repair_single, repair_with_safety};
-
 import span.types.{BytePos, Span, span_new};
-
 import syntax.ast.{AstArena, arena_expr_span, arena_pat_span};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.ast.ids.{PatId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
 /// ASCII byte for comma (`,`).

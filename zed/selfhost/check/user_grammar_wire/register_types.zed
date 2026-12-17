@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/user_grammar_wire/register.rs
 
 import check.s5a_core.types.{StructFieldInfo, StructInfo};
-
 import intern.interner.{StringInterner, SymId, interner_get};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_sym_str};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport};
-
 import types.arena_ctors.{arena_array};
-
 import types.arena_node.{RecordField, TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.arena_ops_inter.{arena_record};
 
 /// Raw discovered surface grammar declaration awaiting compilation.

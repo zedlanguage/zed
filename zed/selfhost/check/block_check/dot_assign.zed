@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/block_check/dot_assign.rs
 
 import check.block_check.ast_kids.{unwrap_decl_id};
-
 import check.block_check.dot_diags.{emit_dot_exposed_unbound};
-
 import check.block_check.types.{BlockTable, block_table_form, dot_assign_active, unwrap_annotated_id};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_cmp, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.dot_assign.{dot_bind_meta_any_exposed, dot_bind_meta_target_exposed};
-
 import syntax.ast.dot_assign_arena.{arena_decl_dot_meta, arena_is_stmt_exposed, arena_stmt_exposed_names};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeId};
 
 /// Strips `@annot` wrappers off [id] under `DotAssign` mode (identity otherwise).

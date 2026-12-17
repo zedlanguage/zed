@@ -8,17 +8,11 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs.
 
 import opt.cross_fn_fuse.{CollectionRole, CrossFnFuseConfig, CrossFnFuseStats, cross_fn_fuse_empty_stats};
-
 import span.types.{span_synthetic};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, id_span_empty};
-
 import intern.interner.{sym_id};
 
 /// Sentinel index indicating an absent function, node, region, value, or parameter slot.

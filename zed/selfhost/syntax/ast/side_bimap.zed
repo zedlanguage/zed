@@ -5,9 +5,7 @@
 //! crates/zed-syntax/src/ast/ty_pat.rs (`Type::BiMap`)
 
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId, TypeId};
 
 /// Marks a `#display(#map(_))` expression node as a bijective map literal (`{ k <-> v }`).

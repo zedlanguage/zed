@@ -5,13 +5,9 @@
 //! finite-domain materialization and odometer advancement live in `verify.discharge.expr_mat`.
 
 import intern.interner.{sym_id};
-
 import verify.discharge.expr_eq.{val_list_contains};
-
 import verify.discharge.expr_ops.{OptProofVal, default_proof_val, sym_list_contains};
-
 import verify.discharge.types.{BinderDomain};
-
 import verify.proof_kernel.expr.{ProofVal};
 
 /// Worklist pair for strictly iterative [val_in_domain].

@@ -4,30 +4,20 @@
 //! Mirrors: crates/zed-verify/src/fuse_check/emit_terminal.rs 1-to-1.
 
 import span.types.{Span};
-
 import verify.fuse_check.analyze_types.{CountedLoop};
-
 import verify.fuse_check.emit_core.{ValsOut};
-
 import verify.fuse_check.index.{VerifyIndex};
-
 import verify.fuse_check.index_base.{set_region_results};
-
 import verify.fuse_check.index_edits.{
   EditBatch,
   edit_batch_create_region,
   edit_batch_emit_node,
   edit_batch_emit_prim,
 };
-
 import verify.fuse_check.inliner.{ValBind, eval_lambda_in_region, inline_region_filtered};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Prefix-scan terminal payload mirroring `emit_terminal::ScanTerminalSpec`.

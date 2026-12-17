@@ -14,9 +14,7 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import codegen.simd.ir_vec.{simd_kernel_sig, simd_vec_type};
-
 import codegen.simd.types.{
   FastDivParams,
   SimdElem,

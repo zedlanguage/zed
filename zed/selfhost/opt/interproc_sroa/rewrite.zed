@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-opt/src/interproc_sroa/rewrite.rs
 
 import opt.interproc_sroa.analyze_cands.{InterprocSroaPlan, OptParamPlan, OptReturnPlan, node_ins, node_outs};
-
 import opt.interproc_sroa.rewrite_ops.{
   InterprocSroaStats,
   alloc_value,
@@ -15,13 +14,9 @@ import opt.interproc_sroa.rewrite_ops.{
   set_fact,
   set_origin,
 };
-
 import opt.interproc_sroa.shape.{extract_canonical_field_vals};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, ValueId};
 
 /// Sentinel invalid index.

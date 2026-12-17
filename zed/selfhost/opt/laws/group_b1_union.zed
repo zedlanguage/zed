@@ -5,21 +5,13 @@
 //! `SyntaxMode::DotAssign` Zed directly over live `ZirModule`.
 
 import opt.laws.clone.{node_span, set_region_results};
-
 import opt.laws.group_b1_scan.{FoldEmitCtx, emit_fold_loop_branch};
-
 import opt.laws.group_b2.{b2_is_concrete_non_atom_type, b2_zir_type_eq};
-
 import opt.laws.group_b2_helpers.{init_is_identity_val, is_nonempty_array_cond, prim_inputs};
-
 import opt.laws.group_b2_monoid.{classify_prim_monoid};
-
 import opt.laws.group_c1b_fold.{match_fold_branches};
-
 import opt.laws.guards.{debug_filter_allows, is_float_type, is_pure_total_node};
-
 import opt.laws.index.{ModuleIndex, idx_producer};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -31,21 +23,13 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_create_region, batch_emit_const, batch_emit_node, batch_emit_prim};
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr, region_slice_arr};
-
 import opt.laws.types.{LawConfig};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{IdSpan, PrimOp, id_span_empty};
 
 /// A `#gamma` candidate for Law 9: `(region, node, branches)`.

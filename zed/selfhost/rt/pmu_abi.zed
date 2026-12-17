@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/pmu_abi.rs
 
 import rt.heap.{heap_total_alloc_bytes, rt_heap_live_objects};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.pmu_port.{
   PmuRegistry,
   pmu_error_to_atom,
@@ -12,9 +10,7 @@ import rt.pmu_port.{
   pmu_registry_start,
   pmu_registry_stop_read,
 };
-
 import rt.word.{Word, word_as_int, word_atom, word_int, word_unit};
-
 import rt.word_atoms.{atom_int_overflow, atom_pmu_unavailable, atom_type_mismatch, i64_max};
 
 /// Minimal PMU-enabled runtime context view mirroring `RtContext` fields read by `pmu_abi.rs`.

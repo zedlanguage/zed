@@ -7,17 +7,11 @@
 //! across normal, `ElseHandle`, and self-tail-call exits.
 
 import codegen.abi_map.{ValRepr};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.memory_plan.{StaticMemoryPlan};
-
 import zir.memory_plan_arena.{ArenaComponent, RegionArenaPlan};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Certified arena allocation lowering kind (`FlatI64` array vs tuple).

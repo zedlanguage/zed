@@ -11,9 +11,7 @@
 //! - [rem_euclid_i64] implements exact Euclidean remainder matching Rust `i64::rem_euclid`.
 
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.stream_ir.{StreamIrError};
-
 import zir.stream_ir_ops.{stream_default_overflow_atom};
 
 /// Default failure atom tag emitted on checked `i64` arithmetic overflow (`1`).

@@ -8,11 +8,8 @@
 //! - Negative-edge multi-cycle SCCs: `solve_mixed_scc` + Johnson-reweighted Dijkstra.
 
 import domains.constraint.{VarId};
-
 import domains.core_ds.{SccResult, get_int, repeat_int, set_int};
-
 import domains.core_uf_heap.{heap_empty, heap_pop, heap_push};
-
 import domains.diff_csr.{
   OptInt,
   PrepareSccsOut,
@@ -23,7 +20,6 @@ import domains.diff_csr.{
   get_opt_int,
   relax_edge,
 };
-
 import domains.diff_scc_bfct.{solve_mixed_scc};
 
 /// Scans an SCC [comp] to classify non-negativity, simple-cycle structure, and total weight.

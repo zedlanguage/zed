@@ -10,11 +10,8 @@ import check.descent.bkn07_prune.{
   bkn_filter_cyclic_calls,
   bkn_propagate_from_seed,
 };
-
 import check.descent.model.{CycleWitness, LexRankLevel, LexRankSlot, SizeChangeGraph};
-
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{SymId};
 
 /// Successful BKN07 lexicographic ranking synthesis result for one recursive SCC.

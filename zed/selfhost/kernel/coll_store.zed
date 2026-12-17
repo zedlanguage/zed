@@ -8,15 +8,10 @@
 //! Mirrors: crates/zed-kernel/src/family.rs
 
 import kernel.error.{BuiltinAtoms, KernelError, ValRes};
-
 import kernel.pmap.{PMapArena, pmap_arena_new, pmap_to_entries};
-
 import kernel.pseq.{PSeqArena, pbytes_arena_new, pseq_to_vec, pvec_arena_new};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_types.{
   FamilyEntry,
   FamilyId,

@@ -8,13 +8,9 @@
 //! against Rust `zed_zir::plan_static_memory`.
 
 import zir.ir.{ZirModule};
-
 import zir.memory_plan.{StaticCard, StaticMemoryPlan};
-
 import zir.memory_plan_run.{SeedVerifyRes, analyze_static_memory, verify_param_seeds_inductive_run};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError};
-
 import zir.rc_verify.{verify_rc_balance};
 
 /// Result of [plan_static_memory] and [plan_static_memory_with_seeds].

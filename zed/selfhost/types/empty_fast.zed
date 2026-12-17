@@ -5,29 +5,17 @@
 //! in `types.empty.fast_cover`).
 
 import domains.bound.{bound_eq};
-
 import domains.congruence.{cong_top};
-
 import domains.interval.{iv_closed, iv_hi, iv_is_empty, iv_lo};
-
 import domains.product.{IntDomain, idom_is_subset_of};
-
 import types.arena_node.{TypeArena};
-
 import types.arena_repr.{clip_int_domain_ge, nonneg_int_domain};
-
 import types.dnf.{Dnf};
-
 import types.dnf.domain_parts.{diff_empty, int_domain_empty_fallback, int_domain_reduce};
-
 import types.dnf.indices.{push_all_ints};
-
 import types.dnf.payload_expr.{PayloadExpr, payload_root_node};
-
 import types.dnf_eval.{normalize_dnf, normalize_payload_dnf};
-
 import types.dnf_scalar.{IntSet, int_clause_empty, int_set_complement, int_set_from_domain, int_set_inter};
-
 import types.empty.goal.{
   WorkCtx,
   WorkStepRes,
@@ -37,13 +25,9 @@ import types.empty.goal.{
   work_push_node,
   work_push_val,
 };
-
 import types.empty.states.{OptionalBound, opt_memo_none};
-
 import types.error.{TypeRefusal};
-
 import types.float_domain.{float_domain_is_subset_of};
-
 import types.int_set.{IntSpan};
 
 /// Fallible boolean result returned by integer emptiness helpers.

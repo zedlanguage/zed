@@ -5,13 +5,9 @@
 //! attachment algebra lives in `types.facet.facet_set`.
 
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.facet.defs.{FacetDef, ReductionDef};
-
 import types.facet.error.{DuplicateFacetNameErr, FacetError, ReductionDomainMismatchErr};
-
 import types.facet.lattice.{lattice_len, lattice_trivial};
-
 import types.facet.name_index.{
   FacetNameIndex,
   facet_name_index_empty,
@@ -19,15 +15,10 @@ import types.facet.name_index.{
   facet_name_index_get,
   facet_name_index_push,
 };
-
 import types.facet.prelude.{prelude_facet_defs};
-
 import types.facet.prelude_facts.{LangFactDef, language_defined_facts};
-
 import types.facet.registry_index.{OrderedRedEntry, reg_sort_ordered_reds, reg_sort_red_ids, reg_zero_digest};
-
 import types.facet.target.{facet_target_none};
-
 import types.facet.types.{FacetId, ReductionId, facet_id_hex_key, reduction_id_hex_key};
 
 /// Registry of all prelude/user `FacetDef`s, canonically ordered `ReductionDef`s, and all 35 language-defined

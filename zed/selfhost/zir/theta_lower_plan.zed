@@ -16,43 +16,24 @@ import zir.theta_lower.{
   appender_take_err,
   pure_fact,
 };
-
 import zir.theta_lower_body.{build_driver_body};
-
 import zir.theta_lower_body_facts.{ThetaFacts};
-
 import zir.theta_lower_ops.{build_key_only_fam_fn};
-
 import zir.theta_lower_body.{theta_facts_from_plan};
-
 import zir.theta_lower_ir.{ThetaLoweredIr};
-
 import zir.theta.{ThetaLoopPlan};
-
 import zir.theta_hash.{compute_theta_lowered_digest, theta_plan_verify_digest};
-
 import zir.theta_validate.{ThetaError, validate_theta_plan};
-
 import zir.builder.{ParamSpec};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
-
 import zir.arr.{get_int};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import span.types.{Span};
 
 /// Result of [lower_theta_plan_to_zir]: the extended module, the updated interner and the lowered bundle.

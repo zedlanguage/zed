@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-verify/src/proof_replay/text_codec.rs (pin formatting, parsing, and verification).
 
 import hash.digest.{Digest, digest_eq};
-
 import verify.proof_replay.codec.{proof_artifact_digest};
-
 import verify.proof_replay.text_util.{parse_lower_digest, split_by_byte};
-
 import verify.proof_replay.types.{ProofPinLine, ReplayError, ZedProofArtifact, max_pin_package_bytes};
 
 /// Module-local constant map.

@@ -8,7 +8,6 @@
 //! - Every [PhaseValidationError] variant maps 1-to-1 to Rust `PhaseValidationError`.
 
 import hash.digest.{Digest};
-
 import opt.strategy.types.{ClassicalPassId, MiddleEndPhase, PassComplexity};
 
 /// Returns the canonical BLAKE3 domain tag for validated phase-ordering pipeline digests.

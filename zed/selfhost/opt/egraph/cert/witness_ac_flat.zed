@@ -14,21 +14,13 @@
 //! $\ell$ leaves.
 
 import opt.egraph.cert.lca.{ProofTreeIndex, pti_path_max_edge_below};
-
 import opt.egraph.cert.term.{cert_max_arity};
-
 import opt.egraph.cert.witness_fold.{class_rep};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_raw_node};
-
 import opt.egraph.node.{ENODE_TAG};
-
 import opt.egraph.node_limits.{eg_err_is_ok};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.arr.{get_int};
 
 /// One node in a nested AC flattening bridge rewriting `l_anchor`'s leaves to match `r_anchor`.

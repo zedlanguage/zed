@@ -2,17 +2,11 @@
 //!
 //! Mirrors: crates/zed-verify/src/contify_scc_check.rs in pure `DotAssign` Zed (`PortCaps = []`).
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id as ds_id;
-
 import ds.scc.{tarjan_scc};
-
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import verify.contify_scc_preserve.{
   find_tail_producer,
   push_branch_span,
@@ -22,17 +16,11 @@ import verify.contify_scc_preserve.{
   val_slices_eq,
   verify_non_scc_func_ok,
 };
-
 import verify.grade.{Grade};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.ir.{
   ZirModule,
   zir_else_arms,
@@ -41,7 +29,6 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.validate.{validate_module};
 
 /// Domain-separation version tag for [ContifySccCert] BLAKE3 commitments.

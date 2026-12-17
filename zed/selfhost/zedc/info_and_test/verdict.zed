@@ -4,25 +4,15 @@
 //! Mirrors: crates/zedc/src/info_and_test/verdict.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zedc.commands.{zedc_version};
-
 import zedc.core.json_writer.{jw_begin_arr, jw_end_arr, jw_finish, jw_new, jw_str_val};
-
 import zedc.info_and_test.verdict_env.{verdict_env_fingerprint_default, write_verdict_env_fingerprint};
-
 import zedc.lsp_json_lex.{json_as_arr, json_as_str};
-
 import zedc.lsp_json_parse.{parse_json};
-
 import zir.hash.{alpha_hash_funcs, alpha_hash_module};
-
 import zir.ir.{ZirModule};
 
 /// Cache control options shared by `zedc test` and `zedc doc` (`CacheOptions`).

@@ -9,19 +9,12 @@
 //! Mirrors: crates/zed-zir/src/patch_interp.rs
 
 import zir.ir.{FuncDef, ZirModule};
-
 import zir.patch.{patch_edit_kind_tag};
-
 import zir.patch_dynamic.{DynamicDeltaEntry, dynamic_patch_spec_validate_delta_len};
-
 import zir.patch_eval.ordered.{ordered_map_entries};
-
 import zir.patch_eval.{PatchEvalInput, PatchEvalRes};
-
 import zir.patch_eval.val.{EvalMapEntry, EvalSeqEntry, PatchEvalAtoms, PatchEvalVal, eval_map_insert};
-
 import zir.patch_interp.fn_vm.{decode_fn_overlay, encode_fn_input};
-
 import zir.patch_interp.types.{
   InterpAtomMap,
   VmMapEntry,
@@ -33,15 +26,10 @@ import zir.patch_interp.types.{
   vm_to_eval_val,
   vm_val_sentinel,
 };
-
 import zir.patch_interp.vm_run.{run_region};
-
 import zir.patch_lower.types.{PatchLoweredIr};
-
 import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
-
 import span.types.{span_synthetic};
-
 import intern.interner.{sym_id};
 
 /// Result of encoding a `PatchEvalInput` into a VM `VmVal` while threading `InterpAtomMap`.

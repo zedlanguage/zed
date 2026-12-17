@@ -7,15 +7,10 @@
 //! `const_matches_identity`.
 
 import num.float.{CanonF64, canon_f64_is_neg_zero};
-
 import num.float32.{CanonF32, canon_f32_is_neg_zero};
-
 import num.rat.{rat_eq};
-
 import verify.codec_int.{rat_from_zed};
-
 import zir.facts.{ZirType};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Module-local constant map.

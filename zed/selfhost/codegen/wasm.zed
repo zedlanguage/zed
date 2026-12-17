@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-codegen/src/wasm.rs
 
 import codegen.s3_core.abi.{AtomTable};
-
 import codegen.s3_core.zir_nav.{s3_node_at};
-
 import codegen.wasm.module.{wasm_module_emit};
-
 import codegen.wasm.simd.{WasmHost, WasmLowerError, wasm_lower_error_show};
-
 import intern.interner.{StringInterner};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model_show.{rc_plan_error_show};
 
 /// Produces the complete WebAssembly text module, including its runtime and static data.

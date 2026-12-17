@@ -4,35 +4,22 @@
 //! `verify.tactics` / `verify.discharge` witness generation.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
-
 import verify.discharge.{discharge_run};
-
 import verify.discharge.types.{BinderDomain, ObligationBinder, OptProofTerm};
-
 import verify.discharge.types_ops.{
   discharge_config_default,
   discharge_request_soundness,
   obligation_binder_new,
 };
-
 import verify.proof_kernel.{kernel_encode_proof_term, kernel_max_eval_points, kernel_verify};
-
 import verify.proof_kernel.context.{LawContext};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_bool, expr_eq, expr_implies, expr_le, expr_or, expr_var};
-
 import verify.proof_kernel.term.{EvalBinding, EvalTerm, ImpliesTerm, ProofTerm};
-
 import verify.tactics.{tactics_default_budget, tactics_prove_with_kernel};
-
 import zedc.abi_and_proof.goals_translate.{translate_contract_expr};
 
 /// Surface contract obligation kind eligible for replayable certificate lowering.

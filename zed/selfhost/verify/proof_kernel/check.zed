@@ -11,7 +11,6 @@ import verify.proof_kernel.check_rules.{
   check_rewrite,
   check_use,
 };
-
 import verify.proof_kernel.check_state.{
   CasesArmWork,
   ChainStepWork,
@@ -27,7 +26,6 @@ import verify.proof_kernel.check_state.{
   check_state_push_hyp,
   check_state_restore_hidden,
 };
-
 import verify.proof_kernel.context.{
   LawContext,
   Theorem,
@@ -38,29 +36,17 @@ import verify.proof_kernel.context.{
   theorem_hash_tag,
   theorem_seal,
 };
-
 import verify.proof_kernel.error.{ProofError, ReflectDigestErr, ReflectGradeErr};
-
 import verify.proof_kernel.eval_exhaustive.{eval_exhaustive};
-
 import verify.proof_kernel.expr.{ProofExpr, binop_eq, expr_binary, expr_bool};
-
 import verify.proof_kernel.expr_ops.{expr_eq};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_kernel.linear_bind.{verify_domain_step};
-
 import verify.proof_kernel.reflect.{run_reflect_proc};
-
 import verify.proof_kernel.term.{AssumeTerm, CaseArm, ChainKind, LawId, ProofTerm};
-
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import verify.grade.{Grade, grade_ge};
-
 import zir.arr.{sort_ints};
 
 /// Module-local constant map.

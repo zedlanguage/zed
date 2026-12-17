@@ -4,36 +4,23 @@
 //! `spec_dedup/meta`, `rt_compile/futamura`, and `core_arr` parity checks).
 
 import ds.id.{fill_bools};
-
 import intern.interner.{interner_intern, interner_new};
-
 import num.int.{DEFAULT_POW_MAX_BITS};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{int_set_from_list, str_join_balanced, u64_max};
-
 import stage.eval_r1_kernel.{eval_binary_metered, synthetic_builtin_atoms};
-
 import stage.mix.map_fold.{static_const_map_empty, static_const_map_mem_bytes, static_const_map_set};
-
 import stage.mix.types.{node_arena_bytes};
-
 import stage.p2_core.limits.{StageLimits, stage_limits_default};
-
 import stage.reactive.model.{ChangeStratum, wave_root_spec_default};
-
 import stage.reactive.seed.{ValueState, seed_initial_facts};
-
 import stage.spec.const_eval.{
   spec_budget_charge_bytes,
   spec_budget_new,
   spec_budget_remaining_kernel_limits,
   spec_budget_tick,
 };
-
 import stage.spec_dedup.meta.{dedup_budget_charge_bytes, dedup_budget_charge_step, dedup_budget_new};
-
 import zir.builder.{
   builder_begin_function,
   builder_finish,
@@ -42,7 +29,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.facts.{edge_fact_typed};
 
 /// Verifies `str_join_balanced` across empty, odd, even, and 64-chunk inputs plus `int_set_from_list`.

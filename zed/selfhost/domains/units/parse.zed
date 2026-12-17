@@ -4,7 +4,6 @@
 //! `parse_num.zed`, and `parse_num_utf8.zed` so every module stays strictly under the 500 LOC ceiling.
 
 import domains.consts.{ASCII_DIGIT_1, ASCII_RPAREN, ASCII_SLASH, ASCII_SPACE, CP_GREEK_KAPPA};
-
 import domains.units.parse_factors.{
   FactorsParseResult,
   LinearParseResult,
@@ -15,9 +14,7 @@ import domains.units.parse_factors.{
   parse_unit_name,
   parse_unit_product,
 };
-
 import domains.units.parse_num.{collapse_slash_spaces, fold_unit_lookalikes};
-
 import domains.units.parse_num_utf8.{
   Cursor,
   cur_advance_ascii,
@@ -32,9 +29,7 @@ import domains.units.parse_num_utf8.{
   str_replace_cp,
   str_starts_with,
 };
-
 import domains.units.prefix.{opt_str_none, opt_str_some};
-
 import domains.units.types.{LogBase, UnitError};
 
 /// Internal match result for a logarithmic unit prefix (`log10(`, `log2(`, `log(`).

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-opt/src/interproc_sroa/analyze.rs
 
 import opt.interproc_sroa.scan.{ModuleScan, ValUse, repr_conflict, val_repr};
-
 import opt.interproc_sroa.shape.{
   MAX_INTERPROC_SROA_FIELDS,
   MAX_INTERPROC_SROA_MAP_KEYS,
@@ -15,15 +14,10 @@ import opt.interproc_sroa.shape.{
   projection_field_index,
   sroa_shape_eq,
 };
-
 import verify.interproc_sroa_check.{InterprocSroaEntry, SroaAggShape, sroa_shape_field_count};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{FuncId, NodeId, ValueId};
 
 /// File-local numeric constants.

@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-stage/src/intrinsics_stage/clone_fn.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.intrinsics_tiers.{CpuTierSpec};
-
 import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -30,11 +23,8 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind, id_span_new};
-
 import stage.intrinsics_stage.clone_kind.{
   SideTableIndex,
   cap_u32,

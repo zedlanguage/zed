@@ -6,9 +6,7 @@
 //! methods.
 
 import verify.linear.{LinearProblem};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Sparse $O(|matched|)$ single-step replay edit accumulator strictly guarded by `step.matched`.

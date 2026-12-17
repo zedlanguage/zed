@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/erased/type_scope.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Known receiver shape tracked through variables, struct fields, arrays, and calls.

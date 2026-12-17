@@ -2,11 +2,8 @@
 //! `check.calls` (`s5a_core.calls_aux`).
 
 import check.arrow_names.slots.{assign_sig_slots, emit_slot_error_diag, emit_uniform_multi_slot_diag};
-
 import check.atom_bubble.{split_arg_atoms};
-
 import check.calls_match.{format_arg_list, union_with_atoms};
-
 import check.diag.{
   E_MISSING_FIELD,
   E_POSITIONAL_CTOR,
@@ -16,11 +13,8 @@ import check.diag.{
   no_matching_overload_diag,
   type_mismatch_diag,
 };
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.env_ops.{peel_mu_head};
-
 import check.s5a_core.types.{
   CallSite,
   CheckInputs,
@@ -30,23 +24,14 @@ import check.s5a_core.types.{
   StructInfo,
   TypeEnv,
 };
-
 import check.s5a_core.types_ops.{resolved_view_expr, resolved_view_overload};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.subtype.{arena_is_subtype};
 
 /// Checks a named-only struct constructor call `Struct(f1: v1, ...)` with tag-level atom bubbling.

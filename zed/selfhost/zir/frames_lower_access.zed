@@ -5,11 +5,8 @@
 //! `frames_lower -> frames_lower_access` stays acyclic.
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.frames.{FrameAccessSite, FrameBoundsProof, FrameVarWindowSpec};
-
 import zir.theta_lower.{
   ZirAppender,
   appender_begin_function,
@@ -20,15 +17,10 @@ import zir.theta_lower.{
   appender_emit_prim,
   appender_set_region_results,
 };
-
 import zir.theta.{theta_retention_covers_lookback};
-
 import intern.interner.{SymId};
-
 import num.int.{I64_MAX};
-
 import span.types.{Span};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Shared edge fact for `ZirType::Int`.

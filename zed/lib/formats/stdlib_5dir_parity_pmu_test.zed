@@ -2,11 +2,8 @@
 //! `dataframe`, `sim`, `arch`; `PortCaps = []`).
 
 import arch.ffi_bridge.{utf16le_to_utf8_checked, utf8_to_utf16le_checked};
-
 import arch.linux.{linux_check_path_confined};
-
 import arch.wasi.{wasi_check_preopen_path};
-
 import crypto.aead.{
   aead_bench_seal_bytes,
   aead_chacha20_poly1305_open,
@@ -15,17 +12,11 @@ import crypto.aead.{
   aead_self_check,
   aead_u32_add,
 };
-
 import crypto.x25519.{x25519_public_key, x25519_self_check};
-
 import dataframe.column.{col_fillna_f, col_kleene_and, col_make_f64, col_mask_valid_count};
-
 import formats.protobuf_wire.{pbw_encode_varint_field};
-
 import formats.yaml_safe.{yaml_parse_safe};
-
 import sim.fault_sim.{fault_bit, fault_mask_all};
-
 import sim.wal_vfs.{WalRecord, wal_recover, wal_vfs_append, wal_vfs_crash, wal_vfs_fsync, wal_vfs_new};
 
 local AUDIT_C = { #mod -> 1000000007, #yamlMaxAlias -> 16, #tornBit -> 4 };

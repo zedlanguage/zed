@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/effects/dead_branch.rs
 
 import check.effects.cryptosafe.{UnpruneCryptoOut, unprune_cryptosafe_secret_branches};
-
 import check.effects.dead_types.{
   DeadBranchEntry,
   DeadBranchReason,
@@ -12,23 +11,14 @@ import check.effects.dead_types.{
   dead_clear_branch,
   dead_record_branch,
 };
-
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs, unwrap_decl_annots};
-
 import check.s3_core.env.{CheckEnv, ResolvedView, check_env_expr_ty, classify_else_pat};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId};
-
 import types.arena_ctors.{arena_atom};
-
 import types.arena_node.{TypeId};
-
 import types.atoms.{atom_tags, extract_atoms, without_atoms};
-
 import types.subtype.{is_subtype};
 
 /// Result of dead-branch pruning queries returning updated `CheckEnv`, `DeadBranchTable`, and boolean flag.

@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-stage/src/rt_compile/admit_facts.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import num.error.{int_dec_str};
-
 import span.types.{span_synthetic};
-
 import stage.bta.types.{BtaSeeds};
-
 import stage.core_arr.{int_set_from_list, ints_contain};
-
 import stage.core_topo.{push_child_regions};
-
 import stage.rt_compile.policy.{RtCompileError, StaticInput};
-
 import zir.error.{ZirError};
-
 import zir.facts.{DomainSummary, ZirType};
-
 import zir.hash.{alpha_hash_module_with_funcs};
-
 import zir.hash_facts.{hash_prim_op, hash_region_kind};
-
 import zir.hash_facts_core.{hash_const, hash_edge_fact};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -44,11 +30,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind};
-
 import zir.par_fork.{fork_mode_to_tag, join_mode_to_tag};
 
 /// Auto-total map of admission-fact node hash tags.

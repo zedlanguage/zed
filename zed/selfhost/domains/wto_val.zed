@@ -5,15 +5,10 @@
 //! with zero duplication.
 
 import domains.core_ds.{get_bool, get_int};
-
 import domains.core_float_bits.{FloatKind};
-
 import domains.core_wto.{WtoForest};
-
 import domains.float_interval.{fiv_empty, fiv_eq, fiv_is_subset_of, fiv_join, fiv_narrow, fiv_widen};
-
 import domains.float_interval.carrier.{FloatInterval};
-
 import domains.interval.{
   Interval,
   iv_empty,
@@ -24,7 +19,6 @@ import domains.interval.{
   iv_widen,
   iv_widen_with,
 };
-
 import domains.product_scalar.{ScalarDomain, sdom_eq, sdom_is_subset_of, sdom_join, sdom_narrow, sdom_widen};
 
 /// Sorts and deduplicates integer landmarks in $O(L \log L)$ time and $O(L)$ auxiliary space using iterative

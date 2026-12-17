@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/infer_ctrl/wild_memo.rs
 
 import types.arena_node.{TypeArena, TypeId, arena_get, arena_unfolded_mu};
-
 import types.atoms.{has_atoms};
 
 /// Memoized `has_explicit_loose_atoms`: one iterative DFS per call over the same edges, caching every node

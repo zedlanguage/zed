@@ -7,11 +7,8 @@
 //! Mirrors: crates/zed-kernel/src/value_ord.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import kernel.error.{OptInterner, opt_interner_some};
-
 import kernel.value_ord_traits.{cmp_bool, cmp_int_slice, cmp_interval_slice, cmp_str, val_cmp};
-
 import kernel.value_types.{
   FamilyEntry,
   RecordEntry,
@@ -22,13 +19,9 @@ import kernel.value_types.{
   val_node_rank,
   val_variant_rank,
 };
-
 import num.error.{Ord, ord_cmp_int, ord_is_eq, ord_is_gt, ord_is_lt};
-
 import num.float.{canon_f64_cmp};
-
 import num.int.{int_cmp};
-
 import num.rat.{rat_cmp};
 
 /// Named record/capture entry resolved to its UTF-8 string for interner-independent sorting.

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_builder.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.builder.{
   ModuleBuilder,
   ParamSpec,
@@ -18,7 +16,6 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -31,21 +28,13 @@ import zir.builder_emit.{
   builder_emit_return,
   builder_emit_theta,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{RegionKind, ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, OptRegionId, PortOp, PrimOp};
-
 import zir.keypath.{ValueKeyPath};
-
 import zir.remap.{NodeRemapInfo};
-
 import zir.remap_emit.{builder_attach_remap};
 
 /// Reusable single-function clone scratch maps (`O(|patch|)` per step, zero `O(V)` resets).

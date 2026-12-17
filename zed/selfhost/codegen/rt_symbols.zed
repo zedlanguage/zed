@@ -3,31 +3,18 @@
 //! Mirrors: crates/zed-codegen/src/rt_symbols.rs
 
 import codegen.keypath_ops.{KeypathRtSymbols, declare_keypath_rt_symbols};
-
 import codegen.linalg.rt_syms.{LinalgRtSymbols, declare_linalg_rt_symbols};
-
 import codegen.pmu_ops.{PmuRtSymbols, declare_pmu_rt_symbols};
-
 import codegen.port_rt_symbols.{PortRtSymbols, declare_port_rt_symbols};
-
 import codegen.s3_core.clif_ir.{IrModule, IrSig, IrType, ir_module_declare_func};
-
 import codegen.ssa_dbsp.{DbspRtSymbols, declare_dbsp_rt_symbols};
-
 import codegen.ssa_gen_rt.{GenRtSymbols, declare_gen_rt_symbols};
-
 import codegen.ssa_memo.{MemoRtSymbols, declare_memo_rt_symbols};
-
 import codegen.ssa_par_fold.{ParFoldRtSymbols, declare_par_fold_rt_symbols};
-
 import codegen.ssa_reactive.{ReactiveRtSymbols, declare_reactive_rt_symbols};
-
 import codegen.ssa_resource.{ResourceRtSymbols, declare_resource_rt_symbols};
-
 import codegen.ssa_rpc_split.{RpcSplitRtSymbols, declare_rpc_split_rt_symbols};
-
 import codegen.ssa_rt_compile.{R7RtSymbols, declare_r7_rt_symbols};
-
 import codegen.str_ops.{StrRtSymbols, declare_str_rt_symbols};
 
 /// Declared SSA function handles for all core `zed_rt_*` and `zed_jit_*` runtime calls.

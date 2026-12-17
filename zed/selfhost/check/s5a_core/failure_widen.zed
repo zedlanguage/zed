@@ -1,19 +1,12 @@
 //! Extracted escaped-atom repair widening helpers for `check.failure_else` (`s5a_core.failure_widen`).
 
 import domains.congruence.{cong_is_top};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import types.arena_ctors.{arena_array, arena_atom, arena_atom_payload, arena_int_interval, arena_set};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.print.{format_type};
-
 import types.record.{rec_open};
-
 import types.subtype.{arena_is_subtype, is_disjoint};
-
 import types.union_project.{project_atom_payload};
 
 /// Computes concrete escaped tags and parseable Zed surface strings for every bare or payload-carrying

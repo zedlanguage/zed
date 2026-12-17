@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_zip.rs.
 
 import intern.interner.{sym_id};
-
 import opt.cross_fn_fuse_ir.ir_util.{collect_subtree_regions, compute_subtree_uses, get_region_at};
-
 import opt.cross_fn_fuse_ir.types.{ArrayPushProducer, GuardedOuter, NO_IDX};
-
 import opt.hoist_zip.{try_deforest_indexable_producer};
-
 import span.types.{span_synthetic};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -26,7 +21,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{
   builder_emit_const,
   builder_emit_else_handle,
@@ -34,13 +28,9 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_theta,
 };
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, PrimOp};
 
 /// Unwraps a function-creation builder result with fallback [fb].

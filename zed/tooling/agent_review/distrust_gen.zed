@@ -2,7 +2,6 @@
 //! (`zed/tooling/agent_review/distrust_gen.zed`, `PortCaps = []`).
 
 import codec.{int_to_dec, json_field_raw, json_field_str, json_int_array, json_str_array};
-
 import sort_util.{canonical_str_set};
 
 /// Renders `--distrust` integer boundary probes for parameter [name] over `[lo, hi]`.

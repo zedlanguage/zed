@@ -6,21 +6,13 @@
 //! strict acyclic DAG.
 
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import zir.hash_facts_core.{utf8_cmp};
-
 import zir.ir_ids.{FuncId};
-
 import stage.p2_core.arr.{utf8_bytes};
-
 import stage.p2_core.check_types.{ExternalEffects, FactSummary};
-
 import stage.spec.{SpecId, SpecKey, spec_key_map_str};
 
 /// Explicit domain-separation prefix for [CanonicalSpecHash] (`"zed.spec.residual.v1"`).

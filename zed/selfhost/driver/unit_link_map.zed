@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-driver/src/unit_link_map.rs byte-for-byte in pure `DotAssign` Zed (`PortCaps = []`).
 
 import diag.model.{DerivationStep, DiagDoc, Label};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import driver.s2_core.text.{str_contains_substr, utf8_width_at};
-
 import driver.workspace_fs.{TextSpanEdit};
-
 import resolve.deps.text.{is_ascii_digit, str_byte, str_slice_bytes, str_strip_prefix};
-
 import span.types.{BytePos, FileId, Span, file_id_synthetic, span_new, span_synthetic};
-
 import zir.arr.{get_int};
 
 /// Contiguous byte range inside linked source mapped back to its original unit span (`LinkedSegment`).

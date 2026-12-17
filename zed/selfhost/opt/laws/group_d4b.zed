@@ -6,9 +6,7 @@
 //! function is an exact, associative, commutative monoid.
 
 import opt.laws.clone.{node_span};
-
 import opt.laws.group_b2.{b2_classify_scan_monoid, b2_const_i64, b2_is_collection_type};
-
 import opt.laws.group_d4.{
   input_const_i64,
   node_is_prim,
@@ -16,11 +14,8 @@ import opt.laws.group_d4.{
   sort_flag_has_key_fn,
   sort_flag_reverse_only,
 };
-
 import opt.laws.guards.{debug_filter_allows, is_float_type, type_admits_atom};
-
 import opt.laws.index.{ModuleIndex, RegionNodePair, collect_prim_nodes_raw, idx_is_single_use, idx_producer};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -31,19 +26,12 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_prim};
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule};
 
 /// Law 28 (`OrderReversalDualFold`): eliminates `#seqSort(REVERSE_ONLY)` feeding a scalar fold over an exact

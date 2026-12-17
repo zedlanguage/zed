@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_reactive.rs
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   IrModule,
@@ -18,7 +17,6 @@ import codegen.s3_core.clif_ir.{
   ir_module_declare_func,
   unbox_from_word_ir,
 };
-
 import zir.bytes.{int_to_le_bytes};
 
 /// Declared `IrModule` handles for all 12 reactive LUT, memo checkpoint, and retained-port symbols.

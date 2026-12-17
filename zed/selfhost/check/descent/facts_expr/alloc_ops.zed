@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/descent/facts_expr/alloc_ops.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import types.arena.{ty_arena_carriers, ty_arena_get};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.carrier.{carrier_mask_diff, carrier_mask_from_carrier, carrier_mask_is_empty};
-
 import types.coll_rules.{is_finite_type};
-
 import types.mu_analysis.{is_fold_eligible};
 
 /// Returns `true` iff [name] is a built-in finite combinator function.

@@ -7,33 +7,19 @@
 //! skipping statically dead branches recorded in `TypedUnit.effects.dead_branches`.
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
-
 import resolve.model.{DefId, OverloadSetId};
-
 import resolve.overload_slice.{candidate_view_to_raw_vec};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import check.elab.{build_binder_index, match_call_args, unwrap_annotated};
-
 import check.elab.lower_ad_fin.{collect_ad_companion_math_defs};
-
 import check.elab.reach_walk.{push_indexed_def_exprs, push_live_expr_children};
-
 import check.s4_core.ast_walk.{resolved_decl_def, resolved_expr_res};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_interp_holes, typed_selected_call, typed_struct_info};
-
 import check.s4_core.util.{sym_span_key};
 
 /// Root-selection policy for AST-level live-reachability filtering during IR generation.

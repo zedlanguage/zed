@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract_body.rs
 
 import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp};
-
 import codegen.wavefront_tiled.extract_norm.{is_var_minus_one_aliased, resolve_alias};
-
 import codegen.wavefront_tiled.unswitch.{SeqElemKind};
-
 import zir.ir.{zir_else_arms, zir_region_pool_slice, ZirModule, zir_const_val, zir_edge_fact};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind, PrimOp};
 
 /// Maximum number of loop-invariant scalar extra parameters captured in a 2D wavefront kernel.

@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop.rs
 
 import hash.digest.{Digest};
-
 import num.error.{int_dec_str};
-
 import zir.rc_reuse.layout.{ReuseLayout, ReuseSizeClass};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Reference-count header value of a stack-allocated `FrameCallable` closure (`u64::MAX` as a signed word).

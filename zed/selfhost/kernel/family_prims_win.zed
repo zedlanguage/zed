@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-kernel/src/family_prims.rs
 
 import kernel.error.{opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{
   EvalBreakOutcomeRes,
   EvalBreakValRes,
@@ -15,11 +14,8 @@ import kernel.eval_hooks.{
   call_next_cursor_item,
   call_open_cursor,
 };
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{
   LazyFamilyNode,
   StreamCursor,
@@ -29,19 +25,12 @@ import kernel.family.{
   family_is_family_value,
   family_is_unbounded,
 };
-
 import kernel.family_mat.{materialize_value};
-
 import kernel.lineage_hooks.{opt_term_id_none};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_types.{FamilyEntry, IntRange, ValId, val_family_raw, val_get, val_is_atom};
-
 import num.int.{Int, int_add, int_from_zed, int_is_negative};
-
 import num.int.convert.{int_to_i64};
 
 /// Propagates failure atoms across two arguments while validating non-atom kinds (`propagate_two_atoms`).

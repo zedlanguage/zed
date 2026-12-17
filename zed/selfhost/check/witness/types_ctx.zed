@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/witness.rs
 
 import domains.injective.types.{FacetProofGrade};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Declared `@injective` metadata for a callable definition (Catalog Entry 9).

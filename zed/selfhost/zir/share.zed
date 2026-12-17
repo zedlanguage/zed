@@ -8,15 +8,10 @@
 //! because it returns `ShareError`, and Zed units may not import each other cyclically.
 
 import zir.facts.{ValueRepr};
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import hash.digest.{Digest};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.arr.{sort_ints};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Two-point monotone share-mode lattice (`#local < #maybeShared`).

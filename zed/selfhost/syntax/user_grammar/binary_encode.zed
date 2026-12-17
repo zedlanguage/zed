@@ -4,18 +4,14 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/binary_encode.rs
 
 import ds.id.{int_to_str, u32_max};
-
 import intern.interner.{SymId};
-
 import syntax.user_grammar.binary_bits.{
   BitWriter,
   bit_writer_new,
   bit_writer_write_scalar,
   bit_writer_write_slice,
 };
-
 import syntax.user_grammar.binary_scalar.{bsearch_tag_keys};
-
 import syntax.user_grammar.compile_types.{
   BinItemCountedRepeat,
   BinItemScalar,
@@ -28,14 +24,12 @@ import syntax.user_grammar.compile_types.{
   ug_rule_name,
   ug_sym_str,
 };
-
 import syntax.user_grammar.error.{
   ExecErrModeMismatch,
   ExecErrSerializeMismatch,
   ExecErrUnknownRule,
   GrammarExecError,
 };
-
 import syntax.user_grammar.value.{
   ParsedDocument,
   ParsedValueId,

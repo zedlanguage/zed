@@ -4,13 +4,9 @@
 //! `--order`, and `--out <csv|json|table>`.
 
 import format.{format_ascii_table, format_csv, format_json};
-
 import parse.{parse_delimited, parse_json_lines};
-
 import query.{table_filter, table_group_by, table_order_by, table_project};
-
 import table.{Table, cmp_f64_total, get_cell, split_filter_clauses, table_cell_str, unquote_filter_str};
-
 import util.{get_str, repeat_str};
 
 /// ASCII code for CSV comma delimiter `','`.

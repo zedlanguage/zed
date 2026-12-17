@@ -6,24 +6,17 @@
 //! `types.facet.facet_set_types`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_with_domain};
-
 import types.facet.arg.{FacetArg, facet_arg_eq, facet_arg_write_hash};
-
 import types.facet.defs.{FacetDef};
-
 import types.facet.error.{
   ContradictoryAttachmentErr,
   ContradictoryRepeatablePairErr,
   FacetError,
   MissingForRemovalErr,
 };
-
 import types.facet.facet_set_types as fst;
-
 import types.facet.registry.{FacetRegistry, facet_registry_get_by_id};
-
 import types.facet.types.{FacetId, facet_id_eq, facet_id_hex_key};
 
 /// Re-exported facet attachment provenance (`fst.FacetOrigin`).

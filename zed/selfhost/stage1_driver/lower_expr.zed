@@ -1,25 +1,15 @@
 //! Strictly iterative `O(N)` worklist AST-to-Low-ZIR lowering driver (`PortCaps = []`, `O(1)` call stack).
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import ir.{IR_RODATA_ADDR, IrFunc, TY_I64};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import stage1_driver.rc_pass_emit.{rc_finish_fn};
-
 import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit, irb_finish};
-
 import stage1_driver.ir_build_ext.{irb_const_f64};
-
 import stage1_driver.lower_box.{emit_fn_params_box};
-
 import stage1_driver.lower_call.{emit_fn_return};
-
 import stage1_driver.lower_compat.{topo_order_loop_body_stmts};
-
 import stage1_driver.lower_closure.{
   emit_closure_params_box,
   emit_closure_return_em,
@@ -27,11 +17,8 @@ import stage1_driver.lower_closure.{
   lower_lambda_expr,
   step_ind_call_frames,
 };
-
 import stage1_driver.lower_for.{start_lower_for, step_for_frames};
-
 import stage1_driver.lower_is.{step_is_done};
-
 import stage1_driver.lower_frames.{
   BlockStepFrame,
   CallArgsFrame,
@@ -49,15 +36,10 @@ import stage1_driver.lower_frames.{
   dummy_lval,
   ext_pool_new,
 };
-
 import stage1_driver.lower_match.{step_match_else_frames};
-
 import stage1_driver.lower_ops.{step_ops};
-
 import stage1_driver.lower_surface.{step_par_bool_expr, resolve_surface_ident, step_surface_expr};
-
 import stage1_driver.lower_steps.{step_agg_call_frames};
-
 import stage1_driver.lower_steps_ctrl.{
   step_block_frames,
   step_eval_else,
@@ -65,15 +47,10 @@ import stage1_driver.lower_steps_ctrl.{
   step_eval_loop,
   step_if_frames,
 };
-
 import stage1_driver.lower_steps_loop.{step_loop_frames};
-
 import stage1_driver.parse_f64.{parse_f64_lit_bits};
-
 import stage1_driver.rodata.{RodataPool, rodata_intern_str, rodata_intern_str_lit, rodata_pool_new};
-
 import stage1_driver.s1_types.{atom_tag_id};
-
 import stage1_driver.types.{
   CompileErr,
   FnSig,

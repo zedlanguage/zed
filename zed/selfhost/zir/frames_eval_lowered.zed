@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-zir/src/frames_eval.rs
 
 import zir.frames.{FrameWindowPlan};
-
 import zir.frames_eval.{
   FrameEvalInput,
   FrameEvalResult,
@@ -13,15 +12,10 @@ import zir.frames_eval.{
   sentinel_row,
   validate_eval_input,
 };
-
 import zir.frames_eval_vm.{ZVal, eval_err, zval_as_int, zval_as_int_vec};
-
 import zir.frames_eval_vm_step.{run_zir_func};
-
 import zir.frames_lower.{FrameLoweredIr};
-
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.ir.{ZirModule};
 
 /// Decoded return value of the step function.

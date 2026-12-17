@@ -5,7 +5,6 @@
 //! CrossEntropy, and Scaled Dot-Product Attention.
 
 import nn.{LayerNormParams, LinearParams, gelu_deriv_f64, online_softmax_rows, silu_deriv_f64};
-
 import tensor.{
   Tensor,
   contiguous_strides,

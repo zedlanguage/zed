@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-driver/src/live_eval/types.rs
 
 import driver.live_eval.cap.{ExecutionTier, FnSlotId, LiveEvalError};
-
 import driver.s1_core.text.{dec_str};
-
 import driver.s1_core.types.{InputTaint};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.codec_bin.{encode_binary};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Magic 7-byte header prefix `b"ZEDLIVE"` (`[90, 69, 68, 76, 73, 86, 69]`).

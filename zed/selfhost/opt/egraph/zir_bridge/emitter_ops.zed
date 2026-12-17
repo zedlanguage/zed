@@ -13,13 +13,9 @@
 //! Complexity: $O(k \log k)$ for sorting `k` AC operands; $O(A)$ for prim type checks; $O(1)$ for decoding.
 
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import num.float.{canon_f64_from_bits};
-
 import num.float32.{canon_f32_from_bits};
-
 import opt.egraph.extract.model_dag.{EXN_TAG, ExtractedNode};
-
 import opt.egraph.zir_bridge.types.{
   ZirBridgeError,
   tag_ieee_fabs,
@@ -35,9 +31,7 @@ import opt.egraph.zir_bridge.types.{
   zty_int,
   zty_is_float,
 };
-
 import zir.facts.{ZirType};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 // --- AC Operand Sorting ---

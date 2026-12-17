@@ -4,7 +4,6 @@
 //! Mirrors `UnitInfo` and `UnitGraph` in `crates/zed-resolve/src/units.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ds.{
   DiGraph,
   SccResult,
@@ -14,15 +13,10 @@ import resolve.deps.ds.{
   tarjan_scc,
   topo_sort,
 };
-
 import resolve.deps.intern.{SymId, SymSet, sym_set_contains, sym_set_insert, sym_set_new, sym_set_sorted};
-
 import resolve.deps.sort.{reverse_ints};
-
 import resolve.deps.text.{int_to_str};
-
 import resolve.model.{UnitId};
-
 import resolve.model_err.{
   ErrMissingCapability,
   ErrUnitImportCycle,
@@ -30,9 +24,7 @@ import resolve.model_err.{
   ResolveError,
   sort_resolve_errors,
 };
-
 import resolve.unit_exports.{ImportSpec, UnitExports, unit_exports_new};
-
 import span.types.{span_synthetic};
 
 /// Metadata for a single compilation unit registered in [UnitGraph].

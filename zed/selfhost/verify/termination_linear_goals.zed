@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-verify/src/termination_linear.rs
 
 import verify.farkas.{verify_farkas};
-
 import verify.linear.{FarkasStep, LinearIneq, LinearTerm, linear_ineq_default, linear_ineq_is_contradiction};
-
 import verify.codec_int.{int_div_floor};
-
 import verify.termination.{AffineMeasure, AffineTerm, LinearObligationWitness};
-
 import verify.termination_error.{TerminationVerifyError};
 
 /// Maximum unsigned 32-bit integer value.

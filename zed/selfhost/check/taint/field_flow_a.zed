@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-check/src/taint/field_flow.rs
 
 import check.shared_s1.arr.{s1_int_to_str, s1_push_unique_str};
-
 import check.shared_s1.effects.{effect_table_is_branch_dead};
-
 import check.shared_s1.typed_ctx.{resolved_expr_lookup};
-
 import check.taint.param_flow_a.{ParamPathBind};
-
 import check.taint.param_mask.{ParamMask, param_mask_is_empty};
-
 import check.taint.path_map_a.{merge_strings, sym_path_starts_with, sym_path_tail};
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_flow_a.{binder_def_key};
-
 import check.taint.sinks_a.{taint_config_find_sink};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr, arena_pat, arena_pat_span};
-
 import syntax.ast.expr_ops.{FieldUpdate};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import syntax.ast.ty_pat.{PatField};
 
 /// Dynamic dependency trace recorded during `eval_expr_flow_in_deps` for the `$O(V + E)` worklist.

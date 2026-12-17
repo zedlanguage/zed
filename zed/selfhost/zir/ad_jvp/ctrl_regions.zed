@@ -8,20 +8,15 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/ctrl_regions.rs.
 
 import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
-
 import zir.ad_jvp.ctrl_regions_util.{
   bind_forwarded_region_params,
   build_paired_out_facts,
   collect_forwarded_duals,
   record_paired_outputs,
 };
-
 import zir.ad_jvp.jvp_emit.{jb_create_region, jb_latch_err};
-
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_else_handle, jb_emit_gamma, jb_emit_theta};
-
 import zir.ad_jvp.shared.{attach_not_diff_atom, type_has_atom_union};
-
 import zir.ad_jvp.state.{
   DualRegionJob,
   JvpState,
@@ -30,23 +25,14 @@ import zir.ad_jvp.state.{
   jvp_lookup_dual,
   jvp_record_dual,
 };
-
 import zir.ad_jvp.types.{MalformedOperandErr, jvp_config_not_diff_atom};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.arr.{OptInt, concat_ints};
-
 import zir.builder.{ParamSpec, param_spec_new, param_spec_typed};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{Region, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan};
-
 import intern.interner.{sym_id};
-
 import span.types.{Span};
 
 /// Returns `true` iff any [ZirType] in [tys] carries a kink/failure atom union.

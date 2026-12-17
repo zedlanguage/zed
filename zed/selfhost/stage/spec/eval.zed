@@ -5,26 +5,18 @@
 //! Mirrors: crates/zed-stage/src/spec/eval.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_r1_table.{PureFnTable};
-
 import stage.p2_core.ast_util.{
   StageResolvedView,
   collect_expr_def_refs,
   push_expr_children,
   push_stmt_children,
 };
-
 import stage.p2_core.check_types.{
   ExternalEffects,
   FactSummary,
@@ -32,7 +24,6 @@ import stage.p2_core.check_types.{
   external_effects_pure,
   fact_summary_empty,
 };
-
 import stage.spec.{
   SpecArg,
   SpecDeadBranches,
@@ -40,11 +31,8 @@ import stage.spec.{
   spec_dead_branches_is_dead,
   spec_dead_branches_new,
 };
-
 import stage.spec.const_eval.{ConstEvalCtx, SpecBudget, eval_spec_expr, spec_budget_tick};
-
 import stage.spec.crypto.{CryptoInfo, crypto_info_expr_is_secret};
-
 import stage.spec.eval_call.{
   LiveCallSite,
   build_call_spec_args,
@@ -52,7 +40,6 @@ import stage.spec.eval_call.{
   classify_spec_arg,
   make_live_call_site,
 };
-
 import stage.spec.eval_ctrl.{
   prune_else_arms,
   prune_if_branch,
@@ -60,9 +47,7 @@ import stage.spec.eval_ctrl.{
   prune_short_circuit,
   record_push_effects,
 };
-
 import stage.spec.eval_facts.{record_with_facet_summary, seed_decl_direct_facts};
-
 import stage.spec.mask.{FnParamInfo, resolve_direct_fn};
 
 /// Output of evaluating one specialized (or base) body along strictly live paths.

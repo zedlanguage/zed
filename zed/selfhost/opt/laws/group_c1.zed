@@ -11,13 +11,9 @@
 //! - Every outer value referenced inside the body is downgraded from `#unique` before duplication.
 
 import opt.laws.clone.{clone_region_tree, inline_region_into, node_span, set_region_results};
-
 import opt.laws.group_b2_helpers.{ThetaNodeTriple, collect_theta_nodes};
-
 import opt.laws.guards.{debug_filter_allows, is_pure_total_region};
-
 import opt.laws.index.{ModuleIndex, idx_const_of};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_can_visit,
@@ -27,9 +23,7 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_create_region, batch_emit_node};
-
 import opt.laws.op_mask.{
   default_else_arm,
   edge_fact_of,
@@ -38,19 +32,12 @@ import opt.laws.op_mask.{
   node_outputs_arr,
   region_slice_arr,
 };
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.util.{default_node, default_region, default_value_def};
-
 import zir.ir.{Region, ValueDef, ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Applies Law 12 (`FixUnfolding`) to every visitable `#theta` (`apply_fix_unfolding`).

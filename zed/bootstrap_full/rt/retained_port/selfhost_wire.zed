@@ -6,7 +6,6 @@
 //! generator.
 
 import rt.retained_port.{plan_port_retention};
-
 import rt.retained_port_types.{
   PortRetentionPlan,
   PortRetentionProfile,

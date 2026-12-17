@@ -11,19 +11,12 @@
 //! [scan_lower_ext_types](scan_lower_ext_types.zed).
 
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir.{RegionKind};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.builder.{param_spec_new};
-
 import zir.scan_types.{ScanScalarCarrier, ScanSemiring};
-
 import zir.scan_plan.{AssociativeCombiner, AtomicCombiner};
-
 import zir.scan_lower_ext_types.{scalar_zir_type, uses_extended_carrier};
-
 import zir.scan_lower_emitter.{
   ScanEmitter,
   scan_emitter_create_region,
@@ -32,21 +25,13 @@ import zir.scan_lower_emitter.{
   scan_emitter_emit_prim,
   scan_emitter_set_region_results,
 };
-
 import zir.arr.{get_int};
-
 import num.convert_cast.{int_to_f32_round_bits, int_to_f64_round};
-
 import num.float.{F64_SIGN_MASK, canon_f64_from_bits, f64_to_bits};
-
 import num.float32.{canon_f32_from_bits};
-
 import num.int.{int_from_zed};
-
 import num.rat.{rat_from_int};
-
 import span.types.{Span};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Bit pattern of `-0.0f32`.

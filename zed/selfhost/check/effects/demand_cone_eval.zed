@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone_eval.rs
 
 import check.effects.demand_cone_keys.{dk_check_and_insert_slice, dk_checker_new};
-
 import check.effects.demand_cone_materialize.{rc_chain_pred_with_cone, rc_materialize_own_effect};
-
 import check.effects.demand_cone_operands.{collect_unordered_operands, receiver_of_member_or_index};
-
 import check.effects.demand_cone_own.{rc_direct_own_effect};
-
 import check.effects.demand_cone_state.{
   rs_alloc_site,
   rs_build_trace,
@@ -19,7 +15,6 @@ import check.effects.demand_cone_state.{
   rs_lca_site,
   rs_merge_dk_spans,
 };
-
 import check.effects.demand_cone_types.{
   ChainState,
   DStep,
@@ -31,17 +26,11 @@ import check.effects.demand_cone_types.{
   expr_cone_empty,
   split_cones_tail,
 };
-
 import check.effects.par_bool_diag.{emit_concurrent_external_effect};
-
 import check.s3_core.env.{rv_expr_resolution};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Emits a span conflict diagnostic between two unordered causal sites.

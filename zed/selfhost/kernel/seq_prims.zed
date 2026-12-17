@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-kernel/src/seq_prims.rs
 
 import kernel.coll_bytes_prims.{eval_bytes_prim, eval_range_slice};
-
 import kernel.coll_seq_prims.{eval_array_prim};
-
 import kernel.coll_store.{
   CollRes,
   CollStore,
@@ -22,25 +20,15 @@ import kernel.coll_store.{
   coll_store_pbytes_root,
   coll_store_resolve_pvec,
 };
-
 import kernel.diff_eq.{empty_range_summary_identity};
-
 import kernel.error.{BuiltinAtoms, KernelError, OptInterner, opt_val_none};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.pseq.{pseq_to_vec};
-
 import kernel.reduce.{fold_values_prim};
-
 import kernel.remap_prims.{MatEntriesRes, materialize_coll_entries};
-
 import kernel.scan_prims.{I64Res, clamp_range_bounds, expect_i64, resolve_indexed_bounds};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
-
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_bytes, val_get, val_is_atom};
 
 /// Extracted ordered element sequence result (`#ok(va, elems) | #err(e)`).

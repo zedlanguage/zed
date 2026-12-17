@@ -6,11 +6,8 @@
 //! Mirrors: crates/zed-kernel/src/gen_eval.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_fuel_gen.{session_charge_gen_step, session_tripped_fuel_atom};
-
 import kernel.eval_hooks.{
   EvalBreakBoolRes,
   EvalBreakOptValRes,
@@ -18,25 +15,15 @@ import kernel.eval_hooks.{
   EvalHooks,
   call_eval_term_internal,
 };
-
 import kernel.eval_prov.{session_record_entry_prov};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_consume_fuel, session_pop_cap_fid};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{GenEnd, family_get, family_set, opt_family_id_some, opt_gen_end_some};
-
 import kernel.fix_tx.{session_in_fix_discovery, session_journal_gen_snapshot};
-
 import kernel.keypath.{keypath_from_steps};
-
 import kernel.lineage.{OptSym};
-
 import kernel.term.{GuardPos};
-
 import kernel.value_types.{FamilyId, TermId, ValId, val_get};
-
 import num.int.{int_from_zed};
 
 /// Unpacked metadata needed to advance one generation step (`gen_eval.rs::GenStepInfo`).

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_entry.rs
 
 import codegen.s3_core.abi.{ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -25,25 +24,15 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
-
 import codegen.s3_core.zir_nav.{s3_func_at, s3_region_at};
-
 import codegen.ssa_restitute.{emit_guarded_drop};
-
 import codegen.ssa_share.{ShareLowerIndex, share_rc_dec_sym, share_rc_inc_sym};
-
 import intern.interner.{SymId};
-
 import num.error.{int_dec_str};
-
 import span.types.{Span};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.rc_model.{ModuleRcPlan, RcOp};
 
 /// Declared SSA handles for one top-level ZIR function mirroring `zed_codegen::FuncMeta`.

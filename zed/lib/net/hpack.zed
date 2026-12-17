@@ -9,7 +9,6 @@ import net.hpack_huffman.{
   hpack_huff_encode_with,
   hpack_huff_table,
 };
-
 import net.http_types.{HttpHeader, http_append_bytes, http_bytes_eq, http_bytes_eq_str, http_str_bytes};
 
 /// RFC 7541 HPACK table and decoder limits.

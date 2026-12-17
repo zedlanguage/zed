@@ -5,9 +5,7 @@
 //! `#source` with tag `0xB1`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import resolve.deps.arr.{get_int};
 
 local TAG_PINS_LOCKFILE = 177;

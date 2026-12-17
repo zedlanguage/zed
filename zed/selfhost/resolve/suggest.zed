@@ -3,7 +3,6 @@
 //! Mirrors the UFCS lookup and typo-suggestion methods of `crates/zed-resolve/src/suggest.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.intern.{
   StringInterner,
   SymId,
@@ -13,7 +12,6 @@ import resolve.deps.intern.{
   sym_set_new,
   sym_set_sorted,
 };
-
 import resolve.deps.spelling.{
   SpellingIndex,
   SpellingSuggestion,
@@ -21,15 +19,10 @@ import resolve.deps.spelling.{
   spelling_index_new,
   spelling_query,
 };
-
 import resolve.model.{DefId, OverloadSetId, ScopeId, TypoSuggestion};
-
 import resolve.overload.{overload_intern_pair, overload_intern_prefix, overload_list_slice};
-
 import resolve.overload_arena.{overload_candidates_of};
-
 import resolve.overload_slice.{candidate_view_new, candidate_view_to_vec};
-
 import resolve.scopes_types.{LexicalEnv, UfcsCacheEntry, val_entry_new};
 
 local SUGGEST_OVERFETCH_FACTOR = 4;

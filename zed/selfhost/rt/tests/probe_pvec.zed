@@ -1,19 +1,12 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
-
 import rt.pvec.{heap_alloc_pvec, heap_pvec_set, heap_pvec_to_vec};
-
 import rt.pvec_pop.{heap_pvec_pop};
-
 import rt.pvec_push.{heap_pvec_push};
-
 import rt.tests.probe_util_ints_of.{ints_of};
-
 import rt.tests.probe_util_join_parts.{push_ints};
-
 import rt.tests.probe_util_words_of.{words_of};
-
 import rt.word.{word_as_int, word_int};
 
 /// Builds the pvec `0..<n`, then pushes, sets, and pops.

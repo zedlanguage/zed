@@ -5,11 +5,8 @@
 //! `BigInt::to_signed_bytes_le` framing for zero (`[0]`).
 
 import verify.proof_kernel.expr.{BinOp, ProofExpr, ProofVal, UnOp, expr_bool};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import verify.codec_int.{int_to_signed_le_minimal};
 
 /// Module-local constant map.

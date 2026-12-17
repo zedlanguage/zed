@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/rpc_split/validate.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.rpc_split.codegen.{sanitize_ident};
-
 import driver.rpc_split.types.{
   CutDirection,
   RpcCutPlanSummary,
@@ -12,13 +11,9 @@ import driver.rpc_split.types.{
   RpcSplitRequest,
   RpcStorePin,
 };
-
 import driver.s2_core.text.{str_is_blank, str_to_ascii_lower};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import resolve.deps.text.{str_byte, str_strip_prefix, str_trim};
-
 import zir.arr.{get_str};
 
 /// ASCII printable boundary and disallowed identifier-escape bytes (`DEL`, `'"'`, `'\\'`, `'$'`).

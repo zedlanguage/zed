@@ -4,21 +4,13 @@
 //! node order, the same interned names, and the same span layout, so node IDs, `SymId`s, and spans agree.
 
 import resolve.deps.ast.{AstArena, ast_arena_new, ast_push_decl, ast_push_expr, ast_push_stmt, ast_push_type};
-
 import resolve.deps.ast_decl.{AstDecl, AstDeclFunction};
-
 import resolve.deps.ast_expr.{AstExpr};
-
 import resolve.deps.ast_ops.{AstParam};
-
 import resolve.deps.ast_stmt.{AstStmt};
-
 import resolve.deps.ast_ty.{AstType};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_intern, interner_new, sym_id};
-
 import resolve.deps.text.{int_to_str, str_byte};
-
 import span.types.{Span, byte_pos_new, file_id_new, span_new};
 
 /// Span `lo..lo + 1` in file `0`.

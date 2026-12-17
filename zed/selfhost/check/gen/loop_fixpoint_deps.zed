@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/gen/loop_fixpoint_deps.rs
 
 import check.gen.boundary_expr.{push_expr_children};
-
 import check.gen.state.{LoopBodyState};
-
 import check.s3_core.lit_eval.{sort_dedup_ints};
-
 import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{NodeId};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.gen.{is_primed_name};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Statement-level dependency graph for SCC-topological loop carrier pre-convergence.

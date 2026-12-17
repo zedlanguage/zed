@@ -4,9 +4,7 @@
 //! tightening, and deactivation).
 
 import ds.id.{fill_bools, fill_ints, set_int};
-
 import verify.codec_int.{int_bit_len};
-
 import verify.linear.{
   FarkasStep,
   LinearIneq,
@@ -17,9 +15,7 @@ import verify.linear.{
   ineq_const,
   linear_ineq_is_contradiction,
 };
-
 import verify.tactics.omega_heap.{HeapEntry, divide_floor_row, heap_push, row_coeff_gcd, terms_map_key};
-
 import verify.tactics.types.{OmegaRefusal, OmegaWorkBudget};
 
 /// Active or deactivated inequality tracked alongside its derivation step index.

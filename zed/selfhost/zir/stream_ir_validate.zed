@@ -17,9 +17,7 @@ import zir.stream_ir.{
   WaveScopeDepth,
   stage_inputs,
 };
-
 import zir.stream_ir_cycles.{is_positive_delay_stage, validate_stream_cycles};
-
 import zir.stream_ir_ops.{
   FusedChainStep,
   KeyExtractorOp,
@@ -29,7 +27,6 @@ import zir.stream_ir_ops.{
   stream_effect_is_impure,
   stream_effect_may_fail,
 };
-
 import zir.arr.{get_int};
 
 /// Typed fallback [StreamStage](stream_ir.zed) used only in unreachable `#outOfBounds` array-index branches.

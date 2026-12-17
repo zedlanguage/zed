@@ -7,11 +7,8 @@
 //! Mirrors: crates/zed-verify/src/termination_codec.rs
 
 import verify.codec.{Writer, writer_count, writer_int, writer_raw, writer_tag, writer_u32v, writer_uvarint};
-
 import verify.linear.{FarkasStep, LinearIneq, LinearTerm, VarDomain, domain_tag};
-
 import zir.bytes.{str_to_byte_list};
-
 import verify.termination.{
   OptIntVal,
   AffineMeasure,

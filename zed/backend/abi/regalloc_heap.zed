@@ -6,9 +6,7 @@
 //! uniquely owned heap buffer (`RC=1`), guaranteeing zero copy-on-write cloning during sift-up/sift-down.
 
 import consts.{ABI_GEOM, NO_REG, RA_PACK};
-
 import reg_model.{ArchRegModel};
-
 import util.{align_up, fill_i, gi, si};
 
 local PAR_COPY_MISSING_VAL = -999999;

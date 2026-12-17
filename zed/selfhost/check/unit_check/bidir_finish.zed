@@ -8,7 +8,6 @@ import check.unit_check.attach.{
   check_with_units,
   check_without_units,
 };
-
 import check.unit_check.bidir.{
   UnitArena,
   UnitCheckContext,
@@ -18,7 +17,6 @@ import check.unit_check.bidir.{
   pop_qty,
   unit_arena_span,
 };
-
 import check.unit_check.bidir_finish_a.{
   EvalState,
   WorkItem,
@@ -28,11 +26,8 @@ import check.unit_check.bidir_finish_a.{
   finish_single_rescale,
   finish_struct_init,
 };
-
 import check.unit_check.convert.{check_unit_comparison};
-
 import check.unit_check.convert_a.{check_explicit_to};
-
 import check.unit_check.model_a.{
   QuantityType,
   qty_effective_unit,
@@ -40,11 +35,8 @@ import check.unit_check.model_a.{
   unit_env_format_diag,
   unit_env_format_interp,
 };
-
 import check.unit_check.ops.{check_len_refinement, check_range_bounds, check_ternary_op, check_unary_op};
-
 import check.unit_check.ops_bin.{check_binary_op_plan};
-
 import diag.model.{DiagDoc};
 
 /// Finishes `let`, scope restore, `if`, `::units`, interpolation, and opaque nodes.

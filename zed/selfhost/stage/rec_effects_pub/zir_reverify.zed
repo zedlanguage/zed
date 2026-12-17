@@ -4,36 +4,22 @@
 //! Mirrors: crates/zed-stage/src/rec_effects_pub/zir_reverify.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import verify.termination.{TerminationCert, VerifiedTerminationReport};
-
 import verify.termination_decode.{decode_termination_cert};
-
 import verify.termination_error.{TerminationVerifyError};
-
 import verify.termination_zir_callees.{VerifiedCalleeContext, verified_callee_ctx_new};
-
 import verify.termination_zir_ctx.{ZirTerminationContext, zir_termination_context_new};
-
 import verify.termination_zir_ctx_api.{
   zir_ctx_find_uncertified_caller_bound_violations,
   zir_ctx_verify_cert_for_funcs_and_record,
 };
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import stage.p2_core.check_types.{CallBound, CycleWitnessReason, MemoryVerdict, TerminationProofKind};
-
 import stage.p2_core.dag_types.{CompileNodeId};
 
 /// Fail-closed termination verdict published after independent `verify` replay.

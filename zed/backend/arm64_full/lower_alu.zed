@@ -1,13 +1,9 @@
 //! AArch64 ALU, scalar `f64` floating-point, and NEON/crypto intrinsic lowering helpers (`PortCaps = []`).
 
 import consts.{A64_REG, A64_ENC, A64_OP};
-
 import encode.{ArmInst, encode_inst, mk_inst};
-
 import ir_consts.{IR_OP, IR_INTRIN_ID};
-
 import isa_tiers.{cond_eq, cond_gt, cond_le, cond_lt, cond_mi, cond_ne};
-
 import regalloc.{RegAllocResult};
 
 /// Signed division overflow guard sign-bit and branch-skip offsets.

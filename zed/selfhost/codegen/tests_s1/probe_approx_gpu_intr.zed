@@ -8,34 +8,22 @@ import codegen.approx_math.{
   approx_pwl_eval_batch,
   approx_reference_smoke,
 };
-
 import codegen.approx_math.plan.{plan_bilinear_kernel, select_newton_plan, select_remez_plan};
-
 import codegen.approx_math.types.{ApproxDomain, RemezSpec};
-
 import codegen.atom_table.{atom_table_default};
-
 import codegen.gpu.{cuda_compiler_choice, gpu_tool_args, lower_gpu_program, validate_cuda_arch};
-
 import codegen.gpu.schedule.{GpuFunction, GpuProgram};
-
 import codegen.intrinsics.{build_x86_isa_flags, effective_intrinsic_lowering, target_intrinsic_lowering};
-
 import codegen.intrinsics_emit.{
   intrinsics_emit_summary,
   plan_target_has_intrinsic_clif,
   scalar_op_clif_opcode,
   scalar_op_from_id,
 };
-
 import codegen.s1_core.bytes_util.{bytes_to_hex};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import zir.intrinsics.{cpu_feat_avx2, cpu_feat_dit_doit, cpu_feat_popcnt, cpu_feat_x86_v3, intrinsic_all};
-
 import zir.intrinsics_tiers.{CpuTierSpec};
-
 import zir.ir.{zir_module_new};
 
 /// Plans a Remez `exp` kernel on `[-0.25, 0.25]` and returns `"<degree>:<elide>:<64-hex>"`.

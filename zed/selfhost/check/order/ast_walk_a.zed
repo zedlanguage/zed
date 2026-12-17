@@ -4,41 +4,23 @@
 //! Mirrors: crates/zed-check/src/order/ast_walk.rs
 
 import check.order.chunk.{ChunkByCertificate};
-
 import check.order.discharge.{SortPruningPlan};
-
 import check.order.lattice_a.{SeqOrderFact};
-
 import check.order.mono_alg.{Monotonicity};
-
 import check.order.slice_diag.{RangeSlicePlan};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx};
-
 import diag.bag.{DiagBag, diag_bag_new};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.decl.{Stmt};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.remap.{remap_child_exprs};
-
 import types.arena.{ty_arena_new};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Recorded static order-analysis plan attached to a checked collection expression.

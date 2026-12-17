@@ -5,7 +5,6 @@
 //! `crates/zed-diag/src/render_text.rs` 1-to-1.
 
 import diag.model.{Label, Severity, label_style};
-
 import diag.render_events.{
   LineEvent,
   ResolvedLabel,
@@ -13,9 +12,7 @@ import diag.render_events.{
   label_line_byte_span,
   resolve_label,
 };
-
 import diag.render_sections.{Palette, format_line_col, palette_severity_color};
-
 import diag.sanitize.{
   MAX_LINE_WINDOW_BYTES,
   SanitizedWindow,
@@ -26,11 +23,8 @@ import diag.sanitize.{
   window_contains_label_focus,
   window_span_pad_and_width,
 };
-
 import span.source_file.{SourceFile, bytes_utf8_slice};
-
 import span.types.{LineCol};
-
 import diag.text_util.{join_str_chunks, diag_int_dec, pad_left, repeat_str};
 
 /// Minimum line-number gutter width in columns (`2`).

@@ -7,31 +7,18 @@
 //! Mirrors: crates/zed-zir/src/ddg_hash.rs
 
 import zir.ddg_rank.{ValueDdgRank, ddg_edge_rank_tag};
-
 import zir.ffi_meta_mod.{mix_ffi_digest};
-
 import zir.frames_hash.{compute_frame_window_digest};
-
 import zir.intrinsics_tiers_mod.{mix_intrinsics_digest};
-
 import zir.ir.{ZirModule, zir_has_attached_plans};
-
 import zir.linalg_ad_meta_mod.{mix_linalg_ad_digest};
-
 import zir.par_fork_hash.{mix_par_fork_plans_digest};
-
 import zir.hash.sort_util.{sort_digests};
-
 import zir.patch_hash.{compute_patch_plan_alpha_digest, compute_splice_plan_alpha_digest};
-
 import zir.stream_ir_hash.{compute_stream_plan_digest};
-
 import zir.theta_hash.{compute_theta_plan_digest};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import intern.interner.{StringInterner};
 
 /// Domain tag of one [ValueDdgRank] entry digest.

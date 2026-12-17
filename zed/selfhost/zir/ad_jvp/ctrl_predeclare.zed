@@ -8,22 +8,16 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/ctrl.rs.
 
 import zir.ad_jvp.carrier.{tangent_zir_type};
-
 import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
-
 import zir.ad_jvp.clone_math_need.{MathCloneNeed, collect_needed_math_clones};
-
 import zir.ad_jvp.jvp_emit.{jb_begin_function};
-
 import zir.ad_jvp.math_wrap.{populate_math_wrapper_func};
-
 import zir.ad_jvp.shared.{
   attach_not_diff_atom,
   is_differentiable_zir_type,
   jvp_math_catalog_lookup_func,
   jvp_math_op_idx,
 };
-
 import zir.ad_jvp.state.{
   DualRegionJob,
   JvpState,
@@ -34,19 +28,12 @@ import zir.ad_jvp.state.{
   jvp_record_clone_val,
   jvp_record_dual,
 };
-
 import zir.ad_jvp.types.{ImpureNodeErr, JvpError, TangentVal, jvp_config_not_diff_atom};
-
 import zir.arr.{OptInt, set_opt_int};
-
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{FuncDef, Region, ValueDef, ZirModule, zir_edge_fact};
-
 import intern.interner.{SymId, sym_id};
-
 import span.types.{span_synthetic};
 
 /// Returns the optional debug name `SymId` of SSA value [vid] in [src].

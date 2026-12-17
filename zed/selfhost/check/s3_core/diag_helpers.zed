@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-check/src/failure.rs
 
 import check.s3_core.lit_eval.{int_to_dec};
-
 import diag.model.{DiagDoc, diag_error, diag_with_primary_label};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.print.{format_type};
 
 /// Diagnostic code for static type mismatches.

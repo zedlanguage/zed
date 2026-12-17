@@ -9,13 +9,9 @@
 //! method becomes a function taking and returning the [Rewriter] value.
 
 import zir.builder.{ModuleBuilder, ParamSpec, builder_create_region, builder_set_region_results};
-
 import zir.builder_emit.{builder_emit_const};
-
 import zir.contify_lower.{ExitId, ExitTable, WrapStep, exit_table_is_direct, exit_table_push};
-
 import zir.contify_meta.{ContifyMetaIndex, TailReachIndex};
-
 import zir.contify_types.{
   ContifyPlanEntry,
   HostGroup,
@@ -26,23 +22,14 @@ import zir.contify_types.{
   PlannedContify,
   contify_decision_is_contified,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{Node, Region, RegionKind, ZirModule, zir_node_span};
-
 import zir.ir_ops.{ConstVal, ElseArm, ForkMode, JoinMode, ParBoolOp};
-
 import zir.rc_liveness.{liveness_region};
-
 import ds.dense_map.{dense_map_get};
-
 import zir.arr.{set_opt_int};
-
 import span.types.{Span, span_synthetic};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Continuation applied to a lowered region's final value tuple.

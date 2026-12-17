@@ -7,11 +7,8 @@
 //! Mirrors: crates/zed-verify/src/termination_error.rs
 
 import ds.id.{set_int};
-
 import verify.cert_error.{CertError};
-
 import zir.arr.{get_int};
-
 import verify.farkas.{FarkasError};
 
 /// Rejection reasons returned by termination certificate verification.

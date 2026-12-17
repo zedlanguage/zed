@@ -6,11 +6,8 @@
 //! `min`, `max`), lattice operations, and finite-chain widening/narrowing.
 
 import domains.core_float_bits.{FloatKind};
-
 import domains.core_num.{int_to_str};
-
 import domains.float_interval.ops.{div_interval};
-
 import domains.float_interval.arith.{
   fiv_abs_impl,
   fiv_add_impl,
@@ -21,7 +18,6 @@ import domains.float_interval.arith.{
   fiv_neg_impl,
   fiv_widen_impl,
 };
-
 import domains.float_interval.carrier.{
   CanonFloat,
   FloatInterval,

@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir.rs
 
 import intern.interner.{SymId, interner_intern};
-
 import span.types.{Span};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -19,16 +15,12 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.rec_zir_euler.{
   emit_pure_euler_fold_call_with_args,
   emit_pure_euler_map_call_with_args,
 };
-
 import check.elab.lower_gen.rec_zir_work.{emit_general_shape_driver_call_with_args};
-
 import check.s4_core.plan_types.{RecShapeGraph};
-
 import check.s4_core.util.{get_int_or};
 
 /// Zero count constant (`0`).

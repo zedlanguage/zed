@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-driver/src/agent_query_ws.rs
 
 import driver.agent_handles.{DeclEntry, resolve_handle};
-
 import driver.agent_json.{hash_source_hex};
-
 import driver.agent_query.{query_source_parsed, resolution_matches_defs};
-
 import driver.agent_query_render.{
   QueryHit,
   QueryMode,
@@ -19,9 +16,7 @@ import driver.agent_query_render.{
   sort_hits,
   type_name,
 };
-
 import driver.s1_core.error.{DriverError};
-
 import driver.s1_core.text.{
   is_ascii_digit,
   str_slice_byte,
@@ -30,17 +25,11 @@ import driver.s1_core.text.{
   str_strip_prefix,
   str_trim,
 };
-
 import driver.s1_core.types.{LinkedSpanMap, linked_span_map_or_synth};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import resolve.model.{DefInfo, OverloadSet, Resolution};
-
 import span.source_file.{SourceFile};
-
 import span.types.{FileId, Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat_span, arena_type_span};
 
 /// Multi-unit linked workspace query context (`PortCaps = []`).

@@ -12,7 +12,6 @@ import rt.dbsp_quant.{
   dbsp_witness_query,
   dbsp_witness_step_delta,
 };
-
 import rt.par_fold_quant.{
   ParBoolWord,
   combine_chunk_out,

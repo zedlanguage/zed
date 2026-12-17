@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call/lower_ssa.rs
 
 import codegen.c_abi.layout.{layout_cache_new};
-
 import codegen.c_abi.target.{CAbiTarget};
-
 import codegen.c_abi.types.{
   CFnPtrSig,
   CTypeArena,
@@ -15,9 +13,7 @@ import codegen.c_abi.types.{
   c_arena_prim,
   c_type_arena_new,
 };
-
 import codegen.ffi_call.plan.{lower_foreign_call};
-
 import codegen.ffi_call.plan_types.{
   ForeignCallLoweringPlan,
   ForeignImportDecl,
@@ -25,13 +21,9 @@ import codegen.ffi_call.plan_types.{
   ForeignReturnMarshaling,
   OwnedHandleReturn,
 };
-
 import codegen.s1_core.bytes_util.{push_i64_le, push_u16_le, push_u32_le};
-
 import codegen.s1_core.clif_ir.{CodegenError};
-
 import ds.id.{u32_max};
-
 import zir.ffi_meta.{ZirFfiPrim, ZirForeignImport, zir_ffi_prim_tag};
 
 /// Wire limits, header magic (`"ZFFI"`), and flag bitmasks for the `ZFFI` binary descriptor codec.

@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/remap_expr_law.rs
 
 import check.group.{LevelNameSource, propagate_level_names};
-
 import check.s5b_core.diag_helpers.{e_type_mismatch, invalid_op_diag, push_constrained_diag};
-
 import check.s5b_core.env.{TypeEnv};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.remap.{RemapClause};
-
 import types.arena_ctors.{arena_array};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{is_subtype};
 
 /// Monoid reduction operator supported on calculus-register `as`/`into` (`>< op`).

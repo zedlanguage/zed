@@ -12,25 +12,15 @@
 //! per-node tables are converted to maps for that step and back afterward.
 
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.facts.{AliasClass};
-
 import zir.rc_alias.{input_alias, refine_all_aliases};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs, infer_borrows_with_liveness};
-
 import zir.rc_dismantle.{plan_module_dismantle};
-
 import zir.rc_dismantle_types.{DismantleCtx, dismantle_export_refill_sites};
-
 import zir.rc_insert.node.{InsertBuffers, RegionPlanCtx};
-
 import zir.rc_insert.region.{plan_single_region};
-
 import zir.rc_insert.scratch.{scratch_new};
-
 import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
-
 import zir.rc_model.{
   ModuleRcPlan,
   MovedOuterEntry,
@@ -41,27 +31,16 @@ import zir.rc_model.{
   RestitutedCallEntry,
   region_rc_plan_empty,
 };
-
 import zir.rc_outcomes.{analyze_outcomes};
-
 import zir.rc_outcomes_map.{compute_callee_restitute_map_with_calls};
-
 import zir.rc_outcomes_types.{ModuleOutcomes, RestitutedCallSite, ShellRefill};
-
 import zir.rc_restitute_plan.{plan_restitutions};
-
 import zir.rc_reuse.{ReuseTables, run_module_reuse_pairing};
-
 import zir.rc_reuse.layout_infer.{infer_value_layouts};
-
 import zir.rc_verify_ops.{check_no_uncaptured_lambda_refs};
-
 import zir.validate.{validate_module};
-
 import zir.arr.{get_int, sort_dedup_ints};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Planner state threaded across regions: dense region plans, their presence mask, and the buffers.

@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/reduce_par_lower.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.intrinsics.{IntrinsicId};
-
 import zir.ir.{zir_intrinsic_of};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.par_fold_flags.{
   ParFoldFlags,
   par_fold_carrier_auto,
@@ -30,9 +22,7 @@ import zir.par_fold_flags.{
   par_fold_policy_compensated_f64,
   par_fold_policy_exact_f64,
 };
-
 import check.elab.block_elab.ty_cache.{cache_lower_opt};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -41,14 +31,12 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.reduce_plan.{
   ParFoldCombiner,
   SurfaceFoldPolicy,
   par_fold_combiner_flag_op,
   recognize_combiner_with_intrinsics,
 };
-
 import check.s4_core.typed_unit.{typed_expr_type};
 
 /// Packed configuration for [emit_zir_par_fold].

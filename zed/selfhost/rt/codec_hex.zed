@@ -8,9 +8,7 @@ import rt.codec_bin_core.{
   bin_err_truncated,
   check_and_reserve,
 };
-
 import rt.heap_raw.{RtHeap};
-
 import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
 
 /// ASCII byte bounds and offsets for hexadecimal digits (`0-9`, `a-f`, `A-F`).

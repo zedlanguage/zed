@@ -15,23 +15,14 @@ import zir.remap.{
   zir_injectivity_catalog_version_v1,
   zir_proof_grade_is_proof_grade,
 };
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule, zir_node_inputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.keypath_ops.{lineage_is_valid_bijection};
-
 import zir.remap_emit.sign.{validate_power_domains};
-
 import zir.arr.{get_int};
-
 import hash.digest.{digest_eq};
-
 import intern.interner.{SymId};
-
 import num.rat.{rat_eq, rat_is_zero};
 
 /// Computes exact integer $2^n$ iteratively for non-negative [n].

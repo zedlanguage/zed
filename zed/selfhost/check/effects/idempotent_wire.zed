@@ -11,13 +11,9 @@ import check.effects.idempotent.{
   idemp_summary_pure,
   idemp_summary_unknown_non_idempotent,
 };
-
 import check.effects.idempotent_compose.{IdempotentWriteSummary};
-
 import check.effects.idempotent_ops.{ResiliencePolicyKind, check_retry_or_hedge_idempotency};
-
 import check.effects.types.{EffectTable, et_def_idempotency_summary, et_expr_effects};
-
 import check.s3_core.env.{
   CheckEnv,
   ResolvedView,
@@ -26,23 +22,14 @@ import check.s3_core.env.{
   rv_def,
   rv_expr_resolution,
 };
-
 import diag.model.{diag_error, diag_with_note};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{InterfaceMember, StructField};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Permanent diagnostic code: `@idempotentWrite` declaration or block performs a non-idempotent write.

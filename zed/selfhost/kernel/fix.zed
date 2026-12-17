@@ -15,7 +15,6 @@ import kernel.eval_hooks.{
   call_family_contains_key,
   call_materialize_family_id,
 };
-
 import kernel.eval_state.{
   EvalSession,
   session_alloc_val,
@@ -27,7 +26,6 @@ import kernel.eval_state.{
   session_push_pure_ctx,
   session_sort_keys,
 };
-
 import kernel.eval_types.{
   ActiveFixEntry,
   DefinednessSpec,
@@ -36,17 +34,11 @@ import kernel.eval_types.{
   OptFixDiscovery,
   OptFixTrace,
 };
-
 import kernel.family.{family_get, family_is_unbounded, family_origin_keypath, opt_family_id_some};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.fix_attempt.{session_finish_attempt_result, session_lookup_active_fix_value};
-
 import kernel.fix_bounded.{finalize_definedness_cone};
-
 import kernel.fix_schedules.{ConeRunRes, run_definedness_chaotic, run_definedness_rounds};
-
 import kernel.fix_tx.{
   session_fix_pending_atom,
   session_in_fix_discovery,
@@ -56,15 +48,10 @@ import kernel.fix_tx.{
   session_rollback_cache_journal,
   value_contains_fix_pending,
 };
-
 import kernel.fix_waiter.{CommittedPortBatch};
-
 import kernel.port_tx.{ports_begin_tx};
-
 import kernel.value_coll_sort.{sort_dedup_family};
-
 import kernel.value_ord_traits.{val_eq};
-
 import kernel.value_types.{FamilyEntry, FamilyId, ValId};
 
 /// Stack item for iterative `Pull` schedule DFS (`fix.rs::PullStep`).

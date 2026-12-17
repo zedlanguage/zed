@@ -3,39 +3,24 @@
 //! Mirrors: crates/zed-check/src/theories.rs
 
 import check.descent.bkn07.{infer_bkn07_ranking};
-
 import check.descent.bkn07_prune.{SccFnParams};
-
 import check.descent.model.{SizeChangeEdge, SizeChangeGraph};
-
 import check.ffi.unit.{check_unit_ffi};
-
 import check.fix_check.{classify_unit_loops};
-
 import check.ports.{commit_allows_collision_discharge, commit_allows_retry_or_hedge};
-
 import check.ports_consume.unit_check.{check_unit_ports};
-
 import check.rec.types.{lower_all_type_sccs};
-
 import check.rec.wto.{check_ordered_decl_sccs};
-
 import check.theories.catalog.{monoid_theory, semigroup_theory};
-
 import check.theories.registry.{
   theory_registry_interface_digest,
   theory_registry_new,
   theory_registry_register,
 };
-
 import diag.text_util.{str_slice_bytes};
-
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{FileId, span_synthetic};
-
 import syntax.parser.{parse_module_with_mode};
-
 import types.arena.{ty_arena_new};
 
 /// Formats an integer into decimal text for deterministic probe output.

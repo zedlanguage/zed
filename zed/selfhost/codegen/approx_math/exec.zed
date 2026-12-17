@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-codegen/src/approx_math/exec.rs
 
 import codegen.approx_math.emit_cg.{CompiledApproxKernel};
-
 import codegen.approx_math.ir_pwl_newton.{eval_newton_scalar, eval_pwl_scalar};
-
 import codegen.approx_math.ir_remez.{eval_remez_bits};
-
 import codegen.approx_math.model.{ApproxMathError};
-
 import codegen.approx_math.reference.{
   eval_approx_func_exact,
   eval_de_groote_quat_i64_ref,
@@ -18,7 +14,6 @@ import codegen.approx_math.reference.{
   eval_strassen_2x2_f64_ref,
   eval_strassen_2x2_i64_ref,
 };
-
 import codegen.approx_math.types.{
   ApproxFloatKind,
   BilinearKernelKind,

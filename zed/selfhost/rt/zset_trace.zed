@@ -5,13 +5,9 @@
 //! [zarr_diff_distinct] reports exact `+1` / `-1` set transitions.
 
 import rt.word.{Word};
-
 import rt.zset.{zbatch_weight_of};
-
 import rt.zset_ops.{zbatch_add};
-
 import rt.zset_order.{word_cmp_default};
-
 import rt.zset_types.{ZBatch, ZEntry, ZSetError, checked_add_i64, zentry_at, zset_err_weight_overflow};
 
 /// Returns the first index of [entries] whose key is `>= key` (or `> key` when [strict]).

@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/eval_r1_call.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_decl, arena_ty};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_cache.{ResidualReason};
-
 import stage.eval_ops.{OptConstVal};
 
 /// Sound 3-way classification of whether a parameter type accepts a bare atom `#tag`.

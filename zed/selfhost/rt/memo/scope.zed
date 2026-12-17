@@ -1,13 +1,9 @@
 //! Mirrors: crates/zed-rt/src/memo/scope.rs
 
 import rt.heap_raw.{RtHeap};
-
 import rt.memo.{MemoLimits, MemoStats, memo_limits_unbounded};
-
 import rt.memo.arena_core.{MemoArena, memo_arena_with_config};
-
 import rt.memo.arena_ops.{ReclaimOutcome, memo_arena_release_all};
-
 import rt.memo.error_promoted.{empty_memo_err};
 
 /// Per-execution scoped `@memoizationArena` lifecycle manager (`memo/scope.rs::MemoScopeStack`).

@@ -12,19 +12,12 @@
 //! Mirrors: crates/zed-zir/src/hash_facts.rs.
 
 import zir.facts.{DomainSummary, EdgeFact, ZirRecordField, ZirType};
-
 import zir.ir_ops.{ConstVal};
-
 import ds.id.{reverse_ints};
-
 import hash.hasher.{FramedHasher};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import span.types.{u32_max};
-
 import zir.bytes.{int_to_signed_bytes_be};
-
 import num.int.{int_to_zed};
 
 /// Resolved record field entry paired with its UTF-8 name for canonical sorting.

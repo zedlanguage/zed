@@ -26,7 +26,13 @@ impl CanonFmt<'_> {
                 .and_then(|&d| self.arena.decl_span(d))
                 .map_or(u32::MAX, |s| s.start.0);
 
-            self.push_drain_leading(start, idx > 0, None, false);
+            let packed_import = idx > 0
+                && super::is_import_decl(self.arena, decls[idx - 1])
+                && super::is_import_decl(self.arena, decl);
+            if packed_import {
+                self.push_hard_line();
+            }
+            self.push_drain_leading(start, idx > 0 && !packed_import, None, false);
             self.push_decl(decl);
             self.push_drain_trailing(end, next_start, true);
         }

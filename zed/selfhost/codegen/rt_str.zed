@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-codegen/src/rt_str.rs
 
 import codegen.rt_owned.{user_atom_id_of, word_to_int};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.bytes as rt_bytes;
-
 import rt.bytes.{heap_bytes_slice_from_ptr};
-
 import rt.heap.{heap_retain_live};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of};
-
 import rt.rope.{heap_alloc_rope_str, heap_rope_byte_len, heap_rope_char_len, heap_rope_to_utf8_bytes};
-
 import rt.rope_ops.{heap_rope_slice_chars};
-
 import rt.word.{Word, word_atom, word_int};
-
 import zir.bytes.{byte_list_to_str};
 
 /// Returns `true` iff [cp] is a valid Unicode scalar value (`0..=0xD7FF` or `0xE000..=0x10FFFF`).

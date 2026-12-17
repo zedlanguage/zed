@@ -5,21 +5,13 @@
 //! under `DotAssign` mode. Split from `export_hash_expr.zed` to keep both files under the 500-line limit.
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_stmt};
-
 import resolve.deps.ast_ops.{BindTarget};
-
 import resolve.deps.ast_stmt.{AstStmt};
-
 import resolve.deps.intern.{StringInterner};
-
 import resolve.export_hash_core.{AlphaScope, HashWork, LocalHashEnv, push_hw};
-
 import resolve.export_hash_expr_data.{hash_dot_bind_meta};
-
 import resolve.export_hash_gen.{hash_emit_stmt, hash_indexed_def, hash_push, hash_stmt_initial};
 
 local K = {

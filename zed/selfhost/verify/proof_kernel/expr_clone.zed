@@ -15,7 +15,6 @@ import verify.proof_kernel.expr.{
   expr_let,
   expr_unary,
 };
-
 import intern.interner.{SymId};
 
 /// Worklist task for strictly iterative deep cloning of a [ProofVal].

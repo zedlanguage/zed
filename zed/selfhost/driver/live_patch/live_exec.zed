@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-driver/src/live_patch/live_exec.rs
 
 import driver.live_eval.cap.{WxPageId};
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_patch.diff.{ReactiveDiffPlan, reactive_diff_plan_new};
-
 import driver.live_patch.live_exec_zir.{
   ExtractedZirEntry,
   ExtractedZirModule,
@@ -19,16 +16,13 @@ import driver.live_patch.live_exec_zir.{
   wx_tombstone_deleted_unit_slots,
   wx_wire_pending_callees,
 };
-
 import driver.live_patch.reconcile.{LiveValueStore, live_value_store_new};
-
 import driver.live_patch.stack_osr.{
   LiveStackSnapshot,
   SafepointBarrier,
   safepoint_barrier_new,
   safepoint_poll_o1,
 };
-
 import driver.live_patch.types.{
   FnSlotId,
   LiveHeapState,
@@ -37,18 +31,14 @@ import driver.live_patch.types.{
   live_heap_release,
   live_heap_retain,
 };
-
 import driver.live_patch.wx_bridge.{wx_live_add_verified_fn, wx_swap_slot_with_artifact};
-
 import driver.live_patch.wx_bridge_ops.{
   WxCodeTable,
   wx_code_table_new,
   wx_code_table_slot_by_name,
   wx_code_table_unpin_epoch,
 };
-
 import driver.live_patch.wx_bridge_undo.{WxPatchCap};
-
 import driver.live_patch.wx_invoke.{
   wx_invoke_native_slot_ref,
   wx_invoke_pinned_page,
@@ -57,13 +47,9 @@ import driver.live_patch.wx_invoke.{
   wx_live_word_to_val,
   wx_val_to_live_word,
 };
-
 import driver.live_patch.wx_page.{EvalTableConfig};
-
 import hash.digest.{digest_eq};
-
 import intern.interner.{StringInterner};
-
 import zir.ir.{ZirModule};
 
 /// Cooperative execution frame handle binding a live function slot, active W^X page, and wave counter.

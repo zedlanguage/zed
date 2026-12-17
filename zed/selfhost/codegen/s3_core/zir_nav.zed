@@ -1,9 +1,7 @@
 //! Shared ZIR arena accessors and iterative child-region traversal helpers for Shard 3.
 
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -15,9 +13,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Empty fallback `Node` used in unreachable bounds arms.

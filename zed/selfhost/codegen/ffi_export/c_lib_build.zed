@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export/c_lib_build.rs
 
 import codegen.atom_table.{AtomTable, atom_table_default};
-
 import codegen.c_abi.types.{CTypeArena};
-
 import codegen.ffi_export.c_lib_bridge.{emit_c_bridge_source};
-
 import codegen.ffi_export.emit_wrapper.{emit_c_wrappers};
-
 import codegen.ffi_export.header.{emit_abi_dump_json, emit_c_header};
-
 import codegen.ffi_export.plan.{plan_c_exports};
-
 import codegen.ffi_export.spec.{ExportManifest, ExportModuleSpec};
-
 import codegen.s1_core.clif_ir.{CodegenError, OptLevel};
-
 import hash.digest.{Digest};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Configuration for building a standalone `@export("c")` `.so` or `.a` C library.

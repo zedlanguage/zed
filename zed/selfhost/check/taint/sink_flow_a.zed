@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/taint/sink_flow.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.taint.lattice.{taint_lattice_write_canonical_set};
-
 import check.taint.lattice_a.{
   TaintLabelId,
   TaintLattice,
@@ -17,29 +15,17 @@ import check.taint.lattice_a.{
   taint_set_join,
   taint_set_le,
 };
-
 import check.taint.param_flow_a.{FnParamRetFlow, ParamFlowRef, PatFlowBind, PathParamMap};
-
 import check.taint.param_mask.{param_mask_to_u64_saturated};
-
 import check.taint.path_map_a.{PathIntMap, PathStrMap};
-
 import check.taint.sinks_a.{SanitizerAuditEntry, TaintViolation, taint_summary_hash_tag};
-
 import check.taint.transfer_a.{TaintVal};
-
 import diag.bag.{DiagBag};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Quiescent, dead-branch-excluded taint summary published per definition, expression, or lambda.

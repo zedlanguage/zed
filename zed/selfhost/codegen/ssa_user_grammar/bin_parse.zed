@@ -7,7 +7,6 @@
 //! falls back cleanly to `zed_rt_user_grammar_parse` on mismatch.
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   ir_alloc_slot,
   ir_empty_block,
@@ -25,7 +24,6 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_user_grammar.plan.{
   BinStep,
   BinaryStructPlan,
@@ -34,9 +32,7 @@ import codegen.ssa_user_grammar.plan.{
   RtScalarType,
   plan_binary_struct,
 };
-
 import rt.word_atoms.{tag_bool, tag_f64, tag_int};
-
 import zir.ir_ids.{ValueId};
 
 /// Total constant map for binary scalar decoding constants.

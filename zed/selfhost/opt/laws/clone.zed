@@ -12,19 +12,12 @@ import opt.laws.clone_ctx.{
   map_or_resolve,
   queue_child_clone,
 };
-
 import opt.laws.index.{ModuleIndex, idx_producer};
-
 import opt.laws.index_batch.{RewriteBatch, batch_resolve};
-
 import opt.laws.op_mask.{empty_span, node_child_regions, node_inputs_arr, node_outputs_arr};
-
 import span.types.{Span};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, RegionKind, ZirModule};
 
 /// Returns the fallback empty `Span(file: 0, start: 0, end: 0)` matching `clone::EMPTY_SPAN`.

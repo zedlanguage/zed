@@ -4,13 +4,9 @@
 //! record-field sorting so `types.arena_ops_inter` stays well under the 500-LOC cap.
 
 import domains.core_num.{default_crt_max_bits};
-
 import domains.product.{IntDomain, idom_meet};
-
 import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
-
 import types.carrier.{CarrierMask, carrier_mask, carrier_mask_eq, carrier_mask_intersects};
-
 import types.float_domain.{FloatDomain, float_domain_meet};
 
 /// Internal accumulator mirroring `crate::arena_ops::InterAcc`.

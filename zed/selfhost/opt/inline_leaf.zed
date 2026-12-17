@@ -13,13 +13,9 @@
 //! Mirrors: crates/zed-opt/src/wave_o15c_cov_tests.rs
 
 import intern.interner.{sym_id};
-
 import zir.arr.{get_int, sort_dedup_ints, sorted_contains_int};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.ir.{
   Node,
   Region,
@@ -30,9 +26,7 @@ import zir.ir.{
   zir_node_inputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, PrimOp, id_span_empty, id_span_new};
 
 /// Maximum guard-chain walk depth when checking call restitution.

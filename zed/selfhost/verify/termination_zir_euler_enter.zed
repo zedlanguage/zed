@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_euler.rs
 
 import zir.arr.{contains_int, get_int, slice_ints};
-
 import verify.termination_zir_arith.{zir_empty_func, zir_empty_node, zir_empty_region, zir_regions_or_empty};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule};
-
 import zir.ir_ops.{IdSpan};
-
 import verify.termination_zir_euler_env.{
   EnterEnv,
   EnterFrame,

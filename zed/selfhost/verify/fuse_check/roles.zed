@@ -4,23 +4,14 @@
 //! classifier live in `verify.fuse_check.roles_ext`.
 
 import intern.interner.{StringInterner};
-
 import verify.fuse_check.analyze_types.{LoopRole};
-
 import verify.fuse_check.error.{FuseCheckError};
-
 import verify.fuse_check.index.{VerifyIndex, idx_producer, idx_use_count};
-
 import verify.fuse_check.roles_appender.{match_appender_shape};
-
 import verify.fuse_check.roles_base.{is_empty_array_make, is_empty_map_make};
-
 import verify.fuse_check.roles_ext.{classify_merger_order};
-
 import verify.fuse_check.roles_merger.{match_map_merger_role, match_vec_merger_role};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.ir.{Node, ZirModule};
 
 /// Classified loop role with its permitted special nodes, mirroring `roles::ClassifiedRole`.

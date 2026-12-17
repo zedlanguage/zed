@@ -4,15 +4,10 @@
 //! `superopt_peephole_core` so `lower.zed` does not transitively pull the x86-64 decoder into AOT ELFs.
 
 import decode.{decode_inst};
-
 import encode.{encode_inst};
-
 import bytes_util.{EXT_OP};
-
 import inst.{OP, REG, inst_rr, mk_inst, x64_inst_eq};
-
 import ir.{IrFunc, RegAllocPlan};
-
 import superopt_peephole_core.{X64SuperoptAna, analyze_x64_superopt_core, try_lower_x64_superopt_core};
 
 /// Single-pass `O(N)` constant-propagation and liveness summary for x64 superopt matching.

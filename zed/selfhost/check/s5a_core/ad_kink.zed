@@ -1,19 +1,12 @@
 //! Extracted iterative `ad.surface` kink-detection helpers (`s5a_core.ad_kink`).
 
 import check.s5a_core.env_ops.{unwrap_annotated_decl};
-
 import check.s5a_core.types.{ResolvedUnitView};
-
 import check.s5a_core.types_ops.{resolved_view_expr};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Collects explicit value expressions from call arguments.

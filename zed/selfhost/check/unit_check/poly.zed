@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/unit_check/poly.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.unit_check.convert_a.{CheckedRescale};
-
 import check.unit_check.model.{unit_error_to_diag};
-
 import check.unit_check.model_a.{QuantityType, UnitCheckEnv, e_unit_polymorphic_error, unit_env_format_diag};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.ext_intern.{StringInterner, SymId};
-
 import domains.units.ext_rat.{Rat, rat_is_one};
-
 import domains.units.infer.{
   UnitInferSolver,
   solver_add_div,
@@ -28,7 +21,6 @@ import domains.units.infer.{
   solver_new,
   solver_solve,
 };
-
 import domains.units.infer_terms.{
   UnitSolution,
   UnitTerm,
@@ -38,13 +30,9 @@ import domains.units.infer_terms.{
   uterm_is_concrete,
   uterm_var,
 };
-
 import domains.units.types.{Unit, UnitError, UnitVarId, unit_linear};
-
 import domains.units.vec.{uvec_is_one};
-
 import domains.units_affine.types.{NumericKind};
-
 import span.types.{Span};
 
 /// Unit type inside a polymorphic function signature (`§4.1`).

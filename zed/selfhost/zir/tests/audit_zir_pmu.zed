@@ -2,9 +2,7 @@
 //! and `par_fold_flags`).
 
 import zir.par_fold_flags.{par_fold_op_max};
-
 import zir.prim_meta.{prim_is_non_retaining_read};
-
 import zir.prim_meta_ext.{prim_ext_simple_meta, prim_from_ext_tag};
 
 local K = { #min_n -> 16, #tag_base -> 124, #tag_span -> 6 };

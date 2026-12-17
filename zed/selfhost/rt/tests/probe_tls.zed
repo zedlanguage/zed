@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.rope_utf8.{utf8_string_to_bytes};
-
 import rt.tls_chain.{
   is_valid_dns_hostname,
   match_dns_pattern,
@@ -11,7 +10,6 @@ import rt.tls_chain.{
   validate_der_tree,
   verify_cert_dns_hostname,
 };
-
 import rt.tls_record.{
   max_tls_ciphertext,
   max_tls_plaintext,
@@ -23,7 +21,6 @@ import rt.tls_record.{
   tls_record_nonce,
   tls_seal_record,
 };
-
 import rt.tls_tcp.{
   chacha20_block,
   chacha20_poly1305_open,

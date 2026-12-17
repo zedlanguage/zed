@@ -18,7 +18,6 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u8,
   read_const_val,
 };
-
 import zir.codec_bin_wire.{
   SymEncoder,
   sym_encoder_lookup,
@@ -31,11 +30,8 @@ import zir.codec_bin_wire.{
   write_u32,
   write_u64,
 };
-
 import zir.error.{CodecError};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{
   KeyPath,
   KeyStep,
@@ -45,9 +41,7 @@ import zir.keypath.{
   keypath_from_steps,
   origin_new,
 };
-
 import intern.interner.{SymId, sym_id};
-
 import span.types.{span_synthetic};
 
 /// Returns a sentinel [ValueKeyPath] for bounds-checked indexing fallbacks.

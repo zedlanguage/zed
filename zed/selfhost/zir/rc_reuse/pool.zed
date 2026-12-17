@@ -12,11 +12,8 @@
 //! `pop_non_input`, which gives the same stack contents after every take.
 
 import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key, reuse_size_class, reuse_size_class_key};
-
 import ds.id.{fill_ints, set_bool, set_int};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Largest stamp value before the stamp table is reset (Rust `u32::MAX`).

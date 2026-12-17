@@ -6,17 +6,11 @@
 //! `purity_cache`, `guards`, `guards_algebra`, and `analyze_high` without circular module dependencies.
 
 import intern.interner.{SymId};
-
 import verify.domain_fact_problems.{proved_nonzero_int_value, proved_positive_int_value};
-
 import verify.fuse_check.index_base.{VerifyIndexCore, core_const_of, core_producer};
-
 import verify.fuse_check.zir_eq.{int_fits_i64, node_empty};
-
 import zir.arr.{get_int};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.remap.{NodeRemapInfo, zir_cert_is_affine, zir_cert_is_layout_preserving_bijection};
 
 /// Returns the static atom `SymId` if [vid] is produced by `#const(#atom)` or `#atomWrap`.

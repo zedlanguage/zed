@@ -3,19 +3,12 @@
 //! Reaches all 7 `mlir` modules and all 9 `loop_gen` modules (`PortCaps = []`).
 
 import codegen.loop_gen.{LoopGenPlan, classify_loop_exec_plan, loop_gen_plan_verify_digest};
-
 import codegen.loop_gen_body.{LoopBodyProgram, compute_loop_body_digest, compute_loop_gen_digest};
-
 import codegen.loop_gen_body_extract.{classify_loop_body_exec_plan, extract_loop_body};
-
 import codegen.loop_gen_body_ssa.{eval_loop_body_ref};
-
 import codegen.loop_gen_emit.{compile_loop_kernel_jit, dump_loop_kernel_clif, emit_loop_kernel_object};
-
 import codegen.loop_gen_exec.{exec_direct_ring_jit, exec_stencil_1d_jit, exec_stencil_1d_step_in_ring};
-
 import codegen.loop_gen_exec_par.{exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_2d_jit};
-
 import codegen.loop_gen_ref.{
   eval_direct_ring_ref,
   eval_edit_distance_ref,
@@ -23,25 +16,15 @@ import codegen.loop_gen_ref.{
   eval_stencil_1d_ref,
   eval_stencil_2d_ref,
 };
-
 import codegen.mlir.{lower_mlir, plan_compile_mlir};
-
 import codegen.s2_core.abi.{atom_table_default};
-
 import codegen.s2_core.bits.{str_contains};
-
 import codegen.s2_core.wavefront.{DpDep2D, StencilDep1D, plan_wavefront_skew_2d, validate_stencil_deps_1d};
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import zir.builder.{builder_begin_function, builder_finish, builder_new, builder_set_region_results};
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.facts.{edge_fact_typed};
 
 /// Builds a minimal ZIR module `main() = 40 + 2` and lowers it via `lower_mlir` + `plan_compile_mlir`.

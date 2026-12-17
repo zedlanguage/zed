@@ -10,21 +10,15 @@ import check.block_check.ast_kids.{
   push_stmt_exprs,
   unwrap_decl_id,
 };
-
 import check.block_check.dot_assign.{stmt_exposes_for_prepass, stmt_non_log_expr, unwrap_annotated};
-
 import check.block_check.prepass_unclassified.{loop_has_exposed_outputs};
-
 import check.block_check.sinks.{
   is_builtin_or_unresolved_callee,
   is_builtin_void_sink_method,
   is_builtin_void_sink_name,
 };
-
 import check.block_check.types.{BlockTable};
-
 import check.s3_core.env.{ResolvedView, rv_decl_def, rv_expr_resolution, rv_overload_candidates};
-
 import ds.graph.{
   DiGraphBuilder,
   digraph_builder_add_edge,
@@ -32,19 +26,12 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId, fill_bools, set_bool};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Candidate callable index built in one `O(|AST|)` pass.

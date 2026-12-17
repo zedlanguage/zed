@@ -17,32 +17,21 @@ import codegen.ssa_ump_elide.{
   ump_node_masks,
   ump_region_masks,
 };
-
 import driver.middle_end.ump_rc_spec_pass.{
   UmpRcSpecCandidate,
   certify_ump_memory_plan,
   run_ump_rc_spec_pass,
   verify_ump_memory_plan_cert,
 };
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import verify.memory_plan_check.{build_memory_plan_cert};
-
 import verify.rc_spec_check.{RcSpecCloneEntry, build_rc_spec_cert};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ops.{ElseArm, IdSpan};
-
 import zir.memory_plan.{
   NodeElisionPlan,
   RegionElisionPlan,
@@ -51,7 +40,6 @@ import zir.memory_plan.{
   node_elision_plan_empty,
   region_elision_plan_empty,
 };
-
 import zir.rc_model.{RcOp, module_rc_plan_empty};
 
 local VID_ZERO = 0;

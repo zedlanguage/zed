@@ -1,19 +1,12 @@
 //! Mirrors: crates/zed-rt/src/pvec/lazy_flat_seq.rs
 
 import rt.flat_vec.{heap_alloc_flat_i64};
-
 import rt.heap.{heap_live_objects, heap_new, heap_release_live, heap_retain_live, heap_stats};
-
 import rt.heap_coll.{PVecRootBody};
-
 import rt.heap_raw.{heap_opt_ptr};
-
 import rt.pvec.lazy_flat.{lazy_flat_get, pvec_mode_lazy_flat};
-
 import rt.pvec.lazy_flat_seq.{lazy_flat_pop, lazy_flat_push};
-
 import rt.pvec_node.{heap_alloc_pvec_root_raw, heap_pvec_root_body, pvec_bits, pvec_branch};
-
 import rt.word.{word_int, word_raw_eq, word_unit};
 
 /// Test value pushed across the 32-element radix boundary (`3200`).

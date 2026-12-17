@@ -6,17 +6,11 @@
 //! Mirrors: crates/zed-opt/src/interproc_sroa/mod.rs
 
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import opt.interproc_sroa.analyze.{analyze_interproc_sroa};
-
 import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_release};
-
 import opt.interproc_sroa.pass.{sroa_interproc_aggregates};
-
 import opt.interproc_sroa.scan.{scan_module};
-
 import span.types.{BytePos, FileId, Span, span_new};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -26,15 +20,10 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_typed,
 };
-
 import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_prim};
-
 import zir.facts.{edge_fact_typed, edge_fact_unknown};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Sentinel invalid index.

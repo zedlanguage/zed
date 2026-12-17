@@ -3,18 +3,14 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone_collect.rs
 
 import check.effects.demand_cone_deps.{collect_direct_local_deps};
-
 import check.effects.demand_cone_eval.{rc_combine_unordered_cones};
-
 import check.effects.demand_cone_materialize.{rc_chain_pred_with_cone, rc_join_after_targets_cone};
-
 import check.effects.demand_cone_state.{
   extract_after_local_targets,
   rs_alloc_site,
   rs_merge_dk_spans,
   rs_register_local,
 };
-
 import check.effects.demand_cone_types.{
   ChainState,
   DStep,
@@ -29,25 +25,15 @@ import check.effects.demand_cone_types.{
   split_cone_pairs_from,
   split_cones_tail,
 };
-
 import check.effects.port_policy.{is_builtin_keypath_push_target};
-
 import check.effects.walk.{is_primed_loop_push};
-
 import check.s3_core.env.{check_env_binder_def};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Schedules a binding statement onto [work].

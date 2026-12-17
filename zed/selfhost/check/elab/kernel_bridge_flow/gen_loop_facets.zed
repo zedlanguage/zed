@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_facets.rs
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import kernel.term.{MatchArm, pat_alloc};
-
 import kernel.value_types.{TermId, val_atom};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import check.elab.kernel_bridge_flow.gen_loop.{
   KActiveLoop,
   KGenFrame,
@@ -32,11 +23,8 @@ import check.elab.kernel_bridge_flow.gen_loop.{
   ktuple_get,
   kvar,
 };
-
 import check.elab.kernel_bridge_rec.{wrap_z_combinator};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
-
 import check.elab.lower_gen_break.{unwrap_tail_loop_expr};
 
 /// Integer zero constant for trim loop start and bound threshold.

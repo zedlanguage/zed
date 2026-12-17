@@ -18,7 +18,6 @@ import codegen.quant_simd.types.{
   lut_format_elems_per_nibble,
   ternary_pack_elems_per_byte,
 };
-
 import codegen.s2_core.bits.{
   div_ceil_nonneg,
   i16_max,
@@ -31,7 +30,6 @@ import codegen.s2_core.bits.{
   popcount_u8,
   u8_wrap,
 };
-
 import ds.id.{set_int};
 
 /// Number of bits in one byte (standalone singleton for `div`/`mod` narrowing).

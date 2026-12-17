@@ -5,25 +5,15 @@
 //! stays compact and strictly acyclic.
 
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{ExprIf, ForGen};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, UnaryOp};
-
 import syntax.ast.ids.{ExprId, PatId, StmtId, TypeId};
-
 import stage1_driver.ir_build.{IrBuilder};
-
 import stage1_driver.rodata.{RodataPool};
-
 import stage1_driver.s1_types.{S1Type};
-
 import stage1_driver.types.{ModuleEnv};
 
 /// Scalarized struct, record, or tuple value held purely in SSA virtual registers (zero heap allocation).

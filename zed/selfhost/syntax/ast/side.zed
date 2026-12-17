@@ -10,13 +10,9 @@
 //! contents are the same.
 
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{SortDir};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
-
 import syntax.ast.ty_pat.{ShapeDim, TypeBound, TypeFacet};
 
 /// Associates a custom import pin annotation name (e.g. `@blake3(...)`) with an import declaration without

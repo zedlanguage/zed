@@ -9,21 +9,13 @@
 //! class with $k$ nodes, and $O(\text{path\_len})$ per explanation.
 
 import opt.egraph.analysis.{ConstLattice, EClassData, cl_unknown, eclass_data_empty};
-
 import opt.egraph.core.{EGraph, EgBoolResult, EgIdResult, EgOptIdResult, eg_find, eg_find_imm};
-
 import opt.egraph.core_map.{enmap_get};
-
 import opt.egraph.node.{ENode, enode_empty};
-
 import opt.egraph.node_limits.{EGraphError, EGraphLimits, eg_err_invalid_node, eg_err_is_ok, eg_err_ok};
-
 import opt.egraph.node_ops.{enode_canonicalize, enode_canonicalize_imm, enode_validate_children};
-
 import opt.egraph.proof_log.{ProofEdge, ProofStep, pf_edge, pf_explain_path};
-
 import ds.union_find.{uf_find};
-
 import zir.arr.{get_int};
 
 // --- Query Result Wrappers ---

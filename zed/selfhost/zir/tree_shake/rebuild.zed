@@ -6,19 +6,12 @@
 //! Node rebuilding (`rebuild_nodes` and its helpers) is in `tree_shake/rebuild_nodes.zed`.
 
 import intern.interner.{StringInterner};
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{FuncDef, Region, ValueDef, ValueOrigin, ZirModule, zir_module_new};
-
 import zir.ir_ids.{ValueId};
-
 import zir.tree_shake.meta.{remap_dag_schedules, remap_metadata_and_plans};
-
 import zir.tree_shake.rebuild_nodes.{rebuild_nodes};
-
 import zir.tree_shake.tables.{
   RemapTables,
   remap_region,
@@ -27,7 +20,6 @@ import zir.tree_shake.tables.{
   remap_tables_live_region,
   remap_value,
 };
-
 import zir.tree_shake.types.{Reachability, TreeShakeRes, TreeShakeStats};
 
 /// Rebuilds a compact `ZirModule` that holds only the entities marked live in [reach] (Rust

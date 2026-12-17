@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/pmap.rs
 
 import rt.heap.{heap_bump_reuse_count, heap_header, heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{heap_is_unique_ptr, heap_write_pmap_node};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtErr, RtError, obj_tag_pmap};
-
 import rt.pmap_join.{heap_rebuild_path_up};
-
 import rt.pmap_node.{
   heap_alloc_pmap_node_owned,
   heap_alloc_tree_wrapper,
@@ -18,13 +13,9 @@ import rt.pmap_node.{
   heap_wrapper_read_root,
   heap_wrapper_write_root,
 };
-
 import rt.pmap_query.{AvlPathResult, heap_find_avl_path};
-
 import rt.word.{Word, word_is_scalar, word_raw_eq, word_unit};
-
 import rt.word_cmp_key.{heap_validate_orderable_key};
-
 import rt.word_cmp_leaf.{heap_push_left_spine};
 
 /// Validates [val] as a live heap object when non-scalar before retaining it.

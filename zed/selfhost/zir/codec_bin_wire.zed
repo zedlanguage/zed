@@ -8,21 +8,13 @@
 //! Mirrors: crates/zed-zir/src/codec_bin.rs
 
 import zir.error.{CodecError};
-
 import zir.facts.{OptInt, ZirRecordField, ZirType};
-
 import zir.ir_ops.{ConstVal};
-
 import ds.id.{reverse_ints};
-
 import intern.interner.{SymId, sym_id};
-
 import span.types.{Span, u32_max};
-
 import zir.arr.{concat_ints};
-
 import zir.bytes.{int_fits_i64, int_to_le_bytes, int_to_signed_bytes_be, str_to_byte_list};
-
 import num.int.{int_to_zed};
 
 local K = {

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/order/discharge.rs
 
 import check.order.lattice.{write_order_fact, write_order_key};
-
 import check.order.lattice_a.{
   OrderDir,
   OrderKeyId,
@@ -17,11 +16,8 @@ import check.order.lattice_a.{
   order_rel_describe,
   seq_order_is_trivial,
 };
-
 import check.order.mono_alg.{Monotonicity, monotonicity_hash_tag};
-
 import hash.digest.{ContentAddress, digest_eq};
-
 import hash.hasher.{hasher_new};
 
 /// Framed BLAKE3 domain tag for sort-pruning plans.

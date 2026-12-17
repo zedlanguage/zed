@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/simd/types.rs
 
 import codegen.s3_core.error.{CodegenError};
-
 import codegen.strategy.targets.{TargetKind};
-
 import rt.word_atoms.{i64_to_u64_bits, mask_u64, u64_bits_to_i64, u64_max};
 
 /// Canonical BLAKE3 domain tag for `SimdKernelPlan.plan_digest`.

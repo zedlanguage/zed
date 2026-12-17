@@ -7,17 +7,11 @@
 //! `zir.ml_kernel_fusion` to keep the Zed module import DAG strictly acyclic.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import num.float.{CANON_F64_NAN_BITS, f64_from_bits, f64_scale_pow2};
-
 import zir.arr.{get_int};
-
 import zir.error.{ZirError};
-
 import zir.ir_ids.{NodeId};
-
 import zir.ml_kernel_fusion.{PhysDim};
 
 local K = {

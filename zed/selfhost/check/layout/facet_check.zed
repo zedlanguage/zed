@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-check/src/layout/facet_check.rs
 
 import check.layout.ast_parse.{e_layout_hint_violation, e_layout_non_affine_pass, layout_error_to_diag};
-
 import check.layout.facet_check_a.{LayoutHintInfo, certify_checked_layout, check_layout_hint_registered};
-
 import check.shared_s1.facet_ops_a.{apply_without_checked};
-
 import diag.model.{DiagDoc, diag_error};
-
 import span.types.{Span};
-
 import types.facet.arg.{FacetArg};
-
 import types.facet.facet_set.{FacetSet};
-
 import types.facet.registry.{FacetRegistry};
-
 import zir.layout.core.{ZirLayout, zir_layout_is_affine};
-
 import zir.layout.product.{remap_transpose};
 
 /// Validates and executes a zero-copy remap transpose (`a as (r -> c -> x) into (c -> r -> x)`).

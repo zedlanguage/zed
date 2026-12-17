@@ -5,48 +5,29 @@
 //! Mirrors: crates/zed-driver/src/middle_end/reuse_fuse_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.guard.{MiddleEndReport, ensure_proved_grade};
-
 import driver.s2_core.types.{DriverError};
-
 import intern.interner.{StringInterner};
-
 import resolve.deps.text.{int_to_str};
-
 import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases};
-
 import verify.rec_fuse_check.{verify_rec_fuse_cert};
-
 import verify.rec_fuse_check_types.{RecFuseAuditReport, RecFuseCert};
-
 import verify.reuse_check.{
   ReuseAuditReport,
   ReuseOptCert,
   compute_reuse_opt_cert_digest,
   verify_reuse_opt_cert,
 };
-
 import zir.error_show.{zir_error_show};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.reuse_loop_plan.{plan_reuse_loop_with_trmc};
-
 import zir.reuse_loop_trmc.{lower_trmc_module};
-
 import zir.reuse_loop_types.{ReuseLoopPlan, TrmcLoweredFunc};
-
 import zir.validate.{validate_module};
 
 /// Summary counters emitted by [run_reuse_fuse_pass] (`ReuseFuseStats`).

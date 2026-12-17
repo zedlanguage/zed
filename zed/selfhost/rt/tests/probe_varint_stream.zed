@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.codec_bin_core.{bin_cursor_with_base_offset};
-
 import rt.rt_core_io_ports_rvc_bin_varint.{
   decode_sleb128,
   decode_uleb128,
@@ -9,7 +8,6 @@ import rt.rt_core_io_ports_rvc_bin_varint.{
   varint_decoder_new,
   varint_decoder_push_chunk,
 };
-
 import rt.tests.probe_util_trace_status.{trace_status};
 
 /// Records incremental and whole-buffer decoding of the same bytes.

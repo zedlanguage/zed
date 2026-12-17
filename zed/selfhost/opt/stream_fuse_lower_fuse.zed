@@ -11,11 +11,8 @@
 //! - Caps every fused chain at `MAX_FUSED_CHAIN_STEPS = 4096` stages.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import opt.stream_fuse_cert.{StreamFuseCertBuilder, cert_builder_push};
-
 import opt.stream_fuse_lower.{LowerPhaseOut, output_mask};
-
 import verify.stream_fuse_check_types.{
   OptStageId,
   PushPullFuseStep,
@@ -24,9 +21,7 @@ import verify.stream_fuse_check_types.{
   order_tag_eq,
   stream_stage_default,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.stream_ir.{
   OptTerminalFold,
   StageFusedInfo,
@@ -35,7 +30,6 @@ import zir.stream_ir.{
   StreamStageKind,
   stage_use_counts,
 };
-
 import zir.stream_ir_ops.{
   FusedChainStep,
   FusedTerminalFold,

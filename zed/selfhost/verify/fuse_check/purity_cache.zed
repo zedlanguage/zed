@@ -5,21 +5,13 @@
 //! `region_plain_fuse_safe`.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import verify.fuse_check.guards_base.{lambda_body_of_core, static_failure_atom_core};
-
 import verify.fuse_check.guards_type.{type_admits_atom};
-
 import verify.fuse_check.index_base.{VerifyIndexCore, collect_child_regions, gamma_brs, node_ins, node_outs};
-
 import verify.fuse_check.purity_prim.{all_regions_true, node_pure_total_with_tables, outer_lambda_bodies};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Precomputed `O(1)`-query region purity and plain fuse-safety tables.

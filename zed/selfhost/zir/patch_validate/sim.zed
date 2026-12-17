@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-zir/src/patch_validate/sim.rs
 
 import zir.patch.{PatchEditSpec, PatchPlan, PatchTargetKind};
-
 import zir.patch_validate.error.{KeyPresenceErr, PatchPlanError, PatchUnitRes};
-
 import zir.patch_validate.sim_step.{
   RequiredAtoms,
   SimState,

@@ -6,27 +6,18 @@
 //! fast path whenever `theories` is `#none`.
 
 import diag.model.{DiagDoc, diag_error};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import stage.decides.{DecidesId};
-
 import stage.decides.bridge.{
   bridge_lower_theory_expr,
   register_theory_laws_in_kernel,
   verify_chain_in_proof_kernel,
 };
-
 import stage.decides.phase.{MixQuiescenceProof, mix_quiescence_from_settled_unit};
-
 import stage.decides.registry.{DecidesRegistry, decides_registry_lookup_by_name, decides_registry_new};
-
 import stage.decides.runner.{ReflectRequest, ReflectVerdict, run_decides_reflection};
-
 import stage.decides_wire.register.{
   RegisterWireState,
   WiredDecidesDecl,
@@ -35,15 +26,10 @@ import stage.decides_wire.register.{
   register_tautology_law,
   register_wired_decides,
 };
-
 import stage.p2_core.check_types.{ChainDerivation, ExternalEffects, TerminationTable, TheoryExpr, TheoryLaw};
-
 import stage.p2_core.limits.{StageLimits};
-
 import verify.proof_kernel.context.{LawContext, Theorem, law_context_new, law_context_register_axiom};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_kernel.term.{LawId};
 
 /// Permanent diagnostic code: post-`mix` `@decides` `#reflect` obligation failed or was refuted.

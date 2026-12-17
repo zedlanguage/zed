@@ -5,19 +5,12 @@
 //! expression step lives in `grants_scan_expr.zed`.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span, ast_stmt, ast_stmt_span};
-
 import resolve.deps.ast_decl.{AstStructField, AstStructFieldImport};
-
 import resolve.deps.ast_ops.{AstAnnot, AstParam};
-
 import resolve.deps.ast_stmt.{AstBoundaryItem, AstIndexKey, AstPushTarget};
-
 import resolve.deps.intern.{StringInterner, SymId};
-
 import resolve.grants_caps.{record_resolution_callees};
-
 import resolve.grants_caps_base.{
   ScanWork,
   check_push_target_cap,
@@ -25,19 +18,12 @@ import resolve.grants_caps_base.{
   decl_display_name,
   unwrap_decl_annots,
 };
-
 import resolve.grants_model.{DirectCapabilityUse};
-
 import resolve.grants_scan_expr.{ScanAcc, ScanCtx, step_scan_expr};
-
 import resolve.lookup.{ResolvedWorkspace};
-
 import resolve.lookup_tables.{lookup_struct_import_resolution};
-
 import resolve.model.{DefId};
-
 import resolve.walk_tables.{UnitResolution};
-
 import span.types.{Span, span_synthetic};
 
 /// Pushes the iterator or key expression of every index key in [keys].

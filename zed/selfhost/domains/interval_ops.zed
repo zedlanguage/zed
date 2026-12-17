@@ -17,9 +17,7 @@ import domains.bound.{
   bound_mul_endpoint,
   bound_neg,
 };
-
 import domains.core_ds.{get_int};
-
 import domains.core_num.{default_pow_max_bits, floor_div, pow_checked, rem_positive};
 
 /// Structural representation of an integer interval returned by transfer helpers.

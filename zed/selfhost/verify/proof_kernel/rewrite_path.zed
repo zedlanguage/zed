@@ -5,7 +5,6 @@
 //! root expression without native recursion.
 
 import verify.proof_kernel.error.{ProofError};
-
 import verify.proof_kernel.expr.{
   BinOp,
   CallExpr,
@@ -17,13 +16,9 @@ import verify.proof_kernel.expr.{
   expr_let,
   expr_unary,
 };
-
 import verify.proof_kernel.expr_ops.{expr_eq};
-
 import verify.proof_kernel.hash.{collect_free_vars};
-
 import verify.proof_kernel.term.{PathStep, ProofPath};
-
 import intern.interner.{SymId};
 
 /// Zipper frame recording the surrounding context of one path descent step for rebuilding.

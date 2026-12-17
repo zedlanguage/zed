@@ -9,16 +9,13 @@
 //! `zir.contify_ctrl_finish` because it calls `apply_region_finish`.
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.contify_lower.{ExitId, remap_fact, exit_table_push};
-
 import zir.contify_meta_rw.{
   region_finish_wrap_if_needed,
   rewriter_is_contified_lambda_val,
   rewriter_peel_exit_for_region,
   rewriter_queue_keypath_if_present,
 };
-
 import zir.contify_rewrite_types.{
   RegionFinish,
   Rewriter,
@@ -31,21 +28,13 @@ import zir.contify_rewrite_types.{
   rewriter_src_region,
   rewriter_src_region_params,
 };
-
 import zir.contify_types.{OptRegionId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{RegionKind, ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.ir_ops.{ElseArm};
-
 import intern.interner.{sym_id};
-
 import zir.arr.{concat_ints, set_opt_int};
-
 import span.types.{Span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Optional exit handle for a capturing child region.

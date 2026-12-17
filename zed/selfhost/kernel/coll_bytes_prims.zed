@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-kernel/src/coll_seq_prims.rs
 
 import kernel.coll_seq_prims.{EnsureRootRes, clamp_slice_bounds, is_int_val};
-
 import kernel.coll_store.{
   CollRes,
   CollStore,
@@ -18,15 +17,10 @@ import kernel.coll_store.{
   coll_store_val_pbytes,
   propagate_checked_args,
 };
-
 import kernel.error.{BuiltinAtoms, ValRes};
-
 import kernel.pseq.{pseq_build_from_vec, pseq_concat, pseq_get, pseq_len, pseq_slice};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_types.{
   ValArena,
   ValId,
@@ -42,11 +36,8 @@ import kernel.value_types.{
   val_is_atom,
   val_range,
 };
-
 import num.error.{ord_is_gt, ord_is_lt};
-
 import num.int.{int_add, int_cmp, int_is_negative, int_zero};
-
 import num.int.convert.{int_to_i64};
 
 /// Returns `true` when [vid] is a byte sequence (`Bytes` or `Lazy(PBytes)`).

@@ -4,15 +4,10 @@
 //! Helper split from `check.ad.wire` (Mirrors: crates/zed-check/src/ad/wire.rs#types).
 
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
-
 import zir.layout.core.{ZirLayout};
 
 /// Permanent diagnostic code for symbolic `simplify`/`expand` on floats without `laws: #reals`.

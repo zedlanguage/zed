@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_walk.rs
 
 import verify.linear.{LinearIneq, OptLinearIneq};
-
 import zir.arr.{get_int};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_arith.{
   I64BoundMap,
   any_non_int_numeric,
@@ -16,11 +13,8 @@ import verify.termination_zir_arith.{
   zir_empty_value_def,
   zir_inputs_or_empty,
 };
-
 import zir.ir.{Node, ValueDef, ZirModule};
-
 import zir.ir_ops.{PrimOp};
-
 import verify.termination_zir_ineq.{
   AffineArena,
   MatAffine,
@@ -28,7 +22,6 @@ import verify.termination_zir_ineq.{
   affine_arena_materialize,
   val_models_get,
 };
-
 import verify.termination_zir_ineq_ext.{
   OptVarTarget,
   VarTarget,
@@ -37,7 +30,6 @@ import verify.termination_zir_ineq_ext.{
   extract_single_var_target,
   sub_affine,
 };
-
 import verify.termination_zir_walk_types.{ZirMemberFacts};
 
 /// One pending region frame on the iterative ZIR walk worklist.

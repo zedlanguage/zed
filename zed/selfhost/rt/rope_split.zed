@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/rope.rs
 
 import rt.heap.{heap_alloc_raw, heap_release_live, heap_retain_live};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get, heap_word_from_ptr, len_to_u32, rc_header_new};
-
 import rt.heap_tags.{RtError, obj_tag_rope_leaf, rt_err_invalid_utf8, rt_err_out_of_bounds};
-
 import rt.rope_balance.{heap_rope_join_owned};
-
 import rt.rope_utf8.{alloc_rope_leaf_bytes, count_utf8_chars, heap_rope_meta, heap_rope_node};
-
 import rt.word.{Word, word_unit};
-
 import span.utf8.{is_utf8_cont_byte};
 
 /// Allocates a new `RopeLeaf` copying byte slice `[offset..offset + len]` from [src_addr].

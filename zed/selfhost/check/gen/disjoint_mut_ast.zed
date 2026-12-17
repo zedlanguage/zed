@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/gen/disjoint_mut.rs
 
 import check.gen.boundary_expr.{extract_const_i64};
-
 import check.s3_core.env.{CheckInputs};
-
 import domains.injective.types.{IntTerm, KeyDomain, KeyExpr, OptRat};
-
 import domains.product as prod_dom;
-
 import domains.shapes.ext_dom as ext_dom;
-
 import domains.shapes.ext_dom_int as ext_int;
-
 import domains.units.ext_rat.{rat_zero};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId, PatId, StmtId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
 /// Sentinel masked key symbol for shadowed wildcard/rebound binders.

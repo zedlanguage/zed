@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/group_as_into.rs
 
 import check.coll_ops.{check_key_type};
-
 import check.env.{type_env_bind_scope_sym};
-
 import check.env.tx_ops.{type_env_begin_tx, type_env_rollback_tx, type_env_set_def_type};
-
 import check.group.{
   LevelNameSource,
   MorphismLevel,
@@ -16,41 +13,23 @@ import check.group.{
   peel_morphism_levels,
   propagate_level_names,
 };
-
 import check.group_parse.{AsIntoClause, parse_as_into_clause};
-
 import check.infer.{check_expr_iter};
-
 import check.s5a_core.arr.{s5a_join_strs};
-
 import check.s5a_core.types.{CheckInputs, ResolvedUnitView, TypeEnv};
-
 import check.s5a_core.types_ops.{fn_context_default, resolved_view_empty};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.model.{DefId, DefInfo, ScopeId, UnitId};
-
 import span.types.{FileId, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.parser.{parse_module};
-
 import types.arena_ctors.{arena_tuple};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import zir.keypath.{LineageTransform};
-
 import zir.remap.{RemapMoveKind};
 
 /// Typechecked, conservation-law classified elaboration of a calculus-register `as`/`into` clause.

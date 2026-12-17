@@ -21,15 +21,10 @@ import num.consts.{
   LOG10_2_NUM,
   NIBBLE_MASK,
 };
-
 import num.bfloat16.{CanonBf16, canon_bf16_to_f32_bits};
-
 import num.float.{CanonF64};
-
 import num.float16.{CanonF16, canon_f16_to_f32_bits};
-
 import num.float32.{CanonF32};
-
 import num.int.bigint.{nonneg_bit_len};
 
 /// Exact finite non-zero magnitude split into a scaled significand and its rounding interval.

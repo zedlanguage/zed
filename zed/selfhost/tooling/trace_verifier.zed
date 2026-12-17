@@ -6,7 +6,6 @@
 //! (`PortCaps = []`).
 
 import diag.text_util.{diag_int_dec, json_quote_str};
-
 import hash.hasher.{hasher_new};
 
 /// Sentinel sequence index for trace-level (non-event-specific) divergences.

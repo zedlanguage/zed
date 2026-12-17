@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/emit.rs
 
 import codegen.c_abi.classify_sysv.{abi_reg_class_tag};
-
 import codegen.c_abi.classify_targets.{CallAbiPlan, ParamAbiPlan, ParamPassing, ReturnPassing};
-
 import codegen.c_abi.emit_declarator.{c_type_reference};
-
 import codegen.c_abi.emit_hash.{hash_opt_u8, hash_type_tree_iter};
-
 import codegen.c_abi.error.{CLayoutError};
-
 import codegen.c_abi.layout.{LayoutCache, layout_cache_get};
-
 import codegen.c_abi.prim.{c_prim_name};
-
 import codegen.c_abi.target.{abi_standard_tag, c_abi_target_tag, endianness_tag};
-
 import codegen.c_abi.types.{CType, CTypeArena, CTypeId, FieldLayout, c_type_arena_get};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
 
 /// Framed BLAKE3 domain tag for [compute_type_abi_digest].

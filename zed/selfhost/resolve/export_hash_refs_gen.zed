@@ -5,9 +5,7 @@
 //! `crates/zed-resolve/src/{export_hash_gen, export_hash_expr/data,walk_spec}.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.ast_decl.{
   AstArrayDim,
   AstDecl,
@@ -16,11 +14,8 @@ import resolve.deps.ast_decl.{
   AstTypeBound,
   AstTypeFacet,
 };
-
 import resolve.deps.ast_expr.{AstForGen};
-
 import resolve.deps.ast_ops.{AstCallArg, AstTypeArg, BindTarget};
-
 import resolve.deps.ast_stmt.{
   AstBoundaryItem,
   AstBracketRefineItem,
@@ -29,9 +24,7 @@ import resolve.deps.ast_stmt.{
   AstPushTarget,
   AstTypeWhereRefine,
 };
-
 import resolve.deps.intern.{SymId};
-
 import resolve.export_hash_core.{
   AlphaScope,
   RefWork,
@@ -41,14 +34,12 @@ import resolve.export_hash_core.{
   dummy_type_arg,
   push_rw,
 };
-
 import resolve.export_hash_refs_util.{
   push_call_arg_refs,
   push_ref_law_scope,
   push_single_path,
   push_unshadowed,
 };
-
 import span.types.{span_synthetic};
 
 /// Schedules scoped reference collection for index [keys] and element [value].

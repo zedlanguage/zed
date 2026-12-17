@@ -2,11 +2,8 @@
 //! map (`zed/compiler/span.zed`), bound directly onto external `libzed.core.brand` and `libzed.text.text`.
 
 import libzed.core.brand as lb;
-
 import libzed.core.brand.{ByteOff, FileIdx, LineIdx};
-
 import libzed.text.text as lt;
-
 import libzed.text.text.{LineIndex, SourceMap, Span};
 
 local ASCII_LF = 10;

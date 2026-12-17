@@ -11,9 +11,7 @@
 //! $O(1)$ apart from copying the operand list.
 
 import num.float.{CanonF64, canon_f64_from_bits};
-
 import num.float32.{CanonF32, canon_f32_from_bits};
-
 import num.rat.{Rat, rat_zero};
 
 // --- Unary Operator Tags (`EUnaryOp`, 1..=9) ---

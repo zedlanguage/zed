@@ -13,7 +13,6 @@ import rt.reactive_dag.{
   reactive_dag_release,
   reactive_dag_set_input,
 };
-
 import rt.reactive_dag_validate.{ReactiveDagError, RtNodeSpec};
 
 /// Encodes a `ReactiveDagError` into a stable non-zero integer status code (`1..=11`).

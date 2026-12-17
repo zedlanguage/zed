@@ -7,7 +7,6 @@
 //! layout (`R5-B4`) with zero recursion.
 
 import bytes_util.{fill_ints, gi};
-
 import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
 
 /// Typed empty integer array fallback for proven-in-bounds `.set` updates. 1-based DFS vertex threshold

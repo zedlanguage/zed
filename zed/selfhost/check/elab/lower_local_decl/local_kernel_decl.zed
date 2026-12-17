@@ -4,45 +4,29 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl.rs (kernel-side lowering).
 
 import intern.interner.{SymId};
-
 import kernel.term.{term_get};
-
 import kernel.value_types.{TermId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_decl, arena_decl_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import check.elab.{ElabError, unwrap_annotated};
-
 import check.elab.kernel_bridge_step.{KBlockItem, KStep, KernelLowerer, kalloc};
-
 import check.elab.lower_local_decl.indexed_kernel.{
   lower_kernel_indexed_def_term,
   lower_kernel_local_indexed_def,
   wrap_kindexed_let,
 };
-
 import check.elab.lower_local_decl.indexed_ops.{extract_indexed_stmt_parts};
-
 import check.elab.lower_local_decl.local_method.{enter_kernel_local_method};
-
 import check.elab.lower_local_decl.mutual_kernel.{
   KernelLocalFn,
   enter_kernel_local_fn,
   try_wrap_kmutual_scc_let,
 };
-
 import check.s4_core.ast_walk.{resolved_decl_def};
-
 import check.s4_core.util.{sym_span_key};
 
 /// High tag bit identifying synthetic `DefId` kernel symbols (`0x8000_0000`).

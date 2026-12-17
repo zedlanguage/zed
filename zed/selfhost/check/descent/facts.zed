@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/descent/facts.rs
 
 import check.descent.facts_call.{expr_subterm_fact};
-
 import check.descent.facts_pat.{SubtermFact, extract_param_interval, is_structural_descent_type};
-
 import check.descent.facts_step.{
   FnBodyAnalysis,
   FnWalkSpec,
@@ -16,17 +14,11 @@ import check.descent.facts_step.{
   step_visit_match,
   step_visit_other,
 };
-
 import check.descent.numeric_expr.{extract_affine_expr, extract_numeric_guards};
-
 import domains.interval.{Interval};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Creates a fresh default [FnBodyAnalysis].

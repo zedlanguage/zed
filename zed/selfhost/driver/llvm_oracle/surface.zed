@@ -10,15 +10,10 @@ import driver.llvm_oracle.surface_parse.{
   sort_rec_entries,
   split_top_level,
 };
-
 import driver.llvm_oracle.types.{LlvmOracleError};
-
 import driver.s2_core.text.{str_find_byte_from, uint_to_hex_padded};
-
 import intern.interner.{StringInterner, interner_get};
-
 import resolve.deps.text.{int_to_str, str_split_once_byte, str_strip_prefix, str_strip_suffix, str_trim};
-
 import types.arena_node.{RecordType, TypeArena, TypeId, arena_get, record_type_field};
 
 /// Maximum nested container depth accepted while parsing MLIR surface output (`128`).

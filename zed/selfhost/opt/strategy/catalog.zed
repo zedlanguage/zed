@@ -9,9 +9,7 @@
 //!   sequence of Rust `zed_opt::strategy::survey_digest`, yielding a bit-identical 32-byte `Digest`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import opt.strategy.catalog_core.{
   e_cfg_simplify,
   e_correlated_value_prop_vrp,
@@ -24,7 +22,6 @@ import opt.strategy.catalog_core.{
   e_reassociate,
   e_sccp_ipsccp,
 };
-
 import opt.strategy.catalog_core_inline.{
   e_arg_promotion,
   e_bounds_check_elim,
@@ -36,7 +33,6 @@ import opt.strategy.catalog_core_inline.{
   e_strength_reduction_fast_div,
   e_tail_call_elim_contify,
 };
-
 import opt.strategy.catalog_loop.{
   e_fast_math_reassoc,
   e_ind_var_simplify_scev,
@@ -49,7 +45,6 @@ import opt.strategy.catalog_loop.{
   e_polyhedral_polly_graphite,
   e_slp_vectorizer,
 };
-
 import opt.strategy.catalog_loop_mem.{
   e_alias_analysis,
   e_dead_store_elim,
@@ -61,7 +56,6 @@ import opt.strategy.catalog_loop_mem.{
   e_peephole_machine_sink,
   e_register_alloc,
 };
-
 import opt.strategy.types.{
   ClassicalPassEntry,
   ClassicalPassId,

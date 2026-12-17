@@ -10,15 +10,10 @@
 //!   on non-diagonal Entry-10 XOR bit-swizzles.
 
 import ds.id.{ints_eq};
-
 import intern.interner.{StringInterner};
-
 import opt.rec_fuse.analyze_core.{AnalyzeIdx, ReindexMapCand, opt_effect_eq};
-
 import opt.rec_fuse.analyze_helpers.{region_has_meta, region_uses_except};
-
 import opt.rec_fuse.stream_fold.{extract_fold_theta, match_gt_zero};
-
 import opt.rec_fuse.zir_ops.{
   opt_int_at,
   rf_edge_fact,
@@ -29,21 +24,13 @@ import opt.rec_fuse.zir_ops.{
   rf_node_inputs,
   rf_region_slice,
 };
-
 import opt.rec_fuse_analyze_effects.{region_effect};
-
 import verify.rec_fuse_check_reindex_bind.{verify_reindex_cert_and_key_fn};
-
 import verify.rec_fuse_check_reindex_int.{verify_reindex_map_and_init_pure_int};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.remap.{
   NodeRemapInfo,
   ZirInjectivityCert,

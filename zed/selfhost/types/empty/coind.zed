@@ -5,11 +5,8 @@
 //! `SyntaxMode::DotAssign`.
 
 import types.arena_node.{TypeArena, TypeId, arena_mu_meta_of};
-
 import types.empty.coind_key.{ActiveHyp, CoindKey, active_hyp_empty, coind_conj_map_key};
-
 import types.empty.hyp_index.{HypIndex, hyp_index_new};
-
 import types.empty.states.{OptionalBound, opt_int_none, opt_int_some};
 
 /// Per-engine coinductive state and memo tables for `Mu`-bearing queries.

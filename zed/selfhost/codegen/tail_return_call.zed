@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/tail_return_call.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -18,23 +17,14 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
-
 import codegen.ssa_entry.{emit_rc_ops, func_specialized_sig};
-
 import codegen.ssa_share.{ShareLowerIndex, share_rc_dec_sym, share_rc_inc_sym};
-
 import codegen.tail_borrow.{TailBorrowPlan, tail_borrow_has_mask, tail_borrow_params_of, tail_value_needs_rc};
-
 import ds.id.{set_bool};
-
 import num.error.{int_dec_str};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.rc_model.{ModuleRcPlan, RcOp};
 
 /// Ownership-tracked `Borrowed` formal parameter slot carried across tail iterations or `return_call`.

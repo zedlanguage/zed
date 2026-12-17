@@ -10,19 +10,12 @@
 //! - Stale pre-convergence alias annotations on matched function parameters are reset to `#unknown`.
 
 import opt.converge.compact.{compact_converged_module};
-
 import opt.converge.types.{ArgSlot, FixpointMatch, fixpoint_match_none};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.util.{default_func_def, default_region};
-
 import zir.ir.{FuncDef, Node, Region, RegionKind, ValueDef, ValueOrigin, ZirModule};
-
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
 
 /// Builds the step-callee argument `ValueId` list from [arg_map], [fn_params], and [p_cur].

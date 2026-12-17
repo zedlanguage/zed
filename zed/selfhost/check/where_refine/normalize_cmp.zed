@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/where_refine/normalize_cmp.rs
 
 import check.where_refine.normalize_float.{apply_polarity, try_apply_float_cmp};
-
 import check.where_refine.opaque.{OpaqueFormula, opaque_is_bottom, opaque_is_top};
-
 import check.where_refine.predicate.{
   E_WHERE_INVALID_PREDICATE,
   WhereBinOp,
@@ -13,19 +11,12 @@ import check.where_refine.predicate.{
   where_binop_flip_cmp,
   where_binop_negate_cmp,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.congruence.{cong_new, cong_top};
-
 import domains.interval.{iv_at_least, iv_at_most, iv_closed, iv_singleton};
-
 import domains.product.{IntDomain, idom_reduce};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import types.arena.{
   ty_array_len,
   ty_arena_get,
@@ -35,9 +26,7 @@ import types.arena.{
   ty_int_interval,
   ty_int_singleton,
 };
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.subtype.{arena_try_is_empty};
 
 /// Canonical normalized form of a refined type `t where p`.

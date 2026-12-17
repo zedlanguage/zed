@@ -5,21 +5,13 @@
 //! `finalize_unique_scc` from `crates/zed-resolve/src/export_hash_local.rs` 1-to-1.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl};
-
 import resolve.deps.intern.{StringInterner, SymId};
-
 import resolve.export_hash_common.{strip_annots};
-
 import resolve.export_hash_core.{LocalHashEnv};
-
 import resolve.export_hash_decl.{hash_decl_alpha};
-
 import resolve.export_hash_local_sort.{DigestIdx, sort_digest_idxs, sort_digests};
 
 local K = { #tag_wl_partition -> 0xE2, #tag_wl_comp -> 0xE3, #tag_wl_member -> 0xE4, #tag_wl_decl -> 0xE5 };

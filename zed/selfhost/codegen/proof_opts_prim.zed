@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/proof_opts.rs
 
 import codegen.proof_fold.{ConstScalar, IntBounds, NodeOptInfo, OptStats, check_arith_traps, try_fold_prim};
-
 import codegen.s2_core.abi.{ValRepr};
-
 import codegen.s2_core.bits.{int_str};
-
 import ds.id.{set_int};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Threading state across the single-pass region analyzer.

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/witness/cert.rs
 
 import check.witness.types_ctx.{InjectiveFnInfo};
-
 import domains.core_rat.{Rat};
-
 import domains.injective.types.{
   EdgeInvertibility,
   FacetProofGrade,
@@ -14,13 +12,9 @@ import domains.injective.types.{
   WitnessDetail,
   catalog_entry_number,
 };
-
 import ds.id.{int_to_str};
-
 import hash.digest.{ContentAddress, Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
 
 /// Byte-packing masks, base, index, and little-endian shift amounts.

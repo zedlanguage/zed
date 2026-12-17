@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_body.rs (helper routines)
 
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -17,13 +13,9 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen_parse.{BreakEntry, ParsedLoopBody};
-
 import check.elab.lower_gen_tree.{bind_completed_local, find_gen_var_slot};
-
 import check.s4_core.plan_types.{GenLoopPlan};
-
 import check.s4_core.util.{get_int_or};
 
 /// Sentinel invalid AST or slot handle.

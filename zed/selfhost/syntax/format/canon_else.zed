@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_else.rs
 
 import syntax.ast.{arena_pat_span};
-
 import syntax.ast.expr_ops.{ElseArm};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.format.canon_core.{
   CanonFmt,
   canon_begin_frame,
@@ -26,11 +23,8 @@ import syntax.format.canon_core.{
   canon_push_text,
   canon_push_trailing_comma,
 };
-
 import syntax.format.canon_trivia.{canon_has_comments_in};
-
 import syntax.format.prec.{ends_with_open_if_of, expr_prec_of, needs_brace_body_parens_of};
-
 import syntax.format.prec_const.{prec_lambda, prec_or};
 
 /// Returns the inner start byte offset of [arm] (after `else` on arm 0).

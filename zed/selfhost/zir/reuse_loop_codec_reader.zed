@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_codec.rs
 
 import zir.arr.{slice_ints};
-
 import zir.bytes.{le_bytes_to_uint};
-
 import zir.reuse_loop_error.{ReuseLoopError};
 
 /// Reads a little-endian `u32` at byte offset [off] of [b] (Rust `le_u32`).

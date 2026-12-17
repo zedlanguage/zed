@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/patch_eval/fn_overlay.rs
 
 import zir.patch.{PatchEditSpec, PatchUpdateOp};
-
 import intern.interner.{SymId};
-
 import zir.patch_eval.val.{
   EvalMapEntry,
   OptPatchEvalVal,
@@ -25,7 +23,6 @@ import zir.patch_eval.val.{
   patch_eval_val_eq,
   sorted_set_contains,
 };
-
 import zir.patch_interp.types.{
   LoweredFnOverlayExec,
   OptLoweredFnExec,
@@ -33,11 +30,8 @@ import zir.patch_interp.types.{
   vm_to_eval_val,
   vm_val_sentinel,
 };
-
 import zir.patch_interp.vm_run.{run_region};
-
 import zir.patch_validate.error.{PatchPlanError, PatchUnitRes, patch_eval_err};
-
 import ds.id.{ints_eq};
 
 /// Persistent override slot produced by evaluating a `FunctionOverride` `PatchPlan`.

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_tree.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_bind_def,
@@ -20,13 +15,9 @@ import check.elab.lower_expr_step.{
   zir_emit_gamma,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen_parse.{ParsedLoopBody, ParsedStepLocal};
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.s4_core.plan_types.{GenLoopPlan};
-
 import check.s4_core.util.{get_int_or, set_int_at, sym_span_key};
 
 /// Builds ordered `EdgeFact`s for generation state variables (`[step_idx, gv_0, ...]`).

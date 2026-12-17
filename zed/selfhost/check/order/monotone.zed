@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/order/monotone.rs
 
 import check.order.mono_alg.{Monotonicity, monotonicity_compose, monotonicity_is_monotone};
-
 import check.order.monotone_a.{
   MonoStep,
   classify_int_linear_terms,
@@ -14,7 +13,6 @@ import check.order.monotone_a.{
   classify_rat_linear_terms,
   classify_rat_slope,
 };
-
 import domains.injective.types.{InjectivityWitness, KeyDomain, KeyExpr};
 
 /// Iteratively classifies monotonicity of [root] over [domain].

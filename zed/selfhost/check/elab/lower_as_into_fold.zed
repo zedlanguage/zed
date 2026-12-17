@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/elab/lower_as_into_fold.rs
 
 import num.error.{int_dec_str};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import kernel.term_prim.{Prim};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import num.rat.{rat_one, rat_zero};
-
 import span.types.{Span};
-
 import zir.builder.{
   ModuleBuilder,
   ParamSpec,
@@ -26,17 +19,11 @@ import zir.builder.{
   param_spec_named,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_lambda, builder_emit_prim, builder_emit_theta};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -46,7 +33,6 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.s4_core.util.{get_int_or};
 
 /// IEEE-754 bit pattern for `-0.0` (`f64`, additive identity preserving `-0.0 + (-0.0) == -0.0`).

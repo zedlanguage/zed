@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_lower_fuel/trampoline.rs
 
 import codegen.s3_core.abi.{ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   IrModule,
@@ -20,7 +19,6 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import codegen.ssa_lower_fuel.cleanup.{emit_fuel_exhausted_return};
 
 /// Byte offset of the `tripped: u64` flag inside the 16-byte stack fuel counter `[rem, tripped]`.

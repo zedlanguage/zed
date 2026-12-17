@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/lit.rs (literal decoders) plus core dense-table helpers.
 
 import check.numeric_family.{parse_extended_float_lexeme_bits};
-
 import domains.core_float_bits.{f64_to_f32_rn};
-
 import ds.id.{set_bool, set_int};
-
 import intern.interner.{SymId};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import num.int.{Int, int_from_zed, int_neg, int_one};
-
 import num.rat.{Rat, rat_new};
-
 import span.types.{Span};
-
 import syntax.lexer.string_decode.{decode_string_literal};
-
 import types.float_domain.{FloatKind};
-
 import zir.codec_text_float_parse.{parse_f32_token, parse_f64_token, pow_int};
 
 /// ASCII `'0'` byte code.

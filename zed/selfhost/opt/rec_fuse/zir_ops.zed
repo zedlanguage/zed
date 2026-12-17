@@ -7,15 +7,10 @@
 //! - [val_region] resolves `ValueId -> RegionId` in `O(1)` directly from `m.values[vid].region`.
 
 import intern.interner.{SymId, sym_id};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -30,13 +25,9 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, id_span_empty};
-
 import zir.keypath.{ValueKeyPath, keypath_root, origin_synthetic};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Optional `SymId` returned by [zir_const_atom_sym].

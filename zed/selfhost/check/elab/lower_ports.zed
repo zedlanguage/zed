@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/lower_ports.rs
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import kernel.term.{TermArena, term_alloc_spanned};
-
 import kernel.value_types.{TermId, val_int, val_unit};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder_emit.{builder_emit_port_call};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.port_ops.{
   op_clock_monotonic_ns,
   op_clock_now,
@@ -66,13 +56,9 @@ import zir.port_ops.{
   op_store_put,
   op_store_rollback,
 };
-
 import check.elab.{ElabError};
-
 import check.elab.kernel_bridge_step.{KernelLowerer};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
-
 import check.s4_core.ast_walk.{push_expr_children};
 
 /// Total singleton-key map for PMU and heap port operator discriminants (`90..=95`).

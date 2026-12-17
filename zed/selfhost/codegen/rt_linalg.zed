@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-codegen/src/rt_linalg_ml_ext.rs
 
 import codegen.rt_coll.{propagate_borrowed_atoms};
-
 import codegen.rt_linalg_buf.{
   read_batch_mat_f64,
   read_mat_f64,
@@ -17,15 +16,10 @@ import codegen.rt_linalg_buf.{
   write_mat_f64,
   write_vec_f64,
 };
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.word.{Word, word_atom};
-
 import rt.word_atoms.{tag_f64};
-
 import rt.word_f64.{f64_to_bits};
 
 /// Operation tag: dynamic dense `f64` GEMM (`1`).

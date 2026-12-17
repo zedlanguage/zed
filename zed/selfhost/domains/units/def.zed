@@ -5,15 +5,10 @@
 //! `units_affine/*` form a strictly acyclic module DAG.
 
 import domains.units.base_exp.{BaseExpansion};
-
 import domains.units.ext_intern.{SymId};
-
 import domains.units.ext_rat.{Rat, rat_eq, rat_is_one, rat_is_pos, rat_is_zero, rat_one, rat_zero};
-
 import domains.units.parse.{is_valid_unit_name};
-
 import domains.units.prefix.{OptStr, lookup_prefix, opt_str_eq, opt_str_none};
-
 import domains.units.types.{Unit, UnitAxisId, UnitDeclId, UnitError, unit_one};
 
 /// Optional `UnitAxisId` wrapper avoiding mixed `HeapRc | #none` array/param unions.

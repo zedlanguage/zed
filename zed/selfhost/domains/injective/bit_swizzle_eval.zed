@@ -6,7 +6,6 @@
 //! in `crates/zed-domains/src/injective/bit_swizzle_check.rs`.
 
 import domains.injective.bit_swizzle.{apply_gf2_masks, max_swizzle_width, validate_basis, width_mask};
-
 import domains.units.ext_num.{floor_div, int_pow2, rem_euclid};
 
 /// Optional exact integer value passed cleanly across function boundaries.

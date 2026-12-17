@@ -7,35 +7,20 @@
 //! indexing, top-level declaration collection, and call-argument slot matching.
 
 import intern.interner.{SymId};
-
 import kernel.term.{TermArena};
-
 import kernel.value_types.{TermId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError};
-
 import zir.theta_validate.{ThetaError};
-
 import check.s4_core.check_types.{PunSite};
-
 import check.s4_core.util.{set_bool_at, sym_span_key};
 
 /// Errors emitted when elaborating a typed unit into ZIR and kernel terms.

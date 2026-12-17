@@ -6,25 +6,15 @@
 //! `collect_first_keyed_loop_inits`, `push_loop_top_stmt`).
 
 import resolve.deps.arr.{get_bool, get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_expr, ast_expr_span, ast_stmt, ast_stmt_span};
-
 import resolve.deps.ast_ops.{BindTarget};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.deps.str_decode.{primed_base_name};
-
 import resolve.model.{DefId, Scope};
-
 import resolve.scopes.{env_define_value};
-
 import resolve.scopes_core.{env_current_scope};
-
 import resolve.scopes_types.{dummy_scope};
-
 import resolve.walk_bind.{ctx_prebind_block_fns, decl_span_or};
-
 import resolve.walk_ctx.{
   WalkCtx,
   Work,
@@ -33,15 +23,10 @@ import resolve.walk_ctx.{
   ctx_is_dot_assign,
   ctx_push_error,
 };
-
 import resolve.walk_push.{wpush};
-
 import resolve.walk_push_gen.{push_initial};
-
 import resolve.walk_ref.{ctx_step_bind_local};
-
 import resolve.walk_unused.{ctx_enter_tracked_scope, ctx_record_must_read};
-
 import span.types.{Span};
 
 /// Returns `true` when the innermost callable-bounded lexical scope chain contains an active `#skForLoop`

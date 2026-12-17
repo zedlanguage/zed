@@ -8,11 +8,8 @@
 //! and trailing 32-byte `cert_digest`.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Writer,
   reader_count_min,
@@ -28,9 +25,7 @@ import verify.codec.{
   writer_tag,
   writer_u32v,
 };
-
 import verify.rec_fuse_check_codec_dec.{read_rec_fuse_step};
-
 import verify.rec_fuse_check_types.{
   RecContainerFuseWitness,
   RecDeforestWitness,

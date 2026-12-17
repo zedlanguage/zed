@@ -4,33 +4,21 @@
 //! Mirrors: crates/zed-check/src/elab/lower_r3_finish.rs
 
 import intern.interner.{interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp};
-
 import zir.remap_emit.{builder_emit_discard};
-
 import zir.scan_plan.{ScanIdentity};
-
 import check.elab.call_reorder.{reorder_zir_coll_args};
-
 import check.elab.lower_expr_step.{ZirLowerer, drain_vals, pop_val, zir_emit_const, zir_emit_prim};
-
 import check.elab.lower_r3_finish.scan_id.{
   emit_scan_identity_const,
   scan_identity_const,
   scan_identity_const_typed,
 };
-
 import check.elab.lower_r3_ops.{
   JOIN3_FLAG_HAS_HANDLERS,
   NWAY_MODE_JOIN_INNER,
@@ -43,15 +31,10 @@ import check.elab.lower_r3_ops.{
   SORT_FLAG_REVERSE_ONLY,
   SliceOpMode,
 };
-
 import check.elab.r3_plan_flags.{encode_join_policy_flags, encode_scan_flags};
-
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
-
 import check.s4_core.typed_unit.{typed_indirect_call_arg_order};
-
 import check.s4_core.util.{get_int_or};
-
 import check.s4_core.zir_step_types.{R3Step};
 
 /// Maximum signed 64-bit integer sentinel used as open upper bound for `#drop` in `#seqSlice`.

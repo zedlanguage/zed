@@ -5,7 +5,6 @@
 //! `CoindState` from `types.empty.coind` and `HypIndex` from `types.empty.hyp_index`).
 
 import types.arena_node.{TypeArena};
-
 import types.empty.coind.{
   CoindState,
   coind_active_get,
@@ -18,13 +17,9 @@ import types.empty.coind.{
   coind_key_is_pure_empty,
   coind_update_top_deps,
 };
-
 import types.empty.coind_key.{ActiveHyp, CoindKey, active_hyp_empty};
-
 import types.empty.hyp_index.{hyp_index_check_poly, hyp_index_find_subsuming, hyp_index_pop, hyp_index_push};
-
 import types.empty.states.{OptionalBound, opt_int_none, opt_int_some};
-
 import types.error.{TypeRefusal, refusal_recursive_budget_exceeded};
 
 /// Outcome of inspecting a [CoindKey] against memo tables and the active coinductive hypothesis stack.

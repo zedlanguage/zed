@@ -4,9 +4,7 @@
 //! stack, so deeply nested types never recurse.
 
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{sym_id};
-
 import zir.facts.{ZirRecordField, ZirType};
 
 /// Pair of [ZirType] nodes queued for iterative structural comparison.

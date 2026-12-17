@@ -5,19 +5,12 @@
 //! `#atom(T)`, `int[lo..=hi]`, and `T1 | T2` with zero recursion and zero higher-order callbacks.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_type};
-
 import syntax.ast.ids.{TypeId};
-
 import syntax.ast.side.{arena_set_type_facets};
-
 import syntax.ast.ty_pat.{ArrowParam, TypeApply, TypeArg, TypeArrow, TypeAtomApply, TypeFacet, TypeField};
-
 import syntax.token.{tok_describe};
-
 import stage1_driver.parse_core.{
   FastP,
   fp_bump,
@@ -28,9 +21,7 @@ import stage1_driver.parse_core.{
   fp_span,
   fp_tok_at,
 };
-
 import stage1_driver.parse_range_ty.{fp_parse_opt_range};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Worklist frame for strictly iterative non-recursive parsing of arbitrary nested surface types.

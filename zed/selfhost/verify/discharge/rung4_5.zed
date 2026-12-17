@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-verify/src/discharge/rung4_5.rs (`run_rung4`, `discharge_subgoal`) 1-to-1.
 
 import intern.interner.{sym_id};
-
 import verify.discharge.expr_ops.{default_proof_expr};
-
 import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, collect_vars};
-
 import verify.discharge.rung1.{run_rung1};
-
 import verify.discharge.rung2.{run_rung2};
-
 import verify.discharge.rung3.{run_rung3};
-
 import verify.discharge.rung4_subgoals.{build_validated_induction_subgoals};
-
 import verify.discharge.rung4_util.{IndCtx, rung_cert};
-
 import verify.discharge.types.{DischargeConfig, ObligationBinder, OptInductionHint, RewriteLawSpec};
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import zir.arr.{concat_ints, contains_int, dedup_sorted_ints, sort_ints};
 
 /// Attempts to discharge subgoal `premises => goal` through Rungs 1 -> 2 -> 3, restricting [binders] strictly

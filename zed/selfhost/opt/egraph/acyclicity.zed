@@ -12,7 +12,6 @@
 //! the total pattern size.
 
 import opt.egraph.acyclicity_scc.{tarjan_scc_int_graph};
-
 import opt.egraph.pat.{
   EPAT_TAG,
   EPat,
@@ -24,13 +23,9 @@ import opt.egraph.pat.{
   epat_node_empty,
   epat_root_node,
 };
-
 import opt.egraph.pat_ops.{epat_validate, epat_validate_rhs_vars};
-
 import opt.egraph.rules.{EGraphRewriteRule, rule_empty};
-
 import ds.id.{set_int};
-
 import zir.arr.{get_int, sort_dedup_ints};
 
 /// Unsigned 32-bit radix (`2^32`).

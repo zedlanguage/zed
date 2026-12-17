@@ -6,9 +6,7 @@
 //! matching Rust `BTreeMap<Vec<u32>, Vec<usize>>`.
 
 import domains.injective.affine_peel.{fill_int_buckets, fill_ints};
-
 import domains.injective.types.{KeyExpr};
-
 import domains.units.ext_num.{Ordering, int_cmp};
 
 /// Raw `(coords, elem_idx)` entry before lexicographic grouping of multi-coordinate elements.

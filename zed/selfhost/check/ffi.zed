@@ -14,11 +14,8 @@ import check.ffi.diag.{
   ffi_violation_code,
   ffi_violation_to_diag,
 };
-
 import check.ffi.handle_flow.{HandleFlowOp, verify_handle_flow};
-
 import check.ffi.handles.{FfiFinalizerSpec, FfiHandleContract, verify_ffi_handle_contract};
-
 import check.ffi.model.{
   FFI_SIG_HASH_DOMAIN,
   FFI_STRUCT_HASH_DOMAIN,
@@ -33,17 +30,11 @@ import check.ffi.model.{
   FfiTargetAbi,
   ffi_target_ptr_size,
 };
-
 import check.ffi.represent.{check_type_c_representable, classify_int_domain, is_c_abi_scalar_prim};
-
 import check.ffi.represent_agg.{CReprKind, CReprSummary, align_up_checked};
-
 import check.ffi.sig.{VerifiedFfiSig, verify_ffi_signature};
-
 import check.ffi.struct_layout.{FfiRuntimeField, FfiStructLayoutReport, verify_ffi_struct};
-
 import check.ffi.unit.{FfiUnitReport, check_unit_ffi, ffi_report_is_ok};
-
 import check.ffi.unit_fields.{VerifiedAstFfiStruct};
 
 /// Summary verifying core `check.ffi.*` surfaces are transitively linked.

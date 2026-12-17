@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-stage/src/dag_build_if.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{NodeId, fill_bools, set_bool};
-
 import num.error.{int_dec_str};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import stage.core_arr.{get_bool_or, get_int_or};
-
 import stage.dag.{CompileDag, CompileNodeId, GuardSelectKind, compile_dag_add_edge, compile_dag_add_node};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Join-node metadata linking a `CheckDecl` join back to its enclosing `if` expression.

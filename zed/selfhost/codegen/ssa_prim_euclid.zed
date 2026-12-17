@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_prim_euclid.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   box_to_word_ir,
@@ -19,7 +18,6 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_fast_div.{
   emit_const_euclid_div_ir,
   emit_const_euclid_div_nonneg_ir,
@@ -28,11 +26,8 @@ import codegen.ssa_fast_div.{
   find_ir_const_i64,
   try_emit_bounded_const_div_mod_ir,
 };
-
 import codegen.ssa_flat_mut.{in_direct_loop_or_small_module};
-
 import rt.heap_tags.{obj_tag_atom_payload};
-
 import rt.word_atoms.{
   atom_div_by_zero,
   i64_min,
@@ -43,7 +38,6 @@ import rt.word_atoms.{
   tag_small_bytes,
   tag_small_str,
 };
-
 import rt.word_small.{word_small_bytes, word_small_str_from_bytes};
 
 /// Total constant map for `RcHeader` layout offsets and bit masks.

@@ -4,21 +4,13 @@
 //! `crates/zed-resolve/src/suggest.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.intern.{SymId, sym_set_insert};
-
 import resolve.deps.sort.{binary_search_int, sort_dedup_ints};
-
 import resolve.model.{DefId, Resolution, Scope, ScopeId, UnitId, raws_to_def_ids};
-
 import resolve.model_err.{ErrAmbiguousName, ErrDuplicateDef};
-
 import resolve.overload.{overload_append_or_fork, overload_list_slice, overload_new_list};
-
 import resolve.scopes.{BindResult};
-
 import resolve.scopes_core.{env_current_scope, env_lookup_value};
-
 import resolve.scopes_types.{
   LexicalEnv,
   TyEntry,
@@ -30,7 +22,6 @@ import resolve.scopes_types.{
   dummy_ty_entry,
   val_entry_new,
 };
-
 import span.types.{Span, span_synthetic};
 
 /// Result of checked value lookup distinguishing unbound from deferred ambiguity.

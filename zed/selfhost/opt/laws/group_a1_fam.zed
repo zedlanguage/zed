@@ -4,9 +4,7 @@
 //! `fuse_map_make_affine`, `fuse_lambda_affine`) in pure `SyntaxMode::DotAssign` Zed.
 
 import opt.laws.clone.{node_span, set_region_results};
-
 import opt.laws.guards.{debug_filter_allows, is_float_type, is_pure_total_lambda_val, lambda_arity};
-
 import opt.laws.index.{
   ModuleIndex,
   RegionNodePair,
@@ -16,7 +14,6 @@ import opt.laws.index.{
   idx_producer,
   idx_remap_of,
 };
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -27,7 +24,6 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{
   batch_create_region,
   batch_emit_apply_indirect,
@@ -35,21 +31,13 @@ import opt.laws.index_emit.{
   batch_emit_lambda,
   batch_emit_prim,
 };
-
 import opt.laws.op_mask.{edge_fact_of, empty_span, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Returns `true` iff [info] is a collision-free plain key-only `#reindex` (`has_val_fn == false`).

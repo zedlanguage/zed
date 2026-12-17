@@ -7,11 +7,8 @@
 //! certificate decoding lives in `verify.stream_fuse_check_codec_dec`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Reader,
   Writer,
@@ -29,7 +26,6 @@ import verify.codec.{
   writer_u32v,
   writer_uvarint,
 };
-
 import verify.stream_fuse_check_types.{
   OptStageId,
   StreamFuseCert,
@@ -41,16 +37,13 @@ import verify.stream_fuse_check_types.{
   zir_invertibility_tag,
   zir_proof_grade_tag,
 };
-
 import zir.arr.{get_int};
-
 import zir.remap.{
   ZirEdgeInvertibility,
   ZirProofGrade,
   zir_catalog_entry_from_number,
   zir_catalog_entry_number,
 };
-
 import zir.stream_ir.{OptStreamWitness, OrderTag, StreamInjectivityWitness};
 
 /// Decoded boolean paired with advanced [Reader].

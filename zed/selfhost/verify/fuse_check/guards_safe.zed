@@ -7,25 +7,15 @@
 //! using `VerifyPurityCache.region_plain_fuse_safe`.
 
 import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.guards_base.{lambda_body_of_core, static_failure_atom_core};
-
 import verify.fuse_check.guards_type.{type_admits_atom};
-
 import verify.fuse_check.index.{VerifyIndex, idx_region_parent};
-
 import verify.fuse_check.index_base.{collect_child_regions, gamma_brs, node_ins, node_outs};
-
 import verify.fuse_check.purity_prim.{node_pure_total_with_tables};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ApplyTarget};
 
 /// Internal loop status for per-output and per-region fuse-safety checks.

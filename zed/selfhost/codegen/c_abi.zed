@@ -3,22 +3,16 @@
 //! Mirrors: crates/zed-codegen/src/c_abi.rs
 
 import codegen.c_abi.classify.{classify_call_abi};
-
 import codegen.c_abi.classify_targets.{CallAbiPlan};
-
 import codegen.c_abi.emit_cg.{
   compute_call_abi_digest,
   compute_type_abi_digest,
   emit_abi_hash_define,
   emit_static_asserts,
 };
-
 import codegen.c_abi.emit_decl.{emit_c_type_decl};
-
 import codegen.c_abi.emit_declarator.{c_type_reference, emit_c_declarator};
-
 import codegen.c_abi.error.{CLayoutError, c_layout_error_show};
-
 import codegen.c_abi.layout.{
   LayoutCache,
   layout_cache_check_addr_aligned,
@@ -28,11 +22,8 @@ import codegen.c_abi.layout.{
   solve_all_layouts,
   solve_type_layout,
 };
-
 import codegen.c_abi.target.{AbiStandard, CAbiTarget};
-
 import codegen.c_abi.types.{CFnPtrSig, CTypeArena, CTypeId, TypeLayout};
-
 import hash.digest.{Digest};
 
 /// Solved C11/C++11 type artifact bundle: layout, declaration, `_Static_assert`s, and ABI digest.

@@ -3,24 +3,17 @@
 //! (`PortCaps = []`).
 
 import consts.{A64_GPR, NO_REG, X64_ARCH, X64_GPR};
-
 import reg_model.{ArchRegModel, OP_CLASS, arch_reg_model_from_abi};
-
 import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc};
-
 import regalloc_coalesce.{
   RaMoveHints,
   count_emitted_moves,
   ra_move_hints_empty,
   wimmer_franz_alloc_coalesced,
 };
-
 import regalloc_opt.{verify_ra_opt_result, wimmer_franz_alloc_opt};
-
 import regalloc_split.{RaSpillPolicy, spill_weight_for_depth};
-
 import spec.{TARGET_ID, abi_spec_for_target};
-
 import util.{fill_i, gi};
 
 local COALESCE_TEST = {

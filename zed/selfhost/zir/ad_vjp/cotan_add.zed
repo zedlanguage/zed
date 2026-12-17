@@ -5,21 +5,13 @@
 //! [zir.ad_vjp.cotan_add_arr] for elementwise array loops.
 
 import zir.ad_jvp.shared.{join_scalar_tangent_ty, scalar_carrier_of};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import intern.interner.{SymId, sym_id};
-
 import zir.ad_vjp.builder.{VjpBuilder, vb_emit_const_ty, vb_emit_prim_ty};
-
 import zir.ad_jvp.carrier_kink.{join_tangent_types};
-
 import zir.ad_jvp.shared_ty.{record_field_names};
-
 import zir.ad_vjp.cotan_add_arr.{ArrayAddFinish, finish_array_add, begin_array_add};
-
 import zir.ad_vjp.zero_emit.{emit_record_make_from_fields, split_tail_vals};
-
 import span.types.{Span};
 
 /// Payload for an `#enter` frame of [emit_cotan_add].

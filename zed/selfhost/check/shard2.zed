@@ -3,31 +3,18 @@
 //! Mirrors: crates/zed-check/src/obligations.rs
 
 import check.contracts.{check_contracts, check_placements};
-
 import check.cost_check.{check_unit_cost_plan, cost_check_config_default};
-
 import check.descent.{analyze_unit_termination, descent_module_summary};
-
 import check.descent.model.{E_TOTAL_UNPROVED_TERMINATION, termination_is_proven_total, termination_table_new};
-
 import check.erased.{erased_module_summary};
-
 import check.error_bounds.{error_bounds_module_summary};
-
 import check.ffi.{ffi_module_summary};
-
 import check.fix_check.{E_FIX_NON_MONOTONE, classify_unit_loops};
-
 import check.obligations.{obligations_module_summary};
-
 import check.ports.{E_PORT_CONTRACT, commit_allows_collision_discharge, commit_allows_retry_or_hedge};
-
 import check.ports_consume.{E_UNCONSUMED_RESOURCE, must_consume_to_zir_spec};
-
 import check.rec.{rec_is_fold_eligible, rec_is_negative_type, rec_module_summary, rec_unit_summary_empty};
-
 import check.theories.{theories_module_summary};
-
 import check.where_refine.{extra_refinement_empty, extra_refinement_is_empty, where_refine_summary};
 
 /// Returns a deterministic checksum verifying all 13 module groups without bloating AOT ELF size.

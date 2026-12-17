@@ -3,7 +3,6 @@
 //! Mirrors `crates/zed-types/src/carrier.rs`.
 
 import types.carrier.{Carrier, CarrierMask, carrier_bit_index, carrier_from_bit};
-
 import types.carrier_iter.{carrier_mask_to_list};
 
 /// Resolves a carrier bit to its dispatch tag.

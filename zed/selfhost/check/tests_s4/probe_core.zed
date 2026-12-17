@@ -5,60 +5,35 @@
 //! Mirrors: crates/zed-check/src/elab/mod.rs (unit differential probe suite).
 
 import domains.bound.{Bound};
-
 import domains.injective.types.{InjectivityWitness};
-
 import domains.interval.{iv_closed};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import kernel.value_types.{TermId};
-
 import resolve.model.{DefId};
-
 import span.types.{BytePos, FileId, span_new, span_synthetic};
-
 import syntax.ast.{arena_new};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import types.arena_ctors.{arena_atom, arena_int_interval, arena_int_singleton};
-
 import types.arena_intern as tai;
-
 import types.arena_node.{RecordField};
-
 import types.arena_ops_inter.{arena_record};
-
 import types.arena_ops_union.{arena_union};
-
 import zir.facts.{EdgeFact};
-
 import zir.theta_validate.{validate_theta_plan};
-
 import zir.validate.{validate_module};
-
 import check.elab.{match_call_args};
-
 import check.elab.block_elab.stdio_push.{checked_stdio_push_port, stdio_push_port_sym};
-
 import check.elab.call_reorder.{
   reorder_kernel_terms,
   reorder_zir_coll_args,
   reorder_zir_vals,
   written_index_for_slot,
 };
-
 import check.elab.kernel_bridge_step.{def_sym};
-
 import check.elab.lower_cast.{classify_prelude_cast, reject_if_ambient_stdio};
-
 import check.elab.lower_gen_plan.{build_theta_plan_from_gen};
-
 import check.elab.lower_remap.{lower_as_into_to_zir_and_kernel, lower_cert_to_zir};
-
 import check.elab.lower_ty.{
   lower_ty_dedup_zir_union,
   lower_ty_parse_rat,
@@ -66,11 +41,8 @@ import check.elab.lower_ty.{
   lower_type_to_edge_fact,
   readonly_record_field_type,
 };
-
 import check.elab.r3_plan_flags.{join_policy_code, order_op_code, scan_identity_tag};
-
 import check.elab.verify.{must_consume_violation_reason};
-
 import check.s4_core.plan_types.{
   BreakCheckpointPlan,
   CheckedAsInto,
@@ -85,7 +57,6 @@ import check.s4_core.plan_types.{
   solve_signed_axis_schedule,
   synthesize_identity_cert,
 };
-
 import check.s4_core.typed_unit.{typed_unit_new};
 
 /// Probes `lower_type_to_edge_fact`, `readonly_record_field_type`, `dedup_zir_union`, and literal decoders.

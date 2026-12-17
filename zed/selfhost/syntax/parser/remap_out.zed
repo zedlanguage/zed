@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-syntax/src/parser/remap.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_expr, arena_expr, arena_expr_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.remap.{RemapOutLevel};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -33,13 +25,9 @@ import syntax.parser.core_cursor.{
   peek_at,
   prev_span,
 };
-
 import syntax.parser.core_ops.{bp_reduce};
-
 import syntax.parser.display_lookahead.{kind_at, kind_at_is};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.token_eq.{tok_kind_eq};
 
 /// Parsed output side of a calculus-register `into` clause.

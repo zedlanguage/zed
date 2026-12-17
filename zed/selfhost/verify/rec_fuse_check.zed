@@ -7,23 +7,14 @@
 //! and live `verify` helpers, and NEVER on optimizer, checker, domain, stage, or codegen passes.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.rec_fuse_check_codec as rf_codec;
-
 import verify.rec_fuse_check_codec.{DecodeRecFuseCertRes, default_rec_fuse_step};
-
 import verify.rec_fuse_check_emit_meta.{check_function_signatures};
-
 import verify.rec_fuse_check_reindex_bind as rf_bind;
-
 import verify.rec_fuse_check_reindex_int as rf_int;
-
 import verify.rec_fuse_check_replay.{verify_replay_batch, verify_replay_state_new};
-
 import verify.rec_fuse_check_types.{
   CallerPair,
   RecFuseCert,
@@ -35,21 +26,13 @@ import verify.rec_fuse_check_types.{
   rec_fuse_witness_caller,
   tally_step,
 };
-
 import zir.arr.{OptInt, get_int};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.remap.{ZirInjectivityCert};
-
 import zir.validate.{validate_module};
 
 /// Kind tag (`4`) of an encoded [RecFuseCert] inside `b"ZEDVCERT"`.

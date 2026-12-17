@@ -5,17 +5,11 @@
 //! `crates/zed-check/src/erased.rs::supplied_struct_fields`.
 
 import check.shared_s1.effects.{unwrap_decl_id};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.decl_item.{StructField, StructFieldImport};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
 /// Flattened struct field preserving its declaring owner `DeclId` and import flag.

@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/member_res.rs
 
 import check.s5b_core.types_base.{FnSig};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Resolved target of a struct field projection, record field projection, or method/UFCS call.

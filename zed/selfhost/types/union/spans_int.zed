@@ -4,23 +4,14 @@
 //! Mirrors the span/range operations of `crates/zed-types/src/union_tracker_spans.rs`.
 
 import domains.bound.{Bound, bound_le, bound_lt, bound_max, bound_min};
-
 import domains.injective.types_ops.{sort_ints};
-
 import domains.interval.{iv_closed};
-
 import types.arena_ctors.{arena_int_interval};
-
 import types.arena_node.{TypeArena};
-
 import types.arena_ops_union.{arena_union};
-
 import types.dnf.domain_parts.{domain_has_members, domain_members};
-
 import types.dnf.indices.{ArenaTy, raw_result, typed_ids};
-
 import types.float_domain.{KeyRange};
-
 import types.int_set.{IntSpan, int_span_from_interval, int_span_to_interval};
 
 /// Result of direct singleton/interval fast-int checking.

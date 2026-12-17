@@ -13,7 +13,6 @@ import driver.dirty_cone.{
   cone_node_id,
   cone_node_spec_sentinel,
 };
-
 import driver.dirty_cone.evict.{
   EvictState,
   evict_enqueue_succs,
@@ -24,11 +23,8 @@ import driver.dirty_cone.evict.{
   evict_sweep_older_epochs,
   evict_sync_missing,
 };
-
 import driver.dirty_cone.evict_prequeue.{PrequeueState, evict_prequeue_cones};
-
 import driver.dirty_cone.graph.{DirtyConeGraph, graph_is_sink, graph_preds};
-
 import driver.dirty_cone.stage.{
   QueueItem,
   StageEntry,
@@ -46,9 +42,7 @@ import driver.dirty_cone.stage.{
   wave_queue_pop,
   wave_queue_push,
 };
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import rt.memo.{FactAddr, MemoLimits, fact_addr_eq, fact_addr_zero, memo_limits_unbounded};
 
 /// Pure node evaluator callback signature `(node_id, pred_values) -> #ok(int) | #err(DirtyConeError)`.

@@ -20,15 +20,10 @@ import consts.{
   a64_op_is_gpr_single_store,
   a64_scaled_add_imm,
 };
-
 import decode.{decode_word};
-
 import encode.{ArmInst};
-
 import encode_clever.{A64_CLEVER_OP, a64_op_is_ccmp, a64_op_is_ccmp_reg};
-
 import isa_tiers.{fill_i, gi, set_i};
-
 import mop_rules.{step_meets_frame};
 
 struct MOp { kind: int, dst: int, src1: int, src2: int, imm: int, aux: int }

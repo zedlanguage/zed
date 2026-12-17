@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-zir/src/memory_plan_eval.rs
 
 import zir.arr.{get_bool};
-
 import zir.ir.{ZirModule};
-
 import zir.memory_plan.{
   MemoryPlanSeedViolation,
   StaticCard,
@@ -14,20 +12,15 @@ import zir.memory_plan.{
   static_card_is_unique,
   static_card_tag,
 };
-
 import zir.memory_plan_ctrl.{
   analyzer_new,
   finalize_placements_and_build,
   refine_seeds_after_pass,
   reset_pass_state,
 };
-
 import zir.memory_plan_eval_region.{eval_region};
-
 import zir.memory_plan_rc.{Analyzer};
-
 import zir.memory_plan_seeds.{validate_observed_seeds};
-
 import zir.rc_model.{ModuleRcPlan};
 
 local K = { #max_fixed_point_passes -> 8 };

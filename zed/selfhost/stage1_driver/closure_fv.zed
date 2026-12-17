@@ -4,21 +4,13 @@
 //! scoped worklist to collect captured variable names in deterministic first-seen order.
 
 import bytes_util.{gi};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen_keys.{InitTarget};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId, PatId, StmtId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import stage1_driver.lower_frames.{LowerVal};
 
 /// Worklist task for strictly iterative scoped free-variable analysis.

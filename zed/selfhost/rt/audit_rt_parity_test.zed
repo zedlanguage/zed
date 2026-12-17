@@ -3,21 +3,13 @@
 //! Pure-Zed unit and parity regression tests for the `zed/selfhost/rt/**` pre-v0.0.1 audit.
 
 import rt.abi_str_unicode_norm.{normalize_str};
-
 import rt.dbsp_plan.{plan_builder_build, plan_builder_input, plan_builder_new, plan_builder_output};
-
 import rt.dbsp_window.{tumbling_window_finish, tumbling_window_new, tumbling_window_push};
-
 import rt.heap.{heap_alloc_raw, heap_live_objects, heap_new};
-
 import rt.heap_raw.{rc_header_new};
-
 import rt.heap_tags.{obj_tag_bytes_buf};
-
 import rt.port_cap.{normalize_port_path};
-
 import rt.port_signal.{mock_signal_poll, mock_signal_port_new, mock_signal_queue, mock_signal_subscribe};
-
 import rt.replay_merkle.{
   ReplayLog,
   replay_merkle_build,
@@ -25,15 +17,10 @@ import rt.replay_merkle.{
   replay_merkle_encode,
   replay_merkle_magic_v3,
 };
-
 import rt.rope_case.{rope_lower_text, rope_upper_text};
-
 import rt.rope_utf8.{utf8_bytes_to_string, utf8_string_to_bytes};
-
 import rt.vfs.{vfs_budget_charge, vfs_budget_new};
-
 import rt.wavefront_tile.{TileSpec, edit_distance_tiled_pure};
-
 import rt.word_atoms.{i64_max, i64_min};
 
 /// Verifies `O(N)` Unicode lowercase/uppercase including contextual final sigma and expansions.

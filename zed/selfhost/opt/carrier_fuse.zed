@@ -35,7 +35,6 @@ import opt.carrier_fuse_guards.{
   value_escapes_region,
   value_producer_node,
 };
-
 import opt.carrier_fuse_rules.{
   apply_algebraic_carrier_laws,
   carrier_enabled,
@@ -43,15 +42,10 @@ import opt.carrier_fuse_rules.{
   emit_fused_theta_node,
   replace_value_uses_in_region,
 };
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{FuncDef, ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// File-local numeric constants.

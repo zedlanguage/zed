@@ -6,7 +6,6 @@
 //! `crates/zed-types/src/float_domain.rs`.
 
 import types.core_rt.flt2dec.{digits_to_dec_str, flt_decode, format_shortest, widen_f16_bits_to_f32};
-
 import types.float_domain.{
   FloatDomain,
   FloatKind,

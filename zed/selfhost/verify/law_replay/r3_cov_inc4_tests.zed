@@ -3,31 +3,18 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_inc4_tests.rs
 
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import verify.cert.{LawJust, RewriteStep};
-
 import verify.domain_fact.{DomainFactRes};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.law_replay.error.{LawReplayError, law_replay_context_strict};
-
 import verify.law_replay.incremental.{apply_law_step, incremental_new, incremental_verify_domain_fact};
-
 import verify.law_replay.incremental_commit.{commit_batch};
-
 import verify.law_replay.incremental_edits.{apply_in_place_edits, refresh_tier1_purity};
-
 import verify.law_replay.incremental_state.{IncrementalReplayState};
-
 import verify.law_replay.index_batch.{replay_batch_mark_dead, replay_batch_new, replay_batch_substitute};
-
 import verify.law_replay.index_emit.{replay_batch_emit_const, replay_batch_emit_node, replay_batch_emit_prim};
-
 import verify.law_replay.keypath.{emit_site_before};
-
 import verify.law_replay.r3_cov_inc_helpers.{
   bad_linear_witness,
   bit_if,
@@ -47,15 +34,10 @@ import verify.law_replay.r3_cov_inc_helpers.{
   tb_region,
   tb_results,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
-
 import zir.remap.{NodeRemapInfo, ZirReindexMeta};
 
 /// Fixture for Block 3 Tier-1 rejection and in-place edit tests.

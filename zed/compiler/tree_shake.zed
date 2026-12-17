@@ -12,7 +12,6 @@
 //!   of ELF/CLIF emission.
 
 import libzed.core.ds as lds;
-
 import tree_shake.compact.{
   ts_compact_module,
   ts_compose_func_remap,
@@ -24,9 +23,7 @@ import tree_shake.compact.{
   ts_remapped_func,
   ts_validate_module,
 };
-
 import tree_shake.cone.{ts_trace_live_cone};
-
 import tree_shake.model.{
   TsConeResult,
   TsEquivArm,
@@ -54,7 +51,6 @@ import tree_shake.model.{
   ts_root_entry_and_exported,
   ts_root_explicit,
 };
-
 import tree_shake.reach.{ts_compute_reachability};
 
 /// Pre-codegen manifest of live ELF/CLIF symbols, original function IDs, and pruned counts.

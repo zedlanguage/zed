@@ -2,13 +2,9 @@
 //! modules (`codec_base64`, `codec_hex`, `limits_parse`, `tls_record`, `rpc_split`).
 
 import rt.codec_base64.{decode_base64_into, encode_base64};
-
 import rt.codec_hex.{decode_hex_into, encode_hex};
-
 import rt.limits_parse.{bytes_from_text, nanos_from_text};
-
 import rt.rpc_split.{rt_rpc_checksum_bytes, rt_rpc_header_bytes, rt_rpc_version};
-
 import rt.tls_record.{max_tls_ciphertext, max_tls_plaintext, tls_ct_application_data};
 
 /// Deterministic byte generation parameters for codec benchmarks.

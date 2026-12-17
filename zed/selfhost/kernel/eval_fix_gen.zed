@@ -6,11 +6,8 @@
 //! Mirrors: crates/zed-kernel/src/eval_fix_gen.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_frames.{break_to_frame_result};
-
 import kernel.eval_hooks.{
   EvalBreakFrameRes,
   EvalHooks,
@@ -19,13 +16,9 @@ import kernel.eval_hooks.{
   call_materialize_family_id,
   call_start_lattice_fix,
 };
-
 import kernel.eval_prov.{session_record_entry_prov};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_current_keypath, session_with_va};
-
 import kernel.eval_types.{EvalBreak, Frame};
-
 import kernel.family.{
   OptFamilyId,
   family_alloc,
@@ -36,17 +29,11 @@ import kernel.family.{
   opt_family_id_some,
   opt_gen_end_none,
 };
-
 import kernel.family_mat.{materialize_value};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.fix_tx.{session_capture_free_vars, session_in_fix_discovery};
-
 import kernel.keypath.{keypath_from_steps};
-
 import kernel.lineage.{OptSym, opt_sym_none, opt_sym_some};
-
 import kernel.port.{
   check_port_in_pure_regions,
   check_port_push_in_pure_regions,
@@ -54,13 +41,9 @@ import kernel.port.{
   ports_read_with_interner,
   ports_sync,
 };
-
 import kernel.port_tx.{ports_push};
-
 import kernel.term.{FixKind, GuardPos, PortOp, Term};
-
 import kernel.value_ord.{value_has_lazy};
-
 import kernel.value_types.{FamilyEntry, FamilyId, TermId, ValId, val_get, val_is_atom};
 
 /// Loop state for [materialize_current_keypath].

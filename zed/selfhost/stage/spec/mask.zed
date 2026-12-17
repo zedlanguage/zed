@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-stage/src/spec/mask.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import stage.p2_core.arr.{pack_u32_pair};
-
 import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs, push_expr_children, unwrap_decl_id};
-
 import stage.spec.{SpecMask, spec_mask_from_indices};
-
 import stage.spec.mask_flow.{
   MaskFlowState,
   mask_flow_record_pat,

@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/obligations/surface_eval.rs
 
 import check.obligations.surface_poly.{SurfaceEvalOutcome, parse_int_sym};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat, arena_ty};
-
 import syntax.ast.expr_ops.{BinOp, Param, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
 
 /// Maximum boolean parameter count for exhaustive truth-table evaluation.

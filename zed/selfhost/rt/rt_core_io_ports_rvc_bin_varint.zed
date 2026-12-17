@@ -7,9 +7,7 @@ import rt.codec_bin_core.{
   bin_err_bad_encoding,
   bin_err_truncated,
 };
-
 import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
-
 import rt.word_atoms.{mask_u64};
 
 /// Bijective ZigZag encoding mapping signed `i64` to unsigned `u64`.

@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/struct_import/collect.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{Decl, StructField, StructFieldImport};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Single flattened `struct` field after iterative `StructField::Import` expansion.

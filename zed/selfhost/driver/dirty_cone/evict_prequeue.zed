@@ -4,20 +4,15 @@
 //! Mirrors: crates/zed-driver/src/dirty_cone/evict.rs
 
 import driver.dirty_cone.{ConeNodeId, cone_node_id, cone_node_spec_sentinel};
-
 import driver.dirty_cone.evict.{
   EvictState,
   evict_find_missing_input_root_memo,
   evict_rebuild_ancestors,
   push_cone_ids,
 };
-
 import driver.dirty_cone.graph.{DirtyConeGraph, graph_preds};
-
 import driver.dirty_cone.stage.{QueueItem, WaveCtx, wave_queue_push};
-
 import ds.id.{set_int};
-
 import rt.memo.{fact_addr_zero};
 
 /// Bundled stamp and eviction state threaded through [evict_prequeue_cones].

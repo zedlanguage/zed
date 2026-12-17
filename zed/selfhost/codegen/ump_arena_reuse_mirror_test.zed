@@ -2,14 +2,12 @@
 //! codegen mirrors.
 
 import codegen.abi_map.{ValRepr};
-
 import codegen.rt_ump_arena.{
   declare_ump_arena_rt_symbols,
   ump_arena_rt_symbol_count,
   ump_arena_rt_symbol_names,
   ump_arena_rt_symbol_specs,
 };
-
 import codegen.ssa_ump_arena.{
   arena_clear_func,
   arena_emit_leave_all_active,
@@ -22,14 +20,12 @@ import codegen.ssa_ump_arena.{
   arena_prune_excluded,
   arena_try_lower,
 };
-
 import codegen.ssa_ump_elide.{
   restitute_guard_key,
   ump_elide_ctx_empty,
   ump_lower_state_build,
   ump_mark_func_stack_resident,
 };
-
 import codegen.ssa_ump_reuse.{
   can_elide_dismantle_take,
   can_elide_drop_residual,
@@ -43,21 +39,13 @@ import codegen.ssa_ump_reuse.{
   select_tuple_take_sym,
   ump_reuse_stats_zero,
 };
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.memory_plan.{StaticMemoryPlan, StaticMemoryPlanStats, node_elision_plan_empty};
-
 import zir.memory_plan_arena.{ArenaComponent, RegionArenaPlan};
-
 import zir.rc_model.{NodeRcOps, RegionRcPlan, module_rc_plan_empty};
 
 /// Returns an empty zero-initialized `StaticMemoryPlan` for tests.

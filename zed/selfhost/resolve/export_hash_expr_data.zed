@@ -5,29 +5,17 @@
 //! framing order.
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.arr.{get_bool, get_int};
-
 import resolve.deps.ast.{AstArena, ast_is_erased_param};
-
 import resolve.deps.ast_decl.{AstDecl, AstDeclBind, DotBindMeta, RecDestructField, dot_meta_target_exposed};
-
 import resolve.deps.ast_expr.{AstDisplayExpr, AstExpr, AstFieldUpdate, AstRecordField};
-
 import resolve.deps.ast_ops.{AstAnnot, AstParam, BindTarget, par_bool_op_tag, range_kind_tag};
-
 import resolve.deps.ast_stmt.{AstStmt};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.export_hash_common.{hash_call_args, hash_sym_slice};
-
 import resolve.export_hash_core.{HashBindParam, HashWork, dummy_annot, dummy_param, push_hw};
-
 import resolve.export_hash_gen.{hash_step_expr_match_for, hash_with_facet_expr, hash_without_expr};
-
 import resolve.walk_remap.{hash_remap_expr};
-
 import span.types.{span_synthetic};
 
 local K = {

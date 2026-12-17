@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-driver/src/workspace_ext.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.workspace_fs.{TextSpanEdit, resolve_unit_file};
-
 import resolve.deps.text.{str_join};
-
 import resolve.grants_model.{GrantViolation, cap_canonical_key};
-
 import resolve.manifest.{manifest_format_grant_addition, manifest_granted_for_unit};
-
 import resolve.manifest_model.{Capability, GrantEntry, PackageManifest, is_valid_zed_name, manifest_default};
-
 import resolve.model.{UnitId};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{get_int, get_str};
 
 /// Logical package prefix identifying the external standard library package (`"libzed"`).

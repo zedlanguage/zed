@@ -5,9 +5,7 @@
 //! operations to `types.dnf.payload_expr`).
 
 import domains.injective.types_ops.{sort_ints};
-
 import types.arena_node.{TypeArena};
-
 import types.dnf.payload_expr.{
   PayloadExpr,
   payload_any,

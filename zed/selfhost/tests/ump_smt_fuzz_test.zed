@@ -2,20 +2,15 @@
 //! `memory_plan_check` Forgery Fuzzer, and Bit-for-Bit Rust BLAKE3 Parity Suite.
 
 import hash.digest.{Digest, digest_eq, digest_from_hex, digest_zero};
-
 import intern.interner.{StringInterner, interner_new};
-
 import verify.memory_plan_check.{
   MemoryPlanCert,
   build_memory_plan_cert,
   compute_memory_plan_cert_digest,
   verify_memory_plan_cert_against_truth,
 };
-
 import zir.ir.{ZirModule};
-
 import zir.builder.{builder_finish, builder_new};
-
 import zir.memory_plan.{
   NodeElisionPlan,
   RegionElisionPlan,

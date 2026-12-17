@@ -8,13 +8,9 @@
 //! `syntax.parser.decl_spec`. Every call into another Rust parser file goes through the [ParseHooks] record.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_decl};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.decl_item.{
   DeclInterface,
   InterfaceMember,
@@ -22,13 +18,9 @@ import syntax.ast.decl_item.{
   InterfaceMemberImport,
   InterfaceMemberLaw,
 };
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.spec_meta.{StructLaw};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -41,9 +33,7 @@ import syntax.parser.core_cursor.{
   expect_ident,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
 
 /// Parses `[local] interface Name[(TypeParams)] { members... }`.

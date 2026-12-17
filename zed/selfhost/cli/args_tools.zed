@@ -5,7 +5,6 @@
 //! Pure compiler module (`PortCaps = []`).
 
 import cli.args_parse.{parse_build_args, parse_check_args, parse_fmt_args, parse_run_args, parse_test_args};
-
 import cli.args_types.{
   BenchCliArgs,
   CliCommand,
@@ -19,7 +18,6 @@ import cli.args_types.{
   parse_opt_tier,
   parse_uint_decimal,
 };
-
 import cli.targets.{canonicalize_target_triple};
 
 // Default benchmark parameters and `--flag=value` lexical constants.

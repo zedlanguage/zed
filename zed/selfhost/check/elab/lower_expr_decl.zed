@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_decl.rs
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.builder.{ParamSpec, builder_begin_function, builder_set_entry, param_spec_named};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import check.elab.{ElabError, unwrap_annotated};
-
 import check.elab.block_elab.{is_implicit_exit0_main, wrap_zir_implicit_exit0_main};
-
 import check.elab.block_elab.stdio_push.{
   PORT_STATE_NAMES,
   append_port_param_specs,
@@ -30,9 +20,7 @@ import check.elab.block_elab.stdio_push.{
   scan_block_stdio_stmts,
   seed_region_ports,
 };
-
 import check.elab.lower_expr.{lower_expr_iter};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_bind_def,
@@ -42,19 +30,12 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_intrinsic.{extract_decl_intrinsic_id, record_decl_intrinsic_and_cryptosafe};
-
 import check.elab.lower_ports.{port_prelude_domain};
-
 import check.elab.reach.{ElabReachSummary};
-
 import check.s4_core.ast_walk.{push_expr_children, resolved_decl_def, resolved_expr_res};
-
 import check.s4_core.typed_unit.{typed_selected_call};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
-
 import check.s4_core.zir_step_types.{FuncMeta};
 
 /// Pre-registers all reachable top-level functions and methods into [ctx] so mutual recursion and forward

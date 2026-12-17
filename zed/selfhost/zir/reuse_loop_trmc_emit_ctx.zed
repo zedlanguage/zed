@@ -5,34 +5,22 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_trmc_emit.rs
 
 import zir.arr.{get_int};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown, edge_fact_with_alias, edge_fact_with_purity};
-
 import zir.ir.{Region, ZirModule, zir_edge_fact, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_liveness.tree_build.{def_empty_node};
-
 import zir.reuse_loop_clone.{CloneScratch, clone_node_iterative, region_topo_nodes};
-
 import zir.reuse_loop_emit.{
   TrmcEmitter,
   trmc_emitter_emit_const,
   trmc_emitter_map_val,
   trmc_emitter_set_region_results,
 };
-
 import zir.reuse_loop_types.{TrmcCandidate};
-
 import ds.dense_map.{DenseMap, dense_map_insert};
-
 import span.types.{Span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Per-function read-only context of the TRMC emitter (Rust `TrmcEmitCtx`).

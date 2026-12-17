@@ -5,29 +5,17 @@
 //! Mirrors: crates/zed-check/src/layout/ast_parse.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.lit.{eval_const_small_int};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.layout.core.{ZirLayout, zir_layout_new, zir_layout_with_swizzle};
-
 import zir.layout.dim.{layout_dim_static_nonneg};
-
 import zir.layout.error.{LayoutError, layout_error_show};
-
 import zir.layout.mode.{LayoutMode, layout_mode_leaf, layout_mode_tuple};
-
 import zir.layout.swizzle.{LayoutSwizzle, layout_swizzle_from_spec, swizzle_spec_new};
 
 /// Maximum unsigned 8-bit integer value (`255`).

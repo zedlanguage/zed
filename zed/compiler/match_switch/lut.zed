@@ -3,7 +3,6 @@
 //! (`Scalar8`, `BoxedWord16`, and deduplicated packed `(off << 32 | len)` `Utf8Str`).
 
 import libzed.core.ds as lds;
-
 import match_switch.model.{
   MsArmSpec,
   MsSwitchInput,

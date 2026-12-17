@@ -2,7 +2,6 @@
 //! (`s5a_core.user_flow_derive`).
 
 import check.facet_wire.user_eval.{user_eval_apply};
-
 import check.facet_wire.user_spec.{
   UserFacet,
   user_facet_binary,
@@ -11,21 +10,13 @@ import check.facet_wire.user_spec.{
   user_facet_top,
   user_facet_unary,
 };
-
 import check.s5a_core.bridge.{parse_int_lexeme};
-
 import check.s5a_core.types.{ResolvedUnitView};
-
 import check.s5a_core.types_ops.{resolved_view_expr};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
-
 import types.facet.target.{FacetOpBinary, FacetOpUnary};
 
 /// Function's declared user-facet parameter and return lattice elements.

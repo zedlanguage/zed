@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-check/src/rec/types_split.rs
 
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId, fill_bools, set_bool};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_ty};
-
 import syntax.ast.decl_item.{TypeParamDecl};
-
 import types.arena.{ty_array, ty_tuple};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.mu.{mu_var};
-
 import types.error.{MuError};
-
 import types.mu_analysis.{RecursiveApp, RecursiveParamDef, validate_regular_group};
 
 /// Field-wise SCC splitting summary for a recursive `struct` declaration.

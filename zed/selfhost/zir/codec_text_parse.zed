@@ -20,31 +20,18 @@ import zir.codec_text_lex.{
   text_lexer_peek_byte,
   text_lexer_peek_rparen,
 };
-
 import zir.codec_text_lex_ext.{parse_const_val, text_lexer_next_string};
-
 import zir.codec_text_parse.facts_parse.{parse_edge_fact};
-
 import zir.codec_text_parse.frames.{expect_head};
-
 import zir.codec_text_parse.regions_funcs.{parse_funcs_section, parse_regions_section};
-
 import zir.codec_text_parse.sections.{parse_module_header, parse_trailing_sections};
-
 import zir.codec_text_parse_nodes.{parse_nodes_section};
-
 import zir.error.{CodecError};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ValueDef, ValueOrigin, ZirModule, zir_module_new};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.validate.{validate_module};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import num.error.{int_dec_str};
 
 /// Parses `(consts (c0 <const>) (c1 <const>) ...)` and appends the constants to [m]; ids must be dense.

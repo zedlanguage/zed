@@ -3,33 +3,19 @@
 //! Mirrors: crates/zed-check/src/quant/ast_walk_sched.rs
 
 import check.quant.ast_call_a.{QuantWalkCtx};
-
 import check.quant.fixed_site.{unwrap_annots};
-
 import check.quant.parse_ty.{QuantCarrierType};
-
 import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
-
 import check.shared_s1.typed_ctx.{PunSite};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl.{StmtPush};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, FieldUpdate, Param, RecordField, UnaryOp};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Local alias for AST `TypeId`.

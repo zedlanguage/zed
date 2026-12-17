@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/replay/merkle.rs
 
 import hash.blake3.{blake3_new, blake3_new_keyed};
-
 import rt.memo.framing.{push_le_bytes, str_to_utf8_bytes};
-
 import rt.port_cap.{ClockReading};
 
 /// Canonical 8-byte magic header `"ZEDRLOG3"` (`replay/merkle.rs::REPLAY_MERKLE_MAGIC_V3`).

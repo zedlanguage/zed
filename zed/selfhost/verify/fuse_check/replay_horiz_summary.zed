@@ -7,17 +7,11 @@
 //! as `-1`, and the Rust `usize::MAX` "no position" sentinel is [no_pos].
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import num.int.{I64_MAX};
-
 import verify.fuse_check.guards.{is_node_directly_impure};
-
 import verify.fuse_check.index_base.{collect_child_regions, node_ins};
-
 import verify.fuse_check.zir_eq.{region_empty};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{ZirModule};
 
 /// Explicit DFS work item mirroring `replay_horiz::HorizFrame`.

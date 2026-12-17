@@ -2,19 +2,12 @@
 //! (`s5a_core.user_facets_use`).
 
 import check.facet_wire.user_spec.{UserFacet, user_facet_elem};
-
 import check.s5a_core.arr.{s5a_contains_str};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.side.{arena_type_facets};
 
 /// Static structure, collection-level metadata, and target-intrinsic `::` reads.

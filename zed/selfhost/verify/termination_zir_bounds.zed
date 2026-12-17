@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_bounds.rs
 
 import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
-
 import zir.arr.{get_int};
-
 import verify.termination_zir_bounds_eval.{
   MemberParamBound,
   ResolvedSccBounds,
@@ -22,9 +20,7 @@ import verify.termination_zir_bounds_eval.{
   mp_bound_insert,
   mp_bound_remove,
 };
-
 import verify.termination_zir_ineq.{OptFlatArg};
-
 import verify.termination_zir_walk_types.{
   ReturnVal,
   ZirCallSite,

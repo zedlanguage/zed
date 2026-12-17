@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-opt/src/egraph/zir_bridge/subdag_lower.rs
 
 import opt.egraph.zir_bridge.types.{ZTY_TAG, zir_type_scalar_tag, zty_is_scalar};
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{PrimOp};
 
 /// Bounds for pure scalar sub-DAG extraction inside `Theta`/`Gamma` regions.

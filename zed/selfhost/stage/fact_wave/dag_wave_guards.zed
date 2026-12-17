@@ -5,17 +5,11 @@
 //! `build_once_cycle_witness`).
 
 import ds.id as dsid;
-
 import hash.digest.{digest_zero};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_bool, get_int};
-
 import stage.dag_cycle.{extract_once_cycle_witnesses};
-
 import stage.fact_wave.{
   FactWaveError,
   FactWaveGuard,
@@ -24,11 +18,8 @@ import stage.fact_wave.{
   SpecFactSeed,
   fact_guard_pred_matches,
 };
-
 import stage.fact_wave.scc_linear.{GuardDepPair, analyze_pending_guards};
-
 import stage.p2_core.check_types.{FactSummary, fact_summary_empty};
-
 import stage.p2_core.dag_types.{
   CompileNodeId,
   CycleWitness,
@@ -38,9 +29,7 @@ import stage.p2_core.dag_types.{
   compile_dag_len,
   compile_dag_new,
 };
-
 import stage.p2_core.limits.{StageLimits};
-
 import stage.spec_dedup.{CanonicalSpecHash};
 
 /// Resource budget tracker governing fact-wave execution under explicit [StageLimits].

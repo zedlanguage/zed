@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/hash.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.graph.{DiGraph, digraph_from_edges, digraph_successors};
-
 import ds.id as dsid;
-
 import ds.scc.{tarjan_scc};
-
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import zir.arr.{get_int};
-
 import zir.hash.{alpha_hash_funcs};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import stage.p2_core.check_types.{external_effects_pure, fact_summary_empty};
-
 import stage.p2_core.limits.{StageError};
-
 import stage.residual_topo.{ModuleTopoDeps, module_topo_deps_build, push_child_regions};
-
 import stage.spec_dedup as sd;
-
 import stage.spec_dedup.{CanonicalSpecHash, compute_canonical_spec_hash, hash_canonical_facts};
-
 import stage.spec_dedup.fold.{CandidateOutput};
-
 import stage.spec_dedup.hash_plan.{
   CandRole,
   DataflowHashCtx,
@@ -42,7 +26,6 @@ import stage.spec_dedup.hash_plan.{
   assemble_dedup_plan,
   hash_callee_bound_dataflow,
 };
-
 import stage.spec_dedup.meta.{SpecDedupInput};
 
 /// Member ranking tuple used for 1-WL SCC refinement (`TAG_SCC_GROUP = 0x74`, `TAG_CANON_FACTS = 0x75`).

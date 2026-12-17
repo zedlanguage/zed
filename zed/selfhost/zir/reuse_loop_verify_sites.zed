@@ -5,13 +5,9 @@
 //! `verify_site_layout_and_dispatch`).
 
 import zir.arr.{get_bool};
-
 import zir.ir.{ZirModule, zir_node_inputs};
-
 import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node};
-
 import zir.rc_outcomes_types.{callee_restitute_is_restitutable_value};
-
 import zir.rc_reuse.layout.{
   ReuseLayout,
   reuse_layout_is_compatible,
@@ -19,21 +15,13 @@ import zir.rc_reuse.layout.{
   reuse_size_class,
   reuse_size_class_key,
 };
-
 import zir.rc_reuse.layout_infer.{alloc_layout};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_pair.{prove_static_uniqueness};
-
 import zir.reuse_loop_pair_seed.{collect_dismantled_values, compute_region_restituted_mask};
-
 import zir.reuse_loop_pair_wire_scope.{compute_region_scopes};
-
 import zir.reuse_loop_types.{ReuseLoopPlan, ReuseScope, ReuseSitePlan, reuse_scope_tag};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Checks every reuse site of [plan] and that every `#tryReuse` of [rc_plan] has a site (Rust

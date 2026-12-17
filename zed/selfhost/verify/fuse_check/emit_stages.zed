@@ -6,11 +6,8 @@
 //! `verify.fuse_check.emit_stages_base` so that `verify.fuse_check.emit_stages_ext` can share them.
 
 import span.types.{Span};
-
 import verify.fuse_check.analyze_types.{CountedLoop, FilterMapShape};
-
 import verify.fuse_check.emit_core.{ValsOut, drop_first, emit_step_advance, emit_two_branch_gamma};
-
 import verify.fuse_check.emit_stages_base.{
   FilterGammaFrame,
   FlatMapFrame,
@@ -20,17 +17,11 @@ import verify.fuse_check.emit_stages_base.{
   StageOut,
   open_filter_branches,
 };
-
 import verify.fuse_check.emit_stages_ext.{emit_flat_map_stage, emit_reindex_key};
-
 import verify.fuse_check.emit_terminal.{TerminalBuilder, emit_terminal_step};
-
 import verify.fuse_check.index.{VerifyIndex};
-
 import verify.fuse_check.index_base.{set_region_results};
-
 import verify.fuse_check.index_edits.{EditBatch, EmitValOut, edit_batch_emit_node, edit_batch_emit_prim};
-
 import verify.fuse_check.inliner.{
   ValBind,
   eval_lambda_in_region,
@@ -38,11 +29,8 @@ import verify.fuse_check.inliner.{
   inline_region_filtered_with_map,
   lookup_mapped,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Emits the fused body of a stage chain and returns the next-iteration accumulators of the outer region.

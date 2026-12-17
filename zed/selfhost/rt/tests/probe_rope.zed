@@ -1,9 +1,7 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
-
 import rt.heap_tags.{RtError};
-
 import rt.rope.{
   heap_alloc_rope_str,
   heap_rope_byte_len,
@@ -11,7 +9,6 @@ import rt.rope.{
   heap_rope_concat,
   heap_rope_to_string,
 };
-
 import rt.rope_ops.{heap_rope_slice_chars};
 
 /// Concatenates ropes and slices the result by chars.

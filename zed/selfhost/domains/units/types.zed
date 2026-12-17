@@ -6,9 +6,7 @@
 //! type layer.
 
 import domains.units.ext_intern.{SymId};
-
 import domains.units.ext_rat.{Rat, rat_eq};
-
 import domains.units.vec.{UnitVec, uvec_eq, uvec_from_axis, uvec_is_one, uvec_one};
 
 /// Dense identifier for a coordinate axis in $\mathbb{Q}^n$ (`#base`, scaled, or point).

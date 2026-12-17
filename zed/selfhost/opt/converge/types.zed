@@ -11,21 +11,13 @@
 //! - [converge_kind_tag] matches `ConvergeKind as u8` (`1..=5`) verbatim.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import opt.laws.types.{OptLevel};
-
 import opt.lib.{OptError};
-
 import zir.error.{ZirError};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.rc_model.{RcPlanError};
 
 /// Domain tag mixed into every [ConvergeCert] BLAKE3 commitment (`0xC7 == 199`).

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-driver/src/oracle_port.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.oracle.{assert_parity, trim_aot_stdout};
-
 import driver.s2_core.types.{DriverError};
-
 import resolve.deps.text.{str_split_once_byte, str_strip_prefix};
 
 /// Verified parity report for port execution, replay log verification, and AOT output (`PortReplayReport`).

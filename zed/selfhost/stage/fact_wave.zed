@@ -5,23 +5,14 @@
 //! `fact_wave.*` imports so `fact_wave.{scc_linear,dag_wave,solve,cutoff}` form a strict acyclic DAG.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{ElseArm};
-
 import stage.p2_core.arr.{pack_u32_pair, utf8_bytes};
-
 import stage.p2_core.check_types.{
   ExternalEffects,
   FactSummary,
@@ -32,13 +23,9 @@ import stage.p2_core.check_types.{
   fact_summary_has_grant,
   fact_summary_has_taint,
 };
-
 import stage.p2_core.dag_types.{CycleWitness};
-
 import stage.p2_core.limits.{StageError};
-
 import stage.spec.{SpecKey};
-
 import stage.spec_dedup.{
   CanonicalSpecHash,
   CanonicalSpecId,

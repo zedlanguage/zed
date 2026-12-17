@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/unit_check/bidir_finish.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.unit_check.bidir.{
   CheckedUnitExpr,
   UnitArena,
@@ -14,23 +13,14 @@ import check.unit_check.bidir.{
   pop_qty,
   unit_arena_span,
 };
-
 import check.unit_check.convert_a.{CheckedRescale, check_arg_rescale};
-
 import check.unit_check.model.{RescaleSite, UnitFnParam, describe_opt_graded};
-
 import check.unit_check.model_a.{QuantityType, UnitCheckEnv, e_unit_mismatch, qty_unitless};
-
 import check.unit_check.ops.{TernaryUnitOp, UnaryUnitOp};
-
 import check.unit_check.ops_bin_a.{BinaryUnitOp};
-
 import check.unit_check.poly_call.{instantiate_poly_call};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.ext_intern.{StringInterner, SymId};
-
 import domains.units.types.{
   GradedUnit,
   graded_unit_strict,
@@ -38,9 +28,7 @@ import domains.units.types.{
   unit_is_dimensionless_unkinded,
   unit_one,
 };
-
 import domains.units_affine.types.{CmpKind, NumericKind, nkind_name};
-
 import span.types.{Span};
 
 /// Payload for `#bindLetInit` work item.

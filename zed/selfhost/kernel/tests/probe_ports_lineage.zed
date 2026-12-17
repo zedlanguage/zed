@@ -1,11 +1,8 @@
 //! Differential probe support for `port`, `port_tx`, `port_policy`, and `analysis_ports`.
 
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import kernel.analysis_ports.{has_eager_port_push, has_eager_port_push_with_captures};
-
 import kernel.error.{builtin_atoms_from_interner, opt_interner_some, opt_val_some};
-
 import kernel.port.{
   MemoryPorts,
   check_port_in_pure_regions,
@@ -20,9 +17,7 @@ import kernel.port.{
   ports_output_entries,
   ports_read_with_interner,
 };
-
 import kernel.port_policy.{derive_interchangeable_int};
-
 import kernel.port_tx.{
   ports_apply_committed,
   ports_begin_tx,
@@ -31,11 +26,8 @@ import kernel.port_tx.{
   ports_rollback_tx,
   ports_take_tx,
 };
-
 import kernel.term.{term_alloc, term_arena_new};
-
 import kernel.tests.probe_fold.{probe_str_bytes};
-
 import kernel.value_types.{
   Closure,
   FamilyEntry,
@@ -48,9 +40,7 @@ import kernel.value_types.{
   val_get,
   val_i64,
 };
-
 import num.int.{int_to_string};
-
 import num.int.convert.{int_to_i64};
 
 /// Probes eager-push static analysis for direct, log-exempt, lambda, and captured-closure calls.

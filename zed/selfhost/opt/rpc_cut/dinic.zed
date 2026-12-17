@@ -10,11 +10,8 @@
 //!   augmenting-path discovery order (Picard-Queyranne lattice theorem).
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import num.int.{I64_MAX};
-
 import opt.rpc_cut.model.{sat_add_u64};
-
 import zir.arr.{get_bool, get_int};
 
 /// Sentinel capacity strictly above any valid finite cut sum (`max_rpc_edges * max_wire_cost`).

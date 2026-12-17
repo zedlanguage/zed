@@ -21,15 +21,10 @@ import opt.converge.analyze_util.{
   region_nodes,
   resolve_in_region,
 };
-
 import opt.laws.op_mask.{region_slice_arr};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{NodeKind};
 
 /// Worklist step for iterative region traversal (`is_finish == false` -> Region, `true` -> FinishGamma).

@@ -7,11 +7,8 @@
 //! checks live in `verify.rec_fuse_check_emit_meta`.
 
 import intern.interner.{sym_id};
-
 import span.types.{Span, span_synthetic};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import verify.rec_fuse_check_builder.{
   VerifyCloneScratch,
   VerifyEmitter,
@@ -33,13 +30,9 @@ import verify.rec_fuse_check_builder.{
   scratch_set_r,
   scratch_set_v,
 };
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{
   Node,
   Region,
@@ -52,9 +45,7 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, NodeKind, OptRegionId};
 
 /// Explicit DFS frame for [clone_region_iterative].

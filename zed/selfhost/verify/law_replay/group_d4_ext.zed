@@ -6,13 +6,9 @@
 //! comparison `same_concrete_carrier`. Law 26 (`OrderPreservingReindex`) lives in `group_d4`.
 
 import verify.law_replay.error.{LawReplayContext};
-
 import verify.law_replay.group_util.{fact_at, kind_is_prim, node_is_prim, node_opt};
-
 import verify.law_replay.guards.{is_pure_total_lambda_val};
-
 import verify.law_replay.guards_core.{const_i64, is_float_type, type_admits_atom};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -24,24 +20,17 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{
   ReplayIndex,
   replay_index_is_single_use,
   replay_index_producer,
   replay_index_remap_of,
 };
-
 import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_prim};
-
 import verify.law_replay.keypath.{emit_site_before, node_inputs_arr, node_outputs_arr};
-
 import verify.law_replay.monoid.{classify_scan_monoid, is_collection_type};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
-
 import zir.validate_ports.type_check.{zir_type_eq};
 
 /// `SeqSort` flags bit requesting reverse-only ordering (`SORT_FLAG_REVERSE_ONLY`).

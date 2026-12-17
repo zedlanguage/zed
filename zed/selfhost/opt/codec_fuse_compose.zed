@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-opt/src/codec_fuse/fuse_pair.rs, crates/zed-opt/src/codec_fuse/clone.rs.
 
 import ds.id.{fill_ints, set_int};
-
 import opt.carrier_fuse_guards.{
   FIRST_SLOT,
   NO_IDX,
@@ -25,7 +24,6 @@ import opt.carrier_fuse_guards.{
   str_const_of_value,
   value_escapes_region,
 };
-
 import opt.codec_fuse_types.{
   CODEC_APPLY_ARITY,
   CodecChain,
@@ -43,11 +41,8 @@ import opt.codec_fuse_types.{
   codec_stage_state_slots,
   get_stage_safe,
 };
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// File-local numeric constants.

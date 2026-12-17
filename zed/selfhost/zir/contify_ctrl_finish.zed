@@ -14,13 +14,9 @@ import zir.builder_emit.{
   builder_emit_par_fork,
   builder_emit_theta,
 };
-
 import zir.contify_dispatch.{rewriter_apply_region_finish};
-
 import zir.contify_meta.{meta_par_fork_index};
-
 import zir.contify_region_ops.{rewriter_bind_old_outputs, rewriter_deliver_to_parent_tail};
-
 import zir.contify_rewrite_types.{
   DagScheduleFinish,
   DeliverTarget,
@@ -34,7 +30,6 @@ import zir.contify_rewrite_types.{
   rewriter_restore_to,
   rewriter_set_region_results,
 };
-
 import zir.par_fork.{
   DagChunkEdge,
   DagChunkMeta,
@@ -44,9 +39,7 @@ import zir.par_fork.{
   WorkQuantum,
   work_quantum_zero,
 };
-
 import zir.arr.{slice_ints};
-
 import zir.ir_ids.{ValueId};
 
 /// Routes the outputs [vals] of a finished node to [deliver].

@@ -8,13 +8,9 @@
 //! `zed-syntax`.
 
 import intern.interner.{interner_new};
-
 import span.types.{FileId, file_id_new};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.corpus.{
   CorpusError,
   CorpusFs,
@@ -39,7 +35,6 @@ import syntax.corpus.{
   program_layout_is_package,
   program_layout_main_file,
 };
-
 import syntax.format.{
   format_expr,
   format_expr_with_mode,
@@ -50,7 +45,6 @@ import syntax.format.{
   format_stmt_with_mode,
   format_type,
 };
-
 import syntax.format.canon.{
   CanonicalFormatOutput,
   format_module_canonical,
@@ -60,13 +54,9 @@ import syntax.format.canon.{
   format_source_canonical_with_options,
   verify_formatted_ast_equality,
 };
-
 import syntax.format.canon_error.{CanonicalFormatError, canonical_format_error_display};
-
 import syntax.format.comment_reflow.{reflow_comment_block};
-
 import syntax.format.comment_reflow_cursor.{CommentReflowEdit, reflow_comment_at_cursor};
-
 import syntax.format.doc.{
   canon_indent_width,
   canon_line_width,
@@ -82,18 +72,14 @@ import syntax.format.doc.{
   doc_soft_line,
   doc_text,
 };
-
 import syntax.format.doc_render.{doc_render};
-
 import syntax.format.options.{
   FormatOptions,
   format_options_dot_assign,
   format_options_for_mode,
   format_options_legacy,
 };
-
 import syntax.format.prec.{infix_operand_needs_parens};
-
 import syntax.format.trivia.{
   comment_anchors,
   comment_anchors_from_trivia,
@@ -101,9 +87,7 @@ import syntax.format.trivia.{
   trivia_has_blank_line_between,
   trivia_same_line,
 };
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.parser.{parse_expr_with_mode, parse_module_with_mode, parse_pat, parse_type};
 
 /// File id used across formatter probes (`FileId(0)`).

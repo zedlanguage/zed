@@ -17,9 +17,7 @@ import blake3_pins.{
   bp_get,
   bp_hash_pkg_entries,
 };
-
 import diamond_pins.{DepNode, DiamondCertified, resolve_diamond_graph};
-
 import pin_parse.{DepEdge, PinRecord};
 
 /// Execution tier identifier (`0=kernel, 1=jit_pre, 2=jit_post, 3=cranelift_aot, 4=llvm_aot`).

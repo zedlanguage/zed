@@ -24,7 +24,6 @@ import domains.core_float_bits.{
   kind_pos_inf_bits,
   kind_sign_bit,
 };
-
 import domains.core_num.{Ordering};
 
 /// Canonical IEEE 754 float value parameterized by precision `FloatKind`.

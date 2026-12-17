@@ -9,11 +9,8 @@
 //! Mirrors: crates/zed-opt/src/codec_fuse/mod.rs, crates/zed-opt/src/codec_fuse/cert.rs.
 
 import intern.interner.{sym_id};
-
 import opt.carrier_fuse.{carrier_fuse_module};
-
 import opt.carrier_fuse_rules.{emit_fused_theta_node, replace_value_uses_in_region};
-
 import opt.carrier_fuse_guards.{
   CarrierFuseConfig,
   CarrierFuseResult,
@@ -25,9 +22,7 @@ import opt.carrier_fuse_guards.{
   get_fact_safe,
   get_region_safe,
 };
-
 import opt.codec_fuse_compose.{extract_valid_codec_chains};
-
 import opt.codec_fuse_types.{
   CodecChain,
   CodecEdge,
@@ -39,17 +34,11 @@ import opt.codec_fuse_types.{
   codec_fuse_empty_stats,
   get_stage_safe,
 };
-
 import span.types.{span_synthetic};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{FuncDef, Node, ValueDef, ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{id_span_new};
 
 /// Combined result of running Law M5 (`carrier_fuse`) followed by Law M6 (`codec_fuse`).

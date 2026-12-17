@@ -11,19 +11,12 @@
 //! - Missing `schedule_idx` on `#dagSchedule` returns cleanly without out-of-bounds failures.
 
 import opt.ad_opt.builder.{AdBuilder, CopyJob, CopyNodeOut, ad_builder_latch_err, alloc_child_region};
-
 import span.types.{Span};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.builder_emit.{builder_emit_dag_schedule, builder_emit_par_bool, builder_emit_par_fork};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_dag_schedule_plan, zir_region_pool_slice};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind};
-
 import zir.par_fork.{
   DagChunkMeta,
   DagScheduleEmitSpec,

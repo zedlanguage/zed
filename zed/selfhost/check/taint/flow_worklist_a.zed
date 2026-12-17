@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/taint/flow_worklist.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.taint.field_flow_a.{FlowReadDeps, flow_read_deps_empty};
-
 import check.taint.param_flow_a.{
   ExprFlowVal,
   PatFlowBind,
@@ -15,11 +13,8 @@ import check.taint.param_flow_a.{
   path_param_map_empty,
   path_param_map_merge,
 };
-
 import check.taint.param_flow_b.{extract_fn_param_ret_flows, project_flow_by_path};
-
 import check.taint.path_map.{path_int_map_merge};
-
 import check.taint.path_map_a.{
   merge_ints,
   merge_strings,
@@ -27,17 +22,11 @@ import check.taint.path_map_a.{
   path_str_map_empty,
   path_str_map_merge,
 };
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{StructDefaultExprRec, sentinel_param_taint_info, struct_field_key};
-
 import check.taint.sink_nested.{eval_expr_flow_in_deps};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
 
 /// Reverse dependency graph waking only direct consumers when Phase-1 flow maps grow.

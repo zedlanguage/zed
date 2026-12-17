@@ -5,43 +5,24 @@
 //! Mirrors: crates/zed-zir/src/frames_lower.rs
 
 import zir.frames.{FrameAccessSite, FrameVarWindowSpec, FrameWindowPlan};
-
 import zir.frames_hash.{compute_frame_lowered_digest};
-
 import zir.frames_lower_access.{emit_access_fn, emit_snapshot_fn};
-
 import zir.frames_lower_step.{emit_step_driver_fn};
-
 import zir.frames_plan.{frame_window_plan_verify_digest};
-
 import zir.frames_validate.{validate_frame_window_plan};
-
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule, zir_module_new};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.theta_lower.{ZirAppender, appender_new, appender_take_err};
-
 import zir.validate.{validate_module};
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import num.error.{int_dec_str};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{FuncId};
 
 /// Function handles and proof data associated with a lowered frame window.

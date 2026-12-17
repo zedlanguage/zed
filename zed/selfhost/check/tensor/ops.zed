@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/tensor/ops.rs
 
 import check.tensor.ops_a.{check_inv_carrier, check_same_carrier, shape_error_to_diag};
-
 import check.tensor.units.{check_contracted_level_units, check_uniform_single_map};
-
 import check.tensor.units_a.{
   LevelUnitMap,
   TensorType,
@@ -17,11 +15,8 @@ import check.tensor.units_a.{
   unit_div,
   unit_mul,
 };
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc};
-
 import domains.shapes.ops.{
   check_cross_shapes,
   check_dot_shapes,
@@ -29,15 +24,10 @@ import domains.shapes.ops.{
   check_norm_shape,
   check_solve_shapes,
 };
-
 import domains.shapes.shape_type.{shape_rank};
-
 import domains.shapes.unify.{ShapeUnifier};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{Unit, unit_one};
-
 import span.types.{Span};
 
 /// Checks inner / Frobenius product `dot(u, v)` (`§8.4`), returning a rank-0 scalar tensor.

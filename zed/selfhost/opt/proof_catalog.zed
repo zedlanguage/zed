@@ -10,9 +10,7 @@
 //! classification, $O(V + E)$ DDG analysis).
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import opt.proof_catalog.catalog.{
   all_passes_backed_by_proofs,
   all_strategy_eliminated_and_simplified_covered,
@@ -21,21 +19,13 @@ import opt.proof_catalog.catalog.{
   unlock_entry,
   unlocks_for_classical_pass,
 };
-
 import opt.proof_catalog.ddg_unlock.{analyze_ddg_proof_unlocks, analyze_ddg_proof_unlocks_bound};
-
 import opt.proof_catalog.ddg_unlock_types.{DdgUnlockRes, OptTraceOrderCert};
-
 import opt.proof_catalog.niche.{NicheContext, NichePlan, classify_niche_unboxing};
-
 import opt.proof_catalog.types.{OptimizationUnlockId, ProofUnlockEntry, optimization_unlock_count};
-
 import opt.strategy.types.{ClassicalPassId};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.facts.{OptDomainSummary, ZirType};
-
 import zir.ir.{ZirModule};
 
 /// Returns the total proof-unlock catalog size (`18`).

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/rt_arith.rs
 
 import codegen.rt_atoms.{user_atom_id_of};
-
 import codegen.rt_cmp.{
   eval_order_binary,
   is_rope,
@@ -12,9 +11,7 @@ import codegen.rt_cmp.{
   word_to_int_sim,
   word_to_rat_sim,
 };
-
 import codegen.s2_core.abi.{AtomTable, f32_op_flag};
-
 import codegen.s2_core.bits.{
   i64_wrapping_div_euclid,
   i64_wrapping_rem_euclid,
@@ -23,15 +20,10 @@ import codegen.s2_core.bits.{
   read_u32_le,
   read_u64_le,
 };
-
 import codegen.s2_core.clif.{SimHeap, sim_alloc, sim_get_slot, sim_inc_rc};
-
 import num.float.{canon_f64_new, f64_from_bits, f64_to_bits};
-
 import num.float.pow.{float_pow_int};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
-
 import num.int.{
   DEFAULT_POW_MAX_BITS,
   Int,
@@ -46,15 +38,10 @@ import num.int.{
   int_sub,
   int_to_zed,
 };
-
 import num.int.convert.{int_pow_checked, int_to_u64};
-
 import num.int.ops.{int_div_euclid, int_rem_positive};
-
 import num.rat.{Rat, rat_abs, rat_add, rat_div, rat_mul, rat_neg, rat_new, rat_sub};
-
 import rt.word.{Word, word_as_bool, word_as_f64_bits, word_atom, word_int};
-
 import rt.word_atoms.{tag_f64};
 
 /// Constructs a canonical `f64` `Word`.

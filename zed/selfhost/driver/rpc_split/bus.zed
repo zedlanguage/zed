@@ -4,7 +4,6 @@
 //! monotonic replay-protection nonces, capability grants, `#untrusted` sanitization, and atomic rollback.
 
 import driver.rpc_split.frame.{RpcWireFrame, decode_wire_frame, encode_wire_frame};
-
 import driver.rpc_split.sanitize.{
   RpcParsedDoc,
   RpcSanitizePolicy,
@@ -12,7 +11,6 @@ import driver.rpc_split.sanitize.{
   rpc_sanitize_policy_default,
   sanitize_inbound_frame,
 };
-
 import driver.rpc_split.types.{
   RpcSplitError,
   RpcSplitPlan,
@@ -20,11 +18,8 @@ import driver.rpc_split.types.{
   rpc_plan_lookup_route,
   rpc_wire_digest_eq,
 };
-
 import driver.s2_core.text.{str_is_blank, str_to_byte_list};
-
 import resolve.deps.text.{int_to_str};
-
 import zir.arr.{get_str};
 
 /// Telemetry counters collected by [RpcLoopbackBus] (`RpcBusStats`).

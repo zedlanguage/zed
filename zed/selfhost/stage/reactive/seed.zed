@@ -4,26 +4,18 @@
 //! Mirrors: crates/zed-stage/src/reactive/seed.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{set_bool};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{fill_int_buckets, get_bool_or, get_int_or, max_int, push_int_bucket};
-
 import stage.reactive.effects.{
   collect_child_regions,
   compute_func_impurity,
   node_has_impure_output,
   node_touches_state,
 };
-
 import stage.reactive.model.{ChangeStratum, ReactivePlanError, WaveRootSpec, stratum_eq, stratum_join};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Mutable SSA value lattice and taint arrays updated during monotone propagation.

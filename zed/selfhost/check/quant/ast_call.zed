@@ -14,23 +14,14 @@ import check.quant.ast_call_a.{
   resolve_q_call_def,
   resolve_q_named_def,
 };
-
 import check.quant.guard_a.{QuantCheckReport, check_quant_dequant, check_stochastic_rounding_seed};
-
 import check.quant.parse_expr_spec.{parse_quant_spec_expr};
-
 import check.quant.parse_ty.{QuantCarrierType};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.quant.spec.{QuantSpec};
 
 /// Checks `quantize(to:, rounding:)` call arguments including inline `Quant(...)` and `#stochastic(seed:)`.

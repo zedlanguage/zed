@@ -19,13 +19,9 @@ import opt.egraph.analysis.{
   eclass_data_singleton,
   parent_ref_empty,
 };
-
 import opt.egraph.core_map.{ENodeMap, enmap_get, enmap_insert, enmap_new};
-
 import opt.egraph.node.{ENODE_TAG, ENode};
-
 import ds.union_find.{UnionFind, uf_find, uf_find_immutable, uf_make_set, uf_new};
-
 import opt.egraph.node_limits.{
   EGraphError,
   EGraphLimits,
@@ -38,11 +34,8 @@ import opt.egraph.node_limits.{
   eg_err_uf_capacity,
   egraph_limits_default,
 };
-
 import opt.egraph.node_ops.{egraph_limits_validate, enode_canonicalize, enode_validate_children};
-
 import opt.egraph.proof_log.{ProofForest, pf_add_node, pf_new};
-
 import zir.arr.{get_int, sort_dedup_ints};
 
 // --- Core Arena Types & Result Wrappers ---

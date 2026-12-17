@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-codegen/src/closure_gen.rs
 
 import codegen.abi_map.{SsaVal, ValRepr, closure_trampoline_sig, plan_box_to_word};
-
 import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst, ClifSignature};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import rt.word_atoms.{tag_atom, tag_unit};
-
 import zir.ir.{Node, ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Metadata for one discovered `NodeKind::Lambda` trampoline mirroring `closure_gen::LambdaMeta`.

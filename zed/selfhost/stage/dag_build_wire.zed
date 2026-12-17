@@ -4,27 +4,16 @@
 //! value/type dependency wiring split from `dag_build.zed` for `<= 500` LOC compliance).
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{NodeId};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import num.error.{int_dec_str};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_expr_resolution};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import stage.ast_walk.{collect_expr_def_refs, push_expr_children};
-
 import stage.core_arr.{get_bool_or, get_int_or, sort_dedup_ints};
-
 import stage.dag.{
   CompileDag,
   CompileNodeId,
@@ -33,11 +22,8 @@ import stage.dag.{
   compile_dag_add_node,
   compile_dag_new,
 };
-
 import stage.dag_build_if.{DagBuilderState, ExprNodeEntry, NodeRole, wire_wto_sig_sccs};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Wires call-graph SCC PE-precondition barriers, fact-read edges, and value/type dependencies.

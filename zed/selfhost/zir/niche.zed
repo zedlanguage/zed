@@ -5,15 +5,10 @@
 //! `StandardWord`), arbitrary `k > 32` bare-atom union spilling, and exact `int_domain_fits_bounds`.
 
 import zir.facts.{DomainSummary, OptDomainSummary, ZirType, congruence_is_valid, int_interval_is_inverted};
-
 import zir.niche_flatten.{OptPayload, empty_inline_atoms, flatten_union_arms};
-
 import ds.id.{set_int};
-
 import num.float.{CANON_F64_NAN_BITS};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.arr.{contains_int};
 
 /// Maximum bare-atom count packable into null + low 3 alignment bits of a pointer (`7`).

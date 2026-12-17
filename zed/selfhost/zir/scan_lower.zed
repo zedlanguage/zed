@@ -9,23 +9,14 @@
 //! kept, as in Rust.
 
 import hash.digest.{Digest, digest_eq};
-
 import zir.builder.{param_spec_named};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.scan.{scan_plan_verify_digest};
-
 import zir.scan_hash.{compute_scan_lowered_digest};
-
 import zir.scan_types.{BlellochPhase, ScanExecutionStrategy};
-
 import zir.scan_plan.{ScanPlan};
-
 import zir.scan_lower_emitter.{
   ScanEmitter,
   pure_fact,
@@ -36,30 +27,20 @@ import zir.scan_lower_emitter.{
   scan_emitter_set_entry,
   scan_emitter_set_region_results,
 };
-
 import zir.scan_lower_driver.{build_driver_fn};
-
 import zir.scan_lower_ext_types.{
   atomic_lifted_type,
   atomic_state_type,
   combiner_lifted_type,
   combiner_state_type,
 };
-
 import zir.scan_lower_ops_atomic.{emit_atomic_combine, emit_atomic_lift, emit_atomic_project};
-
 import zir.scan_validate.{validate_scan_plan};
-
 import zir.scan_validate_types.{ScanError};
-
 import zir.validate.{validate_module};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{FuncId, ValueId};
 
 /// A scan plan lowered to ZIR, with its function handles and content digest.

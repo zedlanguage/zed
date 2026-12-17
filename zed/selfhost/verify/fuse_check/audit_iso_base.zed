@@ -6,9 +6,7 @@
 //! `else_handles_iso` from `crates/zed-verify/src/fuse_check/audit_iso.rs`.
 
 import intern.interner.{SymId};
-
 import verify.fuse_check.index_base.{gamma_brs, node_ins};
-
 import verify.fuse_check.zir_eq.{
   apply_target_eq,
   edge_fact_iso,
@@ -16,17 +14,11 @@ import verify.fuse_check.zir_eq.{
   port_op_eq,
   zir_else_arms_or_empty,
 };
-
 import verify.fuse_check.zir_prim_eq.{zir_prim_eq};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind};
-
 import zir.keypath_ops.{const_val_eq};
 
 /// Mutable traversal state shared by the isomorphism checks.

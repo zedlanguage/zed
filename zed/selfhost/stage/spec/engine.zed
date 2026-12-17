@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-stage/src/spec/engine.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.ids.{DeclId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_r1_table.{PureFnTable};
-
 import stage.p2_core.ast_util.{StageResolvedView, unwrap_decl_id};
-
 import stage.p2_core.check_types.{external_effects_pure, fact_summary_empty};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,
@@ -28,7 +19,6 @@ import stage.p2_core.dag_types.{
   compile_dag_add_edge,
   compile_dag_add_node,
 };
-
 import stage.spec.{
   LiveCalleePair,
   SpecArg,
@@ -45,11 +35,8 @@ import stage.spec.{
   spec_mask_is_empty,
   spec_mask_project,
 };
-
 import stage.spec.const_eval.{SpecBudget, spec_budget_new};
-
 import stage.spec.crypto.{scan_crypto_info};
-
 import stage.spec.engine_types.{
   push_edge_bucket,
   ActiveSpecFrame,
@@ -59,11 +46,8 @@ import stage.spec.engine_types.{
   check_caps_and_charge,
   push_limit_fb,
 };
-
 import stage.spec.eval.{EvalBodyOut, EvalEnv, eval_specialized_body};
-
 import stage.spec.eval_call.{LiveCallSite};
-
 import stage.spec.mask.{FnParamInfo, collect_unit_fns, compute_spec_masks};
 
 /// Worklist item for iterative specialization spawning.

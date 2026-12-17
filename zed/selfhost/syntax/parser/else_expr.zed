@@ -8,21 +8,13 @@
 //! arms into the same `#else` node.
 
 import span.types.{Span, span_new};
-
 import syntax.token.{TokenKind};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.error_payload.{SyntaxErrorBareElse, SyntaxErrorChainedElse};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.expr.{ExprElse};
-
 import syntax.ast.expr_ops.{ElseArm};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -37,15 +29,10 @@ import syntax.parser.core_cursor.{
   prev_span,
   push_error,
 };
-
 import syntax.parser.core_ops.{bp_or};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.expr_pratt.{parse_pratt};
-
 import syntax.parser.expr_special.{alloc_expr};
-
 import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
 
 /// Parses the single `else` failure clause after [base], recovering any chained `else` clauses with

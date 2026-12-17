@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/patch_validate.rs
 
 import zir.patch.{PatchEditSpec, PatchPlan, SplicePlan, patch_domain_has_any_failure_atom};
-
 import zir.patch_dynamic.{validate_dynamic_patch_plan};
-
 import zir.patch_validate.error.{
   EditSlotErr,
   PatchPlanError,
@@ -19,9 +17,7 @@ import zir.patch_validate.error.{
   SlotKindErr,
   StaticOobErr,
 };
-
 import zir.patch_validate.sim.{simulate_all_key_groups};
-
 import zir.patch_validate.sim_step.{RequiredAtoms};
 
 /// Result of validating one edit while threading the origin-key duplicate-detection map.

@@ -11,23 +11,14 @@ import codegen.linalg.desc_la.{
   tile_config_validate,
   validate_2d_injectivity,
 };
-
 import codegen.s2_core.bits.{fits_i64, int_str};
-
 import hash.digest.{Digest};
-
 import zir.layout.core.{OptSwizzle, ZirLayout, zir_layout_is_affine};
-
 import zir.layout.dim.{LayoutDim, layout_dim_as_static, layout_dim_from_usize, layout_dim_show};
-
 import zir.layout.eval.{FlatLeaf, flatten_leaves};
-
 import zir.layout.product.{blocked_product, tile};
-
 import zir.layout.swizzle.{layout_swizzle_is_affine, layout_swizzle_validate};
-
 import zir.layout.swizzle_gf2.{width_mask};
-
 import zir.layout.witness.{certify_layout};
 
 /// Addressing mode requested when lowering a 2D `ZirLayout` contraction.

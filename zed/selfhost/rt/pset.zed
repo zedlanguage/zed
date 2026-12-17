@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/pset.rs
 
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtErr, RtError, obj_tag_pset};
-
 import rt.pmap.{heap_tree_wrapper_insert};
-
 import rt.pmap_node.{heap_alloc_tree_wrapper, heap_pmap_node_read, heap_tree_wrapper_root};
-
 import rt.pmap_ops.{combine_op_diff, combine_op_intersect, combine_op_union, heap_tree_wrapper_combine};
-
 import rt.word.{Word, word_unit};
-
 import rt.word_cmp_leaf.{heap_push_left_spine};
 
 /// Allocates an empty canonical persistent set (`ObjTag::PSet`).

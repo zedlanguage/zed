@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-syntax/src/format/doc.rs
 
 import syntax.consts.{ASCII_LF, ASCII_SPACE, ASCII_TAB};
-
 import syntax.format.comment_reflow.{reflow_comment_block};
-
 import syntax.format.doc.{DocArena, DocId, DocNode, doc_broken, doc_flat_len};
-
 import syntax.format.text_util.{join_balanced, repeat_spaces, str_last_nl_col};
-
 import syntax.lexer.scanner.{bytes_text};
 
 /// Layout mode of one frame on the Wadler–Lindig render stack.

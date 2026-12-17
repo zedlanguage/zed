@@ -2,11 +2,8 @@
 //! Wolaz-inspired Protobuf & gRPC codec upgrades (`zed/lib/net/protobuf_fast_pmu.zed`).
 
 import formats.protobuf_wire.{pbw_encode_packed_varints};
-
 import net.grpc.{GrpcMessage, GrpcRoute, grpc_dispatch, grpc_pb_find_field_span};
-
 import net.http_types.{http_str_bytes};
-
 import net.protobuf.{
   ProtoFieldSpan,
   proto_count_packed_varints,

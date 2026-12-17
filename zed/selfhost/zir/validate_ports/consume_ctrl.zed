@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/consume_ctrl.rs.
 
 import zir.validate_ports.consume_checks.{check_exposed_outputs, check_slot_agreement};
-
 import zir.validate_ports.consume_sync.{adjust_bubble_guard_sets, check_bubble_guarded_outputs};
-
 import zir.port_ops.{atom_bubble_guarded_val};
-
 import zir.validate_ports.consume_types.{
   ConsumeRegionSummary,
   ConsumeState,
@@ -28,15 +25,10 @@ import zir.validate_ports.consume_types.{
   record_if_tagged,
   union_val_sets,
 };
-
 import zir.validate_ports.state_graph_ext.{canon_val};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir.{ZirModule, zir_node_outputs};
-
 import zir.hash.util.{default_region};
 
 /// Clears the moved-value sets of [rid]'s stored summary, keeping its result-slot specs, mirroring the

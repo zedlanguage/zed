@@ -15,21 +15,13 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_gamma, builder_emit_prim};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.hash.scc_dead.{collect_dead_peers};
-
 import zir.hash.scc_dead_types.{DeadCtx, collect_used_outside_region};
-
 import zir.hash.scc_types.{dead_scratch_default};
-
 import zir.hash_region.{hash_region_tree_peer_neutral};
-
 import zir.hash_region_state.{LiveTag, region_hasher_new};
-
 import zir.keypath.{
   ValueKeyPath,
   keypath_from_steps,
@@ -37,17 +29,11 @@ import zir.keypath.{
   value_keypath_derived,
   value_keypath_root,
 };
-
 import zir.validate.{validate_module};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import ds.id.{fill_ints};
-
 import hash.digest.{Digest};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import span.types.{span_synthetic};
 
 /// Module builder that records whether every builder call succeeded.

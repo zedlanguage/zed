@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/rec_fold/elab_shape_ast.rs
 
 import check.rec_fold.types.{split_loose_atoms};
-
 import intern.interner.{SymId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import zir.facts.{ZirType};
-
 import zir.rec.types.{ZirRecFoldOp, ZirRecMapOp};
 
 /// Variant discriminant inside [ShapeNode].

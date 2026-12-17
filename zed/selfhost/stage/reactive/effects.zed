@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-stage/src/reactive/effects.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{fill_int_buckets, get_bool_or, get_int_or, push_int_bucket};
-
 import stage.reactive.model.{WaveRootSpec};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -24,9 +19,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Returns all directly owned child regions of a structured RVSDG node [kind].

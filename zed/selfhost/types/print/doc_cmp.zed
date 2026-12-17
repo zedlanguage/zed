@@ -5,9 +5,7 @@
 //! nested compound chains sort in `$O(n \log n)` total work instead of `$O(n^2)` eager rendering.
 
 import domains.units.ext_intern.{str_cmp};
-
 import types.dnf.domain_parts.{order_sign};
-
 import types.print.tydoc_pool.{TyDocPool, tydoc_pool_get};
 
 /// Remaining child slice state for iterating a `#seq` node lazily.

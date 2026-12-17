@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/tail_call.rs
 
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_node};
-
 import codegen.s3_core.zir_nav.{
   s3_branches,
   s3_func_at,
@@ -12,21 +11,13 @@ import codegen.s3_core.zir_nav.{
   s3_push_reg_span,
   s3_region_at,
 };
-
 import codegen.tail_call.{FuncTailPlan, func_tail_plan_is_self_tail};
-
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{sym_id};
-
 import zir.contify_types.{ContifyPlan, contify_decision_is_contified};
-
 import zir.contify_types_ops.{contify_plan_decision};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan};
 
 /// Selects reachable `Gamma` branches for [nid] under optional static choice in [opt].

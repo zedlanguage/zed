@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_trivia.rs
 
 import ds.id.{u32_max};
-
 import syntax.format.canon_core.{CanonFmt, canon_emit_doc};
-
 import syntax.format.comment_reflow_pred.{line_comment_prefix, strip_comment_body};
-
 import syntax.format.doc.{doc_blank_line, doc_comment_reflow, doc_hard_line, doc_line, doc_text};
-
 import syntax.format.text_util.{join_balanced, str_contains_byte};
-
 import syntax.format.trivia.{TriviaComment, trivia_has_blank_line_between, trivia_same_line};
 
 /// Binary search for the first comment in [comments] with `start >= target`.

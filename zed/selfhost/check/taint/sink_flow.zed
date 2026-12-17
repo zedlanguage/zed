@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/taint/sink_flow.rs
 
 import check.shared_s1.effects.{EffectTable};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx};
-
 import check.taint.closure_env_map.{OuterParamFnCall, OuterParamFnCallArg, ParamFnCall};
-
 import check.taint.env_arena_a.{ClosureEnvArena, EnvId, closure_env_arena_new, env_id_empty};
-
 import check.taint.lattice_a.{TaintLattice, TaintSet, taint_set_clean};
-
 import check.taint.param_flow.{ParamFnCallArg};
-
 import check.taint.param_mask.{OuterCaptures, ParamMask, outer_captures_empty, param_mask_empty};
-
 import check.taint.sink_flow_a.{
   CallableMeta,
   ParamTaintInfo,
@@ -26,19 +19,12 @@ import check.taint.sink_flow_a.{
   sink_flow_state_empty,
   taint_node_key_str,
 };
-
 import check.taint.sinks_a.{SanitizerAuditEntry, TaintConfig};
-
 import check.taint.transfer_a.{TaintVal};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Full state threaded functionally through all taint collection, SCC solving, and checking passes.

@@ -4,20 +4,15 @@
 //! Mirrors: crates/zed-check/src/order/check_slice.rs
 
 import check.order.ast_walk.{callback_body_has_atoms};
-
 import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
-
 import check.order.field_alg.{
   is_type_len_le_one,
   preserve_recv_key_type,
   resolve_field_path_type,
   resolve_tuple_index_type,
 };
-
 import check.order.key_extract.{extract_first_arg_key};
-
 import check.order.key_extract_a.{ExtractedOrderKey};
-
 import check.order.lattice_a.{
   OrderKeyId,
   SeqOrderFact,
@@ -28,32 +23,21 @@ import check.order.lattice_a.{
   order_key_surface_lambda_hint,
   order_rel_strict_asc,
 };
-
 import check.order.slice_diag.{
   RangeSlicePlan,
   SliceByKeyDiagCtx,
   check_slice_by_key_requirement,
   range_slice_plan_with_flags,
 };
-
 import check.shared_s1.typed_ctx.{CollShape, ResolvedCallArg};
-
 import diag.bag.{diag_bag_push};
-
 import diag.model.{diag_error, diag_with_note};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_bounded_morphism, arena_set};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// Context shared across order method checkers (`sort`, `sortBy`, `chunkBy`, `sliceByKey`, etc.).

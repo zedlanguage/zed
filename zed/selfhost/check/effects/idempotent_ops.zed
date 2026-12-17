@@ -15,17 +15,11 @@ import check.effects.idempotent.{
   idemp_is_dead_effectless,
   idemp_reason_label,
 };
-
 import check.effects.idempotent_compose.{EffectOpNode, IdempotentWriteSummary};
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import check.s3_core.ports_types.{PortCommute};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import span.types.{Span, span_new};
 
 /// Speculative execution context where `0 -> 1` execution is unsound (`design/05-09 §3.1`).

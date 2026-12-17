@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_ctrl.rs
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr, atom_table_default};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -24,31 +23,18 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_default, module_opt_plan_repr};
-
 import codegen.s3_core.zir_nav.{s3_region_at};
-
 import codegen.ssa_ctrl_branch.{emit_gamma_br_table, emit_gamma_two_way_branch, emit_theta_cond_branch};
-
 import codegen.ssa_lower_par_bool.{emit_par_bool_dispatch};
-
 import codegen.ssa_ports.{emit_port_call};
-
 import codegen.ssa_restitute_ops.{emit_else_unhandled_drops};
-
 import codegen.ssa_share.{share_lower_index_build};
-
 import intern.interner.{sym_id};
-
 import num.error.{int_dec_str};
-
 import zir.ir.{ZirModule, zir_module_new};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm};
-
 import zir.rc_model.{module_rc_plan_empty};
 
 /// Binds region [rid] formal parameters to [vals] inside [vmap] (converting to planned reprs).

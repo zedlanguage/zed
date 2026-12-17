@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/gen/indexed_top.rs
 
 import check.gen.boundary_expr.{expr_mentions_sym, push_expr_children};
-
 import check.gen.indexed_check.{
   bind_index_key_vars,
   bind_indexed_prelim_defs,
@@ -12,19 +11,12 @@ import check.gen.indexed_check.{
   prelim_morphism_type,
   seed_indexed_carriers,
 };
-
 import check.gen.indexed_piecewise.{flush_scope_piecewise_families};
-
 import check.gen.state.{GenTable, IndexedDefState};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty, rv_decl_def};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Peels nested `#annotated` wrappers off a declaration handle.

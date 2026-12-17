@@ -11,17 +11,11 @@ import codegen.abi_dual.model.{
   abi_boundary_allows_niche,
   hash_layout_witness,
 };
-
 import intern.interner.{sym_id};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_heap_ptr, tag_int, tag_unit};
-
 import zir.facts.{OptDomainSummary, ZirRecordField, ZirType, value_repr_needs_rc};
-
 import zir.facts_repr.{zir_type_value_repr};
-
 import zir.niche.{
   CanonicalNicheContext,
   CanonicalNicheKind,
@@ -30,7 +24,6 @@ import zir.niche.{
   int_domain_fits_bounds,
   is_sealed_monomorphic_niche_type,
 };
-
 import zir.niche_flatten.{empty_inline_atoms};
 
 /// Byte sizes and alignments for the canonical Zed runtime `Word` and scalar layouts.

@@ -25,7 +25,6 @@ import formats.msgpack_cbor.{
   mpcb_mp_validate,
   mpcb_self_check,
 };
-
 import net.http2.{
   H2Conn,
   H2Frame,
@@ -56,9 +55,7 @@ import net.http2.{
   h2_settings_frame,
   h2_window_update_frame,
 };
-
 import net.http_types.{HttpHeader, http_append_bytes, http_str_bytes};
-
 import net.quic_frame.{
   QUIC_FRAME_ACK,
   QUIC_FRAME_APP_CLOSE,

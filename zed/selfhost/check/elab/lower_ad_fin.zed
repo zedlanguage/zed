@@ -5,25 +5,15 @@
 //! Mirrors: crates/zed-check/src/elab/lower_ad_fin.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import zir.linalg_ad_meta.{ZirAdKind, ZirAdSite};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,

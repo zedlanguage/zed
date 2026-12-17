@@ -19,23 +19,14 @@ import check.effects.cryptosafe_bind.{
   record_push_secret,
   scan_params_crypto,
 };
-
 import check.effects.cryptosafe_prop.{collect_pat_secret_binds, record_init_secret, record_remap_secret};
-
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
-
 import check.s3_core.env.{check_env_binder_def, rv_decl_def};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
 
 /// Scans a function or method declaration's return type, parameters, callable entry, and body.

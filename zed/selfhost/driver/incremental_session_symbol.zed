@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/incremental_session_symbol.rs
 
 import driver.dirty_cone.{ConeNodeId};
-
 import driver.dirty_cone.selective.{SelectiveWaveSummary, compute_cutoff_count, select_affected_subscribers};
-
 import resolve.export_hash_symbol.{
   UnitExportFingerprints,
   UnitSymbolQueries,

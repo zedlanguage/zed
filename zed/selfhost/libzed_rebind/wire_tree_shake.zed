@@ -4,17 +4,11 @@
 //! `codegen.tree_shake_cg` over live constructed `ZirModule`s.
 
 import codegen.tree_shake_cg.{defensive_shake_if_needed, run_prepare_module};
-
 import driver.oracle.tree_shake_bridge.{build_func_remap_from_reach, executable_entry_roots};
-
 import driver.r9_04b_pipeline.{r9_04b_build_shaken_sample_zir};
-
 import stage.tree_shake.{shake_mix_module, shake_residual_module_default};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{module_rc_plan_empty};
-
 import zir.tree_shake.{compute_reachable_funcs, ts_roots_entry_and_exported};
 
 /// Executes full `driver` -> `stage.tree_shake` -> `codegen.tree_shake_cg` tree-shaking on [dead_count] dead

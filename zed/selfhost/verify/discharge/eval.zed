@@ -4,9 +4,7 @@
 //! directly to live `verify.proof_kernel.eval.eval_expr` over `Map`-backed [ValEnv].
 
 import verify.discharge.expr_ops.{ValEnv, default_proof_expr};
-
 import verify.proof_kernel.eval.{eval_expr};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
 
 /// Outcome of [eval_ground]: either a ground [ProofVal] or an error message.

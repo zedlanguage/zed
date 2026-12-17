@@ -4,25 +4,15 @@
 //! Pure module (`PortCaps = []`). Keeps `check.zed` compact and strictly acyclic.
 
 import bytes_util.{gi};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import ir.{ra_sysv_gpr_arg};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.decl_item.{DeclFunction, DeclMethod, DeclSignature, DeclStruct, StructField};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import stage1_driver.check_struct.{build_grammar_struct_layout};
-
 import stage1_driver.const_eval.{type_has_secret_facet};
-
 import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
-
 import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_members};
-
 import stage1_driver.types.{CompileErr, FnSig, StructLayout, err_check};
 
 /// Returns `true` iff [ty] is a mixed tagged union carrying at least one atom and one non-atom member.

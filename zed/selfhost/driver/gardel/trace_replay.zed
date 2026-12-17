@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/gardel/trace_replay.rs 1-to-1 (`PortCaps = []`).
 
 import diag.text_util.{diag_int_dec, json_quote_str};
-
 import hash.hasher.{hasher_new};
 
 /// Module constant/helper `TRACE_DOMAIN_TAG`.

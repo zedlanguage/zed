@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-driver/src/agent_query_ast_hash.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg, Param, bin_op_as_str};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
-
 import syntax.format.{format_type};
 
 /// Domain-separation tags for canonical AST structural hashing.

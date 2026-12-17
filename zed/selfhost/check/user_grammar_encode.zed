@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/user_grammar_encode.rs
 
 import check.s5a_core.arr.{s5a_sort_dedup_ints};
-
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, SymId, interner_get};
-
 import syntax.user_grammar.ir.{
   GExpr,
   GExprId,
@@ -18,7 +15,6 @@ import syntax.user_grammar.ir.{
   spec_item_facets,
   spec_sym_str,
 };
-
 import syntax.user_grammar.verify.{GrammarVerifyReport};
 
 /// Byte-packing masks, shifts, and u16/u64 wire bounds.

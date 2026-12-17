@@ -8,9 +8,7 @@
 //! instead.
 
 import resolve.deps.ast_ops.{BindTarget, FloatClass, RangeKind, RefineCmpOp, RefineMeasure};
-
 import resolve.deps.intern.{SymId};
-
 import span.types.{Span};
 
 /// Quantified index key payload (`name in iter`).

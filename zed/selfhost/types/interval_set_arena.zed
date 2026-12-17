@@ -4,17 +4,11 @@
 //! Mirrors `extract_i64_interval_set` and `interval_set_to_type` from `crates/zed-types/src/interval_set.rs`.
 
 import domains.congruence.{cong_is_top};
-
 import domains.finite_set.{FiniteSet};
-
 import domains.interval.{iv_from_i64};
-
 import types.arena_ctors.{arena_int_interval};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId, arena_get};
-
 import types.arena_ops_union.{arena_union};
-
 import types.interval_set.{
   CanonicalIntervalSet,
   ClosedInterval,

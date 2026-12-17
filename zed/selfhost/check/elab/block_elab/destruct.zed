@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/elab/block_elab/destruct.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.dot_assign.{DotBindMeta};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.builder_emit.{builder_emit_prim};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.{ElabError};
 
 /// Projection from a binding's RHS expression onto one target inside a block or loop.

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/rt_atoms_hole.rs
 
 import codegen.s2_core.abi.{AtomTable};
-
 import codegen.s2_core.clif.{SimHeap, SimObj, sim_dec_rc, sim_get_slot, sim_replace_obj};
-
 import rt.word.{Word, word_as_int, word_atom, word_is_heap_ptr, word_is_unit, word_unit};
 
 /// `RC=1` in-place setter for `[Word]`.

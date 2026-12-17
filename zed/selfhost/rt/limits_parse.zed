@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/limits.rs
 
 import rt.text_ws.{trim_ws_bytes};
-
 import rt.word_atoms.{u64_max};
 
 /// Nanosecond multipliers for duration suffixes (`us`, `ms`, `s`, `m`, `h`).

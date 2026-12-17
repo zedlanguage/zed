@@ -7,15 +7,10 @@
 //! `@cryptosafe` 1-bit `#secret` bytecode constant-time verification.
 
 import consts.{WASM_VAL};
-
 import leb128.{append_bytes, decode_sleb32, decode_sleb64, decode_uleb32, decode_uleb64};
-
 import lower.{lower_zir_module};
-
 import lower_demos.{emit_lower_cryptosafe_select_module};
-
 import lower_ir.{ZirFunc, ZirModule};
-
 import sections.{
   emit_code_section,
   emit_element_section,
@@ -32,9 +27,7 @@ import sections.{
   validate_core_module,
   wasm_core_header,
 };
-
 import validate_ct.{verify_wasm_module_ct};
-
 import wasmgc.{emit_zed_std_gc_rec_group};
 
 /// Wraps single-function [params], [res], [body] (with optional memory/table/global sections) into raw bytes.

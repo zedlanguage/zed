@@ -6,15 +6,10 @@
 //! machine bytes target distinct callees.
 
 import dispatch.{link_for_target, link_for_target_icf};
-
 import icf.{ui_safe_icf};
-
 import link_bytes.{fill, gb, push_u64};
-
 import link_demos.{words_le};
-
 import reloc_apply.{reloc_patch};
-
 import unit_image.{
   UI_RELOC,
   UI_SEC,
@@ -27,7 +22,6 @@ import unit_image.{
   ui_set_entry,
   unit_image_new,
 };
-
 import wasm32_wasi_link.{wasm32_wasi_link};
 
 local ICF_EXPECT = {

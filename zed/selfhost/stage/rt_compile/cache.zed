@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-stage/src/rt_compile/cache.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_ints};
-
 import hash.digest.{Digest, digest_eq, digest_from_str};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import stage.bta.types.{BtaSeeds};
-
 import stage.core_arr.{max_int, sat_add_u64, sat_mul_u64, sat_sub_u64, str_utf8_bytes};
-
 import stage.core_const.{const_val_mem_bytes, hash_const_val};
-
 import stage.core_types.{ResidualZir, SpecArg, default_mem_limit_bytes};
-
 import stage.mix.equiv.{EquivalenceCert};
-
 import stage.mix.types.{MixStats};
-
 import stage.rt_compile.admit.{hash_bta_seeds};
-
 import stage.rt_compile.cache_buckets.{
   bucket_del_slot,
   bucket_next_cap,
@@ -31,14 +20,12 @@ import stage.rt_compile.cache_buckets.{
   digest_eq_fast,
   digest_hash56,
 };
-
 import stage.rt_compile.policy.{
   RtCompileConfig,
   RtCompileError,
   compile_target_digest,
   rt_compile_config_opt_policy_digest,
 };
-
 import zir.ir_ids.{FuncId};
 
 /// Auto-total map of cache hash tags, memory-size weights, and default table capacities.

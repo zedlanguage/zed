@@ -5,19 +5,12 @@
 //! As in Rust, setting an empty list is a no-op: it neither records an entry nor clears an earlier one.
 
 import intern.interner.{SymId};
-
 import intern.sym_set.{SymSet, sym_set_insert, sym_set_new};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_count};
-
 import syntax.ast.decl_item.{InterfaceMember};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.ast.spec_meta.{StructLaw};
 
 /// Packs a `Span` into a comparable `(file, start, end)` tuple key for `Set`.

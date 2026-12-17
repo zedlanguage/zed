@@ -13,17 +13,11 @@ import verify.proof_kernel.check_state.{
   check_state_lower_grade,
   check_state_remove_nonneg_hyps,
 };
-
 import verify.proof_kernel.context.{law_context_get, max_case_arms};
-
 import verify.proof_kernel.error.{LawArityErr, ProofError, UnsatisfiedPremiseErr};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_binary, expr_bool, expr_int, expr_var};
-
 import verify.proof_kernel.expr_ops.{expr_eq};
-
 import verify.proof_kernel.hash.{collect_free_vars};
-
 import verify.proof_kernel.linear_bind.{
   ValSet,
   hyps_justify_finite_atoms,
@@ -33,11 +27,8 @@ import verify.proof_kernel.linear_bind.{
   val_set_empty,
   val_set_insert,
 };
-
 import verify.proof_kernel.rewrite.{subst_expr};
-
 import verify.proof_kernel.rewrite_path.{rewrite_at_path};
-
 import verify.proof_kernel.term.{
   AssumeTerm,
   CaseArm,
@@ -48,7 +39,6 @@ import verify.proof_kernel.term.{
   RewriteDir,
   SymExprBind,
 };
-
 import intern.interner.{SymId};
 
 /// Pair returned by rule checkers that update both [CheckState] and the [Work] stack.

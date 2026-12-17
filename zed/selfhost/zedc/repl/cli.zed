@@ -4,28 +4,19 @@
 //! Mirrors: crates/zedc/src/repl/cli.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import zedc.commands.{default_stack_limit, normalize_top_level_format_args};
-
 import zedc.core.text.{parse_uint_dec};
-
 import zedc.diff_commands.{
   DiffExtraOptions,
   cmd_diff_pure_with_options,
   diff_extra_options_default,
   resolve_diff_paths,
 };
-
 import zedc.info_and_test.property.{PropertyOptions, property_options_default};
-
 import zedc.info_and_test.verdict.{CacheOptions, cache_options_default};
-
 import zedc.repl.{ReplArgs};
-
 import zedc.zedc_lib.{command_wants_json, execute_cli_pure};
-
 import zedc.zedc_lib_parse.{expand_cli_eq_args, parse_cli_args};
-
 import zedc.zedc_lib_parse_tools.{cli_need_val};
-
 import zedc.zedc_lib_types.{Cli};
 
 /// Routed CLI invocation produced by `repl.cli` augmentation.

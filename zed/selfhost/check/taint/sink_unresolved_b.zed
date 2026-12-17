@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/taint/sink_unresolved.rs
 
 import check.taint.closure_env_map.{ClosureEnvMap, cenv_get_expr_or_def};
-
 import check.taint.env_arena.{arena_instantiate};
-
 import check.taint.env_arena_a.{
   EnvId,
   MappedArgSlot,
@@ -17,37 +15,23 @@ import check.taint.env_arena_a.{
   env_id_is_empty,
   mapped_arg_slot_plain,
 };
-
 import check.taint.env_arena_b.{arena_merge_opt, arena_project};
-
 import check.taint.param_flow_a.{FnParamRetFlow};
-
 import check.taint.sink_demand_a.{
   call_arg_param_indices,
   check_single_param_bound,
   map_labels_to_meta_indices,
 };
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{CallableMeta, ParamTaintInfo, TaintSummary, sentinel_param_taint_info};
-
 import check.taint.sink_unresolved_a.{eval_omitted_param_default};
-
 import check.taint.sink_val.{resolve_pun_def};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Materializes one omitted parameter default slot at index [pidx] from [dnid].

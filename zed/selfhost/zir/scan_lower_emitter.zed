@@ -19,7 +19,6 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -27,19 +26,12 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_theta,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{CostHint, EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir.{RegionKind, ZirModule};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, PrimOp};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Builder plus the first recorded construction error.

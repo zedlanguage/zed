@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/obligations/check_diag.rs
 
 import syntax.ast.expr_ops.{Param};
-
 import check.contracts.require.{require_predicate};
-
 import check.obligations.model.{
   CheckBuildPolicy,
   E_ENSURE_FORBIDS_REFINE,
@@ -21,31 +19,18 @@ import check.obligations.model.{
   surface_grade_is_proof,
   surface_grade_label,
 };
-
 import check.obligations.nested_walk.{push_expr_children_and_decls, waiver_for};
-
 import check.obligations.surface_eval.{eval_surface_obligation};
-
 import check.obligations.surface_poly.{SurfaceEvalOutcome};
-
 import check.obligations.surface_poly_cmp.{check_exhaustive_expr};
-
 import check.obligations.surface_wf.{check_prop_well_formed};
-
 import diag.model.{DiagDoc, diag_error, diag_note, diag_warning};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Accumulated surface-obligation collector state.

@@ -2,9 +2,7 @@
 //! `render_emit_obj_output_pure`) and `driver.lsp_session.completion` (`#compParameter`).
 
 import driver.lsp_session.completion.{completion_kind_as_str, completion_kind_lsp_code};
-
 import zedc.core.text.{str_contains};
-
 import zedc.pure_zed_cmd.{render_emit_obj_output_pure, validate_emit_obj_target};
 
 /// Verifies `validate_emit_obj_target` and `render_emit_obj_output_pure` (JSON & text).

@@ -4,11 +4,8 @@
 //! and the chain record [VerticalChain] in `replay_base`.
 
 import verify.cert.{FusionCert};
-
 import verify.cert_codec_enc.{builder_tag};
-
 import verify.fuse_check.analyze_loop.{check_loop_len_guard_exclusive};
-
 import verify.fuse_check.analyze_types.{
   AnalyzedNode,
   CountedLoop,
@@ -18,15 +15,10 @@ import verify.fuse_check.analyze_types.{
   loop_role_builder_kind,
   loop_role_preserves_unique_reuse,
 };
-
 import verify.fuse_check.emit_core.{emit_guarded_theta, emit_source_elem, emit_source_setup, source_kind_of};
-
 import verify.fuse_check.emit_stages.{emit_pipeline_body};
-
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.index.{VerifyIndex, index_node_span};
-
 import verify.fuse_check.index_edits.{
   EditBatch,
   edit_batch_mark_dead,
@@ -34,7 +26,6 @@ import verify.fuse_check.index_edits.{
   edit_batch_resolve,
   edit_batch_substitute,
 };
-
 import verify.fuse_check.replay_base.{
   ReplayedFusion,
   ThetaSlots,
@@ -44,17 +35,11 @@ import verify.fuse_check.replay_base.{
   mark_all_dead,
   slot_unique_flags,
 };
-
 import verify.fuse_check.replay_high.{emit_vertical_high};
-
 import verify.fuse_check.replay_vert_chain.{collect_vertical_chain, sort_highs_desc, sort_thetas_desc};
-
 import verify.fuse_check.roles_ext.{check_order_compatible};
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
 
 /// Consumers of one step, each list sorted by descending `(region, pos_in_region)`.

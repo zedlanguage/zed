@@ -5,27 +5,16 @@
 //! Mirrors: crates/zed-check/src/introspect/zir_view.rs
 
 import check.introspect.constraints.{EvalStage, e_introspect_stage_violation};
-
 import check.introspect.zir_view_hash.{DeclRefMeta, ZirRef, ZirRefReadability, compute_node_digests};
-
 import diag.model.{DiagDoc, diag_error};
-
 import diag.text_util.{str_cmp_bytes};
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_node.{TypeId};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, PortOp, PrimOp};
 
 /// Zero-allocation view of an introspected ZIR node kind (`O(1)`).

@@ -14,9 +14,7 @@ import opt.cross_fn_fuse_ir.ir_util.{
   region_pool_list,
   use_count_of,
 };
-
 import opt.cross_fn_fuse_ir.simplify.{const_int_of};
-
 import opt.cross_fn_fuse_ir.types.{
   ArrayPushProducer,
   BINOP_ARITY,
@@ -32,13 +30,9 @@ import opt.cross_fn_fuse_ir.types.{
   UNOP_ARITY,
   default_consumer,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns `true` when [vid] is `#arrayLen(mid_val)` in [m].

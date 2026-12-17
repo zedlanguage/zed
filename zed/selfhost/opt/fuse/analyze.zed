@@ -11,11 +11,8 @@
 //!   `#outOfBounds` behavior on empty inputs.
 
 import ds.id.{fill_ints, ints_eq, set_int};
-
 import intern.interner.{StringInterner};
-
 import opt.fuse.analyze_high.{try_analyze_high_node};
-
 import opt.fuse.analyze_loop.{
   body_uses_idx_outside_skip,
   find_sole_theta_in_region,
@@ -23,27 +20,16 @@ import opt.fuse.analyze_loop.{
   match_len_positive_guard,
   match_source_read,
 };
-
 import opt.fuse.analyze_roles.{classify_loop_role};
-
 import opt.fuse.analyze_types.{CountedLoop, HighNode, ModuleFuseView, empty_counted_loop};
-
 import opt.fuse.guards.{const_i64_val, proved_positive_int, region_is_fuse_safe};
-
 import opt.fuse.ir_util.{gamma_brs, node_ins, node_outs, read_edge_fact};
-
 import opt.fuse.types.{FuseConfig};
-
 import opt.laws.index.{ModuleIndex, idx_is_cryptosafe_region, idx_producer};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Descriptor of a candidate `Theta` site (either bare `Theta` or empty-guarded `Gamma`).

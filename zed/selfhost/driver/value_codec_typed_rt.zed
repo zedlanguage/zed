@@ -6,11 +6,8 @@
 //! `decode_range_body`).
 
 import driver.s2_core.text.{bytes_list_eq};
-
 import driver.s2_core.types.{DriverError};
-
 import intern.interner.{SymId};
-
 import kernel.value_types.{
   ClosedI64,
   FamilyEntry,
@@ -23,17 +20,11 @@ import kernel.value_types.{
   int_range_open,
   val_get,
 };
-
 import num.float.{canon_f64_to_bits};
-
 import num.int.{int_eq, int_from_zed};
-
 import num.rat.{rat_eq};
-
 import resolve.deps.text.{int_to_str};
-
 import rt.heap_coll.{RangeBody, range_flag_inclusive, range_flag_open};
-
 import zir.arr.{get_int};
 
 /// Returns `true` iff two `IntRange` values are structurally identical.

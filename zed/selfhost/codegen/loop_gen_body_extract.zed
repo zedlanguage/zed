@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/loop_gen_body_extract.rs
 
 import codegen.loop_gen.{LoopGenPlan, classify_loop_exec_plan};
-
 import codegen.loop_gen_body.{
   BodyInst,
   LoopBodyKind,
@@ -17,39 +16,22 @@ import codegen.loop_gen_body.{
   loop_body_kind_expected_params,
   loop_body_kind_from_exec_plan,
 };
-
 import codegen.loop_gen_body_check.{check_scalar_bin_op, check_scalar_un_op, fits_i64_bounds};
-
 import codegen.loop_gen_body_ssa.{BodyValType, ThetaScalarBody, map_bin_op, map_un_op};
-
 import codegen.proof_fold.{IntBounds, domain_i128_bounds};
-
 import codegen.proof_opts.{ModuleOptPlan, analyze_module_opts, module_opt_node, module_opt_repr};
-
 import codegen.s2_core.bits.{fits_i64};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import zir.frames.{FrameWindowPlan};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{Node, Region, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.patch.{PatchPlan, SplicePlan};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_region};
-
 import zir.theta.{ThetaLoopPlan};
-
 import zir.validate.{validate_module};
 
 /// Extracts signed `i64` bounds from an edge fact, or `#none`.

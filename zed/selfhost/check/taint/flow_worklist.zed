@@ -6,15 +6,12 @@
 //! crates/zed-check/src/taint/flow_relevance.rs
 
 import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
-
 import check.shared_s1.typed_ctx.{resolved_expr_lookup};
-
 import check.taint.flow_worklist_a.{
   flow_dep_graph_empty,
   init_sink_and_param_owners,
   step_flow_worklist_item,
 };
-
 import check.taint.lattice_a.{
   TaintSet,
   taint_lattice_singleton,
@@ -22,25 +19,15 @@ import check.taint.lattice_a.{
   taint_set_eq,
   taint_set_join,
 };
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{CallableMeta, TaintSummary};
-
 import check.taint.sinks_a.{SanitizerAuditEntry, taint_config_is_prelude_sanitizer};
-
 import check.taint.transfer.{untrusted_id};
-
 import check.taint.transfer_a.{TaintVal, extract_secret_subset, taint_val_effective, taint_val_from_set};
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Resolves all Phase-1 sink/callable/parameter value flows in `$O(|AST| + V + E)` via reverse-dep worklist.

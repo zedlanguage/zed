@@ -16,7 +16,6 @@ import syntax.consts.{
   ASCII_TAB,
   DEC_BASE,
 };
-
 import syntax.lexer.scanner.{bytes_text, utf8_char_at};
 
 local CP_NEL = 0x85;

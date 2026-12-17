@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_coll_corpus/extrema.rs
 
 import check.coll_search.{CollSearchOp, SearchKind};
-
 import check.elab.kernel_bridge_coll.patch.{emit_kcounted_gen};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
-
 import check.elab.kernel_coll_corpus.{
   katom,
   kcall_cb,
@@ -23,13 +20,9 @@ import check.elab.kernel_coll_corpus.{
   kvar,
   with_kv_bindings,
 };
-
 import intern.interner.{SymId};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
 
 /// Emits one counted-loop step for `.min` / `.max` element comparison.

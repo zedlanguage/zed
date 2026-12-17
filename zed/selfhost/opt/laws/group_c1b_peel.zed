@@ -10,27 +10,16 @@
 //! - A literal peel requires at least two elements and an atom-free, pure head.
 
 import opt.laws.guards.{value_non_atom_pure};
-
 import opt.laws.index.{ModuleIndex, idx_const_of};
-
 import opt.laws.index_batch.{RewriteBatch, batch_can_accept_linear, batch_resolve};
-
 import opt.laws.index_emit.{batch_emit_const, batch_emit_prim};
-
 import opt.laws.linear.{prove_in_half_open_range};
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import span.types.{Span};
-
 import verify.cert.{OptLinearWitness};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Outcome of peeling the first element off a generator collection.

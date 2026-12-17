@@ -2,24 +2,17 @@
 //! tables, the bundle hash framing, and the exported prelude names.
 
 import hash.digest.{Digest, digest_zero};
-
 import resolve.deps.intern.{interner_new};
-
 import resolve.deps.text.{str_join, str_split_byte};
-
 import resolve.manifest_model.{manifest_keys};
-
 import resolve.pins_model.{parse_strict_lowercase_hex};
-
 import resolve.prelude_load.{
   EmbeddedPreludeUnit,
   embedded_prelude_unit_names,
   embedded_prelude_units,
   load_embedded_prelude,
 };
-
 import resolve.prelude_load_core.{compute_prelude_bundle_hash, loaded_prelude_exported_names};
-
 import resolve.prelude_names.{
   embedded_prelude_export_names,
   embedded_prelude_struct_names,
@@ -27,7 +20,6 @@ import resolve.prelude_names.{
   standard_prelude_funcs,
   standard_prelude_types,
 };
-
 import resolve.tests.util.{text_checksum};
 
 /// Joins every name table with `,`, and the tables with `;`.

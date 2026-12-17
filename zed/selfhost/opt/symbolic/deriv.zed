@@ -12,9 +12,7 @@
 //! adding $O(1)$ interned nodes.
 
 import hash.digest.{digest_zero};
-
 import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_len, fast_set_new};
-
 import opt.symbolic.arena.{
   SymArena,
   sym_arena_carrier,
@@ -31,7 +29,6 @@ import opt.symbolic.arena.{
   sym_sub,
   sym_zero_of,
 };
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_add,
@@ -51,7 +48,6 @@ import opt.symbolic.arena_node.{
   sn_var,
   sym_node_children,
 };
-
 import opt.symbolic.arena_pred.{
   SymTransformOutcome,
   is_one_const,
@@ -59,7 +55,6 @@ import opt.symbolic.arena_pred.{
   sym_outcome_err,
   sym_outcome_ok,
 };
-
 import opt.symbolic.deriv_ops.{
   decrement_const,
   lift_const_to_carrier,
@@ -68,7 +63,6 @@ import opt.symbolic.deriv_ops.{
   make_neg,
   make_sub,
 };
-
 import opt.symbolic.types.{
   SymRefusal,
   SymRewriteStep,
@@ -103,7 +97,6 @@ import opt.symbolic.types.{
   sem_float_real_laws,
   sem_join,
 };
-
 import zir.arr.{get_int};
 
 /// Stack entry for iterative postorder DAG traversal.

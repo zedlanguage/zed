@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/descent/loops/variant_extract.rs
 
 import check.descent.loops.variant_fp.{cond_fingerprint};
-
 import check.descent.loops.variant_linear.{ParseSyms, StepVal, lin_sym_key, lin_var, parse_step_val};
-
 import check.ports_consume.walk.{collect_pat_binders};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.gen.{LoopSyntaxSummary, is_primed_name};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.subtype.{arena_is_subtype};
 
 /// Maximum synchronized conditional paths explored per loop variant check.

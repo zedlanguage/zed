@@ -14,23 +14,14 @@ import check.approx.spec_a.{
   max_decimal_exp,
   strip_underscores,
 };
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.error_bounds_a.{carrier_max_finite};
-
 import check.shared_s1.lit.{parse_int_lexeme, parse_rat_lit};
-
 import check.shared_s1.rat_fmt.{nrat_as_opt};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{repair_single};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import num.int.{int_from_zed};
-
 import num.rat.{
   Rat,
   rat_abs,
@@ -45,13 +36,9 @@ import num.rat.{
   rat_to_string,
   rat_zero,
 };
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// ASCII `'+'` byte code.

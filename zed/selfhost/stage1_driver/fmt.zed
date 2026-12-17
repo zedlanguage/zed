@@ -6,11 +6,8 @@
 //! `SyntaxMode::DotAssign`.
 
 import span.types.{file_id_new};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.format.canon_error.{canonical_format_error_display};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Formats [src] canonically under `SyntaxMode::DotAssign` using `syntax.format.canon`, preserving all

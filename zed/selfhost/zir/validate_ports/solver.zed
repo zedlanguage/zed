@@ -12,27 +12,18 @@ import zir.validate_ports.state_graph.{
   is_concrete_non_state,
   is_state_value_ty,
 };
-
 import zir.validate_ports.type_check.{mark_initial_non_token_origins};
-
 import zir.validate_ports.type_check_ext.{
   solver_mark_concrete_non_state,
   solver_mark_fixed_state,
   solver_merge_state_ty,
 };
-
 import zir.validate_ports.types.{OptZirType, ParametricSolver, is_root_unit_const, solver_find};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.hash.util.{default_region};
 
 /// Returns `true` iff [v] has an edge fact whose type is `#unknown`. A value with no edge fact returns

@@ -11,9 +11,7 @@ import zir.remap.{
   ZirWitnessDetail,
   zir_catalog_entry_number,
 };
-
 import zir.remap_codec_tags.{encode_grade, encode_inv, write_bit_swizzle_detail};
-
 import zir.codec_bin_wire.{
   SymEncoder,
   sym_encoder_lookup,
@@ -22,17 +20,11 @@ import zir.codec_bin_wire.{
   write_len,
   write_u32,
 };
-
 import hash.digest.{digest_zero};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath_codec.{write_transform};
-
 import num.int.{int_to_zed};
-
 import num.rat.{Rat};
-
 import zir.arr.{concat_ints, get_int};
 
 /// Default [ZirInjectivityCert](remap.zed) returned only by the unreachable `#empty` arm of a guarded pop.

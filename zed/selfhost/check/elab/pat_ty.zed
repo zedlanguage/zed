@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/elab/pat_ty.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_pat};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
-
 import types.carrier.{Carrier, carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
-
 import check.elab.lower_ty.{readonly_record_field_type};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_pat_is_type};
-
 import check.s4_core.util.{parse_int_lexeme};
 
 /// Classified scrutinee type shape used when compiling pattern predicates and binders.

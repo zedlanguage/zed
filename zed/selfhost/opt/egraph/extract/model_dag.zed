@@ -9,13 +9,9 @@
 //! the child list.
 
 import opt.egraph.extract.model.{ExtractError};
-
 import opt.egraph.node.{EUOP};
-
 import num.float.{CanonF64, canon_f64_from_bits};
-
 import num.float32.{CanonF32, canon_f32_from_bits};
-
 import num.rat.{Rat, rat_zero};
 
 // --- Extracted DAG Nodes & Arena ---

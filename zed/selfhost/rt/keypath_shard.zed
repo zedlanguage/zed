@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/keypath_shard.rs
 
 import rt.flat_vec.{heap_flat_to_words};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
-
 import rt.heap_tags.{
   RtError,
   obj_tag_array,
@@ -13,7 +11,6 @@ import rt.heap_tags.{
   obj_tag_pvec_root,
   obj_tag_tuple,
 };
-
 import rt.keypath_hash.{
   HashTask,
   enter_heap_hash,
@@ -26,11 +23,8 @@ import rt.keypath_hash.{
   kp_pam_seq_items,
   kp_pvec_items,
 };
-
 import rt.memo.{FactAddr, fact_addr_u64_prefix, fact_addr_zero};
-
 import rt.memo.hasher.{fact_domain_value, fact_hasher_finish, fact_hasher_new};
-
 import rt.word.{Word, word_is_scalar, word_unit};
 
 /// Lexicographic less-than on 32-byte [FactAddr] digests.

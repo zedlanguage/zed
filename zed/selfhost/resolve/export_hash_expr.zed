@@ -4,17 +4,11 @@
 //! variants with exact Rust tag bytes and unit-qualifier vs UFCS/local disambiguation.
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.ast.{AstArena, ast_expr};
-
 import resolve.deps.ast_expr.{AstExpr, AstStringPart};
-
 import resolve.deps.ast_ops.{AstCallArg, bin_op_tag, unary_op_tag};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
-
 import resolve.export_hash_common.{hash_call_args, hash_ident_ref, hash_lit, hash_local_ref, hash_sym_slice};
-
 import resolve.export_hash_core.{
   AlphaScope,
   HashWork,
@@ -23,7 +17,6 @@ import resolve.export_hash_core.{
   has_local_binding,
   push_hw,
 };
-
 import resolve.export_hash_expr_data.{hash_step_expr_data};
 
 local K = {

@@ -9,21 +9,13 @@
 //! - [match_source_read] requires unique loop-invariant `ArrayLen`/`ArrayGet` or `RangeLen`/`RangeGet`.
 
 import opt.fold_plan.{FoldPlan};
-
 import opt.fuse.analyze_loop_acc as acc;
-
 import opt.fuse.guards.{const_i64_val, value_exclusively_consumed};
-
 import opt.fuse.ir_util.{node_ins, node_outs, value_def_region};
-
 import opt.fuse.types.{FuseConfig};
-
 import opt.laws.index.{ModuleIndex, idx_is_single_use, idx_producer};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{Region, ZirModule};
 
 /// Returns `true` iff [target] equals [root] or is nested strictly inside [root].

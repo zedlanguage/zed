@@ -8,13 +8,9 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/cotan.rs.
 
 import zir.builder.{param_spec_typed};
-
 import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
-
 import intern.interner.{SymId, sym_id};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ad_vjp.builder.{
   VbValOut,
   VjpBuilder,
@@ -24,16 +20,13 @@ import zir.ad_vjp.builder.{
   vb_module,
   vb_set_region_results,
 };
-
 import zir.ad_jvp.shared_ty.{record_field_names};
-
 import zir.ad_vjp.zero_emit.{
   emit_is_nonempty_arr,
   emit_record_make_from_fields,
   emit_zero_array_by_len,
   split_tail_vals,
 };
-
 import span.types.{Span};
 
 /// Payload for a `#visit` frame during sparse-array cotangent normalization.

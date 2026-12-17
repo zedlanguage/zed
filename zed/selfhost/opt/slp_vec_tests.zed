@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
 
 import opt.slp_vec.{slp_config_for_target};
-
 import opt.slp_vec_score.{plan_strict_ieee_slp};
-
 import opt.vectorize.types.{simd_target_avx2, simd_target_neon};
-
 import span.types.{span_synthetic};
-
 import intern.interner.{sym_id};
-
 import zir.builder.{
   builder_begin_function,
   builder_finish,
@@ -20,13 +15,9 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.facts.{domain_summary_from_interval, edge_fact_typed, int_interval_closed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir.{ZirModule};
 
 /// Named integer constants for ZIR SLP fixture tests.

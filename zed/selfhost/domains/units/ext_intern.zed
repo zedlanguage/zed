@@ -18,7 +18,6 @@ import domains.consts.{
   I64_SIGN_SHIFT,
   U32_SIGN_SHIFT,
 };
-
 import domains.units.ext_num.{Ordering, int_cmp};
 
 /// Lexicographically compares two `Utf8String` values by unsigned UTF-8 byte order.

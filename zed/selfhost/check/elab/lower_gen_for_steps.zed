@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_for.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
-
 import check.elab.lower_gen_for_close.{
   ForGuardGamma,
   append_opened_gammas,
@@ -24,16 +17,13 @@ import check.elab.lower_gen_for_close.{
   for_acc_fact_of,
   unwind_for_guard_gammas,
 };
-
 import check.elab.lower_gen_for_ops.{
   emit_for_step_lt,
   for_carried_param_specs,
   open_for_guard_gamma,
   open_for_guard_step_gammas,
 };
-
 import check.s4_core.util.{get_int_or};
-
 import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Fixed slot index for carried loop index `i`.

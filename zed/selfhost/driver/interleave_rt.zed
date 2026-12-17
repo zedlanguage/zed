@@ -5,19 +5,12 @@
 //! Mirrors: crates/zed-driver/src/interleave_rt.rs
 
 import diag.bag.{DiagBag, diag_bag_new, diag_bag_push, diag_bag_sort_and_dedup};
-
 import diag.model.{DiagDoc};
-
 import driver.agent_json.{hash_source};
-
 import driver.diag_bridge.{syntax_errors_to_docs};
-
 import driver.interleave_rt.dirty_bridge.{dirty_bridge_commit_wave, dirty_bridge_from_topology};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.text.{dec_str};
-
 import driver.s1_core.types.{
   FactConeEdge,
   FactConeNode,
@@ -27,19 +20,12 @@ import driver.s1_core.types.{
   UnitSource,
   stage_limits_default,
 };
-
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Domain-separation prefix for canonical Layer-4 parallel workspace digests.

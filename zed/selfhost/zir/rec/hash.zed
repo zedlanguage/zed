@@ -7,25 +7,15 @@
 //! produce identical digests.
 
 import hash.digest.{Digest};
-
 import zir.hash_facts_core.{hash_type};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.ir.{ZirModule};
-
 import zir.validate_arena.{ChildRegionRef, child_region_list};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.rec.types.{EulerMemberSpec, EulerSlotKind, EulerTourPlan, EulerVariantSpec, euler_op_kind_tag};
-
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{FuncId, RegionId};
 
 /// Framed BLAKE3 domain-separation tag for [EulerTourPlan](types.zed) digests (Rust `REC_PLAN_HASH_TAG`).

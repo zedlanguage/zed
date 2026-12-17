@@ -4,22 +4,18 @@
 //! Mirrors: crates/zed-check/src/gen/indexed_bounds_md.rs
 
 import check.gen.boundary_boxes.{check_multi_dim_boundary_collisions};
-
 import check.gen.boundary_expr.{
   classify_relative_offset_typed,
   extract_index_key_const_interval,
   push_expr_children,
 };
-
 import check.gen.boundary_sym.{
   SymBoundaryBox,
   check_sym_box_overlap,
   extract_index_key_sym_interval,
   extract_sym_endpoint,
 };
-
 import check.gen.indexed_bounds_env.{check_sym_boundary_collisions_env};
-
 import check.gen.boundary_types.{
   MultiDimBoundary,
   PiecewiseDomain,
@@ -28,19 +24,12 @@ import check.gen.boundary_types.{
   sym_axis_is_empty,
   sym_ep_const,
 };
-
 import check.gen.state.{IndexedDefState};
-
 import check.gen.types.{E_GEN_BOUNDARY_COLLISION, E_GEN_UNBOUNDED_LOOKBACK, emit_gen_error};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Per-axis classification of a multi-dimensional self-read index expression.

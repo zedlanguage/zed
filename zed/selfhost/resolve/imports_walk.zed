@@ -6,9 +6,7 @@
 //! traversal lives in `imports_walk_expr.zed` and workspace registration lives in `imports_ws.zed`.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span, ast_stmt};
-
 import resolve.deps.ast_decl.{
   AstDecl,
   AstIfaceField,
@@ -17,13 +15,9 @@ import resolve.deps.ast_decl.{
   AstStructFieldTyped,
   AstTestCase,
 };
-
 import resolve.deps.ast_stmt.{AstBoundaryItem, AstIndexKey};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.imports.{import_decl_to_spec};
-
 import resolve.imports_walk_expr.{
   ImpWork,
   ipush,
@@ -33,9 +27,7 @@ import resolve.imports_walk_expr.{
   push_imp_param_defaults,
   step_imp_expr,
 };
-
 import resolve.unit_exports.{ImportSpec};
-
 import span.types.{span_synthetic};
 
 /// Schedules index-key iterables and index expressions onto [work] in source order.

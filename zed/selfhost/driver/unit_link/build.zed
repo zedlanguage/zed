@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-driver/src/unit_link/build.rs
 
 import diag.bag.{DiagBag, diag_bag_has_errors, diag_bag_new, diag_bag_push};
-
 import driver.manifest_caps.{RuntimePolicy, derive_workspace_runtime_policy};
-
 import driver.unit_link.{CompiledWorkspaceSummary, LinkUnitBundle, link_workspace_units_mapped};
-
 import driver.unit_link.interp.{InterpShimLines};
-
 import driver.unit_link_map.{LinkedSpanMap, linked_span_map_remap_diag};
-
 import driver.unit_link_ufcs.{FieldUfcsCandidate, MangleDefInfo};
-
 import resolve.manifest_model.{PackageManifest};
-
 import span.types.{FileId};
-
 import syntax.ast.dot_assign.{SyntaxMode};
 
 /// Optimization level of the driver middle end (`#meOff`, `#meDebug`, or `#meRelease`).

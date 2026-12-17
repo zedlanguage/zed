@@ -12,13 +12,9 @@ import driver.s2_core.text.{
   str_to_byte_list,
   utf8_width_at,
 };
-
 import driver.s2_core.types.{DriverError, PortCaps};
-
 import resolve.deps.text.{str_byte, str_slice_bytes, str_split_byte, str_strip_prefix, str_trim};
-
 import rt.word_atoms.{u64_max};
-
 import zir.arr.{get_str};
 
 /// ASCII delimiter and escape byte constants for mock port fixture specs.

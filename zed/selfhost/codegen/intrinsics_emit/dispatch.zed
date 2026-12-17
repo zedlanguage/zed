@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/intrinsics_emit/dispatch.rs
 
 import codegen.intrinsics.{X86IsaFlags, tier_isa_override_for_idx};
-
 import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst, clif_sig_sysv};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import ds.id.{set_bool, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{contains_int};
-
 import zir.intrinsics.{IntrinsicId, cpu_feat_dit_doit};
-
 import zir.intrinsics_tiers.{
   CpuTierSpec,
   IntrinsicTag,
@@ -25,11 +17,8 @@ import zir.intrinsics_tiers.{
   cpu_tier_baseline,
   target_arch_host,
 };
-
 import zir.ir.{FuncDef, Node, Region, ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan};
 
 /// Optional `IntrinsicId` carrier for dense per-function lookup tables.

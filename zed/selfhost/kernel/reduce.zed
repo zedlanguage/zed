@@ -8,19 +8,12 @@
 //! Mirrors: crates/zed-kernel/src/reduce.rs
 
 import kernel.error.{BuiltinAtoms, KernelError, OptVal, ValRes, opt_val_none, opt_val_some};
-
 import kernel.prim.{eval_prim_scalar};
-
 import kernel.prim_carrier.{CarrierKind, carrier_kind_eq, validate_prim_carrier};
-
 import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
-
 import kernel.term.{FoldPolicy};
-
 import kernel.term_prim.{Prim, prim_is_associative_fold};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_types.{
   ValArena,
   ValId,
@@ -32,7 +25,6 @@ import kernel.value_types.{
   val_is_atom,
   val_str,
 };
-
 import num.float.{CanonF64, F64_SIGN_MASK, canon_f64_from_bits, canon_f64_get, canon_f64_new};
 
 /// One power-of-two subtree block in [CanonicalTreeFold].

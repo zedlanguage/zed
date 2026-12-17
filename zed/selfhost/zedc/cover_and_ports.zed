@@ -4,11 +4,8 @@
 //! Mirrors: crates/zedc/src/cover_and_ports.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_obj,
@@ -20,15 +17,10 @@ import zedc.core.json_writer.{
   jw_new,
   jw_str_val,
 };
-
 import zedc.core.text.{str_join};
-
 import zedc.cover_and_ports.runtime.{push_zir_child_regions};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{NodeKind, PortOp};
 
 /// CLI arguments for `zedc cover`.

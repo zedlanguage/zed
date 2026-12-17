@@ -5,17 +5,11 @@
 //! Mirrors: crates/zed-stage/src/mix/equiv.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import stage.bta.types.{BtaSeeds, bta_seeds_default};
-
 import stage.core_const.{const_val_eq};
-
 import stage.memo.{mix_cache_with_limits};
-
 import stage.mix.{mix_module};
-
 import stage.mix.equiv_domain.{
   build_probe_inputs,
   check_signatures,
@@ -25,7 +19,6 @@ import stage.mix.equiv_domain.{
   match_module_funcs_with_policy,
   project_func_level_seeds,
 };
-
 import stage.mix.equiv_sig.{
   EquivConfig,
   EquivStatus,
@@ -34,21 +27,13 @@ import stage.mix.equiv_sig.{
   compute_equiv_cert_digest,
   sort_equiv_proofs,
 };
-
 import stage.mix.eval_zir.{eval_zir_func_results_metered};
-
 import stage.mix.types.{MixConfig, mix_config_default, mix_config_with_limits};
-
 import zir.arr.{OptInt};
-
 import zir.hash.{alpha_hash_funcs};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.validate.{validate_module};
 
 /// Canonical proof certificate produced when equivalence verification succeeds.

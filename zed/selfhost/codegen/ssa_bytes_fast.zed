@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_bytes_fast.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   box_to_word_ir,
@@ -18,9 +17,7 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import rt.heap_tags.{obj_tag_bytes_buf, obj_tag_bytes_slice};
-
 import rt.word_atoms.{tag_heap_ptr, tag_int, tag_small_bytes};
 
 /// Byte offset of `ObjTag` inside `RcHeader` (`8`).

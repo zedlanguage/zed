@@ -10,17 +10,11 @@
 //! through [ParseHooks]. Each type is parsed in time linear in its tokens plus the callees' cost.
 
 import span.types.{Span};
-
 import syntax.error_payload.{SyntaxErrorUnexpectedToken};
-
 import syntax.ast.ids.{TypeId};
-
 import syntax.ast.side_bimap.{arena_mark_bimap_type};
-
 import syntax.ast.ty_pat.{ArrowParam, TypeArrow, TypeDiff};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_kw,
@@ -32,11 +26,8 @@ import syntax.parser.core_cursor.{
   push_error,
   slice_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.ty_arrow.{try_parse_arrow_params};
-
 import syntax.parser.ty_primary.{parse_type_primary, ty_alloc, ty_has_tok};
 
 /// Parses a complete type expression with its trailing facets, `where` refinement, and `for` bounds.

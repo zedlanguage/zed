@@ -6,17 +6,11 @@
 //! `emit_const`, `emit_prim`, `create_region`) using linear `RC=1` array updates and typed output records.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import span.types.{Span};
-
 import verify.fuse_check.zir_eq.{region_empty};
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
 
 /// Pending insertion record `(region, anchor, helper)` for `EditBatch.insert_before`.

@@ -8,17 +8,11 @@ import verify.cost_cert.dominance_mono.{
   monomial_big_o_dominates,
   monomial_little_o_dominates,
 };
-
 import verify.cost_cert.dominance_pointwise.{monomial_pointwise_ge_pos, same_support_ge_poly};
-
 import verify.cost_cert.expr.{CostExpr, CostTerm, cost_expr_is_unbounded, cost_term_default};
-
 import verify.cost_cert.expr_mono.{CostMonomial, cost_monomial_cmp, cost_monomial_one};
-
 import verify.cost_cert.types.{CostClaimKind};
-
 import num.rat.{Rat, rat_is_positive, rat_sub, rat_zero};
-
 import verify.codec_int.{rat_cmp_int};
 
 /// Residual `(monomial, coeff)` budget entry produced when splitting surplus vs deficits.

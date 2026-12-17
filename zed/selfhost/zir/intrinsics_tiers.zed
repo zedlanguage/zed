@@ -25,7 +25,6 @@ import zir.intrinsics.{
   cpu_feat_x86_v4,
   cpu_feat_x86_v4_plus,
 };
-
 import zir.ir_ids.{FuncId};
 
 local K = {

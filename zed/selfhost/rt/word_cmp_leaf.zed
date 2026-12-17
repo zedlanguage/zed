@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/word_cmp.rs
 
 import rt.heap.{heap_header};
-
 import rt.flat_vec.{flat_kind_of_tag, flat_word_of};
-
 import rt.heap_coll.{slot_read_concat, slot_read_pam_seq_node, slot_read_pmap_node, slot_read_pvec_root};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_at_known_address, heap_slot_get};
-
 import rt.heap_shared_view.{heap_shared_view, shared_view_pam_seq_get, shared_view_pvec_get};
-
 import rt.heap_tags.{
   RtError,
   obj_tag_flat_f64,
@@ -20,9 +15,7 @@ import rt.heap_tags.{
   obj_tag_rope_leaf,
   rt_err_out_of_bounds,
 };
-
 import rt.word.{Word, word_as_int, word_is_heap_ptr, word_unit};
-
 import rt.word_atoms.{Ord, cmp_int, ord_reverse};
 
 /// Compares two unsigned little-endian `u64` limb slices by magnitude.

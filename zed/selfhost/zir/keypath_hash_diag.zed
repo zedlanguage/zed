@@ -6,17 +6,11 @@
 //! Mirrors: crates/zed-zir/src/keypath_hash.rs
 
 import zir.ir_ops.{ConstVal};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import num.error.{int_dec_str};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import zir.bytes.{str_to_byte_list};
-
 import num.int.{int_to_zed};
 
 local K = {

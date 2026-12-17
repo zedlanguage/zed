@@ -8,13 +8,9 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/math.rs.
 
 import zir.ad_jvp.arith_ops.{emit_tan_add_sub, require_diff_tan};
-
 import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty, jb_expect_1, jb_expect_3};
-
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_apply};
-
 import zir.ad_jvp.minmax.{emit_minmax_jvp};
-
 import zir.ad_jvp.shared.{
   JvpMathOp,
   ScalarCarrier,
@@ -25,7 +21,6 @@ import zir.ad_jvp.shared.{
   scalar_carrier_to_zir_type,
   scalar_carrier_two_const,
 };
-
 import zir.ad_jvp.state.{
   DualOut,
   DualRes,
@@ -35,7 +30,6 @@ import zir.ad_jvp.state.{
   jvp_lookup_dual,
   jvp_lookup_primal_math_func,
 };
-
 import zir.ad_jvp.types.{
   MalformedOperandErr,
   MissingMathCalleeErr,
@@ -43,11 +37,8 @@ import zir.ad_jvp.types.{
   jvp_config_not_diff_atom,
   tangent_val_is_zero,
 };
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import span.types.{Span};
 
 /// Emits dual-number primal + tangent for an `Apply(Direct(math_fid))` call site.

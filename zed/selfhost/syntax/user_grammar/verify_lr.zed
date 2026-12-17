@@ -6,15 +6,10 @@
 //! is acyclic) and productive (all members derive a finite string).
 
 import ds.id.{fill_ints, set_int};
-
 import syntax.peg.verify_lr.{sort_strs};
-
 import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrCycle, is_no_verify_err};
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_sym_str};
-
 import syntax.user_grammar.verify_lr_prod.{compute_productive_rules};
-
 import syntax.user_grammar.verify_rule_index.{
   RuleGraph,
   RuleIndex,

@@ -4,15 +4,10 @@
 //! `resolve_piece_overlap`, and `piecewise_refusal` from `crates/zed-domains/src/injective/piecewise.rs`.
 
 import domains.injective.eval.{default_witness_vec};
-
 import domains.injective.eval_verify.{opt_collision_none, set_witness_at, verify_collision_pair};
-
 import domains.injective.packing_stride.{OptOutcome, opt_outcome_is_none};
-
 import domains.injective.piecewise_cover.{LinearPiece, cong_meet_tagged, find_linear_overlap_witness};
-
 import domains.injective.piecewise_heap.{BoundHeapEntry, bound_heap_pop, bound_heap_push, sort_by_img};
-
 import domains.injective.types.{
   CheckMode,
   InjectivityOutcome,
@@ -23,13 +18,9 @@ import domains.injective.types.{
   check_mode_wants_collision,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{injective_crt_max_bits, opt_domain_refusal_none};
-
 import domains.shapes.ext_dom.{Bound, bound_cmp, iv_hi, iv_lo};
-
 import domains.shapes.ext_dom_int.{cong_contains};
-
 import domains.units.ext_num.{rem_euclid};
 
 /// Active congruence cluster tracked across the $O(m \log m)$ image sweep-line.

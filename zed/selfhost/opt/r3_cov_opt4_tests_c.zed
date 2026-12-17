@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-opt/src/r3_cov_opt4_tests.rs
 
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import opt.laws.types.{LawConfig, law_config_release, law_config_with_port_policy};
-
 import opt.r3_cov_opt4_tests_b.{
   f_arr_int,
   f_bool,
@@ -26,9 +24,7 @@ import opt.r3_cov_opt4_tests_b.{
   tb_results,
   tb_theta,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{
   ZirType,
   domain_summary_from_interval,
@@ -36,11 +32,8 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Fixture for port commutation, zero-input `ArrayLen`, and `port_const_int_key` checks.

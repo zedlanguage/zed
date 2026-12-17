@@ -23,13 +23,9 @@ import opt.symbolic.arena.{
   sym_sub,
   sym_xor,
 };
-
 import opt.symbolic.types.{SymRefusal, carrier_from_zir_type, ref_unsupported_zir_node, refusal_ok};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.ir_ops.{PrimOp};
 
 /// Extracts `(carrier, may_fail, valid)` from a live `ZirType`.

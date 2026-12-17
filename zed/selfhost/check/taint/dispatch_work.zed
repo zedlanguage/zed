@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/taint/dispatch_work.rs
 
 import check.taint.closure_env.{build_resolved_cb_slots, collect_chain_return_targets};
-
 import check.taint.closure_env_map.{OuterParamFnCall, ParamFnCall};
-
 import check.taint.dispatch_work_a.{
   DispatchCtx,
   DispatchOuterCallsTask,
@@ -21,31 +19,20 @@ import check.taint.dispatch_work_a.{
   step_param_call_task,
   target_visit_key,
 };
-
 import check.taint.env_arena.{collect_owner_slots};
-
 import check.taint.env_arena_a.{EnvId, MappedArgSlot, SlotSetId, arena_get_slots, mapped_arg_slot_plain};
-
 import check.taint.outer_calls_b.{
   apply_closure_env_captures,
   forward_outer_call_to_cur,
   lift_outer_call_to_owner,
 };
-
 import check.taint.param_mask.{param_mask_contains, param_mask_empty, param_mask_union};
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_unresolved.{eval_hof_callback_ret_base};
-
 import check.taint.sink_unresolved_a.{check_hof_sink_call, check_hof_target_contract};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_join};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Processes one `#outerCalls` task for `t.callee_nid`.

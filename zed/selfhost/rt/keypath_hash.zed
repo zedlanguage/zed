@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/keypath_shard.rs
 
 import rt.bytes.{heap_bytes_slice_from_ptr};
-
 import rt.flat_vec.{heap_flat_to_words};
-
 import rt.heap_coll.{
   range_flag_inclusive,
   range_flag_open,
@@ -13,9 +11,7 @@ import rt.heap_coll.{
   slot_read_pvec_root,
   slot_read_range,
 };
-
 import rt.heap_raw.{HeapSlot, RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_at_known_address, heap_slot_get};
-
 import rt.heap_tags.{
   RtError,
   obj_tag_array,
@@ -33,11 +29,8 @@ import rt.heap_tags.{
   obj_tag_rope_leaf,
   obj_tag_tuple,
 };
-
 import rt.memo.{FactAddr, fact_addr_zero};
-
 import rt.memo.framing.{framing_tags, push_le_bytes};
-
 import rt.memo.hasher.{
   FactHasher,
   fact_domain_value,
@@ -46,11 +39,8 @@ import rt.memo.hasher.{
   fact_hasher_write_bytes,
   fact_hasher_write_len,
 };
-
 import rt.word.{Word, word_as_atom, word_as_bool, word_as_f64_bits, word_as_int, word_is_unit, word_unit};
-
 import rt.word_atoms.{i64_to_u64_bits, mask_u32, mask_u64};
-
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
 
 /// Appends [src] bytes onto [dst] in `O(src.len)`.

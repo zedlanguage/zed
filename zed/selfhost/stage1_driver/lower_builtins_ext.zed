@@ -2,26 +2,18 @@
 //! lowering helpers (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
 
 import ir.{IR_AND, IR_OR, IR_SAR, IR_SHL, IR_SHR, IR_XOR, TY_I64};
-
 import intern.interner.{interner_resolve_or_empty};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
-
 import stage1_driver.lower_box.{box_val_to_word_env, emit_rt_call, emit_rt_call_f64};
-
 import stage1_driver.lower_builtins_rt.{
   arg_word_or_zero,
   lower_ad_or_misc_builtin,
   lower_any_rt_method,
   lower_codec_builtin,
 };
-
 import stage1_driver.lower_frames.{LowerRo, Emit, LowerVal};
-
 import stage1_driver.s1_types.{S1Type, s1_type_describe};
-
 import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
 
 /// Returns `true` if [cname] is a prelude codec or wire-format constructor/helper builtin.

@@ -5,9 +5,7 @@
 //! `verify.bilinear.codec` and `verify.bilinear` so the module graph stays strictly acyclic.
 
 import verify.cert_error.{CertError};
-
 import verify.grade.{Grade};
-
 import hash.digest.{Digest};
 
 /// Default anti-OOM ceiling ($2^{20} = 1\,048\,576$) on total rank-1 scalar triple products evaluated during

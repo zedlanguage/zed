@@ -4,35 +4,20 @@
 //! Mirrors: crates/zed-check/src/join/check.rs
 
 import check.join.check_nway.{check_both_handler, parse_region_policy_arg};
-
 import check.join.domain.{check_binary_join3_with_syms};
-
 import check.join.domain_plan.{Join3Plan};
-
 import check.join.helpers.{JoinAtomSyms, is_subtype_sound};
-
 import check.join.policy.{Join3Policy, JoinInput, join3_policy_new, region_policy_eq};
-
 import check.s3_core.coll_shape.{CollShape, extract_collection_shape, split_arg_atoms, wrap_atoms};
-
 import check.s3_core.diag_helpers.{expect_arity_diag, invalid_op_diag};
-
 import check.s3_core.env.{CallSite, CheckEnv, CheckInputs, ResolvedCallArg, check_env_push_diag};
-
 import check.s3_core.order_types.{order_table_set};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import types.arena_ctors.{arena_atom, arena_bounded_morphism, arena_func};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// `join3` call arities (policy-only, method form, and full handler form).

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/rpc_split/types.rs (`R7-03b/rpc-split`) in pure `DotAssign` Zed.
 
 import driver.s2_core.types.{StageLimits};
-
 import hash.digest.{Digest, digest_eq, digest_from_bytes, digest_zero};
 
 /// Canonical BLAKE3 domain tag for wire schema digests (`"zed.driver.rpc_wire_schema.v1"`).

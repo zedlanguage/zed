@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix/lower_emit.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_intern, sym_id};
-
 import num.float.{canon_f64_new};
-
 import num.float32.{canon_f32_from_bits};
-
 import span.types.{Span, span_synthetic};
-
 import stage.core_arr.{min_int, sat_add_u64, str_join_balanced};
-
 import stage.core_types.{StageLimits};
-
 import stage.grammar_mix.digest.{emit_max_int, emit_unpack_pos_far, emit_utf8_cp_offset};
-
 import stage.grammar_mix.lower_scan_leaf.{gm_emit_i, gm_nth_or};
-
 import stage.grammar_mix.types.{
   FieldDesc,
   GrammarMixError,
@@ -36,11 +28,8 @@ import stage.grammar_mix.types.{
   em_set_results,
   zir_emitter_new,
 };
-
 import syntax.user_grammar.ir.{GrammarMode, RuleKind};
-
 import zir.builder.{ModuleBuilder, builder_begin_function, param_spec_new};
-
 import zir.facts.{
   ZirRecordField,
   ZirType,
@@ -49,9 +38,7 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_at_least,
 };
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal};
 
 /// Emits one exported specialized parser function (`<rule>__parse_text` / `<rule>__parse_bytes`).

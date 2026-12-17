@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-check/src/descent.rs
 
 import check.descent.annots.{DeclTermAnnots, UnitTermFlags, collect_unit_term_flags, extract_decl_annots};
-
 import check.descent.bkn07.{BknRankResult, infer_bkn07_ranking};
-
 import check.descent.bkn07_prune.{SccFnParams};
-
 import check.descent.catalog.{classify_scc};
-
 import check.descent.catalog.diag.{SccMemberData};
-
 import check.descent.facts.{analyze_fn_body};
-
 import check.descent.facts_step.{FnWalkSpec};
-
 import check.descent.model.{
   DefTerminationVerdict,
   DescentFnSig,
@@ -30,27 +23,16 @@ import check.descent.model.{
   termination_is_proven_total,
   termination_table_new,
 };
-
 import check.descent.numeric.{NumericSiteCtx, solve_numeric_site};
-
 import check.descent.numeric_expr.{AffineExpr, extract_affine_expr};
-
 import check.descent.scopes.{collect_all_callable_decls};
-
 import check.fix_check.guards.{FixClassification};
-
 import check.rec.calls.{NonTotalCallSite};
-
 import check.rec.wto.{check_ordered_decl_sccs};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Returns the body expression of a callable declaration (`Function` / `Method`).

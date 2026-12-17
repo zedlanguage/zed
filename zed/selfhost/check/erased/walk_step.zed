@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/erased/walk_step.rs
 
 import check.erased.index.{ErasedIndex, WalkState, WalkTask};
-
 import check.erased.model.{SpecContext};
-
 import check.erased.nested_decls.{push_indexed_def_tasks, push_push_stmt_tasks};
-
 import check.erased.recv.{check_erased_field_read, infer_receiver_kind};
-
 import check.erased.struct_coerce.{check_struct_to_record_coercion};
-
 import check.erased.walk.arguments.{check_erased_name_read};
-
 import check.erased.walk.call_purity.{
   push_annot_tasks,
   push_scoped_params,
@@ -22,15 +16,10 @@ import check.erased.walk.call_purity.{
   step_method_call,
   step_record_fields,
 };
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.remap.{RemapClause};
 
 /// Steps one block statement [sid] during the `@erased` walk.

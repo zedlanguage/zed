@@ -5,9 +5,7 @@
 //! exact byte-for-byte text parity with `crates/zed-diag/src/diag_catalog_part4..9.rs`.
 
 import diag.diag_catalog_types.{RuleExplain, rule_explain_new};
-
 import diag.model.{Severity};
-
 import diag.repair.{RepairSafety};
 
 local K = {

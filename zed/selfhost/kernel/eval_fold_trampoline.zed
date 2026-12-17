@@ -7,31 +7,18 @@
 //! Mirrors: crates/zed-kernel/src/eval_fold_trampoline.rs
 
 import kernel.error.{OptVal};
-
 import kernel.eval_fuel.{invoke_closure_with_fuel};
-
 import kernel.eval_hooks.{EvalBreakFrameRes, EvalBreakValRes, EvalHooks};
-
 import kernel.eval_prov.{session_record_fold_prov};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_push_pure_ctx, session_with_va};
-
 import kernel.eval_types.{FoldFlatMode, FoldFlatState, FoldTreeBlock, Frame};
-
 import kernel.family_fold.{collect_fold_entries, validate_closure_fold};
-
 import kernel.fix_tx.{session_fix_pending_atom, session_in_fix_discovery, value_contains_fix_pending};
-
 import kernel.lineage_hooks.{OptTermId};
-
 import kernel.reduce.{compensated_sum_finish, compensated_sum_new, compensated_sum_push};
-
 import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
-
 import kernel.term.{FoldPolicy};
-
 import kernel.value_types.{FamilyId, ValId, val_f64, val_get};
-
 import num.float.{F64_SIGN_MASK, canon_f64_from_bits, canon_f64_get};
 
 /// Tree-fold loop status: running.

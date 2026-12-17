@@ -16,17 +16,11 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{ElseArm, NodeKind, id_span_empty};
 
 /// Fallback `Node` returned on unreachable bounds guards.

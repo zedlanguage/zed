@@ -2,7 +2,6 @@
 //! helpers, and IEEE 754 totalOrder (`zed/compiler/num.zed`), bound directly onto external `libzed.math.num`.
 
 import libzed.math.num as ln;
-
 import libzed.math.num.{Bound, EgcdResult, IntInterval, Rat};
 
 /// Constructs a Chinese Remainder Theorem result `(rem, modulus)`.

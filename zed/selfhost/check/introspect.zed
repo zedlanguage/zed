@@ -11,14 +11,12 @@ import check.introspect.constraints.{
   extract_constraints_cell,
   read_constraints_checked,
 };
-
 import check.introspect.generic.{
   IntrospectiveGenericDef,
   IntrospectiveInstantiation,
   check_introspective_generic,
   collect_regular_subterms,
 };
-
 import check.introspect.queries.{
   CallableOperand,
   DoubleColonCategory,
@@ -32,9 +30,7 @@ import check.introspect.queries.{
   read_type_members,
   read_type_values,
 };
-
 import check.introspect.shape.{FieldDesc, IntrospectMeta, IntrospectShape, read_type_shape};
-
 import check.introspect.zir_view.{
   ZirNodeKindView,
   ZirView,
@@ -46,23 +42,14 @@ import check.introspect.zir_view.{
   zir_view_sorted_refs,
   zir_view_value_type,
 };
-
 import check.introspect.zir_view_hash.{DeclRefMeta, ZirRef};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.facet.{FacetRegistry};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId};
 
 /// Facade entrypoint reading `T::shape`.

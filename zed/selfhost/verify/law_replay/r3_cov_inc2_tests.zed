@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_inc2_tests.rs
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import verify.cert.{FusionCert, LawJust, RewriteStep, VerifyCert};
-
 import verify.domain_fact.{DomainFactRes};
-
 import verify.law_replay.{replay_law_cert};
-
 import verify.law_replay.error.{LawReplayError, law_replay_context_strict};
-
 import verify.law_replay.incremental.{
   apply_law_step,
   incremental_finish,
@@ -21,17 +15,11 @@ import verify.law_replay.incremental.{
   incremental_new,
   incremental_verify_domain_fact,
 };
-
 import verify.law_replay.incremental_commit.{commit_batch, map_invalid_zir_ok};
-
 import verify.law_replay.incremental_state.{IncrementalReplayState};
-
 import verify.law_replay.index_batch.{replay_batch_mark_dead, replay_batch_new, replay_batch_substitute};
-
 import verify.law_replay.index_emit.{replay_batch_emit_const, replay_batch_emit_prim};
-
 import verify.law_replay.keypath.{emit_site_before};
-
 import verify.law_replay.r3_cov_inc_helpers.{
   bad_linear_witness,
   bit_if,
@@ -54,13 +42,9 @@ import verify.law_replay.r3_cov_inc_helpers.{
   tb_region,
   tb_results,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
 
 /// Built 2-function module fixture for `r3_cov_inc2_tests`.

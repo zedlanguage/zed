@@ -6,11 +6,8 @@
 //! data structures and sorting live in `shortest_types.zed`.
 
 import domains.units.base_exp.{bexp_one};
-
 import domains.units.def.{OptResolvedDef, opt_resolved_none, unit_def_base};
-
 import domains.units.ext_intern.{StringInterner, SymId, str_cmp};
-
 import domains.units.ext_rat.{
   Rat,
   rat_abs,
@@ -23,11 +20,8 @@ import domains.units.ext_rat.{
   rat_one,
   rat_zero,
 };
-
 import domains.units.registry.{UnitRegistry};
-
 import domains.units.types.{Unit, UnitAxisId, opt_sym_eq, unit_is_linear};
-
 import domains.units.vec.{
   UnitVec,
   UnitVecEntry,
@@ -36,9 +30,7 @@ import domains.units.vec.{
   uvec_exponent,
   uvec_is_one,
 };
-
 import domains.units_affine.print_core.{DisplayTerm, append_kind, axis_display_name, format_pos_neg_terms};
-
 import domains.units_affine.shortest_types.{
   BestAliasMatch,
   DelCandidate,
@@ -54,7 +46,6 @@ import domains.units_affine.shortest_types.{
   normalize_entries,
   sort_aliases,
 };
-
 import domains.units_affine.treap.{
   TreapId,
   TreapPool,

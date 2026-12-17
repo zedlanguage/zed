@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/pmap_ops.rs
 
 import rt.heap.{heap_retain_live};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pmap_join.{heap_avl_join_owned};
-
 import rt.pmap_node.{heap_pmap_cmp_key, heap_pmap_node_read};
-
 import rt.word.{Word, word_unit};
 
 /// One deferred ancestor frame saved on the left or right split side during descent.

@@ -7,34 +7,22 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/pow.rs.
 
 import zir.ad_jvp.arith_ops.{can_elide_zero};
-
 import zir.ad_jvp.carrier_num.{canon_f32_from_val, canon_f64_from_val, scalar_carrier_int_const};
-
 import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty};
-
 import zir.ad_jvp.shared.{
   ScalarCarrier,
   join_scalar_tangent_ty,
   scalar_carrier_to_zir_type,
   scalar_carrier_zero_const,
 };
-
 import zir.ad_jvp.state.{DualOut, DualRes, JvpState, StateValRes, jvp_inc_zero_elided};
-
 import zir.ad_jvp.types.{MalformedOperandErr, TangentVal, jvp_config_not_diff_atom, tangent_val_is_zero};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.facts.{ZirType};
-
 import zir.ir_ops.{ConstVal};
-
 import num.float.{canon_f64_get};
-
 import num.float32.{canon_f32_to_f64};
-
 import num.rat.{rat_is_zero, rat_one, rat_sub};
-
 import span.types.{Span};
 
 /// Optional decremented constant exponent `(c - 1, exp_ty)`.

@@ -11,15 +11,10 @@
 //! - `@approx` budget validation enforces `format in {#fmtF32, #fmtF64}` and `budget >= u`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import num.rat.{Rat, rat_to_string};
-
 import opt.bilinear_lower.num_ext.{rat_cmp_z};
-
 import opt.bilinear_lower.strassen_rec.{check_recursive_budget, recursive_strassen_error_bounds};
-
 import opt.bilinear_lower.types.{
   AlgebraicCarrier,
   BilinearCertReport,
@@ -33,7 +28,6 @@ import opt.bilinear_lower.types.{
   bilinear_scheme_kind_tag,
   float_strassen_domain,
 };
-
 import verify.fptaylor.{
   ErrorBudget,
   FpFormat,
@@ -50,7 +44,6 @@ import verify.fptaylor.{
   verify_fptaylor_cert,
   verify_fptaylor_dag,
 };
-
 import verify.fptaylor.model.{FpBinOp, FpInputOp};
 
 /// Validates that [format] is `#fmtF32` or `#fmtF64` and every [budget] component is $\ge u$.

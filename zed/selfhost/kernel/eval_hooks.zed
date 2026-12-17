@@ -5,11 +5,8 @@
 //! generator modules in `O(1)` per dispatch (following `zed/selfhost/syntax/parser/hooks.zed`).
 
 import intern.interner.{SymId};
-
 import kernel.error.{KernelError, OptVal};
-
 import kernel.eval_state.{EvalSession};
-
 import kernel.eval_types.{
   AttemptResult,
   DefinednessSpec,
@@ -19,17 +16,11 @@ import kernel.eval_types.{
   FrameResult,
   StepTarget,
 };
-
 import kernel.family.{StreamCursor};
-
 import kernel.lineage_hooks.{OptTermId};
-
 import kernel.term.{FoldPolicy};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{FamilyEntry, FamilyId, TermId, ValId};
-
 import num.int.{Int};
 
 /// Fallible session result carrying an [EvalOutcome].

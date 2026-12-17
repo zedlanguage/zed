@@ -6,11 +6,8 @@
 //! builders from `types.empty.tuple_helpers`).
 
 import domains.finite_set.{fs_from_vec};
-
 import types.arena_node.{TypeId, TypeArena};
-
 import types.dnf.indices.{push_all_ints, raw_ids};
-
 import types.empty.goal.{
   GoalPool,
   SchedOut,
@@ -22,7 +19,6 @@ import types.empty.goal.{
   work_push_node,
   work_push_val,
 };
-
 import types.empty.states.{
   ClassifyCtx,
   CoordSpec,
@@ -34,7 +30,6 @@ import types.empty.states.{
   neg_box_new,
   tuple_work_new_for_params,
 };
-
 import types.empty.tuple_helpers.{
   arr_set_int_list,
   coord_covers_goal,
@@ -45,7 +40,6 @@ import types.empty.tuple_helpers.{
   fast_coord_covers,
   fast_coord_disjoint,
 };
-
 import types.error.{refusal_coupled_tuple_cover};
 
 /// Schedules a single tuple-cover worklist item for [arity], [coords], and equal-arity [neg_k].

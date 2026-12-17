@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/middle_end/egraph_subdag.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Candidate function queued for bounded pure scalar sub-DAG saturation.

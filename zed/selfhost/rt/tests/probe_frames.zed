@@ -1,15 +1,10 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.codec_bin_core.{bin_codec_error_display, bin_cursor_with_base_offset};
-
 import rt.frame_stream.{FrameMode, frame_decoder_finish, frame_decoder_new, frame_decoder_push_chunk};
-
 import rt.heap.{heap_new, heap_with_memory_limit};
-
 import rt.rt_core_io_ports_rvc_bin_frame.{decode_delimited_slice};
-
 import rt.tests.probe_util_join_parts.{push_ints};
-
 import rt.text_ws.{utf8_bytes};
 
 /// Observes streamed frame starts, payloads, sticky errors and the corresponding delimited slice.

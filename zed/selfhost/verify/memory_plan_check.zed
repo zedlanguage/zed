@@ -8,19 +8,12 @@
 //! $O(V + E)$ time.
 
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.memory_plan.{
   NodeElisionPlan,
   RegionElisionPlan,

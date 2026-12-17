@@ -10,7 +10,6 @@
 //!   lookup ([uvec_exponent]) runs in $O(\log |u|)$ time.
 
 import domains.units.ext_num.{Ordering, int_cmp, ord_then};
-
 import domains.units.ext_rat.{
   Rat,
   rat_add,

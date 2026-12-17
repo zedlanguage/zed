@@ -5,7 +5,6 @@
 //! helpers used by `tangent_zir_type`, `attach_not_diff_atom`, and `join_tangent_types`).
 
 import zir.facts.{ZirRecordField, ZirType};
-
 import intern.interner.{SymId, sym_id};
 
 /// Pair of types queued for iterative structural comparison in [zir_type_eq].

@@ -12,7 +12,6 @@
 //! the results are combined. Each helper is linear in the lengths of the lists it compares.
 
 import syntax.ast.ids.{ExprId, TypeId};
-
 import syntax.ast.side.{
   arena_array_type_dims,
   arena_arrow_domain_upper,
@@ -22,13 +21,9 @@ import syntax.ast.side.{
   arena_type_facets,
   arena_type_matching_grammar,
 };
-
 import syntax.ast.ty_pat.{ShapeDim, TypeBound, TypeFacet};
-
 import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
-
 import syntax.ast.ty_pat_refine.{BracketRefineItem, MeasureConstraint, TypeWhereRefine};
-
 import syntax.ast_eq.ctx.{
   EqCtx,
   EqTask,

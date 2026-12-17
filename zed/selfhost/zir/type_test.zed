@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-zir/src/type_test.rs
 
 import span.types.{u32_max};
-
 import zir.arr.{OptInt, concat_ints};
-
 import zir.bytes.{int_to_le_bytes, le_bytes_to_sint, le_bytes_to_uint};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
-
 import zir.ir_ids.{ValueId};
-
 import zir.type_test_types.{
   TypeTestFieldReq,
   TypeTestIntInterval,

@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/approx_math/emit.rs
 
 import codegen.approx_math.ir_bilinear.{build_bilinear_kernel_ir};
-
 import codegen.approx_math.ir_pwl_newton.{build_newton_refine_ir, build_pwl_lut_ir};
-
 import codegen.approx_math.ir_remez.{RemezIrCfg, build_remez_poly_ir};
-
 import codegen.approx_math.model.{
   ApproxCodegenInspection,
   ApproxMathError,
@@ -15,17 +12,11 @@ import codegen.approx_math.model.{
   ApproxMathPlan,
   approx_domain_new,
 };
-
 import codegen.approx_math.plan.{check_symbol};
-
 import codegen.approx_math.types.{bilinear_float_kind, f64_is_finite};
-
 import codegen.s1_core.bytes_util.{push_str_bytes};
-
 import codegen.s1_core.clif_ir.{ClifFunction, OptLevel, clif_function_display, clif_function_verify};
-
 import codegen.s1_core.str_util.{str_contains};
-
 import num.float.{f64_from_bits};
 
 /// Finalized pure-Zed compiled `@approx` math or bilinear kernel bundle.

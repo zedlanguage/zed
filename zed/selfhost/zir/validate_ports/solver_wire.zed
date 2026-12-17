@@ -15,31 +15,20 @@ import zir.validate_ports.solver.{
   solver_union_child_io,
   solver_union_vals,
 };
-
 import zir.validate_ports.state_graph_ext.{CallableInfo};
-
 import zir.validate_ports.state_graph.{
   callable_index_resolve_apply_callable,
   empty_callable_info,
   is_state_value_ty,
 };
-
 import zir.validate_ports.type_check_ext.{solver_mark_concrete_non_state, solver_mark_fixed_state};
-
 import zir.validate_ports.solver_summary_bind.{instantiate_summary};
-
 import zir.validate_ports.types.{ParametricSolver};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import intern.interner.{sym_id};
-
 import zir.facts.{ZirType};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{
   Region,
   zir_edge_fact,
@@ -48,9 +37,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.par_fork_io.{ParDirectedEdge, par_node_fwd_inputs, par_or_dag_directed_edges};
-
 import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, OptRegionId};
 
 /// Wires every callable region of SCC [scc_idx], mirroring `ParametricSolver::wire_scc_edges`.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-opt/src/fold_plan_lower.rs
 
 import opt.fold_plan.{Determinism, FoldCarrier};
-
 import opt.fold_plan_flags.{
   FoldPlanLowerError,
   ParFoldFlags,
@@ -13,23 +12,14 @@ import opt.fold_plan_flags.{
   theta_op_code,
   validate_par_fold_flags,
 };
-
 import opt.fold_plan_zir.{ExtractedFold, extract_fold_plans, prim_op_of};
-
 import opt.laws.index.{ModuleIndex, idx_const_i64, idx_producer, module_index_build};
-
 import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr, region_slice_arr};
-
 import zir.arr.{get_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
-
 import zir.ir.{Region, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.validate.{validate_module};
 
 /// Summary counts reported by one [apply_fold_plans] pass over a `ZirModule`.

@@ -40,9 +40,7 @@ import num.consts.{
   U32_MASK,
   U32_SIGN_SHIFT,
 };
-
 import num.error.{Ord, ord_cmp_int};
-
 import num.float.{
   CANON_F32_NAN_BITS,
   F64_ABS_MASK,
@@ -52,7 +50,6 @@ import num.float.{
   f32_bits_to_f64,
   f64_to_bits,
 };
-
 import num.int.bigint.{nonneg_bit_len};
 
 /// Canonical quiet NaN bit pattern for IEEE 754 binary16 (`0x7e00`).

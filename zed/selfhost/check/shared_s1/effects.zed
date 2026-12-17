@@ -6,21 +6,13 @@
 //! `intern.interner`, and `resolve.model` directly.
 
 import check.shared_s1.arr.{s1_sort_dedup_ints};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId, DefKind, Resolution};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.remap.{remap_child_exprs};
 
 /// Monotone two-bit lattice of implicit external-effect facts (`design/03-06 §6.1`).

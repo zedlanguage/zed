@@ -5,17 +5,11 @@
 //! 2. General 1-arm and 2-target (`x == y` and `x != y`) CFG if-conversion to branchless `CSEL`.
 
 import consts.{A64_REG, A64_COND, A64_ENC, A64_OP};
-
 import encode.{mk_inst};
-
 import ir.{IrFunc};
-
 import ir_consts.{IR_OP};
-
 import isa_tiers.{fill_i, gi, set_i};
-
 import lower_ops.{emit_int_alu, emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
-
 import regalloc.{RegAllocResult};
 
 /// If-conversion arm instruction budget (`max_arm_insns=4`).

@@ -4,7 +4,6 @@
 //! topological ordering (`$O((V + E) \log V)$`).
 
 import csr.{CsrGraph};
-
 import util.{fill_bools, fill_ints, get_bool, get_int, set_bool, set_int};
 
 /// Flat CSR-packed Tarjan SCC decomposition in reverse topological order (sink SCCs first).

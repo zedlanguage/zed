@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-driver/src/middle_end/reactive_remarks.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import diag.model.{DiagDoc, diag_remark, diag_with_note};
-
 import driver.middle_end.reactive_pass.{ReactivePassOutput, ReactivePassStats, reactive_stats_has_remarks};
-
 import driver.middle_end.reactive_plan.{format_remarks_table};
-
 import driver.middle_end.reactive_port_types.{PortRetentionRemark, render_port_retention_remark};
-
 import resolve.deps.text.{int_to_str};
-
 import span.types.{Span};
 
 /// Builds a single `opt.reactive` remark tagged with profile [profile_tag].

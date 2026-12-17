@@ -3,14 +3,12 @@
 //! Mirrors: crates/zed-check/src/ufcs_coherence/multi_bucket.rs
 
 import check.s5b_core.types_base.{FnSig, dummy_fn_sig, dummy_param_sig};
-
 import check.ufcs_coherence.partition.{
   partition_col,
   pick_record_disc_field,
   sweep_float_pairs,
   sweep_int_pairs,
 };
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Canonical ordered index pair `(min(i, j), max(i, j))`.

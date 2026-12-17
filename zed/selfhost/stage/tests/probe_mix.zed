@@ -11,15 +11,10 @@
 //! Mirrors: crates/zed-stage/src/mix/equiv.rs
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, interner_new};
-
 import num.error.{int_dec_str};
-
 import stage.bta.types.{bta_seeds_default};
-
 import stage.core_types.{SpecArg, StageLimits, stage_limits_default};
-
 import stage.memo.{
   mix_cache_default,
   mix_cache_lookup_l1,
@@ -27,21 +22,13 @@ import stage.memo.{
   mix_cache_peek_l1,
   mix_l1_key_compute,
 };
-
 import stage.mix.{mix_function, mix_module};
-
 import stage.mix.equiv.{verify_mix_equivalence};
-
 import stage.mix.equiv_domain.{equiv_config_default, format_const_witness};
-
 import stage.mix.eval_zir.{eval_zir_func_metered};
-
 import stage.mix.rewrite.{apply_structural_rewrite};
-
 import stage.mix.types.{mix_config_default, mix_config_with_budget_policy, mix_config_with_limits};
-
 import zir.codec_bin.{decode_binary};
-
 import zir.ir.{ZirModule};
 
 /// Decodes binary ZIR, runs `mix_module`, and returns `"residual_hex|folded|pruned|unrolled|spec_fns"`.

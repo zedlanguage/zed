@@ -3,29 +3,17 @@
 //! Mirrors: crates/zed-check/src/facet_wire/user_facets.rs
 
 import check.facet.{E_FACET_ARG_INVALID, E_FACET_DECL_INVALID, E_FACET_UNKNOWN};
-
 import check.facet_wire.user_spec.{DeclForm, UserFacet, build_user_facet};
-
 import check.s5a_core.user_facets_use.{ufacets_check_expr_uses, ufacets_check_type_uses};
-
 import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.types.{CheckInputs, TypeEnv};
-
 import check.s5a_core.types_aux.{AstTypeId};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_ty};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.facet.{language_defined_facts, prelude_facet_defs};
-
 import types.facet.types.{FacetKind};
 
 /// Facets specified outside the prelude registry and language-defined facts.

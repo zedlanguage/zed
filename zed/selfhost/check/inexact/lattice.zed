@@ -11,25 +11,15 @@ import check.inexact.lattice_a.{
   ord_is_le,
   origin_arena_new,
 };
-
 import check.shared_s1.error_bounds_a.{NumericCarrier, is_exact_const_in_carrier, pow2_int};
-
 import check.shared_s1.facet_ops_a.{apply_without_checked};
-
 import check.shared_s1.lit.{parse_rat_lit};
-
 import check.shared_s1.rat_fmt.{nrat_or_zero};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import domains.interval.{Interval, iv_add, iv_hi, iv_lo, iv_mul, iv_sub};
-
 import domains.units.parse_num_utf8.{str_starts_with};
-
 import intern.interner.{SymId};
-
 import num.int.{Int, int_abs, int_bit_len, int_cmp, int_eq, int_from_zed, int_mul, int_neg, int_one, int_sub};
-
 import num.rat.{
   Rat,
   rat_abs,
@@ -43,15 +33,10 @@ import num.rat.{
   rat_new,
   rat_zero,
 };
-
 import span.types.{Span};
-
 import types.facet.arg.{FacetArg};
-
 import types.facet.facet_set.{facet_set_new};
-
 import types.facet.registry.{FacetRegistry, facet_registry_get_by_name};
-
 import types.float_domain.{FloatKind};
 
 /// IEEE-754 significand precisions (including the implicit leading bit).

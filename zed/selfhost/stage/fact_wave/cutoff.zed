@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/fact_wave/cutoff.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import stage.fact_wave.{
   FactWaveError,
   FactWaveInput,
@@ -15,22 +13,16 @@ import stage.fact_wave.{
   SpecFactSeed,
   fact_wave_report_get,
 };
-
 import stage.fact_wave.cutoff_cone.{
   CachedSpecEntry,
   FactWaveCache,
   IncrementalWaveReport,
   propagate_dirty_cone,
 };
-
 import stage.fact_wave.scc_linear.{rebuild_edge_maps};
-
 import stage.p2_core.check_types.{fact_summary_empty};
-
 import stage.p2_core.limits.{StageLimits};
-
 import stage.spec.{SpecKey, spec_key_map_str};
-
 import stage.spec_dedup.{CanonicalSpecHash, CanonicalSpecId, canonical_spec_hash_eq, canonical_spec_id_key};
 
 /// Result of an `O(1)` zero-allocation incremental early-cutoff check.

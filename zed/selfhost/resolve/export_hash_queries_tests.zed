@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-resolve/src/export_hash_queries.rs
 
 import hash.digest.{digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import resolve.deps.ast.{
   AstArena,
   ast_arena_new,
@@ -16,7 +14,6 @@ import resolve.deps.ast.{
   ast_push_stmt,
   ast_push_type,
 };
-
 import resolve.deps.ast_decl.{
   AstDeclImport,
   AstDeclInterface,
@@ -25,17 +22,11 @@ import resolve.deps.ast_decl.{
   AstDeclStruct,
   AstStructFieldImport,
 };
-
 import resolve.deps.ast_expr.{AstExprCall, AstExprField, AstExprInfixCall, AstRecordField};
-
 import resolve.deps.ast_ops.{AstCallArg};
-
 import resolve.deps.ast_stmt.{AstPushTarget, AstStmtPush};
-
 import resolve.deps.ast_ty.{AstPatCtor};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_intern, interner_new};
-
 import resolve.export_hash_queries.{
   CrossUnitRefSpec,
   def_kind_namespace,
@@ -46,9 +37,7 @@ import resolve.export_hash_queries.{
   query_is_strictly_local_resolution,
   query_qualified_receiver_units,
 };
-
 import resolve.export_hash_queries_ast.{symbol_query_key_lt};
-
 import resolve.export_hash_symbol.{
   DefFingerprint,
   SymbolQueryEntry,
@@ -60,17 +49,11 @@ import resolve.export_hash_symbol.{
   ns_index,
   unit_export_fingerprints_empty,
 };
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId, DefImportInfo, DefInfo, Namespace, Resolution, ScopeId, UnitId};
-
 import resolve.overload_arena.{OverloadArena};
-
 import resolve.unit_exports.{unit_exports_new};
-
 import resolve.walk_tables.{ResolutionTables};
-
 import span.types.{span_synthetic};
 
 local K = {

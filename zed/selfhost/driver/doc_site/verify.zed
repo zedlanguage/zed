@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-driver/src/doc_site/verify.rs
 
 import driver.doc_site.extract.{DocItem, DocModule, doc_item_sentinel, doc_module_sentinel};
-
 import driver.doc_site.extract_sig.{DocLaw};
-
 import driver.doc_site.links.{LinkContext, LinkIndex, consider_strs, link_index_resolve};
-
 import driver.doc_site.parse_doc.{
   CodeFenceSpec,
   DocDirective,
@@ -18,15 +15,10 @@ import driver.doc_site.parse_doc.{
   fence_is_pseudo,
   fence_is_zed,
 };
-
 import driver.s1_core.text.{str_contains, str_join, str_split_lines, str_split_once};
-
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Classification of a documentation verification diagnostic.

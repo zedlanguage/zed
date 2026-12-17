@@ -6,15 +6,10 @@
 //! types).
 
 import hash.hasher.{Hasher};
-
 import num.error.{Ord};
-
 import num.int.{int_from_zed, int_to_zed};
-
 import num.rat.{Rat, rat_ceil, rat_cmp, rat_den, rat_floor, rat_from_int, rat_new, rat_num, rat_zero};
-
 import zir.arr.{get_int};
-
 import zir.bytes.{int_to_le_bytes};
 
 /// Module-local constant map.

@@ -9,9 +9,7 @@
 //! - [tier_supports_intrinsic] and [intrinsic_const_time_safe] delegate directly to `zir.intrinsics*`.
 
 import zir.intrinsics.{IntrinsicId, intrinsic_all, intrinsic_signature};
-
 import zir.intrinsics_tiers.{CpuTierSpec, TargetArch, cpu_tier_baseline, target_arch_host};
-
 import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic, required_feature_mask};
 
 /// Direct alias for `zir.intrinsics_tiers.TargetArch`.

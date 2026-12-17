@@ -13,21 +13,13 @@ import check.intrinsics.query_walk_kids.{
   push_expr_children,
   qf,
 };
-
 import diag.model.{DiagDoc, diag_error, diag_with_repair};
-
 import diag.repair.{repair_single};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.intrinsics.{IntrinsicId, intrinsic_canonical_name, intrinsic_from_canonical};
 
 /// ASCII byte for double quote (`"`).

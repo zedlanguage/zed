@@ -8,11 +8,8 @@
 //! Complexity: every constructor and `epat_node_eq` is $O(k)$ in the operand count.
 
 import ds.id.{ints_eq};
-
 import num.float.{CanonF64, canon_f64_from_bits};
-
 import num.float32.{CanonF32, canon_f32_from_bits};
-
 import num.rat.{Rat, rat_eq, rat_zero};
 
 /// Default maximum node count permitted in any single [EPat] (`128`).

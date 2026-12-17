@@ -4,47 +4,26 @@
 //! Mirrors: crates/zed-check/src/elab/lower_ffi.rs
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
-
 import kernel.term.{term_alloc_spanned};
-
 import kernel.value_types.{val_unit};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import span.types.{Span, span_synthetic, u32_max};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_ty, arena_type_span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.ast.ty_pat.{ArrowParam};
-
 import types.arena_node as tnode;
-
 import types.arena_node.{arena_get};
-
 import zir.builder.{ParamSpec, builder_add_function, param_spec_named};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_unknown};
-
 import zir.ffi_meta.{ZirCExport, ZirFfiPrim, ZirForeignImport};
-
 import zir.ffi_meta_mod.{builder_record_c_export, builder_record_foreign_import};
-
 import zir.ir_ops.{ConstVal};
-
 import check.elab.{KernelPreambleEntry};
-
 import check.elab.kernel_bridge_step.{KFuncInfo, KernelLowerer, def_sym, kfresh_sym};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_create_region, zir_emit_const, zir_set_region_results};
-
 import check.elab.lower_ffi_meta.{
   classify_ast_ffi_prim,
   collect_foreign_c_symbols,
@@ -59,13 +38,9 @@ import check.elab.lower_ffi_meta.{
   type_tree_has_facet,
   unwrap_decl_annots,
 };
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.s4_core.ast_walk.{resolved_decl_def};
-
 import check.s4_core.typed_unit.{typed_def_type};
-
 import check.s4_core.zir_step_types.{FuncMeta};
 
 /// High tag prefix for synthetic unnamed FFI parameter symbols (`0xF000_0000`).

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/gen/disjoint_mut.rs
 
 import check.gen.boundary_expr.{push_expr_children};
-
 import check.gen.disjoint_mut_ast.{
   collect_bind_names,
   collect_pat_binders,
@@ -13,25 +12,15 @@ import check.gen.disjoint_mut_ast.{
   extract_index_key_expr,
   type_to_key_domain,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import domains.injective.{check_injective};
-
 import domains.injective.types.{KeyDomain, KeyExpr};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeId};
 
 /// Sentinel masked key symbol for shadowed wildcard/rebound binders.

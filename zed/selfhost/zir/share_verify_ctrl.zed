@@ -5,24 +5,17 @@
 //! Mirrors: crates/zed-zir/src/share_verify_nodes.rs
 
 import zir.ir.{Region, ZirModule, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan, NodeKind, OptRegionId, PortOp};
-
 import zir.par_fork_io.{
   ParBoundaryVal,
   ParEdge,
   try_for_each_par_boundary_val,
   try_for_each_par_or_dag_io_edge,
 };
-
 import zir.arr.{get_int};
-
 import zir.share_else.{else_catch_hub, else_handler_regions};
-
 import zir.share_graph_walk.{OptNodeId};
-
 import zir.share_prim.{value_may_hold_payload_atom};
-
 import zir.share_verify_ctx.{
   ShareCheck,
   VerifyCtx,
@@ -34,7 +27,6 @@ import zir.share_verify_ctx.{
   verify_shared_each,
   verify_tail_from,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns region [r] of [m], or `#none` when [r] is out of range (Rust `module.regions.get(r)`).

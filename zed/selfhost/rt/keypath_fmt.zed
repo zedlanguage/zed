@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/keypath_fmt.rs
 
 import rt.bytes.{heap_bytes_slice_from_ptr};
-
 import rt.heap.{heap_header};
-
 import rt.flat_vec.{heap_flat_to_words};
-
 import rt.heap_coll.{range_flag_inclusive, range_flag_open, slot_read_range};
-
 import rt.heap_pam_seq.{heap_pam_seq_to_vec};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
-
 import rt.heap_tags.{
   RtError,
   obj_tag_array,
@@ -34,19 +28,12 @@ import rt.heap_tags.{
   rt_err_not_heap_ptr,
   rt_err_out_of_bounds,
 };
-
 import rt.pmap.{heap_pmap_entries};
-
 import rt.pset.{heap_pset_to_vec};
-
 import rt.pvec.{heap_pvec_to_vec};
-
 import rt.rope.{heap_rope_to_utf8_bytes};
-
 import rt.rope_utf8.{utf8_bytes_to_string};
-
 import rt.word.{Word, word_as_atom, word_as_bool, word_as_int, word_is_unit, word_unit};
-
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_small_len, word_unpack_small_bytes};
 
 /// Lowest reserved internal `ObjTag::AtomPayload` tag (`u32::MAX - 4 = 4294967291`).

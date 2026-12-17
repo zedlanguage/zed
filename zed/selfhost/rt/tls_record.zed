@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/tls_tcp/record.rs
 
 import rt.tls_tcp.{chacha20_poly1305_open, chacha20_poly1305_seal};
-
 import rt.word_atoms.{u64_max};
 
 /// TLS Alert content type (`21`).

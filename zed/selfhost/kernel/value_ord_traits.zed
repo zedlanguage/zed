@@ -6,9 +6,7 @@
 //! Mirrors: crates/zed-kernel/src/value_ord_traits.rs
 
 import hash.det.{DetHasher, det_hasher_new};
-
 import intern.interner.{SymId};
-
 import kernel.value_types.{
   ClosedI64,
   FamilyEntry,
@@ -22,13 +20,9 @@ import kernel.value_types.{
   val_get,
   val_node_rank,
 };
-
 import num.error.{Ord, ord_cmp_int, ord_is_eq};
-
 import num.float.{canon_f64_cmp, canon_f64_to_bits};
-
 import num.int.{Int, int_cmp, int_hash_tokens};
-
 import num.rat.{rat_cmp, rat_den, rat_num};
 
 /// Compares two UTF-8 strings lexicographically by Unicode scalar / UTF-8 byte order.

@@ -5,7 +5,6 @@
 //! audit, and reverse-topological SCC-scaled instruction tally over the call graph reachable from `entry_id`.
 
 import codec.{int_to_dec, json_field_bool, json_field_int, json_field_raw, json_field_str, json_raw_array};
-
 import sort_util.{set_int};
 
 /// One function node inside a call graph verified under `@realtime` / `@bounded`.

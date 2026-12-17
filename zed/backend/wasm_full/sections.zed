@@ -6,11 +6,8 @@
 //! DataCount (`12`).
 
 import consts.{WASM_EXT, WASM_FLAGS, WASM_HDR, WASM_OP, WASM_SEC, WASM_TY, WASM_VAL};
-
 import leb128.{WASM_MAX_U32, append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked, str_to_bytes};
-
 import validate_body.{verify_all_code_bodies};
-
 import validate_mod.{parse_wasm_module_meta};
 
 /// Structured validation failure atoms returned by [validate_core_module].

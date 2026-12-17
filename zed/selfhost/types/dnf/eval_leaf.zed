@@ -5,23 +5,14 @@
 //! Mirrors the leaf conversion and shared-node counting of `crates/zed-types/src/dnf_eval.rs`.
 
 import types.arena_node.{TypeArena, TypeNode, record_type_is_any_struct};
-
 import types.dnf.{Dnf, DnfRes, dnf_empty, dnf_full};
-
 import types.dnf.domain_parts.{float_keys};
-
 import types.dnf.indices.{push_raw_ids, unfolded_index};
-
 import types.dnf.scalar_float.{FloatSet};
-
 import types.dnf_atom.{atom_set_all, atom_set_bare_tag, atom_set_payload_tag};
-
 import types.dnf_compound.{compound_dnf_full, compound_dnf_single};
-
 import types.dnf_scalar.{int_set_from_domain};
-
 import types.error.{TypeRefusal, refusal_recursive_budget_exceeded};
-
 import types.float_domain.{KeyRange};
 
 /// Explicit worklist operation for iterative DNF evaluation.

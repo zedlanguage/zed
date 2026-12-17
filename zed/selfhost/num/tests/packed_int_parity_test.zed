@@ -5,7 +5,6 @@
 //! XNOR-popcount bipolar dot products, INT4, FP4, and FP6 codecs under `ZED_RT_ASSERT_UNIQUE=1`.
 
 import num.int.{int_from_zed, int_to_zed};
-
 import num.packed_int.{
   int_width_bounds,
   int_width_canonical_name,
@@ -16,7 +15,6 @@ import num.packed_int.{
   int_width_parse,
   int_width_tightest_for_bounds,
 };
-
 import num.packed_int_codecs.{
   dot_t1_58_2bit,
   pack_fp4_slice,

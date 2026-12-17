@@ -8,21 +8,13 @@ import zir.ad_jvp.shared.{
   jvp_math_catalog_lookup_func,
   jvp_math_catalog_lookup_op,
 };
-
 import zir.ad_jvp.types.{JvpConfig, jvp_math_catalog_iter_funcs};
-
 import zir.arr.{OptInt, sort_ints};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_liveness.order.{collect_child_regions_raw};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
 
 /// One needed primal math helper or transitive callee to clone verbatim.

@@ -1,19 +1,12 @@
 //! Mirrors: crates/zed-rt/src/owned_inspect.rs
 
 import num.float.{f64_from_bits};
-
 import rt.bytes.{heap_bytes_slice_from_ptr};
-
 import rt.flat_vec.{heap_flat_to_words};
-
 import rt.heap.{heap_header, heap_new};
-
 import rt.heap_coll.{RangeBody, RtInterval, heap_expect_slot_tag};
-
 import rt.heap_pam_seq.{heap_pam_seq_to_vec};
-
 import rt.heap_raw.{RcHeader, RtHeap, heap_ptr_of, heap_word_from_ptr};
-
 import rt.heap_tags.{
   RtError,
   obj_tag_atom_payload,
@@ -28,7 +21,6 @@ import rt.heap_tags.{
   rt_err_ref_count,
   rt_err_tag_mismatch,
 };
-
 import rt.interval_set.{
   heap_interval_set_contains,
   heap_interval_set_contains_ct,
@@ -36,21 +28,13 @@ import rt.interval_set.{
   heap_interval_set_slice,
   heap_interval_set_total_len,
 };
-
 import rt.objects.{heap_array_items};
-
 import rt.owned_core.{WordRef, heap_check_ref, heap_wrap_allocated};
-
 import rt.pmap.{heap_pmap_entries};
-
 import rt.pset.{heap_pset_to_vec};
-
 import rt.pvec.{heap_pvec_to_vec};
-
 import rt.range.{heap_range_body};
-
 import rt.rope.{heap_rope_to_string};
-
 import rt.word.{
   Word,
   word_as_atom,
@@ -64,11 +48,8 @@ import rt.word.{
   word_int,
   word_unit,
 };
-
 import rt.word_atoms.{Ord, tag_atom, tag_bool, tag_f64, u64_bits_to_i64};
-
 import rt.word_cmp.{heap_cmp_words};
-
 import rt.word_small.{
   word_is_small_bytes,
   word_is_small_str,

@@ -14,9 +14,7 @@ import verify.egraph_verify.term.{
   cert_sort_is_float,
   cert_sort_tag,
 };
-
 import zir.arr.{OptInt, get_int};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Module-local constant map.

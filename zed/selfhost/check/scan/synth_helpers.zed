@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/scan/synth.rs
 
 import check.s3_core.lit_eval.{int_to_dec};
-
 import check.scan.carrier.{scalar_carrier_of_type};
-
 import check.scan.order_prop.{ScanOrderInputs, derive_scan_output_order, scan_order_inputs_default};
-
 import check.scan.types.{CheckedScanPlan, ScanRefusalReason, ScanStrategyOverride, scan_refusal_summary};
-
 import domains.bound.{Bound};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, type_id_eq};
-
 import zir.scan.{scan_plan_new};
-
 import zir.scan_plan.{AssociativeCombiner, ScanAlgebraicProof, ScanIdentity};
-
 import zir.scan_types.{
   ScanDirection,
   ScanExecutionStrategy,
@@ -29,7 +20,6 @@ import zir.scan_types.{
   ScanSemiring,
   scan_scalar_carrier_tag,
 };
-
 import zir.scan_validate_laws.{canonical_monoid_identity, is_exact_associative_monoid};
 
 /// Input context for `synthesize_scan_combiner`.

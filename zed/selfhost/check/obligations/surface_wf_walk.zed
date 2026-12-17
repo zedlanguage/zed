@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/obligations/surface_wf_walk.rs
 
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Path-sensitive proposition well-formedness frame.

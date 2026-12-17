@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-zir/src/hash_region.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.captures_topo.{topo_order_region};
-
 import zir.hash.util.{module_fact, module_inputs, module_outputs};
-
 import zir.hash_facts.{NodeHashCtx, hash_node_kind};
-
 import zir.hash_facts_core.{hash_edge_fact};
-
 import zir.hash_region_state.{
   HashFrame,
   LiveTag,
@@ -23,17 +18,11 @@ import zir.hash_region_state.{
   hash_opt_keypath,
   lookup_scoped_value,
 };
-
 import zir.ir.{zir_edge_fact};
-
 import zir.remap_hash.{hash_node_remap};
-
 import ds.id.{set_bool};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Domain tag opening every region-parameter value digest (`TAG_PARAM`).

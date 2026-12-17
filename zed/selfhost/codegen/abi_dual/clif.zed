@@ -11,7 +11,6 @@ import codegen.abi_dual.model.{
   SealedResultRow,
   dual_niche_plan_atoms,
 };
-
 import codegen.s1_core.clif_ir.{
   ClifBlock,
   ClifFunction,
@@ -23,11 +22,8 @@ import codegen.s1_core.clif_ir.{
   clif_sig_sysv,
   clif_val_name,
 };
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import num.float.{CANON_F64_NAN_BITS};
-
 import rt.word_atoms.{tag_atom, tag_f64, tag_heap_ptr, tag_int};
 
 /// Register byte widths for single-register niched scalars (`8`) vs. standard 16-byte `Word` (`16`).

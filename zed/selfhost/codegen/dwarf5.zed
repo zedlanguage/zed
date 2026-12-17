@@ -9,7 +9,6 @@ import codegen.dwarf5.frame.{
   frame_base_cfa_expr,
   write_debug_frame_bytes,
 };
-
 import codegen.s1_core.bytes_util.{
   patch_u32_le,
   push_bytes,
@@ -21,13 +20,9 @@ import codegen.s1_core.bytes_util.{
   push_u8,
   push_uleb128,
 };
-
 import codegen.s1_core.clif_ir.{CodegenError};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import span.types.{Span, span_synthetic};
-
 import zir.ir_ids.{FuncId};
 
 /// Summary counts of emitted DWARF5 debug entries for one AOT object.

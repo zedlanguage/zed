@@ -5,27 +5,16 @@
 //! Mirrors: crates/zed-check/src/elab/lower_ad.rs
 
 import intern.interner.{SymId};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder.{ParamSpec, builder_add_function, param_spec_named, param_spec_new};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import check.elab.lower_ad_fin.{AdSurfaceKind, PendingAdElab, emit_min_max_gamma};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -36,7 +25,6 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.s4_core.util.{get_int_or, sym_span_key};
 
 /// Base synthetic symbol offset for generated AD helper functions (`0x7000_0000`).

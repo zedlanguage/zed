@@ -4,11 +4,8 @@
 //! count checks and zero native recursion on tuple nesting depth.
 
 import verify.proof_kernel.expr.{BinOp, ProofVal, UnOp};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, reader_byte, reader_count_min, reader_int, reader_u32v};
-
 import intern.interner.{SymId};
 
 /// Pair returned when decoding one boolean flag (`0` or `1`) from a [Reader].

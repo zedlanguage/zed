@@ -4,39 +4,22 @@
 //! Mirrors: crates/zed-check/src/elab/lower_intrinsic.rs
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve, sym_id};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg, MatchArm};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.builder.{ModuleBuilder, builder_record_cryptosafe, builder_record_intrinsic};
-
 import zir.intrinsics.{IntrinsicId, intrinsic_from_canonical};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import check.elab.{ElabError, unwrap_annotated};
-
 import check.elab.block_elab.stdio_push.{ensure_zir_port_state, mask_to_port_syms, scan_block_stdio_stmts};
-
 import check.elab.block_plan.{BranchSpec, block_stmt_slice_resolve};
-
 import check.elab.lower_expr_step.{ZirLowerer};
-
 import check.elab.lower_ports.{is_port_prelude_name, port_prelude_domain};
-
 import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs, resolved_expr_res};
-
 import check.s4_core.typed_unit.{typed_selected_call};
-
 import check.s4_core.util.{unescape_string_lit};
 
 /// Returns `true` iff [raw_decl] carries a declaration-level `@cryptosafe` annotation.

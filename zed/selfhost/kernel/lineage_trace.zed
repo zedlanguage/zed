@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-kernel/src/lineage.rs
 
 import hash.digest.{Digest, digest_cmp};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId};
-
 import kernel.keypath.{FactAddr, KeyPath, fact_addr_new, fact_addr_root, keypath_eq, keypath_root};
-
 import kernel.lineage.{LineageMap, lineage_get_addr, lineage_source_addrs_of};
-
 import kernel.lineage_key.{
   FailureAddrRec,
   FailureKeyRec,
@@ -25,7 +20,6 @@ import kernel.lineage_key.{
   sort_dedup_keypaths,
   sort_failure_addr_recs,
 };
-
 import kernel.value_types.{ValArena};
 
 /// DFS frame for iterative 3-color `trace_back`.

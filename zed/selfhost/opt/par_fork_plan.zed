@@ -9,9 +9,7 @@
 //! - Honors `@cryptosafe` regions and `@hint(speculate: #off)` / `@hint(fork: #inline)` annotations.
 
 import opt.par_fork_plan.dag_coarsen.{coarsen_and_schedule_dag};
-
 import opt.par_fork_plan.dag_coarsen_types.{CoarsenedDagSchedule, DagTaskGraph};
-
 import opt.par_fork_plan.quantum.{
   classify_fork_mode,
   default_call_quantum,
@@ -19,11 +17,8 @@ import opt.par_fork_plan.quantum.{
   estimate_module_region_quanta_with_costs,
   filter_par_bool_cheap_first,
 };
-
 import opt.par_fork_plan.quantum_order.{pf_empty_func, pf_empty_node, pf_empty_value_def};
-
 import opt.par_fork_plan.spec_admit.{admit_speculative_select};
-
 import opt.par_fork_plan.types.{
   ForkPlanConfig,
   ForkPlanError,
@@ -48,17 +43,11 @@ import opt.par_fork_plan.types.{
   wq_constant,
   wq_zero,
 };
-
 import zir.arr.{get_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode, ParBoolOp};
-
 import zir.par_fork.{WorkQuantum};
-
 import zir.validate.{validate_module};
 
 /// Collects `PlanWorkQuantum` entries for every `RegionId` in [regions] from [region_quanta].

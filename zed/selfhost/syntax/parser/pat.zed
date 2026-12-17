@@ -10,19 +10,12 @@
 //! `ParseHooks` record. Nodes are allocated in the Rust order.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.token.{Token};
-
 import syntax.ast.{arena_alloc_type};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{Pat, PatAtom, PatCtor, PatField, PatIs};
-
 import syntax.parser.core.{Parser, max_pat_depth};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -36,9 +29,7 @@ import syntax.parser.core_cursor.{
   leave_depth,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.pat_items.{
   alloc_pat,
   at_field_pat,
@@ -54,7 +45,6 @@ import syntax.parser.pat_items.{
   parse_record_pat,
   parse_signed_lit_pat,
 };
-
 import syntax.parser.recover.{finish_delim_item};
 
 /// Parses one pattern.

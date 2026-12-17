@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/engine_leaf.rs
 
 import ds.id.{int_to_str};
-
 import syntax.consts.{
   ASCII_CR,
   ASCII_DIGIT_0,
@@ -43,15 +42,10 @@ import syntax.consts.{
   UTF8_LEAD4_BASE,
   UTF8_LEAD4_MASK,
 };
-
 import syntax.peg.types.{peg_decode_at, peg_utf8_width};
-
 import syntax.user_grammar.compile_types.{CompiledUserGrammar};
-
 import syntax.user_grammar.engine_doc.{join_str_parts};
-
 import syntax.user_grammar.error.{format_debug_str};
-
 import syntax.user_grammar.float_ieee.{
   canon_f32_nan_bits,
   canon_f64_nan_bits,
@@ -60,9 +54,7 @@ import syntax.user_grammar.float_ieee.{
   parse_dec_f32_bits,
   parse_dec_f64_bits,
 };
-
 import syntax.user_grammar.ir.{CharClass, ScalarType, char_class_matches};
-
 import syntax.user_grammar.value.{ScalarValue};
 
 local F32_NEG_INF_BITS = 0xFF80_0000;

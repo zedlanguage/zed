@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs
 
 import driver.kernel_port_bridge_host.{VirtualPortHost};
-
 import driver.kernel_port_bridge_tables.{RtPolicyTable, RtStoreTable, policy_err_to_builtin_atom};
-
 import driver.manifest_caps.{MainLimits};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import kernel.port.{MemoryPorts};
-
 import kernel.value_types.{ValArena, ValId, val_atom, val_get, val_i64, val_str};
-
 import num.int.{int_as_small};
-
 import rt.port_policy.{PolicyErr, policy_sat_add_u64, policy_sat_sub_u64};
-
 import rt.word_atoms.{i64_max, u64_max};
-
 import zir.bytes.{byte_list_to_str};
 
 /// Maximum single bounded I/O read/recv byte count (`64 MiB`).

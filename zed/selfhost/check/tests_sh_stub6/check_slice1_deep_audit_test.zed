@@ -2,17 +2,11 @@
 //! `zed/selfhost/check/**` Slice 1 deep audit.
 
 import check.descent.bkn07.{infer_bkn07_ranking};
-
 import check.descent.bkn07_prune.{SccFnParams};
-
 import check.descent.loops.variant_fp.{cond_fingerprint};
-
 import check.descent.model.{SizeChangeEdge, SizeChangeGraph};
-
 import check.descent.numeric.{SolvedNumericSite, solved_prove_div_relation};
-
 import check.obligations.call_loc_hash.effect_scope.{map_iife_param_to_arg};
-
 import check.order.lattice_a.{
   order_dir_flip,
   order_dir_hash_tag,
@@ -20,23 +14,14 @@ import check.order.lattice_a.{
   order_key_tuple_index,
   seq_order_is_trivial,
 };
-
 import check.taint.path_map_a.{sym_path_key};
-
 import check.witness.diag.{format_witness_val};
-
 import domains.constraint.{VarId};
-
 import domains.injective.types.{WitnessVal};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_alloc_expr, arena_new};
-
 import syntax.ast.expr.{ExprBinary};
-
 import syntax.ast.expr_ops.{CallArg, Param};
 
 /// Builds a minimal `SolvedNumericSite` with one positive parameter `v0 in [1, 100]`.

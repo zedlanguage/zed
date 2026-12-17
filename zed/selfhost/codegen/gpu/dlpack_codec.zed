@@ -20,11 +20,8 @@ import codegen.gpu.dlpack.{
   dl_dtype_code,
   dl_dtype_from_code,
 };
-
 import ds.id.{set_int};
-
 import num.int.{I64_MAX};
-
 import rt.word_atoms.{u64_max};
 
 /// Scalar bit-width, lane-cap, and byte-rounding constants for DLPack dtype validation.

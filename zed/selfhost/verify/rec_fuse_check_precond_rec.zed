@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_rec.rs
 
 import intern.interner.{SymId};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{node_inputs_or_empty, node_outputs_or_empty, topo_nodes};
-
 import verify.rec_fuse_check_precond.{
   DeforestPlan,
   FoldConsumerInfo,
@@ -16,7 +13,6 @@ import verify.rec_fuse_check_precond.{
   classify_region_effect,
   region_has_metadata,
 };
-
 import verify.rec_fuse_check_precond_pair.{
   PrecondUnitRes,
   check_caller_pair_order_pos,
@@ -26,23 +22,16 @@ import verify.rec_fuse_check_precond_pair.{
   region_has_self_call,
   verify_direct_call_pair,
 };
-
 import verify.rec_fuse_check_precond_prim.{EffectKind};
-
 import verify.rec_fuse_check_precond_trmc.{verify_trmc_list_func};
-
 import verify.rec_fuse_check_precond_trmc_match.{
   extract_cons_unpack,
   match_nil_gamma_dispatch,
   nil_dispatch_body_ok,
 };
-
 import verify.rec_fuse_check_types.{RecFuseCheckError, RecFuseWitness, err_fail, err_impure, err_witness};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Result of verifying a `#recDeforest` plan.

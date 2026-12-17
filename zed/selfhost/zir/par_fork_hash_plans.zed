@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-zir/src/par_fork_hash.rs
 
 import zir.ir.{ZirModule};
-
 import zir.par_fork.{
   DagChunkEdge,
   DagChunkMeta,
@@ -19,9 +18,7 @@ import zir.par_fork.{
   fork_mode_to_tag,
   work_quantum_zero,
 };
-
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import hash.hasher.{FramedHasher, hasher_new};
 
 /// Domain tag for [ParForkPlan] digests (`0x5A`).

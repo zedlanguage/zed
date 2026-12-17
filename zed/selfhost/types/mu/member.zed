@@ -3,13 +3,9 @@
 //! Mirrors `crates/zed-types/src/mu_group.rs`.
 
 import types.arena_node.{MuMeta, TypeArena, TypeId, TypeNode};
-
 import types.arena_raw.{arena_try_intern_raw_node};
-
 import types.carrier.{CarrierMask};
-
 import types.dnf.indices.{ArenaTy, ArenaTyRes};
-
 import types.error.{TypeRefusal, refusal_capacity_overflow};
 
 /// Output of raw node interning carrying any newly queued closed contractive `Mu` IDs.

@@ -5,13 +5,9 @@
 //! with zero shadow copies (`PortCaps = []`).
 
 import check.shared_s1.error_bounds_a.{CheckedApproxSite, ErrorBoundRefusal};
-
 import num.error.{int_dec_str};
-
 import num.rat.{Rat, rat_is_negative, rat_is_zero};
-
 import span.types.{Span};
-
 import verify.fptaylor.{
   ErrorBudget,
   FpFormat,
@@ -21,9 +17,7 @@ import verify.fptaylor.{
   fp_taylor_dag_push,
   verify_fptaylor_dag,
 };
-
 import verify.fptaylor.interval_base.{rat_iv_new};
-
 import verify.fptaylor.model.{FpInputOp};
 
 /// Verifies a lowered `FpTaylorDag` against [budget] via `verify.fptaylor.verify_fptaylor_dag`.

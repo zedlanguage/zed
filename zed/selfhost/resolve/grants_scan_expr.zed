@@ -8,24 +8,17 @@
 //! one `ScanAcc` record and returns the updated record.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_expr, ast_expr_span};
-
 import resolve.deps.ast_expr.{AstExpr, AstExprMethodCall, AstRecordField};
-
 import resolve.deps.ast_ops.{AstAnnot, AstCallArg};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.grants_caps.{
   are_all_user_defs,
   is_shadowed_by_user,
   receiver_is_ambient_port,
   record_resolution_callees,
 };
-
 import resolve.walk_remap.{remap_child_exprs_rev};
-
 import resolve.grants_caps_base.{
   ScanWork,
   builtin_call_capability,
@@ -35,26 +28,18 @@ import resolve.grants_caps_base.{
   push_scan_ctrl_children,
   record_with_facet_cap,
 };
-
 import resolve.grants_model.{DirectCapabilityUse};
-
 import resolve.lookup.{ResolvedWorkspace};
-
 import resolve.lookup_tables.{
   lookup_call_arg_pun_resolution,
   lookup_expr_resolution,
   lookup_expr_ufcs_set,
   lookup_record_field_pun_resolution,
 };
-
 import resolve.model.{DefId, Resolution};
-
 import resolve.overload_arena.{overload_arena_get};
-
 import resolve.overload_slice.{candidate_view_to_vec};
-
 import resolve.walk_tables.{UnitResolution};
-
 import span.types.{Span, span_synthetic};
 
 /// Read-only scanner context (`ScanCtx`).

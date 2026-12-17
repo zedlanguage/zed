@@ -9,15 +9,10 @@
 //! - [emit_source_elem] returns `(idx, elem)` for arrays, `(elem, elem)` for ranges, and `(k, v)` for maps.
 
 import opt.fuse.ir_util.{has_edge_fact, read_edge_fact};
-
 import opt.laws.index_batch.{RewriteBatch, batch_resolve};
-
 import opt.laws.index_emit.{batch_emit_prim};
-
 import span.types.{Span};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Source collection kind recognized for Weld counted-loop iteration (`SourceKind`).

@@ -11,21 +11,13 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/map_fuse_tests.rs.
 
 import driver.live_eval.interp.{eval_zir_func_with_topo};
-
 import driver.live_eval.interp_cast_str.{LiveVal, live_atoms_from_interner};
-
 import driver.live_eval.interp_topo.{compute_module_topo_orders};
-
 import driver.s1_core.types.{StageLimits};
-
 import intern.interner.{interner_new};
-
 import opt.cross_fn_fuse.{cross_fn_fuse_disabled_config, cross_fn_fuse_release_config};
-
 import opt.cross_fn_fuse_ir.ir_util.{count_array_alloc_nodes};
-
 import opt.cross_fn_fuse_ir.lower.{fuse_cross_function_collections_ir};
-
 import opt.cross_fn_fuse_ir.test_builders.{
   build_mod_cryptosafe,
   build_mod_escaping,
@@ -35,13 +27,9 @@ import opt.cross_fn_fuse_ir.test_builders.{
   build_mod_three_stage,
   build_mod_two_stage,
 };
-
 import opt.cross_fn_fuse_ir.types.{default_func_def};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.validate.{validate_module};
 
 /// Named test constants for evaluator limits and concrete verification inputs.

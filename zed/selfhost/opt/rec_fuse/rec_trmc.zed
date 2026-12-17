@@ -8,11 +8,8 @@
 //! - Identifies optional header nil-literal and cons-tail `TupleGet(1)` nodes for totality exemption.
 
 import ds.id.{ints_eq};
-
 import intern.interner.{SymId, sym_id_eq};
-
 import opt.rec_fuse.analyze_core.{AnalyzeIdx, OptEffect, opt_effect_eq};
-
 import opt.rec_fuse.analyze_helpers.{
   detect_nil_dispatch,
   extract_cons_unpack,
@@ -21,7 +18,6 @@ import opt.rec_fuse.analyze_helpers.{
   region_uses_except,
   topo_nodes,
 };
-
 import opt.rec_fuse.zir_ops.{
   index_of_int,
   rf_empty_node,
@@ -30,13 +26,9 @@ import opt.rec_fuse.zir_ops.{
   rf_node_outputs,
   rf_region_slice,
 };
-
 import opt.rec_fuse_analyze_effects.{region_effect};
-
 import zir.arr.{OptInt, get_int, slice_ints};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Matched TRMC header record `(gamma_node, br0, br1, rec_bi, base_bi)`.

@@ -6,9 +6,7 @@
 //! equality live in `types.facet.lattice_hash`.
 
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.facet.error.{FacetError};
-
 import types.facet.lattice_tables as lt;
 
 /// Re-exported meet table cell (`#empty | #elem(int)`).

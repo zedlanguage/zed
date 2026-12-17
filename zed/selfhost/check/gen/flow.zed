@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-check/src/gen/flow.rs
 
 import check.gen.checkpoint.{BindingNodeInput, BreakNodeInput};
-
 import check.gen.flow_expr.{scan_expr};
-
 import check.gen.flow_types.{CondFrame, FlowScanCtx, LoopFlowAnalysis, ReadOwner, ScanTask, loop_flow_new};
-
 import check.s3_core.lit_eval.{sort_dedup_ints};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen.{LoopSyntaxSummary, is_primed_name, primed_base_name};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Updates the last bucket in [xs] in place (`RC=1` safe) by pushing [v].

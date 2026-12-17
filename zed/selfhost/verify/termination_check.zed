@@ -10,9 +10,7 @@
 //! Mirrors: crates/zed-verify/src/termination_check.rs
 
 import verify.grade.{Grade};
-
 import hash.digest.{Digest};
-
 import verify.termination.{
   OptIntVal,
   ExternalCalleeObligation,
@@ -23,7 +21,6 @@ import verify.termination.{
   term_call_edge_default,
   termination_member_default,
 };
-
 import verify.termination_check_descent.{
   verify_bounded_loops,
   verify_explicit_measure,
@@ -31,15 +28,10 @@ import verify.termination_check_descent.{
   verify_numeric_descent,
   verify_structural_descent,
 };
-
 import verify.termination_check_shape.{check_members_and_edges, check_total_member_prerequisites, term_ok};
-
 import verify.termination_codec.{termination_cert_verify_digest};
-
 import verify.termination_error.{TerminationVerifyError};
-
 import verify.termination_lex.{verify_acyclic, verify_lexicographic_rank};
-
 import verify.termination_linear_goals.{TermUnitRes};
 
 /// Maximum unsigned 64-bit integer value.

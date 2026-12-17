@@ -11,23 +11,14 @@
 //! nested parses.
 
 import intern.interner.{SymId, interner_intern};
-
 import span.types.{Span};
-
 import syntax.token.{TokenKind};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.ast.{arena_alloc_pat};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ty_pat.{Pat, PatField, PatFloat, PatInt, PatIs, PatList, PatRange, PatRat};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -45,9 +36,7 @@ import syntax.parser.core_cursor.{
   peek_at,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{finish_delim_item};
 
 /// Allocates a pattern node in the parser's arena.

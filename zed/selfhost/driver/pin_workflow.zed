@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-driver/src/pin_workflow.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import diag.model.{DiagDoc};
-
 import driver.pin_ops.{PinReport, UnitPinMeta, splice_inline_hash_pins};
-
 import driver.s2_core.types.{DriverError};
-
 import hash.digest.{Digest};
-
 import resolve.pins.{pin_file_format_canonical, pin_file_upsert_many};
-
 import resolve.pins_model.{PinEntry, PinFile, PinKind, PinMismatch};
-
 import zir.arr.{get_str};
 
 /// Result of planning a pure workspace pin update (`pin_workspace_plan`).

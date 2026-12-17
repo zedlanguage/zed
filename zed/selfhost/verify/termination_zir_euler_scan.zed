@@ -6,18 +6,14 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_euler.rs
 
 import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
-
 import zir.arr.{contains_int, get_int};
-
 import verify.termination_zir_arith.{
   zir_empty_node,
   zir_inputs_or_empty,
   zir_outputs_or_empty,
   zir_regions_or_empty,
 };
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ops.{ConstVal, IdSpan, PrimOp};
 
 /// Tracked `(idx, src)` entry for `TupleGet(idx)` outputs in the Euler `Theta` loop.

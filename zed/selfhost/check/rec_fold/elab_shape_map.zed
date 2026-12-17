@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/rec_fold/elab_shape.rs
 
 import check.rec_fold.elab_shape_ast.{lower_decl_shape};
-
 import check.rec_fold.elab_shape_euler.{extract_euler_scc};
-
 import check.rec_fold.elab_shape_types.{
   AbortAtomCheck,
   RecMemberShape,
@@ -14,29 +12,17 @@ import check.rec_fold.elab_shape_types.{
   classify_abort_atoms,
   collect_root_atom_tags,
 };
-
 import check.rec_fold.index_build.{RecFoldTable, decl_type_params};
-
 import check.rec_fold.types.{RecMapPlan, collect_arrow_arms, split_loose_atoms};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
-
 import zir.facts.{ZirType};
-
 import zir.rec.types.{ZirRecMapOp};
 
 /// Maps a semantic `TypeId` onto coarse `ZirType` for Euler-tour metadata.

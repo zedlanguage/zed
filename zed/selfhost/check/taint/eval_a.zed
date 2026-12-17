@@ -8,33 +8,19 @@ import check.shared_s1.effects.{
   push_stmt_body_exprs,
   unwrap_decl_id,
 };
-
 import check.shared_s1.typed_ctx.{resolved_expr_lookup};
-
 import check.taint.bind_helpers_b.{BindLocalState};
-
 import check.taint.call_chains.{cchain_copy_expr_to_expr};
-
 import check.taint.closure_env_map.{cenv_copy_expr_to_expr};
-
 import check.taint.defaults.{eval_control_taint, eval_record_taint, lookup_resolution_taint};
-
 import check.taint.field_flow_a.{live_expr_val};
-
 import check.taint.hof_carry.{apply_captured_outer};
-
 import check.taint.hof_carry_a.{push_indexed_extra_exprs};
-
 import check.taint.lattice_a.{taint_set_join};
-
 import check.taint.remap_ctrl.{EvalWork, push_binder_expr_children};
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_flow_a.{taint_node_key_str};
-
 import check.taint.transfer.{apply_read_facet_taint, apply_with_facet_taint};
-
 import check.taint.transfer_a.{
   TaintVal,
   taint_val_clean,
@@ -42,19 +28,12 @@ import check.taint.transfer_a.{
   taint_val_join,
   taint_val_with_param_bit,
 };
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg, FieldUpdate};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Builds the initial `local_by_name` lookup index from seeded parameter locals.

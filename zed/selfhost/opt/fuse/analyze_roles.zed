@@ -9,27 +9,16 @@
 //! - `DictMerger` and `GroupMerger` require a `#notFound`-guarded `MapGet` inside `ElseHandle`.
 
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import opt.fuse.analyze_loop.{acc_used_only_at_sites, extract_theta_fold_plans, resolve_param_alias};
-
 import opt.fuse.analyze_roles_app.{AppMatchOut, match_appender_shape};
-
 import opt.fuse.analyze_types.{LoopRole};
-
 import opt.fuse.guards.{value_exclusively_consumed};
-
 import opt.fuse.ir_util.{else_arms_slice, has_edge_fact, node_ins, read_edge_fact};
-
 import opt.fuse.types.{FuseConfig};
-
 import opt.laws.index.{ModuleIndex, idx_producer};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ops.{ElseArm};
 
 /// Classified Weld builder role plus whitelisted structural nodes for fuse-safety checking.

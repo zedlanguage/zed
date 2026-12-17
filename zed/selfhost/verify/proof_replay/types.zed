@@ -6,11 +6,8 @@
 //! `ReplayError`.
 
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import verify.cert_error.{CertError};
-
 import verify.grade.{Grade};
 
 /// Module-local constant map.

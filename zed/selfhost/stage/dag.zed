@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-stage/src/dag.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{NodeId, fill_ints, node_id, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import ds.topo.{topo_sort};
-
 import ds.wto.{WtoElem, bourdoncle_wto_all};
-
 import hash.digest.{Digest};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import stage.core_arr.{get_int_or, sort_ints};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.ir_ops.{ConstVal};
 
 /// Compact handle for a fact node in [CompileDag].

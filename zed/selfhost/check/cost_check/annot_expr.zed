@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/cost_check/annot_expr.rs
 
 import check.cost_check.diag.{CostDetailInfo, CostRefusal};
-
 import check.cost_check.expr.{CostExpr, SizeVar, cost_constant, cost_exp_var, cost_var};
-
 import check.cost_check.expr_ops.{cost_add, cost_log_upper, cost_mul, cost_pow_u16};
-
 import check.descent.annots.{const_eval_int, parse_int_lexeme};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Maps parameter symbols and derived field paths into deterministic [SizeVar] slots.

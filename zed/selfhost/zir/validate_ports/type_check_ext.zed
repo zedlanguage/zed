@@ -14,7 +14,6 @@ import zir.validate_ports.state_graph.{
   is_non_token_output,
   type_has_state,
 };
-
 import zir.validate_ports.type_check.{
   fn_sig_has_unknown,
   fn_state_types_compatible,
@@ -22,7 +21,6 @@ import zir.validate_ports.type_check.{
   state_slot_type_mismatch,
   zir_type_eq,
 };
-
 import zir.validate_ports.types.{
   CallableSummary,
   MSG_BAD_IN,
@@ -36,19 +34,12 @@ import zir.validate_ports.types.{
   port_err,
   solver_find,
 };
-
 import ds.id.{set_bool};
-
 import intern.interner.{SymId};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.error.{ZirError};
-
 import zir.hash.util.{default_node, default_region, default_value_def};
-
 import zir.ir.{zir_edge_fact, zir_node_inputs, zir_node_outputs};
 
 /// Merges concrete state type [ty] onto equivalence-class root [root], recording `MSG_BAD_IN` on mismatch,

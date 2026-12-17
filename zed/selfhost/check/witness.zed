@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/witness.rs
 
 import check.witness.body_verify.{scan_single_decl_injective};
-
 import check.witness.cert.{
   CanonicalIdTable,
   collect_canonical_tables,
@@ -12,21 +11,13 @@ import check.witness.cert.{
   hash_witness_with_interner_and_targets,
   hash_witness_with_tables,
 };
-
 import check.witness.diag.{build_collision_diag_for_key, build_refusal_diag_for_key};
-
 import check.witness.domain.{build_coord_domains, collision_key_inhabits_params};
-
 import check.witness.extract.{extract_key_expr};
-
 import check.witness.swizzle.{try_extract_bit_swizzle};
-
 import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo, WitnessContext};
-
 import diag.model.{DiagDoc};
-
 import domains.injective.{check_injective};
-
 import domains.injective.types.{
   CollisionCounterexample,
   InjectivityRefusal,
@@ -34,25 +25,15 @@ import domains.injective.types.{
   KeyExpr,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{opt_domain_refusal_none, witness_is_affine};
-
 import hash.digest.{ContentAddress, digest_eq};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Spec-versioned, content-addressed injectivity certificate for remap checking and verification replay.

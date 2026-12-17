@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs.
 
 import intern.interner.{sym_id};
-
 import opt.cross_fn_fuse_ir.types.{NO_IDX};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.builder.{
   ModuleBuilder,
   ParamSpec,
@@ -23,7 +19,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -31,13 +26,9 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_theta,
 };
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Named fixture constants for canonical ZIR producer/consumer test functions.

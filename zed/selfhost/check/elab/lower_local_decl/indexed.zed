@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed.rs
 
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def, resolved_unit_scope};
-
 import resolve.model.{DefId, ScopeId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import zir.builder.{param_spec_named, param_spec_new};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr.{lower_expr_iter};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_bind_def,
@@ -40,7 +28,6 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_local_decl.indexed_ops.{
   derive_clause_axis_schedule,
   emit_zir_nested_map_set,
@@ -49,17 +36,13 @@ import check.elab.lower_local_decl.indexed_ops.{
   push_indexed_stmt_exprs,
   set_val_at,
 };
-
 import check.elab.lower_local_decl.indexed_sched.{
   AxisBound,
   derive_indexed_axis_schedule,
   extract_axis_bound,
 };
-
 import check.s4_core.ast_walk.{resolved_decl_def};
-
 import check.s4_core.plan_types.{SignedAxisStep};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
 
 /// Sentinel invalid index/handle used for out-of-bounds guards.

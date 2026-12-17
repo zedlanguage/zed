@@ -8,9 +8,7 @@ import rt.codec_bin_core.{
   bin_err_truncated,
   check_and_reserve,
 };
-
 import rt.heap_raw.{RtHeap};
-
 import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
 
 /// Maps a 6-bit index (`0..=63`) to its RFC-4648 standard base64 ASCII byte.

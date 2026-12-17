@@ -5,17 +5,11 @@
 //! Mirrors: crates/zed-resolve/src/numeric_types.rs
 
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve, sym_set_insert};
-
 import resolve.deps.text.{is_ascii_digit, str_byte};
-
 import resolve.model.{DefId, DefInfo, ScopeId, UnitId};
-
 import resolve.scopes_core.{env_alloc_def};
-
 import resolve.scopes_types.{LexicalEnv, TyEntry};
-
 import resolve.suggest_tier.{CheckedTyLookup, env_lookup_type_checked};
-
 import span.types.{span_synthetic};
 
 local K = {

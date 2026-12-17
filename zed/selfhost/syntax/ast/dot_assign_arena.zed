@@ -6,13 +6,9 @@
 //! handle, so each setter and getter is `$O(1)$` expected.
 
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_stmt};
-
 import syntax.ast.decl.{Stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.dot_assign.{
   DotBindMeta,
   IfStyle,
@@ -20,7 +16,6 @@ import syntax.ast.dot_assign.{
   dot_bind_meta_any_exposed,
   dot_bind_meta_target_exposed,
 };
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Returns the syntax mode under which the arena was parsed.

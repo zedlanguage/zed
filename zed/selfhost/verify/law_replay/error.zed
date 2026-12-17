@@ -7,13 +7,9 @@
 //! variants 1-to-1.
 
 import intern.interner.{SymId};
-
 import verify.cert.{AlgebraLawId, RewriteRule};
-
 import verify.cert_error.{CertError};
-
 import verify.farkas.{FarkasError};
-
 import zir.error.{ZirError};
 
 /// Default maximum `Theta` body node count eligible for Law 12 unfolding.

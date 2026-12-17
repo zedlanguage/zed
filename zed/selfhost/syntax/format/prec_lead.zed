@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-syntax/src/format/prec.rs
 
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.format.prec.{binary_lhs_min_prec_of, expr_prec_of, infix_operand_needs_parens};
-
 import syntax.format.prec_const.{
   bin_prec_bounds,
   par_bool_prec,

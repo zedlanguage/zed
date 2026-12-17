@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/descent/loops/fix_height.rs
 
 import check.descent.loops.variant_extract.{LoopMeta};
-
 import check.descent.loops.variant_linear.{expr_is_loop_invariant};
-
 import check.fix_check.guards.{FixDomainKind};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena.{ty_arena_get};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.coll_rules.{is_finite_type};
 
 /// Checks if a single non-union type [ty] has finite height under [domain].

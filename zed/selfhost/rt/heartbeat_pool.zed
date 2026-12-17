@@ -12,7 +12,6 @@ import rt.heartbeat_clock.{
   heartbeat_stats_zero,
   shared_clock_new,
 };
-
 import rt.heartbeat_deque.{RawWorkDeque, empty_deque_err, raw_work_deque_new};
 
 /// Shared runtime state owned by one [HeartbeatScheduler] instance.

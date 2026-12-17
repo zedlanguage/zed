@@ -6,11 +6,8 @@
 //! Mirrors: crates/zed-kernel/src/error.rs
 
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import kernel.term_prim.{Prim, prim_debug_name};
-
 import kernel.value_types.{Commutes, PureRegionKind, TermId, ValArena, ValId};
-
 import num.error.{int_dec_str};
 
 /// Errors returned by the reference kernel evaluator (`error.rs::KernelError`).

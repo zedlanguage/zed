@@ -3,13 +3,9 @@
 //! (`zed/selfhost/kernel/tests/probe_eval_aot.zed`).
 
 import intern.interner.{SymId};
-
 import kernel.error.{opt_val_none, opt_val_some};
-
 import kernel.eval_frames.{seq_term_len_and_item};
-
 import kernel.eval_fuel.{dummy_fuel_scope, tail_reaches_restore_env};
-
 import kernel.eval_types.{
   Frame,
   FuncFuelEntry,
@@ -18,13 +14,9 @@ import kernel.eval_types.{
   func_fuel_table_is_empty,
   func_fuel_table_new,
 };
-
 import kernel.family.{family_arena_new, family_is_unbounded, stream_cursor_empty};
-
 import kernel.fix_tx.{FIX_PENDING_SYM_RAW, is_fix_pending, restore_env_binding, value_contains_fix_pending};
-
 import kernel.term.{fold_policy_to_tag, par_fork_join_mode_to_tag, term_alloc, term_arena_new};
-
 import kernel.value_types.{
   FamilyEntry,
   FamilyId,

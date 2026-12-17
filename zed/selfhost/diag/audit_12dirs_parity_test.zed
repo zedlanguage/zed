@@ -3,17 +3,11 @@
 //! `ds`, `intern`, and `cli`).
 
 import cli.targets.{all_release_targets};
-
 import diag.diag_catalog.{all_rules, lookup_rule};
-
 import ds.bitset.{bitset_contains, bitset_insert, bitset_new};
-
 import hash.digest.{digest_len};
-
 import intern.interner.{interner_intern, interner_new, interner_resolve};
-
 import span.types.{byte_pos_new, file_id_new, span_new};
-
 import types.bimap.{BiMapType, bimap_classify_lookup, bimap_inv_involution, bimap_is_empty};
 
 /// Expected catalog counts and sentinel constants.

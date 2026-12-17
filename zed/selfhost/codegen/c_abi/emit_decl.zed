@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/emit_decl.rs
 
 import codegen.c_abi.emit_declarator.{c_type_reference, emit_c_declarator};
-
 import codegen.c_abi.error.{CLayoutError};
-
 import codegen.c_abi.layout.{LayoutCache, layout_cache_get};
-
 import codegen.c_abi.prim.{CPrim, c_prim_name};
-
 import codegen.c_abi.target.{AbiStandard, target_prim_layout};
-
 import codegen.c_abi.types.{
   CEnumDef,
   CEnumVariant,
@@ -27,9 +22,7 @@ import codegen.c_abi.types.{
   c_field_new,
   c_type_arena_get,
 };
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import num.int.{I64_MIN};
 
 /// Returns the alignment qualifier keyword (`_Alignas` for C11, `alignas` for C++11).

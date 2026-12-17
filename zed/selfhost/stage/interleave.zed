@@ -5,11 +5,8 @@
 //! submodule imports so `interleave.{cone_batch,waiter_ops,waiter,residual_query,driver}` form a strict DAG.
 
 import hash.digest.{Digest};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.p2_core.dag_types.{CompileNodeId, EdgeKind};
-
 import stage.pe_barrier.{ScheduleMetrics};
 
 /// Domain-separation tag string for canonical [InterleaveScheduleMetrics] digests.

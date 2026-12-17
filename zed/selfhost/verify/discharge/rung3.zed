@@ -6,19 +6,12 @@
 //! residual forwarding to `verify.discharge.rung2`.
 
 import verify.discharge.expr_eq.{proof_expr_eq};
-
 import verify.discharge.expr_util.{ProvedOutcome, RungOutcome};
-
 import verify.discharge.rung2.{run_rung2};
-
 import verify.discharge.rung3_ac.{canonicalize_ac, is_merged_true, rung3_cert};
-
 import verify.discharge.rung3_acyclic.{is_weakly_term_acyclic};
-
 import verify.discharge.rung3_rewrite.{apply_one_rewrite_iter};
-
 import verify.discharge.types.{DischargeConfig, ObligationBinder, RewriteLawSpec, StructuralRefusal};
-
 import verify.proof_kernel.expr.{ProofExpr};
 
 /// Executes Rung 3: verifies static weak term-acyclicity over [rewrite_laws], then runs bounded iterative

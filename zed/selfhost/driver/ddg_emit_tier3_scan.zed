@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-driver/src/ddg_emit_tier3.rs
 
 import ds.id.{fill_bools, set_bool};
-
 import resolve.deps.text.{int_to_str};
-
 import span.types.{Span};
-
 import verify.trace_order_types.{GenPlanRef};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ddg_rank.{DdgEdgeRank, ValueDdgRank};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.theta.{ThetaRetentionSpec, ThetaStepCountSpec, theta_step_count_has_proven_upper_bound};
 
 /// Discovered `Theta` node summary collected during deterministic region traversal.

@@ -8,15 +8,10 @@
 //! `verify.fptaylor`.
 
 import num.rat.{Rat, rat_abs, rat_cmp, rat_neg, rat_one};
-
 import verify.fptaylor.{fp_node_new, fp_taylor_dag_new, fp_taylor_dag_push, rat_pow2, verify_fptaylor_dag};
-
 import verify.fptaylor.interval.{OptRatInterval, rat_iv_from_i64_range, rat_iv_new};
-
 import verify.fptaylor.model.{FpBinOp, FpInputOp, OptRat};
-
 import zir.arr.{OptInt};
-
 import zir.ml_kernel.{QuantKernelPlan, ReductionOrder, quant_codec_mask_i64};
 
 /// File-local numeric constants.

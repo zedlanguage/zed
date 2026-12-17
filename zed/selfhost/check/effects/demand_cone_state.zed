@@ -15,25 +15,15 @@ import check.effects.demand_cone_types.{
   SiteId,
   dk_span_empty,
 };
-
 import check.effects.par_bool_diag.{EffectSiteKind, OperandEffectTrace, TraceHop};
-
 import check.effects.types.{EffectTable, et_expr_effects};
-
 import check.s3_core.env.{ResolvedView, rv_expr_resolution};
-
 import ds.id.{set_int};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{ExprId};
 
 /// Updates `chain_tails[idx]` in place (`RC=1` safe).

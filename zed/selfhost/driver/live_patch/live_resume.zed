@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-driver/src/live_patch/live_resume.rs
 
 import driver.live_eval.cap.{WxPageId};
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.live_patch.live_exec.{WxLivePatchEngine, wx_engine_apply_reactive_zir_edits};
-
 import driver.live_patch.live_exec_zir.{ExtractedZirModule, extract_zir_module_entries};
-
 import driver.live_patch.live_resume_helpers.{
   check_active_secret_frames,
   reconcile_source_values,
@@ -20,9 +15,7 @@ import driver.live_patch.live_resume_helpers.{
   tombstone_removed_names,
   wx_code_to_summary_table,
 };
-
 import driver.live_patch.recovery.{RecoveryContext, recover_paused_stack};
-
 import driver.live_patch.stack_osr.{
   LiveFrame,
   LiveStackSnapshot,
@@ -33,9 +26,7 @@ import driver.live_patch.stack_osr.{
   safepoint_clear_request,
   safepoint_request_patch,
 };
-
 import driver.live_patch.txn.{RecordMigrateReq};
-
 import driver.live_patch.types.{
   FnSlotId,
   IrreversibleEffectPolicy,
@@ -47,27 +38,18 @@ import driver.live_patch.types.{
   ValId,
   live_patch_report_new,
 };
-
 import driver.live_patch.wx_bridge_ops.{WxCodeTable, wx_code_table_drain_retired, wx_code_table_pin_epoch};
-
 import driver.live_patch.wx_bridge_undo.{WxPatchCap};
-
 import driver.live_patch.wx_invoke.{
   wx_invoke_native_slot_ref,
   wx_live_word_to_val,
   wx_pack_live_record_for_slot,
 };
-
 import driver.s1_core.text.{dec_str};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zir.arr.{get_str};
-
 import zir.ir.{ZirModule};
 
 /// Options controlling real source/ZIR-to-W^X live patching, reconciliation, and 4-tier native resume.

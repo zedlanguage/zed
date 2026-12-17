@@ -12,7 +12,6 @@
 //!   stage or an unguarded loop follows a potentially shrinking stage.
 
 import ds.id.{set_bool};
-
 import opt.fuse.analyze_types.{
   CountedLoop,
   ModuleFuseView,
@@ -21,9 +20,7 @@ import opt.fuse.analyze_types.{
   view_high_idx_for_val,
   view_loop_idx_for_val,
 };
-
 import opt.fuse.emit_stages_types.{ProducerStage};
-
 import opt.fuse.guards.{
   LayoutFlags,
   layout_flags_merge,
@@ -32,13 +29,9 @@ import opt.fuse.guards.{
   remap_layout_flags,
   value_exclusively_consumed,
 };
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.index_batch.{RewriteBatch, batch_is_dead};
-
 import zir.arr.{get_bool};
-
 import zir.ir.{ZirModule};
 
 /// Maximal chain of exclusively consumed same-region fusible producers (`ProducerChain`).

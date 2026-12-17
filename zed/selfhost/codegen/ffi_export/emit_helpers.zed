@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export/emit_helpers.rs
 
 import codegen.c_abi.classify_targets.{CallAbiPlan};
-
 import codegen.ffi_export.spec.{BoundaryCheckStep, ExportFnSpec, ExportManifest, ExportedFnPlan};
-
 import codegen.s1_core.str_util.{str_to_upper_ascii};
-
 import hash.digest.{digest_zero};
 
 /// Emits static RFC 3629 UTF-8 validator helper `<prefix>__valid_utf8`.

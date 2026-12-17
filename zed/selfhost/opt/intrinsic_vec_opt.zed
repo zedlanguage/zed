@@ -9,9 +9,7 @@
 //! - A split result with `has_err = false` carries the caller's plan unchanged.
 
 import hash.digest.{digest_zero};
-
 import opt.vectorize.slp_plan_core.{SlpPackPlan};
-
 import opt.vectorize.types.{LoopVecPlan, VecError, simd_target_scalar_only};
 
 /// Optional `LoopVecPlan` carrier avoiding `#none` + HeapRc union ambiguity.

@@ -2,13 +2,9 @@
 //! capability enforcement, `compile(...)` secret refusal, and `.to(u)` unit conversion checks.
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import stage1_driver.static_facets.{
   FnFacetInfo,
   StaticTypeMeta,
@@ -19,7 +15,6 @@ import stage1_driver.static_facets.{
   is_tainted,
   static_int_in_range,
 };
-
 import stage1_driver.types.{CompileErr, err_check};
 
 /// Byte length of the `log` unit prefix.

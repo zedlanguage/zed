@@ -3,9 +3,7 @@
 //! Pure module (`PortCaps = []`). Keeps `call_frame.zed` cleanly under the 500-LOC hygiene budget.
 
 import consts.{A64_ARCH, A64_GPR, ABI_GEOM, CODEC};
-
 import inst_arm64.{ARM_OP, ArmInst};
-
 import util.{align_up};
 
 local A64_FRAME_ENC = { #imm12Shift -> 12, #imm12Mask -> 4095, #movkShift16 -> 16, #chkstkUxtxShift -> 4 };

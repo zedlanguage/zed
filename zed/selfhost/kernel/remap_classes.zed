@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-kernel/src/remap_prims.rs
 
 import kernel.coll_store.{CollStore, coll_store_resolve_pvec};
-
 import kernel.error.{KernelError, OptInterner};
-
 import kernel.remap_prims.{bsearch_node_idx, materialize_coll_entries, sort_dedup_nodes};
-
 import kernel.term_prim.{ClassesMode, Prim};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_family_raw, val_get, val_unit};
 
 /// Edge connecting two graph vertices for `classes` connected-component computation.

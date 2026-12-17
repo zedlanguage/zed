@@ -10,27 +10,16 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id as dsid;
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
-
 import zir.arr.{get_bool};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_r1_table.{PureFnTable};
-
 import stage.p2_core.ast_util.{StageResolvedView};
-
 import stage.p2_core.check_types.{
   ExternalEffects,
   FactSummary,
@@ -39,15 +28,10 @@ import stage.p2_core.check_types.{
   fact_summary_empty,
   fact_summary_join,
 };
-
 import stage.p2_core.dag_types.{CompileDag};
-
 import stage.spec.{SpecConfig, SpecId, SpecializedUnit, spec_config_default};
-
 import stage.spec.engine.{run_spec_engine};
-
 import stage.spec.engine_types.{ResolvedCallEdge, SpecEngineState};
-
 import stage.spec.mask.{FnParamInfo};
 
 /// Maps a [SpecId] target into the unified node index space `0..(fn_n + spec_n)`.

@@ -12,17 +12,11 @@ import zir.ad_jvp.shared.{
   OptZirType,
   jvp_math_catalog_new,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{Purity};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PortOp, PrimOp};
-
 import zir.arr.{OptInt, sort_ints};
-
 import intern.interner.{SymId};
 
 /// Configuration controlling forward-mode JVP differentiation (`jvp_module` and `jvp_function`).

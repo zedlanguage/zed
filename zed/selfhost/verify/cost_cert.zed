@@ -11,20 +11,15 @@ import verify.cost_cert.algebra.{
   cost_expr_mul,
   cost_monomial_mul,
 };
-
 import verify.cost_cert.codec.{DecodeCostCertRes, decode_cost_cert};
-
 import verify.cost_cert.codec_enc.{cost_cert_digest, cost_cert_hash_tag, encode_cost_cert, kind_cost_cert};
-
 import verify.cost_cert.dominance.{
   check_claim_dominates_zero_alloc,
   cost_at_most_dominates,
   cost_big_o_dominates,
   cost_little_o_dominates,
 };
-
 import verify.cost_cert.dominance_mono.{monomial_big_o_dominates, monomial_little_o_dominates};
-
 import verify.cost_cert.expr.{
   CostExpr,
   CostTerm,
@@ -42,7 +37,6 @@ import verify.cost_cert.expr.{
   cost_expr_var,
   cost_expr_zero,
 };
-
 import verify.cost_cert.expr_mono.{
   CostMonomial,
   OptCostMonomial,
@@ -58,7 +52,6 @@ import verify.cost_cert.expr_mono.{
   cost_monomial_validate,
   cost_monomial_var,
 };
-
 import verify.cost_cert.expr_var.{
   SizeVar,
   ValidateRes,
@@ -69,7 +62,6 @@ import verify.cost_cert.expr_var.{
   max_mono_factors,
   max_poly_exp,
 };
-
 import verify.cost_cert.types.{
   CostBoundsSummary,
   CostCert,
@@ -78,11 +70,8 @@ import verify.cost_cert.types.{
   max_reason_bytes,
   memory_contract_default,
 };
-
 import verify.cost_cert.verify.{VerifyCostCertRes, verify_cost_cert, verify_cost_cert_with_subject};
-
 import hash.digest.{Digest};
-
 import zir.facts.{CostHint};
 
 /// Re-exports `max_reason_bytes` (`512`).

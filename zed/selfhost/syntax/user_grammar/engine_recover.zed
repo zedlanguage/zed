@@ -7,9 +7,7 @@
 //! [compiled_ug_parse_text_recovering], guaranteeing `O(N)` recovery across sync-delimited streams.
 
 import syntax.lexer.scanner.{bytes_text};
-
 import syntax.peg.verify_lr.{sort_strs};
-
 import syntax.user_grammar.compile_types.{
   CompiledUserGrammar,
   UserParseStats,
@@ -17,15 +15,10 @@ import syntax.user_grammar.compile_types.{
   ug_rule_id,
   ug_rule_name,
 };
-
 import syntax.user_grammar.engine.{vm_run_root};
-
 import syntax.user_grammar.engine_doc.{diag_collector_new};
-
 import syntax.user_grammar.engine_leaf.{byte_to_codepoint_offset};
-
 import syntax.user_grammar.engine_state.{TextVm, vm_new};
-
 import syntax.user_grammar.error.{
   ExecErrInputTooLarge,
   ExecErrInvalidSyncDelim,
@@ -34,7 +27,6 @@ import syntax.user_grammar.error.{
   GrammarExecError,
   GrammarSyntaxError,
 };
-
 import syntax.user_grammar.value.{ParsedDocument, RecoveredBatch, RecoveredRecord};
 
 /// Parses [input] against [root_rule] in strict text mode (`design/06-01 §1.7.1`).

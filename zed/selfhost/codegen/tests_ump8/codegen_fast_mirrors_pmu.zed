@@ -12,7 +12,6 @@
 //!   ABI-offset predicate checks.
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   IrSig,
@@ -21,17 +20,11 @@ import codegen.s3_core.clif_ir.{
   ir_func_new,
   ir_switch_to_block,
 };
-
 import codegen.ssa_flat_push.{emit_array_push_fast, is_guaranteed_heap_array};
-
 import codegen.ssa_prim_euclid.{emit_guarded_euclid_div, emit_inline_euclid_mod_pos};
-
 import codegen.ssa_prim_small_int.{small_int_fast_eligible, try_emit_word_small_int_binop};
-
 import codegen.ssa_stack_fast.{emit_stack_leave_inline, emit_tuple_elem_inc_rc, stack_peak_off};
-
 import codegen.ssa_str_fast.{emit_str_byte_len_fast, rope_dfs_stack_cap, rope_flat_stack_cap};
-
 import zir.ir_ops.{PrimOp};
 
 /// Named benchmark constants.

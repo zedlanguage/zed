@@ -1,21 +1,13 @@
 //! Mirrors: crates/zed-rt/src/pvec/chunk_ops.rs
 
 import rt.heap.{heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{PVecRootBody};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtError};
-
 import rt.pvec.chunk_inplace.{chunk_push_in_place};
-
 import rt.pvec.chunk_join.{chunk_tree_join_owned};
-
 import rt.pvec.chunk_split.{chunk_tree_split_at};
-
 import rt.pvec.chunk_tree.{ChunkPayload, chunk_tree_meta, read_chunk_node};
-
 import rt.pvec_node.{
   heap_alloc_pvec_empty,
   heap_alloc_pvec_node,
@@ -25,7 +17,6 @@ import rt.pvec_node.{
   pvec_mode_chunk_tree,
   pvec_node_words_opt,
 };
-
 import rt.word.{Word, word_unit};
 
 /// Wraps an owned chunk-tree [root] (or `word_unit()`) as an `ObjTag::PVecRoot` handle.

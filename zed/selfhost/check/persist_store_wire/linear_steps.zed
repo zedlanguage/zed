@@ -10,19 +10,12 @@ import check.persist_store_wire.linear_ctrl.{
   join_match_states,
   unconsumed_diag,
 };
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Optional produced `StoreTxn` span carried as a plain struct (zero loose-atom bubbling on `.push`).

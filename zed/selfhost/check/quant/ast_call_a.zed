@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/quant/ast_call.rs
 
 import check.inexact.transfer_a.{map_args_to_param_slots};
-
 import check.quant.guard.{diag_quant_storage_only_call};
-
 import check.quant.guard_a.{
   QuantArithOp,
   QuantCheckReport,
@@ -15,27 +13,16 @@ import check.quant.guard_a.{
   check_quant_scalar_op,
   check_quant_unary_op,
 };
-
 import check.quant.parse_ty.{QuantCarrierType};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, Param};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
-
 import types.quant.fixed.{FixedSpec};
-
 import types.quant.spec.{QuantSpec, quant_spec_is_storage_only};
 
 /// Quant/Fixed signature metadata for one callable declaration.

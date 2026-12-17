@@ -5,9 +5,7 @@
 //! `4_096` distinct-monomial anti-blowup ceiling.
 
 import verify.proof_kernel.expr.{ProofExpr};
-
 import intern.interner.{SymId};
-
 import ds.id.{u32_max};
 
 /// Anti-blowup ceiling on distinct monomials in `#normalizedPolyEq` (`4_096`).

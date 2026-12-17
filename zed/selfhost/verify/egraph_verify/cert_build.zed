@@ -5,9 +5,7 @@
 //! [egraph_cert_with_computed_digest] after the update.
 
 import verify.egraph_verify.codec.{egraph_cert_with_computed_digest};
-
 import verify.egraph_verify.term.{CertNode};
-
 import verify.egraph_verify.types.{
   CertLawFlags,
   CertStep,
@@ -16,7 +14,6 @@ import verify.egraph_verify.types.{
   VarSortEntry,
   law_flags_exact_default,
 };
-
 import hash.digest.{digest_zero};
 
 /// Builds a new [EGraphCert] with the default exact law flags, no secret annotations, no trace witness and no

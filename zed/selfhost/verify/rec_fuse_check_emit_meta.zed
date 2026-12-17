@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_emit.rs
 
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty, value_keypath_empty};
-
 import verify.rec_fuse_check_builder.{
   VerifyCloneScratch,
   VerifyEmitter,
@@ -17,25 +15,15 @@ import verify.rec_fuse_check_builder.{
   scratch_get_r,
   scratch_get_v,
 };
-
 import verify.rec_fuse_check_emit.{collect_kind_children, node_outputs_or_empty};
-
 import verify.rec_fuse_check_types.{RecFuseCheckError, SignatureErr};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.error.{ZirError};
-
 import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.keypath.{KeyStep, ValueKeyPath, keypath_from_steps};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Returns a sentinel `NodeRemapInfo` for unreachable bounds-checked fallbacks.

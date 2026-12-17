@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import hash.blake3.{blake3_hash};
-
 import rt.port_policy.{policy_splitmix64};
 
 /// Hashes [data] with raw BLAKE3 and draws one SplitMix64 output.

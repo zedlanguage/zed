@@ -7,36 +7,23 @@
 //! resolution.
 
 import resolve.deps.ast.{ast_decl, ast_expr, ast_expr_span, ast_stmt, ast_stmt_span};
-
 import resolve.deps.ast_decl.{AstTestCase};
-
 import resolve.deps.ast_expr.{AstExpr};
-
 import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam};
-
 import resolve.deps.intern.{SymId, interner_resolve};
-
 import resolve.model.{Resolution, UfcsResolution, UnitId};
-
 import resolve.scopes_core.{env_in_method, env_lookup_value};
-
 import resolve.suggest.{env_lookup_ufcs_set};
-
 import resolve.suggest_tier.{env_has_non_prelude_value, env_lookup_unit_alias};
-
 import resolve.walk_bind.{
   ctx_bind_nested_value,
   ctx_enter_block_with_local_fns,
   decl_span_or,
   schedule_callable,
 };
-
 import resolve.walk_ctx.{WalkCtx, Work, arena_decl_dot_meta, arena_stmt_dot_meta, ctx_push_error};
-
 import resolve.walk_dot.{ctx_push_stmt_ack_binding, ctx_push_stmt_initial, ctx_step_indexed_def_with_meta};
-
 import resolve.walk_gen.{ctx_push_scoped_bind, ctx_step_loop_expr};
-
 import resolve.walk_push.{
   push_annot_args,
   push_block,
@@ -50,22 +37,16 @@ import resolve.walk_push.{
   push_with,
   wpush,
 };
-
 import resolve.walk_push_gen.{push_display_expr, push_else, push_for, push_lambda_with_pats, push_match};
-
 import resolve.walk_r7.{ctx_try_resolve_grammar_type_receiver, is_store_descriptor_facet};
-
 import resolve.walk_remap.{push_remap};
-
 import resolve.walk_ref.{
   ctx_check_push_target_root,
   ctx_resolve_unit_value_member,
   ctx_resolve_value_ref,
   ctx_step_string_interp,
 };
-
 import resolve.walk_unused.{ctx_mark_overload_set_read};
-
 import span.types.{Span, span_synthetic};
 
 /// Returns a synthetic `AstAnnot` fallback for impossible `#outOfBounds` guards.

@@ -12,29 +12,17 @@ import check.erased.index.{
   index_is_top_impure_sym,
   supplied_struct_fields,
 };
-
 import check.erased.model.{ErasedImpureInfo, SpecContext, erased_sym_str, spec_context_requires_pure};
-
 import check.erased.recv.{infer_receiver_kind, merge_bind_recv_kind};
-
 import check.erased.struct_coerce.{check_param_arg_coercions, check_struct_to_record_coercion};
-
 import check.erased.type_scope.{RecvKind, resolve_type_kind, scoped_struct_get};
-
 import check.erased.walk.arguments.{check_erased_name_read, push_call_arg};
-
 import check.erased.walk.origin.{expr_callable_origin, param_origin};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.expr_ops.{CallArg, Param, RecordField};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Pushes annotation argument expressions under the appropriate [SpecContext].

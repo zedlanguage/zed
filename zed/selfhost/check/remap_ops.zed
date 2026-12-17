@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/remap_ops.rs
 
 import check.remap_filter.{CallbackInput, check_remap_callback};
-
 import check.remap_lit.{
   CollShape,
   check_literal_map_inverse,
@@ -12,39 +11,22 @@ import check.remap_lit.{
   synthesize_identity_cert,
   wrap_atoms,
 };
-
 import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag};
-
 import check.s5b_core.env.{TypeEnv, env_push_diag};
-
 import check.s5b_core.types_base.{RemapMoveKind, RemapPlan, ResolvedCallArg};
-
 import check.witness.{InjectivityCertificate, cert_from_witness, check_key_lambda_indexed};
-
 import check.witness.diag.{build_collision_diag, build_refusal_diag};
-
 import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo, resolved_expr_def};
-
 import domains.injective.{check_injective};
-
 import domains.injective.types.{InjectivityRefusal};
-
 import domains.injective.types_ops.{opt_domain_refusal_none};
-
 import intern.interner.{StringInterner};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_bounded_morphism, arena_set};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
 
 /// Conservation-law verdict for a remap key-mapping witness check.

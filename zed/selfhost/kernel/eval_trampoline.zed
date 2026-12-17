@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-kernel/src/eval_trampoline.rs
 
 import kernel.eval_fold_nested.{step_fold_nested};
-
 import kernel.eval_fold_trampoline.{step_fold_flat};
-
 import kernel.eval_frames.{break_to_frame_result};
-
 import kernel.eval_fuel.{invoke_closure_with_fuel};
-
 import kernel.eval_group_lattice.{start_prim_group, step_group_entry, step_lattice_join, step_lattice_step};
-
 import kernel.eval_hooks.{
   EvalBreakFrameRes,
   EvalHooks,
@@ -24,23 +19,14 @@ import kernel.eval_hooks.{
   call_open_cursor,
   call_step_apply_generator_frame,
 };
-
 import kernel.eval_memo.{session_store_memo_result};
-
 import kernel.eval_par_fork.{apply_dag_schedule_frame, apply_par_fork_frame};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_pop_pure_ctx};
-
 import kernel.eval_types.{CursorPredMode, CursorPredState, Frame};
-
 import kernel.family.{StreamCursor, family_ensure_id, family_is_family_value};
-
 import kernel.family_prims_win.{propagate_two_atoms};
-
 import kernel.fix_tx.{session_fix_pending_atom, session_in_fix_discovery, value_contains_fix_pending};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{ValId, val_get, val_is_atom};
 
 /// Maps a [CursorPredMode] to its corresponding [Prim].

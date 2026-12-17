@@ -10,21 +10,13 @@
 //! - `bench_alloc_val_cache_key`: `O(n)` `val_cache_key` compound tuple serialization
 
 import intern.interner.{interner_new};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.keypath.{KeyStep, keypath_from_steps, keypath_show};
-
 import kernel.keypath_diag.{format_value_diag};
-
 import kernel.lineage_key.{keypath_struct_key};
-
 import kernel.prim_str.{decode_utf8_strict};
-
 import kernel.reduce.{fold_concat_strings};
-
 import kernel.unicode_norm.{normalize_str};
-
 import kernel.value_types.{ValId, val_arena_new, val_i64, val_str, val_tuple};
 
 /// Benchmark constants for deterministic ASCII byte generation.

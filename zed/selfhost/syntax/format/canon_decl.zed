@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_decl.rs
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
-import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_stmt};
-
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt};
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{Decl, ImportKind, StructField, TestCase, TypeParamDecl};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.side.{arena_import_pin_annot, arena_struct_grammar};
-
 import syntax.ast.spec_meta.{StructLaw};
-
 import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_struct_laws};
-
 import syntax.format.canon_core.{
   CanonFmt,
   canon_begin_frame,
@@ -47,14 +37,12 @@ import syntax.format.canon_core.{
   canon_push_ty,
   canon_push_type_param_decls,
 };
-
 import syntax.format.canon_decl_spec.{
   canon_expand_emit,
   canon_expand_spec_decl,
   canon_push_decl_proof_trailers,
   canon_push_struct_law,
 };
-
 import syntax.format.canon_dot_assign.{
   canon_push_decl_bind_aware,
   canon_push_decl_indexed_aware,
@@ -64,13 +52,9 @@ import syntax.format.canon_dot_assign.{
   canon_push_stmt_initial_aware,
   canon_push_stmt_push_aware,
 };
-
 import syntax.format.canon_items.{canon_push_annot, canon_push_decl_params, canon_push_type_args};
-
 import syntax.format.prec.{starts_with_block_of};
-
 import syntax.format.prec_lead.{annot_decl_expr_needs_parens};
-
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
 
 /// Entry inside a struct body: either a field or an interleaved law.
@@ -85,6 +69,33 @@ local struct_field_span(field: StructField) -> Span = match field {
   #import(imp) -> imp.span,
 };
 
+/// Returns `true` when [id] is an `#import` declaration (unwrapping any `#annotated`).
+local canon_is_import_decl(arena: AstArena, id: DeclId) -> bool {
+  loop {
+    initial cur = id;
+    initial done = false;
+    initial .res = false;
+    while !done;
+    match arena_decl(arena, cur) {
+      #none -> {
+        done' = true;
+      },
+      decl -> match decl {
+        #import(_) -> {
+          res' = true;
+          done' = true;
+        },
+        #annotated(an) -> {
+          cur' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+    };
+  }.res
+}
+
 /// Schedules all top-level declarations and trailing comments onto `c.pending`.
 ///
 /// Mirrors `CanonFmt::expand_module`.
@@ -93,6 +104,7 @@ canon_expand_module(c: CanonFmt, decls: [DeclId]) -> CanonFmt {
     initial .cur = c;
     while idx < decls.len;
     decl = decls[idx] else #outOfBounds -> -1;
+    prev = if idx > 0 then (decls[idx - 1] else #outOfBounds -> -1) else -1;
     sp_pair = match arena_decl_span(cur.arena, decl) {
       #none -> (u32_max(), u32_max()),
       sp -> (sp.start.raw, sp.end.raw),
@@ -104,7 +116,9 @@ canon_expand_module(c: CanonFmt, decls: [DeclId]) -> CanonFmt {
         sp -> sp.start.raw,
       }
     } else { u32_max() };
-    ca = canon_push_drain_leading(cur, start, idx > 0, #none, false);
+    packed_import = idx > 0 && canon_is_import_decl(cur.arena, prev) && canon_is_import_decl(cur.arena, decl);
+    c0 = if packed_import then canon_push_hard_line(cur) else cur;
+    ca = canon_push_drain_leading(c0, start, idx > 0 && !packed_import, #none, false);
     cb = canon_push_decl(ca, decl);
     cur' = canon_push_drain_trailing(cb, end, next_start, true);
   }.cur;

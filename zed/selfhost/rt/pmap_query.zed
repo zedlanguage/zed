@@ -1,13 +1,9 @@
 //! Mirrors: crates/zed-rt/src/pmap.rs
 
 import rt.heap_coll.{heap_is_unique_ptr};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pmap_node.{PathStep, heap_pmap_cmp_key, heap_pmap_node_read};
-
 import rt.word.{Word};
 
 /// Result of tracing an AVL descent path from root toward a target key.

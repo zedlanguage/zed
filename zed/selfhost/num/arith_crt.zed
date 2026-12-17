@@ -5,11 +5,8 @@
 //! immediately, and reduces via an iterative bottom-up balanced binary tree of pairwise `crt` merges.
 
 import num.arith.{CrtPair, crt};
-
 import num.error.{NumError, Ord, ord_is_gt, ord_then};
-
 import num.int.{int_bit_len, int_cmp, int_eq, int_is_positive, int_one, int_zero};
-
 import num.int.ops.{int_mod_floor_nonzero};
 
 /// Canonical `(modulus, rem)` ordering comparator used to make [crt_many] permutation-invariant.

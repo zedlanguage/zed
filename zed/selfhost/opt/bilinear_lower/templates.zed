@@ -9,9 +9,7 @@
 //! - Every accumulator array update preserves Perceus `RC=1` linear ownership.
 
 import ds.id.{fill_ints, set_int};
-
 import opt.bilinear_lower.num_ext.{int_div_exact_floor};
-
 import opt.bilinear_lower.templates_data.{
   de_groote_quat_8mul_cert,
   gauss_complex_cert,
@@ -19,11 +17,8 @@ import opt.bilinear_lower.templates_data.{
   strassen_winograd_2x2_cert,
   toom_cook_3way_cert,
 };
-
 import opt.bilinear_lower.types.{BilinearCertReport, BilinearLowerError, BilinearSchemeKind};
-
 import verify.bilinear.{verify_bilinear_cert};
-
 import verify.bilinear.types.{BilinearCert, BilinearError, FactorEntry};
 
 /// Returns the checked-in exact-integer `BilinearCert` template for [scheme].

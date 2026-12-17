@@ -5,9 +5,7 @@
 //! vertices.
 
 import ds.graph.{DiGraph, digraph_from_edges};
-
 import ds.id.{NodeId, node_id};
-
 import ds.topo.{topo_sort};
 
 /// Converts a `ds.id.NodeId` vertex list to raw local positions.

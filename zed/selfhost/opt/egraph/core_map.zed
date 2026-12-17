@@ -12,11 +12,8 @@
 //! per rehash.
 
 import opt.egraph.node.{ENode, enode_empty};
-
 import opt.egraph.node_ops.{enode_eq, enode_hash_key};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
 
 /// Open-addressed slot state tags.

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export/header_layout.rs
 
 import codegen.c_abi.layout.{LayoutCache, layout_cache_get, solve_all_layouts};
-
 import codegen.c_abi.target.{AbiStandard, CAbiTarget, align_up_checked, checked_add_u64};
-
 import codegen.c_abi.types.{
   CTypeArena,
   FieldLayout,
@@ -18,9 +16,7 @@ import codegen.c_abi.types.{
   c_type_arena_new,
   layout_attr_default,
 };
-
 import codegen.ffi_export.spec.{ExportManifest, ExportedFnPlan, FfiExportError, export_param_plain};
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Returns the static assertion keyword (`_Static_assert` for C11, `static_assert` for C++11).

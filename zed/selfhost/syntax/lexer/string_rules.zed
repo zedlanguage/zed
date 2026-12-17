@@ -8,13 +8,9 @@
 //! recorded line start once and reads at most the line's leading whitespace plus one byte, so it is `O(n)`.
 
 import span.types.{FileId};
-
 import syntax.error.{SyntaxError};
-
 import syntax.error_payload.{SyntaxErrorInvalidStringIndent};
-
 import syntax.lexer.scanner.{make_span, utf8_char_at, is_line_break};
-
 import syntax.lexer.string_dedent.{analyze_triple_dedent, is_space_or_tab, range_starts_with};
 
 /// Reports content lines of a closed `"""` literal that do not start with the closing-line indentation.

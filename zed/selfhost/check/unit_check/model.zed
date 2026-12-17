@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/unit_check/model.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.unit_check.model_a.{
   QuantityType,
   UnitCheckEnv,
@@ -13,21 +12,13 @@ import check.unit_check.model_a.{
   unit_env_format_base,
   unit_env_format_diag,
 };
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, RepairSafety, TextEdit};
-
 import domains.units.expand.{reg_resolve_text};
-
 import domains.units.ext_intern.{StringInterner, SymId};
-
 import domains.units.ext_rat.{Rat, rat_from_int, rat_new};
-
 import domains.units.types.{GradedUnit, Unit, UnitError, unit_eq};
-
 import domains.units_affine.types.{ConstNumericVal, NumericKind};
-
 import span.types.{Span};
 
 /// Call/binding site requesting implicit lossless argument rescaling (`§4.7`).

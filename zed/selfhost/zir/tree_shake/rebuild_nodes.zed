@@ -5,13 +5,9 @@
 //! remap_dag_schedule_kind, remap_else_handle, remap_or_insert_const, copy_value_span, copy_live_region_span)
 
 import zir.error.{ZirError};
-
 import zir.ir.{Node, ZirModule, zir_else_arms, zir_module_new, zir_region_pool_slice};
-
 import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, ForkMode, IdSpan, NodeKind, id_span_in_bounds, id_span_new};
-
 import zir.tree_shake.tables.{
   RemapTables,
   remap_region,
@@ -19,9 +15,7 @@ import zir.tree_shake.tables.{
   remap_tables_live_region,
   remap_value,
 };
-
 import span.types.{span_synthetic};
-
 import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
 
 /// Result of remapping one node kind: `(new_kind, const_remap, shaken)`.

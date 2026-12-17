@@ -11,17 +11,11 @@
 //! Push order is exactly the Rust order, and each helper is linear in the lengths of the lists it compares.
 
 import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_is_erased_param};
-
 import syntax.ast.decl_item.{Decl, InterfaceMember};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.spec_meta.{StructLaw};
-
 import syntax.ast_eq.ctx.{
   EqCtx,
   EqTask,
@@ -32,9 +26,7 @@ import syntax.ast_eq.ctx.{
   ctx_sym_eq,
   ctx_sym_slice_eq,
 };
-
 import syntax.ast_eq.decl_push.{ctx_push_decl_params, ctx_push_type_param_decls};
-
 import syntax.ast_eq.expr_push.{ctx_push_expr_call_args, ctx_push_expr_slice};
 
 /// Compares two `without` expressions.

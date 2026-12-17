@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call/plan.rs
 
 import codegen.c_abi.classify.{classify_call_abi};
-
 import codegen.c_abi.emit_cg.{compute_call_abi_digest};
-
 import codegen.c_abi.layout.{LayoutCache};
-
 import codegen.c_abi.target.{is_valid_alignment};
-
 import codegen.c_abi.types.{CTypeArena, c_type_arena_get};
-
 import codegen.ffi_call.error.{FfiCallError};
-
 import codegen.ffi_call.plan_digest.{compute_foreign_call_digest};
-
 import codegen.ffi_call.plan_types.{
   CallEpilogueOp,
   CallPrologueOp,
@@ -29,11 +22,8 @@ import codegen.ffi_call.plan_types.{
   param_marshaling_involves_handle,
   return_marshaling_involves_handle,
 };
-
 import codegen.s1_core.str_util.{is_ascii_alnum, is_c_ident_start};
-
 import hash.digest.{digest_zero};
-
 import zir.arr.{sort_dedup_ints};
 
 /// Validates a C identifier (optionally allowing `-` and `.` for library/thread tags).

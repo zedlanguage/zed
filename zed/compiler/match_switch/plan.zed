@@ -3,9 +3,7 @@
 //! (`zed/compiler/match_switch/plan.zed`), bound onto `libzed.core.ds`.
 
 import libzed.core.ds as lds;
-
 import match_switch.lut.{ms_arm_word_tag, ms_try_pack_lut};
-
 import match_switch.model.{
   MsPattern,
   MsSwitchInput,

@@ -5,7 +5,6 @@
 //! `$O((V + E) \alpha(V, E))$` with explicit iterative path compression and flat intrusive buckets.
 
 import ds.graph.{DiGraph};
-
 import ds.id.{NodeId, fill_ints, iota_ints, set_int};
 
 /// Balanced Lengauer-Tarjan link-eval forest state (1-indexed `1..=k`, `0` = null).

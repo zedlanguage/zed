@@ -17,7 +17,6 @@ import verify.fptaylor.dyadic.{
   dyadic_to_rat_hi,
   dyadic_to_rat_lo,
 };
-
 import verify.fptaylor.dyadic_base.{
   Dyadic,
   dyadic_abs,
@@ -31,11 +30,8 @@ import verify.fptaylor.dyadic_base.{
   dyadic_overflow,
   dyadic_zero,
 };
-
 import verify.fptaylor.interval.{rat_iv_cos, rat_iv_exp, rat_iv_log, rat_iv_sin, rat_iv_sqrt};
-
 import verify.fptaylor.interval_base.{RatInterval};
-
 import verify.fptaylor.model.{DivZeroErr, FpTaylorError, overflow_err};
 
 /// Outward-rounded dyadic interval `[lo, hi]` with $lo \le hi$.

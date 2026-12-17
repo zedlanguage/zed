@@ -14,11 +14,8 @@ import check.cost_check.expr.{
   size_var_cmp,
   size_var_eq,
 };
-
 import num.error.{ord_to_int};
-
 import num.int.{int_cmp};
-
 import num.rat.{Rat, rat_cmp, rat_is_positive, rat_one, rat_sub, rat_zero};
 
 /// Looks up the exponent of [v] in sorted `(SizeVar, int)` array [pairs] via binary search.

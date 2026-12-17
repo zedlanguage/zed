@@ -3,7 +3,6 @@
 //! (`zed/lib/net/websocket.zed`, `PortCaps = []`).
 
 import net.http1.{http1_find_header};
-
 import net.http_types.{
   ByteSpan,
   HttpRequestView,

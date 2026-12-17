@@ -18,23 +18,14 @@ import kernel.coll_store.{
   coll_store_pmap_root,
   coll_store_val_pmap,
 };
-
 import kernel.error.{BuiltinAtoms, KernelError, OptInterner};
-
 import kernel.interval_set.{eval_interval_set_binary};
-
 import kernel.pmap.{pmap_build_from_sorted, pmap_get, pmap_insert, pmap_remove, pmap_to_entries};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_coll_sort.{val_family_get, val_family_new};
-
 import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
-
 import kernel.value_ord_traits.{val_cmp};
-
 import kernel.value_types.{
   FamilyEntry,
   ValArena,
@@ -48,11 +39,8 @@ import kernel.value_types.{
   val_int,
   val_is_atom,
 };
-
 import num.error.{ord_is_eq, ord_is_lt};
-
 import num.int.{int_add, int_from_zed};
-
 import num.int.convert.{int_to_i64};
 
 /// Result of resolving or building a `PMap` root inside [CollStore].

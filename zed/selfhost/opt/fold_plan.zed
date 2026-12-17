@@ -12,7 +12,6 @@
 //! - [fold_plan_digest] emits the exact framed BLAKE3 digest under `Domain::Zir` (`tag = 0xF0`).
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
 
 /// Element carrier of a reduction (`crate::fold_plan::FoldCarrier`).

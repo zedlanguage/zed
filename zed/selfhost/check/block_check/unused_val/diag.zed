@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/block_check/unused_val/diag.rs
 
 import check.block_check.diags.{push_verified_repair, set_primary_label};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_push_diag};
-
 import diag.dot_assign_repairs.{W_UNUSED_VALUE, repair_discard_unused_expr, repair_insert_leading_dot};
-
 import diag.model.{DiagDoc, diag_warning};
-
 import diag.repair.{TextEdit, repair_multi, repair_single, repair_with_safety};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.source_file.{utf8_byte_slice};
-
 import span.types.{BytePos, Span, span_new};
-
 import syntax.ast.ids.{ExprId};
 
 /// ASCII byte for left parenthesis (`(`).

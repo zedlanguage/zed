@@ -8,13 +8,9 @@
 //! Mirrors: crates/zed-zir/src/patch_dynamic_eval.rs
 
 import zir.patch.{DynamicPatchSpec, PatchOpKind, PatchPlan};
-
 import zir.patch_dynamic.{DynamicDeltaEntry, dynamic_patch_spec_validate_delta_len};
-
 import zir.patch_eval.ordered.{ordered_map_entries};
-
 import zir.patch_eval.{PatchEvalInput, PatchEvalRes, PatchEvalResult};
-
 import zir.patch_eval.val.{
   EvalMapEntry,
   EvalSeqEntry,
@@ -23,11 +19,8 @@ import zir.patch_eval.val.{
   checked_i64_add,
   patch_eval_atom_overflow,
 };
-
 import zir.patch_validate.{validate_patch_plan};
-
 import zir.patch_validate.error.{patch_eval_err};
-
 import zir.arr.{sort_dedup_ints};
 
 /// Pure dynamic `#update` kernel signature `(old_val, payload) -> PatchEvalVal`.

@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/retained_port/planner.rs
 
 import hash.blake3.{blake3_hash};
-
 import rt.memo.framing.{push_le_bytes, str_to_utf8_bytes};
-
 import rt.retained_port_types.{
   PortRetentionAction,
   PortRetentionDecision,
@@ -16,7 +14,6 @@ import rt.retained_port_types.{
   join_port_stratum,
   port_action_immediate,
 };
-
 import rt.word_atoms.{u64_max};
 
 /// Retained-port admission reject tags, PPM scale, and wire field widths.

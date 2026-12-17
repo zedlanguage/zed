@@ -4,22 +4,16 @@
 //! Mirrors: crates/zed-check/src/elab/lower_ty.rs
 
 import domains.product.{IntDomain};
-
 import intern.interner.{SymId};
-
 import num.rat.{Rat};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
-
 import zir.facts.{DomainSummary, EdgeFact, ZirType};
-
 import check.elab.block_elab.ty_cache.{
   dedup_zir_union,
   int_domain_to_summary,
   lower_type_to_edge_fact_dag,
   pick_inter_representative,
 };
-
 import check.s4_core.util.{parse_rat_lit, unescape_string_lit};
 
 /// Translates semantic [root] into an explicit `EdgeFact` carrying runtime representation (`ZirType`) and

@@ -9,7 +9,6 @@
 //! three-address AArch64 operand handling, and `8 B`/`16 B` spill layout with Win64 `32 B` shadow space.
 
 import consts.{ABI_GEOM, NO_REG, RA_PACK};
-
 import reg_model.{
   ArchRegModel,
   arch_fixed_clobber_mask,
@@ -19,7 +18,6 @@ import reg_model.{
   arch_is_destructive_op,
   arch_vec_is_allocatable,
 };
-
 import regalloc_heap.{
   SpillLayout,
   build_phys_to_slot,
@@ -31,7 +29,6 @@ import regalloc_heap.{
   range_hits_sorted,
   spill_slot_offset,
 };
-
 import util.{fill_i, gi, mask_has, mask_set, si};
 
 /// Flat-arena SSA interval & constraint program consumed by [wimmer_franz_alloc].

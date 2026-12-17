@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/gen/single_write/writes.rs
 
 import check.gen.single_write.diag.{emit_duplicate_write, emit_redundant_self_assign};
-
 import check.gen.single_write.env.{WriteDelta, we_contains, we_record_write};
-
 import check.gen.single_write.lattice.{ConflictCause, canonical_primed_sym, mut_receiver_info};
-
 import check.gen.single_write.state.{
   BindWriteFrame,
   InnerLoopFrame,
@@ -16,21 +13,13 @@ import check.gen.single_write.state.{
   PushWriteFrame,
   lt_is_active_var,
 };
-
 import check.s3_core.env.{rv_expr_resolution};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span, arena_stmt_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Updates `inner_frames[idx]` in place (`RC=1` safe).

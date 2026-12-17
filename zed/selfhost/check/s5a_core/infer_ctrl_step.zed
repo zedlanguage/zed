@@ -2,7 +2,6 @@
 //! (`s5a_core.infer_ctrl_step`).
 
 import check.arrow_names.expr_shapes.{prepare_call_arg_expectations, set_expected_method_arg_shapes};
-
 import check.env.tx_ops.{
   type_env_begin_tx,
   type_env_mark_unreachable,
@@ -10,11 +9,8 @@ import check.env.tx_ops.{
   type_env_rollback_branch_narrowings,
   type_env_set_expr_type,
 };
-
 import check.failure.{bind_pat_type};
-
 import check.infer_call.{finish_call_step, finish_lambda_env};
-
 import check.infer_ctrl.{
   check_if_cond_ty,
   finish_bind_stmt,
@@ -22,13 +18,9 @@ import check.infer_ctrl.{
   finish_if_else_step,
   finish_return_stmt,
 };
-
 import check.infer_else.{enter_else_arm_step, finish_else_chain, split_top_level_atoms};
-
 import check.infer_lambda_inter.{LambdaInterFrame, finish_lambda_inter_branch_env};
-
 import check.infer_local_decl.{finish_local_fn_inferred, prepare_local_decl};
-
 import check.s5a_core.infer_step.{
   InferStep,
   infer_collect_arg_meta,
@@ -36,37 +28,21 @@ import check.s5a_core.infer_step.{
   infer_pop_one,
   infer_push_call_args,
 };
-
 import check.s5a_core.types.{CallableFrame, CheckInputs, CheckMode, FnContext, ResolvedCallArg, TypeEnv};
-
 import check.s5a_core.types_ops.{callable_frame_new};
-
 import check.typed_holes.{finish_bind_hole_if_any, lower_bind_ann_or_hole, record_type_hole};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import check.diag.{E_NON_EXHAUSTIVE_MATCH};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import diag.model.{diag_error};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat, arena_stmt, arena_stmt_span};
-
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId, PatId, StmtId};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.union.pat.{PatArena, PatNode, pat_alloc, pat_arena_new};
-
 import types.union.tracker_state.{MatchTracker};
-
 import types.union_tracker.{tracker_check_arm, tracker_empty, tracker_is_exhaustive, tracker_new};
 
 /// Dispatches statement, block, `if`/`else`, `else`-chain, `match`, lambda, and call completion steps.

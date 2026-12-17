@@ -6,9 +6,7 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_euler.rs
 
 import zir.arr.{contains_int, get_int, slice_ints};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_arith.{
   zir_empty_node,
   zir_empty_region,
@@ -16,9 +14,7 @@ import verify.termination_zir_arith.{
   zir_outputs_or_empty,
   zir_regions_or_empty,
 };
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ops.{ConstVal, IdSpan, PrimOp};
 
 /// One `(vid, is_nonzero)` entry mapping an integer constant SSA value to its phase flag.

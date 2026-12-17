@@ -1,13 +1,9 @@
 //! Differential probe support for `term`, `term_prim`, `term_hash`, `analysis`, and `error`.
 
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_intern, interner_new};
-
 import kernel.analysis.{collect_pattern_bindings, free_vars};
-
 import kernel.error.{kernel_error_display, opt_interner_some};
-
 import kernel.term.{
   KernelDagChunk,
   MatchArm,
@@ -17,13 +13,9 @@ import kernel.term.{
   term_alloc,
   term_arena_new,
 };
-
 import kernel.term_hash.{term_node_digest, term_node_digest_with_interner};
-
 import kernel.term_prim.{prim_debug_name, prim_is_associative_fold, prim_is_coll_prim, prim_is_r3_prim};
-
 import kernel.tests.probe_fold.{probe_str_bytes};
-
 import kernel.value_types.{val_arena_new, val_atom_payload, val_i64, val_tuple};
 
 /// Builds `let x = lit(a) in (\y -> (x + y) + z)` under variable names `(nx, ny, nz)`.

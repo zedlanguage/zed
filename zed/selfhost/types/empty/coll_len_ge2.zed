@@ -9,17 +9,11 @@
 //! Mirrors the length-at-least-2 rule of `crates/zed-types/src/empty_coll.rs`.
 
 import domains.core_num.{default_crt_max_bits};
-
 import domains.interval.{iv_as_singleton, iv_hi, iv_lo};
-
 import domains.product.{IntDomain, idom_is_subset_of};
-
 import types.arena_node.{TypeArena};
-
 import types.arena_repr.{clip_int_domain_ge, nonneg_int_domain};
-
 import types.dnf.domain_parts.{int_domain_meet};
-
 import types.empty.coll_parts.{
   ArrayParts,
   UnaryFnParts,
@@ -27,13 +21,9 @@ import types.empty.coll_parts.{
   elem_covered_node,
   unary_fn_empty,
 };
-
 import types.empty.fast_classify.{classify_fn_param_len};
-
 import types.empty.goal.{GoalNode, GoalPool, SchedOut, SchedRes, goal_alloc};
-
 import types.empty.goal_build.{goal_all_nodes, goal_any_rev, goal_not};
-
 import types.empty.states.{
   ArrayCand,
   ArrayPartitionState,
@@ -42,7 +32,6 @@ import types.empty.states.{
   opt_int_none,
   opt_int_some,
 };
-
 import types.error.{TypeRefusal};
 
 /// Loop state of `collect_len_ge2_negs`.

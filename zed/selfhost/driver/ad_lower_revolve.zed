@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/ad_lower.rs
 
 import driver.s2_core.types.{DriverError};
-
 import zir.ad_vjp.theta_revolve.{revolve_beta, revolve_min_reps, revolve_opt_split};
-
 import zir.linalg_ad_meta.{ZirAdSite};
 
 /// Griewank-Walther Revolve checkpoint schedule verification summary.

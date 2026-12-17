@@ -1,13 +1,9 @@
 //! Mirrors: crates/zed-rt/src/objects.rs
 
 import rt.heap.{heap_alloc_raw, heap_header, heap_retain_live};
-
 import rt.heap_coll.{heap_expect_slot_tag};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_word_from_ptr, len_to_u32, rc_header_new};
-
 import rt.heap_tags.{RtErr, RtError, obj_tag_array, obj_tag_tuple};
-
 import rt.word.{Word, word_is_scalar, word_unit};
 
 /// Validates that every heap pointer inside [items] refers to a live slot in [heap].

@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-check/src/remap.rs
 
 import ds.id.{set_int};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.source_file.{utf8_byte_slice};
-
 import span.types.{span_int_to_dec};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// ASCII `'-'` byte code.

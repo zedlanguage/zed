@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws4_tests.rs
 
 import intern.interner.{interner_intern, interner_new};
-
 import verify.fuse_check.analyze_loop_uses.{acc_used_only_at_sites};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.law_replay.error.{law_replay_context_strict, law_replay_context_with_port_policy};
-
 import verify.law_replay.guards.{guard_compose_certs, guard_proved_nonzero_int, guard_static_failure_atom};
-
 import verify.law_replay.index.{replay_index_build};
-
 import verify.law_replay.monoid.{check_port_commutation};
-
 import verify.law_replay.r3_cov_laws_helpers.{
   TestBuild,
   bit_if,
@@ -52,17 +45,11 @@ import verify.law_replay.r3_cov_laws_helpers.{
   tb_results,
   tb_theta,
 };
-
 import zir.arr.{contains_int, get_int};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.hash.util.{default_node};
-
 import zir.ir_ops.{ElseArm, id_span_new};
-
 import zir.keypath.{keypath_from_steps, origin_synthetic, value_keypath_derived};
-
 import zir.validate.{validate_module};
 
 /// Verifies `acc_used_only_at_sites` across `LoadParam(1)`, `#elseHandle` forwarding, and OOB region.

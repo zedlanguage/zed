@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-kernel/src/family_queries.rs
 
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{
   EvalBreakIntRes,
   EvalBreakValRes,
@@ -15,17 +14,11 @@ import kernel.eval_hooks.{
   call_next_cursor_item,
   call_open_cursor,
 };
-
 import kernel.eval_state.{EvalSession, session_alloc_val};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{StreamCursor, family_get, family_is_unbounded};
-
 import kernel.pmap.{pmap_last, pmap_len};
-
 import kernel.value_ord_sort.{canonical_last_entry};
-
 import kernel.value_types.{
   FamilyId,
   ValId,
@@ -34,9 +27,7 @@ import kernel.value_types.{
   int_range_len,
   val_variant_rank,
 };
-
 import num.error.{ord_is_lt};
-
 import num.int.{Int, int_cmp, int_from_zed, int_sub, int_zero};
 
 /// Monomorphic optional exact `Int`.

@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/descent/loops/variant_linear.rs
 
 import check.descent.annots.{parse_int_lexeme};
-
 import check.descent.loops.variant_fp.{cond_fingerprint};
-
 import domains.core_num.{floor_div};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.gen.{is_primed_name};
-
 import syntax.ast.ids.{ExprId};
 
 /// Exact integer linear combination `const_term + sum (coeff * key)`.

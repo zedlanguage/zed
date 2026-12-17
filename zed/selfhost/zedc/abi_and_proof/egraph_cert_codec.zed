@@ -5,15 +5,10 @@
 //! (envelope, hex codec, bundle digest, JSON I/O).
 
 import diag.text_util.{hex_nibble_lower};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import syntax.format.text_util.{join_balanced, str_strip_suffix};
-
 import verify.egraph_verify.types.{EGraphCert};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_obj,
@@ -25,9 +20,7 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_as_usize, json_get, json_node};
-
 import zedc.lsp_json_parse.{parse_json};
 
 /// Canonical schema version for the sibling `EGraphCert` proof artifact.

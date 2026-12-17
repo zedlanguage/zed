@@ -6,11 +6,8 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist.rs.
 
 import opt.cross_fn_fuse_ir.role_scan.{is_empty_array_make};
-
 import opt.cross_fn_fuse_ir.hoist_consumer.{collect_exclusive_consumers};
-
 import opt.cross_fn_fuse_ir.hoist_emit.{rewrite_producer_with_consumers};
-
 import opt.cross_fn_fuse_ir.ir_util.{
   collect_subtree_regions,
   compute_subtree_uses,
@@ -22,9 +19,7 @@ import opt.cross_fn_fuse_ir.ir_util.{
   region_pool_list,
   topo_reorder_region,
 };
-
 import opt.cross_fn_fuse_ir.simplify.{simplify_region_tree};
-
 import opt.cross_fn_fuse_ir.types.{
   ArrayPushProducer,
   BINOP_ARITY,
@@ -40,11 +35,8 @@ import opt.cross_fn_fuse_ir.types.{
   default_guarded_outer,
   hoist_stats_empty,
 };
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns `true` iff region subtree [root] contains no `#arrayGet` node (source-free / range generator such

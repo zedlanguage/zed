@@ -14,7 +14,6 @@ import gguf_wire.{
   gguf_parse_tensor_info,
   gguf_zero_pad,
 };
-
 import num.{get_int};
 
 /// Auto-total map of GGUF v3 header size and 64-bit FNV-1a checksum constants.

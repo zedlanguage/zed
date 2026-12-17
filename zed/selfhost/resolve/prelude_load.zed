@@ -15,22 +15,16 @@
 //! per-unit addresses. Exact source-to-AST prelude hashing depends on the Wave-2 `zed-syntax` port.
 
 import hash.digest.{Digest};
-
 import resolve.deps.arr.{get_str};
-
 import resolve.deps.intern.{StringInterner, interner_new};
-
 import resolve.deps.mini_parse.{parse_top_header_module};
-
 import resolve.export_hash.{compute_unit_export_address};
-
 import resolve.prelude_load_core.{
   LoadedPrelude,
   PreludeUnitData,
   collect_decl_names,
   compute_prelude_bundle_hash,
 };
-
 import span.types.{FileId};
 
 /// Largest `u32` value; Rust `saturating_add` on `FileId` clamps here.

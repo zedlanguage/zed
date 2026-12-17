@@ -20,7 +20,6 @@ import diag.bag.{
   diag_bag_sort_and_dedup,
   diag_bag_warning_count,
 };
-
 import diag.diag_catalog.{
   RuleCatalog,
   all_rules,
@@ -30,7 +29,6 @@ import diag.diag_catalog.{
   rule_catalog_lookup_idx,
   rule_catalog_new,
 };
-
 import diag.diag_catalog_index.{
   RuleIndex,
   rule_index_from_codes,
@@ -40,14 +38,12 @@ import diag.diag_catalog_index.{
   rule_index_len,
   rule_index_lookup,
 };
-
 import diag.diag_catalog_types.{
   RuleExplain,
   rule_explain_render_json,
   rule_explain_render_plain,
   rule_explain_repair_hint,
 };
-
 import diag.dot_assign_repairs.{
   E_BLOCK_BARE_WITH_EXPOSED,
   E_BRANCH_EXPOSED_MISMATCH,
@@ -75,7 +71,6 @@ import diag.dot_assign_repairs.{
   repairs_if_then_missing_else,
   repairs_missing_semi_before_dot_bind,
 };
-
 import diag.fix_plan.{
   DiagnosticFixPlan,
   FixPlanEntry,
@@ -85,7 +80,6 @@ import diag.fix_plan.{
   fix_plan_render_json,
   fix_plan_render_plain,
 };
-
 import diag.model.{
   DerivationStep,
   DiagCode,
@@ -120,13 +114,9 @@ import diag.model.{
   severity_as_str,
   target_blocker_to_diag,
 };
-
 import diag.render_json.{render_json, render_json_batch};
-
 import diag.render_sections.{RenderStyle};
-
 import diag.render_text.{render, render_ansi, render_ansi_batch, render_plain, render_plain_batch};
-
 import diag.repair.{
   DiagError,
   Repair,
@@ -144,11 +134,8 @@ import diag.repair.{
   repair_single,
   repair_with_safety,
 };
-
 import span.source.{SourceMap, source_map_new};
-
 import span.types.{BytePos, FileId, Span, file_id_synthetic, span_new, span_synthetic};
-
 import diag.target_blocker.{
   E_TARGET_BLOCKED,
   TargetBlocker,
@@ -160,7 +147,6 @@ import diag.target_blocker.{
   target_blocker_stage_parse,
   target_blocker_with_required_mode,
 };
-
 import diag.unicode_width.{UNICODE_WIDTH_VERSION, display_cell_width};
 
 /// Fixture shared by the self-checks: a multi-section diagnostic over a one-line source file.

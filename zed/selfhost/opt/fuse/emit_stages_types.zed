@@ -8,17 +8,11 @@
 //! - [lookup_mapped] checks the local clone map first and falls back to `batch_resolve`.
 
 import opt.fuse.analyze_types.{CountedLoop};
-
 import opt.laws.clone.{set_region_results};
-
 import opt.laws.clone_ctx.{map_or_resolve};
-
 import opt.laws.index_batch.{RewriteBatch};
-
 import opt.laws.index_emit.{batch_create_region};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// One producer stage in a vertical fusion pipeline ordered from source to consumer (`ProducerStage`).

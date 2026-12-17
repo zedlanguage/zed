@@ -10,11 +10,8 @@
 //! - `ThetaApp(Map)` restores `cur.key = cur.idx` because dense array outputs are keyed `0..len-1`.
 
 import opt.fuse.analyze_types.{CountedLoop, FilterMapShape};
-
 import opt.fuse.emit_common.{emit_step_advance, emit_two_branch_gamma, eval_lambda_in_region};
-
 import opt.fuse.emit_stages_ext.{emit_flat_map_stage, emit_reindex_key};
-
 import opt.fuse.emit_stages_types.{
   FlatMapFrame,
   OpenFrame,
@@ -24,23 +21,14 @@ import opt.fuse.emit_stages_types.{
   lookup_mapped,
   open_filter_branches,
 };
-
 import opt.fuse.emit_terminal.{TerminalBuilder, emit_terminal_step};
-
 import opt.laws.clone.{inline_region_filtered, inline_region_filtered_with_map, set_region_results};
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.index_batch.{RewriteBatch};
-
 import opt.laws.index_emit.{batch_emit_node, batch_emit_prim};
-
 import span.types.{Span};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Output returned by [emit_pipeline_body] and frame-unwinding helpers.

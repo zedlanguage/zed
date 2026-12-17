@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/inexact/lattice.rs
 
 import num.error.{Ord, ord_is_gt};
-
 import num.rat.{Rat, rat_cmp, rat_is_zero, rat_to_string, rat_zero};
-
 import span.types.{Span};
 
 /// Returns `true` iff ordering [o] is `#lt` or `#eq`.

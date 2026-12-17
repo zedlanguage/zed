@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/simd.rs
 
 import codegen.s3_core.abi.{OptLevel};
-
 import codegen.s3_core.clif_ir.{ir_module_new};
-
 import codegen.simd.emit_simd.{
   CompiledSimdKernel,
   compile_simd_kernel,
@@ -13,7 +11,6 @@ import codegen.simd.emit_simd.{
   inspect_simd_kernel_codegen,
   lower_simd_plan_into_module,
 };
-
 import codegen.simd.exec.{
   exec_axpy_int,
   exec_fastdiv_loop,
@@ -23,14 +20,12 @@ import codegen.simd.exec.{
   exec_stencil_1d_int,
   exec_unsigned_bounds_read,
 };
-
 import codegen.simd.plan.{
   SimdCodegenInspection,
   SimdKernelPlan,
   simd_kernel_plan_new,
   simd_kernel_plan_validate,
 };
-
 import codegen.simd.reference.{
   eval_axpy_ref_i64,
   eval_canonical_tree_reduce_ref_i64,
@@ -38,7 +33,6 @@ import codegen.simd.reference.{
   eval_slp_ref_i64,
   eval_stencil_1d_ref_i64,
 };
-
 import codegen.simd.types.{
   FastDivParams,
   SimdKernelOp,
@@ -47,7 +41,6 @@ import codegen.simd.types.{
   fast_div_params_eval_ref,
   fast_div_params_validate,
 };
-
 import codegen.strategy.targets.{TargetKind};
 
 /// Builds and validates a [SimdKernelPlan] against `target_profile(target)`.

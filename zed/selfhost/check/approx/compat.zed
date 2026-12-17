@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/approx/compat.rs
 
 import check.approx.compat_a.{DeclaredTarget, OpFamilies, TargetAliases};
-
 import check.approx.spec_a.{
   ApproxAnnotSpec,
   ApproxPreferHint,
@@ -14,15 +13,10 @@ import check.approx.spec_a.{
   approx_prefer_precision_bits,
   approx_spec_precision,
 };
-
 import check.approx.spec_b.{classify_tolerance};
-
 import check.inexact.lattice_a.{PrecisionLevel, approx_bounds_new, precision_le};
-
 import check.quant.parse_ty.{parse_ast_quant_or_fixed_type};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.error_bounds_a.{
   NumericCarrier,
   carrier_abs_floor,
@@ -30,21 +24,13 @@ import check.shared_s1.error_bounds_a.{
   carrier_unit_roundoff,
   rat_inv_pow2,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.rat.{Rat, rat_cmp, rat_to_string};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{TypeId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import syntax.ast.ty_pat.{TypeFacet};
 
 /// Returns a reason string when [strategy] names an inapplicable lowering family.

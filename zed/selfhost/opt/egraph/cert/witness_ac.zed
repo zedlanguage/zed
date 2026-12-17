@@ -12,32 +12,21 @@
 //! $O(n \cdot a^2 \cdot q)$ for $n$ candidate source nodes, $a$ operands, and reachability query cost $q$.
 
 import opt.egraph.cert.convert.{ac_to_cert};
-
 import opt.egraph.cert.lca.{ProofTreeIndex, pti_component_nodes_below};
-
 import opt.egraph.cert.types.{CertEmitError, ce_err_ok, ce_err_witness_not_found};
-
 import opt.egraph.cert.witness_ac_flat.{
   AcFlatNode,
   ac_flat_node_empty,
   first_reachable,
   try_nested_ac_flatten,
 };
-
 import opt.egraph.cert.witness_fold.{anchor_subpaths, class_rep, raw_child_reps};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_raw_node};
-
 import opt.egraph.node.{EAC_OP, ENODE_TAG};
-
 import opt.egraph.node_limits.{eg_err_is_ok};
-
 import opt.egraph.proof_log.{ProofEdge};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.arr.{get_int};
 
 /// AC-canonicalization witness plan for one proof edge.

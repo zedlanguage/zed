@@ -1,7 +1,6 @@
 //! Wave SH-STUB-9 pure-Zed regression probe (Part 1: Heap Atomic RC & SharedHeapView).
 
 import rt.heap.{heap_live_objects, heap_new};
-
 import rt.heap_atomic.{
   heap_dec_rc_atomic,
   heap_inc_rc_atomic,
@@ -12,9 +11,7 @@ import rt.heap_atomic.{
   shared_pmap_len,
   shared_refcount,
 };
-
 import rt.pmap.{heap_alloc_pmap};
-
 import rt.word.{word_int};
 
 /// Verifies `heap_atomic` transitive promotion, atomic retain/release, and `SharedHeapView`.

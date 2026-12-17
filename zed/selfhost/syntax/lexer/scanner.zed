@@ -9,7 +9,6 @@
 //! per lex; all reads are `O(1)` byte lookups.
 
 import span.types.{FileId, Span, span_new, byte_pos_new, u32_max};
-
 import syntax.consts.{
   ASCII_CR,
   ASCII_DIGIT_0,
@@ -35,11 +34,8 @@ import syntax.consts.{
   UTF8_LEAD4_BASE,
   UTF8_LEAD4_MASK,
 };
-
 import syntax.token.{Token, TokenKind};
-
 import syntax.error.{SyntaxError};
-
 import syntax.error_payload.{SyntaxErrorForbiddenBidiChar, SyntaxErrorUnterminatedBlockComment};
 
 local BIDI_ALM = 0x061C;

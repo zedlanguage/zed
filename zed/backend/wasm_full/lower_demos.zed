@@ -3,9 +3,7 @@
 //! branchless `select`, and IEEE-754 `f64` arithmetic.
 
 import lower.{lower_zir_module};
-
 import lower_ir.{TY_GC, ZIR_OP, ZirFunc, ZirModule, zb_finish, zb_new, zb_op, zb_op1, zb_op2, zb_push_code};
-
 import sections.{VAL_F64, VAL_I32, VAL_I64, validate_core_module};
 
 /// Lowers a multi-function tail-recursive module (`sum_tail` via `return_call` `0x12`, invoked by

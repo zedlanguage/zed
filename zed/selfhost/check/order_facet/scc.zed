@@ -10,16 +10,13 @@ import check.order_facet.alias_resolve_a.{
   compute_order_cap_digest,
   order_cap_summary_empty,
 };
-
 import check.order_facet.capability_a.{
   CapabilitySummary,
   capability_summary_refresh_digest,
   merge_sorted_capabilities,
   sort_dedup_capabilities,
 };
-
 import check.order_facet.nonblocking.{NonblockingStatus, nonblocking_join};
-
 import check.order_facet.scc_a.{
   ScanWork,
   port_scope_new,
@@ -28,9 +25,7 @@ import check.order_facet.scc_a.{
   scan_live_stmt_push_caps,
   step_scan_expr,
 };
-
 import check.shared_s1.effects.{effect_table_def_effects, effects_join, effects_pure, push_stmt_body_exprs};
-
 import ds.graph.{
   DiGraph,
   DiGraphBuilder,
@@ -38,17 +33,11 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId};
-
 import ds.scc.{SccResult, tarjan_scc};
-
 import hash.digest.{digest_zero};
-
 import resolve.manifest_model.{Capability};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
 
 /// Scans one live body expression to populate call-graph edges, direct blocking, and capabilities.

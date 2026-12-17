@@ -12,23 +12,14 @@
 //!   `#certVerificationFailed` instead of a result.
 
 import hash.digest.{Digest};
-
 import opt.stream_fuse_cert.{StreamFuseCertBuilder, cert_builder_finish, cert_builder_new};
-
 import opt.stream_fuse_cse.{run_arrangement_cse};
-
 import opt.stream_fuse_lower.{run_distinct_elision, run_one_sided_join_lowering};
-
 import opt.stream_fuse_lower_fuse.{run_push_pull_fusion};
-
 import verify.stream_fuse_check_replay.{verify_stream_fuse_cert};
-
 import verify.stream_fuse_check_types.{StreamFuseCert, StreamFuseCheckError};
-
 import zir.stream_ir.{StreamIrError, StreamPlan};
-
 import zir.stream_ir_hash.{compute_stream_plan_digest};
-
 import zir.stream_ir_validate.{validate_stream_plan};
 
 /// Pass toggles controlling [optimize_stream_plan] (`StreamFuseConfig`).

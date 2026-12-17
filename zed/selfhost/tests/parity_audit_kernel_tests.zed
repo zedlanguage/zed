@@ -3,27 +3,16 @@
 //! variants (`zir.linalg_ad_meta`).
 
 import intern.interner.{interner_new};
-
 import kernel.error.{builtin_atoms_from_interner, opt_val_none};
-
 import kernel.prim_cast.{eval_prim_cast};
-
 import kernel.reduce.{fold_values_prim};
-
 import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
-
 import kernel.value_types.{val_arena_new, val_f64, val_get, val_int, val_rat};
-
 import num.float.{canon_f64_get, canon_f64_new, canon_f64_to_bits};
-
 import num.int.{int_from_zed};
-
 import num.low_float.{encode_format_tag};
-
 import num.rat.{Rat};
-
 import zir.linalg_ad_meta.{ZirAdKind, zir_ad_kind_tag};
-
 import zir.prim_meta_ext.{prim_ext_simple_meta, prim_from_ext_tag, prim_from_ext_text};
 
 /// Verifies `ExactSum` resolves catastrophic cancellation (`1e16 + 1.0 - 1e16 == 1.0`), preserves `-0.0`

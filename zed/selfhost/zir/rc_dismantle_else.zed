@@ -4,20 +4,15 @@
 //! Mirrors: crates/zed-zir/src/rc_dismantle_else.rs
 
 import zir.ir.{zir_else_arms};
-
 import zir.ir_ops.{ElseArm, OptRegionId};
-
 import zir.rc_dismantle_layout.{AggregateOwnershipLayout, slot_mask_clear};
-
 import zir.rc_dismantle_layout_rw.{RecordWithRefillIndex, rw_index_build, rw_index_trace_refill_mask};
-
 import zir.rc_dismantle_else_scan.{
   ElseBodyTake,
   check_handler_agg_access,
   find_else_body_dismantle_call,
   first_output,
 };
-
 import zir.rc_dismantle_types.{
   AggScan,
   DismantleCtx,
@@ -29,15 +24,10 @@ import zir.rc_dismantle_types.{
   dismantle_push_refill,
   replace_drop_with_residual,
 };
-
 import zir.rc_model.{RcOp};
-
 import zir.rc_outcomes.{module_outcomes_node_possible_atoms};
-
 import zir.rc_outcomes_types.{RestitutedCallSite, ShellRefill, UnhandledDropPair};
-
 import intern.interner.{SymId, sym_id};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// One handler region that receives the restituted field (Rust tuple `(SymId, RegionId, Option<NodeId>)`).

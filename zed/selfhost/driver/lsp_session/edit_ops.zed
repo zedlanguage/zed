@@ -4,22 +4,16 @@
 //! Mirrors: crates/zed-driver/src/lsp_session.rs
 
 import diag.bag.{diag_bag_error_count, diag_bag_warning_count};
-
 import driver.agent_json.{hash_source};
-
 import driver.lsp_session.live_ops.{propagate_dirty_cone, try_hot_patch_slot_image};
-
 import driver.lsp_session.state.{
   CompiledUnitBundle,
   LspWorkspaceSession,
   WorkspaceUnitSlot,
   compile_unit_state,
 };
-
 import driver.lsp_session.types.{LspEditReport, LspSessionError};
-
 import hash.digest.{Digest, digest_eq};
-
 import resolve.deps.sort.{sort_dedup_ints};
 
 /// Commits a freshly compiled [b] into slot [idx] of [sess], updating `unit_image` and propagating the

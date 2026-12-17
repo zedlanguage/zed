@@ -7,13 +7,9 @@ import rt.reactive_dag.{
   reactive_dag_release,
   reactive_dag_set_input,
 };
-
 import rt.reactive_dag_eval.{heap_pop_rank, heap_push_rank, lookup_input_slot, memo_insert, memo_lookup};
-
 import rt.reactive_dag_validate.{RtNodeSpec, build_topo_and_dependents, rt_stratum_rank, validate_dag_specs};
-
 import rt.retained_port.{plan_port_retention};
-
 import rt.retained_port_types.{
   PortSiteCandidate,
   PortStratum,

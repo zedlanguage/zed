@@ -12,27 +12,16 @@
 //! `syntax.ast.spec_meta_arena`.
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.decl.{Stmt};
-
 import syntax.ast.decl_item.{Decl};
-
 import syntax.ast.dot_assign.{DotAssignTables, dot_assign_tables_new};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{SortDir};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
-
 import syntax.ast.spec_meta.{SpecMetaTables, spec_meta_tables_new};
-
 import syntax.ast.ty_pat.{Pat, ShapeDim, Type, TypeBound, TypeFacet};
-
 import syntax.ast.ty_pat_refine.{TypeRefineTables, type_refine_tables_new};
 
 /// Flat owning arena storing all AST nodes, their spans and the handle-keyed side tables.

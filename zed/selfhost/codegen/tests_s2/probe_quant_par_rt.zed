@@ -3,7 +3,6 @@
 //! Reaches all 13 `quant_simd`, 5 `par_fork`, `obj_emit*`, `lld_link`, and `rt_*` modules.
 
 import codegen.lld_link.{build_link_args, link_config_new, plan_link_executable};
-
 import codegen.obj_emit.{
   ElfSectionDesc,
   aot_config_default,
@@ -11,18 +10,14 @@ import codegen.obj_emit.{
   compiler_symbol_denylist,
   emit_module_object_plan,
 };
-
 import codegen.obj_emit_main.{encode_grant_table};
-
 import codegen.par_fork.{
   declare_par_fork_thunks,
   define_par_fork_thunks,
   validate_module_par_fork_policy,
   validate_speculative_select_for_target,
 };
-
 import codegen.quant_simd.emit_qs.{compile_quant_kernel_jit, inspect_quant_kernel_codegen};
-
 import codegen.quant_simd.exec.{
   exec_fixed_i16,
   exec_i1_xnor_dot,
@@ -30,57 +25,36 @@ import codegen.quant_simd.exec.{
   exec_lut_matvec,
   exec_t1_58_dot,
 };
-
 import codegen.quant_simd.plan.{quant_kernel_plan_new};
-
 import codegen.quant_simd.reference.{eval_lut_matvec_ref, round_shift_ties_to_even_i32};
-
 import codegen.quant_simd.reference_pack.{
   build_lut_matvec_tables,
   pack_i1_bits,
   pack_lut_matvec_weights,
   pack_t1_58_base3,
 };
-
 import codegen.quant_simd.types.{fixed_q1_15};
-
 import codegen.strategy.target_spec.{par_lowering_default};
-
 import codegen.rt_archive.{
   ArchiveSourceFile,
   RuntimeArchive,
   archive_output_path,
   compute_archive_key_from_inputs,
 };
-
 import codegen.rt_arith.{decode_rat_blob, encode_rat_blob, rt_i64_div_euclid, rt_prim_binary};
-
 import codegen.rt_atoms.{decode_atom_payload, encode_atom_payload, rt_translate_port_word};
-
 import codegen.rt_atoms_hole.{rt_write_hole_slot};
-
 import codegen.rt_cast_str.{rt_cast_to_int, rt_cast_to_str, rt_str_lower, rt_str_trim};
-
 import codegen.rt_cli.{AotCliSpec, aot_cli_spec_to_le_bytes, decode_grant_table, scalar_port_caps};
-
 import codegen.rt_cmp.{format_word_canonical, word_surface_eq};
-
 import codegen.s2_core.abi.{atom_table_default};
-
 import codegen.s2_core.clif.{clif_module_new, sim_alloc, sim_dec_rc, sim_heap_new};
-
 import codegen.s2_core.port_caps.{port_caps_allow_env, port_caps_allow_read, port_caps_deny_all};
-
 import codegen.s2_core.target.{target_profile};
-
 import num.int.{int_from_zed};
-
 import num.rat.{rat_new};
-
 import rt.word.{word_atom, word_int, word_unit};
-
 import zir.builder.{builder_finish, builder_new};
-
 import zir.par_fork.{ParForkPlan, work_quantum_constant};
 
 /// Probes `quant_simd` packing, T-MAC matvec, `Fixed(1, 15)` ties-to-even, and TargetBlocker guards.

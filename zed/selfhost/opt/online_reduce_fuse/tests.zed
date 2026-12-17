@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-opt/src/online_reduce_fuse/tests.rs
 
 import num.float.{f64_scale_pow2, f64_to_bits};
-
 import opt.fold_plan_exec_neumaier.{get_f64};
-
 import opt.online_reduce_fuse.{plan_reduce_fusion, reduce_fuse_config_default};
-
 import opt.online_reduce_fuse.kernel.{
   AttnOperands,
   EpilogueOperands,
@@ -16,9 +13,7 @@ import opt.online_reduce_fuse.kernel.{
   epilogue_norm_fused,
   epilogue_norm_reference,
 };
-
 import zir.ir.{zir_module_new};
-
 import zir.ml_kernel_fusion.{ReduceFusionPlan, ReduceSchedule};
 
 /// Builds a `ReduceFusionPlan` for [schedule].

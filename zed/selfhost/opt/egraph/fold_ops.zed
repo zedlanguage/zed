@@ -14,23 +14,14 @@
 //! affected parents.
 
 import opt.egraph.acyclicity.{RuleAdmissionError, adm_err_ok};
-
 import opt.egraph.analysis.{CL_TAG, EClassData, eclass_data_empty, parent_ref_empty};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.node.{ENODE_TAG, enode_empty};
-
 import opt.egraph.node_limits.{EG_ERR_TAG, EGraphError, eg_err_ok};
-
 import opt.egraph.pat.{EmatchError, em_err_invalid_limit, em_err_ok};
-
 import opt.egraph.rules.{ProofLawSet, pls_exact_default};
-
 import ds.id.{fill_bools, set_bool};
-
 import ds.union_find.{uf_find_immutable};
-
 import zir.arr.{get_int};
 
 /// Default saturation iteration cap matching Rust `SchedulerConfig::default()`.

@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/gen/single_write/transfer.rs
 
 import check.effects.dead_types.{DeadBranchTable, dead_is_branch_dead};
-
 import check.effects.walk.{push_non_block_children};
-
 import check.gen.single_write.control.{lt_step_control};
-
 import check.gen.single_write.env.{we_new};
-
 import check.gen.single_write.nested.{lt_handle_break, lt_step_nested};
-
 import check.gen.single_write.state.{LoopEntry, LoopTransfer, SwTask};
-
 import check.gen.single_write.trip.{collect_direct_initial_exprs};
-
 import check.gen.single_write.writes.{
   lt_finish_bind_write,
   lt_finish_keyed_write,
@@ -26,23 +19,14 @@ import check.gen.single_write.writes.{
   lt_schedule_mut_call,
   lt_schedule_push_write,
 };
-
 import check.gen.state.{GenTable};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_decl, arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.dot_assign.{DotBindMeta};
-
 import syntax.ast.dot_assign_arena.{arena_decl_dot_meta, arena_stmt_dot_meta};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Returns `true` when dot-metadata indicates a plain non-destructured binding.

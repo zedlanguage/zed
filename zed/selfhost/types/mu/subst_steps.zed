@@ -3,23 +3,14 @@
 //! Mirrors the step enums and `enter_node` / `finish_core` logic of `crates/zed-types/src/mu_subst.rs`.
 
 import domains.product.{IntDomain};
-
 import types.arena_ctors.{arena_atom_payload, arena_tuple};
-
 import types.arena_intern.{arena_neg};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, TypeNode};
-
 import types.arena_ops_inter.{arena_closed_record, arena_inter, arena_record};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.arena_repr.{nonneg_int_domain};
-
 import types.dnf.indices.{raw_ids, raw_result, typed_ids};
-
 import types.mu.member.{SolverInternOut, try_intern_raw_node};
-
 import types.value_stack.{pop_ids};
 
 /// Action performed on outer free de Bruijn variables during `rewrite_mu_vars`.

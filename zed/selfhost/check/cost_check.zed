@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/cost_check.rs
 
 import check.cost_check.annot.{parse_fn_cost_claims, parse_unit_cost_required};
-
 import check.cost_check.annot_expr.{SizeScope, size_scope_new};
-
 import check.cost_check.derive.{derive_fn_cost};
-
 import check.cost_check.derive_call.{CalleeSummary};
-
 import check.cost_check.diag.{
   CostClaim,
   CostFacetSummary,
@@ -20,32 +16,21 @@ import check.cost_check.diag.{
   cost_refusal_is_warning,
   validate_fn_contracts,
 };
-
 import check.cost_check.equiv.{
   CheckedEquivalentSwitch,
   EquivFnInfo,
   check_unit_equivalents,
   unit_has_equiv_annot,
 };
-
 import check.cost_check.expr_ops.{cost_asymptotic_normal_form};
-
 import check.cost_check.scc.{collect_callee_indices, cost_tarjan_sccs, fn_subject_digest};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.facts.{CostHint};
 
 /// Configuration for [check_unit_cost_plan].

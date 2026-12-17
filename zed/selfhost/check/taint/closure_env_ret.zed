@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/taint/closure_env_ret.rs
 
 import check.taint.closure_env_map.{ClosureEnvMap, cenv_get_expr_or_def};
-
 import check.taint.env_arena_a.{arena_alloc_env, arena_get_env, path_closure_env_empty};
-
 import check.taint.env_arena_b.{path_closure_env_attach_under_path, path_closure_env_merge};
-
 import check.taint.flow_worklist.{record_user_sanitizer_use};
-
 import check.taint.hof_carry.{apply_captured_outer};
-
 import check.taint.hof_carry_a.{carried_for_sanitizer_hof};
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join};
-
 import check.taint.outer_calls_b.{apply_closure_env_captures};
-
 import check.taint.param_mask.{
   outer_captures_empty,
   outer_captures_join,
@@ -27,26 +19,18 @@ import check.taint.param_mask.{
   param_mask_is_empty,
   param_mask_union,
 };
-
 import check.taint.sink_demand_a.{call_arg_param_indices};
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{
   CallableMeta,
   TaintSummary,
   sentinel_param_taint_info,
   taint_summary_effective,
 };
-
 import check.taint.sink_unresolved_a.{eval_omitted_param_default, record_lambda_param_taint};
-
 import check.taint.sink_unresolved_b.{check_callee_param_bounds};
-
 import check.taint.sink_val.{resolve_pun_def};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer_a.{
   TaintVal,
   extract_secret_subset,
@@ -54,13 +38,9 @@ import check.taint.transfer_a.{
   taint_val_effective,
   taint_val_join,
 };
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Evaluates a `@sanitizer` passed as a collection HOF callback.

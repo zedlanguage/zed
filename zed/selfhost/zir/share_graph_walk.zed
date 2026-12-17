@@ -7,17 +7,11 @@
 //! lists are stored in compressed sparse row form (`child_start` offsets into `children`).
 
 import zir.hash.util.{default_func_def, default_node};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, ForkMode, IdSpan, NodeKind, OptRegionId};
-
 import zir.share.{ShareRoots};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_bool, get_int, set_opt_int};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Optional node handle (Rust `Option<NodeId>`).

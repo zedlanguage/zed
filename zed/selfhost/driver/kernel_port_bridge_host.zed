@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs
 
 import driver.manifest_caps_mock.{MockPortSpec, MockProcScript};
-
 import driver.s2_core.text.{str_find_byte_from, str_starts_with_at, str_to_byte_list};
-
 import driver.s2_core.types.{NetGrant, PortCaps, ProcSpawnGrant};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import resolve.deps.text.{str_byte, str_slice_bytes};
-
 import rt.port_policy.{policy_sat_add_u64};
-
 import zir.arr.{get_int, get_str};
-
 import zir.bytes.{byte_list_to_str};
 
 /// Default deterministic host clock increment in nanoseconds.

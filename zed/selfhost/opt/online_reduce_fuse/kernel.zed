@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-opt/src/online_reduce_fuse/kernel.rs
 
 import num.float.{F64_POS_INF_BITS, F64_SIGN_MASK, f64_from_bits};
-
 import opt.fold_plan_exec_neumaier.{fill_f64s, get_f64, set_f64};
-
 import zir.ml_kernel_fusion.{ReduceFusionPlan};
 
 /// Row-major attention operands: queries `[nq, d]`, keys/values `[n, d]`.

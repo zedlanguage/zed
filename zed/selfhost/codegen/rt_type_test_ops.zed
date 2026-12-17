@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/rt_type_test_ops.rs
 
 import codegen.rt_owned.{user_atom_id_of, word_to_int};
-
 import codegen.s3_core.abi.{INTERNAL_BYTES_TAG};
-
 import num.float.{canon_f64_from_bits, canon_f64_is_nan};
-
 import rt.heap.{heap_header};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
-
 import rt.heap_tags.{
   obj_tag_array,
   obj_tag_atom_payload,
@@ -33,15 +28,10 @@ import rt.heap_tags.{
   obj_tag_rope_leaf,
   obj_tag_tuple,
 };
-
 import rt.word.{Word, word_as_f64_bits, word_is_int, word_is_unit};
-
 import rt.word_small.{word_is_small_bytes, word_is_small_str};
-
 import rt.word_atoms.{tag_bool, tag_f64};
-
 import rt.word_f64.{f64_bits_total_cmp};
-
 import zir.bytes.{le_bytes_to_sint, le_bytes_to_uint};
 
 /// Wire-encoding widths, node sizes, offsets, and flag bits for `ZEDTY\x01\x00\x00` nodes.

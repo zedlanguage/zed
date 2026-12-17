@@ -9,13 +9,9 @@
 //! fallback, so a builder error is reported by `scan_emitter_finish` instead of panicking first.
 
 import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
-
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.scan_types.{ScanDirection};
-
 import zir.scan_plan.{ScanPlan};
-
 import zir.scan_lower_emitter.{
   ScanEmitter,
   pure_fact,
@@ -28,15 +24,10 @@ import zir.scan_lower_emitter.{
   scan_emitter_emit_theta,
   scan_emitter_set_region_results,
 };
-
 import zir.scan_lower_ext_identity.{emit_lifted_identity};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Emits `__zed_scan_driver(xs, seed)`: an empty input returns `[]`; otherwise a `Theta` loop starting from

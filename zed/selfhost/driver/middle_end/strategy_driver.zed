@@ -5,27 +5,16 @@
 //! Mirrors: crates/zed-driver/src/middle_end/strategy_driver.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.guard.{MiddleEndLevel, MiddleEndReport};
-
 import driver.middle_end.strategy_driver_tables as tbl;
-
 import driver.middle_end.strategy_driver_validate as val;
-
 import driver.s2_core.types.{DriverError};
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import verify.trace_order.{verify_trace_order_cert};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{ValueId};
-
 import zir.niche.{classify_canonical_niche, niche_context_default};
 
 /// Re-exported optimization strategy mode enum.

@@ -4,35 +4,20 @@
 //! Mirrors: crates/zed-check/src/quant/fixed_lower.rs
 
 import check.inexact.lattice.{parse_decimal_rat_exact};
-
 import check.quant.ast_call_a.{QuantWalkCtx, resolve_q_call_def, resolve_q_named_def};
-
 import check.quant.fixed_site.{ParamBound, unwrap_annots};
-
 import check.quant.fixed_witness.{FixedExpr, FixedInputNode};
-
 import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
-
 import check.shared_s1.lit.{parse_int_lexeme, parse_rat_lit};
-
 import domains.core_rat.{Rat, rat_from_int, rat_new};
-
 import intern.interner.{SymId, interner_resolve};
-
 import num.int.{int_as_small};
-
 import num.rat as nrat;
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.quant.fixed.{fixed_spec_max_rat, fixed_spec_min_rat};
 
 /// Local alias for `num.rat.Rat`.

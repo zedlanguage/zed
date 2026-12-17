@@ -8,18 +8,14 @@
 //! every `ValueId` in a [ZirModule].
 
 import zir.error.{ZirError};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.rc_liveness.order.{
   collect_child_regions_raw,
   for_each_local_producer_tree,
   compute_region_order,
   compute_region_postorder,
 };
-
 import zir.rc_liveness.tree.{
   RegionTreeIndex,
   region_tree_build,
@@ -32,15 +28,10 @@ import zir.rc_liveness.tree.{
   region_tree_top_captures,
   region_tree_tout_of,
 };
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_liveness.tree_sort.{ChildTrackedUses};
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_remove, bitset_with_capacity};
-
 import ds.id.{fill_bools, fill_ints, set_bool};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Final reference point of a `ValueId` within its defining region.

@@ -10,7 +10,6 @@ import check.ad.check.{
   jvp_request_applied,
   jvp_request_curried,
 };
-
 import check.s5a_core.ad_kink.{
   ad_callee_may_kink,
   ad_collect_call_args,
@@ -19,27 +18,16 @@ import check.s5a_core.ad_kink.{
   ad_push_expr_children,
   ad_single_def_ref,
 };
-
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.env_ops.{unwrap_annotated_decl};
-
 import check.s5a_core.types.{ResolvedUnitView, TypedUnit};
-
 import check.s5a_core.types_aux.{ExternalEffects};
-
 import check.s5a_core.types_ops.{external_effects_join, external_effects_pure, resolved_view_decl_def};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId};
 
 /// One checked surface `jvp(...)` call site collected by [check_unit_jvp_calls].

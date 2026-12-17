@@ -10,15 +10,10 @@
 //! - Rejects fusing whenever both producer and consumer are `#mayFailPure` or either is `#impure`.
 
 import ds.id.{ints_eq};
-
 import opt.rec_fuse.analyze_core.{AnalyzeIdx, OptEffect, ThetaStreamCand, opt_effect_eq};
-
 import opt.rec_fuse.analyze_helpers.{region_has_meta};
-
 import opt.rec_fuse.order.{OptCallerOrder, intervening_order_ok};
-
 import opt.rec_fuse.stream_fold.{extract_fold_theta, match_gt_zero};
-
 import opt.rec_fuse.zir_ops.{
   index_of_int,
   rf_empty_node,
@@ -28,13 +23,9 @@ import opt.rec_fuse.zir_ops.{
   rf_node_outputs,
   rf_region_slice,
 };
-
 import opt.rec_fuse_analyze_effects.{is_strictly_forced_in_region, region_effect};
-
 import zir.arr.{OptInt, get_int, slice_ints};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Optional `ThetaStreamCand` wrapper.

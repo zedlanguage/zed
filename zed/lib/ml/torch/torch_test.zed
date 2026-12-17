@@ -20,7 +20,6 @@ import autograd.{
   vec_max_abs_diff,
   vjp_transpose_error,
 };
-
 import nn.{
   LayerNormParams,
   LinearParams,
@@ -39,9 +38,7 @@ import nn.{
   softmax_rows,
   tensor_gelu,
 };
-
 import optim.{AdamWConfig, AdamWState, adamw_init, adamw_step};
-
 import tensor.{
   Tensor,
   broadcast_shapes,

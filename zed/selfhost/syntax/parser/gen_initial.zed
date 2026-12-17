@@ -8,15 +8,10 @@
 //! exposure flags are stored as the statement's dot metadata.
 
 import intern.interner.{SymId, interner_intern, interner_resolve};
-
 import span.types.{Span, span_new};
-
 import syntax.error_payload.{SyntaxErrorCarryForwardOnKeyedInitial, SyntaxErrorWildcardInInitial};
-
 import syntax.ast.{arena_alloc_stmt, arena_expr_span};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.ast.gen_keys.{
   InitTarget,
   InitTargetFrameBoundary,
@@ -24,15 +19,10 @@ import syntax.ast.gen_keys.{
   InitTargetTyped,
   init_target_is_keyed,
 };
-
 import syntax.ast.decl.{StmtInitial};
-
 import syntax.ast.dot_assign.{dot_bind_meta_plain};
-
 import syntax.ast.dot_assign_arena.{arena_set_stmt_dot_meta};
-
 import syntax.parser.core.{Parser, is_dot_assign};
-
 import syntax.parser.core_cursor.{
   at_kw,
   bump,
@@ -45,11 +35,8 @@ import syntax.parser.core_cursor.{
   prev_span,
   push_error,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{sync_to_stmt};
-
 import syntax.parser.gen_index.{eat_flag, parse_index_keys, parse_required_index_keys};
 
 /// Parses `initial target = value [with carryForward];` (`syntax.peg:36-40`).

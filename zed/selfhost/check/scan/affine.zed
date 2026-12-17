@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/scan/affine.rs
 
 import check.s3_core.env.{CheckInputs};
-
 import check.scan.ast_util.{AccRef, LocalSubst, is_acc_ref, literal_int, resolve_alias};
-
 import check.scan.ast_walk.{expr_mentions_acc, extract_extremum_pair};
-
 import check.scan.types.{ScanRefusalReason};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.scan.{scan_scalar_carrier_is_exact};
-
 import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
-
 import zir.scan_validate_laws.{is_valid_monoid_pair};
 
 /// Matched direct binary monoid recurrence `acc op g(x)`.

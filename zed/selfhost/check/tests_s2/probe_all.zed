@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/obligations.rs
 
 import check.shard2.{check_s2_summary_score};
-
 import check.tests_s2.probe_contracts.{
   probe_contracts_src,
   probe_cost_src,
@@ -12,7 +11,6 @@ import check.tests_s2.probe_contracts.{
   probe_obligations_src,
   probe_where_refine,
 };
-
 import check.tests_s2.probe_semantics.{
   probe_bkn07_ack,
   probe_ffi_src,

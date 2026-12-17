@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-zir/src/share_promote.rs
 
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, ForkMode, IdSpan, NodeKind, OptRegionId};
-
 import zir.par_fork_io.{par_node_fwd_inputs};
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.share.{
   PromoteKind,
   PromoteSite,
@@ -21,7 +16,6 @@ import zir.share.{
   promote_site_cmp,
   share_mode_is_shared,
 };
-
 import zir.share_graph.{
   OUTER_REF_SLOT,
   OptSharedLambda,
@@ -30,11 +24,8 @@ import zir.share_graph.{
   crosses_parallel_boundary,
   deepest_shared_crossed_lambda,
 };
-
 import zir.share_graph_walk.{OptNodeId, OptParOwner};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Read-only context for promotion site collection.

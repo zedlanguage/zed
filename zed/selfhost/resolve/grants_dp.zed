@@ -6,11 +6,8 @@
 //! `crates/zed-resolve/src/{grants,grants_dp}.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.sort.{sort_strs};
-
 import resolve.deps.text.{int_to_str};
-
 import resolve.grants_model.{
   DeclNode,
   DirectCapabilityUse,
@@ -27,15 +24,10 @@ import resolve.grants_model.{
   manifest_grant_index_allows,
   unit_needs_grant,
 };
-
 import resolve.grants_reach.{cmp_unit_denier, propagate_deniers_unit};
-
 import resolve.manifest.{manifest_format_grant_addition};
-
 import resolve.manifest_model.{Capability, PackageManifest, capability_display};
-
 import resolve.model.{DefId, UnitId};
-
 import span.types.{Span, span_synthetic};
 
 /// Shared read-only context threaded across reached-declaration and fallback grant checks.

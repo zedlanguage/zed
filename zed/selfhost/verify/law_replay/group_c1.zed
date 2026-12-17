@@ -6,17 +6,11 @@
 //! `verify.law_replay.group_c1_fusion` so every file stays strictly under 500 lines.
 
 import intern.interner.{SymId};
-
 import verify.law_replay.clone.{clone_region_tree, inline_region_into};
-
 import verify.law_replay.error.{LawReplayContext};
-
 import verify.law_replay.group_c1_fusion.{replay_fix_fusion_impl};
-
 import verify.law_replay.group_util.{fact_at, node_opt, region_opt};
-
 import verify.law_replay.guards.{is_pure_total_region};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -27,9 +21,7 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of};
-
 import verify.law_replay.index_emit.{
   EmitNodeOut,
   collect_theta_nodes,
@@ -38,7 +30,6 @@ import verify.law_replay.index_emit.{
   replay_batch_emit_node,
   set_region_results,
 };
-
 import verify.law_replay.keypath.{
   EmitSite,
   else_arms_arr,
@@ -48,15 +39,10 @@ import verify.law_replay.keypath.{
   node_outputs_arr,
   region_slice_arr,
 };
-
 import zir.arr.{concat_ints, slice_ints};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.util.{default_value_def};
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ops.{ElseArm, IdSpan};
 
 /// Law 12 (`FixUnfolding`): `fix(F) == F(fix(F))` — one-step `Theta` peel.

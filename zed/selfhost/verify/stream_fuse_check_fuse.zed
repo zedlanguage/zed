@@ -8,9 +8,7 @@
 //! fallible operators before compacting via [compact_eliminated].
 
 import ds.id.{fill_bools, set_bool};
-
 import verify.stream_fuse_check_chain.{verify_push_pull_step};
-
 import verify.stream_fuse_check_types.{
   ReplayPlanRes,
   StreamFuseCheckError,
@@ -19,9 +17,7 @@ import verify.stream_fuse_check_types.{
   stream_fuse_step_default,
   stream_stage_default,
 };
-
 import zir.arr.{get_int};
-
 import zir.stream_ir.{StageFusedInfo, StreamPlan, StreamStage, stage_use_counts};
 
 /// Replays Phase-4 `PushPullFuse` steps `steps[start_idx..end_idx]` over [plan].

@@ -5,15 +5,10 @@
 //! compliance).
 
 import ds.id.{ints_eq};
-
 import span.types.{Span};
-
 import stage.bta.types.{bta_summary_func_summary};
-
 import stage.core_arr.{max_int, sat_mul_u64};
-
 import stage.memo.{CacheInsertRequest, mix_cache_insert, mix_l1_key_hex};
-
 import stage.mix.env.{
   eng_bind_node_outs,
   eng_latch_zir,
@@ -22,11 +17,8 @@ import stage.mix.env.{
   eng_record_const_val,
   eng_rewind_to,
 };
-
 import stage.mix.local_hash.{extract_pure_const_body, hash_specialized_body};
-
 import stage.mix.structured_par.{spec_signatures_compatible};
-
 import stage.mix.types.{
   LocalL2Entry,
   LocalSpecEntry,
@@ -35,15 +27,10 @@ import stage.mix.types.{
   mix_budget_charge_mem,
   node_arena_bytes,
 };
-
 import zir.builder_emit.{builder_emit_apply};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{Region};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget};
 
 /// Finalizes a specialized callee clone, performs Level-2 canonical dedup, caches, and emits call/const.

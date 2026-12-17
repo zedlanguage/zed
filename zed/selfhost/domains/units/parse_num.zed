@@ -18,14 +18,12 @@ import domains.consts.{
   CP_OHM_SIGN,
   DEC_BASE,
 };
-
 import domains.units.ext_num.{int_pow_unbounded, int_to_dec, str_join_balanced};
 
 /// ASCII code point for `.` (`46`).
 local ASCII_DOT = 46;
 
 import domains.units.ext_rat.{Rat, rat_from_int, rat_is_int, rat_new, rat_zero};
-
 import domains.units.parse_num_utf8.{
   Cursor,
   cp_to_str,
@@ -39,7 +37,6 @@ import domains.units.parse_num_utf8.{
   str_starts_with,
   utf8_decode_at,
 };
-
 import domains.units.types.{UnitError};
 
 /// Result of parsing a rational exponent `Rat` and advancing a `Cursor`.

@@ -6,13 +6,9 @@
 //! `crates/zed-resolve/src/grants.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.sort.{sort_strs};
-
 import resolve.grants_dp.{GrantCheckCtx, dep_allows, encode_slots_key};
-
 import resolve.grants_dp_core.{cmp_denier_hit, pick_denier_for_pkg, propagate_deniers_decl};
-
 import resolve.grants_model.{
   DeclNode,
   DenierHit,
@@ -30,15 +26,10 @@ import resolve.grants_model.{
   manifest_grant_index_allows,
   unit_needs_grant,
 };
-
 import resolve.grants_reach.{reconstruct_chain, reconstruct_dp_chain};
-
 import resolve.manifest.{manifest_format_grant_addition};
-
 import resolve.manifest_model.{Capability, capability_display};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
 
 /// Pending reached declaration capability demand awaiting intermediate-manifest checks.

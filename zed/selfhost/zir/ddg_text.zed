@@ -19,15 +19,10 @@ import zir.codec_text_lex.{
   text_lexer_peek_rparen,
   parse_uint_bounded,
 };
-
 import zir.ddg_rank.{DdgEdgeRank, OptValueId, ValueDdgRank, version_rank_new};
-
 import zir.error.{CodecError};
-
 import zir.ir.{ZirModule};
-
 import num.error.{int_dec_str};
-
 import span.types.{u32_max};
 
 /// Renders the optional `(ddg-ranks ...)` S-expression section of [m].

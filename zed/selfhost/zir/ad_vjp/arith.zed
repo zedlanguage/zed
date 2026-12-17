@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/arith.rs 1-to-1.
 
 import zir.ad_jvp.shared.{join_scalar_tangent_ty, scalar_carrier_to_zir_type};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.ad_vjp.arith_pow.{emit_pow_vjp};
-
 import zir.ad_vjp.builder.{vb_emit_prim_ty, vb_expect_1, vb_expect_2};
-
 import zir.ad_vjp.cotan.{CotanMap, can_elide_zero_cotan, cotan_map_add_contrib, materialize_cotan};
-
 import zir.ad_vjp.kink.{emit_abs_vjp};
-
 import zir.ad_vjp.op_ctx.{ScalarVjpCtx, VjpCotanRes, emit_mul_term, require_diff_input, take_out_cotan};
-
 import zir.ad_vjp.state.{VjpState, rev_ctx_primal};
-
 import zir.ad_vjp.types.{UnsupportedPrimErr, vjp_config_not_diff_atom};
 
 /// Dispatches reverse-mode cotangent propagation for scalar arithmetic [op].

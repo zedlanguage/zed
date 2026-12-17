@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-codegen/src/rt_remap.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, rt_err_atom, seq_items_vec, seq_len_checked};
-
 import codegen.rt_owned.{user_atom_id_of};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap.{heap_header, heap_release_live};
-
 import rt.heap_pam_seq.{heap_pam_seq_to_vec};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{obj_tag_pam_seq, obj_tag_pmap};
-
 import rt.pmap.{heap_alloc_pmap, heap_pmap_entries};
-
 import rt.pset.{heap_alloc_pset};
-
 import rt.word.{Word, word_atom, word_int, word_unit};
-
 import rt.word_cmp.{heap_cmp_words};
 
 /// Converts sequence items [xs] into `(index, value)` key-value pairs.

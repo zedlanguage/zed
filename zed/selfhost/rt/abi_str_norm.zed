@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-rt/src/abi_str/norm.rs
 
 import rt.abi_str_unicode_norm.{NormForm, normalize_str};
-
 import rt.heap.{heap_inc_rc};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtError};
-
 import rt.rope.{heap_alloc_rope_str, heap_rope_byte_len, heap_rope_char_len, heap_rope_to_string};
-
 import rt.word.{Word, word_atom};
-
 import rt.word_atoms.{atom_type_mismatch};
 
 /// Normalizes UTF-8 rope [word] in [heap] into Unicode UAX #15 [form], returning an owned handle with an

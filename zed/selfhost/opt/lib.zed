@@ -13,11 +13,8 @@
 //!   [RewriteStep]s.
 
 import hash.digest.{Digest, digest_eq};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.arr.{get_int};
-
 import zir.rc_plan.{ZirGraph, ZirNode, ZirOp, ZirRegion, zir_graph_content_address, zir_graph_validate};
 
 /// Named algebraic rewrite rule recorded in certificates (`zed_opt::RewriteRule`).

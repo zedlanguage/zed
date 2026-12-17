@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-driver/src/middle_end/egraph_newton.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.s2_core.types.{DriverError};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.facts.{EdgeFact, OptDomainSummary, ValueRepr, edge_fact_unknown};
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId};
-
 import zir.validate.{validate_module};
 
 /// Formats an e-graph middle-end failure as `#errRuntime("e-graph pass failed: <msg>")`.

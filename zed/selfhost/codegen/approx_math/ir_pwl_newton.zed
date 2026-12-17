@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/approx_math/ir_pwl_newton.rs
 
 import codegen.approx_math.ir_common.{build_unary_simd_loop_clif, elementary_specials_tag};
-
 import codegen.approx_math.model.{PwlTable};
-
 import codegen.approx_math.types.{
   ApproxFloatKind,
   NewtonFuncKind,
@@ -15,11 +13,8 @@ import codegen.approx_math.types.{
   f64_fma,
   f64_sqrt,
 };
-
 import codegen.s1_core.clif_ir.{ClifFunction, ClifInst};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import num.float.{int_to_f64_exact};
 
 /// Evaluates one scalar value [x] through [table] via clamped coordinate mapping and linear interpolation.

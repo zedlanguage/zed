@@ -17,15 +17,10 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u8,
   bin_reader_remaining,
 };
-
 import zir.codec_bin_wire.{checked_u32, write_bool, write_len, write_opt_u32, write_u32, write_u64, write_u8};
-
 import zir.error.{CodecError};
-
 import zir.ir.{ZirModule, zir_region_pool_slice};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind, id_span_new};
-
 import zir.par_fork.{
   ParForkPlan,
   WorkQuantum,

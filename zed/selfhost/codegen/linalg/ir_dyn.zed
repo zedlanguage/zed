@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-codegen/src/linalg/ir_dyn.rs
 
 import codegen.linalg.desc_la.{StructuredKind};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_func_new};
 
 /// Builds a 4-register dynamic `f64` linalg `ClifFunc` skeleton `(a, b, c, dims) -> i64`.

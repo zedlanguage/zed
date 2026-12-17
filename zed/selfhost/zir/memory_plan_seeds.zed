@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-zir/src/memory_plan_ops.rs
 
 import ds.id.{fill_bools};
-
 import zir.arr.{get_bool};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import zir.memory_plan.{
   MemoryPlanSeedViolation,
   StaticCard,
@@ -18,13 +14,9 @@ import zir.memory_plan.{
   static_card_join,
   static_card_tag,
 };
-
 import zir.memory_plan_ops.{OptCallCards, fill_cards, set_bool_rc1};
-
 import zir.rc_borrow_init.{borrow_value_needs_rc};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
-
 import zir.rc_plan.{OwnershipMode};
 
 /// Seed validation result mirroring `Result<(), MemoryPlanSeedViolation>`.

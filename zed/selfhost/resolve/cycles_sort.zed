@@ -5,9 +5,7 @@
 //! `crates/zed-resolve/src/cycles.rs` 1-to-1.
 
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{UnitId};
-
 import span.types.{Span, span_cmp, span_synthetic};
 
 /// Canonical directed cycle witness in a multi-unit import graph.

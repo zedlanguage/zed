@@ -10,27 +10,16 @@
 //! types share their leading parameters. Calling a hook is `O(1)` plus the cost of the target.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.decl_item.{TestCase, TypeParamDecl};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, Param, ParBoolOp, RangeKind, SortDir};
-
 import syntax.ast.gen_keys.{IndexKey, InitTarget};
-
 import syntax.ast.spec_meta.{StructLaw};
-
 import syntax.ast.ty_pat.{TypeArg};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_ops.{BlockItem};
 
 /// The expression, pattern and type hooks of [ParseHooks].

@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_work_ops.rs
 
 import span.types.{Span};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -17,7 +14,6 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.rec_zir_work_types.{
   WORK_OP,
   ONE_INT,
@@ -31,9 +27,7 @@ import check.elab.lower_gen.rec_zir_work_types.{
   work_types_step_facts,
   zir_emit_gamma_multi,
 };
-
 import check.s4_core.plan_types.{RecShapeGraph, ShapeNode};
-
 import check.s4_core.util.{get_int_or};
 
 /// Tuple slot index for the array/keys field in a collection state tuple (`0`).

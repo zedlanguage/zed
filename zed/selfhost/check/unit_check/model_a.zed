@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/unit_check/model.rs
 
 import domains.units.def.{UnitDef, UnitSpelling};
-
 import domains.units.expand.{reg_ensure_expanded};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.prelude.{PreludeIds, build_prelude_registry};
-
 import domains.units.registry.{UnitRegistry, reg_lookup_name};
-
 import domains.units.registry_register.{reg_register_def, reg_register_spelling};
-
 import domains.units.types.{
   GradedUnit,
   Unit,
@@ -24,21 +18,15 @@ import domains.units.types.{
   graded_unit_strict,
   unit_one,
 };
-
 import domains.units_affine.print.{format_diagnostic_unit};
-
 import domains.units_affine.print_core.{
   format_diagnostic_bytes,
   format_interpolated_unit,
   print_canonical_base_form,
 };
-
 import domains.units_affine.shortest.{shortest_index_build};
-
 import domains.units_affine.shortest_types.{ShortestUnitIndex};
-
 import domains.units_affine.types.{ConstNumericVal, NumericKind, cval_kind};
-
 import types.facet.registry.{FacetRegistry, facet_registry_with_prelude};
 
 /// Permanent diagnostic code for malformed or undeclared `UnitText` strings (`§4.2`, `§4.4`).

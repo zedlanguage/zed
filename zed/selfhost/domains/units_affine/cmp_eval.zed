@@ -4,20 +4,15 @@
 //! `crates/zed-domains/src/units_affine/cmp.rs` line-for-line in pure `SyntaxMode::DotAssign` Zed.
 
 import domains.units.ext_intern.{f32_partial_cmp, f64_partial_cmp};
-
 import domains.units.ext_num.{Ordering, int_cmp};
-
 import domains.units.ext_rat.{Rat, rat_add, rat_cmp, rat_from_int, rat_mul};
-
 import domains.units_affine.cmp.{CrossUnitCmpPlan};
-
 import domains.units_affine.float_exact.{
   cmp_float_affine_f32,
   cmp_float_affine_f64,
   cmp_float_scaled_f32,
   cmp_float_scaled_f64,
 };
-
 import domains.units_affine.types.{CmpKind, ConstNumericVal, UnitsAffineError, cmp_apply_ord, cval_kind};
 
 /// Result of evaluating a compiled cross-unit comparison on concrete scalar operands.

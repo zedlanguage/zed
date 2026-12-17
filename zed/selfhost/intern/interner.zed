@@ -8,7 +8,6 @@
 //!   via [InternerIter].
 
 import ds.id.{u32_max};
-
 import intern.error.{InternError, intern_error_arena_overflow, intern_error_symbol_table_full};
 
 /// Compact identifier for an interned symbol.

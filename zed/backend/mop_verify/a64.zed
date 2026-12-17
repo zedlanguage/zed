@@ -21,7 +21,6 @@ import consts.{
   MOP_WIRE,
   SET_REG_OP,
 };
-
 import mop.{MOP_KIND, MOp, SYS_FLAG, mk_mop};
 
 /// Internal AArch64 opcode discriminant (`#invalidOp` marks out-of-bounds fallback slots).

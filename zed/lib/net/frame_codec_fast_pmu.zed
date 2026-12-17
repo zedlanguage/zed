@@ -2,9 +2,7 @@
 //! (`http2.zed`, `quic_frame.zed`, `msgpack_cbor.zed`).
 
 import formats.msgpack_cbor.{mpcb_bench_roundtrip_linear};
-
 import net.http2.{H2Frame, H2_DATA, h2_append_frame, h2_decode_frame, h2_encode_frame};
-
 import net.quic_frame.{
   QUIC_FRAME_MAX_DATA,
   QUIC_FRAME_PING,

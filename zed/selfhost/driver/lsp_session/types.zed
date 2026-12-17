@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-driver/src/lsp_session/types.rs
 
 import driver.live_eval.cap as exec_cap;
-
 import driver.live_eval.types.{LiveTableStats};
-
 import driver.live_patch.types.{ChangeCheckpoint, LivePatchCap, LivePatchError};
-
 import driver.middle_end.{MiddleEndLevel};
-
 import driver.s1_core.text.{dec_str};
-
 import driver.s2_core.types.{DriverError, driver_error_display};
-
 import hash.digest.{Digest};
-
 import syntax.ast.dot_assign.{SyntaxMode};
 
 /// Canonical 20-symbol `libzed_rt` prelinked host runtime manifest (`0` compiler symbols).

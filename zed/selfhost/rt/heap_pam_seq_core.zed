@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/heap_pam_seq.rs
 
 import rt.heap.{heap_alloc_raw, heap_release_live};
-
 import rt.heap_coll.{PamSeqNodeBody, heap_expect_slot_tag, heap_write_pam_seq_node, slot_read_pam_seq_node};
-
 import rt.heap_raw.{
   RtHeap,
   heap_opt_ptr,
@@ -12,7 +10,6 @@ import rt.heap_raw.{
   heap_word_from_ptr,
   rc_header_new,
 };
-
 import rt.heap_tags.{
   RtError,
   obj_tag_atom_payload,
@@ -20,9 +17,7 @@ import rt.heap_tags.{
   obj_tag_pam_seq_node,
   rt_err_out_of_memory,
 };
-
 import rt.word.{Word, word_as_atom, word_as_f64_bits, word_as_int, word_unit};
-
 import rt.word_atoms.{i64_max, i64_min, u32_max, u64_max};
 
 /// Carrier mask bit for inline `i64` and boxed `BigInt` elements (`1`).

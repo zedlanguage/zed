@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/bta/digest.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_bools, set_bool};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import intern.interner.{StringInterner, sym_id};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import stage.bta.types.{
   BtaConfig,
   FiniteDomainTrick,
@@ -29,19 +23,12 @@ import stage.bta.types.{
   shape_trigger_table_for,
   value_bta_static,
 };
-
 import stage.core_arr.{get_bool_or, min_int, sort_digests, sort_ints};
-
 import stage.core_const.{hash_const_val};
-
 import stage.core_topo.{push_child_regions};
-
 import zir.hash_facts.{hash_prim_op};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Auto-total map of BTA digest section and call-kind tags.

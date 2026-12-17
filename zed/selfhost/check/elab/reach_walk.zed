@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/elab/reach_walk.rs
 
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.expr_ops.{
   BinOp,
   CallArg,
@@ -17,17 +15,11 @@ import syntax.ast.expr_ops.{
   RecordField,
   StringPart,
 };
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import span.types.{span_synthetic};
-
 import intern.interner.{sym_id};
-
 import check.elab.{unwrap_annotated};
-
 import check.s4_core.typed_unit.{
   TypedUnit,
   typed_expr_type,

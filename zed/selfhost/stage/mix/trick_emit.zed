@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/mix/trick_emit.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import span.types.{Span};
-
 import stage.bta.types.{FiniteDomainTrick};
-
 import stage.core_const.{const_to_edge_fact, folded_const_edge_fact};
-
 import stage.mix.env.{
   eng_bind_entry,
   eng_bind_node_outs,
@@ -19,9 +16,7 @@ import stage.mix.env.{
   eng_materialize_vals,
   eng_record_const_val,
 };
-
 import stage.mix.eval_kernel.{eval_static_prim_via_kernel};
-
 import stage.mix.types.{
   MixEngine,
   MixRegionWork,
@@ -33,15 +28,10 @@ import stage.mix.types.{
   mix_budget_remaining_work,
   node_arena_bytes,
 };
-
 import zir.builder.{builder_create_region, builder_set_region_results};
-
 import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, IdSpan, PrimOp};
 
 /// Returns `true` when [fid] is marked `@cryptosafe` in BTA seeds or source ZIR.

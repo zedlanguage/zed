@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/residual_rewrite.rs (`ResidualRewriter::copy_metadata`).
 
 import zir.arr.{OptInt, get_int};
-
 import zir.attached_plans.{copy_attached_plans_into_builder};
-
 import zir.builder.{
   builder_attach_keypath,
   builder_push_remap_unchecked,
@@ -14,13 +12,9 @@ import zir.builder.{
   builder_record_intrinsic,
   builder_record_memoized,
 };
-
 import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
-
 import zir.keypath.{KeyPath, KeyStep};
-
 import zir.linalg_ad_meta_mod.{builder_copy_linalg_ad_metadata};
-
 import stage.residual_nodes.{ResidualRewriter, rw_latch_err};
 
 /// Copies keypath metadata from `rw0.src` into `rw0.builder`.

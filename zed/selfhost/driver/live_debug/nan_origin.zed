@@ -15,13 +15,9 @@ import driver.agent_json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.s1_core.text.{dec_str};
-
 import driver.s2_core.text.{uint_to_hex_padded};
-
 import num.float.{F64_FRAC_MASK, f64_to_bits};
-
 import zir.ir_ids.{NodeId};
 
 /// IEEE-754 binary64 value classification.

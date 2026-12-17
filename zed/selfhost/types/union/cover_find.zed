@@ -4,29 +4,17 @@
 //! Mirrors the `cover_index_find_covering` part of `crates/zed-types/src/union_tracker_cover.rs`.
 
 import domains.bound.{Bound, bound_le};
-
 import domains.finite_set.{fs_from_vec};
-
 import domains.interval.{iv_closed};
-
 import types.arena_ctors.{arena_atom, arena_int_interval, arena_int_singleton};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{CarrierMask, carrier_mask_contains, carrier_mask_intersects};
-
 import types.dnf.domain_parts.{domain_has_members, domain_members};
-
 import types.dnf.indices.{push_all_ints, raw_result};
-
 import types.dnf_eval.{normalize_dnf};
-
 import types.empty.{empty_engine_new, engine_is_empty};
-
 import types.int_set.{IntSpan, int_span_from_interval};
-
 import types.union.branch.{intersect_branch_structural};
-
 import types.union_tracker_cover.{
   CoverFindOut,
   CoverIndex,
@@ -34,7 +22,6 @@ import types.union_tracker_cover.{
   cover_span_collect_overlap,
   cover_span_find_point,
 };
-
 import types.union_tracker_spans.{extract_record_disc_tags};
 
 /// Returns `(updated_arena, true)` iff `base_hit & cov` is semantically inhabited.

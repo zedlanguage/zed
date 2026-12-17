@@ -5,31 +5,18 @@
 //! (`design/04-01 §3.1`).
 
 import domains.congruence.{cong_is_top};
-
 import domains.interval.{iv_at_least, iv_closed, iv_from_i64, iv_hi, iv_is_empty, iv_lo, iv_width};
-
 import domains.product.{IntDomain, idom_contains};
-
 import types.arena_ctors.{arena_int_interval};
-
 import types.arena_node.{TypeArena};
-
 import types.arena_repr.{clip_int_domain_ge, nonneg_int_domain};
-
 import types.carrier.{carrier_mask};
-
 import types.coll.key_valid.{LookupOutcome, MissAtomKind};
-
 import types.dnf.{dnf_active_carriers};
-
 import types.dnf.domain_parts.{domain_has_members, domain_members};
-
 import types.dnf.indices.{raw_result};
-
 import types.dnf_eval.{normalize_dnf};
-
 import types.empty.{BoolRes};
-
 import types.subtype.{is_disjoint, is_equiv, is_subtype};
 
 /// Updated [TypeArena] paired with a static [LookupOutcome].

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-driver/src/dirty_cone.rs
 
 import hash.digest.{Digest};
-
 import rt.memo.{FactAddr, fact_addr_zero};
-
 import verify.grade.{Grade};
-
 import verify.trace_order_types.{check_version_rank_order};
-
 import zir.ddg_rank.{VersionRank, version_rank_new};
-
 import zir.ir_ids.{ValueId};
 
 /// Dense zero-based node handle inside a `DirtyConeGraph`.

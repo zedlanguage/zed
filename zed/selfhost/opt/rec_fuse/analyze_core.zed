@@ -10,11 +10,8 @@
 //!   zero-copy into `verify.rec_fuse_check_splice` and `verify.rec_fuse_check_hash`.
 
 import intern.interner.{SymId, sym_id};
-
 import verify.rec_fuse_check_types.{RecFuseKind};
-
 import zir.arr.{OptInt};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Worst-case observable effect of an RVSDG region subtree (`OptEffect`).

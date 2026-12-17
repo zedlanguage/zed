@@ -4,9 +4,7 @@
 //! zero native recursion on AST depth.
 
 import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool};
-
 import verify.proof_kernel.hash.{binop_tag, unop_tag};
-
 import verify.proof_kernel.term.{
   CaseDomain,
   EvalBinding,
@@ -17,11 +15,8 @@ import verify.proof_kernel.term.{
   RewriteDir,
   SymExprBind,
 };
-
 import intern.interner.{SymId};
-
 import verify.codec.{Writer, writer_count, writer_int, writer_tag, writer_u32v};
-
 import verify.linear.{FarkasCert, LinearIneq, LinearProblem, LinearTerm, domain_tag, ineq_const};
 
 /// Worklist item for strictly iterative binary serialization mirroring `EncodeItem`.

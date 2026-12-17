@@ -4,9 +4,7 @@
 //! Mirrors `crates/zed-domains/src/units/prelude_ext.rs` line-for-line in pure `DotAssign` Zed.
 
 import domains.units.def.{UnitDef, unit_def_derived};
-
 import domains.units.ext_rat.{Rat, rat_from_int, rat_mul, rat_new, rat_one};
-
 import domains.units.prefix.{OptStr, opt_str_none, opt_str_some, rat_pow_base};
 
 /// Exact rational scale factor constructor $n / d$ (defaults to `1` if `d == 0`).

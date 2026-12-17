@@ -5,49 +5,27 @@
 //! `TerminationCert`, `CombinedOptCert`).
 
 import hash.digest.{Digest, digest_eq};
-
 import verify.bilinear.{verify_bilinear_cert};
-
 import verify.bilinear.codec.{bilinear_cert_digest, decode_bilinear_cert};
-
 import verify.cert.{verify_linear_witness};
-
 import verify.cert_codec.{decode_linear_witness, decode_verify_cert};
-
 import verify.cert_codec_enc.{linear_witness_digest, verify_cert_digest};
-
 import verify.cert_replay.{combined_context_strict, verify_combined_cert};
-
 import verify.cost_cert.codec.{decode_cost_cert};
-
 import verify.cost_cert.codec_enc.{cost_cert_digest};
-
 import verify.cost_cert.verify.{verify_cost_cert_with_subject};
-
 import verify.fptaylor.cert.{compute_dag_digest, decode_fptaylor_cert, verify_fptaylor_cert};
-
 import verify.grade.{Grade};
-
 import verify.proof_kernel.check.{proof_kernel_verify};
-
 import verify.proof_kernel.codec.{decode_proof_term};
-
 import verify.proof_kernel.context.{theorem_grade};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_replay.context.{ReplayContext};
-
 import verify.proof_replay.types.{ReplayError, WitnessBlock, WitnessKind};
-
 import verify.termination_check.{verify_termination_cert};
-
 import verify.termination_decode.{decode_termination_cert};
-
 import verify.termination_zir.{verify_termination_cert_against_zir};
-
 import verify.trace_order.{verify_trace_order_cert};
-
 import verify.trace_order_codec.{decode_trace_order_cert};
 
 /// Constructs a `#subjectMismatch` replay error for [subject] and [kind].

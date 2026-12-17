@@ -6,19 +6,12 @@
 //! `#cases`, and `#induction` guards.
 
 import verify.proof_kernel.error.{ProofError};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool, expr_var};
-
 import verify.proof_kernel.expr_ops.{expr_eq, val_eq};
-
 import verify.proof_kernel.hash.{val_digest};
-
 import verify.proof_kernel.linear_rows.{collect_hyp_linear_rows, ineq_set_contains, prop_to_single_ineq};
-
 import intern.interner.{SymId};
-
 import verify.farkas.{verify_farkas};
-
 import verify.linear.{FarkasCert, LinearIneq, LinearProblem, domain_tag, ineq_const, ineq_eq};
 
 /// Single hash-bucket wrapper holding distinct [ProofVal] entries sharing a digest key.

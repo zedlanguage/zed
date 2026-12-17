@@ -13,19 +13,12 @@
 //! updates for a chain of $k$ items.
 
 import ds.id.{set_int};
-
 import num.error.{NumError};
-
 import num.float.{CanonF64, canon_f64_get};
-
 import num.int.{int_from_zed, int_to_zed};
-
 import num.rat.{Rat, rat_from_int, rat_is_integer, rat_mul, rat_neg, rat_recip};
-
 import num.rat.float_conv.{rat_from_f32_bits, rat_from_f64};
-
 import opt.symbolic.arena.{SymArena, sym_arena_carrier, sym_arena_get};
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_add,
@@ -41,13 +34,9 @@ import opt.symbolic.arena_node.{
   sn_var,
   sym_node_children,
 };
-
 import opt.symbolic.poly.{poly_as_constant, poly_mul, poly_neg, poly_pow};
-
 import opt.symbolic.poly_map.{PolyTerm, mrmap_add_checked, mrmap_new, poly_term_empty};
-
 import opt.symbolic.poly_mono.{u32_max};
-
 import opt.symbolic.poly_ops.{
   Poly,
   PolyOutcome,
@@ -58,7 +47,6 @@ import opt.symbolic.poly_ops.{
   poly_var,
   poly_zero,
 };
-
 import opt.symbolic.types.{
   SymRefusal,
   WorkBudget,
@@ -75,7 +63,6 @@ import opt.symbolic.types.{
   refusal_is_err,
   refusal_ok,
 };
-
 import zir.arr.{get_int};
 
 /// Signed item `(neg, sym_id)` collected from a single-use `Add`/`Sub`/`Neg` chain.

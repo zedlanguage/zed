@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/approx/compat.rs
 
 import check.quant.parse_ty.{parse_ast_quant_or_fixed_type};
-
 import check.shared_s1.effects.{
   EffectTable,
   effect_table_is_branch_dead,
@@ -12,31 +11,18 @@ import check.shared_s1.effects.{
   push_stmt_body_exprs,
   unwrap_decl_id,
 };
-
 import check.shared_s1.error_bounds_a.{NumericCarrier};
-
 import check.shared_s1.typed_ctx.{TypedUnitCtx, typed_def_ty, typed_expr_ty};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import types.arena_node as ty_node;
-
 import types.arena_node.{TypeNode, arena_get};
-
 import types.quant.fixed.{FixedSpec};
-
 import types.quant.spec.{QuantSpec};
 
 /// Local alias for semantic `TypeId`.

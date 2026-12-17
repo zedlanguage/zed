@@ -9,36 +9,23 @@
 //! `ElseHandle` handler checks live in `zir.rc_verify_restitute.handler`.
 
 import zir.ir.{ZirModule, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_region};
-
 import zir.rc_model.{ModuleRcPlan, RcOp, RcPlanError, rc_plan_region};
-
 import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
-
 import zir.rc_outcomes_map.{detect_gamma_tag_guard};
-
 import zir.rc_outcomes_types.{ModuleOutcomes};
-
 import zir.rc_restitute_gamma_idx.{
   RegionUseIndex,
   region_use_index_build,
   region_use_index_pos_of,
   region_use_index_used_strictly_between,
 };
-
 import zir.rc_verify.base.{VerifyExt, int_list_contains, rest_err};
-
 import zir.rc_verify.query.{outer_live_contains, single_owned_call_slot};
-
 import ds.bitset.{bitset_contains};
-
 import intern.interner.{SymId, sym_id, sym_id_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// One `Gamma` branch whose entry ops are being checked.

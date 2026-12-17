@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-stage/src/mix/eval_kernel.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner};
-
 import kernel.coll_prims.{eval_coll_prim};
-
 import kernel.coll_store.{coll_store_from_vals};
-
 import kernel.error.{builtin_atoms_from_interner, opt_interner_some};
-
 import kernel.prim.{eval_prim_scalar};
-
 import kernel.prim_cast.{f64_bits_to_f32_bits};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{
   ValArena,
   ValId,
@@ -31,19 +24,12 @@ import kernel.value_types.{
   val_str,
   val_unit,
 };
-
 import num.float.{canon_f64_new, canon_f64_to_bits, f32_bits_to_f64};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
-
 import num.int.{DEFAULT_POW_MAX_BITS, int_bit_len, int_from_zed, int_is_negative, int_to_zed};
-
 import num.int.convert.{int_pow_checked};
-
 import stage.core_arr.{max_int, sat_mul_u64};
-
 import stage.mix.eval_cast_const.{KernelPrimOutcome, finish_const_outcome, try_eval_cast_or_str_ext};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// IEEE-754 `f32` sign and magnitude bitmasks for exact `-0.0`-preserving unary `#neg`/`#abs`.

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/typed_holes.rs
 
 import diag.repair.{RepairOption};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.ids as ast_ids;
-
 import types.arena_node.{TypeId};
 
 /// Local alias for AST `TypeId`.

@@ -4,42 +4,26 @@
 //! Mirrors: crates/zed-check/src/typed_holes.rs
 
 import check.arrow_names.sites.{record_bind_shape};
-
 import check.env.{type_env_push_diag};
-
 import check.s5a_core.arr.{s5a_join_strs};
-
 import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.types.{CheckInputs, CheckMode, TypeEnv};
-
 import check.s5a_core.types_aux.{AstTypeId};
-
 import check.typed_holes.candidates.{collect_in_scope_candidates, ensure_top_hole_index};
-
 import check.typed_holes.repairs.{
   build_expr_hole_repairs,
   span_editable,
   to_surface_type,
   widened_carrier_name,
 };
-
 import check.typed_holes.types.{E_TYPED_HOLE, HoleCandidate, TypedHoleRecord, hole_span_key};
-
 import diag.model.{DiagCode, DiagDoc, derivation_step_new, label_primary};
-
 import diag.repair.{RepairOption, repair_single, repair_with_safety};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_ty, arena_type_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
-
 import types.print.{format_type};
 
 /// Returns `true` when [ast_ty] points directly to `Type::Hole`.

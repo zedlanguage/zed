@@ -5,13 +5,9 @@
 //! `{flags:#06x}` / `{byte:#04x}` fields with zero-padded `0x` hex.
 
 import zir.error.{CodecError, ZirError};
-
 import zir.facts.{ValueRepr};
-
 import zir.ir.{RegionKind};
-
 import num.error.{int_dec_str};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Renders a `u32` newtype handle exactly as Rust's derived `Debug` does (`Name(idx)`).

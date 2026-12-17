@@ -5,19 +5,12 @@
 //! can be registered in a [LawContext].
 
 import verify.proof_kernel.error.{ProofError};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_bool};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_kernel.term.{LawId, ReflectProc};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId};
-
 import verify.grade.{Grade, grade_rank};
 
 /// Hard ceiling on total finite-domain points evaluated by one `#eval` step (`65_536`).

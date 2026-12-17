@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/intrinsics.rs
 
 import codegen.s1_core.clif_ir.{OptLevel};
-
 import rt.word_atoms.{u64_max};
-
 import zir.intrinsics.{
   IntrinsicId,
   cpu_feat_avx,
@@ -26,7 +24,6 @@ import zir.intrinsics.{
   cpu_feat_ssse3,
   intrinsic_signature,
 };
-
 import zir.intrinsics_tiers.{
   CpuTierSpec,
   TargetArch,
@@ -35,11 +32,8 @@ import zir.intrinsics_tiers.{
   cpu_tier_from_host_mask,
   target_arch_host,
 };
-
 import zir.intrinsics_tiers_mask.{required_feature_mask};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Native instruction lowering details for one `(TargetArch, CpuTierSpec, IntrinsicId)` site.

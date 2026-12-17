@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/unit_check/poly_call.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.unit_check.convert_a.{CheckedRescale, affine_error_to_diag, check_arg_rescale};
-
 import check.unit_check.model_a.{
   QuantityType,
   UnitCheckEnv,
@@ -14,21 +12,13 @@ import check.unit_check.model_a.{
   qty_effective_unit,
   unit_env_format_diag,
 };
-
 import check.unit_check.poly.{PolyParamSpec, PolyUnitScheme, PolyUnitType, poly_solver_err_to_diag};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import domains.units.expand.{expand_vec_to_base};
-
 import domains.units.ext_intern.{StringInterner, SymId, interner_resolve};
-
 import domains.units.ext_rat.{Rat, rat_is_one};
-
 import domains.units.infer.{UnitInferSolver, solver_add_eq};
-
 import domains.units.infer_terms.{
   UnitSolution,
   UnitTerm,
@@ -37,7 +27,6 @@ import domains.units.infer_terms.{
   uterm_is_concrete,
   uterm_known,
 };
-
 import domains.units.types.{
   GradedUnit,
   Unit,
@@ -49,15 +38,10 @@ import domains.units.types.{
   unit_is_point,
   unit_linear,
 };
-
 import domains.units.vec.{uvec_is_one};
-
 import domains.units_affine.log_ops.{check_log_op};
-
 import domains.units_affine.point_ops.{check_point_op};
-
 import domains.units_affine.types.{nkind_name, opt_unit_none};
-
 import span.types.{Span};
 
 /// Mutable-by-value state threaded through polymorphic call argument binding.

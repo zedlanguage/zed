@@ -10,11 +10,8 @@
 //! - Records one `#shareArrangement` certificate step per deduplicated arrangement.
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_zero};
-
 import opt.stream_fuse_cert.{StreamFuseCertBuilder, cert_builder_push};
-
 import verify.stream_fuse_check_types.{
   OptStageId,
   ShareArrangementStep,
@@ -24,11 +21,8 @@ import verify.stream_fuse_check_types.{
   stream_effect_eq,
   stream_stage_default,
 };
-
 import zir.stream_ir.{ArrangementKey, OrderTag, StreamPlan, StreamStage};
-
 import zir.stream_ir_hash.{compute_arrangement_key, compute_stage_alpha_digests};
-
 import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect, stream_effect_is_impure};
 
 /// Metadata stored for each canonical indexed `Arrangement` in [RegionArrangementIndex].

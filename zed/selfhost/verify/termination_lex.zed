@@ -8,17 +8,11 @@
 //! Mirrors: crates/zed-verify/src/termination_lex.rs
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{fill_bools, node_id, set_bool};
-
 import ds.scc.{tarjan_scc};
-
 import zir.arr.{get_bool, get_int};
-
 import verify.termination.{OptIntVal, LexLevelSpec, TermCallEdge, TerminationSccCert, term_call_edge_default};
-
 import verify.termination_error.{TerminationVerifyError};
-
 import verify.termination_lex_evidence.{
   LevelDomainState,
   best_edge_evidence,
@@ -30,7 +24,6 @@ import verify.termination_lex_evidence.{
   validate_lex_level,
   verify_edge_evidence,
 };
-
 import verify.termination_linear_goals.{TermUnitRes};
 
 /// Dense boolean mask and cardinality of call-edge indices eliminated at one level.

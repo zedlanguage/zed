@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-codegen/src/ssa_stack_fast.rs
 
 import codegen.s3_core.abi.{SsaVal};
-
 import codegen.s3_core.clif_ir.{IrFunc, ir_emit1, ir_emit_inst, ir_iconst};
-
 import rt.stack_guard.{stack_depth_off, stack_fast_limit_off, stack_peak_off};
-
 import rt.word_atoms.{tag_atom, tag_heap_ptr, tag_int};
 
 /// Returns `true` when [d] is a strictly positive power of two (`d > 0 && (d & (d - 1)) == 0`).

@@ -6,11 +6,8 @@
 //! Mirrors: crates/zed-kernel/src/port.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{BuiltinAtoms, KernelError, OptVal, opt_val_none};
-
 import kernel.pmap.{pmap_get, pmap_insert};
-
 import kernel.port.{
   BufferedPush,
   MemoryPorts,
@@ -24,9 +21,7 @@ import kernel.port.{
   default_output_state,
   queue_pop,
 };
-
 import kernel.value_ord_traits.{val_eq};
-
 import kernel.value_types.{ValArena, ValId, val_atom};
 
 /// Commits one [BufferedPush] directly into [ports]'s live output state (`commit_single`).

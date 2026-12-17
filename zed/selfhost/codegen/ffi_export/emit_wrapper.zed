@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export/emit_wrapper.rs
 
 import codegen.c_abi.classify_targets.{CallAbiPlan};
-
 import codegen.c_abi.emit_declarator.{emit_c_declarator};
-
 import codegen.c_abi.layout.{LayoutCache};
-
 import codegen.c_abi.types.{CTypeArena, CTypeId, c_field_new, c_type_arena_get};
-
 import codegen.ffi_export.emit_helpers.{emit_c_helper_bodies};
-
 import codegen.ffi_export.spec.{
   BoundaryCheckStep,
   ExportFnSpec,
@@ -21,9 +16,7 @@ import codegen.ffi_export.spec.{
   export_param_plain,
   max_dlpack_rank,
 };
-
 import codegen.s1_core.str_util.{fmt_int, str_join};
-
 import hash.digest.{digest_zero};
 
 /// Formats `(param_decls, param_names)` for a wrapper prototype and inner call.

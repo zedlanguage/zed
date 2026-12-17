@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/memory_plan_rc.rs
 
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.memory_plan.{NodeElisionPlan, RegionElisionPlan, StaticCard, StaticPlacement};
-
 import zir.memory_plan_ops.{
   LiveState,
   OptCallCards,
@@ -18,9 +15,7 @@ import zir.memory_plan_ops.{
   live_state_dynamic,
   set_bool_rc1,
 };
-
 import zir.rc_borrow_init.{borrow_value_needs_rc};
-
 import zir.rc_model.{RcOp};
 
 /// Number of bits in a 64-bit Perceus drop elision mask (`64`).

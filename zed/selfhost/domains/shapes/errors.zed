@@ -5,9 +5,7 @@
 //! `RefusalKind::kind_name`, and `SizeExpr::const_nonneg`).
 
 import domains.shapes.expr.{SizeVarId, aff_const};
-
 import domains.shapes.ext_dom.{DomainRefusal, RefusalKind, refusal_non_linear};
-
 import domains.shapes.size_expr.{SizeExpr, size_display, size_from_int};
 
 /// One concrete variable assignment `(var, value)` inside a [ShapeWitness].

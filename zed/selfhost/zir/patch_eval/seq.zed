@@ -9,7 +9,6 @@
 //! Mirrors: crates/zed-zir/src/patch_eval.rs
 
 import zir.patch.{PatchEditSpec};
-
 import zir.patch_eval.val.{
   EvalSeqEntry,
   PatchEvalAtoms,
@@ -18,11 +17,8 @@ import zir.patch_eval.val.{
   fold_eval_edits,
   fold_eval_edits_slice,
 };
-
 import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{OptInt, opt_int_or};
 
 /// Result of building the unique origin-key index for an input `Seq`: a map from each origin key to its

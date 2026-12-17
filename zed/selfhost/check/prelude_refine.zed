@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/prelude_refine.rs
 
 import check.ops_num.{extract_int_domain};
-
 import check.prelude_corpus.{refine_corpus_prelude_return};
-
 import check.s5b_core.env.{TypeEnv};
-
 import check.s5b_core.types_base.{FnSig, ResolvedCallArg};
-
 import domains.bound.{Bound};
-
 import domains.interval.{Interval, iv_abs, iv_closed, iv_max, iv_min, iv_singleton};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import types.arena_ctors.{arena_atom, arena_int_interval};
-
 import types.arena_node.{TypeId, arena_carriers};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{without_atoms};
-
 import types.carrier.{carrier_mask};
 
 /// Full 18-bit carrier bitmask covering all semantic carrier kinds (`0x3_FFFF`).

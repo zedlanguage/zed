@@ -3,11 +3,8 @@
 //! `@cryptosafe` zero-import isolation).
 
 import leb128.{get_byte, str_to_bytes};
-
 import lower.{lower_zir_module};
-
 import lower_ir.{ZIR_INT_CHECKED, ZIR_OP, ZirFunc, ZirModule};
-
 import sections.{VAL_I32, VAL_I64, validate_core_module};
 
 /// Checks whether ASCII string [needle] occurs anywhere inside encoded Wasm byte buffer [hay].

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/tail_borrow.rs
 
 import codegen.s3_core.abi.{ValRepr};
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
-
 import codegen.s3_core.zir_nav.{
   s3_branches,
   s3_else_arms,
@@ -14,27 +12,16 @@ import codegen.s3_core.zir_nav.{
   s3_node_outs,
   s3_region_at,
 };
-
 import codegen.ssa_lower_fuel.scc.{FuelSccPlan, fuel_limits_limit_of, fuel_scc_in_same_scc};
-
 import ds.id.{set_bool};
-
 import intern.interner.{sym_id};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.facts.{DomainSummary};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.intrinsics_tiers.{IntrinsicTag, TierVariantEntry};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_region, rc_plan_restituted_call};
 
 /// Returns `true` iff [fid] is tagged with an `@intrinsic` in `zir.intrinsics`.

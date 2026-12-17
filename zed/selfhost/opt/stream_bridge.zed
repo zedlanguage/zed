@@ -12,13 +12,9 @@
 //! - Mirrors: crates/zed-opt/src/stream_bridge/guards.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import zir.ir_ops.{ParBoolOp};
-
 import zir.stream_ir.{StreamPlan};
-
 import zir.stream_ir_ops.{
   StreamEffect,
   StreamFoldOp,
@@ -27,7 +23,6 @@ import zir.stream_ir_ops.{
   stream_effect_is_impure,
   stream_effect_may_fail,
 };
-
 import zir.stream_ir_validate.{validate_stream_plan};
 
 /// Domain-separated BLAKE3-256 commitment tag for UMP-8H stream bridge plans.

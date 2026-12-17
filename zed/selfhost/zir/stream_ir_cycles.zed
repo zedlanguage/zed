@@ -9,9 +9,7 @@
 //! Mirrors: crates/zed-zir/src/stream_ir_cycles.rs
 
 import zir.stream_ir.{StreamIrError, StreamPlan, StreamStage, StreamStageKind, stage_inputs};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
 
 /// Typed empty integer array avoiding `[never; 0]` union widening.

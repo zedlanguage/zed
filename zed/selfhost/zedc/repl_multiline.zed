@@ -6,7 +6,6 @@
 //! Mirrors: crates/zedc/src/repl_multiline.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{str_trim};
-
 import syntax.format.text_util.{str_starts_with};
 
 /// Outcome of pushing one input line into [MultiLineBuffer] (`#incomplete` or `#complete`).

@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/port_types.rs
 
 import rt.port_io_reason.{IoReason};
-
 import rt.text_ws.{trim_ws_bytes};
 
 /// Output port commit strength governing durability and retry/hedge legality.

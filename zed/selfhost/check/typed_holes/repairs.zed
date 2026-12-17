@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/typed_holes/repairs.rs
 
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.env_ops.{type_to_scalar_domain};
-
 import check.s5a_core.types.{CheckInputs, TypeEnv};
-
 import check.typed_holes.types.{HoleCandidate};
-
 import diag.repair.{RepairOption, repair_single, repair_with_safety};
-
 import domains.congruence.{cong_eq, cong_top};
-
 import domains.interval.{iv_as_singleton};
-
 import domains.product.{idom_reduce};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_array_exact_len, arena_int_domain, arena_int_singleton};
-
 import types.arena_node.{TypeArena, TypeId, arena_bool_lit, arena_carriers, arena_get, type_id_eq};
-
 import types.arena_ops_inter.{arena_record};
-
 import types.carrier.{carrier_mask_contains, carrier_mask_single};
-
 import types.subtype.{is_subtype};
 
 /// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.

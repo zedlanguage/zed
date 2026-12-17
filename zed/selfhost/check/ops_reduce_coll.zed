@@ -3,33 +3,19 @@
 //! Mirrors: crates/zed-check/src/ops_reduce_coll.rs
 
 import check.ops_num.{extract_int_domain};
-
 import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag};
-
 import check.s5b_core.env.{TypeEnv};
-
 import domains.interval.{iv_hi, iv_lo};
-
 import domains.product.{IntDomain};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_tuple};
-
 import types.arena_node.{ArenaId, RecordField, TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{without_atoms};
-
 import types.float_domain.{float_domain_kind};
-
 import types.record.{rec_closed, rec_open};
 
 /// Extracted element type and static emptiness metadata of a reducible collection.

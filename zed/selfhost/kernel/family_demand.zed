@@ -13,13 +13,9 @@ import kernel.eval_hooks.{
   call_ensure_reindex_materialized,
   call_resolve_definedness_key,
 };
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_cmp_keys, session_miss_atom_for};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{family_get};
-
 import kernel.family_demand_finish.{
   DemandFrame,
   DemandResult,
@@ -28,7 +24,6 @@ import kernel.family_demand_finish.{
   MapLayer,
   step_demand_finish,
 };
-
 import kernel.family_demand_ops.{
   ContainsTag,
   LookupAction,
@@ -36,21 +31,13 @@ import kernel.family_demand_ops.{
   classify_lookup,
   finish_reindex_lookup,
 };
-
 import kernel.family_discard.{drop_first_kept_key, gen_demand_lookup, gen_key_to_frame_index};
-
 import kernel.family_slice_cache.{take_slice_contains_key};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.fix_attempt.{session_lookup_active_fix_value};
-
 import kernel.fix_tx.{session_is_fix_active};
-
 import kernel.value_coll_sort.{val_family_get};
-
 import kernel.value_types.{FamilyId, ValId};
-
 import num.error.{ord_is_lt};
 
 /// Handles non-delegating [ContainsTag] variants (`Reindex`, `Take`/`Slice`, `Drop`, `Gen`).

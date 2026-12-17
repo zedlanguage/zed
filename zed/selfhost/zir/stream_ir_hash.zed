@@ -9,9 +9,7 @@
 //! Mirrors: crates/zed-zir/src/stream_ir_hash.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.stream_ir.{
   ArrangementKey,
   OrderTag,
@@ -21,7 +19,6 @@ import zir.stream_ir.{
   WaveScopeDepth,
   stage_inputs,
 };
-
 import zir.stream_ir_hash_ops.{
   ops_hash_acyclic_stage,
   ops_write_kind_payload,
@@ -30,11 +27,8 @@ import zir.stream_ir_hash_ops.{
   write_key_extractor,
   write_order_tag,
 };
-
 import zir.stream_ir_hash_scc.{compute_cyclic_stage_alpha_digests};
-
 import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect};
-
 import zir.arr.{get_int};
 
 /// Domain-separated BLAKE3 tag for whole-[StreamPlan](stream_ir.zed) structural content digests.

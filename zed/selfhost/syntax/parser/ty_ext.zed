@@ -8,19 +8,12 @@
 //! directions written in type-facet arguments are parsed and dropped, as in Rust.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.error_payload.{SyntaxErrorUnexpectedToken};
-
 import syntax.ast.{arena_alloc_type};
-
 import syntax.ast.ids.{TypeId};
-
 import syntax.ast.ty_pat.{ArrowParam, ShapeDim, TypeArrow, TypeBound, TypeFacet};
-
 import syntax.ast.side.{
   arena_set_array_type_dims,
   arena_set_arrow_domain_upper,
@@ -29,9 +22,7 @@ import syntax.ast.side.{
   arena_type_bounds,
   arena_type_facets,
 };
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -48,9 +39,7 @@ import syntax.parser.core_cursor.{
   prev_span,
   push_error,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{finish_delim_item};
 
 /// Parses `[T]` or a fixed-shape `[T; ShapeDim, ...]` (`syntax.peg:346-347, 359`).

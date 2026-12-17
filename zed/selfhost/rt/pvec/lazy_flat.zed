@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/pvec/lazy_flat.rs
 
 import rt.word_atoms.{tag_f64};
-
 import rt.heap.{heap_bump_reuse_count, heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{PVecRootBody, heap_is_unique_ptr, heap_write_pvec_root};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_get};
-
 import rt.heap_tags.{RtError, obj_tag_flat_f64, obj_tag_flat_i64, rt_err_out_of_bounds};
-
 import rt.pvec_node.{
   heap_alloc_pvec_node,
   heap_alloc_pvec_root_raw,
@@ -18,7 +13,6 @@ import rt.pvec_node.{
   pvec_mask,
   pvec_node_word_at,
 };
-
 import rt.word.{Word, word_int, word_is_unit, word_unit};
 
 /// Mode flag stored in `PVecRootBody.pad` for a lazy-flat radix-32 overlay (`2`).

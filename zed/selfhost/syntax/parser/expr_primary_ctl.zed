@@ -9,25 +9,15 @@
 //! time linear in its tokens plus the callees' cost.
 
 import intern.interner.{interner_intern, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.format.where_match_fmt.{where_match_skip_atom};
-
 import syntax.token.{Token};
-
 import syntax.ast.{arena_alloc_expr, arena_alloc_pat};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr, ExprFor, ExprMatch, ForGen};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -43,9 +33,7 @@ import syntax.parser.core_cursor.{
   peek,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{
   finish_delim_item,
   recover_before_block,

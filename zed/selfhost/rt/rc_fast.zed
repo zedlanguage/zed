@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-rt/src/rc_fast.rs
 
 import rt.heap_raw.{RtHeap, heap_slot_get, heap_slot_set, object_layout};
-
 import rt.heap_tags.{
   RtError,
   obj_tag_bytes_buf,
@@ -13,7 +12,6 @@ import rt.heap_tags.{
   rc_count_mask,
   rc_frame_immortal,
 };
-
 import rt.iter_drop_raw.{dealloc_dead_node, rc_is_atomic};
 
 /// Region-arena header flag bit (`RcHeader.flags`).

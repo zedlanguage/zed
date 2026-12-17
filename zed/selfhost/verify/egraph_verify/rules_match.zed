@@ -11,9 +11,7 @@ import verify.egraph_verify.term.{
   cert_bin_tag,
   cert_unary_tag,
 };
-
 import verify.egraph_verify.rules_match_pass4.{match_builtin_pass4};
-
 import zir.arr.{get_int};
 
 /// Module-local constant map.

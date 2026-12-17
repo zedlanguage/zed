@@ -2,18 +2,14 @@
 //! crates/zed-rt/src/heartbeat.rs
 
 import rt.heartbeat.{canonical_tree_split};
-
 import rt.pam_f64.{
   exact_f64_acc_combine,
   exact_f64_acc_from_bits,
   exact_f64_acc_identity,
   exact_f64_acc_to_bits,
 };
-
 import rt.port_io_reason.{io_reason_is_retryable};
-
 import rt.port_io_reason_errno.{errno_to_io_reason};
-
 import rt.port_types.{CommitStrength, commit_strength_allows_retry_or_hedge};
 
 /// IEEE-754 bit pattern for `1.0_f64`.

@@ -7,35 +7,20 @@
 //! [bench_compile_workspace_elf_len], and [stage1_pure_self_check] with zero ambient host capabilities.
 
 import bytes_util.{gi};
-
 import elf64.{ComposedText, Elf64Input, compose_units, elf64_emit_object};
-
 import ir.{IrFunc};
-
 import ir_validate.{ir_validate};
-
 import lower.{RELOC_SYM_RODATA, UnitImage};
-
 import lower_bigint.{RELOC_SYM_BI_MIN};
-
 import pipeline.{compile_and_verify_fn};
-
 import stage1_driver.classify.{bench_o1_classify_probe};
-
 import stage1_driver.closure_plan.{FnRefPlan, plan_workspace_closures};
-
 import stage1_driver.lower_closure.{emit_empty_stub_ir, emit_fnref_thunk_ir};
-
 import stage1_driver.lower_expr.{lower_closure_to_ir_full, lower_fn_to_ir_with_closures};
-
 import stage1_driver.lower_frames.{ExtPool, PendingClosure, ext_pool_new};
-
 import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
-
 import stage1_driver.rodata.{RodataPool, rodata_pool_new};
-
 import stage1_driver.static_check.{run_unit_static_checks};
-
 import stage1_driver.types.{CheckSummary, CompileErr, FnSig, empty_fn_sig, err_backend, err_crypto};
 
 /// Register-allocator budget and ELF relocation slot constants.

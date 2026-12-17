@@ -11,11 +11,8 @@
 //!   differentiation order `T-1, T-2, ..., 0`.
 
 import ds.id.{fill_ints, set_int};
-
 import opt.ad_opt.diff_types.{sat_add_u64, sat_mul_u64, sat_sub_nonneg, u64_max_val};
-
 import opt.ad_opt.types.{AdOptError, RevolveAction, RevolvePlan, RevolveSimReport, TapeStrategy};
-
 import zir.arr.{get_int};
 
 /// Exact saturating binomial coefficient $\beta(c, r) = \binom{c + r}{r}$ (`revolve_beta`).

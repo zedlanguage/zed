@@ -20,30 +20,20 @@ import codegen.abi_dual.model.{
   hash_dual_plan,
   hash_layout_witness,
 };
-
 import codegen.abi_dual.niche.{
   classify_dual_niche,
   compute_layout_witness,
   seal_result_row,
   standard_word_dual_plan,
 };
-
 import codegen.s1_core.bytes_util.{bytes_eq};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{contains_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{FuncDef, Region, ZirModule};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import zir.validate.{validate_module};
 
 /// Typed empty `Region` fallback preventing `[never; 0]` union widening.

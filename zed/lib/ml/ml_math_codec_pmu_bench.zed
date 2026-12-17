@@ -2,11 +2,8 @@
 //! (`PortCaps = []`, executed via `zedc bench --require-pmu --dot-assign`).
 
 import codec_wire.{json_bench_linear};
-
 import math.{math_bench_neumaier_linear};
-
 import ml.jax.transforms.{scan_f64};
-
 import ml.llama.num.{neumaier_dot, silu_f64};
 
 /// Linear-time `codec_wire` RFC 8259 JSON validation `1x -> 8x` scaling benchmark.

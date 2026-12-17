@@ -9,13 +9,9 @@
 //!   `graph_fingerprint` mismatch protection.
 
 import ds.dom_lt.{solve_lengauer_tarjan};
-
 import ds.error.{DsError, ds_error_node_out_of_bounds};
-
 import ds.bitset.{bitset_word_has_any_in_range};
-
 import ds.graph.{DiGraph, digraph_edge_count, digraph_from_edges, digraph_node_count, digraph_reverse};
-
 import ds.id.{NodeId, fill_bools, fill_ints, fill_nodes, set_bool, set_int, set_node};
 
 /// Precomputed dominator tree for all vertices reachable from [entry].

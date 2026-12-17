@@ -13,9 +13,7 @@ import codegen.s1_core.clif_ir.{
   clif_sig_sysv,
   clif_val_name,
 };
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import num.int.{I64_MAX, I64_MIN};
 
 /// Minimal scalar `i64` graph op mirroring `zed_zir::ZirOp` lowered in `crates/zed-codegen/src/lib.rs`.

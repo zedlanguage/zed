@@ -5,11 +5,8 @@
 //! `crates/zed-resolve/src/overload.rs` 1-to-1.
 
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{CandidateSlice, OverloadSet, OverloadSetId};
-
 import resolve.overload.{CandidateChain, InternedEntry, OverloadInterner, overload_list_slice};
-
 import resolve.overload_slice.{
   CandidateView,
   candidate_view_empty,

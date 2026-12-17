@@ -7,13 +7,9 @@ import codegen.abi_dual.{
   abi_dual_roundtrip_word,
   abi_dual_verify_module_pair,
 };
-
 import codegen.abi_dual.codec.{tagged_word_atom, tagged_word_int};
-
 import codegen.abi_dual.model.{dual_lowering_config_new, dual_niche_context_default};
-
 import codegen.abi_dual.niche.{compute_layout_witness};
-
 import codegen.abi_map.{
   aot_run_sig,
   closure_trampoline_sig,
@@ -26,14 +22,12 @@ import codegen.abi_map.{
   ssa_val_from_slice,
   val_repr_reg_count,
 };
-
 import codegen.atom_table.{
   atom_table_byte_len,
   atom_table_default,
   atom_table_from_interner,
   atom_table_to_le_bytes,
 };
-
 import codegen.closure_gen.{
   LambdaMeta,
   declare_lambdas,
@@ -41,7 +35,6 @@ import codegen.closure_gen.{
   plan_indirect_apply_clif,
   plan_pack_words_to_slot,
 };
-
 import codegen.code_inspect.{
   emit_kind_as_str,
   emit_kind_parse,
@@ -49,11 +42,8 @@ import codegen.code_inspect.{
   inspect_function_codegen,
   inspect_module_codegen,
 };
-
 import codegen.codegen_lib.{RootI64Graph, detect_linker_in_paths, eval_root_i64, lower_root_i64_clif};
-
 import codegen.coll_ops.{coll_decl_specs, coll_prim_target};
-
 import codegen.jit.{
   ParamExpectation,
   jit_compile_plan,
@@ -62,7 +52,6 @@ import codegen.jit.{
   jit_validate_call_args,
   validate_arg_word,
 };
-
 import codegen.join_ops.{
   classes_mode_for_node,
   discard_flags_for_node,
@@ -71,21 +60,13 @@ import codegen.join_ops.{
   join_prim_symbol,
   zir_coll_elem_carrier_hint,
 };
-
 import codegen.s1_core.bytes_util.{bytes_to_hex};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import intern.interner.{interner_intern, interner_new, sym_id};
-
 import rt.word.{word_int};
-
 import span.types.{span_synthetic};
-
 import zir.facts.{domain_summary_from_interval, edge_fact_unknown, int_interval_closed};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_module_new};
-
 import zir.rc_model.{module_rc_plan_empty};
 
 /// Returns the 272-char lowercase hex encoding of `AtomTable::default().to_le_bytes()`.

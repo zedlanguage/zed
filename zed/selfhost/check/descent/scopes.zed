@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/descent/scopes.rs
 
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import check.descent.facts_step.{FnBodyAnalysis};
-
 import check.rec.calls.{push_decl_exprs, push_expr_children_with_owner};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Pushes child expressions of a non-decl statement [sid] for callable discovery.

@@ -6,31 +6,18 @@
 //! dependency graph strictly acyclic with `verify.egraph_verify.trace_bind`.
 
 import hash.digest.{digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.egraph_verify.error.{EGraphTraceVerifyReport, EGraphVerifyError, LimitErr};
-
 import verify.egraph_verify.eval.{StepCheckRes};
-
 import verify.egraph_verify.policy.{VerifyPolicy};
-
 import verify.egraph_verify.replay.{verify_egraph_cert};
-
 import verify.egraph_verify.term.{max_cert_preserved_versions};
-
 import verify.egraph_verify.trace_bind.{verify_module_cert_binding};
-
 import verify.egraph_verify.types.{EGraphCert, TraceOrderPreservationWitness, VersionPreservationEntry};
-
 import verify.grade.{Grade};
-
 import verify.trace_order.{verify_trace_order_cert};
-
 import verify.trace_order_types.{TraceOrderCert, TraceOrderReport};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_default};
-
 import zir.ir.{ZirModule, zir_index_ddg_ranks};
 
 /// Result of [verify_egraph_cert_with_trace_order].

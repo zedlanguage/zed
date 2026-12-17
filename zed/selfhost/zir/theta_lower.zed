@@ -8,23 +8,14 @@
 //! Mirrors: crates/zed-zir/src/theta_lower.rs
 
 import zir.arr.{concat_ints};
-
 import zir.builder.{ParamSpec};
-
 import zir.error.{ZirError};
-
 import zir.facts.{CostHint, EdgeFact, ZirType, edge_fact_typed, edge_fact_with_cost, edge_fact_with_purity};
-
 import zir.ir.{FuncDef, Node, Region, RegionKind, ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp, id_span_new};
-
 import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
-
 import zir.bytes.{int_fits_u32};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
 
 /// Optional [ZirError] holding the first recorded lowering error.

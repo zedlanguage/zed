@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_call_args.rs
 
 import intern.interner.{SymId};
-
 import kernel.value_types.{TermId, val_bool};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.{ArgSource};
-
 import check.elab.call_reorder.{reorder_bubbles_to_written, reorder_kernel_terms};
-
 import check.elab.corpus_khelpers.{emit_kernel_atom_wrap};
-
 import check.elab.kernel_bridge_record.{wrap_kcall_atom_bubbles};
-
 import check.elab.kernel_bridge_step.{
   KCallKind,
   KStep,
@@ -34,9 +25,7 @@ import check.elab.kernel_bridge_step.{
   krollback_scope,
   pop_term,
 };
-
 import check.elab.lower_call_args.{collect_default_dep_slots, plan_two_phase_call_args};
-
 import check.s4_core.check_types.{AtomBubblePolicy, atom_bubble_is_none};
 
 /// Sentinel expression ID used on impossible out-of-bounds fallback paths.

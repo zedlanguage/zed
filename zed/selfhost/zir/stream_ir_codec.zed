@@ -17,19 +17,12 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u32,
   bin_reader_remaining,
 };
-
 import zir.codec_bin_wire.{write_len, write_u16, write_u32};
-
 import zir.error.{CodecError};
-
 import zir.stream_ir.{StreamPlan, StreamStage, StreamStageId};
-
 import zir.stream_ir_codec_kind.{format_stream_ir_error, read_stage_kind, write_stage_kind};
-
 import zir.stream_ir_codec_ops.{read_effect, read_order, write_effect, write_order};
-
 import zir.stream_ir_validate.{validate_stream_plan};
-
 import zir.arr.{concat_ints, get_int};
 
 local K = {

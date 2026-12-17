@@ -7,20 +7,15 @@
 //! in `group_b1_scan`.
 
 import verify.law_replay.clone.{inline_region_into};
-
 import verify.law_replay.group_b1_scan.{
   StepSimplify,
   scan_flag_exclusive,
   simplify_step,
   singleton_step_fact,
 };
-
 import verify.law_replay.group_util.{fact_at, region_opt};
-
 import verify.law_replay.guards.{value_non_atom_pure};
-
 import verify.law_replay.guards_core.{const_i64, is_float_type, static_failure_atom, type_admits_atom};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -30,20 +25,15 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of};
-
 import verify.law_replay.index_emit.{
   collect_prim_nodes,
   collect_theta_nodes,
   node_span,
   replay_batch_emit_prim,
 };
-
 import verify.law_replay.keypath.{emit_site_before, node_inputs_arr, node_outputs_arr};
-
 import verify.law_replay.monoid.{is_collection_type, static_empty_collection, static_singleton_collection};
-
 import zir.ir.{ZirModule};
 
 /// Packed `PrefixScan` direction field mask (bits `0..=1`).

@@ -12,9 +12,7 @@ import verify.cost_cert.expr.{
   cost_expr_zero,
   cost_term_default,
 };
-
 import verify.cost_cert.expr_mono.{CostMonomial, OptCostMonomial, cost_monomial_cmp};
-
 import verify.cost_cert.expr_var.{
   ExpFactor,
   VarFactor,
@@ -25,9 +23,7 @@ import verify.cost_cert.expr_var.{
   max_poly_exp,
   size_var_cmp,
 };
-
 import num.rat.{rat_add, rat_mul};
-
 import verify.codec_int.{int_bit_len, int_cmp, rat_max, rat_min};
 
 /// Optional merged [VarFactor] list (`#none` when an exponent or factor cap is exceeded).

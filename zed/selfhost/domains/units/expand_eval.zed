@@ -5,19 +5,12 @@
 //! 403–408), split out of `expand.zed` so every module stays well below the 500 LOC cap.
 
 import domains.units.base_exp.{BaseExpansion, bexp_from_base_axis, bexp_mul_pow, bexp_one};
-
 import domains.units.def.{opt_unit_none};
-
 import domains.units.ext_intern.{StringInterner, interner_intern};
-
 import domains.units.ext_rat.{Rat, rat_is_one, rat_neg, rat_one, rat_zero};
-
 import domains.units.parse_factors.{ParsedUnitFactor, ParsedUnitLinear, ParsedUnitText};
-
 import domains.units.registry.{UnitRegistry, reg_lookup_name, reg_resolved_by_axis, reg_resolved_decl};
-
 import domains.units.repairs.{suggest_undeclared_repairs};
-
 import domains.units.types.{
   Unit,
   UnitAxisId,
@@ -28,7 +21,6 @@ import domains.units.types.{
   unit_log,
   unit_one,
 };
-
 import domains.units.vec.{UnitVec, UnitVecEntry, uvec_add_scaled, uvec_one};
 
 /// Resolution result for a `UnitText` string containing both the canonical `Unit` and its full

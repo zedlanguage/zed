@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-zir/src/remap_hash.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher};
-
 import intern.interner.{StringInterner};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath_hash.{hash_transform};
-
 import zir.remap.{NodeRemapInfo, RemapMoveKind, ZirInjectivityCert, ZirRemapOp};
-
 import zir.remap_hash_cert as cert_hash;
-
 import zir.remap_hash_cert.{hash_cert_iter};
 
 /// Domain framing tag for one [NodeRemapInfo](remap.zed) record (`0x68`).

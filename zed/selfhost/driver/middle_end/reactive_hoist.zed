@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-driver/src/middle_end/reactive_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.reactive_plan.{ReactiveAction, ReactivityPlan, WaveRootSpec};
-
 import driver.s2_core.types.{DriverError};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
 
 /// Hoist target kind for an RVSDG invariant directive (`zed_opt::hoist::HoistKind`).

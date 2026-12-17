@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-kernel/src/family_demand_ops.rs
 
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{
   EvalBreakBoolRes,
   EvalHooks,
@@ -15,23 +14,14 @@ import kernel.eval_hooks.{
   call_next_cursor_item,
   call_open_cursor,
 };
-
 import kernel.eval_state.{EvalSession, session_cmp_keys};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{SliceScanCache, StreamCursor, family_get, opt_cursor_none, opt_cursor_some};
-
 import kernel.family_demand_ops.{domain_source_of, try_range_domain};
-
 import kernel.fix_tx.{session_in_fix_discovery};
-
 import kernel.pmap.{pmap_last, pmap_rank_of};
-
 import kernel.value_types.{FamilyId, ValId, int_range_contains_int, val_get, val_variant_rank};
-
 import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
-
 import num.int.{int_cmp, int_from_zed, int_sub};
 
 /// Loop state for prefix skipping in [scan_take_slice_uncached].

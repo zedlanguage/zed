@@ -5,21 +5,13 @@
 //! Mirrors the candidate collection of `crates/zed-types/src/union_witness_compound.rs`.
 
 import domains.units.ext_intern.{str_cmp};
-
 import intern.interner.{StringInterner};
-
 import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, record_type_is_any_struct};
-
 import types.arena_ops_inter.{arena_inter, intersect_records};
-
 import types.dnf.{Dnf};
-
 import types.dnf.domain_parts.{order_sign};
-
 import types.dnf.indices.{field_index, raw_ids, raw_result, symbol_text, typed_ids};
-
 import types.dnf_compound.{CompoundClause, compound_clause_empty};
-
 import types.union.witness_data.{TypeWitness, witness_leaf, witness_tuple};
 
 /// Candidate compound witness generator emitted from tuple/struct DNF clauses.

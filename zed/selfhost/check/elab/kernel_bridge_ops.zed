@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_ops.rs
 
 import intern.interner.{SymId};
-
 import kernel.term as kt;
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, FieldUpdate, Param, StringPart};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.block_plan.{block_stmt_slice_full, block_stmt_slice_resolve};
-
 import check.elab.call_reorder.{reorder_kernel_terms};
-
 import check.elab.kernel_bridge_coll.{enter_kcoll_op, run_kcoll_step};
-
 import check.elab.kernel_bridge_flow.{enter_kselected_call, eval_karg, push_kprefix_stmt};
-
 import check.elab.kernel_bridge_r3.{enter_kr3_join, enter_kr3_order, enter_kr3_scan, run_kr3_step};
-
 import check.elab.kernel_bridge_record.{enter_krecord_lit, run_krecord_step};
-
 import check.elab.kernel_bridge_reduce.{finish_kreduce};
-
 import check.elab.kernel_bridge_remap.{enter_kremap_op, run_kremap_step};
-
 import check.elab.kernel_bridge_step.{
   KBlockItem,
   KCallKind,
@@ -51,19 +35,12 @@ import check.elab.kernel_bridge_step.{
   krollback_scope,
   pop_term,
 };
-
 import check.elab.kernel_bridge_with.{finish_kwith};
-
 import check.elab.kernel_call_args.{enter_kernel_two_phase_call};
-
 import check.elab.lower_intrinsic.{classify_target_has_intrinsic_call};
-
 import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
-
 import check.elab.lower_reduce.{unwrap_op_func};
-
 import check.s4_core.ast_walk.{resolved_expr_res};
-
 import check.s4_core.typed_unit.{
   typed_coll_op,
   typed_indirect_call_arg_order,

@@ -13,17 +13,11 @@ import zir.codec_text_lex.{
   text_lexer_parse_prefixed_id,
   text_lexer_peek_rparen,
 };
-
 import zir.codec_text_lex_ext.{parse_span, text_lexer_next_string};
-
 import zir.codec_text_parse.frames.{expect_head};
-
 import zir.error.{CodecError};
-
 import zir.ir.{FuncDef, Region, RegionKind, ZirModule};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import num.error.{int_dec_str};
 
 /// Parses `(kw pN pM ...)` into the list of handle indices with prefix [prefix].

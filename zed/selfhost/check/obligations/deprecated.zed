@@ -3,25 +3,17 @@
 //! Mirrors: crates/zed-check/src/obligations/deprecated.rs
 
 import syntax.ast.expr_ops.{CallArg};
-
 import check.obligations.call_loc_hash.defaults.{peel_annots, sym_str};
-
 import check.obligations.deprecated_repair.{
   DeprecatedDeclInfo,
   build_site_candidate,
   collect_deprecated_decls,
 };
-
 import check.obligations.model.{DeprecatedSite};
-
 import check.ports_consume.walk.{collect_pat_binders};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
 
 /// Worklist task for strictly iterative deprecation reference scanning.

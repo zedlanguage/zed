@@ -6,7 +6,6 @@
 //! `crates/zed-types/src/empty_coll.rs`, in an acyclic module layout.
 
 import domains.product.{IntDomain};
-
 import types.dnf.domain_parts.{int_domain_empty_fallback};
 
 /// Memoization key for completed emptiness and subtyping queries.

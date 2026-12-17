@@ -12,7 +12,6 @@
 //! - Every row-level map, predicate, flatmap, and fused batch matches Rust failure atoms identically.
 
 import num.int.{I64_MAX, I64_MIN};
-
 import opt.stream_fuse_eval_types.{
   StreamEvalError,
   StreamEvalOutcome,
@@ -26,7 +25,6 @@ import opt.stream_fuse_eval_types.{
   empty_stream_row,
   rem_euclid_i64,
 };
-
 import zir.stream_ir_ops.{
   FusedChainStep,
   FusedTerminalFold,

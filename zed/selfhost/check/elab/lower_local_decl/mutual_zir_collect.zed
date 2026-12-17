@@ -4,41 +4,23 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/mutual_zir.rs
 
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{NodeId, node_id};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_stmt};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena.{ty_arena_get};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import check.elab.{ElabError, unwrap_annotated};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer, zir_emit_const};
-
 import check.elab.lower_local_decl.order.{LocalFnEntry};
-
 import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
-
 import check.s4_core.ast_walk.{resolved_decl_def};
-
 import check.s4_core.typed_unit.{typed_def_type};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
 
 /// Capturing recursive local-function member descriptor.

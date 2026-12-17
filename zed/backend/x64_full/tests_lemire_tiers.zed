@@ -5,11 +5,8 @@
 //!    `OP[#pshufb]`.
 
 import decode.{decode_inst};
-
 import encode.{encode_inst};
-
 import inst.{OP, REG, X64Inst, inst_evex, inst_rr};
-
 import isa_tiers.{
   FEAT,
   TIER,
@@ -27,7 +24,6 @@ import isa_tiers.{
   isa_inst_req_features,
   isa_select_tier,
 };
-
 import x64_enc_consts.{EVEX};
 
 /// EVEX predication mode, sample opmask, and immediate test constants.

@@ -8,7 +8,6 @@ import clever_opt.{
   arm64_emit_early_return_prefix,
   arm64_lower_if_conv,
 };
-
 import clever_opt_ext.{
   A64_CLEVER_OPT,
   arm64_analyze_store_to_load,
@@ -20,23 +19,14 @@ import clever_opt_ext.{
   arm64_lower_signed_bounds_guard_8,
   arm64_try_lower_bitwise_imm,
 };
-
 import consts.{A64_COND, A64_OP, A64_REG};
-
 import decode.{decode_word, roundtrip_ok};
-
 import encode.{encode_inst, mk_inst};
-
 import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP, arm64_decode_bitmask_imm, arm64_encode_bitmask_imm};
-
 import ir.{IrFunc, vty_i64, vty_void};
-
 import ir_consts.{IR_OP};
-
 import isa_tiers.{fill_i, gi, op_is_dit_whitelisted, op_required_features};
-
 import programs.{mk_base_fn};
-
 import regalloc.{arm64_regalloc_cfg};
 
 /// Counts occurrences of [want_op] when decoding every 32-bit word in [words].

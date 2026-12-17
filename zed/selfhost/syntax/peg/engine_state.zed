@@ -7,13 +7,9 @@
 //! The recursive evaluator that uses them is in `syntax.peg.engine`.
 
 import syntax.peg.compile_types.{CompiledPeg};
-
 import syntax.peg.engine_types.{PegParseResult, PegParseStats, RuleOutcome};
-
 import syntax.peg.memo.{SparseMemo};
-
 import syntax.peg.tree.{MatchId, RawChild, RawTreeBuilder, raw_tree_finish};
-
 import syntax.peg.types.{peg_decode_at, peg_is_utf8_cont, peg_utf8_width};
 
 /// Mutable state of one parse run.

@@ -15,9 +15,7 @@ import driver.agent_json.{
   json_str_val,
   json_writer_new,
 };
-
 import driver.s1_core.text.{dec_str, str_cmp, str_pad_left, str_pad_right, str_trim_end_nl};
-
 import driver.s1_core.types.{max_standalone_aot_bytes};
 
 /// One attributed function, prelude helper, or runtime helper symbol in a size report.

@@ -13,7 +13,6 @@ import types.arena_node.{
   record_type_field,
   record_type_is_any_struct,
 };
-
 import types.arena_ops_inter.{
   InterRecOut,
   NormFieldsOut,
@@ -22,11 +21,8 @@ import types.arena_ops_inter.{
   intersect_records,
   normalize_record_fields,
 };
-
 import types.record_ops.{RecordTypeOut, record_field_type};
-
 import types.record_ops_fields.{RecordFieldsOut, record_fields};
-
 import types.record_ops_with.{record_with_field, record_with_fields};
 
 /// Looks up [name] inside sorted [rec] in $O(\log k)$ binary search time.

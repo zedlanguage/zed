@@ -11,11 +11,8 @@
 //! - [canonical_tree_reverses] returns `true` iff `plan.side == #right && !plan.spec.props.commutative`.
 
 import num.int.{Int};
-
 import num.rat.{Rat};
-
 import opt.fold_plan.{FoldPlan, FoldPolicy};
-
 import zir.arr.{get_int};
 
 /// Dynamic carrier value covering every `FoldCarrier` for generic plan execution.

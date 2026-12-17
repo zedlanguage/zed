@@ -4,35 +4,20 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll.rs
 
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import check.elab.call_reorder.{reorder_zir_coll_args};
-
 import check.elab.lower_call_args.{raw_arg_sources};
-
 import check.elab.lower_expr_coll.patch.{emit_zir_map_patch};
-
 import check.elab.lower_expr_coll.patch_fn.{emit_zir_fn_patch};
-
 import check.elab.lower_expr_coll.patch_splice.{emit_zir_array_patch, emit_zir_array_splice};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer, drain_vals, zir_emit_prim};
-
 import check.s4_core.check_types.{CollectionOp};
-
 import check.s4_core.typed_unit.{typed_indirect_call_arg_order};
-
 import check.s4_core.util.{get_int_or};
-
 import check.s4_core.zir_step_types.{CollStep};
 
 /// Schedules ZIR lowering for a resolved built-in `CollectionOp` call or method call onto [work].

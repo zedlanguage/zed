@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/binary_bits.rs
 
 import syntax.consts.{BITS_64, BITS_PER_BYTE, BYTE_BIT_MASK, BYTE_BIT_SHIFT, UTF8_MAX_BYTE};
-
 import syntax.user_grammar.binary_scalar.{decode_scalar_value, encode_scalar_value};
-
 import syntax.user_grammar.ir.{BitOrder, Endianness, ScalarType};
-
 import syntax.user_grammar.value.{ScalarValue};
 
 /// Zero-allocation bit-level reader over a raw byte array (`0..=255`).

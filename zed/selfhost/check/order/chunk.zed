@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/order/chunk.rs
 
 import check.order.lattice.{write_order_fact, write_order_key};
-
 import check.order.lattice_a.{
   OrderDir,
   OrderKeyId,
@@ -17,16 +16,13 @@ import check.order.lattice_a.{
   order_key_eq,
   order_rel_strict_asc,
 };
-
 import check.order.mono_alg.{
   Monotonicity,
   monotonicity_as_str,
   monotonicity_hash_tag,
   monotonicity_is_monotone,
 };
-
 import hash.digest.{ContentAddress, digest_eq};
-
 import hash.hasher.{hasher_new};
 
 /// Framed BLAKE3 domain tag for `chunkBy` certificates.

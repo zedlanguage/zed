@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/calls_match.rs
 
 import check.arrow_names.dispatch.{resolve_indirect_arrow_slots};
-
 import check.atom_bubble.{split_arg_atoms};
-
 import check.diag.{
   E_NOT_CALLABLE,
   E_TYPE_MISMATCH,
@@ -15,11 +13,8 @@ import check.diag.{
   no_matching_overload_diag,
   type_mismatch_diag,
 };
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.{type_env_set_call_arg_bubbles};
-
 import check.s5a_core.calls_fmt.{
   calls_format_arg_list,
   calls_format_arrow,
@@ -27,29 +22,17 @@ import check.s5a_core.calls_fmt.{
   calls_try_union_domain_ret,
   calls_union_with_atoms,
 };
-
 import check.s5a_core.env_ops.{peel_mu_head};
-
 import check.s5a_core.types.{CallSite, CheckInputs, FnSig, ResolvedCallArg, TypeEnv};
-
 import check.s5a_core.types_aux.{AtomBubblePolicy};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.empty.{is_empty};
-
 import types.print.{format_type};
-
 import types.subtype.{arena_is_subtype};
 
 /// Re-exports `calls_union_with_atoms` for `check.calls` and `s5a_core.calls_aux`.

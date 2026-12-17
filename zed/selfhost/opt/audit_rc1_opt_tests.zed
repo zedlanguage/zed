@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-opt/src/lib.rs (opt pass parity and Perceus `RC=1` regression suite).
 
 import opt.const_map_lower.{ConstMapEntry, dedup_const_map_entries, lookup_const_key};
-
 import opt.rec_dp_affine.{determinant_int, solve_affine_wavefront, verify_affine_wavefront_shape};
 
 /// Builds `n` constant-map entries with a fixed key modulus so `dedup_const_map_entries` exercises repeated

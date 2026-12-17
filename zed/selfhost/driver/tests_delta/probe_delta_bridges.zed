@@ -5,64 +5,37 @@
 //! Shard F4 pure-Zed bridges/pins/wire probe suite.
 
 import driver.agent_query_ast_hash.{alpha_hash_ast_decl_iter};
-
 import driver.dbsp_eval.{eval_dbsp_value};
-
 import driver.driver_deep_parity_test.{test_manifest_caps_saturating_mul_overflow};
-
 import driver.driver_parity_driver.{driver_parity_checksum};
-
 import driver.driver_pmu_bench.{bench_o1_seq_heap_tag};
-
 import driver.gardel.{gardel_driver_smoke};
-
 import driver.intrinsics_driver.{compile_source_with_cpu_tiers_with_mode};
-
 import driver.kernel_port_bridge.{
   bridge_fs_read_bytes,
   bridge_fs_write_bytes,
   bridge_sync,
   kernel_port_bridge_new,
 };
-
 import driver.kernel_port_bridge_io.{op_fs_read_bytes, op_fs_write_bytes};
-
 import driver.kernel_port_bridge_state.{bridge_atom_table_from_interner};
-
 import driver.manifest_caps.{default_cli_caps, main_limits_unbounded};
-
 import driver.middle_end_pass_cert.{emit_middle_end_pass_cert, verify_middle_end_pass_cert};
-
 import driver.pin_ops_diamond.{emit_canonical_diamond_pins, parse_and_validate_diamond_pins};
-
 import driver.pin_ops_diamond_model.{DiamondDepSpec};
-
 import driver.pure_zed_fixpoint.{fixpoint_attest_hashes, fixpoint_sidecar_text, fixpoint_verify_sidecar_hash};
-
 import driver.r7_wire_eval.{decode_zug1_header};
-
 import driver.rpc_split_wire.{rt_rpc_error_atom_code};
-
 import driver.rt_compile_jit.host_bridge.{map_refusal, rt_compile_config_default};
-
 import driver.workspace_diags.{collect_legacy_block_local_strip_edits};
-
 import driver.pipeline_aot.{binary_sidecar_path, is_private_dir_mode_valid, is_private_file_mode_valid};
-
 import driver.workspace_loader.resolve_grants.{select_manifest_prelude_units, should_check_workspace_grants};
-
 import hash.hasher.{hasher_hash_str};
-
 import intern.interner.{SymId, interner_new};
-
 import kernel.value_types.{val_arena_new, val_bytes, val_get, val_str};
-
 import span.types.{file_id_new};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zir.builder.{builder_finish, builder_new};
-
 import zir.intrinsics_tiers.{cpu_tier_baseline};
 
 /// Probes `kernel_port_bridge`, `dbsp_eval`, `r7_wire_eval`, `rpc_split_wire`, `rt_compile_jit.host_bridge`,

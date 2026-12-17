@@ -11,33 +11,24 @@ import check.facet.laws_sound.{
   spec_eval_project1,
   spec_eval_project2,
 };
-
 import check.facet.stage.{ProofGrade};
-
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.facet_sound_aux.{
   E_FACET_LAW_VIOLATION,
   FacetLawKind,
   FiniteFacetSpec,
   LawCounterexample,
 };
-
 import types.facet.defs.{ReductionDef, reduction_def_apply};
-
 import types.facet.error.{FacetError, facet_error_display};
-
 import types.facet.lattice.{FiniteLattice, lattice_le, lattice_len, lattice_top};
-
 import types.facet.lattice_verify.{lattice_verify_laws};
-
 import types.facet.target.{
   facet_op_binary_all,
   facet_op_binary_as_str,
   facet_op_unary_all,
   facet_op_unary_as_str,
 };
-
 import types.facet.types.{facet_id_eq, facet_kind_as_str};
 
 /// Exhaustively verifies all `Lattice`, transfer/projection monotonicity, and (for `#evidence`)

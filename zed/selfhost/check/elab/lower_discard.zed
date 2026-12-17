@@ -4,26 +4,18 @@
 //! Mirrors: crates/zed-check/src/elab/lower_discard.rs
 
 import intern.interner.{interner_get};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.stdio_push.{
   PORT_STATE_NAMES,
   emit_if_gamma_with_ports,
   ensure_zir_port_state,
   inherit_parent_port_states,
 };
-
 import check.elab.block_plan.{
   BlockStmtSlice,
   block_stmt_slice_resolve,
@@ -31,9 +23,7 @@ import check.elab.block_plan.{
   plan_block,
   wild_tuple_atom_slots,
 };
-
 import check.elab.lower_expr_call.{bind_targets};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -44,9 +34,7 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.s4_core.typed_unit.{TypedUnit};
-
 import check.s4_core.zir_step_types.{DiscardGuardStep, ScopeMark};
 
 /// Classification of a discarded statement for kernel-bridge guarding.

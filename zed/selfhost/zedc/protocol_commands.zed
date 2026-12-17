@@ -4,11 +4,8 @@
 //! Mirrors: crates/zedc/src/protocol_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec};
-
 import zedc.agent_commands.{render_dev_snapshot_pure, render_skills_list_pure};
-
 import zedc.commands.{zedc_version};
-
 import zedc.core.json_writer.{
   JsonWriter,
   jw_begin_field_arr,
@@ -24,22 +21,16 @@ import zedc.core.json_writer.{
   jw_new,
   jw_str_val,
 };
-
 import zedc.core.text.{str_contains};
-
 import zedc.lsp_json_lex.{JsonDoc, json_as_str, json_get, json_is_obj, json_node};
-
 import zedc.lsp_json_parse.{parse_json};
-
 import zedc.inspect_commands.{ExplainArgs, cmd_explain_pure};
-
 import zedc.mcp_patch_rpc.{
   confine_mcp_virtual_path,
   handle_mcp_patch_apply,
   mcp_patch_session_new,
   mcp_patch_session_with_root,
 };
-
 import zedc.mcp_patch_rpc_types.{McpPatchSession};
 
 /// CLI arguments for `zedc mcp`.

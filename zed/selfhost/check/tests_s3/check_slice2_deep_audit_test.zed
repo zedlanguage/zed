@@ -1,21 +1,13 @@
 //! Deep audit parity and hardware-PMU scaling test suite for `zed/selfhost/check/` Slice 2.
 
 import check.introspect.zir_view.{zir_view_new, zir_view_sorted_refs};
-
 import check.introspect.zir_view_hash.{DeclRefMeta};
-
 import check.scan.types.{scan_method_direction};
-
 import check.unit_check.model.{const_val_as_rat};
-
 import domains.units.ext_intern.{f32_from_bits, f64_from_bits};
-
 import domains.units_affine.types.{cval_from_f32, cval_from_f64};
-
 import intern.interner.{interner_new};
-
 import types.arena_node.{TypeId};
-
 import zir.ir.{zir_module_new};
 
 /// IEEE-754 `f64` bit pattern for `2.0`.

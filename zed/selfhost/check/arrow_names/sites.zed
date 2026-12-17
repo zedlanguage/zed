@@ -10,31 +10,18 @@ import check.arrow_names.{
   check_arrow_name_compat,
   shape_from_fn_sig,
 };
-
 import check.arrow_names.extract.{bind_targets_arrow_shape};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.{type_env_lookup_scope_sym};
-
 import check.s5a_core.types.{CheckInputs, FnSig, ResolvedCallArg, TypeEnv};
-
 import check.s5a_core.types_aux.{ArrowNameShape, AstTypeId};
-
 import check.s5a_core.types_ops.{resolved_view_expr, span_key};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{ExprId};
 
 /// Iteration cap when resolving expression shapes.

@@ -6,7 +6,6 @@
 //! (`!(a < b) && !(b < a) && !(a == b)`).
 
 import zir.ad_jvp.abs_pow.{emit_kink_value};
-
 import zir.ad_jvp.jvp_emit.{
   jb_create_region,
   jb_emit_prim_ty,
@@ -14,9 +13,7 @@ import zir.ad_jvp.jvp_emit.{
   jb_expect_4,
   jb_set_region_results,
 };
-
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_gamma};
-
 import zir.ad_jvp.shared.{
   ScalarCarrier,
   attach_not_diff_atom,
@@ -24,19 +21,12 @@ import zir.ad_jvp.shared.{
   scalar_carrier_is_float,
   scalar_carrier_to_zir_type,
 };
-
 import zir.ad_jvp.state.{DualOut, JvpState, jvp_inc_kinks_guarded};
-
 import zir.ad_jvp.types.{TangentVal, jvp_config_not_diff_atom};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir_ops.{PrimOp};
-
 import span.types.{Span};
 
 /// Emits 3-way `Gamma` dual `min(a, b)` or `max(a, b)` with tie kink and `NaN` handling.

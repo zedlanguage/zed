@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-opt/src/gamma_tuple_split_tree.rs.
 
 import opt.int_interval_prop.{prim_int_bounds, zir_int_closed_i128};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{
   EdgeFact,
   ValueRepr,
@@ -17,9 +14,7 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import zir.ir.{
   Node,
   Region,
@@ -30,9 +25,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, id_span_empty};
 
 /// Maximum tuple arity scalarized across a `Gamma` join.

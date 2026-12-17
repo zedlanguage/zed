@@ -11,7 +11,6 @@ import check.facet_wire.units_lower.ho_fn.{
   ho_grade_scalar_ty,
   ho_param_has_units,
 };
-
 import check.facet_wire.units_lower.plan.{
   cmp_prog,
   compose_rw_prog,
@@ -19,35 +18,20 @@ import check.facet_wire.units_lower.plan.{
   point_scale_prog,
   synth_expr_qty,
 };
-
 import check.facet_wire.units_lower.sigs.{UnitWalkShared, carrier_ty};
-
 import check.facet_wire.units_lower.walk_build.{UnitExprId, UnitSite};
-
 import check.s5a_core.types_aux.{RwProgram, UnitRewrite};
-
 import check.unit_check.model_a.{QuantityType, qty_unitless};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.ext_rat.{Rat};
-
 import domains.units_affine.cmp.{CrossUnitCmpPlan};
-
 import domains.units_affine.convert_types.{ConversionPlan};
-
 import domains.units_affine.types.{ConstNumericVal, NumericKind};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Diagnostic code emitted when a cross-unit float comparison has no exact runtime scaling.

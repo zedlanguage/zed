@@ -14,13 +14,9 @@ import check.diag.{
   type_mismatch_diag,
   unhandled_failure_diag,
 };
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.{type_env_bind_scope_sym, type_env_push_diag};
-
 import check.env.tx_ops.{type_env_set_def_type};
-
 import check.failure_else.{
   ElseTagArmEntry,
   bind_else_tag_entries,
@@ -29,35 +25,20 @@ import check.failure_else.{
   collect_escaped_atom_repairs,
   format_else_tag_pat,
 };
-
 import check.s5a_core.arr.{s5a_join_strs};
-
 import check.s5a_core.failure_pat.{failure_bind_pat_type, failure_extract_payload_for_tag};
-
 import check.s5a_core.types.{ResolvedUnitView, TypeEnv};
-
 import check.s5a_core.types_ops.{resolved_view_pat};
-
 import diag.model.{diag_error, diag_warning};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_pat, arena_pat_span, arena_ty};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import types.arena_ctors.{arena_atom};
-
 import types.arena_node.{TypeArena, TypeId, type_id_eq};
-
 import types.arena_ops.{ty_diff};
-
 import types.atoms.{atom_tags, extract_atoms, without_atom_tag, without_atoms};
-
 import types.subtype.{arena_is_subtype, is_subtype};
 
 /// Classification of what failure atoms an `else` arm pattern catches.

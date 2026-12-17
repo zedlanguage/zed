@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-codegen/src/match_plan/skip.rs
 
 import codegen.match_plan.{collect_switch_chain_with_fwd};
-
 import codegen.match_plan.range.{SwitchAnalysisCtx, def_node_of};
-
 import codegen.proof_opts.{ModuleOptPlan, module_opt_node};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.rc_liveness.tree_build.{def_empty_node};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_node};
 
 /// Returns `true` iff [nid] is a pure leaf `Prim` or `Const` with zero RC ops.

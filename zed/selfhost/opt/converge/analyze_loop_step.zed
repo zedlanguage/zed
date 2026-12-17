@@ -18,13 +18,9 @@ import opt.converge.analyze_util.{
   node_outs,
   peel_load_param,
 };
-
 import opt.converge.types.{ArgSlot, ModuleSummary};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{Region, ZirModule};
 
 /// Checks whether binary comparison node [nid] compares peeled [x] and [y] in either operand order.

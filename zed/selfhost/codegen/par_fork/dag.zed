@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/par_fork/dag.rs
 
 import codegen.par_fork.dag_inline.{emit_dag_inline};
-
 import codegen.par_fork.inline.{
   DagChunkThunkMeta,
   DagScheduleMeta,
@@ -11,11 +10,8 @@ import codegen.par_fork.inline.{
   emit_parallel_out_join,
   emit_zero_init_word_slot,
 };
-
 import codegen.par_fork.lower.{eval_guard_bool};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{
   ClifFunc,
   ClifModule,
@@ -25,15 +21,10 @@ import codegen.s2_core.clif.{
   clif_func_new,
   clif_module_add_func,
 };
-
 import rt.word_atoms.{tag_unit};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{ForkMode};
-
 import zir.par_fork.{DagInputSource, DagSchedulePlan};
 
 /// Flattened input descriptor arrays mirroring `RtDagScheduleDesc` (`120` bytes C-ABI).

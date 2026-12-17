@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.par_fold.{F64ReduceOp};
-
 import rt.par_fold_exec.{fold_exec_f64_bits, fold_exec_serial_flag, select_fold_exec};
 
 /// Probes Issue #6 executor selection and canonical `f64` bits for one reduction shape.

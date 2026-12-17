@@ -6,17 +6,11 @@
 //! `proved_nonzero_int_value`, `proved_positive_int_value`).
 
 import intern.interner.{SymId};
-
 import verify.par_fork_verify.types.{ParForkVerifyError};
-
 import zir.arr.{get_int};
-
 import zir.facts.{OptInt, ZirRecordField, int_interval_is_inverted};
-
 import zir.ir.{Node, ValueDef, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, PrimOp};
 
 /// Module-local constant map.

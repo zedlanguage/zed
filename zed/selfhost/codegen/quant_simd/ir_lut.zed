@@ -3,16 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/quant_simd/ir_lut.rs
 
 import codegen.quant_simd.ir_bits_i8.{emit_i8x16_dot_step, init_quant_sig};
-
 import codegen.quant_simd.types.{
   LutQuantFormat,
   lut_format_decode_nibble_scalar,
   lut_format_decode_two_bit,
   lut_format_elems_per_byte,
 };
-
 import codegen.s2_core.bits.{int_str, u8_wrap};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
 
 /// 128-bit SIMD `swizzle` LUT table size (`16`), 2-bit masks, and per-iteration element steps.

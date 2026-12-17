@@ -1,13 +1,9 @@
 //! Mirrors: crates/zed-rt/src/stack.rs
 
 import rt.cancel_group.{CancelGroup, cancel_group_cancel, cancel_group_new};
-
 import rt.fuel.{FuelScopeStack, fuel_scope_stack_new};
-
 import rt.heap.{heap_live_objects, heap_new, heap_stats, heap_with_memory_limit};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.pmu_port.{
   PmuError,
   PmuRegistry,
@@ -18,11 +14,8 @@ import rt.pmu_port.{
   pmu_registry_start,
   pmu_registry_stop_read,
 };
-
 import rt.port_cap.{PortCaps, port_caps_deny_all};
-
 import rt.word.{Word, word_atom};
-
 import rt.word_atoms.{atom_alloc_failed, atom_stack_overflow, u32_max};
 
 /// Default maximum call-frame nesting depth (`4096`).

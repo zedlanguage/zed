@@ -6,13 +6,9 @@
 //! driver and initial value. Law 12 (`FixUnfolding`) and the combined Group C1 facade live in `group_c1`.
 
 import span.types.{u32_max};
-
 import verify.law_replay.clone.{inline_region_into, region_tree_uses_any_set};
-
 import verify.law_replay.group_util.{fact_at, node_opt, region_opt};
-
 import verify.law_replay.guards.{is_pure_total_region};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -22,26 +18,18 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
-
 import verify.law_replay.index_emit.{
   node_span,
   replay_batch_create_region,
   replay_batch_emit_node,
   set_region_results,
 };
-
 import verify.law_replay.keypath.{EmitSite, emit_site_before, node_inputs_arr, node_outputs_arr};
-
 import verify.law_replay.prim_eq.{prim_op_eq};
-
 import zir.arr.{concat_ints, slice_ints};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Outcome of attempting to fuse one adjacent `Theta` pair.

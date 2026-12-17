@@ -6,17 +6,11 @@
 //! inline. These bounds-checked helpers give every replay group uniform total reads over live `zir`.
 
 import ds.id.{ints_eq};
-
 import verify.law_replay.keypath.{node_inputs_arr, node_outputs_arr};
-
 import verify.law_replay.prim_eq.{prim_op_eq};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_unknown};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ops.{NodeKind, PrimOp};
 
 /// Returns node [nid] of [m], or `#none` when it is out of bounds (the Rust `module.nodes.get(nid)`).

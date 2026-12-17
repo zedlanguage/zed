@@ -1,7 +1,6 @@
 //! Adversarial audit regression tests for `zed/lib/ml/llama/` (`PortCaps = []`).
 
 import gguf.{GgufFile, gguf_get_kv, gguf_get_tensor, gguf_parse, gguf_serialize};
-
 import gguf_wire.{
   GGUF_SPEC,
   GgufKv,
@@ -11,9 +10,7 @@ import gguf_wire.{
   gguf_parse_kv,
   gguf_zero_pad,
 };
-
 import model.{LlamaConfig, LlamaLayerWeights, LlamaModel, llama_model_from_gguf, llama_model_to_gguf};
-
 import num.{
   round_clamp_int,
   f16_bits_to_f64,
@@ -33,11 +30,8 @@ import num.{
   sin_f64,
   softmax_f64,
 };
-
 import ops.{gqa_attention, kv_cache_init, kv_cache_update, rms_norm, rope_apply};
-
 import quant.{mxfp4_quantize_block, q4_0_quantize_block, q4_k_quantize_block, q8_0_quantize_block};
-
 import sampler.{SamplerRng, sample_greedy, sample_top_p};
 
 /// Auto-total map of expected bit patterns, indices, and lengths for `audit_test.zed`.

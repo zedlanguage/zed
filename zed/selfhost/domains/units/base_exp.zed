@@ -19,7 +19,6 @@ import domains.units.ext_num.{
   int_pow2,
   safe_shr,
 };
-
 import domains.units.ext_rat.{
   Rat,
   rat_add,
@@ -34,7 +33,6 @@ import domains.units.ext_rat.{
   rat_pow_checked,
   rat_zero,
 };
-
 import domains.units.vec.{UnitVec, uvec_add_scaled, uvec_eq, uvec_from_axis, uvec_one};
 
 /// Maximum bit-width permitted for exact rational scale factors (`4096` bits).

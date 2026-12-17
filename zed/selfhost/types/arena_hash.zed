@@ -5,13 +5,9 @@
 //! hash-consing runs in $O(1)$ amortized time with zero false sharing and zero platform dependence.
 
 import domains.bound.{Bound};
-
 import domains.interval.{Interval};
-
 import domains.product.{IntDomain, idom_eq};
-
 import types.arena_node.{RecordField, RecordType, TypeId, TypeNode, type_id_eq};
-
 import types.float_domain.{FloatDomain, float_domain_eq, float_domain_key_range, float_kind_rank};
 
 local K = {

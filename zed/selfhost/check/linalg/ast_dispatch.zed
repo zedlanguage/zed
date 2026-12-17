@@ -4,33 +4,21 @@
 //! Mirrors: crates/zed-check/src/linalg/ast_dispatch.rs
 
 import check.linalg.ast_dispatch_a.{dispatch_binary_linalg, dispatch_unary_linalg};
-
 import check.linalg.ast_enter_a.{AstLinalgType, LinalgEvalCtx, extract_str_expr};
-
 import check.linalg.ast_unify.{tracker_record_einsum_eqs};
-
 import check.linalg.ast_unify_a.{
   call_unifier_commit_and_unmap,
   call_unifier_map_new,
   call_unifier_remap_tensor,
 };
-
 import check.linalg.contraction_a.{CheckedLinalgResult};
-
 import check.linalg.einsum.{check_einsum};
-
 import check.linalg.einsum_a.{einsum_spec_parse};
-
 import check.tensor.units_a.{TensorType};
-
 import diag.model.{DiagDoc};
-
 import intern.interner as ast_it_m;
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{ExprId};
 
 /// Local alias for AST `StringInterner`.

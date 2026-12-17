@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-zir/src/keypath.rs
 
 import zir.facts.{FactAddress};
-
 import zir.ir_ops.{ConstVal};
-
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import zir.ir_ids.{ValueId};
 
 /// Single immutable structural coordinate in a ZIR [KeyPath].

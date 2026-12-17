@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/theta_ckpt_rev.rs.
 
 import zir.builder.{param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_create_region,
   vb_emit_apply,
@@ -20,11 +18,8 @@ import zir.ad_vjp.builder.{
   vb_expect_1,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.state.{VjpState};
-
 import zir.ad_vjp.theta_revolve.{emit_select_int};
-
 import span.types.{Span};
 
 /// Immutable type and callee metadata bundled for checkpointed `Theta` reversal.

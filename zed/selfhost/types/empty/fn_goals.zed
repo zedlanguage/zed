@@ -14,13 +14,9 @@
 //! ```
 
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{carrier_mask_intersects};
-
 import types.dnf.indices.{raw_ids};
-
 import types.empty.goal.{GoalNode, GoalPool, PoolGoal, goal_alloc};
-
 import types.empty.goal_build.{
   alloc_nodes,
   goal_all_ids,
@@ -30,7 +26,6 @@ import types.empty.goal_build.{
   goal_any_rev,
   goal_true,
 };
-
 import types.empty.states.{
   ArrowSig,
   CoordSpec,

@@ -9,15 +9,10 @@
 //! $O(n)$ in the certificate size for digest computation.
 
 import hash.digest.{digest_zero};
-
 import opt.egraph.cert.term.{cert_sort_of_tag};
-
 import opt.egraph.rules.{RG_TAG};
-
 import verify.egraph_verify.codec.{egraph_cert_with_computed_digest};
-
 import verify.egraph_verify.term.{CertNode};
-
 import verify.egraph_verify.types.{
   CertJustification,
   CertLawFlags,
@@ -35,9 +30,7 @@ import verify.egraph_verify.types.{
   law_flags_exact_default,
   safety_from_tag,
 };
-
 import zir.arr.{get_int};
-
 import zir.ddg_rank.{VersionRank};
 
 // --- Safety & Guard Converters ---

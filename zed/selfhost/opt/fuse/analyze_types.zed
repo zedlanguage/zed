@@ -13,17 +13,11 @@
 //!   `#nondeterministic`).
 
 import opt.fold_plan.{FoldPlan};
-
 import opt.fuse.types.{FuseConfig};
-
 import opt.laws.op_mask.{default_remap_info};
-
 import verify.cert.{BuilderKind};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Structural descriptor of a `FilterMap` [AppShape] stage (`FilterMapShape`).

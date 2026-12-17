@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-stage/src/unit_env.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import stage.p2_core.ast_util.{StageResolvedView, unwrap_decl_id};
-
 import stage.p2_core.check_types.{KnownFacts, TerminationTable};
-
 import stage.p2_core.limits.{StageError, StageLimits};
-
 import stage.residual.{ResidualZir, build_residual_zir_with_limits_and_impure};
-
 import stage.unit_env_prune.{PruneTypedView, build_pruned_ast_for_elab};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_ty, arena_type_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{ConstVal};
 
 /// Seeded header entry for a top-level declaration collected during Pass 1.

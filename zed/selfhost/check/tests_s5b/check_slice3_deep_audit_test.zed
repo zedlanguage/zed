@@ -2,13 +2,9 @@
 //! (`zed/selfhost/check/tests_s5b/check_slice3_deep_audit_test.zed`).
 
 import check.numeric_family.{parse_extended_float_lexeme_bits};
-
 import check.s4_core.util.{strip_underscores};
-
 import check.s5a_core.arr.{s5a_join_strs};
-
 import check.shared_s1.arr.{s1_join_strs};
-
 import check.shared_s1.lit.{parse_int_lexeme};
 
 /// Minimal Perceus `RC=1` dual-array graph builder mirroring `unused_val/collect.zed::ug_alloc_node`.

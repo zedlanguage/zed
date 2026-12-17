@@ -3,14 +3,12 @@
 //! Mirrors: crates/zed-check/src/error_bounds/lower.rs
 
 import check.descent.annots.{parse_int_lexeme};
-
 import check.error_bounds.annot.{
   collect_approx_annots,
   extract_param_bounds,
   infer_fn_carrier,
   parse_approx_annot,
 };
-
 import check.error_bounds.interval.{
   ApproxSpec,
   BoundInterval,
@@ -25,7 +23,6 @@ import check.error_bounds.interval.{
   carrier_label,
   carrier_unit_roundoff,
 };
-
 import check.error_bounds.lower_util.{
   compact_output_last,
   finish_binary_op,
@@ -33,29 +30,17 @@ import check.error_bounds.lower_util.{
   finish_unary_op,
   parse_decimal_rat,
 };
-
 import check.error_bounds.plan.{check_lowered_dag};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.error.{ord_to_int};
-
 import num.int.{int_from_zed};
-
 import num.rat.{Rat, rat_cmp, rat_from_int, rat_is_positive, rat_to_string};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.expr_ops.{BinOp, Param, UnaryOp};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Permanent diagnostic code for invalid/non-positive/sub-ULP `@approx` budgets.

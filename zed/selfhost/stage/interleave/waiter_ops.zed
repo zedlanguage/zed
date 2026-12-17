@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/interleave/waiter_ops.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import ds.wto.{WtoElem};
-
 import zir.arr.{get_bool, get_int};
-
 import stage.dag_cycle.{extract_once_cycle_witnesses, walk_wto_scc_members};
-
 import stage.interleave.{DynamicDemandReq, InterleaveScheduleMetrics};
-
 import stage.interleave.cone_batch.{compute_schedule_digest, find_bottom_iterable_sccs};
-
 import stage.interleave.waiter_ops_core.{
   InterleaveDagScheduler,
   waiter_clear_pe_dirty,
@@ -27,9 +21,7 @@ import stage.interleave.waiter_ops_core.{
   waiter_set_status,
   waiter_tick,
 };
-
 import stage.p2_core.arr.{HeapItem, pack_u32_pair, pack_u32_pair_tag, sort_heap_items};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,
@@ -44,9 +36,7 @@ import stage.p2_core.dag_types.{
   edge_kind_tag,
   node_status_is_settled,
 };
-
 import stage.p2_core.limits.{StageError};
-
 import stage.pe_barrier.{ScheduleMetrics};
 
 /// Settles [id] to [next_status], wakes registered waiters, clears PE dirty cone, and releases dependents.

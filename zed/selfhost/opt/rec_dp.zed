@@ -6,15 +6,10 @@
 //! - Mirrors: crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
 
 import opt.rec_dp_affine.{AffineWavefrontShape, solve_affine_wavefront};
-
 import opt.rec_dp_dom.{max_path_self_calls};
-
 import zir.error.{ZirError};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.ir.{
   ZirModule,
   zir_const_val,
@@ -26,7 +21,6 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.validate.{validate_module};
 
 /// Maximum recursion dimensions (`6`).

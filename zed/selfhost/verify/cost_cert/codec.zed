@@ -4,7 +4,6 @@
 //! non-canonical numbers/expressions, invalid UTF-8 reasons, oversized counts, and trailing bytes.
 
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Reader,
   reader_byte,
@@ -17,13 +16,9 @@ import verify.codec.{
   reader_take,
   reader_uvarint,
 };
-
 import verify.cost_cert.codec_dec_expr.{read_cost_expr};
-
 import verify.cost_cert.codec_enc.{cost_cert_digest, cost_cert_hash_tag, encode_cost_cert, kind_cost_cert};
-
 import verify.cost_cert.expr.{OptU64};
-
 import verify.cost_cert.types.{
   CostBoundsSummary,
   CostCert,
@@ -34,9 +29,7 @@ import verify.cost_cert.types.{
   OptReason,
   max_reason_bytes,
 };
-
 import hash.digest.{Digest};
-
 import zir.bytes.{byte_list_to_str};
 
 /// Result of [decode_cost_cert]: decoded [CostCert] or [CertError].

@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/layout_union.rs
 
 import codegen.c_abi.error.{CLayoutError};
-
 import codegen.c_abi.layout_struct.{validate_attr};
-
 import codegen.c_abi.prim.{c_prim_is_signed_int};
-
 import codegen.c_abi.target.{
   TargetAbiSpec,
   align_up_checked,
@@ -16,7 +13,6 @@ import codegen.c_abi.target.{
   target_int_prim_bits,
   target_prim_layout,
 };
-
 import codegen.c_abi.types.{
   CFieldDef,
   CTaggedUnionDef,

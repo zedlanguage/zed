@@ -6,17 +6,11 @@
 //! acyclic (`interval_base -> elem/elem_trig -> interval`).
 
 import verify.fptaylor.elem.{RatIvRes, exp_point, log_point, rat_sqrt_hi, rat_sqrt_lo};
-
 import verify.fptaylor.elem_trig.{trig_interval};
-
 import verify.fptaylor.interval_base;
-
 import verify.fptaylor.model.{DivZeroErr, DomainViolErr};
-
 import num.rat.{Rat, rat_is_negative, rat_is_positive, rat_neg, rat_one};
-
 import verify.codec_int.{rat_cmp_int, rat_from_zed};
-
 import verify.fptaylor.format.{rat_div_or_zero};
 
 /// Re-export of [interval_base.RatInterval].

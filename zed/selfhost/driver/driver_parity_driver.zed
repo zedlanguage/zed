@@ -3,15 +3,10 @@
 //! and `pure_zed_cross`).
 
 import driver.gardel.trace_replay.{CanonicalTrace, TraceEventRecord};
-
 import driver.gardel.trace_replay_codec.{encode_trace_jsonl, flat_json_get, parse_flat_json_obj};
-
 import driver.lsp_session.completion.{LspCompletionItem, dedup_and_rank_completions};
-
 import driver.manifest_caps.{parse_manifest_limits};
-
 import driver.pure_zed_cross.{audit_cross_binary};
-
 import resolve.deps.text.{int_to_str};
 
 /// Unwraps an optional integer limit to `0` when `#none`.

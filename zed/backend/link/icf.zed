@@ -7,9 +7,7 @@
 //! function-pointer reference), and non-text atoms.
 
 import link_bytes.{argsort, fill, gb, sb};
-
 import unit_image.{UI_RELOC, UI_SEC, UI_TGT, UnitImage};
-
 import wasm_link_consts.{ISA_ENC};
 
 /// 61-bit FNV-1a mask keeping hash values strictly non-negative in signed `i64`.

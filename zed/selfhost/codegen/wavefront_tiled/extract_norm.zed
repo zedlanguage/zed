@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract_norm.rs
 
 import zir.ir.{Region, ZirModule, zir_const_val, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
 
 /// Default maximum alias-resolution hop count (`16`).

@@ -5,35 +5,20 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
 
 import bytes_util.{gi};
-
 import inst.{CC_E, CC_G, CC_GE, CC_L, CC_LE, CC_NE};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import ir.{IR_ADD, IR_DIV, IR_MOD, IR_MUL, IR_SUB};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.ast.gen.{primed_base_of};
-
 import syntax.ast.gen_keys.{InitTarget};
-
 import syntax.ast.ids.{ExprId, TypeId};
-
 import stage1_driver.rc_lower.{emit_load_typed_word};
-
 import stage1_driver.ir_build.{irb_load_i64};
-
 import stage1_driver.lower_box.{coerce_val_to_type, unbox_word_to_val, val_type_of};
-
 import stage1_driver.lower_frames.{AggVal, Emit, LowerRo, LowerSt, LowerVal, Machine};
-
 import stage1_driver.s1_type_res.{resolve_s1_type};
-
 import stage1_driver.s1_types.{
   S1Type,
   s1_is_bool_compat,
@@ -42,9 +27,7 @@ import stage1_driver.s1_types.{
   s1_type_describe,
   s1_union_members_env,
 };
-
 import stage1_driver.types.{CompileErr, err_check, err_lower};
-
 import stage1_driver.rc_meta.{WORD_BYTES};
 
 /// Pops the top [LowerVal] from [m], returning `(rest_vals, val)` or `#err`.

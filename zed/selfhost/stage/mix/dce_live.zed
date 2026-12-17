@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/mix/dce_live.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_bools, set_bool};
-
 import stage.core_arr.{get_bool_or};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Computes the per-node liveness bitmap keeping every side-effecting, structured, or potentially trapping

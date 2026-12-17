@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/taint/transfer.rs
 
 import check.shared_s1.effects.{EffectTable, effect_table_expr_effects, is_builtin_or_unresolved_callee};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_expr_lookup};
-
 import check.taint.lattice_a.{
   TaintLabelId,
   TaintLattice,
@@ -17,7 +15,6 @@ import check.taint.lattice_a.{
   taint_set_join,
   taint_set_untrusted,
 };
-
 import check.taint.transfer_a.{
   TaintVal,
   extract_secret_subset,
@@ -26,17 +23,11 @@ import check.taint.transfer_a.{
   is_external_source_call,
   parse_taint_call_args,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat, arena_pat_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import syntax.ast.ty_pat.{PatField};
 
 /// Classifies direct external port reads as `#untrusted` taint sources (`design/04-04 §6.1(1)`).

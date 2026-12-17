@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/persist_store/format_wal.rs
 
 import hash.blake3.{blake3_hash};
-
 import rt.memo.framing.{push_le_bytes};
-
 import rt.word_atoms.{mask_u64};
 
 /// 8-byte WAL header magic `"ZEDPWAL1"`.

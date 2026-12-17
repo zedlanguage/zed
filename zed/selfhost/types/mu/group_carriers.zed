@@ -12,7 +12,6 @@ import types.arena_node.{
   arena_full_carriers,
   arena_mu_free_depth,
 };
-
 import types.carrier.{
   CarrierMask,
   carrier_mask_all,
@@ -22,7 +21,6 @@ import types.carrier.{
   carrier_mask_inter,
   carrier_mask_union,
 };
-
 import types.dnf.indices.{raw_ids};
 
 /// Resolved `(has, carriers, full_carriers)` entry for a free group variable.

@@ -3,13 +3,9 @@
 //! Mirrors: crates/zedc/src/incremental_cmd.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Early-cutoff digest granularity for incremental workspace checking.

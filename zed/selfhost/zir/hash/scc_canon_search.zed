@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-zir/src/hash/scc_canon.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.scc_canon_frame.{
   LeafCert,
   SearchFrame,
@@ -17,30 +16,20 @@ import zir.hash.scc_canon_frame.{
   int_prefix,
   prune_with_stabilizer,
 };
-
 import zir.hash.scc_fast.{hash_perm_bodies, uf_id};
-
 import zir.hash.scc_fast_pure.{build_automorphism, check_twin_signatures, first_divergence};
-
 import zir.hash.scc_part_core.{
   Partition,
   partition_split_cell_into_singletons,
   partition_target_cell,
   partition_undo_to,
 };
-
 import zir.hash.scc_types.{PeerGraph, TiedSccScratch};
-
 import zir.hash.sort_util.{digest_slice_cmp, digest_slice_eq};
-
 import zir.hash_region_state.{RegionHasher};
-
 import ds.union_find.{UnionFind, uf_union};
-
 import ds.id.{set_bool};
-
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
-
 import zir.arr.{slice_ints};
 
 /// State of one canonical search (Rust `CanonSearch`).

@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/remap_topdown.rs
 
 import check.remap_lit.{CollShape, extract_collection_shape, wrap_atoms};
-
 import check.s5b_core.env.{TypeEnv, env_is_disjoint};
-
 import intern.interner.{SymId};
-
 import types.arena_ctors.{arena_atom, arena_atom_any_payload, arena_bounded_morphism, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, arena_unfolded_mu, type_id_eq};
-
 import types.arena_ops.{ty_inter, ty_union};
-
 import types.atoms.{without_atom_tag};
-
 import types.carrier.{carrier_mask};
-
 import zir.remap.{EmptyLevelPolicy};
 
 /// Split of a child value type into descendable non-array family arms vs leaf arms.

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zedc/src/lsp_session_rpc.rs 1-to-1 in pure `SyntaxMode::DotAssign` (`PortCaps = []`).
 
 import hash.hasher.{hasher_hash_str};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zedc.core.json_writer.{
   JsonWriter,
   jw_begin_field_arr,
@@ -17,13 +15,9 @@ import zedc.core.json_writer.{
   jw_field_str,
   jw_str_val,
 };
-
 import zedc.lsp_json.{line_span_at, utf16_col_to_scalar_col};
-
 import zedc.lsp_json_lex.{JsonDoc, RpcId, json_as_str, json_as_usize, json_get};
-
 import zedc.lsp_reflow.{json_rpc_error, json_rpc_null_result};
-
 import zedc.lsp_session_rpc_fmt.{
   encode_definition_resp,
   encode_fast_dev_link_resp,
@@ -34,7 +28,6 @@ import zedc.lsp_session_rpc_fmt.{
   encode_semantic_tokens_resp,
   encode_watch_probes_resp,
 };
-
 import zedc.lsp_session_rpc_index.{
   collect_inlay_facts_pure,
   collect_semantic_tokens_pure,

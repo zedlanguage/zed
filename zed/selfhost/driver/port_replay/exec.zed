@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-driver/src/port_replay/exec.rs (`R5-01a/test-doubles`, `design/03-06 §6.10`).
 
 import driver.s2_core.text.{bytes_list_eq};
-
 import driver.s2_core.types.{DriverError};
-
 import hash.hasher.{hasher_with_domain};
-
 import resolve.deps.text.{int_to_str};
-
 import zir.arr.{get_int};
 
 /// Canonical wave stamp `(wave_epoch, arrival_seq)` ordering deterministic wave boundaries.

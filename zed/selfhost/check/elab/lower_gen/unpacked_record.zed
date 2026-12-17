@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/unpacked.rs (`emit_final_loop_value`, `build_frame_record`)
 
 import span.types.{Span};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -17,11 +14,8 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.unpacked.{LoopGenOutput, int_const_fact, read_loop_gen_val};
-
 import check.elab.lower_gen_loop_ops.{emit_array_get};
-
 import check.s4_core.plan_types.{GenLoopPlan};
 
 /// Loop body value mode controlling final frame-record vs bare-expression extraction.

@@ -3,19 +3,12 @@
 //! (`PortCaps = []`).
 
 import consts.{A64_ENC, A64_REG, A64_OP};
-
 import encode.{ArmInst, encode_inst, mk_inst};
-
 import ir.{IrFunc, ir_op_is_fp_dst, rt_sym_alloc, rt_sym_closure_new, rt_sym_rc_dec, rt_sym_rc_inc};
-
 import ir_consts.{IR_OP, IR_INTRIN_ID, IR_RC, IR_LIMIT};
-
 import isa_tiers.{gi};
-
 import lower_alu.{emit_fp_op_body, emit_int_alu_body, emit_intrin_body};
-
 import phi_moves.{resolve_parallel_moves};
-
 import regalloc.{RegAllocResult};
 
 /// 16-bit unsigned immediate mask for `MOVZ`/`MOVK`.

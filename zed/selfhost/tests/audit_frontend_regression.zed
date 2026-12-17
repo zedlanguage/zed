@@ -1,27 +1,16 @@
 //! Regression tests for audited selfhost frontend bugs across `syntax`, `check`, and `resolve`.
 
 import check.lit.{parse_float_lexeme_bits};
-
 import check.s4_core.util.{unescape_string_lit};
-
 import check.where_refine.normalize_float.{try_apply_float_cmp};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId, DefInfo, DefKind, ScopeId, UnitId};
-
 import resolve.scope_graph.{ScopeGraph, ScopeRefRecord};
-
 import resolve.scope_graph_capture.{would_capture_rename};
-
 import span.types.{BytePos, FileId, Span};
-
 import syntax.user_grammar.float_ieee.{parse_dec_f32_bits, parse_dec_f64_bits};
-
 import types.arena.{ty_arena_new, ty_float};
-
 import types.float_domain.{KeyRange, f64_to_key, float_domain_from_key_range};
-
 import types.subtype.{arena_is_subtype};
 
 /// Builds a string consisting of [n] ASCII `'0'` characters.

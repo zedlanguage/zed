@@ -5,11 +5,8 @@
 //! Pure module (`PortCaps = []`). Consumed by `suite_emit.zed`.
 
 import inst.{CC};
-
 import ir.{IR, IrFunc, TY};
-
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
-
 import x64_abi_consts.{ABI};
 
 /// Extended IR suite symbol indices and rodata offsets.

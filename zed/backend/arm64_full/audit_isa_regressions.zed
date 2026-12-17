@@ -4,11 +4,8 @@
 //! `FMOV dN, xzr` rather than clobbering GPR `xN` with `EOR xN, xN, xN`.
 
 import decode.{decode_word};
-
 import isa_tiers.{gi};
-
 import lower_ctrl.{emit_wipe_inst};
-
 import regalloc.{RegAllocResult};
 
 /// Regression test for Bug 6: `emit_wipe_inst` must emit `FMOV d8, xzr` (`op=50, rd=8, rn=31`) for FP vreg.

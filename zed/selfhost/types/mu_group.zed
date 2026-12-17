@@ -6,21 +6,13 @@
 //! `lower_mutual_scc`).
 
 import types.arena_node.{MuGroupData, MuGroupEq, MuMemberLoc, TypeArena, TypeId};
-
 import types.arena_ops_union.{arena_union};
-
 import types.dnf.indices.{solver_capacity, raw_result, typed_ids};
-
 import types.error.{MuError, TypeRefusal};
-
 import types.mu.group_graph.{build_full_dep_graph, compute_scc_carriers, tarjan_sccs_topo};
-
 import types.mu.group_scc.{AllocUnfoldOut, alloc_and_unfold_scc, build_local_scc_eqs, group_bucket};
-
 import types.mu.member.{SolverInternOut, SolverInternRes, try_intern_raw_node};
-
 import types.mu_analysis.{compute_scc_analysis};
-
 import types.mu_subst.{drain_pending_mu_unfoldings, rewrite_mu_vars};
 
 /// Updated [TypeArena] paired with an array of closed lowered `TypeId`s.

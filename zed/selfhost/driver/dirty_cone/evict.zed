@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-driver/src/dirty_cone/evict.rs
 
 import driver.dirty_cone.{ConeNodeId, cone_node_id, cone_node_spec_sentinel};
-
 import driver.dirty_cone.graph.{DirtyConeGraph, graph_preds, graph_succs};
-
 import driver.dirty_cone.stage.{QueueItem, WaveCtx, wave_queue_push};
-
 import ds.id.{fill_ints, set_bool, set_int};
 
 /// Bookkeeping state for lazily cached eviction backward-closure tracking.

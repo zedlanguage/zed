@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc_hash/scan_step.rs
 
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import check.erased.purity.scan.{push_non_block_children, push_stmt_body_exprs};
-
 import check.obligations.call_loc_hash.defaults.{
   fn_default_meta_from_params,
   has_annot,
@@ -15,11 +13,8 @@ import check.obligations.call_loc_hash.defaults.{
   peel_annots,
   sym_str,
 };
-
 import check.obligations.call_loc_hash.effect_scope.{collect_indexed_exprs};
-
 import check.obligations.call_loc_hash.env.{is_primed_loop_push};
-
 import check.obligations.call_loc_hash.scan_refs.{
   FnOwner,
   LocalKind,
@@ -33,15 +28,10 @@ import check.obligations.call_loc_hash.scan_refs.{
   unit_scan_record_struct_ctor,
   unit_scan_record_sym_use,
 };
-
 import check.ports_consume.walk.{collect_pat_binders};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
 
 /// Worklist task for strictly iterative `UnitScan` traversal.

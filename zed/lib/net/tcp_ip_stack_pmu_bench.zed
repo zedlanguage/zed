@@ -2,9 +2,7 @@
 //! executed via `taskset -c 0 zedc bench --require-pmu --dot-assign`).
 
 import net.hpack.{hpack_context_new, hpack_decode};
-
 import net.http3.{H3Settings, h3_encode_settings};
-
 import net.tcp_ip_stack.{
   IP_K,
   TCP_FLAG,
@@ -14,7 +12,6 @@ import net.tcp_ip_stack.{
   ipv4,
   tcp_ip_step,
 };
-
 import net.websocket.{WS_OP, ws_decode_frame, ws_encode_frame};
 
 /// Inner repetition count for strictly `O(1)` zero-allocation wire-constant lookups.

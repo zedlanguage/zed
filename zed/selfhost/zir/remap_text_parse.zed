@@ -14,11 +14,8 @@ import zir.remap.{
   ZirRemapOp,
   zir_catalog_entry_from_number,
 };
-
 import zir.remap_text_detail.{parse_detail_text, parse_inv_str};
-
 import zir.codec_bin_dec_reader.{max_type_depth};
-
 import zir.codec_text_lex.{
   TextLexer,
   parse_uint_bounded,
@@ -34,19 +31,12 @@ import zir.codec_text_lex.{
   text_lexer_peek_rparen,
   text_lexer_pos,
 };
-
 import zir.codec_text_lex_ext.{text_lexer_next_string};
-
 import zir.error.{CodecError};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath_text.{parse_transform_text};
-
 import hash.digest.{digest_from_hex, digest_zero};
-
 import num.error.{int_dec_str};
-
 import intern.interner.{StringInterner};
 
 /// Empty [ZirInjectivityCert](remap.zed) used as the default value of a stack pop.

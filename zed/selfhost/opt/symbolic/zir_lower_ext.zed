@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-opt/src/symbolic/zir_lower.rs
 
 import intern.interner.{sym_id};
-
 import num.int.{int_to_zed};
-
 import num.rat.{rat_is_integer, rat_num};
-
 import opt.symbolic.arena.{SymArena, sym_arena_get};
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_const_f32,
@@ -20,25 +16,15 @@ import opt.symbolic.arena_node.{
   sn_log,
   sn_sin,
 };
-
 import opt.symbolic.types.{SymRefusal, ref_invalid_zir, ref_unsupported_zir_node, refusal_is_err, refusal_ok};
-
 import span.types.{Span};
-
 import zir.ad_jvp.shared.{JvpMathCatalog, JvpMathOp, jvp_math_catalog_lookup_op, jvp_math_op_idx};
-
 import zir.arr.{get_int};
-
 import zir.builder.{ModuleBuilder, builder_begin_function, builder_set_region_results, param_spec_new};
-
 import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_prim};
-
 import zir.error_show.{zir_error_show};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{PrimOp};
 
 /// File-local numeric constants.

@@ -14,13 +14,9 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u32,
   bin_reader_read_u8,
 };
-
 import zir.error.{CodecError};
-
 import zir.ir.{FuncDef, Region, RegionKind, ZirModule};
-
 import zir.codec_bin_dec_nodes.{read_u32_list_n};
-
 import intern.interner.{SymId};
 
 /// Reads a count-prefixed list of little-endian `u32` values.

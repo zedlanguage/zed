@@ -1,27 +1,16 @@
 //! Extracted struct/alias prepass and UFCS indexing helpers for `check.infer_decl` (`s5a_core.decl_prepass`).
 
 import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.env_ops.{unwrap_annotated_decl};
-
 import check.s5a_core.types.{CheckInputs, StructFieldInfo, StructInfo, TypeEnv};
-
 import check.s5a_core.types_ops.{resolved_view_decl_def};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span};
-
 import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{RecordField, TypeId};
-
 import types.record.{rec_open};
 
 /// Pre-interns standard edit/patch keywords matching Rust `check_unit_with_config`.

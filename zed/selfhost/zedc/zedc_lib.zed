@@ -4,20 +4,15 @@
 //! Mirrors: crates/zedc/src/lib.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import zedc.abi_and_proof.{cmd_abi_pure};
-
 import zedc.abi_and_proof.bindings.{emit_c11_struct_assert, emit_python_sizeof_assert, parse_bindings_lang};
-
 import zedc.info_and_test.mutate_sites.{
   binary_mutation_repl,
   cap_mutation_sites,
   const_mutation_repl,
   guard_negation_site,
 };
-
 import zedc.trace_commands.{render_trace_summary_json};
-
 import zedc.agent_commands.{cmd_query_holes_pure, render_dev_snapshot_pure, render_skills_list_pure};
-
 import zedc.agent_review_cmd.{
   ElfAuditSummary,
   cmd_check_exe_pure,
@@ -25,17 +20,11 @@ import zedc.agent_review_cmd.{
   cmd_skill_pure,
   cmd_spec_pure,
 };
-
 import zedc.commands.{CliExitCode, format_json_error_payload, validate_wasm_host_flags};
-
 import zedc.diff_commands.{compute_semantic_diff, render_diff_json, render_diff_plain, resolve_diff_paths};
-
 import zedc.doc_commands.{collect_public_doc_items, render_doc_json, render_doc_plain};
-
 import zedc.gpu_commands.{classify_gpu_dispatch, target_id};
-
 import zedc.info_and_test.{render_info_output, target_triple_for};
-
 import zedc.inspect_commands.{
   cmd_explain_pure,
   cmd_targets_pure,
@@ -43,20 +32,15 @@ import zedc.inspect_commands.{
   render_target_blocker_str,
   validate_target_request,
 };
-
 import zedc.live_debug_commands.{cmd_live_debug_pure};
-
 import zedc.merge_driver.{merge_three_way_sources, render_merge_json, render_merge_plain};
-
 import zedc.pure_zed_cmd.{
   parse_explicit_release_triple,
   release_target_spec_for,
   validate_cross_run_host,
   validate_release_triple_request,
 };
-
 import zedc.zedc_lib_parse.{parse_cli_args};
-
 import zedc.zedc_lib_types.{Cli, Command, ToolingCommand, syntax_mode_flag};
 
 /// Result of running a `zedc` CLI invocation purely (`exit_code`, `stdout`, `stderr`).

@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/cost_check/derive_size.rs
 
 import check.cost_check.annot_expr.{SizeScope};
-
 import check.cost_check.expr.{COST_U64_MAX, CostExpr, SizeVar, cost_constant, cost_var, cost_zero};
-
 import check.cost_check.expr_ops.{cost_add, cost_max_join, cost_min_join};
-
 import check.descent.annots.{const_eval_int};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Bottom-up derived cost, critical-path depth, allocation, stack, and fusion summary.

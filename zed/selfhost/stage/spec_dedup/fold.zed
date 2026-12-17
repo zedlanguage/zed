@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/fold.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import intern.interner.{StringInterner};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.attached_plans.{copy_attached_plans_into_builder};
-
 import zir.builder.{
   builder_finish,
   builder_new,
@@ -17,28 +13,19 @@ import zir.builder.{
   builder_record_intrinsic,
   builder_record_memoized,
 };
-
 import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.linalg_ad_meta_mod.{builder_copy_linalg_ad_metadata};
-
 import stage.p2_core.limits.{StageError, StageLimits};
-
 import stage.residual_fold_eval.{compute_pure_funcs, fold_cache_new};
-
 import stage.spec_dedup.fold_driver.{
   cf_lower_base_funcs,
   cf_lower_clone_funcs,
   cf_preregister_base_funcs,
   cf_preregister_clone_funcs,
 };
-
 import stage.spec_dedup.fold_regions_ops.{CandidateFolder};
-
 import stage.spec_dedup.meta.{DeclMeta, SpecDedupInput, dedup_budget_new, index_src_metadata, scan_decl_meta};
 
 /// Candidate specialized module produced by Pass 1 before α-invariant `CanonicalSpecHash` deduplication.

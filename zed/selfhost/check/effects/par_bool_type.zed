@@ -6,21 +6,13 @@
 //! Mirrors: crates/zed-check/src/effects/par_bool_diag.rs
 
 import check.effects.dead_types.{DeadBranchTable, dead_clear_branch, dead_record_branch};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_set_expr_ty};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.expr_ops.{ParBoolOp};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// Result of [finish_par_bool] threading updated `CheckEnv`, `DeadBranchTable`, and type stack.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-zir/src/codec_text_parse_nodes.rs (`parse_else_handle_body`).
 
 import zir.codec_bin_wire.{checked_u32};
-
 import zir.codec_text_lex.{
   TextLexer,
   parse_uint_bounded,
@@ -13,19 +12,12 @@ import zir.codec_text_lex.{
   text_lexer_parse_prefixed_id,
   text_lexer_peek_rparen,
 };
-
 import zir.codec_text_lex_ext.{text_lexer_next_string};
-
 import zir.codec_text_parse.frames.{expect_head};
-
 import zir.error.{CodecError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, id_span_new};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import span.types.{u32_max};
 
 /// Parses one `(arm "atom" rH)` entry of an `(arms ...)` list.

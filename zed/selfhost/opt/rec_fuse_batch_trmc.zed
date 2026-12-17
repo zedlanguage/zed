@@ -9,7 +9,6 @@
 //! - Never fuses two `#mayFailPure` stages (preserving exact short-circuit failure-atom order).
 
 import intern.interner.{sym_id_eq};
-
 import opt.rec_fuse.analyze_core.{
   AnalyzeIdx,
   TrmcStageCand,
@@ -19,17 +18,11 @@ import opt.rec_fuse.analyze_core.{
   opt_stage2_none,
   opt_trmc_none,
 };
-
 import opt.rec_fuse.order.{OptCallerOrder, intervening_order_ok};
-
 import opt.rec_fuse.zir_ops.{rf_empty_node, rf_empty_val_def, rf_node_inputs};
-
 import opt.rec_fuse_analyze_effects.{is_strictly_forced_in_region};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 /// Optional `TrmcStageCand` wrapper.

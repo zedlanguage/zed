@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/descent/loops/bound_locals.rs
 
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
-
 import check.ports_consume.walk.{collect_pat_binders};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Inserts every unprimed `#name(s)` in [targets] into [out].

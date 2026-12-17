@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-opt/src/certify_inline_sroa.rs
 
 import intern.interner.{StringInterner};
-
 import verify.inline_check.{InlineCert, InlineSiteCert, build_inline_cert, verify_inline_cert};
-
 import verify.sroa_check.{SroaCert, SroaSiteCert, build_sroa_cert, verify_sroa_cert};
-
 import zir.ir.{ZirModule};
 
 /// Outcome of certifying a bounded inlining transformation.

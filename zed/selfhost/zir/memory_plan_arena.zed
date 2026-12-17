@@ -8,11 +8,8 @@
 //! classification parity with Rust `zed_zir::memory_plan_arena`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.memory_plan.{StaticPlacement};
 
 /// Domain-separated version tag for [RegionArenaPlan] BLAKE3-256 digests.

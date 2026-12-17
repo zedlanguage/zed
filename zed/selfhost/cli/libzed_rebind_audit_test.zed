@@ -1,7 +1,6 @@
 //! Executable pure-Zed audit tests for `zed/selfhost/libzed_rebind/` (`PortCaps = []`).
 
 import libzed_rebind.codec_vfs.{rebind_bin_frame_roundtrip, rebind_codec_vfs_linear_bench};
-
 import libzed_rebind.core_math_algo.{
   rebind_blake3_hex,
   rebind_core_linear_bench,

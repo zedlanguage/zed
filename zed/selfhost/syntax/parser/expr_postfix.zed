@@ -11,11 +11,8 @@
 //! cost of the nested parses.
 
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_expr, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.expr.{
   Expr,
   ExprCall,
@@ -26,11 +23,8 @@ import syntax.ast.expr.{
   ExprSafeField,
   ExprWith,
 };
-
 import syntax.ast.expr_ops.{FieldUpdate};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -42,9 +36,7 @@ import syntax.parser.core_cursor.{
   peek,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
 
 /// Parses one `path = value` item of a `with { ... }` update list.

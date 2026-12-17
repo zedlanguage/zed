@@ -5,9 +5,7 @@
 //! `(specificity, source_order)` priority lattice joins plus inline `style="..."` overrides.
 
 import css_parse.{Stylesheet, parse_decl_block};
-
 import html.{DomTree};
-
 import util.{
   DISP_KIND,
   FLEX_DIR,

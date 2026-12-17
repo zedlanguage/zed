@@ -6,21 +6,13 @@
 //! acyclically.
 
 import zir.arr.{OptInt};
-
 import zir.error.{ZirError};
-
 import zir.hash.sort_util.{sort_digests};
-
 import zir.intrinsics.{intrinsic_to_u16};
-
 import zir.intrinsics_tiers.{CpuTierSpec, IntrinsicTag, TierVariantEntry, target_arch_tag};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_const.{mix_memoized_digest, remap_func_id_list, write_sorted_opt_func_digests};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher, hasher_new};
 
 /// Validates that every `FuncId` in `intrinsics`, `cryptosafe_funcs`, and `tier_variants` lies within

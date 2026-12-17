@@ -7,19 +7,12 @@
 //! Mirrors: crates/zed-zir/src/hash/captures.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.util.{module_inputs, module_outputs, module_value};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.keypath_hash.{outputs_keypath_deps};
-
 import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{node_id, set_int};
-
 import ds.topo.{topo_sort};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Builds the slot dependency graph of a region from parallel edge lists, keeping edge order.

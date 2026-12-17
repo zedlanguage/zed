@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/tail_lower.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   IrType,
@@ -17,11 +16,8 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import codegen.tail_call.{FuncTailPlan};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.rc_model.{RcOp};
 
 /// Control-flow completion state of lowering one RVSDG region.

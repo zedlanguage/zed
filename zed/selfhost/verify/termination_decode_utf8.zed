@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-verify/src/termination_decode.rs
 
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   ReadInt,
   ReadIntRes,
@@ -19,11 +18,8 @@ import verify.codec.{
   reader_u32v,
   reader_uvarint,
 };
-
 import zir.arr.{get_int};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_arith.{int_fits_i64};
 
 /// Module-local constant map.

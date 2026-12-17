@@ -13,9 +13,7 @@ import driver.port_replay.exec.{
   wave_outcome_new,
   wave_stamp_cmp,
 };
-
 import driver.s2_core.types.{DriverError};
-
 import resolve.deps.text.{int_to_str};
 
 /// Execution mode for wave-boundary log replay (`design/05-05 §5.1`).

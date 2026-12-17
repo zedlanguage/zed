@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/elab/block_plan.rs
 
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import check.s4_core.ast_walk.{has_explicit_loose_atoms, tuple_slot_has_loose_atoms};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_expr_type};
 
 /// Worklist frame for strictly iterative `$O(N)` diverging-return analysis (`expr_always_returns`).

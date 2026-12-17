@@ -7,7 +7,6 @@
 //! tables.
 
 import hash.digest.{Digest};
-
 import types.facet.types.{ReductionId, reduction_id_cmp};
 
 /// Canonical entry mapping a `ReductionId` to its arena slot in a registry.

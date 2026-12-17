@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/ssa_theta_thread.rs
 
 import codegen.ssa_fast_loop_2d_match.{const_i64_pub, zir_get_node, zir_get_region, zir_get_value};
-
 import zir.ir.{Region, ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, NodeKind};
 
 /// Minimum number of switch arms for a state-machine tail-`Gamma` to benefit from jump threading.

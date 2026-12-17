@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-zir/src/remap_codec_tags.rs
 
 import zir.remap.{BitSwizzleDetail, OptOuterAffine, ZirEdgeInvertibility, ZirProofGrade, ZirWitnessDetail};
-
 import zir.codec_bin_dec_reader.{
   BinReader,
   bin_reader_read_count,
@@ -11,9 +10,7 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u64,
   bin_reader_read_u8,
 };
-
 import zir.codec_bin_wire.{write_int, write_len, write_u64};
-
 import zir.codec_text_lex.{
   TextLexer,
   parse_int_str,
@@ -26,11 +23,8 @@ import zir.codec_text_lex.{
   text_lexer_parse_u64,
   text_lexer_peek_rparen,
 };
-
 import zir.error.{CodecError};
-
 import num.error.{int_dec_str};
-
 import zir.arr.{get_int};
 
 /// Formats an Entry-10 bit-swizzle witness payload into canonical S-expression text.

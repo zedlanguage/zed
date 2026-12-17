@@ -9,11 +9,8 @@ import check.cost_check.derive_finish.{
   finish_loop,
   finish_seq,
 };
-
 import check.cost_check.derive_size.{dc_const_one};
-
 import check.cost_check.expr.{cost_constant};
-
 import check.member_res.{
   MemberResolution,
   member_res_table_expr_struct_owner,
@@ -25,11 +22,8 @@ import check.member_res.{
   member_res_table_len,
   member_res_table_new,
 };
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import types.arena_node.{TypeId};
 
 /// Probes `cost_check/derive_finish` arithmetic, sequence, branch, loop, and block cost combinators.

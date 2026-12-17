@@ -3,11 +3,8 @@
 //! Pure-Zed linear `O(N)` scaling driver for `zed/selfhost/rt/**` audit benchmarks.
 
 import rt.port_cap.{normalize_port_path};
-
 import rt.rope_case.{rope_lower_text};
-
 import rt.rope_utf8.{utf8_bytes_to_string};
-
 import rt.wavefront_tile.{TileSpec, edit_distance_tiled_pure};
 
 /// Runs `O(N)` Unicode lowercase over an adversarial Greek sigma + ignorable string of length `4 * n`.

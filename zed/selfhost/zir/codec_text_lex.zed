@@ -8,15 +8,10 @@
 //! Mirrors: crates/zed-zir/src/codec_text_lex.rs
 
 import zir.error.{CodecError};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import num.int.convert.{U64_MAX};
-
 import span.types.{u32_max};
-
 import zir.arr.{slice_ints};
-
 import zir.bytes.{byte_list_to_str, str_to_byte_list};
 
 local K = {

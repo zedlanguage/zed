@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/taint/outer_calls.rs
 
 import check.taint.closure_env_map.{ClosureEnvMap, OuterParamFnCall, OuterParamFnCallArg, ParamFnCall};
-
 import check.taint.env_arena.{collect_owner_slots};
-
 import check.taint.env_arena_a.{
   ClosureEnvArena,
   EnvId,
@@ -16,13 +14,9 @@ import check.taint.env_arena_a.{
   arena_get_slots,
   mapped_arg_slot_plain,
 };
-
 import check.taint.hof_carry_a.{is_ancestor_of};
-
 import check.taint.outer_calls_a.{push_outer_param_fn_call};
-
 import check.taint.param_flow.{ParamFnCallArg};
-
 import check.taint.param_mask.{
   OuterCaptureEntry,
   OuterCaptures,
@@ -34,17 +28,11 @@ import check.taint.param_mask.{
   param_mask_empty,
   param_mask_single,
 };
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_val.{push_param_fn_call};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
 
 /// Forwards outer-captured slot calls into `b.cur_eval_nid`.

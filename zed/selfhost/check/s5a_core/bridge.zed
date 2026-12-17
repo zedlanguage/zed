@@ -1,35 +1,20 @@
 //! Literal parsing, operator synthesis, port checking, and collection-shape helpers (`s5a_core.bridge`).
 
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.types.{TypeEnv};
-
 import check.s5a_core.types_aux.{PortSpec};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import domains.interval.{iv_at_least, iv_from_i64, iv_singleton};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import kernel.value_types.{PureRegionKind};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
-
 import types.arena_ctors.{arena_int_interval, arena_range};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{arena_is_subtype};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
 
 /// ASCII `'"'` byte code.

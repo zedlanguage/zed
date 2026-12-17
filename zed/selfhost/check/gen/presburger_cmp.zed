@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/gen/presburger_break.rs
 
 import check.gen.boundary_expr.{extract_const_i64};
-
 import check.gen.types.{ClosedFormLen};
-
 import domains.core_num.{floor_div};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.gen.{is_primed_name, primed_base_name};
-
 import syntax.ast.ids.{ExprId};
 
 /// Affine induction variable tracked by Presburger synthesis: `initial var = a; var' = var + step`.

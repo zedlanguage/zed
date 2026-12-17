@@ -4,11 +4,8 @@
 //! structs, tuples, and arrays.
 
 import consts.{WASM_FLAGS, WASM_OP, WASM_TY, WASM_VAL};
-
 import opcodes_ext.{GC_OP};
-
 import leb128.{append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
-
 import sections.{
   ModuleValidation,
   VAL_I32,

@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-zir/src/ad_splice.rs
 
 import intern.interner.{sym_id};
-
 import span.types.{u32_max};
-
 import zir.ad_splice_alloc.{populate_entities, prealloc_entities};
-
 import zir.ad_splice_kind.{
   SpliceMaps,
   collect_src_subgraph,
@@ -15,19 +12,12 @@ import zir.ad_splice_kind.{
   splice_maps_with_externs,
   splice_u32_idx,
 };
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.error.{ZirError};
-
 import zir.ir.{FuncDef, ZirModule, zir_module_new};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.linalg_ad_meta_mod.{ad_helper_sym_seed};
-
 import zir.tree_shake.{tree_shake_module};
-
 import zir.tree_shake.types.{tree_shake_roots_explicit};
 
 /// Splicer operating mode: standalone extraction vs in-place destination splice.

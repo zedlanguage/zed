@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-zir/src/scan.rs (data types).
 
 import hash.digest.{Digest};
-
 import zir.scan_types.{ScanSemiring, ScanDirection, ScanMonoidOp, ScanExecutionStrategy, ScanScalarCarrier};
 
 /// Explicit identity element `z` of a scan monoid.

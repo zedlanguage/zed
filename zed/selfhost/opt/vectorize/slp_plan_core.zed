@@ -10,21 +10,13 @@
 //!   SIMD `i64` ops never alter exact `int` semantics.
 
 import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{fill_ints, node_id, set_int};
-
 import hash.digest.{Digest};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import opt.vectorize.types.{SimdElemKind, SimdTargetSpec};
-
 import zir.arr.{get_int};
-
 import zir.facts.{DomainSummary, EdgeFact, ZirType};
-
 import zir.ir.{ValueDef, ZirModule, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ops.{PrimOp};
 
 /// Isomorphic scalar primitive operation eligible for SLP lane packing (`SlpPackOp`).

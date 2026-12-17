@@ -5,9 +5,7 @@
 //! in strictly $O(|C| + |E_C|)$ time.
 
 import domains.constraint.{VarId};
-
 import domains.core_ds.{get_int, repeat_int, set_int};
-
 import domains.diff_csr.{DiffUnsatWitness, WeightedCsr, build_weighted_csr};
 
 /// Spanning forest of tight zero-sum equality components (`u -> v` weight `w` and `v -> u` weight `-w`).

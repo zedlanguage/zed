@@ -10,9 +10,7 @@
 //! `Map(int, ReuseLayout)` in which an absent key means "no known layout".
 
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.ir.{
   ValueOrigin,
   ZirModule,
@@ -22,24 +20,17 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
-
 import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key};
-
 import zir.rc_verify.indep_alloc.{
   edge_fact_allows_layout,
   edge_fact_layout,
   indep_alloc_layout,
   is_range_ctor,
 };
-
 import zir.rc_verify.base.{RcCheck, reuse_err};
-
 import zir.rc_verify.indep_liveness.{IndepLiveness, indep_region_postorder};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns the edge-fact-verified layout of [vid] without forwarding (Rust `direct_verified_layout`).

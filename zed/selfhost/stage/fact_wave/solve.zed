@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/fact_wave/solve.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import intern.interner.{StringInterner};
-
 import zir.arr.{get_int};
-
 import stage.fact_wave.{
   FactWaveError,
   FactWaveInput,
@@ -18,9 +15,7 @@ import stage.fact_wave.{
   compute_wave_digest,
   hash_settled_facts,
 };
-
 import stage.fact_wave.dag_wave.{run_single_quiescent_wave};
-
 import stage.fact_wave.dag_wave_guards.{
   NormalizedWave,
   WaveBudget,
@@ -29,11 +24,8 @@ import stage.fact_wave.dag_wave_guards.{
   wave_budget_tick,
   wave_seed_fallback,
 };
-
 import stage.fact_wave.solve_norm.{assemble_wave_graph, normalize_wave_input};
-
 import stage.p2_core.check_types.{FactSummary, fact_summary_empty};
-
 import stage.p2_core.limits.{StageLimits};
 
 /// Zero-overhead fast path when there are zero PE barriers, zero guards, and zero live edges.

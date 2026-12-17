@@ -12,25 +12,15 @@
 //! $O(P \cdot (V + E))$ for $P$ owned RC parameters.
 
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{FuncDef, ValueDef, ZirModule, zir_const_val, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.rc_borrow.{BorrowPlan};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_model.{RestitutedCallEntry};
-
 import zir.rc_outcomes.{module_outcomes_node_possible_atoms};
-
 import zir.rc_outcomes_atoms.{sym_set_contains};
-
 import zir.rc_outcomes_map_record.{
   push_else_children,
   record_direct_apply_propagation,
@@ -38,11 +28,8 @@ import zir.rc_outcomes_map_record.{
   record_prim_propagation,
   region_param,
 };
-
 import zir.rc_outcomes_scc.{is_owned_rc_param};
-
 import span.types.{span_synthetic};
-
 import zir.rc_outcomes_types.{
   CalleeRestituteMap,
   GammaTagGuard,

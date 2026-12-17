@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-verify/src/egraph_verify/error.rs
 
 import hash.digest.{Digest, digest_zero};
-
 import verify.cert_error.{CertError};
-
 import verify.grade.{Grade};
-
 import verify.trace_order_error.{TraceOrderError, trace_int_dec, trace_order_error_show};
 
 /// Hex radix (`16`) for formatting `#x` law-flag bitmasks.

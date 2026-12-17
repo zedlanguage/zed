@@ -7,13 +7,9 @@
 //! Mirrors: crates/zedc/src/pure_zed_cmd.rs
 
 import diag.text_util.{diag_int_dec, str_trim};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.text_util.{str_ends_with, str_starts_with, str_strip_prefix};
-
 import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_str, jw_finish, jw_new};
-
 import zedc.lsp_json_parse.{parse_json};
 
 /// Default recursion stack frame limit matching `zed_driver::DEFAULT_STACK_LIMIT`.

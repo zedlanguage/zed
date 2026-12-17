@@ -13,11 +13,8 @@ import check.join.check.{
   try_check_join_callee,
   try_check_join_method,
 };
-
 import check.join.check_custom.{expected_join_method_param_types};
-
 import check.join.check_range.{RangeAlgebraOp};
-
 import check.join.diag.{
   E_JOIN_ASSERT_EMPTY_VIOLATED,
   E_JOIN_INCOMPATIBLE_KEYS,
@@ -26,15 +23,10 @@ import check.join.diag.{
   E_JOIN_NON_COLLECTION,
   E_JOIN_NWAY_TOO_FEW,
 };
-
 import check.join.diff.{DiffCheckOutcome, DiffPlan, check_diff};
-
 import check.join.domain.{check_binary_join3};
-
 import check.join.domain_plan.{Join3CheckOutcome, Join3DomainBounds, Join3Plan};
-
 import check.join.nway.{NWayCheckOutcome, NWayJoinPlan, check_nway_join};
-
 import check.join.order.{
   canonical_keyed_order,
   propagate_binary_join_order,
@@ -42,7 +34,6 @@ import check.join.order.{
   propagate_interval_join_order,
   propagate_nway_join_order,
 };
-
 import check.join.policy.{
   AbsenceTag,
   DiffMode,
@@ -58,7 +49,6 @@ import check.join.policy.{
   join3_policy_outer,
   join3_policy_zip,
 };
-
 import check.join.range.{
   IntervalJoinInput,
   IntervalOverlapOutcome,
@@ -69,15 +59,10 @@ import check.join.range.{
   check_range_algebra_join,
   extract_int_intervals,
 };
-
 import check.s3_core.order_types.{order_key_identity};
-
 import intern.interner.{interner_new};
-
 import span.types.{span_synthetic};
-
 import types.arena.{ty_arena_new};
-
 import types.arena_ctors.{arena_map};
 
 /// Smoke summary proving every submodule of `check.join` links and executes cleanly.

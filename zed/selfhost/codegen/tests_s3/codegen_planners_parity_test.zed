@@ -2,13 +2,9 @@
 //! `zed/selfhost/codegen/` (`PortCaps = []`).
 
 import codegen.loop_gen_body.{BodyInst, LoopBodyProgram, compute_loop_body_digest};
-
 import codegen.quant_simd.ir_i1.{build_i1_xnor_dot_ir, eval_i1_xnor_dot};
-
 import codegen.quant_simd.ir_lut_matvec.{build_quant_lut_matvec_ir, eval_quant_lut_matvec};
-
 import codegen.s2_core.clif.{clif_render_func};
-
 import codegen.ssa_fast_loop_2d_match.{
   MAX_2D_MATCH_SEED_ELEMS,
   const_i64_pub,
@@ -16,23 +12,19 @@ import codegen.ssa_fast_loop_2d_match.{
   match_single_push_elem,
   match_small_array_make,
 };
-
 import codegen.ssa_fast_loop_2d_plan.{Fast2dPlanSummary, fast_2d_plan_eligible, is_allowed_post_inner_op};
-
 import codegen.ssa_fast_loop_2d_skew.{
   SkewEligibility,
   can_run_skew_2x_pair,
   can_skew_2x_from_summary,
   plan_skew_2x_schedule,
 };
-
 import codegen.ssa_fast_loop_2d_skew_step.{
   can_coalesce_skew_carried,
   eval_scalar_2d_dp_reference,
   eval_skew_2x_dp_reference,
   plan_skew_step_slots,
 };
-
 import codegen.ssa_fast_loop_stack_escape.{
   collect_descendant_regions,
   find_enclosing_fn_region,
@@ -41,7 +33,6 @@ import codegen.ssa_fast_loop_stack_escape.{
   is_non_escaping_array,
   is_stack_uniq_source,
 };
-
 import codegen.ssa_loop_vec_par.{
   eval_array_add_scalar_i64,
   eval_data_parallel_mul_add_i64,
@@ -52,25 +43,20 @@ import codegen.ssa_loop_vec_par.{
   should_parallelize_counted_loop,
   simd_vec_lanes,
 };
-
 import codegen.ssa_loop_vec_par_ir.{build_loop_vec_par_ir, plan_simd_strip};
-
 import codegen.ssa_min_reassoc.{
   MinReassocPlan,
   can_reassociate_min_chain,
   no_i64_add_overflow,
   value_i64_bounds,
 };
-
 import codegen.ssa_select_opt.{
   SelectArmBudget,
   can_lower_select_arm,
   fold_bool_select_identity,
   is_select_alu_prim,
 };
-
 import codegen.ssa_theta_thread.{decide_sm_jump_target, resolve_sm_thread_target};
-
 import codegen.wavefront_affine.{
   AffineWavefrontSpec,
   affine_dispatch_policy_default,
@@ -80,14 +66,12 @@ import codegen.wavefront_affine.{
   eval_affine_grid_reference,
   levenshtein_spec,
 };
-
 import codegen.wavefront_affine_ir.{
   WavefrontStripGeom,
   build_affine_strip_ir,
   validate_wavefront_strip_geom,
   wavefront_strip_vec_steps,
 };
-
 import codegen.wavefront_tiled.family_ir.{
   WaveFamilyIrLayout,
   plan_and_build_wavefront_tile_family,
@@ -95,7 +79,6 @@ import codegen.wavefront_tiled.family_ir.{
   wave_family_ring_bytes,
   wave_family_unroll_cols,
 };
-
 import codegen.wavefront_tiled.family_opt.{
   body_can_fast_emit,
   dedup_body_insts,
@@ -103,19 +86,12 @@ import codegen.wavefront_tiled.family_opt.{
   mark_live_and_fused,
   match_minmax_select,
 };
-
 import codegen.wavefront_tiled.unswitch.{wavefront_tile_input_spec_default};
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.facts.{EdgeFact, domain_summary_default, int_interval_closed};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ops.{IdSpan};
 
 /// Builds a tiny synthetic ZIR module with a non-escaping local array `[42]` pushed with `42`, plus

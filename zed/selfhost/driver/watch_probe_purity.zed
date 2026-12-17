@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-driver/src/watch_probe_purity.rs
 
 import driver.agent_ast_walk.{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
-
 import driver.live_eval.{interpret_zir};
-
 import driver.live_eval.cap.{LiveEvalError, eval_cap_pure, live_eval_error_atom};
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.s1_core.text.{dec_str};
-
 import driver.watch_probe_fmt.{format_live_val_canonical, format_live_val_surface};
-
 import driver.watch_probe_types.{
   PromotedTestRow,
   WatchProbeError,
@@ -24,23 +17,14 @@ import driver.watch_probe_types.{
   promote_probe_to_test_row_impl,
   splice_promoted_row_impl,
 };
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.ffi_meta_mod.{zir_is_foreign_import};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
-
 import zir.ir_ops.{NodeKind};
 
 /// ASCII byte constants for lexical comment and string scanning.

@@ -5,9 +5,7 @@
 //! checked conversions and bounded exponentiation live in `num.int.convert`.
 
 import num.consts.{BITS_64, I64_SIGN_SHIFT};
-
 import num.error.{Ord, int_dec_str, ord_cmp_int, ord_flip, ord_is_eq};
-
 import num.int.bigint.{
   limbs_add,
   limbs_bit_len,
@@ -20,7 +18,6 @@ import num.int.bigint.{
   limbs_to_u64_digits,
   nonneg_bit_len,
 };
-
 import num.int.bigint_div.{limbs_to_dec};
 
 /// Default maximum result bit width accepted by checked integer exponentiation ($2^{20}$).

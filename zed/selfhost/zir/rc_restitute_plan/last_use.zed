@@ -8,13 +8,9 @@
 //! from the region schedule and the per-child use lists.
 
 import zir.ir.{ZirModule, zir_node_inputs};
-
 import zir.rc_liveness.{LastUseSite, ModuleLiveness, liveness_last_use, liveness_region};
-
 import zir.rc_restitute_plan.core.{node_child_regions};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Computes the last use inside [rid] of outer values that entered [rid] owned or restituted (Rust

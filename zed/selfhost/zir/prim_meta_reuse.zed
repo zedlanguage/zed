@@ -5,7 +5,6 @@
 //! per-primitive metadata tables live in `zir.prim_meta`.
 
 import zir.facts.{ZirType};
-
 import zir.ir.{
   Node,
   ValueDef,
@@ -16,11 +15,8 @@ import zir.ir.{
   zir_node_inputs,
   zir_node_outputs,
 };
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_reuse.layout.{ReuseLayout};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Derives the static [ReuseLayout] of a `#boxAllocZeroed` node from its descriptor constant (`0` ->

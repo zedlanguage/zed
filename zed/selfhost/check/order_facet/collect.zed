@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/order_facet/collect.rs
 
 import check.order_facet.alias_resolve_a.{CapNodeMeta, OrderCapBuilder, cap_builder_intern_node};
-
 import check.order_facet.collect_a.{collect_decl, collect_stmt, extract_param_meta, push_param_defaults};
-
 import check.shared_s1.effects.{push_non_block_children};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Processes one expression [eid] during Phase-1 collection.

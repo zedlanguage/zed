@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-zir/src/theta_interp_ops.rs
 
 import zir.theta_eval_types.{ThetaVal};
-
 import zir.theta_validate.{ThetaError};
-
 import zir.ir_ops.{ConstVal, PrimOp};
-
 import zir.bytes.{wrapping_i64};
-
 import intern.interner.{SymId, sym_id};
-
 import num.int.{I64_MAX, I64_MIN};
 
 /// Runtime value of the lowered Theta interpreter (`RtVal`).

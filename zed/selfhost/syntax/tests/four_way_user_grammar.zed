@@ -7,27 +7,18 @@
 //! `live_objects() == 0`) against live Rust `zed_syntax::user_grammar`.
 
 import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
-
 import syntax.user_grammar.binary_encode.{compiled_ug_serialize_bytes};
-
 import syntax.user_grammar.binary_validate.{compiled_ug_lookup_tagged_alt, compiled_ug_validate_bytes};
-
 import syntax.user_grammar.compile.{compiled_user_grammar_compile};
-
 import syntax.user_grammar.compile_types.{CompiledUserGrammar};
-
 import syntax.user_grammar.engine_recover.{
   compiled_ug_parse_text,
   compiled_ug_parse_text_recovering,
   compiled_ug_parse_text_with_stats,
 };
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
-
 import syntax.user_grammar.print.{compiled_ug_serialize_text};
-
 import syntax.user_grammar.value.{doc_node_count};
-
 import syntax.user_grammar.value_eq.{documents_equal};
 
 /// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.

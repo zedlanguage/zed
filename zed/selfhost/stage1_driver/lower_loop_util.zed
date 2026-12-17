@@ -4,13 +4,9 @@
 //! Pure module (`PortCaps = []`). Supports scalar, struct/record, tagged-atom, and `[int]` array loop state.
 
 import bytes_util.{gi};
-
 import ir.{IR_ADD, TY_I64};
-
 import syntax.ast.{arena_stmt};
-
 import syntax.ast.ids.{StmtId};
-
 import stage1_driver.ir_build.{
   IrBuilder,
   irb_block_param,
@@ -22,21 +18,13 @@ import stage1_driver.ir_build.{
   irb_patch_br_else,
   irb_patch_jmp_phi,
 };
-
 import stage1_driver.ir_build_ext.{alloc_block_params_like};
-
 import stage1_driver.lower_box.{box_val_to_word_env, val_type_of};
-
 import stage1_driver.lower_frames.{AggVal, Emit, LoopBodyFrame, LoopParts, LowerRo, LowerSt, LowerVal};
-
 import stage1_driver.lower_util.{flatten_lower_val, lookup_loop_val, unflatten_lower_val};
-
 import stage1_driver.rc_lower.{emit_mark_lower_val};
-
 import stage1_driver.types.{ModuleEnv};
-
 import stage1_driver.s1_types.{S1Type};
-
 import stage1_driver.types.{CompileErr};
 
 /// Allocates [count] `IR_BLOCK_PARAM` instructions in the currently open block of [b].

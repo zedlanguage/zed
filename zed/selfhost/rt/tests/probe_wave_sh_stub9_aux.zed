@@ -1,11 +1,8 @@
 //! Wave SH-STUB-9 pure-Zed regression probe (Part 3: Memo, Owned, Prealloc, Guard, Breaker, F64, BinFrame).
 
 import rt.codec_bin_core.{bin_cursor_new};
-
 import rt.flat_vec_prealloc.{array_prealloc_flat_i64, heap_alloc_array_with_capacity};
-
 import rt.heap.{heap_dec_rc, heap_live_objects, heap_new};
-
 import rt.memo.error_promoted.{
   memo_err_capacity_overflow,
   memo_err_closure_not_hashable,
@@ -15,7 +12,6 @@ import rt.memo.error_promoted.{
   promoted_word_release,
   promoted_word_retain,
 };
-
 import rt.owned.{
   heap_alloc_array_owned,
   heap_alloc_rope_str_owned,
@@ -24,9 +20,7 @@ import rt.owned.{
   owned_word_bool,
   owned_word_f64_bits,
 };
-
 import rt.owned_core.{heap_release_owned, owned_word_int};
-
 import rt.port_policy_breaker.{
   circuit_breaker_failure_threshold,
   circuit_breaker_new,
@@ -34,7 +28,6 @@ import rt.port_policy_breaker.{
   circuit_breaker_record_failure,
   circuit_breaker_state,
 };
-
 import rt.rt_core_io_ports_rvc_bin_frame.{
   decode_delimited_slice,
   decode_fixed_size_slice,
@@ -43,7 +36,6 @@ import rt.rt_core_io_ports_rvc_bin_frame.{
   encode_fixed_size,
   encode_length_prefixed,
 };
-
 import rt.stack_guard.{
   stack_guard_depth,
   stack_guard_enter,
@@ -53,7 +45,6 @@ import rt.stack_guard.{
   stack_guard_peak,
   stack_guard_set_limit,
 };
-
 import rt.word_f64.{f64_from_bits, f64_to_bits};
 
 /// Verifies `memo/error_promoted` 7 error kinds and `PromotedWord` promote/retain/release.

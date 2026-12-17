@@ -10,26 +10,18 @@ import driver.rt_compile_jit.{
   rt_jit_compile_or_fetch,
   rt_jit_engine_new,
 };
-
 import driver.rt_compile_jit.invoke.{
   CompileTargetSpec,
   StaticSlot,
   host_default_target,
   project_surviving_args,
 };
-
 import driver.s2_core.types.{StageLimits, stage_limits_default};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import rt.word.{Word, word_as_bool, word_as_int, word_is_unit};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Refusal reason from Layer-3 runtime compilation admission (`zed_stage::rt_compile::RtCompileRefusal`).

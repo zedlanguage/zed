@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-kernel/src/family_prims.rs
 
 import kernel.eval_frames.{break_to_outcome};
-
 import kernel.eval_hooks.{
   EvalBreakOutcomeRes,
   EvalHooks,
@@ -20,17 +19,11 @@ import kernel.eval_hooks.{
   call_next_cursor_item,
   call_open_cursor,
 };
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
-
 import kernel.family.{family_ensure_id, family_get, family_is_family_value};
-
 import kernel.family_demand_ops.{try_range_domain};
-
 import kernel.family_mat.{normalize_key_if_lazy};
-
 import kernel.family_ops.{disjoint_union_maps, is_contiguous_int_interval};
-
 import kernel.family_prims_win.{
   eval_prim_ordered_values,
   eval_prim_slice,
@@ -38,17 +31,11 @@ import kernel.family_prims_win.{
   eval_prim_take_drop,
   propagate_two_atoms,
 };
-
 import kernel.interval_set.{kernel_intervals_contains, kernel_intervals_total_len};
-
 import kernel.pmap.{pmap_first};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_coll_sort.{val_family_get};
-
 import kernel.value_ord_sort.{canonical_first_entry, canonical_last_entry};
-
 import kernel.value_types.{
   ValId,
   int_range_contains_int,
@@ -61,9 +48,7 @@ import kernel.value_types.{
   val_is_atom,
   val_variant_rank,
 };
-
 import num.int.{int_from_zed};
-
 import num.int.convert.{int_to_i64};
 
 /// Evaluates `Prim::At` (`eval_prim_at`).

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/approx_math/plan.rs
 
 import codegen.approx_math.coeffs.{PolyTier, poly_tiers};
-
 import codegen.approx_math.model.{
   ApproxMathError,
   ApproxMathOp,
@@ -14,9 +13,7 @@ import codegen.approx_math.model.{
   approx_budget_validate,
   approx_domain_new,
 };
-
 import codegen.approx_math.reference.{ref_exp_f64};
-
 import codegen.approx_math.types.{
   ApproxBudget,
   ApproxDomain,
@@ -40,13 +37,9 @@ import codegen.approx_math.types.{
   remez_fits_primary_domain,
   remez_func_tag,
 };
-
 import codegen.s1_core.str_util.{is_c_ident_continue, is_c_ident_start};
-
 import codegen.s1_core.target_info.{TargetKind, target_capability_info, target_kind_tag};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import num.float.{f64_to_bits};
 
 /// Validates that [sym] is a non-empty ASCII C identifier (`[A-Za-z_][A-Za-z0-9_]*`).

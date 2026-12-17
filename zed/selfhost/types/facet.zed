@@ -7,29 +7,17 @@
 //! registration order.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher};
-
 import types.facet.arg as farg;
-
 import types.facet.defs as fdefs;
-
 import types.facet.error as ferr;
-
 import types.facet.facet_set as fset;
-
 import types.facet.lattice as flat;
-
 import types.facet.lattice_verify as flv;
-
 import types.facet.prelude as fpre;
-
 import types.facet.prelude_facts as fpf;
-
 import types.facet.registry as freg;
-
 import types.facet.target as ftgt;
-
 import types.facet.types as fty;
 
 /// Re-exported content-addressed facet identifier (`fty.FacetId`).

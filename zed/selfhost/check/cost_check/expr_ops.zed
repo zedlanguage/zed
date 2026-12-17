@@ -28,13 +28,9 @@ import check.cost_check.expr.{
   mono_one,
   size_var_eq,
 };
-
 import check.cost_check.expr_dom.{monomial_big_o_dominates};
-
 import num.error.{ord_to_int};
-
 import num.int.{Int, int_bit_len, int_cmp, int_from_zed, int_mul, int_one, int_to_zed};
-
 import num.rat.{
   Rat,
   rat_add,
@@ -46,7 +42,6 @@ import num.rat.{
   rat_mul,
   rat_one,
 };
-
 import zir.facts.{CostHint};
 
 /// Canonical sum `a + b`.

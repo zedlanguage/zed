@@ -5,19 +5,12 @@
 //! Mirrors: crates/zed-stage/src/interval_set_pe_rewrite.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_bools, set_bool};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{get_bool_or};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.interval_set.{TestIntervalSetSpec, test_interval_set_encode};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_node_span};
-
 import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, IdSpan};
 
 /// Planned replacement for a ZIR node folded by `fold_static_interval_sets`.

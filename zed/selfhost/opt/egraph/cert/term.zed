@@ -8,9 +8,7 @@
 //! Complexity: $O(1)$ per constant and constructor; $O(\text{arity})$ for `cn_eq` and `cn_hash_key`.
 
 import num.int.{int_to_zed};
-
 import num.rat.{Rat};
-
 import verify.egraph_verify.term.{
   CertAcNode,
   CertAcOp,
@@ -33,11 +31,8 @@ import verify.egraph_verify.term.{
   max_cert_steps,
   max_cert_terms,
 };
-
 import verify.egraph_verify.term_ops.{cert_node_eq};
-
 import verify.egraph_verify.types.{flag_exact_boolean_bitwise_bit, flag_exact_integer_bit, flag_valid_mask};
-
 import zir.arr.{get_int};
 
 /// FNV-1a 64-bit offset basis (`0xcbf2_9ce4_8422_2325`, exceeds `i64::MAX`).

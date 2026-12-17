@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/effects/idempotent_ast/walk.rs
 
 import check.effects.idempotent.{compose_effect_sequence};
-
 import check.effects.idempotent_ast.ops.{
   IdempBodyCtx,
   WalkState,
@@ -12,30 +11,20 @@ import check.effects.idempotent_ast.ops.{
   record_method_op,
   record_push_op,
 };
-
 import check.effects.idempotent_compose.{EffectOpNode, IdempotentWriteSummary};
-
 import check.effects.types.{et_expr_fact_summary};
-
 import check.effects.walk.{
   is_primed_loop_push,
   push_non_block_children,
   push_stmt_body_exprs,
   unwrap_decl_annots,
 };
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Worklist item for iterative evaluation-order body walking.

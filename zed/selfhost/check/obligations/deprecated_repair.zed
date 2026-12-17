@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/obligations/deprecated_repair.rs
 
 import check.obligations.call_loc_hash.defaults.{peel_annots, sym_str};
-
 import check.obligations.model.{DeprecatedSite};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import diag.text_util.{str_slice_bytes};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId};
 
 /// ASCII byte for double quote (`"`).

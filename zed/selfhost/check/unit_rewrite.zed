@@ -6,11 +6,8 @@
 //! identical exact or fixed-rounding affine rescaling programs.
 
 import domains.core_rat.{Rat};
-
 import intern.interner.{SymId};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Maximum unsigned 16-bit integer value (`65535`).

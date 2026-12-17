@@ -1,9 +1,7 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.port_policy.{PolicyError, deadline_at_ns, manual_clock_new};
-
 import rt.port_policy_hedge.{HedgeLegResult, HedgePolicy, hedge_policy_execute_raced};
-
 import rt.word.{Word, word_int};
 
 /// Reports the clock on primary, secondary, deadline, and two-failure paths.

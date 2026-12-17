@@ -6,21 +6,13 @@
 //! plus `O(1)` fast-path `ExpectZero` classifiers and fail-closed negative controls.
 
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId, DefKind, UnitId, def_kind_is_overloadable};
-
 import resolve.overload.{overload_append_or_fork, overload_interner_new, overload_new_list};
-
 import resolve.prelude.{prelude_config_empty, scope_stack_define, scope_stack_push, scope_stack_new};
-
 import resolve.scopes.{env_define_value, lexical_env_with_prelude};
-
 import resolve.scopes_core.{env_enter_scope, env_exit_scope};
-
 import resolve.unit_exports.{ImportSpec};
-
 import resolve.units.{unit_graph_add_import, unit_graph_add_unit, unit_graph_new};
-
 import span.types.{BytePos, FileId, Span};
 
 /// Small synthetic span at byte offset [lo].

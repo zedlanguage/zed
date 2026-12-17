@@ -10,32 +10,21 @@
 //! token is inspected at most once by its immediately enclosing `{ ... }` (`O(N)` in total).
 
 import intern.interner.{interner_resolve};
-
 import span.types.{Span};
-
 import syntax.token.{Keyword};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.error_payload.{SyntaxErrorBlockInHead, SyntaxErrorDisplayInBody};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{at, current, find_matching_paren, peek_at, push_error};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.display_lookahead.{
   ScanStatus,
   kind_at,
   looks_like_block_bodied_decl_at,
   looks_like_param_list_at,
 };
-
 import syntax.parser.display_items.{
   looks_like_record_display,
   parse_block_expr,

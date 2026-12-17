@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_tree.rs
 
 import intern.interner.{SymId};
-
 import kernel.value_types.{TermId, val_bool};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.block_elab.destruct.{LoopBindProj};
-
 import check.elab.kernel_bridge_flow.gen_loop.{klet, ktuple_get, kvar};
-
 import check.elab.kernel_bridge_pat.{build_guarded_kmatch};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kbind_scope, kfresh_sym};
 
 /// Zero integer constant for loop start indices.

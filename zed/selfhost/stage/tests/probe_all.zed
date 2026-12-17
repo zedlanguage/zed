@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-stage/src/mix.rs (unified Part-1 self-hosting smoke entry).
 
 import intern.interner.{interner_intern, interner_new};
-
 import num.error.{int_dec_str};
-
 import span.types.{span_synthetic};
-
 import stage.tests.probe_bta.{probe_bta_bin, probe_bta_shape_subterm};
-
 import stage.tests.probe_core.{
   probe_ast_dag_build,
   probe_dag_and_cycles,
@@ -19,9 +15,7 @@ import stage.tests.probe_core.{
   probe_interval_set_pe_bin,
   probe_tree_shake_bin,
 };
-
 import stage.tests.probe_grammar_mix.{probe_grammar_mix_cache, probe_grammar_mix_source};
-
 import stage.tests.probe_mix.{
   probe_ast_rewrite,
   probe_memo_cache_hit,
@@ -29,11 +23,8 @@ import stage.tests.probe_mix.{
   probe_mix_function_bin,
   probe_mix_module_bin,
 };
-
 import stage.tests.probe_reactive.{probe_reactive_bin, probe_reactive_effects_test};
-
 import stage.tests.probe_rt_compile.{probe_rt_compile_futamura_bin, probe_rt_compile_refusals_bin};
-
 import zir.builder.{
   builder_begin_function,
   builder_finish,
@@ -42,11 +33,8 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_load_param, builder_emit_prim};
-
 import zir.codec_bin.{encode_binary};
-
 import zir.facts.{edge_fact_typed};
 
 /// Builds a compact canonical binary ZIR module (`f(a: int, b: int) = a + b + 3`) for 4-way checks.

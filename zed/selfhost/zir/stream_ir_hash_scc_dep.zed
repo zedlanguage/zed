@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-zir/src/stream_ir_hash_scc.rs
 
 import zir.stream_ir.{StreamStage, stage_inputs};
-
 import ds.id.{NodeId, fill_bools, fill_ints, node_id, set_bool, set_int};
-
 import zir.arr.{get_int};
 
 /// Typed fallback [StreamStage](stream_ir.zed) for unreachable `#outOfBounds` branches.

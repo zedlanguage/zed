@@ -5,9 +5,7 @@
 //! under 500 LOC.
 
 import bytes_util.{fits_i8, gi, read_i32_le, sign_extend_8};
-
 import inst.{OP, X64Inst, inst_rr, inst_zero, mk_inst};
-
 import x64_enc_consts.{MODRM, OPC_0F, REGBITS, SIB, WIDTH};
 
 /// Result of decoding one canonical x86-64 instruction at byte offset `off`.

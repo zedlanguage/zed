@@ -16,7 +16,6 @@ import verify.bilinear.types.{
   tensor_coords_cmp,
   u64_max_limit,
 };
-
 import verify.codec_int.{int_max};
 
 /// Half-open index range `[start..end)` spanning all entries of one rank in a factor array.

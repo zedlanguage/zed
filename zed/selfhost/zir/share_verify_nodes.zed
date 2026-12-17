@@ -7,17 +7,11 @@
 //! Mirrors: crates/zed-zir/src/share_verify_nodes.rs
 
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import zir.share.{share_mode_is_local, share_mode_is_shared};
-
 import zir.share_else.{else_catch_hub};
-
 import zir.share_error.{CallShareErr, ClosureShareErr, ContainerShareErr, ControlFlowShareErr, ShareError};
-
 import zir.share_graph_walk.{OptLambdaIdx, OptNodeId};
-
 import zir.share_prim.{prim_slot_aliases};
-
 import zir.share_verify_ctx.{
   ShareCheck,
   VerifyCtx,
@@ -28,7 +22,6 @@ import zir.share_verify_ctx.{
   verify_same_mode,
   verify_tail_from,
 };
-
 import zir.share_verify_ctrl.{
   verify_else_handle,
   verify_gamma,
@@ -38,9 +31,7 @@ import zir.share_verify_ctrl.{
   verify_region_at,
   verify_theta,
 };
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Dispatches one node to its kind-specific check (Rust `verify_node`).

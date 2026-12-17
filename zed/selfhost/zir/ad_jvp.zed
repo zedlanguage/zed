@@ -19,11 +19,8 @@
 //!   operations.
 
 import zir.ad_jvp.carrier.{tangent_zir_type};
-
 import zir.ad_jvp.ctrl.{run_jvp};
-
 import zir.ad_jvp.shared.{OptZirType, is_differentiable_zir_type};
-
 import zir.ad_jvp.types.{
   JvpConfig,
   JvpResult,
@@ -34,11 +31,8 @@ import zir.ad_jvp.types.{
   jvp_result_tangent_of,
   jvp_result_tangent_type_of,
 };
-
 import zir.arr.{OptInt};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule};
 
 /// Differentiates every function in [module] using forward-mode JVP dual numbers.

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/obligations/surface_eval.rs
 
 import check.obligations.model.{AlgebraicClaimKind};
-
 import check.obligations.surface_eval_ast.{ast_expr_eq, eval_ast_bool, eval_finite_bool_params};
-
 import check.obligations.surface_poly.{
   SurfaceEvalOutcome,
   ast_to_poly,
@@ -17,22 +15,16 @@ import check.obligations.surface_poly.{
   poly_vars_bound,
   type_name,
 };
-
 import check.obligations.surface_poly_cmp.{
   build_param_intervals,
   check_interval_cmp,
   reflexive_safe,
   sample_poly_ne_zero,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, Param};
-
 import syntax.ast.ids.{ExprId, TypeId};
 
 /// Unwraps `P.implies(Q)` implication chains to the consequent expression.

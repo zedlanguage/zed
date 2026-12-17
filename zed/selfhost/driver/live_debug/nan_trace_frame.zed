@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-driver/src/live_debug/nan_trace.rs
 
 import driver.live_debug.nan_ops.{TraceVal, topo_sort_region};
-
 import driver.live_debug.nan_origin.{NanStageOrigin};
-
 import zir.arr.{get_int};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Continuation action executed when a [TraceFrame] finishes its region.

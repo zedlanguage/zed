@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-driver/src/live_eval/cap.rs
 
 import driver.s1_core.text.{dec_str, str_trim};
-
 import driver.s1_core.types.{InputTaint, OptLevel, StageLimits, default_stack_limit, stage_limits_default};
 
 /// Stable logical slot identifier in `LiveCodeTable`.

@@ -13,9 +13,7 @@ import zir.remap.{
   ZirProofGrade,
   zir_proof_grade_is_proof_grade,
 };
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import zir.stream_ir_ops.{
   FusedChainStep,
   FusedTerminalFold,
@@ -25,9 +23,7 @@ import zir.stream_ir_ops.{
   StreamMapOp,
   StreamPredOp,
 };
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
 
 /// Compact zero-based stage index within a [StreamPlan].

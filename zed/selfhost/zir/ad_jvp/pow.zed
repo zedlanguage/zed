@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/pow.rs.
 
 import zir.ad_jvp.arith_ops.{can_elide_zero, emit_tan_add_sub, require_diff_tan};
-
 import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty, jb_expect_1, jb_expect_2};
-
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_apply};
-
 import zir.ad_jvp.pow_const.{
   OptDecExp,
   dec_const_exponent,
@@ -21,16 +18,13 @@ import zir.ad_jvp.pow_const.{
   emit_pow_zero_const,
   is_zero_const_exponent,
 };
-
 import zir.ad_jvp.shared.{
   ScalarCarrier,
   join_scalar_tangent_ty,
   scalar_carrier_one_const,
   scalar_carrier_to_zir_type,
 };
-
 import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_lookup_dual, jvp_lookup_primal_math_func};
-
 import zir.ad_jvp.types.{
   JvpError,
   MissingMathCalleeErr,
@@ -40,15 +34,10 @@ import zir.ad_jvp.types.{
   tangent_val_is_unit,
   tangent_val_is_zero,
 };
-
 import zir.ad_jvp.zero.{lookup_const_val, materialize_tangent};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ir_ops.{ConstVal};
-
 import span.types.{Span};
 
 /// Fallible result returning `(JvpState, ValueId, ZirType)` or [JvpError].

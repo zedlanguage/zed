@@ -27,7 +27,6 @@ import dot_assign.model.{
   da_tk_rparen,
   da_tk_semi,
 };
-
 import dot_assign.lex.{
   da_build_delim_map,
   da_lex,
@@ -39,7 +38,6 @@ import dot_assign.lex.{
   da_tk_kw_local,
   da_tk_kw_struct,
 };
-
 import dot_assign.syntax_lhs.{
   ParseRes,
   TypeSkipRes,
@@ -52,7 +50,6 @@ import dot_assign.syntax_lhs.{
   lhs_skip_type,
   lhs_start,
 };
-
 import dot_assign.syntax_core.{
   sc_finish_bind,
   sc_parse_block,

@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/inexact/transfer_call.rs
 
 import check.inexact.lattice.{PrecisionTable};
-
 import check.inexact.transfer_a.{CallArgEval, TransferCtx, ValInfo, resolve_named_call_def};
-
 import check.inexact.transfer_call_a.{finalize_unsummarized_call, transfer_builtin_call, transfer_user_call};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Evaluates `lhs ~op~ rhs` infix calls via `typed.selected_calls` or unique function name.

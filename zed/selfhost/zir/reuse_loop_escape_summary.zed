@@ -4,18 +4,14 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_escape.rs
 
 import zir.ir.{Node, ZirModule, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.reuse_loop_types.{
   FrameCallableSite,
   FuncEscapeSummary,
   MAX_NONESCAPING_PARAM_BITS,
   REFCOUNT_FRAME,
 };
-
 import span.types.{u32_max};
-
 import zir.ir_ids.{ValueId};
 
 /// Returns a `Return` node with empty spans used as the fallback of a bounds-checked node read.

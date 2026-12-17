@@ -21,11 +21,8 @@ import link_bytes.{
   push_u64,
   read_u16,
 };
-
 import pe_consts.{PE_DIR, PE_HDR, PE_UW};
-
 import unit_image.{GcResult, ImportOrder, UI_LIB, UnitImage, lib_name};
-
 import wasm_link_consts.{LINK_BITS};
 
 /// DOS header fields (`e_cblp`, `e_cp`, `e_cparhdr`) and PE table strides/shifts.

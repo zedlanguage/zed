@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-driver/src/live_patch/reconcile.rs (`design/05-08 §3`).
 
 import driver.live_patch.code_table.{LiveCodeTable, code_table_resolve_callable};
-
 import driver.live_patch.digest.{compute_word_digest};
-
 import driver.live_patch.migrate.{LiveRecordValue, MigrateOutcome, SchemaMigratePlan, apply_record_migration};
-
 import driver.live_patch.types.{
   FnSlotId,
   HandleId,
@@ -19,11 +16,8 @@ import driver.live_patch.types.{
   live_heap_release,
   live_heap_retain,
 };
-
 import hash.digest.{Digest, digest_eq};
-
 import resolve.deps.sort.{sort_dedup_ints};
-
 import zir.arr.{get_int};
 
 /// Provenance-coned classification assigned to each live runtime value.

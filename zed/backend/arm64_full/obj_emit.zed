@@ -7,13 +7,9 @@
 //! `zed_rt_alloc`, `zed_rt_closure_new`, `zed_ext0`).
 
 import consts.{A64_ENC, OBJ_LIMIT};
-
 import ir.{rt_sym_alloc, rt_sym_closure_new, rt_sym_rc_dec, rt_sym_rc_inc};
-
 import isa_tiers.{append_i, gi, push_u16, push_u32, push_u64, push_zeros};
-
 import lower_bigint.{RT_SYM_BI, append_bigint_strtab, has_bigint_reloc};
-
 import lower_step.{reloc_call26, reloc_jump26, reloc_page21, reloc_pageoff12, sym_rodata};
 
 /// Fixed runtime symbol indices and ELF64 AArch64 relocation types.

@@ -4,9 +4,7 @@
 //! pass over `types.arena_node.TypeArena`.
 
 import driver.oracle.errs_norm.{normalize_any_canon, normalize_errs_set_canonical};
-
 import driver.s2_core.text.{parse_dec_uint, str_starts_with_at};
-
 import driver.value_codec_typed.{
   classify_family_type,
   classify_seq_type,
@@ -14,9 +12,7 @@ import driver.value_codec_typed.{
   lookup_record_field_ty,
   type_contains_any,
 };
-
 import resolve.deps.text.{is_ascii_digit, str_byte, str_slice_bytes};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// ASCII byte constants for wire-format normalization.

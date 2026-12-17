@@ -5,17 +5,11 @@
 //! recursion).
 
 import domains.core_rat.{Rat};
-
 import types.arena_ctors.{arena_atom, arena_atom_payload, arena_tuple};
-
 import types.arena_node.{RecordField, TypeArena, TypeId};
-
 import types.arena_ops_inter.{arena_inter, arena_record};
-
 import types.arena_ops_union.{arena_union};
-
 import types.dnf.indices.{ArenaTy, raw_result, typed_ids};
-
 import types.value_stack.{pop_ids};
 
 /// Syntax-independent pattern node stored inside [PatArena].

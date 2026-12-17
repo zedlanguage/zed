@@ -6,11 +6,8 @@
 //! (`sanitize_c_prefix`, `emit_abi_dump_json`, `emit_c_header`).
 
 import diag.text_util.{diag_int_dec};
-
 import hash.hasher.{hasher_hash_str};
-
 import syntax.format.text_util.{join_balanced};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_obj,
@@ -21,7 +18,6 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{path_stem, str_join};
 
 /// Target C psABI profile selectable via `--target-abi`.

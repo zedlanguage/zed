@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/inexact/ast_parse.rs
 
 import check.inexact.ast_parse_a.{expr_exact_const_rat};
-
 import check.inexact.lattice.{is_rat_cast_proved_exact, parse_decimal_rat_exact};
-
 import check.shared_s1.lit.{parse_int_lexeme};
-
 import check.shared_s1.typed_ctx.{TypedUnitCtx, typed_expr_ty};
-
 import domains.interval.{Interval, iv_hi, iv_lo, iv_singleton};
-
 import domains.units.parse_num_utf8.{str_ends_with};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.int.{int_as_small, int_from_zed};
-
 import num.rat.{Rat, rat_from_int};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.float_domain.{FloatKind, float_domain_kind};
 
 /// Local alias for AST `TypeId`.

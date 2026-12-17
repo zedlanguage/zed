@@ -5,11 +5,8 @@
 //! `crates/zed-types/src/mu_check.rs` (`design/04-01 §2.3 item 1`).
 
 import domains.core_ds.{set_int};
-
 import types.arena_node.{MuGroupEq, TypeArena, TypeId, arena_mu_free_depth};
-
 import types.dnf.indices.{raw_ids};
-
 import types.mu.group_carriers.{push_all_children};
 
 /// Appends `(items[i], depth)` onto [stack] for every child `TypeId` in [items].

@@ -4,19 +4,12 @@
 //! `types.union.pat` and structural branch intersection lives in `types.union.branch`).
 
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.arena_ops_union.{arena_union};
-
 import types.carrier.{CarrierMask, carrier_mask_intersects};
-
 import types.dnf.indices.{ArenaTy, ArenaTyRes, raw_result, typed_ids};
-
 import types.empty.{EmptyEngine, empty_engine_new, engine_is_empty};
-
 import types.error.{TypeRefusal};
-
 import types.union.branch.{intersect_branch_structural, split_union_arms};
-
 import types.union_project.{arm_buckets_build, arm_buckets_matching};
 
 /// Intersects scrutinee arm [sa] against candidate pattern arms [pat_cands] and appends non-`never` hits.

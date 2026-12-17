@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-kernel/src/lineage_hooks.rs
 
 import hash.digest.{Digest};
-
 import kernel.error.{OptInterner};
-
 import kernel.keypath.{
   FactAddr,
   KeyPath,
@@ -24,7 +22,6 @@ import kernel.keypath.{
   opt_keypath_some,
   origin_new,
 };
-
 import kernel.lineage.{
   LineageEntry,
   LineageMap,
@@ -36,13 +33,9 @@ import kernel.lineage.{
   opt_sym_none,
   opt_sym_some,
 };
-
 import kernel.term.{TermArena, term_span};
-
 import kernel.term_hash.{term_node_digest_with_interner};
-
 import kernel.value_types.{TermId, ValArena, ValId, val_get};
-
 import span.types.{span_synthetic};
 
 /// Monomorphic optional [TermId] for optional upstream producer / fold term identity.

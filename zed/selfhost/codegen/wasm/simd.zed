@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/wasm/simd.rs
 
 import codegen.s3_core.abi.{AtomTable};
-
 import codegen.s3_core.zir_nav.{s3_vdef_at};
-
 import num.error.{int_dec_str};
-
 import zir.bytes.{int_fits_i64, int_to_le_bytes, str_to_byte_list};
-
 import zir.facts.{ZirType};
-
 import zir.intrinsics.{IntrinsicId};
-
 import zir.ir.{Region, ZirModule, node_id_show, value_id_show, zir_edge_fact};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, NodeKind, PortOp};
 
 /// Wasm32 word size in bytes (`i64`).

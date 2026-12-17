@@ -5,33 +5,19 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{TermArena, term_alloc_spanned};
-
 import kernel.value_types.{TermId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import check.elab.{ElabError, unwrap_annotated};
-
 import check.elab.kernel_bridge_step.{KBlockItem, KStep, KernelLowerer};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -40,23 +26,14 @@ import check.elab.lower_expr_step.{
   zir_emit_lambda,
   zir_set_region_results,
 };
-
 import check.elab.lower_local_decl.indexed.{lower_zir_local_indexed_def};
-
 import check.elab.lower_local_decl.local_kernel_decl as lkd;
-
 import check.elab.lower_local_decl.local_method.{enter_zir_local_method};
-
 import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
-
 import check.elab.lower_local_decl.order.zir_edges.{allocate_lifted_zir_fn_meta};
-
 import check.s4_core.ast_walk.{resolved_decl_def};
-
 import check.s4_core.typed_unit.{TypedUnit};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
-
 import check.s4_core.zir_step_types.{SavedLambdaEnv};
 
 /// Sentinel invalid index/handle used for out-of-bounds guards.

@@ -11,26 +11,18 @@
 //! which is linear in its length.
 
 import intern.interner.{SymId, interner_intern, interner_resolve};
-
 import span.types.{Span, span_new};
-
 import syntax.token.{Token};
-
 import syntax.error_payload.{
   SyntaxErrorDotOnStateUpdate,
   SyntaxErrorDotWildcard,
   SyntaxErrorRedundantDotExposure,
   SyntaxErrorTopLevelDotBinding,
 };
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.consts.{ASCII_SQUOTE};
-
 import syntax.ast.dot_assign.{RecDestructField};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   bump,
   current,
@@ -41,7 +33,6 @@ import syntax.parser.core_cursor.{
   prev_span,
   push_error,
 };
-
 import syntax.parser.hooks.{ParseHooks};
 
 /// Returns the span of an optional token.

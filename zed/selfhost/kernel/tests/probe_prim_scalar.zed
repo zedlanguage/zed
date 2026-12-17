@@ -1,19 +1,12 @@
 //! Differential probe support for `prim`, `prim_carrier`, `prim_cast`, `prim_str`, and `prim_str_ext`.
 
 import intern.interner.{interner_new};
-
 import kernel.error.{ValRes, builtin_atoms_from_interner};
-
 import kernel.prim.{eval_prim_scalar};
-
 import kernel.prim_cast.{eval_prim_cast};
-
 import kernel.prim_str.{eval_prim_str};
-
 import kernel.prim_str_ext.{eval_prim_str_ext};
-
 import kernel.tests.probe_fold.{probe_rat, probe_str_bytes};
-
 import kernel.value_types.{
   ValArena,
   ValId,
@@ -27,13 +20,9 @@ import kernel.value_types.{
   val_rat,
   val_str,
 };
-
 import num.float.{canon_f64_from_bits, canon_f64_to_bits};
-
 import num.int.{int_from_zed, int_mul};
-
 import num.int.convert.{int_to_i64};
-
 import num.rat.{rat_den, rat_num};
 
 /// Encodes one [ValRes] scalar result as `[tag, payload...]` for exact Rust comparison.

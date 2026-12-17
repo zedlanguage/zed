@@ -6,7 +6,6 @@
 //! fallbacks.
 
 import num.error.{NumError, Ord, ord_cmp_int, ord_is_eq};
-
 import num.int.{
   Int,
   int_abs,
@@ -25,9 +24,7 @@ import num.int.{
   int_to_string,
   int_zero,
 };
-
 import num.int.convert.{int_pow_checked};
-
 import num.int.ops.{int_div_floor_nonzero, int_gcd};
 
 /// Exact canonical rational number $\text{num} / \text{den}$ mirroring `zed_num::Rat`.

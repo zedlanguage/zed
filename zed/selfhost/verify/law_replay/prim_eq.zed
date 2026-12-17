@@ -6,7 +6,6 @@
 //! and every function stays under 80 LOC.
 
 import zir.intrinsics.{intrinsic_to_u16};
-
 import zir.ir_ops.{PrimOp};
 
 /// Encodes `(tag, payload)` for the first 50 `PrimOp` variants (`0..=49`), or `(-1, 0)`.

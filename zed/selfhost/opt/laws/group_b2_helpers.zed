@@ -5,27 +5,16 @@
 //! `opt.laws.group_b2_monoid` so each file stays under 500 LOC with zero circular imports.
 
 import num.float.{canon_f64_is_neg_zero};
-
 import num.float32.{canon_f32_is_neg_zero};
-
 import num.rat.{rat_eq, rat_is_zero, rat_one};
-
 import opt.fold_plan.{FoldIdentity};
-
 import opt.laws.guards.{lambda_arity};
-
 import opt.laws.index.{ModuleIndex, idx_const_i64, idx_const_of, idx_producer, prim_op_eq};
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, zir_type_eq};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// IEEE 754 `f64` bit pattern for `1.0` (`0x3ff0_0000_0000_0000`).

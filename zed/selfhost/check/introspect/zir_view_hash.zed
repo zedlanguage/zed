@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/introspect/zir_view_hash.rs
 
 import ds.id.{fill_bools, set_bool};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import types.arena_node.{TypeId};
-
 import zir.ir.{
   Node,
   Region,
@@ -23,9 +18,7 @@ import zir.ir.{
   zir_node_inputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan};
 
 /// ZIR constant value discriminant tags for structural view hashing.

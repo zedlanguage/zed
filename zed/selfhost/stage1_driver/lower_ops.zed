@@ -4,15 +4,10 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
 
 import inst.{CC_E, CC_NE};
-
 import ir.{IR_AND, IR_CMP, IR_FADD, IR_FDIV, IR_FMUL, IR_FSUB, IR_NEG, IR_OR, TY_F64, TY_I64, IR_FCMP};
-
 import lower_bigint.{IR_INT_CHECKED};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
-
 import stage1_driver.ir_build.{
   irb_block_param,
   irb_const_i64,
@@ -23,23 +18,14 @@ import stage1_driver.ir_build.{
   irb_patch_br_else,
   irb_patch_jmp_phi,
 };
-
 import stage1_driver.ir_build_ext.{irb_emit_f64_neg};
-
 import stage1_driver.lower_box.{box_val_to_word_env, emit_rt_call};
-
 import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
-
 import stage1_driver.lower_frames.{Emit, LowerFrame, LowerRo, LowerVal, Machine};
-
 import stage1_driver.lower_pat.{emit_euc_div, emit_euc_mod};
-
 import stage1_driver.rc_lower.{emit_bool_eq_em, emit_rt_eq_em, emit_rt_str_cmp_em};
-
 import stage1_driver.lower_surface.{step_bin_in, step_bin_pow, step_tagged_eq};
-
 import stage1_driver.lower_surface_ext.{step_bin_reduce};
-
 import stage1_driver.lower_util.{
   SAFE_NEG_MIN,
   const_fits_safe_i30,
@@ -51,9 +37,7 @@ import stage1_driver.lower_util.{
   lower_val_type,
   pop_val,
 };
-
 import stage1_driver.s1_types.{S1Type, s1_is_bool_compat, s1_is_int_compat, s1_type_is_tagged};
-
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
 /// Schedules RHS of `&&`/`||` (branchless under `@cryptosafe`, short-circuit CFG otherwise).

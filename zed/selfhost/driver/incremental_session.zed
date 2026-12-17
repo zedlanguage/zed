@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-driver/src/incremental_session.rs
 
 import diag.bag.{diag_bag_error_count};
-
 import driver.diag_bridge.{render_diagnostics};
-
 import driver.dirty_cone.{ConeEvalErr, ConeNodeId, DirtyConeError, DirtyConeStats, WaveReport, cone_node_id};
-
 import driver.dirty_cone.engine.{
   ConeEvalFn,
   DirtyConeEngine,
@@ -16,13 +13,11 @@ import driver.dirty_cone.engine.{
   engine_commit_wave,
   engine_release_all,
 };
-
 import driver.dirty_cone.graph.{
   DirtyConeGraph,
   dirty_cone_graph_from_certified_zir,
   graph_verify_all_edge_ranks,
 };
-
 import driver.incremental_session_eval.{
   IncrementalUnitInput,
   combine_unit_wave_digest,
@@ -31,7 +26,6 @@ import driver.incremental_session_eval.{
   evaluate_unit_source,
   hash_source_bytes,
 };
-
 import driver.incremental_session_graph.{
   IncrementalSessionConfig,
   UnitCheckSnapshot,
@@ -40,21 +34,13 @@ import driver.incremental_session_graph.{
   unit_snapshot_sentinel,
   workspace_to_unit_inputs,
 };
-
 import driver.s2_core.types.{DriverError};
-
 import driver.workspace_loader.{LoadedWorkspace, loaded_workspace_has_errors};
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner};
-
 import span.source.{SourceMap};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.ddg_rank.{version_rank_new};
-
 import zir.ir.{ZirModule};
 
 /// Summary returned by each wave committed in [IncrementalWorkspaceSession].

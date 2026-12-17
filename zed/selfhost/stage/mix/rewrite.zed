@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-stage/src/mix/rewrite.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, interner_intern, interner_resolve};
-
 import num.error.{int_dec_str};
-
 import span.types.{Span, file_id_new, span_synthetic};
-
 import stage.ast_walk.{push_expr_children, unwrap_decl_id};
-
 import stage.core_arr.{min_int, str_join_balanced};
-
 import stage.mix.rewrite_match.{match_expr_pattern};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.format.{format_module};
-
 import syntax.parser.{parse_expr, parse_module};
 
 /// Auto-total map of synthetic file ID and ASCII template splice delimiters.

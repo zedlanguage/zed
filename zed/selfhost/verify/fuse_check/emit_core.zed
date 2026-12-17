@@ -5,9 +5,7 @@
 //! records instead of `&mut` borrows.
 
 import span.types.{Span};
-
 import verify.fuse_check.index_base.{set_region_results};
-
 import verify.fuse_check.index_edits.{
   EditBatch,
   edit_batch_create_region,
@@ -16,13 +14,9 @@ import verify.fuse_check.index_edits.{
   edit_batch_emit_prim,
   edit_batch_resolve,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Iteration domain of a fused loop source mirroring `emit::SourceKind`.

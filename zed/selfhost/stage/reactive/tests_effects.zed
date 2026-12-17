@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/reactive/tests_effects.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import stage.reactive.effects.{compute_func_impurity};
-
 import zir.builder.{
   builder_begin_function,
   builder_create_region,
@@ -16,9 +13,7 @@ import zir.builder.{
   builder_new,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_gamma};
-
 import zir.facts.{edge_fact_typed};
 
 /// Verifies `compute_func_impurity` skips orphan and already-visited regions cleanly, returning `true`.

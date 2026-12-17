@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc_nested.rs
 
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import check.obligations.call_loc_hash.defaults.{expr_is_tainted, has_annot, is_scalar_type_id, sym_str};
-
 import check.obligations.call_loc_hash.effect.{classify_local_rhs_callable};
-
 import check.obligations.call_loc_hash.env.{
   ScopedDiagEnv,
   scoped_env_bind_nested_fn,
@@ -17,21 +13,13 @@ import check.obligations.call_loc_hash.env.{
   scoped_env_is_leaking_diag_fn,
   scoped_env_set_local_var,
 };
-
 import check.obligations.model.{CallLocationEscapeKind, CallLocationViolation};
-
 import check.ports_consume.walk.{collect_pat_binders};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
 
 /// Usage position role governing whether `callLocation` is allowed or rejected.

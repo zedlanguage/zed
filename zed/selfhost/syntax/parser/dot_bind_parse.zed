@@ -8,36 +8,23 @@
 //! through [ParseHooks]. A list of `n` targets is parsed in `O(n)` apart from the sub-parses.
 
 import intern.interner.{SymId, interner_intern};
-
 import span.types.{Span};
-
 import syntax.token.{tok_describe};
-
 import syntax.ast.{arena_alloc_decl, arena_alloc_stmt};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
-
 import syntax.ast.decl.{PushTarget, StmtBind, StmtPush};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.decl_item.{DeclBind, DeclPush};
-
 import syntax.ast.dot_assign.{
   dot_bind_meta_ack,
   dot_bind_meta_any_exposed,
   dot_bind_meta_plain,
   dot_bind_meta_single,
 };
-
 import syntax.ast.dot_assign_arena.{arena_set_decl_dot_meta, arena_set_stmt_dot_meta};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{at, current, eat, error_unexpected, expect, expect_ident, prev_span};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{sync_to_decl, sync_to_stmt};
 
 /// Consumes an optional `.` and reports whether it was present.

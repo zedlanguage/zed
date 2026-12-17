@@ -9,13 +9,9 @@ import driver.proof_discharge.linear_ast.{
   extend_linear_rows,
   extract_negated_contradiction_rows,
 };
-
 import verify.cert.{LinearWitness};
-
 import verify.farkas.{FarkasConclusion, FarkasError, verify_farkas};
-
 import verify.linear.{LinearIneq, LinearProblem, LinearTerm, VarDomain};
-
 import zir.arr.{get_int};
 
 /// Parameter domain interval `(sym_id, lo_opt, hi_opt)` for linear discharge extraction.

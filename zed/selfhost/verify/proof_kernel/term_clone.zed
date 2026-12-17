@@ -4,9 +4,7 @@
 //! worklist stacks so arbitrarily deep proof trees never overflow the native call stack.
 
 import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool};
-
 import verify.proof_kernel.expr_clone.{expr_clone, val_clone};
-
 import verify.proof_kernel.term.{
   AssumeTerm,
   CaseArm,
@@ -25,7 +23,6 @@ import verify.proof_kernel.term.{
   SymExprBind,
   UseTerm,
 };
-
 import intern.interner.{SymId};
 
 /// Payload queued to assemble a cloned `#chain` term once its step proofs are built.

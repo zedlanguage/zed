@@ -3,39 +3,22 @@
 //! Mirrors: crates/zed-check/src/narrow.rs
 
 import check.ops_num.{type_to_scalar_domain};
-
 import check.s5b_core.env.{TypeEnv, env_effective_type, env_is_empty, env_is_subtype};
-
 import check.s5b_core.env_tx.{env_mark_unreachable, env_set_narrowed};
-
 import check.ty_lower.{lower_type};
-
 import domains.constraint.{CmpOp, VarId};
-
 import domains.preimage.{narrow_guard};
-
 import domains.preimage_int.{Guard};
-
 import domains.product_scalar.{ScalarDomain};
-
 import intern.interner.{StringInterner};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_atom_payload, arena_float, arena_int_domain, arena_int_singleton};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops.{ty_diff, ty_inter, ty_union};
-
 import types.float_domain.{FloatDomain};
 
 /// Bundled read-only AST, resolution, and interner context passed through narrowing helpers.

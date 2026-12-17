@@ -10,21 +10,13 @@
 //! `#dagSchedule`, matching `zed_zir::validate::for_each_child_region`.
 
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, byte_pos_new, file_id_new, span_new};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty, value_keypath_empty, zir_else_arms_or_empty};
-
 import zir.arr.{get_int};
-
 import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind};
-
 import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Canonical empty synthetic `Span` mirroring `EMPTY_SPAN` (`file: 0, start: 0, end: 0`).

@@ -5,13 +5,9 @@
 //! `SyntaxMode::DotAssign` with zero native recursion and zero dependency on `types.subtype`.
 
 import intern.interner.{StringInterner};
-
 import types.arena_node.{TypeArena};
-
 import types.dnf.indices.{raw_ids, symbol_text};
-
 import types.print.steps.{BuildState, BuildStep, enter_node};
-
 import types.print.tydoc_pool.{
   TyDocPool,
   tydoc_pool_append_seq,
@@ -20,7 +16,6 @@ import types.print.tydoc_pool.{
   tydoc_pool_seq,
   tydoc_pool_text,
 };
-
 import types.print_doc.{
   DocPrec,
   DocStackOut,
@@ -39,11 +34,8 @@ import types.print_doc.{
   prec_union,
   wrap_if,
 };
-
 import types.print_mu.{finish_mu_group, mu_ctx_pop_single_binder, mu_print_ctx_new};
-
 import types.print_sort.{finish_assoc_op};
-
 import types.print_tydoc.{TyDoc, tydoc_pool_finish};
 
 /// Finishes a payload-carrying atom `#tag(<payload>)` document.

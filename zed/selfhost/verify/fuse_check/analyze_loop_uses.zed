@@ -7,11 +7,8 @@
 //! `crates/zed-verify/src/fuse_check/analyze_loop.rs`.
 
 import verify.fuse_check.index_base.{collect_child_regions, node_ins, node_outs};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.ir.{ZirModule};
 
 /// Checks whether [target] appears anywhere in [xs].

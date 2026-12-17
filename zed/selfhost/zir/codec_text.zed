@@ -13,31 +13,18 @@ import zir.codec_text_lit.{
   format_span,
   format_zir_type,
 };
-
 import zir.codec_text_nodes.{write_node_kind};
-
 import zir.codec_text_parse.{decode_text_impl};
-
 import zir.codec_text_parse.sections.{TEXT_FORMAT_VERSION};
-
 import zir.ddg_text_plans.{write_attached_plans_section};
-
 import zir.ddg_text.{write_ddg_ranks_section};
-
 import zir.error.{CodecError};
-
 import zir.facts.{DomainSummary, EdgeFact};
-
 import zir.ir.{ValueDef, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
-
 import zir.keypath_text_write.{write_keypaths_section};
-
 import zir.remap_text.{write_remaps_section};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import num.error.{int_dec_str};
-
 import span.types.{span_synthetic};
 
 /// Parses canonical ZIR text back into a [ZirModule], interning symbol names into [interner].

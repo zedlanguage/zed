@@ -5,11 +5,8 @@
 //! equality (`#normalizedPolyEq`).
 
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.proof_kernel.expr_ops.{expr_eq};
-
 import verify.proof_kernel.reflect_poly.{decide_normalized_poly_eq};
-
 import verify.proof_kernel.term.{ReflectProc};
 
 /// Returns `true` when [a] is `!b` or [b] is `!a` mirroring `is_negation_pair`.

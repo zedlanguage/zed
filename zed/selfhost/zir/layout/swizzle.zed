@@ -6,7 +6,6 @@
 //! $\mathrm{GF}(2)$ solver and bitmask primitives are in `zir.layout.swizzle_gf2`.
 
 import zir.layout.error.{LayoutError};
-
 import zir.layout.swizzle_gf2.{
   apply_gf2_masks,
   int_to_u64_nonneg,
@@ -14,9 +13,7 @@ import zir.layout.swizzle_gf2.{
   solve_layout_gf2_stack,
   width_mask,
 };
-
 import zir.remap_hash_cert.{hash_cert_canonical};
-
 import zir.remap.{
   BitSwizzleDetail,
   OptOuterAffine,
@@ -25,15 +22,10 @@ import zir.remap.{
   verify_zir_gf2_inverse,
   zir_injectivity_catalog_version,
 };
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{interner_new};
-
 import num.error.{int_dec_str};
-
 import num.int.convert.{U64_MAX};
-
 import zir.arr.{slice_ints};
 
 /// CuTe-style XOR bit-swizzle specification `swizzle(bits, base, shift)` over `width_bits`:

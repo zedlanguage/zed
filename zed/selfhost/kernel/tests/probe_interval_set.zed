@@ -1,9 +1,7 @@
 //! Differential probe support for `interval_set`.
 
 import intern.interner.{interner_new};
-
 import kernel.error.{builtin_atoms_from_interner};
-
 import kernel.interval_set.{
   coalesce_kernel_intervals,
   eval_interval_set_binary,
@@ -16,9 +14,7 @@ import kernel.interval_set.{
   kernel_intervals_total_len,
   kernel_intervals_union,
 };
-
 import kernel.value_types.{ClosedI64, ValId, val_arena_new, val_bytes, val_get, val_i64};
-
 import num.int.convert.{int_to_i64};
 
 /// Unpacks flat `[lo0, hi0, ...]` into `[ClosedI64]`.

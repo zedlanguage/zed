@@ -6,17 +6,11 @@
 //! DAG-memoized worklists).
 
 import types.arena_node.{MuGroupEq, TypeArena, TypeId, arena_mu_free_depth, arena_mu_meta_of};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.dnf.indices.{arena_mu_group_member};
-
 import types.error.{MuError};
-
 import types.mu.analysis_polarity.{has_neg_occ_from_stack, is_fold_eligible_from_stack};
-
 import types.mu.analysis_scc.{has_growing_cycle};
-
 import types.mu.group_carriers.{push_all_children};
 
 /// Fallible validation verdict returned by `Mu` regularity and contractivity checks.

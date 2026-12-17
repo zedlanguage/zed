@@ -12,7 +12,6 @@
 //!   `opt_strategy_digest()`.
 
 import hash.digest.{Digest};
-
 import opt.strategy.catalog.{
   gcc_o3_reference_pipeline,
   llvm_o3_reference_pipeline,
@@ -20,15 +19,10 @@ import opt.strategy.catalog.{
   zed_debug_pipeline,
   zed_reduced_pipeline,
 };
-
 import opt.strategy.complexity_floor.{AlgebraicRewriteKind, validate_complexity_floor_canonical};
-
 import opt.strategy.opt_plan.{opt_strategy_digest, validate_opt_strategy_plan};
-
 import opt.strategy.opt_plan_data.{opt_pipeline_for_mode, verify_cryptosafe_stage_pass_invariant};
-
 import opt.strategy.opt_plan_types.{all_opt_strategy_modes};
-
 import opt.strategy.policy.{
   PhaseValidationError,
   ValidatedPhasePipeline,
@@ -37,9 +31,7 @@ import opt.strategy.policy.{
   pipeline_policy_zed_debug,
   pipeline_policy_zed_speed,
 };
-
 import opt.strategy.validate.{compare_pipelines, validate_phase_pipeline, validate_phase_pipeline_with_deps};
-
 import opt.strategy.validate_dag.{
   PassDepEdge,
   StageDepEdge,

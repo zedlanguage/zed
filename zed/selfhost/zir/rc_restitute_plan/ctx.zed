@@ -7,11 +7,8 @@
 //! record.
 
 import zir.ir.{ZirModule};
-
 import zir.rc_liveness.{LastUseSite, ModuleLiveness};
-
 import zir.rc_outcomes_types.{ModuleOutcomes};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Inputs fixed for the duration of one region's planning pass.

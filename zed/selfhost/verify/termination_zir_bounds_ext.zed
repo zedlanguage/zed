@@ -9,17 +9,11 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_bounds_ext.rs
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import verify.termination_error.{IntMap, TerminationVerifyError, int_map_new};
-
 import zir.arr.{get_int};
-
 import verify.termination.{ExternalCalleeObligation, OptIntVal, TerminationMemberSpec};
-
 import verify.termination_zir_arith.{zir_empty_func};
-
 import zir.ir.{FuncDef, ZirModule};
-
 import verify.termination_zir_bounds_eval.{
   MemberParamBound,
   ResolvedSccBounds,
@@ -27,7 +21,6 @@ import verify.termination_zir_bounds_eval.{
   eval_arg_lb,
   eval_arg_ub,
 };
-
 import verify.termination_zir_callees.{
   NameSlotEntry,
   OptVerifiedCalleeContext,
@@ -37,11 +30,8 @@ import verify.termination_zir_callees.{
   verified_callee_ctx_lookup_bounds_scoped,
   verified_callee_ctx_lookup_scoped,
 };
-
 import verify.termination_zir_euler.{is_verified_euler_driver};
-
 import verify.termination_zir_ineq.{OptFlatArg};
-
 import verify.termination_zir_walk_types.{ZirExtCallSite, ZirMemberFacts, zir_ext_call_site_default};
 
 /// Optional integer list wrapper avoiding bare `#none` mixed with heap arrays.

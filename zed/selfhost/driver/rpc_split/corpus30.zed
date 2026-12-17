@@ -11,18 +11,14 @@ import driver.rpc_split.bus.{
   rpc_bus_encode_server_response,
   rpc_bus_new,
 };
-
 import driver.rpc_split.sanitize.{
   RpcParsedDoc,
   RpcSanitizedRequest,
   rpc_sanitize_policy_default,
   sanitize_inbound_frame,
 };
-
 import driver.rpc_split.types.{RpcSplitError, RpcSplitPlan};
-
 import driver.s2_core.text.{parse_dec_int, str_strip_trailing_cr, str_to_byte_list};
-
 import resolve.deps.text.{
   int_to_str,
   is_ascii_alpha,
@@ -31,9 +27,7 @@ import resolve.deps.text.{
   str_slice_bytes,
   str_split_byte,
 };
-
 import zir.arr.{get_str};
-
 import zir.bytes.{byte_list_to_str};
 
 /// Canonical route identifier for Corpus `#30` (`"api.answer"`).

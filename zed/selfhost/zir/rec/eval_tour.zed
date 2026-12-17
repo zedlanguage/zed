@@ -7,11 +7,8 @@
 //! `#evalMismatch("tree contains a shared child")`, matching Rust. Results are `int` (see `zir.rec.eval`).
 
 import ds.id.{reverse_ints};
-
 import zir.rec.eval_arena.{EulerEvalStats, EulerTreeArena, EulerTreeNode, euler_arena_get};
-
 import zir.rec.types.{EulerTourPlan, EulerVariantSpec, RecZirError, euler_variant_recursive_child_count};
-
 import zir.rec_validate.{validate_euler_plan};
 
 /// One work-stack frame of the Euler tour (Rust `EvalFrame`).

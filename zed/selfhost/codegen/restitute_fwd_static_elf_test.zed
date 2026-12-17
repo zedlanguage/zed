@@ -11,7 +11,6 @@ import codegen.ssa_restitute_fwd.{
   region_tree_node_count_capped,
   should_emit_restitute_fwd_stub,
 };
-
 import codegen.static_syscall_elf.{
   MinimalStaticPlan,
   StaticWrite,
@@ -20,13 +19,9 @@ import codegen.static_syscall_elf.{
   is_tier0_canonical_ascii,
   limits_allow_static_fast_path,
 };
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_module_new};
-
 import zir.ir_ops.{IdSpan};
 
 /// Builds a 2-function acyclic ZIR module where `f0` calls `f1` and has `8` nodes.

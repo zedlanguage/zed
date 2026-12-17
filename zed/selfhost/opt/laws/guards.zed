@@ -6,9 +6,7 @@
 //! (`design/03-02 §2.6`), and the `--debug` location-preservation filter (`§8`).
 
 import intern.interner.{SymId};
-
 import opt.laws.index.{ModuleIndex, idx_producer};
-
 import opt.laws.op_mask.{
   edge_fact_of,
   is_float_type_impl,
@@ -17,25 +15,15 @@ import opt.laws.op_mask.{
   type_admits_atom_impl,
   zir_type_eq,
 };
-
 import opt.laws.purity_node.{lambda_body_of_raw, node_pure_total_with_table, static_failure_atom_raw};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span, span_eq, span_synthetic};
-
 import verify.cert.{AlgebraLawId};
-
 import verify.domain_fact_problems.{proved_nonzero_int_value};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.hash.util.{default_func_def, default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{ApplyTarget, PrimOp};
 
 /// Iteratively returns `true` iff [ty] contains or is an IEEE float (`#f64`/`#f32`).

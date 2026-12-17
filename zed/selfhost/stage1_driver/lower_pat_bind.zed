@@ -1,23 +1,14 @@
 //! Named-atom and record pattern field binding helpers (`PortCaps = []`) for `lower_pat.zed`.
 
 import intern.interner.{interner_resolve_or_empty};
-
 import syntax.ast.{arena_pat};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatAtom, PatField};
-
 import stage1_driver.ir_build.{irb_load_i64};
-
 import stage1_driver.lower_box.{unbox_word_to_val};
-
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
-
 import stage1_driver.rc_lower.{emit_load_typed_word};
-
 import stage1_driver.s1_types.{S1Type};
-
 import stage1_driver.rc_meta.{WORD_BYTES};
 
 /// Binds named/shorthand fields of atom pattern [pa] against payload word [pv_opt] and returns

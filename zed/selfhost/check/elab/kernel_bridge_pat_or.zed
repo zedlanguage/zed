@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat_or.rs
 
 import intern.interner.{SymId};
-
 import kernel.value_types.{TermId, val_int};
-
 import num.int.{int_from_zed};
-
 import resolve.lookup_tables.{lookup_pat_resolution};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_pat};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import check.elab.kernel_bridge_pat_cond.{WrapFrame};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, def_sym, kalloc, kfresh_sym};
-
 import check.s4_core.util.{sym_span_key};
 
 /// Tuple index `0` for the match-succeeded boolean flag in `(ok, payload)`.

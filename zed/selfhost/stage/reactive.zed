@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/reactive.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import stage.reactive.hash.{compute_plan_digest, dom_reactive_plan_v1, format_remarks_table};
-
 import stage.reactive.model.{
   ChangeStratum,
   ReactiveAction,
@@ -21,9 +19,7 @@ import stage.reactive.model.{
   profile_tiny,
   wave_root_spec_default,
 };
-
 import stage.reactive.planner.{plan_reactivity};
-
 import zir.ir.{ZirModule};
 
 /// Computes the deterministic `ReactivityPlan` for [m] under [spec] and [profile].

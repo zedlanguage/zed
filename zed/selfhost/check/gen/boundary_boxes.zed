@@ -10,11 +10,8 @@ import check.gen.boundary_boxes_1d.{
   sweep_1d_bipartite,
   sweep_1d_self,
 };
-
 import check.gen.boundary_types.{MultiDimBoundary, MultiDimBoxCollision};
-
 import check.s3_core.lit_eval.{sort_dedup_ints};
-
 import span.types.{span_synthetic};
 
 /// Worklist task for iterative multi-dimensional box sweep.

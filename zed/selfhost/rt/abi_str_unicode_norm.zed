@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-rt/src/abi_str/unicode_norm.rs
 
 import intern.unicode_case.{utf8_decode_scalars};
-
 import rt.abi_str_unicode_norm_tables.{
   NormTables,
   ccc_table,

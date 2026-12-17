@@ -1,37 +1,23 @@
 //! Deep parity, fail-closed soundness, and `O(1)` stack-pop regression tests for `zed/selfhost/verify/**`.
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{interner_new, sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.contify_scc_check.{ContifySccCert, compute_contify_scc_cert_digest, verify_contify_scc_cert};
-
 import verify.discharge.expr_ops.{expr_env_new, expr_env_set, pe_binary, pe_int, pe_var};
-
 import verify.discharge.expr_util.{expr_ast_size, subst_expr};
-
 import verify.discharge.poly_norm.{normalize_poly};
-
 import verify.discharge.rung2_decide.{contains_nonlinear_poly};
-
 import verify.egraph_verify.sort_uf.{sort_uf_new, sort_uf_resolve, sort_uf_set_class, sort_uf_union};
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.termination.{OptIntVal, TerminationSccCert};
-
 import verify.termination_codec.{
   encode_termination_cert,
   termination_cert_new,
   termination_cert_verify_digest,
 };
-
 import verify.termination_decode.{decode_termination_cert};
-
 import verify.termination_zir_euler_enter.{is_verified_euler_exit};
-
 import zir.ir.{FuncDef, Region, zir_module_new};
 
 /// Builds a linear left-nested addition chain `x + 1 + 1 + ... + 1` of depth [n].

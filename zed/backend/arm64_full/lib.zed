@@ -2,37 +2,21 @@
 //! hardware-PMU `1x -> 8x` scaling probes (`PortCaps = []`).
 
 import consts.{A64_ENC, A64_COND, A64_OP, A64_REG};
-
 import ct_verify.{verify_ct_dit};
-
 import decode.{decode_word, inst_eq, roundtrip_ok};
-
 import encode.{ArmInst, encode_inst, mk_inst};
-
 import ir.{IrFunc};
-
 import ir_consts.{IR_OP, IR_INTRIN_ID};
-
 import isa_tiers.{cond_eq, cond_lt, cond_ne, gi, o1_isa_dit_probe};
-
 import lower.{arm64_compile_cfg_fn};
-
 import lower_ctrl.{arm64_patch_branch26};
-
 import lower_ops.{emit_fp_op, emit_int_alu, emit_intrin_op, emit_prologue};
-
 import mop_verify.{verify_meets_with_relocs};
-
 import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
-
 import phi_moves.{resolve_parallel_moves};
-
 import programs.{prog_theta_fact};
-
 import programs_ext.{prog_bad_cryptosafe, prog_bench_cfg, prog_cryptosafe_select, prog_tail_fact};
-
 import r8_probes.{bench_validate_dom_cfg, prog_bench_comb_cfg, prog_bench_diamond_cfg};
-
 import regalloc.{RegAllocResult, arm64_regalloc_cfg};
 
 local A64_SAMPLE_OP_COUNT = A64_OP[#nop] + 1;

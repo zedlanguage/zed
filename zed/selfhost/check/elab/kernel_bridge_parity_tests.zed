@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_r3.rs.
 
 import check.elab.kernel_bridge_r3.{encode_kslice_key_flags, encode_ksort_flags};
-
 import check.elab.kernel_bridge_reduce.{concat_prim_for_elem, resolve_kfold_policy};
-
 import check.elab.kernel_bridge_remap.{remap_plan_kernel_witness};
-
 import check.s4_core.plan_types.{
   InjectivityCertificate,
   RemapPlan,
@@ -15,11 +12,8 @@ import check.s4_core.plan_types.{
   hash_witness_with_tables,
   synthesize_identity_cert,
 };
-
 import domains.injective.types.{InjectivityWitness, catalog_entry_number};
-
 import types.arena.{ty_arena_new, ty_array, ty_intern};
-
 import types.arena_node.{TypeId};
 
 local EXPECTED_SORT_NONE = 0;

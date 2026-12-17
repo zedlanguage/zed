@@ -5,7 +5,6 @@
 //! `check_bilinear_discharge` internal phases) 1-to-1.
 
 import verify.discharge.expr_ops.{default_proof_expr};
-
 import verify.discharge.poly_core.{
   OptSparsePoly,
   SparsePoly,
@@ -19,9 +18,7 @@ import verify.discharge.poly_core.{
   poly_without_const,
   poly_zero,
 };
-
 import verify.discharge.poly_norm.{normalize_poly};
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr};
 
 /// Intermediate state returned by [build_bilinear_candidates].

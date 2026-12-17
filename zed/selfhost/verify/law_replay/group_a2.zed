@@ -7,11 +7,8 @@
 //! `emit_conj_pred_lambda`. Laws 5 and 6 live in `group_a2_ext`.
 
 import verify.law_replay.group_util.{fact_at, node_is_prim, node_opt, node_region};
-
 import verify.law_replay.guards.{is_bool_selector_lambda, is_pure_total_region};
-
 import verify.law_replay.guards_core.{lambda_arity};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -23,7 +20,6 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{
   ReplayIndex,
   replay_index_const_of,
@@ -31,7 +27,6 @@ import verify.law_replay.index_core.{
   replay_index_producer,
   replay_index_remap_of,
 };
-
 import verify.law_replay.index_emit.{
   EmitValOut,
   collect_prim_nodes,
@@ -42,9 +37,7 @@ import verify.law_replay.index_emit.{
   replay_batch_emit_prim,
   set_region_results,
 };
-
 import span.types.{Span};
-
 import verify.law_replay.keypath.{
   EmitSite,
   emit_site_append,
@@ -54,13 +47,9 @@ import verify.law_replay.keypath.{
   node_outputs_arr,
   remap_op_eq,
 };
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Law 4 (`DiscardIdentityFusion`): `discard(f, true) == f` and

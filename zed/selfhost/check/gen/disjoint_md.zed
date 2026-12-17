@@ -6,11 +6,8 @@
 //! Mirrors: crates/zed-check/src/gen/disjoint_md.rs
 
 import check.gen.boundary_boxes.{check_multi_dim_boundary_collisions};
-
 import check.gen.boundary_types.{DisjointnessProof, MultiDimBoundary, PiecewiseCollision, PiecewiseDomain};
-
 import check.gen.disjoint.{check_piecewise_disjointness};
-
 import span.types.{Span, span_synthetic};
 
 /// Maximum pieces for Tier-3 exact pairwise check before `$O(w)` fail-closed `#assertEmpty`.

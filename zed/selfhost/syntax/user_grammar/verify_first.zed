@@ -6,9 +6,7 @@
 //! propagation with a reverse-dependency worklist on cyclic components.
 
 import ds.id.{fill_bools, set_bool};
-
 import syntax.peg.types.{peg_decode_at};
-
 import syntax.user_grammar.charset.{
   CharSet256,
   charset_empty,
@@ -19,9 +17,7 @@ import syntax.user_grammar.charset.{
   charset_union,
   charset_union_changed,
 };
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
-
 import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
 
 /// Allocates an array of [n] empty [CharSet256] values.

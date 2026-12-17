@@ -10,15 +10,10 @@
 //! - [LawStats] keeps 28 per-law counters indexed by `algebra_law_number(law_id) - 1`.
 
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{SymId};
-
 import opt.fold_plan.{Determinism};
-
 import verify.cert.{AlgebraLawId, OptLinearWitness, VerifyCert, algebra_law_number};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
 
 /// File-local numeric constants.

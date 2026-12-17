@@ -10,17 +10,11 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/linearity.rs.
 
 import zir.validate_ports.linearity_ctrl.{check_else_lin, check_lambda_lin, check_theta_lin};
-
 import zir.validate_ports.lin_state.{LinState, lin_absorb_exclusive};
-
 import zir.validate_ports.par_fork.{absorb_branches, check_par_fork_lin};
-
 import zir.validate_ports.par_fork_dag.{check_dag_schedule_lin};
-
 import zir.validate_ports.state_graph.{CallableIndex, callable_index_resolve_apply_callable};
-
 import zir.validate_ports.state_graph_ext.{canon_val, node_get, region_get};
-
 import zir.validate_ports.tokens.{
   LinearToken,
   RegionStateSummary,
@@ -31,7 +25,6 @@ import zir.validate_ports.tokens.{
   token_set_insert,
   union_sets,
 };
-
 import zir.validate_ports.types.{
   CallableSummary,
   MSG_FORK,
@@ -44,7 +37,6 @@ import zir.validate_ports.types.{
   PolyViolTable,
   empty_callable_summary,
 };
-
 import zir.validate_ports.types_lin.{
   LinCtx,
   lin_ctx_consume,
@@ -53,19 +45,12 @@ import zir.validate_ports.types_lin.{
   lin_ctx_record_poly_viol,
   region_accum_empty,
 };
-
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_region_pool_slice};
-
 import zir.hash.util.{default_region};
-
 import zir.ir_ops.{ApplyTarget, IdSpan};
 
 /// Checks token linearity inside region [rid] and summarizes which outer tokens and parameters it consumes

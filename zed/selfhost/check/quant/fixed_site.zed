@@ -8,35 +8,20 @@ import check.quant.fixed_check.{
   float_domain_to_fixed_bounds,
   int_interval_to_fixed_bounds,
 };
-
 import check.quant.fixed_witness.{FixedExpr};
-
 import check.quant.guard_a.{QuantCheckReport, e_fixed_unverified};
-
 import check.quant.parse_ty.{QuantCarrierType};
-
 import check.shared_s1.effects.{push_non_block_children, push_stmt_body_exprs, unwrap_decl_id};
-
 import check.shared_s1.typed_ctx.{TypedUnitCtx};
-
 import diag.model.{diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import domains.core_rat.{Rat};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.quant.fixed.{FixedSpec, fixed_spec_display, fixed_spec_max_rat, fixed_spec_min_rat};
 
 /// Statically bounded input descriptor used by `quant.fixed_lower`.

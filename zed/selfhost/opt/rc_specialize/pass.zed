@@ -9,33 +9,21 @@
 //! `RcSpecCert` checked by `verify.rc_spec_check`.
 
 import ds.id.{fill_bools};
-
 import intern.interner.{StringInterner};
-
 import opt.rc_specialize.analyze.{SpecCandidate, discover_spec_candidates};
-
 import opt.rc_specialize.clone.{clone_function_private, remap_self_recursive_calls, rewrite_call_sites};
-
 import opt.rc_specialize.mem_plan.{
   plan_static_memory,
   plan_static_memory_with_seeds,
   verify_param_seeds_inductive,
 };
-
 import opt.rc_specialize.profit.{count_func_elisions};
-
 import verify.rc_spec_check.{RcSpecCert, RcSpecCertError, RcSpecCloneEntry, build_rc_spec_cert};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.memory_plan.{StaticCard, StaticMemoryPlan, static_card_is_unique};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError};
-
 import zir.validate.{validate_module};
 
 /// File-local numeric constants.

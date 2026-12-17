@@ -10,21 +10,13 @@ import check.unit_check.ast_bridge_walk_a.{
   push_indexed_def,
   push_params,
 };
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_stmt};
-
 import syntax.ast.decl.{Stmt};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{ElseArm, FieldUpdate, MatchArm, RecordField};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.ast.remap.{remap_child_exprs_rev};
 
 /// Pushes children of `if`, `else`, `match`, `with`, and `for` expressions onto [q].

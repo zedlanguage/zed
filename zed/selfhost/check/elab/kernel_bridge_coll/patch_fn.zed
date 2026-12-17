@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_coll/patch_fn.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{MatchArm, pat_alloc};
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
-
 import check.elab.kernel_bridge_coll.patch.{
   KPatchAtoms,
   emit_kcounted_gen,
@@ -27,7 +23,6 @@ import check.elab.kernel_bridge_coll.patch.{
   kpatch_prim3_vv,
   kpatch_var,
 };
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 
 /// Zero bound constant for OOB and non-empty edit checks.

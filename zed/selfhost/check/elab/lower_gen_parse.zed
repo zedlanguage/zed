@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_parse.rs
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import check.elab.lower_gen_break.{is_direct_break_block, subtree_has_break};
 
 /// Classification of one `initial` target inside a loop body.

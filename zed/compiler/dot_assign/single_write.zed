@@ -3,7 +3,6 @@
 //! and `W_REDUNDANT_SELF_NEXT_ASSIGN`, bound onto `libzed.core.ds`.
 
 import libzed.core.ds as lds;
-
 import dot_assign.model.{
   DaAst,
   DaDiagPair,
@@ -40,7 +39,6 @@ import dot_assign.model.{
   da_nd_tup_lit,
   da_nd_unary,
 };
-
 import dot_assign.check.{da_static_bool, da_unwrap_expr};
 
 /// Lattice transfer output for one AST subtree inside a loop body. `writes` maps outer loop variable

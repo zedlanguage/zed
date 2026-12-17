@@ -15,7 +15,6 @@
 //! instead.
 
 import resolve.deps.ast.{AstArena, ast_arena_new, ast_push_decl, ast_push_expr, ast_push_type};
-
 import resolve.deps.ast_decl.{
   AstDeclBind,
   AstDeclFunction,
@@ -24,15 +23,10 @@ import resolve.deps.ast_decl.{
   AstDeclStruct,
   AstDeclTypeAlias,
 };
-
 import resolve.deps.ast_expr.{AstExpr};
-
 import resolve.deps.intern.{StringInterner, interner_intern};
-
 import resolve.deps.mini_lex.{MiniSyntaxError, MiniTok, lex_mini, skip_to_semi, tok_at};
-
 import resolve.deps.text.{str_byte, str_slice_bytes};
-
 import span.types.{BytePos, FileId, span_new};
 
 local K = {

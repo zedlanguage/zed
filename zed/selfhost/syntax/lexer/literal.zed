@@ -6,7 +6,6 @@
 //! `syntax.lexer.literal_string`.
 
 import span.types.{Span};
-
 import syntax.consts.{
   ASCII_DIGIT_0,
   ASCII_DIGIT_1,
@@ -26,9 +25,7 @@ import syntax.consts.{
   ASCII_UPPER_O,
   ASCII_UPPER_X,
 };
-
 import syntax.error_payload.{SyntaxErrorInvalidNumber};
-
 import syntax.lexer.scanner.{
   Scanner,
   scanner_peek,

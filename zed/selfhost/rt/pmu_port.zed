@@ -4,7 +4,6 @@
 //! exact integer-ratio `1x -> 8x` scaling verdict evaluator.
 
 import rt.word.{Word, word_atom};
-
 import rt.word_atoms.{atom_pmu_multiplexed, atom_pmu_unavailable, mask_u32};
 
 /// Maximum simultaneously open PMU counter descriptors per context (`64`).

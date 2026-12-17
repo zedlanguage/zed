@@ -7,7 +7,6 @@
 //! witnesses) and compacts elided `Distinct` stages via [compact_with_redirects].
 
 import ds.id.{fill_ints, set_int};
-
 import verify.stream_fuse_check_types.{
   OptStageId,
   ReplayPlanRes,
@@ -19,11 +18,8 @@ import verify.stream_fuse_check_types.{
   stream_fuse_step_default,
   stream_stage_default,
 };
-
 import zir.arr.{get_int};
-
 import zir.stream_ir.{StreamPlan, preserves_key_uniqueness, stream_witness_is_sound_for_distinct_elision};
-
 import zir.stream_ir_ops.{stream_effect_is_impure, stream_map_is_pair_injective};
 
 /// Independently derived distinctness status for one stage in a Phase-3 plan.

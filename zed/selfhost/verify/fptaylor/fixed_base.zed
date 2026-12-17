@@ -4,11 +4,8 @@
 //! into a lower layer so `fptaylor.taylor_check` and `fptaylor.fixed` remain strictly acyclic.
 
 import verify.fptaylor.format.{FixedFormat, OptInt, fixed_format_is_valid, rat_inv_pow2, rat_pow2};
-
 import verify.fptaylor.interval_base.{OptRatInterval, RatInterval, rat_iv_new};
-
 import num.rat.{rat_is_negative, rat_mul, rat_neg, rat_sub, rat_zero};
-
 import verify.codec_int.{rat_ceil_zed, rat_floor_zed, safe_shl};
 
 /// Maximum total bit width supported for fixed-point containers.

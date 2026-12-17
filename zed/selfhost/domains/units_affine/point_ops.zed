@@ -4,17 +4,11 @@
 //! Zed, including fail-closed validation on missing point declarations or zero scale factors.
 
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_rat.{Rat, rat_inv, rat_one};
-
 import domains.units.registry.{UnitRegistry, reg_decl, reg_resolved_by_axis};
-
 import domains.units.types.{Unit, UnitDeclId, unit_eq, unit_is_point, unit_one};
-
 import domains.units_affine.cmp.{plan_cross_unit_cmp, point_vs_non_point_cmp_err};
-
 import domains.units_affine.print_core.{print_canonical_base_form};
-
 import domains.units_affine.types.{CmpKind, OptUnit, UnitsAffineError, opt_bounds_none};
 
 /// Operations checked under the affine point unit rules (`§4.10`).

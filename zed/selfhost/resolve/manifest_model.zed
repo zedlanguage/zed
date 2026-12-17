@@ -12,7 +12,6 @@ import resolve.deps.text.{
   str_strip_suffix,
   str_trim,
 };
-
 import span.types.{Span};
 
 local MM_UNDERSCORE = 95;

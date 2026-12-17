@@ -6,15 +6,10 @@
 //! `apply_const_gamma_elim`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed directly over live `ZirModule`.
 
 import intern.interner.{SymId};
-
 import opt.laws.boundary_repr.{region_inline_preserves_boundary_repr, subst_preserves_boundary_repr};
-
 import opt.laws.clone.{inline_region_into, node_span};
-
 import opt.laws.group_c1.{push_all_ints};
-
 import opt.laws.group_c2_commute.{apply_strict_context_commute, subst_zip, try_const_gamma_one};
-
 import opt.laws.guards.{
   debug_filter_allows,
   is_hard_bubbling_boundary,
@@ -23,9 +18,7 @@ import opt.laws.guards.{
   static_failure_atom,
   value_non_atom_pure,
 };
-
 import opt.laws.index.{ModuleIndex, idx_const_of};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_can_visit,
@@ -34,17 +27,11 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.op_mask.{default_else_arm, else_arms_arr, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{IdSpan, OptRegionId, id_span_empty};
 
 /// `#elseHandle` candidate `(region, node, body, arms, default_arm)`.

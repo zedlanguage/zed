@@ -6,13 +6,9 @@
 //! Mirrors: crates/zedc/src/info_and_test/hardening_faults.rs
 
 import diag.text_util.{diag_int_dec};
-
 import syntax.format.text_util.{str_starts_with};
-
 import zedc.agent_review_extract_types.{ModuleSpecSurface};
-
 import zedc.cover_and_ports.{port_op_label, push_child_regions};
-
 import zedc.info_and_test.hardening_probe.{
   ProbeScalar,
   ProbeTarget,
@@ -20,7 +16,6 @@ import zedc.info_and_test.hardening_probe.{
   format_probe_combo,
   max_boundary_combos_per_fn,
 };
-
 import zedc.info_and_test.hardening_render.{
   DistrustFnResult,
   FaultAllSummary,
@@ -29,11 +24,8 @@ import zedc.info_and_test.hardening_render.{
   render_hardening_json,
   render_hardening_plain,
 };
-
 import zedc.repl.native.{NativeValue};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId};
 
 /// CLI hardening-probe flags augmented onto `zedc test` (`HardeningOptions`).

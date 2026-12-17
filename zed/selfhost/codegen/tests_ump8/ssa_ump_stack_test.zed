@@ -4,7 +4,6 @@
 //! `Lambda`, `clear_func`, depth-limit bounds, and non-stack heap negative controls.
 
 import codegen.ssa_lower_frame.{FrameLowerIndex};
-
 import codegen.ssa_ump_stack.{
   MAX_STACK_ORIGIN_DEPTH,
   stack_origin_clear_func,
@@ -14,13 +13,9 @@ import codegen.ssa_ump_stack.{
   stack_origin_may_originate,
   stack_origin_tracker_build,
 };
-
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -30,7 +25,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{
   builder_emit_const,
   builder_emit_else_handle,
@@ -40,11 +34,8 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_theta,
 };
-
 import zir.facts.{edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{ElseArm};
 
 /// Named symbol and numeric constants avoiding bare magic literals.

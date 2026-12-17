@@ -8,17 +8,11 @@
 //! statement costs `$O(\text{targets} + \text{children})$`; an annotation chain costs its length.
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl.{PushTarget, Stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen.{GenVarUpdateKind};
-
 import syntax.ast.gen_dot_state.{
   NestedLoopScanner,
   scanner_push_expr,
@@ -26,9 +20,7 @@ import syntax.ast.gen_dot_state.{
   scanner_push_update,
   scanner_unshadowed_outer_base,
 };
-
 import syntax.ast.gen_keys.{BoundaryItem};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Scans one statement and queues its children.

@@ -1,9 +1,7 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
-
 import rt.pvec.{heap_alloc_pvec, heap_pvec_for_each};
-
 import rt.word.{word_int};
 
 /// Reads back the radix vector across leaf boundaries and releases its root.

@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/ddg_validate.rs
 
 import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_strictly_precedes};
-
 import zir.ddg_validate_operands.{check_operand_rank_order, ddg_status_ok};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
 
 /// Checks the version, generation lag, or delay carried by [entry].

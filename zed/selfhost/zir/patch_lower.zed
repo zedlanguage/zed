@@ -10,25 +10,15 @@
 //! Mirrors: crates/zed-zir/src/patch_lower.rs
 
 import zir.builder.{ParamSpec, param_spec_named};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{FuncDef, Region, ZirModule};
-
 import zir.patch.{DynamicPatchSpec, PatchPlan, SplicePlan};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
-
 import zir.patch_dynamic_lower.{emit_dynamic_patch_driver};
-
 import zir.patch_hash.{compute_patch_lowered_digest, patch_plan_verify_digest};
-
 import zir.theta_lower.{
   ZirAppender,
   appender_begin_function,
@@ -36,9 +26,7 @@ import zir.theta_lower.{
   appender_set_region_results,
   appender_take_err,
 };
-
 import zir.patch_lower.fn_overlay.{build_fn_patch_driver};
-
 import zir.patch_lower.types.{
   LowerAtoms,
   PatchLoweredIr,
@@ -49,19 +37,12 @@ import zir.patch_lower.types.{
   pure_fact,
   result_fact,
 };
-
 import zir.patch_lower_map.{lower_map_patch};
-
 import zir.patch_lower_rank.{lower_rank_patch, lower_rank_splice};
-
 import zir.patch_lower_seq.{lower_seq_patch, lower_seq_splice};
-
 import zir.patch_validate.{validate_patch_plan, validate_splice_plan};
-
 import zir.patch_validate.error.{PatchPlanError, PatchUnitRes};
-
 import intern.interner.{StringInterner, interner_intern, sym_id};
-
 import span.types.{span_synthetic};
 
 /// Result of lowering a [PatchPlan] or [SplicePlan] into a [ZirModule].

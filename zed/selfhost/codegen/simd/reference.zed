@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/simd/reference.rs
 
 import codegen.simd.types.{SimdVecBinOp};
-
 import rt.word_atoms.{mask_u32, mask_u64, u64_bits_to_i64};
 
 /// Wraps [x] to signed 64-bit two's complement matching Rust `i64::wrapping_*`.

@@ -6,15 +6,10 @@
 //! non-LR base escapes, and extract immediate extension first-sets and unique literals.
 
 import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_union, charset_union_changed};
-
 import syntax.user_grammar.ir.{GExprId, spec_child_slice};
-
 import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx};
-
 import syntax.user_grammar.verify_lr_ext.{alt_starts_in_scc, tail_first_set};
-
 import syntax.user_grammar.verify_rule_index.{rule_index_lookup};
-
 import syntax.user_grammar.verify_sets.{leading_literal};
 
 /// Collected extension summary for one LR choice alternative.

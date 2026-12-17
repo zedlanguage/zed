@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export.rs
 
 import codegen.c_abi.layout.{LayoutCache};
-
 import codegen.c_abi.types.{CTypeArena};
-
 import codegen.ffi_export.emit_wrapper.{emit_c_wrappers};
-
 import codegen.ffi_export.header.{emit_abi_dump_json, emit_c_header};
-
 import codegen.ffi_export.plan.{plan_c_exports};
-
 import codegen.ffi_export.spec.{ExportManifest, ExportModuleSpec, FfiExportError};
 
 /// Complete generated `--c-library` artifact bundle: manifest, `<prefix>.h`, `<prefix>.c`, and ABI JSON.

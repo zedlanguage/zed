@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-zir/src/port_ops_tests.rs
 
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{OptInt};
-
 import zir.builder.{
   ModuleBuilder,
   builder_create_region,
@@ -16,15 +13,10 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim};
-
 import zir.facts.{edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.port_ops.{
   atom_bubble_guarded_val,
   is_store_txn_borrower,

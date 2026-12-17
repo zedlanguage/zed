@@ -9,15 +9,10 @@
 //! `$O(\text{targets} + \text{keys})$`.
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen.{
   GenVarUpdate,
   GenVarUpdateKind,
@@ -28,9 +23,7 @@ import syntax.ast.gen.{
   is_primed_name,
   primed_base_name,
 };
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
-
 import syntax.ast.gen_walk_state.{
   LoopWalker,
   WalkTaskDecl,
@@ -41,7 +34,6 @@ import syntax.ast.gen_walk_state.{
   walker_record_gen_var,
   walker_record_local_hidden,
 };
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Queues the iterator or key expression of every index key.

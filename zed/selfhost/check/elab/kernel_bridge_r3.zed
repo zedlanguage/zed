@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_r3.rs
 
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.{ArgSource};
-
 import check.elab.call_reorder.{written_index_for_slot};
-
 import check.elab.kernel_bridge_r3_ops.{emit_kjoin_op, emit_korder_op, emit_kscan_op};
-
 import check.elab.kernel_bridge_step.{KR3Step, KStep, KernelLowerer, drain_terms};
-
 import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
-
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
 
 /// Sentinel expression ID used on impossible out-of-bounds fallback paths.

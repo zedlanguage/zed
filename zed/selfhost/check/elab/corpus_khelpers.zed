@@ -5,25 +5,15 @@
 //! Mirrors: crates/zed-check/src/elab/corpus_khelpers.rs
 
 import intern.interner.{SymId, interner_get, interner_resolve};
-
 import kernel.term.{MatchArm, pat_alloc, term_alloc_spanned};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{TermId, val_bool, val_int};
-
 import num.int.{int_from_zed};
-
 import resolve.lookup_tables.{lookup_pat_resolution};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_pat, arena_pat_span};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import check.elab.kernel_bridge_step.{
   KernelLowerer,
   def_sym,

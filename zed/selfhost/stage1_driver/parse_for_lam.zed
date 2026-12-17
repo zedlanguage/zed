@@ -5,19 +5,12 @@
 //! via `p.jump`.
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{ExprFor, ExprLambda, ExprRange, ForGen};
-
 import syntax.ast.expr_ops.{Param, RangeKind};
-
 import syntax.ast.ids.{TypeId};
-
 import syntax.token.{Token, tok_describe};
-
 import stage1_driver.parse_core.{
   FastP,
   fp_bump,
@@ -28,11 +21,8 @@ import stage1_driver.parse_core.{
   fp_merge,
   fp_span,
 };
-
 import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, pop_expr};
-
 import stage1_driver.parse_types.{fp_parse_type};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Returns `true` iff `(...)` starting at `p.pos` is immediately followed by `->` (lambda parameter list).

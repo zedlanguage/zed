@@ -10,21 +10,13 @@
 //! Mirrors: crates/zed-zir/src/hash/scc_fast.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.scc_fast_pure.{kmp_minimal_period, minimal_rotation_start};
-
 import zir.hash.scc_types.{PeerGraph, RoundEntry, TiedSccScratch, peer_graph_single_peer, sort_round_entries};
-
 import zir.hash_region.{hash_region_tree_fresh};
-
 import zir.hash_region_state.{RegionHasher};
-
 import ds.id.{fill_bools, set_bool};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import span.types.{u32_max};
 
 /// Domain tag of the canonical single-cycle digest (`TAG_SCC_CYCLE`).

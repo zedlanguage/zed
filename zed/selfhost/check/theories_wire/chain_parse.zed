@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/theories_wire/chain_parse.rs
 
 import check.theories.chain.{ChainDerivation, verify_chain_derivation};
-
 import check.theories.chain_step_law.{ScopedLaw, chain_relation_to_bin_op, step_err};
-
 import check.theories.error.{theory_error_to_diag};
-
 import check.theories.expr.{theory_binary};
-
 import check.theories.expr_traits.{theory_expr_eq};
-
 import check.theories.model.{TheoryEvidenceGrade, TheoryLaw};
-
 import check.theories_wire.chain_steps.{parse_proof_block};
-
 import check.theories_wire.lower.{ast_expr_to_theory_expr};
-
 import check.theories_wire.types.{
   TheoriesWireSummary,
   WiredChainEntry,
@@ -26,15 +18,10 @@ import check.theories_wire.types.{
   peel_decl_annots,
   unwrap_proof_tail,
 };
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Returns `true` iff [root] is a block or call containing `#chain(...)` or `#reflect(...)`.

@@ -2,17 +2,11 @@
 //! overflow stack-parameter slot counter across `IR_PARAM` and `IR_FPARAM`).
 
 import ir.{IrFunc, vty_f64, vty_i64, vty_void};
-
 import isa_tiers.{fill_i, gi};
-
 import lower.{arm64_compile_cfg_fn, concat_unit_images};
-
 import lower_step.{reloc_page21, reloc_pageoff12, sym_rodata};
-
 import mop_verify.{verify_meets_with_relocs};
-
 import programs.{mk_base_fn, prog_gamma_abs_diff};
-
 import programs_ext.{prog_rodata_switch};
 
 /// Builds a 1-block function taking 9 `i64` params (`IR_PARAM 0..=8`) and 9 `f64` params (`IR_FPARAM 0..=8`).

@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-check/src/struct_import/raw.rs
 
 import check.s5b_core.env.{TypeEnv, env_push_diag};
-
 import check.ty_lower.{e_unknown_type};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_type_span};
-
 import syntax.ast.decl_item.{StructField, StructFieldImport};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Unlowered field collected during iterative `struct` `import` expansion.

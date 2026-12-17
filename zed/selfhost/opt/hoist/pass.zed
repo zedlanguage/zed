@@ -9,7 +9,6 @@
 //! - Region node lists are rebuilt in a single $O(V)$ pass when any node is hoisted.
 
 import ds.id.{fill_bools, set_bool, u32_max};
-
 import opt.hoist.checks.{
   SingleOutcome,
   check_node_safety,
@@ -20,7 +19,6 @@ import opt.hoist.checks.{
   hoist_update_output_regions,
   remap_inputs_for_target,
 };
-
 import opt.hoist.model.{
   HoistDirective,
   HoistError,
@@ -31,7 +29,6 @@ import opt.hoist.model.{
   HoistWitness,
   empty_hoist_directive,
 };
-
 import opt.hoist.region.{
   RegionTree,
   build_region_tree,
@@ -41,15 +38,10 @@ import opt.hoist.region.{
   hoist_empty_node,
   hoist_empty_region,
 };
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.validate.{validate_module};
 
 /// Result of indexing plan directives by `NodeId` and collecting immediate bounds/duplicate refusals.

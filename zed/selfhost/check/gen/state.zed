@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/gen/state.rs
 
 import check.gen.boundary_types.{Boundary1D, PiecewiseDomain};
-
 import check.gen.types.{GenLoopPlan, IndexedDefKey, IndexedDefPlan};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.gen.{LoopSyntaxSummary};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_ctors.{arena_atom};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Active enclosing loop context maintained iteratively on `GenTable.active_loops`.

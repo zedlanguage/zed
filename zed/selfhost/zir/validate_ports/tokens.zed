@@ -4,15 +4,10 @@
 //! `union_sets`, `build_token_summary`, `partition_region_states`).
 
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir.{ZirModule, zir_node_outputs};
-
 import zir.hash.util.{default_region};
-
 import zir.validate_ports.state_graph_ext.{value_get};
 
 /// Sentinel `u32::MAX` handle matching Rust `ValueId(u32::MAX)` / `SymId(u32::MAX)`.

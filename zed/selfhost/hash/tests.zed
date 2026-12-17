@@ -4,7 +4,6 @@
 //! plus official BLAKE3 multi-chunk streaming vectors (0B, 1B, 64B, 1024B, 1025B, 2048B, 2049B, 3072B).
 
 import ds.bitset.{bitset_has_any_in_range, bitset_insert, bitset_new, bitset_word_has_any_in_range};
-
 import ds.dense_map.{
   dense_str_map_get,
   dense_str_map_insert,
@@ -12,19 +11,12 @@ import ds.dense_map.{
   dense_str_map_new,
   dense_str_map_remove,
 };
-
 import ds.graph.{DiGraph, digraph_edge_count, digraph_from_edges, digraph_reverse, digraph_successors};
-
 import ds.id.{NodeId};
-
 import span.types.{BytePos, FileId, Span};
-
 import diag.repair.{TextEdit, repair_apply, repair_multi};
-
 import diag.sanitize.{build_source_window, build_source_window_bytes, sanitize_inline};
-
 import hash.blake3.{blake3_hash, blake3_new};
-
 import hash.det.{
   default_seed,
   det_build_hasher_default,
@@ -38,7 +30,6 @@ import hash.det.{
   det_hasher_hash_one_u64,
   det_hasher_new,
 };
-
 import hash.digest.{
   Digest,
   digest_eq,
@@ -48,11 +39,8 @@ import hash.digest.{
   digest_hex_len,
   digest_zero,
 };
-
 import hash.domain.{domain_all, domain_as_str, domain_tag};
-
 import hash.error.{digest_parse_error_display};
-
 import hash.fast_map.{
   fast_map_get,
   fast_map_insert,
@@ -63,9 +51,7 @@ import hash.fast_map.{
   fast_set_len,
   fast_set_new,
 };
-
 import hash.hasher.{hasher_hash_bytes, hasher_hash_str, hasher_new, hasher_with_domain};
-
 import hash.util.{fnv1a_64, fnv1a_64_str, splitmix64_new, splitmix64_state};
 
 /// Repeats UTF-8 string [s] exactly [count] times.

@@ -2,19 +2,12 @@
 //! (`s5a_core.arrow_ambig`).
 
 import check.arrow_names.{E_AMBIGUOUS_OVERLOAD};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.arr.{s5a_join_strs};
-
 import check.s5a_core.types.{CallSite, MatchedCandidate, ResolvedCallArg, TypeEnv};
-
 import diag.model.{DiagDoc, diag_error, diag_with_repair, diag_with_secondary_label};
-
 import diag.repair.{TextEdit, repair_multi, repair_with_safety};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_new, span_synthetic};
 
 /// Emits `E_AMBIGUOUS_OVERLOAD` with label-insertion repairs when multiple minimal candidates match an

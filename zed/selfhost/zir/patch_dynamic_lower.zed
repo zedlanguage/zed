@@ -8,15 +8,10 @@
 //! Mirrors: crates/zed-zir/src/patch_dynamic_lower.rs
 
 import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
-
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.patch.{DynamicPatchSpec, PatchPlan};
-
 import zir.patch_dynamic_lower_rank.{emit_dyn_rank_step};
-
 import zir.patch_dynamic_lower_seq.{emit_dyn_seq_step};
-
 import zir.theta_lower.{
   ZirAppender,
   atom_fact,
@@ -31,7 +26,6 @@ import zir.theta_lower.{
   appender_emit_theta,
   appender_set_region_results,
 };
-
 import zir.patch_lower.dyn_ctx.{
   DynLowerCtx,
   dyn_step_specs,
@@ -39,11 +33,8 @@ import zir.patch_lower.dyn_ctx.{
   emit_sticky_guard,
   emit_tag_dispatch,
 };
-
 import zir.patch_lower.types.{LowerAtoms, collection_type, elem_val_fact, pure_fact, result_fact};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import num.int.{I64_MAX};
 
 /// Emits a structurally valid, Perceus-RC-balanced RVSDG driver taking `(target, delta_batch) -> result` for

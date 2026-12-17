@@ -9,7 +9,6 @@
 //!   with at least one guarded lookup; the path walk fails closed on its 129th visit.
 
 import opt.converge.analyze_parent_env.{ChildEnvFrame, else_handle_guard_mask, resolve_env_chain};
-
 import opt.converge.analyze_util.{
   def_of,
   find_pos,
@@ -21,15 +20,10 @@ import opt.converge.analyze_util.{
   region_nodes,
   single_result,
 };
-
 import opt.laws.op_mask.{default_else_arm, edge_fact_of, else_arms_arr, region_slice_arr};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_func_def, default_region};
-
 import zir.ir.{FuncDef, Region, ZirModule};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, OptRegionId};
 
 /// Verifies every node inside [root] is pure and total under active `#elseHandle` guards.

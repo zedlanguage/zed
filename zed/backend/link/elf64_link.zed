@@ -7,9 +7,7 @@
 //! Pure module (`PortCaps = []`). Output bytes depend only on the `UnitImage` (deterministic layout).
 
 import elf_consts.{ELF_HDR, ELF_IDENT, ELF_PAGE, ELF_SH, ELF_SIZE};
-
 import link_bytes.{align_up, append, fill, gb, pad_len, patch_u64, push_cstr, push_u16, push_u32, push_u64};
-
 import reloc_apply.{
   LinkSyms,
   TextLayout,
@@ -21,9 +19,7 @@ import reloc_apply.{
   plan_veneers,
   write_veneers,
 };
-
 import unit_image.{GcResult, UI_SEC, UnitImage, ui_gc_sections, ui_layout_section, ui_validate};
-
 import wasm_link_consts.{ISA_ENC};
 
 /// Default static image base (`0x400000`).

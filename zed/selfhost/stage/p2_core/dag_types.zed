@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-stage/src/dag.rs (Part 2 `CompileDag` and iterable WTO subgraph helpers).
 
 import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id as dsid;
-
 import ds.scc.{tarjan_scc};
-
 import ds.topo.{topo_sort};
-
 import ds.wto.{WtoElem, bourdoncle_wto_all};
-
 import hash.digest.{Digest};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.arr.{get_int, sort_dedup_ints};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.p2_core.arr.{pack_u32_pair_tag};
 
 /// Compact handle for one fact node inside [CompileDag].

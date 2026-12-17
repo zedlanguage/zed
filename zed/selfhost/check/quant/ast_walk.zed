@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/quant/ast_walk.rs
 
 import check.quant.ast_call_a.{QuantWalkCtx};
-
 import check.quant.ast_walk_a.{run_q_step};
-
 import check.quant.ast_walk_sched_a.{QWalkState};
-
 import check.quant.guard_a.{QuantCheckReport};
-
 import check.quant.parse_ty.{QuantCarrierType};
-
 import check.shared_s1.effects.{DeadBranchTable};
-
 import intern.interner.{SymId};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Checks a full expression tree [root] iteratively under [init_env] and [ret_carrier].

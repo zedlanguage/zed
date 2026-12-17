@@ -9,11 +9,8 @@
 //! constructor and predicate.
 
 import intern.interner.{StringInterner};
-
 import opt.egraph.cert.term.{cert_max_steps, cert_max_terms, claw_empty, claw_exact_default, claw_with_bits};
-
 import opt.egraph.node_limits.{EGraphError, eg_err_ok};
-
 import opt.egraph.rules.{
   ProofLawSet,
   plf_approx_reals,
@@ -22,9 +19,7 @@ import opt.egraph.rules.{
   plf_exact_int,
   pls_contains,
 };
-
 import verify.egraph_verify.term.{max_cert_chain_len};
-
 import verify.egraph_verify.types.{
   EGraphCert,
   TraceOrderPreservationWitness,
@@ -33,11 +28,8 @@ import verify.egraph_verify.types.{
   flag_exact_boolean_bitwise_bit,
   flag_exact_integer_bit,
 };
-
 import verify.trace_order_error.{TraceOrderError};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.ir.{ZirModule};
 
 /// Maps `ProofLawSet` capability flags to a `CertLawFlags` bitmask (`0..=15`).

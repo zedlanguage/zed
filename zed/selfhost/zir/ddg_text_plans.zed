@@ -11,36 +11,23 @@ import zir.codec_text_lex.{
   text_lexer_next_atom,
   text_lexer_peek_rparen,
 };
-
 import zir.codec_text_lex_ext.{text_lexer_parse_hex_bytes};
-
 import zir.codec_text_lit.{format_hex_bytes};
-
 import zir.error.{CodecError};
-
 import zir.frames_codec.{decode_frame_window_plan, encode_frame_window_plan};
-
 import zir.frames_validate_err.{frame_plan_error_show};
-
 import zir.ir.{ZirModule, zir_has_attached_plans, zir_has_par_fork_plans};
-
 import zir.par_fork_codec.{
   decode_dag_schedule_plan,
   decode_par_fork_plan,
   encode_dag_schedule_plan,
   encode_par_fork_plan,
 };
-
 import zir.ddg_validate_plans_show.{patch_error_show};
-
 import zir.patch_codec.{decode_patch_plan, decode_splice_plan, encode_patch_plan, encode_splice_plan};
-
 import zir.stream_ir_codec.{decode_stream_plan, encode_stream_plan};
-
 import zir.theta_codec.{decode_theta_plan, encode_theta_plan};
-
 import zir.theta_validate_show.{theta_error_show};
-
 import intern.interner.{StringInterner};
 
 /// Renders one `(kind #x<hex>)` attached-plan entry.

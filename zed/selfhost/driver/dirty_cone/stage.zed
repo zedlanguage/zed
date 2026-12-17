@@ -12,17 +12,11 @@ import driver.dirty_cone.{
   WaveReport,
   cone_node_id,
 };
-
 import driver.dirty_cone.graph.{DirtyConeGraph, fh_write_u64, graph_preds};
-
 import ds.id.{set_int};
-
 import rt.memo.{FactAddr, MemoLimits, fact_addr_zero};
-
 import rt.memo.arena_core.{arena_min_table_cap, arena_slot_empty, memo_entry_byte_size};
-
 import rt.memo.hasher.{fact_domain_value, fact_hasher_finish, fact_hasher_new};
-
 import zir.ddg_rank.{VersionRank, version_rank_new};
 
 /// One queued wave priority-heap item ordered ascending by `(rank.epoch, rank.step, id.raw)`.

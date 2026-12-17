@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/par_fork/dag_inline.rs
 
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.par_fork.{DagChunkEdge, DagChunkMeta, DagSchedulePlan};
 
 /// Computes deterministic Kahn topological order over `plan.chunks` in `O(V + E)`.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call/plan_digest.rs
 
 import codegen.ffi_call.error.{FfiCallError};
-
 import codegen.ffi_call.plan_types.{
   ForeignCallLoweringPlan,
   ForeignImportDecl,
@@ -14,13 +13,9 @@ import codegen.ffi_call.plan_types.{
   param_marshaling_tag,
   return_marshaling_tag,
 };
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import rt.word_atoms.{i64_to_u64_bits};
-
 import zir.arr.{sort_dedup_ints};
 
 /// Framed BLAKE3 domain tag for [compute_foreign_call_digest].

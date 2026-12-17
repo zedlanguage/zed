@@ -6,11 +6,8 @@
 //! or separated lists whose inner expressions can match empty input infinitely.
 
 import ds.id.{fill_bools, set_bool};
-
 import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrRule, is_verify_ok};
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_item_facets, spec_sym_str};
-
 import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, push_expr_slice, rule_index_lookup};
 
 /// Computes rule and expression nullability via bottom-up SCC propagation and rejects nullable repetitions.

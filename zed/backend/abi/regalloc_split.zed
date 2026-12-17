@@ -5,15 +5,10 @@
 //! registers saturate, bidirectional forward + phi-backedge hint propagation, and shared `RC=1` heap helpers.
 
 import consts.{NO_REG, RA_PACK};
-
 import reg_model.{ArchRegModel, arch_gpr_is_allocatable, arch_vec_is_allocatable};
-
 import regalloc.{RaProgram};
-
 import regalloc_coalesce.{RaMoveHints};
-
 import regalloc_heap.{first_call_in_range, iheap_build, iheap_pop};
-
 import util.{fill_i, gi, mask_has, si};
 
 /// Maximum loop nesting depth exponent for spill weighting (`5`, giving `8^5 = 32768`).

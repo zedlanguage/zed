@@ -5,24 +5,17 @@
 //! Mirrors: crates/zed-driver/src/intrinsics_driver.rs
 
 import driver.s1_core.error.{DriverError, OracleMismatchInfo, rt_err};
-
 import driver.s1_core.types.{
   IntrinsicStageReport,
   TierVectorPlan,
   TreeShakeStats,
   intrinsic_stage_report_default,
 };
-
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.error.{syntax_error_display};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zir.intrinsics_tiers.{
   CpuTierSpec,
   TargetArch,
@@ -30,9 +23,7 @@ import zir.intrinsics_tiers.{
   cpu_tier_parse_tier_list,
   target_arch_host,
 };
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Verified JIT and stripped AOT execution results for one runtime CPU tier.

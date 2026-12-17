@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/theories/error.rs
 
 import check.theories.model.{TheoryId};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{repair_single};
-
 import diag.text_util.{diag_int_dec};
-
 import span.types.{Span};
 
 /// Permanent diagnostic code: `interface` registered as a theory declares zero `law` members.

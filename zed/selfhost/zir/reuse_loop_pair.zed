@@ -8,36 +8,23 @@
 //! `zir.reuse_loop_pair_wire_regions`; `compute_region_scopes` is in `zir.reuse_loop_pair_wire_scope`.
 
 import zir.arr.{get_bool};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, node_rc_ops_empty, rc_plan_node, rc_plan_region};
-
 import zir.rc_outcomes_types.{callee_restitute_is_restitutable_value};
-
 import zir.rc_reuse.layout.{ReuseLayout, reuse_size_class};
-
 import zir.rc_reuse.layout_infer.{alloc_layout};
-
 import zir.reuse_loop_pair_seed.{
   collect_dismantled_values,
   compute_region_restituted_mask,
   seed_non_unique_base,
   set_grow,
 };
-
 import zir.reuse_loop_pair_wire.{mark_atom_passthrough_reads, wire_uniqueness_edges};
-
 import zir.reuse_loop_pair_wire_regions.{FwdEdges, mark_not_unique};
-
 import zir.reuse_loop_pair_wire_scope.{compute_region_scopes};
-
 import zir.reuse_loop_types.{FrameCallableSite, ReuseDispatchKind, ReuseScope, ReuseSitePlan};
-
 import ds.graph.{digraph_from_edges, digraph_successors};
-
 import ds.id.{fill_bools, node_id};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Rewrites every `#tryReuse` whose source is a `FrameCallable` closure value into `#drop` of that value

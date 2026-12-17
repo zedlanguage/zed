@@ -2,27 +2,16 @@
 //! controls, and single-bit-flip encode/decode oracle tests for `zed/backend/x64_full/` §6.1 & §10.5.
 
 import bytes_util.{EXT_OP, gi, si};
-
 import decode.{decode_inst, decode_stream};
-
 import encode.{encode_inst};
-
 import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, mk_inst, x64_inst_eq};
-
 import ir.{IR, IrFunc, TY};
-
 import isa_tiers.{TIER_BASELINE_MASK};
-
 import ir_validate.{ir_build_block_map};
-
 import lower.{lower_plan, lower_plan_unopt};
-
 import lower_ops.{LOWER_OPT_FLAG};
-
 import pipeline.{compile_and_verify_fn};
-
 import regalloc.{regalloc_fn};
-
 import x64_abi_consts.{ABI};
 
 /// Test fixture constants and expected thresholds.

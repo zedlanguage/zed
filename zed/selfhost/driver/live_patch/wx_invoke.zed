@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-driver/src/live_patch/wx_invoke.rs
 
 import driver.live_eval.cap.{WxPageId};
-
 import driver.live_eval.interp_cast_str.{LiveRecField, LiveVal, live_val_atom};
-
 import driver.live_eval.table.{live_invoke, live_is_page_resident};
-
 import driver.live_eval.wx_page.{wx_page_invoke_i64, wx_page_invoke_values};
-
 import driver.live_patch.migrate.{LiveRecordValue, TypedFieldWord};
-
 import driver.live_patch.types.{
   FieldTypeTag,
   FnSlotId,
@@ -21,21 +16,15 @@ import driver.live_patch.types.{
   LiveWord,
   live_heap_retain,
 };
-
 import driver.live_patch.wx_bridge_ops.{
   WxCodeTable,
   wx_code_table_resolve_callable,
   wx_code_table_slot_artifact,
 };
-
 import driver.live_patch.wx_bridge_undo.{map_eval_err};
-
 import driver.live_patch.wx_page.{EvalCodeTable, EvalFnSlotId, EvalWxCodePage, wx_page_is_executable};
-
 import driver.s1_core.text.{dec_str};
-
 import intern.interner.{SymId, interner_get, interner_resolve};
-
 import zir.arr.{get_str};
 
 /// Resolves [slot] in [tbl] to its bound `(EvalFnSlotId, function_name)`, failing closed if unknown,

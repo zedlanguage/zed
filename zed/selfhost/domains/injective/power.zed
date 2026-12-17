@@ -5,16 +5,13 @@
 //! Mirrors `crates/zed-domains/src/injective/power.rs` in pure `SyntaxMode::DotAssign` Zed.
 
 import domains.injective.bit_swizzle_eval.{OptInt, opt_int_none, opt_int_some};
-
 import domains.injective.eval.{default_witness_vec};
-
 import domains.injective.eval_verify.{
   constant_collision,
   opt_collision_none,
   set_witness_at,
   verify_collision_pair,
 };
-
 import domains.injective.types.{
   CheckMode,
   InjectivityOutcome,
@@ -25,13 +22,9 @@ import domains.injective.types.{
   check_mode_wants_collision,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{opt_domain_refusal_none, trivial_identity_witness};
-
 import domains.shapes.ext_dom.{bound_cmp, iv_hi, iv_lo};
-
 import domains.shapes.ext_dom_int.{FiniteSet, IntDomain, fset_contains, idom_contains};
-
 import domains.units.ext_num.{int_is_odd, int_to_dec, rem_euclid};
 
 /// Constructs a proven `#strictMonotone` power witness for exponent [exp].

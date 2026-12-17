@@ -9,7 +9,6 @@
 //! - Out-of-bounds pool accesses return empty arrays or typed default sentinels without panicking.
 
 import opt.laws.clone as laws_clone;
-
 import opt.laws.op_mask.{
   edge_fact_of,
   else_arms_arr,
@@ -18,17 +17,11 @@ import opt.laws.op_mask.{
   node_outputs_arr,
   region_slice_arr,
 };
-
 import span.types.{Span};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.util.{default_node, default_value_def};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan};
 
 /// Reads the input `ValueId` list of node [nid] in [m], or `[]` if out of bounds.

@@ -10,17 +10,11 @@ import codegen.s3_core.zir_nav.{
   s3_push_child_regions,
   s3_region_at,
 };
-
 import intern.interner.{sym_id};
-
 import zir.arr.{contains_int, get_int, slice_ints};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, NodeKind};
-
 import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
 
 /// Worklist entry `(region_id, is_outer)` for outer-`Theta` alias traversal.

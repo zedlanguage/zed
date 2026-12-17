@@ -2,9 +2,7 @@
 //! `TypedUnit` conversion (`s5a_core.env_ops`).
 
 import check.s5a_core.types.{RemapTable, ResolvedUnitView, TrialTx, TypeEnv, TypedUnit};
-
 import check.typed_holes.types.{hole_env_state_new};
-
 import check.s5a_core.types_ops.{
   arrow_shape_table_new,
   block_table_new,
@@ -12,23 +10,14 @@ import check.s5a_core.types_ops.{
   effect_table_new,
   resolved_view_def,
 };
-
 import diag.bag.{diag_bag_new, diag_bag_push};
-
 import domains.product_scalar.{ScalarDomain, sdom_bf16, sdom_float16, sdom_float32, sdom_float64};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena.{ty_arena_new};
-
 import types.arena_ctors.{arena_array, arena_atom};
-
 import types.arena_node.{
   RecordField,
   TypeArena,
@@ -38,9 +27,7 @@ import types.arena_node.{
   arena_unfolded_mu,
   type_id_eq,
 };
-
 import types.carrier.{carrier_mask, carrier_mask_eq};
-
 import types.record.{rec_open};
 
 /// Creates a fresh `TypeEnv` seeded with pre-interned failure atoms and standard prelude handles, returning

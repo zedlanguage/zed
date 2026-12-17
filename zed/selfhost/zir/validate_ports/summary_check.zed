@@ -8,21 +8,15 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/summary_check.rs.
 
 import zir.validate_ports.par_fork.{solver_check_par_or_dag_state_types};
-
 import zir.validate_ports.state_graph.{empty_callable_info, is_state_value_ty};
-
 import zir.validate_ports.summary_check_child.{
   check_branch_state_types,
   check_child_state_types,
   check_load_param_state,
 };
-
 import zir.validate_ports.summary_check_apply.{solver_check_apply_state_types, solver_check_fn_sig_slot};
-
 import zir.validate_ports.type_check.{fn_type_has_state};
-
 import zir.validate_ports.type_check_ext.{solver_check_fn_state_transfer};
-
 import zir.validate_ports.types.{
   MSG_BAD_IN,
   MSG_BAD_OUT,
@@ -32,23 +26,14 @@ import zir.validate_ports.types.{
   port_violation_into_err,
   solver_find,
 };
-
 import ds.id.{set_bool};
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import intern.interner.{sym_id};
-
 import zir.error.{ZirError};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, zir_edge_fact, zir_else_arms, zir_node_inputs, zir_node_outputs};
-
 import zir.validate_ports.state_graph_ext.{node_get};
-
 import zir.ir_ops.{ElseArm, NodeKind};
 
 /// Lists the parameters of every region of every callable in [comp], followed by each region's node outputs,

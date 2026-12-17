@@ -3,7 +3,6 @@
 //! Reaches `linalg`, `desc_la`, `tiling`, `plan`, `reference`, `swizzle_ir`, `ir_*`, and `emit_la`.
 
 import codegen.linalg.{linalg_module_smoke};
-
 import codegen.linalg.desc_la.{
   batched_mat_contiguous,
   dense_mat_col_major,
@@ -11,14 +10,12 @@ import codegen.linalg.desc_la.{
   tile_config_default,
   vec_desc_contiguous,
 };
-
 import codegen.linalg.emit_la.{
   compile_linalg_kernel_jit,
   dump_linalg_kernel_clif,
   emit_linalg_bundle_object,
   emit_linalg_kernel_object,
 };
-
 import codegen.linalg.plan.{
   BufferSpan,
   check_non_aliasing_output,
@@ -26,7 +23,6 @@ import codegen.linalg.plan.{
   plan_swizzle_addr_eval,
   plan_tiled_matmul,
 };
-
 import codegen.linalg.reference.{
   eval_batched_gemm_f64_ref,
   eval_dot_f64_ref,
@@ -39,7 +35,6 @@ import codegen.linalg.reference.{
   eval_structured_matvec_f64_ref,
   layout_eval_idx,
 };
-
 import codegen.linalg.tiling.{
   build_blocked_tiled_layout,
   check_tile_and_stride_zero_alloc,
@@ -47,15 +42,10 @@ import codegen.linalg.tiling.{
   validate_stride_step_eligible,
   verify_tiled_layout_partition,
 };
-
 import codegen.s2_core.bits.{fill_f64s, str_contains};
-
 import zir.layout.core.{zir_layout_new, zir_layout_with_swizzle};
-
 import zir.layout.dim.{layout_dim_from_usize};
-
 import zir.layout.mode.{layout_mode_leaf};
-
 import zir.layout.swizzle.{layout_swizzle_from_spec, swizzle_spec_new};
 
 /// Probes dense `i64` and `f64` strided GEMM, GEMV, dot, outer, and structured matmul/matvec.

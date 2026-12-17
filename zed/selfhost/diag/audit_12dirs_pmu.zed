@@ -1,9 +1,7 @@
 //! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for the 12 audited `zed/selfhost/` mirror directories.
 
 import ds.bitset.{bitset_contains, bitset_insert, bitset_new};
-
 import hash.digest.{digest_len};
-
 import types.bimap.{bimap_is_empty};
 
 /// Benchmark sizing constants.

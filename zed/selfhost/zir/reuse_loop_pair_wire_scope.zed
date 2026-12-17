@@ -6,15 +6,10 @@
 //! `O(V + E)`.
 
 import zir.arr.{OptInt, fill_opt_ints, get_bool, set_opt_int};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_liveness.{collect_child_regions};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.reuse_loop_types.{ReuseScope};
-
 import ds.graph.{
   DiGraph,
   digraph_builder_add_edge,
@@ -22,13 +17,9 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id as dsid;
-
 import ds.id.{fill_bools, node_id, set_bool};
-
 import ds.scc.{tarjan_scc};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 /// Computes the enclosing [ReuseScope] of every region of [m] (Rust `compute_region_scopes`).

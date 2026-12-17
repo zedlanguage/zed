@@ -5,7 +5,6 @@
 //! topological order (sink SCCs first, root SCCs last).
 
 import ds.graph.{DiGraph, digraph_node_count, digraph_successors};
-
 import ds.id.{NodeId, fill_bools, fill_ints, set_bool, set_int};
 
 /// Result of Tarjan's strongly connected components decomposition.

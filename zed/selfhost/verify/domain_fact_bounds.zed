@@ -6,21 +6,13 @@
 //! Literal constants and literal collection constructors decide directly without trusting `EdgeFact`.
 
 import num.int.{I64_MAX, I64_MIN};
-
 import verify.codec_int.{int_abs, int_div_floor, int_max, int_min};
-
 import verify.linear.{LinearProblem};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.facts.{int_interval_is_inverted};
-
 import zir.ir.{Node, ValueDef, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{PrimOp, id_span_empty};
 
 /// Optional pair of inclusive lower and upper integer bounds `(lo, hi)`.

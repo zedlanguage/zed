@@ -3,11 +3,8 @@
 //! Mirrors: crates/zedc/src/lsp_json.rs 1-to-1 alongside `zedc.lsp_json_parse`.
 
 import diag.text_util.{diag_int_dec, str_trim};
-
 import syntax.lexer.scanner.{bytes_text, utf8_char_at};
-
 import zedc.core.text.{eq_ascii_ci, parse_uint_dec, str_split_once, str_trim_end_crlf};
-
 import zedc.lsp_json_lex.{
   JsonDoc,
   JsonNode,
@@ -20,7 +17,6 @@ import zedc.lsp_json_lex.{
   json_node,
   rpc_id_from_node,
 };
-
 import zedc.lsp_json_parse.{parse_json};
 
 /// Re-exports `parse_json` from `zedc.lsp_json_parse`.

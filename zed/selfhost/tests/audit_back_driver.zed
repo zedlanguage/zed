@@ -1,31 +1,18 @@
 //! Regression tests for confirmed `zed/selfhost/driver/` bugs (DR-01..DR-06).
 
 import driver.doc_site.md_inline.{parse_inlines};
-
 import driver.live_eval.interp_cast_str.{live_atoms_from_interner};
-
 import driver.live_eval.interp_prim.{eval_zir_prim};
-
 import driver.live_patch.digest.{compute_word_digest};
-
 import driver.s1_core.sort.{ByteEdit, apply_edits_tracked, sort_byte_edits};
-
 import driver.value_codec.{is_seq_heap_tag};
-
 import driver.workspace_fs.{resolve_unit_file, unit_path_from_file};
-
 import hash.hasher.{hasher_with_domain};
-
 import intern.interner.{interner_new};
-
 import num.float.{CanonF64, f64_to_bits};
-
 import num.int.{Int, int_as_small};
-
 import num.rat.{Rat, rat_den, rat_num};
-
 import rt.heap_tags.{obj_tag_bytes_slice, obj_tag_flat_f64, obj_tag_flat_i64, obj_tag_rope_leaf};
-
 import rt.word_atoms.{tag_atom, tag_bool, tag_int};
 
 /// DR-01: `compute_word_digest` must use exact Rust `Word::tag` and `ObjTag` discriminants.

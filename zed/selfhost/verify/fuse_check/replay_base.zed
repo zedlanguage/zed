@@ -7,23 +7,14 @@
 //! them.
 
 import verify.fuse_check.compact.{compact_module_with_node_map};
-
 import verify.fuse_check.emit_stages_base.{ProducerStage};
-
 import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.guards_algebra.{LayoutFlags};
-
 import verify.fuse_check.index_edits.{EditBatch, edit_batch_mark_dead};
-
 import verify.fuse_check.prune.{prune_orphaned_pure_defs};
-
 import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Expected per-slot uniqueness of one fused `Theta` (Rust `(NodeId, Vec<bool>)`).

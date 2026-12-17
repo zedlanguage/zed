@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-verify/src/egraph_verify/rules.rs 1-to-1.
 
 import verify.egraph_verify.custom_rules.{match_custom_rule};
-
 import verify.egraph_verify.error.{EGraphVerifyError, RuleMismatchErr, StepPairErr};
-
 import verify.egraph_verify.eval.{StepCheckRes, StepVerifyCtx, check_step_safety};
-
 import verify.egraph_verify.policy.{VerifiedCustomRule};
-
 import verify.egraph_verify.rules_match.{match_builtin_rule};
-
 import verify.egraph_verify.term.{CertNode, CertSort, OptCertSort, TotalityFact, cert_ac_tag};
-
 import verify.egraph_verify.types.{
   CertRewriteSafety,
   CertRuleGuard,
@@ -25,9 +19,7 @@ import verify.egraph_verify.types.{
   law_flags_contains,
   safety_max,
 };
-
 import verify.egraph_verify.uf.{ec_uf_class_float, ec_uf_class_sort, unify_sorts};
-
 import zir.arr.{get_bool, get_int};
 
 /// Step metadata bundled for [verify_rule_step].

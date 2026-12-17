@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/linalg/desc.rs
 
 import codegen.s2_core.bits.{fits_i64, int_str};
-
 import codegen.s2_core.error.{CodegenError};
-
 import zir.layout.error.{LayoutError};
 
 /// Scalar element carrier supported by native linalg kernels.

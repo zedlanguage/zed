@@ -1,51 +1,28 @@
 //! Deterministic differential probes for `unit_check`, `algebras`, `linalg`, `tensor`, and `layout`.
 
 import check.algebras.{alg_check_binary, alg_check_reduction, alg_flags, alg_verify_hurwitz_int};
-
 import check.algebras.eval.{cd_int_new};
-
 import check.algebras.model.{alg_type_complex, alg_type_oct, alg_type_quat, alg_type_real};
-
 import check.layout.{layout_check_remap_transpose};
-
 import check.layout.facet_check.{check_linear_stride_pass_allowed};
-
 import check.linalg.{linalg_closure_matmul, linalg_parse_einsum, linalg_plan_dispatch};
-
 import check.linalg.contraction.{check_hurwitz_cross};
-
 import check.linalg.dispatch.{failure_atom_set_is_infallible};
-
 import check.linalg.einsum.{check_einsum};
-
 import check.linalg.structure.{structured_kind_as_str};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.{tensor_check_cross, tensor_check_matmul};
-
 import check.tensor.units_a.{tensor_type_plain};
-
 import check.unit_check.{unit_check_env_with_prelude, unit_check_explicit_to, unit_check_resolve_text};
-
 import check.unit_check.model_a.{qty_strict};
-
 import domains.shapes.shape_type.{shape_matrix, shape_rank, shape_vector};
-
 import domains.shapes.size_expr.{size_from_int};
-
 import domains.shapes.unify.{unifier_new};
-
 import domains.units.ext_intern.{interner_new};
-
 import span.types.{span_synthetic};
-
 import zir.layout.core.{zir_layout_is_affine, zir_layout_new, zir_layout_with_swizzle};
-
 import zir.layout.dim.{layout_dim_static_nonneg};
-
 import zir.layout.mode.{layout_mode_leaf, layout_mode_tuple};
-
 import zir.layout.swizzle.{layout_swizzle_from_spec, swizzle_spec_new};
 
 /// Probes `unit_check` prelude loading, unit resolution, and exact/rejected conversions.

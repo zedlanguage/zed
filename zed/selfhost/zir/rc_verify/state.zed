@@ -7,11 +7,8 @@
 //! are updated in place, so the sparse reset keeps the Rust `O(touched)` cost per region.
 
 import zir.rc_model.{RcPlanError};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{ValueId};
 
 /// Largest per-value owned count; Rust stores `u32` counts and saturates on overflow.

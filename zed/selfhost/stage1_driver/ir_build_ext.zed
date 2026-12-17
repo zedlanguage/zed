@@ -4,7 +4,6 @@
 //! Pure module (`PortCaps = []`). Keeps [stage1_driver.ir_build] compact while sharing its exact [IrBuilder].
 
 import bytes_util.{gi, si};
-
 import ir.{
   IR_BLOCK_PARAM,
   IR_CALL_INDIRECT,
@@ -16,11 +15,8 @@ import ir.{
   TY_F64,
   TY_I64,
 };
-
 import stage1_driver.ir_build.{IrBuilder, irb_emit, irb_push_call_args};
-
 import stage1_driver.rc_meta.{RC_TAG_IN, RC_TAG_NOTIN, TaggedRcInfo};
-
 import stage1_driver.rodata.{RodataPool, rodata_intern_u64s};
 
 /// Maximum signed 64-bit integer; `-0.0` bits equal `0 - I64_MAX - 1` (`0x8000_0000_0000_0000`).

@@ -10,37 +10,21 @@ import check.block_check.{
   finalize_staged_unit_uniform_blocks,
   seed_staged_empty_callables,
 };
-
 import check.block_check.types.{block_table_new};
-
 import check.effects.dead_types.{dead_branch_table_new, dead_is_branch_dead};
-
 import check.effects.types.{ExternalEffects, effect_table_new};
-
 import check.layout.facet_check.{check_no_runtime_layout_branch};
-
 import check.s3_core.env.{CheckInputs, check_env_new, resolved_view_empty};
-
 import check.taint.lattice.{taint_lattice_format_set};
-
 import check.taint.lattice_a.{taint_lattice_standard, taint_set_clean, taint_set_untrusted};
-
 import check.taint.sinks_a.{taint_config_find_sink, taint_config_standard};
-
 import check.theories.chain_step.{verify_single_link};
-
 import check.theories.chain_step_law.{ChainStep};
-
 import check.theories.expr.{theory_int_lit};
-
 import intern.interner.{SymId, interner_new};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_alloc_expr, arena_new};
-
 import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
-
 import syntax.ast.expr.{ExprBlock, ExprIf};
 
 /// Verifies `block_check` staged entry points, dead-branch recording, and effect summary projection.

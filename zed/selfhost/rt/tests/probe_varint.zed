@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.codec_bin_core.{bin_cursor_new};
-
 import rt.rt_core_io_ports_rvc_bin_varint.{
   decode_sleb128,
   decode_uleb128,
@@ -9,7 +8,6 @@ import rt.rt_core_io_ports_rvc_bin_varint.{
   encode_uleb128,
   zigzag_encode,
 };
-
 import rt.tests.probe_util_join_parts.{push_ints};
 
 /// Round-trips [u] through ULEB128 and [s] through zigzag and SLEB128.

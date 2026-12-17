@@ -11,13 +11,9 @@
 //! - The fused body keeps the first loop's continuation flag and index result, then both carried tails.
 
 import opt.laws.clone.{inline_region_into, node_span, region_tree_uses_any_set, set_region_results};
-
 import opt.laws.group_c1.{facts_of, push_all_ints};
-
 import opt.laws.guards.{debug_filter_allows, is_pure_total_region};
-
 import opt.laws.index.{ModuleIndex, idx_const_of, idx_is_cryptosafe_region, idx_producer, prim_op_eq};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -28,21 +24,13 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_create_region, batch_emit_node};
-
 import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// A pair of adjacent `#theta` nodes with their bodies.

@@ -11,13 +11,9 @@ import opt.interproc_sroa.analyze_cands.{
   node_ins,
   node_outs,
 };
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{ValueDef, ValueOrigin, ZirModule};
-
 import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, id_span_checked_range, id_span_empty, id_span_new};
 
 /// File-local numeric constants.

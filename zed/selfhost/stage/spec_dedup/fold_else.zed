@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/fold_else.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_const_val, zir_node_outputs};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm};
 
 /// Deferred lazy constant recorded on a source `ValueId` until materialized by a residual consumer.

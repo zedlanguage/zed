@@ -6,21 +6,13 @@
 //! `verify.discharge.rung2_norm`.
 
 import intern.interner.{SymId, sym_id};
-
 import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, combine_premises_goal};
-
 import verify.discharge.poly_core.{SparsePoly, poly_add, poly_cmp};
-
 import verify.discharge.poly_norm.{normalize_poly};
-
 import verify.discharge.rung2_norm.{rung2_norm_cert};
-
 import verify.discharge.rung2_poly.{AnfPoly, expr_to_gf2_anf};
-
 import verify.discharge.types.{CounterexampleWitness, ObligationBinder, OperatorSyms, OptSym, SymValBinding};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_bool};
-
 import zir.arr.{get_int};
 
 /// Optional [RungOutcome] returned by a Rung 2 decider that may not apply.

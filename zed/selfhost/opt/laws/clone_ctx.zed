@@ -6,13 +6,9 @@
 //! entries in strictly iterative `O(|subtree|)` time.
 
 import opt.laws.compact_plans.{attach_cloned_parallel_plan, clone_dag_schedule_plan};
-
 import opt.laws.index.{ModuleIndex, idx_remap_of};
-
 import opt.laws.index_batch.{RewriteBatch, batch_resolve};
-
 import opt.laws.index_emit.{batch_create_region, batch_emit_node};
-
 import opt.laws.op_mask.{
   default_else_arm,
   edge_fact_of,
@@ -22,17 +18,11 @@ import opt.laws.op_mask.{
   node_outputs_arr,
   region_slice_arr,
 };
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, RegionKind, ZirModule};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId};
 
 /// One pending region-clone worklist item mapping [src_rid] into [dst_rid].

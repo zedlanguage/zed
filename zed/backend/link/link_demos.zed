@@ -6,7 +6,6 @@
 //! when its ABS64 pointer table, GOT load, and RIP/ADRP-relative addresses all agree.
 
 import link_bytes.{push_str, push_u32, push_u64};
-
 import unit_image.{
   UI_LIB,
   UI_RELOC,
@@ -20,7 +19,6 @@ import unit_image.{
   ui_set_entry,
   unit_image_new,
 };
-
 import wasm_link_consts.{LINK_BITS};
 
 /// Little-endian bytes of 32-bit AArch64 instruction words.

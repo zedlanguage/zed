@@ -5,15 +5,10 @@
 //! Mirrors: crates/zed-verify/src/fptaylor/fixed.rs 1-to-1.
 
 import verify.fptaylor.cert.{certify_fptaylor};
-
 import verify.fptaylor.cert_enc.{FpTaylorCert};
-
 import verify.fptaylor.dyadic_base.{dyadic_zero};
-
 import verify.fptaylor.dyadic_iv.{dyadic_iv_inflate, dyadic_iv_to_rat_interval, dyadic_iv_zero};
-
 import verify.fptaylor.fixed_base.{fixed_range, required_int_bits};
-
 import verify.fptaylor.format.{
   FixedFormat,
   FpFormat,
@@ -24,9 +19,7 @@ import verify.fptaylor.format.{
   rat_inv_pow2,
   u16_sat_add,
 };
-
 import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64, rat_iv_inflate};
-
 import verify.fptaylor.model.{
   BudgetExceededErr,
   FixedOverflowErr,
@@ -38,13 +31,9 @@ import verify.fptaylor.model.{
   fp_node_default,
   global_param_node_id,
 };
-
 import verify.fptaylor.taylor.{analyze_fptaylor_dag};
-
 import verify.fptaylor.taylor_check.{FpTaylorReport, worst_case_corner};
-
 import num.rat.{Rat, rat_is_positive};
-
 import verify.codec_int.{int_max, rat_cmp_int};
 
 /// Maximum unsigned 16-bit integer value.

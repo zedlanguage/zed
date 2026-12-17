@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-driver/src/unit_link_shims.rs byte-for-byte in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.s2_core.text.{str_find_byte_from};
-
 import driver.unit_link_map.{AppliedRun};
-
 import driver.workspace_fs.{find_ident_offset};
-
 import resolve.deps.sort.{sort_dedup_ints};
-
 import resolve.deps.text.{int_to_str, str_slice_bytes, str_strip_prefix, str_trim};
-
 import span.types.{Span, file_id_synthetic};
-
 import zir.arr.{get_int};
 
 /// Registered cross-unit overload shim group `(shim_name, sorted_def_ids)`.

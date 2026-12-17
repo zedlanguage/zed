@@ -3,13 +3,9 @@
 //! Mirrors `crates/zed-types/src/mu.rs`. Newly queued binders use the solver's iterative substitution.
 
 import types.arena_node.{TypeArena, TypeNode};
-
 import types.dnf.indices.{ArenaTy, ArenaTyRes, unfolded_index};
-
 import types.error.{refusal_recursive_budget_exceeded};
-
 import types.mu.member.{try_intern_raw_node};
-
 import types.mu_subst.{drain_pending_mu_unfoldings, substitute_mu_var};
 
 /// Interns raw [node] into [arena] and drains any queued closed contractive `Mu` unfoldings.

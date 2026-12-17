@@ -5,19 +5,12 @@
 //! `ReductionId` (`"zed.facet.reduction.v1"`).
 
 import hash.hasher.{FramedHasher, hasher_with_domain};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.facet.error.{FacetError, InvalidHoldsErr, ReductionDomainMismatchErr};
-
 import types.facet.lattice.{FiniteLattice};
-
 import types.facet.lattice_hash.{lattice_eq, lattice_write_canonical_hash};
-
 import types.facet.lattice_verify.{lattice_verify_laws};
-
 import types.facet.target.{FacetTarget, facet_target_bits, facet_target_eq, facet_target_is_empty};
-
 import types.facet.types.{
   FacetId,
   FacetKind,

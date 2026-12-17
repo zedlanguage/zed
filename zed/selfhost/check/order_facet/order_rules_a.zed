@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/order_facet/order_rules.rs
 
 import check.order.lattice.{seq_order_digest, seq_order_join, seq_order_reverse};
-
 import check.order.lattice_a.{
   SeqOrderFact,
   order_key_identity,
@@ -14,29 +13,17 @@ import check.order.lattice_a.{
   order_rel_strict_desc,
   seq_order_is_unknown,
 };
-
 import check.order.mono_alg.{Monotonicity, propagate_monotone_order};
-
 import check.shared_s1.facet_ops_a.{apply_without_checked};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import hash.hasher.{Hasher};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{Span, span_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import types.facet.facet_set.{facet_set_attach, facet_set_new};
-
 import types.facet.facet_set_types.{FacetAttachment};
-
 import types.facet.registry.{facet_registry_id_by_name, facet_registry_with_prelude};
 
 /// ASCII byte for double quote (`"`).

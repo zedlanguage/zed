@@ -9,11 +9,8 @@
 //!   `@cryptosafe` constant-time and stack-type invariants.
 
 import consts.{WASM_VAL};
-
 import leb128.{get_byte};
-
 import lower_ir.{ZIR_OP, ZirBuilder, ZirFunc, ZirModule, zb_new, zb_op, zb_op1, zb_op2};
-
 import simd128.{emit_simd_f64x2_arith_module};
 
 /// Returns `true` iff `(f.ops[i..i+7])` is a 64-bit rotate idiom on a single local, returning

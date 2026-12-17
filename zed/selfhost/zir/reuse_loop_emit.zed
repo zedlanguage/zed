@@ -20,7 +20,6 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -33,27 +32,16 @@ import zir.builder_emit.{
   builder_emit_return,
   builder_emit_theta,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{RegionKind, ZirModule};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, OptRegionId, PortOp, PrimOp};
-
 import zir.keypath.{ValueKeyPath};
-
 import zir.remap.{NodeRemapInfo};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import ds.dense_map.{DenseMap, dense_map_get, dense_map_len};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Thin error-latching wrapper around [ModuleBuilder] (Rust `TrmcEmitter`).

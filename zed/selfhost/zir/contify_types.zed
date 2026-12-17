@@ -11,13 +11,9 @@
 //! Keeping the types apart from the algorithm modules keeps the import graph acyclic.
 
 import ds.dense_map.{DenseMap};
-
 import ds.dom.{Dominators};
-
 import zir.facts.{EdgeFact};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Reason a local `#lambda` node was retained as a heap closure rather than contified.

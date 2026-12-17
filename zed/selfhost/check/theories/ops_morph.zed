@@ -9,11 +9,8 @@ import check.theories.error.{
   ErrRefutedCarrier,
   TheoryError,
 };
-
 import check.theories.hash.{sym_str};
-
 import check.theories.model.{ExpandedTheory, TheoryId};
-
 import check.theories.ops_morph_checks.{
   TheoryMorphismSpec,
   VerifiedMorphism,
@@ -23,15 +20,10 @@ import check.theories.ops_morph_checks.{
   hash_sym_pairs,
   mk_morph_err,
 };
-
 import check.theories.registry.{TheoryRegistry, theory_registry_expanded};
-
 import diag.text_util.{diag_int_dec};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
 
 /// Surface operator or numeric literal elaborated against an in-scope theory parameter.

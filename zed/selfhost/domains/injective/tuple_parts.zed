@@ -6,15 +6,10 @@
 //! `crates/zed-domains/src/injective/tuple.rs`.
 
 import domains.injective.affine.{check_full_column_rank_affine};
-
 import domains.injective.affine_peel.{AffineRow, AffineTerm};
-
 import domains.injective.expr_coords.{expr_depends_on_value};
-
 import domains.injective.expr_key.{key_expr_canon_key};
-
 import domains.injective.packing_stride.{OptOutcome, opt_outcome_is_none};
-
 import domains.injective.types.{
   CheckMode,
   EdgeInvertibility,
@@ -26,9 +21,7 @@ import domains.injective.types.{
   edge_invertibility_meet,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{sort_dedup_ints};
-
 import domains.units.ext_num.{int_to_dec};
 
 /// Optional `AffineRow` returned by `to_affine_row`.

@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/rec_cert.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import intern.interner.{StringInterner};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{ElseArm, NodeKind, PrimOp};
-
 import stage.p2_core.limits.{StageError, StageLimits};
-
 import stage.residual.{ResidualZir};
-
 import stage.spec_dedup.{DeduplicatedSpecUnit, deduplicated_spec_unit_empty};
-
 import stage.spec_dedup.emit_res.{emit_deduplicated_residual};
-
 import stage.spec_dedup.fold.{build_candidate_module};
-
 import stage.spec_dedup.hash.{compute_dedup_plan};
-
 import stage.spec_dedup.meta.{SpecDedupInput};
-
 import stage.spec_dedup.shake.{shake_deduplicated_residual_p2};
 
 /// Pre-lowering specialization safety policy computed from `@fuel(n)` verdicts.

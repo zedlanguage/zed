@@ -5,19 +5,12 @@
 //! Mirrors: crates/zed-check/src/scan.rs
 
 import check.s3_core.env.{CheckInputs, check_env_new, resolved_view_empty};
-
 import check.scan.carrier.{finite_state_cardinality, scalar_carrier_of_type};
-
 import check.scan.check.{expected_scan_method_param_types, has_state_carrier_identity, try_check_scan_method};
-
 import check.scan.diag.{E_SCAN_MISSING_IDENTITY, E_SCAN_NON_ASSOCIATIVE, E_SCAN_UNLIFTED_ATOMS};
-
 import check.scan.order_prop.{ScanOrderInputs, derive_scan_output_order, scan_order_inputs_default};
-
 import check.scan.synth.{synthesize_scan_combiner};
-
 import check.scan.synth_helpers.{ScanSynthCtx};
-
 import check.scan.types.{
   CheckedScanPlan,
   ScanMethodKind,
@@ -27,13 +20,9 @@ import check.scan.types.{
   parse_scan_method_name,
   scan_table_new,
 };
-
 import intern.interner.{interner_new};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_alloc_expr, arena_new};
-
 import zir.scan.{scan_plan_verify_digest};
 
 /// Smoke summary proving every submodule of `check.scan` links and executes cleanly.

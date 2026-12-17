@@ -10,27 +10,16 @@ import check.atom_split_policy.{
   has_any_atom_carrier,
   tag_present,
 };
-
 import check.s5a_core.arr.{s5a_contains_int, s5a_sort_dedup_ints};
-
 import check.s5a_core.types_aux.{AtomBubblePolicy};
-
 import intern.interner.{SymId};
-
 import types.arena_ctors.{arena_atom_payload, arena_set};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, arena_unfolded_mu, type_id_eq};
-
 import types.arena_ops.{ty_inter, ty_union};
-
 import types.atoms.{atom_tags, extract_atoms, has_atoms, without_atom_tag, without_atoms};
-
 import types.carrier.{carrier_mask, carrier_mask_contains, carrier_mask_diff, carrier_mask_is_empty};
-
 import types.empty.{is_empty};
-
 import types.error.{TypeRefusal};
-
 import types.subtype.{is_subtype};
 
 /// Returns `true` when [policy] requires no runtime atom-bubbling guard (`#none`).

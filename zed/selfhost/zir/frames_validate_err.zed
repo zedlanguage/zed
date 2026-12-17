@@ -6,17 +6,11 @@
 //! all import it.
 
 import zir.error.{ZirError};
-
 import zir.error_show.{zir_error_show};
-
 import zir.rc_model.{RcPlanError};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.theta_validate.{ThetaError};
-
 import zir.theta_validate_show.{theta_error_show};
-
 import num.error.{int_dec_str};
 
 /// Typed errors returned by `FrameWindowPlan` planning, validation, codec, RVSDG lowering, and parity

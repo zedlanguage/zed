@@ -14,7 +14,6 @@ import intern.interner.{
   interner_len,
   interner_resolve,
 };
-
 import intern.rolling.{
   PrefixHash,
   hash_folded,
@@ -24,7 +23,6 @@ import intern.rolling.{
   prefix_hash_full_hash,
   prefix_hash_new,
 };
-
 import intern.spelling.buckets.{
   OrderedBuckets,
   SpellingKey,
@@ -39,13 +37,9 @@ import intern.spelling.buckets.{
   spelling_key_exact,
   spelling_key_folded,
 };
-
 import intern.spelling.query.{collect_matches};
-
 import intern.spelling.query_scope.{QueryCtx};
-
 import intern.spelling.rank.{Suggestion, top_matches_into_one, top_matches_into_vec};
-
 import intern.sym_set.{
   SymSet,
   sym_set_clear,

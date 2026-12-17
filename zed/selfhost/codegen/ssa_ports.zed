@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_ports.rs
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -13,27 +12,16 @@ import codegen.s3_core.clif_ir.{
   ir_emit_inst,
   unbox_from_word_ir,
 };
-
 import codegen.s3_core.error.{CodegenError, codegen_backend_err};
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
-
 import codegen.ssa_ports_ext.{emit_port_sync_op};
-
 import codegen.ssa_share.{ShareLowerIndex, emit_port_promotions, share_rc_dec_sym};
-
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import num.error.{int_dec_str};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PortOp};
-
 import zir.port_ops.{port_sync_op_code};
 
 /// Translates a runtime `Word` from `zed-rt` builtin atoms into the module's `AtomTable`.

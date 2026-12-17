@@ -9,7 +9,6 @@
 //! $O((n + F) \log F)$ for `n` micro-ops and `F` facts. Pure module (`PortCaps = []`).
 
 import consts.{BRANCH_OP, CHECK_LIM, INT_SPEC, MOP_WIRE, SET_REG_OP};
-
 import mop.{MOP_KIND, MOp, SYS_FLAG, mk_mop};
 
 /// Internal per-PC check status discriminant.

@@ -1,15 +1,10 @@
 //! Differential probe support for `reduce` and `diff_eq`.
 
 import intern.interner.{interner_new};
-
 import kernel.coll_store.{CollStore, coll_store_new};
-
 import kernel.diff_eq.{diff_values_equal};
-
 import kernel.error.{builtin_atoms_from_interner, opt_interner_none, opt_val_none};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.reduce.{
   canonical_tree_fold_finish_with,
   canonical_tree_fold_new,
@@ -19,13 +14,9 @@ import kernel.reduce.{
   compensated_sum_push,
   fold_values_prim,
 };
-
 import kernel.value_types.{ValArena, ValId, val_arena_new, val_f64, val_get, val_i64, val_tuple};
-
 import num.float.{canon_f64_from_bits, canon_f64_get, canon_f64_to_bits};
-
 import num.int.{int_add};
-
 import num.int.convert.{int_to_i64};
 
 /// Probes `CanonicalTreeFold`, `CompensatedSum`, `fold_values_prim`, and `diff_values_equal`.

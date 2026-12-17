@@ -6,9 +6,7 @@
 //! formally proved UNSAT in Z3 across all `2^64` inputs. Pure module (`PortCaps = []`).
 
 import consts.{WASM_HDR, WASM_VAL};
-
 import lower.{lower_zir_module};
-
 import lower_ir.{ZIR_OP, ZirBuilder, ZirModule, zb_finish, zb_new, zb_op, zb_op1};
 
 /// Shift exponents `k` for `(1 << k) + 1` strength-reduced `i64` multiplications.

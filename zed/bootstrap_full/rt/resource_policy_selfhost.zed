@@ -5,7 +5,6 @@
 //! `zed/selfhost/rt/{resource,port_policy,port_policy_breaker,port_policy_retry,port_policy_ring}.zed`.
 
 import rt.port_policy.{manual_clock_advance_ns, manual_clock_new, manual_clock_now_ns};
-
 import rt.port_policy_breaker.{
   CircuitBreaker,
   circuit_breaker_allow_request,
@@ -13,11 +12,8 @@ import rt.port_policy_breaker.{
   circuit_breaker_record_failure,
   circuit_breaker_record_success,
 };
-
 import rt.port_policy_retry.{backoff_delay_for_attempt};
-
 import rt.port_policy_ring.{BoundedPortQueue, bounded_queue_new, bounded_queue_pop, bounded_queue_push};
-
 import rt.resource.{
   ResourceRegistry,
   resource_acquire,
@@ -28,7 +24,6 @@ import rt.resource.{
   resource_registry_new,
   resource_release,
 };
-
 import rt.word.{word_int};
 
 /// Summary of real `zed/selfhost/rt/{resource,port_policy*}` lifecycle & resilience checks.

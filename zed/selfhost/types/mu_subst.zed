@@ -5,17 +5,11 @@
 //! `try_intern_raw`, and `try_intern` from `mu.rs` and `arena.rs` with zero native recursion.
 
 import types.arena_mu_hooks.{is_contractive_mu};
-
 import types.arena_node.{TypeArena, TypeId, arena_mu_free_depth};
-
 import types.dnf.indices.{solver_capacity, ArenaTy, ArenaTyRes};
-
 import types.error.{TypeRefusal, refusal_capacity_overflow};
-
 import types.mu.group_carriers.{has_free_mu_var};
-
 import types.mu.member.{SolverInternOut, SolverInternRes};
-
 import types.mu.subst_steps.{
   ContRwStep,
   RwStep,

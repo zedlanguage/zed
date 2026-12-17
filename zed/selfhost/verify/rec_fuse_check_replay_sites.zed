@@ -11,22 +11,16 @@ import verify.rec_fuse_check_builder.{
   scratch_set_n,
   scratch_set_v,
 };
-
 import verify.rec_fuse_check_codec.{default_rec_fuse_step};
-
 import verify.rec_fuse_check_emit.{
   edge_fact_or_default,
   node_outputs_or_empty,
   node_span_or_synth,
   topo_nodes,
 };
-
 import verify.rec_fuse_check_emit_deforest.{emit_deforested_theta};
-
 import verify.rec_fuse_check_emit_rec.{emit_fused_trmc_stage};
-
 import verify.rec_fuse_check_emit_stream.{emit_fused_stream_theta};
-
 import verify.rec_fuse_check_precond.{
   CallerOrder,
   DeforestPlan,
@@ -34,17 +28,11 @@ import verify.rec_fuse_check_precond.{
   TrmcStagePlan,
   classify_node_subtree_effect,
 };
-
 import verify.rec_fuse_check_precond_prim.{OptNodeId};
-
 import verify.rec_fuse_check_precond_rec.{verify_deforest_precond};
-
 import verify.rec_fuse_check_precond_reindex.{ReindexMapPlan, verify_reindex_map_precond};
-
 import verify.rec_fuse_check_precond_stream.{ThetaStreamPlan, verify_theta_stream_precond};
-
 import verify.rec_fuse_check_precond_trmc.{verify_trmc_stage_precond};
-
 import verify.rec_fuse_check_types.{
   ContainerFuseSubKind,
   RecFuseCheckError,
@@ -54,13 +42,9 @@ import verify.rec_fuse_check_types.{
   rec_fuse_kind_eq,
   rec_fuse_witness_kind,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 /// Verified rewrite plan payload for one site in a same-caller batch.

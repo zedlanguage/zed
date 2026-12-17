@@ -9,36 +9,23 @@ import verify.fuse_check.analyze_loop.{
   match_len_positive_guard,
   match_source_read,
 };
-
 import verify.fuse_check.analyze_loop_uses.{acc_used_only_structurally};
-
 import verify.fuse_check.analyze_types.{
   FlatMapShape,
   LoopRole,
   MergerOrderKind,
   loop_role_check_order_compatible,
 };
-
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
-
 import verify.fuse_check.guards.{const_i64_val, resolve_region_param_alias};
-
 import verify.fuse_check.guards_monoid.{classify_prim_monoid};
-
 import verify.fuse_check.guards_type.{type_admits_atom};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import verify.fuse_check.index.{VerifyIndex, idx_const_of, idx_producer};
-
 import verify.fuse_check.index_base.{node_ins, node_outs};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{Region, ZirModule};
 
 /// Matches the inner `#theta` body of a `FlatMap` appender stage.

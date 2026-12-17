@@ -11,7 +11,6 @@
 //! space.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_int};
 
 /// Mutable DFS state threaded across iterative Tarjan SCC exploration.

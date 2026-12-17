@@ -9,27 +9,18 @@
 //! zero escape paths out of `enclosing_region`.
 
 import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.id.{u32_max};
-
 import verify.memory_plan_arena_graph.{VerifyFlowGraph, is_arena_fresh_alloc, verify_flow_graph_build};
-
 import verify.memory_plan_arena_tree.{
   VerifyRegionIndex,
   verify_region_index_build,
   verify_region_is_ancestor,
 };
-
 import verify.memory_plan_check.{MemoryPlanCertError};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.ir.{ValueDef, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.memory_plan.{StaticMemoryPlan, StaticPlacement};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Summary audit returned by [verify_region_arena_placements].

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-resolve/src/export_hash_queries.rs
 
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.export_hash_queries_ast.{
   QueryCtx,
   QueryKeyAcc,
@@ -18,7 +16,6 @@ import resolve.export_hash_queries_ast.{
   query_key_acc_new,
   symbol_query_key_lt,
 };
-
 import resolve.export_hash_symbol.{
   SymbolQueryEntry,
   SymbolQueryKey,
@@ -28,9 +25,7 @@ import resolve.export_hash_symbol.{
   unit_export_fingerprint_get,
   unit_symbol_queries_from_entries,
 };
-
 import resolve.imports_walk.{extract_all_imports_from_ast};
-
 import resolve.lookup.{
   ResolvedUnit,
   resolved_unit_def,
@@ -39,13 +34,9 @@ import resolve.lookup.{
   resolved_unit_pat_resolutions,
   resolved_unit_type_resolutions,
 };
-
 import resolve.model.{DefId, DefKind, Namespace, Resolution};
-
 import resolve.overload_slice.{candidate_view_to_vec};
-
 import resolve.unit_exports.{ImportItem, ImportSpec, import_spec_qualifier};
-
 import span.types.{span_synthetic};
 
 local K = { #sort_base_len -> 1, #half_divisor -> 2 };

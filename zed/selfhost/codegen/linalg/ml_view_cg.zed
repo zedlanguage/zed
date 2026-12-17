@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-codegen/src/linalg/ml_view_cg.rs
 
 import codegen.s3_core.zir_nav.{s3_branches, s3_func_at, s3_node_at, s3_node_ins, s3_region_at, s3_vdef_at};
-
 import intern.interner.{SymId};
-
 import num.float.{canon_f64_get};
-
 import zir.ir.{ZirModule, zir_const_val, zir_intrinsic_of};
-
 import codegen.linalg.ml_types.{zv_prim_code};
-
 import zir.ir_ops.{PrimOp};
 
 /// Maximum depth for resolving pass-through `Gamma`/`Theta` region parameters.

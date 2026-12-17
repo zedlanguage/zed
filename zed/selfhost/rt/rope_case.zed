@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/rope_text.rs
 
 import intern.unicode_case.{lowercase_with, utf8_decode_scalars};
-
 import intern.unicode_case_table.{unicode_lower_runs};
-
 import rt.rope_case_tables.{case_classes, upper_expansions, upper_runs};
 
 /// Maximum Unicode scalar value before the surrogate gap (`U+D7FF`).

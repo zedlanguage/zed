@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-zir/src/ml_kernel_tests.rs
 
 import hash.digest.{digest_eq};
-
 import num.float.{f64_scale_pow2};
-
 import zir.ml_kernel.{
   QUANT_PLAN_TAG,
   QuantCodec,
@@ -25,7 +23,6 @@ import zir.ml_kernel.{
   quant_kernel_plan_digest,
   quant_kernel_plan_validate,
 };
-
 import zir.ml_kernel_fusion.{
   BatchLiftPlan,
   PhysDim,

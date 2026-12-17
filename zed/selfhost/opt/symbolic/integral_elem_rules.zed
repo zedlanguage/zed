@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-opt/src/symbolic/integral_elem.rs
 
 import num.int.{int_from_zed};
-
 import num.rat.{Rat, rat_add, rat_div, rat_from_int, rat_is_integer, rat_is_zero, rat_mul, rat_one, rat_zero};
-
 import opt.symbolic.arena.{
   SymArena,
   sym_arena_get,
@@ -19,19 +17,12 @@ import opt.symbolic.arena.{
   sym_sin,
   sym_sub,
 };
-
 import opt.symbolic.arena_node.{sn_cos, sn_exp, sn_log, sn_sin};
-
 import opt.symbolic.integral.{NoClosedFormReason};
-
 import opt.symbolic.integral_elem_eval.{const_from_i64, const_i64, depends_on_var, div_by_rat, is_one_node};
-
 import opt.symbolic.poly_expand.{expand};
-
 import opt.symbolic.poly_map.{poly_term_empty};
-
 import opt.symbolic.poly_mono.{mono_factor_empty};
-
 import opt.symbolic.types.{
   SymRefusal,
   WorkBudget,

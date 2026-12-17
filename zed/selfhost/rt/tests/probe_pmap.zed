@@ -1,15 +1,10 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
-
 import rt.pmap.{heap_alloc_pmap, heap_pmap_insert};
-
 import rt.pmap_remove.{heap_pmap_remove};
-
 import rt.tests.probe_util_flat_entries.{flat_entries};
-
 import rt.tests.probe_util_join_parts.{push_ints};
-
 import rt.word.{word_int};
 
 /// Builds a pmap, inserts and removes keys, and reports both entry lists.

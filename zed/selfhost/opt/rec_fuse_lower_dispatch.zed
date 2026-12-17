@@ -10,27 +10,16 @@
 //!   XOR bit-swizzles).
 
 import ds.id.{fill_ints, set_int};
-
 import opt.rec_fuse.analyze_core.{AnalyzeIdx, FusionCandidate, empty_fusion_candidate, fusion_candidate_kind};
-
 import opt.rec_fuse.analyze_helpers.{topo_nodes};
-
 import opt.rec_fuse.types.{RecFuseError};
-
 import opt.rec_fuse.zir_ops.{rf_edge_fact, rf_node_outputs, rf_node_span};
-
 import opt.rec_fuse_builder.{OptCloneScratch, OptEmitter, opt_emitter_emit_prim, opt_emitter_map_val};
-
 import opt.rec_fuse_lower.{begin_single_func_patch, clone_node_opt, finish_single_func_patch};
-
 import opt.rec_fuse_lower_emit.{emit_opt_deforest_theta};
-
 import opt.rec_fuse_lower_stream.{emit_opt_stream_theta};
-
 import opt.rec_fuse_lower_trmc.{emit_opt_trmc_stage};
-
 import verify.rec_fuse_check_splice.{FuncNodeFenwick, fenwick_prefix_sum};
-
 import verify.rec_fuse_check_types.{
   RecContainerFuseWitness,
   RecDeforestWitness,
@@ -38,11 +27,8 @@ import verify.rec_fuse_check_types.{
   RecFuseWitness,
   TrmcStageFuseWitness,
 };
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 /// One `(kind, witness)` pair produced for a rewritten candidate.

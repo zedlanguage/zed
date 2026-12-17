@@ -8,17 +8,11 @@
 //! Mirrors `crates/zed-types/src/empty_map.rs`.
 
 import domains.finite_set.{fs_from_vec};
-
 import types.arena_node.{TypeId, TypeArena};
-
 import types.coll_rules.{is_provably_infinite_domain};
-
 import types.dnf.indices.{raw_ids};
-
 import types.empty.coll_parts.{fin_is, pair_not_sub_goals};
-
 import types.empty.fast_classify.{ConjFiniteness, classify_conj_finiteness};
-
 import types.empty.fast_cover.{
   BoundEntry,
   bound_entry_new,
@@ -26,9 +20,7 @@ import types.empty.fast_cover.{
   pure_int_cover_collect,
   pure_int_cover_new,
 };
-
 import types.empty.goal.{GoalNode, GoalPool, PoolGoal, SchedOut, goal_alloc};
-
 import types.empty.goal_build.{
   goal_all_ids,
   goal_all_nodes,

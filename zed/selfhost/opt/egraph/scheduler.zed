@@ -10,17 +10,11 @@
 //! `max_iterations` iterations, each bounded by `max_vm_steps` per rule plus one rebuild.
 
 import opt.egraph.acyclicity.{adm_err_is_ok, check_weak_term_acyclicity};
-
 import opt.egraph.analysis.{CL_TAG, EClassData, eclass_data_empty, mr_explicit};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.ematch_vm_ops.{EGraphIndex, EmatchHit, egraph_index_build, ematch_hit_empty};
-
 import opt.egraph.fold.{FoldPassResult, apply_const_folds};
-
 import opt.egraph.fold_ac.{apply_nary_ac_reductions};
-
 import opt.egraph.fold_ops.{
   STOP_REASON,
   SaturationError,
@@ -44,19 +38,12 @@ import opt.egraph.fold_ops.{
   taint_build,
   taint_collect_merge_flip_seeds,
 };
-
 import opt.egraph.node_limits.{EG_ERR_TAG, eg_err_is_ok};
-
 import opt.egraph.pat.{EmatchError, em_err_is_ok, em_err_ok};
-
 import opt.egraph.pat_ops.{epat_instantiate};
-
 import opt.egraph.rebuild.{eg_rebuild, eg_union};
-
 import opt.egraph.rules.{EGraphRewriteRule};
-
 import ds.union_find.{uf_find_immutable};
-
 import opt.egraph.scheduler_ops.{
   CompiledRule,
   MatchBatch,

@@ -8,9 +8,7 @@
 //! division, dominance, and topological ordering live in `zir.layout.dim_arith`.
 
 import zir.layout.error.{LayoutDimVar, LayoutError, layout_dim_var_show};
-
 import num.error.{int_dec_str};
-
 import zir.arr.{sort_ints};
 
 /// Exact non-negative static integer or canonical positive monomial $c \cdot \prod_{i} v_i$ for hierarchical

@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/unit_check/ops_bin.rs
 
 import check.shared_s1.rat_fmt.{s1_ext_rat_to_string};
-
 import check.unit_check.convert_a.{affine_error_to_diag};
-
 import check.unit_check.model.{const_val_as_rat, make_derived_qty, unit_error_to_diag};
-
 import check.unit_check.model_a.{
   AssumedFlagOp,
   QuantityType,
@@ -20,35 +17,20 @@ import check.unit_check.model_a.{
   unit_env_format_base,
   unit_env_format_diag,
 };
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import domains.units.expand.{expand_vec_to_base};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_rat.{Rat, rat_eq, rat_from_int, rat_is_int};
-
 import domains.units.ops.{check_unit_op};
-
 import domains.units.ops_rules.{UnitOp, opt_rat_none, opt_rat_some};
-
 import domains.units.registry.{reg_op_context, reg_resolved_by_axis};
-
 import domains.units.types.{Unit, unit_is_dimensionless_unkinded, unit_is_log, unit_is_point};
-
 import domains.units.vec.{uvec_eq};
-
 import domains.units_affine.log_ops.{LogOpResult, check_log_op};
-
 import domains.units_affine.point_ops.{AffinePointOp, PointOpOutcome, check_point_op};
-
 import domains.units_affine.types as uat;
-
 import domains.units_affine.types.{opt_unit_none, opt_unit_some};
-
 import span.types.{Span};
 
 /// Binary operations checked by `check_binary_op` and `check_binary_op_plan`.

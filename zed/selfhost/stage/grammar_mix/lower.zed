@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix/lower.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{min_int};
-
 import stage.core_types.{StageLimits};
-
 import stage.grammar_mix.digest.{emit_pack_pos_far};
-
 import stage.grammar_mix.lower_emit.{emit_parser_func, emit_printer_func};
-
 import stage.grammar_mix.lower_lr.{
   LrSccGroup,
   ScanDecl,
@@ -24,13 +18,9 @@ import stage.grammar_mix.lower_lr.{
   declare_lr_sccs,
   emit_lr_entry_wrapper,
 };
-
 import stage.grammar_mix.lower_scan.{emit_expr};
-
 import stage.grammar_mix.lower_scan_leaf.{gm_bool_fact, gm_emit_i, gm_int_fact, gm_nth_or};
-
 import stage.grammar_mix.lower_scan_lr.{emit_lr_member_body};
-
 import stage.grammar_mix.types.{
   GrammarMixError,
   GrammarStageBudget,
@@ -51,19 +41,12 @@ import stage.grammar_mix.types.{
   scan_env_plain,
   zir_emitter_new,
 };
-
 import syntax.user_grammar.charset.{charset_ascii_count};
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_sym_str};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport};
-
 import zir.builder.{ModuleBuilder, builder_begin_function, builder_finish, builder_new};
-
 import zir.hash_facts_core.{utf8_cmp};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Auto-total map of scanner parameter counts, `far` slot index, and budget work charges.

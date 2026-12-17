@@ -6,21 +6,13 @@
 //! `f64`, structs, arrays, tuples, tagged unions, and nested capturing closures compose seamlessly.
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import ir.{IrFunc, TY_I64};
-
 import syntax.ast.{AstArena, arena_pat};
-
 import syntax.ast.expr.{ExprLambda};
-
 import syntax.ast.side.{arena_expr_param_pat};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import stage1_driver.closure_fv.{collect_free_vars};
-
 import stage1_driver.ir_build.{
   irb_const_i64,
   irb_emit_ret_checked,
@@ -29,17 +21,11 @@ import stage1_driver.ir_build.{
   irb_new,
   irb_param,
 };
-
 import stage1_driver.ir_build_ext.{irb_emit_call_indirect, irb_mark_rc, irb_sym_addr_pc32};
-
 import stage1_driver.rc_lower.{emit_alloc_words_rc, emit_load_typed_word, emit_mark_word_ty};
-
 import stage1_driver.rc_meta.{RC_PTR, s1_types_rc_flags, WORD_BYTES};
-
 import stage1_driver.rc_pass_emit.{rc_finish_fn};
-
 import stage1_driver.rodata.{RodataPool};
-
 import stage1_driver.lower_box.{
   box_val_to_word,
   emit_alloc_words,
@@ -47,11 +33,8 @@ import stage1_driver.lower_box.{
   unbox_word_to_val,
   val_type_of,
 };
-
 import stage1_driver.lower_call.{call_fn_sig_pub};
-
 import stage1_driver.lower_pat.{bind_pat_vars_deep};
-
 import stage1_driver.lower_frames.{
   Emit,
   ExtPool,
@@ -62,13 +45,9 @@ import stage1_driver.lower_frames.{
   Machine,
   PendingClosure,
 };
-
 import stage1_driver.lower_util.{pop_val};
-
 import stage1_driver.s1_type_res.{resolve_s1_type};
-
 import stage1_driver.s1_types.{S1Type};
-
 import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, empty_fn_sig, err_check, err_lower};
 
 /// Resolves formal lambda parameters [params] into parallel `(names, types)` arrays.

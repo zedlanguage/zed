@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-codegen/src/rt_discard.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, rt_err_atom, seq_items_vec};
-
 import codegen.rt_owned.{user_atom_id_of};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap.{heap_header};
-
 import rt.heap_pam_seq.{heap_alloc_pam_seq, heap_pam_seq_to_vec};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{
   obj_tag_array,
   obj_tag_flat_f64,
@@ -23,13 +17,9 @@ import rt.heap_tags.{
   obj_tag_pset,
   obj_tag_pvec_root,
 };
-
 import rt.pmap.{heap_alloc_pmap, heap_pmap_entries};
-
 import rt.pset.{heap_alloc_pset, heap_pset_to_vec};
-
 import rt.pvec.{heap_alloc_pvec};
-
 import rt.word.{Word, word_as_bool, word_atom, word_unit};
 
 /// Filters a sequence (`Array`, `PVec`, or `PamSeq`) using pure predicate callback [pred].

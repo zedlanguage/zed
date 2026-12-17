@@ -21,9 +21,7 @@ import verify.law_replay.btree_seq_types.{
   set_leaf_owners,
   sum_ints,
 };
-
 import ds.id.{set_int};
-
 import zir.arr.{get_int};
 
 /// Propagates a subtree size delta [delta] upward from [start_child] to its region root.

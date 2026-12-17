@@ -12,7 +12,6 @@
 //     name), and prints them in that order. Units: 31-typechecker/zed.manifest marks the package root, so
 //     `ast` is ast.zed and `check` is check.zed beside this file.
 import ast.{Decl, parseDecl};
-
 import check.{Ty, fv, infer, tyName};
 
 type SymEntry = #none | #one(decl: Decl) | #collision(first: int, again: [int]);

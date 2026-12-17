@@ -3,19 +3,12 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/artifact.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.text_util.{diag_int_dec};
-
 import hash.hasher.{hasher_hash_str};
-
 import intern.interner.{StringInterner};
-
 import verify.proof_replay.{replay_decode_text, replay_encode_text};
-
 import verify.trace_order.{verify_trace_order_cert};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zedc.abi_and_proof.bundle.{Subjects, subjects_issue, subjects_replay};
-
 import zedc.core.json_writer.{
   JsonWriter,
   jw_begin_obj,
@@ -26,15 +19,10 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{path_join, path_parent, str_slice_bytes_safe};
-
 import zedc.lsp_json_lex.{json_as_str, json_get, json_is_obj};
-
 import zedc.lsp_json_parse.{parse_json};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
 
 /// Canonical proof file schema version matching `PROOF_SCHEMA = "zed.proof.v2"`.

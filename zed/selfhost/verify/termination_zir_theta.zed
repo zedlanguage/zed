@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
 
 import verify.termination_error.{int_map_insert};
-
 import zir.arr.{get_int, slice_ints};
-
 import verify.termination_zir_arith.{
   any_non_int_numeric,
   is_non_int_numeric,
@@ -20,22 +18,16 @@ import verify.termination_zir_arith.{
   zir_outputs_or_empty,
   zir_regions_or_empty,
 };
-
 import zir.ir.{Node, Region, ZirModule};
-
 import zir.ir_ops.{ConstVal, IdSpan};
-
 import verify.termination_zir_ineq.{
   AffineArena,
   affine_arena_new,
   affine_arena_push_const,
   val_models_insert,
 };
-
 import verify.termination_zir_theta_leaf.{finalize_theta_leaf};
-
 import verify.termination_zir_theta_maps.{bool_preds_insert, slot_origin_insert, slot_var_insert};
-
 import verify.termination_zir_theta_step.{
   add_unique_int,
   copy_val_state,
@@ -44,7 +36,6 @@ import verify.termination_zir_theta_step.{
   theta_frame_with_models,
   theta_frame_with_preds,
 };
-
 import verify.termination_zir_theta_types.{
   ThetaContPath,
   ThetaFrame,
@@ -52,7 +43,6 @@ import verify.termination_zir_theta_types.{
   ZirThetaInfo,
   theta_frame_empty,
 };
-
 import verify.termination_zir_theta_branches.{GammaOutEntry, expand_theta_gamma};
 
 /// Visit and worklist cap for bounded theta continuation extraction.

@@ -9,7 +9,6 @@
 //! Mirrors: crates/zed-zir/src/validate_ports.rs.
 
 import zir.validate_ports.state_graph.{empty_callable_info};
-
 import zir.validate_ports.types.{
   MSG_LAM_CAP,
   OptZirType,
@@ -24,15 +23,10 @@ import zir.validate_ports.types.{
   poly_viol_table_set_if_absent,
   solver_find,
 };
-
 import ds.id.{set_int};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{zir_node_outputs};
 
 /// Classifies the call parameters and results of every callable in [comp] and tags the SCC's polymorphic

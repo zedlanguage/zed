@@ -8,19 +8,12 @@
 //! `syntax.format.comment_reflow` and `syntax.format.comment_reflow_cursor`.
 
 import intern.interner.{StringInterner};
-
-import syntax.ast.{AstArena};
-
+import syntax.ast.{AstArena, arena_decl};
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
-
 import syntax.format.decl.{fmt_expand_decl, fmt_expand_stmt};
-
 import syntax.format.doc.{canon_indent_width};
-
 import syntax.format.expr.{fmt_expand_expr};
-
 import syntax.format.fmt_core.{
   Fmt,
   fmt_flush_pending,
@@ -34,11 +27,8 @@ import syntax.format.fmt_core.{
   fmt_push_ty,
   fmt_sym,
 };
-
 import syntax.format.prec_const.{prec_lambda, tprec_bounds};
-
 import syntax.format.text_util.{join_balanced, repeat_spaces};
-
 import syntax.format.ty_pat.{fmt_expand_pat, fmt_expand_ty};
 
 /// Runs the iterative formatter work loop until empty and joins emitted chunks into one string.
@@ -78,6 +68,33 @@ local fmt_run(f_init: Fmt) -> Utf8String {
   join_balanced(done.chunks)
 }
 
+/// Returns `true` when [id] is an `#import` declaration (unwrapping any `#annotated`).
+local is_import_decl(arena: AstArena, id: DeclId) -> bool {
+  loop {
+    initial cur = id;
+    initial done = false;
+    initial .res = false;
+    while !done;
+    match arena_decl(arena, cur) {
+      #none -> {
+        done' = true;
+      },
+      decl -> match decl {
+        #import(_) -> {
+          res' = true;
+          done' = true;
+        },
+        #annotated(an) -> {
+          cur' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+    };
+  }.res
+}
+
 /// Formats a complete module using `arena`'s syntax mode.
 ///
 /// Mirrors `zed_syntax::format_module`.
@@ -85,8 +102,10 @@ format_module(arena: AstArena, interner: StringInterner, decls: [DeclId]) -> Utf
   f = loop idx {
     initial .cur = fmt_new(arena, interner);
     while idx < decls.len;
-    c1 = if idx > 0 then fmt_push_str(cur, "\n") else cur;
     d = decls[idx] else #outOfBounds -> -1;
+    prev = if idx > 0 then (decls[idx - 1] else #outOfBounds -> -1) else -1;
+    blank = idx > 0 && !(is_import_decl(arena, prev) && is_import_decl(arena, d));
+    c1 = if blank then fmt_push_str(cur, "\n") else cur;
     cur' = fmt_push_str(fmt_push_decl(c1, d, 0), "\n");
   }.cur;
   fmt_run(f)
@@ -104,8 +123,10 @@ format_module_with_mode(
   f = loop idx {
     initial .cur = fmt_new_with_mode(arena, interner, mode);
     while idx < decls.len;
-    c1 = if idx > 0 then fmt_push_str(cur, "\n") else cur;
     d = decls[idx] else #outOfBounds -> -1;
+    prev = if idx > 0 then (decls[idx - 1] else #outOfBounds -> -1) else -1;
+    blank = idx > 0 && !(is_import_decl(arena, prev) && is_import_decl(arena, d));
+    c1 = if blank then fmt_push_str(cur, "\n") else cur;
     cur' = fmt_push_str(fmt_push_decl(c1, d, 0), "\n");
   }.cur;
   fmt_run(f)

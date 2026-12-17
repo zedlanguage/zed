@@ -4,15 +4,10 @@
 //! split from `ops.zed` so every module stays strictly under the 500 LOC ceiling.
 
 import domains.units.def.{UnitOpContext};
-
 import domains.units.ext_intern.{SymId};
-
 import domains.units.ext_num.{int_to_dec};
-
 import domains.units.ext_rat.{Rat, rat_zero};
-
 import domains.units.prefix.{OptInt};
-
 import domains.units.types.{
   LogBase,
   Unit,
@@ -24,7 +19,6 @@ import domains.units.types.{
   unit_linear,
   unit_one,
 };
-
 import domains.units.vec.{uvec_div, uvec_eq, uvec_is_one, uvec_mul, uvec_pow, uvec_sqrt};
 
 /// Optional exact rational wrapper for compile-time constant exponents in `#pow`.

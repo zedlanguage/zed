@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/type_check.rs.
 
 import zir.validate_ports.state_graph.{is_non_token_output, is_state_value_ty, type_has_state};
-
 import zir.validate_ports.types.{OptZirType};
-
 import ds.id.{set_bool};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{ValueId};
-
 import intern.interner.{sym_id};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir.{ZirModule, zir_node_outputs};
-
 import zir.hash.util.{default_region};
 
 /// Pair `(left, right)` of `ZirType` trees queued for iterative structural comparison.

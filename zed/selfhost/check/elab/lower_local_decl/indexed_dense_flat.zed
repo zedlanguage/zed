@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder.{param_spec_named, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr.{lower_expr_iter};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_bind_def,
@@ -36,22 +26,16 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.unpacked.{int_const_fact};
-
 import check.elab.lower_local_decl.indexed_dense_ops.{
   OptDenseMax,
   emit_flat_2d_idx,
   emit_offset_idx,
   widen_axis_step_fact,
 };
-
 import check.elab.lower_local_decl.indexed_dense_ring_ops.{lower_zir_range_bounds};
-
 import check.elab.lower_local_decl.indexed_sched.{derive_indexed_axis_schedule};
-
 import check.s4_core.plan_types.{SignedAxisStep};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
 
 /// Geometry descriptor for lowering 1D or 2D flat dense clauses.

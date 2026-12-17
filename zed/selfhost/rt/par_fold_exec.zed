@@ -6,11 +6,8 @@
 //! grain, and leftmost error.
 
 import rt.heartbeat.{canonical_tree_split};
-
 import rt.par_fold.{F64ReduceOp, par_fold_f64_bits, par_fold_f64_canonical, resolve_par_fold_workers};
-
 import rt.pvec_node.{pvec_branch};
-
 import rt.word.{Word, word_as_int, word_int};
 
 /// Maximum binary-decomposition tree depth (`64`).

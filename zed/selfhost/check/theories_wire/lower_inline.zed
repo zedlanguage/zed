@@ -14,11 +14,8 @@ import check.theories.expr.{
   theory_bool_lit,
   theory_unary,
 };
-
 import check.theories.expr_subst.{subst_expr};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
 
 /// Concrete model operation body extracted from a `@model` struct or record field.

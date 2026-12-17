@@ -5,21 +5,13 @@
 //! live `zir.*` arenas and `num.*` numeric types.
 
 import ds.id.{ints_eq};
-
 import hash.digest.{digest_eq};
-
 import intern.interner.{SymId};
-
 import num.float.{CanonF64, canon_f64_to_bits};
-
 import num.float32.{CanonF32, canon_f32_to_bits};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import span.types.{span_eq, span_synthetic};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.facts.{
   AliasClass,
   Congruence,
@@ -35,13 +27,9 @@ import zir.facts.{
   OptInterval,
   Purity,
 };
-
 import zir.ir.{FuncDef, Node, Region, RegionKind, ZirModule, zir_else_arms};
-
 import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, PortOp, id_span_empty};
-
 import zir.keypath.{LineageTransform, OriginDescriptor, ValueKeyPath, keypath_root, origin_synthetic};
-
 import zir.remap.{EmptyLevelPolicy, NodeRemapInfo, RemapMoveKind, ZirClassesMode, ZirRemapOp};
 
 /// Returns an empty `Region` sentinel for unreachable bounds-checked fallbacks.

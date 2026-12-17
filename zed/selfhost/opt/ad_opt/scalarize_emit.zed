@@ -13,21 +13,13 @@ import opt.ad_opt.builder.{
   empty_zir_region,
   region_param_specs,
 };
-
 import opt.ad_opt.rebuild.{emit_copied_node};
-
 import opt.ad_opt.rebuild_par.{alloc_branch_regions};
-
 import span.types.{Span, span_synthetic};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.builder.{ParamSpec};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{
   Node,
   ValueDef,
@@ -38,9 +30,7 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind, id_span_empty};
 
 /// File-local numeric constants.

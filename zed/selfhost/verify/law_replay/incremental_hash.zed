@@ -8,33 +8,19 @@
 //! `verify.law_replay.incremental_hash_region`.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner};
-
 import verify.codec_int.{hasher_begin_slice, hasher_begin_variant, hasher_write_end};
-
 import verify.law_replay.incremental_hash_types.{hash_edge_fact_no_region, hash_simple_remap};
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_keypath_of, replay_index_remap_of};
-
 import verify.law_replay.keypath.{node_inputs_arr, node_outputs_arr, region_slice_arr};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.hash.{combine_module_digest_with_trie};
-
 import zir.hash.merkle.{func_digest_trie_root_digest};
-
 import zir.hash.merkle_ops.{FuncDigestTrie};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.hash_facts.{hash_prim_op};
-
 import zir.hash_facts_core.{hash_const, hash_edge_fact};
-
 import zir.ir.{Node, ZirModule};
 
 /// Canonical BLAKE3 framing tag for region parameters (`0x30 = 48`).

@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/emit_copy.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.builder.{ModuleBuilder, builder_create_region};
-
 import zir.builder_emit.{
   builder_emit_else_handle,
   builder_emit_gamma,
@@ -18,17 +14,11 @@ import zir.builder_emit.{
   builder_emit_par_bool,
   builder_emit_theta,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{RegionKind, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, ParBoolOp};
-
 import stage.residual_topo.{ModuleTopoDeps, param_specs_for, topo_order_region_nodes_with_deps};
 
 /// Active region copy frame on [CompactEmitter]'s iterative stack.

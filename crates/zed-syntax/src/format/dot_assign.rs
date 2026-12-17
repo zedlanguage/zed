@@ -69,7 +69,9 @@ pub fn format_module_with_mode(
 ) -> String {
     let mut f = Fmt::new_with_mode(arena, interner, mode);
     for (idx, &decl) in decls.iter().enumerate() {
-        if idx > 0 {
+        if idx > 0
+            && !(super::is_import_decl(arena, decls[idx - 1]) && super::is_import_decl(arena, decl))
+        {
             f.push_char('\n');
         }
         f.push_decl(decl, 0);

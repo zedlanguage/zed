@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-zir/src/theta_validate.rs
 
 import zir.error_show.{zir_error_show};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.theta_validate.{ThetaError};
-
 import num.error.{int_dec_str};
 
 /// Formats an optional integer in Rust `Debug` style (`"None"` or `"Some(n)"`).

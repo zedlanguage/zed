@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-zir/src/patch_eval.rs
 
 import zir.patch.{PatchEditSpec, PatchUpdateOp};
-
 import zir.arr.{OptInt, opt_int_or};
 
 /// Canonical `#exists` atom ID matching `zed-rt::PATCH_ATOM_EXISTS` (`0x1001`).

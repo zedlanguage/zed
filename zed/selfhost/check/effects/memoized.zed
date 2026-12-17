@@ -10,9 +10,7 @@
 //! Mirrors: crates/zed-check/src/effects/memoized.rs
 
 import check.effects.types.{EffectTable, eff_is_pure, eff_pure, et_def_effects};
-
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
-
 import check.s3_core.env.{
   CheckEnv,
   ResolvedView,
@@ -21,17 +19,11 @@ import check.s3_core.env.{
   rv_expr_resolution,
   rv_overload_candidates,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Permanent diagnostic code rejecting `@memoized` on impure or external-effect declarations.

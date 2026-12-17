@@ -10,35 +10,20 @@ import check.atom_fields.{
   pat_has_named_atom_fields,
   project_atom_field_ty,
 };
-
 import check.lit.{parse_float_pat_type, parse_int_lexeme, parse_rat_lit};
-
 import check.match_pat_aux.{check_dup_pat_fields, lower_range_pat, resolve_ctor_pat_struct};
-
 import check.narrow_core.{lower_is_test_type};
-
 import check.s5b_core.env.{TypeEnv};
-
 import domains.core_rat.{rat_from_int, rat_neg};
-
 import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_pat, arena_pat_span};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{Pat, PatAtom, PatField};
-
 import types.arena_ctors.{arena_int_singleton};
-
 import types.arena_node.{TypeId, arena_bool_lit};
-
 import types.union.pat.{PatArena, PatNode, pat_alloc};
-
 import types.union_project.{project_atom_payload, project_record_field, project_tuple_elem};
 
 /// Output of lowering one `match` arm's AST pattern into `PatArena`.

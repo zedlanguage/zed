@@ -9,27 +9,16 @@
 //! `syntax.parser.expr_pratt` imports this module.
 
 import span.types.{Span};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.error_payload.{SyntaxErrorNonAssociativeOp};
-
 import syntax.ast.{arena_alloc_expr, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.expr.{Expr, ExprBinary, ExprInfixCall, ExprIs, ExprRange};
-
 import syntax.ast.expr_ops.{range_kind_as_str};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{at_kw, bump, current, eat, eat_kw, peek, peek_at, prev_span, push_error};
-
 import syntax.parser.core_ops.{bp_infix, bp_range, bp_reduce, bp_rel};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.remap.{parse_remap_tail};
 
 /// Allocates [node] at [span] in the parser's arena.

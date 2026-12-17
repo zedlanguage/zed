@@ -15,25 +15,15 @@ import zir.ad_jvp.shared_ty.{
   zip_rec_fields,
   zir_type_eq,
 };
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir.{FuncDef, Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{ConstVal};
-
 import intern.interner.{StringInterner, SymId, interner_resolve, sym_id};
-
 import num.float.{canon_f64_from_bits};
-
 import num.float32.{canon_f32_from_bits};
-
 import num.int.{int_from_zed};
-
 import num.rat.{rat_from_int};
-
 import span.types.{span_synthetic};
 
 /// Floating-point semantics mode (`StrictIeee` keeps IEEE behavior at kinks; `Reals` uses real calculus).

@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-stage/src/unit_env_prune.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model_err.{ResolveError};
-
 import span.types.{Span, span_synthetic};
-
 import stage.p2_core.ast_util.{is_expr_syntactically_pure};
-
 import stage.p2_core.check_types.{KnownFacts};
-
 import stage.unit_env_prune_ast.{build_pruned_ast_for_elab_impl};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.dot_assign_arena.{arena_stmt_dot_meta, arena_syntax_mode};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Lightweight typed-unit projection needed by resolve-error pruning and pruned-AST synthesis.

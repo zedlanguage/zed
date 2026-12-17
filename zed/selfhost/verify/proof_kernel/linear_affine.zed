@@ -5,9 +5,7 @@
 //! `verify.proof_kernel.linear_rows`.
 
 import verify.proof_kernel.expr.{ProofExpr};
-
 import zir.arr.{sort_ints};
-
 import verify.linear.{LinearIneq, LinearTerm};
 
 /// Sparse exact affine form $\sum_v c_v x_v + constant$ mirroring `AffineForm`.

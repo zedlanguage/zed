@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_step.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import kernel.term.{Term, TermArena, term_alloc_spanned, term_arena_new};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{
   TermId,
   ValArena,
@@ -20,37 +17,21 @@ import kernel.value_types.{
   val_str,
   val_unit,
 };
-
 import num.int.{int_from_zed};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{BinOp, ElseArm, FieldUpdate, MatchArm, ParBoolOp, Param, UnaryOp};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import check.elab.{ArgSource, ElabError, KernelFuncEntry, KernelPreambleEntry, build_binder_index};
-
 import check.elab.block_plan.{BlockStmtSlice};
-
 import check.elab.lower_cast.{PreludeCastKind, prelude_cast_kernel_prim};
-
 import check.elab.lower_unit_rw.{UnitRwStep};
-
 import check.s4_core.check_types.{CollectionOp, IsTestKind, StructFieldInfo};
-
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan, RemapPlan};
-
 import check.s4_core.typed_unit.{TypedUnit};
-
 import check.s4_core.util.{
   parse_float_lexeme,
   parse_int_lexeme,

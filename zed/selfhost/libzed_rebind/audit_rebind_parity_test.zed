@@ -1,7 +1,6 @@
 //! Post-sweep parity unit test for `zed/selfhost/libzed_rebind/` (`codec_vfs` and `core_math_algo`).
 
 import libzed_rebind.codec_vfs.{rebind_codec_u32_pack};
-
 import libzed_rebind.core_math_algo.{rebind_inc_stratum_o1};
 
 /// Expected rebind probe constants.

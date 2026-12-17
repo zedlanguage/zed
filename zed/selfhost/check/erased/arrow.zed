@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/erased/arrow.rs
 
 import check.erased.index.{ErasedIndex};
-
 import check.erased.type_scope.{ScopedTypeAliasMap, TypeTarget, UnitStructTypeTable, scoped_ty_get};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_ty};
-
 import syntax.ast.ids.{DeclId};
 
 /// Collects direct type references from [ty_id] and returns `(has_direct_arrow, referenced_names)`.

@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/lib.rs
 
 import check.shard3.{check_subsystems_smoke};
-
 import check.tests_s3.probe_block_effects.{probe_block_check_subsystem, probe_pure_record_wave0};
-
 import check.tests_s3.probe_effects.{probe_effects_idempotent_laws};
-
 import check.tests_s3.probe_gen.{probe_gen_boundaries, probe_gen_wavefront_disjoint_and_lattice};
-
 import check.tests_s3.probe_gen_aot.{probe_gen_wavefront_and_lattice};
-
 import check.tests_s3.probe_join_scan.{probe_join_subsystem, probe_scan_and_rec_fold};
-
 import check.tests_s3.scaling_probes.{
   bench_mk_bounds,
   bench_mk_effects,
@@ -25,7 +19,6 @@ import check.tests_s3.scaling_probes.{
   probe_disjoint,
   probe_effects_linear,
 };
-
 import span.types.{span_synthetic};
 
 /// Runs every pure-Zed subsystem probe and returns a deterministic packed pass bitmask (`127` when all

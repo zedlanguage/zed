@@ -8,7 +8,6 @@
 //! with `None` first. Each comparison below returns `-1`, `0` or `1`.
 
 import span.types.{Span, span_cmp, span_synthetic};
-
 import syntax.diag.{
   SyntaxDiag,
   SyntaxEdit,

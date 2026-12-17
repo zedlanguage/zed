@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/keypath_check.rs
 
 import check.group.{peel_morphism_levels};
-
 import check.keypath_check_types.{
   E_ORIGIN_OPAQUE,
   KeypathQuery,
@@ -14,39 +13,22 @@ import check.keypath_check_types.{
   extract_ast_keypath_steps,
   is_origin_ty,
 };
-
 import check.order.check_helpers.{extract_order_coll_shape};
-
 import check.remap_lit.{wrap_atoms};
-
 import check.s5b_core.diag_helpers.{e_type_mismatch, push_constrained_diag};
-
 import check.s5b_core.env.{TypeEnv};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_expr_resolution};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_atom, arena_tuple};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// Emits `E_ORIGIN_OPAQUE` if either operand of `==`/`!=`/`<`/`<=`/`>`/`>=` is an opaque `Origin` handle.

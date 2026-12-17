@@ -15,34 +15,22 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId, fill_bools, node_id, set_bool};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
-
 import zir.arr.{contains_int, get_bool, get_int};
-
 import verify.termination_zir_arith.{zir_empty_func};
-
 import zir.ir.{FuncDef, ZirModule};
-
 import verify.termination_zir_bounds_eval.{MemberParamBound, mp_bound_insert};
-
 import verify.termination_zir_bounds_ext.{insert_param_bound_req, site_satisfies_reqs};
-
 import verify.termination_zir_callees.{
   ParamBoundReq,
   VerifiedCalleeContext,
   verified_callee_ctx_has_any_bounds,
   verified_callee_ctx_lookup_bounds,
 };
-
 import verify.termination_zir_walk.{extract_member_facts};
-
 import verify.termination_zir_walk_types.{
   ZirExtCallSite,
   ZirMemberFacts,

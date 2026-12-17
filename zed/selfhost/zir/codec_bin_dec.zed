@@ -8,9 +8,7 @@
 //! live in `codec_bin_dec_facts`.
 
 import zir.codec_bin_dec_facts.{read_edge_fact};
-
 import zir.codec_bin_dec_nodes.{read_nodes};
-
 import zir.codec_bin_dec_reader.{
   BinReader,
   bin_reader_new,
@@ -24,9 +22,7 @@ import zir.codec_bin_dec_reader.{
   bin_reader_remaining,
   read_const_val,
 };
-
 import zir.codec_bin_dec_regions.{read_funcs, read_regions};
-
 import zir.codec_bin_wire.{
   BINARY_FLAGS_DDG_RANKS,
   BINARY_FLAGS_KEYPATHS,
@@ -36,23 +32,14 @@ import zir.codec_bin_wire.{
   BINARY_MAGIC,
   BINARY_VERSION,
 };
-
 import zir.ddg_codec.{read_attached_plans, read_ddg_ranks};
-
 import zir.error.{CodecError};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ValueDef, ValueOrigin, ZirModule, zir_module_new};
-
 import zir.keypath_codec.{read_keypaths};
-
 import zir.par_fork_codec.{read_par_fork_section_bin};
-
 import zir.remap_codec_dec.{read_remaps};
-
 import zir.validate.{validate_module};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
 
 /// Decoder state threaded through the optional sections.

@@ -10,17 +10,11 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_ctx.rs
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import verify.termination_error.{IntMap, TerminationVerifyError, int_map_get, int_map_insert, int_map_new};
-
 import zir.arr.{get_int};
-
 import verify.termination_zir_arith.{zir_empty_func, zir_empty_region};
-
 import zir.ir.{FuncDef, Region, ZirModule};
-
 import zir.validate.{validate_module};
-
 import verify.termination.{
   TerminationCert,
   TerminationMemberSpec,
@@ -28,19 +22,14 @@ import verify.termination.{
   VerifiedTerminationReport,
   termination_member_default,
 };
-
 import verify.termination_check.{verify_termination_cert};
-
 import verify.termination_zir_bounds.{resolve_inductive_bounds};
-
 import verify.termination_zir_bounds_eval.{ResolvedSccBounds};
-
 import verify.termination_zir_bounds_ext.{
   OptIntList,
   collect_member_required_bounds,
   verify_member_ext_callees,
 };
-
 import verify.termination_zir_callees.{
   NameSlotEntry,
   OptVerifiedCalleeContext,
@@ -48,13 +37,9 @@ import verify.termination_zir_callees.{
   name_slot_insert,
   name_slot_lookup,
 };
-
 import verify.termination_zir_edges.{verify_call_edges_against_zir};
-
 import verify.termination_zir_theta_proof.{verify_proof_thetas};
-
 import verify.termination_zir_walk.{extract_member_facts};
-
 import verify.termination_zir_walk_types.{ZirMemberFacts, zir_member_facts_empty};
 
 /// Pre-validated, pre-indexed ZIR module handle for verifying several SCC certificates against one module.

@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_r3_ops.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{MatchArm, PatNode, pat_alloc};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{
   TermId,
   val_bool,
@@ -19,26 +16,18 @@ import kernel.value_types.{
   val_str,
   val_unit,
 };
-
 import num.float.{canon_f64_from_bits};
-
 import num.int.{int_from_zed};
-
 import num.rat.{rat_from_int};
-
 import span.types.{Span};
-
 import zir.scan_plan.{ScanIdentity};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
-
 import check.elab.r3_plan_flags.{
   encode_join_policy_flags,
   encode_scan_flags,
   order_plan_is_descending,
   scan_identity_tag,
 };
-
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
 
 /// Sort flag bit indicating descending order (`1`).

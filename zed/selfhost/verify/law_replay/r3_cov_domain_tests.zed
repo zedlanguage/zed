@@ -3,31 +3,20 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_domain_tests.rs
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import num.int.{I64_MAX};
-
 import verify.cert.{DomainFactKind, LinearWitness};
-
 import verify.domain_fact.{DomainFactRes, sound_int_bounds, verify_domain_fact_step};
-
 import verify.domain_fact_bounds.{derived_arith_bounds};
-
 import verify.domain_fact_problems.{bounds_check_problem};
-
 import verify.law_replay.btree_seq.{region_node_tree_build};
-
 import verify.law_replay.incremental_extract.{extract_single_func_module};
-
 import verify.law_replay.index.{replay_index_build};
-
 import verify.law_replay.purity_cache.{
   purity_cache_refresh_func,
   replay_purity_cache_empty,
   replay_purity_cache_update,
 };
-
 import verify.law_replay.r3_cov_inc_helpers.{
   TestBuild,
   bit_if,
@@ -56,11 +45,8 @@ import verify.law_replay.r3_cov_inc_helpers.{
   tb_results,
   tb_theta,
 };
-
 import verify.linear.{LinearIneq, LinearProblem, LinearTerm, farkas_cert_default};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{
   Congruence,
   DomainSummary,
@@ -72,13 +58,9 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ElseArm};
-
 import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
-
 import zir.remap.{NodeRemapInfo, ZirInjectivityCert, ZirReindexMeta};
 
 /// Built `rich` + `callee` extraction test module and handles.

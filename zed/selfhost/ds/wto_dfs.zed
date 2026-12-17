@@ -6,9 +6,7 @@
 //! and intrusive flat-array edge lists.
 
 import ds.graph.{DiGraph};
-
 import ds.id.{NodeId, fill_bools, fill_ints, iota_ints, set_bool, set_int};
-
 import ds.union_find.{UnionFind, uf_find, uf_union, uf_with_len};
 
 /// Output of the single-pass iterative DFS + inline Tarjan DFS-LCA classifier.

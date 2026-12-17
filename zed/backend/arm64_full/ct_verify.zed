@@ -16,7 +16,6 @@ import consts.{
   a64_op_is_var_shift,
   a64_scaled_add_imm,
 };
-
 import ct_verify_rules.{
   ct_ret_err,
   ct_tail_err,
@@ -33,13 +32,9 @@ import ct_verify_rules.{
   set_reg_sec,
   store_slot_sec,
 };
-
 import decode.{decode_word};
-
 import encode.{ArmInst};
-
 import encode_clever.{a64_op_is_ccmp, a64_op_is_ccmp_reg};
-
 import isa_tiers.{fill_i, gi, op_is_dit_whitelisted, set_i};
 
 struct CtReport { ok: bool, error_code: int, dit_enable_count: int, dit_disable_count: int, csel_count: int }

@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/gen/must_assign.rs
 
 import check.gen.boundary_expr.{extract_const_range_interval};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.gen.{extract_mut_root_var, is_primed_name, primed_base_name};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Result of iterative must-assign analysis over all non-breaking step paths (`§4.1`).

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/gen/single_write/control.rs
 
 import check.effects.dead_types.{dead_is_branch_dead};
-
 import check.gen.single_write.env.{
   WriteDelta,
   we_apply_delta,
@@ -13,19 +12,12 @@ import check.gen.single_write.env.{
   we_join_delta_pair,
   we_rollback_arm,
 };
-
 import check.gen.single_write.lattice.{expr_can_succeed_normally, is_cond_static_true};
-
 import check.gen.single_write.state.{ControlTask, ElseFrame, IfFrame, LoopTransfer, MatchFrame};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.dot_assign_arena.{arena_if_style};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.ast.ids.{ExprId};
 
 /// Dispatches `if` branches after evaluating condition [cond].

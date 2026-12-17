@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/linearity.rs.
 
 import zir.validate_ports.lin_state.{LinState, lin_child_used, lin_fold_fixed, lin_fold_poly, lin_take_sum};
-
 import zir.validate_ports.state_graph_ext.{canon_val, region_get};
-
 import zir.validate_ports.tokens.{
   LinearToken,
   TokenSet,
@@ -23,7 +21,6 @@ import zir.validate_ports.tokens.{
   token_set_empty,
   union_sets,
 };
-
 import zir.validate_ports.types.{
   MSG_ALIAS_CHILD,
   MSG_BAD_IN,
@@ -37,7 +34,6 @@ import zir.validate_ports.types.{
   PolyViolTable,
   is_root_unit_const,
 };
-
 import zir.validate_ports.types_lin.{
   LinCtx,
   child_used_owned,
@@ -49,19 +45,12 @@ import zir.validate_ports.types_lin.{
   lin_ctx_err,
   lin_ctx_record_poly_viol,
 };
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import intern.interner.{sym_id};
-
 import zir.error.{ZirError};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{zir_else_arms};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 
 /// Returns the first token of [a], or of [b] when [a] is empty, mirroring `a.iter().chain(&b).next()`.

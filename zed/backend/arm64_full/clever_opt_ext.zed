@@ -2,19 +2,12 @@
 //! store-to-load forwarding upgrades for `zed/backend/arm64_full/` (`PortCaps = []`).
 
 import consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
-
 import encode.{encode_inst, mk_inst};
-
 import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP, arm64_encode_bitmask_imm};
-
 import encode_ext.{in_signed, in_unsigned, ok_r, ok_r30};
-
 import ir.{IrFunc};
-
 import ir_consts.{IR_OP};
-
 import isa_tiers.{fill_i, gi, set_i};
-
 import lower_ops.{emit_w};
 
 /// Bounds-check width, OOB trap code, and NZCV flag constants.

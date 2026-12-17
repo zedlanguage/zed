@@ -7,19 +7,12 @@
 //! under 500 lines.
 
 import intern.interner.{SymId};
-
 import verify.law_replay.clone.{inline_region_into};
-
 import verify.law_replay.group_c3_commute.{replay_conditional_commuting_impl};
-
 import verify.law_replay.group_util.{node_opt, region_opt};
-
 import verify.law_replay.guards.{is_pure_total_region, region_cannot_fail, value_non_atom_pure};
-
 import verify.law_replay.guards_bounds.{is_hard_bubbling_boundary};
-
 import verify.law_replay.guards_core.{static_failure_atom};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -29,15 +22,10 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of};
-
 import verify.law_replay.keypath.{else_arms_arr, node_inputs_arr, node_outputs_arr};
-
 import zir.arr.{concat_ints};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 
 /// First static failure-atom operand discovered on a candidate bubbling node.

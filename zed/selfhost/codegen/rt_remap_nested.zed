@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-codegen/src/rt_remap_nested.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, seq_items_vec};
-
 import codegen.rt_owned.{user_atom_id_of};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap.{heap_header};
-
 import rt.heap_pam_seq.{heap_pam_seq_to_vec};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{
   obj_tag_array,
   obj_tag_flat_f64,
@@ -22,11 +16,8 @@ import rt.heap_tags.{
   obj_tag_pmap,
   obj_tag_pvec_root,
 };
-
 import rt.pmap.{heap_alloc_pmap, heap_pmap_entries};
-
 import rt.word.{Word, word_atom, word_int, word_unit};
-
 import rt.word_cmp.{heap_cmp_words};
 
 /// Flattened multi-level keypath entry paired with an optional leaf value (absent for empty inner maps).

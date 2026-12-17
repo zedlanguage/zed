@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-zir/src/share_verify.rs
 
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.share.{
   PromoteSite,
   ShareMode,
@@ -13,15 +12,10 @@ import zir.share.{
   share_mode_tag,
   share_plan_func_summary,
 };
-
 import zir.share_error.{ShareError};
-
 import zir.share_promote.{collect_required_promote_sites};
-
 import zir.share_verify_ctx.{ShareCheck, VerifyCtx, verify_check_of, verify_mode};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{ValueId};
 
 /// Tests two mode lists for equality.

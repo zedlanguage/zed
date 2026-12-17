@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-stage/src/rec_effects_ast.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import stage.p2_core.ast_util.{StageResolvedView, push_expr_children, unwrap_decl_id};
-
 import stage.rec_effects_ast_scan.{
   LoopVarInfo,
   analyze_loop_variant,

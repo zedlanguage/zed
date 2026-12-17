@@ -6,15 +6,10 @@
 //! `ZirModule`. The `#mapMake` and `#reindex` lookups live in `opt.laws.group_d3_map`.
 
 import opt.laws.clone.{node_span};
-
 import opt.laws.group_a1.{collect_prim_nodes};
-
 import opt.laws.group_d3_map.{FamHit, fam_miss, lookup_map_make, lookup_reindex_val};
-
 import opt.laws.guards.{debug_filter_allows, is_pure_total_lambda_val, value_non_atom_pure};
-
 import opt.laws.index.{ModuleIndex, RegionNodePair, idx_const_of, idx_producer};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_can_accept_linear,
@@ -24,27 +19,16 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_apply_indirect, batch_emit_const};
-
 import opt.laws.linear.{prove_in_half_open_range};
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Applies Law 24 to every `#rangeGet`, `#arrayGet`, and `#mapGet` (`apply_lookup_through_fam`).

@@ -16,9 +16,7 @@ import check.theories.expr.{
   theory_unary,
   theory_unop_tag,
 };
-
 import check.theories.expr_traits.{theory_val_eq};
-
 import check.theories.model.{
   ArrowRequirement,
   LawDistributiveInfo,
@@ -28,9 +26,7 @@ import check.theories.model.{
   TheoryLawKind,
   TheoryOpSpec,
 };
-
 import intern.interner.{SymId};
-
 import types.arena_node.{TypeId};
 
 /// Maps [sym] through [op_map] (`SymId.raw -> SymId`), returning [sym] if unmapped.

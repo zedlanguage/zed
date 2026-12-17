@@ -4,26 +4,18 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_trmc.rs
 
 import intern.interner.{SymId};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{node_inputs_or_empty, node_outputs_or_empty, topo_nodes};
-
 import verify.rec_fuse_check_precond.{
   PrecondCtx,
   TrmcListFuncInfo,
   region_has_metadata,
   region_uses_val_except,
 };
-
 import verify.rec_fuse_check_precond_pair.{gamma_branches_or_empty, index_of_int, region_has_self_call};
-
 import verify.rec_fuse_check_precond_prim.{EffectKind, OptNodeId, value_def_empty};
-
 import zir.arr.{contains_int, get_int, slice_ints};
-
 import zir.ir.{ZirModule, zir_const_val};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Matched constant atom literal `(node, sym)`.

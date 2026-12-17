@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export/plan.rs
 
 import codegen.c_abi.classify_targets.{CallAbiPlan};
-
 import codegen.c_abi.emit_cg.{compute_type_abi_digest};
-
 import codegen.c_abi.layout.{LayoutCache, layout_cache_get, solve_all_layouts};
-
 import codegen.c_abi.types.{
   CFnPtrSig,
   CTaggedVariant,
@@ -17,16 +14,13 @@ import codegen.c_abi.types.{
   c_field_new,
   c_type_arena_get,
 };
-
 import codegen.ffi_export.plan_wrapper.{
   WrapperSigEntry,
   classify_all_wrapper_abis,
   collect_nested_struct_checks,
   compute_manifest_digest,
 };
-
 import hash.digest.{Digest, digest_zero};
-
 import codegen.ffi_export.spec.{
   BoundaryCheckStep,
   ExportFnSpec,
@@ -39,7 +33,6 @@ import codegen.ffi_export.spec.{
   export_param_plain,
   fp_isolation_for_target,
 };
-
 import codegen.ffi_export.spec_validate.{is_valid_c_ident, validate_module_spec};
 
 /// Returns `true` iff [ty_opt] is a declared composite (`struct`, `union`, `enum`, `taggedUnion`).

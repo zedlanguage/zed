@@ -14,25 +14,15 @@ import check.theories.chain_step_law.{
   hyp_contains,
   step_err,
 };
-
 import check.theories.error.{TheoryError};
-
 import check.theories.expr.{TheoryExpr, theory_binary, theory_bool_lit, theory_eq};
-
 import check.theories.expr_subst.{expr_digest};
-
 import check.theories.expr_traits.{theory_expr_eq};
-
 import check.theories.hash.{sym_str};
-
 import check.theories.model.{TheoryEvidenceGrade};
-
 import diag.text_util.{str_trim};
-
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId};
 
 /// Outcome of verifying a single chain link.

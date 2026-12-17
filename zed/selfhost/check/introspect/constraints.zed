@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/introspect/constraints.rs
 
 import diag.model.{DiagDoc, diag_error};
-
 import domains.congruence.{Congruence, cong_meet};
-
 import domains.core_num.{default_crt_max_bits};
-
 import domains.interval.{Interval, iv_hi, iv_is_empty, iv_is_subset_of, iv_lo, iv_meet};
-
 import hash.digest.{Digest};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.float_domain.{FloatDomain, float_domain_is_subset_of, float_domain_meet};
 
 /// Diagnostic code for compile-time-only introspection reads occurring at runtime stage.

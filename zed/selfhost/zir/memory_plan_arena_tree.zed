@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-zir/src/memory_plan_arena_tree.rs
 
 import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 
 /// Explicit iterative DFS stack frame for Euler-tour region traversal.

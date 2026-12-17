@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/fold_regions.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.builder_emit.{
   builder_emit_else_handle,
   builder_emit_gamma,
@@ -14,19 +12,12 @@ import zir.builder_emit.{
   builder_emit_par_bool,
   builder_emit_theta,
 };
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, ParBoolOp};
-
 import stage.residual_fold_eval.{fold_cache_topo_vec};
-
 import stage.spec_dedup.fold_else.{classify_pure_else_splice, eval_pure_else_region};
-
 import stage.spec_dedup.fold_regions_ops.{
   CandidateFolder,
   DedupFinish,

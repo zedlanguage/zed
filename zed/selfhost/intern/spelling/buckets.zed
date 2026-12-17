@@ -6,9 +6,7 @@
 //! - Strictly ascending `(text, sym)` traversal via iterative [BucketIter].
 
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, SymId};
-
 import intern.spelling.avl.{
   AvlArena,
   AvlNode,

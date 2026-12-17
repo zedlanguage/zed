@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/live_patch.rs (`design/05-08`), unifying all `live_patch.*` submodules.
 
 import driver.live_eval.cap.{live_table_config_default};
-
 import driver.live_patch.code_table.{
   FnPatchSpec,
   LiveCodeTable,
@@ -12,16 +11,13 @@ import driver.live_patch.code_table.{
   code_table_live_add_fn,
   live_code_table_new,
 };
-
 import driver.live_patch.diff.{ReactiveDiffPlan, SlotEdit, apply_reactive_specs};
-
 import driver.live_patch.digest.{
   compute_body_alpha_hash,
   compute_code_page_digest,
   compute_sig_hash,
   compute_word_digest,
 };
-
 import driver.live_patch.engine.{
   LivePatchEngine,
   PatchRequest,
@@ -30,20 +26,15 @@ import driver.live_patch.engine.{
   engine_shutdown_and_verify_zero_leaks,
   live_patch_engine_new,
 };
-
 import driver.live_patch.live_exec.{CooperativeFrameState, WxLivePatchEngine, wx_live_patch_engine_new};
-
 import driver.live_patch.live_exec_zir.{ExtractedZirEntry, ExtractedZirModule};
-
 import driver.live_patch.live_resume.{
   LiveSourcePatchOptions,
   NativeResumeOutcome,
   live_source_patch_options_default,
   wx_apply_zir_patch_and_resume,
 };
-
 import driver.live_patch.live_resume_helpers.{check_active_secret_frames, snapshot_frame_wx_pages};
-
 import driver.live_patch.migrate.{
   LiveRecordValue,
   MigrateOutcome,
@@ -51,7 +42,6 @@ import driver.live_patch.migrate.{
   SchemaMigratePlan,
   TypedFieldWord,
 };
-
 import driver.live_patch.reconcile.{
   LiveClosure,
   LiveValueStore,
@@ -60,11 +50,8 @@ import driver.live_patch.reconcile.{
   ValuePartition,
   live_value_store_new,
 };
-
 import driver.live_patch.reconcile_handles.{value_store_reconcile_closures, value_store_reconcile_handles};
-
 import driver.live_patch.recovery.{RecoveryContext, recover_paused_stack};
-
 import driver.live_patch.stack_osr.{
   ExternalWriteRecord,
   LiveFrame,
@@ -78,9 +65,7 @@ import driver.live_patch.stack_osr.{
   find_outermost_overlap,
   live_stack_new,
 };
-
 import driver.live_patch.txn.{RecordMigrateReq, patch_undo_begin, preflight_patch};
-
 import driver.live_patch.types.{
   ChangeCheckpoint,
   CodeTier,
@@ -101,20 +86,15 @@ import driver.live_patch.types.{
   live_heap_new,
   live_patch_cap_new,
 };
-
 import driver.live_patch.wx_bridge.{
   wx_live_add_artifact_fn,
   wx_live_add_verified_fn,
   wx_swap_slot_with_artifact,
   wx_tombstone_slot,
 };
-
 import driver.live_patch.wx_bridge_ops.{WxCodeTable, wx_code_table_default};
-
 import driver.live_patch.wx_bridge_undo.{WxPatchCap, to_eval_tier, wx_patch_cap_new};
-
 import driver.live_patch.wx_invoke.{wx_invoke_native_slot_ref, wx_live_word_to_val, wx_val_to_live_word};
-
 import driver.live_patch.wx_page.{
   WxBackedCodePage,
   WxLiveFnSlot,
@@ -125,13 +105,9 @@ import driver.live_patch.wx_page.{
   wx_page_seal_rx,
   wx_page_stage_writable,
 };
-
 import driver.live_patch.zir_extract.{ExtractedFnSpec, extract_validated_zir_specs};
-
 import driver.live_patch.zir_hash.{compute_local_func_alpha_hash};
-
 import driver.s2_core.types.{port_caps_deny_all};
-
 import hash.digest.{Digest};
 
 /// Verifies W^X page sealing, bridge tier mapping, word/val conversion, and engine defaults.

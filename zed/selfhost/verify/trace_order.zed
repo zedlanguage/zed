@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-verify/src/trace_order.rs
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import verify.termination.{TerminationCert};
-
 import verify.trace_order_codec.{
   DecodeTraceOrderRes,
   compute_trace_order_cert_digest,
@@ -18,7 +15,6 @@ import verify.trace_order_codec.{
   trace_order_cert_verify_digest,
   trace_order_cert_with_tier3_bindings,
 };
-
 import verify.trace_order_types.{
   DisjointWriteWitness,
   GenLagWitness,
@@ -29,11 +25,8 @@ import verify.trace_order_types.{
   kind_trace_order_cert,
   trace_order_cert_hash_tag,
 };
-
 import verify.trace_order_verify.{TraceReportRes, verify_trace_order_cert_impl};
-
 import zir.ddg_rank.{VersionRank};
-
 import zir.ir.{ZirModule};
 
 /// Returns the canonical certificate kind tag (`6`) for `TraceOrderCert`.

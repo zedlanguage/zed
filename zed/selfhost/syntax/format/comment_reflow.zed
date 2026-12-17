@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-syntax/src/format/comment_reflow.rs
 
 import syntax.format.comment_reflow_parse.{CommentSegment, segment_comment_bodies};
-
 import syntax.format.comment_reflow_pred.{format_comment_line, strip_blockquote_depth};
-
 import syntax.format.comment_reflow_spans.{tokenize_prose_lines};
-
 import syntax.format.comment_reflow_wrap.{min_prose_avail, wrap_tokens_greedy};
-
 import syntax.format.text_util.{repeat_spaces, trim_end_hs};
-
 import syntax.lexer.scanner.{bytes_text};
 
 /// Reflows one list item segment with hanging indentation aligned under the text after its marker.

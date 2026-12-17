@@ -15,7 +15,6 @@ import opt.laws.op_mask.{
   region_slice_arr,
   type_admits_atom_impl,
 };
-
 import opt.laws.purity_node.{
   all_regions_true,
   lambda_body_of_raw,
@@ -23,15 +22,10 @@ import opt.laws.purity_node.{
   remap_closures_satisfy,
   static_failure_atom_raw,
 };
-
 import verify.domain_fact_problems.{proved_nonzero_int_value};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Checks whether primitive [op] on [nid] is safe for plain producer-consumer fusion.

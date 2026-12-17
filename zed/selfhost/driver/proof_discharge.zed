@@ -5,25 +5,17 @@
 //! (`R3-03b1/farkas-cert`, `R6-03/tactics-audit`).
 
 import diag.bag.{DiagBag, diag_bag_new, diag_bag_push};
-
 import diag.model.{DiagDoc, diag_with_note};
-
 import driver.proof_discharge.callsites.{RelationalAdmission, admit_relational_callee};
-
 import driver.proof_discharge.linear_ast.{LinAstArena};
-
 import driver.proof_discharge.solver.{
   ParamIntDomain,
   extract_contradiction_problem,
   verify_linear_certificate,
 };
-
 import hash.digest.{Digest};
-
 import span.types.{Span, span_synthetic};
-
 import verify.cert.{LinearWitness};
-
 import verify.farkas.{FarkasConclusion};
 
 /// Diagnostic code emitted for unproved residual obligations (`"E_OBLIGATION_UNPROVED"`).

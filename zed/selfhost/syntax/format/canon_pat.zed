@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_pat.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_pat, arena_ty};
-
 import syntax.ast.expr_ops.{range_kind_as_str};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import syntax.format.canon_core.{
   CanonFmt,
   canon_begin_frame,
@@ -27,7 +22,6 @@ import syntax.format.canon_core.{
   canon_push_trailing_comma,
   canon_push_ty,
 };
-
 import syntax.format.prec_const.{tprec_union};
 
 /// Returns `true` iff pattern [id] is the `#_` atom wildcard (`Pat::Is { binder: None, ty: AnyAtom }`).

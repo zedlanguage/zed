@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/o20_ir.rs
 
 import codegen.wavefront_tiled.{WavefrontElemKind, wavefront_elem_byte_size};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   IrModule,

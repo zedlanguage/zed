@@ -6,35 +6,20 @@
 //! Mirrors: crates/zed-stage/src/lib.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import stage.spec.loop_guard.{is_nontrivial_self_loop, widen_self_varying_static_mask};
-
 import stage.tests_p2.probe_audit_stage.{probe_audit_stage_smoke};
-
 import ds.id.{NodeId};
-
 import ds.wto.{WtoElem};
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import num.int.{DEFAULT_POW_MAX_BITS, int_to_zed};
-
 import num.rat.{rat_den, rat_num};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import stage.core_const.{folded_const_edge_fact};
-
 import stage.dag_cycle.{walk_wto_scc_members};
-
 import stage.decides_wire.{TheoriesWireSummary, run_unit_decides};
-
 import stage.decides_wire.register.{e_decides_stage_rejected, register_tautology_law};
-
 import stage.eval_ops.{parse_rat_lit_str};
-
 import stage.eval_r1_kernel.{
   eval_binary_metered,
   eval_prelude_metered,
@@ -42,21 +27,13 @@ import stage.eval_r1_kernel.{
   eval_unary_metered,
   synthetic_builtin_atoms,
 };
-
 import stage.eval_r1_table.{pure_fn_table_new};
-
 import stage.fact_wave.{FactWaveInput};
-
 import stage.grammar_mix.scc_heads.{compute_scc_heads};
-
 import stage.lib.{classify_binding_times, stage_default_limits, stage_lib_smoke};
-
 import stage.mix.eval_cast_const.{try_eval_cast_or_str_ext};
-
 import stage.p2_core.ast_util.{stage_resolved_view_empty};
-
 import stage.p2_core.check_types.{known_facts_new, termination_table_empty};
-
 import stage.p2_core.dag_types.{
   CheckDeclNode,
   CompileNodeId,
@@ -65,19 +42,12 @@ import stage.p2_core.dag_types.{
   compile_dag_add_node,
   compile_dag_new,
 };
-
 import stage.p2_core.limits.{stage_limits_default};
-
 import stage.pipeline.{pipeline_empty_known, run_staged_pipeline_full};
-
 import stage.pipeline.settle.{mix_can_rebuild, solve_sig_iterable_scc_order};
-
 import stage.spec.eval_facts.{builtin_call_effects};
-
 import stage.spec_dedup.{deduplicated_spec_unit_empty};
-
 import stage.spec_dedup.shake.{shake_deduplicated_residual_p2};
-
 import stage.stage_guard.{
   apply_guard_decision,
   check_stage_limit_errors,
@@ -85,7 +55,6 @@ import stage.stage_guard.{
   guard_apply_state_new,
   limit_err_from_reason,
 };
-
 import stage.unit_env.{
   collect_fuel_impure_fids,
   collect_settled_fn_consts,
@@ -93,7 +62,6 @@ import stage.unit_env.{
   fn_return_ctx,
   seed_unit_headers,
 };
-
 import stage.unit_env_prune.{
   block_stmt_is_nonstatic,
   build_pruned_ast_for_elab,
@@ -102,19 +70,12 @@ import stage.unit_env_prune.{
   type_contains_collection,
   type_may_contain_atoms,
 };
-
 import syntax.ast.{arena_new};
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
-
 import types.arena_intern as ty_arena;
-
 import types.arena_node.{TypeId};
-
 import verify.proof_kernel.context.{law_context_new};
-
 import zir.builder.{
   builder_begin_function,
   builder_finish,
@@ -122,15 +83,10 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.intrinsics_tiers.{cpu_tier_baseline};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion};
 
 /// Appends every element of [src] onto [dst] iteratively via in-place pushes.

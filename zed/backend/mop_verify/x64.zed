@@ -7,7 +7,6 @@
 //! instruction, so non-canonical or bit-flipped forms fail closed. Pure module (`PortCaps = []`).
 
 import a64.{MemAccess};
-
 import consts.{
   BRANCH_OP,
   FLAGS_OP,
@@ -22,7 +21,6 @@ import consts.{
   X64_REX,
   X64_SIB,
 };
-
 import mop.{MOP_KIND, MOp, SYS_FLAG, mk_mop};
 
 /// Internal x86-64 opcode discriminant (`#invalidOp` marks out-of-bounds fallback slots).

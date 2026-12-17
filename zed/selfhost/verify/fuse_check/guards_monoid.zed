@@ -7,31 +7,18 @@
 //! `crates/zed-verify/src/fuse_check/guards_algebra.rs`.
 
 import intern.interner.{SymId};
-
 import num.float.{canon_f64_is_neg_zero};
-
 import num.float32.{canon_f32_is_neg_zero};
-
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
-
 import verify.fuse_check.guards.{lambda_body_of, resolve_region_param_alias};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import verify.fuse_check.index.{VerifyIndex, idx_producer};
-
 import verify.fuse_check.index_base.{node_ins};
-
 import verify.fuse_check.zir_eq.{canon_f32_is_one, canon_f64_is_one, node_empty, region_empty};
-
 import zir.arr.{get_int};
-
 import num.rat.{rat_eq, rat_is_zero, rat_one};
-
 import zir.facts.{ZirRecordField, ZirType, edge_fact_unknown};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Pushes every `ZirType` in [elems] onto [stack].

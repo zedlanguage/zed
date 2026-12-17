@@ -8,13 +8,9 @@
 //! Mirrors `crates/zed-types/src/empty_record.rs` line-by-line.
 
 import domains.injective.types_ops.{sort_ints};
-
 import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, record_type_is_any_struct};
-
 import types.dnf.indices.{field_index};
-
 import types.empty.goal.{GoalNode, GoalPool, SchedOut, goal_alloc, goal_alloc_any, reverse_ints};
-
 import types.empty.states.{
   CoordSpec,
   NegBox,

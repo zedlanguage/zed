@@ -1,7 +1,6 @@
 //! Extracted `match`/key/finiteness diagnostic builders for `check.diag` (`s5a_core.diag_match`).
 
 import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
-
 import diag.model.{
   DiagDoc,
   derivation_step_new,
@@ -11,15 +10,10 @@ import diag.model.{
   label_primary,
   label_secondary,
 };
-
 import diag.repair.{RepairOption};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.print.{format_type};
 
 /// Builds a non-exhaustive `match` diagnostic listing missing-case witnesses and repairs.

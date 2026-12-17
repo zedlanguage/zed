@@ -9,17 +9,11 @@
 //! plus $O(V + E)$ for the secrecy scans.
 
 import ds.id.{fill_bools, set_bool};
-
 import ds.union_find.{uf_find_immutable};
-
 import intern.interner.{StringInterner};
-
 import opt.egraph.analysis.{eclass_data_empty};
-
 import opt.egraph.cert.policy.{trace_witness_empty, vpe_empty};
-
 import opt.egraph.cert.term.{cn_empty};
-
 import opt.egraph.cert.types.{
   CertEmitError,
   TraceWitnessResult,
@@ -29,25 +23,15 @@ import opt.egraph.cert.types.{
   ce_err_trace_order_failed,
   value_prov_empty,
 };
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.node.{ENODE_TAG, enode_empty};
-
 import verify.egraph_verify.term.{CertNode};
-
 import verify.egraph_verify.term_ops.{cert_node_children};
-
 import verify.egraph_verify.types.{TraceOrderPreservationWitness, VersionPreservationEntry};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import verify.trace_order_verify.{verify_trace_order_cert_impl};
-
 import zir.arr.{get_int, sort_dedup_ints, sort_ints, sorted_contains_int};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank};
-
 import zir.ir.{ZirModule};
 
 // --- Secret Annotation Extraction ---

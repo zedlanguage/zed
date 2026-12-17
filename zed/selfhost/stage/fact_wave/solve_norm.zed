@@ -5,9 +5,7 @@
 //! `assemble_wave_graph`).
 
 import zir.arr.{get_int, sort_dedup_ints};
-
 import stage.fact_wave.{FactWaveError, FactWaveGuard, FactWaveInput, LiveSpecEdge, SpecFactSeed};
-
 import stage.fact_wave.dag_wave_guards.{
   IndexedGuard,
   NormalizedWave,
@@ -17,11 +15,8 @@ import stage.fact_wave.dag_wave_guards.{
   wave_guard_fallback,
   wave_seed_fallback,
 };
-
 import stage.p2_core.arr.{HeapItem, sort_heap_items};
-
 import stage.p2_core.check_types.{FactSummary, fact_summary_empty, fact_summary_join};
-
 import stage.spec_dedup.{CanonicalSpecId, canonical_spec_id_key};
 
 /// Sorts [seeds] in deterministic ascending [CanonicalSpecId] order (`Base` before `Shared`, ascending ID).

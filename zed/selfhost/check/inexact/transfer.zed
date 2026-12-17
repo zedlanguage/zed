@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/inexact/transfer.rs
 
 import check.inexact.ast_parse.{expr_float_kind};
-
 import check.inexact.diag.{diag_inexact_eq_warning};
-
 import check.inexact.lattice.{PrecisionTable};
-
 import check.inexact.lattice_a.{origin_arena_join, precision_is_inexact, precision_join};
-
 import check.inexact.transfer_a.{
   TransferCtx,
   ValInfo,
@@ -19,13 +15,9 @@ import check.inexact.transfer_a.{
   val_info_exact,
   val_info_join,
 };
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId};
 
 /// Transfers float-capable binary arithmetic (`+`, `-`, `*`, `/`, `^`).

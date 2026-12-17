@@ -5,7 +5,6 @@
 //! Linux, macOS, and Windows share identical x86-64 / AArch64 selection rules.
 
 import abi_spec.{AbiSpec, IsaKind, abi_spec_for, target_from_index};
-
 import link_bytes.{argsort, contains, gb};
 
 /// Operand shape of the ISA's arithmetic instructions.

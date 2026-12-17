@@ -17,9 +17,7 @@ import check.error_bounds.interval.{
   round_down,
   round_up,
 };
-
 import num.error.{ord_to_int};
-
 import num.int.{
   Int,
   int_add,
@@ -31,9 +29,7 @@ import num.int.{
   int_one,
   int_zero,
 };
-
 import num.int.ops.{int_div_floor_nonzero, int_pow2};
-
 import num.rat.{
   Rat,
   rat_abs,
@@ -52,7 +48,6 @@ import num.rat.{
   rat_sub,
   rat_zero,
 };
-
 import span.types.{Span};
 
 /// Maximum initial bit shift and exponent bound for rational `sqrt` enclosures.

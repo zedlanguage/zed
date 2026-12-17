@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/pvec.rs
 
 import rt.heap.{heap_header};
-
 import rt.heap_coll.{PVecRootBody};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pvec.chunk_ops_ext.{pvec_visit_chunk_tree};
-
 import rt.pvec.lazy_flat.{lazy_flat_get, pvec_mode_lazy_flat};
-
 import rt.pvec_node.{
   heap_alloc_pvec_empty,
   heap_pvec_root_body,
@@ -20,11 +14,8 @@ import rt.pvec_node.{
   pvec_node_words,
   pvec_node_words_opt,
 };
-
 import rt.pvec_pack.{pvec_build_from_slice};
-
 import rt.pvec_set.{heap_pvec_set_impl};
-
 import rt.word.{Word, word_is_scalar, word_unit};
 
 /// Explicit radix-32 stack frame for iterative left-to-right `PVec` traversal.

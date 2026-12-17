@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-check/src/ports.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.side.{arena_type_facets};
-
 import syntax.ast.ty_pat.{TypeFacet};
 
 /// Direction of a capability port interaction (`design/03-06 §6.2`).

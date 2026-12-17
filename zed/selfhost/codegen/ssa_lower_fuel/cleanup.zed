@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_lower_fuel/cleanup.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -16,13 +15,9 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import codegen.ssa_lower_fuel.ledger.{FuelRcLedger, fuel_rc_ledger_live_drops};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.rc_borrow.{value_needs_rc};
 
 /// Emits an unconditional Perceus `dec_rc` call for one `(tag_reg, pay_reg)` word in [f].

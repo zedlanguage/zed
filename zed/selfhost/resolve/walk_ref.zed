@@ -6,17 +6,11 @@
 //! `walk_expr.zed`.
 
 import resolve.deps.ast.{AstArena, ast_decl};
-
 import resolve.deps.ast_expr.{AstStringPart};
-
 import resolve.deps.ast_ops.{AstAnnot, AstParam, AstTypeParamDecl, BindTarget};
-
 import resolve.deps.intern.{SymId, interner_get, interner_resolve_or_empty};
-
 import resolve.numeric_types.{lookup_or_builtin_type};
-
 import resolve.model.{DefId, DefKind, Resolution, UnitId};
-
 import resolve.model_err.{
   ErrAmbiguousName,
   ErrPrivateItem,
@@ -24,37 +18,26 @@ import resolve.model_err.{
   ErrUnknownUnit,
   ErrUnresolvedName,
 };
-
 import resolve.overload.{overload_intern_raws};
-
 import resolve.scopes.{env_define_type, env_define_value};
-
 import resolve.scopes_core.{env_get_def, env_lookup_value};
-
 import resolve.suggest.{env_suggest_type_typos, env_suggest_value_typos};
-
 import resolve.suggest_tier.{
   env_has_non_prelude_value,
   env_lookup_type_checked,
   env_lookup_unit_alias,
   env_lookup_value_checked,
 };
-
 import resolve.unit_exports.{exports_lookup_public_type, exports_lookup_public_value, exports_suggest_public};
-
 import resolve.units.{unit_graph_get};
-
 import resolve.walk_ctx.{WalkCtx, Work, ctx_push_error, max_typo_suggestions};
-
 import resolve.walk_push.{push_annot_args, wpush};
-
 import resolve.walk_unused.{
   ctx_mark_def_read,
   ctx_mark_overload_set_read,
   ctx_mark_resolution_read,
   ctx_record_must_read,
 };
-
 import span.types.{Span, span_synthetic};
 
 /// Binds a pattern variable [name] in the active scope, allowing rebinds in `Or` arms.

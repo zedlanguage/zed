@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/facet_wire/units_lower/ho_fn.rs
 
 import check.facet_wire.units_lower.sigs.{UnitWalkShared, facet_texts, numeric_of_ty};
-
 import check.unit_check.attach.{UnitDeclAnnotation, check_decl_unit_spec};
-
 import check.unit_check.model_a.{AssumedUnitPosition, QuantityType, UnitCheckEnv, qty_assumed, qty_strict};
-
 import domains.units.ext_intern as dom_it;
-
 import domains.units.types.{GradedUnit};
-
 import domains.units_affine.types.{NumericKind};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_stmt, arena_stmt_span, arena_ty};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId, TypeId};
-
 import types.arena_node as ty_node;
 
 /// Diagnostic code emitted when a higher-order function argument violates parameter/return unit subtyping.

@@ -5,34 +5,22 @@
 //! counterexample reporting.
 
 import verify.proof_kernel.context.{max_eval_points, max_eval_steps};
-
 import verify.proof_kernel.error.{EvalTooLargeErr, ProofError};
-
 import verify.proof_kernel.eval.{eval_expr_with_budget};
-
 import verify.proof_kernel.eval_ops.{check_int_bits, check_val_bits};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool, expr_var};
-
 import verify.proof_kernel.hash.{collect_free_vars};
-
 import verify.proof_kernel.linear_bind.{
   hyps_justify_finite_vals,
   hyps_justify_int_range,
   val_set_empty,
   val_set_insert,
 };
-
 import verify.proof_kernel.term.{EvalBinding, SymValBind};
-
 import intern.interner.{SymId};
-
 import ds.id.{fill_ints, set_int};
-
 import num.int.{I64_MAX};
-
 import num.int.convert.{U64_MAX};
-
 import zir.arr.{get_int};
 
 /// Materialized domain values associated with one enumerated variable.

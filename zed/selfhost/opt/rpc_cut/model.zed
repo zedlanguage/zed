@@ -12,9 +12,7 @@
 //!   keypaths, and `wire_cost` outside `1..=max_wire_cost()`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import num.error.{int_dec_str};
 
 /// Canonical BLAKE3 domain tag for `RpcCutPlan.handshake_digest` (`#contractMismatch`).

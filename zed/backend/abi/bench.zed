@@ -6,25 +6,15 @@
 //! `wimmer_franz_alloc`, `schedule_block`, and `abi_o1_profile_probe` are timed and byte-metered.
 
 import call_frame.{synthesize_call_frame};
-
 import consts.{A64_ARCH, A64_GPR, A64_VEC, ABI_GEOM, NO_REG, X64_ARCH, X64_GPR, X64_XMM};
-
 import inst_arm64.{emit_win_arm64_chkstk};
-
 import inst_x64.{emit_win64_chkstk};
-
 import reg_model.{OP_CLASS, arch_reg_model_from_abi};
-
 import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc};
-
 import regalloc_heap.{lower_par_copy, verify_par_copy_semantics};
-
 import sched.{schedule_block};
-
 import sched_model.{SOP, SchedBlock, arch_sched_model_from_reg, verify_schedule};
-
 import spec.{TARGET_ID, abi_spec_for_target};
-
 import util.{append_i, gi};
 
 // --- 1. Private Benchmark Workload Shape Constants ---

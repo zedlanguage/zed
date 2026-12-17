@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-zir/src/patch_validate.rs
 
 import zir.error.{ZirError};
-
 import zir.rc_model.{RcPlanError};
-
 import zir.patch.{PatchEditKind, PatchKeyPresence, PatchTargetKind};
-
 import zir.arr.{OptInt};
 
 /// Payload for `#invalidEditSlot` when a recorded slot disagrees with its dense index.

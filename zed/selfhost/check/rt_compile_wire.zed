@@ -4,47 +4,26 @@
 //! Mirrors: crates/zed-check/src/rt_compile_wire.rs
 
 import check.effects.types.{EffectTable, et_def_effects, et_lambda_effects};
-
 import check.s3_core.lit_eval.{eval_const_int};
-
 import check.s5a_core.env_ops.{peel_mu_head};
-
 import check.taint.{taint_table_def_summary, taint_table_expr_summary};
-
 import check.taint.lattice_a.{TaintLabelId, taint_lattice_lookup_name, taint_set_is_clean};
-
 import check.taint.sink_flow_a.{TaintTable, taint_summary_has_label, taint_summary_is_clean};
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{diag_error};
-
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_ctors.{arena_func};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.atoms.{without_atoms};
-
 import types.subtype.{is_subtype};
 
 /// Permanent diagnostic code for fail-closed `compile(...)` security, purity, arity, or `StageLimits`

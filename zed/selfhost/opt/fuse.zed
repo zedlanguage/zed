@@ -14,19 +14,12 @@
 //!   real fusion opportunity remains on the final module.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import opt.fuse.analyze.{module_fuse_view_build};
-
 import opt.fuse.commit.{FuseRunState, commit_fusion_sweep, empty_pending, plan_from_pending};
-
 import opt.fuse.emit_horizontal.{run_horizontal_fusion_sweep};
-
 import opt.fuse.emit_vertical.{run_vertical_fusion_sweep};
-
 import opt.fuse.guards.{debug_fusion_allowed};
-
 import opt.fuse.types.{
   FuseConfig,
   FusePassResult,
@@ -38,23 +31,14 @@ import opt.fuse.types.{
   fuse_config_is_builder_enabled,
   fuse_stats_default,
 };
-
 import opt.laws.{optimize_laws};
-
 import opt.laws.index.{module_index_build};
-
 import opt.laws.index_batch.{RewriteBatch, batch_new};
-
 import opt.lib.{OptError};
-
 import verify.cert.{BuilderKind, RewriteStep, VerifyCert};
-
 import verify.cert_validate.{validate_verify_cert};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Result of one sweep pass or one builder-ordered group of sweep passes.

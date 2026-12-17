@@ -13,7 +13,6 @@ import driver.doc_site.md_inline_scan.{
   try_directive,
   try_inline_math,
 };
-
 import driver.s1_core.text.{
   bytes_slice_str,
   is_ascii_alnum,
@@ -23,9 +22,7 @@ import driver.s1_core.text.{
   str_strip_prefix,
   str_trim,
 };
-
 import ds.id.{set_bool};
-
 import syntax.lexer.scanner.{utf8_char_at};
 
 /// Maximum nesting depth for recursive inline Markdown frames.

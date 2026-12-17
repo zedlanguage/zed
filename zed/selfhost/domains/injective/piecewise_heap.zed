@@ -4,9 +4,7 @@
 //! Split from `piecewise_sweep.zed` so every module remains strictly below 500 LOC.
 
 import domains.injective.piecewise_cover.{LinearPiece};
-
 import domains.shapes.ext_dom.{Bound, Interval, bound_cmp, iv_hi, iv_lo};
-
 import domains.units.ext_num.{Ordering, int_cmp, ord_then};
 
 /// Active sweep-line expiration entry `(hi, idx)` ordered by `(hi, idx)` ascending.

@@ -7,21 +7,13 @@
 //! bit-for-bit identical output regardless of host OS or CPU architecture.
 
 import abi_spec.{IsaKind, TargetTriple, abi_spec_for, target_all, target_from_index};
-
 import elf64_link.{elf64_link};
-
 import icf.{IcfResult, ui_safe_icf};
-
 import link_bytes.{append, digest31, push_sleb, push_u32, push_u64};
-
 import link_demos.{demo_a64_linux, demo_a64_macos, demo_x64_linux, demo_x64_macos, words_le};
-
 import link_demos_win.{demo_a64_windows, demo_x64_windows};
-
 import macho64_link.{macho64_link};
-
 import pe_coff_link.{pe_coff_link};
-
 import unit_image.{
   UI_LIB,
   UI_RELOC,
@@ -37,9 +29,7 @@ import unit_image.{
   ui_validate,
   unit_image_new,
 };
-
 import wasm32_wasi_link.{demo_wasm32_wasi, wasm32_wasi_link};
-
 import wasm_link_consts.{WASM_BIN};
 
 /// Win32 `STD_OUTPUT_HANDLE` low byte (`-11` = `0xFFFFFFF5`).

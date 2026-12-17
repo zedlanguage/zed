@@ -6,11 +6,8 @@
 //! preference, `$O(1)` spill-slot reuse, and 16-byte stack frame alignment.
 
 import consts.{A64_REG, A64_ENC};
-
 import ir.{IrFunc, ir_op_is_call, ir_op_is_fp_dst, ir_op_produces_val};
-
 import ir_consts.{ir_op_is_checked_int, IR_OP, IR_INTRIN_ID, IR_LIMIT, IR_RC, ir_op_is_any_call};
-
 import isa_tiers.{fill_i, gi, set_i};
 
 /// AAPCS64 callee/caller register bank counts and stack-alignment mask.

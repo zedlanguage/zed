@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/unit_check/attach.rs
 
 import check.shared_s1.facet_ops_a.{apply_without_checked};
-
 import check.unit_check.model.{unit_env_resolve_text};
-
 import check.unit_check.model_a.{
   AssumedUnitPosition,
   QuantityType,
@@ -20,21 +18,13 @@ import check.unit_check.model_a.{
   unit_env_format_base,
   unit_env_format_diag,
 };
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{GradedUnit, graded_unit_assumed, graded_unit_strict, unit_eq};
-
 import span.types.{Span};
-
 import types.facet.facet_set.{facet_set_attach, facet_set_new};
-
 import types.facet.facet_set_types.{FacetAttachment};
-
 import types.facet.registry.{facet_registry_id_by_name};
 
 /// Declaration-level unit annotation pair (`units` and/or `assumedUnits`).

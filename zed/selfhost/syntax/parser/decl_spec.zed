@@ -10,23 +10,14 @@
 //! Rust order. Each parser here is linear in the tokens it consumes plus the cost of the hooks it calls.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_decl, arena_alloc_expr, arena_alloc_stmt};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
-
 import syntax.ast.decl.{StmtEmit};
-
 import syntax.ast.decl_item.{DeclLaw, DeclProof, TestCase};
-
 import syntax.ast.expr.{ExprWithout};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_kw,
@@ -39,9 +30,7 @@ import syntax.parser.core_cursor.{
   peek,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{sync_to_decl, sync_to_stmt};
 
 /// Parses `base without facet[(args...)] Suffix*` after the base expression.

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/gen/flow.rs
 
 import check.gen.checkpoint.{BreakDagInput, break_dag_empty};
-
 import check.gen.dot_loop.{loop_summary};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_stmt};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Violation sites and dataflow facts extracted from one `loop` or `for` body.

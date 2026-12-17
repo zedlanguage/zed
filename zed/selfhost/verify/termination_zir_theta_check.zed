@@ -9,25 +9,15 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_theta_check.rs
 
 import verify.linear.{FarkasStep, LinearIneq, LinearTerm, linear_ineq_default};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.arr.{contains_int, get_bool, get_int};
-
 import verify.termination.{LinearObligationWitness, LoopWitnessKind, NumericEdgeWitness, TerminationSccCert};
-
 import verify.termination_error.{TerminationVerifyError};
-
 import verify.termination_linear_goals.{TermUnitRes};
-
 import verify.termination_zir_edges.{ineq_pool_entails};
-
 import verify.termination_zir_ineq.{CoeffEntry};
-
 import verify.termination_zir_ineq_ext.{project_slot_guards, push_slot_arg_ineqs};
-
 import verify.termination_zir_theta_maps.{slot_updates_get, slot_var_get};
-
 import verify.termination_zir_theta_types.{
   JoinDep,
   SlotUpdateEntry,
@@ -36,7 +26,6 @@ import verify.termination_zir_theta_types.{
   ZirThetaInfo,
   theta_slot_contains,
 };
-
 import verify.termination_zir_walk_types.{ZirMemberFacts, zir_member_facts_empty};
 
 /// Returns an empty continuation path used as an indexing fallback.

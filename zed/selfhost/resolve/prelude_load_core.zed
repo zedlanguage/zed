@@ -6,21 +6,13 @@
 //! `prelude_load.zed`; `collect_prelude_reach` and `order_prelude_first` live in `prelude_tier.zed`.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_arena_new, ast_decl};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.deps.mini_parse.{MiniParseOutput};
-
 import resolve.deps.sort.{binary_search_int, sort_dedup_strs};
-
 import resolve.prelude.{PreludeConfig, prelude_config_standard, sort_dedup_syms};
-
 import span.types.{FileId};
 
 /// Parsed and content-addressed representation of a single prelude unit.

@@ -3,11 +3,8 @@
 //! Mirrors: crates/zedc/src/lsp_json.rs (`JsonVal`, `RpcId`, string/escape/number scanners).
 
 import diag.text_util.{scalar_to_str};
-
 import syntax.format.text_util.{join_balanced};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import zedc.core.text.{parse_uint_dec};
 
 /// Flat JSON node stored inside [JsonArena].

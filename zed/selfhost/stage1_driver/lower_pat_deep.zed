@@ -5,19 +5,12 @@
 //! `LowerSt`.
 
 import bytes_util.{gi};
-
 import inst.{CC_E};
-
 import intern.interner.{SymId, interner_resolve_or_empty};
-
 import ir.{IR_AND, IR_CMP, IR_OR, IR_RODATA_ADDR, TY_I64};
-
 import syntax.ast.{arena_pat};
-
 import syntax.ast.ids.{PatId};
-
 import stage1_driver.rc_lower.{emit_load_typed_word};
-
 import stage1_driver.ir_build.{
   irb_block_param,
   irb_const_i64,
@@ -29,11 +22,8 @@ import stage1_driver.ir_build.{
   irb_patch_br_else,
   irb_patch_jmp_phi,
 };
-
 import stage1_driver.lower_box.{emit_rt_call, unbox_word_to_val};
-
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
-
 import stage1_driver.lower_is.{
   all_pats_irrefutable,
   pat_is_irrefutable,
@@ -41,15 +31,10 @@ import stage1_driver.lower_is.{
   emit_pat_is_test,
   emit_pat_range_test,
 };
-
 import stage1_driver.lower_pat.{lookup_atom_payload_ty};
-
 import stage1_driver.rodata.{RodataPool, rodata_intern_str_lit};
-
 import stage1_driver.s1_types.{S1Type, atom_tag_id};
-
 import stage1_driver.types.{CompileErr, err_check, err_lower, parse_int_lit_signed};
-
 import stage1_driver.rc_meta.{WORD_BYTES};
 
 /// Pattern-test lowering result keeping [Emit], [RodataPool], predicate vreg, and irrefutability separated.

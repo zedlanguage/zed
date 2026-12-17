@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/store_schema.rs
 
 import check.store_schema.ast_extract.{ExtractStoreFacetRes, extract_store_facet_from_ast};
-
 import check.store_schema.binding.{CheckStoreBindingRes, check_store_binding, check_store_no_propagation};
-
 import check.store_schema.migration.{CheckMigrationRes, check_store_migration, check_validated_migration};
-
 import check.store_schema.types.{
   CheckedStoreBinding,
   MigrationPlan,
@@ -16,19 +13,12 @@ import check.store_schema.types.{
   ValidatedStoreSchema,
   VersionedStoreSchema,
 };
-
 import check.store_schema.validate.{ValidateSchemaRes, compute_schema_fingerprint, validate_store_schema};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena};
 
 /// Facade entrypoint validating a pinned [VersionedStoreSchema].

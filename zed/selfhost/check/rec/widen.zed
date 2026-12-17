@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-check/src/rec/widen.rs
 
 import domains.interval.{iv_widen};
-
 import types.arena.{ty_arena_carriers, ty_arena_get, ty_float, ty_int_interval};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.carrier.{CarrierMask, carrier_mask_contains, carrier_mask_union};
-
 import types.float_domain.{float_domain_top};
-
 import types.subtype.{arena_is_subtype};
 
 /// Constructs the carrier-top union covering all carriers set in [mask].

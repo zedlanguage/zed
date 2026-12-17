@@ -8,11 +8,8 @@
 //!   predicate so eliminating the loop counter is semantics-preserving.
 
 import ds.id.{ints_eq};
-
 import opt.rec_fuse.analyze_core.{ExtractedOptFold};
-
 import opt.rec_fuse.analyze_helpers.{topo_nodes};
-
 import opt.rec_fuse.zir_ops.{
   rf_const_val,
   rf_empty_node,
@@ -22,11 +19,8 @@ import opt.rec_fuse.zir_ops.{
   rf_node_outputs,
   zir_const_small_int,
 };
-
 import zir.arr.{OptInt, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Optional `ExtractedOptFold` wrapper.

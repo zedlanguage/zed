@@ -15,13 +15,9 @@ import check.order.ast_walk_a.{
   order_table_new,
   push_expr_children,
 };
-
 import check.order.check.{try_check_order_method};
-
 import check.order.check_a.{try_check_order_field};
-
 import check.order.check_helpers.{expected_builtin_method_param_types, extract_order_coll_shape};
-
 import check.order.chunk.{
   ChunkByCertificate,
   ChunkByGrouping,
@@ -29,7 +25,6 @@ import check.order.chunk.{
   chunk_by_cert_verify_digest,
   synthesize_chunk_by_cert,
 };
-
 import check.order.discharge.{
   SortPruningDecision,
   SortPruningPlan,
@@ -38,11 +33,8 @@ import check.order.discharge.{
   sort_plan_verify_digest,
   sort_request_stable,
 };
-
 import check.order.field_alg.{array_len_bounds, preserve_array_len_type};
-
 import check.order.field_alg_a.{canonicalize_key_expr};
-
 import check.order.lattice.{
   seq_order_describe,
   seq_order_digest,
@@ -51,7 +43,6 @@ import check.order.lattice.{
   seq_order_refine_trivial,
   seq_order_reverse,
 };
-
 import check.order.lattice_a.{
   OrderDir,
   OrderKeyId,
@@ -85,7 +76,6 @@ import check.order.lattice_a.{
   seq_order_le,
   seq_order_relation,
 };
-
 import check.order.mono_alg.{
   Monotonicity,
   monotonicity_as_str,
@@ -94,13 +84,9 @@ import check.order.mono_alg.{
   monotonicity_is_strict,
   propagate_monotone_order,
 };
-
 import check.order.monotone.{classify_key_expr_monotonicity, classify_witness_monotonicity};
-
 import check.order.monotone_a.{classify_piecewise_monotonicity};
-
 import check.order.propagate.{propagate_expr_order, record_callable_return_order};
-
 import check.order.slice_diag.{
   RangeSliceKind,
   RangeSlicePlan,
@@ -112,9 +98,7 @@ import check.order.slice_diag.{
   range_slice_plan_verify_digest,
   range_slice_plan_with_flags,
 };
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
 
 /// Looks up the inferred [SeqOrderFact] for [expr] in [tbl] (`#unknown` when absent).

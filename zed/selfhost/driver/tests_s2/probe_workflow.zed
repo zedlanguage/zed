@@ -4,9 +4,7 @@
 //! Pure compiler test probe (`PortCaps = []`) consumed by `r8_selfhost_port_driver_s2*.rs`.
 
 import diag.bag.{diag_bag_new};
-
 import driver.middle_end.{compile_config_default};
-
 import driver.pin_ops.{
   UnitImportPinSite,
   UnitPinMeta,
@@ -14,9 +12,7 @@ import driver.pin_ops.{
   splice_inline_hash_pins,
   verify_workspace_pins_pure,
 };
-
 import driver.pin_workflow.{check_blocking_pin_errors, plan_pin_workspace};
-
 import driver.pipeline.{
   CompiledUnitSummary,
   build_config_new,
@@ -24,20 +20,15 @@ import driver.pipeline.{
   run_config_default,
   select_unit_zir_tier,
 };
-
 import driver.port_replay.{WaveBatch, classify_continue_tier, record_waves, replay_waves};
-
 import driver.port_replay.exec.{ReplayWaveStamp, mock_host_new};
-
 import driver.prelude.{
   PreludeDeclItem,
   embedded_prelude_exports,
   embedded_prelude_hash,
   prepare_source_with_prelude_items,
 };
-
 import driver.prelude_scan.{might_reference_embedded_prelude, rewrite_prelude_decl};
-
 import driver.proof_discharge.{
   apply_diag_updates,
   discharge_linear_witness,
@@ -45,23 +36,18 @@ import driver.proof_discharge.{
   proof_discharge_report_default,
   proof_discharge_smoke,
 };
-
 import driver.proof_discharge.callsites.{
   admit_relational_callee,
   instantiate_callsite_requires,
   report_first_class_escape,
 };
-
 import driver.proof_discharge.linear_ast.{LinAstArena, lin_ast_alloc, lin_ast_arena_new};
-
 import driver.proof_discharge.solver.{
   ParamIntDomain,
   extract_contradiction_problem,
   verify_linear_certificate,
 };
-
 import driver.remarks.{FuncCodegenInfo, remark_filter_parse, remarks_from_opt_stats, render_inspect_report};
-
 import driver.replay_host.{
   port_recorder_new,
   port_recorder_push,
@@ -69,27 +55,21 @@ import driver.replay_host.{
   port_replayer_new,
   port_replayer_stdout,
 };
-
 import driver.rt_compile_jit.{
   rt_jit_admit_surface_smoke,
   rt_jit_compile_or_fetch,
   rt_jit_engine_new,
   rt_jit_resolve_call_args,
 };
-
 import driver.rt_compile_jit.invoke.{
   classify_zir_family_type,
   classify_zir_seq_type,
   extract_module_param_types,
   host_default_target,
 };
-
 import driver.rt_compile_jit.surface.{parse_and_admit_compile_expr};
-
 import driver.s2_core.types.{OptStats, port_caps_deny_all};
-
 import driver.skills.{extract_doc_fences, get_skill_topic, render_skill_slice, render_skills_list};
-
 import driver.test_runner.{
   TestCaseOutcome,
   TestDeclSpec,
@@ -97,21 +77,13 @@ import driver.test_runner.{
   build_test_harness,
   summarize_test_outcomes,
 };
-
 import hash.digest.{digest_zero};
-
 import hash.hasher.{hasher_hash_str};
-
 import resolve.pins.{pin_file_new};
-
 import resolve.pins_hash.{PackageByteEntry};
-
 import span.types.{BytePos, FileId, span_new, span_synthetic};
-
 import verify.cert.{LinearWitness};
-
 import verify.linear.{Combine, FarkasCert, LinearIneq, LinearProblem, LinearTerm};
-
 import zir.ir.{zir_module_new};
 
 /// Differential probe exercising `pin_ops`, `pin_workflow`, `pipeline`, `port_replay`, and `replay_host`.

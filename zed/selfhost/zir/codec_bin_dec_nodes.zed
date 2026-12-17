@@ -14,25 +14,15 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u32,
   bin_reader_read_u8,
 };
-
 import zir.codec_bin_wire.{checked_u32};
-
 import zir.error.{CodecError};
-
 import zir.intrinsics.{intrinsic_from_u16};
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PrimOp, id_span_new};
-
 import zir.par_bool.{read_par_bool_bin};
-
 import zir.par_fork_codec.{read_dag_schedule_bin, read_par_fork_bin};
-
 import zir.par_fork_codec_bin.{read_region_pool_ids};
-
 import zir.prim_meta.{prim_from_simple_tag};
-
 import intern.interner.{SymId};
 
 /// Reads the node table and appends nodes, spans, and their value pool entries to [m].

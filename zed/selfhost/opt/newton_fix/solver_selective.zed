@@ -18,11 +18,8 @@ import opt.newton_fix.poly.{
   poly_expr_new,
   poly_system_validate,
 };
-
 import opt.newton_fix.poly_ops.{poly_term_eval_at};
-
 import opt.newton_fix.semiring.{SemiVal};
-
 import opt.newton_fix.semiring_ops.{
   fill_semi,
   get_semi,
@@ -31,7 +28,6 @@ import opt.newton_fix.semiring_ops.{
   semi_zero,
   set_semi,
 };
-
 import opt.newton_fix.solver_heap.{
   IndexedMinHeap,
   heap_new,
@@ -39,9 +35,7 @@ import opt.newton_fix.solver_heap.{
   heap_push_or_decrease,
   is_strictly_better,
 };
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_bool, get_int, sort_dedup_ints};
 
 /// Flat 2-pass CSR waiter structure mapping each variable to the monomials waiting on it.

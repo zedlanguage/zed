@@ -5,7 +5,6 @@
 //! recursion.
 
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
 
 /// Null node index sentinel (`u32::MAX = 4294967295`).

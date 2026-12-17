@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_coll.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.ssa_flat_vec.{emit_array_get_flat_fast};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -19,9 +17,7 @@ import codegen.s3_core.clif_ir.{
   ir_iconst,
   unbox_from_word_ir,
 };
-
 import intern.interner.{SymId};
-
 import zir.ir_ids.{ValueId};
 
 /// Packs a list of [SsaVal]s as 16-byte `Word`s into a temporary stack slot, returning `(ptr, len)`.

@@ -3,39 +3,22 @@
 //! Mirrors: crates/zed-check/src/cone.rs
 
 import check.cone_walk.{collect_expr_preorder, collect_expr_resolutions};
-
 import check.diag.{E_TYPE_MISMATCH};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.tx_ops.{type_env_set_def_type, type_env_set_expr_type};
-
 import check.infer.{check_expr_iter};
-
 import check.s5a_core.bridge.{lower_type_to_edge_fact};
-
 import check.s5a_core.types.{CheckInputs, CheckMode, FnContext, FnSig, TypeEnv};
-
 import check.s5a_core.types_ops.{fn_context_default, resolved_view_overload};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.float_interval.{fiv_singleton};
-
 import domains.float_interval.carrier.{CanonFloat};
-
 import domains.interval.{iv_as_singleton};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId, OverloadSetId, Resolution};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{
   arena_atom,
   arena_f32_interval,
@@ -43,13 +26,9 @@ import types.arena_ctors.{
   arena_func,
   arena_int_singleton,
 };
-
 import types.arena_node.{TypeArena, TypeId, arena_bool_lit, arena_get, type_id_eq};
-
 import types.atoms.{without_atoms};
-
 import types.subtype.{arena_is_subtype};
-
 import zir.facts.{EdgeFact, Purity};
 
 /// Settled compile-time constant value mirroring `zed_zir::ConstVal`.

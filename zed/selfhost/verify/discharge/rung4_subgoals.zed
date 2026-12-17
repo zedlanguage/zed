@@ -5,13 +5,9 @@
 //! `build_functional_subgoals`, `build_validated_induction_subgoals`) 1-to-1.
 
 import intern.interner.{SymId, sym_id};
-
 import verify.discharge.expr_eq.{expr_list_contains, proof_expr_eq};
-
 import verify.discharge.expr_ops.{default_proof_expr, pe_binary, pe_call, pe_int, pe_var};
-
 import verify.discharge.expr_util.{collect_vars, combine_premises_goal, subst_expr};
-
 import verify.discharge.rung4_util.{
   IndCtx,
   IndSubgoals,
@@ -28,11 +24,8 @@ import verify.discharge.rung4_util.{
   widen_int_range_lo,
   widen_var_to_int,
 };
-
 import verify.discharge.types.{InductionHint, ObligationBinder};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
-
 import zir.arr.{contains_int};
 
 /// Optional guard expression passed into [build_reach_subgoals].

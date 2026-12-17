@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/env.rs (`TypedUnit` fields and every elaboration accessor).
 
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import check.s4_core.check_facets.{UnitRewrite};
-
 import check.s4_core.check_types.{
   AtomBubblePolicy,
   BlockForm,
@@ -28,7 +22,6 @@ import check.s4_core.check_types.{
   effect_table_new,
   pun_site_key,
 };
-
 import check.s4_core.plan_types.{
   CheckedJoinPlan,
   CheckedOrderPlan,
@@ -49,7 +42,6 @@ import check.s4_core.plan_types.{
   rec_unit_summary_new,
   scan_table_new,
 };
-
 import check.s4_core.util.{span_key};
 
 /// Immutable checking result produced for ZIR and kernel elaboration.

@@ -2,9 +2,7 @@
 //! (`PortCaps = []`).
 
 import consts.{WASM_EXT, WASM_FLAGS, WASM_HDR, WASM_SEC, WASM_TY_KIND, WASM_VAL};
-
 import leb128.{get_byte};
-
 import validate_mod_types.{
   WasmModMeta,
   decode_valtype_at,

@@ -7,17 +7,11 @@
 //! strictly in `O(V + E)` time.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import verify.fuse_check.index_base.{collect_child_regions, node_ins};
-
 import verify.fuse_check.index_edits.{EditBatch, InsertBefore, edit_batch_is_dead, edit_batch_resolve};
-
 import verify.fuse_check.zir_eq.{func_def_empty, region_empty, value_keypath_empty};
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
 
 /// Live value use-count and reachable region-mask pair returned by [compute_live_use_counts].

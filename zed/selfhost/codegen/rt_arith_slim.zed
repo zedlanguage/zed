@@ -7,23 +7,14 @@
 //! Mirrors: crates/zed-codegen/src/rt_arith_slim.rs
 
 import codegen.rt_arith.{int_to_word_sim};
-
 import codegen.rt_atoms.{user_atom_id_of};
-
 import codegen.rt_cmp.{eval_order_binary, is_rope, word_bool_rt, word_surface_eq, word_to_int_sim};
-
 import codegen.s2_core.abi.{AtomTable, f32_op_flag};
-
 import codegen.s2_core.clif.{SimHeap, sim_alloc, sim_get_slot, sim_inc_rc};
-
 import num.float.{f64_from_bits, f64_to_bits};
-
 import num.int.{int_add, int_mul, int_sub, int_to_zed};
-
 import num.int.ops.{int_div_euclid, int_rem_positive};
-
 import rt.word.{Word, word_as_f64_bits, word_atom};
-
 import rt.word_atoms.{tag_f64};
 
 /// Compact opcode constants and bit-mask constants for split binary primitive shims.

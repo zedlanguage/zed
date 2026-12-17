@@ -8,7 +8,6 @@
 //!   hard constraints, boundary totals, and canonical sorting in $O(V + E)$.
 
 import hash.digest.{Digest, digest_eq};
-
 import opt.rpc_cut.model.{
   RpcCutError,
   RpcCutPlan,
@@ -22,7 +21,6 @@ import opt.rpc_cut.model.{
   rpc_graph_validate,
   sat_add_u64,
 };
-
 import opt.rpc_cut.solver.{edge_hard_constraint_code, hard_constraint_error, side_eq};
 
 /// Validates a Client/Server boundary schema handshake digest pair (`design/05-05 §6.3`).

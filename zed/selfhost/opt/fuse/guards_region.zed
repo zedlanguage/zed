@@ -17,7 +17,6 @@ import opt.fuse.ir_util.{
   node_outs,
   read_edge_fact,
 };
-
 import opt.laws.guards.{
   is_pure_total_node,
   lambda_body_of,
@@ -25,15 +24,10 @@ import opt.laws.guards.{
   static_failure_atom,
   type_admits_atom,
 };
-
 import opt.laws.index.{ModuleIndex, idx_remap_of};
-
 import zir.arr.{contains_int, get_bool, get_int};
-
 import zir.hash.util.{default_func_def, default_node, default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ApplyTarget, PrimOp};
 
 /// $O(1)$ lookup of precomputed `fuse_region_cannot_fail` for region [root].

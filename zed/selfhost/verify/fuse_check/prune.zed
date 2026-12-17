@@ -4,14 +4,12 @@
 //! cascade-deleting pure definitions transitively orphaned by nodes marked dead in an `EditBatch`.
 
 import verify.fuse_check.index_base.{node_outs};
-
 import verify.fuse_check.index_edits.{
   EditBatch,
   edit_batch_is_dead,
   edit_batch_mark_dead,
   edit_batch_resolve,
 };
-
 import verify.fuse_check.prune_uses.{
   DecState,
   compute_live_use_counts,
@@ -19,17 +17,11 @@ import verify.fuse_check.prune_uses.{
   index_insertions_by_region,
   seed_dead_node_inputs,
 };
-
 import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases, find_multi_use_unique_values};
-
 import verify.fuse_check.zir_eq.{node_empty};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ValueDef, ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// State threaded through the main iterative orphan-pruning worklist loop.

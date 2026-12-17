@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_flat_field_load.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   box_to_word_ir,
@@ -18,9 +17,7 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import rt.heap_tags.{obj_tag_bytes_buf, obj_tag_bytes_slice, obj_tag_flat_f64, obj_tag_flat_i64};
-
 import rt.word_atoms.{tag_heap_ptr, tag_int};
 
 /// Byte offset of `BytesSliceBody::buf.tag` (`24`).

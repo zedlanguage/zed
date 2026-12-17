@@ -12,11 +12,8 @@ import driver.agent_json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.doc_site.extract.{DocModule, doc_item_kind_as_str, doc_item_sentinel, doc_module_sentinel};
-
 import driver.doc_site.links.{item_anchor_id, module_href_from_root};
-
 import driver.s1_core.text.{str_cmp};
 
 /// One row emitted into `assets/search_index.json`.

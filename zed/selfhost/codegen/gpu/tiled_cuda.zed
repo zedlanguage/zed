@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/gpu/tiled_cuda.rs
 
 import codegen.gpu.ozaki.{VerifiedOzakiCert};
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Multi-block tiled kernel emission parameters shared between CUDA and Vulkan GLSL 450.

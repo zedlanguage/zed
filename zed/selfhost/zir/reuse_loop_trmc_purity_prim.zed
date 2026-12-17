@@ -5,15 +5,10 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_trmc_purity.rs
 
 import zir.facts.{ZirType};
-
 import zir.ir.{ValueDef, ValueOrigin, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.rc_liveness.tree_build.{def_empty_node};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Returns `true` when node [nid] is a `#constVal` node holding an atom literal.

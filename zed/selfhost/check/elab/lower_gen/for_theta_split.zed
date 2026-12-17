@@ -4,21 +4,13 @@
 //! Mirrors body-split and fact helpers in: crates/zed-check/src/elab/lower_gen/for_theta.rs
 
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import check.elab.block_elab.stdio_push.{collect_stdio_push_ports, with_port_facts};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_expr_fact};
-
 import check.elab.lower_gen_for_ops.{ForBodyItem, for_rank_fact};
-
 import check.s4_core.util.{get_int_or};
 
 /// Uniformly split `for` comprehension body separating `while`/`until` guards, items, and tail.

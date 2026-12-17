@@ -2,42 +2,26 @@
 //! (`PortCaps = []`).
 
 import intern.interner.{interner_intern, interner_new};
-
 import kernel.error.{builtin_atoms_from_interner};
-
 import kernel.prim.{eval_prim_scalar};
-
 import kernel.prim_cast.{f64_bits_to_f32_bits};
-
 import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
-
 import kernel.type_test_dag.{is_acyclic_dag};
-
 import kernel.value_types.{val_arena_new, val_get, val_int};
-
 import num.float.{CANON_F32_NAN_BITS, canon_f64_get, canon_f64_new, canon_f64_to_bits};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
-
 import num.int.{DEFAULT_POW_MAX_BITS, int_from_zed, int_to_zed};
-
 import span.types.{span_synthetic};
-
 import stage.eval_ops.{parse_float_const};
-
 import stage.eval_r1_kernel.{
   eval_prelude_metered,
   int_arith_exceeds_bit_budget,
   pow_exceeds_bit_budget,
   synthetic_builtin_atoms,
 };
-
 import stage.eval_r1_table.{pure_fn_table_new};
-
 import stage.mix.eval_cast_const.{KernelPrimOutcome};
-
 import stage.mix.eval_kernel.{eval_static_prim_via_kernel};
-
 import stage.mix.map_fold.{
   static_const_map_contains,
   static_const_map_empty,
@@ -45,15 +29,10 @@ import stage.mix.map_fold.{
   static_const_map_remove,
   static_const_map_set,
 };
-
 import stage.p2_core.ast_util.{stage_resolved_view_empty};
-
 import stage.p2_core.limits.{stage_limits_default};
-
 import stage.spec.const_eval.{ConstEvalCtx, eval_spec_expr, spec_budget_new};
-
 import syntax.ast.{arena_alloc_expr, arena_new};
-
 import zir.ir_ops.{ConstVal};
 
 /// Named constants for IEEE-754 `f32` bit patterns and test parameters.

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_loop_vec_par_ir.rs
 
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val, clif_func_new};
-
 import codegen.ssa_loop_vec_par.{LoopIntElem, LoopVecParOp, loop_elem_simd_kind, simd_vec_lanes};
 
 /// Element byte width for 64-bit integer lanes (`i64`).

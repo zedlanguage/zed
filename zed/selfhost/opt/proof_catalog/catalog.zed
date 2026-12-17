@@ -11,11 +11,8 @@
 //! pass-coverage query; the digest is linear in the total byte length of the 18 entries.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import opt.proof_catalog.catalog_data.{unlock_entry_data};
-
 import opt.proof_catalog.types.{
   OptimizationUnlockId,
   ProofUnlockEntry,
@@ -23,9 +20,7 @@ import opt.proof_catalog.types.{
   optimization_unlock_index,
   static_proof_source_tag,
 };
-
 import opt.strategy.catalog.{passes_eliminated_by_zed, passes_simplified_by_zed};
-
 import opt.strategy.types.{ClassicalPassId, classical_pass_index, pass_complexity_tag};
 
 /// Canonical BLAKE3 domain tag for [proof_catalog_digest].

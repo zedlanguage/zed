@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/tls_tcp/crypto.rs
 
 import rt.codec_archive.{sha256_bytes};
-
 import rt.memo.framing.{push_le_bytes};
-
 import rt.word_atoms.{mask_u32};
 
 /// Low-byte mask (`0xFF`).

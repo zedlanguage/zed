@@ -19,17 +19,11 @@ import check.struct_import.collect.{
   scoped_struct_map_pop,
   step_collect_expr,
 };
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{DeclStruct, StructField, StructFieldImport};
-
 import syntax.ast.ids.{DeclId};
 
 /// Per-struct entry stored inside [UnitStructTable].

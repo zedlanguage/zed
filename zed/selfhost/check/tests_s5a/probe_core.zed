@@ -2,11 +2,8 @@
 //! `atom_split_policy`, `group_parse`, and `group_as_into`.
 
 import check.ad.{ad_classify, ad_tangent_space};
-
 import check.atom_bubble.{merge_operand_atoms, split_arg_atoms};
-
 import check.atom_split_policy.{conservative_bubble_all_atoms, has_any_atom_carrier};
-
 import check.call_bound.{
   CallBound,
   FnBodyAnalysis,
@@ -16,7 +13,6 @@ import check.call_bound.{
   static_frame_bytes,
   synthesize_call_and_memory_bounds,
 };
-
 import check.codec.{
   codec_class_meet,
   codec_class_rank,
@@ -30,9 +26,7 @@ import check.codec.{
   invertibility_meet,
   invertibility_rank,
 };
-
 import check.codec.compose.{check_codec_class_requirement, compose_codec_chain};
-
 import check.codec.offset.{
   OffsetSegment,
   layer_offset_affine,
@@ -41,43 +35,24 @@ import check.codec.offset.{
   offset_stack_new,
   offset_stack_push,
 };
-
 import check.codec.surface.{codec_surface_constructor};
-
 import check.codec.via.{PortStreamType, ViaViewCheck, check_port_via_codec};
-
 import check.compat.{check_session_check_expr, check_session_new};
-
 import check.group_as_into.{check_as_into_source};
-
 import check.group_parse.{parse_as_into_clause};
-
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.env_ops.{type_env_new};
-
 import check.s5a_core.types.{FnSig, ParamSig};
-
 import check.s5a_core.types_aux.{PortSpec};
-
 import check.s5a_core.types_ops.{resolved_view_empty};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, file_id_new, span_synthetic};
-
 import syntax.compat.{ExprBinary, compat_arena_alloc_expr, compat_arena_new};
-
 import types.arena.{ty_arena_new};
-
 import types.arena_ctors.{arena_atom, arena_morphism, arena_tuple};
-
 import types.arena_node.{TypeArena};
-
 import types.arena_ops.{ty_union};
-
 import types.print.{format_type};
 
 /// Probes `ad` differentiability classification and tangent-space synthesis.

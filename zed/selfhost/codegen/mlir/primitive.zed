@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/mlir/primitive.rs
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind, PrimOp};
 
 /// Error returned during MLIR lowering and pipeline planning.

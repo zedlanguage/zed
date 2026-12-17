@@ -7,35 +7,20 @@ import driver.doc_site.{
   doc_workspace_total_items,
   verify_doc_workspace_mem,
 };
-
 import driver.doc_site.assets.{build_search_index_json, search_js, style_css};
-
 import driver.doc_site.code_fmt.{format_zed_fence_code, highlight_zed_code};
-
 import driver.doc_site.discover.{discover_doc_sources_mem};
-
 import driver.doc_site.extract.{DocSiteConfig, doc_module_sentinel, extract_doc_module_source};
-
 import driver.doc_site.extract_sig.{extract_module_doc_lines};
-
 import driver.doc_site.latex.{render_latex_to_mathml};
-
 import driver.doc_site.latex_tables.{lookup_greek, tokenize_latex};
-
 import driver.doc_site.links.{LinkContext, bounded_levenshtein, link_index_build, link_index_resolve};
-
 import driver.doc_site.markdown.{parse_commonmark};
-
 import driver.doc_site.md_inline.{inlines_plain_text, is_valid_cross_link_target, parse_inlines};
-
 import driver.doc_site.parse_doc.{parse_zed_doc};
-
 import driver.doc_site.render.{render_index_page, render_module_page};
-
 import driver.doc_site.render_html.{HtmlRenderCtx, render_blocks_html, sanitize_link_url};
-
 import driver.doc_site.verify.{collect_runnable_zed_fences, format_doc_issue};
-
 import driver.s1_core.text.{dec_str};
 
 /// Renders [latex] to HTML5 MathML (`display` mode toggle) for byte-identical Rust-vs-Zed parity.

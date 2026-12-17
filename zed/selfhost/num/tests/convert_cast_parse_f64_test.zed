@@ -2,7 +2,6 @@
 //! exponents, overflow, and invalid inputs.
 
 import num.convert_cast.{parse_f64_str};
-
 import num.float.{f64_to_bits};
 
 /// Canonical IEEE-754 bit patterns for regression assertions.

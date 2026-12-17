@@ -11,7 +11,6 @@
 //! - [hvp_function] validates every intermediate and final module fail-closed.
 
 import intern.interner.{sym_id};
-
 import opt.ad_opt.builder.{
   AdBuilder,
   ad_builder_begin_function,
@@ -23,11 +22,8 @@ import opt.ad_opt.builder.{
   empty_zir_region,
   region_param_specs,
 };
-
 import opt.ad_opt.cleanup.{optimize_ad_module};
-
 import opt.ad_opt.rebuild.{copy_module_into_builder};
-
 import opt.ad_opt.revolve.{
   plan_revolve,
   plan_tape_strategy,
@@ -36,7 +32,6 @@ import opt.ad_opt.revolve.{
   revolve_num_forward_steps,
   simulate_revolve_plan,
 };
-
 import opt.ad_opt.types.{
   AdOptConfig,
   AdOptError,
@@ -49,23 +44,14 @@ import opt.ad_opt.types.{
   TapeStrategy,
   ad_opt_stats_new,
 };
-
 import span.types.{span_synthetic};
-
 import zir.ad_jvp.{jvp_function};
-
 import zir.ad_jvp.types.{JvpConfig, JvpResult, jvp_result_func_of};
-
 import zir.ad_vjp.{gradient_function};
-
 import zir.ad_vjp.types.{VjpResult, vjp_result_vjp_func_of};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir.{FuncDef, ZirModule, zir_edge_fact};
-
 import zir.validate.{validate_module};
 
 /// Returns a default empty `FuncDef` sentinel for safe out-of-bounds reads.

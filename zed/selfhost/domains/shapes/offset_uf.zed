@@ -4,9 +4,7 @@
 //! Mirrors `crates/zed-domains/src/shapes/offset_uf.rs` line-for-line in `DotAssign` Zed.
 
 import domains.shapes.errors.{ShapeAssign, ShapeWitness, witness_with_assignments};
-
 import domains.shapes.expr.{SizeVarId, size_var_display};
-
 import domains.units.ext_num.{int_to_dec};
 
 /// Weighted disjoint-set forest tracking exact affine offsets $x - y = c$.

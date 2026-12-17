@@ -6,11 +6,8 @@
 //! live in `verify.discharge.rung2_poly_bilinear`.
 
 import intern.interner.{SymId, sym_id};
-
 import verify.codec_int.{safe_shl};
-
 import verify.discharge.poly_core.{SparsePoly};
-
 import verify.discharge.rung2_poly_bilinear.{
   augment_nonneg_premises,
   build_bilinear_candidates,
@@ -18,9 +15,7 @@ import verify.discharge.rung2_poly_bilinear.{
   check_single_candidates,
   extract_base_nonneg,
 };
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr};
-
 import zir.arr.{get_int, sort_ints};
 
 /// Outcome of [collect_nonneg_premises], either collected non-negative polynomials or the predicted

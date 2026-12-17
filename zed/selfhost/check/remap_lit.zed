@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/remap_lit.rs
 
 import check.lit.{eval_const_int, unescape_string_lit};
-
 import check.s5b_core.env.{TypeEnv};
-
 import check.s5b_core.types_base.{StructInfo};
-
 import check.witness.{InjectivityCertificate, cert_from_witness, collect_injective_annots};
-
 import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo};
-
 import domains.injective.types.{
   CollisionCounterexample,
   FacetProofGrade,
@@ -20,35 +15,20 @@ import domains.injective.types.{
   WitnessVal,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{trivial_identity_witness};
-
 import domains.interval.{iv_at_least, iv_closed, iv_hi, iv_lo};
-
 import ds.id.{int_to_str};
-
 import hash.hasher.{hasher_hash_str};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_ctors.{arena_atom, arena_int_interval, arena_int_singleton};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
 
 /// Bit shift for little-endian byte 1.

@@ -9,31 +9,18 @@
 //! `zir.rc_verify.base` and `zir.rc_verify.query` to break the Rust import cycle.
 
 import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_borrow.{BorrowPlan, value_needs_rc};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError};
-
 import zir.rc_outcomes_map.{compute_callee_restitute_map_with_calls};
-
 import zir.rc_outcomes_types.{ModuleOutcomes};
-
 import zir.rc_verify.base.{VerifyExt, int_list_contains, rest_err};
-
 import zir.rc_verify.query.{outer_live_contains};
-
 import zir.rc_verify_ext.owned_fwd.{record_else_owned_fwd};
-
 import zir.rc_verify_dismantle.shells.{record_else_outer_shell};
-
 import zir.rc_verify_restitute.{verify_gamma_restitutions_ext};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Result of a step that updates the verifier tables.

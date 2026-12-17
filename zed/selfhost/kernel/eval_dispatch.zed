@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-kernel/src/eval_dispatch.rs
 
 import intern.interner.{SymId};
-
 import kernel.coll_store.{coll_store_pbytes_root, coll_store_pvec_root};
-
 import kernel.error.{KernelError, opt_val_none, opt_val_some};
-
 import kernel.eval_frames.{break_to_outcome};
-
 import kernel.eval_gen.{step_eval_generator};
-
 import kernel.eval_hooks.{
   EvalBreakOutcomeRes,
   EvalHooks,
@@ -24,42 +19,26 @@ import kernel.eval_hooks.{
   call_eval_family_prim,
   call_eval_prim_coll_r3,
 };
-
 import kernel.eval_par_fork.{start_dag_schedule, start_par_fork};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
-
 import kernel.eval_types.{EvalBreak, Frame};
-
 import kernel.family_mat.{materialize_finite_lazy_deep, normalize_key_if_lazy};
-
 import kernel.family_ops.{is_contiguous_int_interval};
-
 import kernel.fix_tx.{
   session_fix_pending_atom,
   session_in_fix_discovery,
   session_lookup_var,
   value_contains_fix_pending,
 };
-
 import kernel.lineage_hooks.{opt_term_id_none, opt_term_id_some};
-
 import kernel.prim.{eval_prim_scalar};
-
 import kernel.pseq.{pseq_get};
-
 import kernel.term.{ParBoolOp, Term, term_get};
-
 import kernel.term_prim.{Prim, prim_is_coll_prim, prim_is_r3_prim};
-
 import kernel.value_coll_sort.{val_family_get};
-
 import kernel.value_ord.{value_has_lazy};
-
 import kernel.value_types.{TermId, ValArena, ValId, int_range_contains_int, val_get, val_is_atom};
-
 import num.int.{int_from_zed};
-
 import num.int.convert.{int_to_i64};
 
 /// `par_bool` step tag: continue scanning operands.

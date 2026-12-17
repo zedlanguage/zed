@@ -13,15 +13,10 @@
 //! - Missing positions use [no_use_pos], the Zed image of the Rust `usize::MAX` sentinel.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import opt.fuse.guards.{is_node_directly_impure};
-
 import opt.fuse.ir_util.{collect_child_regions, node_ins, value_def_region};
-
 import zir.arr.{get_bool, get_int, slice_ints};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{ZirModule};
 
 /// One pending action of the iterative region-tree walk (`HorizFrame`).

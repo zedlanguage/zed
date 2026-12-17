@@ -5,7 +5,6 @@
 //! `packing_stride.zed`.
 
 import domains.injective.eval.{default_witness_vec, pick_int_in_domain, pick_two_ints_with_diff};
-
 import domains.injective.eval_verify.{
   constant_collision,
   dropped_or_refuse,
@@ -13,7 +12,6 @@ import domains.injective.eval_verify.{
   set_witness_at,
   verify_collision_pair,
 };
-
 import domains.injective.types.{
   CheckMode,
   InjectivityOutcome,
@@ -25,17 +23,13 @@ import domains.injective.types.{
   check_mode_wants_collision,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{
   opt_domain_refusal_none,
   opt_domain_refusal_some,
   refusal_invalid_constraint,
 };
-
 import domains.shapes.ext_dom.{iv_hi, iv_lo};
-
 import domains.shapes.ext_dom_int.{IntDomain, idom_contains};
-
 import domains.units.ext_num.{floor_div, gcd, rem_euclid};
 
 /// Constructs a proven Catalog Entry 6 (`#contiguousMod`) witness for [modulus].

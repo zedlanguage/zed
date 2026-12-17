@@ -8,23 +8,14 @@
 //! round consumes at least one operator token, so the loop is linear in the tokens of the expression.
 
 import span.types.{Span};
-
 import syntax.token.{Token, TokenKind};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp, bin_op_as_str};
-
 import syntax.ast.expr.{ExprBinary, ExprUnary};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{bump, current, eat, enter_depth, leave_depth, peek, prev_span};
-
 import syntax.parser.core_ops.{bp_add, bp_and, bp_eq, bp_mul, bp_or, bp_prefix, bp_rel, par_bool_op};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.expr_special.{
   alloc_expr,
   bp_allowed,

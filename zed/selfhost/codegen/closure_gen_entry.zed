@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/closure_gen_entry.rs
 
 import codegen.s3_core.abi.{AtomTable, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -18,9 +17,7 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
-
 import codegen.ssa_share.{
   ShareLowerIndex,
   share_is_atomic,
@@ -28,11 +25,8 @@ import codegen.ssa_share.{
   share_rc_dec_for_flag,
   share_rc_inc_for_flag,
 };
-
 import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_int, tag_unit};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Drops a slice of direct SSA `(tag_reg, pay_reg)` words without allocating a stack slot.

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-opt/src/r3_cov_opt_tests.rs
 
 import intern.interner.{SymId};
-
 import opt.fuse.types.{FusePassResult};
-
 import opt.laws.types.{LawPassResult};
-
 import opt.lib.{OptError};
-
 import span.types.{Span, span_synthetic};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -22,7 +17,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{
   builder_emit_const,
   builder_emit_else_handle,
@@ -33,17 +27,11 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_theta,
 };
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{RegionKind, ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, OptRegionId, PortOp, PrimOp};
-
 import zir.keypath.{ValueKeyPath};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Module builder wrapper tracking whether every builder call succeeded.

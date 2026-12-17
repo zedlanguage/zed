@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-driver/src/live_patch/txn.rs (`design/05-08 §4`).
 
 import driver.live_patch.code_table.{LiveCodeTable, code_table_resolve_callable, verify_patch_authority};
-
 import driver.live_patch.diff.{SlotEdit};
-
 import driver.live_patch.migrate.{SchemaMigratePlan};
-
 import driver.live_patch.reconcile.{LiveValueStore};
-
 import driver.live_patch.types.{FnSlotId, LiveHeapState, LivePatchCap, LivePatchError, ValId};
-
 import zir.arr.{get_int};
 
 /// Record migration request pair `(val_id, plan)` inside a live patch transaction.

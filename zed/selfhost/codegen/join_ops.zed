@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/join_ops.rs
 
 import codegen.s1_core.clif_ir.{ClifSignature, ClifType, clif_sig_sysv};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.remap.{EmptyLevelPolicy, NodeRemapInfo, ZirRemapOp};
 
 /// Discard flag bit indicating top-down prefix-closed filtering (`1`).

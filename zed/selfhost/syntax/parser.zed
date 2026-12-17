@@ -8,25 +8,15 @@
 //! is linear in the token count: every top-level iteration consumes at least one token.
 
 import span.types.{FileId};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.dot_assign_arena.{arena_set_linked_prelude_start};
-
 import syntax.error.{SyntaxError};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.parser.core.{Parser, parser_new, parser_new_with_mode};
-
 import syntax.parser.core_cursor.{at_eof, bump, current, error_unexpected};
-
 import syntax.parser.wire.{parse_hooks};
 
 /// Output of parsing a Zed module.

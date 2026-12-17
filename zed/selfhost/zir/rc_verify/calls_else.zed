@@ -8,19 +8,12 @@
 //! there is no default arm, by an unhandled-drop entry in the published call site.
 
 import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError, rc_plan_moved_outer_values, rc_plan_region};
-
 import zir.rc_verify.base.{RcCheck, VerifyExt, int_list_contains, rest_err, verify_ext_is_else_owned_fwd};
-
 import zir.rc_verify.query.{else_shell_body_dst_is};
-
 import intern.interner.{SymId, sym_id, sym_id_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// The `ElseHandle` whose body result is a restituted call (Rust `ElseCallOwner`).

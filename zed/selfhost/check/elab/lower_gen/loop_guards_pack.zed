@@ -4,17 +4,11 @@
 //! Mirrors packed helpers in: crates/zed-check/src/elab/lower_gen/loop_guards.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.stdio_push.{ensure_zir_port_state, seed_region_ports};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -23,15 +17,10 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.unpacked.{int_const_fact};
-
 import check.elab.lower_gen_loop_ops.{emit_array_set};
-
 import check.s4_core.plan_types.{GenLoopPlan};
-
 import check.s4_core.util.{get_int_or, set_int_at};
-
 import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Packed carried-state `steps` slot index (`[t, steps, gen, locals, frames, hist, broke, fail, ports...]`).

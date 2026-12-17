@@ -14,9 +14,7 @@ import syntax.consts.{ASCII_DIGIT_0, ASCII_DIGIT_9, ASCII_EQ, ASCII_HASH, ASCII_
 local ASCII_UPPER_L = 76;
 
 import syntax.peg.parse_cursor.{is_ident_char, is_ident_start};
-
 import syntax.peg.parse_expr.{parse_expr_str};
-
 import syntax.peg.types.{
   PegAlt,
   PegErrorSyntax,

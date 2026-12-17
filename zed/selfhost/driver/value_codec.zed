@@ -6,11 +6,8 @@
 //! `str`, `bytes`, `atom`, `tuple`, `record`, `map`).
 
 import diag.text_util.{json_quote_str};
-
 import driver.s2_core.text.{uint_to_hex_padded};
-
 import driver.s2_core.types.{DriverError};
-
 import driver.value_codec_typed.{
   decode_range_body,
   values_bit_identical,
@@ -18,23 +15,14 @@ import driver.value_codec_typed.{
   write_interval_set_surface,
   write_range_surface,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import kernel.value_types.{ClosedI64, FamilyEntry, IntRange, RecordEntry, ValArena, ValId, val_get};
-
 import num.float.{canon_f64_to_bits};
-
 import num.float.display.{canon_f64_to_string};
-
 import num.int.{int_as_small, int_to_string};
-
 import num.rat.{rat_den, rat_num};
-
 import resolve.deps.text.{byte_hex, int_to_str};
-
 import rt.heap_coll.{RangeBody, range_flag_inclusive, range_flag_open};
-
 import rt.heap_tags.{
   obj_tag_array,
   obj_tag_flat_f64,
@@ -43,7 +31,6 @@ import rt.heap_tags.{
   obj_tag_pvec_root,
   obj_tag_tuple,
 };
-
 import zir.arr.{get_int};
 
 /// Runtime range body mirroring `zed_rt::RangeBody` for surface formatting.

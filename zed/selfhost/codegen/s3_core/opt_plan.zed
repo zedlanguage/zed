@@ -1,11 +1,8 @@
 //! Proof-driven optimization plan boundary types shared across Shard 3 modules.
 
 import codegen.s3_core.abi.{ValRepr};
-
 import zir.facts.{DomainSummary};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Scalar constant known statically during lowering (`zed_codegen::ConstScalar`).

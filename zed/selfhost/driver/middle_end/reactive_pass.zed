@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/middle_end/reactive_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.reactive_hoist as hoist;
-
 import driver.middle_end.reactive_plan.{
   ChangeStratum,
   ReactiveAction,
@@ -13,9 +12,7 @@ import driver.middle_end.reactive_plan.{
   plan_reactivity,
   wave_root_spec_default,
 };
-
 import driver.middle_end.reactive_port.{plan_port_retention};
-
 import driver.middle_end.reactive_port_types.{
   PortRetentionPlan,
   PortRetentionProfile,
@@ -30,23 +27,14 @@ import driver.middle_end.reactive_port_types.{
   port_stratum_join,
   port_stratum_min,
 };
-
 import driver.s2_core.text.{str_starts_with_at};
-
 import driver.s2_core.types.{DriverError};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Re-exported RVSDG hoist plan type.

@@ -13,15 +13,10 @@
 //! multiplication row.
 
 import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
-
 import num.int.{int_bit_len};
-
 import num.rat.{Rat, rat_add, rat_is_zero, rat_mul, rat_neg, rat_one, rat_sub};
-
 import opt.symbolic.poly_map.{MonoRatMap, PolyTerm, mrmap_add_checked, poly_term_empty, sort_poly_terms};
-
 import opt.symbolic.poly_mono.{mono_checked_mul, mono_cmp_grlex_desc, mono_factor_empty, mono_one, mono_var};
-
 import opt.symbolic.types.{
   SymRefusal,
   WorkBudget,

@@ -13,13 +13,9 @@ import check.erased.model.{
   erased_layout_compute_runtime_digest,
   erased_sym_str,
 };
-
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_ty};
 
 /// Input field row for [build_erased_layout_plan].

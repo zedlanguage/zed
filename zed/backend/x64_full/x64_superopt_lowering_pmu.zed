@@ -1,11 +1,8 @@
 //! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for `zed/backend/x64_full/` §6.1 & §10.5 lowering.
 
 import clever_opt.{x64_op_is_pure_trap_free};
-
 import ir.{IR};
-
 import isa_tiers.{isa_o1_tier_doit_probe};
-
 import pipeline.{build_scaling_cfg, compile_cfg_to_elf_len};
 
 /// Benchmark sizing constants.

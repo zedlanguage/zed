@@ -4,35 +4,20 @@
 //! Mirrors: crates/zed-check/src/remap.rs
 
 import check.remap_filter.{CallbackInput, check_discard_op, check_map_op, check_remap_callback};
-
 import check.remap_lit.{CollShape, extract_collection_shape, synthesize_widening_cert, wrap_atoms};
-
 import check.remap_ops.{check_image_op, check_inverse_op, check_rekey_op};
-
 import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag};
-
 import check.s5b_core.env.{TypeEnv};
-
 import check.s5b_core.types_base.{RemapPlan, ResolvedCallArg};
-
 import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_bounded_morphism};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import zir.remap.{ZirClassesMode};
 
 /// Resolved collection/remap operation kind recorded per checked expression.

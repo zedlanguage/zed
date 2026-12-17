@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-driver/src/agent_handles.rs
 
 import driver.agent_handles_fmt.{describe_decl, format_decl_interface_detail};
-
 import driver.agent_json.{hash_framed_str};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.sort.{sort_str_idx, sort_strs};
-
 import driver.s1_core.text.{
   dec_str,
   is_ascii_hex,
@@ -21,19 +17,12 @@ import driver.s1_core.text.{
   str_to_lower_ascii,
   str_trim,
 };
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import span.source_file.{SourceFile};
-
 import span.types.{Span, byte_pos_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.format.{format_module};
 
 /// ASCII control byte constants for NUL-framed keys and LF/CR line splitting.

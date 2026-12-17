@@ -6,15 +6,10 @@
 //! which Rust re-exports from this file, lives in `syntax.ast.gen_walk`.
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import span.source_file.{utf8_byte_slice};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.consts.{ASCII_SQUOTE};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Returns the unprimed base spelling of a name that ends with `'` and has a non-empty base.

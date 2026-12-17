@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-stage/src/residual_regions.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.builder.{ModuleBuilder, builder_create_region};
-
 import zir.error.{ZirError};
-
 import zir.builder_emit.{
   builder_emit_else_handle,
   builder_emit_gamma,
@@ -20,17 +15,11 @@ import zir.builder_emit.{
   builder_emit_par_bool,
   builder_emit_theta,
 };
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{RegionKind, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, ParBoolOp};
-
 import stage.residual_fold_eval.{fold_cache_topo_vec};
-
 import stage.residual_nodes.{
   ElseFinish,
   GammaFinish,
@@ -48,7 +37,6 @@ import stage.residual_nodes.{
   rw_record_node_outs,
   rw_val_const,
 };
-
 import stage.residual_topo.{mark_dead_region_subtree_pruned, param_specs_for};
 
 /// Updates path-sensitive branch-truth assumption for SSA value [value] on [rw].

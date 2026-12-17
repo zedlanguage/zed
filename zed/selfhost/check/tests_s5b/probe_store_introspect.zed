@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/lib.rs
 
 import check.intrinsics.query_walk.{unquote_string_lit};
-
 import check.introspect.{
   introspect_check_generic,
   introspect_classify_double_colon,
@@ -12,13 +11,9 @@ import check.introspect.{
   introspect_shape,
   introspect_values,
 };
-
 import check.introspect.generic.{ArmCheckResult, IntrospectiveGenericDef, IntrospectiveInstantiation};
-
 import check.introspect.shape.{introspect_meta_empty};
-
 import check.store_schema.{store_check_binding, store_check_migration, store_validate};
-
 import check.store_schema.types.{
   MigrationPlan,
   MigrationStep,
@@ -27,19 +22,12 @@ import check.store_schema.types.{
   StoreColumnSpec,
   VersionedStoreSchema,
 };
-
 import domains.interval.{iv_from_i64};
-
 import ds.id.{int_to_str};
-
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import types.arena.{ty_arena_new};
-
 import types.arena_ctors.{arena_int_interval, arena_tuple};
-
 import types.facet.{facet_registry_with_prelude};
 
 /// Probes `store_validate` and `store_check_binding` on a valid Postgres schema and a live-URI rejection.

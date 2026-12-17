@@ -7,9 +7,7 @@
 //! the records here lets the declaration types import them without an import cycle.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId, TypeId};
 
 /// Payload of `#bound` in [IndexKey]: a quantified key `name in iter`.

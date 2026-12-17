@@ -5,9 +5,7 @@
 //! Split from `zir.share_graph_walk` to keep each unit under 500 lines.
 
 import zir.ir.{ZirModule, zir_node_outputs};
-
 import zir.ir_ops.{OptRegionId};
-
 import zir.share_graph_walk.{
   ChildRegionEdge,
   OptFuncId,
@@ -18,11 +16,8 @@ import zir.share_graph_walk.{
   ShareLambdaInfo,
   WalkResult,
 };
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_bool, get_int, set_opt_int};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Builds `n` copies of `#none` for an optional-id array.

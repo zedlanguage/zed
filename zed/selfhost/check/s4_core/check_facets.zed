@@ -5,21 +5,13 @@
 //! crates/zed-check/src/ports_consume.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.int.{Int};
-
 import num.rat.{Rat};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg, FieldUpdate};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId};
-
 import zir.validate_ports.consume_types.{MustConsumeSpec};
 
 /// Flat arena node representing a grouped prefix tree for `base with { path = expr, ... }`.

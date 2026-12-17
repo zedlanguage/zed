@@ -6,37 +6,21 @@
 //! and splicing into the target function slot.
 
 import driver.s2_core.types.{DriverError};
-
 import zir.ad_jvp.shared.{JvpMathCatalog};
-
 import opt.symbolic.arena.{SymArena, sym_arena_new};
-
 import opt.symbolic.assumptions.{BinderAssumptions};
-
 import opt.symbolic.bool_anf.{anf, collect};
-
 import opt.symbolic.bool_nf.{cnf, dnf};
-
 import opt.symbolic.bool_nnf.{nnf};
-
 import opt.symbolic.deriv.{derivative};
-
 import opt.symbolic.poly_expand.{expand};
-
 import opt.symbolic.simplify.{simplify};
-
 import opt.symbolic.types.{SymRefusal, laws_reals, laws_strict_ieee, refusal_is_err, work_budget_default};
-
 import opt.symbolic.zir.{ZirSymBundle, from_zir_region_with_math};
-
 import opt.symbolic.zir_lower.{to_zir_region_with_math};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.linalg_ad_meta.{ZirAdSite};
-
 import zir.ad_splice.{splice_func_no_compact_seeded};
 
 /// Symbolic algebra lowering variant dispatched by [lower_symbolic_site_real].

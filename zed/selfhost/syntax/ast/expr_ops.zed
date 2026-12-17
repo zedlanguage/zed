@@ -8,9 +8,7 @@
 //! the declaration types, which need [CallArg] and [Param] while `Expr` needs the annotation type.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId, PatId, TypeId};
 
 /// Unary prefix operator.

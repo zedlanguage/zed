@@ -13,11 +13,8 @@
 //! ```
 
 import types.arena_node.{TypeArena};
-
 import types.dnf.indices.{raw_ids};
-
 import types.empty.fn_goals.{arrow_self_empty_goal, arrow_sub_goal, single_arrow_goal};
-
 import types.empty.goal.{
   GoalPool,
   PoolGoal,
@@ -31,11 +28,8 @@ import types.empty.goal.{
   work_push_node,
   work_push_val,
 };
-
 import types.error.{refusal_compound_dnf_cross_product};
-
 import types.empty.goal_build.{goal_any_rev};
-
 import types.empty.states.{ArrowSig, FnDisjState, arrow_sig_new, fn_work_new};
 
 /// Negative function literals indexed for the scheduling rules.

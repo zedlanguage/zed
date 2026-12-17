@@ -4,19 +4,12 @@
 //! continuation stack (`O(1)` native call stack, zero recursion) with fail-closed step and depth budgets.
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import span.types.{span_int_to_dec};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_item.{DeclFunction};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import stage1_driver.const_eval.{unwrap_decl_annots};
-
 import stage1_driver.types.{parse_int_lit_signed};
 
 /// Maximum evaluation steps per test or `main()` invocation (prevents non-termination).

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/loop_gen_exec_par.rs
 
 import codegen.loop_gen_body.{LoopGenError};
-
 import codegen.loop_gen_emit.{CompiledLoopKernel};
-
 import codegen.loop_gen_ref.{
   eval_edit_distance_ref,
   eval_parallel_patch_body_ref,
@@ -13,7 +11,6 @@ import codegen.loop_gen_ref.{
   eval_stencil_2d_ref,
   eval_wavefront_2d_body_ref,
 };
-
 import codegen.s2_core.bits.{fits_i64};
 
 /// Executes 2D 5-point heat-diffusion stencil using a validated horizontal `[1, 2, 1]` stencil kernel.

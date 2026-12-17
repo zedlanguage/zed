@@ -15,11 +15,8 @@ import codegen.match_plan.range.{
   scrutinee_source_eq,
   unwrap_close_guard,
 };
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
 
 /// Matched predicate structure for one arm of a decision chain.

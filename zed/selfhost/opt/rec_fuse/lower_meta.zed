@@ -10,13 +10,9 @@
 //! - Region-scoped aliases whose target region was eliminated drop cleanly (reverting to `#shared`).
 
 import ds.id.{fill_ints, set_int};
-
 import opt.rec_fuse.analyze_helpers.{collect_children};
-
 import opt.rec_fuse.builder_ext.{opt_emitter_attach_keypath, opt_emitter_attach_remap, opt_emitter_finish};
-
 import opt.rec_fuse.types.{RecFuseError};
-
 import opt.rec_fuse.zir_ops.{
   opt_int_at,
   pop_int,
@@ -28,17 +24,11 @@ import opt.rec_fuse.zir_ops.{
   rf_node_inputs,
   rf_node_outputs,
 };
-
 import opt.rec_fuse_builder.{OptCloneScratch, OptEmitter};
-
 import zir.arr.{OptInt, contains_int, get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.keypath.{KeyStep, ValueKeyPath, keypath_from_steps};
 
 /// Remaps [kp] through [vmap], returning `#none` if any referenced value was elided (`remap_kp_opt`).

@@ -14,17 +14,11 @@ import zir.theta_codec_ty.{
   reader_read_u64,
   reader_read_u8,
 };
-
 import zir.theta_validate.{ThetaError};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher};
-
 import zir.patch.{DynamicPatchSpec, PatchEditKind, PatchPlan};
-
 import zir.patch_validate.error.{PatchPlanError, PatchUnitRes};
-
 import zir.arr.{OptInt};
 
 /// Optional per-entity alpha digest (`Option<Digest>`).

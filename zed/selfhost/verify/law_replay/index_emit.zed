@@ -6,21 +6,13 @@
 //! `collect_prim_nodes`, `collect_theta_nodes`, `node_span`, and `set_region_results`.
 
 import span.types.{Span};
-
 import verify.law_replay.index_batch.{ReplayBatch};
-
 import verify.law_replay.keypath.{EmitSite, empty_span};
-
 import verify.law_replay.prim_eq.{prim_op_eq};
-
 import zir.arr.{concat_ints};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
 
 /// Result returned when emitting a multi-output RVSDG node via [replay_batch_emit_node].

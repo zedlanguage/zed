@@ -12,9 +12,7 @@ import driver.live_patch.types.{
   live_heap_release,
   live_heap_retain,
 };
-
 import resolve.deps.text.{int_to_str};
-
 import zir.arr.{get_str};
 
 /// Structural record field specification for deterministic [SchemaMigratePlan].

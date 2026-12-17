@@ -11,7 +11,6 @@ import intern.error.{
   intern_error_eq,
   intern_error_symbol_table_full,
 };
-
 import intern.interner.{
   InternerIter,
   StringInterner,
@@ -40,7 +39,6 @@ import intern.interner.{
   sym_id_from_index,
   sym_id_raw,
 };
-
 import intern.rolling.{
   PrefixHash,
   hash_folded,
@@ -53,7 +51,6 @@ import intern.rolling.{
   prefix_hash_new,
   prefix_hash_swap_adjacent,
 };
-
 import intern.spelling.{
   SpellingIndex,
   spelling_index_clear,
@@ -72,7 +69,6 @@ import intern.spelling.{
   spelling_index_suggest_typos,
   spelling_index_with_capacity,
 };
-
 import intern.spelling.buckets.{
   checked_node_budget,
   spelling_key_del,
@@ -80,7 +76,6 @@ import intern.spelling.buckets.{
   spelling_key_exact,
   spelling_key_folded,
 };
-
 import intern.spelling.rank.{
   MatchKind,
   SeenSyms,
@@ -95,7 +90,6 @@ import intern.spelling.rank.{
   top_matches_new,
   top_matches_push,
 };
-
 import intern.spelling.scope.{
   SpellingScope,
   spelling_scope_bind,
@@ -112,7 +106,6 @@ import intern.spelling.scope.{
   spelling_scope_suggest_typos,
   spelling_scope_with_capacity,
 };
-
 import intern.sym_map.{
   SymMap,
   SymMapIter,
@@ -140,7 +133,6 @@ import intern.sym_map.{
   sym_str_map_insert,
   sym_str_map_new,
 };
-
 import intern.sym_set.{
   SymSet,
   SymSetIter,

@@ -5,11 +5,8 @@
 //! (`!repair.edits.is_empty()`) and `A1-20` per-diagnostic deduplicated headline storage.
 
 import diag.model.{DiagCode, DiagDoc};
-
 import diag.render_json.{render_repair_json};
-
 import diag.render_sections.{format_line_col};
-
 import diag.repair.{
   RepairOption,
   RepairSafety,
@@ -17,11 +14,8 @@ import diag.repair.{
   repair_safety_as_str,
   repair_safety_le,
 };
-
 import diag.sanitize.{sanitize_inline};
-
 import span.source.{SourceMap, source_map_get};
-
 import diag.text_util.{diag_int_dec, json_quote_str};
 
 /// Single eligible verified repair entry within a [DiagnosticFixPlan].

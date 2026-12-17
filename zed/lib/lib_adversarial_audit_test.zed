@@ -1,7 +1,6 @@
 //! Adversarial audit regression tests for `zed/lib/dataframe/` and `zed/lib/math.zed` (`PortCaps = []`).
 
 import dataframe.io_tensor.{IotMatrix, iot_cov_or_corr, iot_ols_fit, iot_zscore};
-
 import math.{abs_f64, exp_det_f64, sin_det_f64, sqrt_newton_f64};
 
 /// Audit: `iot_zscore`, `iot_cov_or_corr`, and `iot_ols_fit` must fail closed on `NaN` and `+Inf` inputs.

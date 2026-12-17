@@ -3,7 +3,6 @@
 //! `tree_shake.model`.
 
 import libzed.core.ds as lds;
-
 import tree_shake.model.{
   TsEquivArm,
   TsFunc,

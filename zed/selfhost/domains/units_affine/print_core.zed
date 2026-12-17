@@ -6,17 +6,11 @@
 //! without circular imports.
 
 import domains.units.ext_intern.{StringInterner, SymId, interner_resolve, str_cmp};
-
 import domains.units.ext_num.{div_euclid, int_to_dec, rem_euclid, str_join_balanced};
-
 import domains.units.ext_rat.{Rat, rat_abs, rat_is_int, rat_is_one, rat_is_pos, rat_zero};
-
 import domains.units.registry.{UnitRegistry, reg_axis_name, reg_resolved_by_axis};
-
 import domains.units.types.{Unit, UnitAxisId, opt_sym_eq, unit_is_dimensionless_unkinded};
-
 import domains.units.vec.{UnitVec, UnitVecEntry, uvec_as_single_axis, uvec_is_one};
-
 import domains.units_affine.types.{log_fn_name};
 
 /// One display factor `(name, positive_exp)` sorted lexicographically by Unicode code-point order.

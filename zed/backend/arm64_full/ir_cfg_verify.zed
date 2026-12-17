@@ -2,7 +2,6 @@
 //! `$O((N + E) \log B)` Fenwick-tree `@cryptosafe` path-sensitive wipe checking (`PortCaps = []`).
 
 import ir_cfg_dom.{CfgDomInfo, build_cfg_dom, dom_blk, dom_inst};
-
 import ir_consts.{
   IR_OP,
   IR_INTRIN_ID,
@@ -15,9 +14,7 @@ import ir_consts.{
   ir_op_is_shift,
   ir_op_is_void_res,
 };
-
 import isa_tiers.{fill_i, gi, set_i};
-
 import phi_moves.{ir_op_uses_mask};
 
 build_cfg_dom_info(

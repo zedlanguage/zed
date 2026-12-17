@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-opt/src/stream_bridge/lower.rs, crates/zed-opt/src/stream_bridge/lower_emit.rs.
 
 import intern.interner.{sym_id};
-
 import opt.stream_bridge.{
   BridgeRejectReason,
   StreamBridgeChain,
@@ -18,9 +17,7 @@ import opt.stream_bridge.{
   StreamTerminalOp,
   analyze_stream_bridge,
 };
-
 import span.types.{Span, span_synthetic};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -30,15 +27,10 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim, builder_emit_return, builder_emit_theta};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.stream_ir_ops.{StreamFoldOp, StreamMapOp, StreamPredOp};
 
 /// Named constants used by the single-`Theta` lowering and fused evaluator.

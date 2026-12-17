@@ -5,20 +5,15 @@
 //! $O(|\text{terms}| \cdot \alpha(|\text{terms}|))$ time.
 
 import ds.id.{fill_bools, set_bool};
-
 import num.rat.{rat_is_zero};
-
 import verify.egraph_verify.analysis_sorts.{
   ValidTables,
   constrain_node_sorts,
   is_ieee_op_tag,
   validate_tables,
 };
-
 import verify.egraph_verify.error.{EGraphVerifyError};
-
 import verify.egraph_verify.policy.{BoundSorts, VerifyPolicy};
-
 import verify.egraph_verify.sort_uf.{
   SortUnionFind,
   SufRes,
@@ -27,7 +22,6 @@ import verify.egraph_verify.sort_uf.{
   sort_uf_resolve,
   sort_uf_set_exact,
 };
-
 import verify.egraph_verify.term.{
   CertNode,
   CertSort,
@@ -38,13 +32,9 @@ import verify.egraph_verify.term.{
   secret_taint_join,
   totality_join,
 };
-
 import verify.egraph_verify.term_ops.{cert_node_children, f32_bits_is_finite, f64_bits_is_finite};
-
 import verify.egraph_verify.types.{EGraphCert, VarSortEntry};
-
 import verify.egraph_verify.uf.{TermAnalysis, get_secret, get_sort, set_secret};
-
 import zir.arr.{get_bool, get_int};
 
 /// Result of [analyze_and_validate_terms].

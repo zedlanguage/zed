@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-driver/src/live_patch/live_exec.rs
 
 import driver.live_eval.{verify_external_zir};
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.live_patch.code_table.{FnPatchSpec};
-
 import driver.live_patch.types.{FnSlotId, LivePatchError};
-
 import driver.live_patch.wx_bridge.{wx_tombstone_slot};
-
 import driver.live_patch.wx_bridge_ops.{WxCodeTable, wx_code_table_set_callees, wx_code_table_slot_by_name};
-
 import driver.live_patch.wx_bridge_undo.{WxPatchCap, map_eval_err, wx_patch_cap_to_eval};
-
 import driver.live_patch.zir_extract.{extract_validated_zir_specs};
-
 import intern.interner.{StringInterner};
-
 import zir.arr.{get_str};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Single extracted function descriptor pairing its `FuncId`, [FnPatchSpec], and callee names.

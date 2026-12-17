@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/ffi/unit.rs
 
 import check.ffi.diag.{FfiDetailInfo, FfiSecretLeakInfo, FfiViolation, ffi_violation_to_diag};
-
 import check.ffi.model.{FFI_STRUCT_HASH_DOMAIN, FfiTargetAbi, ffi_target_tag};
-
 import check.ffi.represent_agg.{align_up_checked, is_pow2};
-
 import check.ffi.struct_layout.{StructLayoutCursor, struct_cursor_new};
-
 import check.ffi.unit_decls.{audit_export_decl, audit_foreign_decl, populate_export_plain_structs};
-
 import check.ffi.unit_fields.{
   UnitAuditState,
   VerifiedAstFfiStruct,
@@ -20,7 +15,6 @@ import check.ffi.unit_fields.{
   parse_field_layout_facets,
   place_ast_field_with_facets,
 };
-
 import check.ffi.unit_helpers.{
   AstLayoutCtx,
   ParsedStructAnnots,
@@ -28,25 +22,15 @@ import check.ffi.unit_helpers.{
   ast_type_has_secret_iter,
   parse_struct_annots,
 };
-
 import diag.model.{DiagDoc};
-
 import diag.text_util.{diag_int_dec};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.ids.{DeclId};
 
 /// Complete FFI audit report for a parsed Zed compilation unit.

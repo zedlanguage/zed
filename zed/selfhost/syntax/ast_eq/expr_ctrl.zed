@@ -10,13 +10,9 @@
 //! Push order is exactly the Rust order, and each helper is linear in the lengths of the lists it compares.
 
 import syntax.ast.dot_assign_arena.{arena_if_style};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{ElseArm, FieldUpdate, MatchArm};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.ast_eq.ctx.{
   EqCtx,
   EqTask,
@@ -26,13 +22,9 @@ import syntax.ast_eq.ctx.{
   ctx_sym_eq,
   ctx_sym_slice_eq,
 };
-
 import syntax.ast_eq.decl_push.{ctx_push_expr_params};
-
 import syntax.ast_eq.decl_spec.{ctx_step_expr_remap, ctx_step_expr_without};
-
 import syntax.ast_eq.expr_push.{ctx_push_expr_call_args};
-
 import syntax.ast_eq.stmt.{ctx_push_bind_targets};
 
 /// Pushes the statement pairs of two blocks of equal length.

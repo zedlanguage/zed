@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_match.rs
 
 import intern.interner.{SymId};
-
 import zir.ir.{Node, Region, ValueDef, ValueOrigin, ZirModule, zir_const_val, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
 
 /// Maximum number of seed elements accepted in a small 2D row seed array (`1..=4`).

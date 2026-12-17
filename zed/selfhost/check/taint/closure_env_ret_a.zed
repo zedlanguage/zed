@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/taint/closure_env_ret.rs
 
 import check.shared_s1.arr.{s1_contains_int};
-
 import check.taint.closure_env_a.{closure_captures_owner, returns_capturing_closure};
-
 import check.taint.closure_env_map.{
   ClosureEnvMap,
   ParamFnCall,
@@ -15,13 +13,9 @@ import check.taint.closure_env_map.{
   cenv_push_expr_binding,
   closure_env_map_is_empty,
 };
-
 import check.taint.dispatch_work.{dispatch_param_fn_call};
-
 import check.taint.dispatch_work_a.{DispatchCtx};
-
 import check.taint.env_arena.{arena_filter_excluded, arena_instantiate};
-
 import check.taint.env_arena_a.{
   ClosureEnvArena,
   EnvId,
@@ -34,29 +28,17 @@ import check.taint.env_arena_a.{
   mapped_arg_slot_plain,
   path_closure_env_empty,
 };
-
 import check.taint.env_arena_b.{arena_merge_opt, arena_project, path_closure_env_attach_under_path};
-
 import check.taint.param_flow_a.{FnParamRetFlow};
-
 import check.taint.path_map_a.{PathIntEntry};
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{TaintSummary, sentinel_param_taint_info, struct_field_key};
-
 import check.taint.sink_unresolved_b.{build_mapped_slots};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_join};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Carries the closure environment of a called closure onto its returned closures (currying).

@@ -15,19 +15,12 @@
 //! Mirrors: crates/zed-zir/src/hash/scc.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.scc_canon.{canonicalize_nauty_scc};
-
 import zir.hash.scc_dead.{collect_dead_peers};
-
 import zir.hash.scc_dead_scan.{has_any_dead_peer};
-
 import zir.hash.scc_dead_types.{DeadCtx, DeadEdge};
-
 import zir.hash.scc_fast.{try_canonicalize_simple_cycle};
-
 import zir.hash.scc_live.{collect_live_peers};
-
 import zir.hash.scc_types.{
   EdgeLabel,
   PeerEdge,
@@ -37,21 +30,13 @@ import zir.hash.scc_types.{
   grow_ints,
   sort_peer_edges,
 };
-
 import zir.hash.util.{func_body};
-
 import zir.hash_region.{hash_region_tree_peer_neutral};
-
 import zir.hash_region_state.{LiveTag, RegionHasher, clear_visited_regions, region_hasher_keypath_index};
-
 import zir.ir.{ZirModule};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import span.types.{u32_max};
-
 import zir.ir_ids.{FuncId, RegionId};
 
 /// Inputs shared by every member step of [build_peer_graph].

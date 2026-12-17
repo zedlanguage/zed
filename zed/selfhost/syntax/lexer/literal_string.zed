@@ -34,9 +34,7 @@ import syntax.consts.{
   UNICODE_SURROGATE_AFTER,
   UNICODE_SURROGATE_BEFORE,
 };
-
 import syntax.error_payload.{SyntaxErrorUnterminatedString, SyntaxErrorInvalidEscape};
-
 import syntax.lexer.scanner.{
   Scanner,
   scanner_peek,
@@ -49,7 +47,6 @@ import syntax.lexer.scanner.{
   is_line_break,
   is_ascii_hex,
 };
-
 import syntax.lexer.string_rules.{validate_triple_string_dedent};
 
 local UNICODE_ESCAPE_MAX_HEX = 6;

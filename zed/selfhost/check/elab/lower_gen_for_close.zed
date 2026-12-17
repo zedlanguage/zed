@@ -3,26 +3,18 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_for_ops.rs (`setup_for_theta_entry`) & `for_theta.rs`
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder_emit.{builder_emit_gamma};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.stdio_push.{
   collect_region_ports,
   ensure_zir_port_state,
   seed_region_ports,
   with_port_facts,
 };
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -34,9 +26,7 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.for_theta.{ForThetaInit};
-
 import check.elab.lower_gen_for_ops.{
   ForIterInfo,
   OpenedForGamma,
@@ -48,9 +38,7 @@ import check.elab.lower_gen_for_ops.{
   open_for_iter_atom_guard,
   prepare_iter_src_and_len,
 };
-
 import check.s4_core.util.{get_int_or};
-
 import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Sentinel invalid region or handle id.

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/rt_cast_str.rs
 
 import codegen.rt_arith.{int_to_word_sim};
-
 import codegen.rt_atoms.{user_atom_id_of};
-
 import codegen.rt_cmp.{is_rope, word_to_int_sim, word_to_rat_sim};
-
 import codegen.s2_core.abi.{AtomTable};
-
 import codegen.s2_core.clif.{SimHeap, sim_alloc, sim_get_slot, sim_inc_rc};
-
 import num.convert_cast.{
   f64_to_int_trunc,
   format_f32_canonical_bits,
@@ -22,15 +17,10 @@ import num.convert_cast.{
   rat_to_f64_round,
   rat_to_int_trunc,
 };
-
 import num.float.{f64_from_bits, f64_to_bits};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
-
 import num.int.{int_to_string};
-
 import rt.word.{Word, word_as_bool, word_as_f64_bits, word_atom, word_int};
-
 import rt.word_atoms.{tag_f64};
 
 /// Constructs a canonical `f64` `Word`.

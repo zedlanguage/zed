@@ -12,7 +12,6 @@ import zir.contify_plan_ops.{
   compute_single_call_sites,
   group_control_shape,
 };
-
 import zir.contify_types.{
   ContifyDecision,
   ContifyPlan,
@@ -30,19 +29,12 @@ import zir.contify_types.{
   TailCallSite,
   contify_stats_default,
 };
-
 import zir.contify_types_ops.{idx_u32, join_zir_types, widen_with_sentinel};
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{Region, ZirModule, zir_edge_fact};
-
 import zir.contify_types_ty.{zir_type_ref_eq};
-
 import zir.ir_ids.{RegionId};
-
 import ds.dense_map.{DenseMap};
 
 /// Bundled host-group outputs assembled by [build_all_host_groups].

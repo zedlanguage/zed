@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-verify/src/cost_cert/dominance.rs (pointwise dominance helpers).
 
 import verify.cost_cert.dominance_mono.{poly_exp_for};
-
 import verify.cost_cert.expr_mono.{CostMonomial};
-
 import verify.cost_cert.expr_var.{ExpFactor, SizeVar, VarFactor, max_mono_factors, size_var_eq};
-
 import verify.codec_int.{safe_shl};
 
 /// Optional integer count returned by [match_exps_pointwise_ge].

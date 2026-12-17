@@ -11,27 +11,16 @@ import ds.graph.{
   digraph_node_count,
   digraph_successors,
 };
-
 import ds.id as dsid;
-
 import ds.scc.{tarjan_scc};
-
 import ds.topo.{topo_sort};
-
 import ds.wto.{WtoElem, bourdoncle_wto_all};
-
 import intern.interner.{SymId};
-
 import zir.arr.{get_bool, get_int, sort_dedup_ints};
-
 import stage.fact_wave.{FactWaveError, LiveSpecEdge};
-
 import stage.p2_core.arr.{HeapItem, merge_sorted_syms, sort_heap_items};
-
 import stage.p2_core.check_types.{FactSummary, fact_summary_empty, fact_summary_join};
-
 import stage.p2_core.limits.{StageLimits};
-
 import stage.spec_dedup.{CanonicalSpecId, canonical_spec_id_cmp, canonical_spec_id_key};
 
 /// Condensed SCC decomposition paired with topological ranks and Bourdoncle WTOs.

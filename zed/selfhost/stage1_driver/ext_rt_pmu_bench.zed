@@ -3,11 +3,8 @@
 //! Run with: `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu --size 64`
 
 import stage1_driver.ir_build.{irb_new};
-
 import stage1_driver.lower_builtins_ext.{try_lower_any_method, try_lower_ext_builtin_call};
-
 import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_new};
-
 import stage1_driver.rc_meta.{RC_TAG_NZ, RC_TAG_ZERO, rt_call_rc_sig, s1_tagged_mode_enc};
 
 /// Benchmarks `O(n)` extended builtin lowering (`gcd`, `bin_zigzag_encode`, `pmu_read`, `byte_to_hex`).

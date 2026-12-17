@@ -5,15 +5,10 @@
 //! and reducing idempotent/self-difference `#joinNWay`.
 
 import opt.laws.clone.{node_span};
-
 import opt.laws.group_a1.{collect_prim_nodes};
-
 import opt.laws.group_d1.{d1_static_empty_collection};
-
 import opt.laws.guards.{debug_filter_allows, value_non_atom_pure};
-
 import opt.laws.index.{ModuleIndex, RegionNodePair, idx_const_i64, idx_producer};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_can_visit,
@@ -22,24 +17,17 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_prim};
-
 import opt.laws.linear.{
   linear_decode_join3_flags,
   linear_policy_assert_empty,
   linear_policy_drop,
   linear_policy_keep,
 };
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
 
 /// Returns `true` iff [v] is pure, non-atom, and carries concrete type `#map(_, _)`.

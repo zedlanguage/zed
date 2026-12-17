@@ -4,39 +4,22 @@
 //! Mirrors: crates/zed-check/src/gen/widen.rs
 
 import check.gen.boundary_expr.{extract_const_i64, extract_index_key_const_interval};
-
 import check.gen.state.{FamilyScopeKey, FamilyTypeInfo, GenTable, LoopBodyState, encode_scope_key};
-
 import check.gen.types.{indexed_def_key_pair};
-
 import check.s3_core.diag_helpers.{type_mismatch_diag};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty, check_env_push_diag};
-
 import domains.interval.{iv_at_least, iv_from_i64};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen.{GenVarUpdate};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_ctors.{arena_bounded_morphism, arena_int_interval, arena_map};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.atoms.{without_atoms};
-
 import types.subtype.{is_subtype};
-
 import types.union_project.{project_tuple_elem};
 
 /// Classifies one `IndexedDef` key axis into `(arena, guarantee, permission, finite)`.

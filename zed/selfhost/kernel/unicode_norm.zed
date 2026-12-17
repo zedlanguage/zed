@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-kernel/src/unicode_norm.rs
 
 import intern.unicode_case.{utf8_decode_scalars};
-
 import kernel.unicode_norm_tables.{
   NormTables,
   ccc_table,

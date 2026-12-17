@@ -11,20 +11,15 @@
 //! - Greedy EFT assignment breaks ties toward the smallest worker lane index.
 
 import ds.id.{fill_ints, iota_ints, set_int};
-
 import num.int.convert.{U64_MAX};
-
 import opt.par_fork_plan.dag_coarsen_types.{
   ChunkTransfer,
   CoarsenedChunk,
   empty_chunk_transfer,
   empty_coarsened_chunk,
 };
-
 import opt.par_fork_plan.types.{PlanWorkQuantum, sat_add_u64, wq_zero};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.ir_ops.{ForkMode};
 
 /// Incoming quotient transfer predecessor `(src_chunk, comm_cost_us)`.

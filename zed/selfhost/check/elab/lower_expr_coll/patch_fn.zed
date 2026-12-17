@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_fn.rs
 
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.attached_plans.{coll_patch_flag_check_oob, coll_patch_flag_may_update, coll_patch_flag_ranked};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_coll.patch.{
   PATCH_FLAGS_EMPTY,
   PatchAtoms,
@@ -25,9 +19,7 @@ import check.elab.lower_expr_coll.patch.{
   patch_bool_fact,
   patch_int_fact,
 };
-
 import check.elab.lower_expr_coll.patch_fuel.{emit_array_patch_fueled};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -37,7 +29,6 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.s4_core.util.{get_int_or};
 
 /// Number of explicit argument parameters on a patched function wrapper `(x)`.

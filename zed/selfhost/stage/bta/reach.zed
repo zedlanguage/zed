@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/bta/reach.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.graph.{DiGraph, digraph_successors};
-
 import ds.id.{NodeId, fill_ints, node_id, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.bta.hints.{
   EnclosingLambda,
   RegionSubtreeSummary,
@@ -25,13 +19,9 @@ import stage.bta.hints.{
   region_subtree_pure,
   validate_hint_ceiling,
 };
-
 import stage.bta.reach_par.{WireData, set_opt_csum, set_value_bta};
-
 import stage.bta.reach_summary.{compute_func_summaries, finalize_region_subtree_summaries};
-
 import stage.bta.reach_wire.{build_value_wire_graph};
-
 import stage.bta.types.{
   BtaConfig,
   BtaError,
@@ -44,15 +34,10 @@ import stage.bta.types.{
   value_bta_normalized,
   value_bta_static,
 };
-
 import stage.core_arr.{get_int_or, sat_add_u64, sat_mul_u64, u32_sentinel};
-
 import stage.core_topo.{push_child_regions};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Output of [solve_binding_times] passed into Jones's Trick admission and canonical digesting.

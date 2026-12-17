@@ -7,17 +7,11 @@
 //! Mirrors: crates/zed-check/src/facet/reduce.rs
 
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import span.types.{Span};
-
 import types.facet.defs.{ReductionDef, reduction_def_apply};
-
 import types.facet.lattice.{FiniteLattice, lattice_le, lattice_len};
-
 import types.facet.registry.{FacetRegistry, facet_registry_get_by_id, facet_registry_ordered_reductions};
-
 import types.facet.types.{FacetId, ReductionId, facet_id_display, facet_id_hex_key};
 
 /// Permanent diagnostic code for non-monotone or non-reductive `Reduction` execution (`design/04-04 §2.2`).

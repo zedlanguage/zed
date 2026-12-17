@@ -13,23 +13,14 @@ import check.taint.env_arena_a.{
   env_id_is_empty,
   path_closure_env_empty,
 };
-
 import check.taint.env_arena_b.{arena_merge_ids, path_closure_env_attach_under_path};
-
 import check.taint.lattice_a.{TaintSet};
-
 import check.taint.param_flow.{ParamFnCallArg};
-
 import check.taint.param_mask.{OuterCaptures, ParamMask, outer_captures_eq, param_mask_eq};
-
 import check.taint.path_map_a.{sym_path_eq};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Per-evaluation field-sensitive capture environment map storing compact `EnvId` handles.

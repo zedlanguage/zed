@@ -6,25 +6,15 @@
 //! side-table preservation across compaction.
 
 import ds.id.{set_int};
-
 import hash.digest.{digest_zero};
-
 import opt.laws.index_batch.{RewriteBatch, batch_resolve};
-
 import opt.laws.op_mask.{default_else_arm, else_arms_arr, region_slice_arr};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ddg_rank.{ValueDdgRank, value_ddg_rank_new, version_rank_default};
-
 import zir.ir.{ZirModule, zir_dag_schedule_plan, zir_par_fork_plan_for};
-
 import zir.ir_ops.{ElseArm, ForkMode, IdSpan, JoinMode, NodeKind, OptRegionId};
-
 import zir.par_fork.{DagChunkMeta, DagSchedulePlan, ParForkPlan, work_quantum_zero};
-
 import zir.patch.{
   DynamicPatchSpec,
   PatchPlan,

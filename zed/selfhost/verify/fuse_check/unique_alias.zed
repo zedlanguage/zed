@@ -5,23 +5,14 @@
 //! `verify.fuse_check.unique_alias_check`.
 
 import ds.id.{fill_ints, set_int};
-
 import num.int.{I64_MAX};
-
 import verify.fuse_check.index_base.{collect_child_regions, gamma_brs, node_ins};
-
 import verify.fuse_check.unique_alias_check.{RegionOwners, UseSite, unique_use_sites_conflict};
-
 import verify.fuse_check.unique_alias_read.{is_borrowed_read_slot};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty, value_keypath_empty};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ValueDef, ZirModule};
-
 import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
 
 /// BFS worklist accumulator used during `build_region_owners`.

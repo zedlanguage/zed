@@ -1,13 +1,9 @@
 //! Differential probe support for `lineage`, `lineage_trace`, and `lineage_hooks`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_new};
-
 import kernel.error.{builtin_atoms_from_interner, opt_interner_none};
-
 import kernel.keypath.{
   KeyPath,
   fact_addr_child,
@@ -18,7 +14,6 @@ import kernel.keypath.{
   opt_keypath_some,
   origin_new,
 };
-
 import kernel.lineage.{
   LineageEntry,
   lineage_downstream_of,
@@ -29,7 +24,6 @@ import kernel.lineage.{
   opt_sym_none,
   opt_sym_some,
 };
-
 import kernel.lineage_hooks.{
   opt_term_id_some,
   prov_events_recorded,
@@ -41,18 +35,14 @@ import kernel.lineage_hooks.{
   prov_record_fold,
   prov_record_reindex,
 };
-
 import kernel.lineage_trace.{
   lineage_failures,
   lineage_failures_by_addr,
   lineage_trace_back,
   lineage_trace_back_addr,
 };
-
 import kernel.term.{term_alloc, term_arena_new};
-
 import kernel.value_types.{ValArena, ValId, val_arena_new, val_i64};
-
 import span.types.{span_synthetic};
 
 /// Probes `ProvenanceTracker` recording across `entry`, `reindex`, `discard`, and `fold` hooks.

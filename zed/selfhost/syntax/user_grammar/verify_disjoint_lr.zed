@@ -6,24 +6,17 @@
 //! extension disjointness and mixed-LR base escapes, and delegates non-LR arms.
 
 import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_intersects, charset_is_empty};
-
 import syntax.user_grammar.error.{GrammarVerifyError, is_no_verify_err};
-
 import syntax.user_grammar.ir.{GExprId};
-
 import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx, overlap_err};
-
 import syntax.user_grammar.verify_disjoint_lr_ext.{
   LrAltExt,
   collect_lr_alt_ext,
   collect_non_lr_bases,
   is_purely_lr_in_scc,
 };
-
 import syntax.user_grammar.verify_disjoint_non_lr.{check_non_lr_choice_alts, non_lr_exprs_disjoint};
-
 import syntax.user_grammar.verify_lr_ext.{alt_starts_in_scc};
-
 import syntax.user_grammar.verify_sets.{str_starts_with};
 
 /// Checks emission-disjointness across all alternatives of a choice expression.

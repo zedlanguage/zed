@@ -5,9 +5,7 @@
 //! Combines purity-cached region/value/lambda analyzers with `verify.law_replay.{guards_core,guards_bounds}`.
 
 import intern.interner.{StringInterner, SymId};
-
 import verify.law_replay.guards_bounds.{is_hard_bubbling_boundary, proved_nonzero_int};
-
 import verify.law_replay.guards_core.{
   Join3Flags,
   cert_is_identity,
@@ -19,21 +17,13 @@ import verify.law_replay.guards_core.{
   static_failure_atom,
   type_admits_atom,
 };
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_producer};
-
 import verify.law_replay.purity_cache.{region_cannot_fail_cached};
-
 import verify.law_replay.purity_classify.{node_pure_total_with_table};
-
 import zir.arr.{get_bool};
-
 import zir.facts.{ZirType, edge_fact_unknown};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo, ZirInjectivityCert};
 
 /// Returns `true` iff node [nid] is pure and guaranteed not to fail or touch ports ($O(\deg)$).

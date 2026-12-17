@@ -7,9 +7,7 @@
 //! lookup/statistics methods.
 
 import zir.error.{ZirError};
-
 import zir.facts.{AliasClass};
-
 import zir.rc_outcomes_types.{
   CalleeRestituteMap,
   ModuleOutcomes,
@@ -18,11 +16,8 @@ import zir.rc_outcomes_types.{
   callee_restitute_empty,
   module_outcomes_empty,
 };
-
 import zir.rc_plan.{OwnershipMode};
-
 import intern.interner.{SymId};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Explicit reference-count, Perceus reuse, restitution (§2.4.1), or residual-shell dismantle (§2.4.2)

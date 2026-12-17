@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-stage/src/decides/kernel_exec.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
-
 import kernel.error.{opt_interner_some};
-
 import kernel.term.{TermArena, term_get};
-
 import kernel.term_hash.{term_node_digest_with_interner};
-
 import kernel.value_types.{TermId, ValArena};
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
-
 import stage.decides.{DecidesError};
-
 import stage.p2_core.limits.{StageLimits};
 
 /// Explicit `Domain::Cert` tag for canonical `TermArena` normalizer body digests.

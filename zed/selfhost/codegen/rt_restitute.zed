@@ -10,25 +10,15 @@ import codegen.rt_coll.{
   rt_err_atom,
   seq_len_checked,
 };
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.flat_vec.{heap_flat_set};
-
 import rt.heap.{heap_header, heap_release_live, heap_retain_live};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get, heap_slot_set};
-
 import rt.heap_tags.{obj_tag_flat_f64, obj_tag_flat_i64, obj_tag_record, obj_tag_tuple};
-
 import rt.iter_drop_raw.{rc_count_of};
-
 import rt.objects.{heap_alloc_tuple};
-
 import rt.pvec.{heap_pvec_set};
-
 import rt.pvec_pop.{heap_pvec_pop};
-
 import rt.word.{Word, word_atom, word_unit};
 
 /// Updates `words[idx]` in place (`RC=1`) inside a slot word slice.

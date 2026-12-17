@@ -14,17 +14,11 @@
 //! ```
 
 import domains.bound.{Bound, bound_cmp};
-
 import domains.congruence.{cong_is_top};
-
 import domains.injective.types_ops.{sort_ints};
-
 import domains.interval.{iv_hi, iv_is_empty, iv_lo};
-
 import domains.product.{IntDomain};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{
   CarrierMask,
   carrier_bit_index,
@@ -33,13 +27,9 @@ import types.carrier.{
   carrier_mask_intersects,
   carrier_mask_union,
 };
-
 import types.dnf.carrier_bits.{carrier_at};
-
 import types.dnf.domain_parts.{domain_has_members, domain_members, float_keys, order_sign};
-
 import types.empty.states.{ArrowSig, arrow_sig_empty};
-
 import types.float_domain.{FloatDomain, float_kind_carrier};
 
 /// Spans and coarse flag for one float carrier inside [CoordBuckets].

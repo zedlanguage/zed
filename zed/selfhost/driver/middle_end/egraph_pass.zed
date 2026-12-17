@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-driver/src/middle_end/egraph_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.egraph_newton as eg_new;
-
 import driver.middle_end.egraph_newton.{
   EGraphNodeSpec,
   EGraphSnapshot,
@@ -13,52 +12,33 @@ import driver.middle_end.egraph_newton.{
   egraph_err,
   splice_and_verify_boundaries,
 };
-
 import driver.middle_end.egraph_policy as pol;
-
 import driver.middle_end.egraph_subdag.{
   SubdagSummary,
   region_has_ac_op,
   subdag_is_improved,
   subdag_summary_empty,
 };
-
 import driver.middle_end.guard.{ensure_proved_grade};
-
 import driver.s2_core.types.{DriverError};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{span_synthetic};
-
 import verify.egraph_verify.{egraph_new_cert, egraph_strict_policy, egraph_verify_cert};
-
 import verify.egraph_verify.cert_build.{
   egraph_cert_with_active_flags,
   egraph_cert_with_secrets,
   egraph_cert_with_var_sorts,
 };
-
 import verify.egraph_verify.error.{EGraphVerifyReport};
-
 import verify.egraph_verify.policy.{VerifyPolicy};
-
 import verify.egraph_verify.term.{CertNode};
-
 import verify.egraph_verify.types.{CertStep, EGraphCert, VarSortEntry};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.error_show.{zir_error_show};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId};
 
 /// Re-exported bridge error classification.

@@ -7,26 +7,18 @@
 //! JSON round-trip pipeline (`run_corpus_json_lines`).
 
 import ds.id.{int_to_str};
-
 import syntax.user_grammar.compile.{compiled_user_grammar_compile};
-
 import syntax.user_grammar.compile_types.{CompiledUserGrammar};
-
 import syntax.user_grammar.engine_doc.{join_str_parts};
-
 import syntax.user_grammar.engine_recover.{compiled_ug_parse_text_recovering};
-
 import syntax.user_grammar.error.{
   GrammarExecError,
   GrammarParseError,
   GrammarVerifyError,
   VerifyErrInvalidFacet,
 };
-
 import syntax.user_grammar.ir.{UserGrammarSpec};
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
-
 import syntax.user_grammar.print.{compiled_ug_serialize_text};
 
 /// Authoritative Corpus `#7` JSON subset grammar (`zed/corpus/07-json-parser/json.zed`).

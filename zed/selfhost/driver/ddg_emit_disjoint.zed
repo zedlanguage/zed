@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/ddg_emit_rec.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import verify.termination.{
   LoopWitnessKind,
   RecursiveWithLoopsProof,
@@ -14,15 +12,10 @@ import verify.termination.{
   TerminationProofWitness,
   TerminationSccCert,
 };
-
 import verify.termination_codec.{termination_cert_new};
-
 import verify.trace_order_types.{DisjointWriteWitness};
-
 import zir.arr.{concat_ints, get_int, sort_ints};
-
 import zir.ddg_rank.{DdgEdgeRank, OptValueId, ValueDdgRank, VersionRank};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -34,9 +27,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
 
 /// Per-region accumulator for constant write keys inside a candidate `#thetaBody` region.

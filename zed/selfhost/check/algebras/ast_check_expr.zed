@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/algebras/ast_check_expr.rs
 
 import check.algebras.ast_check_calls.{finish_call, finish_with_facet};
-
 import check.algebras.ast_check_calls_a.{negate_interval};
-
 import check.algebras.ast_check_expr_a.{enter_expr, enter_local_decl, finish_binary_step};
-
 import check.algebras.ast_check_ops.{finish_array};
-
 import check.algebras.ast_check_walk.{check_binding_annotation, opt_binding_eq};
-
 import check.algebras.ast_check_walk_a.{
   AstAlgebraCheckReport,
   AstBindingType,
@@ -22,29 +17,17 @@ import check.algebras.ast_check_walk_a.{
   ctx_push_resolved,
   ctx_restore_scope,
 };
-
 import check.algebras.model.{AlgebraType, DivisionAlgebraKind};
-
 import check.algebras.ops.{check_algebra_unary};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import domains.interval.{Interval, iv_top};
-
 import domains.units.ext_intern as unit_it_m;
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{UnaryOp};
-
 import syntax.ast.ids.{ExprId};
 
 /// Local alias for unit `StringInterner`.

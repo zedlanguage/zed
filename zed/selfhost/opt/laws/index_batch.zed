@@ -5,19 +5,12 @@
 //! `verify.cert` / `verify.linear` types.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import opt.laws.cryptosafe.{build_cryptosafe_nodes};
-
 import opt.laws.op_mask.{edge_fact_of};
-
 import opt.laws.types.{LawWitness, LawWitnessDetail};
-
 import verify.cert.{AlgebraLawId, LinearWitness, OptLinearWitness, linear_witness_default};
-
 import verify.linear.{LinearProblem, linear_problem_eq};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{ZirModule};
 
 /// Deferred node insertion entry placing [new_nid] immediately before [anchor] in [region].

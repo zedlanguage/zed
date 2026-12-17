@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-check/src/taint/sinks.rs
 
 import check.shared_s1.arr.{s1_contains_int, s1_contains_str, s1_int_to_str};
-
 import check.shared_s1.facet_ops_a.{apply_without_checked};
-
 import check.taint.lattice.{taint_lattice_format_set};
-
 import check.taint.lattice_a.{TaintLattice, TaintSet, taint_lattice_standard, taint_set_clean};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_new};
-
 import types.facet.facet_set.{facet_set_new};
-
 import types.facet.registry.{facet_registry_id_by_name, facet_registry_with_prelude};
 
 /// ASCII byte for hash (`#`).

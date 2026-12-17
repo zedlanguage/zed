@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-check/src/order/lattice.rs
 
 import check.s3_core.lit_eval.{int_to_dec, str_strip_prefix};
-
 import hash.digest.{ContentAddress, digest_eq};
-
 import hash.hasher.{Hasher, hasher_new};
 
 /// Domain tag for canonical order key digests.

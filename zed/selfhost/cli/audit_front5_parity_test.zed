@@ -2,17 +2,11 @@
 //! (`types`, `resolve`, `cli`, `tooling`, `zedc`).
 
 import cli.args_parse.{parse_test_args};
-
 import cli.args_tools.{parse_doc_args};
-
 import cli.targets.{all_release_targets};
-
 import resolve.model.{DefId};
-
 import resolve.overload.{overload_interner_new, overload_list_slice, overload_new_list};
-
 import tooling.compat_classifier.{CompatVerdict, compat_exit_code};
-
 import types.bimap.{
   BiMapType,
   bimap_classify_inverse_lookup,
@@ -20,14 +14,12 @@ import types.bimap.{
   bimap_format,
   bimap_inv_involution,
 };
-
 import types.numeric_family.{
   ad_tangent_format,
   default_overflow_mode,
   int_width_parse,
   physical_unit_compatible,
 };
-
 import zedc.commands.{cli_diag_format_parse, default_stack_limit};
 
 /// Expected sentinel constants for front-5 parity checks.

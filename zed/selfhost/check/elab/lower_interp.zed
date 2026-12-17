@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/elab/lower_interp.rs
 
 import intern.interner.{StringInterner, interner_resolve, sym_id};
-
 import kernel.value_types.{ValId};
-
 import kernel.term.{TermArena, term_alloc_spanned};
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{StringPart};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import check.elab.lower_cast.{classify_prelude_cast, prelude_cast_zir_prim};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -35,11 +23,8 @@ import check.elab.lower_expr_step.{
   zir_emit_const,
   zir_emit_prim,
 };
-
 import check.s4_core.check_types.{InterpHolePlan};
-
 import check.s4_core.typed_unit.{typed_expr_type, typed_interp_holes};
-
 import check.s4_core.util.{get_int_or};
 
 /// Worklist payload for ZIR interpolated string lowering.

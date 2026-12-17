@@ -8,9 +8,7 @@
 //! $O(1)$ for the permission check; $O(p)$ to validate a rule.
 
 import opt.egraph.analysis.{RS_TAG};
-
 import opt.egraph.pat.{EPat, EmatchError, em_err_is_ok, em_err_ok, epat_empty};
-
 import opt.egraph.pat_ops.{epat_validate_rhs_vars};
 
 // --- ProofLawFlag Capability Bits (`1, 2, 4, 8`) ---

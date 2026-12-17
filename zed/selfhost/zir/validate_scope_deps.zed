@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-zir/src/validate_scope.rs (`build_node_keypath_deps`, `collect_keypath_deps`).
 
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{KeyStep, ValueKeyPath, key_step_dynamic_value};
-
 import zir.keypath_hash.{default_value_keypath};
-
 import zir.validate_arena.{get_value};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{ValueId};
 
 /// Groups the keypath dependencies of every node-output value by producer node as CSR tables, mirroring

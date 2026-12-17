@@ -9,9 +9,7 @@
 //! instead.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.str_bucket_map.{StrBucketMap, str_bucket_new, str_bucket_push, str_bucket_syms};
-
 import resolve.deps.intern.{StringInterner, SymId, SymSet, interner_resolve_or_empty, sym_set_contains};
 
 local SP_UNDERSCORE = 95;

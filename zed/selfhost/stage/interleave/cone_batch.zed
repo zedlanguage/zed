@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-stage/src/interleave/cone_batch.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id as dsid;
-
 import ds.scc.{tarjan_scc};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import zir.arr.{get_bool, get_int, sort_dedup_ints};
-
 import stage.eval_cache.{hash_const_val};
-
 import stage.interleave.{CanonicalNodeKey, DisjointOnceBatch, ReadyConeItem, dom_interleave_dag_v1};
-
 import stage.p2_core.arr.{HeapItem, min_heap_pop_item, sort_heap_items, utf8_bytes};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,

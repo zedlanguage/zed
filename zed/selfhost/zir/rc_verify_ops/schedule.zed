@@ -6,15 +6,10 @@
 //! nodes, counting producers reached through child-region captures as well as direct inputs.
 
 import zir.ir.{Region, ZirModule};
-
 import zir.rc_liveness.{ModuleLiveness, collect_local_producers};
-
 import zir.rc_model.{RcPlanError, RegionRcPlan};
-
 import ds.id.{set_int};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId};
 
 /// Resets the schedule positions of [nodes] to unset (Rust `clear_pos`).

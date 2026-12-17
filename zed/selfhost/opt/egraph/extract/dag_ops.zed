@@ -12,11 +12,8 @@
 //! active-DAG discovery and root depths; $O(256)$ per cycle check.
 
 import opt.egraph.extract.knuth_snap.{ExtractSnapshot, unset_idx};
-
 import opt.egraph.extract.model.{cost_sat_add};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_int, sorted_contains_int};
 
 /// Step budget for live-selection reachability cycle guards (`256`), ensuring refinement stays strictly

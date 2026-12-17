@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_expr.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, ParBoolOp, bin_op_as_str, par_bool_op_as_str, range_kind_as_str};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.format.canon_core.{
   CanonFmt,
   canon_begin_frame,
@@ -30,13 +25,9 @@ import syntax.format.canon_core.{
   canon_push_ty,
   canon_sym,
 };
-
 import syntax.format.canon_expr_ext.{canon_expand_expr_compound};
-
 import syntax.format.canon_items.{canon_expand_string_interp, canon_push_expr_call_args};
-
 import syntax.format.prec.{binary_lhs_min_prec_of, expr_prec_of, head_unsafe_of, infix_operand_needs_parens};
-
 import syntax.format.prec_const.{
   bin_prec_bounds,
   par_bool_prec,

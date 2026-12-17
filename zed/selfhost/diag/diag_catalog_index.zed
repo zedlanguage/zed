@@ -5,7 +5,6 @@
 //! eliminated descent so `rule_index_get` performs strictly zero heap allocations.
 
 import diag.diag_catalog_types.{RuleExplain};
-
 import diag.text_util.{is_unicode_whitespace};
 
 local K = {

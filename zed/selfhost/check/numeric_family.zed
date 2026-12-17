@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/numeric_family.rs
 
 import domains.low_float.{FloatFormat, OverflowMode, float_format_parse, float_format_spec, float_format_tag};
-
 import domains.low_float_round.{
   CANON_F64_NAN_BITS,
   low_float_decode_f64_bits,
@@ -12,9 +11,7 @@ import domains.low_float_round.{
   low_float_round_ratio_f64_bits,
   low_float_round_zero_f64_bits,
 };
-
 import types.float_domain.{FloatKind};
-
 import types.numeric_family.{
   IntWidth,
   NumericFamilyError,

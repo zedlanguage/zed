@@ -9,11 +9,8 @@ import codegen.ssa_ump_elide.{
   ump_lower_state_build,
   ump_mask_select_slot,
 };
-
 import zir.ir.{Node, Region, zir_module_new};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_model.{RcOp};
 
 /// Constant mask bit for slot 0 unique drop (`1`).

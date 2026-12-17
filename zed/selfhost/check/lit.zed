@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/lit.rs
 
 import check.lit.big_int.{parse_bytes_balanced};
-
 import check.numeric_family.{parse_extended_float_lexeme_bits};
-
 import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
-
 import diag.model.{diag_error};
-
 import domains.core_float_arith.{
   f64_add_rn,
   f64_bits_is_zero,
@@ -20,7 +16,6 @@ import domains.core_float_arith.{
   f64_round_pack_rn,
   f64_sub_rn,
 };
-
 import domains.core_float_bits.{
   bf16_to_f64_bits,
   bits_is_nan,
@@ -32,35 +27,20 @@ import domains.core_float_bits.{
   f64_to_f16_rn,
   f64_to_f32_rn,
 };
-
 import domains.core_rat.{Rat, rat_new};
-
 import domains.float_interval.{fiv_closed, fiv_nan_only, fiv_singleton};
-
 import domains.float_interval.carrier.{cf_from_bits, cf_neg_zero, cf_pos_zero};
-
 import domains.interval.{iv_closed, iv_from_i64};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.lexer.string_decode.{decode_string_literal};
-
 import syntax.user_grammar.float_ieee.{dec_digit_count, int_bit_len, pow10};
-
 import types.arena_ctors.{arena_bounded_morphism, arena_float, arena_int_interval};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.float_domain.{FloatDomain, FloatKind, float_kind_eq};
 
 /// Diagnostic code for invalid numeric/domain range refinements.

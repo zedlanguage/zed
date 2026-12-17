@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-stage/src/pipeline/queries.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import stage.interleave.residual_query.{CallableResidualView, ResidualQueryContext, query_callable_residual};
-
 import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs, push_expr_children};
-
 import stage.p2_core.check_types.{e_introspect_decl_required, e_introspect_stage_violation};
-
 import stage.residual.{ResidualZir};
-
 import stage.bta.types.{BtaSeeds, BtaSummary};
-
 import stage.spec.crypto.{scan_crypto_info};
-
 import stage.spec.crypto_facets.{cf_ast_type_has_taint, cf_facet_is_taint};
-
 import stage.spec_dedup.{DeduplicatedSpecUnit, dedup_unit_zir_func};
 
 /// Checks whether declaration [decl] is a top-level `f::residual` query, returning `(read_expr, receiver)`.

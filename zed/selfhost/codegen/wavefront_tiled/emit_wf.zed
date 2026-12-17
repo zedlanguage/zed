@@ -3,14 +3,12 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/emit.rs
 
 import codegen.s3_core.clif_ir.{IrFunc, IrModule, IrSig, IrType, ir_module_declare_func};
-
 import codegen.wavefront_tiled.{
   WavefrontElemKind,
   WavefrontTiled2DPlan,
   wavefront_plan_should_emit_parallel,
   wavefront_plan_should_emit_parallel_guarded,
 };
-
 import codegen.wavefront_tiled_ir.{
   ParallelDispatchTarget,
   build_wavefront_auto_dispatch_ir,

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/r7_wire_eval.rs
 
 import intern.interner.{SymId, sym_id};
-
 import kernel.error.{BuiltinAtoms};
-
 import kernel.value_types.{
   RecordEntry,
   ValArena,
@@ -21,13 +19,9 @@ import kernel.value_types.{
   val_str,
   val_unit,
 };
-
 import num.float.{CanonF64};
-
 import num.int.{int_as_small};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.bytes.{byte_list_to_str};
 
 /// Built-in store atom symbol IDs.

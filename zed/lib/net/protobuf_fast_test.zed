@@ -15,7 +15,6 @@ import formats.protobuf_wire.{
   pbw_encode_packed_varints,
   pbw_encode_varint_field,
 };
-
 import net.grpc.{
   GRPC_INVALID_ARGUMENT,
   GRPC_OK,
@@ -29,9 +28,7 @@ import net.grpc.{
   grpc_pb_fixed64_field,
   grpc_pb_varint_field,
 };
-
 import net.http_types.{http_str_bytes};
-
 import net.protobuf.{
   ProtoFieldSpan,
   ProtoTag,

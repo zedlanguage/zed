@@ -6,17 +6,11 @@
 //! immediates and CFG branch-target stack-balance consistency).
 
 import bytes_util.{EXT_OP, gi};
-
 import decode.{decode_inst};
-
 import inst.{OP, REG, X64Inst};
-
 import isa_tiers.{isa_inst_is_doit_safe};
-
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{WIDTH};
-
 import mop_lower.{MOP, MOP_FLAG, MOp};
 
 /// Decoded instruction stream plus valid instruction boundary map.

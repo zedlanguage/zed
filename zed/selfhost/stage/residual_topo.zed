@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/residual_topo.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.id as dsid;
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.builder.{ParamSpec};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{
   Region,
   ZirModule,
@@ -25,11 +19,8 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, NodeKind};
-
 import stage.residual_topo_kahn.{kahn_sort_slot_graph};
 
 /// Per-value staging classification stored in `ResidualZir.side_table`.

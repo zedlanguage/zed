@@ -4,19 +4,12 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
 
 import intern.interner.{SymId};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen_keys.{InitTarget, InitTargetTyped};
-
 import syntax.ast.ids.{TypeId};
-
 import syntax.token.{tok_describe};
-
 import stage1_driver.parse_core.{FastP, fp_bump, fp_cur};
-
 import stage1_driver.parse_types.{fp_parse_type};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Parsed left-hand side of a block binding statement before `= expr;`.

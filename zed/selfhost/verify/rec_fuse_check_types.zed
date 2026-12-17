@@ -7,13 +7,9 @@
 //! strictly acyclic dependency DAG over live `zir.*` and `verify.*` types.
 
 import hash.digest.{Digest, digest_eq};
-
 import verify.grade.{Grade};
-
 import zir.error.{ZirError};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.rc_model.{RcPlanError};
 
 /// Certified recursive/container fusion rewrite kind (`R4-02b/rec-fuse`).

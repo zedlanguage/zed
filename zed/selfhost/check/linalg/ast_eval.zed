@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/linalg/ast_eval.rs
 
 import check.linalg.ast_dispatch.{dispatch_linalg_call};
-
 import check.linalg.ast_dispatch_a.{check_struct_ctor, dispatch_entrywise_binary};
-
 import check.linalg.ast_enter.{enter_expr};
-
 import check.linalg.ast_enter_a.{
   AstLinalgCheckReport,
   AstLinalgType,
@@ -18,43 +15,24 @@ import check.linalg.ast_enter_a.{
   linalg_ctx_bind_scoped,
   linalg_ctx_restore_scope,
 };
-
 import check.linalg.ast_enter_b.{enter_decl};
-
 import check.linalg.ast_unify.{tracker_finalize};
-
 import check.linalg.ast_unify_a.{constraint_tracker_new};
-
 import check.linalg.structure.{closure_neg, e_linalg_shape_mismatch, structured_kind_from_prelude_name};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.lower_a.{SizeVarScope};
-
 import check.tensor.ops_a.{check_tensor_neg};
-
 import check.tensor.units_a.{LevelUnitMap, TensorType};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{diag_error};
-
 import domains.shapes.shape_type.{ShapeAxis, TensorShape, axis_unnamed, shape_rank};
-
 import domains.shapes.size_expr.{size_eq, size_from_int};
-
 import domains.shapes.unify.{ShapeUnifier};
-
 import domains.units.ext_intern as unit_it_m;
-
 import intern.interner as ast_it_m;
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
 
 /// Local alias for unit `StringInterner`.

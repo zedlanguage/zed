@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_remap.rs
 
 import domains.injective.types.{catalog_entry_number};
-
 import intern.interner.{SymId};
-
 import kernel.term.{DiscardMode, MatchArm, ReindexWitness, pat_alloc};
-
 import kernel.term_prim.{ClassesMode, Prim};
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.remap.{ZirClassesMode};
-
 import check.elab.{ArgSource};
-
 import check.elab.kernel_bridge_step.{KRemapStep, KStep, KernelLowerer, drain_terms, kalloc, kfresh_sym};
-
 import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
-
 import check.s4_core.plan_types.{RemapPlan};
 
 /// Sentinel expression ID used on impossible out-of-bounds fallback paths.

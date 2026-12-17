@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/pam_types.rs
 
 import rt.heap_tags.{RtErr};
-
 import rt.word.{Word};
-
 import rt.word_atoms.{Ord, cmp_int};
-
 import rt.word_f64.{f64_bits_total_cmp, f64_to_bits};
 
 /// Proven Hirai-Yamamoto / Blelloch-Ferizovic-Sun weight-balance ratio `Delta = 3`.

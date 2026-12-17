@@ -11,15 +11,10 @@
 //! of arity $a$.
 
 import opt.egraph.analysis.{MergeReason, mr_ac_canon, mr_const_fold, rs_public_only};
-
 import opt.egraph.core.{EGraph, eg_add};
-
 import opt.egraph.core_ops.{eg_is_secret_imm};
-
 import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_nodes_of};
-
 import opt.egraph.fold.{FoldPassResult, class_bool_const, class_int_const};
-
 import opt.egraph.fold_ops.{
   STOP_REASON,
   SaturationReport,
@@ -35,7 +30,6 @@ import opt.egraph.fold_ops.{
   taint_is_float,
   taint_is_wipe,
 };
-
 import opt.egraph.node.{
   EAC_OP,
   ENODE_TAG,
@@ -45,15 +39,10 @@ import opt.egraph.node.{
   enode_const_int,
   enode_empty,
 };
-
 import opt.egraph.node_limits.{EG_ERR_TAG, eg_err_is_ok, eg_err_ok};
-
 import opt.egraph.rebuild.{eg_union};
-
 import opt.egraph.rules.{ProofLawSet, plf_exact_bool_bit, plf_exact_int, pls_contains};
-
 import ds.union_find.{uf_find_immutable};
-
 import zir.arr.{get_int};
 
 /// Minimum operand count for n-ary AC multiset reduction.

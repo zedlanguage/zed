@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/theta_ckpt.rs.
 
 import zir.builder.{ParamSpec};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_create_region,
   vb_emit_apply,
@@ -19,13 +17,9 @@ import zir.ad_vjp.builder.{
   vb_emit_prim_ty,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.state.{VjpState};
-
 import zir.ad_vjp.theta_ckpt_online.{emit_online_binomial_update};
-
 import zir.ad_vjp.theta_revolve.{CkptTypes, emit_select_int};
-
 import span.types.{Span};
 
 /// Builds the static-Revolve branch saving `(t, s)` when `t == next_save && len < max_slots`.

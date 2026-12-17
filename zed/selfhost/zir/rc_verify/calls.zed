@@ -8,27 +8,16 @@
 //! input with proven untouched tags and a consuming `Gamma` or `ElseHandle`.
 
 import zir.ir.{ZirModule, zir_node_inputs};
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError, rc_plan_restituted_call};
-
 import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
-
 import zir.rc_outcomes_types.{ModuleOutcomes, RestitutedCallSite};
-
 import zir.rc_verify.base.{RcCheck, VerifyExt, node_region, rest_err};
-
 import zir.rc_verify.calls_else.{verify_else_call_slot_coverage};
-
 import zir.rc_verify.calls_observe.{ObservedRestitutions, collect_observed_restitutions};
-
 import zir.rc_verify.query.{single_owned_call_slot};
-
 import intern.interner.{SymId};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Returns input [slot] of [nid], or value `0` (Rust `node_slot_val`).

@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-driver/src/watch_probe.rs
 
 import driver.agent_handles.{unwrap_annotated};
-
 import driver.s1_core.text.{dec_str, str_ends_with, str_join, str_slice_byte, str_trim, str_trim_end};
-
 import driver.s2_core.text.{str_rfind_byte, str_starts_with_at};
-
 import driver.workspace_fs.{TextSpanEdit, apply_non_overlapping_edits};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-
 import span.types.{Span, file_id_new};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
 
 /// Synthetic function name prefix for lowered watch probe declarations (`"__zed_watch_probe_"`).

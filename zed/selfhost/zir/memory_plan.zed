@@ -8,11 +8,8 @@
 //! `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.rc_plan.{OwnershipMode};
 
 /// Domain-separated version tag for [StaticMemoryPlan] BLAKE3 digests.

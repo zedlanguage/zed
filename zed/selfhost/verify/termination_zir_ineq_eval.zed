@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_ineq.rs
 
 import zir.arr.{get_int};
-
 import verify.termination.{OptIntVal};
-
 import zir.ir_ops.{PrimOp};
-
 import verify.termination_zir_arith.{int_fits_i64};
-
 import verify.termination_zir_ineq.{
   AffineArena,
   DivParamInfo,

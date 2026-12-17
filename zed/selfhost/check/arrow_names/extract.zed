@@ -3,29 +3,17 @@
 //! Mirrors: crates/zed-check/src/arrow_names/extract.rs
 
 import check.arrow_names.{E_HALF_NAMED_ARROW, arrow_shape_is_none};
-
 import check.diag.{E_DUPLICATE_FIELD};
-
 import check.env.{type_env_binder_def, type_env_push_diag};
-
 import check.s5a_core.types.{ResolvedUnitView, TypeEnv};
-
 import check.s5a_core.types_aux.{ArrowNameShape, AstTypeId};
-
 import check.s5a_core.types_ops.{resolved_view_type};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_ty, arena_type_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ty_pat.{ArrowParam, TypeField};
 
 /// Iterative worklist frame for [extract_ast_type_shape].

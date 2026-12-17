@@ -12,27 +12,16 @@
 //!   propagates `prep.batch.budget_hit` on zero-budget probes, and retires the consumer and producers.
 
 import opt.fuse.analyze_types.{HighNode, ModuleFuseView, high_op_src};
-
 import opt.fuse.emit_common.{GuardedThetaOut, close_guarded_theta, open_guarded_theta};
-
 import opt.fuse.emit_source.{emit_source_elem, emit_source_setup, source_kind_of};
-
 import opt.fuse.emit_stages.{emit_pipeline_body};
-
 import opt.fuse.emit_vertical_chain.{collect_producer_chain, mark_claimed};
-
 import opt.fuse.emit_vertical_prepare.{PreparedHigh, prepare_high_consumer};
-
 import opt.fuse.types.{PendingFusion};
-
 import opt.laws.clone.{node_span};
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.index_batch.{RewriteBatch, batch_mark_dead, batch_resolve, batch_substitute};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
 
 /// Result returned by vertical consumer fusion attempts (`FuseTryOut`).

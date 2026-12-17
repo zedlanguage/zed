@@ -10,23 +10,14 @@
 //! Mirrors: crates/zed-stage/src/interval_set_pe.rs
 
 import intern.interner.{interner_intern, interner_new};
-
 import num.error.{int_dec_str};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId, ScopeId, UnitId};
-
 import resolve.overload_arena.{OverloadArena};
-
 import resolve.unit_exports.{unit_exports_new};
-
 import resolve.walk_tables.{ResolutionTables};
-
 import span.types.{file_id_new, span_synthetic};
-
 import stage.ast_walk.{collect_expr_def_refs, push_decl_exprs};
-
 import stage.dag.{
   compile_dag_add_edge,
   compile_dag_add_node,
@@ -34,28 +25,19 @@ import stage.dag.{
   compile_dag_compute_iterable_wto,
   compile_dag_new,
 };
-
 import stage.dag_build.{build_unit_compile_dag};
-
 import stage.dag_scc.{extract_once_cycle_witnesses};
-
 import stage.interval_set_pe.{fold_static_interval_sets};
-
 import stage.purity.{is_expr_syntactically_pure};
-
 import stage.tree_shake.{
   default_residual_roots,
   executable_entry_roots,
   identity_tree_shake_stats,
   shake_residual_module_default,
 };
-
 import syntax.parser.{parse_module};
-
 import zir.codec_bin.{decode_binary};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
 
 /// Constructs an empty `ResolvedUnit` with optional `decl_defs` mapping for standalone syntax-AST tests.

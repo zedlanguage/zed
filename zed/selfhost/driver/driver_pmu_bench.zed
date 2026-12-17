@@ -3,17 +3,11 @@
 //! `zed/selfhost/driver/**` audit.
 
 import driver.gardel.trace_replay.{CanonicalTrace, TraceEventRecord};
-
 import driver.gardel.trace_replay_codec.{encode_trace_jsonl};
-
 import driver.lsp_session.completion.{LspCompletionItem, dedup_and_rank_completions};
-
 import driver.manifest_caps.{parse_manifest_limits};
-
 import driver.value_codec.{is_seq_heap_tag};
-
 import resolve.deps.text.{int_to_str};
-
 import rt.heap_tags.{obj_tag_array, obj_tag_flat_f64, obj_tag_record};
 
 /// Unwraps an optional integer limit to `0` when `#none`.

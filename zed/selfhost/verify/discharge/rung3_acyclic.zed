@@ -5,19 +5,12 @@
 //! sorting.
 
 import ds.id.{set_int};
-
 import verify.discharge.expr_eq.{proof_expr_eq};
-
 import verify.discharge.expr_ops.{default_proof_expr};
-
 import verify.discharge.expr_util.{expr_ast_size};
-
 import verify.discharge.types.{RewriteLawSpec};
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
-
 import verify.proof_kernel.term.{LawId};
-
 import zir.arr.{dedup_sorted_ints, get_int, sort_ints};
 
 /// Dense dependency graph built across all head operators in a rewrite system.

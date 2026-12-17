@@ -12,7 +12,6 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import rt.word_atoms.{tag_heap_ptr, tag_unit};
 
 /// Byte offset of `StackGuard.depth` (`u32`) inside `JitContext` (`0`).

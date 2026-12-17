@@ -10,9 +10,7 @@
 //! Mirrors: crates/zed-check/src/coll_part_win_dedup.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_diff, ty_inter};
 
 /// Canonical mode tag for `PrimOp::CollPartWin` (`crates/zed-zir/src/coll_part_win_mode.rs`).

@@ -6,7 +6,6 @@
 //! `zed/selfhost/verify/proof_replay/` stays strictly under `500` LOC.
 
 import zir.arr.{get_int};
-
 import hash.digest.{Digest, digest_from_hex, digest_zero};
 
 /// Module-local constant map.

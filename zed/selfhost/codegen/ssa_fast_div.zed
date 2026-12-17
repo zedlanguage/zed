@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_prim_euclid.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   ir_empty_block,
   IrBlock,
@@ -21,9 +20,7 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import rt.word_atoms.{i64_min, tag_int};
-
 import zir.ir_ops.{PrimOp};
 
 /// Total constant map for 64-bit unsigned/signed boundary values.

@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-driver/src/lsp_session/watch.rs
 
 import driver.live_eval.{interpret_zir};
-
 import driver.live_eval.cap.{LiveEvalError, eval_cap_pure, live_eval_error_atom};
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.s1_core.text.{
   dec_str,
   str_ends_with,
@@ -23,27 +19,16 @@ import driver.s1_core.text.{
   str_trim_end,
   str_trim_start,
 };
-
 import driver.watch_probe_eval.{eval_pure_ast_expr};
-
 import driver.watch_probe_fmt.{format_live_val_canonical};
-
 import driver.watch_probe_purity.{expr_uses_impure_builtin_ast, zir_func_is_impure};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{arena_decl};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.error.{syntax_error_display};
-
 import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
 
 /// Payload for `#ok` in [WatchProbeStatus].

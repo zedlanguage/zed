@@ -18,21 +18,15 @@ import opt.rec_fuse.analyze_core.{
   opt_stage2_none,
   opt_trmc_none,
 };
-
 import opt.rec_fuse.types.{RecFuseError};
-
 import opt.rec_fuse_analyze_effects.{compute_func_impure_mask};
-
 import opt.rec_fuse_analyze_rec.{detect_fold_consumer, detect_trmc_list, detect_trmc_stage2};
-
 import verify.rec_fuse_check_splice.{
   compute_metadata_indices,
   compute_module_region_orders,
   compute_value_use_counts,
 };
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Updates slot [idx] of `[OptTrmcOpt]` with Perceus `RC=1` ownership.

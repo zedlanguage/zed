@@ -10,7 +10,6 @@ import check.descent.loops.variant_extract.{
   expr_is_int,
   extract_var_updates,
 };
-
 import check.descent.loops.variant_linear.{
   LinearExpr,
   ParseSyms,
@@ -26,15 +25,10 @@ import check.descent.loops.variant_linear.{
   parse_linear,
   parse_until_linear_pair,
 };
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Top-level stop statement kind inside a `loop` body.

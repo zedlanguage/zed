@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_coll_quant/mod.rs
 
 import check.coll_quant.{CollQuantCarrier, CollQuantKind, QuantCollOp};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
-
 import check.elab.kernel_coll_quant.loops.{
   emit_kbool_loop,
   emit_kcounted_loop,
@@ -19,15 +17,10 @@ import check.elab.kernel_coll_quant.loops.{
   kquant_var,
   prepare_kiter,
 };
-
 import intern.interner.{SymId};
-
 import kernel.term.{MatchArm, pat_alloc};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
 
 /// Emits `zed-kernel` oracle terms matching `lower_coll_quant` 1-for-1.

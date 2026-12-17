@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/memo.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import stage.core_arr.{max_int, sat_add_u64, sat_sub_u64};
-
 import stage.core_types.{
   CanonicalSpecHash,
   CanonicalSpecId,
@@ -23,7 +19,6 @@ import stage.core_types.{
   stage_limits_default,
   stage_limits_eq,
 };
-
 import stage.memo_hash.{
   L2DigestView,
   MixCacheTelemetry,
@@ -33,9 +28,7 @@ import stage.memo_hash.{
   hash_projected_args,
   mix_cache_telemetry_zero,
 };
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{ConstVal};
 
 /// Explicit BLAKE3 domain-separation tag for `MixL1Key` digests (`0x7A`).

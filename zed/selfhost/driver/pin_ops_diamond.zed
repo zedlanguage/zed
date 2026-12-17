@@ -4,14 +4,12 @@
 //! Mirrors: crates/zed-driver/src/pin_ops_diamond.rs (`R9-02c/ecosys-audit`, `design/03-06`).
 
 import diag.model.{DiagDoc, diag_error};
-
 import driver.pin_ops_diamond_group.{
   GroupedPkg,
   PkgVersion,
   group_and_validate_diamond_deps,
   sort_resolved_pins,
 };
-
 import driver.pin_ops_diamond_model.{
   DiamondDepSpec,
   DiamondPinError,
@@ -29,15 +27,10 @@ import driver.pin_ops_diamond_model.{
   hash_scoped_pin_key_parse,
   sort_str_list,
 };
-
 import driver.s2_core.text.{str_find_byte_from};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import resolve.pins.{pin_file_format_canonical, pin_file_new, pin_file_parse, pin_file_upsert_many};
-
 import resolve.pins_model.{PinEntry, PinFile, PinKind, PinMismatch};
-
 import span.types.{FileId};
 
 /// ASCII `'@'` separator byte for `<pkg>@<hash8>` keys.

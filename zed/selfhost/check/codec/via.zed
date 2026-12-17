@@ -12,35 +12,20 @@ import check.codec.{
   codec_class_rank,
   codec_spec_all_error_atoms,
 };
-
 import check.codec.compose.{check_codec_class_requirement};
-
 import check.infer_ctrl.wild.{has_explicit_loose_atoms};
-
 import check.s5a_core.arr.{s5a_contains_int, s5a_join_strs, s5a_sort_dedup_ints};
-
 import check.s5a_core.bridge.{check_port_descriptor_basic, check_port_purity_basic};
-
 import check.s5a_core.types_aux.{PortDirection, PortSpec};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import kernel.value_types.{PureRegionKind};
-
 import span.types.{Span, span_new};
-
 import types.arena_node.{TypeArena, TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{atom_tags, without_atom_tag};
-
 import types.print.{format_type};
-
 import types.subtype.{arena_is_subtype};
 
 /// Capability port descriptor paired with its underlying wire element type `W`.

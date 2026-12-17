@@ -9,33 +9,19 @@
 //! checks in `zir.reuse_loop_verify_trmc`.
 
 import zir.ir.{ZirModule};
-
 import zir.rc_liveness.{analyze_liveness};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_reuse.layout_infer.{infer_value_layouts};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.reuse_loop_codec.{compute_reuse_loop_digest};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_escape.{compute_escape_fixpoint};
-
 import zir.reuse_loop_types.{ReuseLoopPlan, ReuseLoopStats, compute_stats};
-
 import zir.reuse_loop_verify_closures.{verify_closure_sites, verify_escape_summaries};
-
 import zir.reuse_loop_verify_sites.{verify_reuse_sites};
-
 import zir.reuse_loop_verify_trmc.{verify_trmc_funcs};
-
 import zir.validate.{validate_module};
-
 import hash.digest.{digest_eq};
-
 import intern.interner.{StringInterner};
 
 /// Independently verifies every soundness invariant of [plan] and [rc_plan] against [m], failing closed on

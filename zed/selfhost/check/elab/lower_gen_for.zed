@@ -5,25 +5,15 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_for.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.destruct.{stmt_expr_part};
-
 import check.elab.block_elab.stdio_push.{collect_stdio_push_ports};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_expr_fact};
-
 import check.elab.lower_gen.for_theta.{ForThetaInit, init_for_lower_state, split_for_body};
-
 import check.elab.lower_gen_branch.{
   GenTreeState,
   gen_tree_state_new_break,
@@ -31,11 +21,8 @@ import check.elab.lower_gen_branch.{
   resume_gen_tree_val,
   start_gen_tree,
 };
-
 import check.elab.lower_gen_branch.helpers.{TreeStep};
-
 import check.elab.lower_gen_break.{subtree_has_break};
-
 import check.elab.lower_gen_for_close.{
   ForGuardGamma,
   alloc_for_theta_entry,
@@ -43,9 +30,7 @@ import check.elab.lower_gen_for_close.{
   for_acc_fact_of,
   unpack_nested_gen_triple,
 };
-
 import check.elab.lower_gen_for_ops.{ForBodyItem, ForIterInfo, ForIterKind, classify_for_iter_full};
-
 import check.elab.lower_gen_for_steps.{
   ForGammaKind,
   close_for_theta_all,
@@ -54,9 +39,7 @@ import check.elab.lower_gen_for_steps.{
   open_and_append_for_gamma,
   slice_tail_gens,
 };
-
 import check.s4_core.util.{get_int_or, set_int_at};
-
 import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Sentinel invalid region or handle id.

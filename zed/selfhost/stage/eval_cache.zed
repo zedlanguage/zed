@@ -5,27 +5,16 @@
 //! identical `Domain::Value` BLAKE3 digests across Rust and Zed.
 
 import ds.id.{reverse_ints};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import num.float.{canon_f64_to_bits};
-
 import num.float32.{canon_f32_to_bits};
-
 import num.int.{int_to_zed};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.bytes.{int_fits_i64, int_to_signed_bytes_be};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.p2_core.limits.{StageLimits};
 
 /// Auto-total map of eval-cache constant value hash tags.

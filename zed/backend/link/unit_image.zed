@@ -6,7 +6,6 @@
 //! import ids; reachability is an `O(atoms + relocs)` CSR worklist mark-sweep from the entry and exports.
 
 import abi_spec.{IsaKind};
-
 import link_bytes.{align_up, append, append_range, argsort, fill, gb, sb};
 
 /// Section class: executable code.

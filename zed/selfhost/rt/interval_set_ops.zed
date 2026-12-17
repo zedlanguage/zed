@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/interval_set.rs
 
 import rt.flat_vec.{heap_flat_to_words};
-
 import rt.heap.{heap_header};
-
 import rt.heap_coll.{RtInterval, range_flag_inclusive, range_flag_open};
-
 import rt.heap_pam_seq.{heap_pam_seq_to_vec};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{
   RtErr,
   RtError,
@@ -23,7 +18,6 @@ import rt.heap_tags.{
   rt_err_invalid_range,
   rt_err_tag_mismatch,
 };
-
 import rt.interval_set.{
   coalesce_rt_intervals,
   heap_alloc_interval_set_normalized,
@@ -34,17 +28,11 @@ import rt.interval_set.{
   rt_interval_new,
   rt_interval_singleton,
 };
-
 import rt.objects.{heap_array_items};
-
 import rt.owned_core.{OwnedWord, heap_check_owned, heap_collect_owned_slice, heap_wrap_allocated};
-
 import rt.pvec.{heap_pvec_to_vec};
-
 import rt.range.{heap_range_body};
-
 import rt.word.{Word, word_as_int, word_is_unit, word_unit};
-
 import rt.word_atoms.{i64_max, i64_min};
 
 /// Appends every [RtInterval] from [src] onto [dst] in place.

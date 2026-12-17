@@ -6,26 +6,18 @@
 //! `check_scan_step_monoid`).
 
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
-
 import verify.fuse_check.guards.{const_i64_val, proved_nonzero_int, proved_positive_int};
-
 import verify.fuse_check.guards_base.{remap_is_affine_layout_bijection, remap_is_layout_bijection};
-
 import verify.fuse_check.guards_monoid.{
   MonoidKind,
   check_scan_step_monoid,
   classify_prim_monoid,
   is_float_type,
 };
-
 import verify.fuse_check.index.{VerifyIndex};
-
 import verify.fuse_check.index_base.{node_ins};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Module-local constant map.
@@ -40,7 +32,6 @@ local CONSTS = {
 };
 
 import zir.ir_ops.{ConstVal, PrimOp};
-
 import zir.remap.{NodeRemapInfo, zir_cert_is_affine};
 
 /// Layout bijection and Entry-10 `is_affine` classification across a fused pipeline.

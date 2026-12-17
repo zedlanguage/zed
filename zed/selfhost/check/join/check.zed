@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/join/check.rs
 
 import check.join.check_custom.{check_custom_join3_call};
-
 import check.join.check_nway.{check_diff_call, check_nway_call};
-
 import check.join.check_range.{RangeAlgebraOp, check_interval_call, check_range_alg_call};
-
 import check.join.diff.{DiffPlan};
-
 import check.join.domain.{check_binary_join3_with_syms};
-
 import check.join.domain_plan.{Join3Plan};
-
 import check.join.helpers.{JoinAtomSyms, join_atom_syms_from_interner};
-
 import check.join.nway.{NWayJoinPlan};
-
 import check.join.policy.{
   Join3Policy,
   JoinInput,
@@ -37,13 +29,9 @@ import check.join.policy.{
   join3_policy_symmetric_diff,
   join3_policy_zip,
 };
-
 import check.join.range.{IntervalOverlapPlan};
-
 import check.s3_core.coll_shape.{extract_collection_shape, split_arg_atoms, wrap_atoms};
-
 import check.s3_core.diag_helpers.{expect_arity_diag};
-
 import check.s3_core.env.{
   CallSite,
   CheckEnv,
@@ -52,21 +40,13 @@ import check.s3_core.env.{
   check_env_mark_builtin,
   check_env_push_diag,
 };
-
 import check.s3_core.order_types.{order_table_set};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_bounded_morphism};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{without_atoms};
 
 /// Payload of `#binary3` in [CheckedJoinPlan].

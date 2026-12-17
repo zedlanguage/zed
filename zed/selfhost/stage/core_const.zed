@@ -10,21 +10,13 @@
 //! Mirrors: crates/zed-stage/src/interval_set_pe.rs
 
 import ds.id.{reverse_ints};
-
 import hash.hasher.{FramedHasher};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import num.float.{canon_f64_to_bits};
-
 import num.float32.{canon_f32_to_bits};
-
 import num.int.{int_bit_len, int_from_zed, int_is_negative, int_to_zed};
-
 import num.rat.{rat_den, rat_num};
-
 import zir.bytes.{int_fits_i64, int_to_signed_bytes_be};
-
 import zir.facts.{
   EdgeFact,
   domain_summary_from_interval,
@@ -32,13 +24,9 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.facts_repr.{edge_fact_value_repr};
-
 import zir.interval_set.{is_interval_set_make_marker, is_interval_set_spec_bytes};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.type_test_types.{is_type_test_spec_bytes};
 
 /// Local integer constants.

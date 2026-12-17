@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/pure_zed_be/fixpoint.rs 1-to-1 (`PortCaps = []`).
 
 import diag.text_util.{diag_int_dec};
-
 import hash.hasher.{hasher_new};
 
 /// File suffix for binary fixpoint attestation sidecars.

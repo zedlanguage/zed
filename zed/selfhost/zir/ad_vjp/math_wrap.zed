@@ -15,27 +15,16 @@ import zir.ad_jvp.shared.{
   scalar_carrier_one_const,
   scalar_carrier_to_zir_type,
 };
-
 import zir.arr.{slice_ints};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{FuncDef, Region, zir_edge_fact};
-
 import zir.ad_vjp.builder.{vb_emit_const_ty, vb_emit_prim_ty, vb_module, vb_set_region_results};
-
 import zir.ad_vjp.cotan.{pack_tuple_values};
-
 import zir.ad_vjp.kink.{kink_emit_minmax_vjp_raw};
-
 import zir.ad_vjp.math.{emit_math_primal_call, emit_unary_deriv, malformed_math};
-
 import zir.ad_vjp.state.{VjpState, VjpStateRes};
-
 import zir.ad_vjp.types.{VjpError, vjp_config_not_diff_atom};
-
 import span.types.{Span, span_synthetic};
-
 import intern.interner.{sym_id};
 
 /// Fallible result pairing updated [VjpState] with wrapper adjoint values and types.

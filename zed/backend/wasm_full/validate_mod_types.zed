@@ -2,9 +2,7 @@
 //! (`PortCaps = []`).
 
 import consts.{WASM_FLAGS, WASM_OP, WASM_TY, WASM_TY_KIND, WASM_VAL, WasmModErrCode};
-
 import opcodes_ext.{wasm_is_packed_valtype, wasm_is_ref_valtype, wasm_is_single_valtype};
-
 import leb128.{decode_sleb32, decode_sleb64, decode_uleb32, get_byte};
 
 /// Parsed, validated structural metadata for one core WebAssembly binary module.

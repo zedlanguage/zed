@@ -2,23 +2,14 @@
 //! (`block_check.types`, `effects.dead_types`, `taint.lattice`, `taint.sinks`, `layout.facet_check`).
 
 import check.block_check.types.{block_table_branch_form_in, block_table_new, dot_assign_active};
-
 import check.effects.dead_types.{dead_branch_table_new, dead_is_branch_dead, dead_record_branch};
-
 import check.layout.facet_check.{check_no_runtime_layout_branch};
-
 import check.taint.lattice.{taint_lattice_format_set};
-
 import check.taint.lattice_a.{taint_lattice_standard, taint_set_clean, taint_set_untrusted};
-
 import check.taint.sinks_a.{taint_config_find_sink, taint_config_standard};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_alloc_expr, arena_new};
-
 import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
-
 import syntax.ast.expr.{ExprBlock};
 
 /// Entry point returning `0` when all lightweight Wave SH-STUB-6 4-way checks pass.

@@ -8,11 +8,8 @@
 //! `int_to_u64_nonneg`) of `crates/zed-zir/src/layout/swizzle.rs` verbatim in pure `SyntaxMode::DotAssign`.
 
 import zir.layout.error.{LayoutError};
-
 import ds.id.{fill_ints, set_int};
-
 import num.error.{int_dec_str};
-
 import num.int.convert.{U64_MAX};
 
 /// Maximum supported $\mathrm{GF}(2)$ swizzle bit width ($W \le 64$).

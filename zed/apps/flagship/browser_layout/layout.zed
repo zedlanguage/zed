@@ -4,11 +4,8 @@
 //! `5=flex-direction` (`0=row,1=column`), `6=gap`.
 
 import css_cascade.{compute_styles, style_get};
-
 import css_parse.{Stylesheet};
-
 import html.{DomTree};
-
 import util.{DISP_KIND, FLEX_DIR, PROP_IDX, fill_ints, get_int, get_str, max_int, set_int};
 
 /// Monospace character advance width in pixels for `#text` measurement.

@@ -5,21 +5,13 @@
 //! `crates/zed-resolve/src/walk_spec.rs` 1-to-1, keeping every module strictly under 500 LOC.
 
 import resolve.deps.ast.{AstArena, ast_expr_param_pat};
-
 import resolve.deps.ast_decl.{AstStructLaw};
-
 import resolve.deps.ast_expr.{AstDisplayExpr, AstElseArm, AstForGen, AstMatchArm};
-
 import resolve.deps.ast_ops.{AstParam, BindTarget};
-
 import resolve.deps.ast_stmt.{AstBoundaryItem, AstIndexKey, AstInitTarget};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.walk_ctx.{Work, WorkBindLocal, arena_decl_proofs};
-
 import resolve.walk_push.{push_exprs_rev, wpush};
-
 import span.types.{Span, span_synthetic};
 
 /// Returns a synthetic `AstForGen` fallback for impossible `#outOfBounds` guards.

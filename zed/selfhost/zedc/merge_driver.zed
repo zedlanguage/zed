@@ -3,21 +3,13 @@
 //! Mirrors: crates/zedc/src/merge_driver.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec, str_trim};
-
 import intern.interner.{StringInterner, SymId, interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.core.json_writer.{
   jw_begin_obj,
   jw_end_obj,
@@ -27,7 +19,6 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{str_join, str_slice_bytes_safe};
 
 /// CLI arguments for `zedc merge-driver`.

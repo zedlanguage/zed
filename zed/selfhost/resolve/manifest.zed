@@ -4,19 +4,12 @@
 //! raw UTF-8 `zed.manifest` text into a validated `PackageManifest` or structured `[ManifestError]` list.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span, ast_expr, ast_expr_span};
-
 import resolve.deps.intern.{StringInterner, interner_new, interner_resolve_or_empty};
-
 import resolve.deps.mini_lex.{MiniSyntaxError};
-
 import resolve.deps.mini_parse.{parse_manifest_module};
-
 import resolve.deps.sort.{sort_strs};
-
 import resolve.deps.text.{str_join};
-
 import resolve.manifest_model.{
   Capability,
   GrantEntry,
@@ -29,9 +22,7 @@ import resolve.manifest_model.{
   manifest_default,
   manifest_keys,
 };
-
 import resolve.manifest_parse.{apply_manifest_field, suggest_manifest_key, unescape_zed_string};
-
 import span.types.{FileId, Span, span_synthetic};
 
 /// Returns a synthetic fallback `GrantEntry` for impossible `#outOfBounds` guards.

@@ -7,21 +7,13 @@
 //! helpers in `rc_outcomes_prim`. Rust `BTreeSet<SymId>` becomes a `SymId` array sorted by `raw`.
 
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_region};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_outcomes_atoms.{AtomSet, atom_set_contains, sym_set_contains, sym_set_from};
-
 import zir.rc_restitute_plan.core.{modes_slot_owned, node_children_mention};
 
 /// Returns `true` if any node strictly after [target_nid] in the `node_order` of [rid] mentions [vid]

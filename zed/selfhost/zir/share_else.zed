@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/share_analyze.rs
 
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule, zir_else_arms};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns the canonical catch-parameter value of `ElseHandle` [eh_nid]: the first parameter of its first arm

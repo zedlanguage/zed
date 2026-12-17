@@ -4,11 +4,8 @@
 //! `zir.ir`.
 
 import driver.s2_core.types.{OptLevel};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule};
 
 /// Runtime compilation target descriptor (`zed_stage::rt_compile::CompileTargetSpec`).

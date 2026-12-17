@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-stage/src/mix/local_hash.rs (`ParForkPlan` and `DagSchedulePlan` hashing).
 
 import hash.hasher.{FramedHasher};
-
 import zir.ir.{ZirModule, zir_par_fork_plan_for};
-
 import zir.ir_ids.{NodeId};
 
 /// Hashes optional `ParForkPlan` metadata attached to [nid] into [h1].

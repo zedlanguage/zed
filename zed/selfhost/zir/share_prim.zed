@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-zir/src/share_prim.rs
 
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{ValueId};
 
 /// Classifies whether operand [slot] of [op] statically aliases with, or stores values into or out of, [op]'s

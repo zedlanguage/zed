@@ -5,7 +5,6 @@
 //! Pure compiler module (`PortCaps = []`).
 
 import cli.args_types.{is_flag_token, parse_uint_decimal};
-
 import tooling.bindings_gen.{BindingLang, parse_binding_lang};
 
 /// Parsed Gardel Tier-A CLI action routed by [parse_gardel_dispatch].

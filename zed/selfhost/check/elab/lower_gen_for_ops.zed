@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_for_ops.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.stdio_push.{
   append_port_param_specs,
   collect_region_ports,
@@ -29,9 +20,7 @@ import check.elab.block_elab.stdio_push.{
   inherit_parent_port_states,
   seed_region_ports,
 };
-
 import check.elab.lower_gen_for_ops_guards.{open_for_guard_gamma_impl};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_bind_def,
@@ -42,7 +31,6 @@ import check.elab.lower_expr_step.{
   zir_expr_fact,
   zir_set_region_results,
 };
-
 import check.s4_core.util.{get_int_or, sym_span_key};
 
 /// Sentinel invalid AST/ZIR handle used for safe out-of-bounds array fallbacks.

@@ -3,30 +3,20 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/c_spec_types.rs (struct lowering & layout attributes half).
 
 import ds.id.{fill_ints, set_int, u32_max};
-
 import intern.interner.{StringInterner, interner_resolve, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, TypeId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import zedc.abi_and_proof.c_export.{CFieldDef, LayoutAttr, c_arena_opaque, c_arena_struct};
-
 import zedc.abi_and_proof.c_spec_types.{
   LowerSpecCtx,
   lower_surface_to_c_checked,
   strip_underscores,
   unwrap_decl_annots,
 };
-
 import zedc.core.text.{parse_uint_dec};
 
 /// Raw non-empty struct declaration queued for topological C ABI lowering.

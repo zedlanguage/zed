@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-check/src/contracts/members.rs
 
 import syntax.ast.expr_ops.{Param};
-
 import check.contracts.require.{integer_domain, require_bound};
-
 import check.erased.purity.scan.{push_non_block_children};
-
 import domains.interval.{Interval};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
 /// Collects `(name, ty, span)` for every typed field of struct or interface [owner].

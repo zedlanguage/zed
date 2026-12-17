@@ -6,19 +6,12 @@
 //! returns the [Rewriter] value.
 
 import zir.contify_lower.{ExitId, WrapStep, enter_tag_fact, exit_table_get, exit_table_widened_facts};
-
 import zir.contify_rewrite_types.{Rewriter, rewriter_emit_const, rewriter_group, rewriter_record_scope_err};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ops.{ConstVal};
-
 import num.float.{canon_f64_new};
-
 import num.float32.{canon_f32_from_bits};
-
 import span.types.{Span};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Emits a zero-allocation sentinel constant compatible with [fact] into [dst_region].

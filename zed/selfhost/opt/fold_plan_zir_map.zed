@@ -11,29 +11,17 @@
 //! - [emit_identity_const] rejects out-of-bounds region IDs fail-closed with `#invalidZir`.
 
 import num.float.{canon_f64_from_bits, canon_f64_to_bits};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
-
 import num.rat.{rat_eq, rat_one, rat_zero};
-
 import opt.fold_plan.{Determinism, FoldCarrier, FoldIdentity, FoldPolicy, MonoidOp, MonoidSpec, auto_policy};
-
 import opt.lib.{OptError};
-
 import span.types.{Span};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.error_show.{zir_error_show};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir.{Node, ValueDef, ZirModule, zir_const_val};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp, id_span_empty};
 
 /// File-local numeric constants.

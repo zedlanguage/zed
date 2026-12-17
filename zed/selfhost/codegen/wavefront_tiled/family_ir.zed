@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/family_ir.rs
 
 import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp, LoopBodyProgram};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_func_new};
-
 import codegen.wavefront_tiled.family_opt.{
   MinMaxKind,
   body_uses_param,
@@ -15,7 +12,6 @@ import codegen.wavefront_tiled.family_opt.{
   mark_live_and_fused,
   match_minmax_select,
 };
-
 import codegen.wavefront_tiled.unswitch.{
   SeqElemKind,
   WavefrontTileInputSpec,

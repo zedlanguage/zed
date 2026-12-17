@@ -12,7 +12,6 @@ import domains.shapes.errors.{
   witness_constant,
   witness_with_assignments,
 };
-
 import domains.shapes.expr.{
   AffineSize,
   AffineTerm,
@@ -22,7 +21,6 @@ import domains.shapes.expr.{
   aff_zero,
   size_var_display,
 };
-
 import domains.shapes.ext_dom.{
   Bound,
   Interval,
@@ -34,11 +32,8 @@ import domains.shapes.ext_dom.{
   iv_singleton,
   iv_top,
 };
-
 import domains.shapes.offset_uf.{OffsetUnionFind, ouf_find, ouf_union_diff};
-
 import domains.shapes.unify_verify.{gcd_normalize_eq};
-
 import domains.units.ext_num.{floor_div, int_to_dec, rem_euclid};
 
 /// One root-and-offset entry `(root, delta)` cached for `sync_uf_bounds`.

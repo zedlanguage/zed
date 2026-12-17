@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/rec/calls.rs
 
 import check.erased.purity.scan.{push_non_block_children, push_stmt_body_exprs};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.mu_analysis.{has_negative_recursive_occurrence};
 
 /// Static reason why a call site is classified as potentially non-terminating.

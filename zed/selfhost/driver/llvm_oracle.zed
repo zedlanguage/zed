@@ -7,7 +7,6 @@
 //! `--replay-only` self-proof bundle verification.
 
 import driver.agent_elf.{ElfSymEntry, inspect_elf64};
-
 import driver.llvm_oracle.bundle.{
   SelfProofBundle,
   audit_self_proof_bundle,
@@ -15,9 +14,7 @@ import driver.llvm_oracle.bundle.{
   build_self_proof_bundle,
   verify_farkas_witness,
 };
-
 import driver.llvm_oracle.surface.{mlir_surface_to_canonical};
-
 import driver.llvm_oracle.types.{
   LlvmOracleConfig,
   LlvmOracleError,
@@ -25,31 +22,18 @@ import driver.llvm_oracle.types.{
   llvm_oracle_config_default,
   llvm_oracle_error_display,
 };
-
 import driver.oracle.{OracleReport};
-
 import driver.s1_core.error.{driver_error_display};
-
 import driver.s2_core.text.{str_contains_substr, str_to_ascii_lower};
-
 import driver.s2_core.types.{SyntaxMode, max_standalone_aot_bytes};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import verify.cert.{LinearWitness};
-
 import verify.farkas.{FarkasConclusion};
-
 import verify.grade.{Grade};
-
 import verify.proof_replay.{replay_artifact_digest};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.ir.{ZirModule};
 
 /// Complete audit report returned by `verify_llvm_differential_and_self_proof_pure`.

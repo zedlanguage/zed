@@ -2,23 +2,14 @@
 //! Rust-vs-Zed parity, Perceus-RC, and complexity audit.
 
 import driver.agent_elf.{inspect_elf64, is_elf_magic};
-
 import driver.gardel.trace_replay.{CanonicalTrace, TraceEventRecord};
-
 import driver.gardel.trace_replay_codec.{encode_trace_jsonl, flat_json_get, parse_flat_json_obj};
-
 import driver.lsp_session.completion.{LspCompletionItem, dedup_and_rank_completions};
-
 import driver.manifest_caps.{default_cli_caps, parse_manifest_limits};
-
 import driver.manifest_caps_mock.{build_mock_port_host_spec};
-
 import driver.pure_zed_cross.{audit_cross_binary};
-
 import driver.value_codec.{is_seq_heap_tag};
-
 import resolve.deps.text.{int_to_str};
-
 import rt.heap_tags.{
   obj_tag_array,
   obj_tag_flat_f64,

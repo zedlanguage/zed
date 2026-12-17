@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/gen/loop_plan.rs
 
 import check.block_check.types.{dot_assign_active};
-
 import check.gen.boundary_expr.{extract_index_key_const_interval};
-
 import check.gen.dot_loop.{collect_loop_gen_exposure};
-
 import check.gen.state.{GenTable, LoopBodyState};
-
 import check.gen.types.{
   BreakCheckpointPlan,
   GenLoopPlan,
@@ -22,31 +18,18 @@ import check.gen.types.{
   checkpoint_in_level,
   step_count_is_static,
 };
-
 import check.gen.widen_update.{resolve_gen_update_type};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, check_env_def_ty};
-
 import domains.interval.{iv_from_i64};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.gen.{LoopSyntaxSummary};
-
 import syntax.ast.gen_keys.{InitTarget};
-
 import types.arena_ctors.{arena_int_interval};
-
 import types.arena_node.{RecordField, TypeArena, TypeId};
-
 import types.arena_ops_inter.{arena_closed_record};
-
 import types.arena_ops_union.{arena_union};
-
 import types.subtype.{is_subtype};
 
 /// Folds generation-variable type parts using subtype subsumption before unioning.

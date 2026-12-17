@@ -4,7 +4,6 @@
 //! ragged row widths, malformed JSON objects/numbers, duplicate keys, or empty inputs.
 
 import table.{Table, table_build_typed};
-
 import util.{
   b_get,
   b_str,

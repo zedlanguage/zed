@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_scan.rs
 
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg, RecordField};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import check.elab.{unwrap_annotated};
-
 import check.elab.lower_expr_step.{ZirLowerer};
-
 import check.elab.reach_walk.{push_indexed_def_exprs};
-
 import check.gen.boundary_expr.{push_expr_children};
-
 import check.s4_core.ast_walk.{resolved_decl_def, resolved_expr_res};
-
 import check.s4_core.util.{sym_span_key};
 
 /// Result of collecting or scanning worklist expressions.

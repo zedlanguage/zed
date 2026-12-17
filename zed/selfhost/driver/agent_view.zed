@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/agent_view.rs
 
 import driver.agent_handles.{DeclEntry, decl_entry_sentinel, extract_decl_entries, resolve_handle};
-
 import driver.agent_json.{
   JsonWriter,
   hash_source_hex,
@@ -19,9 +18,7 @@ import driver.agent_json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.s1_core.error.{DriverError, io_err, rt_err};
-
 import driver.s1_core.text.{
   dec_str,
   parse_uint_ascii,
@@ -34,11 +31,8 @@ import driver.s1_core.text.{
   str_trim,
   str_trim_end_nl,
 };
-
 import intern.interner.{interner_new};
-
 import span.source.{source_map_get, source_map_new};
-
 import syntax.parser.{parse_module};
 
 /// Default radius (lines above and below) for `zedc view --around`.

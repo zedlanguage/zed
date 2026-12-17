@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/mix/eval_zir.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{sat_add_u64, sat_sub_u64};
-
 import stage.core_topo.{ModuleTopoDeps, module_topo_deps_build, topo_order_region_nodes_with_deps};
-
 import stage.core_types.{StageLimits};
-
 import stage.mix.eval_kernel.{eval_static_prim_via_kernel};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -26,11 +20,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, OptRegionId, ParBoolOp, PrimOp};
-
 import zir.par_bool.{par_bool_absorbing_bool, par_bool_identity_bool};
 
 /// Explicit non-panicking stop condition from metered ZIR evaluation.

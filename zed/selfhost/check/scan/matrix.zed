@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/scan/matrix.rs
 
 import check.s3_core.env.{CheckInputs};
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import check.scan.ast_util.{AccRef, resolve_alias};
-
 import check.scan.ast_walk.{extract_extremum_pair};
-
 import check.scan.tupling_ops.{
   SlotAliases,
   SlotSchema,
@@ -19,17 +15,11 @@ import check.scan.tupling_ops.{
   collect_slot_deps,
   slot_ref_of_expr,
 };
-
 import check.scan.types.{ScanRefusalReason};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.scan.{scan_scalar_carrier_is_exact};
-
 import zir.scan_types.{
   ScanMonoidOp,
   ScanScalarCarrier,
@@ -37,9 +27,7 @@ import zir.scan_types.{
   scan_scalar_carrier_tag,
   scan_semiring_tag,
 };
-
 import zir.scan_validate_laws.{is_valid_semiring_carrier};
-
 import zir.scan_validate_types.{MAX_MATRIX_DIM};
 
 /// Outcome of vector-linearity classification over a single semiring.

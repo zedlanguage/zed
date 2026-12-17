@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/elab/lower_cast.rs
 
 import kernel.term_prim.{Prim};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
-
 import zir.ir_ops.{PrimOp};
-
 import check.elab.{ArgSource, ElabError};
-
 import check.s4_core.ast_walk.{resolved_call_arg_pun};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_def_type, typed_expr_type, typed_selected_pun_entry};
 
 /// Packed metadata carried by `CallFinishKind::Prelude`.

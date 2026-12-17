@@ -14,9 +14,7 @@ import check.taint.path_map_a.{
   sym_path_starts_with,
   sym_path_tail,
 };
-
 import intern.interner.{SymId};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Merges `(path, vals)` into [m] in `$O(1)` amortized time, returning `(next_m, changed)`.

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/rt_shims.rs
 
 import codegen.rt_owned.{user_atom_id_of, word_to_int};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.flat_vec.{heap_alloc_flat_from_words, heap_flat_slice, heap_flat_to_words};
-
 import rt.heap.{heap_bump_reuse_count, heap_header, heap_release_live, heap_retain_live};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get, heap_slot_set};
-
 import rt.heap_tags.{
   RtError,
   obj_tag_array,
@@ -29,19 +24,12 @@ import rt.heap_tags.{
   obj_tag_rope_leaf,
   obj_tag_tuple,
 };
-
 import rt.iter_drop_raw.{rc_count_of};
-
 import rt.objects.{heap_alloc_array, heap_alloc_tuple, heap_array_items};
-
 import rt.pvec.{heap_pvec_to_vec};
-
 import rt.rope.{heap_rope_char_len};
-
 import rt.word.{Word, word_atom, word_int, word_unit};
-
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_small_len, word_unpack_small_bytes};
-
 import span.utf8.{is_utf8_cont_byte};
 
 /// Extracts `(heap, word)` from a fallible heap op or returns `(heap, word_atom(fallback))`.

@@ -4,16 +4,13 @@
 //! Mirrors: crates/zed-driver/src/kernel_port_bridge_ext.rs (pure bounded-queue and retry helpers).
 
 import rt.port_policy.{PolicyErr, policy_sat_add_u64, policy_sat_sub_u64};
-
 import rt.port_types.{
   CommitStrength,
   OverflowPolicy,
   commit_strength_allows_retry_or_hedge,
   commit_strength_atom_name,
 };
-
 import rt.word.{Word, word_unit};
-
 import rt.word_atoms.{u64_max};
 
 /// Outcome of pushing one `Word` into a [BridgePortQueue].

@@ -8,17 +8,11 @@
 //! - `bench_o1_tagged_mode_enc`: `O(1)` zero-allocation (`0 -> 0 B`, `<= 1.5x`) `s1_tagged_mode_enc`
 
 import stage1_driver.compiler.{check_source};
-
 import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
-
 import stage1_driver.lower_frames.{ext_pool_new};
-
 import stage1_driver.mod_graph.{build_workspace_env};
-
 import stage1_driver.rc_meta.{RC_TAG_NZ, RC_TAG_ZERO, s1_tagged_mode_enc};
-
 import stage1_driver.rodata.{rodata_pool_new};
-
 import stage1_driver.types.{empty_fn_sig};
 
 /// Small canonical Zed program used for linear `1x -> 8x` stage1 frontend + lowering + RC-pass scaling.

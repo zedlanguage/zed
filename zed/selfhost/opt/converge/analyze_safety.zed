@@ -9,25 +9,17 @@
 //! - Already-canonical bodies are skipped so `converge_module` is strictly idempotent.
 
 import opt.converge.analyze_lens.{collect_known_array_lens};
-
 import opt.converge.analyze_safety_node.{
   SafeStepState,
   atom_consts_only_in_record_or_buf,
   check_converge_node_safe,
 };
-
 import opt.converge.analyze_util.{def_of, node_ins, node_kind_opt, region_nodes, single_result};
-
 import opt.converge.types.{ArgSlot, FixpointMatch, ModuleSummary};
-
 import opt.laws.op_mask.{edge_fact_of, region_slice_arr, zir_type_eq};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.hash.util.{default_func_def, default_region};
-
 import zir.ir.{FuncDef, Region, ZirModule};
 
 /// Returns `true` iff [ty] is a non-float exact-equality scalar (`#int`, `#bool`, `#str`, `#unit`).

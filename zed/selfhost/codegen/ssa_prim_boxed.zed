@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_prim_boxed.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   convert_repr_ir,
@@ -12,7 +11,6 @@ import codegen.s3_core.clif_ir.{
   ir_iconst,
   unbox_from_word_ir,
 };
-
 import zir.ir_ops.{PrimOp};
 
 /// Returns `true` iff [op] is supported by the boxed-int inline fast path.

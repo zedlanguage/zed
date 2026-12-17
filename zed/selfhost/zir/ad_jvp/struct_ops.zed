@@ -6,29 +6,17 @@
 //! pass-through primitives.
 
 import zir.ad_jvp.arith.{emit_scalar_arith_jvp};
-
 import zir.ad_jvp.array_ops.{try_emit_array_prim_jvp};
-
 import zir.ad_jvp.carrier.{tangent_zir_type};
-
 import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_expect_1};
-
 import zir.ad_jvp.record_ops.{emit_record_get_jvp, emit_record_make_jvp, emit_record_with_jvp};
-
 import zir.ad_jvp.shared.{OptScalarCarrier, scalar_carrier_of};
-
 import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_lookup_dual};
-
 import zir.ad_jvp.types.{UnsupportedPrimOpErr};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ir_ops.{PrimOp};
-
 import span.types.{Span};
 
 /// Translates any `NodeKind::#prim(op)` node into its dual `(primal, tangent, tangent_type)`.

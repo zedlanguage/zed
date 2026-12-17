@@ -2,11 +2,8 @@
 //! escapes, capabilities, builtin call capabilities, grant strings, grant edits, and whole manifests.
 
 import resolve.deps.text.{int_to_str, str_join};
-
 import resolve.grants_caps_base.{builtin_call_capability};
-
 import resolve.manifest.{manifest_format_grant_addition, manifest_granted_for_unit, parse_manifest};
-
 import resolve.manifest_model.{
   Capability,
   GrantEntry,
@@ -19,7 +16,6 @@ import resolve.manifest_model.{
   is_valid_zed_name,
   manifest_default,
 };
-
 import resolve.manifest_parse.{
   grants_parse_error_display,
   parse_dotted_name,
@@ -27,9 +23,7 @@ import resolve.manifest_parse.{
   path_parse_error_display,
   unescape_zed_string,
 };
-
 import resolve.tests.util.{sp_text, text_checksum};
-
 import span.types.{file_id_new, span_synthetic};
 
 /// Renders `parse_dotted_name`.

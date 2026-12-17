@@ -4,9 +4,7 @@
 //! Pure module (`PortCaps = []`). Enforces strict `decode(encode(inst)) == inst` round-trip bijectivity.
 
 import consts.{A64_ARCH, A64_GPR, ABI_GEOM, CODEC, NO_REG};
-
 import inst_consts.{A64_BASE, A64_BIT, A64_LIM, A64_MASK};
-
 import util.{push_u32_le, read_u32_le};
 
 // --- 1. AArch64 Frame / `__chkstk` Instruction Tags (`0..=20`) ---

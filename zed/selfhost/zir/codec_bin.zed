@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-zir/src/codec_bin.rs
 
 import zir.codec_bin_dec.{decode_binary_impl};
-
 import zir.codec_bin_nodes.{write_funcs, write_nodes, write_regions};
-
 import zir.codec_bin_wire.{
   SymEncoder,
   BINARY_FLAGS_DDG_RANKS,
@@ -38,23 +36,14 @@ import zir.codec_bin_wire.{
   write_u64,
   write_u8,
 };
-
 import zir.ddg_codec.{write_attached_plans, write_ddg_ranks};
-
 import zir.error.{CodecError};
-
 import zir.facts.{CostHint, DomainSummary, EdgeFact};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_has_attached_plans, zir_has_par_fork_plans};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.keypath_codec.{collect_keypath_syms, write_keypaths};
-
 import zir.par_fork_codec.{write_par_fork_section_bin};
-
 import zir.remap_codec.{collect_remap_syms, write_remaps};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
 
 /// Computes the header flags: one bit per non-empty optional section.

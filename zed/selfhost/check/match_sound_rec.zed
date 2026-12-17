@@ -3,41 +3,23 @@
 //! Mirrors: crates/zed-check/src/match_sound_rec.rs
 
 import check.match_pat.{LoweredArmPat};
-
 import check.s5b_core.diag_helpers.{e_undiscriminated_pat};
-
 import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
-
 import check.s5b_core.types_base.{PatGuardPlan};
-
 import diag.model.{diag_error, diag_with_note};
-
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_pat, arena_pat_span};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_carriers, type_id_eq};
-
 import types.carrier.{carrier_mask};
-
 import types.print.{format_type};
-
 import types.record.{rec_guaranteed_fields, rec_open};
-
 import types.union.{narrow_union_type};
-
 import types.union.pat.{PatArena, pat_get, pat_types};
-
 import types.union.tracker_state.{MatchTracker};
-
 import types.union_project.{project_record_field};
 
 /// Full 18-bit carrier bitmask covering all semantic carrier kinds (`0x3_FFFF`).

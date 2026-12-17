@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-zir/src/remap_emit/sign_tests.rs
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{span_synthetic, u32_max};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -17,9 +14,7 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_lambda, builder_emit_prim};
-
 import zir.facts.{
   DomainSummary,
   ZirType,
@@ -31,11 +26,8 @@ import zir.facts.{
   int_interval_at_most,
   int_interval_closed,
 };
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ops.{id_span_new};
-
 import zir.remap.{
   NodeRemapInfo,
   ZirCatalogEntry,
@@ -44,9 +36,7 @@ import zir.remap.{
   ZirWitnessDetail,
   zir_injectivity_catalog_version,
 };
-
 import zir.remap_emit.{builder_attach_remap};
-
 import zir.remap_emit.sign.{
   power_lambda_key,
   power_literal,

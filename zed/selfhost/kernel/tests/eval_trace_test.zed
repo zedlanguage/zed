@@ -2,13 +2,9 @@
 //! `crates/zed-kernel/src/eval_trace.rs`.
 
 import intern.interner.{SymId, interner_new};
-
 import kernel.error.{builtin_atoms_from_interner, opt_val_none};
-
 import kernel.eval_hooks.{EvalBreakValRes};
-
 import kernel.eval_state.{EvalSession, eval_session_new, session_alloc_val};
-
 import kernel.eval_trace.{
   DEFAULT_MAX_TRACE_STAGES,
   StageValue,
@@ -29,17 +25,11 @@ import kernel.eval_trace.{
   var_value_trace_stages_with_final,
   with_value_trace,
 };
-
 import kernel.eval_types.{Frame, eval_config_default};
-
 import kernel.family.{family_alloc, opt_family_id_none};
-
 import kernel.fix_tx.{FIX_PENDING_SYM_RAW, session_fix_pending_atom};
-
 import kernel.port.{memory_ports_new};
-
 import kernel.term.{term_arena_new};
-
 import kernel.value_types.{FamilyId, TermId, ValId, val_alloc, val_arena_new, val_i64};
 
 /// Fallback stage value used for out-of-bounds guards.

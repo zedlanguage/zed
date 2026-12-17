@@ -6,7 +6,6 @@
 //! propagation, seeded with LR extension sets on left-recursive tokens.
 
 import ds.id.{fill_bools, set_bool};
-
 import syntax.user_grammar.charset.{
   CharSet256,
   charset_empty,
@@ -14,11 +13,8 @@ import syntax.user_grammar.charset.{
   charset_union,
   charset_union_changed,
 };
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
-
 import syntax.user_grammar.verify_first.{fill_charsets, set_charset};
-
 import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
 
 /// Computes greedy continuation character sets for every rule and expression in `O(V + E)`.

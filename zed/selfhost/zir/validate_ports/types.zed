@@ -9,25 +9,15 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/summary.rs
 
 import zir.validate_ports.state_graph.{CallableIndex};
-
 import zir.validate_ports.tokens.{RegionStateSummary};
-
 import ds.id.{set_int};
-
 import intern.interner.{SymId};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.error.{ZirError};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
-
 import zir.validate_ports.state_graph_ext.{node_get, value_get};
-
 import zir.ir_ops.{PortOp};
 
 /// Diagnostic message when a `#portCall` input 0 is neither `State(port)` nor root `Unit`.

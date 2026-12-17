@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-opt/src/stream_bridge/tests.rs.
 
 import hash.digest.{digest_eq};
-
 import opt.stream_bridge.{
   BridgeRejectReason,
   ExecutionSchedule,
@@ -20,14 +19,12 @@ import opt.stream_bridge.{
   stream_bridge_is_elided,
   stream_bridge_reject_reason,
 };
-
 import opt.stream_bridge_lower.{
   count_module_thetas,
   eval_stream_bridge_fused,
   eval_stream_bridge_reference,
   lower_stream_bridge_to_zir,
 };
-
 import zir.stream_ir.{StreamPlan, StreamStage};
 
 /// Named test constants avoiding bare magic literals.

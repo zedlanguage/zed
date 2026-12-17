@@ -1,21 +1,13 @@
 //! Collection constructor and method lowering helpers (`PortCaps = []`) for `lower_rt.zed`.
 
 import stage1_driver.ir_build.{irb_const_i64, irb_load_i64, irb_store_i64};
-
 import stage1_driver.lower_box.{box_val_to_word, emit_rt_call, s1_map_key_kind, val_type_of};
-
 import stage1_driver.lower_frames.{Emit, LowerVal};
-
 import stage1_driver.lower_builtins_ext.{try_lower_any_field};
-
 import stage1_driver.lower_surface.{try_lower_arr_hof_method, try_lower_str_surface_prop};
-
 import stage1_driver.lower_util.{expect_int_vreg};
-
 import stage1_driver.s1_types.{S1Type};
-
 import stage1_driver.types.{CompileErr, err_check};
-
 import stage1_driver.rc_meta.{WORD_BYTES};
 
 /// Refines `#any` element/key/value type [old_ty] using concrete [got_ty] on first insertion.

@@ -7,11 +7,8 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_clone.rs.
 
 import zir.ad_jvp.shared.{jvp_math_catalog_lookup_func, scalar_carrier_of};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{
   Node,
   Region,
@@ -23,9 +20,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, NodeKind};
-
 import zir.ad_vjp.builder.{
   vb_create_region,
   vb_emit_apply,
@@ -37,23 +32,14 @@ import zir.ad_vjp.builder.{
   vb_emit_theta,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.builder_else.{vb_emit_else_handle};
-
 import zir.ad_vjp.ctrl_clone_scan.{region_parts};
-
 import zir.ad_vjp.maps.{IntIntMap, iimap_get, iimap_set};
-
 import zir.ad_vjp.math.{emit_math_primal_call};
-
 import zir.ad_vjp.state.{VerbatimJob, VjpState, VjpStateRes, vjp_push_job};
-
 import zir.ad_vjp.types.{MalformedOpErr, VjpCheckRes, VjpError};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{opt_int_or, slice_ints};
-
 import intern.interner.{sym_id};
 
 /// Result pairing updated [VjpState] with updated local value map [IntIntMap].

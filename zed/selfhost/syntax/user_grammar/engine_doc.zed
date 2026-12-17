@@ -7,11 +7,8 @@
 //! fields, lists, token spans, and byte slices in `O(1)` amortized time.
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import syntax.user_grammar.compile_types.{UserRuleId};
-
 import syntax.user_grammar.value.{
   ParsedField,
   ParsedNode,

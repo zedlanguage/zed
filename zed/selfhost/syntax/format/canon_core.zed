@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-syntax/src/format/canon.rs
 
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_item.{TypeParamDecl};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
-
 import syntax.format.doc.{
   DocArena,
   DocId,
@@ -26,11 +19,8 @@ import syntax.format.doc.{
   doc_group,
   doc_nest,
 };
-
 import syntax.format.prec.{expr_prec_of, needs_brace_body_parens_of};
-
 import syntax.format.prec_const.{prec_lambda};
-
 import syntax.format.trivia.{SourceTrivia};
 
 /// Payload of `#drainLeading` in [BuildTask].

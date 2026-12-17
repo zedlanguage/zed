@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/typed_holes/scan.rs
 
 import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.types.{CheckInputs, TypeEnv};
-
 import check.s5a_core.types_aux.{AstTypeId};
-
 import check.typed_holes.{ast_type_hole_id, record_type_hole};
-
 import check.typed_holes.scan_roots.{drain_expr_type_roots, push_decl_type_roots};
-
 import check.typed_holes.types.{hole_span_key};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_ty, arena_type_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.ast.side.{arena_arrow_domain_upper};
-
 import syntax.ast.ty_pat.{ArrowParam, TypeArg, TypeField};
-
 import types.arena_node.{TypeId};
 
 /// Resolves a callable's declared return type `(TypeId, Span)`, returning `(hole_tid, #none)` when the return

@@ -7,31 +7,23 @@
 //! `verify.domain_fact`, `verify.cert_error`, `verify.farkas`, `verify.grade`, and `zir.error` modules.
 
 import verify.cert.{DomainFactKind};
-
 import verify.cert_error.{CertError};
-
 import verify.domain_fact.{DomainFactError};
-
 import verify.farkas.{FarkasError};
-
 import verify.fuse_check.error.{
   FuseCheckContext,
   FuseCheckError,
   fuse_check_context_relaxed,
   fuse_check_context_strict,
 };
-
 import verify.fuse_check.step_audit.{FusionAuditReport};
-
 import verify.grade.{Grade};
-
 import verify.law_replay.error.{
   LawReplayContext,
   LawReplayError,
   law_replay_context_strict,
   law_replay_context_with_determinism_relaxed,
 };
-
 import zir.error.{ZirError};
 
 /// Combined policy context for unified `Law` + `Fusion` + `DomainFact` certificate verification.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/theories/expr_subst.rs
 
 import check.theories.error.{ErrChainStep, TheoryError};
-
 import check.theories.expr.{
   TheoryBinOp,
   TheoryCall,
@@ -17,15 +16,10 @@ import check.theories.expr.{
   theory_bool_lit,
   theory_unary,
 };
-
 import check.theories.expr_subst.{collect_free_vars, find_captured};
-
 import check.theories.expr_traits.{theory_expr_eq};
-
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
 
 /// Zipper frame used to rebuild `TheoryExpr` after replacing the target subterm.

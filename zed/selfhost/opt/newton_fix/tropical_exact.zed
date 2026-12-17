@@ -21,9 +21,7 @@ import opt.newton_fix.poly.{
   poly_system_new,
   poly_term_new,
 };
-
 import opt.newton_fix.semiring.{SemiVal, SemiringKind};
-
 import opt.newton_fix.semiring_ops.{
   get_semi,
   semi_from_tropical_signed_i128,

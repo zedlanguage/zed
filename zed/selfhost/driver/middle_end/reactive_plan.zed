@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-driver/src/middle_end/reactive_pass.rs (`design/05-07 §§2–8`) in pure `DotAssign` Zed.
 
 import ds.id.{fill_ints, set_int};
-
 import num.int.convert.{U64_MAX};
-
 import resolve.deps.text.{int_to_str};
-
 import zir.arr.{get_int};
-
 import zir.ir.{Node, Region, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Five-tier totally ordered variability stratum lattice (`zed_stage::reactive::ChangeStratum`).

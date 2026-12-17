@@ -5,25 +5,15 @@
 //! `types.union.witness_synth_types`).
 
 import domains.core_ds.{iota_int};
-
 import intern.interner.{StringInterner};
-
 import types.arena_node.{TypeArena, TypeId, arena_mu_meta_of};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.dnf.indices.{raw_result, typed_ids};
-
 import types.dnf_eval.{normalize_dnf};
-
 import types.empty.{empty_engine_new, engine_is_empty};
-
 import types.error.{TypeRefusal, refusal_coupled_tuple_cover};
-
 import types.union.witness_cands.{CompoundCandidate, collect_compound_candidates};
-
 import types.union.witness_data.{
   TypeWitness,
   WitnessHints,
@@ -33,7 +23,6 @@ import types.union.witness_data.{
   witness_to_exact_type,
   witness_tuple,
 };
-
 import types.union.witness_synth_types.{
   CoordState,
   OptWitness,
@@ -47,9 +36,7 @@ import types.union.witness_synth_types.{
   opt_w_some,
   synth_simple_atom,
 };
-
 import types.union_witness_compound.{NextBoxMode, expand_coord_at, reduce_unit_boxes};
-
 import types.union_witness_scalar.{synth_scalar_witness};
 
 /// Schedules a single [CompoundCandidate] onto [st].

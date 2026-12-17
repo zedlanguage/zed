@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/ffi/sig.rs
 
 import check.ffi.diag.{FfiDetailInfo, FfiMissingLostInfo, FfiSecretLeakInfo, FfiUnrepInfo, FfiViolation};
-
 import check.ffi.model.{
   FFI_SIG_HASH_DOMAIN,
   FfiExportMode,
@@ -14,27 +13,16 @@ import check.ffi.model.{
   ffi_target_ptr_size,
   ffi_target_tag,
 };
-
 import check.ffi.represent.{check_type_c_representable};
-
 import check.ffi.represent_agg.{CReprSummary, c_repr_kind_hash_into, is_pow2};
-
 import diag.text_util.{diag_int_dec};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
-
 import span.types.{Span};
-
 import types.arena.{ty_arena_get};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{atom_tags, without_atoms};
 
 /// Verified FFI signature summary emitted by [verify_ffi_signature].

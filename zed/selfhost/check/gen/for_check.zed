@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/gen/for_check.rs
 
 import check.gen.boundary_expr.{extract_const_range_interval};
-
 import check.gen.checkpoint.{check_break_checkpoint_acyclicity, compute_break_checkpoints};
-
 import check.gen.disjoint_mut.{MASKED_KEY_DEF, MASKED_KEY_SYM, find_non_injective_mut_calls};
-
 import check.gen.dot_loop.{loop_summary};
-
 import check.gen.flow.{analyze_loop_flow};
-
 import check.gen.loop_check.{check_loop_guards, validate_guard_bool};
-
 import check.gen.state.{ForBodyState, GenTable};
-
 import check.gen.types.{
   E_GEN_NON_DISJOINT_MUT,
   E_GEN_NON_INJECTIVE_MUT_KEY,
@@ -25,31 +18,18 @@ import check.gen.types.{
   emit_gen_error,
   emit_gen_error_with_note,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, check_env_set_expr_ty};
-
 import domains.interval.{iv_at_least, iv_from_i64};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.gen.{LoopSyntaxSummary};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_ctors.{arena_array, arena_int_interval};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId, arena_get};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{without_atoms};
 
 /// Maximum unsigned 8-bit integer value (`255`).

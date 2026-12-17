@@ -2,7 +2,6 @@
 //! `ad_opt` `Theta`/`Gamma` scalarization + `O(1)` `ParForkPlan` rebuild (`opt.ad_opt.{scalarize,rebuild}`).
 
 import intern.interner.{sym_id};
-
 import opt.ad_opt.builder.{
   ad_builder_begin_function,
   ad_builder_create_region,
@@ -17,31 +16,18 @@ import opt.ad_opt.builder.{
   ad_builder_set_entry,
   ad_builder_set_region_results,
 };
-
 import opt.ad_opt.rebuild.{rebuild_module_into_builder};
-
 import opt.ad_opt.rebuild_par.{build_par_fork_plan_index};
-
 import opt.ad_opt.scalarize.{scalarize_module_tuples_simple};
-
 import opt.gamma_tuple_split.{split_gamma_tuples};
-
 import opt.gamma_tuple_split_tree.{MAX_GAMMA_TUPLE_SPLIT_ARITY, repr_conflict};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.builder.{ParamSpec};
-
 import zir.builder_emit.{builder_emit_par_fork};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.par_fork.{ParForkEmitSpec, WorkQuantum, work_quantum_zero};
-
 import zir.validate.{validate_module};
 
 /// File-local test constants.

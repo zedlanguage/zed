@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/mix/structured.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{sym_id};
-
 import span.types.{Span};
-
 import stage.bta.types.{bta_summary_trick_for_consumer};
-
 import stage.core_topo.{mark_dead_region_subtree_pruned};
-
 import stage.mix.env.{
   eng_bind_entry,
   eng_bind_node_outs,
@@ -24,9 +20,7 @@ import stage.mix.env.{
   eng_materialize_vals,
   eng_topo_nodes,
 };
-
 import stage.mix.map_fold.{eng_get_const_map, eng_record_const_map};
-
 import stage.mix.structured_par.{
   eng_finish_dag_schedule,
   eng_finish_par_bool,
@@ -35,11 +29,8 @@ import stage.mix.structured_par.{
   eng_push_frames_rev,
   eng_step_par_node,
 };
-
 import stage.mix.theta_unroll.{eng_finish_theta_unroll, eng_step_theta};
-
 import stage.mix.trick_emit.{eng_start_gamma_trick};
-
 import stage.mix.types.{
   ElseFinish,
   GammaFinish,
@@ -51,22 +42,16 @@ import stage.mix.types.{
   mix_region_work_normal,
   node_arena_bytes,
 };
-
 import zir.builder.{builder_set_region_results};
-
 import zir.builder_emit.{
   builder_emit_else_handle,
   builder_emit_gamma,
   builder_emit_lambda,
   builder_emit_theta,
 };
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Region, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, OptRegionId};
 
 /// Selects static `Gamma` branch index for constant [sel], or `-1` when not statically resolvable.

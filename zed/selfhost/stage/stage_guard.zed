@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-stage/src/stage_guard.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.model.{DiagDoc, diag_error};
-
 import ds.id as dsid;
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import stage.eval_cache.{ResidualReason};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,
@@ -21,17 +16,11 @@ import stage.p2_core.dag_types.{
   compile_dag_len,
   compile_dag_node,
 };
-
 import stage.p2_core.limits.{StageError, StageLimits};
-
 import stage.pe_barrier.{PeOutcome, PePrunedArms};
-
 import syntax.ast.{AstArena, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
-
 import zir.arr.{get_bool};
 
 /// Permanent diagnostic code emitted when a check frontier blocks on an unresolved PE dependency.

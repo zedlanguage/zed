@@ -7,17 +7,11 @@
 //! Mirrors: crates/zed-zir/src/frames_eval.rs
 
 import zir.frames.{FrameAccessSite, FrameWindowPlan};
-
 import zir.frames_eval_vm.{eval_err, wrap_i64};
-
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.theta.{ThetaRetentionSpec, theta_retention_covers_lookback, theta_step_count_min_steps};
-
 import ds.id.{set_int};
-
 import num.int.{I64_MAX};
-
 import zir.arr.{slice_ints};
 
 /// Execution input shared by [eval_frame_plan_ref] and `eval_lowered_frame_zir`.

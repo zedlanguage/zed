@@ -15,11 +15,8 @@ import verify.cost_cert.expr_mono.{
   cost_monomial_validate,
   cost_monomial_var,
 };
-
 import verify.cost_cert.expr_var.{SizeVar, ValidateRes, max_cost_terms};
-
 import num.rat.{Rat, rat_add, rat_eq, rat_is_positive, rat_one};
-
 import verify.codec_int.{rat_ceil_zed, rat_floor_zed, rat_from_zed};
 
 /// One positive term $c \cdot m$ inside a canonical `#sum` [CostExpr].

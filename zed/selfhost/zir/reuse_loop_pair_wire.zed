@@ -7,21 +7,13 @@
 //! `compute_region_scopes` is in `zir.reuse_loop_pair_wire_scope`. Every pass is `O(V + E)`.
 
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import zir.prim_meta.{prim_consumes_slot, prim_is_non_retaining_read, prim_produces_unique};
-
 import zir.prim_meta_reuse.{value_may_be_atom};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_node};
-
 import zir.rc_plan.{OwnershipMode};
-
 import zir.rc_reuse.layout.{ReuseLayout};
-
 import zir.reuse_loop_pair_wire_regions.{
   FwdEdges,
   add_fwd,
@@ -32,9 +24,7 @@ import zir.reuse_loop_pair_wire_regions.{
   wire_gamma_unique,
   wire_theta_unique,
 };
-
 import ds.id.{fill_ints, set_int};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Seeds duplicated values and wires the uniqueness edges of every node of [m] (Rust

@@ -8,25 +8,15 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/analyze.rs.
 
 import zir.ad_jvp.clone_math_need.{MathCloneNeed, collect_needed_math_clones};
-
 import zir.ad_jvp.shared.{jvp_math_catalog_lookup_func};
-
 import zir.ad_jvp.types.{JvpConfig};
-
 import zir.arr.{OptInt, concat_ints};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import zir.par_bool.{zir_par_bool_branches};
-
 import zir.par_fork_io.{zir_dag_schedule_chunks};
-
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
 
 /// Returns an empty sentinel [Region] for unreachable bounds-check fallbacks.

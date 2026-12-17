@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-driver/src/lsp_session/cross_file.rs
 
 import driver.live_patch.engine.{LivePatchEngine};
-
 import driver.lsp_session.features.{LspHoverInfo, LspLocation, build_hover_info};
-
 import driver.lsp_session.features_sort.{SpanFactEntry};
-
 import driver.lsp_session.state.{WorkspaceUnitSlot};
-
 import driver.s1_core.text.{
   bytes_rfind_byte,
   is_ascii_alnum,

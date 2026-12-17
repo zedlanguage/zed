@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/gen/boundary_expr.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Appends call argument value handles onto [stack].

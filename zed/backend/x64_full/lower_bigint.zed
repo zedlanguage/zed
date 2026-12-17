@@ -7,15 +7,10 @@
 //! GPR or XMM is live across the slow path, preserving strict `x64_full` fixed-frame MOp invariants.
 
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{WIDTH};
-
 import bytes_util.{gi, patch_i32};
-
 import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
-
 import ir.{IR, RegAllocPlan};
-
 import par_copy.{emit1, load_gpr, store_gpr};
 
 /// Checked-BigInt lowering flag, relocation kinds, and runtime symbol indices.

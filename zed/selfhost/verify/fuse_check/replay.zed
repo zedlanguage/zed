@@ -6,25 +6,15 @@
 //! `ReplayedFusion`, `finish_replay`, and `verify_stage_properties` live in `replay_base`.
 
 import intern.interner.{StringInterner};
-
 import verify.cert.{FusionCert};
-
 import verify.fuse_check.analyze.{analyze_cert_node};
-
 import verify.fuse_check.analyze_types.{AnalyzedNode};
-
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
-
 import verify.fuse_check.index.{VerifyIndex, idx_producer, verify_index_build};
-
 import verify.fuse_check.replay_base.{ReplayedFusion};
-
 import verify.fuse_check.replay_horiz.{replay_horizontal};
-
 import verify.fuse_check.replay_vert.{replay_vertical};
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.ir.{ZirModule};
 
 /// Independently classifies and replays [fusion] against [before], enforcing every fusion soundness guard.

@@ -15,19 +15,12 @@
 //! - Rust mutates the plan and the borrow plan in place; here both travel in a [RestituteAcc] value.
 
 import zir.ir.{ZirModule};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs, borrow_plan_region_params};
-
 import zir.rc_liveness.{ModuleLiveness, collect_child_regions, liveness_region_subtree_uses};
-
 import zir.rc_outcomes_types.{RestitutedCallSite, UnhandledDropPair};
-
 import zir.rc_plan.{OwnershipMode};
-
 import intern.interner.{SymId, sym_id, sym_id_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// One restituted value scheduled at the entry of a handler or branch region (Rust `RestituteEntry`).

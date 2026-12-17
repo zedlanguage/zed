@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-driver/src/doc_site/render_html.rs
 
 import driver.doc_site.code_fmt.{format_zed_fence_code, highlight_zed_code};
-
 import driver.doc_site.latex.{render_latex_to_mathml};
-
 import driver.doc_site.links.{LinkContext, LinkIndex, link_index_lookup_signature, link_index_resolve};
-
 import driver.doc_site.markdown_ops.{MdBlock, TableAlign};
-
 import driver.doc_site.md_inline.{MdInline};
-
 import driver.s1_core.text.{
   bytes_slice_str,
   dec_str,
@@ -25,7 +20,6 @@ import driver.s1_core.text.{
   str_trim,
   xml_escape,
 };
-
 import syntax.ast.dot_assign.{SyntaxMode};
 
 /// ASCII URL delimiter bytes (`'/'`, `'?'`, `'#'`).

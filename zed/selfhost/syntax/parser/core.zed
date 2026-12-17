@@ -13,21 +13,13 @@
 //! one parse cost `O(n)` in total.
 
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, u32_max};
-
 import syntax.token.{Token, TokenKind};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.error.{SyntaxError};
-
 import syntax.ast.{AstArena, arena_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.dot_assign_arena.{arena_set_syntax_mode, arena_syntax_mode};
-
 import syntax.lexer.string_decode.{PlannedInterpEntry, RawStringSegment};
 
 /// Maximum recursive syntax nesting depth for expressions, types, and declarations.

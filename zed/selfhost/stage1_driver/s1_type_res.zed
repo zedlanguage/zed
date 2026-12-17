@@ -5,15 +5,10 @@
 //! Pure module (`PortCaps = []`). Executes with `O(1)` native call stack and zero recursion.
 
 import bytes_util.{gi};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_ty};
-
 import syntax.ast.ids.{TypeId};
-
 import syntax.ast.ty_pat.{TypeArg};
-
 import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_merge};
 
 /// Maximum byte length of a fixed-width integer type name (e.g. `u128`).

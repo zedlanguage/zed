@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-codegen/src/jit_move.rs
 
 import codegen.s1_core.clif_ir.{CodegenError};
-
 import rt.heap.{heap_dec_rc, heap_header, heap_inc_rc};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{obj_tag_closure};
-
 import rt.owned_core.{OwnedWord, heap_owns_word, heap_release_owned, heap_wrap_allocated, owned_word_unit};
-
 import rt.word.{Word, word_is_heap_ptr, word_is_scalar, word_unit};
-
 import zir.rc_plan.{OwnershipMode};
 
 /// Maximum number of arguments accepted by the JIT call wrapper (`16`).

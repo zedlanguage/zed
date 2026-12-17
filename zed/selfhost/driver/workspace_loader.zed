@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-driver/src/workspace_loader.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import diag.bag.{DiagBag, diag_bag_has_errors, diag_bag_new, diag_bag_push, diag_bag_sort_and_dedup};
-
 import driver.middle_end.{MiddleEndLevel};
-
 import driver.pin_ops.{
   UnitImportPinSite,
   UnitPinMeta,
@@ -13,54 +11,37 @@ import driver.pin_ops.{
   verify_pin_file_entries,
   verify_workspace_pins_pure,
 };
-
 import driver.pin_ops_diamond.{verify_hash_scoped_lockfile_entries};
-
 import driver.s2_core.types.{StageLimits, SyntaxMode, stage_limits_default};
-
 import driver.workspace_diags.{
   check_reserved_decl_names,
   manifest_error_to_doc,
   missing_manifest_doc,
   missing_unit_file_doc,
 };
-
 import driver.workspace_ext.{
   canonicalize_import_segs,
   expected_dep_display,
   libzed_pkg_name,
   resolve_dep_unit_file_virtual,
 };
-
 import driver.workspace_fs.{
   compute_entry_unit_path,
   discover_package_root_virtual,
   effective_workspace_mode,
   join_unit_path,
 };
-
 import driver.workspace_loader.resolve_grants.{should_check_workspace_grants};
-
 import hash.digest.{Digest};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import resolve.grants_model.{GrantPolicy};
-
 import resolve.manifest.{parse_manifest};
-
 import resolve.manifest_model.{PackageManifest};
-
 import resolve.model.{UnitId};
-
 import resolve.pins.{pin_file_parse};
-
 import resolve.pins_model.{PinMismatch};
-
 import span.types.{FileId, Span};
-
 import syntax.ast.dot_assign as ast_da;
-
 import zir.arr.{get_str};
 
 /// Synthetic virtual `FileId` bases for in-memory `zed.manifest` and `zed.pins` files.

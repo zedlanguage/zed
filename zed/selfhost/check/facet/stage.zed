@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/facet/stage.rs
 
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import span.types.{Span};
 
 /// Permanent diagnostic code for checker-stage violations in user facets/reductions (`design/04-04 §2.2`).

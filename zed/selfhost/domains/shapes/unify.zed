@@ -12,7 +12,6 @@ import domains.shapes.errors.{
   shape_res_is_ok,
   witness_constant,
 };
-
 import domains.shapes.expr.{
   AffineSize,
   AffineTerm,
@@ -23,7 +22,6 @@ import domains.shapes.expr.{
   aff_zero,
   size_var_display,
 };
-
 import domains.shapes.ext_dom.{
   Interval,
   iv_as_singleton,
@@ -33,24 +31,17 @@ import domains.shapes.ext_dom.{
   iv_top,
   refusal_coupled_dense,
 };
-
 import domains.shapes.ext_dom_int.{CmpOp};
-
 import domains.shapes.offset_uf.{OffsetUnionFind, ouf_find_const, ouf_new};
-
 import domains.shapes.size_expr.{SizeExpr, size_display, size_eq, size_is_nonlinear, size_to_affine};
-
 import domains.shapes.unify_pass.{rewrite_eqs_pass, rewrite_via_uf, sync_uf_bounds};
-
 import domains.shapes.unify_solve.{solve_active_constraints};
-
 import domains.shapes.unify_verify.{
   ShapeIneq,
   handle_collapsed_ineq,
   validate_affine_vars,
   verify_solved_singletons,
 };
-
 import domains.units.ext_num.{int_to_dec};
 
 /// Solved affine tensor-size environment with exact tightened `int[0..]` bounds and canonical variable

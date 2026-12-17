@@ -5,13 +5,9 @@
 //! `arena_repr`, `arena_intern`, `arena_ops`, `record_ops`, and `atoms` form a strict acyclic import DAG.
 
 import domains.product.{IntDomain};
-
 import types.carrier.{CarrierMask, carrier_mask_empty};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.error.{TypeRefusal, refusal_capacity_overflow};
-
 import types.float_domain.{FloatDomain};
 
 /// Compact handle for an interned type inside [TypeArena].

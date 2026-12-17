@@ -6,11 +6,8 @@
 //! theorem in `verify/lean/ZedVerify.lean` (`ZedVerify.Z3OptPass2`).
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{IrFunc, convert_repr_ir, ir_emit1, ir_iconst};
-
 import domains.congruence.{Congruence, cong_is_singleton};
-
 import zir.ir_ops.{PrimOp};
 
 /// Inclusive signed `i64` interval bounds (present when statically proved finite).

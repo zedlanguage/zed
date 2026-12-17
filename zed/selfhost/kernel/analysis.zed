@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-kernel/src/analysis.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{KernelDagChunk, MatchArm, Term, TermArena, TermField, pat_get, term_get};
-
 import kernel.value_types.{PatId, TermId};
 
 /// Collects all variable symbols bound by [root_pat] iteratively (`analysis.rs::collect_pattern_bindings`).

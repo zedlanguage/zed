@@ -11,25 +11,15 @@
 //! $O(n \cdot a)$ for $n$ component nodes and $a$ operands.
 
 import opt.egraph.analysis.{RS_TAG, eclass_data_empty};
-
 import opt.egraph.cert.convert.{safety_to_cert};
-
 import opt.egraph.cert.lca.{ProofTreeIndex, pti_component_nodes_below};
-
 import opt.egraph.cert.types.{CertEmitError, ce_err_ok, ce_err_witness_not_found};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_raw_node};
-
 import opt.egraph.node.{EAC_OP, EBOP, ENODE_TAG, EUOP, ENode, enode_empty};
-
 import opt.egraph.node_limits.{eg_err_is_ok};
-
 import opt.egraph.proof_log.{ProofEdge};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
 
 /// Constant-fold witness plan for one proof edge.

@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-resolve/src/prelude_interface_verify.rs
 
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_hash_str};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.deps.sort.{sort_dedup_ints, sort_dedup_strs};
-
 import resolve.deps.text.{str_byte};
-
 import resolve.prelude_interface_types.{
   PreludeDeclInterface,
   PreludeDeclKind,
@@ -25,9 +18,7 @@ import resolve.prelude_interface_types.{
   prelude_decl_interface_empty,
   prelude_unit_interface_empty,
 };
-
 import resolve.prelude_load_core.{LoadedPrelude, compute_prelude_bundle_hash};
-
 import resolve.prelude_scan.{CodeIdentToken, collect_code_ident_tokens_range};
 
 local K = { #piv_utf8_cont_mask -> 192, #piv_utf8_cont_tag -> 128 };

@@ -12,25 +12,15 @@
 //!   `unneeded_waiver = true` on already-proved obligations and NEVER excusing any refutation.
 
 import hash.digest.{Digest};
-
 import intern.interner.{SymId, sym_id};
-
 import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, combine_premises_goal};
-
 import verify.discharge.lattice.{obligation_grade_is_proof, obligation_grade_rank};
-
 import verify.discharge.rung1.{run_rung1};
-
 import verify.discharge.rung2.{run_rung2};
-
 import verify.discharge.rung3.{run_rung3};
-
 import verify.discharge.rung4_5.{run_rung4};
-
 import verify.discharge.rung5.{run_rung5};
-
 import verify.discharge.rung6_9.{run_rung6, run_rung7, run_rung8};
-
 import verify.discharge.types.{
   CounterexampleWitness,
   DischargeConfig,
@@ -39,7 +29,6 @@ import verify.discharge.types.{
   RungId,
   SymValBinding,
 };
-
 import verify.discharge.verdict.{
   DischargeVerdict,
   OptZedProofArtifact,
@@ -48,21 +37,13 @@ import verify.discharge.verdict.{
   verdict_is_refuted,
   verdict_rung8_failed,
 };
-
 import verify.grade.{grade_rank};
-
 import verify.proof_kernel.codec.{encode_proof_term};
-
 import verify.proof_kernel.context.{law_context_new, theorem_digest};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_replay.cache_key.{proof_artifact_build, proof_cache_key_new};
-
 import verify.proof_replay.types.{ReplayError, proof_kernel_version, witness_block_new};
-
 import verify.tactics.kernel_bridge.{prove_presburger_with_kernel};
-
 import zir.arr.{get_int};
 
 /// Result of [build_witness_artifact].

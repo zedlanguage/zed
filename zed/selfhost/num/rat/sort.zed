@@ -21,19 +21,12 @@ import num.consts.{
   U32_MASK,
   U32_SIGN_BIT,
 };
-
 import num.error.{ord_is_gt};
-
 import num.float.{canon_f64_new, canon_f64_total_order_key, int_to_f64_exact};
-
 import num.int.{Int, int_as_small, int_bit_len, int_to_signed_limbs, int_to_zed};
-
 import num.int.bigint.{limbs_shl, limbs_to_nonneg};
-
 import num.int.bigint_div.{limbs_div_rem};
-
 import num.radix.{RadixEntry, lsd_radix_sort};
-
 import num.rat.{Rat, rat_cmp, rat_is_negative, rat_is_zero, rat_zero};
 
 /// Threshold $2^{53}$ within which signed integers convert losslessly to `f64`.

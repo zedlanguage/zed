@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/elab/lower_r3_ops.rs
 
 import intern.interner.{interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{arena_get};
-
 import zir.facts.{EdgeFact};
-
 import check.elab.{ArgPun, ArgSource, ElabError};
-
 import check.elab.call_reorder.{written_index_for_slot};
-
 import check.elab.lower_call_args.{raw_arg_sources};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
-
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_expr_type, typed_indirect_call_arg_order};
 
 /// Bit flag indicating descending sort order in `#seqSort`.

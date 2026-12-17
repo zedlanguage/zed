@@ -1,7 +1,6 @@
 //! Adversarial audit regression tests for `zed/lib/ml/jax/` (`PortCaps = []`).
 
 import linalg.{cholesky_2d, qr_mgs, solve_lower, solve_upper};
-
 import transforms.{grad_max_error};
 
 /// BUG-14: `solve_lower`, `solve_upper`, and `qr_mgs` must reject `NaN` pivots/norms fail-closed.

@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-syntax/src/format/expr.rs
 
 import syntax.ast.{arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{
   DisplayExpr,
   FieldUpdate,
@@ -18,23 +15,14 @@ import syntax.ast.expr_ops.{
   bin_op_as_str,
   range_kind_as_str,
 };
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.ast.side.{arena_expr_param_pat};
-
 import syntax.ast.side_bimap.{arena_display_sep, arena_op_func_text};
-
 import syntax.ast.spec_meta_arena.{arena_is_erased_param};
-
 import syntax.format.decl_spec.{fmt_expand_without};
-
 import syntax.format.dot_assign.{fmt_expand_if_with_style};
-
 import syntax.format.else_fmt.{fmt_expand_else};
-
 import syntax.format.where_match_fmt.{fmt_try_expand_for_where_match};
-
 import syntax.format.fmt_core.{
   Fmt,
   fmt_push_call_args_with,
@@ -51,14 +39,12 @@ import syntax.format.fmt_core.{
   fmt_push_ty,
   fmt_sym,
 };
-
 import syntax.format.gen.{
   fmt_expand_loop,
   fmt_expand_mut_method_call,
   fmt_expand_par_bool,
   fmt_expand_with_facet,
 };
-
 import syntax.format.prec.{
   binary_lhs_min_prec_of,
   comma_item_min_prec_of,
@@ -68,11 +54,8 @@ import syntax.format.prec.{
   infix_operand_needs_parens,
   needs_brace_body_parens_of,
 };
-
 import syntax.format.prec_lead.{annot_operand_needs_parens};
-
 import syntax.format.remap.{fmt_expand_remap};
-
 import syntax.format.prec_const.{
   bin_prec_bounds,
   prec_else,
@@ -86,7 +69,6 @@ import syntax.format.prec_const.{
   prec_rel,
   tprec_union,
 };
-
 import syntax.format.text_util.{interp_literal_escaped};
 
 /// Pushes an operand of an `~infix~` call, parenthesizing when required by non-transitive infix precedence.

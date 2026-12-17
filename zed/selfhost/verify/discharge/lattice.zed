@@ -6,9 +6,7 @@
 //! `BuildTier::Default <= Strict <= Total`.
 
 import verify.grade.{Grade};
-
 import hash.digest.{Digest, digest_eq};
-
 import span.types.{Span};
 
 /// Payload of `#ogObligated`, recording deterministic property-testing evidence.

@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-kernel/src/analysis_ports.rs
 
 import intern.interner.{SymId};
-
 import kernel.analysis.{collect_term_children};
-
 import kernel.port.{MemoryPorts, ports_is_log};
-
 import kernel.term.{MatchArm, Term, TermArena, term_get};
-
 import kernel.value_coll_sort.{val_record_get};
-
 import kernel.value_types.{PatId, RecordEntry, TermId, ValArena, val_get};
 
 /// Worklist state `(tid, call_pos, cap_idx)` for eager port-push reachability.

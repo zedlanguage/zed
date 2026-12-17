@@ -4,54 +4,32 @@
 //! Mirrors: crates/zed-check/src/infer.rs
 
 import check.coll_ops.{check_eq_finiteness, check_membership_op};
-
 import check.coll_seq.{try_check_coll_field};
-
 import check.diag.{E_UNKNOWN_FIELD};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.tx_ops.{
   type_env_begin_tx,
   type_env_mark_unreachable,
   type_env_record_dead_branch,
   type_env_set_expr_type,
 };
-
 import check.infer_else.{finish_short_circuit_expr};
-
 import check.infer_facet.{finish_display_expr, finish_facet_expr, finish_index_expr, finish_is_expr};
-
 import check.s5a_core.bridge.{synth_binary_op, synth_range_op, synth_unary_op};
-
 import check.s5a_core.infer_ctrl_step.{infer_dispatch_ctrl};
-
 import check.s5a_core.infer_enter.{infer_enter_expr};
-
 import check.s5a_core.infer_step.{InferStep, infer_pop_n, infer_pop_one};
-
 import check.s5a_core.types.{CallableFrame, CheckInputs, CheckMode, FnContext, TypeEnv};
-
 import check.s5a_core.types_ops.{callable_frame_new};
-
 import diag.model.{diag_error};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array_exact_len, arena_tuple};
-
 import types.arena_node.{RecordField, TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.record.{rec_open, rec_project_field};
 
 /// Iteratively checks or synthesizes expression [root] in [env0] under [mode] and [fn_ctx] (zero recursion).

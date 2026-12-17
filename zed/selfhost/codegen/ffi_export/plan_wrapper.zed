@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export/plan_wrapper.rs
 
 import codegen.c_abi.classify.{classify_call_abi};
-
 import codegen.c_abi.classify_targets.{CallAbiPlan};
-
 import codegen.c_abi.emit_cg.{compute_call_abi_digest};
-
 import codegen.c_abi.layout.{solve_all_layouts};
-
 import codegen.c_abi.target.{abi_standard_tag, c_abi_target_tag};
-
 import codegen.c_abi.types.{
   CFieldDef,
   CFnPtrSig,
@@ -26,7 +21,6 @@ import codegen.c_abi.types.{
   c_type_arena_get,
   layout_attr_default,
 };
-
 import codegen.ffi_export.spec.{
   BoundaryCheckKind,
   BoundaryCheckStep,
@@ -41,11 +35,8 @@ import codegen.ffi_export.spec.{
   export_param_plain,
   fp_isolation_tag,
 };
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.bytes.{int_to_le_bytes};
 
 /// Framed BLAKE3 domain tag for `ExportManifest.abi_hash`.

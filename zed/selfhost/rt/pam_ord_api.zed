@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/pam.rs
 
 import rt.pam.{PamTree, pam_tree_check_invariants_by, pam_tree_lookup_by, pam_tree_rank_by};
-
 import rt.pam_by_api.{
   pam_tree_insert_by_budgeted,
   pam_tree_join2_by_budgeted,
@@ -10,9 +9,7 @@ import rt.pam_by_api.{
   pam_tree_remove_by_budgeted,
   pam_tree_split_by_budgeted,
 };
-
 import rt.pam_node_budget.{PamArena};
-
 import rt.pam_types.{PamBudget, PamError, PamVal, pam_std_ord};
 
 /// Looks up [key] under standard [pam_std_ord] in $O(\log n)$.

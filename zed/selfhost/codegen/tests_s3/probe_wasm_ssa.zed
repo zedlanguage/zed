@@ -1,17 +1,11 @@
 //! Pure-Zed differential probes for Wasm WAT lowering, fuel SCCs, tail calls, TRMC, tree-shake, and SSA.
 
 import codegen.rt_symbols.{declare_rt_symbols};
-
 import codegen.s3_core.abi.{atom_table_from_interner};
-
 import codegen.s3_core.clif_ir.{ir_module_new};
-
 import codegen.s3_core.opt_plan.{module_opt_plan_default};
-
 import codegen.s3_core.zir_nav.{s3_func_at};
-
 import codegen.ssa_lower.{lower_module};
-
 import codegen.ssa_lower_fuel.scc.{
   fuel_limits_insert,
   fuel_limits_new,
@@ -20,27 +14,16 @@ import codegen.ssa_lower_fuel.scc.{
   fuel_scc_in_same_scc,
   fuel_scc_plan_build,
 };
-
 import codegen.ssa_prim.{prim_opcode};
-
 import codegen.ssa_share.{analyze_and_verify_share_plan, derive_share_roots};
-
 import codegen.static_syscall_elf.{MinimalStaticPlan, emit_minimal_static_elf, push_static_write};
-
 import codegen.tail_call.{analyze_func_tail_calls_unopt, func_tail_plan_count};
-
 import codegen.tree_shake_cg.{defensive_shake_if_needed, invert_func_remap, prepare_module_with_overrides};
-
 import codegen.trmc_validate.{validate_trmc_hole_ops};
-
 import codegen.wasm.{wasm_error_display, wasm_lower_wat};
-
 import intern.interner.{interner_new};
-
 import num.error.{int_dec_str};
-
 import zir.codec_bin.{decode_binary};
-
 import zir.rc_insert.{plan_module_rc};
 
 /// Decodes binary ZIR bytes and lowers them to exact WebAssembly WAT text (`wasi` or `standalone`).

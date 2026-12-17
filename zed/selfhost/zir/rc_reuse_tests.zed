@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/rc_reuse_tests.rs
 
 import zir.rc_model.{RcOp};
-
 import zir.facts.{AliasClass};
-
 import zir.rc_reuse.{drop_candidate_info, remove_indices};
-
 import zir.rc_reuse.pool.{ReuseCandidate, reuse_pool_new, reuse_pool_push, reuse_pool_take};
 
 /// Extracts the source value from a successful selection.

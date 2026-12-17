@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-syntax/src/diag_dot_assign.rs
 
 import span.types.{Span};
-
 import syntax.diag.{
   SyntaxDiag,
   SyntaxEdit,
@@ -15,9 +14,7 @@ import syntax.diag.{
   syntax_repair_single,
   syntax_repair_with_safety,
 };
-
 import syntax.error.{SyntaxError, syntax_error_display};
-
 import syntax.error_payload.{MixedIfRepair, SyntaxErrorDotOnStateUpdate};
 
 /// Builds an error diagnostic with one primary label and exactly one note.

@@ -6,27 +6,16 @@
 //! primitives (`ds`, `hash`, `intern`, `zir`, `verify.grade`) and never on `opt` or `stage`.
 
 import ds.id.{fill_bools, set_bool};
-
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import verify.grade.{Grade};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
-
 import zir.facts.{ZirType};
-
 import zir.validate.{validate_module};
 
 /// Domain-separation version tag for [HoistCert] BLAKE3 commitments.

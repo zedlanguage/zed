@@ -5,11 +5,8 @@
 //! control-flow translators.
 
 import zir.ad_jvp.analyze_kink.{KinkAnalysis};
-
 import zir.ad_jvp.jvp_emit.{JvpBuilder, jb_latch_err, jb_new};
-
 import zir.ad_jvp.shared.{JvpMathOp, OptZirType, jvp_math_op_idx};
-
 import zir.ad_jvp.types.{
   JvpConfig,
   JvpError,
@@ -19,11 +16,8 @@ import zir.ad_jvp.types.{
   TangentVal,
   jvp_stats_default,
 };
-
 import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{Region, RegionKind, ZirModule};
 
 /// Payload for `RegionDualMode::#lambda`.

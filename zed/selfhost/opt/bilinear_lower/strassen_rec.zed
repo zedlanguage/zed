@@ -11,13 +11,9 @@
 //! - Relative error bounds require strictly nonzero sign-uniform input enclosures for both `A` and `B`.
 
 import num.rat.{Rat, rat_abs, rat_add, rat_is_negative, rat_is_positive, rat_mul, rat_one, rat_sub};
-
 import opt.bilinear_lower.num_ext.{rat_cmp_z, rat_div_opt, rat_from_z, rat_max_z, rat_min_z, u64_max_limit};
-
 import opt.bilinear_lower.types.{BilinearLowerError, FloatStrassenSpec};
-
 import verify.fptaylor.{ErrorBudget, FpTaylorError, OptRat, fp_format_unit_roundoff};
-
 import verify.fptaylor.model.{BudgetExceededErr, DerivSingErr, WitnessEntry, WitnessPoint};
 
 /// Output record returned by [recursive_strassen_error_bounds].

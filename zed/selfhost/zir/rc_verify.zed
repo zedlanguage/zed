@@ -12,45 +12,25 @@
 //! published-table checks in `zir.rc_verify.tables`.
 
 import zir.ir.{ZirModule};
-
 import zir.rc_borrow.{infer_borrows_with_liveness};
-
 import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_outcomes.{analyze_outcomes};
-
 import zir.rc_reuse.layout.{ReuseLayout};
-
 import zir.rc_reuse.layout_infer.{infer_value_layouts};
-
 import zir.rc_verify.base.{RcCheck};
-
 import zir.rc_verify.ctx.{VerifyCtx};
-
 import zir.rc_verify.indep_check.{indep_check_no_uncaptured_lambda_refs, indep_cross_check_liveness};
-
 import zir.rc_verify.indep_layout.{compute_independent_layouts, cross_check_reuse_layouts};
-
 import zir.rc_verify.indep_liveness.{IndepLiveness, indep_liveness_compute, indep_region_postorder};
-
 import zir.rc_verify.region.{verify_region};
-
 import zir.rc_verify.state.{VerifyState, verify_state_new};
-
 import zir.rc_verify.tables.{verify_published_tables};
-
 import zir.rc_verify_ext.{build_verify_ext};
-
 import zir.rc_verify_modes.{verify_cross_region_modes};
-
 import zir.validate.{validate_module};
-
 import ds.id.{fill_ints};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId};
 
 /// Verifies ownership conservation, mode agreement, scalar elision, schedule topology, reuse soundness,

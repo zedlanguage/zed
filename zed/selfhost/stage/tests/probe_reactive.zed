@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-stage/src/reactive/planner.rs
 
 import intern.interner.{interner_new};
-
 import num.error.{int_dec_str};
-
 import stage.reactive.{
   reactive_format_remarks,
   reactive_plan_domain,
@@ -21,13 +19,9 @@ import stage.reactive.{
   reactive_profile_tiny,
   reactive_wave_root_spec,
 };
-
 import stage.reactive.model.{ReactivityProfile, WaveRootSpec};
-
 import stage.reactive.tests_effects.{test_compute_func_impurity_orphan_and_revisited};
-
 import zir.codec_bin.{decode_binary};
-
 import zir.ir.{ZirModule};
 
 /// Selects built-in `ReactivityProfile` by tag (`0=tiny`, `1=balanced`, `2=throughput`, `3=playground`).

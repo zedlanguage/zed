@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-opt/src/int_interval_prop_byte_tests.rs
 
 import intern.interner.{sym_id};
-
 import opt.int_interval_prop.{
   IntInterval,
   i64_max_bound,
@@ -15,11 +14,8 @@ import opt.int_interval_prop.{
   tighten_prim_int_fact,
   zir_int_closed_i128,
 };
-
 import opt.int_interval_prop_pass.{propagate_int_intervals_validated};
-
 import span.types.{span_synthetic};
-
 import zir.builder.{
   builder_begin_function,
   builder_create_region,
@@ -28,13 +24,9 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_else_handle, builder_emit_gamma, builder_emit_prim};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{ElseArm};
 
 /// Named numeric constants for interval propagation test cases.

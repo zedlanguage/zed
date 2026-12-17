@@ -4,7 +4,6 @@
 //! `crates/zed-stage/src/intrinsics_stage.rs`).
 
 import libzed.core.ds as lds;
-
 import intrinsics.catalog as tic;
 
 // --- Stage IR Node Operation Tags ---

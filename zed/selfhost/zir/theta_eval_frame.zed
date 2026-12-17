@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/theta_eval.rs
 
 import zir.theta.{ThetaLoopPlan, theta_retention_frames};
-
 import zir.theta_eval_types.{ThetaEvalInput, ThetaVal, ThetaFrameSnapshot};
-
 import num.int.{I64_MAX};
-
 import zir.bytes.{wrapping_i64};
 
 /// Creates deterministic default inputs for a plan.

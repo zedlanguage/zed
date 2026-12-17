@@ -6,15 +6,10 @@
 //! captures, quantifiers, `sep` clauses, and facets without host recursion.
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import syntax.token.{TokenKind};
-
 import syntax.user_grammar.error.{GrammarParseError, is_no_parse_err};
-
 import syntax.user_grammar.ir.{GExprId, GExprItem, GExprSlice, RepeatKind};
-
 import syntax.user_grammar.parse_cursor.{
   SpecParser,
   sp_bump,
@@ -25,7 +20,6 @@ import syntax.user_grammar.parse_cursor.{
   sp_tok_eq,
   sp_unexpected,
 };
-
 import syntax.user_grammar.parse_facets.{sp_parse_atomic_primary, sp_parse_item_facets};
 
 /// Pending item waiting for its parenthesized `sep (...)` primary to close.

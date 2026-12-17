@@ -10,27 +10,16 @@
 //!   `config.determinism == #nondeterministic`.
 
 import opt.fold_plan.{classify_monoid};
-
 import opt.fold_plan_zir.{carrier_of, monoid_op_of};
-
 import opt.fuse.guards_region as gr;
-
 import opt.fuse.ir_util.{has_edge_fact, node_ins, node_outs, read_edge_fact, resolve_param_alias_direct};
-
 import opt.fuse.types.{FuseConfig};
-
 import opt.laws.guards.{is_float_type, lambda_body_of};
-
 import opt.laws.index.{ModuleIndex, idx_const_i64, idx_const_of, idx_producer};
-
 import opt.laws.index_batch.{RewriteBatch, batch_has_budget};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{
   NodeRemapInfo,
   node_remap_is_affine_layout_bijection,

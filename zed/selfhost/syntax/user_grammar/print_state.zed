@@ -6,17 +6,11 @@
 //! [format_scalar_canonical] so `print.zed` stays compact and focused on clause dispatch.
 
 import ds.id.{int_to_str};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import syntax.user_grammar.charset.{CharSet256, charset_may_match_utf8_lead_byte};
-
 import syntax.user_grammar.compile_types.{CompiledUserGrammar, UserClauseId, UserRuleId};
-
 import syntax.user_grammar.float_fmt.{fmt_canon_f64_bits};
-
 import syntax.user_grammar.float_ieee.{f32_bits_to_f64_bits};
-
 import syntax.user_grammar.value.{ParsedDocument, ParsedValueId, ScalarValue, doc_node};
 
 /// Payload for `#rule` print task.

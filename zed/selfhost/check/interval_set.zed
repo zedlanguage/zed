@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/interval_set.rs
 
 import check.lit.{parse_int_lexeme};
-
 import check.prelude_corpus.{classify_atom_complement_is};
-
 import check.s5b_core.diag_helpers.{invalid_op_diag, merge_operand_atoms, push_constrained_diag};
-
 import check.s5b_core.env.{TypeEnv, TypedUnit, env_is_subtype, typed_unit_expr_type};
-
 import check.s5b_core.types_base.{CollectionOp, ResolvedCallArg};
-
 import domains.interval.{iv_at_least};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_pat, arena_ty};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import types.arena_ctors.{arena_atom, arena_int_interval};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.interval_set.{
   CanonicalIntervalSet,
   ClosedInterval,
@@ -40,13 +26,9 @@ import types.interval_set.{
   i64_max,
   i64_min,
 };
-
 import types.interval_set_arena.{extract_i64_interval_set};
-
 import types.record.{rec_open};
-
 import zir.interval_set.{TestIntervalSetSpec, test_interval_set_new};
-
 import zir.interval_set_ops.{ZirInterval};
 
 /// Field name branding the canonical `IntervalSet` structural type.

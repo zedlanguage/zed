@@ -6,27 +6,16 @@
 //! loop updates from blocking elaboration, while leaving unread local bindings strictly blocking.
 
 import intern.interner.{StringInterner};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefKind};
-
 import resolve.model_err.{ResolveError};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.dot_assign_arena.{arena_syntax_mode};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.ids.{StmtId};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_is_resolved_builtin_span};
-
 import check.s4_core.util.{sym_span_key};
 
 /// Prunes excused `ResolveError` entries (resolved builtins, Form 2 exposed record fields, and `local` primed

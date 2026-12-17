@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/reactive/model.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import stage.core_arr.{u64_max};
-
 import zir.error.{ZirError};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Local integer constants.

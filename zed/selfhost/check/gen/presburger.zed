@@ -3,24 +3,17 @@
 //! Mirrors: crates/zed-check/src/gen/presburger.rs
 
 import check.gen.boundary_expr.{extract_const_i64};
-
 import check.gen.presburger_break.{body_has_return, collect_break_step_forms};
-
 import check.gen.presburger_cmp.{
   InductionVar,
   closed_form_exact_const,
   match_cmp_var_bound,
   match_presburger_stop_cmp,
 };
-
 import check.gen.types.{ClosedFormLen, StepCountKind, StepCountPlan};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.gen.{LoopSyntaxSummary, is_primed_name};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Collects all loop-local / generation-variable raw `SymId`s that are not loop-invariant.

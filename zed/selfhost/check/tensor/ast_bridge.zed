@@ -5,41 +5,23 @@
 //! Mirrors: crates/zed-check/src/tensor/ast_bridge.rs
 
 import check.shared_s1.effects.{push_non_block_children, push_stmt_body_exprs};
-
 import check.tensor.ast_domain.{classify_level_domain, extract_units_facet_arg};
-
 import check.tensor.lower.{lower_shape_dims};
-
 import check.tensor.lower_a.{e_tensor_level_unit_error, size_var_scope_new};
-
 import check.tensor.units_a.{LevelUnitMap, level_unit_map_from_texts};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{TensorShape};
-
 import domains.shapes.unify.{unifier_new};
-
 import domains.units.ext_intern as unit_it_m;
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.side.{arena_array_type_dims, arena_type_facets};
-
 import syntax.ast.ty_pat.{ArrowParam, Type, TypeArg, TypeFacet, TypeField};
 
 /// Local alias for unit `StringInterner`.

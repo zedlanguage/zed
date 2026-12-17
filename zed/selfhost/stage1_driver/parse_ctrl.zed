@@ -5,23 +5,14 @@
 //! (`E_MIXED_IF_BRANCH_FORM`) and `DotAssign` single-binding blocks `{ .x = 1 }` with zero recursion.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_alloc_expr, arena_alloc_stmt, arena_expr};
-
 import syntax.ast.decl.{PushTarget, StmtBind, StmtInitial, StmtPush};
-
 import syntax.ast.dot_assign.{dot_bind_meta_plain, dot_bind_meta_tuple};
-
 import syntax.ast.dot_assign_arena.{arena_if_style, arena_set_if_style, arena_set_stmt_dot_meta};
-
 import syntax.ast.expr.{ExprBlock, ExprIf, ExprLoop};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.token.{tok_describe};
-
 import stage1_driver.parse_core.{
   fp_bump,
   fp_cur,
@@ -31,11 +22,8 @@ import stage1_driver.parse_core.{
   fp_merge,
   fp_span,
 };
-
 import stage1_driver.parse_frames.{PFrame, PMach, any_true, emit_expr, expect_semi, pop_expr};
-
 import stage1_driver.parse_stmt_lhs.{ParsedBindLhs, fp_parse_bind_lhs, fp_parse_init_lhs};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Steps `#ifThen(sp, cond, is_te)` after parsing the `then` branch expression or block.

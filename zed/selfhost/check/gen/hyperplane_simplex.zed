@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/gen/hyperplane_simplex.rs
 
 import domains.core_num.{int_gcd};
-
 import domains.core_rat.{
   Rat,
   rat_cmp,
@@ -18,7 +17,6 @@ import domains.core_rat.{
   rat_sub,
   rat_zero,
 };
-
 import ds.id.{set_int};
 
 /// Signed 64-bit bounds for exact `i64` normal witness checks.

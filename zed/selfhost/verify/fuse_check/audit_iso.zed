@@ -5,9 +5,7 @@
 //! `verify.fuse_check.audit_iso_base`.
 
 import verify.fuse_check.audit_iso_base.{IsoState, IsoStep, facts_iso, kinds_iso, outer_origin_compat};
-
 import verify.fuse_check.index_base.{node_ins, node_outs, remap_info_empty};
-
 import verify.fuse_check.zir_eq.{
   lineage_transform_eq,
   node_empty,
@@ -17,15 +15,10 @@ import verify.fuse_check.zir_eq.{
   region_kind_eq,
   value_keypath_empty,
 };
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{KeyStep, ValueKeyPath};
-
 import zir.keypath_ops.{key_step_eq};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Read-only inputs of one isomorphism check (the immutable half of Rust `IsoState`).

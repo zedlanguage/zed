@@ -5,65 +5,35 @@
 //! Pure umbrella module with `PortCaps = []` avoiding any conflict with Shard 2.
 
 import driver.agent_dev.{render_dev_snapshot};
-
 import driver.agent_edit.{parse_param_spec};
-
 import driver.agent_elf.{is_elf_magic};
-
 import driver.agent_explain.{explain_rule};
-
 import driver.agent_handles.{min_handle_hex_len};
-
 import driver.agent_json.{hash_source_hex};
-
 import driver.agent_mem.{rc_op_counts_zero};
-
 import driver.agent_query.{query_source_parsed};
-
 import driver.agent_size.{classify_binary_sym};
-
 import driver.agent_targets.{seven_targets};
-
 import driver.agent_view.{default_around_radius};
-
 import driver.codec_eval.{codec_valid_param};
-
 import driver.ddg_emit.{emit_module_ddg_ranks};
-
 import driver.diag_bridge.{map_syntax_safety};
-
 import driver.dirty_cone.{check_edge_version_rank};
-
 import driver.doc_site.{doc_workspace_from_modules};
-
 import driver.doc_site.latex.{render_latex_to_mathml};
-
 import driver.driver_lib.{check_source_summary};
-
 import driver.format_tree.{filter_discover_zed_paths};
-
 import driver.interleave_rt.{heartbeat_cone_runner_new};
-
 import driver.intrinsics_driver.{parse_cpu_tiers_flag};
-
 import driver.live_eval.{verify_zir_binary};
-
 import driver.live_eval.cap.{live_table_config_default};
-
 import driver.live_eval.table.{live_table_new};
-
 import driver.s1_core.error.{check_zero_leaks_count};
-
 import driver.s1_core.sort.{sort_strs};
-
 import driver.s1_core.text.{xml_escape};
-
 import driver.s1_core.types.{stage_limits_default};
-
 import intern.interner.{interner_new};
-
 import zir.ddg_rank.{version_rank_new};
-
 import zir.ir.{zir_module_new};
 
 /// Lightweight self-check confirming every Shard 1 driver subsystem links and executes cleanly.

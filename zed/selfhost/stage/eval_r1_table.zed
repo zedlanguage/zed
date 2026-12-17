@@ -3,28 +3,19 @@
 //! Mirrors: crates/zed-stage/src/eval_r1.rs (`PureFnTable`, `EvalBudget`).
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.int.{DEFAULT_POW_MAX_BITS};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.facts.{Purity};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_cache.{ResidualReason};
-
 import stage.p2_core.ast_util.{
   StageResolvedView,
   collect_expr_def_refs,
   is_expr_syntactically_pure,
   unwrap_decl_id,
 };
-
 import stage.p2_core.limits.{StageLimits};
 
 /// Budget arithmetic constants for `EvalBudget` power-bit and kernel delegation limits.

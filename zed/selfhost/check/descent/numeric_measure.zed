@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/descent/numeric_measure.rs
 
 import check.descent.model.{DescentOrigin};
-
 import check.descent.numeric.{
   SolvedNumericSite,
   solved_diff_upper,
@@ -12,11 +11,8 @@ import check.descent.numeric.{
   solved_is_refuted,
   solved_prove_div_relation,
 };
-
 import check.descent.numeric_expr.{AffineExpr};
-
 import domains.constraint.{VarId, utvpi_diff, utvpi_lower, utvpi_sum, utvpi_upper};
-
 import intern.interner.{SymId};
 
 /// Verifies pair-form (`lhs - rhs + off` or `lhs + rhs + off`) `@measure`.

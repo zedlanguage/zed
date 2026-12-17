@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/math.rs.
 
 import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_latch_err, jb_module, jb_set_region_results};
-
 import zir.ad_jvp.math.{emit_math_op_jvp_raw};
-
 import zir.ad_jvp.shared.{
   JvpMathOp,
   OptScalarCarrier,
@@ -18,19 +16,12 @@ import zir.ad_jvp.shared.{
   scalar_carrier_of,
   scalar_carrier_to_zir_type,
 };
-
 import zir.ad_jvp.state.{JvpState, StateRes};
-
 import zir.ad_jvp.types.{MalformedOperandErr, TangentVal};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_edge_fact};
-
 import intern.interner.{sym_id};
-
 import span.types.{Span, span_synthetic};
 
 /// Infers the [ScalarCarrier] of a math catalog function from its result or parameter fact.

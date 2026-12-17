@@ -5,9 +5,7 @@
 //! file stays strictly under 500 LOC.
 
 import num.consts.{F32_EXP_MASK, F32_FRAC_BITS, F32_FRAC_MASK, U32_SIGN_SHIFT};
-
 import num.error.{Ord, ord_cmp_int};
-
 import num.float.{
   CANON_F32_NAN_BITS,
   F32_ABS_MASK,

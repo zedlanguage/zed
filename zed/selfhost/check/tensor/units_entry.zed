@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/tensor/units_entry.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.lower_a.{e_tensor_level_unit_error};
-
 import check.tensor.units_a.{LevelUnitMap, TensorType, unit_div, unit_mul};
-
 import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ops.{check_unit_op};
-
 import domains.units.registry.{reg_op_context};
-
 import domains.units.types.{
   Unit,
   opt_sym_eq,
@@ -26,9 +18,7 @@ import domains.units.types.{
   unit_is_linear,
   unit_one,
 };
-
 import domains.units.vec.{uvec_is_one};
-
 import span.types.{Span};
 
 /// Returns `true` when [u] is kind-neutral (`1` or `#ratio` dimensionless).

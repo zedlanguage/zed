@@ -3,7 +3,6 @@
 //! strings/atoms/annotations, and `O(1)` delimiter matching.
 
 import dot_assign.model as dm;
-
 import dot_assign.model.{DaToks};
 
 // --- Keyword Token Kind Constants (`7..=22`) ---

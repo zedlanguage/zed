@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-codegen/src/rt_symbols_slim.rs
 
 import codegen.s3_core.clif_ir.{IrModule, IrSig, IrType, ir_module_declare_func};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Required arity for binary primitive operations (`2`).

@@ -6,9 +6,7 @@
 //! rejection.
 
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -19,7 +17,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -28,21 +25,13 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_theta,
 };
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm};
-
 import zir.memory_plan.{StaticCard, StaticMemoryPlan, StaticMemoryPlanStats, static_memory_plan_digest};
-
 import zir.memory_plan_eval.{plan_static_memory, plan_static_memory_with_seeds, verify_param_seeds_inductive};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan, module_rc_plan_empty};
 
 local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (

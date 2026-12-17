@@ -14,21 +14,13 @@ import zir.contify_types.{
   RegionHierarchy,
   ValFlow,
 };
-
 import zir.contify_types_ty.{zir_type_is_unknown, zir_type_ref_eq, zir_type_ref_hash};
-
 import zir.error.{ZirError};
-
 import zir.facts.{ZirType};
-
 import zir.bytes.{int_fits_u32};
-
 import ds.dense_map.{DenseMap, dense_map_get};
-
 import ds.dom.{dom_dominates};
-
 import ds.id.{node_id};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns all `(lambda_node, decision)` pairs in deterministic `NodeId` order.

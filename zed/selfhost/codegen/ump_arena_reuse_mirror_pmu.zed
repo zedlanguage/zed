@@ -2,13 +2,9 @@
 //! `codegen.rt_ump_arena`, `codegen.ssa_ump_reuse`, and `codegen.ssa_ump_arena`.
 
 import codegen.rt_ump_arena.{declare_ump_arena_rt_symbols, ump_arena_rt_symbol_count};
-
 import codegen.ssa_ump_arena.{arena_emit_leave_all_active, arena_lower_state_empty};
-
 import codegen.ssa_ump_reuse.{collect_unique_dismantled_aggs};
-
 import zir.memory_plan.{StaticCard, StaticMemoryPlan, StaticMemoryPlanStats, node_elision_plan_empty};
-
 import zir.rc_model.{NodeRcOps, module_rc_plan_empty};
 
 /// Returns an empty zero-initialized `StaticMemoryPlan` for tests.

@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-verify/src/trace_order_tier3.rs
 
 import verify.codec_int.{safe_shl};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
-
 import verify.termination_zir_arith.{zir_empty_node, zir_empty_value_def};
-
 import verify.trace_order_error.{
   ToDotErr,
   ToGenLagErr,
@@ -23,17 +19,11 @@ import verify.trace_order_error.{
   TraceCheckRes,
   TraceOrderError,
 };
-
 import verify.trace_order_stream_peel.{stage_positive_delay};
-
 import verify.trace_order_theta_outputs.{is_theta_tied_value};
-
 import verify.trace_order_types.{GenLagWitness, GenPlanRef, HyperplaneWitness, WaveDelayWitness};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.theta.{ThetaRetentionSpec, ThetaStepCountSpec, theta_step_count_has_proven_upper_bound};
 
 /// Signed 128-bit magnitude bit width (`2^127`).

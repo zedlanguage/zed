@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_codec.rs
 
 import zir.rc_reuse.layout.{ReuseLayout, ReuseSizeClass};
-
 import zir.reuse_loop_codec.{REUSE_LOOP_CODEC_MAGIC, REUSE_LOOP_CODEC_VERSION};
-
 import zir.reuse_loop_codec_reader.{
   ReuseLoopBinReader,
   codec_err,
@@ -18,9 +16,7 @@ import zir.reuse_loop_codec_reader.{
   reuse_loop_reader_read_bytes,
   reuse_loop_reader_read_u16,
 };
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_types.{
   FrameCallableSite,
   FuncEscapeSummary,
@@ -34,7 +30,6 @@ import zir.reuse_loop_types.{
   reuse_scope_from_tag,
   trmc_hole_op_from_tag,
 };
-
 import hash.digest.{digest_from_bytes};
 
 /// Decodes a `ReuseLoopPlan` from canonical bytes, with length bounds checked against the remaining input,

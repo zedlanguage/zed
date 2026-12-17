@@ -5,21 +5,13 @@
 //! steps and `FlowState::solve` live in `zir.contify_flow_prop`.
 
 import zir.contify_flow_uses.{UseGraph};
-
 import zir.contify_hierarchy_tail.{dynamic_patch_vals};
-
 import zir.contify_types.{LambdaInfo, ValFlow};
-
 import zir.contify_types_ops.{rid_idx, val_flow_eq, val_flow_merge, vid_idx};
-
 import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.validate_arena.{get_node};
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.id.{fill_bools, set_bool};
-
 import zir.ir_ids.{ValueId};
 
 /// Worklist state of the monotone value-flow solver.

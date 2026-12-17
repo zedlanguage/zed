@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_inc_tests.rs
 
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import verify.cert.{DomainFactJust, DomainFactKind, LinearWitness, RewriteStep, linear_witness_default};
-
 import verify.fuse_check.guards.{is_pure_total_node, proved_nonzero_int, proved_positive_int};
-
 import verify.fuse_check.index.{VerifyIndex};
-
 import verify.linear.{Combine, FarkasCert};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -26,7 +19,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -40,17 +32,11 @@ import zir.builder_emit.{
   builder_emit_return,
   builder_emit_theta,
 };
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.{alpha_hash_cert, alpha_hash_module};
-
 import zir.hash.util.{default_func_def, default_node};
-
 import zir.ir.{FuncDef, Node, RegionKind, ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{
   ApplyTarget,
   ConstVal,
@@ -62,7 +48,6 @@ import zir.ir_ops.{
   PrimOp,
   id_span_new,
 };
-
 import zir.remap.{ZirEdgeInvertibility, ZirInjectivityCert, zir_injectivity_catalog_version};
 
 /// Module builder state tracking whether every builder call succeeded.

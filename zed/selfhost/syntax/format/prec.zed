@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-syntax/src/format/prec.rs
 
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.dot_assign_arena.{arena_if_style};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.remap.{remap_child_exprs_rev};
-
 import syntax.ast.side.{arena_expr_param_pat};
-
 import syntax.ast.spec_meta_arena.{arena_is_erased_param};
-
 import syntax.format.prec_const.{
   bin_prec,
   bin_prec_bounds,

@@ -6,11 +6,8 @@
 //! arrow-parameter unnamed `where` bindings and bracket-refinement bound/word resolution.
 
 import resolve.deps.arr.{get_bool};
-
 import resolve.deps.ast_decl.{AckTarget};
-
 import resolve.deps.ast_ops.{AstTypeParamDecl, BindTarget};
-
 import resolve.deps.ast_stmt.{
   AstBoundaryItem,
   AstBracketRefineItem,
@@ -19,15 +16,10 @@ import resolve.deps.ast_stmt.{
   AstPushTarget,
   AstTypeWhereRefine,
 };
-
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId};
-
 import resolve.suggest_tier.{env_lookup_value_checked};
-
 import resolve.walk_bind.{ctx_bind_nested_type};
-
 import resolve.walk_ctx.{
   WalkCtx,
   Work,
@@ -40,17 +32,11 @@ import resolve.walk_ctx.{
   arena_type_where_refines,
   ctx_is_dot_assign,
 };
-
 import resolve.walk_gen.{ctx_push_scoped_bind};
-
 import resolve.walk_push.{push_bind_decl, push_exprs_rev, wpush};
-
 import resolve.walk_push_gen.{push_indexed_def, push_initial};
-
 import resolve.walk_ref.{ctx_check_push_target_root};
-
 import resolve.walk_unused.{ctx_mark_resolution_read};
-
 import span.types.{Span, span_synthetic};
 
 /// Pushes an acknowledged port-push binder (`[.]ack = port <- v;`) in `DotAssign` mode.

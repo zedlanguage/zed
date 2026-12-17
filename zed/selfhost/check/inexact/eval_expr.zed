@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/inexact/eval_expr.rs
 
 import check.inexact.ast_parse.{expr_float_kind, is_float_literal_exact, type_float_kind};
-
 import check.inexact.ast_parse_a.{parse_precision_facet_args, precision_from_annots};
-
 import check.inexact.eval_finish_a.{emit_invalid_bounds};
-
 import check.inexact.eval_stmt.{eval_block_sched};
-
 import check.inexact.eval_stmt_a.{
   ArgSpec,
   EvalState,
@@ -22,27 +18,16 @@ import check.inexact.eval_stmt_a.{
   eval_with_sched,
   record_expr_val,
 };
-
 import check.inexact.lattice.{PrecisionTable};
-
 import check.inexact.lattice_a.{PrecisionLevel, origin_arena_push_site, precision_is_inexact};
-
 import check.inexact.transfer_a.{TransferCtx, ValInfo, val_info_exact};
-
 import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
-
 import check.shared_s1.typed_ctx.{PunSite, resolved_expr_lookup, typed_def_ty};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId};
 
 /// Pushes call argument evaluation or pun steps onto `st.stack` in reverse order.

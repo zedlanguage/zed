@@ -6,25 +6,15 @@
 //! sensitivity/total bound.
 
 import verify.fptaylor.cert_dec;
-
 import verify.fptaylor.cert_enc;
-
 import verify.fptaylor.format.{FpFormat, fp_format_eq};
-
 import verify.fptaylor.interval_base.{rat_iv_eq, rat_iv_from_i64};
-
 import verify.fptaylor.model.{CertMismatchErr, ErrorBudget, FpTaylorDag, FpTaylorError, fp_node_default};
-
 import verify.fptaylor.taylor.{verify_fptaylor_dag};
-
 import verify.fptaylor.taylor_check.{FpTaylorReport, UnitRes};
-
 import verify.grade.{Grade};
-
 import hash.digest.{Digest, digest_eq};
-
 import num.rat.{rat_add};
-
 import verify.codec_int.{rat_cmp_int};
 
 /// Re-export of [cert_enc.InputDomainEntry].

@@ -5,19 +5,12 @@
 //! `crates/zed-types/src/arena_repr.rs`.
 
 import types.arena_ctors.{arena_bf16_interval, arena_f16_interval, arena_f32_interval, arena_f64_interval};
-
 import types.arena_intern.{arena_neg, arena_try_neg};
-
 import types.arena_node.{ArenaId, ArenaIdRes, TypeArena, TypeId};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.arena_repr.{arena_is_heap_rc, arena_is_unboxed_scalar, classify_type_repr};
-
 import types.carrier.{ValueRepr};
-
 import domains.float_interval.carrier.{FloatInterval};
 
 /// Fallibly constructs the semantic complement `!inner`.

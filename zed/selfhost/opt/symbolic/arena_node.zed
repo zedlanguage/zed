@@ -10,17 +10,11 @@
 //! BLAKE3 call per digest.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import num.int.{Int, int_as_small, int_bit_len, int_from_zed, int_to_string, int_to_zed};
-
 import num.rat.{Rat, rat_eq, rat_zero};
-
 import opt.symbolic.types.{carrier_tag};
 
 /// File-local numeric constants.

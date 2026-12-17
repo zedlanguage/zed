@@ -14,25 +14,17 @@ import check.block_check.unused_val.collect.{
   ug_add_def_edge,
   ug_add_edge,
 };
-
 import check.block_check.unused_val.stmts.{
   block_has_bare_return,
   prebind_block_local_fns,
   prebind_loop_initials,
 };
-
 import check.s3_core.env.{rv_expr_resolution};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Records selected call target or fallback AST expression resolution onto [owner].

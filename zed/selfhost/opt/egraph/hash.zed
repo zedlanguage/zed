@@ -12,9 +12,7 @@
 //! digest sorting.
 
 import opt.egraph.analysis.{EClassData, eclass_data_empty};
-
 import opt.egraph.core.{EGraph, eg_find_imm};
-
 import opt.egraph.hash_ops.{
   digest_arr_fill,
   digest_arr_set,
@@ -25,19 +23,12 @@ import opt.egraph.hash_ops.{
   hasher_write_digest_slice,
   tag_graph,
 };
-
 import opt.egraph.node.{enode_empty};
-
 import opt.egraph.node_limits.{EGraphError, eg_err_invalid_class, eg_err_is_ok, eg_err_ok};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import ds.union_find.{uf_find_immutable};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_with_domain};
-
 import zir.arr.{get_int};
 
 /// Number of synchronous Weisfeiler-Lehman refinement rounds per cyclic SCC (`3`).

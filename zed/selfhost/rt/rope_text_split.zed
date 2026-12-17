@@ -1,19 +1,12 @@
 //! Mirrors: crates/zed-rt/src/rope_text.rs
 
 import ds.id.{fill_ints};
-
 import rt.heap.{heap_release_live};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtError};
-
 import rt.pvec.{heap_alloc_pvec};
-
 import rt.rope.{heap_alloc_rope_bytes_unchecked, heap_rope_to_utf8_bytes};
-
 import rt.rope_utf8.{utf8_char_width};
-
 import rt.word.{Word};
 
 /// Follows proper-prefix links until the next byte can extend the matched prefix.

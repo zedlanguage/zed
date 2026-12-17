@@ -1,21 +1,13 @@
 //! Mirrors: crates/zed-rt/src/pvec/chunk_ops.rs
 
 import rt.heap.{heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{PVecRootBody};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_ptr_of};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pvec.chunk_inplace.{chunk_set_in_place};
-
 import rt.pvec.chunk_ops.{wrap_chunk_tree_pvec};
-
 import rt.pvec.chunk_tree.{ChunkNode, alloc_chunk_tree_node_owned, chunk_node_empty, read_chunk_node};
-
 import rt.pvec_node.{pvec_bits, pvec_clone_node_with_slot, pvec_mask, pvec_node_word_at, pvec_node_words};
-
 import rt.word.{Word, word_unit};
 
 /// Recorded chunk-tree descent step for persistent path-copy reconstruction during `set`.

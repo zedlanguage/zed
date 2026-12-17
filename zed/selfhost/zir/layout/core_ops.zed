@@ -8,31 +8,18 @@
 //! `cosize`, which themselves import `core`; keeping them here keeps the `zir.layout` module graph acyclic.
 
 import zir.hash_facts_core.{hash_int};
-
 import zir.layout.core.{ZirLayout, zir_layout_new};
-
 import zir.layout.cosize.{compute_cosize_from_leaves};
-
 import zir.layout.dim.{LayoutDim, layout_dim_one, layout_dim_show};
-
 import zir.layout.dim_arith.{layout_dim_mul};
-
 import zir.layout.error.{LayoutError};
-
 import zir.layout.eval.{FlatLeaf, flatten_leaves};
-
 import zir.layout.mode.{LayoutMode, OptSymId, layout_mode_tuple};
-
 import zir.layout.swizzle.{swizzle_spec_show};
-
 import zir.layout.witness.{validate_layout_structure, verify_leaves_injective};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import num.error.{int_dec_str};
 
 /// Domain tag written first into every layout digest (`LAYOUT_HASH_DOMAIN_TAG`).

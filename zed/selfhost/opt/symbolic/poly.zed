@@ -12,7 +12,6 @@
 //! multiplications for a power; $O(|p|)$ for differentiation.
 
 import num.int.{int_from_zed, int_to_string};
-
 import num.rat.{
   Rat,
   rat_abs,
@@ -27,11 +26,8 @@ import num.rat.{
   rat_to_string,
   rat_zero,
 };
-
 import opt.symbolic.arena.{SymArena, sym_add, sym_sub, sym_zero_of};
-
 import opt.symbolic.fmt_ops.{int_to_str};
-
 import opt.symbolic.poly_map.{
   PolyTerm,
   emit_positive_term,
@@ -40,9 +36,7 @@ import opt.symbolic.poly_map.{
   poly_term_empty,
   sort_poly_terms,
 };
-
 import opt.symbolic.poly_mono.{MonoFactor, Monomial, mono_checked_pow, mono_factor_empty, mono_is_one};
-
 import opt.symbolic.poly_ops.{
   Poly,
   PolyOutcome,
@@ -54,7 +48,6 @@ import opt.symbolic.poly_ops.{
   poly_zero,
   predict_pow_terms,
 };
-
 import opt.symbolic.types.{
   SymRefusal,
   WorkBudget,

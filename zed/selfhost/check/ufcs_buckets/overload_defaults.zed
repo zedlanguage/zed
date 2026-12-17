@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/ufcs_buckets/overload_defaults.rs
 
 import check.arrow_names.dispatch.{match_labeled_sig_arg_types};
-
 import check.s5a_core.types.{FnSig, ParamSig};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
-
 import resolve.lookup_tables.{lookup_expr_resolution};
-
 import resolve.model.{DefId, OverloadSetId};
-
 import resolve.overload_slice.{candidate_view_to_raw_vec};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_func};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.subtype.{is_disjoint, is_subtype};
 
 /// Per-unit top-level `Decl::Bind` overload-alias index.

@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-driver/src/live_eval/interp_cast_str.rs
 
 import driver.live_eval.cap.{LiveEvalError};
-
 import driver.s1_core.text.{bytes_slice_str, dec_str, str_to_lower_ascii, str_trim};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import num.float.{CanonF64, F64_FRAC_MASK, F64_SIGN_MASK, canon_f64_is_finite, f64_to_bits, int_to_f64_exact};
-
 import num.float.display.{canon_f64_to_string};
-
 import num.int.{int_to_string};
-
 import num.rat.{Rat, rat_cmp, rat_is_integer};
-
 import syntax.lexer.scanner.{utf8_char_at};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Builtin failure atom symbols synchronized with the artifact's `StringInterner`.

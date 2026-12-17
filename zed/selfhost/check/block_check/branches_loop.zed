@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/block_check/branches.rs
 
 import check.block_check.analyze.{scan_block_items};
-
 import check.block_check.bare_step.{bare_reads_step, widen_step_dependent_bare};
-
 import check.block_check.diags.{UnmaskedBindingInfo, emit_multiple_bare_expressions};
-
 import check.block_check.dot_diags.{emit_bare_with_exposed};
-
 import check.block_check.types.{
   BlockForm,
   BlockTable,
@@ -17,25 +13,15 @@ import check.block_check.types.{
   block_table_is_empty,
   dot_assign_active,
 };
-
 import check.gen.dot_loop.{collect_loop_gen_exposure};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import diag.text_util.{str_cmp_bytes};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_stmt, arena_stmt_span};
-
 import syntax.ast.gen.{GenVarUpdate, InitialInfo, LoopSyntaxSummary};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
 
 /// Input metadata for [finish_loop_uniform].

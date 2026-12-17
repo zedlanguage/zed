@@ -13,17 +13,11 @@
 //! ```
 
 import types.arena_node.{TypeArena};
-
 import types.dnf.{Dnf};
-
 import types.dnf.payload_expr.{payload_empty};
-
 import types.dnf.scalar_float.{float_set_is_empty};
-
 import types.dnf_atom.{TagPayload, atom_set_sorted_payloads};
-
 import types.dnf_compound.{CompoundDnf, compound_clause_empty};
-
 import types.empty.goal.{
   GoalPool,
   SchedOut,
@@ -35,25 +29,15 @@ import types.empty.goal.{
   work_push_node,
   work_push_val,
 };
-
 import types.empty.goal_build.{goal_all_rev};
-
 import types.empty.range_clause.{schedule_range_clause};
-
 import types.empty_coll.{schedule_array_clause};
-
 import types.empty_fast.{int_set_is_empty};
-
 import types.empty_fn.{schedule_fn_clause};
-
 import types.empty_map.{schedule_map_clause};
-
 import types.empty_record.{schedule_record_clause};
-
 import types.empty_set.{schedule_set_clause};
-
 import types.empty_tuple.{schedule_tuple_clause};
-
 import types.error.{TypeRefusal};
 
 /// Compound component of a [Dnf], selecting the clause scheduler.

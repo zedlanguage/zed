@@ -11,19 +11,12 @@
 //! `src` (an out-of-range `dst` is ignored by `mark_not_unique` in Rust as well).
 
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_liveness.tree_build.{def_empty_region};
-
 import zir.rc_plan.{OwnershipMode};
-
 import ds.id as dsid;
-
 import ds.id.{node_id, set_bool};
-
 import intern.interner.{sym_id};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Forward uniqueness edges `(src, dst)`: when `src` is not unique, neither is `dst`.

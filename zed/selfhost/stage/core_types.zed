@@ -13,33 +13,19 @@
 //! Mirrors: crates/zed-stage/src/tree_shake.rs
 
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import stage.core_arr.{binary_search_int, sort_dedup_ints, str_utf8_bytes};
-
 import stage.core_const.{const_val_eq, hash_const_val};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.tree_shake.types.{TreeShakeStats};
 
 /// Auto-total map of bitmask width bounds and closure-arg hash tag.

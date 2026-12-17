@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/witness/piecewise_ast.rs
 
 import check.lit.{eval_const_int};
-
 import check.witness.cert.{CanonicalIdTable};
-
 import check.witness.types_ctx.{WitnessContext, resolved_expr_def};
-
 import domains.injective.types.{KeyExpr, PieceBranch};
-
 import domains.interval.{Interval, iv_at_least, iv_at_most, iv_is_empty, iv_meet, iv_top};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
 
 /// Unwraps a zero-statement `{ tail }` block expression to its inner tail.

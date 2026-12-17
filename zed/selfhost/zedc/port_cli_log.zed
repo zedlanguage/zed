@@ -6,9 +6,7 @@
 //! (policy & `ZEDRLOG3` codec subset, zero `syntax.parser`/`zir` deps).
 
 import syntax.format.text_util.{str_strip_prefix};
-
 import zedc.commands.{PortCaps, default_cli_caps, default_stack_limit};
-
 import zedc.core.text.{parse_uint_dec};
 
 local K = {

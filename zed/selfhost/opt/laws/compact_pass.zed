@@ -5,19 +5,12 @@
 //! directly over live `ZirModule` in strictly `O(V + E)` iterative time.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import opt.laws.compact_plans.{enqueue_child_regions, visit_region};
-
 import opt.laws.index_batch.{InsertBefore, RewriteBatch, batch_is_dead};
-
 import opt.laws.op_mask.{edge_fact_of, node_outputs_arr};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{AliasClass, EdgeFact};
-
 import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
-
 import zir.ir.{Region, ValueDef, ZirModule};
 
 /// Dense pre-to-post compaction identifier tables built in one BFS pass.

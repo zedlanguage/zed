@@ -3,11 +3,8 @@
 //! Mirrors: crates/zedc/src/lsp_commands.rs (`LspReflowResult`, `reflow_comment_for_lsp`, RPC writers).
 
 import diag.text_util.{diag_int_dec};
-
 import syntax.format.comment_reflow_cursor.{reflow_comment_at_cursor};
-
 import syntax.format.text_util.{trim_end_hs};
-
 import zedc.core.json_writer.{
   JsonWriter,
   jw_begin_field_arr,
@@ -21,9 +18,7 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{str_lf_to_crlf, str_slice_bytes_safe};
-
 import zedc.lsp_json.{
   line_span_at,
   lsp_pos_to_byte_offset,
@@ -31,7 +26,6 @@ import zedc.lsp_json.{
   str_utf16_len,
   utf16_col_to_scalar_col,
 };
-
 import zedc.lsp_json_lex.{RpcId};
 
 /// Computed LSP UTF-16 `TextEdit` and post-reflow cursor coordinates.

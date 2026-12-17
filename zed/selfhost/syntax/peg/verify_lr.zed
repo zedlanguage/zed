@@ -8,15 +8,10 @@
 //! Names are sorted with a merge sort (`O(k log k)` comparisons).
 
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId, fill_bools, fill_ints, set_bool, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import syntax.peg.rule_index.{RuleIndex};
-
 import syntax.peg.types.{PegAlt, PegError, PegGrammar, PegRule};
-
 import syntax.peg.verify_expr.{expr_has_non_lr_path};
 
 /// Result of `classify_left_recursion`.

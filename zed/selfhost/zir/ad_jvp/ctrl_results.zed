@@ -6,25 +6,15 @@
 //! predicate.
 
 import zir.ad_jvp.carrier.{tangent_zir_type};
-
 import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
-
 import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_expect_1, jb_latch_err};
-
 import zir.ad_jvp.shared.{attach_not_diff_atom, is_differentiable_zir_type};
-
 import zir.ad_jvp.state.{JvpState, RegionDualMode, jvp_check_mapped_vals, jvp_lookup_dual, jvp_record_dual};
-
 import zir.ad_jvp.types.{MalformedOperandErr, TangentVal, jvp_config_not_diff_atom};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.arr.{OptInt};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{zir_edge_fact};
-
 import span.types.{Span};
 
 /// Builds the dual output value list for any translated RVSDG region.

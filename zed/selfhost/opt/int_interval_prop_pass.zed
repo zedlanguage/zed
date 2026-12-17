@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-opt/src/int_interval_prop.rs
 
 import intern.interner.{sym_id};
-
 import opt.int_interval_prop.{
   IntInterval,
   else_body_byte_interval,
@@ -15,9 +14,7 @@ import opt.int_interval_prop.{
   prim_int_bounds,
   zir_int_closed_i128,
 };
-
 import span.types.{span_synthetic};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -31,9 +28,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan};
 
 /// Named integer constants for the interval propagation pass.

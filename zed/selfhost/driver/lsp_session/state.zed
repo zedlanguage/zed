@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-driver/src/lsp_session.rs
 
 import diag.bag.{DiagBag, diag_bag_has_errors};
-
 import driver.agent_handles.{DeclEntry, extract_decl_entries, module_interface_fingerprint};
-
 import driver.diag_bridge.{collect_unit_diagnostics};
-
 import driver.live_eval.cap as exec_cap;
-
 import driver.live_eval.table.promote as exec_tbl;
-
 import driver.live_patch.engine.{LivePatchEngine};
-
 import driver.lsp_session.features.{build_span_index};
-
 import driver.lsp_session.features_sort.{SpanFactEntry};
-
 import driver.lsp_session.types.{LspSessionConfig, LspSessionError, PrelinkedHostImage, UnitReloc};
-
 import driver.lsp_session.unit_image.{PatchableUnitImage, UnitAtom};
-
 import driver.lsp_session.watch.{WatchProbeStatus};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_new};
-
 import span.source.{source_map_get, source_map_new};
-
 import span.source_file.{SourceFile};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Compiled frontend and patchable image bundle produced for one workspace unit.

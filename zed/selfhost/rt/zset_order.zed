@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/zset.rs
 
 import rt.word.{Word, word_as_atom, word_as_bool, word_as_f64_bits, word_as_int, word_heap_addr};
-
 import rt.word_atoms.{Ord, cmp_int, tag_atom, tag_bool, tag_f64, tag_heap_ptr, tag_int, tag_unit};
-
 import rt.word_f64.{f64_bits_total_cmp};
 
 /// Integer rank preserving canonical order (`unit < bool < int < f64 < atom < heap`).

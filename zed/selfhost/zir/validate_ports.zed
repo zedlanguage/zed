@@ -9,15 +9,10 @@
 //! Mirrors: crates/zed-zir/src/validate_ports.rs.
 
 import zir.validate_ports.solve.{solver_solve_all};
-
 import zir.validate_ports.solver.{solver_new};
-
 import zir.validate_ports.state_graph.{type_has_state};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.hash.util.{default_node};
 
 /// Verifies port-state linearity for every executable path in [m], mirroring `validate_port_linearity`.

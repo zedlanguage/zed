@@ -35,7 +35,6 @@ import syntax.consts.{
   UNICODE_SURROGATE_AFTER,
   UNICODE_SURROGATE_BEFORE,
 };
-
 import syntax.lexer.scanner.{utf8_char_at, bytes_text, is_line_break, is_ascii_hex};
 
 local UNICODE_ESCAPE_MAX_HEX = 6;

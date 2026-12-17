@@ -15,43 +15,24 @@
 //!    `CharSet256` (`ExpectZero`) and two fail-closed negative controls.
 
 import ds.id.{u32_max};
-
 import intern.interner.{interner_intern, interner_new};
-
 import span.types.{file_id_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_alloc_expr, arena_new};
-
 import syntax.ast.expr.{ExprBinary};
-
 import syntax.ast_eq.{check_exprs_structurally_equal};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.lexer.string_dedent.{decode_escapes, dedent_chunk};
-
 import syntax.peg.compile.{compiled_peg_compile};
-
 import syntax.peg.compile_types.{CompiledPeg};
-
 import syntax.peg.engine.{compiled_peg_parse};
-
 import syntax.peg.engine_types.{PegParseResult};
-
 import syntax.peg.parse.{parse_peg};
-
 import syntax.peg.types.{PegGrammar};
-
 import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
-
 import syntax.error.{error_diag_must_escape};
-
 import syntax.lexer.scanner.{is_ascii_hex, is_line_break};
-
 import syntax.peg.types.{peg_is_ascii_ws};
-
 import syntax.user_grammar.charset.{charset_empty};
-
 import syntax.user_grammar.compile_types.{
   BinItemCountedRepeat,
   BinItemScalar,
@@ -59,7 +40,6 @@ import syntax.user_grammar.compile_types.{
   CompiledUserGrammar,
   CompiledUserRule,
 };
-
 import syntax.user_grammar.value.{doc_node_count};
 
 local O1_REPS = 500;

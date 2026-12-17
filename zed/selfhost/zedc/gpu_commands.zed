@@ -4,17 +4,11 @@
 //! Mirrors: crates/zedc/src/gpu_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import verify.bilinear.{bilinear_encode, verify_bilinear_cert};
-
 import verify.bilinear.types.{BilinearCert};
-
 import verify.tactics.{tactics_karatsuba_cert};
-
 import zedc.commands.{BuildArgs, RunArgs, default_stack_limit};
-
 import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_str, jw_finish, jw_new};
-
 import zedc.core.text.{eq_ascii_ci, str_to_ascii_lower};
-
 import zir.ir.{ZirModule};
 
 /// Device execution format selected via `--gpu-backend`.

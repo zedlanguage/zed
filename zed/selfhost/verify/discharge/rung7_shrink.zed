@@ -5,19 +5,12 @@
 //! in `verify.discharge.rung7_shrink_col` and are re-exported here.
 
 import intern.interner.{SymId, sym_id};
-
 import verify.codec_int.{int_abs};
-
 import verify.discharge.eval.{eval_implication};
-
 import verify.discharge.expr_eq.{proof_val_eq};
-
 import verify.discharge.expr_ops.{default_proof_val, val_env_new, val_env_set};
-
 import verify.discharge.rung7_shrink_col;
-
 import verify.discharge.types.{BinderDomain, ObligationBinder, SymValBinding};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
 
 /// Result of shrinking a single integer via [shrink_int_halving] or [shrink_int_toward].

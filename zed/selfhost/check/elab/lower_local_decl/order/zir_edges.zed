@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/order.rs
 
 import ds.id.{NodeId};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_stmt};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeId, arena_get};
-
 import zir.builder.{ParamSpec, builder_begin_function, param_spec_named};
-
 import zir.facts.{EdgeFact};
-
 import check.elab.{ElabError, unwrap_annotated};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
-
 import check.elab.lower_local_decl.order.def_refs.{
   MSG_STMT_FN_CYCLE,
   build_sibling_sccs,
@@ -34,13 +22,9 @@ import check.elab.lower_local_decl.order.def_refs.{
   stmt_is_causal_barrier,
   stmt_rhs_exprs,
 };
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.s4_core.typed_unit.{typed_def_type};
-
 import check.s4_core.util.{sort_dedup_ints};
-
 import check.s4_core.zir_step_types.{FuncMeta};
 
 /// Sentinel invalid index/handle used for out-of-bounds guards.

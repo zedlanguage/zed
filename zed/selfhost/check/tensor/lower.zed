@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/tensor/lower.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.lower_a.{
   SizeVarScope,
   e_tensor_invalid_dim,
@@ -12,29 +11,17 @@ import check.tensor.lower_a.{
   shape_to_morphism_type_id,
   size_var_scope_new,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, opt_sym_some};
-
 import domains.shapes.size_expr.{size_as_const, size_wildcard};
-
 import domains.shapes.unify.{ShapeUnifier, unifier_fresh_var, unifier_new};
-
 import intern.interner.{StringInterner};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.side.{arena_array_type_dims};
-
 import syntax.ast.ty_pat.{ShapeDim};
-
 import types.arena_ctors.{arena_array};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Local alias for AST `TypeId`.

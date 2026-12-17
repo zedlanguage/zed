@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/theories/ops_morph.rs
 
 import check.theories.error.{ErrInvalidMorphism, TheoryError};
-
 import check.theories.expr_rename.{alpha_equiv_law, morphism_arrows_compatible, rename_law};
-
 import check.theories.hash.{sym_str};
-
 import check.theories.model.{ExpandedTheory, TheoryId};
-
 import diag.text_util.{diag_int_dec, str_cmp_bytes};
-
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{Hasher};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
 
 /// Specification of a theory morphism `f(src: SourceTheory(T)) -> TargetTheory(T)`.

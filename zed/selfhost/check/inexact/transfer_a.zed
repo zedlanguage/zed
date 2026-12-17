@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/inexact/transfer.rs
 
 import check.inexact.ast_parse.{expr_finite_rat_bounds, expr_int_interval};
-
 import check.inexact.ast_parse_a.{expr_exact_const_rat};
-
 import check.inexact.diag.{diag_inexact_map_key_warning};
-
 import check.inexact.lattice.{
   ExactIntBinOp,
   PrecisionTable,
@@ -17,7 +14,6 @@ import check.inexact.lattice.{
   is_pow2_scale_proved_exact,
   is_sterbenz_exact,
 };
-
 import check.inexact.lattice_a.{
   OriginId,
   PrecisionLevel,
@@ -27,23 +23,14 @@ import check.inexact.lattice_a.{
   precision_is_inexact,
   precision_join,
 };
-
 import check.shared_s1.arr.{s1_set_bool};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
-
 import types.float_domain.{FloatKind};
 
 /// Evaluated precision state of a single expression during iterative flow analysis.

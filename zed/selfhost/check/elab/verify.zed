@@ -7,83 +7,46 @@
 //! `apply_alias_facts`, and `verify_rc_balance` alongside `lower_unit_to_kernel`.
 
 import intern.interner.{StringInterner, SymId, interner_get};
-
 import kernel.value_types.{TermId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
-
 import zir.validate_ports.consume.{validate_must_consume};
-
 import zir.validate_ports.consume_types.{ConsumeViolation, ConsumeViolationKind, MustConsumeSpec};
-
 import check.elab.{ElabError, ElaboratedUnit, KernelFuncEntry, KernelOracle, collect_top_decls};
-
 import check.elab.block_elab.resolve_check.{count_blocking_resolve_errors};
-
 import check.elab.corpus_helpers.{emit_zir_is_any_atom};
-
 import check.elab.corpus_khelpers.{emit_kernel_is_any_atom};
-
 import check.elab.kernel_bridge.{lower_unit_to_kernel};
-
 import check.elab.kernel_bridge_keypath.{run_kkeypath_step};
-
 import check.elab.kernel_bridge_remap_expr.{run_kremap_expr_step};
-
 import check.elab.kernel_coll_corpus.{plan_kcoll_prim};
-
 import check.elab.lower_ad.{pending_ad_state_new};
-
 import check.elab.lower_expr_remap.{nested_map_zir_type};
-
 import check.elab.lower_expr_with.{lower_unit_to_zir_with_seeds_and_roots};
-
 import check.elab.lower_ffi.{register_ffi_decls_and_exports};
-
 import check.elab.lower_linalg.{classify_prelude_linalg_op};
-
 import check.elab.lower_overload_val.{eval_pun_source};
-
 import check.elab.lower_r7_wire_kernel.{run_r7_kernel_step};
-
 import check.elab.lower_show_kernel.{emit_kernel_show};
-
 import check.elab.lower_show_zir.{emit_zir_show};
-
 import check.elab.lower_stream.{run_stream_step};
-
 import check.elab.reach.{ElabReachRoots};
-
 import check.elab.zir_to_kernel.{zir_module_to_kernel_oracle};
-
 import check.s4_core.check_facets.{
   MustConsumeDecl,
   collect_unit_must_consume_decls,
   must_consume_to_zir_spec,
 };
-
 import check.s4_core.typed_unit.{TypedUnit};
 
 /// Elaborates a checked unit into a validated, RC-verified `ZirModule`, its `ModuleRcPlan`, and a

@@ -4,35 +4,24 @@
 //! `opt.intrinsic_vec` -> `codegen.pure_zed_dispatch` over live intrinsic-dispatch `ZirModule`s.
 
 import codegen.pure_zed_dispatch.{prepare_pure_zed_dispatch, pure_zed_default_x64_mask};
-
 import driver.intrinsics_driver.{
   filter_host_executable_tiers,
   parse_cpu_tiers_for_arch,
   plan_multi_tier_module,
 };
-
 import driver.r9_04b_pipeline.{r9_04b_build_intrinsics_zir};
-
 import intern.interner.{interner_new};
-
 import opt.intrinsic_vec.{plan_multi_tier_vectorization_for, tier_wrapper_tile_and_unroll};
-
 import opt.vectorize.loop_plan_core.{loop_ddg_input_empty};
-
 import stage.intrinsics_stage.{
   stage_intrinsics_multi_tier,
   stage_intrinsics_single_target,
   tier_lowers_intrinsic_natively,
 };
-
 import zir.interval_set.{test_interval_set_new};
-
 import zir.interval_set_ops.{ZirInterval};
-
 import zir.intrinsics_tiers.{cpu_tier_from_host_mask};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{module_rc_plan_empty};
 
 /// Runs full `driver.intrinsics_driver` -> `stage.intrinsics_stage` -> `opt.intrinsic_vec` ->

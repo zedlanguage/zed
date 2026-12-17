@@ -8,45 +8,25 @@
 //! (`crates/zed-driver/tests/port_syntax_core/canon.rs`), so no per-node dump code exists on either side.
 
 import span.types.{FileId, file_id_new};
-
 import intern.interner.{StringInterner, interner_len, interner_new, interner_resolve_or_empty, sym_id};
-
 import syntax.token.{Token};
-
 import syntax.error.{SyntaxError};
-
 import syntax.lexer.{Lexed, lex, lex_recovering};
-
 import syntax.lexer.string_decode.{decode_string_literal};
-
 import syntax.peg.{lexical_external_rules, syntax_external_rules};
-
 import syntax.peg.compile.{compiled_peg_compile};
-
 import syntax.peg.compile_types.{PegExecError};
-
 import syntax.peg.engine.{compiled_peg_parse};
-
 import syntax.peg.engine_types.{PegParseResult};
-
 import syntax.peg.parse.{parse_peg};
-
 import syntax.peg.types.{PegError, PegGrammar, PegReport};
-
 import syntax.peg.verify.{verify_peg};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId, PatId, TypeId};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.gen_dot.{DotLoopSyntaxSummary, analyze_loop_syntax_ext};
-
 import syntax.ast_eq.{check_modules_structurally_equal_with_mode};
-
 import syntax.ast_eq.ctx.{AstMismatch};
-
 import syntax.parser.{ParseOutput, parse_expr_with_mode, parse_module_with_mode, parse_pat, parse_type};
 
 /// File id that every probe parses under.

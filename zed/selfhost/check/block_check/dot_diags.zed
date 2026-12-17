@@ -10,25 +10,17 @@ import check.block_check.diags.{
   push_verified_repair,
   set_primary_label,
 };
-
 import check.block_check.types.{dot_assign_active};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_push_diag};
-
 import diag.dot_assign_repairs.{
   E_BLOCK_BARE_WITH_EXPOSED,
   E_BRANCH_EXPOSED_MISMATCH,
   E_DOT_EXPOSED_UNBOUND_BLOCK,
 };
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_secondary_label};
-
 import diag.repair.{RepairOption, RepairSafety, TextEdit, repair_multi, repair_single, repair_with_safety};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.source_file.{utf8_byte_slice};
-
 import span.types.{BytePos, Span, span_new};
 
 /// ASCII space (`' '`) byte code.

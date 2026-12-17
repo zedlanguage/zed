@@ -13,15 +13,10 @@
 //! emitted symbolic node.
 
 import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
-
 import intern.interner.{SymId};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import opt.symbolic.arena.{SymArena, sym_arena_carrier, sym_arena_get};
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_add,
@@ -47,9 +42,7 @@ import opt.symbolic.arena_node.{
   sym_node_children,
   sym_node_empty,
 };
-
 import opt.symbolic.assumptions.{BinderAssumptions, binder_assumptions_get};
-
 import opt.symbolic.types.{
   SymRefusal,
   carrier_int,
@@ -61,7 +54,6 @@ import opt.symbolic.types.{
   refusal_is_err,
   refusal_ok,
 };
-
 import opt.symbolic.zir_lower_ext.{
   MathExternPair,
   MathLowerState,
@@ -69,13 +61,9 @@ import opt.symbolic.zir_lower_ext.{
   emit_transcendental_node,
   math_lower_state_new,
 };
-
 import span.types.{Span};
-
 import zir.ad_jvp.shared.{JvpMathCatalog, jvp_math_catalog_new};
-
 import zir.arr.{get_int};
-
 import zir.builder.{
   ModuleBuilder,
   ParamSpec,
@@ -87,15 +75,10 @@ import zir.builder.{
   param_spec_named,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.error_show.{zir_error_show};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_with_domain};
-
 import zir.ir.{ZirModule, zir_module_new};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Hard upper bound on indexed parameter table width during ZIR lowering (`65536`).

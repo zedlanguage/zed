@@ -3,26 +3,18 @@
 //! Mirrors: crates/zed-syntax/src/format/decl.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{Decl, ImportKind, StructField, TestCase, TypeParamDecl};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.side.{arena_import_pin_annot, arena_struct_grammar};
-
 import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_struct_laws};
-
 import syntax.format.decl_spec.{
   fmt_expand_emit,
   fmt_expand_spec_decl,
   fmt_push_decl_proof_trailers,
   fmt_push_struct_law,
 };
-
 import syntax.format.dot_assign.{
   fmt_push_decl_bind_aware,
   fmt_push_decl_indexed_aware,
@@ -32,7 +24,6 @@ import syntax.format.dot_assign.{
   fmt_push_stmt_initial_aware,
   fmt_push_stmt_push_aware,
 };
-
 import syntax.format.fmt_core.{
   Fmt,
   fmt_in_block_decl,
@@ -49,11 +40,8 @@ import syntax.format.fmt_core.{
   fmt_push_type_args,
   fmt_push_type_param_decls,
 };
-
 import syntax.format.prec.{starts_with_block_of};
-
 import syntax.format.prec_lead.{annot_decl_expr_needs_parens};
-
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
 
 /// Formats one declaration annotation `@name[(args)]`.

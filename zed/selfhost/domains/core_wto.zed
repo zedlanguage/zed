@@ -6,9 +6,7 @@
 //! call stack and every traversal runs strictly iteratively.
 
 import domains.core_ds.{DiGraph, get_bool, get_int, iota_int, repeat_bool, repeat_int, set_bool, set_int};
-
 import domains.core_uf_heap.{UnionFind, uf_find, uf_new, uf_union};
-
 import domains.core_wto_dfs.{DfsForest, dfs_builder_new, dfs_finish, dfs_visit_root};
 
 /// Flat arena encoding a hierarchical Bourdoncle Weak Topological Ordering.

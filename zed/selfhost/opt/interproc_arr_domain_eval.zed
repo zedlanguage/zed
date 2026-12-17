@@ -11,7 +11,6 @@
 //! - Non-convergent `Theta` loops after `MAX_THETA_ITERS` widen loop-carried array slots to Top (`#none`).
 
 import opt.int_interval_prop.{IntInterval, interval_join};
-
 import zir.ir_ops.{PrimOp};
 
 /// Maximum `Theta` abstract-interpretation iterations before widening non-convergent slots to Top.

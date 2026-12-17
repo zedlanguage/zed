@@ -4,52 +4,31 @@
 //! Mirrors: crates/zed-check/src/where_refine/normalize_float.rs
 
 import check.lit.{e_invalid_range, eval_const_int, int_to_f64_bits, parse_rat_lit, round_f64_bits};
-
 import check.lit.range.{eval_const_bound};
-
 import check.s5b_core.env.{TypeEnv, env_push_diag};
-
 import check.where_refine.normalize_float.{
   cmp_to_int_interval,
   detect_base_float_kind,
   refine_cmp_to_where,
   try_apply_float_cmp,
 };
-
 import diag.model.{diag_error};
-
 import domains.bound.{Bound};
-
 import domains.congruence.{cong_top};
-
 import domains.core_rat.{Rat, rat_from_int, rat_neg};
-
 import domains.interval.{Interval, iv_at_least, iv_closed, iv_meet};
-
 import domains.product.{IntDomain, idom_meet, idom_reduce};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.ty_pat_refine.{MeasureConstraint, RefineCmpOp, RefineMeasure};
-
 import types.arena.{ty_arena_get, ty_array_len, ty_int_interval};
-
 import types.arena_node.{TypeId, arena_carriers};
-
 import types.arena_ops.{ty_inter};
-
 import types.carrier.{carrier_mask_contains};
-
 import types.float_domain.{FloatKind};
-
 import types.subtype.{arena_is_subtype};
 
 /// Maximum interval count retained when meeting measure integer domains.

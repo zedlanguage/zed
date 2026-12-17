@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_sched.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.ids.{ExprId};
-
 import check.s4_core.ast_walk.{push_expr_children};
-
 import check.s4_core.plan_types.{SignedAxisStep, solve_signed_axis_schedule};
-
 import check.s4_core.util.{parse_int_lexeme};
 
 /// Constant axis loop bounds `(lo, hi_excl)` extracted for one `i in lo..<hi` / `lo..=hi` index key.

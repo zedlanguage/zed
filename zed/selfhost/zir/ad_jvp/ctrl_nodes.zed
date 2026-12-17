@@ -6,19 +6,12 @@
 //! `zir.ad_jvp.ctrl_regions`, and primitives to `zir.ad_jvp.struct_ops`.
 
 import zir.ad_jvp.carrier.{tangent_zir_type};
-
 import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
-
 import zir.ad_jvp.ctrl_apply.{translate_apply};
-
 import zir.ad_jvp.ctrl_lambda.{translate_lambda};
-
 import zir.ad_jvp.ctrl_regions.{translate_else_handle, translate_gamma, translate_theta};
-
 import zir.ad_jvp.jvp_emit.{jb_emit_const, jb_emit_load_param, jb_expect_1};
-
 import zir.ad_jvp.shared.{is_differentiable_zir_type};
-
 import zir.ad_jvp.state.{
   JvpState,
   RegionDualMode,
@@ -28,9 +21,7 @@ import zir.ad_jvp.state.{
   jvp_lookup_dual,
   jvp_record_dual,
 };
-
 import zir.ad_jvp.struct_ops.{emit_prim_jvp};
-
 import zir.ad_jvp.types.{
   ImpurePortCallErr,
   MalformedOperandErr,
@@ -38,15 +29,10 @@ import zir.ad_jvp.types.{
   jvp_config_not_diff_atom,
   tangent_val_is_unit,
 };
-
 import zir.arr.{OptInt};
-
 import zir.facts.{edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{Region, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import span.types.{Span};
 
 /// Translates a single RVSDG node inside [orig_rid] into dual-number nodes inside [jvp_rid].

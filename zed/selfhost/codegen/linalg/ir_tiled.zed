@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/linalg/ir_tiled.rs
 
 import codegen.linalg.desc_la.{ScalarElemType, TileConfig};
-
 import codegen.linalg.swizzle_ir.{
   emit_layout_elem_offset_ir,
   emit_typed_load,
@@ -12,11 +11,8 @@ import codegen.linalg.swizzle_ir.{
   emit_typed_zero,
   init_i64_sig,
 };
-
 import codegen.linalg.tiling.{LayoutAccessPlan};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_val};
 
 /// Emits `(a_ptr, b_ptr, c_ptr) -> 0` CLIF SSA IR for 3-level cache-blocked tiled `GEMM`.

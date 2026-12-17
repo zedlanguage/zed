@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/block_check.rs
 
 import check.cone_walk.{push_children_rev};
-
 import check.s3_core.env.{CheckEnv};
-
 import check.s5a_core.env_ops.{unwrap_annotated_decl};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{CallArg, Param, RecordField};
-
 import syntax.ast.gen.{LoopSyntaxSummary, primed_base_name};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeId};
-
 import types.arena_ops_union.{arena_union};
 
 /// Checks whether any punned call argument in [args] mentions a symbol in [names].

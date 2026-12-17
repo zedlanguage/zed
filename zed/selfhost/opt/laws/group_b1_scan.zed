@@ -5,22 +5,16 @@
 //! live `ZirModule`. `FoldEmitCtx` is declared here so `group_b1_union` and `group_b1` stay acyclic.
 
 import opt.laws.clone.{set_region_results};
-
 import opt.laws.group_b2.{
   b2_classify_scan_monoid,
   b2_init_is_identity_val,
   b2_is_concrete_non_atom_type,
   b2_zir_type_eq,
 };
-
 import opt.laws.group_b2_helpers.{fast_scan_prim, is_callable_binary_fn, is_fast_step_sentinel};
-
 import opt.laws.guards.{is_float_type, lambda_body_of, region_cannot_fail};
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.index_batch.{RewriteBatch, batch_resolve};
-
 import opt.laws.index_emit.{
   batch_create_region,
   batch_emit_apply_indirect,
@@ -28,17 +22,11 @@ import opt.laws.index_emit.{
   batch_emit_node,
   batch_emit_prim,
 };
-
 import opt.laws.op_mask.{edge_fact_of};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// `#prefixScan` flag value selecting an exclusive scan (`SCAN_FLAG_EXCLUSIVE`).

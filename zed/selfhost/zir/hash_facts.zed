@@ -7,31 +7,18 @@
 //! Mirrors: crates/zed-zir/src/hash_facts.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.sort_util.{SortedElseArm, sort_else_arms};
-
 import zir.hash.util.{default_region};
-
 import zir.hash_facts_core.{hash_const};
-
 import zir.intrinsics.{intrinsic_to_u16};
-
 import zir.ir.{Node, Region, RegionKind, ZirModule, zir_const_val, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, OptRegionId, PortOp, PrimOp};
-
 import zir.par_bool.{hash_par_bool_node};
-
 import zir.par_fork_hash.{hash_par_fork_or_dag_node};
-
 import zir.prim_meta.{prim_simple_meta};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 /// Read-only context passed into [hash_node_kind] (`hash_facts.rs::NodeHashCtx`).

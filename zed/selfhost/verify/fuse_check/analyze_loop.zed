@@ -8,13 +8,9 @@ import verify.fuse_check.analyze_loop_uses.{
   acc_used_only_structurally,
   body_uses_idx_outside_skip,
 };
-
 import verify.fuse_check.analyze_types.{CountedLoop};
-
 import verify.fuse_check.error.{FuseCheckError};
-
 import verify.fuse_check.guards.{const_i64_val, resolve_region_param_alias};
-
 import verify.fuse_check.index.{
   VerifyIndex,
   idx_is_in_region_subtree,
@@ -22,13 +18,9 @@ import verify.fuse_check.index.{
   idx_producer,
   idx_use_count,
 };
-
 import verify.fuse_check.index_base.{node_ins, node_outs};
-
 import verify.fuse_check.zir_eq.{node_empty};
-
 import zir.arr.{get_int};
-
 import zir.ir.{Region, ValueDef, ZirModule};
 
 /// Sole `#theta` node discovered inside a guarded loop branch.

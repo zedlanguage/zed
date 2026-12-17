@@ -5,9 +5,7 @@
 //! classifier itself lives in `zir.niche`.
 
 import zir.facts.{ZirType};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{contains_int, sort_ints};
 
 /// Inline bare-atom table capacity stored inside a niche plan (`32`, Rust `MAX_INLINE_NICHE_ATOMS`).

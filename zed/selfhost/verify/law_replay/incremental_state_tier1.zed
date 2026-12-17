@@ -6,47 +6,33 @@
 //! `init_region_reach_and_finalize`, and `hash_tier1_step_node`.
 
 import ds.id.{set_int};
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import verify.law_replay.incremental_edits_tables.{in_region_producer, set_int_bucket};
-
 import verify.law_replay.incremental_hash.{
   get_opt_digest,
   hash_node_and_outputs,
   hash_param_digest,
   is_order_sensitive,
 };
-
 import verify.law_replay.incremental_hash_region.{finalize_region_digest};
-
 import verify.law_replay.incremental_hash_types.{
   DigestMultiset,
   digest_multiset_empty,
   digest_multiset_insert,
 };
-
 import verify.law_replay.incremental_state_arr.{
   OptDigest,
   max_tier1_effects,
   set_digest_multiset_slot,
   set_opt_digest_slot,
 };
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_keypath_of, replay_index_use_count};
-
 import verify.law_replay.keypath.{node_inputs_arr, node_outputs_arr};
-
 import verify.law_replay.purity_classify.{for_each_child_region_ids};
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.hash.util.{default_func_def, default_region, default_value_def};
-
 import zir.ir.{Region, ZirModule};
 
 /// Mutable Tier-1 per-region hashing tables threaded through [init_func_tier1].

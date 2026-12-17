@@ -4,11 +4,8 @@
 //! Mirrors: crates/zedc/src/agent_review_pack.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.text_util.{str_cmp_bytes};
-
 import ds.id.{fill_bools, set_bool};
-
 import syntax.format.text_util.{str_ends_with};
-
 import zedc.agent_review_extract_types.{FnSpecSurface, ModuleSpecSurface};
 
 /// One admitted dependency-graph function in a token-budgeted context pack.

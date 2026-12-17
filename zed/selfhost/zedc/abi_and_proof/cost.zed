@@ -3,15 +3,10 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/cost.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import num.rat.{Rat};
-
 import verify.cost_cert.expr.{CostExpr, CostTerm, OptU64};
-
 import verify.cost_cert.expr_mono.{CostMonomial};
-
 import verify.cost_cert.expr_var.{ExpFactor, SizeVar, VarFactor};
-
 import verify.cost_cert.types.{
   CostBoundsSummary,
   CostCert,

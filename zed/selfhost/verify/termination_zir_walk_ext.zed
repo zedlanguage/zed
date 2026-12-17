@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_walk.rs
 
 import verify.linear.{LinearIneq};
-
 import verify.termination_error.{IntMap, int_map_get};
-
 import zir.arr.{contains_int, get_int};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_arith.{
   any_non_int_numeric,
   is_non_int_numeric,
@@ -24,13 +20,9 @@ import verify.termination_zir_arith.{
   zir_empty_region,
   zir_regions_or_empty,
 };
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{ApplyTarget, IdSpan, PrimOp};
-
 import verify.termination_zir_arith_ops.{eval_exact_i64_arith, prim_allocates_heap};
-
 import verify.termination_zir_ineq.{
   AffineArena,
   OptFlatArg,
@@ -39,13 +31,9 @@ import verify.termination_zir_ineq.{
   val_models_get,
   val_models_insert,
 };
-
 import verify.termination_zir_ineq_eval.{eval_prim_model};
-
 import verify.termination_zir_ineq_ext.{VarTarget};
-
 import verify.termination_zir_walk_types.{ZirCallSite, ZirExtCallSite, ZirMemberFacts};
-
 import verify.termination_zir_walk_state.{
   RegionFrame,
   ZirWalkState,

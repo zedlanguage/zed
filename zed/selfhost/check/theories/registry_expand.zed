@@ -11,17 +11,11 @@ import check.theories.error.{
   ErrUnknownBase,
   TheoryError,
 };
-
 import check.theories.expr_rename.{rename_law, rename_op_spec};
-
 import check.theories.expr_subst.{theory_law_canonical_digest};
-
 import check.theories.expr_traits.{theory_opt_expr_eq};
-
 import check.theories.hash.{compute_theory_interface_digest, sym_str};
-
 import check.theories.law_shape_rel.{law_kind_matches_ast};
-
 import check.theories.model.{
   ArrowRequirement,
   ExpandedTheory,
@@ -33,13 +27,9 @@ import check.theories.model.{
   TheoryPredicateSpec,
   theory_import_plain,
 };
-
 import diag.text_util.{diag_int_dec};
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner, SymId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Validates own operations in [decl] for duplicates and forward references.

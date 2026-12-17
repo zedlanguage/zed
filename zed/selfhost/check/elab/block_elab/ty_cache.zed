@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/elab/block_elab/ty_cache.rs
 
 import domains.product.{IntDomain};
-
 import intern.interner.{SymId};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.facts.{
   DomainSummary,
   EdgeFact,

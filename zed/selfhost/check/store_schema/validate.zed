@@ -16,11 +16,8 @@ import check.store_schema.types.{
   store_field_is_valid_key,
   sym_name,
 };
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
 
 /// Prime per-byte position multiplier for schema field hashing.

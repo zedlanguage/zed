@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/zset_ops.rs
 
 import rt.word.{Word};
-
 import rt.word_atoms.{Ord};
-
 import rt.zset_order.{word_cmp_default};
-
 import rt.zset_types.{
   ZBatch,
   ZEntry,

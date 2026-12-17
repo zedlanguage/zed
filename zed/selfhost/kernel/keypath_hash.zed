@@ -7,17 +7,11 @@
 //! Mirrors: crates/zed-kernel/src/keypath_hash.rs
 
 import hash.digest.{Digest, digest_cmp};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import kernel.error as kerr;
-
 import kernel.error.{KernelError, OptInterner, opt_interner_some};
-
 import kernel.value_ord.{value_has_lazy};
-
 import kernel.value_types.{
   ClosedI64,
   FamilyEntry,
@@ -29,13 +23,9 @@ import kernel.value_types.{
   int_range_extensional_key,
   val_get,
 };
-
 import num.float.{canon_f64_to_bits};
-
 import num.int.{Int};
-
 import num.int.bigint.{limbs_sub};
-
 import num.rat.{rat_den, rat_num};
 
 /// Extracts canonical minimal little-endian unsigned bytes of positive magnitude [limbs] (`base 2^30`).

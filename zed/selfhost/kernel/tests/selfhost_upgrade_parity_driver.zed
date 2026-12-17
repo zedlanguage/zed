@@ -3,23 +3,14 @@
 //! `.concat` loops) and `rt` (constant maps) paths.
 
 import intern.interner.{interner_new};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.keypath.{keypath_from_steps, keypath_show};
-
 import kernel.keypath_diag.{format_value_diag};
-
 import kernel.lineage_key.{keypath_struct_key};
-
 import kernel.prim_str.{decode_utf8_strict};
-
 import kernel.reduce.{fold_concat_strings};
-
 import kernel.value_types.{val_arena_new, val_i64, val_str, val_tuple};
-
 import rt.rpc_split.{rt_rpc_checksum_bytes, rt_rpc_header_bytes, rt_rpc_version};
-
 import rt.tls_record.{max_tls_ciphertext, max_tls_plaintext, tls_ct_application_data};
 
 /// Executes upgraded `kernel` and `rt` paths and returns a deterministic integer checksum.

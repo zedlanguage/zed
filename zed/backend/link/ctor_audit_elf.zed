@@ -1,9 +1,7 @@
 //! ELF64 static constructor/destructor binary scanner for `ctor_audit.zed`.
 
 import elf_consts.{ELF_DT, ELF_HDR, ELF_IDENT, ELF_OFF, ELF_SH, ELF_SIZE};
-
 import link_bytes.{gb};
-
 import wasm_link_consts.{LINK_BITS};
 
 local rd_u16(bs: [int], off: int, le: bool) -> int = if le {

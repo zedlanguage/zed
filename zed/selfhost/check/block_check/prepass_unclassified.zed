@@ -3,16 +3,13 @@
 //! Mirrors: crates/zed-check/src/block_check/prepass.rs
 
 import check.block_check.dot_assign.{stmt_exposes_for_prepass, stmt_non_log_expr};
-
 import check.block_check.sinks.{
   is_builtin_or_unresolved_callee,
   is_builtin_void_sink_method,
   is_builtin_void_sink_name,
   is_prelude_def,
 };
-
 import check.block_check.types.{BlockTable};
-
 import check.s3_core.env.{
   CheckEnv,
   ResolvedView,
@@ -20,17 +17,11 @@ import check.s3_core.env.{
   rv_expr_resolution,
   rv_overload_candidates,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.dot_assign_arena.{arena_syntax_mode};
-
 import syntax.ast.gen_dot.{analyze_loop_syntax_ext};
-
 import syntax.ast.ids.{ExprId};
 
 /// Returns `true` when loop [eid] exposes at least one non-hidden generation variable or step local.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/ffi/represent.rs
 
 import check.ffi.diag.{FfiDetailInfo, FfiViolation};
-
 import check.ffi.model.{
   FfiExportMode,
   FfiTargetAbi,
@@ -11,7 +10,6 @@ import check.ffi.model.{
   ffi_target_ptr_align,
   ffi_target_ptr_size,
 };
-
 import check.ffi.represent_agg.{
   CReprIntInfo,
   CReprKind,
@@ -24,17 +22,11 @@ import check.ffi.represent_agg.{
   ffi_unrep,
   u64_mul_checked,
 };
-
 import diag.text_util.{diag_int_dec};
-
 import domains.product.{IntDomain};
-
 import span.types.{Span};
-
 import types.arena.{ty_arena_get};
-
 import types.arena_node.{TypeArena, TypeId, TypeNode};
-
 import types.float_domain.{FloatKind};
 
 /// Unsigned 8-bit integer upper bound.

@@ -9,7 +9,6 @@
 //!    division (`DIV`/`SDIV`/`UDIV`), variable shifts, and unwhitelisted opcodes.
 
 import cert_format.{CERT_ISA, MOpStep};
-
 import mop_check.{MOP_OP, MOP_LIMIT};
 
 /// Constant-time and variable-time micro-op opcodes and secret-register table capacity.

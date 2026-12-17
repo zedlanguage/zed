@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/record_ops.rs 1-to-1.
 
 import zir.ad_jvp.shared.{is_differentiable_zir_type};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import intern.interner.{SymId, sym_id};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ad_vjp.builder.{vb_emit_prim_ty, vb_expect_1, vb_expect_2};
-
 import zir.ad_jvp.zero.{lookup_const_val};
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   cotan_is_zero_or_unit,
@@ -23,13 +17,9 @@ import zir.ad_vjp.cotan.{
   cotan_type_for,
   materialize_cotan,
 };
-
 import zir.ad_vjp.op_ctx.{PrimVjpCtx, VjpCotanRes};
-
 import zir.ad_vjp.state.{VjpState, vjp_orig_ty};
-
 import zir.ad_vjp.types.{MalformedOpErr, VjpError, vjp_config_not_diff_atom};
-
 import zir.ad_vjp.zero_emit.{emit_zero_for_type};
 
 /// Result of extracting an interned record key `SymId` or returning [VjpError].

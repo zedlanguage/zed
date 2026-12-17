@@ -7,23 +7,14 @@
 //! Mirrors: crates/zed-zir/src/patch_lower.rs
 
 import zir.facts.{CostHint, EdgeFact, ZirType, edge_fact_typed, edge_fact_with_cost, edge_fact_with_purity};
-
 import hash.digest.{Digest, digest_eq};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.patch.{PatchPlan};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.patch_hash.{compute_patch_lowered_digest, patch_plan_verify_digest};
-
 import zir.arr.{sort_ints};
-
 import intern.interner.{StringInterner, SymId, interner_intern, sym_id};
 
 /// Sorted entry mapping a custom `EmitFailureAtom(atom_id)` to its interned `SymId`.

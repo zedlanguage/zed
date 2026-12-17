@@ -6,7 +6,6 @@
 //! are scaled through the positive `lcm` of all denominators using live `num.rat.Rat`.
 
 import num.rat.{Rat};
-
 import verify.codec_int.{int_div_floor, int_lcm, rat_den_zed, rat_num_zed};
 
 /// Value domain of one linear variable.

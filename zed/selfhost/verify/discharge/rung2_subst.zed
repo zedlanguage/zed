@@ -5,9 +5,7 @@
 //! `apply_residue_premises`, `combine_crt`, `egcd_int`) 1-to-1.
 
 import intern.interner.{SymId, sym_id};
-
 import verify.codec_int.{int_div_rem_euclid};
-
 import verify.discharge.expr_ops.{
   ExprEnv,
   default_proof_expr,
@@ -18,13 +16,9 @@ import verify.discharge.expr_ops.{
   pe_var,
   sym_list_contains,
 };
-
 import verify.discharge.expr_util.{collect_vars, subst_expr};
-
 import verify.discharge.types.{ObligationBinder};
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import zir.arr.{contains_int};
 
 /// Modulus and remainder pair `(modulus, rem)` representing `x mod_euclid modulus == rem`.

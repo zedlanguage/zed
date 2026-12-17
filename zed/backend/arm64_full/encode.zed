@@ -6,7 +6,6 @@
 //! guarantee `decode_word(encode_inst(inst)) == inst`.
 
 import consts.{A64_ENC, A64_COND, A64_OP, A64_REG, DEC_MEM};
-
 import encode_ext.{
   bf,
   enc_ctrl_fields,
@@ -19,9 +18,7 @@ import encode_ext.{
   ok_r30,
   sbf,
 };
-
 import encode_clever.{A64_CLEVER_OP, enc_clever_fields};
-
 import isa_tiers.{gi, push_u32};
 
 /// Canonical structured representation of one 32-bit AArch64 machine instruction.

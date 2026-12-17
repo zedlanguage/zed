@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-zir/src/hash/scc_part.rs.
 
 import zir.hash.scc_part_core.{Partition, partition_swap_perm};
-
 import zir.hash.scc_part_ops.{
   DirEdge,
   SplitRecord,
@@ -19,13 +18,9 @@ import zir.hash.scc_part_ops.{
   sort_dir_edges,
   write_split_trace,
 };
-
 import zir.hash.scc_types.{PeerEdge, PeerGraph};
-
 import ds.id.{set_bool, set_int};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
 
 /// Domain tag for the α-invariant equitable refinement trace (`0x18`).

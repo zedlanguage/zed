@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-driver/src/live_patch/reconcile_handles.rs (`design/05-08 §3.2`).
 
 import driver.live_patch.code_table.{LiveCodeTable, code_table_resolve_callable};
-
 import driver.live_patch.migrate.{LiveRecordValue};
-
 import driver.live_patch.reconcile.{LiveClosure, LiveValueStore, live_value_store_new};
-
 import driver.live_patch.types.{
   FnSlotId,
   HandleId,
@@ -17,11 +14,8 @@ import driver.live_patch.types.{
   live_heap_release,
   live_patch_report_new,
 };
-
 import hash.digest.{Digest, digest_eq};
-
 import resolve.deps.sort.{sort_dedup_ints};
-
 import zir.arr.{get_int, get_str};
 
 /// Releases all capture words of [closure] via Perceus RC and updates [report].

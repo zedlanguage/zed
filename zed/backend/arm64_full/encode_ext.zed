@@ -4,7 +4,6 @@
 //! (`PortCaps = []`).
 
 import consts.{A64_ENC, A64_COND, A64_OP, A64_REG};
-
 import isa_tiers.{gi};
 
 /// Validates a 5-bit register index (`0..=31`).

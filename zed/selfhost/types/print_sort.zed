@@ -5,25 +5,15 @@
 //! comparison to `types.print.doc_cmp`).
 
 import domains.product.{IntDomain};
-
 import domains.units.ext_intern.{str_cmp};
-
 import intern.interner.{StringInterner};
-
 import types.arena_node.{TypeArena};
-
 import types.dnf.domain_parts.{order_sign};
-
 import types.dnf.indices.{symbol_text};
-
 import types.float_domain.{FloatDomain, float_domain_cmp_canonical};
-
 import types.int_set_pure.{cmp_int_domain};
-
 import types.print.doc_cmp.{doc_cmp_lex};
-
 import types.print.tydoc_pool.{TyDocPool, tydoc_pool_group};
-
 import types.print_doc.{DocPrec, DocStackOut, pop_docs, prec_atom, prec_diff, wrap_if};
 
 local K = {

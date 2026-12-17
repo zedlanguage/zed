@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/contracts/require.rs
 
 import check.descent.annots.{parse_int_lexeme};
-
 import check.obligations.model.{E_OBLIGATION_UNPROVED};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.bound.{Bound};
-
 import domains.interval.{Interval, iv_at_least, iv_at_most, iv_closed, iv_meet, iv_singleton, iv_top};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
 /// Extracts the single unlabeled predicate expression from [annot], if any.

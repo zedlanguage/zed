@@ -6,18 +6,14 @@
 //! constants or literal collections).
 
 import hash.digest.{digest_eq};
-
 import verify.cert.{DomainFactKind, LinearWitness, RewriteStep, verify_linear_witness};
-
 import verify.codec_int.{arr_is_strictly_ascending};
-
 import verify.domain_fact_bounds.{
   OptIntBounds,
   dfp_proved_nonzero_int_value,
   dfp_proved_positive_int_value,
   dfp_sound_int_bounds,
 };
-
 import verify.domain_fact_checks.{
   DfError,
   DfRes,
@@ -26,17 +22,11 @@ import verify.domain_fact_checks.{
   verify_div_by_zero_fact,
   verify_overflow_fact,
 };
-
 import verify.domain_fact_congruence.{verify_congruence_fact};
-
 import verify.linear.{LinearProblem};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.ir.{Node, ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{id_span_empty};
 
 /// Public error alias for domain-fact semantic IR binding verification.

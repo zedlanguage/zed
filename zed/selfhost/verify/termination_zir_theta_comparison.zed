@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
 
 import zir.arr.{contains_int};
-
 import zir.ir_ops.{PrimOp};
-
 import verify.termination_zir_ineq.{AffineArena, ValModel, val_models_get, val_models_insert};
-
 import verify.termination_zir_ineq_ext.{build_theta_order_ineqs};
-
 import verify.termination_zir_theta_maps.{monotone_vals_get, slot_origin_get};
-
 import verify.termination_zir_theta_types.{BoolPred, FixStopPair, ThetaFrame, canonical_val, theta_slot_eq};
 
 /// Maximum unsigned 32-bit integer value.

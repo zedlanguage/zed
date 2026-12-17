@@ -3,7 +3,6 @@
 //! parity across every field.
 
 import diag.diag_catalog_decode.{decode_rule_blob};
-
 import diag.diag_catalog_types.{RuleExplain};
 
 /// Encoded catalog rows `E_CONSTRAINT_CYCLE` through `E_CRYPTOSAFE_SECRET_INDEX` (11 rules).

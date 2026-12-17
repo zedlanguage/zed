@@ -6,9 +6,7 @@
 //! (GPR bank) or `d31` (FP bank) with zero recursion.
 
 import consts.{A64_REG};
-
 import ir_consts.{IR_OP, IR_INTRIN_ID, IR_RC, ir_op_is_any_call};
-
 import isa_tiers.{fill_i, gi, set_i};
 
 /// Ordered sequential move list produced by parallel-copy resolution (`dst[k] <- src[k]`).

@@ -4,39 +4,22 @@
 //! Mirrors: crates/zed-check/src/remap_filter.rs
 
 import check.remap_lit.{CollShape, wrap_atoms};
-
 import check.remap_topdown.{apply_boundary_atom_typing, top_down_input_types, type_top_down_discard};
-
 import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag, type_mismatch_diag};
-
 import check.s5b_core.env.{TypeEnv, env_is_subtype};
-
 import check.s5b_core.types_base.{RemapPlan, ResolvedCallArg};
-
 import check.ty_lower.{lower_type};
-
 import diag.model.{diag_error};
-
 import ds.id.{int_to_str};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_bounded_morphism, arena_set};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_diff, ty_inter};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// Diagnostic code for callback arity mismatches.

@@ -3,18 +3,14 @@
 //! Mirrors: crates/zed-check/src/contracts.rs
 
 import check.contracts.{check_contracts};
-
 import check.cost_check.{
   check_unit_cost_plan,
   cost_check_config_default,
   cost_report_get_fn,
   cost_report_is_ok,
 };
-
 import check.erased.check.{check_unit_erased, erased_report_is_field_erased, erased_report_is_ok};
-
 import check.error_bounds.eval_run.{eval_dag};
-
 import check.error_bounds.interval.{
   ApproxSpec,
   BoundInterval,
@@ -23,31 +19,18 @@ import check.error_bounds.interval.{
   LoweredNumericDag,
   rat_inv_pow2,
 };
-
 import check.error_bounds.plan.{check_lowered_dag};
-
 import check.obligations.call_loc_hash.{semantic_ast_digest_erasing_call_location};
-
 import check.obligations.check.{check_unit_obligations};
-
 import check.obligations.model.{obligations_has_errors, obligations_lookup, policy_default, policy_strict};
-
 import check.where_refine.normalize.{normalize_where_refinement};
-
 import check.where_refine.opaque.{implication_store_new};
-
 import check.where_refine.predicate.{WhereBinaryExpr, WhereExpr};
-
 import check.where_refine.subtype.{check_refined_subtype};
-
 import intern.interner.{interner_intern, interner_new};
-
 import num.rat.{rat_one, rat_zero};
-
 import span.types.{FileId, span_synthetic};
-
 import syntax.parser.{parse_module_with_mode};
-
 import types.arena.{ty_arena_new};
 
 /// Formats an integer into decimal text for deterministic probe digests.

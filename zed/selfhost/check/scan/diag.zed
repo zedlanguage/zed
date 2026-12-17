@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/scan/diag.rs
 
 import check.scan.types.{ScanRefusalReason, scan_refusal_summary};
-
 import diag.model.{DiagCode, DiagDoc, derivation_step_new, label_primary, label_secondary};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import span.types.{Span, span_new};
 
 /// Stable diagnostic code: caller requested `#parallel` (or `#canonicalTree` on an opaque recurrence) but the

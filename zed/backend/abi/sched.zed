@@ -7,11 +7,8 @@
 //! pairing, and strict `@cryptosafe` `DOIT`/`DIT` barrier & `select_spectre_guard` integrity in `O(N log N)`.
 
 import consts.{ABI_GEOM, NO_REG, RA_PACK};
-
 import regalloc_heap.{iheap_build, iheap_pop, iheap_push};
-
 import sched_model.{ArchSchedModel, DagMeta, SOP, SchedBlock, build_csr_meta};
-
 import util.{fill_i, gi, si};
 
 // --- 1. Private Scheduler Key-Packing Constants ---

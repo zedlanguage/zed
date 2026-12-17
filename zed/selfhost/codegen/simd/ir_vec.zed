@@ -16,7 +16,6 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import codegen.simd.types.{SimdElem, simd_elem_byte_size, simd_elem_is_float, simd_elem_lanes_128};
 
 /// Returns the canonical 6-argument C-ABI signature for all lowered SIMD kernels.

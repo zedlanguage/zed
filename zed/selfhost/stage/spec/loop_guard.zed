@@ -5,29 +5,17 @@
 //! Mirrors: crates/zed-stage/src/mix/loop_guard.rs
 
 import intern.interner.{sym_id};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import stage.p2_core.ast_util.{push_expr_children};
-
 import stage.spec.{SpecArg, spec_arg_is_dynamic};
-
 import stage.spec.eval.{EvalEnv};
-
 import stage.spec.mask.{FnParamInfo, match_arg_param_slot, resolve_direct_fn};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan};
 
 /// Auto-total threshold constants for the non-trivial self-recursive loop guard.

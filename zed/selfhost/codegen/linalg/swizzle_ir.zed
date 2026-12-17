@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/linalg/swizzle_ir.rs
 
 import codegen.linalg.desc_la.{ScalarElemType, scalar_elem_clif_type, scalar_elem_log2_bytes};
-
 import codegen.linalg.tiling.{LayoutAccessPlan};
-
 import codegen.s2_core.bits.{int_str, u64_wrap};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_val, clif_func_new};
-
 import zir.layout.swizzle.{LayoutSwizzle, layout_swizzle_is_affine};
-
 import zir.layout.swizzle_gf2.{width_mask};
 
 /// Initializes a `(p0, ..., p_{n-1}) -> i64` C-ABI CLIF function signature.

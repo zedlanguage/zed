@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_flat_mut.rs
 
 import codegen.abi_map.{ValRepr};
-
 import zir.ir_ops.{PrimOp};
 
 /// Runtime heap-object layout offsets, tags, refcount limits, and module inline caps.

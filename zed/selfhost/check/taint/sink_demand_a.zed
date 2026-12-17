@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/taint/sink_demand.rs
 
 import check.shared_s1.arr.{s1_contains_int, s1_contains_str};
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_le};
-
 import check.taint.param_flow.{make_param_sink_violation, map_sink_call_arg_slots};
-
 import check.taint.param_mask.{ParamMask, param_mask_contains};
-
 import check.taint.sink_flow.{TaintBuilder, cur_call_indirect_perm, taint_builder_node};
-
 import check.taint.sink_flow_a.{CallableMeta, sentinel_param_taint_info};
-
 import check.taint.sink_val.{record_sink_demand};
-
 import check.taint.sinks.{make_param_violation};
-
 import check.taint.sinks_a.{
   TaintSinkRule,
   TaintViolation,
@@ -26,17 +18,11 @@ import check.taint.sinks_a.{
   taint_sink_is_handle_receiver_method,
   taint_sink_rule_demands_clean_arg,
 };
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Synthetic receiver sentinel symbol id used for `Decl::Method` metadata (`-1`).

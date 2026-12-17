@@ -4,14 +4,12 @@
 //! Mirrors: crates/zed-check/src/gen/indexed_bounds_md.rs
 
 import check.gen.boundary.{check_multi_dim_boundaries};
-
 import check.gen.boundary_sym.{
   SymBoundaryBox,
   SymReadDemand,
   check_sym_read_obligation,
   extract_index_key_sym_interval,
 };
-
 import check.gen.boundary_types.{
   MultiDimBoundary,
   MultiDimObligation,
@@ -23,9 +21,7 @@ import check.gen.boundary_types.{
   sym_ep_const,
   sym_ep_shift,
 };
-
 import check.gen.hyperplane.{solve_hyperplane_wavefront};
-
 import check.gen.indexed_bounds_md_scan.{
   AxisReadKind,
   collect_md_boundaries,
@@ -33,9 +29,7 @@ import check.gen.indexed_bounds_md_scan.{
   report_md_collisions,
   scan_md_self_reads,
 };
-
 import check.gen.state.{GenTable, IndexedDefState, encode_scope_key, gen_table_current_block};
-
 import check.gen.types.{
   E_GEN_FORWARD_READ,
   E_GEN_MISSING_BOUNDARY,
@@ -44,11 +38,8 @@ import check.gen.types.{
   E_GEN_UNVERSIONED_SELF_READ,
   emit_gen_error,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
 
 /// Causality outcome for one multi-dimensional self-read.

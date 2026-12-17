@@ -1,24 +1,17 @@
 //! Mirrors: crates/zed-rt/src/rope_text.rs
 
 import intern.unicode_case.{utf8_decode_scalars};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtError};
-
 import rt.pvec.{heap_alloc_pvec};
-
 import rt.rope.{
   heap_alloc_rope_bytes_unchecked,
   heap_alloc_rope_str,
   heap_rope_to_string,
   heap_rope_to_utf8_bytes,
 };
-
 import rt.rope_case.{rope_lower_text, rope_upper_text};
-
 import rt.text_ws.{trim_ws_bytes};
-
 import rt.word.{Word, word_int};
 
 /// Collects the Unicode scalar values of a rope into a persistent vector.

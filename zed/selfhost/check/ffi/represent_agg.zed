@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/ffi/represent_agg.rs
 
 import check.ffi.diag.{FfiDetailInfo, FfiUnrepInfo, FfiViolation};
-
 import check.ffi.model.{FfiExportMode, FfiTargetAbi};
-
 import hash.hasher.{Hasher};
-
 import span.types.{Span};
-
 import types.arena.{ty_arena_get};
-
 import types.arena_node.{RecordType, TypeArena, TypeId};
 
 /// Maximum unsigned 64-bit integer (`2^64 - 1`).

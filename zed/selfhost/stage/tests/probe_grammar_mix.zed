@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix.rs (test probe reaching 100% of `grammar_mix/*` modules).
 
 import num.error.{int_dec_str};
-
 import stage.core_types.{stage_limits_default};
-
 import stage.grammar_mix.{stage_user_grammar_cached, stage_user_grammar_source};
-
 import stage.grammar_mix.types.{grammar_mix_cache_new};
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
 
 /// Stages user grammar source text under default `StageLimits`, returning

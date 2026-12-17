@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/gen/indexed_bounds_1d.rs
 
 import check.gen.boundary_sym.{SymBoundaryBox};
-
 import check.gen.boundary_types.{SymAxisInterval, SymEndpoint, sym_axis_is_empty, sym_ep_const};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import domains.constraint.{VarId, utvpi_diff, utvpi_lower, utvpi_upper};
-
 import domains.utvpi.{UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import types.arena_node.{arena_get};
 
 /// Returns `true` when any axis in [axes] carries a symbolic endpoint.

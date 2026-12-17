@@ -7,17 +7,11 @@
 //! Mirrors: crates/zed-kernel/src/value_debug.rs
 
 import intern.interner.{SymId};
-
 import kernel.value_types.{ClosedI64, Closure, FamilyEntry, IntRange, RecordEntry, ValArena, ValId, val_get};
-
 import num.error.{int_dec_str};
-
 import num.float.{CanonF64};
-
 import num.float.display.{canon_f64_to_string};
-
 import num.int.{Int, int_to_string};
-
 import num.rat.{Rat, rat_den, rat_num};
 
 /// Returns `levels * 4` ASCII space characters for pretty-debug indentation.

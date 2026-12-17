@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/effects/idempotent_plan.rs
 
 import check.effects.idempotent_compose.{EffectOpNode};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import span.source_file.{utf8_byte_slice};
-
 import span.types.{span_synthetic};
 
 /// ASCII byte for period (`.`).

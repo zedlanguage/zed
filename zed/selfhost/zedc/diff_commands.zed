@@ -3,9 +3,7 @@
 //! Mirrors: crates/zedc/src/diff_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_obj,
@@ -17,9 +15,7 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{str_find_from, str_join, str_slice_bytes_safe};
-
 import zedc.diff_authority.{
   AuthorityDiffSummary,
   DeclSigEntry,

@@ -5,19 +5,12 @@
 //! [zir.ad_vjp.ctrl_apply_escape].
 
 import zir.ad_jvp.shared.{is_differentiable_zir_type, jvp_math_catalog_lookup_func, scalar_carrier_of};
-
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import intern.interner.{SymId};
-
 import zir.ir.{Region, zir_edge_fact};
-
 import zir.ir_ops.{ApplyTarget};
-
 import zir.ad_vjp.builder.{vb_create_region, vb_emit_apply, vb_emit_lambda, vb_emit_prim_ty, vb_expect_1};
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   cotan_map_add_contrib,
@@ -27,17 +20,11 @@ import zir.ad_vjp.cotan.{
   packed_tuple_type,
   unpack_tuple_values,
 };
-
 import zir.ad_vjp.ctrl_flow.{pullback_fn_type, vjp_primal_zir_type};
-
 import zir.ad_vjp.ctrl_apply_escape.{lambda_value_escapes_region};
-
 import zir.ad_vjp.maps.{ValListMap, vlm_get};
-
 import zir.ad_vjp.math.{emit_math_call_vjp, emit_math_primal_call};
-
 import zir.ad_vjp.op_ctx.{VjpCotanRes};
-
 import zir.ad_vjp.state.{
   FwdRegionState,
   FwdWithPullbackJob,
@@ -53,11 +40,8 @@ import zir.ad_vjp.state.{
   vjp_orig_tys,
   vjp_push_job,
 };
-
 import zir.ad_vjp.types.{VjpError, vjp_config_not_diff_atom};
-
 import span.types.{Span};
-
 import zir.arr.{concat_ints, opt_int_or, slice_ints};
 
 /// Fallible forward-step transition returning updated `(VjpState, FwdRegionState)` or [VjpError].

@@ -17,7 +17,6 @@ import verify.cost_cert.expr_var.{
   size_var_cmp,
   var_factor_list_cmp,
 };
-
 import verify.codec_int.{int_bit_len, int_cmp};
 
 /// Canonical symbolic monomial $\prod v_i^{p_i} \cdot \prod (\log_2 u_j)^{l_j} \cdot \prod b_k^{w_k^{d_k}}$.

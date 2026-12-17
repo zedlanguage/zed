@@ -3,33 +3,19 @@
 //! Mirrors: crates/zedc/src/lsp_session_rpc.rs (pure `DotAssign` IDE queries for `LspWorkspaceSession`).
 
 import diag.text_util.{str_trim};
-
 import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-
 import span.source.{source_map_get, source_map_new};
-
 import span.source_file.{SourceFile};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.format.{format_type};
-
 import syntax.format.text_util.{str_strip_prefix};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.parser.{parse_module_with_mode};
-
 import syntax.token.{TokenKind};
-
 import zedc.core.text.{str_slice_bytes_safe, str_split_lines};
-
 import zedc.doc_commands.{unwrap_annotated_id};
 
 /// Canonical 10-entry LSP 3.17 semantic token legend matching `zed_driver::SEMANTIC_TOKEN_TYPES`.

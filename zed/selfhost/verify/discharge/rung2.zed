@@ -7,11 +7,8 @@
 //! counterexample validation live in `verify.discharge.rung2_decide`.
 
 import verify.discharge.expr_eq.{proof_expr_eq};
-
 import verify.discharge.expr_ops.{int_to_dec_str};
-
 import verify.discharge.expr_util.{RungOutcome};
-
 import verify.discharge.rung2_decide.{
   contains_nonlinear_poly,
   probe_sample_refutation,
@@ -21,17 +18,11 @@ import verify.discharge.rung2_decide.{
   try_stirling_congruence,
   validate_refutation,
 };
-
 import verify.discharge.rung2_environment.{Rung2Ctx};
-
 import verify.discharge.rung2_norm.{is_factor_preserved_eq, predict_expansion_work};
-
 import verify.discharge.rung2_norm_decide.{try_bool_anf, try_lattice_normal_form};
-
 import verify.discharge.rung2_subst.{apply_equality_premises, apply_residue_premises};
-
 import verify.discharge.types.{DischargeConfig, ExpansionWorkInfo, ObligationBinder, StructuralRefusal};
-
 import verify.proof_kernel.expr.{ProofExpr};
 
 /// Premises and goal after peeling goal implications and flattening conjunctions.

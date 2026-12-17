@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/quant_simd/ir_bits_i8.rs
 
 import codegen.quant_simd.types.{Int8DotMode};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val, clif_func_new};
 
 /// Chunk size in bytes for inner `i32x4` accumulation (`8192 * 16 = 131072`).

@@ -5,7 +5,6 @@
 //! `lookup.zed` to keep both files under the 500-line limit.
 
 import resolve.model.{DefId, OverloadSetId, Resolution};
-
 import resolve.walk_tables.{ResolutionTables};
 
 /// Returns the `Resolution` recorded for [expr_id] in [tables], or `#none`.

@@ -14,35 +14,20 @@ import driver.middle_end.vector_par_types.{
   SimdElemKind,
   TierVectorPlan,
 };
-
 import driver.s2_core.types.{DriverError};
-
 import intern.interner.{StringInterner};
-
 import verify.par_fork_verify.{verify_par_fork_module};
-
 import verify.trace_order.{verify_trace_order_cert};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.arr.{get_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.intrinsics.{IntrinsicId, intrinsic_all, intrinsic_signature};
-
 import zir.intrinsics_tiers.{CpuTierSpec};
-
 import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
-
 import zir.ir.{Node, Region, ZirModule, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
-
 import zir.par_fork.{ParForkPlan, WorkQuantum, fork_mode_is_parallel, work_quantum_constant};
-
 import zir.share.{share_roots_new};
-
 import zir.validate.{validate_module};
 
 /// Minimum parallel fork work-quantum threshold in microseconds (`MIN_TAU_FORK_US = 30`).

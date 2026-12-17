@@ -8,7 +8,6 @@
 //! zero `BigInt` allocations.
 
 import check.shared_s1.arr.{s1_join_strs};
-
 import check.taint.lattice_a.{
   TaintLattice,
   TaintSet,
@@ -16,9 +15,7 @@ import check.taint.lattice_a.{
   taint_set_eq,
   taint_set_top,
 };
-
 import hash.hasher.{Hasher};
-
 import types.facet.lattice.{FiniteLattice, lattice_new, lattice_trivial};
 
 /// Formats [set] canonically for diagnostics (`#clean`, `#untrusted`, `#pii | #user`).

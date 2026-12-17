@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-driver/src/oracle/fuel_bridge.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{node_id};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{SymId};
-
 import kernel.eval_types.{FuncMemoTable, func_memo_table_is_empty, func_memo_table_new};
-
 import kernel.term.{TermArena, term_get};
-
 import kernel.value_types.{TermId, ValArena, val_get};
-
 import num.int.{int_as_small};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, RegionId};
 
 /// Per-function `@fuel(n)` budget entry attached to one SCC.

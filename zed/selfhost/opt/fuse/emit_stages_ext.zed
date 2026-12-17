@@ -10,9 +10,7 @@
 //!   bit-swizzles ALWAYS invoke exact `key_fn`.
 
 import opt.fuse.analyze_types.{CountedLoop, FlatMapShape};
-
 import opt.fuse.emit_common.{EvalLambdaOut, eval_lambda_in_region};
-
 import opt.fuse.emit_stages_types.{
   FlatMapFrame,
   StageCursor,
@@ -20,25 +18,15 @@ import opt.fuse.emit_stages_types.{
   lookup_mapped,
   open_filter_branches,
 };
-
 import opt.fuse.ir_util.{has_edge_fact, read_edge_fact};
-
 import opt.laws.clone.{inline_region_filtered_with_map};
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.index_batch.{RewriteBatch};
-
 import opt.laws.index_emit.{batch_create_region, batch_emit_const, batch_emit_prim};
-
 import span.types.{Span};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Allocated guard, branch, and inner `ThetaBody` handles returned by [open_flat_map_header].

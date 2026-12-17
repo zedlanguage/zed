@@ -5,7 +5,6 @@
 //! (forwarding `eval_bit_swizzle_int` and `invert_bit_swizzle_int` from `bit_swizzle_eval.zed`).
 
 import domains.injective.bit_swizzle.{apply_gf2_masks, gf2_inverse_opt, solve_gf2_stack};
-
 import domains.injective.bit_swizzle_eval.{
   OptInt,
   OptOuterAffine,
@@ -15,7 +14,6 @@ import domains.injective.bit_swizzle_eval.{
   opt_outer_none,
   two_pow,
 };
-
 import domains.injective.eval.{
   OptIntPair,
   default_witness_vec,
@@ -23,7 +21,6 @@ import domains.injective.eval.{
   pick_int_in_domain,
   pick_two_ints_with_diff,
 };
-
 import domains.injective.eval_verify.{
   OptCollision,
   dropped_or_refuse,
@@ -31,7 +28,6 @@ import domains.injective.eval_verify.{
   set_witness_at,
   verify_collision_pair,
 };
-
 import domains.injective.types.{
   CheckMode,
   EdgeInvertibility,
@@ -43,13 +39,9 @@ import domains.injective.types.{
   check_mode_wants_collision,
   injectivity_catalog_version,
 };
-
 import domains.injective.types_ops.{opt_domain_refusal_none};
-
 import domains.shapes.ext_dom.{iv_hi, iv_lo};
-
 import domains.shapes.ext_dom_int.{IntDomain, idom_contains};
-
 import domains.units.ext_num.{floor_div, rem_euclid};
 
 /// Constructs a proven Entry 10 `InjectivityOutcome`.

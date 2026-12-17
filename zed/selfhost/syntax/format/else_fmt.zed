@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-syntax/src/format/else_fmt.rs
 
 import syntax.ast.expr_ops.{ElseArm};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.format.fmt_core.{Fmt, fmt_push_expr, fmt_push_pat, fmt_push_str};
-
 import syntax.format.prec.{ends_with_open_if_of, expr_prec_of, needs_brace_body_parens_of};
-
 import syntax.format.prec_const.{prec_lambda, prec_or};
 
 /// Pushes one `else` arm body expression, parenthesizing brace-starting non-block expressions.

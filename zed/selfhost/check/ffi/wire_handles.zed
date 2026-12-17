@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-check/src/ffi/wire_handles.rs
 
 import check.ffi.diag.{FfiViolation};
-
 import check.ffi.handle_flow.{verify_handle_flow};
-
 import check.ffi.handles.{FfiFinalizerSpec, FfiHandleContract, verify_ffi_handle_contract};
-
 import check.ffi.unit_helpers.{ast_type_has_atom};
-
 import check.ffi.wire_handles_flow.{
   HandleContractTable,
   build_expr_handle_flow,
@@ -20,23 +16,14 @@ import check.ffi.wire_handles_flow.{
   extract_sym_list,
   unwrap_annots,
 };
-
 import check.ports_consume.{MustConsumeDecl};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import syntax.ast.ty_pat.{ArrowParam, TypeFacet};
 
 /// Local alias for AST `TypeId`.

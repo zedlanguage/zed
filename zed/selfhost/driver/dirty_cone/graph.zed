@@ -12,7 +12,6 @@ import driver.dirty_cone.{
   cone_node_id,
   cone_node_spec_sentinel,
 };
-
 import driver.dirty_cone.graph_build.{
   build_csr_pred,
   build_csr_succ,
@@ -21,13 +20,9 @@ import driver.dirty_cone.graph_build.{
   validate_and_sort_edges,
   validate_dense_nodes,
 };
-
 import intern.interner.{StringInterner};
-
 import rt.memo.{FactAddr};
-
 import rt.memo.framing.{framing_tags, push_le_bytes};
-
 import rt.memo.hasher.{
   FactDomain,
   FactHasher,
@@ -36,13 +31,9 @@ import rt.memo.hasher.{
   fact_hasher_new,
   fact_hasher_write_bytes,
 };
-
 import verify.trace_order.{verify_trace_order_cert};
-
 import verify.trace_order_types.{TraceOrderCert, TraceOrderReport};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_new};
-
 import zir.ir.{ZirModule};
 
 /// Immutable validated incremental dependency DAG with strict lexicographic `VersionRank` ordering on every

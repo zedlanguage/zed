@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/fix_check/updates.rs
 
 import check.fix_check.acc.{VarUpdateState, var_update_state_new, verify_finite_height_acc};
-
 import check.fix_check.guards.{
   GenForceReason,
   PushKeyForm,
@@ -12,21 +11,13 @@ import check.fix_check.guards.{
   parse_membership_guard,
   unwrap_single_expr_block,
 };
-
 import check.fix_check.monotone.{MonotoneInfo};
-
 import check.fix_check.orders.{LatticeKind, VarDomainClass, lattice_kind_var_order, preclassify_var_orders};
-
 import check.fix_check.polarity.{PolarityCtx, eval_expr_polarity, polarity_matches_order};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.gen.{GenVarUpdate, LoopSyntaxSummary};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Outcome of classifying a single update expression for variable `base`.

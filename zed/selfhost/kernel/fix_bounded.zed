@@ -7,25 +7,17 @@
 //! Mirrors: crates/zed-kernel/src/fix_bounded.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{opt_val_none};
-
 import kernel.eval_hooks.{EvalBreakUnitRes, EvalHooks, call_attempt_definedness_key};
-
 import kernel.eval_prov.{session_record_entry_prov};
-
 import kernel.eval_state.{EvalSession, session_with_va};
-
 import kernel.eval_types.{CacheUndo, DefinednessSpec, EvalBreak};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.fix_tx.{
   session_insert_defined_entry,
   session_lookup_defined_entry,
   session_rollback_cache_journal,
 };
-
 import kernel.fix_waiter.{
   CommittedPortBatch,
   WaiterGraph,
@@ -37,11 +29,8 @@ import kernel.fix_waiter.{
   waiter_graph_new,
   waiter_graph_register_deferred,
 };
-
 import kernel.keypath.{keypath_from_value};
-
 import kernel.port.{BufferedPush};
-
 import kernel.port_tx.{
   ports_apply_committed,
   ports_begin_tx,
@@ -49,7 +38,6 @@ import kernel.port_tx.{
   ports_rollback_tx,
   ports_take_tx,
 };
-
 import kernel.value_types.{FamilyId, ValId};
 
 /// Returns `true` when [committed_ports] exceeds remaining capacity on any bounded output port

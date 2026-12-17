@@ -6,9 +6,7 @@
 //! A node handle (Rust `EulerNodeId(u32)`) is a plain `int` index into the arena.
 
 import intern.interner.{SymId};
-
 import span.types.{u32_max};
-
 import zir.rec.types.{RecZirError};
 
 /// Scalar or mapped leaf payload stored inside an [EulerTreeNode] (Rust `EulerScalar`).

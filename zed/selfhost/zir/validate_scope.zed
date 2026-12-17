@@ -5,31 +5,18 @@
 //! `zir.validate_scope_deps`; the Euler-tour scoping check in `zir.validate_scope_tour`.
 
 import zir.error.{ZirError};
-
 import zir.hash.captures.{build_control_capture_deps};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_node_inputs};
-
 import zir.validate_arena.{ChildRegionRef, child_region_list, get_node, get_region, get_value};
-
 import zir.validate_scope_deps.{build_node_keypath_deps};
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.dom.{Dominators, dom_compute, dom_dominates};
-
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{fill_ints, node_id, set_int};
-
 import ds.topo.{topo_sort};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Per-node dependency tables shared by every region of [check_intra_region_acyclicity].

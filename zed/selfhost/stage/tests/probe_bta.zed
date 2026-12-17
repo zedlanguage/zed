@@ -10,29 +10,17 @@
 //! Mirrors: crates/zed-stage/src/bta/staged.rs
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import num.error.{int_dec_str};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId, ScopeId, UnitId};
-
 import resolve.overload_arena.{OverloadArena};
-
 import resolve.unit_exports.{unit_exports_new};
-
 import resolve.walk_tables.{ResolutionTables};
-
 import span.types.{file_id_new, span_synthetic};
-
 import stage.bta.{analyze_bta};
-
 import stage.bta.shape.{augment_spec_mask_with_shape_triggers, compute_shape_spec_key, scan_shape_triggers};
-
 import stage.bta.staged.{StagedBtaUnit, analyze_staged_bta, extract_staged_bta_seeds};
-
 import stage.bta.subterm.{
   IntrospectCallEdge,
   SubtermCheckRequest,
@@ -41,7 +29,6 @@ import stage.bta.subterm.{
   collect_regular_subterms_readonly,
   subterm_violation_from_error,
 };
-
 import stage.bta.types.{
   BtaSummary,
   bta_config_default,
@@ -50,15 +37,10 @@ import stage.bta.types.{
   bta_summary_trick_for_consumer,
   stage_level_compile_time,
 };
-
 import stage.core_types.{spec_mask_from_indices, stage_limits_default};
-
 import syntax.parser.{parse_module};
-
 import types.arena.{ty_arena_new, ty_tuple};
-
 import zir.codec_bin.{decode_binary};
-
 import zir.ir.{ZirModule};
 
 /// Decodes binary ZIR and runs `analyze_bta`, returning `"digest|static_cnt|tricks|refused"`.

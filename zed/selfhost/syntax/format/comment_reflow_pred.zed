@@ -20,7 +20,6 @@ import syntax.consts.{
   ATX_MAX_HASHES,
   FENCE_MIN_RUN,
 };
-
 import syntax.format.text_util.{
   str_contains_byte,
   str_starts_with,
@@ -31,7 +30,6 @@ import syntax.format.text_util.{
   trim_end_ws,
   trim_start_ws,
 };
-
 import syntax.lexer.scanner.{bytes_text, is_ascii_digit};
 
 local MAX_BLOCK_LEAD = 3;

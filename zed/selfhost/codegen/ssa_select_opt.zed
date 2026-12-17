@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/ssa_select_opt.rs
 
 import codegen.ssa_fast_loop_2d_match.{const_i64_pub, zir_get_node, zir_get_region, zir_get_value};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp};
 
 /// Maximum pure ALU ops allowed in each arm of a branchless `select`-lowered `Gamma`.

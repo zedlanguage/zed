@@ -6,17 +6,11 @@
 //! summaries for diagnostics and tooling.
 
 import zir.codec_text.{decode_text, encode_text};
-
 import zir.error.{CodecError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{FuncDef, ZirModule};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import num.error.{int_dec_str};
-
 import span.types.{span_synthetic};
 
 /// Formats [m] in deterministic canonical S-expression ZIR text form.

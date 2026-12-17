@@ -8,25 +8,15 @@
 //! one acyclic formatting layer.
 
 import zir.codec_text_float.{format_f32_token, format_f64_token};
-
 import zir.codec_text_float_parse.{int_bit_len, int_to_hex_mag};
-
 import zir.codec_text_lex.{TextLexer};
-
 import zir.codec_text_lex_ext.{text_lexer_next_char};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir_ops.{ConstVal};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty, sym_id};
-
 import num.error.{int_dec_str};
-
 import num.int.{int_to_zed};
-
 import span.types.{Span};
-
 import zir.bytes.{str_to_byte_list};
 
 local K = {

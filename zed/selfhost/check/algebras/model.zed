@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/algebras/model.rs
 
 import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{Unit, unit_is_dimensionless_unkinded};
 
 /// Permanent diagnostic code for mismatched scalar carriers across mixed division-algebra ops (`§8.1`).

@@ -6,9 +6,7 @@
 //! [zir.ad_vjp.theta_ckpt_online] and [zir.ad_vjp.theta_ckpt].
 
 import zir.builder.{param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_begin_function,
   vb_create_region,
@@ -19,11 +17,8 @@ import zir.ad_vjp.builder.{
   vb_emit_theta,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.state.{RevolveZirHelpers, VjpState, vjp_fresh_helper_sym};
-
 import span.types.{Span};
-
 import zir.arr.{OptInt};
 
 /// Immutable checkpoint layout and Revolve helper handles shared across forward checkpointing and

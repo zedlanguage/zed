@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/r7_wire_eval.rs
 
 import intern.interner.{SymId, sym_id};
-
 import kernel.value_types.{
   RecordEntry,
   ValArena,
@@ -20,11 +19,8 @@ import kernel.value_types.{
   val_tuple,
   val_unit,
 };
-
 import num.float.{CanonF64};
-
 import num.int.{int_as_small};
-
 import zir.arr.{get_int};
 
 /// Neutral grammar AST value mirroring `zed_rt::RtGrammarVal`.

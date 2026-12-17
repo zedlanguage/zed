@@ -5,13 +5,9 @@
 //! `emit_lr_member_theta` split acyclically from `lower_scan.zed`).
 
 import ds.id.{set_int};
-
 import span.types.{span_synthetic};
-
 import stage.grammar_mix.digest.{emit_pack_pos_far};
-
 import stage.grammar_mix.lower_scan.{emit_expr};
-
 import stage.grammar_mix.lower_scan_leaf.{
   emit_select_int,
   gm_bool_fact,
@@ -20,7 +16,6 @@ import stage.grammar_mix.lower_scan_leaf.{
   gm_int_fact,
   gm_nth_or,
 };
-
 import stage.grammar_mix.types.{
   ScanCtx,
   ScanEnv,
@@ -33,13 +28,9 @@ import stage.grammar_mix.types.{
   em_emit_theta,
   em_set_results,
 };
-
 import syntax.user_grammar.ir.{GExprId};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Auto-total map of left-recursive scanner parameter slots and ZIR budget charges.

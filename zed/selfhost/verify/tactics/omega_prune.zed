@@ -4,15 +4,10 @@
 //! `verify_integer_assignment`, and `run_ingest_and_elim`).
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import verify.farkas.{verify_farkas};
-
 import verify.linear.{Combine, FarkasCert, FarkasStep, LinearIneq, LinearProblem, LinearTerm, ineq_const};
-
 import verify.tactics.omega_elim.{state_ingest_problem, state_run_elimination};
-
 import verify.tactics.omega_state.{SolverState};
-
 import verify.tactics.types.{OmegaVerdict};
 
 /// Compacts [steps] to the minimal backward-reachable DAG ending at [root_step].

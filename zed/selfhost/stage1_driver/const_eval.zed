@@ -4,21 +4,13 @@
 //! Pure module (`PortCaps = []`). Executes with `O(1)` native call stack and zero recursion.
 
 import bytes_util.{gi};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import stage1_driver.rodata.{decode_str_lit, join_str_chunks};
-
 import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
 
 /// Maximum signed 64-bit integer ($2^{63} - 1$).

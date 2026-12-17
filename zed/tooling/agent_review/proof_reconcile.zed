@@ -10,9 +10,7 @@
 //!   parameters.
 
 import codec.{json_field_bool, json_field_int, json_field_raw, json_field_str, json_raw_array};
-
 import distrust_gen.{render_distrust_param_fields};
-
 import sort_util.{cmp_site_triple, sort_indices_by_site_triple};
 
 /// One compile-time safety check obligation recorded in ZIR / verification metadata.

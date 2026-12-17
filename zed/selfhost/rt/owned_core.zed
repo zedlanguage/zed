@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/owned.rs
 
 import rt.heap.{heap_dec_rc};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtErr, RtError, rt_err_ref_count};
-
 import rt.word.{Word, word_int, word_is_heap_ptr, word_unit};
 
 /// Heap-bound handle. Callers must thread ownership through one evolving heap.

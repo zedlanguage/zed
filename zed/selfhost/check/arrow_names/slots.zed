@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/arrow_names/slots.rs
 
 import check.arrow_names.{E_DUPLICATE_ARG, E_POSITIONAL_AFTER_NAMED};
-
 import check.diag.{E_ARITY_MISMATCH};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.arr.{s5a_int_to_str, s5a_set_int};
-
 import check.s5a_core.slots_aux.{slots_build_unknown_arg_diag};
-
 import check.s5a_core.types.{FnSig, ResolvedCallArg, TypeEnv};
-
 import diag.model.{diag_error, diag_with_secondary_label};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_node.{TypeId};
 
 /// Structured call-site slot assignment error returned by [assign_named_slots].

@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/pvec_push.rs
 
 import rt.heap_coll.{PVecRootBody};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pvec_node.{
   heap_alloc_pvec_node,
   heap_alloc_pvec_node_retaining,
@@ -14,7 +11,6 @@ import rt.pvec_node.{
   pvec_branch,
   pvec_tail_offset,
 };
-
 import rt.word.{Word, word_unit};
 
 /// Packs a sequence of owned leaf nodes [leaves] bottom-up into a balanced radix-32 trie and wraps

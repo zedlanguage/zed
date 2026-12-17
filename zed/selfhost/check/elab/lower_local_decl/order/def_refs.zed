@@ -4,46 +4,27 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{node_id};
-
 import ds.scc.{SccResult, tarjan_scc};
-
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{arena_carriers};
-
 import types.carrier.{carrier_mask_contains};
-
 import check.elab.{unwrap_annotated};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
-
 import check.elab.lower_local_decl.order.def_refs_defaults.{
   walk_expr_def_refs,
   walk_expr_def_refs_with_defaults,
 };
-
 import check.s4_core.ast_walk.{push_expr_children, resolved_decl_def};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_expr_type};
-
 import check.s4_core.util.{set_bool_at, sym_span_key};
 
 /// Diagnostic message when a statement-function dependency cycle prevents valid block reordering.

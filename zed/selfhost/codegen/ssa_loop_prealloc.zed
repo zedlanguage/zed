@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_loop_prealloc.rs
 
 import codegen.s2_core.abi.{ValRepr};
-
 import rt.flat_vec_prealloc.{array_prealloc_boxed, array_prealloc_flat_f64, array_prealloc_flat_i64};
 
 /// Describes one empty-array loop builder eligible for entry-time capacity preallocation.

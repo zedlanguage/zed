@@ -9,9 +9,7 @@
 //! - [extract_theta_fold_plans] uses `opt.fold_plan` and `opt.fold_plan_zir` directly.
 
 import opt.fold_plan.{AccumulatorSide, FoldPlan, classify_monoid, fold_plan_from_spec, fold_plan_with_shape};
-
 import opt.fold_plan_zir.{carrier_of, const_matches_identity, loop_policy, monoid_op_of};
-
 import opt.fuse.ir_util.{
   collect_child_regions,
   const_val_at,
@@ -21,15 +19,10 @@ import opt.fuse.ir_util.{
   read_edge_fact,
   resolve_param_alias_direct,
 };
-
 import opt.fuse.types.{FuseConfig};
-
 import opt.laws.index.{ModuleIndex, idx_producer};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule};
 
 /// Collects [param] plus all `LoadParam(param_idx)` output aliases inside region [rid].

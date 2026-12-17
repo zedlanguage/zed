@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_ops.rs
 
 import span.types.{Span};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{
   EdgeFact,
   ZirType,
@@ -15,9 +13,7 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -27,7 +23,6 @@ import check.elab.lower_expr_step.{
   zir_emit_theta,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.unpacked.{int_const_fact};
 
 /// Optional static integer upper bound carried without atom propagation.

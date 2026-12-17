@@ -8,7 +8,6 @@
 //! MB while matching live Rust `zed_syntax::corpus`.
 
 import span.types.{span_int_to_dec};
-
 import syntax.corpus.{
   CorpusErrorIncompleteCorpus,
   CorpusFs,

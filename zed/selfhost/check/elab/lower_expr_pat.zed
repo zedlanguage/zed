@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_pat.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_pat};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import types.arena_node.{TypeId};
-
 import zir.facts.{edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{ValueId};
-
 import check.elab.lower_expr_pat_pred.{
   emit_zir_atom_tag_pred,
   emit_zir_lit_eq,
@@ -26,9 +18,7 @@ import check.elab.lower_expr_pat_pred.{
   emit_zir_pat_or,
   emit_zir_range_pat_pred,
 };
-
 import check.elab.lower_expr_step.{ZirLowerer, drain_vals, zir_emit_const, zir_emit_prim};
-
 import check.elab.pat_ty.{pat_list_elem_ty, pat_record_field_ty, pat_tuple_elem_ty};
 
 /// Worklist step for iterative pattern predicate compilation.

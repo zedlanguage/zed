@@ -13,7 +13,6 @@ import driver.rpc_split.bus.{
   rpc_bus_new,
   rpc_bus_stats_zero,
 };
-
 import driver.rpc_split.corpus30.{
   Corpus30ParsedLine,
   PriceStore,
@@ -22,11 +21,8 @@ import driver.rpc_split.corpus30.{
   open_corpus_30_price_store,
   parse_corpus_30_line,
 };
-
 import driver.rpc_split.frame.{decode_wire_frame};
-
 import driver.rpc_split.sanitize.{RpcParsedDoc, RpcSanitizePolicy};
-
 import driver.rpc_split.types.{
   RpcCutPlanSummary,
   RpcGraphNode,
@@ -34,21 +30,15 @@ import driver.rpc_split.types.{
   RpcSplitPlan,
   RpcWireSchemaDigest,
 };
-
 import driver.rpc_split_wire_audit.{
   CompiledSplitPartitions,
   check_rpc_cut_boundary_impl,
   compile_split_partitions_impl,
 };
-
 import driver.s2_core.text.{str_strip_trailing_cr, str_to_byte_list};
-
 import driver.s2_core.types.{DriverError, OptLevel, SyntaxMode};
-
 import resolve.deps.text.{int_to_str, str_byte, str_split_byte};
-
 import zir.arr.{get_str};
-
 import zir.bytes.{byte_list_to_str};
 
 /// Physical wire transport selected for wired auto-split RPC execution (`RpcTransportMode`).

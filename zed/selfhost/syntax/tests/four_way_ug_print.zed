@@ -6,11 +6,8 @@
 //! Imports only printer + float formatting modules so its stripped standalone AOT ELF stays well under 1 MB.
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import syntax.user_grammar.charset.{CharSet256, charset_from_char_class};
-
 import syntax.user_grammar.compile_types.{
   CompiledClauseCapture,
   CompiledClauseRepeat,
@@ -18,13 +15,9 @@ import syntax.user_grammar.compile_types.{
   CompiledUserGrammar,
   CompiledUserRule,
 };
-
 import syntax.user_grammar.ir.{RuleKind};
-
 import syntax.user_grammar.print.{compiled_ug_serialize_text};
-
 import syntax.user_grammar.print_state.{format_scalar_canonical};
-
 import syntax.user_grammar.value.{ParsedDocument, ParsedField, ParsedNodeStruct, ParsedNodeToken};
 
 /// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.

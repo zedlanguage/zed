@@ -10,21 +10,13 @@
 //! Mirrors: crates/zed-stage/src/bta/trick.rs
 
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import stage.core_types.{BindingTime, SpecMask, StageError, StageLimits, stage_limits_default};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
-
 import zir.ir_ids.{FuncId, NodeId, ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Default explicit deterministic cardinality cap for Jones's Trick finite-domain admission (`16`).

@@ -10,17 +10,13 @@ import check.where_refine.contract.{
   check_provider_conformance,
   validate_interface_defaults,
 };
-
 import check.where_refine.normalize.{
   RefineCoercionOutcome,
   check_refine_coercion,
   normalize_where_refinement,
 };
-
 import check.where_refine.normalize_cmp.{RefinedType, refined_is_transparent, refined_unrefined};
-
 import check.where_refine.normalize_float.{apply_float_class_finite, detect_base_float_kind};
-
 import check.where_refine.opaque.{
   ImplicationStore,
   OpaqueAtom,
@@ -29,9 +25,7 @@ import check.where_refine.opaque.{
   opaque_and,
   opaque_is_bottom,
 };
-
 import check.where_refine.opaque_hash.{OpaqueAtomId, compute_opaque_atom_id, derive_outer_bound};
-
 import check.where_refine.predicate.{
   E_INTERFACE_CONTRACT_VIOLATION,
   E_WHERE_ALWAYS_FAILING,
@@ -44,7 +38,6 @@ import check.where_refine.predicate.{
   WhereUnaryOp,
   validate_refinement_scope,
 };
-
 import check.where_refine.subtype.{
   RefinementFailure,
   RepairKind,
@@ -53,15 +46,10 @@ import check.where_refine.subtype.{
   check_refined_subtype,
   refined_cover_base,
 };
-
 import domains.product.{IntDomain, idom_meet};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena.{ty_arena_new};
 
 /// Maximum interval count retained when meeting integer domains.

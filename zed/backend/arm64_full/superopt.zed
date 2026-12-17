@@ -7,11 +7,8 @@
 //! UNSAT in Z3 across all `2^64` inputs. Pure module (`PortCaps = []`).
 
 import consts.{A64_ENC, A64_COND, A64_OP, A64_REG};
-
 import encode.{encode_inst, mk_inst};
-
 import encode_ext.{bf, ok_r30};
-
 import isa_tiers.{cond_eq, cond_ge, cond_gt, cond_hi, cond_ls, cond_lt};
 
 /// Inverted-operand logic instruction selector (`bic=0`, `orn=1`, `eon=2`).

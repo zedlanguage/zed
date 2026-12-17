@@ -3,7 +3,6 @@
 //! external `libzed.text.text`.
 
 import libzed.text.text as lt;
-
 import syntax.lex.{
   tok_eof,
   tok_ident,

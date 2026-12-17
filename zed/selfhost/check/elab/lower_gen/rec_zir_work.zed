@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_work.rs
 
 import intern.interner.{SymId, interner_intern};
-
 import span.types.{Span};
-
 import zir.builder.{builder_begin_function, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -23,16 +18,13 @@ import check.elab.lower_expr_step.{
   zir_emit_theta,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.rec_zir_work_enter.{build_enter_op_region};
-
 import check.elab.lower_gen.rec_zir_work_ops.{
   build_alg_op_branch,
   build_arr_collect_branch,
   build_map_collect_branch,
   build_rebuild_op_branch,
 };
-
 import check.elab.lower_gen.rec_zir_work_types.{
   WORK_OP,
   FRAME_SLOT_AUX,
@@ -50,9 +42,7 @@ import check.elab.lower_gen.rec_zir_work_types.{
   work_types_step_facts,
   zir_emit_gamma_multi,
 };
-
 import check.s4_core.plan_types.{RecShapeGraph};
-
 import check.s4_core.util.{get_int_or};
 
 /// Driver parameter index for the root receiver value (`0`).

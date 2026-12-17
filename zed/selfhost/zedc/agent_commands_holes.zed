@@ -3,13 +3,9 @@
 //! Mirrors: crates/zedc/src/agent_commands.rs (`--holes` dispatch) and `zed_driver::agent_query_holes`.
 
 import diag.text_util.{diag_int_dec};
-
 import hash.hasher.{hasher_hash_str};
-
 import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -21,15 +17,10 @@ import syntax.ast.{
   arena_type_count,
   arena_type_span,
 };
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.format.text_util.{join_balanced};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.core.json_writer.{
   JsonWriter,
   jw_begin_field_arr,
@@ -41,9 +32,7 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{str_join};
-
 import zedc.doc_commands.{unwrap_annotated_id};
 
 /// One candidate replacement binding for a typed `?` hole.

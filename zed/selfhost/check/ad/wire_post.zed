@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/ad/wire_post.rs
 
 import check.ad.check.{E_AD_IMPURE_CALLEE};
-
 import check.ad.units.{AdShape, check_jvp_shapes, check_jvp_units};
-
 import check.ad.wire_post_linalg.{
   DeclParamTypes,
   extract_expr_shape,
@@ -14,37 +12,21 @@ import check.ad.wire_post_linalg.{
   harvest_linalg_shapes,
   index_decl_param_types,
 };
-
 import check.ad.wire_types.{AdCallPlan, LinalgAdUnitData, ad_kind_name};
-
 import check.effects.types.{EffectTable, et_def_effects, et_lambda_effects};
-
 import check.s5a_core.bridge.{extract_single_str_arg};
-
 import check.s5a_core.types_aux.{QuantityType, UnitCheckEnv};
-
 import check.s5a_core.types_ops.{quantity_strict};
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.expand.{reg_resolve_text};
-
 import domains.units.ext_intern as u_intern;
-
 import intern.interner.{StringInterner, interner_intern, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_expr_resolution};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.side.{arena_type_facets};
 
 /// Local alias for AST `TypeId`.

@@ -4,11 +4,8 @@
 //! `tactics/kernel_bridge.zed` and re-exported by `tactics.zed`).
 
 import verify.bilinear.types.{BilinearError, RingScope};
-
 import verify.farkas.{FarkasConclusion, FarkasError};
-
 import verify.linear.{FarkasCert};
-
 import verify.proof_replay.types.{ReplayError};
 
 /// Module-local constant map.

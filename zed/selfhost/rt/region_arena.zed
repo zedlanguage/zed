@@ -9,7 +9,6 @@
 //! `REGION_ARENA_FLAG` poisoned-heap rejection of rogue RC operations.
 
 import rt.heap_raw.{RcHeader, object_layout};
-
 import rt.heap_tags.{RtError, obj_tag_flat_i64, obj_tag_tuple, rt_err_out_of_memory, rt_err_ref_count};
 
 /// Bit position (`62`) of the RegionArena sentinel high bit in `RcHeader.refcount`.

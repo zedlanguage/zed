@@ -6,9 +6,7 @@
 //! `types.quant.elem`, `types.quant.fixed`, and `types.quant.spec`.
 
 import domains.core_rat.{Rat};
-
 import hash.digest.{Digest};
-
 import types.quant.elem.{
   QuantElem,
   QuantElemInfo,
@@ -18,7 +16,6 @@ import types.quant.elem.{
   quant_elem_info,
   quant_elem_parse,
 };
-
 import types.quant.error.{
   QuantTypeError,
   dom_tag_fixed_spec,
@@ -27,7 +24,6 @@ import types.quant.error.{
   max_fixed_total_bits,
   quant_type_error_display,
 };
-
 import types.quant.fixed.{
   FixedSpec,
   fixed_add_exact,
@@ -41,9 +37,7 @@ import types.quant.fixed.{
   quantize_rat_ties_to_even,
   shift_round_ties_to_even,
 };
-
 import types.quant.scale.{QuantScale, ScaleCarrier, quant_scale_display, scale_carrier_parse};
-
 import types.quant.spec.{
   QuantRounding,
   QuantSpec,

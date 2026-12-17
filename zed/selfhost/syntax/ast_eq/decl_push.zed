@@ -14,24 +14,17 @@
 //! in the lengths of the lists it compares.
 
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{StructField, TestCase, TypeParamDecl};
-
 import syntax.ast.expr_ops.{CallArg, Param, SortDir};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
-
 import syntax.ast.side.{
   arena_annot_arg_sort_dir,
   arena_annot_expr_arg_sort_dir,
   arena_decl_param_pat,
   arena_expr_param_pat,
 };
-
 import syntax.ast.spec_meta_arena.{arena_is_erased_param};
-
 import syntax.ast_eq.ctx.{
   EqCtx,
   EqTask,

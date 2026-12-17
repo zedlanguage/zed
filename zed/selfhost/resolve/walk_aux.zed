@@ -5,23 +5,14 @@
 //! bounds, constructor paths, list-rest spans, and `Or` pattern rebinding.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{ast_pat, ast_pat_span, ast_ty, ast_type_span};
-
 import resolve.deps.ast_ops.{AstTypeArg};
-
 import resolve.deps.ast_ty.{AstArrowParam, AstRecordTypeField};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.walk_ctx.{WalkCtx, Work, arena_arrow_domain_upper};
-
 import resolve.walk_dot.{ctx_push_arrow_param_type, ctx_push_type_refine_work};
-
 import resolve.walk_push.{push_pat_fields, push_pat_slice, push_pat_var, wpush};
-
 import resolve.walk_ref.{ctx_bind_pat_var, ctx_resolve_type_path};
-
 import span.types.{span_new};
 
 /// Returns a synthetic `AstRecordTypeField` fallback for impossible `#outOfBounds` guards.

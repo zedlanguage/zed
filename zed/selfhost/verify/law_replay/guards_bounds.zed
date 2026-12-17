@@ -6,17 +6,11 @@
 //! `is_hard_bubbling_boundary`, and `apply_param_admits_atom`.
 
 import verify.law_replay.guards_core.{const_i64, lambda_body_of, type_admits_atom};
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_producer};
-
 import verify.law_replay.keypath.{node_inputs_arr};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.hash.util.{default_func_def, default_node, default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ApplyTarget, PrimOp};
 
 /// Computes exact sound length of a literal collection value [coll], or `#none`.

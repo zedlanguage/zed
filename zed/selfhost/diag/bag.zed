@@ -2,13 +2,9 @@
 //! matching `crates/zed-diag/src/model.rs::DiagBag`.
 
 import diag.model.{DerivationStep, DiagDoc, Label, diag_error, diag_primary_span, severity_rank};
-
 import diag.repair.{RepairOption, repair_option_cmp};
-
 import span.types.{Span, span_synthetic};
-
 import diag.target_blocker.{TargetBlocker, target_blocker_cmp};
-
 import diag.text_util.{str_cmp_bytes};
 
 /// Severity rank for `#remark` diagnostics (`3`).

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/binary_bits.rs
 
 import syntax.user_grammar.float_ieee.{canonicalize_f32_bits, canonicalize_f64_bits};
-
 import syntax.user_grammar.ir.{ScalarType};
-
 import syntax.user_grammar.value.{ScalarValue};
 
 local I64_MAX = 0x7FFF_FFFF_FFFF_FFFF;

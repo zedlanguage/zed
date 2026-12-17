@@ -6,9 +6,7 @@
 //! `<= 500` LOC.
 
 import types.carrier.{Carrier};
-
 import domains.core_float_bits.{bits_total_order_key, kind_sign_bit};
-
 import domains.float_interval.{
   fiv_closed,
   fiv_empty,
@@ -19,7 +17,6 @@ import domains.float_interval.{
   fiv_nan_only,
   fiv_top,
 };
-
 import domains.float_interval.carrier.{FloatInterval, cf_from_bits, cf_neg_inf, cf_pos_inf};
 
 /// Inclusive range of non-NaN IEEE 754 `totalOrder` keys.

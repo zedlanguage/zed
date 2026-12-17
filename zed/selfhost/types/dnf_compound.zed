@@ -5,13 +5,9 @@
 //! cross-products.
 
 import domains.finite_set.{fs_from_vec};
-
 import types.carrier.{carrier_name};
-
 import types.dnf.carrier_bits.{carrier_at};
-
 import types.dnf.indices.{push_all_ints};
-
 import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
 
 /// A single factored compound clause

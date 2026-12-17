@@ -1,13 +1,9 @@
 //! Mirrors: crates/zed-rt/src/word_cmp.rs
 
 import rt.bytes.{cmp_byte_slices, heap_bytes_slice_from_ptr};
-
 import rt.rope.{heap_rope_to_utf8_bytes};
-
 import rt.heap_coll.{slot_read_pmap_node, slot_read_range};
-
 import rt.heap_raw.{RtHeap, heap_slot_at_known_address};
-
 import rt.heap_tags.{
   RtErr,
   RtError,
@@ -19,15 +15,10 @@ import rt.heap_tags.{
   obj_tag_rope_leaf,
   obj_tag_tuple,
 };
-
 import rt.interval_set.{heap_cmp_interval_sets};
-
 import rt.range.{cmp_range_bodies};
-
 import rt.word.{Word, word_as_atom, word_as_f64_bits, word_as_int, word_is_heap_ptr, word_raw_eq, word_unit};
-
 import rt.word_atoms.{Ord, cmp_int};
-
 import rt.word_cmp_key.{
   PtrSet,
   heap_validate_orderable_key,
@@ -38,7 +29,6 @@ import rt.word_cmp_key.{
   ptr_set_new,
   tag_rank,
 };
-
 import rt.word_cmp_leaf.{
   CmpTask,
   cmp_exact_ints,
@@ -50,9 +40,7 @@ import rt.word_cmp_leaf.{
   seq_get_ptr,
   seq_len_ptr,
 };
-
 import rt.word_f64.{f64_bits_total_cmp};
-
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
 
 /// Type-rank codes and iterative comparison worklist task kinds.

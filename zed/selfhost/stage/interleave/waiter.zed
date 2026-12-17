@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/interleave/waiter.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import ds.wto.{WtoElem};
-
 import zir.arr.{get_bool, get_int};
-
 import stage.dag_cycle.{compute_initial_degrees, propagate_initial_pe_dirty};
-
 import stage.interleave.{
   CanonicalNodeKey,
   DisjointOnceBatch,
@@ -18,9 +14,7 @@ import stage.interleave.{
   InterleaveScheduleMetrics,
   ReadyConeItem,
 };
-
 import stage.interleave.cone_batch.{build_canonical_keys, extract_disjoint_once_batch};
-
 import stage.interleave.waiter_ops.{
   waiter_apply_dynamic_demand,
   waiter_collect_metrics,
@@ -30,7 +24,6 @@ import stage.interleave.waiter_ops.{
   waiter_settle_node,
   waiter_solve_iterable_members,
 };
-
 import stage.interleave.waiter_ops_core.{
   InterleaveDagScheduler,
   waiter_get_status,
@@ -38,9 +31,7 @@ import stage.interleave.waiter_ops_core.{
   waiter_promote_reverse_pe_cone,
   waiter_tick,
 };
-
 import stage.p2_core.arr.{min_heap_pop_item};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,
@@ -52,7 +43,6 @@ import stage.p2_core.dag_types.{
   node_status_is_ready_check,
   node_status_is_settled,
 };
-
 import stage.p2_core.limits.{StageError, StageLimits};
 
 /// Creates a length-[n] pending status array.

@@ -5,44 +5,27 @@
 //! Mirrors: crates/zed-check/src/taint/collect.rs
 
 import check.shared_s1.effects.{effect_table_is_branch_dead};
-
 import check.shared_s1.typed_ctx.{resolved_decl_def};
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean};
-
 import check.taint.param_flow_a.{PatFlowBind};
-
 import check.taint.remap_ctrl.{seed_remap_pat_flow_binds};
-
 import check.taint.sink_demand_a.{method_receiver_sentinel_sym};
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_intern_node_with_parent};
-
 import check.taint.sink_flow_a.{CallableMeta, ParamTaintInfo, binder_def_key, sentinel_param_taint_info};
-
 import check.taint.sinks_a.{SanitizerAuditEntry};
-
 import check.taint.transfer_a.{
   DeclTaintAnnots,
   extract_ast_type_taint,
   extract_secret_subset,
   taint_val_from_set,
 };
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_new, span_synthetic};
-
 import syntax.ast.{arena_expr_span, arena_pat, arena_pat_span, arena_type_span};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{ElseArm, MatchArm, Param};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
-
 import syntax.ast.ty_pat.{PatField};
 
 /// Interns a synthetic callable node for a parameter default expression in `$O(1)`.

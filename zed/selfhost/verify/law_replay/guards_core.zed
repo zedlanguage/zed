@@ -6,21 +6,13 @@
 //! Supporting submodule of `verify.law_replay.guards` implementing the core leaf analyzers.
 
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner, SymId};
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo, ZirEdgeInvertibility, ZirInjectivityCert, zir_injectivity_catalog_version};
-
 import zir.remap_hash.{hash_cert_canonical};
 
 /// Module-local constant map.

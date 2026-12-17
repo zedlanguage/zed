@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/erased/walk/origin.rs
 
 import check.erased.arrow.{type_contains_arrow};
-
 import check.erased.index.{CallableOrigin, ErasedIndex, WalkState, index_is_top_impure_sym};
-
 import check.erased.recv.{infer_receiver_kind};
-
 import check.erased.type_scope.{ScopedTypeAliasMap};
-
 import check.erased.walk.block_origin.{resolve_block_tail_origin};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
 
 /// Joins two [CallableOrigin] values, taking the more conservative impurity class.

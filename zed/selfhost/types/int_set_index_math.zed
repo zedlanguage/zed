@@ -5,15 +5,10 @@
 //! `combined_density_lt_one` from `crates/zed-types/src/int_set_index.rs`.
 
 import domains.bound.{bound_eq};
-
 import domains.congruence.{Congruence};
-
 import domains.core_num.{floor_div, rem_positive};
-
 import domains.core_rat.{Rat, rat_add, rat_cmp, rat_new, rat_one, rat_zero};
-
 import domains.injective.types_ops.{sort_dedup_ints, sort_ints};
-
 import domains.interval.{Interval};
 
 /// A single `(modulus, residue)` pair representing a fresh divisor-chain class.

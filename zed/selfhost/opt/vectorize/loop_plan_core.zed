@@ -10,21 +10,13 @@
 //! - [build_loop_scan_tables] merges `module.remaps` and `module.ddg_ranks` with [LoopDdgInput] proofs.
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{sym_id};
-
 import num.int.convert.{U64_MAX};
-
 import opt.vectorize.types.{VecProofBasis};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -35,9 +27,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_empty};
-
 import zir.remap.{NodeRemapInfo, zir_cert_is_affine};
 
 /// Certified `d`-D hyperplane wavefront tiling unlock (`HyperplaneWavefrontUnlock`).

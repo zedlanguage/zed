@@ -10,19 +10,12 @@
 //! - Unchecked ops (`imm == 0`) and `@cryptosafe` functions never invoke this module (zero BigInt relocs).
 
 import consts.{A64_ENC, A64_OP, A64_REG};
-
 import encode.{ArmInst, encode_inst, mk_inst};
-
 import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP};
-
 import ir_consts.{IR_OP, IR_LIMIT};
-
 import isa_tiers.{append_i, cond_eq, cond_gt, cond_le, cond_lt, cond_ne, gi};
-
 import lower_ops.{emit_load_vreg, emit_store_vreg};
-
 import lower_step.{RelocBuf, reloc_call26, reloc_page21, reloc_pageoff12};
-
 import regalloc.{RegAllocResult};
 
 // --- 1. Checked-Int Flag & Logical Runtime Symbol IDs ---

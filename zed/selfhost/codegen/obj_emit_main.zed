@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/obj_emit_main.rs
 
 import codegen.rt_cli.{AotCliSpec, aot_cli_spec_to_le_bytes, decode_grant_table, scalar_port_caps};
-
 import codegen.s2_core.bits.{int_str, u32_max};
-
 import codegen.s2_core.clif.{
   ClifModule,
   clif_emit,
@@ -13,17 +11,11 @@ import codegen.s2_core.clif.{
   clif_module_add_func,
   clif_module_add_rodata,
 };
-
 import codegen.s2_core.error.{CodegenError};
-
 import codegen.s2_core.port_caps.{PortCaps, ProcGrant, port_caps_eq};
-
 import intern.interner.{StringInterner, interner_get};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
 
 /// C-ABI scalar port capability bitmask constants shared with `zed_aot_run`.

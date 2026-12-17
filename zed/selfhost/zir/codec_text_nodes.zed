@@ -8,25 +8,15 @@
 //! Mirrors: crates/zed-zir/src/codec_text_ops.rs
 
 import zir.codec_text_lit.{format_escaped_str};
-
 import zir.error.{CodecError};
-
 import zir.intrinsics.{intrinsic_canonical_name};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, PrimOp};
-
 import zir.par_bool.{write_par_bool_text};
-
 import zir.par_fork_codec.{write_dag_schedule_text, write_par_fork_text};
-
 import zir.prim_meta.{prim_simple_meta};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import num.error.{int_dec_str};
-
 import zir.ir_ids.{RegionId};
 
 /// Formats a primitive operator [op] as its canonical S-expression token sequence.

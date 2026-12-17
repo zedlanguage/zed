@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-verify/src/trace_order_codec.rs
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Reader,
   Writer,
@@ -30,15 +27,10 @@ import verify.codec.{
   writer_u32v,
   writer_uvarint,
 };
-
 import verify.termination.{OptIntVal, TerminationCert, TerminationSccCert};
-
 import verify.termination_codec.{write_termination_cert_body};
-
 import verify.termination_decode.{read_termination_cert_body};
-
 import verify.trace_order_decode_witnesses.{read_disjoint_witnesses, read_hyperplane_witnesses};
-
 import verify.trace_order_types.{
   DisjointWriteWitness,
   GenLagWitness,
@@ -49,7 +41,6 @@ import verify.trace_order_types.{
   kind_trace_order_cert,
   trace_order_cert_hash_tag,
 };
-
 import zir.arr.{get_int};
 
 /// Result of [decode_trace_order_cert].

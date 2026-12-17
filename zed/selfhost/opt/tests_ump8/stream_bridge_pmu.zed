@@ -13,7 +13,6 @@ import opt.stream_bridge.{
   stream_bridge_ctx_default,
   stream_bridge_is_elided,
 };
-
 import opt.stream_bridge_lower.{
   count_module_thetas,
   eval_fused_range_scalar,

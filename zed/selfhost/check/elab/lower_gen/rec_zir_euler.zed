@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs
 
 import intern.interner.{SymId, interner_intern};
-
 import span.types.{Span};
-
 import zir.builder.{ParamSpec, builder_begin_function, param_spec_new};
-
 import zir.builder_emit.{builder_emit_apply, builder_emit_gamma, builder_emit_theta};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{
   ZirModule,
   zir_const_val,
@@ -21,15 +16,10 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, NodeKind};
-
 import zir.rec.{euler_tour_plan_new_fold, euler_tour_plan_new_map, lower_euler_plan_to_zir};
-
 import zir.rec.types.{EulerLoweredIr, EulerTourPlan, RecZirError, ZirRecFoldOp, ZirRecMapOp};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -38,9 +28,7 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.s4_core.plan_types.{RecShapeGraph};
-
 import check.s4_core.util.{get_int_or};
 
 /// Fallback zero handle id (`0`).

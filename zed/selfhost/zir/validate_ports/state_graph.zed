@@ -5,7 +5,6 @@
 //! `is_concrete_non_state`, `is_non_token_output`, `CallableIndex`).
 
 import zir.validate_ports.state_graph_dfs.{OuterLamRef, collect_escape_and_outer_lam_refs};
-
 import zir.validate_ports.state_graph_ext.{
   CallableInfo,
   build_callable_sccs,
@@ -14,23 +13,14 @@ import zir.validate_ports.state_graph_ext.{
   resolve_known_lambda,
   value_get,
 };
-
 import ds.id.{fill_ints, set_int};
-
 import ds.scc.{SccResult};
-
 import intern.interner.{sym_id};
-
 import zir.arr.{OptInt, fill_opt_ints, get_int, set_opt_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir.{ZirModule};
-
 import zir.hash.util.{default_func_def, default_node, default_region};
-
 import zir.ir_ops.{ApplyTarget};
 
 /// Returns `true` iff [ty] contains `#state(_)` anywhere inside its type tree (iteratively, zero recursion),

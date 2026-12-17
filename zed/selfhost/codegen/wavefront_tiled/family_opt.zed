@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/family_opt.rs
 
 import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp, LoopBodyProgram, compute_loop_body_digest};
-
 import codegen.s2_core.bits.{int_str};
 
 /// Maximum instruction count eligible for direct unrolled fast-emit lowering.

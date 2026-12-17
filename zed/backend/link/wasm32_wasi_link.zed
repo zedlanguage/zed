@@ -20,7 +20,6 @@ import link_bytes.{
   push_uleb,
   sb,
 };
-
 import unit_image.{
   GcResult,
   UI_LIB,
@@ -37,7 +36,6 @@ import unit_image.{
   ui_validate,
   unit_image_new,
 };
-
 import wasm_link_consts.{LINK_BITS, WASM_BIN};
 
 /// Base linear-memory address for static data (`64 KiB`, leaving `[0, 64 KiB)` for null guard + shadow

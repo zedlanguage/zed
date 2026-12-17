@@ -8,7 +8,6 @@
 //! file size $n$.
 
 import span.types.{BytePos, LineCol, SpanError};
-
 import span.utf8.{
   clamp_byte_pos,
   clamp_source_len_bytes,

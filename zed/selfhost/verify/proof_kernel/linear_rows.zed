@@ -4,7 +4,6 @@
 //! `prop_to_single_ineq`, `collect_hyp_linear_rows`).
 
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.proof_kernel.linear_affine.{
   affine_into_le_zero,
   affine_into_lt_zero,
@@ -12,11 +11,8 @@ import verify.proof_kernel.linear_affine.{
   affine_sub,
   extract_affine,
 };
-
 import hash.hasher.{hasher_new};
-
 import verify.codec_int.{int_to_signed_le_minimal};
-
 import verify.linear.{LinearIneq, LinearTerm, ineq_const, ineq_eq};
 
 /// Translates a negated comparison `!(lhs op rhs)` into its equivalent integer [LinearIneq].

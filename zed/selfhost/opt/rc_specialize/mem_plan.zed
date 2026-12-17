@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-opt/src/rc_specialize/mod.rs.
 
 import ds.id.{fill_bools};
-
 import opt.rc_specialize.mem_plan_eval.{eval_region, repeat_card};
-
 import opt.rc_specialize.mem_plan_state.{LiveState, MemAnalyzer, ls_scalar, set_bool_rc1, set_cards_row_rc1};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.memory_plan.{
   NodeElisionPlan,
   RegionElisionPlan,
@@ -28,11 +23,8 @@ import zir.memory_plan.{
   static_card_is_unique,
   static_card_tag,
 };
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_region};
-
 import zir.rc_plan.{OwnershipMode};
 
 /// Maximum fixed-point refinement passes (`3`).

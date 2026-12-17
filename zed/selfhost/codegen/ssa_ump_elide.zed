@@ -6,11 +6,8 @@
 //! `ZED_RT_ASSERT_UNIQUE=1`, marks elided sites for `zed_rt_assert_unique` audit emission.
 
 import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm};
-
 import zir.memory_plan.{
   NodeElisionPlan,
   RegionElisionPlan,
@@ -18,7 +15,6 @@ import zir.memory_plan.{
   node_elision_plan_empty,
   region_elision_plan_empty,
 };
-
 import zir.rc_model.{RcOp};
 
 /// Maximum recursion depth for stack-origin propagation across `Gamma`/`Theta`/`ElseHandle`/`LoadParam`.

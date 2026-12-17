@@ -15,19 +15,12 @@ import zir.contify_types.{
   TailCallSite,
   ValFlow,
 };
-
 import zir.contify_types_ops.{region_hierarchy_dominates, rid_idx, vid_idx};
-
 import zir.rc_liveness.{liveness_region};
-
 import zir.ir.{Node, ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ops.{IdSpan};
-
 import ds.dom.{Dominators, dom_children};
-
 import ds.id.{fill_ints, node_id, set_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Directed propagation edge in the closing refinement dependency graph.

@@ -5,15 +5,10 @@
 //! Mirrors: crates/zed-check/src/taint/sinks.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.taint.lattice.{taint_lattice_format_set};
-
 import check.taint.lattice_a.{TaintLattice, TaintSet};
-
 import check.taint.sinks_a.{TaintViolation, e_taint_param_violation, e_taint_return_violation};
-
 import diag.model.{diag_error, diag_with_note, diag_with_secondary_label};
-
 import span.types.{Span};
 
 /// Builds a `TaintViolation` for a declared return-taint violation.

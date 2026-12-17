@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_memo.rs
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -21,15 +20,10 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_share.{ShareLowerIndex, share_rc_dec_sym};
-
 import rt.word_atoms.{tag_atom};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_region};
 
 /// Status code returned by `zed_rt_memo_ctx_lookup` on cache hit (`1`).

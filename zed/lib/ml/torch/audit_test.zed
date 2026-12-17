@@ -1,7 +1,6 @@
 //! Adversarial audit regression tests for `zed/lib/ml/torch/` (`PortCaps = []`).
 
 import autograd.{gelu_vjp, layernorm_vjp, linear_vjp, sdpa_vjp, silu_vjp, vec_max_abs_diff};
-
 import nn.{
   LayerNormParams,
   LinearParams,
@@ -10,9 +9,7 @@ import nn.{
   scaled_dot_product_attention,
   softmax_rows,
 };
-
 import optim.{AdamWConfig, AdamWState, adamw_step};
-
 import tensor.{Tensor, broadcast_shapes, broadcast_to, get_f64, tensor_from_data, tensor_zeros};
 
 /// BUG-09: Causal SDPA must not leak future tokens on large negative scores, and `online_softmax_rows` must

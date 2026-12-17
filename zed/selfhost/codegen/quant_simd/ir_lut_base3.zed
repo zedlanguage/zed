@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/quant_simd/ir_lut_base3.rs
 
 import codegen.quant_simd.ir_bits_i8.{emit_i8x16_dot_step, init_quant_sig};
-
 import codegen.quant_simd.ir_lut.{build_quant_lut_dot_ir};
-
 import codegen.quant_simd.types.{TernaryPack};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
 
 /// Computes the 16-byte `swizzle` interleave mask for 80-trit phase `(chunk, phase)`.

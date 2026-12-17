@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-verify/src/trace_order_codec.rs
 
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, reader_count_min, reader_int, reader_offset, reader_u32v, reader_uvarint};
-
 import verify.codec_int.{safe_shl};
-
 import verify.trace_order_types.{DisjointWriteWitness, HyperplaneWitness};
 
 /// Decoded `i64` vector paired with updated [Reader].

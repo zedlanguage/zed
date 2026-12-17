@@ -12,43 +12,24 @@ import check.layout.ast_parse.{
   e_layout_non_injective,
   layout_error_to_diag,
 };
-
 import check.shared_s1.arr.{s1_int_to_str, s1_set_bool};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.injective.{check_injective};
-
 import domains.injective.bit_swizzle.{verify_gf2_inverse};
-
 import domains.injective.bit_swizzle_eval.{opt_outer_none};
-
 import domains.injective.types.{KeyDomain, KeyExpr};
-
 import domains.injective.types_ops.{witness_is_affine};
-
 import domains.shapes.ext_dom.{iv_closed};
-
 import domains.shapes.ext_dom_int.{IntDomain, OptFiniteSet, cong_top};
-
 import domains.shapes.expr.{AffineTerm, SizeVarId};
-
 import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_rank};
-
 import domains.shapes.size_expr.{SizeExpr, size_display, size_from_int};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import types.facet.registry.{FacetRegistry, facet_registry_get_by_name};
-
 import types.facet.types.{FacetId, FacetKind, facet_kind_as_str, facet_kind_enters_value_equality};
-
 import zir.layout.core.{ZirLayout, zir_layout_is_affine, zir_layout_with_swizzle};
-
 import zir.layout.core_ops.{zir_layout_from_axis_order};
-
 import zir.layout.dim.{
   LayoutDim,
   layout_dim_eq,
@@ -58,17 +39,11 @@ import zir.layout.dim.{
   layout_dim_static_nonneg,
   layout_dim_var,
 };
-
 import zir.layout.dim_arith.{layout_dim_mul};
-
 import zir.layout.eval.{zir_layout_total_size};
-
 import zir.layout.mode.{OptSymId};
-
 import zir.layout.swizzle.{LayoutSwizzle, layout_swizzle_is_affine};
-
 import zir.layout.witness.{LayoutTransformKind, certify_layout};
-
 import zir.remap.{ZirInjectivityCert, zir_cert_is_affine};
 
 /// High tag bit identifying layout dimension variables (`0x8000_0000`).

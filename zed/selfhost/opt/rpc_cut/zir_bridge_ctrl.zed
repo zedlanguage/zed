@@ -9,9 +9,7 @@
 //! - Preserves exact Rust edge wiring order and `@cryptosafe` full-scan secret propagation.
 
 import intern.interner.{sym_id};
-
 import opt.rpc_cut.model.{RpcGraph};
-
 import opt.rpc_cut.zir_bridge_wire.{
   BridgeCtx,
   empty_zir_region,
@@ -22,17 +20,11 @@ import opt.rpc_cut.zir_bridge_wire.{
   wire_region_results_all,
   wire_region_results_pos,
 };
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ir.{FuncDef, Node, ZirModule, zir_dag_schedule_plan, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, id_span_empty};
-
 import zir.par_bool.{collect_branch_outer_captures};
-
 import zir.par_fork.{DagChunkMeta, DagOutputSource, DagSchedulePlan, work_quantum_zero};
 
 /// Sentinel `FuncDef` for safe out-of-bounds reads.

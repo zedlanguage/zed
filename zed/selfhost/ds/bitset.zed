@@ -5,7 +5,6 @@
 //! `$O(n / 60)$` bulk union, intersection, difference, subset, disjoint, and range-overlap checks.
 
 import ds.bit_ops.{bs_word_ctz, bs_word_mask, bs_word_not, bs_word_popcount};
-
 import ds.id.{set_int, u32_max};
 
 local K = { #bs_word_width -> 60, #bs_word_last_bit -> 59 };

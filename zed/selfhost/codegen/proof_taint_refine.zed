@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-codegen/src/proof_taint_refine.rs
 
 import codegen.proof_fold.{domain_fits_signed_i64};
-
 import codegen.s2_core.bits.{u64_wrap};
-
 import ds.id.{fill_bools, set_bool, set_int};
-
 import intern.interner.{SymId, sym_id};
-
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.ir.{
   Node,
   Region,
@@ -23,11 +17,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Taint bit reserved for untracked runtime atoms (`1 << 0`).

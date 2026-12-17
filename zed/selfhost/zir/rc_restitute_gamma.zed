@@ -10,17 +10,11 @@
 //!   parameter, unused by the other branch's parameter, and captured by neither branch.
 
 import zir.ir.{zir_node_inputs};
-
 import zir.rc_liveness.{liveness_region, liveness_region_subtree_uses};
-
 import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
-
 import zir.rc_outcomes_types.{GammaTagGuard, UnhandledDropPair};
-
 import zir.rc_plan.{OwnershipMode};
-
 import zir.rc_restitute_gamma_idx.{RegionUseIndex, region_use_index_used_strictly_between};
-
 import zir.rc_restitute_plan.core.{
   RestituteAcc,
   RestituteEntry,
@@ -32,19 +26,12 @@ import zir.rc_restitute_plan.core.{
   restitution_plan_insert_dead,
   restitution_plan_push_restituted,
 };
-
 import zir.rc_restitute_plan.ctx.{RegionRestituteCtx, ctx_owns};
-
 import zir.rc_restitute_plan.last_use.{is_live_after_in};
-
 import ds.bitset.{bitset_contains};
-
 import intern.interner.{sym_id, sym_id_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.rc_borrow.{borrow_plan_node_inputs};
 
 /// Plans tag-guard restitutions for every eligible operand slot of the guard's source node (Rust

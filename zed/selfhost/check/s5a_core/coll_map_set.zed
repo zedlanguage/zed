@@ -1,33 +1,19 @@
 //! Extracted `Map`/`Morphism` and `Set` method checkers for `check.coll_methods` (`s5a_core.coll_map_set`).
 
 import check.coll_ops.{check_key_type, miss_atom_ty};
-
 import check.coll_ops.map_guarantee.{apply_map_remove_guarantee, apply_map_set_guarantee};
-
 import check.coll_ops.patch_splice.{check_map_patch};
-
 import check.coll_seq.{expect_arity, require_finite, split_arg};
-
 import check.diag.{invalid_op_diag};
-
 import check.env.{type_env_push_diag};
-
 import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
-
 import domains.interval.{iv_at_least};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_int_interval, arena_set};
-
 import types.arena_node.{TypeId, arena_get};
-
 import types.arena_ops.{ty_inter, ty_union};
-
 import types.coll_lookup.{classify_lookup};
 
 /// Checks `Map`/`Morphism` methods (`patch`, `get`, `set`, `remove`, `contains`, `keys`, `values`, `len`,

@@ -6,17 +6,11 @@
 //! Zed directly over live `zir.*` types.
 
 import ds.id.{ints_eq};
-
 import intern.interner.{SymId};
-
 import num.rat.{rat_eq};
-
 import span.types.{BytePos, FileId, Span};
-
 import zir.facts.{EdgeFact, ZirRecordField, ZirType, edge_fact_unknown};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{
   ZirModule,
   zir_edge_fact,
@@ -25,11 +19,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, PrimOp};
-
 import zir.keypath.{KeyPath, ValueKeyPath, origin_synthetic};
-
 import zir.remap.{NodeRemapInfo};
 
 // --- Operation Presence Bitmask Constants (`purity_cache::op_mask`) ---

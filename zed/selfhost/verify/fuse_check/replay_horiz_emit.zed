@@ -6,25 +6,15 @@
 //! `crates/zed-verify/src/fuse_check/replay_horiz.rs`; grouping and verification live in `replay_horiz`.
 
 import verify.fuse_check.analyze_types.{CountedLoop, loop_role_preserves_unique_reuse};
-
 import verify.fuse_check.emit_core.{ValsOut, emit_guarded_theta, emit_source_elem, emit_source_setup};
-
 import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.index.{VerifyIndex, index_node_span};
-
 import verify.fuse_check.index_edits.{EditBatch, edit_batch_mark_dead, edit_batch_substitute};
-
 import verify.fuse_check.inliner.{ValBind, inline_region_filtered};
-
 import verify.fuse_check.replay_base.{ThetaSlots};
-
 import verify.fuse_check.replay_horiz_summary.{ModuleHorizSummary};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Concatenated accumulator slots of a cluster mirroring `replay_horiz::HorizSlots`.

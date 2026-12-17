@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/block_check/sinks.rs
 
 import check.block_check.types.{BlockTable, block_table_is_empty, unwrap_annotated_id};
-
 import check.s3_core.env.{CheckInputs, ResolvedView, rv_def, rv_expr_resolution, rv_overload_candidates};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Canonical built-in void statement-only external write-sink names used by Form 0 block classification.

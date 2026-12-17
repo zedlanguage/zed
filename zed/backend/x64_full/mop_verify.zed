@@ -6,11 +6,8 @@
 //! PC/address-independence + spill zeroization.
 
 import bytes_util.{gi};
-
 import inst.{OP, REG, X64Inst};
-
 import isa_tiers.{isa_allows_evex_inst, isa_has_features, isa_inst_req_features};
-
 import mop_checks.{
   InstFlags,
   allow_rsp_mop,
@@ -26,11 +23,8 @@ import mop_checks.{
   step_rsp_delta,
   verify_branch_targets,
 };
-
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{WIDTH};
-
 import mop_lower.{MOP, MOP_FLAG, MOP_SYS_K, MOp, isa_lower_x64_to_mops, mk_mop};
 
 /// Post-decode verification report certifying unary safety (`Meets`) and `@cryptosafe` CT trace.

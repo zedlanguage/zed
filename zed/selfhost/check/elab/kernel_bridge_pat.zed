@@ -3,33 +3,19 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat.rs
 
 import intern.interner.{SymId, interner_resolve};
-
 import kernel.term.{MatchArm, PatNode, pat_alloc};
-
 import kernel.value_types as kvt;
-
 import kernel.value_types.{TermId, val_bool, val_f64, val_int, val_rat, val_str, val_unit};
-
 import num.int.{int_from_zed};
-
 import resolve.lookup_tables.{lookup_pat_resolution};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_pat};
-
 import syntax.ast.expr_ops.{ElseArm};
-
 import syntax.ast.expr_ops as ast_ops;
-
 import syntax.ast.ty_pat.{PatField};
-
 import syntax.ast.ids.{PatId};
-
 import check.elab.{ElabError};
-
 import check.elab.kernel_bridge_pat_ext.{lower_karm_full, pat_needs_decision_lowering};
-
 import check.elab.kernel_bridge_step.{
   KernelLowerer,
   def_sym,
@@ -38,7 +24,6 @@ import check.elab.kernel_bridge_step.{
   kbinder_or_fresh,
   kfresh_sym,
 };
-
 import check.s4_core.util.{
   parse_float_lexeme,
   parse_int_lexeme,

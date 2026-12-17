@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-kernel/src/value_traits.rs
 
 import intern.interner.{SymId};
-
 import kernel.value_types.{
   ClosedI64,
   Closure,
@@ -29,11 +28,8 @@ import kernel.value_types.{
   val_record_raw,
   val_tuple,
 };
-
 import num.float.{CanonF64};
-
 import num.int.{Int};
-
 import num.rat.{Rat};
 
 /// Returns `true` when [node] is a scalar leaf carrying no nested child [ValId] handles.

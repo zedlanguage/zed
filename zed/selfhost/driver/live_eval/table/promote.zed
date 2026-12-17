@@ -13,19 +13,12 @@ import driver.live_eval.cap.{
   live_patch_cap_validate_native,
   wx_page_id,
 };
-
 import driver.live_eval.interp_topo.{compute_module_topo_orders, interp_supports_module};
-
 import driver.live_eval.types.{LiveTableStats, VerifiedZirArtifact};
-
 import driver.live_eval.wx_page.{WxCodePage, wx_page_compile_from_artifact};
-
 import driver.s1_core.text.{dec_str};
-
 import driver.s1_core.types.{StageLimits};
-
 import hash.digest.{Digest};
-
 import zir.ir_ids.{NodeId};
 
 /// One live function slot owned by [LiveCodeTable].

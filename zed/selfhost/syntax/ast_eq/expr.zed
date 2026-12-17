@@ -12,21 +12,13 @@
 //! Push order is exactly the Rust order, and each helper is linear in the lengths of the lists it compares.
 
 import syntax.ast.{arena_expr};
-
 import syntax.ast.side_bimap.{arena_is_bimap_expr, arena_is_par_op_func_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{DisplayExpr, RecordField, StringPart};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast_eq.ctx.{EqCtx, EqStep, EqTask, ctx_push_opt_expr, ctx_sym_eq, id_debug, mismatch};
-
 import syntax.ast_eq.decl_push.{ctx_push_expr_annots};
-
 import syntax.ast_eq.expr_ctrl.{ctx_step_expr_ctrl};
-
 import syntax.ast_eq.expr_push.{ctx_push_expr_call_args, ctx_push_expr_slice};
 
 /// Compares the parts of two interpolated strings.

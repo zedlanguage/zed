@@ -1,15 +1,10 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.tests.probe_util_join_parts.{join_parts};
-
 import rt.tests.probe_util_zb_of.{zb_of};
-
 import rt.tests.probe_util_zflat.{zflat};
-
 import rt.word.{word_int};
-
 import rt.zset.{zbatch_weight_of};
-
 import rt.zset_ops.{
   zbatch_add,
   zbatch_distinct_batch,

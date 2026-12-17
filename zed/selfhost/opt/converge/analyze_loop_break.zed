@@ -15,7 +15,6 @@ import opt.converge.analyze_loop_step.{
   is_fixpoint_continue_pred,
   verify_step_apply_val,
 };
-
 import opt.converge.analyze_util.{
   def_of,
   find_pos,
@@ -28,15 +27,10 @@ import opt.converge.analyze_util.{
   resolve_in_region,
   single_result,
 };
-
 import opt.converge.types.{ArgSlot, FixpointMatch, ModuleSummary, fixpoint_match_none};
-
 import opt.laws.op_mask.{edge_fact_of, region_slice_arr};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{Region, ZirModule};
 
 /// Checks whether [stop_v] computes `old_cur == next_v` or `!(old_cur != next_v)`.

@@ -10,15 +10,10 @@
 //!   `verify_rc_balance`) in strict fail-closed order.
 
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import opt.converge.analyze.{find_convergence_matches};
-
 import opt.converge.analyze_util.{same_val_type};
-
 import opt.converge.emit_ir.{apply_convergence_matches};
-
 import opt.converge.types.{
   ConvergeCert,
   ConvergeError,
@@ -29,19 +24,12 @@ import opt.converge.types.{
   converge_step_empty,
   fixpoint_match_none,
 };
-
 import zir.arr.{get_int};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.hash.util.{default_func_def, default_region};
-
 import zir.ir.{FuncDef, Region, ZirModule};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
 
 /// Tests equality of two optional `FuncId` entries (`#none | #some(int)`).

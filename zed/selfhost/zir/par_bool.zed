@@ -6,31 +6,18 @@
 //! Mirrors: crates/zed-zir/src/par_bool.rs
 
 import zir.codec_bin_dec_reader.{BinReader, bin_reader_read_bool, bin_reader_read_count, bin_reader_read_u8};
-
 import zir.codec_text_lex.{TextLexer, text_lexer_err, text_lexer_next_atom};
-
 import zir.error.{CodecError, ZirError};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan, NodeKind, ParBoolOp};
-
 import zir.par_fork_codec.{parse_region_list_into_pool};
-
 import zir.par_fork_codec_bin.{read_region_pool_ids};
-
 import zir.validate_arena.{ChildRegionRef, child_region_list};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher};
-
 import num.error.{int_dec_str};
-
 import zir.arr.{concat_ints, sort_dedup_ints};
-
 import zir.bytes.{int_to_le_bytes};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns the absorbing boolean (`false` for `#and`, `true` for `#or`).

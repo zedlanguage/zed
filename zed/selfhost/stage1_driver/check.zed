@@ -6,15 +6,10 @@
 //! with zero recursion and `O(1)` map lookups.
 
 import bytes_util.{gi};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.decl_item.{DeclBind, DeclFunction, DeclMethod, DeclSignature};
-
 import syntax.ast.ids.{DeclId};
-
 import stage1_driver.check_ext.{
   build_foreign_sig,
   build_struct_layout,
@@ -23,7 +18,6 @@ import stage1_driver.check_ext.{
   extract_atom_fields_from_ty,
   extract_atom_tag_masks,
 };
-
 import stage1_driver.const_eval.{
   eval_const_expr,
   eval_f64_const_expr,
@@ -35,13 +29,9 @@ import stage1_driver.const_eval.{
   is_str_const_expr,
   unwrap_decl_annots,
 };
-
 import stage1_driver.overload.{build_regular_fn_sig, has_duplicate_fn_sig, overload_idx_str};
-
 import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
-
 import stage1_driver.s1_types.{S1Type};
-
 import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, err_check, err_parse};
 
 /// Accumulator state threaded through top-level declaration discovery in [check_unit_decls].

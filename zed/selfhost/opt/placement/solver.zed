@@ -9,15 +9,10 @@
 //! - [plan_placement_bound] verifies `cert_alpha_hash == alpha_hash_module(module, interner)` fail-closed.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import opt.placement.hash.{hash_placement_plan};
-
 import opt.placement.input.{PlacementUnlockReport, sat_add_u64, sat_mul_u64, validate_ddg_ranks};
-
 import opt.placement.metrics.{build_ddg_csr, collect_unlock_sets, compute_antichains_and_ranks};
-
 import opt.placement.model.{
   AntichainLevel,
   NodePlacement,
@@ -27,19 +22,12 @@ import opt.placement.model.{
   PlacementProfile,
   placement_profile_validate,
 };
-
 import opt.placement.sched.{schedule_antichain_level};
-
 import opt.placement.sched_ds.{concat_placements};
-
 import zir.arr.{get_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Constructs the canonical empty `PlacementPlan` when `ddg_ranks` is empty.

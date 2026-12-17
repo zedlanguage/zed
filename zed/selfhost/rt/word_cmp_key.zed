@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/word_cmp_key.rs
 
 import rt.heap_coll.{slot_child_words};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
-
 import rt.heap_tags.{
   RtErr,
   RtError,
@@ -27,11 +25,8 @@ import rt.heap_tags.{
   obj_tag_rope_leaf,
   obj_tag_tuple,
 };
-
 import rt.word.{Word, word_is_scalar, word_unit};
-
 import rt.word_small.{word_is_small_bytes, word_is_small_str};
-
 import rt.word_atoms.{mask_u64, tag_atom, tag_bool, tag_f64, tag_heap_ptr, tag_int, tag_unit};
 
 /// Hash mixing, byte-unpacking, and set-growth constants for canonical word keys.

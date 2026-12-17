@@ -4,11 +4,8 @@
 //! `read_farkas_cert`) with full anti-OOM count checks.
 
 import verify.proof_kernel.decode_val.{read_flag};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, reader_byte, reader_count, reader_count_min, reader_int, reader_u32v};
-
 import verify.linear.{Combine, FarkasCert, FarkasStep, LinearIneq, LinearProblem, LinearTerm, VarDomain};
 
 /// Pair returned when decoding a [LinearIneq].

@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/theories/registry.rs
 
 import check.theories.conform.{check_model_conformance_impl};
-
 import check.theories.conform_topo.{topo_order_batch};
-
 import check.theories.error.{ErrDuplicateMember, ErrUnknownBase, TheoryError};
-
 import check.theories.hash.{sym_str};
-
 import check.theories.model.{
   ConformanceReport,
   ExpandedTheory,
@@ -18,15 +14,10 @@ import check.theories.model.{
   TheoryId,
   theory_import_plain,
 };
-
 import check.theories.registry_expand.{expand_theory_dag, validate_base_imports, validate_own_ops};
-
 import ds.id.{u32_max};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId};
-
 import types.arena_node.{TypeArena};
 
 /// Flat-arena registry of validated algebraic theories and cached model conformance verdicts.

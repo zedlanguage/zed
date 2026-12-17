@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/algebras/eval_rat.rs
 
 import check.algebras.eval.{CdInt, cd_int_conj, cd_int_eq, cd_int_mul, cd_int_norm_sq};
-
 import check.algebras.model.{DivisionAlgebraKind, div_alg_dimension, div_alg_max};
-
 import check.shared_s1.rat_fmt.{nrat_or_zero};
-
 import num.rat.{Rat, rat_add, rat_div, rat_eq, rat_is_zero, rat_mul, rat_neg, rat_one, rat_sub, rat_zero};
 
 /// Exact arbitrary-precision rational Cayley–Dickson division-algebra value (`Rat`).

@@ -10,7 +10,6 @@ import driver.gardel.compat_diff_extract.{
   CompatTypeAlias,
   CompatValue,
 };
-
 import driver.gardel.compat_diff_types.{
   CompatChange,
   CompatDiffReport,

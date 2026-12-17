@@ -15,7 +15,6 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -26,17 +25,11 @@ import zir.builder_emit.{
   builder_emit_return,
   builder_emit_theta,
 };
-
 import zir.ir.{RegionKind, ZirModule};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, PrimOp};
-
 import zir.ad_vjp.types.{MalformedOpErr, OptVjpError, VjpError};
-
 import span.types.{Span};
-
 import intern.interner.{SymId};
 
 /// Fail-closed latched-error wrapper around [ModuleBuilder] for VJP emission.

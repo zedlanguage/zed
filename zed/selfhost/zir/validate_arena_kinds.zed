@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-zir/src/validate.rs (`check_node_kind_handles`).
 
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import intern.interner.{sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId};
 
 /// Bounds-checks the constant, function, and child-region handles carried by [kind], mirroring

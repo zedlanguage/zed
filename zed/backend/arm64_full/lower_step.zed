@@ -2,17 +2,11 @@
 //! hooks, `Gamma` branches, `Theta` jumps, and jump-table switches (`PortCaps = []`).
 
 import consts.{A64_REG, A64_ENC, A64_OP};
-
 import encode.{encode_inst, mk_inst};
-
 import ir.{IrFunc, ir_op_is_fp_dst};
-
 import ir_consts.{FX_KIND, IR_OP, IR_RC};
-
 import isa_tiers.{cond_cs, gi, set_i};
-
 import lower_ctrl.{emit_ret_inst, emit_wipe_inst};
-
 import lower_ops.{
   emit_edge_moves,
   emit_epilogue_ex,
@@ -23,7 +17,6 @@ import lower_ops.{
   emit_w,
   rc_kind_to_sym,
 };
-
 import regalloc.{RegAllocResult};
 
 /// Call relocation (`BL` 26-bit PC-rel, ELF `R_AARCH64_CALL26 = 283`, Mach-O `BRANCH26`).

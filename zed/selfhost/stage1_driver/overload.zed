@@ -2,17 +2,11 @@
 //! for `zed/selfhost/stage1_driver/`.
 
 import bytes_util.{gi};
-
 import span.types.{span_int_to_dec};
-
 import syntax.ast.ids.{DeclId};
-
 import stage1_driver.lower_box.{val_type_of};
-
 import stage1_driver.lower_frames.{LowerVal};
-
 import stage1_driver.s1_types.{S1Type, s1_assignable_env, s1_type_describe};
-
 import stage1_driver.types.{FnSig, ModuleEnv, empty_fn_sig};
 
 /// Overload resolution score awarded for an exact parameter-type match.

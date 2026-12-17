@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/gen/loop_init.rs
 
 import check.s3_core.diag_helpers.{type_mismatch_diag};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, check_env_push_diag};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.gen.{LoopSyntaxSummary};
-
 import syntax.ast.gen_keys.{InitTarget};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
-
 import types.arena_ops_inter.{arena_closed_record};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{without_atoms};
-
 import types.subtype.{is_subtype};
-
 import types.union_project.{project_tuple_elem};
 
 /// Widens a single scalar literal/singleton type (`int[0..=0]`, `true`, `1.5`) to its scalar carrier.

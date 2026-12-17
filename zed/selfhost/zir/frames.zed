@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-zir/src/frames.rs
 
 import zir.facts.{ZirType};
-
 import zir.theta.{
   ThetaGenVarSpec,
   ThetaLoopPlan,
@@ -17,15 +16,10 @@ import zir.theta.{
   theta_retention_covers_lookback,
   theta_step_count_min_steps,
 };
-
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
-
 import num.int.{I64_MAX};
-
 import span.types.{Span};
 
 /// Kind of window access performed at one [FrameAccessSite].

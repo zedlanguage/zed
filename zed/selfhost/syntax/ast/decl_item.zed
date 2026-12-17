@@ -6,19 +6,12 @@
 //! is named `proof_expr`, because `proof` is a Zed keyword.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.ast.ty_pat.{TypeArg};
 
 /// Type parameter on a `struct` or `type` declaration (`A`).

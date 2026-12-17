@@ -5,9 +5,7 @@
 //! and `arith::iroot` matching `num-bigint` bit-for-bit.
 
 import num.consts.{DEC_CHUNK_BASE, DEC_CHUNK_DIGITS};
-
 import num.error.{Ord, int_dec_str, ord_is_lt};
-
 import num.int.bigint.{
   LIMB_BASE,
   LIMB_BITS,

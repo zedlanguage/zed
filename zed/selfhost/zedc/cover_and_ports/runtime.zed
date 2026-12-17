@@ -3,9 +3,7 @@
 //! Mirrors: crates/zedc/src/cover_and_ports/runtime.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_obj,
@@ -17,15 +15,10 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{format_percent_2dp, sort_strings, str_join};
-
 import zedc.cover_and_ports.probes.{CoverSite};
-
 import zir.ir.{ZirModule, zir_const_val, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{NodeKind};
 
 /// One failure-atom construction or propagation site discovered in ZIR.

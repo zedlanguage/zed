@@ -5,25 +5,15 @@
 //! `lookup_const_val`, `is_finite_scalar_const`, and `is_positive_finite_const`.
 
 import zir.ad_jvp.jvp_emit.{JvpBuilder, jb_emit_const_ty, jb_emit_prim_ty};
-
 import zir.ad_jvp.shared.{scalar_carrier_of, scalar_carrier_zero_const};
-
 import zir.ad_jvp.types.{TangentVal};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir.{Node, ValueDef, ZirModule, zir_const_val};
-
 import zir.ir_ops.{ConstVal, IdSpan};
-
 import num.float.{canon_f64_get, canon_f64_is_finite};
-
 import num.float32.{canon_f32_is_finite, canon_f32_to_f64};
-
 import num.rat.{rat_is_positive};
-
 import intern.interner.{SymId, sym_id};
-
 import span.types.{Span};
 
 /// Explicit work frame for strictly iterative [emit_zero_for_type] construction.

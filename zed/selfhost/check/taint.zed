@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/taint.rs
 
 import check.shared_s1.arr.{s1_sort_dedup_ints};
-
 import check.shared_s1.effects.{
   EffectTable,
   FactSummary,
@@ -13,15 +12,10 @@ import check.shared_s1.effects.{
   fact_summary_empty,
   fact_summary_join,
 };
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
-
 import check.taint.analyze.{analyze_unit_taint, analyze_unit_taint_full, analyze_unit_taint_with_config};
-
 import check.taint.hof_carry_a.{param_bit};
-
 import check.taint.lattice.{taint_lattice_format_set, taint_lattice_prelude_finite};
-
 import check.taint.lattice_a.{
   TaintLabelId,
   TaintLattice,
@@ -49,7 +43,6 @@ import check.taint.lattice_a.{
   taint_set_top,
   taint_set_untrusted,
 };
-
 import check.taint.sink_flow_a.{
   TaintSummary,
   TaintTable,
@@ -59,7 +52,6 @@ import check.taint.sink_flow_a.{
   taint_summary_has_label,
   taint_summary_is_clean,
 };
-
 import check.taint.sinks_a.{
   SanitizerAuditEntry,
   TaintConfig,
@@ -82,21 +74,13 @@ import check.taint.sinks_a.{
   taint_sink_rule_demands_clean_arg,
   taint_summary_hash_tag,
 };
-
 import check.taint.transfer.{direct_external_source_taint};
-
 import diag.bag.{diag_bag_has_errors};
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Returns `true` in `$O(1)$` iff parameter [idx] flows to [s]'s return.

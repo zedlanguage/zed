@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-stage/src/mix/prim_fold.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.hasher.{hasher_new};
-
 import span.types.{Span};
-
 import stage.bta.types.{bta_summary_trick_for_consumer};
-
 import stage.core_arr.{get_int_or, sat_add_u64};
-
 import stage.mix.env.{
   eng_bind_entry,
   eng_bind_node_outs,
@@ -24,17 +20,11 @@ import stage.mix.env.{
   eng_materialize_vals,
   eng_record_const_val,
 };
-
 import stage.mix.eval_kernel.{eval_static_prim_via_kernel, is_const_int};
-
 import stage.mix.map_fold.{eng_get_const_map, eng_record_const_map, eng_try_fold_map_prim};
-
 import stage.mix.spec_call.{eng_step_apply};
-
 import stage.mix.structured_par.{eng_is_definitely_total_non_atom};
-
 import stage.mix.trick_emit.{eng_start_prim_trick};
-
 import stage.mix.types.{
   MixEngine,
   MixRegionWork,
@@ -44,28 +34,19 @@ import stage.mix.types.{
   mix_budget_remaining_work,
   node_arena_bytes,
 };
-
 import zir.builder.{ModuleBuilder};
-
 import zir.remap_emit.{builder_attach_remap};
-
 import zir.builder_emit.{
   builder_emit_const,
   builder_emit_load_param,
   builder_emit_port_call,
   builder_emit_prim,
 };
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.hash_facts.{hash_prim_op};
-
 import zir.hash_facts_core.{hash_const};
-
 import zir.ir.{Region, zir_const_val, zir_edge_fact};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp};
 
 /// Rewrites one leaf RVSDG node (`Const`, `LoadParam`, `Return`, `Prim`, `Apply`, `PortCall`). Returns

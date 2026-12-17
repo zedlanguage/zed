@@ -7,18 +7,14 @@
 //! Mirrors: crates/zed-kernel/src/eval.rs
 
 import intern.interner.{SymId};
-
 import kernel.analysis.{sym_in_list};
-
 import kernel.error.{KernelError, OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_dispatch.{
   apply_par_bool_frame,
   apply_var_index_fast,
   eval_prim_dispatch,
   step_eval_control,
 };
-
 import kernel.eval_frames.{
   apply_match_arms,
   apply_range_end,
@@ -27,19 +23,14 @@ import kernel.eval_frames.{
   seq_term_len_and_item,
   start_seq_term,
 };
-
 import kernel.eval_fuel.{
   invoke_closure_with_fuel,
   session_exit_fuel_boundary,
   session_unwind_all_eval_frames,
 };
-
 import kernel.eval_fuel_gen.{session_take_tripped_fuel_unwind};
-
 import kernel.eval_hooks.{EvalHooks, EvalOutcomeRes, EvalValRes, FrameStepRes, StepTargetRes};
-
 import kernel.eval_prov.{session_has_recorded_prov, session_record_entry_prov};
-
 import kernel.eval_state.{
   EvalSession,
   session_alloc_val,
@@ -48,13 +39,9 @@ import kernel.eval_state.{
   session_pop_cap_fid,
   session_with_va,
 };
-
 import kernel.eval_trampoline.{start_trampoline_prim, step_apply_trampoline_frame};
-
 import kernel.eval_types.{EvalOutcome, Frame, StepTarget};
-
 import kernel.family_mat.{materialize_value};
-
 import kernel.fix_tx.{
   restore_env_binding,
   session_capture_closure_records,
@@ -63,15 +50,10 @@ import kernel.fix_tx.{
   session_lookup_var,
   value_contains_fix_pending,
 };
-
 import kernel.keypath.{keypath_root};
-
 import kernel.term.{Term, TermField, term_get};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_coll_sort.{val_record_get, val_record_new};
-
 import kernel.value_types.{Closure, RecordEntry, TermId, ValId, val_get, val_is_atom};
 
 /// Returns `true` when [prim] supports zero-clone borrowed variable indexing (`VarIndex`).

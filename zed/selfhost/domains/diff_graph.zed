@@ -10,11 +10,8 @@
 //!   Dijkstra, or emit `refusal_coupled_dense_system`.
 
 import domains.bound.{Bound};
-
 import domains.constraint.{DiffConstraint, VarId};
-
 import domains.core_ds.{SccResult, get_int, tarjan_scc};
-
 import domains.diff_csr.{
   DiffSolution,
   DiffUnsatWitness,
@@ -26,11 +23,8 @@ import domains.diff_csr.{
   relax_edge,
   repeat_opt_int,
 };
-
 import domains.diff_scc.{prepare_sccs, propagate_scc_potentials};
-
 import domains.interval.{Interval, iv_closed};
-
 import domains.refusal.{DomainRefusal, refusal_var_out_of_bounds};
 
 /// Sparse difference-constraint system over variables $0 \dots \text{var\_count} - 1$.

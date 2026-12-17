@@ -5,15 +5,10 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix/digest.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{sort_digests};
-
 import stage.grammar_mix.lower_scan_leaf.{
   emit_select_int,
   gm_bool_fact,
@@ -22,7 +17,6 @@ import stage.grammar_mix.lower_scan_leaf.{
   gm_int_fact,
   gm_nth_or,
 };
-
 import stage.grammar_mix.types.{
   ScanEnv,
   ZirEmitter,
@@ -38,7 +32,6 @@ import stage.grammar_mix.types.{
   scan_env_plain,
   scan_pack_base,
 };
-
 import syntax.user_grammar.ir.{
   CharClass,
   GExprId,
@@ -52,11 +45,8 @@ import syntax.user_grammar.ir.{
   spec_item_facets,
   spec_sym_str,
 };
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Auto-total tag map for grammar mode discriminants.

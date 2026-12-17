@@ -11,23 +11,14 @@
 //! skips to the next declaration boundary.
 
 import intern.interner.{interner_intern};
-
 import span.types.{Span, u32_max};
-
 import syntax.token.{Token, TokenKind};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{DeclAnnotated};
-
 import syntax.ast.expr_ops.{SortDir};
-
 import syntax.parser.core.{Parser, is_dot_assign};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -40,11 +31,8 @@ import syntax.parser.core_cursor.{
   peek,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{sync_to_decl};
-
 import syntax.parser.decl_items.{
   alloc_decl,
   expect_semi_or_sync,
@@ -55,7 +43,6 @@ import syntax.parser.decl_items.{
   parse_push_decl,
   parse_signature_decl,
 };
-
 import syntax.parser.decl_struct.{parse_struct, parse_type_alias};
 
 /// Declaration form chosen by [parse_decl_unannotated] before it parses.

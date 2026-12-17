@@ -4,43 +4,26 @@
 //! Mirrors: crates/zed-driver/src/live_patch/live_resume.rs
 
 import driver.live_eval.cap.{WxPageId};
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_patch.code_table.{LiveCodeTable, LiveFnSlot, WxCodePage, live_code_table_new};
-
 import driver.live_patch.diff.{ReactiveDiffPlan};
-
 import driver.live_patch.live_exec.{live_val_to_heap_word};
-
 import driver.live_patch.live_exec_zir.{ExtractedZirModule};
-
 import driver.live_patch.reconcile.{LiveValueStore, value_store_migrate_record, value_store_reconcile_cells};
-
 import driver.live_patch.reconcile_handles.{value_store_reconcile_closures, value_store_reconcile_handles};
-
 import driver.live_patch.stack_osr.{LiveStackSnapshot};
-
 import driver.live_patch.txn.{RecordMigrateReq};
-
 import driver.live_patch.types.{LiveHeapState, LivePatchError, LivePatchReport, LiveWord, live_heap_release};
-
 import driver.live_patch.wx_bridge.{wx_tombstone_slot};
-
 import driver.live_patch.wx_bridge_ops.{
   WxCodeTable,
   wx_code_table_slot_by_name,
   wx_code_table_slot_wx_page_id,
 };
-
 import driver.live_patch.wx_bridge_undo.{WxPatchCap};
-
 import driver.live_patch.wx_invoke.{wx_invoke_native_slot_ref};
-
 import driver.s1_core.text.{dec_str};
-
 import hash.digest.{Digest};
-
 import zir.arr.{get_int, get_str};
 
 /// Checks all active stack frames for `#secret`/`@cryptosafe` functions, refusing untrusted or unauthorized

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_ty_pat.rs
 
 import ds.id.{u32_max};
-
 import syntax.ast.{arena_ty, arena_type_span};
-
 import syntax.ast.expr_ops.{RangeKind, range_kind_as_str};
-
 import syntax.ast.ids.{ExprId, TypeId};
-
 import syntax.ast.side_bimap.{arena_is_bimap_type};
-
 import syntax.ast.side.{
   arena_array_type_dims,
   arena_arrow_domain_upper,
@@ -21,18 +16,14 @@ import syntax.ast.side.{
   arena_type_facets,
   arena_type_matching_grammar,
 };
-
 import syntax.ast.ty_pat.{ArrowParam, ShapeDim, TypeBound, TypeFacet, TypeField};
-
 import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
-
 import syntax.ast.ty_pat_refine.{
   BracketRefineItem,
   float_class_as_str,
   refine_cmp_op_as_str,
   refine_measure_as_str,
 };
-
 import syntax.format.canon_core.{
   CanonFmt,
   canon_begin_frame,
@@ -48,9 +39,7 @@ import syntax.format.canon_core.{
   canon_push_trailing_comma,
   canon_push_ty,
 };
-
 import syntax.format.canon_items.{canon_push_call_args_with, canon_push_type_args};
-
 import syntax.format.prec_const.{
   prec_add,
   prec_or,
@@ -61,7 +50,6 @@ import syntax.format.prec_const.{
   tprec_postfix,
   tprec_union,
 };
-
 import syntax.format.ty_helpers.{interval_union_base, is_point_range, ty_prec_of};
 
 /// Pushes `(binder: ` prefixes for parenthesized `where` refinements.

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-zir/src/layout/witness.rs
 
 import zir.layout.core.{ZirLayout, zir_layout_rank};
-
 import zir.layout.cosize.{sort_leaves_by_stride};
-
 import zir.layout.dim.{
   LayoutDim,
   layout_dim_as_static,
@@ -17,17 +15,11 @@ import zir.layout.dim.{
   layout_dim_validate,
   layout_dim_zero,
 };
-
 import zir.layout.dim_arith.{layout_dim_dominates, layout_dim_mul};
-
 import zir.layout.error.{LayoutError};
-
 import zir.layout.eval.{FlatLeaf, flatten_leaves};
-
 import zir.layout.swizzle.{layout_swizzle_to_injectivity_cert, layout_swizzle_validate};
-
 import zir.remap_hash_cert.{hash_cert_canonical};
-
 import zir.remap.{
   OptOuterAffine,
   ZirCatalogEntry,
@@ -35,15 +27,10 @@ import zir.remap.{
   ZirWitnessDetail,
   zir_injectivity_catalog_version,
 };
-
 import ds.id.{fill_bools, set_bool};
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{interner_new};
-
 import num.error.{int_dec_str};
-
 import span.types.{u32_max};
 
 /// Kind of layout transformation being certified against the Witness Catalog.

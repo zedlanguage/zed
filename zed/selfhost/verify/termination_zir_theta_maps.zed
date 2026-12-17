@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
 
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_theta_types.{
   ArrWriteEntry,
   BoolPred,

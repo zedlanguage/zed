@@ -16,16 +16,13 @@ import codegen.linalg.desc_la.{
   tile_config_validate,
   vec_desc_validate,
 };
-
 import codegen.linalg.tiling.{
   LayoutAccessPlan,
   SwizzleAddrMode,
   layout_access_validate_for_lowering,
   plan_layout_access,
 };
-
 import codegen.s2_core.bits.{fits_i64, int_str, str_is_ascii_ident};
-
 import zir.layout.core.{ZirLayout};
 
 /// Half-open byte span `[base_addr, base_addr + byte_len)` for aliasing validation.

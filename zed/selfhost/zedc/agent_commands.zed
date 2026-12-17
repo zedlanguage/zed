@@ -4,23 +4,14 @@
 //! Mirrors: crates/zedc/src/agent_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec, str_trim};
-
 import hash.hasher.{hasher_hash_str};
-
 import intern.interner.{interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{arena_decl};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.parser.{parse_module};
-
 import zedc.agent_commands_holes.{TypedHolesOutput, query_typed_holes_pure, render_typed_holes_pure};
-
 import zedc.commands.{zedc_version};
-
 import zedc.core.json_writer.{
   jw_begin_field_arr,
   jw_begin_obj,
@@ -32,9 +23,7 @@ import zedc.core.json_writer.{
   jw_new,
   jw_str_val,
 };
-
 import zedc.core.text.{str_split_once};
-
 import zedc.doc_commands.{unwrap_annotated_id};
 
 /// Default context line radius for `zedc view --around` matching `DEFAULT_AROUND_RADIUS`.

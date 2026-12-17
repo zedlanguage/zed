@@ -5,21 +5,13 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat_ext.rs
 
 import intern.interner.{SymId, interner_resolve};
-
 import kernel.value_types.{TermId, val_bool, val_int, val_unit};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_pat};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{PatId};
-
 import check.elab.{ElabError};
-
 import check.elab.kernel_bridge_pat_cond.{
   WrapFrame,
   apply_wrap_frames,
@@ -27,7 +19,6 @@ import check.elab.kernel_bridge_pat_cond.{
   emit_krange_cond,
   scalar_pat_kvalue,
 };
-
 import check.elab.kernel_bridge_pat_or.{
   FullPatOb,
   collect_kpat_binders,
@@ -37,9 +28,7 @@ import check.elab.kernel_bridge_pat_or.{
   resolve_ksym,
   unpack_nested_or_binders,
 };
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
-
 import check.s4_core.util.{parse_int_lexeme};
 
 /// Single structural pattern check or binder obligation produced by `compile_range_pat_obligations`.

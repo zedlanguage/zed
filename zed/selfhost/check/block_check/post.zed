@@ -4,25 +4,17 @@
 //! Mirrors: crates/zed-check/src/block_check/post.rs
 
 import check.block_check.ast_kids.{unwrap_decl_id};
-
 import check.block_check.diags.{emit_dead_effectless_block};
-
 import check.block_check.post_slots.{
   BlockEffectSummary,
   block_effect_summary_empty,
   check_empty_block_value_positions,
 };
-
 import check.block_check.types.{BlockTable, EmptyBlockCheck, block_table_is_empty};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, rv_decl_def};
-
 import intern.interner.{interner_resolve};
-
 import span.types.{span_cmp, span_synthetic};
-
 import syntax.ast.{arena_decl};
-
 import syntax.ast.ids.{DeclId};
 
 /// Marks `is_main_body` on top-level `main` and records Form 0 callables in `tbl.empty_defs`.

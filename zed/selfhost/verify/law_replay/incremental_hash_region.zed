@@ -7,25 +7,17 @@
 //! of unreached pure node digests.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner};
-
 import verify.law_replay.incremental_hash.{get_opt_digest, write_digest_slice};
-
 import verify.law_replay.incremental_hash_types.{
   DigestMultiset,
   digest_multiset_to_flat,
   hash_edge_fact_no_region,
 };
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.hash.util.{default_region};
-
 import zir.hash_facts.{hash_region_kind};
-
 import zir.ir.{Region, ZirModule};
 
 /// Canonical BLAKE3 framing tag for regions (`0x20 = 32`).

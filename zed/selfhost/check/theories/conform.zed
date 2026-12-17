@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/theories/conform.rs
 
 import check.theories.conform_topo.{carrier_args_digest, compute_law_proofs_digest};
-
 import check.theories.error.{
   ErrDuplicateMember,
   ErrMemberMismatch,
@@ -12,11 +11,8 @@ import check.theories.error.{
   ErrUnprovedLaw,
   TheoryError,
 };
-
 import check.theories.expr_traits.{theory_opt_expr_eq};
-
 import check.theories.hash.{sym_str};
-
 import check.theories.model.{
   ArrowRequirement,
   CallerProofBoundary,
@@ -35,17 +31,11 @@ import check.theories.model.{
   theory_grade_is_proof_grade,
   theory_grade_meet,
 };
-
 import diag.text_util.{diag_int_dec};
-
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.subtype.{arena_is_subtype};
 
 /// Formats a [TheoryEvidenceGrade] identically to Rust `Debug`.

@@ -16,7 +16,6 @@ import driver.doc_site.extract_sig.{
   format_nominal_sig,
   line_index_for_byte,
 };
-
 import driver.doc_site.parse_doc.{
   DocField,
   ParsedDoc,
@@ -24,27 +23,16 @@ import driver.doc_site.parse_doc.{
   parse_zed_doc,
   parsed_doc_empty,
 };
-
 import driver.s1_core.error.{CompileFailedInfo, DriverError};
-
 import driver.s1_core.text.{dec_str, str_split_lines};
-
 import intern.interner.{StringInterner, SymId, interner_new, interner_resolve, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.decl_item.{Decl, ImportKind, TypeParamDecl};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, TypeId};
-
 import syntax.format.{format_type};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Configuration for `ZedDoc` extraction, verification, and static site generation.

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs.
 
 import opt.cross_fn_fuse_ir.types.{NO_IDX, default_node, default_region, default_value_def};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{
   Node,
   Region,
@@ -17,9 +15,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_new};
 
 /// Safely fetches `Node` at [nid] from [m].

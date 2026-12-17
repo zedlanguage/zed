@@ -1,11 +1,8 @@
 //! Differential probe support for `scan_prims`, `seq_prims`, `seq_sort_prims`, and `seq_slice_key`.
 
 import intern.interner.{interner_new};
-
 import kernel.coll_store.{CollStore, coll_store_new};
-
 import kernel.error.{builtin_atoms_from_interner, opt_interner_none, opt_val_none, opt_val_some};
-
 import kernel.scan_prims.{
   FAST_OP_INT_ADD,
   SCAN_DIR_EXCLUSIVE,
@@ -13,7 +10,6 @@ import kernel.scan_prims.{
   SCAN_STRAT_CANONICAL_TREE,
   eval_prefix_scan_elems,
 };
-
 import kernel.seq_prims.{
   eval_seq_concat,
   eval_seq_make,
@@ -21,13 +17,9 @@ import kernel.seq_prims.{
   eval_seq_range_summary,
   eval_seq_slice,
 };
-
 import kernel.seq_slice_key.{SLICE_KEY_FLAG_INCLUSIVE_HI, eval_seq_slice_by_key_with};
-
 import kernel.seq_sort_prims.{SORT_FLAG_DESC, eval_seq_chunk_by_with, eval_seq_sort_with};
-
 import kernel.tests.probe_coll_remap.{alloc_int_pvec, coll_res_ints};
-
 import kernel.value_types.{ValArena, ValId, val_i64};
 
 /// Probes `eval_prefix_scan_elems`, `eval_seq_*`, `SeqSort`, `SeqChunkBy`, and `SeqSliceByKey`.

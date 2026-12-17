@@ -7,19 +7,12 @@
 //! (`replay_port_commutation_barrier`) to `group_d2_port` so every file stays well below 500 LOC.
 
 import span.types.{Span};
-
 import verify.law_replay.clone.{clone_region_tree, is_key_only_binary_pred};
-
 import verify.law_replay.error.{LawReplayContext};
-
 import verify.law_replay.group_d2_port.{replay_port_commutation_barrier_impl};
-
 import verify.law_replay.group_util.{arity_is, fact_at, kind_is_prim, node_opt, region_opt};
-
 import verify.law_replay.guards.{is_bool_selector_lambda};
-
 import verify.law_replay.guards_core.{const_i64, decode_join3_flags, lambda_arity, policy_drop, policy_keep};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -31,14 +24,12 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{
   ReplayIndex,
   replay_index_is_single_use,
   replay_index_producer,
   replay_index_remap_of,
 };
-
 import verify.law_replay.index_emit.{
   EmitValOut,
   collect_prim_nodes,
@@ -46,13 +37,9 @@ import verify.law_replay.index_emit.{
   replay_batch_emit_lambda,
   replay_batch_emit_prim,
 };
-
 import verify.law_replay.keypath.{EmitSite, emit_site_before, node_inputs_arr, node_outputs_arr};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Matched operands of one Law 22 `discard(join3(L, R, inner), p)` site mirroring `PushdownMatch`.

@@ -5,9 +5,7 @@
 //! `crates/zed-domains/src/shapes/ops.rs`) so every module stays strictly below 500 LOC.
 
 import domains.shapes.errors.{ShapeError, shape_res_is_ok};
-
 import domains.shapes.size_expr.{SizeExpr, size_as_const, size_from_int};
-
 import domains.units.ext_intern.{SymId};
 
 /// Optional interned axis level name (`SymId`) boxed uniformly across call boundaries.

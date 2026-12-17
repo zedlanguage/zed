@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/zir_to_kernel_ops.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{MatchArm, Term, TermArena, TermField, pat_alloc, term_alloc_spanned, term_arena_new};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{
   TermId,
   ValArena,
@@ -22,19 +19,12 @@ import kernel.value_types.{
   val_str,
   val_unit,
 };
-
 import num.float.{canon_f64_new, f32_bits_to_f64};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, OptRegionId, PrimOp};
-
 import check.elab.{ElabError};
 
 /// High tag bit for synthetic ZIR function symbols (`0x8000_0000`).

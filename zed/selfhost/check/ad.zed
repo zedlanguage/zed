@@ -14,9 +14,7 @@ import check.ad.check.{
   jvp_request_applied,
   jvp_request_curried,
 };
-
 import check.ad.surface.{CheckedJvpSite, JvpUnitReport, check_unit_jvp_calls, jvp_unit_report_has_errors};
-
 import check.ad.tangent.{
   AdCheckError,
   DiffClass,
@@ -26,7 +24,6 @@ import check.ad.tangent.{
   jvp_curried_type,
   tangent_space_type,
 };
-
 import check.ad.units.{
   AdShape,
   E_AD_SHAPE_MISMATCH,
@@ -38,21 +35,13 @@ import check.ad.units.{
   check_jvp_shapes,
   check_jvp_units,
 };
-
 import check.s5a_core.types.{ResolvedUnitView, TypedUnit};
-
 import check.s5a_core.types_aux.{ExternalEffects, QuantityType, UnitCheckEnv};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Re-exported diagnostic code for non-differentiable types in `jvp`.

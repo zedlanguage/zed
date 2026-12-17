@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-verify/src/trace_order_scc.rs
 
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{NodeId, fill_bools, node_id, set_bool};
-
 import ds.scc.{tarjan_scc};
-
 import verify.termination_error.{int_map_get};
-
 import verify.termination_zir_arith.{
   zir_empty_func,
   zir_empty_node,
@@ -17,19 +13,12 @@ import verify.termination_zir_arith.{
   zir_empty_value_def,
   zir_inputs_or_empty,
 };
-
 import verify.trace_order_error.{TraceOrderError};
-
 import verify.trace_order_lambda_walk.{LambdaMeta, LambdaWalk, higher_order_closure_args, run_lambda_walk};
-
 import verify.trace_order_scc_rank.{ChildRegionOff, child_regions_with_offsets};
-
 import zir.arr.{contains_int, get_bool, get_int};
-
 import zir.attached_plans.{coll_patch_may_update};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{NodeKind};
 
 /// Result of scanning the unified `FuncId U Lambda` module call graph.

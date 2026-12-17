@@ -6,17 +6,11 @@
 //! Mirrors: crates/zed-kernel/src/term_hash_nodes.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{SymId, interner_resolve_or_empty};
-
 import kernel.analysis.{collect_pattern_bindings};
-
 import kernel.error.{OptInterner};
-
 import kernel.keypath_hash.{hash_value_iter_opt};
-
 import kernel.term.{
   KernelDagChunk,
   MatchArm,
@@ -29,9 +23,7 @@ import kernel.term.{
   pat_get,
   term_get,
 };
-
 import kernel.term_prim.{Prim, prim_debug_name};
-
 import kernel.value_types.{PatId, TermId, ValArena};
 
 /// Sentinel binder position denoting a closed subterm (mirrors `usize::MAX`).

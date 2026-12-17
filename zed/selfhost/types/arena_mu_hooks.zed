@@ -19,7 +19,6 @@ import types.arena_node.{
   mu_meta_closed,
   mu_meta_join,
 };
-
 import types.carrier.{
   CarrierMask,
   carrier_mask_all,

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-driver/src/pipeline.rs (`R1-09` `pipeline`) in pure `DotAssign` Zed (`PortCaps = []`).
 
 import codegen.strategy.target_spec.{TargetSpec, target_kind_host, target_spec_new};
-
 import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_has_errors};
-
 import driver.ad_lower.{lower_staged_ad_modules};
-
 import driver.manifest_caps.{MainLimits, main_limits_unbounded, main_limits_with_stack_depth};
-
 import driver.middle_end.{CompileConfig, MiddleEndReport};
-
 import driver.pipeline_aot.{
   AotObject,
   BuildConfig,
@@ -22,7 +17,6 @@ import driver.pipeline_aot.{
   emit_aot_object_raw,
   link_aot_object,
 };
-
 import driver.s2_core.types.{
   DriverError,
   OptLevel,
@@ -33,11 +27,8 @@ import driver.s2_core.types.{
   opt_stats_zero,
   port_caps_deny_all,
 };
-
 import intern.interner.{StringInterner};
-
 import span.types.{FileId};
-
 import zir.ir.{ZirModule};
 
 /// Optional taint-tracking policy passed to [compile_source_with_mode_and_taint_plan].

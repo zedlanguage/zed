@@ -5,22 +5,16 @@
 //! live in `verify.fuse_check.emit_stages_base`.
 
 import span.types.{Span};
-
 import verify.fuse_check.analyze_types.{CountedLoop, FlatMapShape};
-
 import verify.fuse_check.emit_core.{drop_first};
-
 import verify.fuse_check.emit_stages_base.{FlatMapFrame, StageCursor, StageOut, open_filter_branches};
-
 import verify.fuse_check.index.{VerifyIndex};
-
 import verify.fuse_check.index_edits.{
   EditBatch,
   edit_batch_create_region,
   edit_batch_emit_const,
   edit_batch_emit_prim,
 };
-
 import verify.fuse_check.inliner.{
   EvalLambdaOut,
   ValBind,
@@ -28,15 +22,10 @@ import verify.fuse_check.inliner.{
   inline_region_filtered_with_map,
   lookup_mapped,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Header values of an inner flatMap Theta mirroring the Rust `FlatMapHeader` tuple.

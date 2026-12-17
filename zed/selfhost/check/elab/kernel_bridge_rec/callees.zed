@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_rec/callees.rs
 
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_expr_resolution};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg, RecordField};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import check.elab.{unwrap_annotated};
-
 import check.s4_core.ast_walk.{push_expr_children};
-
 import check.s4_core.typed_unit.{TypedUnit};
 
 /// Sentinel raw `DefId` value used on impossible out-of-bounds paths.

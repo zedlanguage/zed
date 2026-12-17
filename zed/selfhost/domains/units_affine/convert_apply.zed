@@ -5,15 +5,10 @@
 //! `convert_log.zed` stay strictly below 450 LOC.
 
 import domains.units.ext_intern.{f32_from_bits, f32_is_zero, f64_from_bits, f64_is_zero};
-
 import domains.units.ext_num.{ceil_div};
-
 import domains.units.ext_rat.{rat_add, rat_mul};
-
 import domains.units_affine.convert_types.{AffineTransform, ApplyResult, ConversionPlan, LogTransform};
-
 import domains.units_affine.float_core.{f32_add, f32_mul, f64_add, f64_mul};
-
 import domains.units_affine.types.{ConstNumericVal, cval_from_f32, cval_from_f64, cval_kind, nkind_name};
 
 /// Number of bits per byte (`8`).

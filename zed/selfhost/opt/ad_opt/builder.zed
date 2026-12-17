@@ -9,11 +9,8 @@
 //! - Delegates every arena/node mutation directly to live `zir.builder` and `zir.builder_emit`.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.builder.{
   ModuleBuilder,
   ParamSpec,
@@ -24,7 +21,6 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -37,13 +33,9 @@ import zir.builder_emit.{
   builder_emit_return,
   builder_emit_theta,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Region, RegionKind, ZirModule, zir_edge_fact};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, OptRegionId, PortOp, PrimOp};
 
 /// Worklist item pairing an original `RegionId` with its newly allocated destination region.

@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/pvec/chunk_split.rs
 
 import rt.heap.{heap_retain_live};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pvec.chunk_join.{chunk_tree_join2_owned, chunk_tree_join_owned};
-
 import rt.pvec.chunk_split_payload.{split_chunk_payload_at};
-
 import rt.pvec.chunk_tree.{ChunkNode, ChunkSplitFrame, chunk_split_frame_empty, read_chunk_node};
-
 import rt.word.{Word, word_unit};
 
 /// Splits a borrowed chunk-tree [root] at element index [pos], returning two owned roots.

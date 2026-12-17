@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/env/tx_ops.rs
 
 import check.s5a_core.env_ops.{type_to_scalar_domain};
-
 import check.s5a_core.types.{TrialTx, TxMark, TypeEnv, UndoEntry};
-
 import check.s5a_core.types_aux.{DeadBranchEntry, DeadBranchReason};
-
 import domains.product_scalar.{ScalarDomain};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Records an [UndoEntry] into [tx] iff a transaction is active (`tx.depth > 0`).

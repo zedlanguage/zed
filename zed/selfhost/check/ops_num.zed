@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/ops_num.rs
 
 import domains.float_interval.{fiv_add, fiv_join, fiv_mul, fiv_sub, fiv_top};
-
 import domains.interval.{Interval, iv_as_singleton, iv_closed, iv_hi, iv_lo};
-
 import domains.product.{IntDomain, idom_join, idom_top};
-
 import domains.product_scalar.{ScalarDomain};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import types.arena_ctors.{arena_int_interval, arena_int_singleton};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId, arena_carriers, arena_get};
-
 import types.carrier.{carrier_mask};
-
 import types.float_domain.{FloatDomain, float_domain_kind, float_domain_top, float_kind_eq};
 
 /// Maximum exponent evaluated by constant integer exponentiation.

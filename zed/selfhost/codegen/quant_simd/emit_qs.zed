@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-codegen/src/quant_simd/emit.rs
 
 import codegen.quant_simd.ir_bits_i8.{build_i8_wide_dot_ir};
-
 import codegen.quant_simd.ir_fixed.{build_fixed_simd_binop_ir};
-
 import codegen.quant_simd.ir_i1.{build_i1_xnor_dot_ir};
-
 import codegen.quant_simd.ir_lut.{build_quant_lut_dot_ir};
-
 import codegen.quant_simd.ir_lut_base3.{build_t1_58_dot_ir};
-
 import codegen.quant_simd.ir_lut_matvec.{build_quant_lut_matvec_ir};
-
 import codegen.quant_simd.plan.{QuantCodegenInspection, QuantKernelPlan, quant_kernel_plan_validate};
-
 import codegen.quant_simd.types.{QuantKernelOp, QuantLowerError};
-
 import codegen.s2_core.bits.{str_contains};
-
 import codegen.s2_core.clif.{ClifFunc, ClifModule, clif_module_add_func, clif_module_new, clif_render_func};
-
 import codegen.s2_core.error.{OptLevel};
-
 import codegen.s2_core.target.{target_profile};
 
 /// Compiled quantized/fixed-point SIMD kernel holding its validated [QuantKernelPlan] and CLIF.

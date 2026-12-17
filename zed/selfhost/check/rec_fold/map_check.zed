@@ -4,48 +4,29 @@
 //! Mirrors: crates/zed-check/src/rec_fold/map.rs
 
 import check.rec_fold.index.{ReceiverTarget};
-
 import check.rec_fold.index_build.{RecFoldTable, decl_name, decl_type_params};
-
 import check.rec_fold.layer.{insert_concrete_tparam_subst, lower_decl_body_with_subst};
-
 import check.rec_fold.types.{
   E_REC_MAP_INELIGIBLE,
   RecMapParamTransform,
   collect_arrow_arms,
   split_loose_atoms,
 };
-
 import check.s3_core.diag_helpers.{type_mismatch_diag};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, ResolvedCallArg, check_env_push_diag};
-
 import diag.model.{diag_error};
-
 import ds.id.{set_bool};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.decl_item.{TypeParamDecl};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{MuGroupEq, TypeId, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.mu.{arena_mu_group, mu_var};
-
 import types.print.{format_type};
-
 import types.subtype.{is_subtype};
 
 /// Matched named `.map` argument descriptor.

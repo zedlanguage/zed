@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/rope_ops.rs
 
 import rt.heap.{heap_retain_live};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtError};
-
 import rt.rope_split.{heap_rope_slice_bytes};
-
 import rt.rope_utf8.{RopeMeta, alloc_rope_leaf_bytes, heap_rope_meta, heap_rope_node, utf8_char_width};
-
 import rt.word.{Word};
 
 /// Descends a validated rope with known [meta] to map scalar offset [char_idx] to bytes.

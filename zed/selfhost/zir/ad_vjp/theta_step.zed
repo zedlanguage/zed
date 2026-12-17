@@ -7,15 +7,10 @@
 //! [zir.ad_vjp.ctrl_sweep].
 
 import zir.ad_jvp.shared.{is_differentiable_zir_type};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.ad_vjp.builder.{vb_emit_prim_ty, vb_set_region_results};
-
 import zir.ad_vjp.cotan.{
   CotanVal,
   cotan_map_add_contrib,
@@ -26,17 +21,11 @@ import zir.ad_vjp.cotan.{
   pack_tuple_values,
   unpack_tuple_values,
 };
-
 import zir.ad_vjp.ctrl_clone.{CloneNodeRes, clone_node_verbatim};
-
 import zir.ad_vjp.ctrl_clone_scan.{region_parts};
-
 import zir.ad_vjp.ctrl_sweep.{run_forward_nodes, run_reverse_nodes};
-
 import zir.ad_vjp.lift_outer_scan.{region_needs_vjp_fn_types};
-
 import zir.ad_vjp.maps.{iimap_get, iimap_new, iimap_set};
-
 import zir.ad_vjp.state.{
   RevCtx,
   VjpState,
@@ -46,11 +35,8 @@ import zir.ad_vjp.state.{
   fwd_state_new,
   vjp_orig_ty,
 };
-
 import zir.ad_vjp.types.{MalformedOpErr, VjpError, vjp_config_not_diff_atom};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{opt_int_or, slice_ints};
 
 /// Sentinel [Node] for unreachable out-of-bounds fallbacks.

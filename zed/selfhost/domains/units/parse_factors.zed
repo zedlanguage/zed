@@ -21,11 +21,8 @@ import domains.consts.{
   CP_MIDDLE_DOT,
   CP_PRIME,
 };
-
 import domains.units.ext_rat.{Rat, rat_one};
-
 import domains.units.parse_num.{parse_unit_power, suggest_parenthesized_denom};
-
 import domains.units.parse_num_utf8.{
   Cursor,
   cp_to_str,
@@ -38,9 +35,7 @@ import domains.units.parse_num_utf8.{
   is_unit_alpha,
   parse_err,
 };
-
 import domains.units.prefix.{OptStr};
-
 import domains.units.types.{LogBase, UnitError};
 
 /// One parsed `UnitFactor = UnitName ("^" UnitPower)?`.

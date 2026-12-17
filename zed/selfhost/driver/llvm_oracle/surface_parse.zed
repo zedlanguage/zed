@@ -6,19 +6,12 @@
 //! `num.rat.float_conv.pack_ieee_from_ratio`).
 
 import driver.llvm_oracle.types.{LlvmOracleError};
-
 import driver.s2_core.text.{parse_dec_uint, str_to_ascii_lower};
-
 import num.float.{F64_POS_INF_BITS, F64_SIGN_MASK};
-
 import num.int.{Int, int_add, int_from_zed, int_mul, int_one, int_zero};
-
 import num.rat.float_conv.{pack_ieee_from_ratio};
-
 import resolve.deps.text.{is_ascii_digit, str_byte, str_slice_bytes, str_trim};
-
 import rt.word_atoms.{canon_nan_bits, i64_max, i64_min};
-
 import types.arena_node.{TypeId};
 
 /// Decimal radix (`10`) and significant-digit parsing limits.

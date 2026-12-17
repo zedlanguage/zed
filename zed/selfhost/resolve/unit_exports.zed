@@ -5,15 +5,10 @@
 //! `Visibility::Local` items.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.intern.{StringInterner, SymId, SymSet, sym_set_contains, sym_set_insert, sym_set_new};
-
 import resolve.deps.sort.{sort_ints, sorted_insert_unique_int};
-
 import resolve.deps.spelling.{SpellingSuggestion, spelling_index_insert, spelling_index_new, spelling_query};
-
 import resolve.model.{DefId, TypoSuggestion, raws_to_def_ids};
-
 import span.types.{Span};
 
 /// Result of looking up a public value slice inside another unit's export surface.

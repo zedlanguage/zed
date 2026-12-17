@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/rec_fold/layer.rs
 
 import check.rec_fold.index.{ReceiverTarget};
-
 import check.rec_fold.index_build.{RecFoldTable, decl_type_params};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, rv_type_resolution};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_decl, arena_ty};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_ctors.{
   arena_array,
   arena_atom,
@@ -26,13 +19,9 @@ import types.arena_ctors.{
   arena_set,
   arena_tuple,
 };
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
-
 import types.arena_ops_inter.{arena_inter, arena_record};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.mu_subst.{substitute_mu_var};
 
 /// Iterative worklist frame for [lower_ast_type_with_subst].

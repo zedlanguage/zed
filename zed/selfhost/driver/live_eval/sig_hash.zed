@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-driver/src/live_eval/sig_hash.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, ValueId};
 
 /// Domain prefix matching `DOM_LIVE_EVAL_SIG`.

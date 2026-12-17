@@ -6,21 +6,13 @@
 //! `CallableInfo`, `collect_callable_regions`, `compute_region_postorder`, `build_callable_sccs`).
 
 import zir.arr.{concat_ints, get_int};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{node_id};
-
 import ds.scc.{SccResult, tarjan_scc};
-
 import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.validate_arena.{ChildRegionRef, child_region_list};
 
 /// Metadata for one callable unit (top-level function or `#lambda`), mirroring `state_graph::CallableInfo`.

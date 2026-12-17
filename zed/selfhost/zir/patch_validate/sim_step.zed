@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-zir/src/patch_validate/sim.rs
 
 import zir.patch.{PatchEditSpec, PatchKeyPresence};
-
 import zir.patch_validate.error.{PatchPlanError, SlotKindErr};
 
 /// Abstract per-key presence/failure state tracked across a ranked edit chain.

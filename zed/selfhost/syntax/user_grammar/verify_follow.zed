@@ -6,15 +6,10 @@
 //! with a cyclic worklist.
 
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{SymId};
-
 import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_union, charset_union_changed};
-
 import syntax.user_grammar.ir.{GExprId, RepeatKind, UserGrammarSpec, spec_child_slice};
-
 import syntax.user_grammar.verify_first.{fill_charsets, set_charset};
-
 import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
 
 /// Computes per-rule cross-rule `(follow_ws, follow_nows)` character sets in `O(V + E)`.

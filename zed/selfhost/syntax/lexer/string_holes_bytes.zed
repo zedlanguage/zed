@@ -7,7 +7,6 @@
 //! line comments, and nested block comments. Each helper is `O(1)` or linear in the bytes it skips.
 
 import syntax.consts.{ASCII_DOLLAR, ASCII_LBRACE, ASCII_SLASH, ASCII_STAR};
-
 import syntax.lexer.scanner.{utf8_char_at, is_line_break};
 
 local UTF8_ASCII_LIMIT = 0x80;

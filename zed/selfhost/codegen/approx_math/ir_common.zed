@@ -8,9 +8,7 @@ import codegen.approx_math.types.{
   float_kind_lanes_128,
   float_kind_log2_bytes,
 };
-
 import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst, ClifSignature, ClifType, clif_sig_sysv};
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Uniform 6-parameter C-ABI signature shared by every `approx_math` JIT kernel.

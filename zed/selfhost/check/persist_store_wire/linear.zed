@@ -11,7 +11,6 @@ import check.persist_store_wire.linear_ctrl.{
   push_simple_children,
   unconsumed_diag,
 };
-
 import check.persist_store_wire.linear_steps.{
   LinStep,
   LinWalk,
@@ -24,31 +23,18 @@ import check.persist_store_wire.linear_steps.{
   step_ctrl_cont,
   step_loop_stmt,
 };
-
 import check.persist_store_wire.schema_facets.{build_defs_by_name, find_def_in_span};
-
 import check.persist_store_wire.types.{StoreOpCall, StoreWireState};
-
 import check.s3_core.lit_eval.{str_ends_with};
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_expr_resolution};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Consumes a transaction argument expression [arg_expr] (marking `#consumed` or diagnosing double-consume).

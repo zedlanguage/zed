@@ -5,11 +5,8 @@
 //! bit-identical to full batch layout, including hidden-ancestor mutations and multi-level unhiding.
 
 import css_cascade.{compute_node_style, style_get, style_set_node};
-
 import html.{DomTree};
-
 import layout.{LayoutState, measure_node, position_children, subtree_bfs};
-
 import util.{DISP_KIND, PROP_IDX, get_int, get_str, set_int, set_str};
 
 /// Queue tag forcing full visible-subtree repositioning during multi-level unhiding.

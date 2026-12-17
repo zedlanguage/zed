@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/ffi/model.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeId};
 
 /// Pointer and C `long` byte widths on 32-bit and 64-bit targets.

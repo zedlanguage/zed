@@ -2,20 +2,15 @@
 //! `zed/selfhost/resolve/**` (`PortCaps = []`, `live_objects() == 0`).
 
 import resolve.cycles.{canonical_import_cycles};
-
 import resolve.deps.intern.{SymId, interner_intern, interner_new};
-
 import resolve.model.{DefId, UnitId};
-
 import resolve.overload.{
   overload_append_or_fork,
   overload_interner_new,
   overload_list_slice,
   overload_new_list,
 };
-
 import resolve.pins.{pin_file_parse};
-
 import resolve.prelude.{
   prelude_config_empty,
   scope_stack_define,
@@ -23,11 +18,8 @@ import resolve.prelude.{
   scope_stack_pop,
   scope_stack_new,
 };
-
 import resolve.scopes.{env_define_type, env_define_value, lexical_env_with_prelude};
-
 import resolve.scopes_core.{env_enter_scope, env_exit_scope, env_lookup_type, env_lookup_value};
-
 import resolve.unit_exports.{
   ImportSpec,
   exports_add_local_value,
@@ -36,9 +28,7 @@ import resolve.unit_exports.{
   exports_lookup_public_value,
   unit_exports_new,
 };
-
 import resolve.units.{unit_graph_add_import, unit_graph_add_unit, unit_graph_new, unit_graph_topo_order};
-
 import span.types.{BytePos, FileId, Span};
 
 local K = { #driver_overload_n -> 32, #driver_import_n -> 16 };

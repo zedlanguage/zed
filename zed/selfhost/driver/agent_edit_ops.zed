@@ -10,22 +10,16 @@ import driver.agent_edit_param.{
   find_method_def_ident_span,
   select_decl_for_edit,
 };
-
 import driver.agent_edit_verify.{
   RenameSite,
   check_pre_rename_top_collision,
   expr_ident_span_exact,
   last_path_ident_span,
 };
-
 import driver.agent_handles.{DeclEntry, decl_entry_sentinel, unwrap_annotated};
-
 import driver.agent_query.{find_defs_by_name, resolution_matches_defs};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.sort.{ByteEdit, push_valid_edit};
-
 import driver.s1_core.text.{
   bytes_find_byte_from,
   find_ident_offset,
@@ -34,13 +28,9 @@ import driver.s1_core.text.{
   str_split_once,
   str_trim,
 };
-
 import intern.interner.{interner_resolve_or_empty};
-
 import resolve.model.{Resolution};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_pat_span, arena_type_span};
-
 import syntax.ast.ids.{ExprId};
 
 /// ASCII `.` byte constant for method receiver splitting.

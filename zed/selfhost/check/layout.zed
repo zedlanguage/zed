@@ -5,25 +5,15 @@
 //! Mirrors: crates/zed-check/src/layout.rs
 
 import check.layout.ast_bridge as lab;
-
 import check.layout.facet_check as lfc;
-
 import check.layout.facet_check_a as lfc_a;
-
 import diag.model.{DiagDoc};
-
 import domains.shapes.shape_type.{TensorShape};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
-
 import zir.layout.core.{ZirLayout};
-
 import zir.layout.swizzle.{LayoutSwizzle};
 
 /// Re-exported checked layout hint info (`lfc_a.LayoutHintInfo`).

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/theories/catalog.rs
 
 import check.theories.expr.{TheoryExpr, theory_call, theory_eq, theory_ne, theory_var};
-
 import check.theories.model.{
   ArrowRequirement,
   LawDistributiveInfo,
@@ -15,11 +14,8 @@ import check.theories.model.{
   TheoryOpSpec,
   theory_import_plain,
 };
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeId};
 
 /// Constructs a simple total operation spec of [arity] over [carrier_ty] returning [ret_type].

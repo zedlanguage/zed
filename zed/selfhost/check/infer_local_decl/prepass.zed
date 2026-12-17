@@ -8,35 +8,20 @@ import check.arrow_names.sites.{
   check_param_default_shape,
   set_expected_param_default_shape,
 };
-
 import check.env.{type_env_bind_scope_sym, type_env_binder_def};
-
 import check.env.tx_ops.{type_env_begin_tx, type_env_rollback_branch_narrowings, type_env_set_def_type};
-
 import check.failure.{CheckExpectation, check_subtype_with_repairs};
-
 import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.env_ops.{unwrap_annotated_decl};
-
 import check.s5a_core.types.{CheckInputs, CheckMode, FnContext, FnSig, ParamSig, TypeEnv};
-
 import check.s5a_core.types_aux.{AstTypeId};
-
 import check.s5a_core.types_ops.{resolved_view_decl_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr_span, arena_stmt, arena_type_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import types.arena_ctors.{arena_func};
-
 import types.arena_node.{TypeId};
 
 /// Checks block-local callable parameter defaults strictly left-to-right using caller-supplied

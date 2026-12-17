@@ -4,7 +4,6 @@
 //! `types.arena_mu_hooks` stays well under the 500-LOC ceiling.
 
 import domains.product.{IntDomain};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
 /// Iterative worklist frame for greatest-fixpoint finiteness evaluation.

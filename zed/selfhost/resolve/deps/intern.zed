@@ -8,7 +8,6 @@
 //! instead.
 
 import resolve.deps.arr.{get_str};
-
 import resolve.deps.sort.{sort_dedup_ints};
 
 /// Compact interned identifier handle (`SymId`).

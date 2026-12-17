@@ -6,26 +6,18 @@
 //! cycle freedom across [CompileDag].
 
 import ds.bitset.{BitSet, bitset_count_ones, bitset_insert, bitset_union_with, bitset_with_capacity};
-
 import ds.graph.{
   digraph_builder_add_edge,
   digraph_builder_build,
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id as dsid;
-
 import ds.scc.{tarjan_scc};
-
 import ds.topo.{topo_sort};
-
 import hash.digest.{Digest};
-
 import zir.arr.{get_bool, get_int};
-
 import stage.decides.{DecidesError};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,

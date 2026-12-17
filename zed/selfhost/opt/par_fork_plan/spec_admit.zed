@@ -9,13 +9,9 @@
 //!   trap/bounds hazards fail-closed.
 
 import intern.interner.{sym_id};
-
 import opt.par_fork_plan.quantum.{classify_fork_mode};
-
 import opt.par_fork_plan.quantum_order.{pf_empty_func, pf_empty_node, pf_empty_region};
-
 import opt.par_fork_plan.spec_prims.{check_spec_prim};
-
 import opt.par_fork_plan.types.{
   ExcludedSpecArm,
   ForkPlanConfig,
@@ -25,11 +21,8 @@ import opt.par_fork_plan.types.{
   SpecArmReject,
   wq_zero,
 };
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Iterative 3-color demand-cone DFS frame (`audit_arm_demand_cone`).

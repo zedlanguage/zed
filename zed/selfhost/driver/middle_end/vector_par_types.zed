@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-driver/src/middle_end/vector_par_helpers.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import hash.digest.{Digest};
-
 import zir.intrinsics.{IntrinsicId, cpu_feat_avx2, cpu_feat_sse2, cpu_feat_x86_v4_plus};
-
 import zir.intrinsics_tiers.{CpuTierSpec};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{ForkMode};
-
 import zir.par_fork.{WorkQuantum};
 
 /// Target SIMD lane scalar element kind (`zed_opt::vectorize::SimdElemKind`).

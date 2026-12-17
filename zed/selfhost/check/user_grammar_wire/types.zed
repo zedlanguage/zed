@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/user_grammar_wire.rs
 
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.user_grammar.ir.{GrammarMode, RuleKind};
-
 import types.arena_node.{TypeId};
 
 /// Permanent diagnostic code emitted when an embedded `grammar { ... }` declaration fails verification.

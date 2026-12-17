@@ -17,15 +17,10 @@ import zir.codec_text_lex.{
   text_lexer_peek_lparen,
   text_lexer_peek_rparen,
 };
-
 import zir.codec_text_lex_ext.{text_lexer_next_string};
-
 import zir.codec_text_parse.frames.{expect_head};
-
 import zir.codec_text_parse.type_parse.{parse_zir_type};
-
 import zir.error.{CodecError};
-
 import zir.facts.{
   AliasClass,
   Congruence,
@@ -39,11 +34,8 @@ import zir.facts.{
   domain_summary_default,
   edge_fact_unknown,
 };
-
 import hash.digest.{digest_from_hex};
-
 import hash.error.{digest_parse_error_display};
-
 import intern.interner.{StringInterner};
 
 /// Parses `(fact (clause ...) ...)` into an [EdgeFact]; clauses not present keep their unknown defaults.

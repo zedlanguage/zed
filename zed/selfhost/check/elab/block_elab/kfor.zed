@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/block_elab/kfor.rs
 
 import intern.interner.{SymId};
-
 import kernel.value_types.{TermId, val_unit};
-
 import span.types.{Span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.block_elab.{emit_kernel_form2_record};
-
 import check.elab.block_plan.{expr_has_loose_atoms};
-
 import check.elab.block_elab.kfor_ops.{
   KForInnerFold,
   KForState,
@@ -29,7 +21,6 @@ import check.elab.block_elab.kfor_ops.{
   kfor_state_new,
   prepare_kfor_iter_src,
 };
-
 import check.elab.block_elab.kfor_wrap.{
   KForItem,
   KForSegment,
@@ -41,13 +32,9 @@ import check.elab.block_elab.kfor_wrap.{
   kfor_var,
   wrap_kfor_guard,
 };
-
 import check.elab.kernel_bridge_step.{KBlockItem, KernelLowerer, kalloc, kfresh_sym, krollback_scope};
-
 import check.elab.lower_gen_for_ops.{ForIterKind, classify_for_iter_fact};
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.s4_core.typed_unit.{typed_expr_type};
 
 /// Executable multi-stage lowering state for one Z-combinator `for` generator level.

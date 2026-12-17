@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-zir/src/theta_lower.rs
 
 import zir.theta.{ThetaLoopPlan};
-
 import zir.theta_hash.{compute_theta_lowered_digest, theta_plan_verify_digest};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner, SymId};
 
 /// Complete lowered RVSDG `Theta` bundle produced by `lower_theta_plan_to_zir`.

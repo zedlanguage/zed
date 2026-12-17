@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-stage/src/mix/equiv_domain.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, interner_resolve, sym_id};
-
 import num.error.{int_dec_str};
-
 import num.float.{canon_f64_get};
-
 import num.float.display.{canon_f32_to_string, canon_f64_to_string};
-
 import num.int.{int_to_zed};
-
 import num.rat.{rat_den, rat_num};
-
 import span.types.{span_synthetic};
-
 import stage.bta.trick_domain.{extract_finite_domain};
-
 import stage.bta.types.{BtaSeeds};
-
 import stage.core_arr.{max_int, sort_strs};
-
 import stage.core_const.{const_val_eq};
-
 import stage.core_topo.{push_child_regions};
-
 import stage.mix.equiv_sig.{
   EquivConfig,
   EquivalenceMismatch,
@@ -34,13 +22,9 @@ import stage.mix.equiv_sig.{
   equiv_config_default_val,
   project_func_level_seeds_impl,
 };
-
 import zir.facts.{ZirType};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{ConstVal, IdSpan};
 
 /// Default `EquivConfig` constructor.

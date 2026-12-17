@@ -6,13 +6,9 @@
 //! `types.union.witness_data`).
 
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.dnf.indices.{raw_result, typed_ids};
-
 import types.empty.{EmptyEngine, empty_engine_new, engine_is_empty};
-
 import types.error.{TypeRefusal};
 
 /// Strategy for pruning active negative boxes after picking one coordinate witness.

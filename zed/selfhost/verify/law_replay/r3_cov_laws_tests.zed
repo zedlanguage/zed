@@ -3,39 +3,24 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws_tests.rs
 
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import num.float.{canon_f64_new};
-
 import verify.cert.{LawJust, RewriteStep, VerifyCert};
-
 import verify.fuse_check.index.{verify_index_build};
-
 import verify.fuse_check.purity_cache.{verify_purity_cache_build, verify_purity_cache_empty};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.grade.{Grade};
-
 import verify.law_replay.{replay_law_cert};
-
 import verify.law_replay.error.{
   LawReplayError,
   law_replay_context_strict,
   law_replay_context_with_not_found_atom,
 };
-
 import verify.law_replay.group_b1_scan.{StepSimplify, simplify_step, singleton_step_fact};
-
 import verify.law_replay.guards.{is_pure_total_node, value_non_atom_pure};
-
 import verify.law_replay.guards_bounds.{proved_nonzero_int};
-
 import verify.law_replay.index.{replay_index_build};
-
 import verify.law_replay.index_batch.{BatchModOut, replay_batch_new};
-
 import verify.law_replay.keypath.{emit_site_before};
-
 import verify.law_replay.r3_cov_inc_helpers.{
   bit_if,
   f_arr_f64,
@@ -63,9 +48,7 @@ import verify.law_replay.r3_cov_inc_helpers.{
   tb_region,
   tb_results,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{
   EdgeFact,
   ZirType,
@@ -75,7 +58,6 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.remap.{NodeRemapInfo};
 
 /// Parameters of one fast-scan simplification probe case.

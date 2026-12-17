@@ -12,23 +12,14 @@ import zir.remap.{
   ZirWitnessDetail,
   zir_catalog_entry_number,
 };
-
 import zir.remap_codec_tags.{write_bit_swizzle_text};
-
 import zir.codec_text_lit.{format_escaped_str};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath_text_write.{write_transform_text};
-
 import num.error.{int_dec_str};
-
 import num.int.{int_to_zed};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import num.rat.{Rat};
-
 import zir.arr.{get_int};
 
 /// Formats a boolean as `"true"` or `"false"`.

@@ -6,20 +6,15 @@
 //! `with facet(...)` clauses attached to grammar items.
 
 import ds.id.{u32_max};
-
 import intern.interner.{interner_resolve_or_empty};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import syntax.lexer.string_decode.{decode_string_literal};
-
 import syntax.user_grammar.error.{
   GrammarParseError,
   GrammarParseInvalidFacet,
   GrammarParseInvalidString,
   is_no_parse_err,
 };
-
 import syntax.user_grammar.ir.{
   BitOrder,
   Endianness,
@@ -29,7 +24,6 @@ import syntax.user_grammar.ir.{
   GrammarFacetTagged,
   scalar_type_from_name,
 };
-
 import syntax.user_grammar.parse_cursor.{
   SpecParser,
   sp_bump,

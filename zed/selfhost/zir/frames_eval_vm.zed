@@ -9,15 +9,10 @@
 //! Mirrors: crates/zed-zir/src/frames_eval_vm.rs
 
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.ir.{Region, ZirModule, zir_const_val};
-
 import zir.ir_ops.{PrimOp};
-
 import intern.interner.{SymId};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.ir_ids.{ConstId, RegionId, ValueId};
 
 /// Runtime value evaluated by the frame-window RVSDG interpreter.

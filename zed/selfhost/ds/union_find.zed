@@ -6,7 +6,6 @@
 //! partition equality (`uf_eq`).
 
 import ds.error.{DsError, ds_error_capacity_overflow};
-
 import ds.id.{fill_ints, iota_ints, set_int, u32_max};
 
 /// Validates that [len] can allocate a fresh union-find element below `u32::MAX`.

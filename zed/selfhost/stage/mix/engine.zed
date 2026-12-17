@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-stage/src/mix/engine.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_ints};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{int_set_from_list};
-
 import stage.bta.types.{BtaSeeds, BtaSummary, bta_summary_node_bta};
-
 import stage.core_topo.{find_region_return_span, module_topo_deps_build};
-
 import stage.core_types.{SpecArg, StageSideTable};
-
 import stage.memo.{MixResidualCache, mix_l1_key_hex};
-
 import stage.mix.env.{
   eng_bind_const,
   eng_bind_entry,
@@ -36,11 +27,8 @@ import stage.mix.env.{
   eng_topo_nodes,
   eng_undo_mark,
 };
-
 import stage.mix.prim_fold.{eng_step_leaf_node};
-
 import stage.mix.spec_call.{eng_finish_spec_func, eng_step_apply};
-
 import stage.mix.structured.{
   eng_emit_residual_gamma,
   eng_finish_structured_item,
@@ -48,9 +36,7 @@ import stage.mix.structured.{
   eng_step_structured_node,
   static_gamma_branch_index,
 };
-
 import stage.mix.trick_emit.{eng_emit_trick_prim_arm};
-
 import stage.mix.types.{
   LocalSpecEntry,
   MixConfig,
@@ -66,9 +52,7 @@ import stage.mix.types.{
   mix_region_work_normal,
   mix_stats_zero,
 };
-
 import zir.arr.{OptInt};
-
 import zir.builder.{
   ModuleBuilder,
   builder_finish,
@@ -78,15 +62,10 @@ import zir.builder.{
   builder_record_memoized,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{builder_emit_return};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
-
 import zir.linalg_ad_meta_mod.{builder_copy_linalg_ad_metadata};
-
 import zir.ir.{
   Node,
   Region,
@@ -97,9 +76,7 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId};
-
 import zir.ir_ops.{ConstVal, IdSpan};
 
 /// Runs one top-level root function region task on [e0] and rewinds its scoped undo log.

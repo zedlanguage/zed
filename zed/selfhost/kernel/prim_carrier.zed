@@ -6,17 +6,11 @@
 //! Mirrors: crates/zed-kernel/src/prim.rs
 
 import kernel.error.{KernelError};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{ValArena, ValId, val_get};
-
 import num.float.{CanonF64, canon_f64_get, canon_f64_is_nan, canon_f64_new};
-
 import num.float.pow.{float_pow_int};
-
 import num.int.{Int, int_from_bigint, int_from_zed, int_neg, int_one, int_sub, int_to_signed_limbs};
-
 import num.int.bigint.{LIMB_MASK, limbs_add, limbs_norm, limbs_sub};
 
 /// Two's-complement representation of an arbitrary-precision `Int` in base-`2^30` limbs.

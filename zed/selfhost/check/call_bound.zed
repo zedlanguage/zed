@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/call_bound.rs
 
 import check.s5a_core.types.{FnSig, ParamSig};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import types.arena_node.{TypeId};
 
 /// Static stack-frame word size in bytes (matches `zed-rt::Word` 16-byte ABI).

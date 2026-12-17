@@ -11,57 +11,31 @@
 //! - Stops after `config.max_passes` rounds, after a quiet round, or when `config.max_rewrites` is spent.
 
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import opt.laws.compact.{compact_module};
-
 import opt.laws.group_a1.{apply_fam_reindex_fusion, apply_identity_reindex, apply_reindex_fusion};
-
 import opt.laws.group_a2.{apply_discard_identity_fusion, apply_discard_reindex_commutation};
-
 import opt.laws.group_a3.{apply_disjoint_union_distribution};
-
 import opt.laws.group_b1.{apply_empty_fold, apply_singleton_fold};
-
 import opt.laws.group_b1_union.{apply_fold_disjoint_union};
-
 import opt.laws.group_b2.{apply_map_reduce_fusion};
-
 import opt.laws.group_b2_prune.{apply_dead_pruning};
-
 import opt.laws.group_c1.{apply_fix_unfolding};
-
 import opt.laws.group_c1_fuse.{apply_fix_fusion};
-
 import opt.laws.group_c1b.{apply_gen_key_only_split, apply_gen_unfolding_peel};
-
 import opt.laws.group_c2.{apply_conditional_commuting, apply_else_recovery, apply_failure_bubbling};
-
 import opt.laws.group_d1.{apply_discard_fam_fusion, apply_empty_singleton_fam};
-
 import opt.laws.group_d1b.{apply_join_equivalence};
-
 import opt.laws.group_d2.{apply_predicate_pushdown};
-
 import opt.laws.group_d2_port.{apply_port_commutation_barrier};
-
 import opt.laws.group_d3.{apply_lookup_through_fam};
-
 import opt.laws.group_d3_group.{apply_lookup_through_group};
-
 import opt.laws.group_d4.{apply_order_preserving_reindex};
-
 import opt.laws.group_d4_rank.{apply_rank_pass_bijection};
-
 import opt.laws.group_d4b.{apply_order_reversal_dual_fold};
-
 import opt.laws.index.{ModuleIndex, module_index_build};
-
 import opt.laws.index_batch.{RewriteBatch, batch_new};
-
 import opt.laws.linear.{law_may_apply};
-
 import opt.laws.types.{
   LawConfig,
   LawPassResult,
@@ -77,9 +51,7 @@ import opt.laws.types.{
   law_stats_bump,
   law_stats_default,
 };
-
 import opt.lib.{OptError};
-
 import verify.cert.{
   AlgebraLawId,
   LawJust,
@@ -90,17 +62,11 @@ import verify.cert.{
   VerifyCert,
   linear_witness_default,
 };
-
 import verify.cert_codec_enc.{linear_witness_digest};
-
 import verify.cert_validate.{validate_verify_cert};
-
 import zir.arr.{sort_dedup_ints};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Dispatches Group A and Group B algebraic laws (`1..=11`).

@@ -1,31 +1,18 @@
 //! Extracted expression-entry scheduling helpers for `check.infer` (`s5a_core.infer_enter`).
 
 import check.arrow_names.expr_shapes.{expected_ctor_arg_types_and_shapes, forward_expected_shape};
-
 import check.calls.{resolve_struct_ctor_def};
-
 import check.diag.{E_UNBOUND};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.{type_env_effective_type, type_env_lookup_scope_sym};
-
 import check.env.tx_ops.{type_env_begin_tx, type_env_set_expr_type};
-
 import check.infer_call.{enter_lambda_env, resolve_builtin_coll_ctor};
-
 import check.coll_ops.map_guarantee.{static_const_map_key_tag};
-
 import check.infer_facet.{check_without_removable, finish_empty_display};
-
 import check.infer_lambda_inter.{try_enter_lambda_inter_env};
-
 import check.infer_lit.{check_float_lit, check_int_lit, try_enter_neg_lit};
-
 import check.infer_local_decl.prepass.{prepass_block_local_fns_at_entry};
-
 import check.s5a_core.env_ops.{expr_always_returns};
-
 import check.s5a_core.infer_step.{
   InferStep,
   infer_call_arg_exprs,
@@ -34,27 +21,16 @@ import check.s5a_core.infer_step.{
   infer_push_call_args,
   infer_push_synth_rev,
 };
-
 import check.s5a_core.types.{CallableFrame, CheckInputs, CheckMode, TypeEnv};
-
 import check.s5a_core.types_ops.{resolved_view_expr};
-
 import check.typed_holes.{check_expr_hole};
-
 import diag.model.{diag_error};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg, DisplayExpr, RecordField};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_ctors.{arena_atom};
-
 import types.arena_node.{TypeId};
 
 /// Schedules entry of AST expression [id] under [mode] (split into leaf vs compound dispatch for <=70 LOC).

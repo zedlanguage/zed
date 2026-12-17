@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/middle_end/sm_fuse_pass.rs
 
 import driver.s1_core.error.{DriverError};
-
 import opt.sm_fuse.{
   ConsumerAutomatonSummary,
   ProducerAutomatonSummary,
@@ -14,21 +13,13 @@ import opt.sm_fuse.{
   sm_fuse_stats_empty,
   sm_fuse_stats_total,
 };
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
 
 /// Output of [run_sm_fuse_pass] carrying the updated module, RC plan, and fusion counters.

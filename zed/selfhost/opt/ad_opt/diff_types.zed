@@ -8,9 +8,7 @@
 //! - All AD config wrappers delegate directly to `zir.ad_jvp.shared` and `zir.ad_vjp.types`.
 
 import intern.interner.{SymId};
-
 import zir.ad_jvp.shared.{JvpMathCatalog, JvpMathOp, jvp_math_catalog_new, jvp_math_catalog_register};
-
 import zir.ad_vjp.types.{VjpConfig, vjp_config_reals, vjp_config_strict_ieee};
 
 /// Maximum unsigned 64-bit integer value (`2^64 - 1`).

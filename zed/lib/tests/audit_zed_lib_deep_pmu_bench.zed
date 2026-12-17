@@ -2,9 +2,7 @@
 //! (`PortCaps = []`, executed via `taskset -c 0 zedc bench --dot-assign --require-pmu`).
 
 import codec_wire.{json_bench_linear};
-
 import net.http_types.{http_hex_val, http_lower_byte};
-
 import net.router.{deflate_compress_stream, deflate_decompress_stream, gzip_compress, gzip_decompress};
 
 /// Number of inner repetitions for `O(1)` zero-allocation ASCII/hex normalization.

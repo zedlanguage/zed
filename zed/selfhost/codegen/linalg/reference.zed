@@ -15,28 +15,21 @@ import codegen.linalg.desc_la.{
   dense_mat_validate,
   vec_desc_validate,
 };
-
 import codegen.linalg.reference_ext.{
   eval_dot_f64_impl,
   eval_outer_f64_impl,
   eval_structured_matmul_f64_impl,
   eval_structured_matvec_f64_impl,
 };
-
 import codegen.linalg.tiling.{
   LayoutAccessPlan,
   layout_access_required_elems,
   layout_access_validate_for_lowering,
 };
-
 import codegen.s2_core.bits.{i64_wrapping_add, i64_wrapping_mul, int_str, set_f64};
-
 import ds.id.{set_int};
-
 import num.float.{f64_from_bits, f64_to_bits};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
-
 import zir.layout.swizzle.{layout_swizzle_apply, layout_swizzle_is_affine};
 
 /// Computes linear buffer index for `(r, c)` in strided [d].

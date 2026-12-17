@@ -11,19 +11,12 @@
 //! ranks, not hash values. Complexity: $O(V + E)$ for verification; $O(\text{arity})$ per comparison.
 
 import opt.egraph.extract.model.{ExtractError, ex_err_cyclic_dag, ex_err_is_ok, ex_err_ok};
-
 import opt.egraph.extract.model_dag.{EXN_TAG, ExtractedDag, ExtractedNode, extracted_node_empty};
-
 import ds.id.{fill_ints, ints_eq, set_int};
-
 import num.error.{ord_to_int};
-
 import num.rat.{rat_cmp, rat_eq};
-
 import opt.egraph.node.{ENODE_TAG, ENode};
-
 import opt.egraph.node_ops.{ints_cmp};
-
 import zir.arr.{get_int};
 
 /// Compares two integers, returning `-1`, `0`, or `1`.

@@ -6,27 +6,16 @@
 //! callables share one acyclic foundation.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_decl_param_pat, ast_decl_span, ast_stmt};
-
 import resolve.deps.ast_decl.{AstTestCase};
-
 import resolve.deps.ast_ops.{AstParam};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId, DefKind, ScopeKind, Visibility};
-
 import resolve.scopes.{env_define_type, env_define_value};
-
 import resolve.walk_ctx.{WalkCtx, Work, ctx_is_dot_assign, ctx_push_error, ctx_record_decl_def};
-
 import resolve.walk_push.{wpush};
-
 import resolve.walk_push_gen.{push_decl_proofs};
-
 import resolve.walk_unused.{ctx_enter_tracked_scope, ctx_record_must_read};
-
 import span.types.{Span, span_synthetic};
 
 /// Reads `decl_span(decl_id)` from [arena], falling back to [fallback] if out of bounds.

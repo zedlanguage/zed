@@ -18,7 +18,6 @@ import domains.bound.{
   bound_min,
   bound_neg,
 };
-
 import domains.interval_ops.{
   div_euclid_interval,
   div_floor_interval,

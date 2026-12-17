@@ -2,13 +2,9 @@
 //! deterministic mock-transport reactor (`zed/lib/net/server.zed`, `PortCaps = []`).
 
 import net.http2.{h2_has_preface};
-
 import net.http3.{qpack_table_new};
-
 import net.http_types.{http_append_bytes};
-
 import net.router.{Router, StaticEntry};
-
 import net.server_conn.{
   ConnState,
   HTTP_CODE,
@@ -24,9 +20,7 @@ import net.server_conn.{
   conn_reset_buf,
   server_shard_for_conn,
 };
-
 import net.server_proto.{conn_step_http1, conn_step_http2, conn_step_http3, conn_step_ws};
-
 import net.server_shard.{
   ServerShard,
   ServerStepOut,
@@ -36,7 +30,6 @@ import net.server_shard.{
   shard_put_conn,
   shard_tick_one,
 };
-
 import net.websocket.{WsRoom, ws_room_leave};
 
 /// Initializes a new sharded [WebServer] with [cfg], [router], and [static_files].

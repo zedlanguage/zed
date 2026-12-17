@@ -3,11 +3,8 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/numeric.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import num.rat.{Rat};
-
 import verify.fptaylor.format.{FixedFormat, FpFormat};
-
 import verify.fptaylor.interval_base.{RatInterval};
-
 import verify.fptaylor.model.{
   BothBudget,
   ErrorBudget,

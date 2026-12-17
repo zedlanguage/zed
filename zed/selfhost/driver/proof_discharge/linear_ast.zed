@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-driver/src/proof_discharge/linear_ast.rs over live `verify.linear`.
 
 import resolve.deps.sort.{sort_dedup_ints};
-
 import verify.linear.{LinearIneq, LinearTerm};
-
 import zir.arr.{get_int};
 
 /// Binary operator subset admitted by the tractable linear integer fragment.

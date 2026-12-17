@@ -6,9 +6,7 @@
 //! and exact diagnostic `Display` strings.
 
 import types.core_rt.fmt_num.{bool_to_str, int_to_str, join_strs};
-
 import types.facet.arg.{FacetArg, facet_arg_display};
-
 import types.facet.types.{FacetId, FacetKind, facet_id_display, facet_kind_as_str};
 
 /// The nine normative algebraic laws of `Lattice(E)` (`design/04-04 §2.2`).

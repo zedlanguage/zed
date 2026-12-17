@@ -12,11 +12,8 @@ import rt.port_policy.{
   policy_sat_add_u64,
   policy_splitmix64,
 };
-
 import rt.port_types.{CommitStrength, commit_strength_allows_retry_or_hedge, commit_strength_atom_name};
-
 import rt.word.{Word, word_unit};
-
 import rt.word_atoms.{mask_u64, u32_max, u64_max};
 
 /// Deterministic bounded retry backoff schedule.

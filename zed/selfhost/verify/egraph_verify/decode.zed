@@ -16,13 +16,9 @@ import verify.codec.{
   reader_u32v,
   reader_uvarint,
 };
-
 import verify.egraph_verify.codec.{verify_egraph_cert_digest};
-
 import verify.egraph_verify.decode_node.{read_bool, read_capped_count, read_safety, read_terms, read_u32_vec};
-
 import verify.egraph_verify.error.{EGraphVerifyError};
-
 import verify.egraph_verify.term.{
   cert_sort_from_tag,
   kind_egraph_cert,
@@ -32,7 +28,6 @@ import verify.egraph_verify.term.{
   max_cert_steps,
   max_cert_terms,
 };
-
 import verify.egraph_verify.types.{
   CertStep,
   EGraphCert,
@@ -44,13 +39,9 @@ import verify.egraph_verify.types.{
   VersionPreservationEntry,
   law_flags_from_bits,
 };
-
 import hash.digest.{digest_zero};
-
 import verify.codec_int.{arr_eq_int};
-
 import zir.bytes.{le_bytes_to_uint};
-
 import zir.ddg_rank.{VersionRank};
 
 /// Result of [decode_egraph_cert].

@@ -1,17 +1,11 @@
 //! Regression tests for `stage1_driver` soundness (`PortCaps = []`).
 
 import ir.{IR_AND, IR_CMP, IR_OR};
-
 import stage1_driver.compiler.{check_source};
-
 import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
-
 import stage1_driver.lower_frames.{ext_pool_new};
-
 import stage1_driver.mod_graph.{build_workspace_env};
-
 import stage1_driver.rodata.{rodata_pool_new};
-
 import stage1_driver.types.{empty_fn_sig};
 
 local is_check_err(src: Utf8String) -> bool = match check_source(src) {

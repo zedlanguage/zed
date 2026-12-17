@@ -1,9 +1,7 @@
 //! Pure-Zed unit tests for [InlineCert] and [SroaCert] checkers and codecs.
 
 import hash.digest.{Digest, digest_eq, digest_from_bytes};
-
 import intern.interner.{SymId};
-
 import verify.inline_check.{
   InlineCert,
   InlineSiteCert,
@@ -12,9 +10,7 @@ import verify.inline_check.{
   max_inline_growth_den,
   max_inline_growth_num,
 };
-
 import verify.inline_check_codec.{decode_inline_cert, encode_inline_cert};
-
 import verify.sroa_check.{
   SroaCert,
   SroaFoldedGet,
@@ -23,7 +19,6 @@ import verify.sroa_check.{
   compute_sroa_cert_digest,
   sroa_cert_hash_tag,
 };
-
 import verify.sroa_check_codec.{decode_sroa_cert, encode_sroa_cert};
 
 local sample_digest(seed: int) -> Digest {

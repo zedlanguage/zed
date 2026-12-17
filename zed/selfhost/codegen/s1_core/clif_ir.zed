@@ -1,7 +1,6 @@
 //! Shared pure-Zed CLIF SSA IR descriptors, calling conventions, and `CodegenError` types for Shard 1.
 
 import codegen.s1_core.str_util.{fmt_int, str_join};
-
 import zir.ir_ids.{FuncId};
 
 /// Cranelift optimization level mirroring `zed_codegen::OptLevel`.

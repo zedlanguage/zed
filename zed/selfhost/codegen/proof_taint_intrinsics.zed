@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/proof_taint_refine.rs
 
 import codegen.intrinsics.{effective_intrinsic_lowering};
-
 import codegen.s3_core.zir_nav.{
   s3_func_at,
   s3_node_at,
@@ -12,17 +11,11 @@ import codegen.s3_core.zir_nav.{
   s3_push_child_regions,
   s3_region_at,
 };
-
 import ds.id.{set_bool, set_int};
-
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.facts.{DomainSummary, EdgeFact};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.intrinsics.{IntrinsicId};
-
 import zir.intrinsics_tiers.{
   IntrinsicTag,
   TierVariantEntry,
@@ -30,9 +23,7 @@ import zir.intrinsics_tiers.{
   cpu_tier_from_host_mask,
   target_arch_host,
 };
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, RegionId};
 
 /// Returns `(arity, is_math)` for straight-line scalar hardware `@intrinsic` IDs, or `#none`.

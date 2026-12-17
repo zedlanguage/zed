@@ -5,11 +5,8 @@
 //! `SyntaxMode::DotAssign` Zed.
 
 import opt.laws.clone.{is_key_only_binary_pred, node_span, set_region_results};
-
 import opt.laws.group_a1.{collect_prim_nodes};
-
 import opt.laws.group_a3.{emit_composed_unary_lambda};
-
 import opt.laws.guards.{
   debug_filter_allows,
   is_bool_selector_lambda,
@@ -18,9 +15,7 @@ import opt.laws.guards.{
   lambda_body_of,
   region_cannot_fail,
 };
-
 import opt.laws.index.{ModuleIndex, RegionNodePair, idx_is_single_use, idx_producer, idx_remap_of};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -31,28 +26,19 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{
   batch_create_region,
   batch_emit_apply_indirect,
   batch_emit_lambda,
   batch_emit_prim,
 };
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Emits a 2-arg composed key-only predicate `λ(k, v). pred_fn(key_fn(k), v)`.

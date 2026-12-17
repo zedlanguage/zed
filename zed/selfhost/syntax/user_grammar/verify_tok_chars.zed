@@ -6,9 +6,7 @@
 //! `O(V + E)` via bottom-up SCC propagation.
 
 import ds.id.{fill_bools, set_bool};
-
 import syntax.peg.types.{peg_decode_at, peg_utf8_width};
-
 import syntax.user_grammar.charset.{
   CharSet256,
   charset_empty,
@@ -18,9 +16,7 @@ import syntax.user_grammar.charset.{
   charset_intersects,
   charset_union,
 };
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
-
 import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
 
 /// Computes `ws_tok[ri]` (`true` iff rule `ri` is a non-nullable, space-free `Token` rule).

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/live_patch/wx_bridge.rs
 
 import driver.live_eval.cap.{live_eval_error_atom};
-
 import driver.live_patch.types.{CodeTier, LivePatchCap, LivePatchError, live_patch_cap_new};
-
 import driver.live_patch.wx_page.{
   EvalCodeTable,
   EvalError,
@@ -16,13 +14,9 @@ import driver.live_patch.wx_page.{
   EvalPatchCap,
   wx_build_eval_patch_cap,
 };
-
 import driver.s1_core.text.{dec_str};
-
 import driver.s1_core.types.{InputTaint};
-
 import driver.s2_core.types.{PortCaps, port_caps_deny_all};
-
 import zir.arr.{get_str};
 
 /// Extended live-patch capability carrying `#secret`/`@cryptosafe` access and source taint alongside

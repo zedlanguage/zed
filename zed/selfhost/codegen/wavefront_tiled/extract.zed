@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract.rs
 
 import codegen.loop_gen_body.{LoopBodyProgram, compute_loop_body_digest};
-
 import codegen.proof_opts.{ModuleOptPlan};
-
 import codegen.wavefront_tiled.extract_body.{lower_wave_val};
-
 import codegen.wavefront_tiled.extract_body_ops.{
   BodyLowerState,
   SeqInputBinding,
@@ -15,7 +12,6 @@ import codegen.wavefront_tiled.extract_body_ops.{
   body_lower_state_new,
   wf_is_array_of_int,
 };
-
 import codegen.wavefront_tiled.extract_norm.{
   collect_passthrough_aliases,
   eval_const_int,
@@ -27,15 +23,10 @@ import codegen.wavefront_tiled.extract_norm.{
   wf_const_int,
   wf_prim_node,
 };
-
 import codegen.wavefront_tiled.unswitch.{WavefrontTileInputSpec};
-
 import hash.digest.{Digest};
-
 import zir.ir.{Region, ZirModule, zir_is_cryptosafe_func, zir_node_inputs, zir_node_outputs, zir_node_span};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind};
 
 /// Base parameter count for 1D boundary (`row0` / `col0`) programs (`[idx, extras...]`).

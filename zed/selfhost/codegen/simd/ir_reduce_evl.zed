@@ -17,9 +17,7 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import codegen.simd.ir_vec.{simd_kernel_sig, simd_scalar_type, simd_vec_type};
-
 import codegen.simd.types.{SimdElem, simd_elem_byte_size, simd_elem_is_float, simd_elem_lanes_128};
 
 /// Builds a canonical binary-tree SIMD reduction sum kernel preserving bit-exact IEEE float order.

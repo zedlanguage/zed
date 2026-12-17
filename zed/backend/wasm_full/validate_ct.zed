@@ -2,13 +2,9 @@
 //! inter-function global/linear-memory fixed-point convergence (`PortCaps = []`).
 
 import consts.{WASM_FRAME, WASM_OP, WASM_VAL};
-
 import opcodes_ext.{wasm_op_is_num, wasm_op_is_var_mem};
-
 import leb128.{decode_uleb32, get_byte, set_byte};
-
 import validate_body.{verify_all_code_bodies};
-
 import validate_ct_ops.{
   CtBodySt,
   ct_pop,
@@ -21,9 +17,7 @@ import validate_ct_ops.{
   step_ct_simd,
   step_ct_var_mem,
 };
-
 import validate_mod.{parse_wasm_module_meta};
-
 import validate_mod_types.{WasmModMeta, decode_valtype_at, glob_count, ty_fld};
 
 local ct_push_frame(st: CtBodySt, kind: int, has_res: int, body_pc: int) -> CtBodySt {

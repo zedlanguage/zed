@@ -1,21 +1,13 @@
 //! Extracted formatting and union-domain arrow helpers for `check.calls_match` (`s5a_core.calls_fmt`).
 
 import check.s5a_core.arr.{s5a_join_strs};
-
 import check.s5a_core.types.{FnSig, ResolvedCallArg, TypeEnv};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import types.arena_ctors.{arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.print.{format_type};
-
 import types.subtype.{arena_is_subtype, is_disjoint};
 
 /// Unions return type [ret] with failure atoms [atoms] unless [atoms] is `never`.

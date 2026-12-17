@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_reindex_int.rs
 
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{collect_kind_children, node_inputs_or_empty};
-
 import verify.rec_fuse_check_precond_prim.{type_contains_state, value_def_empty};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_region_pool_slice};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Lazily initialized child-region-to-owner-node map for a caller region.

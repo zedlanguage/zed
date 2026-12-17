@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/reactive/hash.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import num.error.{int_dec_str};
-
 import stage.core_arr.{str_join_balanced};
-
 import stage.reactive.model.{
   ChangeStratum,
   ReactiveAction,

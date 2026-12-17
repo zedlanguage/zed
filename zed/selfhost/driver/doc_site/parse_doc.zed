@@ -7,11 +7,8 @@
 //! Mirrors: crates/zed-driver/src/doc_site/parse_doc.rs
 
 import driver.doc_site.markdown.{parse_commonmark};
-
 import driver.doc_site.markdown_ops.{MdBlock};
-
 import driver.doc_site.md_inline.{MdInline, inlines_plain_text, parse_inlines};
-
 import driver.s1_core.text.{
   str_find_sub_from,
   str_join,

@@ -3,13 +3,9 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/goals.rs (`translate` and constant integer evaluation).
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops as ast_ops;
-
 import syntax.ast.ids.{ExprId};
-
 import verify.proof_kernel.expr.{
   BinOp,
   ProofExpr,
@@ -20,7 +16,6 @@ import verify.proof_kernel.expr.{
   expr_unary,
   expr_var,
 };
-
 import zedc.core.text.{parse_int_dec};
 
 /// Returns `true` iff [v] occurs in symbol list [vars].

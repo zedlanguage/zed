@@ -11,11 +11,8 @@ import zir.contify_dom_checks.{
   propagate_closing_refinement,
   validate_group_scopes,
 };
-
 import zir.contify_plan.{build_planned_contify};
-
 import zir.contify_state_check.{reject_unsafe_state_groups};
-
 import zir.contify_types.{
   ContifyPlan,
   FlowAnalysis,
@@ -27,17 +24,11 @@ import zir.contify_types.{
   TailCallSite,
   contify_stats_default,
 };
-
 import zir.contify_types_ops.{idx_u32, region_hierarchy_dominates, region_hierarchy_lca};
-
 import zir.error.{ZirError};
-
 import zir.ir.{FuncDef, ZirModule};
-
 import ds.dense_map.{dense_map_with_capacity};
-
 import ds.dom.{dom_compute};
-
 import ds.graph.{
   DiGraph,
   digraph_builder_add_edge,
@@ -45,15 +36,10 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId, fill_bools, fill_ints, node_id, set_bool, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{sort_ints};
-
 import intern.interner.{sym_id};
 
 /// Helper returning `true` iff [opt] is `#none`.

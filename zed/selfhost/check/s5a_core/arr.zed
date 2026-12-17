@@ -3,7 +3,6 @@
 //! Shared Layer-0 utilities for Shard 5A modules (`PortCaps = []`, strictly iterative `<= O(n log n)`).
 
 import ds.id.{int_to_str, set_bool, set_int};
-
 import span.types.{Span};
 
 /// Updates [xs] at [idx] to [val] in-place (`RC=1`) when in bounds, else returns [xs] unchanged.

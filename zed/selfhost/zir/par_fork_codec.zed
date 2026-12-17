@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/par_fork_codec.rs
 
 import zir.codec_bin_dec_reader.{BinReader};
-
 import zir.codec_bin_wire.{checked_u32};
-
 import zir.codec_text_lex.{
   TextLexer,
   text_lexer_err,
@@ -19,13 +17,9 @@ import zir.codec_text_lex.{
   text_lexer_parse_u32,
   text_lexer_peek_rparen,
 };
-
 import zir.error.{CodecError};
-
 import zir.ir.{ZirModule, zir_region_pool_slice};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind, id_span_new};
-
 import zir.par_fork.{
   DagSchedulePlan,
   ParForkPlan,
@@ -34,7 +28,6 @@ import zir.par_fork.{
   join_mode_as_str,
   join_mode_from_text,
 };
-
 import zir.par_fork_codec_bin.{
   decode_par_fork_plan_impl,
   encode_par_fork_plan_impl,
@@ -43,14 +36,12 @@ import zir.par_fork_codec_bin.{
   write_dag_schedule_bin_impl,
   write_par_fork_bin_impl,
 };
-
 import zir.par_fork_codec_dag.{
   decode_dag_schedule_plan_impl,
   encode_dag_schedule_plan_impl,
   read_par_fork_section_bin_impl,
   write_par_fork_section_bin_impl,
 };
-
 import num.error.{int_dec_str};
 
 /// Binary-encodes `#parFork` under tag `12`.

@@ -2,7 +2,6 @@
 //! verification test suite (`PortCaps = []`) for `zed_cert_verify`.
 
 import cert_codec.{decode_cert_bundle, encode_cert_bundle};
-
 import cert_fixtures.{
   ALL_KERNELS_MASK,
   FIXTURE_CFG,
@@ -11,7 +10,6 @@ import cert_fixtures.{
   flip_single_bit,
   make_text_bytes,
 };
-
 import cert_format.{
   CERT_WIRE,
   CertBundle,
@@ -22,11 +20,8 @@ import cert_format.{
   PresburgerCert,
   PresburgerRow,
 };
-
 import elf_reader.{build_synthetic_elf64, parse_elf64};
-
 import presburger_check.{verify_edge_fact, verify_presburger_cert};
-
 import verify_core.{VerifyOptions, format_report, verify_binary_and_cert};
 
 /// End-to-end test fixture offset and scaling parameters.

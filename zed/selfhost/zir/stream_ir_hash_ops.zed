@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-zir/src/stream_ir_hash.rs
 
 import zir.remap.{ZirEdgeInvertibility, ZirProofGrade, zir_catalog_entry_number};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.stream_ir.{
   OptStreamWitness,
   OptTerminalFold,
@@ -21,7 +18,6 @@ import zir.stream_ir.{
   StreamStageKind,
   stage_inputs,
 };
-
 import zir.stream_ir_ops.{
   FusedChainStep,
   KeyExtractorOp,

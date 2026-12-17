@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/linalg/emit.rs
 
 import codegen.linalg.desc_la.{LinalgLowerError, vec_desc_contiguous};
-
 import codegen.linalg.ir_dense.{
   build_batched_gemm_ir,
   build_dot_ir,
@@ -11,7 +10,6 @@ import codegen.linalg.ir_dense.{
   build_gemv_ir,
   build_outer_ir,
 };
-
 import codegen.linalg.ir_dyn.{
   build_cross3_ir,
   build_cross7_ir,
@@ -23,17 +21,11 @@ import codegen.linalg.ir_dyn.{
   build_dyn_structured_matmul_ir,
   build_dyn_structured_matvec_ir,
 };
-
 import codegen.linalg.ir_dyn_solve.{build_dyn_solve_ir};
-
 import codegen.linalg.ir_structured.{build_structured_matmul_ir, build_structured_matvec_ir};
-
 import codegen.linalg.ir_tiled.{build_tiled_gemm_ir};
-
 import codegen.linalg.plan.{LinalgKernelOp, LinalgKernelPlan, linalg_kernel_plan_validate};
-
 import codegen.linalg.swizzle_ir.{build_swizzle_addr_eval_ir};
-
 import codegen.s2_core.clif.{
   ClifFunc,
   ClifModule,
@@ -42,7 +34,6 @@ import codegen.s2_core.clif.{
   clif_render_func,
   clif_render_module,
 };
-
 import codegen.s2_core.error.{OptLevel};
 
 /// Compiled linalg kernel plan paired with its lowered CLIF SSA IR and optimization tier.

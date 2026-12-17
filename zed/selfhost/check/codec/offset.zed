@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-check/src/codec/offset.rs
 
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import intern.interner.{SymId};
 
 /// Maximum unsigned 64-bit integer (`2^64 - 1 = 18446744073709551615`) for checked `u64` parity.

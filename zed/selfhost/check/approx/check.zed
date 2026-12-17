@@ -13,27 +13,16 @@ import check.approx.check_a.{
   scan_approx_cs_annots,
   visit_decl,
 };
-
 import check.approx.check_site_a.{ApproxChecker, ApproxCtx};
-
 import check.approx.compat_a.{collect_target_aliases};
-
 import check.approx.spec_a.{ApproxConfig, ApproxReport, approx_config_default, approx_report_empty};
-
 import check.shared_s1.effects.{effect_table_is_branch_dead, push_stmt_body_exprs};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Pushes control-flow child expressions of [expr] onto the iterative `@approx` work [stack].

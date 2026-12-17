@@ -5,19 +5,12 @@
 //! remap_patch_plans, remap_splice_plans, remap_dynamic_patch)
 
 import zir.error.{ZirError};
-
 import intern.interner.{StringInterner};
-
 import zir.ir.{ZirModule};
-
 import zir.patch_hash.{compute_patch_plan_digest};
-
 import zir.par_fork.{ParForkPlan};
-
 import zir.patch.{DynamicPatchSpec, PatchPlan, SplicePlan};
-
 import zir.tree_shake.tables.{RemapIdRes, RemapTables, remap_func};
-
 import zir.ir_ids.{ValueId};
 
 /// Remaps [old_val] through `maps.values`, returning [unreachable_err] when the value was pruned (Rust

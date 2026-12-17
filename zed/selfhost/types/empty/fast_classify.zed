@@ -5,31 +5,18 @@
 //! in `SyntaxMode::DotAssign`.
 
 import domains.bound.{bound_eq, bound_lt};
-
 import domains.interval.{iv_hi, iv_is_empty, iv_lo};
-
 import domains.product.{IntDomain};
-
 import types.arena_node.{TypeArena};
-
 import types.coll_rules.{is_finite_type, is_provably_infinite_domain};
-
 import types.dnf.{Dnf};
-
 import types.dnf.domain_parts.{domain_has_members, int_domain_empty_fallback};
-
 import types.dnf.payload_expr.{payload_empty, payload_root_node};
-
 import types.dnf.scalar_float.{float_set_is_empty};
-
 import types.dnf_compound.{compound_dnf_is_empty};
-
 import types.dnf_eval.{normalize_conj_diff_dnf, normalize_dnf};
-
 import types.dnf_scalar.{IntSet, int_clause_empty};
-
 import types.error.{TypeRefusal};
-
 import types.int_set.{IntSpan};
 
 /// Three-valued finiteness classification of a type conjunction `$\bigcap \text{us}$`.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/cost_check/derive.rs
 
 import check.cost_check.annot_expr.{SizeScope};
-
 import check.cost_check.derive_call.{
   CalleeSummary,
   MethodDispatch,
@@ -11,15 +10,10 @@ import check.cost_check.derive_call.{
   combine_direct_call,
   unknown_method_cost,
 };
-
 import check.cost_check.derive_coll.{combine_collection_method};
-
 import check.cost_check.derive_finish.{combine_binop, finish_arms, finish_for_loop, finish_loop, finish_seq};
-
 import check.cost_check.derive_loop.{derive_loop_trip_count};
-
 import check.cost_check.derive_rec.{lift_self_recursion};
-
 import check.cost_check.derive_size.{
   DerivedCost,
   dc_branch,
@@ -29,17 +23,11 @@ import check.cost_check.derive_size.{
   dc_zero,
   size_expr_of,
 };
-
 import check.cost_check.expr.{CostExpr, cost_constant};
-
 import check.cost_check.expr_ops.{cost_add, cost_mul};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Explicit bottom-up derivation worklist frame.

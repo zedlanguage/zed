@@ -4,21 +4,13 @@
 //! `schedule_callable_hash` from `crates/zed-resolve/src/export_hash.rs` 1-to-1.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_is_erased_param};
-
 import resolve.deps.ast_decl.{AstDecl, AstDeclIndexedDef};
-
 import resolve.deps.ast_ops.{AstParam};
-
 import resolve.deps.intern.{StringInterner, interner_resolve_or_empty};
-
 import resolve.export_hash_common.{hash_annots, hash_ident_ref, hash_local_ref, hash_type_params};
-
 import resolve.export_hash_core.{
   AlphaScope,
   HashBindParam,
@@ -31,19 +23,12 @@ import resolve.export_hash_core.{
   dummy_param,
   push_hw,
 };
-
 import resolve.export_hash_expr.{hash_step_expr};
-
 import resolve.export_hash_expr_data.{hash_decl_bind, hash_decl_dot_meta};
-
 import resolve.export_hash_gen.{hash_indexed_def, hash_push};
-
 import resolve.export_hash_pat.{hash_step_pat};
-
 import resolve.export_hash_spec.{hash_spec_decl};
-
 import resolve.export_hash_stmt.{hash_step_stmt};
-
 import resolve.export_hash_ty.{hash_step_type, hash_struct_decl};
 
 local K = {

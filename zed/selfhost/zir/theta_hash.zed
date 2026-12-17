@@ -7,7 +7,6 @@
 //! α-equivalent plans yield bit-identical 32-byte BLAKE3 digests under `#zir` domain separation.
 
 import zir.hash_facts_core.{hash_type};
-
 import zir.theta.{
   ThetaCheckpointSlot,
   ThetaGenVarSpec,
@@ -24,17 +23,11 @@ import zir.theta.{
   theta_step_count_tag,
   theta_stop_kind_tag,
 };
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{FuncId};
 
 /// Domain-separation version tag for `ThetaLoopPlan` BLAKE3 digests.

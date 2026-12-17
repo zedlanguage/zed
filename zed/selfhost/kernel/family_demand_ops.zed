@@ -7,31 +7,18 @@
 //! Mirrors: crates/zed-kernel/src/family_demand_ops.rs
 
 import intern.interner.{SymId};
-
 import kernel.eval_hooks.{EvalBreakValRes, EvalHooks, call_ensure_reindex_materialized};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_miss_atom_for, session_with_va};
-
 import kernel.family.{family_get};
-
 import kernel.family_discard.{decision_to_value};
-
 import kernel.family_range_slice.{OptRange};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.lineage.{OptSym};
-
 import kernel.pmap.{pmap_contains_key, pmap_get};
-
 import kernel.term.{DiscardMode};
-
 import kernel.value_coll_sort.{val_family_get};
-
 import kernel.value_types.{FamilyId, IntRange, TermId, ValId, int_range_contains_int, val_get};
-
 import num.error.{ord_is_lt};
-
 import num.int.{int_add, int_cmp, int_from_zed, int_one};
 
 /// Classification of one `family_contains_key` step (`family_demand_ops.rs::ContainsTag`).

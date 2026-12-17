@@ -7,11 +7,8 @@
 //! Mirrors: crates/zed-zir/src/theta.rs
 
 import zir.facts.{ZirType};
-
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
 
 /// High-level source construct represented by a [ThetaLoopPlan].

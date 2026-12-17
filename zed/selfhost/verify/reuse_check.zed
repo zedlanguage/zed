@@ -6,33 +6,19 @@
 //! alias-writeback transition so any forged or semantically mutated `after` module is rejected fail-closed.
 
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import verify.grade.{Grade};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_reuse.layout.{reuse_layout_key, reuse_size_class_key};
-
 import zir.reuse_loop_codec_decode.{decode_reuse_loop_plan};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_plan.{plan_reuse_loop_with_trmc};
-
 import zir.reuse_loop_trmc.{lower_trmc_module};
-
 import zir.reuse_loop_types.{
   FrameCallableSite,
   FuncEscapeSummary,
@@ -45,9 +31,7 @@ import zir.reuse_loop_types.{
   reuse_scope_tag,
   trmc_hole_op_tag,
 };
-
 import zir.reuse_loop_verify.{verify_reuse_loop_plan};
-
 import zir.validate.{validate_module};
 
 /// Domain-separation version tag for [ReuseOptCert] BLAKE3 commitments.

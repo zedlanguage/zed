@@ -3,7 +3,6 @@
 //! `libzed.core.hash`.
 
 import libzed.core.hash as lh;
-
 import libzed.core.hash.{Digest256, FramedHasher, HashDomain, SplitMix64};
 
 // --- BLAKE3-256 Digests & Domain-Separated Framed Hasher ---

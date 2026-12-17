@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/unit_check/convert.rs
 
 import check.unit_check.convert_a.{CheckedComparison, affine_error_to_diag, resolve_cmp_units};
-
 import check.unit_check.model_a.{QuantityType, UnitCheckEnv, e_unit_comparison_rejected};
-
 import diag.model.{DiagDoc};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units_affine.cmp.{plan_cross_unit_cmp};
-
 import domains.units_affine.cmp_eval.{eval_cross_unit_cmp};
-
 import domains.units_affine.types.{CmpKind, opt_bounds_none, opt_bounds_some};
-
 import span.types.{Span};
 
 /// Checks an exact cross-unit comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) (`§4.10.4`, `§4.11`, `§4.12.3`).

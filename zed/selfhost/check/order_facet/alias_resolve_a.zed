@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/order_facet/alias_resolve.rs
 
 import check.order.ast_walk_a.{OrderTable};
-
 import check.order_facet.capability.{builtin_ambient_capability};
-
 import check.order_facet.capability_a.{
   CapabilityPolicy,
   CapabilitySummary,
@@ -14,38 +12,24 @@ import check.order_facet.capability_a.{
   capability_policy_collect_only,
   capability_summary_empty,
 };
-
 import check.order_facet.nonblocking.{
   NonblockingStatus,
   NonblockingViolation,
   is_blocking_builtin_name,
   nonblocking_write_hash,
 };
-
 import check.order_facet.order_rules_a.{OrderLevelFacet, order_cap_summary_hash_tag, order_facet_write_hash};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.effects.{EffectTable, ExternalEffects, effects_pure, is_builtin_or_unresolved_callee};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup};
-
 import diag.bag.{DiagBag};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.manifest_model.{Capability};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Configuration for `analyze_unit_order_cap_with_config`.

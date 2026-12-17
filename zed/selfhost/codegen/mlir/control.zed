@@ -14,15 +14,10 @@ import codegen.mlir.primitive.{
   mlir_regs,
   mlir_scratch,
 };
-
 import codegen.s2_core.bits.{fits_i64, i64_wrap};
-
 import intern.interner.{sym_id};
-
 import num.float.{canon_f64_to_bits};
-
 import num.float32.{canon_f32_to_bits};
-
 import zir.ir.{
   Node,
   Region,
@@ -34,11 +29,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{ConstVal, ElseArm, ForkMode, IdSpan, NodeKind};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_region};
 
 /// Encodes a ZIR `ConstVal` literal into a tagged 2-word [MlirArg].

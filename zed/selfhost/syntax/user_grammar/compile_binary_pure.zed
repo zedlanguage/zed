@@ -7,7 +7,6 @@
 //! skip pure fixed-width binary rules in `O(1)`.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import syntax.user_grammar.compile_types.{
   BinaryItemId,
   BinaryItemPlan,

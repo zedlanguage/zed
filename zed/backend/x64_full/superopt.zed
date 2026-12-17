@@ -5,15 +5,10 @@
 //! against exact x86-64 ISA semantics. Pure module (`PortCaps = []`).
 
 import bytes_util.{fits_i32, fits_i8, push_u32};
-
 import encode.{encode_inst};
-
 import encode_simd.{calc_modrm_rr, push_opt_rex, reg_ok};
-
 import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, mk_inst};
-
 import x64_enc_consts.{MODRM, OPC, OPC_BMI, REGBITS, REX, SIB, VEX, WIDTH};
-
 import isa_tiers.{FEAT, isa_has_features};
 
 /// Constant multipliers lowered via 1- or 2-instruction `lea` strength-reduction.

@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/unit_check/bidir.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.rat_fmt.{s1_ext_rat_to_string};
-
 import check.unit_check.convert_a.{CheckedComparison, CheckedConversion, CheckedRescale, check_arg_rescale};
-
 import check.unit_check.model.{RescaleSite, UnitFnSig, describe_opt_graded};
-
 import check.unit_check.model_a.{
   QuantityType,
   UnitCheckEnv,
@@ -18,25 +14,15 @@ import check.unit_check.model_a.{
   qty_unitless,
   unit_env_format_base,
 };
-
 import check.unit_check.ops.{TernaryUnitOp, UnaryUnitOp};
-
 import check.unit_check.ops_bin_a.{BinaryUnitOp};
-
 import check.unit_check.poly.{InstantiatedCall, PolyUnitScheme};
-
 import diag.model.{DiagDoc, diag_error, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import domains.units.ext_intern.{StringInterner, SymId};
-
 import domains.units.ext_rat.{Rat};
-
 import domains.units.types.{GradedUnit, unit_eq, unit_is_dimensionless_unkinded, unit_is_log, unit_is_point};
-
 import domains.units_affine.types.{CmpKind, ConstNumericVal, NumericKind, nkind_name};
-
 import span.types.{Span, span_synthetic};
 
 /// Dense handle into a [UnitArena].

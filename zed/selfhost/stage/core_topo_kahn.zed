@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/mix/env.rs (region Kahn topological ordering helper).
 
 import ds.id.{fill_ints, set_int};
-
 import stage.core_arr.{fill_int_buckets, get_int_or, push_int_bucket};
-
 import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId};
 
 /// Returns local predecessor slots of [nid] inside [rid].

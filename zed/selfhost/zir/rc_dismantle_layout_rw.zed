@@ -4,9 +4,7 @@
 //! `RecordWithRefillIndex`).
 
 import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_dismantle_layout.{
   AggregateOwnershipLayout,
   OptAggregateLayout,
@@ -18,15 +16,10 @@ import zir.rc_dismantle_layout.{
   field_slot_info_empty,
   record_with_base,
 };
-
 import zir.rc_liveness.{ModuleLiveness, collect_child_regions, liveness_top_captures};
-
 import intern.interner.{SymId};
-
 import num.error.{int_dec_str};
-
 import span.types.{u32_max};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Optional 64-bit [SlotMask] cached in [RecordWithRefillIndex].

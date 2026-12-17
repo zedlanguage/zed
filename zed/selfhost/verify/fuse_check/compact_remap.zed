@@ -6,29 +6,17 @@
 //! `remap_metadata` from `crates/zed-verify/src/fuse_check/compact.rs`.
 
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{SymId};
-
 import verify.fuse_check.index_base.{else_arms_slice, gamma_brs, remap_info_empty};
-
 import verify.fuse_check.index_edits.{EditBatch};
-
 import verify.fuse_check.zir_eq.{value_keypath_empty};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.ddg_rank.{ValueDdgRank, value_ddg_rank_new, version_rank_default};
-
 import zir.ir.{ZirModule, zir_dag_schedule_plan};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import zir.par_fork.{DagChunkMeta, DagSchedulePlan, ParForkPlan, work_quantum_zero};
-
 import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
-
 import zir.patch.{
   DynamicPatchSpec,
   PatchPlan,
@@ -37,9 +25,7 @@ import zir.patch.{
   patch_plan_make,
   splice_plan_empty,
 };
-
 import span.types.{span_synthetic};
-
 import hash.digest.{digest_zero};
 
 /// Pre-to-post dense arena ID mappings computed in Pass 1 of compaction.

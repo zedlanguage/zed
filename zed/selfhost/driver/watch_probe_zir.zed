@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-driver/src/watch_probe.rs
 
 import driver.live_eval.{verify_external_zir};
-
 import driver.live_eval.cap.{eval_cap_pure, live_eval_error_atom};
-
 import driver.s1_core.text.{dec_str, str_slice_byte};
-
 import driver.watch_probe_purity.{invoke_probe_zir, promote_probe_to_test_row, zir_func_is_impure};
-
 import driver.watch_probe_types.{
   CachedProbeVal,
   WatchImpureInfo,
@@ -24,17 +20,11 @@ import driver.watch_probe_types.{
   watch_probe_cache_get,
   watch_probe_cache_insert,
 };
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner, SymId, interner_get};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zir.hash.{alpha_hash_module_with_funcs};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// ASCII byte bounds for identifier scanning.

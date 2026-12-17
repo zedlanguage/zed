@@ -3,7 +3,6 @@
 //! Pure compiler test probe (`PortCaps = []`) consumed by `r8_selfhost_port_driver_s2*.rs`.
 
 import driver.live_patch.{live_patch_self_check};
-
 import driver.live_patch.code_table.{
   FnPatchSpec,
   LiveCodeTable,
@@ -11,23 +10,19 @@ import driver.live_patch.code_table.{
   code_table_live_add_fn,
   live_code_table_new,
 };
-
 import driver.live_patch.diff.{SlotEdit, apply_reactive_specs};
-
 import driver.live_patch.digest.{
   compute_body_alpha_hash,
   compute_code_page_digest,
   compute_sig_hash,
   compute_word_digest,
 };
-
 import driver.live_patch.engine.{
   PatchRequest,
   engine_apply_patch_transaction,
   engine_shutdown_and_verify_zero_leaks,
   live_patch_engine_new,
 };
-
 import driver.live_patch.migrate.{
   LiveRecordValue,
   SchemaFieldSpec,
@@ -35,13 +30,9 @@ import driver.live_patch.migrate.{
   TypedFieldWord,
   apply_record_migration,
 };
-
 import driver.live_patch.reconcile.{live_value_store_new, value_store_insert_cell};
-
 import driver.live_patch.reconcile_handles.{value_store_reconcile_closures, value_store_reconcile_handles};
-
 import driver.live_patch.recovery.{RecoveryContext, RecoveryResult, recover_paused_stack};
-
 import driver.live_patch.stack_osr.{
   ExternalWriteRecord,
   LiveFrame,
@@ -54,9 +45,7 @@ import driver.live_patch.stack_osr.{
   idempotent_write_key,
   live_stack_new,
 };
-
 import driver.live_patch.txn.{patch_undo_begin, patch_undo_rollback, preflight_patch};
-
 import driver.live_patch.types.{
   LivePatchCap,
   field_type_is_subtype,
@@ -65,19 +54,12 @@ import driver.live_patch.types.{
   live_patch_report_new,
   sandbox_from_memory_host,
 };
-
 import driver.live_patch.zir_extract.{extract_validated_zir_specs};
-
 import driver.live_patch.zir_hash.{compute_local_func_alpha_hash};
-
 import driver.s2_core.types.{PortCaps, port_caps_deny_all};
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{interner_new};
-
 import resolve.deps.text.{int_to_str};
-
 import zir.ir.{zir_module_new};
 
 /// Differential probe computing `compute_sig_hash` hex matching `zed_driver::live_patch::compute_sig_hash`.

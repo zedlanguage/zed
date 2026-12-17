@@ -5,17 +5,11 @@
 //! payload-carrying atoms (`#tag(payload)`) so no stale payload branch ever survives `without_atoms`.
 
 import domains.injective.types_ops.{sort_dedup_ints};
-
 import types.arena_ctors.{arena_atom, arena_atom_any_payload};
-
 import types.arena_intern.{arena_neg};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId, TypeNode, arena_carriers, arena_get, arena_unfolded_mu};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.carrier.{carrier_mask, carrier_mask_contains, carrier_mask_eq};
 
 /// Filtering mode controlling how top-level atoms are transformed.

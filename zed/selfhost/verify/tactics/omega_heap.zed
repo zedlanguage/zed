@@ -4,9 +4,7 @@
 //! `BinaryHeap<Reverse<(usize, u32)>>` and exact row negation, coefficient lookup, and GCD division.
 
 import ds.id.{int_to_str};
-
 import verify.codec_int.{int_div_floor, int_gcd};
-
 import verify.linear.{LinearIneq, LinearTerm};
 
 /// Priority-queue entry ordered lexicographically by `(score, var)`.

@@ -13,35 +13,20 @@ import check.approx.budget_a.{
   step_lower_name,
   step_lower_op,
 };
-
 import check.approx.spec_a.{ApproxAnnotSpec, ApproxReport, BudgetVerdict, approx_report_record_verified};
-
 import check.approx.spec_b.{classify_tolerance};
-
 import check.shared_s1.error_bounds.{check_lowered_dag};
-
 import check.shared_s1.error_bounds_a.{ErrorBoundRefusal, NumericCarrier, carrier_to_fp_format};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, typed_def_ty};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node as ty_node;
-
 import types.arena_node.{arena_get};
-
 import verify.fptaylor.{FpFormat, FpTaylorDag, fp_node_new, fp_taylor_dag_new, fp_taylor_dag_push};
-
 import verify.fptaylor.model.{FpInputOp};
 
 /// Local alias for semantic `TypeId`.

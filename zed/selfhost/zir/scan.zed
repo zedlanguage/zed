@@ -5,11 +5,8 @@
 //! `ScanPlan` methods).
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import zir.scan_plan.{AssociativeCombiner, ScanAlgebraicProof, ScanIdentity, ScanPlan};
-
 import zir.scan_types.{ScanDirection, ScanExecutionStrategy, ScanScalarCarrier};
-
 import zir.scan_hash.{compute_scan_plan_digest};
 
 /// Identifies exact (non-IEEE) carriers whose operations never round.

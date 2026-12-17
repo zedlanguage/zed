@@ -12,18 +12,14 @@ import verify.linear.{
   VarDomain,
   farkas_step_add_scaled,
 };
-
 import verify.termination.{AffineMeasure, LinearObligationWitness, NumericEdgeWitness};
-
 import verify.termination_builders.{
   build_guarded_halving_witness,
   build_guarded_linear_decrease_witness,
   build_halving_as_linear_decrease_witness,
   build_weak_non_increase_witness,
 };
-
 import stage.p2_core.check_types.{DescentOrigin, SizeRel};
-
 import stage.rec_effects_ast_scan.{LoopVarInfo};
 
 /// Extracted dominating linear guards and call-argument models at one recursive call site.

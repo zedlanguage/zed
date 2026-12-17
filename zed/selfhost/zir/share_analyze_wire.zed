@@ -7,27 +7,16 @@
 //! from `false` to `true` at most once, so the worklist solve runs in $O(V + E)$ time.
 
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
-
 import ds.id.{node_id, set_bool};
-
 import zir.ir.{ZirModule, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan, NodeKind, OptRegionId, PortOp, PrimOp};
-
 import zir.par_fork_io.{try_for_each_par_boundary_val, try_for_each_par_or_dag_io_edge};
-
 import zir.share.{ShareRoots};
-
 import zir.share_else.{else_catch_hub, else_handler_regions};
-
 import zir.share_graph.{RegionShareMeta};
-
 import zir.share_graph_walk.{OptNodeId};
-
 import zir.share_prim.{prim_slot_aliases, value_may_hold_payload_atom};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Constraint-graph builder and monotone solver state (Rust `ShareSolver`).

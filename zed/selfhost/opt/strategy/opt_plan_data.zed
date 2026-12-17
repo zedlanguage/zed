@@ -9,7 +9,6 @@
 //!   `@cryptosafe`-safe (checked by [verify_cryptosafe_stage_pass_invariant]).
 
 import opt.strategy.catalog.{pass_entry};
-
 import opt.strategy.opt_plan_data_ext.{
   s_boundary_unswitch_tiling,
   s_evl_simd_and_quant_lower,
@@ -20,7 +19,6 @@ import opt.strategy.opt_plan_data_ext.{
   s_trap_and_bounds_elision,
   s_zed_verify_cert_emit,
 };
-
 import opt.strategy.opt_plan_types.{OptStageDescriptor, OptStageId, OptStrategyMode, all_opt_stages};
 
 /// Returns the descriptor for `Tier1LinearCanonicalizer`.

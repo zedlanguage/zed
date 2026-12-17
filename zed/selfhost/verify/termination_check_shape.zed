@@ -19,7 +19,6 @@ import verify.termination.{
   term_call_edge_default,
   termination_member_default,
 };
-
 import verify.termination_linear_goals.{TermUnitRes};
 
 /// Returns `true` iff [r] is `#ok`.

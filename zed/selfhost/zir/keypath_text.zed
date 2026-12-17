@@ -23,13 +23,9 @@ import zir.codec_text_lex.{
   text_lexer_peek_lparen,
   text_lexer_peek_rparen,
 };
-
 import zir.codec_text_lex_ext.{parse_const_val, parse_span, text_lexer_next_string};
-
 import zir.error.{CodecError};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{
   KeyStep,
   LineageTransform,
@@ -38,9 +34,7 @@ import zir.keypath.{
   keypath_from_steps,
   origin_new,
 };
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import span.types.{u32_max};
 
 /// Parses a `(repack u32 ...)` permutation list after `repack`.

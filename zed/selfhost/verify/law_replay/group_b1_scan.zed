@@ -6,27 +6,16 @@
 //! application, or skip it when the init value is the monoid identity.
 
 import verify.law_replay.group_util.{arity_is, fact_at, node_opt};
-
 import verify.law_replay.guards_core.{is_float_type, lambda_arity, lambda_body_of};
-
 import verify.law_replay.guards.{region_cannot_fail};
-
 import verify.law_replay.index_batch.{BatchModOut, ReplayBatch, replay_batch_resolve};
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
-
 import verify.law_replay.index_emit.{replay_batch_emit_apply_indirect, replay_batch_emit_prim};
-
 import verify.law_replay.keypath.{EmitSite};
-
 import verify.law_replay.monoid.{classify_scan_monoid, init_is_identity};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.validate_ports.type_check.{zir_type_eq};
 
 /// Module-local constant map.

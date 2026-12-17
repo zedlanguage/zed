@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/scan/carrier.rs
 
 import check.scan.carrier.{is_int_singleton, is_pure_bare_atom_set};
-
 import types.arena_ctors.{arena_array, arena_tuple};
-
 import types.arena_node.{ArenaId, RecordField, TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops_inter.{arena_closed_record, arena_record};
-
 import types.arena_ops_union.{arena_union};
-
 import types.subtype.{is_subtype};
-
 import zir.scan_types.{ScanDirection};
 
 /// Worklist step for iterative [widen_scan_acc_type].

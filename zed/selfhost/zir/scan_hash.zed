@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-zir/src/scan_hash.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.scan_types.{
   BlellochPhase,
   blelloch_phase_tag,
@@ -16,7 +14,6 @@ import zir.scan_types.{
   scan_scalar_carrier_tag,
   scan_semiring_tag,
 };
-
 import zir.scan_plan.{AssociativeCombiner, AtomicCombiner, ScanCombineSlot, ScanIdentity, ScanPlan};
 
 /// Domain-separation version tag for `ScanPlan` digests.

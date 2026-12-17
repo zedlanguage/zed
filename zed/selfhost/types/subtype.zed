@@ -13,11 +13,8 @@
 //! ```
 
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{carrier_mask_intersects};
-
 import types.dnf.indices.{solver_capacity, arena_has_invalid_mu};
-
 import types.empty.{
   BoolRes,
   EmptyEngine,
@@ -28,7 +25,6 @@ import types.empty.{
   engine_is_subtype,
   is_empty,
 };
-
 import types.error.{TypeRefusal};
 
 /// Reusable memoized subtyping checker over one arena.

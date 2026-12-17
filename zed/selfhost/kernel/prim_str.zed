@@ -15,15 +15,10 @@ import kernel.coll_store.{
   coll_store_from_vals,
   coll_store_resolve_bytes,
 };
-
 import kernel.error.{BuiltinAtoms, ValRes};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{ValArena, ValId, val_atom, val_bytes, val_get, val_i64, val_is_atom, val_str};
-
 import num.int.{Int, int_is_negative};
-
 import num.int.convert.{int_to_i64};
 
 /// Tagged result of strict RFC 3629 UTF-8 byte decoding (`#ok(text) | #badEncoding`).

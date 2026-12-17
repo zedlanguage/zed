@@ -12,9 +12,7 @@
 //! domain proofs, which are linear in the size of the subterm they inspect.
 
 import num.rat.{rat_is_integer};
-
 import opt.symbolic.arena.{SymArena, sym_arena_get, sym_neg, sym_one_of, sym_zero_of};
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_add,
@@ -32,17 +30,11 @@ import opt.symbolic.arena_node.{
   sn_var,
   sn_xor,
 };
-
 import opt.symbolic.arena_ops.{domain_proves_nonzero, expr_proves_positive};
-
 import opt.symbolic.arena_pred.{is_neg_one_const, is_one_const, is_zero_const, sym_is_const_nonneg_int};
-
 import opt.symbolic.assumptions.{BinderAssumptions, binder_assumptions_is_nonneg};
-
 import opt.symbolic.simplify_fold.{fold_assoc_add, fold_assoc_mul, fold_constants_node};
-
 import opt.symbolic.simplify_rules.{rewrite_bool_node, rewrite_float_node};
-
 import opt.symbolic.types.{
   SymRefusal,
   carrier_int,

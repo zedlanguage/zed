@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-verify/src/trace_order_scc.rs
 
 import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
-
 import verify.termination_zir_arith.{
   zir_empty_func,
   zir_empty_node,
@@ -11,13 +10,9 @@ import verify.termination_zir_arith.{
   zir_inputs_or_empty,
   zir_outputs_or_empty,
 };
-
 import verify.trace_order_scc_rank.{ChildRegionOff, child_regions_with_offsets, ctrl_fwd_inputs};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{NodeKind, PrimOp};
 
 /// Metadata for one discovered `#lambda` vertex in the call graph.

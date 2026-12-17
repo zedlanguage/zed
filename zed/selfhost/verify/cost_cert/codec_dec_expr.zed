@@ -5,17 +5,11 @@
 //! Hardy-ordered sum terms.
 
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, reader_byte, reader_count_min, reader_int, reader_offset, reader_uvarint};
-
 import verify.cost_cert.expr.{CostExpr, CostTerm, cost_expr_validate_canonical};
-
 import verify.cost_cert.expr_mono.{CostMonomial, cost_monomial_validate};
-
 import verify.cost_cert.expr_var.{ExpFactor, SizeVar, VarFactor, max_cost_terms, max_mono_factors};
-
 import num.rat.{Rat};
-
 import verify.codec_int.{rat_den_zed, rat_new_zed, rat_num_zed};
 
 /// Maximum unsigned 16-bit integer value.

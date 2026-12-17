@@ -1,9 +1,7 @@
 //! String predicates, C escaping, hex formatting, binary search, and `O(n log n)` string sorting.
 
 import ds.id.{int_to_str};
-
 import zir.arr.{get_int, get_str};
-
 import codegen.s1_core.bytes_util.{nibble_hex};
 
 /// ASCII case-folding delta and fixed-width hexadecimal formatting constants.

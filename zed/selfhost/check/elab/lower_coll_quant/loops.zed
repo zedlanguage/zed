@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/elab/lower_coll_quant/loops.rs
 
 import check.coll_quant.{CollQuantCarrier};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -13,13 +12,9 @@ import check.elab.lower_expr_step.{
   zir_emit_theta,
   zir_set_region_results,
 };
-
 import span.types.{Span};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Returns the canonical typed `EdgeFact` for `int`.

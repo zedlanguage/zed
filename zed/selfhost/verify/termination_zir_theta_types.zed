@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
 
 import verify.linear.{LinearIneq};
-
 import verify.termination_error.{IntMap, int_map_get, int_map_new};
-
 import verify.termination_zir_ineq.{FlatArg, ValModelMap, val_models_new};
-
 import verify.termination_zir_ineq_ext.{IneqPair};
 
 /// Loop-carried state slot tracked inside a `Theta` body.

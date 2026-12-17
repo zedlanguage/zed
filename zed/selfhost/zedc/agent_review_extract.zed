@@ -3,11 +3,8 @@
 //! Mirrors: crates/zedc/src/agent_review_extract.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.hasher.{hasher_hash_str};
-
 import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -19,19 +16,12 @@ import syntax.ast.{
   arena_stmt_count,
   arena_stmt_span,
 };
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, TypeId};
-
 import syntax.format.{format_type};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.abi_and_proof.c_spec_types.{unwrap_decl_annots};
-
 import zedc.agent_review_extract_types.{
   FnEffectFacts,
   FnSpecSurface,
@@ -45,9 +35,7 @@ import zedc.agent_review_extract_types.{
   record_push_target,
   sort_dedup_strings,
 };
-
 import zedc.core.text.{str_join};
-
 import zir.ir.{ZirModule};
 
 /// Span-indexed slot holding one function's extracted spec before AST body attribution.

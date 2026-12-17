@@ -12,11 +12,8 @@ import consts.{
   a64_is_frame_reg,
   a64_scaled_add_imm,
 };
-
 import encode.{ArmInst};
-
 import encode_clever.{A64_CLEVER_OP, a64_op_is_ccmp_reg};
-
 import isa_tiers.{gi, set_i};
 
 reg_is_sec(taint_mask: int, r: int) -> bool = r >= 0

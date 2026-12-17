@@ -5,9 +5,7 @@
 //! `from_{i,u}{8,16,32,64,128}` conversion.
 
 import num.consts.{I16_MAX, I16_MIN, I32_MAX, I32_MIN, I8_MAX, I8_MIN, U16_MASK, U32_MASK, U8_MASK};
-
 import num.error.{NumError};
-
 import num.int.{
   Int,
   int_as_small,

@@ -5,15 +5,10 @@
 //! Mirrors: crates/zed-stage/src/pe_barrier.rs
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import stage.dag_cycle.{extract_once_cycle_witnesses};
-
 import stage.fact_wave.{
   FactWaveGuard,
   FactWaveInput,
@@ -22,19 +17,12 @@ import stage.fact_wave.{
   SpecFactSeed,
   fact_wave_report_get,
 };
-
 import stage.fact_wave.cutoff.{fact_wave_cache_apply_incremental, fact_wave_cache_from_wave};
-
 import stage.fact_wave.cutoff_cone.{fact_wave_cache_export_topology};
-
 import stage.fact_wave.solve.{run_fact_waves};
-
 import stage.interleave.{DynamicDemandReq};
-
 import stage.interleave.waiter.{interleave_dag_scheduler_new, interleave_dag_scheduler_run};
-
 import stage.p2_core.check_types.{ExternalEffects, FactSummary, fact_summary_empty};
-
 import stage.p2_core.dag_types.{
   CheckDeclNode,
   CompileDag,
@@ -44,11 +32,8 @@ import stage.p2_core.dag_types.{
   compile_dag_add_node,
   compile_dag_new,
 };
-
 import stage.p2_core.limits.{stage_limits_default};
-
 import stage.pe_barrier.{pe_barrier_run, pe_barrier_scheduler_new};
-
 import stage.spec_dedup.{CanonicalSpecHash};
 
 /// Builds a 3-node PE-barrier DAG (`EvalPe -> CheckDecl -> CheckDecl`) plus a 2-node `#once` cycle and

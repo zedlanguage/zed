@@ -5,37 +5,21 @@
 //! the same graphs and nodes in the same order.
 
 import resolve.cycles.{canonical_import_cycles};
-
 import resolve.cycles_sort.{ImportCycleReport, format_dotted_path};
-
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.ast_decl.{AstDecl, AstDeclImport};
-
 import resolve.deps.ast_expr.{AstExprCall};
-
 import resolve.deps.intern.{StringInterner};
-
 import resolve.deps.text.{int_to_str, str_join};
-
 import resolve.grants.{check_package_grants};
-
 import resolve.grants_model.{GrantPolicy, GrantViolation, UnitGrantInput};
-
 import resolve.imports_ws.{WorkspaceUnitInput};
-
 import resolve.lookup.{resolve_workspace};
-
 import resolve.manifest_model.{GrantEntry, capability_display, manifest_default};
-
 import resolve.model.{UnitId};
-
 import resolve.prelude.{prelude_config_standard};
-
 import resolve.unit_exports.{ImportSpec};
-
 import resolve.units.{UnitGraph, unit_graph_add_import, unit_graph_add_unit, unit_graph_new};
-
 import resolve.tests.util.{arena_from, fun, intern_names, node_span, s, sp0, sp_text, text_checksum};
 
 /// Fixture names; the name at index `i` has `SymId` `i`.

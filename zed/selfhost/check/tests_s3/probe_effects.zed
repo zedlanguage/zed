@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/effects/idempotent.rs
 
 import check.effects.direct_pure.{is_builtin_write_sink_name};
-
 import check.effects.idempotent.{compose_effect_sequence, effect_op_read, effect_op_write};
-
 import check.effects.idempotent_ops.{
   ConcurrentWriteSite,
   certify_recovery_or_cleanup_sequence,
@@ -16,16 +14,13 @@ import check.effects.idempotent_ops.{
   check_retry_or_hedge_idempotency,
   check_speculation_rejects_idempotent_write,
 };
-
 import check.effects.idempotent_plan.{
   CoalesceStep,
   FrameWriteRecord,
   can_promote_idempotent_rewind,
   plan_adjacent_write_coalescing,
 };
-
 import hash.digest.{digest_from_bytes};
-
 import span.types.{span_synthetic};
 
 /// Probes `idempotentWrite` composition (`0 != 1`, `1 == 2`), RMW rejection, speculation, rewind, and

@@ -18,7 +18,6 @@ import driver.pin_ops_diamond_model.{
   sort_str_list,
   validate_package_name,
 };
-
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
 
 /// Single grouped `(digest, purity)` version inside a logical package group.

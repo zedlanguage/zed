@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_show_zir.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeId};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -23,9 +17,7 @@ import check.elab.lower_expr_step.{
   zir_emit_theta,
   zir_set_region_results,
 };
-
 import check.elab.lower_is.{emit_zir_type_test};
-
 import check.elab.lower_show_plan.{MAX_SHOW_DEPTH, ShowBranch, classify_show_plan, dynamic_scalar_spec};
 
 /// Emits a string constant into [reg].

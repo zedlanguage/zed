@@ -6,7 +6,6 @@
 //! every file well below 500 LOC.
 
 import domains.bound.{Bound};
-
 import domains.congruence.{
   Congruence,
   cong_add,
@@ -23,11 +22,8 @@ import domains.congruence.{
   cong_sub,
   cong_top,
 };
-
 import domains.core_ds.{get_int};
-
 import domains.core_num.{rem_positive};
-
 import domains.finite_set.{
   FiniteSet,
   fs_contains,
@@ -41,7 +37,6 @@ import domains.finite_set.{
   fs_singleton,
   fs_union,
 };
-
 import domains.interval.{
   Interval,
   iv_add,
@@ -64,14 +59,12 @@ import domains.interval.{
   iv_top,
   iv_widen,
 };
-
 import domains.product_ops.{
   congruences_disjoint,
   div_euclid_congruence,
   lattice_subset_of_finite,
   rem_euclid_congruence,
 };
-
 import domains.refusal.{DomainRefusal};
 
 /// Reduced product of an exact `Interval` and `Congruence`.

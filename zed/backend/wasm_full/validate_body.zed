@@ -2,11 +2,8 @@
 //! type-polymorphism verifier (`PortCaps = []`).
 
 import consts.{WASM_FRAME, WASM_OP, WASM_TY_KIND, WASM_VAL};
-
 import opcodes_ext.{wasm_is_block_valtype};
-
 import leb128.{decode_sleb32, decode_sleb64, get_byte, set_byte};
-
 import validate_body_ext.{
   BodySt,
   check_memarg,
@@ -20,7 +17,6 @@ import validate_body_ext.{
   step_numeric_op,
   step_simd_op,
 };
-
 import validate_mod_types.{
   WasmModMeta,
   decode_valtype_at,

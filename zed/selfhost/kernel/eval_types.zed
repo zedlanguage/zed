@@ -20,19 +20,12 @@
 //! Mirrors: crates/zed-kernel/src/fix_tx.rs
 
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
-
 import kernel.error.{KernelError, OptVal};
-
 import kernel.family.{FixSchedule, OptFamilyId, OptGenEnd, StreamCursor};
-
 import kernel.lineage.{OptSym};
-
 import kernel.lineage_hooks.{OptTermId, ProvenanceTracker};
-
 import kernel.port.{BufferedPush};
-
 import kernel.term.{
   DiscardMode,
   FixKind,
@@ -43,9 +36,7 @@ import kernel.term.{
   ParForkJoinMode,
   ReindexWitness,
 };
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{FamilyEntry, FamilyId, TermId, ValId};
 
 /// Configuration for a kernel evaluation session (`eval.rs::EvalConfig`).

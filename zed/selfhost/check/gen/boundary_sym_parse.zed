@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/gen/boundary_sym.rs
 
 import check.gen.boundary_types.{SymAxisInterval, SymEndpoint, opt_sym_eq, sym_ep_const, sym_ep_shift};
-
 import check.s3_core.lit_eval.{parse_int_lexeme};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.ids.{ExprId};
 
 /// Work op for iterative [extract_sym_endpoint_impl].

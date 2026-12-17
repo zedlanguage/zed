@@ -5,13 +5,9 @@
 //! `NegCongIndex`; positive domains split into finite literals and spans grouped by exact congruence.
 
 import domains.congruence.{Congruence, cong_is_top};
-
 import domains.finite_set.{FiniteSet, fs_from_vec};
-
 import domains.product.{IntDomain};
-
 import types.int_set.{IntSpan, int_span_from_interval, merge_int_spans};
-
 import types.int_set_index.{NegCongIndex, neg_cong_index_build};
 
 /// Grouped positive spans sharing one exact `Congruence`.

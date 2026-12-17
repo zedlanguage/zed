@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/middle_end/reactive_pass.rs (`design/05-07 §8.3`) in pure `DotAssign` Zed.
 
 import hash.digest.{Digest};
-
 import resolve.deps.text.{int_to_str};
 
 /// Five-tier variability stratum lattice for retained port payloads (`zed_rt::retained_port::PortStratum`).

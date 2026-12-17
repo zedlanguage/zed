@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl.rs (the `HashMap` tables of the reverse-mode state)
 
 import zir.ad_jvp.shared.{OptZirType};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{OptInt, sort_ints};
 
 /// Open-addressing hash map from integer handle (`ValueId`, `NodeId`, `FuncId`) to `int`.

@@ -4,7 +4,6 @@
 //! explicit worklist stack. Iterative deep cloning lives in `verify.proof_kernel.term_clone`.
 
 import verify.proof_kernel.expr_ops.{expr_eq, expr_list_eq, val_eq};
-
 import verify.proof_kernel.term.{
   AssumeTerm,
   CaseArm,
@@ -17,9 +16,7 @@ import verify.proof_kernel.term.{
   sym_expr_binds_eq,
   syms_eq,
 };
-
 import hash.digest.{digest_eq};
-
 import verify.linear.{FarkasCert, FarkasStep, linear_problem_eq};
 
 /// Tests exact structural equality of two [FarkasStep] opcodes.

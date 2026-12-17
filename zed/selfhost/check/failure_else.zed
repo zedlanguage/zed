@@ -4,41 +4,23 @@
 //! Mirrors: crates/zed-check/src/failure_else.rs
 
 import check.diag.{E_INVALID_ELSE_PAT, or_pat_binding_mismatch_diag};
-
 import check.env.{type_env_bind_scope_sym, type_env_push_diag};
-
 import check.env.tx_ops.{type_env_set_def_type};
-
 import check.s5a_core.arr.{s5a_join_strs, s5a_slice_span, s5a_sort_dedup_ints, s5a_str_contains};
-
 import check.s5a_core.failure_widen.{failure_collect_escaped_repairs};
-
 import check.s5a_core.types.{ResolvedUnitView, TypeEnv};
-
 import check.s5a_core.types_ops.{resolved_view_pat};
-
 import diag.model.{diag_error};
-
 import diag.repair.{RepairOption, TextEdit, repair_multi, repair_single, repair_with_safety};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_new};
-
 import syntax.ast.{AstArena, arena_pat, arena_pat_span};
-
 import syntax.ast.ids.{PatId};
-
 import types.arena_ctors.{arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.subtype.{arena_is_subtype, is_disjoint};
-
 import types.union_project.{project_tuple_elem};
 
 /// Diagnostic message when a payload binder in `else` encounters a bare payloadless atom.

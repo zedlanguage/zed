@@ -9,7 +9,6 @@
 //! Mirrors: crates/zed-opt/src/rec_dp/lower_nd.rs
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
 
 /// Maximum total cells evaluated across a `d >= 2` DP box before falling back to recursion.

@@ -3,7 +3,6 @@
 //! Pure boundary utilities (`PortCaps = []`) matching `crates/zed-rt/src/wavefront.rs`.
 
 import codegen.s2_core.bits.{i64_max};
-
 import ds.id.{fill_ints, set_int};
 
 /// Outcome of computing one independent cell inside a wave.

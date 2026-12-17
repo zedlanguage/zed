@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-zir/src/codec_text_lex.rs
 
 import num.float.{CANON_F32_NAN_BITS, CANON_F64_NAN_BITS, CanonF64, canon_f64_from_bits};
-
 import num.float32.{CanonF32, canon_f32_from_bits};
 
 local K = {

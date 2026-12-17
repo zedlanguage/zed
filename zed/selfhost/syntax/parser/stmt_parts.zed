@@ -9,25 +9,15 @@
 //! consumes each token once, so each is linear in the tokens it reads plus its callees.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.token.{Token, TokenKind, tok_describe};
-
 import syntax.ast.{arena_alloc_decl, arena_alloc_stmt};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
-
 import syntax.ast.decl.{PushTarget, Stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.decl_item.{Decl, TestCase};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_ops.{BlockItem};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -44,11 +34,8 @@ import syntax.parser.core_cursor.{
   peek_at,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{finish_delim_item, sync_to_decl, sync_to_delim_item, sync_to_stmt};
-
 import syntax.parser.stmt_lookahead.{is_binder_kind, is_let_sym};
 
 /// Allocates a statement node in the parser's arena.

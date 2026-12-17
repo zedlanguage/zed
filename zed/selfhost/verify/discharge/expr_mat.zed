@@ -5,17 +5,11 @@
 //! `materialize_tuple_domain`) and `crates/zed-verify/src/discharge/rung1.rs` (`advance_odometer`) 1-to-1.
 
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{sym_id};
-
 import verify.discharge.expr_ops.{default_proof_val};
-
 import verify.discharge.types.{BinderDomain};
-
 import verify.discharge.types_ops.{binder_domain_finite_cardinality};
-
 import verify.proof_kernel.expr.{ProofVal};
-
 import zir.arr.{get_int};
 
 /// Result of [materialize_finite_domain], threading `next_index` for parametric shapes.

@@ -2,25 +2,15 @@
 //! `remap_prims`, and `remap_classes`.
 
 import intern.interner.{interner_new};
-
 import kernel.coll_prims.{eval_classes, eval_codec_apply, eval_coll_prim};
-
 import kernel.coll_store.{CollRes, CollStore, coll_store_new};
-
 import kernel.error.{builtin_atoms_from_interner, opt_interner_none};
-
 import kernel.pmap.{pmap_to_entries};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.pseq.{pseq_to_vec};
-
 import kernel.remap_prims.{eval_array_to_family, eval_map_image, eval_map_inverse};
-
 import kernel.value_types.{FamilyEntry, IntRange, ValId, val_bytes, val_get, val_i64, val_range, val_tuple};
-
 import num.int.{int_from_zed};
-
 import num.int.convert.{int_to_i64};
 
 /// Encodes a slice of [ValId] elements (ints or int-tuples) with leading `[tag, len]`.

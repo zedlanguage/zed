@@ -6,41 +6,23 @@
 //! plan attachments.
 
 import zir.ddg_rank.{ValueDdgRank, VersionRank};
-
 import zir.facts.{EdgeFact};
-
 import zir.ffi_meta.{ZirCExport, ZirForeignImport};
-
 import zir.frames.{FrameWindowPlan};
-
 import zir.intrinsics.{IntrinsicId};
-
 import zir.intrinsics_tiers.{CpuTierSpec, IntrinsicTag, TierVariantEntry};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, id_span_in_bounds};
-
 import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
-
 import zir.linalg_ad_meta.{ZirAdSite, ZirLinalgTag};
-
 import zir.par_fork.{DagSchedulePlan, ParForkPlan};
-
 import zir.patch.{PatchPlan, SplicePlan};
-
 import zir.remap.{NodeRemapInfo};
-
 import zir.stream_ir.{StreamPlan};
-
 import zir.theta.{ThetaLoopPlan};
-
 import intern.interner.{SymId, sym_id};
-
 import num.error.{int_dec_str};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{contains_int};
-
 import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
 
 /// Formats a `RegionId` handle as `"r<id>"`.

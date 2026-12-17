@@ -9,15 +9,10 @@
 //! - [sort_placements_by_value] orders placements strictly ascending by `value`.
 
 import ds.id.{set_int};
-
 import opt.placement.input.{empty_value_ddg_rank, sat_add_u64};
-
 import opt.placement.metrics.{NodeMetrics};
-
 import opt.placement.model.{NodePlacement, empty_node_placement};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.ir.{ZirModule};
 
 /// Binary min-heap over `(ready_time, lane)` pairs for deterministic HEFT/LPT lane assignment.

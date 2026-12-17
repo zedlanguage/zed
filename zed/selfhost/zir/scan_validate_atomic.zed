@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/scan_validate.rs (`validate_atomic`, `atomic_declared_carrier`).
 
 import zir.scan_plan.{AtomicCombiner, ScanIdentity};
-
 import zir.scan_types.{ScanScalarCarrier};
-
 import zir.scan_validate_types.{MAX_FSM_STATES, MAX_MATRIX_DIM, ScanError, ValidatedCombinerProps};
-
 import zir.scan_validate_laws.{
   canonical_monoid_identity,
   is_valid_monoid_pair,

@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/pam.rs
 
 import rt.pam.{PamTree};
-
 import rt.pam_balance.{wb_balance_owned};
-
 import rt.pam_monoid.{PamMonoid};
-
 import rt.pam_mutate.{insert_owned};
-
 import rt.pam_node.{alloc_node, node_ref, node_size, release_opt, retain_live_opt};
-
 import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
-
 import rt.pam_types.{PamError, PamOrdFn, PamVal, wb_delta};
 
 /// Joins two WB(3, 2) subtrees [left] and [right] around pivot `(key, val)` in $O(|\log|L| - \log|R|| + 1)$.

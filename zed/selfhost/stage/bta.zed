@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/bta.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{StringInterner};
-
 import stage.bta.digest.{compute_bta_summary_digest};
-
 import stage.bta.reach.{solve_binding_times};
-
 import stage.bta.trick.{admit_finite_domain_tricks};
-
 import stage.bta.types.{BtaConfig, BtaError, BtaSeeds, BtaSummary, trick_consumer_node};
-
 import stage.core_arr.{get_int_or};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Runs strictly iterative $O(V + E)$ RVSDG binding-time reachability, Hint Ceiling / Proof Erasure

@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/where_refine/container.rs
 
 import check.where_refine.normalize_cmp.{RefinedType, refined_is_provably_empty};
-
 import check.where_refine.opaque.{
   ImplicationStore,
   implication_store_implies_nominal,
@@ -15,23 +14,14 @@ import check.where_refine.opaque.{
   opaque_is_top,
   opaque_or,
 };
-
 import check.where_refine.predicate.{E_WHERE_REFINEMENT_UNPROVED};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.product.{idom_is_subset_of, idom_meet};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.print.{format_type};
-
 import types.subtype.{arena_is_subtype, arena_try_is_disjoint};
 
 /// Maximum interval count retained when meeting integer domains.

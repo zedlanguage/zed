@@ -7,7 +7,6 @@
 //! `types.int_set_cover_sweep` so every file stays `<= 450` LOC).
 
 import domains.core_num.{floor_div, int_egcd, lcm_checked, rem_positive};
-
 import types.int_set_cover_sweep.{
   ModResidues,
   SpanCongEntry,

@@ -4,43 +4,26 @@
 //! Mirrors: crates/zed-check/src/elab/lower_as_into_fold_custom.rs
 
 import check.elab.kernel_bridge_step.{KernelLowerer, kernel_lowerer_new};
-
 import check.elab.lower_as_into_fold_custom.{
   alloc_indexed_get,
   assemble_kernel_key_slice,
   wrap_custom_kernel_folds,
 };
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_lowerer_new};
-
 import check.elab.lower_local_decl.local_method.{enter_kernel_local_method, enter_zir_local_method};
-
 import check.s4_core.typed_unit.{typed_unit_new};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import kernel.term.{term_alloc_spanned, term_get};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId, DefInfo, ScopeId, UnitId};
-
 import resolve.overload_arena.{OverloadArena};
-
 import resolve.unit_exports.{unit_exports_new};
-
 import resolve.walk_tables.{ResolutionTables};
-
 import span.types.{BytePos, FileId, Span, span_new};
-
 import syntax.ast.{AstArena, arena_alloc_decl, arena_alloc_expr, arena_new};
-
 import syntax.ast.decl_item.{DeclMethod};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena.{ty_arena_new};
 
 /// Builds a minimal `ResolvedUnit` with [defs] and [decl_defs].

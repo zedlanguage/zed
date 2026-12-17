@@ -5,17 +5,11 @@
 //! Mirrors: crates/zed-stage/src/rt_compile.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import stage.bta.types.{BtaSeeds};
-
 import stage.core_types.{ResidualZir, SpecArg};
-
 import stage.memo.{MixResidualCache};
-
 import stage.rt_compile.admit.{hash_bta_seeds};
-
 import stage.rt_compile.cache.{
   EvictionPolicy,
   RtCompileCache,
@@ -24,7 +18,6 @@ import stage.rt_compile.cache.{
   estimate_residual_bytes,
   rt_cache_new,
 };
-
 import stage.rt_compile.futamura.{
   CompilerGeneratorHandle,
   SecondProjectionRequest,
@@ -34,7 +27,6 @@ import stage.rt_compile.futamura.{
   rt_compile_third_projection,
   staged_compiler_compile_program,
 };
-
 import stage.rt_compile.policy.{
   CompileCapabilityGrant,
   RtCompileConfig,
@@ -42,9 +34,7 @@ import stage.rt_compile.policy.{
   StaticInput,
   rt_compile_config_default,
 };
-
 import stage.rt_compile.project.{RtCompileOutcome, RtCompileRequest, project_rt_compile};
-
 import zir.ir_ids.{FuncId};
 
 /// Re-exports 1st Futamura runtime `compile` projection.

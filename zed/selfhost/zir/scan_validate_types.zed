@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/scan_validate.rs (`ScanError`, `ValidatedCombinerProps`, limits).
 
 import hash.digest.{Digest};
-
 import zir.error.{ZirError};
-
 import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
-
 import zir.scan_plan.{ScanIdentity};
 
 /// Inclusive upper bound on the state count of a finite-state image table.

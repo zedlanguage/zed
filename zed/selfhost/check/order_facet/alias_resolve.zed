@@ -12,33 +12,19 @@ import check.order_facet.alias_resolve_a.{
   seed_alias_worklist,
   sentinel_cap_node_meta,
 };
-
 import check.order_facet.capability.{builtin_ambient_capability};
-
 import check.order_facet.capability_a.{capability_summary_has_capability};
-
 import check.order_facet.nonblocking.{NonblockingStatus, is_blocking_builtin_name, nonblocking_join};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
-
 import check.shared_s1.typed_ctx.{resolved_expr_lookup, resolved_overload_candidates};
-
 import ds.graph.{DiGraph, digraph_successors};
-
 import ds.id.{NodeId};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.manifest_model.{Capability};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Resolves all collected alias chains in strictly linear `$O(N + E)` time via reverse-dep worklist.

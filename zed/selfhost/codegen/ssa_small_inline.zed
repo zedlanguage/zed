@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_small_inline.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   box_to_word_ir,
@@ -17,7 +16,6 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import rt.word_atoms.{tag_int, tag_small_bytes, tag_small_str};
 
 /// Maximum inline byte capacity for `SmallString` and `SmallBytes` (`14`).

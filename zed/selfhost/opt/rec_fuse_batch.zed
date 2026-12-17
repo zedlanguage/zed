@@ -10,7 +10,6 @@
 //! - Never fuses two `#mayFailPure` stages (preserving exact short-circuit failure-atom order).
 
 import intern.interner.{StringInterner, sym_id_eq};
-
 import opt.rec_fuse.analyze_core.{
   AnalyzeIdx,
   DeforestCand,
@@ -21,27 +20,16 @@ import opt.rec_fuse.analyze_core.{
   opt_fold_none,
   opt_trmc_none,
 };
-
 import opt.rec_fuse.analyze_helpers.{topo_nodes};
-
 import opt.rec_fuse.order.{OptCallerOrder, intervening_order_ok, opt_caller_order_new};
-
 import opt.rec_fuse.types.{RecFuseConfig};
-
 import opt.rec_fuse.zir_ops.{rf_empty_func, rf_empty_node, rf_empty_val_def, rf_node_inputs};
-
 import opt.rec_fuse_analyze_effects.{is_strictly_forced_in_region};
-
 import opt.rec_fuse_analyze_reindex.{match_reindex_map_at};
-
 import opt.rec_fuse_analyze_stream.{match_theta_stream_at};
-
 import opt.rec_fuse_batch_trmc.{match_trmc_stage_at};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Accumulator state threaded through same-caller batch collection passes.

@@ -6,25 +6,15 @@
 //! `crates/zed-resolve/src/walk_unused.rs` 1-to-1, plus `DotBindMeta` and refinement side-table lookups.
 
 import resolve.deps.arr.{get_int, set_int_at};
-
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.ast_decl.{AckTarget, AstStructLaw, DotBindMeta};
-
 import resolve.deps.ast_ops.{AstParam, AstTypeParamDecl, BindTarget};
-
 import resolve.deps.ast_stmt.{AstBracketRefineItem, AstTypeWhereRefine};
-
 import resolve.deps.intern.{StringInterner, SymId};
-
 import resolve.model.{DefId, Resolution, ScopeKind, UnitId};
-
 import resolve.model_err.{ResolveError};
-
 import resolve.scopes_types.{LexicalEnv};
-
 import resolve.units.{UnitGraph};
-
 import span.types.{Span, span_synthetic};
 
 /// Returns the maximum number of typo suggestions emitted per unresolved symbol.

@@ -4,11 +4,8 @@
 //! 36 `ZirError` variants and all 14 `CodecError` variants. The `Display` renderers live in `zir.error_show`.
 
 import zir.facts.{ValueRepr};
-
 import zir.ir.{RegionKind};
-
 import intern.interner.{SymId};
-
 import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
 
 /// Structural validation errors for legacy `ZirGraph` and canonical `ZirModule`.

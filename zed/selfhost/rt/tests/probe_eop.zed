@@ -9,7 +9,6 @@ import rt.cancel_group.{
   cancel_group_on_interrupt,
   cancel_group_race_virtual,
 };
-
 import rt.sync_ref.{
   UpdaterEffectContract,
   contract_is_pure,
@@ -22,7 +21,6 @@ import rt.sync_ref.{
   sync_ref_new,
   sync_ref_update_pure,
 };
-
 import rt.test_aspect.{
   TestAspectCtx,
   splitmix64_mix,
@@ -32,7 +30,6 @@ import rt.test_aspect.{
   test_aspect_runner_new,
   test_aspect_with,
 };
-
 import rt.test_clock.{
   default_hang_poll_threshold,
   test_clock_adjust_ms,

@@ -11,9 +11,7 @@
 //!   `ZED_RT_ASSERT_UNIQUE` poison hook (`call $zed_rt_assert_unique`).
 
 import consts.{WASM_OP, WASM_VAL};
-
 import leb128.{get_byte, push_sleb_unchecked, push_uleb_unchecked};
-
 import sections.{BLOCK_VOID};
 
 // --- 1. Imported Function Indices & Opcode Constants ---

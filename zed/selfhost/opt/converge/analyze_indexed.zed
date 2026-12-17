@@ -7,7 +7,6 @@
 //! - A match is reported only when the outer `#gamma`, map seed, and `ThetaBody` all verify.
 
 import opt.converge.analyze_indexed_body.{extract_map_get, verify_indexed_theta_body};
-
 import opt.converge.analyze_util.{
   def_of,
   find_pos,
@@ -19,15 +18,10 @@ import opt.converge.analyze_util.{
   resolve_in_region,
   single_result,
 };
-
 import opt.converge.types.{FixpointMatch, ModuleSummary, fixpoint_match_none};
-
 import opt.laws.op_mask.{edge_fact_of, region_slice_arr};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{Region, ZirModule};
 
 /// Verifies the initial map seed of an indexed ancestor loop and extracts initial state `cur_param_vid`.

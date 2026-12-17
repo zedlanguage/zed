@@ -11,7 +11,6 @@ import zir.validate_ports.type_check_ext.{
   solver_is_pair_state_err,
   solver_is_slot_ty_mismatch,
 };
-
 import zir.validate_ports.types.{
   MSG_BAD_IN,
   MSG_BAD_OUT,
@@ -21,19 +20,12 @@ import zir.validate_ports.types.{
   is_root_unit_const,
   port_err,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.error.{ZirError};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{Region, zir_edge_fact, zir_region_pool_slice};
-
 import zir.par_fork_io.{par_node_fwd_inputs};
-
 import zir.ir_ops.{IdSpan, NodeKind};
 
 /// Checks a `#gamma` or `#parBool` node: a gamma predicate must not be a state token, and each branch must

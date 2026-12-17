@@ -7,17 +7,11 @@
 //! Computes the undirected value-flow adjacency graph and hard-escape table in `O(V + E)` time.
 
 import intern.interner.{sym_id};
-
 import verify.memory_plan_arena_tree.{VerifyRegionIndex, arena_def_node, arena_def_region};
-
 import zir.ir.{ValueDef, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, PrimOp};
-
 import zir.memory_plan_ops.{escapes_container_elements, is_fresh_alloc_prim, is_linear_cow_mutator};
-
 import zir.rc_model.{ModuleRcPlan, node_rc_ops_empty};
 
 /// Returns `true` iff [op] stores, aliases, or projects heap-valued elements between inputs and outputs.

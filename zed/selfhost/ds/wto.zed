@@ -6,13 +6,9 @@
 //! and provides strictly iterative `wto_flatten_into`, `wto_eq`, and `wto_debug`.
 
 import ds.error.{DsError, ds_error_node_out_of_bounds};
-
 import ds.graph.{DiGraph, digraph_node_count};
-
 import ds.id.{NodeId, fill_ints, int_to_str, set_int};
-
 import ds.wto_dfs.{DfsForest, dfs_builder_new, dfs_finish, dfs_visit_root};
-
 import ds.wto_nest.{loop_nest_new, loop_nest_process_header};
 
 /// Element of a hierarchical Weak Topological Ordering.

@@ -5,9 +5,7 @@
 //! operations from `crates/zed-domains/src/{congruence,product}.rs`.
 
 import domains.injective.bit_swizzle_eval.{OptInt, opt_int_none, opt_int_some};
-
 import domains.injective.eval.{OptIntPair, opt_int_pair_none, pick_int_in_domain};
-
 import domains.shapes.ext_dom.{
   Bound,
   DomainRefusal,
@@ -24,7 +22,6 @@ import domains.shapes.ext_dom.{
   iv_sub,
   refusal_modulus_overflow,
 };
-
 import domains.shapes.ext_dom_int.{
   Congruence,
   IntDomain,
@@ -35,7 +32,6 @@ import domains.shapes.ext_dom_int.{
   idom_reduce,
   opt_fset_none,
 };
-
 import domains.units.ext_num.{ceil_div, egcd, floor_div, gcd, lcm_checked, rem_euclid};
 
 /// Active linear piecewise branch $a \cdot k + b$ restricted to its non-empty source domain [dom], together

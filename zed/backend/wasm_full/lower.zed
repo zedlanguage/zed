@@ -6,9 +6,7 @@
 //! (`0x0E`) switches, and `@cryptosafe` branchless `select`.
 
 import consts.{WASM_EXT, WASM_OP, WASM_TY, ZED_STD_GC_TYPE_COUNT};
-
 import leb128.{append_bytes, get_byte, push_uleb_unchecked, set_byte};
-
 import lower_bigint.{
   WASM_BI_EXTRA_TYPE_COUNT,
   WASM_BI_IMPORT_FN_COUNT,
@@ -20,15 +18,10 @@ import lower_bigint.{
   module_has_checked_int,
   zir_op_is_checked_int,
 };
-
 import lower_ir.{LowerErr, ZIR_OP, ZirFunc, ZirModule, zb_finish, zb_new};
-
 import lower_ops.{lower_one_op};
-
 import lower_validate.{validate_zir_module_strict};
-
 import superopt_peephole.{superopt_zir_func};
-
 import sections.{
   BLOCK_VOID,
   VAL_I64,
@@ -44,7 +37,6 @@ import sections.{
   encode_export_entry,
   wasm_core_header,
 };
-
 import wasmgc.{GC_REF_NULL, emit_zed_std_gc_rec_group};
 
 /// Structured lowering control-flow frame tag: `block` or `loop`.

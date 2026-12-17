@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_replay.rs
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import verify.fuse_check.zir_eq.{func_def_empty, region_empty};
-
 import verify.rec_fuse_check_builder.{
   VerifyCloneScratch,
   emitter_begin_function,
@@ -20,9 +16,7 @@ import verify.rec_fuse_check_builder.{
   scratch_new,
   scratch_set_r,
 };
-
 import verify.rec_fuse_check_codec.{default_rec_fuse_step};
-
 import verify.rec_fuse_check_emit.{
   bind_vmap_pairs,
   clone_node_iterative,
@@ -30,19 +24,14 @@ import verify.rec_fuse_check_emit.{
   param_specs_for_vals,
   topo_nodes,
 };
-
 import verify.rec_fuse_check_emit_meta.{check_single_func_signature, finalize_func_patch};
-
 import verify.rec_fuse_check_hash.{
   RecFuseModuleHasher,
   rec_fuse_module_hasher_new,
   rec_fuse_module_hasher_update_func,
 };
-
 import verify.rec_fuse_check_precond.{OptCallerOrder, PrecondCtx, compute_func_impure_mask};
-
 import verify.rec_fuse_check_replay_sites.{SiteEntry, build_caller_order, emit_site, verify_batch_plans};
-
 import verify.rec_fuse_check_splice.{
   FuncNodeFenwick,
   compute_func_node_counts,
@@ -54,15 +43,10 @@ import verify.rec_fuse_check_splice.{
   fenwick_set,
   splice_func_patch,
 };
-
 import verify.rec_fuse_check_splice_append.{SpliceIndexState};
-
 import verify.rec_fuse_check_types.{RecFuseCheckError, RecFuseStep, err_witness, rec_fuse_witness_caller};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 /// Persistent incremental replay state executing `k` steps in `O((V + E) log F)` total time.

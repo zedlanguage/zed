@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/taint/outer_calls.rs
 
 import check.taint.closure_env_map.{OuterParamFnCallArg};
-
 import check.taint.env_arena_a.{
   ClosureEnvArena,
   EnvId,
@@ -15,20 +14,15 @@ import check.taint.env_arena_a.{
   env_id_is_empty,
   mapped_arg_slot_plain,
 };
-
 import check.taint.lattice_a.{taint_set_clean};
-
 import check.taint.outer_calls_b.{resolve_outer_env_captures};
-
 import check.taint.param_mask.{
   outer_captures_join,
   outer_captures_split_for_caller,
   param_mask_bits,
   param_mask_union,
 };
-
 import check.taint.transfer_a.{taint_val_clean, taint_val_from_set, taint_val_join};
-
 import span.types.{Span};
 
 /// Instantiates a recorded `OuterParamFnCallArg` against [callee_slots] and optional captured [env].

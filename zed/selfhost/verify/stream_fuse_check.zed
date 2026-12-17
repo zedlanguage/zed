@@ -8,17 +8,13 @@
 //! `zir.stream_ir*` without any duplicated stream-IR definitions.
 
 import hash.digest.{Digest};
-
 import verify.stream_fuse_check_codec.{
   compute_stream_fuse_cert_digest,
   compute_stream_fuse_step_digest,
   encode_stream_fuse_cert,
 };
-
 import verify.stream_fuse_check_codec_dec.{DecodeStreamFuseCertRes, decode_stream_fuse_cert};
-
 import verify.stream_fuse_check_replay.{verify_stream_fuse_cert};
-
 import verify.stream_fuse_check_types.{
   StreamFuseCert,
   StreamFuseStepKind,
@@ -30,9 +26,7 @@ import verify.stream_fuse_check_types.{
   stream_fuse_step_hash_tag,
   stream_fuse_step_kind_phase_order,
 };
-
 import zir.stream_ir.{ArrangementKey, OrderTag, StreamIrError, StreamPlan, WaveScopeDepth};
-
 import zir.stream_ir_hash.{
   arrangement_key_hash_tag,
   compute_arrangement_key,
@@ -40,9 +34,7 @@ import zir.stream_ir_hash.{
   compute_stream_plan_digest,
   stream_ir_hash_tag,
 };
-
 import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect, stream_default_overflow_atom};
-
 import zir.stream_ir_validate.{validate_stream_plan};
 
 /// Result of [sf_validate_plan].

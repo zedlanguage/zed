@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/store_schema/migration_checks.rs
 
 import check.store_schema.migration_plan.{IndexedPlan};
-
 import check.store_schema.types.{
   MigrationChange,
   StoreColumnSpec,
@@ -17,13 +16,9 @@ import check.store_schema.types.{
   sym_name,
   validated_schema_column,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
-
 import types.arena_node.{TypeArena};
 
 /// Verifies primary-key stability or explicit `RebuildPrimaryKey` transform.

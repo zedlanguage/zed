@@ -5,7 +5,6 @@
 //! Implements the `ReplayIndex` data structure, $O(1)$ lookup methods, and raw table-building passes.
 
 import ds.id.{fill_ints, set_int};
-
 import verify.law_replay.keypath.{
   ReplayPurityCache,
   child_regions_of_node,
@@ -14,17 +13,11 @@ import verify.law_replay.keypath.{
   purity_cache_empty,
   value_keypath_empty,
 };
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Read-only $O(V + E)$ structural index built once over `before` per step mirroring `ReplayIndex`.

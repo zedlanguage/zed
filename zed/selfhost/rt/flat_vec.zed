@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/flat_vec.rs
 
 import rt.heap.{heap_alloc_raw, heap_bump_reuse_count, heap_header, heap_release_live, heap_retain_live};
-
 import rt.heap_raw.{
   HeapSlot,
   RtHeap,
@@ -12,7 +11,6 @@ import rt.heap_raw.{
   len_to_u32,
   rc_header_new,
 };
-
 import rt.heap_tags.{
   RtError,
   header_size,
@@ -21,11 +19,8 @@ import rt.heap_tags.{
   rt_err_out_of_bounds,
   rt_err_tag_mismatch,
 };
-
 import rt.pvec.{heap_alloc_pvec};
-
 import rt.word.{Word, word_int, word_is_scalar};
-
 import rt.word_atoms.{canon_nan_bits, i64_to_u64_bits, mask_u64, tag_f64, tag_int, u32_max};
 
 /// Byte offset of element `0` inside a flat unboxed array (`24`, immediately after `RcHeader`).

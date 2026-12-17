@@ -12,7 +12,6 @@ import driver.s1_core.text.{
   str_split_once,
   str_trim,
 };
-
 import ds.id.{fill_bools};
 
 /// Number of inline emphasis/strike delimiter slots (`*`, `**`, `_`, `__`, `~~`).

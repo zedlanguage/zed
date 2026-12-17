@@ -10,45 +10,30 @@ import check.arrow_names.sites.{
   record_inferred_fn_ret_shape,
   set_expected_fn_ret_shape,
 };
-
 import check.env.{type_env_bind_scope_sym, type_env_binder_def, type_env_set_active_fn_def};
-
 import check.env.tx_ops.{type_env_begin_tx, type_env_rollback_branch_narrowings, type_env_set_def_type};
-
 import check.facet_wire.{check_typed_unit_facets};
-
 import check.facet_wire.user_facets.{register_user_facet_decl_type};
-
 import check.failure.{CheckExpectation, check_subtype_with_repairs};
-
 import check.infer.{check_expr_iter};
-
 import check.infer_ctrl.{bind_targets_to_type};
-
 import check.infer_ctrl.wild.{check_top_level_discard_atoms};
-
 import check.infer_decl.order.{
   emit_value_cycle_diag,
   invalidate_overload_cache,
   is_value_bind_decl,
   order_top_decls_sccs,
 };
-
 import check.infer_decl.spec_decls.{check_unit_spec_decls, lower_all_interfaces, lower_params};
-
 import check.infer_local_decl.prepass.{check_local_callable_defaults_with};
-
 import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.decl_prepass.{
   decl_index_ufcs_table,
   decl_register_structs_and_aliases,
   decl_resolve_receiver_ty,
   decl_seed_patch_keywords,
 };
-
 import check.s5a_core.env_ops.{type_env_into_typed_unit, type_env_new, unwrap_annotated_decl};
-
 import check.s5a_core.types.{
   CheckInputs,
   CheckMode,
@@ -59,35 +44,22 @@ import check.s5a_core.types.{
   TypeEnv,
   TypedUnit,
 };
-
 import check.s5a_core.types_aux.{AstTypeId, CheckConfig};
-
 import check.s5a_core.types_ops.{check_config_default, fn_context_default, resolved_view_decl_def};
-
 import check.typed_holes.{record_type_hole};
-
 import check.typed_holes.scan.{
   finalize_unrecorded_type_holes,
   resolve_callable_ret_ann,
   resolve_top_bind_ann,
 };
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr_span, arena_type_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_ctors.{arena_func};
-
 import types.arena_node.{TypeId};
 
 /// Checks a complete parsed and resolved compilation unit using default `CheckConfig`.

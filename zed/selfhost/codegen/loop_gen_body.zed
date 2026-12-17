@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-codegen/src/loop_gen_body.rs
 
 import codegen.s2_core.error.{CodegenError};
-
 import codegen.s2_core.wavefront.{DpDep2D, SkewSchedule2D, StencilDep1D, StencilHalo1D, WavefrontError};
-
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId};
-
 import zir.patch.{PatchTargetKind};
-
 import zir.patch_validate.error.{PatchPlanError};
-
 import zir.theta_validate.{ThetaError};
 
 /// Domain-separation version tag for `LoopGenPlan` BLAKE3 digests.

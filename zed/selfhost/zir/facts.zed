@@ -5,9 +5,7 @@
 //! LOC.
 
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
-
 import zir.ir_ids.{RegionId};
 
 /// Runtime representation classification for Perceus RC planning.

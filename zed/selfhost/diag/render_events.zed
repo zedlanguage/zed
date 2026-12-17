@@ -5,9 +5,7 @@
 //! multi-line labels stay strictly linear in label count (`A1-05`/`C1-09`).
 
 import diag.model.{Label};
-
 import span.source_file.{SourceFile};
-
 import span.types.{LineCol};
 
 local K = {

@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/pvec.rs
 
 import rt.heap.{heap_bump_reuse_count, heap_header, heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{heap_is_unique_ptr, heap_write_pvec_root};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr};
-
 import rt.heap_tags.{RtErr, RtError, rt_err_out_of_bounds};
-
 import rt.pvec.chunk_ops_ext.{pvec_set_chunk_tree};
-
 import rt.pvec.lazy_flat.{lazy_flat_set, pvec_mode_lazy_flat};
-
 import rt.pvec_node.{
   PVecTarget,
   heap_alloc_pvec_root_raw,
@@ -24,7 +18,6 @@ import rt.pvec_node.{
   pvec_replace_node_slot_in_place,
   pvec_tail_offset,
 };
-
 import rt.word.{Word, word_is_scalar};
 
 /// Updates element [idx] of persistent vector [old] to [val].

@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/effects/graph.rs
 
 import check.effects.annotate.{annotate_all_expr_effects, stmt_push_is_keypath};
-
 import check.effects.collect.{collect_nodes_and_ports};
-
 import check.effects.collect_edges.{add_call_effect_edges};
-
 import check.effects.dead_branch.{finalize_dead_branches};
-
 import check.effects.dead_types.{DeadBranchTable};
-
 import check.effects.facts.{direct_expr_facts};
-
 import check.effects.facts_helpers.{stmt_direct_push_grant};
-
 import check.effects.graph_types.{GraphBuild, SolvedNodes, gb_new, gb_resolve_callable_targets};
-
 import check.effects.params.{compute_called_params};
-
 import check.effects.pruned_writes.{compute_pruned_writes};
-
 import check.effects.types.{
   EffectTable,
   ExternalEffects,
@@ -34,11 +24,8 @@ import check.effects.types.{
   fact_summary_empty,
   fact_summary_join,
 };
-
 import check.effects.walk.{collect_live_body_items, stmt_is_non_primed_push};
-
 import check.s3_core.env.{CheckEnv, ResolvedView};
-
 import ds.graph.{
   DiGraph,
   DiGraphBuilder,
@@ -47,15 +34,10 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Updates `xs[idx]` in place (`RC=1` safe) for `[ExternalEffects]`.

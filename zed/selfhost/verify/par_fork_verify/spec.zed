@@ -6,27 +6,16 @@
 //! `CancelOnFalse`/`CancelOnTrue` nodes.
 
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_remove, bitset_with_capacity};
-
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.codec_int.{safe_shl};
-
 import verify.par_fork_verify.crypto_taint.{push_child_regions};
-
 import verify.par_fork_verify.spec_primitives.{check_speculative_prim, spec_arm_err};
-
 import verify.par_fork_verify.types.{ParForkVerifyError};
-
 import zir.arr.{get_int};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PrimOp};
 
 /// Explicit DFS traversal frame mirroring `spec.rs::SpecFrame`.

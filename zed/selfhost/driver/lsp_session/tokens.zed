@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-driver/src/lsp_session/tokens.rs
 
 import driver.agent_handles.{DeclEntry};
-
 import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-
 import span.source_file.{SourceFile};
-
 import span.types.{byte_pos_new, file_id_new};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.token.{TokenKind};
 
 /// UTF-8 byte thresholds for UTF-16 code-unit counting.

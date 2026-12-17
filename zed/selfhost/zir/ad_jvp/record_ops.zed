@@ -7,21 +7,13 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/struct_ops.rs.
 
 import zir.ad_jvp.carrier.{tangent_zir_type};
-
 import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty, jb_expect_1, jb_expect_2, jb_latch_err};
-
 import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_lookup_dual};
-
 import zir.ad_jvp.types.{JvpError, MalformedOperandErr};
-
 import zir.ad_jvp.zero.{lookup_const_val, materialize_tangent};
-
 import zir.facts.{EdgeFact, ZirRecordField, ZirType};
-
 import zir.ir.{zir_edge_fact};
-
 import intern.interner.{SymId, sym_id};
-
 import span.types.{Span};
 
 /// Fallible symbol-ID extraction result for `RecordMake` key operands.

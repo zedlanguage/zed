@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_dbsp.rs
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -17,9 +16,7 @@ import codegen.s3_core.clif_ir.{
   ir_module_declare_func,
   unbox_from_word_ir,
 };
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Declared `IrModule` handles for DBSP C-ABI runtime entrypoints.

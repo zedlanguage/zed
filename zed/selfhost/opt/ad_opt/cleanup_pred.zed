@@ -11,21 +11,13 @@
 //! - [is_const_one] recognizes `1.0`, `1.0f32`, exact `1/1`, and `1`.
 
 import intern.interner.{sym_id};
-
 import num.float.{F32_SIGN_MASK, F64_SIGN_MASK, canon_f64_to_bits};
-
 import num.float32.{canon_f32_to_bits};
-
 import num.rat.{rat_eq, rat_is_zero, rat_neg, rat_one};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ops.{ConstVal};
 
 /// Returns `true` iff values [a] and [b] in [src] carry identical static `ZirType`s.

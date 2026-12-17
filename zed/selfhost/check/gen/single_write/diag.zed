@@ -4,15 +4,12 @@
 //! Mirrors: crates/zed-check/src/gen/single_write/diag.rs
 
 import check.gen.single_write.lattice.{ConflictWitness, display_var_name};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_push_diag};
-
 import diag.dot_assign_repairs.{
   E_DUPLICATE_NEXT_STATE_ASSIGN,
   W_REDUNDANT_SELF_NEXT_ASSIGN,
   repair_remove_redundant_self_next_assign,
 };
-
 import diag.model.{
   DiagDoc,
   Label,
@@ -23,17 +20,11 @@ import diag.model.{
   diag_with_repair,
   diag_with_secondary_label,
 };
-
 import diag.repair.{RepairOption, TextEdit, repair_apply, repair_multi, repair_single, repair_with_safety};
-
 import intern.interner.{SymId};
-
 import span.source_file.{utf8_byte_slice};
-
 import span.types.{BytePos, Span, span_eq, span_new};
-
 import syntax.ast.{AstArena, arena_decl, arena_stmt};
-
 import syntax.ast.ids.{StmtId};
 
 /// ASCII byte for right brace (`}`).

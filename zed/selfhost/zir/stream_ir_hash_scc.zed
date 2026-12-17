@@ -10,26 +10,18 @@
 //! Mirrors: crates/zed-zir/src/stream_ir_hash_scc.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.stream_ir.{StreamPlan, StreamStage, stage_inputs};
-
 import zir.stream_ir_hash_ops.{
   ops_hash_acyclic_stage,
   ops_write_kind_payload,
   ops_write_stage_header,
   zero_digest,
 };
-
 import zir.stream_ir_hash_scc_dep.{compute_dep_sccs_topo};
-
 import zir.stream_ir_hash_part.{PartitionState, partition_from_init, partition_refine};
-
 import zir.stream_ir_hash_sort.{CanonEdge, SccInEdges, SccOutEdge, sort_canon_edges};
-
 import ds.id.{NodeId, fill_ints, node_id, set_int};
-
 import zir.arr.{get_int};
 
 /// Domain tag for per-vertex initial SCC digests before 1-WL refinement.

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-syntax/src/format/ty_pat.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{arena_pat, arena_ty};
-
 import syntax.ast.expr_ops.{RangeKind, range_kind_as_str};
-
 import syntax.ast.ids.{ExprId, PatId, TypeId};
-
 import syntax.ast.side_bimap.{arena_is_bimap_type};
-
 import syntax.ast.side.{
   arena_array_type_dims,
   arena_arrow_domain_upper,
@@ -21,13 +16,9 @@ import syntax.ast.side.{
   arena_type_facets,
   arena_type_matching_grammar,
 };
-
 import syntax.ast.ty_pat.{ArrowParam, PatField, ShapeDim, TypeBound, TypeFacet, TypeField};
-
 import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
-
 import syntax.format.canon_pat.{is_wild_atom_pat};
-
 import syntax.format.fmt_core.{
   Fmt,
   fmt_push_call_args_with,
@@ -40,9 +31,7 @@ import syntax.format.fmt_core.{
   fmt_push_ty,
   fmt_push_type_args,
 };
-
 import syntax.format.gen.{fmt_expand_ty_bracket_refines, fmt_push_range_item};
-
 import syntax.format.prec_const.{
   prec_add,
   prec_or,
@@ -53,7 +42,6 @@ import syntax.format.prec_const.{
   tprec_postfix,
   tprec_union,
 };
-
 import syntax.format.ty_helpers.{interval_union_base, ty_prec_of};
 
 /// Pushes `(binder: ` prefixes for parenthesized `where` refinements in outer-to-inner order.

@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-zir/src/par_fork_validate.rs
 
 import zir.ddg_rank.{VersionRank};
-
 import zir.error.{ZirError};
-
 import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
-
 import zir.par_fork.{
   DagChunkMeta,
   DagInputSource,
@@ -24,16 +20,13 @@ import zir.par_fork.{
   fork_mode_is_parallel,
   work_quantum_zero,
 };
-
 import zir.par_fork_io_dag.{
   bitset_has,
   check_dag_version_rank_order,
   plan_err,
   validate_dag_acyclic_and_transitive_reduced,
 };
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_new, bitset_with_capacity};
-
 import zir.ir_ids.{RegionId};
 
 /// Returns a sentinel [DagChunkMeta] for bounds-checked indexing fallbacks.

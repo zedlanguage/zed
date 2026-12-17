@@ -4,7 +4,6 @@
 //! [CertError] variant and exact error byte offset.
 
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Reader,
   reader_byte,
@@ -17,19 +16,12 @@ import verify.codec.{
   reader_offset,
   reader_u32v,
 };
-
 import verify.fptaylor.cert_enc.{FpTaylorCert, InputDomainEntry, kind_fptaylor_cert};
-
 import verify.fptaylor.format.{FixedFormat, FpFormat, fixed_format_is_valid};
-
 import verify.fptaylor.interval_base.{RatInterval, rat_iv_new};
-
 import verify.fptaylor.model.{BothBudget, ErrorBudget, OptRat};
-
 import hash.digest.{Digest};
-
 import num.rat.{Rat};
-
 import verify.codec_int.{rat_den_zed, rat_new_zed, rat_num_zed};
 
 /// Maximum unsigned 16-bit integer value.

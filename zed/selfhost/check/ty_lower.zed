@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/ty_lower.rs
 
 import check.lit.{lower_bounded_arrow, lower_builtin_type_name, parse_float_singleton, parse_int_lexeme};
-
 import check.lit.range.{RangeSpec, lower_range_refinement};
-
 import check.prelude_seed.{lower_prelude_named_type};
-
 import check.s5b_core.env.{TypeEnv, env_push_diag, split_tids_tail};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_ty, arena_type_span};
-
 import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.side.{arena_arrow_domain_upper};
-
 import syntax.ast.ty_pat.{ArrowParam, Type, TypeArg, TypeField};
-
 import types.arena_ctors.{
   arena_array,
   arena_atom,
@@ -43,11 +29,8 @@ import types.arena_ctors.{
   arena_set,
   arena_tuple,
 };
-
 import types.arena_node.{RecordField, TypeId, arena_bool_lit};
-
 import types.arena_ops.{ty_diff, ty_inter, ty_neg, ty_union};
-
 import types.record.{rec_open};
 
 /// Diagnostic code for unknown or cyclic type names.

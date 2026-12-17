@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-driver/src/agent_edit_param.rs
 
 import driver.agent_ast_walk.{collect_decl_exprs_iter};
-
 import driver.agent_handles.{DeclEntry, decl_entry_sentinel, resolve_handle, unwrap_annotated};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.sort.{ByteEdit, push_valid_edit};
-
 import driver.s1_core.text.{
   bytes_find_byte_from,
   bytes_rfind_byte,
@@ -22,17 +18,11 @@ import driver.s1_core.text.{
   str_trim,
   str_trim_start,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.model.{DefInfo, OverloadSet, Resolution};
-
 import span.types.{Span, byte_pos_new, span_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
 
 /// ASCII delimiter byte constants for method dot and parameter list closing parenthesis.

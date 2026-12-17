@@ -18,9 +18,7 @@ import driver.doc_site.markdown_ops.{
   try_fenced_code,
   try_gfm_table,
 };
-
 import driver.doc_site.md_inline.{parse_inlines};
-
 import driver.s1_core.text.{str_join, str_split_lines, str_starts_with, str_trim};
 
 /// Iterative block frame kind.

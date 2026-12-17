@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-driver/src/middle_end/guard.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.middle_end.reactive_pass.{ReactivePassStats, reactive_pass_stats_default};
-
 import driver.s2_core.types.{DriverError};
-
 import hash.digest.{Digest, digest_zero};
-
 import resolve.deps.text.{int_to_str};
-
 import verify.grade.{Grade};
-
 import zir.error_show.{zir_error_show};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
-
 import zir.linalg_ad_meta.{ZirAdSite};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
 
 /// Optimization level of the driver middle end (`zed_driver::MiddleEndLevel`).

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/typed_holes/scan.rs
 
 import check.s5a_core.types_aux.{AstTypeId};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm, Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Pushes child type handles of one statement [sid] onto `decl_stack`, `expr_stack`, and `out`.

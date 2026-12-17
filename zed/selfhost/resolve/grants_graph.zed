@@ -9,29 +9,17 @@
 //! Rust's `DenseMap<DefId, DeclNode>` is `Map(int, DeclNode)` keyed by `DefId.raw`.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast_ops.{AstAnnot};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.deps.text.{str_join};
-
 import resolve.grants_caps_base.{collect_annot_caps, decl_display_name, decl_is_local, unwrap_decl_annots};
-
 import resolve.grants_model.{DeclNode, DirectCapabilityUse, UnitGrantInput, dummy_unit_grant_input};
-
 import resolve.grants_scan.{collect_decl_subtree};
-
 import resolve.lookup.{ResolvedWorkspace};
-
 import resolve.lookup_tables.{lookup_decl_all_defs, lookup_decl_def};
-
 import resolve.model.{DefId, UnitId};
-
 import resolve.scopes_types.{dummy_def_info};
-
 import resolve.walk_tables.{UnitResolution};
-
 import span.types.{span_synthetic};
 
 /// Per-unit `(decl_name, use)` capability demands of declarations that bind no definition, indexed by

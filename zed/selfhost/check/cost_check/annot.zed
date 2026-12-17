@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/cost_check/annot.rs
 
 import check.cost_check.annot_expr.{SizeScope, eval_cost_expr};
-
 import check.cost_check.diag.{
   CostBareInfo,
   CostClaim,
@@ -15,19 +14,12 @@ import check.cost_check.diag.{
   ParsedFnCostClaims,
   parsed_fn_cost_claims_default,
 };
-
 import check.cost_check.units.{detect_time_unit, extract_str_lit, parse_exact_byte_bound, render_expr_brief};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Scans top-level declarations for unit-level `@cost(#required);` annotations.

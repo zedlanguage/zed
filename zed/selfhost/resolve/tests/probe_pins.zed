@@ -2,15 +2,10 @@
 //! package byte hashing.
 
 import resolve.deps.text.{int_to_str};
-
 import resolve.pins.{pin_file_format_canonical, pin_file_parse};
-
 import resolve.pins_hash.{PackageByteEntry, hash_package_byte_entries};
-
 import resolve.pins_model.{PinParseError, parse_strict_lowercase_hex, pin_kind_as_str};
-
 import resolve.tests.util.{sp_text, text_checksum};
-
 import span.types.{file_id_new, span_synthetic};
 
 /// Renders one pin parse error with all its fields.

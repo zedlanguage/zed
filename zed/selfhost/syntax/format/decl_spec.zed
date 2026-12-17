@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-syntax/src/format/decl_spec.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_item.{Decl, InterfaceMember, TypeParamDecl};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.spec_meta.{StructLaw};
-
 import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_is_erased_param};
-
 import syntax.format.fmt_core.{
   Fmt,
   fmt_push_decl_params,
@@ -30,7 +23,6 @@ import syntax.format.fmt_core.{
   fmt_push_type_args,
   fmt_push_type_param_decls,
 };
-
 import syntax.format.prec_const.{prec_lambda, prec_reduce, tprec_bounds};
 
 /// Formats a `without` facet-removal expression.

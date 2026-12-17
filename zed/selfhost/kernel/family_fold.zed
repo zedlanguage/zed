@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-kernel/src/family_fold.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{
   EvalBreakMapRes,
   EvalBreakValRes,
@@ -18,36 +16,23 @@ import kernel.eval_hooks.{
   call_next_cursor_item,
   call_open_cursor,
 };
-
 import kernel.eval_prov.{
   session_pop_prov_step,
   session_push_prov_step,
   session_record_fold_prov,
   session_unwind_nested_prov,
 };
-
 import kernel.eval_state.{EvalSession, session_with_va};
-
 import kernel.eval_types.{EvalBreak, FoldNestedFrame};
-
 import kernel.family.{StreamCursor, family_ensure_id, family_is_unbounded};
-
 import kernel.fix_tx.{session_fix_pending_atom, session_in_fix_discovery, value_contains_fix_pending};
-
 import kernel.lineage_hooks.{OptTermId};
-
 import kernel.reduce.{fold_values_prim};
-
 import kernel.term.{FoldPolicy, TermArena, term_get};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
-
 import kernel.value_types.{Closure, FamilyEntry, FamilyId, TermId, ValId, val_get, val_is_atom};
 
 /// Result of collecting all `(values, folded_keys)` from a finite family for folding.

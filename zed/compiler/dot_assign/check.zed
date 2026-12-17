@@ -3,7 +3,6 @@
 //! (`zed/compiler/dot_assign/check.zed`), bound onto `libzed.core.ds`.
 
 import libzed.core.ds as lds;
-
 import dot_assign.model as m;
 
 /// Result of checking an expression/block node.

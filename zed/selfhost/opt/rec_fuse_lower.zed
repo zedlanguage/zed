@@ -9,15 +9,10 @@
 //! - Handles `#parBool`, `#parFork`, and `#dagSchedule` compound cloning without dropping nodes.
 
 import intern.interner.{sym_id};
-
 import opt.rec_fuse.analyze_helpers.{collect_children, topo_nodes};
-
 import opt.rec_fuse.builder_ext.{opt_emitter_emit_else_handle, opt_emitter_emit_par_compound};
-
 import opt.rec_fuse.lower_meta.{finalize_opt_patch};
-
 import opt.rec_fuse.types.{RecFuseError};
-
 import opt.rec_fuse.zir_ops.{
   rf_const_val,
   rf_edge_fact,
@@ -30,7 +25,6 @@ import opt.rec_fuse.zir_ops.{
   rf_node_span,
   rf_region_slice,
 };
-
 import opt.rec_fuse_builder.{
   EmitNodeRes,
   OptCloneScratch,
@@ -51,19 +45,12 @@ import opt.rec_fuse_builder.{
   opt_emitter_new,
   opt_emitter_set_region_results,
 };
-
 import span.types.{Span};
-
 import zir.arr.{OptInt, get_int, slice_ints};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId};
 
 /// Allocates a fresh destination region mirroring [c_src] and registers parameter mappings.

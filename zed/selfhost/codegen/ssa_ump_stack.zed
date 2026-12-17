@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-codegen/src/ssa_ump_stack.rs
 
 import codegen.ssa_lower_frame.{FrameLowerIndex, frame_lower_is_frame_callable};
-
 import intern.interner.{sym_id};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, id_span_in_bounds};
 
 /// Cycle-safe maximum recursion depth for stack-origin backward provenance walks.

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_prim_small_int.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   box_to_word_ir,
@@ -17,13 +16,9 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_flat_mut.{in_direct_loop_or_small_module};
-
 import codegen.ssa_prim.{prim_opcode};
-
 import rt.word_atoms.{i64_min, tag_bool, tag_int};
-
 import zir.ir_ops.{PrimOp};
 
 /// Maximum module function count eligible for non-loop small-int inline fast paths (`32`).

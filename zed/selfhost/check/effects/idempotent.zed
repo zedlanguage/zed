@@ -10,11 +10,8 @@ import check.effects.idempotent_compose.{
   WriteIdempotency,
   check_multi_write_disjointness,
 };
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import hash.digest.{digest_zero};
-
 import span.types.{Span, span_synthetic};
 
 /// Diagnostic code for `retry(...)` on a non-idempotent external write lacking an explicit key witness.

@@ -17,11 +17,8 @@ import driver.s1_core.text.{
   str_trim,
   str_trim_start,
 };
-
 import resolve.manifest.{parse_manifest};
-
 import span.types.{file_id_new};
-
 import syntax.lexer.scanner.{utf8_char_at};
 
 /// ASCII underscore (`'_'`) and hyphen (`'-'`) bytes allowed in file slugs.

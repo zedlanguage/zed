@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-verify/src/trace_order_scc.rs
 
 import intern.interner.{sym_id};
-
 import verify.termination_error.{IntMap, int_map_get};
-
 import verify.termination_zir_arith.{
   zir_else_arms_or_empty,
   zir_empty_node,
@@ -16,17 +14,11 @@ import verify.termination_zir_arith.{
   zir_outputs_or_empty,
   zir_regions_or_empty,
 };
-
 import verify.trace_order_error.{ToValPair, TraceCheckRes, TraceOrderError};
-
 import verify.trace_order_types.{check_version_rank_order};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.ddg_rank.{VersionRank};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Indexed map of SSA `ValueId -> VersionRank`.

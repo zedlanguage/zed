@@ -4,21 +4,13 @@
 //! `decision_list_cert_digest`, `goal_matches_claim`, `as_bin_op_call`, `match_identity_eq`, `as_eq`) 1-to-1.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId, sym_id};
-
 import verify.discharge.expr_eq.{proof_expr_eq};
-
 import verify.discharge.expr_ops.{default_proof_expr};
-
 import verify.discharge.expr_util.{ProvedOutcome, RungOutcome};
-
 import verify.discharge.types.{DecisionClause, DecisionListClaim, DecisionListSpec};
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.proof_kernel.hash.{expr_digest};
 
 /// Optional pair of operands `(a, b)` extracted from a binary call or equality.

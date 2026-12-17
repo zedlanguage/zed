@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone.rs
 
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs, unwrap_decl_annots};
-
 import check.s3_core.env.{ResolvedView, rv_decl_def};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Collected region roots and 0th parameter lookup maps for `#distinctKeys` named-argument extraction.

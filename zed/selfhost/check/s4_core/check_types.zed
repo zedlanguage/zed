@@ -5,19 +5,12 @@
 //! crates/zed-check/src/coll_ops.rs Mirrors: crates/zed-check/src/failure.rs
 
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_pat, arena_ty};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import types.arena_node.{TypeId};
-
 import zir.interval_set.{TestIntervalSetSpec};
-
 import check.s4_core.util.{contains_int, sort_dedup_ints, span_key};
 
 /// Call-argument or record-field punning site recorded during type checking.

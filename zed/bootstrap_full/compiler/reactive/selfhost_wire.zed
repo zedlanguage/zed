@@ -5,13 +5,9 @@
 //! `zed/selfhost/stage/reactive/` planner and `zed/selfhost/opt/hoist/` RVSDG pass.
 
 import hash.digest.{Digest};
-
 import intern.interner.{interner_new};
-
 import opt.hoist.{hoist_default_plan, hoist_reason_tag, hoist_run};
-
 import opt.hoist.model.{HoistDirective, HoistOutcome, HoistPlan};
-
 import stage.reactive.{
   reactive_plan_module,
   reactive_profile_balanced,
@@ -20,7 +16,6 @@ import stage.reactive.{
   reactive_profile_tiny,
   reactive_wave_root_spec,
 };
-
 import stage.reactive.model.{
   ReactivityPlan,
   ReactivityProfile,
@@ -28,9 +23,7 @@ import stage.reactive.model.{
   reactive_reason_tag,
   stratum_order_key,
 };
-
 import zir.codec_bin.{decode_binary};
-
 import zir.ir.{ZirModule};
 
 /// Encoded summary of a `ReactivityPlan` computed directly by `zed/selfhost/stage/reactive`.

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix/lower_scan_loop.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import stage.grammar_mix.digest.{
   emit_check_at_offset,
   emit_direct_rule_call,
@@ -17,7 +15,6 @@ import stage.grammar_mix.digest.{
   finish_leaf_far,
   push_env_ins,
 };
-
 import stage.grammar_mix.lower_scan_bin.{
   GuardClose,
   captured_bin_int_spec,
@@ -30,7 +27,6 @@ import stage.grammar_mix.lower_scan_bin.{
   open_tag_step,
   referenced_field_of_item,
 };
-
 import stage.grammar_mix.lower_scan_leaf.{
   emit_advance_fixed_bytes,
   emit_select_int,
@@ -39,7 +35,6 @@ import stage.grammar_mix.lower_scan_leaf.{
   gm_int_fact,
   gm_nth_or,
 };
-
 import stage.grammar_mix.types.{
   ScanCtx,
   ScanEnv,
@@ -52,9 +47,7 @@ import stage.grammar_mix.types.{
   em_emit_theta,
   em_set_results,
 };
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_item_facets, spec_sym_str};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Deferred `Theta` completion frame for unbounded repetition (`*` / `+`).

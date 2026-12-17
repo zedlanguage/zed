@@ -20,7 +20,6 @@ import rt.dbsp_wave.{
   wave_stamp_partial_cmp_product,
   wave_stamp_root,
 };
-
 import rt.dbsp_window.{
   TumblingWindow,
   tumbling_window_active_count,
@@ -29,7 +28,6 @@ import rt.dbsp_window.{
   tumbling_window_new,
   tumbling_window_push,
 };
-
 import rt.par_fold.{
   f64_canon,
   f64_is_finite,

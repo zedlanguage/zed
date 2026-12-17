@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/erased/index.rs
 
 import check.effects.direct_pure.{builtin_call_effect_detail};
-
 import check.erased.model.{ErasedRefusal, SpecContext, erased_sym_str};
-
 import check.erased.type_scope.{
   FlattenedStructField,
   RecvKind,
@@ -15,15 +13,10 @@ import check.erased.type_scope.{
   scoped_struct_from_top,
   scoped_ty_from_top,
 };
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
 
 /// Canonical built-in void external write-sink names.

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-driver/src/codec_eval.rs
 
 import num.float.{CanonF64};
-
 import num.int.{Int, int_from_zed};
-
 import rt.codec_base64.{decode_base64, encode_base64};
-
 import rt.codec_bin_core.{BinCodecError};
-
 import rt.codec_hex.{decode_hex, encode_hex};
-
 import rt.heap.{heap_new};
 
 /// Materialized codec value mirroring `zed_rt::codec_value::CodecValue` (`depth <= 3`).

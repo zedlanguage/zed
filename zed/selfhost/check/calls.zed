@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/calls.rs
 
 import check.arrow_names.dispatch.{try_emit_ambiguous_overload_by_names};
-
 import check.arrow_names.sites.{check_direct_call_arrow_shapes};
-
 import check.arrow_names.slots.{assign_sig_slots, format_slot_error_reason, validate_call_arg_order};
-
 import check.atom_bubble.{split_arg_atoms};
-
 import check.calls_builtin.{try_check_builtin_callee, try_check_builtin_method, try_prelude_len_shortcut};
-
 import check.calls_match.{
   format_arg_list,
   format_sig,
@@ -20,17 +15,11 @@ import check.calls_match.{
   resolve_indirect_call,
   union_with_atoms,
 };
-
 import check.diag.{E_NOT_CALLABLE, ambiguous_call_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.env.{type_env_set_call_arg_bubbles};
-
 import check.env.tx_ops.{type_env_set_selected_call};
-
 import check.s5a_core.calls_aux.{calls_check_struct_ctor, calls_emit_no_match, calls_expected_param_types};
-
 import check.s5a_core.types.{
   CallSite,
   CheckInputs,
@@ -40,31 +29,18 @@ import check.s5a_core.types.{
   ResolvedUnitView,
   TypeEnv,
 };
-
 import check.s5a_core.types_aux.{AtomBubblePolicy};
-
 import check.s5a_core.types_ops.{resolved_view_expr, resolved_view_overload};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId, OverloadSetId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_atom, arena_atom_payload, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{without_atoms};
-
 import types.subtype.{arena_is_subtype};
 
 /// Resolves a direct call, UFCS call, or infix call against [resolved] and [env].

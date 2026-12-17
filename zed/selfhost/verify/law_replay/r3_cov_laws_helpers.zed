@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws6_tests.rs
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
-
 import verify.cert.{AlgebraLawId, LawJust, RewriteStep, VerifyCert};
-
 import verify.law_replay.{replay_law_cert};
-
 import verify.law_replay.error.{LawReplayContext};
-
 import verify.law_replay.purity_cache.{purity_child_regions};
-
 import zir.arr.{contains_int, get_int, sort_ints};
-
 import zir.builder.{
   ModuleBuilder,
   ParamSpec,
@@ -30,7 +22,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -43,7 +34,6 @@ import zir.builder_emit.{
   builder_emit_return,
   builder_emit_theta,
 };
-
 import zir.facts.{
   DomainSummary,
   EdgeFact,
@@ -53,15 +43,10 @@ import zir.facts.{
   edge_fact_with_alias,
   edge_fact_with_domain,
 };
-
 import zir.hash.{alpha_hash_cert, alpha_hash_module};
-
 import zir.hash.util.{default_func_def, default_region};
-
 import zir.ir.{Node, Region, RegionKind, ZirModule};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, OptRegionId, PortOp, PrimOp};
-
 import zir.remap.{
   NodeRemapInfo,
   OptInjectivityCert,

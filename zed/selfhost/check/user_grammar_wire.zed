@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/user_grammar_wire.rs
 
 import check.user_grammar_wire.register.{RegisterGrammarsOut, register_unit_grammars};
-
 import check.user_grammar_wire.types.{
   CheckedGrammarRule,
   E_USER_GRAMMAR_INVALID,
@@ -15,31 +14,18 @@ import check.user_grammar_wire.types.{
   unit_grammar_rule_for_value_ty,
   unit_grammar_table_is_empty,
 };
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.user_grammar.ir.{GrammarMode};
-
 import types.arena_ctors.{arena_array};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{is_subtype};
 
 /// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.

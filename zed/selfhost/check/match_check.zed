@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/match_check.rs
 
 import check.match_bind.{bind_and_collect_or_sites};
-
 import check.match_or.{check_arm_or_sites, e_type_refusal};
-
 import check.match_pat.{lower_ast_pat_with_ty};
-
 import check.match_repairs.{synthesize_non_exhaustive_repairs, synthesize_unreachable_arm_repairs};
-
 import check.match_sound.{check_arm_pat_soundness};
-
 import check.narrow.{narrow_condition};
-
 import check.narrow_core.{resolve_single_var};
-
 import check.s5b_core.diag_helpers.{e_non_exhaustive_match, e_type_mismatch, e_unreachable_arm};
-
 import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
-
 import check.s5b_core.env_tx.{
   env_begin_tx,
   env_clear_dead_branch,
@@ -30,47 +21,26 @@ import check.s5b_core.env_tx.{
   env_set_expr_type,
   env_set_narrowed,
 };
-
 import check.s5b_core.types_base.{CheckMode};
-
 import check.tx.{TxMark};
-
 import diag.model.{DiagDoc, diag_error, diag_with_repair, diag_with_secondary_label};
-
 import diag.repair.{RepairOption, repair_single};
-
 import ds.id.{int_to_str};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr_span, arena_pat};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.error.{refusal_display};
-
 import types.print.{format_type};
-
 import types.union.pat.{PatArena, pat_arena_new};
-
 import types.union.tracker_state.{ArmCheckOutcome, MatchTracker};
-
 import types.union_tracker.{
   tracker_check_arm,
   tracker_empty,
@@ -79,9 +49,7 @@ import types.union_tracker.{
   tracker_new,
   tracker_snapshot,
 };
-
 import types.union.witness_data.{witness_leaf};
-
 import types.union_witness.{format_witness};
 
 /// Persistent iterative state for checking a single `Expr::Match`.

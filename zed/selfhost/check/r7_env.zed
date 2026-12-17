@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/r7_env.rs
 
 import check.persist_store_wire.types.{StoreOpCall, StoreWireState, store_wire_state_init};
-
 import check.rt_compile_wire.{RtCompileSitePlan};
-
 import check.store_schema.types.{VersionedStoreSchema};
-
 import check.user_grammar_wire.types.{GrammarOpCall, UnitGrammarTable, unit_grammar_table_new};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Mutable `R7` checking state grouping `rt-compile`, `user-grammar`, and `persist-store`.

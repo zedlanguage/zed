@@ -4,14 +4,12 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_rec.rs
 
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{
   collect_kind_children,
   node_inputs_or_empty,
   node_outputs_or_empty,
   topo_nodes,
 };
-
 import verify.rec_fuse_check_precond.{
   OptCallerOrder,
   PrecondCtx,
@@ -19,17 +17,11 @@ import verify.rec_fuse_check_precond.{
   TrmcStage2Info,
   classify_node_subtree_effect,
 };
-
 import verify.rec_fuse_check_precond_prim.{EffectKind};
-
 import verify.rec_fuse_check_types.{RecFuseCheckError, StepValueErr, err_fail, err_impure, err_witness};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, PrimOp};
 
 /// Empty result type for precondition guard checks.

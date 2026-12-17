@@ -3,22 +3,16 @@
 //! Mirrors: crates/zed-check/src/obligations/check.rs
 
 import check.contracts.members.{field_bound, law_params};
-
 import check.obligations.call_loc.{check_call_locations};
-
 import check.obligations.call_loc_hash.defaults.{peel_annots, sym_str};
-
 import check.obligations.check_diag.{
   CollectorState,
   collector_collect_nested_expr,
   collector_process_prop,
   collector_record_outcome,
 };
-
 import check.obligations.check_dispatch.{DeclAnnotCtx, dispatch_decl_annot};
-
 import check.obligations.deprecated.{check_deprecated_uses};
-
 import check.obligations.model.{
   CheckBuildPolicy,
   ObligationsReport,
@@ -26,23 +20,14 @@ import check.obligations.model.{
   deprecated_site_to_diag,
   obligations_report_new,
 };
-
 import check.obligations.nested_walk.{push_decl_expr_roots, waiver_for};
-
 import check.theories_wire.chain_parse.{expr_has_chain_or_reflect};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.spec_meta_arena.{arena_struct_laws};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Processes a member law on a struct or interface declaration.

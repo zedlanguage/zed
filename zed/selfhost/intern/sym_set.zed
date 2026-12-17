@@ -5,11 +5,8 @@
 //! for `SpellingIndex`, and empty-tail short-circuit equality.
 
 import ds.bit_ops.{bs_word_ctz, bs_word_not, bs_word_popcount};
-
 import ds.bitset.{BitSet, bitset_has_any_in_range};
-
 import ds.id.{set_int, u32_max};
-
 import intern.interner.{SymId};
 
 /// Dense bitset of [SymId] handles with cached cardinality `len`.

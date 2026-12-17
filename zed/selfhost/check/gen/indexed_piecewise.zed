@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/gen/indexed_piecewise.rs
 
 import check.gen.boundary_types.{DisjointnessProof, PiecewiseDomain};
-
 import check.gen.disjoint.{check_piecewise_disjointness};
-
 import check.gen.disjoint_ast.{extract_piecewise_domain};
-
 import check.gen.disjoint_md.{check_multi_dim_piecewise_disjointness};
-
 import check.gen.state.{
   FamilyPieceEntry,
   FamilyScopeKey,
@@ -19,7 +15,6 @@ import check.gen.state.{
   encode_scope_key,
   gen_table_current_block,
 };
-
 import check.gen.types.{
   E_GEN_PIECEWISE_COLLISION,
   E_GEN_UNPROVED_DISJOINTNESS,
@@ -27,27 +22,16 @@ import check.gen.types.{
   emit_gen_error_with_note,
   indexed_def_key_pair,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
-
 import domains.interval.{iv_hi, iv_lo};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.gen_keys.{IndexKey, index_key_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_bounded_morphism};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops_union.{arena_union};
 
 /// Extracts a `PiecewiseDomain` for [key], refining arbitrary expressions via inferred `int[lo..=hi]` types.

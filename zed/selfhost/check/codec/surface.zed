@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/codec/surface.rs
 
 import check.arrow_names.slots.{assign_sig_slots};
-
 import check.codec.{
   CodecClass,
   CodecSpec,
@@ -13,35 +12,20 @@ import check.codec.{
   codec_spec_new,
   codec_spec_with_errors,
 };
-
 import check.codec.compose.{compose_codec_then};
-
 import check.env.{type_env_binder_def, type_env_push_diag};
-
 import check.s5a_core.types.{CheckInputs, ResolvedCallArg, TypeEnv};
-
 import check.s5a_core.types_ops.{resolved_view_def, resolved_view_expr};
-
 import diag.model.{diag_error};
-
 import intern.interner.{SymId, interner_get, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_atom, arena_atom_payload, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{arena_is_subtype};
 
 /// Side table tracking inferred `CodecSpec` values across expressions, definitions, and `via` sites.

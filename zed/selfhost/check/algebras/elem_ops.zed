@@ -16,25 +16,15 @@ import check.algebras.elem_ops_a.{
   sqrt_opt_unit,
   validate_real_elem_args,
 };
-
 import check.algebras.laws.{embed_same_carrier};
-
 import check.algebras.model.{AlgebraType, e_alg_invalid_op};
-
 import check.algebras.ops_a.{normalize_algebra_unit, opt_unit_eq, unit_mismatch_diag};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.interval.{Interval};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{Unit, unit_axis};
-
 import span.types.{Span};
 
 /// Computes the output unit for real elementary function [func].

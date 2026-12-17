@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-stage/src/bta/trick.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import intern.interner.{StringInterner, sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.bta.trick_domain.{extract_finite_domain};
-
 import stage.bta.types.{
   BtaConfig,
   BtaSeeds,
@@ -24,7 +20,6 @@ import stage.bta.types.{
   trick_output_empty,
   value_bta_static,
 };
-
 import stage.core_arr.{
   int_set_from_list,
   get_bool_or,
@@ -35,15 +30,10 @@ import stage.core_arr.{
   sat_sub_u64,
   u32_sentinel,
 };
-
 import stage.core_const.{const_val_mem_bytes};
-
 import stage.core_topo.{push_child_regions};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
 
 /// Per-clone baseline arena overhead in bytes for deterministic `M` accounting.

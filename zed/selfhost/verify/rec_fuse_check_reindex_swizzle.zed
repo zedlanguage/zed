@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_reindex_bind.rs
 
 import ds.id.{fill_ints};
-
 import verify.codec_int.{arr_eq_int, safe_shl, safe_shr};
-
 import verify.fuse_check.zir_eq.{node_empty};
-
 import verify.rec_fuse_check_emit.{node_inputs_or_empty};
-
 import verify.rec_fuse_check_precond_prim.{value_def_empty};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import zir.remap.{OptOuterAffine};
 
 /// Symbolic GF(2) linear + high-bit state for bit-swizzle verification.

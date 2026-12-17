@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/repairs.rs
 
 import check.match_repairs.{default_fallback_for_expected};
-
 import check.s5b_core.types_base.{DivZeroOrigin};
-
 import diag.repair.{RepairOption, RepairSafety, TextEdit, repair_multi, repair_single, repair_with_safety};
-
 import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
-
 import intern.spelling.{spelling_index_insert, spelling_index_new, spelling_index_suggest};
-
 import intern.spelling.rank.{Suggestion};
-
 import span.types.{BytePos, FileId, Span, span_new};
-
 import span.utf8.{is_char_boundary};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.print.{format_type};
 
 /// Input bundle for [synthesize_failure_repairs].

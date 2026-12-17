@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-verify/src/egraph_verify/term.rs (node inspection, equality, and float bits).
 
 import verify.egraph_verify.term.{CertNode, cert_ac_tag, cert_bin_tag, cert_unary_tag};
-
 import num.rat.{rat_eq};
-
 import verify.codec_int.{arr_eq_int};
-
 import zir.arr.{get_int};
 
 /// Module-local constant map.

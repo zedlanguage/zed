@@ -4,26 +4,18 @@
 //! Mirrors: crates/zed-stage/src/decides/norm_chain.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{SymId};
-
 import verify.proof_kernel.check.{proof_kernel_verify};
-
 import verify.proof_kernel.context.{LawContext, Theorem, law_context_get};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_bool, expr_call};
-
 import verify.proof_kernel.expr_ops.{expr_eq};
-
 import verify.proof_kernel.term.{LawId, PathStep, ProofTerm, SymExprBind};
-
 import stage.decides.{DecidesError};
-
 import stage.decides.kernel_exec.{
   ReflectMeter,
   estimate_expr_bytes,
   reflect_meter_charge_bytes,
   reflect_meter_tick,
 };
-
 import stage.decides.norm_sort.{
   MonoidNormConfig,
   RewriteRecord,

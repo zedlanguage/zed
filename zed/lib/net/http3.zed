@@ -10,11 +10,8 @@ import net.hpack_huffman.{
   hpack_huff_encode_with,
   hpack_huff_table,
 };
-
 import net.http_types.{HttpHeader, http_append_bytes, http_bytes_eq, http_str_bytes};
-
 import net.qpack_static.{qpack_static_find, qpack_static_name, qpack_static_value};
-
 import net.quic_frame.{
   QUIC_FRAME_STREAM,
   QuicFrame,

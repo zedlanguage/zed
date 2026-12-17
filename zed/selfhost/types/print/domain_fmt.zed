@@ -5,17 +5,11 @@
 //! `SyntaxMode::DotAssign`.
 
 import domains.bound.{bound_eq};
-
 import domains.congruence.{cong_is_top};
-
 import domains.interval.{Interval, iv_hi, iv_is_empty, iv_lo};
-
 import domains.product.{IntDomain};
-
 import types.arena_repr.{is_int_top};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.dnf.domain_parts.{
   domain_has_members,
   domain_members,
@@ -23,7 +17,6 @@ import types.dnf.domain_parts.{
   float_keys,
   format_float_key,
 };
-
 import types.float_domain.{FloatDomain, float_domain_is_top, float_kind_name};
 
 /// Formats an array of integers as comma-space-separated decimal literals.

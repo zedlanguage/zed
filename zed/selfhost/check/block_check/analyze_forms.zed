@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/block_check/analyze.rs
 
 import check.block_check.diags.{BareExprInfo, UnmaskedBindingInfo, emit_multiple_bare_expressions};
-
 import check.block_check.dot_assign.{unwrap_annotated};
-
 import check.block_check.dot_diags.{emit_bare_with_exposed};
-
 import check.block_check.types.{BlockForm, BlockTable, EmptyBlockCheck, block_table_form};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import diag.text_util.{str_cmp_bytes};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{RecordField, TypeId};
-
 import types.arena_ops_inter.{arena_closed_record};
 
 /// Summary of statements and bare tail expressions scanned inside a block.

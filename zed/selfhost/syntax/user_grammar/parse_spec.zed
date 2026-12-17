@@ -6,15 +6,10 @@
 //! `type Name = Alt1 | Alt2;` into a [UserGrammarSpec].
 
 import intern.interner.{SymId, interner_new};
-
 import span.types.{Span, file_id_new};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.user_grammar.error.{GrammarParseError, is_no_parse_err};
-
 import syntax.user_grammar.ir.{GExprId, RuleKind, UserGrammarRule, UserGrammarSpec};
-
 import syntax.user_grammar.parse_cursor.{
   SpecParser,
   sp_bump,
@@ -28,7 +23,6 @@ import syntax.user_grammar.parse_cursor.{
   sp_tok_eq,
   sp_unexpected,
 };
-
 import syntax.user_grammar.parse_spec_expr.{append_choice, parse_galt_iterative};
 
 /// Parses one or more embedded user grammar declarations from Zed source text.

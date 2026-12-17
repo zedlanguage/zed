@@ -5,17 +5,11 @@
 //! `E_UNHANDLED_FAILURE`, `E_UNIT_*`, `E_USER_GRAMMAR_INVALID`, `E_WHERE_REFINEMENT_UNPROVED`).
 
 import bytes_util.{gi};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
-
 import syntax.ast.decl_item.{DeclFunction};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import stage1_driver.static_ext.{
   check_binary_units_pair,
   check_call_arg_facets,
@@ -26,9 +20,7 @@ import stage1_driver.static_ext.{
   extract_to_unit_arg,
   resolve_and_check_bind_meta,
 };
-
 import stage1_driver.lower_compat.{is_ctrl_flow_expr, is_unbound_exposed_block};
-
 import stage1_driver.static_facets.{
   FnFacetInfo,
   collect_fn_facet_info,
@@ -44,7 +36,6 @@ import stage1_driver.static_facets.{
   static_int_in_range,
   unwrap_decl_annots_static,
 };
-
 import stage1_driver.types.{CompileErr, err_check};
 
 /// ASCII `"` (double-quote delimiter).

@@ -4,30 +4,20 @@
 //! Mirrors: crates/zed-zir/src/scan_lower_ext.rs (lifted identity)
 
 import zir.facts.{edge_fact_typed};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.scan_types.{ScanScalarCarrier};
-
 import zir.scan_plan.{AtomicCombiner, ScanIdentity, ScanPlan};
-
 import zir.scan_lower_emitter.{ScanEmitter, scan_emitter_emit_const, scan_emitter_emit_prim};
-
 import zir.scan_lower_ext.{emit_semiring_const, emit_semiring_one, emit_semiring_zero};
-
 import zir.scan_lower_ext_types.{
   atomic_lifted_type,
   atomic_state_type,
   combiner_lifted_type,
   scalar_zir_type,
 };
-
 import num.float.{F32_POS_INF_BITS, F32_SIGN_MASK, F64_POS_INF_BITS, F64_SIGN_MASK, canon_f64_from_bits};
-
 import num.float32.{canon_f32_from_bits};
-
 import span.types.{Span};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Emits the lifted identity of the whole combiner; tupled combiners lift each slot of [seed].

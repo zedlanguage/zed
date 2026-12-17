@@ -8,25 +8,15 @@
 //! summaries checked against live Rust `zed_syntax::user_grammar`.
 
 import syntax.user_grammar.{compile_corpus_json_grammar};
-
 import syntax.user_grammar.binary_scalar.{bsearch_tag_keys};
-
 import syntax.user_grammar.binary_validate.{compiled_ug_lookup_tagged_alt, compiled_ug_validate_bytes};
-
 import syntax.user_grammar.compile.{compiled_user_grammar_compile};
-
 import syntax.user_grammar.compile_types.{CompiledUserGrammar};
-
 import syntax.user_grammar.engine_recover.{compiled_ug_parse_text, compiled_ug_parse_text_recovering};
-
 import syntax.user_grammar.ir.{UserGrammarSpec};
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
-
 import syntax.user_grammar.print.{compiled_ug_serialize_text};
-
 import syntax.user_grammar.value.{doc_node_count};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
 
 /// Setup helper: compiles Corpus `#7` JSON grammar outside measured loops.

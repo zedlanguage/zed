@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_coll_corpus.rs
 
 import intern.interner.{SymId, interner_get};
-
 import kernel.term.{MatchArm, pat_alloc, term_alloc_spanned};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{TermId, val_bool, val_int, val_unit};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span};
-
 import check.coll_search.{CollKeyKind};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
-
 import check.elab.lower_coll_corpus.{CorpusCollOp};
-
 import check.s4_core.check_types.{CollectionOp};
 
 /// Exhaustive `zed-kernel` lowering plan for every `CollectionOp` variant.

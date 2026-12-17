@@ -13,29 +13,17 @@ import ds.bitset.{
   bitset_ones_collect,
   bitset_with_capacity,
 };
-
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.par_fork_verify.crypto_taint.{propagate_secret_values_linear, push_child_regions};
-
 import verify.par_fork_verify.types.{ParForkVerifyPolicy};
-
 import zir.arr.{get_int};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.par_fork.{ParForkPlan};
-
 import zir.theta.{ThetaLoopPlan, theta_key_only_split_default};
-
 import hash.digest.{digest_zero};
 
 /// Derived `@cryptosafe` region set and `#secret`-tainted value set.

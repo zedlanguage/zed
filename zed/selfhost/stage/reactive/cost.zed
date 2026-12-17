@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/reactive/cost.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
-
 import ds.topo.{topo_sort};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{get_int_or, min_int, sat_add_u64, sat_mul_u64, sort_dedup_ints};
-
 import stage.reactive.model.{WaveRootSpec};
-
 import zir.facts.{DomainSummary, EdgeFact, ZirType};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -33,9 +25,7 @@ import zir.ir.{
   zir_par_fork_plan_for,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PrimOp};
 
 /// Auto-total work-cost map for node-level complexity estimates.

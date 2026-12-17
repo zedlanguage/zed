@@ -4,9 +4,7 @@
 //! Pure module (`PortCaps = []`).
 
 import link_bytes.{gb, push_u64};
-
 import link_demos.{add_common_data, words_le};
-
 import unit_image.{
   UI_LIB,
   UI_RELOC,

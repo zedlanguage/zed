@@ -6,15 +6,12 @@
 //! `verify_rc_balance`, `version_rank_strictly_precedes`).
 
 import ds.dense_map.{DenseMap, dense_map_get, dense_map_insert, dense_map_with_capacity};
-
 import verify.par_fork_verify.crypto.{
   DerivedCryptosafe,
   derived_cryptosafe_compute,
   derived_cryptosafe_node_is_cryptosafe,
 };
-
 import verify.par_fork_verify.spec.{verify_cancellable_arms, verify_speculative_arms};
-
 import verify.par_fork_verify.types.{
   ParForkVerifyError,
   ParForkVerifyPolicy,
@@ -23,35 +20,20 @@ import verify.par_fork_verify.types.{
   par_fork_verify_policy_default,
   par_fork_verify_report_default,
 };
-
 import zir.arr.{get_int};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_strictly_precedes};
-
 import zir.error.{ZirError};
-
 import zir.ir.{Node, Region, ZirModule, zir_dag_schedule_plan, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
-
 import zir.par_fork.{DagChunkEdge, DagChunkMeta, DagSchedulePlan, ParForkPlan, work_quantum_zero};
-
 import zir.par_fork_io_dag.{validate_dag_acyclic_and_transitive_reduced};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan, node_rc_ops_empty};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.share.{ShareRoots};
-
 import zir.share_analyze.{analyze_share};
-
 import zir.share_verify.{verify_share_plan};
-
 import zir.validate.{validate_module};
 
 /// Result of indexing `ParForkPlan` entries by target `NodeId`.

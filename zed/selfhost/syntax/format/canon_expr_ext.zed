@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_expr_ext.rs
 
 import syntax.ast.{arena_expr, arena_stmt_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{DisplayExpr, FieldUpdate, MatchArm, Param, RecordField};
-
 import syntax.ast.side_bimap.{arena_is_bimap_expr, arena_op_func_text};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.ast.side.{arena_expr_param_pat};
-
 import syntax.ast.spec_meta_arena.{arena_is_erased_param};
-
 import syntax.format.canon_core.{
   CanonFmt,
   canon_begin_frame,
@@ -39,26 +32,18 @@ import syntax.format.canon_core.{
   canon_push_text,
   canon_push_trailing_comma,
 };
-
 import syntax.format.canon_decl_spec.{canon_expand_without};
-
 import syntax.format.canon_dot_assign.{canon_expand_if_with_style};
-
 import syntax.format.canon_else.{canon_expand_else};
-
 import syntax.format.canon_items.{
   canon_expand_annotated_expr,
   canon_expand_for,
   canon_push_expr_call_args,
   canon_push_expr_params,
 };
-
 import syntax.format.canon_trivia.{canon_has_comments_in};
-
 import syntax.format.prec.{comma_item_min_prec_of};
-
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, prec_reduce};
-
 import syntax.format.remap.{canon_expand_remap};
 
 /// Formats a delimited comma-separated list of expression items (tuples, arrays, sets).

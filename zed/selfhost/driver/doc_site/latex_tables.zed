@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/doc_site/latex_tables.rs
 
 import driver.s1_core.text.{bytes_slice_str, is_ascii_alpha, is_ascii_digit, is_ascii_ws, xml_escape};
-
 import syntax.lexer.scanner.{utf8_char_at};
 
 /// ASCII byte constants for LaTeX math tokenization.

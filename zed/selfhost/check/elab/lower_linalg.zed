@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/elab/lower_linalg.rs
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import zir.ir_ids.{FuncId};
-
 import zir.linalg_ad_meta.{ZirLinalgOp, ZirLinalgTag, ZirStructuredKind};
-
 import check.elab.lower_expr_step.{ZirLowerer};
-
 import check.s4_core.typed_unit.{typed_def_type};
 
 /// Returns `true` iff [tid] is a 1D `f64` vector `[f64]`.

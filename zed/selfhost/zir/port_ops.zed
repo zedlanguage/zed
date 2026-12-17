@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-zir/src/port_ops.rs
 
 import zir.arr.{OptInt};
-
 import zir.bytes.{int_fits_u32};
-
 import zir.ir.{ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Read UTF-8 file contents (`1`).

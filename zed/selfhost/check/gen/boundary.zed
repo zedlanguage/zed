@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/gen/boundary.rs
 
 import check.gen.boundary_boxes.{check_multi_dim_boundary_collisions};
-
 import check.gen.boundary_types.{
   Boundary1D,
   BoundaryCollision,
@@ -16,11 +15,8 @@ import check.gen.boundary_types.{
   SelfRead1D,
   UncoveredRead1D,
 };
-
 import domains.constraint.{VarId, utvpi_lower, utvpi_upper};
-
 import domains.utvpi.{utvpi_add, utvpi_new, utvpi_solve};
-
 import span.types.{span_synthetic};
 
 /// Sorts non-empty `Boundary1D` entries by `(lo, hi)` via iterative `$O(B \log B)` merge sort (`RC=1` safe).

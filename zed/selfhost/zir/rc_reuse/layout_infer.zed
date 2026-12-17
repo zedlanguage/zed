@@ -19,20 +19,15 @@ import zir.ir.{
   zir_node_inputs,
   zir_region_pool_slice,
 };
-
 import zir.prim_meta_reuse.{
   box_alloc_zeroed_layout,
   range_fact_layout,
   range_node_has_atom_edge,
   value_may_be_atom,
 };
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Returns the static heap allocation layout produced by [nid], if it is a reuse-eligible allocation node

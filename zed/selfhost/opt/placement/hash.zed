@@ -9,9 +9,7 @@
 //! - Encodes `plan.unlock_digest` via `write_bytes` (`KIND_BYTES`) identically to Rust.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import opt.placement.model.{
   AntichainLevel,
   NodePlacement,
@@ -25,7 +23,6 @@ import opt.placement.model.{
   placement_reason_tag,
   target_kind_tag,
 };
-
 import zir.arr.{get_int};
 
 /// Hashes [p] profile fields and [plan] summary scalar fields into [h].

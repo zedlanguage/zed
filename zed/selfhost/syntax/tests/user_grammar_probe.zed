@@ -6,7 +6,6 @@
 //! Rust-vs-Zed parity and 100% static reachability across all user-grammar modules.
 
 import ds.id.{int_to_str};
-
 import syntax.tests.user_grammar_probe_fmt.{
   join_csv,
   ug_bool_str,
@@ -19,7 +18,6 @@ import syntax.tests.user_grammar_probe_fmt.{
   ug_split_compiled,
   ug_split_spec,
 };
-
 import syntax.user_grammar.{
   compile_corpus_json_grammar,
   compile_corpus_rpc_grammar,
@@ -28,13 +26,9 @@ import syntax.user_grammar.{
   corpus_rpc_grammar_spec,
   run_corpus_json_lines,
 };
-
 import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
-
 import syntax.user_grammar.binary_encode.{compiled_ug_serialize_bytes};
-
 import syntax.user_grammar.binary_validate.{compiled_ug_lookup_tagged_alt, compiled_ug_validate_bytes};
-
 import syntax.user_grammar.charset.{
   charset_ascii_count,
   charset_contains_byte,
@@ -45,19 +39,14 @@ import syntax.user_grammar.charset.{
   charset_is_empty,
   charset_words,
 };
-
 import syntax.user_grammar.compile_types.{ug_rule_count, ug_rule_id, ug_rule_name};
-
 import syntax.user_grammar.engine_doc.{join_str_parts};
-
 import syntax.user_grammar.engine_recover.{
   compiled_ug_parse_text,
   compiled_ug_parse_text_recovering,
   compiled_ug_parse_text_with_stats,
 };
-
 import syntax.user_grammar.float_fmt.{fmt_canon_f64_bits};
-
 import syntax.user_grammar.float_ieee.{
   canon_f32_nan_bits,
   canon_f64_nan_bits,
@@ -66,15 +55,10 @@ import syntax.user_grammar.float_ieee.{
   f32_bits_to_f64_bits,
   f64_bits_to_f32_bits,
 };
-
 import syntax.user_grammar.ir.{grammar_mode_as_str, spec_sym_str};
-
 import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
-
 import syntax.user_grammar.print.{compiled_ug_serialize_text};
-
 import syntax.user_grammar.print_state.{format_scalar_canonical};
-
 import syntax.user_grammar.value.{
   ParsedDocument,
   doc_list_items,
@@ -82,9 +66,7 @@ import syntax.user_grammar.value.{
   doc_struct_fields,
   doc_token_text,
 };
-
 import syntax.user_grammar.value_eq.{documents_equal};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
 
 /// Parses [src] into a `UserGrammarSpec` and returns a deterministic summary or error string.

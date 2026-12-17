@@ -2,13 +2,9 @@
 //! (`PortCaps = []`), plus a deliberate quadratic negative control.
 
 import cli.dispatch.{dispatch_cli};
-
 import tooling.bindings_gen.{BindingFunc, BindingParam, emit_c11_bindings};
-
 import tooling.black_box_cursor.{TestRefSite, filter_black_box_violations};
-
 import tooling.compat_classifier.{classify_failure_atoms, compat_exit_code};
-
 import tooling.trace_verifier.{TraceEvent, TraceSnapshot, verify_trace_pair};
 
 /// Synthesizes [n] deterministic `BindingParam` entries for scaling benchmarks.

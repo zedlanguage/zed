@@ -6,13 +6,9 @@
 //! `rec_zir_work_ops.rs` so the Zed module import DAG stays strictly acyclic.
 
 import span.types.{Span};
-
 import zir.builder_emit.{builder_emit_gamma};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -21,7 +17,6 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.s4_core.plan_types.{AbortAtomCheck, RecShapeGraph};
 
 /// Total singleton-key map for iterative ZIR recursion work-frame opcodes (`0..=4`).

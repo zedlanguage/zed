@@ -3,23 +3,14 @@
 //! unchecked and `@cryptosafe` fast paths) (`PortCaps = []`).
 
 import bytes_util.{gi};
-
 import elf64.{Elf64Input, elf64_emit_object};
-
 import inst.{CC};
-
 import ir.{IR, IrFunc, TY};
-
 import isa_tiers.{TIER_BASELINE_MASK};
-
 import liveness.{compute_liveness};
-
 import lower.{RELOC};
-
 import lower_bigint.{BI_RELOC};
-
 import pipeline.{compile_and_verify_fn};
-
 import x64_abi_consts.{ABI};
 
 /// Minimum valid ELF64 object byte length (exceeds 64-byte `Elf64_Ehdr`).

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/rt_coll.rs
 
 import codegen.rt_owned.{encode_atom_payload_owned, user_atom_id_of, word_to_int};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.flat_vec.{heap_flat_push, heap_flat_set, heap_flat_singleton, heap_flat_to_words};
-
 import rt.heap.{heap_header, heap_release_live, heap_retain_live};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{
   RtErr,
   RtError,
@@ -30,23 +25,14 @@ import rt.heap_tags.{
   obj_tag_rope_leaf,
   obj_tag_tuple,
 };
-
 import rt.objects.{heap_alloc_tuple, heap_array_items};
-
 import rt.pvec.{heap_alloc_pvec, heap_pvec_set, heap_pvec_to_vec};
-
 import rt.pvec_pop.{heap_pvec_pop};
-
 import rt.pvec_push.{heap_pvec_push};
-
 import rt.range.{exact_finite_len, heap_range_body};
-
 import rt.rope.{heap_rope_char_len};
-
 import rt.word.{Word, word_atom, word_raw_eq, word_unit};
-
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_small_len, word_unpack_small_bytes};
-
 import span.utf8.{is_utf8_cont_byte};
 
 /// Maps an `RtErr` variant code (`1..=7`) into its canonical failure atom `Word` in [at].

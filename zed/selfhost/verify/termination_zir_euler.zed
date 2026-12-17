@@ -9,11 +9,8 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_euler.rs
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import verify.termination_error.{int_map_get};
-
 import zir.arr.{contains_int, get_int};
-
 import verify.termination_zir_arith.{
   zir_empty_func,
   zir_empty_node,
@@ -21,13 +18,9 @@ import verify.termination_zir_arith.{
   zir_inputs_or_empty,
   zir_outputs_or_empty,
 };
-
 import zir.ir.{FuncDef, Node, Region, ZirModule};
-
 import zir.ir_ops.{IdSpan};
-
 import verify.termination_zir_euler_enter.{is_verified_euler_exit, verify_euler_enter_fn};
-
 import verify.termination_zir_euler_scan.{
   bin_inputs_lookup,
   euler_scan_empty,

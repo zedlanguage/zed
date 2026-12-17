@@ -7,19 +7,12 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/arith.rs.
 
 import zir.ad_jvp.abs_pow.{emit_abs_jvp};
-
 import zir.ad_jvp.arith_ops.{emit_add_sub_jvp, emit_div_jvp, emit_mul_jvp, emit_neg_jvp};
-
 import zir.ad_jvp.pow.{emit_pow_jvp};
-
 import zir.ad_jvp.shared.{ScalarCarrier};
-
 import zir.ad_jvp.state.{DualRes, JvpState};
-
 import zir.ad_jvp.types.{UnsupportedPrimOpErr};
-
 import zir.ir_ops.{PrimOp};
-
 import span.types.{Span};
 
 /// Emits dual-number primal + tangent for a differentiable scalar arithmetic [PrimOp].

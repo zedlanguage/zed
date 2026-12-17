@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/layout.rs
 
 import codegen.c_abi.error.{CLayoutError};
-
 import codegen.c_abi.layout_struct.{compute_struct_layout};
-
 import codegen.c_abi.layout_union.{compute_tagged_union_layout, compute_union_layout};
-
 import codegen.c_abi.prim.{CPrim, c_prim_is_signed_int};
-
 import codegen.c_abi.target.{
   AbiStandard,
   CAbiTarget,
@@ -20,7 +16,6 @@ import codegen.c_abi.target.{
   target_int_prim_bits,
   target_prim_layout,
 };
-
 import codegen.c_abi.types.{
   CEnumDef,
   CEnumVariant,
@@ -37,7 +32,6 @@ import codegen.c_abi.types.{
   c_type_id_show,
   check_int_fits_bits,
 };
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Memoized `O(V + E)` layout cache providing `O(1)` lookups by [CTypeId].

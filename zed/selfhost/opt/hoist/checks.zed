@@ -9,7 +9,6 @@
 //! - Input remapping peels invariant `Theta` parameters until every operand dominates the target region.
 
 import opt.hoist.model.{HoistPlan, HoistRefusalReason, HoistWitness};
-
 import opt.hoist.region.{
   RegionTree,
   hoist_empty_region,
@@ -18,13 +17,9 @@ import opt.hoist.region.{
   region_dominates,
   value_def_region,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact, zir_node_outputs};
-
 import zir.ir_ops.{NodeKind};
 
 /// Internal classification outcome for evaluating a single `HoistDirective`.

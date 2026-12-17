@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-verify/src/termination_zir.rs
 
 import intern.interner.{StringInterner};
-
 import zir.ir.{ZirModule};
-
 import verify.termination.{TerminationCert};
-
 import verify.termination_check.{TermReportRes};
-
 import verify.termination_zir_ctx_api.{ctx_verify_termination_cert_against_zir};
 
 /// Independently verifies [cert] and binds every member, call edge, allocation flag, loop or combinator

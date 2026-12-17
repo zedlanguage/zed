@@ -1,5 +1,4 @@
 import zir.ir_ops.{PrimOp};
-
 //! Shared ML compiler-pushdown AST types (`Wave O27`).
 //!
 //! Mirrors: crates/zed-codegen/src/linalg/ml_match.rs & ml_match_dense.rs

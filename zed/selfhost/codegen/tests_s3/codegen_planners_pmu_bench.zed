@@ -2,17 +2,11 @@
 //! (`PortCaps = []`), plus a deliberate quadratic negative control.
 
 import codegen.loop_gen_body.{BodyInst, LoopBodyProgram, compute_loop_body_digest};
-
 import codegen.quant_simd.ir_i1.{eval_i1_xnor_dot};
-
 import codegen.quant_simd.ir_lut_matvec.{eval_quant_lut_matvec};
-
 import codegen.ssa_fast_loop_2d_skew_step.{eval_skew_2x_dp_reference};
-
 import codegen.ssa_loop_vec_par.{eval_data_parallel_mul_add_i64, eval_dot_product_i64};
-
 import codegen.wavefront_tiled.family_opt.{dedup_body_insts, mark_live_and_fused};
-
 import hash.digest.{digest_zero};
 
 /// Linear `O(n)` benchmark for Map-backed LVN/CSE deduplication (`family_opt.dedup_body_insts`) over [n]

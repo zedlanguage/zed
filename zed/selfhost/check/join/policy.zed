@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/join/policy.rs
 
 import check.s3_core.order_types.{SeqOrderFact};
-
 import hash.hasher.{Hasher};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeId};
 
 /// Venn region discriminant of a binary three-region relational join.

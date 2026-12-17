@@ -6,9 +6,7 @@
 //! idempotent/annihilating `JoinNWay` range-sequence equivalences.
 
 import verify.law_replay.group_util.{fact_at, node_opt};
-
 import verify.law_replay.guards.{value_non_atom_pure};
-
 import verify.law_replay.guards_core.{
   const_i64,
   decode_join3_flags,
@@ -16,7 +14,6 @@ import verify.law_replay.guards_core.{
   policy_drop,
   policy_keep,
 };
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -26,15 +23,10 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_producer};
-
 import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_prim};
-
 import verify.law_replay.keypath.{emit_site_before, node_inputs_arr, node_outputs_arr};
-
 import verify.law_replay.monoid.{static_empty_collection};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
 
 /// Law 21 (`JoinEquivalence`): Canonical `Join3`, `JoinDiff`, and `JoinNWay` laws.

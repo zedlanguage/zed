@@ -3,7 +3,6 @@
 //! `design/05-04 §5c.2`).
 
 import libzed.core.ds as lds;
-
 import interval_set.algebra as isa;
 
 // --- Strategy Tag & Threshold Constants (Exact Match to `crates/zed-zir/src/interval_set.rs`) ---

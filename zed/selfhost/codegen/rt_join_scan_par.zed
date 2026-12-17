@@ -10,11 +10,8 @@ import codegen.rt_join_scan_par_tuple.{
   mat2_apply,
   mat2_mul,
 };
-
 import rt.heartbeat.{canonical_tree_split};
-
 import rt.heartbeat_clock.{HeartbeatConfig, heartbeat_config_manual};
-
 import rt.word_atoms.{mask_u64, u64_bits_to_i64};
 
 /// Fast associative binary operator tag admitted by Blelloch parallel scans.

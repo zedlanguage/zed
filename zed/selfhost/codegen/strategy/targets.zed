@@ -9,7 +9,6 @@ import codegen.strategy.spec_policy.{
   evaluate_speculative_select_fields,
   validate_speculation_fields,
 };
-
 import hash.hasher.{Hasher};
 
 /// Calibrated minimum parallel fork-quantum threshold in microseconds (`>= 30`).

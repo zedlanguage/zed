@@ -10,9 +10,7 @@ import zir.ad_jvp.jvp_emit.{
   jb_emit_prim,
   jb_set_region_results,
 };
-
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_apply, jb_emit_gamma, jb_emit_return, jb_emit_theta};
-
 import zir.ad_jvp.state.{
   JvpState,
   StateRes,
@@ -22,13 +20,9 @@ import zir.ad_jvp.state.{
   jvp_record_clone_val,
   jvp_region_kind_of,
 };
-
 import zir.ad_jvp.types.{JvpError, MalformedOperandErr};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{
   Node,
   Region,
@@ -38,9 +32,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import span.types.{Span, span_synthetic};
 
 /// Clones [orig_rid] verbatim into [dst_rid] using the shared iterative worklist.

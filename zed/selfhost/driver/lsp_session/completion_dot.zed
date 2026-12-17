@@ -9,7 +9,6 @@ import driver.lsp_session.completion.{
   completion_sort_priority,
   dedup_and_rank_completions,
 };
-
 import driver.s1_core.text.{str_ends_with, str_starts_with};
 
 /// Module constant/helper `ASCII_DOT`.

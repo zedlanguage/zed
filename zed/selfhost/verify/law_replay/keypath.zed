@@ -7,21 +7,13 @@
 //! import graph stays strictly acyclic and every `.zed` file stays well under 500 LOC.
 
 import ds.id.{ints_eq, set_bool, set_int};
-
 import num.rat.{rat_eq};
-
 import intern.interner.{SymId};
-
 import span.types.{BytePos, FileId, Span, span_eq};
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.ir.{Node, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan};
-
 import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath, origin_synthetic};
-
 import zir.remap.{EmptyLevelPolicy, NodeRemapInfo, RemapMoveKind, ZirClassesMode, ZirRemapOp};
 
 /// Fallback synthetic source `Span` `(0, 0, 0)` mirroring `EMPTY_SPAN`.

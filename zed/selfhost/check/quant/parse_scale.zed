@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-check/src/quant/parse_scale.rs
 
 import check.quant.guard_a.{check_stochastic_rounding_seed, e_quant_invalid_spec};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.lit.{parse_int_lexeme};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.int.{int_as_small};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_ty};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ty_pat.{TypeArg};
-
 import types.quant.scale.{QuantScale, ScaleCarrier, ZeroPointMode, scale_carrier_parse};
-
 import types.quant.spec.{QuantRounding, StochasticSeed};
 
 /// Maximum unsigned 16-bit integer value (`65535`).

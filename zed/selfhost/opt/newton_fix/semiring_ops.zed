@@ -28,7 +28,6 @@ import opt.newton_fix.semiring.{
   u64_max_bits,
   u64_min,
 };
-
 import opt.newton_fix.semiring_ext.{
   MinMaxBottleneck,
   min_max_cmp_better,

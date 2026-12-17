@@ -4,33 +4,19 @@
 //! Mirrors the `check_fast_atoms` part of `crates/zed-types/src/union_tracker_fast.rs`.
 
 import types.arena_ctors.{arena_atom, arena_atom_payload};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.carrier.{carrier_mask_contains};
-
 import types.dnf.{Dnf};
-
 import types.dnf.indices.{ArenaTy, raw_result, typed_ids};
-
 import types.dnf.payload_expr.{payload_empty};
-
 import types.dnf_atom.{TagPayload, atom_set_sorted_payloads};
-
 import types.dnf_eval.{normalize_dnf};
-
 import types.empty.{empty_engine_new, engine_is_empty};
-
 import types.error.{TypeRefusal};
-
 import types.union.{narrow_union_type};
-
 import types.union.branch.{payload_expr_to_ty};
-
 import types.union_tracker_fast.{FastArmOut, FastArmRes};
-
 import types.union_tracker_spans.{materialize_atoms};
 
 /// Wraps a `#fastAtoms` arm result.

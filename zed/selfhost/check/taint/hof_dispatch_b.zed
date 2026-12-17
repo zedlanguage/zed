@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/taint/hof_dispatch.rs
 
 import check.taint.closure_env_map.{ClosureEnvMap, ParamFnCall, cenv_merge_expr};
-
 import check.taint.dispatch_work.{apply_callee_outer_param_calls, dispatch_param_fn_call};
-
 import check.taint.dispatch_work_a.{DispatchCtx};
-
 import check.taint.env_arena_a.{EnvId, MappedArgSlot, SlotSetId, arena_alloc_env, path_closure_env_empty};
-
 import check.taint.env_arena_b.{path_closure_env_attach_under_path};
-
 import check.taint.hof_carry_a.{synth_hof_slots};
-
 import check.taint.hof_dispatch_a.{map_sink_demand_slots};
-
 import check.taint.lattice_a.{taint_set_clean, taint_set_le};
-
 import check.taint.param_flow.{make_param_sink_violation};
-
 import check.taint.param_mask.{
   ParamMask,
   param_mask_bits,
@@ -29,27 +20,16 @@ import check.taint.param_mask.{
   param_mask_is_empty,
   param_mask_union,
 };
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{CallableMeta, TaintSummary, sentinel_param_taint_info};
-
 import check.taint.sink_unresolved_a.{eval_omitted_param_default};
-
 import check.taint.sink_unresolved_b.{build_mapped_slots};
-
 import check.taint.sink_val.{record_sink_demand};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Reports a single demanding callee parameter slot if tainted.

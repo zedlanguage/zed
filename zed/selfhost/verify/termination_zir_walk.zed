@@ -8,13 +8,9 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_walk.rs
 
 import verify.linear.{LinearIneq};
-
 import verify.termination_error.{IntMap, int_map_insert};
-
 import zir.arr.{contains_int, get_int};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_arith.{
   extract_edge_fact_interval,
   i64_bounds_insert,
@@ -23,9 +19,7 @@ import verify.termination_zir_arith.{
   param_edge_fact_i64_bound,
   zir_empty_region,
 };
-
 import zir.ir.{Region, ZirModule};
-
 import verify.termination_zir_ineq.{
   affine_arena_materialize_arg,
   affine_arena_new,
@@ -33,15 +27,10 @@ import verify.termination_zir_ineq.{
   val_models_insert,
   val_models_new,
 };
-
 import verify.termination_zir_ineq_ext.{VarTarget};
-
 import verify.termination_zir_walk_state.{RegionFrame, ZirWalkState};
-
 import verify.termination_zir_walk_ext.{push_region, region_frame_default};
-
 import verify.termination_zir_walk_types.{ReturnExprVal, ReturnVal, ZirMemberFacts, zir_member_facts_empty};
-
 import verify.termination_zir_walk_nodes.{visit_node};
 
 /// Pops the last [RegionFrame] from the walker worklist (`LIFO`).

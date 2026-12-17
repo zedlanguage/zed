@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-zir/src/rec/lower.rs
 
 import zir.builder.{param_spec_named};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.rec.driver.{build_driver_fn};
-
 import zir.rec.emit_types.{EulerTypes, euler_types_for_plan, pure_fact};
-
 import zir.rec.emitter.{
   RecEmitter,
   rec_begin_function,
@@ -25,17 +20,11 @@ import zir.rec.emitter.{
   rec_set_entry,
   rec_set_region_results,
 };
-
 import zir.rec.exit.{build_exit_fn, rec_specs_of};
-
 import zir.rec.types.{EulerMemberSpec, EulerTourPlan, EulerVariantSpec, euler_variant_recursive_child_count};
-
 import intern.interner.{StringInterner, interner_intern, sym_id};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Lowered module plus its three helper functions.

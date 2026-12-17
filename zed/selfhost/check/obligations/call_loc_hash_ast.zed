@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc_hash_ast.rs
 
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.decl.{PushTarget};
-
 import check.obligations.call_loc_hash.defaults.{
   CALL_LOCATION_IDENT,
   bin_op_debug_str,
@@ -14,19 +12,12 @@ import check.obligations.call_loc_hash.defaults.{
   range_kind_debug_str,
   sym_str,
 };
-
 import check.ports_consume.walk.{collect_pat_binders};
-
 import hash.hasher.{Hasher};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Worklist item for `callLocation`-erasing canonical AST hashing.

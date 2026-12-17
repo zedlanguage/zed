@@ -12,9 +12,7 @@ import rt.codec_bin_core.{
   check_and_reserve,
   length_width_byte_len,
 };
-
 import rt.heap_raw.{RtHeap};
-
 import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
 
 /// Wire format and its configured size ceiling.

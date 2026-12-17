@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/tail_return_indirect.rs
 
 import codegen.closure_gen_entry.{emit_conditional_clo_drop_entry, emit_direct_word_drops};
-
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -26,23 +24,14 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_entry.{emit_rc_ops};
-
 import codegen.ssa_share.{ShareLowerIndex, share_rc_dec_sym, share_rc_inc_sym};
-
 import codegen.tail_borrow.{tail_value_needs_rc};
-
 import codegen.tail_return_call.{TailBorrowedSlot, compute_transfer_owned_flag, emit_conditional_drop_tail};
-
 import num.error.{int_dec_str};
-
 import rt.word_atoms.{tag_atom};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.rc_model.{ModuleRcPlan, RcOp};
 
 /// Drops direct SSA `(tag, pay)` words using each argument's `SharePlan` RC symbol.

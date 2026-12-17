@@ -5,7 +5,6 @@
 //! long empty tails in `$O(\min(\text{cap}_a, \text{cap}_b))$`.
 
 import ds.id.{set_bool, set_int, set_str, u32_max};
-
 import intern.interner.{SymId};
 
 /// Dense map from [SymId] to `int` backed by parallel occupancy and value arrays.

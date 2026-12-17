@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/typed_holes.rs
 
 import check.env.{type_env_effective_type};
-
 import check.s5a_core.arr.{s5a_str_cmp, s5a_str_starts_with};
-
 import check.s5a_core.types.{CheckInputs, TypeEnv};
-
 import check.s5a_core.types_ops.{resolved_view_def};
-
 import check.typed_holes.types.{HoleCandidate, MAX_HOLE_CANDIDATES, TopCandidateEntry, TopHoleIndex};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId, DefKind};
-
 import types.arena_node.{TypeId, arena_carriers};
-
 import types.carrier.{
   CarrierMask,
   carrier_bit_index,
@@ -27,11 +19,8 @@ import types.carrier.{
   carrier_mask_is_empty,
   carrier_mask_single,
 };
-
 import types.carrier_iter.{carrier_mask_to_list};
-
 import types.print.{format_type};
-
 import types.subtype.{is_subtype};
 
 /// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.

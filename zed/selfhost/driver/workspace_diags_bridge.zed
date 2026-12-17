@@ -4,13 +4,9 @@
 //! `push_dot_prefixes`) iteratively in `O(|AST|)` time (`PortCaps = []`).
 
 import driver.s2_core.text.{str_starts_with_at};
-
 import driver.workspace_fs.{TextSpanEdit, is_ident_byte, push_valid_edit};
-
 import resolve.deps.text.{is_ascii_alpha, str_byte};
-
 import span.types.{Span};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -20,13 +16,9 @@ import syntax.ast.{
   arena_stmt,
   arena_stmt_span,
 };
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen_keys.{init_target_is_unkeyed};
-
 import syntax.ast.ids.{DeclId};
-
 import zir.arr.{get_int};
 
 /// ASCII byte constants for DotAssign autofix scanning.

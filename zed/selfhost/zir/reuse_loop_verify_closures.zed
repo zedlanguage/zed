@@ -5,15 +5,10 @@
 //! `verify_one_closure_site`).
 
 import zir.arr.{get_bool};
-
 import zir.ir.{ZirModule, zir_node_outputs};
-
 import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_escape_summary.{build_func_escape_summaries};
-
 import zir.reuse_loop_types.{
   FrameCallableSite,
   FuncEscapeSummary,
@@ -21,11 +16,8 @@ import zir.reuse_loop_types.{
   REFCOUNT_FRAME,
   ReuseLoopPlan,
 };
-
 import ds.id.{fill_bools, set_bool};
-
 import num.int.convert.{U64_MAX};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Checks every claimed `nonescaping_fn_params` mask of [plan] against masks rebuilt from [escapes] (Rust

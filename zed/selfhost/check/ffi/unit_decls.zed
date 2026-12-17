@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/ffi/unit_decls.rs
 
 import check.ffi.diag.{FfiDetailInfo, FfiMissingLostInfo, FfiSecretLeakInfo, FfiViolation};
-
 import check.ffi.represent_agg.{align_up_checked};
-
 import check.ffi.unit_fields.{UnitAuditState, collect_struct_deps};
-
 import check.ffi.unit_helpers.{
   AstLayoutCtx,
   ParsedStructAnnots,
@@ -18,21 +15,13 @@ import check.ffi.unit_helpers.{
   extract_bool_named_arg,
   extract_string_arg,
 };
-
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_ty, arena_type_span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.ty_pat.{ArrowParam};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// ASCII byte for forward slash (`/`).

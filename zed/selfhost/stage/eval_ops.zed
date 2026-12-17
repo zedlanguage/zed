@@ -5,37 +5,21 @@
 //! Mirrors: crates/zed-stage/src/eval_ops.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import kernel.error.{BuiltinAtoms};
-
 import kernel.term.{TermArena, term_get};
-
 import kernel.prim_cast.{f64_bits_to_f32_bits};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{TermId, ValArena, ValId};
-
 import num.float.{canon_f64_new, canon_f64_to_bits};
-
 import num.float32.{canon_f32_from_bits};
-
 import num.int.{DEFAULT_POW_MAX_BITS, int_add, int_from_zed, int_mul, int_neg, int_one, int_zero};
-
 import num.rat.{Rat, rat_new};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp};
-
 import stage.core_const as core_c;
-
 import stage.eval_cache.{PeEvalOutcome, ResidualReason};
-
 import stage.eval_r1_kernel.{
   builtin_atoms_from_ref,
   dispatch_kernel_prim,
@@ -46,9 +30,7 @@ import stage.eval_r1_kernel.{
   kernel_value_to_const,
   synthetic_builtin_atoms,
 };
-
 import stage.p2_core.ast_util.{parse_float_lexeme_str, parse_int_sym};
-
 import stage.p2_core.limits.{StageLimits, stage_limits_default};
 
 /// Auto-total map of ASCII literal tokens and decimal radix for rational parsing.

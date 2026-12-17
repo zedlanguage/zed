@@ -18,9 +18,7 @@ local fmt_nat_dec(n: int[0..]) -> Utf8String = if n < CONSTS[#decRadix] { fmt_di
 trace_int_dec(n: int) -> Utf8String = if n < 0 { "-" ++ fmt_nat_dec(0 - n) } else { fmt_nat_dec(n) };
 
 import hash.digest.{Digest, digest_zero};
-
 import verify.cert_error.{CertError};
-
 import verify.termination_error.{TerminationVerifyError};
 
 /// Payload for `#toModuleAlphaHashMismatch`.

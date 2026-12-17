@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/elab/block_elab/block_norm.rs
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import check.elab.block_plan.{
   BlockPlan,
   BlockStmtSlice,
@@ -23,9 +18,7 @@ import check.elab.block_plan.{
   block_stmt_slice_suffix_from,
   plan_block,
 };
-
 import check.s4_core.ast_walk.{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_block_form};
 
 /// Result of normalizing a uniform-checked block's statements and tail across Forms 0-3, including bare

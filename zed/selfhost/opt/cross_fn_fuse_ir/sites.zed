@@ -13,9 +13,7 @@ import opt.cross_fn_fuse.{
   role_is_consumer,
   role_is_producer,
 };
-
 import opt.cross_fn_fuse_ir.analyze.{get_bool};
-
 import opt.cross_fn_fuse_ir.ir_util.{
   collect_subtree_regions,
   compute_subtree_uses,
@@ -25,7 +23,6 @@ import opt.cross_fn_fuse_ir.ir_util.{
   node_outs,
   use_count_of,
 };
-
 import opt.cross_fn_fuse_ir.types.{
   FuncAnalysis,
   FusionCluster,
@@ -33,11 +30,8 @@ import opt.cross_fn_fuse_ir.types.{
   NO_IDX,
   default_func_def,
 };
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Checks whether direct callee [callee_fid] is eligible for fusion inside [caller_fid], updating skip

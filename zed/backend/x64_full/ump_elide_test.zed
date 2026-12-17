@@ -4,9 +4,7 @@
 //! `ZED_RT_ASSERT_UNIQUE` debug-poison hook, and fail-closed `@cryptosafe` isolation.
 
 import bytes_util.{gi};
-
 import inst.{REG};
-
 import ump_elide.{
   UMP_K,
   UmpNodeElision,

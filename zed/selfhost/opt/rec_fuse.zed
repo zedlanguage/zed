@@ -12,31 +12,20 @@
 //! - Runs independent `verify_rec_fuse_cert` before returning whenever `config.verify_after` holds.
 
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import opt.rec_fuse.analyze_core.{AnalyzeIdx, FusionCandidate};
-
 import opt.rec_fuse.types.{RecFuseConfig, RecFuseError, RecFuseStats, rec_fuse_stats_empty};
-
 import opt.rec_fuse_analyze.{analyze_idx_build, analyze_idx_refresh_func_roles};
-
 import opt.rec_fuse_batch.{collect_caller_batch};
-
 import opt.rec_fuse_builder.{OptCloneScratch, opt_clone_scratch_new};
-
 import opt.rec_fuse_lower_dispatch.{KindWitness, build_batch_patch};
-
 import verify.rec_fuse_check.{verify_rec_fuse_cert};
-
 import verify.rec_fuse_check_codec.{compute_rec_fuse_cert_digest, encode_rec_fuse_cert};
-
 import verify.rec_fuse_check_hash.{
   RecFuseModuleHasher,
   rec_fuse_module_hasher_new,
   rec_fuse_module_hasher_update_func,
 };
-
 import verify.rec_fuse_check_splice.{
   FuncNodeFenwick,
   compact_live_module,
@@ -45,22 +34,16 @@ import verify.rec_fuse_check_splice.{
   fenwick_set,
   splice_func_patch,
 };
-
 import verify.rec_fuse_check_splice_append.{SpliceIndexState};
-
 import verify.rec_fuse_check_types.{
   RecDeforestWitness,
   RecFuseCert,
   RecFuseStep,
   rec_fuse_witness_deforested_allocs,
 };
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ops.{id_span_empty};
-
 import zir.validate.{validate_module};
 
 /// Complete output of [optimize_rec_fuse] (`RecFuseResult`).

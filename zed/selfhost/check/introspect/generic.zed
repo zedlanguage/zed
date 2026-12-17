@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/introspect/generic.rs
 
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
-
 import types.mu.{arena_unfold_head};
-
 import types.print.{format_type};
 
 /// Diagnostic code: introspective generic function missing explicit type signature.

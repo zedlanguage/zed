@@ -7,19 +7,12 @@
 //! sweeps partially overlapping bounded negative congruences.
 
 import domains.bound.{Bound, bound_ge, bound_gt, bound_le, bound_lt, bound_max, bound_min};
-
 import domains.congruence.{Congruence, cong_is_subset_of, cong_meet};
-
 import domains.core_num.{default_crt_max_bits};
-
 import domains.finite_set.{FiniteSet, fs_contains};
-
 import domains.injective.types_ops.{sort_dedup_ints};
-
 import domains.interval.{Interval, iv_as_singleton, iv_is_empty};
-
 import domains.product.{IntDomain, dp_reduce};
-
 import types.int_set.{
   IntSpan,
   int_span_contains,
@@ -29,27 +22,21 @@ import types.int_set.{
   subtract_spans,
   subtract_spans_many,
 };
-
 import types.int_set_cong_parts.{PosCongGroup, collect_pos_domains, partition_neg_domains};
-
 import types.int_set_cong_seg.{
   IntDiffRes,
   dedup_congruences,
   modulus_overflow_refusal,
   uniform_segment_covered,
 };
-
 import types.int_set_cong_sweep.{SweepCtx, sweep_ctx_run};
-
 import types.int_set_cover_sweep.{SpanCongEntry};
-
 import types.int_set_index.{
   NegCongIndex,
   neg_cong_index_contains_elem,
   neg_cong_index_covers_all_sorted,
   neg_cong_index_get_by_cong,
 };
-
 import types.int_set_index_tree.{span_cong_tree_query_overlapping};
 
 /// Result of meeting `cong` with unbounded negative congruences under `DEFAULT_CRT_MAX_BITS`.

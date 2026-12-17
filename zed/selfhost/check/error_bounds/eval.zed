@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/error_bounds/eval.rs
 
 import check.error_bounds.elem.{iv_exp, iv_log, iv_sqrt, iv_trig};
-
 import check.error_bounds.interval.{
   BoundInterval,
   EbDetailInfo,
@@ -35,15 +34,10 @@ import check.error_bounds.interval.{
   req_int_bits,
   round_up,
 };
-
 import check.error_bounds.lower_util.{is_exact_const_in_carrier};
-
 import diag.text_util.{diag_int_dec};
-
 import num.error.{ord_to_int};
-
 import num.int.{int_bit_len, int_from_zed};
-
 import num.rat.{
   Rat,
   rat_abs,
@@ -58,7 +52,6 @@ import num.rat.{
   rat_recip,
   rat_zero,
 };
-
 import span.types.{Span};
 
 /// Evaluation output of `eval_dag` containing value intervals, errors, adjoints, and Taylor bounds.

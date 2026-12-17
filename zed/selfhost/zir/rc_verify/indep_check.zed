@@ -5,17 +5,11 @@
 //! Mirrors: crates/zed-zir/src/rc_verify/indep_liveness.rs
 
 import zir.ir.{ZirModule};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_region};
-
 import zir.rc_model.{RcPlanError};
-
 import zir.rc_verify.base.{RcCheck, int_list_contains};
-
 import zir.rc_verify.indep_liveness.{IndepLiveness, indep_outer_live_in};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Rejects a `Lambda` whose body subtree references an outer value it does not capture (Rust

@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_clone.rs
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
-
 import zir.rc_liveness.{ModuleLiveness, collect_child_regions, liveness_region};
-
 import zir.reuse_loop_clone_compound.{clone_map_vals, clone_out_facts, emit_cloned_compound, remap_keypath};
-
 import zir.reuse_loop_emit.{
   TrmcEmitter,
   trmc_emitter_attach_keypath,
@@ -26,7 +21,6 @@ import zir.reuse_loop_emit.{
   trmc_emitter_push_remap,
   trmc_emitter_set_region_results,
 };
-
 import ds.dense_map.{
   DenseMap,
   dense_map_contains_key,
@@ -34,9 +28,7 @@ import ds.dense_map.{
   dense_map_insert,
   dense_map_with_capacity,
 };
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Module-wide clone maps, allocated once per TRMC lowering run.

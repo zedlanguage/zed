@@ -2,13 +2,9 @@
 //! `Port`, and provenance capture (`zed/selfhost/kernel/tests/probe_eval_core.zed`).
 
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId};
-
 import kernel.eval_state.{eval_session_new, eval_session_with_func_fuel, eval_session_with_interner};
-
 import kernel.eval_types.{EvalConfig, FuncFuelEntry, FuncFuelTable, eval_config_default, func_fuel_table_new};
-
 import kernel.eval_wire.{
   eval_session_eval,
   kernel_eval,
@@ -16,9 +12,7 @@ import kernel.eval_wire.{
   kernel_eval_with_ports,
   kernel_eval_with_provenance,
 };
-
 import kernel.lineage.{lineage_len};
-
 import kernel.port.{
   memory_ports_new,
   ports_add_input,
@@ -26,9 +20,7 @@ import kernel.port.{
   ports_add_output,
   ports_output_entries,
 };
-
 import kernel.term.{KernelDagChunk, MatchArm, ParForkJoinMode, TermField, pat_alloc};
-
 import kernel.tests.probe_eval_util.{
   EvalCtx,
   ctx_atom_lit,
@@ -39,7 +31,6 @@ import kernel.tests.probe_eval_util.{
   ctx_term,
   encode_eval_res,
 };
-
 import kernel.value_types.{FamilyEntry, TermId, ValId, val_i64};
 
 /// Builds a Z-combinator tail-recursive sum `0 + 1 + ... + n` term for `O(1)` tail-call reuse testing.

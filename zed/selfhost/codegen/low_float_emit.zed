@@ -11,9 +11,7 @@ import codegen.low_float_emit.decoders.{
   simd_float_descriptors,
   spirv_float_descriptor,
 };
-
 import domains.low_float.{FloatFormat, float_format_preferred_acc};
-
 import types.numeric_family.{IntWidth, int_width_layout};
 
 /// Deterministic 12-bit GPU capability mask flags (`GpuCapMask`).

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/ir.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import syntax.consts.{
   ASCII_CR,
   ASCII_DIGIT_0,
@@ -17,7 +16,6 @@ import syntax.consts.{
   ASCII_UPPER_A,
   ASCII_UPPER_Z,
 };
-
 import span.types.{Span};
 
 /// Strict operating mode of a compiled user grammar.

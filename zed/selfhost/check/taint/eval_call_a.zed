@@ -4,53 +4,29 @@
 //! Mirrors: crates/zed-check/src/taint/eval_call.rs
 
 import check.taint.call_chains.{CallChainMap};
-
 import check.taint.closure_env_map.{ClosureEnvMap};
-
 import check.taint.closure_env_ret.{finish_non_sanitizer_callee};
-
 import check.taint.closure_env_ret_a.{record_returned_closure_env};
-
 import check.taint.defaults.{apply_sanitizer_callee, collect_arg_vals};
-
 import check.taint.dispatch_work.{apply_callee_outer_param_calls};
-
 import check.taint.dispatch_work_a.{DispatchCtx};
-
 import check.taint.field_flow.{resolve_method_nodes};
-
 import check.taint.field_flow_a.{live_expr_val};
-
 import check.taint.hof.{eval_unresolved_method_taint};
-
 import check.taint.hof_dispatch_a.{check_method_sink_if_needed};
-
 import check.taint.hof_dispatch_b.{apply_callee_param_fn_calls, apply_callee_sink_demands};
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join};
-
 import check.taint.param_flow_a.{ParamPathBind};
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_flow_a.{TaintSummary, taint_summary_clean};
-
 import check.taint.sink_unresolved_b.{build_mapped_slots};
-
 import check.taint.sink_val.{is_param_ufcs_call, record_param_ufcs_call};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Evaluates any outer-parameter callback calls recorded on callee [nid].

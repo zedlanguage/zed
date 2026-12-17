@@ -5,7 +5,6 @@
 //! `lower_theory_path`, `lower_rewrite_dir`).
 
 import intern.interner.{SymId};
-
 import verify.proof_kernel.expr.{
   BinOp,
   ProofExpr,
@@ -19,9 +18,7 @@ import verify.proof_kernel.expr.{
   expr_unary,
   expr_var,
 };
-
 import verify.proof_kernel.term.{PathStep, ProofPath, RewriteDir};
-
 import stage.p2_core.check_types.{
   TheoryBinOp,
   TheoryExpr,

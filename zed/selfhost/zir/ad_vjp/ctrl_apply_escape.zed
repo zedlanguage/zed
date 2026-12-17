@@ -8,13 +8,9 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_apply.rs.
 
 import zir.arr.{contains_int, slice_ints};
-
 import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.ad_vjp.lift_outer_scan.{direct_child_regions};
-
 import zir.ad_vjp.maps.{iimap_contains, iimap_new, iimap_set};
 
 /// Sentinel [Region] for unreachable out-of-bounds fallbacks.

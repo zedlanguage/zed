@@ -5,9 +5,7 @@
 //! unary safety (`Meets`) and 1-bit `#secret` CT verifier in `mop_verify.zed`.
 
 import bytes_util.{EXT_OP};
-
 import inst.{OP, REG, X64Inst};
-
 import x64_abi_consts.{ABI};
 
 /// MOp micro-operation kinds.

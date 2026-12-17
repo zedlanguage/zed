@@ -6,52 +6,36 @@
 //! Mirrors: crates/zed-stage/src/eval_r1.rs
 
 import ds.id.{fill_ints};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_intern, interner_new};
-
 import kernel.error.{builtin_atoms_from_interner};
-
 import kernel.eval_fuel_gen.{
   session_any_fuel_scope_tripped,
   session_charge_gen_step,
   session_tripped_fuel_atom,
   session_with_func_fuel,
 };
-
 import kernel.eval_state.{eval_session_new};
-
 import kernel.eval_types.{ActiveFuelScope, OptFuncFuel, eval_config_default, func_fuel_table_new};
-
 import kernel.port.{memory_ports_new};
-
 import kernel.term.{term_arena_new};
-
 import kernel.value_types.{TermId, val_arena_new};
-
 import opt.rec_fuse.types.{rec_fuse_config_debug, rec_fuse_config_release, rec_fuse_stats_empty};
-
 import resolve.model.{DefId};
-
 import resolve.prelude_interface_enc.{
   compute_interface_integrity_digest,
   encode_interface,
   encoded_interface_len,
   encoded_str_vec_len,
 };
-
 import resolve.prelude_interface_types.{
   PreludeDeclInterface,
   PreludeUnitInterface,
   prelude_interface_assemble,
   prelude_interface_version,
 };
-
 import span.types.{span_synthetic};
-
 import stage.eval_r1_table.{
   eval_budget_charge,
   eval_budget_max_pow_bits,
@@ -64,13 +48,9 @@ import stage.eval_r1_table.{
   pure_fn_table_new,
   pure_fn_table_register_decl,
 };
-
 import stage.p2_core.ast_util.{stage_resolved_view_empty};
-
 import stage.p2_core.limits.{StageLimits, default_mem_limit_bytes, default_work_limit};
-
 import stage.residual_topo_kahn.{kahn_sort_slot_graph};
-
 import stage.rt_compile.cache_buckets.{
   bucket_del_slot,
   bucket_next_cap,
@@ -78,17 +58,11 @@ import stage.rt_compile.cache_buckets.{
   digest_eq_fast,
   digest_hash56,
 };
-
 import stage.spec.crypto_facets.{cf_annots_has, cf_ast_type_is_secret, cf_facet_is_secret};
-
 import syntax.ast.{arena_alloc_decl, arena_alloc_expr, arena_alloc_type, arena_new};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{DeclAnnotated, DeclFunction};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ty_pat.{TypeFacet};
 
 /// Constants for Stage/Opt/Kernel parity probe assertions.

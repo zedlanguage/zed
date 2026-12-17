@@ -4,22 +4,16 @@
 //! Mirrors: crates/zed-check/src/gen/presburger_break.rs
 
 import check.gen.boundary_expr.{extract_const_i64, push_expr_children};
-
 import check.gen.presburger_cmp.{
   InductionVar,
   closed_form_exact_const,
   match_cmp_var_bound,
   match_presburger_stop_cmp,
 };
-
 import check.gen.types.{ClosedFormLen};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Negates a comparison operator when inside an `else` or `!` clause.

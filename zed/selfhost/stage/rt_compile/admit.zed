@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/rt_compile/admit.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.bta.types.{BtaSeeds};
-
 import stage.core_types.{SpecArg, spec_arg_is_dynamic};
-
 import stage.rt_compile.admit_hash.{hash_bta_seeds_impl};
-
 import stage.rt_compile.policy.{
   CompileCapabilityGrant,
   InputTaint,
@@ -24,11 +18,8 @@ import stage.rt_compile.policy.{
   capability_grant_validate_for,
   rt_compile_config_validate,
 };
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_outputs};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Perceus `RC=1` replacement on `[InputTaint]`.

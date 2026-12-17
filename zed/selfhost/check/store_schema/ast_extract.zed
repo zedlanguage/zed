@@ -3,26 +3,18 @@
 //! Mirrors: crates/zed-check/src/store_schema/ast_extract.rs
 
 import check.lit.{unescape_string_lit};
-
 import check.s5b_core.ports_meta.{StoreBackendKind};
-
 import check.store_schema.types.{
   PortCommitStrength,
   StoreCommitMode,
   StoreDriftCheckMode,
   e_store_binding_contract,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Extracted surface metadata from a parsed `with store(...)` facet chain.

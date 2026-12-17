@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-opt/src/placement/taint.rs (`design/05-05 §3.1`) in pure `SyntaxMode::DotAssign` Zed.
 
 import intern.interner.{sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir.{
   Node,
   Region,
@@ -15,7 +13,6 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, IdSpan, id_span_empty};
 
 /// Flat directed taint edge list accumulator `(src, dst)`.

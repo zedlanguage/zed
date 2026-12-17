@@ -6,9 +6,7 @@
 //! [zir.ad_vjp.theta_ckpt_branch].
 
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_begin_function,
   vb_create_region,
@@ -19,11 +17,8 @@ import zir.ad_vjp.builder.{
   vb_emit_theta,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.cotan.{cotan_type_for, pack_tuple_values, packed_tuple_type, unpack_tuple_values};
-
 import zir.ad_vjp.ctrl_flow.{vjp_primal_zir_type};
-
 import zir.ad_vjp.state.{
   FwdRegionState,
   ThetaCkptInfo,
@@ -38,17 +33,11 @@ import zir.ad_vjp.state.{
   vjp_orig_ty,
   vjp_push_job,
 };
-
 import zir.ad_vjp.theta_ckpt_online.{emit_online_binomial_update};
-
 import zir.ad_vjp.theta_ckpt_branch.{build_hint_step_branch, build_online_step_branch};
-
 import zir.ad_vjp.theta_revolve.{CkptTypes, ensure_revolve_helpers};
-
 import zir.ad_vjp.types.{vjp_config_not_diff_atom};
-
 import span.types.{Span};
-
 import zir.arr.{OptInt};
 
 /// Allocates the direct `step_vjp(s_packed, bar_packed) -> next_bar_packed` helper and schedules its

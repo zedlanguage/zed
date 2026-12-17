@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/theta.rs.
 
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_create_region,
   vb_emit_apply,
@@ -19,7 +17,6 @@ import zir.ad_vjp.builder.{
   vb_expect_1,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   cotan_map_add_contrib,
@@ -30,9 +27,7 @@ import zir.ad_vjp.cotan.{
   packed_tuple_type,
   unpack_tuple_values,
 };
-
 import zir.ad_vjp.ctrl_flow.{vjp_primal_zir_type};
-
 import zir.ad_vjp.state.{
   FwdRegionState,
   RevCtx,
@@ -46,11 +41,8 @@ import zir.ad_vjp.state.{
   vjp_orig_ty,
   vjp_push_job,
 };
-
 import zir.ad_vjp.theta_ckpt.{alloc_theta_vjp_helper};
-
 import zir.ad_vjp.types.{vjp_config_not_diff_atom};
-
 import span.types.{Span};
 
 /// Forward pass for `#linearTape` `Theta`: appends packed input states to a persistent array tape.

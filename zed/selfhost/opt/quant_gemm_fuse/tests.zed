@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-opt/src/quant_gemm_fuse/tests.rs
 
 import num.float.{f64_to_bits};
-
 import num.rat.{rat_is_positive, rat_one};
-
 import opt.fold_plan_exec_neumaier.{get_f64};
-
 import opt.quant_gemm_fuse.{plan_quant_kernels};
-
 import opt.quant_gemm_fuse.bound.{block_error_bound, quant_fuse_config_default};
-
 import opt.quant_gemm_fuse.kernel.{QuantOperand, quant_gemv_fused, quant_gemv_reference};
-
 import verify.fptaylor.{rat_inv_pow2};
-
 import zir.ir.{zir_module_new};
-
 import zir.ml_kernel.{
   QuantFormat,
   QuantKernelPlan,

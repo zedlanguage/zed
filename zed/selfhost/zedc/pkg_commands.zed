@@ -3,13 +3,9 @@
 //! Mirrors: crates/zedc/src/pkg_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec};
-
 import hash.digest.{Digest};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.text_util.{str_starts_with};
-
 import zedc.commands.{
   BuildArgs,
   CliDiagFormat,
@@ -19,9 +15,7 @@ import zedc.commands.{
   PortCaps,
   default_cli_caps,
 };
-
 import zedc.core.text.{str_contains, str_join, str_replace_range, str_to_ascii_lower};
-
 import zedc.port_cli_log.{
   MainLimits,
   RunPortArgs,

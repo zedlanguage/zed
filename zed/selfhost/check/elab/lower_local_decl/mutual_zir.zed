@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/mutual_zir.rs
 
 import intern.interner.{SymId, sym_id};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena.{ty_arena_get};
-
 import types.arena_node.{TypeId};
-
 import zir.builder.{
   ParamSpec,
   builder_add_function,
@@ -26,15 +18,10 @@ import zir.builder.{
   param_spec_named,
   param_spec_new,
 };
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr.{lower_expr_iter};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -45,28 +32,21 @@ import check.elab.lower_expr_step.{
   zir_emit_lambda,
   zir_set_region_results,
 };
-
 import check.elab.lower_local_decl.mutual_zir_caps.{
   collect_shared_outer_captures,
   gather_outer_capture_vals,
   value_edge_fact,
 };
-
 import check.elab.lower_local_decl.mutual_zir_collect.{
   CapturingRecMember,
   collect_capturing_rec_group,
   compute_local_fn_sccs_impl,
   lower_zir_overload_alias,
 };
-
 import check.elab.lower_local_decl.order.{LocalFnEntry};
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.s4_core.typed_unit.{typed_def_type};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
-
 import check.s4_core.zir_step_types.{SavedLambdaEnv};
 
 /// Allocated private ZIR helper function backing one member of a capturing recursive SCC.

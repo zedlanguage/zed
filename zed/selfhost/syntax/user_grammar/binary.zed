@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/binary.rs
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import syntax.user_grammar.binary_bits.{
   BitReader,
   bit_reader_byte_pos,
@@ -15,9 +13,7 @@ import syntax.user_grammar.binary_bits.{
   bit_reader_read_terminated,
   bit_reader_remaining_bits,
 };
-
 import syntax.user_grammar.binary_scalar.{bsearch_tag_keys};
-
 import syntax.user_grammar.compile_types.{
   BinItemCountedRepeat,
   BinItemScalar,
@@ -30,7 +26,6 @@ import syntax.user_grammar.compile_types.{
   ug_rule_name,
   ug_sym_str,
 };
-
 import syntax.user_grammar.engine_doc.{
   DocBuilder,
   doc_alloc_bytes,
@@ -39,7 +34,6 @@ import syntax.user_grammar.engine_doc.{
   doc_alloc_struct,
   doc_builder_new,
 };
-
 import syntax.user_grammar.error.{
   ExecErrInputTooLarge,
   ExecErrModeMismatch,
@@ -47,9 +41,7 @@ import syntax.user_grammar.error.{
   GrammarExecError,
   GrammarSyntaxError,
 };
-
 import syntax.user_grammar.ir.{scalar_type_as_str};
-
 import syntax.user_grammar.value.{ParsedDocument, ParsedField, ParsedNodeUnion, ParsedValueId, scalar_as_i64};
 
 /// Payload for `#finishStruct` decode task.

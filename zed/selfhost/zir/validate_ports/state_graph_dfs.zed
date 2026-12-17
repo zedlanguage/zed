@@ -5,15 +5,10 @@
 //! `collect_escape_and_outer_lam_refs`, `record_outer_lam_ref`).
 
 import zir.validate_ports.state_graph_ext.{canon_val, child_region_ids, resolve_known_lambda, value_get};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir.{ZirModule, zir_node_inputs};
-
 import zir.hash.util.{default_func_def, default_node, default_region};
 
 /// Reference to an outer SSA value inside a nested `#lambda` body (the Rust tuple

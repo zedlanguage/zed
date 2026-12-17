@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/rt_type_test.rs
 
 import codegen.rt_coll.{seq_items_vec};
-
 import codegen.rt_owned.{user_atom_id_of};
-
 import codegen.rt_type_test_ops.{
   index_node_offsets,
   matches_carrier,
@@ -15,15 +13,10 @@ import codegen.rt_type_test_ops.{
   matches_int_set,
   read_u32_at,
 };
-
 import codegen.s3_core.abi.{INTERNAL_MULTI_PAYLOAD_TAG};
-
 import rt.heap.{heap_header};
-
 import rt.heap_pam_seq.{heap_pam_seq_to_vec};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
-
 import rt.heap_tags.{
   obj_tag_array,
   obj_tag_atom_payload,
@@ -34,7 +27,6 @@ import rt.heap_tags.{
   obj_tag_record,
   obj_tag_tuple,
 };
-
 import rt.word.{Word, word_as_atom, word_as_bool, word_unit};
 
 /// `ZEDTY\x01\x00\x00` binary descriptor header bytes and field offsets.

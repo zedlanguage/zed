@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/narrow_arith.rs
 
 import check.lit.{eval_const_int};
-
 import check.narrow_core.{
   NarrowCtx,
   apply_guard_1,
@@ -12,15 +11,10 @@ import check.narrow_core.{
   apply_var_cmp_const,
   resolve_single_var,
 };
-
 import check.s5b_core.env.{TypeEnv};
-
 import domains.constraint.{CmpOp, VarId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Exact classification of a `x mod m (== | !=) r` guard.

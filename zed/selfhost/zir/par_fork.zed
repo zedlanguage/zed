@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-zir/src/par_fork.rs
 
 import zir.facts.{EdgeFact};
-
 import zir.ir_ops.{ForkMode, JoinMode};
-
 import num.int.convert.{U64_MAX};
-
 import span.types.{u32_max};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Encodes [mode] to its binary wire tag (`0..=3`).

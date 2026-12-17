@@ -10,11 +10,8 @@ import driver.live_patch.code_table.{
   code_table_swap_slot,
   verify_patch_authority,
 };
-
 import driver.live_patch.types.{ChangeCheckpoint, FnSlotId, LivePatchCap, LivePatchError};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import zir.arr.{get_int};
 
 /// Single slot edit pair `(slot, new_spec)` submitted to [apply_reactive_specs].

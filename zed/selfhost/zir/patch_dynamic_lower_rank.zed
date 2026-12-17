@@ -19,7 +19,6 @@ import zir.theta_lower.{
   appender_emit_prim,
   appender_set_region_results,
 };
-
 import zir.patch_lower.dyn_ctx.{
   DynLowerCtx,
   dyn_step_specs,

@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws3_tests.rs
 
 import intern.interner.{interner_intern, interner_new};
-
 import verify.fuse_check.error.{fuse_check_context_strict};
-
 import verify.fuse_check.guards as fg;
-
 import verify.fuse_check.guards_algebra.{check_prefix_scan_sound};
-
 import verify.fuse_check.index.{verify_index_build};
-
 import verify.fuse_check.purity_cache.{verify_purity_cache_build};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.law_replay.error.{law_replay_context_strict};
-
 import verify.law_replay.guards.{
   guard_lambda_arity,
   guard_lambda_body_of,
@@ -26,9 +18,7 @@ import verify.law_replay.guards.{
   guard_static_failure_atom,
   is_pure_total_node,
 };
-
 import verify.law_replay.index.{replay_index_build};
-
 import verify.law_replay.monoid.{
   classify_scan_monoid,
   nonzero_int_problem,
@@ -36,7 +26,6 @@ import verify.law_replay.monoid.{
   static_empty_collection,
   static_singleton_collection,
 };
-
 import verify.law_replay.r3_cov_laws_helpers.{
   bit_if,
   f_arr_int,
@@ -69,15 +58,10 @@ import verify.law_replay.r3_cov_laws_helpers.{
   tb_region,
   tb_results,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{keypath_from_steps, origin_synthetic, value_keypath_derived};
 
 /// Fixture holding the module and handles for the guards/monoid/scan edge cases.

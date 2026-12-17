@@ -5,17 +5,11 @@
 //! Part of the 1-to-1 port of `crates/zed-verify/src/fuse_check/roles.rs`.
 
 import verify.fuse_check.index.{VerifyIndex, idx_producer};
-
 import verify.fuse_check.index_base.{node_ins};
-
 import verify.fuse_check.zir_eq.{node_empty};
-
 import verify.fuse_check.zir_prim_eq.{zir_prim_eq};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{NodeKind, PrimOp};
 
 /// Tests whether [init]'s edge fact carries `AliasClass::Unique`.

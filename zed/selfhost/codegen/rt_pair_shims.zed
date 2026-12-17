@@ -10,9 +10,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_prim_small_int.rs
 
 import codegen.abi_map.{ValRepr};
-
 import codegen.s1_core.clif_ir.{ClifSignature, clif_sig_sysv};
-
 import rt.pair_slab.{encode_niched_atom, niched_raw_is_sentinel};
 
 /// Named C-ABI runtime symbol descriptor for `libzed_aot_rt.a` and JIT registration.

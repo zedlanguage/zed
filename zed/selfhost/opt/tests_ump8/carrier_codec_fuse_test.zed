@@ -10,9 +10,7 @@
 //! Mirrors: crates/zed-opt/src/carrier_fuse/tests.rs, crates/zed-opt/src/codec_fuse/tests.rs.
 
 import intern.interner.{sym_id};
-
 import opt.carrier_fuse.{carrier_fuse_module_default};
-
 import opt.carrier_fuse_guards.{
   FIRST_SLOT,
   NO_IDX,
@@ -20,21 +18,13 @@ import opt.carrier_fuse_guards.{
   get_node_safe,
   get_region_safe,
 };
-
 import opt.codec_fuse.{codec_fuse_module_default, optimize_carrier_and_codec_module};
-
 import opt.codec_fuse_types.{codec_fuse_default_config};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_with_purity};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_new};
 
 /// File-local numeric constants.

@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-stage/src/residual_fold.rs (`ResidualBudget`, `FoldCache`, `compute_pure_funcs`).
 
 import ds.id as dsid;
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import num.int.{DEFAULT_POW_MAX_BITS};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_ops.{const_val_mem_bytes};
-
 import stage.p2_core.limits.{StageLimits};
-
 import stage.residual_topo.{
   ModuleTopoDeps,
   module_topo_deps_build,

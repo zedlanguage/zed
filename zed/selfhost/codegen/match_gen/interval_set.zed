@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/match_gen/interval_set.rs
 
 import codegen.match_plan.range.{is_cryptosafe_switch_scope};
-
 import codegen.s2_core.abi.{ValRepr};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{
   ClifFunc,
   ClifModule,
@@ -16,7 +13,6 @@ import codegen.s2_core.clif.{
   clif_fresh_val,
   clif_module_add_rodata,
 };
-
 import zir.interval_set.{
   IntervalLoweringPlan,
   TestIntervalSetSpec,
@@ -25,15 +21,10 @@ import zir.interval_set.{
   test_interval_set_classify_strategy,
   test_interval_set_with_negated,
 };
-
 import zir.interval_set_ops.{ZirInterval, zir_interval_is_universal};
-
 import zir.ir.{Node, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.type_test_types.{is_type_test_spec_bytes};
 
 /// Returns `true` when a `Unit`-typed `ConstVal::Bytes` carries an inline interval-set or type-test spec.

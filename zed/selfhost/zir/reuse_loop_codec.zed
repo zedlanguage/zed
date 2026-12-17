@@ -8,15 +8,10 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_codec.rs
 
 import zir.bytes.{int_to_le_bytes};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_reuse.layout.{ReuseLayout, ReuseSizeClass};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_types.{
   FrameCallableSite,
   FuncEscapeSummary,
@@ -28,15 +23,10 @@ import zir.reuse_loop_types.{
   reuse_scope_tag,
   trmc_hole_op_tag,
 };
-
 import ds.radix.{radix_sort_order_u64};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner};
-
 import span.types.{u32_max};
 
 /// Magic bytes identifying a canonical `ReuseLoopPlan` binary payload (`b"ZRLP"`).

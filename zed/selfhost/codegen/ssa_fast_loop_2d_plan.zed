@@ -11,11 +11,8 @@ import codegen.ssa_fast_loop_2d_match.{
   zir_get_value,
   const_i64_pub,
 };
-
 import zir.ir.{Node, Region, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind, PrimOp};
 
 /// Maximum node budget in an outer 2D fast-loop region.

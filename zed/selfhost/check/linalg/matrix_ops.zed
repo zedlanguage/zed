@@ -5,25 +5,15 @@
 //! Mirrors: crates/zed-check/src/linalg/matrix_ops.rs
 
 import check.linalg.contraction_a.{CheckedLinalgResult};
-
 import check.linalg.dispatch.{plan_dispatch};
-
 import check.linalg.matrix_ops_a.{cholesky_level_units, unify_square_rank2};
-
 import check.linalg.structure.{StructuredMatrixKind, e_linalg_carrier_error, e_linalg_unit_mismatch};
-
 import check.tensor.ops.{check_tensor_inv, check_tensor_solve};
-
 import check.tensor.units_a.{TensorType, eval_unit_op, tensor_carrier_as_str, tensor_validate_level_units};
-
 import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.unify.{ShapeUnifier};
-
 import domains.units.ext_intern.{StringInterner};
-
 import span.types.{Span};
 
 /// Checks Cholesky factorization `cholesky(A)` (`A = L * L^T`).

@@ -14,7 +14,6 @@ import opt.converge.analyze_loop_step.{
   extract_theta_from_gen_buf,
   is_fixpoint_continue_pred,
 };
-
 import opt.converge.analyze_util.{
   def_of,
   find_pos,
@@ -26,17 +25,11 @@ import opt.converge.analyze_util.{
   peel_load_param,
   resolve_in_region,
 };
-
 import opt.converge.types.{ArgSlot, FixpointMatch, ModuleSummary, fixpoint_match_none};
-
 import opt.laws.op_mask.{edge_fact_of, region_slice_arr};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Result bundle for `extract_bounded_loop_gamma` / `extract_bounded_gamma_theta`.

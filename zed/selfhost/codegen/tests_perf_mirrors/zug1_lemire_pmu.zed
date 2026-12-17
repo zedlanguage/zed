@@ -12,7 +12,6 @@
 //!   `bv_peephole`, and `[Word, Word]` const fast-path SSA emission.
 
 import codegen.s3_core.abi.{AtomTable, ValRepr, atom_table_default};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   IrSig,
@@ -25,19 +24,14 @@ import codegen.s3_core.clif_ir.{
   ir_iconst,
   ir_switch_to_block,
 };
-
 import codegen.ssa_fast_div.{
   emit_const_euclid_mod_pos_ir,
   try_emit_bv_peephole_ir,
   try_emit_word_const_fast_ir,
 };
-
 import codegen.ssa_user_grammar.{try_emit_user_grammar_prim_specialized};
-
 import codegen.ssa_user_grammar.plan.{RtGrammarProgram, RtGrammarRule, RtScalarType, scalar_byte_len};
-
 import codegen.ssa_user_grammar.text_ser.{is_word_byte_const};
-
 import rt.word_atoms.{tag_int};
 
 /// Creates a fresh empty [IrFunc] positioned at entry block `0`.

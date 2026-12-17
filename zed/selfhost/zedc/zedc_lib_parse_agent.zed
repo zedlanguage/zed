@@ -11,11 +11,8 @@ import zedc.agent_commands.{
   ViewArgs,
   default_around_radius,
 };
-
 import zedc.core.text.{parse_uint_dec};
-
 import zedc.zedc_lib_parse_tools.{cli_is_flag, cli_need_val, parse_file_json_dot};
-
 import zedc.zedc_lib_types.{Command};
 
 /// Parses `zedc skills [list | get <topic> [--section <s>]] [--json]`.

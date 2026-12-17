@@ -4,11 +4,8 @@
 //! `crates/zed-domains/src/injective/piecewise.rs` in pure `SyntaxMode::DotAssign` Zed.
 
 import domains.injective.eval.{default_witness_vec, opt_int_pair_none};
-
 import domains.injective.eval_verify.{opt_collision_none, set_witness_at, verify_collision_pair};
-
 import domains.injective.packing_stride.{OptOutcome, opt_outcome_is_none};
-
 import domains.injective.piecewise_cover.{
   LinearPiece,
   cong_add,
@@ -17,11 +14,8 @@ import domains.injective.piecewise_cover.{
   idom_meet_bounded,
   pick_two_ints_in_int_domain,
 };
-
 import domains.injective.piecewise_heap.{cmp_interval_lo};
-
 import domains.injective.piecewise_sweep.{piecewise_refusal, verify_disjoint_images};
-
 import domains.injective.types.{
   CheckMode,
   InjectivityOutcome,
@@ -32,13 +26,9 @@ import domains.injective.types.{
   PieceBranch,
   check_mode_wants_collision,
 };
-
 import domains.injective.types_ops.{injective_crt_max_bits, opt_domain_refusal_some};
-
 import domains.shapes.ext_dom.{iv_add, iv_is_empty, iv_meet, iv_mul_const, iv_singleton};
-
 import domains.shapes.ext_dom_int.{IntDomain, cong_singleton, cong_top, idom_reduce, opt_fset_none};
-
 import domains.units.ext_num.{int_to_dec};
 
 /// Outcome of collecting and validating active linear pieces across all branches.

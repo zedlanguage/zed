@@ -8,9 +8,7 @@ import codegen.strategy.catalog.{
   cranelift_default_pipeline,
   mlir_default_pipeline,
 };
-
 import codegen.strategy.catalog_data.{catalog_digest, construct_lowering, pass_descriptor};
-
 import codegen.strategy.profiles.{
   manifest_digest,
   supports_fpu,
@@ -18,7 +16,6 @@ import codegen.strategy.profiles.{
   supports_speculative_select,
   target_profile,
 };
-
 import codegen.strategy.pure_zed.{
   ValidatedPureZedPlan,
   all_pure_zed_passes,
@@ -28,9 +25,7 @@ import codegen.strategy.pure_zed.{
   validate_pure_zed_custom_plan,
   validate_pure_zed_plan,
 };
-
 import codegen.strategy.spec_policy.{SpeculativeRejectReason, SpeculativeSelectCandidate};
-
 import codegen.strategy.targets.{
   LowerSupport,
   NumericCarrier,
@@ -40,7 +35,6 @@ import codegen.strategy.targets.{
   evaluate_speculative_select,
   validate_speculation_policy,
 };
-
 import codegen.strategy.validate.{
   StrategyValidationError,
   ValidatedLoweringPlan,
@@ -48,7 +42,6 @@ import codegen.strategy.validate.{
   validate_lowering_plan,
   validate_pass_on_target,
 };
-
 import hash.digest.{Digest};
 
 /// Computes the canonical 32-byte BLAKE3 manifest digest across all 12 targets.

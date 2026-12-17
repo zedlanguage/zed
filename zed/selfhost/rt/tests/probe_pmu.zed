@@ -1,15 +1,10 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.bytes.{rt_heap_alloc_bytes};
-
 import rt.cpu_features.{cpu_feat_bits, cpu_tier_masks};
-
 import rt.heap.{heap_can_reuse_slot, heap_dec_rc, heap_new, heap_total_alloc_bytes, rt_heap_live_objects};
-
 import rt.heap_tags.{obj_tag_bytes_slice};
-
 import rt.memo.{memo_limits_unbounded, memo_limits_with_max_entries};
-
 import rt.memo.scope.{
   memo_scope_enter,
   memo_scope_exit,
@@ -19,7 +14,6 @@ import rt.memo.scope.{
   memo_scope_stack_with_limits,
   memo_scope_stats,
 };
-
 import rt.pmu_abi.{
   PmuAbiCtx,
   pmu_abi_close,
@@ -29,7 +23,6 @@ import rt.pmu_abi.{
   pmu_abi_start,
   pmu_abi_stop_read,
 };
-
 import rt.pmu_port.{
   PmuSample,
   ScalingInput,
@@ -50,9 +43,7 @@ import rt.pmu_port.{
   pmu_verdict_code,
   unpack_pmu_handle,
 };
-
 import rt.word.{word_as_atom, word_as_int, word_int, word_unit};
-
 import rt.word_atoms.{
   atom_alloc_failed,
   atom_empty,

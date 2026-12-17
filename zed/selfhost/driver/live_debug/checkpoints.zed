@@ -12,17 +12,11 @@ import driver.agent_json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.live_debug.nan_origin.{NanOriginReport, nan_origin_render_json};
-
 import driver.port_replay.{ContinueTier, WaveBatch, WaveReplayReport};
-
 import driver.port_replay.exec.{WaveLogEvent, WaveOutcome};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import zir.arr.{get_int};
 
 /// Single deterministic wave checkpoint inside a [LiveDebugTimeline].

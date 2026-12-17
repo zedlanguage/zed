@@ -10,11 +10,8 @@
 //! - Verifies reduced multi-chunk DAGs with `validate_dag_acyclic_and_transitive_reduced`.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{fill_ints, node_id, set_int};
-
 import ds.topo.{topo_sort};
-
 import opt.par_fork_plan.dag_coarsen_types.{
   ChunkTransfer,
   CoarsenedChunk,
@@ -30,9 +27,7 @@ import opt.par_fork_plan.dag_coarsen_types.{
   push_nested_int,
   sort_topo_by_b_level,
 };
-
 import opt.par_fork_plan.dag_heft.{choose_dag_fork_mode, compute_heft_lpt_schedule};
-
 import opt.par_fork_plan.types.{
   ForkPlanError,
   max_transitive_reduce_chunks,
@@ -40,11 +35,8 @@ import opt.par_fork_plan.types.{
   sat_add_u64,
   wq_zero,
 };
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.par_fork.{DagChunkEdge};
-
 import zir.par_fork_io_dag.{validate_dag_acyclic_and_transitive_reduced};
 
 /// Result of exact bitset transitive reduction paired with direct quotient data-transfer latencies.

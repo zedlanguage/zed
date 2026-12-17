@@ -10,15 +10,10 @@
 //! Complexity: $O(1)$ interns per builder, apart from big-integer arithmetic in constant decrement.
 
 import num.float.{CanonF64, canon_f64_new};
-
 import num.float32.{CanonF32, canon_f32_from_bits};
-
 import num.int.{int_from_zed};
-
 import num.rat.{rat_from_int, rat_one, rat_sub};
-
 import num.rat.float_conv.{rat_to_f32_rne_bits, rat_to_f64_rne};
-
 import opt.symbolic.arena.{
   SymArena,
   sym_add,
@@ -33,13 +28,9 @@ import opt.symbolic.arena.{
   sym_sub,
   sym_zero_of,
 };
-
 import opt.symbolic.arena_node.{sn_const_f32, sn_const_f64, sn_const_int, sn_const_rat, sn_neg};
-
 import opt.symbolic.arena_pred.{is_one_const, is_zero_const};
-
 import opt.symbolic.fmt_ops.{cf32_sub, cf64_sub, f32_one_bits, f64_one_bits};
-
 import opt.symbolic.types.{carrier_f32, carrier_f64, carrier_rat};
 
 /// Lifts an integer constant [id] into [target] carrier when differentiating mixed-carrier powers.

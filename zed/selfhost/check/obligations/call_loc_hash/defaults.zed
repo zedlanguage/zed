@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc_hash/defaults.rs
 
 import syntax.ast.expr_ops.{BinOp, CallArg, Param, RangeKind, UnaryOp};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
 /// ASCII byte for apostrophe/prime (`'`).

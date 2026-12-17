@@ -1,13 +1,9 @@
 //! Mirrors: crates/zed-rt/src/pmap_balance.rs
 
 import rt.heap.{heap_bump_reuse_count, heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{heap_is_unique_ptr, heap_write_pmap_node};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_word_from_ptr};
-
 import rt.heap_tags.{RtErr, RtError};
-
 import rt.pmap_node.{
   heap_alloc_pmap_node_owned,
   heap_alloc_pmap_node_ptr_owned,
@@ -15,7 +11,6 @@ import rt.pmap_node.{
   heap_pmap_node_read,
   heap_refresh_pmap_node_meta,
 };
-
 import rt.word.{Word, word_unit};
 
 /// Computes the AVL balance factor `left_height - right_height` for `PMapNode` [addr].

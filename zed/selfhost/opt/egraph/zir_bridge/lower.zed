@@ -19,17 +19,11 @@
 //! `S` secret params.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import intern.interner.{sym_id};
-
 import opt.egraph.core.{EGraph, EgErrResult, eg_add, eg_mark_secret};
-
 import opt.egraph.node.{ENode, enode_ac_multi, enode_empty, enode_var};
-
 import opt.egraph.node_limits.{eg_err_ac_arity_limit, eg_err_is_ok, eg_err_ok};
-
 import opt.egraph.zir_bridge.lower_prim.{zb_classify_pure_ac_op, zb_lower_const_val, zb_lower_prim_operands};
-
 import opt.egraph.zir_bridge.types.{
   ZTY_TAG,
   IEEE_OP_TAG,
@@ -42,19 +36,12 @@ import opt.egraph.zir_bridge.types.{
   zir_type_scalar_tag,
   zty_is_scalar,
 };
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Dense lowering environment mirroring Rust `LowerEnv` (`vals` and `const_ints` maps).

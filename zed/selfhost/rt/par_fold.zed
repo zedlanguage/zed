@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/par_fold_f64.rs
 
 import rt.heartbeat.{canonical_tree_split};
-
 import rt.word_atoms.{canon_nan_bits};
-
 import rt.word_f64.{f64_to_bits};
-
 import rt.worker_env.{resolve_executor_workers_from};
 
 /// Built-in IEEE-754 `f64` reduction operators supported on Zed's canonical tree.

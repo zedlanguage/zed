@@ -6,7 +6,6 @@
 //! importing the module lowering and structural module validator.
 
 import zir.rec.types.{EulerMemberSpec, EulerTourPlan, EulerVariantSpec, RecZirError};
-
 import intern.interner.{SymId};
 
 /// Builds the mapped-parameter set and returns the first repeated parameter (the `mapped_set` loop of Rust

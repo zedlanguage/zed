@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_precond.rs
 
 import intern.interner.{sym_id};
-
 import verify.fuse_check.zir_eq.{node_empty};
-
 import verify.rec_fuse_check_emit.{node_inputs_or_empty};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir.{ValueDef, ZirModule, zir_const_val, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, NodeId, ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Observable effect classification of an RVSDG region subtree.

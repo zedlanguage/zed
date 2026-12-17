@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/mix/structured_par.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{sym_id};
-
 import span.types.{Span, span_synthetic};
-
 import stage.mix.env.{
   eng_bind_entry,
   eng_bind_node_outs,
@@ -18,7 +16,6 @@ import stage.mix.env.{
   eng_materialize_vals,
   eng_topo_nodes,
 };
-
 import stage.mix.types.{
   DagScheduleFinish,
   MixEngine,
@@ -30,13 +27,9 @@ import stage.mix.types.{
   mix_region_work_normal,
   node_arena_bytes,
 };
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.builder_emit.{builder_emit_dag_schedule, builder_emit_par_bool, builder_emit_par_fork};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_unknown};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -51,11 +44,8 @@ import zir.ir.{
   zir_par_fork_plan_for,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind, ParBoolOp, PrimOp};
-
 import zir.par_fork.{DagChunkMeta, DagScheduleEmitSpec, ParForkEmitSpec};
 
 /// Maps a list of branch regions onto fresh child regions and work items for `MixEngine`.

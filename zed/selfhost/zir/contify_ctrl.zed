@@ -8,13 +8,9 @@
 //! `zir.contify_ctrl_step`.
 
 import zir.builder_emit.{builder_emit_apply, builder_emit_port_call, builder_emit_prim};
-
 import zir.contify_lower.{remap_fact};
-
 import zir.contify_meta_rw.{rewriter_copy_remap_if_present, rewriter_is_contified_lambda_val};
-
 import zir.contify_region_ops.{rewriter_bind_old_outputs};
-
 import zir.contify_rewrite_types.{
   Rewriter,
   rewriter_emit_const,
@@ -23,17 +19,11 @@ import zir.contify_rewrite_types.{
   rewriter_record,
   rewriter_src_region_params,
 };
-
 import zir.contify_types.{OptValueId};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{ApplyTarget, ConstVal, NodeKind, PrimOp};
-
 import span.types.{Span};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Emits a primitive node into [rid] and returns its output (`0` on recorded failure).

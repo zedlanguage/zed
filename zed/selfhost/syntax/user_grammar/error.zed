@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/error.rs
 
 import ds.id.{int_to_str};
-
 import syntax.consts.{ASCII_BACKSLASH, ASCII_CR, ASCII_DQUOTE, ASCII_LF, ASCII_SPACE, ASCII_TAB};
-
 import syntax.error.{SyntaxError};
-
 import syntax.user_grammar.ir.{GrammarMode, grammar_mode_as_str};
 
 local UTF8_CONT_MASK = 0xC0;

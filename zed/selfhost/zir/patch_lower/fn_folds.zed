@@ -8,13 +8,9 @@
 //! Mirrors: crates/zed-zir/src/patch_lower/fn_folds.rs
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.patch.{PatchEditSpec, PatchUpdateOp};
-
 import zir.theta_lower.{atom_fact, pure_bool_fact, pure_int_fact};
-
 import zir.patch_lower.fn_emit.{
   FnEmitter,
   fe_create_region,
@@ -24,13 +20,9 @@ import zir.patch_lower.fn_emit.{
   fe_emit_prim,
   fe_set_results,
 };
-
 import zir.patch_lower.types.{LowerAtoms, lower_atoms_intern_custom};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import zir.arr.{opt_int_or};
 
 /// Result bundle threading [FnEmitter], [LowerAtoms], `StringInterner`, and `(present, val)`.

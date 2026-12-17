@@ -3,7 +3,6 @@
 //! overload resolver (`zed/compiler/resolve.zed`).
 
 import libzed.core.ds as lds;
-
 import libzed.algo.graph as lg;
 
 // --- Lexical Scope Stack with Amortized O(1) Undo Trail ---

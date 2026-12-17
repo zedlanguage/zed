@@ -19,17 +19,11 @@ import zir.frames_eval_vm.{
   set_env,
   zval_as_bool,
 };
-
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.ir.{FuncDef, Node, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import intern.interner.{sym_id};
 
 /// Explicit interpreter continuation frame matching `frames_eval_vm::Frame`.

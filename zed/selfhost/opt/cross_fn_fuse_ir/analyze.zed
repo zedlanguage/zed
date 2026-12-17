@@ -6,19 +6,12 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/analyze.rs.
 
 import opt.cross_fn_fuse.{CollectionRole, CrossFnFuseConfig};
-
 import opt.cross_fn_fuse_ir.ir_util.{collect_subtree_regions, get_node_at, get_region_at};
-
 import opt.cross_fn_fuse_ir.role_scan.{classify_func_body_role};
-
 import opt.cross_fn_fuse_ir.types.{FuncAnalysis, NO_IDX, default_func_def};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{ZirModule, zir_has_par_fork_plans};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Returns `true` iff [op] is pure and safe to clone during cross-function fusion.

@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/taint/call_chains.rs
 
 import check.taint.closure_env_map.{OuterParamFnCallArg};
-
 import check.taint.param_flow.{ParamFnCallArg};
-
 import check.taint.param_mask.{ParamMask, outer_captures_empty};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
 
 /// Tracks a value produced by calling a parameter (or outer-captured parameter) callable one or more times.

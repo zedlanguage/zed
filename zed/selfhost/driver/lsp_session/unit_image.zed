@@ -16,17 +16,11 @@ import driver.lsp_session.types.{
   host_rt_sym_addr,
   reloc_kind_patch_width,
 };
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.source_file.{SourceFile};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId};
 
 /// Single relocatable function/data atom inside a [PatchableUnitImage].

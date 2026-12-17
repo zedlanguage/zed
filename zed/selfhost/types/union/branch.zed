@@ -5,21 +5,13 @@
 //! Mirrors the branch splitting and payload helpers of `crates/zed-types/src/union.rs`.
 
 import types.arena_ctors.{arena_tuple};
-
 import types.arena_intern.{arena_neg};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.carrier.{carrier_mask_intersects};
-
 import types.dnf.indices.{ArenaTy, raw_ids, raw_result, typed_ids, unfolded_index};
-
 import types.dnf.payload_expr.{PayloadExpr};
-
 import types.value_stack.{pop_ids};
 
 /// Iteratively splits top-level unions and unfolded `Mu`s into leaf branch `TypeId`s.

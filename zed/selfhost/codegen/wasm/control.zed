@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/wasm/control.rs
 
 import codegen.s3_core.zir_nav.{s3_branches, s3_else_arms, s3_region_at};
-
 import codegen.wasm.simd.{
   WASM_BOOL_WORD,
   WasmFuncState,
@@ -14,15 +13,10 @@ import codegen.wasm.simd.{
   wf_set,
   wf_word,
 };
-
 import intern.interner.{sym_id};
-
 import num.error.{int_dec_str};
-
 import zir.ir.{ZirModule, node_id_show};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Iterative work item driving strictly stack-safe structured Wasm32 emission.

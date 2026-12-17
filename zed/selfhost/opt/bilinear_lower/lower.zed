@@ -13,7 +13,6 @@
 //! - Every `bundle_digest` and `decision_digest` matches Rust byte-for-byte.
 
 import hash.digest.{digest_zero};
-
 import opt.bilinear_lower.lower_helpers.{
   CustomCertRes,
   FloatBundleRes,
@@ -25,11 +24,8 @@ import opt.bilinear_lower.lower_helpers.{
   validate_approx_budget_ge_unit,
   validate_carrier_precheck,
 };
-
 import opt.bilinear_lower.templates.{checked_in_template_cert, verify_bilinear_cert_full};
-
 import opt.bilinear_lower.templates_data.{strassen_winograd_2x2_cert};
-
 import opt.bilinear_lower.types.{
   AlgebraicCarrier,
   BilinearCertReport,
@@ -47,9 +43,7 @@ import opt.bilinear_lower.types.{
   carrier_supports_exact_scale,
   max_zed_collection_len,
 };
-
 import verify.bilinear.types.{BilinearCert};
-
 import verify.fptaylor.{FpFormat, FpTaylorDag, RatInterval};
 
 /// Constructs the exact topologically ordered `FpTaylorDag` for output entry [entry_idx] (`0..4`:

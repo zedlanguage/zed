@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-codegen/src/rt_join_seq_slice.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms};
-
 import codegen.rt_join_seq.{cmp_words_canon, conv_err_word, extract_sorted_kv_res};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap.{heap_header};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{obj_tag_pmap, obj_tag_pset};
-
 import rt.pmap.{heap_alloc_pmap};
-
 import rt.pset.{heap_alloc_pset};
-
 import rt.heap_pam_seq.{heap_alloc_pam_seq};
-
 import rt.word.{Word, word_unit};
-
 import rt.word_atoms.{Ord};
 
 /// Binary-searches the first index in sorted [pairs] satisfying lower bound [lo] (`inclusive`).

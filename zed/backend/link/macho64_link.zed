@@ -8,15 +8,10 @@
 //! (`design/05-.../04-codegen-and-targets.md` §7.5.2).
 
 import link_bytes.{align_up, append, argsort, fill, gb, pad_len};
-
 import macho64_codesign.{codesign_blob, codesign_size};
-
 import macho64_fixups.{ChainedFixups, MACHO_LAYOUT, chained_fixups_blob, encode_segment_chains};
-
 import macho64_lc.{MACHO_HDR_END, MachoLayout, macho_load_commands};
-
 import macho_consts.{MACHO_CS, MACHO_DYLD};
-
 import reloc_apply.{
   LinkSyms,
   apply_section_relocs,
@@ -26,9 +21,7 @@ import reloc_apply.{
   plan_local_got,
   reloc_symbol,
 };
-
 import sha256.{sha256_bytes};
-
 import unit_image.{
   SectLayout,
   GcResult,
@@ -41,7 +34,6 @@ import unit_image.{
   ui_layout_section,
   ui_validate,
 };
-
 import wasm_link_consts.{LINK_BITS};
 
 /// Whether any live relocation would need a text relocation (ABS64 outside `__data`).

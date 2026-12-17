@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-stage/src/bta/shape.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_resolve, sym_id};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import stage.ast_walk.{push_expr_children, unwrap_decl_id};
-
 import stage.bta.types.{
   HintFacetKind,
   HintFacetRead,
@@ -27,13 +20,9 @@ import stage.bta.types.{
   shape_trigger_table_new,
   shape_trigger_table_push,
 };
-
 import stage.core_types.{SpecArg, SpecKey, SpecMask, compute_spec_key, spec_mask_from_indices};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Classifies an interned facet name into a `ShapeReadKind`, if any.

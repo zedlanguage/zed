@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/live_eval/interp.rs
 
 import driver.live_eval.cap.{LiveArityErr, LiveEvalError};
-
 import driver.live_eval.interp_cast_str.{
   LiveAtoms,
   LiveClosureVal,
@@ -13,7 +12,6 @@ import driver.live_eval.interp_cast_str.{
   live_val_atom,
   live_val_is_atom,
 };
-
 import driver.live_eval.interp_ctrl.{
   InterpFrame,
   ParBoolState,
@@ -23,7 +21,6 @@ import driver.live_eval.interp_ctrl.{
   par_bool_identity,
   select_gamma_branch,
 };
-
 import driver.live_eval.interp_frame.{
   VmState,
   charge_and_bind,
@@ -33,21 +30,13 @@ import driver.live_eval.interp_frame.{
   vm_finish_frame,
   vm_push_frame,
 };
-
 import driver.live_eval.interp_prim.{eval_zir_prim};
-
 import driver.live_eval.interp_topo.{compute_module_topo_orders, interp_supports_module};
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.s1_core.text.{dec_str};
-
 import driver.s1_core.types.{StageLimits};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -59,9 +48,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, IdSpan, NodeKind, ParBoolOp};
 
 /// Evaluates `artifact.entry_func` directly on its canonical `ZirModule` without native codegen.

@@ -8,15 +8,10 @@
 //!   deciding integer satisfiability without splitting.
 
 import domains.acyclic_lin_unary.{get_iv, set_iv};
-
 import domains.constraint.{UtvpiConstraint, VarId};
-
 import domains.core_ds.{digraph_from_edges, get_int, repeat_int, set_int, tarjan_scc};
-
 import domains.core_num.{floor_div};
-
 import domains.diff_csr.{OptInt};
-
 import domains.interval.{Interval, iv_at_least, iv_at_most, iv_meet};
 
 /// Classification of a binary UTVPI constraint over an ordered pair $(a, b)$ with $a < b$.

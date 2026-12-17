@@ -9,7 +9,6 @@ import codegen.match_plan.pred.{
   bind_else_aliases,
   resolve_forwarded_inputs,
 };
-
 import codegen.match_plan.range.{
   ScrutineeSource,
   SwitchAnalysisCtx,
@@ -18,17 +17,11 @@ import codegen.match_plan.range.{
   max_switch_expanded_keys,
   scrutinee_source_eq,
 };
-
 import codegen.proof_opts.{module_opt_node};
-
 import zir.arr.{contains_int};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_model.{
   ModuleRcPlan,
   RcOp,

@@ -12,7 +12,6 @@
 //!   `render_all_rules_json` catalog parity.
 
 import ds.bitset.{bitset_contains, bitset_count_ones, bitset_insert, bitset_new, bitset_remove};
-
 import ds.dense_map.{
   dense_map_get,
   dense_map_get_or_insert_with,
@@ -20,45 +19,25 @@ import ds.dense_map.{
   dense_map_len,
   dense_map_new,
 };
-
 import ds.id.{u32_max};
-
 import ds.wto.{wto_debug};
-
 import hash.blake3.{blake3_hash_str};
-
 import hash.digest.{digest_eq, digest_from_bytes, digest_from_hex};
-
 import hash.error.{digest_parse_error_display};
-
 import hash.fast_map.{fast_map_get, fast_map_insert, fast_map_len, fast_map_new, fast_map_remove};
-
 import intern.interner.{SymId, interner_intern, interner_new, interner_resolve};
-
 import intern.sym_map.{sym_map_get, sym_map_get_or_insert_with, sym_map_len, sym_map_new};
-
 import intern.sym_set.{sym_set_contains, sym_set_insert, sym_set_len, sym_set_new};
-
 import span.line_index.{line_index_new};
-
 import span.source.{source_map_get, source_map_new};
-
 import span.types.{BytePos, FileId, Span, span_new};
-
 import span.utf8.{normalize_newlines_cow};
-
 import diag.diag_catalog.{render_all_rules_json};
-
 import diag.model.{diag_error, diag_with_label, diag_with_note, diag_with_repair};
-
 import diag.render_json.{render_json};
-
 import diag.render_text.{render_plain};
-
 import diag.repair.{RepairOption, TextEdit, repair_apply, repair_single};
-
 import diag.sanitize.{sanitize_inline};
-
 import diag.text_util.{join_str_chunks, json_quote_str, repeat_str, str_to_ascii_upper};
 
 local TEST_CONST = {

@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-zir/src/rc_restitute_else.rs
 
 import zir.ir_ops.{ElseArm, OptRegionId};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_region, liveness_region_subtree_uses};
-
 import zir.rc_outcomes_types.{UnhandledDropPair};
-
 import zir.rc_restitute_plan.core.{syms_contain};
-
 import ds.bitset.{bitset_contains};
-
 import intern.interner.{SymId, sym_id, sym_id_eq};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// One `ElseHandle` being planned.

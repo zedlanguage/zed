@@ -6,13 +6,9 @@
 //! Mirrors: crates/zed-kernel/src/eval_trampoline.rs
 
 import intern.interner.{SymId};
-
 import kernel.coll_store.{coll_store_pvec_root};
-
 import kernel.error.{opt_val_none, opt_val_some};
-
 import kernel.eval_fuel.{invoke_closure_with_fuel};
-
 import kernel.eval_hooks.{
   EvalBreakFrameRes,
   EvalBreakMapRes,
@@ -20,7 +16,6 @@ import kernel.eval_hooks.{
   FrameStepRes,
   call_materialize_family_id,
 };
-
 import kernel.eval_state.{
   EvalSession,
   session_alloc_val,
@@ -28,25 +23,15 @@ import kernel.eval_state.{
   session_push_pure_ctx,
   session_with_va,
 };
-
 import kernel.eval_types.{Frame, GroupStepState, LatticeFixState};
-
 import kernel.family.{family_ensure_id, family_is_family_value, family_is_unbounded};
-
 import kernel.family_mat.{materialize_finite_lazy_deep, normalize_key_if_lazy};
-
 import kernel.family_prims_win.{propagate_two_atoms};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.pseq.{pseq_to_vec};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_ord_traits.{val_eq};
-
 import kernel.value_types.{FamilyEntry, TermId, ValId, val_get, val_is_atom};
-
 import num.int.{int_from_zed};
 
 /// Materializes a family, range, tuple, or `PVec` into `[FamilyEntry]` for `Prim::Group`.

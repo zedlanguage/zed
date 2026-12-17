@@ -7,19 +7,12 @@ import codegen.rt_cast_str_norm.{
   zed_jit_str_nfkc_owned,
   zed_jit_str_nfkd_owned,
 };
-
 import codegen.s2_core.abi.{atom_table_default};
-
 import codegen.s2_core.clif.{SimHeap, sim_alloc, sim_get_slot, sim_heap_new};
-
 import kernel.unicode_norm.{NormForm, normalize_str};
-
 import rt.abi_str_norm.{zed_rt_str_nfc, zed_rt_str_nfd, zed_rt_str_nfkc, zed_rt_str_nfkd};
-
 import rt.heap.{heap_new};
-
 import rt.rope.{heap_alloc_rope_str, heap_rope_to_string};
-
 import rt.word.{Word, word_atom};
 
 /// Decodes a `SimHeap` rope word into a `Utf8String`, returning `""` on mismatch.

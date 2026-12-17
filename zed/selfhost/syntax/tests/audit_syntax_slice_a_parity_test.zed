@@ -8,50 +8,30 @@
 //! formatting, balanced string dedent/escape/join).
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId, interner_intern, interner_new};
-
 import span.types.{BytePos, Span, file_id_new, span_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_alloc_expr, arena_new};
-
 import syntax.ast.expr.{ExprBinary};
-
 import syntax.ast_eq.{check_exprs_structurally_equal};
-
 import syntax.diag.{SyntaxEdit, syntax_repair_apply, syntax_repair_multi, syntax_repair_single};
-
 import syntax.lexer.{lex, lex_recovering};
-
 import syntax.lexer.literal.{strip_leading_zeros};
-
 import syntax.lexer.string_dedent.{decode_escapes, dedent_chunk, normalize_line_breaks};
-
 import syntax.peg.compile.{compiled_peg_compile};
-
 import syntax.peg.compile_types.{CompiledPeg};
-
 import syntax.peg.engine.{compiled_peg_parse};
-
 import syntax.peg.engine_types.{PegParseResult};
-
 import syntax.peg.parse.{parse_peg};
-
 import syntax.peg.types.{PegGrammar, peg_int_dec, peg_join};
-
 import syntax.token.{Token};
-
 import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
-
 import syntax.user_grammar.binary_validate.{compiled_ug_validate_bytes};
-
 import syntax.user_grammar.charset.{
   charset_contains_byte,
   charset_empty,
   charset_from_char_class,
   charset_intersects,
 };
-
 import syntax.user_grammar.compile_types.{
   BinItemCountedRepeat,
   BinItemScalar,
@@ -59,11 +39,8 @@ import syntax.user_grammar.compile_types.{
   CompiledUserGrammar,
   CompiledUserRule,
 };
-
 import syntax.user_grammar.error.{format_debug_str};
-
 import syntax.user_grammar.float_fmt.{fmt_canon_f64_bits};
-
 import syntax.user_grammar.ir.{ScalarType};
 
 local DEPTH_BLOCK_COMMENT = 64;

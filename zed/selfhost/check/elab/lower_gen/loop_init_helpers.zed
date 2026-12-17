@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/loop_init_helpers.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -25,11 +18,8 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.unpacked.{int_const_fact};
-
 import check.elab.lower_gen_loop_ops.{emit_array_get};
-
 import check.s4_core.plan_types.{GenLoopPlan};
 
 /// Pre-order traversal item during loop statement inspection.

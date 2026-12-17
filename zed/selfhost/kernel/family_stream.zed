@@ -11,19 +11,12 @@ import kernel.eval_hooks.{
   call_ensure_reindex_materialized,
   call_materialize_definedness_fix,
 };
-
 import kernel.eval_state.{EvalSession};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{CursorId, CursorNode, OptFamilyId, StreamCursor, family_get, stream_cursor_empty};
-
 import kernel.fix_tx.{session_is_fix_active};
-
 import kernel.pmap.{pmap_to_entries};
-
 import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
-
 import kernel.value_types.{FamilyEntry, FamilyId, ValArena};
 
 /// Cursor-open loop mode: running.

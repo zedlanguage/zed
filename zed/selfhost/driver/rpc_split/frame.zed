@@ -8,15 +8,10 @@ import driver.rpc_split.types.{
   dom_rpc_frame_wire,
   rpc_wire_digest_from_bytes,
 };
-
 import driver.s2_core.text.{be_bytes_to_uint, bytes_list_eq, str_to_byte_list, uint_to_be_bytes};
-
 import hash.hasher.{hasher_with_domain};
-
 import resolve.deps.text.{int_to_str};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.bytes.{byte_list_to_str};
 
 /// RPC wire framing limits, magic bytes (`ZRPC`), and fixed header field offsets.

@@ -7,25 +7,15 @@
 //! `rc_outcomes`. Function summaries are a dense array indexed by function id, like Rust `DenseMap`.
 
 import ds.bitset.{BitSet, bitset_insert, bitset_intersect_with, bitset_is_empty, bitset_with_capacity};
-
 import intern.interner.{SymId, sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ir.{FuncDef, ZirModule};
-
 import zir.linalg_ad_meta_mod.{zir_linalg_tag_of};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_func_params, value_needs_rc};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_liveness.tree_build.{def_empty_region};
-
 import zir.rc_outcomes_atoms.{
   AtomSet,
   CallGraphSccs,
@@ -35,13 +25,9 @@ import zir.rc_outcomes_atoms.{
   scc_worklist_pop,
   scc_worklist_push,
 };
-
 import zir.rc_outcomes_row.{eval_param_row_region};
-
 import zir.rc_outcomes_row_steps.{RowEvalCtx};
-
 import zir.rc_outcomes_types.{FuncOutcomeSummary, func_outcome_summary_empty};
-
 import zir.rc_restitute_plan.core.{modes_slot_owned};
 
 /// Read-only inputs shared by every SCC solve.

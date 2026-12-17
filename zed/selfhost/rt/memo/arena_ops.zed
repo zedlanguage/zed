@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/memo/arena_ops.rs
 
 import rt.heap_raw.{RtHeap};
-
 import rt.memo.arena_core.{
   MemoArena,
   MemoEntry,
@@ -10,9 +9,7 @@ import rt.memo.arena_core.{
   memo_arena_sync_usage_stats,
   memo_entry_empty,
 };
-
 import rt.memo.error_promoted.{MemoErr, empty_memo_err};
-
 import rt.owned_core.{heap_release_owned};
 
 /// Structured outcome of `evict_older_than` or `release_all` preserving partial progress.

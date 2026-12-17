@@ -12,27 +12,16 @@ import kernel.coll_store.{
   coll_store_val_pvec,
   opt_root_none,
 };
-
 import kernel.diff_eq.{KeySliceBounds, bsearch_seq_bounds_with, key_in_bounds, slice_scan_entries_with};
-
 import kernel.error.{BuiltinAtoms, KernelError, OptInterner, OptVal, opt_val_none, opt_val_some};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.pseq.{pseq_get, pseq_len, pseq_slice};
-
 import kernel.remap_prims.{materialize_coll_entries};
-
 import kernel.scan_prims.{expect_i64};
-
 import kernel.seq_prims.{extract_ordered_kv};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get, val_i64, val_int, val_is_atom};
 
 /// Key-slice flag bitmask: descending order (`1`).

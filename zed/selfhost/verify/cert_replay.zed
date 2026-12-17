@@ -7,11 +7,8 @@
 //! `verify.fuse_check`, `verify.domain_fact`, `verify.cert*`, and `verify.grade` verifiers.
 
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{FusionCert, RewriteStep, VerifyCert};
-
 import verify.cert_replay_error.{
   CombinedAuditReport,
   CombinedAuditRes,
@@ -24,7 +21,6 @@ import verify.cert_replay_error.{
   combined_replay_context_with_law,
   lift_domain_fact_error,
 };
-
 import verify.cert_replay_trace.{
   AccStepRes,
   CombinedStepAcc,
@@ -34,22 +30,16 @@ import verify.cert_replay_trace.{
   validate_and_hash_mod,
   verify_combined_trace_impl,
 };
-
 import verify.cert_validate.{validate_verify_cert};
-
 import verify.domain_fact.{verify_domain_fact_step};
-
 import verify.fuse_check.{
   check_rc_balance_only,
   check_signatures_only,
   replay_single_fusion_intermediate,
   verify_single_fusion_final,
 };
-
 import verify.fuse_check.error.{FuseCheckContext};
-
 import verify.law_replay.error.{LawReplayContext};
-
 import verify.law_replay.incremental.{
   apply_law_step,
   incremental_finish,
@@ -57,9 +47,7 @@ import verify.law_replay.incremental.{
   incremental_new,
   incremental_verify_domain_fact,
 };
-
 import verify.law_replay.incremental_state.{IncrementalReplayState};
-
 import zir.ir.{ZirModule};
 
 /// Pre-fusion materialized `ZirModule` paired with the updated [CombinedStepAcc].

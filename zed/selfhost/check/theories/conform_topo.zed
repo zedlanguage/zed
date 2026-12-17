@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/theories/conform.rs
 
 import check.theories.error.{ErrImportCycle, ErrUnknownBase, TheoryError};
-
 import check.theories.hash.{sym_str};
-
 import check.theories.model.{ModelLawProof, TheoryDecl, TheoryId, theory_grade_rank};
-
 import diag.text_util.{str_cmp_bytes};
-
 import ds.id.{fill_ints, set_int, u32_max};
-
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
 
 /// Entry used when sorting law proofs for canonical cache-key hashing.

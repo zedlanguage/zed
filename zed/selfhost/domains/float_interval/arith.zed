@@ -21,7 +21,6 @@ import domains.float_interval.carrier.{
   cf_pos_inf,
   cf_pos_zero,
 };
-
 import domains.float_interval.ops.{
   add_endpoint_down,
   add_endpoint_up,

@@ -5,13 +5,9 @@
 //! `opt.laws.group_b1_union`.
 
 import opt.laws.clone.{inline_region_into, node_span};
-
 import opt.laws.group_b1_scan.{simplify_singleton_step, singleton_step_fact};
-
 import opt.laws.group_b2.{b2_const_i64, b2_is_collection_type};
-
 import opt.laws.group_b2_helpers.{ThetaNodeTriple, collect_theta_nodes, static_empty_collection};
-
 import opt.laws.guards.{
   debug_filter_allows,
   is_float_type,
@@ -19,9 +15,7 @@ import opt.laws.guards.{
   type_admits_atom,
   value_non_atom_pure,
 };
-
 import opt.laws.index.{ModuleIndex, RegionNodePair, collect_prim_nodes_raw, idx_const_of, idx_producer};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_can_visit,
@@ -30,21 +24,13 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_prim};
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// `#prefixScan` flag value selecting an exclusive scan (`SCAN_FLAG_EXCLUSIVE`).

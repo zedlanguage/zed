@@ -6,15 +6,10 @@
 //! `populate_extracted_keypaths`.
 
 import verify.law_replay.incremental_extract_ops.{ExtractedRegionEntry, extracted_entry_empty};
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_keypath_of};
-
 import verify.law_replay.keypath.{node_outputs_arr};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
 
 /// Remaps a single `ValueKeyPath` attached to [old_vid] into extracted value coordinates.

@@ -7,21 +7,13 @@
 //! Mirrors: crates/zed-kernel/src/eval_par_fork.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{FrameStepRes, StepTargetRes};
-
 import kernel.eval_state.{EvalSession, session_alloc_val};
-
 import kernel.eval_types.{Frame};
-
 import kernel.fix_tx.{session_fix_pending_atom, value_contains_fix_pending};
-
 import kernel.term.{KernelDagChunk, ParForkJoinMode, term_get};
-
 import kernel.value_types.{TermId, ValId, val_get, val_is_atom};
-
 import num.int.convert.{int_to_i64};
 
 /// Starts iterative evaluation of `Term::ParFork` (`eval_par_fork.rs::start_par_fork`).

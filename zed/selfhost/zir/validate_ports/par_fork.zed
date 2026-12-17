@@ -8,13 +8,11 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/par_fork.rs.
 
 import zir.validate_ports.lin_state.{LinState, lin_absorb_child, lin_absorb_exclusive};
-
 import zir.validate_ports.type_check_ext.{
   solver_check_fn_state_transfer,
   solver_is_bad_concrete_val,
   solver_is_pair_state_err,
 };
-
 import zir.validate_ports.types.{
   MSG_ALIAS_CHILD,
   MSG_BAD_IN,
@@ -25,21 +23,13 @@ import zir.validate_ports.types.{
   PolyViolTable,
   port_err,
 };
-
 import zir.validate_ports.types_lin.{LinCtx, lin_ctx_record_poly_viol};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.error.{ZirError};
-
 import zir.validate_ports.state_graph_ext.{region_get};
-
 import zir.ir.{zir_region_pool_slice};
-
 import zir.par_fork_io.{ParDirectedEdge, par_node_fwd_inputs, par_or_dag_directed_edges};
-
 import zir.ir_ops.{IdSpan, JoinMode, NodeKind};
 
 /// Returns `true` iff [kind] is a `#parFork` or `#dagSchedule` node whose fork mode is `#guarded`, mirroring

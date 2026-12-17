@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-opt/src/vmap_batch_lift/kernel.rs
 
 import ds.id.{fill_ints, set_int};
-
 import opt.ad_opt.types.{RevolveAction, RevolvePlan};
-
 import opt.fold_plan_exec_neumaier.{fill_f64s, get_f64, set_f64};
-
 import zir.arr.{get_int};
-
 import zir.ml_kernel_fusion.{BatchLiftPlan};
 
 /// Per-example reference over a batch-minor `[d, batch]` input: `y[b] = sum_j f(x[j * batch + b]) * w[j]`

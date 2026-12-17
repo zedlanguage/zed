@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc_walk.rs
 
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.decl.{PushTarget};
-
 import check.obligations.call_loc_hash.defaults.{expr_is_tainted, has_annot, peel_annots};
-
 import check.obligations.call_loc_hash.effect.{classify_local_rhs_callable};
-
 import check.obligations.call_loc_hash.env.{
   is_diag_push_target,
   is_primed_loop_push,
@@ -19,7 +15,6 @@ import check.obligations.call_loc_hash.env.{
   scoped_env_is_effectful_fn,
   scoped_env_is_leaking_diag_fn,
 };
-
 import check.obligations.call_loc_nested.{
   CallLocTask,
   CallLocWalkCtx,
@@ -38,11 +33,8 @@ import check.obligations.call_loc_nested.{
   use_role_allows_diag_sink,
   use_role_into_value,
 };
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -52,7 +44,6 @@ import syntax.ast.{
   arena_stmt,
   arena_stmt_span,
 };
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Classifies IIFE call arguments into `(tainted, impure, unknown_callee)` triples.

@@ -3,11 +3,8 @@
 //! Mirrors: crates/zedc/src/mcp_patch_rpc.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.fix_plan.{fix_plan_from_diagnostics};
-
 import diag.model.{DiagDoc, diag_error};
-
 import diag.render_json.{render_json_batch};
-
 import diag.repair.{
   RepairOption,
   RepairSafety,
@@ -17,27 +14,16 @@ import diag.repair.{
   repair_safety_as_str,
   repair_with_safety,
 };
-
 import diag.text_util.{diag_int_dec, str_trim};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{interner_new};
-
 import span.source.{source_map_new};
-
 import span.types.{byte_pos_new, file_id_new, span_new, span_synthetic};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.format.text_util.{str_starts_with};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.core.json_writer.{
   jw_begin_obj,
   jw_end_obj,
@@ -48,9 +34,7 @@ import zedc.core.json_writer.{
   jw_finish,
   jw_new,
 };
-
 import zedc.core.text.{str_join, str_to_ascii_lower};
-
 import zedc.mcp_patch_rpc_types.{
   McpPatchSession,
   PatchApplyOutcome,

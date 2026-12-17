@@ -5,19 +5,12 @@
 //! copies (`PortCaps = []`).
 
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import hash.digest.{digest_zero};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.facet.arg.{FacetArg};
-
 import types.facet.defs.{FacetDef, ReductionDef, reduction_def_apply};
-
 import types.facet.error.{LatticeLawKind, facet_error_display};
-
 import types.facet.facet_set.{
   AttachOutcome,
   FacetAttachment,
@@ -25,11 +18,8 @@ import types.facet.facet_set.{
   facet_set_attach,
   facet_set_remove_without,
 };
-
 import types.facet.lattice.{FiniteLattice, lattice_le, lattice_len};
-
 import types.facet.registry.{FacetRegistry, facet_registry_get_by_id};
-
 import types.facet.target.{
   FacetTarget,
   facet_target_contains,
@@ -42,7 +32,6 @@ import types.facet.target.{
   facet_target_union,
   facet_target_value,
 };
-
 import types.facet.types.{FacetId, ReductionId, facet_id_display};
 
 /// Diagnostic code for checker-stage violations (`design/04-04 §2.2`).

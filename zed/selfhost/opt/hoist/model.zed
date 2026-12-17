@@ -9,7 +9,6 @@
 //! - [HoistPlan] side tables default to empty maps via [hoist_plan_default].
 
 import hash.digest.{Digest};
-
 import zir.ir.{ZirModule};
 
 /// Returns the canonical BLAKE3 domain tag for hoisting report digests.

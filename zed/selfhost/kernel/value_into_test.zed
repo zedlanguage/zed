@@ -2,13 +2,9 @@
 //! `kernel.reduce_exact`.
 
 import intern.interner.{sym_id};
-
 import kernel.interval_set.{coalesce_kernel_intervals, kernel_intervals_contains};
-
 import kernel.pseq.{EMPTY_SEQ, pseq_build_from_vec, pseq_get, pseq_len, pvec_arena_new};
-
 import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
-
 import kernel.value_into.{
   take_closure,
   val_into_atom,
@@ -23,7 +19,6 @@ import kernel.value_into.{
   val_into_str,
   val_into_tuple,
 };
-
 import kernel.value_types.{
   ClosedI64,
   Closure,
@@ -45,11 +40,8 @@ import kernel.value_types.{
   val_str,
   val_tuple,
 };
-
 import num.float.{canon_f64_new};
-
 import num.int.{int_from_zed, int_to_zed};
-
 import num.rat.{rat_from_int};
 
 /// Verifies every `val_into_*` extractor consumes its slot and rejects mismatched variants.

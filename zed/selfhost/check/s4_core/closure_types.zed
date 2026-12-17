@@ -6,23 +6,14 @@
 //! Mirrors: crates/zed-check/src/elab/lower_closure.rs
 
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_remove, bitset_with_capacity};
-
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
-
 import zir.ir_ids.{ValueId};
-
 import check.s4_core.check_types.{PunSite};
-
 import check.s4_core.util.{get_int_or};
 
 /// Exact minimal free-variable capture list computed for one `#lambda` expression.

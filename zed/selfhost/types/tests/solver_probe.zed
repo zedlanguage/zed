@@ -2,9 +2,7 @@
 //!
 //! Mirrors the public solver queries in `crates/zed-types/src/union.rs` and the driver test's Rust table.
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import domains.core_rat.{rat_from_int, rat_new};
-
 import types.arena_ctors.{
   arena_array,
   arena_atom,
@@ -16,27 +14,16 @@ import types.arena_ctors.{
   arena_set,
   arena_tuple,
 };
-
 import types.arena_intern.{arena_neg, arena_new};
-
 import types.arena_node.{MuGroupEq, RecordField, TypeArena, TypeId};
-
 import types.arena_ops_inter.{arena_closed_record, arena_inter, arena_record};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.dnf.indices.{ArenaTy, raw_result, typed_ids};
-
 import types.coll_lookup.{classify_lookup};
-
 import types.union.{narrow_union_type};
-
 import types.union.pat.{PatArena};
-
 import types.union_project.{project_tuple_elem, project_atom_payload, project_record_field};
-
 import types.union_tracker.{
   tracker_snapshot,
   tracker_check_or_alt_reachable,
@@ -45,23 +32,14 @@ import types.union_tracker.{
   tracker_is_exhaustive,
   tracker_missing_witnesses,
 };
-
 import types.union_witness.{format_witness};
-
 import types.union.witness_data.{witness_leaf};
-
 import types.empty.{BoolRes};
-
 import types.error.{MuError, mu_error_display};
-
 import types.float_domain.{float_domain_from_key_range, f64_to_key, KeyRange};
-
 import types.mu.{arena_mu, arena_mu_group, mu_var};
-
 import types.print.{format_type};
-
 import types.subtype.{is_disjoint, is_equiv, is_inhabited, is_subtype};
-
 import types.tests.solver_facades.{
   collection_row,
   witness_row,

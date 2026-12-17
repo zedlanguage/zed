@@ -14,36 +14,23 @@
 //!   `FusionCert.builder` is exact.
 
 import opt.fold_plan.{FoldPlan};
-
 import opt.fuse.analyze_types.{ModuleFuseView, loop_role_fold_plans, loop_role_preserves_unique_reuse};
-
 import opt.fuse.emit_common.{close_guarded_theta, open_guarded_theta};
-
 import opt.fuse.emit_horizontal_group.{
   group_loops,
   loop_at,
   partition_independent_clusters,
   pick_horizontal_builder,
 };
-
 import opt.fuse.emit_horizontal_summary.{horiz_summary_build};
-
 import opt.fuse.emit_source.{emit_source_elem, emit_source_setup};
-
 import opt.fuse.types.{FuseConfig, PendingFusion};
-
 import opt.laws.clone.{inline_region_filtered, node_span};
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.index_batch.{RewriteBatch, batch_has_budget, batch_mark_dead, batch_substitute};
-
 import verify.cert.{BuilderKind};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
 
 /// Output returned by [run_horizontal_fusion_sweep].

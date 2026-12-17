@@ -14,11 +14,8 @@ import driver.middle_end.reactive_port_types.{
   port_stratum_cmp,
   port_stratum_join,
 };
-
 import hash.blake3.{Blake3Hasher, blake3_new};
-
 import hash.digest.{Digest, digest_from_bytes};
-
 import num.int.convert.{U64_MAX};
 
 /// Internal ranked eligible candidate record for deterministic knapsack admission.

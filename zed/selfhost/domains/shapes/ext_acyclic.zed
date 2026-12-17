@@ -13,11 +13,8 @@ import domains.shapes.ext_acyclic_ops.{
   tighten_unary,
   verify_bipartite_forest,
 };
-
 import domains.shapes.ext_dom.{DomainRefusal, Interval, iv_is_empty, iv_top};
-
 import domains.shapes.ext_dom_int.{LinearConstraint, LinearTerm, VarId};
-
 import domains.units.ext_rat.{rat_zero};
 
 /// Outcome of running [acyclic_solve].

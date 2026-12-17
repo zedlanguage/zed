@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-driver/src/ddg_emit_tier3.rs
 
 import driver.ddg_emit_rec.{extract_disjoint_write_witnesses};
-
 import driver.ddg_emit_tier3_scan.{
   LagPlanCand,
   ThetaEntry,
@@ -17,19 +16,12 @@ import driver.ddg_emit_tier3_scan.{
   pick_theta_hyperplane_value,
   tier3_set_rank_edge,
 };
-
 import ds.id.{fill_bools, set_bool};
-
 import span.types.{span_synthetic};
-
 import verify.trace_order_types.{DisjointWriteWitness, GenLagWitness, HyperplaneWitness, WaveDelayWitness};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ddg_rank.{ValueDdgRank};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Collected Tier-2 and Tier-3 witnesses grounded against `module.ddg_ranks`.

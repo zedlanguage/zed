@@ -10,7 +10,6 @@ import codegen.s2_core.abi.{
   internal_resource_tag,
   par_bool_cancelled_atom,
 };
-
 import codegen.s2_core.clif.{
   SimField,
   SimHeap,
@@ -20,9 +19,7 @@ import codegen.s2_core.clif.{
   sim_inc_rc,
   sim_replace_obj,
 };
-
 import rt.word.{Word, word_as_atom, word_atom};
-
 import rt.word_atoms.{tag_atom};
 
 /// Returns `#some(atom_id)` when [w] is a bare or payload-bearing user/failure atom.

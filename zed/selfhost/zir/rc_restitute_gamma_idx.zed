@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-zir/src/rc_restitute_gamma.rs
 
 import zir.arr.{OptInt, get_int, sort_dedup_ints};
-
 import zir.ir.{ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.rc_liveness.{ModuleLiveness, collect_child_regions, liveness_collect_child_uses_for_tracked};
 
 /// Per-region schedule and value-use index backing `O(log deg)` non-interference queries.

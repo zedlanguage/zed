@@ -5,19 +5,12 @@
 //! Mirrors: crates/zed-check/src/stream_ops.rs
 
 import check.atom_bubble.{merge_operand_atoms};
-
 import check.coll_ops.{check_annotation_key_type};
-
 import check.coll_seq.{expect_arity, require_int, split_arg};
-
 import check.diag.{invalid_op_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
-
 import check.stream_ops_args.{check_int_zset_op, check_unary_zset_stream, req_arr_at};
-
 import check.stream_ops_types.{
   STREAM_PRELUDE_FUNCS,
   StreamOpKind,
@@ -31,21 +24,13 @@ import check.stream_ops_types.{
   stream_zset_int_ty,
   stream_zset_pair_ty,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_map, arena_tuple};
-
 import types.arena_node.{TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// Returns `true` iff [name] is one of the built-in DBSP / streaming free function names.

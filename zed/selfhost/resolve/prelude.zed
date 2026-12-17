@@ -5,15 +5,10 @@
 //! verbatim!
 
 import resolve.deps.arr.{get_int, get_str};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_intern};
-
 import resolve.deps.sort.{binary_search_str_contains, sort_dedup_ints};
-
 import resolve.model.{BindingId};
-
 import resolve.model_err.{ResolveError};
-
 import resolve.prelude_names.{
   embedded_prelude_export_names,
   embedded_prelude_struct_names,

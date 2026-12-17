@@ -4,9 +4,7 @@
 //! `pins_model.zed` and byte-tree hashing lives in `pins_hash.zed`.
 
 import hash.digest.{Digest, digest_zero};
-
 import resolve.deps.text.{str_split_byte, str_strip_suffix};
-
 import resolve.pins_model.{
   PinEntry,
   PinFile,
@@ -19,7 +17,6 @@ import resolve.pins_model.{
   pin_kind_eq,
   pin_kind_parse,
 };
-
 import span.types.{BytePos, FileId, Span, span_new, span_synthetic};
 
 local K = { #pins_lf -> 10, #pins_space -> 32, #pin_line_field_count -> 3 };

@@ -8,7 +8,6 @@
 //! `zed_rt_user_grammar_serialize` for `RopeConcat`, oversized outputs, or invalid shapes.
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -22,17 +21,11 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_user_grammar.bin_parse.{emit0_clean, pack_words_clean, seal_block_clean};
-
 import codegen.ssa_user_grammar.plan.{RtGrammarProgram, TextSerPlan, TextSerStep, plan_text_serialize};
-
 import codegen.ssa_user_grammar.text_parse.{emit_retain_input_str};
-
 import rt.heap_tags.{obj_tag_record};
-
 import rt.word_atoms.{tag_heap_ptr};
-
 import zir.ir_ids.{ValueId};
 
 /// Total constant map for text serialization buffer capacity, record offsets, and ASCII bounds.

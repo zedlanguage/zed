@@ -9,7 +9,6 @@
 //! instead.
 
 import resolve.deps.intern.{SymId};
-
 import span.types.{Span};
 
 local K = {

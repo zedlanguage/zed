@@ -7,25 +7,15 @@
 //! `alpha_hash_module` errors into `#invalidZir`.
 
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{BuilderKind, FusionCert, RewriteStep, step_justification_rule};
-
 import verify.fuse_check.audit.{audit_after_module, audit_rc_module, check_function_signatures};
-
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.replay.{replay_fusion_step};
-
 import verify.fuse_check.replay_base.{ReplayedFusion};
-
 import verify.grade.{Grade};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Verified audit summary of one accepted fusion step, mirroring `fuse_check::FusionAuditReport`.

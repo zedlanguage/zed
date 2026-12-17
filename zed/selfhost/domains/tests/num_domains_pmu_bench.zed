@@ -3,13 +3,9 @@
 //! `zed/selfhost/{num,domains}/**` audit.
 
 import domains.congruence.{cong_bitAnd, cong_new};
-
 import domains.core_uf_heap.{uf_find, uf_new, uf_union};
-
 import domains.units.ext_num.{int_to_dec, str_join_balanced};
-
 import num.consts.{FMT_TAG_F128};
-
 import num.low_float.{float_format_from_tag};
 
 /// Measured `O(1)` `ExpectZero` fast-path benchmark: roundtrips `#f128` format tag with zero heap allocation.

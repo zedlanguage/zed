@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/approx/check_site.rs
 
 import check.approx.compat_a.{TargetAliases, push_expr_children};
-
 import check.approx.spec_a.{
   ApproxAnnotSpec,
   ApproxConfig,
@@ -14,35 +13,20 @@ import check.approx.spec_a.{
   BudgetVerdict,
   approx_report_push_site,
 };
-
 import check.shared_s1.effects.{EffectTable, effect_table_is_branch_dead, push_stmt_body_exprs};
-
 import check.shared_s1.error_bounds_a.{NumericCarrier};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
-
 import check.taint.{check_typed_unit_taint, taint_table_def_summary, taint_table_expr_summary};
-
 import check.taint.lattice_a.{taint_lattice_lookup_name, taint_set_is_clean};
-
 import check.taint.sink_flow_a.{TaintSummary, TaintTable, taint_summary_has_label};
-
 import diag.bag.{diag_bag_push};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
 
 /// Lexical context active while visiting a declaration or expression.

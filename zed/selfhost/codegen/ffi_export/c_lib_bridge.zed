@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-codegen/src/ffi_export/c_lib_bridge.rs
 
 import codegen.c_abi.emit_declarator.{emit_c_declarator};
-
 import codegen.c_abi.types.{CTypeArena};
-
 import codegen.ffi_export.spec.{ExportFnSpec, ExportManifest, ExportParam, ExportedFnPlan};
-
 import codegen.s1_core.clif_ir.{CodegenError};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
 
 /// Resolves the exported `FuncId` for Zed function name [zed_name] from `module.c_exports`.

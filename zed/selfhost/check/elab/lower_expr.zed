@@ -3,31 +3,18 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr.rs
 
 import intern.interner.{sym_id};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.expr_ops.{BinOp, FieldUpdate, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_call_args.{step_zir_call_args};
-
 import check.elab.lower_discard.{enter_zir_block, run_discard_guard_step};
-
 import check.elab.lower_expr_call.{bind_targets, eval_arg_source, finish_call};
-
 import check.elab.lower_expr_coll.{run_coll_step};
-
 import check.elab.lower_expr_ctrl.{
   step_after_if_cond,
   step_after_if_then,
@@ -39,33 +26,19 @@ import check.elab.lower_expr_ctrl.{
   step_finish_return,
   step_finish_short_circuit,
 };
-
 import check.elab.lower_expr_else.{step_zir_else, step_zir_match};
-
 import check.elab.lower_expr_enter.{enter_expr, exec_stmt, finish_is};
-
 import check.elab.lower_expr_record.{run_record_step};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer, binop_to_prim, drain_vals, pop_val, zir_emit_prim};
-
 import check.elab.lower_interp.{finish_zir_string_interp};
-
 import check.elab.lower_par_bool.{step_zir_par_bool};
-
 import check.elab.lower_r3_finish.{run_r3_step};
-
 import check.elab.lower_reduce.{run_zir_reduce};
-
 import check.elab.lower_remap.{run_remap_step};
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.elab.lower_unit_rw.{emit_zir_unit_rewrite, reject_unplanned_to};
-
 import check.s4_core.check_facets.{build_with_tree};
-
 import check.s4_core.typed_unit.{typed_unit_rewrite};
-
 import check.s4_core.util.{get_int_or};
 
 /// Iteratively lowers expression [root] into canonical RVSDG ZIR nodes inside `ctx.cur_region` using an

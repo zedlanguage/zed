@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-verify/src/egraph_verify/rules_match_pass4.rs
 
 import verify.egraph_verify.term.{CertAcOp, CertNode, CertUnaryOp, cert_ac_tag, cert_unary_tag};
-
 import zir.arr.{get_int};
 
 /// Tests whether [terms[tid]] is `ConstInt(val)`.

@@ -9,13 +9,9 @@ import codegen.strategy.{
   strategy_validate_lowering,
   strategy_validate_pure_zed,
 };
-
 import codegen.strategy.catalog.{LoweringPassId, cranelift_default_pipeline, mlir_default_pipeline};
-
 import codegen.strategy.profiles.{target_profile, target_simd_lane_bits};
-
 import codegen.strategy.spec_policy.{SpeculativeSelectCandidate};
-
 import codegen.strategy.targets.{NumericCarrier, TargetKind};
 
 /// Maps an integer code (`0..=11`) to its exhaustive [TargetKind].

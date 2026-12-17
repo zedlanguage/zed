@@ -1,9 +1,7 @@
 //! Executable pure-Zed test suite and 4-way differential parity probe for `zed/lib/sim/` (`PortCaps = []`).
 
 import sim.fault_sim.{FaultEvent, fault_mask_all, fault_sim_crash_recover, fault_sim_new, fault_sim_write};
-
 import sim.shrink.{ddmin_shrink};
-
 import sim.wal_vfs.{
   WalRecord,
   wal_encode_record,

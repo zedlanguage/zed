@@ -11,13 +11,9 @@
 //! is linear in the lengths of the lists it compares.
 
 import syntax.ast.{arena_pat, arena_ty};
-
 import syntax.ast.side_bimap.{arena_is_bimap_type};
-
 import syntax.ast.ids.{PatId, TypeId};
-
 import syntax.ast.ty_pat.{ArrowParam, PatField, Type, TypeField};
-
 import syntax.ast_eq.ctx.{
   EqCtx,
   EqStep,
@@ -31,7 +27,6 @@ import syntax.ast_eq.ctx.{
   id_debug,
   mismatch,
 };
-
 import syntax.ast_eq.ty_pat_side.{ctx_check_ty_side_tables};
 
 /// Pushes the pairs of two type lists of equal length.

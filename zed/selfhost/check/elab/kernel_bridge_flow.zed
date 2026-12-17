@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow.rs
 
 import intern.interner.{SymId, interner_resolve};
-
 import kernel.term.{MatchArm, pat_alloc};
-
 import kernel.value_types.{TermId, val_unit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import check.elab.{ArgSource, match_call_args_at};
-
 import check.elab.block_plan.{BlockEnding};
-
 import check.elab.kernel_bridge_flow.gen_loop.{klet, ktuple_get, kvar};
-
 import check.elab.kernel_bridge_record.{enter_kstruct_ctor};
-
 import check.elab.kernel_bridge_step.{
   KBlockItem,
   KCallKind,
@@ -42,17 +29,11 @@ import check.elab.kernel_bridge_step.{
   krollback_scope,
   pop_term,
 };
-
 import check.elab.kernel_call_args.{enter_kernel_two_phase_call};
-
 import check.elab.lower_cast.{classify_prelude_cast, reject_if_ambient_stdio, resolve_arg_source_type};
-
 import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
-
 import check.s4_core.ast_walk.{resolved_call_arg_pun};
-
 import check.s4_core.check_types.{PunSite};
-
 import check.s4_core.typed_unit.{typed_selected_pun_entry, typed_struct_info};
 
 /// Zero integer constant for empty counts and index 0.

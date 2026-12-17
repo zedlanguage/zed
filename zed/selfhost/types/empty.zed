@@ -13,15 +13,10 @@
 //! ```
 
 import types.dnf.indices.{solver_capacity};
-
 import types.arena_node.{TypeArena};
-
 import types.dnf.{Dnf};
-
 import types.empty.coind.{CoindState, coind_reset_query, coind_state_new};
-
 import types.empty.dnf_step.{step_dnf_goal};
-
 import types.empty.goal.{
   GoalNode,
   WorkCtx,
@@ -34,23 +29,14 @@ import types.empty.goal.{
   work_push_node,
   work_push_val,
 };
-
 import types.empty.states.{MemoKey, OptionalBound, OptMemo};
-
 import types.empty_coll.{step_array_partition};
-
 import types.empty_fast.{int_sub_bound_dnf, step_payload_goal};
-
 import types.empty_fn.{step_fn_disj};
-
 import types.empty_fn_multi.{step_fn_work};
-
 import types.empty_mu.{coind_pop, coind_record_non_coind};
-
 import types.empty_mu_steps.{MuStepRes, step_conj_diff_goal, step_empty_type_goal, step_subtype_goal};
-
 import types.empty_tuple.{step_tuple_work};
-
 import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
 
 /// Boolean answer or a structured refusal.

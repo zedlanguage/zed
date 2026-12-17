@@ -2,15 +2,10 @@
 //! (`PortCaps = []`).
 
 import codec_wire.{json_bench_linear};
-
 import crypto.x25519.{fe_from_bytes, fe_mul, fe_to_bytes, x25519_self_check};
-
 import formats.{fmt_sniff_magic_o1};
-
 import math.{math_bench_neumaier_linear};
-
 import net.http_types.{ByteSpan, http_str_bytes};
-
 import net.router.{
   deflate_compress_stream,
   deflate_decompress_stream,

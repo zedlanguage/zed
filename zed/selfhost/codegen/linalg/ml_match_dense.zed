@@ -14,9 +14,7 @@ import codegen.linalg.ml_match_dense_util.{
   outer_push_loop,
   resolve_dim,
 };
-
 import codegen.linalg.ml_types.{DimSpec, MlKernel, dim_val_eq};
-
 import codegen.linalg.ml_view_cg.{ZirView, zv_array_read, zv_resolve};
 
 /// Matches `Y[b*out_d + o] = bias[o] + sum_k X[b*in_d + k] * W[o*in_d + k]`.

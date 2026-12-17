@@ -5,19 +5,12 @@
 //! `check_prim_arity`, `check_port_call`, `check_gamma`).
 
 import zir.error.{ZirError};
-
 import zir.ir.{Node, Region, ZirModule, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan, PortOp, PrimOp, prim_arity_expected_count, prim_arity_matches, prim_op_arity};
-
 import zir.par_bool.{check_par_bool_arity};
-
 import zir.par_fork_validate.{check_par_fork_or_dag_arity};
-
 import zir.validate_arena.{check_value_span, get_node, get_region};
-
 import zir.validate_ports.types.{check_port_call_types};
-
 import zir.validate_arity_nodes.{
   arity_err,
   check_apply,
@@ -28,11 +21,8 @@ import zir.validate_arity_nodes.{
   expect_in,
   expect_out,
 };
-
 import intern.interner.{SymId};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Validates operand counts, output counts, and child-region parameter/result arities for every node of every

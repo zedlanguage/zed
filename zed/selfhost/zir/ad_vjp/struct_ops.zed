@@ -6,19 +6,12 @@
 //! [zir.ad_vjp.record_ops].
 
 import zir.ad_jvp.shared.{OptScalarCarrier, is_differentiable_zir_type, scalar_carrier_of};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.ad_vjp.arith.{emit_scalar_arith_vjp};
-
 import zir.ad_vjp.array_ops.{try_emit_array_prim_vjp};
-
 import zir.ad_vjp.builder.{vb_emit_prim_ty, vb_expect_1};
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   cotan_is_zero_or_unit,
@@ -27,15 +20,10 @@ import zir.ad_vjp.cotan.{
   cotan_type_for,
   materialize_cotan,
 };
-
 import zir.ad_vjp.op_ctx.{PrimVjpCtx, ScalarVjpCtx, VjpCotanRes};
-
 import zir.ad_vjp.record_ops.{emit_record_get_vjp, emit_record_make_vjp, emit_record_with_vjp};
-
 import zir.ad_vjp.state.{VjpState, vjp_orig_ty};
-
 import zir.ad_vjp.types.{UnsupportedPrimErr, VjpCheckRes, vjp_config_not_diff_atom};
-
 import zir.ad_vjp.zero_emit.{emit_zero_for_type};
 
 /// Dispatches reverse-mode cotangent propagation for any `NodeKind::Prim(op)`.

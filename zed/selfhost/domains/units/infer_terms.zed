@@ -15,9 +15,7 @@ import domains.units.ext_rat.{
   rat_one,
   rat_zero,
 };
-
 import domains.units.types.{UnitAxisId, UnitError, UnitVarId};
-
 import domains.units.vec.{UnitVec, UnitVecEntry, uvec_add_scaled, uvec_one, uvec_pow};
 
 /// One non-zero `(var, coeff)` pair inside a canonical sorted sparse [UnitTerm] or row.

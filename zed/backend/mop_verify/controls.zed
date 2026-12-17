@@ -6,19 +6,12 @@
 //! module (`PortCaps = []`).
 
 import a64.{A64Inst, a64_inst};
-
 import check.{MopHints, PtrFact, mop_check};
-
 import consts.{CT_SPEC, INT_SPEC, MOP_WIRE};
-
 import ct.{CtHints, ct_check, ct_infer_hints, mop_run};
-
 import mop.{MOP_KIND, SYS_FLAG, mk_mop};
-
 import pipeline.{cert_lower_a64, cert_lower_x64};
-
 import suite.{enc_a64};
-
 import x64.{X64Inst, x64_encode_into, x64_inst};
 
 /// Control-suite region size, digest packing, condition codes, and expected pass digests.

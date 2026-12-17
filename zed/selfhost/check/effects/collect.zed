@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/effects/collect.rs
 
 import check.effects.direct.{classify_ast_type_is_port_struct, extract_bound_port_direction};
-
 import check.effects.facts_helpers.{extract_annot_facts, extract_expr_with_facet_facts, extract_type_facts};
-
 import check.effects.graph_types.{GraphBuild, gb_intern_node, gb_register_params, set_node_meta};
-
 import check.effects.port_policy.{
   PortCommuteFacet,
   classify_foreign_annots,
@@ -16,7 +13,6 @@ import check.effects.port_policy.{
   extract_type_port_policy,
   is_clock_name,
 };
-
 import check.effects.types.{
   ExternalEffects,
   FactSummary,
@@ -25,23 +21,14 @@ import check.effects.types.{
   fact_summary_is_empty,
   fact_summary_join,
 };
-
 import check.effects.walk.{push_non_block_children};
-
 import check.s3_core.env.{ResolvedView, check_env_binder_def, rv_decl_def, rv_expr_resolution};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
 
 /// Registers a callable declaration node (`Function`, `Method`, or `Signature`) into [gb].

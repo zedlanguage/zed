@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/ports_consume/unit_check.rs
 
 import check.ports.{PortSpec};
-
 import check.ports_consume.{MustConsumeDecl, parse_must_consume_facet};
-
 import check.ports_consume.unit_visit.{
   check_port_read,
   check_push_target,
@@ -17,7 +15,6 @@ import check.ports_consume.unit_visit.{
   visit_method_expr,
   visit_with_facet,
 };
-
 import check.ports_consume.walk.{
   PortStep,
   PortWalkCtx,
@@ -32,19 +29,12 @@ import check.ports_consume.walk.{
   push_punned_substeps,
   unwrap_facet_chain,
 };
-
 import check.ports_consume.walk_exprs.{first_bind_sym, push_decl_root_exprs, push_expr_subexprs};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Collects valid `with mustConsume(by:, else:)` declarations across [top_decls].

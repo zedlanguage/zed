@@ -14,11 +14,8 @@ import zir.codec_bin_dec_reader.{
   bin_reader_remaining,
   max_type_depth,
 };
-
 import zir.error.{CodecError};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import intern.interner.{SymId, sym_id};
 
 /// Unary container wrapper kind used by [BinTypeFrame].

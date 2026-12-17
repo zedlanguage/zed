@@ -5,21 +5,13 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_pat, arena_alloc_type};
-
 import syntax.ast.expr.{ExprMatch};
-
 import syntax.ast.expr_ops.{ElseArm, MatchArm, RangeKind};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import syntax.ast.ty_pat.{Pat, PatAtom, PatFloat, PatInt, PatIs, PatRange};
-
 import syntax.token.{tok_describe};
-
 import stage1_driver.parse_core.{
   FastP,
   fp_bump,
@@ -30,7 +22,6 @@ import stage1_driver.parse_core.{
   fp_span,
   fp_tok_at,
 };
-
 import stage1_driver.parse_frames.{
   PFrame,
   PMach,
@@ -40,9 +31,7 @@ import stage1_driver.parse_frames.{
   pmach_in_match_arm,
   pop_expr,
 };
-
 import stage1_driver.parse_types.{fp_parse_type};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Worklist frame for strictly iterative pattern parsing (`O(1)` native stack).

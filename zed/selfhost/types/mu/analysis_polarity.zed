@@ -5,11 +5,8 @@
 //! `crates/zed-types/src/mu_analysis.rs` (`design/03-04 §4.6`, `design/04-01 §5.3`).
 
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_mu_free_depth};
-
 import types.coll_rules.{is_finite_type};
-
 import types.dnf.indices.{arena_mu_group_member, raw_ids};
-
 import types.mu.group_carriers.{push_all_children};
 
 /// Pushes `(items[k], tag)` onto [stack] for every element in [items].

@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/taint/closure_env.rs
 
 import check.shared_s1.arr.{s1_contains_int, s1_push_unique_int};
-
 import check.taint.call_chains.{ParamCallChain};
-
 import check.taint.closure_env_map.{OuterParamFnCall, OuterParamFnCallArg, ParamFnCall};
-
 import check.taint.env_arena_a.{ResolvedCallArg, mapped_arg_slot_plain};
-
 import check.taint.field_flow_a.{extract_param_field_access};
-
 import check.taint.lattice_a.{taint_set_clean};
-
 import check.taint.outer_calls_a.{push_outer_param_fn_call};
-
 import check.taint.param_flow.{ParamFnCallArg, collection_hof_synth_args, is_collection_cb_pos};
-
 import check.taint.param_flow_a.{ParamFlowRef, ParamPathBind};
-
 import check.taint.param_mask.{
   OuterCaptureEntry,
   ParamMask,
@@ -33,23 +24,14 @@ import check.taint.param_mask.{
   param_mask_single,
   param_mask_union,
 };
-
 import check.taint.path_map_a.{PathIntEntry};
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_param_owner};
-
 import check.taint.sink_nested.{eval_expr_flow_in};
-
 import check.taint.sink_val.{push_param_fn_call, record_synthetic_param_fn_call, resolve_pun_def};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Iteratively checks whether [root] or any closure returned by [root] captures [owner_nid].

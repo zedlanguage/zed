@@ -2,11 +2,8 @@
 //! instruction type checkers for `validate_body.zed` (`PortCaps = []`).
 
 import consts.{WASM_FLAGS, WASM_TY_KIND, WASM_VAL};
-
 import leb128.{get_byte, set_byte};
-
 import opcodes_ext.{GC_OP, MISC_OP, SIMD_OP, wasm_is_packed_valtype};
-
 import validate_mod_types.{
   WasmModMeta,
   enc_ref_nonnull,

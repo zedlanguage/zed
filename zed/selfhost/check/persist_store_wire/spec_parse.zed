@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-check/src/persist_store_wire/spec_parse.rs
 
 import check.lit.{parse_int_lexeme};
-
 import check.s5a_core.arr.{s5a_str_starts_with};
-
 import check.s5b_core.ports_meta.{StoreBackendKind};
-
 import check.store_schema.types.{
   PortCommitStrength,
   StoreColumnSpec,
@@ -15,9 +12,7 @@ import check.store_schema.types.{
   UniqueIndexSpec,
   VersionedStoreSchema,
 };
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_intern};
-
 import span.types.{Span};
 
 /// ASCII delimiter bytes used in persistent store wire specs.

@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/order_facet.rs
 
 import check.order.ast_walk_a.{OrderTable};
-
 import check.order_facet.alias_resolve.{order_cap_summary_has_capability};
-
 import check.order_facet.alias_resolve_a.{
   OrderCapConfig,
   OrderCapSummary,
@@ -16,9 +14,7 @@ import check.order_facet.alias_resolve_a.{
   order_cap_config_default,
   order_cap_summary_empty,
 };
-
 import check.order_facet.analyze.{analyze_unit_order_cap, analyze_unit_order_cap_with_config};
-
 import check.order_facet.capability_a.{
   CapabilityPolicy,
   CapabilitySummary,
@@ -35,7 +31,6 @@ import check.order_facet.capability_a.{
   capability_summary_merge_into_fact_summary,
   capability_summary_refresh_digest,
 };
-
 import check.order_facet.nonblocking.{
   BlockingReason,
   NonblockingStatus,
@@ -46,7 +41,6 @@ import check.order_facet.nonblocking.{
   nonblocking_is_blocking,
   nonblocking_join,
 };
-
 import check.order_facet.order_rules_a.{
   OrderLevelFacet,
   PortOrderMode,
@@ -69,27 +63,16 @@ import check.order_facet.order_rules_a.{
   order_participates_in_value_equality,
   port_order_mode_as_str,
 };
-
 import check.shared_s1.arr.{s1_sort_dedup_ints};
-
 import check.shared_s1.effects.{EffectTable, effect_table_def_facts};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
-
 import diag.bag.{diag_bag_has_errors};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import resolve.manifest_model.{Capability};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Returns `true` in `$O(1)$` iff [s] reaches no blocking operations.

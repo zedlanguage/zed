@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-zir/src/patch_lower_seq.rs
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.patch.{PatchEditSpec, PatchPlan};
-
 import zir.theta_lower.{
   ZirAppender,
   atom_fact,
@@ -26,19 +23,12 @@ import zir.theta_lower.{
   appender_emit_prim,
   appender_set_region_results,
 };
-
 import zir.patch_lower.fn_folds_seq.{emit_seq_entry_update_at_rank};
-
 import zir.patch_lower.seq_splice.{lower_seq_splice_impl};
-
 import zir.patch_lower.slot_folds.{fold_slot_edits_zir};
-
 import zir.patch_lower.types.{LowerAtoms, deleted_ranks_fact, elem_val_fact, seq_index_fact, seq_pair_fact};
-
 import zir.patch_lower_seq_loops.{build_origin_index_theta, compact_deleted_seq_theta};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
 
 /// Result bundle for `emit_seq_patch_group` threading sequence patch state.

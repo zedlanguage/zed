@@ -16,7 +16,6 @@ import domains.consts.{
   F64_SUBNORMAL_EMIN,
   F64_SUBNORMAL_OFFSET,
 };
-
 import domains.core_float_bits.{
   bits_is_finite,
   bits_is_infinite,
@@ -27,7 +26,6 @@ import domains.core_float_bits.{
   f64_sign_bit,
   round_shr_rne,
 };
-
 import domains.core_num.{int_bit_len};
 
 /// Exact binary64 decomposition $|x| = \text{mant} \cdot 2^{\text{exp}}$ for finite nonzero `f64`.

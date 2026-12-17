@@ -6,21 +6,13 @@
 //! `check_codomain_inhabited_non_group`). All walks are strictly iterative.
 
 import types.arena_mu_hooks.{is_contractive_mu};
-
 import types.arena_node.{MuGroupEq, TypeArena, TypeId, arena_mu_free_depth};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.dnf.indices.{raw_ids};
-
 import types.empty.{is_empty};
-
 import types.error.{MuError};
-
 import types.mu.check_graph.{collect_unguarded_group_edges, has_directed_cycle, reaches_group_var};
-
 import types.mu.group_carriers.{push_all_children};
-
 import types.mu_analysis.{MuValidateRes};
 
 /// Result of advancing one node in the monotone-in-emptiness worklist.

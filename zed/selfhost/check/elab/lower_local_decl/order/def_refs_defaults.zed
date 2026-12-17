@@ -3,34 +3,22 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs
 
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
-
 import resolve.model.{DefId, OverloadSetId};
-
 import resolve.overload_slice.{candidate_view_to_raw_vec};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg, Param, RecordField};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.{match_call_args};
-
 import check.s4_core.ast_walk.{push_expr_children, resolved_call_arg_pun, resolved_expr_res};
-
 import check.s4_core.check_types.{InterpHolePlan};
-
 import check.s4_core.typed_unit.{
   TypedUnit,
   typed_interp_holes,
   typed_selected_call,
   typed_selected_pun_entry,
 };
-
 import check.s4_core.util.{sort_dedup_ints};
 
 /// Sentinel invalid index/handle used for out-of-bounds guards.

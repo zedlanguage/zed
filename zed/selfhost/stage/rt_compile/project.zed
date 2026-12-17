@@ -5,31 +5,20 @@
 //! Mirrors: crates/zed-stage/src/rt_compile/project.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner, interner_resolve, sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.bta.types.{BtaSeeds, BtaSummary, bta_summary_value_bta};
-
 import stage.core_types.{ResidualZir, SpecArg, spec_arg_is_dynamic, spec_mask_is_relevant};
-
 import stage.memo.{MixResidualCache};
-
 import stage.mix.{mix_function, mix_module};
-
 import stage.mix.equiv.{EquivalenceCert, verify_rt_projection_equivalence};
-
 import stage.mix.types.{MixError, MixOutput, MixStats};
-
 import stage.rt_compile.admit.{collect_target_param_taints, validate_admission};
-
 import stage.rt_compile.admit_facts.{
   has_transitive_secret_or_cryptosafe,
   hash_pre_spec_structural,
   validate_static_arg_facts,
 };
-
 import stage.rt_compile.cache.{
   CachedProjection,
   RtCompileCache,
@@ -42,7 +31,6 @@ import stage.rt_compile.cache.{
   rt_cache_touch_and_get,
   rt_compile_key_eq,
 };
-
 import stage.rt_compile.policy.{
   CompileCapabilityGrant,
   FallbackPolicy,
@@ -53,15 +41,10 @@ import stage.rt_compile.policy.{
   StaticInput,
   rt_compile_config_synced_mix,
 };
-
 import zir.ir.{FuncDef, Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.tree_shake.types.{tree_shake_stats_remapped_func};
-
 import zir.validate.{validate_module};
 
 /// Request descriptor for a runtime `compile` projection ([project_rt_compile]).

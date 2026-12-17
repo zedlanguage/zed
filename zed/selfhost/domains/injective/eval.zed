@@ -6,17 +6,11 @@
 //! `eval_verify.zed`.
 
 import domains.injective.bit_swizzle_eval.{eval_bit_swizzle_int};
-
 import domains.injective.types.{IntTerm, KeyDomain, KeyExpr, PieceBranch, RatTerm, WitnessVal};
-
 import domains.injective.types_ops.{injective_pow_max_bits};
-
 import domains.shapes.ext_dom.{iv_contains, iv_hi, iv_lo};
-
 import domains.shapes.ext_dom_int.{FiniteSet, IntDomain, fset_contains, idom_contains};
-
 import domains.units.ext_num.{div_euclid, int_pow_checked, rem_euclid};
-
 import domains.units.ext_rat.{Rat, rat_add, rat_from_int, rat_mul, rat_one, rat_zero};
 
 /// Optional pair of exact integers `(a, b)` returned by [pick_two_ints_with_diff].

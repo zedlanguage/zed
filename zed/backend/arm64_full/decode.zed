@@ -5,11 +5,8 @@
 //! (`op_invalid()`), proving `decode_word(encode_inst(inst)) == inst`.
 
 import consts.{A64_COND, A64_ENC, A64_OP, A64_REG, DEC_CTRL, DEC_FP, DEC_IMM, DEC_MEM, DEC_NEON, DEC_REG};
-
 import encode.{ArmInst, encode_inst, mk_inst};
-
 import encode_clever.{A64_CLEVER_OP, dec_clever_ccmp, dec_clever_log_imm};
-
 import isa_tiers.{op_invalid, read_u32_le};
 
 // --- 1. Architectural Bitfield Decode Tables & Primitives ---

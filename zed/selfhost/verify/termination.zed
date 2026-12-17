@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-verify/src/termination.rs
 
 import verify.grade.{Grade};
-
 import verify.linear.{FarkasCert, LinearProblem, farkas_cert_default, linear_problem_default};
-
 import hash.digest.{Digest, digest_zero};
 
 /// Optional integer value used across termination and trace-order certificates.

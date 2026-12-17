@@ -6,87 +6,48 @@
 //! unified `zed/selfhost/check/lib.zed`.
 
 import check.infer_step.{FnContext, Step, callable_frame_new, push_synth_rev};
-
 import check.infer_unit_to.{try_type_unit_to};
-
 import check.interp.{collect_interp_holes, finish_string_interp};
-
 import check.interval_set.{check_interval_set_ctor, check_interval_set_in_op, check_interval_set_method};
-
 import check.interval_set_elab.{
   emit_kernel_interval_set_op,
   emit_zir_interval_set_op,
   kernel_interval_buf_new,
 };
-
 import check.intrinsics.{check_unit_intrinsics_into_env};
-
 import check.introspect.{introspect_shape};
-
 import check.introspect.shape.{introspect_meta_empty};
-
 import check.lit.{lower_builtin_type_name, parse_int_lexeme};
-
 import check.lit.range.{seed_const_bind_defs};
-
 import check.match_check.{complete_match_arm, finish_match, prepare_match_arm, start_match};
-
 import check.narrow.{narrow_condition};
-
 import check.ops.{synth_binary, synth_range, synth_unary};
-
 import check.ops_reduce.{finish_reduce};
-
 import check.prelude_seed.{index_resolved_defs, prelude_extra_func_names, prelude_extra_type_names};
-
 import check.record.{lower_struct_by_def, register_struct_decl};
-
 import check.record_ctor.{check_struct_ctor_call};
-
 import check.record_expr.{finish_field_access, finish_record_lit, finish_with_expr};
-
 import check.remap.{check_classes_op, check_remap_method};
-
 import check.remap_lit.{collect_unit_remap_annots};
-
 import check.repairs.{synthesize_failure_repairs};
-
 import check.s5b_core.env.{TypeEnv, TypedUnit, env_new};
-
 import check.s5b_core.env_tx.{env_into_typed_unit};
-
 import check.s5b_core.types_base.{CheckConfig, check_config_dot_assign};
-
 import check.store_schema.{store_validate};
-
 import check.struct_import.{unit_struct_table_from_unit};
-
 import check.tx.{tx_new};
-
 import check.ty_lower.{lower_type};
-
 import check.ufcs.{index_ufcs_candidates, resolve_overload_set, try_zero_arg_ufcs};
-
 import check.ufcs_buckets.{check_infix_precedence};
-
 import check.ufcs_buckets.alias_call.{try_finish_alias_call};
-
 import check.ufcs_buckets.value_sel.{build_top_overload_aliases, enter_name_expr};
-
 import check.ufcs_coherence.{check_unit_overload_coherence};
-
 import check.unit_rewrite.{rw_program_new};
-
 import check.witness.{check_key_expr};
-
 import intern.interner.{StringInterner};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
 
 /// Runs all unit-wide post-body static analyses on [env]: overload coherence and `@intrinsic` / `@equivalent`

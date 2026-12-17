@@ -4,11 +4,8 @@
 //! Mirrors the `with`-update half of `crates/zed-types/src/record_ops.rs`.
 
 import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, arena_get, arena_unfolded_mu};
-
 import types.arena_ops_inter.{arena_closed_record, arena_record, intersect_records};
-
 import types.record_ops_fields.{record_fields};
-
 import types.record_ops.{
   OptTy,
   RecStep,

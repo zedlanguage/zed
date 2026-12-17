@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-opt/src/egraph/rules_catalog_pass4.rs
 
 import opt.egraph.analysis.{rs_public_only, rs_secret_safe};
-
 import opt.egraph.node.{
   eac_add,
   eac_bit_and,
@@ -18,7 +17,6 @@ import opt.egraph.node.{
   euop_bit_not,
   euop_neg,
 };
-
 import opt.egraph.pat_builder.{
   epb_ac_multi,
   epb_binary,
@@ -28,7 +26,6 @@ import opt.egraph.pat_builder.{
   epb_unary,
   epb_var,
 };
-
 import opt.egraph.rules.{EGraphRewriteRule, plf_exact_bool_bit, plf_exact_int, rg_non_float, rule_from_valid};
 
 /// Builds `AcMulti(ac, [?v0, Unary(uop, ?v0)]) -> ConstInt(val)` (`PublicOnly`, `NonFloatClass`).

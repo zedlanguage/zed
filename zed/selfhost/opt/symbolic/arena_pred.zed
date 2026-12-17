@@ -12,19 +12,12 @@
 //! comparisons; `bool_const` costs one intern.
 
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import num.int.{int_from_zed};
-
 import num.rat.{rat_eq, rat_from_int, rat_is_integer, rat_is_negative, rat_is_zero, rat_one};
-
 import opt.symbolic.arena.{SymArena, sym_arena_get, sym_bool, sym_int};
-
 import opt.symbolic.arena_node.{sn_const_bool, sn_const_f32, sn_const_f64, sn_const_int, sn_const_rat};
-
 import opt.symbolic.fmt_ops.{cf32_is_zero, cf64_is_zero, f32_one_bits, f64_one_bits};
-
 import opt.symbolic.types.{
   SymRefusal,
   SymTransformResult,

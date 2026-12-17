@@ -9,21 +9,13 @@
 //! Mirrors: crates/zed-zir/src/patch_lower/fn_overlay.rs
 
 import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
-
 import zir.error.{ZirError};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.patch.{PatchEditSpec, PatchPlan};
-
 import zir.theta_lower.{atom_fact, pure_bool_fact};
-
 import zir.patch_lower.fn_overlay_tree.{EditSlice, OverlayFacts, OverlayValOut, emit_overlay_miss_branch};
-
 import zir.patch_lower.fn_emit.{
   FnEmitter,
   fe_add_function,
@@ -37,13 +29,9 @@ import zir.patch_lower.fn_emit.{
   fe_set_results,
   fe_take_err,
 };
-
 import zir.patch_lower.fn_folds.{fold_fn_edits};
-
 import zir.patch_lower.types.{LowerAtoms, elem_val_fact, pure_fact};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import span.types.{Span};
 
 /// Result of [populate_override_maps] threading maps, deferred slices, and emitter state.

@@ -2,17 +2,11 @@
 //! (`PortCaps = []`).
 
 import bytes_util.{gi};
-
 import elf64.{Elf64Input, elf64_emit_object};
-
 import ir.{IR, IrFunc, TY};
-
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
-
 import lower.{RELOC};
-
 import pipeline.{compile_and_verify_fn};
-
 import x64_abi_consts.{ABI};
 
 /// Builds a 3-`f64`-param `IR_FMA` function under [host_features].

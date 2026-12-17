@@ -7,11 +7,8 @@
 //! file stays strictly under 500 lines.
 
 import verify.law_replay.group_c2_peel.{replay_gen_unfolding_peel_impl};
-
 import verify.law_replay.group_util.{fact_at, node_is_prim, node_region};
-
 import verify.law_replay.guards.{is_pure_total_lambda_val};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -22,22 +19,16 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{
   ReplayIndex,
   replay_index_is_single_use,
   replay_index_producer,
   replay_index_remap_of,
 };
-
 import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_prim};
-
 import verify.law_replay.keypath.{emit_site_before, node_inputs_arr, node_outputs_arr};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.remap.{NodeRemapInfo, RemapMoveKind, ZirReindexMeta};
 
 /// Matched `Reindex` source metadata for Law 15 key-only splitting.

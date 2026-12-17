@@ -4,35 +4,20 @@
 //! Mirrors: crates/zed-check/src/narrow_union.rs
 
 import check.lit.{eval_const_int};
-
 import check.narrow_core.{apply_narrowed_type};
-
 import check.s5a_core.arr.{s5a_join_strs};
-
 import check.s5b_core.env.{TypeEnv, env_push_diag};
-
 import check.s5b_core.env_tx.{env_begin_tx, env_mark_unreachable, env_rollback_tx};
-
 import diag.model.{diag_error, diag_with_repair};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import domains.constraint.{CmpOp};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat_span};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{atom_tags, extract_atoms};
 
 /// Maximum recursion depth for disjunction union narrowing (`MAX_DISJ_DEPTH = 8`).

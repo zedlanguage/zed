@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-driver/src/doc_site.rs
 
 import driver.doc_site.discover.{DiscoveredSource, discover_doc_sources_mem};
-
 import driver.doc_site.extract.{DocModule, DocSiteConfig, doc_module_sentinel, extract_doc_module_source};
-
 import driver.doc_site.links.{LinkIndex, link_index_build};
-
 import driver.doc_site.render.{DocBuildReport, build_doc_site_in_memory};
-
 import driver.doc_site.verify.{DocTestReport, verify_doc_modules_static};
-
 import driver.s1_core.error.{DriverError};
-
 import driver.s1_core.text.{str_cmp};
 
 /// Complete extracted documentation workspace with pre-built `O(1)` cross-link index.

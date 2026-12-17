@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/witness/extract_opaque.rs
 
 import check.witness.algebra.{opaque_empty};
-
 import check.witness.cert.{CanonicalIdTable, canonical_verified_call_key, stable_verified_call_id};
-
 import check.witness.types_ctx.{UniqueFieldInfo, WitnessContext, resolved_expr_def};
-
 import domains.injective.types.{FacetProofGrade, KeyExpr};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, Param, RecordField};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Iterative worklist frame shared by `check.witness.extract` and `extract_opaque`.

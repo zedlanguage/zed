@@ -4,35 +4,20 @@
 //! Mirrors: crates/zed-check/src/elab/block_elab/zloop.rs
 
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import intern.interner.{StringInterner, SymId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{ValueId};
-
 import check.elab.{unwrap_annotated};
-
 import check.elab.block_elab.{emit_zir_form2_record};
-
 import check.elab.block_elab.block_norm.{is_stmt_only_expr};
-
 import check.elab.block_plan.{expr_has_loose_atoms, wild_tuple_atom_slots};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_block_form};
 
 /// Sentinel invalid AST node handle.

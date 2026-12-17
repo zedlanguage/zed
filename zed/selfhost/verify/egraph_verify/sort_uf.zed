@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-verify/src/egraph_verify/uf.rs (`SortUnionFind`).
 
 import verify.egraph_verify.error.{EGraphVerifyError};
-
 import verify.egraph_verify.term.{CertSort, OptCertSort, cert_sort_is_float, cert_sort_is_numeric};
-
 import verify.egraph_verify.uf.{get_sort, iota, parent_find_compress, set_sort, sort_err, unify_sorts};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_bool, get_int};
 
 /// Carrier-sort union-find unifying compound `Opaque` nodes and variable slots prior to bottom-up fact

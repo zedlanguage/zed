@@ -10,7 +10,6 @@
 //! Mirrors: crates/zed-opt/src/carrier_fuse/algebraic.rs, crates/zed-opt/src/carrier_fuse/hoist_emit.rs.
 
 import ds.id.{set_int};
-
 import opt.carrier_fuse_guards.{
   BINARY_ARITY,
   CarrierFuseConfig,
@@ -39,17 +38,11 @@ import opt.carrier_fuse_guards.{
   rewrite_node_in_place,
   value_producer_node,
 };
-
 import zir.arr.{get_int};
-
 import span.types.{span_synthetic};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{PrimOp, id_span_new};
 
 /// Returns `true` iff [cfg] enables carrier family [kind].

@@ -5,13 +5,9 @@
 //! SysV AMD64 stack frames. Pure module (`PortCaps = []`).
 
 import bytes_util.{align_pad, fill_ints, gi, si};
-
 import inst.{REG};
-
 import ir.{IrFunc, RegAllocPlan, TY, ir_produces_val};
-
 import liveness.{LiveInfo, compute_liveness};
-
 import x64_abi_consts.{ABI};
 
 // --- 1. Physical Register Pool Mappings (O(1) zero-alloc) ---

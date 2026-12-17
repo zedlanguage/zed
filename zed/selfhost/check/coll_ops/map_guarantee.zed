@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/coll_ops/map_guarantee.rs, crates/zed-check/src/coll_ops/const_map.rs
 
 import check.narrow_core.{NarrowCtx, apply_narrowed_type, resolve_single_var};
-
 import check.s5b_core.env.{TypeEnv, env_effective_type};
-
 import check.s5b_core.env_tx.{env_mark_unreachable};
-
 import domains.interval.{iv_as_singleton};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_bounded_morphism};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_diff, ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.float_domain.{float_domain_key_range};
-
 import types.subtype.{arena_is_subtype, is_disjoint};
 
 /// Returns `true` iff [ty] denotes an exact single-value (cardinality-1) type.

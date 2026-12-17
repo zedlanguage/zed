@@ -3,27 +3,16 @@
 //! Mirrors: crates/zedc/src/live_debug_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` (`PortCaps = []`).
 
 import diag.text_util.{diag_int_dec};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.decl_item.{DeclStruct, StructField};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.format.{format_type};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.live_debug_report.{
   ContinueTier,
   NanOriginReport,
@@ -34,7 +23,6 @@ import zedc.live_debug_report.{
   render_replay_continue_json,
   render_replay_continue_plain,
 };
-
 import zedc.port_cli_log.{ReplayEvent, ReplayLog, ReplayWaveStamp, encode_v3, verify_v3_frame};
 
 /// CLI arguments for `zedc live-debug`.

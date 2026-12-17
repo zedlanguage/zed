@@ -1,9 +1,7 @@
 //! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for `zir.memory_plan_arena_tree`.
 
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -13,15 +11,10 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_gamma};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.memory_plan_arena_tree.{dsu_find, dsu_new, dsu_union, region_tree_build, region_tree_is_ancestor};
 
 local ub(res: ModuleBuilder | #err(_), fb: ModuleBuilder) -> ModuleBuilder = match res {

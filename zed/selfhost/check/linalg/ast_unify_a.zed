@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/linalg/ast_unify.rs
 
 import check.tensor.ops_a.{shape_error_to_diag};
-
 import check.tensor.units_a.{TensorType};
-
 import diag.model.{DiagDoc};
-
 import domains.shapes.expr.{AffineTerm, SizeVarId, aff_const, aff_new};
-
 import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_rank};
-
 import domains.shapes.size_expr.{SizeExpr, size_display, size_eq, size_from_int, size_var};
-
 import domains.shapes.unify.{
   ShapeSolution,
   ShapeUnifier,
@@ -24,7 +18,6 @@ import domains.shapes.unify.{
   unifier_solve,
   unifier_unify_size,
 };
-
 import span.types.{Span};
 
 /// Isolated $O(\text{rank})$ per-call shape unifier preventing $O(n^2)$ constraint re-solving.

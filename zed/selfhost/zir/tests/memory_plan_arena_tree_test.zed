@@ -1,13 +1,9 @@
 //! Unit tests and 4-way parity driver for `zir.memory_plan_arena_tree` and `verify.interproc_sroa_replay`.
 
 import ds.bitset.{bitset_contains};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.interproc_sroa_check.{InterprocSroaEntry, SroaAggShape};
-
 import verify.interproc_sroa_replay.{
   build_module_index,
   extract_const_scalar_key,
@@ -19,7 +15,6 @@ import verify.interproc_sroa_replay.{
   verify_param_entries,
   verify_return_entries,
 };
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -30,7 +25,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -39,15 +33,10 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_theta,
 };
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm};
-
 import zir.memory_plan_arena_tree.{dsu_find, dsu_new, dsu_union, region_tree_build, region_tree_is_ancestor};
 
 local ub(res: ModuleBuilder | #err(_), fb: ModuleBuilder) -> ModuleBuilder = match res {

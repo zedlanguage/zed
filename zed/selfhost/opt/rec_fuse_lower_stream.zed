@@ -10,9 +10,7 @@
 //!   `Gamma` branch.
 
 import opt.rec_fuse.analyze_core.{ThetaStreamCand};
-
 import opt.rec_fuse.analyze_helpers.{topo_nodes};
-
 import opt.rec_fuse.zir_ops.{
   index_of_int,
   rf_edge_fact,
@@ -22,7 +20,6 @@ import opt.rec_fuse.zir_ops.{
   rf_node_outputs,
   rf_region_slice,
 };
-
 import opt.rec_fuse_builder.{
   OptCloneScratch,
   OptEmitter,
@@ -32,19 +29,12 @@ import opt.rec_fuse_builder.{
   opt_emitter_map_val,
   opt_emitter_set_region_results,
 };
-
 import opt.rec_fuse_lower.{clone_node_opt};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{contains_int, get_int, slice_ints};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Inlines the consumer fold-body step in place of `ArrayPush(acc, elem)` (`inline_opt_fold_step`).

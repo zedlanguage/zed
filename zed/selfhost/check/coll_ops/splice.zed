@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/coll_ops/splice.rs
 
 import check.coll_seq.{expect_arity, split_arg};
-
 import check.diag.{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
-
 import domains.product.{IntDomain};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array};
-
 import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.subtype.{arena_is_subtype};
 
 /// Unpacked delta value shape for `.patch` / `.splice`.

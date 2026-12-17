@@ -8,25 +8,15 @@
 //! Mirrors: crates/zed-kernel/src/keypath.rs
 
 import hash.digest.{Digest, digest_cmp};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import kernel.error.{KernelError};
-
 import kernel.keypath_diag.{format_value_diag};
-
 import kernel.keypath_hash.{DigestRes, hash_value_iter};
-
 import kernel.value_ord.{value_has_lazy};
-
 import kernel.value_ord_traits.{cmp_int_slice, val_cmp};
-
 import kernel.value_types.{ValArena, ValId, val_get, val_keypath};
-
 import num.error.{Ord, int_dec_str, ord_cmp_int, ord_is_eq};
-
 import span.types.{Span};
 
 /// Single semantic coordinate in a [KeyPath] (`keypath.rs::KeyStep`).

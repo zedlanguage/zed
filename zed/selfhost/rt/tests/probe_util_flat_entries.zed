@@ -1,9 +1,7 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap_raw.{RtHeap};
-
 import rt.pmap.{heap_pmap_entries};
-
 import rt.word.{Word, word_as_int, word_unit};
 
 /// Flattens pmap entries.

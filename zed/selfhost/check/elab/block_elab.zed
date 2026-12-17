@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/elab/block_elab.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import kernel.term.{TermArena, TermField, term_alloc_spanned};
-
 import kernel.value_types.{TermId, ValArena, val_int};
-
 import num.int.{int_zero};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.facts.{EdgeFact, ZirRecordField, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.{ElabError};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_block_form};
 
 /// Returns `true` when top-level function [name] with no explicit return type and a Form 0 body qualifies as

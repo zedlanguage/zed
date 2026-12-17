@@ -5,9 +5,7 @@
 //! `0..=1`, `0..=5`), bit width, surface display string, and framed BLAKE3 serialization sequence.
 
 import hash.hasher.{FramedHasher};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.quant.error.{strip_leading_hash};
 
 local K = {

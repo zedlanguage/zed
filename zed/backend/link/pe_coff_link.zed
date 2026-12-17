@@ -19,7 +19,6 @@ import link_bytes.{
   push_u32,
   push_u64,
 };
-
 import pe_coff_tables.{
   ImportTables,
   pe_base_relocs,
@@ -33,11 +32,8 @@ import pe_coff_tables.{
   pe_unwind_valid,
   pe_unwind_x64,
 };
-
 import pe_consts.{PE_DIR, PE_HDR, PE_IDX};
-
 import reloc_apply.{LinkSyms, apply_section_relocs, got_addrs, import_stub, is_abs64, plan_local_got};
-
 import unit_image.{
   GcResult,
   ImportOrder,

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/gen/flow_expr.rs
 
 import check.gen.boundary_expr.{push_expr_children};
-
 import check.gen.checkpoint.{BindingNodeInput, BreakDagInput};
-
 import check.gen.flow_types.{
   CondFrame,
   FlowScanCtx,
@@ -14,19 +12,12 @@ import check.gen.flow_types.{
   ScanTask,
   collect_inner_loop_shadows,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.ids.{ExprId};
 
 /// Updates `bindings[idx]` in place (`RC=1` safe).

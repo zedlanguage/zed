@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/elab/lower_coll_quant/mod.rs
 
 import check.coll_quant.{CollQuantCarrier, CollQuantKind, QuantCollOp};
-
 import check.elab.lower_coll_quant.loops.{
   emit_bool_theta,
   fetch_iter_kv,
@@ -15,7 +14,6 @@ import check.elab.lower_coll_quant.loops.{
   quant_emit_int,
   quant_int_fact,
 };
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -26,15 +24,10 @@ import check.elab.lower_expr_step.{
   zir_emit_theta,
   zir_set_region_results,
 };
-
 import span.types.{Span};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Emits canonical RVSDG ZIR for Wave Q1 collection quantifier and predicate operations.

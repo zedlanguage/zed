@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/store_schema/binding.rs
 
 import check.s5b_core.ports_meta.{codec_class_is_store_safe};
-
 import check.store_schema.types.{
   CheckedStoreBinding,
   ProgramColumnSpec,
@@ -22,21 +21,13 @@ import check.store_schema.types.{
   sym_name,
   validated_schema_column,
 };
-
 import check.store_schema.validate.{validate_store_schema};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_ctors.{arena_atom, arena_bounded_morphism, arena_tuple};
-
 import types.arena_node.{RecordField, TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
-
 import types.record.{rec_closed};
 
 /// Result of [check_store_binding].

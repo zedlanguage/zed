@@ -6,9 +6,7 @@
 //! arbitrarily large JSON payloads never suffers quadratic string copying.
 
 import diag.text_util.{diag_int_dec, json_quote_str};
-
 import ds.id.{set_bool};
-
 import syntax.format.text_util.{join_balanced};
 
 /// Deterministic RFC-8259 JSON builder tracking comma state across nested objects and arrays.

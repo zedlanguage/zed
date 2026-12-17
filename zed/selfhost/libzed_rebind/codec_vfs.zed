@@ -4,13 +4,9 @@
 //! reading, path normalization, and teardown verification directly onto `libzed.{codec,vfs}.*`.
 
 import libzed.codec.archive as larch;
-
 import libzed.codec.base as lcodec;
-
 import libzed.codec.crc as lcrc;
-
 import libzed.vfs.core as lvfs;
-
 import libzed.vfs.slice as lvslice;
 
 /// Local integer constants.

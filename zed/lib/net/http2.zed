@@ -1,11 +1,8 @@
 //! RFC 9113 HTTP/2 binary frame codec, stream state machine, flow control, and HPACK (`PortCaps = []`).
 
 import net.hpack.{HpackContext, hpack_context_new, hpack_decode, hpack_encode, hpack_set_max_size};
-
 import net.http2_helpers.{h2_push_u32be, h2_strip_pad_prio, h2_u32be, h2_validate_frame_meta};
-
 import net.http_types.{ByteSpan, HttpHeader, http_append_bytes, http_append_uint};
-
 import net.http_types.{http_span_eq_str, http_str_bytes};
 
 local H2F = { #da -> 0, #hd -> 1, #pr -> 2, #rs -> 3, #st -> 4 };

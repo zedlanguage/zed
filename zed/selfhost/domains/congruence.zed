@@ -13,7 +13,6 @@ import domains.core_num.{
   pow_checked,
   rem_positive,
 };
-
 import domains.refusal.{DomainRefusal, refusal_invalid_constraint, refusal_modulus_overflow};
 
 /// Linear congruence $x \equiv \text{residue} \pmod{\text{modulus}}$ with $\text{modulus} \ge 0$.

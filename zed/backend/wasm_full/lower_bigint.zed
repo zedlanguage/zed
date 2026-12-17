@@ -11,11 +11,8 @@
 //!   and ZERO scratch locals (bit-for-bit identical to unchecked lowering).
 
 import consts.{WASM_EXT, WASM_FLAGS, WASM_OP, WASM_VAL};
-
 import leb128.{WASM_MIN_I64, append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
-
 import lower_ir.{ZIR_INT_CHECKED, ZIR_OP, ZirFunc, map_simple_core_op, zb_finish, zb_new};
-
 import sections.{BLOCK_VOID, emit_import_section, encode_func_import, encode_func_type, encode_wasm_name};
 
 // --- 1. Imported Function / Global Indices & ABI Constants ---

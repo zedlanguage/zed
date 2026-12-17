@@ -3,20 +3,15 @@
 //! Mirrors: crates/zed-check/src/descent/catalog.rs
 
 import check.descent.bkn07.{BknRankResult, infer_bkn07_ranking};
-
 import check.descent.bkn07_prune.{SccFnParams};
-
 import check.descent.catalog.diag.{
   SccMemberData,
   check_fuel_return_type,
   check_scc_fuel_consistency,
   emit_verdict_diagnostics,
 };
-
 import check.descent.facts_step.{FnBodyAnalysis};
-
 import check.descent.loops.{LoopBoundSummary, verify_member_loops};
-
 import check.descent.model.{
   CycleWitness,
   DefTerminationVerdict,
@@ -28,15 +23,10 @@ import check.descent.model.{
   SizeChangeGraph,
   TerminationTable,
 };
-
 import check.fix_check.guards.{FixClassification};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Synthesizes coarse call-bound and static memory verdicts for one SCC member.

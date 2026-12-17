@@ -6,15 +6,10 @@
 //! residuals to Rung 2.
 
 import ds.id.{fill_ints};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{sym_id};
-
 import verify.discharge.eval.{eval_implication};
-
 import verify.discharge.expr_mat.{advance_odometer, materialize_finite_domain};
-
 import verify.discharge.expr_ops.{
   default_proof_expr,
   default_proof_val,
@@ -23,13 +18,9 @@ import verify.discharge.expr_ops.{
   val_env_new,
   val_env_set,
 };
-
 import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, subst_expr};
-
 import verify.discharge.lattice.{CheckedExhaustiveGrade, obligation_grade_label};
-
 import verify.discharge.rung2.{run_rung2};
-
 import verify.discharge.types.{
   CounterexampleWitness,
   DischargeConfig,
@@ -37,22 +28,16 @@ import verify.discharge.types.{
   OptProofTerm,
   SymValBinding,
 };
-
 import verify.discharge.types_ops.{
   binder_domain_contains_parametric,
   binder_domain_finite_cardinality,
   binder_domain_is_empty,
   binder_domain_is_unbounded,
 };
-
 import verify.discharge.verdict.{compute_obligation_digest};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_kernel.term.{EvalBinding, EvalTerm};
-
 import zir.arr.{get_int};
 
 /// Evaluates a zero-binder ground implication `premises => goal`.

@@ -4,25 +4,15 @@
 //! Mirrors the literal or-pattern helpers of `crates/zed-types/src/union_tracker.rs`.
 
 import domains.core_rat.{Rat, rat_eq, rat_from_int};
-
 import domains.finite_set.{fs_from_vec};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{CarrierMask, carrier_mask_contains};
-
 import types.union.{narrow_union_type};
-
 import types.union.branch.{intersect_branch_structural};
-
 import types.union.cover_find.{cover_index_find_covering};
-
 import types.union.pat.{PatArena};
-
 import types.union.tracker_state.{ArmCheckOutcome, CheckArmOut, CheckArmRes, MatchTracker};
-
 import types.union_tracker_fast.{materialize_mode};
-
 import types.union_tracker_spans.{collect_top_or_lits};
 
 /// Finds prior unguarded arm indices covering [accept_ty] against `t.scrutinee`.

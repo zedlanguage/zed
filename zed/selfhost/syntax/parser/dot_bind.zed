@@ -11,28 +11,19 @@
 //! sub-parses, and the byte scan for the `.` of a missing-`;` fix-it.
 
 import span.types.{Span, byte_pos_new, span_new, u32_max};
-
 import syntax.ast.{arena_alloc_expr, arena_expr, arena_expr_span};
-
 import syntax.consts.{ASCII_SPACE};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.error_payload.{
   SyntaxErrorLeadingDotExpr,
   SyntaxErrorMissingSemiBeforeDotBind,
   SyntaxErrorRetiredLocalBinding,
   SyntaxErrorTopLevelDotBinding,
 };
-
 import syntax.parser.core.{Parser, is_dot_assign};
-
 import syntax.parser.core_cursor.{at, at_eof, bump, current, eat, push_error};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{sync_to_stmt};
-
 import syntax.parser.dot_bind_look.{
   looks_like_ack_push_at,
   looks_like_dot_binding_at,
@@ -40,7 +31,6 @@ import syntax.parser.dot_bind_look.{
   looks_like_record_destruct_at,
   looks_like_tuple_destruct_at,
 };
-
 import syntax.parser.dot_bind_parse.{parse_ack_push_stmt, parse_dot_binding_stmt, parse_dot_indexed_def_stmt};
 
 /// Computes a deletion span that covers a keyword and one following ASCII space, if any.

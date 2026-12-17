@@ -5,11 +5,8 @@
 //! Mirrors: crates/zed-kernel/src/family_mat.rs
 
 import intern.interner.{SymId};
-
 import kernel.coll_store.{coll_store_pbytes_root, coll_store_pvec_root};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{
   EvalBreakMapRes,
   EvalBreakValRes,
@@ -17,25 +14,15 @@ import kernel.eval_hooks.{
   call_next_cursor_item,
   call_open_cursor,
 };
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{StreamCursor, family_get, family_is_interval_domain, family_is_unbounded, family_set};
-
 import kernel.fix_tx.{session_in_fix_discovery};
-
 import kernel.lineage.{OptSym, opt_sym_none, opt_sym_some};
-
 import kernel.pmap.{pmap_to_entries};
-
 import kernel.pseq.{pseq_to_vec};
-
 import kernel.value_coll_sort.{sort_dedup_family, val_family_new, val_record_new};
-
 import kernel.value_ord.{map_has_lazy, value_has_lazy};
-
 import kernel.value_types.{
   FamilyEntry,
   FamilyId,

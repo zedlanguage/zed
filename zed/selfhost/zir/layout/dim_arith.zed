@@ -8,7 +8,6 @@
 //! `SyntaxMode::DotAssign`.
 
 import zir.layout.dim.{LayoutDim, layout_dim_is_zero, layout_dim_zero};
-
 import zir.layout.error.{LayoutDimVar};
 
 /// Merges two ascending sorted variable factor lists [v1] and [v2] in $O(|v_1| + |v_2|)$.

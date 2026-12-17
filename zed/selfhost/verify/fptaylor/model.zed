@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-verify/src/fptaylor.rs (data model definitions) 1-to-1.
 
 import verify.fptaylor.format.{FpFormat, is_exact_const_in_format};
-
 import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64};
-
 import num.rat.{Rat, rat_zero};
 
 /// Maximum unsigned 32-bit integer value.

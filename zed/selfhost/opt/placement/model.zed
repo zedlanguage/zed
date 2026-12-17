@@ -12,7 +12,6 @@
 //!   `1..=65536`).
 
 import hash.digest.{Digest};
-
 import opt.placement.input.{WorkOverride};
 
 /// Canonical BLAKE3 domain tag for `PlacementPlan.plan_digest`.

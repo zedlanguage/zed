@@ -3,21 +3,13 @@
 //! Mirrors the active solver orchestration of `crates/zed-domains/src/shapes/unify_solve.rs`.
 
 import domains.shapes.errors.{ShapeError, obligation_from_refusal};
-
 import domains.shapes.expr.{AffineSize, AffineTerm, SizeVarId, aff_zero};
-
 import domains.shapes.ext_acyclic.{acyclic_add, acyclic_solve, acyclic_with_bounds};
-
 import domains.shapes.ext_dom.{DomainRefusal, Interval, iv_eq, iv_hi, iv_lo, iv_meet, iv_top};
-
 import domains.shapes.ext_dom_int.{CmpOp, LinearConstraint, LinearTerm, VarId};
-
 import domains.shapes.ext_utvpi.{UtvpiConstraint, UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
-
 import domains.shapes.unify_verify.{ShapeIneq, shape_unsat_err};
-
 import domains.units.ext_intern.{UnionFind, uf_find, uf_new, uf_union};
-
 import domains.units.ext_rat.{rat_from_int};
 
 /// Constructs a `#structuralRefusal` `ShapeError` wrapping [refusal] and [obligation].

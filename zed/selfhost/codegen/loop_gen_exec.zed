@@ -3,22 +3,16 @@
 //! Mirrors: crates/zed-codegen/src/loop_gen_exec.rs
 
 import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp, LoopGenError, is_safe_const_divisor};
-
 import codegen.loop_gen_body_ssa.{BodyValType, bin_bounds, bitwise_bounds};
-
 import codegen.loop_gen_emit.{CompiledLoopKernel};
-
 import codegen.loop_gen_ref.{
   eval_direct_ring_body_ref,
   eval_direct_ring_ref,
   eval_stencil_1d_body_ref,
   eval_stencil_1d_ref,
 };
-
 import codegen.proof_fold.{IntBounds, NodeOptInfo};
-
 import codegen.s2_core.wavefront.{tile_middle_unswitch_boundaries};
-
 import rt.word.{Word, word_as_atom, word_as_int};
 
 /// Signed 64-bit integer minimum (`-2^63`) and maximum (`2^63 - 1`) bounds.

@@ -14,45 +14,25 @@ import check.algebras.model.{
   alg_type_with_unit,
   scalar_carrier_from_name,
 };
-
 import check.algebras.ops_a.{normalize_algebra_unit};
-
 import check.shared_s1.lit.{eval_const_small_int};
-
 import check.unit_check.model.{unit_env_resolve_text};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc};
-
 import domains.bound.{Bound};
-
 import domains.interval.{Interval, iv_closed, iv_top};
-
 import domains.units.ext_intern as unit_it_m;
-
 import domains.units.parse_num_utf8.{str_ends_with, str_starts_with};
-
 import domains.units.types.{Unit};
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, RangeKind, UnaryOp};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import syntax.ast.ty_pat.{TypeFacet};
 
 /// Local alias for unit `StringInterner`.

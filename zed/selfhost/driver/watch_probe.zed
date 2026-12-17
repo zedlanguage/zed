@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/watch_probe.rs
 
 import driver.agent_handles.{unwrap_annotated};
-
 import driver.s1_core.text.{
   bytes_slice_str,
   dec_str,
@@ -13,18 +12,14 @@ import driver.s1_core.text.{
   str_trim,
   str_trim_start,
 };
-
 import driver.watch_probe_eval.{eval_pure_ast_expr};
-
 import driver.watch_probe_fmt.{
   format_live_val_canonical,
   format_live_val_surface,
   hash_probe_expr_alpha,
   live_val_type_name,
 };
-
 import driver.watch_probe_purity as wp_purity;
-
 import driver.watch_probe_types.{
   CachedProbeVal,
   PromotedTestRow,
@@ -39,35 +34,22 @@ import driver.watch_probe_types.{
   watch_probe_cache_get,
   watch_probe_cache_insert,
 };
-
 import driver.watch_probe_zir.{
   evaluate_watch_probes_on_zir_impl,
   find_zir_func_id_impl,
   site_calls_any_impure,
 };
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.error.{syntax_error_display};
-
 import syntax.format.{format_module};
-
 import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Deterministically promotes a pure watch probe into a `test { ... }` row attached to its target function.

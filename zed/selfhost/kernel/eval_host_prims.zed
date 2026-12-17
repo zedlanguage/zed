@@ -7,21 +7,13 @@
 //! Mirrors: crates/zed-kernel/src/coll_prims.rs
 
 import intern.interner.{SymId, interner_get};
-
 import kernel.eval_hooks.{EvalBreakOutcomeRes, EvalHooks};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family_mat.{materialize_value};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_coll_sort.{sort_dedup_records};
-
 import kernel.value_types.{Closure, RecordEntry, ValId, val_atom, val_closure, val_get, val_is_atom};
-
 import num.int.convert.{int_to_i64};
 
 /// Materializes all values in `args[start..]` sequentially.

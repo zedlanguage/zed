@@ -6,13 +6,9 @@
 //! module dependency graph strictly acyclic.
 
 import domains.congruence.{Congruence, cong_is_top};
-
 import domains.product.{IntDomain};
-
 import types.error.{TypeRefusal};
-
 import types.int_set_cong.{congruence_int_diff_is_empty};
-
 import types.int_set_pure.{pure_int_diff_is_empty};
 
 /// Returns `true` iff every domain in [doms] has either top congruence ($\mathbb{Z}$) or an explicit finite

@@ -4,7 +4,6 @@
 //! accumulation for dangling-node mass and L1 convergence checks with zero native recursion.
 
 import csr.{CsrGraph};
-
 import util.{abs_f64, fill_f64s, fill_ints, get_f64, get_int, iota_ints, neumaier_step, set_f64, set_int};
 
 /// Minimum spanning tree / forest result produced by [kruskal_mst].

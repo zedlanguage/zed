@@ -6,7 +6,6 @@
 //! `codec_text_parse/regions_funcs.zed`, and `parse_const_val` and `parse_span` in `codec_text_lex_ext.zed`.
 
 import zir.codec_bin_wire.{checked_u32};
-
 import zir.codec_text_lex.{
   TextLexer,
   text_lexer_err,
@@ -18,27 +17,16 @@ import zir.codec_text_lex.{
   text_lexer_parse_u32,
   text_lexer_peek_rparen,
 };
-
 import zir.codec_text_lex_ext.{parse_span, text_lexer_next_string};
-
 import zir.codec_text_parse.else_handle.{parse_else_handle_body};
-
 import zir.error.{CodecError};
-
 import zir.intrinsics.{intrinsic_from_canonical};
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp, id_span_new};
-
 import zir.par_bool.{parse_par_bool_text};
-
 import zir.par_fork_codec.{parse_dag_schedule_text, parse_par_fork_text, parse_region_list_into_pool};
-
 import zir.prim_meta.{prim_from_simple_text};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import num.error.{int_dec_str};
 
 /// Parses `(nodes (nK (region rR) (span ...) (inputs ...) (outputs ...) (kind ...)) ...)`.

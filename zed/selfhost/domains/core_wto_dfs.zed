@@ -2,7 +2,6 @@
 //! (`domains.core_wto_dfs`), matching `DfsBuilder` in `crates/zed-ds/src/wto.rs` bit-for-bit.
 
 import domains.core_ds.{DiGraph, get_bool, get_int, iota_int, repeat_bool, repeat_int, set_bool, set_int};
-
 import domains.core_uf_heap.{UnionFind, uf_find, uf_new, uf_union};
 
 /// Output of single-pass iterative DFS with inline Tarjan DFS-LCA cross-edge bucketing.

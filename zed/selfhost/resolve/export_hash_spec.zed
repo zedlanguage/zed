@@ -3,19 +3,12 @@
 //! Mirrors `hash_spec_decl` from `crates/zed-resolve/src/walk_spec.rs` bit-for-bit.
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.ast_decl.{AstDecl, AstDeclInterface, AstIfaceField, AstInterfaceMember};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.export_hash_common.{hash_sym_slice, hash_type_params, push_hash_law_body};
-
 import resolve.export_hash_ty.{hash_type_args};
-
 import resolve.export_hash_core.{AlphaScope, HashWork, alpha_push_scope, push_hw};
-
 import span.types.{span_synthetic};
 
 local K = {

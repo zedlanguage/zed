@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/fold_driver.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.builder.{ParamSpec, builder_begin_function, builder_push_remap_unchecked, builder_set_entry};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{zir_edge_fact, zir_is_cryptosafe_func};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import stage.eval_ops.{const_val_mem_bytes};
-
 import stage.p2_core.limits.{StageError};
-
 import stage.residual_fold_eval.{fold_cache_topo_vec};
-
 import stage.residual_topo.{param_specs_for};
-
 import stage.spec.{SpecArg};
-
 import stage.spec_dedup.fold_ops.{cf_drain_work_stack};
-
 import stage.spec_dedup.fold_regions_ops.{
   CandidateFolder,
   cf_begin_fn_stamp,
@@ -38,7 +25,6 @@ import stage.spec_dedup.fold_regions_ops.{
   cf_set_val,
   dedup_region_work_normal,
 };
-
 import stage.spec_dedup.meta.{DeclMeta, remap_and_attach_keypath};
 
 /// Pre-registers all base functions of `f.src` in `f.builder`.

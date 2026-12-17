@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/ports_consume/walk.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.remap.{remap_child_exprs};
 
 /// Returns the first named symbol in [targets], or `#none`.

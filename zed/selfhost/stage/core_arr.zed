@@ -4,9 +4,7 @@
 //! sorting helpers shared across Part-1 staging passes).
 
 import ds.id.{reverse_ints};
-
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import zir.hash_facts_core.{utf8_cmp};
 
 /// Unsigned 64-bit maximum `2^64 - 1` used for saturating budget arithmetic.

@@ -7,41 +7,25 @@
 //! `finalize_touched_regions`, and `commit_tier1`.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import verify.law_replay.btree_seq.{region_node_tree_is_live, region_node_tree_rank_of};
-
 import verify.law_replay.error.{LawReplayError};
-
 import verify.law_replay.incremental_edits.{apply_in_place_edits, refresh_tier1_purity};
-
 import verify.law_replay.incremental_hash.{get_opt_digest, hash_node_and_outputs, module_digest_from_trie};
-
 import verify.law_replay.incremental_hash_region.{finalize_region_digest};
-
 import verify.law_replay.incremental_hash_types.{digest_multiset_empty};
-
 import verify.law_replay.incremental_state.{IncrementalReplayState};
-
 import verify.law_replay.incremental_state_arr.{
   set_digest_slot,
   set_opt_digest_slot,
   update_region_unreached,
 };
-
 import verify.law_replay.incremental_validate.{validate_tier1_edits_inc};
-
 import verify.law_replay.index_batch.{ReplayBatch};
-
 import verify.law_replay.keypath.{node_outputs_arr};
-
 import zir.arr.{get_int};
-
 import zir.error.{ZirError};
-
 import zir.hash.merkle.{func_digest_trie_update};
-
 import zir.hash.util.{default_func_def, default_node};
 
 /// Min-heap element pairing topological region rank and physical `NodeId`.

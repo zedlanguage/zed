@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-driver/src/oracle.rs (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`).
 
 import codegen.strategy.target_spec.{TargetSpec, target_kind_host, target_spec_new};
-
 import driver.middle_end.{MiddleEndLevel};
-
 import driver.oracle.errs_norm.{normalize_any_canon, normalize_errs_set_canonical};
-
 import driver.oracle.wire_norm.{normalize_canonical_typed};
-
 import driver.s2_core.text.{str_trim_end_nl};
-
 import driver.s2_core.types.{
   DriverError,
   OptLevel,
@@ -20,13 +15,9 @@ import driver.s2_core.types.{
   max_standalone_aot_bytes,
   port_caps_deny_all,
 };
-
 import driver.value_codec_typed.{values_bit_identical};
-
 import kernel.value_types.{ValArena, ValId};
-
 import resolve.deps.text.{int_to_str, is_ascii_alnum, str_byte, str_slice_bytes};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// ASCII underscore (`'_'`) and hyphen (`'-'`) bytes allowed in oracle tags.

@@ -10,17 +10,11 @@
 //! - [compute_hoist_digest] matches Rust `zed_opt::hoist::region::compute_hoist_digest` bit-for-bit.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
-
 import ds.topo.{topo_sort};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{sym_id};
-
 import opt.hoist.model.{
   HoistRefusal,
   HoistWitness,
@@ -29,11 +23,8 @@ import opt.hoist.model.{
   empty_hoist_witness,
   hoist_refusal_reason_tag,
 };
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -45,9 +36,7 @@ import zir.ir.{
   zir_node_inputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, NodeKind, id_span_empty};
-
 import zir.par_fork.{ParForkPlan};
 
 /// Iterative region hierarchy metadata indexed by `RegionId`.

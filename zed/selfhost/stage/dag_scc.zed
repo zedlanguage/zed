@@ -12,13 +12,9 @@ import ds.graph.{
   digraph_node_count,
   digraph_successors,
 };
-
 import ds.id.{NodeId, fill_ints, node_id, reverse_ints, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import stage.core_arr.{get_bool_or, get_int_or, min_int};
-
 import stage.dag.{
   CompileDag,
   CompileNodeId,

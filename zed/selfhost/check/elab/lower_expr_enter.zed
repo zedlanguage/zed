@@ -3,33 +3,19 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_enter.rs
 
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, StringPart};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{ConstVal};
-
 import check.elab.block_plan.{BranchSpec, block_stmt_slice_full};
-
 import check.elab.lower_expr_call.{enter_call};
-
 import check.elab.lower_intrinsic.{expr_contains_port_or_helper};
-
 import check.elab.lower_expr_coll.{enter_coll_op};
-
 import check.elab.lower_expr_record.{enter_field_access, enter_record_lit, enter_with_expr};
-
 import check.elab.lower_expr_step.{
   LowerStep,
   ZirLowerer,
@@ -40,19 +26,12 @@ import check.elab.lower_expr_step.{
   zir_expr_fact,
   zir_scope_mark,
 };
-
 import check.elab.lower_r3_ops.{enter_r3_join, enter_r3_order, enter_r3_scan};
-
 import check.elab.lower_remap.{enter_remap_op};
-
 import check.elab.reach_walk.{is_pruned_short_circuit_rhs, pruned_literal_if_live_branch};
-
 import check.s4_core.ast_walk.{resolved_expr_res};
-
 import check.s4_core.check_facets.{must_consume_site_tag, parse_must_consume_facet, unwrap_facet_chain};
-
 import check.s4_core.check_types.{IsTestKind};
-
 import check.s4_core.typed_unit.{
   typed_coll_op,
   typed_expr_type,
@@ -61,7 +40,6 @@ import check.s4_core.typed_unit.{
   typed_remap_plan,
   typed_scan_plan,
 };
-
 import check.s4_core.util.{
   parse_f32_lexeme,
   parse_float_lexeme,
@@ -69,7 +47,6 @@ import check.s4_core.util.{
   parse_rat_lit,
   unescape_string_lit,
 };
-
 import check.s4_core.zir_step_types.{
   CollStep,
   ElseBuildState,

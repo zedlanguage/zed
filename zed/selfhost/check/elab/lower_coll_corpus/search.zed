@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_coll_corpus/search.rs
 
 import intern.interner.{SymId, interner_get};
-
 import span.types.{Span};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.coll_search.{CollSearchOp};
-
 import check.elab.lower_coll_corpus.{
   bool_f,
   call_cb,
@@ -25,17 +19,13 @@ import check.elab.lower_coll_corpus.{
   int_f,
   key_at,
 };
-
 import check.elab.lower_coll_corpus.extrema.{
   emit_zir_extrema_by,
   emit_zir_min_max_pair,
   emit_zir_minmax_elem,
 };
-
 import check.elab.lower_coll_corpus.reducers.{emit_zir_foldr, emit_zir_reduce1, emit_zir_reduce2};
-
 import check.elab.lower_coll_corpus.topk.{emit_zir_top_bottom_k};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,

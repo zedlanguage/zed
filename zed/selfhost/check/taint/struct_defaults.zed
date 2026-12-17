@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/taint/struct_defaults.rs
 
 import check.taint.closure_env_map.{ClosureEnvMap, cenv_get_expr_or_def};
-
 import check.taint.env_arena_a.{MappedArgSlot};
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_val.{resolve_pun_def};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Maps constructor call arguments [args] onto canonical struct field names in [order].

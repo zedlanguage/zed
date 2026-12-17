@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/pam_node.rs
 
 import rt.pam_monoid.{PamMonoid, PamSummary, combine_node_summary};
-
 import rt.pam_node_budget.{
   OptBudget,
   PamArena,
@@ -13,9 +12,7 @@ import rt.pam_node_budget.{
   pam_budget_check_alloc,
   pam_node_empty,
 };
-
 import rt.pam_types.{PamBudget, PamError, PamVal, pam_budget_new, pam_err_oom};
-
 import rt.word_atoms.{u64_max};
 
 /// Reads the live [PamNode] stored at handle [ptr] in [arena].

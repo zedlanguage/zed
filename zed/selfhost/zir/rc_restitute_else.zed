@@ -9,17 +9,11 @@
 //!   the body parameter at the same index.
 
 import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_region, liveness_region_subtree_uses, liveness_top_captures};
-
 import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
-
 import zir.rc_outcomes_types.{ModuleOutcomes};
-
 import zir.rc_restitute_plan.core.{
   RestituteAcc,
   RestituteEntry,
@@ -36,17 +30,11 @@ import zir.rc_restitute_plan.core.{
   restitution_plan_push_owned_outer,
   restitution_plan_push_restituted,
 };
-
 import zir.rc_restitute_plan.ctx.{RegionRestituteCtx, ctx_owns};
-
 import zir.rc_restitute_plan.last_use.{is_live_after_in};
-
 import zir.rc_restitute_else.site.{ElseSite, arms_use, check_else_handlers_sound, unhandled_drops};
-
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{concat_ints, get_int, sort_dedup_ints};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Plans both restitution patterns for one `ElseHandle` (Rust `plan_else_node`).

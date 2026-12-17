@@ -8,18 +8,14 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_theta_check.rs
 
 import verify.linear.{LinearIneq};
-
 import verify.termination_error.{int_map_get};
-
 import zir.arr.{contains_int, get_int};
-
 import verify.termination_zir_ineq.{
   AffineArena,
   affine_arena_as_const_int,
   affine_arena_materialize_arg,
   val_models_get,
 };
-
 import verify.termination_zir_theta_maps.{
   arr_writes_get,
   bool_preds_get,
@@ -27,7 +23,6 @@ import verify.termination_zir_theta_maps.{
   slot_origin_get,
   slot_updates_insert,
 };
-
 import verify.termination_zir_theta_types.{
   ArrWriteEntry,
   BoolPred,

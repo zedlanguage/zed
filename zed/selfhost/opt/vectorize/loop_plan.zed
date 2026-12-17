@@ -12,9 +12,7 @@
 //! - Traversal order and framed BLAKE3 digest match Rust `loop_plan.rs` bit-for-bit.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import opt.vectorize.loop_plan_core.{
   LoopDdgInput,
   LoopScanTables,
@@ -29,7 +27,6 @@ import opt.vectorize.loop_plan_core.{
   vec_empty_node,
   vec_empty_region,
 };
-
 import opt.vectorize.types.{
   LoopVecPlan,
   RejectedLoopEntry,
@@ -49,13 +46,9 @@ import opt.vectorize.types.{
   tail_mode_tag,
   vectorize_plan_domain,
 };
-
 import zir.arr.{get_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Immutable loop vectorization configuration threaded through the `Theta` walker.

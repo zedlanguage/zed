@@ -9,26 +9,18 @@
 //! `BitSet` does.
 
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_outcomes_types.{
   CalleeRestituteMap,
   FuncOutcomeSummary,
   ModuleOutcomes,
   module_outcomes_func_summary,
 };
-
 import zir.rc_verify.base.{RcCheck, VerifyExt, node_region, rest_err};
-
 import zir.rc_verify.calls.{node_slot_val, verify_published_restituted_calls};
-
 import ds.bitset.{BitSet};
-
 import intern.interner.{SymId, sym_id_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Tests two int lists for element-wise equality.

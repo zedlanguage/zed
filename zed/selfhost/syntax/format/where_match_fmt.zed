@@ -5,17 +5,11 @@
 //! Mirrors: crates/zed-syntax/src/format/where_match_fmt.rs
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.format.canon_core.{CanonFmt, canon_push_expr, canon_push_pat, canon_push_text};
-
 import syntax.format.fmt_core.{Fmt, fmt_push_expr, fmt_push_pat, fmt_push_str};
-
 import syntax.format.prec_const.{prec_else};
 
 /// Sentinel atom name appended as the synthetic catch-all arm in `for ... where match`.

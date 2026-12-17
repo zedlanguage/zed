@@ -5,13 +5,9 @@
 //! `crates/zed-types/src/dnf_scalar.rs`.
 
 import domains.bound.{Bound, bound_le, bound_lt, bound_max, bound_min};
-
 import types.dnf.domain_parts.{float_full_key_range};
-
 import types.float_domain.{FloatKind, KeyRange};
-
 import types.float_domain_ops.{merge_key_ranges};
-
 import types.int_set.{IntSpan};
 
 /// Closed exact Boolean representation of a single IEEE float precision carrier.

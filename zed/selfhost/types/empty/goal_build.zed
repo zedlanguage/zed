@@ -9,7 +9,6 @@
 //! Mirrors the `EmptyGoal` construction of `crates/zed-types/src/empty.rs`.
 
 import types.empty.goal.{GoalNode, GoalPool, PoolGoal, goal_alloc, goal_alloc_negate, reverse_ints};
-
 import types.empty.states.{opt_memo_none};
 
 /// Result of allocating a list of goal nodes in order.

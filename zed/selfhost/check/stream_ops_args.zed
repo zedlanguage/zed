@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/stream_ops.rs
 
 import check.coll_seq.{expect_arity, split_arg};
-
 import check.diag.{invalid_op_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
-
 import check.stream_ops_types.{is_stream_array_receiver, is_zset_entry_tuple, stream_zset_int_ty};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_array};
-
 import types.arena_node.{TypeId};
 
 local emit_arg_err(

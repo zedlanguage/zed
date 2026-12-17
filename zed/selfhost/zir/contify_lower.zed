@@ -6,11 +6,8 @@
 //! `impl Rewriter` emission methods live in `zir.contify_lower_emit`, which imports the rewriter state.
 
 import zir.contify_types.{HostGroup, OptRegionId};
-
 import zir.contify_types_ops.{rid_idx, widen_with_sentinel};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId};
 
 /// Compact zero-based handle into [ExitTable].

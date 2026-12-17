@@ -9,9 +9,7 @@
 //! - [validate_phase_pipeline_with_deps] produces a bit-exact `pipeline_digest` matching Rust.
 
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import opt.strategy.catalog.{pass_entry};
-
 import opt.strategy.policy.{
   PhaseValidationError,
   PipelineComparison,
@@ -19,7 +17,6 @@ import opt.strategy.policy.{
   ValidatedPhasePipeline,
   pipeline_digest_domain,
 };
-
 import opt.strategy.types.{
   ClassicalPassId,
   MiddleEndPhase,
@@ -32,7 +29,6 @@ import opt.strategy.types.{
   pass_complexity_tag,
   zed_disposition_eq,
 };
-
 import opt.strategy.validate_dag.{
   OptPhaseErr,
   StageDepEdge,

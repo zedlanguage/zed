@@ -6,17 +6,11 @@
 //! `crates/zed-verify/src/fuse_check/audit.rs`.
 
 import ds.id.{fill_ints, set_int};
-
 import verify.fuse_check.error.{FuseCheckError};
-
 import verify.fuse_check.index_base.{gamma_brs, node_outs};
-
 import verify.fuse_check.replay_base.{ReplayedFusion, ThetaSlots};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{ZirModule};
 
 /// Rejects `#unique` aliases in [after] that the independent replay does not justify.

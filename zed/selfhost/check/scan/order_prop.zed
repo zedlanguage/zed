@@ -11,15 +11,10 @@ import check.s3_core.order_types.{
   order_rel_strict_asc,
   order_rel_strict_desc,
 };
-
 import domains.bound.{Bound, bound_max, bound_min, bound_neg};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import zir.scan.{scan_scalar_carrier_is_exact};
-
 import zir.scan_plan.{AssociativeCombiner};
-
 import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
 
 /// Static numeric-bound summary of the step increment or affine coefficients passed into

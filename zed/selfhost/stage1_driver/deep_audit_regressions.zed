@@ -2,31 +2,18 @@
 //! (`PortCaps = []`).
 
 import ir.{IR_CMP, IR_CONST_I64, IR_NEG};
-
 import lower_bigint.{IR_INT_CHECKED};
-
 import syntax.ast.{arena_decl};
-
 import stage1_driver.closure_fv.{collect_free_vars};
-
 import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
-
 import stage1_driver.ir_build.{irb_new};
-
 import stage1_driver.lower_builtins_ext.{try_lower_any_method};
-
 import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_new};
-
 import stage1_driver.lower_rt_str.{lower_f64_conv_builtin};
-
 import stage1_driver.mod_graph.{build_workspace_env};
-
 import stage1_driver.mod_topo.{split_path_dir_stem};
-
 import stage1_driver.rc_meta.{rt_call_rc_sig};
-
 import stage1_driver.rodata.{decode_str_lit, rodata_pool_new};
-
 import stage1_driver.types.{empty_fn_sig};
 
 local lower_main_ext_names(src: Utf8String) -> [Utf8String] = match build_workspace_env(

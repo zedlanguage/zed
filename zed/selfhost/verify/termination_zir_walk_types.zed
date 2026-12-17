@@ -8,15 +8,10 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_walk.rs
 
 import verify.linear.{LinearIneq};
-
 import verify.termination_error.{IntMap, int_map_new};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_ineq.{FlatArg, OptFlatArg};
-
 import verify.termination_zir_ineq_ext.{VarTarget};
-
 import verify.termination_zir_theta_types.{ZirThetaInfo};
 
 /// Intra-SCC call site extracted from a ZIR member body.

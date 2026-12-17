@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/ad/units.rs
 
 import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
-
 import check.s5a_core.types_aux.{QuantityType, UnitCheckEnv};
-
 import check.s5a_core.types_ops.{quantity_strict};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import domains.units.base_exp.{FracFactor};
-
 import domains.units.expand.{expand_vec_to_base};
-
 import domains.units.ext_rat.{rat_eq, rat_zero};
-
 import domains.units.registry.{UnitRegistry, reg_resolved_by_axis};
-
 import domains.units.types.{Unit, unit_is_dimensionless_unkinded, unit_linear, unit_one};
-
 import domains.units.vec.{uvec_div, uvec_eq, uvec_mul};
-
 import domains.units_affine.types.{NumericKind};
-
 import span.types.{Span};
 
 /// Permanent diagnostic code for incompatible physical units or affine point tangents in `jvp`.

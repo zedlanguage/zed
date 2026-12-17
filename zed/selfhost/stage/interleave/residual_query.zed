@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/interleave/residual_query.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.model.{DiagDoc, diag_error};
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule, zir_node_outputs};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import stage.p2_core.check_types.{
   CallableOperand,
   EvalStage,
@@ -26,15 +18,10 @@ import stage.p2_core.check_types.{
   e_introspect_stage_violation,
   read_callable_residual,
 };
-
 import stage.p2_core.limits.{BindingTime};
-
 import stage.residual.{ResidualZir};
-
 import stage.residual_topo.{StageTag, push_child_regions};
-
 import stage.spec.{SpecKey};
-
 import stage.spec_dedup.{
   CanonicalSpecHash,
   CanonicalSpecId,

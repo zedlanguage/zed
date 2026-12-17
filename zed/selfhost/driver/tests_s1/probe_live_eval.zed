@@ -10,7 +10,6 @@ import driver.live_eval.{
   verify_external_zir,
   verify_zir_binary,
 };
-
 import driver.live_eval.cap.{
   EvalCap,
   LivePatchCap,
@@ -22,19 +21,12 @@ import driver.live_eval.cap.{
   live_table_config_with_jit_threshold,
   profile_break_even_threshold,
 };
-
 import driver.live_eval.interp.{eval_zir_artifact};
-
 import driver.live_eval.interp_cast_str.{live_atoms_from_interner, live_val_eq, try_eval_cast_or_str_ext};
-
 import driver.live_eval.interp_ctrl.{const_to_live_val, select_gamma_branch};
-
 import driver.live_eval.interp_prim.{estimate_live_val_bytes, eval_zir_prim};
-
 import driver.live_eval.interp_topo.{compute_module_topo_orders, prim_supported_in_m3};
-
 import driver.live_eval.sig_hash.{compute_entry_sig_hash};
-
 import driver.live_eval.table.{
   live_add_fn,
   live_invoke,
@@ -47,7 +39,6 @@ import driver.live_eval.table.{
   live_table_new,
   live_table_revoke_grant,
 };
-
 import driver.live_eval.table.promote.{
   LiveCodeTable,
   table_drain_epochs,
@@ -55,23 +46,14 @@ import driver.live_eval.table.promote.{
   table_stats,
   table_unpin_epoch,
 };
-
 import driver.live_eval.types.{VerifiedZirArtifact, artifact_to_binary_bytes, unwrap_live_binary_envelope};
-
 import driver.live_eval.verify.{enforce_security_and_grants};
-
 import driver.live_eval.wx_page.{LiveFnHandle, value_matches_zir_type};
-
 import driver.s1_core.text.{dec_str};
-
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ops.{IdSpan};
 
 /// Builds a valid canonical `ZirModule` implementing `f(x: int) -> int = x * k + add_c` in `O(1)`.

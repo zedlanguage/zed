@@ -9,25 +9,15 @@
 //!   `prefix_scan_sound_to_sequentialize`, a pure non-failing binary `step_fn`, and pure non-atom `init`.
 
 import opt.fuse.analyze_types.{HighNode, empty_high_node};
-
 import opt.fuse.guards.{const_i64_val, fuse_region_cannot_fail, prefix_scan_sound_to_sequentialize};
-
 import opt.fuse.ir_util.{has_edge_fact, node_ins, node_outs, read_edge_fact};
-
 import opt.fuse.types.{FuseConfig};
-
 import opt.laws.guards.{is_pure_total_lambda_val, lambda_arity, lambda_body_of, value_non_atom_pure};
-
 import opt.laws.index.{ModuleIndex, idx_remap_of};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{node_remap_is_fusible_logical_op};
 
 /// Output returned by [try_analyze_high_node].

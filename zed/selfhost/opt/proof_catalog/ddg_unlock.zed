@@ -13,19 +13,14 @@
 //! time linear in the witness and frame-plan sizes.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
-
 import hash.hasher.{hasher_with_domain};
-
 import intern.interner.{StringInterner};
-
 import opt.proof_catalog.ddg_unlock_dag.{
   check_ddg_rank_dag,
   validate_disjoint_witness,
   verify_hyperplane_witness,
 };
-
 import opt.proof_catalog.ddg_unlock_types.{
   BoundedLookbackUnlock,
   DdgUnlockError,
@@ -38,31 +33,18 @@ import opt.proof_catalog.ddg_unlock_types.{
   is_branch_grounded,
   lb_unlock_empty,
 };
-
 import span.types.{span_synthetic};
-
 import verify.trace_order_codec.{trace_order_cert_verify_digest};
-
 import verify.trace_order_types.{DisjointWriteWitness, HyperplaneWitness, TraceOrderCert};
-
 import verify.trace_order_verify.{verify_trace_order_cert_impl};
-
 import zir.arr.{get_int};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank, ddg_edge_rank_tier};
-
 import zir.frames.{FrameAccessSite, FrameVarWindowSpec, FrameWindowPlan};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ValueDef, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{ValueId};
-
 import zir.remap.{NodeRemapInfo, zir_cert_is_affine};
-
 import zir.theta.{theta_retention_frames, theta_step_count_min_steps};
-
 import zir.validate.{validate_module};
 
 /// Result of collecting grounded Tier-2 disjoint-write witnesses.

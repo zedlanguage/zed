@@ -5,11 +5,8 @@
 //! circular imports.
 
 import diag.model.{Severity, severity_as_str};
-
 import diag.repair.{RepairSafety, repair_safety_as_str};
-
 import diag.sanitize.{sanitize_inline};
-
 import diag.text_util.{json_quote_str};
 
 /// Structured offline explanation entry for a permanent Zed diagnostic rule code.

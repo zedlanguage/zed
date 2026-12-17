@@ -5,27 +5,16 @@
 //!
 //! Mirrors: crates/zed-kernel/src/type_test_dec.rs
 import kernel.coll_store.{CollStore, coll_store_pbytes_root, coll_store_pvec_root};
-
 import kernel.family.{FamilyArena, family_get};
-
 import kernel.interval_set.{kernel_intervals_contains};
-
 import kernel.pmap.{pmap_to_entries};
-
 import kernel.type_test_dag as ttd;
-
 import kernel.value_ord_traits.{val_eq};
-
 import kernel.value_types.{ClosedI64, FamilyEntry, ValArena, ValId, val_get};
-
 import num.error.{ord_is_gt, ord_is_lt};
-
 import num.float.{canon_f64_cmp, canon_f64_from_bits, canon_f64_is_nan};
-
 import num.int.{int_cmp, int_eq, int_from_zed};
-
 import num.int.convert.{int_to_i64};
-
 import num.int.ops.{int_rem_positive};
 
 /// Shared 8-byte wire magic matching `zed_zir::type_test::TYPE_TEST_SPEC_MAGIC` (`b"ZEDTY\x01\x00\x00"`).

@@ -6,11 +6,8 @@
 //! from `diff_graph.rs` and `diff_scc.rs`.
 
 import domains.constraint.{VarId};
-
 import domains.core_ds.{DiGraph, digraph_from_edges, get_int, repeat_int, set_int};
-
 import domains.interval.{Interval};
-
 import domains.refusal.{DomainRefusal};
 
 /// Concrete witness explaining why a difference-constraint system is unsatisfiable.

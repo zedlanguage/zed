@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/interleave/driver.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.model.{DiagDoc};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import span.types.{FileId, Span, span_synthetic};
-
 import stage.fact_wave.{FactWaveError};
-
 import stage.interleave.{InterleaveScheduleMetrics};
-
 import stage.interleave.residual_query.{CallableResidualView, ResidualQueryError};
-
 import stage.p2_core.arr.{HeapItem, sort_heap_items, utf8_bytes};
-
 import stage.p2_core.dag_types.{
   CheckDeclNode,
   CompileDag,
@@ -28,9 +20,7 @@ import stage.p2_core.dag_types.{
   compile_dag_add_node,
   compile_dag_new,
 };
-
 import stage.p2_core.limits.{StageError, StageLimits, stage_limits_default};
-
 import stage.spec.{default_k_spec};
 
 /// Explicit domain-separation prefix for canonical interleaved unit digests

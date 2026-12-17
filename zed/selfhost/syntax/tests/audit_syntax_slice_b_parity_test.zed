@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-syntax/tests/audit_syntax_slice_b_soundness.rs
 
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.expr_ops.{
   BinOp,
   ParBoolOp,
@@ -16,22 +14,16 @@ import syntax.ast.expr_ops.{
   par_bool_op_seq_str,
   range_kind_as_str,
 };
-
 import syntax.ast.side.{
   arena_array_type_dims,
   arena_arrow_domain_upper,
   arena_type_bounds,
   arena_type_facets,
 };
-
 import syntax.error.{SyntaxError};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.format.comment_reflow.{prepend_blockquote};
-
 import syntax.format.text_util.{trim_end_hs};
-
 import syntax.parser.{parse_expr_with_mode, parse_module_with_mode, parse_pat, parse_type};
 
 /// Exceeds `MAX_PARSE_DEPTH` (288) to verify fail-closed `#nestingTooDeep` diagnostics.

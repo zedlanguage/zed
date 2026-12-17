@@ -5,27 +5,16 @@
 //! builds the same nodes in the same order.
 
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.ast_decl.{AstDecl, AstDeclBind, AstDeclSignature, AstDeclStruct};
-
 import resolve.deps.ast_expr.{AstExprBlock, AstExprCall};
-
 import resolve.deps.ast_ops.{AstCallArg};
-
 import resolve.deps.ast_stmt.{AstStmtBind};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.deps.text.{int_to_str};
-
 import resolve.lookup.{resolve_unit};
-
 import resolve.model.{Namespace, TypoSuggestion};
-
 import resolve.model_err.{ResolveError};
-
 import resolve.prelude.{prelude_config_standard};
-
 import resolve.tests.util.{arena_from, fun, intern_names, s, sp0, sp_text, text_checksum};
 
 /// Fixture names; the name at index `i` has `SymId` `i`.

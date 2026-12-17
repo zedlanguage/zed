@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-driver/src/agent_json.rs
 
 import driver.s1_core.text.{bytes_slice_str, dec_str, hex_u16_lower};
-
 import ds.id.{set_bool};
-
 import hash.digest.{Digest};
-
 import hash.domain.{Domain};
-
 import hash.hasher.{hasher_new};
 
 /// Computes the canonical framed BLAKE3 digest of raw `.zed` source bytes.

@@ -6,7 +6,6 @@
 //! within its sequence and contains no nested captures or non-invertible text groups.
 
 import ds.id.{int_to_str};
-
 import syntax.user_grammar.error.{
   GrammarVerifyError,
   VerifyErrRuleField,
@@ -14,7 +13,6 @@ import syntax.user_grammar.error.{
   format_debug_str,
   is_verify_ok,
 };
-
 import syntax.user_grammar.ir.{
   GExprId,
   GExprItem,

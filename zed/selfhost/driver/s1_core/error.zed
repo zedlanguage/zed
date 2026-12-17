@@ -3,11 +3,8 @@
 //! Pure boundary data model shared across the Shard 1 driver modules (`PortCaps = []`).
 
 import diag.model.{DiagDoc};
-
 import ds.id.{int_to_str};
-
 import hash.digest.{ContentAddress};
-
 import verify.grade.{Grade};
 
 /// Execution backend selected for `zedc run`.

@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/patch_dynamic_lower_seq.rs
 
 import zir.facts.{EdgeFact};
-
 import zir.patch_dynamic_lower_rank.{emit_array_insert_at, emit_array_remove_at};
-
 import zir.theta_lower.{
   ZirAppender,
   atom_fact,
@@ -20,7 +18,6 @@ import zir.theta_lower.{
   appender_emit_prim,
   appender_set_region_results,
 };
-
 import zir.patch_lower.dyn_ctx.{
   DynLowerCtx,
   dyn_step_specs,
@@ -28,7 +25,6 @@ import zir.patch_lower.dyn_ctx.{
   emit_sticky_guard,
   emit_tag_dispatch,
 };
-
 import zir.patch_lower.types.{seq_pair_fact};
 
 /// Emits dynamic `Seq` behavior when runtime origin key [key] is absent from [cur].

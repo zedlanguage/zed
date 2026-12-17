@@ -7,13 +7,9 @@
 //! and `lookup.zed` have zero circular dependencies.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId, UnitId};
-
 import resolve.prelude.{PreludeConfig};
-
 import resolve.scopes.{
   env_bind_existing_type,
   env_bind_existing_value,
@@ -21,13 +17,11 @@ import resolve.scopes.{
   env_define_value,
   env_register_method,
 };
-
 import resolve.scopes_core.{
   env_is_bound_in_current_scope,
   env_is_type_bound_in_current_scope,
   env_is_unit_bound_in_current_scope,
 };
-
 import resolve.unit_exports.{
   ImportSpec,
   exports_is_method,
@@ -35,11 +29,8 @@ import resolve.unit_exports.{
   exports_public_types,
   exports_public_values,
 };
-
 import resolve.units.{UnitGraph, unit_graph_get, unit_graph_lookup_path};
-
 import resolve.walk_ctx.{WalkCtx};
-
 import span.types.{span_synthetic};
 
 /// Source of Tier-4 prelude exports bound before a unit's import tier (`design/04-03 §5.2`).

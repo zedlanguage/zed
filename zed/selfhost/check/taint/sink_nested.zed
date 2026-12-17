@@ -4,30 +4,20 @@
 //! Mirrors: crates/zed-check/src/taint/sink_nested.rs
 
 import check.shared_s1.arr.{s1_push_unique_int};
-
 import check.shared_s1.effects.{effect_table_is_branch_dead};
-
 import check.taint.env_arena_a.{MappedArgSlot};
-
 import check.taint.field_flow.{collect_def_fn_targets, resolve_call_nodes};
-
 import check.taint.field_flow_a.{FlowReadDeps, collect_def_sinks, deps_push_fns};
-
 import check.taint.hof_carry_a.{is_non_flow_leaf};
-
 import check.taint.param_flow.{collect_loop_flow_fields};
-
 import check.taint.param_flow_a.{ExprFlowVal, ParamFlowRef, expr_flow_val_empty, expr_flow_val_merge};
-
 import check.taint.param_flow_b.{
   collect_block_exposed_and_returns,
   expr_flow_val_attach_under_path,
   filter_flow_excluded,
   project_flow_field,
 };
-
 import check.taint.path_map.{FlowWork};
-
 import check.taint.path_map_a.{
   PathIntEntry,
   merge_ints,
@@ -36,11 +26,8 @@ import check.taint.path_map_a.{
   path_str_map_get,
   push_taint_syms,
 };
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_flow_a.{taint_node_key_str};
-
 import check.taint.sink_nested_a.{
   any_fn_has_param_ret_flows,
   finish_flow_call_args,
@@ -49,7 +36,6 @@ import check.taint.sink_nested_a.{
   flow_from_fn_returns,
   push_flow_children,
 };
-
 import check.taint.sink_nested_b.{
   attach_flow_fields_slice,
   pop_flow_vals_to,
@@ -62,15 +48,10 @@ import check.taint.sink_nested_b.{
   visit_flow_field_read,
   visit_flow_method_call,
 };
-
 import check.taint.struct_defaults_a.{resolve_struct_ctor_decl};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Finishes `#finishCall` during iterative Phase-1 expression flow evaluation.

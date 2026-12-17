@@ -3,18 +3,14 @@
 //! Mirrors: crates/zed-syntax/src/format/comment_reflow.rs
 
 import syntax.format.comment_reflow.{prepend_blockquote, reflow_list_item};
-
 import syntax.format.comment_reflow_parse.{CommentSegment, segment_comment_bodies};
-
 import syntax.format.comment_reflow_pred.{
   RawCommentLine,
   format_comment_line,
   parse_raw_comment_line,
   strip_blockquote_depth,
 };
-
 import syntax.format.comment_reflow_spans.{tokenize_prose_lines};
-
 import syntax.format.comment_reflow_wrap.{
   ParagraphCursor,
   extract_paragraph_cursor,
@@ -22,9 +18,7 @@ import syntax.format.comment_reflow_wrap.{
   min_prose_avail,
   wrap_tokens_greedy,
 };
-
 import syntax.format.text_util.{join_balanced};
-
 import syntax.lexer.scanner.{bytes_text};
 
 /// Minimal line-range edit and post-reflow cursor location returned by [reflow_comment_at_cursor].

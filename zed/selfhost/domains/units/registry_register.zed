@@ -16,13 +16,9 @@ import domains.units.def.{
   unit_def_validate_laws,
   unit_spelling_eq,
 };
-
 import domains.units.parse.{is_valid_unit_name};
-
 import domains.units.prefix.{collect_prefix_spellings, lookup_prefix, prefix_factor};
-
 import domains.units.registry.{UnitRegistry, reg_insert_decl_record, reg_target_label};
-
 import domains.units.types.{UnitDeclId, UnitError};
 
 /// Result of registering one `UnitDef` into a `UnitRegistry`.

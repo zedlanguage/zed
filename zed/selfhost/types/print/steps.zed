@@ -5,21 +5,13 @@
 //! `SyntaxMode::DotAssign`.
 
 import domains.product.{IntDomain};
-
 import intern.interner.{StringInterner};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, TypeNode};
-
 import types.arena_repr.{nonneg_int_domain};
-
 import types.coll_rules.{is_finite_type};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.dnf.indices.{arena_mu_group_member, raw_ids, symbol_text};
-
 import types.print.tydoc_pool.{TyDocPool, tydoc_pool_text};
-
 import types.print_doc.{
   DocPrec,
   MorphPrintKind,
@@ -28,7 +20,6 @@ import types.print_doc.{
   prec_atom,
   sorted_record_fields_for_print,
 };
-
 import types.print_mu.{MuPrintCtx, enter_mu_group, mu_ctx_push_single_binder};
 
 /// Explicit worklist operation executed by iterative type document construction.

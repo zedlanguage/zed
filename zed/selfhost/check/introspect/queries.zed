@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/introspect/queries.rs
 
 import check.introspect.constraints.{EvalStage, e_introspect_stage_violation};
-
 import check.introspect.shape.{FieldDesc, IntrospectMeta, read_type_shape};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.interval.{iv_hi, iv_lo};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.coll_rules.{is_finite_type};
-
 import types.facet.{FacetRegistry, facet_registry_get_by_name, facet_registry_lookup_lang_fact};
-
 import types.print.{format_type};
-
 import zir.ir_ids.{FuncId, RegionId};
 
 /// Diagnostic code: `f::zir` or `f::residual` requires a declaration name or literal lambda.

@@ -12,17 +12,11 @@ import ds.graph.{
   digraph_node_count,
   digraph_successors,
 };
-
 import ds.id as dsid;
-
 import ds.scc.{tarjan_scc};
-
 import ds.wto.{WtoElem};
-
 import zir.arr.{get_bool, get_int};
-
 import stage.p2_core.arr.{HeapItem, sort_heap_items};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,

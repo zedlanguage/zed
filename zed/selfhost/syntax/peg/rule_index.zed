@@ -7,7 +7,6 @@
 //! `intern.interner`, so every lookup is one hash probe plus two array reads (`O(1)` expected).
 
 import ds.id.{set_bool, set_int, u32_max};
-
 import intern.interner.{StringInterner, interner_get, interner_intern, interner_new};
 
 /// Symbol table from rule names to dense rule indices, with a flag for external names.

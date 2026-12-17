@@ -5,13 +5,9 @@
 //! Mirrors the greatest-fixed-point evaluator of `crates/zed-types/src/coll_rules.rs`.
 
 import domains.interval.{iv_hi, iv_is_empty, iv_lo};
-
 import domains.product.{IntDomain};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, TypeNode};
-
 import types.dnf.domain_parts.{domain_has_members};
-
 import types.dnf.indices.{raw_ids, unfolded_index};
 
 /// Single expansion step for greatest-fixed-point boolean DAG evaluation.

@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/block_check/analyze.rs
 
 import check.block_check.analyze_forms.{BlockScan, UniformBlockOut, classify_scanned_block};
-
 import check.block_check.diags.{BareExprInfo};
-
 import check.block_check.dot_assign.{report_diverging_exposed, report_unbound_stmt_expr};
-
 import check.block_check.dot_assign_flow.{block_always_diverges, expr_has_loop_or_stream_effect};
-
 import check.block_check.sinks.{is_statement_only_expr};
-
 import check.block_check.types.{BlockTable, dot_assign_active};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.dot_assign.{DotBindMeta, dot_bind_meta_target_exposed};
-
 import syntax.ast.dot_assign_arena.{
   arena_decl_ack_target,
   arena_decl_dot_meta,
@@ -34,13 +22,9 @@ import syntax.ast.dot_assign_arena.{
   arena_stmt_dot_meta,
   arena_stmt_target_exposed,
 };
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import types.arena_ctors.{arena_tuple};
-
 import types.arena_node.{TypeId};
 
 /// Looks up the inferred type of local binding `(sym, span)`, defaulting to `env.arena.any`.

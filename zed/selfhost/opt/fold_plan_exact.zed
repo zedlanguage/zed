@@ -13,9 +13,7 @@
 //! - [exact_f64_combine] is strictly associative and commutative across all IEEE-754 inputs.
 
 import ds.id.{fill_ints, set_int};
-
 import num.float.{CANON_F64_NAN_BITS, f64_from_bits, f64_to_bits};
-
 import zir.arr.{get_int};
 
 /// File-local numeric constants.

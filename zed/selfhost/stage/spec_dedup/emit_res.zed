@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/emit.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id as dsid;
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.attached_plans.{builder_extend_static_plans};
-
 import zir.builder.{
   builder_begin_function,
   builder_finish,
@@ -24,7 +19,6 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -33,29 +27,17 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_return,
 };
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
-
 import zir.ir.{zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ApplyTarget, NodeKind};
-
 import zir.linalg_ad_meta_mod.{builder_copy_linalg_ad_metadata};
-
 import zir.validate.{validate_module};
-
 import stage.p2_core.limits.{StageError};
-
 import stage.residual.{ResidualZir, downgrade_multi_use_unique_p2, plan_and_verify_rc};
-
 import stage.residual_topo.{module_topo_deps_build, param_specs_for};
-
 import stage.spec_dedup.{DeduplicatedSpecUnit};
-
 import stage.spec_dedup.emit_copy.{
   CompactEmitter,
   CopyRegion,
@@ -66,15 +48,10 @@ import stage.spec_dedup.emit_copy.{
   em_record_outs,
   em_step_structured,
 };
-
 import stage.spec_dedup.fold.{CandidateOutput};
-
 import stage.spec_dedup.hash_plan.{DedupPlan};
-
 import stage.spec_dedup.meta.{SpecDedupInput, remap_and_attach_keypath};
-
 import stage.spec_dedup.shake.{collect_canonical_to_func, remap_dedup_unit_funcs_p2};
-
 import stage.tree_shake.{identity_tree_shake_stats};
 
 /// Interns a collision-free name `<base>__spec_<attempt>` in [interner0].

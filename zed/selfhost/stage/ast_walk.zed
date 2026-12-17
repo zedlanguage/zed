@@ -4,27 +4,18 @@
 //! Mirrors: crates/zed-stage/src/ast_walk.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, interner_resolve, sym_id};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
-
 import resolve.lookup_tables.{
   lookup_call_arg_pun_resolution,
   lookup_expr_resolution,
   lookup_record_field_pun_resolution,
 };
-
 import resolve.model.{DefId, Resolution};
-
 import resolve.overload_slice.{candidate_view_to_vec};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{
   CallArg,
   DisplayExpr,
@@ -35,11 +26,8 @@ import syntax.ast.expr_ops.{
   RecordField,
   StringPart,
 };
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.remap.{remap_child_exprs};
 
 /// Returns `true` when [raw_decl] carries a PE-barrier annotation (`@fuel` or `@cryptosafe`).

@@ -7,7 +7,6 @@
 //! bit-for-bit across subnormals, `-0.0`, `0.0`, `inf`, `-inf`, and `nan`.
 
 import ds.id.{int_to_str};
-
 import syntax.consts.{
   DEC_BASE,
   DEC_MAX_DIGIT,
@@ -22,7 +21,6 @@ import syntax.consts.{
   LOG10_2_DEN_1E5,
   LOG10_2_NUM_1E5,
 };
-
 import syntax.user_grammar.float_ieee.{canonicalize_f64_bits, int_bit_len, pow10};
 
 local DRAGON_FIXED_MIN_EXP = -6;

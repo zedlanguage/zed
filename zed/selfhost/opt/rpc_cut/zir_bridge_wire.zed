@@ -9,11 +9,8 @@
 //! - Preserves exact Rust edge schema tags, wire costs, and Perceus `RC=1` node updates.
 
 import opt.rpc_cut.model.{RpcEdge, RpcGraph, RpcNode, empty_rpc_node, int_to_dec_str, rpc_graph_add_edge};
-
 import opt.rpc_cut.zir_bridge_types.{WireInfo, zir_type_wire_info};
-
 import zir.arr.{get_int};
-
 import zir.ir.{Region, ZirModule, zir_edge_fact};
 
 /// Shared read-only context passed across ZIR-to-`RpcGraph` wiring helpers.

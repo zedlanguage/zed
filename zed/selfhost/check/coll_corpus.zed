@@ -5,42 +5,26 @@
 //! Mirrors: crates/zed-check/src/coll_corpus.rs
 
 import check.atom_bubble.{merge_operand_atoms};
-
 import check.coll_corpus.facets_peek.{
   CorpusCollOp,
   corpus_wrap_atoms,
   expected_corpus_method_param_types,
   try_check_corpus_read_facet,
 };
-
 import check.coll_search.{coll_guaranteed_non_empty};
-
 import check.coll_seq.{expect_arity, require_finite, require_int, split_arg};
-
 import check.diag.{invalid_op_diag};
-
 import check.env.{type_env_push_diag};
-
 import check.order.check_helpers.{extract_order_coll_shape};
-
 import check.s5a_core.env_ops.{peel_mu_head};
-
 import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
-
 import check.shared_s1.typed_ctx.{CollShape};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_ctors.{arena_array};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{is_subtype};
 
 /// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.

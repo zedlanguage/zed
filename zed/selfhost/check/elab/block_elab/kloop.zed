@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-check/src/elab/block_elab/kloop.rs
 
 import intern.interner.{SymId};
-
 import kernel.value_types.{TermId, val_atom};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg, RecordField};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.block_elab.{emit_kernel_form2_record};
-
 import check.elab.block_elab.zloop.{LoopBodyMode};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, emit_kunit, kalloc};
-
 import check.elab.lower_gen.finish_ops.{BareEvalSite};
-
 import check.s4_core.plan_types.{GenLoopPlan};
 
 /// Zero loop nesting depth for top-level bare-site taint queries.

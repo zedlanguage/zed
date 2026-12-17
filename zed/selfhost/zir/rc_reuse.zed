@@ -14,27 +14,16 @@
 //! `zir.rc_reuse.layout_infer`, and the candidate pool in `zir.rc_reuse.pool`.
 
 import zir.facts.{AliasClass};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.prim_meta.{prim_is_cow_mutator};
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_liveness.tree_build.{def_empty_node};
-
 import zir.rc_model.{RcOp, RegionRcPlan};
-
 import zir.rc_outcomes_types.{CalleeRestituteMap, callee_restitute_is_restitutable_value};
-
 import zir.rc_reuse.layout.{ReuseLayout};
-
 import zir.rc_reuse.layout_infer.{alloc_layout};
-
 import zir.rc_reuse.pool.{
   DropSource,
   ReuseCandidate,
@@ -45,9 +34,7 @@ import zir.rc_reuse.pool.{
   reuse_pool_push_flagged,
   reuse_pool_take,
 };
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Read-only tables shared by every region during reuse pairing (the Rust pass passes them as separate

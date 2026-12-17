@@ -12,9 +12,7 @@
 //! - [module_fold_digest] emits the exact framed BLAKE3 digest under `Domain::Zir` (`tag = 0xF1`).
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import opt.fold_plan.{
   AccumulatorSide,
   AlgebraicProps,
@@ -30,31 +28,18 @@ import opt.fold_plan.{
   fold_plan_from_spec,
   fold_plan_with_shape,
 };
-
 import opt.fold_plan_zir_analysis.{zir_compute_region_purity, zir_use_counts};
-
 import opt.fold_plan_zir_map as zmap;
-
 import opt.fold_plan_zir_map.{EmitIdentityOut};
-
 import opt.lib.{OptError};
-
 import span.types.{Span};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.builder.{ModuleBuilder};
-
 import zir.error_show.{zir_error_show};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{ConstVal, PrimOp, id_span_empty};
-
 import zir.validate.{validate_module};
 
 /// One reduction accumulator recognized inside a `Theta` loop (`ExtractedFold`).

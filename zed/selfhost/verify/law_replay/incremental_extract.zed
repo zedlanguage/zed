@@ -5,23 +5,16 @@
 //! Pairs BFS reachable-region discovery with `verify.law_replay.incremental_extract_ops`.
 
 import verify.law_replay.btree_seq.{region_node_tree_collect_region};
-
 import verify.law_replay.btree_seq_types.{RegionNodeTree};
-
 import verify.law_replay.incremental_extract_keypaths.{populate_extracted_keypaths};
-
 import verify.law_replay.incremental_extract_ops.{
   ExtractedRegionEntry,
   populate_extracted_nodes,
   populate_extracted_values,
 };
-
 import verify.law_replay.index_core.{ReplayIndex};
-
 import verify.law_replay.keypath.{child_regions_of_node, node_outputs_arr};
-
 import zir.hash.util.{default_func_def, default_node, default_region};
-
 import zir.ir.{FuncDef, Node, ZirModule, zir_module_new};
 
 /// Enqueues any unvisited direct child regions of [node] into the BFS extraction state.

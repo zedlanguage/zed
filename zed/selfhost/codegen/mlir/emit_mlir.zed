@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/mlir/emit.rs
 
 import codegen.mlir.primitive.{MlirArg, MlirFunction, MlirInst, MlirProgram};
-
 import codegen.s2_core.bits.{int_str, str_join};
 
 /// Vector-valued 2x64-bit word MLIR carrier type.

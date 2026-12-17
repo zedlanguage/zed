@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/order/key_extract.rs
 
 import check.order.ast_walk.{expr_uses_param};
-
 import check.order.ast_walk_a.{OrderCheckInputs, contains_control_or_discarded_stmt};
-
 import check.order.field_alg_a.{ParamRef, matches_param, peel_field_path, unwrap_trivial_blocks};
-
 import check.order.key_extract_a.{
   ExtractedOrderKey,
   TupleKeyStep,
@@ -20,7 +17,6 @@ import check.order.key_extract_a.{
   param_binder_key,
   peel_tuple_indices,
 };
-
 import check.order.lattice_a.{
   OrderKeyId,
   OrderRelation,
@@ -35,25 +31,15 @@ import check.order.lattice_a.{
   order_key_tuple_index,
   seq_order_is_trivial,
 };
-
 import check.order.mono_alg.{Monotonicity, propagate_monotone_order};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.typed_ctx.{resolved_expr_lookup};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{FieldUpdate, Param, RecordField};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Extracts one scalar sub-key inside a composite tuple key.

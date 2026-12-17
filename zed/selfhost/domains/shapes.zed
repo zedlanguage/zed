@@ -18,7 +18,6 @@ import domains.shapes.errors.{
   witness_constant,
   witness_with_assignments,
 };
-
 import domains.shapes.expr.{
   AffineSize,
   AffineTerm,
@@ -39,7 +38,6 @@ import domains.shapes.expr.{
   aff_zero,
   size_var_display,
 };
-
 import domains.shapes.ops.{
   check_cross_shapes,
   check_dot_shapes,
@@ -50,7 +48,6 @@ import domains.shapes.ops.{
   check_solve_shapes,
   unify_exact_shapes,
 };
-
 import domains.shapes.shape_type.{
   OptSymId,
   ShapeAxis,
@@ -67,7 +64,6 @@ import domains.shapes.shape_type.{
   shape_validate_static_nonneg,
   shape_vector,
 };
-
 import domains.shapes.size_expr.{
   NonLinearSize,
   SizeExpr,
@@ -83,7 +79,6 @@ import domains.shapes.size_expr.{
   size_var,
   size_wildcard,
 };
-
 import domains.shapes.unify.{
   ShapeSolution,
   ShapeUnifier,

@@ -2,13 +2,9 @@
 //!
 //! Mirrors `crates/zed-types/src/mu.rs` and the public collection and printer queries.
 import domains.congruence.{Congruence};
-
 import domains.finite_set.{fs_from_vec};
-
 import domains.interval.{iv_at_least, iv_from_i64};
-
 import domains.product.{IntDomain};
-
 import types.arena_ctors.{
   arena_array,
   arena_atom,
@@ -18,65 +14,35 @@ import types.arena_ctors.{
   arena_int_singleton,
   arena_map,
 };
-
 import types.arena_finite.{is_finite_type};
-
 import types.arena_intern.{arena_neg};
-
 import types.arena_node.{RecordField, arena_get, type_id_eq};
-
 import types.arena_ops_inter.{arena_closed_record, arena_inter, arena_record};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.carrier.{carrier_bit_index, carrier_bits_ctz, carrier_count, carrier_rank};
-
 import types.coll_lookup.{classify_lookup};
-
 import types.empty.{is_empty};
-
 import types.float_domain.{float_domain_top};
-
 import types.float_domain_ops.{float_diff_is_empty};
-
 import types.int_set_cong.{congruence_int_diff_is_empty};
-
 import types.int_set_cong_seg.{divisor_chain_residual_covered};
-
 import types.int_set_index_math.{is_divisor_chain_impl};
-
 import types.record_ops.{record_field_type};
-
 import types.record_ops_fields.{record_fields};
-
 import types.record_ops_with.{record_with_fields};
-
 import types.subtype.{arena_is_subtype, is_equiv, is_subtype};
-
 import types.union_project.{project_record_field, project_tuple_elem};
-
 import intern.interner.{StringInterner};
-
 import types.arena_ctors.{arena_tuple};
-
 import types.arena_intern.{arena_new};
-
 import types.arena_node.{MuGroupEq, TypeArena, TypeId};
-
 import types.coll.key_valid.{KeyValidity, is_valid_key_type, is_valid_key_type_declared_fields};
-
 import types.coll_rules.{arena_range, is_finite_collection, is_finite_iterable};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.dnf.indices.{ArenaTyRes};
-
 import types.empty.{BoolRes};
-
 import types.error.{TypeRefusal, mu_error_display, refusal_compound_dnf_cross_product};
-
 import types.float_domain.{float_kind_name};
-
 import types.mu.{
   arena_mu_group_len,
   arena_unfold_mu,
@@ -97,17 +63,11 @@ import types.mu.{
   mu_compute_carriers_with_vars,
   mu_push_all_children,
 };
-
 import types.mu.analysis_scc.{has_growing_cycle};
-
 import types.mu.group_carriers.{ResolvedVarMasks};
-
 import types.mu_analysis.{RecursiveApp, RecursiveParamDef, MuValidateRes};
-
 import types.print.{arena_format_type, arena_ty_doc, format_type_diff};
-
 import types.print_doc.{format_type_refusal, type_diff_doc_summary};
-
 import types.print_tydoc.{
   tydoc_text,
   tydoc_paren,
@@ -119,7 +79,6 @@ import types.print_tydoc.{
   tydoc_render_into,
   tydoc_is_empty,
 };
-
 import types.subtype.{
   arena_try_is_empty,
   arena_try_is_subtype,
@@ -129,25 +88,15 @@ import types.subtype.{
   checker_new,
   checker_is_empty,
 };
-
 import types.union_witness.{find_witness, find_witnesses, format_witness};
-
 import types.union.witness_data.{witness_leaf};
-
 import types.dnf.{dnf_empty, dnf_union};
-
 import types.dnf.payload_expr.{payload_any, payload_eq, payload_pos, payload_union};
-
 import types.dnf.scalar_float.{float_set_empty, float_set_full, float_set_union};
-
 import types.dnf_eval.{normalize_dnf};
-
 import types.empty.{engine_is_dnf_empty, empty_engine_new};
-
 import types.union.pat.{pat_arena_new, pat_alloc, pat_get};
-
 import types.union_tracker.{tracker_empty, tracker_fast_scalar_carrier, tracker_new};
-
 import types.union.witness_data.{witness_root_node};
 
 /// Encodes an observable boolean.

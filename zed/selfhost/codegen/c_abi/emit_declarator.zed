@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/emit_declarator.rs
 
 import codegen.c_abi.prim.{c_prim_name};
-
 import codegen.c_abi.target.{AbiStandard};
-
 import codegen.c_abi.types.{CTypeArena, CTypeId, c_type_arena_get};
-
 import codegen.s1_core.str_util.{fmt_int, str_join, str_starts_with};
 
 /// One declarator wrapping layer collected from outer to inner.

@@ -11,7 +11,6 @@
 //! the whole check is `O(n log n)` in the worst case and `O(n)` for ordinary text.
 
 import syntax.lexer.scanner.{utf8_char_at};
-
 import syntax.lexer.nfc_lookup.{
   NfcTables,
   nfc_tables_load,

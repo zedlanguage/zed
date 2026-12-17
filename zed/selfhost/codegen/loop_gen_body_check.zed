@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/loop_gen_body_extract.rs
 
 import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp, LoopGenError, is_safe_const_divisor};
-
 import codegen.loop_gen_body_ssa.{BodyValType, bin_bounds, bitwise_bounds, div_bounds};
-
 import codegen.proof_fold.{IntBounds, NodeOptInfo};
-
 import codegen.s2_core.bits.{i64_max, i64_min};
 
 /// Checks if `[lo, hi]` fits strictly inside signed 64-bit `i64`.

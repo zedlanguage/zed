@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/quant/parse_ty.rs
 
 import check.quant.guard_a.{e_quant_invalid_spec, quant_type_error_to_diag};
-
 import check.quant.parse_scale.{parse_quant_rounding_ty, parse_quant_scale_ty, parse_type_u16};
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_ty, arena_type_span};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ty_pat.{TypeArg};
-
 import types.quant.elem.{QuantElem, quant_elem_parse};
-
 import types.quant.fixed.{FixedSpec, fixed_spec_new};
-
 import types.quant.scale.{QuantScale};
-
 import types.quant.spec.{QuantRounding, QuantSpec, quant_spec_new};
 
 /// Local alias for AST `TypeId`.

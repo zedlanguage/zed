@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws7_tests.rs
 
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import num.int.{I64_MAX};
-
 import verify.law_replay.error.{law_replay_context_strict};
-
 import verify.law_replay.r3_cov_laws_helpers.{
   TestBuild,
   bit_if,
@@ -37,15 +34,10 @@ import verify.law_replay.r3_cov_laws_helpers.{
   tb_results,
   try_replay_one_err,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{id_span_new};
 
 /// Fixture holding the `v7_d` module and node handles for groups D1 through D4 replay checks.

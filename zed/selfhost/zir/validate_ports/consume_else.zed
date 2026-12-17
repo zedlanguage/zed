@@ -7,14 +7,12 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/consume_ctrl.rs.
 
 import zir.validate_ports.consume_checks.{check_exposed_outputs, check_slot_agreement};
-
 import zir.validate_ports.consume_ctrl.{
   child_consumed_and_returned,
   merge_gamma_branch_sets,
   region_results,
   site_outputs,
 };
-
 import zir.validate_ports.consume_types.{
   ConsumeState,
   ConsumeViolation,
@@ -26,15 +24,10 @@ import zir.validate_ports.consume_types.{
   record_if_tagged,
   union_val_sets,
 };
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import intern.interner.{sym_id};
-
 import zir.ir.{zir_else_arms};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 
 /// Lists the handler regions of an `#elseHandle` node: every arm handler in order, then the default arm when

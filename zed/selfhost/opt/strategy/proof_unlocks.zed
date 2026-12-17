@@ -10,9 +10,7 @@
 //! - [proof_catalog_digest] matches Rust `zed_opt::proof_catalog::proof_catalog_digest()` bit-for-bit.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import opt.strategy.proof_unlocks_ext.{
   u_bijective_swizzle_fusion,
   u_calm_barrier_elimination,
@@ -24,7 +22,6 @@ import opt.strategy.proof_unlocks_ext.{
   u_structural_rvsdg_control,
   u_trap_elision_div_overflow_nan,
 };
-
 import opt.strategy.proof_unlocks_types.{
   OptimizationUnlockId,
   ProofUnlockEntry,
@@ -32,7 +29,6 @@ import opt.strategy.proof_unlocks_types.{
   optimization_unlock_index,
   static_proof_source_tag,
 };
-
 import opt.strategy.types.{classical_pass_index, pass_complexity_tag};
 
 /// Returns the canonical BLAKE3 domain tag for [proof_catalog_digest].

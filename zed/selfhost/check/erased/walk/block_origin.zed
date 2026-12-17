@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/erased/walk/block_origin.rs
 
 import check.erased.index.{CallableOrigin, ErasedIndex, WalkState, index_is_top_impure_sym};
-
 import check.erased.type_scope.{TypeTarget};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Explicit-stack frame for iterative callable-origin evaluation with lexical type-scope interleaving.

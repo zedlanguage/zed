@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/ssa_lower_ext.rs
 
 import codegen.s3_core.abi.{SsaVal};
-
 import codegen.s3_core.clif_ir.{FuncValMap, IrFunc, IrModule, ir_emit_inst};
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan};
-
 import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_node_ins, s3_region_at};
-
 import codegen.ssa_coll.{pack_words_to_slot_ir};
-
 import codegen.ssa_lower_frame.{
   FrameLowerIndex,
   FuncFrameSlots,
@@ -23,15 +18,10 @@ import codegen.ssa_lower_frame.{
   func_frame_slots_new,
   func_frame_slots_push_scope,
 };
-
 import codegen.ssa_lower_fuel.{ActiveFuelCtx, declare_fueled_workers};
-
 import codegen.ssa_lower_fuel.scc.{FuelLimits, FuelSccPlan, fuel_limits_new, fuel_scc_plan_build};
-
 import ds.id.{set_bool};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, ValueId};
 
 /// Combined per-module `FrameCallable` and `@fuel(n)` lowering state.

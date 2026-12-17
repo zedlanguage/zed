@@ -5,13 +5,9 @@
 //! equality for [ProofTerm] live in `proof_kernel.term_ops`.
 
 import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool};
-
 import verify.proof_kernel.expr_ops.{expr_eq, val_list_eq};
-
 import intern.interner.{SymId};
-
 import hash.digest.{Digest};
-
 import verify.linear.{FarkasCert, LinearProblem};
 
 /// Dense identifier referencing a registered law inside a `LawContext` mirroring `LawId`.

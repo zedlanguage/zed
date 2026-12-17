@@ -3,37 +3,21 @@
 //! Mirrors: crates/zed-check/src/coll_ops/ctors.rs
 
 import check.atom_bubble.{merge_operand_atoms};
-
 import check.coll_ops.{check_key_type, coll_with_atoms};
-
 import check.diag.{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
-
 import check.diag_constraints.{push_constrained_diag};
-
 import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
-
 import check.s5a_core.types_ops.{span_key};
-
 import domains.interval.{iv_from_i64};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
-
 import check.coll_ops.map_guarantee.{synthesize_map_guarantee};
-
 import types.arena_ctors.{arena_array_exact_len, arena_int_interval, arena_set, arena_tuple};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{arena_is_subtype};
-
 import types.union_project.{project_tuple_elem};
 
 /// Maximum unsigned 8-bit integer value (`255`).

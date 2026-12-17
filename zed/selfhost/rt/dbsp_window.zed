@@ -1,13 +1,9 @@
 //! Mirrors: crates/zed-rt/src/dbsp_window.rs
 
 import rt.word.{Word, word_int};
-
 import rt.word_atoms.{i64_max, i64_min};
-
 import rt.zset.{zbatch_from_unsorted_by};
-
 import rt.zset_order.{word_cmp_default};
-
 import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
 
 /// Explicit handling policy for events arriving after their tumbling window closed.

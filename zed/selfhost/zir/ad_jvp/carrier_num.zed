@@ -5,19 +5,12 @@
 //! canonical NaN, infinity, signed zero, and finite bit patterns in pure Zed.
 
 import zir.ad_jvp.shared.{ScalarCarrier};
-
 import zir.bytes.{rat_from_ints};
-
 import zir.ir_ops.{ConstVal};
-
 import num.convert_cast.{int_to_f32_round_bits, int_to_f64_round, rat_to_f32_round_bits};
-
 import num.float.{CanonF64, canon_f64_from_bits, f64_to_bits};
-
 import num.float32.{CanonF32, canon_f32_from_bits};
-
 import num.int.{int_from_zed};
-
 import num.rat.{rat_from_int, rat_zero};
 
 local K = {

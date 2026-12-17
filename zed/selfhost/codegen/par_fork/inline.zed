@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-codegen/src/par_fork/inline.rs
 
 import codegen.s2_core.abi.{builtin_type_mismatch};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val};
-
 import rt.word_atoms.{tag_atom, tag_bool, tag_int, tag_unit};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, JoinMode, ParBoolOp};
 
 /// Declared lane thunk metadata for one `ParFork` branch.

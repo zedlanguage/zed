@@ -53,8 +53,8 @@ pub use prec::infix_operand_needs_parens;
 use zed_intern::{Interner, SymId};
 
 use crate::ast::{
-    AstArena, CallArg, DeclId, DotBindMeta, ExprId, Param, PatId, SortDir, StmtId, SyntaxMode,
-    TypeArg, TypeId,
+    AstArena, CallArg, Decl, DeclId, DotBindMeta, ExprId, Param, PatId, SortDir, StmtId,
+    SyntaxMode, TypeArg, TypeId,
 };
 
 pub(super) const PREC_LAMBDA: u8 = 0;
@@ -81,12 +81,23 @@ pub(super) const TPREC_NOT: u8 = 4;
 pub(super) const TPREC_POSTFIX: u8 = 5;
 pub(super) const TPREC_ATOM: u8 = 6;
 
+/// Returns `true` when `id` is a `Decl::Import` (unwrapping any outer `Decl::Annotated`).
+pub(super) fn is_import_decl(arena: &AstArena, mut id: DeclId) -> bool {
+    loop {
+        match arena.decl(id) {
+            Some(Decl::Import { .. }) => return true,
+            Some(Decl::Annotated { decl, .. }) => id = *decl,
+            _ => return false,
+        }
+    }
+}
+
 /// Formats a complete module (slice of top-level [`DeclId`]s).
 #[must_use]
 pub fn format_module(arena: &AstArena, interner: &Interner, decls: &[DeclId]) -> String {
     let mut f = Fmt::new(arena, interner);
     for (idx, &decl) in decls.iter().enumerate() {
-        if idx > 0 {
+        if idx > 0 && !(is_import_decl(arena, decls[idx - 1]) && is_import_decl(arena, decl)) {
             f.push_char('\n');
         }
         f.push_decl(decl, 0);

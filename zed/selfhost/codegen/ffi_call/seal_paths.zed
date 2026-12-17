@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call/seal_paths.rs
 
 import codegen.ffi_call.error.{FfiCallError};
-
 import codegen.s1_core.str_util.{is_ascii_alpha, str_contains, str_find, str_starts_with};
 
 /// Expected value shape for a pending linker option flag.

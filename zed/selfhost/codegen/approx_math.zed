@@ -8,7 +8,6 @@ import codegen.approx_math.emit_cg.{
   emit_approx_kernel_object,
   inspect_approx_kernel_codegen,
 };
-
 import codegen.approx_math.exec.{
   exec_approx_f32,
   exec_approx_f64,
@@ -16,13 +15,9 @@ import codegen.approx_math.exec.{
   exec_bilinear_f64,
   exec_bilinear_i64,
 };
-
 import codegen.approx_math.model.{ApproxCodegenInspection, ApproxMathError, ApproxMathPlan};
-
 import codegen.approx_math.plan.{plan_bilinear_kernel, select_newton_plan, select_remez_plan};
-
 import codegen.approx_math.plan_pwl.{synthesize_pwl_lut};
-
 import codegen.approx_math.reference.{
   eval_approx_func_exact,
   eval_de_groote_quat_i64_ref,
@@ -32,7 +27,6 @@ import codegen.approx_math.reference.{
   eval_strassen_2x2_f64_ref,
   eval_strassen_2x2_i64_ref,
 };
-
 import codegen.approx_math.types.{
   ApproxBudget,
   ApproxDomain,
@@ -42,9 +36,7 @@ import codegen.approx_math.types.{
   RemezFuncKind,
   RemezSpec,
 };
-
 import codegen.s1_core.clif_ir.{OptLevel};
-
 import codegen.s1_core.target_info.{TargetKind};
 
 /// Plans, compiles, and inspects a Remez minimax polynomial kernel end-to-end.

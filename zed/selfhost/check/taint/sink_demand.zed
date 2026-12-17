@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/taint/sink_demand.rs
 
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_le};
-
 import check.taint.param_flow.{make_param_sink_violation};
-
 import check.taint.param_mask.{ParamMask, param_mask_contains};
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{sentinel_param_taint_info};
-
 import check.taint.sink_val.{record_sink_demand};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer_a.{TaintVal};
-
 import span.types.{Span};
 
 /// Applies parameter sink demands of a named higher-order collection callback [nid].

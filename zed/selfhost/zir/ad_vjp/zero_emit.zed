@@ -10,13 +10,9 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/array_ops.rs
 
 import zir.ad_jvp.shared.{scalar_carrier_of, scalar_carrier_zero_const};
-
 import zir.builder.{param_spec_typed};
-
 import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
-
 import intern.interner.{SymId, sym_id};
-
 import zir.ad_vjp.builder.{
   VbValOut,
   VjpBuilder,
@@ -27,9 +23,7 @@ import zir.ad_vjp.builder.{
   vb_emit_theta,
   vb_set_region_results,
 };
-
 import zir.ad_jvp.shared_ty.{record_field_names};
-
 import span.types.{Span};
 
 /// Explicit worklist frame for strictly iterative [emit_zero_for_type].

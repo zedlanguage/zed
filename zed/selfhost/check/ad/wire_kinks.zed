@@ -3,19 +3,12 @@
 //! Helper split from `check.ad.wire_rules` (Mirrors: crates/zed-check/src/ad/wire_rules.rs#kinks).
 
 import check.ad.wire_types.{AdTarget};
-
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Finds the body `ExprId` of top-level function or method [def_id].

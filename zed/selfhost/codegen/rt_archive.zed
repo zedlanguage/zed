@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-codegen/src/rt_archive.rs
 
 import codegen.rt_archive_src.{render_archive_cargo_toml, render_archive_lib_rs, render_pure_zed_rt_manifest};
-
 import hash.hasher.{hasher_new};
 
 /// Runtime archive backend mode (`#pureZed` primary; `#legacyRustBootstrap` opt-in for stage0).

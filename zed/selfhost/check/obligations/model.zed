@@ -10,15 +10,10 @@ import diag.model.{
   diag_with_repair,
   diag_with_secondary_label,
 };
-
 import diag.repair.{RepairOption};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Permanent diagnostic code for an unproved soundness/safety obligation.

@@ -8,7 +8,6 @@
 //! bound must be at least `1`. Complexity: $O(p)$ to compile a pattern of $p$ nodes.
 
 import opt.egraph.node.{ENODE_TAG, ENode};
-
 import opt.egraph.pat.{
   EPAT_TAG,
   EPat,
@@ -21,13 +20,9 @@ import opt.egraph.pat.{
   epat_node_empty,
   epat_root_node,
 };
-
 import opt.egraph.pat_ops.{epat_collect_vars, epat_validate};
-
 import ds.id.{fill_ints, set_int};
-
 import num.rat.{Rat, rat_eq, rat_zero};
-
 import zir.arr.{get_int};
 
 // --- E-Matcher Resource Config ---

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/cost_check/derive_finish.rs
 
 import check.cost_check.annot_expr.{SizeScope};
-
 import check.cost_check.derive_size.{DerivedCost, dc_branch, dc_const_one, dc_seq, dc_zero, size_expr_of};
-
 import check.cost_check.expr.{
   COST_U64_MAX,
   CostExpr,
@@ -15,7 +13,6 @@ import check.cost_check.expr.{
   cost_is_zero,
   cost_zero,
 };
-
 import check.cost_check.expr_ops.{
   cost_add,
   cost_log_upper,
@@ -23,13 +20,9 @@ import check.cost_check.expr_ops.{
   cost_max_join,
   cost_mul,
 };
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_stmt};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Stack slot width in bytes for a single local binding or scalar operand.

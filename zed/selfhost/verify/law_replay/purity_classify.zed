@@ -6,13 +6,9 @@
 //! `prim_pure_total_with_table`, `outputs_pure`, `for_each_child_region`, and `for_each_outer_lambda_body`.
 
 import intern.interner.{SymId};
-
 import verify.law_replay.guards_bounds.{proved_nonzero_int};
-
 import verify.law_replay.guards_core.{const_i64, decode_join3_flags, lambda_body_of, policy_assert_empty};
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_remap_of};
-
 import verify.law_replay.keypath.{
   child_regions_of_node,
   else_arms_arr,
@@ -21,17 +17,11 @@ import verify.law_replay.keypath.{
   region_slice_arr,
   remap_may_collide,
 };
-
 import zir.arr.{get_bool};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.hash.util.{default_node};
-
 import zir.intrinsics.{IntrinsicId};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ElseArm, PrimOp};
 
 /// Returns all direct child `RegionId`s owned by node [nid] inside [m].

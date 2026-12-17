@@ -1,19 +1,14 @@
 //! Mirrors: crates/zed-rt/src/rope.rs
 
 import rt.heap.{heap_retain_live};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{RtError};
-
 import rt.rope_balance.{heap_rope_join_owned};
-
 import rt.rope_carry.{
   heap_rope_coalesce_leaves,
   heap_rope_try_append_carry_leaf,
   heap_rope_try_append_tail_leaf,
 };
-
 import rt.rope_utf8.{
   alloc_rope_leaf_bytes,
   heap_rope_meta,
@@ -23,9 +18,7 @@ import rt.rope_utf8.{
   utf8_bytes_to_string,
   utf8_string_to_bytes,
 };
-
 import rt.word.{Word, word_unit};
-
 import span.utf8.{is_utf8_cont_byte};
 
 /// Folds a non-empty bottom level of owned rope leaves pairwise into a balanced AVL tree.

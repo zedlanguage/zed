@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-check/src/join.rs
 
 import check.join.diff.{check_diff, diff_plan_verify_digest};
-
 import check.join.domain.{check_binary_join3};
-
 import check.join.policy.{Join3Policy, JoinInput};
-
 import check.join.range.{IntervalJoinInput, check_interval_overlap_join, interval_plan_verify_digest};
-
 import check.rec_fold.types.{split_loose_atoms};
-
 import check.scan.carrier.{finite_state_cardinality, scalar_carrier_of_type};
-
 import domains.interval.{iv_from_i64};
-
 import intern.interner.{interner_new};
-
 import span.types.{span_synthetic};
-
 import types.arena_ctors.{arena_bounded_morphism, arena_int_interval};
-
 import types.arena_intern.{arena_new};
 
 /// Probes binary join3, structural diff, and interval overlap join plans + digest verification.

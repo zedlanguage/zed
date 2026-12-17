@@ -13,17 +13,11 @@ import domains.acyclic_lin_unary.{
   get_iv,
   tighten_unary,
 };
-
 import domains.constraint.{LinearConstraint, LinearTerm};
-
 import domains.core_ds.{get_bool, get_int, repeat_bool, repeat_int, set_bool, set_int};
-
 import domains.core_num.{default_crt_max_bits, floor_div, int_gcd, lcm_checked, rem_positive};
-
 import domains.core_rat.{Rat, rat_from_int, rat_mul, rat_sub, rat_zero};
-
 import domains.interval.{Interval, iv_as_singleton};
-
 import domains.refusal.{DomainRefusal, refusal_modulus_overflow};
 
 /// Outcome of [normalize_int_eq].

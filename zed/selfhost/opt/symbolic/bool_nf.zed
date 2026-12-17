@@ -11,13 +11,9 @@
 //! distribution step costs $O(|l| \cdot |r|)$ clause merges and is bounded by the budget.
 
 import hash.digest.{digest_zero};
-
 import opt.symbolic.arena.{SymArena, sym_and, sym_arena_digest, sym_arena_get, sym_not, sym_or};
-
 import opt.symbolic.arena_node.{SymNode, sn_and, sn_not, sn_or, sn_xor};
-
 import opt.symbolic.arena_ops.{sym_may_fail_expr};
-
 import opt.symbolic.arena_pred.{
   SymTransformOutcome,
   bool_const,
@@ -26,9 +22,7 @@ import opt.symbolic.arena_pred.{
   sym_outcome_err,
   sym_outcome_ok,
 };
-
 import opt.symbolic.assumptions.{BinderAssumptions};
-
 import opt.symbolic.bool_clause.{
   Clause,
   ClauseList,
@@ -43,7 +37,6 @@ import opt.symbolic.bool_clause.{
   merge_clause,
   sort_clauses,
 };
-
 import opt.symbolic.bool_nnf.{
   check_bool_carrier,
   compute_nnf,
@@ -51,7 +44,6 @@ import opt.symbolic.bool_nnf.{
   make_bool_result,
   postorder_bool,
 };
-
 import opt.symbolic.types.{
   SymRefusal,
   WorkBudget,
@@ -63,7 +55,6 @@ import opt.symbolic.types.{
   rule_bool_cnf,
   rule_bool_dnf,
 };
-
 import zir.arr.{get_int};
 
 /// Memo table mapping `SymId` to evaluated `ClauseList` in $O(1)$ lookup time.

@@ -4,7 +4,6 @@
 //! 1-to-1, producing bit-for-bit identical framed hash streams under `zed_hash::Hasher`.
 
 import hash.hasher.{FramedHasher};
-
 import types.facet.lattice.{FiniteLattice, MeetCell};
 
 /// Writes a framed string slice (`KIND_SLICE`, `u64` len, each `write_str` + `KIND_END`).

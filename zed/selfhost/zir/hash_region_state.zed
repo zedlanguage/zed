@@ -7,27 +7,16 @@
 //! Mirrors: crates/zed-zir/src/hash_region.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.captures.{build_control_capture_deps};
-
 import zir.hash.util.{module_value, nth_child_region};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{ValueKeyPath};
-
 import zir.keypath_hash.{build_keypath_index, hash_value_keypath, keypath_deps};
-
 import zir.remap_hash.{build_remap_index};
-
 import ds.id.{fill_bools, fill_ints};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher};
-
 import intern.interner.{StringInterner};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// One pending region on the explicit iterative hashing stack.

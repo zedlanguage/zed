@@ -10,25 +10,15 @@
 //!   altering existing bucket entries.
 
 import opt.fuse.analyze_types.{CountedLoop};
-
 import opt.fuse.emit_common.{eval_lambda_in_region};
-
 import opt.laws.clone.{inline_region_filtered, set_region_results};
-
 import opt.laws.index.{ModuleIndex};
-
 import opt.laws.index_batch.{RewriteBatch};
-
 import opt.laws.index_emit.{batch_create_region, batch_emit_node, batch_emit_prim};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Payload for `#termPrefixScan` terminal builder emission (`ScanTerminalSpec`).

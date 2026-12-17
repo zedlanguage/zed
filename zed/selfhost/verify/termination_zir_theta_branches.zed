@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
 
 import zir.arr.{get_int};
-
 import verify.termination_zir_arith.{zir_empty_region};
-
 import zir.ir.{Region, ZirModule};
-
 import verify.termination_zir_theta_leaf.{apply_pred_assumption};
-
 import verify.termination_zir_theta_maps.{bool_preds_get};
-
 import verify.termination_zir_theta_step.{add_unique_int, copy_val_state, theta_frame_with_locals};
-
 import verify.termination_zir_theta_types.{ThetaFrame};
 
 /// Metadata mapping one `Gamma` output `ValueId` back to its originating `Gamma` node.

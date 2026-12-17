@@ -2,25 +2,15 @@
 //! Rust-vs-Zed parity, Perceus-RC, and complexity audit.
 
 import domains.congruence.{cong_bitAnd, cong_new};
-
 import domains.core_uf_heap.{heap_empty, heap_pop, heap_push, uf_find, uf_new, uf_union};
-
 import domains.units.ext_num.{int_to_dec, str_join_balanced};
-
 import num.consts.{FMT_TAG_F64, FMT_TAG_SATURATE_BIT, I64_SIGN_SHIFT};
-
 import num.error.{int_dec_str};
-
 import num.int.{int_from_zed};
-
 import num.int.bigint.{limbs_from_dec};
-
 import num.int.ops.{int_pow2};
-
 import num.low_float.{float_format_spec, round_int_by_format_tag};
-
 import num.rat.{Rat, rat_eq, rat_from_int};
-
 import num.rat.sort.{rat_sort_slice};
 
 /// Verifies `num.error.int_dec_str` guards `i64::MIN` (`-2^63`) without signed negation overflow.

@@ -4,11 +4,8 @@
 //! a comparable materialized snapshot of every committed operator state.
 
 import rt.dbsp_fix_runner.{nested_fix_state};
-
 import rt.dbsp_plan_exec.{DbspPlanHandle};
-
 import rt.dbsp_plan_ops.{RingState, staged_new};
-
 import rt.zset_types.{ZBatch, zbatch_empty};
 
 /// Comparable materialized committed state (diagnostics and bit-identity tests).

@@ -3,29 +3,17 @@
 //! Mirrors: crates/zed-check/src/tensor/units.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.lower_a.{e_tensor_level_unit_error};
-
 import check.unit_check.model.{unit_env_resolve_text, unit_error_to_diag};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_rank};
-
 import domains.shapes.size_expr.{SizeExpr, size_as_const, size_display, size_from_int};
-
 import domains.units.ext_intern.{StringInterner, SymId};
-
 import domains.units.ops.{check_unit_op};
-
 import domains.units.ops_rules.{UnitOp};
-
 import domains.units.registry.{reg_op_context};
-
 import domains.units.types.{Unit, unit_is_log, unit_is_point, unit_one};
-
 import span.types.{Span};
 
 /// Scalar carrier type for tensor elements (`§8.4`).

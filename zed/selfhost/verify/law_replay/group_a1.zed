@@ -6,11 +6,8 @@
 //! and [ReplayBatch] through a [BatchModOut] record instead of Rust `&mut` borrows.
 
 import verify.law_replay.group_util.{fact_at, kind_is_prim, node_opt};
-
 import verify.law_replay.guards.{is_identity_lambda, is_pure_total_lambda_val};
-
 import verify.law_replay.guards_core.{cert_is_identity, compose_certs, lambda_arity};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -22,14 +19,12 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{
   ReplayIndex,
   replay_index_is_single_use,
   replay_index_producer,
   replay_index_remap_of,
 };
-
 import verify.law_replay.index_emit.{
   EmitValOut,
   collect_prim_nodes,
@@ -40,9 +35,7 @@ import verify.law_replay.index_emit.{
   replay_batch_emit_prim,
   set_region_results,
 };
-
 import intern.interner.{StringInterner};
-
 import verify.law_replay.keypath.{
   EmitSite,
   emit_site_append,
@@ -50,11 +43,8 @@ import verify.law_replay.keypath.{
   node_inputs_arr,
   node_outputs_arr,
 };
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo, ZirInjectivityCert};
 
 /// Law 1 (`IdentityReindex`): `reindex(f, id) == f`.

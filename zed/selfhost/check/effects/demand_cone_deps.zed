@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone_collect.rs
 
 import check.effects.dead_types.{dead_is_branch_dead};
-
 import check.effects.demand_cone_state.{extract_after_local_targets};
-
 import check.effects.demand_cone_types.{RegionState};
-
 import check.effects.types.{EffectTable};
-
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
-
 import check.s3_core.env.{ResolvedView, rv_expr_resolution};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Appends flat live children of [expr] (including block statements) onto [stack].

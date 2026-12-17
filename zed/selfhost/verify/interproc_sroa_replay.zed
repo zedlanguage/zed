@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-verify/src/interproc_sroa_replay.rs
 
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import intern.interner.{SymId, sym_id};
-
 import verify.interproc_sroa_check.{
   InterprocSroaEntry,
   SroaAggShape,
@@ -13,11 +11,8 @@ import verify.interproc_sroa_check.{
   sroa_shape_field_count,
   sroa_shape_is_valid,
 };
-
 import zir.ir.{Region, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Map from packed `(FuncId, slot)` keys to certified [SroaAggShape].

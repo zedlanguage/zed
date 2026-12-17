@@ -21,9 +21,7 @@ import num.arith.{
   lcm,
   lcm_checked,
 };
-
 import num.arith_crt.{crt_many};
-
 import num.bfloat16.{
   CANON_BF16_NAN_BITS,
   CanonBf16,
@@ -44,7 +42,6 @@ import num.bfloat16.{
   canon_bf16_to_f32_bits,
   canon_bf16_to_f64,
 };
-
 import num.convert_cast.{
   f64_to_int_trunc,
   format_f32_canonical_bits,
@@ -57,9 +54,7 @@ import num.convert_cast.{
   rat_to_f64_round,
   rat_to_int_trunc,
 };
-
 import num.error.{NumError, Ord, num_error_message, ord_to_int};
-
 import num.float.{
   CANON_F32_NAN_BITS,
   CANON_F64_NAN_BITS,
@@ -84,7 +79,6 @@ import num.float.{
   f64_from_bits,
   f64_to_bits,
 };
-
 import num.float32.{
   CanonF32,
   canon_f32_classify,
@@ -102,16 +96,13 @@ import num.float32.{
   canon_f32_to_f64,
   canon_f32_total_order_key,
 };
-
 import num.float.display.{
   canon_bf16_to_string,
   canon_f16_to_string,
   canon_f32_to_string,
   canon_f64_to_string,
 };
-
 import num.float.pow.{canon_f64_pow_int, float_pow_int};
-
 import num.float16.{
   CANON_F16_NAN_BITS,
   CanonF16,
@@ -132,7 +123,6 @@ import num.float16.{
   canon_f16_to_f32_bits,
   canon_f16_to_f64,
 };
-
 import num.int.{
   DEFAULT_POW_MAX_BITS,
   Int,
@@ -158,7 +148,6 @@ import num.int.{
   int_to_zed,
   int_zero,
 };
-
 import num.int.convert.{
   int_pow_checked,
   int_to_i128,
@@ -172,7 +161,6 @@ import num.int.convert.{
   int_to_u64,
   int_to_u8,
 };
-
 import num.int.ops.{
   int_div_euclid,
   int_div_floor,
@@ -184,7 +172,6 @@ import num.int.ops.{
   int_rem_euclid,
   int_rem_positive,
 };
-
 import num.rat.{
   Rat,
   rat_abs,
@@ -213,7 +200,6 @@ import num.rat.{
   rat_trunc,
   rat_zero,
 };
-
 import num.rat.float_conv.{
   canon_bf16_from_rat,
   canon_f16_from_rat,
@@ -228,7 +214,6 @@ import num.rat.float_conv.{
   rat_to_f32_rne_bits,
   rat_to_f64_rne,
 };
-
 import num.rat.round.{
   RoundMode,
   rat_allocate,
@@ -238,7 +223,6 @@ import num.rat.round.{
   rat_round_ties_away,
   rat_round_ties_even,
 };
-
 import num.packed_int.{
   IntLayoutMeta,
   IntSimdKind,
@@ -254,7 +238,6 @@ import num.packed_int.{
   int_width_parse,
   int_width_tightest_for_bounds,
 };
-
 import num.packed_int_codecs.{
   PackedIntError,
   dot_t1_58_2bit,
@@ -276,7 +259,6 @@ import num.packed_int_codecs.{
   unpack_t1_58_base3,
   xnor_popcount_dot_i1,
 };
-
 import num.rat.sort.{rat_sort_slice};
 
 /// Self-check of wide `Int` arithmetic, extended GCD, single-congruence CRT, and error messages.

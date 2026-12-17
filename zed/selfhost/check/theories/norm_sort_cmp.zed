@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/theories/norm_sort.rs
 
 import check.theories.expr.{TheoryExpr, TheoryVal, theory_binop_tag, theory_bool_lit, theory_unop_tag};
-
 import check.theories.expr_subst.{int_to_signed_bytes_le};
 
 /// Width in bits of a 64-bit hash word.

@@ -6,11 +6,8 @@
 //! `fuse_check.zed` and its core analysis submodules.
 
 import verify.cert.{BuilderKind, RewriteRule};
-
 import verify.cert_error.{CertError};
-
 import zir.error.{ZirError};
-
 import zir.rc_model.{RcPlanError};
 
 /// Policy context governing independent Weld builder fusion verification.

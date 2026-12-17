@@ -7,7 +7,6 @@
 //! so every module stays well below 500 LOC.
 
 import verify.law_replay.error.{LawReplayContext};
-
 import verify.law_replay.group_d4_ext.{
   replay_order_reversal_dual_fold_impl,
   replay_rank_pass_bijection_impl,
@@ -16,13 +15,9 @@ import verify.law_replay.group_d4_ext.{
   sort_flag_has_key_fn,
   sort_flag_reverse_only,
 };
-
 import verify.law_replay.group_util.{fact_at, node_is_prim, node_opt};
-
 import verify.law_replay.guards.{is_pure_total_lambda_val};
-
 import verify.law_replay.guards_core.{const_i64};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -33,20 +28,15 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{
   ReplayIndex,
   replay_index_is_single_use,
   replay_index_producer,
   replay_index_remap_of,
 };
-
 import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_prim};
-
 import verify.law_replay.keypath.{emit_site_before, node_inputs_arr, node_outputs_arr};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
-
 import zir.remap.{NodeRemapInfo};
 
 /// `SeqSort` flags bit selecting descending order (`SORT_FLAG_DESC`).

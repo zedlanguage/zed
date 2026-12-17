@@ -4,9 +4,7 @@
 //! module import graph stays strictly acyclic).
 
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import hash.hasher.{hasher_hash_bytes};
-
 import verify.cert.{
   AlgebraLawId,
   BuilderKind,
@@ -21,7 +19,6 @@ import verify.cert.{
   algebra_law_number,
   linear_witness_default,
 };
-
 import verify.codec.{
   Writer,
   writer_count,
@@ -32,9 +29,7 @@ import verify.codec.{
   writer_tag,
   writer_u32v,
 };
-
 import verify.linear.{FarkasCert, FarkasStep, LinearIneq, LinearProblem, LinearTerm, VarDomain};
-
 import zir.arr.{get_int};
 
 /// Named constant `CCE_CERT_MAGIC`.

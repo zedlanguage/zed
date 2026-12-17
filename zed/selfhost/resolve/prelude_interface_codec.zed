@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-resolve/src/prelude_interface_codec.rs
 
 import hash.digest.{Digest, digest_eq, digest_from_bytes, digest_len};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.prelude_interface_enc.{compute_interface_integrity_digest};
-
 import resolve.prelude_interface_types.{
   PreludeDeclInterface,
   PreludeInterface,

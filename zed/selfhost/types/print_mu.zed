@@ -4,13 +4,9 @@
 //! suffix allocation and exact scope restoration.
 
 import intern.interner.{StringInterner};
-
 import types.arena_node.{MuGroupEq, TypeArena, TypeId};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.print.tydoc_pool.{TyDocPool, tydoc_pool_group, tydoc_pool_seq, tydoc_pool_text};
-
 import types.print_doc.{DocPrec, pop_docs, prec_atom, prec_mu};
 
 /// Undo log record restoring one `next_suffix` entry when exiting a mutual SCC.

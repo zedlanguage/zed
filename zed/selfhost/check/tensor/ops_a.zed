@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/tensor/ops.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.lower_a.{
   e_tensor_binary_mul,
   e_tensor_carrier_error,
@@ -15,9 +14,7 @@ import check.tensor.lower_a.{
   e_tensor_nonlinear_obligation,
   e_tensor_shape_mismatch,
 };
-
 import check.tensor.units.{check_contracted_level_units};
-
 import check.tensor.units_a.{
   LevelUnitMap,
   TensorCarrier,
@@ -28,27 +25,16 @@ import check.tensor.units_a.{
   unit_div,
   unit_mul,
 };
-
 import check.tensor.units_entry.{check_entrywise_units_equal};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import domains.shapes.errors.{ShapeError, shape_refusal_kind_name};
-
 import domains.shapes.ops.{check_entrywise_shapes, check_matmul_shapes};
-
 import domains.shapes.shape_type.{shape_rank, shape_validate_static_nonneg};
-
 import domains.shapes.unify.{ShapeUnifier};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{Unit, unit_is_linear, unit_one};
-
 import span.types.{Span};
 
 /// Entrywise binary tensor operator (`+` or `-`).

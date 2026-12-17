@@ -4,13 +4,9 @@
 //! Pure module (`PortCaps = []`). Consumed by `regalloc.zed`.
 
 import bytes_util.{fill_ints, gi, si};
-
 import x64_abi_consts.{ABI};
-
 import isa_tiers.{FEAT, isa_has_features};
-
 import lower_bigint.{BI_RELOC, is_checked_int_op};
-
 import ir.{
   IR,
   IrFunc,

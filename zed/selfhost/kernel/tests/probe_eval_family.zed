@@ -2,13 +2,9 @@
 //! callbacks (`zed/selfhost/kernel/tests/probe_eval_family.zed`).
 
 import kernel.eval_state.{eval_session_new, eval_session_with_codec};
-
 import kernel.eval_types.{eval_config_default};
-
 import kernel.eval_wire.{eval_session_eval, kernel_eval, kernel_eval_with_interner};
-
 import kernel.port.{memory_ports_new};
-
 import kernel.tests.probe_eval_util.{
   EvalCtx,
   ctx_bool,
@@ -19,7 +15,6 @@ import kernel.tests.probe_eval_util.{
   ctx_term,
   encode_eval_res,
 };
-
 import kernel.value_types.{TermId, val_i64};
 
 /// Builds lazy `Fam`, chained `Map`, `Discard`, `Reindex`, `Take`/`Drop`/`Slice`, `At`/`ContainsKey`/

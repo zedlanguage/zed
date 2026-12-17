@@ -5,19 +5,12 @@
 //! from `walk_spec.rs` are owned by sibling modules.
 
 import resolve.deps.ast.{AstInheritedIfaceField, ast_interface_imported_field_bindings};
-
 import resolve.deps.ast_decl.{AstDecl, AstIfaceField, AstInterfaceMember, AstStructFieldImport};
-
 import resolve.deps.ast_ops.{AstParam, AstTypeArg, AstTypeParamDecl};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId, Visibility};
-
 import resolve.scopes.{env_define_value};
-
 import resolve.walk_bind.{ctx_bind_nested_type};
-
 import resolve.walk_ctx.{
   WalkCtx,
   Work,
@@ -26,15 +19,10 @@ import resolve.walk_ctx.{
   ctx_push_error,
   ctx_record_decl_def,
 };
-
 import resolve.walk_push.{wpush};
-
 import resolve.walk_push_gen.{push_law_scope};
-
 import resolve.walk_ref.{ctx_resolve_type_path};
-
 import resolve.walk_unused.{ctx_enter_active_decl, ctx_leave_active_decl};
-
 import span.types.{Span, span_synthetic};
 
 /// Returns a synthetic `AstInterfaceMember` fallback for impossible `#outOfBounds` guards.

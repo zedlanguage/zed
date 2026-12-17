@@ -10,17 +10,11 @@
 //! - [compress_chunks_to_cap] packs `> max_chunks` clusters into contiguous topological buckets.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{fill_ints, node_id, set_bool, set_int};
-
 import ds.topo.{topo_sort};
-
 import opt.par_fork_plan.types.{ForkPlanError, PlanWorkQuantum, sat_add_u64, wq_saturating_add, wq_zero};
-
 import zir.arr.{concat_ints, get_bool, get_int};
-
 import zir.ir_ops.{ForkMode};
-
 import zir.par_fork.{DagChunkEdge};
 
 /// One fine-grained task node fed into `coarsen_and_schedule_dag`.

@@ -1,13 +1,9 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
-
 import rt.heap_tags.{obj_tag_pset};
-
 import rt.pmap_node.{heap_alloc_pmap_node_owned, heap_alloc_tree_wrapper};
-
 import rt.pset.{heap_pset_to_vec};
-
 import rt.word.{word_int, word_unit};
 
 /// Reads the in-order keys and releases the wrapper and its three owned nodes.

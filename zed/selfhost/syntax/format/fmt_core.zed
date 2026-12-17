@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-syntax/src/format/mod.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_item.{TypeParamDecl};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.dot_assign_arena.{arena_syntax_mode};
-
 import syntax.ast.expr_ops.{CallArg, Param, call_arg_is_rest, sort_dir_as_str};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
-
 import syntax.ast.spec_meta_arena.{arena_is_erased_param};
-
 import syntax.ast.ty_pat.{TypeArg};
-
 import syntax.format.options.{
   ParamPatSource,
   SortDirSource,
@@ -30,9 +20,7 @@ import syntax.format.options.{
   lookup_param_pat,
   lookup_sort_dir,
 };
-
 import syntax.format.prec.{comma_item_min_prec_of};
-
 import syntax.format.prec_const.{prec_lambda, tprec_bounds};
 
 /// Payload of `#expr` in [FmtTask].

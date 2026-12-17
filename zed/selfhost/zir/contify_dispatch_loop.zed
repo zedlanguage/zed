@@ -7,17 +7,11 @@
 //! in `zir.contify_dispatch`.
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.contify_ctrl.{rewriter_collect_lambda_real_bindings, rewriter_emit_prim};
-
 import zir.contify_lower.{ExitId, exit_table_exit_facts, exit_table_push, exit_table_widened_facts};
-
 import zir.contify_lower_emit.{rewriter_emit_sentinel_const};
-
 import zir.contify_meta_rw.{region_finish_wrap_if_needed, rewriter_peel_exit_for_group};
-
 import zir.contify_region_ops.{build_guarded_entry_inputs, rewriter_member_branch_specs};
-
 import zir.contify_rewrite_types.{
   GammaFinish,
   DeliverTarget,
@@ -31,15 +25,10 @@ import zir.contify_rewrite_types.{
   rewriter_push_region_frame,
   rewriter_push_work,
 };
-
 import zir.contify_types.{OptValueId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.arr.{slice_ints};
-
 import span.types.{Span};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// `raw - 1` emitted into [br_loop] (the loop branch receives the dispatch tag shifted by one).

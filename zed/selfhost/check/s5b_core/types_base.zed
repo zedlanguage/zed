@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/lib.rs
 
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Checking mode controlling bottom-up synthesis versus top-down expected-type propagation.

@@ -10,25 +10,15 @@
 //!   typing its value parameter with the side value type.
 
 import opt.laws.clone.{clone_region_tree};
-
 import opt.laws.index.{ModuleIndex, idx_producer};
-
 import opt.laws.index_batch.{RewriteBatch, batch_resolve};
-
 import opt.laws.index_emit.{batch_emit_lambda};
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{id_span_in_bounds};
 
 /// Where a synthesized predicate lambda is emitted.

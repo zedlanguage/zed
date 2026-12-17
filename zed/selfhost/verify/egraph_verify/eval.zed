@@ -4,7 +4,6 @@
 //! helpers to `verify.egraph_verify.eval_ac`.
 
 import verify.egraph_verify.error.{EGraphVerifyError, StepPairErr};
-
 import verify.egraph_verify.eval_ac.{
   ac_idempotent_reduction_ok,
   ac_identity_reduction_ok,
@@ -12,11 +11,8 @@ import verify.egraph_verify.eval_ac.{
   is_exact_binary_float_swap,
   same_multiset,
 };
-
 import verify.egraph_verify.term.{CertAcOp, CertNode, TotalityFact, secret_taint_is_secret};
-
 import verify.egraph_verify.term_ops.{cert_node_eq};
-
 import verify.egraph_verify.types.{
   CertLawFlags,
   CertRewriteSafety,
@@ -26,7 +22,6 @@ import verify.egraph_verify.types.{
   law_flags_contains,
   safety_max,
 };
-
 import verify.egraph_verify.uf.{
   EClassUnionFind,
   TermAnalysis,
@@ -36,9 +31,7 @@ import verify.egraph_verify.uf.{
   get_sort,
   unify_sorts,
 };
-
 import verify.codec_int.{int_abs};
-
 import zir.arr.{get_bool, get_int};
 
 /// Shared read-only verification context passed to atomic step checkers.

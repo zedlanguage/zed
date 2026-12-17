@@ -4,17 +4,11 @@
 //! `rung3_cert`) 1-to-1.
 
 import hash.digest.{Digest, digest_cmp};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId};
-
 import verify.discharge.expr_eq.{proof_expr_eq};
-
 import verify.discharge.expr_ops.{default_proof_expr, pe_binary, pe_call, pe_if, pe_unary};
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
-
 import verify.proof_kernel.hash.{expr_digest};
 
 /// Payload for call reconstruction on the iterative AC stack.

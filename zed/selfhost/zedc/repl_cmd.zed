@@ -4,23 +4,14 @@
 //! Mirrors: crates/zedc/src/repl_cmd.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec, str_trim};
-
 import hash.hasher.{hasher_hash_str};
-
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.text_util.{str_strip_prefix};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.core.text.{str_slice_bytes_safe};
-
 import zedc.repl.native.{is_runtime_failure_name};
-
 import zedc.repl_multiline.{
   MultiLineBuffer,
   MultiLineStatus,

@@ -9,11 +9,8 @@
 //! Mirrors: crates/zed-zir/src/stream_ir_hash_scc.rs
 
 import hash.digest.{Digest, digest_cmp};
-
 import zir.stream_ir_hash_ops.{zero_digest};
-
 import ds.id.{set_int};
-
 import zir.arr.{get_int};
 
 /// Intra-SCC incoming edges for one SCC-local vertex (`-1` marks an absent or external input slot).

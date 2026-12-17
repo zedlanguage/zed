@@ -4,9 +4,7 @@
 //! to live `verify.proof_kernel.expr_ops.{val_eq, expr_eq}` with zero duplicated traversal logic.
 
 import verify.discharge.expr_ops.{default_proof_expr, default_proof_val};
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
-
 import verify.proof_kernel.expr_ops.{expr_eq, val_eq};
 
 /// Strictly iterative structural equality over [ProofVal] trees in $O(|a| + |b|)$ time.

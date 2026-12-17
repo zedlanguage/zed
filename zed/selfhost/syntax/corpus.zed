@@ -7,19 +7,12 @@
 //! loader.
 
 import intern.interner.{StringInterner, interner_new};
-
 import span.types.{file_id_new, span_int_to_dec};
-
 import syntax.diag.{diag_stable_order};
-
 import syntax.error.{SyntaxError, syntax_error_display};
-
 import syntax.format.text_util.{str_cmp, str_ends_with, str_strip_prefix, str_strip_suffix};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.lexer.scanner.{bytes_text, is_ascii_digit};
-
 import syntax.parser.{ParseOutput, parse_module};
 
 /// Expected number of primary reference programs in `zed/corpus/` (`31`).

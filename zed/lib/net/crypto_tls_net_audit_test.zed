@@ -2,17 +2,11 @@
 //! (`PortCaps = []`).
 
 import crypto.{ct_eq_bytes, hkdf_expand, hkdf_extract, hmac_sha256, sha256_bytes};
-
 import crypto.aead.{AeadSealed, aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal, chacha20_xor};
-
 import crypto.x25519.{x25519, x25519_public_key, x25519_scalarmult};
-
 import net.hpack.{hpack_context_new, hpack_decode};
-
 import net.http1.{http1_parse_request};
-
 import net.http1_multipart.{http1_extract_boundary, http1_parse_multipart};
-
 import net.http2.{
   H2Frame,
   H2StepOut,
@@ -23,19 +17,12 @@ import net.http2.{
   h2_conn_new,
   h2_conn_step,
 };
-
 import net.http3.{H3Settings, h3_encode_settings, qpack_decode_headers, qpack_table_new};
-
 import net.http_types.{ByteSpan, HttpLimits, http_str_bytes};
-
 import net.quic_frame.{QUIC_FRAME_ACK, QUIC_FRAME_MAX_DATA, QuicFrame, quic_decode_packet, quic_encode_frame};
-
 import net.tls13.{tls_finished_verify_data, tls_handshake_step, tls_make_session, tls_record_nonce};
-
 import net.tls13.hello.{tls_read_hello, tls_write_hello};
-
 import net.tls13.x509.{tls_parse_certificate};
-
 import net.websocket.{WS_CLOSE, ws_encode_frame};
 
 local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len && ct_eq_bytes(a, b) == 1;

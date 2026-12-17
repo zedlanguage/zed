@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/rt_coll_map.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, rt_err_atom};
-
 import codegen.rt_owned.{user_atom_id_of, word_bool, word_to_int};
-
 import codegen.s3_core.abi.{AtomTable, INTERNAL_INTERVAL_SET_TAG};
-
 import num.error.{int_dec_str};
-
 import rt.heap.{heap_header, heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{RtInterval};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.heap_tags.{obj_tag_interval_set, obj_tag_pmap, obj_tag_pset};
-
 import rt.interval_set.{
   heap_alloc_interval_set,
   heap_interval_set_contains,
@@ -27,13 +19,9 @@ import rt.interval_set.{
   merge_union_slices,
   rt_interval_new,
 };
-
 import rt.objects.{heap_alloc_array};
-
 import rt.pmap.{heap_alloc_pmap, heap_pmap_entries, heap_pmap_insert};
-
 import rt.pmap_remove.{heap_pmap_remove};
-
 import rt.pset.{
   heap_alloc_pset,
   heap_pset_diff,
@@ -42,9 +30,7 @@ import rt.pset.{
   heap_pset_to_vec,
   heap_pset_union,
 };
-
 import rt.word.{Word, word_as_atom, word_atom, word_unit};
-
 import rt.word_cmp.{heap_cmp_words};
 
 /// Allocates a persistent `PMap` from alternating key/value pairs in [items].

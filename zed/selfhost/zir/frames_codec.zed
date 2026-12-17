@@ -13,21 +13,13 @@ import zir.frames.{
   frame_bounds_proof_from_tag,
   frame_bounds_proof_tag,
 };
-
 import zir.frames_hash.{compute_frame_window_digest};
-
 import zir.frames_validate.{validate_frame_window_plan};
-
 import zir.frames_codec_spec.{decode_retention, decode_step_count, encode_retention, encode_step_count};
-
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.theta_validate.{ThetaError};
-
 import zir.theta_codec_ty_zir.{decode_zir_type, encode_zir_type};
-
 import zir.bytes.{bytes_eq4};
-
 import zir.theta_codec_ty.{
   Reader,
   reader_is_eof,
@@ -48,13 +40,9 @@ import zir.theta_codec_ty.{
   push_u64,
   push_u8,
 };
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{concat_ints};
 
 /// Current binary schema version for [FrameWindowPlan] (`1`).

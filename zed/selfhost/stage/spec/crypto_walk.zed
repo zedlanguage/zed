@@ -6,23 +6,14 @@
 //! `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.gen_keys.{InitTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import stage.p2_core.ast_util.{StageResolvedView, push_expr_children};
-
 import stage.spec.crypto_facets.{cf_annots_has, cf_ast_type_has_taint, cf_facet_is_taint};
 
 /// Mutable-style accumulator threaded iteratively across `scan_decl` and `scan_expr`.

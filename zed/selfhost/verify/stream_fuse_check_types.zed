@@ -7,15 +7,10 @@
 //! `verify.stream_fuse_check*` forms a strictly acyclic import DAG over live `zir.stream_ir*`.
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import verify.grade.{Grade};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.remap.{ZirEdgeInvertibility, ZirProofGrade, zir_catalog_entry_number};
-
 import zir.stream_ir.{
   ArrangementKey,
   OptStreamWitness,
@@ -26,7 +21,6 @@ import zir.stream_ir.{
   WaveScopeDepth,
   remap_stage_inputs,
 };
-
 import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect};
 
 /// Reserved kind tag (`5`) of an encoded [StreamFuseCert] inside `b"ZEDVCERT"`.

@@ -4,19 +4,12 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
 
 import bytes_util.{gi};
-
 import intern.interner.{interner_resolve_or_empty};
-
 import syntax.ast.{arena_stmt};
-
 import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names};
-
 import syntax.ast.gen.{primed_base_of};
-
 import syntax.ast.ids.{StmtId, TypeId};
-
 import stage1_driver.rc_lower.{emit_load_typed_word};
-
 import stage1_driver.ir_build.{
   irb_const_i64,
   irb_emit_br_placeholder,
@@ -25,11 +18,8 @@ import stage1_driver.ir_build.{
   irb_open_block,
   irb_patch_jmp_phi,
 };
-
 import stage1_driver.ir_build_ext.{alloc_block_params_like};
-
 import stage1_driver.lower_box.{coerce_val_to_type, unbox_word_to_val};
-
 import stage1_driver.lower_frames.{
   AggVal,
   BlockStepFrame,
@@ -42,7 +32,6 @@ import stage1_driver.lower_frames.{
   LowerVal,
   Machine,
 };
-
 import stage1_driver.lower_loop_util.{
   bind_loop_vals,
   build_next_loop_vregs,
@@ -51,17 +40,11 @@ import stage1_driver.lower_loop_util.{
   mark_loop_vregs,
   emit_until_split,
 };
-
 import stage1_driver.lower_compat.{collect_body_exposed_locals};
-
 import stage1_driver.lower_util.{expect_bool_vreg, extract_init_target_info, flatten_lower_val, pop_val};
-
 import stage1_driver.s1_type_res.{resolve_s1_type};
-
 import stage1_driver.s1_types.{S1Type};
-
 import stage1_driver.types.{CompileErr, err_check, err_lower};
-
 import stage1_driver.rc_meta.{WORD_BYTES};
 
 /// Schedules Form 3 loop tail evaluation (with env restore) or pushes Form 2 exposed [ag].

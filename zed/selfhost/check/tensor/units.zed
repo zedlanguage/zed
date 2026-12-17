@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-check/src/tensor/units.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.lower_a.{e_tensor_level_unit_error};
-
 import check.tensor.units_a.{LevelUnitMap, TensorType, static_usize, unit_mul};
-
 import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{ShapeAxis, opt_sym_none, shape_rank};
-
 import domains.shapes.size_expr.{size_from_int};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{Unit, unit_eq, unit_one};
-
 import span.types.{Span};
 
 /// Computes the exact unit of entry `(indices[0], ..., indices[k-1])` (`§8.4`).

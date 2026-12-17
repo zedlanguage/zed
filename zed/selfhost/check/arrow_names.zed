@@ -8,15 +8,10 @@
 //! Mirrors: crates/zed-check/src/arrow_names.rs
 
 import check.s5a_core.arr.{s5a_contains_int, s5a_join_strs};
-
 import check.s5a_core.types.{FnSig, TypeEnv};
-
 import check.s5a_core.types_aux.{ArrowNameMismatch, ArrowNameShape};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_secondary_label};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
 
 /// Unlabeled argument appears after a named or punned argument in a call.

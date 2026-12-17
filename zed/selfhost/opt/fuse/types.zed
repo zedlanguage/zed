@@ -9,7 +9,6 @@
 //! - [builder_slot] maps `[#appender, #merger, #dictMerger, #groupMerger, #vecMerger]` to `0..=4`.
 
 import opt.fold_plan.{Determinism, FoldPlan};
-
 import opt.laws.types.{
   LawConfig,
   LawStats,
@@ -19,9 +18,7 @@ import opt.laws.types.{
   law_config_default,
   law_config_release,
 };
-
 import verify.cert.{BuilderKind, VerifyCert};
-
 import zir.ir.{ZirModule};
 
 /// Fusion orientation recorded on [FusePlan] for downstream replay verifiers (`FusionDirection`).

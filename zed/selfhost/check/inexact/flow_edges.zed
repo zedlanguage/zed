@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/inexact/flow_edges.rs
 
 import check.inexact.flow_edges_a.{EdgeCtx, push_live_children, record_expr_edges};
-
 import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
-
 import ds.graph.{DiGraphBuilder};
-
 import ds.id.{NodeId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Adds live call/reference edges from [from] to every unit definition reachable from [root].

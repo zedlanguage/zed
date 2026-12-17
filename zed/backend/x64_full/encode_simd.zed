@@ -5,11 +5,8 @@
 //! LOC) and every helper computes REX/VEX/EVEX/ModRM algorithmically.
 
 import bytes_util.{EXT_OP, fits_i32, fits_i8, push_u32};
-
 import inst.{OP, X64Inst, evex_inst_ll, evex_inst_ok};
-
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{EVEX, MODRM, OPC_0F, OPC_BMI, OPC_EVEX, OPC_SSE, PFX, REGBITS, REX, SIB, VEX, WIDTH};
 
 /// Returns `true` iff [r] is a valid x86-64 register index in `0..=15`.

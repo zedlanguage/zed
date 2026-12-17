@@ -7,9 +7,7 @@
 //! queries) with zero native recursion and zero `RC=2` `.set` copies.
 
 import zir.ir.{ValueDef, ZirModule};
-
 import zir.rc_liveness.tree_build.{build_binary_lifting, build_euler_and_depth, collect_region_direct_uses};
-
 import zir.rc_liveness.tree_sort.{
   ChildTrackedUses,
   IntPair,
@@ -19,9 +17,7 @@ import zir.rc_liveness.tree_sort.{
   group_pairs_dense_dedup,
   group_use_regions_dense,
 };
-
 import ds.bitset.{bitset_remove, bitset_with_capacity};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Precomputed region-tree hierarchy, binary-lifting ancestor table, Euler-tour subtree intervals, and sparse

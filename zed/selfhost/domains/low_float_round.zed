@@ -42,9 +42,7 @@ import domains.consts.{
   U16_SIGN_BIT,
   U8_MASK,
 };
-
 import domains.core_float_bits.{bf16_to_f64_bits, f16_to_f64_bits, f32_to_f64_bits};
-
 import domains.low_float.{
   FloatFormat,
   OverflowMode,

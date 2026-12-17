@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-driver/src/live_eval/interp_topo.rs
 
 import driver.live_eval.cap.{LiveEvalError};
-
 import driver.live_eval.interp_ctrl.{topo_append_capture_edges, topo_pack_csr_edges, topo_run_kahn_csr};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
 
 /// Returns `true` iff [op] is supported by the canonical M3 ZIR interpreter.

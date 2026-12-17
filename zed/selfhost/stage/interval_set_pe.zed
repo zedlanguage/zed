@@ -6,25 +6,15 @@
 //! Mirrors: crates/zed-stage/src/interval_set_pe.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.core_arr.{int_set_from_list, clamp_int};
-
 import stage.core_topo.{push_child_regions};
-
 import stage.interval_set_pe_eval.{FoldState, eval_prim_interval};
-
 import stage.interval_set_pe_rewrite.{apply_rewrites_in_place, compute_live_after_rewrites};
-
 import stage.mix.dce.{rebuild_live_module_with_rewrites};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.error.{ZirError};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -38,9 +28,7 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Folds compile-time `IntervalSet` expressions and rewrites `x in s` / `x not in s` / `s.contains(x)` into

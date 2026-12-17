@@ -11,21 +11,15 @@
 //! last one, which keeps error recovery from flooding the list.
 
 import intern.interner.{SymId, interner_intern};
-
 import span.types.{Span, span_synthetic, u32_max};
-
 import syntax.token.{Keyword, Token, TokenKind, tok_describe};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.error.{SyntaxError};
-
 import syntax.error_payload.{
   SyntaxErrorNestingTooDeep,
   SyntaxErrorUnclosedDelimiter,
   SyntaxErrorUnexpectedToken,
 };
-
 import syntax.parser.core.{Parser, max_parse_depth};
 
 /// Returns the current token, or a synthetic `#eof` token past the end.

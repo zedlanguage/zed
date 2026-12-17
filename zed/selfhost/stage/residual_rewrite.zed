@@ -5,15 +5,10 @@
 //! Mirrors: crates/zed-stage/src/residual_rewrite.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import stage.core_arr.{int_set_from_list};
-
 import ds.id as dsid;
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.builder.{
   builder_begin_function,
   builder_finish,
@@ -21,19 +16,12 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_port_call, builder_emit_return};
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, NodeKind};
-
 import stage.residual_fold_eval.{
   ResidualBudget,
   compute_pure_funcs,
@@ -42,9 +30,7 @@ import stage.residual_fold_eval.{
   residual_budget_can_fit,
   residual_budget_charge_val,
 };
-
 import stage.residual_meta.{rw_copy_metadata};
-
 import stage.residual_nodes.{
   RegionWork,
   ResidualRewriter,
@@ -60,7 +46,6 @@ import stage.residual_nodes.{
   rw_step_load_param,
   rw_step_prim,
 };
-
 import stage.residual_regions.{
   rw_finish_structured,
   rw_scope_predicate,
@@ -70,7 +55,6 @@ import stage.residual_regions.{
   rw_step_par_bool,
   rw_step_theta,
 };
-
 import stage.residual_topo.{StageTag, find_region_return_span, param_specs_for};
 
 /// Result produced by rewriting a `PreSpecZir` module into its specialized residual form.

@@ -7,23 +7,14 @@
 //! can all import them without a module cycle.
 
 import num.error.{int_dec_str};
-
 import zir.error.{ZirError};
-
 import zir.error_show.{zir_error_show};
-
 import zir.facts.{ZirType};
-
 import hash.digest.{Digest};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{RcPlanError};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import intern.interner.{SymId};
-
 import zir.ir_ids.{FuncId};
 
 /// Typed validation and lowering error for Euler-tour recursive `.fold` / `.map` ZIR (Rust `RecZirError`).

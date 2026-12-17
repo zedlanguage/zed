@@ -2,17 +2,11 @@
 //! (`s5a_core.facet_sound_aux`).
 
 import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import span.types.{Span};
-
 import types.facet.defs.{FacetDef};
-
 import types.facet.error.{LatticeLawKind, lattice_law_kind_debug};
-
 import types.facet.lattice.{lattice_has_meet, lattice_len, lattice_meet, lattice_top};
-
 import types.facet.target.{
   FacetOpBinary,
   FacetOpUnary,

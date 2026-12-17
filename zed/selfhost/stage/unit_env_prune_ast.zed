@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/unit_env_prune.rs (`build_pruned_ast_for_elab`, split for `<= 500` LOC).
 
 import span.types.{Span, span_synthetic};
-
 import stage.p2_core.ast_util.{is_expr_syntactically_pure};
-
 import stage.p2_core.check_types.{KnownFacts};
-
 import syntax.ast.{
   AstArena,
   arena_alloc_decl,
@@ -28,9 +25,7 @@ import syntax.ast.{
   arena_ty,
   arena_type_span,
 };
-
 import syntax.ast.decl.{Stmt};
-
 import syntax.ast.dot_assign_arena.{
   arena_decl_dot_meta,
   arena_if_style,
@@ -41,13 +36,9 @@ import syntax.ast.dot_assign_arena.{
   arena_stmt_dot_meta,
   arena_syntax_mode,
 };
-
 import syntax.ast.expr.{Expr, ExprBlock, ExprIf};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.side.{arena_import_pin_annot, arena_set_import_pin_annot};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Copies non-expression arenas (`types`, `pats`, `stmts`, `decls`) and dot/pin side tables into [out0].

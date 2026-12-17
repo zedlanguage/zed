@@ -13,7 +13,6 @@ import contract_proof.{
   verify_caller_against_contract,
   verify_truss_flat,
 };
-
 import crypto_digest.{all_valid_bytes, blake3_bytes, ct_bytes_eq, sha256_bytes};
 
 local ABC_PKG_V1 = 1;

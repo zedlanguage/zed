@@ -6,31 +6,18 @@
 //! Mirrors the shared state and axis search of `crates/zed-types/src/union_witness_synth.rs`.
 
 import domains.units.ext_intern.{str_cmp};
-
 import intern.interner.{StringInterner};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.dnf.{Dnf};
-
 import types.dnf.domain_parts.{order_sign};
-
 import types.dnf.indices.{raw_result, symbol_text, typed_ids};
-
 import types.dnf.payload_expr.{payload_empty};
-
 import types.empty.{empty_engine_new, engine_is_empty};
-
 import types.error.{TypeRefusal};
-
 import types.union.branch.{payload_expr_to_ty};
-
 import types.union.witness_cands.{CompoundCandidate};
-
 import types.union.witness_data.{TypeWitness, witness_leaf};
-
 import types.union_witness_compound.{NextBoxMode};
 
 /// Result of `synth_witness_iter`.

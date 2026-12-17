@@ -9,15 +9,10 @@
 //! - Uses explicit 3-state DFS coloring (`0` unvisited, `1` active, `2` finished) with zero recursion.
 
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_empty};
 
 /// Sentinel `Node` used for safe out-of-bounds arena reads.

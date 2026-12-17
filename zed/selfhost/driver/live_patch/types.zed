@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-driver/src/live_patch/types.rs (`design/05-08 §§2-4`).
 
 import driver.s2_core.types.{PortCaps, port_caps_contains};
-
 import hash.digest.{Digest, digest_eq};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import zir.arr.{get_str};
 
 /// Stable logical identifier for a live-evolvable function slot (`FnSlotId`).

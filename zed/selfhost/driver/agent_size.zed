@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-driver/src/agent_size.rs
 
 import driver.agent_elf.{ElfInspect, ElfSymEntry, inspect_elf64};
-
 import driver.agent_size_chains.{compute_zir_retention_chains, infer_runtime_helper_reasons};
-
 import driver.agent_size_fmt.{SizeItem, SizeReport, render_size_report_impl, sort_size_items};
-
 import driver.s1_core.error.{DriverError};
-
 import driver.s1_core.text.{
   dec_str,
   parse_uint_ascii,
@@ -19,13 +15,9 @@ import driver.s1_core.text.{
   str_strip_prefix,
   str_strip_suffix,
 };
-
 import driver.s1_core.types.{max_standalone_aot_bytes, prelude_mangle_prefix};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{span_synthetic};
-
 import zir.ir.{FuncDef, ZirModule};
 
 /// Inspects an already-emitted ELF64 executable or `.o` object image.

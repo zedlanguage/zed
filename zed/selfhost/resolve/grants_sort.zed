@@ -4,11 +4,8 @@
 //! deduplication at the end of `crates/zed-resolve/src/grants.rs::check_package_grants` 1-to-1.
 
 import resolve.grants_model.{GrantViolation};
-
 import resolve.manifest_model.{capability_cmp, capability_eq};
-
 import resolve.model.{UnitId};
-
 import span.types.{span_cmp, span_synthetic};
 
 /// Compares two `GrantViolation`s by canonical `(span, unit_path, capability)`.

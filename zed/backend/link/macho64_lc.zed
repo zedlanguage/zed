@@ -6,9 +6,7 @@
 //! Pure module (`PortCaps = []`).
 
 import link_bytes.{align_up, gb, pad_len, push_cstr, push_fixed_str, push_u32, push_u64};
-
 import macho64_fixups.{MACHO_LAYOUT};
-
 import macho_consts.{MACHO_CS, MACHO_HDR, MACHO_LC, MACHO_VM};
 
 /// End of the header + 15 load commands (`32 + 1152`), where `__text` starts.

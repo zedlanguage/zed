@@ -4,24 +4,17 @@
 //! Mirrors: crates/zed-stage/src/mix/dce.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{Span, span_synthetic};
-
 import stage.core_arr.{get_bool_or, get_int_or};
-
 import stage.core_topo.{
   ModuleTopoDeps,
   module_topo_deps_build,
   param_specs_for,
   topo_order_region_nodes_with_deps,
 };
-
 import stage.interval_set_pe_rewrite.{IntervalSetRewrite};
-
 import stage.mix.dce_live.{compute_live_nodes};
-
 import stage.mix.dce_par.{
   StructuredDcePayload,
   build_par_dce_payload,
@@ -31,7 +24,6 @@ import stage.mix.dce_par.{
   dce_out_facts,
   par_node_old_branches,
 };
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -41,7 +33,6 @@ import zir.builder.{
   builder_set_entry,
   builder_set_region_results,
 };
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -50,15 +41,10 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_return,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
-
 import zir.interval_set.{emit_test_interval_set};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -72,9 +58,7 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId};
 
 /// Compacts unreachable pure leaf nodes out of [m] in $O(V + E)$ time.

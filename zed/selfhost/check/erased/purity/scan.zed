@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/erased/purity/scan.rs
 
 import check.erased.type_scope.{FlattenedStructField, peel_decl_annots_list};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.remap.{remap_child_exprs};
 
 /// Top-level purity metadata collected in pass 1.

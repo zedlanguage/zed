@@ -8,24 +8,17 @@
 //! `syntax.lexer.string_dedent`, which the scanners import without a cycle.
 
 import span.types.{FileId};
-
 import intern.interner.{StringInterner};
-
 import syntax.consts.{ASCII_DQUOTE};
-
 import syntax.token.{Token};
-
 import syntax.error.{SyntaxError};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import syntax.lexer.string_dedent.{
   analyze_triple_dedent,
   normalize_line_breaks,
   dedent_chunk,
   decode_escapes,
 };
-
 import syntax.lexer.string_holes.{ScannedString, extract_direct_string_holes};
 
 /// Pre-lexed `${...}` interpolation hole of a decoded string.

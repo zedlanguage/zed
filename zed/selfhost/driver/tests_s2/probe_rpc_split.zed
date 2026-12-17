@@ -3,23 +3,14 @@
 //! Pure compiler test probe (`PortCaps = []`) consumed by `r8_selfhost_port_driver_s2*.rs`.
 
 import driver.rpc_split.{rpc_split_self_check};
-
 import driver.rpc_split.bus.{rpc_bus_new};
-
 import driver.rpc_split.codegen.{escape_zed_string_lit, sanitize_ident};
-
 import driver.rpc_split.corpus30.{open_corpus_30_price_store, run_corpus_30_monolithic, run_corpus_30_split};
-
 import driver.rpc_split.frame.{RpcWireFrame, decode_wire_frame, decode_wire_frame_bounded, encode_wire_frame};
-
 import driver.rpc_split.plan.{build_corpus_30_split_plan};
-
 import driver.rpc_split.sanitize.{RpcParsedDoc, rpc_sanitize_policy_default, sanitize_inbound_frame};
-
 import driver.rpc_split.types.{rpc_wire_digest_from_bytes};
-
 import driver.rpc_split.validate.{has_forbidden_wire_lit_chars, is_allowed_client_capability};
-
 import hash.hasher.{hasher_hash_str};
 
 /// Differential probe encoding a wire frame to raw bytes (`0..=255`) matching Rust `encode_wire_frame`.

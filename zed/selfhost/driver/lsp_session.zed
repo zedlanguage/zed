@@ -6,27 +6,18 @@
 //! Mirrors: crates/zed-driver/src/lsp_session.rs
 
 import driver.live_eval.cap as exec_cap;
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_eval.table.{live_table_new};
-
 import driver.live_eval.table.promote as exec_tbl;
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.live_patch.engine.{LivePatchEngine, live_patch_engine_new};
-
 import driver.live_patch.types.{LivePatchCap};
-
 import driver.lsp_session.cross_file.{
   resolve_cross_file_definition,
   resolve_cross_file_hover,
   should_try_cross_file,
 };
-
 import driver.lsp_session.edit_ops.{apply_unit_edit_impl, close_unit_impl, open_unit_impl};
-
 import driver.lsp_session.features.{
   LspHoverInfo,
   LspLocation,
@@ -35,15 +26,10 @@ import driver.lsp_session.features.{
   line_col_to_byte_offset,
   lookup_span_at,
 };
-
 import driver.lsp_session.features_sort.{InlayFact};
-
 import driver.lsp_session.live_ops.{invoke_live_function, live_patch_function_with_artifact};
-
 import driver.lsp_session.state.{LspWorkspaceSession, compile_unit_state};
-
 import driver.lsp_session.tokens.{SemanticTokenEntry, collect_semantic_tokens_from_decls};
-
 import driver.lsp_session.types.{
   LiveFunctionPatchReport,
   LspEditReport,
@@ -53,13 +39,9 @@ import driver.lsp_session.types.{
   PrelinkedHostImage,
   prelinked_host_image_default,
 };
-
 import driver.lsp_session.unit_image.{FastDevLinkResult, unit_image_fast_dev_link, unit_image_from_zir};
-
 import driver.lsp_session.watch.{WatchProbeResult, eval_pure_watch_probes};
-
 import intern.interner.{StringInterner};
-
 import zir.ir.{ZirModule};
 
 /// Creates a new incremental workspace LSP session configured by [config].

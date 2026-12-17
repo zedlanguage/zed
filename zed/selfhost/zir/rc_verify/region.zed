@@ -8,11 +8,8 @@
 //! one owned credit and every other touched value to be fully released.
 
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_model.{RcPlanError, RegionRcPlan, rc_plan_node, rc_plan_region};
-
 import zir.rc_plan.{OwnershipMode};
-
 import zir.rc_verify.base.{
   ElseShellInfo,
   dis_err,
@@ -22,13 +19,9 @@ import zir.rc_verify.base.{
   verify_ext_is_moved_outer_in,
   verify_ext_moved_outer_for,
 };
-
 import zir.rc_verify.ctx.{VerifyCtx};
-
 import zir.rc_verify.indep_liveness.{indep_outer_live_in, indep_region_tracked_child_uses};
-
 import zir.rc_verify.node.{verify_node_step};
-
 import zir.rc_verify.state.{
   VerifyState,
   VsResult,
@@ -40,15 +33,10 @@ import zir.rc_verify.state.{
   vs_owned,
   vs_residual,
 };
-
 import zir.rc_verify_dismantle.{verify_region_refills};
-
 import zir.rc_verify_ops.{OpsResult, apply_ops};
-
 import zir.rc_verify_ops.schedule.{verify_node_schedule};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Updated state and schedule position table after one region.

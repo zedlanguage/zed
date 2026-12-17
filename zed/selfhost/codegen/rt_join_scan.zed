@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-codegen/src/rt_join_scan.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms};
-
 import codegen.rt_join_scan_par.{blelloch_par_tuple_smoke, try_blelloch_fast_scan};
-
 import codegen.rt_join_seq.{conv_err_word, extract_seq_words_res};
-
 import codegen.rt_owned.{user_atom_id_of, word_to_int};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap.{heap_retain_live};
-
 import rt.heap_pam_seq.{heap_alloc_pam_seq};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.word.{Word, word_int, word_unit};
-
 import rt.word_atoms.{Ord, canon_nan_bits};
-
 import rt.word_f64.{f64_bits_total_cmp, f64_to_bits};
 
 /// IEEE-754 binary64 exponent shift (`52`), exponent mask (`2047`), and sign-bit shift (`63`).

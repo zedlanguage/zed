@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/descent/catalog/diag.rs
 
 import check.descent.annots.{DeclTermAnnots};
-
 import check.descent.facts_step.{FnBodyAnalysis};
-
 import check.descent.model.{
   CycleWitness,
   DescentFnSig,
@@ -17,17 +15,11 @@ import check.descent.model.{
   EndingVerdict,
   SizeChangeGraph,
 };
-
 import check.rec.calls.{NonTotalCallSite};
-
 import diag.model.{DiagDoc, diag_error, diag_with_derivation_step, diag_with_note, diag_with_secondary_label};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import types.arena.{ty_atom};
-
 import types.arena_node.{TypeArena};
-
 import types.subtype.{arena_is_subtype};
 
 /// Analyzed member of a declaration SCC handed into catalog classification.

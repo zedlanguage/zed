@@ -9,7 +9,6 @@
 //! Mirrors: crates/zed-zir/src/hash/scc_canon.rs.
 
 import ds.id.{fill_bools, set_bool, set_int};
-
 import hash.digest.{Digest, digest_zero};
 
 /// Certificate of one discrete leaf of the search tree.

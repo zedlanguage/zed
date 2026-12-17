@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-codegen/src/rt_cast_str_norm.rs
 
 import codegen.rt_atoms.{user_atom_id_of};
-
 import codegen.s2_core.abi.{AtomTable};
-
 import codegen.s2_core.clif.{SimHeap, sim_alloc, sim_get_slot, sim_inc_rc};
-
 import rt.abi_str_unicode_norm.{NormForm, normalize_str};
-
 import rt.word.{Word, word_atom};
 
 /// Extracts UTF-8 text from a rope word in [h], or returns `#none`.

@@ -14,7 +14,6 @@ import zir.theta_codec_ty.{
   reader_read_u64,
   reader_read_u8,
 };
-
 import zir.patch.{
   PatchEditSpec,
   PatchUpdateOp,
@@ -24,9 +23,7 @@ import zir.patch.{
   patch_key_presence_tag,
   patch_update_op_tag,
 };
-
 import zir.patch_dynamic.{map_theta_codec_err};
-
 import zir.patch_validate.error.{PatchPlanError};
 
 /// Result of reading an optional 64-bit integer from a [Reader].

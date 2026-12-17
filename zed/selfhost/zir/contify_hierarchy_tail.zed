@@ -4,19 +4,12 @@
 //! `prim_is_pure_total`, and the `used_by_non_return` scan of `build_region_hierarchy`).
 
 import zir.contify_types.{OptNodeId};
-
 import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import zir.patch.{DynamicPatchSpec};
-
 import zir.validate_arena.{get_node};
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.id.{ints_eq};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Appends all `ValueId` handles referenced by [spec] onto [acc].

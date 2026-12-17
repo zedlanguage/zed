@@ -19,21 +19,13 @@ import check.codec.{
   invertibility_meet,
   invertibility_satisfies,
 };
-
 import check.s5a_core.arr.{s5a_merge_sorted_ints, s5a_sort_dedup_ints};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_secondary_label};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeArena, TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.print.{format_type};
-
 import types.subtype.{SubtypeChecker, checker_arena, checker_is_subtype, checker_new};
 
 /// Validates that [codec] soundly satisfies [required] (`CanonicalCodec > Codec > LossyCodec`) and that its

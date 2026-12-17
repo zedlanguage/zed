@@ -18,25 +18,15 @@
 //! - Mirrors: crates/zed-opt/src/codec_fuse/tests_cov_extra.rs
 
 import intern.interner.{sym_id};
-
 import opt.carrier_fuse.{carrier_fuse_module_default};
-
 import opt.carrier_fuse_guards.{FIRST_SLOT, NO_IDX, get_region_safe};
-
 import opt.codec_fuse.{codec_fuse_module_default};
-
 import opt.codec_fuse_types.{CodecStageKind, codec_stage_state_slots};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_new};
 
 /// Named benchmark constants.

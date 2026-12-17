@@ -5,7 +5,6 @@
 //! normalization/intersection in `crates/zed-types/src/record.rs`.
 
 import types.arena_ctors.{arena_atom, arena_atom_payload, arena_float, arena_int_domain};
-
 import types.arena_inter_acc.{
   InterAcc,
   collect_open_record_fields,
@@ -14,9 +13,7 @@ import types.arena_inter_acc.{
   retain_without_id,
   sort_record_fields,
 };
-
 import types.arena_intern.{arena_intern_raw};
-
 import types.arena_node.{
   ArenaId,
   RecordField,
@@ -29,9 +26,7 @@ import types.arena_node.{
   record_type_is_any_struct,
   type_id_eq,
 };
-
 import types.arena_ops_union.{has_complementary_pair, sort_dedup_type_ids};
-
 import types.carrier.{carrier_mask_all, carrier_mask_inter, carrier_mask_is_empty};
 
 /// Pair `(arena, fields_opt)` returned by [normalize_record_fields].

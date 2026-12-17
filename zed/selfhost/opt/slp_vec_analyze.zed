@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
 
 import hash.fast_map.{FastHashSet, fast_set_contains};
-
 import opt.slp_vec.{
   MAX_SLP_LANES,
   SlpConfig,
@@ -16,13 +15,9 @@ import opt.slp_vec.{
   slp_op_tag,
   slp_zir_type_eq,
 };
-
 import opt.vectorize.types.{SimdElemKind, simd_elem_is_float, simd_elem_tag, simd_target_lanes_for};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_intrinsic_of, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// File-local numeric constants.

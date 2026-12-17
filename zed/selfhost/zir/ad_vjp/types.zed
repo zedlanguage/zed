@@ -15,19 +15,12 @@ import zir.ad_jvp.shared.{
   OptZirType,
   jvp_math_catalog_new,
 };
-
 import zir.error.{ZirError};
-
 import zir.facts.{Purity, ZirType};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PortOp, PrimOp};
-
 import zir.ad_jvp.types.{JvpConfig, JvpError};
-
 import zir.arr.{OptInt};
-
 import intern.interner.{SymId};
 
 /// Configuration payload for bounded-slot Revolve binomial checkpointing.

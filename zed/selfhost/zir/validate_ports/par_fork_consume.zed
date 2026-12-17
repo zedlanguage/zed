@@ -17,7 +17,6 @@ import zir.validate_ports.consume_ctrl.{
   site_outputs,
   take_moved_sets,
 };
-
 import zir.validate_ports.consume_types.{
   ConsumeState,
   ConsumeViolation,
@@ -31,23 +30,14 @@ import zir.validate_ports.consume_types.{
   read_ctx_spec_of,
   union_val_sets,
 };
-
 import zir.validate_ports.par_fork.{is_guarded_par_node};
-
 import zir.validate_ports.par_fork_dag.{dag_chunk_result_val, empty_chunk_meta};
-
 import zir.validate_ports.state_graph_ext.{canon_val};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir.{zir_dag_schedule_plan, zir_region_pool_slice};
-
 import zir.par_fork_io.{par_node_fwd_inputs};
-
 import zir.ir_ops.{JoinMode, NodeKind};
-
 import zir.par_fork.{DagChunkMeta, DagOutputSource, DagSchedulePlan};
 
 /// Multiplier packing a `(chunk, result_idx)` pair of `u32` values into one `int` key.

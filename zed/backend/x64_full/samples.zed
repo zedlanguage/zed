@@ -6,15 +6,10 @@
 //! (`AVX`/`FMA`), and 4-byte EVEX (`AVX512VL`/`VBMI`/`GFNI`/`VNNI`).
 
 import bytes_util.{si};
-
 import decode.{decode_inst, decode_stream};
-
 import encode.{encode_inst, encode_inst_into};
-
 import inst.{CC, OP, REG, X64Inst, inst_evex, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst, x64_inst_eq};
-
 import x64_abi_consts.{ABI};
-
 import x64_enc_consts.{EVEX, VEX};
 
 /// Sample EVEX/SIB probe constants.

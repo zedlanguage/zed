@@ -6,26 +6,18 @@
 //! declarations are registered.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{ast_decl, ast_decl_span};
-
 import resolve.deps.ast_decl.{AstStructField, AstStructFieldTyped};
-
 import resolve.deps.ast_ops.{BindTarget};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId, DefInfo, DefKind, Visibility};
-
 import resolve.scopes.{env_define_type, env_define_value};
-
 import resolve.scopes_core.{
   env_alloc_def,
   env_current_scope,
   env_current_unit,
   env_is_bound_in_current_scope,
 };
-
 import resolve.unit_exports.{
   UnitExports,
   exports_add_local_type,
@@ -35,13 +27,9 @@ import resolve.unit_exports.{
   exports_add_public_type,
   exports_add_public_value,
 };
-
 import resolve.walk_bind.{unwrap_annotated_decl};
-
 import resolve.walk_ctx.{WalkCtx, ctx_push_error, ctx_record_decl_def};
-
 import resolve.walk_unused.{ctx_record_must_read};
-
 import span.types.{Span, span_synthetic};
 
 /// Deferred standalone top-level type signature awaiting value-collision check.

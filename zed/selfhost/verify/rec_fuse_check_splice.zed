@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_splice.rs
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty, value_keypath_empty};
-
 import verify.rec_fuse_check_builder.{
   VerifyCloneScratch,
   VerifyEmitter,
@@ -17,7 +15,6 @@ import verify.rec_fuse_check_builder.{
   scratch_new,
   scratch_set_r,
 };
-
 import verify.rec_fuse_check_emit.{
   bind_vmap_pairs,
   clone_region_iterative,
@@ -25,9 +22,7 @@ import verify.rec_fuse_check_emit.{
   node_inputs_or_empty,
   param_specs_for_vals,
 };
-
 import verify.rec_fuse_check_emit_meta.{attach_func_metadata, finish_remapped_aliases};
-
 import verify.rec_fuse_check_splice_append.{
   ArenaOffsets,
   SpliceIndexState,
@@ -35,17 +30,11 @@ import verify.rec_fuse_check_splice_append.{
   clear_dead_func_metadata,
   tally_keypath_uses,
 };
-
 import zir.arr.{OptInt, fill_opt_ints, get_int, set_opt_int};
-
 import zir.error.{ZirError};
-
 import zir.ir.{FuncDef, ValueDef, ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
-
 import zir.rc_liveness.{analyze_liveness, liveness_region};
-
 import zir.remap.{NodeRemapInfo};
 
 /// 1-indexed binary indexed tree over per-function live node counts (`O(log F)`).

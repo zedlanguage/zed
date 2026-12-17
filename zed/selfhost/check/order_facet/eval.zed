@@ -10,19 +10,12 @@ import check.order_facet.alias_resolve_a.{
   compute_order_cap_digest,
   order_cap_summary_empty,
 };
-
 import check.order_facet.eval_a.{eval_order_tree};
-
 import check.order_facet.order_rules_a.{OrderLevelFacet, order_facet_is_unordered};
-
 import check.shared_s1.effects.{effect_table_is_branch_dead};
-
 import diag.model.{DiagDoc};
-
 import ds.id.{NodeId};
-
 import ds.scc.{SccResult};
-
 import resolve.model.{DefId};
 
 /// Evaluates one callable/value node [nid] for `order(...)` preservation and `main` checks.

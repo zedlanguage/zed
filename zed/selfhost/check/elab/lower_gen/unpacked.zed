@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/unpacked.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.builder_emit.{builder_emit_gamma};
-
 import zir.facts.{
   EdgeFact,
   domain_summary_from_interval,
@@ -19,11 +15,8 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.stdio_push.{collect_region_ports, ensure_zir_port_state, seed_region_ports};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -32,15 +25,10 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen_loop_ops.{emit_array_get};
-
 import check.elab.lower_gen_parse.{ParsedLoopBody};
-
 import check.s4_core.plan_types.{GenLoopPlan};
-
 import check.s4_core.util.{get_int_or, set_int_at};
-
 import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Maximum safe `i64` step bound (`i64::MAX - 2`) leaving `+1` headroom for `next_t`.

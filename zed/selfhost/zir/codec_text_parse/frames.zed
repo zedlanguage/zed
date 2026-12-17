@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-zir/src/codec_text_parse.rs (`expect_head`, `UnaryTextType`, `TypeFrame`)
 
 import intern.interner.{SymId};
-
 import zir.codec_text_lex.{
   TextLexer,
   text_lexer_err,
@@ -13,9 +12,7 @@ import zir.codec_text_lex.{
   text_lexer_expect_lparen,
   text_lexer_expect_rparen,
 };
-
 import zir.error.{CodecError};
-
 import zir.facts.{ZirRecordField, ZirType};
 
 /// Unary container type constructor read from `(array T)`, `(set T)` or `(range T)`.

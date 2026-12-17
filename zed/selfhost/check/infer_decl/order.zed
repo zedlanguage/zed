@@ -5,37 +5,21 @@
 //! Mirrors: crates/zed-check/src/infer_decl/order.rs
 
 import check.cone_walk.{collect_expr_preorder, collect_expr_resolutions};
-
 import check.env.{type_env_binder_def, type_env_push_diag};
-
 import check.env.tx_ops.{type_env_set_def_type};
-
 import check.s5a_core.arr.{s5a_contains_int, s5a_join_strs, s5a_set_bool, s5a_sort_dedup_ints};
-
 import check.s5a_core.env_ops.{unwrap_annotated_decl};
-
 import check.s5a_core.types.{CheckInputs, ResolvedUnitView, TypeEnv};
-
 import check.s5a_core.types_ops.{resolved_view_decl_def, resolved_view_overload};
-
 import diag.model.{diag_error, diag_with_note};
-
 import ds.graph.{DiGraph, digraph_from_edges, digraph_successors};
-
 import ds.id.{NodeId};
-
 import ds.scc.{tarjan_scc};
-
 import ds.wto.{WtoElem, bourdoncle_wto_all};
-
 import intern.interner.{interner_resolve};
-
 import resolve.model.{DefId, OverloadSetId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Diagnostic code: static Tier-1 value-declaration dependency cycle (`design/01-01 §2`).

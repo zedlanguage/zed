@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-opt/src/interproc_sroa/mod.rs
 
 import intern.interner.{StringInterner};
-
 import opt.interproc_sroa.analyze.{analyze_interproc_sroa};
-
 import opt.interproc_sroa.analyze_cands.{InterprocSroaConfig};
-
 import opt.interproc_sroa.rewrite.{apply_interproc_sroa};
-
 import opt.interproc_sroa.rewrite_ops.{InterprocSroaStats, interproc_sroa_stats_zero};
-
 import verify.interproc_sroa_check.{
   InterprocSroaAuditReport,
   InterprocSroaCert,
@@ -21,11 +16,8 @@ import verify.interproc_sroa_check.{
   build_interproc_sroa_cert,
   verify_interproc_sroa_cert,
 };
-
 import zir.ir.{ZirModule};
-
 import zir.error.{ZirError};
-
 import zir.validate.{validate_module};
 
 /// Optional [OptInterprocSroaCert] attached when certification is enabled.

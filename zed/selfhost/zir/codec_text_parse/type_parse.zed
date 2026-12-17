@@ -5,7 +5,6 @@
 //! `#typeTooDeep(offset, max)`.
 
 import zir.codec_bin_dec_reader.{max_type_depth};
-
 import zir.codec_text_lex.{
   TextLexer,
   text_lexer_err,
@@ -18,15 +17,10 @@ import zir.codec_text_lex.{
   text_lexer_peek_rparen,
   text_lexer_pos,
 };
-
 import zir.codec_text_lex_ext.{text_lexer_next_string};
-
 import zir.codec_text_parse.frames.{OptZirType, TypeFrame, expect_head, finish_rparen_frame};
-
 import zir.error.{CodecError};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
 
 /// Outcome of attaching a finished type to the frame on top of the stack.

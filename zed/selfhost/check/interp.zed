@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/interp.rs
 
 import check.s5b_core.diag_helpers.{merge_operand_atoms, push_constrained_diag, type_mismatch_diag};
-
 import check.s5b_core.env.{TypeEnv, env_is_subtype};
-
 import check.s5b_core.env_tx.{env_set_expr_type};
-
 import check.s5b_core.types_base.{InterpHoleKind, InterpHolePlan};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr_span};
-
 import syntax.ast.expr_ops.{StringPart};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// Extracts all hole `ExprId`s in source order from interpolated [parts].

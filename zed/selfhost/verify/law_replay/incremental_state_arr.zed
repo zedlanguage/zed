@@ -7,7 +7,6 @@
 //! `incremental_edits`, and `incremental_commit`.
 
 import hash.digest.{Digest};
-
 import verify.law_replay.incremental_hash_types.{
   DigestMultiset,
   digest_multiset_empty,

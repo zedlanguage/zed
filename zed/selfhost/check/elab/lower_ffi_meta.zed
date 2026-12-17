@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_ffi.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import zir.ffi_meta.{OptUtf8String, ZirFfiPrim};
 
 /// ASCII byte for double quote (`"`).

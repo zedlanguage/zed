@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/loop_gen_emit.rs
 
 import codegen.loop_gen.{LoopGenPlan, loop_gen_plan_verify_digest};
-
 import codegen.loop_gen_body.{LoopBodyProgram, LoopExecPlan, LoopGenError, loop_body_validate_for_plan};
-
 import codegen.loop_gen_ir.{
   build_direct_ring_ir,
   build_edit_2d_cell_ir,
@@ -13,13 +11,9 @@ import codegen.loop_gen_ir.{
   build_stencil_1d_boundary_ir,
   build_stencil_1d_interior_ir,
 };
-
 import codegen.s2_core.bits.{fits_i64};
-
 import codegen.s2_core.clif.{ClifModule, clif_module_add_func, clif_module_new, clif_render_module};
-
 import codegen.s2_core.error.{OptLevel};
-
 import codegen.s2_core.wavefront.{skew_checked_total_waves};
 
 /// Compiled loop kernel bundle owning its verified [LoopGenPlan] and lowered CLIF module.

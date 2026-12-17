@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/block_check/post/indexed.rs
 
 import span.types.{Span};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{ExprId};
 
 /// Descriptor for one required value slot extracted from an indexed definition or boundary item.

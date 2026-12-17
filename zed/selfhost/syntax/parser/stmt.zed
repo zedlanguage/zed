@@ -11,17 +11,11 @@
 //! in `O(1)`.
 
 import span.types.{Span};
-
 import syntax.token_eq.{tok_kind_eq};
-
 import syntax.ast.{arena_decl_span, arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import syntax.ast.decl.{StmtBind, StmtPush};
-
 import syntax.parser.core.{Parser, is_dot_assign};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -35,13 +29,9 @@ import syntax.parser.core_cursor.{
   peek_at,
   prev_span,
 };
-
 import syntax.parser.core_ops.{BlockItem};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{sync_to_stmt};
-
 import syntax.parser.stmt_lookahead.{
   looks_like_binding,
   looks_like_binding_at,
@@ -50,9 +40,7 @@ import syntax.parser.stmt_lookahead.{
   looks_like_push,
   looks_like_signature,
 };
-
 import syntax.parser.stmt_annot.{parse_annotated_block_item};
-
 import syntax.parser.stmt_parts.{
   is_annot_kind,
   is_decl_keyword,

@@ -5,7 +5,6 @@
 //! and embedded linear witnesses.
 
 import hash.digest.{digest_cmp, digest_eq, digest_zero};
-
 import verify.cert.{
   LawJust,
   LinearWitness,
@@ -15,13 +14,9 @@ import verify.cert.{
   linear_witness_default,
   step_justification_linear_witnesses,
 };
-
 import verify.cert_codec_enc.{linear_witness_digest};
-
 import verify.cert_error.{CertError};
-
 import verify.codec_int.{arr_is_strictly_ascending};
-
 import verify.farkas.{VerifyFarkasResult, check_farkas_structure, verify_farkas};
 
 /// Result of [validate_verify_cert].

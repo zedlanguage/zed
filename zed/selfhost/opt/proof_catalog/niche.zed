@@ -10,9 +10,7 @@
 //! variants and the tags `1..=6`. Complexity: $O(|t|)$ in the size of the classified type.
 
 import num.float.{CANON_F64_NAN_BITS};
-
 import zir.facts.{OptDomainSummary, ZirType};
-
 import zir.niche.{CanonicalNicheContext, CanonicalNicheKind, classify_canonical_niche, max_niched_ptr_atoms};
 
 /// Maximum bare-atom count packable into low alignment bits + null of an 8-byte pointer (`7`).

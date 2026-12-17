@@ -15,7 +15,6 @@ import driver.kernel_port_bridge_host.{
   host_stdin_read_bytes_bounded,
   host_stdin_read_line,
 };
-
 import driver.kernel_port_bridge_state.{
   KernelRtPortBridge,
   SyncStepRes,
@@ -30,9 +29,7 @@ import driver.kernel_port_bridge_state.{
   sync_arg_fail,
   sync_atom_fail,
 };
-
 import driver.s2_core.text.{str_to_byte_list};
-
 import kernel.value_types.{
   ValArena,
   ValId,
@@ -45,11 +42,8 @@ import kernel.value_types.{
   val_tuple,
   val_unit,
 };
-
 import rt.word_atoms.{i64_max};
-
 import zir.arr.{get_str};
-
 import zir.port_ops.{
   op_clock_monotonic_ns,
   op_clock_now,

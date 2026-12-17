@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_ctrl_branch.rs
 
 import codegen.s3_core.abi.{SsaVal};
-
 import codegen.s3_core.clif_ir.{IrFunc, box_to_word_ir, ir_emit0, ir_emit1, ir_iconst};
 
 /// Extracts an `i8` boolean register from [sv] (`#boolReg` directly, or `payload != 0` on `Word`).

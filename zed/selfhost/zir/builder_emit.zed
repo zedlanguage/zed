@@ -5,11 +5,8 @@
 //! `par_fork.rs::{emit_par_fork, emit_dag_schedule}` in pure `SyntaxMode::DotAssign`.
 
 import zir.builder.{ModuleBuilder, builder_add_const, builder_emit_node, builder_push_int_pool};
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir_ops.{
   ApplyTarget,
   ConstVal,
@@ -22,7 +19,6 @@ import zir.ir_ops.{
   PrimOp,
   id_span_new,
 };
-
 import zir.par_fork.{
   DagChunkMeta,
   DagScheduleEmitSpec,
@@ -31,13 +27,9 @@ import zir.par_fork.{
   ParForkPlan,
   work_quantum_zero,
 };
-
 import intern.interner.{SymId, sym_id};
-
 import span.types.{Span};
-
 import zir.bytes.{int_fits_u32};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Helper emitting a single-output node and extracting `(builder, nid, out_val)`.

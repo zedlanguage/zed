@@ -44,9 +44,7 @@ import syntax.consts.{
   UTF8_LEAD3_BASE,
   UTF8_LEAD4_BASE,
 };
-
 import syntax.peg.compile_types.{PegExecErrorInvalidCharClass};
-
 import syntax.peg.types.{peg_decode_at, peg_utf8_width};
 
 local UNICODE_PAST_MAX = 0x110000;

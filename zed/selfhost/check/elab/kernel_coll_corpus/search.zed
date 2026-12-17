@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_coll_corpus/search.rs
 
 import check.coll_search.{CollSearchOp, SearchKind};
-
 import check.elab.kernel_bridge_coll.patch.{emit_kcounted_gen};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
-
 import check.elab.kernel_coll_corpus.{
   katom,
   kbool,
@@ -24,17 +21,11 @@ import check.elab.kernel_coll_corpus.{
   kvar,
   with_kv_bindings,
 };
-
 import check.elab.kernel_coll_corpus.extrema.{emit_kextrema_by, emit_kmin_max_pair, emit_kminmax_elem};
-
 import check.elab.kernel_coll_corpus.topk.{emit_ktop_bottom_k};
-
 import intern.interner.{SymId};
-
 import kernel.term.{term_alloc_spanned};
-
 import kernel.value_types.{TermId};
-
 import span.types.{Span};
 
 /// Emits one counted-loop step for witness search (`find`, `findLast`, `findAny`, `findKey`, `findEntry`,

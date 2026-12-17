@@ -6,9 +6,7 @@
 //! Imports only `peg.parse` and `peg.verify` so its stripped standalone AOT ELF stays well under 1 MB.
 
 import syntax.peg.{syntax_external_rules};
-
 import syntax.peg.parse.{parse_peg};
-
 import syntax.peg.verify.{verify_peg};
 
 /// Folds `v` into `acc` modulo `1_000_000_007`.

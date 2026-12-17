@@ -19,11 +19,8 @@
 //! Complexity: $O(N + E + A \log A)$ per emitted DAG, plus $O(V + E)$ compaction when splicing.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId};
-
 import opt.egraph.extract.model_dag.{
   EXN_TAG,
   ExtractedDag,
@@ -31,7 +28,6 @@ import opt.egraph.extract.model_dag.{
   extracted_dag_empty,
   extracted_node_empty,
 };
-
 import opt.egraph.zir_bridge.emitter_ops.{
   OrderedOperand,
   ac_op_to_prim,
@@ -41,7 +37,6 @@ import opt.egraph.zir_bridge.emitter_ops.{
   ordered_operand_empty,
   sort_ordered_operands,
 };
-
 import opt.egraph.zir_bridge.types.{
   ZirBridgeError,
   zbe_invalid_function,
@@ -51,17 +46,11 @@ import opt.egraph.zir_bridge.types.{
   zbe_zir,
   zir_type_scalar_tag,
 };
-
 import opt.laws.compact.{compact_module};
-
 import opt.laws.index_batch.{batch_new, batch_substitute};
-
 import opt.laws.op_mask.{zir_type_eq};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.builder.{
   ParamSpec,
   builder_begin_function,
@@ -70,23 +59,14 @@ import zir.builder.{
   builder_set_entry,
   param_spec_new,
 };
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.hash.util.{default_func_def, default_region};
-
 import zir.hash_facts.{hash_prim_op};
-
 import zir.hash_facts_core.{hash_const};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_new};
-
 import zir.validate.{validate_module};
 
 /// Mutable region emission state mirroring Rust `EmitCtx`.

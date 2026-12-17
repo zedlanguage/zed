@@ -5,9 +5,7 @@
 //! `crates/zed-types/src/record_ops.rs`.
 
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get, arena_unfolded_mu, type_id_eq};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_union};
 
 /// Output of [record_fields] threading the updated arena and optional field list.

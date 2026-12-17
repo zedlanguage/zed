@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-check/src/effects/facts.rs
 
 import check.effects.port_policy.{DirectEffectDetail};
-
 import check.effects.types.{
   FactSummary,
   eff_is_pure,
@@ -15,21 +14,13 @@ import check.effects.types.{
   fact_insert_taint,
   fact_summary_empty,
 };
-
 import check.effects.walk.{is_primed_loop_push, unwrap_decl_annots};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId, StmtId, TypeId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import syntax.ast.ty_pat.{Type, TypeFacet};
 
 /// Returns `true` when [name] is a recognized facet annotation name.

@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-verify/src/termination_decode.rs
 
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, reader_byte, reader_count_min, reader_int, reader_offset, reader_u32v};
-
 import verify.linear.{
   Combine,
   FarkasCert,
@@ -21,7 +19,6 @@ import verify.linear.{
   OptLinearIneq,
   VarDomain,
 };
-
 import verify.termination.{AffineMeasure, AffineTerm, LinearObligationWitness};
 
 /// Decoded [LinearIneq] paired with advanced [Reader].

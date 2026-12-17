@@ -12,19 +12,12 @@
 //! - Fail-closed negative controls (`bench_neg_quadratic`, `bench_zero_neg_unexpected_alloc`)
 
 import ds.bitset.{bitset_count_ones, bitset_insert, bitset_new};
-
 import ds.id.{int_to_str};
-
 import hash.fast_map.{fast_map_insert, fast_map_len, fast_map_new};
-
 import intern.interner.{interner_intern, interner_len, interner_new};
-
 import span.line_index.{line_index_new};
-
 import span.types.{BytePos};
-
 import diag.sanitize.{sanitize_inline};
-
 import diag.text_util.{is_unicode_whitespace, json_quote_str, repeat_str};
 
 /// Benchmark constants (zero bare magic literals).

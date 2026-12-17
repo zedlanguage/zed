@@ -7,13 +7,9 @@
 //! `group_c2`.
 
 import verify.law_replay.group_b1_scan.{is_concrete_non_atom_type};
-
 import verify.law_replay.group_util.{arity_is, fact_at, node_opt, out0};
-
 import verify.law_replay.guards.{region_cannot_fail, value_non_atom_pure};
-
 import verify.law_replay.guards_core.{const_i64, lambda_arity, lambda_body_of};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -26,9 +22,7 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
-
 import verify.law_replay.index_emit.{
   collect_prim_nodes,
   node_span,
@@ -36,19 +30,12 @@ import verify.law_replay.index_emit.{
   replay_batch_emit_const,
   replay_batch_emit_prim,
 };
-
 import verify.law_replay.keypath.{EmitSite, emit_site_before, node_inputs_arr, node_outputs_arr};
-
 import verify.law_replay.monoid.{in_half_open_range_problem};
-
 import verify.linear.{LinearProblem};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// `PrefixScan` flags bit marking an explicit init operand (`SCAN_FLAG_HAS_INIT`).

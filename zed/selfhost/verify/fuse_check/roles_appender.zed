@@ -5,25 +5,15 @@
 //! Part of the 1-to-1 port of `crates/zed-verify/src/fuse_check/roles.rs`.
 
 import verify.fuse_check.analyze_loop_uses.{acc_used_only_structurally};
-
 import verify.fuse_check.analyze_types.{AppShape, FilterMapShape};
-
 import verify.fuse_check.error.{FuseCheckError};
-
 import verify.fuse_check.guards.{resolve_region_param_alias};
-
 import verify.fuse_check.index.{VerifyIndex};
-
 import verify.fuse_check.index_base.{gamma_brs, node_ins};
-
 import verify.fuse_check.roles_base.{kind_is_prim, producer_kind};
-
 import verify.fuse_check.roles_ext.{match_flat_map_gamma};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.ir.{Node, Region, ZirModule};
 
 /// Appender match result `(shape, allowed_special_prims, allow_inner_theta)`.

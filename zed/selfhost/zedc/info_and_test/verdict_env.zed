@@ -4,7 +4,6 @@
 //! Mirrors: crates/zedc/src/info_and_test/verdict.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
 
 /// Execution backend, target profile, codegen flags, and runtime ABI digest folded into verdict keys.

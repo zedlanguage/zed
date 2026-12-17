@@ -5,17 +5,11 @@
 //! Mirrors: crates/zed-check/src/gen/indexed_check.rs
 
 import check.gen.boundary_expr.{extract_const_range_interval};
-
 import check.gen.disjoint_mut.{find_non_injective_mut_calls};
-
 import check.gen.indexed_bounds.{check_indexed_def_boundaries};
-
 import check.gen.indexed_piecewise.{materialize_family_type, record_family_piece};
-
 import check.gen.loop_init_bind.{widen_carrier_type};
-
 import check.gen.state.{GenTable, IndexedDefState, encode_scope_key, gen_table_current_block};
-
 import check.gen.types.{
   E_GEN_NON_DISJOINT_MUT,
   E_GEN_NON_INJECTIVE_MUT_KEY,
@@ -24,27 +18,16 @@ import check.gen.types.{
   emit_gen_error_with_note,
   indexed_def_key_pair,
 };
-
 import check.gen.widen_update.{publish_family_morphism, synthesize_indexed_morphism};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, check_env_def_ty};
-
 import domains.interval.{iv_from_i64};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_int_interval, arena_morphism};
-
 import types.arena_node.{TypeId};
-
 import types.arena_ops_union.{arena_union};
 
 /// Builds a preliminary `dims`-nested `int -> ... -> val_ty` morphism type.

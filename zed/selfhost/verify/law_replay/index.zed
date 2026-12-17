@@ -7,9 +7,7 @@
 //! (`verify.law_replay.{index_batch,index_emit}`).
 
 import span.types.{Span};
-
 import verify.law_replay.index_batch.{ReplayBatch, replay_batch_new};
-
 import verify.law_replay.index_core.{
   ReplayIndex,
   replay_index_build_raw,
@@ -20,17 +18,11 @@ import verify.law_replay.index_core.{
   replay_index_remap_of,
   replay_index_use_count,
 };
-
 import verify.law_replay.index_emit.{collect_prim_nodes, collect_theta_nodes, node_span, set_region_results};
-
 import verify.law_replay.purity_cache.{purity_cache_build};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ConstVal, PrimOp};
-
 import zir.keypath.{ValueKeyPath};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Builds a complete [ReplayIndex] including bottom-up `ReplayPurityCache` in $O(V + E)$ time.

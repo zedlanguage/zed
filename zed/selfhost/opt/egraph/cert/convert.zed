@@ -8,11 +8,8 @@
 //! nodes.
 
 import ds.id.{fill_ints, set_int};
-
 import opt.egraph.analysis.{EClassData, eclass_data_empty};
-
 import opt.egraph.cert.policy.{cert_guard_of_tag, cert_safety_of_tag};
-
 import opt.egraph.cert.term.{
   cert_ac_op,
   cert_bin_op,
@@ -32,7 +29,6 @@ import opt.egraph.cert.term.{
   cn_unary,
   cn_var,
 };
-
 import opt.egraph.cert.types.{
   CertEmitError,
   ce_err_egraph,
@@ -41,19 +37,12 @@ import opt.egraph.cert.types.{
   ce_err_ok,
   cert_flags_from_law_set,
 };
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_raw_node};
-
 import opt.egraph.node.{ENODE_TAG, ENode};
-
 import opt.egraph.node_limits.{eg_err_is_ok};
-
 import opt.egraph.pat.{EPAT_TAG, EPat, EPatNode, epat_node_empty};
-
 import opt.egraph.rules.{EGraphRewriteRule, ProofLawSet, rule_empty};
-
 import verify.egraph_verify.policy.{
   CertPat,
   CertPatNode,
@@ -64,9 +53,7 @@ import verify.egraph_verify.policy.{
   PatUnary,
   VerifiedCustomRule,
 };
-
 import verify.egraph_verify.term.{CertNode};
-
 import zir.arr.{OptInt, get_int};
 
 // --- Hashconsed Term Builder (`CertTermBuilder`) ---

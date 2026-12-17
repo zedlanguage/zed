@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/linalg/ast_dispatch.rs
 
 import check.linalg.ast_enter_a.{AstLinalgType, LinalgEvalCtx, ast_linalg_structured};
-
 import check.linalg.ast_unify.{tracker_record_unary_eqs};
-
 import check.linalg.ast_unify_a.{
   call_unifier_commit_and_unmap,
   call_unifier_commit_solution,
@@ -16,7 +14,6 @@ import check.linalg.ast_unify_a.{
   tracker_record_entrywise_eqs,
   tracker_record_eq,
 };
-
 import check.linalg.contraction.{
   check_dot_op,
   check_frobenius_norm_op,
@@ -26,13 +23,9 @@ import check.linalg.contraction.{
   check_norm2_op,
   check_outer,
 };
-
 import check.linalg.contraction_a.{CheckedLinalgResult, check_spec_matmul};
-
 import check.linalg.matrix_ops.{check_cholesky, check_inv_op, check_solve_op};
-
 import check.linalg.matrix_ops_a.{check_det, check_trace, check_transpose};
-
 import check.linalg.structure.{
   StructuredMatrixKind,
   closure_add,
@@ -40,31 +33,18 @@ import check.linalg.structure.{
   structured_kind_as_str,
   structured_kind_requires_square,
 };
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.shared_s1.lit.{eval_const_small_int};
-
 import check.tensor.ops_a.{EntrywiseOp, check_tensor_entrywise};
-
 import check.tensor.units_a.{TensorType};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_rank};
-
 import domains.shapes.size_expr.{size_from_int};
-
 import domains.shapes.unify.{unifier_solve, unifier_unify_size};
-
 import intern.interner as ast_it_m;
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
 
 /// Maximum unsigned 16-bit integer value (`65535`).

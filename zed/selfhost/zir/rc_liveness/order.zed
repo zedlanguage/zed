@@ -4,27 +4,16 @@
 //! `compute_region_order`, `for_each_local_producer_tree`).
 
 import zir.error.{ZirError};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.rc_liveness.topo.{local_graph, topo_sort_lex};
-
 import zir.rc_liveness.tree.{RegionTreeIndex, region_tree_top_captures};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.validate_arena.{ChildRegionRef, child_region_list};
-
 import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
-
 import ds.id.{fill_ints, set_int};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import intern.interner.{sym_id};
 
 /// Result of bottom-up region hierarchy discovery over a [ZirModule].

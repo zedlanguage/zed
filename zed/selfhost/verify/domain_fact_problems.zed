@@ -15,13 +15,9 @@ import verify.domain_fact_bounds.{
   i64_max,
   i64_min,
 };
-
 import verify.linear.{IntVarPair, LinearIneq, LinearProblem, LinearTerm, linear_ineq_from_pairs};
-
 import zir.arr.{OptInt};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{ValueId};
 
 /// Builds a single-variable inequality `coeff * x[var] <= bound`.

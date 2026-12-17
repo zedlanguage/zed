@@ -8,11 +8,8 @@
 //! `Vec::insert`; Zed keeps them as maps keyed by node handle.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Surface syntax polarity mode selected when parsing or formatting Zed source.

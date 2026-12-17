@@ -9,7 +9,6 @@
 //! explicit heap stacks for $O(|\text{nodes}|)$ traversal at any nesting depth.
 
 import zir.layout.dim.{LayoutDim, layout_dim_eq, layout_dim_one, layout_dim_zero};
-
 import intern.interner.{SymId};
 
 /// Optional interned axis or mode-group name symbol.

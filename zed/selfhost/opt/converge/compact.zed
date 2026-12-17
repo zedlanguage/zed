@@ -10,9 +10,7 @@
 //! - All side tables (`remaps`, `keypaths`, `ddg_ranks`, `par_fork_plans`, `dag_schedules`) remain intact.
 
 import opt.laws.compact.{compact_module};
-
 import opt.laws.index_batch.{batch_new};
-
 import zir.ir.{ZirModule};
 
 /// Compacts [module] in `O(V + E)` time by removing unreachable regions, nodes, and values.

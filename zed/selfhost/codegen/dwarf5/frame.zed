@@ -12,7 +12,6 @@ import codegen.s1_core.bytes_util.{
   push_u8,
   push_uleb128,
 };
-
 import zir.ir_ids.{FuncId};
 
 /// DWARF opcode `DW_OP_call_frame_cfa` (`0x9c`) used for `DW_AT_frame_base`.

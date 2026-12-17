@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/infer_step.rs
 
 import check.match_check.{MatchCheckState};
-
 import check.s5b_core.types_base.{CheckMode, PunSite};
-
 import check.tx.{TxMark};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.expr_ops.{
   BinOp,
   CallArg,
@@ -29,9 +22,7 @@ import syntax.ast.expr_ops.{
   RecordField,
   UnaryOp,
 };
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeId};
 
 /// Enclosing function return checking context.

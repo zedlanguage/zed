@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-driver/src/agent_query_holes.rs
 
 import diag.repair.{RepairOption, repair_safety_as_str};
-
 import driver.agent_handles.{DeclEntry, extract_decl_entries};
-
 import driver.agent_json.{hash_source_hex};
-
 import driver.agent_query_holes_render.{
   HoleQueryCandidate,
   HoleQueryEntry,
@@ -20,25 +17,15 @@ import driver.agent_query_holes_render.{
   render_typed_holes_plain,
   typed_hole_kind_as_str,
 };
-
 import driver.agent_query_render.{enclosing_decl_name};
-
 import driver.s1_core.error.{DriverError, io_err, rt_err};
-
 import driver.s1_core.text.{str_cmp};
-
 import intern.interner.{interner_new};
-
 import span.source.{source_map_get, source_map_new};
-
 import span.source_file.{SourceFile};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_ty, arena_type_span};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Checker-produced typed hole record input mirroring `zed_check::TypedHoleRecord`.

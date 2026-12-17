@@ -14,7 +14,6 @@ import driver.agent_json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.s1_core.text.{dec_str, str_join};
 
 /// Canonical hole kind discriminant (`"expr"` or `"type"`).

@@ -29,9 +29,7 @@ import zir.intrinsics.{
   cpu_feat_ssse3,
   cpu_feat_wasm_simd128,
 };
-
 import zir.intrinsics_tiers.{CpuTierSpec, TargetArch};
-
 import num.int.convert.{U64_MAX};
 
 /// Required x86-64 capability bitmask for [id].

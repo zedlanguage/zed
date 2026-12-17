@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-verify/src/termination_decode.rs
 
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, reader_byte, reader_count_min, reader_offset, reader_u32v};
-
 import verify.termination.{SlotNumericWitness, TermCallEdge, TermSizeEdge, TermSizeRel};
-
 import verify.termination_decode_utf8.{read_bool, read_i64_int};
-
 import verify.termination_decode_witness.{read_numeric_witness};
 
 /// Decoded [TermSizeEdge] paired with advanced [Reader].

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-opt/src/symbolic/integral_elem.rs
 
 import num.float.{canon_f64_new};
-
 import opt.symbolic.arena.{
   SymArena,
   sym_add,
@@ -20,13 +19,9 @@ import opt.symbolic.arena.{
   sym_sub,
   sym_var,
 };
-
 import opt.symbolic.integral_elem.{classify_elem_integral, integrate_sum_terms};
-
 import opt.symbolic.integral_elem_eval.{const_i64, depends_on_var, eval_f64, is_one_node, is_zero_node};
-
 import opt.symbolic.integral_elem_rules.{elem_int_is_ok};
-
 import opt.symbolic.types.{carrier_f64, carrier_int, work_budget_default};
 
 /// Probe point for numerical antiderivative verification (`1.5`).

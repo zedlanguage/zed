@@ -3,19 +3,12 @@
 //! Mirrors: crates/zedc/src/info_and_test/hardening.rs (boundary sample & target discovery half).
 
 import diag.text_util.{diag_int_dec};
-
 import domains.interval.{iv_hi, iv_lo};
-
 import domains.product.{IntDomain, idom_top};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty};
-
 import syntax.ast.ids.{DeclId, TypeId};
-
 import zedc.core.text.{str_join};
-
 import zedc.doc_commands.{unwrap_annotated_id};
 
 /// Maximum deterministic boundary combinations probed per function (`MAX_BOUNDARY_COMBOS_PER_FN = 16`).

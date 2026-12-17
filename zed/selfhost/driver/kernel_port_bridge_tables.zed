@@ -10,9 +10,7 @@ import driver.kernel_port_bridge_ring.{
   bridge_queue_push,
   bridge_run_exp_retry,
 };
-
 import rt.port_policy.{PolicyErr, deadline_at_ns, deadline_check, manual_clock_new, policy_sat_sub_u64};
-
 import rt.port_policy_breaker.{
   CircuitBreaker,
   circuit_breaker_allow_request,
@@ -20,13 +18,9 @@ import rt.port_policy_breaker.{
   circuit_breaker_record_failure,
   circuit_breaker_record_success,
 };
-
 import rt.port_policy_hedge.{HedgeLegResult, HedgePolicy, hedge_policy_execute_raced};
-
 import rt.port_types.{CommitStrength, OverflowPolicy};
-
 import rt.word.{word_as_int, word_int};
-
 import rt.word_atoms.{u32_max, u64_max};
 
 /// One staged write inside an open KV [RtStoreTxn].

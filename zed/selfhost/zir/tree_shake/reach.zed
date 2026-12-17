@@ -4,17 +4,11 @@
 //! `walk_region_worklist`, `push_child_regions`, `checked_region_slice`)
 
 import zir.error.{ZirError};
-
 import zir.ir.{Region, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.tree_shake.reach_callees.{build_extra_callees, build_region_patch_callees, check_table_invariants};
-
 import zir.tree_shake.types.{Reachability, TreeShakeRoots};
-
 import ds.id.{fill_bools, set_bool};
 
 /// Flat worklist state threaded through iterative reachability marking (avoids nested struct RC barriers).

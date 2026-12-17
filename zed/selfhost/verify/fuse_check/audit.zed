@@ -4,45 +4,27 @@
 //! `audit_alias`; the linear hashing checks live in `audit_hash`.
 
 import ds.id.{fill_bools, ints_eq, set_bool};
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{FusionCert, RewriteStep};
-
 import verify.codec_int.{arr_is_strictly_ascending};
-
 import verify.fuse_check.audit_alias.{check_forged_unique_aliases};
-
 import verify.fuse_check.audit_hash.{
   check_fused_theta_identity_linear,
   check_uninvolved_funcs_linear,
   map_regions_to_funcs,
 };
-
 import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.guards.{first_impure_node};
-
 import verify.fuse_check.index_base.{collect_child_regions};
-
 import verify.fuse_check.replay_base.{ReplayedFusion};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_verify.{verify_rc_balance};
 
 /// Validates the producer, consumer, and `step.matched` node sets against [before].

@@ -13,15 +13,10 @@ import zir.ad_jvp.shared.{
   join_scalar_tangent_ty,
   scalar_carrier_to_zir_type,
 };
-
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ad_vjp.builder.{vb_emit_prim_ty};
-
 import zir.ad_jvp.zero.{is_positive_finite_const};
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   CotanVal,
@@ -30,11 +25,8 @@ import zir.ad_vjp.cotan.{
   cotan_map_get,
   materialize_cotan,
 };
-
 import zir.ad_vjp.state.{RevCtx, VjpState};
-
 import zir.ad_vjp.types.{MalformedOpErr, VjpCheckRes, VjpError, vjp_config_not_diff_atom};
-
 import span.types.{Span};
 
 /// Shared context passed to scalar arithmetic reverse adjoint emitters.

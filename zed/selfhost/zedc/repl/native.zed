@@ -3,11 +3,8 @@
 //! Mirrors: crates/zedc/src/repl/native.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.model.{diag_error};
-
 import diag.render_text.{render_plain};
-
 import span.source.{SourceMap};
-
 import span.types.{Span};
 
 /// Evaluated native result returned by `repl::native::call`.

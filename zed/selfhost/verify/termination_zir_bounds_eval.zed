@@ -8,17 +8,11 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_bounds.rs
 
 import verify.linear.{LinearIneq, LinearTerm, linear_ineq_default};
-
 import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
-
 import zir.arr.{get_int};
-
 import verify.termination.{OptIntVal};
-
 import verify.termination_zir_ineq.{CoeffEntry, FlatArg};
-
 import verify.termination_zir_ineq_ext.{VarTarget};
-
 import verify.termination_zir_walk_types.{ZirCallSite};
 
 /// One `((member, param), bound)` entry in an SCC candidate bound table.

@@ -8,37 +8,21 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_region.rs.
 
 import zir.facts.{edge_fact_unknown};
-
 import intern.interner.{SymId};
-
 import zir.ir.{Node, Region, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
-
 import zir.ad_vjp.builder.{vb_emit_const, vb_emit_prim, vb_expect_1};
-
 import zir.ad_vjp.cotan.{CotanMap, cotan_map_add_contrib, cotan_map_get_with_ty};
-
 import zir.ad_vjp.ctrl_apply.{FwdStepRes, fwd_apply, fwd_lambda, rev_apply, rev_invoke_pullback};
-
 import zir.ad_vjp.ctrl_clone_scan.{check_node_purity};
-
 import zir.ad_vjp.ctrl_flow.{fwd_else_handle, fwd_gamma, vjp_primal_zir_type};
-
 import zir.ad_vjp.maps.{ValListMap};
-
 import zir.ad_vjp.op_ctx.{PrimVjpCtx, VjpCotanRes};
-
 import zir.ad_vjp.state.{FwdRegionState, RevCtx, VjpState, fwd_primal, fwd_record_primal, vjp_orig_ty};
-
 import zir.ad_vjp.struct_ops.{emit_prim_vjp, validate_prim_supported};
-
 import zir.ad_vjp.theta.{fwd_theta, rev_theta};
-
 import zir.ad_vjp.types.{ImpurePortErr, MalformedOpErr, VjpError, vjp_config_not_diff_atom};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{slice_ints};
 
 /// Result of [run_forward_nodes] pairing updated state, forward state, and return `Span`.

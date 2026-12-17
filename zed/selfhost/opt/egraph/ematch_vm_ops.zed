@@ -10,21 +10,13 @@
 //! drops a distinct hit. Complexity: $O(N)$ to build the index; $O(1)$ amortized per hit insertion.
 
 import opt.egraph.analysis.{EClassData, eclass_data_empty};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_map.{enmap_get, enmap_insert, enmap_new};
-
 import opt.egraph.ematch.{ROOT_FILTER_TAG, RootFilter, rf_from_node, rf_to_key};
-
 import opt.egraph.node.{ENode, enode_empty};
-
 import opt.egraph.node_ops.{enode_canonicalize_imm};
-
 import ds.id.{fill_bools, ints_eq, set_bool};
-
 import ds.union_find.{uf_find_immutable};
-
 import zir.arr.{get_int};
 
 /// FNV-1a 64-bit offset basis (`0xcbf2_9ce4_8422_2325`, exceeds `i64::MAX`).

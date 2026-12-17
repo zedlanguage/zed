@@ -5,9 +5,7 @@
 //! version (`1`), `u8` kind tag, then the tagged payload with exact EOF checking.
 
 import hash.digest.{Digest};
-
 import verify.cert.{AlgebraLawId, BuilderKind, DomainFactKind, LinearWitness, StepJustification, VerifyCert};
-
 import verify.cert_codec_enc.{
   builder_tag,
   cert_magic,
@@ -23,15 +21,10 @@ import verify.cert_codec_enc.{
   write_cert_header,
   write_linear,
 };
-
 import verify.cert_decode.{read_verify_cert};
-
 import verify.cert_decode_linear.{read_linear_witness};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, Writer, reader_finish, reader_header, reader_new};
-
 import verify.linear.{VarDomain};
 
 /// Result of [read_cert_header]: either the advanced [Reader] or a [CertError].

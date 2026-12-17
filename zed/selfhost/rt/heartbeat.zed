@@ -7,7 +7,6 @@ import rt.heartbeat_clock.{
   heartbeat_config_manual,
   heartbeat_config_with_workers,
 };
-
 import rt.heartbeat_pool.{
   HeartbeatScheduler,
   PoolState,

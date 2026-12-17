@@ -11,9 +11,7 @@
 //!   via prefix-suffix product arrays in $O(d)$ multiplications.
 
 import opt.newton_fix.poly.{PolyExpr, PolySystem, PolyTerm, PolyVar, empty_poly_term, poly_expr_new};
-
 import opt.newton_fix.semiring.{SemiVal, SemiringKind};
-
 import opt.newton_fix.semiring_ops.{
   fill_semi,
   get_semi,
@@ -24,7 +22,6 @@ import opt.newton_fix.semiring_ops.{
   semi_zero,
   set_semi,
 };
-
 import zir.arr.{get_int};
 
 /// Evaluates monomial [term] with omitted variables interpreted as semiring zero.

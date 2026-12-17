@@ -3,7 +3,6 @@
 //! and RFC 6455 WebSocket upgrade + room broadcast (`zed/lib/net/http_arena.zed`, `PortCaps = []`).
 
 import net.grpc.{grpc_handle_h2_call};
-
 import net.http1.{
   http1_find_header,
   http1_parse_pipeline,
@@ -11,7 +10,6 @@ import net.http1.{
   http1_request_body,
   http1_serialize_response,
 };
-
 import net.http2.{
   H2Conn,
   H2Frame,
@@ -23,9 +21,7 @@ import net.http2.{
   h2_encode_response,
   h2_has_preface,
 };
-
 import net.http3.{QpackTable, h3_decode_message_quic, h3_encode_message_quic};
-
 import net.http_arena_endpoints.{
   ArenaDb,
   arena_db_new,
@@ -35,7 +31,6 @@ import net.http_arena_endpoints.{
   arena_router,
   arena_static_files,
 };
-
 import net.http_types.{
   ByteSpan,
   HttpHeader,
@@ -47,9 +42,7 @@ import net.http_types.{
   http_span_eq_str,
   http_str_bytes,
 };
-
 import net.router.{Router, StaticEntry, router_method_id};
-
 import net.websocket.{
   WS_BINARY,
   WS_CLOSE,

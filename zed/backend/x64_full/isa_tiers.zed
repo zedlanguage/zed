@@ -6,7 +6,6 @@
 //! verbatim without translation. Pure module (`PortCaps = []`).
 
 import bytes_util.{EXT_OP};
-
 import inst.{OP, X64Inst, evex_inst_ll};
 
 /// x86-64 CPUID feature bitmasks (baseline through AVX-512/GFNI/VAES/VPCLMULQDQ).

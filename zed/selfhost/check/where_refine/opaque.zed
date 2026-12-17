@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/where_refine/opaque.rs
 
 import check.where_refine.opaque_hash.{OpaqueAtomId, compute_opaque_atom_id, derive_outer_bound};
-
 import check.where_refine.predicate.{WhereExpr};
-
 import hash.hasher.{hasher_with_domain};
-
 import intern.interner.{StringInterner, SymId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Upper cap on canonical DNF clauses before collapsing to one opaque digest atom.

@@ -5,63 +5,41 @@
 //! Mirrors: crates/zed-check/src/gen.rs
 
 import check.effects.dead_types.{DeadBranchTable};
-
 import check.gen.boundary.{
   boundary_check_multi_dim_collisions,
   check_1d_boundary_collisions,
   check_1d_boundary_coverage,
   check_multi_dim_boundaries,
 };
-
 import check.gen.bounds_prop.{
   infer_2d_family_retention,
   infer_indexed_key_interval_in_env,
   infer_loop_step_var_interval,
 };
-
 import check.gen.checkpoint.{BreakDagInput, compute_break_checkpoints};
-
 import check.gen.disjoint.{check_piecewise_disjointness, check_piecewise_disjointness_paths};
-
 import check.gen.disjoint_ast.{extract_piecewise_domain, find_non_key_mut_calls};
-
 import check.gen.dot_loop.{loop_summary};
-
 import check.gen.facet_check.{
   check_with_bound_facet,
   finish_read_facet,
   is_loop_facet_receiver,
   validate_gen_stmt_scope,
 };
-
 import check.gen.for_check.{bind_for_gen_vars, collect_stop_lists, finalize_for_body};
-
 import check.gen.indexed_piecewise.{flush_scope_piecewise_families, materialize_dirty_family};
-
 import check.gen.indexed_top.{check_top_level_indexed_defs};
-
 import check.gen.loop_check.{finalize_loop_body, prepare_loop_init_state};
-
 import check.gen.must_assign.{analyze_must_assign};
-
 import check.gen.presburger.{synthesize_loop_step_count};
-
 import check.gen.retention.{infer_retention_windows, validate_bound_facet};
-
 import check.gen.single_write.{check_unit_single_write};
-
 import check.gen.state.{GenTable, gen_table_new};
-
 import check.gen.types.{GenLoopPlan, IndexedDefKey, IndexedDefPlan, indexed_def_key_pair};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, rv_decl_def};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_count, arena_expr};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Records the enclosing binding name `sim` when checking `sim = loop { ... };`.

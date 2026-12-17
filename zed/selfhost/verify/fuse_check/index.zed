@@ -5,7 +5,6 @@
 //! cleanly with zero circular module imports.
 
 import span.types.{Span};
-
 import verify.fuse_check.index_base.{
   VerifyIndexCore,
   collect_child_regions,
@@ -24,7 +23,6 @@ import verify.fuse_check.index_base.{
   set_region_results,
   verify_index_core_build,
 };
-
 import verify.fuse_check.index_edits.{
   CreateRegionOut,
   EditBatch,
@@ -41,17 +39,11 @@ import verify.fuse_check.index_edits.{
   edit_batch_resolve,
   edit_batch_substitute,
 };
-
 import verify.fuse_check.purity_cache.{VerifyPurityCache, verify_purity_cache_build};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{RegionKind, ZirModule};
-
 import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Read-only `O(V + E)` structural index built once over a validated `ZirModule`.

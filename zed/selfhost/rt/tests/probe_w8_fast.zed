@@ -1,9 +1,7 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.map_fast.{flat_map_empty, flat_map_get, flat_map_insert, flat_map_remove};
-
 import rt.word.{Word, word_as_int, word_int, word_unit};
-
 import rt.word_small.{
   word_small_byte_at,
   word_small_bytes,

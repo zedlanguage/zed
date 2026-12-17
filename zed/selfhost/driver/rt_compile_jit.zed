@@ -14,15 +14,10 @@ import driver.rt_compile_jit.invoke.{
   splice_unspecialized_args,
   verify_host_target,
 };
-
 import driver.rt_compile_jit.surface.{parse_and_admit_compile_expr};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import zir.arr.{get_str};
-
 import zir.ir_ids.{FuncId};
 
 /// Fail-closed errors returned by [RtJitEngine] (`zed_driver::RtJitError`).

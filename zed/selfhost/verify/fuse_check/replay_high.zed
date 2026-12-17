@@ -6,9 +6,7 @@
 //! form an import cycle.
 
 import span.types.{Span};
-
 import verify.fuse_check.analyze_types.{HighNode};
-
 import verify.fuse_check.emit_core.{
   SourceIter,
   emit_guarded_theta,
@@ -16,23 +14,16 @@ import verify.fuse_check.emit_core.{
   emit_source_setup,
   source_kind_of,
 };
-
 import verify.fuse_check.emit_stages.{emit_pipeline_body};
-
 import verify.fuse_check.emit_stages_base.{HighDiscardStage, HighReindexStage};
-
 import verify.fuse_check.emit_terminal.{GroupTerminalSpec, ScanTerminalSpec, TerminalBuilder};
-
 import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.guards_algebra.{
   layout_flags_merge,
   reindex_is_strictly_order_preserving,
   remap_layout_flags,
 };
-
 import verify.fuse_check.index.{VerifyIndex, index_node_span};
-
 import verify.fuse_check.index_edits.{
   EditBatch,
   edit_batch_emit_prim,
@@ -40,15 +31,10 @@ import verify.fuse_check.index_edits.{
   edit_batch_resolve,
   edit_batch_substitute,
 };
-
 import verify.fuse_check.replay_base.{VertEmitOut, VerticalChain, mark_all_dead, slot_unique_flags};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Prepared High-ZIR consumer state mirroring the Rust `PreparedHigh` tuple.

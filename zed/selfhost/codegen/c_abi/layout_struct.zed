@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/layout_struct.rs
 
 import codegen.c_abi.error.{CLayoutError};
-
 import codegen.c_abi.prim.{c_prim_name};
-
 import codegen.c_abi.target.{
   AbiStandard,
   TargetAbiSpec,
@@ -14,7 +12,6 @@ import codegen.c_abi.target.{
   is_valid_alignment,
   target_int_prim_bits,
 };
-
 import codegen.c_abi.types.{
   BitFieldPlacement,
   CFieldDef,
@@ -28,7 +25,6 @@ import codegen.c_abi.types.{
   TypeLayout,
   c_type_arena_get,
 };
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Active MSVC bit-field storage unit tracker.

@@ -5,15 +5,10 @@
 //! Explicit `.to(t)` planning lives in `convert_explicit.zed`.
 
 import domains.units.base_exp.{bexp_one, bexp_rational_ratio_to};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_num.{int_to_dec};
-
 import domains.units.ext_rat.{rat_add, rat_from_int, rat_is_int, rat_mul};
-
 import domains.units.registry.{UnitRegistry};
-
 import domains.units.types.{
   Unit,
   opt_sym_eq,
@@ -22,11 +17,8 @@ import domains.units.types.{
   unit_is_log,
   unit_is_point,
 };
-
 import domains.units_affine.convert_apply.{apply_conversion};
-
 import domains.units_affine.convert_explicit.{plan_explicit_conversion};
-
 import domains.units_affine.convert_types.{
   ConversionPlan,
   RescalePlan,
@@ -35,9 +27,7 @@ import domains.units_affine.convert_types.{
   describe_irrational_factor,
   rescale_identity,
 };
-
 import domains.units_affine.print_core.{print_canonical_base_form};
-
 import domains.units_affine.types.{NumericKind, OptConstVal, opt_cval_none, opt_cval_some};
 
 /// Plans compile-time constant folding for an implicit `int` argument rescale (`§4.7`), succeeding with zero

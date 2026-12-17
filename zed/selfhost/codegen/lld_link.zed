@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/lld_link.rs
 
 import codegen.obj_emit.{AotObject};
-
 import codegen.rt_archive.{RuntimeArchive, RuntimeArchiveConfig, runtime_archive_config_default};
-
 import codegen.s2_core.bits.{str_starts_with};
-
 import codegen.s2_core.error.{LinkerKind};
 
 /// Configuration for `plan_link_executable`.

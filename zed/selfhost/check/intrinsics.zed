@@ -11,29 +11,17 @@ import check.intrinsics.query_walk.{
   parse_intrinsic_id_arg,
   walk_decl_target_queries,
 };
-
 import check.s5b_core.env.{TypeEnv, TypedUnit, env_push_diag};
-
 import check.s5b_core.types_base.{IntrinsicCheckConfig};
-
 import diag.model.{DiagDoc, diag_error};
-
 import ds.id.{int_to_str};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import zir.intrinsics.{
   IntrinsicId,
   IntrinsicTy,
@@ -41,9 +29,7 @@ import zir.intrinsics.{
   intrinsic_canonical_name,
   intrinsic_signature,
 };
-
 import zir.intrinsics_tiers.{CpuTierSpec};
-
 import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
 
 /// Iteratively returns `true` iff [expr_id] is a boolean condition querying `target::has_intrinsic`.

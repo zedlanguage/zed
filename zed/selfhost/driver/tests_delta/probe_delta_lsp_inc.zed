@@ -4,50 +4,32 @@
 //! Shard F4 pure-Zed LSP/incremental/query probe suite.
 
 import driver.agent_edit_member.{def_matches_selector};
-
 import driver.agent_query_holes.{format_typed_holes_json, query_typed_holes_parsed};
-
 import driver.agent_query_sem.{DefEffectFlags, def_effects_is_pure};
-
 import driver.agent_query_ws.{strip_unit_mangle};
-
 import driver.dirty_cone.{cone_node_spec_sentinel};
-
 import driver.dirty_cone.graph.{dirty_cone_graph_new};
-
 import driver.dirty_cone.replay.{replay_log_new, replay_log_verify_chain};
-
 import driver.incremental_session.{
   incremental_session_apply_edits,
   incremental_session_from_units,
   incremental_session_unit_count,
 };
-
 import driver.incremental_session_eval.{IncrementalUnitInput};
-
 import driver.incremental_session_graph.{incremental_session_config_default};
-
 import driver.incremental_session_symbol.{per_symbol_state_new};
-
 import driver.lsp_session.{
   lsp_session_apply_unit_edit,
   lsp_session_new,
   lsp_session_open_unit,
   lsp_session_open_unit_count,
 };
-
 import driver.lsp_session.completion_dot.{extract_dot_member_prefix};
-
 import driver.lsp_session.member_spans.{MemberSpanSite};
-
 import driver.lsp_session.types.{lsp_session_config_default};
-
 import intern.interner.{interner_new};
-
 import resolve.model.{DefId};
-
 import driver.watch_probe.{evaluate_watch_probes, extract_watch_probes};
-
 import driver.watch_probe_types.{watch_probe_cache_new};
 
 /// Probes `lsp_session`, `watch_probe`, `incremental_session`, `dirty_cone.replay`, `agent_query_holes`,

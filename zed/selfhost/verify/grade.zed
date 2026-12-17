@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-verify/src/lib.rs (`Grade`, `VerifyError`, `verify_hash_chain`).
 
 import hash.digest.{Digest, digest_eq};
-
 import zir.error.{ZirError};
-
 import zir.rc_plan.{ZirGraph, zir_graph_content_address, zir_graph_validate};
 
 /// Strength of evidence backing a compiler obligation.

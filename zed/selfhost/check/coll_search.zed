@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/coll_search.rs
 
 import check.coll_corpus.facets_peek.{corpus_wrap_atoms};
-
 import check.diag.{invalid_op_diag};
-
 import check.env.{type_env_push_diag};
-
 import check.order.check_helpers.{extract_order_coll_shape};
-
 import check.s5a_core.types.{TypeEnv};
-
 import check.shared_s1.typed_ctx.{CollShape};
-
 import domains.interval.{iv_as_singleton, iv_lo};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_array, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{is_subtype};
 
 /// Canonical key-extraction strategy for Wave Q2 collection searches and extrema.

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract_body.rs
 
 import codegen.loop_gen_body.{is_safe_const_divisor};
-
 import codegen.proof_opts.{ModuleOptPlan, module_opt_repr};
-
 import codegen.wavefront_tiled.extract_body_ops.{
   BodyLowerState,
   PARAM_COL,
@@ -29,7 +27,6 @@ import codegen.wavefront_tiled.extract_body_ops.{
   wf_with_flags,
   wf_with_memo,
 };
-
 import codegen.wavefront_tiled.extract_norm.{
   is_var_minus_one_aliased,
   resolve_alias,
@@ -37,11 +34,8 @@ import codegen.wavefront_tiled.extract_norm.{
   wf_const_int,
   wf_prim_node,
 };
-
 import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId, PrimOp};
 
 /// Supported scalar operators inside an extracted 2D wavefront recurrence body (`WaveBodyOp`).

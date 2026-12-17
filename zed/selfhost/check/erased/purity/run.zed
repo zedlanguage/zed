@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-check/src/erased/purity/run.rs
 
 import check.erased.index.{is_builtin_impure_name};
-
 import check.erased.model.{erased_sym_str};
-
 import check.erased.purity.scan.{push_non_block_children, push_stmt_body_exprs};
-
 import check.erased.type_scope.{FlattenedStructField};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// ASCII byte for apostrophe/prime (`'`).

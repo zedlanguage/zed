@@ -9,9 +9,7 @@
 //! `memo_store`.
 
 import ds.id.{fill_ints, set_int, u32_max};
-
 import syntax.peg.compile_types.{RuleId};
-
 import syntax.peg.engine_types.{MemoEntry, memo_entry_default};
 
 /// Sparse `(pos, rule) -> MemoEntry` table plus a sparse `pos -> version` table.

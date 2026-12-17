@@ -7,29 +7,17 @@
 //! single monotone reverse-dependency propagation over a flat CSR graph.
 
 import zir.error.{ZirError};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_inputs, zir_region_pool_slice};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.prim_meta.{prim_consumes_slot};
-
 import zir.rc_borrow_ctx.{borrow_solve_must_own};
-
 import zir.rc_borrow_init.{borrow_value_needs_rc};
-
 import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_plan.{OwnershipMode};
-
 import ds.bitset.{BitSet, bitset_contains};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import intern.interner.{sym_id};
 
 /// Inferred Perceus ownership modes for every function, region, and node slot.

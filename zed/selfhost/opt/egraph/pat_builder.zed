@@ -22,11 +22,8 @@ import opt.egraph.pat.{
   epat_node_unary,
   epat_node_var,
 };
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import num.rat.{Rat};
 
 // --- Ergonomic Builder (`EPatBuilder`) ---

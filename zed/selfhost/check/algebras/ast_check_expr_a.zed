@@ -7,11 +7,8 @@ import check.algebras.ast_check_calls_a.{
   has_reals_atom_arg,
   is_recognized_algebra_fn,
 };
-
 import check.algebras.ast_check_ops.{finish_pow, finish_reduce};
-
 import check.algebras.ast_check_walk.{collect_container_children, lower_ast_algebra_type};
-
 import check.algebras.ast_check_walk_a.{
   AstBindingType,
   EvalStep,
@@ -21,23 +18,14 @@ import check.algebras.ast_check_walk_a.{
   ctx_record_alg_result,
   extract_str_arg,
 };
-
 import check.algebras.model.{AlgebraBinOp, alg_type_real};
-
 import check.algebras.ops_a.{check_algebra_binary};
-
 import check.shared_s1.effects.{unwrap_decl_id};
-
 import check.shared_s1.lit.{eval_const_small_int};
-
 import domains.interval.{iv_singleton, iv_top};
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -47,17 +35,11 @@ import syntax.ast.{
   arena_stmt,
   arena_stmt_span,
 };
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, Param};
-
 import syntax.ast.gen_keys.{BoundaryItem};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Local alias for AST `StringInterner`.

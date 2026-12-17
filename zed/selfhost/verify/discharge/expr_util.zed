@@ -5,7 +5,6 @@
 //! helpers live in `verify.discharge.expr_domain` and `verify.discharge.expr_mat`.
 
 import intern.interner.{SymId, sym_id};
-
 import verify.discharge.expr_ops.{
   ExprEnv,
   OptProofExpr,
@@ -20,15 +19,10 @@ import verify.discharge.expr_ops.{
   pe_let,
   pe_unary,
 };
-
 import verify.discharge.lattice.{ObligationGrade};
-
 import verify.discharge.types.{CounterexampleWitness, OptProofTerm, StructuralRefusal};
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
-
 import verify.proof_kernel.hash.{collect_free_vars};
-
 import zir.arr.{contains_int, sort_ints};
 
 /// Payload for `#roProved` carrying the achieved grade and optional witness term.

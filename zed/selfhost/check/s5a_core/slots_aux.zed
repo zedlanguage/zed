@@ -2,13 +2,9 @@
 //! (`s5a_core.slots_aux`).
 
 import check.arrow_names.{E_UNKNOWN_ARG};
-
 import check.s5a_core.arr.{s5a_edit_distance_small, s5a_join_strs};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
 
 /// Builds `E_UNKNOWN_ARG` with bounded-Levenshtein "did you mean" parameter hint.

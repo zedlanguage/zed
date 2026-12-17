@@ -2,11 +2,8 @@
 //! validator for `zed/backend/wasm_full/lower.zed` (`PortCaps = []`).
 
 import consts.{WASM_FRAME, WASM_VAL};
-
 import leb128.{get_byte, set_byte};
-
 import lower_ir.{LowerErr, ZIR_OP, ZirFunc, ZirModule, zb_finish, zb_new};
-
 import sections.{BLOCK_VOID, VAL_F64, VAL_I32, VAL_I64};
 
 /// Mutable Low-ZIR abstract stack & 1-bit `#secret` taint state.

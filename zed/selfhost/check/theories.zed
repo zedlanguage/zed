@@ -11,7 +11,6 @@ import check.theories.catalog.{
   ordered_set_theory,
   semigroup_theory,
 };
-
 import check.theories.chain.{
   ChainDerivation,
   LawHeadIndex,
@@ -19,9 +18,7 @@ import check.theories.chain.{
   law_head_index_build,
   verify_chain_derivation,
 };
-
 import check.theories.chain_step_law.{CHAIN_DERIVATION_HASH_TAG, ChainLinkKind, ChainRelation, ChainStep};
-
 import check.theories.error.{
   E_CHAIN_INVALID_STEP,
   E_MODEL_MISSING_MEMBER,
@@ -38,13 +35,9 @@ import check.theories.error.{
   E_THEORY_UNKNOWN_BASE,
   TheoryError,
 };
-
 import check.theories.expr.{TheoryBinOp, TheoryExpr, TheoryPathStep, TheoryUnOp, TheoryVal};
-
 import check.theories.expr_subst.{THEORY_EXPR_HASH_TAG, collect_free_vars, expr_digest, subst_expr};
-
 import check.theories.hash.{THEORY_INTERFACE_HASH_TAG};
-
 import check.theories.model.{
   ArrowRequirement,
   CallerProofBoundary,
@@ -66,9 +59,7 @@ import check.theories.model.{
   TheoryPredicateSpec,
   theory_grade_is_proof_grade,
 };
-
 import check.theories.norm_sort.{normalize_comm_monoid_expr};
-
 import check.theories.ops_morph.{
   ElaboratedTheoryOp,
   TheoryParamBinding,
@@ -76,11 +67,8 @@ import check.theories.ops_morph.{
   check_theory_morphism,
   elaborate_theory_op,
 };
-
 import check.theories.ops_morph_checks.{TheoryMorphismSpec, VerifiedMorphism};
-
 import check.theories.quality.{StatementQualityReport, VacuousLawFinding, analyze_statement_quality};
-
 import check.theories.registry.{TheoryRegistry, theory_registry_new, theory_registry_register};
 
 /// Summary verifying core `check.theories.*` surfaces are transitively linked.

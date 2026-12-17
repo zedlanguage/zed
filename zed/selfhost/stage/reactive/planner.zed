@@ -14,20 +14,15 @@ import stage.core_arr.{
   sat_sub_u64,
   u64_max,
 };
-
 import stage.reactive.cost.{
   estimate_code_bytes,
   estimate_domain_card,
   estimate_value_bytes,
   max_finite_lut_card,
 };
-
 import stage.reactive.effects.{is_fallible_node};
-
 import stage.reactive.hash.{compute_plan_digest};
-
 import stage.reactive.lattice.{LatticeAnalysis, analyze_lattice};
-
 import stage.reactive.memo_plan.{
   MemoCandidate,
   admit_memo_knapsack,
@@ -35,7 +30,6 @@ import stage.reactive.memo_plan.{
   set_action,
   stage_memo_candidate,
 };
-
 import stage.reactive.model.{
   ChangeStratum,
   ReactiveAction,
@@ -48,13 +42,9 @@ import stage.reactive.model.{
   stratum_eq,
   stratum_is_hot_path,
 };
-
 import stage.reactive.seed.{get_stratum};
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
 
 /// Mutable accounting state across Rules 1–4.

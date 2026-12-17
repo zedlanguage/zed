@@ -6,23 +6,14 @@
 //! `MustRead` bindings upon every tracked scope exit.
 
 import resolve.deps.arr.{get_bool, get_int, set_bool_at, set_int_at};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve};
-
 import resolve.deps.text.{str_starts_with_byte};
-
 import resolve.model.{DefId, OverloadSetId, Resolution, ScopeKind};
-
 import resolve.model_err.{ErrUnusedBinding};
-
 import resolve.overload.{overload_list_slice};
-
 import resolve.overload_arena.{overload_entry_chains};
-
 import resolve.scopes_core.{env_enter_scope, env_exit_scope, env_get_def};
-
 import resolve.walk_ctx.{WalkCtx, grow_ints};
-
 import span.types.{Span};
 
 local WU_UNDERSCORE = 95;

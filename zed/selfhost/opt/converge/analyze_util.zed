@@ -10,9 +10,7 @@
 //!   `Int::to_i64`.
 
 import num.int.{I64_MAX, I64_MIN};
-
 import opt.converge.types.{ArgSlot};
-
 import opt.laws.op_mask.{
   default_else_arm,
   edge_fact_of,
@@ -22,13 +20,9 @@ import opt.laws.op_mask.{
   region_slice_arr,
   zir_type_eq,
 };
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region, default_value_def};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal, ElseArm, NodeKind, PrimOp};
 
 /// Bitflag indicating an active `#outOfBounds` guard (`1`).

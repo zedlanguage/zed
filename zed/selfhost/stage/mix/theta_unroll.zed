@@ -5,15 +5,10 @@
 //! Mirrors: crates/zed-stage/src/mix/theta_unroll.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import span.types.{Span};
-
 import stage.bta.types.{bta_summary_node_bta};
-
 import stage.core_arr.{get_int_or};
-
 import stage.core_const.{const_to_edge_fact};
-
 import stage.core_topo.{param_specs_for};
-
 import stage.mix.env.{
   eng_bind_entry,
   eng_create_mapped_region,
@@ -28,7 +23,6 @@ import stage.mix.env.{
   eng_topo_nodes,
   eng_undo_mark,
 };
-
 import stage.mix.types.{
   GammaFinish,
   MixEngine,
@@ -38,17 +32,11 @@ import stage.mix.types.{
   mix_budget_charge_work,
   mix_region_work_normal,
 };
-
 import zir.builder.{ParamSpec, builder_create_region, builder_set_region_results};
-
 import zir.builder_emit.{builder_emit_const, builder_emit_load_param};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Region};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal};
 
 /// Dispatches a `#theta` loop node into static unrolling or residual loop emission.

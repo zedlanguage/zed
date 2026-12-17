@@ -7,7 +7,6 @@
 //! with optional `@approx` `FPTaylor` error bounds.
 
 import hash.digest.{Digest};
-
 import opt.ml_view.{
   AccSlot,
   MlView,
@@ -22,19 +21,12 @@ import opt.ml_view.{
   ml_view_theta_depth,
   ml_view_thetas,
 };
-
 import opt.ml_view_loops.{ml_view_accumulators, ml_view_is_index};
-
 import opt.quant_gemm_fuse.bound.{QuantErrorBound, QuantFuseConfig, block_error_bound};
-
 import zir.arr.{get_int};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ml_kernel.{
   KernelShape,
   QUANT_PLAN_TAG,
@@ -46,7 +38,6 @@ import zir.ml_kernel.{
   quant_kernel_plan_digest,
   quant_kernel_plan_validate,
 };
-
 import zir.validate.{validate_module};
 
 /// Optional certified per-block error bound.

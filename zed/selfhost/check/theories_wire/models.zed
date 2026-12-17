@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/theories_wire/models.rs
 
 import check.theories.error.{E_THEORY_UNKNOWN_BASE, theory_error_to_diag};
-
 import check.theories.expr_subst.{expr_digest};
-
 import check.theories.model.{
   ArrowRequirement,
   CarrierAxiomRefuted,
@@ -19,19 +17,14 @@ import check.theories.model.{
   TheoryId,
   TheoryLaw,
 };
-
 import check.theories.registry.{
   theory_registry_check_model,
   theory_registry_expanded,
   theory_registry_lookup_by_name,
 };
-
 import check.theories_wire.lower.{ast_expr_to_theory_expr};
-
 import check.theories_wire.lower_inline.{ModelOpBody};
-
 import check.theories_wire.poly.{verify_model_law_concrete};
-
 import check.theories_wire.types.{
   TheoriesWireSummary,
   WiredModelEntry,
@@ -41,29 +34,17 @@ import check.theories_wire.types.{
   lower_op_arrows,
   peel_decl_annots,
 };
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{diag_error};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.expr_ops.{Param, RecordField};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Maps surface carrier name to a semantic `TypeId`.

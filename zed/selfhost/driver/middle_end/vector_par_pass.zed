@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-driver/src/middle_end/vector_par_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import diag.model.{DiagDoc, diag_remark, diag_with_note};
-
 import driver.ddg_emit.{emit_module_ddg_ranks};
-
 import driver.middle_end.guard.{MiddleEndReport, ensure_proved_grade};
-
 import driver.middle_end.vector_par_helpers as helpers;
-
 import driver.middle_end.vector_par_types.{
   AlgebraicCarrier,
   BilinearLoweringDecision,
@@ -31,29 +27,17 @@ import driver.middle_end.vector_par_types.{
   fork_plan_config_default,
   placement_profile_multicore_cpu,
 };
-
 import driver.remarks.{RemarkFilter};
-
 import driver.s1_core.error.{driver_error_display};
-
 import driver.s2_core.types.{DriverError};
-
 import hash.hasher.{hasher_with_domain};
-
 import intern.interner.{StringInterner};
-
 import resolve.deps.text.{int_to_str};
-
 import span.types.{Span};
-
 import verify.bilinear.{verify_bilinear_cert};
-
 import verify.bilinear.types.{BilinearCert};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.arr.{sort_dedup_ints};
-
 import zir.ir.{ZirModule};
 
 /// Summary counters recorded on `MiddleEndReport` from one vector/parallel pass run (`VectorParStats`).

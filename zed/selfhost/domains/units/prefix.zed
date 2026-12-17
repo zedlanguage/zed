@@ -5,7 +5,6 @@
 //! deterministic prefixed spelling expansion.
 
 import domains.units.ext_num.{int_pow_unbounded};
-
 import domains.units.ext_rat.{Rat, rat_from_int, rat_new, rat_one};
 
 /// Optional UTF-8 string wrapper avoiding mixed `HeapRc | #none` parameter unions.

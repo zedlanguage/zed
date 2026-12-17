@@ -17,9 +17,7 @@ import domains.shapes.ext_dom.{
   iv_top,
   refusal_modulus_overflow,
 };
-
 import domains.units.ext_num.{egcd, floor_div, gcd, lcm_checked, rem_euclid};
-
 import domains.units.ext_rat.{Rat};
 
 /// Exact integer congruence $x \equiv \text{residue} \pmod{\text{modulus}}$ (`modulus == 0` encodes singleton

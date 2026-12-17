@@ -9,13 +9,9 @@
 //! Mirrors: crates/zed-codegen/src/par_fork/admit.rs
 
 import codegen.strategy.target_spec.{ParLowering, TargetSpec, target_spec_par_lowering};
-
 import zir.ir.{Node, ZirModule};
-
 import zir.ir_ids.{NodeId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.par_fork.{WorkQuantum};
 
 /// Returns `true` iff a fork whose lanes carry [quanta] lowers onto the scheduler under [policy].

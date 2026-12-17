@@ -16,11 +16,8 @@ import zir.layout.dim.{
   layout_dim_show,
   layout_dim_zero,
 };
-
 import zir.layout.dim_arith.{layout_dim_dominates, layout_dim_mul, topo_cmp_dim};
-
 import zir.layout.error.{LayoutError};
-
 import zir.layout.eval.{FlatLeaf};
 
 /// Returns a sentinel [FlatLeaf] used only as a total out-of-bounds fallback.

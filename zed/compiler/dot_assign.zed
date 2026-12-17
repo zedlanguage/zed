@@ -32,19 +32,12 @@ import dot_assign.model.{
   da_intern,
   da_sym_pool_new,
 };
-
 import dot_assign.lex.{da_build_delim_map, da_lex, da_looks_like_tuple_destruct};
-
 import dot_assign.syntax_lhs.{lhs_parse_rec, lhs_parse_tuple};
-
 import dot_assign.syntax.{da_parse_module};
-
 import dot_assign.check.{da_check_module};
-
 import dot_assign.single_write.{da_check_single_writes};
-
 import dot_assign.unused_val.{da_check_unused_values};
-
 import dot_assign.format.{da_format_canonical};
 
 /// Runs the complete pure-Zed `DotAssign` pipeline: parse -> resolve & four-form block check ->

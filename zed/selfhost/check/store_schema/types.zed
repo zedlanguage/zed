@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/store_schema/types.rs
 
 import check.s5b_core.ports_meta.{CodecClass, StoreBackendKind};
-
 import domains.interval.{iv_closed};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_ctors.{arena_int_interval};
-
 import types.arena_node.{ArenaId, TypeArena, TypeId};
-
 import types.subtype.{is_subtype};
 
 /// Unsigned 64-bit mask (`2^64 - 1`).

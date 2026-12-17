@@ -9,15 +9,10 @@
 //!   prerequisites strictly before dependents.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{NodeId, fill_ints, node_id, set_int};
-
 import ds.scc.{SccResult, tarjan_scc};
-
 import opt.strategy.catalog.{pass_entry};
-
 import opt.strategy.policy.{PhaseValidationError};
-
 import opt.strategy.types.{ClassicalPassId, all_classical_passes, classical_pass_count, classical_pass_index};
 
 /// Directed prerequisite edge `(prereq -> dep)` between two classical survey passes.

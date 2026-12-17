@@ -1,13 +1,9 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
-
 import rt.pvec.{heap_pvec_to_vec};
-
 import rt.rope.{heap_alloc_rope_str, heap_rope_to_utf8_bytes};
-
 import rt.rope_text_split.{heap_rope_split};
-
 import rt.tests.probe_util_join_parts.{push_ints};
 
 /// Records a negative delimiter before each segment followed by its complete UTF-8 payload.

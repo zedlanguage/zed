@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/erased/check.rs
 
 import check.erased.arrow.{resolve_fn_type_aliases};
-
 import check.erased.index.{
   ErasedIndex,
   WalkState,
@@ -13,14 +12,12 @@ import check.erased.index.{
   walk_state_bind_local,
   walk_state_new,
 };
-
 import check.erased.layout.{
   ErasedLayoutInput,
   build_erased_layout_plan,
   estimate_runtime_type_bytes,
   render_type_brief,
 };
-
 import check.erased.model.{
   ErasedFieldSpec,
   ErasedLayoutPlan,
@@ -29,17 +26,11 @@ import check.erased.model.{
   erased_refusal_to_diag,
   erased_sym_str,
 };
-
 import check.erased.nested_decls.{propagate_transitive_erased};
-
 import check.erased.purity.{analyze_unit_purity};
-
 import check.erased.recv.{infer_receiver_kind, resolve_index_kinds};
-
 import check.erased.recv_block.{collect_struct_default_tasks};
-
 import check.erased.struct_coerce.{check_struct_to_record_coercion, parse_struct_erased_fields};
-
 import check.erased.type_scope.{
   FlattenedStructField,
   RecvKind,
@@ -49,7 +40,6 @@ import check.erased.type_scope.{
   resolve_type_kind,
   scoped_struct_get,
 };
-
 import check.erased.walk.{
   drain_walk_tasks,
   walk_annots,
@@ -57,21 +47,13 @@ import check.erased.walk.{
   walk_top_indexed_def,
   walk_top_push,
 };
-
 import check.erased.walk.origin.{param_origin};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr_span};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Result of running [check_unit_erased] on a parsed Zed module.

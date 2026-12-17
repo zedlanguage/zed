@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/rope_text.rs
 
 import rt.sigma_class_0.{sigma_class_0, sigma_class_1, sigma_class_2, sigma_class_3, sigma_class_4};
-
 import rt.sigma_class_1.{sigma_class_5, sigma_class_6, sigma_class_7, sigma_class_8, sigma_class_9};
-
 import rt.sigma_class_2.{sigma_class_10, sigma_class_11, sigma_class_12, sigma_class_13, sigma_class_14};
-
 import rt.sigma_class_3.{sigma_class_15};
-
 import rt.upper_expand_0.{upper_expand_0, upper_expand_1, upper_expand_2};
-
 import rt.upper_range_0.{upper_range_0, upper_range_1, upper_range_2, upper_range_3, upper_range_4};
-
 import rt.upper_range_1.{upper_range_5};
 
 /// Appends every run tuple from [src] onto [dst] in place.

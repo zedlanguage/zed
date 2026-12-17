@@ -7,13 +7,9 @@
 //! compared after canonicalization in `canon.rs`.
 
 import intern.interner.{interner_len, interner_new, sym_id};
-
 import span.types.{Span, file_id_new, span_synthetic};
-
 import syntax.token.{FloatSuffix, float_suffix_split};
-
 import syntax.token_eq.{float_suffix_is_valid};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -26,9 +22,7 @@ import syntax.ast.{
   arena_stmt_count,
   arena_type_count,
 };
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.dot_assign_arena.{
   arena_decl_ack_target,
   arena_is_stmt_exposed,
@@ -36,9 +30,7 @@ import syntax.ast.dot_assign_arena.{
   arena_stmt_ack_target,
   arena_stmt_target_exposed,
 };
-
 import syntax.ast.expr_ops.{call_arg_is_rest, sort_dir_as_str};
-
 import syntax.ast.gen.{
   StopSite,
   loop_syntax_summary_break_stops,
@@ -48,29 +40,21 @@ import syntax.ast.gen.{
   loop_syntax_summary_until_stops,
   loop_syntax_summary_while_stops,
 };
-
 import syntax.ast.gen_keys.{IndexKey, index_key_span};
-
 import syntax.ast.gen_walk.{analyze_loop_syntax};
-
 import syntax.ast.remap.{RemapBinder, RemapClause, remap_child_exprs_rev};
-
 import syntax.ast.spec_meta_arena.{
   arena_inherited_interface_fields,
   arena_interface_imported_field_bindings,
   arena_is_erased_param,
 };
-
 import syntax.ast.ty_pat_refine.{float_class_as_str, refine_cmp_op_as_str, refine_measure_as_str};
-
 import syntax.ast_eq.{
   ast_structurally_equal,
   check_exprs_structurally_equal,
   check_modules_structurally_equal,
 };
-
 import syntax.ast_eq.ctx.{ast_mismatch_display};
-
 import syntax.parser.{
   ParseOutput,
   parse_expr,
@@ -78,21 +62,13 @@ import syntax.parser.{
   parse_module_with_mode,
   parse_module_with_prelude,
 };
-
 import syntax.peg.{lexical_external_rules, syntax_external_rules};
-
 import syntax.peg.compile.{compiled_peg_compile};
-
 import syntax.peg.compile_types.{compiled_peg_rule_count, compiled_peg_rule_name, peg_exec_error_display};
-
 import syntax.peg.engine.{compiled_peg_parse};
-
 import syntax.peg.parse.{parse_peg};
-
 import syntax.peg.tree.{MatchId, peg_tree_children, peg_tree_node_count};
-
 import syntax.peg.types.{PegError, PegErrorSyntax, peg_error_display};
-
 import syntax.peg.verify.{verify_peg};
 
 /// Summary row for one parsed loop's helper queries.

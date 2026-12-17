@@ -11,33 +11,19 @@ import check.join.helpers.{
   symmetric_diff_val_ty,
   validate_binary_shapes,
 };
-
 import check.join.order.{propagate_diff_order};
-
 import check.join.policy.{DiffMode, JoinInput, diff_mode_hash_tag, write_join_type_id};
-
 import check.s3_core.coll_shape.{CollShape};
-
 import check.s3_core.order_types.{SeqOrderFact, seq_order_fact_digest};
-
 import diag.model.{DiagDoc};
-
 import hash.digest.{ContentAddress, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_bounded_morphism};
-
 import types.arena_finite.{is_finite_type};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops_inter.{arena_inter};
-
 import types.arena_ops_union.{arena_diff, arena_union};
 
 /// Content-addressed static plan for a structural `diff` operation.

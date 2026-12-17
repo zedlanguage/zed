@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/lower.rs.
 
 import opt.cross_fn_fuse.{CrossFnFuseConfig, CrossFnFuseStats};
-
 import opt.cross_fn_fuse_ir.analyze.{analyze_module_funcs};
-
 import opt.cross_fn_fuse_ir.clone.{inline_direct_call};
-
 import opt.cross_fn_fuse_ir.hoist.{hoist_stream_producers_in_tree};
-
 import opt.cross_fn_fuse_ir.sites.{find_caller_fusion_clusters};
-
 import opt.cross_fn_fuse_ir.types.{
   FusionCluster,
   NO_IDX,
@@ -23,17 +18,11 @@ import opt.cross_fn_fuse_ir.types.{
   effective_module_budget,
   ir_empty_stats,
 };
-
 import opt.laws.compact.{compact_module};
-
 import opt.laws.index_batch.{batch_new};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId};
-
 import zir.validate.{validate_module};
 
 /// Attempts to inline and fuse one [cluster] inside [caller_root], compacting dead/inlined nodes, validating

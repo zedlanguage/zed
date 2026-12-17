@@ -8,13 +8,9 @@
 //! `zed-syntax`.
 
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.format.{format_module_with_mode};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Folds integer [v] into [acc] modulo `1_000_000_007`.

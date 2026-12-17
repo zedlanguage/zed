@@ -13,19 +13,12 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner, SymId};
-
 import kernel.value_types.{TermId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import zir.ir.{
   Node,
   ZirModule,
@@ -35,15 +28,10 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import check.elab.{ElabError, KernelFuncEntry, KernelOracle, KernelPreambleEntry};
-
 import check.elab.zir_to_kernel_coll.{lower_coll_or_reduce_prim, lower_par_bool};
-
 import check.elab.zir_to_kernel_ops.{
   ZirKernelCtx,
   func_sym,

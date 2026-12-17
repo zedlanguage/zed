@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/effects/annotate.rs
 
 import check.effects.annotate_eval.{ExprEvalOut, eval_call_expr, eval_out_default, join_child};
-
 import check.effects.dead_types.{dead_is_branch_dead};
-
 import check.effects.direct.{direct_expr_effect};
-
 import check.effects.facts.{direct_expr_facts};
-
 import check.effects.facts_helpers.{stmt_direct_push_grant};
-
 import check.effects.graph_types.{GraphBuild, SolvedNodes};
-
 import check.effects.port_policy.{is_builtin_keypath_push_target};
-
 import check.effects.types.{
   EffectTable,
   eff_join,
@@ -29,7 +22,6 @@ import check.effects.types.{
   fact_summary_empty,
   fact_summary_is_empty,
 };
-
 import check.effects.walk.{
   is_primed_loop_push,
   push_all_expr_children_for_annotation,
@@ -37,15 +29,10 @@ import check.effects.walk.{
   push_non_block_children,
   unwrap_decl_annots,
 };
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Returns `true` when push [target] commutes solely via `#keypath` or `#all`.

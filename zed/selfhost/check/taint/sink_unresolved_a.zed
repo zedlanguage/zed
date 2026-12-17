@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/taint/sink_unresolved.rs
 
 import check.taint.env_arena_a.{MappedArgSlot, ResolvedCallArg, mapped_arg_slot_plain};
-
 import check.taint.hof_carry.{apply_captured_outer, lambda_param_key};
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_eq, taint_set_is_clean, taint_set_join};
-
 import check.taint.param_mask.{
   outer_captures_empty,
   outer_captures_join,
@@ -17,7 +14,6 @@ import check.taint.param_mask.{
   param_mask_is_empty,
   param_mask_union,
 };
-
 import check.taint.sink_demand_a.{
   check_target_param_slot,
   map_labels_to_meta_indices,
@@ -26,9 +22,7 @@ import check.taint.sink_demand_a.{
   sink_slot_demands_clean,
   sink_slot_val,
 };
-
 import check.taint.sink_flow.{TaintBuilder, find_sink_decl_nid_by_name, taint_builder_node};
-
 import check.taint.sink_flow_a.{
   CallableMeta,
   TaintSummary,
@@ -37,28 +31,19 @@ import check.taint.sink_flow_a.{
   taint_summary_clean,
   taint_summary_effective,
 };
-
 import check.taint.sink_nested.{collect_slot_fn_targets, collect_slot_sinks};
-
 import check.taint.sink_val.{resolve_pun_def};
-
 import check.taint.sinks_a.{
   TaintSinkRule,
   TaintViolation,
   taint_config_find_sink,
   taint_sink_rule_demands_clean_slot,
 };
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Records observed argument taint [t] flowing into lambda [lam_eid] parameter [slot].

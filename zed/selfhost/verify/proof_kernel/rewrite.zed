@@ -4,7 +4,6 @@
 //! Path-targeted rewriting (`rewrite_at_path`) lives in `verify.proof_kernel.rewrite_path`.
 
 import verify.proof_kernel.error.{ProofError};
-
 import verify.proof_kernel.expr.{
   BinOp,
   CallExpr,
@@ -16,9 +15,7 @@ import verify.proof_kernel.expr.{
   expr_let,
   expr_unary,
 };
-
 import verify.proof_kernel.hash.{collect_free_vars};
-
 import intern.interner.{SymId};
 
 /// Worklist task for strictly iterative capture-avoiding [subst_expr].

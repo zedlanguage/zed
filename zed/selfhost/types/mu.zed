@@ -5,24 +5,17 @@
 //! public forwarding wrappers over `mu_analysis`, `mu_check`, `mu_group`, `mu_subst`, and `mu/unfold`).
 
 import types.arena_intern.{arena_intern_raw};
-
 import types.arena_mu_hooks.{compute_mu_carriers_and_full, compute_mu_meta, is_contractive_mu};
-
 import types.arena_node.{MuGroupEq, MuMeta, TypeArena, TypeId, TypeNode};
-
 import types.dnf.indices.{solver_capacity, ArenaTy, ArenaTyRes, raw_result};
-
 import types.error.{MuError};
-
 import types.mu.group_carriers.{
   ResolvedVarMasks,
   compute_mu_carriers_with_vars,
   has_free_mu_var,
   push_all_children,
 };
-
 import types.mu.unfold.{try_intern_raw, unfold_head, unfold_mu};
-
 import types.mu_analysis.{
   MuValidateRes,
   RecursiveParamDef,
@@ -31,11 +24,8 @@ import types.mu_analysis.{
   validate_regular_def,
   validate_regular_group,
 };
-
 import types.mu_check.{validate_mu, validate_mu_group};
-
 import types.mu_group.{MuGroupRes, lower_mu_group};
-
 import types.mu_subst.{shift_mu_vars, substitute_mu_var};
 
 /// Fallible result of validating and interning a single recursive `mu`-type.

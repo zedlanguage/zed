@@ -10,17 +10,11 @@ import check.shared_s1.facet_ops_a.{
   is_reduction_monotone,
   sentinel_red_def,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import span.types.{Span};
-
 import types.facet.defs.{ReductionDef, reduction_def_apply};
-
 import types.facet.lattice.{lattice_le};
-
 import types.facet.registry.{FacetRegistry, facet_registry_get_by_id, facet_registry_ordered_reductions};
-
 import types.facet.types.{ReductionId, facet_id_hex_key};
 
 /// State threaded through [collect_active_reductions].

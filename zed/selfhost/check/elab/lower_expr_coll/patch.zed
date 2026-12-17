@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch.rs
 
 import intern.interner.{SymId, interner_intern, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.attached_plans.{
   builder_attach_patch_plan,
   builder_attach_splice_plan,
@@ -21,28 +17,19 @@ import zir.attached_plans.{
   coll_patch_flag_ranked,
   coll_patch_flag_splice,
 };
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.builder_emit.{builder_emit_theta};
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.patch.{PatchDomainPrune, PatchTargetKind};
-
 import zir.patch_dynamic.{dynamic_patch_spec_new, dynamic_patch_spec_with_version_edges};
-
 import zir.patch_hash.{
   patch_plan_new,
   patch_plan_with_dynamic_delta,
   splice_plan_new,
   splice_plan_with_dynamic_delta,
 };
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -51,7 +38,6 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.s4_core.util.{get_int_or};
 
 /// Bitwise zero-flag initializer for `#collPatch` mode masks.

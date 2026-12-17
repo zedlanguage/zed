@@ -3,31 +3,18 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_plan.rs
 
 import intern.interner.{StringInterner, SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.lower_expr_step.{ZirLowerer};
-
 import resolve.model.{DefId};
-
 import check.elab.lower_local_decl.indexed_dense_scan.{HiSpec, collect_def_index_reads, expr_matches_hi};
-
 import check.s4_core.plan_types.{SignedAxisStep};
-
 import check.gen.boundary_expr.{classify_relative_offset, extract_const_i64};
-
 import check.gen.bounds_prop.{type_int_bounds};
-
 import check.s4_core.ast_walk.{resolved_expr_res};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_def_type};
 
 /// Maximum safe `i64` bound (`i64::MAX - 4`) leaving headroom for offset/length arithmetic.

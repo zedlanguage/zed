@@ -3,42 +3,27 @@
 //! Mirrors: crates/zed-verify/src/trace_order_verify.rs
 
 import hash.digest.{digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.grade.{Grade, grade_min, grade_rank};
-
 import verify.termination.{TerminationCert};
-
 import verify.termination_error.{int_map_get, int_map_insert, int_map_new};
-
 import verify.termination_zir_callees.{VerifiedCalleeContext, verified_callee_ctx_new};
-
 import verify.termination_zir_ctx.{ZirTerminationContext, zir_termination_context_new};
-
 import verify.termination_zir_ctx_api.{
   zir_ctx_find_uncertified_caller_bound_violations,
   zir_ctx_verify_cert_with_callees_and_members,
 };
-
 import verify.trace_order_codec.{trace_order_cert_verify_digest};
-
 import verify.trace_order_disjoint.{index_region_keyed_writes, verify_and_index_disjoint};
-
 import verify.trace_order_error.{ToDigestPair, ToTermFailErr, TraceCheckRes, TraceOrderError};
-
 import verify.trace_order_scc.{VerifiedSccMembers, verify_recursive_scc_completeness};
-
 import verify.trace_order_stream.{verify_all_stream_plans};
-
 import verify.trace_order_tier3.{
   index_gen_lag_witnesses,
   index_wave_delay_witnesses,
   verify_and_index_hyperplanes,
 };
-
 import verify.trace_order_types.{TraceOrderCert, TraceOrderReport};
-
 import verify.trace_order_verify_ranks.{
   CertIndices,
   RecCallRef,
@@ -46,15 +31,10 @@ import verify.trace_order_verify_ranks.{
   trace_res_ok,
   verify_module_ddg_ranks,
 };
-
 import zir.arr.{contains_int, get_int};
-
 import zir.error_show.{zir_error_show};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Grade and verified SCC member sets returned by [verify_zir_and_terminations].

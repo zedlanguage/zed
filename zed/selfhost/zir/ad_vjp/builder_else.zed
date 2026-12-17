@@ -5,15 +5,10 @@
 //! `zir.ad_vjp.builder` only to hold that file under the 500-line limit.
 
 import zir.builder_emit.{builder_emit_else_handle};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir_ops.{ElseArm};
-
 import zir.ad_vjp.builder.{VbValsOut, VjpBuilder, vb_latch_err};
-
 import span.types.{Span};
-
 import zir.arr.{OptInt};
 
 /// Emits an `ElseHandle` failure-atom dispatch node.

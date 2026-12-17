@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-check/src/block_check.rs
 
 import check.block_check.analyze.{finish_uniform_block};
-
 import check.block_check.post.{check_dead_effectless_blocks};
-
 import check.block_check.post_slots.{block_effect_summary_empty};
-
 import check.block_check.types.{block_table_new, dot_assign_active};
-
 import check.effects.direct_pure.{is_known_pure_record_type};
-
 import check.s3_core.env.{CheckInputs, check_env_new, resolved_view_empty};
-
 import intern.interner.{interner_new};
-
 import span.types.{span_synthetic};
-
 import syntax.ast as ast;
-
 import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
-
 import syntax.ast.expr.{ExprBlock};
-
 import types.arena_ctors.{arena_atom};
-
 import types.arena_intern.{arena_new};
-
 import types.arena_node.{RecordField, TypeId};
-
 import types.arena_ops_inter.{arena_closed_record};
-
 import types.arena_ops_union.{arena_union};
-
 import types.mu.{arena_mu, mu_var};
 
 /// Probes Wave-0 `755139807` `is_known_pure_record_type` over closed records, `#mu` records, and unions.

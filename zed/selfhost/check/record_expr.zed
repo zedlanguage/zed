@@ -4,39 +4,22 @@
 //! Mirrors: crates/zed-check/src/record_expr.rs
 
 import check.record.{WithNode};
-
 import check.record_ctor.{build_with_tree};
-
 import check.repairs.{field_ident_span, suggest_field_typo_repairs};
-
 import check.s5b_core.diag_helpers.{e_duplicate_field, e_unknown_field};
-
 import check.s5b_core.env.{TypeEnv, env_push_diag};
-
 import check.s5b_core.env_tx.{env_set_expr_type};
-
 import check.s5b_core.types_base.{CheckMode};
-
 import diag.model.{diag_error, diag_with_repair};
-
 import diag.repair.{repair_single};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops as ast_ops;
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{RecordField, TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.print.{format_type};
-
 import types.record.{rec_closed, rec_guaranteed_fields, rec_project_field, rec_with_fields};
 
 /// Computes per-field top-down expected [CheckMode]s for a record display `{ f: e, ... }`.

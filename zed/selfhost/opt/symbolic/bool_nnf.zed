@@ -10,9 +10,7 @@
 //! (at most two polarities per node) with an explicit work stack.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_len, fast_set_new};
-
 import opt.symbolic.arena.{
   SymArena,
   sym_and,
@@ -23,9 +21,7 @@ import opt.symbolic.arena.{
   sym_or,
   sym_xor,
 };
-
 import opt.symbolic.arena_node.{sn_and, sn_not, sn_or, sn_xor};
-
 import opt.symbolic.arena_pred.{
   SymTransformOutcome,
   bool_const,
@@ -34,7 +30,6 @@ import opt.symbolic.arena_pred.{
   sym_outcome_err,
   sym_outcome_ok,
 };
-
 import opt.symbolic.types.{
   SymRefusal,
   SymRewriteStep,
@@ -51,7 +46,6 @@ import opt.symbolic.types.{
   rule_bool_de_morgan,
   sem_exact,
 };
-
 import zir.arr.{get_int};
 
 // --- Shared Boolean/Bit-Word Utilities (`bool_nf.rs` helpers) ---

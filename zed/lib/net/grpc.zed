@@ -3,7 +3,6 @@
 //! (`zed/lib/net/grpc.zed`, `PortCaps = []`).
 
 import net.http2.{H2Conn, H2RespFramesOut, h2_encode_response};
-
 import net.http_types.{
   HttpHeader,
   http_append_bytes,
@@ -13,7 +12,6 @@ import net.http_types.{
   http_crc32,
   http_str_bytes,
 };
-
 import net.protobuf.{
   PROTO_SPEC_MAX_DEPTH,
   ProtoFieldSpan,

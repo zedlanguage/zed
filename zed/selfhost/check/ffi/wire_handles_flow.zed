@@ -11,21 +11,13 @@ import check.ffi.handle_flow.{
   FlowUseOp,
   HandleFlowOp,
 };
-
 import check.ffi.handles.{FfiHandleContract};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_pat, arena_stmt, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// ASCII byte for double quote (`"`).

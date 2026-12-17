@@ -4,7 +4,6 @@
 //! duplication and strictly linear/log-linear iterative loops.
 
 import resolve.deps.text.{is_ascii_digit, is_ascii_upper, str_byte, str_slice_bytes};
-
 import zir.arr.{get_int};
 
 /// Upper bound (exclusive) of 7-bit ASCII bytes.

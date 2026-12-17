@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-driver/src/agent_edit_sib.rs
 
 import driver.agent_ast_walk.{collect_decl_exprs_iter};
-
 import driver.agent_edit_param.{find_closing_paren};
-
 import driver.agent_edit_sel.{
   OrigDefSpan,
   build_callee_call_spans,
@@ -15,15 +13,10 @@ import driver.agent_edit_sel.{
   spans_match_orig,
   ws_res_matches,
 };
-
 import driver.agent_edit_verify.{expr_ident_span_exact, last_path_ident_span};
-
 import driver.agent_handles.{unwrap_annotated};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.sort.{ByteEdit, push_valid_edit};
-
 import driver.s1_core.text.{
   bytes_find_byte_from,
   find_ident_offset,
@@ -32,13 +25,9 @@ import driver.s1_core.text.{
   str_split_once,
   str_trim,
 };
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.model.{DefInfo, OverloadSet, Resolution, UnitId};
-
 import span.types.{FileId, Span};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -48,7 +37,6 @@ import syntax.ast.{
   arena_pat_span,
   arena_type_span,
 };
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// ASCII `{` byte constant for locating selective import lists.

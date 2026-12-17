@@ -4,11 +4,8 @@
 //! `decode_proof_artifact_text`, `format_proof_pin`, `parse_proof_pin`, `verify_proof_pin`).
 
 import hash.digest.{Digest};
-
 import ds.id.{u32_max};
-
 import verify.proof_replay.cache_key.{empty_subject_binding, empty_witness_block};
-
 import verify.proof_replay.text_util.{
   decode_lower_hex,
   encode_lower_hex,
@@ -20,7 +17,6 @@ import verify.proof_replay.text_util.{
   strip_prefix_str,
   uint_to_str,
 };
-
 import verify.proof_replay.types.{
   ProofCacheKey,
   ProofSubjectBinding,

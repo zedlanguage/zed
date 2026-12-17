@@ -13,13 +13,9 @@ import verify.cost_cert.expr.{
   cost_expr_zero,
   u64_max_val,
 };
-
 import verify.grade.{Grade};
-
 import hash.digest.{Digest, digest_zero};
-
 import verify.codec_int.{int_max, int_min};
-
 import zir.facts.{CostHint};
 
 /// Maximum UTF-8 byte length of a super-linearithmic `reason: "..."` explanation.

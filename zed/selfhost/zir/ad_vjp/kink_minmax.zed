@@ -14,11 +14,8 @@ import zir.ad_jvp.shared.{
   scalar_carrier_to_zir_type,
   scalar_carrier_zero_const,
 };
-
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ad_vjp.builder.{
   vb_create_region,
   vb_emit_const_ty,
@@ -29,11 +26,8 @@ import zir.ad_vjp.builder.{
   vb_expect_3,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.state.{VjpState};
-
 import zir.ad_vjp.types.{vjp_config_not_diff_atom};
-
 import span.types.{Span};
 
 /// Result of [emit_minmax_vjp_raw] pairing updated state with `(da, db, out_ty)`.

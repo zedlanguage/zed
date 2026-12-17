@@ -6,11 +6,8 @@
 //! LR expansion while maintaining exact `UserParseStats` telemetry.
 
 import intern.interner.{SymId};
-
 import syntax.user_grammar.compile_types.{UserRuleId};
-
 import syntax.user_grammar.engine_doc.{doc_alloc_token_span};
-
 import syntax.user_grammar.engine_state.{
   FrameRule,
   StepEnterClause,
@@ -22,7 +19,6 @@ import syntax.user_grammar.engine_state.{
   vm_push_frame,
   vm_truncate_events,
 };
-
 import syntax.user_grammar.memo.{
   UserMemoEntry,
   UserSparseMemo,
@@ -37,7 +33,6 @@ import syntax.user_grammar.memo.{
   user_memo_version,
   value_uncaptured,
 };
-
 import syntax.user_grammar.value.{ParsedValueId};
 
 local I32_MAX = 0x7FFF_FFFF;

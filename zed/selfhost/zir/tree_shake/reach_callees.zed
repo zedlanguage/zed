@@ -5,13 +5,9 @@
 //! `build_region_patch_callees`, `record_dynamic_patch_callee`)
 
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.linalg_ad_meta_mod.{zir_has_pending_ad_sites};
-
 import zir.patch.{DynamicPatchSpec};
 
 /// Validates parallel table lengths and `module.entry` bounds before traversal.

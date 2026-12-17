@@ -8,15 +8,10 @@
 //! - Complexity: `else_handle_guard_mask` is `O(A)` in arm count; `resolve_env_chain` is `O(F)` in frames.
 
 import opt.converge.analyze_util.{guard_not_found, guard_oob, peel_load_param};
-
 import opt.laws.op_mask.{default_else_arm, else_arms_arr};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_value_def};
-
 import zir.ir.{ValueDef, ZirModule};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 
 /// Computes which lookup failure atoms an `#elseHandle` catches (`#outOfBounds` / `#notFound`).

@@ -12,9 +12,7 @@ import syntax.consts.{
   ASCII_STAR,
   ASCII_UNDERSCORE,
 };
-
 import syntax.format.text_util.{is_unicode_ws, join_balanced, str_starts_with};
-
 import syntax.lexer.scanner.{is_ascii_digit, utf8_char_at};
 
 /// Minimum available prose column width on deeply indented comments (`20`).

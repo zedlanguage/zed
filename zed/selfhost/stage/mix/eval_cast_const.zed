@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-stage/src/mix/eval_cast_const.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import kernel.prim_cast.{f64_bits_to_f32_bits};
-
 import num.convert_cast.{
   f64_to_int_trunc,
   format_f32_canonical_bits,
@@ -17,21 +16,13 @@ import num.convert_cast.{
   rat_to_f64_round,
   rat_to_int_trunc,
 };
-
 import num.error.{int_dec_str};
-
 import num.float.{canon_f64_get, canon_f64_new, canon_f64_to_bits, f32_bits_to_f64};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
-
 import num.int.{int_from_zed, int_to_zed};
-
 import num.low_float.{round_f64_by_format_tag, round_int_by_format_tag, round_rat_by_format_tag};
-
 import num.rat.{rat_den, rat_num};
-
 import stage.core_const.{const_val_mem_bytes};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Outcome of evaluating a single pure static `PrimOp` through the kernel bridge.

@@ -5,7 +5,6 @@
 //! bit-exact `CanonF64` and `CanonF32` scalars.
 
 import domains.units.base_exp.{BaseExpansion, bexp_one, bexp_rational_ratio_to};
-
 import domains.units.ext_intern.{
   CanonF32,
   CanonF64,
@@ -20,15 +19,10 @@ import domains.units.ext_intern.{
   f64_is_zero,
   f64_partial_cmp,
 };
-
 import domains.units.ext_num.{Ordering, int_bit_len, int_cmp, mul_pow2, ord_rev};
-
 import domains.units.ext_rat.{Rat, rat_add, rat_cmp, rat_eq, rat_mul};
-
 import domains.units_affine.bigfloat.{bf_to_f32, bf_to_f64};
-
 import domains.units_affine.bigfloat_trans.{eval_expansion_bigfloat};
-
 import domains.units_affine.float_core.{
   decompose_f32,
   decompose_f64,

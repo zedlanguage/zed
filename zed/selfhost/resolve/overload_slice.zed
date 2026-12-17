@@ -6,9 +6,7 @@
 //! `O(1)` or `O(log n)`.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.sort.{binary_search_int, sort_dedup_ints};
-
 import resolve.model.{CandidateSlice, DefId, raws_to_def_ids};
 
 /// Zero-copy view over up to two sorted ascending unique raw `DefId` slices.

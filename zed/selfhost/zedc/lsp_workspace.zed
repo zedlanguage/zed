@@ -6,13 +6,9 @@
 //! Mirrors: crates/zedc/src/lsp_framing.rs
 
 import syntax.format.text_util.{join_balanced};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import zedc.core.text.{path_parent, str_slice_bytes_safe, text_starts_with};
-
 import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_get};
-
 import zedc.lsp_session_rpc.{
   LspWorkspaceSession,
   lsp_workspace_session_apply_edit,

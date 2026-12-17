@@ -4,19 +4,12 @@
 //! `ProofKernel` bridge, and checked-in 5-scheme bilinear catalog.
 
 import verify.proof_kernel.context.{LawContext};
-
 import verify.proof_kernel.error.{ProofError};
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.proof_replay.types.{ZedProofArtifact};
-
 import verify.bilinear.types.{BilinearCert, BilinearError, BilinearReport};
-
 import intern.interner.{SymId};
-
 import verify.linear.{LinearIneq, LinearProblem, VarDomain};
-
 import verify.tactics.bilinear_catalog.{
   all_bilinear_catalog_certs,
   bilinear_catalog_cert,
@@ -25,7 +18,6 @@ import verify.tactics.bilinear_catalog.{
   eval_bilinear_cert_exact,
   verify_bilinear_catalog,
 };
-
 import verify.tactics.bilinear_catalog_data.{
   de_groote_quat_8mul_cert,
   gauss_complex_3mul_cert,
@@ -33,13 +25,9 @@ import verify.tactics.bilinear_catalog_data.{
   strassen_winograd_2x2_cert,
   toom_cook_3way_cert,
 };
-
 import verify.tactics.kernel_bridge.{KernelOmegaOutcome, prove_presburger_with_kernel};
-
 import verify.tactics.omega.{prove_omega_contradiction, prove_presburger_linear};
-
 import verify.tactics.omega_prune.{verify_integer_assignment};
-
 import verify.tactics.types.{
   BilinearCatalogError,
   BilinearCatalogKind,

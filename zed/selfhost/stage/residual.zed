@@ -4,43 +4,24 @@
 //! Mirrors: crates/zed-stage/src/residual.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import zir.facts.{EdgeFact, edge_fact_unknown, edge_fact_with_alias};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.tree_shake.{tree_shake_module};
-
 import zir.tree_shake.types.{TreeShakeRoots, TreeShakeStats};
-
 import zir.validate.{validate_module};
-
 import stage.p2_core.limits.{StageError, StageLimits, stage_limits_default};
-
 import stage.residual_fold_eval.{residual_budget_new};
-
 import stage.residual_rewrite.{rewrite_residual_module_with_impure};
-
 import stage.residual_topo.{StageTag};
-
 import stage.tree_shake.{compose_tree_shake_stats, default_residual_roots, identity_tree_shake_stats};
 
 /// Specialized residual ZIR artifact paired with its immutable `PreSpecZir` BLAKE3 content hash, verified

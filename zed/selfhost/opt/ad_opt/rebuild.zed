@@ -10,7 +10,6 @@
 //!   native recursion.
 
 import intern.interner.{sym_id};
-
 import opt.ad_opt.builder.{
   AdBuilder,
   CopyJob,
@@ -34,17 +33,11 @@ import opt.ad_opt.builder.{
   empty_zir_region,
   region_param_specs,
 };
-
 import opt.ad_opt.rebuild_par.{alloc_branch_regions, build_par_fork_plan_index, emit_copied_par_or_dag};
-
 import opt.laws.cryptosafe.{build_cryptosafe_regions};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{get_bool, get_int, slice_ints};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -57,7 +50,6 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ConstVal, ElseArm, NodeKind, id_span_empty};
 
 /// File-local numeric constants.

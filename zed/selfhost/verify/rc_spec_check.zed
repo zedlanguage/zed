@@ -9,23 +9,14 @@
 //! `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, sym_id_eq};
-
 import verify.rc_spec_iso.{IsoCheckResult, check_region_iso};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.memory_plan.{StaticCard, static_card_is_unique, static_card_tag};
-
 import zir.validate.{validate_module};
 
 /// Domain-separated version tag for [RcSpecCert] BLAKE3 commitments.

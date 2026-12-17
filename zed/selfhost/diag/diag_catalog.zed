@@ -6,33 +6,19 @@
 //! ([RuleCatalog] / `RuleIndex`), and renders deterministic RFC 8259 JSON arrays.
 
 import diag.text_util.{join_str_chunks};
-
 import diag.diag_catalog_index.{RuleIndex, rule_index_from_rules, rule_index_get, rule_index_lookup};
-
 import diag.diag_catalog_part1a.{rules_part1a};
-
 import diag.diag_catalog_part1b.{rules_part1b};
-
 import diag.diag_catalog_part2a.{rules_part2a};
-
 import diag.diag_catalog_part2b.{rules_part2b};
-
 import diag.diag_catalog_part3.{rules_part3};
-
 import diag.diag_catalog_part4.{rules_part4};
-
 import diag.diag_catalog_part5.{rules_part5};
-
 import diag.diag_catalog_part6.{rules_part6};
-
 import diag.diag_catalog_part7.{rules_part7};
-
 import diag.diag_catalog_part8.{rules_part8};
-
 import diag.diag_catalog_part9.{rules_part9};
-
 import diag.diag_catalog_types.{RuleExplain, rule_explain_new, rule_explain_render_json};
-
 import diag.text_util.{str_cmp_bytes};
 
 /// Pre-built sorted 393-rule diagnostic catalog paired with its `O(1)` open-addressed `RuleIndex`.

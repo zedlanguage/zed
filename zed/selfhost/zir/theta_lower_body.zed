@@ -17,7 +17,6 @@ import zir.theta_lower.{
   pure_fact,
   pure_int_fact,
 };
-
 import zir.theta_lower_ops.{
   emit_assign_step_local,
   emit_break_pred,
@@ -26,23 +25,14 @@ import zir.theta_lower_ops.{
   emit_pre_while_pred,
   emit_step_continue_pred,
 };
-
 import zir.theta_lower_body_facts.{ThetaFacts};
-
 import zir.theta.{ThetaCheckpointSlot, ThetaLoopPlan, theta_plan_may_run_zero_steps};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
 
 /// Returns `true` iff [xs] contains a type structurally equal to [ty].

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_skew.rs
 
 import codegen.ssa_fast_loop_2d_match.{const_i64_pub, zir_get_node, zir_get_region};
-
 import codegen.ssa_fast_loop_2d_plan.{Fast2dPlan};
-
 import zir.arr.{contains_int};
-
 import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{NodeKind, PrimOp};
 
 /// Minimum inner trip count required to emit a skewed 2x paired outer iteration.

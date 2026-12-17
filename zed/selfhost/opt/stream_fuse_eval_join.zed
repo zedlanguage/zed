@@ -9,7 +9,6 @@
 //! - A semijoin keeps a left row when at least one right row with the same key has positive weight.
 
 import opt.stream_fuse_eval_ops.{expect_batch, failure_tag_of};
-
 import opt.stream_fuse_eval_types.{
   StreamEvalError,
   StreamEvalOutcome,
@@ -20,7 +19,6 @@ import opt.stream_fuse_eval_types.{
   empty_stream_row,
   rem_euclid_i64,
 };
-
 import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect};
 
 /// Evaluates an indexed `Arrangement` projection using [extractor] over [rows].

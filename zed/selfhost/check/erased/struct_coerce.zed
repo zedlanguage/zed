@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/erased/struct_coerce.rs
 
 import check.erased.index.{ErasedIndex, WalkState, index_struct_name};
-
 import check.erased.model.{
   ErasedDetailInfo,
   ErasedRefusal,
@@ -12,19 +11,12 @@ import check.erased.model.{
   erased_sym_str,
   spec_context_allows_erased_read,
 };
-
 import check.erased.recv.{infer_receiver_kind};
-
 import check.erased.type_scope.{RecvKind, ScopedTypeAliasMap, collect_structural_record_fields};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg, Param};
 
 /// Parses `@erased` / `@erased(field1, field2)` annotations on a struct declaration.

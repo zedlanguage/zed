@@ -1,23 +1,14 @@
 //! Pure-Zed deep audit parity, Perceus `RC=1`, and hardware-PMU scaling probe for `zed/selfhost/codegen/**`.
 
 import codegen.ffi_call.ctor_audit.{audit_ffi_library_bytes, ctor_audit_policy_default};
-
 import codegen.gpu.tiled_cuda.{tiled_kernel_spec_default};
-
 import codegen.gpu.tiled_spirv.{emit_spv_ozaki_residue_gemm};
-
 import codegen.proof_niche_pair.{NichedPairEligibility, can_promote_niched_pair, niched_pair_sentinel};
-
 import codegen.scalar_ret.{ScalarRetExclTables, scalar_ret_build_excluded_mask};
-
 import codegen.ssa_fast_loop_opt_clif.{F64_EXACT_TWO_BITS, is_f64_exact_two, is_f64x2_exact_two};
-
 import codegen.ssa_prim_boxed.{is_boxed_int_fast_op_safe};
-
 import codegen.static_syscall_elf.{StaticWrite, push_static_write};
-
 import intern.interner.{SymId};
-
 import zir.facts.{ZirType};
 
 /// Returns `true` iff [needle] occurs as a contiguous byte substring of [hay].

@@ -14,7 +14,6 @@ import zir.contify_plan_ops.{
   compute_single_call_sites,
   group_control_shape,
 };
-
 import zir.contify_types.{
   FlowAnalysis,
   LambdaInfo,
@@ -24,17 +23,11 @@ import zir.contify_types.{
   SccSummary,
   TailCallSite,
 };
-
 import zir.facts.{EdgeFact, ZirType, edge_fact_unknown};
-
 import zir.validate_arena.{get_node};
-
 import zir.ir.{Region, ZirModule, zir_edge_fact, zir_node_inputs};
-
 import zir.validate_ports.state_graph.{type_has_state};
-
 import zir.contify_types_ty.{zir_type_is_unknown, zir_type_ref_eq};
-
 import zir.ir_ids.{RegionId};
 
 /// Returns `true` when any result of [host_region] has a `#state`-bearing or `#unknown` type (invalid for

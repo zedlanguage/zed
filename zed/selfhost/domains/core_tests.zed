@@ -2,7 +2,6 @@
 //! ELF smoke workload (`domains.core_tests`).
 
 import domains.bound.{Bound};
-
 import domains.congruence.{
   cong_add,
   cong_display,
@@ -15,13 +14,9 @@ import domains.congruence.{
   cong_scale,
   cong_sub,
 };
-
 import domains.core_float_bits.{FloatKind};
-
 import domains.core_num.{default_crt_max_bits};
-
 import domains.core_tests_rel.{probe_acyclic, probe_diff_cases, probe_utvpi, probe_wto_loop};
-
 import domains.finite_set.{
   fs_contains,
   fs_diff,
@@ -32,7 +27,6 @@ import domains.finite_set.{
   fs_union,
   fs_without,
 };
-
 import domains.float_interval.{
   fiv64_closed,
   fiv_abs,
@@ -50,9 +44,7 @@ import domains.float_interval.{
   fiv_sub,
   fiv_widen,
 };
-
 import domains.float_interval.carrier.{FloatInterval, cf_from_bits};
-
 import domains.interval.{
   Interval,
   iv_abs,
@@ -72,9 +64,7 @@ import domains.interval.{
   iv_sub,
   iv_widen,
 };
-
 import domains.lib.{core_domains_catalog};
-
 import domains.product.{
   dp_reduce,
   idom_add,
@@ -90,7 +80,6 @@ import domains.product.{
   idom_top,
   idom_widen,
 };
-
 import domains.product_scalar.{sdom_int_interval, sdom_is_bottom, sdom_join, sdom_meet};
 
 /// Encodes an `Interval` as `(is_non_empty, lo_tag, lo_val, hi_tag, hi_val)`.

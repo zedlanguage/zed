@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-driver/src/format_tree.rs
 
 import driver.diag_bridge.{render_diagnostics, syntax_errors_to_docs};
-
 import driver.s1_core.error.{CompileFailedInfo, DriverError, io_err};
-
 import driver.s1_core.sort.{sort_strs};
-
 import driver.s1_core.text.{dec_str, str_ends_with, str_starts_with};
-
 import driver.s1_core.types.{FormatOutput};
-
 import span.source.{SourceMap, source_map_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.canon.{format_source_canonical_with_mode, verify_formatted_ast_equality};
-
 import syntax.format.canon_error.{CanonicalFormatError, canonical_format_error_display};
 
 /// Per-file outcome produced by [format_tree_entries].

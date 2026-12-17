@@ -11,18 +11,14 @@
 //!   counts.
 
 import hash.digest.{digest_eq};
-
 import opt.placement.hash.{hash_placement_plan};
-
 import opt.placement.input.{collect_non_affine_nodes, empty_value_ddg_rank, sat_add_u64};
-
 import opt.placement.metrics.{
   build_ddg_csr,
   compute_antichains_and_ranks,
   type_uses_f64,
   value_par_bool_code,
 };
-
 import opt.placement.model.{
   AntichainLevel,
   NodePlacement,
@@ -36,11 +32,8 @@ import opt.placement.model.{
   placement_profile_validate,
   target_allows_parallel,
 };
-
 import opt.placement.sched.{value_is_non_affine};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{ZirModule, zir_edge_fact};
 
 /// Recomputed ground-truth per-value facts checked against a `NodePlacement`.

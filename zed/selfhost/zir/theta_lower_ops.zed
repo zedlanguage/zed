@@ -17,9 +17,7 @@ import zir.theta_lower.{
   pure_fact,
   pure_int_fact,
 };
-
 import zir.theta_lower_body_facts.{ThetaFacts};
-
 import zir.theta.{
   ThetaGenVarSpec,
   ThetaLoopPlan,
@@ -27,15 +25,10 @@ import zir.theta.{
   theta_plan_has_until_guards,
   theta_plan_has_while_guards,
 };
-
 import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import span.types.{Span};
 
 /// Emits the non-exported `__zed_theta_key_only_fam(t)` function that returns the key-only step-local values

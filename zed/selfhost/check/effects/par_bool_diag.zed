@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/effects/par_bool_diag.rs
 
 import check.s3_core.env.{CheckEnv, check_env_push_diag};
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import diag.model.{
   DiagDoc,
   diag_error,
@@ -17,13 +15,9 @@ import diag.model.{
   diag_with_repair,
   diag_with_secondary_label,
 };
-
 import diag.repair.{RepairOption, RepairSafety, repair_apply, repair_single, repair_with_safety};
-
 import span.source_file.{utf8_byte_slice};
-
 import span.types.{Span, span_eq, span_new};
-
 import syntax.ast.expr_ops.{ParBoolOp, par_bool_op_as_str, par_bool_op_seq_str};
 
 /// Classification of an external-effect site discovered along a backward demand cone.

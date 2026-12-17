@@ -11,9 +11,7 @@ import driver.live_patch.code_table.{
   live_code_table_new,
   verify_patch_authority,
 };
-
 import driver.live_patch.diff.{ReactiveDiffPlan, SlotEdit, apply_reactive_specs};
-
 import driver.live_patch.reconcile.{
   LiveValueStore,
   live_value_store_new,
@@ -21,15 +19,12 @@ import driver.live_patch.reconcile.{
   value_store_migrate_record,
   value_store_reconcile_cells,
 };
-
 import driver.live_patch.reconcile_handles.{
   value_store_clear_all,
   value_store_reconcile_closures,
   value_store_reconcile_handles,
 };
-
 import driver.live_patch.recovery.{RecoveryContext, recover_paused_stack};
-
 import driver.live_patch.stack_osr.{
   LiveStackSnapshot,
   OsrTargetSpec,
@@ -42,9 +37,7 @@ import driver.live_patch.stack_osr.{
   safepoint_clear_request,
   safepoint_request_patch,
 };
-
 import driver.live_patch.txn.{RecordMigrateReq, patch_undo_begin, patch_undo_rollback, preflight_patch};
-
 import driver.live_patch.types.{
   FnSlotId,
   IrreversibleEffectPolicy,
@@ -56,11 +49,8 @@ import driver.live_patch.types.{
   SandboxedReplayHost,
   live_patch_report_new,
 };
-
 import hash.digest.{Digest};
-
 import resolve.deps.text.{int_to_str};
-
 import zir.arr.{get_int};
 
 /// Bundled live patch transaction request applied atomically at a clean safepoint.

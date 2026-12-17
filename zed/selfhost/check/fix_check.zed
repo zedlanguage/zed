@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-check/src/fix_check.rs
 
 import check.descent.annots.{parse_int_lexeme};
-
 import check.fix_check.guards.{FixClassification, FixDomainKind, GenForceReason, IterationOrder};
-
 import check.fix_check.monotone.{MonotoneInfo, collect_monotone_info, monotone_info_empty};
-
 import check.fix_check.updates.{classify_all_updates};
-
 import check.rec.calls.{push_decl_exprs, push_expr_children_with_owner};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.gen.{LoopSyntaxSummary, is_primed_name};
-
 import syntax.ast.gen_walk.{analyze_loop_syntax};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Stable diagnostic code reserved for explicit `fix`-order violations.

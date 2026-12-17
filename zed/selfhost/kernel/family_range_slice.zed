@@ -7,27 +7,16 @@
 //! Mirrors: crates/zed-kernel/src/family_discard.rs
 
 import kernel.diff_eq.{KeySliceBounds};
-
 import kernel.error.{OptVal};
-
 import kernel.eval_fuel.{apply_closure_with_fuel};
-
 import kernel.eval_hooks.{EvalBreakOutcomeRes, EvalHooks, call_materialize_value_with_mode};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_cmp_keys, session_make_pvec};
-
 import kernel.eval_types.{EvalBreak, EvalOutcome};
-
 import kernel.family.{family_get};
-
 import kernel.value_ord.{value_has_lazy};
-
 import kernel.value_types.{IntRange, ValId, val_get, val_is_atom};
-
 import num.error.{ord_is_eq, ord_is_lt};
-
 import num.int.{Int, int_add, int_cmp, int_from_zed, int_one, int_sub};
-
 import num.int.ops.{int_div_floor_nonzero};
 
 /// Range-slice binary-search stop tag: running.

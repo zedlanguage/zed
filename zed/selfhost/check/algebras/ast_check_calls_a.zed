@@ -9,15 +9,10 @@ import check.algebras.ast_check_walk_a.{
   ctx_push_resolved,
   ctx_record_alg_result,
 };
-
 import check.algebras.elem_ops.{check_elementary_call};
-
 import check.algebras.elem_ops_a.{ElementaryFn, elem_fn_from_name};
-
 import check.algebras.int_ops.{ExactIntOp, check_exact_int_domain_call, exact_int_op_from_name};
-
 import check.algebras.laws.{embed_same_carrier};
-
 import check.algebras.model.{
   AlgebraType,
   AlgebraUnaryOp,
@@ -29,33 +24,19 @@ import check.algebras.model.{
   div_alg_imag_dim,
   e_alg_invalid_op,
 };
-
 import check.algebras.ops.{check_algebra_unary};
-
 import check.algebras.ops_a.{check_component_units};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.bound.{Bound};
-
 import domains.interval.{Interval, iv_closed, iv_empty, iv_hi, iv_lo, iv_top};
-
 import domains.units.parse_num_utf8.{str_ends_with};
-
 import domains.units.types.{Unit};
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Local alias for AST `StringInterner`.

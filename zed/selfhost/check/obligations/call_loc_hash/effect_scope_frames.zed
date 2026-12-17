@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc_hash/effect_scope.rs (frame planners)
 
 import check.obligations.call_loc_hash.defaults.{has_annot, peel_annots};
-
 import check.obligations.call_loc_hash.effect_scope.{
   ScopedEffFrame,
   classify_rhs_callable_flags,
@@ -14,7 +13,6 @@ import check.obligations.call_loc_hash.effect_scope.{
   map_iife_param_to_arg,
   push_stmt_expr_list,
 };
-
 import check.obligations.call_loc_hash.env.{
   ScopedDiagEnv,
   is_diag_push_target,
@@ -22,17 +20,11 @@ import check.obligations.call_loc_hash.env.{
   scoped_env_bind_nested_fn,
   scoped_env_bind_struct,
 };
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.gen_keys.{InitTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Pushes a `#match` or `#else` expression's finish and arm-scope frames onto [frames].

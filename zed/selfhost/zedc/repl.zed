@@ -4,17 +4,11 @@
 //! Mirrors: crates/zedc/src/repl.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{str_trim};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import zedc.commands.{default_stack_limit};
-
 import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_bool, jw_field_str, jw_finish, jw_new};
-
 import zedc.core.text.{str_join, str_split_lines};
-
 import zedc.repl.session.{ReplQueryEntry, ReplReply, ReplSession, repl_session_new, repl_session_submit};
-
 import zedc.repl_multiline.{
   MultiLineBuffer,
   multi_line_buffer_flush_eof,

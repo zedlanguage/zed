@@ -5,7 +5,6 @@
 //! Mirrors `crates/zed-diag/src/render_text.rs` 1-to-1.
 
 import diag.model.{DerivationStep, DiagDoc, Label, label_primary, severity_as_str};
-
 import diag.render_sections.{
   Palette,
   RenderStyle,
@@ -16,15 +15,10 @@ import diag.render_sections.{
   render_repairs_section,
   render_target_blocker_section,
 };
-
 import diag.render_text_lines.{render_file_label_group};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import diag.sanitize.{sanitize_inline};
-
 import span.source.{SourceMap, source_map_get, source_map_new};
-
 import span.types.{FileId, Span, file_id_new, span_synthetic};
 
 /// Label paired with its original index in `diag.labels` for deterministic sorting.

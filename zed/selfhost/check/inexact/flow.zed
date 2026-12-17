@@ -5,33 +5,19 @@
 //! Mirrors: crates/zed-check/src/inexact/flow.rs
 
 import check.inexact.ast_parse_a.{collect_quant_type_aliases};
-
 import check.inexact.eval.{eval_decl_body};
-
 import check.inexact.flow_a.{collect_all_decls, seed_decl_indexes, sentinel_decl_item, solve_cyclic_scc};
-
 import check.inexact.flow_edges.{add_live_call_edges};
-
 import check.inexact.flow_edges_a.{EdgeCtx};
-
 import check.inexact.lattice.{PrecisionTable};
-
 import check.inexact.transfer_a.{TransferCtx};
-
 import check.shared_s1.effects.{DeadBranchTable};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
-
 import ds.graph.{digraph_builder_build, digraph_builder_with_nodes, digraph_successors};
-
 import ds.id.{NodeId, node_id};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
 
 /// Runs $O(|\text{AST}| + V + E)$ precision-contamination flow analysis with explicit [dead] oracle.

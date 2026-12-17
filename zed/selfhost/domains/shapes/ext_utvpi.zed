@@ -22,9 +22,7 @@ import domains.shapes.ext_dom.{
   iv_meet,
   iv_top,
 };
-
 import domains.shapes.ext_dom_int.{VarId};
-
 import domains.units.ext_num.{floor_div};
 
 /// One Unit Two-Variable Per Inequality (UTVPI) constraint over integer variables.

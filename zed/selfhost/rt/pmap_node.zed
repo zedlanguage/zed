@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/pmap.rs
 
 import rt.heap.{heap_alloc_raw};
-
 import rt.heap_coll.{PMapNodeBody, heap_expect_slot_tag, heap_write_pmap_node, slot_read_pmap_node};
-
 import rt.heap_raw.{
   RtHeap,
   heap_opt_ptr,
@@ -13,13 +11,9 @@ import rt.heap_raw.{
   heap_word_from_ptr,
   rc_header_new,
 };
-
 import rt.heap_tags.{RtError, obj_tag_pmap_node};
-
 import rt.word.{Word, word_as_int, word_unit};
-
 import rt.word_atoms.{Ord, cmp_int};
-
 import rt.word_cmp.{heap_cmp_words};
 
 /// One ancestor step recorded while descending an AVL spine toward a target key.

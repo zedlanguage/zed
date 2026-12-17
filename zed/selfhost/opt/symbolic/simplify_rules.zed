@@ -9,7 +9,6 @@
 //! application.
 
 import opt.symbolic.arena.{SymArena, sym_arena_get, sym_not, sym_one_of, sym_zero_of};
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_add,
@@ -23,15 +22,10 @@ import opt.symbolic.arena_node.{
   sn_sub,
   sn_xor,
 };
-
 import opt.symbolic.arena_ops.{nonzero_under};
-
 import opt.symbolic.arena_pred.{bool_const, is_bool_false, is_bool_true, is_one_const, is_zero_const};
-
 import opt.symbolic.assumptions.{BinderAssumptions};
-
 import opt.symbolic.simplify_fold.{fold_assoc_add, fold_assoc_mul};
-
 import opt.symbolic.types.{
   carrier_bool,
   laws_reals,

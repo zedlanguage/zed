@@ -17,25 +17,15 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_new,
 };
-
 import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim};
-
 import zir.error.{ZirError};
-
 import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.rc_plan.{ZirGraph, ZirNode, ZirOp, ZirRegion, zir_graph_validate};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import num.error.{int_dec_str};
-
 import span.types.{Span, span_synthetic};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Lowers legacy `ZirOp::Select` into a 2-branch RVSDG `Gamma` node.

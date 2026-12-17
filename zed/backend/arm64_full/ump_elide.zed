@@ -12,11 +12,8 @@
 //! - Optional `ZED_RT_ASSERT_UNIQUE` debug-poison hook (`bl zed_rt_assert_unique`) when enabled.
 
 import consts.{A64_ENC, A64_OP, A64_REG};
-
 import encode.{encode_inst, mk_inst};
-
 import isa_tiers.{cond_eq, gi};
-
 import lower_step.{RelocBuf, reloc_call26};
 
 // --- 1. ABI, Logical Symbol, and Encoding Constants ---

@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_plan.rs
 
 import intern.interner.{StringInterner, SymId, interner_get};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.attached_plans.{builder_attach_frame_plan, builder_attach_theta_plan};
-
 import zir.frames.{FrameRequestedSite, FrameWindowPlan};
-
 import zir.frames_plan.{frame_window_plan_from_theta_plan};
-
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.theta.{
   ThetaCheckpointSlot,
   ThetaGenVarSpec,
@@ -33,25 +25,15 @@ import zir.theta.{
   theta_key_only_split_default,
   theta_retention_covers_lookback,
 };
-
 import check.elab.lower_expr_step.{ZirLowerer};
-
 import zir.theta_hash.{theta_plan_new};
-
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId};
-
 import ds.topo.{topo_sort};
-
 import zir.theta_validate.{ThetaError, validate_theta_plan};
-
 import check.elab.lower_gen_break.{collect_expr_ident_syms};
-
 import check.elab.lower_gen_parse.{ParsedLoopBody, ParsedStepLocal};
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.s4_core.plan_types.{
   CheckpointLevelPlan,
   GenGuardPos,
@@ -61,9 +43,7 @@ import check.s4_core.plan_types.{
   RetentionWindow,
   StepLocalPlan,
 };
-
 import check.s4_core.typed_unit.{TypedUnit};
-
 import check.s4_core.util.{get_int_or, sort_dedup_ints, sort_ints};
 
 /// Translates a checked [plan] from `TypedUnit.gen_plans` into a validated, α-invariant content-addressed

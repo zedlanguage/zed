@@ -9,9 +9,7 @@
 //! - Every structural check matches the exact single-use and totality preconditions of `zed-opt`.
 
 import ds.id.{ints_eq};
-
 import intern.interner.{SymId, sym_id_eq};
-
 import opt.rec_fuse.analyze_core.{
   AnalyzeIdx,
   OptEffect,
@@ -26,7 +24,6 @@ import opt.rec_fuse.analyze_core.{
   opt_stage2_none,
   opt_trmc_none,
 };
-
 import opt.rec_fuse.analyze_helpers.{
   const_atom_node,
   detect_nil_dispatch,
@@ -36,7 +33,6 @@ import opt.rec_fuse.analyze_helpers.{
   region_has_self,
   topo_nodes,
 };
-
 import opt.rec_fuse.rec_trmc.{
   find_cons_tail_node,
   find_pred_nil,
@@ -44,7 +40,6 @@ import opt.rec_fuse.rec_trmc.{
   match_trmc_rec,
   trmc_effective_effect,
 };
-
 import opt.rec_fuse.zir_ops.{
   index_of_int,
   rf_empty_func,
@@ -54,13 +49,9 @@ import opt.rec_fuse.zir_ops.{
   rf_node_outputs,
   rf_region_slice,
 };
-
 import opt.rec_fuse_analyze_effects.{region_effect, trmc_control_paths_total_pure};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Detects whether function [fid] is a TRMC list-building producer (`detect_trmc_list`).

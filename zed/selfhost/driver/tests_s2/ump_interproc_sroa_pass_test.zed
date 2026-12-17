@@ -2,7 +2,6 @@
 //! `driver.middle_end.sm_fuse_pass`.
 
 import driver.middle_end.sm_fuse_pass.{run_sm_fuse_pass, sm_fuse_pass_can_run};
-
 import driver.middle_end.ump_interproc_sroa_pass.{
   MAX_TAIL_RETURN_REGS,
   count_distinct_funcs,
@@ -13,25 +12,15 @@ import driver.middle_end.ump_interproc_sroa_pass.{
   run_ump_interproc_sroa_pass_with,
   ump_interproc_sroa_can_run,
 };
-
 import hash.digest.{digest_from_bytes};
-
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_release};
-
 import opt.interproc_sroa.pass.{InterprocSroaResult, sroa_interproc_aggregates};
-
 import opt.interproc_sroa.rewrite_ops.{interproc_sroa_stats_zero};
-
 import opt.interproc_sroa.sroa_test.{build_return_param_chain_mod};
-
 import opt.sm_fuse.{ConsumerAutomatonSummary, ProducerAutomatonSummary};
-
 import span.types.{BytePos, FileId, Span, span_new};
-
 import verify.interproc_sroa_check.{InterprocSroaEntry};
-
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -42,17 +31,11 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_typed,
 };
-
 import zir.builder_emit.{builder_emit_apply, builder_emit_const};
-
 import zir.error.{ZirError};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.rc_insert.{plan_module_rc};
 
 /// Sentinel invalid index.

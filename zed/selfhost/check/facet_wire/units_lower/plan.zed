@@ -4,41 +4,23 @@
 //! Mirrors: crates/zed-check/src/facet_wire/units_lower/plan.rs
 
 import check.facet_wire.units_lower.ho_fn.{HoState, ho_declared_qty, ho_grade_texts};
-
 import check.facet_wire.units_lower.sigs.{UnitWalkShared, numeric_of_ty};
-
 import check.s5a_core.bridge.{extract_single_str_arg};
-
 import check.s5a_core.types_aux.{RwConst, RwNode, RwOp, RwProgram};
-
 import check.unit_check.model.{unit_env_resolve_text};
-
 import check.unit_check.model_a.{QuantityType, qty_strict, qty_unitless};
-
 import check.unit_check.ops_bin.{check_binary_op};
-
 import check.unit_check.ops_bin_a.{BinaryUnitOp};
-
 import domains.units.ext_rat.{Rat, rat_is_int, rat_is_one, rat_is_zero};
-
 import domains.units_affine.cmp.{CrossUnitCmpPlan};
-
 import domains.units_affine.convert_types.{AffineTransform, ConversionTransform, LogTransform};
-
 import domains.units_affine.float_core.{rat_to_f32_exact, rat_to_f64_exact};
-
 import domains.units_affine.types.{CmpKind, ConstNumericVal, NumericKind};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Why a comparison plan has no exact runtime program.

@@ -9,9 +9,7 @@ import zir.theta.{
   theta_plan_has_until_guards,
   theta_plan_may_run_zero_steps,
 };
-
 import zir.theta_validate.{ThetaError, validate_theta_plan};
-
 import zir.theta_eval_frame.{
   effective_retention_cap,
   eval_next_gen_vars_ref,
@@ -19,11 +17,8 @@ import zir.theta_eval_frame.{
   push_retained,
   run_checkpoint_barriers,
 };
-
 import zir.theta_eval_types.{ThetaEvalResult, ThetaEvalInput, ThetaExitReason, ThetaFrameSnapshot, ThetaVal};
-
 import num.int.{I64_MAX};
-
 import zir.bytes.{wrapping_i64};
 
 /// Checks a pre-step atom, bound and while limit in priority order.

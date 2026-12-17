@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-stage/src/decides/norm_sort.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import intern.interner.{SymId};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_bool, expr_call};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_kernel.term.{
   ChainTerm,
   LawId,
@@ -22,9 +18,7 @@ import verify.proof_kernel.term.{
   RewriteTerm,
   SymExprBind,
 };
-
 import stage.decides.{DecidesError};
-
 import stage.decides.kernel_exec.{
   ReflectMeter,
   estimate_expr_bytes,

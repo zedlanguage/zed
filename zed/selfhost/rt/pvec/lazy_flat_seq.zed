@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/pvec/lazy_flat_seq.rs
 
 import rt.flat_vec.{heap_alloc_flat_i64};
-
 import rt.heap.{heap_bump_reuse_count, heap_live_objects, heap_new, heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{PVecRootBody, heap_is_unique_ptr, heap_set_header_len, heap_write_pvec_root};
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_get};
-
 import rt.heap_tags.{RtError, rt_err_out_of_bounds};
-
 import rt.pvec.lazy_flat.{lazy_flat_get, lazy_flat_read_base, pvec_mode_lazy_flat};
-
 import rt.pvec_node.{
   heap_alloc_pvec_empty,
   heap_alloc_pvec_node,
@@ -28,7 +22,6 @@ import rt.pvec_node.{
   pvec_node_words,
   pvec_write_word_at,
 };
-
 import rt.word.{Word, word_int, word_raw_eq, word_unit};
 
 /// Result of attempting an in-place Perceus `push` into a uniquely owned lazy-flat trie.

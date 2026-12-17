@@ -9,11 +9,8 @@ import check.algebras.ast_check_walk_a.{
   ctx_push_resolved,
   ctx_record_alg_result,
 };
-
 import check.algebras.elem_ops.{check_elementary_call};
-
 import check.algebras.laws.{check_reduction_op};
-
 import check.algebras.model.{
   AlgebraType,
   ReductionOp,
@@ -24,21 +21,13 @@ import check.algebras.model.{
   scalar_carrier_is_float,
   scalar_carrier_supports_div,
 };
-
 import check.algebras.ops_a.{check_algebra_binary, fmt_opt_unit, normalize_algebra_unit};
-
 import check.shared_s1.lit.{eval_const_small_int};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.interval.{Interval, iv_lo};
-
 import intern.interner as ast_it_m;
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Local alias for AST `StringInterner`.

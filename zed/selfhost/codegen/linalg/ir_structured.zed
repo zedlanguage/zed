@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/linalg/ir_structured.rs
 
 import codegen.linalg.desc_la.{DenseMatDesc, StructuredKind, VecDesc};
-
 import codegen.linalg.swizzle_ir.{
   emit_affine_2d_offset,
   emit_typed_load,
@@ -13,9 +12,7 @@ import codegen.linalg.swizzle_ir.{
   emit_typed_zero,
   init_i64_sig,
 };
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_val};
 
 /// Formats [kind] for CLIF fast-path annotations.

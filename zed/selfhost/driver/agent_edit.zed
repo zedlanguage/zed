@@ -5,11 +5,8 @@
 //! Mirrors: crates/zed-driver/src/agent_edit.rs
 
 import driver.agent_edit_param.{EditPlanCtx};
-
 import driver.agent_edit_ws.{EditOp, plan_local_unit_edits};
-
 import driver.agent_handles.{extract_decl_entries};
-
 import driver.agent_json.{
   hash_source_hex,
   json_begin_obj,
@@ -21,11 +18,8 @@ import driver.agent_json.{
   json_finish,
   json_writer_new,
 };
-
 import driver.s1_core.error.{DriverError, io_err, rt_err};
-
 import driver.s1_core.sort.{apply_non_overlapping_edits};
-
 import driver.s1_core.text.{
   dec_str,
   is_valid_zed_ident,
@@ -35,17 +29,11 @@ import driver.s1_core.text.{
   str_trim,
   str_trim_end_nl,
 };
-
 import intern.interner.{interner_new};
-
 import span.source.{source_map_get, source_map_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Options governing [edit_source_with_ctx] and `edit_source_replace_decl`.

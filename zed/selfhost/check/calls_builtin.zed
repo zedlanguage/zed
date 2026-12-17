@@ -3,31 +3,18 @@
 //! Mirrors: crates/zed-check/src/calls_builtin.rs
 
 import check.arrow_names.builtin.{validate_and_reorder_builtin_method_args};
-
 import check.arrow_names.slots.{validate_call_arg_order};
-
 import check.coll_methods.{try_check_coll_method};
-
 import check.coll_ops.{is_builtin_coll_ctor_name};
-
 import check.coll_ops.ctors.{check_coll_ctor};
-
 import check.coll_seq.{try_check_prelude_len};
-
 import check.s5a_core.types.{CallSite, CheckInputs, ResolvedCallArg, TypeEnv};
-
 import check.s5a_core.types_ops.{resolved_view_def, resolved_view_expr};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Attempts built-in UFCS method dispatch (collection methods with labeled argument reordering) when no

@@ -4,47 +4,26 @@
 //! Mirrors: crates/zed-driver/src/live_eval/verify.rs
 
 import driver.ddg_emit.{emit_module_ddg_ranks};
-
 import driver.live_eval.cap.{EvalCap, LiveEvalError, eval_cap_validate};
-
 import driver.live_eval.sig_hash.{compute_entry_sig_hash};
-
 import driver.live_eval.types.{VerifiedZirArtifact, unwrap_live_binary_envelope};
-
 import driver.s1_core.sort.{sort_dedup_strs};
-
 import driver.s1_core.text.{dec_str, str_starts_with};
-
 import driver.s1_core.types.{InputTaint, input_taint_max, prelude_mangle_prefix};
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{span_synthetic};
-
 import verify.trace_order.{verify_trace_order_cert};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.codec_bin.{decode_binary};
-
 import driver.live_eval.verify_norm.{module_has_cryptosafe_marker, normalize_par_bool_ddg_ranks};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.validate.{validate_module};
 
 /// Verifies an externally constructed, `mix`-specialized, or runtime-assembled `ZirModule` fail-closed before

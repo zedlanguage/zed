@@ -3,61 +3,33 @@
 //! `approx` (`PortCaps = []`, `SyntaxMode::DotAssign`).
 
 import check.algebras.{alg_flags};
-
 import check.approx.{approx_oracle_check};
-
 import check.approx.oracle.{oracle_value_from_rat};
-
 import check.approx.spec_a.{ApproxAnnotSpec};
-
 import check.inexact.{inexact_join};
-
 import check.layout.{layout_check_remap_transpose};
-
 import check.linalg.{linalg_parse_einsum, linalg_plan_dispatch};
-
 import check.order.{order_discharge_sort};
-
 import check.order.discharge.{sort_request_stable};
-
 import check.order.lattice_a.{order_key_identity, order_rel_strict_asc};
-
 import check.order_facet.{order_facet_check_join};
-
 import check.quant.{quant_check_fixed_overflow};
-
 import check.shared_s1.rat_fmt.{nrat_or_zero};
-
 import check.taint.{taint_standard_config, taint_standard_lattice};
-
 import check.tensor.{tensor_check_cross};
-
 import check.tensor.units_a.{tensor_type_plain};
-
 import check.unit_check.{unit_check_env_with_prelude};
-
 import domains.core_rat as crat;
-
 import domains.shapes.shape_type.{shape_vector};
-
 import domains.shapes.size_expr.{size_from_int};
-
 import domains.shapes.unify.{unifier_new};
-
 import domains.units.ext_intern.{interner_new};
-
 import num.int.{int_from_zed};
-
 import num.rat as nrat;
-
 import span.types.{span_synthetic};
-
 import types.quant.fixed.{FixedSpec};
-
 import zir.layout.core.{zir_layout_new};
-
 import zir.layout.dim.{layout_dim_static_nonneg};
-
 import zir.layout.mode.{layout_mode_leaf, layout_mode_tuple};
 
 /// Cross-subsystem liveness summary proving all 11 facet and domain checkers link and execute.

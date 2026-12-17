@@ -6,33 +6,19 @@
 //! Mirrors: crates/zed-check/src/linalg.rs
 
 import check.linalg.ast_check as lac;
-
 import check.linalg.ast_enter_a as lae_a;
-
 import check.linalg.contraction_a as lcn_a;
-
 import check.linalg.dispatch as ldp;
-
 import check.linalg.einsum_a as lei_a;
-
 import check.linalg.matrix_ops_a as lmo_a;
-
 import check.linalg.structure as lst;
-
 import check.tensor.units_a.{TensorType};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc};
-
 import domains.units.ext_intern as unit_it_m;
-
 import intern.interner as ast_it_m;
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{DeclId};
 
 /// Local alias for unit `StringInterner`.

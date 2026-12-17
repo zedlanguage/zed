@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/ffi/diag.rs
 
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import span.types.{Span, span_new};
 
 /// Permanent diagnostic code for non-FFI-safe / unrepresentable Zed types crossing C FFI.

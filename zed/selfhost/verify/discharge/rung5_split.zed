@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-verify/src/discharge/rung5.rs (`push_if_visit_node`, `split_earliest_if_iter`) 1-to-1.
 
 import intern.interner.{SymId};
-
 import verify.discharge.expr_ops.{OptProofExpr, default_proof_expr, pe_binary, pe_call, pe_unary};
-
 import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
 
 /// Payload returned when [split_earliest_if_iter] finds an `If` expression.

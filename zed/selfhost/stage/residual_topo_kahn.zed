@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/residual_topo.rs (`kahn_topo_order`).
 
 import ds.id as dsid;
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId};
-
 import stage.p2_core.arr.{HeapItem, min_heap_pop_item, min_heap_push_item};
 
 /// Builds `(indeg, adj)` arrays from dense per-slot predecessor lists [preds_per_slot].

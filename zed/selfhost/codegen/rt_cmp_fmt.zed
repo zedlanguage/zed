@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/rt_cmp.rs
 
 import codegen.s2_core.abi.{internal_multi_payload_tag};
-
 import codegen.s2_core.bits.{int_str, u64_to_hex16};
-
 import codegen.s2_core.clif.{SimEntry, SimField, SimHeap, sim_get_slot};
-
 import num.int.{Int, int_from_zed, int_to_string};
-
 import rt.word.{Word, word_as_atom, word_as_bool, word_as_int, word_is_unit};
-
 import rt.word_atoms.{tag_f64};
 
 /// Decodes an inline `Int` or heap `#bigint` `Word` into exact `Int`.

@@ -13,13 +13,9 @@
 //! popped once, so a walk is `$O(V + E)$`, and `SymSet` keeps deduplication `$O(1)$` per symbol.
 
 import intern.interner.{StringInterner, SymId};
-
 import intern.sym_set.{SymSet, sym_set_insert};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.gen.{LoopSyntaxSummary};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Payload of `#stmt` in [WalkTask].

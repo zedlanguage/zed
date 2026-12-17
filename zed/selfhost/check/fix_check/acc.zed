@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/fix_check/acc.rs
 
 import check.fix_check.guards.{GenForceReason, PushKeyForm};
-
 import check.fix_check.orders.{LatticeKind, VarDomainClass, lattice_kind_requires_bounded_int_acc};
-
 import check.fix_check.polarity.{PolarityCtx, eval_expr_polarity, is_frames_prev_field};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena.{ty_arena_get};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.coll_rules.{is_finite_type};
 
 /// Accumulated per-variable update classification state across a loop body.

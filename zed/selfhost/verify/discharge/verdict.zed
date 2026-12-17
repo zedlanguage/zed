@@ -6,13 +6,9 @@
 //! all binder domains.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{sym_id};
-
 import verify.discharge.expr_ops.{default_proof_expr, default_proof_val, int_to_dec_str};
-
 import verify.discharge.lattice.{
   BuildPolicy,
   ObligationCategory,
@@ -23,7 +19,6 @@ import verify.discharge.lattice.{
   obligation_grade_is_proof,
   waiver_kind_eq,
 };
-
 import verify.discharge.types.{
   BinderDomain,
   CounterexampleWitness,
@@ -34,11 +29,8 @@ import verify.discharge.types.{
   StructuralRefusal,
   obligation_hash_tag,
 };
-
 import verify.proof_kernel.expr.{ProofExpr, ProofVal};
-
 import verify.proof_kernel.hash.{expr_digest};
-
 import verify.proof_replay.types.{ZedProofArtifact};
 
 /// Optional achieved [RungId] in [DischargeVerdict].

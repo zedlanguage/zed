@@ -4,27 +4,16 @@
 //! `lower_region_to_cert_dag`, dead non-constant rejection, and `O(N)` flattened AC digests).
 
 import ds.id.{fill_bools, set_bool};
-
 import hash.digest.{Digest};
-
 import verify.egraph_verify.codec.{compute_all_term_dag_digests};
-
 import verify.egraph_verify.flat_ac.{compute_all_flat_ac_digests};
-
 import verify.egraph_verify.term.{CertNode, CertOpNode, CertSort, OptCertSort};
-
 import verify.egraph_verify.term_ops.{cert_node_children};
-
 import verify.egraph_verify.trace_bind_prim.{lower_const, lower_prim_to_cert};
-
 import verify.egraph_verify.trace_bind_util.{compute_typed_term_digests};
-
 import zir.arr.{OptInt, get_bool, get_int};
-
 import zir.facts.{ZirType, edge_fact_unknown};
-
 import zir.ir.{Node, Region, ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan, PrimOp};
 
 /// Maximum unsigned 32-bit integer value.

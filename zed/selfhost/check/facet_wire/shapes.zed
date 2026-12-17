@@ -5,45 +5,25 @@
 //! Mirrors: crates/zed-check/src/facet_wire/shapes.rs
 
 import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
-
 import check.s5a_core.bridge.{parse_int_lexeme};
-
 import check.s5a_core.env_ops.{unwrap_annotated_decl};
-
 import check.s5a_core.types.{ResolvedUnitView};
-
 import check.s5a_core.types_aux.{AstTypeId};
-
 import check.s5a_core.types_ops.{resolved_view_def, resolved_view_expr};
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{DiagDoc, Label, diag_error, diag_with_note};
-
 import domains.shapes.expr.{SizeVarId};
-
 import domains.shapes.ops.{unify_exact_shapes};
-
 import domains.shapes.shape_type.{ShapeAxis, TensorShape, axis_named, axis_unnamed, shape_new};
-
 import domains.shapes.size_expr.{SizeExpr, size_display, size_from_int, size_var, size_wildcard};
-
 import domains.shapes.unify.{ShapeUnifier, unifier_fresh_var, unifier_new, unifier_solve};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefInfo, Resolution};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.side.{arena_array_type_dims};
-
 import syntax.ast.ty_pat.{ShapeDim};
 
 /// Permanent diagnostic code for call-site tensor shape mismatch.

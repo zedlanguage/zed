@@ -3,47 +3,26 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/local_method.rs
 
 import intern.interner.{SymId};
-
 import resolve.lookup.{resolved_unit_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{arena_get};
-
 import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{zir_edge_fact};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.{ElabError};
-
 import check.elab.kernel_bridge_step.{KBlockItem, KFuncInfo, KStep, KernelLowerer, def_sym};
-
 import check.elab.lower_closure.{compute_lambda_captures_typed};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer, zir_create_region, zir_def_fact_ro};
-
 import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
-
 import check.elab.lower_ty.{lower_type_to_edge_fact};
-
 import check.s4_core.ast_walk.{resolved_decl_def};
-
 import check.s4_core.closure_types.{CaptureInputs, CaptureSet};
-
 import check.s4_core.typed_unit.{typed_def_type};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
-
 import check.s4_core.zir_step_types.{SavedLambdaEnv};
 
 /// Sentinel invalid definition ID for out-of-bounds guards.

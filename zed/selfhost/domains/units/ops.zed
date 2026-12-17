@@ -5,13 +5,9 @@
 //! `crates/zed-domains/src/units/ops.rs`, pairing with `ops_rules.zed`.
 
 import domains.units.base_exp.{bexp_has_rational_ratio_to};
-
 import domains.units.def.{UnitOpContext};
-
 import domains.units.expand_eval.{reg_expand_vec_to_base};
-
 import domains.units.ext_rat.{rat_from_int, rat_is_one};
-
 import domains.units.ops_rules.{
   UnitOp,
   UnitOpResult,
@@ -29,11 +25,8 @@ import domains.units.ops_rules.{
   require_arity,
   require_linear,
 };
-
 import domains.units.prefix.{OptInt};
-
 import domains.units.registry.{UnitRegistry, reg_resolved_by_axis};
-
 import domains.units.types.{
   LogBase,
   Unit,
@@ -44,7 +37,6 @@ import domains.units.types.{
   unit_log,
   unit_one,
 };
-
 import domains.units.vec.{uvec_as_single_axis, uvec_eq, uvec_is_one, uvec_pow};
 
 /// Checks forward trig functions (`sin`, `cos`, `tan`): accepts `1` or `rad` (no kind).

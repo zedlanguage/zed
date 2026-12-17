@@ -6,9 +6,7 @@
 //! value-threaded context state `[int]`.
 
 import domains.core_ds.{DiGraph, digraph_reverse, digraph_succs, get_bool, get_int, repeat_int, set_int};
-
 import domains.core_wto.{WtoForest, bourdoncle_wto, bourdoncle_wto_all};
-
 import domains.wto_val.{WtoConfig, collect_wto_component_nodes, pop_int};
 
 /// Callback table implementing `WtoCtxLattice<Ctx>` over compact `int` lattice handles and context state

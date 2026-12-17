@@ -5,11 +5,8 @@
 //! keyed `Map((int, int), int)` lookups.
 
 import domains.acyclic_lin_unary.{get_iv, set_iv};
-
 import domains.core_ds.{get_int};
-
 import domains.core_num.{floor_div};
-
 import domains.interval.{Interval, iv_at_least, iv_at_most, iv_eq, iv_meet};
 
 /// Directed weighted cross edge `(u, v, w)` in the doubled UTVPI graph.

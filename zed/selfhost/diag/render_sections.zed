@@ -5,17 +5,11 @@
 //! truncation rule (`design/04-07 §3.1`) while preserving full chains on all 6 cycle diagnostics.
 
 import diag.model.{DiagDoc, Severity, diag_code_is_cycle};
-
 import diag.repair.{RepairOption};
-
 import diag.sanitize.{sanitize_inline};
-
 import span.source.{SourceMap, source_map_get};
-
 import span.types.{LineCol, Span};
-
 import diag.target_blocker.{TargetBlocker, target_blocker_stage_as_str};
-
 import diag.text_util.{join_str_chunks, diag_int_dec};
 
 /// Output styling mode for text diagnostic renderers.

@@ -7,9 +7,7 @@
 //! so `8x` input growth scales memory cleanly by `8.00x` with zero `BigInt` overhead.
 
 import ds.id.{fill_ints, set_int, u32_max};
-
 import syntax.user_grammar.compile_types.{UserRuleId};
-
 import syntax.user_grammar.value.{ParsedValueId};
 
 local MEMO_MASK_31 = 0x7FFF_FFFF;

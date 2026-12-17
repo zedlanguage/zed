@@ -8,13 +8,9 @@
 //! handler), so the handler can refill the taken field.
 
 import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_dismantle_layout.{value_ownership_layout};
-
 import zir.rc_model.{ModuleRcPlan, RcOp, RcPlanError, rc_plan_node};
-
 import zir.rc_verify.base.{
   ElseShellInfo,
   VerifyExt,
@@ -22,11 +18,8 @@ import zir.rc_verify.base.{
   int_list_contains,
   verify_ext_is_moved_outer_in,
 };
-
 import zir.rc_verify.query.{else_body_result_node};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Copies the shell map [found] to the `ElseHandle` node, its body, and its handlers (Rust

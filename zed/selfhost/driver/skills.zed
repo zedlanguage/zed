@@ -14,11 +14,8 @@ import driver.s2_core.json.{
   json_str_val,
   json_writer_new,
 };
-
 import driver.s2_core.text.{str_contains_substr, str_strip_trailing_cr, str_to_ascii_lower, str_trim_end_nl};
-
 import driver.s2_core.types.{DriverError};
-
 import resolve.deps.text.{
   int_to_str,
   is_ascii_alnum,
@@ -29,7 +26,6 @@ import resolve.deps.text.{
   str_strip_prefix,
   str_trim,
 };
-
 import zir.arr.{get_str};
 
 /// ASCII byte constants for Markdown line and heading scanning.

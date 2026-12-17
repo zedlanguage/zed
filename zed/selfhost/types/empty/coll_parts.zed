@@ -9,13 +9,9 @@
 //! Mirrors the shared parts and covered-element goals of `crates/zed-types/src/empty_coll.rs`.
 
 import domains.product.{IntDomain};
-
 import types.arena_repr.{nonneg_int_domain};
-
 import types.empty.fast_classify.{ConjFiniteness};
-
 import types.empty.goal.{GoalNode, GoalPool, PoolGoal};
-
 import types.empty.goal_build.{AllocOut, goal_any_nodes, goal_not};
 
 /// Element type and length domain of one `Array` literal.

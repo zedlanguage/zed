@@ -11,11 +11,8 @@
 //! takes linear time.
 
 import intern.interner.{SymId};
-
 import opt.symbolic.types.{carrier_int};
-
 import zir.arr.{get_int};
-
 import zir.facts.{
   Congruence,
   DomainSummary,

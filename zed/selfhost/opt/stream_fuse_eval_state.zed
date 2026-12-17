@@ -10,7 +10,6 @@
 //! - [eval_tumbling_window] maintains ascending `win_start` buckets matching `BTreeMap<i64, Vec>`.
 
 import opt.stream_fuse_eval_ops.{failure_tag_of};
-
 import opt.stream_fuse_eval_types.{
   StreamEvalOutcome,
   StreamRow,
@@ -24,7 +23,6 @@ import opt.stream_fuse_eval_types.{
   sat_sub_i64,
   stream_row_cmp_kv,
 };
-
 import zir.stream_ir_ops.{StreamEffect};
 
 /// $O(1)$ circular FIFO ring buffer backing `Delay` and `NestedFixFeedback` stages.

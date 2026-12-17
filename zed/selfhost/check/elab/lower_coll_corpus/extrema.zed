@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_coll_corpus/extrema.rs
 
 import span.types.{Span};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import check.coll_search.{CollSearchOp};
-
 import check.elab.lower_coll_corpus.{
   bool_f,
   call_cb,
@@ -25,7 +19,6 @@ import check.elab.lower_coll_corpus.{
   int_f,
   key_at,
 };
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,

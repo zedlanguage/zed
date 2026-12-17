@@ -8,29 +8,17 @@
 //! item costs time linear in its annotations plus the callees' cost.
 
 import span.types.{Span, u32_max};
-
 import syntax.ast.{arena_alloc_expr, arena_expr_span};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.decl_item.{DeclAnnotated};
-
 import syntax.ast.expr.{ExprAnnotated};
-
 import syntax.ast.expr_ops.{SortDir};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{at, at_eof, current, eat, error_unexpected, peek, prev_span};
-
 import syntax.parser.core_ops.{BlockItem};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{sync_to_stmt};
-
 import syntax.parser.stmt_lookahead.{
   looks_like_binding,
   looks_like_function_decl,
@@ -38,7 +26,6 @@ import syntax.parser.stmt_lookahead.{
   looks_like_push,
   looks_like_signature,
 };
-
 import syntax.parser.stmt_parts.{
   is_annot_kind,
   is_decl_keyword,

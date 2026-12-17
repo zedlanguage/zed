@@ -4,9 +4,7 @@
 //! `meet_add_sub_congruences` from `crates/zed-domains/src/preimage.rs` line-by-line.
 
 import domains.acyclic_lin_unary.{exclude_int};
-
 import domains.congruence.{Congruence, cong_add, cong_meet, cong_singleton, cong_sub};
-
 import domains.constraint.{
   CmpOp,
   LinearConstraint,
@@ -22,19 +20,12 @@ import domains.constraint.{
   utvpi_sum,
   utvpi_upper,
 };
-
 import domains.core_num.{ceil_div, default_crt_max_bits, floor_div, rem_positive};
-
 import domains.core_rat.{Rat, rat_eq, rat_floor, rat_from_int, rat_is_integer, rat_one, rat_zero};
-
 import domains.finite_set.{fs_without};
-
 import domains.interval.{iv_at_least, iv_at_most, iv_meet, iv_singleton};
-
 import domains.product.{IntDomain, OptFinite, idom_reduce, idom_top};
-
 import domains.product_scalar.{ScalarDomain};
-
 import domains.refusal.{DomainRefusal, refusal_var_out_of_bounds};
 
 /// Guard expression whose truth tightens variable domains via backward preimage.

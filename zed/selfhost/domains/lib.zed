@@ -11,39 +11,22 @@
 //! `domains.*` and are kept strictly decoupled from this core facade.
 
 import domains.acyclic_lin.{AcyclicLinearSolver, acyclic_lin_new};
-
 import domains.bound.{Bound, bound_is_finite};
-
 import domains.congruence.{Congruence, cong_top};
-
 import domains.constraint.{CmpOp, LinearConstraint, UtvpiConstraint, VarId, var_id};
-
 import domains.core_ds.{digraph_from_edges};
-
 import domains.diff_graph.{DiffGraph, diff_graph_new};
-
 import domains.finite_set.{FiniteSet, fs_empty};
-
 import domains.float_interval.{fiv_top};
-
 import domains.float_interval.carrier.{CanonFloat, FloatInterval};
-
 import domains.interval.{Interval, iv_top};
-
 import domains.preimage.{PreimageOut, narrow_guards};
-
 import domains.preimage_float.{narrow_float_cmp_const};
-
 import domains.preimage_int.{Guard, guard_to_linear, guard_to_utvpi};
-
 import domains.product.{IntDomain, idom_top};
-
 import domains.product_scalar.{ScalarDomain};
-
 import domains.refusal.{DomainRefusal, refusal_kind_name};
-
 import domains.utvpi.{UtvpiSolver, utvpi_new};
-
 import domains.wto_ctx.{
   WtoCtxOps,
   WtoCtxReport,
@@ -51,9 +34,7 @@ import domains.wto_ctx.{
   solve_wto_all_with_ctx,
   solve_wto_with_ctx,
 };
-
 import domains.wto_solver.{solve_wto_all, solve_wto_all_cfg, solve_wto_cfg};
-
 import domains.wto_val.{
   WtoConfig,
   WtoVal,

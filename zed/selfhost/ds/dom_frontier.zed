@@ -5,9 +5,7 @@
 //! `$O(V + E + \sum |DF[u]|)$` time and memory.
 
 import ds.dom.{Dominators, dom_is_reachable, graph_fingerprint};
-
 import ds.graph.{DiGraph, digraph_node_count, digraph_reverse};
-
 import ds.id.{NodeId};
 
 /// Walks `idom` ancestors upward from predecessor [p] to [stop], appending [b] to `DF[r]`.

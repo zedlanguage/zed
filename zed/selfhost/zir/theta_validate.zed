@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-zir/src/theta_validate.rs
 
 import zir.error.{ZirError};
-
 import zir.rc_model.{RcPlanError};
-
 import zir.theta.{
   ThetaCheckpointSlot,
   ThetaGenVarSpec,
@@ -21,11 +19,8 @@ import zir.theta.{
   theta_step_count_has_runtime_stops,
   theta_step_count_min_steps,
 };
-
 import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int};
 
 /// Payload for [ThetaError] slot/level mismatches `(expected, got)`.

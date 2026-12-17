@@ -7,7 +7,6 @@
 //! `O(N log N)` scan complexity, call-clobber safety, and reserved-register exclusion (`x18`, `rsp`, `rbp`).
 
 import consts.{NO_REG, RA_PACK};
-
 import reg_model.{
   ArchRegModel,
   arch_fixed_clobber_mask,
@@ -17,9 +16,7 @@ import reg_model.{
   arch_is_destructive_op,
   arch_vec_is_allocatable,
 };
-
 import regalloc.{RaProgram, RaResult};
-
 import regalloc_heap.{
   build_phys_to_slot,
   compute_spill_layout,
@@ -30,7 +27,6 @@ import regalloc_heap.{
   range_hits_sorted,
   spill_slot_offset,
 };
-
 import util.{fill_i, gi, mask_has, si};
 
 /// Preferential move-coalescing and ABI register hints for [RaProgram].

@@ -5,7 +5,6 @@
 //! `crates/zed-resolve/src/grants_dp.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.grants_model.{
   DeclNode,
   DenierHit,
@@ -15,7 +14,6 @@ import resolve.grants_model.{
   dummy_unit_grant_input,
   empty_denier_pair,
 };
-
 import resolve.model.{DefId};
 
 /// Picks the first `DenierHit` in [pair] whose `package_id` differs from [target_pkg].

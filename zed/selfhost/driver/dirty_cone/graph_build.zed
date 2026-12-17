@@ -16,11 +16,8 @@ import driver.dirty_cone.{
   cone_node_id,
   cone_node_spec_sentinel,
 };
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import rt.memo.{fact_addr_eq};
-
 import zir.ddg_rank.{ValueDdgRank, version_rank_new};
 
 /// Validates dense `0..N` node IDs and unique `FactAddr` keys in `O(N)`.

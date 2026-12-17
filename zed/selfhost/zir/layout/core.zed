@@ -8,9 +8,7 @@
 //! graph is strictly acyclic.
 
 import zir.layout.dim.{LayoutDim, layout_dim_eq, layout_dim_zero};
-
 import zir.layout.mode.{LayoutMode, layout_mode_eq};
-
 import zir.layout.swizzle.{LayoutSwizzle, layout_swizzle_eq, layout_swizzle_is_affine};
 
 /// Optional verified $\mathrm{GF}(2)$ [LayoutSwizzle] attached to a [ZirLayout].

@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_coll_quant/loops.rs
 
 import check.coll_quant.{CollQuantCarrier};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
-
 import intern.interner.{SymId};
-
 import kernel.term.{term_alloc_spanned};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{TermId, val_bool, val_int};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span};
 
 /// Unbounded lazy range step cap for kernel oracle evaluation (`1000000`).

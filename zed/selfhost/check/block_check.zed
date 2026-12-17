@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/block_check.rs
 
 import check.block_check.analyze.{finish_uniform_block};
-
 import check.block_check.branches.{check_if_uniform_branches, check_match_uniform_branches};
-
 import check.block_check.branches_loop.{finish_for_uniform, finish_loop_uniform};
-
 import check.block_check.destruct.{finish_bind_stmt, note_bind_stmt, note_decl_bind};
-
 import check.block_check.post.{verify_unit_uniform_blocks};
-
 import check.block_check.post_slots.{BlockEffectSummary, block_effect_summary_empty};
-
 import check.block_check.prepass.{precollect_empty_callables};
-
 import check.block_check.types.{
   BlockForm,
   BlockTable,
@@ -32,25 +25,15 @@ import check.block_check.types.{
   check_config_dot_assign,
   dot_assign_active,
 };
-
 import check.block_check.unused_val.{check_unit_unused_values};
-
 import check.effects.dead_types.{DeadBranchTable, dead_branch_table_new, dead_record_branch};
-
 import check.effects.types.{EffectTable, effect_table_new};
-
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_new, resolved_view_empty};
-
 import intern.interner.{interner_new};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_alloc_expr, arena_expr, arena_new};
-
 import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
-
 import syntax.ast.expr.{ExprBlock};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// Returns the branch-classification [BlockForm] of [expr] without AST unwrapping, defaulting to `#bareExpr`

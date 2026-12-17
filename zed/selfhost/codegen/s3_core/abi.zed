@@ -1,9 +1,7 @@
 //! Shared ABI, `AtomTable`, `ValRepr`, `SsaVal`, and `OptLevel` boundary types for Shard 3.
 
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import zir.bytes.{int_to_le_bytes};
 
 /// Reserved internal `AtomPayload` tag for exact rational values (`u32::MAX - 1`).

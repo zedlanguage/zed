@@ -12,7 +12,6 @@
 //!   `#invalidVar(var, num_vars)` on the first out-of-range ID.
 
 import opt.newton_fix.semiring.{SemiVal, SemiringKind};
-
 import zir.arr.{get_int, sort_ints};
 
 /// Compact handle identifying a variable `x_i` in a [PolySystem] (`zed_opt::newton_fix::PolyVar`).

@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/join/check_nway.rs
 
 import check.join.diag.{diag_incompatible_keys, diag_invalid_interval};
-
 import check.join.helpers.{check_key_validity, is_subtype_sound};
-
 import check.join.range.{IntervalJoinInput, IntervalOverlapPlan, check_interval_overlap_join};
-
 import check.s3_core.coll_shape.{extract_collection_shape, split_arg_atoms, wrap_atoms};
-
 import check.s3_core.diag_helpers.{expect_arity_diag, invalid_op_diag};
-
 import check.s3_core.env.{CallSite, CheckEnv, ResolvedCallArg, check_env_push_diag};
-
 import check.s3_core.order_types.{order_table_set};
-
 import diag.model.{DiagDoc};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_array, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
-
 import types.carrier.{carrier_mask_intersects};
-
 import types.union_project.{project_tuple_elem};
 
 /// Canonical range-algebra operation mode (`rangeUnion`, `rangeIntersect`, `rangeDiff`).

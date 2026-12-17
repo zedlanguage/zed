@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/linalg/lower_bridge.rs
 
 import codegen.linalg.desc_la.{LinalgLowerError, StructuredKind};
-
 import codegen.linalg.emit_la.{lower_linalg_plan_into_module};
-
 import codegen.linalg.plan.{LinalgKernelOp, LinalgKernelPlan, linalg_kernel_plan_new};
-
 import codegen.rt_linalg.{
   OP_LINALG_CROSS3,
   OP_LINALG_CROSS7,
@@ -23,15 +20,10 @@ import codegen.rt_linalg.{
   OP_LINALG_DYN_STRUCT_MATVEC_DIAG,
   OP_LINALG_DYN_STRUCT_MATVEC_MAT,
 };
-
 import codegen.s2_core.clif.{ClifModule};
-
 import num.error.{int_dec_str};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.linalg_ad_meta.{ZirLinalgOp, ZirLinalgTag, ZirStructuredKind};
 
 /// Maps a ZIR structured matrix tag [kind] to its `linalg` backend [StructuredKind].

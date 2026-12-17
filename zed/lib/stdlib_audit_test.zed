@@ -1,10 +1,7 @@
 //! Regression tests for audited stdlib bugs under `zed/lib/`.
 import math.{q16_sqrt};
-
 import dataframe.io_delim.{iot_int_to_f64, iot_to_delim_i_impl};
-
 import dataframe.json_num.{df_push_int_ascii};
-
 import formats.toml.{tcfg_parse_toml};
 
 /// Verifies `q16_sqrt` converges for large arbitrary-precision integers (e.g. `2^100`).

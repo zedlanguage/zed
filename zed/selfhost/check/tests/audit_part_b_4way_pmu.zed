@@ -9,13 +9,9 @@ import check.order.lattice_a.{
   order_rel_reversed,
   order_rel_strict_asc,
 };
-
 import check.taint.path_map_a.{sym_path_key};
-
 import check.witness.diag.{format_witness_val};
-
 import domains.injective.types.{WitnessVal};
-
 import intern.interner.{SymId, interner_new};
 
 /// 4-way differential parity entry point (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF`).

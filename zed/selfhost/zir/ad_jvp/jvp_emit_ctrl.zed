@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-zir/src/ad_jvp/emit.rs.
 
 import zir.ad_jvp.jvp_emit.{JvpBuilder, jb_latch_err};
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_else_handle,
@@ -16,13 +15,9 @@ import zir.builder_emit.{
   builder_emit_return,
   builder_emit_theta,
 };
-
 import zir.facts.{EdgeFact};
-
 import zir.ir_ops.{ApplyTarget, ElseArm};
-
 import span.types.{Span};
-
 import zir.arr.{OptInt};
 
 /// Emits a direct or indirect `Apply` node into [region], latching any `ZirError`.

@@ -10,9 +10,7 @@ import zir.reuse_loop_eval_types.{
   ValueHoleEvalStats,
   ValueHoleEvalResult,
 };
-
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.bytes.{wrapping_i64};
 
 /// Applies one rewrite to a cell payload.

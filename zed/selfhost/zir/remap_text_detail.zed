@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-zir/src/remap_text.rs
 
 import zir.remap.{UniqueFieldDetail, ZirEdgeInvertibility, ZirProofGrade, ZirWitnessDetail};
-
 import zir.remap_codec_tags.{parse_bit_swizzle_text};
-
 import zir.codec_text_lex.{
   TextLexer,
   parse_int_str,
@@ -18,13 +16,9 @@ import zir.codec_text_lex.{
   text_lexer_parse_u32,
   text_lexer_peek_rparen,
 };
-
 import zir.codec_text_lex_ext.{text_lexer_next_string};
-
 import zir.error.{CodecError};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import zir.bytes.{rat_from_ints};
 
 /// Parses `(detail ...)` into a [ZirWitnessDetail](remap.zed).

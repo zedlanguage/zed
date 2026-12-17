@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-syntax/src/format/canon_error.rs
 
 import span.types.{span_int_to_dec};
-
 import syntax.ast_eq.ctx.{AstMismatch, ast_mismatch_display};
-
 import syntax.error.{SyntaxError};
 
 /// Payload of `#reparseFailed` in [CanonicalFormatError].

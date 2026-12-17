@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_precond.rs
 
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{StringInterner, SymId};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{collect_kind_children, node_inputs_or_empty};
-
 import verify.rec_fuse_check_precond_prim.{
   EffectKind,
   OptFuncId,
@@ -20,11 +16,8 @@ import verify.rec_fuse_check_precond_prim.{
   type_contains_state,
   value_def_empty,
 };
-
 import zir.arr.{OptInt, contains_int, get_int};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Result of classifying a region or node subtree effect (`#ok(eff)` or `#err(impure_node)`).

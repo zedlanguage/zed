@@ -4,53 +4,29 @@
 //! Mirrors: crates/zed-check/src/remap_expr.rs
 
 import check.group.{infer_nested_morphism, peel_morphism_levels};
-
 import check.remap_expr_law.{RemapFinishState, discharge_remap_law};
-
 import check.remap_expr_names.{RemapReducerKind, check_remap_reducer, compute_remap_level_names};
-
 import check.remap_lit.{wrap_atoms};
-
 import check.s5b_core.diag_helpers.{e_type_mismatch, invalid_op_diag, push_constrained_diag};
-
 import check.s5b_core.env.{TypeEnv};
-
 import check.witness.{InjectivityCertificate};
-
 import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo};
-
 import diag.model.{diag_error};
-
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.remap.{RemapClause};
-
 import types.arena_ctors.{arena_bounded_morphism, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.coll.key_valid.{is_valid_key_type};
-
 import types.coll_rules.{is_finite_iterable};
-
 import zir.keypath.{LineageTransform};
-
 import zir.remap.{EmptyLevelPolicy, RemapMoveKind};
 
 /// Checked plan for a surface `Expr::Remap` consumed by both ZIR and kernel lowering.

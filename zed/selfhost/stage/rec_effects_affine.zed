@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-stage/src/rec_effects_affine.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import verify.termination.{AffineMeasure, AffineTerm};
-
 import stage.p2_core.arr.{HeapItem, sort_heap_items};
-
 import stage.p2_core.ast_util.{parse_int_sym};
 
 /// Explicit RPN operator stack item for iterative affine expression evaluation.

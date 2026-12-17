@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/value.rs
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import syntax.user_grammar.error.{GrammarSyntaxError};
 
 local I64_MAX = 0x7FFF_FFFF_FFFF_FFFF;

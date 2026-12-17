@@ -354,3 +354,53 @@ q(x: int[1, 2, 3]) -> bool = x is int[2]; /* trailing block */
     assert!(out.contains("x is int[2];  /* trailing block */"), "{out}");
     Ok(())
 }
+
+#[test]
+fn consecutive_imports_pack_without_blank_lines() -> TestRes {
+    let src = "\
+import a.{x};
+
+import b.{y};  // keep trailing note
+
+import c.{z};
+
+struct S { v: int }
+
+f() -> int = 1;
+";
+    let out = canon_ok(src, SyntaxMode::DotAssign)?;
+    assert_eq!(
+        out,
+        "\
+import a.{x};
+import b.{y};  // keep trailing note
+import c.{z};
+
+struct S { v: int }
+
+f() -> int = 1;
+"
+    );
+    let mut interner = Interner::new();
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let direct = format_module_with_mode(
+        &parsed.arena,
+        &interner,
+        &parsed.top_decls,
+        SyntaxMode::DotAssign,
+    );
+    assert_eq!(
+        direct,
+        "\
+import a.{x};
+import b.{y};
+import c.{z};
+
+struct S { v: int }
+
+f() -> int = 1;
+"
+    );
+    Ok(())
+}

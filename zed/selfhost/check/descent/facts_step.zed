@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/descent/facts.rs
 
 import check.descent.facts_call.{expr_subterm_fact, extract_intra_scc_call};
-
 import check.descent.facts_expr.{
   classify_builtin_callee,
   classify_builtin_method_call,
@@ -11,35 +10,20 @@ import check.descent.facts_expr.{
   unwrap_local_decl_annots,
   unwrap_loop_target,
 };
-
 import check.descent.facts_expr.alloc_ops.{collect_bind_names};
-
 import check.descent.facts_pat.{SubtermFact, extract_pat_numeric_guards, extract_pat_subterms};
-
 import check.descent.model.{DescentFnSig, DescentOrigin, SizeChangeGraph};
-
 import check.descent.numeric_expr.{AffineExpr, NumericGuard, extract_numeric_guards};
-
 import check.ports_consume.walk.{collect_pat_binders};
-
 import domains.interval.{Interval};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
-
 import syntax.ast.expr.{ExprBlock, ExprCall, ExprMatch, ForGen};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.gen_keys.{InitTarget};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.remap.{remap_child_exprs};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Complete per-function body summary produced by one iterative AST traversal.

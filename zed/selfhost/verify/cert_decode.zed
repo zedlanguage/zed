@@ -4,7 +4,6 @@
 //! `verify.cert_decode_linear` to keep every module strictly under 500 LOC).
 
 import hash.digest.{digest_cmp, digest_zero};
-
 import verify.cert.{
   BuilderKind,
   DomainFactJust,
@@ -19,13 +18,9 @@ import verify.cert.{
   VerifyCert,
   algebra_law_from_number,
 };
-
 import verify.cert_codec_enc.{linear_witness_digest};
-
 import verify.cert_decode_linear.{ReadLinearWitnessRes, read_flag, read_ids, read_linear_witness};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, reader_byte, reader_count_min, reader_digest, reader_offset, reader_u32v};
 
 /// Decoded [FusionCert] paired with advanced [Reader].

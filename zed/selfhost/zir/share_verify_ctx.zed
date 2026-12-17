@@ -6,7 +6,6 @@
 //! Every helper returns the first [ShareError](share_error.zed) it finds, in the Rust visiting order.
 
 import zir.ir.{ZirModule};
-
 import zir.share.{
   ShareMode,
   SharePlan,
@@ -15,15 +14,10 @@ import zir.share.{
   share_mode_tag,
   share_plan_value_mode,
 };
-
 import zir.share_error.{ControlFlowShareErr, EscapeErr, ShareError};
-
 import zir.share_graph.{OptSharedLambda, RegionShareMeta};
-
 import zir.share_graph_walk.{OptNodeId};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Shared verification context (Rust `VerifyCtx`).

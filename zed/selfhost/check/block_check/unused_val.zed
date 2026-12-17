@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/block_check/unused_val.rs
 
 import check.block_check.post_slots.{BlockEffectSummary};
-
 import check.block_check.types.{BlockTable};
-
 import check.block_check.unused_val.collect.{
   CollectCtx,
   LoopFrame,
@@ -20,23 +18,14 @@ import check.block_check.unused_val.collect.{
   ctx_push_struct_defaults,
   unused_graph_new,
 };
-
 import check.block_check.unused_val.diag.{emit_unused_binder, emit_unused_expr_stmt};
-
 import check.block_check.unused_val.exprs.{step_expr};
-
 import check.block_check.unused_val.liveness.{compute_liveness};
-
 import check.block_check.unused_val.stmts.{handle_stmt};
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_cmp, span_synthetic};
-
 import syntax.ast.{arena_decl};
-
 import syntax.ast.ids.{DeclId};
 
 /// Enqueues top-level declaration body expressions onto `ctx.work`.

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/effects/collect.rs
 
 import check.effects.direct.{is_hof_call_expr};
-
 import check.effects.direct_pure.{is_pure_hof_combinator};
-
 import check.effects.graph_types.{
   GraphBuild,
   gb_match_arg_param_idx,
@@ -13,17 +11,11 @@ import check.effects.graph_types.{
   gb_resolve_callable_targets,
   gb_resolve_method_callees,
 };
-
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
-
 import ds.id.{NodeId};
-
 import intern.interner.{interner_resolve};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Wires call and invoked callback edges from [caller] into [builder].

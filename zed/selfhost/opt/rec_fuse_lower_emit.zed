@@ -9,11 +9,8 @@
 //! - Preserves exact producer dispatch polarity (`base_bi` vs `rec_bi`).
 
 import opt.rec_fuse.analyze_core.{DeforestCand};
-
 import opt.rec_fuse.analyze_helpers.{topo_nodes};
-
 import opt.rec_fuse.zir_ops.{rf_edge_fact, rf_empty_region, rf_node_inputs, rf_node_outputs};
-
 import opt.rec_fuse_builder.{
   OptCloneScratch,
   OptEmitter,
@@ -24,19 +21,12 @@ import opt.rec_fuse_builder.{
   opt_emitter_map_val,
   opt_emitter_set_region_results,
 };
-
 import opt.rec_fuse_lower.{clone_node_opt};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int, slice_ints};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Emits the base branch of the fused deforested `Gamma` (`emit_deforest_base`).

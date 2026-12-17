@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/stream_ops_types.rs
 
 import domains.interval.{iv_as_singleton};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_array, arena_atom, arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.subtype.{is_subtype};
 
 /// Total singleton-key map for stream/ZSet/wave operator discriminants (`1..=19`).

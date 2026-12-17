@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-driver/src/unit_link.rs (`R2-03`) in pure `DotAssign` Zed (`PortCaps = []`).
 
 import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_has_errors};
-
 import driver.s2_core.types.{DriverError};
-
 import driver.unit_link.frontier.{FrontierPlan, compute_import_frontiers};
-
 import driver.unit_link.interp.{InterpShimLines, collect_import_erasure_edits, interp_shims_render};
-
 import driver.unit_link_map.{LinkedSpanMap};
-
 import driver.unit_link_shims.{OverloadShimRegistry};
-
 import driver.unit_link_ufcs.{
   FieldUfcsCandidate,
   MangleDefInfo,
@@ -21,19 +15,12 @@ import driver.unit_link_ufcs.{
   assemble_draft_mapped,
   build_mangle_table,
 };
-
 import driver.workspace_diags.{collect_legacy_block_local_strip_edits};
-
 import driver.workspace_ext.{apply_erased_decl_spans};
-
 import driver.workspace_fs.{TextSpanEdit};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.dot_assign_arena.{arena_syntax_mode};
-
 import zir.arr.{get_int};
 
 /// Complete multi-unit compilation output summary (`CompiledWorkspace`).

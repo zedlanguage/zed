@@ -12,11 +12,8 @@ import check.store_schema.types.{
   sym_name,
   validated_schema_column,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
 
 /// Indexed `O(1)` lookup tables over a `MigrationPlan`'s steps.

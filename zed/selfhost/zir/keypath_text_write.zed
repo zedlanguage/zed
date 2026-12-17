@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-zir/src/keypath_text.rs
 
 import zir.codec_text_lit.{format_const_val, format_escaped_str, format_span};
-
 import zir.ir.{ZirModule};
-
 import zir.keypath.{KeyPath, KeyStep, LineageTransform, OriginDescriptor, ValueKeyPath};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import num.error.{int_dec_str};
-
 import span.types.{span_synthetic};
 
 /// Returns a sentinel [ValueKeyPath] for bounds-checked indexing fallbacks.

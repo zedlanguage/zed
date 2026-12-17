@@ -10,15 +10,10 @@
 //! - [fork_plan_target_validate] enforces every threshold in `design/05-05 §3.4–§3.5` fail-closed.
 
 import num.int.convert.{U64_MAX};
-
 import span.types.{u32_max};
-
 import zir.facts.{CostHint};
-
 import zir.ir_ops.{ForkMode, JoinMode};
-
 import zir.par_fork.{WorkQuantum, work_quantum_constant, work_quantum_saturating_add, work_quantum_zero};
-
 import zir.par_fork_io_dag.{MAX_TRANSITIVE_REDUCE_CHUNKS};
 
 /// Minimum normative parallel fork threshold in microseconds (`design/05-05 §3.4`).

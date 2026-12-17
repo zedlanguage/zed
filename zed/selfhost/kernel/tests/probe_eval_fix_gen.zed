@@ -3,19 +3,12 @@
 //! (`zed/selfhost/kernel/tests/probe_eval_fix_gen.zed`).
 
 import intern.interner.{SymId};
-
 import kernel.eval_state.{eval_session_new, eval_session_with_fix_trace};
-
 import kernel.eval_types.{EvalConfig, eval_config_default};
-
 import kernel.eval_wire.{eval_session_eval, kernel_eval, kernel_eval_with_ports};
-
 import kernel.family.{FixSchedule};
-
 import kernel.port.{memory_ports_new, ports_add_output, ports_output_entries};
-
 import kernel.term.{GuardPos};
-
 import kernel.tests.probe_eval_util.{
   EvalCtx,
   ctx_atom_lit,
@@ -25,7 +18,6 @@ import kernel.tests.probe_eval_util.{
   ctx_term,
   encode_eval_res,
 };
-
 import kernel.value_types.{TermId, val_family_raw};
 
 /// Builds a monotone `Lattice` fixpoint ascending `0 -> 1 -> ... -> n` via `min(x + 1, n)` and `max` join.

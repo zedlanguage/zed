@@ -12,34 +12,22 @@
 //!   `budget_hit` fires ONLY when an eligible High-ZIR fusion is actually ready to commit.
 
 import opt.fuse.analyze_types.{HighNode};
-
 import opt.fuse.emit_stages_types.{ProducerStage};
-
 import opt.fuse.emit_terminal.{GroupTerminalSpec, ScanTerminalSpec, TerminalBuilder};
-
 import opt.fuse.emit_vertical_chain.{ProducerChain};
-
 import opt.fuse.guards.{
   fusion_budget,
   layout_flags_merge,
   reindex_is_strictly_order_preserving,
   remap_layout_flags,
 };
-
 import opt.fuse.ir_util.{read_edge_fact};
-
 import opt.laws.index_batch.{RewriteBatch};
-
 import opt.laws.index_emit.{batch_emit_prim};
-
 import span.types.{Span};
-
 import verify.cert.{BuilderKind};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Prepared High-ZIR terminal consumer setup returned by [prepare_high_consumer].

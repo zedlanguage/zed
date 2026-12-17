@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/doc_site/latex.rs
 
 import driver.doc_site.latex_tables.{LatexTok, blackboard_char, lookup_delimiter, tok_plain_text};
-
 import driver.s1_core.text.{bytes_slice_str, xml_escape};
-
 import syntax.lexer.scanner.{utf8_char_at};
 
 /// Maximum LaTeX nesting depth matching `MAX_LATEX_DEPTH`.

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-driver/src/oracle_opt.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.oracle.{MainLimits, OracleConfig, assert_parity, oracle_config_default};
-
 import driver.s2_core.types.{DriverError};
-
 import driver.value_codec_typed.{values_bit_identical};
-
 import kernel.value_types.{ValArena, ValId};
-
 import resolve.deps.text.{int_to_str};
-
 import verify.grade.{Grade};
 
 /// Configuration for R3-optimized differential oracle verification (`zed_driver::R3OptOracleConfig`).

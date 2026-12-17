@@ -6,15 +6,10 @@
 //! these plain value types, which `verify` decodes, validates, and replays independently.
 
 import hash.digest.{Digest};
-
 import verify.cert_error.{CertError};
-
 import verify.codec_int.{arr_is_strictly_ascending};
-
 import verify.farkas.{VerifyFarkasResult, verify_farkas};
-
 import verify.linear.{FarkasCert, LinearProblem, farkas_cert_default, linear_problem_default};
-
 import zir.arr.{get_int};
 
 /// Module-local constant map.

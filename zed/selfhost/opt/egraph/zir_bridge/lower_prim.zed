@@ -49,7 +49,6 @@ import opt.egraph.node.{
   euop_neg,
   euop_not,
 };
-
 import opt.egraph.zir_bridge.types.{
   IEEE_OP_TAG,
   ZirBridgeError,
@@ -68,9 +67,7 @@ import opt.egraph.zir_bridge.types.{
   zty_is_float,
   zty_rat,
 };
-
 import zir.arr.{get_int};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Lowers one live `ConstVal` matching scalar type tag [out_ty] (`lower_const_node` payload match).

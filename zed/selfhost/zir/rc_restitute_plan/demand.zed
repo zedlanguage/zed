@@ -8,9 +8,7 @@
 //! the top of its branch chain; a query is then a range-minimum lookup over the root's tour interval.
 
 import zir.ir.{ZirModule, zir_node_inputs, zir_region_pool_slice};
-
 import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs};
-
 import zir.rc_liveness.{
   ModuleLiveness,
   liveness_region_depth,
@@ -18,13 +16,9 @@ import zir.rc_liveness.{
   liveness_region_subtree_uses,
   liveness_region_tin_tout,
 };
-
 import zir.rc_restitute_plan.core.{ids_contain, modes_slot_owned};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Demand records of one value, sorted by tour entry time (Rust `DemandList`).

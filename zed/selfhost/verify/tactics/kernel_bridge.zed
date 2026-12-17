@@ -4,23 +4,14 @@
 //! `KernelOmegaOutcome` from `crates/zed-verify/src/tactics/types.rs`.
 
 import verify.proof_kernel.check.{proof_kernel_verify};
-
 import verify.proof_kernel.context.{LawContext, Theorem};
-
 import verify.proof_kernel.error.{ProofError};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_binary, expr_bool};
-
 import verify.proof_kernel.term.{DomainTerm, ImpliesTerm, ProofTerm};
-
 import intern.interner.{SymId};
-
 import verify.linear.{FarkasCert, FarkasStep, LinearIneq, LinearProblem, LinearTerm, VarDomain, ineq_const};
-
 import verify.tactics.omega.{negate_int_ineq, prove_omega_contradiction};
-
 import zir.arr.{sort_ints};
-
 import verify.tactics.types.{OmegaRefusal, OmegaWorkBudget};
 
 /// Outcome of `prove_presburger_with_kernel`, producing a sealed `Theorem` on proof.

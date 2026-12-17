@@ -2,9 +2,7 @@
 //! SIMD128 (`PortCaps = []`).
 
 import consts.{WASM_OP};
-
 import leb128.{decode_sleb32, decode_sleb64, decode_uleb32, get_byte, set_byte};
-
 import opcodes_ext.{
   GC_OP,
   MISC_OP,
@@ -16,7 +14,6 @@ import opcodes_ext.{
   wasm_op_is_fp_mem,
   wasm_op_is_mem_access,
 };
-
 import validate_mod_types.{WasmModMeta, ty_fld};
 
 /// Constant-time taint tracking state for one Wasm function body.

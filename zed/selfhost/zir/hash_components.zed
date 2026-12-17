@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-zir/src/hash.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.scc.{canonicalize_tied_scc};
-
 import zir.hash.scc_types.{RoundEntry, TiedSccScratch, sort_round_entries, tied_scc_scratch_default};
-
 import zir.hash.util.{func_body};
-
 import zir.hash_calls.{build_call_graph};
-
 import zir.hash_region.{hash_region_tree, hash_region_tree_fresh};
-
 import zir.hash_region_state.{RegionHasher, region_hasher_new};
-
 import zir.ir.{ZirModule};
-
 import ds.graph.{DiGraph};
-
 import ds.id.{NodeId, node_id};
-
 import ds.scc.{tarjan_scc};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
 
 /// Domain tag of the recursive SCC group digest.

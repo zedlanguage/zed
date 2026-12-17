@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-kernel/src/family.rs
 
 import intern.interner.{SymId};
-
 import kernel.coll_store.{
   CollStore,
   LazyCollEntry,
@@ -15,19 +14,12 @@ import kernel.coll_store.{
   coll_store_alloc_pmap,
   coll_store_alloc_pvec,
 };
-
 import kernel.error.{OptVal, opt_val_none};
-
 import kernel.family_ops.{is_contiguous_int_interval};
-
 import kernel.lineage.{OptSym};
-
 import kernel.lineage_hooks.{OptTermId};
-
 import kernel.pmap.{pmap_is_contiguous_int_interval};
-
 import kernel.term.{DiscardMode, GuardPos, ReindexWitness};
-
 import kernel.value_types.{
   FamilyEntry,
   FamilyId,

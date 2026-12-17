@@ -6,9 +6,7 @@
 //! reverse-topological SCC traversal and intra-SCC worklist propagation.
 
 import ds.id.{fill_bools, set_bool};
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
-
 import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
 
 /// Computes rule productivity (`true` iff the rule derives at least one finite string) in `O(V + E)`.

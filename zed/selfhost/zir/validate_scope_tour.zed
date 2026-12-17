@@ -7,27 +7,16 @@
 //! and a definition time on every value, so each use is checked in `O(1)`.
 
 import zir.error.{ZirError};
-
 import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.keypath.{ValueKeyPath};
-
 import zir.keypath_hash.{default_value_keypath};
-
 import zir.validate_arena.{ChildRegionRef, child_region_list, get_node, get_region, get_value};
-
 import zir.validate_scope_deps.{collect_keypath_deps};
-
 import ds.dom.{Dominators, dom_dominates};
-
 import ds.id.{fill_ints, node_id, set_int};
-
 import span.types.{u32_max};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Active frame of the tour stack, mirroring `TourFrame`.

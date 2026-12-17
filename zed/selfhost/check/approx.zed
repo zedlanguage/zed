@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/approx.rs
 
 import check.approx.check.{check_unit_approx, check_unit_approx_with_config};
-
 import check.approx.oracle.{
   ApproxOracleVerdict,
   OracleFailure,
@@ -19,9 +18,7 @@ import check.approx.oracle.{
   total_order_key_f32,
   total_order_key_f64,
 };
-
 import check.approx.spec.{parse_approx_args};
-
 import check.approx.spec_a.{
   ApproxAnnotSpec,
   ApproxConfig,
@@ -64,19 +61,12 @@ import check.approx.spec_a.{
   w_approx_budget_unverified,
   w_approx_prefer_unsatisfiable,
 };
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
-
 import diag.model.{DiagDoc, diag_code_as_str, diag_error};
-
 import intern.interner.{StringInterner};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{DeclId, ExprId};
 
 /// `$O(1)` lookup of an expression-level `@approx` site in [rep].

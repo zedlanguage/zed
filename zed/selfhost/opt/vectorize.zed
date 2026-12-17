@@ -12,13 +12,9 @@
 //!   overhead.
 
 import opt.vectorize.loop_plan.{plan_module_loop_vectorization};
-
 import opt.vectorize.loop_plan_core.{LoopDdgInput};
-
 import opt.vectorize.slp_plan.{plan_module_slp_packs};
-
 import opt.vectorize.slp_plan_core.{SlpPackPlan};
-
 import opt.vectorize.transforms.{
   BoundsCheckPlan,
   RegisterTilePlan,
@@ -27,18 +23,14 @@ import opt.vectorize.transforms.{
   classify_bounds_check_dynamic,
   plan_register_tile,
 };
-
 import opt.vectorize.transforms_fastdiv.{
   FastDivPlan,
   UnswitchedLoopRegions,
   fast_div_compute,
   tile_middle_unswitch_boundaries,
 };
-
 import opt.vectorize.types.{LoopVecPlan, SimdElemKind, SimdTargetSpec, VecError};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
 
 /// Facade entry for RVSDG loop auto-vectorization (`plan_module_loop_vectorization`).

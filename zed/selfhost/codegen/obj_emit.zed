@@ -3,29 +3,17 @@
 //! Mirrors: crates/zed-codegen/src/obj_emit.rs
 
 import codegen.rt_cli.{ExitReclaimPolicy, encode_output_mode_and_reclaim};
-
 import codegen.obj_emit_main.{build_aot_cli_spec, build_main_shim_clif, decode_port_caps, encode_port_caps};
-
 import codegen.proof_fold.{OptStats};
-
 import codegen.proof_opts.{analyze_module_opts};
-
 import codegen.s2_core.abi.{AtomTable, atom_table_default, atom_table_to_le_bytes};
-
 import codegen.s2_core.bits.{int_str, str_contains, str_join, str_starts_with};
-
 import codegen.s2_core.clif.{ClifModule, clif_module_add_rodata, clif_module_new, clif_render_module};
-
 import codegen.s2_core.error.{CodegenError, OptLevel};
-
 import codegen.s2_core.port_caps.{PortCaps, port_caps_deny_all};
-
 import codegen.strategy.target_spec.{TargetSpec, target_kind_host, target_spec_new};
-
 import intern.interner.{StringInterner};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Execution output protocol for AOT-compiled standalone executables.

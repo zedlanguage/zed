@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-zir/src/hash/scc_part.rs.
 
 import zir.hash.scc_types.{EdgeLabel, edge_label_cmp};
-
 import hash.hasher.{FramedHasher};
 
 /// Directional neighbor signature element `(dir, label)` (`0` = outgoing, `1` = incoming).

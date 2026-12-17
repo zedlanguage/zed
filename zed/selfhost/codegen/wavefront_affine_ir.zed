@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_affine_ir.rs
 
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_func_new};
-
 import codegen.wavefront_affine.{AffineStripCombine, AffineStripElem};
 
 /// Lane count for 128-bit `i64x2` strips.

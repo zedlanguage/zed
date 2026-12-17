@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_step.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{BinOp, FieldUpdate, ParBoolOp, Param, UnaryOp};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.builder.{ModuleBuilder, ParamSpec, builder_create_region, builder_new, builder_set_region_results};
-
 import zir.builder_emit.{
   builder_emit_apply,
   builder_emit_const,
@@ -32,38 +23,24 @@ import zir.builder_emit.{
   builder_emit_prim,
   builder_emit_theta,
 };
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir.{RegionKind};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops as zops;
-
 import zir.ir_ops.{ApplyTarget, ConstVal, OptRegionId, PrimOp};
-
 import check.elab.{ArgSource, ElabError, build_binder_index};
-
 import check.elab.block_elab.ty_cache.{
   TypeFactCache,
   cache_lower_opt,
   cache_lower_opt_readonly,
   type_fact_cache_new,
 };
-
 import check.elab.block_plan.{BlockStmtSlice, BranchSpec};
-
 import check.elab.lower_unit_rw.{UnitRwStep};
-
 import check.s4_core.check_types.{IsTestKind};
-
 import check.s4_core.closure_types.{CaptureScratch, capture_scratch_with_defs};
-
 import check.s4_core.typed_unit.{TypedUnit, typed_def_type, typed_expr_type};
-
 import check.s4_core.util.{get_int_or};
-
 import check.s4_core.zir_step_types.{
   CallFinishKind,
   CollStep,

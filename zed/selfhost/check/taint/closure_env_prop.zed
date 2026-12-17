@@ -4,24 +4,17 @@
 //! Mirrors: crates/zed-check/src/taint/closure_env_prop.rs
 
 import check.shared_s1.typed_ctx.{resolved_expr_lookup};
-
 import check.taint.call_chains.{
   CallChainMap,
   call_chain_map_is_empty,
   cchain_copy_expr_to_expr,
   cchain_copy_local_to_expr,
 };
-
 import check.taint.closure_env_map.{ClosureEnvMap, cenv_merge_local};
-
 import check.taint.closure_env_prop_a.{push_field_pat_envs, push_same_path_pats};
-
 import check.taint.env_arena_a.{EnvId, env_id_is_empty};
-
 import check.taint.env_arena_b.{arena_project};
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{
   TaintSummary,
   TaintTable,
@@ -30,21 +23,13 @@ import check.taint.sink_flow_a.{
   taint_summary_clean,
   tv_to_summary,
 };
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer_a.{TaintVal};
-
 import diag.bag.{DiagBag};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_expr, arena_pat, arena_pat_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.ids.{ExprId, PatId};
 
 /// Projects field-sensitive closure capture environments across `match`/`else` pattern binders.

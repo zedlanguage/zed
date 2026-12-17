@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/patch_dynamic_lower_seq.rs
 
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact};
-
 import zir.theta_lower.{
   ZirAppender,
   pure_bool_fact,
@@ -24,11 +22,8 @@ import zir.theta_lower.{
   appender_emit_theta,
   appender_set_region_results,
 };
-
 import zir.patch_lower.dyn_ctx.{DynLowerCtx, dyn_step_specs};
-
 import zir.patch_lower.dyn_seq_ops.{emit_dyn_seq_absent, emit_dyn_seq_present};
-
 import zir.patch_lower.types.{seq_pair_fact};
 
 /// Emits one dynamic delta step on a `Seq` carrier with sticky-atom short-circuiting.

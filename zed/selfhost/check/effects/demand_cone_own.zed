@@ -4,29 +4,19 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone_own.rs
 
 import check.effects.demand_cone_keys.{extract_const_key_sym};
-
 import check.effects.demand_cone_types.{OwnEffectSpec, RegionChecker};
-
 import check.effects.direct_pure.{
   builtin_call_effect_detail,
   is_builtin_or_unresolved_callee,
   is_pure_hof_combinator,
 };
-
 import check.effects.types.{FactSummary, et_def_fact_summary, et_expr_fact_summary, et_lambda_fact_summary};
-
 import check.s3_core.env.{rv_def, rv_expr_resolution, rv_overload_candidates};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Extracts a constant key literal symbol from the 0th ordered or named key argument of [args].

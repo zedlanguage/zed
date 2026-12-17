@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/linalg/ml_match_scalar.rs
 
 import codegen.linalg.ml_types.{ScalarF64Expr};
-
 import codegen.linalg.ml_view_cg.{
   ZirView,
   zv_array_read,
@@ -14,9 +13,7 @@ import codegen.linalg.ml_view_cg.{
   zv_producer,
   zv_resolve,
 };
-
 import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_node_ins, s3_region_at};
-
 import zir.ir_ops.{PrimOp};
 
 /// Maximum recursion depth for scalar `f64` expression extraction and substitution.

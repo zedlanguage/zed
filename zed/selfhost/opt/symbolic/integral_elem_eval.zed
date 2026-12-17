@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-opt/src/symbolic/integral_elem.rs
 
 import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
-
 import num.float.{
   CanonF64,
   canon_f64_new,
@@ -13,15 +12,10 @@ import num.float.{
   f64_to_bits,
   int_to_f64_exact,
 };
-
 import num.float32.{canon_f32_from_bits};
-
 import num.int.{int_from_zed, int_to_zed};
-
 import num.rat.{Rat, rat_eq, rat_from_int, rat_is_integer, rat_is_zero, rat_neg, rat_one};
-
 import num.rat.float_conv.{rat_to_f32_rne_bits, rat_to_f64_rne};
-
 import opt.symbolic.arena.{
   SymArena,
   sym_arena_get,
@@ -33,7 +27,6 @@ import opt.symbolic.arena.{
   sym_neg,
   sym_rat,
 };
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_add,
@@ -53,7 +46,6 @@ import opt.symbolic.arena_node.{
   sn_var,
   sym_node_children,
 };
-
 import opt.symbolic.types.{carrier_bool, carrier_f32, carrier_f64, carrier_int, carrier_rat};
 
 /// Probe value substituted for free variables other than the integration variable in [eval_f64].

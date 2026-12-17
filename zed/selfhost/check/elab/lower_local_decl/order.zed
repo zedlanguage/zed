@@ -4,35 +4,22 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/order.rs
 
 import intern.interner.{SymId};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId, StmtId};
-
 import zir.ir_ids.{ValueId};
-
 import check.elab.{ElabError, unwrap_annotated};
-
 import check.elab.lower_closure.{compute_lambda_captures_typed};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
-
 import check.elab.lower_local_decl.order.def_refs.{
   collect_bind_defs,
   has_unregistered_local_fn,
   propagate_capturing_flags,
 };
-
 import check.elab.lower_local_decl.order.kernel_order.{order_kblock_chunks};
-
 import check.elab.lower_local_decl.order.zir_edges.{
   BlockLocalFn,
   ZirBlockItem,
@@ -41,13 +28,9 @@ import check.elab.lower_local_decl.order.zir_edges.{
   index_zir_block_defs,
   reorder_zir_block_items,
 };
-
 import check.s4_core.ast_walk.{resolved_decl_def};
-
 import check.s4_core.closure_types.{CaptureInputs};
-
 import check.s4_core.typed_unit.{TypedUnit};
-
 import check.s4_core.util.{set_bool_at, sym_span_key};
 
 /// Sentinel invalid index/handle used for out-of-bounds guards.

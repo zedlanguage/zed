@@ -6,11 +6,8 @@
 //! Mirrors: crates/zed-kernel/src/pmap.rs
 
 import kernel.value_ord_traits.{val_cmp};
-
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get};
-
 import num.error.{ord_is_eq, ord_is_lt};
-
 import num.int.{Int, int_eq, int_one, int_sub};
 
 /// Sentinel handle denoting an empty persistent map (`u32::MAX`).

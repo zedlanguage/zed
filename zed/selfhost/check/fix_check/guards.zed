@@ -5,23 +5,14 @@
 //! Mirrors: crates/zed-check/src/fix_check/guards.rs
 
 import check.descent.numeric_expr.{extract_affine_expr};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.gen.{GenVarUpdate};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena.{ty_arena_get};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.atoms.{has_atoms};
 
 /// Information-ordered fixpoint domain kind (`design/03-01` `T-Fix`).

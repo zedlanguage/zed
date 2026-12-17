@@ -13,15 +13,10 @@ import verify.law_replay.clone_ctx.{
   map_or_resolve,
   queue_child_clone,
 };
-
 import verify.law_replay.index_batch.{ReplayBatch, replay_batch_resolve};
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_producer};
-
 import verify.law_replay.keypath.{child_regions_of_node, node_inputs_arr, node_outputs_arr};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{RegionKind, ZirModule};
 
 /// Result returned by [inline_region_into].

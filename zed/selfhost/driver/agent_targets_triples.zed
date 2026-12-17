@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/agent_targets_triples.rs
 
 import diag.target_blocker.{TargetBlocker, target_blocker_new};
-
 import driver.agent_json.{
   JsonWriter,
   json_begin_field_arr,
@@ -15,13 +14,9 @@ import driver.agent_json.{
   json_field_int,
   json_field_str,
 };
-
 import driver.agent_targets_data.{BackendSpec, backend_specs_table};
-
 import driver.s1_core.text.{dec_str, str_eq_ignore_ascii, str_pad_right, str_trim};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
 
 /// Canonical zero-external-SDK release cross-compilation target triple.

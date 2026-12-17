@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/quant/ast_walk_sched.rs
 
 import check.quant.ast_call_a.{QuantWalkCtx};
-
 import check.quant.ast_walk_sched_a.{
   QWalkState,
   collect_arg_labels,
@@ -11,17 +10,11 @@ import check.quant.ast_walk_sched_a.{
   sched_q_block,
   sched_q_expr_composite,
 };
-
 import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId};
 
 /// Schedules `if`, `match`, or `else` live branches onto `st.stack`.

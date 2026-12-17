@@ -1,15 +1,10 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_new, rt_heap_live_objects};
-
 import rt.memo.{fact_addr_from_bytes, memo_limits_unbounded, memo_limits_with_max_entries};
-
 import rt.memo.arena.{memo_arena_get_ref, memo_arena_insert_with_digest};
-
 import rt.memo.arena_core.{memo_arena_with_config};
-
 import rt.memo.arena_ops.{memo_arena_release_all};
-
 import rt.owned_core.{owned_word_int};
 
 /// Collides every key's first lane while preserving distinct full digests.

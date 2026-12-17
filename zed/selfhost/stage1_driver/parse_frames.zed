@@ -4,17 +4,11 @@
 //! Pure module (`PortCaps = []`). Shared by `parse_delim`, `parse_ctrl`, `parse_match`, and `parse_expr`.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_alloc_expr};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr, ExprElse, ForGen};
-
 import syntax.ast.expr_ops.{
   BinOp,
   CallArg,
@@ -26,15 +20,10 @@ import syntax.ast.expr_ops.{
   RecordField,
   UnaryOp,
 };
-
 import syntax.ast.ids.{ExprId, PatId, StmtId};
-
 import syntax.token.{tok_describe};
-
 import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_find_close, fp_merge, fp_span, fp_tok_at};
-
 import stage1_driver.parse_stmt_lhs.{ParsedBindLhs, ParsedInitLhs};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Explicit worklist frame for 100% iterative expression, pattern-match, and block parsing.

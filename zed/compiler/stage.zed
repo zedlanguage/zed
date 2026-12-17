@@ -4,11 +4,8 @@
 //! binding-time propagation, and memoized `mix` partial evaluator under `StageLimits(max_work, max_mem)`.
 
 import libzed.core.ds as lds;
-
 import libzed.algo.graph as lg;
-
 import libzed.algo.incremental as linc;
-
 import stage.mix.{MixResult, StageLimits, mix_partial_eval};
 
 /// Outcome of fact-level [`compile_dag_schedule`] with `peDirty` wave barrier.

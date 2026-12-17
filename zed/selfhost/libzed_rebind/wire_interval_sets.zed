@@ -8,17 +8,11 @@ import codegen.match_gen.interval_set.{
   eval_interval_lowering_plan,
   eval_interval_set_plan,
 };
-
 import codegen.pure_zed_dispatch.{prepare_pure_zed_dispatch, pure_zed_default_x64_mask};
-
 import codegen.s2_core.clif.{clif_func_new, clif_module_new};
-
 import driver.r9_04b_pipeline.{r9_04b_build_interval_pe_zir};
-
 import rt.heap.{heap_new};
-
 import rt.heap_coll.{RtInterval};
-
 import rt.interval_set.{
   coalesce_rt_intervals,
   heap_alloc_interval_set,
@@ -28,20 +22,15 @@ import rt.interval_set.{
   merge_intersect_slices,
   merge_union_slices,
 };
-
 import stage.interval_set_pe.{fold_static_interval_sets};
-
 import zir.interval_set.{
   IntervalLoweringPlan,
   TestIntervalSetSpec,
   test_interval_set_classify_strategy,
   test_interval_set_new,
 };
-
 import zir.interval_set_ops.{ZirInterval};
-
 import zir.intrinsics_tiers.{cpu_tier_from_host_mask};
-
 import zir.rc_insert.{plan_module_rc};
 
 /// Executes full `driver` -> `stage.interval_set_pe` -> `codegen.match_gen.interval_set` -> `rt.interval_set`

@@ -7,31 +7,18 @@
 //! Mirrors: crates/zed-driver/src/live_eval.rs
 
 import driver.live_eval.cap.{EvalCap, LiveEvalError, LivePatchCap};
-
 import driver.live_eval.interp.{eval_zir_artifact};
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_eval.table.{live_add_native_with_handle, live_invoke_handle, live_invoke_handle_i64};
-
 import driver.live_eval.table.promote.{LiveCodeTable};
-
 import driver.live_eval.types.{VerifiedZirArtifact};
-
 import driver.live_eval.verify.{build_binary_artifact, build_external_artifact, reverify_artifact_for_cap};
-
 import driver.live_eval.wx_page.{LiveFnHandle};
-
 import driver.s1_core.types.{InputTaint, default_stack_limit};
-
 import intern.interner.{StringInterner};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Verifies an externally constructed, `mix`-specialized, or runtime-assembled `ZirModule` fail-closed before

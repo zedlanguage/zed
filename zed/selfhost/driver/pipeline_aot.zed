@@ -7,19 +7,12 @@
 //! Mirrors: crates/zed-driver/src/pure_zed_be/link.rs, crates/zed-driver/src/pure_zed_be/private_dir.rs
 
 import codegen.strategy.target_spec.{TargetSpec, target_kind_host, target_spec_new};
-
 import driver.agent_elf.{verify_standalone_aot_hygiene_bytes};
-
 import driver.agent_targets_triples.{ReleaseTargetTriple};
-
 import driver.pure_zed_cross.{CrossBuildConfig, audit_cross_binary, cross_build_config_for_triple};
-
 import driver.manifest_caps.{MainLimits, main_limits_unbounded};
-
 import driver.s1_core.error as s1_err;
-
 import resolve.deps.text.{str_byte};
-
 import driver.s2_core.types.{
   AotOutputMode,
   DriverError,

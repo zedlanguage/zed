@@ -10,25 +10,15 @@ import check.linalg.contraction_a.{
   contract_k_axis,
   validate_tensor_pair,
 };
-
 import check.linalg.dispatch.{LinalgDispatchPlan, failure_atom_set_none, plan_dispatch};
-
 import check.linalg.structure.{StructuredMatrixKind, e_linalg_cross_dim, e_linalg_shape_mismatch};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.lower_a.{e_tensor_cross_dim};
-
 import check.tensor.ops.{check_tensor_cross, check_tensor_dot, check_tensor_norm};
-
 import check.tensor.ops_a.{shape_error_to_diag};
-
 import check.tensor.units_a.{TensorType, static_usize, tensor_validate_level_units, unit_mul};
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{
   ShapeAxis,
   opt_sym_none,
@@ -36,13 +26,9 @@ import domains.shapes.shape_type.{
   shape_rank,
   shape_validate_static_nonneg,
 };
-
 import domains.shapes.size_expr.{size_eq, size_from_int};
-
 import domains.shapes.unify.{ShapeUnifier, unifier_unify_size};
-
 import domains.units.ext_intern.{StringInterner};
-
 import span.types.{Span};
 
 /// Checks matrix-vector product `[T; b..., m, k] * [T; b..., k] -> [T; b..., m]`.

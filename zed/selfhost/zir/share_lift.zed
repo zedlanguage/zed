@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-zir/src/share_lift.rs
 
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
-
 import ds.id.{node_id};
-
 import zir.share_graph.{RegionShareMeta};
-
 import zir.ir_ids.{ValueId};
 
 /// Emits one directed `parent_lam_val -> child_lam_val` edge per nested lambda, so sharing propagates down

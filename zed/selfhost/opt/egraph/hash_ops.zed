@@ -11,21 +11,13 @@
 //! not depend on node order. Complexity: $O(n \log n)$ for sorting $n$ digests; $O(1)$ per framed word.
 
 import ds.id.{int_to_str};
-
 import ds.union_find.{uf_find_immutable};
-
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import num.int.{int_to_zed};
-
 import opt.egraph.analysis.{CL_TAG, ConstLattice, EClassData, eclass_data_empty};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.node.{ENODE_TAG, ENode, enode_empty};
-
 import zir.arr.{get_int};
 
 /// Framed BLAKE3 domain separation tag for canonical e-graph digests (`"zed.opt.egraph.v1"`).

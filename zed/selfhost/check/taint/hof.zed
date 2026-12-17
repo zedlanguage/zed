@@ -4,55 +4,30 @@
 //! Mirrors: crates/zed-check/src/taint/hof.rs
 
 import check.shared_s1.arr.{s1_contains_int};
-
 import check.taint.closure_env_a.{record_collection_hof_param_cbs};
-
 import check.taint.closure_env_map.{HofCallback, cenv_get_expr_or_def};
-
 import check.taint.closure_env_ret.{eval_hof_sanitizer_cb};
-
 import check.taint.dispatch_work_a.{DispatchCtx};
-
 import check.taint.env_arena_a.{EnvId};
-
 import check.taint.field_flow.{collect_def_fn_targets};
-
 import check.taint.field_flow_a.{collect_def_sinks};
-
 import check.taint.hof_carry.{eval_hof_sink_cb};
-
 import check.taint.hof_carry_a.{hof_callback_arg_taints};
-
 import check.taint.hof_dispatch.{finish_non_san_hof_node, record_hof_lambda_param_taints};
-
 import check.taint.hof_dispatch_b.{eval_hof_outer_calls_if_any};
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join};
-
 import check.taint.param_mask.{outer_captures_join, param_mask_union};
-
 import check.taint.sink_demand.{apply_hof_callback_sink_demands};
-
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
-
 import check.taint.sink_flow_a.{taint_summary_clean};
-
 import check.taint.sink_nested.{collect_expr_fn_targets, collect_expr_sinks};
-
 import check.taint.sink_unresolved_a.{check_unresolved_hof_sink_args};
-
 import check.taint.sink_val.{resolve_pun_def};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer.{is_domain_read_method, is_domain_taint_method, is_elem_transform_method};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Collects concrete HOF callbacks (sinks and callable/lambda nodes) from [args].

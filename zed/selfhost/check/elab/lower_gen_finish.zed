@@ -5,21 +5,13 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_finish.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.builder.{param_spec_new};
-
 import zir.builder_emit.{builder_emit_gamma};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.{emit_zir_form2_record};
-
 import check.elab.block_elab.stdio_push.{append_port_param_specs, collect_region_ports, seed_region_ports};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -30,13 +22,9 @@ import check.elab.lower_expr_step.{
   zir_rollback_scope,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.loop_guards.{insert_and_trim_frame_map_raw};
-
 import check.elab.lower_gen_body.{BarrierGammaFrame, LoopLowerState};
-
 import check.elab.lower_gen_loop_ops.{emit_loop_step_inc, int_const_fact_local};
-
 import check.s4_core.util.{get_int_or};
 
 /// Sentinel invalid region or handle id.

@@ -5,29 +5,17 @@
 //! Mirrors: crates/zed-check/src/elab/block_elab/stdio_push.rs
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.builder_emit.{builder_emit_gamma, builder_emit_port_call};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_gamma, zir_set_region_results};
-
 import check.elab.lower_ports.{port_prelude_domain};
-
 import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs};
 
 /// Canonical linear capability port domain names threaded across ZIR control-flow regions.

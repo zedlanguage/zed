@@ -6,17 +6,11 @@
 //! live `ZirModule`. Side-fact and predicate-synthesis helpers live in `opt.laws.group_d2_synth`.
 
 import opt.laws.clone.{is_key_only_binary_pred, node_span};
-
 import opt.laws.group_a1.{collect_prim_nodes};
-
 import opt.laws.group_b2.{b2_const_i64};
-
 import opt.laws.group_d2_synth.{SynthSite, discard_side_fact, synth_key_only_pred};
-
 import opt.laws.guards.{debug_filter_allows, is_bool_selector_lambda, lambda_arity};
-
 import opt.laws.index.{ModuleIndex, RegionNodePair, idx_is_single_use, idx_producer, idx_remap_of};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -27,9 +21,7 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_prim};
-
 import opt.laws.op_mask.{
   decode_join3_flags,
   edge_fact_of,
@@ -38,19 +30,12 @@ import opt.laws.op_mask.{
   policy_drop,
   policy_keep,
 };
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirType};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Applies Law 22 to every `#discard` node in [m] (`apply_predicate_pushdown`).

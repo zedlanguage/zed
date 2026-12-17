@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/bta/hints.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{sym_id};
-
 import span.types.{span_cmp, span_synthetic};
-
 import stage.bta.types.{
   BtaConfig,
   BtaError,
@@ -22,11 +20,8 @@ import stage.bta.types.{
   value_bta_normalized,
   value_bta_static,
 };
-
 import stage.core_arr.{get_int_or, min_int, u32_sentinel};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -39,9 +34,7 @@ import zir.ir.{
   zir_node_span,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Purity and effect summary accumulated over an RVSDG region subtree.

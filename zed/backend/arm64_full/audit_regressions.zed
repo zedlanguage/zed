@@ -1,15 +1,10 @@
 //! Regression tests for ARM64 lowering soundness (`PortCaps = []`).
 
 import consts.{A64_OP};
-
 import decode.{decode_word};
-
 import ir_consts.{IR_OP};
-
 import isa_tiers.{cond_eq, cond_mi, gi};
-
 import lower_ops.{emit_fp_op};
-
 import regalloc.{RegAllocResult};
 
 local sample_ra() -> RegAllocResult = RegAllocResult(

@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-verify/src/proof_replay/verify.rs (`ReplayContext` and external subject inputs).
 
 import verify.proof_kernel.context.{LawContext};
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import intern.interner.{StringInterner};
-
 import hash.digest.{Digest};
-
 import verify.fptaylor.model.{FpTaylorDag};
-
 import zir.ir.{ZirModule};
-
 import verify.proof_replay.types.{proof_kernel_version};
 
 /// External goal and sealed law registry required to replay a `ProofKernel` entry.

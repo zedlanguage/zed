@@ -8,21 +8,13 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_ctx.rs
 
 import intern.interner.{StringInterner};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir.{ZirModule};
-
 import verify.termination.{TerminationCert, VerifiedTerminationReport, termination_member_default};
-
 import verify.termination_check.{TermReportRes};
-
 import verify.termination_error.{TerminationVerifyError};
-
 import verify.termination_zir_bounds_ext.{OptIntList};
-
 import verify.termination_zir_bounds_uncert.{find_uncertified_bound_violations};
-
 import verify.termination_zir_callees.{
   OptVerifiedCalleeContext,
   ParamBoundReq,
@@ -34,7 +26,6 @@ import verify.termination_zir_callees.{
   verified_callee_ctx_insert_name_bounds,
   verified_callee_ctx_new,
 };
-
 import verify.termination_zir_ctx.{
   VerifiedCertInternal,
   ZirTerminationContext,

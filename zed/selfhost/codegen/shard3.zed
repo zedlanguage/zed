@@ -4,106 +4,58 @@
 //! `tree_shake_cg`, `trmc_validate`, `ssa_*`, `str_ops`, `rt_*`) with `PortCaps = []`.
 
 import codegen.rt_coll.{zed_jit_pvec_push_owned};
-
 import codegen.rt_coll_map.{fmt_byte_list_canonical, fmt_interval_set_canonical, zed_jit_pmap_make_owned};
-
 import codegen.rt_coll_seq.{zed_jit_bytes_make_owned, zed_jit_range_make_owned};
-
 import codegen.rt_discard.{zed_jit_discard_owned};
-
 import codegen.rt_join_nway.{zed_jit_join_nway_owned};
-
 import codegen.rt_join_ops.{pam_budget_from_heap, zed_jit_join3_owned, zed_jit_join_diff_owned};
-
 import codegen.rt_join_scan.{ieee_max_f64, ieee_min_f64, prefix_scan_int_add_fast};
-
 import codegen.rt_join_scan_par.{blelloch_par_tuple_smoke, try_blelloch_fast_scan};
-
 import codegen.rt_join_scan_par_tuple.{blelloch_affine_add_mul, blelloch_tuple_matrix_scan};
-
 import codegen.rt_join_seq.{zed_jit_seq_make_owned, zed_jit_seq_ordered_values_owned};
-
 import codegen.rt_join_seq_ops.{alloc_clamped_int_seq, zed_jit_seq_chunk_by_owned, zed_jit_seq_sort_owned};
-
 import codegen.rt_join_seq_slice.{zed_jit_seq_slice_by_key_owned};
-
 import codegen.rt_join_summary.{zed_jit_seq_range_summary_owned};
-
 import codegen.rt_owned.{format_word_canonical, try_int_to_word, word_bool, word_to_int};
-
 import codegen.rt_remap.{zed_jit_map_image_owned, zed_jit_reindex_owned};
-
 import codegen.rt_restitute.{zed_jit_pvec_pop_restitute, zed_jit_pvec_set_restitute};
-
 import codegen.rt_shims.{zed_jit_array_new_owned, zed_jit_len, zed_jit_tuple_new_owned};
-
 import codegen.rt_str.{zed_jit_str_from_bytes_owned, zed_jit_str_from_codepoint_owned};
-
 import codegen.rt_symbols.{declare_rt_symbols};
-
 import codegen.s3_core.abi.{AtomTable, atom_table_default};
-
 import codegen.s3_core.clif_ir.{ir_module_new};
-
 import codegen.s3_core.error.{codegen_error_show};
-
 import codegen.s3_core.opt_plan.{module_opt_plan_default};
-
 import codegen.simd.{simd_facade_smoke, simd_fast_div};
-
 import codegen.ssa_ctrl.{ssa_ctrl_helpers_wired};
-
 import codegen.ssa_fast_ops.{is_pos_pow2_i64};
-
 import codegen.ssa_flat_map.{flat_map_slot_size};
-
 import codegen.ssa_lower.{lower_module};
-
 import codegen.ssa_lower_fuel.{fuel_subsystem_summary, widen_zir_for_fuel};
-
 import codegen.ssa_lower_fuel.scc.{fuel_limits_new, fuel_scc_plan_build};
-
 import codegen.ssa_prim.{prim_opcode};
-
 import codegen.ssa_restitute.{restitute_ops_wired};
-
 import codegen.ssa_share.{analyze_and_verify_share_plan, derive_share_roots};
-
 import codegen.ssa_small_inline.{small_inline_cap};
-
 import codegen.static_syscall_elf.{MinimalStaticPlan, emit_minimal_static_elf, push_static_write};
-
 import codegen.str_ops.{declare_str_rt_symbols, str_prim_symbol};
-
 import codegen.strategy.{
   strategy_catalog_digest,
   strategy_manifest_digest,
   strategy_registry_summary,
   strategy_validate_pure_zed,
 };
-
 import codegen.tail_call.{analyze_func_tail_calls};
-
 import codegen.tail_call_scan.{region_has_non_tail_calls};
-
 import codegen.tree_shake_cg.{defensive_shake_if_needed, invert_func_remap, prepare_module_with_overrides};
-
 import codegen.trmc_validate.{validate_trmc_hole_ops};
-
 import codegen.wasm.{wasm_error_display, wasm_lower_wat};
-
 import intern.interner.{interner_new};
-
 import rt.heap.{heap_new};
-
 import rt.heap_coll.{RtInterval};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.word.{Word, word_int};
-
 import zir.ir.{zir_module_new};
-
 import zir.rc_model.{module_rc_plan_empty};
 
 /// Smoke-checks the runtime (`rt_*`) Shard 3 modules on a fresh heap.

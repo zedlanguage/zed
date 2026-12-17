@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_emit.rs.
 
 import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
-
 import opt.cross_fn_fuse_ir.ir_util.{
   append_value_pool,
   collect_subtree_regions,
@@ -20,7 +19,6 @@ import opt.cross_fn_fuse_ir.ir_util.{
   rewrite_value_in_regions,
   topo_reorder_region,
 };
-
 import opt.cross_fn_fuse_ir.types.{
   ArrayPushProducer,
   ConsumerAccSlot,
@@ -30,13 +28,9 @@ import opt.cross_fn_fuse_ir.types.{
   default_acc_slot,
   default_consumer,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns [xs] with region index [idx] updated to [v] when in bounds.

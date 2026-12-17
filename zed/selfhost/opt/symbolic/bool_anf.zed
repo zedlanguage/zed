@@ -12,11 +12,8 @@
 //! the budget; $O(|a| + |b|)$ per `anf_xor`.
 
 import opt.symbolic.arena.{SymArena, sym_and, sym_arena_digest, sym_arena_get, sym_xor};
-
 import opt.symbolic.arena_node.{sn_and, sn_not, sn_or, sn_xor};
-
 import opt.symbolic.arena_ops.{sym_may_fail_expr};
-
 import opt.symbolic.arena_pred.{
   SymTransformOutcome,
   bool_const,
@@ -25,9 +22,7 @@ import opt.symbolic.arena_pred.{
   sym_outcome_err,
   sym_outcome_ok,
 };
-
 import opt.symbolic.assumptions.{BinderAssumptions};
-
 import opt.symbolic.bool_anf_map.{
   AnfMono,
   AnfPoly,
@@ -38,11 +33,8 @@ import opt.symbolic.bool_anf_map.{
   anf_poly_empty,
   cmp_anf_mono,
 };
-
 import opt.symbolic.bool_collect.{collect_impl};
-
 import opt.symbolic.bool_nnf.{check_bool_carrier, make_bool_result, postorder_bool};
-
 import opt.symbolic.types.{
   SymRefusal,
   WorkBudget,
@@ -53,7 +45,6 @@ import opt.symbolic.types.{
   refusal_ok,
   rule_bool_anf,
 };
-
 import zir.arr.{concat_ints, get_int, sort_dedup_ints};
 
 /// Memo table mapping `SymId` to evaluated `AnfPoly` in $O(1)$ lookup time.

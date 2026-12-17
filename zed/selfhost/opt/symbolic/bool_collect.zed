@@ -13,21 +13,13 @@
 //! per pivot choice over $t$ terms of at most $f$ factors.
 
 import ds.id.{set_int};
-
 import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
-
 import opt.symbolic.arena.{SymArena, sym_and, sym_arena_digest, sym_arena_get, sym_or};
-
 import opt.symbolic.arena_node.{sn_and, sn_or};
-
 import opt.symbolic.arena_ops.{sym_may_fail_expr};
-
 import opt.symbolic.arena_pred.{SymTransformOutcome, bool_const, sym_outcome_err, sym_outcome_ok};
-
 import opt.symbolic.assumptions.{BinderAssumptions};
-
 import opt.symbolic.bool_nnf.{check_bool_carrier, fold_assoc_bin, make_bool_result, postorder_bool};
-
 import opt.symbolic.types.{
   SymRefusal,
   WorkBudget,
@@ -38,7 +30,6 @@ import opt.symbolic.types.{
   refusal_ok,
   rule_bool_collect,
 };
-
 import zir.arr.{concat_ints, get_int};
 
 /// Wrapper holding one flattened factor list for `factor_terms`.

@@ -7,40 +7,25 @@
 //! non-emptiness is statically proven.
 
 import check.ops.{synth_binary};
-
 import check.ops_arith.{BinOpInput};
-
 import check.ops_reduce_coll.{extract_reduce_coll, widen_reduce_elem};
-
 import check.s5b_core.diag_helpers.{
   invalid_op_diag,
   merge_operand_atoms,
   push_constrained_diag,
   type_mismatch_diag,
 };
-
 import check.s5b_core.env.{TypeEnv, env_is_subtype};
-
 import check.s5b_core.types_base.{CheckMode};
-
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_atom, arena_func};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// Unwraps `#annotated` wrappers to detect an operator-function literal `(+)`, `(*)`, etc.

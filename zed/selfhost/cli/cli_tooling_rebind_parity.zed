@@ -5,11 +5,8 @@
 //! and `libzed_rebind` kernels in a single deterministic checksum.
 
 import cli.dispatch.{dispatch_cli};
-
 import cli.gardel_dispatch.{parse_gardel_dispatch};
-
 import cli.targets.{all_release_targets, default_target_flags, resolve_target_profile};
-
 import tooling.bindings_gen.{
   BindingFunc,
   BindingStruct,
@@ -18,20 +15,15 @@ import tooling.bindings_gen.{
   map_scalar_binding,
   sanitize_ident,
 };
-
 import tooling.black_box_cursor.{
   ModuleDeclInfo,
   TestRefSite,
   build_public_cursor,
   filter_black_box_violations,
 };
-
 import tooling.compat_classifier.{CompatRange, classify_failure_atoms, compat_exit_code, range_is_subtype};
-
 import tooling.doc_trust_box.{TrustBoundaryBox, render_trust_box_html, render_trust_box_markdown};
-
 import tooling.mutation_driver.{mutation_score_bps, summarize_mutants};
-
 import tooling.trace_verifier.{TraceEvent, TraceSnapshot, compute_trace_step_hash, verify_trace_pair};
 
 /// Computes a deterministic integer parity checksum across `cli`, `tooling`, and `libzed_rebind`.

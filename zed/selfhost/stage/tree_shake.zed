@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/tree_shake.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import stage.core_types.{
   DeduplicatedSpecUnit,
   ResidualZir,
@@ -15,21 +13,13 @@ import stage.core_types.{
   StageError,
   plan_and_verify_rc,
 };
-
 import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
-
 import zir.arr.{OptInt};
-
 import zir.facts.{EdgeFact, edge_fact_unknown, edge_fact_with_alias};
-
 import zir.ir.{FuncDef, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.tree_shake.{tree_shake_module};
-
 import zir.tree_shake.types.{
   TreeShakeRoots,
   TreeShakeStats,
@@ -37,7 +27,6 @@ import zir.tree_shake.types.{
   tree_shake_roots_explicit,
   tree_shake_stats_remapped_func,
 };
-
 import zir.validate.{validate_module};
 
 /// Builds identity `TreeShakeStats` for a module whose functions were all retained (`O(|funcs|)`).

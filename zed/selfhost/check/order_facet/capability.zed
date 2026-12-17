@@ -12,29 +12,17 @@ import check.order_facet.capability_a.{
   expr_arg_text,
   first_arg_text,
 };
-
 import check.order_facet.order_rules_a.{e_capability_denied, e_capability_main_value};
-
 import check.shared_s1.arr.{s1_join_strs};
-
 import check.shared_s1.effects.{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_expr_lookup};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.manifest_model.{Capability, capability_display, capability_parse};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Maps built-in ambient I/O function names to their required `Capability`.

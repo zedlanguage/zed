@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/ufcs_buckets/value_sel.rs
 
 import check.s5b_core.diag_helpers.{e_ambiguous_overload, push_constrained_diag};
-
 import check.s5b_core.env.{TypeEnv, env_effective_type, env_is_subtype};
-
 import check.s5b_core.env_tx.{env_set_expr_type, env_set_selected_call};
-
 import check.s5b_core.types_base.{CheckMode, dummy_fn_sig, dummy_param_sig};
-
 import check.ufcs_coherence.{compute_overload_set_type};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
-
 import resolve.model.{DefId, OverloadSetId};
-
 import resolve.overload_slice.{candidate_view_to_vec};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.atoms.{without_atoms};
 
 /// Per-unit index of top-level single-name `Decl::Bind` overload aliases (`g = f;`).

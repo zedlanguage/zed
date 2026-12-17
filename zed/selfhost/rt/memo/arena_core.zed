@@ -3,7 +3,6 @@
 //! Standard-policy storage. The host must supply a physical overwrite barrier for secure teardown.
 
 import rt.heap_raw.{RtHeap};
-
 import rt.memo.{
   FactAddr,
   MemoEntryMeta,
@@ -14,7 +13,6 @@ import rt.memo.{
   fact_addr_zero,
   memo_stats_zero,
 };
-
 import rt.memo.error_promoted.{
   MemoError,
   memo_err_budget_exceeded,
@@ -23,11 +21,8 @@ import rt.memo.error_promoted.{
   memo_err_heap,
   memo_err_heap_mismatch,
 };
-
 import rt.owned_core.{OwnedWord, heap_check_owned, owned_word_unit};
-
 import rt.word.{word_is_heap_ptr};
-
 import rt.word_atoms.{u32_max};
 
 /// Sentinel value marking an unoccupied open-addressed index slot (`u32::MAX`).

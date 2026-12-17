@@ -8,21 +8,13 @@
 //! expression costs `$O(\text{children})$`.
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr.{Expr, ExprBlock, ForGen};
-
 import syntax.ast.remap.{remap_child_exprs};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, StringPart};
-
 import syntax.ast.gen.{extract_mut_root_var};
-
 import syntax.ast.gen_dot_state.{
   NestedLoopScanner,
   collect_loop_initial_shadows,
@@ -34,9 +26,7 @@ import syntax.ast.gen_dot_state.{
   scanner_push_shadow,
   scanner_push_update,
 };
-
 import intern.sym_set.{sym_set_contains};
-
 import syntax.ast.ids.{ExprId};
 
 /// Scans one expression and queues its children.

@@ -8,25 +8,15 @@ import check.algebras.ast_check_calls_a.{
   finish_exact_int_call,
   finish_unary_call,
 };
-
 import check.algebras.ast_check_walk_a.{AstBindingType, ExprEvalCtx, ctx_push_resolved};
-
 import check.algebras.elem_ops_a.{elem_fn_arity, elem_fn_from_name};
-
 import check.algebras.int_ops.{exact_int_op_arity, exact_int_op_from_name};
-
 import check.algebras.laws.{check_reassociation_allowed, check_reduction_op};
-
 import check.algebras.model.{ReductionKind, ReductionOp, alg_type_with_unit};
-
 import check.algebras.ops_a.{normalize_algebra_unit};
-
 import check.unit_check.model.{unit_env_resolve_text};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Resolves a non-constructor fallback call (elementary/algebra builtin or shadowed user function).

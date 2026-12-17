@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-verify/src/cert_decode.rs (linear decoding half).
 
 import verify.cert.{LinearWitness};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Reader,
   reader_byte,
@@ -15,7 +13,6 @@ import verify.codec.{
   reader_offset,
   reader_u32v,
 };
-
 import verify.linear.{
   Combine,
   FarkasCert,

@@ -5,11 +5,8 @@
 //! `S1_KIND_BOX`, `S1_KIND_BOX_BIG`, and `S1_KIND_PAIR` metadata to `rt_shim.c` and `rc_pass`.
 
 import bytes_util.{gi};
-
 import inst.{CC_E};
-
 import ir.{IR_CALL, IR_CMP, TY_I64};
-
 import stage1_driver.ir_build.{
   IrBuilder,
   irb_block_param,
@@ -25,11 +22,8 @@ import stage1_driver.ir_build.{
   irb_push_call_args,
   irb_store_i64,
 };
-
 import stage1_driver.ir_build_ext.{irb_emit_rc_table_addr, irb_mark_rc, irb_mark_rc_tagged};
-
 import stage1_driver.lower_frames.{LowerRo, Emit, LowerVal, ext_pool_intern};
-
 import stage1_driver.rc_meta.{
   RC_NONE,
   RC_INT,
@@ -46,9 +40,7 @@ import stage1_driver.rc_meta.{
   BOX_INLINE_MAX_WORDS,
   WORD_BYTES,
 };
-
 import stage1_driver.s1_types.{s1_expand_alias, S1Type, s1_union_merge};
-
 import stage1_driver.types.{CompileErr, err_check, empty_fn_sig, ModuleEnv, err_lower};
 
 /// Local helper emitting a 1-word runtime C call returning `TY_I64`.

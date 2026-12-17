@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/inexact/flow_edges.rs
 
 import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead, unwrap_decl_id};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup};
-
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
-
 import ds.id.{NodeId, node_id};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr, ForGen};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Read-only context for constructing dead-branch-excluded call-graph edges.

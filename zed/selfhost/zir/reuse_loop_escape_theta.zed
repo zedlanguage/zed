@@ -8,19 +8,12 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_escape.rs
 
 import zir.arr.{get_bool, get_int};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.rc_liveness.{collect_child_regions};
-
 import ds.graph.{DiGraph, digraph_successors};
-
 import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
-
 import ds.radix.{radix_sort_order_u64};
-
 import span.types.{u32_max};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Marks [v] as escaping and queues it when it was not marked before.

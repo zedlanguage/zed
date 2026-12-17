@@ -5,17 +5,11 @@
 //! `scan_func_intrinsics`, `build_intrinsic_map`, `prune_native_only_fallbacks`).
 
 import zir.arr.{get_int};
-
 import zir.intrinsics.{IntrinsicId, intrinsic_signature, intrinsic_to_u16};
-
 import zir.intrinsics_tiers.{CpuTierSpec, cpu_tier_baseline, target_arch_host};
-
 import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
-
 import zir.ir.{ZirModule, zir_else_arms, zir_is_cryptosafe_func, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan};
 
 /// Returns `true` iff [id] has a native instruction lowering on [tier] respecting `@cryptosafe` DIT rules.

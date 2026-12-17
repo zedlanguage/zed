@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/gpu/vulkan_exec.rs
 
 import codegen.s1_core.bytes_util.{nibble_hex};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import zir.bytes.{le_bytes_to_uint};
 
 /// SPIR-V 32-bit word byte width (standalone singleton for `div`/`mod` narrowing).

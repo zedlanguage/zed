@@ -16,11 +16,8 @@ import check.effects.idempotent.{
   idemp_summary_non_idempotent,
   idemp_summary_pure,
 };
-
 import check.effects.idempotent_eop.{EopCombinatorSite, check_eop_combinator_idempotency};
-
 import check.effects.types.{ExternalEffects};
-
 import span.types.{span_synthetic};
 
 /// Summary of `zed/selfhost/check/effects/idempotent*` algebraic law verification (`0 != 1` & `1 == 2`).

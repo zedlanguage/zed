@@ -9,7 +9,6 @@
 //! instead.
 
 import resolve.deps.arr.{get_span};
-
 import resolve.deps.ast_decl.{
   AstArrayDim,
   AstDecl,
@@ -20,17 +19,11 @@ import resolve.deps.ast_decl.{
   AstTypeFacet,
   DotBindMeta,
 };
-
 import resolve.deps.ast_expr.{AstExpr};
-
 import resolve.deps.ast_ops.{AstParam, SyntaxMode};
-
 import resolve.deps.ast_stmt.{AstBracketRefineItem, AstStmt, AstTypeWhereRefine};
-
 import resolve.deps.ast_ty.{AstPat, AstType};
-
 import resolve.deps.intern.{SymId};
-
 import span.types.{Span, span_synthetic};
 
 local PARAM_PAT_KEY_STRIDE = 65536;

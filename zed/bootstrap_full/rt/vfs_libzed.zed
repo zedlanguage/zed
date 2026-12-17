@@ -5,11 +5,8 @@
 //! duplicated VFS mount, DEFLATE ZIP/TAR/RAR5, nested `!/` chain, or LRU cache code.
 
 import libzed.codec.archive.{ARCH_TAR, ARCH_ZIP, archive_pack};
-
 import libzed.codec.archive_base.{ArchiveEntry};
-
 import libzed.vfs.container.{VfsState, vfs_sniff_slice};
-
 import libzed.vfs.core.{
   VfsContext,
   vfs_context_default,
@@ -18,11 +15,8 @@ import libzed.vfs.core.{
   vfs_teardown_context,
   vfs_teardown_state,
 };
-
 import libzed.vfs.policy.{VFS_HINT_RANDOM};
-
 import libzed.vfs.slice.{VfsSlice, vfs_normalize_vfs_path, vfs_slice_from_bytes, vfs_slice_read_all};
-
 import libzed.vfs.zip_view.{VFS_FMT_ZIP};
 
 /// Re-exports `libzed.vfs.slice::vfs_normalize_vfs_path` fail-closed traversal guard.

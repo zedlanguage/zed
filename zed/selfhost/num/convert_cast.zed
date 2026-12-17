@@ -33,7 +33,6 @@ import num.consts.{
   F64_SIG_BITS,
   I64_SIGN_SHIFT,
 };
-
 import num.float.{
   F32_ABS_MASK,
   F32_POS_INF_BITS,
@@ -44,11 +43,8 @@ import num.float.{
   f64_from_bits,
   f64_to_bits,
 };
-
 import num.float.display.{canon_f32_to_string, canon_f64_to_string};
-
 import num.float32.{canon_f32_from_bits};
-
 import num.int.{
   Int,
   int_abs,
@@ -65,11 +61,8 @@ import num.int.{
   int_to_zed,
   int_zero,
 };
-
 import num.int.ops.{int_pow_u32, int_shl, int_shr_mag};
-
 import num.rat.{Rat, rat_trunc};
-
 import num.rat.float_conv.{pack_ieee_from_ratio, rat_to_f32_rne_bits, rat_to_f64_rne};
 
 /// Truncates finite IEEE 754 `f64` [value] toward zero into an exact unbounded `Int`.

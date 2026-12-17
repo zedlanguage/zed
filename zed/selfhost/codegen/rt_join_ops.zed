@@ -3,25 +3,15 @@
 //! Mirrors: crates/zed-codegen/src/rt_join_ops.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms};
-
 import codegen.rt_join_seq.{cmp_words_canon, conv_err_word, extract_sorted_kv_res};
-
 import codegen.rt_owned.{encode_atom_payload_owned, word_surface_eq};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import rt.heap.{heap_current_live_bytes, heap_release_live};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.objects.{heap_alloc_tuple};
-
 import rt.pam_types.{PamBudget};
-
 import rt.pmap.{heap_alloc_pmap};
-
 import rt.word.{Word, word_atom, word_unit};
-
 import rt.word_atoms.{Ord};
 
 /// Region policy for one Venn region (`leftOnly`, `both`, `rightOnly`) of a `Join3` operation.

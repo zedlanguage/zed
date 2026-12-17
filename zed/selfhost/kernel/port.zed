@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-kernel/src/port.rs
 
 import intern.interner.{StringInterner, SymId};
-
 import kernel.error.{
   BuiltinAtoms,
   KernelError,
@@ -18,22 +17,16 @@ import kernel.error.{
   opt_val_none,
   opt_val_some,
 };
-
 import kernel.pmap.{PMAP_EMPTY, PMapArena, pmap_arena_new, pmap_build_from_sorted, pmap_get};
-
 import kernel.port_policy.{
   PolicyRes,
   check_port_in_pure_regions_raw,
   check_port_push_in_pure_regions_raw,
   derive_interchangeable_int,
 };
-
 import kernel.value_coll_sort.{sort_dedup_family};
-
 import kernel.value_ord_sort.{cmp_port_entry_vals};
-
 import kernel.value_types.{Commutes, FamilyEntry, PureRegionCtx, ValArena, ValId, val_atom, val_int};
-
 import num.error.{ord_is_gt};
 
 /// A single committed entry written to an output port (`port.rs::PortEntry`).

@@ -4,39 +4,22 @@
 //! Mirrors: crates/zed-stage/src/bta/staged.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve, sym_id};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_decl_def};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import stage.ast_walk.{push_expr_children, unwrap_decl_id};
-
 import stage.bta.{analyze_bta};
-
 import stage.bta.shape.{augment_spec_mask_with_shape_triggers, scan_shape_triggers};
-
 import stage.bta.types.{BtaConfig, BtaError, BtaSeeds, BtaSummary, bta_seeds_default};
-
 import stage.core_types.{SpecMask, spec_mask_from_indices, spec_mask_is_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.ast.side.{arena_type_facets};
-
 import syntax.ast.ty_pat.{ArrowParam, TypeArg, TypeFacet, TypeField};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_node_span};
-
 import zir.ir_ids.{FuncId};
 
 /// Per-definition checker effect/taint/fuel metadata fed into [extract_staged_bta_seeds].

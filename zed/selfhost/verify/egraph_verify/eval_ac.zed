@@ -5,22 +5,16 @@
 //! stays strictly under 500 LOC.
 
 import verify.egraph_verify.error.{EGraphVerifyError, LimitErr};
-
 import verify.egraph_verify.term.{CertAcOp, CertNode, cert_ac_tag, max_cert_arity};
-
 import verify.egraph_verify.types.{
   CertLawFlags,
   flag_exact_boolean_bitwise_bit,
   flag_exact_integer_bit,
   law_flags_contains,
 };
-
 import verify.egraph_verify.uf.{TermAnalysis};
-
 import ds.id.{set_int};
-
 import verify.codec_int.{arr_eq_int};
-
 import zir.arr.{dedup_sorted_ints, get_bool, get_int, sort_ints};
 
 /// Result of [collect_ac_leaves].

@@ -3,15 +3,10 @@
 //! `libzed.text.diag`, `libzed.codec.base`, `libzed.text.text`, and `libzed.core.brand`.
 
 import libzed.core.brand as lb;
-
 import libzed.codec.base as lc;
-
 import libzed.text.diag as ld;
-
 import libzed.text.diag.{DiagBag, FixPlan, FixPlanEntry, RepairSafety, Severity};
-
 import libzed.text.text as lt;
-
 import libzed.text.text.{Span};
 
 // --- Type Aliases & Compatible Surface Constructors ---

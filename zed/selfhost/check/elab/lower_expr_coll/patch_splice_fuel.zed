@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_splice_fuel.rs
 
 import span.types.{Span};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.builder_emit.{builder_emit_theta};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_coll.patch.{
   PATCH_ONE,
   PATCH_ZERO,
@@ -24,7 +19,6 @@ import check.elab.lower_expr_coll.patch.{
   patch_emit_int,
   patch_int_fact,
 };
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -34,7 +28,6 @@ import check.elab.lower_expr_step.{
   zir_emit_prim,
   zir_set_region_results,
 };
-
 import check.s4_core.util.{get_int_or};
 
 /// Packed immutable context shared across the three atomic-wave splice phases.

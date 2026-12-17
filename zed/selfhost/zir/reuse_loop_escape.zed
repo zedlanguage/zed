@@ -8,31 +8,18 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_escape.rs
 
 import zir.ir.{Region, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.arr.{slice_ints};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
-
 import zir.rc_verify_ops.{check_no_uncaptured_lambda_refs};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_escape_summary.{build_func_escape_summaries, classify_closures};
-
 import zir.reuse_loop_escape_theta.{mark_escaping, propagate_theta_local_escapes};
-
 import zir.reuse_loop_types.{FrameCallableSite, FuncEscapeSummary, MAX_NONESCAPING_PARAM_BITS};
-
 import zir.validate.{validate_module};
-
 import ds.graph.{DiGraph, digraph_from_edges, digraph_successors};
-
 import ds.id as dsid;
-
 import ds.id.{fill_bools, node_id};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Per-function escape summaries and per-`Lambda` closure classifications, in module order.

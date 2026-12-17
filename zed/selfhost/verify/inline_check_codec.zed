@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-verify/src/inline_check_codec.rs
 
 import intern.interner.{StringInterner, SymId};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Reader,
   Writer,
@@ -27,9 +25,7 @@ import verify.codec.{
   writer_u32v,
   writer_uvarint,
 };
-
 import verify.inline_check.{InlineCert, InlineSiteCert, default_inline_site};
-
 import zir.arr.{get_int};
 
 /// Binary wire kind tag for [InlineCert] (`ZEDVCERT`, version 1, kind 13).

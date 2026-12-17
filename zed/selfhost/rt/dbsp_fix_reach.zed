@@ -5,9 +5,7 @@
 //! into a fallible prepare and a move-only commit.
 
 import rt.dbsp.{DbspError};
-
 import rt.dbsp_fix.{FixConfig, FixOutcome, FixRelation};
-
 import rt.dbsp_fix_runner.{
   FixPrepared,
   NestedFixRunner,
@@ -16,15 +14,10 @@ import rt.dbsp_fix_runner.{
   nested_fix_prepare_wave,
   nested_fix_runner_new,
 };
-
 import rt.dbsp_wave.{WaveStamp};
-
 import rt.zset.{zbatch_from_unsorted};
-
 import rt.zset_ops.{zbatch_add};
-
 import rt.zset_trace.{zarr_key_matches, zentries_append};
-
 import rt.zset_types.{ZBatch, ZEntry, ZSetError, checked_mul_i64, zentry_at, zset_err_weight_overflow};
 
 /// Joins every entry of [delta] with the key matches of [arr], emitting `mk(d, m, w_d * w_m)`.

@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-stage/src/pipeline_pe.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_cache.{PeCache, PeEvalOutcome, ResidualReason};
-
 import stage.eval_memo.{eval_cached_expr};
-
 import stage.eval_r1_table.{PureFnTable};
-
 import stage.p2_core.ast_util.{StageResolvedView};
-
 import stage.p2_core.check_types.{KnownFacts};
-
 import stage.p2_core.dag_types.{CompileDag, CompileNodeId, CycleWitness};
-
 import stage.p2_core.limits.{StageError, StageLimits};
-
 import stage.pe_barrier.{PeOutcome, PePrunedArms};
-
 import stage.spec.{SpecConfig, SpecializedUnit, spec_config_default, specialized_unit_empty};
-
 import stage.spec.solve.{specialize_unit_with_config};
 
 /// Converts a resource-exhaustion [ResidualReason] into an explicit [StageError], or `#none` otherwise.

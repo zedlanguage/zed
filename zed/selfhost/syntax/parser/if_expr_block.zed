@@ -10,28 +10,19 @@
 //! plus the nested parses, which go through the `ParseHooks` record.
 
 import intern.interner.{interner_resolve};
-
 import span.types.{Span, span_new};
-
 import syntax.ast.{arena_alloc_expr, arena_expr_span};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.dot_assign.{IfStyle};
-
 import syntax.ast.dot_assign_arena.{arena_set_if_style};
-
 import syntax.ast.expr.{ExprIf};
-
 import syntax.error_payload.{
   MixedIfRepair,
   MixedIfRepairSwitchThenToBlock,
   MixedIfRepairWrapExprInBraces,
   SyntaxErrorMixedIfBranchForm,
 };
-
 import syntax.parser.core.{Parser, is_dot_assign};
-
 import syntax.parser.core_cursor.{
   at,
   at_kw,
@@ -44,11 +35,8 @@ import syntax.parser.core_cursor.{
   prev_span,
   push_error,
 };
-
 import syntax.parser.core_ops.{bp_or};
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{recover_before_block};
 
 /// Reports whether the current token is an identifier spelled [word].

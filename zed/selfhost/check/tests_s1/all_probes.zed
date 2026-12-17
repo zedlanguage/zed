@@ -2,23 +2,14 @@
 //! checker modules under `zed/selfhost/check/`.
 
 import check.algebras.{alg_flags};
-
 import check.inexact.{inexact_join};
-
 import check.order.{order_discharge_sort};
-
 import check.order.discharge.{sort_decision_hash_tag, sort_request_stable};
-
 import check.order.lattice_a.{order_key_identity, order_rel_strict_asc};
-
 import check.shard1.{check_s1_summary};
-
 import check.taint.lattice_a.{taint_set_bit, taint_set_ideal_size, taint_set_join};
-
 import check.taint.param_mask.{param_mask_contains, param_mask_single, param_mask_union};
-
 import check.tests_s1.flow_probes.{probe_order, probe_order_facet, probe_taint};
-
 import check.tests_s1.numeric_probes.{
   probe_algebras,
   probe_layout,
@@ -26,7 +17,6 @@ import check.tests_s1.numeric_probes.{
   probe_tensor,
   probe_unit_check,
 };
-
 import check.tests_s1.precision_probes.{probe_approx, probe_inexact, probe_quant};
 
 /// Runs all 11 subsystem probes plus the umbrella summary and joins them into one canonical string.

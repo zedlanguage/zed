@@ -8,9 +8,7 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_trmc.rs
 
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{
   FuncDef,
   Region,
@@ -20,15 +18,10 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
-
 import zir.rc_liveness.tree_build.{def_empty_region};
-
 import zir.rc_reuse.layout.{ReuseLayout};
-
 import zir.rc_reuse.layout_infer.{alloc_layout};
-
 import zir.reuse_loop_clone.{
   CloneScratch,
   clone_region_iterative,
@@ -36,7 +29,6 @@ import zir.reuse_loop_clone.{
   region_topo_nodes,
   remap_module_metadata,
 };
-
 import zir.reuse_loop_emit.{
   TrmcEmitter,
   trmc_emitter_begin_function,
@@ -44,15 +36,10 @@ import zir.reuse_loop_emit.{
   trmc_emitter_new,
   trmc_emitter_set_entry,
 };
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_trmc_emit.{TrmcFuncTarget, emit_trmc_lowered_func};
-
 import zir.reuse_loop_trmc_emit_ctx.{trmc_bind_params, trmc_fact_specs, trmc_node_kind, trmc_value_facts};
-
 import zir.reuse_loop_trmc_purity.{compute_func_impure_mask, node_subtree_is_total_pure, params_have_state};
-
 import zir.reuse_loop_trmc_scan.{
   node_children_have_self_call,
   node_is_self_call,
@@ -61,19 +48,12 @@ import zir.reuse_loop_trmc_scan.{
   region_or_node_has_self_call,
   region_uses_value_except,
 };
-
 import zir.reuse_loop_types.{TrmcCandidate, TrmcLoweredFunc};
-
 import zir.validate.{validate_module};
-
 import ds.dense_map.{DenseMap, dense_map_get};
-
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Returns [m]`.regions[rid]`, or an empty region when [rid] is out of range.

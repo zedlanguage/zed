@@ -3,21 +3,13 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/c_spec_types.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, interner_resolve, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, TypeId};
-
 import syntax.ast.side.{arena_array_type_dims};
-
 import syntax.format.text_util.{join_balanced};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import zedc.abi_and_proof.c_export.{
   CFieldDef,
   CTypeArena,
@@ -28,7 +20,6 @@ import zedc.abi_and_proof.c_export.{
   c_arena_ptr,
   c_arena_struct,
 };
-
 import zedc.core.text.{parse_uint_dec};
 
 /// Mutable-by-value state threaded across strict surface-to-C ABI lowering.

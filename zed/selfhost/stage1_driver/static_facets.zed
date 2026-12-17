@@ -2,23 +2,14 @@
 //! `zed/selfhost/stage1_driver/static_check.zed`.
 
 import bytes_util.{gi};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.decl_item.{DeclFunction};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.dot_assign_arena.{arena_is_stmt_exposed};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
-
 import syntax.ast.side.{arena_struct_grammar, arena_type_facets};
-
 import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
-
 import stage1_driver.types.{CompileErr, err_check, err_crypto};
 
 /// ASCII double-quote byte (`'"'`).

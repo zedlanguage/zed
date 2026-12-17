@@ -4,47 +4,26 @@
 //! Mirrors: crates/zed-check/src/taint/eval_call.rs
 
 import check.taint.call_chains.{CallChainMap};
-
 import check.taint.closure_env_map.{ClosureEnvMap};
-
 import check.taint.closure_env_prop.{is_indirect_call_site};
-
 import check.taint.defaults.{collect_arg_vals, eval_unresolved_call_taint};
-
 import check.taint.eval_call_a.{apply_resolved_callees};
-
 import check.taint.field_flow.{resolve_call_nodes};
-
 import check.taint.field_flow_a.{live_expr_val};
-
 import check.taint.flow_worklist.{try_prelude_sanitizer};
-
 import check.taint.hof_dispatch_a.{check_call_sinks, check_infix_sink_or_sanitizer};
-
 import check.taint.outer_calls_a.{record_callee_param_calls};
-
 import check.taint.param_flow_a.{ParamPathBind};
-
 import check.taint.param_mask.{param_mask_union};
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_flow_a.{TaintSummary};
-
 import check.taint.sink_nested.{collect_expr_fn_targets};
-
 import check.taint.sinks_a.{TaintViolation};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_join};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Dispatches either unresolved or resolved callees for [finish_non_san_call].

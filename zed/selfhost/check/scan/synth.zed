@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/scan/synth.rs
 
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
-
 import check.scan.affine.{analyze_semiring_affine, recognize_direct_monoid};
-
 import check.scan.ast_util.{
   AccRef,
   extract_min_max_callee,
@@ -17,13 +15,9 @@ import check.scan.ast_util.{
   peel_block_bindings,
   resolve_alias,
 };
-
 import check.scan.ast_walk.{contains_control_or_discarded_stmt};
-
 import check.scan.carrier.{finite_state_cardinality, scalar_carrier_of_type};
-
 import check.scan.order_prop.{int_type_bounds, scan_order_inputs_default};
-
 import check.scan.synth_helpers.{
   ScanSynthCtx,
   SynthResult,
@@ -36,27 +30,16 @@ import check.scan.synth_helpers.{
   same_scalar_carrier,
   semiring_dbg,
 };
-
 import check.scan.tupling.{synthesize_tupled_or_matrix};
-
 import check.scan.tupling_ops.{extract_multi_slot_schema};
-
 import check.scan.types.{CheckedScanPlan, ScanRefusalReason, scan_refusal_summary};
-
 import domains.bound.{Bound};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, Param, bin_op_as_str};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.scan_types.{ScanMonoidOp};
-
 import zir.scan_validate_laws.{is_valid_monoid_pair};
 
 /// Synthesizes combiner for an operator function step `(+)`, `(*)`, etc.

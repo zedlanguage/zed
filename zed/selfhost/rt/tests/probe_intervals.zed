@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
 import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
-
 import rt.interval_set.{
   heap_alloc_interval_set,
   heap_interval_set_contains,
@@ -12,11 +11,8 @@ import rt.interval_set.{
   merge_intersect_slices,
   merge_union_slices,
 };
-
 import rt.tests.probe_util_flat_ivs.{flat_ivs};
-
 import rt.tests.probe_util_ivs_of.{ivs_of};
-
 import rt.tests.probe_util_join_parts.{join_parts, push_ints};
 
 /// Builds interval sets from flat bounds and runs set algebra and queries.

@@ -3,35 +3,22 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/finish_ops.rs
 
 import intern.interner.{SymId, interner_get};
-
 import span.types.{Span};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.lower_expr_step.{ZirLowerer, zir_bind_def, zir_emit_const};
-
 import check.elab.lower_gen.finish_ops.{
   bind_loop_gen_vars_only,
   bind_loop_primed_vars,
   unpack_theta_gen_vals,
 };
-
 import check.elab.lower_gen.unpacked.{int_const_fact};
-
 import check.elab.lower_gen_break.{collect_expr_ident_syms};
-
 import check.elab.lower_gen_loop_ops.{emit_array_get};
-
 import check.elab.lower_gen_parse.{ParsedLoopBody};
-
 import check.s4_core.plan_types.{GenLoopPlan};
-
 import check.s4_core.util.{get_int_or, sym_span_key};
 
 /// Per-checkpoint materialization context passed to `materialize_level_refs` and

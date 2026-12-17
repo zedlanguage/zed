@@ -4,17 +4,13 @@
 //! contraction evaluation, and cold-cache `--replay-only` artifact builder).
 
 import verify.proof_replay.cache_key.{proof_artifact_build, proof_cache_key_new};
-
 import verify.proof_replay.codec.{proof_artifact_digest};
-
 import verify.proof_replay.context.{
   replay_context_new,
   replay_context_with_expected_subject,
   replay_context_with_required_pin,
 };
-
 import verify.proof_replay.pin.{format_proof_pin};
-
 import verify.proof_replay.types.{
   ProofCacheKey,
   WitnessBlock,
@@ -22,21 +18,13 @@ import verify.proof_replay.types.{
   proof_kernel_version,
   witness_block_new,
 };
-
 import verify.proof_replay.verify.{verify_proof_artifact_replay_only};
-
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_zero};
-
 import verify.bilinear.{verify_bilinear_cert};
-
 import verify.bilinear.codec.{bilinear_cert_digest, encode_bilinear_cert};
-
 import verify.bilinear.types.{BilinearCert, BilinearError, BilinearReport, FactorEntry};
-
 import verify.codec_int.{int_div_floor};
-
 import verify.tactics.bilinear_catalog_data.{
   de_groote_quat_8mul_cert,
   gauss_complex_3mul_cert,
@@ -44,7 +32,6 @@ import verify.tactics.bilinear_catalog_data.{
   strassen_winograd_2x2_cert,
   toom_cook_3way_cert,
 };
-
 import verify.tactics.types.{BilinearCatalogError, BilinearCatalogKind, bilinear_catalog_all};
 
 /// Canonical package identifier used when pinning the bilinear catalog artifact in `zed.pins`.

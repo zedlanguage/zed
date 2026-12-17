@@ -23,7 +23,6 @@ import codegen.ffi_call.ctor_audit_formats.{
   u32_at,
   u64_at,
 };
-
 import num.error.{int_dec_str};
 
 /// Default upper bound on Unix `ar` archive members inspected before fail-closed rejection.

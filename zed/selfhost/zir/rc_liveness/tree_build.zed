@@ -6,13 +6,9 @@
 //! `collect_region_direct_uses`) so every file stays strictly `<= 500` LOC and every function `<= 80` LOC.
 
 import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
-
 import zir.ir_ops.{id_span_empty};
-
 import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
-
 import ds.id.{fill_ints, iota_ints, set_int};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Intermediate Euler-tour and nearest-enclosing-lambda tables produced during region-tree construction.

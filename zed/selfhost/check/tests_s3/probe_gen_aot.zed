@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/gen/hyperplane.rs Mirrors: crates/zed-check/src/gen/hyperplane_simplex.rs
 
 import check.gen.hyperplane.{solve_hyperplane_wavefront, solve_signed_axis_schedule, verify_normal};
-
 import check.gen.single_write.lattice.{next_write_state};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
 
 /// Probes 3D wavefront simplex, 2D cycle rejection, signed-axis scheduling, and single-write lattice conflict

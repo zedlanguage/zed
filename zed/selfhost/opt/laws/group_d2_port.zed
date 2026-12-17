@@ -5,13 +5,9 @@
 //! live `ZirModule`, `SymId`, `PortOp`, and `PortCommutativity`.
 
 import intern.interner.{SymId};
-
 import opt.laws.clone.{node_span};
-
 import opt.laws.guards.{debug_filter_allows};
-
 import opt.laws.index.{ModuleIndex, idx_is_cryptosafe_region, idx_is_single_use};
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -23,27 +19,16 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_node};
-
 import opt.laws.linear.{check_port_commutation, port_const_int_key};
-
 import opt.laws.op_mask.{edge_fact_of, empty_span, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig, PortCommutativity};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.facts.{EdgeFact};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{PortOp, id_span_in_bounds};
 
 /// Applies Law 23 to adjacent node pairs in every region (`apply_port_commutation_barrier`).

@@ -15,7 +15,6 @@ import codec.{
   json_raw_array,
   json_str_array,
 };
-
 import sort_util.{canonical_str_set, set_bool};
 
 /// One dependency-graph symbol or module node eligible for context packing.

@@ -6,23 +6,14 @@
 //! `stage1_driver.test_eval`.
 
 import intern.interner.{interner_new};
-
 import span.source_file.{utf8_byte_slice};
-
 import span.types.{file_id_new, span_int_to_dec};
-
 import syntax.error.{syntax_error_display};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.token.{Token};
-
 import stage1_driver.compiler.{check_source};
-
 import stage1_driver.parse_decl.{parse_stage1_module};
-
 import stage1_driver.test_eval.{collect_module_items, eval_entry_fn, render_eval_val};
-
 import stage1_driver.types.{compile_err_message};
 
 /// ASCII `"` (double-quote delimiter).

@@ -6,7 +6,6 @@
 //! [prefix_shapes_disjoint] for fast static disjointness proofs.
 
 import syntax.peg.types.{peg_decode_at, peg_utf8_width};
-
 import syntax.user_grammar.charset.{
   CharSet256,
   charset_contains_char,
@@ -15,9 +14,7 @@ import syntax.user_grammar.charset.{
   charset_insert_char,
   charset_union,
 };
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
-
 import syntax.user_grammar.verify_rule_index.{RuleIndex, rule_index_lookup};
 
 /// Collects the full alphabet of characters producible by a token sub-expression.

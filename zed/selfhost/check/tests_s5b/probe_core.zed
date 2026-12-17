@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/lib.rs
 
 import check.interval_set.{canonical_to_zir_spec};
-
 import check.interval_set_elab.{emit_kernel_interval_set_op, kernel_interval_buf_new};
-
 import check.lit.{lower_builtin_type_name, parse_int_lexeme, parse_rat_lit};
-
 import check.ops.{synth_binary, synth_unary};
-
 import check.ops_arith.{BinOpInput};
-
 import check.ops_num.{extract_int_domain};
-
 import check.ops_reduce.{is_reducible_op_func};
-
 import check.prelude_refine.{bitand_interval, nonneg_bitor_interval, shl_interval, shr_interval};
-
 import check.s5b_core.env.{env_effective_type, env_new};
-
 import check.s5b_core.env_tx.{
   env_begin_tx,
   env_rollback_branch_narrowings,
@@ -29,9 +20,7 @@ import check.s5b_core.env_tx.{
   env_set_expr_type,
   env_set_narrowed,
 };
-
 import check.shard5b.{check_batch_5b_smoke};
-
 import check.unit_rewrite.{
   rw_program_bin,
   rw_program_const,
@@ -39,23 +28,14 @@ import check.unit_rewrite.{
   rw_program_new,
   rw_program_push,
 };
-
 import domains.interval.{Interval, iv_as_singleton, iv_from_i64, iv_hi, iv_lo};
-
 import ds.id.{int_to_str};
-
 import intern.interner.{interner_new};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import types.arena_ctors.{arena_int_interval, arena_int_singleton};
-
 import types.interval_set.{ClosedInterval, cis_from_intervals};
-
 import types.print.{format_type};
-
 import zir.interval_set.{test_interval_set_eval_i64};
 
 /// Probes `parse_int_lexeme` and `parse_rat_lit` across decimal, hex, binary, octal, and underscores.

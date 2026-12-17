@@ -11,7 +11,6 @@
 //!   `@equivalent` arms survive even in non-crypto fns.
 
 import libzed.core.ds as lds;
-
 import tree_shake.model.{
   TsModule,
   TsReach,

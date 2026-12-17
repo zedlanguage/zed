@@ -20,11 +20,8 @@ import check.algebras.model.{
   flags_licenses_mul_reassoc,
   scalar_carrier_display,
 };
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{RepairOption, TextEdit};
-
 import span.types.{Span};
 
 /// Enforces upward embedding strictly within the same scalar carrier

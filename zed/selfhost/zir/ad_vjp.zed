@@ -10,9 +10,7 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp.rs.
 
 import zir.ir.{ZirModule};
-
 import zir.ad_vjp.ctrl.{run_vjp};
-
 import zir.ad_vjp.types.{UnknownRootErr, VjpConfig, VjpRes};
 
 /// Differentiates every function in [module] using reverse-mode VJP.

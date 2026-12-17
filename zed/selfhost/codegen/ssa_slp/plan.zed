@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-codegen/src/ssa_slp/plan.rs
 
 import codegen.abi_map.{ValRepr};
-
 import codegen.proof_opts.{ModuleOptPlan, module_opt_node, module_opt_repr};
-
 import codegen.s3_core.zir_nav.{s3_node_ins, s3_node_outs, s3_region_at};
-
 import codegen.ssa_slp.{
   ScheduledPack,
   SlpCarrier,
@@ -18,7 +15,6 @@ import codegen.ssa_slp.{
   slp_cg_op_legal,
   slp_extract_mask_full,
 };
-
 import codegen.ssa_slp.plan_deps.{
   RawCand,
   RegionSlpPlan,
@@ -31,9 +27,7 @@ import codegen.ssa_slp.plan_deps.{
   slp_indices_consecutive,
   slp_mem_op_legal,
 };
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_node};
 
 /// Maximum horizontal SLP tree depth span (`O(V + E)` bound).

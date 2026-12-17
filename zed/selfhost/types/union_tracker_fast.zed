@@ -6,33 +6,19 @@
 //! Mirrors `crates/zed-types/src/union_tracker_fast.rs` line-by-line.
 
 import domains.injective.types_ops.{sort_ints};
-
 import types.arena_ctors.{arena_int_interval};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.arena_ops_union.{arena_diff, arena_union};
-
 import types.carrier.{CarrierMask, carrier_mask, carrier_mask_contains, carrier_mask_intersects};
-
 import types.dnf.indices.{ArenaTy, ArenaTyRes, raw_ids, raw_result, typed_ids};
-
 import types.dnf.payload_expr.{payload_empty, payload_root_node};
-
 import types.dnf_atom.{TagPayload, atom_set_sorted_payloads};
-
 import types.dnf_eval.{normalize_dnf};
-
 import types.empty.{BoolRes, EmptyEngine, empty_engine_new, engine_is_empty};
-
 import types.error.{TypeRefusal};
-
 import types.float_domain.{FloatKind, KeyRange, float_kind_carrier};
-
 import types.int_set.{IntSpan, int_span_to_interval};
-
 import types.union.branch.{intersect_branch_structural};
-
 import types.union.spans_int.{
   check_fast_int_direct,
   fast_int_is_empty,
@@ -41,7 +27,6 @@ import types.union.spans_int.{
   materialize_int_with_holes,
   subtract_sorted_int_span,
 };
-
 import types.union_tracker_spans.{
   dnf_float_set,
   materialize_atoms,

@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_gen.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -16,19 +15,12 @@ import codegen.s3_core.clif_ir.{
   ir_iconst,
   unbox_from_word_ir,
 };
-
 import codegen.s3_core.zir_nav.{s3_node_at, s3_vdef_at};
-
 import codegen.ssa_gen_rt.{GenRtSymbols, declare_gen_rt_symbols, gen_rt_symbol_specs};
-
 import zir.attached_plans.{coll_patch_flag_map, coll_patch_flag_splice};
-
 import zir.ir.{ZirModule, zir_const_val};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.theta.{ThetaRetentionSpec};
 
 /// Extracts constant integer from `ValueId` [vid] in [zir], or `#none`.

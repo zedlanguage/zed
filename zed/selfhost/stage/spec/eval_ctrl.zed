@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-stage/src/spec/eval_ctrl.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.expr_ops.{BinOp, ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.p2_core.check_types.{ExternalEffects, FactSummary, fact_summary_add_grant};
-
 import stage.spec.{SpecDeadBranches, spec_dead_branches_mark_subtree};
-
 import stage.spec.eval_facts.{PatMatch, is_primed_loop_push, match_pat_const, push_target_grant};
 
 /// Result of statically evaluating a control-flow split (`live_exprs` to visit + updated `dead_branches`).

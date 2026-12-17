@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_emit_stream.rs
 
 import span.types.{span_synthetic};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import verify.rec_fuse_check_builder.{
   VerifyCloneScratch,
   VerifyEmitter,
@@ -17,7 +15,6 @@ import verify.rec_fuse_check_builder.{
   scratch_set_n,
   scratch_set_v,
 };
-
 import verify.rec_fuse_check_emit.{
   clone_node_iterative,
   edge_fact_or_default,
@@ -26,19 +23,12 @@ import verify.rec_fuse_check_emit.{
   node_outputs_or_empty,
   topo_nodes,
 };
-
 import verify.rec_fuse_check_precond_pair.{gamma_branches_or_empty, index_of_int};
-
 import verify.rec_fuse_check_precond_stream.{ThetaStreamPlan};
-
 import zir.arr.{contains_int, get_int, slice_ints};
-
 import zir.builder.{ParamSpec, param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Inlines the consumer fold body at [push_nid], mapping `ArrayPush(acc, elem)` -> `next_acc`.

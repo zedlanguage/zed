@@ -6,33 +6,19 @@
 //! Mirrors: crates/zed-driver/src/middle_end/ump_interproc_sroa_pass.rs
 
 import driver.middle_end.ump_rc_spec_pass.{finalize_rc_spec_candidate};
-
 import driver.s1_core.error.{DriverError};
-
 import intern.interner.{StringInterner};
-
 import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_release};
-
 import opt.interproc_sroa.pass.{InterprocSroaError, InterprocSroaOutcome, sroa_interproc_aggregates};
-
 import opt.interproc_sroa.rewrite_ops.{interproc_sroa_stats_changed};
-
 import verify.grade.{Grade};
-
 import verify.interproc_sroa_check.{InterprocSroaCertError, InterprocSroaEntry, verify_interproc_sroa_cert};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.memory_plan_eval.{plan_static_memory};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_model_show.{rc_plan_error_show};
 
 /// Maximum register-return width for widened `CallConv::Tail` multi-return signatures.

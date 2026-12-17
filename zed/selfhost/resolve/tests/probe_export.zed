@@ -5,9 +5,7 @@
 //! in the same order.
 
 import hash.digest.{digest_zero};
-
 import resolve.deps.ast.{AstArena};
-
 import resolve.deps.ast_decl.{
   AstDeclAnnotated,
   AstDeclBind,
@@ -20,19 +18,12 @@ import resolve.deps.ast_decl.{
   AstStructField,
   AstStructFieldTyped,
 };
-
 import resolve.deps.ast_expr.{AstExprBinary, AstExprBlock, AstExprCall, AstExprLambda};
-
 import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstTypeParamDecl};
-
 import resolve.deps.ast_stmt.{AstIndexKeyBound, AstPushTarget, AstStmtBind};
-
 import resolve.deps.intern.{StringInterner};
-
 import resolve.export_hash.{compute_export_summaries, compute_unit_export_address};
-
 import resolve.export_hash_core.{ExportSummary};
-
 import resolve.tests.util.{arena_from, fun, intern_names, prm, s, sp0, text_checksum};
 
 /// Fixture names; the name at index `i` has `SymId` `i`.

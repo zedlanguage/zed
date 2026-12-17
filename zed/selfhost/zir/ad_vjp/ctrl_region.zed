@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_region.rs.
 
 import zir.ad_jvp.shared.{is_differentiable_zir_type, scalar_carrier_of, scalar_carrier_one_const};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{Node};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.ad_vjp.builder.{vb_emit_const_ty, vb_emit_prim_ty, vb_emit_return, vb_set_region_results};
-
 import zir.ad_vjp.cotan.{
   CotanMap,
   CotanVal,
@@ -27,15 +22,10 @@ import zir.ad_vjp.cotan.{
   materialize_cotan_for_primal,
   pack_tuple_values,
 };
-
 import zir.ad_vjp.ctrl_clone_scan.{region_parts};
-
 import zir.ad_vjp.ctrl_flow.{pullback_fn_type, vjp_primal_zir_type};
-
 import zir.ad_vjp.ctrl_pb.{emit_pullback_lambda};
-
 import zir.ad_vjp.ctrl_sweep.{run_forward_nodes, run_reverse_nodes};
-
 import zir.ad_vjp.state.{
   FwdRegionState,
   RevCtx,
@@ -46,11 +36,8 @@ import zir.ad_vjp.state.{
   fwd_state_new,
   vjp_orig_ty,
 };
-
 import zir.ad_vjp.types.{vjp_config_not_diff_atom};
-
 import span.types.{Span};
-
 import zir.arr.{concat_ints, slice_ints};
 
 /// Sentinel [Node] for unreachable out-of-bounds fallbacks.

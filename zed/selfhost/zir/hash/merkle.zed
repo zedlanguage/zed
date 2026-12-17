@@ -32,11 +32,8 @@ import zir.hash.merkle_ops.{
   trie_replace_child,
   trie_set_node,
 };
-
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
 
 /// Creates an empty [FuncDigestTrie] with precomputed empty-trie digest.

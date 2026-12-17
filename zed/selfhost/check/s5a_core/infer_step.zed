@@ -1,25 +1,15 @@
 //! Shared iterative `InferStep` union and stack utilities for `check.infer` (`s5a_core.infer_step`).
 
 import check.infer_lambda_inter.{LambdaInterFrame};
-
 import check.s5a_core.types.{CheckInputs, CheckMode, TxMark};
-
 import check.s5a_core.types_aux.{AstTypeId};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, MatchArm, UnaryOp};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeId};
 
 /// Iterative checking step discriminated union shared across `check.infer` and its helper splits.

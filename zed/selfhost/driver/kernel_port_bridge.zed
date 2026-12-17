@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs
 
 import driver.kernel_port_bridge_ext.{dispatch_net_sync, dispatch_policy_sync, dispatch_store_sync};
-
 import driver.kernel_port_bridge_host.{
   VirtualPortHost,
   host_file_read_bytes,
@@ -12,9 +11,7 @@ import driver.kernel_port_bridge_host.{
   host_log_write,
   virtual_host_new,
 };
-
 import driver.kernel_port_bridge_io.{dispatch_fs_clock_sync, dispatch_stdio_proc_sync};
-
 import driver.kernel_port_bridge_state.{
   BridgeAtomTable,
   KernelRtPortBridge,
@@ -23,19 +20,12 @@ import driver.kernel_port_bridge_state.{
   limit_tracker_set_start_ns,
   sync_atom_fail,
 };
-
 import driver.kernel_port_bridge_tables.{rt_policy_table_new, rt_store_table_new};
-
 import driver.manifest_caps.{MainLimits};
-
 import driver.s2_core.text.{str_to_byte_list};
-
 import driver.s2_core.types.{PortCaps};
-
 import intern.interner.{StringInterner, SymId, interner_intern};
-
 import kernel.error.{BuiltinAtoms, KernelError, OptInterner, OptVal, opt_interner_none};
-
 import kernel.port.{
   BufferedPush,
   OptCommutes,
@@ -50,11 +40,8 @@ import kernel.port.{
   ports_output_entries,
   ports_read,
 };
-
 import kernel.port_tx.{ports_apply_committed, ports_begin_tx, ports_push, ports_rollback_tx, ports_take_tx};
-
 import kernel.value_types.{ValArena, ValId, val_atom, val_bytes, val_get, val_unit};
-
 import zir.arr.{get_int};
 
 /// Result of a fallible port operation on `KernelRtPortBridge` returning `(bridge, va, val)`.

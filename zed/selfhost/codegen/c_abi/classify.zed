@@ -8,7 +8,6 @@ import codegen.c_abi.classify_sysv.{
   is_sysv_x87_return,
   is_wasm_single_scalar_agg,
 };
-
 import codegen.c_abi.classify_targets.{
   CallAbiPlan,
   ParamAbiPlan,
@@ -18,13 +17,9 @@ import codegen.c_abi.classify_targets.{
   reg_allocator_new,
   repeat_reg_class,
 };
-
 import codegen.c_abi.error.{CLayoutError};
-
 import codegen.c_abi.layout.{LayoutCache, layout_cache_solve_type};
-
 import codegen.c_abi.target.{align_up_checked};
-
 import codegen.c_abi.types.{CFnPtrSig, CType, CTypeArena, CTypeId, TypeLayout, c_type_arena_get};
 
 /// Classifies AArch64 AAPCS64 return value passing.

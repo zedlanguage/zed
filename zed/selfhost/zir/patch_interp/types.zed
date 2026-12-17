@@ -10,13 +10,9 @@
 //! Mirrors: crates/zed-zir/src/patch_interp/fn_vm.rs
 
 import zir.ir.{ZirModule};
-
 import zir.patch_eval.val.{PatchEvalAtoms, PatchEvalVal, patch_eval_atom_overflow};
-
 import zir.patch_lower.types.{CustomAtomEntry, PatchLoweredIr};
-
 import intern.interner.{sym_id};
-
 import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
 
 /// Ascending key-value entry inside a VM runtime map (`BTreeMap<i64, VmVal>`).

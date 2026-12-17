@@ -11,27 +11,16 @@
 //! - `matched`, `producers` and `consumers` of the step are sorted and deduplicated.
 
 import ds.id.{set_int};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import opt.fuse.prune.{downgrade_shared_container_aliases, prune_orphaned_pure_defs};
-
 import opt.fuse.types.{FusePlan, FuseStats, PendingFusion, builder_slot};
-
 import opt.laws.compact.{compact_module_with_node_map};
-
 import opt.laws.index_batch.{RewriteBatch};
-
 import verify.cert.{BuilderKind, FusionCert, RewriteStep};
-
 import zir.arr.{concat_ints, get_int, sort_dedup_ints};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Mutable state threaded through the fixpoint (the Rust `&mut` locals of `fuse_module`).

@@ -2,15 +2,10 @@
 //! `kernel.interval_set`, and `kernel.reduce_exact`.
 
 import kernel.pseq.{EMPTY_SEQ, pseq_arena_new, pseq_build_from_vec, pseq_len};
-
 import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
-
 import kernel.value_into.{val_into_int};
-
 import kernel.value_types.{val_arena_new, val_i64};
-
 import num.float.{canon_f64_new};
-
 import num.int.{int_to_zed};
 
 /// `O(n)` scaling benchmark for `ValArena` allocation + consuming `val_into_int` extraction.

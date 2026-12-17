@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-stage/src/spec/eval_facts.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_ty};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_ops.{apply_unary, const_surface_eq, parse_int_const};
-
 import stage.p2_core.check_types.{
   ExternalEffects,
   FactSummary,
@@ -29,7 +22,6 @@ import stage.p2_core.check_types.{
   fact_summary_add_grant,
   fact_summary_add_taint,
 };
-
 import stage.spec.crypto.{annots_has};
 
 /// Three-way constant pattern match verdict for specialized `match`/`else` pruning.

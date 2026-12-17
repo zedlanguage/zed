@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/for_theta.rs
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder.{param_spec_new};
-
 import zir.builder_emit.{builder_emit_gamma};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.stdio_push.{collect_region_ports, with_port_facts};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -31,20 +22,15 @@ import check.elab.lower_expr_step.{
   zir_rollback_scope,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen.for_theta_split.{
   SplitForBody,
   for_acc_fact,
   for_carried_facts,
   split_for_body_impl,
 };
-
 import check.elab.lower_gen.loop_guards.{maybe_append_broken_post_theta_frame_guarded};
-
 import check.elab.lower_gen_for_ops.{ForIterKind, for_rank_fact};
-
 import check.s4_core.util.{get_int_or};
-
 import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Slot index of `src` inside `for` `Theta` carried outputs (`[i, len, src, acc, stopped, err, ports...]`).

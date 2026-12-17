@@ -8,7 +8,6 @@ import driver.dirty_cone.{
   check_edge_version_rank,
   cone_node_id,
 };
-
 import driver.dirty_cone.engine.{
   dirty_cone_engine_new,
   engine_commit_wave,
@@ -17,9 +16,7 @@ import driver.dirty_cone.engine.{
   engine_release_all,
   engine_snapshot_outputs,
 };
-
 import driver.dirty_cone.evict.{evict_state_new};
-
 import driver.dirty_cone.graph.{
   DirtyConeGraph,
   cone_graph_digest,
@@ -28,7 +25,6 @@ import driver.dirty_cone.graph.{
   graph_check_pair_rank_raw,
   graph_verify_all_edge_ranks,
 };
-
 import driver.dirty_cone.replay.{
   ReplayWaveInput,
   replay_log_and_verify,
@@ -37,36 +33,25 @@ import driver.dirty_cone.replay.{
   replay_log_record_wave,
   replay_log_verify_chain,
 };
-
 import driver.dirty_cone.stage.{precheck_arena_budget};
-
 import driver.interleave_rt.{
   compile_units_interleaved_parallel,
   heartbeat_cone_runner_new,
   interleave_config_default,
 };
-
 import driver.interleave_rt.dirty_bridge.{
   dirty_bridge_commit_wave,
   dirty_bridge_from_topology,
   dirty_bridge_release_all,
   dirty_bridge_stats,
 };
-
 import driver.s1_core.text.{dec_str};
-
 import driver.s1_core.types.{FactConeEdge, FactConeNode, FactConeTopology, UnitSource};
-
 import hash.digest.{digest_from_bytes};
-
 import hash.hasher.{hasher_new};
-
 import rt.memo.{FactAddr, memo_limits_unbounded};
-
 import rt.memo.hasher.{FactDomain, fact_hasher_finish, fact_hasher_new};
-
 import span.types.{file_id_new};
-
 import zir.ddg_rank.{version_rank_new};
 
 /// Computes deterministic `FactAddr` for integer node index [idx].

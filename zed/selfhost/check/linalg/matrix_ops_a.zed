@@ -5,20 +5,15 @@
 //! Mirrors: crates/zed-check/src/linalg/matrix_ops.rs
 
 import check.linalg.contraction_a.{CheckedLinalgResult};
-
 import check.linalg.dispatch.{plan_dispatch};
-
 import check.linalg.structure.{
   StructuredMatrixKind,
   e_linalg_carrier_error,
   e_linalg_shape_mismatch,
   e_linalg_unit_mismatch,
 };
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.ops_a.{shape_error_to_diag};
-
 import check.tensor.units_a.{
   LevelUnitMap,
   TensorType,
@@ -28,25 +23,15 @@ import check.tensor.units_a.{
   tensor_validate_level_units,
   unit_mul,
 };
-
 import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_new, shape_rank, shape_scalar};
-
 import domains.shapes.size_expr.{size_as_const, size_eq, size_from_int};
-
 import domains.shapes.unify.{ShapeUnifier, unifier_unify_size};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_rat.{rat_from_int};
-
 import domains.units.ops_rules.{opt_rat_some};
-
 import domains.units.types.{Unit, unit_eq, unit_one};
-
 import span.types.{Span};
 
 /// Unifies rank-2 squareness `axes[0] == axes[1]` on [mat].

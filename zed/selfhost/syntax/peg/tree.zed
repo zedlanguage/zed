@@ -8,7 +8,6 @@
 //! of the flattened child lists. Unreachable nodes stay in the table with no children, as in the Rust code.
 
 import ds.id.{fill_bools, set_bool};
-
 import syntax.peg.compile_types.{RuleId};
 
 /// Compact handle for a matched rule node in [PegTree] (its index in the node table).

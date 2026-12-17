@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-zir/src/hash/merkle.rs.
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
 
 /// Domain tag for an empty radix-16 multiset trie (`0x13`).

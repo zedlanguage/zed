@@ -6,22 +6,16 @@
 //! `WxBackedCodePage` staging/sealing/retirement, and subtype schema migration checks).
 
 import driver.live_patch.{live_patch_self_check};
-
 import driver.live_patch.code_table.{FnPatchSpec, code_table_live_add_fn, live_code_table_new};
-
 import driver.live_patch.diff.{SlotEdit, apply_reactive_specs};
-
 import driver.live_patch.digest.{compute_body_alpha_hash, compute_sig_hash};
-
 import driver.live_patch.types.{field_type_is_subtype, live_patch_cap_new};
-
 import driver.live_patch.wx_page.{
   wx_page_is_executable,
   wx_page_retire,
   wx_page_seal_rx,
   wx_page_stage_writable,
 };
-
 import driver.s2_core.types.{port_caps_deny_all};
 
 /// Encoded summary of live-patch reactive checkpoint & W^X page verification via `zed/selfhost/driver`.

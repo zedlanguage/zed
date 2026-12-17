@@ -3,7 +3,6 @@
 //! parity across every field.
 
 import diag.diag_catalog_decode.{decode_rule_blob};
-
 import diag.diag_catalog_types.{RuleExplain};
 
 /// Encoded catalog rows `E_GEN_BOUNDARY_COLLISION` through `E_GEN_NON_INJECTIVE_MUT_KEY` (11 rules).

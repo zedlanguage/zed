@@ -4,15 +4,10 @@
 //! `crates/zed-resolve/src/export_hash_refs.rs` 1-to-1 with zero native recursion.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl, ast_expr, ast_pat, ast_stmt, ast_ty};
-
 import resolve.deps.ast_decl.{AstStructField, AstStructFieldTyped};
-
 import resolve.deps.ast_ops.{AstAnnot, AstTypeArg};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.export_hash_core.{
   AlphaScope,
   RefCollectEnv,
@@ -25,9 +20,7 @@ import resolve.export_hash_core.{
   dummy_type_arg,
   push_rw,
 };
-
 import resolve.export_hash_refs_expr.{push_ref_expr, push_ref_pat, push_ref_type};
-
 import resolve.export_hash_refs_gen.{
   push_ref_emit,
   push_ref_indexed_def,
@@ -36,7 +29,6 @@ import resolve.export_hash_refs_gen.{
   push_ref_spec_decl,
   push_ref_type_side_tables,
 };
-
 import resolve.export_hash_refs_util.{
   push_bind_targets_ref,
   push_call_arg_refs,
@@ -44,7 +36,6 @@ import resolve.export_hash_refs_util.{
   push_ref_struct_laws,
   push_single_path,
 };
-
 import span.types.{span_synthetic};
 
 /// Collects references for a `Decl::Struct` declaration including attached struct laws.

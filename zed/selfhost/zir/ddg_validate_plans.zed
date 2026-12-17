@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-zir/src/ddg_validate.rs
 
 import zir.ddg_rank.{VersionRank, version_rank_strictly_precedes};
-
 import zir.ddg_validate_operands.{ddg_status_ok};
-
 import zir.error.{ZirError};
-
 import zir.frames_validate.{validate_frame_window_plan_structural};
-
 import zir.frames_validate_err.{frame_plan_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.par_fork_validate.{check_par_fork_and_dag_plans};
-
 import zir.patch.{DynamicPatchSpec, PatchPlan};
-
 import zir.ddg_validate_plans_show.{patch_error_show};
-
 import zir.patch_validate.{validate_patch_plan, validate_splice_plan};
-
 import zir.stream_ir_codec_kind.{format_stream_ir_error};
-
 import zir.stream_ir_validate.{validate_stream_plan};
-
 import zir.theta_validate.{validate_theta_plan};
-
 import zir.theta_validate_show.{theta_error_show};
 
 /// Checks a pair of immutable version edges when both carry DDG ranks.

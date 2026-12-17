@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-driver/src/gardel/compat_diff.rs 1-to-1 (`PortCaps = []`).
 
 import diag.text_util.{diag_int_dec, json_quote_str};
-
 import driver.gardel.compat_diff_compare.{count_breaking_changes};
-
 import driver.gardel.compat_diff_types.{CompatChange, compat_class_str};
 
 /// Structured report produced by `zedc diff --compat`.

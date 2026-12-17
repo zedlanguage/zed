@@ -8,13 +8,9 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
 
 import verify.termination_error.{int_map_get, int_map_insert};
-
 import zir.arr.{concat_ints, contains_int, get_int};
-
 import zir.ir_ops.{PrimOp};
-
 import verify.termination_zir_arith.{int_fits_i64};
-
 import verify.termination_zir_ineq.{
   AffineArena,
   ValModelMap,
@@ -22,9 +18,7 @@ import verify.termination_zir_ineq.{
   val_models_get,
   val_models_insert,
 };
-
 import verify.termination_zir_ineq_eval.{eval_prim_model};
-
 import verify.termination_zir_theta_maps.{
   arr_writes_get,
   arr_writes_insert,
@@ -39,7 +33,6 @@ import verify.termination_zir_theta_maps.{
   slot_var_get,
   slot_var_insert,
 };
-
 import verify.termination_zir_theta_types.{
   BoolPred,
   MonotoneValEntry,
@@ -48,7 +41,6 @@ import verify.termination_zir_theta_types.{
   ValPredEntry,
   canonical_val,
 };
-
 import verify.termination_zir_theta_comparison.{build_theta_cmp_pred, sat_inc_u32};
 
 /// Result of [step_theta_prim]: updated symbolic frame and affine arena.

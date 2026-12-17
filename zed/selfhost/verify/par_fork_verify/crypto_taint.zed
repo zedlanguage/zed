@@ -5,11 +5,8 @@
 //! `propagate_secret_values_linear`, `mark_reachable`).
 
 import ds.bitset.{BitSet, bitset_insert, bitset_is_empty, bitset_ones_collect};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_int};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -20,13 +17,9 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
 
 /// Parallel source/target edge arrays for linear-time CSR taint graph construction.

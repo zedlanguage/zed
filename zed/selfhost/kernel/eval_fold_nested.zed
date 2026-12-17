@@ -6,27 +6,16 @@
 //! Mirrors: crates/zed-kernel/src/eval_fold_trampoline.rs
 
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_fold_trampoline.{start_fold_flat_closure};
-
 import kernel.eval_hooks.{EvalBreakFrameRes, EvalHooks, call_materialize_family_id};
-
 import kernel.eval_prov.{session_pop_prov_step, session_push_prov_step, session_unwind_nested_prov};
-
 import kernel.eval_state.{EvalSession, session_with_va};
-
 import kernel.eval_types.{EvalBreak, FoldNestedFrame, FoldNestedState, Frame};
-
 import kernel.family.{family_ensure_id};
-
 import kernel.family_fold.{extract_nested_child_map, ordered_map_entries};
-
 import kernel.lineage_hooks.{OptTermId};
-
 import kernel.term.{FoldPolicy};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_types.{FamilyEntry, ValId};
 
 /// Nested fold trampoline mode: running.

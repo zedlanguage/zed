@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/narrow.rs
 
 import check.lit.{eval_const_int};
-
 import check.narrow_arith.{ModGuardOutcome, extract_mod_guard, try_narrow_arith_cmp_const};
-
 import check.coll_ops.map_guarantee.{narrow_map_cond};
-
 import check.narrow_core.{
   NarrowCtx,
   apply_guard_1,
@@ -22,29 +19,17 @@ import check.narrow_core.{
   negate_cmp,
   resolve_single_var,
 };
-
 import check.narrow_float.{try_narrow_float_cmp};
-
 import check.narrow_union.{narrow_disj_branches, try_narrow_const_cmp};
-
 import check.s5b_core.env.{TypeEnv, env_effective_type};
-
 import check.s5b_core.env_tx.{env_mark_unreachable, env_set_narrowed};
-
 import domains.constraint.{CmpOp, VarId};
-
 import intern.interner.{StringInterner};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{arena_bool_lit};
-
 import types.arena_ops.{ty_diff, ty_inter};
 
 /// Narrows boolean definition [def_id] by intersecting (`positive == true`) or subtracting `val`.

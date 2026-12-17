@@ -18,13 +18,9 @@ import domains.consts.{
   SPLITMIX_SHIFT3,
   U64_MASK,
 };
-
 import domains.units.ext_num.{int_to_dec, safe_shl, safe_shr};
-
 import domains.units.ext_rat.{Rat, rat_zero};
-
 import domains.units.types.{UnitAxisId};
-
 import domains.units.vec.{UnitVecEntry};
 
 /// Dense node handle inside a [TreapPool] (`0` denotes the empty sentinel treap).

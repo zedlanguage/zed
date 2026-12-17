@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_keypath.rs
 
 import kernel.term.{term_alloc_spanned};
-
 import kernel.value_types.{TermId, val_int, val_str, val_unit};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span};
-
 import check.elab.kernel_bridge_step.{KernelLowerer, drain_terms, pop_term};
-
 import check.elab.lower_expr_keypath.{KeypathQuery, KeypathStepAst};
 
 /// Kernel lowering completion frame for checked `KeypathQuery` expressions.

@@ -12,9 +12,7 @@ import zir.validate_ports.tokens.{
   token_set_empty,
   union_sets,
 };
-
 import zir.validate_ports.types.{PolyViolTable};
-
 import zir.validate_ports.types_lin.{
   LinCtx,
   RegionAccum,
@@ -23,9 +21,7 @@ import zir.validate_ports.types_lin.{
   lin_ctx_consume_all,
   lin_ctx_consume_poly_all,
 };
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.error.{ZirError};
 
 /// Mutable state threaded through one region's linearity checks.

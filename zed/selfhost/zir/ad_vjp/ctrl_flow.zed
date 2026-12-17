@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_flow.rs 1-to-1.
 
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{EdgeFact, ZirRecordField, ZirType, edge_fact_typed};
-
 import zir.ir.{zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan};
-
 import zir.ad_vjp.builder.{vb_create_region, vb_emit_gamma, vb_latch_err};
-
 import zir.ad_vjp.builder_else.{vb_emit_else_handle};
-
 import zir.ad_jvp.shared_ty.{record_field_names, split_tail_types, zip_rec_fields};
-
 import zir.ad_vjp.cotan.{cotan_type_for, packed_tuple_type};
-
 import zir.ad_vjp.state.{
   FwdRegionState,
   FwdWithPullbackJob,
@@ -31,13 +23,9 @@ import zir.ad_vjp.state.{
   vjp_orig_tys,
   vjp_push_job,
 };
-
 import zir.ad_vjp.types.{MalformedOpErr, vjp_config_not_diff_atom};
-
 import span.types.{Span};
-
 import zir.arr.{OptInt, slice_ints};
-
 import intern.interner.{SymId, sym_id};
 
 /// Explicit worklist frame for strictly iterative [vjp_primal_zir_type].

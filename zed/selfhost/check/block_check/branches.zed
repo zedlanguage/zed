@@ -8,11 +8,8 @@ import check.block_check.diags.{
   emit_branch_shape_mismatch,
   emit_one_armed_if_shape_mismatch,
 };
-
 import check.block_check.dot_assign.{collect_exposed_binding_spans, unwrap_annotated};
-
 import check.block_check.dot_diags.{emit_branch_exposed_mismatch, emit_one_armed_exposed_mismatch};
-
 import check.block_check.types.{
   BlockForm,
   BlockTable,
@@ -21,15 +18,10 @@ import check.block_check.types.{
   branch_shape_eq,
   dot_assign_active,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Checks exact symbol-list equality.

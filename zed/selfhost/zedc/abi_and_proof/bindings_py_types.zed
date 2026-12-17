@@ -3,11 +3,8 @@
 //! Mirrors: crates/zedc/src/abi_and_proof/bindings_py.rs
 
 import zedc.abi_and_proof.bindings_abi.{CPrim, CTypeArena, CTypeId, ExportManifest, c_type_arena_get};
-
 import diag.text_util.{diag_int_dec};
-
 import syntax.format.text_util.{join_balanced};
-
 import syntax.lexer.scanner.{bytes_text};
 
 local K = {

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/ssa_vec_backends/isa_gate.rs
 
 import codegen.quant_simd.types.{QuantKernelOp, quant_op_requires_hw_vnni_sdot, quant_op_requires_pshufb_tbl};
-
 import codegen.s3_core.error.{CodegenError, codegen_backend_err};
-
 import codegen.simd.plan.{SimdKernelPlan, simd_kernel_plan_validate};
-
 import codegen.simd.types.{simd_kernel_op_tail_mode};
-
 import codegen.strategy.targets.{TargetKind};
-
 import zir.intrinsics.{
   cpu_feat_avx512vnni,
   cpu_feat_sse2,
@@ -21,7 +16,6 @@ import zir.intrinsics.{
   cpu_feat_x86_v3_plus,
   cpu_feat_x86_v4_plus,
 };
-
 import zir.intrinsics_tiers.{CpuTierSpec};
 
 /// Real-hardware x86-64 microarchitecture ISA tier (`design/05-04 §5b`).

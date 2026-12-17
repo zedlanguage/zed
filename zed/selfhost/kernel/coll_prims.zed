@@ -7,7 +7,6 @@
 //! Mirrors: crates/zed-kernel/src/coll_prims.rs
 
 import kernel.coll_bytes_prims.{eval_bytes_prim, eval_range_prim};
-
 import kernel.coll_map_prims.{
   eval_coll_make,
   eval_map_keys_or_values,
@@ -15,31 +14,18 @@ import kernel.coll_map_prims.{
   eval_prim_map_get,
   eval_set_binary,
 };
-
 import kernel.coll_seq_prims.{eval_array_prim};
-
 import kernel.coll_store.{CollRes, CollStore, coll_from_val_res, coll_store_resolve_pvec};
-
 import kernel.error.{BuiltinAtoms, OptInterner, ValRes};
-
 import kernel.interval_set.{eval_interval_set_count, eval_interval_set_make_items};
-
 import kernel.prim_cast.{eval_prim_cast};
-
 import kernel.prim_str.{eval_str_prim_store};
-
 import kernel.prim_str_ext.{eval_str_ext_prim_store};
-
 import kernel.remap_classes.{eval_classes_core};
-
 import kernel.remap_prims.{eval_array_to_family, eval_map_image, eval_map_inverse};
-
 import kernel.term_prim.{ClassesMode, Prim};
-
 import kernel.type_test.{eval_test_or_interval_set_store};
-
 import kernel.value_types.{ValArena, ValId, val_atom, val_get, val_is_atom};
-
 import num.int.convert.{int_to_i64};
 
 /// Evaluates `Prim::Classes(mode)` over [CollStore].

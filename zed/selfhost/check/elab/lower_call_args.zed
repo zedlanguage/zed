@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/lower_call_args.rs
 
 import intern.interner.{SymId, sym_id};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.facts.{EdgeFact};
-
 import check.elab.{ArgPun, ArgSource, match_call_args_at};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
-
 import check.s4_core.ast_walk.{push_expr_children};
-
 import check.s4_core.util.{get_int_or};
-
 import check.s4_core.zir_step_types.{CallFinishKind, ZirCallArgsState};
 
 /// Two-phase evaluation plan separating written explicit arguments from dependent parameter defaults.

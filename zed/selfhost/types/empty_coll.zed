@@ -9,19 +9,12 @@
 //! Mirrors `crates/zed-types/src/empty_coll.rs`.
 
 import domains.interval.{iv_as_singleton};
-
 import types.arena_node.{TypeId, TypeArena};
-
 import types.arena_repr.{nonneg_int_domain};
-
 import types.dnf.domain_parts.{diff_empty};
-
 import types.dnf.indices.{raw_ids};
-
 import types.empty.coll_len.{schedule_array_conj};
-
 import types.empty.coll_parts.{ArrayParts, UnaryFnParts, array_parts_empty, elem_covered_node};
-
 import types.empty.goal.{
   GoalPool,
   SchedOut,
@@ -32,9 +25,7 @@ import types.empty.goal.{
   work_push_node,
   work_push_val,
 };
-
 import types.empty.states.{ArrayCand, ArrayPartitionState, array_cand_empty, opt_dom_none, opt_dom_some};
-
 import types.error.{TypeRefusal};
 
 /// Advances one [ArrayPartitionState] worklist step.

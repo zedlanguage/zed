@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-check/src/effects.rs
 
 import check.effects.cryptosafe.{cryptosafe_error_codes, run_cryptosafe_checks};
-
 import check.effects.dead_branch.{
   PruneBranchOut,
   expr_type_contradicts_pol,
@@ -13,7 +12,6 @@ import check.effects.dead_branch.{
   record_pruned_if_branch,
   record_pruned_if_else_branch,
 };
-
 import check.effects.dead_types.{
   DeadBranchEntry,
   DeadBranchReason,
@@ -22,17 +20,13 @@ import check.effects.dead_types.{
   dead_branch_table_new,
   dead_is_branch_dead,
 };
-
 import check.effects.demand_cone.{check_unit_demand_cones};
-
 import check.effects.direct_pure.{
   is_builtin_or_unresolved_callee,
   is_builtin_void_sink_name,
   is_builtin_write_sink_name,
 };
-
 import check.effects.graph.{infer_unit_effects_graph};
-
 import check.effects.idempotent.{
   E_EOP_NON_IDEMPOTENT_COMBINATOR,
   EopCombinatorKind,
@@ -41,33 +35,26 @@ import check.effects.idempotent.{
   eop_combinator_label,
   idemp_allows_pure_par,
 };
-
 import check.effects.idempotent_ast.{analyze_unit_idempotent_writes};
-
 import check.effects.idempotent_compose.{IdempotencyReason, IdempotentWriteSummary, WriteIdempotency};
-
 import check.effects.idempotent_eop.{
   EopCombinatorSite,
   check_eop_combinator_idempotency,
   check_unit_eop_combinators,
 };
-
 import check.effects.idempotent_wire.{
   E_IDEMPOTENT_WRITE_CONTRACT,
   E_RESOURCE_MISSING_CLOSE,
   E_RESOURCE_NON_IDEMPOTENT_CLOSE,
   check_unit_idempotent_contracts,
 };
-
 import check.effects.memoized.{
   E_MEMOIZED_CRYPTOSAFE,
   E_MEMOIZED_IMPURE,
   check_memoized_decls,
   decl_has_memoized_annot,
 };
-
 import check.effects.par_bool_type.{FinishParBoolOut, finish_par_bool};
-
 import check.effects.types.{
   EffectFact,
   EffectTable,
@@ -81,21 +68,13 @@ import check.effects.types.{
   et_lambda_effects,
   et_lambda_fact_summary,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs, ResolvedView, check_env_new};
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{ParBoolOp};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId};
 
 /// Combined output of [infer_unit_effects] carrying updated `CheckEnv` and finalized `EffectTable`.

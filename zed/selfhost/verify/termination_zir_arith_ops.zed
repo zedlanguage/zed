@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-verify/src/termination_zir_arith.rs
 
 import verify.codec_int.{int_abs, int_max, int_min, safe_shl, safe_shr};
-
 import verify.termination_zir_arith.{
   I64Bound,
   I64BoundMap,
@@ -14,9 +13,7 @@ import verify.termination_zir_arith.{
   i64_min_val,
   int_fits_i64,
 };
-
 import zir.arr.{contains_int, get_int};
-
 import zir.ir_ops.{PrimOp};
 
 /// Merges two parameter-dependency arrays [a] and [b] without duplicates.

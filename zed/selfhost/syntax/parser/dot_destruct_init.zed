@@ -9,19 +9,14 @@
 //! apart from the sub-parses of types and index keys.
 
 import intern.interner.{SymId, interner_intern, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.gen_keys.{InitTarget, InitTargetFrameBoundary, InitTargetIndexed, InitTargetTyped};
-
 import syntax.error_payload.{
   SyntaxErrorDotOnStateUpdate,
   SyntaxErrorDotWildcard,
   SyntaxErrorWildcardInInitial,
 };
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   bump,
   current,
@@ -33,9 +28,7 @@ import syntax.parser.core_cursor.{
   peek_at,
   push_error,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.dot_destruct_target.{eat_dot_span, span_is_some};
 
 /// Parses a dot-aware `initial` target such as `initial .x = e;` or `initial .a, b = e;`.

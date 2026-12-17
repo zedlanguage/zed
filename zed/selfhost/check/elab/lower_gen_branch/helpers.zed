@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_branch.rs (frame & region helpers)
 
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{arena_stmt_span};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import zir.builder_emit.{builder_emit_gamma};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import check.elab.block_elab.destruct.{LoopBindProj, loop_bind_proj, project_zir_loop_val, stmt_bind_parts};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_bind_def,
@@ -30,17 +21,11 @@ import check.elab.lower_expr_step.{
   zir_scope_mark,
   zir_set_region_results,
 };
-
 import check.elab.lower_gen_branch.deps.{BlockDepPlan, TreeDepCache, tree_dep_is_active};
-
 import check.elab.lower_gen_branch.deps_active.{DepQuery};
-
 import check.elab.lower_gen_break.{is_direct_break_block};
-
 import check.elab.lower_gen_tree.{IfFast, IfPhase};
-
 import check.s4_core.util.{get_int_or, set_int_at, sym_span_key};
-
 import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Sentinel invalid AST/ZIR handle used for safe out-of-bounds array fallbacks.

@@ -6,15 +6,12 @@
 //! Markdown-aware comment reflow engine.
 
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.canon.{
   CanonicalFormatOutput,
   format_source_canonical_with_mode,
   verify_formatted_ast_equality,
 };
-
 import syntax.format.comment_reflow.{reflow_comment_block};
 
 /// Result of canonical formatting through the wired `zed/selfhost/syntax/format/canon` engine.

@@ -16,7 +16,6 @@ import verify.linear.{
   VarDomain,
   farkas_step_add_scaled,
 };
-
 import verify.termination.{
   AffineMeasure,
   ConstantHalvingWitness,
@@ -25,14 +24,12 @@ import verify.termination.{
   NumericEdgeWitness,
   WeakNonIncreaseWitness,
 };
-
 import verify.termination_linear.{
   build_measure_decrease_goal,
   build_measure_floor_goal,
   diff_goal_ineq,
   floor_goal_ineq,
 };
-
 import verify.termination_zir_arith.{i64_min_val};
 
 /// Constructs an array of [n] `#intDom` variable domain entries (`n <= 0` yields `[]`).

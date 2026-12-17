@@ -1,7 +1,6 @@
 //! Differential probe support for the Rust kernel core oracle.
 
 import num.int.{int_from_zed};
-
 import num.rat.{Rat, rat_new, rat_zero};
 
 /// Constructs a `Rat` from `(num, den)`, falling back to `0` on any `NumError`.

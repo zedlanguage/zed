@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-resolve/src/export_hash_symbol.rs
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl};
-
 import resolve.deps.ds.{DiGraph, digraph_add_edge, digraph_build, digraph_builder_new, tarjan_scc};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
-
 import resolve.export_hash.{collect_unit_hash_context, compute_export_summaries};
-
 import resolve.export_hash_common.{decl_bound_syms, strip_annots};
-
 import resolve.export_hash_core.{ExportSummary, RefCollectEnv};
-
 import resolve.export_hash_local_sort.{sort_digests, sort_export_summaries};
-
 import resolve.export_hash_refs.{collect_decl_referenced_syms};
-
 import resolve.model.{Namespace};
 
 local K = {

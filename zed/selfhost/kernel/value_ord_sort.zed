@@ -6,7 +6,6 @@
 //! Mirrors: crates/zed-kernel/src/value_ord.rs
 
 import kernel.error.{OptInterner, OptVal};
-
 import kernel.value_ord.{
   canonical_sorted_entries,
   canonical_value_cmp,
@@ -14,9 +13,7 @@ import kernel.value_ord.{
   map_has_symbol_key,
   sort_family_entries,
 };
-
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get, val_variant_rank};
-
 import num.error.{Ord, ord_cmp_int, ord_is_eq, ord_is_gt, ord_is_lt};
 
 /// Monomorphic optional [FamilyEntry] avoiding `UnboxedScalar | HeapRc` boundary unions.

@@ -4,51 +4,28 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen.rs
 
 import intern.interner.{StringInterner};
-
 import resolve.lookup.{ResolvedUnit};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.theta.{ThetaLoopPlan};
-
 import zir.validate.{validate_module};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr_step.{ZirLowerer};
-
 import check.elab.lower_gen.loop_init_helpers.{resolve_frame_tracking};
-
 import check.elab.lower_gen.resume.{GenLowerFrame, resume_gen_frame};
-
 import check.elab.lower_gen.unpacked.{build_loop_carried_facts_unpacked, can_use_unpacked_gen_state};
-
 import check.elab.lower_gen_for.{for_lower_state_new};
-
 import check.elab.lower_gen_parse.{ParsedLoopBody};
-
 import check.elab.lower_gen_plan.{extract_unit_theta_plans};
-
 import check.s4_core.plan_types.{GenLoopPlan, RecShapeGraph};
-
 import check.s4_core.typed_unit.{TypedUnit};
 
 /// Generation lowering stack state owned across iterative ZIR lowering.

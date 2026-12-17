@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/introspect/shape.rs
 
 import check.introspect.constraints.{ConstraintsCell, extract_constraints_cell};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
-
 import types.float_domain.{float_domain_kind, float_kind_name};
-
 import types.mu.{arena_unfold_head};
 
 /// Parameter passing mode in [ParamDesc] (`design/04-06 §8.2`).

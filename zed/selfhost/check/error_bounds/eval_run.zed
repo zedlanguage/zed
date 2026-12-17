@@ -12,7 +12,6 @@ import check.error_bounds.eval.{
   iv_at,
   validate_lowered_node,
 };
-
 import check.error_bounds.interval.{
   BoundInterval,
   EbDetailInfo,
@@ -29,9 +28,7 @@ import check.error_bounds.interval.{
   rat_or_none,
   round_up,
 };
-
 import check.error_bounds.lower_util.{is_exact_const_in_carrier};
-
 import num.rat.{Rat, rat_add, rat_div, rat_is_positive, rat_one, rat_zero};
 
 /// Forward interval + perturbation pass result.

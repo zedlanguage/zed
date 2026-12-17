@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_loop_hot.rs
 
 import zir.ir.{ZirModule, zir_else_arms, zir_module_new, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
-
 import zir.ir_ops.{IdSpan};
 
 /// Maximum ZIR node count for a loop-reachable helper function to receive speculative Tier-1 inline fast

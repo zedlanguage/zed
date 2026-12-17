@@ -7,9 +7,7 @@
 //! `IncrementalReplayState` lifecycle API in a strictly acyclic module DAG.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{StringInterner};
-
 import verify.cert.{
   DomainFactKind,
   LawJust,
@@ -19,17 +17,11 @@ import verify.cert.{
   step_justification_law_parts,
   step_justification_rule,
 };
-
 import verify.domain_fact.{DomainFactRes};
-
 import verify.grade.{Grade};
-
 import verify.law_replay.dispatch.{check_linear_obligations, dispatch_law};
-
 import verify.law_replay.error.{LawReplayContext, LawReplayError};
-
 import verify.law_replay.incremental_commit.{commit_batch};
-
 import verify.law_replay.incremental_state.{
   IncrementalReplayState,
   MaterializeOut,
@@ -41,11 +33,8 @@ import verify.law_replay.incremental_state.{
   incremental_state_sync_dirty_regions,
   incremental_state_verify_domain_fact,
 };
-
 import verify.law_replay.incremental_validate.{translate_matched_inc};
-
 import verify.law_replay.index_batch.{replay_batch_first_uncovered, replay_batch_new};
-
 import zir.ir.{ZirModule};
 
 /// Builds the initial $O(V + E)$ persistent replay state from a validated [before] module.

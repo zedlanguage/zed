@@ -1,21 +1,13 @@
 //! Mirrors: crates/zed-rt/src/abi_ports.rs
 
 import rt.bytes.{heap_bytes_slice_from_ptr, rt_heap_alloc_bytes};
-
 import rt.heap.{heap_check_budget, heap_header};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of};
-
 import rt.heap_tags.{RtErr, obj_tag_bytes_buf, obj_tag_bytes_slice, obj_tag_rope_concat, obj_tag_rope_leaf};
-
 import rt.port_cap.{ClockReading, PortCaps, port_caps_check_read, port_caps_check_write, port_error_to_atom};
-
 import rt.rope.{heap_alloc_rope_str, heap_rope_byte_len, heap_rope_to_string, heap_rope_to_utf8_bytes};
-
 import rt.word.{Word, word_atom, word_unit};
-
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
-
 import rt.word_atoms.{
   atom_alloc_failed,
   atom_invalid_utf8,

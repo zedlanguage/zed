@@ -10,9 +10,7 @@ import codegen.par_fork.inline.{
   emit_parallel_out_join,
   emit_zero_init_word_slot,
 };
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{
   ClifFunc,
   ClifModule,
@@ -22,11 +20,8 @@ import codegen.s2_core.clif.{
   clif_func_new,
   clif_module_add_func,
 };
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
 
 /// Evaluates a `ForkGuard` SSA register as a non-zero boolean predicate.

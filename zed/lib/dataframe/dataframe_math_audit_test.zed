@@ -1,15 +1,10 @@
 //! Soundness, NaN-ordering, math, and arch UTF-8/UTF-16 regression tests (`PortCaps = []`).
 
 import arch.ffi_bridge.{utf16le_to_utf8_checked, utf8_to_utf16le_checked};
-
 import dataframe.column.{col_make_f64, col_reduce_stats_f, col_sort_f64};
-
 import dataframe.frame.{fr_describe_f};
-
 import dataframe.groupby_join.{gj_groupby_agg};
-
 import dataframe.io_tensor.{iot_cov_or_corr, iot_df_to_matrix, iot_zscore};
-
 import math.{abs_f64, neumaier_sum_f64, pow2_f64, q16_div, q16_mul, q16_scale, q16_sqrt, sqrt_newton_f64};
 
 /// Verifies `col_sort_f64` places NaN deterministically at the end without breaking transitivity.

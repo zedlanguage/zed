@@ -6,23 +6,14 @@
 //! Mirrors: crates/zed-kernel/src/join_prims.rs
 
 import kernel.coll_store.{CollRes, CollStore, coll_from_val_res, coll_store_pmap_root};
-
 import kernel.diff_eq.{diff_values_equal};
-
 import kernel.error.{BuiltinAtoms, OptInterner};
-
 import kernel.join_prims.{sorted_entries_of};
-
 import kernel.scan_prims.{expect_i64};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_ord.{cmp_keys_opt};
-
 import kernel.value_types.{
   FamilyEntry,
   ValId,
@@ -32,7 +23,6 @@ import kernel.value_types.{
   val_is_atom,
   val_tuple,
 };
-
 import num.error.{Ord, ord_is_eq, ord_is_lt};
 
 /// Structural diff mode: symmetric (`0`).

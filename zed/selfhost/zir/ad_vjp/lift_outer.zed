@@ -5,7 +5,6 @@
 //! free-variable computation and [zir.ad_vjp.lift_outer_ctrl] for structured control-flow emission.
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -16,11 +15,8 @@ import zir.ir.{
   zir_node_inputs,
   zir_node_outputs,
 };
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.validate.{validate_module};
-
 import zir.ad_vjp.builder.{
   VjpBuilder,
   vb_begin_function,
@@ -35,19 +31,12 @@ import zir.ad_vjp.builder.{
   vb_set_entry,
   vb_set_region_results,
 };
-
 import zir.ad_vjp.lift_outer_ctrl.{LiftJob, lift_ctrl_node, lift_map_vals};
-
 import zir.ad_vjp.lift_outer_scan.{compute_free_outer_values, direct_child_regions, region_specs_with_extra};
-
 import zir.ad_vjp.maps.{IntIntMap, iimap_contains, iimap_new, iimap_set};
-
 import zir.ad_vjp.types.{ImpurePortErr, VjpError};
-
 import span.types.{Span, span_synthetic};
-
 import zir.arr.{OptInt, concat_ints, fill_opt_ints, set_opt_int};
-
 import intern.interner.{sym_id};
 
 /// Lifted copy of a [ZirModule] with zero direct lexical outer references.

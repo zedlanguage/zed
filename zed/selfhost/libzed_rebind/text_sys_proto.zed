@@ -4,19 +4,12 @@
 //! `proto.json_rpc`) alongside `zed/selfhost/driver/` without requesting ambient I/O capabilities.
 
 import libzed.algo.graph as lgraph;
-
 import libzed.algo.incremental as linc;
-
 import libzed.proto.json_rpc as lrpc;
-
 import libzed.sys.cache as lcache;
-
 import libzed.sys.cli as lcli;
-
 import libzed.sys.parallel as lpar;
-
 import libzed.text.diag as ldiag;
-
 import libzed.text.text as ltext;
 
 /// Computes `line * 100 + col` for byte [offset] in [bs] via `libzed.text.text`.

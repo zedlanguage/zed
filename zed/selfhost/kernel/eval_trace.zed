@@ -6,21 +6,13 @@
 //! Mirrors: crates/zed-kernel/src/eval_trace.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{EvalBreakValRes, EvalHooks, call_materialize_value_with_mode};
-
 import kernel.eval_state.{EvalSession};
-
 import kernel.eval_types.{Frame};
-
 import kernel.family.{family_get};
-
 import kernel.fix_tx.{value_contains_fix_pending};
-
 import kernel.value_ord.{value_has_lazy};
-
 import kernel.value_types.{FamilyId, ValArena, ValId};
 
 /// Default maximum early stage snapshots retained per traced kernel variable.

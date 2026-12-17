@@ -9,9 +9,7 @@
 //! - Fails closed whenever `#secret`, linear capabilities, or non-serializable edges would cross.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import opt.rpc_cut.model.{
   CutEdge,
   RpcCutError,
@@ -25,13 +23,9 @@ import opt.rpc_cut.model.{
   rpc_graph_new,
   rpc_handshake_domain,
 };
-
 import opt.rpc_cut.solver.{solve_rpc_cut};
-
 import opt.rpc_cut.verify.{check_contract_handshake, verify_rpc_cut};
-
 import opt.rpc_cut.zir_bridge.{build_rpc_graph_from_zir};
-
 import zir.ir.{ZirModule};
 
 /// Returns the canonical BLAKE3 domain tag for RPC handshake digests.

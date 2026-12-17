@@ -5,39 +5,22 @@
 //! Mirrors: crates/zed-codegen/src/jit_config.rs
 
 import codegen.abi_map.{ConstBlobPool, ValRepr, const_blob_pool_new};
-
 import codegen.atom_table.{AtomTable, atom_table_default};
-
 import codegen.closure_gen.{declare_lambdas};
-
 import codegen.code_inspect.{OptStatsSummary, opt_stats_zero};
-
 import codegen.rt_owned.{FUNC_MAY_INDIRECT, FUNC_MAY_LAMBDA, compute_func_closure_flags};
-
 import codegen.s1_core.clif_ir.{CodegenError, OptLevel};
-
 import codegen.s1_core.str_util.{fmt_int};
-
 import intern.interner.{SymId, sym_id};
-
 import rt.word.{Word, word_is_unit};
-
 import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_int, u64_bits_to_i64};
-
 import span.types.{span_synthetic};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{FuncDef, Node, Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
-
 import zir.rc_plan.{OwnershipMode};
-
 import zir.validate.{validate_module};
 
 /// Configuration for [jit_compile_plan] mirroring `zed_codegen::jit::JitConfig`.

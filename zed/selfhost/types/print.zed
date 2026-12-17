@@ -11,19 +11,12 @@
 //! ```
 
 import intern.interner.{StringInterner};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{carrier_mask_diff};
-
 import types.dnf.carrier_bits.{mask_to_carriers};
-
 import types.print.build.{build_doc_iterative};
-
 import types.print_doc.{TypeDiffDoc};
-
 import types.print_tydoc.{TyDoc, tydoc_render, tydoc_text};
-
 import types.subtype.{is_subtype};
 
 /// Builds a canonical [TyDoc] for [id] with minimal parentheses and allocation-order-independent

@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/mlir/runtime.rs
 
 import codegen.mlir.low_float.{mlir_low_float_inc};
-
 import codegen.s2_core.abi.{AtomTable};
-
 import codegen.s2_core.bits.{int_str};
-
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{StringInterner, interner_len, interner_resolve, sym_id};
-
 import span.types.{Span, span_synthetic};
-
 import zir.ir.{Node, Region, ZirModule, zir_else_arms, zir_intrinsic_of, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan};
 
 /// Octal-escapes UTF-8 string [s] as a C string literal matching `mlir/runtime.rs::quote`.

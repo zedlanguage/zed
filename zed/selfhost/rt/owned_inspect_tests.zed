@@ -1,15 +1,10 @@
 //! Mirrors: crates/zed-rt/src/owned_inspect.rs
 
 import rt.flat_vec.{heap_alloc_flat_f64_bits, heap_alloc_flat_i64};
-
 import rt.heap.{heap_alloc_raw, heap_fresh, heap_new};
-
 import rt.heap_coll.{RtInterval};
-
 import rt.heap_pam_seq.{heap_alloc_pam_seq};
-
 import rt.heap_raw.{heap_word_from_ptr, rc_header_new};
-
 import rt.heap_tags.{
   obj_tag_atom_payload,
   obj_tag_bigint,
@@ -17,15 +12,10 @@ import rt.heap_tags.{
   obj_tag_record,
   obj_tag_rope_leaf,
 };
-
 import rt.interval_set.{heap_alloc_interval_set};
-
 import rt.objects.{heap_alloc_array, heap_alloc_tuple};
-
 import rt.owned.{heap_alloc_bytes_owned, heap_alloc_range_owned};
-
 import rt.owned_core.{owned_word_as_ref};
-
 import rt.owned_inspect.{
   inspect_array_items,
   inspect_atom_payload,
@@ -56,17 +46,11 @@ import rt.owned_inspect.{
   word_ref_atom,
   word_ref_from_heap_child,
 };
-
 import rt.pmap.{heap_alloc_pmap};
-
 import rt.pset.{heap_alloc_pset};
-
 import rt.pvec.{heap_alloc_pvec};
-
 import rt.rope.{heap_alloc_rope_str};
-
 import rt.word.{word_int};
-
 import rt.word_f64.{f64_to_bits};
 
 /// Tests rope, tuple, array, flat unboxed slices, bytes, range, and interval set inspection.

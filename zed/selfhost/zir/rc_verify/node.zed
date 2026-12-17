@@ -7,28 +7,19 @@
 //! child-region captures are still alive, credits the RC outputs, and replays the `post` ops.
 
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_model.{NodeRcOps, RcPlanError, rc_plan_moved_outer_values};
-
 import zir.rc_plan.{OwnershipMode};
-
 import zir.rc_verify.base.{
   dis_err,
   mode_is_owned_at,
   verify_ext_else_shells_for_node,
   verify_ext_is_gamma_consumed,
 };
-
 import zir.rc_verify.ctx.{VerifyCtx};
-
 import zir.rc_verify.indep_liveness.{indep_top_captures};
-
 import zir.rc_verify.indep_tree.{push_direct_children, map_list_get};
-
 import zir.rc_verify.state.{
   VerifyState,
   VsResult,
@@ -42,13 +33,9 @@ import zir.rc_verify.state.{
   vs_owned,
   vs_residual,
 };
-
 import zir.rc_verify_dismantle.{verify_else_shell_parent_step, verify_residual_input_use};
-
 import zir.rc_verify_ops.{OpsResult, apply_ops};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// State and output residual mask (`-1` for none) after the input pass.

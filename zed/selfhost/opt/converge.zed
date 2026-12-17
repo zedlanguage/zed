@@ -12,15 +12,10 @@
 //!   exact `alpha_hash_module` digest.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import opt.converge.analyze.{find_convergence_matches};
-
 import opt.converge.cert.{verify_converge_cert};
-
 import opt.converge.emit_ir.{apply_convergence_matches};
-
 import opt.converge.types.{
   ConvergeCert,
   ConvergeConfig,
@@ -36,23 +31,14 @@ import opt.converge.types.{
   converge_stats_zero,
   fixpoint_match_none,
 };
-
 import opt.fuse.{optimize_module};
-
 import opt.fuse.types.{PipelineOptConfig, PipelineOptResult};
-
 import opt.rec_fuse.{RecFuseResult, optimize_rec_fuse};
-
 import opt.rec_fuse.types.{RecFuseConfig};
-
 import opt.reuse.{optimize_reuse};
-
 import opt.reuse_types.{ReuseOptConfig, ReuseOptResult};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Full R4 converged optimization output bundle mirroring `R4ConvergedResult`.

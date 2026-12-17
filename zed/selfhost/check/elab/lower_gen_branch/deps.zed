@@ -5,17 +5,11 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_branch/deps.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import check.elab.block_elab.destruct.{stmt_bind_parts, stmt_expr_part};
-
 import check.elab.lower_gen_branch.deps_active.{
   DepQuery,
   compute_active_map,
@@ -23,9 +17,7 @@ import check.elab.lower_gen_branch.deps_active.{
   stmt_sub_expr,
   targets_write_primed,
 };
-
 import check.elab.lower_gen_break.{collect_expr_ident_syms};
-
 import check.s4_core.util.{get_int_or, set_bool_at};
 
 /// Sentinel invalid AST handle used for safe out-of-bounds array fallbacks.

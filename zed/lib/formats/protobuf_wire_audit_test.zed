@@ -2,7 +2,6 @@
 //! wire-codec differential parity (`zed/lib/formats/protobuf_wire_audit_test.zed`, `PortCaps = []`).
 
 import formats.json5.{json5_self_check};
-
 import formats.protobuf_bytes.{
   PbwbFieldList,
   pbwb_bench_decode_linear,
@@ -26,7 +25,6 @@ import formats.protobuf_bytes.{
   pbwb_self_check,
   pbwb_to_int_buf,
 };
-
 import formats.protobuf_wire.{
   PbwFieldList,
   pbw_decode_message,

@@ -6,21 +6,13 @@
 //! `materialize_regions_and_nodes` from `crates/zed-verify/src/fuse_check/compact.rs`.
 
 import intern.interner.{SymId};
-
 import verify.fuse_check.compact_remap.{CompactMaps, compact_map_reg_id, remap_edge_fact, remap_node_kind};
-
 import verify.fuse_check.index_base.{empty_span, node_ins, node_outs};
-
 import verify.fuse_check.index_edits.{EditBatch};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ops.{IdSpan};
 
 /// Accumulator for materializing nodes inside a single region.

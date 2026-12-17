@@ -10,7 +10,6 @@
 //! - `zed_cert_verify --self-check [--json]`
 
 import elf_reader.{ELF_HDR};
-
 import verify_core.{VerifyOptions, format_report, verify_binary_and_cert};
 
 /// CLI exit codes and full four-kernel requirement bitmask.

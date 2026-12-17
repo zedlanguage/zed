@@ -7,9 +7,7 @@
 //! blowup on shared DAGs.
 
 import domains.product.{IntDomain};
-
 import types.arena_mu_hooks.{is_contractive_mu};
-
 import types.arena_node.{
   RecordField,
   RecordType,
@@ -19,9 +17,7 @@ import types.arena_node.{
   arena_get,
   arena_mu_free_depth,
 };
-
 import types.arena_raw.{RawInternOut, RawInternRes, arena_try_intern_raw_node};
-
 import types.error.{TypeRefusal};
 
 /// Explicit worklist step for iterative DAG-memoized `Mu` unfolding substitution.

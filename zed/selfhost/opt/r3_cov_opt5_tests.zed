@@ -31,15 +31,10 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_l_tests.rs
 
 import opt.fuse.guards.{prefix_scan_sound_to_sequentialize};
-
 import opt.fuse.types.{fuse_config_default};
-
 import opt.int_interval_prop.{IntInterval, interval_join, prim_binary_interval};
-
 import opt.laws.index.{module_index_build};
-
 import opt.laws.types.{law_config_release};
-
 import opt.r3_cov_opt5_tests_b.{Opt5Fixture, build_opt5_fixture, o5_apply_law_ok, o5_bit_if};
 
 /// Evaluates all 9 `prefix_scan_sound_to_sequentialize` cases (7 negative, 2 positive) on [fx].

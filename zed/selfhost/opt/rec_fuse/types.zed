@@ -11,11 +11,8 @@
 //!   certificate.
 
 import num.int.convert.{U64_MAX};
-
 import opt.laws.types.{OptLevel};
-
 import verify.rec_fuse_check_types.{RecFuseCheckError};
-
 import zir.error.{ZirError};
 
 /// Typed errors returned by `optimize_rec_fuse` and chain parity checks (`zed_opt::RecFuseError`).

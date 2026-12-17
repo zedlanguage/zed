@@ -4,29 +4,17 @@
 //! Mirrors: crates/zed-stage/src/rec_effects_cert.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id as dsid;
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.ids.{ExprId};
-
 import verify.termination.{OptIntVal, TerminationCert, TerminationSccCert};
-
 import verify.termination_codec.{termination_cert_new};
-
 import stage.p2_core.arr.{HeapItem, sort_heap_items};
-
 import stage.p2_core.check_types.{DefTerminationVerdict, IterationOrder, TerminationTable};
-
 import stage.rec_effects_ast.{DeclCertInfo};
-
 import stage.rec_effects_cert_sccs.{
   VerifiedCalleeSummary,
   build_scc_call_edges,
@@ -34,11 +22,8 @@ import stage.rec_effects_cert_sccs.{
   compute_claimed_static_bytes,
   infer_scc_slot_floors,
 };
-
 import stage.rec_effects_guards.{extract_callable_call_facts};
-
 import stage.rec_effects_proof.{ProofBuildCtx, build_proof_witness};
-
 import stage.rec_effects_witness.{CallSiteFacts};
 
 /// Shared context for building SCC `TerminationCert` payloads.

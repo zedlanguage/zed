@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone_par.rs
 
 import check.effects.dead_types.{dead_is_branch_dead};
-
 import check.effects.demand_cone_deps.{push_live_children_with_via};
-
 import check.effects.demand_cone_eval.{rc_combine_unordered_cones};
-
 import check.effects.demand_cone_own.{rc_direct_own_effect};
-
 import check.effects.demand_cone_state.{
   describe_effect_expr,
   extract_after_local_targets,
@@ -19,7 +15,6 @@ import check.effects.demand_cone_state.{
   rs_mark_forced_cone,
   rs_merge_dk_spans,
 };
-
 import check.effects.demand_cone_types.{
   ExprCone,
   FinishParBoolStep,
@@ -28,19 +23,12 @@ import check.effects.demand_cone_types.{
   expr_cone_empty,
   split_cones_tail,
 };
-
 import check.effects.par_bool_diag.{emit_par_bool_effect_error};
-
 import check.effects.walk.{is_primed_loop_push, push_stmt_body_exprs, unwrap_decl_annots};
-
 import check.s3_core.env.{rv_expr_resolution};
-
 import ds.id.{set_int};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Pushes an unforced local binding's RHS onto [stack] if not forced and not already visited under `stamp`.

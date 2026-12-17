@@ -15,9 +15,7 @@ import driver.live_patch.types.{
   live_heap_release,
   live_heap_retain,
 };
-
 import hash.digest.{Digest, digest_eq};
-
 import zir.arr.{get_int, get_str};
 
 /// Cooperative safepoint epoch barrier coordinating pause and speculative lane cancellation.

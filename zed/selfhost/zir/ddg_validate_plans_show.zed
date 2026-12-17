@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-zir/src/patch_validate.rs
 
 import zir.error_show.{zir_error_show};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.patch.{PatchEditKind, PatchKeyPresence, PatchTargetKind};
-
 import zir.patch_validate.error.{PatchPlanError};
-
 import zir.arr.{OptInt};
-
 import num.error.{int_dec_str};
 
 /// Formats [target] in Rust `Debug` style.

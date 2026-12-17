@@ -8,27 +8,16 @@
 //! - [opt_emitter_finish] returns `ZirModule` on success or `#invalidZir(err)` on latched error.
 
 import opt.rec_fuse.types.{RecFuseError};
-
 import opt.rec_fuse_builder.{EmitNodeRes, OptEmitter, opt_emitter_latch_err};
-
 import span.types.{Span};
-
 import zir.builder.{builder_attach_keypath, builder_emit_node, builder_finish, builder_push_int_pool};
-
 import zir.builder_emit.{builder_emit_else_handle};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, ForkMode, JoinMode, NodeKind, OptRegionId, ParBoolOp};
-
 import zir.keypath.{ValueKeyPath};
-
 import zir.remap.{NodeRemapInfo};
-
 import zir.remap_emit.{builder_attach_remap};
 
 /// Emits an `#elseHandle` node in [rid] (`OptEmitter::emit_else_handle`).

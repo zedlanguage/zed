@@ -8,7 +8,6 @@
 //! - `min_sym..=max_sym` range pruning and direct visible-scope scan via `intern.spelling.query_scope`.
 
 import intern.interner.{SymId, interner_resolve};
-
 import intern.rolling.{
   PrefixHash,
   hash_folded,
@@ -21,7 +20,6 @@ import intern.rolling.{
   prefix_hash_new,
   prefix_hash_swap_adjacent,
 };
-
 import intern.spelling.buckets.{
   BucketHead,
   OrderedBuckets,
@@ -33,9 +31,7 @@ import intern.spelling.buckets.{
   spelling_key_exact,
   spelling_key_folded,
 };
-
 import intern.spelling.query_scope.{QueryCtx, QueryState, estimate_visible_candidates, scan_visible_direct};
-
 import intern.spelling.rank.{
   Suggestion,
   TopMatches,
@@ -47,7 +43,6 @@ import intern.spelling.rank.{
   top_matches_new,
   top_matches_push,
 };
-
 import intern.sym_set.{SymSet, sym_set_contains, sym_set_has_any_in_range, sym_set_len};
 
 /// Creates a fresh [QueryState] bounded to [max_results].

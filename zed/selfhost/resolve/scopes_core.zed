@@ -5,13 +5,9 @@
 //! 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.intern.{SymId, sym_set_remove};
-
 import resolve.model.{DefId, DefInfo, OverloadSetId, Resolution, Scope, ScopeId, ScopeKind, UnitId};
-
 import resolve.overload.{overload_intern_prefix, overload_list_slice};
-
 import resolve.scopes_types.{
   ActiveScope,
   LexicalEnv,
@@ -24,7 +20,6 @@ import resolve.scopes_types.{
   dummy_ty_entry,
   val_entry_new,
 };
-
 import span.types.{Span, span_synthetic};
 
 /// Returns the `DefInfo` for [id], or `#none` when out of bounds.

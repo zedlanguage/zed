@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/gpu/tiled_spirv.rs
 
 import codegen.gpu.tiled_cuda.{TiledKernelSpec};
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Emits common GLSL 450 header, workgroup size, bindings, push constants, and `shared` tiles.

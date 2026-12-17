@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_persist_store.rs
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -15,9 +14,7 @@ import codegen.s3_core.clif_ir.{
   ir_module_declare_func,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_coll.{pack_words_to_slot_ir};
-
 import zir.ir_ids.{ValueId};
 
 /// Declared `IrModule` handles for persistent store runtime dispatch.

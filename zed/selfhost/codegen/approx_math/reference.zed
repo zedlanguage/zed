@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/approx_math/reference.rs
 
 import codegen.approx_math.types.{NewtonFuncKind, RemezFuncKind, f64_abs, f64_round_even, f64_sqrt};
-
 import num.float.{f64_scale_pow2, int_to_f64_exact};
-
 import rt.word_atoms.{i64_to_u64_bits, u64_bits_to_i64};
 
 /// Wraps an integer arithmetic result to signed 64-bit two's complement.

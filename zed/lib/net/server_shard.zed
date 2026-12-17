@@ -2,11 +2,8 @@
 //! for the pure-Zed live web server engine (`zed/lib/net/server_shard.zed`, `PortCaps = []`).
 
 import net.http3.{QpackTable};
-
 import net.http_types.{http_append_bytes};
-
 import net.router.{Router, StaticEntry};
-
 import net.server_conn.{
   ConnDispatchOut,
   HTTP_CODE,
@@ -18,7 +15,6 @@ import net.server_conn.{
   conn_error_wire,
   conn_eval_backpressure,
 };
-
 import net.websocket.{WsDelivery, WsRoom, ws_room_leave};
 
 /// Per-core server shard owning a `#keyed(conn_id)` connection table, WebSocket room, and QPACK state.

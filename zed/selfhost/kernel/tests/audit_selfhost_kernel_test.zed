@@ -3,9 +3,7 @@
 //! `Prim::CollPartWin` (`term_prim`, `coll_part_win_prims`, `coll_part_win_eval`).
 
 import intern.interner.{SymId, interner_new};
-
 import kernel.coll_part_win_eval.{eval_coll_part_win_non_cb};
-
 import kernel.coll_part_win_prims.{
   chunks_exact_shape,
   classify_coll_part_win_mode,
@@ -27,21 +25,13 @@ import kernel.coll_part_win_prims.{
   kmp_lps_table,
   window_count,
 };
-
 import kernel.coll_store.{CollRes, CollStore, coll_store_new, coll_store_resolve_pvec};
-
 import kernel.error.{BuiltinAtoms, OptInterner, builtin_atoms_from_interner, opt_interner_none};
-
 import kernel.eval_frames.{break_to_frame_result};
-
 import kernel.family_ops.{disjoint_union_maps};
-
 import kernel.prim_str_ext.{store_pvec_vals};
-
 import kernel.term_prim.{prim_debug_name, prim_is_r3_prim};
-
 import kernel.value_ord_sort.{val_contains_closure};
-
 import kernel.value_types.{
   Closure,
   FamilyEntry,
@@ -56,9 +46,7 @@ import kernel.value_types.{
   val_int,
   val_tuple,
 };
-
 import num.int.{int_from_zed};
-
 import num.int.convert.{int_to_i64};
 
 /// Allocates a `PVec` of integer values `[xs]` in [store].

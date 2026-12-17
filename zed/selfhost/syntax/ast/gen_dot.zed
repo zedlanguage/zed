@@ -10,17 +10,11 @@
 //! whole analysis is `$O(V + E)$` in the size of the loop.
 
 import intern.interner.{StringInterner, SymId};
-
 import intern.sym_set.{SymSet, sym_set_from_list, sym_set_insert, sym_set_is_empty, sym_set_new};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names};
-
 import syntax.ast.gen.{GenVarUpdate, LoopSyntaxSummary};
-
 import syntax.ast.gen_dot_expr.{scanner_scan_expr};
-
 import syntax.ast.gen_dot_state.{
   NestedLoopScanner,
   ScanItem,
@@ -29,11 +23,8 @@ import syntax.ast.gen_dot_state.{
   scanner_pop_shadow,
   scanner_push_shadow,
 };
-
 import syntax.ast.gen_dot_stmt.{scanner_scan_stmt};
-
 import syntax.ast.gen_walk.{analyze_loop_syntax};
-
 import syntax.ast.ids.{ExprId};
 
 /// Extended loop syntax summary.

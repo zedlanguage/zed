@@ -16,31 +16,18 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u64,
   bin_reader_read_u8,
 };
-
 import zir.codec_bin_wire.{write_bytes_prefixed, write_len, write_opt_u32, write_u16, write_u32, write_u64};
-
 import zir.ddg_rank.{DdgEdgeRank, ValueDdgRank, ddg_edge_rank_tag, version_rank_new};
-
 import zir.error.{CodecError};
-
 import zir.error_show.{codec_error_show};
-
 import zir.frames_codec.{decode_frame_window_plan, encode_frame_window_plan};
-
 import zir.frames_validate_err.{frame_plan_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.ddg_validate_plans_show.{patch_error_show};
-
 import zir.patch_codec.{decode_patch_plan, decode_splice_plan, encode_patch_plan, encode_splice_plan};
-
 import zir.stream_ir_codec.{decode_stream_plan, encode_stream_plan};
-
 import zir.theta_codec.{decode_theta_plan, encode_theta_plan};
-
 import zir.theta_validate_show.{theta_error_show};
-
 import intern.interner.{StringInterner};
 
 /// Writes the DDG rank table: count, then per entry value, source, edge-rank tag and payload, and version.

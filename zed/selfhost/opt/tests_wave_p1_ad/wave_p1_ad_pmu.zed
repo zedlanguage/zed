@@ -5,7 +5,6 @@
 //! `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu .../wave_p1_ad_pmu.zed`
 
 import intern.interner.{sym_id};
-
 import opt.ad_opt.builder.{
   ad_builder_begin_function,
   ad_builder_create_region,
@@ -19,21 +18,13 @@ import opt.ad_opt.builder.{
   ad_builder_set_entry,
   ad_builder_set_region_results,
 };
-
 import opt.ad_opt.rebuild.{rebuild_module_into_builder};
-
 import opt.ad_opt.scalarize.{scalarize_module_tuples_simple};
-
 import opt.gamma_tuple_split_tree.{analyze_gamma_tuple, repr_conflict, use_index_build};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.builder.{ParamSpec};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir.{ZirModule};
 
 /// File-local benchmark constants.

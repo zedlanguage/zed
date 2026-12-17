@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/compat.rs
 
 import diag.bag.{DiagBag, diag_bag_new, diag_bag_push};
-
 import diag.model.{diag_error};
-
 import domains.interval.{iv_singleton};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
-
 import kernel.term.{TermArena, term_alloc, term_arena_new};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{TermId, ValArena, val_arena_new, val_atom, val_bool, val_int};
-
 import num.int.{int_from_zed};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.compat.{AstArena, BinOp, Expr, ExprId, compat_arena_expr, compat_arena_expr_span};
-
 import types.arena.{ty_arena_new};
-
 import types.arena_ctors.{arena_atom, arena_int_interval};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops.{ty_union};
 
 /// Errors emitted when checking or elaborating a legacy compat expression fails fatally.

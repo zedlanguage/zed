@@ -10,21 +10,13 @@ import driver.s1_core.text.{
   str_trim_end_nl,
   xml_escape,
 };
-
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.format.{format_expr_with_mode};
-
 import syntax.format.canon.{format_source_canonical_with_mode};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.parser.{parse_expr_with_mode};
-
 import syntax.token.{TokenKind};
 
 /// Formats a Zed documentation code fence using Zed's canonical formatter, falling back to expression

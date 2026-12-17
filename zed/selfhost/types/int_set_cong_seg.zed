@@ -6,19 +6,12 @@
 //! 1-to-1 so every `.zed` file stays well below the 500-LOC cap.
 
 import domains.congruence.{Congruence, cong_contains};
-
 import domains.core_num.{default_crt_max_bits, floor_div, rem_positive};
-
 import domains.core_rat.{rat_cmp, rat_one};
-
 import domains.finite_set.{FiniteSet};
-
 import domains.interval.{Interval};
-
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.error.{DomainRefusal, TypeRefusal, refusal_coprime_congruence_cover, refusal_from_domain};
-
 import types.int_set_index_math.{
   ModResPair,
   combined_density_lt_one_impl,

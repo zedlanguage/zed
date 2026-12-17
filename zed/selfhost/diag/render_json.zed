@@ -4,15 +4,10 @@
 //! arrays for `DiagDoc`, `Label`, `DerivationStep`, `RepairOption`, `TextEdit`, `Span`, and `TargetBlocker`.
 
 import diag.model.{DerivationStep, DiagDoc, Label, severity_as_str};
-
 import diag.repair.{RepairOption, TextEdit, repair_safety_as_str};
-
 import span.source.{SourceMap, source_map_get};
-
 import span.types.{Span};
-
 import diag.target_blocker.{target_blocker_render_json};
-
 import diag.text_util.{diag_int_dec, join_str_chunks, json_quote_str};
 
 /// Renders the core JSON fields of [span] resolved against [sources] (without enclosing braces).

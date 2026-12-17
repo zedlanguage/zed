@@ -4,27 +4,16 @@
 //! `codegen.match_gen.{lut,lut_emit}` over live constructed switch-chain `ZirModule`s.
 
 import codegen.match_gen.{analyze_module_switch_plans, dump_switch_plan_clif, emit_switch_dispatch};
-
 import codegen.match_gen.lut.{LutConst, PreparedLut, build_lut_table, prepare_lut, sort_cases};
-
 import codegen.match_gen.lut_emit.{emit_prepared_lut};
-
 import codegen.match_plan.{SwitchPlan, collect_switch_chain};
-
 import codegen.match_plan.range.{SwitchAnalysisCtx};
-
 import codegen.proof_opts.{analyze_module_opts, count_value_uses};
-
 import codegen.s2_core.abi.{SsaVal};
-
 import codegen.s2_core.clif.{clif_func_new, clif_module_new};
-
 import driver.r9_04b_pipeline.{r9_04b_build_switch_chain_zir, r9_04b_driver_prep_rc};
-
 import zir.ir.{Node, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{IdSpan};
-
 import zir.rc_model.{ModuleRcPlan, rc_plan_region};
 
 /// Extracts the first `SwitchPlan` in function 0 of [zir] via `codegen.match_plan.collect_switch_chain`.

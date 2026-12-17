@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-zir/src/codec_text_lex.rs
 
 import zir.codec_text_float_parse.{parse_f32_token, parse_f64_token};
-
 import zir.codec_text_lex.{
   TextLexer,
   decode_nibble,
@@ -25,21 +24,13 @@ import zir.codec_text_lex.{
   text_lexer_peek_byte,
   text_lexer_peek_lparen,
 };
-
 import zir.error.{CodecError};
-
 import zir.ir_ops.{ConstVal};
-
 import intern.interner.{StringInterner, interner_intern};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import num.rat.{Rat};
-
 import zir.bytes.{rat_from_ints};
-
 import span.types.{Span, byte_pos_new, file_id_new, span_new, span_synthetic, u32_max};
 
 local K = {

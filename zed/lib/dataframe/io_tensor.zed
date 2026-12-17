@@ -3,7 +3,6 @@
 //! `cov`, `corr`, `matmul`, Cholesky `ols_fit` (JSON5/NDJSON live in `dataframe.zed`).
 
 import dataframe.io_delim.{IotTable, iot_int_to_f64, iot_read_delim_impl, iot_to_delim_i_impl};
-
 import dataframe.io_wire.{
   IotWireTable,
   iot_import_tagged_table_impl,

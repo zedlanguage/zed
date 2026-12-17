@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-opt/src/r3_cov_opt_tests.rs
 
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import num.float.{canon_f64_new};
-
 import opt.fuse.{fuse_module};
-
 import opt.fuse.guards.{is_node_directly_impure, prefix_scan_sound_to_sequentialize};
-
 import opt.fuse.prune.{downgrade_shared_container_aliases, prune_orphaned_pure_defs};
-
 import opt.fuse.types.{fuse_config_default};
-
 import opt.laws.{apply_law};
-
 import opt.laws.guards.{proved_nonzero_int, proved_nonzero_int_witness, value_non_atom_pure};
-
 import opt.laws.index.{module_index_build};
-
 import opt.laws.index_batch.{batch_is_dead, batch_mark_dead, batch_new};
-
 import opt.laws.types.{LawConfig, law_config_release};
-
 import opt.r3_cov_opt_tests_helpers.{
   TestBuild,
   add_keypath,
@@ -55,9 +44,7 @@ import opt.r3_cov_opt_tests_helpers.{
   tb_results,
   tb_theta,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{
   ZirType,
   domain_summary_bottom,
@@ -67,13 +54,9 @@ import zir.facts.{
   edge_fact_with_domain,
   int_interval_closed,
 };
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Parameters of one Law 8 fast-op scan test case.

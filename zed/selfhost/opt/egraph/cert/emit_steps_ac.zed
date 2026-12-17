@@ -14,7 +14,6 @@
 //! + k)$ per plan for operand count $a$ and $k$ emitted steps.
 
 import opt.egraph.cert.convert.{cert_node_with_children};
-
 import opt.egraph.cert.emit_core.{
   CertEmitter,
   em_cached_term,
@@ -26,29 +25,17 @@ import opt.egraph.cert.emit_core.{
   em_step_into,
   orient_edge,
 };
-
 import opt.egraph.cert.policy.{cj_ac_canon, cj_congruence, cj_const_fold};
-
 import opt.egraph.cert.term.{cn_ac_multi};
-
 import opt.egraph.cert.types.{CertEmitError, ce_err_is_ok, ce_err_ok};
-
 import opt.egraph.cert.witness_ac.{AcCanonPlan};
-
 import opt.egraph.cert.witness_ac_flat.{AcFlatNode, ac_flat_node_empty};
-
 import opt.egraph.cert.witness_fold.{FoldPlan, raw_child_reps};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_raw_node};
-
 import opt.egraph.proof_log.{ProofEdge};
-
 import ds.id.{fill_ints, set_int};
-
 import verify.egraph_verify.term.{self_equal_step};
-
 import zir.arr.{get_int};
 
 /// Proves each child pair `raw_reps[k] -> targets[k]` (zipped to the shorter length) and collects the target

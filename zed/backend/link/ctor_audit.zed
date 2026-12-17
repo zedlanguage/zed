@@ -7,15 +7,10 @@
 //! isolated (`isolate: true`) or waived in `zed.manifest`.
 
 import ctor_audit_elf.{scan_elf64};
-
 import elf_consts.{ELF_IDENT, ELF_SH, ELF_SIZE};
-
 import link_bytes.{append, gb, push_fixed_str, push_str, push_u16, push_u32, push_u64, push_zeros};
-
 import macho_consts.{MACHO_HDR, MACHO_LC, MACHO_VM};
-
 import pe_consts.{PE_DIR, PE_HDR};
-
 import wasm_link_consts.{LINK_BITS};
 
 /// Outcome of auditing a native binary for static constructors/destructors (`#clean`, `#waived`, `#rejected`,

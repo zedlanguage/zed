@@ -23,7 +23,6 @@ import opt.egraph.analysis.{
   mr_congruence,
   parent_ref_empty,
 };
-
 import opt.egraph.core.{
   CongruencePair,
   EGraph,
@@ -32,19 +31,12 @@ import opt.egraph.core.{
   eg_find,
   eg_propagate_secret_worklist,
 };
-
 import opt.egraph.core_map.{enmap_get, enmap_insert, enmap_new, enmap_remove, enode_arr_set};
-
 import opt.egraph.node.{enode_empty};
-
 import opt.egraph.node_limits.{EGraphError, eg_err_is_ok, eg_err_ok, eg_err_rebuild_limit};
-
 import opt.egraph.node_ops.{enode_canonicalize, enode_eq};
-
 import opt.egraph.proof_log.{pf_record_merge};
-
 import ds.union_find.{uf_find, uf_union};
-
 import zir.arr.{concat_ints, get_int, sort_dedup_ints};
 
 // --- Result & Telemetry Types ---

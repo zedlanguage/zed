@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-stage/src/bta/reach_wire.rs (structured node wiring split for `<= 500` LOC).
 
 import intern.interner.{sym_id};
-
 import stage.bta.hints.{
   RegionTreeMeta,
   region_subtree_impure_dynamic,
@@ -12,7 +11,6 @@ import stage.bta.hints.{
   region_subtree_pure,
   rmeta_region_summary,
 };
-
 import stage.bta.reach_par.{
   ValueWireState,
   wire_add_dep,
@@ -22,13 +20,9 @@ import stage.bta.reach_par.{
   wire_set_closure_seed,
   wire_set_gamma_ctrl,
 };
-
 import stage.bta.types.{BtaConfig, BtaSeeds, value_bta_dynamic, value_bta_join};
-
 import zir.ir.{Region, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 
 /// Wires `Lambda` formal parameter dynamic seeds, capture edges, and closure subtree summary.

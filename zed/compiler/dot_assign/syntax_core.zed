@@ -2,9 +2,7 @@
 //! (`zed/compiler/dot_assign/syntax_core.zed`) for `syntax.zed`.
 
 import dot_assign.model as m;
-
 import dot_assign.lex as lx;
-
 import dot_assign.syntax_lhs as sl;
 
 /// Pratt expression entry point shared by statement and function-decl parsers.

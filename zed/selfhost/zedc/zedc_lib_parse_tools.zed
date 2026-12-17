@@ -4,27 +4,16 @@
 //! Mirrors: crates/zedc/src/lib.rs (`ToolingCommand` CLI flag parsing).
 
 import syntax.format.doc.{canon_line_width};
-
 import zedc.abi_and_proof.{AbiArgs, AbiDumpArgs, ProofAction, ProofActionArgs, ProofArgs};
-
 import zedc.core.text.{parse_uint_dec};
-
 import zedc.cover_and_ports.{CoverArgs, PortsArgs};
-
 import zedc.diff_commands.{DiffArgs};
-
 import zedc.doc_commands.{DocArgs};
-
 import zedc.info_and_test.{InfoArgs};
-
 import zedc.lsp_commands.{LspArgs};
-
 import zedc.merge_driver.{MergeDriverArgs};
-
 import zedc.protocol_commands.{KernelArgs, McpArgs};
-
 import zedc.zedc_lib_parse_review.{parse_review_tooling_subcommand};
-
 import zedc.zedc_lib_types.{ToolingCommand};
 
 /// Reads the next CLI value at `args[i]` or returns a missing-value error.

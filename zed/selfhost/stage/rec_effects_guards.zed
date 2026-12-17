@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-stage/src/rec_effects_guards.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import verify.linear.{LinearIneq, LinearTerm};
-
 import verify.termination.{AffineMeasure, AffineTerm};
-
 import stage.p2_core.arr.{HeapItem, sort_heap_items};
-
 import stage.p2_core.ast_util.{push_expr_children};
-
 import stage.rec_effects_affine.{extract_affine_measure};
-
 import stage.rec_effects_ast.{DeclCertInfo};
-
 import stage.rec_effects_witness.{CallSiteFacts};
 
 /// Iterative DFS task for path-sensitive dominating guard extraction.

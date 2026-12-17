@@ -3,11 +3,8 @@
 //! Mirrors: crates/zedc/src/info_and_test/mutate_sites.rs
 
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Explicit worklist item for iterative AST expression and statement traversal.

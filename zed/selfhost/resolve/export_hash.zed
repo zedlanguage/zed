@@ -4,17 +4,11 @@
 //! [compute_export_summaries], and [diff_export_summaries] bit-for-bit.
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_decl};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.deps.text.{int_to_str};
-
 import resolve.export_hash_common.{
   decl_bound_syms,
   export_decl_kind,
@@ -22,13 +16,9 @@ import resolve.export_hash_common.{
   is_non_export_decl,
   strip_annots,
 };
-
 import resolve.export_hash_core.{ExportSummary, LocalHashEnv};
-
 import resolve.export_hash_decl.{hash_decl_alpha};
-
 import resolve.export_hash_local.{compute_local_helper_hashes};
-
 import resolve.export_hash_local_sort.{
   GroupedSummary,
   digest_list_eq,

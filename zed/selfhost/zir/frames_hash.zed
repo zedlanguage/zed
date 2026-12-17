@@ -14,19 +14,12 @@ import zir.frames.{
   frame_access_kind_tag,
   frame_bounds_proof_tag,
 };
-
 import zir.hash_facts_core.{hash_type};
-
 import zir.theta.{ThetaRetentionSpec, ThetaStepCountSpec, theta_retention_tag, theta_step_count_tag};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import intern.interner.{StringInterner};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{FuncId};
 
 /// Domain-separation version tag for [FrameWindowPlan] BLAKE3 digests.

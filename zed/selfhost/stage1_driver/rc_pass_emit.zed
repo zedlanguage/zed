@@ -5,7 +5,6 @@
 //! `IrFunc` with exact deterministic Perceus RC calls and `rc == 1` ownership transfer.
 
 import bytes_util.{gi, si};
-
 import ir.{
   IR_BLOCK_PARAM,
   IR_BR_IF,
@@ -29,7 +28,6 @@ import ir.{
   ir_uses_a1,
   ir_uses_a2,
 };
-
 import stage1_driver.ir_build.{
   IrBuilder,
   irb_close_block,
@@ -42,9 +40,7 @@ import stage1_driver.ir_build.{
   irb_open_block,
   irb_push_call_args,
 };
-
 import stage1_driver.lower_frames.{ExtPool, ext_pool_intern};
-
 import stage1_driver.rc_meta.{
   RC_INT,
   RC_NONE,
@@ -58,9 +54,7 @@ import stage1_driver.rc_meta.{
   s1_pair_enc_from_tagged,
   s1_tagged_mode_enc,
 };
-
 import stage1_driver.rc_pass.{RcAnalysis, rc_analyze_fn};
-
 import stage1_driver.rc_pass_live.{
   br_if_edge_drops,
   plan_blk_map,
@@ -68,9 +62,7 @@ import stage1_driver.rc_pass_live.{
   compute_block_live_after,
   inst_rc_operands,
 };
-
 import stage1_driver.rodata.{RodataPool};
-
 import stage1_driver.types.{ModuleEnv};
 
 /// Returns a typed empty `Set(int)`.

@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_flat_map.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   box_to_word_ir,
@@ -19,11 +18,8 @@ import codegen.s3_core.clif_ir.{
   ir_switch_to_block,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_flat_map_probe.{emit_flat_probe_loop};
-
 import rt.heap_tags.{obj_tag_flat_map};
-
 import rt.word_atoms.{tag_atom, tag_heap_ptr, tag_int};
 
 /// Builtin `#notFound` atom payload ID (`1`).

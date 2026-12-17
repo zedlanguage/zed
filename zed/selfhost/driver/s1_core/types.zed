@@ -5,11 +5,8 @@
 //! `intrinsics_driver`, `live_eval`).
 
 import hash.digest.{Digest, digest_zero};
-
 import span.types.{FileId, Span, byte_pos_new, file_id_new, span_new, span_synthetic};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import verify.termination.{TerminationCert};
 
 /// Backend optimization level mirroring `zed_codegen::OptLevel`.

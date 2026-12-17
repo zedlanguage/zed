@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-kernel/src/type_test.rs
 
 import intern.interner.{SymId};
-
 import kernel.coll_store.{CollRes, CollStore, coll_from_val_res, coll_store_pvec_root};
-
 import kernel.family.{FamilyArena, family_arena_new, family_sync_store};
-
 import kernel.interval_set.{eval_test_interval_set};
-
 import kernel.pseq.{pseq_to_vec};
-
 import kernel.type_test_dec.{
   KRecordField,
   KTypeNode,
@@ -27,9 +22,7 @@ import kernel.type_test_dec.{
   matches_int_mod,
   matches_int_set,
 };
-
 import kernel.value_coll_sort.{val_record_get};
-
 import kernel.value_types.{RecordEntry, ValArena, ValId, val_bool, val_get, val_tuple};
 
 /// Iterative stack frame for evaluating a [KTypeSpec] node DAG (`type_test.rs::Task`).

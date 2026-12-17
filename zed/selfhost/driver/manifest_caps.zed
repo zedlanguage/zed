@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-driver/src/manifest_caps.rs
 
 import driver.manifest_caps_mock.{MockPortSpec, build_mock_port_host_spec};
-
 import driver.s2_core.text.{parse_dec_uint};
-
 import driver.s2_core.types.{DriverError, NetGrant, PortCaps, ProcSpawnGrant, port_caps_deny_all};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import resolve.deps.text.{str_strip_prefix};
-
 import resolve.manifest.{manifest_granted_for_unit};
-
 import resolve.manifest_model.{Capability, PackageManifest, cap_set_insert, capability_canonical};
-
 import rt.word_atoms.{u32_max, u64_max};
-
 import zir.arr.{get_str};
 
 /// Port range and nanosecond scaling constants for manifest capability derivation.

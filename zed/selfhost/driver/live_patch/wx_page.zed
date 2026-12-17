@@ -20,21 +20,13 @@ import driver.live_eval.cap.{
   live_patch_cap_with_mutation,
   live_patch_cap_with_native,
 };
-
 import driver.live_eval.table.promote.{LiveCodeTable, LiveFnSlot, RetiredCodePage};
-
 import driver.live_eval.types.{LiveSlotSnapshot};
-
 import driver.live_eval.wx_page.{LiveFnHandle, WxCodePage};
-
 import driver.live_patch.digest.{compute_code_page_digest};
-
 import driver.live_patch.types.{CodeTier, Epoch, HandleId, LivePatchError};
-
 import driver.s1_core.types.{InputTaint};
-
 import driver.s2_core.types.{PortCaps};
-
 import hash.digest.{Digest};
 
 /// Unambiguous alias for `driver.live_eval.cap.FnSlotId` inside `driver.live_patch.*`.

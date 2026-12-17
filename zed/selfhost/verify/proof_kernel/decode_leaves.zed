@@ -5,13 +5,9 @@
 //! `std::str::from_utf8`.
 
 import verify.proof_kernel.decode_domains.{read_eval_domain, read_path, read_syms};
-
 import verify.proof_kernel.decode_expr.{read_expr};
-
 import verify.proof_kernel.decode_linear.{read_farkas_cert, read_linear_problem};
-
 import verify.proof_kernel.expr.{ProofExpr};
-
 import verify.proof_kernel.term.{
   AssumeTerm,
   DomainTerm,
@@ -25,9 +21,7 @@ import verify.proof_kernel.term.{
   SymExprBind,
   UseTerm,
 };
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Reader,
   reader_byte,
@@ -37,9 +31,7 @@ import verify.codec.{
   reader_take,
   reader_u32v,
 };
-
 import intern.interner.{SymId};
-
 import zir.arr.{get_int};
 
 /// Module-local constant map.

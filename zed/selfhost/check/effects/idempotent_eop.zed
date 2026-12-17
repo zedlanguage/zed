@@ -12,9 +12,7 @@ import check.effects.idempotent.{
   idemp_summary_pure,
   idemp_summary_unknown_non_idempotent,
 };
-
 import check.effects.idempotent_compose.{IdempotentWriteSummary};
-
 import check.effects.types.{
   EffectTable,
   ExternalEffects,
@@ -24,21 +22,13 @@ import check.effects.types.{
   et_expr_effects,
   et_lambda_effects,
 };
-
 import check.s3_core.env.{ResolvedView, rv_expr_resolution};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// One combinator call or branch target checked by the static EOP effect contract.

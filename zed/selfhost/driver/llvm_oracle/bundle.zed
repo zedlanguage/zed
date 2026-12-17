@@ -4,23 +4,14 @@
 //! Farkas/Gomory-Chvatal linear witness + `zed.proof` + `zed.pins` proof pin + ZIR alpha-hash).
 
 import driver.llvm_oracle.types.{LlvmOracleError};
-
 import driver.s2_core.text.{utf8_width_at};
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import resolve.deps.text.{int_to_str, is_ascii_alnum, str_byte, str_slice_bytes};
-
 import verify.cert.{LinearWitness};
-
 import verify.cert_codec.{codec_encode_linear_witness, codec_linear_witness_digest};
-
 import verify.farkas.{FarkasConclusion, FarkasError, verify_farkas};
-
 import verify.grade.{Grade};
-
 import verify.linear.{
   FarkasCert,
   IntVarPair,
@@ -29,22 +20,16 @@ import verify.linear.{
   farkas_step_gomory_cut,
   linear_ineq_from_pairs,
 };
-
 import verify.proof_kernel.{kernel_encode_proof_term, kernel_expr_digest, kernel_law_context_new};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_eq, expr_int};
-
 import verify.proof_kernel.term.{EvalTerm, ProofTerm};
-
 import verify.proof_replay.{
   replay_artifact_digest,
   replay_build_artifact,
   replay_format_pin,
   replay_verify_only,
 };
-
 import verify.proof_replay.cache_key.{proof_cache_key_new};
-
 import verify.proof_replay.context.{
   ProofKernelReplayInput,
   TraceOrderReplayInput,
@@ -54,7 +39,6 @@ import verify.proof_replay.context.{
   replay_context_with_required_pin,
   replay_context_with_trace_order_input,
 };
-
 import verify.proof_replay.types.{
   ReplayError,
   ZedProofArtifact,
@@ -62,17 +46,11 @@ import verify.proof_replay.types.{
   witness_block_new,
   witness_kind_as_str,
 };
-
 import verify.trace_order.{trace_order_encode_cert, verify_trace_order_cert};
-
 import verify.trace_order_error.{TraceOrderError};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.error_show.{zir_error_show};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
 
 /// Self-contained machine-checked proof bundle bound to a compiled ZIR module.

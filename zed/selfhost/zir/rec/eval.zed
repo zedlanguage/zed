@@ -14,7 +14,6 @@
 //! The state that Rust's map hook mutates (the output arena) is passed through the exit hook instead.
 
 import intern.interner.{SymId};
-
 import zir.rec.eval_arena.{
   EulerEvalStats,
   EulerFieldVal,
@@ -26,7 +25,6 @@ import zir.rec.eval_arena.{
   euler_arena_try_alloc,
   euler_arena_with_capacity,
 };
-
 import zir.rec.types.{
   EulerSlotKind,
   EulerTourPlan,
@@ -34,7 +32,6 @@ import zir.rec.types.{
   RecZirError,
   euler_variant_recursive_child_count,
 };
-
 import zir.rec.eval_tour.{run_euler_tour};
 
 /// Fold algebra (Rust `FoldAlg`): `(member index, variant tag, scalar fields, child results) -> result`.

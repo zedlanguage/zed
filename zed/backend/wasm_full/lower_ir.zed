@@ -6,7 +6,6 @@
 //! `br_table` switches, `@cryptosafe` branchless `select`, and WasmGC heap operations.
 
 import consts.{WASM_OP, WASM_VAL};
-
 import leb128.{hex_byte_at};
 
 /// Structured fail-closed lowering failure atoms returned by `lower_zir_module`.

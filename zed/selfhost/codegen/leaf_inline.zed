@@ -7,11 +7,8 @@ import codegen.leaf_inline_restitute.{
   breaks_call_restitution_with_subst,
   collect_region_gamma_guard_sources,
 };
-
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
-
 import zir.ir_ops.{ElseArm, PrimOp};
 
 /// Maximum node count in a leaf callee eligible for automatic ZIR inlining.

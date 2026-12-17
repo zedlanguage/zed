@@ -5,17 +5,11 @@
 //! `kernel.prim_cast`, and `kernel.prim_str` under `StageLimits` `(W, M)` with exact `f32` single-rounding.
 
 import intern.interner.{StringInterner, SymId, interner_get, interner_new, interner_resolve};
-
 import kernel.error.{BuiltinAtoms, ValRes};
-
 import kernel.prim.{eval_prim_scalar};
-
 import kernel.prim_cast.{eval_prim_cast, f64_bits_to_f32_bits};
-
 import kernel.prim_str.{eval_prim_str};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{
   ValArena,
   ValId,
@@ -30,21 +24,13 @@ import kernel.value_types.{
   val_str,
   val_unit,
 };
-
 import num.float.{canon_f64_new, canon_f64_to_bits, f32_bits_to_f64};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
-
 import num.int.{int_bit_len, int_from_zed, int_to_zed};
-
 import stage.core_const.{const_val_mem_bytes};
-
 import stage.eval_cache.{ResidualReason};
-
 import stage.p2_core.limits.{StageLimits, stage_limits_default};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
-
 import zir.ir_ops.{ConstVal};
 
 /// Auto-total map of synthetic kernel atom slot offsets above `synth_atom_base()`.

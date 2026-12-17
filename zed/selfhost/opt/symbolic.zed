@@ -14,19 +14,12 @@
 //! DAG.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import zir.ad_jvp.shared.{JvpMathCatalog};
-
 import zir.ir.{ZirModule};
-
 import opt.symbolic.arena.{SymArena, sym_arena_new};
-
 import opt.symbolic.arena_ops.{domain_proves_nonzero, sym_format_expr};
-
 import opt.symbolic.arena_pred.{SymTransformOutcome};
-
 import opt.symbolic.assumptions.{
   BinderAssumptions,
   SymDomain,
@@ -34,25 +27,15 @@ import opt.symbolic.assumptions.{
   domain_proves_nonneg,
   domain_proves_positive,
 };
-
 import opt.symbolic.bool_anf.{anf, collect};
-
 import opt.symbolic.bool_nf.{cnf, dnf};
-
 import opt.symbolic.bool_nnf.{nnf};
-
 import opt.symbolic.deriv.{derivative};
-
 import opt.symbolic.fmt_ops.{int_to_str};
-
 import opt.symbolic.poly_expand.{ExpandOutcome, expand};
-
 import opt.symbolic.simplify.{simplify};
-
 import opt.symbolic.types.{WorkBudget, max_exact_pow_bits, work_budget_default};
-
 import opt.symbolic.zir.{ZirLiftOutcome, from_zir_region, from_zir_region_with_math};
-
 import opt.symbolic.zir_lower.{ZirLowerMathOutcome, ZirLowerOutcome, to_zir_region, to_zir_region_with_math};
 
 /// Formats a compact `SymId` handle as `"s{id}"` matching Rust `SymId::Display`.

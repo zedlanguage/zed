@@ -6,7 +6,6 @@
 //! LOC.
 
 import domains.units.base_exp.{bexp_from_base_axis, bexp_scaled};
-
 import domains.units.def.{
   OptResolvedDef,
   OptUnit,
@@ -21,19 +20,12 @@ import domains.units.def.{
   unit_def_base,
   unit_def_classify,
 };
-
 import domains.units.expand_eval.{UnitResolveResult, reg_eval_parsed_text, reg_undeclared_error};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.ext_rat.{rat_one};
-
 import domains.units.parse.{parse_unit_text};
-
 import domains.units.parse_factors.{ParsedUnitFactor, ParsedUnitText};
-
 import domains.units.registry.{UnitRegistry, reg_lookup_name, reg_target_label};
-
 import domains.units.types.{
   UnitAxisId,
   UnitDeclId,

@@ -15,19 +15,12 @@ import verify.codec.{
   writer_tag,
   writer_u32v,
 };
-
 import verify.fptaylor.format.{FpFormat};
-
 import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64};
-
 import verify.fptaylor.model.{ErrorBudget, FpOp, FpTaylorDag, OptRat, fp_node_default};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import num.rat.{Rat};
-
 import verify.codec_int.{rat_den_zed, rat_num_zed};
 
 /// Kind tag (`9`) of an encoded [FpTaylorCert] inside `b"ZEDVCERT"`.

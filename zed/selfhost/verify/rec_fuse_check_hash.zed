@@ -4,35 +4,20 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_hash.rs
 
 import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id as dsid;
-
 import ds.id.{fill_ints, node_id, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
-
 import verify.rec_fuse_check_emit.{collect_kind_children, node_outputs_or_empty};
-
 import verify.rec_fuse_check_hash_heap.{RankEntry, heap_pop, heap_push};
-
 import verify.rec_fuse_check_hash_region.{RegionTreeHasher, region_hash_tree, region_tree_hasher_new};
-
 import verify.rec_fuse_check_splice.{compact_live_module, extract_leaf_func_module};
-
 import zir.arr.{OptInt, get_int};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_func, alpha_hash_module, combine_module_digest_with_trie};
-
 import zir.hash.merkle.{
   func_digest_trie_from_entries,
   func_digest_trie_insert,
@@ -40,11 +25,8 @@ import zir.hash.merkle.{
   func_digest_trie_root_digest,
   func_digest_trie_with_capacity,
 };
-
 import zir.hash.merkle_ops.{FuncDigestEntry, FuncDigestTrie};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 /// Domain tag for a recursive SCC group digest (`0x11`).

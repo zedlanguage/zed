@@ -6,13 +6,9 @@
 //! `#fp8_e4m3fnuz`, `#fp8_e5m2fnuz`, `#fp8_e3m4`, and `#e8m0` spanning $[2^{-127}, 2^{127}]$).
 
 import domains.core_rat.{Rat, rat_from_int, rat_neg, rat_new, rat_zero};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import types.quant.error.{QuantTypeError, dom_tag_quant_elem, strip_leading_hash};
-
 import types.quant.fixed.{pow2};
 
 /// NaN bit-pattern convention for a floating-point or scale quantization carrier.

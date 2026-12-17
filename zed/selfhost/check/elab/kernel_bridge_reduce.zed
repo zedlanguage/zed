@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_reduce.rs
 
 import intern.interner.{interner_intern};
-
 import kernel.term.{FoldOp, FoldPolicy};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{TermId, val_atom, val_i64};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena.{ty_arena_get};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
-
 import check.elab.kernel_bridge_step.{
   KStep,
   KernelLowerer,
@@ -32,7 +22,6 @@ import check.elab.kernel_bridge_step.{
   kfresh_sym,
   pop_term,
 };
-
 import check.elab.lower_reduce.{unwrap_op_func};
 
 /// Zero integer constant for empty-sequence length comparisons.

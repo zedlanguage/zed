@@ -2,7 +2,6 @@
 //! `family_trie` (`zed/selfhost/kernel/tests/probe_eval_aot_trie.zed`).
 
 import kernel.family_trie.{val_cache_key};
-
 import kernel.value_types.{val_arena_new, val_i64};
 
 /// Probes `family_trie` (`val_cache_key`) key separation and determinism under 4-way `< 1 MB` AOT parity

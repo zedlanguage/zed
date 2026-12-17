@@ -29,11 +29,8 @@ import num.consts.{
   U32_ABS_MASK,
   U32_MASK,
 };
-
 import num.error.{Ord, ord_cmp_int};
-
 import num.float.{F64_ABS_MASK, F64_FRAC_MASK, F64_POS_INF_BITS, FloatClass, f32_bits_to_f64, f64_to_bits};
-
 import num.float16.{total_order_key_u16};
 
 /// Canonical quiet NaN bit pattern for bfloat16 (`0x7fc0`).

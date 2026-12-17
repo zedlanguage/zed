@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix/lower_scan_leaf.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import span.types.{span_synthetic};
-
 import stage.grammar_mix.types.{
   ScanEnv,
   ZirEmitter,
@@ -18,13 +17,9 @@ import stage.grammar_mix.types.{
   em_set_results,
   scan_env_plain,
 };
-
 import syntax.user_grammar.ir.{CharClass, GrammarMode, ScalarType, scalar_type_binary_bit_width};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Auto-total map of ASCII character bounds and scan parameter slot indices.

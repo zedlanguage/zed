@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/obligations/call_loc_hash/scan_refs.rs
 
 import check.erased.index.{is_builtin_impure_name};
-
 import check.obligations.call_loc_hash.defaults.{
   CALL_LOCATION_IDENT,
   DefaultIndex,
@@ -12,15 +11,10 @@ import check.obligations.call_loc_hash.defaults.{
   supplied_params,
   sym_str,
 };
-
 import check.obligations.call_loc_hash.env.{DiagFnIndex};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId};
 
 /// Canonical string key for a unit-scan owner (`"T:<raw>"`, `"N:<did>"`, `"S:<did>:<f>"`, `"P:<did>:<p>"`).

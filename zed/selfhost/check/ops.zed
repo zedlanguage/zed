@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/ops.rs
 
 import check.ops_arith.{BinOpInput, synth_arith, synth_concat, synth_ordering};
-
 import check.ops_num.{extract_float_domain, extract_int_domain};
-
 import check.s5b_core.diag_helpers.{
   check_eq_finiteness,
   check_in_op,
@@ -14,33 +12,19 @@ import check.s5b_core.diag_helpers.{
   merge_operand_atoms,
   push_constrained_diag,
 };
-
 import check.s5b_core.env.{TypeEnv, env_is_subtype};
-
 import domains.bound.{Bound};
-
 import domains.congruence.{cong_neg};
-
 import domains.float_interval.{fiv_neg};
-
 import domains.interval.{iv_closed, iv_hi, iv_is_empty, iv_lo, iv_neg};
-
 import domains.product.{idom_reduce};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{BinOp, RangeKind, UnaryOp, bin_op_as_str, range_kind_as_str};
-
 import types.arena_ctors.{arena_finite_range, arena_float, arena_int_domain, arena_int_interval, arena_range};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.float_domain.{FloatDomain, float_domain_kind};
 
 /// Synthesizes the result type of unary `-` on non-atom carrier [pure].

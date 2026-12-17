@@ -1,11 +1,8 @@
 //! Mirrors: crates/zed-rt/src/pam_f64.rs
 
 import num.float.{f64_from_bits};
-
 import rt.word.{Word, word_as_f64_bits, word_int};
-
 import rt.word_atoms.{canon_nan_bits, mask_u64, tag_f64};
-
 import rt.word_f64.{f64_to_bits};
 
 /// Number of 64-bit unsigned limbs in [ExactF64Acc] (`34` limbs = `2176` bits).

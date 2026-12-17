@@ -4,9 +4,7 @@
 //! 1-to-1, keeping every file under 500 LOC.
 
 import resolve.deps.intern.{SymId};
-
 import resolve.model.{DefId, Namespace, TypoSuggestion, UnitId};
-
 import span.types.{Span, span_cmp, span_synthetic};
 
 local K = {

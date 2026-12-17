@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-zir/src/ir_const.rs
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{FramedHasher, hasher_new};
-
 import zir.arr.{OptInt};
-
 import zir.hash.sort_util.{sort_digests};
-
 import zir.ir_ids.{FuncId};
 
 /// Writes a sorted list of optional function digests (`None` before `Some`, matching Rust `Option<Digest>`).

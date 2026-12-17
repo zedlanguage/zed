@@ -8,13 +8,9 @@
 //! both results are compared after the normalization in `crates/zed-driver/tests/port_syntax_core/canon.rs`.
 
 import span.types.{FileId, Span, byte_pos_new, file_id_new, span_new, span_synthetic};
-
 import intern.interner.{interner_new, sym_id};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.parser.{parse_module_with_mode};
-
 import syntax.diag.{
   RepairApplyError,
   SyntaxDiag,
@@ -27,9 +23,7 @@ import syntax.diag.{
   syntax_repair_safety_as_str,
   syntax_repair_safety_default,
 };
-
 import syntax.diag_convert.{syntax_errors_to_diags};
-
 import syntax.compat.{
   Decl,
   DeclId,

@@ -3,7 +3,6 @@
 //! (`zed/compiler/domains.zed`), bound directly onto external `libzed.math.num` and `libzed.algo.fixpoint`.
 
 import libzed.algo.fixpoint as lfp;
-
 import libzed.math.num as ln;
 
 // --- 1. Exact Interval Lattice (backed by `libzed.num.IntInterval`) ---

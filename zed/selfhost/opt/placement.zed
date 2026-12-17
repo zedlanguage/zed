@@ -9,13 +9,9 @@
 //! - Enforces `@cryptosafe`/`#secret` and impure-port CPU pinning fail-closed.
 
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner};
-
 import opt.placement.hash.{hash_placement_plan};
-
 import opt.placement.input.{PlacementUnlockReport, collect_non_affine_nodes, placement_unlock_report_empty};
-
 import opt.placement.model.{
   PlacementConfig,
   PlacementError,
@@ -30,13 +26,9 @@ import opt.placement.model.{
   placement_profile_multicore_cpu,
   placement_profile_wasm_cooperative,
 };
-
 import opt.placement.solver.{plan_placement, plan_placement_bound};
-
 import opt.placement.verify.{verify_placement_plan};
-
 import zir.ir.{ZirModule};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Returns the canonical BLAKE3 domain tag for placement plans (`"zed.opt.placement_plan.v1"`).

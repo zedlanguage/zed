@@ -3,27 +3,16 @@
 //! Mirrors: crates/zed-check/src/ports_consume/walk.rs
 
 import check.ports.{PortSpec};
-
 import check.ports_consume.walk_exprs.{first_bind_sym};
-
 import diag.model.{DiagDoc};
-
 import ds.id.{u32_max};
-
 import intern.interner.{StringInterner, SymId};
-
 import kernel.value_types.{PureRegionKind};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat, arena_stmt, arena_stmt_span};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
-
 import syntax.ast.ty_pat.{PatField};
 
 /// Payload for `#pushStmt` in [PortStep].

@@ -9,11 +9,8 @@ import rt.abi_ports.{
   abi_port_stream_write,
   mock_port_host_new,
 };
-
 import rt.bytes.{heap_bytes_slice_from_ptr, rt_heap_alloc_bytes};
-
 import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
-
 import rt.port_cap.{
   PortCaps,
   normalize_port_path,
@@ -29,16 +26,13 @@ import rt.port_cap.{
   port_caps_with_signal,
   port_error_to_atom,
 };
-
 import rt.port_signal.{
   mock_signal_port_new,
   mock_signal_subscribe,
   port_signal_self_test,
   signal_from_atom_name,
 };
-
 import rt.rope.{heap_alloc_rope_str, heap_rope_byte_len};
-
 import rt.word.{word_as_atom, word_unit};
 
 /// Builds a [PortCaps] granting stdio plus read/write under `/tmp/data`.

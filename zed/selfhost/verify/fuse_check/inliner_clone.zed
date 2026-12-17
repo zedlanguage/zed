@@ -8,26 +8,18 @@
 //! iteratively via an explicit worklist.
 
 import intern.interner.{SymId};
-
 import verify.fuse_check.index.{VerifyIndex, idx_remap_of};
-
 import verify.fuse_check.index_base.{else_arms_slice, gamma_brs, node_ins, node_outs, node_span};
-
 import verify.fuse_check.index_edits.{
   EditBatch,
   edit_batch_create_region,
   edit_batch_emit_node,
   edit_batch_resolve,
 };
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{RegionKind, ZirModule};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Pending region-clone worklist entry `(src_rid, dst_rid, vmap)`.

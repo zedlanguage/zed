@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-check/src/linalg/contraction.rs
 
 import check.linalg.dispatch.{LinalgDispatchPlan, plan_dispatch};
-
 import check.linalg.structure.{StructuredMatrixKind, e_linalg_carrier_error, e_linalg_shape_mismatch};
-
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.tensor.ops_a.{check_tensor_matmul, shape_error_to_diag};
-
 import check.tensor.units.{check_contracted_level_units};
-
 import check.tensor.units_a.{
   LevelUnitMap,
   TensorCarrier,
@@ -21,11 +16,8 @@ import check.tensor.units_a.{
   tensor_validate_level_units,
   unit_mul,
 };
-
 import check.unit_check.model_a.{UnitCheckEnv};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.shapes.shape_type.{
   ShapeAxis,
   opt_sym_none,
@@ -34,15 +26,10 @@ import domains.shapes.shape_type.{
   shape_rank,
   shape_validate_static_nonneg,
 };
-
 import domains.shapes.size_expr.{size_as_const, size_eq, size_from_int};
-
 import domains.shapes.unify.{ShapeUnifier, unifier_unify_size};
-
 import domains.units.ext_intern.{StringInterner};
-
 import domains.units.types.{Unit, unit_one};
-
 import span.types.{Span};
 
 /// Result of checking any linear-algebra operation: exact `TensorType` paired with `LinalgDispatchPlan`.

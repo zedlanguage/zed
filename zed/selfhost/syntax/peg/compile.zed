@@ -10,7 +10,6 @@
 //! is `O(n)` in the grammar size.
 
 import syntax.peg.compile_escape.{parse_char_class_ranges, unescape_peg_literal};
-
 import syntax.peg.compile_types.{
   ClauseId,
   CompiledClause,
@@ -26,9 +25,7 @@ import syntax.peg.compile_types.{
   PegExecErrorUndefinedRule,
   compiled_peg_rule_id,
 };
-
 import syntax.peg.rule_index.{RuleIndex, rule_index_define, rule_index_new};
-
 import syntax.peg.types.{PegAlt, PegExpr, PegGrammar, PegRule};
 
 /// Compiles a parsed [gram] into flat arena tables.

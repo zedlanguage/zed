@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/tree_shake.rs (`shake_deduplicated_residual`, `remap_dedup_unit_funcs`).
 
 import stage.p2_core.limits.{StageError};
-
 import stage.residual.{ResidualZir, downgrade_multi_use_unique_p2, plan_and_verify_rc};
-
 import stage.spec_dedup.{
   CanonicalSpecId,
   DeduplicatedSpecUnit,
@@ -14,19 +12,12 @@ import stage.spec_dedup.{
   SpecDedupTable,
   canonical_spec_id_key,
 };
-
 import stage.tree_shake.{compose_tree_shake_stats, default_residual_roots};
-
 import zir.facts.{EdgeFact, edge_fact_unknown, edge_fact_with_alias};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.tree_shake.{tree_shake_module};
-
 import zir.tree_shake.types.{TreeShakeStats, tree_shake_stats_remapped_func};
-
 import zir.validate.{validate_module};
 
 /// Clears stale alias facts on [m] after IR tree-shaking compaction.

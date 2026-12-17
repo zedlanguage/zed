@@ -8,23 +8,14 @@
 //! arrays sorted by `raw`; a `SymId` map key element is stored as its `raw` int.
 
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule, zir_else_arms};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
-
 import zir.rc_liveness.tree_build.{def_empty_region};
-
 import zir.rc_outcomes_atoms.{sym_set_contains};
-
 import zir.rc_model.{RestitutedCallEntry};
-
 import zir.rc_outcomes_prim.{extract_prim_untouched};
-
 import zir.rc_outcomes_types.{
   CalleeRestituteMap,
   ModuleOutcomes,

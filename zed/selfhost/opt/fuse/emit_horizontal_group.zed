@@ -11,7 +11,6 @@
 //!   position precedes every use of an earlier member's outputs.
 
 import opt.fuse.analyze_types.{CountedLoop, ModuleFuseView, empty_counted_loop, loop_role_builder_kind};
-
 import opt.fuse.emit_horizontal_summary.{
   ModuleHorizSummary,
   horiz_barrier_prefix,
@@ -19,15 +18,10 @@ import opt.fuse.emit_horizontal_summary.{
   no_barrier_between,
   no_use_pos,
 };
-
 import opt.fuse.types.{FuseConfig, fuse_config_is_builder_enabled};
-
 import opt.laws.index_batch.{RewriteBatch, batch_is_dead};
-
 import verify.cert.{BuilderKind};
-
 import zir.arr.{get_int, sort_ints};
-
 import zir.ir.{ZirModule};
 
 /// Reads loop [li] of [view], or an empty loop when out of range.

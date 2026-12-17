@@ -4,9 +4,7 @@
 //! Pure compiler module (`PortCaps = []`).
 
 import cli.args_types.{BuildArgs, CliCommand, InspectEmit, OptTier, parse_uint_decimal};
-
 import cli.args_tools.{parse_cli_argv};
-
 import cli.targets.{all_release_targets, render_target_json, resolve_target_profile, target_index_o1};
 
 local K = {

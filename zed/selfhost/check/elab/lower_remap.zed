@@ -10,31 +10,18 @@ import domains.injective.types.{
   InjectivityWitness,
   WitnessDetail,
 };
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId};
-
 import num.int.{int_from_zed};
-
 import num.rat.{Rat};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.builder.{builder_push_remap_unchecked};
-
 import zir.builder_emit.{builder_emit_prim};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.remap.{
   BitSwizzleDetail,
   NodeRemapInfo,
@@ -49,15 +36,10 @@ import zir.remap.{
   ZirRemapOp,
   ZirWitnessDetail,
 };
-
 import check.elab.{ElabError};
-
 import check.elab.lower_as_into.{ElaboratedAsInto, lower_as_into_with_cert};
-
 import check.elab.lower_call_args.{raw_arg_sources};
-
 import check.elab.lower_expr_step.{LowerStep, ZirLowerer, drain_vals};
-
 import check.s4_core.plan_types.{
   CheckedAsInto,
   InjectivityCertificate,
@@ -65,7 +47,6 @@ import check.s4_core.plan_types.{
   hash_witness_with_tables,
   synthesize_identity_cert,
 };
-
 import check.s4_core.zir_step_types.{RemapStep};
 
 /// Worklist frame for iterative `InjectivityWitness -> ZirInjectivityCert` conversion.

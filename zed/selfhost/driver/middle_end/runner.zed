@@ -4,47 +4,26 @@
 //! Mirrors: crates/zed-driver/src/middle_end.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import driver.ddg_emit.{emit_module_ddg_ranks};
-
 import driver.middle_end.egraph_newton as eg_newton;
-
 import driver.middle_end.egraph_pass as eg_pass;
-
 import driver.middle_end.guard as me_guard;
-
 import driver.middle_end.reactive_pass as re_pass;
-
 import driver.middle_end.reactive_plan.{reactivity_profile_balanced};
-
 import driver.middle_end.reactive_port_types.{port_retention_profile_balanced};
-
 import driver.middle_end.reuse_fuse_pass as rf_pass;
-
 import driver.middle_end.strategy_driver as strat;
-
 import driver.middle_end.stream_fuse_pass as sf_pass;
-
 import driver.middle_end.vector_par_pass as vp_pass;
-
 import driver.middle_end.cross_fn_fuse_pass.{can_run_cross_fn_fuse_pass};
-
 import driver.ml_pass.{run_ml_pushdown_planners};
-
 import driver.s1_core.error.{driver_error_display};
-
 import driver.s2_core.types.{DriverError};
-
 import intern.interner.{StringInterner};
-
 import verify.contify_scc_check.{ContifySccCert, verify_contify_scc_cert};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.validate.{validate_module};
 
 /// Returns `true` when [m] is eligible for release cross-function collection fusion and ML pushdown summary

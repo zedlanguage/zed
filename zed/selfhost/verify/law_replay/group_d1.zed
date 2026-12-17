@@ -6,15 +6,10 @@
 //! (`replay_discard_fam_fusion`) to `group_d1_discard` so every module stays well below 500 LOC.
 
 import verify.law_replay.error.{LawReplayContext};
-
 import verify.law_replay.group_d1_discard.{replay_discard_fam_fusion_impl};
-
 import verify.law_replay.group_util.{node_is_prim, node_opt};
-
 import verify.law_replay.guards.{value_non_atom_pure};
-
 import verify.law_replay.guards_core.{const_i64, static_failure_atom};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -24,11 +19,8 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
-
 import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_const};
-
 import verify.law_replay.keypath.{
   EmitSite,
   const_val_eq,
@@ -36,15 +28,10 @@ import verify.law_replay.keypath.{
   node_inputs_arr,
   node_outputs_arr,
 };
-
 import verify.law_replay.monoid.{static_empty_collection};
-
 import verify.law_replay.prim_eq.{prim_op_eq};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ops.{PrimOp};
 
 /// Replacement value paired with updated module and batch state.

@@ -5,19 +5,12 @@
 //! evaluation to `types.coll.gfp`).
 
 import types.arena_intern.{arena_intern_raw};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.coll.gfp.{GfpMemoOut, eval_gfp_bool, is_bounded_int};
-
 import types.coll.key_valid.{is_fn_node, push_dnf_atom_payloads};
-
 import types.dnf.{Dnf};
-
 import types.dnf.indices.{ArenaTy, push_raw_ids, raw_ids, raw_result};
-
 import types.dnf_compound.{CompoundDnf, compound_clause_empty, compound_dnf_is_empty};
-
 import types.dnf_eval.{normalize_dnf};
 
 /// Returns `true` when [ty] is statically known to have finitely many inhabitants.

@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call/native_lock.rs
 
 import codegen.ffi_call.error.{FfiCallError};
-
 import codegen.s1_core.bytes_util.{bytes_eq};
-
 import codegen.s1_core.str_util.{is_ascii_alnum, sort_dedup_strs, str_cmp, str_contains, str_starts_with};
-
 import hash.digest.{Digest, digest_from_hex, digest_zero};
-
 import hash.hasher.{hasher_new};
 
 /// Framed BLAKE3 domain tag for [compute_native_closure_digest].

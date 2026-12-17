@@ -17,22 +17,16 @@ import opt.fuse.ir_util.{
   read_edge_fact,
   value_producer_direct,
 };
-
 import opt.fuse.prune_uses.{
   compute_live_use_counts,
   decrement_node_uses,
   index_insertions_by_region,
   seed_dead_node_inputs,
 };
-
 import opt.laws.index_batch.{RewriteBatch, batch_is_dead, batch_is_protected, batch_mark_dead, batch_resolve};
-
 import verify.fuse_check.unique_alias as live_unique;
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
 
 /// Returns `true` iff node [nid] is a pure non-failing definition eligible for orphan pruning.

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/obligations/surface_poly.rs
 
 import check.descent.annots.{parse_int_lexeme};
-
 import check.obligations.model.{SurfaceGrade};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_ty};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId, TypeId};
 
 /// Outcome of lightweight surface discharge on an AST proposition.

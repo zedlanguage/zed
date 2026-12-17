@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/live_patch/code_table.rs 1-to-1 in pure `DotAssign` Zed.
 
 import driver.live_patch.digest.{compute_code_page_digest};
-
 import driver.live_patch.types.{
   CodeTier,
   Epoch,
@@ -13,13 +12,9 @@ import driver.live_patch.types.{
   LivePatchError,
   live_patch_cap_contains,
 };
-
 import driver.s2_core.types.{PortCaps, port_caps_is_deny_all};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import resolve.deps.sort.{sort_dedup_ints};
-
 import zir.arr.{get_int};
 
 /// Immutable sealed RX code page descriptor (`WxCodePage`; never mutated in place).

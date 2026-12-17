@@ -34,7 +34,6 @@ import dot_assign.model.{
   da_tk_semi,
   da_tk_wild,
 };
-
 import dot_assign.lex as lx;
 
 /// Result of parsing a single expression, statement, or block node.

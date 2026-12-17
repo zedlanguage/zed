@@ -11,9 +11,7 @@
 //! $O(|\text{DAG}|)$ rule applications.
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{digest_zero};
-
 import opt.symbolic.arena.{
   SymArena,
   sym_add,
@@ -35,7 +33,6 @@ import opt.symbolic.arena.{
   sym_sub,
   sym_xor,
 };
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_add,
@@ -57,20 +54,15 @@ import opt.symbolic.arena_node.{
   sym_node_children,
   sym_node_empty,
 };
-
 import opt.symbolic.arena_ops.{domain_proves_nonzero, expr_proves_positive};
-
 import opt.symbolic.arena_pred.{
   SymTransformOutcome,
   sym_is_const_nonneg_int,
   sym_outcome_err,
   sym_outcome_ok,
 };
-
 import opt.symbolic.assumptions.{BinderAssumptions, binder_assumptions_may_fail};
-
 import opt.symbolic.simplify_exact.{rewrite_node};
-
 import opt.symbolic.types.{
   SymRefusal,
   SymRewriteStep,
@@ -86,7 +78,6 @@ import opt.symbolic.types.{
   sem_exact,
   sem_join,
 };
-
 import zir.arr.{get_int};
 
 /// Maximum fixed-point simplification rounds matching Rust `MAX_SIMPLIFY_ROUNDS`.

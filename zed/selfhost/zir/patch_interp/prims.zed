@@ -8,11 +8,8 @@
 //! Mirrors: crates/zed-zir/src/patch_interp/prims.rs
 
 import num.int.{I64_MAX, I64_MIN};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.patch_eval.val.{checked_i64_add, checked_i64_mul};
-
 import zir.patch_interp.types.{
   InterpAtomMap,
   VmVal,
@@ -23,7 +20,6 @@ import zir.patch_interp.types.{
   vm_map_remove,
   vm_val_sentinel,
 };
-
 import zir.patch_validate.error.{patch_eval_err};
 
 /// Returns the canonical error for unsupported opcodes or mismatched operand types.

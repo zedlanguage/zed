@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/str_ops.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.ssa_f64_conv.{emit_cast_to_int_fast};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -19,9 +17,7 @@ import codegen.s3_core.clif_ir.{
   ir_module_declare_func,
   unbox_from_word_ir,
 };
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Declared `IrModule` handles for `Utf8String` and cast runtime shims (`StrRtSymbols`).

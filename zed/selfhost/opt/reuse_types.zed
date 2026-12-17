@@ -8,17 +8,11 @@
 //! - [reuse_opt_config_default] matches [reuse_opt_config_release] verbatim.
 
 import opt.laws.types.{OptLevel};
-
 import verify.reuse_check.{ReuseOptCert};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.reuse_loop_error.{ReuseLoopError};
-
 import zir.reuse_loop_types.{ReuseLoopPlan};
 
 /// Configuration for `optimize_reuse` (`ReuseOptConfig`).

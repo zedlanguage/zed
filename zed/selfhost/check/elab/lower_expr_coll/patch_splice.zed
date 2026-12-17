@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs
 
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.attached_plans.{
   coll_patch_flag_array_edits,
   coll_patch_flag_check_oob,
@@ -14,17 +12,11 @@ import zir.attached_plans.{
   coll_patch_flag_ranked,
   coll_patch_flag_splice,
 };
-
 import zir.facts.{EdgeFact};
-
 import zir.ir_ids.{ValueId};
-
 import check.elab.lower_expr_coll.patch.{delta_expr_may_update, emit_coll_patch_node};
-
 import check.elab.lower_expr_coll.patch_fn.{emit_array_patch};
-
 import check.elab.lower_expr_coll.patch_splice_fuel.{emit_array_splice_fueled};
-
 import check.elab.lower_expr_step.{ZirLowerer};
 
 /// Computes the `#collPatch` mode bitmask for an `Array.splice` operation.

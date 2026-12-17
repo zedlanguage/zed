@@ -2,11 +2,8 @@
 //! `O(1)` zero-allocation `codec_class_rank` fast path). Setup runs strictly outside measured probes.
 
 import check.arrow_names.{check_arrow_name_compat};
-
 import check.codec.{CodecClass, CodecSpec, codec_class_rank, codec_spec_new};
-
 import check.codec.compose.{compose_codec_chain};
-
 import check.codec.offset.{
   OffsetStack,
   layer_offset_affine,
@@ -14,17 +11,11 @@ import check.codec.offset.{
   offset_stack_new,
   offset_stack_push,
 };
-
 import check.s5a_core.arr.{s5a_int_to_str};
-
 import check.s5a_core.types_aux.{ArrowNameShape};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import types.arena.{ty_arena_new};
-
 import types.arena_node.{TypeArena};
 
 /// Setup data for `O(n)` `check_arrow_name_compat` scaling over a nested `n`-field record of arrows.

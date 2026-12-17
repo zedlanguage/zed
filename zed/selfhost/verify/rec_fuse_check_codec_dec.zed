@@ -6,9 +6,7 @@
 //! over live `verify.codec.Reader` and `zir.ir_ids`.
 
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, reader_byte, reader_digest, reader_offset, reader_u32v};
-
 import verify.rec_fuse_check_types.{
   ContainerFuseSubKind,
   RecContainerFuseWitness,
@@ -18,7 +16,6 @@ import verify.rec_fuse_check_types.{
   RecFuseWitness,
   TrmcStageFuseWitness,
 };
-
 import zir.ir_ids.{NodeId};
 
 /// Decoded boolean flag paired with advanced [Reader].

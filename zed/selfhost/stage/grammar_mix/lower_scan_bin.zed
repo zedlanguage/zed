@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix/lower_scan_bin.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import span.types.{span_synthetic};
-
 import stage.grammar_mix.digest.{emit_max_int, env_facts, env_from_params, env_params_and_ins, push_env_ins};
-
 import stage.grammar_mix.lower_scan_leaf.{
   emit_select_int,
   emit_skip_ws,
@@ -17,7 +15,6 @@ import stage.grammar_mix.lower_scan_leaf.{
   gm_int_fact,
   gm_nth_or,
 };
-
 import stage.grammar_mix.types.{
   ScanEnv,
   ZirEmitter,
@@ -29,11 +26,8 @@ import stage.grammar_mix.types.{
   em_emit_theta,
   em_set_results,
 };
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_item_facets, spec_sym_str};
-
 import zir.builder.{param_spec_new};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Auto-total map of binary scanner field widths, charges, and byte-shift constants.

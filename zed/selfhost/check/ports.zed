@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/ports.rs
 
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
-
 import kernel.value_types.{Commutes, PureRegionKind};
-
 import span.types.{Span, span_new};
 
 /// Diagnostic code emitted for invalid port purity, `@nonblocking`, overflow, or commit-strength violations.

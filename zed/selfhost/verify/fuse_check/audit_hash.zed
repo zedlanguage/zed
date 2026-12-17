@@ -7,25 +7,15 @@
 //! times per step.
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.fuse_check.audit_iso.{regions_isomorphic};
-
 import verify.fuse_check.error.{FuseCheckError};
-
 import verify.fuse_check.index_base.{collect_child_regions, remap_info_empty};
-
 import verify.fuse_check.replay_base.{ReplayedFusion};
-
 import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty, value_keypath_empty};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.{alpha_hash_funcs, alpha_hash_region};
-
 import zir.ir.{ZirModule};
 
 /// Function digests of the `before` and `after` modules, computed together at most once.

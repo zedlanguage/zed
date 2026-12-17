@@ -5,9 +5,7 @@
 //! `crates/zed-num/src/rat/float_conv.rs` 1-to-1.
 
 import num.consts.{DEC_BASE};
-
 import num.error.{NumError, Ord, ord_cmp_int, ord_is_gt};
-
 import num.int.{
   DEFAULT_POW_MAX_BITS,
   Int,
@@ -24,11 +22,8 @@ import num.int.{
   int_sub,
   int_zero,
 };
-
 import num.int.convert.{int_pow_checked};
-
 import num.int.ops.{int_div_floor_nonzero, int_mod_floor_nonzero};
-
 import num.rat.{
   Rat,
   rat_div,

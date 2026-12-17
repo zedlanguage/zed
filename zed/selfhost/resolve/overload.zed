@@ -6,11 +6,8 @@
 //! arena views live in `overload_arena.zed`.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.deps.sort.{binary_search_int, sort_dedup_ints};
-
 import resolve.model.{DefId, OverloadSetId};
 
 local K = {

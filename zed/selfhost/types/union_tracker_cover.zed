@@ -9,15 +9,10 @@
 //! Mirrors `crates/zed-types/src/union_tracker_cover.rs`.
 
 import domains.bound.{Bound, bound_le, bound_lt};
-
 import domains.product.{IntDomain};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.dnf.domain_parts.{domain_has_members, domain_members};
-
 import types.int_set.{IntSpan, int_span_from_interval};
-
 import types.union_tracker_spans.{extract_record_disc_tags};
 
 /// AVL tree node storing one disjoint integer interval arm `[lo, hi] -> arm_idx`.

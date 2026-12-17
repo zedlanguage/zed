@@ -9,25 +9,15 @@ import check.rec.types_split.{
   split_cyclic_struct_fields,
   validate_scc_regularity,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import ds.graph.{digraph_from_edges};
-
 import ds.id.{NodeId, fill_bools, set_bool};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{TypeArena};
-
 import types.error.{MuError, mu_error_display};
 
 /// Stable diagnostic code: unguarded (non-contractive) recursive type cycle.

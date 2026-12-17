@@ -15,13 +15,9 @@
 //! and $O(a)$ for the other cases.
 
 import opt.egraph.cert.convert.{ac_to_cert};
-
 import opt.egraph.cert.lca.{ProofTreeIndex, pti_path_max_edge_below};
-
 import opt.egraph.cert.types.{CertEmitError, ce_err_egraph, ce_err_ok, ce_err_witness_not_found};
-
 import opt.egraph.cert.witness_ac.{AcCanonPlan, ac_collect_subpaths, ac_plan_empty, plan_ac_canon_edge};
-
 import opt.egraph.cert.witness_fold.{
   FoldPlan,
   class_rep,
@@ -29,27 +25,16 @@ import opt.egraph.cert.witness_fold.{
   fold_plan_empty,
   plan_fold_edge,
 };
-
 import opt.egraph.cert.witness_rule.{RulePlan, plan_rule_edge, rule_collect_subpaths, rule_plan_empty};
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_raw_node};
-
 import opt.egraph.analysis.{MR_TAG};
-
 import opt.egraph.node.{ENODE_TAG, ENode};
-
 import opt.egraph.node_limits.{eg_err_is_ok};
-
 import opt.egraph.proof_log.{ProofEdge};
-
 import opt.egraph.rules.{EGraphRewriteRule};
-
 import ds.id.{set_int};
-
 import ds.union_find.{uf_find_immutable};
-
 import zir.arr.{get_int};
 
 /// Total singleton-key discriminant map for [EdgePlan] kinds.

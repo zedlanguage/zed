@@ -1,20 +1,15 @@
 //! Mirrors: crates/zed-rt/src/heap_pam_seq.rs
 
 import rt.heap.{heap_header, heap_retain_live};
-
 import rt.heap_coll.{slot_read_pam_seq_node};
-
 import rt.heap_pam_seq_core.{
   heap_alloc_pam_seq_node_owned,
   heap_alloc_tree_wrapper,
   heap_tree_wrapper_root,
   pam_seq_release_words,
 };
-
 import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_slot_at_known_address};
-
 import rt.heap_tags.{RtErr, RtError, obj_tag_pam_seq};
-
 import rt.word.{Word, word_is_scalar, word_unit};
 
 /// Explicit build work item for iterative `O(n)` balanced `PamSeq` construction.

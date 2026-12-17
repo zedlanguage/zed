@@ -6,15 +6,10 @@
 //! and linear witness. Law 22 (`PredicatePushdown`) lives in `group_d2`.
 
 import ds.id.{set_int};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import verify.law_replay.error.{LawReplayContext, PortCommutePolicy};
-
 import verify.law_replay.group_util.{fact_at, node_opt, region_opt};
-
 import verify.law_replay.index_batch.{
   BatchModOut,
   ReplayBatch,
@@ -25,23 +20,14 @@ import verify.law_replay.index_batch.{
   replay_batch_resolve,
   replay_batch_substitute,
 };
-
 import verify.law_replay.index_core.{ReplayIndex};
-
 import verify.law_replay.index_emit.{node_span, replay_batch_emit_node};
-
 import verify.law_replay.keypath.{emit_site_before};
-
 import verify.law_replay.monoid.{check_port_commutation, port_const_int_key};
-
 import zir.arr.{get_int};
-
 import zir.bytes.{int_fits_i64};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{PortOp};
 
 /// Extracted operands, ports, operations, and spans of an adjacent `PortCall` pair.

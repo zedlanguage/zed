@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/c_abi/error.rs
 
 import codegen.c_abi.prim.{CPrim, c_prim_name};
-
 import codegen.c_abi.target.{CAbiTarget, c_abi_target_name};
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Fail-closed layout or ABI error returned by the C ABI solver.

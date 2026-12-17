@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-verify/src/egraph_verify/trace_preserve.rs (`compute_all_flat_ac_digests`).
 
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import verify.codec_int.{safe_shl};
-
 import verify.egraph_verify.codec.{hash_compound_node, hash_scalar_node};
-
 import verify.egraph_verify.term.{CertAcOp, CertNode, cert_ac_tag, egraph_term_hash_tag};
-
 import verify.egraph_verify.term_ops.{cert_node_children};
-
 import zir.arr.{get_int};
-
 import zir.bytes.{int_to_le_bytes, le_bytes_to_uint};
 
 /// Module-local constant map.

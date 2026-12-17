@@ -6,9 +6,7 @@
 //! Pairs [Fenwick] with [RegionNodeTree] from `verify.law_replay.btree_seq_ops`.
 
 import ds.id.{fill_ints, set_int};
-
 import verify.law_replay.btree_seq_ops.{tree_insert_before, tree_remove};
-
 import verify.law_replay.btree_seq_types.{
   AllocBNodeOut,
   RegionNodeTree,
@@ -21,11 +19,8 @@ import verify.law_replay.btree_seq_types.{
   set_children_parent,
   set_leaf_owners,
 };
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{ZirModule};
 
 /// Binary Indexed Tree maintaining prefix sums of live node counts across BFS-ordered reachable regions

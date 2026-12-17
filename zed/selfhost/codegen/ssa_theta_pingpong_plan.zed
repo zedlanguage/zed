@@ -3,34 +3,22 @@
 //! Mirrors: crates/zed-codegen/src/ssa_theta_pingpong_plan.rs
 
 import codegen.s3_core.clif_ir.{FuncValMap, IrFunc, func_val_map_get, ir_emit1, ir_iconst};
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
-
 import codegen.s3_core.zir_nav.{s3_branches, s3_node_at, s3_region_at, s3_vdef_at};
-
 import codegen.ssa_theta_pingpong_alias.{
   count_val_uses_in_subtree,
   prev_is_readonly_and_single_dropped,
   region_contains,
   seed_only_used_by_step,
 };
-
 import intern.interner.{SymId};
-
 import rt.flat_vec_prealloc.{array_prealloc_flat_f64, array_prealloc_flat_i64};
-
 import rt.heap_tags.{obj_tag_flat_f64, obj_tag_flat_i64};
-
 import rt.word_atoms.{i64_max, i64_min};
-
 import zir.arr.{contains_int, get_int, slice_ints};
-
 import zir.ir.{Region, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Maximum inline seed `ArrayMake` arity eligible for outer-`Theta` ping-pong reuse (`4`).

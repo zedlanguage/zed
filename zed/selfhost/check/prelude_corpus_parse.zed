@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/prelude_corpus.rs
 
 import check.s5a_core.types.{FnSig};
-
 import domains.interval.{iv_singleton};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_expr_resolution};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_atom, arena_int_interval};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.subtype.{is_subtype};
 
 /// ASCII byte values for literal scanning.

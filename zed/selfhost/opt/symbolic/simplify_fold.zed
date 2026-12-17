@@ -12,19 +12,12 @@
 //! Complexity: $O(1)$ interns per fold, plus big-integer or exact float arithmetic on the constants.
 
 import num.error.{NumError};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import num.int.{Int, int_from_zed, int_to_zed};
-
 import num.int.convert.{int_pow_checked};
-
 import num.int.ops.{int_div_euclid, int_rem_positive};
-
 import num.rat.{Rat, rat_add, rat_div, rat_is_integer, rat_mul, rat_neg, rat_pow_checked, rat_sub};
-
 import opt.symbolic.arena.{
   SymArena,
   sym_add,
@@ -36,7 +29,6 @@ import opt.symbolic.arena.{
   sym_mul,
   sym_rat,
 };
-
 import opt.symbolic.arena_node.{
   SymNode,
   sn_add,
@@ -56,7 +48,6 @@ import opt.symbolic.arena_node.{
   sn_sub,
   sn_xor,
 };
-
 import opt.symbolic.fmt_ops.{
   cf32_add,
   cf32_div,
@@ -69,7 +60,6 @@ import opt.symbolic.fmt_ops.{
   cf64_neg,
   cf64_sub,
 };
-
 import opt.symbolic.types.{
   SymRefusal,
   max_exact_pow_bits,

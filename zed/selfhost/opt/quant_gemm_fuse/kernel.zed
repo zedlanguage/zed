@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-opt/src/quant_gemm_fuse/kernel.rs
 
 import opt.fold_plan_exec.{canonical_f64_tree_finish, canonical_f64_tree_new, canonical_f64_tree_push};
-
 import opt.fold_plan_exec_neumaier.{fill_f64s, get_f64, set_f64};
-
 import zir.ml_kernel.{QuantKernelPlan, quant_codec_extract};
 
 /// Maximum register tile width supported by the fused kernel (`32`).

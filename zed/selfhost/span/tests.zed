@@ -6,7 +6,6 @@
 //! 128-byte block boundaries.
 
 import span.line_index.{line_index_new, line_index_text_len, line_index_try_new};
-
 import span.utf8.{
   ceil_char_boundary,
   clamp_source_len_bytes,
@@ -16,9 +15,7 @@ import span.utf8.{
   max_source_len,
   normalize_newlines_cow,
 };
-
 import span.source.{SourceMap, source_map_files, source_map_len, source_map_new};
-
 import span.source_file.{
   source_file_id,
   source_file_len,
@@ -26,7 +23,6 @@ import span.source_file.{
   source_file_name,
   source_file_text,
 };
-
 import span.types.{
   BytePos,
   FileId,

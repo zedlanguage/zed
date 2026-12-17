@@ -6,15 +6,10 @@
 //! Imports only the lexer and string decoder so its stripped standalone AOT ELF stays well under 1 MB.
 
 import intern.interner.{interner_len, interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.lexer.string_decode.{decode_string_literal};
-
 import syntax.token.{Token};
-
 import syntax.token_eq.{float_suffix_is_valid, tok_kind_eq};
 
 /// Folds `v` into `acc` modulo `1_000_000_007`.

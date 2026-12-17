@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-driver/src/gardel/trace_replay_codec.rs 1-to-1 (`PortCaps = []`).
 
 import diag.text_util.{diag_int_dec, json_quote_str};
-
 import driver.gardel.trace_replay.{CanonicalTrace, TraceEventRecord, compute_trace_digest};
-
 import resolve.deps.text.{str_join};
 
 /// Module constant/helper `ASCII_TAB`.

@@ -10,9 +10,7 @@
 //!   nodes never hide nested calls or metadata.
 
 import intern.interner.{SymId, sym_id};
-
 import opt.rec_fuse.analyze_core.{AnalyzeIdx};
-
 import opt.rec_fuse.zir_ops.{
   opt_int_at,
   pop_int,
@@ -26,13 +24,9 @@ import opt.rec_fuse.zir_ops.{
   rf_region_slice,
   zir_const_atom_sym,
 };
-
 import zir.arr.{OptInt, contains_int, get_bool, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, NodeKind};
 
 /// Returns the precomputed topological `NodeId` schedule for region [rid].

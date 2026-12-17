@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-zir/src/interval_set.rs verbatim in pure `SyntaxMode::DotAssign`.
 
 import zir.builder.{ModuleBuilder};
-
 import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-
 import zir.error.{ZirError};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.interval_set_ops.{
   ZirInterval,
   normalize_zir_intervals,
@@ -19,19 +15,12 @@ import zir.interval_set_ops.{
   zir_interval_touches_or_overlaps,
   zir_interval_width_u128,
 };
-
 import zir.ir.{Node, ValueDef, ZirModule, zir_const_val};
-
 import zir.ir_ops.{IdSpan};
-
 import ds.id.{fill_ints, set_int};
-
 import span.types.{Span};
-
 import zir.arr.{concat_ints};
-
 import zir.bytes.{int_to_le_bytes, le_bytes_to_sint, le_bytes_to_uint};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Named constant `IS_SPEC_MAGIC`.

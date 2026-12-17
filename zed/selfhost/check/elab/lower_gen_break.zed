@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen_break.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.ids.{ExprId};
-
 import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs};
 
 /// External `::frames` demand classification for a named `loop` binding.

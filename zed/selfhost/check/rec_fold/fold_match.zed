@@ -4,38 +4,24 @@
 //! Mirrors: crates/zed-check/src/rec_fold/fold.rs
 
 import check.rec_fold.index.{ReceiverTarget};
-
 import check.rec_fold.index_build.{RecFoldTable, decl_name};
-
 import check.rec_fold.types.{
   E_REC_FOLD_ALG_MISMATCH,
   E_REC_FOLD_MISSING_MEMBER,
   collect_arrow_arms,
   split_loose_atoms,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs, ResolvedCallArg, check_env_push_diag};
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import diag.model.{diag_error};
-
 import ds.id.{set_int};
-
 import intern.interner.{SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import types.arena_node.{TypeId, arena_mu_meta_of};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.mu_analysis.{is_fold_eligible};
-
 import types.print.{format_type};
 
 /// SCC member slot `(def_id, name)` used during fold checking.

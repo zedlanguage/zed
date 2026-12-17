@@ -7,11 +7,8 @@
 //! `syntax.ast.decl_item`.
 
 import intern.interner.{SymId};
-
 import syntax.ast.decl_annot.{BindTarget};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
-
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
 /// Push target `m.stdout`, `main::out`, or keyed `x'[i + 1]` and `moves[t][p]`.

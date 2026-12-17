@@ -5,7 +5,6 @@
 //! `FuncId`s, function signatures, strict IEEE-754 semantics, and `@cryptosafe` regions.
 
 import intern.interner.{sym_id};
-
 import opt.ad_opt.builder.{
   AdBuilder,
   CopyJob,
@@ -17,9 +16,7 @@ import opt.ad_opt.builder.{
   empty_zir_region,
   region_param_specs,
 };
-
 import opt.ad_opt.rebuild_par.{build_par_fork_plan_index};
-
 import opt.ad_opt.scalarize_emit.{
   OptElemTys,
   ScalarizeCtx,
@@ -28,19 +25,12 @@ import opt.ad_opt.scalarize_emit.{
   expand_tuple_results,
   tuple_make_inputs_matching,
 };
-
 import opt.ad_opt.types.{AdOptStats, ad_opt_stats_new};
-
 import opt.laws.cryptosafe.{build_cryptosafe_regions};
-
 import span.types.{span_synthetic};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{get_bool, get_int, slice_ints};
-
 import zir.facts.{ZirType};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -50,11 +40,8 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{IdSpan, id_span_empty};
-
 import zir.error.{ZirError};
 
 /// Maximum tuple arity scalarized across a `Theta` or `Gamma` slot.

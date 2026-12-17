@@ -29,13 +29,9 @@ import opt.newton_fix.poly.{
   poly_term_constant,
   poly_term_new,
 };
-
 import opt.newton_fix.semiring.{SemiVal, SemiringKind};
-
 import opt.newton_fix.solver.{solve_kleene_naive, solve_newton};
-
 import opt.newton_fix.solver_ops.{kleene_star_matrix};
-
 import opt.newton_fix.solver_selective.{solve_selective_superior};
 
 /// Returns the default Newtonian solver configuration (`max_rounds = 128`, `max_scc_dim = 64`).

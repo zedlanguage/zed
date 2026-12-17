@@ -15,11 +15,8 @@ import verify.termination.{
   term_call_edge_numeric_witness_for,
   termination_member_default,
 };
-
 import verify.termination_error.{TerminationVerifyError};
-
 import verify.termination_linear.{verify_numeric_edge_witness};
-
 import verify.termination_linear_goals.{TermUnitRes};
 
 /// Classified size-change evidence on one `(src_param -> dst_param)` parameter pair.

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/scan/ast_util.rs
 
 import check.s3_core.env.{CheckInputs, rv_expr_resolution};
-
 import check.scan.ast_util.{
   AccRef,
   LocalSubst,
@@ -13,15 +12,10 @@ import check.scan.ast_util.{
   local_subst_lookup,
   resolve_alias,
 };
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.scan_types.{ScanMonoidOp};
 
 /// Pushes optional call-argument values from [args] onto [stack].

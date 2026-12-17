@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-check/src/effects/cryptosafe_callee.rs
 
 import check.effects.cryptosafe_bind.{CryptoCtx, CryptoScan, ast_type_secret_mask, or_int_map, or_secret_def};
-
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
-
 import check.s3_core.env.{ResolvedView, check_env_binder_def, rv_expr_resolution, rv_pat_resolution};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_pat, arena_pat_span};
-
 import syntax.ast.gen_keys.{InitTarget};
-
 import syntax.ast.ids.{ExprId, PatId};
-
 import syntax.ast.remap.{RemapBinder, RemapClause};
-
 import syntax.ast.ty_pat.{PatField};
 
 /// Result of memoized secret-mask query [expr_secret_mask].

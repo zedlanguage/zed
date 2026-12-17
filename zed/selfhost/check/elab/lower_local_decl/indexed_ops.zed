@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed.rs
 
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir_ids.{ValueId};
-
 import check.elab.{ElabError};
-
 import check.elab.lower_expr.{lower_expr_iter};
-
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -30,13 +21,9 @@ import check.elab.lower_expr_step.{
   zir_expr_fact,
   zir_set_region_results,
 };
-
 import check.elab.lower_local_decl.indexed_sched.{derive_indexed_axis_schedule};
-
 import check.elab.lower_local_decl.order.def_refs.{push_indexed_rhs_exprs};
-
 import check.s4_core.plan_types.{SignedAxisStep};
-
 import check.s4_core.util.{get_int_or};
 
 /// Derives a full clause traversal schedule covering both point `#expr` keys and quantified `#bound` keys.

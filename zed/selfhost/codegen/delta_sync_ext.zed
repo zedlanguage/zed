@@ -1,81 +1,45 @@
 //! Extended Delta-Sync umbrella importing all 36 Wave O15/O21/Wavefront/UMP codegen mirrors.
 
 import codegen.jit_entry6.{jit_entry6_arity};
-
 import codegen.leaf_inline.{LARGE_MODULE_INLINE_CAP};
-
 import codegen.leaf_inline_restitute.{RESTITUTE_MASK_BITS};
-
 import codegen.proof_niche_pair.{NichedPairEligibility, can_promote_niched_pair};
-
 import codegen.rt_pair.{NICHED_PAIR_NODE_BYTES, niched_pair_field_offset};
-
 import codegen.rt_pair_shims.{pair_rt_symbol_specs};
-
 import codegen.rt_ump_arena.{
   declare_ump_arena_rt_symbols,
   ump_arena_rt_symbol_count,
   ump_arena_rt_symbol_specs,
 };
-
 import codegen.ssa_coll_pair.{TUPLE_PAIR_FAST_MOD_CAP};
-
 import codegen.ssa_flat_mut_bce.{AffineBceKey, affine_bce_in_bounds};
-
 import codegen.ssa_flat_mut_licm.{MAX_HOISTED_MUT_ARRS};
-
 import codegen.ssa_gamma_fuse.{GammaFuseCandidate, can_fuse_adjacent_gammas};
-
 import codegen.ssa_loop_vec_par.{simd_vec_lanes};
-
 import codegen.ssa_loop_vec_par_ir.{plan_simd_strip};
-
 import codegen.ssa_lower_types.{lowered_module_summary_empty};
-
 import codegen.ssa_min_reassoc.{MinReassocPlan, can_reassociate_min_chain};
-
 import codegen.ssa_niche_pair.{NichedPtrLowerSpec, niched_ptr_op_is_zero_rc};
-
 import codegen.ssa_o15b_fast.{BorrowedTupleGetCandidate, can_elide_borrowed_tuple_get_rc};
-
 import codegen.ssa_o15b_push.{FastPushGuardSpec, can_emit_fast_theta_push};
-
 import codegen.ssa_prim_boxed_f64.{boxed_f64_op_returns_bool};
-
 import codegen.ssa_prim_f64.{CANON_F64_QNAN_BITS, canonicalize_f64_bits};
-
 import codegen.ssa_restitute_fwd.{RestituteFwdStubSpec, should_emit_restitute_fwd_stub};
-
 import codegen.ssa_select_boxed.{SelectBoxedSpec, can_lower_select_boxed_int};
-
 import codegen.ssa_str_licm.{MAX_HOISTED_STR_VIEWS};
-
 import codegen.ssa_theta_dispatch.{mut_flat_licm_max_params};
-
 import codegen.ssa_theta_fast_loop.{ThetaFastLoopSpec, can_version_theta_fast_loop};
-
 import codegen.ssa_theta_thread.{resolve_sm_thread_target};
-
 import codegen.ssa_ump_arena.{arena_lower_state_empty};
-
 import codegen.ssa_ump_elide.{ump_drop_masks_zero, ump_elision_stats_zero};
-
 import codegen.ssa_ump_reuse.{ump_reuse_stats_zero};
-
 import codegen.wasm.closure.{wasm_closure_env_bytes};
-
 import codegen.wavefront_affine.{DEFAULT_AFFINE_WAVE_TILE};
-
 import codegen.wavefront_affine_ir.{WavefrontStripGeom, wavefront_strip_vec_steps};
-
 import codegen.wavefront_tiled.dispatch.{TiledWaveDispatchSpec, should_dispatch_tiled_wave2d};
-
 import codegen.wavefront_tiled.extract.{Wave2dExtractGuard, can_extract_wave2d_family};
-
 import codegen.wavefront_tiled.extract_body.{wave_body_op_is_assoc_comm};
-
 import codegen.wavefront_tiled.family_ir.{WaveFamilyIrLayout, wave_family_ring_bytes};
-
 import codegen.wavefront_tiled.unswitch.{TileBounds2d, tile_is_strictly_interior};
 
 /// Smoke-checks all 36 extended codegen mirrors in one pure call.

@@ -9,9 +9,7 @@
 //! - Atom constants may flow only into `#recordMake`, `#arrayMake`, or `#arraySet`.
 
 import opt.converge.analyze_lens.{array_idx_in_bounds};
-
 import opt.converge.analyze_parent_env.{else_handle_guard_mask};
-
 import opt.converge.analyze_util.{
   def_of,
   guard_not_found,
@@ -23,15 +21,10 @@ import opt.converge.analyze_util.{
   push_all_child_regions,
   region_nodes,
 };
-
 import opt.converge.types.{FixpointMatch, ModuleSummary};
-
 import opt.laws.op_mask.{default_else_arm, else_arms_arr, region_slice_arr};
-
 import zir.arr.{get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, OptRegionId, PrimOp};
 
 /// Mutable traversal state returned by [check_converge_node_safe].

@@ -3,17 +3,11 @@
 //! Mirrors: crates/zed-verify/src/trace_order_verify.rs
 
 import ds.id.{fill_bools, set_bool};
-
 import verify.termination.{TerminationCert};
-
 import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
-
 import verify.trace_order_disjoint.{DisjointIndex, RegionWriteKeys, verify_disjoint_write_grounding};
-
 import verify.trace_order_error.{ToValCount, ToValPair, ToVerReadErr, TraceCheckRes, TraceOrderError};
-
 import verify.trace_order_scc_rank.{RankMap, rank_map_get, verify_operand_rank_order};
-
 import verify.trace_order_tier3.{
   GenLagIndex,
   HyperplaneIndex,
@@ -22,13 +16,9 @@ import verify.trace_order_tier3.{
   verify_hyperplane_grounding,
   verify_wave_delay_bound,
 };
-
 import verify.trace_order_types.{GenLagWitness, WaveDelayWitness, check_version_rank_order};
-
 import zir.arr.{get_bool};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank};
-
 import zir.ir.{ZirModule};
 
 /// Verified witness and certificate indices shared by every DDG rank check.

@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs
 
 import intern.interner.{SymId};
-
 import kernel.term.{TermArena, term_alloc_spanned};
-
 import kernel.value_types.{TermId, ValArena, val_int};
-
 import num.int.{int_from_zed};
-
 import resolve.lookup.{resolved_unit_def};
-
 import resolve.model.{DefId, ScopeId};
-
 import span.types.{Span};
-
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.{ElabError};
-
 import check.elab.kernel_bridge.{lower_kexpr_iter};
-
 import check.elab.kernel_bridge_step.{
   KBlockItem,
   KStep,
@@ -36,9 +25,7 @@ import check.elab.kernel_bridge_step.{
   kfresh_sym,
   krollback_scope,
 };
-
 import check.elab.lower_local_decl.indexed.{first_scope_def_in_scope};
-
 import check.elab.lower_local_decl.indexed_kernel_ops.{
   emit_kernel_nested_map_set,
   ensure_local_fn_infos_registered,
@@ -47,13 +34,9 @@ import check.elab.lower_local_decl.indexed_kernel_ops.{
   lower_kernel_range_bounds,
   set_term_at,
 };
-
 import check.elab.lower_local_decl.indexed_ops.{derive_clause_axis_schedule};
-
 import check.elab.lower_local_decl.indexed_sched.{AxisBound};
-
 import check.elab.lower_local_decl.mutual_kernel.{bind_prior_kblock_items};
-
 import check.s4_core.plan_types.{SignedAxisStep};
 
 /// High tag bit identifying synthetic `DefId` kernel symbols (`0x8000_0000`).

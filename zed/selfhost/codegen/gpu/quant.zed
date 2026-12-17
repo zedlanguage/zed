@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/gpu/quant.rs
 
 import codegen.gpu.tiled_plan.{TiledGpuError};
-
 import num.float.{f64_to_bits};
 
 /// Bitmask extracting the 4-bit quantization carrier seed index (`0..=15`).

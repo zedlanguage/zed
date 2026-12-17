@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_lower_par_bool_inline.rs
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   convert_repr_ir,
@@ -12,9 +11,7 @@ import codegen.s3_core.clif_ir.{
   ir_iconst,
   unbox_from_word_ir,
 };
-
 import codegen.ssa_coll.{pack_words_to_slot_ir};
-
 import zir.ir_ops.{ParBoolOp};
 
 /// Returns the C-ABI tag byte for [op] (`0` for `#and`, `1` for `#or`).

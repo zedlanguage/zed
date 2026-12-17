@@ -7,7 +7,6 @@
 //! Rust `BTreeSet<SymId>`. The region atom-set solver of the Rust file lives in `rc_outcomes_sets`.
 
 import ds.bitset.{BitSet, bitset_insert, bitset_remove, bitset_with_capacity};
-
 import ds.graph.{
   DiGraph,
   digraph_builder_add_edge,
@@ -16,23 +15,14 @@ import ds.graph.{
   digraph_reverse,
   digraph_successors,
 };
-
 import ds.id.{NodeId, node_id};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{concat_ints, get_int, sort_dedup_ints};
-
 import zir.ir.{FuncDef, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, NodeKind};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import span.types.{span_synthetic};
 
 /// Possible returned atom tags of a region.

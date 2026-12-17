@@ -30,7 +30,6 @@ import ds.arena.{
   str_arena_try_push,
   str_arena_with_capacity,
 };
-
 import ds.bitset.{
   BitSet,
   BitSetOnes,
@@ -53,7 +52,6 @@ import ds.bitset.{
   bitset_union_with,
   bitset_with_capacity,
 };
-
 import ds.dense_map.{
   DenseMap,
   DenseStrMap,
@@ -78,7 +76,6 @@ import ds.dense_map.{
   dense_str_map_new,
   dense_str_map_remove,
 };
-
 import ds.dom.{
   Dominators,
   dom_children,
@@ -91,9 +88,7 @@ import ds.dom.{
   dom_tree,
   graph_fingerprint,
 };
-
 import ds.dom_frontier.{dom_frontiers};
-
 import ds.error.{
   DsError,
   ds_error_capacity_overflow,
@@ -101,7 +96,6 @@ import ds.error.{
   ds_error_eq,
   ds_error_node_out_of_bounds,
 };
-
 import ds.graph.{
   DiGraph,
   DiGraphBuilder,
@@ -127,7 +121,6 @@ import ds.graph.{
   digraph_try_from_edges,
   max_digraph_nodes,
 };
-
 import ds.id.{
   NodeId,
   node_id,
@@ -140,7 +133,6 @@ import ds.id.{
   u32_id_to_u32,
   u32_max,
 };
-
 import ds.radix.{
   apply_permutation_ints,
   apply_permutation_pairs,
@@ -151,11 +143,8 @@ import ds.radix.{
   radix_sort_pairs_u32,
   radix_sort_pairs_u64,
 };
-
 import ds.scc.{SccResult, scc_component_id, scc_is_dag, tarjan_scc};
-
 import ds.topo.{TopoResult, extract_cycle_witness, topo_sort};
-
 import ds.union_find.{
   UnionFind,
   checked_uf_next_id,
@@ -172,7 +161,6 @@ import ds.union_find.{
   uf_union_changed,
   uf_with_len,
 };
-
 import ds.wto.{
   WtoElem,
   bourdoncle_wto,

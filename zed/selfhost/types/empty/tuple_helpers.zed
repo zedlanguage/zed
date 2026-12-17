@@ -6,15 +6,10 @@
 //! `crates/zed-types/src/empty_tuple.rs`.
 
 import domains.finite_set.{fs_from_vec};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{CarrierMask, carrier_mask_all, carrier_mask_inter, carrier_mask_intersects};
-
 import types.dnf.indices.{push_all_ints};
-
 import types.empty.goal.{GoalNode, GoalPool, PoolGoal, arr_contains_int, goal_alloc, goal_alloc_all};
-
 import types.empty.states.{CoordSpec, NegBox, neg_box_empty, neg_box_new, opt_memo_none};
 
 /// Linear-in-place (`RC=1`) update for `[bool]` arrays.

@@ -4,34 +4,22 @@
 //! Mirrors: crates/zed-check/src/taint/param_flow.rs
 
 import check.shared_s1.arr.{s1_contains_str, s1_int_to_str};
-
 import check.taint.lattice.{taint_lattice_format_set};
-
 import check.taint.lattice_a.{TaintLattice, TaintSet, taint_set_clean};
-
 import check.taint.param_flow_b.{step_loop_flow_stmt};
-
 import check.taint.param_mask.{ParamMask};
-
 import check.taint.sinks_a.{
   TaintSinkRule,
   TaintViolation,
   e_taint_param_violation,
   taint_sink_rule_demands_clean_slot,
 };
-
 import check.taint.transfer_a.{TaintVal, taint_val_effective, taint_val_join};
-
 import diag.model.{diag_error, diag_with_note, diag_with_secondary_label};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
-
 import syntax.ast.ids.{ExprId};
 
 /// Iteratively collects state-field initializers/primed updates and returns from a `loop` body.

@@ -5,25 +5,15 @@
 //! `mop_verify` into one self-certifying native codegen pipeline.
 
 import x64_abi_consts.{ABI};
-
 import bytes_util.{gi};
-
 import elf64.{Elf64Input, compose_units, elf64_emit_object};
-
 import inst.{CC};
-
 import ir.{IR, IrFunc, TY};
-
 import ir_validate.{ir_build_block_map, ir_validate};
-
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK, TIER_V4_PLUS_MASK, isa_o1_tier_doit_probe};
-
 import lower.{UnitImage, lower_plan};
-
 import mop_verify.{VerifyReport, verify_machine_code};
-
 import regalloc.{regalloc_fn};
-
 import samples.{verify_all_opcodes_roundtrip};
 
 /// Pipeline benchmark, error-code, and selftest constants.

@@ -7,9 +7,7 @@
 //! Mirrors: crates/zed-kernel/src/family_stream_step.rs
 
 import intern.interner.{SymId};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_hooks.{
   EvalBreakCursorItemRes,
   EvalBreakOptValRes,
@@ -18,25 +16,15 @@ import kernel.eval_hooks.{
   call_demand_lookup,
   call_ensure_gen_frame,
 };
-
 import kernel.eval_prov.{session_record_discard_prov, session_record_entry_prov_from};
-
 import kernel.eval_state.{EvalSession, session_alloc_val};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{CursorId, CursorNode, StreamCursor, family_get, opt_family_id_some};
-
 import kernel.family_discard.{eval_discard_entry, eval_entry_body};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.fix_tx.{session_cache_discard_entry, session_cache_map_entry, session_in_fix_discovery};
-
 import kernel.keypath.{keypath_from_value};
-
 import kernel.value_types.{FamilyEntry, FamilyId, RecordEntry, ValId, int_range_nth};
-
 import num.int.{int_from_zed};
 
 /// Explicit heap work frame for iterative cursor stepping (`family_stream_step.rs::StepFrame`).

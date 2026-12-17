@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/rt_join_nway.rs
 
 import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms};
-
 import codegen.rt_join_seq.{cmp_words_canon, conv_err_word, extract_sorted_kv_res};
-
 import codegen.s3_core.abi.{AtomTable};
-
 import ds.id.{fill_ints, set_int};
-
 import rt.heap.{heap_release_live};
-
 import rt.heap_raw.{RtHeap};
-
 import rt.objects.{heap_alloc_tuple};
-
 import rt.pmap.{heap_alloc_pmap};
-
 import rt.word.{Word, word_atom, word_unit};
 
 /// Multi-way join mode matching `JoinNWay` flags.

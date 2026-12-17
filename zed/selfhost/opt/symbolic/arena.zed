@@ -13,15 +13,10 @@
 //! per rehash.
 
 import ds.id.{fill_ints, set_int};
-
 import hash.digest.{Digest, digest_zero};
-
 import num.float.{CanonF64};
-
 import num.float32.{CanonF32};
-
 import num.rat.{Rat, rat_one, rat_zero};
-
 import opt.symbolic.arena_node.{
   SymNode,
   compute_node_digest,
@@ -52,11 +47,8 @@ import opt.symbolic.arena_node.{
   sym_node_eq,
   sym_node_hash,
 };
-
 import opt.symbolic.fmt_ops.{f32_one_bits, f64_one_bits};
-
 import opt.symbolic.types.{carrier_bool, carrier_f32, carrier_f64, carrier_int, carrier_rat};
-
 import zir.arr.{get_int};
 
 /// Hash-consed symbolic expression DAG arena with cached carriers and BLAKE3 digests.

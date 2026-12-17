@@ -6,7 +6,6 @@
 //! supporting balanced `A* B` repetitions and allowed LR SCC references.
 
 import ds.id.{set_int};
-
 import syntax.user_grammar.charset.{
   CharSet256,
   charset_empty,
@@ -14,11 +13,8 @@ import syntax.user_grammar.charset.{
   charset_intersects,
   charset_union,
 };
-
 import syntax.user_grammar.ir.{GExprId, spec_child_slice};
-
 import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx, flatten_alt_seq, unwrap_one};
-
 import syntax.user_grammar.verify_rule_index.{rule_index_lookup};
 
 /// Epoch-stamped iterative prefix-free check for [root].

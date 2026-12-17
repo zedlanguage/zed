@@ -3,9 +3,7 @@
 //! Mirrors: crates/zedc/src/diff_commands.rs
 
 import diag.text_util.{str_cmp_bytes};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -17,17 +15,11 @@ import syntax.ast.{
   arena_stmt_count,
   arena_stmt_span,
 };
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId};
-
 import syntax.format.{format_expr};
-
 import zedc.core.text.{sort_strings, str_join};
 
 /// Per-function authority facts extracted purely from a parsed AST.

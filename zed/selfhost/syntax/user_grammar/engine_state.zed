@@ -6,11 +6,8 @@
 //! and event truncation execute in `O(1)` with Perceus `RC=1` in-place reuse.
 
 import intern.interner.{SymId};
-
 import syntax.peg.types.{peg_decode_at};
-
 import syntax.user_grammar.charset.{charset_contains_char, charset_empty};
-
 import syntax.user_grammar.compile_types.{
   CompiledUserGrammar,
   UserClauseId,
@@ -18,7 +15,6 @@ import syntax.user_grammar.compile_types.{
   UserRuleId,
   user_parse_stats_zero,
 };
-
 import syntax.user_grammar.engine_doc.{
   CaptureEvent,
   DiagCollector,
@@ -29,9 +25,7 @@ import syntax.user_grammar.engine_doc.{
   doc_alloc_token_span,
   doc_builder_new,
 };
-
 import syntax.user_grammar.memo.{UserSparseMemo, user_memo_with_input_hint};
-
 import syntax.user_grammar.value.{ParsedField, ParsedNodeUnion, ParsedValueId};
 
 /// Execution phase for an iterative repetition frame.

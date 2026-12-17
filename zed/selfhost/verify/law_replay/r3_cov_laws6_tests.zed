@@ -4,25 +4,15 @@
 //! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws6_tests.rs
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{StringInterner, interner_intern, interner_new};
-
 import span.types.{span_synthetic};
-
 import verify.cert.{LawJust, RewriteStep};
-
 import verify.law_replay.error.{law_replay_context_strict};
-
 import verify.law_replay.incremental.{apply_law_step, incremental_new};
-
 import verify.law_replay.incremental_commit.{commit_batch};
-
 import verify.law_replay.index_batch.{replay_batch_new};
-
 import verify.law_replay.index_emit.{replay_batch_emit_node};
-
 import verify.law_replay.keypath.{emit_site_before};
-
 import verify.law_replay.r3_cov_laws_helpers.{
   bit_if,
   f_arr_int,
@@ -49,13 +39,9 @@ import verify.law_replay.r3_cov_laws_helpers.{
   tb_results,
   try_replay_one_err,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
 
 /// Fixture holding the `v6_ab` module and node IDs for groups A2, B1, and B2 replay checks.

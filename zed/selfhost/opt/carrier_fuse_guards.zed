@@ -9,19 +9,12 @@
 //! Mirrors: crates/zed-opt/src/carrier_fuse/analysis.rs, crates/zed-opt/src/carrier_fuse/hoist.rs.
 
 import ds.id.{fill_ints, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{contains_int, get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ElseArm, NodeKind, PrimOp, id_span_empty, id_span_new};
 
 /// Sentinel index for absent nodes, values, or regions.

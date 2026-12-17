@@ -12,9 +12,7 @@ import nn.{
   silu_f64,
   softmax_rows,
 };
-
 import optim.{AdamWConfig, AdamWState, adamw_step};
-
 import tensor.{Tensor, tensor_from_data};
 
 local empty_t() -> Tensor = Tensor(shape: [], strides: [], offset: 0, data: []);

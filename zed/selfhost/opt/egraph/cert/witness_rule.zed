@@ -12,15 +12,10 @@
 //! `MAX_WITNESS_SEARCH_FRAMES` frames, each $O(p \cdot n)$ for pattern size $p$ and component size $n$.
 
 import opt.egraph.analysis.{RS_TAG};
-
 import opt.egraph.cert.convert.{safety_to_cert};
-
 import opt.egraph.cert.lca.{ProofTreeIndex};
-
 import opt.egraph.cert.types.{CertEmitError, ce_err_ok, ce_err_unknown_rule_id, ce_err_witness_not_found};
-
 import opt.egraph.cert.witness_fold.{anchor_subpaths, raw_child_reps};
-
 import opt.egraph.cert.witness_rule_search.{
   MatchedPat,
   PatSearchFrame,
@@ -28,17 +23,11 @@ import opt.egraph.cert.witness_rule_search.{
   run_pat_search_frame,
   var_index,
 };
-
 import opt.egraph.core.{EGraph};
-
 import opt.egraph.core_ops.{eg_raw_node};
-
 import opt.egraph.node_limits.{eg_err_is_ok};
-
 import opt.egraph.proof_log.{ProofEdge};
-
 import opt.egraph.rules.{EGraphRewriteRule, rule_empty};
-
 import zir.arr.{get_int};
 
 /// Explicit-rule witness plan for one proof edge.

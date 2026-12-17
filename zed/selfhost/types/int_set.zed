@@ -6,7 +6,6 @@
 //! `types.int_set_diff` to avoid circular imports).
 
 import domains.bound.{Bound, bound_cmp, bound_eq, bound_gt, bound_le, bound_lt};
-
 import domains.interval.{Interval, iv_closed};
 
 /// Non-empty closed integer span `[lo, hi]` with invariant `bound_le(lo, hi)`.

@@ -10,9 +10,7 @@ import check.gen.boundary.{
   check_1d_boundary_coverage,
   check_multi_dim_boundaries,
 };
-
 import check.gen.boundary_sym.{SymBoundaryBox, SymReadDemand, check_sym_read_obligation};
-
 import check.gen.boundary_types.{
   Boundary1D,
   ExclusiveArm,
@@ -23,17 +21,11 @@ import check.gen.boundary_types.{
   SymEndpoint,
   sym_ep_const,
 };
-
 import check.gen.checkpoint.{BindingNodeInput, BreakDagInput, BreakNodeInput, compute_break_checkpoints};
-
 import check.gen.disjoint.{PiecewiseWriter, check_piecewise_disjointness, check_piecewise_disjointness_paths};
-
 import check.gen.hyperplane.{solve_hyperplane_wavefront, solve_signed_axis_schedule, verify_normal};
-
 import check.gen.single_write.lattice.{next_write_state};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
 
 /// Probes 1D boundaries, multi-dim boxes, and symbolic UTVPI `#assertEmpty` coverage.

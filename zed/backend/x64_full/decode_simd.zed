@@ -4,11 +4,8 @@
 //! LOC.
 
 import bytes_util.{EXT_OP};
-
 import decode_mem.{DecodeResult, byte_at, decode_mem_op};
-
 import inst.{OP, evex_pred_ok, evex_pred_pack, inst_mem, inst_rr, mk_inst};
-
 import x64_enc_consts.{EVEX, MODRM, OPC_0F, OPC_BMI, OPC_EVEX, OPC_SSE, PFX, REGBITS, VEX, WIDTH};
 
 /// Fixed encoded byte lengths for VEX, EVEX, and SSE SIMD forms.

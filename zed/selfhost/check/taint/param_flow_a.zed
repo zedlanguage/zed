@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/taint/param_flow.rs
 
 import check.taint.param_mask.{ParamMask};
-
 import check.taint.path_map.{path_int_map_merge};
-
 import check.taint.path_map_a.{
   PathIntMap,
   PathStrMap,
@@ -23,11 +21,8 @@ import check.taint.path_map_a.{
   sym_path_starts_with,
   sym_path_tail,
 };
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
 
 /// Reference to parameter `param_idx` (or nested `src_path`) owned by `owner_nid`, carrying any relative

@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/taint/closure_env.rs
 
 import check.taint.call_chains.{CallChainMap, cchain_get_expr_or_def};
-
 import check.taint.closure_env_a.{forward_call_chain_slot, returns_capturing_closure};
-
 import check.taint.closure_env_map.{ClosureEnvMap, ParamFnCall, cenv_get_expr_or_def};
-
 import check.taint.env_arena.{arena_instantiate};
-
 import check.taint.env_arena_a.{
   EnvId,
   MappedArgSlot,
@@ -23,29 +19,17 @@ import check.taint.env_arena_a.{
   env_id_is_empty,
   mapped_arg_slot_plain,
 };
-
 import check.taint.env_arena_b.{arena_merge_opt, arena_project};
-
 import check.taint.field_flow_a.{extract_param_field_access};
-
 import check.taint.outer_calls_b.{forward_outer_slot_call};
-
 import check.taint.param_flow.{ParamFnCallArg};
-
 import check.taint.param_flow_a.{FnParamRetFlow, ParamPathBind};
-
 import check.taint.param_mask.{ParamMask, param_mask_bits, param_mask_is_empty};
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sink_nested.{collect_slot_fn_targets, collect_slot_path_flows, collect_slot_sinks};
-
 import check.taint.sink_val.{push_param_fn_call};
-
 import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective};
-
 import intern.interner.{SymId};
-
 import span.types.{span_synthetic};
 
 /// Forwards a local parameter call into `b.cur_eval_nid`.

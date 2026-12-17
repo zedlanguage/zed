@@ -6,13 +6,9 @@
 //! (`__s1_fnref_<fidx>`) receives a fixed `sym_idx` below `ExtPool`'s runtime symbol base.
 
 import intern.interner.{interner_resolve_or_empty};
-
 import span.types.{span_int_to_dec};
-
 import syntax.ast.{arena_expr};
-
 import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv};
-
 import stage1_driver.types.{FnSig, empty_fn_sig};
 
 /// Planned top-level function-reference wrapper thunk `(orig_fidx, thunk_sym_idx)`.

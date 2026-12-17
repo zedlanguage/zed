@@ -7,23 +7,14 @@
 //! invariants.
 
 import consts.{A64_ENC, A64_OP, A64_REG};
-
 import decode.{decode_word};
-
 import encode.{encode_inst, mk_inst};
-
 import ir.{IrFunc};
-
 import ir_consts.{IR_OP};
-
 import isa_tiers.{append_i, cond_eq, cond_ge, fill_i, gi, set_i};
-
 import lower_ops.{emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
-
 import phi_moves.{ir_op_uses_mask};
-
 import regalloc.{RegAllocResult};
-
 import superopt.{
   A64_LOGIC,
   arm64_encode_add_sub_lsl,

@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/live_eval/interp.rs
 
 import driver.live_eval.cap.{LiveEvalError};
-
 import driver.live_eval.interp_cast_str.{LiveVal};
-
 import driver.live_eval.interp_ctrl.{
   FrameKind,
   InterpFrame,
@@ -16,15 +14,10 @@ import driver.live_eval.interp_ctrl.{
   find_else_handler,
   par_bool_absorbing,
 };
-
 import driver.live_eval.interp_prim.{estimate_live_val_bytes};
-
 import driver.s1_core.text.{dec_str};
-
 import driver.s1_core.types.{StageLimits};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Mutable-by-value state of the iterative ZIR virtual machine.

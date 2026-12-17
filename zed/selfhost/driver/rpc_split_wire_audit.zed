@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-driver/src/rpc_split_wire.rs (`compile_split_partitions`, `check_rpc_cut_boundary`).
 
 import driver.rpc_split.types.{RpcCutPlanSummary, RpcGraphNode, RpcSide, RpcSplitPlan, RpcWireSchemaDigest};
-
 import driver.s2_core.text.{str_contains_substr};
-
 import driver.s2_core.types.{DriverError, OptLevel, SyntaxMode};
-
 import intern.interner.{interner_new};
-
 import span.types.{file_id_new};
-
 import syntax.error.{syntax_error_display};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.parser.{parse_module_with_mode};
 
 /// Compiled client and server partition summary produced from an `RpcSplitPlan`.

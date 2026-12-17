@@ -9,7 +9,6 @@
 //! Mirrors: crates/zed-zir/src/hash/scc_canon.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.scc_canon_frame.{
   SearchFrame,
   empty_search_frame,
@@ -18,7 +17,6 @@ import zir.hash.scc_canon_frame.{
   reorder_after_first,
   search_frame_new,
 };
-
 import zir.hash.scc_canon_search.{
   CanonSearch,
   collapse_twin_cells,
@@ -27,13 +25,9 @@ import zir.hash.scc_canon_search.{
   min_int,
   pop_frame,
 };
-
 import zir.hash.scc_fast.{hash_perm_bodies};
-
 import zir.hash.scc_fast_pure.{emit_orbit_digests};
-
 import zir.hash.scc_part.{partition_equitable_refine};
-
 import zir.hash.scc_part_core.{
   partition_cell_verts,
   partition_from_base_ranks,
@@ -42,15 +36,10 @@ import zir.hash.scc_part_core.{
   partition_undo_mark,
   partition_undo_to,
 };
-
 import zir.hash.scc_types.{PeerGraph, RoundEntry, TiedSccScratch};
-
 import zir.hash_region_state.{RegionHasher};
-
 import ds.union_find.{uf_with_len};
-
 import ds.id.{fill_bools};
-
 import hash.digest.{Digest};
 
 /// Reorders the root frame once, after its first choice, so the first leaf's next vertex is tried second.

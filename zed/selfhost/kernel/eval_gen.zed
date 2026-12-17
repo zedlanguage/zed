@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-kernel/src/eval_gen.rs
 
 import intern.interner.{SymId};
-
 import kernel.analysis_ports.{has_eager_port_push_with_captures};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_fix_gen.{step_apply_fix_gen_frame, step_eval_fix_gen_port};
-
 import kernel.eval_frames.{break_to_frame_result};
-
 import kernel.eval_hooks.{
   EvalBreakFrameRes,
   EvalHooks,
@@ -24,11 +19,8 @@ import kernel.eval_hooks.{
   call_materialize_family_id,
   call_start_fold_closure,
 };
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_current_keypath, session_with_va};
-
 import kernel.eval_types.{FoldOpEval, Frame};
-
 import kernel.family.{
   LazyFamilyNode,
   family_alloc,
@@ -37,17 +29,11 @@ import kernel.family.{
   family_record_origin_keypath,
   opt_fam_map_none,
 };
-
 import kernel.fix_tx.{session_capture_free_vars};
-
 import kernel.lineage.{OptSym, opt_sym_none, opt_sym_some};
-
 import kernel.lineage_hooks.{OptTermId, opt_term_id_none, opt_term_id_some};
-
 import kernel.term.{DiscardMode, FoldOp, FoldPolicy, ReindexWitness, Term, term_get};
-
 import kernel.value_coll_sort.{sort_dedup_records};
-
 import kernel.value_types.{RecordEntry, TermId, ValId, val_family_raw, val_is_atom};
 
 /// Converts a capture `Map(int, ValId)` to canonical sorted `[RecordEntry]` for eager port-push analysis.

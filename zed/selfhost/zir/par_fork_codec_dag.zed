@@ -16,13 +16,9 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u8,
   bin_reader_remaining,
 };
-
 import zir.codec_bin_wire.{write_bytes_prefixed, write_len, write_u32, write_u64};
-
 import zir.error.{CodecError};
-
 import zir.ir.{ZirModule};
-
 import zir.par_fork.{
   DagChunkEdge,
   DagChunkMeta,
@@ -34,7 +30,6 @@ import zir.par_fork.{
   fork_mode_to_tag,
   work_quantum_zero,
 };
-
 import zir.par_fork_codec_bin.{
   decode_par_fork_plan_impl,
   encode_par_fork_plan_impl,

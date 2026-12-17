@@ -7,31 +7,18 @@
 //! Mirrors: crates/zed-kernel/src/family_fold.rs
 
 import intern.interner.{SymId};
-
 import kernel.eval_hooks.{EvalBreakUnitRes, EvalBreakValRes, EvalHooks, call_materialize_family_id};
-
 import kernel.eval_prov.{session_record_reindex_prov};
-
 import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
-
 import kernel.eval_types.{EvalBreak};
-
 import kernel.family.{family_get, family_is_unbounded, opt_family_id_some};
-
 import kernel.family_discard.{eval_entry_body};
-
 import kernel.family_mat.{normalize_key_if_lazy};
-
 import kernel.family_ops.{FlatKeyPathEntry, cut_unbound_keypath, flatten_keypaths};
-
 import kernel.family_trie.{KpTrie, kp_trie_insert, kp_trie_new, kp_trie_to_entries};
-
 import kernel.fix_tx.{session_cache_reindex_map, session_in_fix_discovery};
-
 import kernel.lineage.{OptSym};
-
 import kernel.lineage_hooks.{OptTermId};
-
 import kernel.value_types.{FamilyId, RecordEntry, TermId, ValId, val_get};
 
 /// Processes one flattened `(path, leaf)` entry during [ensure_reindex_materialized].

@@ -8,29 +8,17 @@
 //! `zir.layout.cosize` so the entire `zir.layout` module graph remains strictly acyclic.
 
 import zir.layout.combinators.{zipped_divide};
-
 import zir.layout.combinators_compose.{map_mode_leaves_iter};
-
 import zir.layout.core.{ZirLayout, zir_layout_is_affine, zir_layout_new};
-
 import zir.layout.cosize.{compute_cosize_from_leaves};
-
 import zir.layout.dim.{LayoutDim, layout_dim_is_zero, layout_dim_one, layout_dim_show, layout_dim_zero};
-
 import zir.layout.dim_arith.{layout_dim_div_exact, layout_dim_mul};
-
 import zir.layout.error.{LayoutError};
-
 import zir.layout.eval.{FlatLeaf, flatten_leaves};
-
 import zir.layout.mode.{LayoutMode, layout_mode_leaf, layout_mode_name, top_level_modes, wrap_mode_group};
-
 import zir.layout.swizzle.{layout_swizzle_is_affine};
-
 import zir.layout.witness.{validate_layout_structure};
-
 import ds.id.{fill_bools, set_bool};
-
 import num.error.{int_dec_str};
 
 /// Sentinel [LayoutMode] for total array defaults.

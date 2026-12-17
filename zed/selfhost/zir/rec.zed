@@ -9,21 +9,15 @@
 //! evaluator lives in `zir.rec.eval`; plan validation lives in `zir.rec_validate`.
 
 import zir.error.{ZirError};
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule};
-
 import zir.rec.hash.{
   compute_euler_lowered_digest,
   compute_euler_plan_digest,
   rec_module_call_graph_is_acyclic,
 };
-
 import zir.rec.lower.{emit_euler_module};
-
 import zir.rec.types.{
   EulerLoweredIr,
   EulerTourPlan,
@@ -32,11 +26,8 @@ import zir.rec.types.{
   ZirRecMapOp,
   stack_bound_constant_euler,
 };
-
 import zir.rec_validate.{validate_euler_plan};
-
 import zir.validate.{validate_module};
-
 import intern.interner.{StringInterner};
 
 /// Validates [op] and builds a content-addressed fold plan, or a fused map-fold plan when `fused_map_params`

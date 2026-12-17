@@ -1,11 +1,8 @@
 //! Round-8 `@cryptosafe` constant-time exploit probe helpers for `zed/backend/wasm_full/` (`PortCaps = []`).
 
 import consts.{WASM_ALIGN, WASM_FLAGS, WASM_OP, WASM_TY, WASM_VAL};
-
 import opcodes_ext.{GC_OP, MISC_OP};
-
 import leb128.{append_bytes};
-
 import sections.{
   VAL_F64,
   VAL_I32,
@@ -21,7 +18,6 @@ import sections.{
   validate_core_module,
   wasm_core_header,
 };
-
 import validate_ct.{verify_wasm_module_ct};
 
 local mk_ct_mod(params: [int], res: [int], body: [int], with_mem: bool, with_glob: bool) -> [int] {

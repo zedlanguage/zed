@@ -1,7 +1,6 @@
 //! Mirrors: crates/zed-rt/src/heartbeat_clock.rs
 
 import rt.heartbeat_deque.{DequeErr, empty_deque_err, is_power_of_two, min_deque_capacity};
-
 import rt.word_atoms.{u64_max};
 
 /// Hard upper bound on worker threads per `HeartbeatScheduler` (`256`).

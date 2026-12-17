@@ -7,17 +7,11 @@
 //! cycles, so the struct lives in this leaf unit.
 
 import zir.ir.{ZirModule};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_outcomes_types.{ModuleOutcomes};
-
 import zir.rc_reuse.layout.{ReuseLayout};
-
 import zir.rc_verify.base.{VerifyExt};
-
 import zir.rc_verify.indep_liveness.{IndepLiveness};
 
 /// Inputs of one `verify_rc_balance` run.

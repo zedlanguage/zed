@@ -8,7 +8,6 @@
 //! Mirrors: crates/zed-kernel/src/prim_str_ext.rs
 
 import intern.unicode_case.{utf8_decode_scalars};
-
 import kernel.coll_store.{
   CollRes,
   CollStore,
@@ -20,15 +19,10 @@ import kernel.coll_store.{
   coll_store_val_pvec,
   materialize_seq_to_family,
 };
-
 import kernel.error.{BuiltinAtoms, KernelError, ValRes};
-
 import kernel.pseq.{pseq_build_from_vec};
-
 import kernel.term_prim.{Prim};
-
 import kernel.unicode_norm.{normalize_str};
-
 import kernel.value_types.{ValArena, ValId, val_get, val_i64, val_is_atom, val_str};
 
 /// Returns `true` when [vid] holds a `Value::Str`.

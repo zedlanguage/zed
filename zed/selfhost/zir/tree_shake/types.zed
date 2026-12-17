@@ -5,11 +5,8 @@
 //! Kept as an acyclic leaf module so the reachability, table, and rebuild modules can share these types.
 
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.arr.{OptInt};
 
 /// Root-set selection policy for post-specialization IR tree-shaking.

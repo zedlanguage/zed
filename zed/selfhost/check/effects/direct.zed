@@ -9,9 +9,7 @@ import check.effects.direct_pure.{
   is_known_pure_record_type,
   is_pure_hof_combinator,
 };
-
 import check.effects.graph_types.{GraphBuild, gb_classify_ast_type_is_port_struct};
-
 import check.effects.port_policy.{
   DirectEffectDetail,
   detail_pure,
@@ -20,23 +18,14 @@ import check.effects.port_policy.{
   detail_writes_non_keypath,
   is_clock_name,
 };
-
 import check.effects.types.{ExternalEffects, eff_from_port_direction};
-
 import check.effects.walk.{is_primed_loop_push};
-
 import check.s3_core.env.{check_env_expr_ty, rv_def, rv_expr_resolution};
-
 import check.s3_core.ports_types.{PortDirection};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl.{PushTarget};
-
 import syntax.ast.ids.{ExprId, TypeId};
 
 /// Classifies an AST type annotation as external port struct (`true`), pure record (`false`), or `#none`.

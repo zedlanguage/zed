@@ -4,45 +4,25 @@
 //! Mirrors: crates/zed-check/src/match_or.rs
 
 import check.match_pat.{LoweredArmPat};
-
 import check.match_repairs.{synthesize_guarded_or_split_repair};
-
 import check.s5b_core.diag_helpers.{e_unreachable_arm};
-
 import check.s5b_core.env.{TypeEnv, env_push_diag, map_push_tid};
-
 import diag.model.{diag_error, diag_with_repair, diag_with_secondary_label};
-
 import diag.repair.{RepairOption, repair_single};
-
 import ds.id.{int_to_str};
-
 import intern.interner.{StringInterner, SymId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_pat, arena_pat_span};
-
 import syntax.ast.expr_ops.{MatchArm};
-
 import syntax.ast.ids.{PatId};
-
 import syntax.ast.ty_pat.{PatField};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_inter, ty_union};
-
 import types.empty.{is_empty};
-
 import types.error.{refusal_display};
-
 import types.union.pat.{PatArena, pat_types};
-
 import types.union.tracker_state.{ArmResidueSnapshot};
-
 import types.union_tracker.{tracker_check_arm, tracker_check_or_alt_reachable, tracker_new};
-
 import types.union_witness.{find_witness, format_witness};
 
 /// Diagnostic code for overlapping guarded or-pattern alternatives with binders.

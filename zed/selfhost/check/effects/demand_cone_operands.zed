@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone_eval.rs
 
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.ast.remap.{remap_child_exprs};
 
 /// Returns the receiver expression for port member/method/index operations.

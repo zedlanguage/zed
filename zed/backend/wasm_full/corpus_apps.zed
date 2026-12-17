@@ -6,23 +6,14 @@
 //!   `i8x16.swizzle` dot-product kernel, with pure-Zed reference oracles.
 
 import corpus_dp.{corpus_dp_self_check};
-
 import corpus_fft.{corpus_fft_self_check};
-
 import leb128.{get_byte, leb128_self_check};
-
 import lower.{lower_zir_module};
-
 import lower_demos.{lower_self_check};
-
 import lower_ir.{ZIR_OP, ZirModule, zb_finish, zb_new, zb_op2, zb_push_code};
-
 import sections.{VAL_I32, VAL_I64, is_valid_utf8_bytes, sections_self_check, validate_core_module};
-
 import simd128.{emit_simd_i4_dot_module, simd128_self_check};
-
 import wasip2.{wasip2_self_check};
-
 import wasmgc.{wasmgc_self_check};
 
 /// Pure-Zed reference oracle for Corpus App 3A: exact JSON-escaped byte length for UTF-8 [bytes], returning

@@ -4,37 +4,21 @@
 //! Mirrors: crates/zed-check/src/quant/ast_check.rs
 
 import check.quant.ast_call_a.{FnQuantSig, QuantWalkCtx, quant_spec_of};
-
 import check.quant.ast_walk.{check_quant_expr_tree};
-
 import check.quant.fixed_lower.{lower_fixed_body_dag};
-
 import check.quant.fixed_site.{check_fixed_site, unwrap_annots};
-
 import check.quant.guard_a.{QuantCheckReport, check_quant_assign_or_call_compat};
-
 import check.quant.parse_ty.{QuantCarrierType, parse_ast_quant_or_fixed_type};
-
 import check.shared_s1.arr.{s1_set_bool};
-
 import check.shared_s1.effects.{DeadBranchTable};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_decl_def, typed_def_ty};
-
 import intern.interner.{StringInterner, SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId, arena_get};
 
 /// Local alias for AST `TypeId`.

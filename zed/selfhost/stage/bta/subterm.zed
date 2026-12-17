@@ -4,23 +4,14 @@
 //! Mirrors: crates/zed-stage/src/bta/subterm.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.model.{DiagDoc, diag_error, diag_with_note};
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import stage.bta.types.{BtaError, NonSubtermErrorInfo};
-
 import stage.core_arr.{sat_add_u64};
-
 import stage.core_types.{StageLimits};
-
 import types.arena_node.{TypeArena, TypeId, TypeNode, arena_get, arena_unfolded_mu};
-
 import types.mu.unfold.{unfold_head};
-
 import types.print.{format_type};
 
 /// Diagnostic code emitted for growing recursive introspective generic instantiations.

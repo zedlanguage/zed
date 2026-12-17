@@ -7,15 +7,10 @@
 //! backed by `verify.law_replay.incremental_validate_ops`.
 
 import ds.id.{u32_max};
-
 import num.int.{I64_MAX};
-
 import verify.cert.{DomainFactKind, LinearWitness, RewriteStep};
-
 import verify.codec_int.{arr_is_strictly_ascending};
-
 import verify.domain_fact.{DomainFactRes, verify_domain_fact_nodes};
-
 import verify.law_replay.btree_seq.{
   Fenwick,
   fenwick_find,
@@ -24,11 +19,8 @@ import verify.law_replay.btree_seq.{
   region_node_tree_nth,
   region_node_tree_rank_of,
 };
-
 import verify.law_replay.btree_seq_types.{RegionNodeTree};
-
 import verify.law_replay.error.{LawReplayError};
-
 import verify.law_replay.incremental_validate_ops.{
   MatchedSortEntry,
   default_sort_entry,
@@ -40,15 +32,10 @@ import verify.law_replay.incremental_validate_ops.{
   validate_emitted_node_core,
   validate_tier1_dirty_users,
 };
-
 import verify.law_replay.keypath.{node_inputs_arr};
-
 import zir.arr.{get_int};
-
 import zir.error.{ZirError};
-
 import zir.hash.util.{default_node, default_region, default_value_def};
-
 import zir.ir.{ZirModule};
 
 /// Translated matched node list pairing compact IDs, physical `NodeId`s, and per-region ranks.

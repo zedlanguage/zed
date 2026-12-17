@@ -4,17 +4,11 @@
 //! Mirrors: crates/zed-stage/src/decides_wire/register.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import diag.model.{DiagDoc, diag_error};
-
 import hash.digest.{Digest, digest_zero};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_intern, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import stage.decides.{DecidesId};
-
 import stage.decides.registry.{
   CommMonoidSortKind,
   DecidesNormalizerKind,
@@ -25,7 +19,6 @@ import stage.decides.registry.{
   decides_registry_get,
   decides_registry_register,
 };
-
 import stage.p2_core.check_types.{
   CheckerStageProfile,
   ExpandedTheory,
@@ -35,18 +28,14 @@ import stage.p2_core.check_types.{
   TheoryLaw,
   external_effects_pure,
 };
-
 import verify.proof_kernel.check.{proof_kernel_verify};
-
 import verify.proof_kernel.context.{
   LawContext,
   law_context_bind_reflect_proc,
   law_context_register_axiom,
   law_context_register_theorem,
 };
-
 import verify.proof_kernel.expr.{expr_call, expr_implies, expr_var};
-
 import verify.proof_kernel.term.{LawId, ReflectProc, UseTerm};
 
 /// Permanent diagnostic code when `@decides` violates checker-stage rules.

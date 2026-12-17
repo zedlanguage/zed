@@ -7,11 +7,8 @@
 //! structurally narrow failure variants they can raise (each a subtype of the `zir.ml_kernel` error union).
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{FuncId, NodeId, ValueId};
 
 /// Digest tag for [ReduceFusionPlan] (`0xA2`).

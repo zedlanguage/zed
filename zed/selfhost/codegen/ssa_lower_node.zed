@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_lower.rs
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
-
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -13,33 +12,19 @@ import codegen.s3_core.clif_ir.{
   ir_seal_block,
   ir_switch_to_block,
 };
-
 import codegen.s3_core.error.{CodegenError};
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_node, module_opt_plan_repr};
-
 import codegen.s3_core.zir_nav.{s3_else_arms, s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
-
 import codegen.ssa_ctrl.{emit_direct_apply, emit_else_dispatch, emit_gamma_skeleton, emit_theta_skeleton};
-
 import codegen.ssa_lower_ext.{LowerExtState, lower_lambda_node};
-
 import codegen.ssa_lower_frame.{emit_box_alloc_zeroed, emit_write_hole_slot};
-
 import codegen.ssa_lower_fuel.ledger.{FuelRcLedger, fuel_rc_ledger_after_node, fuel_rc_ledger_before_node};
-
 import codegen.ssa_lower_par_bool.{ParBoolLowerState, emit_par_bool_dispatch};
-
 import codegen.ssa_ports.{emit_port_call};
-
 import codegen.ssa_prim.{emit_const, emit_const_scalar, emit_prim};
-
 import codegen.ssa_share.{ShareLowerIndex, emit_node_promotions};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Unpacks raw entry block parameter registers (starting at slot 1 after `ctx`) into [SsaVal]s.

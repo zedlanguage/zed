@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-check/src/coll_corpus/facets_peek.rs
 
 import check.coll_seq.{classify_homogeneous_coll_union, require_finite};
-
 import check.env.{type_env_effective_type, type_env_lookup_scope_sym};
-
 import check.order.check_helpers.{extract_order_coll_shape};
-
 import check.s3_core.coll_shape.{join_morphism_union};
-
 import check.s5a_core.types.{TypeEnv};
-
 import domains.interval.{iv_at_least};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{
   arena_array,
   arena_atom,
@@ -35,13 +24,9 @@ import types.arena_ctors.{
   arena_set,
   arena_tuple,
 };
-
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_union};
-
 import types.arena_ops_inter.{arena_record};
-
 import types.atoms.{extract_atoms, without_atoms};
 
 /// ASCII byte for lowercase `'f'`.

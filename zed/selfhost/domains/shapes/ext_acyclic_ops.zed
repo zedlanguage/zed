@@ -20,11 +20,8 @@ import domains.shapes.ext_dom.{
   iv_top,
   refusal_coupled_dense,
 };
-
 import domains.shapes.ext_dom_int.{CmpOp, LinearConstraint, LinearTerm, VarId};
-
 import domains.units.ext_intern.{uf_new, uf_union};
-
 import domains.units.ext_rat.{
   Rat,
   rat_add,

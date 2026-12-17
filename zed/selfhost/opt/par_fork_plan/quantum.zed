@@ -10,11 +10,8 @@
 //! - [classify_fork_mode] forbids `#guarded` dynamic fork guards inside `@cryptosafe`.
 
 import ds.id.{iota_ints};
-
 import intern.interner.{sym_id};
-
 import opt.par_fork_plan.quantum_order.{pf_empty_func, pf_empty_node, pf_empty_region, region_postorder};
-
 import opt.par_fork_plan.types.{
   ParBoolFilterPlan,
   PlanWorkQuantum,
@@ -26,17 +23,11 @@ import opt.par_fork_plan.types.{
   wq_saturating_add,
   wq_zero,
 };
-
 import span.types.{u32_max};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.facts.{CostHint};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, ForkMode, IdSpan, NodeKind, OptRegionId, PrimOp};
-
 import zir.par_fork.{WorkQuantum};
 
 /// Fallback direct-call quantum when a callee function or body region is absent.

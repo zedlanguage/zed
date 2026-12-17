@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/witness/domain.rs
 
 import check.witness.types_ctx.{WitnessContext};
-
 import domains.injective.types.{KeyDomain, WitnessVal};
-
 import domains.injective.types_ops.{opt_rat_none};
-
 import domains.product.{IntDomain, idom_contains, idom_join};
-
 import domains.shapes.ext_dom_int as ext_int;
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
 /// Converts `domains.product.IntDomain` into `domains.shapes.ext_dom_int.IntDomain` for `KeyDomain`.

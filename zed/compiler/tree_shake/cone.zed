@@ -6,7 +6,6 @@
 //! functions and dead `@equivalent` arms are never scanned or allocated over.
 
 import libzed.core.ds as lds;
-
 import tree_shake.model.{
   TsConeResult,
   TsModule,

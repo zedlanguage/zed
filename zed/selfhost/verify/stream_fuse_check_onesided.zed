@@ -7,7 +7,6 @@
 //! single-use `IdentityKey` left `Arrangement` in the same region, wave scope, and order).
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import verify.stream_fuse_check_types.{
   OptStageId,
   ReplayPlanRes,
@@ -18,11 +17,8 @@ import verify.stream_fuse_check_types.{
   stream_fuse_step_default,
   stream_stage_default,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.stream_ir.{StageJoinInfo, StreamPlan, StreamStage, StreamStageKind, stage_use_counts};
-
 import zir.stream_ir_ops.{stream_effect_is_impure};
 
 /// Shared verification context for Phase-2 one-sided join lowering.

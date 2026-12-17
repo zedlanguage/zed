@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-check/src/elab/call_reorder.rs
 
 import kernel.value_types.{TermId};
-
 import zir.ir_ids.{ValueId};
-
 import check.s4_core.check_types.{AtomBubblePolicy};
-
 import check.s4_core.util.{get_int_or, set_int_at};
 
 /// Scatters ZIR `args` according to [perm] (`written_idx -> formal_slot`).

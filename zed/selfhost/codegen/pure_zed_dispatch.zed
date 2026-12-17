@@ -2,17 +2,11 @@
 //! `match_switch`, `intrinsics`, and 6-tier `interval_set` inside `zed/selfhost/codegen/`.
 
 import codegen.intrinsics.{build_x86_isa_flags, effective_intrinsic_lowering};
-
 import codegen.intrinsics_emit.dispatch.{TierVariantIndex, plan_tier_dispatcher, tier_variant_index_build};
-
 import codegen.match_gen.{analyze_module_switch_plans, should_use_br_table};
-
 import codegen.match_gen.interval_set.{emit_test_interval_set_ssa, eval_interval_set_plan};
-
 import codegen.match_gen.lut.{max_lut_span, min_lut_cases};
-
 import codegen.proof_opts.{analyze_module_opts};
-
 import codegen.pure_zed_bridge.{
   Arm64BridgeIrFunc,
   GpuCudaBridgeSpec,
@@ -24,31 +18,20 @@ import codegen.pure_zed_bridge.{
   lower_zir_func_to_x64_bridge,
   plan_gpu_bridge_specs,
 };
-
 import codegen.s2_core.clif.{clif_func_new, clif_module_new};
-
 import codegen.strategy.profiles.{target_profile};
-
 import codegen.strategy.pure_zed.{
   pure_zed_cryptosafe_pipeline,
   pure_zed_default_pipeline,
   validate_pure_zed_custom_plan,
 };
-
 import codegen.strategy.targets.{TargetKind};
-
 import hash.digest.{Digest};
-
 import zir.interval_set.{TestIntervalSetSpec, test_interval_set_classify_strategy};
-
 import zir.intrinsics.{cpu_feat_x86_v3_plus};
-
 import zir.intrinsics_tiers.{CpuTierSpec, TargetArch};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_model.{ModuleRcPlan};
 
 /// Pure-Zed target backend selector (`zed/backend/{x64_full,arm64_full,wasm_full,gpu_full}/`).

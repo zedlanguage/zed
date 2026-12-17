@@ -2,9 +2,7 @@
 //! (`cli.args_parse`, `types.bimap`, `types.numeric_family`).
 
 import cli.args_parse.{parse_test_args};
-
 import types.bimap.{bimap_is_empty};
-
 import types.numeric_family.{physical_unit_compatible};
 
 /// Benchmark sizing constants.

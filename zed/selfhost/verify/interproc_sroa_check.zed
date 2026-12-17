@@ -7,21 +7,13 @@
 //! Strictly TCB-isolated: depends only on `hash`, `intern`, `verify.grade`, and `zir`.
 
 import hash.digest.{Digest, digest_eq};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import verify.grade.{Grade};
-
 import zir.error.{ZirError};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule, zir_is_cryptosafe_func, zir_is_memoized_func};
-
 import zir.ir_ids.{FuncId};
-
 import zir.validate.{validate_module};
 
 /// Domain-separation version tag for [InterprocSroaCert] BLAKE3 commitments.

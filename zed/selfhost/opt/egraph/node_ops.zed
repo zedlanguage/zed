@@ -11,17 +11,11 @@
 //! an `AcMulti` of arity $a$.
 
 import ds.id.{ints_eq};
-
 import ds.union_find.{UnionFind, uf_find, uf_find_immutable};
-
 import num.error.{ord_to_int};
-
 import num.int.{int_to_zed};
-
 import num.rat.{rat_cmp, rat_eq};
-
 import opt.egraph.node.{ENODE_TAG, ENode};
-
 import opt.egraph.node_limits.{
   EGraphError,
   EGraphLimits,
@@ -29,7 +23,6 @@ import opt.egraph.node_limits.{
   eg_err_invalid_limits,
   eg_err_ok,
 };
-
 import zir.arr.{get_int, sort_ints};
 
 /// 30-bit inline hash mask (`2^30 - 1`).

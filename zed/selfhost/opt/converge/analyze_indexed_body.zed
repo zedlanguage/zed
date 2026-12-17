@@ -8,7 +8,6 @@
 //! - `#mapGet` reads are accepted only bare or guarded by `#notFound`.
 
 import opt.converge.analyze_parent_env.{resolve_child_val};
-
 import opt.converge.analyze_util.{
   def_of,
   map_call_args_to_slots,
@@ -20,17 +19,11 @@ import opt.converge.analyze_util.{
   resolve_in_region,
   single_result,
 };
-
 import opt.converge.types.{ArgSlot, ModuleSummary};
-
 import opt.laws.op_mask.{default_else_arm, else_arms_arr, region_slice_arr};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.util.{default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{ElseArm};
 
 /// Unpacked `#mapGet` lookup (either bare or guarded by `#elseHandle(#notFound)`).

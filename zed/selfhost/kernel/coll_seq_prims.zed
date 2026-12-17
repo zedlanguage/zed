@@ -16,17 +16,11 @@ import kernel.coll_store.{
   coll_store_pvec_root,
   coll_store_val_pvec,
 };
-
 import kernel.error.{BuiltinAtoms, KernelError};
-
 import kernel.pseq.{pseq_build_from_vec, pseq_concat, pseq_len, pseq_pop, pseq_push, pseq_set, pseq_slice};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_types.{ValArena, ValId, val_atom, val_get, val_i64, val_is_atom, val_tuple};
-
 import num.int.{Int, int_is_negative};
-
 import num.int.convert.{int_to_i64};
 
 /// Result of resolving or materializing a persistent sequence root inside [CollStore].

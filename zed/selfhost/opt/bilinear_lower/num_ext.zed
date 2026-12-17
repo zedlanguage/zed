@@ -10,9 +10,7 @@
 //! - [int_coprime_u64] matches Rust `required_scale.to_u64().is_some_and(|d| gcd_u64(modulus, d) == 1)`.
 
 import num.rat.{Rat, rat_div};
-
 import verify.codec_int.{int_bit_len, int_div_floor, int_gcd, rat_cmp_int, rat_from_zed, rat_max, rat_min};
-
 import verify.fptaylor.model.{OptRat};
 
 /// Returns the canonical unsigned 64-bit maximum `u64::MAX = 2^64 - 1`.

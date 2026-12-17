@@ -7,23 +7,14 @@
 //! Mirrors: crates/zed-zir/src/codec_bin_dec_reader.rs
 
 import zir.error.{CodecError};
-
 import zir.facts.{OptInt};
-
 import zir.ir_ops.{ConstVal};
-
 import ds.id.{reverse_ints};
-
 import intern.interner.{SymId, sym_id};
-
 import num.float.{canon_f64_from_bits};
-
 import num.float32.{canon_f32_from_bits};
-
 import span.types.{Span, byte_pos_new, file_id_new, span_new, span_synthetic};
-
 import zir.arr.{slice_ints};
-
 import zir.bytes.{
   byte_list_to_str,
   int_from_signed_bytes_be,

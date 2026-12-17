@@ -9,15 +9,10 @@
 //! is derived separately from the planner's.
 
 import zir.facts.{EdgeFact, ZirType};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.rc_reuse.layout.{ReuseLayout};
-
 import zir.arr.{concat_ints, get_int};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Tests whether [nid] is a range constructor (Rust `is_range_ctor`).

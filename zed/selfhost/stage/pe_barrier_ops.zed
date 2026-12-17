@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-stage/src/pe_barrier.rs (internal `PeBarrierScheduler` transition helpers).
 
 import ds.id as dsid;
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.dag_cycle.{extract_once_cycle_witnesses};
-
 import stage.p2_core.arr.{HeapItem, min_heap_push_item};
-
 import stage.p2_core.dag_types.{
   CompileDag,
   CompileNodeId,

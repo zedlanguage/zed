@@ -5,9 +5,7 @@
 //! UTF-8 scalar boundaries and never trap.
 
 import span.line_index.{LineIndex};
-
 import span.types.{BytePos, FileId, LineCol, Span};
-
 import span.utf8.{clamp_byte_pos, is_char_boundary, is_utf8_cont_byte};
 
 /// Returns `true` when [idx] lies on a UTF-8 scalar boundary inside raw UTF-8 buffer [bs] in $O(1)$ time.

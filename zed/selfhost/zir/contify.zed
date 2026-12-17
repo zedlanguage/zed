@@ -13,17 +13,11 @@
 //! `zir.contify_types` and their accessors in `zir.contify_types_ops`.
 
 import zir.contify_dom.{plan_contification};
-
 import zir.contify_flow.{analyze_flow};
-
 import zir.contify_rewrite.{rewrite_module};
-
 import zir.contify_types.{ContifyPlan, ContifyStats, PlannedContify};
-
 import zir.error.{ZirError};
-
 import zir.ir.{ZirModule};
-
 import zir.validate.{validate_module};
 
 /// Analyzes [m] with Fluet-Weeks dominator contification and returns the [ContifyPlan] without changing [m].

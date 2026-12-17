@@ -3,11 +3,8 @@
 //! static/ETag/gzip dispatch (`zed/lib/net/server_parity.zed`, `PortCaps = []`).
 
 import net.http1.{http1_parse_pipeline, http1_serialize_response};
-
 import net.http_types.{HttpRequestView, http_append_bytes, http_str_bytes};
-
 import net.router.{Router, StaticEntry, router_add, static_etag};
-
 import net.server_conn.{
   HTTP_CODE,
   conn_buffered_bytes,

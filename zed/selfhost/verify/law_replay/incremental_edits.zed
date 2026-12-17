@@ -7,9 +7,7 @@
 //! helpers from `verify.law_replay.incremental_edits_tables`.
 
 import ds.id.{set_bool, set_int};
-
 import hash.digest.{Digest};
-
 import verify.law_replay.btree_seq.{
   fenwick_add,
   region_node_tree_collect_region,
@@ -17,7 +15,6 @@ import verify.law_replay.btree_seq.{
   region_node_tree_is_live,
   region_node_tree_remove,
 };
-
 import verify.law_replay.incremental_edits_ops.{
   grow_tables_for_emitted,
   mark_region_nodes_mutated,
@@ -25,7 +22,6 @@ import verify.law_replay.incremental_edits_ops.{
   rewrite_node_users,
   rewrite_region_results,
 };
-
 import verify.law_replay.incremental_edits_tables.{
   BfsRegionsOut,
   UseAndCallTables,
@@ -35,36 +31,23 @@ import verify.law_replay.incremental_edits_tables.{
   in_region_producer,
   remove_unreached,
 };
-
 import verify.law_replay.incremental_hash.{get_opt_digest};
-
 import verify.law_replay.incremental_hash_types.{DigestMultiset};
-
 import verify.law_replay.incremental_state.{IncrementalReplayState, incremental_state_sync_dirty_regions};
-
 import verify.law_replay.incremental_state_arr.{update_region_unreached};
-
 import verify.law_replay.index_batch.{ReplayBatch};
-
 import verify.law_replay.index_core.{replay_index_use_count};
-
 import verify.law_replay.index_emit.{set_region_slot};
-
 import verify.law_replay.keypath.{
   default_remap_info,
   node_inputs_arr,
   node_outputs_arr,
   purity_cache_update_node_purity,
 };
-
 import verify.law_replay.purity_classify.{node_pure_total_with_table};
-
 import zir.arr.{get_int};
-
 import zir.error.{ZirError};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{ZirModule};
 
 /// Result returned by [apply_in_place_edits] carrying updated replay state and dirty nodes.

@@ -12,20 +12,15 @@ import corpus_apps.{
   ref_json_escape_len,
   wasm_full_self_check,
 };
-
 import corpus_dp.{
   emit_corpus_knapsack_wasmgc_module,
   emit_corpus_shortest_path_module,
   ref_knapsack_dp,
   ref_shortest_path_dp,
 };
-
 import corpus_fft.{emit_corpus_fft_module, ref_ntt8_spectral};
-
 import cr4_probes.{emit_cr4_call_indirect_demo, emit_cr4_poly_stack_demo, verify_wasm_cr4_sweep};
-
 import r8_probes.{emit_r8_bulk_mem_ct_demo, emit_r8_invalid_wasm, verify_wasm_r8_sweep};
-
 import leb128.{
   append_bytes,
   decode_sleb32,
@@ -40,13 +35,9 @@ import leb128.{
   wasm_lookup_opcode_meta,
   wasm_lookup_valtype_bytes,
 };
-
 import lower.{lower_bench_zir_module, lower_zir_module};
-
 import consts.{WASM_SEC, WASM_VAL};
-
 import lower_ir.{ZIR_OP, ZirFunc, ZirModule};
-
 import lower_demos.{
   emit_lower_br_table_module,
   emit_lower_cryptosafe_select_module,
@@ -55,9 +46,7 @@ import lower_demos.{
   emit_lower_str_text_module,
   emit_lower_tail_call_module,
 };
-
 import sections.{WasmModErr, validate_core_module, wasm_core_header};
-
 import simd128.{
   emit_i8x16_shuffle,
   emit_simd_f64x2_arith_module,
@@ -65,7 +54,6 @@ import simd128.{
   emit_simd_t158_dot_module,
   emit_v128_const,
 };
-
 import wasip2.{
   CompErr,
   check_wasip2_grant,
@@ -74,9 +62,7 @@ import wasip2.{
   validate_component_binary,
   wrap_core_module_as_component,
 };
-
 import superopt_peephole.{superopt_zir_module, wasm_superopt_simd128_gated};
-
 import wasmgc.{emit_wasmgc_full_demo_module, wasmgc_bench_emit_structs};
 
 /// Encodes `u32` as canonical ULEB128 (`#lebBoundsError` if out of range).

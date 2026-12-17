@@ -4,7 +4,6 @@
 //! checks and zero native recursion on AST depth.
 
 import verify.proof_kernel.decode_val.{read_binop, read_unop, read_val};
-
 import verify.proof_kernel.expr.{
   BinOp,
   CallExpr,
@@ -16,11 +15,8 @@ import verify.proof_kernel.expr.{
   expr_let,
   expr_unary,
 };
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{Reader, reader_byte, reader_count_min, reader_u32v};
-
 import intern.interner.{SymId};
 
 /// Pair returned when decoding one [ProofExpr] from a [Reader].

@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-codegen/src/ffi_call/seal.rs
 
 import codegen.ffi_call.error.{FfiCallError};
-
 import codegen.ffi_call.seal_paths.{audit_rpath_list};
-
 import codegen.s1_core.str_util.{sort_dedup_strs, str_contains, str_starts_with};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
 
 /// Framed BLAKE3 domain tag for [compute_sealed_boundary_digest].

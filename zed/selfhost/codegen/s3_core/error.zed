@@ -1,21 +1,13 @@
 //! Shared codegen error union and formatting helpers for `zed/selfhost/codegen/` Shard 3.
 
 import intern.interner.{SymId};
-
 import num.error.{int_dec_str};
-
 import zir.error.{ZirError};
-
 import zir.error_show.{zir_error_show};
-
 import zir.ir.{func_id_show};
-
 import zir.ir_ids.{FuncId};
-
 import zir.rc_model.{RcPlanError};
-
 import zir.rc_model_show.{rc_plan_error_show};
-
 import zir.share_error.{ShareError, format_share_error};
 
 /// Code generation or lowering error mirroring `zed_codegen::CodegenError`.

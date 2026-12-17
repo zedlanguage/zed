@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-stage/src/grammar_mix.rs (`SccHeadState`, `compute_scc_heads`).
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import stage.core_arr.{get_bool_or, get_int_or};
-
 import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
-
 import syntax.user_grammar.verify.{GrammarVerifyReport};
 
 /// Keyed max-heap entry for `O((V + E) log V)` feedback-vertex selection in [compute_scc_heads].

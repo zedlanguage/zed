@@ -1,9 +1,7 @@
 //! Mirrors: crates/zed-rt/src/pam_mutate.rs
 
 import rt.pam_balance.{wb_balance_owned};
-
 import rt.pam_monoid.{PamMonoid};
-
 import rt.pam_node.{
   alloc_node,
   is_unique_ptr,
@@ -13,9 +11,7 @@ import rt.pam_node.{
   release_opt,
   retain_live_opt,
 };
-
 import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none, record_reuse_opt};
-
 import rt.pam_types.{PamError, PamOrdFn, PamVal};
 
 /// Single descent step recording an ancestor handle and branch direction.

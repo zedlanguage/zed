@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-driver/src/agent_edit_verify.rs
 
 import driver.agent_query.{resolution_matches_defs};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.sort.{AppliedRun, ByteEdit, apply_edits_tracked, sort_int_pairs};
-
 import driver.s1_core.text.{bytes_find_byte_from, find_ident_offset, str_slice_byte};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
-
 import resolve.model.{DefInfo, OverloadSet, Resolution};
-
 import resolve.model_err.{ResolveError};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat, arena_ty};
-
 import syntax.ast.ids.{ExprId, PatId, TypeId};
 
 /// ASCII `(` byte constant for path header termination.

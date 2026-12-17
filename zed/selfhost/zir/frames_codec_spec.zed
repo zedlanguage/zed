@@ -6,7 +6,6 @@
 //! in Rust.
 
 import zir.frames_validate_err.{FramePlanError};
-
 import zir.theta_codec_ty.{
   Reader,
   reader_read_bool,
@@ -18,7 +17,6 @@ import zir.theta_codec_ty.{
   push_u64,
   push_u8,
 };
-
 import zir.theta.{ThetaRetentionSpec, ThetaStepCountSpec, theta_retention_tag, theta_step_count_tag};
 
 /// Appends one [ThetaRetentionSpec] onto [buf]: the tag byte, then a `u32` capacity for ring and bounded

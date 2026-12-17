@@ -1,17 +1,11 @@
 //! Mirrors: crates/zed-rt/src/rope_balance.rs
 
 import rt.heap.{heap_alloc_raw, heap_release_live, heap_retain_live};
-
 import rt.heap_coll.{RopeConcatBody, heap_write_concat, slot_read_concat};
-
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_at_known_address, heap_word_from_ptr, rc_header_new};
-
 import rt.heap_tags.{RtError, obj_tag_rope_concat, rt_err_out_of_memory};
-
 import rt.rope_utf8.{rope_max_depth, rope_meta_valid};
-
 import rt.word.{Word, word_unit};
-
 import rt.word_atoms.{u64_max};
 
 /// Retains both children of an owned `RopeConcat` node [word] and releases [word].

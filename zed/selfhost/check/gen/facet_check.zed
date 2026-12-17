@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-check/src/gen/facet_check.rs
 
 import check.gen.retention.{validate_bound_facet};
-
 import check.gen.state.{GenTable};
-
 import check.gen.types.{
   E_GEN_BREAK_INVALID,
   E_GEN_INITIAL_SCOPE,
@@ -16,7 +14,6 @@ import check.gen.types.{
   emit_gen_error,
   retention_max_frames,
 };
-
 import check.s3_core.env.{
   CheckEnv,
   CheckInputs,
@@ -24,29 +21,17 @@ import check.s3_core.env.{
   check_env_set_expr_ty,
   rv_expr_resolution,
 };
-
 import domains.interval.{iv_at_least, iv_from_i64};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.{arena_expr, arena_stmt};
-
 import syntax.ast.dot_assign_arena.{arena_stmt_ack_target};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_ctors.{arena_bounded_morphism, arena_int_interval, arena_int_singleton, arena_morphism};
-
 import types.arena_node.{TypeArena, TypeId};
-
 import types.arena_ops_union.{arena_union};
-
 import types.atoms.{extract_atoms, without_atoms};
-
 import types.subtype.{is_subtype};
 
 /// Resolves the loop expression handle owning [receiver] when [receiver] names a checked `loop`/`for`.

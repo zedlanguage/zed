@@ -4,21 +4,13 @@
 //! Mirrors: crates/zed-check/src/quant/fixed_lower.rs
 
 import check.quant.ast_call_a.{QuantWalkCtx, quant_ctx_this_fixed};
-
 import check.quant.fixed_lower_a.{LowerState, LowerStep, push_pair_node, push_unary_node, sched_lower_expr};
-
 import check.quant.fixed_site.{ParamBound, collect_param_bounds};
-
 import check.quant.fixed_witness.{FixedExpr, compact_fixed_dag};
-
 import check.quant.parse_ty.{QuantCarrierType};
-
 import check.shared_s1.effects.{DeadBranchTable};
-
 import intern.interner.{SymId};
-
 import syntax.ast.ids.{ExprId};
-
 import types.quant.fixed.{fixed_spec_max_rat, fixed_spec_min_rat};
 
 /// Executes one popped `LowerStep` on [s1].

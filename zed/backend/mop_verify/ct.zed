@@ -10,7 +10,6 @@
 //! identical `(pc, address)` traces. Pure module (`PortCaps = []`).
 
 import consts.{BRANCH_OP, CT_SPEC, INT_SPEC, MOP_WIRE, SET_REG_OP, UNMODELED_OP};
-
 import mop.{MOP_KIND, MOp, SYS_FLAG, mk_mop};
 
 /// Internal per-PC constant-time status discriminant.

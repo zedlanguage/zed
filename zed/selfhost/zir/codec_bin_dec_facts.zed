@@ -17,11 +17,8 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u64,
   bin_reader_read_u8,
 };
-
 import zir.codec_bin_dec_reader_types.{read_type};
-
 import zir.error.{CodecError};
-
 import zir.facts.{
   AliasClass,
   Congruence,
@@ -37,9 +34,7 @@ import zir.facts.{
   OptInterval,
   Purity,
 };
-
 import hash.digest.{Digest};
-
 import intern.interner.{SymId};
 
 /// Reads one edge fact: type, optional domain, alias, purity, cost, and optional fact address.

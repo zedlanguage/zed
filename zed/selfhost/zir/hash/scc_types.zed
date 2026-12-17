@@ -6,9 +6,7 @@
 //! Mirrors: crates/zed-zir/src/hash/scc/dead.rs
 
 import ds.id.{fill_bools, fill_ints, set_int};
-
 import hash.digest.{Digest, digest_cmp, digest_zero};
-
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 /// Typed directed edge label inside an SCC peer graph (`scc.rs::EdgeLabel`).

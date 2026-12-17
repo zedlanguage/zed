@@ -3,11 +3,8 @@
 //! lowered cleanly through `lower.zed` with pure-Zed reference oracles.
 
 import leb128.{get_byte, push_u32_le, set_byte};
-
 import lower.{lower_zir_module};
-
 import lower_ir.{TY_GC, ZIR_OP, ZirModule, zb_finish, zb_new, zb_op, zb_op1, zb_push_code};
-
 import sections.{BLOCK_VOID, VAL_I32, VAL_I64, validate_core_module};
 
 /// Unreachable-vertex distance sentinel (`1_000_000_000`).

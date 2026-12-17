@@ -3,31 +3,18 @@
 //! Mirrors: crates/zed-driver/src/live_patch/zir_extract.rs (`design/05-08 §2.2`).
 
 import driver.live_patch.code_table.{FnPatchSpec};
-
 import driver.live_patch.digest.{compute_sig_hash};
-
 import driver.live_patch.types.{LivePatchError};
-
 import driver.live_patch.zir_hash.{compute_local_func_alpha_hash};
-
 import driver.s2_core.types.{PortCaps, port_caps_deny_all};
-
 import hash.digest.{Digest, digest_zero};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import zir.arr.{get_int, get_str};
-
 import zir.hash_facts_core.{hash_type};
-
 import zir.ir.{Region, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{ElseArm, NodeKind};
 
 /// Extracted per-function patch specification paired with direct callee names.

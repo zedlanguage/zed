@@ -4,13 +4,9 @@
 //! (`product.zed` imports `product_ops.zed`).
 
 import domains.congruence.{Congruence, cong_contains, cong_new, cong_singleton, cong_top};
-
 import domains.core_ds.{get_int};
-
 import domains.core_num.{floor_div, int_gcd, rem_positive};
-
 import domains.finite_set.{FiniteSet, fs_contains};
-
 import domains.interval.{Interval, iv_hi, iv_lo};
 
 /// Exact $O(|s_2|)$ subset check for a reduced `(interval, congruence)` pair (whose `finite` is absent, so

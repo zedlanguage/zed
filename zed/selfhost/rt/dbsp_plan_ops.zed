@@ -5,9 +5,7 @@
 //! (`eval_zset_map` / `eval_zset_filter`).
 
 import rt.dbsp.{DbspError, MAX_DELAY_DEPTH, dbsp_from_zset};
-
 import rt.dbsp_fix.{FixConfig};
-
 import rt.dbsp_fix_reach.{
   MutableReach,
   ReachPrepared,
@@ -15,19 +13,12 @@ import rt.dbsp_fix_reach.{
   mutable_reach_new,
   mutable_reach_prepare,
 };
-
 import rt.dbsp_plan.{JoinColumn, JoinOp, PlanOp};
-
 import rt.dbsp_wave.{wave_stamp_root};
-
 import rt.word.{word_as_int, word_int};
-
 import rt.zset.{zbatch_from_unsorted};
-
 import rt.zset_ops.{zbatch_add, zbatch_negate, zbatch_sub};
-
 import rt.zset_trace.{zarr_diff_distinct, zarr_key_matches};
-
 import rt.zset_types.{ZBatch, ZEntry, checked_add_i64, checked_mul_i64, zbatch_empty, zentry_at};
 
 /// Committed root plus optional staged successor (`AltNeu` old/new pair).

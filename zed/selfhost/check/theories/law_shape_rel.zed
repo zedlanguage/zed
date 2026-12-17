@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/theories/law_shape.rs
 
 import check.theories.expr.{TheoryExpr, theory_bool_lit};
-
 import check.theories.law_shape.{
   as_bin_call,
   as_bound_var,
@@ -16,9 +15,7 @@ import check.theories.law_shape.{
   check_inverse,
   is_bound_sym,
 };
-
 import check.theories.model.{TheoryLaw};
-
 import intern.interner.{SymId};
 
 /// Checks reflexivity law shape `rel(a, a)`.

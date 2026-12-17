@@ -7,11 +7,8 @@
 //! never recursive. The operator enums and small records come from `syntax.ast.expr_ops`.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.expr_ops.{
   BinOp,
   CallArg,
@@ -26,9 +23,7 @@ import syntax.ast.expr_ops.{
   StringPart,
   UnaryOp,
 };
-
 import syntax.ast.ids.{ExprId, StmtId, TypeId};
-
 import syntax.ast.remap.{RemapClause};
 
 /// Single generator clause inside a `for` comprehension (`i -> d in xs` or `x in 1..=n`).

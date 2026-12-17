@@ -8,9 +8,7 @@ import check.gen.types.{
   E_GEN_BREAK_CHECKPOINT_CYCLE,
   emit_gen_error_with_note,
 };
-
 import check.s3_core.env.{CheckEnv};
-
 import ds.graph.{
   DiGraphBuilder,
   digraph_builder_add_edge,
@@ -18,15 +16,10 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId, set_int};
-
 import ds.topo.{topo_sort};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{StmtId};
 
 /// Sentinel `StmtId` marking synthetic branch-local alias nodes inside `BreakDagInput.bindings` so cycle

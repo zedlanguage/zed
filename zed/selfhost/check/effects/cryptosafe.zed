@@ -4,36 +4,25 @@
 //! Mirrors: crates/zed-check/src/effects/cryptosafe.rs
 
 import check.effects.cryptosafe_bind.{CryptoCtx, CryptoScan, crypto_scan_new};
-
 import check.effects.cryptosafe_callee.{propagate_secret_defs};
-
 import check.effects.cryptosafe_leak.{
   E_CRYPTOSAFE_SECRET_INDEX,
   E_CRYPTOSAFE_SECRET_LOOP,
   check_cryptosafe_secret_leaks,
 };
-
 import check.effects.cryptosafe_prop.{expr_secret_mask};
-
 import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets};
-
 import check.effects.cryptosafe_sec73.{
   sec73_is_alloc_key_method,
   sec73_is_float_conv,
   sec73_is_port_method,
   sec73_rejects_binary,
 };
-
 import check.effects.cryptosafe_width.{E_CRYPTOSAFE_UNBOUNDED_INT, check_cryptosafe_int_width};
-
 import check.effects.dead_types.{DeadBranchTable, dead_clear_branch, dead_mark_constant_time_site};
-
 import check.s3_core.env.{CheckEnv, ResolvedView};
-
 import intern.interner.{StringInterner};
-
 import syntax.ast.{AstArena, arena_expr, arena_expr_count};
-
 import syntax.ast.ids.{DeclId};
 
 /// Result of [unprune_cryptosafe_secret_branches].

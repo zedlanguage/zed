@@ -3,17 +3,11 @@
 //! Mirrors `crates/zed-types/src/dnf_scalar.rs`.
 
 import domains.congruence.{Congruence, cong_top};
-
 import domains.core_num.{Ordering};
-
 import domains.finite_set.{fs_from_vec};
-
 import domains.interval.{Interval};
-
 import domains.product.{IntDomain, idom_meet, idom_reduce};
-
 import types.error.{TypeRefusal};
-
 import types.float_domain.{
   FloatDomain,
   FloatKind,
@@ -30,9 +24,7 @@ import types.float_domain.{
   key_to_f32,
   key_to_f64,
 };
-
 import types.float_domain_ops.{format_float_endpoint};
-
 import types.int_set_diff.{int_diff_is_empty};
 
 /// Empty interval used for absent stack entries.

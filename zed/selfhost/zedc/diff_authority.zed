@@ -3,25 +3,15 @@
 //! Mirrors: crates/zedc/src/diff_commands.rs
 
 import diag.text_util.{diag_int_dec};
-
 import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-
 import span.types.{file_id_new};
-
 import syntax.ast.{AstArena, arena_decl};
-
 import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.format.{format_expr, format_type};
-
 import syntax.format.text_util.{str_ends_with};
-
 import syntax.parser.{parse_module_with_mode};
-
 import zedc.core.json_writer.{
   JsonWriter,
   jw_begin_field_arr,
@@ -33,9 +23,7 @@ import zedc.core.json_writer.{
   jw_field_str,
   jw_str_val,
 };
-
 import zedc.core.text.{sort_strings, str_join};
-
 import zedc.diff_authority_scan.{
   FnAuthorityFacts,
   append_strings,
@@ -45,7 +33,6 @@ import zedc.diff_authority_scan.{
   sort_dedup_strings,
   sorted_str_diff,
 };
-
 import zedc.doc_commands.{unwrap_annotated_id};
 
 /// Indexed canonical signature and body for one public top-level declaration.

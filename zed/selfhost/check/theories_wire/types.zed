@@ -4,31 +4,18 @@
 //! Mirrors: crates/zed-check/src/theories_wire.rs
 
 import check.theories.chain.{ChainDerivation, VerifiedChain};
-
 import check.theories.model.{ArrowRequirement, ConformanceReport, TheoryEvidenceGrade, TheoryId, TheoryLaw};
-
 import check.theories.expr.{TheoryExpr};
-
 import check.theories.registry.{TheoryRegistry, theory_registry_new};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeArena, TypeId};
 
 /// Local alias for AST `TypeId`.

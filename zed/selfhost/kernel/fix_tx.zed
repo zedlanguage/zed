@@ -6,15 +6,10 @@
 //! Mirrors: crates/zed-kernel/src/fix_tx.rs
 
 import intern.interner.{SymId};
-
 import kernel.analysis.{free_vars_memoized, sym_in_list};
-
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
-
 import kernel.eval_state.{EvalSession, session_alloc_val};
-
 import kernel.eval_types.{ActiveFixEntry, CacheUndo, FixDiscovery, OptFixDiscovery};
-
 import kernel.family.{
   DiscardDecision,
   FamilyArena,
@@ -26,11 +21,8 @@ import kernel.family.{
   opt_fam_map_some,
   opt_family_id_none,
 };
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.value_coll_sort.{sort_dedup_records};
-
 import kernel.value_types.{FamilyEntry, FamilyId, RecordEntry, TermId, ValArena, ValId, val_get};
 
 /// Internal non-user sentinel symbol (`u32::MAX`) returned during multi-dependency discovery

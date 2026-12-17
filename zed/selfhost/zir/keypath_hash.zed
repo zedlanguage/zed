@@ -7,13 +7,9 @@
 //! Mirrors: crates/zed-zir/src/keypath_hash.rs
 
 import zir.error.{ZirError};
-
 import zir.hash_facts_core.{hash_const};
-
 import zir.ir.{ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal};
-
 import zir.keypath.{
   KeyPath,
   KeyStep,
@@ -22,19 +18,12 @@ import zir.keypath.{
   ValueKeyPath,
   key_step_dynamic_value,
 };
-
 import zir.keypath_hash_diag.{write_const_diag};
-
 import zir.keypath_ops.{lineage_is_valid_bijection};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{FramedHasher};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{ValueId};
 
 /// Domain tag for α-invariant [ValueKeyPath] hashing (`0x60`).

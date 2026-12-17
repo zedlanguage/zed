@@ -13,13 +13,9 @@ import driver.zedi_cache.{
   zedi_cutoff_new,
   zedi_disk_cache_open,
 };
-
 import driver.zedi_codec.{ZediSummary, ZediUnitInput, build_zedi_summary};
-
 import diag.model.{DiagDoc};
-
 import driver.diag_bridge.{syntax_errors_to_docs};
-
 import driver.manifest_caps.{
   MainLimits,
   RuntimePolicy,
@@ -27,7 +23,6 @@ import driver.manifest_caps.{
   derive_manifest_runtime_policy,
   main_limits_unbounded,
 };
-
 import driver.s1_core.error.{
   CheckSummary,
   DriverError,
@@ -38,25 +33,15 @@ import driver.s1_core.error.{
   io_err,
   rt_err,
 };
-
 import driver.s1_core.types.{OptLevel};
-
 import driver.s2_core.types.{PortCaps, SyntaxMode};
-
 import intern.interner.{interner_new};
-
 import resolve.manifest_model.{PackageManifest};
-
 import span.types.{file_id_new};
-
 import syntax.error.{syntax_error_display};
-
 import syntax.lexer.{lex_recovering};
-
 import syntax.parser.{parse_module_with_mode};
-
 import verify.grade.{HashChainStep, verify_hash_chain};
-
 import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion, zir_graph_content_address, zir_graph_validate};
 
 /// Lexes and parses [source] under an explicit `SyntaxMode` (`#syntaxLegacy` or `#syntaxDotAssign`),

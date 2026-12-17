@@ -4,15 +4,10 @@
 //! BLAKE3-256 digests to Rust `zed_driver::live_patch`.
 
 import driver.live_patch.types.{FnSlotId, LiveWord};
-
 import driver.s2_core.types.{NetGrant, PortCaps, ProcSpawnGrant};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_with_domain};
-
 import resolve.deps.sort.{sort_dedup_strs};
-
 import zir.arr.{get_str};
 
 /// Hashes a sorted string set as `u64(len)` followed by each string via `write_str`.

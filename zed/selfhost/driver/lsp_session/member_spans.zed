@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-driver/src/lsp_session/member_spans.rs
 
 import check.member_res.{MemberResTable, MemberResolution, member_res_table_get};
-
 import driver.lsp_session.features_sort.{SpanFactEntry};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
 import syntax.ast.ids.{ExprId};
 
 /// Descriptor pairing one member-access expression handle with its member identifier span.

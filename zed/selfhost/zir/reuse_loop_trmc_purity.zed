@@ -7,29 +7,17 @@
 //! Mirrors: crates/zed-zir/src/reuse_loop_trmc_purity.rs
 
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir.{FuncDef, Region, ValueDef, ZirModule, zir_const_val, zir_edge_fact};
-
 import zir.ir_ops.{NodeKind, PrimOp};
-
 import zir.rc_liveness.{collect_child_regions};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key};
-
 import zir.rc_reuse.layout_infer.{alloc_layout};
-
 import zir.reuse_loop_trmc_purity_prim.{prim_is_total_pure};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import zir.arr.{concat_ints};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Returns the direct child regions of [kind]; a lookup error yields no children, like the ignored

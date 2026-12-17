@@ -5,7 +5,6 @@
 //! AST-to-Low-ZIR lowerer, ELF64 emitter, canonical formatter, and CLI driver.
 
 import syntax.ast.ids.{DeclId};
-
 import stage1_driver.s1_types.{S1Type};
 
 /// Compilation phase tag for a fail-closed [CompileErr].

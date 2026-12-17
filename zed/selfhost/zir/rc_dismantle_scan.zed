@@ -3,19 +3,14 @@
 //! Mirrors: crates/zed-zir/src/rc_dismantle.rs (`collect_region_owned_candidates`, `scan_region_agg_uses`).
 
 import zir.facts.{AliasClass};
-
 import zir.facts_repr.{edge_fact_needs_rc};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
-
 import zir.rc_dismantle_layout.{
   AggregateOwnershipLayout,
   aggregate_layout_empty,
   aggregate_layout_field_for_op,
 };
-
 import zir.rc_dismantle_types.{
   AggScan,
   DismantleCtx,
@@ -26,7 +21,6 @@ import zir.rc_dismantle_types.{
   WithNodeRef,
   agg_scan_empty,
 };
-
 import zir.rc_liveness.{
   collect_child_regions,
   liveness_collect_child_uses_for_tracked,
@@ -34,17 +28,11 @@ import zir.rc_liveness.{
   liveness_region_owner,
   liveness_top_captures,
 };
-
 import zir.rc_liveness.tree_sort.{ChildTrackedUses, lookup_child_tracked_uses};
-
 import zir.rc_model.{RcOp, RegionRcPlan, region_rc_plan_empty};
-
 import zir.rc_outcomes_types.{callee_restitute_is_restitutable_value};
-
 import intern.interner.{SymId};
-
 import zir.arr.{sort_dedup_ints};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns `true` when [vid] carries an edge fact requiring Perceus RC tracking.

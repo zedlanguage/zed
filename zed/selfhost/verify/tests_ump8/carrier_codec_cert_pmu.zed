@@ -2,11 +2,8 @@
 //! `verify.carrier_codec_cert_check`.
 
 import hash.digest.{digest_zero};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.carrier_codec_cert.{
   CarrierCodecFusionCert,
   ErrorAtomKind,
@@ -15,13 +12,9 @@ import verify.carrier_codec_cert.{
   compute_carrier_codec_cert_digest,
   error_atom_kind_tag,
 };
-
 import verify.carrier_codec_cert_check.{verify_carrier_codec_cert_body};
-
 import zir.facts.{edge_fact_typed};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
-
 import zir.ir_ops.{IdSpan};
 
 /// Module-local constant map.

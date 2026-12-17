@@ -8,23 +8,14 @@
 //! `zir.rc_verify.base` and `zir.rc_verify.query`.
 
 import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_region};
-
 import zir.rc_model.{RcOp, RcPlanError};
-
 import zir.rc_outcomes_types.{callee_restitute_is_restitutable_value};
-
 import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_is_compatible};
-
 import zir.rc_reuse.layout_infer.{alloc_layout};
-
 import zir.rc_verify.base.{RcCheck, check_rc_target, dis_err, int_list_contains, reuse_err};
-
 import zir.rc_verify.ctx.{VerifyCtx};
-
 import zir.rc_verify.state.{
   VerifyState,
   VsResult,
@@ -35,11 +26,8 @@ import zir.rc_verify.state.{
   vs_owned,
   vs_residual,
 };
-
 import zir.rc_verify_dismantle.{verify_dismantle_take_op, verify_drop_residual_op};
-
 import zir.rc_verify_restitute.handler.{verify_restitute_op};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Rejects any `Lambda` whose body directly references an outer value instead of capturing it in the `Lambda`

@@ -6,7 +6,6 @@
 //! `NaN`. Negating `!(x < y)` therefore preserves `may_nan` unless both sides exclude `NaN`.
 
 import check.lit.{f64_bits_to_kind_bits, parse_float_lexeme_bits};
-
 import check.narrow_core.{
   NarrowCtx,
   apply_two_var_guard,
@@ -16,31 +15,18 @@ import check.narrow_core.{
   negate_cmp,
   resolve_single_var,
 };
-
 import check.s5b_core.env.{TypeEnv};
-
 import check.s5b_core.env_tx.{env_mark_unreachable, env_set_narrowed};
-
 import domains.constraint.{CmpOp, VarId};
-
 import domains.float_interval.{fiv_bounds, fiv_closed, fiv_empty, fiv_is_empty, fiv_join, fiv_nan_only};
-
 import domains.float_interval.carrier.{FloatInterval, cf_from_bits};
-
 import domains.preimage.{narrow_guard};
-
 import domains.preimage_float.{narrow_float_cmp_const};
-
 import domains.product_scalar.{ScalarDomain};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import types.float_domain.{FloatKind, float_kind_eq};
 
 /// Extracts `(FloatKind, FloatInterval)` from a float `ScalarDomain`, or `#none`.

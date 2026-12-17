@@ -16,17 +16,11 @@ import kernel.coll_store.{
   coll_store_resolve_pvec,
   materialize_seq_to_family,
 };
-
 import kernel.error.{BuiltinAtoms, KernelError, OptInterner};
-
 import kernel.pmap.{pmap_to_entries};
-
 import kernel.term_prim.{Prim};
-
 import kernel.value_coll_sort.{sort_dedup_family, val_family_new};
-
 import kernel.value_ord.{cmp_keys_opt};
-
 import kernel.value_types.{
   FamilyEntry,
   ValArena,
@@ -40,11 +34,8 @@ import kernel.value_types.{
   val_int,
   val_is_atom,
 };
-
 import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
-
 import num.int.{int_add, int_from_zed};
-
 import num.int.convert.{int_to_i64};
 
 /// Extracted finite `[FamilyEntry]` slice from a collection value.

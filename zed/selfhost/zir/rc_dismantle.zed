@@ -5,9 +5,7 @@
 //! `zir.rc_dismantle_scan`, and the `ElseHandle` shell refill in `zir.rc_dismantle_else`.
 
 import zir.ir.{Region};
-
 import zir.rc_dismantle_else.{ensure_rw_index, try_apply_else_shell_dismantle};
-
 import zir.rc_dismantle_layout.{
   AggregateOwnershipLayout,
   ValueLayoutEntry,
@@ -15,11 +13,8 @@ import zir.rc_dismantle_layout.{
   field_slot_info_empty,
   slot_mask_clear,
 };
-
 import zir.rc_dismantle_layout_rw.{resolve_region_ownership_layouts, rw_index_trace_refill_mask};
-
 import zir.rc_dismantle_scan.{collect_region_owned_candidates, scan_region_agg_uses};
-
 import zir.rc_dismantle_types.{
   AggScan,
   DismantleCtx,
@@ -29,9 +24,7 @@ import zir.rc_dismantle_types.{
   dismantle_push_pre_op,
   replace_drop_with_residual,
 };
-
 import zir.rc_model.{region_rc_plan_empty};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Field-take limits of a direct dismantle, derived from how the aggregate's shell ends.

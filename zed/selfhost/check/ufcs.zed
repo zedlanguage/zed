@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/ufcs.rs
 
 import check.prelude_refine.{refine_prelude_return};
-
 import check.s5b_core.diag_helpers.{
   e_ambiguous_overload,
   e_no_matching_overload,
@@ -11,31 +10,18 @@ import check.s5b_core.diag_helpers.{
   push_constrained_diag,
   split_arg_atoms,
 };
-
 import check.s5b_core.env.{TypeEnv, env_is_subtype};
-
 import check.s5b_core.env_tx.{env_set_selected_call};
-
 import check.s5b_core.types_base.{AtomBubblePolicy, FnSig, ResolvedCallArg, dummy_fn_sig, dummy_param_sig};
-
 import check.ufcs_buckets.{buckets_collect_for_arg0, build_overload_buckets, format_fn_sig_brief};
-
 import diag.model.{diag_error, diag_with_secondary_label};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_union};
-
 import types.atoms.{extract_atoms, has_atoms, without_atoms};
-
 import types.print.{format_type};
 
 /// Call-site metadata passed into [resolve_overload_set].

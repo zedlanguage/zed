@@ -11,18 +11,14 @@
 //!   with [node_effect], preventing impure parallel helpers from bypassing fusion guards.
 
 import ds.id.{fill_bools, set_bool};
-
 import opt.rec_fuse.analyze_core.{OptEffect, opt_effect_eq, opt_effect_max};
-
 import opt.rec_fuse.analyze_helpers.{collect_children, topo_nodes};
-
 import opt.rec_fuse.effects_prim.{
   prim_effect,
   prim_strictly_bubbles_operand,
   shift_amount_is_safe_const,
   type_has_state,
 };
-
 import opt.rec_fuse.zir_ops.{
   pop_int,
   rf_const_val,
@@ -35,11 +31,8 @@ import opt.rec_fuse.zir_ops.{
   rf_node_outputs,
   val_region,
 };
-
 import zir.arr.{OptInt, contains_int, get_bool, get_int};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Updates slot [idx] of adjacency list `[[int]]` with Perceus `RC=1` ownership.

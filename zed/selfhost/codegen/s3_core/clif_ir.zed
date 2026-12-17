@@ -1,11 +1,8 @@
 //! Pure-Zed flat-arena SSA IR builder mirroring Cranelift CLIF for Shard 3 lowering modules.
 
 import codegen.s3_core.abi.{SsaVal, ValRepr, ssa_val_repr};
-
 import ds.id.{set_int};
-
 import num.error.{int_dec_str};
-
 import num.float.{CANON_F32_NAN_BITS, CANON_F64_NAN_BITS};
 
 /// Scalar or vector SSA IR type mirroring Cranelift `ir::Type`.

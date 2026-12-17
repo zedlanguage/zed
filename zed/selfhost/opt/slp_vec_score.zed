@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
 
 import hash.fast_map.{FastHashSet, fast_set_contains, fast_set_insert, fast_set_new};
-
 import hash.hasher.{hasher_with_domain};
-
 import opt.slp_vec.{
   MAX_SLP_TREE_DEPTH,
   SLP_VEC_PLAN_DOMAIN,
@@ -19,7 +17,6 @@ import opt.slp_vec.{
   slp_op_scalar_cost,
   slp_op_tag,
 };
-
 import opt.slp_vec_analyze.{
   BucketItem,
   CandPack,
@@ -30,15 +27,10 @@ import opt.slp_vec_analyze.{
   compute_topo_depths,
   plan_acc_new,
 };
-
 import opt.slp_vec_taint.{collect_nested_uses, propagate_secret};
-
 import opt.vectorize.types.{simd_elem_tag, simd_isa_tag};
-
 import zir.ir.{ZirModule, zir_node_inputs};
-
 import zir.ir_ids.{RegionId, ValueId};
-
 import zir.remap.{zir_cert_is_affine};
 
 /// File-local numeric constants.

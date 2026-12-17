@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-zir/src/hash.rs.
 
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{
   FuncDef,
   Node,
@@ -18,13 +16,9 @@ import zir.ir.{
   zir_node_outputs,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import intern.interner.{sym_id};
 
 /// Returns a typed sentinel [Node] for total bounds-checked array fallbacks.

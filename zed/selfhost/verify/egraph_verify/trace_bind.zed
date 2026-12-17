@@ -6,31 +6,18 @@
 //! bound-verification caching.
 
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import intern.interner.{sym_id};
-
 import num.error.{int_dec_str};
-
 import span.types.{span_synthetic};
-
 import verify.codec_int.{arr_eq_int};
-
 import verify.egraph_verify.error.{EGraphVerifyError, EGraphVerifyReport};
-
 import verify.egraph_verify.eval.{StepCheckRes};
-
 import verify.egraph_verify.flat_ac.{compute_all_flat_ac_digests};
-
 import verify.egraph_verify.policy.{BoundOpSig, BoundSorts, VerifyPolicy};
-
 import verify.egraph_verify.replay.{VerifyEGraphRes};
-
 import verify.egraph_verify.term.{CertNode, CertSort, OptCertSort, cert_sort_eq, cert_sort_tag};
-
 import verify.egraph_verify.trace_bind_facts.{edge_fact_sound_after};
-
 import verify.egraph_verify.trace_bind_lower.{LoweredFuncDag, lower_region_to_cert_dag, tag_apply_base};
-
 import verify.egraph_verify.trace_bind_util.{
   bind_err,
   check_after_refined_facts,
@@ -38,19 +25,12 @@ import verify.egraph_verify.trace_bind_util.{
   reverify_cert_bound,
   validate_direct_apply_sorts,
 };
-
 import verify.egraph_verify.types.{EGraphCert};
-
 import verify.egraph_verify.uf.{get_sort};
-
 import zir.arr.{get_int};
-
 import zir.facts.{edge_fact_unknown};
-
 import zir.intrinsics_tiers.{CpuTierSpec, IntrinsicTag, TierVariantEntry};
-
 import zir.ir.{FuncDef, Region, ZirModule};
-
 import zir.ir_ids.{FuncId};
 
 /// Maximum unsigned 32-bit integer value.

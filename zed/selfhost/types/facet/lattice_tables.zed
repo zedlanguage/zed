@@ -4,9 +4,7 @@
 //! `crates/zed-types/src/facet/lattice.rs`.
 
 import types.core_rt.fmt_num.{int_to_str};
-
 import types.facet.error.{FacetError};
-
 import types.facet.name_index.{facet_name_index_empty, facet_name_index_get, facet_name_index_push};
 
 /// Single entry in an explicit `meet` table: either `#empty` (no lower bound) or `#elem(d)`.

@@ -18,19 +18,12 @@
 //! are the same as Rust's for every query.
 
 import intern.interner.{StringInterner, SymId};
-
 import intern.sym_set.{SymSet, sym_set_contains, sym_set_extend};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.gen.{GenVarUpdate, GenVarUpdateKind, is_primed_name, primed_base_name};
-
 import syntax.ast.gen_keys.{InitTarget};
-
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// One pending scan step on the explicit work stack.

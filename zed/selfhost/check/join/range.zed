@@ -4,49 +4,27 @@
 //! Mirrors: crates/zed-check/src/join/range.rs
 
 import check.join.diag.{diag_incompatible_keys, diag_invalid_interval};
-
 import check.join.domain.{check_binary_join3};
-
 import check.join.domain_plan.{Join3Plan};
-
 import check.join.helpers.{check_key_validity, is_empty_sound};
-
 import check.join.order.{propagate_interval_join_order};
-
 import check.join.policy.{Join3Policy, JoinInput, write_join_type_id};
-
 import check.s3_core.lit_eval.{int_to_dec};
-
 import check.s3_core.order_types.{SeqOrderFact, seq_order_fact_digest};
-
 import diag.model.{DiagDoc};
-
 import domains.bound.{Bound, bound_ge, bound_le};
-
 import domains.interval.{Interval, iv_closed, iv_eq, iv_is_empty, iv_meet};
-
 import hash.digest.{ContentAddress, digest_eq};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import types.arena_ctors.{arena_tuple};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
-
 import types.carrier.{carrier_mask_intersects};
-
 import types.dnf.scalar_float.{float_set_is_empty};
-
 import types.dnf_compound.{compound_dnf_is_empty};
-
 import types.dnf_eval.{normalize_dnf};
-
 import types.int_set.{int_span_to_interval};
 
 /// Framed digest tag for interval overlap join plans.

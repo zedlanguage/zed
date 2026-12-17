@@ -4,19 +4,12 @@
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
 
 import bytes_util.{fill_ints, gi, si};
-
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve_or_empty};
-
 import span.source_file.{utf8_byte_slice};
-
 import span.types.{Span, span_new, span_synthetic};
-
 import syntax.ast.{AstArena, arena_alloc_expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg};
-
 import syntax.token.{Token, TokenKind, tok_describe};
-
 import stage1_driver.types.{CompileErr, err_parse};
 
 /// Linear cursor state over a lexed `[Token]` stream building a real `syntax.ast.AstArena`.

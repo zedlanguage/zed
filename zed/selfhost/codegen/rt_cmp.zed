@@ -3,23 +3,14 @@
 //! Mirrors: crates/zed-codegen/src/rt_cmp.rs
 
 import codegen.rt_cmp_fmt.{format_word_canonical_impl};
-
 import codegen.s2_core.abi.{AtomTable};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{SimEntry, SimField, SimHeap, SimInterval, sim_get_slot};
-
 import num.error.{Ord, ord_cmp_int};
-
 import num.float.{canon_f64_from_bits, f64_from_bits};
-
 import num.int.{Int, int_cmp, int_from_zed};
-
 import num.rat.{Rat, rat_cmp};
-
 import rt.word.{Word, word_as_bool, word_as_int, word_atom, word_is_heap_ptr, word_is_scalar, word_raw_eq};
-
 import rt.word_atoms.{tag_bool, tag_f64};
 
 /// Constructs a boolean `Word`.

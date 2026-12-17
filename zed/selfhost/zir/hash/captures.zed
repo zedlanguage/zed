@@ -7,25 +7,15 @@
 //! Mirrors: crates/zed-zir/src/hash/captures.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
-
 import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_node_inputs};
-
 import zir.ir_ops.{NodeKind};
-
 import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
-
 import zir.keypath_hash.{keypath_deps};
-
 import zir.validate_arena.{ChildRegionRef, child_region_list};
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-
 import ds.id.{fill_ints, set_int};
-
 import span.types.{span_synthetic};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Child-region ownership edge paired with its optional enclosing control-node owner.

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/taint/path_map.rs
 
 import check.shared_s1.arr.{s1_int_to_str, s1_push_unique_int, s1_push_unique_str};
-
 import intern.interner.{SymId};
 
 /// Canonical string key encoding a symbol field path `[s0, s1, ...]` for `$O(1)` `Map` indexing.

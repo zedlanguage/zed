@@ -9,9 +9,7 @@
 //! sequential evaluators are in [scan_eval_monoid](scan_eval_monoid.zed).
 
 import num.error.{Ord};
-
 import num.int.{Int, int_add, int_cmp, int_from_zed, int_is_negative, int_is_zero, int_mul};
-
 import zir.scan_types.{ScanSemiring};
 
 /// Extended arbitrary-precision integer with the tropical identities `-inf` (for `max`) and `+inf` (for

@@ -12,11 +12,8 @@
 //!   sound remap-conservation witnesses.
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import opt.stream_fuse_cert.{StreamFuseCertBuilder, cert_builder_push};
-
 import opt.stream_fuse_cse.{compact_redirected_plan};
-
 import verify.stream_fuse_check_types.{
   ElideDistinctStep,
   OneSidedJoinStep,
@@ -25,9 +22,7 @@ import verify.stream_fuse_check_types.{
   order_tag_eq,
   stream_stage_default,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.stream_ir.{
   OptStreamWitness,
   StageJoinInfo,
@@ -39,7 +34,6 @@ import zir.stream_ir.{
   stage_use_counts,
   stream_witness_is_sound_for_distinct_elision,
 };
-
 import zir.stream_ir_ops.{stream_effect_is_impure, stream_map_is_pair_injective};
 
 /// Result of inspecting a candidate left operand for Phase-2 one-sided join lowering.

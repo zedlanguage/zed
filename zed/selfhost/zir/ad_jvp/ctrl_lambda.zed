@@ -6,15 +6,10 @@
 //! closure `ZirType::#func`, and queues the closure body on `JvpState.worklist`.
 
 import zir.ad_jvp.carrier.{dual_function_zir_type, tangent_zir_type};
-
 import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
-
 import zir.ad_jvp.jvp_emit.{jb_create_region, jb_expect_1};
-
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_lambda};
-
 import zir.ad_jvp.shared.{attach_not_diff_atom, is_differentiable_zir_type, type_has_atom_union};
-
 import zir.ad_jvp.state.{
   DualRegionJob,
   JvpState,
@@ -24,19 +19,12 @@ import zir.ad_jvp.state.{
   jvp_lookup_dual,
   jvp_record_dual,
 };
-
 import zir.ad_jvp.types.{TangentVal, jvp_config_not_diff_atom};
-
 import zir.ad_jvp.zero.{materialize_tangent};
-
 import zir.arr.{concat_ints};
-
 import zir.builder.{ParamSpec, param_spec_typed};
-
 import zir.facts.{ZirType, edge_fact_typed};
-
 import zir.ir.{Region, zir_edge_fact};
-
 import span.types.{Span};
 
 /// Collected dual capture values and static types for a `Lambda` node.

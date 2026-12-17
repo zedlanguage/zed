@@ -7,15 +7,10 @@
 //! Mirrors: crates/zed-kernel/src/prim_cast.rs
 
 import kernel.error.{BuiltinAtoms, ValRes};
-
 import kernel.value.{merge_failure_atoms};
-
 import kernel.term_prim.{Prim};
-
 import num.low_float.{round_f64_by_format_tag, round_int_by_format_tag, round_rat_by_format_tag};
-
 import kernel.value_types.{ValArena, ValId, val_atom, val_f64, val_get, val_int, val_is_atom, val_str};
-
 import num.convert_cast.{
   f64_to_int_trunc,
   format_f32_canonical_bits,
@@ -28,7 +23,6 @@ import num.convert_cast.{
   rat_to_f64_round,
   rat_to_int_trunc,
 };
-
 import num.float.{
   CANON_F32_NAN_BITS,
   F32_POS_INF_BITS,
@@ -37,11 +31,8 @@ import num.float.{
   canon_f64_to_bits,
   f32_bits_to_f64,
 };
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
-
 import num.int.{int_to_zed, int_to_string};
-
 import num.rat.{rat_den, rat_num};
 
 /// Exact IEEE 754 binary64 -> binary32 round-to-nearest-even conversion operating on bit patterns.

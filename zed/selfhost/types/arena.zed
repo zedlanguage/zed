@@ -5,13 +5,9 @@
 //! Boolean algebra (`union`, `inter`, `diff`, `neg`) lives in `types.arena_ops`.
 
 import domains.congruence.{Congruence};
-
 import domains.finite_set.{FiniteSet};
-
 import domains.interval.{Interval};
-
 import domains.product.{IntDomain};
-
 import types.arena_ctors.{
   arena_array,
   arena_array_exact_len,
@@ -34,9 +30,7 @@ import types.arena_ctors.{
   arena_set,
   arena_tuple,
 };
-
 import types.arena_intern.{arena_intern, arena_new, arena_try_intern, arena_with_max_nodes};
-
 import types.arena_node.{
   ArenaId,
   ArenaIdRes,
@@ -54,13 +48,9 @@ import types.arena_node.{
   arena_len,
   arena_unfolded_mu,
 };
-
 import types.arena_ops_inter.{arena_closed_record, arena_record};
-
 import types.carrier.{CarrierMask};
-
 import types.error.{TypeRefusal};
-
 import types.float_domain.{FloatDomain};
 
 /// Creates a fresh `TypeArena` pre-populated with all 16 canonical builtin handles.

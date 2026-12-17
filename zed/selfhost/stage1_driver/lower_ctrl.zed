@@ -6,15 +6,10 @@
 //! exposed-field-set equality.
 
 import bytes_util.{gi};
-
 import intern.interner.{interner_resolve_or_empty};
-
 import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names};
-
 import syntax.ast.ids.{StmtId};
-
 import stage1_driver.ir_build.{IrBuilder, irb_emit_jmp_placeholder, irb_open_block, irb_patch_jmp_phi};
-
 import stage1_driver.lower_box.{
   box_val_to_word_env,
   coerce_and_box_word,
@@ -22,21 +17,13 @@ import stage1_driver.lower_box.{
   tuple_needs_elem_promo,
   val_type_of,
 };
-
 import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
-
 import stage1_driver.lower_call.{emit_fn_return};
-
 import stage1_driver.lower_frames.{Emit, IfElseFrame, LowerRo, LowerSt, LowerVal};
-
 import stage1_driver.ir_build_ext.{alloc_block_params_like};
-
 import stage1_driver.lower_util.{flatten_lower_val, lookup_loop_val, unflatten_lower_val};
-
 import stage1_driver.rc_lower.{emit_mark_lower_val};
-
 import stage1_driver.s1_types.{S1Type, s1_type_describe, s1_union_merge};
-
 import stage1_driver.types.{CompileErr, err_check};
 
 /// Records any dot-exposed bindings of statement [sid] (boxing non-scalar values to 1 word) into the Form 2

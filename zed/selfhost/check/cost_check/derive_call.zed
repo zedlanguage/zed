@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-check/src/cost_check/derive_call.rs
 
 import check.cost_check.annot_expr.{SizeScope};
-
 import check.cost_check.derive_size.{DerivedCost, dc_const_one, dc_seq, dc_unbounded, size_expr_of};
-
 import check.cost_check.expr.{COST_U64_MAX, CostExpr, SizeVar, cost_constant};
-
 import check.cost_check.expr_ops.{cost_add, cost_substitute, cost_substitute_lower};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Read-only summary of an already-derived callee function for call-site substitution.

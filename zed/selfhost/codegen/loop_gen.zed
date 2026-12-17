@@ -12,23 +12,14 @@ import codegen.loop_gen_body.{
   compute_loop_gen_digest_with_body,
   loop_body_verify_digest,
 };
-
 import codegen.s2_core.wavefront.{DpDep2D, StencilDep1D, plan_wavefront_skew_2d, validate_stencil_deps_1d};
-
 import hash.digest.{Digest, digest_eq};
-
 import intern.interner.{StringInterner};
-
 import zir.frames.{FrameVarWindowSpec, FrameWindowPlan};
-
 import zir.frames_validate.{validate_frame_window_plan};
-
 import zir.patch.{PatchPlan, SplicePlan};
-
 import zir.patch_validate.{validate_patch_plan, validate_splice_plan};
-
 import zir.theta.{ThetaLoopPlan, theta_retention_covers_lookback};
-
 import zir.theta_validate.{validate_theta_plan};
 
 /// Validated, content-addressed loop codegen plan ready for lowering.

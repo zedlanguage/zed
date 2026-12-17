@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-check/src/inexact/eval_stmt.rs
 
 import check.inexact.ast_parse_a.{ParsedPrecisionAnnot};
-
 import check.inexact.lattice.{PrecisionTable};
-
 import check.inexact.lattice_a.{PrecisionLevel};
-
 import check.inexact.transfer_a.{ValInfo, val_info_exact};
-
 import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
-
 import check.shared_s1.typed_ctx.{PunSite};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.decl_annot.{Annot, BindTarget};
-
 import syntax.ast.expr.{ForGen};
-
 import syntax.ast.expr_ops.{BinOp, DisplayExpr, FieldUpdate, Param, RecordField, StringPart, UnaryOp};
-
 import syntax.ast.gen_keys.{IndexKey, IndexKeyExpr};
-
 import syntax.ast.ids as ast_ids;
-
 import syntax.ast.ids.{ExprId};
 
 /// Local alias for AST `TypeId`.

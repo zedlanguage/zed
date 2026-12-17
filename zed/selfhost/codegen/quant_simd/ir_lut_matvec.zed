@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-codegen/src/quant_simd/ir_lut_matvec.rs
 
 import codegen.quant_simd.ir_bits_i8.{init_quant_sig};
-
 import codegen.s2_core.bits.{int_str};
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val};
 
 /// Number of entries in a 4-bit quantized dequantization lookup table.

@@ -8,21 +8,13 @@
 //! `#missingRegionPlan` / `#missingNodePlan` instead of panicking.
 
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.prim_meta.{prim_consumes_slot};
-
 import zir.rc_borrow.{value_needs_rc};
-
 import zir.rc_model.{ModuleRcPlan, RcPlanError, RegionRcPlan, rc_plan_region};
-
 import zir.rc_plan.{OwnershipMode};
-
 import zir.rc_verify.base.{RcCheck, mode_eq, mode_mismatch};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Region and its plan, or the lookup failure.

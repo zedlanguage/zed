@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-check/src/effects/demand_cone_keys.rs
 
 import check.effects.demand_cone_state.{rs_is_ancestor};
-
 import check.effects.demand_cone_types.{DistinctKeyHit, RegionState, SiteId};
-
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
 
 /// Operand entry `(operand_idx, operand_eid, hit)` recorded by [DistinctKeyChecker].

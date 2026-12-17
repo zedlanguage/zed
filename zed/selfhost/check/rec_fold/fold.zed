@@ -11,13 +11,9 @@ import check.rec_fold.fold_match.{
   sym_or,
   verify_fold_eligibility,
 };
-
 import check.rec_fold.index.{ReceiverTarget};
-
 import check.rec_fold.index_build.{RecFoldTable};
-
 import check.rec_fold.layer.{compute_member_layer};
-
 import check.rec_fold.types.{
   E_REC_FOLD_ALG_MISMATCH,
   E_REC_FOLD_INELIGIBLE,
@@ -25,21 +21,13 @@ import check.rec_fold.types.{
   RecFoldPlan,
   union_with_atoms,
 };
-
 import check.s3_core.env.{CallSite, CheckEnv, CheckInputs, ResolvedCallArg, check_env_push_diag};
-
 import diag.model.{diag_error};
-
 import resolve.model.{DefId};
-
 import span.types.{Span, span_synthetic};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
-
 import types.print.{format_type};
-
 import types.subtype.{is_subtype};
 
 /// Output of [check_rec_fold].

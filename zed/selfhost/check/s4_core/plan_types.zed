@@ -5,27 +5,16 @@
 //! crates/zed-check/src/witness.rs
 
 import domains.injective.types.{InjectivityWitness};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId, StmtId};
-
 import types.arena_node.{TypeId};
-
 import zir.facts.{ZirType};
-
 import zir.keypath.{LineageTransform};
-
 import zir.rec.types.{ZirRecFoldOp, ZirRecMapOp};
-
 import zir.remap.{EmptyLevelPolicy, RemapMoveKind, ZirClassesMode};
-
 import zir.scan_plan.{ScanIdentity};
 
 /// Checked injectivity certificate pairing an `InjectivityWitness` with its BLAKE3 digest and symbol tables.

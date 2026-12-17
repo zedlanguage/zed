@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-opt/src/interproc_sroa/scan.rs
 
 import intern.interner.{SymId};
-
 import verify.interproc_sroa_check.{SroaAggShape, SroaMapKey};
-
 import zir.ir.{ZirModule, zir_const_val, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{NodeKind};
 
 /// Maximum number of record fields or tuple elements eligible for inter-procedural SROA.

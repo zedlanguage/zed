@@ -4,43 +4,24 @@
 //! Mirrors: crates/zed-stage/src/spec_dedup/fold.rs (state & materialization methods).
 
 import ds.id as dsid;
-
 import intern.interner.{StringInterner};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.builder.{ModuleBuilder, builder_create_region};
-
 import zir.builder_emit.{builder_emit_const};
-
 import zir.error.{ZirError};
-
 import zir.facts.{EdgeFact};
-
 import zir.ir.{RegionKind, ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, ParBoolOp};
-
 import stage.eval_ops.{const_val_mem_bytes};
-
 import stage.p2_core.limits.{StageError};
-
 import stage.residual_fold_eval.{FoldCache};
-
 import stage.residual_nodes.{folded_const_edge_fact};
-
 import stage.residual_topo.{param_specs_for};
-
 import stage.spec.{SpecId};
-
 import stage.spec_dedup.fold_else.{LazyConst};
-
 import stage.spec_dedup.meta.{
   DedupBudget,
   SpecDedupInput,

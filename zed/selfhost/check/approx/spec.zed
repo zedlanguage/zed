@@ -17,25 +17,15 @@ import check.approx.spec_a.{
   param_slot,
   strip_leading_hash,
 };
-
 import check.approx.spec_b.{ApproxParseAcc, validate_tolerance};
-
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import num.rat.{Rat, rat_is_positive, rat_is_zero};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
 
 /// Parses a `prefer:` or `strategy:` vocabulary atom into [acc].

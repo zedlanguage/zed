@@ -6,9 +6,7 @@
 //! Node-level planning lives in `zir.rc_insert.node`.
 
 import zir.ir.{ZirModule};
-
 import zir.rc_borrow.{borrow_plan_region_params, value_needs_rc};
-
 import zir.rc_insert.node.{
   BuffersResult,
   InsertBuffers,
@@ -20,7 +18,6 @@ import zir.rc_insert.node.{
   push_dups,
   site_is_unused,
 };
-
 import zir.rc_insert.scratch.{
   RegionInsertScratch,
   scratch_begin_step,
@@ -28,24 +25,17 @@ import zir.rc_insert.scratch.{
   scratch_owned_count,
   scratch_tally,
 };
-
 import zir.rc_liveness.{liveness_collect_child_uses_for_tracked, liveness_last_use, liveness_region};
-
 import zir.rc_liveness.tree_sort.{ChildTrackedUses};
-
 import zir.rc_model.{RcOp, RcPlanError, RegionRcPlan};
-
 import zir.rc_restitute_plan.core.{
   RestituteEntry,
   mode_is_owned,
   restitution_plan_is_dead_in,
   restitution_plan_is_restituted_in,
 };
-
 import zir.rc_restitute_plan.last_use.{compute_local_outer_last_use};
-
 import zir.arr.{get_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Result of [plan_single_region]: the region plan and the updated buffers.

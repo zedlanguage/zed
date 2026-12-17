@@ -16,43 +16,24 @@ import check.lit.{
   round_f64_bits,
   split_float_suffix_bytes,
 };
-
 import check.s5b_core.env.{TypeEnv, env_effective_type, env_push_diag};
-
 import check.s5b_core.env_tx.{env_set_def_type, env_set_scope_sym};
-
 import diag.model.{diag_error};
-
 import domains.bound.{Bound};
-
 import domains.core_float_bits.{bits_is_nan, bits_next_down, f64_neg_inf_bits, f64_pos_inf_bits};
-
 import domains.float_interval.{fiv_bounds, fiv_closed, fiv_empty};
-
 import domains.float_interval.carrier.{cf_from_bits, cf_to_f64_bits};
-
 import domains.interval.{iv_as_singleton, iv_closed, iv_is_empty};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit, resolved_unit_def};
-
 import resolve.model.{DefId};
-
 import span.types.{Span};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, RangeKind};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_ctors.{arena_float, arena_int_interval, arena_int_singleton};
-
 import types.arena_node.{TypeId, arena_get, type_id_eq};
-
 import types.arena_ops.{ty_inter};
-
 import types.float_domain.{FloatDomain, FloatKind, float_domain_kind};
 
 /// Packed AST bounds for [lower_range_refinement].

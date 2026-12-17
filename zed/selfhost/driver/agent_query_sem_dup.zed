@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-driver/src/agent_query_sem.rs
 
 import driver.agent_query_render.{QueryHit, sort_hits};
-
 import driver.s1_core.error.{DriverError, rt_err};
-
 import driver.s1_core.text.{
   dec_str,
   is_ascii_hex,
@@ -17,17 +15,11 @@ import driver.s1_core.text.{
   str_to_lower_ascii,
   str_trim,
 };
-
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_hex_len, digest_zero};
-
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
-
 import span.types.{span_synthetic};
-
 import zir.error_show.{zir_error_show};
-
 import zir.hash.{alpha_hash_module_with_funcs};
-
 import zir.ir.{FuncDef, ZirModule};
 
 /// One α-invariant structural duplicate group (`members.len >= 2`).

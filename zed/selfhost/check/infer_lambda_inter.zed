@@ -3,32 +3,21 @@
 //! Mirrors: crates/zed-check/src/infer_lambda_inter.rs
 
 import check.arrow_names.expr_shapes.{enter_lambda_shapes, finish_lambda_shape};
-
 import check.env.{type_env_bind_scope_sym, type_env_binder_def};
-
 import check.env.tx_ops.{
   type_env_begin_tx,
   type_env_rollback_branch_narrowings,
   type_env_set_def_type,
   type_env_set_expr_type,
 };
-
 import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.env_ops.{peel_mu_head};
-
 import check.s5a_core.types.{CallableFrame, CheckInputs, CheckMode, FnContext, TxMark, TypeEnv};
-
 import check.s5a_core.types_ops.{callable_frame_new};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_ctors.{arena_func};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops.{ty_inter, ty_union};
 
 /// Iterative worklist frame for checking a lambda against each arrow branch of an intersection type.

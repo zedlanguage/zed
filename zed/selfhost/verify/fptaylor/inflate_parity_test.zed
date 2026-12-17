@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-verify/src/fptaylor/interval.rs
 
 import num.rat.{Rat, rat_eq, rat_neg, rat_zero};
-
 import verify.codec_int.{rat_cmp_int, rat_from_zed, rat_new_zed, safe_shl};
-
 import verify.fptaylor.dyadic_base.{
   dyadic_cmp,
   dyadic_norm_lo,
@@ -15,9 +13,7 @@ import verify.fptaylor.dyadic_base.{
   dyadic_pow2,
   dyadic_zero,
 };
-
 import verify.fptaylor.dyadic_iv.{DyadicInterval, dyadic_iv_inflate, dyadic_iv_is_overflow};
-
 import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64_range, rat_iv_inflate, rat_iv_new};
 
 /// Module-local constant map.

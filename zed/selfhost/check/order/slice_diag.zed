@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/order/slice_diag.rs
 
 import check.order.lattice.{seq_order_describe, seq_order_refine_trivial, write_order_fact, write_order_key};
-
 import check.order.lattice_a.{
   OrderDir,
   OrderKeyId,
@@ -15,21 +14,13 @@ import check.order.lattice_a.{
   order_key_identity,
   order_key_surface_lambda_hint,
 };
-
 import check.shared_s1.rat_fmt.{s1_span_is_synthetic};
-
 import diag.model.{DiagDoc, diag_error, diag_with_derivation_step, diag_with_note, diag_with_repair};
-
 import diag.repair.{repair_single, repair_with_safety};
-
 import hash.digest.{ContentAddress, digest_eq};
-
 import hash.hasher.{hasher_new};
-
 import span.types.{BytePos, Span, span_new};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
-
 import types.arena_ops_union.{arena_union};
 
 /// Stable diagnostic code when `sliceByKey` lacks a statically proved compatible key order.

@@ -3,11 +3,8 @@
 //! Mirrors: crates/zed-codegen/src/abi_map.rs
 
 import codegen.s1_core.clif_ir.{ClifSignature, ClifType, CodegenError, clif_sig_sysv, clif_sig_tail};
-
 import ds.id.{u32_max};
-
 import num.float.{CANON_F32_NAN_BITS, CANON_F64_NAN_BITS};
-
 import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_int, tag_unit};
 
 /// Reserved internal `ObjTag::AtomPayload` tag for exact rational values (`u32::MAX - 1`).

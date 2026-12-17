@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-verify/src/egraph_verify/policy.rs 1-to-1.
 
 import verify.egraph_verify.term.{CertAcOp, CertBinOp, CertSort, CertUnaryOp, OptCertSort};
-
 import verify.egraph_verify.types.{
   CertLawFlags,
   CertRewriteSafety,
@@ -15,9 +14,7 @@ import verify.egraph_verify.types.{
   law_flags_exact_default,
   law_flags_with_bits,
 };
-
 import num.rat.{Rat};
-
 import zir.arr.{OptInt};
 
 /// One `(op_tag, arg_sorts, ret_sort)` signature entry inside [BoundSorts].

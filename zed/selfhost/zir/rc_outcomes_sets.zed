@@ -6,9 +6,7 @@
 //! `rc_outcomes_atoms`. Region and function tables are dense arrays indexed by id, like Rust `DenseMap`.
 
 import intern.interner.{SymId, sym_id};
-
 import zir.arr.{get_int};
-
 import zir.ir.{
   FuncDef,
   ValueDef,
@@ -18,15 +16,10 @@ import zir.ir.{
   zir_else_arms,
   zir_region_pool_slice,
 };
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
-
 import zir.rc_liveness.{ModuleLiveness};
-
 import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
-
 import zir.rc_outcomes_atoms.{
   AtomSet,
   CallGraphSccs,
@@ -44,11 +37,8 @@ import zir.rc_outcomes_atoms.{
   sym_set_contains,
   sym_set_from,
 };
-
 import zir.rc_outcomes_prim.{extract_prim_untouched, zir_type_is_non_atom};
-
 import ds.id.{fill_ints, set_int};
-
 import span.types.{span_synthetic};
 
 /// Region and function atom tables threaded through the solver.

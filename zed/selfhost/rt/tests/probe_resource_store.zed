@@ -13,7 +13,6 @@ import rt.persist_store.{
   wal_header_len,
   wal_magic,
 };
-
 import rt.resource.{
   resource_acquire,
   resource_borrow_enter,
@@ -27,7 +26,6 @@ import rt.resource.{
   resource_release,
   resource_retain,
 };
-
 import rt.rpc_split.{
   RtRpcFrame,
   rt_decode_rpc_frame,

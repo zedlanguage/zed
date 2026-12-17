@@ -5,11 +5,8 @@
 //! `reconstruct_dp_chain` in `crates/zed-resolve/src/grants_graph.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ds.{digraph_add_edge, digraph_build, digraph_builder_new, tarjan_scc};
-
 import resolve.deps.sort.{reverse_strs, sort_ints};
-
 import resolve.grants_model.{
   DeclNode,
   DenierPair,
@@ -20,7 +17,6 @@ import resolve.grants_model.{
   dummy_unit_grant_input,
   empty_denier_pair,
 };
-
 import resolve.model.{DefId, UnitId};
 
 /// Collects entry-point root `DefId`s (`main` if present in [entry_unit], else all public defs).

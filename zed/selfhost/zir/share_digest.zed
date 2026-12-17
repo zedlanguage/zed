@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-zir/src/share.rs
 
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import zir.share.{ShareMode, SharePlan, promote_kind_tag, share_mode_tag};
 
 /// Domain-separation hash tag for a `SharePlan` digest (`0x5A`).

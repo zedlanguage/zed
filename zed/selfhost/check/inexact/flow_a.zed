@@ -5,43 +5,24 @@
 //! Mirrors: crates/zed-check/src/inexact/flow.rs
 
 import check.inexact.ast_parse.{ast_type_is_float, type_float_kind};
-
 import check.inexact.ast_parse_a.{extract_type_precision};
-
 import check.inexact.eval.{eval_decl_body};
-
 import check.inexact.eval_stmt_a.{DeclItem};
-
 import check.inexact.lattice.{PrecisionSummary, PrecisionTable, precision_table_new};
-
 import check.inexact.lattice_a.{PrecisionLevel};
-
 import check.inexact.transfer_a.{TransferCtx};
-
 import check.shared_s1.arr.{s1_set_bool, s1_set_int};
-
 import check.shared_s1.effects.{DeadBranchTable, push_non_block_children, push_stmt_body_exprs};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_decl_def, typed_def_ty};
-
 import ds.graph.{DiGraph, digraph_successors};
-
 import ds.id.{NodeId, node_id};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{Param};
-
 import syntax.ast.ids.{DeclId};
-
 import types.arena_node.{arena_get};
 
 /// Appends all annotations in [items] onto [dst] in-place (`RC=1`).

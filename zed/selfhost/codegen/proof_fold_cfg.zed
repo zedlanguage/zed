@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-codegen/src/proof_fold.rs
 
 import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{sym_id};
-
 import zir.ir.{Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ids.{RegionId};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Sentinel empty `Node` for bounds-checked arena lookups.

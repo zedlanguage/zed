@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/ssa_rpc_split.rs
 
 import codegen.s3_core.abi.{SsaVal};
-
 import codegen.s3_core.clif_ir.{
   IrFunc,
   IrModule,

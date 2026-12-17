@@ -17,9 +17,7 @@ import opt.hoist.model.{
   hoist_plan_default,
   hoist_refusal_reason_tag,
 };
-
 import opt.hoist.pass.{hoist_invariant_subgraphs};
-
 import zir.ir.{ZirModule};
 
 /// Returns the canonical BLAKE3 domain tag for hoisting reports (`"zed.opt.hoist.report.v1"`).

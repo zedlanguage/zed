@@ -6,11 +6,8 @@
 //! `insert_keypath`.
 
 import intern.interner.{SymId};
-
 import kernel.error.{KernelError};
-
 import kernel.value_coll_sort.{val_family_new};
-
 import kernel.value_types.{
   ClosedI64,
   FamilyEntry,
@@ -21,13 +18,9 @@ import kernel.value_types.{
   val_get,
   val_keypath,
 };
-
 import num.error.{int_dec_str};
-
 import num.float.{canon_f64_to_bits};
-
 import num.int.{int_to_string};
-
 import num.rat.{rat_den, rat_num};
 
 /// Work item for exact injective structural value cache key serialization.

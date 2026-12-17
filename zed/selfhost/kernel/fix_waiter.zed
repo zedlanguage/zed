@@ -4,15 +4,10 @@
 //! Shared by `kernel.fix`, `kernel.fix_schedules`, and `kernel.fix_bounded`.
 
 import kernel.eval_state.{EvalSession, session_cmp_keys, session_sort_keys};
-
 import kernel.family_trie.{val_cache_key};
-
 import kernel.port.{BufferedPush};
-
 import kernel.value_ord_traits.{val_cmp};
-
 import kernel.value_types.{ValId};
-
 import num.error.{Ord, ord_is_eq, ord_is_gt, ord_is_lt};
 
 /// Committed output-port pushes associated with one defined key of a `fix` cone.

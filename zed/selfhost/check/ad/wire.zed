@@ -5,9 +5,7 @@
 //! Mirrors: crates/zed-check/src/ad/wire.rs
 
 import check.ad.check.{E_AD_ARITY_MISMATCH, E_AD_NON_DIFFERENTIABLE_CALLEE};
-
 import check.ad.wire_kinks.{target_calls_kink_prim};
-
 import check.ad.wire_rules.{
   check_grad_surface,
   check_hvp_surface,
@@ -15,7 +13,6 @@ import check.ad.wire_rules.{
   check_sym_surface,
   check_vjp_surface,
 };
-
 import check.ad.wire_types.{
   AdCallPlan,
   AdInvokeMode,
@@ -26,27 +23,16 @@ import check.ad.wire_types.{
   ad_kind_name,
   ad_options_default,
 };
-
 import check.s3_core.lit_eval.{eval_const_int};
-
 import diag.bag.{DiagBag, diag_bag_push};
-
 import diag.model.{diag_error};
-
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
-
 import resolve.lookup.{ResolvedUnit};
-
 import resolve.lookup_tables.{lookup_expr_resolution};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
 /// Resolved call argument passed into [try_check_poly_numeric_builtin] and [try_check_ad_or_sym_callee].

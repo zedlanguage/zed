@@ -5,19 +5,12 @@
 //! Mirrors: crates/zed-stage/src/rt_compile/policy.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import stage.core_arr.{str_utf8_bytes};
-
 import stage.core_types.{SpecArg, StageError, StageLimits, stage_limits_default};
-
 import stage.mix.equiv_domain.{equiv_config_default};
-
 import stage.mix.equiv_sig.{EquivConfig, EquivalenceMismatch};
-
 import stage.mix.types.{MixConfig, MixError, mix_config_default, mix_config_with_limits};
-
 import zir.bytes.{int_to_le_bytes};
 
 /// Auto-total map of printable ASCII bounds, max label length, and u64 LE byte width.

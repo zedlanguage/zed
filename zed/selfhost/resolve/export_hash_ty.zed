@@ -4,19 +4,12 @@
 //! and `AstStructField` variant emits its exact Rust tag byte and complete structural framing.
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_ty};
-
 import resolve.deps.ast_decl.{AstArrayDim, AstStructField, AstStructFieldTyped, AstStructLaw};
-
 import resolve.deps.ast_ops.{AstTypeArg, AstTypeParamDecl, range_kind_tag};
-
 import resolve.deps.ast_ty.{AstRecordTypeField, AstType};
-
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
-
 import resolve.export_hash_common.{
   hash_lit,
   hash_signed_lit,
@@ -24,7 +17,6 @@ import resolve.export_hash_common.{
   hash_type_path,
   push_hash_law_body,
 };
-
 import resolve.export_hash_core.{
   AlphaScope,
   HashWork,
@@ -33,9 +25,7 @@ import resolve.export_hash_core.{
   dummy_type_arg,
   push_hw,
 };
-
 import resolve.export_hash_ty_meta.{hash_arrow_type, hash_type_side_tables_prefix};
-
 import span.types.{span_synthetic};
 
 local K = {

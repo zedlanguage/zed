@@ -14,15 +14,10 @@
 //!   sorted strictly ascending inside every SCC.
 
 import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
-
 import ds.scc.{SccResult};
-
 import opt.newton_fix.poly.{NewtonError, PolySystem, PolyVar, SccPartition, empty_poly_term, poly_expr_new};
-
 import opt.newton_fix.semiring.{SemiVal, SemiringKind};
-
 import opt.newton_fix.semiring_ops.{
   get_semi,
   semi_add,
@@ -34,9 +29,7 @@ import opt.newton_fix.semiring_ops.{
   semi_zero,
   set_semi,
 };
-
 import opt.newton_fix.tropical_exact.{project_trop128, trop128_from_semi};
-
 import zir.arr.{get_int};
 
 /// Dependency graph and per-variable self-loop flags constructed by [build_dep_graph].

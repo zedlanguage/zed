@@ -15,7 +15,6 @@ import table.{
   table_gather_rows,
   unquote_filter_str,
 };
-
 import util.{
   cmp_str,
   fill_ints,

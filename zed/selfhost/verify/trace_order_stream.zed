@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-verify/src/trace_order_stream.rs
 
 import verify.trace_order_error.{ToStreamScopeErr, TraceCheckRes};
-
 import verify.trace_order_stream_peel.{check_stream_cycles_delta_positive, stage_positive_delay};
-
 import zir.arr.{get_int};
-
 import zir.stream_ir.{OptTerminalFold, OrderTag, StreamPlan, StreamStage, StreamStageKind, stage_inputs};
-
 import zir.stream_ir_ops.{
   FusedChainStep,
   StreamEffect,

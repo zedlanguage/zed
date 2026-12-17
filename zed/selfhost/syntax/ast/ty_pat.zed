@@ -8,11 +8,8 @@
 //! live in `syntax.ast.ty_pat_arena`.
 
 import intern.interner.{SymId};
-
 import span.types.{Span};
-
 import syntax.ast.expr_ops.{CallArg, RangeKind};
-
 import syntax.ast.ids.{ExprId, PatId, TypeId};
 
 /// Named field inside a record type `{ x: int, y: f64 }`.

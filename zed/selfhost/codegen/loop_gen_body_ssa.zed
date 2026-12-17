@@ -11,11 +11,8 @@ import codegen.loop_gen_body.{
   is_safe_const_divisor,
   loop_body_validate_structural,
 };
-
 import codegen.proof_fold.{IntBounds};
-
 import codegen.s2_core.abi.{builtin_div_by_zero};
-
 import codegen.s2_core.bits.{
   i64_max,
   i64_min,
@@ -29,15 +26,10 @@ import codegen.s2_core.bits.{
   i64_wrapping_sub,
   int_str,
 };
-
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val};
-
 import codegen.s2_core.wavefront.{CellOutcome};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Exact scalar value type verified during `loop_gen` body extraction.

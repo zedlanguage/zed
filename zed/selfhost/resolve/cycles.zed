@@ -12,21 +12,13 @@ import resolve.cycles_sort.{
   sort_cycle_edges,
   sort_cycle_reports,
 };
-
 import resolve.deps.arr.{fill_ints, get_int, set_int_at};
-
 import resolve.deps.ds.{DiGraph, digraph_add_edge, digraph_build, digraph_builder_new, tarjan_scc};
-
 import resolve.deps.intern.{StringInterner, SymId};
-
 import resolve.deps.sort.{reverse_ints};
-
 import resolve.model.{UnitId};
-
 import resolve.unit_exports.{ImportSpec};
-
 import resolve.units.{UnitGraph, dummy_unit_info, unit_graph_get, unit_graph_lookup_path};
-
 import span.types.{Span, span_synthetic};
 
 /// Returns the dotted `[SymId]` path of [uid] inside [graph], or `[]` if missing.

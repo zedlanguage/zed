@@ -4,29 +4,22 @@
 //! Mirrors: crates/zed-check/src/taint/hof_carry.rs
 
 import check.shared_s1.arr.{s1_int_to_str};
-
 import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join, taint_set_le};
-
 import check.taint.param_mask.{
   outer_captures_empty,
   outer_captures_join,
   outer_captures_split_for_caller,
   param_mask_union,
 };
-
 import check.taint.sink_flow.{TaintBuilder};
-
 import check.taint.sinks_a.{
   TaintViolation,
   make_sink_violation,
   taint_config_find_sink,
   taint_sink_rule_demands_clean_slot,
 };
-
 import check.taint.transfer_a.{TaintVal, taint_val_effective};
-
 import span.types.{Span};
-
 import syntax.ast.ids.{ExprId};
 
 /// Splits `b.node_captured_pmask[callee_nid]` relative to `b.cur_eval_nid` and joins into [dst].

@@ -5,15 +5,10 @@
 //! re-layout.
 
 import css_cascade.{compute_styles, style_get};
-
 import css_parse.{parse_css};
-
 import html.{dom_find_by_id, parse_html};
-
 import layout.{format_layout_report, layout_full, layout_states_equal};
-
 import reflow.{reflow_inline_style, reflow_text};
-
 import util.{PROP_IDX, get_str, parse_nonneg_int};
 
 /// Default viewport width in pixels when omitted from CLI arguments.

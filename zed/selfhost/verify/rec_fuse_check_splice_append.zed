@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_splice.rs
 
 import ds.id.{set_bool, set_int};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
-
 import verify.fuse_check.zir_eq.{node_empty, region_empty, value_keypath_empty};
-
 import verify.rec_fuse_check_emit.{collect_kind_children, node_inputs_or_empty, node_outputs_or_empty};
-
 import zir.arr.{OptInt, get_int, set_opt_int};
-
 import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
-
 import zir.ir.{Node, Region, ValueDef, ValueOrigin, ZirModule};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{ConstVal, ElseArm, NodeKind, OptRegionId, id_span_new};
-
 import zir.keypath.{KeyStep, ValueKeyPath, key_step_dynamic_value, keypath_from_steps};
-
 import zir.remap.{NodeRemapInfo};
 
 /// Mutable incremental index state maintained across `O(|patch| + log F)` splices.

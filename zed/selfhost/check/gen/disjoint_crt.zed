@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-check/src/gen/disjoint_mod.rs
 
 import check.gen.boundary_types.{PiecewiseCollision};
-
 import check.gen.disjoint_horizon.{
   ResidueEntry,
   arm_horizon_find_conflict,
@@ -11,7 +10,6 @@ import check.gen.disjoint_horizon.{
   arm_horizon_new,
   branch_paths_exclusive,
 };
-
 import span.types.{span_synthetic};
 
 /// Positive Euclidean greatest common divisor (`>= 1`).

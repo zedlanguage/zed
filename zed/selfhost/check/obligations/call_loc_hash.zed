@@ -11,9 +11,7 @@ import check.obligations.call_loc_hash.defaults.{
   sym_str,
   unary_op_debug_str,
 };
-
 import check.obligations.call_loc_hash.effect.{classify_local_rhs_callable, expr_has_non_diag_effect};
-
 import check.obligations.call_loc_hash.env.{
   DiagFnIndex,
   ScopedDiagEnv,
@@ -27,9 +25,7 @@ import check.obligations.call_loc_hash.env.{
   scoped_env_push_scope,
   scoped_env_set_local_var,
 };
-
 import check.obligations.call_loc_hash.scan.{collect_diag_fn_index};
-
 import check.obligations.call_loc_hash_ast.{
   HashTask,
   hash_call_args_erasing_call_loc,
@@ -43,19 +39,12 @@ import check.obligations.call_loc_hash_ast.{
   step_hash_stmt_decl,
   write_sym_lit,
 };
-
 import hash.digest.{Digest};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{StringInterner, SymId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{Param, bin_op_as_str};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Returns `true` iff discarded statement expression [eid] is pure diagnostic/callLocation and erasable.

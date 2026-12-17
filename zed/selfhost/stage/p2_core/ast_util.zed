@@ -4,27 +4,16 @@
 //! Mirrors: crates/zed-stage/src/ast_walk.rs (Part 2 iterative AST & literal helper surface).
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
-
 import syntax.ast.decl.{Stmt};
-
 import syntax.ast.decl_item.{Decl};
-
 import syntax.ast.expr.{Expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.gen_keys.{IndexKey};
-
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
-
 import syntax.ast.remap.{remap_child_exprs};
-
 import num.convert_cast.{parse_f64_str};
-
 import zir.bytes.{byte_list_to_str};
 
 /// Auto-total map of ASCII delimiter and prefix characters for literal parsing.

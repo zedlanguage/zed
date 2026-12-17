@@ -6,47 +6,26 @@
 //! Mirrors: crates/zed-driver/src/middle_end.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import diag.model.{DiagDoc};
-
 import driver.middle_end.egraph_newton as eg_newton;
-
 import driver.middle_end.egraph_pass as eg_pass;
-
 import driver.middle_end.guard as me_guard;
-
 import driver.middle_end.reactive_pass as re_pass;
-
 import driver.middle_end.reactive_remarks as re_rem;
-
 import driver.middle_end.reuse_fuse_pass as rf_pass;
-
 import driver.middle_end.runner as runner;
-
 import driver.middle_end.strategy_driver as strat;
-
 import driver.middle_end.stream_fuse_pass as sf_pass;
-
 import driver.middle_end.vector_par_helpers as vp_helpers;
-
 import driver.middle_end.vector_par_pass as vp_pass;
-
 import driver.remarks.{RemarkFilter};
-
 import driver.s2_core.types.{DriverError, StageLimits, stage_limits_default};
-
 import intern.interner.{StringInterner};
-
 import span.types.{Span};
-
 import verify.egraph_verify.error.{EGraphVerifyReport};
-
 import verify.egraph_verify.policy.{VerifyPolicy};
-
 import verify.egraph_verify.types.{EGraphCert};
-
 import verify.grade.{Grade};
-
 import verify.trace_order_types.{TraceOrderCert};
-
 import zir.ir.{ZirModule};
 
 /// Re-exported optimization level of the driver middle end (`zed_driver::MiddleEndLevel`).

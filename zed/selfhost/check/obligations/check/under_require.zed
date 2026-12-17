@@ -3,21 +3,13 @@
 //! Mirrors: crates/zed-check/src/obligations/check/under_require.rs
 
 import syntax.ast.expr_ops.{Param};
-
 import check.contracts.require.{integer_domain, require_bound, require_predicate};
-
 import check.obligations.surface_poly.{ast_to_poly_with_vars};
-
 import check.obligations.surface_poly_cmp.{build_param_intervals, check_interval_cmp};
-
 import domains.interval.{iv_meet};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.ids.{ExprId};
 
 /// Proves [goal] under the interval intersection of parameter domains and `@require` bounds in [annots].

@@ -18,11 +18,8 @@ import verify.codec.{
   writer_u32v,
   writer_uvarint,
 };
-
 import hash.digest.{Digest, digest_eq, digest_zero};
-
 import hash.hasher.{hasher_new};
-
 import verify.termination.{
   OptIntVal,
   CombinatorSiteWitness,
@@ -45,7 +42,6 @@ import verify.termination.{
   term_call_edge_default,
   termination_member_default,
 };
-
 import verify.termination_codec_low.{
   write_affine_measure,
   write_bool,

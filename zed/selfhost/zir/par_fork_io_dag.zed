@@ -7,21 +7,13 @@
 //! Mirrors: crates/zed-zir/src/par_fork_io.rs
 
 import zir.ddg_rank.{VersionRank, version_rank_strictly_precedes};
-
 import zir.error.{ZirError};
-
 import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
-
 import zir.par_fork_io.{par_node_fwd_inputs};
-
 import zir.par_fork.{DagChunkEdge, DagChunkMeta, DagInputSource, DagSchedulePlan, work_quantum_zero};
-
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_new, bitset_union_with};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{sort_ints};
-
 import zir.ir_ids.{NodeId, ValueId};
 
 /// Maximum coarsened chunk count supported by `O(V + E)` transitive-reduction bitset verification

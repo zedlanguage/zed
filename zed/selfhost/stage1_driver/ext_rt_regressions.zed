@@ -2,26 +2,18 @@
 //! `rt_shim.c` runtime symbol with exact Perceus RC metadata (`PortCaps = []`).
 
 import stage1_driver.ir_build.{irb_new};
-
 import stage1_driver.lower_builtins_ext.{
   lower_any_index,
   try_lower_any_field,
   try_lower_any_method,
   try_lower_ext_builtin_call,
 };
-
 import stage1_driver.lower_builtins_rt.{emit_dyn_call_any};
-
 import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
-
 import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_new};
-
 import stage1_driver.mod_graph.{build_workspace_env};
-
 import stage1_driver.rc_meta.{rt_call_rc_sig};
-
 import stage1_driver.rodata.{rodata_pool_new};
-
 import stage1_driver.types.{empty_fn_sig};
 
 /// Returns `true` iff [xs] contains string [target].

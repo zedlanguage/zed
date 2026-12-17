@@ -5,17 +5,11 @@
 //! `check_caps_and_charge`, `check_active_stack`).
 
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.eval_ops.{const_val_mem_bytes};
-
 import stage.p2_core.check_types.{ExternalEffects, FactSummary};
-
 import stage.p2_core.dag_types.{CompileDag};
-
 import stage.spec.{
   SpecArg,
   SpecConfig,
@@ -29,9 +23,7 @@ import stage.spec.{
   spec_arg_is_dynamic,
   spec_key_map_str,
 };
-
 import stage.spec.const_eval.{SpecBudget, spec_budget_charge_bytes, spec_budget_tick};
-
 import stage.spec.eval.{EvalBodyOut, EvalEnv};
 
 /// Auto-total map of specialization-key memory cost estimates (bytes).

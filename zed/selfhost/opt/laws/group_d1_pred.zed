@@ -8,17 +8,11 @@
 //!   of a single lambda parameter against an exact integer constant.
 
 import opt.laws.guards.{is_pure_total_region};
-
 import opt.laws.index.{ModuleIndex, idx_const_of, idx_producer};
-
 import opt.laws.op_mask.{node_inputs_arr};
-
 import zir.arr.{get_int};
-
 import zir.hash.util.{default_node, default_region};
-
 import zir.ir.{Region, ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Decoded static integer or constant-boolean predicate lambda for Law 20.

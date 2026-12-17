@@ -4,7 +4,6 @@
 //! Mirrors: crates/zedc/src/mcp_schemas.rs
 
 import zedc.commands.{zedc_version};
-
 import zedc.core.json_writer.{
   JsonWriter,
   jw_begin_field_arr,

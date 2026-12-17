@@ -7,11 +7,8 @@
 //! topological propagation for `O(1)` `validate_bytes` skipping.
 
 import ds.id.{u32_max};
-
 import intern.interner.{SymId};
-
 import syntax.user_grammar.compile_binary_pure.{mark_referenced_scope_fields};
-
 import syntax.user_grammar.compile_types.{
   BinItemAtOffset,
   BinItemCountedRepeat,
@@ -28,9 +25,7 @@ import syntax.user_grammar.compile_types.{
   ug_push_bytes,
   ug_rule_id_by_sym,
 };
-
 import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrInvalidFacet, is_no_verify_err};
-
 import syntax.user_grammar.ir.{
   BitOrder,
   Endianness,
@@ -42,9 +37,7 @@ import syntax.user_grammar.ir.{
   spec_child_slice,
   spec_item_facets,
 };
-
 import syntax.user_grammar.verify.{GrammarVerifyReport};
-
 import syntax.user_grammar.verify_binary_facets.{sort_tag_pairs};
 
 /// Extracted binary layout facets for one lowered item.

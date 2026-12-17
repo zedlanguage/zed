@@ -4,33 +4,19 @@
 //! Mirrors: crates/zed-stage/src/spec/const_eval.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import num.int.{DEFAULT_POW_MAX_BITS};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
-
 import zir.ir_ops.{ConstVal};
-
 import stage.core_arr.{sat_add_u64, sat_sub_u64};
-
 import stage.eval_ops.{const_val_mem_bytes, parse_float_const, parse_int_const};
-
 import stage.eval_r1_kernel.{eval_binary_metered, eval_unary_metered, synthetic_builtin_atoms};
-
 import stage.eval_r1_table.{PureFnTable};
-
 import stage.p2_core.ast_util.{StageResolvedView, unescape_string_lit_str};
-
 import stage.p2_core.limits.{StageLimits};
-
 import stage.spec.{SpecFallbackReason};
-
 import stage.spec.mask.{FnParamInfo, match_arg_param_slot, resolve_direct_fn};
 
 /// Deterministic work and memory meter shared across a specialization pass.

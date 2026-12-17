@@ -4,19 +4,12 @@
 //! Mirrors: crates/zed-check/src/effects/cryptosafe_width_bounds.rs
 
 import check.s3_core.env.{CheckEnv, check_env_def_ty};
-
 import check.s3_core.lit_eval.{eval_const_int};
-
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{TypeId, arena_get};
 
 /// Minimum signed 64-bit inline integer (`-2^63`).

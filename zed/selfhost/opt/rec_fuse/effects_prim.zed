@@ -10,9 +10,7 @@
 //!   (the pushed element).
 
 import intern.interner.{sym_id};
-
 import opt.rec_fuse.analyze_core.{OptEffect};
-
 import opt.rec_fuse.zir_ops.{
   rf_const_val,
   rf_edge_fact,
@@ -22,17 +20,11 @@ import opt.rec_fuse.zir_ops.{
   zir_const_atom_sym,
   zir_const_small_int,
 };
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
-
 import zir.arr.{get_int};
-
 import zir.facts.{ZirRecordField, ZirType};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ids.{NodeId, ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Recursively tests whether [ty] directly or transitively contains a `#state(_)` port token.

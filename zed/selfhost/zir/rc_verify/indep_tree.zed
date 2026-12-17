@@ -7,13 +7,9 @@
 //! Everything here reads the raw module arenas only; nothing calls the planner's liveness pass.
 
 import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
-
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
-
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.ir_ids.{NodeId, RegionId};
 
 /// Region tree built from node child references (Rust `build_children_and_parent` and

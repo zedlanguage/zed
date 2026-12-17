@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-driver/src/rpc_split/plan.rs (`R7-03b/rpc-split`) in pure `DotAssign` Zed.
 
 import driver.rpc_split.codegen.{emit_split_artifacts};
-
 import driver.rpc_split.types.{
   CompiledRouteCodec,
   RpcCutEdge,
@@ -20,7 +19,6 @@ import driver.rpc_split.types.{
   dom_rpc_wire_schema,
   rpc_wire_codec_mode_tag,
 };
-
 import driver.rpc_split.validate.{
   cut_edge_key,
   validate_capabilities_and_stores,
@@ -29,13 +27,9 @@ import driver.rpc_split.validate.{
   verify_all_cut_edges_bound,
   verify_store_pins_on_server,
 };
-
 import driver.s2_core.types.{stage_limits_default};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_with_domain};
-
 import zir.arr.{get_str};
 
 /// Computes the route-specific BLAKE3 `RpcWireSchemaDigest` matching Rust `compute_route_wire_digest`.

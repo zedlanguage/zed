@@ -5,7 +5,6 @@
 //! Mirrors: crates/zed-driver/src/live_eval/interp_prim.rs
 
 import driver.live_eval.cap.{LiveEvalError};
-
 import driver.live_eval.interp_cast_str.{
   LiveAtoms,
   LiveVal,
@@ -14,7 +13,6 @@ import driver.live_eval.interp_cast_str.{
   live_val_is_atom,
   try_eval_cast_or_str_ext,
 };
-
 import driver.live_eval.interp_prim_coll.{
   check_prim_mem,
   eval_array_prim,
@@ -23,11 +21,8 @@ import driver.live_eval.interp_prim_coll.{
   eval_record_prim,
   eval_str_prim,
 };
-
 import num.float.{CanonF64, canon_f64_get, f64_to_bits};
-
 import num.rat.{Rat, rat_abs, rat_add, rat_cmp, rat_div, rat_mul, rat_neg, rat_sub};
-
 import zir.ir_ops.{PrimOp};
 
 /// Maximum permitted shift distance matching `MAX_SHIFT_BITS`.

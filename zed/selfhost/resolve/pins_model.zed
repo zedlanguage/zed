@@ -4,9 +4,7 @@
 //! `PinFile`, and `parse_strict_lowercase_hex` in `crates/zed-resolve/src/pins.rs` 1-to-1.
 
 import hash.digest.{Digest, digest_from_hex, digest_zero};
-
 import resolve.deps.text.{is_ascii_alnum, is_ascii_digit, str_byte};
-
 import span.types.{Span, span_synthetic};
 
 local K = {

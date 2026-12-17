@@ -5,11 +5,8 @@
 //! `build_call_edges`, `translate_call_edge`, `compute_claimed_static_bytes`).
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.model.{DefId};
-
 import syntax.ast.ids.{ExprId};
-
 import verify.termination.{
   ExternalCalleeObligation,
   OptIntVal,
@@ -20,15 +17,10 @@ import verify.termination.{
   TermSizeRel,
   TerminationMemberSpec,
 };
-
 import stage.core_arr.{sat_add_u64};
-
 import stage.p2_core.arr.{pack_u32_pair};
-
 import stage.p2_core.check_types.{DefTerminationVerdict, SizeChangeGraph, TerminationTable};
-
 import stage.rec_effects_ast.{DeclCertInfo};
-
 import stage.rec_effects_witness.{CallSiteFacts, build_call_numeric_witness};
 
 /// Verified status of a previously checked external callee (`(is_proved_total, static_bytes)`).

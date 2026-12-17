@@ -12,23 +12,14 @@
 //! dependence vectors.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{NodeId, node_id};
-
 import ds.scc.{tarjan_scc};
-
 import opt.proof_catalog.ddg_unlock_types.{DdgUnlockError};
-
 import verify.trace_order_types.{DisjointWriteWitness, HyperplaneWitness};
-
 import zir.arr.{get_int};
-
 import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_strictly_precedes};
-
 import zir.ir.{Node, Region, ValueDef, ZirModule};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{id_span_empty};
 
 /// Returns a zeroed default `ValueDdgRank`.

@@ -4,19 +4,12 @@
 //! `crates/zed-resolve/src/export_hash_ty.rs` 1-to-1.
 
 import hash.hasher.{FramedHasher};
-
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_pat};
-
 import resolve.deps.ast_ops.{range_kind_tag};
-
 import resolve.deps.ast_ty.{AstPat, AstPatField};
-
 import resolve.deps.intern.{StringInterner, interner_resolve_or_empty};
-
 import resolve.export_hash_common.{hash_lit, hash_signed_lit, hash_type_path};
-
 import resolve.export_hash_core.{AlphaScope, HashWork, LocalHashEnv, alpha_bind, dummy_pat_field, push_hw};
 
 local K = {

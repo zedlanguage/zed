@@ -4,7 +4,6 @@
 //! pass preserving string literals, escaped quotes, and multi-byte UTF-8.
 
 import driver.s2_core.text.{str_starts_with_at, utf8_width_at};
-
 import resolve.deps.text.{int_to_str, is_ascii_alnum, str_byte, str_slice_bytes};
 
 /// ASCII byte constants for canonicalizing `errs` diagnostic wire payloads.

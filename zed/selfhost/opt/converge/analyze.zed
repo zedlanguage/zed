@@ -15,43 +15,26 @@ import ds.graph.{
   digraph_builder_with_nodes,
   digraph_successors,
 };
-
 import ds.id.{NodeId, fill_bools, fill_ints, node_id, set_bool, set_int};
-
 import ds.scc.{tarjan_scc};
-
 import intern.interner.{StringInterner, SymId, interner_get};
-
 import opt.converge.analyze_indexed.{match_bounded_ancestor_indexed};
-
 import opt.converge.analyze_loop.{match_bounded_ancestor_loop, match_loop_until_fixpoint};
-
 import opt.converge.analyze_loop_break.{match_loop_break_fixpoint};
-
 import opt.converge.analyze_parent.{verify_parent_lookup_func};
-
 import opt.converge.analyze_parent_env.{else_handle_guard_mask};
-
 import opt.converge.analyze_safety.{
   is_already_canonical,
   region_is_converge_safe_for_kind,
   verify_match_types,
 };
-
 import opt.converge.analyze_tail.{match_tail_rec_fixpoint};
-
 import opt.converge.analyze_util.{is_pure_total_prim, node_kind_opt, region_nodes};
-
 import opt.converge.types.{FixpointMatch, ModuleSummary};
-
 import opt.laws.op_mask.{default_else_arm, else_arms_arr, region_slice_arr};
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.util.{default_func_def, default_value_def};
-
 import zir.ir.{zir_is_cryptosafe_func, FuncDef, ValueDef, ZirModule};
-
 import zir.ir_ops.{ConstVal, ElseArm};
 
 /// Unwraps an optional `SymId | #none` lookup into its raw integer ID or `-1`.

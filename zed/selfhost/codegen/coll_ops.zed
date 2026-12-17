@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/coll_ops.rs
 
 import codegen.s1_core.clif_ir.{ClifSignature, ClifType, clif_sig_sysv};
-
 import zir.ir_ops.{PrimOp};
 
 /// Specification of one `R3-01` collection runtime C-ABI shim function.

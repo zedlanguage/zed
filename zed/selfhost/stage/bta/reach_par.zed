@@ -4,9 +4,7 @@
 //! Mirrors: crates/zed-stage/src/bta/reach_par.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_with_nodes};
-
 import ds.id.{fill_ints, node_id, set_int};
-
 import stage.bta.hints.{
   RegionSubtreeSummary,
   RegionTreeMeta,
@@ -17,7 +15,6 @@ import stage.bta.hints.{
   rmeta_region_summary,
   zir_type_may_contain_closure,
 };
-
 import stage.bta.types.{
   BtaConfig,
   BtaSeeds,
@@ -30,17 +27,11 @@ import stage.bta.types.{
   value_bta_normalized,
   value_bta_static,
 };
-
 import stage.core_arr.{sat_add_u64, u32_sentinel};
-
 import stage.core_types.{StageError};
-
 import zir.ir.{ZirModule, zir_edge_fact, zir_region_pool_slice};
-
 import zir.ir_ids.{FuncId, ValueId};
-
 import zir.ir_ops.{IdSpan, NodeKind};
-
 import zir.par_fork_io.{for_each_par_node_dataflow_edge};
 
 /// Settled seed arrays handed from `ValueWireState` into the Tarjan-SCC value solver.

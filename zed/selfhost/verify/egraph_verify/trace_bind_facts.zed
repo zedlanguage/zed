@@ -4,11 +4,8 @@
 //! `hash_refined_fields`).
 
 import hash.digest.{digest_eq};
-
 import hash.hasher.{Hasher, hasher_new};
-
 import intern.interner.{sym_id};
-
 import verify.codec_int.{
   arr_eq_int,
   hasher_begin_option_some,
@@ -16,9 +13,7 @@ import verify.codec_int.{
   hasher_write_end,
   hasher_write_option_none,
 };
-
 import zir.arr.{get_int};
-
 import zir.facts.{
   AliasClass,
   CostHint,
@@ -30,7 +25,6 @@ import zir.facts.{
   ZirRecordField,
   ZirType,
 };
-
 import zir.hash_facts_core.{hash_int};
 
 /// Returns `true` when [fact] carries any refinement beyond `(ty, purity)`.

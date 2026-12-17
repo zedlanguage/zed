@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-stage/src/bta/trick_domain.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty, sym_id};
-
 import stage.bta.types.{TrickRefusalReason};
-
 import stage.core_arr.{min_int, sort_dedup_ints, u64_max};
-
 import zir.facts.{DomainSummary, EdgeFact, ZirType, congruence_is_valid};
-
 import zir.hash_facts_core.{utf8_cmp};
-
 import zir.ir_ops.{ConstVal};
 
 /// Extracts the exact canonical finite domain `{v_1, ..., v_k}` from [ef] whenever `1 <= |D| <= max_card`.

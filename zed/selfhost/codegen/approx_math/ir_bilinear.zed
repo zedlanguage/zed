@@ -3,7 +3,6 @@
 //! Mirrors: crates/zed-codegen/src/approx_math/ir_bilinear.rs
 
 import codegen.approx_math.ir_common.{init_approx_sig};
-
 import codegen.approx_math.types.{
   BilinearKernelKind,
   bilinear_float_kind,
@@ -11,9 +10,7 @@ import codegen.approx_math.types.{
   bilinear_mul_count,
   bilinear_out_stride,
 };
-
 import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst};
-
 import codegen.s1_core.str_util.{fmt_int};
 
 /// Builds the exact multiplication-count CLIF body instructions for [kind] (`3`, `7`, or `8` muls).

@@ -3,9 +3,7 @@
 //! Mirrors: crates/zed-check/src/rec_fold/map.rs
 
 import check.rec_fold.index.{ReceiverTarget};
-
 import check.rec_fold.index_build.{RecFoldTable};
-
 import check.rec_fold.map_check.{
   MatchedMapArg,
   check_single_map_cb,
@@ -13,25 +11,15 @@ import check.rec_fold.map_check.{
   resolve_parameterized_decl,
   synthesize_mapped_type,
 };
-
 import check.rec_fold.types.{FunctorLawFlags, RecMapParamTransform, RecMapPlan, union_with_atoms};
-
 import check.rec_fold.value_pos.{MappedParamRef, check_mapped_params_value_positions};
-
 import check.s3_core.env.{CallSite, CheckEnv, CheckInputs, ResolvedCallArg};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.decl_item.{TypeParamDecl};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import types.arena_node.{TypeId, type_id_eq};
-
 import types.arena_ops_union.{arena_union};
 
 /// Output of [check_rec_map].

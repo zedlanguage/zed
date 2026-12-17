@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-check/src/gen/loop_plan.rs
 
 import check.gen.boundary.{check_1d_boundary_coverage};
-
 import check.gen.boundary_expr.{classify_relative_offset_typed};
-
 import check.gen.boundary_types.{Boundary1D, SelfRead1D};
-
 import check.gen.flow_types.{LoopFlowAnalysis};
-
 import check.gen.state.{LoopBodyState};
-
 import check.gen.types.{
   BreakCheckpointPlan,
   E_GEN_FORWARD_READ,
@@ -22,17 +17,11 @@ import check.gen.types.{
   StepCountPlan,
   emit_gen_error,
 };
-
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
 import check.s3_core.lit_eval.{int_to_dec, sort_dedup_ints};
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span};
-
 import syntax.ast.gen.{primed_base_name};
-
 import syntax.ast.ids.{ExprId};
 
 /// Appends [read] onto `reads_by_var[sym.raw]` (`RC=1` safe via steal-and-restore).

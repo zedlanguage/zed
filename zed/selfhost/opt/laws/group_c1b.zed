@@ -10,11 +10,8 @@
 //! - Law 15 strips only a pure-total, collision-free `val_fn` from a same-region `#reindex` under `*Len`.
 
 import opt.laws.clone.{node_span};
-
 import opt.laws.group_b2.{b2_const_i64, b2_is_concrete_non_atom_type};
-
 import opt.laws.group_c1b_peel.{PeelOut, peel_fail, peel_literal_seq, peel_range_make};
-
 import opt.laws.guards.{
   debug_filter_allows,
   is_pure_total_lambda_val,
@@ -23,7 +20,6 @@ import opt.laws.guards.{
   region_cannot_fail,
   value_non_atom_pure,
 };
-
 import opt.laws.index.{
   ModuleIndex,
   RegionNodePair,
@@ -33,7 +29,6 @@ import opt.laws.index.{
   idx_producer,
   idx_remap_of,
 };
-
 import opt.laws.index_batch.{
   RewriteBatch,
   batch_add_matched,
@@ -45,25 +40,15 @@ import opt.laws.index_batch.{
   batch_resolve,
   batch_substitute,
 };
-
 import opt.laws.index_emit.{batch_emit_apply_indirect, batch_emit_const, batch_emit_prim};
-
 import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
-
 import opt.laws.types.{LawConfig};
-
 import span.types.{Span};
-
 import zir.arr.{get_int};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.hash.util.{default_node};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
-
 import zir.remap.{ZirReindexMeta};
 
 /// `#prefixScan` flag: an explicit initial accumulator is present (`SCAN_FLAG_HAS_INIT`).

@@ -4,13 +4,9 @@
 //! Mirrors: crates/zed-driver/src/agent_query_sem.rs
 
 import driver.agent_handles.{DeclEntry, decl_entry_sentinel, extract_decl_entries, unwrap_annotated};
-
 import driver.agent_json.{hash_source_hex};
-
 import driver.agent_query_ast_hash.{alpha_hash_ast_decl_iter};
-
 import driver.agent_query_render.{QueryHit, QueryMode, QueryOutput, sort_hits};
-
 import driver.agent_query_sem_dup.{
   DeclAlphaHash,
   DuplicateGroup,
@@ -19,33 +15,19 @@ import driver.agent_query_sem_dup.{
   query_by_hash_entries,
   query_duplicate_hits,
 };
-
 import driver.s1_core.error.{DriverError, io_err, rt_err};
-
 import driver.s1_core.text.{str_trim};
-
 import hash.digest.{Digest};
-
 import intern.interner.{StringInterner, SymId, interner_new, interner_resolve_or_empty};
-
 import span.source.{source_map_get, source_map_new};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl_span};
-
 import syntax.parser.{parse_module};
-
 import types.arena_node.{TypeArena, TypeId, arena_carriers};
-
 import types.carrier.{CarrierMask, carrier_mask_intersects, carrier_mask_is_empty};
-
 import types.print.{arena_format_type};
-
 import types.subtype.{arena_is_subtype};
-
 import zir.hash.{alpha_hash_module_with_funcs};
-
 import zir.ir.{FuncDef, ZirModule};
 
 /// Effect flags summarized per checked definition for `--pure` and `--no-writes` filtering.

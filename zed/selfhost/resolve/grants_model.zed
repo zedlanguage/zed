@@ -6,15 +6,10 @@
 //! and `unit_needs_grant` across `crates/zed-resolve/src/{grants,grants_graph,grants_dp}.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_arena_new};
-
 import resolve.deps.ds.{SccResult};
-
 import resolve.deps.sort.{sort_dedup_ints};
-
 import resolve.deps.text.{str_join};
-
 import resolve.manifest_model.{
   Capability,
   GrantEntry,
@@ -23,9 +18,7 @@ import resolve.manifest_model.{
   capability_display,
   manifest_default,
 };
-
 import resolve.model.{DefId, UnitId};
-
 import span.types.{Span, span_synthetic};
 
 /// Policy governing which units must carry explicit manifest capability grants.

@@ -4,15 +4,10 @@
 //! in `crates/zed-verify/src/tactics/omega_witness.rs`.
 
 import verify.linear.{LinearIneq, LinearProblem, VarDomain};
-
 import verify.tactics.omega_heap.{negate_int_ineq_row};
-
 import verify.tactics.omega_prune.{run_ingest_and_elim};
-
 import verify.tactics.omega_state.{solver_state_new};
-
 import verify.tactics.omega_witness.{bounded_gray_box_search, extract_witness_or_resolve_gray};
-
 import verify.tactics.types.{OmegaVerdict, OmegaWorkBudget};
 
 /// Retries elimination by deferring [stuck_var] to the end to expose GCD cuts.

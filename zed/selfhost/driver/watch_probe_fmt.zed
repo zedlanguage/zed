@@ -5,41 +5,23 @@
 //! Mirrors: crates/zed-driver/src/watch_probe.rs
 
 import diag.text_util.{json_quote_str};
-
 import driver.live_eval.interp_cast_str.{LiveRecField, LiveVal};
-
 import driver.s1_core.text.{dec_str, str_slice_byte};
-
 import driver.s2_core.text.{uint_to_hex_padded};
-
 import driver.value_codec_typed.{write_bytes_surface};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import num.float.{canon_f64_to_bits};
-
 import num.float.display.{canon_f64_to_string};
-
 import num.int.{int_to_string};
-
 import num.rat.{rat_den, rat_num};
-
 import resolve.deps.text.{byte_hex, int_to_str};
-
 import resolve.manifest_parse.{unescape_zed_string};
-
 import syntax.ast.{AstArena};
-
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
-
 import syntax.ast.ids.{ExprId};
-
 import syntax.format.{format_expr};
-
 import zir.arr.{get_int};
 
 /// Iterative emission step for formatting [LiveVal] without recursion.

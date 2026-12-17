@@ -2,15 +2,10 @@
 //! all 24 Half-2 modules through `kernel.eval_lite` (`zed/selfhost/kernel/tests/probe_eval_four_way.zed`).
 
 import kernel.eval_lite.{eval_session_eval_lite, eval_session_eval_raw_lite};
-
 import kernel.eval_state.{eval_session_new};
-
 import kernel.eval_types.{EvalConfig, eval_config_default};
-
 import kernel.port.{memory_ports_new};
-
 import kernel.tests.probe_eval_util.{EvalCtx, ctx_int, ctx_new, ctx_sym, ctx_term, encode_eval_res};
-
 import kernel.value_types.{TermId, val_family_raw};
 
 /// Builds a compact multi-generator kernel program combining `Fam`, `Map`, `Discard`, `Fold`, `Fix`, `Gen`,

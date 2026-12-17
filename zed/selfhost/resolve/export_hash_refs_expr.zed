@@ -4,9 +4,7 @@
 //! `push_pat_field_refs`, and `push_ref_pat` from `crates/zed-resolve/src/export_hash_refs.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast.{AstArena, ast_expr};
-
 import resolve.deps.ast_expr.{
   AstElseArm,
   AstExpr,
@@ -15,13 +13,9 @@ import resolve.deps.ast_expr.{
   AstRecordField,
   AstStringPart,
 };
-
 import resolve.deps.ast_ops.{AstAnnot, AstTypeArg};
-
 import resolve.deps.ast_ty.{AstArrowParam, AstPat, AstPatField, AstRecordTypeField, AstType};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.export_hash_core.{
   AlphaScope,
   RefCollectEnv,
@@ -33,18 +27,14 @@ import resolve.export_hash_core.{
   dummy_type_arg,
   push_rw,
 };
-
 import resolve.export_hash_refs_gen.{push_ref_for, push_ref_loop, push_ref_without};
-
 import resolve.walk_remap.{push_ref_remap};
-
 import resolve.export_hash_refs_util.{
   push_call_arg_refs,
   push_callable_refs,
   push_single_path,
   push_unshadowed,
 };
-
 import span.types.{span_synthetic};
 
 /// Returns `true` when [receiver] is an unshadowed imported whole-unit qualifier alias.

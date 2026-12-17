@@ -3,19 +3,12 @@
 //! Mirrors: crates/zed-driver/src/test_runner.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import intern.interner.{StringInterner, interner_resolve};
-
 import resolve.deps.text.{int_to_str, str_join, str_strip_prefix};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
-
 import syntax.ast.decl_item.{TestCase};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.format.{format_expr_with_mode};
-
 import zir.arr.{get_int, get_str};
 
 /// ASCII line-feed (`\n`) byte value.

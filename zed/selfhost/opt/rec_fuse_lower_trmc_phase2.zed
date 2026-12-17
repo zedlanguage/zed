@@ -16,15 +16,10 @@ import opt.rec_fuse_builder.{
   opt_emitter_emit_theta,
   opt_emitter_set_region_results,
 };
-
 import span.types.{span_synthetic};
-
 import zir.arr.{get_int};
-
 import zir.builder.{param_spec_new};
-
 import zir.facts.{EdgeFact, edge_fact_typed};
-
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Emits Phase-2 right-to-left cons-list reconstruction over [final_frames] (`emit_opt_trmc_phase2`).

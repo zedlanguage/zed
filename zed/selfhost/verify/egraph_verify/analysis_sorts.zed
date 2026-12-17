@@ -5,11 +5,8 @@
 //! `constrain_node_sorts`, `constrain_binary_sort`, `constrain_ac_sort`, `constrain_bound_op`).
 
 import verify.codec_int.{arr_is_strictly_ascending};
-
 import verify.egraph_verify.error.{EGraphVerifyError};
-
 import verify.egraph_verify.policy.{BoundSorts, VerifyPolicy, bound_sorts_get_op};
-
 import verify.egraph_verify.sort_uf.{
   SortUnionFind,
   SufRes,
@@ -19,13 +16,9 @@ import verify.egraph_verify.sort_uf.{
   sort_uf_set_exact_all,
   sort_uf_union,
 };
-
 import verify.egraph_verify.term.{CertAcOp, CertBinOp, CertNode, cert_sort_tag};
-
 import verify.egraph_verify.types.{EGraphCert, VarSortEntry};
-
 import verify.egraph_verify.uf.{get_sort, sort_err, unify_sorts};
-
 import zir.arr.{get_int};
 
 /// Module-local constant map.

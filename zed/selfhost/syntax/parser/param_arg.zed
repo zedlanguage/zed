@@ -10,17 +10,11 @@
 //! half of `param_arg.rs` is in `param_arg_call.zed`.
 
 import intern.interner.{interner_intern, interner_resolve};
-
 import span.types.{u32_max};
-
 import syntax.token.{Token};
-
 import syntax.ast.{AstArena, arena_alloc_pat};
-
 import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
-
 import syntax.ast.expr_ops.{Param, SortDir};
-
 import syntax.ast.side.{
   arena_set_annot_arg_sort_dir,
   arena_set_annot_expr_arg_sort_dir,
@@ -28,11 +22,8 @@ import syntax.ast.side.{
   arena_set_decl_param_pat,
   arena_set_expr_param_pat,
 };
-
 import syntax.ast.spec_meta_arena.{arena_mark_erased_param};
-
 import syntax.parser.core.{Parser};
-
 import syntax.parser.core_cursor.{
   at,
   at_eof,
@@ -48,9 +39,7 @@ import syntax.parser.core_cursor.{
   peek,
   prev_span,
 };
-
 import syntax.parser.hooks.{ParseHooks};
-
 import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
 
 /// Converts a list length to a side-table index.

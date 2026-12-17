@@ -4,21 +4,13 @@
 //!    (and `r11` on direct tail calls), and `verify_machine_code` rejects unscrubbed tail calls fail-closed.
 
 import bytes_util.{EXT_OP, append_ints};
-
 import decode.{decode_inst};
-
 import encode.{encode_inst};
-
 import inst.{OP, REG, X64Inst, inst_rr, mk_inst};
-
 import ir.{IR, IrFunc, TY};
-
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
-
 import mop_verify.{verify_machine_code};
-
 import pipeline.{compile_and_verify_fn};
-
 import x64_abi_consts.{ABI};
 
 local emit_seq(insts: [X64Inst]) -> [int] = loop i {

@@ -3,15 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/proof_fold.rs
 
 import codegen.s2_core.bits.{fits_i64, i64_max, i64_min, i64_wrapping_div_euclid, i64_wrapping_rem_euclid};
-
 import num.float.{CANON_F32_NAN_BITS, canon_f64_to_bits, f64_to_bits};
-
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits, canon_f32_to_f64};
-
 import zir.facts.{DomainSummary};
-
 import zir.ir_ids.{ValueId};
-
 import zir.ir_ops.{ConstVal, PrimOp};
 
 /// Closed exact integer interval `[lo, hi]` tracked during proof optimization.

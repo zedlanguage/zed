@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/elab/lower_gen/frames_demand.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.ids.{ExprId};
-
 import check.s4_core.ast_walk.{push_expr_children};
-
 import check.s4_core.util.{parse_int_lexeme};
 
 /// Summary of intra-loop self-lookbacks (`loop_name::frames[t - k].field`) discovered in a loop body.

@@ -4,17 +4,11 @@
 //! `LookupOutcome`, `is_valid_key_type`, and `is_valid_key_type_declared_fields`).
 
 import types.arena_node.{RecordField, TypeArena, TypeId, TypeNode, record_type_is_any_struct};
-
 import types.dnf.{Dnf};
-
 import types.dnf.indices.{unfolded_index};
-
 import types.dnf.payload_expr.{payload_empty};
-
 import types.dnf_compound.{CompoundDnf, compound_clause_empty, compound_dnf_is_empty};
-
 import types.dnf_eval.{normalize_dnf};
-
 import types.float_domain.{FloatKind};
 
 /// Outcome of validating a candidate key type for `Map(K, V)` or `Set(T)`.

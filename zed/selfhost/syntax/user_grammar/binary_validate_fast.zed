@@ -4,11 +4,8 @@
 //! Mirrors: crates/zed-syntax/src/user_grammar/binary_validate.rs
 
 import syntax.user_grammar.binary.{binary_syntax_error};
-
 import syntax.user_grammar.binary_bits.{read_bits_at, scan_terminated_bits};
-
 import syntax.user_grammar.binary_scalar.{decode_scalar_value};
-
 import syntax.user_grammar.compile_types.{
   BinItemCountedRepeat,
   BinItemScalar,
@@ -18,11 +15,8 @@ import syntax.user_grammar.compile_types.{
   UserRuleId,
   ug_rule_name,
 };
-
 import syntax.user_grammar.error.{GrammarExecError};
-
 import syntax.user_grammar.ir.{scalar_type_as_str};
-
 import syntax.user_grammar.value.{scalar_as_i64};
 
 /// Zero-allocation register-backed scope for flat root structs (`<= 4` control fields).

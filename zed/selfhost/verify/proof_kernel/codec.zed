@@ -17,19 +17,12 @@ import verify.proof_kernel.codec_write.{
   write_syms,
   write_val_node,
 };
-
 import verify.proof_kernel.decode.{read_proof_term};
-
 import verify.proof_kernel.expr.{ProofExpr, expr_bool};
-
 import verify.proof_kernel.term.{AssumeTerm, CaseArm, CaseDomain, ChainKind, ProofTerm};
-
 import hash.digest.{Digest};
-
 import hash.hasher.{hasher_new};
-
 import verify.cert_error.{CertError};
-
 import verify.codec.{
   Writer,
   reader_finish,
@@ -43,7 +36,6 @@ import verify.codec.{
   writer_tag,
   writer_u32v,
 };
-
 import zir.bytes.{str_to_byte_list};
 
 /// Kind tag of an encoded [ProofTerm] inside `b"ZEDVCERT"` (`KIND_PROOF_TERM = 7`).

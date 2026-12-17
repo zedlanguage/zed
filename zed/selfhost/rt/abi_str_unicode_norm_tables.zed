@@ -9,7 +9,6 @@ import rt.unicode_norm_data.canon_comp_0.{
   canon_comp_3,
   canon_comp_4,
 };
-
 import rt.unicode_norm_data.canon_comp_1.{
   canon_comp_5,
   canon_comp_6,
@@ -17,7 +16,6 @@ import rt.unicode_norm_data.canon_comp_1.{
   canon_comp_8,
   canon_comp_9,
 };
-
 import rt.unicode_norm_data.canon_decomp_0.{
   canon_decomp_0,
   canon_decomp_1,
@@ -25,7 +23,6 @@ import rt.unicode_norm_data.canon_decomp_0.{
   canon_decomp_3,
   canon_decomp_4,
 };
-
 import rt.unicode_norm_data.canon_decomp_1.{
   canon_decomp_5,
   canon_decomp_6,

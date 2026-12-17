@@ -3,51 +3,28 @@
 //! Mirrors: crates/zed-codegen/src/tree_shake_cg.rs
 
 import codegen.s3_core.abi.{ValRepr};
-
 import codegen.s3_core.error.{CodegenError};
-
 import codegen.s3_core.opt_plan.{ModuleOptPlan, domain_bounds, module_opt_plan_repr};
-
 import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_region_at};
-
 import codegen.ssa_lower_fuel.{widen_zir_for_fuel};
-
 import codegen.ssa_lower_fuel.scc.{FuelLimits, fuel_limits_is_empty, fuel_limits_remap};
-
 import codegen.tail_call.{PreparedModule};
-
 import codegen.tail_call_scan.{count_contified_per_func};
-
 import codegen.trmc_validate.{validate_trmc_hole_ops};
-
 import ds.id.{fill_ints, set_int};
-
 import zir.arr.{OptInt};
-
 import zir.contify.{analyze_contification, contify_module_in_place};
-
 import zir.contify_types.{contify_stats_default};
-
 import zir.contify_types_ops.{contify_plan_contifiable_count, contify_plan_stats};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule, zir_edge_fact};
-
 import zir.ir_ids.{FuncId, RegionId};
-
 import zir.rc_alias.{apply_alias_facts};
-
 import zir.rc_insert.{plan_module_rc};
-
 import zir.rc_model.{ModuleRcPlan};
-
 import zir.rc_verify.{verify_rc_balance};
-
 import zir.share.{ShareIdSet, ShareRoots, share_id_set_sorted};
-
 import zir.tree_shake.{compute_reachable_funcs, tree_shake_module};
-
 import zir.tree_shake.types.{TreeShakeStats, tree_shake_roots_entry_and_exported};
 
 /// Compiled JIT parameter representation and proved integer domain bounds.

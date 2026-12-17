@@ -6,17 +6,11 @@
 //! strictly linear `O(V + E)` without capturing unused outer bindings.
 
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{arena_expr, arena_expr_span};
-
 import syntax.ast.expr_ops.{Param, StringPart};
-
 import syntax.ast.ids.{ExprId};
-
 import check.elab.lower_closure_walk.{
   bind_decl_params,
   bind_decl_targets,
@@ -27,11 +21,8 @@ import check.elab.lower_closure_walk.{
   visit_pat,
   visit_stmt,
 };
-
 import check.s4_core.ast_walk.{resolved_expr_res};
-
 import check.s4_core.check_types.{PunSite};
-
 import check.s4_core.closure_types.{
   CapWork,
   CaptureInputs,
@@ -42,14 +33,12 @@ import check.s4_core.closure_types.{
   scratch_record_free,
   scratch_reset,
 };
-
 import check.s4_core.typed_unit.{
   TypedUnit,
   typed_interp_holes,
   typed_selected_call,
   typed_selected_pun_entry,
 };
-
 import check.s4_core.util.{sym_span_key};
 
 /// Computes the exact minimal free variables of `Lambda { params, body }` iteratively in `O(|body|)` time.

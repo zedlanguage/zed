@@ -6,7 +6,6 @@
 //! in `zir.contify_types_ops` and `find_tail_node` lives in `zir.contify_hierarchy_tail`.
 
 import zir.contify_hierarchy_tail.{find_tail_node, used_by_non_return_set};
-
 import zir.contify_types.{
   LambdaInfo,
   OptCallableId,
@@ -17,29 +16,17 @@ import zir.contify_types.{
   TailCallSite,
   ValFlow,
 };
-
 import zir.contify_types_ops.{idx_u32, lookup_lambda, rid_idx, vid_idx};
-
 import zir.error.{ZirError};
-
 import zir.ir.{FuncDef, Region, ZirModule, zir_node_inputs, zir_node_outputs};
-
 import zir.rc_liveness.{ModuleLiveness, liveness_region};
-
 import zir.validate_arena.{ChildRegionRef, child_region_list, get_node};
-
 import ds.dense_map.{DenseMap, dense_map_insert, dense_map_with_capacity};
-
 import ds.dom.{dom_compute};
-
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
 import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import intern.interner.{sym_id};
-
 import span.types.{span_synthetic};
 
 /// One pending region visit of [propagate_hierarchy_attrs].

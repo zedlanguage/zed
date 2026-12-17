@@ -4,25 +4,15 @@
 //! [HighNode] and [HighOp] types live in `verify.fuse_check.analyze_types`.
 
 import verify.fuse_check.analyze_types.{HighNode, HighOp};
-
 import verify.fuse_check.error.{FuseCheckContext, FuseCheckError, replay_mismatch};
-
 import verify.fuse_check.guards.{is_pure_total_lambda_val, lambda_arity, lambda_body_of, value_non_atom_pure};
-
 import verify.fuse_check.guards_algebra.{check_prefix_scan_sound};
-
 import verify.fuse_check.guards_base.{remap_is_fusible_logical_op};
-
 import verify.fuse_check.index.{VerifyIndex, idx_remap_of};
-
 import verify.fuse_check.index_base.{node_ins, node_outs};
-
 import verify.fuse_check.zir_eq.{region_empty};
-
 import zir.facts.{EdgeFact, edge_fact_unknown};
-
 import zir.ir.{ZirModule};
-
 import zir.ir_ops.{PrimOp};
 
 /// Classifies a High-ZIR primitive node as a fusible `Reindex`, `Discard`, `Group`, or `PrefixScan`.

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-codegen/src/low_float_emit/decoders.rs
 
 import domains.low_float.{FloatFormat};
-
 import types.numeric_family.{IntWidth, int_width_layout};
 
 /// Target GPU shading/kernel language dialect for software codec emission.

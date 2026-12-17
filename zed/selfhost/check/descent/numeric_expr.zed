@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/descent/numeric_expr.rs
 
 import check.descent.annots.{const_eval_int, parse_int_lexeme};
-
 import intern.interner.{StringInterner, SymId, interner_resolve};
-
 import syntax.ast.{AstArena, arena_expr};
-
 import syntax.ast.expr_ops.{BinOp};
-
 import syntax.ast.ids.{ExprId};
 
 /// Payload for unary variable-bound guards (`var >= bound`, `var <= bound`, `var != val`).

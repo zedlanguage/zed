@@ -6,26 +6,18 @@ import codegen.ffi_call.ctor_audit.{
   ctor_audit_policy_default,
   is_forbidden_ctor_section,
 };
-
 import codegen.ffi_export.c_lib_build.{is_static_library_path, mri_safe_path};
-
 import codegen.jit_move.{
   count_moved_jit_args,
   finalize_call_func_move,
   prepare_call_func_move,
   validate_jit_arg_mode,
 };
-
 import codegen.loop_gen_exec.{check_scalar_shift, check_scalar_un_op, fits_i64_bounds};
-
 import codegen.proof_fold.{IntBounds};
-
 import rt.heap.{heap_live_objects, heap_new};
-
 import rt.owned.{heap_alloc_bytes_owned};
-
 import rt.owned_core.{owned_word_int};
-
 import rt.word.{word_int};
 
 /// Runs pure-Zed assertions across Wave SH-STUB-2 codegen mirrors and returns `0` on pass.

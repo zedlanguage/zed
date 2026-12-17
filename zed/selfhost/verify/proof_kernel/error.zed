@@ -4,13 +4,9 @@
 //! payload parity.
 
 import verify.proof_kernel.term.{LawId, SymValBind};
-
 import verify.grade.{Grade};
-
 import intern.interner.{SymId};
-
 import verify.farkas.{FarkasError};
-
 import hash.digest.{Digest};
 
 /// Payload of `#evalDomainTooLarge` when Cartesian domain cardinality exceeds `limit`.

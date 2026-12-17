@@ -10,27 +10,16 @@ import check.order.ast_walk_a.{
   push_expr_children,
   push_stmt_non_return_exprs,
 };
-
 import check.order.lattice_a.{SeqOrderFact};
-
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_expr_lookup};
-
 import intern.interner.{SymId};
-
 import resolve.model.{DefId};
-
 import span.types.{span_synthetic};
-
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-
 import syntax.ast.expr.{ExprBlock};
-
 import syntax.ast.expr_ops.{CallArg, Param};
-
 import syntax.ast.ids.{ExprId};
-
 import types.arena_node.{type_id_eq};
-
 import types.atoms.{extract_atoms};
 
 /// ASCII `'#'` byte code.

@@ -5,39 +5,22 @@
 //! `zed-check`, plus `abs` and `len` free-function builtins.
 
 import inst.{CC_E, CC_G, CC_GE, CC_L};
-
 import intern.interner.{interner_resolve_or_empty};
-
 import ir.{IR_AND, IR_CMP, IR_F2I, IR_FCMP, IR_FSQRT, IR_I2F, IR_NEG, IR_SELECT, TY_F64, TY_I64};
-
 import syntax.ast.{arena_expr};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{ExprId};
-
 import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
-
 import stage1_driver.ir_build_ext.{irb_const_f64};
-
 import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64, emit_rt_call_word, val_type_of};
-
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
-
 import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
-
 import lower_bigint.{IR_INT_CHECKED};
-
 import stage1_driver.lower_util.{expect_int_vreg};
-
 import stage1_driver.rodata.{decode_str_lit};
-
 import stage1_driver.s1_types.{atom_tag_id};
-
 import stage1_driver.lower_surface_ext.{lower_min_max_f64};
-
 import stage1_driver.types.{CompileErr, err_check, parse_int_lit};
-
 import stage1_driver.rc_meta.{WORD_BYTES};
 
 /// Bitmask clearing the IEEE-754 binary64 sign bit (`0x7FFF_FFFF_FFFF_FFFF`).

@@ -4,7 +4,6 @@
 //! Mirrors: crates/zed-check/src/unit_check/bidir_eval.rs
 
 import check.unit_check.attach.{UnitDeclAnnotation, check_decl_unit_spec};
-
 import check.unit_check.bidir.{
   CheckedUnitExpr,
   CheckedUnitFn,
@@ -20,19 +19,12 @@ import check.unit_check.bidir.{
   unit_arena_get,
   unit_arena_span,
 };
-
 import check.unit_check.bidir_finish.{finish_step};
-
 import check.unit_check.bidir_finish_a.{EvalState, WorkBindLet, WorkItem};
-
 import check.unit_check.model.{UnitFnParam, UnitFnSig};
-
 import check.unit_check.model_a.{UnitCheckEnv, e_unit_mismatch, qty_strict, qty_unitless};
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.ext_intern.{StringInterner, SymId};
-
 import span.types.{span_synthetic};
 
 /// Pushes [finish] followed by `#enter(child)` onto [work].

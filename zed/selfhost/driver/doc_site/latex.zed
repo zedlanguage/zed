@@ -16,7 +16,6 @@ import driver.doc_site.latex_ops.{
   read_raw_group,
   render_mtable,
 };
-
 import driver.doc_site.latex_tables.{
   LatexTok,
   env_delimiters,
@@ -30,7 +29,6 @@ import driver.doc_site.latex_tables.{
   lookup_space,
   tokenize_latex,
 };
-
 import driver.s1_core.text.{xml_escape};
 
 /// Renders a LaTeX math expression into an HTML5 `<math>` MathML element.

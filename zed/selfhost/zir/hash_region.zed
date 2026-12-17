@@ -7,11 +7,8 @@
 //! Mirrors: crates/zed-zir/src/hash_region.rs.
 
 import zir.error.{ZirError};
-
 import zir.hash_region_finalize.{finalize_region};
-
 import zir.hash_region_node.{hash_node, push_region_frame};
-
 import zir.hash_region_state.{
   HashFrame,
   LiveTag,
@@ -20,11 +17,8 @@ import zir.hash_region_state.{
   clear_visited_regions,
   next_unhashed_child,
 };
-
 import ds.id.{set_bool};
-
 import hash.digest.{Digest, digest_zero};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 /// Returns a default [HashFrame] used only as a default for empty-stack pops.

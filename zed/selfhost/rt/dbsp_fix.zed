@@ -4,9 +4,7 @@
 //! contract ([FixRelation]) driving the 2D DBSP nested `fix` runner.
 
 import rt.dbsp.{DbspError};
-
 import rt.dbsp_wave.{WaveStamp};
-
 import rt.zset_types.{ZBatch, ZSetError};
 
 /// Monotone finite-height lattice witness payload.

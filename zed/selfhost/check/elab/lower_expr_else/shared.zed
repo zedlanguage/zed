@@ -3,13 +3,9 @@
 //! Mirrors: crates/zed-check/src/elab/lower_expr_else/shared.rs
 
 import intern.interner.{SymId};
-
 import syntax.ast.{AstArena, arena_pat, arena_ty};
-
 import syntax.ast.expr_ops.{ElseArm};
-
 import syntax.ast.ids.{PatId};
-
 import check.s4_core.zir_step_types.{PendingElseTag};
 
 /// Collects all `#atom` tag entries (plus optional single-payload binder pairs) matched by an `else` arm.

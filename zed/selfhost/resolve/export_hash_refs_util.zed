@@ -5,15 +5,10 @@
 //! `crates/zed-resolve/src/{export_hash_refs, walk_spec}.rs` 1-to-1.
 
 import resolve.deps.arr.{get_int};
-
 import resolve.deps.ast_decl.{AstStructLaw};
-
 import resolve.deps.ast_ops.{AstCallArg, AstParam, BindTarget};
-
 import resolve.deps.intern.{SymId};
-
 import resolve.export_hash_core.{AlphaScope, RefWork, alpha_lookup, dummy_call_arg, dummy_param, push_rw};
-
 import span.types.{span_synthetic};
 
 /// Appends [sym] to [out] iff it is not shadowed in [alpha].

@@ -5,13 +5,9 @@
 //! Mirrors: crates/zed-check/src/unit_check/ast_bridge.rs
 
 import check.shared_s1.facet_ops_a.{e_facet_invalid_without, validate_and_resolve_attachment};
-
 import check.unit_check.ast_bridge_walk_a.{AstWorkQueues};
-
 import check.unit_check.attach.{UnitDeclAnnotation, check_decl_unit_spec, check_without_units};
-
 import check.unit_check.model.{unit_env_resolve_text};
-
 import check.unit_check.model_a.{
   AssumedUnitPosition,
   UnitCheckEnv,
@@ -19,37 +15,21 @@ import check.unit_check.model_a.{
   e_unit_invalid_text,
   qty_strict,
 };
-
 import diag.model.{DiagDoc, diag_error};
-
 import domains.units.ext_intern as unit_it_m;
-
 import domains.units.parse_num_utf8.{str_ends_with, str_starts_with};
-
 import domains.units.types.{Unit};
-
 import intern.interner as ast_it_m;
-
 import intern.interner.{SymId, interner_resolve};
-
 import span.types.{Span, span_synthetic};
-
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
-
 import syntax.ast.decl_annot.{Annot};
-
 import syntax.ast.expr_ops.{CallArg};
-
 import syntax.ast.ids.{DeclId, ExprId};
-
 import syntax.ast.ty_pat.{TypeFacet};
-
 import types.arena_ctors.{arena_func};
-
 import types.arena_node.{TypeArena};
-
 import types.facet.registry.{facet_registry_get_by_id, facet_registry_id_by_name};
-
 import types.facet.target.{facet_target_function};
 
 /// Local alias for unit `StringInterner`.

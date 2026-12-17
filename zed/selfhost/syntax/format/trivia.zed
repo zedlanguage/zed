@@ -4,15 +4,10 @@
 //! Mirrors: crates/zed-syntax/src/format/trivia.rs
 
 import ds.id.{u32_max};
-
 import span.utf8.{normalize_newlines};
-
 import syntax.consts.{ASCII_CR, ASCII_LF, ASCII_SLASH, ASCII_SPACE, ASCII_STAR, ASCII_TAB};
-
 import syntax.format.text_util.{join_balanced, trim_end_hs};
-
 import syntax.lexer.scanner.{bytes_text};
-
 import syntax.token.{Token, TokenKind};
 
 /// Single preserved source comment (`//`, `///`, or nested `/* ... */`).

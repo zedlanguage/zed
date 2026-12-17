@@ -10,11 +10,8 @@
 //! 6. Post-ZIR intermediate allocation-absence witness.
 
 import ds.id.{fill_bools, fill_ints};
-
 import hash.digest.{digest_eq};
-
 import intern.interner.{StringInterner};
-
 import verify.carrier_codec_cert.{
   CarrierCodecCertError,
   CarrierCodecFusionCert,
@@ -25,15 +22,10 @@ import verify.carrier_codec_cert.{
   compute_carrier_codec_cert_digest,
   error_atom_kind_eq,
 };
-
 import zir.arr.{get_bool, get_int};
-
 import zir.hash.{alpha_hash_module};
-
 import zir.ir.{ZirModule, zir_is_cryptosafe_func, zir_node_inputs};
-
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-
 import zir.ir_ops.{PrimOp};
 
 /// Module-local constant map.
