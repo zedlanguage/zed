@@ -150,7 +150,8 @@ pub(crate) fn check_evolution_safety(
             || idx.backfills_by_to.contains_key(dropped);
         if tgt_cols.contains_key(dropped) && !has_replacement {
             return Err(reject(format!(
-                "column `{dropped}` marked `DropColumn` cannot remain in target schema without an explicit replacement step"
+                "column `{dropped}` marked `DropColumn` cannot remain in target schema \
+                 without an explicit replacement step"
             )));
         }
     }
@@ -207,7 +208,8 @@ fn check_no_silent_overwrites(
     for (to, src) in overwritten {
         if src != to && cur_cols.contains_key(to) && !idx.source_consumers.contains(to) {
             return Err(reject(format!(
-                "migration step overwrites existing column `{to}` without explicitly renaming, converting, or dropping it"
+                "migration step overwrites existing column `{to}` without explicitly \
+                 renaming, converting, or dropping it"
             )));
         }
     }

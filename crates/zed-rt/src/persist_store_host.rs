@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod cov_tests;
 mod parse;
 
 use std::collections::BTreeSet;

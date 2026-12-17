@@ -95,7 +95,8 @@ impl StoreSymTable {
 }
 
 /// Parses a compact typed versioned store schema specification string:
-/// `"v<ver>:<name>:<file|kv|postgres>:<transactional|idempotent|raw>:<col_spec,...>[|uniq:<idx>=<c1>+<c2>;...]"`.
+/// `"v<ver>:<name>:<kind>:<strength>:<col_spec,...>[|uniq:<idx>=<c1>+<c2>;...]"`, where
+/// `<kind>` is `file|kv|postgres` and `<strength>` is `transactional|idempotent|raw`.
 ///
 /// Each `<col_spec>` is `<col_name>=<type>[!pk][!uniq][!null][!default]` where
 /// `<type>` is `bool`, `int`, `i32`, `i64`, `f64`, `str`, `str(N)`, `bytes`, `bytes(N)`, `ts`.

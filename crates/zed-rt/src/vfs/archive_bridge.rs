@@ -31,7 +31,7 @@ pub(super) fn register_codec_bridges(reg: &mut VfsDriverRegistry) {
     reg.register_driver(Arc::new(RarDriver));
 }
 
-fn map_archive_err(codec: &'static str, err: ArchiveError) -> VfsError {
+pub(super) fn map_archive_err(codec: &'static str, err: ArchiveError) -> VfsError {
     match err {
         ArchiveError::OutputLimitExceeded { limit, .. } => VfsError::BudgetExceeded {
             kind: "max_total_inflated_bytes",

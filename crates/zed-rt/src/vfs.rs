@@ -14,6 +14,8 @@ mod archive_bridge;
 pub mod budget;
 pub mod cache;
 pub mod container;
+#[cfg(test)]
+mod cov_tests;
 pub mod deflate;
 pub mod dir_view;
 pub mod error;

@@ -346,7 +346,8 @@ impl VersionedTable {
         if write_gen > snapshot_generation {
             return Err(PersistError::CorruptHeader {
                 detail: format!(
-                    "snapshot row `{key}` has write_gen {write_gen} > snapshot generation {snapshot_generation}"
+                    "snapshot row `{key}` has write_gen {write_gen} > \
+                     snapshot generation {snapshot_generation}"
                 ),
             });
         }

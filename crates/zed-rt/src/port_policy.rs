@@ -462,7 +462,8 @@ impl WriteIdempotencyPolicy {
             Err(PolicyError::NonIdempotentRetry {
                 policy_kind,
                 detail: format!(
-                    "`{policy_kind}` requires `idempotentWrite == true` or an explicit idempotency-key witness on `writesExternal` operations"
+                    "`{policy_kind}` requires `idempotentWrite == true` or an explicit \
+                     idempotency-key witness on `writesExternal` operations"
                 ),
             })
         }

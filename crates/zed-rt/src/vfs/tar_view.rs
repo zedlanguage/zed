@@ -143,7 +143,7 @@ struct TarPending {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "tar record decoder binds slice, header, typeflag, data offset/size, cap, pending ext state, and record vec"
+    reason = "tar record decoder binds slice, header, typeflag, offset/size, cap, and state"
 )]
 fn process_tar_entry(
     slice: &VfsSlice,

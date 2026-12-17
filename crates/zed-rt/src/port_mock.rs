@@ -10,6 +10,8 @@
 
 pub(crate) mod codec_v3;
 pub(crate) mod codec_v3_io;
+#[cfg(test)]
+mod cov_tests;
 pub mod fault;
 pub mod fs_double;
 mod host_impl;

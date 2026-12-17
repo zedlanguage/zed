@@ -185,7 +185,8 @@ fn check_read_compat(name: &str, pcol: &StoreColumn, lcol: &StoreColumn) -> Resu
     if pcol.unique && !lcol.unique {
         return Err(StoreError::ContractMismatch {
             detail: format!(
-                "unique constraint missing on `{name}`: program requires UNIQUE but live catalog is non-unique"
+                "unique constraint missing on `{name}`: program requires UNIQUE \
+                 but live catalog is non-unique"
             ),
         });
     }
@@ -208,7 +209,8 @@ fn check_write_compat(
     if lcol.is_required_for_write() && !pcol.is_required_for_write() {
         return Err(StoreError::ContractMismatch {
             detail: format!(
-                "write requirement mismatch on `{name}`: live is NOT NULL without default, but program allows omission or NULL"
+                "write requirement mismatch on `{name}`: live is NOT NULL without default, \
+                 but program allows omission or NULL"
             ),
         });
     }
@@ -222,14 +224,16 @@ fn check_write_compat(
     if pcol.unique && !lcol.unique {
         return Err(StoreError::ContractMismatch {
             detail: format!(
-                "write unique constraint missing on `{name}`: program requires UNIQUE but live catalog is non-unique"
+                "write unique constraint missing on `{name}`: program requires UNIQUE \
+                 but live catalog is non-unique"
             ),
         });
     }
     if lcol.unique && !pcol.unique {
         return Err(StoreError::ContractMismatch {
             detail: format!(
-                "write unique constraint mismatch on `{name}`: live catalog enforces UNIQUE but program omits it"
+                "write unique constraint mismatch on `{name}`: live catalog enforces UNIQUE \
+                 but program omits it"
             ),
         });
     }
