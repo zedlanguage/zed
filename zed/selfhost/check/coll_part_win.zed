@@ -260,3 +260,24 @@ plan_is_sorted(proved_ascending: bool) -> CollPartWinPlan {
     skip_atom: #none,
   )
 }
+
+/// Sequence carrier tag for subsequence needle validation
+/// (`startsWith`/`endsWith`/`containsSubseq`/`indexOfSubseq`).
+type SeqCarrier = #str | #bytes | #array | #other;
+
+/// Validates that a subsequence needle carrier matches the receiver sequence carrier.
+///
+/// Mirrors `check_subseq_method` needle validation in `crates/zed-check/src/coll_part_win_seq.rs`.
+subseq_needle_matches_carrier(recv: SeqCarrier, needle: SeqCarrier) -> bool = match (recv, needle) {
+  (#str, #str) -> true,
+  (#bytes, #bytes) -> true,
+  (#array, #array) -> true,
+  _ -> false,
+} test {
+  (#str, #str) -> true,
+  (#str, #other) -> false,
+  (#bytes, #bytes) -> true,
+  (#bytes, #array) -> false,
+  (#array, #array) -> true,
+  (#array, #other) -> false,
+}

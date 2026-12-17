@@ -22,6 +22,8 @@ use crate::coll_part_win_dedup::{
     check_counts, check_dedup, check_distinct, check_pairs, check_windows_chunks,
 };
 use crate::coll_seq::{expect_arity, require_finite, split_arg};
+use crate::diag::invalid_op_diag;
+use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 use crate::order::check_slice::resolve_receiver_order;
@@ -324,7 +326,26 @@ fn check_subseq_method(
     if !expect_arity(env, mname, 1, rest.len(), span) {
         return Some(env.arena.bool_ty);
     }
-    let (sub_atoms, _pure_sub) = split_arg(env, rest[0].ty);
+    let (sub_atoms, pure_sub) = split_arg(env, rest[0].ty);
+    let sub_ok = pure_sub == env.arena.never
+        || if is_str {
+            zed_types::is_subtype(&env.arena, pure_sub, env.arena.str_ty).unwrap_or(false)
+        } else if is_bytes {
+            zed_types::is_subtype(&env.arena, pure_sub, env.arena.bytes_ty).unwrap_or(false)
+        } else {
+            matches!(env.arena.get(pure_sub), Some(TypeNode::Array { .. }))
+        };
+    if !sub_ok {
+        let d = invalid_op_diag(
+            &env.arena,
+            inputs.interner,
+            rest[0].span,
+            mname,
+            &[pure_sub],
+            "subsequence needle must match the receiver sequence carrier",
+        );
+        push_constrained_diag(env, inputs.interner, d);
+    }
     let mode = match mname {
         "startsWith" => m::STARTS_WITH,
         "endsWith" => m::ENDS_WITH,

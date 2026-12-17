@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use zed_domains::{Congruence, IntDomain, Interval};
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_span::Span;
@@ -384,44 +385,47 @@ pub(crate) fn try_narrow_partition_complement(
 fn extract_predicate_type_test(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    body: ExprId,
+    mut cur: ExprId,
     val_param: SymId,
 ) -> Option<(TypeId, bool)> {
-    match inputs.ast.expr(body)? {
-        Expr::Is { expr, negated, ty } => {
-            let Expr::Name(sym) = inputs.ast.expr(*expr)? else {
-                return None;
-            };
-            if *sym != val_param {
-                return None;
+    let mut flip = false;
+    loop {
+        match inputs.ast.expr(cur)? {
+            Expr::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => {
+                flip = !flip;
+                cur = *operand;
             }
-            let test_ty = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
-            Some((test_ty, *negated))
-        }
-        Expr::Unary {
-            op: UnaryOp::Not,
-            operand,
-        } => {
-            let (ty, neg) = extract_predicate_type_test(env, inputs, *operand, val_param)?;
-            Some((ty, !neg))
-        }
-        Expr::Binary {
-            op: op @ (BinOp::Eq | BinOp::Ne),
-            lhs,
-            rhs,
-        } => {
-            let negated = *op == BinOp::Ne;
-            let atom_sym = match (inputs.ast.expr(*lhs)?, inputs.ast.expr(*rhs)?) {
-                (Expr::Name(s), Expr::Atom(a)) | (Expr::Atom(a), Expr::Name(s))
-                    if *s == val_param =>
-                {
-                    *a
+            Expr::Is { expr, negated, ty } => {
+                let Expr::Name(sym) = inputs.ast.expr(*expr)? else {
+                    return None;
+                };
+                if *sym != val_param {
+                    return None;
                 }
-                _ => return None,
-            };
-            Some((env.arena.atom(atom_sym), negated))
+                let test_ty = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
+                return Some((test_ty, *negated ^ flip));
+            }
+            Expr::Binary {
+                op: op @ (BinOp::Eq | BinOp::Ne),
+                lhs,
+                rhs,
+            } => {
+                let negated = (*op == BinOp::Ne) ^ flip;
+                let atom_sym = match (inputs.ast.expr(*lhs)?, inputs.ast.expr(*rhs)?) {
+                    (Expr::Name(s), Expr::Atom(a)) | (Expr::Atom(a), Expr::Name(s))
+                        if *s == val_param =>
+                    {
+                        *a
+                    }
+                    _ => return None,
+                };
+                return Some((env.arena.atom(atom_sym), negated));
+            }
+            _ => return None,
         }
-        _ => None,
     }
 }
 
@@ -436,16 +440,18 @@ pub(crate) fn extract_closed_atom_union(
     if members.is_empty() {
         return None;
     }
-    let mut by_tag: Vec<(SymId, Vec<TypeId>)> = Vec::new();
+    let mut by_tag: Vec<(SymId, Vec<TypeId>)> = Vec::with_capacity(members.len());
+    let mut tag_idx: FastHashMap<SymId, usize> = FastHashMap::default();
     for mty in members {
         let (tag, payload) = match arena.get(mty)? {
             TypeNode::Atom(s) => (*s, arena.unit),
             TypeNode::AtomPayload { tag, payload } => (*tag, *payload),
             _ => return None,
         };
-        if let Some((_, list)) = by_tag.iter_mut().find(|(s, _)| *s == tag) {
-            list.push(payload);
+        if let Some(&idx) = tag_idx.get(&tag) {
+            by_tag[idx].1.push(payload);
         } else {
+            tag_idx.insert(tag, by_tag.len());
             by_tag.push((tag, vec![payload]));
         }
     }
