@@ -484,20 +484,9 @@ fn rat_exact_comparisons_with_int_and_ieee_floats() {
     assert_eq!(fmax.cmp_f64(f64::MAX), Some(Ordering::Equal));
 
     // Canonical float wrapper comparisons.
-    assert_eq!(
-        half.cmp_canon_f64(CanonF64::new(0.5)),
-        Some(Ordering::Equal)
-    );
-    assert_eq!(
-        half.cmp_canon_f32(CanonF32::new(0.5)),
-        Some(Ordering::Equal)
-    );
-    assert_eq!(
-        half.cmp_canon_f16(CanonF16::from_f32(0.5)),
-        Some(Ordering::Equal)
-    );
-    assert_eq!(
-        half.cmp_canon_bf16(CanonBf16::from_f32(0.5)),
-        Some(Ordering::Equal)
-    );
+    let eq = Some(Ordering::Equal);
+    assert_eq!(half.cmp_canon_f64(CanonF64::new(0.5)), eq);
+    assert_eq!(half.cmp_canon_f32(CanonF32::new(0.5)), eq);
+    assert_eq!(half.cmp_canon_f16(CanonF16::from_f32(0.5)), eq);
+    assert_eq!(half.cmp_canon_bf16(CanonBf16::from_f32(0.5)), eq);
 }

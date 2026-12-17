@@ -5,6 +5,8 @@
 //! representation, total deterministic `Ord`/`Eq`/`Hash`, and explicit
 //! `Result` error variants for partial or bounded operations.
 
+#![forbid(unsafe_code)]
+
 use thiserror::Error;
 
 /// Exact integer arithmetic (`gcd`, `lcm`, `egcd`, `crt`, roots, floor/ceil division).

@@ -46,7 +46,8 @@ fn f16_bf16_exhaustive_roundtrip_and_midpoints() -> Result<(), NumError> {
             assert_eq!(CanonBf16::from_rat(&r).to_bits(), want);
         }
     }
-    // Check adjacent positive finite f16 midpoints & perturbed midpoints (strided across full exponent/subnormal range).
+    // Check adjacent positive finite f16 midpoints & perturbed midpoints
+    // (strided across the full exponent/subnormal range).
     let half = Rat::new(Int::one(), Int::from(2))?;
     for a_bits in (0u16..0x7BFF).step_by(31) {
         let b_bits = a_bits + 1;
