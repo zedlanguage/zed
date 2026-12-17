@@ -20,7 +20,7 @@ local type CheckStatus = #ok | #boundsFault | #uafFault | #alignFault | #cfgErro
 /// ## Fields
 /// - [pc]: Micro-op index the fact holds before.
 /// - [reg]: Register index (`0..=63`).
-/// - [region]: Region index into [MopHints.region_lens].
+/// - [region]: Region index into [MopHints::region_lens].
 /// - [lo]: Inclusive lower offset bound.
 /// - [hi]: Inclusive upper offset bound.
 /// - [md]: Congruence modulus (`>= 0`).

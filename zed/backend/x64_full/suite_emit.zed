@@ -48,6 +48,15 @@ local empty_unit() -> UnitImage = UnitImage(
   host_features: 0,
 );
 
+/// Compiles and verifies [fn] using the default SysV register budget.
+local unwrap_default(fn: IrFunc) -> UnitImage = unwrap_cert(
+  fn,
+  ABI[#ra_max_callee_gprs],
+  ABI[#ra_max_caller_gprs],
+  ABI[#ra_max_xmms],
+  0,
+);
+
 /// Compiles and verifies [fn] via `compile_and_verify_fn`, returning its `UnitImage` or empty on error.
 local unwrap_cert(fn: IrFunc, mc: int, mclr: int, mx: int, sg: int) -> UnitImage {
   res = compile_and_verify_fn(fn, mc, mclr, mx, sg, 0);
@@ -68,49 +77,19 @@ local unwrap_cert(fn: IrFunc, mc: int, mclr: int, mx: int, sg: int) -> UnitImage
 /// ## Returns
 /// Complete ELF64 `.o` byte vector, or `[]` on error.
 emit_full_suite_elf64() -> [int] {
-  u0 = unwrap_cert(ir_classify(), ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms], 0);
-  u1 = unwrap_cert(ir_fact(), ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms], 0);
-  u2 = unwrap_cert(ir_fib(), ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms], 0);
-  u3 = unwrap_cert(ir_collatz(), ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms], 0);
-  u4 = unwrap_cert(ir_hypot_cmp(), ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms], 0);
-  u5 = unwrap_cert(ir_sum8(), ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms], 0);
-  u6 = unwrap_cert(ir_caller8(), ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms], 0);
-  u7 = unwrap_cert(ir_tail_sum(), ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms], 0);
-  u8 = unwrap_cert(
-    ir_parity_tail(true),
-    ABI[#ra_max_callee_gprs],
-    ABI[#ra_max_caller_gprs],
-    ABI[#ra_max_xmms],
-    0,
-  );
-  u9 = unwrap_cert(
-    ir_parity_tail(false),
-    ABI[#ra_max_callee_gprs],
-    ABI[#ra_max_caller_gprs],
-    ABI[#ra_max_xmms],
-    0,
-  );
-  u10 = unwrap_cert(
-    ir_apply_closure(),
-    ABI[#ra_max_callee_gprs],
-    ABI[#ra_max_caller_gprs],
-    ABI[#ra_max_xmms],
-    0,
-  );
-  u11 = unwrap_cert(
-    ir_rt_pipeline(),
-    ABI[#ra_max_callee_gprs],
-    ABI[#ra_max_caller_gprs],
-    ABI[#ra_max_xmms],
-    0,
-  );
-  u12 = unwrap_cert(
-    ir_lut_lookup(),
-    ABI[#ra_max_callee_gprs],
-    ABI[#ra_max_caller_gprs],
-    ABI[#ra_max_xmms],
-    0,
-  );
+  u0 = unwrap_default(ir_classify());
+  u1 = unwrap_default(ir_fact());
+  u2 = unwrap_default(ir_fib());
+  u3 = unwrap_default(ir_collatz());
+  u4 = unwrap_default(ir_hypot_cmp());
+  u5 = unwrap_default(ir_sum8());
+  u6 = unwrap_default(ir_caller8());
+  u7 = unwrap_default(ir_tail_sum());
+  u8 = unwrap_default(ir_parity_tail(true));
+  u9 = unwrap_default(ir_parity_tail(false));
+  u10 = unwrap_default(ir_apply_closure());
+  u11 = unwrap_default(ir_rt_pipeline());
+  u12 = unwrap_default(ir_lut_lookup());
   // Force spilling on `@cryptosafe` (`max_callee = 1`, `max_caller = 0`) to prove stack wipe!
   u13 = unwrap_cert(ir_crypto_select(), 1, 0, 0, ABI[#ct_secret_3arg_mask]);
   comp = compose_units([u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13]);
