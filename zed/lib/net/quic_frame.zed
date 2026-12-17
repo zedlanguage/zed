@@ -2,45 +2,50 @@
 
 import net.http_types.{http_append_bytes};
 
-/// RFC 9000 QUIC version 1 constant.
+local QP = { #in -> 0, #zr -> 1, #hs -> 2, #rt -> 3, #sh -> 4, #kp -> 4, #sO -> 4, #sL -> 2, #sF -> 1 };
+
+local QF = { #pa -> 0, #pi -> 1, #ak -> 2, #ae -> 3, #cr -> 6, #st -> 8, #sm -> 15 };
+
+local QG = { #md -> 16, #ms -> 17, #cc -> 28, #ac -> 29 };
+
+local QB = { #b -> 255, #v6 -> 63, #v14 -> 16383, #v30 -> 1073741823, #v62 -> 4611686018427387903 };
+
+local QM = { #u16 -> 65535, #u24 -> 16777215, #u32 -> 4294967295, #cid -> 20 };
+
+local QN = { #b2 -> 64, #b4 -> 128, #b8 -> 192 };
+
 QUIC_V1 = 1;
 
-/// QUIC packet type constants (`0..=3` long header, `4` short 1-RTT header).
-QUIC_PKT_INITIAL = 0;
+QUIC_PKT_INITIAL = QP[#in];
 
-QUIC_PKT_0RTT = 1;
+QUIC_PKT_0RTT = QP[#zr];
 
-QUIC_PKT_HANDSHAKE = 2;
+QUIC_PKT_HANDSHAKE = QP[#hs];
 
-QUIC_PKT_RETRY = 3;
+QUIC_PKT_RETRY = QP[#rt];
 
-QUIC_PKT_SHORT = 4;
+QUIC_PKT_SHORT = QP[#sh];
 
-/// RFC 9000 QUIC frame type constants.
-QUIC_FRAME_PADDING = 0x00;
+QUIC_FRAME_PADDING = QF[#pa];
 
-QUIC_FRAME_PING = 0x01;
+QUIC_FRAME_PING = QF[#pi];
 
-QUIC_FRAME_ACK = 0x02;
+QUIC_FRAME_ACK = QF[#ak];
 
-QUIC_FRAME_CRYPTO = 0x06;
+QUIC_FRAME_CRYPTO = QF[#cr];
 
-QUIC_FRAME_STREAM = 0x08;
+QUIC_FRAME_STREAM = QF[#st];
 
-QUIC_FRAME_MAX_DATA = 0x10;
+QUIC_FRAME_MAX_DATA = QG[#md];
 
-QUIC_FRAME_MAX_STREAM_DATA = 0x11;
+QUIC_FRAME_MAX_STREAM_DATA = QG[#ms];
 
-QUIC_FRAME_CONNECTION_CLOSE = 0x1C;
+QUIC_FRAME_CONNECTION_CLOSE = QG[#cc];
 
-QUIC_FRAME_APP_CLOSE = 0x1D;
+QUIC_FRAME_APP_CLOSE = QG[#ac];
 
-local QUIC_MAX_VARINT = 4611686018427387903;
-
-/// Decoded QUIC 62-bit variable-length integer paired with [next_off].
 struct QuicVarintOut { value: int = 0, next_off: int = 0 }
 
-/// Decoded RFC 9000 QUIC short or long header packet.
 struct QuicPacket {
   is_long: bool = false,
   packet_type: int = 4,
@@ -53,7 +58,6 @@ struct QuicPacket {
   payload: [int] = [],
 }
 
-/// Decoded QUIC packet paired with [next_off].
 struct QuicPacketOut { packet: QuicPacket, next_off: int = 0 }
 
 /// Decoded or outbound RFC 9000 QUIC frame.
@@ -72,62 +76,80 @@ struct QuicFrame {
   data: [int] = [],
 }
 
-/// Decoded QUIC frame paired with [next_off].
 struct QuicFrameOut { frame: QuicFrame, next_off: int = 0 }
 
-/// Encodes a 62-bit unsigned integer [val] (`0 ..= 2^62 - 1`) in RFC 9000 §16 format onto [dst].
-quic_append_varint(dst: [int], val: int) -> [int] | #quicVarintOverflow {
-  if val < 0 || val > 4611686018427387903 { #quicVarintOverflow } else {
-    (nbytes, mask) = if val <= 63 { (1, 0) } else if val <= 16383 { (2, 0x40) } else if val <= 1073741823 {
-      (4, 0x80)
-    } else { (8, 0xC0) };
-    loop i {
-      initial .out = dst;
-      while i < nbytes;
-      sh_raw = (nbytes - 1 - i) * 8;
-      sh: int[0..=56] = if sh_raw is int[0..=56] then sh_raw else 0;
-      b = bitAnd(shr(val, sh), 255);
-      out' = out.push(if i == 0 then bitOr(mask, b) else b);
-    }.out
-  }
-}
+local q_b(buf: [int], idx: int) -> int = bitAnd(buf[idx] else #outOfBounds -> 0, QB[#b]);
 
-/// Decodes an RFC 9000 §16 variable-length integer starting at [off] in [buf].
-quic_decode_varint(buf: [int], off: int) -> QuicVarintOut | #incomplete {
-  if off < 0 || off >= buf.len { #incomplete } else {
-    b0 = bitAnd(buf[off] else #outOfBounds -> 0, 255);
-    tag = shr(b0, 6);
-    nbytes: int[1..=8] = match tag { 0 -> 1, 1 -> 2, 2 -> 4, _ -> 8 };
-    if off + nbytes > buf.len { #incomplete } else {
-      val = loop i {
-        initial .acc = bitAnd(b0, 63);
-        while i + 1 < nbytes;
-        acc' = shl(acc, 8) + bitAnd(buf[off + 1 + i] else #outOfBounds -> 0, 255);
-      }.acc;
-      QuicVarintOut(value: val, next_off: off + nbytes)
+local q_push_u32(dst: [int], v: int) -> [int] = dst
+  .push(bitAnd(shr(v, 24), QB[#b]))
+  .push(bitAnd(shr(v, 16), QB[#b]))
+  .push(bitAnd(shr(v, 8), QB[#b]))
+  .push(bitAnd(v, QB[#b]));
+
+local q_ft_atom(ft: int) -> #pa | #pi | #ak | #ae | #cr | #st | #md | #ms | #cc | #ac | #unk = if ft
+  >= QF[#st]
+  && ft <= QF[#sm] { #st } else if ft < 16 {
+  match ft { 0 -> #pa, 1 -> #pi, 2 -> #ak, 3 -> #ae, 6 -> #cr, _ -> #unk }
+} else { match ft { 16 -> #md, 17 -> #ms, 28 -> #cc, 29 -> #ac, _ -> #unk } };
+
+/// Encodes a 62-bit unsigned integer [val] (`0 ..= 2^62 - 1`) in RFC 9000 §16 format onto [dst].
+quic_append_varint(dst: [int], val: int) -> [int] | #quicVarintOverflow = if val < 0 || val > QB[#v62] {
+  #quicVarintOverflow
+} else if val <= QB[#v6] { dst.push(val) } else if val <= QB[#v14] {
+  dst.push(bitOr(QN[#b2], bitAnd(shr(val, 8), QB[#v6]))).push(bitAnd(val, QB[#b]))
+} else if val <= QB[#v30] { q_push_u32(dst, bitOr(shl(QN[#b4], 24), val)) } else {
+  q_push_u32(q_push_u32(dst, bitOr(shl(QN[#b8], 24), shr(val, 32))), val)
+};
+
+/// Decodes an RFC 9000 §16 variable-length integer starting at [off] in [buf] with a 1-byte fast path.
+quic_decode_varint(buf: [int], off: int) -> QuicVarintOut | #incomplete = if off < 0 || off >= buf.len {
+  #incomplete
+} else {
+  b0 = q_b(buf, off);
+  if b0 < QN[#b2] { QuicVarintOut(value: b0, next_off: off + 1) } else {
+    v0 = bitAnd(b0, QB[#v6]);
+    if b0 < QN[#b4] {
+      if off + 2 > buf.len then #incomplete else QuicVarintOut(
+        value: shl(v0, 8) + q_b(buf, off + 1),
+        next_off: off + 2,
+      )
+    } else if b0 < QN[#b8] {
+      if off + 4 > buf.len then #incomplete else QuicVarintOut(
+        value: shl(v0, 24) + shl(q_b(buf, off + 1), 16) + shl(q_b(buf, off + 2), 8) + q_b(buf, off + 3),
+        next_off: off + 4,
+      )
+    } else if off + 8 > buf.len { #incomplete } else {
+      hi = shl(v0, 24) + shl(q_b(buf, off + 1), 16) + shl(q_b(buf, off + 2), 8) + q_b(buf, off + 3);
+      QuicVarintOut(value: shl(hi, 32) + q_read_be(buf, off + 4, 4), next_off: off + 8)
     }
   }
-}
+};
 
-local q_pn_len(pn: int) -> int[1..=4] = if pn <= 255 { 1 } else if pn <= 65535 { 2 } else if pn <= 16777215 {
-  3
-} else { 4 };
+local q_pn_len(pn: int) -> int[1..=4] = if pn <= QB[#b] then 1 else if pn <= QM[#u16] then 2 else if pn
+  <= QM[#u24] then 3 else 4;
 
-local q_append_pn(dst: [int], pn: int, plen: int[1..=4]) -> [int] = loop i {
-  initial .out = dst;
-  while i < plen;
-  sh_raw = (plen - 1 - i) * 8;
-  sh: int[0..=24] = if sh_raw is int[0..=24] then sh_raw else 0;
-  out' = out.push(bitAnd(shr(pn, sh), 255));
-}.out;
+local q_append_pn(dst: [int], pn: int, plen: int[1..=4]) -> [int] = match plen {
+  1 -> dst.push(bitAnd(pn, QB[#b])),
+  2 -> dst.push(bitAnd(shr(pn, 8), QB[#b])).push(bitAnd(pn, QB[#b])),
+  3 -> dst.push(bitAnd(shr(pn, 16), QB[#b])).push(bitAnd(shr(pn, 8), QB[#b])).push(bitAnd(pn, QB[#b])),
+  _ -> q_push_u32(dst, pn),
+};
 
-local q_read_be(buf: [int], off: int, nbytes: int[1..=4]) -> int = loop i {
-  initial .v = 0;
-  while i < nbytes;
-  v' = shl(v, 8) + bitAnd(buf[off + i] else #outOfBounds -> 0, 255);
-}.v;
+local q_read_be(buf: [int], off: int, nbytes: int[1..=4]) -> int = match nbytes {
+  1 -> q_b(buf, off),
+  2 -> shl(q_b(buf, off), 8) + q_b(buf, off + 1),
+  3 -> shl(q_b(buf, off), 16) + shl(q_b(buf, off + 1), 8) + q_b(buf, off + 2),
+  _ -> shl(q_b(buf, off), 24) + shl(q_b(buf, off + 1), 16) + shl(q_b(buf, off + 2), 8) + q_b(buf, off + 3),
+};
 
-/// Encodes an RFC 9000 §17.2 Long Header QUIC packet (`Initial`, `0-RTT`, `Handshake`, or `Retry`).
+local q_vi(dst: [int], v: int) -> [int] | #quicProtocolError = quic_append_varint(dst, v)
+  else #quicVarintOverflow -> #quicProtocolError;
+
+local q_vi2(dst: [int], a: int, b: int) -> [int] | #quicProtocolError = match q_vi(dst, a) {
+  #quicProtocolError -> #quicProtocolError,
+  p0 -> q_vi(p0, b),
+};
+
 quic_encode_long_packet(
   pkt_type: int[0..=3],
   version: int,
@@ -137,85 +159,59 @@ quic_encode_long_packet(
   packet_num: int,
   payload: [int],
 ) -> [int] | #quicProtocolError {
-  if dcid.len > 20 || scid.len > 20 || packet_num < 0 || packet_num > 4294967295 { #quicProtocolError } else {
+  if dcid.len > QM[#cid] || scid.len > QM[#cid] || packet_num < 0 || packet_num > QM[#u32] {
+    #quicProtocolError
+  } else {
     pn_len = q_pn_len(packet_num);
-    first = bitOr(0xC0, bitOr(shl(pkt_type, 4), pn_len - 1));
-    p0 = [
-      first,
-      bitAnd(shr(version, 24), 255),
-      bitAnd(shr(version, 16), 255),
-      bitAnd(shr(version, 8), 255),
-      bitAnd(version, 255),
-      dcid.len,
-    ];
-    p1 = http_append_bytes(http_append_bytes(p0, dcid).push(scid.len), scid);
-    match if pkt_type == QUIC_PKT_INITIAL {
-      match quic_append_varint(p1, token.len) {
-        #quicVarintOverflow -> #quicProtocolError,
-        tk -> http_append_bytes(tk, token),
-      }
-    } else { p1 } {
+    first = bitOr(QN[#b8], bitOr(shl(pkt_type, 4), pn_len - 1));
+    p0 = http_append_bytes(q_push_u32([first], version).push(dcid.len), dcid);
+    p1 = http_append_bytes(p0.push(scid.len), scid);
+    match if pkt_type == QP[#in] then match q_vi(p1, token.len) {
       #quicProtocolError -> #quicProtocolError,
-      hdr -> if pkt_type == QUIC_PKT_RETRY { http_append_bytes(hdr, payload) } else {
-        match quic_append_varint(hdr, pn_len + payload.len) {
-          #quicVarintOverflow -> #quicProtocolError,
-          p3 -> http_append_bytes(q_append_pn(p3, packet_num, pn_len), payload),
-        }
+      tk -> http_append_bytes(tk, token),
+    } else p1 {
+      #quicProtocolError -> #quicProtocolError,
+      hdr -> if pkt_type == QP[#rt] then http_append_bytes(hdr, payload) else match q_vi(
+        hdr,
+        pn_len + payload.len,
+      ) {
+        #quicProtocolError -> #quicProtocolError,
+        p3 -> http_append_bytes(q_append_pn(p3, packet_num, pn_len), payload),
       },
     }
   }
 }
 
-/// Encodes an RFC 9000 §17.3 Short Header (`1-RTT`) QUIC packet.
-quic_encode_short_packet(dcid: [int], packet_num: int, key_phase: bool, payload: [int]) -> [int]
-  | #quicProtocolError {
-  if dcid.len > 20 || packet_num < 0 || packet_num > 4294967295 { #quicProtocolError } else {
-    pn_len = q_pn_len(packet_num);
-    first = bitOr(0x40, bitOr(if key_phase then 0x04 else 0, pn_len - 1));
-    p0 = http_append_bytes([first], dcid);
-    http_append_bytes(q_append_pn(p0, packet_num, pn_len), payload)
+quic_encode_short_packet(dcid: [int], pn: int, kp: bool, pl: [int]) -> [int] | #quicProtocolError {
+  if dcid.len > QM[#cid] || pn < 0 || pn > QM[#u32] { #quicProtocolError } else {
+    pn_len = q_pn_len(pn);
+    first = bitOr(QN[#b2], bitOr(if kp then QP[#kp] else 0, pn_len - 1));
+    http_append_bytes(q_append_pn(http_append_bytes([first], dcid), pn, pn_len), pl)
   }
 }
 
 local q_decode_long(buf: [int], off: int, b0: int) -> QuicPacketOut | #incomplete | #quicProtocolError {
   if off + 7 > buf.len { #incomplete } else {
     pt = bitAnd(shr(b0, 4), 3);
-    pn_len: int[1..=4] = match bitAnd(b0, 3) { 0 -> 1, 1 -> 2, 2 -> 3, _ -> 4 };
+    pn_len = bitAnd(b0, 3) + 1;
     ver = q_read_be(buf, off + 1, 4);
-    dlen = bitAnd(buf[off + 5] else #outOfBounds -> 0, 255);
-    if dlen > 20 || off + 7 + dlen > buf.len { #quicProtocolError } else {
-      dcid = buf.slice(off + 6, off + 6 + dlen);
-      slen_off = off + 6 + dlen;
-      slen = bitAnd(buf[slen_off] else #outOfBounds -> 0, 255);
-      p_after_id = slen_off + 1 + slen;
-      if slen > 20 || p_after_id > buf.len { #quicProtocolError } else {
-        scid = buf.slice(slen_off + 1, p_after_id);
-        (after_tok, token) = if pt == QUIC_PKT_INITIAL {
-          match quic_decode_varint(buf, p_after_id) {
-            #incomplete -> (-1, []),
-            tv -> if tv.next_off + tv.value > buf.len { (-1, []) } else {
-              (tv.next_off + tv.value, buf.slice(tv.next_off, tv.next_off + tv.value))
-            },
-          }
-        } else { (p_after_id, []) };
-        if after_tok < 0 { #incomplete } else {
-          tail = if pt == QUIC_PKT_RETRY { (0, after_tok, buf.len, buf.len) } else {
-            match quic_decode_varint(buf, after_tok) {
-              #incomplete -> (-1, 0, 0, 0),
-              lv -> if lv.value < pn_len { (-2, 0, 0, 0) } else if lv.next_off + lv.value > buf.len {
-                (-1, 0, 0, 0)
-              } else {
-                (
-                  q_read_be(buf, lv.next_off, pn_len),
-                  lv.next_off + pn_len,
-                  lv.next_off + lv.value,
-                  lv.next_off + lv.value,
-                )
-              },
-            }
-          };
-          (pn, ps, pe, nend) = tail;
-          if pn == -2 { #quicProtocolError } else if pn < 0 { #incomplete } else {
+    dlen = q_b(buf, off + 5);
+    so = off + 6 + dlen;
+    if dlen > QM[#cid] || so + 1 > buf.len { #quicProtocolError } else {
+      slen = q_b(buf, so);
+      pai = so + 1 + slen;
+      if slen > QM[#cid] || pai > buf.len { #quicProtocolError } else {
+        dcid = buf.slice(off + 6, so);
+        scid = buf.slice(so + 1, pai);
+        (at, tok) = if pt == QP[#in] then match quic_decode_varint(buf, pai) {
+          #incomplete -> (-1, []),
+          tv -> if tv.next_off + tv.value > buf.len then (-1, []) else (
+            tv.next_off + tv.value,
+            buf.slice(tv.next_off, tv.next_off + tv.value),
+          ),
+        } else (pai, []);
+        if at < 0 { #incomplete } else {
+          if pt == QP[#rt] {
             QuicPacketOut(
               packet: QuicPacket(
                 is_long: true,
@@ -223,12 +219,29 @@ local q_decode_long(buf: [int], off: int, b0: int) -> QuicPacketOut | #incomplet
                 version: ver,
                 dcid:,
                 scid:,
-                token:,
-                packet_num: pn,
-                payload: buf.slice(ps, pe),
+                token: tok,
+                payload: buf.slice(at, buf.len),
               ),
-              next_off: nend,
+              next_off: buf.len,
             )
+          } else {
+            match quic_decode_varint(buf, at) {
+              #incomplete -> #incomplete,
+              lv -> if lv.value < pn_len then #quicProtocolError else if lv.next_off + lv.value
+                > buf.len then #incomplete else QuicPacketOut(
+                packet: QuicPacket(
+                  is_long: true,
+                  packet_type: pt,
+                  version: ver,
+                  dcid:,
+                  scid:,
+                  token: tok,
+                  packet_num: q_read_be(buf, lv.next_off, pn_len),
+                  payload: buf.slice(lv.next_off + pn_len, lv.next_off + lv.value),
+                ),
+                next_off: lv.next_off + lv.value,
+              ),
+            }
           }
         }
       }
@@ -236,265 +249,251 @@ local q_decode_long(buf: [int], off: int, b0: int) -> QuicPacketOut | #incomplet
   }
 }
 
-/// Decodes one RFC 9000 short or long header QUIC packet at [off] with known [short_dcid_len].
-quic_decode_packet(buf: [int], off: int, short_dcid_len: int) -> QuicPacketOut
-  | #incomplete
-  | #quicProtocolError {
+quic_decode_packet(buf: [int], off: int, sd: int) -> QuicPacketOut | #incomplete | #quicProtocolError {
   if off < 0 || off >= buf.len { #incomplete } else {
-    b0 = bitAnd(buf[off] else #outOfBounds -> 0, 255);
-    if bitAnd(b0, 0x40) == 0 { #quicProtocolError } else if bitAnd(b0, 0x80) != 0 {
+    b0 = q_b(buf, off);
+    if bitAnd(b0, QN[#b2]) == 0 { #quicProtocolError } else if bitAnd(b0, QN[#b4]) != 0 {
       q_decode_long(buf, off, b0)
-    } else if short_dcid_len < 0 || short_dcid_len > 20 { #quicProtocolError } else {
-      pn_len: int[1..=4] = match bitAnd(b0, 3) { 0 -> 1, 1 -> 2, 2 -> 3, _ -> 4 };
-      hdr_end = off + 1 + short_dcid_len + pn_len;
-      if hdr_end > buf.len { #incomplete } else {
-        dcid = buf.slice(off + 1, off + 1 + short_dcid_len);
-        pn = q_read_be(buf, off + 1 + short_dcid_len, pn_len);
-        kp = bitAnd(b0, 0x04) != 0;
-        QuicPacketOut(
-          packet: QuicPacket(
-            is_long: false,
-            packet_type: QUIC_PKT_SHORT,
-            version: QUIC_V1,
-            dcid:,
-            packet_num: pn,
-            key_phase: kp,
-            payload: buf.slice(hdr_end, buf.len),
-          ),
-          next_off: buf.len,
-        )
-      }
+    } else if sd < 0 || sd > QM[#cid] { #quicProtocolError } else {
+      pn_len = bitAnd(b0, 3) + 1;
+      he = off + 1 + sd + pn_len;
+      p = QuicPacket(
+        dcid: buf.slice(off + 1, off + 1 + sd),
+        packet_num: q_read_be(buf, off + 1 + sd, pn_len),
+        key_phase: bitAnd(b0, QP[#kp]) != 0,
+        payload: buf.slice(he, buf.len),
+      );
+      if he > buf.len then #incomplete else QuicPacketOut(packet: p, next_off: buf.len)
     }
   }
 }
 
-local q_vi_or_empty(dst: [int], v: int) -> [int] = if dst.len == 0 then [] else quic_append_varint(dst, v)
-  else #quicVarintOverflow -> [];
+/// Appends one RFC 9000 QUIC frame [f] directly onto [dst] without intermediate per-frame arrays.
+quic_append_frame(dst: [int], f: QuicFrame) -> [int] | #quicProtocolError = match q_ft_atom(f.frame_type) {
+  #pa -> dst.push(QF[#pa]),
+  #pi -> dst.push(QF[#pi]),
+  #ak -> match q_vi2(dst.push(QF[#ak]), f.ack_largest, f.ack_delay) {
+    #quicProtocolError -> #quicProtocolError,
+    p1 -> q_vi(p1.push(0), f.ack_first_range),
+  },
+  #cr -> match q_vi2(dst.push(QF[#cr]), f.offset, f.data.len) {
+    #quicProtocolError -> #quicProtocolError,
+    p1 -> http_append_bytes(p1, f.data),
+  },
+  #st -> {
+    ft = bitOr(
+      QF[#st],
+      bitOr(if f.offset > 0 then QP[#sO] else 0, bitOr(QP[#sL], if f.fin then QP[#sF] else 0)),
+    );
+    match if f.offset > 0 then q_vi2(dst.push(ft), f.stream_id, f.offset) else q_vi(
+      dst.push(ft),
+      f.stream_id,
+    ) {
+      #quicProtocolError -> #quicProtocolError,
+      p1 -> match q_vi(p1, f.data.len) {
+        #quicProtocolError -> #quicProtocolError,
+        p2 -> http_append_bytes(p2, f.data),
+      },
+    }
+  },
+  #md -> q_vi(dst.push(QG[#md]), f.max_val),
+  #ms -> q_vi2(dst.push(QG[#ms]), f.stream_id, f.max_val),
+  (#cc | #ac) -> match if f.frame_type == QG[#cc] then q_vi2(
+    dst.push(f.frame_type),
+    f.error_code,
+    f.close_frame_type,
+  ) else q_vi(dst.push(f.frame_type), f.error_code) {
+    #quicProtocolError -> #quicProtocolError,
+    p1 -> match q_vi(p1, f.reason.len) {
+      #quicProtocolError -> #quicProtocolError,
+      p2 -> http_append_bytes(p2, f.reason),
+    },
+  },
+  (#ae | #unk) -> #quicProtocolError,
+};
 
-/// Encodes one RFC 9000 QUIC frame [f].
-quic_encode_frame(f: QuicFrame) -> [int] | #quicProtocolError {
-  match f.frame_type {
-    0x00 -> [0x00],
-    0x01 -> [0x01],
-    0x02 -> {
-      p0 = q_vi_or_empty([0x02], f.ack_largest);
-      p1 = q_vi_or_empty(p0, f.ack_delay);
-      p2 = if p1.len == 0 then [] else q_vi_or_empty(p1.push(0), f.ack_first_range);
-      if p2.len == 0 then #quicProtocolError else p2
-    },
-    0x06 -> {
-      p0 = q_vi_or_empty([0x06], f.offset);
-      p1 = q_vi_or_empty(p0, f.data.len);
-      if p1.len == 0 then #quicProtocolError else http_append_bytes(p1, f.data)
-    },
-    0x08 -> {
-      ft = bitOr(0x08, bitOr(if f.offset > 0 then 0x04 else 0, bitOr(0x02, if f.fin then 0x01 else 0)));
-      p0 = q_vi_or_empty([ft], f.stream_id);
-      p1 = if f.offset > 0 then q_vi_or_empty(p0, f.offset) else p0;
-      p2 = q_vi_or_empty(p1, f.data.len);
-      if p2.len == 0 then #quicProtocolError else http_append_bytes(p2, f.data)
-    },
-    0x10 -> {
-      p0 = q_vi_or_empty([0x10], f.max_val);
-      if p0.len == 0 then #quicProtocolError else p0
-    },
-    0x11 -> {
-      p0 = q_vi_or_empty([0x11], f.stream_id);
-      p1 = q_vi_or_empty(p0, f.max_val);
-      if p1.len == 0 then #quicProtocolError else p1
-    },
-    (0x1C | 0x1D) -> {
-      p0 = q_vi_or_empty([f.frame_type], f.error_code);
-      p1 = if f.frame_type == 0x1C then q_vi_or_empty(p0, f.close_frame_type) else p0;
-      p2 = q_vi_or_empty(p1, f.reason.len);
-      if p2.len == 0 then #quicProtocolError else http_append_bytes(p2, f.reason)
-    },
-    _ -> #quicProtocolError,
-  }
+quic_append_frames(dst: [int], frames: [QuicFrame]) -> [int] | #quicProtocolError {
+  lp = loop i {
+    initial .out = dst;
+    initial .bad = false;
+    while i < frames.len && !bad;
+    (nb, no) = match quic_append_frame(out, frames[i] else #outOfBounds -> QuicFrame()) {
+      #quicProtocolError -> (true, out),
+      next -> (false, next),
+    };
+    bad' = nb;
+    out' = no;
+  };
+  if lp.bad then #quicProtocolError else lp.out
 }
 
-local q_decode_stream(buf: [int], off: int, ft: int) -> QuicFrameOut | #incomplete | #quicProtocolError {
-  has_off = bitAnd(ft, 0x04) != 0;
-  has_len = bitAnd(ft, 0x02) != 0;
-  fin = bitAnd(ft, 0x01) != 0;
-  match quic_decode_varint(buf, off + 1) {
-    #incomplete -> #incomplete,
-    sv -> {
-      off_pair = if has_off {
-        match quic_decode_varint(buf, sv.next_off) { #incomplete -> (-1, 0), ov -> (ov.next_off, ov.value) }
-      } else { (sv.next_off, 0) };
-      (p1, stream_off) = off_pair;
-      if p1 < 0 { #incomplete } else {
-        len_pair = if has_len {
-          match quic_decode_varint(buf, p1) { #incomplete -> (-1, 0), lv -> (lv.next_off, lv.value) }
-        } else { (p1, buf.len - p1) };
-        (p2, dlen) = len_pair;
-        if p2 < 0 || p2 + dlen > buf.len { #incomplete } else if stream_off + dlen > QUIC_MAX_VARINT {
-          #quicProtocolError
-        } else {
-          QuicFrameOut(
-            frame: QuicFrame(
-              frame_type: QUIC_FRAME_STREAM,
-              stream_id: sv.value,
-              offset: stream_off,
-              fin:,
-              data: buf.slice(p2, p2 + dlen),
-            ),
-            next_off: p2 + dlen,
-          )
-        }
-      }
-    },
-  }
-}
+quic_encode_frame(f: QuicFrame) -> [int] | #quicProtocolError = quic_append_frame([], f);
 
-local q_skip_varints(buf: [int], start: int, count: int) -> int = loop i {
-  initial .p = start;
-  while i < count && p >= 0;
-  p' = match quic_decode_varint(buf, p) { #incomplete -> -1, v -> v.next_off };
-}.p;
+local q_ovi(b: [int], o: int, r: bool) -> (int, int) = if !r then (o, 0) else match quic_decode_varint(b, o) {
+  #incomplete -> (-1, 0),
+  v -> (v.next_off, v.value),
+};
 
-local q_decode_ack(buf: [int], off: int, ft: int) -> QuicFrameOut | #incomplete | #quicProtocolError {
-  match quic_decode_varint(buf, off + 1) {
+local q_dec_st(b: [int], off: int, ft: int) -> QuicFrameOut
+  | #incomplete
+  | #quicProtocolError = match quic_decode_varint(b, off + 1) {
+  #incomplete -> #incomplete,
+  sv -> {
+    (p1, soff) = q_ovi(b, sv.next_off, bitAnd(ft, QP[#sO]) != 0);
+    if p1 < 0 { #incomplete } else {
+      (p2, dlen) = if bitAnd(ft, QP[#sL]) != 0 then q_ovi(b, p1, true) else (p1, b.len - p1);
+      en = p2 + dlen;
+      if p2 < 0 || en > b.len then #incomplete else if soff + dlen
+        > QB[#v62] then #quicProtocolError else QuicFrameOut(
+        frame: QuicFrame(
+          frame_type: QF[#st],
+          stream_id: sv.value,
+          offset: soff,
+          fin: bitAnd(ft, QP[#sF]) != 0,
+          data: b.slice(p2, en),
+        ),
+        next_off: en,
+      )
+    }
+  },
+};
+
+local q_dec_ak(b: [int], off: int, ft: int) -> QuicFrameOut
+  | #incomplete
+  | #quicProtocolError = match quic_decode_varint(b, off + 1) {
+  #incomplete -> #incomplete,
+  lg -> match quic_decode_varint(b, lg.next_off) {
     #incomplete -> #incomplete,
-    lg -> match quic_decode_varint(buf, lg.next_off) {
+    dl -> match quic_decode_varint(b, dl.next_off) {
       #incomplete -> #incomplete,
-      dl -> match quic_decode_varint(buf, dl.next_off) {
+      rc -> match quic_decode_varint(b, rc.next_off) {
         #incomplete -> #incomplete,
-        rc -> match quic_decode_varint(buf, rc.next_off) {
-          #incomplete -> #incomplete,
-          fr -> if fr.value > lg.value { #quicProtocolError } else if rc.value > buf.len {
-            #incomplete
-          } else {
-            rp = loop i {
-              initial .p = fr.next_off;
-              initial sm = lg.value - fr.value;
-              initial .st = 0;
-              while i < rc.value && st == 0;
-              (nst, np, nsm) = match quic_decode_varint(buf, p) {
-                #incomplete -> (-1, p, sm),
-                gp -> match quic_decode_varint(buf, gp.next_off) {
-                  #incomplete -> (-1, p, sm),
-                  rl -> if gp.value + 2 > sm || rl.value > sm - gp.value - 2 then (-2, p, sm) else (
-                    0,
-                    rl.next_off,
-                    sm - gp.value - 2 - rl.value,
-                  ),
-                },
-              };
-              st' = nst;
-              p' = np;
-              sm' = nsm;
-            };
-            ep = if rp.st != 0 then rp.st else if ft == 0x03 then q_skip_varints(buf, rp.p, 3) else rp.p;
-            if ep == -2 { #quicProtocolError } else if ep < 0 { #incomplete } else {
-              QuicFrameOut(
-                frame: QuicFrame(
-                  frame_type: QUIC_FRAME_ACK,
-                  ack_largest: lg.value,
-                  ack_delay: dl.value,
-                  ack_first_range: fr.value,
+        fr -> if fr.value > lg.value { #quicProtocolError } else if rc.value > b.len { #incomplete } else {
+          rp = loop i {
+            initial .p = fr.next_off;
+            initial sm = lg.value - fr.value;
+            initial .st: #ok | #incomplete | #proto = #ok;
+            while i < rc.value && st == #ok;
+            (nst, np, nsm) = match quic_decode_varint(b, p) {
+              #incomplete -> (#incomplete, p, sm),
+              gp -> match quic_decode_varint(b, gp.next_off) {
+                #incomplete -> (#incomplete, p, sm),
+                rl -> if gp.value + 2 > sm || rl.value > sm - gp.value - 2 then (#proto, p, sm) else (
+                  #ok,
+                  rl.next_off,
+                  sm - gp.value - 2 - rl.value,
                 ),
-                next_off: ep,
-              )
-            }
-          },
+              },
+            };
+            st' = nst;
+            p' = np;
+            sm' = nsm;
+          };
+          match rp.st {
+            #proto -> #quicProtocolError,
+            #incomplete -> #incomplete,
+            #ok -> {
+              ep = if ft != QF[#ae] then rp.p else loop j {
+                initial .q = rp.p;
+                while j < 3 && q >= 0;
+                q' = match quic_decode_varint(b, q) { #incomplete -> -1, v -> v.next_off };
+              }.q;
+              f0 = QuicFrame(
+                frame_type: QF[#ak],
+                ack_largest: lg.value,
+                ack_delay: dl.value,
+                ack_first_range: fr.value,
+              );
+              if ep < 0 then #incomplete else QuicFrameOut(frame: f0, next_off: ep)
+            },
+          }
         },
       },
     },
-  }
-}
+  },
+};
 
-local q_decode_close(buf: [int], off: int, ft: int) -> QuicFrameOut | #incomplete | #quicProtocolError {
-  match quic_decode_varint(buf, off + 1) {
-    #incomplete -> #incomplete,
-    ec -> {
-      ft_pair = if ft == 0x1C {
-        match quic_decode_varint(buf, ec.next_off) { #incomplete -> (-1, 0), fv -> (fv.next_off, fv.value) }
-      } else { (ec.next_off, 0) };
-      (p1, cft) = ft_pair;
-      if p1 < 0 { #incomplete } else {
-        match quic_decode_varint(buf, p1) {
-          #incomplete -> #incomplete,
-          rl -> if rl.next_off + rl.value > buf.len { #incomplete } else {
-            QuicFrameOut(
-              frame: QuicFrame(
-                frame_type: ft,
-                error_code: ec.value,
-                close_frame_type: cft,
-                reason: buf.slice(rl.next_off, rl.next_off + rl.value),
-              ),
-              next_off: rl.next_off + rl.value,
-            )
-          },
-        }
-      }
-    },
-  }
-}
-
-/// Decodes one RFC 9000 QUIC frame starting at [off] in [buf].
-quic_decode_frame(buf: [int], off: int) -> QuicFrameOut | #incomplete | #quicProtocolError {
-  if off < 0 || off >= buf.len { #incomplete } else {
-    ft = bitAnd(buf[off] else #outOfBounds -> 0, 255);
-    if ft is int[0x08..=0x0F] { q_decode_stream(buf, off, ft) } else {
-      match ft {
-        0x00 -> QuicFrameOut(frame: QuicFrame(frame_type: 0x00), next_off: off + 1),
-        0x01 -> QuicFrameOut(frame: QuicFrame(frame_type: 0x01), next_off: off + 1),
-        (0x02 | 0x03) -> q_decode_ack(buf, off, ft),
-        0x06 -> match quic_decode_varint(buf, off + 1) {
-          #incomplete -> #incomplete,
-          ov -> match quic_decode_varint(buf, ov.next_off) {
-            #incomplete -> #incomplete,
-            lv -> if lv.next_off + lv.value > buf.len { #incomplete } else if ov.value + lv.value
-              > QUIC_MAX_VARINT { #quicProtocolError } else {
-              QuicFrameOut(
-                frame: QuicFrame(
-                  frame_type: 0x06,
-                  offset: ov.value,
-                  data: buf.slice(lv.next_off, lv.next_off + lv.value),
-                ),
-                next_off: lv.next_off + lv.value,
-              )
-            },
-          },
-        },
-        0x10 -> match quic_decode_varint(buf, off + 1) {
-          #incomplete -> #incomplete,
-          mv -> QuicFrameOut(frame: QuicFrame(frame_type: 0x10, max_val: mv.value), next_off: mv.next_off),
-        },
-        0x11 -> match quic_decode_varint(buf, off + 1) {
-          #incomplete -> #incomplete,
-          sv -> match quic_decode_varint(buf, sv.next_off) {
-            #incomplete -> #incomplete,
-            mv -> QuicFrameOut(
-              frame: QuicFrame(frame_type: 0x11, stream_id: sv.value, max_val: mv.value),
-              next_off: mv.next_off,
-            ),
-          },
-        },
-        (0x1C | 0x1D) -> q_decode_close(buf, off, ft),
-        _ -> #quicProtocolError,
-      }
+local q_dec_cl(b: [int], off: int, ft: int) -> QuicFrameOut
+  | #incomplete
+  | #quicProtocolError = match quic_decode_varint(b, off + 1) {
+  #incomplete -> #incomplete,
+  ec -> {
+    (p1, cft) = q_ovi(b, ec.next_off, ft == QG[#cc]);
+    if p1 < 0 then #incomplete else match quic_decode_varint(b, p1) {
+      #incomplete -> #incomplete,
+      rl -> {
+        en = rl.next_off + rl.value;
+        if en > b.len then #incomplete else QuicFrameOut(
+          frame: QuicFrame(
+            frame_type: ft,
+            error_code: ec.value,
+            close_frame_type: cft,
+            reason: b.slice(rl.next_off, en),
+          ),
+          next_off: en,
+        )
+      },
     }
+  },
+};
+
+quic_decode_frame(buf: [int], off: int) -> QuicFrameOut | #incomplete | #quicProtocolError = if off < 0
+  || off >= buf.len { #incomplete } else {
+  ft = q_b(buf, off);
+  match q_ft_atom(ft) {
+    #st -> q_dec_st(buf, off, ft),
+    #pa -> QuicFrameOut(frame: QuicFrame(frame_type: QF[#pa]), next_off: off + 1),
+    #pi -> QuicFrameOut(frame: QuicFrame(frame_type: QF[#pi]), next_off: off + 1),
+    (#ak | #ae) -> q_dec_ak(buf, off, ft),
+    #cr -> match quic_decode_varint(buf, off + 1) {
+      #incomplete -> #incomplete,
+      ov -> match quic_decode_varint(buf, ov.next_off) {
+        #incomplete -> #incomplete,
+        lv -> if lv.next_off + lv.value > buf.len then #incomplete else if ov.value + lv.value
+          > QB[#v62] then #quicProtocolError else QuicFrameOut(
+          frame: QuicFrame(
+            frame_type: QF[#cr],
+            offset: ov.value,
+            data: buf.slice(lv.next_off, lv.next_off + lv.value),
+          ),
+          next_off: lv.next_off + lv.value,
+        ),
+      },
+    },
+    #md -> match quic_decode_varint(buf, off + 1) {
+      #incomplete -> #incomplete,
+      mv -> QuicFrameOut(frame: QuicFrame(frame_type: QG[#md], max_val: mv.value), next_off: mv.next_off),
+    },
+    #ms -> match quic_decode_varint(buf, off + 1) {
+      #incomplete -> #incomplete,
+      sv -> match quic_decode_varint(buf, sv.next_off) {
+        #incomplete -> #incomplete,
+        mv -> QuicFrameOut(
+          frame: QuicFrame(frame_type: QG[#ms], stream_id: sv.value, max_val: mv.value),
+          next_off: mv.next_off,
+        ),
+      },
+    },
+    (#cc | #ac) -> q_dec_cl(buf, off, ft),
+    #unk -> #quicProtocolError,
   }
-}
+};
 
 /// Decodes all consecutive RFC 9000 QUIC frames from packet payload [buf].
 quic_decode_frames(buf: [int]) -> [QuicFrame] | #incomplete | #quicProtocolError {
   lp = loop {
     initial pos = 0;
     initial .frames: [QuicFrame] = [];
-    initial .err = 0;
-    while pos < buf.len && err == 0;
+    initial .err: #ok | #incomplete | #proto = #ok;
+    while pos < buf.len && err == #ok;
     (ne, nf, np) = match quic_decode_frame(buf, pos) {
-      #incomplete -> (1, frames, pos),
-      #quicProtocolError -> (2, frames, pos),
-      fo -> (0, frames.push(fo.frame), fo.next_off),
+      #incomplete -> (#incomplete, frames, pos),
+      #quicProtocolError -> (#proto, frames, pos),
+      fo -> (#ok, frames.push(fo.frame), fo.next_off),
     };
     err' = ne;
     frames' = nf;
     pos' = np;
   };
-  if lp.err == 1 then #incomplete else if lp.err == 2 then #quicProtocolError else lp.frames
+  match lp.err { #incomplete -> #incomplete, #proto -> #quicProtocolError, #ok -> lp.frames }
 }

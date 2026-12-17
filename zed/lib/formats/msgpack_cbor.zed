@@ -1,10 +1,30 @@
 //! MessagePack & RFC 8949 Canonical CBOR binary codecs (`zed/lib/formats/msgpack_cbor.zed`, `PortCaps = []`):
 //! encoders + iterative anti-OOM depth/item-capped decoders. Pure, zero I/O.
 
-/// Summary statistics produced by MessagePack and CBOR validators.
+local MP1 = { #ni -> 0xC0, #un -> 0xC1, #fa -> 0xC2, #tr -> 0xC3, #b8 -> 0xC4, #b16 -> 0xC5, #b32 -> 0xC6 };
+
+local MP2 = { #e8 -> 0xC7, #e16 -> 0xC8, #e32 -> 0xC9, #f32 -> 0xCA, #f64 -> 0xCB, #u8 -> 0xCC };
+
+local MP3 = { #u16 -> 0xCD, #u32 -> 0xCE, #u64 -> 0xCF, #i8 -> 0xD0, #i16 -> 0xD1, #i32 -> 0xD2 };
+
+local MP4 = { #i64 -> 0xD3, #fe1 -> 0xD4, #fe2 -> 0xD5, #fe4 -> 0xD6, #fe8 -> 0xD7, #fe16 -> 0xD8 };
+
+local MP5 = { #s8 -> 0xD9, #s16 -> 0xDA, #s32 -> 0xDB, #a16 -> 0xDC, #a32 -> 0xDD, #m16 -> 0xDE };
+
+local MP6 = { #m32 -> 0xDF, #fm -> 0x80, #fa0 -> 0x90, #fs -> 0xA0 };
+
+local CB = { #ui -> 0, #ni -> 1, #by -> 2, #tx -> 3, #ar -> 4, #mp -> 5, #tg -> 6, #si -> 7 };
+
+local CBA = { #a1 -> 24, #a2 -> 25, #a4 -> 26, #a8 -> 27, #ai -> 31, #fa -> 0xF4, #tr -> 0xF5, #nu -> 0xF6 };
+
+local CBB = { #f64 -> 0xFB, #bk -> 0xFF };
+
+local MC = { #b -> 0xFF, #u8 -> 255, #u16 -> 65535, #u32 -> 4294967295, #fnv -> 2166136261 };
+
+local MH = { #mA -> 1315423911, #mB -> 2654435761, #mod -> 2147483647 };
+
 struct MpcbStats { items: int = 0, max_depth: int = 0, bytes_read: int = 0, checksum: int = 0 }
 
-/// Iterative MessagePack decoder state.
 struct MpcbStep {
   pos: int = 0,
   rem_st: [int] = [],
@@ -12,211 +32,226 @@ struct MpcbStep {
   items: int = 0,
   peak: int = 0,
   hash: int = 0,
-  err: int = 0,
+  err: #ok | #trunc | #invalid | #limit = #ok,
 }
 
-local mc_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd(
-  buf[i] else #outOfBounds -> 0,
-  0xFF,
+local mc_b(b: [int], i: int) -> int = if i < 0 || i >= b.len() then -1 else bitAnd(
+  b[i] else #outOfBounds -> 0,
+  MC[#b],
 );
 
-local mc_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
+local mc_get(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local mc_mix(h: int, x: int) -> int {
-  r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
-  if r < 0 then r + 2147483647 else r
-}
+local mc_mix(h: int, x: int) -> int = ((h * MH[#mA] + x * MH[#mB] + 17) mod MH[#mod] + MH[#mod]) mod MH[#mod];
 
-local mc_push_be(out: [int], val: int, width: int) -> [int] = loop i {
-  initial .acc = out;
-  while i < width;
-  raw_shift = (width - 1 - i) * 8;
-  acc' = acc.push(bitAnd(shr(val, if raw_shift >= 0 then raw_shift else 0), 0xFF));
-}.acc;
+local mc_push_u32(o: [int], v: int) -> [int] = o
+  .push(bitAnd(shr(v, 24), MC[#b]))
+  .push(bitAnd(shr(v, 16), MC[#b]))
+  .push(bitAnd(shr(v, 8), MC[#b]))
+  .push(bitAnd(v, MC[#b]));
 
-local mc_read_be(buf: [int], off: int, width: int) -> int = loop i {
-  initial .acc = 0;
-  while i < width;
-  acc' = acc * 256 + mc_b(buf, off + i);
-}.acc;
+local mc_push_be(o: [int], v: int, w: int) -> [int] = match w {
+  2 -> o.push(bitAnd(shr(v, 8), MC[#b])).push(bitAnd(v, MC[#b])),
+  4 -> mc_push_u32(o, v),
+  _ -> mc_push_u32(mc_push_u32(o, shr(v, 32)), v),
+};
+
+local mc_pb(o: [int], t: int, v: int, w: int) -> [int] = mc_push_be(o.push(t), v, w);
+
+local mc_read_u32(b: [int], o: int) -> int = shl(mc_b(b, o), 24)
+  + shl(mc_b(b, o + 1), 16)
+  + shl(mc_b(b, o + 2), 8)
+  + mc_b(b, o + 3);
+
+local mc_read_be(buf: [int], off: int, w: int) -> int = match w {
+  1 -> mc_b(buf, off),
+  2 -> shl(mc_b(buf, off), 8) + mc_b(buf, off + 1),
+  4 -> mc_read_u32(buf, off),
+  _ -> shl(mc_read_u32(buf, off), 32) + mc_read_u32(buf, off + 4),
+};
 
 local mc_append(dst: [int], src: [int]) -> [int] = loop i {
   initial .acc = dst;
   while i < src.len();
-  acc' = acc.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
+  acc' = acc.push(bitAnd(src[i] else #outOfBounds -> 0, MC[#b]));
 }.acc;
 
-// --- 1. MessagePack Encoders (fixint, int/uint 8..64, f32/f64, str, bin, array, map, ext) ---
+mpcb_mp_enc_nil(out: [int]) -> [int] = out.push(MP1[#ni]);
 
-mpcb_mp_enc_nil(out: [int]) -> [int] = out.push(0xC0);
-
-mpcb_mp_enc_bool(out: [int], v: bool) -> [int] = out.push(if v { 0xC3 } else { 0xC2 });
+mpcb_mp_enc_bool(out: [int], v: bool) -> [int] = out.push(if v then MP1[#tr] else MP1[#fa]);
 
 mpcb_mp_enc_int(out: [int], v: int) -> [int] = if v >= 0 {
-  if v <= 127 { out.push(v) } else if v <= 255 { out.push(0xCC).push(v) } else if v <= 65535 {
-    mc_push_be(out.push(0xCD), v, 2)
-  } else if v <= 4294967295 { mc_push_be(out.push(0xCE), v, 4) } else { mc_push_be(out.push(0xCF), v, 8) }
-} else if v >= -32 { out.push(bitAnd(v, 0xFF)) } else if v >= -128 {
-  out.push(0xD0).push(bitAnd(v, 0xFF))
-} else if v >= -32768 { mc_push_be(out.push(0xD1), v, 2) } else if v >= -2147483648 {
-  mc_push_be(out.push(0xD2), v, 4)
-} else { mc_push_be(out.push(0xD3), v, 8) };
+  if v <= 127 then out.push(v) else if v <= MC[#u8] then out.push(MP2[#u8]).push(v) else if v
+    <= MC[#u16] then mc_pb(out, MP3[#u16], v, 2) else if v <= MC[#u32] then mc_push_be(
+    out.push(MP3[#u32]),
+    v,
+    4,
+  ) else mc_pb(out, MP3[#u64], v, 8)
+} else if v >= -32 { out.push(bitAnd(v, MC[#b])) } else if v >= -128 {
+  out.push(MP3[#i8]).push(bitAnd(v, MC[#b]))
+} else if v >= -32768 { mc_pb(out, MP3[#i16], v, 2) } else if v >= -2147483648 {
+  mc_pb(out, MP3[#i32], v, 4)
+} else { mc_pb(out, MP4[#i64], v, 8) };
 
-mpcb_mp_enc_f32_bits(out: [int], bits32: int) -> [int] = mc_push_be(out.push(0xCA), bits32, 4);
+mpcb_mp_enc_f32_bits(out: [int], bits32: int) -> [int] = mc_pb(out, MP2[#f32], bits32, 4);
 
-mpcb_mp_enc_f64_bits(out: [int], bits64: int) -> [int] = mc_push_be(out.push(0xCB), bits64, 8);
+mpcb_mp_enc_f64_bits(out: [int], bits64: int) -> [int] = mc_pb(out, MP2[#f64], bits64, 8);
 
-mpcb_mp_enc_str(out: [int], s: [int]) -> [int] {
+mpcb_mp_enc_str(o: [int], s: [int]) -> [int] {
   n = s.len();
-  hdr = if n <= 31 { out.push(0xA0 + n) } else if n <= 255 { out.push(0xD9).push(n) } else if n <= 65535 {
-    mc_push_be(out.push(0xDA), n, 2)
-  } else { mc_push_be(out.push(0xDB), n, 4) };
-  mc_append(hdr, s)
+  mc_append(
+    if n <= 31 then o.push(MP6[#fs] + n) else if n <= MC[#u8] then o.push(MP5[#s8]).push(n) else if n
+      <= MC[#u16] then mc_pb(o, MP5[#s16], n, 2) else mc_pb(o, MP5[#s32], n, 4),
+    s,
+  )
 }
 
 mpcb_mp_enc_bin(out: [int], raw: [int]) -> [int] {
   n = raw.len();
-  hdr = if n <= 255 { out.push(0xC4).push(n) } else if n <= 65535 { mc_push_be(out.push(0xC5), n, 2) } else {
-    mc_push_be(out.push(0xC6), n, 4)
-  };
+  hdr = if n <= MC[#u8] then out.push(MP1[#b8]).push(n) else if n <= MC[#u16] then mc_push_be(
+    out.push(MP1[#b16]),
+    n,
+    2,
+  ) else mc_pb(out, MP1[#b32], n, 4);
   mc_append(hdr, raw)
 }
 
-mpcb_mp_enc_array_hdr(out: [int], count: int) -> [int] = if count <= 15 {
-  out.push(0x90 + count)
-} else if count <= 65535 { mc_push_be(out.push(0xDC), count, 2) } else {
-  mc_push_be(out.push(0xDD), count, 4)
-};
+mpcb_mp_enc_array_hdr(out: [int], count: int) -> [int] = if count <= 15 then out.push(
+  MP6[#fa0] + count,
+) else if count <= MC[#u16] then mc_pb(out, MP5[#a16], count, 2) else mc_push_be(
+  out.push(MP5[#a32]),
+  count,
+  4,
+);
 
-mpcb_mp_enc_map_hdr(out: [int], pairs: int) -> [int] = if pairs <= 15 { out.push(0x80 + pairs) } else if pairs
-  <= 65535 { mc_push_be(out.push(0xDE), pairs, 2) } else { mc_push_be(out.push(0xDF), pairs, 4) };
+mpcb_mp_enc_map_hdr(out: [int], pairs: int) -> [int] = if pairs <= 15 then out.push(
+  MP6[#fm] + pairs,
+) else if pairs <= MC[#u16] then mc_pb(out, MP5[#m16], pairs, 2) else mc_push_be(
+  out.push(MP6[#m32]),
+  pairs,
+  4,
+);
 
 mpcb_mp_enc_ext(out: [int], ext_type: int, raw: [int]) -> [int] {
   n = raw.len();
-  ty = bitAnd(ext_type, 0xFF);
+  ty = bitAnd(ext_type, MC[#b]);
   hdr = match n {
-    1 -> out.push(0xD4).push(ty),
-    2 -> out.push(0xD5).push(ty),
-    4 -> out.push(0xD6).push(ty),
-    8 -> out.push(0xD7).push(ty),
-    16 -> out.push(0xD8).push(ty),
-    _ -> if n <= 255 { out.push(0xC7).push(n).push(ty) } else if n <= 65535 {
-      mc_push_be(out.push(0xC8), n, 2).push(ty)
-    } else { mc_push_be(out.push(0xC9), n, 4).push(ty) },
+    1 -> out.push(MP4[#fe1]).push(ty),
+    2 -> out.push(MP4[#fe2]).push(ty),
+    4 -> out.push(MP4[#fe4]).push(ty),
+    8 -> out.push(MP4[#fe8]).push(ty),
+    16 -> out.push(MP4[#fe16]).push(ty),
+    _ -> if n <= MC[#u8] then out.push(MP2[#e8]).push(n).push(ty) else if n <= MC[#u16] then mc_push_be(
+      out.push(MP2[#e16]),
+      n,
+      2,
+    ).push(ty) else mc_pb(out, MP2[#e32], n, 4).push(ty),
   };
   mc_append(hdr, raw)
 }
 
-// --- 2. Iterative Anti-OOM MessagePack Validator / Decoder ---
+local mc_mp_adv(buf: [int], p: int, n: int, b: int) -> int = if b <= 0x7F
+  || b >= 0xE0
+  || b is int[0xC0, 0xC2..=0xC3] then 1 else if b
+  == MP1[#un] then -2 else if b is int[0xCC, 0xD0] then 2 else if b is int[0xCD, 0xD1, 0xD4] then 3 else if b
+  == MP4[#fe2] then 4 else if b is int[0xCA, 0xCE, 0xD2] then 5 else if b
+  == MP4[#fe4] then 6 else if b is int[0xCB, 0xCF, 0xD3] then 9 else if b == MP4[#fe8] then 10 else if b
+  == MP4[#fe16] then 18 else if b is int[0xA0..=0xBF] then 1
+  + (b - MP6[#fs]) else if b is int[0xC4, 0xD9] then if p + 2 > n then -1 else 2
+  + mc_b(buf, p + 1) else if b is int[0xC5, 0xDA] then if p + 3 > n then -1 else 3
+  + mc_read_be(buf, p + 1, 2) else if b is int[0xC6, 0xDB] then if p + 5 > n then -1 else 5
+  + mc_read_be(buf, p + 1, 4) else if b == MP2[#e8] then if p + 3 > n then -1 else 3
+  + mc_b(buf, p + 1) else if b == MP2[#e16] then if p + 4 > n then -1 else 4
+  + mc_read_be(buf, p + 1, 2) else if b == MP2[#e32] then if p + 6 > n then -1 else 6
+  + mc_read_be(buf, p + 1, 4) else if b is int[0x80..=0x9F] then 1 else if b is int[0xDC, 0xDE] then if p + 3
+  > n then -1 else 3 else if b is int[0xDD, 0xDF] then if p + 5 > n then -1 else 5 else -2;
 
-/// Iteratively validates a MessagePack value bounded by [max_depth] and [max_items]; rejects reserved byte
-/// `0xC1` ([#mpInvalidByte]), truncation, cap overflow, and trailing bytes.
-mpcb_mp_validate(buf: [int], max_depth: int, max_items: int) -> MpcbStats
+mpcb_mp_validate(buf: [int], md: int, mi: int) -> MpcbStats
   | #mpTruncated
   | #mpInvalidByte
   | #mpLimitExceeded
   | #mpTrailingBytes {
   n = buf.len();
-  if max_depth <= 0 || max_items <= 0 { #mpLimitExceeded } else if n == 0 { #mpTruncated } else {
+  if md <= 0 || mi <= 0 { #mpLimitExceeded } else if n == 0 { #mpTruncated } else {
     lp = loop step {
-      initial .s: MpcbStep = { pos: 0, rem_st: [1], sp: 1, items: 0, peak: 1, hash: 2166136261, err: 0 };
-      while s.sp > 0 && s.err == 0 && step < n * 2 + max_items + 8;
-      top_rem = mc_get(s.rem_st, s.sp - 1, 0);
-      s' = if top_rem == 0 { s with { sp = s.sp - 1 } } else if s.items >= max_items {
-        s with { err = 3 }
-      } else if s.pos >= n { s with { err = 1 } } else {
+      initial .s: MpcbStep = MpcbStep(rem_st: [1], sp: 1, peak: 1, hash: MC[#fnv]);
+      while s.sp > 0 && s.err == #ok && step < n * 2 + mi + 8;
+      tr = mc_get(s.rem_st, s.sp - 1, 0);
+      s' = if tr == 0 { s with { sp = s.sp - 1 } } else if s.items >= mi {
+        s with { err = #limit }
+      } else if s.pos >= n { s with { err = #trunc } } else {
         pos = s.pos;
         b = mc_b(buf, pos);
-        dec_st = mc_set(s.rem_st, s.sp - 1, top_rem - 1);
-        adv = if b <= 0x7F || b >= 0xE0 || b is int[0xC0, 0xC2..=0xC3] { 1 } else if b == 0xC1 {
-          -2
-        } else if b is int[0xCC, 0xD0] { 2 } else if b is int[0xCD, 0xD1, 0xD4] { 3 } else if b == 0xD5 {
-          4
-        } else if b is int[0xCA, 0xCE, 0xD2] { 5 } else if b == 0xD6 {
-          6
-        } else if b is int[0xCB, 0xCF, 0xD3] { 9 } else if b == 0xD7 { 10 } else if b == 0xD8 {
-          18
-        } else if b is int[0xA0..=0xBF] { 1 + (b - 0xA0) } else if b is int[0xC4, 0xD9] {
-          if pos + 2 > n then -1 else 2 + mc_b(buf, pos + 1)
-        } else if b is int[0xC5, 0xDA] {
-          if pos + 3 > n then -1 else 3 + mc_read_be(buf, pos + 1, 2)
-        } else if b is int[0xC6, 0xDB] {
-          if pos + 5 > n then -1 else 5 + mc_read_be(buf, pos + 1, 4)
-        } else if b == 0xC7 { if pos + 3 > n then -1 else 3 + mc_b(buf, pos + 1) } else if b == 0xC8 {
-          if pos + 4 > n then -1 else 4 + mc_read_be(buf, pos + 1, 2)
-        } else if b == 0xC9 {
-          if pos + 6 > n then -1 else 6 + mc_read_be(buf, pos + 1, 4)
-        } else if b is int[0x80..=0x9F] { 1 } else if b is int[0xDC, 0xDE] {
-          if pos + 3 > n then -1 else 3
-        } else if b is int[0xDD, 0xDF] { if pos + 5 > n then -1 else 5 } else { -2 };
-        children = if b is int[0x90..=0x9F] { b - 0x90 } else if b is int[0x80..=0x8F] {
-          (b - 0x80) * 2
-        } else if b == 0xDC && adv > 0 { mc_read_be(buf, pos + 1, 2) } else if b == 0xDD && adv > 0 {
-          mc_read_be(buf, pos + 1, 4)
-        } else if b == 0xDE && adv > 0 { mc_read_be(buf, pos + 1, 2) * 2 } else if b == 0xDF && adv > 0 {
-          mc_read_be(buf, pos + 1, 4) * 2
-        } else { 0 };
-        str_hdr = if b is int[0xA0..=0xBF] { 1 } else if b == 0xD9 { 2 } else if b == 0xDA { 3 } else if b
-          == 0xDB { 5 } else { 0 };
-        if adv == -2 { s with { err = 2 } } else if adv < 0 || pos + adv > n {
-          s with { err = 1 }
-        } else if str_hdr > 0 && !mc_valid_utf8(buf, pos + str_hdr, pos + adv) {
-          s with { err = 2 }
-        } else if children > 0 && (s.sp >= max_depth || children > max_items) { s with { err = 3 } } else {
-          nst = if children > 0 then mc_set(dec_st, s.sp, children) else dec_st;
-          nsp = if children > 0 then s.sp + 1 else s.sp;
+        ds = mc_set(s.rem_st, s.sp - 1, tr - 1);
+        adv = mc_mp_adv(buf, pos, n, b);
+        r2 = if adv > 0 then mc_read_be(buf, pos + 1, 2) else 0;
+        r4 = if adv > 0 then mc_read_be(buf, pos + 1, 4) else 0;
+        ch = if b is int[0x90..=0x9F] then b - MP6[#fa0] else if b is int[0x80..=0x8F] then (b - MP6[#fm])
+          * 2 else if b == MP5[#a16] then r2 else if b == MP5[#a32] then r4 else if b == MP5[#m16] then r2
+          * 2 else if b == MP6[#m32] then r4 * 2 else 0;
+        sh = if b is int[0xA0..=0xBF] then 1 else if b == MP5[#s8] then 2 else if b
+          == MP5[#s16] then 3 else if b == MP5[#s32] then 5 else 0;
+        if adv == -2 { s with { err = #invalid } } else if adv < 0 || pos + adv > n {
+          s with { err = #trunc }
+        } else if sh > 0 && !mc_valid_utf8(buf, pos + sh, pos + adv) { s with { err = #invalid } } else if ch
+          > 0
+          && (s.sp >= md || ch > mi) { s with { err = #limit } } else {
+          nsp = if ch > 0 then s.sp + 1 else s.sp;
+          rs = if ch > 0 then mc_set(ds, s.sp, ch) else ds;
           s with {
             pos = pos + adv,
-            rem_st = nst,
+            rem_st = rs,
             sp = nsp,
             items = s.items + 1,
-            peak = if nsp > s.peak then nsp else s.peak,
-            hash = mc_mix(mc_mix(s.hash, b), adv + children),
+            peak = max(nsp, s.peak),
+            hash = mc_mix(mc_mix(s.hash, b), adv + ch),
           }
         }
       };
     }.s;
-    if lp.err == 1 { #mpTruncated } else if lp.err == 2 { #mpInvalidByte } else if lp.err == 3 {
-      #mpLimitExceeded
-    } else if lp.sp > 0 && lp.pos >= n { #mpTruncated } else if lp.sp > 0 { #mpLimitExceeded } else if lp.pos
-      < n { #mpTrailingBytes } else {
-      { items: lp.items, max_depth: lp.peak, bytes_read: lp.pos, checksum: lp.hash }
+    st_ok = MpcbStats(items: lp.items, max_depth: lp.peak, bytes_read: lp.pos, checksum: lp.hash);
+    match lp.err {
+      #trunc -> #mpTruncated,
+      #invalid -> #mpInvalidByte,
+      #limit -> #mpLimitExceeded,
+      #ok -> if lp.sp > 0 then if lp.pos >= n then #mpTruncated else #mpLimitExceeded else if lp.pos
+        < n then #mpTrailingBytes else st_ok,
     }
   }
 }
 
-// --- 3. RFC 8949 Canonical Deterministic CBOR Encoders (Major Types 0..7) ---
-
-mpcb_cbor_enc_head(out: [int], major: int, arg: int) -> [int] {
-  m = shl(bitAnd(major, 7), 5);
-  if arg < 24 { out.push(m + arg) } else if arg <= 255 { out.push(m + 24).push(arg) } else if arg <= 65535 {
-    mc_push_be(out.push(m + 25), arg, 2)
-  } else if arg <= 4294967295 { mc_push_be(out.push(m + 26), arg, 4) } else {
-    mc_push_be(out.push(m + 27), arg, 8)
-  }
+mpcb_cbor_enc_head(o: [int], mj: int, a: int) -> [int] {
+  m = shl(bitAnd(mj, CB[#si]), 5);
+  if a < CBA[#a1] then o.push(m + a) else if a <= MC[#u8] then o.push(m + CBA[#a1]).push(a) else if a
+    <= MC[#u16] then mc_pb(o, m + CBA[#a2], a, 2) else if a <= MC[#u32] then mc_pb(
+    o,
+    m + CBA[#a4],
+    a,
+    4,
+  ) else mc_pb(o, m + CBA[#a8], a, 8)
 }
 
-mpcb_cbor_enc_int(out: [int], v: int) -> [int] = if v >= 0 { mpcb_cbor_enc_head(out, 0, v) } else {
-  mpcb_cbor_enc_head(out, 1, -1 - v)
-};
+mpcb_cbor_enc_int(o: [int], v: int) -> [int] = mpcb_cbor_enc_head(
+  o,
+  if v >= 0 then CB[#ui] else CB[#ni],
+  if v >= 0 then v else -1 - v,
+);
 
-mpcb_cbor_enc_bytes(out: [int], raw: [int]) -> [int] = mc_append(mpcb_cbor_enc_head(out, 2, raw.len()), raw);
+mpcb_cbor_enc_bytes(o: [int], r: [int]) -> [int] = mc_append(mpcb_cbor_enc_head(o, CB[#by], r.len()), r);
 
-mpcb_cbor_enc_text(out: [int], s: [int]) -> [int] = mc_append(mpcb_cbor_enc_head(out, 3, s.len()), s);
+mpcb_cbor_enc_text(out: [int], s: [int]) -> [int] = mc_append(mpcb_cbor_enc_head(out, CB[#tx], s.len()), s);
 
-mpcb_cbor_enc_array_hdr(out: [int], count: int) -> [int] = mpcb_cbor_enc_head(out, 4, count);
+mpcb_cbor_enc_array_hdr(out: [int], count: int) -> [int] = mpcb_cbor_enc_head(out, CB[#ar], count);
 
-mpcb_cbor_enc_map_hdr(out: [int], pairs: int) -> [int] = mpcb_cbor_enc_head(out, 5, pairs);
+mpcb_cbor_enc_map_hdr(out: [int], pairs: int) -> [int] = mpcb_cbor_enc_head(out, CB[#mp], pairs);
 
-mpcb_cbor_enc_tag(out: [int], tag: int) -> [int] = mpcb_cbor_enc_head(out, 6, tag);
+mpcb_cbor_enc_tag(out: [int], tag: int) -> [int] = mpcb_cbor_enc_head(out, CB[#tg], tag);
 
-mpcb_cbor_enc_bool(out: [int], v: bool) -> [int] = out.push(if v { 0xF5 } else { 0xF4 });
+mpcb_cbor_enc_bool(out: [int], v: bool) -> [int] = out.push(if v then CBA[#tr] else CBA[#fa]);
 
-mpcb_cbor_enc_null(out: [int]) -> [int] = out.push(0xF6);
+mpcb_cbor_enc_null(out: [int]) -> [int] = out.push(CBA[#nu]);
 
-mpcb_cbor_enc_f64_bits(out: [int], bits64: int) -> [int] = mc_push_be(out.push(0xFB), bits64, 8);
-
-// --- 4. Iterative Anti-OOM RFC 8949 CBOR Validator / Decoder (Canonical Enforcement) ---
+mpcb_cbor_enc_f64_bits(out: [int], bits64: int) -> [int] = mc_pb(out, CBB[#f64], bits64, 8);
 
 struct CborStep {
   pos: int = 0,
@@ -229,260 +264,222 @@ struct CborStep {
   items: int = 0,
   peak: int = 0,
   hash: int = 0,
-  err: int = 0,
+  err: #ok | #trunc | #nonCanon | #limit = #ok,
 }
 
-local mc_set(v: [int], i: int, val: int) -> [int] = if i < 0 { v } else if i < v.len() {
-  v.set(i, val) else #outOfBounds -> []
-} else { v.push(val) };
+local mc_set(v: [int], i: int, x: int) -> [int] = if i < 0 then v else if i < v.len() then (v.set(i, x)
+  else #outOfBounds -> []) else v.push(x);
 
-local mc_bytes_lt(buf: [int], o1: int, l1: int, o2: int, l2: int) -> bool {
-  m = if l1 < l2 { l1 } else { l2 };
-  lp = loop i {
-    initial .res = 0;
-    while i < m && res == 0;
-    a = mc_b(buf, o1 + i);
-    b = mc_b(buf, o2 + i);
-    res' = if a < b { 1 } else if a > b { -1 } else { 0 };
-  };
-  if lp.res != 0 { lp.res == 1 } else { l1 < l2 }
+local mc_bytes_lt(b: [int], o1: int, l1: int, o2: int, l2: int) -> bool {
+  r = loop i {
+    initial .c: #eq | #lt | #gt = #eq;
+    while i < min(l1, l2) && c == #eq;
+    d = mc_b(b, o1 + i) - mc_b(b, o2 + i);
+    c' = if d < 0 then #lt else if d > 0 then #gt else #eq;
+  }.c;
+  match r { #lt -> true, #gt -> false, #eq -> l1 < l2 }
 }
 
-local mc_valid_utf8(buf: [int], s: int, e: int) -> bool = loop {
+local mc_valid_utf8(b: [int], s: int, e: int) -> bool = loop {
   initial p = s;
   initial .ok = true;
   while p < e && ok;
-  b0 = mc_b(buf, p);
-  u = if b0 < 0 || b0 > 0xF4 || b0 is int[0x80..=0xC1] { -1 } else if b0 < 0x80 { 1 } else if b0 < 0xE0 {
-    if p + 1 < e && mc_b(buf, p + 1) is int[0x80..=0xBF] then 2 else -1
-  } else if b0 < 0xF0 {
-    b1 = mc_b(buf, p + 1);
-    if p + 2 < e
-      && b1 is int[0x80..=0xBF]
-      && mc_b(buf, p + 2) is int[0x80..=0xBF]
-      && !(b0 == 0xE0 && b1 < 0xA0)
-      && !(b0 == 0xED && b1 >= 0xA0) then 3 else -1
-  } else {
-    b1 = mc_b(buf, p + 1);
-    if p + 3 < e
-      && b1 is int[0x80..=0xBF]
-      && mc_b(buf, p + 2) is int[0x80..=0xBF]
-      && mc_b(buf, p + 3) is int[0x80..=0xBF]
-      && !(b0 == 0xF0 && b1 < 0x90)
-      && !(b0 == 0xF4 && b1 >= 0x90) then 4 else -1
-  };
+  b0 = mc_b(b, p);
+  b1 = mc_b(b, p + 1);
+  c1 = b1 is int[0x80..=0xBF];
+  c2 = mc_b(b, p + 2) is int[0x80..=0xBF];
+  u = if b0 < 0 || b0 > 0xF4 || b0 is int[0x80..=0xC1] then -1 else if b0 < 0x80 then 1 else if b0
+    < 0xE0 then if p + 1 < e && c1 then 2 else -1 else if b0 < 0xF0 then if p + 2 < e
+    && c1
+    && c2
+    && !(b0 == 0xE0 && b1 < 0xA0)
+    && !(b0 == 0xED && b1 >= 0xA0) then 3 else -1 else if p + 3 < e
+    && c1
+    && c2
+    && mc_b(b, p + 3) is int[0x80..=0xBF]
+    && !(b0 == 0xF0 && b1 < 0x90)
+    && !(b0 == 0xF4 && b1 >= 0x90) then 4 else -1;
   ok' = u > 0;
   p' = if u > 0 then p + u else p;
 }.ok;
 
-/// Commits one validated CBOR item (leaf or container header) onto [s].
-local mc_cbor_commit(
-  buf: [int],
-  pos: int,
+local mc_cc(
+  b: [int],
+  p: int,
   adv: int,
   maj: int,
-  children: int,
-  dec_st: [int],
-  is_key: bool,
+  ch: int,
+  ds: [int],
+  ik: bool,
   nh: int,
   s: CborStep,
 ) -> CborStep {
   sp = s.sp;
   top = sp - 1;
-  if children == 0 {
+  if ch == 0 {
     pko = mc_get(s.pk_off, top, -1);
-    if is_key && pko >= 0 && !mc_bytes_lt(buf, pko, mc_get(s.pk_len, top, 0), pos, adv) {
-      s with { err = 2 }
+    if ik && pko >= 0 && !mc_bytes_lt(b, pko, mc_get(s.pk_len, top, 0), p, adv) {
+      s with { err = #nonCanon }
     } else {
-      s with {
-        pos = pos + adv,
-        rem_st = dec_st,
-        pk_off = if is_key then mc_set(s.pk_off, top, pos) else s.pk_off,
-        pk_len = if is_key then mc_set(s.pk_len, top, adv) else s.pk_len,
-        items = s.items + 1,
-        hash = nh,
-      }
+      po = if ik then mc_set(s.pk_off, top, p) else s.pk_off;
+      pl = if ik then mc_set(s.pk_len, top, adv) else s.pk_len;
+      s with { pos = p + adv, rem_st = ds, pk_off = po, pk_len = pl, items = s.items + 1, hash = nh }
     }
   } else {
-    ks1 = if is_key then mc_set(s.k_start, top, pos) else s.k_start;
+    ks1 = if ik then mc_set(s.k_start, top, p) else s.k_start;
+    im = mc_set(s.is_map, sp, if maj == CB[#mp] then 1 else 0);
     s with {
-      pos = pos + adv,
-      rem_st = mc_set(dec_st, sp, children),
-      is_map = mc_set(s.is_map, sp, if maj == 5 then 1 else 0),
+      pos = p + adv,
+      rem_st = mc_set(ds, sp, ch),
+      is_map = im,
       k_start = mc_set(ks1, sp, -1),
       pk_off = mc_set(s.pk_off, sp, -1),
       pk_len = mc_set(s.pk_len, sp, 0),
       sp = sp + 1,
       items = s.items + 1,
-      peak = if sp + 1 > s.peak then sp + 1 else s.peak,
+      peak = max(sp + 1, s.peak),
       hash = nh,
     }
   }
 }
 
-local mc_cbor_step_item(
-  buf: [int],
-  n: int,
-  canonical: bool,
-  max_depth: int,
-  max_items: int,
-  s: CborStep,
-) -> CborStep {
+local mc_cs(b: [int], n: int, cn: bool, md: int, mi: int, s: CborStep) -> CborStep {
   pos = s.pos;
   sp = s.sp;
   top = sp - 1;
-  top_rem = mc_get(s.rem_st, top, 0);
-  ib = mc_b(buf, pos);
+  tr = mc_get(s.rem_st, top, 0);
+  ib = mc_b(b, pos);
   maj = shr(ib, 5);
-  ai = bitAnd(ib, 31);
-  if ib == 0xFF {
-    if !canonical && top_rem is int[-5..=-4, -2..=-1] then s with {
+  ai = bitAnd(ib, CBA[#ai]);
+  if ib == CBB[#bk] {
+    if !cn && tr is int[-5..=-4, -2..=-1] then s with {
       pos = pos + 1,
       sp = sp - 1,
-      hash = mc_mix(s.hash, 0xFF),
-    } else s with { err = 2 }
-  } else if top_rem == -4 && (maj != 2 || ai == 31) || top_rem == -5 && (maj != 3 || ai == 31) {
-    s with { err = 2 }
+      hash = mc_mix(s.hash, CBB[#bk]),
+    } else s with { err = #nonCanon }
+  } else if tr == -4 && (maj != CB[#by] || ai == CBA[#ai]) || tr == -5 && (maj != CB[#tx] || ai == CBA[#ai]) {
+    s with { err = #nonCanon }
   } else {
-    next_top = if top_rem > 0 { top_rem - 1 } else if top_rem == -2 { -3 } else if top_rem == -3 { -2 } else {
-      top_rem
-    };
-    dec_st = mc_set(s.rem_st, top, next_top);
-    if ai == 31 && !canonical && maj is int[2..=5] {
-      if sp >= max_depth { s with { err = 3 } } else {
-        itag = match maj { 5 -> -2, 2 -> -4, 3 -> -5, _ -> -1 };
-        mc_cbor_commit(buf, pos, 1, 0, itag, dec_st, false, mc_mix(s.hash, ib), s)
-      }
-    } else if ai >= 28 { s with { err = 2 } } else {
-      extra = if ai < 24 { 0 } else { match ai { 24 -> 1, 25 -> 2, 26 -> 4, _ -> 8 } };
-      if pos + 1 + extra > n { s with { err = 1 } } else {
-        arg = if extra == 0 then ai else mc_read_be(buf, pos + 1, extra);
-        non_min = canonical
-          && maj != 7
-          && (ai == 24 && arg < 24
-            || ai == 25 && arg <= 255
-            || ai == 26 && arg <= 65535
-            || ai == 27 && arg <= 4294967295);
-        if non_min || maj == 7 && ai == 24 && arg < 32 { s with { err = 2 } } else {
-          too_big_pay = maj is int[2..=3] && (arg < 0 || arg > n - pos - 1 - extra);
-          adv = 1 + extra + (if too_big_pay || !(maj is int[2..=3]) then 0 else arg);
-          too_many = maj == 4 && (arg < 0 || arg > max_items)
-            || maj == 5 && (arg < 0 || arg > max_items div 2);
-          children = if too_many { max_items + 1 } else if maj == 4 { arg } else if maj == 5 {
-            arg * 2
-          } else if maj == 6 { 1 } else { 0 };
-          if too_big_pay || adv > n - pos { s with { err = 1 } } else if maj == 3
-            && !mc_valid_utf8(buf, pos + 1 + extra, pos + adv) { s with { err = 2 } } else if children > 0
-            && (sp >= max_depth || children > max_items) { s with { err = 3 } } else {
-            is_key = canonical && mc_get(s.is_map, top, 0) == 1 && top_rem > 0 && bitAnd(top_rem, 1) == 0;
-            mc_cbor_commit(buf, pos, adv, maj, children, dec_st, is_key, mc_mix(mc_mix(s.hash, ib), arg), s)
-          }
+    nt = if tr > 0 then tr - 1 else if tr == -2 then -3 else if tr == -3 then -2 else tr;
+    ds = mc_set(s.rem_st, top, nt);
+    if ai == CBA[#ai] && !cn && maj is int[2..=5] {
+      if sp >= md then s with { err = #limit } else mc_cc(
+        b,
+        pos,
+        1,
+        0,
+        match maj { 5 -> -2, 2 -> -4, 3 -> -5, _ -> -1 },
+        ds,
+        false,
+        mc_mix(s.hash, ib),
+        s,
+      )
+    } else if ai >= 28 { s with { err = #nonCanon } } else {
+      ex = if ai < CBA[#a1] then 0 else match ai { 24 -> 1, 25 -> 2, 26 -> 4, _ -> 8 };
+      if pos + 1 + ex > n { s with { err = #trunc } } else {
+        arg = if ex == 0 then ai else mc_read_be(b, pos + 1, ex);
+        nm = cn
+          && maj != CB[#si]
+          && (ai == CBA[#a1] && arg < CBA[#a1]
+            || ai == CBA[#a2] && arg <= MC[#u8]
+            || ai == CBA[#a4] && arg <= MC[#u16]
+            || ai == CBA[#a8] && arg <= MC[#u32]);
+        tbp = maj is int[2..=3] && (arg < 0 || arg > n - pos - 1 - ex);
+        adv = 1 + ex + (if tbp || !(maj is int[2..=3]) then 0 else arg);
+        tm = maj == CB[#ar] && (arg < 0 || arg > mi) || maj == CB[#mp] && (arg < 0 || arg > mi div 2);
+        ch = if tm then mi + 1 else if maj == CB[#ar] then arg else if maj == CB[#mp] then arg * 2 else if maj
+          == CB[#tg] then 1 else 0;
+        if nm || maj == CB[#si] && ai == CBA[#a1] && arg < 32 { s with { err = #nonCanon } } else if tbp
+          || adv > n - pos { s with { err = #trunc } } else if maj == CB[#tx]
+          && !mc_valid_utf8(b, pos + 1 + ex, pos + adv) { s with { err = #nonCanon } } else if ch > 0
+          && (sp >= md || ch > mi) { s with { err = #limit } } else {
+          ik = cn && mc_get(s.is_map, top, 0) == 1 && tr > 0 && bitAnd(tr, 1) == 0;
+          mc_cc(b, pos, adv, maj, ch, ds, ik, mc_mix(mc_mix(s.hash, ib), arg), s)
         }
       }
     }
   }
 }
 
-/// Iteratively validates RFC 8949 CBOR bounded by [max_depth]/[max_items]. When [canonical] is `true`,
-/// rejects indefinite lengths, non-minimal arg widths, and unsorted/duplicate map keys (§4.2).
-mpcb_cbor_validate(buf: [int], canonical: bool, max_depth: int, max_items: int) -> MpcbStats
+mpcb_cbor_validate(buf: [int], cn: bool, md: int, mi: int) -> MpcbStats
   | #cborTruncated
   | #cborNonCanonical
   | #cborLimitExceeded
   | #cborTrailingBytes {
   n = buf.len();
-  if max_depth <= 0 || max_items <= 0 { #cborLimitExceeded } else if n == 0 { #cborTruncated } else {
+  if md <= 0 || mi <= 0 { #cborLimitExceeded } else if n == 0 { #cborTruncated } else {
     fs = loop step {
-      initial .st: CborStep = {
-        pos: 0,
+      initial .st: CborStep = CborStep(
         rem_st: [1],
         is_map: [0],
         k_start: [-1],
         pk_off: [-1],
         pk_len: [0],
         sp: 1,
-        items: 0,
         peak: 1,
-        hash: 2166136261,
-        err: 0,
-      };
-      while st.sp > 0 && st.err == 0 && step < n * 2 + max_items + 8;
-      top_rem = mc_get(st.rem_st, st.sp - 1, 0);
-      st' = if top_rem == 0 {
-        nsp = st.sp - 1;
-        if canonical
-          && nsp > 0
-          && mc_get(st.is_map, nsp - 1, 0) == 1
-          && mc_get(st.k_start, nsp - 1, -1) >= 0 {
-          pt = nsp - 1;
-          ks = mc_get(st.k_start, pt, 0);
+        hash: MC[#fnv],
+      );
+      while st.sp > 0 && st.err == #ok && step < n * 2 + mi + 8;
+      tr = mc_get(st.rem_st, st.sp - 1, 0);
+      st' = if tr == 0 {
+        pt = st.sp - 2;
+        ks = mc_get(st.k_start, pt, -1);
+        if cn && pt >= 0 && mc_get(st.is_map, pt, 0) == 1 && ks >= 0 {
           kl = st.pos - ks;
           pko = mc_get(st.pk_off, pt, -1);
-          if pko >= 0 && !mc_bytes_lt(buf, pko, mc_get(st.pk_len, pt, 0), ks, kl) {
-            st with { err = 2 }
-          } else {
-            st with {
-              k_start = mc_set(st.k_start, pt, -1),
-              pk_off = mc_set(st.pk_off, pt, ks),
-              pk_len = mc_set(st.pk_len, pt, kl),
-              sp = nsp,
-            }
+          if pko >= 0 && !mc_bytes_lt(buf, pko, mc_get(st.pk_len, pt, 0), ks, kl) then st with {
+            err = #nonCanon,
+          } else st with {
+            k_start = mc_set(st.k_start, pt, -1),
+            pk_off = mc_set(st.pk_off, pt, ks),
+            pk_len = mc_set(st.pk_len, pt, kl),
+            sp = pt + 1,
           }
-        } else { st with { sp = nsp } }
-      } else if st.items >= max_items { st with { err = 3 } } else if st.pos >= n {
-        st with { err = 1 }
-      } else { mc_cbor_step_item(buf, n, canonical, max_depth, max_items, st) };
+        } else { st with { sp = pt + 1 } }
+      } else if st.items >= mi { st with { err = #limit } } else if st.pos >= n {
+        st with { err = #trunc }
+      } else { mc_cs(buf, n, cn, md, mi, st) };
     }.st;
-    if fs.err == 1 { #cborTruncated } else if fs.err == 2 { #cborNonCanonical } else if fs.err == 3 {
-      #cborLimitExceeded
-    } else if fs.sp > 0 && fs.pos >= n { #cborTruncated } else if fs.sp > 0 {
-      #cborLimitExceeded
-    } else if fs.pos < n { #cborTrailingBytes } else {
-      { items: fs.items, max_depth: fs.peak, bytes_read: fs.pos, checksum: fs.hash }
+    st_ok = MpcbStats(items: fs.items, max_depth: fs.peak, bytes_read: fs.pos, checksum: fs.hash);
+    match fs.err {
+      #trunc -> #cborTruncated,
+      #nonCanon -> #cborNonCanonical,
+      #limit -> #cborLimitExceeded,
+      #ok -> if fs.sp > 0 then if fs.pos >= n then #cborTruncated else #cborLimitExceeded else if fs.pos
+        < n then #cborTrailingBytes else st_ok,
     }
   }
 }
 
-// --- 5. Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
-
 mpcb_bench_roundtrip_linear(n: int) -> int {
-  mp_lp = loop i {
-    initial .acc = mpcb_mp_enc_array_hdr([], n);
+  lp = loop i {
+    initial .mp = mpcb_mp_enc_array_hdr([], n);
+    initial .cb = mpcb_cbor_enc_array_hdr([], n);
     while i < n;
-    acc' = mpcb_mp_enc_int(acc, i mod 128 * 7 - 200);
+    v = i mod 128 * 7 - 200;
+    mp' = mpcb_mp_enc_int(mp, v);
+    cb' = mpcb_cbor_enc_int(cb, v);
   };
-  cb_lp = loop i {
-    initial .acc = mpcb_cbor_enc_array_hdr([], n);
-    while i < n;
-    acc' = mpcb_cbor_enc_int(acc, i mod 128 * 7 - 200);
-  };
-  s1 = mpcb_mp_validate(mp_lp.acc, 8, n + 16)
-    else (#mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats();
-  s2 = mpcb_cbor_validate(cb_lp.acc, true, 8, n + 16)
-    else (#cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes) -> MpcbStats();
+  s1 = mpcb_mp_validate(lp.mp, 8, n + 16) else _ -> MpcbStats();
+  s2 = mpcb_cbor_validate(lp.cb, true, 8, n + 16) else _ -> MpcbStats();
   s1.items + s2.items
 }
 
 mpcb_self_check() -> int {
-  // MessagePack spec vector: {"compact": true, "schema": 0} (18 bytes)
-  m0 = mpcb_mp_enc_map_hdr([], 2);
-  m1 = mpcb_mp_enc_bool(mpcb_mp_enc_str(m0, [99, 111, 109, 112, 97, 99, 116]), true);
+  m1 = mpcb_mp_enc_bool(mpcb_mp_enc_str(mpcb_mp_enc_map_hdr([], 2), [99, 111, 109, 112, 97, 99, 116]), true);
   m2 = mpcb_mp_enc_int(mpcb_mp_enc_str(m1, [115, 99, 104, 101, 109, 97]), 0);
-  s_mp = mpcb_mp_validate(m2, 8, 32)
-    else (#mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats();
-  mp_ok = if s_mp.items == 5 && s_mp.bytes_read == 18 { 1 } else { 0 };
-  s_bad = mpcb_mp_validate([0xC1], 4, 8)
-    else #mpInvalidByte -> MpcbStats(items: 99),
-      (#mpTruncated | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats();
-  // RFC 8949 CBOR canonical vector: tag(1, -100) + non-canonical `0x18 0x05` rejected!
-  c0 = mpcb_cbor_enc_int(mpcb_cbor_enc_tag([], 1), -100);
-  s_cb = mpcb_cbor_validate(c0, true, 8, 32)
-    else (#cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes) -> MpcbStats();
-  cb_ok = if s_cb.items == 2 && s_cb.bytes_read == 3 { 1 } else { 0 };
-  s_nc = mpcb_cbor_validate([0x18, 5], true, 4, 8)
-    else #cborNonCanonical -> MpcbStats(items: 99),
-      (#cborTruncated | #cborLimitExceeded | #cborTrailingBytes) -> MpcbStats();
-  if mp_ok == 1 && s_bad.items == 99 && cb_ok == 1 && s_nc.items == 99 { 42 } else { 0 }
+  sm = mpcb_mp_validate(m2, 8, 32) else _ -> MpcbStats();
+  sb = mpcb_mp_validate([MP1[#un]], 4, 8) else #mpInvalidByte -> MpcbStats(items: 99), _ -> MpcbStats();
+  sc = mpcb_cbor_validate(mpcb_cbor_enc_int(mpcb_cbor_enc_tag([], 1), -100), true, 8, 32)
+    else _ -> MpcbStats();
+  sn = mpcb_cbor_validate([0x18, 5], true, 4, 8)
+    else #cborNonCanonical -> MpcbStats(items: 99), _ -> MpcbStats();
+  if sm.items == 5
+    && sm.bytes_read == 18
+    && sb.items == 99
+    && sc.items == 2
+    && sc.bytes_read == 3
+    && sn.items == 99 then 42 else 0
 }
 
 main() -> int = mpcb_self_check();

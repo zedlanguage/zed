@@ -1,0 +1,438 @@
+//! Unit, wire-parity, and RFC boundary tests for `http2.zed`, `quic_frame.zed`, and `msgpack_cbor.zed`.
+
+import formats.msgpack_cbor.{
+  MpcbStats,
+  mpcb_cbor_enc_array_hdr,
+  mpcb_cbor_enc_bool,
+  mpcb_cbor_enc_bytes,
+  mpcb_cbor_enc_f64_bits,
+  mpcb_cbor_enc_int,
+  mpcb_cbor_enc_map_hdr,
+  mpcb_cbor_enc_null,
+  mpcb_cbor_enc_tag,
+  mpcb_cbor_enc_text,
+  mpcb_cbor_validate,
+  mpcb_mp_enc_array_hdr,
+  mpcb_mp_enc_bin,
+  mpcb_mp_enc_bool,
+  mpcb_mp_enc_ext,
+  mpcb_mp_enc_f32_bits,
+  mpcb_mp_enc_f64_bits,
+  mpcb_mp_enc_int,
+  mpcb_mp_enc_map_hdr,
+  mpcb_mp_enc_nil,
+  mpcb_mp_enc_str,
+  mpcb_mp_validate,
+  mpcb_self_check,
+};
+
+import net.http2.{
+  H2Conn,
+  H2Frame,
+  H2_DATA,
+  H2_FLAG_ACK,
+  H2_FLAG_END_HEADERS,
+  H2_FLAG_END_STREAM,
+  H2_GOAWAY,
+  H2_HEADERS,
+  H2_PING,
+  H2_PRIORITY,
+  H2_PUSH_PROMISE,
+  H2_RST_STREAM,
+  H2_SETTINGS,
+  H2_WINDOW_UPDATE,
+  h2_append_frame,
+  h2_conn_new,
+  h2_conn_step,
+  h2_decode_frame,
+  h2_encode_frame,
+  h2_encode_response,
+  h2_goaway_frame,
+  h2_has_preface,
+  h2_ping_frame,
+  h2_priority_frame,
+  h2_push_promise_frame,
+  h2_rst_stream_frame,
+  h2_settings_frame,
+  h2_window_update_frame,
+};
+
+import net.http_types.{HttpHeader, http_append_bytes, http_str_bytes};
+
+import net.quic_frame.{
+  QUIC_FRAME_ACK,
+  QUIC_FRAME_APP_CLOSE,
+  QUIC_FRAME_CONNECTION_CLOSE,
+  QUIC_FRAME_CRYPTO,
+  QUIC_FRAME_MAX_DATA,
+  QUIC_FRAME_MAX_STREAM_DATA,
+  QUIC_FRAME_PADDING,
+  QUIC_FRAME_PING,
+  QUIC_FRAME_STREAM,
+  QUIC_PKT_0RTT,
+  QUIC_PKT_HANDSHAKE,
+  QUIC_PKT_INITIAL,
+  QUIC_PKT_RETRY,
+  QUIC_PKT_SHORT,
+  QUIC_V1,
+  QuicFrame,
+  quic_append_frame,
+  quic_append_frames,
+  quic_decode_frame,
+  quic_decode_frames,
+  quic_decode_packet,
+  quic_decode_varint,
+  quic_encode_frame,
+  quic_encode_long_packet,
+  quic_encode_short_packet,
+  quic_append_varint,
+};
+
+local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+  }.ok
+};
+
+local make_seq(n: int, seed: int) -> [int] = for i in 0..<n { (i * 31 + seed) mod 251 };
+
+test_h2_backpatch_and_single_buffer_parity() -> bool {
+  lens = [0, 1, 7, 255, 256, 300, 1024];
+  lp = loop i {
+    initial .ok = true;
+    initial .buf: [int] = [];
+    initial .ref_buf: [int] = [];
+    while i < lens.len && ok;
+    n = lens[i] else #outOfBounds -> 0;
+    pl = make_seq(n, i + 3);
+    f = H2Frame(
+      frame_type: H2_DATA,
+      flags: if i == 6 then H2_FLAG_END_STREAM else 0,
+      stream_id: i * 2 + 1,
+      payload: pl,
+    );
+    one: [int] = h2_encode_frame(f, 16384) else (#h2FrameSizeError | #h2ProtocolError) -> [];
+    app = h2_append_frame(buf, f, 16384) else (#h2FrameSizeError | #h2ProtocolError) -> [];
+    exp_len = 9 + n;
+    hdr_ok = one.len == exp_len
+      && (one[0] else #outOfBounds -> -1) == bitAnd(shr(n, 16), 255)
+      && (one[1] else #outOfBounds -> -1) == bitAnd(shr(n, 8), 255)
+      && (one[2] else #outOfBounds -> -1) == bitAnd(n, 255)
+      && (one[3] else #outOfBounds -> -1) == H2_DATA;
+    ref2 = http_append_bytes(ref_buf, one);
+    ok' = hdr_ok && bytes_eq(app, ref2);
+    buf' = app;
+    ref_buf' = ref2;
+  };
+  dec = loop i {
+    initial .off = 0;
+    initial .ok = lp.ok;
+    while i < lens.len && ok;
+    n = lens[i] else #outOfBounds -> 0;
+    (nok, noff) = match h2_decode_frame(lp.buf, off, 16384) {
+      (#incomplete | #h2FrameSizeError | #h2ProtocolError) -> (false, off),
+      d -> (
+        d.frame.frame_type == H2_DATA
+          && d.frame.stream_id == i * 2 + 1
+          && bytes_eq(d.frame.payload, make_seq(n, i + 3)),
+        d.next_off,
+      ),
+    };
+    ok' = nok;
+    off' = noff;
+  };
+  dec.ok && dec.off == lp.buf.len
+}
+
+test_h2_all_frame_types_and_errors() -> bool {
+  pre = http_str_bytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+  fs = [
+    h2_settings_frame([(1, 4096), (4, 65535), (5, 16384)], false),
+    h2_ping_frame([1, 2, 3, 4, 5, 6, 7, 8], false),
+    h2_window_update_frame(0, 1024),
+    h2_priority_frame(3, 0, true, 16),
+    h2_rst_stream_frame(3, 8),
+    h2_goaway_frame(3, 0, [65, 66]),
+    h2_push_promise_frame(1, 2, [0x82], true),
+  ];
+  enc = loop i {
+    initial .out: [int] = [];
+    initial .ok = true;
+    while i < fs.len && ok;
+    f = fs[i] else #outOfBounds -> H2Frame();
+    (nok, nout) = match h2_append_frame(out, f, 16384) {
+      (#h2FrameSizeError | #h2ProtocolError) -> (false, out),
+      b -> (true, b),
+    };
+    ok' = nok;
+    out' = nout;
+  };
+  dec = loop i {
+    initial .off = 0;
+    initial .ok = enc.ok;
+    while i < fs.len && ok;
+    f = fs[i] else #outOfBounds -> H2Frame();
+    (nok, noff) = match h2_decode_frame(enc.out, off, 16384) {
+      (#incomplete | #h2FrameSizeError | #h2ProtocolError) -> (false, off),
+      d -> (
+        d.frame.frame_type == f.frame_type
+          && d.frame.flags == f.flags
+          && d.frame.stream_id == f.stream_id
+          && bytes_eq(d.frame.payload, f.payload),
+        d.next_off,
+      ),
+    };
+    ok' = nok;
+    off' = noff;
+  };
+  e_size = match h2_encode_frame(H2Frame(frame_type: H2_DATA, stream_id: 1, payload: make_seq(32, 1)), 16) {
+    #h2FrameSizeError -> true,
+    _ -> false,
+  };
+  e_proto = match h2_encode_frame(H2Frame(frame_type: 99, stream_id: 1, payload: []), 16384) {
+    #h2ProtocolError -> true,
+    _ -> false,
+  };
+  e_sid = match h2_encode_frame(H2Frame(frame_type: H2_DATA, stream_id: -1, payload: []), 16384) {
+    #h2ProtocolError -> true,
+    _ -> false,
+  };
+  h2_has_preface(pre, 0) && dec.ok && dec.off == enc.out.len && e_size && e_proto && e_sid
+}
+
+test_h2_encode_response_and_conn_step() -> bool {
+  c0 = h2_conn_new();
+  c1 = match h2_conn_step(c0, h2_settings_frame([(5, 16384)], false)) {
+    (#h2ProtocolError | #h2FlowControlError | #h2StreamClosed | #h2CompressionError) -> c0,
+    s -> s.conn,
+  };
+  hs = [HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes("text/plain"))];
+  tr = [HttpHeader(name: http_str_bytes("x-done"), value: http_str_bytes("yes"))];
+  body = make_seq(400, 11);
+  resp = h2_encode_response(c1, 1, 200, hs, body, tr);
+  dec = loop {
+    initial .off = 0;
+    initial .types: [int] = [];
+    initial .got_body: [int] = [];
+    initial .ok = true;
+    while off < resp.wire.len && ok;
+    (nok, noff, nt, nb) = match h2_decode_frame(resp.wire, off, 16384) {
+      (#incomplete | #h2FrameSizeError | #h2ProtocolError) -> (false, off, types, got_body),
+      d -> (
+        true,
+        d.next_off,
+        types.push(d.frame.frame_type),
+        if d.frame.frame_type == H2_DATA then http_append_bytes(got_body, d.frame.payload) else got_body,
+      ),
+    };
+    ok' = nok;
+    off' = noff;
+    types' = nt;
+    got_body' = nb;
+  };
+  ping_ok = match h2_conn_step(c1, h2_ping_frame([9, 8, 7, 6, 5, 4, 3, 2], false)) {
+    (#h2ProtocolError | #h2FlowControlError | #h2StreamClosed | #h2CompressionError) -> false,
+    s -> s.replies.len == 1 && (s.replies[0] else #outOfBounds -> H2Frame()).flags == H2_FLAG_ACK,
+  };
+  resp.unsent_body.len == 0
+    && dec.ok
+    && dec.off == resp.wire.len
+    && dec.types.len == 3
+    && (dec.types[0] else #outOfBounds -> -1) == H2_HEADERS
+    && (dec.types[1] else #outOfBounds -> -1) == H2_DATA
+    && (dec.types[2] else #outOfBounds -> -1) == H2_HEADERS
+    && bytes_eq(dec.got_body, body)
+    && ping_ok
+}
+
+test_quic_varint_rfc9000_boundaries() -> bool {
+  vals = [
+    0,
+    1,
+    37,
+    63,
+    64,
+    15293,
+    16383,
+    16384,
+    494878333,
+    1073741823,
+    1073741824,
+    151288809941952652,
+    4611686018427387903,
+  ];
+  lens = [1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8];
+  rt = loop i {
+    initial .ok = true;
+    while i < vals.len && ok;
+    v = vals[i] else #outOfBounds -> 0;
+    el = lens[i] else #outOfBounds -> 0;
+    enc = quic_append_varint([], v) else #quicVarintOverflow -> [];
+    dec_ok = match quic_decode_varint(enc, 0) { #incomplete -> false, o -> o.value == v && o.next_off == el };
+    ok' = enc.len == el && dec_ok;
+  }.ok;
+  v1 = bytes_eq(quic_append_varint([], 37) else #quicVarintOverflow -> [], [0x25]);
+  v2 = bytes_eq(quic_append_varint([], 15293) else #quicVarintOverflow -> [], [0x7b, 0xbd]);
+  v4 = bytes_eq(quic_append_varint([], 494878333) else #quicVarintOverflow -> [], [0x9d, 0x7f, 0x3e, 0x7d]);
+  v8 = bytes_eq(
+    quic_append_varint([], 151288809941952652) else #quicVarintOverflow -> [],
+    [0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c],
+  );
+  ov_neg = match quic_append_varint([], -1) { #quicVarintOverflow -> true, _ -> false };
+  ov_hi = match quic_append_varint([], 4611686018427387904) { #quicVarintOverflow -> true, _ -> false };
+  trunc = match quic_decode_varint([0x80, 0x01], 0) { #incomplete -> true, _ -> false };
+  rt && v1 && v2 && v4 && v8 && ov_neg && ov_hi && trunc
+}
+
+test_quic_direct_framing_and_packets() -> bool {
+  frames = [
+    QuicFrame(frame_type: QUIC_FRAME_PADDING),
+    QuicFrame(frame_type: QUIC_FRAME_PING),
+    QuicFrame(frame_type: QUIC_FRAME_ACK, ack_largest: 100, ack_delay: 5, ack_first_range: 10),
+    QuicFrame(frame_type: QUIC_FRAME_CRYPTO, offset: 64, data: [10, 20, 30, 40]),
+    QuicFrame(frame_type: QUIC_FRAME_STREAM, stream_id: 4, offset: 0, fin: false, data: [1, 2, 3]),
+    QuicFrame(frame_type: QUIC_FRAME_STREAM, stream_id: 8, offset: 128, fin: true, data: make_seq(48, 5)),
+    QuicFrame(frame_type: QUIC_FRAME_MAX_DATA, max_val: 1048576),
+    QuicFrame(frame_type: QUIC_FRAME_MAX_STREAM_DATA, stream_id: 4, max_val: 65536),
+    QuicFrame(
+      frame_type: QUIC_FRAME_CONNECTION_CLOSE,
+      error_code: 0x0a,
+      close_frame_type: 6,
+      reason: [111, 107],
+    ),
+    QuicFrame(frame_type: QUIC_FRAME_APP_CLOSE, error_code: 1, reason: [98, 121, 101]),
+  ];
+  direct = quic_append_frames([], frames) else #quicProtocolError -> [];
+  ref_enc = loop i {
+    initial .out: [int] = [];
+    initial .ok = true;
+    while i < frames.len && ok;
+    f = frames[i] else #outOfBounds -> QuicFrame();
+    (nok, nout) = match quic_encode_frame(f) {
+      #quicProtocolError -> (false, out),
+      b -> (true, http_append_bytes(out, b)),
+    };
+    ok' = nok;
+    out' = nout;
+  };
+  dec_ok = match quic_decode_frames(direct) {
+    (#incomplete | #quicProtocolError) -> false,
+    ds -> ds.len == frames.len
+      && (ds[2] else #outOfBounds -> QuicFrame()).ack_largest == 100
+      && (ds[5] else #outOfBounds -> QuicFrame()).fin
+      && bytes_eq((ds[5] else #outOfBounds -> QuicFrame()).data, make_seq(48, 5))
+      && (ds[8] else #outOfBounds -> QuicFrame()).close_frame_type == 6
+      && (ds[9] else #outOfBounds -> QuicFrame()).error_code == 1,
+  };
+  bad_f = match quic_append_frame([], QuicFrame(frame_type: 99)) { #quicProtocolError -> true, _ -> false };
+  pns = [1, 300, 70000, 17000000];
+  pkt_ok = loop i {
+    initial .ok = true;
+    while i < pns.len && ok;
+    pn = pns[i] else #outOfBounds -> 0;
+    dc = [1, 2, 3, 4];
+    sc = [5, 6];
+    tk = if i == 0 then [9, 8, 7] else [];
+    pt: int[0..=3] = match i {
+      0 -> QUIC_PKT_INITIAL,
+      1 -> QUIC_PKT_0RTT,
+      2 -> QUIC_PKT_HANDSHAKE,
+      _ -> QUIC_PKT_RETRY,
+    };
+    lpkt = quic_encode_long_packet(pt, QUIC_V1, dc, sc, tk, pn, [42, 43]) else #quicProtocolError -> [];
+    ld = match quic_decode_packet(lpkt, 0, 4) {
+      (#incomplete | #quicProtocolError) -> false,
+      o -> o.packet.is_long
+        && o.packet.packet_type == pt
+        && (pt == QUIC_PKT_RETRY || o.packet.packet_num == pn)
+        && bytes_eq(o.packet.payload, [42, 43]),
+    };
+    spkt = quic_encode_short_packet(dc, pn, i mod 2 == 1, [77, 88]) else #quicProtocolError -> [];
+    sd = match quic_decode_packet(spkt, 0, 4) {
+      (#incomplete | #quicProtocolError) -> false,
+      o -> !o.packet.is_long
+        && o.packet.packet_type == QUIC_PKT_SHORT
+        && o.packet.packet_num == pn
+        && o.packet.key_phase == (i mod 2 == 1),
+    };
+    ok' = ld && sd;
+  }.ok;
+  ref_enc.ok && bytes_eq(direct, ref_enc.out) && dec_ok && bad_f && pkt_ok
+}
+
+test_msgpack_unrolled_boundaries_and_errors() -> bool {
+  ints = [
+    0,
+    127,
+    128,
+    255,
+    256,
+    65535,
+    65536,
+    4294967295,
+    4294967296,
+    -1,
+    -32,
+    -33,
+    -128,
+    -129,
+    -32768,
+    -32769,
+    -2147483648,
+    -2147483649,
+  ];
+  b0 = loop i {
+    initial .acc = mpcb_mp_enc_array_hdr([], ints.len + 7);
+    while i < ints.len;
+    acc' = mpcb_mp_enc_int(acc, ints[i] else #outOfBounds -> 0);
+  }.acc;
+  b1 = mpcb_mp_enc_nil(b0);
+  b2 = mpcb_mp_enc_bool(b1, true);
+  b3 = mpcb_mp_enc_f32_bits(b2, 0x3F800000);
+  b4 = mpcb_mp_enc_f64_bits(b3, 0x3FF0000000000000);
+  b5 = mpcb_mp_enc_str(b4, http_str_bytes("zed-codec-fast"));
+  b6 = mpcb_mp_enc_bin(b5, make_seq(40, 7));
+  b7 = mpcb_mp_enc_ext(b6, 5, [1, 2, 3, 4]);
+  ok_v = match mpcb_mp_validate(b7, 8, 64) {
+    (#mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes) -> false,
+    s -> s.items == ints.len + 8 && s.bytes_read == b7.len,
+  };
+  bad_u = match mpcb_mp_validate([0xC1], 4, 8) { #mpInvalidByte -> true, _ -> false };
+  bad_utf = match mpcb_mp_validate([0xA2, 0xFF, 0xFE], 4, 8) { #mpInvalidByte -> true, _ -> false };
+  bad_tr = match mpcb_mp_validate([0xCD, 0x01], 4, 8) { #mpTruncated -> true, _ -> false };
+  bad_tl = match mpcb_mp_validate([0x01, 0x02], 4, 8) { #mpTrailingBytes -> true, _ -> false };
+  ok_v && bad_u && bad_utf && bad_tr && bad_tl && mpcb_self_check() == 42
+}
+
+test_cbor_unrolled_canonical_and_errors() -> bool {
+  c0 = mpcb_cbor_enc_map_hdr([], 3);
+  c1 = mpcb_cbor_enc_int(mpcb_cbor_enc_int(c0, 0), 4294967296);
+  c2 = mpcb_cbor_enc_f64_bits(mpcb_cbor_enc_int(c1, 1), 0x400921FB54442D18);
+  c3 = mpcb_cbor_enc_bytes(mpcb_cbor_enc_text(c2, http_str_bytes("k")), make_seq(30, 2));
+  ok_c = match mpcb_cbor_validate(c3, true, 8, 32) {
+    (#cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes) -> false,
+    s -> s.items == 7 && s.bytes_read == c3.len,
+  };
+  u0 = mpcb_cbor_enc_int(mpcb_cbor_enc_int(mpcb_cbor_enc_map_hdr([], 2), 2), 10);
+  u1 = mpcb_cbor_enc_int(mpcb_cbor_enc_int(u0, 1), 20);
+  bad_ord = match mpcb_cbor_validate(u1, true, 8, 16) { #cborNonCanonical -> true, _ -> false };
+  ok_nonc = match mpcb_cbor_validate(u1, false, 8, 16) {
+    (#cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes) -> false,
+    s -> s.items == 5,
+  };
+  bad_min = match mpcb_cbor_validate([0x18, 23], true, 4, 8) { #cborNonCanonical -> true, _ -> false };
+  bad_tr = match mpcb_cbor_validate([0x1A, 0x00, 0x01], true, 4, 8) { #cborTruncated -> true, _ -> false };
+  arr = mpcb_cbor_enc_null(
+    mpcb_cbor_enc_bool(
+      mpcb_cbor_enc_int(mpcb_cbor_enc_tag(mpcb_cbor_enc_array_hdr([], 3), 1), -100000),
+      false,
+    ),
+  );
+  ok_arr = match mpcb_cbor_validate(arr, true, 8, 16) {
+    (#cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes) -> false,
+    s -> s.items == 5 && s.bytes_read == arr.len,
+  };
+  ok_c && bad_ord && ok_nonc && bad_min && bad_tr && ok_arr
+}

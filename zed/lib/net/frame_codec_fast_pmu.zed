@@ -1,0 +1,116 @@
+//! Core-0 Hardware-PMU 1x -> 8x scaling and fail-closed negative controls for single-buffer frame codecs
+//! (`http2.zed`, `quic_frame.zed`, `msgpack_cbor.zed`).
+
+import formats.msgpack_cbor.{mpcb_bench_roundtrip_linear};
+
+import net.http2.{H2Frame, H2_DATA, h2_append_frame, h2_decode_frame, h2_encode_frame};
+
+import net.quic_frame.{
+  QUIC_FRAME_MAX_DATA,
+  QUIC_FRAME_PING,
+  QUIC_FRAME_STREAM,
+  QuicFrame,
+  quic_append_frame,
+  quic_decode_frames,
+};
+
+local PMU = { #mfs -> 16384, #mod -> 1000000007 };
+
+/// Single-buffer HTTP/2 frame encoding with in-place 3-byte length back-patching + decode (`O(n)`,
+/// `MustAllocate`).
+bench_alloc_h2_backpatch_frames(n: int) -> int {
+  pl = [11, 22, 33, 44, 55, 66, 77, 88];
+  wire = loop i {
+    initial .dst: [int] = [];
+    while i < n;
+    f = H2Frame(frame_type: H2_DATA, stream_id: i * 2 + 1, payload: pl);
+    dst' = h2_append_frame(dst, f, PMU[#mfs]) else (#h2FrameSizeError | #h2ProtocolError) -> dst;
+  }.dst;
+  loop {
+    initial off = 0;
+    initial .acc = 0;
+    while off < wire.len;
+    (noff, add) = match h2_decode_frame(wire, off, PMU[#mfs]) {
+      (#incomplete | #h2FrameSizeError | #h2ProtocolError) -> (wire.len, 0),
+      d -> (d.next_off, d.frame.payload.len + d.frame.stream_id),
+    };
+    off' = noff;
+    acc' = (acc + add) mod PMU[#mod];
+  }.acc
+}
+
+/// Direct single-buffer QUIC frame encoding (1-byte varint fast path) + linear decode (`O(n)`,
+/// `MustAllocate`).
+bench_alloc_quic_direct_frames(n: int) -> int {
+  pl = [1, 2, 3, 4];
+  wire = loop i {
+    initial .dst: [int] = [];
+    while i < n;
+    f = if i mod 3 == 0 {
+      QuicFrame(frame_type: QUIC_FRAME_STREAM, stream_id: 4, offset: i, data: pl)
+    } else if i mod 3 == 1 { QuicFrame(frame_type: QUIC_FRAME_MAX_DATA, max_val: 1024 + i) } else {
+      QuicFrame(frame_type: QUIC_FRAME_PING)
+    };
+    dst' = quic_append_frame(dst, f) else #quicProtocolError -> dst;
+  }.dst;
+  match quic_decode_frames(wire) { (#incomplete | #quicProtocolError) -> 0, fs -> fs.len + wire.len }
+}
+
+/// Unrolled constant-shift MessagePack + Canonical CBOR encode + validate round-trip (`O(n)`,
+/// `MustAllocate`).
+bench_alloc_mpcb_unrolled_roundtrip(n: int) -> int = mpcb_bench_roundtrip_linear(n);
+
+/// Zero-allocation HTTP/2 24-bit header length pack/unpack & QUIC varint width loop (`O(n)`, `ExpectZero`).
+bench_zero_frame_header_pack_loop(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    pl = bitAnd(i * 131 + 17, 16777215);
+    b0 = bitAnd(shr(pl, 16), 255);
+    b1 = bitAnd(shr(pl, 8), 255);
+    b2 = bitAnd(pl, 255);
+    rec = shl(b0, 16) + shl(b1, 8) + b2;
+    w = if rec <= 63 then 1 else if rec <= 16383 then 2 else 4;
+    acc' = (acc + rec + w) mod PMU[#mod];
+  }.acc
+}
+
+/// Constant-time RFC 9000 varint width classification independent of `n` (`O(1)`, `ExpectZero`).
+bench_o1_quic_varint_width(n: int) -> int {
+  v = if n < 0 then 0 else n;
+  if v <= 63 then 1 else if v <= 16383 then 2 else if v <= 1073741823 then 4 else 8
+}
+
+/// Negative control: deliberate O(n^2) nested frame-copy loop (MUST fail PMU scaling gate).
+bench_neg_quadratic_frame_copy(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    inner = loop j {
+      initial .s = 0;
+      while j < n;
+      s' = (s + (i + j) mod 251) mod PMU[#mod];
+    }.s;
+    acc' = (acc + inner) mod PMU[#mod];
+  }.acc
+}
+
+/// Negative control: `bench_zero_` prefix with deliberate heap allocation (MUST fail ExpectZero gate).
+bench_zero_neg_alloc_frame(n: int) -> int {
+  f = H2Frame(frame_type: H2_DATA, stream_id: 1, payload: [1, 2, 3, 4]);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    enc = h2_encode_frame(f, PMU[#mfs]) else (#h2FrameSizeError | #h2ProtocolError) -> [];
+    acc' = (acc + enc.len) mod PMU[#mod];
+  }.acc
+}
+
+test_frame_codec_fast_pmu_smoke() -> bool {
+  a = bench_alloc_h2_backpatch_frames(16);
+  b = bench_alloc_quic_direct_frames(16);
+  c = bench_alloc_mpcb_unrolled_roundtrip(16);
+  d = bench_zero_frame_header_pack_loop(16);
+  e = bench_o1_quic_varint_width(16);
+  a > 0 && b > 0 && c == 34 && d > 0 && e == 1
+}
