@@ -45,9 +45,6 @@ local MAX_SIG_DEC_DIGITS = 768;
 /// ASCII `'_'` separator byte code.
 local ASCII_UNDERSCORE = 95;
 
-/// 7-bit ASCII byte mask (`0x7F`).
-local ASCII_MASK_7 = 127;
-
 /// Decimal radix (`10`).
 local RADIX_DEC = 10;
 
@@ -68,14 +65,30 @@ is_builtin_numeric_type_name(name: Utf8String) -> bool {
 }
 
 /// Strips ASCII `_` (95) separator bytes from numeric lexeme [raw].
-local strip_underscores_num(raw: Utf8String) -> Utf8String = loop i {
-  initial .out = "";
-  while i < raw.byte_len;
-  b = raw.byte_at(i) else #outOfBounds -> 0;
-  if b != ASCII_UNDERSCORE {
-    out' = out ++ from_codepoint(bitAnd(b, ASCII_MASK_7));
-  };
-}.out;
+local strip_underscores_num(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  has_u = loop i {
+    initial .found = false;
+    while i < n && !found;
+    found' = (raw.byte_at(i) else #outOfBounds -> 0) == ASCII_UNDERSCORE;
+  }.found;
+  if !has_u { raw } else {
+    st = loop i {
+      initial .parts: [Utf8String] = [];
+      initial .seg_start = 0;
+      while i < n;
+      b = raw.byte_at(i) else #outOfBounds -> 0;
+      if b == ASCII_UNDERSCORE {
+        if i > seg_start {
+          parts' = parts.push(raw.slice(seg_start, i));
+        };
+        seg_start' = i + 1;
+      };
+    };
+    ps = if st.seg_start < n then st.parts.push(raw.slice(st.seg_start, n)) else st.parts;
+    ps.concat("")
+  }
+}
 
 /// Checks if [clean] ends with [sfx] and returns its stripped stem, or `#none`.
 local strip_suffix_opt(clean: Utf8String, sfx: Utf8String) -> Utf8String | #none {

@@ -49,6 +49,7 @@ import types.arena_node.{TypeId};
 /// - [params]: Parameter declarations.
 /// - [param_tys]: Lowered parameter `TypeId`s.
 /// - [this_ty]: Optional `this` type inside a method.
+/// - [param_offset]: Receiver slot offset (`1` for methods, `0` for plain functions).
 /// - [check_expr_fn]: Expression checker callback `(env, inputs, expr, mode, ctx) -> (env, ty)`.
 ///
 /// ## Returns
@@ -60,6 +61,7 @@ check_local_callable_defaults_with(
   params: [Param],
   param_tys: [TypeId],
   this_ty: TypeId | #none,
+  param_offset: int,
   check_expr_fn: (TypeEnv, CheckInputs, ExprId, CheckMode, FnContext) -> (TypeEnv, TypeId),
 ) -> TypeEnv {
   (env1, mark) = type_env_begin_tx(env0);
@@ -67,6 +69,7 @@ check_local_callable_defaults_with(
   env2 = loop i {
     initial .env = env1;
     while i < params.len && i < param_tys.len;
+    slot = i + param_offset;
     pty = param_tys[i] else #outOfBounds -> env.arena.any;
     env' = match params[i] {
       #outOfBounds -> env,
@@ -74,7 +77,7 @@ check_local_callable_defaults_with(
         e_def = match p.default {
           #none -> env,
           def_expr -> {
-            e1 = set_expected_param_default_shape(env, def_id, i, def_expr);
+            e1 = set_expected_param_default_shape(env, def_id, slot, def_expr);
             (e2, dty) = check_expr_fn(e1, inputs, def_expr, #check(pty), def_ctx);
             dspan = arena_expr_span(inputs.ast, def_expr) else #none -> p.span;
             ann_sp = match p.ty { #none -> #none, t -> arena_type_span(inputs.ast, t) };
@@ -92,7 +95,7 @@ check_local_callable_defaults_with(
                 is_return: false,
               ),
             );
-            check_param_default_shape(e3, inputs, def_id, i, def_expr, dspan, ann_sp)
+            check_param_default_shape(e3, inputs, def_id, slot, def_expr, dspan, ann_sp)
           },
         };
         match type_env_binder_def(e_def, p.name, p.span) {
@@ -100,7 +103,7 @@ check_local_callable_defaults_with(
           pdef -> bind_param_shape(
             type_env_bind_scope_sym(type_env_set_def_type(e_def, pdef, pty), p.name, pdef),
             def_id,
-            i,
+            slot,
             pdef,
           ),
         }

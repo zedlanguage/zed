@@ -104,8 +104,12 @@ local pat_field_names(fields: [PatField]) -> [SymId] = loop i {
 
 /// Allocates a leaf `PatNode` into [st] and records `ast_to_pat[pid]`.
 local alloc_leaf(st: LowerPatState, pid: PatId, node: PatNode) -> LowerPatState {
-  out = pat_alloc(st.pats, node);
-  st with { pats = out.pats, ast_to_pat = st.ast_to_pat.set(pid, out.idx), vals = st.vals.push(out.idx) }
+  pats0 = st.pats;
+  a2p0 = st.ast_to_pat;
+  vals0 = st.vals;
+  st0 = st with { pats = [], ast_to_pat = Map(), vals = [] };
+  out = pat_alloc(pats0, node);
+  st0 with { pats = out.pats, ast_to_pat = a2p0.set(pid, out.idx), vals = vals0.push(out.idx) }
 }
 
 /// Enters an `#atom` pattern node, resolving named-field slot plans when present.

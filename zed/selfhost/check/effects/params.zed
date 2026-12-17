@@ -114,9 +114,13 @@ local pg_add_guarded_imply(
     (pg3, h) = pg_intern(pg2, head);
     if g == h || p == h { pg3 } else {
       r = pg3.rule_head.len;
-      adj1 = push_adj(pg3.adj, g, r);
+      adj0 = pg3.adj;
+      rh0 = pg3.rule_head;
+      rr0 = pg3.rule_rem;
+      pg4 = pg3 with { adj = [], rule_head = [], rule_rem = [] };
+      adj1 = push_adj(adj0, g, r);
       adj2 = push_adj(adj1, p, r);
-      pg3 with { rule_head = pg3.rule_head.push(h), rule_rem = pg3.rule_rem.push(2), adj = adj2 }
+      pg4 with { rule_head = rh0.push(h), rule_rem = rr0.push(2), adj = adj2 }
     }
   }
 }

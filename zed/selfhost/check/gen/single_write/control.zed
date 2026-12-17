@@ -231,10 +231,15 @@ local match_after_body(lt: LoopTransfer) -> LoopTransfer = if lt.match_frames.le
   (mrest, fr) = mfs.pop()
     else #empty -> (em, MatchFrame(arms: ea, arm_idx: 0, base_mark: 0, guard_accum: eg, arm_deltas: ed));
   (cur1, res) = we_rollback_arm(lt0.cur, fr.base_mark);
-  lt0 with {
+  next_idx = fr.arm_idx + 1;
+  ad0 = fr.arm_deltas;
+  fr0 = fr with { arm_deltas = [] };
+  wk0 = lt0.work;
+  lt1 = lt0 with { work = [] };
+  lt1 with {
     cur = cur1,
-    match_frames = mrest.push(fr with { arm_deltas = fr.arm_deltas.push(res), arm_idx = fr.arm_idx + 1 }),
-    work = lt0.work.push(#control(#matchStepArm)),
+    match_frames = mrest.push(fr0 with { arm_deltas = ad0.push(res), arm_idx = next_idx }),
+    work = wk0.push(#control(#matchStepArm)),
   }
 };
 
@@ -304,10 +309,15 @@ local else_after_arm(lt: LoopTransfer) -> LoopTransfer = if lt.else_frames.len =
   (erest, fr) = efs.pop()
     else #empty -> (ee, ElseFrame(bodies: eb, arm_idx: 0, base_mark: 0, arm_deltas: ed));
   (cur1, res) = we_rollback_arm(lt0.cur, fr.base_mark);
-  lt0 with {
+  next_idx = fr.arm_idx + 1;
+  ad0 = fr.arm_deltas;
+  fr0 = fr with { arm_deltas = [] };
+  wk0 = lt0.work;
+  lt1 = lt0 with { work = [] };
+  lt1 with {
     cur = cur1,
-    else_frames = erest.push(fr with { arm_deltas = fr.arm_deltas.push(res), arm_idx = fr.arm_idx + 1 }),
-    work = lt0.work.push(#control(#elseStepArm)),
+    else_frames = erest.push(fr0 with { arm_deltas = ad0.push(res), arm_idx = next_idx }),
+    work = wk0.push(#control(#elseStepArm)),
   }
 };
 

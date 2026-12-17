@@ -45,12 +45,7 @@ s5a_int_to_str(n: int) -> Utf8String = int_to_str(n);
 ///
 /// ## Returns
 /// Joined `Utf8String`.
-s5a_join_strs(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
-  initial .acc = "";
-  while i < parts.len;
-  cur = parts[i] else #outOfBounds -> "";
-  acc' = if i == 0 then cur else acc ++ sep ++ cur;
-}.acc;
+s5a_join_strs(parts: [Utf8String], sep: Utf8String) -> Utf8String = parts.concat(sep);
 
 /// Returns `true` iff [xs] contains integer [target].
 ///

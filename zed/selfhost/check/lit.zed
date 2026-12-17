@@ -407,9 +407,10 @@ unescape_string_lit(raw: Utf8String) -> Utf8String | #none = decode_string_liter
 /// Parses a Zed rational literal token (`3r`, `0.5r`, `1_000.25r`) into an exact `Rat`.
 parse_rat_lit(raw: Utf8String) -> Rat | #none {
   bs0 = strip_underscores(raw);
-  bs = if bs0.len > 0 && (bs0[bs0.len - 1] else #outOfBounds -> 0) == 114 { bs0.slice(0, bs0.len - 1) } else {
-    bs0
-  };
+  bs = if bs0.len > 0 && (bs0[bs0.len - 1] else #outOfBounds -> 0) == 114 {
+    (b_rest, _) = bs0.pop() else #empty -> (bs0, 0);
+    b_rest
+  } else { bs0 };
   if bs.len == 0 { #none } else {
     neg = (bs[0] else #outOfBounds -> 0) == 45;
     start = if neg then 1 else 0;

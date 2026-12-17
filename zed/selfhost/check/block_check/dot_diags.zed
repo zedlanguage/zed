@@ -154,14 +154,16 @@ local strip_dots_repair(
 };
 
 /// Formats dot-exposed symbol names `` `.a`, `.b` ``.
-local fmt_dot_names(interner: StringInterner, syms: [SymId]) -> Utf8String = loop i {
-  initial .acc = "";
-  while i < syms.len;
-  s = syms[i] else #outOfBounds -> SymId(raw: 0);
-  nm = match interner_resolve(interner, s) { #none -> "?", txt -> txt };
-  piece = "`." ++ nm ++ "`";
-  acc' = if i == 0 then piece else acc ++ ", " ++ piece;
-}.acc;
+local fmt_dot_names(interner: StringInterner, syms: [SymId]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < syms.len;
+    s = syms[i] else #outOfBounds -> SymId(raw: 0);
+    nm = match interner_resolve(interner, s) { #none -> "?", txt -> txt };
+    acc' = acc.push("`." ++ nm ++ "`");
+  }.acc;
+  parts.concat(", ")
+}
 
 /// Attaches strip-dot and bare-expr-removal verified repairs for `E_BLOCK_BARE_WITH_EXPOSED`.
 ///

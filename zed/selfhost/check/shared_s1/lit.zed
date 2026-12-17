@@ -61,15 +61,30 @@ local SUFFIX_LEN_BF16 = 4;
 ///
 /// ## Returns
 /// Copy of [raw] with every `_` byte removed.
-local strip_underscores(raw: Utf8String) -> Utf8String = loop i {
-  initial .out = "";
-  while i < raw.byte_len;
-  b = raw.byte_at(i) else #outOfBounds -> 0;
-  if b != ASCII_UNDERSCORE {
-    ch = raw.slice(i, i + 1);
-    out' = out ++ ch;
-  };
-}.out;
+local strip_underscores(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  has_u = loop i {
+    initial .found = false;
+    while i < n && !found;
+    found' = (raw.byte_at(i) else #outOfBounds -> 0) == ASCII_UNDERSCORE;
+  }.found;
+  if !has_u { raw } else {
+    st = loop i {
+      initial .parts: [Utf8String] = [];
+      initial .seg_start = 0;
+      while i < n;
+      b = raw.byte_at(i) else #outOfBounds -> 0;
+      if b == ASCII_UNDERSCORE {
+        if i > seg_start {
+          parts' = parts.push(raw.slice(seg_start, i));
+        };
+        seg_start' = i + 1;
+      };
+    };
+    ps = if st.seg_start < n then st.parts.push(raw.slice(st.seg_start, n)) else st.parts;
+    ps.concat("")
+  }
+}
 
 /// Converts an ASCII byte [b] to a digit value in `[0, radix)` or `-1` when invalid.
 ///

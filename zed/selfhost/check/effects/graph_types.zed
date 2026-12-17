@@ -204,9 +204,13 @@ gb_intern_node(gb: GraphBuild, key: EffNodeKey, body: ExprId | #none) -> (
       is_sanitizer: false,
       is_callable_alias: false,
     );
+    ns0 = gb.nodes;
+    dni0 = gb.def_node_idx;
+    lni0 = gb.lam_node_idx;
+    gb0 = gb with { nodes = [], def_node_idx = Map(), lam_node_idx = Map() };
     gb1 = match key {
-      #def(d) -> gb with { nodes = gb.nodes.push(meta), def_node_idx = gb.def_node_idx.set(d.raw, id) },
-      #lambda(e) -> gb with { nodes = gb.nodes.push(meta), lam_node_idx = gb.lam_node_idx.set(e, id) },
+      #def(d) -> gb0 with { nodes = ns0.push(meta), def_node_idx = dni0.set(d.raw, id), lam_node_idx = lni0 },
+      #lambda(e) -> gb0 with { nodes = ns0.push(meta), def_node_idx = dni0, lam_node_idx = lni0.set(e, id) },
     };
     (gb1, id)
   },

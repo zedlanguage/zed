@@ -171,7 +171,8 @@ local step_prim(
   span: Span,
 ) -> (MixEngine, MixRegionWork, bool) {
   isolated = eng_is_node_security_isolated(eng, nid, old_ins);
-  if !isolated && !eng.budget.limit_hit {
+  is_impure = f0.purity == #impure;
+  if !isolated && !is_impure && !eng.budget.limit_hit {
     trick_res = if eng.config.enable_jones_trick {
       match bta_summary_trick_for_consumer(eng.bta, nid) {
         #none -> (eng, false),

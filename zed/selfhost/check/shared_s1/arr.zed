@@ -82,12 +82,7 @@ s1_str_cmp(a: Utf8String, b: Utf8String) -> int {
 ///
 /// ## Returns
 /// Joined UTF-8 string.
-s1_join_strs(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
-  initial .out = "";
-  while i < parts.len;
-  item = parts[i] else #outOfBounds -> "";
-  out' = if i == 0 then item else out ++ sep ++ item;
-}.out;
+s1_join_strs(parts: [Utf8String], sep: Utf8String) -> Utf8String = parts.concat(sep);
 
 /// Checks whether [xs] contains integer [target].
 ///

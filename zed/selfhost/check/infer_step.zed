@@ -65,6 +65,7 @@ struct LocalFnBodySpec {
   ret_hole_ast: int | #none,
   body: ExprId,
   this_ty: TypeId | #none,
+  is_method: bool,
   decl_span: Span,
   annots: [Annot],
   proofs: [ExprId],

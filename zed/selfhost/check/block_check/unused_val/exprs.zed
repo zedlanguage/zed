@@ -347,6 +347,27 @@ local step_mut_method_call(
   }
 }
 
+/// Pushes a loop frame and body onto [ctx] with `RC=1` linearity.
+local step_loop_expr(
+  ctx: CollectCtx,
+  body: ExprId,
+  owner: int,
+  depth: int,
+  loop_bind: (SymId, DefId | #none) | #none,
+) -> CollectCtx {
+  (bsym, bdef): (SymId | #none, DefId | #none) = match loop_bind {
+    #none -> (#none, #none),
+    (s, d) -> (s, d),
+  };
+  fr0 = LoopFrame(binding_sym: bsym, binding_def: bdef, vars: Map());
+  (c1, fr1) = prebind_loop_initials(ctx, body, depth, fr0);
+  ls0 = c1.loops;
+  wk0 = c1.work;
+  c_clr = c1 with { loops = [], work = [] };
+  c2 = c_clr with { loops = ls0.push(fr1), work = wk0.push(#popLoop) };
+  ctx_push_expr(c2, body, owner, depth)
+}
+
 /// Visits one live expression node and enqueues its child worklist items.
 ///
 /// ## Params
@@ -373,16 +394,7 @@ step_expr(
         res -> ctx_record_resolution(ctx, owner, res),
       },
       #block(b) -> step_block(ctx, id, b.stmts, b.tail, owner, depth),
-      #loop(lp) -> {
-        (bsym, bdef): (SymId | #none, DefId | #none) = match loop_bind {
-          #none -> (#none, #none),
-          (s, d) -> (s, d),
-        };
-        fr0 = LoopFrame(binding_sym: bsym, binding_def: bdef, vars: Map());
-        (c1, fr1) = prebind_loop_initials(ctx, lp.body, depth, fr0);
-        c2 = c1 with { loops = c1.loops.push(fr1), work = c1.work.push(#popLoop) };
-        ctx_push_expr(c2, lp.body, owner, depth)
-      },
+      #loop(lp) -> step_loop_expr(ctx, lp.body, owner, depth, loop_bind),
       #call(c) -> {
         c1 = ctx_push_call_args(ctx, id, c.args, owner, depth);
         is_name = arena_expr(c1.inputs.ast, c.callee) is #name(_);

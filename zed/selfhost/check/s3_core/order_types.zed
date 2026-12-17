@@ -107,13 +107,7 @@ order_key_identity() -> OrderKeyId = order_key_from_canonical("id");
 /// Field-path [OrderKeyId].
 order_key_field_path(segments: [Utf8String]) -> OrderKeyId {
   if segments.len == 0 { order_key_identity() } else {
-    joined = loop i {
-      initial .acc = "";
-      while i < segments.len;
-      s = segments[i] else #outOfBounds -> "";
-      acc' = if i == 0 then s else acc ++ "." ++ s;
-    }.acc;
-    order_key_from_canonical("field:" ++ joined)
+    order_key_from_canonical("field:" ++ segments.concat("."))
   }
 }
 
@@ -126,13 +120,12 @@ order_key_field_path(segments: [Utf8String]) -> OrderKeyId {
 /// Tuple-index [OrderKeyId].
 order_key_tuple_index(indices: [int]) -> OrderKeyId {
   if indices.len == 0 { order_key_identity() } else {
-    joined = loop i {
-      initial .acc = "";
+    segs = loop i {
+      initial .acc: [Utf8String] = [];
       while i < indices.len;
-      n = int_to_dec(indices[i] else #outOfBounds -> 0);
-      acc' = if i == 0 then n else acc ++ "." ++ n;
+      acc' = acc.push(int_to_dec(indices[i] else #outOfBounds -> 0));
     }.acc;
-    order_key_from_canonical("tuple_idx:" ++ joined)
+    order_key_from_canonical("tuple_idx:" ++ segs.concat("."))
   }
 }
 
@@ -154,13 +147,12 @@ order_key_named_fn(name: Utf8String) -> OrderKeyId = order_key_from_canonical("f
 /// Composite [OrderKeyId].
 order_key_tuple_composite(parts: [OrderKeyId]) -> OrderKeyId {
   def_k = order_key_identity();
-  joined = loop i {
-    initial .acc = "";
+  segs = loop i {
+    initial .acc: [Utf8String] = [];
     while i < parts.len;
-    c = (parts[i] else #outOfBounds -> def_k).canonical;
-    acc' = if i == 0 then c else acc ++ "," ++ c;
+    acc' = acc.push((parts[i] else #outOfBounds -> def_k).canonical);
   }.acc;
-  order_key_from_canonical("tuple:(" ++ joined ++ ")")
+  order_key_from_canonical("tuple:(" ++ segs.concat(",") ++ ")")
 }
 
 /// Checks exact equality of two [OrderKeyId] values.

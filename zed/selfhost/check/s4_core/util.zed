@@ -42,9 +42,6 @@ local ASCII_UNDERSCORE = 95;
 /// ASCII `'r'` rational suffix byte code.
 local ASCII_LOWER_R = 114;
 
-/// 7-bit ASCII byte mask (`0x7F`).
-local ASCII_MASK_7 = 127;
-
 /// Uppercase hex offset (`'A' - 10 = 55`).
 local HEX_UPPER_OFFSET = 55;
 
@@ -208,15 +205,30 @@ sort_dedup_ints(xs: [int]) -> [int] {
 ///
 /// ## Returns
 /// Clean ASCII string with `_` removed.
-strip_underscores(raw: Utf8String) -> Utf8String = loop i {
-  initial .out = "";
-  while i < raw.byte_len;
-  b = raw.byte_at(i) else #outOfBounds -> 0;
-  if b != ASCII_UNDERSCORE {
-    ch = from_codepoint(bitAnd(b, ASCII_MASK_7));
-    out' = out ++ ch;
-  };
-}.out;
+strip_underscores(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  has_u = loop i {
+    initial .found = false;
+    while i < n && !found;
+    found' = (raw.byte_at(i) else #outOfBounds -> 0) == ASCII_UNDERSCORE;
+  }.found;
+  if !has_u { raw } else {
+    st = loop i {
+      initial .parts: [Utf8String] = [];
+      initial .seg_start = 0;
+      while i < n;
+      b = raw.byte_at(i) else #outOfBounds -> 0;
+      if b == ASCII_UNDERSCORE {
+        if i > seg_start {
+          parts' = parts.push(raw.slice(seg_start, i));
+        };
+        seg_start' = i + 1;
+      };
+    };
+    ps = if st.seg_start < n then st.parts.push(raw.slice(st.seg_start, n)) else st.parts;
+    ps.concat("")
+  }
+}
 
 /// Decodes one ASCII digit byte in base [radix] (`2..=16`), returning `-1` if invalid.
 local decode_digit(b: int, radix: int) -> int {

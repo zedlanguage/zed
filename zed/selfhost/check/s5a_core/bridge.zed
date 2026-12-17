@@ -174,7 +174,9 @@ unescape_string_lit(raw: Utf8String) -> Utf8String | #none {
     || (raw.byte_at(n - 1) else #outOfBounds -> 0) != ASCII_QUOTE { #none } else {
     res = loop {
       initial i = 1;
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
+      initial .seg_start = 1;
+      initial .saw_esc = false;
       initial .ok = true;
       while i < n - 1 && ok;
       b = raw.byte_at(i) else #outOfBounds -> 0;
@@ -191,15 +193,20 @@ unescape_string_lit(raw: Utf8String) -> Utf8String | #none {
             34 -> "\"",
             _ -> from_codepoint(if esc is int[0..=127] then esc else ASCII_QUESTION),
           };
-          out' = out ++ ch;
+          p1 = if i > seg_start then parts.push(raw.slice(seg_start, i)) else parts;
+          parts' = p1.push(ch);
+          seg_start' = i + 2;
+          saw_esc' = true;
           i' = i + 2;
         };
       } else {
-        out' = out ++ raw.slice(i, i + 1);
         i' = i + 1;
       };
     };
-    if res.ok then res.out else #none
+    if !res.ok { #none } else if !res.saw_esc { raw.slice(1, n - 1) } else {
+      ps = if res.seg_start < n - 1 then res.parts.push(raw.slice(res.seg_start, n - 1)) else res.parts;
+      ps.concat("")
+    }
   }
 }
 

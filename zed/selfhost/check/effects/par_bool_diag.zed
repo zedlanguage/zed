@@ -76,12 +76,13 @@ struct OperandEffectTrace {
 
 /// Formats a backward demand-cone trace chain for diagnostic derivation steps.
 local format_trace_chain(trace: OperandEffectTrace) -> Utf8String {
-  mid = loop i {
-    initial .acc = "operand " ++ int_to_dec(trace.operand_index + 1);
+  parts0: [Utf8String] = ["operand " ++ int_to_dec(trace.operand_index + 1)];
+  parts = loop i {
+    initial .acc = parts0;
     while i < trace.hops.len;
-    acc' = match trace.hops[i] { #outOfBounds -> acc, hop -> acc ++ " -> " ++ hop.desc_s };
+    acc' = match trace.hops[i] { #outOfBounds -> acc, hop -> acc.push(hop.desc_s) };
   }.acc;
-  mid ++ " -> " ++ trace.site_label
+  parts.push(trace.site_label).concat(" -> ")
 }
 
 /// Verifies a repair option against optional [source] via `diag.repair.repair_apply`.
@@ -118,19 +119,28 @@ local replace_str(src: Utf8String, pat: Utf8String, rep: Utf8String) -> (Utf8Str
   if pn == 0 || n < pn { (src, false) } else {
     st = loop {
       initial i = 0;
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
+      initial .seg_start = 0;
       initial .hit = false;
       while i < n;
       if i + pn <= n && (utf8_byte_slice(src, i, i + pn) else #none -> "") == pat {
-        out' = out ++ rep;
+        p1 = if i > seg_start { parts.push(utf8_byte_slice(src, seg_start, i) else #none -> "") } else {
+          parts
+        };
+        parts' = p1.push(rep);
+        seg_start' = i + pn;
         hit' = true;
         i' = i + pn;
       } else {
-        out' = out ++ (utf8_byte_slice(src, i, i + 1) else #none -> "");
         i' = i + 1;
       };
     };
-    (st.out, st.hit)
+    if !st.hit { (src, false) } else {
+      ps = if st.seg_start < n {
+        st.parts.push(utf8_byte_slice(src, st.seg_start, n) else #none -> "")
+      } else { st.parts };
+      (ps.concat(""), true)
+    }
   }
 }
 

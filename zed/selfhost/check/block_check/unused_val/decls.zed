@@ -207,7 +207,10 @@ local handle_local_fn_decl(
         block_has_bare_return: true,
         writes_external: false,
       );
-      g2 = g1 with { binders = g1.binders.push(rec), scope_owners = g1.scope_owners.push((fn_n, depth + 1)) };
+      bs0 = g1.binders;
+      so0 = g1.scope_owners;
+      g_clr = g1 with { binders = [], scope_owners = [] };
+      g2 = g_clr with { binders = bs0.push(rec), scope_owners = so0.push((fn_n, depth + 1)) };
       (c with { graph = g2 }, fn_n)
     },
   };

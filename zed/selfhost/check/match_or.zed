@@ -250,21 +250,28 @@ guarded_overlap_check_insert(idx: GuardedOverlapIndex, arena: TypeArena, ctx_ty:
     emp = match is_empty(it.arena, it.id.raw) { #ok(b) -> b, #refusal(_) -> true };
     if emp then (it.arena, #none) else (it.arena, it.id)
   };
+  all0 = idx.all;
+  idx_a = idx with { all = [] } with { all = all0.push(acc) };
   next_idx = match arena_get(a1, acc) {
     #atom(tag) -> {
-      ba0 = idx.bare_atoms;
-      i0 = idx with { bare_atoms = Map() };
-      i0 with { bare_atoms = map_push_tid(ba0, tag, acc), all = i0.all.push(acc) }
+      ba0 = idx_a.bare_atoms;
+      idx_a with { bare_atoms = Map() } with { bare_atoms = map_push_tid(ba0, tag, acc) }
     },
     #atomPayload(tag, _) -> {
-      pa0 = idx.payload_atoms;
-      i0 = idx with { payload_atoms = Map() };
-      i0 with { payload_atoms = map_push_tid(pa0, tag, acc), all = i0.all.push(acc) }
+      pa0 = idx_a.payload_atoms;
+      idx_a with { payload_atoms = Map() } with { payload_atoms = map_push_tid(pa0, tag, acc) }
     },
-    #boolLit(b) -> if b { idx with { bool_true = idx.bool_true.push(acc), all = idx.all.push(acc) } } else {
-      idx with { bool_false = idx.bool_false.push(acc), all = idx.all.push(acc) }
+    #boolLit(b) -> if b {
+      bt0 = idx_a.bool_true;
+      idx_a with { bool_true = [] } with { bool_true = bt0.push(acc) }
+    } else {
+      bf0 = idx_a.bool_false;
+      idx_a with { bool_false = [] } with { bool_false = bf0.push(acc) }
     },
-    _ -> idx with { wide = idx.wide.push(acc), all = idx.all.push(acc) },
+    _ -> {
+      w0 = idx_a.wide;
+      idx_a with { wide = [] } with { wide = w0.push(acc) }
+    },
   };
   (next_idx, a1, hit)
 }
@@ -475,22 +482,14 @@ check_arm_or_sites(
   loop si {
     initial .e = e0;
     while si < or_sites.len;
-    site = or_sites[si]
-      else #outOfBounds -> OrSiteInfo(
-        ast_pat: -1,
-        pat_idx: 0,
-        span: arm.span,
-        local_ctx_ty: e.arena.never,
-        binds_names: false,
-        is_top_or_chain: true,
-      );
-    if !site.is_top_or_chain {
-      alts_opt: [PatId] | #none = match arena_pat(ast, site.ast_pat) { #or(alts) -> alts, _ -> #none };
-      has_alts = alts_opt is not #none;
-      if has_alts {
-        alts = match alts_opt { #none -> [], xs -> xs };
-        e' = check_nested_or_site(e, ast, it, source, pats, snap, lowered, site, alts, has_guard);
-      };
+    e' = match or_sites[si] {
+      #outOfBounds -> e,
+      site -> if site.is_top_or_chain { e } else {
+        match arena_pat(ast, site.ast_pat) {
+          #or(alts) -> check_nested_or_site(e, ast, it, source, pats, snap, lowered, site, alts, has_guard),
+          _ -> e,
+        }
+      },
     };
   }.e
 }

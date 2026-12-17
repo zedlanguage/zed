@@ -336,9 +336,19 @@ local check_callable_body(
     while i < ptys.len;
     acc' = acc.push(match ptys[i] { #outOfBounds -> e_lo.arena.any, p -> p.ty });
   }.acc;
-  e_def = check_local_callable_defaults_with(e_lo, inputs, def_opt, params, pt_ids, this_ty, check_expr_iter);
+  param_offset = if this_ty is not #none then 1 else 0;
+  e_def = check_local_callable_defaults_with(
+    e_lo,
+    inputs,
+    def_opt,
+    params,
+    pt_ids,
+    this_ty,
+    param_offset,
+    check_expr_iter,
+  );
   (e1, mark) = type_env_begin_tx(type_env_set_active_fn_def(e_def, def_opt));
-  e2 = bind_callable_params(e1, def_opt, params, pt_ids);
+  e2 = bind_callable_params(e1, def_opt, params, pt_ids, param_offset);
   sig_ret: TypeId | #none = match def_opt {
     #none -> #none,
     d -> match e2.fn_sigs.get(d.raw) { #notFound -> #none, s -> s.ret_ty },
@@ -374,6 +384,7 @@ local bind_callable_params(
   def_opt: DefId | #none,
   params: [Param],
   pt_ids: [TypeId],
+  param_offset: int,
 ) -> TypeEnv = loop i {
   initial .e = env0;
   while i < params.len && i < pt_ids.len;
@@ -385,7 +396,7 @@ local bind_callable_params(
       pdef -> bind_param_shape(
         type_env_bind_scope_sym(type_env_set_def_type(e, pdef, pty), p.name, pdef),
         def_opt,
-        i,
+        i + param_offset,
         pdef,
       ),
     },

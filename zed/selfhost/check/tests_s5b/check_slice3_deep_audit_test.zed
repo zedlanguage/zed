@@ -1,0 +1,132 @@
+//! Regression tests and hardware-PMU scaling benchmarks for the Slice 3 `zed/selfhost/check` audit
+//! (`zed/selfhost/check/tests_s5b/check_slice3_deep_audit_test.zed`).
+
+import check.numeric_family.{parse_extended_float_lexeme_bits};
+
+import check.s4_core.util.{strip_underscores};
+
+import check.s5a_core.arr.{s5a_join_strs};
+
+import check.shared_s1.arr.{s1_join_strs};
+
+import check.shared_s1.lit.{parse_int_lexeme};
+
+/// Minimal Perceus `RC=1` dual-array graph builder mirroring `unused_val/collect.zed::ug_alloc_node`.
+local struct Rc1Graph { edges: [[int]], decl_depth: [int] }
+
+/// Minimal Perceus `RC=1` 3-array pool mirroring `effects/graph_types.zed::gb_intern_node`,
+/// `effects/params.zed::pg_add_rule`, and `match_pat.zed::alloc_leaf`.
+local struct Rc1TriplePool { nodes: [int], def_idx: [int], lam_idx: [int] }
+
+/// Allocates a node in [g] using the Slice 3 take-and-clear `RC=1` linearity pattern.
+local rc1_alloc_node(g: Rc1Graph, depth: int) -> (Rc1Graph, int) {
+  id = g.edges.len;
+  es = g.edges;
+  dd = g.decl_depth;
+  g0 = g with { edges = [], decl_depth = [] };
+  (g0 with { edges = es.push([]), decl_depth = dd.push(depth) }, id)
+}
+
+/// Interns a node in [p] using the Slice 3 3-array take-and-clear `RC=1` linearity pattern.
+local rc1_intern_triple(p: Rc1TriplePool, v: int) -> (Rc1TriplePool, int) {
+  id = p.nodes.len;
+  ns = p.nodes;
+  di = p.def_idx;
+  li = p.lam_idx;
+  p0 = p with { nodes = [], def_idx = [], lam_idx = [] };
+  (p0 with { nodes = ns.push(v), def_idx = di.push(id), lam_idx = li.push(id + 1) }, id)
+}
+
+/// Verifies Perceus `RC=1` take-and-clear allocation preserves sequential node IDs and lexical depths.
+test_slice3_rc1_graph_alloc() -> bool {
+  st = loop i {
+    initial .g: Rc1Graph = { edges: [], decl_depth: [] };
+    initial .last_id = -1;
+    while i < 32;
+    (g1, nid) = rc1_alloc_node(g, i);
+    g' = g1;
+    last_id' = nid;
+  };
+  st.last_id == 31 && st.g.edges.len == 32 && st.g.decl_depth.len == 32
+}
+
+/// Verifies Perceus `RC=1` 3-array take-and-clear interning preserves parallel arrays.
+test_slice3_rc1_triple_pool() -> bool {
+  st = loop i {
+    initial .p: Rc1TriplePool = { nodes: [], def_idx: [], lam_idx: [] };
+    initial .last_id = -1;
+    while i < 32;
+    (p1, nid) = rc1_intern_triple(p, i * 2);
+    p' = p1;
+    last_id' = nid;
+  };
+  st.last_id == 31 && st.p.nodes.len == 32 && st.p.def_idx.len == 32 && st.p.lam_idx.len == 32
+}
+
+/// Verifies linear string joins (`s5a_join_strs`, `s1_join_strs`).
+test_slice3_linear_joins() -> bool {
+  parts = ["alpha", "beta", "gamma"];
+  s5a_join_strs(parts, ", ") == "alpha, beta, gamma" && s1_join_strs(parts, "-") == "alpha-beta-gamma"
+}
+
+/// Verifies `strip_underscores` with and without `_` separators.
+test_slice3_strip_underscores() -> bool {
+  strip_underscores("1_000_000") == "1000000" && strip_underscores("42") == "42"
+}
+
+/// Verifies `parse_int_lexeme` with `_` separators.
+test_slice3_parse_int_lexeme() -> bool = match parse_int_lexeme("0xFF_00", false) {
+  #none -> false,
+  _ -> true,
+};
+
+/// Verifies `parse_extended_float_lexeme_bits` with `_` separators.
+test_slice3_parse_ext_float() -> bool = match parse_extended_float_lexeme_bits("3.14_15tf32", false) {
+  #none -> false,
+  _ -> true,
+};
+
+/// Benchmarks the `$O(1)` zero-allocation fast path of `strip_underscores` on inputs with no `_`. ExpectZero:
+/// zero heap allocations and constant work across `1x -> 8x`.
+bench_o1_strip_underscores_no_sep(n: int) -> int {
+  s = if bitAnd(n, 1) == 0 then "1234567890" else "9876543210";
+  out = strip_underscores(s);
+  out.len
+}
+
+/// Benchmarks Perceus `RC=1` dual-array take-and-clear allocation over `n` nodes (`1x -> 8x` linear scaling).
+bench_alloc_rc1_graph_alloc(n: int) -> int {
+  st = loop i {
+    initial .g: Rc1Graph = { edges: [], decl_depth: [] };
+    initial .last = 0;
+    while i < n;
+    (g1, nid) = rc1_alloc_node(g, i);
+    g' = g1;
+    last' = nid;
+  };
+  st.last
+}
+
+/// Benchmarks Perceus `RC=1` 3-array take-and-clear interning over `n` nodes (`1x -> 8x` linear scaling).
+bench_alloc_rc1_triple_pool(n: int) -> int {
+  st = loop i {
+    initial .p: Rc1TriplePool = { nodes: [], def_idx: [], lam_idx: [] };
+    initial .last = 0;
+    while i < n;
+    (p1, nid) = rc1_intern_triple(p, i);
+    p' = p1;
+    last' = nid;
+  };
+  st.last
+}
+
+/// Entrypoint for 4-way `< 1 MB` stripped AOT ELF parity verification.
+main() -> int {
+  ok = test_slice3_rc1_graph_alloc()
+    && test_slice3_rc1_triple_pool()
+    && test_slice3_linear_joins()
+    && test_slice3_strip_underscores()
+    && test_slice3_parse_int_lexeme()
+    && test_slice3_parse_ext_float();
+  if ok then 0 else 1
+}

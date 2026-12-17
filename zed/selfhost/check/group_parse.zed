@@ -208,12 +208,11 @@ local parse_in_spec(file: FileId, in_slice: Utf8String, it0: StringInterner) -> 
   #ok(pair) -> {
     (it1, parts) = pair;
     if parts.len < 2 { #err("expected `<key> -> <val>` binder pattern after `as`") } else {
-      val_seg = parts[parts.len - 1] else #outOfBounds -> "";
+      (key_parts, val_seg) = parts.pop() else #empty -> (parts, "");
       match parse_ident_sym(val_seg, it1) {
         #err(m) -> #err(m),
         #ok(vp) -> {
           (it2, val_binder) = vp;
-          key_parts = parts.slice(0, parts.len - 1);
           tup_opt = if key_parts.len == 1 { strip_outer_parens(key_parts[0] else #outOfBounds -> "") } else {
             #none
           };
@@ -268,12 +267,11 @@ local parse_out_spec(file: FileId, out_slice: Utf8String, it0: StringInterner) -
   #ok(pair) -> {
     (it1, parts) = pair;
     if parts.len < 2 { #err("expected `<out_key> -> <out_val>` pattern after `into`") } else {
-      val_seg = parts[parts.len - 1] else #outOfBounds -> "";
+      (key_parts, val_seg) = parts.pop() else #empty -> (parts, "");
       match split_reduction_suffix(file, val_seg, it1) {
         #err(m) -> #err(m),
         #ok(rp) -> {
           (it2, val_src, red_op) = rp;
-          key_parts = parts.slice(0, parts.len - 1);
           tup_opt = if key_parts.len == 1 { strip_outer_parens(key_parts[0] else #outOfBounds -> "") } else {
             #none
           };

@@ -141,7 +141,10 @@ unused_graph_new() -> UnusedGraph {
 ug_alloc_node(g: UnusedGraph, depth: int) -> (UnusedGraph, int) {
   id = g.edges.len;
   empty_adj: [int] = [];
-  (g with { edges = g.edges.push(empty_adj), decl_depth = g.decl_depth.push(depth) }, id)
+  edges0 = g.edges;
+  dd0 = g.decl_depth;
+  g0 = g with { edges = [], decl_depth = [] };
+  (g0 with { edges = edges0.push(empty_adj), decl_depth = dd0.push(depth) }, id)
 }
 
 /// Returns existing or freshly allocated node ID for [def_id].

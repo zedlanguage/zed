@@ -62,18 +62,28 @@ local step_split_arm(arena: TypeArena, acc: SplitAcc, cur: TypeId) -> SplitAcc =
     #none -> acc with { non_fam = acc.non_fam.push(cur) },
     unf -> acc with { stack = acc.stack.push(unf) },
   },
-  #morphism(g, p, v, fin) -> acc with {
-    gs = acc.gs.push(g),
-    ps = acc.ps.push(p),
-    vs = acc.vs.push(v),
-    all_fin = acc.all_fin && fin,
+  #morphism(g, p, v, fin) -> {
+    gs0 = acc.gs;
+    ps0 = acc.ps;
+    vs0 = acc.vs;
+    af0 = acc.all_fin && fin;
+    a0 = acc with { gs = [], ps = [], vs = [] };
+    a0 with { gs = gs0.push(g), ps = ps0.push(p), vs = vs0.push(v), all_fin = af0 }
   },
-  #set(elem) -> acc with { gs = acc.gs.push(arena.never), ps = acc.ps.push(elem), vs = acc.vs.push(elem) },
-  #range(elem, fin) -> acc with {
-    gs = acc.gs.push(elem),
-    ps = acc.ps.push(elem),
-    vs = acc.vs.push(elem),
-    all_fin = acc.all_fin && fin,
+  #set(elem) -> {
+    gs0 = acc.gs;
+    ps0 = acc.ps;
+    vs0 = acc.vs;
+    a0 = acc with { gs = [], ps = [], vs = [] };
+    a0 with { gs = gs0.push(arena.never), ps = ps0.push(elem), vs = vs0.push(elem) }
+  },
+  #range(elem, fin) -> {
+    gs0 = acc.gs;
+    ps0 = acc.ps;
+    vs0 = acc.vs;
+    af0 = acc.all_fin && fin;
+    a0 = acc with { gs = [], ps = [], vs = [] };
+    a0 with { gs = gs0.push(elem), ps = ps0.push(elem), vs = vs0.push(elem), all_fin = af0 }
   },
   #any -> acc with { opaque = true, non_fam = acc.non_fam.push(cur) },
   #neg(_) -> acc with {

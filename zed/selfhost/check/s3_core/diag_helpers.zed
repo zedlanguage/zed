@@ -73,13 +73,13 @@ invalid_op_diag(
   operands: [TypeId],
   detail: Utf8String,
 ) -> DiagDoc {
-  tys_str = loop i {
-    initial .acc = "";
+  tys_parts = loop i {
+    initial .acc: [Utf8String] = [];
     while i < operands.len;
     tid = operands[i] else #outOfBounds -> arena.never;
-    piece = format_type(arena, interner, tid.raw);
-    acc' = if i == 0 then piece else acc ++ ", " ++ piece;
+    acc' = acc.push(format_type(arena, interner, tid.raw));
   }.acc;
+  tys_str = tys_parts.concat(", ");
   headline = "`" ++ op_name ++ "`: " ++ detail;
   lbl = if operands.len == 0 then detail else "operand types: `" ++ tys_str ++ "`";
   diag_with_primary_label(diag_error(E_TYPE_MISMATCH, span, headline), span, lbl)

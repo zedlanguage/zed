@@ -113,13 +113,13 @@ invalid_op_diag(
   operands: [TypeId],
   reason: Utf8String,
 ) -> DiagDoc {
-  tys_str = loop i {
-    initial .out = "";
+  tys_parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < operands.len;
     t = operands[i] else #outOfBounds -> arena.never;
-    sep = if i == 0 then "" else ", ";
-    out' = out ++ sep ++ "`" ++ format_type(arena, it, t.raw) ++ "`";
+    out' = out.push("`" ++ format_type(arena, it, t.raw) ++ "`");
   }.out;
+  tys_str = tys_parts.concat(", ");
   msg = "Invalid operands for `" ++ op ++ "` (" ++ tys_str ++ "): " ++ reason ++ ".";
   diag_error(e_invalid_op(), span, msg)
 }
