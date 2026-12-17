@@ -10,10 +10,18 @@
 
 use std::error::Error;
 
+use crate::{AdOptConfig, optimize_ad_module};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 use zed_span::Span;
+
+fn sp() -> Span {
+    Span::synthetic()
+}
+fn ef(ty: ZirType) -> EdgeFact {
+    EdgeFact::typed(ty)
+}
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, NodeId, ParamSpec, PrimOp, Purity, RegionKind,
     ValueId, ZirType,
@@ -175,4 +183,69 @@ fn cleanup_pred_zero_one_constants_and_atom_union_types() {
     )));
     assert!(!has_atom_union(&ZirType::F64));
     assert!(!has_atom_union(&ZirType::Unit));
+}
+
+#[path = "ad_opt_cov_extra.rs"]
+mod ad_opt_cov_extra;
+#[path = "ad_opt_cov_par_scalar.rs"]
+mod ad_opt_cov_par_scalar;
+
+#[path = "ad_opt_cov_closure.rs"]
+mod ad_opt_cov_closure;
+
+#[test]
+fn cov_tuple_eta_and_unknown_record_negatives() {
+    // Exercise match_tuple_eta negative returns and RecordGet/RecordWith on unknown param record.
+    let mut b = ModuleBuilder::new();
+    let f64_t = ef(ZirType::F64);
+    let tup2 = ZirType::Tuple(vec![ZirType::F64, ZirType::F64]);
+    let tup1 = ZirType::Tuple(vec![ZirType::F64]);
+    let rec_ty = ZirType::Record(vec![(SymId(10), ZirType::F64)]);
+    let (_, body, ps) = b
+        .begin_function(
+            SymId(7),
+            &[
+                ParamSpec::new(ef(tup2.clone())),
+                ParamSpec::new(ef(rec_ty.clone())),
+                ParamSpec::new(f64_t.clone()),
+            ],
+            true,
+            sp(),
+        )
+        .expect("fn");
+    let g0 = b
+        .emit_prim(body, PrimOp::TupleGet(0), &[ps[0]], f64_t.clone(), sp())
+        .expect("g0")
+        .1;
+    let g1 = b
+        .emit_prim(body, PrimOp::TupleGet(1), &[ps[0]], f64_t.clone(), sp())
+        .expect("g1")
+        .1;
+    let swapped = b
+        .emit_prim(body, PrimOp::TupleMake, &[g1, g0], ef(tup2), sp())
+        .expect("sw")
+        .1;
+    let short_t = b
+        .emit_prim(body, PrimOp::TupleMake, &[g0], ef(tup1), sp())
+        .expect("sh")
+        .1;
+    let rw_new = b
+        .emit_prim(
+            body,
+            PrimOp::RecordWith(SymId(10)),
+            &[ps[1], ps[2]],
+            ef(rec_ty),
+            sp(),
+        )
+        .expect("rwn")
+        .1;
+    let rg_unk = b
+        .emit_prim(body, PrimOp::RecordGet(SymId(11)), &[ps[1]], f64_t, sp())
+        .expect("rgu")
+        .1;
+    b.set_region_results(body, &[swapped, short_t, rw_new, rg_unk])
+        .expect("res");
+    let m = b.finish();
+    let res = optimize_ad_module(&m, &AdOptConfig::strict_ieee()).expect("opt");
+    assert_eq!(res.stats.tuple_projections_folded, 0);
 }

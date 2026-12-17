@@ -315,7 +315,7 @@ local step_sim_turn(sim: SimState, step: int, is_first: bool) -> SimState | AdOp
 ///
 /// ## Returns
 /// Updated [SimState] or `AdOptError`.
-local step_sim_action(sim: SimState, max_slots: int, act: RevolveAction) -> SimState
+local step_sim_action(sim: SimState, total_steps: int, max_slots: int, act: RevolveAction) -> SimState
   | AdOptError = match act {
   #takeCheckpoint(slot, step) -> if slot < 0 || slot >= max_slots {
     #invalidRevolveSchedule("checkpoint slot out of bounds")
@@ -328,9 +328,9 @@ local step_sim_action(sim: SimState, max_slots: int, act: RevolveAction) -> SimS
       peak_live_slots = max(sim.peak_live_slots, next_live),
     }
   },
-  #advance(from_step, to_step) -> if to_step <= from_step || sim.cur_step != from_step {
-    #invalidRevolveSchedule("Advance state discontinuity")
-  } else {
+  #advance(from_step, to_step) -> if to_step <= from_step
+    || to_step >= total_steps
+    || sim.cur_step != from_step { #invalidRevolveSchedule("Advance state discontinuity") } else {
     sim with {
       forward_steps_executed = sat_add_u64(sim.forward_steps_executed, to_step - from_step),
       cur_step = to_step,
@@ -371,7 +371,7 @@ simulate_revolve_plan(plan: RevolvePlan) -> RevolveSimReport | AdOptError = if p
     initial .err_msg = "";
     while i < plan.actions.len && !has_err;
     act: RevolveAction = plan.actions[i] else #outOfBounds -> #firstTurn(-1);
-    match step_sim_action(sim, plan.max_slots, act) {
+    match step_sim_action(sim, plan.steps, plan.max_slots, act) {
       #invalidRevolveSchedule(msg) -> {
         has_err' = true;
         err_msg' = msg;

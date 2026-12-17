@@ -359,10 +359,18 @@ local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) ->
     }.m;
     empty_c: Map(int, ConstVal) = Map();
     empty_t: Map(int, [int]) = Map();
+    empty_r: Map(int, Map(int, int)) = Map();
     empty_n: Map(int, int) = Map();
     reg_step = loop j {
       initial rv = rv0;
-      initial .st = RegionFoldState(aliases:, consts: empty_c, tuples: empty_t, negs: empty_n, stats:);
+      initial .st = RegionFoldState(
+        aliases:,
+        consts: empty_c,
+        tuples: empty_t,
+        records: empty_r,
+        negs: empty_n,
+        stats:,
+      );
       while j < reg.nodes.len;
       nid = get_int(reg.nodes, j, -1);
       outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };

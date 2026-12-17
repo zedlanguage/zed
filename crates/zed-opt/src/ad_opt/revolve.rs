@@ -1,11 +1,14 @@
-//! Griewank–Walther binomial Revolve checkpointing planner and exact schedule
-//! simulator (`Algorithm 799: Revolve`, `design/04-05 §9.3`).
+//! Griewank–Walther binomial Revolve checkpointing planner and exact `O(T log T)`
+//! schedule simulator (`Algorithm 799: Revolve`, `design/04-05 §9.3`).
 //!
-//! Uses a strictly iterative explicit frame stack (zero native recursion) and
-//! achieves the provably optimal forward recomputation count
+//! Uses a strictly iterative explicit frame stack (zero native recursion),
+//! sparse `O(1)` slot/step maps in simulation (zero `O(T * max_slots)` scans),
+//! and achieves the provably optimal forward recomputation count
 //! `p(T, c) = r * T - beta(c + 1, r - 1)` for every `(T >= 1, c >= 1)`.
 
 #![forbid(unsafe_code)]
+
+use zed_hash::FastHashMap;
 
 use super::{AdOptError, RevolveAction, RevolvePlan, RevolveSimReport, TapeStrategy};
 
@@ -253,8 +256,10 @@ fn emit_turn(step: usize, first_turn: &mut bool, actions: &mut Vec<RevolveAction
 }
 
 struct SimState {
-    slots: Vec<Option<usize>>,
-    live_slots: usize,
+    /// Sparse occupied-slot map (`slot -> step`) avoiding `O(max_slots)` allocs.
+    slots: FastHashMap<usize, usize>,
+    /// Inverse map (`step -> [slots holding step]`) for `O(1)` turn slot release.
+    step_to_slots: FastHashMap<usize, Vec<usize>>,
     peak_live_slots: usize,
     cur_step: Option<usize>,
     expected_turn: usize,
@@ -264,10 +269,10 @@ struct SimState {
     saw_first_turn: bool,
 }
 
-/// Independently simulates a [`RevolvePlan`], proving that every `Advance`,
-/// `TakeCheckpoint`, `Restore`, `FirstTurn`, and `YouTurn` obeys exact state
-/// continuity, respects `peak_live_slots <= plan.max_slots`, and differentiates
-/// every step in exact reverse order `steps - 1` down to `0`.
+/// Independently simulates a [`RevolvePlan`] in strictly `O(|actions|)` time,
+/// proving that every `Advance`, `TakeCheckpoint`, `Restore`, `FirstTurn`, and
+/// `YouTurn` obeys exact state continuity, respects `peak_live_slots <= plan.max_slots`,
+/// and differentiates every step in exact reverse order `steps - 1` down to `0`.
 pub fn simulate_revolve_plan(plan: &RevolvePlan) -> Result<RevolveSimReport, AdOptError> {
     if plan.steps == 0 || plan.max_slots == 0 {
         return Err(AdOptError::InvalidRevolveBudget {
@@ -276,8 +281,8 @@ pub fn simulate_revolve_plan(plan: &RevolvePlan) -> Result<RevolveSimReport, AdO
         });
     }
     let mut sim = SimState {
-        slots: vec![None; plan.max_slots],
-        live_slots: 0,
+        slots: FastHashMap::default(),
+        step_to_slots: FastHashMap::default(),
         peak_live_slots: 0,
         cur_step: Some(0),
         expected_turn: plan.steps,
@@ -287,7 +292,7 @@ pub fn simulate_revolve_plan(plan: &RevolvePlan) -> Result<RevolveSimReport, AdO
         saw_first_turn: false,
     };
     for &act in &plan.actions {
-        step_sim_action(&mut sim, plan.max_slots, act)?;
+        step_sim_action(&mut sim, plan.steps, plan.max_slots, act)?;
     }
     if sim.steps_differentiated != plan.steps || !sim.exact_reverse_order {
         return Err(AdOptError::InvalidRevolveSchedule(
@@ -304,6 +309,7 @@ pub fn simulate_revolve_plan(plan: &RevolvePlan) -> Result<RevolveSimReport, AdO
 
 fn step_sim_action(
     sim: &mut SimState,
+    total_steps: usize,
     max_slots: usize,
     act: RevolveAction,
 ) -> Result<(), AdOptError> {
@@ -319,14 +325,16 @@ fn step_sim_action(
                     "TakeCheckpoint step mismatch",
                 ));
             }
-            if sim.slots[slot].is_none() {
-                sim.live_slots += 1;
-                sim.peak_live_slots = sim.peak_live_slots.max(sim.live_slots);
+            if let Some(prev_step) = sim.slots.insert(slot, step)
+                && let Some(vec) = sim.step_to_slots.get_mut(&prev_step)
+            {
+                vec.retain(|&s| s != slot);
             }
-            sim.slots[slot] = Some(step);
+            sim.step_to_slots.entry(step).or_default().push(slot);
+            sim.peak_live_slots = sim.peak_live_slots.max(sim.slots.len());
         }
         RevolveAction::Advance { from, to } => {
-            if to <= from || sim.cur_step != Some(from) {
+            if to <= from || to >= total_steps || sim.cur_step != Some(from) {
                 return Err(AdOptError::InvalidRevolveSchedule(
                     "Advance state discontinuity",
                 ));
@@ -354,15 +362,16 @@ fn step_sim_action(
             }
             sim.steps_differentiated += 1;
             sim.cur_step = None;
-            for slot_val in &mut sim.slots {
-                if *slot_val == Some(step) {
-                    *slot_val = None;
-                    sim.live_slots = sim.live_slots.saturating_sub(1);
+            if let Some(held) = sim.step_to_slots.remove(&step) {
+                for s in held {
+                    if sim.slots.get(&s) == Some(&step) {
+                        sim.slots.remove(&s);
+                    }
                 }
             }
         }
         RevolveAction::Restore { slot, step } => {
-            if slot >= max_slots || sim.slots[slot] != Some(step) {
+            if slot >= max_slots || sim.slots.get(&slot) != Some(&step) {
                 return Err(AdOptError::InvalidRevolveSchedule(
                     "Restore slot missing expected step",
                 ));

@@ -1,9 +1,10 @@
 //! Strictly iterative `ModuleBuilder` reconstruction for AD ZIR modules,
 //! applying region-local value aliases and dead-node filters while preserving
-//! all top-level [`zed_zir::FuncId`] indices 1-to-1.
+//! all top-level [`zed_zir::FuncId`] indices 1-to-1 in `O(V + E)` time.
 
 #![forbid(unsafe_code)]
 
+use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
@@ -13,9 +14,9 @@ use zed_zir::{
 };
 
 pub(super) struct CopyJob {
-    orig_rid: RegionId,
-    dst_rid: RegionId,
-    dst_params: Vec<ValueId>,
+    pub(super) orig_rid: RegionId,
+    pub(super) dst_rid: RegionId,
+    pub(super) dst_params: Vec<ValueId>,
 }
 
 /// Latching wrapper over [`ModuleBuilder`] that records the first [`ZirError`]
@@ -220,6 +221,8 @@ struct CopyFilter<'a> {
     aliases: &'a FastHashMap<ValueId, ValueId>,
     dead_nodes: &'a FastHashSet<NodeId>,
     topo_orders: &'a [Vec<NodeId>],
+    crypto_regs: &'a [bool],
+    par_fork_plan_idx: FastHashMap<NodeId, usize>,
 }
 
 /// Copies a validated [`ZirModule`] verbatim into a fresh [`AdBuilder`].
@@ -227,7 +230,8 @@ pub(crate) fn copy_module_into_builder(src: &ZirModule) -> AdBuilder {
     let empty_aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let empty_dead: FastHashSet<NodeId> = FastHashSet::default();
     let topo = super::cleanup::compute_region_topo_orders(src);
-    rebuild_module_into_builder(src, &empty_aliases, &empty_dead, &topo)
+    let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(src);
+    rebuild_module_into_builder(src, &empty_aliases, &empty_dead, &topo, &crypto_regs)
 }
 
 /// Rebuilds `src` into a fresh [`AdBuilder`] applying `aliases` and skipping `dead_nodes`.
@@ -236,6 +240,7 @@ pub(crate) fn rebuild_module_into_builder(
     aliases: &FastHashMap<ValueId, ValueId>,
     dead_nodes: &FastHashSet<NodeId>,
     topo_orders: &[Vec<NodeId>],
+    crypto_regs: &[bool],
 ) -> AdBuilder {
     let mut b = AdBuilder::new();
     let mut val_map: FastHashMap<ValueId, ValueId> = FastHashMap::default();
@@ -265,6 +270,8 @@ pub(crate) fn rebuild_module_into_builder(
         aliases,
         dead_nodes,
         topo_orders,
+        crypto_regs,
+        par_fork_plan_idx: super::rebuild_par::build_par_fork_plan_index(src),
     };
     while let Some(job) = worklist.pop() {
         copy_region_filtered(src, &mut b, job, &mut val_map, &filter, &mut worklist);
@@ -288,19 +295,24 @@ fn copy_region_filtered(
     filter: &CopyFilter<'_>,
     worklist: &mut Vec<CopyJob>,
 ) {
-    let orig_reg = &src.regions.as_slice()[job.orig_rid.0 as usize];
+    let orig_reg = &src.regions.as_slice()[job.orig_rid.index()];
     for (&op, &dp) in orig_reg.params.iter().zip(job.dst_params.iter()) {
         val_map.insert(op, dp);
     }
+    let is_crypto = filter
+        .crypto_regs
+        .get(job.orig_rid.index())
+        .copied()
+        .unwrap_or(false);
     let nodes = filter
         .topo_orders
-        .get(job.orig_rid.0 as usize)
+        .get(job.orig_rid.index())
         .map_or(orig_reg.nodes.as_slice(), Vec::as_slice);
     for &nid in nodes {
         if filter.dead_nodes.contains(&nid) {
             continue;
         }
-        let kind = src.nodes.as_slice()[nid.0 as usize].kind;
+        let kind = src.nodes.as_slice()[nid.index()].kind;
         let span = src.node_span(nid).unwrap_or(Span::synthetic());
         let orig_in = src.node_inputs(nid).unwrap_or(&[]);
         let orig_out = src.node_outputs(nid).unwrap_or(&[]);
@@ -320,6 +332,8 @@ fn copy_region_filtered(
             &mapped_in,
             &out_facts,
             span,
+            is_crypto,
+            &filter.par_fork_plan_idx,
             worklist,
         );
         for (&ov, &dv) in orig_out.iter().zip(dst_outs.iter()) {
@@ -354,7 +368,7 @@ fn lookup_mapped_val(
     clippy::too_many_arguments,
     reason = "emits one copied ZIR node into rebuilt AdBuilder"
 )]
-fn emit_copied_node(
+pub(super) fn emit_copied_node(
     src: &ZirModule,
     b: &mut AdBuilder,
     dst_rid: RegionId,
@@ -362,6 +376,8 @@ fn emit_copied_node(
     mapped_in: &[ValueId],
     out_facts: &[EdgeFact],
     span: Span,
+    is_crypto: bool,
+    par_fork_plan_idx: &FastHashMap<NodeId, usize>,
     worklist: &mut Vec<CopyJob>,
 ) -> Vec<ValueId> {
     let first = out_facts.first().cloned().unwrap_or_else(EdgeFact::unknown);
@@ -383,90 +399,24 @@ fn emit_copied_node(
         NodeKind::Lambda { .. }
         | NodeKind::Gamma { .. }
         | NodeKind::Theta { .. }
-        | NodeKind::ElseHandle { .. } => emit_copied_compound(
+        | NodeKind::ElseHandle { .. } => super::rebuild_par::emit_copied_compound(
             src, b, dst_rid, kind, mapped_in, out_facts, first, span, worklist,
         ),
         NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
             super::rebuild_par::emit_copied_par_or_dag(
-                src, b, dst_rid, orig_nid, kind, mapped_in, out_facts, span, worklist,
-            )
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "copies compound ZIR region node and schedules child regions"
-)]
-fn emit_copied_compound(
-    src: &ZirModule,
-    b: &mut AdBuilder,
-    dst_rid: RegionId,
-    kind: NodeKind,
-    mapped_in: &[ValueId],
-    out_facts: &[EdgeFact],
-    first: EdgeFact,
-    span: Span,
-    worklist: &mut Vec<CopyJob>,
-) -> Vec<ValueId> {
-    match kind {
-        NodeKind::Lambda {
-            body,
-            param_count,
-            result_count,
-        } => {
-            let dst_b = alloc_child_region(src, b, body, worklist);
-            vec![b.emit_lambda(
-                dst_rid,
-                dst_b,
-                param_count,
-                result_count,
-                mapped_in,
-                first,
-                span,
-            )]
-        }
-        NodeKind::Gamma { branches } => {
-            let brs = super::rebuild_par::alloc_branch_regions(
                 src,
                 b,
-                src.gamma_branches(branches),
-                worklist,
-            );
-            b.emit_gamma(
                 dst_rid,
-                mapped_in[0],
-                &mapped_in[1..],
-                &brs,
+                orig_nid,
+                kind,
+                mapped_in,
                 out_facts,
                 span,
+                is_crypto,
+                par_fork_plan_idx,
+                worklist,
             )
         }
-        NodeKind::Theta { body } => {
-            let dst_b = alloc_child_region(src, b, body, worklist);
-            b.emit_theta(dst_rid, dst_b, mapped_in, out_facts, span)
-        }
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            let dst_body = alloc_child_region(src, b, body, worklist);
-            let dst_arms: Vec<ElseArm> = src
-                .else_arms(arms)
-                .unwrap_or(&[])
-                .iter()
-                .map(|arm| ElseArm {
-                    atom: arm.atom,
-                    handler: alloc_child_region(src, b, arm.handler, worklist),
-                })
-                .collect();
-            let dst_def = default_arm.map(|d| alloc_child_region(src, b, d, worklist));
-            b.emit_else_handle(
-                dst_rid, dst_body, &dst_arms, dst_def, mapped_in, out_facts, span,
-            )
-        }
-        _ => Vec::new(),
     }
 }
 
@@ -476,7 +426,7 @@ pub(super) fn alloc_child_region(
     orig_rid: RegionId,
     worklist: &mut Vec<CopyJob>,
 ) -> RegionId {
-    let kind = src.regions.as_slice()[orig_rid.0 as usize].kind;
+    let kind = src.regions.as_slice()[orig_rid.index()].kind;
     let specs = region_param_specs(src, orig_rid);
     let (dst_rid, dst_params) = b.create_region(kind, &specs);
     worklist.push(CopyJob {
@@ -488,7 +438,7 @@ pub(super) fn alloc_child_region(
 }
 
 pub(crate) fn region_param_specs(src: &ZirModule, rid: RegionId) -> Vec<ParamSpec> {
-    src.regions.as_slice()[rid.0 as usize]
+    src.regions.as_slice()[rid.index()]
         .params
         .iter()
         .map(|&pv| ParamSpec {

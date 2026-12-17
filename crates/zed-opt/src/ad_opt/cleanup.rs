@@ -1,19 +1,25 @@
 //! Strictly iterative `O(V + E)` AD ZIR cleanup pass (`optimize_ad_module`):
-//! algebraic zero/unit cotangent identities, `TupleGet(TupleMake)` projection
-//! folding, and backward liveness dead-node elimination preserving `FuncId`s 1-to-1.
+//! strict-IEEE & `#reals` algebraic zero/unit cotangent identities,
+//! `TupleGet(TupleMake)` & `RecordGet(RecordMake/RecordWith)` projection folding,
+//! tuple/record eta-reduction, `Theta`/`Gamma` tuple scalarization, and backward
+//! liveness dead-node elimination preserving `FuncId`s 1-to-1.
 
 #![forbid(unsafe_code)]
+
+#[path = "cleanup_fold.rs"]
+mod cleanup_fold;
+#[path = "scalarize.rs"]
+mod scalarize;
 
 use zed_ds::{DiGraphBuilder, Id, NodeId as DsNodeId, topo_sort};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ApplyTarget, ConstVal, JvpMode, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
-    ZirModule, ZirType, validate_module,
+    ApplyTarget, JvpMode, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule,
+    validate_module,
 };
 
-use super::cleanup_pred::{
-    any_atom_union, has_atom_union, is_const_one, is_const_zero, is_dce_safe_node, same_edge_type,
-};
+use self::cleanup_fold::{RegionFoldState, try_alias_node};
+use super::cleanup_pred::is_dce_safe_node;
 use super::rebuild::{rebuild_module_into_builder, resolve_alias};
 use super::{AdOptConfig, AdOptError, AdOptResult, AdOptStats};
 
@@ -28,12 +34,32 @@ pub fn optimize_ad_module(
         nodes_before: module.nodes.len(),
         ..AdOptStats::default()
     };
-    let topo_orders = compute_region_topo_orders(module);
-    let (aliases, dead_nodes) = analyze_module(module, &topo_orders, config, &mut stats);
-    let out = rebuild_module_into_builder(module, &aliases, &dead_nodes, &topo_orders).finish()?;
-    validate_module(&out)?;
-    stats.nodes_after = out.nodes.len();
-    Ok(AdOptResult { module: out, stats })
+    let mut cur = run_cleanup_pass(module, config, &mut stats)?;
+    if config.fold_tuple_projections {
+        let topo = compute_region_topo_orders(&cur);
+        let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(&cur);
+        if let Some(scalarized) =
+            scalarize::scalarize_module_tuples(&cur, &topo, &crypto_regs, &mut stats)
+        {
+            cur = run_cleanup_pass(&scalarized, config, &mut stats)?;
+        }
+    }
+    validate_module(&cur)?;
+    stats.nodes_after = cur.nodes.len();
+    Ok(AdOptResult { module: cur, stats })
+}
+
+fn run_cleanup_pass(
+    src: &ZirModule,
+    config: &AdOptConfig,
+    stats: &mut AdOptStats,
+) -> Result<ZirModule, AdOptError> {
+    let topo_orders = compute_region_topo_orders(src);
+    let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(src);
+    let (aliases, dead_nodes) = analyze_module(src, &topo_orders, &crypto_regs, config, stats);
+    let out = rebuild_module_into_builder(src, &aliases, &dead_nodes, &topo_orders, &crypto_regs)
+        .finish()?;
+    Ok(out)
 }
 
 pub(super) fn compute_region_topo_orders(src: &ZirModule) -> Vec<Vec<NodeId>> {
@@ -75,11 +101,11 @@ const AD_HELPER_SYM_HI: u32 = 0x7FFF_FFFF;
 fn analyze_module(
     src: &ZirModule,
     topo_orders: &[Vec<NodeId>],
+    crypto_regs: &[bool],
     config: &AdOptConfig,
     stats: &mut AdOptStats,
 ) -> (FastHashMap<ValueId, ValueId>, FastHashSet<NodeId>) {
-    let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(src);
-    let reg_modes = compute_region_modes(src, config.mode, &crypto_regs);
+    let reg_modes = compute_region_modes(src, config.mode, crypto_regs);
     let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let mut dead_nodes: FastHashSet<NodeId> = FastHashSet::default();
     for (rid, reg) in src.regions.iter_enumerated() {
@@ -90,27 +116,12 @@ fn analyze_module(
             mode: reg_modes[rid.index()],
             ..*config
         };
-        let mut reg_vals: FastHashSet<ValueId> = FastHashSet::default();
-        reg_vals.extend(reg.params.iter().copied());
-        let mut consts: FastHashMap<ValueId, ConstVal> = FastHashMap::default();
-        let mut tuples: FastHashMap<ValueId, Vec<ValueId>> = FastHashMap::default();
-        let mut negs: FastHashMap<ValueId, ValueId> = FastHashMap::default();
-
+        let mut st = RegionFoldState::new(&reg.params);
         for &nid in &topo_orders[rid.index()] {
             for &ov in src.node_outputs(nid).unwrap_or(&[]) {
-                reg_vals.insert(ov);
+                st.reg_vals.insert(ov);
             }
-            try_alias_node(
-                src,
-                nid,
-                &reg_cfg,
-                &reg_vals,
-                &mut aliases,
-                &mut consts,
-                &mut tuples,
-                &mut negs,
-                stats,
-            );
+            try_alias_node(src, nid, &reg_cfg, &mut aliases, &mut st, stats);
         }
     }
     if config.eliminate_dead_nodes {
@@ -150,13 +161,10 @@ fn regions_postorder(src: &ZirModule) -> Vec<RegionId> {
             continue;
         }
         stack.push((rid, true));
-        let Some(reg) = src.regions.get(rid) else {
-            continue;
-        };
+        let reg = &src.regions.as_slice()[rid.index()];
         for &nid in &reg.nodes {
-            if let Some(kind) = src.nodes.get(nid).map(|n| n.kind) {
-                for_each_child_region(src, kind, |child| stack.push((child, false)));
-            }
+            let kind = src.nodes.as_slice()[nid.index()].kind;
+            for_each_child_region(src, kind, |child| stack.push((child, false)));
         }
     }
     order
@@ -192,10 +200,6 @@ fn for_each_child_region(src: &ZirModule, kind: NodeKind, mut visit: impl FnMut(
     }
 }
 
-/// Scopes [`JvpMode::Reals`] strictly to `use_reals` AD target functions (and
-/// private spliced AD helpers exclusively reachable from them) whenever
-/// `src.ad_sites` is populated; standalone AD subgraphs (`ad_sites.is_empty()`)
-/// honor `mode` directly.
 fn compute_region_modes(src: &ZirModule, mode: JvpMode, crypto_regs: &[bool]) -> Vec<JvpMode> {
     if mode == JvpMode::StrictIeee {
         return vec![JvpMode::StrictIeee; src.regions.len()];
@@ -242,13 +246,9 @@ fn compute_region_modes(src: &ZirModule, mode: JvpMode, crypto_regs: &[bool]) ->
                 continue;
             }
             modes[rid.index()] = JvpMode::Reals;
-            let Some(reg) = src.regions.get(rid) else {
-                continue;
-            };
+            let reg = &src.regions.as_slice()[rid.index()];
             for &nid in &reg.nodes {
-                let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
-                    continue;
-                };
+                let kind = src.nodes.as_slice()[nid.index()].kind;
                 for_each_child_region(src, kind, |child| rstack.push(child));
                 if let NodeKind::Apply {
                     target: ApplyTarget::Direct(callee),
@@ -272,137 +272,6 @@ fn compute_region_modes(src: &ZirModule, mode: JvpMode, crypto_regs: &[bool]) ->
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "forward per-node simplification analyzer"
-)]
-fn try_alias_node(
-    src: &ZirModule,
-    nid: NodeId,
-    config: &AdOptConfig,
-    reg_vals: &FastHashSet<ValueId>,
-    aliases: &mut FastHashMap<ValueId, ValueId>,
-    consts: &mut FastHashMap<ValueId, ConstVal>,
-    tuples: &mut FastHashMap<ValueId, Vec<ValueId>>,
-    negs: &mut FastHashMap<ValueId, ValueId>,
-    stats: &mut AdOptStats,
-) {
-    let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
-        return;
-    };
-    let ins = src.node_inputs(nid).unwrap_or(&[]);
-    let outs = src.node_outputs(nid).unwrap_or(&[]);
-    let Some(&out) = outs.first() else {
-        return;
-    };
-    match kind {
-        NodeKind::Const(cid) => {
-            if let Some(cv) = src.const_val(cid) {
-                consts.insert(out, cv.clone());
-            }
-        }
-        NodeKind::Prim(PrimOp::TupleMake) => {
-            let resolved: Vec<ValueId> = ins.iter().map(|&v| resolve_alias(aliases, v)).collect();
-            tuples.insert(out, resolved);
-        }
-        NodeKind::Prim(PrimOp::TupleGet(idx)) if config.fold_tuple_projections => {
-            if let Some(&tup) = ins.first()
-                && let Some(elems) = tuples.get(&resolve_alias(aliases, tup))
-                && let Some(&target) = elems.get(idx as usize)
-                && reg_vals.contains(&target)
-                && same_edge_type(src, target, out)
-            {
-                aliases.insert(out, target);
-                stats.tuple_projections_folded += 1;
-            }
-        }
-        NodeKind::Prim(op) => {
-            if let Some(target) = simplify_scalar_prim(
-                src,
-                op,
-                ins,
-                out,
-                config.mode,
-                reg_vals,
-                aliases,
-                consts,
-                negs,
-            ) {
-                aliases.insert(out, target);
-                stats.identities_folded += 1;
-            }
-        }
-        _ => {}
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "algebraic identity matcher over resolved operands"
-)]
-fn simplify_scalar_prim(
-    src: &ZirModule,
-    op: PrimOp,
-    ins: &[ValueId],
-    out: ValueId,
-    mode: JvpMode,
-    reg_vals: &FastHashSet<ValueId>,
-    aliases: &FastHashMap<ValueId, ValueId>,
-    consts: &FastHashMap<ValueId, ConstVal>,
-    negs: &mut FastHashMap<ValueId, ValueId>,
-) -> Option<ValueId> {
-    let out_ty = src.edge_fact(out).map(|f| &f.ty)?;
-    let allow_zero = mode == JvpMode::Reals || matches!(out_ty, ZirType::Rat | ZirType::Int);
-    let ok = |cand: ValueId| reg_vals.contains(&cand) && same_edge_type(src, cand, out);
-    match (op, ins) {
-        (PrimOp::Neg, &[x]) => {
-            let rx = resolve_alias(aliases, x);
-            negs.insert(out, rx);
-            if let Some(&orig_x) = negs.get(&rx)
-                && ok(orig_x)
-            {
-                return Some(orig_x);
-            }
-            (allow_zero && is_const_zero(consts, rx) && !has_atom_union(out_ty) && ok(rx))
-                .then_some(rx)
-        }
-        (PrimOp::Mul, &[a, b]) => {
-            let (ra, rb) = (resolve_alias(aliases, a), resolve_alias(aliases, b));
-            if is_const_one(consts, rb) && ok(ra) {
-                return Some(ra);
-            }
-            if is_const_one(consts, ra) && ok(rb) {
-                return Some(rb);
-            }
-            if allow_zero && !any_atom_union(src, &[ra, rb, out]) {
-                if is_const_zero(consts, ra) && ok(ra) {
-                    return Some(ra);
-                }
-                if is_const_zero(consts, rb) && ok(rb) {
-                    return Some(rb);
-                }
-            }
-            None
-        }
-        (PrimOp::Div, &[a, b]) => {
-            let (ra, rb) = (resolve_alias(aliases, a), resolve_alias(aliases, b));
-            (is_const_one(consts, rb) && ok(ra)).then_some(ra)
-        }
-        (PrimOp::Add, &[a, b]) if allow_zero => {
-            let (ra, rb) = (resolve_alias(aliases, a), resolve_alias(aliases, b));
-            if is_const_zero(consts, rb) && ok(ra) {
-                return Some(ra);
-            }
-            (is_const_zero(consts, ra) && ok(rb)).then_some(rb)
-        }
-        (PrimOp::Sub, &[a, b]) if allow_zero => {
-            let (ra, rb) = (resolve_alias(aliases, a), resolve_alias(aliases, b));
-            (is_const_zero(consts, rb) && ok(ra)).then_some(ra)
-        }
-        _ => None,
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "backward region liveness sweep with @cryptosafe barrier"
 )]
 fn mark_dead_nodes_in_region(
@@ -415,9 +284,7 @@ fn mark_dead_nodes_in_region(
     dead_nodes: &mut FastHashSet<NodeId>,
     stats: &mut AdOptStats,
 ) {
-    let Some(reg) = src.regions.get(rid) else {
-        return;
-    };
+    let reg = &src.regions.as_slice()[rid.index()];
     for &rv in &reg.results {
         live.insert(resolve_alias(aliases, rv));
     }

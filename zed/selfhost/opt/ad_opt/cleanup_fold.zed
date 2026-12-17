@@ -10,7 +10,17 @@
 //! - [is_dce_safe_node] permits elimination only when all outputs carry `#pure` purity and the opcode is
 //!   total and side-effect-free.
 
-import opt.ad_opt.cleanup_pred.{any_atom_union, has_atom_union, is_const_one, is_const_zero, same_edge_type};
+import opt.ad_opt.cleanup_pred.{
+  any_atom_union,
+  extract_record_key_sym,
+  has_atom_union,
+  is_const_neg_one,
+  is_const_neg_zero,
+  is_const_one,
+  is_const_pos_zero,
+  is_const_zero,
+  same_edge_type,
+};
 
 import opt.ad_opt.rebuild.{resolve_alias};
 
@@ -46,6 +56,7 @@ struct RegionFoldState {
   aliases: Map(int, int),
   consts: Map(int, ConstVal),
   tuples: Map(int, [int]),
+  records: Map(int, Map(int, int)),
   negs: Map(int, int),
   stats: AdOptStats,
 }
@@ -194,14 +205,25 @@ local simplify_binary_target(
   zero_a = is_const_zero(st.consts, ra);
   zero_b = is_const_zero(st.consts, rb);
   mul_zero_ok = allow_zero && !any_atom_union(src, [ra, rb, out]);
+  orig_a = st.negs[ra] else #notFound -> -1;
+  orig_b = st.negs[rb] else #notFound -> -1;
+  ok_oa = orig_a >= 0 && (reg_vals[orig_a] else #notFound -> false) && same_edge_type(src, orig_a, out);
+  ok_ob = orig_b >= 0 && (reg_vals[orig_b] else #notFound -> false) && same_edge_type(src, orig_b, out);
+  neg_one_a = is_const_neg_one(st.consts, ra);
+  neg_one_b = is_const_neg_one(st.consts, rb);
+  add_zb = is_const_neg_zero(st.consts, rb) || allow_zero && zero_b;
+  add_za = is_const_neg_zero(st.consts, ra) || allow_zero && zero_a;
+  sub_zb = is_const_pos_zero(st.consts, rb) || allow_zero && zero_b;
   .target = if ins.len != 2 { -1 } else {
     match op {
       #mul -> if is_const_one(st.consts, rb) && ok_a { ra } else if is_const_one(st.consts, ra) && ok_b {
         rb
-      } else if mul_zero_ok && zero_a && ok_a { ra } else if mul_zero_ok && zero_b && ok_b { rb } else { -1 },
-      #div -> if is_const_one(st.consts, rb) && ok_a then ra else -1,
-      #add -> if allow_zero && zero_b && ok_a { ra } else if allow_zero && zero_a && ok_b { rb } else { -1 },
-      #sub -> if allow_zero && zero_b && ok_a then ra else -1,
+      } else if neg_one_b && ok_oa { orig_a } else if neg_one_a && ok_ob { orig_b } else if mul_zero_ok
+        && zero_a
+        && ok_a { ra } else if mul_zero_ok && zero_b && ok_b { rb } else { -1 },
+      #div -> if is_const_one(st.consts, rb) && ok_a { ra } else if neg_one_b && ok_oa { orig_a } else { -1 },
+      #add -> if add_zb && ok_a { ra } else if add_za && ok_b { rb } else { -1 },
+      #sub -> if sub_zb && ok_a then ra else -1,
       _ -> -1,
     }
   };
@@ -293,6 +315,36 @@ try_alias_node(
             && idx < elems.len
             && (reg_vals[target] else #notFound -> false)
             && same_edge_type(src, target, out) {
+            st with {
+              aliases = st.aliases.set(out, target),
+              stats = st.stats with { tuple_projections_folded = st.stats.tuple_projections_folded + 1 },
+            }
+          } else { st }
+        } else { st },
+        #recordMake -> {
+          fields = loop i {
+            initial .m: Map(int, int) = Map();
+            while i * 2 + 1 < ins.len;
+            rk = resolve_alias(st.aliases, get_int(ins, i * 2, -1));
+            rv = resolve_alias(st.aliases, get_int(ins, i * 2 + 1, -1));
+            sym_raw = extract_record_key_sym(src, st.consts, rk);
+            m' = if sym_raw >= 0 then m.set(sym_raw, rv) else m;
+          }.m;
+          st with { records = st.records.set(out, fields) }
+        },
+        #recordWith(sym) -> if ins.len == 2 {
+          rb = resolve_alias(st.aliases, get_int(ins, 0, -1));
+          rv = resolve_alias(st.aliases, get_int(ins, 1, -1));
+          empty_f: Map(int, int) = Map();
+          base_f = st.records[rb] else #notFound -> empty_f;
+          st with { records = st.records.set(out, base_f.set(sym.raw, rv)) }
+        } else { st },
+        #recordGet(sym) -> if config.fold_tuple_projections && ins.len >= 1 {
+          rr = resolve_alias(st.aliases, get_int(ins, 0, -1));
+          empty_f: Map(int, int) = Map();
+          fields = st.records[rr] else #notFound -> empty_f;
+          target = fields[sym.raw] else #notFound -> -1;
+          if target >= 0 && (reg_vals[target] else #notFound -> false) && same_edge_type(src, target, out) {
             st with {
               aliases = st.aliases.set(out, target),
               stats = st.stats with { tuple_projections_folded = st.stats.tuple_projections_folded + 1 },
