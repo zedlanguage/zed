@@ -45,7 +45,7 @@ pub(crate) fn admits_parallel<'a>(
             return true;
         }
         let ub = u64::from(q.work_ub_us);
-        total += ub;
+        total = total.saturating_add(ub);
         heaviest = heaviest.max(ub);
         lanes += 1;
     }

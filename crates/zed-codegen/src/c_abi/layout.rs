@@ -436,6 +436,9 @@ fn compute_array_layout(
 }
 
 pub(super) fn check_int_fits_bits(value: i128, bits: u32, signed: bool) -> bool {
+    if bits == 0 {
+        return value == 0;
+    }
     if bits >= 128 {
         return signed || value >= 0;
     }
@@ -443,6 +446,8 @@ pub(super) fn check_int_fits_bits(value: i128, bits: u32, signed: bool) -> bool 
         let min = -(1i128 << (bits - 1));
         let max = (1i128 << (bits - 1)) - 1;
         value >= min && value <= max
+    } else if bits == 127 {
+        value >= 0
     } else {
         let max = (1i128 << bits) - 1;
         value >= 0 && value <= max

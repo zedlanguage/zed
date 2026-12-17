@@ -29,7 +29,12 @@ impl Builder<'_, '_> {
                 }
                 let (guard, args) = match fork_mode {
                     ForkMode::Always => (None, a),
-                    ForkMode::Guarded => (Some(a[0]), &a[1..]),
+                    ForkMode::Guarded => {
+                        let (&g, rest) = a
+                            .split_first()
+                            .ok_or(Error::Invalid("missing guard input for guarded par_fork"))?;
+                        (Some(g), rest)
+                    }
                     ForkMode::Inline => {
                         let g = self.scratch();
                         self.ops.push(Inst::Copy(g, Arg::Word(1, 0)));
@@ -48,16 +53,19 @@ impl Builder<'_, '_> {
         }
     }
     fn gamma(&mut self, b: IdSpan, a: &[Reg], o: &[Reg], d: usize) -> Result<()> {
+        let (&scrut, rest) = a
+            .split_first()
+            .ok_or(Error::Invalid("gamma requires scrutinee input"))?;
         let regions = &self.z.region_pool[b.start as usize..][..b.len()];
         let end = self.label();
         let atom = self.label();
         let select = self.label();
         let test = self.scratch();
-        self.eval(test, "isatom", [a[0].into()]);
+        self.eval(test, "isatom", [scrut.into()]);
         self.ops.push(Inst::Branch(test, atom, select));
         self.ops.push(Inst::Label(atom));
         for &v in o {
-            self.ops.push(Inst::Copy(v, a[0].into()))
+            self.ops.push(Inst::Copy(v, scrut.into()))
         }
         self.ops.push(Inst::Jump(end));
         self.ops.push(Inst::Label(select));
@@ -65,11 +73,11 @@ impl Builder<'_, '_> {
             let next = self.label();
             if i + 1 < regions.len() {
                 let arm = self.label();
-                self.eval(test, "indexis", [a[0].into(), Arg::Word(0, i as i64)]);
+                self.eval(test, "indexis", [scrut.into(), Arg::Word(0, i as i64)]);
                 self.ops.push(Inst::Branch(test, arm, next));
                 self.ops.push(Inst::Label(arm));
             }
-            let v = self.bind(r, &a[1..], d)?;
+            let v = self.bind(r, rest, d)?;
             self.assign(o, &v);
             self.ops.push(Inst::Jump(end));
             if i + 1 < regions.len() {
@@ -86,8 +94,9 @@ impl Builder<'_, '_> {
         self.ops.push(Inst::Jump(start));
         self.ops.push(Inst::Label(start));
         let v = self.bind(r, o, d)?;
-        self.assign(o, &v[1..]);
-        self.ops.push(Inst::Branch(v[0], start, end));
+        let (&cond, rest) = v.split_first().ok_or(Error::Invalid("empty theta body"))?;
+        self.assign(o, rest);
+        self.ops.push(Inst::Branch(cond, start, end));
         self.ops.push(Inst::Label(end));
         Ok(())
     }
@@ -132,5 +141,78 @@ impl Builder<'_, '_> {
         self.ops.push(Inst::Jump(end));
         self.ops.push(Inst::Label(end));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::graph::run_control_for_test;
+    use super::*;
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ZirType};
+
+    #[test]
+    fn control_guards_reject_malformed_inputs_and_empty_bodies() {
+        let sp = Span::synthetic();
+        let mut b = ModuleBuilder::new();
+        let mut ns = Interner::new();
+        let (f, root, _) = b
+            .begin_function(ns.intern("entry"), &[], true, sp)
+            .expect("fn");
+        b.set_entry(f);
+        let c = b
+            .emit_const(
+                root,
+                ConstVal::Int(Int::from(0)),
+                EdgeFact::typed(ZirType::Int),
+                sp,
+            )
+            .expect("c")
+            .1;
+        b.set_region_results(root, &[c]).expect("res");
+        let valid = b.finish();
+        let mut m = valid.clone();
+        if let Some(r) = m.regions.get_mut(root) {
+            r.results.clear();
+        }
+        let nid = NodeId(0);
+        let pf = K::ParFork {
+            join_mode: JoinMode::All,
+            fork_mode: ForkMode::Guarded,
+            spec_arm_mask: 0,
+            branches: IdSpan::EMPTY,
+        };
+        assert!(matches!(
+            run_control_for_test(&m, &valid, pf, nid, &[], &[]),
+            Err(Error::Invalid("missing guard input for guarded par_fork"))
+        ));
+        assert!(matches!(
+            run_control_for_test(
+                &m,
+                &valid,
+                K::Gamma {
+                    branches: IdSpan::EMPTY
+                },
+                nid,
+                &[],
+                &[]
+            ),
+            Err(Error::Invalid("gamma requires scrutinee input"))
+        ));
+        assert!(matches!(
+            run_control_for_test(&m, &valid, K::Theta { body: root }, nid, &[], &[]),
+            Err(Error::Invalid("empty theta body"))
+        ));
+        let eh = K::ElseHandle {
+            body: root,
+            arms: IdSpan::EMPTY,
+            default_arm: None,
+        };
+        assert!(matches!(
+            run_control_for_test(&m, &valid, eh, nid, &[], &[]),
+            Err(Error::Invalid("empty else body"))
+        ));
     }
 }

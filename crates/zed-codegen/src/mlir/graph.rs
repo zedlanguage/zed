@@ -310,3 +310,33 @@ impl Builder<'_, '_> {
         Ok(Arg::Word(tag, bits))
     }
 }
+
+#[cfg(test)]
+pub(super) fn run_control_for_test(
+    z: &ZirModule,
+    valid: &ZirModule,
+    k: K,
+    id: NodeId,
+    a: &[Reg],
+    o: &[Reg],
+) -> Result<()> {
+    let plan = zed_zir::plan_module_rc(valid).map_err(|e| Error::Graph(e.to_string()))?;
+    let (mut outlined, mut str_pool, mut str_index) =
+        (Vec::new(), Vec::new(), FastHashMap::default());
+    let mut b = Builder {
+        z,
+        plan: &plan,
+        outlined: &mut outlined,
+        str_pool: &mut str_pool,
+        str_index: &mut str_index,
+        ops: Vec::new(),
+        registers: FastHashMap::default(),
+        slots: 0,
+        labels: 0,
+        debug: false,
+        host: true,
+        tail: FuncTailPlan::default(),
+        tail_loop: None,
+    };
+    b.control(k, id, a, o, 0)
+}

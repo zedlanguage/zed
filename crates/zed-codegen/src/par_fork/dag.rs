@@ -205,7 +205,11 @@ pub(super) fn emit_dag_schedule<M: Module>(
     if matches!(fork_mode, ForkMode::Always) {
         return emit_dag_parallel(fl, nid, &plan, outputs);
     }
-    let guard_val = fl.val(inputs[0]);
+    let guard_vid = *crate::need(
+        inputs.first(),
+        "missing guard input for guarded dag_schedule",
+    )?;
+    let guard_val = fl.val(guard_vid);
     let guard_bool = eval_guard_bool(&mut fl.builder, guard_val);
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
     let par_blk = fl.builder.create_block();

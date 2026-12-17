@@ -69,6 +69,9 @@ pub fn is_c_contiguous(shape: &[i64], strides: &[i64]) -> bool {
     }
     let mut expected = 1i64;
     for (&d, &s) in shape.iter().zip(strides.iter()).rev() {
+        if d < 0 || s < 0 {
+            return false;
+        }
         if d > 1 {
             if s != expected {
                 return false;
@@ -90,6 +93,9 @@ pub fn is_f_contiguous(shape: &[i64], strides: &[i64]) -> bool {
     }
     let mut expected = 1i64;
     for (&d, &s) in shape.iter().zip(strides.iter()) {
+        if d < 0 || s < 0 {
+            return false;
+        }
         if d > 1 {
             if s != expected {
                 return false;

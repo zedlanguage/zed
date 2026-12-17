@@ -273,13 +273,12 @@ pub fn compile_mlir_with_config(
                 )));
             }
             if profdata.is_relative() {
-                let abs = std::fs::canonicalize(profdata)
-                    .map_err(|e| MlirLowerError::Tool(e.to_string()))?;
+                let abs = std::fs::canonicalize(profdata)?;
                 resolved_cfg.pgo = MlirPgoMode::Use(abs);
             }
         }
         MlirPgoMode::Generate(Some(dir)) if dir.is_relative() => {
-            let cwd = std::env::current_dir().map_err(|e| MlirLowerError::Tool(e.to_string()))?;
+            let cwd = std::env::current_dir()?;
             resolved_cfg.pgo = MlirPgoMode::Generate(Some(cwd.join(dir)));
         }
         _ => {}

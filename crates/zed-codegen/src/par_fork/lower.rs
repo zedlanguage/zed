@@ -183,13 +183,14 @@ pub(super) fn emit_par_fork<M: Module>(
     if matches!(fork_mode, ForkMode::Always) {
         return emit_par_fork_parallel(fl, nid, join_mode, spec_arm_mask, outputs);
     }
+    let guard_vid = *crate::need(inputs.first(), "missing guard input for guarded par_fork")?;
     emit_par_fork_guarded(
         fl,
         nid,
         join_mode,
         spec_arm_mask,
         branches,
-        inputs[0],
+        guard_vid,
         fwd,
         outputs,
     )
