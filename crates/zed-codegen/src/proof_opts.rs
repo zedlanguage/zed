@@ -20,6 +20,7 @@ use crate::proof_niche_pair::promote_niched_pair_components;
 use crate::proof_opts_bce::{BceContext, BceView, build_param_aliases};
 use crate::proof_taint::analyze_taint_and_calls;
 use crate::ssa_loop_prealloc::propagate_theta_loop_bounds;
+use crate::ssa_slp::collect_cryptosafe_regions;
 use crate::strategy::analyze_host_strategy_and_niches;
 /// Scalar constant known statically during lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -80,7 +81,7 @@ pub struct NodeOptInfo {
     pub elide_div_zero: bool,
     /// When `true`, `i64` arithmetic is proved free of signed overflow.
     pub elide_overflow: bool,
-    /// When `true`, `ArrayGet` index is proved within `0..len`.
+    /// When `true`, `ArrayGet`/`ArraySet`/`BytesGet` index is proved within `0..len`.
     pub elide_bounds: bool,
     /// When `Some(idx)`, `Gamma` statically selects branch `idx` (others are dead).
     pub static_gamma_branch: Option<usize>,
@@ -162,7 +163,7 @@ pub fn analyze_module_opts(
             known_consts: DenseMap::with_capacity(module.values.len()),
             known_bounds: DenseMap::with_capacity(module.values.len()),
             known_array_len: DenseMap::with_capacity(module.values.len()),
-            bce: BceContext::default(),
+            bce: BceContext::new(collect_cryptosafe_regions(module), &aliases),
             node_opts: &mut node_opts,
             stats: &mut stats,
         };

@@ -1,16 +1,22 @@
 //! Symbolic `0 <= idx < arr.len` bounds-check elision across `Gamma` guards,
-//! `ElseHandle` wrappers, and inductive `Theta` loops (`Wave O2-B`).
+//! `ElseHandle` wrappers, and inductive `Theta` loops (`Wave O2-B` / `P1 BCE`).
 
 #![forbid(unsafe_code)]
 
 use zed_ds::{DenseMap, Id};
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ConstVal, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
+    ConstVal, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 use crate::abi_map::ValRepr;
 use crate::proof_opts::{ConstScalar, NodeOptInfo, OptStats};
+
+#[path = "proof_opts_bce_loop.rs"]
+mod loop_facts;
+#[cfg(test)]
+use self::loop_facts::find_map_margin;
+use self::loop_facts::{bin_prim, induct_map, is_pure_bool, max_ins};
 
 /// Borrowed read-only view of module & constant/bound tables for symbolic BCE.
 #[derive(Clone, Copy)]
@@ -22,45 +28,99 @@ pub(crate) struct BceView<'a> {
     pub(crate) forced_boxed: &'a [bool],
 }
 
+impl BceView<'_> {
+    pub(super) fn kb(self, v: ValueId) -> Option<(i128, i128)> {
+        self.known_bounds.get(v).copied().flatten()
+    }
+
+    pub(super) fn origin(self, v: ValueId) -> Option<(NodeId, u32)> {
+        match self.module.values.get(v)?.origin {
+            ValueOrigin::NodeOutput { node, index } => Some((node, index)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn kind(self, n: NodeId) -> Option<NodeKind> {
+        self.module.nodes.get(n).map(|nd| nd.kind)
+    }
+}
+
 /// Per-region symbolic bounds facts active throughout a region.
 #[derive(Clone, Default)]
 pub(crate) struct RegionBceFacts {
-    /// `(canonical_base, canonical_arr) -> margin`, meaning `base + margin < arr.len`.
-    upper_lt_len: FastHashMap<(ValueId, ValueId), i64>,
-    /// `canonical_base -> lo`, meaning `base >= lo`.
-    lower_ge: FastHashMap<ValueId, i128>,
+    pub(super) upper_lt_len: FastHashMap<(ValueId, ValueId), i64>,
+    pub(super) upper_lt_sym: FastHashMap<(ValueId, ValueId), i64>,
+    pub(super) lower_ge: FastHashMap<ValueId, i128>,
 }
 
 impl RegionBceFacts {
-    fn record_upper(&mut self, base: ValueId, arr: ValueId, margin: i64) {
-        let e = self.upper_lt_len.entry((base, arr)).or_insert(margin);
-        *e = (*e).max(margin);
+    pub(super) fn record_upper(&mut self, b: ValueId, a: ValueId, m: i64) {
+        max_ins(&mut self.upper_lt_len, (b, a), m);
     }
 
-    fn record_lower(&mut self, base: ValueId, lo: i128) {
-        let e = self.lower_ge.entry(base).or_insert(lo);
-        *e = (*e).max(lo);
+    pub(super) fn record_lower(&mut self, b: ValueId, lo: i128) {
+        max_ins(&mut self.lower_ge, b, lo);
     }
 }
 
 /// Module-wide symbolic bounds-check elision state threaded through `analyze_region`.
 #[derive(Default)]
 pub(crate) struct BceContext {
-    aliases: FastHashMap<ValueId, ValueId>,
-    region_facts: FastHashMap<RegionId, RegionBceFacts>,
+    pub(super) aliases: FastHashMap<ValueId, ValueId>,
+    pub(super) len_aliases: FastHashMap<ValueId, ValueId>,
+    pub(super) slot_aliases: FastHashMap<(ValueId, i64), ValueId>,
+    pub(super) slot_nonneg: FastHashSet<(ValueId, i64)>,
+    pub(super) region_facts: FastHashMap<RegionId, RegionBceFacts>,
+    pub(super) cryptosafe: FastHashSet<RegionId>,
 }
 
 impl BceContext {
-    /// Resolves `vid` through region-forwarding and `LoadParam` aliases.
+    /// Creates a [`BceContext`] seeded with param aliases and `@cryptosafe` regions.
     #[must_use]
-    pub(crate) fn resolve(&self, mut vid: ValueId) -> ValueId {
+    pub(crate) fn new(cryptosafe: FastHashSet<RegionId>, pa: &[Option<ValueId>]) -> Self {
+        let mut aliases = FastHashMap::default();
+        for (i, o) in pa.iter().enumerate() {
+            if let Some(t) = *o
+                && t.index() != i
+            {
+                aliases.insert(ValueId(i as u32), t);
+            }
+        }
+        Self {
+            aliases,
+            cryptosafe,
+            ..Self::default()
+        }
+    }
+
+    /// Resolves `vid` through region-forwarding, `LoadParam`, and pure slot aliases.
+    #[must_use]
+    pub(crate) fn resolve(&self, mut v: ValueId) -> ValueId {
         for _ in 0..16 {
-            match self.aliases.get(&vid) {
-                Some(&next) if next != vid => vid = next,
+            match self.aliases.get(&v) {
+                Some(&n) if n != v => v = n,
                 _ => break,
             }
         }
-        vid
+        v
+    }
+
+    pub(super) fn resolve_len(&self, v: ValueId) -> ValueId {
+        let mut c = self.resolve(v);
+        for _ in 0..16 {
+            match self.len_aliases.get(&c) {
+                Some(&n) if n != c => c = self.resolve(n),
+                _ => break,
+            }
+        }
+        c
+    }
+
+    fn set_alias(&mut self, from: ValueId, to: ValueId) {
+        let t = self.resolve(to);
+        if t != from {
+            self.aliases.insert(from, t);
+        }
     }
 
     /// Dispatches control-flow / parameter-loading alias & guard propagation for one node.
@@ -69,23 +129,71 @@ impl BceContext {
         v: BceView<'_>,
         rid: RegionId,
         kind: NodeKind,
-        inputs: &[ValueId],
-        outputs: &[ValueId],
+        ins: &[ValueId],
+        outs: &[ValueId],
     ) {
+        let m = v.module;
         match kind {
             NodeKind::LoadParam { index } => {
-                if let Some(&out) = outputs.first() {
-                    self.record_load_param(v.module, rid, index, out);
+                if let (Some(&o), Some(&p)) = (
+                    outs.first(),
+                    m.regions
+                        .get(rid)
+                        .and_then(|r| r.params.get(index as usize)),
+                ) {
+                    self.set_alias(o, p);
                 }
             }
-            NodeKind::Gamma { branches } => self.propagate_gamma(v, rid, branches, inputs),
+            NodeKind::Prim(PrimOp::ArrayGet) => self.on_array_get(v, rid, ins, outs),
+            NodeKind::Prim(PrimOp::ArraySet) => {
+                if let (Some(&a), Some(&o)) = (ins.first(), outs.first()) {
+                    let t = self.resolve_len(a);
+                    if t != o {
+                        self.len_aliases.insert(o, t);
+                    }
+                }
+            }
+            NodeKind::Gamma { branches } => {
+                let _ = self.propagate_gamma(v, rid, branches, ins);
+                self.propagate_gamma_len_aliases(v, branches, ins, outs);
+            }
             NodeKind::ElseHandle {
                 body,
                 arms,
                 default_arm,
-            } => self.propagate_else_handle(v.module, rid, body, arms, default_arm, inputs),
-            NodeKind::Theta { body } => self.propagate_theta(v, rid, body, inputs),
+            } => {
+                let pf = self.region_facts.get(&rid).cloned().unwrap_or_default();
+                self.alias_region_params(m, body, ins);
+                self.region_facts.insert(body, pf.clone());
+                for arm in m.else_arms(arms).unwrap_or(&[]) {
+                    self.region_facts.insert(arm.handler, pf.clone());
+                }
+                if let Some(d) = default_arm {
+                    self.region_facts.insert(d, pf);
+                }
+                self.propagate_else_len_aliases(v, body, arms, default_arm, ins, outs);
+            }
+            NodeKind::Theta { body } => {
+                let _ = self.propagate_theta(v, rid, body, ins, outs);
+            }
             _ => {}
+        }
+    }
+
+    fn on_array_get(&mut self, v: BceView<'_>, rid: RegionId, ins: &[ValueId], outs: &[ValueId]) {
+        if let ([a, i], Some(&o)) = (ins, outs.first())
+            && let Some(k) = const_i64_of(v, self.resolve(*i))
+        {
+            let ca = self.resolve(*a);
+            if let Some(&prev) = self.slot_aliases.get(&(ca, k)) {
+                self.set_alias(o, prev);
+            } else {
+                self.slot_aliases.insert((ca, k), o);
+            }
+            if self.slot_nonneg.contains(&(ca, k)) {
+                let t = self.resolve(o);
+                self.region_facts.entry(rid).or_default().record_lower(t, 0);
+            }
         }
     }
 
@@ -93,335 +201,229 @@ impl BceContext {
     pub(crate) fn check_array_bounds(
         &self,
         v: BceView<'_>,
-        known_array_len: &mut DenseMap<ValueId, Option<usize>>,
+        klen: &mut DenseMap<ValueId, Option<usize>>,
         (rid, op, out): (RegionId, PrimOp, ValueId),
-        inputs: &[ValueId],
+        ins: &[ValueId],
         info: &mut NodeOptInfo,
         stats: &mut OptStats,
     ) {
-        let [arr, idx, ..] = inputs else {
-            return;
-        };
-        if !matches!(op, PrimOp::ArrayGet | PrimOp::ArraySet | PrimOp::BytesGet)
-            || v.val_reprs.get(*idx).copied() != Some(ValRepr::UnboxedI64)
-        {
+        let [arr, idx, ..] = ins else { return };
+        let ok_ty = v.val_reprs.get(*idx) == Some(&ValRepr::UnboxedI64)
+            || v.module
+                .edge_fact(*idx)
+                .is_some_and(|f| f.ty == ZirType::Int && f.purity == Purity::Pure);
+        if !matches!(op, PrimOp::ArrayGet | PrimOp::ArraySet | PrimOp::BytesGet) || !ok_ty {
             return;
         }
-        let const_len = known_array_len.get(*arr).copied().flatten();
-        let bounds = v.known_bounds.get(*idx).copied().flatten();
-        let const_ok = const_len
-            .zip(bounds)
-            .is_some_and(|(len, (lo, hi))| lo >= 0 && hi < len as i128);
-        if const_ok || self.proves_in_bounds(v, rid, *arr, *idx) {
+        let cl = klen
+            .get(*arr)
+            .copied()
+            .flatten()
+            .or_else(|| klen.get(self.resolve_len(*arr)).copied().flatten());
+        let ok_c = cl
+            .zip(v.kb(*idx))
+            .is_some_and(|(l, (lo, hi))| lo >= 0 && hi < l as i128);
+        if ok_c || (!self.cryptosafe.contains(&rid) && self.proves_in_bounds(v, rid, *arr, *idx)) {
             info.elide_bounds = true;
             stats.elided_bounds_checks += 1;
             if op == PrimOp::ArraySet
-                && let Some(len) = const_len
+                && let Some(l) = cl
             {
-                known_array_len.insert(out, Some(len));
+                klen.insert(out, Some(l));
             }
-        }
-    }
-
-    fn record_load_param(&mut self, m: &ZirModule, rid: RegionId, index: u32, out: ValueId) {
-        if let Some(&p) = m
-            .regions
-            .get(rid)
-            .and_then(|r| r.params.get(index as usize))
-            && let target = self.resolve(p)
-            && target != out
-        {
-            self.aliases.insert(out, target);
         }
     }
 
     fn alias_region_params(&mut self, m: &ZirModule, rid: RegionId, fwd: &[ValueId]) {
-        let Some(params) = m.regions.get(rid).map(|r| r.params.clone()) else {
-            return;
-        };
-        for (&pvid, &iv) in params.iter().zip(fwd) {
-            let target = self.resolve(iv);
-            if target != pvid {
-                self.aliases.insert(pvid, target);
-            }
+        let ps = m
+            .regions
+            .get(rid)
+            .map(|r| r.params.clone())
+            .unwrap_or_default();
+        for (&p, &i) in ps.iter().zip(fwd) {
+            self.set_alias(p, i);
         }
     }
 
     fn propagate_gamma(
         &mut self,
         v: BceView<'_>,
-        parent_rid: RegionId,
-        branches: zed_zir::IdSpan,
-        inputs: &[ValueId],
-    ) {
-        let Some(br_ids) = v.module.gamma_branches(branches) else {
-            return;
-        };
-        let parent_facts = self
-            .region_facts
-            .get(&parent_rid)
-            .cloned()
-            .unwrap_or_default();
-        let fwd = inputs.get(1..).unwrap_or(&[]);
-        for &br in br_ids {
-            self.alias_region_params(v.module, br, fwd);
-            self.region_facts.insert(br, parent_facts.clone());
+        prid: RegionId,
+        brs: zed_zir::IdSpan,
+        ins: &[ValueId],
+    ) -> Option<()> {
+        let bids = v.module.gamma_branches(brs)?;
+        let pf = self.region_facts.get(&prid).cloned().unwrap_or_default();
+        for &br in bids {
+            self.alias_region_params(v.module, br, ins.get(1..).unwrap_or(&[]));
+            self.region_facts.insert(br, pf.clone());
         }
-        if br_ids.len() == 2
-            && let Some(&sel) = inputs.first()
-            && is_pure_bool_guard(v, sel)
+        if let ([b0, b1], Some(&sel)) = (bids, ins.first())
+            && is_pure_bool(v, sel)
         {
-            let mut true_facts = parent_facts;
-            self.extract_true_guard_facts(v, sel, &mut true_facts, 0);
-            self.region_facts.insert(br_ids[1], true_facts);
+            for (br, neg) in [(*b0, true), (*b1, false)] {
+                let mut f = pf.clone();
+                let _ = self.extract_guard(v, sel, neg, &pf, &mut f, 0);
+                self.region_facts.insert(br, f);
+            }
         }
-    }
-
-    fn propagate_else_handle(
-        &mut self,
-        m: &ZirModule,
-        parent_rid: RegionId,
-        body: RegionId,
-        arms: zed_zir::IdSpan,
-        default_arm: Option<RegionId>,
-        inputs: &[ValueId],
-    ) {
-        let pf = self
-            .region_facts
-            .get(&parent_rid)
-            .cloned()
-            .unwrap_or_default();
-        self.alias_region_params(m, body, inputs);
-        self.region_facts.insert(body, pf.clone());
-        for arm in m.else_arms(arms).unwrap_or(&[]) {
-            self.region_facts.insert(arm.handler, pf.clone());
-        }
-        if let Some(def_r) = default_arm {
-            self.region_facts.insert(def_r, pf);
-        }
+        Some(())
     }
 
     fn propagate_theta(
         &mut self,
         v: BceView<'_>,
-        parent_rid: RegionId,
+        prid: RegionId,
         body: RegionId,
-        inputs: &[ValueId],
-    ) {
-        let Some(reg) = v.module.regions.get(body) else {
-            return;
-        };
-        let (params, results) = (reg.params.clone(), reg.results.clone());
-        let Some(&cont_pred) = results.first() else {
-            return;
-        };
-        let next_carried = results.get(1..).unwrap_or(&[]);
-        for ((&pvid, &init_v), &next_v) in params.iter().zip(inputs).zip(next_carried) {
-            if next_v == pvid {
-                let target = self.resolve(init_v);
-                if target != pvid {
-                    self.aliases.insert(pvid, target);
+        ins: &[ValueId],
+        outs: &[ValueId],
+    ) -> Option<()> {
+        let reg = v.module.regions.get(body)?;
+        let (ps, rs) = (reg.params.clone(), reg.results.clone());
+        let &pred = rs.first()?;
+        let nexts = rs.get(1..).unwrap_or(&[]);
+        for (idx, ((&p, &iv), &nv)) in ps.iter().zip(ins).zip(nexts).enumerate() {
+            if nv == p {
+                self.set_alias(p, iv);
+                if let Some(&o) = outs.get(idx) {
+                    self.set_alias(o, iv);
+                    let t = self.resolve_len(iv);
+                    if t != o {
+                        self.len_aliases.insert(o, t);
+                    }
                 }
+            } else if self.preserves_len(v.module, nv, p, 0) {
+                let t = self.resolve_len(iv);
+                if t != p {
+                    self.len_aliases.insert(p, t);
+                }
+                if let Some(&o) = outs.get(idx)
+                    && t != o
+                {
+                    self.len_aliases.insert(o, t);
+                }
+                let _ = self.mark_nonneg_slots(v, p, iv, nv);
             }
         }
         for &nid in &reg.nodes {
-            if let Some(NodeKind::LoadParam { index }) = v.module.nodes.get(nid).map(|n| n.kind)
-                && let Some(&out) = v.module.node_outputs(nid).and_then(|o| o.first())
+            if let Some(NodeKind::LoadParam { index }) = v.kind(nid)
+                && let (Some(&o), Some(&p)) = (
+                    v.module.node_outputs(nid).and_then(|os| os.first()),
+                    ps.get(index as usize),
+                )
             {
-                self.record_load_param(v.module, body, index, out);
+                self.set_alias(o, p);
             }
         }
-        let parent_facts = self
-            .region_facts
-            .get(&parent_rid)
-            .cloned()
-            .unwrap_or_default();
-        let mut body_facts = parent_facts.clone();
-        if is_pure_bool_guard(v, cont_pred) {
-            let mut cont_facts = RegionBceFacts::default();
-            self.extract_true_guard_facts(v, cont_pred, &mut cont_facts, 0);
-            for ((&pvid, &init_v), &next_v) in params.iter().zip(inputs).zip(next_carried) {
-                if next_v == pvid {
-                    continue;
-                }
-                let (init_c, (next_base, next_off)) =
-                    (self.resolve(init_v), self.decompose_affine(v, next_v, 0));
-                let init_const = const_i64_of(v, init_c);
-                for (&(cont_base, arr), &cont_margin) in &cont_facts.upper_lt_len {
-                    if cont_base == next_base
-                        && let Some(eff_cont) = cont_margin.checked_sub(next_off)
-                        && let Some(init_m) =
-                            find_base_case_margin(v, &parent_facts, init_c, init_const, arr)
-                    {
-                        body_facts.record_upper(pvid, arr, init_m.min(eff_cont));
-                    }
-                }
+        let pf = self.region_facts.get(&prid).cloned().unwrap_or_default();
+        let (mut bf, mut cf) = (pf.clone(), RegionBceFacts::default());
+        let has_c = is_pure_bool(v, pred);
+        if has_c {
+            let _ = self.extract_guard(v, pred, false, &pf, &mut cf, 0);
+        }
+        for ((&p, &iv), &nv) in ps.iter().zip(ins).zip(nexts) {
+            if nv == p {
+                continue;
+            }
+            let ic_v = self.resolve(iv);
+            if let Some(lo) = self.lower_of(v, &pf, ic_v, false).filter(|&l| l >= 0)
+                && self.is_mono_ge(v, nv, p, 0)
+            {
+                bf.record_lower(p, lo);
+            }
+            if has_c {
+                let ((nb, no), ic) = (self.decompose_affine(v, nv, 0), const_i64_of(v, ic_v));
+                let args = (p, ic_v, ic, nb, no);
+                induct_map(
+                    v,
+                    &cf.upper_lt_len,
+                    &pf.upper_lt_len,
+                    args,
+                    &mut bf.upper_lt_len,
+                );
+                induct_map(
+                    v,
+                    &cf.upper_lt_sym,
+                    &pf.upper_lt_sym,
+                    args,
+                    &mut bf.upper_lt_sym,
+                );
             }
         }
-        self.region_facts.insert(body, body_facts);
+        self.region_facts.insert(body, bf);
+        Some(())
     }
 
-    fn proves_in_bounds(&self, v: BceView<'_>, rid: RegionId, arr: ValueId, idx: ValueId) -> bool {
-        let Some(facts) = self.region_facts.get(&rid) else {
-            return false;
-        };
-        let canon_arr = self.resolve(arr);
-        let (idx_base, idx_off) = self.decompose_affine(v, idx, 0);
-        let Some(&margin) = facts.upper_lt_len.get(&(idx_base, canon_arr)) else {
-            return false;
-        };
-        if idx_off > margin {
-            return false;
-        }
-        if v.known_bounds
-            .get(idx)
-            .copied()
-            .flatten()
-            .is_some_and(|(lo, _)| lo >= 0)
-        {
-            return true;
-        }
-        let mut lo_opt = v
-            .known_bounds
-            .get(idx_base)
-            .copied()
-            .flatten()
-            .map(|(l, _)| l);
-        if let Some(&g_lo) = facts.lower_ge.get(&idx_base) {
-            lo_opt = Some(lo_opt.map_or(g_lo, |prev| prev.max(g_lo)));
-        }
-        lo_opt.is_some_and(|lo| lo.checked_add(i128::from(idx_off)).is_some_and(|s| s >= 0))
-    }
-
+    #[cfg(test)]
     fn extract_true_guard_facts(
         &self,
         v: BceView<'_>,
-        pred: ValueId,
-        out: &mut RegionBceFacts,
-        depth: usize,
+        p: ValueId,
+        o: &mut RegionBceFacts,
+        d: usize,
     ) {
-        if depth >= 8 {
-            return;
-        }
-        let pv = self.resolve(pred);
-        let Some(ValueOrigin::NodeOutput { node, .. }) = v.module.values.get(pv).map(|d| d.origin)
-        else {
-            return;
-        };
-        let Some(NodeKind::Prim(op)) = v.module.nodes.get(node).map(|n| n.kind) else {
-            return;
-        };
-        let ins = v.module.node_inputs(node).unwrap_or(&[]);
-        if op == PrimOp::And && ins.len() == 2 {
-            self.extract_true_guard_facts(v, ins[0], out, depth + 1);
-            self.extract_true_guard_facts(v, ins[1], out, depth + 1);
-            return;
-        }
-        let (is_strict, lhs, rhs) = match (op, ins) {
-            (PrimOp::Lt, [a, b]) => (true, *a, *b),
-            (PrimOp::Le, [a, b]) => (false, *a, *b),
-            (PrimOp::Gt, [a, b]) => (true, *b, *a),
-            (PrimOp::Ge, [a, b]) => (false, *b, *a),
-            _ => return,
-        };
-        if let Some((arr, len_off)) = self.resolve_array_len_offset(v, rhs, 0) {
-            let (base, idx_off) = self.decompose_affine(v, lhs, 0);
-            let adj = i64::from(!is_strict);
-            if let Some(margin) = idx_off
-                .checked_sub(len_off)
-                .and_then(|m| m.checked_sub(adj))
-            {
-                out.record_upper(base, arr, margin);
-            }
-        }
-        if let Some(c) = const_i64_of(v, self.resolve(lhs)) {
-            let (base, off) = self.decompose_affine(v, rhs, 0);
-            out.record_lower(
-                base,
-                i128::from(c) + i128::from(is_strict) - i128::from(off),
-            );
-        }
+        let _ = self.extract_guard(v, p, false, &RegionBceFacts::default(), o, d);
     }
 
-    fn decompose_affine(&self, v: BceView<'_>, vid: ValueId, depth: usize) -> (ValueId, i64) {
+    pub(super) fn decompose_affine(
+        &self,
+        v: BceView<'_>,
+        vid: ValueId,
+        depth: usize,
+    ) -> (ValueId, i64) {
         let cur = self.resolve(vid);
         if depth >= 6 {
             return (cur, 0);
         }
-        let Some(ValueOrigin::NodeOutput { node, .. }) = v.module.values.get(cur).map(|d| d.origin)
-        else {
+        let Some((op @ (PrimOp::Add | PrimOp::Sub), a, b)) = bin_prim(self, v.module, cur) else {
             return (cur, 0);
         };
-        let Some(NodeKind::Prim(op @ (PrimOp::Add | PrimOp::Sub))) =
-            v.module.nodes.get(node).map(|n| n.kind)
-        else {
-            return (cur, 0);
-        };
-        let Some(&[a, b]) = v
-            .module
-            .node_inputs(node)
-            .and_then(|s| <&[ValueId; 2]>::try_from(s).ok())
-        else {
-            return (cur, 0);
-        };
-        if let Some(k) = const_i64_of(v, self.resolve(b)) {
-            let delta = if op == PrimOp::Add {
+        if let Some(k) = const_i64_of(v, self.resolve(b))
+            && let Some(d) = if op == PrimOp::Add {
                 Some(k)
             } else {
                 k.checked_neg()
-            };
-            if let Some(d) = delta {
-                let (base, inner) = self.decompose_affine(v, a, depth + 1);
-                if let Some(sum) = inner.checked_add(d) {
-                    return (base, sum);
-                }
+            }
+        {
+            let (base, inner) = self.decompose_affine(v, a, depth + 1);
+            if let Some(s) = inner.checked_add(d) {
+                return (base, s);
             }
         }
         if op == PrimOp::Add
             && let Some(k) = const_i64_of(v, self.resolve(a))
         {
             let (base, inner) = self.decompose_affine(v, b, depth + 1);
-            if let Some(sum) = inner.checked_add(k) {
-                return (base, sum);
+            if let Some(s) = inner.checked_add(k) {
+                return (base, s);
             }
         }
         (cur, 0)
     }
 
-    fn resolve_array_len_offset(
+    pub(super) fn resolve_array_len_offset(
         &self,
         v: BceView<'_>,
         vid: ValueId,
-        depth: usize,
+        d: usize,
     ) -> Option<(ValueId, i64)> {
-        let (base, off) = self.decompose_affine(v, vid, depth);
-        let ValueOrigin::NodeOutput { node, .. } = v.module.values.get(base)?.origin else {
-            return None;
-        };
-        if v.module.nodes.get(node)?.kind == NodeKind::Prim(PrimOp::ArrayLen) {
-            let arr = *v.module.node_inputs(node)?.first()?;
-            Some((self.resolve(arr), off))
-        } else {
-            None
-        }
+        let (b, o) = self.decompose_affine(v, vid, d);
+        let (node, _) = v.origin(b)?;
+        matches!(
+            v.kind(node)?,
+            NodeKind::Prim(PrimOp::ArrayLen | PrimOp::BytesLen)
+        )
+        .then(|| Some((self.resolve_len(*v.module.node_inputs(node)?.first()?), o)))
+        .flatten()
     }
 }
 
-fn is_pure_bool_guard(v: BceView<'_>, vid: ValueId) -> bool {
-    !v.forced_boxed.get(vid.index()).copied().unwrap_or(false)
-        && v.module
-            .edge_fact(vid)
-            .is_some_and(|f| f.ty == ZirType::Bool && f.purity == Purity::Pure)
-}
-
-fn const_i64_of(v: BceView<'_>, vid: ValueId) -> Option<i64> {
+pub(super) fn const_i64_of(v: BceView<'_>, vid: ValueId) -> Option<i64> {
     if let Some(ConstScalar::Int(k)) = v.known_consts.get(vid).copied().flatten() {
         return Some(k);
     }
-    let ValueOrigin::NodeOutput { node, .. } = v.module.values.get(vid)?.origin else {
-        return None;
-    };
-    let NodeKind::Const(cid) = v.module.nodes.get(node)?.kind else {
+    let (node, _) = v.origin(vid)?;
+    let NodeKind::Const(cid) = v.kind(node)? else {
         return None;
     };
     match v.module.const_val(cid)? {
@@ -430,31 +432,21 @@ fn const_i64_of(v: BceView<'_>, vid: ValueId) -> Option<i64> {
     }
 }
 
+#[cfg(test)]
 fn find_base_case_margin(
     v: BceView<'_>,
-    parent_facts: &RegionBceFacts,
-    init_c: ValueId,
-    init_const: Option<i64>,
+    pf: &RegionBceFacts,
+    ic_v: ValueId,
+    ic: Option<i64>,
     arr: ValueId,
 ) -> Option<i64> {
-    let mut best = parent_facts.upper_lt_len.get(&(init_c, arr)).copied();
-    if let Some(c0) = init_const {
-        for (&(k_vid, k_arr), &g_m) in &parent_facts.upper_lt_len {
-            if k_arr == arr
-                && let Some(cg) = const_i64_of(v, k_vid)
-                && let Some(s) = cg.checked_sub(c0).and_then(|d| d.checked_add(g_m))
-            {
-                best = Some(best.map_or(s, |prev| prev.max(s)));
-            }
-        }
-    }
-    best
+    find_map_margin(v, &pf.upper_lt_len, ic_v, ic, arr)
 }
 
 /// Maps `LoadParam` outputs and forwarded `Gamma`/`ElseHandle` region params to inputs.
 pub(crate) fn build_param_aliases(m: &ZirModule) -> Vec<Option<ValueId>> {
-    let mut aliases = vec![None; m.values.len()];
-    let map_params = |al: &mut [Option<ValueId>], rid: RegionId, fwd: &[ValueId]| {
+    let mut al = vec![None; m.values.len()];
+    let map_p = |al: &mut [Option<ValueId>], rid: RegionId, fwd: &[ValueId]| {
         for (&p, &i) in m
             .regions
             .get(rid)
@@ -471,18 +463,18 @@ pub(crate) fn build_param_aliases(m: &ZirModule) -> Vec<Option<ValueId>> {
         let ins = m.node_inputs(nid).unwrap_or(&[]);
         match node.kind {
             NodeKind::Gamma { branches } => {
-                for &br in m.gamma_branches(branches).unwrap_or(&[]) {
-                    map_params(&mut aliases, br, ins.get(1..).unwrap_or(&[]));
+                for &b in m.gamma_branches(branches).unwrap_or(&[]) {
+                    map_p(&mut al, b, ins.get(1..).unwrap_or(&[]));
                 }
             }
-            NodeKind::ElseHandle { body, .. } => map_params(&mut aliases, body, ins),
+            NodeKind::ElseHandle { body, .. } => map_p(&mut al, body, ins),
             NodeKind::LoadParam { index } => {
                 if let Some(&p) = m
                     .regions
                     .get(node.region)
                     .and_then(|r| r.params.get(index as usize))
                     && let Some(&o) = m.node_outputs(nid).and_then(|os| os.first())
-                    && let Some(s) = aliases.get_mut(o.index())
+                    && let Some(s) = al.get_mut(o.index())
                 {
                     *s = Some(p);
                 }
@@ -490,7 +482,7 @@ pub(crate) fn build_param_aliases(m: &ZirModule) -> Vec<Option<ValueId>> {
             _ => {}
         }
     }
-    aliases
+    al
 }
 
 #[cfg(test)]
