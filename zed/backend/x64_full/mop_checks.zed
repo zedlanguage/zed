@@ -189,7 +189,7 @@ meets_inst_ok(
   is_intra = op == OP[#jcc_rel32] || op == OP[#jmp_rel32] && !fl.is_rel_jmp;
   br_ok = !is_intra
     || !fl.in_ep
-      && fl.f_locked
+      && (fl.f_locked || !rbp_pushed && fl.new_rsp == 0)
       && fl.new_rsp == fl.f_depth
       && (pc_set.get(next_pc + inst.disp) else #notFound -> 0) != 0;
   call_ok = op != OP[#call_rel32] && op != OP[#call_reg]

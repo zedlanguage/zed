@@ -18,13 +18,23 @@ import ir.{IR, IrFunc, RegAllocPlan, TY, ra_sysv_gpr_arg};
 
 import lower_bigint.{BI_RELOC, BiEmitOut, is_checked_int_op, lower_checked_int_op};
 
+import clever_opt.{x64_emit_early_return_prefix};
+
+import lower_clever.{
+  X64CleverPlan,
+  x64_analyze_clever_plan,
+  x64_emit_if_conv_term,
+  x64_lower_int_opt,
+  x64_lower_load_i64,
+  x64_next_emitted_blk,
+};
+
 import lower_ops.{
   emit_const_f64,
   emit_const_gpr,
   emit_epilogue_teardown,
-  lower_f64_op,
-  lower_int_op,
   emit_phi_edge,
+  lower_f64_op,
   patch_branch_fixups,
 };
 
@@ -39,7 +49,7 @@ import par_copy.{
   vreg_loc_id,
 };
 
-import superopt_peephole_core.{X64SuperoptAna, analyze_x64_superopt_core, try_lower_x64_superopt_core};
+import superopt_peephole_core.{X64SuperoptAna, analyze_x64_superopt_core};
 
 /// ELF64 relocation kinds and synthetic runtime symbol indices.
 RELOC = { #abs64 -> 1, #pc32 -> 2, #plt32 -> 4, #sym_rodata -> -1, #sym_fma_f64 -> -2 };
@@ -200,16 +210,21 @@ local marshal_call_args(
 // --- 3. Memory, `.rodata`, Call, Wipe, & Terminator Lowering ---
 
 /// Lowers memory, `.rodata`, symbol-address, call, word-hi, and wipe non-terminator instructions.
-local lower_mem_call_op(buf: [int], st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i: int) -> ([int], LowerSt) {
+local lower_mem_call_op(
+  buf: [int],
+  st: LowerSt,
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  cplan: X64CleverPlan,
+  i: int,
+) -> ([int], LowerSt) {
   op = gi(fn.ops, i, 0);
   u0 = gi(fn.a0, i, 0);
   u1 = gi(fn.a1, i, 0);
   u2 = gi(fn.a2, i, 0);
   im = gi(fn.imm, i, 0);
-  if op == IR[#load_i64] {
-    b1 = emit1(load_gpr(buf, ra, u0, REG[#r10]), inst_mem(OP[#load_mem], REG[#rax], REG[#r10], im));
-    (store_gpr(b1, ra, i, REG[#rax]), st)
-  } else if op == IR[#store_i64] {
+  if op == IR[#load_i64] { (x64_lower_load_i64(buf, fn, ra, cplan, i, u0, u1, u2, im), st) } else if op
+    == IR[#store_i64] {
     b1 = load_gpr(load_gpr(buf, ra, u0, REG[#r10]), ra, u1, REG[#r11]);
     (emit1(b1, inst_mem(OP[#store_mem], REG[#r10], REG[#r11], im)), st)
   } else if op == IR[#rodata_addr] {
@@ -281,27 +296,38 @@ local lower_mem_call_op(buf: [int], st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i
 }
 
 /// Lowers one basic-block terminator (`IR_JMP`, `IR_BR_IF`, `IR_RET`, `IR_RET_WORD`, tail calls).
-local lower_term_op(buf: [int], st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i: int, cur_blk: int) -> (
-  [int],
-  LowerSt,
-) {
+local lower_term_op(
+  buf: [int],
+  st: LowerSt,
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  cplan: X64CleverPlan,
+  i: int,
+  cur_blk: int,
+) -> ([int], LowerSt) {
   op = gi(fn.ops, i, 0);
   u0 = gi(fn.a0, i, 0);
   u1 = gi(fn.a1, i, 0);
   u2 = gi(fn.a2, i, 0);
+  nxt = x64_next_emitted_blk(cplan.skip_blk, cur_blk);
   if op == IR[#jmp] {
     b1 = emit_phi_edge(buf, fn, ra, u1, u2);
-    if u0 == cur_blk + 1 { (b1, st) } else {
+    if u0 == nxt { (b1, st) } else {
       b2 = emit1(b1, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
       (b2, add_fixup(st, b2.len - WIDTH[#imm32_bytes], u0))
     }
   } else if op == IR[#br_if] {
-    b1 = emit1(load_gpr(buf, ra, u0, REG[#r10]), inst_rr(OP[#test_rr], REG[#r10], REG[#r10]));
-    b2 = emit1(b1, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
-    st1 = add_fixup(st, b2.len - WIDTH[#imm32_bytes], u1);
-    if u2 == cur_blk + 1 { (b2, st1) } else {
-      b3 = emit1(b2, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
-      (b3, add_fixup(st1, b3.len - WIDTH[#imm32_bytes], u2))
+    match x64_emit_if_conv_term(buf, fn, ra, cplan, cur_blk) {
+      #notConvertible -> {
+        b1 = emit1(load_gpr(buf, ra, u0, REG[#r10]), inst_rr(OP[#test_rr], REG[#r10], REG[#r10]));
+        b2 = emit1(b1, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+        st1 = add_fixup(st, b2.len - WIDTH[#imm32_bytes], u1);
+        if u2 == nxt { (b2, st1) } else {
+          b3 = emit1(b2, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+          (b3, add_fixup(st1, b3.len - WIDTH[#imm32_bytes], u2))
+        }
+      },
+      (b_ic, need_jmp, joff, jblk) -> (b_ic, if need_jmp then add_fixup(st, joff, jblk) else st),
     }
   } else {
     is_ret = op == IR[#ret] || op == IR[#ret_word];
@@ -328,6 +354,8 @@ local lower_one_inst(
   fn: IrFunc,
   ra: RegAllocPlan,
   ana: X64SuperoptAna,
+  cplan: X64CleverPlan,
+  enable_opt: bool,
   i: int,
   cur_blk: int,
 ) -> ([int], LowerSt) {
@@ -358,13 +386,7 @@ local lower_one_inst(
           rel_adds = o1.rel_adds,
         },
       )
-    } else {
-      nb = match try_lower_x64_superopt_core([], fn, ra, ana, i, op, u0, u1, u2) {
-        #noMatch -> lower_int_op(buf, ra, i, op, u0, u1, u2),
-        opt_buf -> append_ints(buf, opt_buf),
-      };
-      (nb, st)
-    }
+    } else { (x64_lower_int_opt(buf, fn, ra, ana, enable_opt, i, op, u0, u1, u2), st) }
   } else if op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma])) {
     u0 = gi(fn.a0, i, 0);
     u1 = gi(fn.a1, i, 0);
@@ -391,8 +413,8 @@ local lower_one_inst(
     u1 = gi(fn.a1, i, 0);
     u2 = gi(fn.a2, i, 0);
     (lower_f64_op(buf, ra, fn.host_features, i, op, u0, u1, u2), st)
-  } else if op >= IR[#jmp] { lower_term_op(buf, st, fn, ra, i, cur_blk) } else {
-    lower_mem_call_op(buf, st, fn, ra, i)
+  } else if op >= IR[#jmp] { lower_term_op(buf, st, fn, ra, cplan, i, cur_blk) } else {
+    lower_mem_call_op(buf, st, fn, ra, cplan, i)
   }
 }
 
@@ -404,23 +426,43 @@ local lower_one_inst(
 /// - [ra]: Register allocation and stack-frame plan from `regalloc_fn`.
 ///
 /// ## Returns
-/// Populated [UnitImage], or `#invalidIr` if frame size or branch displacement overflows `i32`.
-lower_plan(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> UnitImage | #invalidIr {
+/// Populated [UnitImage], or `#invalidIr` if frame size or branch displacement overflows `i32`. Internal
+/// driver for `lower_plan` (`enable_opt = true`) and unoptimized baseline (`enable_opt = false`).
+local lower_plan_mode(fn: IrFunc, vblk: [int], ra: RegAllocPlan, enable_opt: bool) -> UnitImage | #invalidIr {
   if !fits_i32(ra.sub_rsp) { #invalidIr } else {
     ana = analyze_x64_superopt_core(fn, vblk);
+    cplan = x64_analyze_clever_plan(fn, vblk, enable_opt);
+    pro = emit_prologue(fn, ra);
+    init_buf = if cplan.early_has then append_ints(
+      x64_emit_early_return_prefix(cplan.early_plan),
+      pro,
+    ) else pro;
+    b0_ti = gi(fn.block_start, 0, 0) + gi(fn.block_len, 0, 0) - 1;
     st0 = LowerSt(rel_offs: [], rel_kinds: [], rel_syms: [], rel_adds: [], fix_offs: [], fix_blks: []);
     pass1 = loop i {
-      initial .buf = emit_prologue(fn, ra);
+      initial .buf = init_buf;
       initial .st = st0;
       initial .boffs = fill_ints(fn.num_blocks, -1);
       initial cur_blk = -1;
       while i < fn.ops.len;
       b = gi(vblk, i, 0);
-      boffs' = if b != cur_blk then si(boffs, b, buf.len) else boffs;
+      skip_b = gi(cplan.skip_blk, b, 0) != 0;
+      boffs' = if !skip_b && b != cur_blk then si(boffs, b, buf.len) else boffs;
       cur_blk' = b;
-      (buf1, st1) = lower_one_inst(buf, st, fn, ra, ana, i, b);
-      buf' = buf1;
-      st' = st1;
+      skip_i = skip_b || gi(cplan.skip_inst, i, 0) != 0;
+      if !skip_i {
+        if cplan.early_has && b == 0 && i == b0_ti {
+          if cplan.early_plan.slow_blk != x64_next_emitted_blk(cplan.skip_blk, 0) {
+            b_jmp = emit1(buf, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+            buf' = b_jmp;
+            st' = add_fixup(st, b_jmp.len - WIDTH[#imm32_bytes], cplan.early_plan.slow_blk);
+          };
+        } else {
+          (buf1, st1) = lower_one_inst(buf, st, fn, ra, ana, cplan, enable_opt, i, b);
+          buf' = buf1;
+          st' = st1;
+        };
+      };
     };
     match patch_branch_fixups(pass1.buf, pass1.boffs, pass1.st.fix_offs, pass1.st.fix_blks) {
       #invalidIr -> #invalidIr,
@@ -439,3 +481,19 @@ lower_plan(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> UnitImage | #invalidIr 
     }
   }
 }
+
+/// Lowers a validated `IrFunc` and its precomputed `RegAllocPlan` with all §6.1 & §10.5 passes enabled.
+lower_plan(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> UnitImage | #invalidIr = lower_plan_mode(
+  fn,
+  vblk,
+  ra,
+  true,
+);
+
+/// Lowers a validated `IrFunc` without superopt/§10.5 passes (baseline reference for BEFORE/AFTER metrics).
+lower_plan_unopt(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> UnitImage | #invalidIr = lower_plan_mode(
+  fn,
+  vblk,
+  ra,
+  false,
+);

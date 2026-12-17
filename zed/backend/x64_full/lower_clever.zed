@@ -1,0 +1,398 @@
+//! CFG-level §10.5 analysis and wiring helpers for `zed/backend/x64_full/lower.zed` (`PortCaps = []`).
+//!
+//! Combines early-return shrink-wrapping, 1-arm & 2-target (`x == y` and `x != y`) CFG if-conversion
+//! detection, and straight-line exact-width store-to-load forwarding into a single `O(B + N)` plan.
+
+import bytes_util.{append_ints, fill_ints, gi, si};
+
+import clever_opt.{
+  OPT_K,
+  X64EarlyReturnPlan,
+  X64IfConvSpec,
+  x64_analyze_store_to_load,
+  x64_arm_is_pure_trap_free,
+  x64_detect_early_return_prefix,
+  x64_lower_if_conv,
+};
+
+import inst.{OP, REG, inst_mem, mk_inst};
+
+import ir.{IR, IrFunc, RegAllocPlan};
+
+import lower_ops.{LOWER_OPT_FLAG, lower_dyn_urem_pow2_op, lower_int_op, lower_signed_bounds_guard_8_op};
+
+import superopt_peephole_core.{X64SuperoptAna, try_lower_x64_superopt_core};
+
+import par_copy.{emit1, load_gpr, store_gpr};
+
+import x64_enc_consts.{WIDTH};
+
+/// Sentinel and arity constants for CFG if-conversion detection.
+local CFG_K = { #none -> -1, #two_targets -> 2 };
+
+/// Precomputed `O(B + N)` §10.5 optimization plan consumed by `lower.zed`.
+struct X64CleverPlan {
+  early_has: bool,
+  early_plan: X64EarlyReturnPlan,
+  skip_inst: [int],
+  stl_fwd: [int],
+  skip_blk: [int],
+  if_conv_idx: [int],
+  if_specs: [X64IfConvSpec],
+  if_joins: [int],
+}
+
+/// Counts incoming CFG edges per basic block in `O(B)` time.
+local count_preds(fn: IrFunc) -> [int] = loop b {
+  initial .preds = fill_ints(fn.num_blocks, 0);
+  while b < fn.num_blocks;
+  st = gi(fn.block_start, b, 0);
+  ln = gi(fn.block_len, b, 0);
+  if ln > 0 {
+    ti = st + ln - 1;
+    top = gi(fn.ops, ti, -1);
+    if top == IR[#jmp] {
+      t0 = gi(fn.a0, ti, -1);
+      preds' = si(preds, t0, gi(preds, t0, 0) + 1);
+    } else if top == IR[#br_if] {
+      t1 = gi(fn.a1, ti, -1);
+      t2 = gi(fn.a2, ti, -1);
+      p1 = si(preds, t1, gi(preds, t1, 0) + 1);
+      preds' = si(p1, t2, gi(p1, t2, 0) + 1);
+    };
+  };
+}.preds;
+
+/// Empty placeholder `X64EarlyReturnPlan` used when shrink-wrapping does not apply.
+local empty_early_plan() -> X64EarlyReturnPlan = X64EarlyReturnPlan(
+  arg_reg: 0,
+  cmp_imm: 0,
+  cc: 0,
+  ret_is_const: false,
+  ret_val: 0,
+  base_blk: -1,
+  slow_blk: -1,
+);
+
+/// Checks if arm block [blk] is a single-pred pure arm ending in `IR_JMP` to [want_join] (or any join if
+/// `< 0`).
+local inspect_pure_arm(fn: IrFunc, preds: [int], blk: int, want_join: int) -> (
+  bool,
+  int,
+  int,
+  int,
+  int,
+  int,
+) {
+  st = gi(fn.block_start, blk, 0);
+  ln = gi(fn.block_len, blk, 0);
+  ti = st + ln - 1;
+  ok_hdr = blk > 0
+    && gi(preds, blk, 0) == 1
+    && ln >= 1
+    && gi(fn.ops, ti, -1) == IR[#jmp]
+    && x64_arm_is_pure_trap_free(fn, st, ln - 1);
+  if !ok_hdr { (false, -1, 0, 0, 0, 0) } else {
+    join = gi(fn.a0, ti, -1);
+    ps = gi(fn.a1, ti, 0);
+    pl = gi(fn.a2, ti, 0);
+    if want_join >= 0 && join != want_join || pl < 1 || pl > CFG_K[#two_targets] {
+      (false, -1, 0, 0, 0, 0)
+    } else { (true, join, st, ln - 1, ps, pl) }
+  }
+}
+
+/// Builds a 1-target (`x == y`) or 2-target (`x != y`) diamond `X64IfConvSpec`.
+local build_diamond_spec(
+  fn: IrFunc,
+  lhs: int,
+  rhs: int,
+  cc: int,
+  t_st: int,
+  t_ln: int,
+  t_ps: int,
+  t_pl: int,
+  e_st: int,
+  e_ln: int,
+  e_ps: int,
+  t_join: int,
+  tb: int,
+  eb: int,
+  empty_s: X64IfConvSpec,
+) -> (bool, X64IfConvSpec, int, int, int) {
+  if t_pl == 1 {
+    dx = gi(fn.phi_dsts, t_ps, 0);
+    dy = gi(fn.phi_dsts, e_ps, 0);
+    if dx != dy { (false, empty_s, -1, -1, -1) } else {
+      spec = X64IfConvSpec(
+        cmp_lhs: lhs,
+        cmp_rhs: rhs,
+        cc:,
+        then_start: t_st,
+        then_len: t_ln,
+        then_val: gi(fn.phi_srcs, t_ps, 0),
+        dst_x: dx,
+        has_else: true,
+        else_start: e_st,
+        else_len: e_ln,
+        else_val: gi(fn.phi_srcs, e_ps, 0),
+        dst_y: dy,
+      );
+      (true, spec, t_join, tb, eb)
+    }
+  } else {
+    dx = gi(fn.phi_dsts, t_ps, 0);
+    dy = gi(fn.phi_dsts, t_ps + 1, 0);
+    same_ord = gi(fn.phi_dsts, e_ps, 0) == dx && gi(fn.phi_dsts, e_ps + 1, 0) == dy;
+    if !same_ord || dx == dy { (false, empty_s, -1, -1, -1) } else {
+      spec = X64IfConvSpec(
+        cmp_lhs: lhs,
+        cmp_rhs: rhs,
+        cc:,
+        then_start: t_st,
+        then_len: t_ln,
+        then_val: gi(fn.phi_srcs, t_ps, 0),
+        dst_x: dx,
+        has_else: true,
+        else_start: e_st,
+        else_len: e_ln,
+        else_val: gi(fn.phi_srcs, e_ps + 1, 0),
+        dst_y: dy,
+      );
+      (true, spec, t_join, tb, eb)
+    }
+  }
+}
+
+/// Attempts to build an `X64IfConvSpec` for a 2-arm diamond or 1-arm if-then rooted at block [b].
+local try_detect_if_conv_at(fn: IrFunc, preds: [int], vblk: [int], skip_blk: [int], b: int) -> (
+  bool,
+  X64IfConvSpec,
+  int,
+  int,
+  int,
+) {
+  empty_s = X64IfConvSpec(
+    cmp_lhs: 0,
+    cmp_rhs: 0,
+    cc: 0,
+    then_start: 0,
+    then_len: 0,
+    then_val: 0,
+    dst_x: 0,
+    has_else: false,
+    else_start: 0,
+    else_len: 0,
+    else_val: 0,
+    dst_y: 0,
+  );
+  st = gi(fn.block_start, b, 0);
+  ln = gi(fn.block_len, b, 0);
+  ti = st + ln - 1;
+  if gi(skip_blk, b, 0) != 0 || ln < 2 || gi(fn.ops, ti, -1) != IR[#br_if] {
+    (false, empty_s, -1, -1, -1)
+  } else {
+    cmp_v = gi(fn.a0, ti, -1);
+    tb = gi(fn.a1, ti, -1);
+    eb = gi(fn.a2, ti, -1);
+    if gi(fn.ops, cmp_v, -1) != IR[#cmp] || gi(vblk, cmp_v, -1) != b || tb == eb || gi(skip_blk, tb, 0) != 0 {
+      (false, empty_s, -1, -1, -1)
+    } else {
+      lhs = gi(fn.a0, cmp_v, 0);
+      rhs = gi(fn.a1, cmp_v, 0);
+      cc = gi(fn.a2, cmp_v, 0);
+      (t_ok, t_join, t_st, t_ln, t_ps, t_pl) = inspect_pure_arm(fn, preds, tb, -1);
+      if !t_ok { (false, empty_s, -1, -1, -1) } else if t_join == eb && t_pl == 1 {
+        dst_x = gi(fn.phi_dsts, t_ps, 0);
+        t_val = gi(fn.phi_srcs, t_ps, 0);
+        spec = X64IfConvSpec(
+          cmp_lhs: lhs,
+          cmp_rhs: rhs,
+          cc:,
+          then_start: t_st,
+          then_len: t_ln,
+          then_val: t_val,
+          dst_x:,
+          has_else: false,
+          else_start: 0,
+          else_len: 0,
+          else_val: 0,
+          dst_y: dst_x,
+        );
+        (true, spec, t_join, tb, -1)
+      } else if gi(skip_blk, eb, 0) != 0 { (false, empty_s, -1, -1, -1) } else {
+        (e_ok, _ej, e_st, e_ln, e_ps, e_pl) = inspect_pure_arm(fn, preds, eb, t_join);
+        if !e_ok || t_pl != e_pl { (false, empty_s, -1, -1, -1) } else {
+          build_diamond_spec(
+            fn,
+            lhs,
+            rhs,
+            cc,
+            t_st,
+            t_ln,
+            t_ps,
+            t_pl,
+            e_st,
+            e_ln,
+            e_ps,
+            t_join,
+            tb,
+            eb,
+            empty_s,
+          )
+        }
+      }
+    }
+  }
+}
+
+/// Computes the unified `O(B + N)` §10.5 optimization plan for [fn].
+x64_analyze_clever_plan(fn: IrFunc, vblk: [int], enable_opt: bool) -> X64CleverPlan {
+  nb = fn.num_blocks;
+  if !enable_opt {
+    X64CleverPlan(
+      early_has: false,
+      early_plan: empty_early_plan(),
+      skip_inst: fill_ints(fn.ops.len, 0),
+      stl_fwd: fill_ints(fn.ops.len, OPT_K[#no_fwd]),
+      skip_blk: fill_ints(nb, 0),
+      if_conv_idx: fill_ints(nb, CFG_K[#none]),
+      if_specs: [],
+      if_joins: [],
+    )
+  } else {
+    preds = count_preds(fn);
+    (eh, ep, si0, sk0) = match x64_detect_early_return_prefix(fn) {
+      #noShrinkWrap -> (false, empty_early_plan(), fill_ints(fn.ops.len, 0), fill_ints(nb, 0)),
+      p -> {
+        b0_ti = gi(fn.block_start, 0, 0) + gi(fn.block_len, 0, 0) - 1;
+        ecv = gi(fn.a0, b0_ti, CFG_K[#none]);
+        (true, p, si(fill_ints(fn.ops.len, 0), ecv, 1), si(fill_ints(nb, 0), p.base_blk, 1))
+      },
+    };
+    scan = loop b {
+      initial .sk = sk0;
+      initial .ski = si0;
+      initial .ic = fill_ints(nb, CFG_K[#none]);
+      initial .specs: [X64IfConvSpec] = [];
+      initial .joins: [int] = [];
+      while b < nb;
+      if !(b == 0 && eh) {
+        (hit, spec, join, tb, eb) = try_detect_if_conv_at(fn, preds, vblk, sk, b);
+        if hit {
+          b_ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+          cmp_v = gi(fn.a0, b_ti, CFG_K[#none]);
+          sk1 = si(sk, tb, 1);
+          sk' = if eb >= 0 then si(sk1, eb, 1) else sk1;
+          ski' = si(ski, cmp_v, 1);
+          ic' = si(ic, b, specs.len);
+          specs' = specs.push(spec);
+          joins' = joins.push(join);
+        };
+      };
+    };
+    X64CleverPlan(
+      early_has: eh,
+      early_plan: ep,
+      skip_inst: scan.ski,
+      stl_fwd: x64_analyze_store_to_load(fn, vblk),
+      skip_blk: scan.sk,
+      if_conv_idx: scan.ic,
+      if_specs: scan.specs,
+      if_joins: scan.joins,
+    )
+  }
+}
+
+/// Returns the next non-skipped block ID strictly after [cur_blk], or `-1` if none.
+x64_next_emitted_blk(skip_blk: [int], cur_blk: int) -> int = loop k {
+  initial .found = CFG_K[#none];
+  initial idx = cur_blk + 1;
+  while idx < skip_blk.len && found < 0;
+  if gi(skip_blk, idx, 0) == 0 {
+    found' = idx;
+  };
+  idx' = idx + 1;
+}.found;
+
+/// Emits a folded if-conversion at [cur_blk]'s terminator and returns `(buf, need_jmp, jmp_off, join_blk)`.
+x64_emit_if_conv_term(buf: [int], fn: IrFunc, ra: RegAllocPlan, cplan: X64CleverPlan, cur_blk: int) -> (
+  [int],
+  bool,
+  int,
+  int,
+)
+  | #notConvertible {
+  sidx = gi(cplan.if_conv_idx, cur_blk, CFG_K[#none]);
+  if sidx < 0 || sidx >= cplan.if_specs.len { #notConvertible } else {
+    spec = cplan.if_specs[sidx]
+      else #outOfBounds -> X64IfConvSpec(
+        cmp_lhs: 0,
+        cmp_rhs: 0,
+        cc: 0,
+        then_start: 0,
+        then_len: 0,
+        then_val: 0,
+        dst_x: 0,
+        has_else: false,
+        else_start: 0,
+        else_len: 0,
+        else_val: 0,
+        dst_y: 0,
+      );
+    join = gi(cplan.if_joins, sidx, CFG_K[#none]);
+    match x64_lower_if_conv(buf, fn, ra, spec) {
+      #notConvertible -> #notConvertible,
+      b1 -> if join == x64_next_emitted_blk(cplan.skip_blk, cur_blk) { (b1, false, 0, join) } else {
+        b2 = emit1(b1, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+        (b2, true, b2.len - WIDTH[#imm32_bytes], join)
+      },
+    }
+  }
+}
+
+/// Lowers `IR_LOAD_I64`, applying exact-width store-to-load forwarding or optional single-compare bounds
+/// guard.
+x64_lower_load_i64(
+  buf: [int],
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  cplan: X64CleverPlan,
+  i: int,
+  u0: int,
+  u1: int,
+  u2: int,
+  im: int,
+) -> [int] {
+  fv = gi(cplan.stl_fwd, i, OPT_K[#no_fwd]);
+  if fv >= 0 { store_gpr(load_gpr(buf, ra, fv, REG[#rax]), ra, i, REG[#rax]) } else {
+    b0 = if !fn.cryptosafe && u2 == LOWER_OPT_FLAG[#bounds_guard_8] {
+      lower_signed_bounds_guard_8_op(buf, ra, u0, u1)
+    } else { buf };
+    b1 = emit1(load_gpr(b0, ra, u0, REG[#r10]), inst_mem(OP[#load_mem], REG[#rax], REG[#r10], im));
+    store_gpr(b1, ra, i, REG[#rax])
+  }
+}
+
+/// Dispatches one integer ALU op through §10.5 dynamic power-of-2 `urem`, Z3-proved `superopt`, or fallback.
+x64_lower_int_opt(
+  buf: [int],
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  ana: X64SuperoptAna,
+  enable_opt: bool,
+  i: int,
+  op: int,
+  u0: int,
+  u1: int,
+  u2: int,
+) -> [int] {
+  if enable_opt && !fn.cryptosafe && op == IR[#mod] && gi(fn.imm, i, 0) == LOWER_OPT_FLAG[#urem_dyn_pow2] {
+    lower_dyn_urem_pow2_op(buf, ra, i, u0, u1)
+  } else if !enable_opt { lower_int_op(buf, ra, i, op, u0, u1, u2) } else {
+    match try_lower_x64_superopt_core([], fn, ra, ana, i, op, u0, u1, u2) {
+      #noMatch -> lower_int_op(buf, ra, i, op, u0, u1, u2),
+      opt_buf -> append_ints(buf, opt_buf),
+    }
+  }
+}

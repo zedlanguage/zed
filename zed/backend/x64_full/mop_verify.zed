@@ -271,7 +271,7 @@ local update_inst_st(
     rbp_popped = if fl.is_term then false else st.rbp_popped || fl.rbp_pop_m,
     seen_term = st.seen_term || fl.is_term,
     in_epilogue = if fl.is_term then false else fl.in_ep,
-    entry_ok_now = fl.f_locked && !st.in_epilogue && st.rsp_delta == fl.f_depth,
+    entry_ok_now = fl.f_locked && !st.in_epilogue && st.rsp_delta == fl.f_depth || !cryptosafe && fl.push_rbp,
     mop_count = st.mop_count + mop_len,
     cmov_count = st.cmov_count + (if op == OP[#cmovcc] then 1 else 0),
     wipe_count = st.wipe_count + (if is_wipe then 1 else 0),
@@ -305,7 +305,9 @@ local step_verify_inst(
   new_rsp = step_rsp_delta(st.rsp_delta, inst);
   is_rbp_setup = op == OP[#mov_rr] && inst.dst == REG[#rbp] && inst.src == REG[#rsp];
   pre_frame = !st.rbp_set && !st.frame_locked && !st.in_epilogue;
+  pre_early = !cryptosafe && !st.rbp_pushed && st.rsp_delta == 0;
   lock_now = !st.frame_locked
+    && !pre_early
     && (in_ep || op != OP[#push_r] && !is_rbp_setup && !(op == OP[#sub_ri] && inst.dst == REG[#rsp]));
   fl = InstFlags(
     is_rel_jmp:,

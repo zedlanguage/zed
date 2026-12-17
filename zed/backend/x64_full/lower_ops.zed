@@ -340,3 +340,53 @@ emit_phi_edge(buf: [int], fn: IrFunc, ra: RegAllocPlan, ps: int, pl: int) -> [in
   };
   emit_par_copy_pair(buf, ra, split.gd, split.gs, split.xd, split.xs)
 }
+
+/// Optional lowering hint flags carried in `IrFunc.imm` / `IrFunc.a2` for §10.5 fast paths.
+LOWER_OPT_FLAG = {
+  #urem_dyn_pow2 -> 2,
+  #bounds_guard_8 -> 1,
+  #bounds_width_8 -> 8,
+  #trap_oob -> 103,
+  #pow2_dec_one -> 1,
+};
+
+/// Lowers dynamic unsigned remainder `a %u d` with a branch-predicted power-of-2 fast path.
+///
+/// Guards `d == 0` with `TRAP_DIV_ZERO`, tests `(d & (d - 1)) == 0`, computes `a & (d - 1)` on the fast path,
+/// and falls back to `cqo; idiv` on the slow path. Never called for `@cryptosafe` functions.
+lower_dyn_urem_pow2_op(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int) -> [int] {
+  b0 = load_gpr(load_gpr(buf, ra, u0, REG[#rax]), ra, u1, REG[#rcx]);
+  b1 = emit1(b0, inst_rr(OP[#test_rr], REG[#rcx], REG[#rcx]));
+  b2 = emit1(b1, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+  jz_off = b2.len - WIDTH[#imm32_bytes];
+  b3 = emit1(emit1(b2, inst_ri(OP[#mov_eax_imm32], 0, ABI[#trap_div_zero])), inst_zero(OP[#ud2]));
+  b4 = patch_i32(b3, jz_off, b3.len - (jz_off + WIDTH[#imm32_bytes]));
+  b5 = emit1(
+    emit1(b4, inst_rr(OP[#mov_rr], REG[#r11], REG[#rcx])),
+    inst_ri(OP[#sub_ri], REG[#r11], LOWER_OPT_FLAG[#pow2_dec_one]),
+  );
+  b6 = emit1(
+    emit1(b5, inst_rr(OP[#test_rr], REG[#rcx], REG[#r11])),
+    mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0),
+  );
+  j_slow_off = b6.len - WIDTH[#imm32_bytes];
+  b7 = emit1(b6, inst_rr(OP[#and_rr], REG[#rax], REG[#r11]));
+  b8 = emit1(b7, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+  j_done_off = b8.len - WIDTH[#imm32_bytes];
+  b9 = patch_i32(b8, j_slow_off, b8.len - (j_slow_off + WIDTH[#imm32_bytes]));
+  b10 = emit1(emit1(b9, inst_zero(OP[#cqo])), mk_inst(OP[#idiv_r], 0, REG[#rcx], 0, 0, 0, 0, 0));
+  b11 = emit1(b10, inst_rr(OP[#mov_rr], REG[#rax], REG[#rdx]));
+  b12 = patch_i32(b11, j_done_off, b11.len - (j_done_off + WIDTH[#imm32_bytes]));
+  store_gpr(b12, ra, i, REG[#rax])
+}
+
+/// Emits a single-compare signed bounds guard (`ea <=s len - 8`) for an 8-byte access with proven `ea >= 0`.
+lower_signed_bounds_guard_8_op(buf: [int], ra: RegAllocPlan, ea_v: int, len_v: int) -> [int] {
+  b0 = load_gpr(load_gpr(buf, ra, ea_v, REG[#r11]), ra, len_v, REG[#r10]);
+  b1 = emit1(b0, inst_ri(OP[#sub_ri], REG[#r10], LOWER_OPT_FLAG[#bounds_width_8]));
+  b2 = emit1(b1, inst_rr(OP[#cmp_rr], REG[#r11], REG[#r10]));
+  b3 = emit1(b2, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+  j_ok_off = b3.len - WIDTH[#imm32_bytes];
+  b4 = emit1(emit1(b3, inst_ri(OP[#mov_eax_imm32], 0, LOWER_OPT_FLAG[#trap_oob])), inst_zero(OP[#ud2]));
+  patch_i32(b4, j_ok_off, b4.len - (j_ok_off + WIDTH[#imm32_bytes]))
+}

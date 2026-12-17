@@ -1,0 +1,468 @@
+//! End-to-end verification, BEFORE/AFTER emitted-instruction reduction checks, `@cryptosafe`/DOIT negative
+//! controls, and single-bit-flip encode/decode oracle tests for `zed/backend/x64_full/` §6.1 & §10.5.
+
+import bytes_util.{EXT_OP, gi, si};
+
+import decode.{decode_inst, decode_stream};
+
+import encode.{encode_inst};
+
+import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, mk_inst, x64_inst_eq};
+
+import ir.{IR, IrFunc, TY};
+
+import isa_tiers.{TIER_BASELINE_MASK};
+
+import ir_validate.{ir_build_block_map};
+
+import lower.{lower_plan, lower_plan_unopt};
+
+import lower_ops.{LOWER_OPT_FLAG};
+
+import pipeline.{compile_and_verify_fn};
+
+import regalloc.{regalloc_fn};
+
+import x64_abi_consts.{ABI};
+
+/// Test fixture constants and expected thresholds.
+local T_K = {
+  #ret_base -> 42,
+  #mul_nine -> 9,
+  #flip_bit -> 1,
+  #min_cmov_two -> 2,
+  #min_oracle_ops -> 12,
+  #weight_shrink -> 10000,
+  #weight_ifconv -> 1000,
+  #weight_urem -> 100,
+  #weight_stl -> 10,
+  #weight_oracle -> 1,
+};
+
+/// Counts decoded instructions and occurrences of [want_op] in [code], returning `(total, hits)` or
+/// `(-1, -1)`.
+local decode_stats(code: [int], want_op: int) -> (int, int) = match decode_stream(code) {
+  #decodeError -> (-1, -1),
+  insns -> {
+    hits = loop k {
+      initial .c = 0;
+      while k < insns.len;
+      if insns[k].op == want_op {
+        c' = c + 1;
+      };
+    }.c;
+    (insns.len, hits)
+  },
+};
+
+/// Compiles [fn] with `lower_plan_unopt` (BEFORE) and `compile_and_verify_fn` (AFTER + `mop_verify`).
+local compile_before_after(fn: IrFunc) -> ([int], [int]) | #err {
+  match ir_build_block_map(fn) {
+    #invalidIr -> #err,
+    vblk -> {
+      ra = regalloc_fn(fn, vblk, ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+      match lower_plan_unopt(fn, vblk, ra) {
+        #invalidIr -> #err,
+        u_before -> match compile_and_verify_fn(
+          fn,
+          ABI[#ra_max_callee_gprs],
+          ABI[#ra_max_caller_gprs],
+          ABI[#ra_max_xmms],
+          0,
+          0,
+        ) {
+          #invalidIr -> #err,
+          #cryptoViolation -> #err,
+          #decodeError -> #err,
+          #isaViolation -> #err,
+          #meetsViolation -> #err,
+          #ctViolation -> #err,
+          cert -> (u_before.code, cert.unit.code),
+        },
+      }
+    },
+  }
+}
+
+/// Builds a 3-block early-return function (`if arg0 <= 1 { return 42 } else { return arg0 + 1 }`).
+local mk_shrink_ir(cryptosafe: bool) -> IrFunc = IrFunc(
+  cryptosafe:,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 3,
+  block_start: [0, 4, 6],
+  block_len: [4, 2, 2],
+  ops: [IR[#param], IR[#const_i64], IR[#cmp], IR[#br_if], IR[#const_i64], IR[#ret], IR[#add], IR[#ret]],
+  types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+  a0: [0, 0, 0, 2, 0, 4, 0, 6],
+  a1: [0, 0, 1, 1, 0, 0, 1, 0],
+  a2: [0, 0, CC[#le], 2, 0, 0, 0, 0],
+  imm: [0, 1, 0, 0, T_K[#ret_base], 0, 0, 0],
+  secret: [0, 0, 0, 0, 0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Builds a 4-block diamond (`if a < b { a + b } else { a - b }`, or trapping `div` when `trapping = true`).
+local mk_diamond_1target_ir(trapping: bool) -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 4,
+  block_start: [0, 4, 6, 8],
+  block_len: [4, 2, 2, 2],
+  ops: [
+    IR[#param],
+    IR[#param],
+    IR[#cmp],
+    IR[#br_if],
+    if trapping then IR[#div] else IR[#add],
+    IR[#jmp],
+    IR[#sub],
+    IR[#jmp],
+    IR[#block_param],
+    IR[#ret],
+  ],
+  types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+  a0: [0, 0, 0, 2, 0, 3, 0, 3, 0, 8],
+  a1: [0, 0, 1, 1, 1, 0, 1, 1, 0, 0],
+  a2: [0, 0, CC[#l], 2, 0, 1, 0, 1, 0, 0],
+  imm: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+  secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [8, 8],
+  phi_srcs: [4, 6],
+);
+
+/// Builds a 2-target diamond (`if a < b { x = a + b; y = b } else { x = a; y = a - b }; return x + y`).
+local mk_diamond_2target_ir() -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 4,
+  block_start: [0, 4, 6, 8],
+  block_len: [4, 2, 2, 4],
+  ops: [
+    IR[#param],
+    IR[#param],
+    IR[#cmp],
+    IR[#br_if],
+    IR[#add],
+    IR[#jmp],
+    IR[#sub],
+    IR[#jmp],
+    IR[#block_param],
+    IR[#block_param],
+    IR[#add],
+    IR[#ret],
+  ],
+  types: [
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+  ],
+  a0: [0, 0, 0, 2, 0, 3, 0, 3, 0, 0, 8, 10],
+  a1: [0, 0, 1, 1, 1, 0, 1, 2, 0, 0, 9, 0],
+  a2: [0, 0, CC[#l], 2, 0, 2, 0, 2, 0, 0, 0, 0],
+  imm: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [8, 9, 8, 9],
+  phi_srcs: [4, 1, 0, 6],
+);
+
+/// Builds a straight-line store-to-load function (`store_i64(p, 0, v); load_i64(p, 0); ret`), with optional
+/// call.
+local mk_stl_ir(with_call: bool) -> IrFunc = if with_call {
+  IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [6],
+    ops: [IR[#param], IR[#param], IR[#store_i64], IR[#call], IR[#load_i64], IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 0, 0, 0, 4],
+    a1: [0, 0, 1, 0, 0, 0],
+    a2: [0, 0, 0, 0, 0, 0],
+    imm: [0, 1, 0, 0, 0, 0],
+    secret: [0, 0, 0, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+  )
+} else {
+  IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [5],
+    ops: [IR[#param], IR[#param], IR[#store_i64], IR[#load_i64], IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 0, 0, 3],
+    a1: [0, 0, 1, 0, 0],
+    a2: [0, 0, 0, 0, 0],
+    imm: [0, 1, 0, 0, 0],
+    secret: [0, 0, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+  )
+};
+
+/// Builds a single-block dynamic unsigned remainder (`a %u d`) function with
+/// `LOWER_OPT_FLAG[#urem_dyn_pow2]`.
+local mk_dyn_urem_ir(cryptosafe: bool) -> IrFunc = IrFunc(
+  cryptosafe:,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [4],
+  ops: [IR[#param], IR[#param], IR[#mod], IR[#ret]],
+  types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+  a0: [0, 0, 0, 2],
+  a1: [0, 0, 1, 0],
+  a2: [0, 0, 0, 0],
+  imm: [0, 1, LOWER_OPT_FLAG[#urem_dyn_pow2], 0],
+  secret: [0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Builds a single-block `a * 9` superopt fixture (`lea rax, [r + r*8]`).
+local mk_mul9_ir() -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [4],
+  ops: [IR[#param], IR[#const_i64], IR[#mul], IR[#ret]],
+  types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+  a0: [0, 0, 0, 2],
+  a1: [0, 0, 1, 0],
+  a2: [0, 0, 0, 0],
+  imm: [0, T_K[#mul_nine], 0, 0],
+  secret: [0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Verifies wired early-return shrink-wrapping before prologue + `@cryptosafe` negative control.
+test_wired_shrink_wrap_before_after() -> bool {
+  ok_opt = match compile_before_after(mk_shrink_ir(false)) {
+    #err -> false,
+    (before, after) -> match decode_stream(before) {
+      #decodeError -> false,
+      b_ins -> match decode_stream(after) {
+        #decodeError -> false,
+        a_ins -> a_ins.len < b_ins.len
+          && after.len < before.len
+          && a_ins[0].op == OP[#cmp_ri]
+          && a_ins[1].op == OP[#jcc_rel32]
+          && b_ins[0].op == OP[#push_r],
+      },
+    },
+  };
+  ok_ct = {
+    fn_ct = mk_shrink_ir(true);
+    match ir_build_block_map(fn_ct) {
+      #invalidIr -> false,
+      vblk -> {
+        ra = regalloc_fn(fn_ct, vblk, ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+        match lower_plan(fn_ct, vblk, ra) {
+          #invalidIr -> false,
+          u -> match decode_stream(u.code) { #decodeError -> false, a_ins -> a_ins[0].op == OP[#push_r] },
+        }
+      },
+    }
+  };
+  ok_opt && ok_ct
+}
+
+/// Verifies wired 1-target & 2-target CFG if-conversion (`CMOV`, 0 branches) + trapping negative control.
+test_wired_if_conv_before_after() -> bool {
+  ok_1 = match compile_before_after(mk_diamond_1target_ir(false)) {
+    #err -> false,
+    (before, after) -> {
+      (bn, bj) = decode_stats(before, OP[#jcc_rel32]);
+      (an, aj) = decode_stats(after, OP[#jcc_rel32]);
+      (_, acmov) = decode_stats(after, OP[#cmovcc]);
+      bn > 0 && bj > 0 && aj == 0 && acmov >= 1 && an < bn
+    },
+  };
+  ok_2 = match compile_before_after(mk_diamond_2target_ir()) {
+    #err -> false,
+    (_before, after) -> {
+      (_, aj) = decode_stats(after, OP[#jcc_rel32]);
+      (_, acmov) = decode_stats(after, OP[#cmovcc]);
+      aj == 0 && acmov >= T_K[#min_cmov_two]
+    },
+  };
+  ok_trap = match compile_before_after(mk_diamond_1target_ir(true)) {
+    #err -> false,
+    (_before, after) -> {
+      (_, aj) = decode_stats(after, OP[#jcc_rel32]);
+      (_, acmov) = decode_stats(after, OP[#cmovcc]);
+      aj >= 1 && acmov == 0
+    },
+  };
+  ok_1 && ok_2 && ok_trap
+}
+
+/// Verifies wired dynamic power-of-2 unsigned remainder fast path + `@cryptosafe` isolation.
+test_wired_pow2_urem_and_isolation() -> bool {
+  ok_fast = match compile_before_after(mk_dyn_urem_ir(false)) {
+    #err -> false,
+    (_before, after) -> {
+      (_, n_and) = decode_stats(after, OP[#and_rr]);
+      (_, n_idiv) = decode_stats(after, OP[#idiv_r]);
+      n_and >= 1 && n_idiv == 1
+    },
+  };
+  ok_ct = {
+    fn_ct = mk_dyn_urem_ir(true);
+    rej_ct = match compile_and_verify_fn(
+      fn_ct,
+      ABI[#ra_max_callee_gprs],
+      ABI[#ra_max_caller_gprs],
+      ABI[#ra_max_xmms],
+      0,
+      0,
+    ) {
+      #cryptoViolation -> true,
+      _ -> false,
+    };
+    no_and = match ir_build_block_map(fn_ct) {
+      #invalidIr -> false,
+      vblk -> {
+        ra = regalloc_fn(fn_ct, vblk, ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+        match lower_plan(fn_ct, vblk, ra) {
+          #invalidIr -> false,
+          u -> {
+            (_, n_and) = decode_stats(u.code, OP[#and_rr]);
+            n_and == 0
+          },
+        }
+      },
+    };
+    rej_ct && no_and
+  };
+  ok_fast && ok_ct
+}
+
+/// Verifies wired straight-line store-to-load forwarding + call barrier + single-compare bounds guard.
+test_wired_stl_fwd_and_bounds_guard() -> bool {
+  ok_fwd = match compile_before_after(mk_stl_ir(false)) {
+    #err -> false,
+    (before, after) -> {
+      (bn, bld) = decode_stats(before, OP[#load_mem]);
+      (an, ald) = decode_stats(after, OP[#load_mem]);
+      bld == 1 && ald == 0 && an < bn && after.len < before.len
+    },
+  };
+  ok_barrier = match compile_before_after(mk_stl_ir(true)) {
+    #err -> false,
+    (_before, after) -> {
+      (_, ald) = decode_stats(after, OP[#load_mem]);
+      ald == 1
+    },
+  };
+  ok_guard = {
+    fn_g = IrFunc(
+      cryptosafe: false,
+      host_features: TIER_BASELINE_MASK,
+      num_blocks: 1,
+      block_start: [0],
+      block_len: [4],
+      ops: [IR[#param], IR[#param], IR[#load_i64], IR[#ret]],
+      types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+      a0: [0, 0, 0, 2],
+      a1: [0, 0, 1, 0],
+      a2: [0, 0, LOWER_OPT_FLAG[#bounds_guard_8], 0],
+      imm: [0, 1, 0, 0],
+      secret: [0, 0, 0, 0],
+      call_args: [],
+      phi_dsts: [],
+      phi_srcs: [],
+    );
+    match compile_before_after(fn_g) {
+      #err -> false,
+      (_before, after) -> {
+        (_, n_sub) = decode_stats(after, OP[#sub_ri]);
+        (_, n_ud2) = decode_stats(after, OP[#ud2]);
+        n_sub >= 1 && n_ud2 == 1
+      },
+    }
+  };
+  ok_fwd && ok_barrier && ok_guard
+}
+
+/// Verifies wired `superopt` mul-by-9 `lea_sib` reduction + encode/decode round-trip + bit-flip negative
+/// controls.
+test_wired_superopt_and_bitflip_oracle() -> bool {
+  ok_mul9 = match compile_before_after(mk_mul9_ir()) {
+    #err -> false,
+    (before, after) -> {
+      (bn, bimul) = decode_stats(before, OP[#imul_rr]);
+      (an, aimul) = decode_stats(after, OP[#imul_rr]);
+      (_, alea) = decode_stats(after, EXT_OP[#lea_sib]);
+      bimul == 1 && aimul == 0 && alea == 1 && an < bn
+    },
+  };
+  samples = [
+    mk_inst(EXT_OP[#lea_sib], REG[#rax], REG[#r10], REG[#r11], 2, 0, 16, 0),
+    mk_inst(EXT_OP[#bmi_andn], REG[#rax], REG[#r10], REG[#r11], 0, 0, 0, 0),
+    inst_rr(EXT_OP[#bmi_blsi], REG[#rax], REG[#r10]),
+    inst_rr(EXT_OP[#bmi_blsr], REG[#rax], REG[#r10]),
+    inst_rr(EXT_OP[#bmi_blsmsk], REG[#rax], REG[#r10]),
+    mk_inst(EXT_OP[#bmi_bzhi], REG[#rax], REG[#r10], REG[#r11], 0, 0, 0, 0),
+    mk_inst(EXT_OP[#bmi_rorx], REG[#rax], REG[#r10], 0, 0, 0, 0, 13),
+    mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, CC[#l], 0, 0),
+    inst_ri(OP[#cmp_ri], REG[#rdi], 1),
+    mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0),
+    inst_mem(OP[#load_mem], REG[#rax], REG[#r10], 8),
+    inst_mem(OP[#store_mem], REG[#r10], REG[#r11], 16),
+  ];
+  oracle = loop k {
+    initial .ok = 0;
+    while k < samples.len;
+    inst = samples[k] else #outOfBounds -> inst_rr(OP[#xor_rr], REG[#rax], REG[#rax]);
+    pass_one = match encode_inst(inst) {
+      #invalidInst -> false,
+      bs -> {
+        rt = match decode_inst(bs, 0) {
+          #decodeError -> false,
+          d -> d.next_off == bs.len && x64_inst_eq(d.inst, inst),
+        };
+        flipped = si(bs, bs.len - 1, bitXor(gi(bs, bs.len - 1, 0), T_K[#flip_bit]));
+        neg = match decode_inst(flipped, 0) {
+          #decodeError -> true,
+          d2 -> !(d2.next_off == flipped.len && x64_inst_eq(d2.inst, inst)),
+        };
+        rt && neg
+      },
+    };
+    ok' = ok + (if pass_one then 1 else 0);
+  }.ok;
+  ok_mul9 && oracle == T_K[#min_oracle_ops]
+}
+
+/// 4-way differential parity entrypoint returning `11111` when all 5 verification suites pass.
+main() -> int {
+  s1 = if test_wired_shrink_wrap_before_after() then T_K[#weight_shrink] else 0;
+  s2 = if test_wired_if_conv_before_after() then T_K[#weight_ifconv] else 0;
+  s3 = if test_wired_pow2_urem_and_isolation() then T_K[#weight_urem] else 0;
+  s4 = if test_wired_stl_fwd_and_bounds_guard() then T_K[#weight_stl] else 0;
+  s5 = if test_wired_superopt_and_bitflip_oracle() then T_K[#weight_oracle] else 0;
+  s1 + s2 + s3 + s4 + s5
+}
