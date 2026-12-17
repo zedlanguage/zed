@@ -261,6 +261,8 @@ fn is_collection_read_prim(op: PrimOp) -> bool {
             | PrimOp::ArrayGet
             | PrimOp::RangeGet
             | PrimOp::MapGet
+            | PrimOp::MapContains
+            | PrimOp::SetContains
             | PrimOp::Reindex
             | PrimOp::Discard
             | PrimOp::Group

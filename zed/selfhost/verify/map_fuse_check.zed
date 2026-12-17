@@ -1,0 +1,170 @@
+//! Mirrors: crates/zed-verify/src/map_fuse_check.rs Mirrors: crates/zed-verify/src/map_fuse_check_replay.rs
+//!
+//! Pure-Zed lockstep mirror of the tiny-TCB independent verifier for Phase UMP-4 Algebraic Map & Set
+//! Cross-Function Fusion (Laws M1, M2a, M2b, M2c, M3).
+
+MAP_FUSE_CERT_DOMAIN = "zed.verify.map_fuse.v1";
+
+type MapFuseLaw = #m1PointQuery
+  | #m2aInjectiveStream
+  | #m2bIdempotentReduce
+  | #m2cFusedPipeline
+  | #m3SetFusion;
+
+type KeyInjectivityCert = #notRequired | #affineInt | #constructorTag | #disjointBranches;
+
+type RedOpTag = #none | #add | #mul | #min | #max | #bitAnd | #bitOr | #bitXor | #and | #or;
+
+type MapFuseCert = {
+  before_digest: int,
+  after_digest: int,
+  caller_func_id: int,
+  fuse_law: MapFuseLaw,
+  injectivity: KeyInjectivityCert,
+  red_op: RedOpTag,
+  is_value_stream: bool,
+  has_remove_op: bool,
+  max_inserts_per_iter: int,
+  is_cryptosafe: bool,
+  is_memoized: bool,
+  escapes_region: bool,
+  before_allocs: int,
+  after_allocs: int,
+  cert_hash: int,
+};
+
+type MapFuseResult = #ok
+  | #badHash
+  | #badBefore
+  | #badAfter
+  | #cryptosafe
+  | #memoized
+  | #escapes
+  | #missingInjectivity
+  | #removeNotAllowed
+  | #nonIdempotent
+  | #nonAssocComm
+  | #allocNotEliminated;
+
+law_tag(fuse_law: MapFuseLaw) -> int = match fuse_law {
+  #m1PointQuery -> 1,
+  #m2aInjectiveStream -> 2,
+  #m2bIdempotentReduce -> 3,
+  #m2cFusedPipeline -> 4,
+  #m3SetFusion -> 5,
+};
+
+injectivity_tag(inj: KeyInjectivityCert) -> int = match inj {
+  #notRequired -> 0,
+  #affineInt -> 1,
+  #constructorTag -> 2,
+  #disjointBranches -> 3,
+};
+
+hash_map_fuse_cert(cert: MapFuseCert) -> int {
+  h0 = cert.before_digest * 31 + cert.after_digest * 17;
+  h1 = h0 * 31 + cert.caller_func_id * 13 + law_tag(cert.fuse_law) * 7;
+  h1 * 31 + injectivity_tag(cert.injectivity) * 5 + cert.before_allocs * 3 + cert.after_allocs
+}
+
+law_requires_injectivity(fuse_law: MapFuseLaw) -> bool = match fuse_law {
+  #m1PointQuery -> false,
+  #m2aInjectiveStream -> true,
+  #m2bIdempotentReduce -> false,
+  #m2cFusedPipeline -> true,
+  #m3SetFusion -> false,
+};
+
+law_allows_remove(fuse_law: MapFuseLaw) -> bool = match fuse_law {
+  #m1PointQuery -> true,
+  #m2aInjectiveStream -> false,
+  #m2bIdempotentReduce -> false,
+  #m2cFusedPipeline -> false,
+  #m3SetFusion -> true,
+};
+
+is_idempotent_op(op: RedOpTag) -> bool = match op {
+  #min -> true,
+  #max -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #and -> true,
+  #or -> true,
+  _ -> false,
+};
+
+is_assoc_comm_op(op: RedOpTag) -> bool = match op {
+  #add -> true,
+  #mul -> true,
+  #min -> true,
+  #max -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #and -> true,
+  #or -> true,
+  #none -> false,
+};
+
+verify_injectivity(inj: KeyInjectivityCert, max_inserts: int) -> bool = match inj {
+  #notRequired -> false,
+  #affineInt -> max_inserts <= 1,
+  #constructorTag -> max_inserts <= 1,
+  #disjointBranches -> true,
+};
+
+verify_map_fuse_cert(cert: MapFuseCert, actual_before: int, actual_after: int) -> MapFuseResult {
+  if cert.cert_hash != hash_map_fuse_cert(cert) { #badHash } else if cert.before_digest != actual_before {
+    #badBefore
+  } else if cert.after_digest != actual_after { #badAfter } else if cert.is_cryptosafe {
+    #cryptosafe
+  } else if cert.is_memoized { #memoized } else if cert.escapes_region { #escapes } else if cert.has_remove_op
+    && !law_allows_remove(cert.fuse_law) { #removeNotAllowed } else if law_requires_injectivity(cert.fuse_law)
+    && !verify_injectivity(cert.injectivity, cert.max_inserts_per_iter) {
+    #missingInjectivity
+  } else if cert.fuse_law == #m2bIdempotentReduce
+    && (cert.is_value_stream || !is_idempotent_op(cert.red_op)) { #nonIdempotent } else if cert.fuse_law
+    == #m2aInjectiveStream
+    && cert.red_op != #none
+    && !is_assoc_comm_op(cert.red_op) { #nonAssocComm } else if cert.after_allocs >= cert.before_allocs {
+    #allocNotEliminated
+  } else { #ok }
+}
+
+test_map_fuse_check() -> bool {
+  base: MapFuseCert = {
+    before_digest: 101,
+    after_digest: 202,
+    caller_func_id: 1,
+    fuse_law: #m2aInjectiveStream,
+    injectivity: #affineInt,
+    red_op: #add,
+    is_value_stream: true,
+    has_remove_op: false,
+    max_inserts_per_iter: 1,
+    is_cryptosafe: false,
+    is_memoized: false,
+    escapes_region: false,
+    before_allocs: 1,
+    after_allocs: 0,
+    cert_hash: 0,
+  };
+  good: MapFuseCert = {
+    before_digest: base.before_digest,
+    after_digest: base.after_digest,
+    caller_func_id: base.caller_func_id,
+    fuse_law: base.fuse_law,
+    injectivity: base.injectivity,
+    red_op: base.red_op,
+    is_value_stream: base.is_value_stream,
+    has_remove_op: base.has_remove_op,
+    max_inserts_per_iter: base.max_inserts_per_iter,
+    is_cryptosafe: base.is_cryptosafe,
+    is_memoized: base.is_memoized,
+    escapes_region: base.escapes_region,
+    before_allocs: base.before_allocs,
+    after_allocs: base.after_allocs,
+    cert_hash: hash_map_fuse_cert(base),
+  };
+  verify_map_fuse_cert(good, 101, 202) == #ok && verify_map_fuse_cert(good, 999, 202) == #badBefore
+}

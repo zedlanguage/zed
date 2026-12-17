@@ -35,6 +35,7 @@ pub mod interproc_sroa_check;
 mod interproc_sroa_replay;
 mod law_replay;
 mod linear;
+pub mod map_fuse_check;
 pub mod memory_plan_arena_check;
 mod memory_plan_arena_graph;
 pub mod memory_plan_check;
@@ -156,6 +157,10 @@ pub use law_replay::{
 pub use linear::{
     Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
     VarDomain,
+};
+pub use map_fuse_check::{
+    KeyInjectivityCert, MAP_FUSE_CERT_HASH_TAG, MapFuseAuditReport, MapFuseCert, MapFuseCertError,
+    MapFuseLaw, build_map_fuse_cert, compute_map_fuse_cert_digest, verify_map_fuse_cert,
 };
 pub use memory_plan_arena_check::{RegionArenaAuditReport, verify_region_arena_placements};
 pub use memory_plan_check::{

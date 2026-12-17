@@ -12,7 +12,7 @@ use zed_zir::{
 
 use crate::OptError;
 use crate::fuse::{FuseConfig, fuse_module_owned};
-use crate::inline_small_clone::{apply_subst_in_region_tree, push_child_regions, resolve_subst};
+use crate::inline_small_clone::{apply_subst_in_region_tree, resolve_subst};
 use crate::laws::compact::compact_module;
 use crate::laws::index::RewriteBatch;
 use crate::rec_fuse::{RecFuseConfig, optimize_rec_fuse};
@@ -22,7 +22,8 @@ use super::clone::{
     clone_func_body_detached, clone_region_nodes_full, collect_subtree_regions,
     topo_reorder_region_nodes,
 };
-use super::hoist::hoist_stream_producers_in_tree;
+use super::hoist::hoist_stream_producers_in_tree_with_sym;
+use super::hoist_set::theta_owns_builder_op;
 use super::simplify::simplify_region_tree;
 use super::sites::{FusionCluster, find_caller_fusion_clusters};
 use super::{CrossFnFuseConfig, CrossFnFuseResult, CrossFnFuseStats};
@@ -54,6 +55,7 @@ pub(super) fn lower_cross_function_fusions(
     for caller_fid in order {
         process_caller_fusions(
             &mut work,
+            interner,
             caller_fid,
             fa,
             cfg,
@@ -69,7 +71,6 @@ pub(super) fn lower_cross_function_fusions(
     }
 
     if stats.cross_fn_collections_fused == 0 {
-        drop(work);
         return Ok(CrossFnFuseResult {
             module: module.clone(),
             stats,
@@ -87,12 +88,10 @@ pub(super) fn lower_cross_function_fusions(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "orchestrates per-caller atomic cluster hoisting and queues downstream fallback candidates"
-)]
+#[expect(clippy::too_many_arguments, reason = "per-caller atomic hoisting")]
 fn process_caller_fusions(
     work: &mut ZirModule,
+    interner: &Interner,
     caller_fid: FuncId,
     fa: &mut FuncAnalysis,
     cfg: &CrossFnFuseConfig,
@@ -134,7 +133,15 @@ fn process_caller_fusions(
         }) else {
             break;
         };
-        if try_commit_hoisted_cluster(work, caller_fid, &cluster, fa, cfg, stats) {
+        if try_commit_hoisted_cluster_with_sym(
+            work,
+            (interner.get("notFound"), interner.get("empty")),
+            caller_fid,
+            &cluster,
+            fa,
+            cfg,
+            stats,
+        ) {
             caller_spent += cluster.estimated_growth;
             *module_growth += cluster.estimated_growth;
             failed_roots.clear();
@@ -156,8 +163,21 @@ fn process_caller_fusions(
     }
 }
 
+#[cfg(test)]
 pub(super) fn try_commit_hoisted_cluster(
     work: &mut ZirModule,
+    caller_fid: FuncId,
+    cluster: &FusionCluster,
+    fa: &mut FuncAnalysis,
+    cfg: &CrossFnFuseConfig,
+    stats: &mut CrossFnFuseStats,
+) -> bool {
+    try_commit_hoisted_cluster_with_sym(work, (None, None), caller_fid, cluster, fa, cfg, stats)
+}
+
+fn try_commit_hoisted_cluster_with_sym(
+    work: &mut ZirModule,
+    coll_syms: (Option<zed_intern::SymId>, Option<zed_intern::SymId>),
     caller_fid: FuncId,
     cluster: &FusionCluster,
     fa: &mut FuncAnalysis,
@@ -172,35 +192,34 @@ pub(super) fn try_commit_hoisted_cluster(
     else {
         return false;
     };
-    let hoist_stats = hoist_stream_producers_in_tree(
+    let hs = hoist_stream_producers_in_tree_with_sym(
         work,
         cand_body,
         cfg.enable_horizontal,
         cfg.enable_range_hoist,
         &fa.pure_body,
+        coll_syms,
     );
-    let post_builders = count_collection_producers(work, cand_body);
-    if post_builders >= pre_builders {
+    let post = count_collection_producers(work, cand_body);
+    let ms = hs.maps_eliminated + hs.sets_eliminated;
+    if post >= pre_builders && ms == 0 {
         return false;
     }
     if let Some(f) = work.funcs.get_mut(caller_fid) {
         f.body = cand_body;
     }
-    stats.cross_fn_collections_fused += 1;
-    stats.cross_fn_intermediate_arrays_eliminated +=
-        (pre_builders - post_builders).max(hoist_stats.intermediates_eliminated);
-    stats.inlined_calls += cluster.call_nodes.len();
-    stats.horizontal_fusions +=
-        usize::from(cluster.has_horizontal || hoist_stats.horizontal_fusions > 0);
-    stats.range_stream_hoists += hoist_stats.range_stream_hoists;
+    hs.record_into(
+        stats,
+        pre_builders,
+        post,
+        cluster.call_nodes.len(),
+        cluster.has_horizontal,
+    );
     refresh_func_summary(work, caller_fid, cfg, fa);
     true
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "packages clusters missed by direct hoisting for the single batched Weld/rec_fuse sweep"
-)]
+#[expect(clippy::too_many_arguments, reason = "queues Weld/rec_fuse fallback")]
 fn queue_remaining_fallback(
     work: &mut ZirModule,
     caller_fid: FuncId,
@@ -234,17 +253,14 @@ fn queue_remaining_fallback(
     let Some((cand_body, pre_builders)) = build_inlined_candidate(work, cur_body, &clusters) else {
         return;
     };
-    let growth: usize = clusters.iter().map(|c| c.estimated_growth).sum();
-    let call_count: usize = clusters.iter().map(|c| c.call_nodes.len()).sum();
-    let has_horizontal = clusters.iter().any(|c| c.has_horizontal);
-    *module_growth += growth;
+    *module_growth += clusters.iter().map(|c| c.estimated_growth).sum::<usize>();
     fallback_queue.push(FallbackCaller {
         caller_fid,
         cand_body,
         pre_builders,
         cluster_count: clusters.len(),
-        call_count,
-        has_horizontal,
+        call_count: clusters.iter().map(|c| c.call_nodes.len()).sum(),
+        has_horizontal: clusters.iter().any(|c| c.has_horizontal),
     });
 }
 
@@ -461,28 +477,4 @@ pub(super) fn count_collection_producers(module: &ZirModule, root: RegionId) -> 
         }
     }
     count
-}
-
-fn theta_owns_builder_op(module: &ZirModule, theta_body: RegionId) -> bool {
-    let mut work = vec![theta_body];
-    while let Some(rid) = work.pop() {
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        for &nid in &reg.nodes {
-            let Some(kind) = module.nodes.get(nid).map(|n| n.kind) else {
-                continue;
-            };
-            if matches!(
-                kind,
-                NodeKind::Prim(PrimOp::ArrayPush | PrimOp::MapSet | PrimOp::SetInsert)
-            ) {
-                return true;
-            }
-            if !matches!(kind, NodeKind::Theta { .. } | NodeKind::Lambda { .. }) {
-                push_child_regions(module, kind, &mut work);
-            }
-        }
-    }
-    false
 }

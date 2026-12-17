@@ -14,12 +14,20 @@ mod clone;
 mod hoist;
 mod hoist_consumer;
 mod hoist_emit;
+mod hoist_map;
+mod hoist_map_emit;
+mod hoist_map_match;
+mod hoist_map_pipe;
 mod hoist_parfold;
 mod hoist_parfold_emit;
 mod hoist_range;
+mod hoist_set;
 mod hoist_slice;
 mod hoist_zip;
 mod lower;
+#[cfg(test)]
+mod map_fuse_tests;
+mod map_key_injective;
 mod role_scan;
 mod simplify;
 mod sites;
@@ -152,6 +160,18 @@ pub struct CrossFnFuseStats {
     pub cross_fn_collections_fused: usize,
     /// Total intermediate collection allocations eliminated across committed fusions.
     pub cross_fn_intermediate_arrays_eliminated: usize,
+    /// Number of Law M1 point-query Map inversions applied (`MapGet`/`MapContains`).
+    pub map_point_query_fusions: usize,
+    /// Number of Law M2a/M2c injective-key Map stream/pipeline fusions applied.
+    pub map_injective_stream_fusions: usize,
+    /// Number of Law M2b duplicate-invariant / idempotent Map key folds applied.
+    pub map_idempotent_fusions: usize,
+    /// Number of Law M3 Set allocation elisions applied.
+    pub set_fusions: usize,
+    /// Total intermediate `Map` allocations eliminated across fused functions.
+    pub cross_fn_intermediate_maps_eliminated: usize,
+    /// Total intermediate `Set` allocations eliminated across fused functions.
+    pub cross_fn_intermediate_sets_eliminated: usize,
     /// Total producer/consumer direct call sites inlined into committed fusions.
     pub inlined_calls: usize,
     /// Subset of fusions performing horizontal multi-consumer fan-out sharing.
@@ -223,3 +243,16 @@ pub fn fuse_cross_function_collections(
     }
     lower_cross_function_fusions(module, interner, cfg, &mut fa)
 }
+
+#[cfg(test)]
+mod map_fuse_cov_a_tests;
+#[cfg(test)]
+mod map_fuse_cov_b_tests;
+#[cfg(test)]
+mod map_fuse_cov_c_tests;
+#[cfg(test)]
+mod map_fuse_cov_d_tests;
+#[cfg(test)]
+mod map_fuse_cov_e_tests;
+#[cfg(test)]
+mod map_fuse_cov_f_tests;

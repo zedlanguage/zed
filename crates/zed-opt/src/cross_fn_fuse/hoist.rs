@@ -13,19 +13,18 @@ use zed_zir::{
 use super::clone::{collect_subtree_regions, compute_subtree_uses, topo_reorder_region_nodes};
 use super::hoist_emit::rewrite_producer_with_consumers;
 pub(super) use super::hoist_emit::verify_linear_push_tree;
+use super::hoist_map::{MapFuseOutcome, try_hoist_map_producer};
 pub(super) use super::hoist_parfold::subtree_may_fail;
 use super::hoist_parfold::try_hoist_parfold_chain;
 use super::hoist_range::{collect_exclusive_consumers, scalarize_zero_based_for_ranges};
+use super::hoist_set::try_hoist_set_producer;
 use super::hoist_zip::try_deforest_indexable_producer;
 use super::simplify::simplify_region_tree;
+use zed_intern::SymId;
 
-#[derive(Default)]
-pub(super) struct HoistStats {
-    pub(super) intermediates_eliminated: usize,
-    pub(super) horizontal_fusions: usize,
-    pub(super) range_stream_hoists: usize,
-}
+pub(super) use super::hoist_map::HoistStats;
 
+#[derive(Clone, Copy)]
 pub(super) struct GuardedOuter {
     pub(super) gamma_nid: NodeId,
     pub(super) gamma_out_slot: usize,
@@ -83,12 +82,31 @@ pub(super) struct CountedStreamConsumer {
 
 /// Iteratively hoists non-escaping counted stream consumers into `ArrayPush`
 /// producers across `root`'s region tree and scalarizes `0..<n` `for` ranges.
+#[cfg(test)]
 pub(super) fn hoist_stream_producers_in_tree(
     module: &mut ZirModule,
     root: RegionId,
     enable_horizontal: bool,
     enable_range_hoist: bool,
     pure_funcs: &[bool],
+) -> HoistStats {
+    hoist_stream_producers_in_tree_with_sym(
+        module,
+        root,
+        enable_horizontal,
+        enable_range_hoist,
+        pure_funcs,
+        (None, None),
+    )
+}
+
+pub(super) fn hoist_stream_producers_in_tree_with_sym(
+    module: &mut ZirModule,
+    root: RegionId,
+    enable_horizontal: bool,
+    enable_range_hoist: bool,
+    pure_funcs: &[bool],
+    coll_syms: (Option<SymId>, Option<SymId>),
 ) -> HoistStats {
     let mut stats = HoistStats::default();
     if enable_range_hoist {
@@ -102,6 +120,7 @@ pub(super) fn hoist_stream_producers_in_tree(
             enable_horizontal,
             enable_range_hoist,
             pure_funcs,
+            coll_syms,
             &mut stats,
         ) {
             break;
@@ -120,6 +139,7 @@ fn try_hoist_one_in_tree(
     enable_horizontal: bool,
     enable_range_hoist: bool,
     pure_funcs: &[bool],
+    coll_syms: (Option<SymId>, Option<SymId>),
     stats: &mut HoistStats,
 ) -> bool {
     let regions = collect_subtree_regions(module, root);
@@ -131,6 +151,36 @@ fn try_hoist_one_in_tree(
             .map(|r| r.nodes.clone())
             .unwrap_or_default();
         for &nid in &nodes {
+            if let Some(outcome) = try_hoist_map_producer(
+                module, root, &regions, &uses, rid, nid, pure_funcs, coll_syms,
+            ) {
+                topo_reorder_region_nodes(module, rid);
+                stats.maps_eliminated += 1;
+                match outcome {
+                    MapFuseOutcome::PointQuery => stats.map_point_query_fusions += 1,
+                    MapFuseOutcome::InjectiveStream | MapFuseOutcome::Pipeline => {
+                        stats.map_injective_stream_fusions += 1
+                    }
+                    MapFuseOutcome::IdempotentFold => stats.map_idempotent_fusions += 1,
+                }
+                return true;
+            }
+            if try_hoist_set_producer(
+                module,
+                root,
+                &regions,
+                &uses,
+                (rid, nid),
+                pure_funcs,
+                coll_syms.1,
+            )
+            .is_some()
+            {
+                topo_reorder_region_nodes(module, rid);
+                stats.sets_eliminated += 1;
+                stats.set_fusions += 1;
+                return true;
+            }
             let Some(prod) = match_array_push_producer(module, &uses, rid, nid, pure_funcs) else {
                 continue;
             };

@@ -1,0 +1,152 @@
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/map_key_injective.rs Mirrors:
+//! crates/zed-opt/src/cross_fn_fuse/hoist_map.rs Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_match.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_emit.rs Mirrors:
+//! crates/zed-opt/src/cross_fn_fuse/hoist_map_pipe.rs Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_set.rs
+//!
+//! Pure-Zed lockstep mirror of Phase UMP-4 Algebraic Map & Set Cross-Function Fusion (Laws M1, M2a, M2b, M2c,
+//! M3) key injectivity prover, reduction algebra classifier, and outcome accounting.
+
+MAX_COLL_TREE_DEPTH = 10;
+
+MAX_KEY_EXPR_DEPTH = 8;
+
+PF_OP_ADD = 0;
+
+PF_OP_MUL = 1;
+
+PF_OP_MIN = 2;
+
+PF_OP_MAX = 3;
+
+PF_OP_BIT_AND = 4;
+
+PF_OP_BIT_OR = 5;
+
+PF_OP_BIT_XOR = 6;
+
+PF_OP_AND = 7;
+
+PF_OP_OR = 8;
+
+type KeyInjectivityProof = #none | #affineInt | #constructorTag | #disjointBranches;
+
+type MapFuseOutcome = #notFused | #pointQuery | #injectiveStream | #idempotentReduce | #setFusion;
+
+type ReductionAlgebra = #none | #assocComm | #assocCommIdempotent;
+
+type MapFuseStats = {
+  map_point_query_fusions: int,
+  map_injective_stream_fusions: int,
+  map_idempotent_fusions: int,
+  set_fusions: int,
+  maps_eliminated: int,
+  sets_eliminated: int,
+};
+
+map_fuse_stats_empty() -> MapFuseStats = {
+  map_point_query_fusions: 0,
+  map_injective_stream_fusions: 0,
+  map_idempotent_fusions: 0,
+  set_fusions: 0,
+  maps_eliminated: 0,
+  sets_eliminated: 0,
+};
+
+injectivity_is_proven(inj_proof: KeyInjectivityProof) -> bool = match inj_proof { #none -> false, _ -> true };
+
+prove_affine_key(
+  slope_nonzero: bool,
+  step_nonzero: bool,
+  has_remove: bool,
+  inserts_per_iter: int,
+) -> KeyInjectivityProof {
+  if slope_nonzero && step_nonzero && !has_remove && inserts_per_iter <= 1 { #affineInt } else { #none }
+}
+
+classify_pf_op_algebra(op_flag: int, is_int_or_unknown: bool) -> ReductionAlgebra {
+  if op_flag == PF_OP_MIN
+    || op_flag == PF_OP_MAX
+    || op_flag == PF_OP_BIT_AND
+    || op_flag == PF_OP_BIT_OR
+    || op_flag == PF_OP_AND
+    || op_flag == PF_OP_OR { #assocCommIdempotent } else if is_int_or_unknown
+    && (op_flag == PF_OP_ADD || op_flag == PF_OP_MUL || op_flag == PF_OP_BIT_XOR) { #assocComm } else {
+    #none
+  }
+}
+
+check_law_eligibility(
+  is_set: bool,
+  is_point_query: bool,
+  is_value_stream: bool,
+  has_remove: bool,
+  inj_proof: KeyInjectivityProof,
+  algebra: ReductionAlgebra,
+) -> MapFuseOutcome {
+  if is_set {
+    if is_point_query { #setFusion } else if !has_remove && injectivity_is_proven(inj_proof) {
+      #setFusion
+    } else if !has_remove && algebra == #assocCommIdempotent { #setFusion } else { #notFused }
+  } else if is_point_query { #pointQuery } else if has_remove { #notFused } else if injectivity_is_proven(
+    inj_proof,
+  )
+    && algebra != #none { #injectiveStream } else if !is_value_stream && algebra == #assocCommIdempotent {
+    #idempotentReduce
+  } else { #notFused }
+}
+
+record_map_outcome(stats: MapFuseStats, outcome: MapFuseOutcome) -> MapFuseStats = match outcome {
+  #notFused -> stats,
+  #pointQuery -> ({
+    map_point_query_fusions: stats.map_point_query_fusions + 1,
+    map_injective_stream_fusions: stats.map_injective_stream_fusions,
+    map_idempotent_fusions: stats.map_idempotent_fusions,
+    set_fusions: stats.set_fusions,
+    maps_eliminated: stats.maps_eliminated + 1,
+    sets_eliminated: stats.sets_eliminated,
+  }),
+  #injectiveStream -> ({
+    map_point_query_fusions: stats.map_point_query_fusions,
+    map_injective_stream_fusions: stats.map_injective_stream_fusions + 1,
+    map_idempotent_fusions: stats.map_idempotent_fusions,
+    set_fusions: stats.set_fusions,
+    maps_eliminated: stats.maps_eliminated + 1,
+    sets_eliminated: stats.sets_eliminated,
+  }),
+  #idempotentReduce -> ({
+    map_point_query_fusions: stats.map_point_query_fusions,
+    map_injective_stream_fusions: stats.map_injective_stream_fusions,
+    map_idempotent_fusions: stats.map_idempotent_fusions + 1,
+    set_fusions: stats.set_fusions,
+    maps_eliminated: stats.maps_eliminated + 1,
+    sets_eliminated: stats.sets_eliminated,
+  }),
+  #setFusion -> ({
+    map_point_query_fusions: stats.map_point_query_fusions,
+    map_injective_stream_fusions: stats.map_injective_stream_fusions,
+    map_idempotent_fusions: stats.map_idempotent_fusions,
+    set_fusions: stats.set_fusions + 1,
+    maps_eliminated: stats.maps_eliminated,
+    sets_eliminated: stats.sets_eliminated + 1,
+  }),
+};
+
+test_cross_fn_fuse_map() -> bool {
+  inj = prove_affine_key(true, true, false, 1);
+  alg_add = classify_pf_op_algebra(PF_OP_ADD, true);
+  alg_max = classify_pf_op_algebra(PF_OP_MAX, true);
+  o1 = check_law_eligibility(false, true, false, true, #none, #none);
+  o2 = check_law_eligibility(false, false, true, false, inj, alg_add);
+  o3 = check_law_eligibility(false, false, false, false, #none, alg_max);
+  o4 = check_law_eligibility(false, false, true, false, #none, alg_add);
+  o5 = check_law_eligibility(true, true, false, true, #none, #none);
+  s0 = map_fuse_stats_empty();
+  s1 = record_map_outcome(record_map_outcome(record_map_outcome(record_map_outcome(s0, o1), o2), o3), o5);
+  o1 == #pointQuery
+    && o2 == #injectiveStream
+    && o3 == #idempotentReduce
+    && o4 == #notFused
+    && o5 == #setFusion
+    && s1.maps_eliminated == 3
+    && s1.sets_eliminated == 1
+}

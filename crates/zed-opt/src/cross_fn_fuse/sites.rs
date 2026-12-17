@@ -447,7 +447,15 @@ fn classify_mid_use_in_region(
             | PrimOp::Discard
             | PrimOp::Group
             | PrimOp::PrefixScan
-            | PrimOp::ParFold,
+            | PrimOp::ParFold
+            | PrimOp::MapGet
+            | PrimOp::MapContains
+            | PrimOp::MapLen
+            | PrimOp::MapKeys
+            | PrimOp::MapValues
+            | PrimOp::SetContains
+            | PrimOp::SetLen
+            | PrimOp::SeqOrderedValues,
         ) if !s.child_hit && s.direct_hits == 1 && s.ins.first() == Some(&s.mid) => {
             *acc.fan_out += 1;
             true
@@ -460,7 +468,9 @@ fn classify_mid_use_in_region(
             body,
             arms,
             default_arm: None,
-        } if is_else_parfold_use(module, body, arms, s.mid) => {
+        } if is_else_parfold_use(module, body, arms, s.mid)
+            || super::hoist_map_match::is_else_map_get_use(module, body, arms, s.mid) =>
+        {
             *acc.fan_out += 1;
             true
         }
