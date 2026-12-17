@@ -1,0 +1,123 @@
+//! Consuming `O(1)` accessors that extract owned payloads from a semantic value in [ValArena].
+//!
+//! Mirrors: crates/zed-kernel/src/value_into.rs
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{
+  Closure,
+  FamilyEntry,
+  IntRange,
+  RecordEntry,
+  ValArena,
+  ValId,
+  ValNode,
+  int_range_open,
+  val_get,
+};
+
+import num.int.{Int, int_zero};
+
+import num.rat.{Rat, rat_zero};
+
+/// Replaces the slot at [id] in [va] with [replacement] in `O(1)` at Perceus `RC=1`.
+local replace_slot(va: ValArena, id: ValId, replacement: ValNode) -> ValArena {
+  nodes1 = va.nodes.set(id.raw, replacement) else #outOfBounds -> va.nodes;
+  ValArena(nodes: nodes1)
+}
+
+/// Moves the parameter list and captures out of [cl], returning `(extracted, emptied_with_same_body)`.
+take_closure(cl: Closure) -> (Closure, Closure) = (
+  Closure(params: cl.params, body: cl.body, captures: cl.captures),
+  Closure(params: [], body: cl.body, captures: []),
+);
+
+/// Extracts the exact integer payload from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_int(va: ValArena, id: ValId) -> #ok(ValArena, Int) | #err(ValArena, ValId) = match val_get(va, id) {
+  #int(n) -> #ok(replace_slot(va, id, #int(int_zero())), n),
+  _ -> #err(va, id),
+};
+
+/// Extracts the exact rational payload from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_rat(va: ValArena, id: ValId) -> #ok(ValArena, Rat) | #err(ValArena, ValId) = match val_get(va, id) {
+  #rat(r) -> #ok(replace_slot(va, id, #rat(rat_zero())), r),
+  _ -> #err(va, id),
+};
+
+/// Extracts the UTF-8 string payload from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_str(va: ValArena, id: ValId) -> #ok(ValArena, Utf8String) | #err(ValArena, ValId) = match val_get(
+  va,
+  id,
+) {
+  #str(s) -> #ok(replace_slot(va, id, #str("")), s),
+  _ -> #err(va, id),
+};
+
+/// Extracts the byte-sequence payload from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_bytes(va: ValArena, id: ValId) -> #ok(ValArena, [int]) | #err(ValArena, ValId) = match val_get(
+  va,
+  id,
+) {
+  #bytes(bs) -> #ok(replace_slot(va, id, #bytes([])), bs),
+  _ -> #err(va, id),
+};
+
+/// Extracts the tuple elements from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_tuple(va: ValArena, id: ValId) -> #ok(ValArena, [ValId]) | #err(ValArena, ValId) = match val_get(
+  va,
+  id,
+) {
+  #tuple(xs) -> #ok(replace_slot(va, id, #tuple([])), xs),
+  _ -> #err(va, id),
+};
+
+/// Extracts the keypath components from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_keypath(va: ValArena, id: ValId) -> #ok(ValArena, [ValId]) | #err(ValArena, ValId) = match val_get(
+  va,
+  id,
+) {
+  #keyPath(xs) -> #ok(replace_slot(va, id, #keyPath([])), xs),
+  _ -> #err(va, id),
+};
+
+/// Extracts the record fields from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_record(va: ValArena, id: ValId) -> #ok(ValArena, [RecordEntry])
+  | #err(ValArena, ValId) = match val_get(va, id) {
+  #record(fields) -> #ok(replace_slot(va, id, #record([])), fields),
+  _ -> #err(va, id),
+};
+
+/// Extracts the materialized family entries from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_family(va: ValArena, id: ValId) -> #ok(ValArena, [FamilyEntry])
+  | #err(ValArena, ValId) = match val_get(va, id) {
+  #family(entries) -> #ok(replace_slot(va, id, #family([])), entries),
+  _ -> #err(va, id),
+};
+
+/// Extracts the closure from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_closure(va: ValArena, id: ValId) -> #ok(ValArena, Closure) | #err(ValArena, ValId) = match val_get(
+  va,
+  id,
+) {
+  #closure(cl) -> {
+    (taken, emptied) = take_closure(cl);
+    #ok(replace_slot(va, id, #closure(emptied)), taken)
+  },
+  _ -> #err(va, id),
+};
+
+/// Extracts the integer range from [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_range(va: ValArena, id: ValId) -> #ok(ValArena, IntRange) | #err(ValArena, ValId) = match val_get(
+  va,
+  id,
+) {
+  #range(r) -> #ok(replace_slot(va, id, #range(int_range_open(int_zero()))), r),
+  _ -> #err(va, id),
+};
+
+/// Extracts `(name, payload)` from an atom at [id], or returns `#err(va, id)` unchanged on mismatch.
+val_into_atom(va: ValArena, id: ValId) -> #ok(ValArena, SymId, [ValId])
+  | #err(ValArena, ValId) = match val_get(va, id) {
+  #atom(name, payload) -> #ok(replace_slot(va, id, #atom(name, [])), name, payload),
+  _ -> #err(va, id),
+};

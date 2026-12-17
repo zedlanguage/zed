@@ -1,0 +1,110 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for `zir.memory_plan_arena_tree`.
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_gamma};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.memory_plan_arena_tree.{dsu_find, dsu_new, dsu_union, region_tree_build, region_tree_is_ancestor};
+
+local ub(res: ModuleBuilder | #err(_), fb: ModuleBuilder) -> ModuleBuilder = match res {
+  #err(_) -> fb,
+  b -> b,
+};
+
+local ufn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, -1, []), t -> t };
+
+local ureg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, []), t -> t };
+
+local unv(res: (ModuleBuilder, NodeId, ValueId) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  ValueId,
+) = match res { #err(_) -> (fb, -1, -1), t -> t };
+
+local unvs(res: (ModuleBuilder, NodeId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, []), t -> t };
+
+/// Builds a linear chain of [n] `#gamma` regions in a single function.
+local make_linear_module(n: int) -> ZirModule {
+  sp = span_synthetic();
+  intf = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, fid, r_fn, _ps) = ufn(builder_begin_function(b0, sym_id(1), [], true, sp), b0);
+  (b2, _nc, v0) = unv(builder_emit_const(b1, r_fn, #int(1), intf, sp), b1);
+  st = loop i {
+    initial .b = b2;
+    initial .last_v = v0;
+    while i < n;
+    (b3, br, _bp) = ureg(builder_create_region(b, #gammaBranch, []), b);
+    (b4, _nb, bv) = unv(builder_emit_const(b3, br, #int(i), intf, sp), b3);
+    b5 = ub(builder_set_region_results(b4, br, [bv]), b4);
+    (b6, _ng, outs) = unvs(builder_emit_gamma(b5, r_fn, last_v, [], [br], [intf], sp), b5);
+    b' = b6;
+    last_v' = outs[0] else #outOfBounds -> last_v;
+  };
+  bf = ub(builder_set_region_results(st.b, r_fn, [st.last_v]), st.b);
+  builder_finish(builder_set_entry(bf, fid))
+}
+
+/// `O(R + N)` scaling benchmark for `region_tree_build` over [n] regions.
+bench_alloc_region_tree_linear(n: int[0..]) -> int {
+  m = make_linear_module(n);
+  t = region_tree_build(m);
+  t.tin.len + if region_tree_is_ancestor(t, 0, t.tin.len - 1) { 1 } else { 0 }
+}
+
+/// `O(n alpha(n))` scaling benchmark for `dsu_new` + `dsu_union` + `dsu_find` over [n] elements.
+bench_alloc_dsu_linear(n: int[0..]) -> int {
+  d0 = dsu_new(n);
+  d1 = loop i {
+    initial .d = d0;
+    while i + 1 < n;
+    d' = dsu_union(d, i, i + 1);
+  }.d;
+  loop i {
+    initial .d = d1;
+    initial .acc = 0;
+    while i < n;
+    (d', r) = dsu_find(d, i);
+    acc' = acc + r;
+  }.acc
+}
+
+/// `O(1)` zero-allocation Euler-tour interval containment check (`tin_a <= tin_d && tout_d <= tout_a`).
+bench_o1_euler_interval_check(n: int[0..]) -> int {
+  tin_a = 0;
+  tout_a = 1024;
+  tin_d = n mod 512 + 1;
+  tout_d = tin_d + 1;
+  if tin_a <= tin_d && tout_d <= tout_a { 1 } else { 0 }
+}

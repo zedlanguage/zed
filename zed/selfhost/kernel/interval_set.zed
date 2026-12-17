@@ -1,5 +1,6 @@
-//! Canonical closed `i64` interval sets and `ZEDIS\x01\x00\x00` spec decoding. Mirrors:
-//! crates/zed-kernel/src/interval_set.rs
+//! Canonical closed `i64` interval sets and `ZEDIS\x01\x00\x00` spec decoding.
+//!
+//! Mirrors: crates/zed-kernel/src/interval_set.rs
 
 import kernel.error.{BuiltinAtoms, KernelError, ValRes};
 

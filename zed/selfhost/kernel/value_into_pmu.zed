@@ -1,0 +1,52 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for `kernel.value_into`, `kernel.pseq`,
+//! `kernel.interval_set`, and `kernel.reduce_exact`.
+
+import kernel.pseq.{EMPTY_SEQ, pseq_arena_new, pseq_build_from_vec, pseq_len};
+
+import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
+
+import kernel.value_into.{val_into_int};
+
+import kernel.value_types.{val_arena_new, val_i64};
+
+import num.float.{canon_f64_new};
+
+import num.int.{int_to_zed};
+
+/// `O(n)` scaling benchmark for `ValArena` allocation + consuming `val_into_int` extraction.
+bench_alloc_val_into_linear(n: int[0..]) -> int {
+  st = loop i {
+    initial .va = val_arena_new();
+    initial .acc = 0;
+    while i < n;
+    (va1, id) = val_i64(va, i);
+    (va', delta) = match val_into_int(va1, id) { #ok(ax, v) -> (ax, int_to_zed(v)), #err(ax, _) -> (ax, 0) };
+    acc' = acc + delta;
+  };
+  st.acc
+}
+
+/// `O(n)` scaling benchmark for bottom-up `pseq_build_from_vec` + `pseq_len` (chunk=8).
+bench_alloc_pseq_build_linear(n: int[0..]) -> int {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  (pa, root) = pseq_build_from_vec(pseq_arena_new(8), xs);
+  pseq_len(pa, root)
+}
+
+/// `O(n)` scaling benchmark for `exact_sum_push` + `exact_sum_finish`.
+bench_alloc_reduce_exact_linear(n: int[0..]) -> int {
+  one = canon_f64_new(1.0);
+  acc = loop i {
+    initial .s = exact_sum_new();
+    while i < n;
+    s' = exact_sum_push(s, one);
+  }.s;
+  exact_sum_finish(acc).bits
+}
+
+/// `O(1)` zero-allocation sentinel check.
+bench_o1_empty_seq_sentinel(n: int[0..]) -> int = if n >= 0 { EMPTY_SEQ } else { 0 };

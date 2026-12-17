@@ -1,0 +1,143 @@
+//! Unit tests and 4-way parity driver for `kernel.value_into`, `kernel.interval_set`, `kernel.pseq`, and
+//! `kernel.reduce_exact`.
+
+import intern.interner.{sym_id};
+
+import kernel.interval_set.{coalesce_kernel_intervals, kernel_intervals_contains};
+
+import kernel.pseq.{EMPTY_SEQ, pseq_build_from_vec, pseq_get, pseq_len, pvec_arena_new};
+
+import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
+
+import kernel.value_into.{
+  take_closure,
+  val_into_atom,
+  val_into_bytes,
+  val_into_closure,
+  val_into_family,
+  val_into_int,
+  val_into_keypath,
+  val_into_range,
+  val_into_rat,
+  val_into_record,
+  val_into_str,
+  val_into_tuple,
+};
+
+import kernel.value_types.{
+  ClosedI64,
+  Closure,
+  FamilyEntry,
+  RecordEntry,
+  int_range_closed,
+  term_id,
+  val_alloc,
+  val_arena_new,
+  val_atom_payload,
+  val_bool,
+  val_bytes,
+  val_closure,
+  val_get,
+  val_i64,
+  val_keypath,
+  val_range,
+  val_rat,
+  val_str,
+  val_tuple,
+};
+
+import num.float.{canon_f64_new};
+
+import num.int.{int_from_zed, int_to_zed};
+
+import num.rat.{rat_from_int};
+
+/// Verifies every `val_into_*` extractor consumes its slot and rejects mismatched variants.
+test_value_into_all_variants() -> bool {
+  a0 = val_arena_new();
+  (a1, id_i) = val_i64(a0, 42);
+  (a2, id_r) = val_rat(a1, rat_from_int(int_from_zed(7)));
+  (a3, id_s) = val_str(a2, "hello");
+  (a4, id_by) = val_bytes(a3, [1, 2, 3]);
+  (a5, id_t) = val_tuple(a4, [id_i]);
+  (a6, id_kp) = val_keypath(a5, [id_i]);
+  (a7, id_rec) = val_alloc(a6, #record([RecordEntry(key: sym_id(1), val: id_i)]));
+  (a8, id_fam) = val_alloc(a7, #family([FamilyEntry(key: id_i, val: id_i)]));
+  (a9, id_cl) = val_closure(a8, Closure(params: [sym_id(2)], body: term_id(3), captures: []));
+  (a10, id_rg) = val_range(a9, int_range_closed(int_from_zed(1), int_from_zed(5)));
+  (a11, id_at) = val_atom_payload(a10, sym_id(9), [id_i]);
+  (a12, id_b) = val_bool(a11, true);
+  // Mismatch check: extracting int from a bool slot returns `#err` and preserves the slot.
+  ok_mis = match val_into_int(a12, id_b) {
+    #err(ax, rid) -> rid.raw == id_b.raw && match val_get(ax, id_b) { #bool(bv) -> bv, _ -> false },
+    #ok(_, _) -> false,
+  };
+  (ok1, b1) = match val_into_int(a12, id_i) {
+    #ok(ax, n) -> (int_to_zed(n) == 42, ax),
+    #err(ax, _) -> (false, ax),
+  };
+  (ok2, b2) = match val_into_rat(b1, id_r) {
+    #ok(ax, r) -> (int_to_zed(r.num) == 7, ax),
+    #err(ax, _) -> (false, ax),
+  };
+  (ok3, b3) = match val_into_str(b2, id_s) {
+    #ok(ax, st) -> (st == "hello" && match val_get(ax, id_s) { #str(s0) -> s0 == "", _ -> false }, ax),
+    #err(ax, _) -> (false, ax),
+  };
+  (ok4, b4) = match val_into_bytes(b3, id_by) {
+    #ok(ax, bs) -> (bs.len == 3 && match val_get(ax, id_by) { #bytes(b0) -> b0.len == 0, _ -> false }, ax),
+    #err(ax, _) -> (false, ax),
+  };
+  (ok5, b5) = match val_into_tuple(b4, id_t) {
+    #ok(ax, ts) -> (ts.len == 1 && match val_get(ax, id_t) { #tuple(t0) -> t0.len == 0, _ -> false }, ax),
+    #err(ax, _) -> (false, ax),
+  };
+  (ok6, b6) = match val_into_keypath(b5, id_kp) {
+    #ok(ax, ks) -> (ks.len == 1, ax),
+    #err(ax, _) -> (false, ax),
+  };
+  (ok7, b7) = match val_into_record(b6, id_rec) {
+    #ok(ax, rs) -> (rs.len == 1, ax),
+    #err(ax, _) -> (false, ax),
+  };
+  (ok8, b8) = match val_into_family(b7, id_fam) {
+    #ok(ax, fs) -> (fs.len == 1, ax),
+    #err(ax, _) -> (false, ax),
+  };
+  (ok9, b9) = match val_into_closure(b8, id_cl) {
+    #ok(ax, cl) -> {
+      (taken, emptied) = take_closure(cl);
+      (taken.params.len == 1 && emptied.params.len == 0 && cl.body.raw == 3, ax)
+    },
+    #err(ax, _) -> (false, ax),
+  };
+  (ok10, b10) = match val_into_range(b9, id_rg) {
+    #ok(ax, rg) -> (rg.inclusive, ax),
+    #err(ax, _) -> (false, ax),
+  };
+  ok11 = match val_into_atom(b10, id_at) {
+    #ok(_ax, sym, ps) -> sym.raw == 9 && ps.len == 1,
+    #err(_, _) -> false,
+  };
+  ok_mis && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11
+} test { test_value_into_all_variants() -> true }
+
+/// Smoke-tests `interval_set`, `pseq`, and `reduce_exact`.
+test_kernel_neighbors_smoke() -> bool {
+  ivs = coalesce_kernel_intervals([ClosedI64(lo: 5, hi: 10), ClosedI64(lo: 1, hi: 6)]);
+  ok_iv = ivs.len == 1 && kernel_intervals_contains(ivs, 7) && !kernel_intervals_contains(ivs, 11);
+  (pa, root) = pseq_build_from_vec(pvec_arena_new(), [10, 20, 30, 40]);
+  ok_ps = root != EMPTY_SEQ
+    && pseq_len(pa, root) == 4
+    && match pseq_get(pa, root, 2) { #none -> false, v -> v == 30 };
+  acc = exact_sum_push(exact_sum_push(exact_sum_new(), canon_f64_new(1.25)), canon_f64_new(2.75));
+  ok_re = exact_sum_finish(acc).bits == canon_f64_new(4.0).bits;
+  ok_iv && ok_ps && ok_re
+} test { test_kernel_neighbors_smoke() -> true }
+
+/// Deterministic 4-way differential parity entry point.
+main() -> int {
+  a = if test_value_into_all_variants() { 1 } else { 0 };
+  b = if test_kernel_neighbors_smoke() { 2 } else { 0 };
+  a + b
+}

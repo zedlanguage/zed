@@ -1,7 +1,9 @@
 //! Exact 2176-bit IEEE-754 `f64` superaccumulator (`FoldPolicy::Exact`, Kulisch/Shewchuk).
 //!
-//! Mirrors `crates/zed-kernel/src/reduce_exact.rs` bit-for-bit using 68 unsigned 32-bit two's-complement
-//! limbs (`2176` bits == 34 `u64` limbs), where bit `0` represents `2^-1074`.
+//! Mirrors: crates/zed-kernel/src/reduce_exact.rs
+//!
+//! Bit-for-bit 68 unsigned 32-bit two's-complement limbs (`2176` bits == 34 `u64` limbs), bit `0` =
+//! `2^-1074`.
 
 import num.float.{
   CanonF64,

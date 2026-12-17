@@ -1,7 +1,7 @@
 //! Auto-total map literal `guarantee` synthesis, static `guarantee` preservation for `.set`/`.remove`, and
 //! flow-sensitive `in`/`.contains` narrowing (`zed/selfhost/check/coll_ops/map_guarantee.zed`).
 //!
-//! Mirrors: crates/zed-check/src/coll_ops/map_guarantee.rs
+//! Mirrors: crates/zed-check/src/coll_ops/map_guarantee.rs, crates/zed-check/src/coll_ops/const_map.rs
 
 import check.narrow_core.{NarrowCtx, apply_narrowed_type, resolve_single_var};
 

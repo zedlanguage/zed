@@ -1,6 +1,6 @@
-//! Arena-indexed persistent balanced AVL chunk-tree sequences (`zed/selfhost/kernel/pseq.zed`). Mirrors
-//! `crates/zed-kernel/src/pseq.rs` 1-to-1 (`PVec` chunk `32`, `PBytes` chunk `64`): `O(1)` len, `O(log n)`
-//! get/push/pop/set/concat/split/slice, `O(n)` build_from_vec/to_vec.
+//! Persistent balanced AVL chunk-tree sequences (`PVec` 32, `PBytes` 64, `O(log n)` ops).
+//!
+//! Mirrors: crates/zed-kernel/src/pseq.rs
 
 /// Empty persistent sequence sentinel handle (`u32::MAX`).
 EMPTY_SEQ = 4294967295;

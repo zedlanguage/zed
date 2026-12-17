@@ -1,0 +1,236 @@
+//! Unit tests and 4-way parity driver for `zir.memory_plan_arena_tree` and `verify.interproc_sroa_replay`.
+
+import ds.bitset.{bitset_contains};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.interproc_sroa_check.{InterprocSroaEntry, SroaAggShape};
+
+import verify.interproc_sroa_replay.{
+  build_module_index,
+  extract_const_scalar_key,
+  extract_shape_from_make,
+  is_valid_projection,
+  sroa_shape_eq,
+  validate_and_index_entries,
+  verify_arities,
+  verify_param_entries,
+  verify_return_entries,
+};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm};
+
+import zir.memory_plan_arena_tree.{dsu_find, dsu_new, dsu_union, region_tree_build, region_tree_is_ancestor};
+
+local ub(res: ModuleBuilder | #err(_), fb: ModuleBuilder) -> ModuleBuilder = match res {
+  #err(_) -> fb,
+  b -> b,
+};
+
+local ufn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, -1, []), t -> t };
+
+local ureg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, []), t -> t };
+
+local unv(res: (ModuleBuilder, NodeId, ValueId) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  ValueId,
+) = match res { #err(_) -> (fb, -1, -1), t -> t };
+
+local unvs(res: (ModuleBuilder, NodeId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, []), t -> t };
+
+/// Builds a module with nested `#theta -> #gamma` and `#elseHandle` to test `region_tree_build`.
+local build_nested_region_module() -> (ZirModule, RegionId, RegionId, RegionId, RegionId, RegionId) {
+  sp = span_synthetic();
+  intf = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, fid, r_fn, _ps) = ufn(builder_begin_function(b0, sym_id(1), [], true, sp), b0);
+  (b2, r_th, _tp) = ureg(builder_create_region(b1, #thetaBody, []), b1);
+  (b3, r_gm, _gp) = ureg(builder_create_region(b2, #gammaBranch, []), b2);
+  (b4, r_eb, _ep) = ureg(builder_create_region(b3, #elseBody, []), b3);
+  (b5, r_eh, _hp) = ureg(builder_create_region(b4, #elseHandler, []), b4);
+  (b6, _nc1, v1) = unv(builder_emit_const(b5, r_gm, #int(1), intf, sp), b5);
+  b7 = ub(builder_set_region_results(b6, r_gm, [v1]), b6);
+  (b8, _nc2, v2) = unv(builder_emit_const(b7, r_th, #int(0), intf, sp), b7);
+  (b9, _ng, g_outs) = unvs(builder_emit_gamma(b8, r_th, v2, [], [r_gm], [intf], sp), b8);
+  b10 = ub(builder_set_region_results(b9, r_th, g_outs), b9);
+  (b11, _nt, t_outs) = unvs(builder_emit_theta(b10, r_fn, r_th, [], [intf], sp), b10);
+  (b12, _nc3, v3) = unv(builder_emit_const(b11, r_eb, #int(2), intf, sp), b11);
+  b13 = ub(builder_set_region_results(b12, r_eb, [v3]), b12);
+  (b14, _nc4, v4) = unv(builder_emit_const(b13, r_eh, #int(3), intf, sp), b13);
+  b15 = ub(builder_set_region_results(b14, r_eh, [v4]), b14);
+  arm = ElseArm(atom: sym_id(9), handler: r_eh);
+  (b16, _neh, _eh_outs) = unvs(builder_emit_else_handle(b15, r_fn, r_eb, [arm], #none, [], [intf], sp), b15);
+  b17 = ub(builder_set_region_results(b16, r_fn, [t_outs[0] else #outOfBounds -> -1]), b16);
+  (builder_finish(builder_set_entry(b17, fid)), r_fn, r_th, r_gm, r_eb, r_eh)
+}
+
+/// Tests `region_tree_build` metadata and `O(1)` `region_tree_is_ancestor`.
+test_region_tree_nesting_and_ancestry() -> bool {
+  (m, r_fn, r_th, r_gm, r_eb, r_eh) = build_nested_region_module();
+  t = region_tree_build(m);
+  ok_depth = (t.depth[r_fn] else #outOfBounds -> -1) == 0
+    && (t.depth[r_th] else #outOfBounds -> -1) == 1
+    && (t.depth[r_gm] else #outOfBounds -> -1) == 2
+    && (t.depth[r_eb] else #outOfBounds -> -1) == 1
+    && (t.depth[r_eh] else #outOfBounds -> -1) == 1;
+  ok_theta = match t.nearest_theta[r_th] else #outOfBounds -> #none {
+    #some(rt) -> rt == r_th,
+    #none -> false,
+  }
+    && match t.nearest_theta[r_gm] else #outOfBounds -> #none { #some(rt) -> rt == r_th, #none -> false }
+    && (t.nearest_theta[r_fn] else #outOfBounds -> #some(0)) == #none
+    && !(t.in_par[r_gm] else #outOfBounds -> true)
+    && !(t.in_crypto[r_gm] else #outOfBounds -> true);
+  ok_anc = region_tree_is_ancestor(t, r_fn, r_gm)
+    && region_tree_is_ancestor(t, r_th, r_gm)
+    && region_tree_is_ancestor(t, r_gm, r_gm)
+    && region_tree_is_ancestor(t, r_fn, r_eh)
+    && !region_tree_is_ancestor(t, r_gm, r_th)
+    && !region_tree_is_ancestor(t, r_eb, r_gm)
+    && !region_tree_is_ancestor(t, -1, r_fn)
+    && !region_tree_is_ancestor(t, r_fn, 999);
+  ok_depth && ok_theta && ok_anc
+} test { test_region_tree_nesting_and_ancestry() -> true }
+
+/// Tests path-compressed union-by-rank `Dsu`.
+test_dsu_union_find() -> bool {
+  d0 = dsu_new(6);
+  d1 = dsu_union(dsu_union(d0, 0, 1), 1, 2);
+  d2 = dsu_union(d1, 3, 4);
+  (d3, r0) = dsu_find(d2, 0);
+  (d4, r2) = dsu_find(d3, 2);
+  (d5, r3) = dsu_find(d4, 3);
+  (d6, r4) = dsu_find(d5, 4);
+  (d7, r5) = dsu_find(d6, 5);
+  d8 = dsu_union(d7, 2, 4);
+  (_d9, ra) = dsu_find(d8, 0);
+  (_d10, rb) = dsu_find(d8, 3);
+  r0 == r2 && r3 == r4 && r0 != r3 && r5 != r0 && ra == rb
+} test { test_dsu_union_find() -> true }
+
+/// Builds a valid `(before, after)` pair for a private helper taking a 2-tuple parameter.
+local build_sroa_param_modules() -> (ZirModule, ZirModule, FuncId, ValueId, NodeId) {
+  sp = span_synthetic();
+  intf = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, hf, hb, hps) = ufn(builder_begin_function(b0, sym_id(10), [param_spec_new(intf)], false, sp), b0);
+  hp0 = hps[0] else #outOfBounds -> -1;
+  (b2, _ng0, f0) = unv(builder_emit_prim(b1, hb, #tupleGet(0), [hp0], intf, sp), b1);
+  b3 = ub(builder_set_region_results(b2, hb, [f0]), b2);
+  (b4, mf, mb, _mps) = ufn(builder_begin_function(b3, sym_id(12), [], true, sp), b3);
+  (b5, _nc0, c0) = unv(builder_emit_const(b4, mb, #int(7), intf, sp), b4);
+  (b6, _nc1, c1) = unv(builder_emit_const(b5, mb, #int(9), intf, sp), b5);
+  (b7, mk_n, tup) = unv(builder_emit_prim(b6, mb, #tupleMake, [c0, c1], intf, sp), b6);
+  (b8, _call_n, outs) = unvs(builder_emit_apply(b7, mb, #direct(hf), [tup], [intf], sp), b7);
+  b9 = ub(builder_set_region_results(b8, mb, outs), b8);
+  before = builder_finish(builder_set_entry(b9, mf));
+  a0 = builder_new();
+  (a1, _ahf, ahb, ahps) = ufn(
+    builder_begin_function(a0, sym_id(10), [param_spec_new(intf), param_spec_new(intf)], false, sp),
+    a0,
+  );
+  a2 = ub(builder_set_region_results(a1, ahb, [ahps[0] else #outOfBounds -> -1]), a1);
+  (a3, amf, amb, _amps) = ufn(builder_begin_function(a2, sym_id(12), [], true, sp), a2);
+  (a4, _ac0, av0) = unv(builder_emit_const(a3, amb, #int(7), intf, sp), a3);
+  a5 = ub(builder_set_region_results(a4, amb, [av0]), a4);
+  after = builder_finish(builder_set_entry(a5, amf));
+  (before, after, hf, c0, mk_n)
+}
+
+/// Tests `verify.interproc_sroa_replay` happy path + fail-closed negative controls.
+test_interproc_sroa_replay_accept_and_reject() -> bool {
+  (before, after, hf, c0, mk_n) = build_sroa_param_modules();
+  bi = build_module_index(before);
+  ai = build_module_index(after);
+  shape: SroaAggShape = #tupleShape(2);
+  e0 = InterprocSroaEntry(func: hf, kind: #paramSroa(0, shape));
+  entries = [e0];
+  ok_iso = !bitset_contains(bi.isolated, hf) && bitset_contains(bi.isolated, 1);
+  ok_key = match extract_const_scalar_key(before, c0) { #some(#intKey(v)) -> v == 7, _ -> false };
+  ok_mk = match extract_shape_from_make(before, mk_n) {
+    #some(sh) -> sroa_shape_eq(sh, shape),
+    #none -> false,
+  };
+  ok_proj = is_valid_projection(before, #prim(#tupleGet(0)), [0], 0, shape)
+    && !is_valid_projection(before, #prim(#tupleGet(2)), [0], 0, shape);
+  ok_idx = match validate_and_index_entries(before, after, bi, ai, entries) {
+    #ok(ix) -> ix.param_count == 1
+      && ix.return_count == 0
+      && match verify_arities(before, after, entries) { #ok -> true, #err(_) -> false }
+      && match verify_param_entries(before, bi, entries, ix.return_map) { #ok -> true, #err(_) -> false }
+      && match verify_return_entries(before, bi, entries, ix.param_map) { #ok -> true, #err(_) -> false },
+    #err(_) -> false,
+  };
+  // Negative control 1: isolated entry function must be rejected fail-closed.
+  bad_iso = match validate_and_index_entries(
+    before,
+    after,
+    bi,
+    ai,
+    [InterprocSroaEntry(func: 1, kind: #paramSroa(0, shape))],
+  ) {
+    #err(#isolationViolation(_, _)) -> true,
+    _ -> false,
+  };
+  // Negative control 2: duplicate/unsorted entries must be rejected fail-closed.
+  bad_dup = match validate_and_index_entries(before, after, bi, ai, [e0, e0]) {
+    #err(#invalidEntry(_, _)) -> true,
+    _ -> false,
+  };
+  // Negative control 3: arity mismatch against un-scalarized module must be rejected.
+  bad_arity = match verify_arities(before, before, entries) {
+    #err(#arityMismatch(_, _, _, _)) -> true,
+    _ -> false,
+  };
+  ok_iso && ok_key && ok_mk && ok_proj && ok_idx && bad_iso && bad_dup && bad_arity
+} test { test_interproc_sroa_replay_accept_and_reject() -> true }
+
+/// Deterministic 4-way differential parity entry point (`--interp == --opt off == --opt release == AOT ELF`).
+main() -> int {
+  a = if test_region_tree_nesting_and_ancestry() { 1 } else { 0 };
+  b = if test_dsu_union_find() { 2 } else { 0 };
+  c = if test_interproc_sroa_replay_accept_and_reject() { 4 } else { 0 };
+  a + b + c
+}

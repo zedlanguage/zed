@@ -1,6 +1,9 @@
 //! Layer-1 tiny-TCB certificate data model and canonical BLAKE3-256 framing for multi-carrier and codec
 //! fusion (`UMP-8G`).
 //!
+//! Mirrors: crates/zed-verify/src/carrier_codec_cert.rs, crates/zed-verify/src/carrier_codec_cert_check.rs,
+//! crates/zed-verify/src/carrier_codec_cert_index.rs
+//!
 //! Strictly TCB-isolated: depends only on `hash.*`, `intern.*`, and `zir.*` (zero dependency on `opt.*` or
 //! `codegen.*`). Commits pre-ZIR and post-ZIR structural digests, elided intermediate carrier buffers,
 //! left-to-right fallible error order, and `@fuel` accounting under `CARRIER_CODEC_CERT_TAG`.
