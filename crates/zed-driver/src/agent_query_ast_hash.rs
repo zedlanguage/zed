@@ -3,10 +3,55 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::{Digest, Domain, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param, Stmt, StmtId};
 use zed_syntax::format::format_type;
+
+#[derive(Default)]
+struct AlphaEnv {
+    len: usize,
+    slots: FastHashMap<SymId, usize>,
+    undo: Vec<(SymId, Option<usize>)>,
+}
+
+impl AlphaEnv {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, sym: SymId) {
+        let prev = self.slots.insert(sym, self.len);
+        self.undo.push((sym, prev));
+        self.len += 1;
+    }
+
+    fn extend(&mut self, syms: impl IntoIterator<Item = SymId>) {
+        for sym in syms {
+            self.push(sym);
+        }
+    }
+
+    fn truncate(&mut self, saved: usize) {
+        while self.len > saved {
+            self.len -= 1;
+            if let Some((sym, prev)) = self.undo.pop() {
+                match prev {
+                    Some(slot) => {
+                        self.slots.insert(sym, slot);
+                    }
+                    None => {
+                        self.slots.remove(&sym);
+                    }
+                }
+            }
+        }
+    }
+
+    fn lookup_debruijn(&self, sym: SymId) -> Option<usize> {
+        self.slots.get(&sym).map(|&slot| self.len - 1 - slot)
+    }
+}
 
 enum HashFrame {
     Expr(ExprId),
@@ -20,7 +65,7 @@ enum HashFrame {
 pub fn alpha_hash_ast_decl_iter(arena: &AstArena, decl_id: DeclId, interner: &Interner) -> Digest {
     let mut h = Hasher::new(Domain::Ast);
     h.write_str("alpha_ast_decl_v1");
-    let (mut env, mut work) = (Vec::new(), Vec::new());
+    let (mut env, mut work) = (AlphaEnv::default(), Vec::new());
     seed_decl_hash(arena, decl_id, interner, &mut h, &mut env, &mut work);
     while let Some(frame) = work.pop() {
         match frame {
@@ -40,7 +85,7 @@ fn seed_decl_hash(
     decl_id: DeclId,
     interner: &Interner,
     h: &mut Hasher,
-    env: &mut Vec<SymId>,
+    env: &mut AlphaEnv,
     work: &mut Vec<HashFrame>,
 ) {
     match arena.decl(decl_id) {
@@ -87,7 +132,7 @@ fn hash_params_and_ret(
     params: &[Param],
     ret_ty: Option<zed_syntax::ast::TypeId>,
     h: &mut Hasher,
-    env: &mut Vec<SymId>,
+    env: &mut AlphaEnv,
 ) {
     h.write_u64(params.len() as u64);
     for p in params {
@@ -146,11 +191,11 @@ fn hash_expr_step(
     eid: ExprId,
     interner: &Interner,
     h: &mut Hasher,
-    env: &[SymId],
+    env: &AlphaEnv,
     work: &mut Vec<HashFrame>,
 ) {
     match arena.expr(eid) {
-        Some(Expr::Name(sym)) => match env.iter().rev().position(|&b| b == *sym) {
+        Some(Expr::Name(sym)) => match env.lookup_debruijn(*sym) {
             Some(idx) => {
                 h.write_tag(0x30);
                 h.write_u64(idx as u64);
@@ -184,7 +229,7 @@ fn hash_expr_compound(
     expr: &Expr,
     interner: &Interner,
     h: &mut Hasher,
-    env: &[SymId],
+    env: &AlphaEnv,
     work: &mut Vec<HashFrame>,
 ) {
     match expr {

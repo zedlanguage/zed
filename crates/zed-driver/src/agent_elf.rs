@@ -171,7 +171,7 @@ fn parse_section_headers(
     shentsize: usize,
     shnum: usize,
 ) -> Result<Vec<SectionHdr>, DriverError> {
-    let total = shnum.saturating_mul(shentsize);
+    let total = shnum.checked_mul(shentsize).ok_or_else(elf_err)?;
     let end = shoff.checked_add(total).ok_or_else(elf_err)?;
     if end > bytes.len() {
         return Err(elf_err());
@@ -244,7 +244,10 @@ fn parse_symtab(
 }
 
 fn slice_section<'a>(bytes: &'a [u8], sec: &SectionHdr) -> Option<&'a [u8]> {
-    let len = usize::try_from(sec.size).unwrap_or(usize::MAX);
+    if sec.sh_type == SHT_NOBITS {
+        return None;
+    }
+    let len = usize::try_from(sec.size).ok()?;
     let end = sec.offset.checked_add(len)?;
     bytes.get(sec.offset..end)
 }

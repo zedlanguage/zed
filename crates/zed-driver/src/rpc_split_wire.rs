@@ -197,17 +197,28 @@ pub fn call_single_wired_rpc(
     payload: &str,
 ) -> Result<Result<String, u32>, DriverError> {
     let route_w = ctx.heap.alloc_rope_str_owned(route_id).map_err(rt_err)?;
-    let digest_w = ctx
-        .heap
-        .alloc_bytes_owned(client_digest.as_bytes())
-        .map_err(rt_err)?;
-    let payload_w = ctx.heap.alloc_rope_str_owned(payload).map_err(rt_err)?;
-    let resp_w = native_jit.call_rpc_owned(ctx, &route_w, &digest_w, &payload_w, true)?;
-    let result = decode_rpc_response_word(ctx, &resp_w);
-    for owned in [resp_w, payload_w, digest_w, route_w] {
-        release_rpc_word(ctx, owned)?;
+    let Ok(digest_w) = ctx.heap.alloc_bytes_owned(client_digest.as_bytes()) else {
+        let _ = ctx.heap.release(route_w);
+        return Err(DriverError::Runtime("rpc digest alloc failed".to_owned()));
+    };
+    let Ok(payload_w) = ctx.heap.alloc_rope_str_owned(payload) else {
+        let _ = (ctx.heap.release(digest_w), ctx.heap.release(route_w));
+        return Err(DriverError::Runtime("rpc payload alloc failed".to_owned()));
+    };
+    let (result, resp_opt) =
+        match native_jit.call_rpc_owned(ctx, &route_w, &digest_w, &payload_w, true) {
+            Ok(resp_w) => (decode_rpc_response_word(ctx, &resp_w), Some(resp_w)),
+            Err(e) => (Err(e.into()), None),
+        };
+    let rel_err = resp_opt
+        .into_iter()
+        .chain([payload_w, digest_w, route_w])
+        .filter_map(|w| release_rpc_word(ctx, w).err())
+        .next();
+    match rel_err {
+        Some(e) => result.and(Err(e)),
+        None => result,
     }
-    result
 }
 
 fn decode_rpc_response_word(

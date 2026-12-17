@@ -15,7 +15,7 @@ use zed_types::{CarrierMask, TypeId, is_subtype};
 use zed_zir::{ZirModule, alpha_hash_module_with_funcs};
 
 use crate::agent_handles::{DeclEntry, extract_decl_entries, unwrap_annotated};
-use crate::agent_query_ast_hash::alpha_hash_ast_decl_iter;
+pub use crate::agent_query_ast_hash::alpha_hash_ast_decl_iter;
 use crate::agent_query_render::{QueryHit, QueryMode, QueryOutput, sort_hits};
 use crate::pipeline::{CompileConfig, CompiledUnit, compile_source};
 use crate::{DriverError, MiddleEndLevel};

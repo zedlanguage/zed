@@ -192,6 +192,7 @@ pub(super) fn validate_single_route<'a>(
         || has_forbidden_wire_lit_chars(&r.route_id)
         || r.route_id.len() > usize::from(u16::MAX)
         || r.max_payload_bytes == 0
+        || r.max_payload_bytes > super::frame::MAX_RPC_WIRE_FRAME_BYTES
     {
         return Err(RpcSplitError::InvalidSpec {
             detail: format!(

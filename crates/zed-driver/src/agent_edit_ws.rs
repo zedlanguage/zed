@@ -6,9 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use zed_intern::Interner;
-use zed_resolve::{DefId, extract_all_imports_from_ast};
-use zed_span::FileId;
+use zed_resolve::DefId;
 use zed_syntax::ast::ExprId;
 
 use crate::agent_edit::{EditOp, EditOptions, EditOutput};
@@ -16,7 +14,10 @@ use crate::agent_edit_ops::{
     EditPlanCtx, plan_add_param, plan_rename, plan_replace_decl, select_decl_for_edit,
 };
 pub(crate) use crate::agent_edit_sel::{SibCaptureCheck, verify_sibling_rename_capture};
-use crate::agent_edit_sel::{build_callee_call_spans, build_ws_local_selected_map};
+use crate::agent_edit_sel::{
+    build_callee_call_spans, build_ws_local_selected_map, is_nested_package_path,
+    sibling_import_paths,
+};
 use crate::agent_edit_sib::{plan_sibling_add_param, plan_sibling_rename};
 use crate::agent_handles::{DeclEntry, extract_decl_entries};
 use crate::{
@@ -48,10 +49,11 @@ pub(crate) fn edit_package_file(
     let old_hash = hash_source_hex(&source);
     let expected = opts.expect_hash.trim().to_ascii_lowercase();
     if old_hash != expected {
-        return Err(DriverError::Runtime(format!(
+        let msg = format!(
             "hash mismatch for `{}`: expected {expected}, actual {old_hash}",
             path.display()
-        )));
+        );
+        return Err(DriverError::Runtime(msg));
     }
 
     let name = path.display().to_string();
@@ -412,30 +414,6 @@ fn ensure_valid_unit_path(
         .map_err(DriverError::Runtime)
 }
 
-fn sibling_import_paths(sib: &Path) -> Result<Vec<Vec<String>>, DriverError> {
-    let src = fs::read_to_string(sib).map_err(io_err)?;
-    let mut interner = Interner::new();
-    let p = zed_syntax::parse_module(FileId(0), &src, &mut interner);
-    let specs = extract_all_imports_from_ast(&p.arena, &p.top_decls);
-    let resolve = |s: &zed_resolve::ImportSpec| -> Vec<String> {
-        s.path
-            .iter()
-            .map(|&id| interner.resolve_or_empty(id).to_owned())
-            .collect()
-    };
-    Ok(specs.iter().map(resolve).collect())
-}
-
-fn is_nested_package_path(mut cur: Option<&Path>, canon_root: &Path) -> bool {
-    while let Some(d) = cur.filter(|&d| d != canon_root) {
-        if d.join("zed.manifest").is_file() {
-            return true;
-        }
-        cur = d.parent();
-    }
-    false
-}
-
 /// Matches siblings' dotted imports to `canon_target` by canonical path,
 /// skipping only `NotFound` targets and propagating other I/O errors.
 fn find_importing_siblings_by_canon(
@@ -478,19 +456,21 @@ pub(crate) fn find_importing_siblings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oracle::TempDirGuard;
 
     #[test]
     fn find_importing_siblings_and_discovery_errors() {
-        if let Ok(tmp) = TempDirGuard::new("agent_edit_ws_sib") {
-            let (t, a) = (tmp.dir.join("b.zed"), tmp.dir.join("a.zed"));
-            let _ = fs::write(&t, "f() -> int = 1;\n");
-            let _ = fs::write(&a, "import b.{f};\nmain() -> int = f();\n");
-            assert_eq!(
-                find_importing_siblings(&[t.clone(), a.clone()], &t, "b"),
-                vec![a]
-            );
-            assert!(discover_own_package_zed_files_checked(&t).is_err());
-        }
+        let Ok(tmp) = crate::oracle::TempDirGuard::new("agent_edit_ws_sib") else {
+            return;
+        };
+        let (t, a) = (tmp.dir.join("b.zed"), tmp.dir.join("a.zed"));
+        let _ = (
+            fs::write(&t, "f() -> int = 1;\n"),
+            fs::write(&a, "import b.{f};\nmain() -> int = f();\n"),
+        );
+        assert_eq!(
+            find_importing_siblings(&[t.clone(), a.clone()], &t, "b"),
+            vec![a]
+        );
+        assert!(discover_own_package_zed_files_checked(&t).is_err());
     }
 }

@@ -170,13 +170,16 @@ pub fn corpus_30_server_handler(
             Some(StoreValue::Int(s)) => *s,
             _ => 0,
         };
-        if cur_stock >= qty {
+        if qty >= 0
+            && let Some(new_stock) = cur_stock.checked_sub(qty)
+            && new_stock >= 0
+        {
             txn.put(
                 item.clone(),
                 StoreRow::new()
                     .with_col("item", StoreValue::Utf8(item.clone()))
                     .with_col("price", StoreValue::Int(price))
-                    .with_col("stock", StoreValue::Int(cur_stock - qty)),
+                    .with_col("stock", StoreValue::Int(new_stock)),
             );
             should_commit = true;
         }

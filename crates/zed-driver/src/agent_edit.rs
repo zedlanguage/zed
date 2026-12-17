@@ -196,8 +196,8 @@ pub fn render_edit(out: &EditOutput, json: bool) -> String {
         } else {
             "checked"
         };
-        let old_s = &out.old_hash[..out.old_hash.len().min(12)];
-        let new_s = &out.new_hash[..out.new_hash.len().min(12)];
+        let old_s = &out.old_hash[..out.old_hash.floor_char_boundary(out.old_hash.len().min(12))];
+        let new_s = &out.new_hash[..out.new_hash.floor_char_boundary(out.new_hash.len().min(12))];
         let _ = writeln!(
             s,
             "edit {} ({}, op={}, edits={}, hash={}->{}, errors={}, warnings={})",

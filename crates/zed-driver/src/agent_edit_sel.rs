@@ -426,3 +426,29 @@ pub(crate) fn ws_res_matches(
         Resolution::UnitQual(_) | Resolution::Error => false,
     }
 }
+
+pub(crate) fn sibling_import_paths(sib: &Path) -> Result<Vec<Vec<String>>, DriverError> {
+    let src = std::fs::read_to_string(sib).map_err(crate::io_err)?;
+    let mut interner = Interner::new();
+    let p = zed_syntax::parse_module(FileId(0), &src, &mut interner);
+    let specs = zed_resolve::extract_all_imports_from_ast(&p.arena, &p.top_decls);
+    Ok(specs
+        .iter()
+        .map(|s| {
+            s.path
+                .iter()
+                .map(|&id| interner.resolve_or_empty(id).to_owned())
+                .collect()
+        })
+        .collect())
+}
+
+pub(crate) fn is_nested_package_path(mut cur: Option<&Path>, canon_root: &Path) -> bool {
+    while let Some(d) = cur.filter(|&d| d != canon_root) {
+        if d.join("zed.manifest").is_file() {
+            return true;
+        }
+        cur = d.parent();
+    }
+    false
+}

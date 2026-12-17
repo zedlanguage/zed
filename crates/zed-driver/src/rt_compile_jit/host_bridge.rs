@@ -123,7 +123,10 @@ impl RtCompileHost for RtJitCompileHost {
         handle_id: u64,
         args: &[OwnedWord],
     ) -> Result<OwnedWord, u32> {
-        let Some(rec) = self.handles.get(handle_id as usize) else {
+        let Some(rec) = usize::try_from(handle_id)
+            .ok()
+            .and_then(|i| self.handles.get(i))
+        else {
             return Err(builtin_atom::TYPE_MISMATCH);
         };
         let Some(entry) = self.engine.jit_modules.get(&rec.key) else {
