@@ -179,3 +179,42 @@ pub(super) fn span_editable(span: Span, source: Option<&str>) -> bool {
         None => true,
     }
 }
+
+#[cfg(test)]
+mod cov_tests {
+    use crate::CheckInputs;
+    use crate::env::TypeEnv;
+    use crate::typed_holes::{CheckMode, check_expr_hole};
+    use zed_intern::Interner;
+    use zed_resolve::{DefId, PreludeConfig, resolve_unit};
+    use zed_span::{FileId, Span};
+    use zed_syntax::parse_module;
+
+    #[test]
+    fn typed_holes_prelude_cutoff_and_active_fn_fallback() {
+        let src = "a: int = 1;\nb: int = 2;\nfn_x() -> int = ?;\n";
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(0), src, &mut interner);
+        let pre = PreludeConfig::standard(&mut interner);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &pre);
+        let mut env = TypeEnv::new(&resolved, &mut interner);
+        env.intrinsic_config.trusted_prelude_start = Some(0);
+        let fn_def = DefId((resolved.defs.len() - 1) as u32);
+        env.active_fn_def = Some(fn_def);
+        env.holes.active_decl_name = None;
+        let inputs = CheckInputs {
+            ast: &parsed.arena,
+            resolved: &resolved,
+            interner: &interner,
+            source: Some(src),
+        };
+        let int_ty = env.arena.int_ty;
+        let _ = check_expr_hole(
+            &mut env,
+            &inputs,
+            CheckMode::Check(int_ty),
+            Span::synthetic(),
+        );
+        assert!(!env.into_typed_unit().typed_holes.is_empty());
+    }
+}

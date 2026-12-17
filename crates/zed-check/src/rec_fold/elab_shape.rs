@@ -470,3 +470,26 @@ fn classify_recv_atoms(
         .is_some_and(|rt| split_loose_atoms(arena, rt).1 != arena.never);
     (valid_tags, has_loose)
 }
+
+#[cfg(test)]
+mod cov_tests {
+    use super::*;
+    use zed_types::TypeArena;
+
+    #[test]
+    fn member_abort_oob_and_non_method_mapper_aborts_fail_closed() {
+        let mut arena = TypeArena::new();
+        let plan = RecFoldPlan {
+            target_def: Some(DefId(0)),
+            target_name: Some(SymId(0)),
+            scc_members: Vec::new(),
+            member_algs: Vec::new(),
+            result_ty: arena.int_ty,
+            structurally_terminating: true,
+            parallel_independent_children: false,
+            fused_from_map: None,
+            span: zed_span::Span::synthetic(),
+        };
+        assert!(!member_abort_needed(&mut arena, &plan, 99));
+    }
+}

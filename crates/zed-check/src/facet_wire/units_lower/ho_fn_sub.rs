@@ -353,3 +353,39 @@ pub(super) fn peel_ret_fn(mut ho: HoFnUnits, depth: u8) -> Option<HoFnUnits> {
 #[cfg(test)]
 #[path = "ho_fn_sub_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cov_tests {
+    use super::{HoFnUnits, HoParamUnit};
+
+    #[test]
+    fn ho_param_unit_fn_variant_has_units() {
+        let inner = HoFnUnits {
+            params: Vec::new(),
+            ret_scalar: None,
+            ret_tuple: None,
+            ret_fn: None,
+            has_units: true,
+            has_numeric: true,
+        };
+        assert!(HoParamUnit::Fn(Box::new(inner)).has_units());
+        let mut stack = Vec::new();
+        let e0 = zed_syntax::ast::ExprId(0);
+        assert!(super::super::ho_fn::push_join_children(
+            &zed_syntax::ast::Expr::Annotated {
+                annots: Vec::new(),
+                expr: e0,
+            },
+            &mut stack,
+        ));
+        assert!(super::super::ho_fn::push_join_children(
+            &zed_syntax::ast::Expr::If {
+                cond: e0,
+                then_branch: e0,
+                else_branch: None,
+            },
+            &mut stack,
+        ));
+        assert_eq!(stack.len(), 2);
+    }
+}

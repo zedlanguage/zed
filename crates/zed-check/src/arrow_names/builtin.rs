@@ -123,3 +123,71 @@ pub(crate) fn validate_and_reorder_builtin_method_args(
     }
     Ok(Some(reordered))
 }
+
+#[cfg(test)]
+mod cov_tests {
+    use crate::arrow_names::ArrowNameShape;
+    use crate::arrow_names::extract::{
+        finish_staged_bind_arrow_shape, propagate_staged_if_shape, set_expected_bind_ast_shape,
+    };
+    use crate::env::TypeEnv;
+    use crate::infer::CheckInputs;
+    use zed_intern::Interner;
+    use zed_resolve::{DefId, PreludeConfig, resolve_unit};
+    use zed_span::{FileId, Span};
+    use zed_syntax::ast::{Decl, Expr, ExprId};
+
+    #[test]
+    fn staged_bind_and_if_shape_helpers_cover_populated_maps() {
+        let src = "g: (a: int) -> int = (a: int) -> a;\npick(f: bool) = if f { g } else { g };\n";
+        let mut int = Interner::new();
+        let p = zed_syntax::parse_module(FileId(0), src, &mut int);
+        let pre = PreludeConfig::standard(&mut int);
+        let r = resolve_unit(&p.arena, &p.top_decls, &int, &pre);
+        let mut env = TypeEnv::new(&r, &mut int);
+        let sh = ArrowNameShape::Arrow {
+            param_names: Some(vec![int.intern("a")].into_boxed_slice()),
+            param_shapes: vec![ArrowNameShape::None].into_boxed_slice(),
+            ret_shape: Box::new(ArrowNameShape::None),
+        };
+        let inp = CheckInputs {
+            ast: &p.arena,
+            resolved: &r,
+            interner: &int,
+            source: Some(src),
+        };
+        let sp = Span::synthetic();
+        if let Some(Decl::Bind {
+            targets: t,
+            ty: Some(tid),
+            value: v,
+            ..
+        }) = p.arena.decl(p.top_decls[0])
+        {
+            env.arrow_shapes.ast_type_shapes.insert(*tid, sh.clone());
+            set_expected_bind_ast_shape(&mut env, Some(*tid), *v);
+            finish_staged_bind_arrow_shape(
+                &mut env,
+                &inp,
+                t,
+                Some(DefId(0)),
+                Some(*tid),
+                *v,
+                sp,
+                Some(sp),
+            );
+        }
+        for i in 0..p.arena.expr_count() {
+            let e = ExprId(i as u32);
+            if let Some(Expr::If {
+                then_branch: tb,
+                else_branch: eb,
+                ..
+            }) = p.arena.expr(e)
+            {
+                env.arrow_shapes.expr_shapes.insert(*tb, sh.clone());
+                propagate_staged_if_shape(&mut env, &inp, e, *tb, *eb, &[e], None);
+            }
+        }
+    }
+}

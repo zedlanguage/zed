@@ -16,8 +16,11 @@ use std::fmt;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BinOp, BindTarget, Expr, ExprId, Pat, PatId, Stmt, StmtId, UnaryOp,
+    AstArena, BinOp, BindTarget, Expr, ExprId, MatchArm, Pat, PatId, Stmt, StmtId, UnaryOp,
 };
+
+/// Maximum expression or pattern nesting depth evaluated by the checker.
+const MAX_EVAL_DEPTH: usize = 256;
 
 /// A value of the fragment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,12 +85,19 @@ impl<'a> Eval<'a> {
         }
         let base = self.env.len();
         self.env.extend(params.iter().map(|p| p.name).zip(args));
-        let out = self.eval(*body);
+        let out = self.eval(*body, 0);
         self.env.truncate(base);
         out
     }
 
-    fn eval(&mut self, e: ExprId) -> Result<Val<'a>, EvalErr> {
+    fn eval(&mut self, e: ExprId, depth: usize) -> Result<Val<'a>, EvalErr> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(self.outside(
+                e,
+                "expression nesting exceeds checker evaluation depth limit",
+            ));
+        }
+        let next = depth + 1;
         match self.ast.expr(e) {
             Some(Expr::Int(text)) => self.int(e, *text, false).map(Val::Int),
             Some(Expr::Bool(b)) => Ok(Val::Bool(*b)),
@@ -106,10 +116,10 @@ impl<'a> Eval<'a> {
                 }),
             Some(Expr::Tuple(xs)) => xs
                 .iter()
-                .map(|&x| self.eval(x))
+                .map(|&x| self.eval(x, next))
                 .collect::<Result<_, _>>()
                 .map(Val::Tuple),
-            Some(Expr::Unary { op, operand }) => match (op, self.eval(*operand)?) {
+            Some(Expr::Unary { op, operand }) => match (op, self.eval(*operand, next)?) {
                 (UnaryOp::Neg, Val::Int(i)) => i
                     .checked_neg()
                     .map(Val::Int)
@@ -117,7 +127,7 @@ impl<'a> Eval<'a> {
                 (UnaryOp::Not, Val::Bool(b)) => Ok(Val::Bool(!b)),
                 _ => Err(self.outside(e, "this operand has the wrong kind of value")),
             },
-            Some(Expr::Binary { op, lhs, rhs }) => self.binary(e, *op, *lhs, *rhs),
+            Some(Expr::Binary { op, lhs, rhs }) => self.binary(e, *op, *lhs, *rhs, next),
             Some(Expr::If {
                 cond,
                 then_branch,
@@ -126,41 +136,60 @@ impl<'a> Eval<'a> {
                 let Some(else_branch) = else_branch else {
                     return Err(self.outside(e, "an `if` here needs an `else`"));
                 };
-                match self.eval(*cond)? {
-                    Val::Bool(true) => self.eval(*then_branch),
-                    Val::Bool(false) => self.eval(*else_branch),
+                match self.eval(*cond, next)? {
+                    Val::Bool(true) => self.eval(*then_branch, next),
+                    Val::Bool(false) => self.eval(*else_branch, next),
                     _ => Err(self.outside(*cond, "an `if` condition must be a bool")),
                 }
             }
-            Some(Expr::Match { scrutinee, arms }) => {
-                let v = self.eval(*scrutinee)?;
-                for arm in arms {
-                    let base = self.env.len();
-                    let take = self.bind(arm.pat, &v)?
-                        && match arm.guard.map(|g| self.eval(g)).transpose()? {
-                            None | Some(Val::Bool(true)) => true,
-                            Some(Val::Bool(false)) => false,
-                            Some(_) => {
-                                return Err(self.outside(e, "a `match` guard must be a bool"));
-                            }
-                        };
-                    let out = take.then(|| self.eval(arm.body));
-                    self.env.truncate(base);
-                    if let Some(out) = out {
-                        return out;
-                    }
-                }
-                Err(self.outside(e, &format!("no arm of this `match` accepts `{v}`")))
-            }
+            Some(Expr::Match { scrutinee, arms }) => self.eval_match(e, *scrutinee, arms, next),
             Some(Expr::Block {
                 stmts,
                 tail: Some(tail),
-            }) => self.block(stmts, *tail),
+            }) => self.block(stmts, *tail, next),
             _ => Err(self.outside(e, "this expression is outside what the checker evaluates")),
         }
     }
 
-    fn block(&mut self, stmts: &[StmtId], tail: ExprId) -> Result<Val<'a>, EvalErr> {
+    fn eval_match(
+        &mut self,
+        e: ExprId,
+        scrutinee: ExprId,
+        arms: &[MatchArm],
+        depth: usize,
+    ) -> Result<Val<'a>, EvalErr> {
+        let v = self.eval(scrutinee, depth)?;
+        for arm in arms {
+            let base = self.env.len();
+            let take = match self.bind(arm.pat, &v, depth) {
+                Ok(true) => match arm.guard.map(|g| self.eval(g, depth)).transpose() {
+                    Ok(None | Some(Val::Bool(true))) => true,
+                    Ok(Some(Val::Bool(false))) => false,
+                    Ok(Some(_)) => {
+                        self.env.truncate(base);
+                        return Err(self.outside(e, "a `match` guard must be a bool"));
+                    }
+                    Err(err) => {
+                        self.env.truncate(base);
+                        return Err(err);
+                    }
+                },
+                Ok(false) => false,
+                Err(err) => {
+                    self.env.truncate(base);
+                    return Err(err);
+                }
+            };
+            let out = take.then(|| self.eval(arm.body, depth));
+            self.env.truncate(base);
+            if let Some(out) = out {
+                return out;
+            }
+        }
+        Err(self.outside(e, &format!("no arm of this `match` accepts `{v}`")))
+    }
+
+    fn block(&mut self, stmts: &[StmtId], tail: ExprId, depth: usize) -> Result<Val<'a>, EvalErr> {
         let base = self.env.len();
         for &s in stmts {
             let (Some(Stmt::Bind { targets, value, .. }), Some(span)) =
@@ -182,7 +211,7 @@ impl<'a> Eval<'a> {
                     false,
                 ));
             };
-            match self.eval(*value) {
+            match self.eval(*value, depth) {
                 Ok(v) => self.env.push((*n, v)),
                 Err(x) => {
                     self.env.truncate(base);
@@ -190,7 +219,7 @@ impl<'a> Eval<'a> {
                 }
             }
         }
-        let out = self.eval(tail);
+        let out = self.eval(tail, depth);
         self.env.truncate(base);
         out
     }
@@ -201,14 +230,15 @@ impl<'a> Eval<'a> {
         op: BinOp,
         lhs: ExprId,
         rhs: ExprId,
+        depth: usize,
     ) -> Result<Val<'a>, EvalErr> {
-        let l = self.eval(lhs)?;
+        let l = self.eval(lhs, depth)?;
         match (op, &l) {
             (BinOp::And, Val::Bool(false)) => return Ok(Val::Bool(false)),
             (BinOp::Or, Val::Bool(true)) => return Ok(Val::Bool(true)),
             _ => {}
         }
-        let r = self.eval(rhs)?;
+        let r = self.eval(rhs, depth)?;
         let v = match (op, l, r) {
             (BinOp::Eq, l, r) => Some(Val::Bool(l == r)),
             (BinOp::Ne, l, r) => Some(Val::Bool(l != r)),
@@ -236,7 +266,16 @@ impl<'a> Eval<'a> {
     }
 
     /// Matches `v` against `pat`, pushing its binders; `Ok(false)` on no match.
-    fn bind(&mut self, pat: PatId, v: &Val<'a>) -> Result<bool, EvalErr> {
+    fn bind(&mut self, pat: PatId, v: &Val<'a>, depth: usize) -> Result<bool, EvalErr> {
+        if depth >= MAX_EVAL_DEPTH {
+            let span = self.ast.pat_span(pat).unwrap_or_else(Span::synthetic);
+            return Err(err(
+                span,
+                "pattern nesting exceeds checker evaluation depth limit",
+                false,
+            ));
+        }
+        let next = depth + 1;
         match (self.ast.pat(pat), v) {
             (Some(Pat::Wild), _) => Ok(true),
             (Some(Pat::Name(s)), v) => {
@@ -262,9 +301,18 @@ impl<'a> Eval<'a> {
                 if ps.len() != xs.len() {
                     return Ok(false);
                 }
+                let base = self.env.len();
                 for (&p, x) in ps.iter().zip(xs) {
-                    if !self.bind(p, x)? {
-                        return Ok(false);
+                    match self.bind(p, x, next) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.env.truncate(base);
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            self.env.truncate(base);
+                            return Err(e);
+                        }
                     }
                 }
                 Ok(true)
@@ -272,10 +320,14 @@ impl<'a> Eval<'a> {
             (Some(Pat::Or(ps)), v) => {
                 for &p in ps {
                     let base = self.env.len();
-                    if self.bind(p, v)? {
-                        return Ok(true);
+                    match self.bind(p, v, next) {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => self.env.truncate(base),
+                        Err(e) => {
+                            self.env.truncate(base);
+                            return Err(e);
+                        }
                     }
-                    self.env.truncate(base);
                 }
                 Ok(false)
             }

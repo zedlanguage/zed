@@ -286,7 +286,7 @@ fn check_expr_against_expected(hc: &mut HoCheckCtx<'_, '_>, expr_id: ExprId, exp
 
 /// Pushes the branch/tail child expressions of expression joins (`@annot`, `block`, `if`,
 /// `match`, `else`) onto `stack`, returning `true` when `expr` was a join wrapper.
-fn push_join_children(expr: &Expr, stack: &mut Vec<ExprId>) -> bool {
+pub(super) fn push_join_children(expr: &Expr, stack: &mut Vec<ExprId>) -> bool {
     match expr {
         Expr::Annotated { expr, .. } => stack.push(*expr),
         Expr::Block { tail: Some(t), .. } => stack.push(*t),
