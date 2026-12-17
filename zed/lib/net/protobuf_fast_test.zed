@@ -1,0 +1,285 @@
+//! Unit & 4-way differential parity tests for Wolaz-inspired Protobuf & gRPC codec upgrades: 1-byte
+//! varint/tag fast paths, strict 5-byte tag decoder, unrolled fixed64, branchless packed-varint validator,
+//! lazy `ProtoFieldSpan`, single-pass reverse-buffer encoder, spec depth cap 100, unknown `19000..=19999`
+//! wire decode, and zero-alloc gRPC dispatch (`zed/lib/net/protobuf_fast_test.zed`).
+
+import formats.protobuf_wire.{
+  pbw_dec_fixed64,
+  pbw_decode_message,
+  pbw_decode_message_spec,
+  pbw_decode_packed_varints,
+  pbw_enc_fixed64_into,
+  pbw_encode_canonical,
+  pbw_encode_len_field,
+  pbw_encode_len_slice,
+  pbw_encode_packed_varints,
+  pbw_encode_varint_field,
+};
+
+import net.grpc.{
+  GRPC_INVALID_ARGUMENT,
+  GRPC_OK,
+  GrpcMessage,
+  GrpcProtoField,
+  GrpcRoute,
+  grpc_dispatch,
+  grpc_pb_decode_fields,
+  grpc_pb_find_field_span,
+  grpc_pb_fixed32_field,
+  grpc_pb_fixed64_field,
+  grpc_pb_varint_field,
+};
+
+import net.http_types.{http_str_bytes};
+
+import net.protobuf.{
+  ProtoFieldSpan,
+  ProtoTag,
+  ProtoVarint,
+  proto_count_packed_varints,
+  proto_decode_fixed64,
+  proto_decode_tag_strict,
+  proto_decode_varint,
+  proto_encode_fixed64,
+  proto_encode_len_field_into,
+  proto_encode_varint,
+  proto_encode_varint_field_into,
+  proto_field_span_packed,
+  proto_rev_bytes,
+  proto_rev_finish,
+  proto_rev_fixed32,
+  proto_rev_fixed64,
+  proto_rev_len_field,
+  proto_rev_len_header,
+  proto_rev_varint_field,
+  proto_scan_fields,
+  proto_scan_fields_spec,
+};
+
+local bytes_eq(a: [int], b: [int]) -> bool {
+  if a.len() != b.len() { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len() && ok;
+      ok' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+    }.ok
+  }
+}
+
+local nested_groups(depth: int) -> [int] {
+  open = loop i {
+    initial .acc: [int] = [];
+    while i < depth;
+    acc' = acc.push(0x0B);
+  }.acc;
+  loop i {
+    initial .acc = open;
+    while i < depth;
+    acc' = acc.push(0x0C);
+  }.acc
+}
+
+/// Tests 1-byte varint/tag fast path, strict 5-byte tag limits, and unknown 19000..=19999 wire decode.
+@test
+test_strict_tag_and_fast_paths() -> bool {
+  // 1-byte fast path tag (fnum=1, wt=0 -> 0x08) and varint (42)
+  t1 = proto_decode_tag_strict([0x08, 42], 0)
+    else (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> ProtoTag();
+  v1 = proto_decode_varint([0x08, 42], 1) else (#protoTruncated | #protoVarintOverflow) -> ProtoVarint();
+  // Unknown reserved field 19000 (tag = (19000<<3)|0 = 152000 -> [0xC0, 0xA3, 0x09]) allowed on wire decode
+  res_msg = [0xC0, 0xA3, 0x09, 0x01];
+  t_res = proto_decode_tag_strict(res_msg, 0)
+    else (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> ProtoTag();
+  // 5-byte max valid uint32 tag: fnum = 536870911, wt = 5 -> 0xFFFF_FFFD -> [0xFD, 0xFF, 0xFF, 0xFF, 0x0F]
+  t_max = proto_decode_tag_strict([0xFD, 0xFF, 0xFF, 0xFF, 0x0F], 0)
+    else (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> ProtoTag();
+  // 5th byte > 0x0F (0x10) must fail with #protoVarintOverflow (strict 32-bit tag!)
+  ovf_ok = match proto_decode_tag_strict([0x80, 0x80, 0x80, 0x80, 0x10], 0) {
+    #protoVarintOverflow -> true,
+    _ -> false,
+  };
+  // Wire type 6 must fail with #protoInvalidWireType
+  wt6_ok = match proto_decode_tag_strict([0x0E], 0) { #protoInvalidWireType -> true, _ -> false };
+  // Legacy proto_scan_fields rejects 19000, while proto_scan_fields_spec allows it
+  leg_rej = match proto_scan_fields(res_msg) { #protoInvalidTag -> true, _ -> false };
+  spec_ok = match proto_scan_fields_spec(res_msg) { 1 -> true, _ -> false };
+  t1.field_num == 1
+    && t1.wire_type == 0
+    && t1.next_off == 1
+    && v1.value == 42
+    && v1.next_off == 2
+    && t_res.field_num == 19000
+    && t_res.wire_type == 0
+    && t_max.field_num == 536870911
+    && t_max.wire_type == 5
+    && ovf_ok
+    && wt6_ok
+    && leg_rej
+    && spec_ok
+}
+
+/// Tests unrolled constant-shift fixed64 codecs in both `net.protobuf` and `formats.protobuf_wire`.
+@test
+test_unrolled_fixed64_parity() -> bool {
+  val = 0x7123_4567_89AB_CDEF;
+  b1 = proto_encode_fixed64(val);
+  b2 = pbw_enc_fixed64_into([], val);
+  d1 = proto_decode_fixed64(b1, 0) else #protoTruncated -> 0;
+  d2 = pbw_dec_fixed64(b2, 0) else #pbwTruncated -> 0;
+  bytes_eq(b1, b2) && d1 == val && d2 == val
+}
+
+/// Tests branchless `proto_count_packed_varints` and `proto_field_span_packed` on valid & adversarial slices.
+@test
+test_branchless_packed_varints() -> bool {
+  // [3, 270, 86942, 0, 127]
+  packed = [0x03, 0x8E, 0x02, 0x9E, 0xA7, 0x05, 0x00, 0x7F];
+  sp = proto_field_span_packed(packed, 0, packed.len())
+    else (#protoTruncated | #protoVarintOverflow) -> ProtoFieldSpan();
+  // Empty slice -> 0 elems
+  empty_ok = (proto_count_packed_varints(packed, 2, 0) else (#protoTruncated | #protoVarintOverflow) -> -1)
+    == 0;
+  // Truncated trailing continuation byte
+  trunc_ok = match proto_count_packed_varints([0x03, 0x8E], 0, 2) { #protoTruncated -> true, _ -> false };
+  // 10-byte valid max u64 (10th byte == 0x01)
+  max10 = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+  max_ok = (proto_count_packed_varints(max10, 0, 10) else (#protoTruncated | #protoVarintOverflow) -> -1)
+    == 1;
+  // 10th byte == 0x02 -> #protoVarintOverflow
+  ovf10 = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02];
+  ovf_ok = match proto_count_packed_varints(ovf10, 0, 10) { #protoVarintOverflow -> true, _ -> false };
+  sp.first_off == 0
+    && sp.end_off == 8
+    && sp.records == 1
+    && sp.elems == 5
+    && empty_ok
+    && trunc_ok
+    && max_ok
+    && ovf_ok
+}
+
+/// Tests single-pass reverse-buffer encoder (`proto_rev_*`) byte-for-byte parity on nested submessages.
+@test
+test_reverse_buffer_encoder_parity() -> bool {
+  // Forward build: outer { f1 = 300, f2 = sub { f1 = 150, f2 = "hi" }, f3 = fixed32(0x12345678), f4 = fixed64
+  // }
+  sub_fwd0 = proto_encode_varint_field_into([], 1, 150)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  sub_fwd = proto_encode_len_field_into(sub_fwd0, 2, [104, 105])
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  f0 = proto_encode_varint_field_into([], 1, 300)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  f1: [int] = proto_encode_len_field_into(f0, 2, sub_fwd)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  f2: [int] = grpc_pb_fixed32_field(3, 0x12345678)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  f3: [int] = grpc_pb_fixed64_field(4, 0x0102030405060708)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  fwd = loop i {
+    initial .acc = loop j {
+      initial .a = f1;
+      while j < f2.len();
+      a' = a.push(f2[j] else #outOfBounds -> 0);
+    }.a;
+    while i < f3.len();
+    acc' = acc.push(f3[i] else #outOfBounds -> 0);
+  }.acc;
+  // Reverse build in ONE buffer (fields emitted 4 -> 3 -> 2(nested!) -> 1, zero submessage temp buffers!)
+  r0 = proto_rev_fixed64([], 0x0102030405060708);
+  r1 = proto_rev_bytes(r0, [33]);
+  r2 = proto_rev_fixed32(r1, 0x12345678);
+  r3 = proto_rev_bytes(r2, [29]);
+  mark = r3.len();
+  r4 = proto_rev_len_field(r3, 2, [104, 105])
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  r5 = proto_rev_varint_field(r4, 1, 150)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  r6 = proto_rev_len_header(r5, 2, r5.len() - mark)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  r7 = proto_rev_varint_field(r6, 1, 300)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  rev_out = proto_rev_finish(r7);
+  bytes_eq(fwd, rev_out)
+}
+
+/// Tests spec depth cap 100 pass / depth 101 fail-closed & legacy depth 64 pass / 65 fail-closed.
+@test
+test_depth_caps_and_groups() -> bool {
+  g64 = nested_groups(64);
+  g65 = nested_groups(65);
+  g100 = nested_groups(100);
+  g101 = nested_groups(101);
+  ok_leg64 = match proto_scan_fields(g64) { 1 -> true, _ -> false };
+  ok_leg65 = match proto_scan_fields(g65) { #protoDepthExceeded -> true, _ -> false };
+  ok_spec100 = match proto_scan_fields_spec(g100) { 1 -> true, _ -> false };
+  ok_spec101 = match proto_scan_fields_spec(g101) { #protoDepthExceeded -> true, _ -> false };
+  ok_pbw65 = match pbw_decode_message(g65, 16) { #pbwLimitExceeded -> true, _ -> false };
+  ok_pbw100 = match pbw_decode_message_spec(g100, 16) {
+    (#pbwTruncated | #pbwInvalidTag | #pbwInvalidWireType | #pbwVarintOverflow | #pbwLimitExceeded) -> false,
+    fl -> fl.count == 1,
+  };
+  ok_pbw101 = match pbw_decode_message_spec(g101, 16) { #pbwLimitExceeded -> true, _ -> false };
+  ok_leg64 && ok_leg65 && ok_spec100 && ok_spec101 && ok_pbw65 && ok_pbw100 && ok_pbw101
+}
+
+/// Tests zero-copy `grpc_pb_find_field_span` and single-pass `grpc_dispatch` with groups & unknown 19000.
+@test
+test_grpc_zero_alloc_dispatch_and_spans() -> bool {
+  // Build a Sum message with unknown field 19000, a nested group, and two field-1 varints (10 + 32 = 42)
+  m0 = [0xC0, 0xA3, 0x09, 0x07, 0x13, 0x10, 0x05, 0x14];
+  m1 = proto_encode_varint_field_into(m0, 1, 10)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  m2 = proto_encode_varint_field_into(m1, 1, 32)
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  // Packed field 5: [3, 270, 86942]
+  m3: [int] = pbw_encode_packed_varints(m2, 5, [3, 270, 86942])
+    else (#pbwInvalidTag | #pbwVarintOverflow) -> [];
+  sp1 = grpc_pb_find_field_span(m3, 1, false)
+    else (#protoTruncated
+    | #protoInvalidTag
+    | #protoInvalidWireType
+    | #protoVarintOverflow
+    | #protoDepthExceeded) -> ProtoFieldSpan();
+  sp5 = grpc_pb_find_field_span(m3, 5, true)
+    else (#protoTruncated
+    | #protoInvalidTag
+    | #protoInvalidWireType
+    | #protoVarintOverflow
+    | #protoDepthExceeded) -> ProtoFieldSpan();
+  // Dispatch Sum RPC (zero-alloc fold)
+  sum_out = grpc_dispatch(
+    GrpcRoute(service: http_str_bytes("ArenaService"), method: http_str_bytes("Sum")),
+    [GrpcMessage(payload: m3)],
+  );
+  sum_resp = sum_out.responses[0] else #outOfBounds -> [];
+  sum_flds: [GrpcProtoField] = grpc_pb_decode_fields(sum_resp)
+    else (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+  sum_val = (sum_flds[0] else #outOfBounds -> GrpcProtoField()).int_val;
+  // Depth 101 group in Sum RPC must fail closed with GRPC_INVALID_ARGUMENT
+  bad_out = grpc_dispatch(
+    GrpcRoute(service: http_str_bytes("ArenaService"), method: http_str_bytes("Sum")),
+    [GrpcMessage(payload: nested_groups(101))],
+  );
+  // Zero-copy pbw_encode_len_slice parity
+  sl_a = pbw_encode_len_slice([], 2, m3, 8, 4) else (#pbwInvalidTag | #pbwVarintOverflow) -> [];
+  sl_b = pbw_encode_len_field([], 2, m3.slice(8, 12)) else (#pbwInvalidTag | #pbwVarintOverflow) -> [];
+  sp1.records == 2
+    && sp1.elems == 2
+    && sp5.records == 1
+    && sp5.elems == 3
+    && sum_out.status == GRPC_OK
+    && sum_val == 42
+    && bad_out.status == GRPC_INVALID_ARGUMENT
+    && bytes_eq(sl_a, sl_b)
+}
+
+/// Aggregate parity entrypoint returning 100 when all 6 suites pass.
+main() -> int {
+  ok = test_strict_tag_and_fast_paths()
+    && test_unrolled_fixed64_parity()
+    && test_branchless_packed_varints()
+    && test_reverse_buffer_encoder_parity()
+    && test_depth_caps_and_groups()
+    && test_grpc_zero_alloc_dispatch_and_spans();
+  if ok { 100 } else { 0 }
+}

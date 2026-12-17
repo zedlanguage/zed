@@ -1,6 +1,6 @@
-//! gRPC over HTTP/2 5-byte length-prefixed framing, Protobuf typed field codec (reusing `net.protobuf`),
-//! unary & streaming RPC dispatcher, and `grpc-status` HTTP/2 trailers (`zed/lib/net/grpc.zed`,
-//! `PortCaps = []`).
+//! gRPC over HTTP/2 5-byte length-prefixed framing, zero-copy Protobuf field span & single-pass wire folding
+//! (reusing `net.protobuf`), unary & streaming RPC dispatcher, and `grpc-status` HTTP/2 trailers
+//! (`zed/lib/net/grpc.zed`, `PortCaps = []`).
 
 import net.http2.{H2Conn, H2RespFramesOut, h2_encode_response};
 
@@ -15,17 +15,22 @@ import net.http_types.{
 };
 
 import net.protobuf.{
+  PROTO_SPEC_MAX_DEPTH,
+  ProtoFieldSpan,
+  proto_count_packed_varints,
   proto_decode_fixed32,
   proto_decode_fixed64,
-  proto_decode_varint,
-  proto_encode_fixed32,
-  proto_encode_fixed64,
-  proto_encode_len_field,
-  proto_encode_varint,
+  proto_decode_tag_strict,
+  proto_decode_varint_tagged,
+  proto_encode_fixed32_into,
+  proto_encode_fixed64_into,
+  proto_encode_len_field_into,
+  proto_encode_varint_field_into,
+  proto_encode_varint_into,
   proto_make_tag,
+  proto_skip_group_depth,
 };
 
-/// Canonical gRPC status codes.
 GRPC_OK = 0;
 
 GRPC_INVALID_ARGUMENT = 3;
@@ -38,13 +43,11 @@ GRPC_UNIMPLEMENTED = 12;
 
 GRPC_INTERNAL = 13;
 
-/// Single decoded gRPC length-prefixed message frame.
 struct GrpcMessage { compressed: bool = false, payload: [int] = [] }
 
-/// Decoded gRPC message paired with next byte offset [next_off].
 struct GrpcFrameOut { msg: GrpcMessage, next_off: int = 0 }
 
-/// Decoded Protobuf wire field (`wire_type`: `0=varint, 1=fixed64, 2=len-delim, 5=fixed32`).
+/// Decoded Protobuf wire field (`wire_type`: `0=varint, 1=fixed64, 2=len-delim, 3=group, 5=fixed32`).
 struct GrpcProtoField {
   field_num: int = 0,
   wire_type: int = 0,
@@ -53,24 +56,31 @@ struct GrpcProtoField {
   bytes_len: int = 0,
 }
 
-/// Parsed gRPC `:path` route (`/<service>/<method>`).
 struct GrpcRoute { service: [int] = [], method: [int] = [] }
 
-/// RPC dispatch outcome carrying gRPC [status], optional [message], and 0+ response [responses].
 struct GrpcDispatchOut { status: int = 0, message: [int] = [], responses: [[int]] = [] }
+
+local gb(buf: [int], i: int) -> int = bitAnd(buf[i] else #outOfBounds -> 0, 255);
+
+local grpc_err(st: int, msg: Utf8String) -> GrpcDispatchOut = GrpcDispatchOut(
+  status: st,
+  message: http_str_bytes(msg),
+);
 
 /// Encodes one 5-byte length-prefixed gRPC frame (`compressed_flag + u32be length + payload`).
 grpc_encode_frame(compressed: bool, payload: [int], max_msg_bytes: int) -> [int] | #grpcResourceExhausted {
   n = payload.len;
   if n > max_msg_bytes || n > 2147483647 { #grpcResourceExhausted } else {
-    hdr = [
-      if compressed then 1 else 0,
-      bitAnd(shr(n, 24), 255),
-      bitAnd(shr(n, 16), 255),
-      bitAnd(shr(n, 8), 255),
-      bitAnd(n, 255),
-    ];
-    http_append_bytes(hdr, payload)
+    http_append_bytes(
+      [
+        if compressed then 1 else 0,
+        bitAnd(shr(n, 24), 255),
+        bitAnd(shr(n, 16), 255),
+        bitAnd(shr(n, 8), 255),
+        bitAnd(n, 255),
+      ],
+      payload,
+    )
   }
 }
 
@@ -80,11 +90,11 @@ grpc_decode_frame(buf: [int], off: int, max_msg_bytes: int) -> GrpcFrameOut
   | #grpcInternal
   | #grpcResourceExhausted {
   if off < 0 || off + 5 > buf.len { #incomplete } else {
-    flag = bitAnd(buf[off] else #outOfBounds -> 0, 255);
-    mlen = shl(bitAnd(buf[off + 1] else #outOfBounds -> 0, 255), 24)
-      + shl(bitAnd(buf[off + 2] else #outOfBounds -> 0, 255), 16)
-      + shl(bitAnd(buf[off + 3] else #outOfBounds -> 0, 255), 8)
-      + bitAnd(buf[off + 4] else #outOfBounds -> 0, 255);
+    flag = gb(buf, off);
+    mlen = shl(gb(buf, off + 1), 24)
+      + shl(gb(buf, off + 2), 16)
+      + shl(gb(buf, off + 3), 8)
+      + gb(buf, off + 4);
     if flag != 0 && flag != 1 { #grpcInternal } else if mlen > max_msg_bytes {
       #grpcResourceExhausted
     } else if mlen > buf.len - off - 5 { #incomplete } else {
@@ -106,21 +116,15 @@ grpc_decode_stream(buf: [int], max_msg_bytes: int) -> [GrpcMessage]
     initial .out: [GrpcMessage] = [];
     initial .err = 0;
     while pos < buf.len && err == 0;
-    match grpc_decode_frame(buf, pos, max_msg_bytes) {
-      #incomplete -> {
-        err' = 1;
-      },
-      #grpcInternal -> {
-        err' = 2;
-      },
-      #grpcResourceExhausted -> {
-        err' = 3;
-      },
-      fo -> {
-        out' = out.push(fo.msg);
-        pos' = fo.next_off;
-      },
+    (nout, np, ne) = match grpc_decode_frame(buf, pos, max_msg_bytes) {
+      #incomplete -> (out, pos, 1),
+      #grpcInternal -> (out, pos, 2),
+      #grpcResourceExhausted -> (out, pos, 3),
+      fo -> (out.push(fo.msg), fo.next_off, 0),
     };
+    out' = nout;
+    pos' = np;
+    err' = ne;
   };
   match lp.err { 1 -> #incomplete, 2 -> #grpcInternal, 3 -> #grpcResourceExhausted, _ -> lp.out }
 }
@@ -129,93 +133,111 @@ grpc_decode_stream(buf: [int], max_msg_bytes: int) -> [GrpcMessage]
 grpc_pb_varint_field(field_num: int, val: int) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
-  | #protoVarintOverflow {
-  match proto_make_tag(field_num, 0) {
-    #protoInvalidTag -> #protoInvalidTag,
-    #protoInvalidWireType -> #protoInvalidWireType,
-    tag -> match proto_encode_varint(tag) {
-      #protoVarintOverflow -> #protoVarintOverflow,
-      tb -> match proto_encode_varint(val) {
-        #protoVarintOverflow -> #protoVarintOverflow,
-        vb -> http_append_bytes(tb, vb),
-      },
-    },
-  }
-}
+  | #protoVarintOverflow = proto_encode_varint_field_into([], field_num, val);
 
-/// Encodes a Protobuf `fixed32` field (`wire_type = 5`) for [field_num] and 32-bit [val].
-grpc_pb_fixed32_field(field_num: int, val: int) -> [int]
+local grpc_pb_fixed_field(field_num: int, wt: int, val: int) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
-  | #protoVarintOverflow {
-  match proto_make_tag(field_num, 5) {
-    #protoInvalidTag -> #protoInvalidTag,
-    #protoInvalidWireType -> #protoInvalidWireType,
-    tag -> match proto_encode_varint(tag) {
-      #protoVarintOverflow -> #protoVarintOverflow,
-      tb -> http_append_bytes(tb, proto_encode_fixed32(val)),
-    },
-  }
-}
+  | #protoVarintOverflow = match proto_make_tag(field_num, wt) {
+  #protoInvalidTag -> #protoInvalidTag,
+  #protoInvalidWireType -> #protoInvalidWireType,
+  tag -> match proto_encode_varint_into([], tag) {
+    #protoVarintOverflow -> #protoVarintOverflow,
+    tb -> if wt == 5 { proto_encode_fixed32_into(tb, val) } else { proto_encode_fixed64_into(tb, val) },
+  },
+};
 
-/// Encodes a Protobuf `fixed64` field (`wire_type = 1`) for [field_num] and 64-bit [val].
-grpc_pb_fixed64_field(field_num: int, val: int) -> [int]
+grpc_pb_fixed32_field(f: int, v: int) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
-  | #protoVarintOverflow {
-  match proto_make_tag(field_num, 1) {
-    #protoInvalidTag -> #protoInvalidTag,
-    #protoInvalidWireType -> #protoInvalidWireType,
-    tag -> match proto_encode_varint(tag) {
-      #protoVarintOverflow -> #protoVarintOverflow,
-      tb -> http_append_bytes(tb, proto_encode_fixed64(val)),
+  | #protoVarintOverflow = grpc_pb_fixed_field(f, 5, v);
+
+grpc_pb_fixed64_field(f: int, v: int) -> [int]
+  | #protoInvalidTag
+  | #protoInvalidWireType
+  | #protoVarintOverflow = grpc_pb_fixed_field(f, 1, v);
+
+local pb_skip_val(buf: [int], wt: int, fnum: int, pos: int) -> (int, int) {
+  n = buf.len;
+  match wt {
+    0 -> {
+      vv = proto_decode_varint_tagged(buf, pos);
+      if vv.next_off < 0 then (pos, if vv.next_off == -1 then 1 else 4) else (vv.next_off, 0)
     },
+    (1 | 5) -> {
+      w = if wt == 1 then 8 else 4;
+      if pos + w > n then (pos, 1) else (pos + w, 0)
+    },
+    2 -> {
+      lv = proto_decode_varint_tagged(buf, pos);
+      if lv.next_off < 0 then (pos, if lv.next_off == -1 then 1 else 4) else if lv.value < 0
+        || lv.value > n - lv.next_off then (pos, 1) else (lv.next_off + lv.value, 0)
+    },
+    3 -> {
+      gr = proto_skip_group_depth(buf, pos, fnum, n, PROTO_SPEC_MAX_DEPTH, true);
+      (gr.next, gr.e)
+    },
+    4 -> (pos, 2),
+    _ -> (pos, 3),
   }
 }
 
-/// Decodes one Protobuf field starting at [pos] in [buf].
+local gp_f(f: int, w: int, iv: int, bo: int, bl: int) -> GrpcProtoField = GrpcProtoField(
+  field_num: f,
+  wire_type: w,
+  int_val: iv,
+  bytes_off: bo,
+  bytes_len: bl,
+);
+
 local pb_decode_one(buf: [int], pos: int) -> (GrpcProtoField, int)
   | #protoTruncated
   | #protoInvalidTag
   | #protoInvalidWireType
-  | #protoVarintOverflow {
-  match proto_decode_varint(buf, pos) {
-    #protoTruncated -> #protoTruncated,
-    #protoVarintOverflow -> #protoVarintOverflow,
-    tv -> {
-      wt = bitAnd(tv.value, 7);
-      fnum = shr(tv.value, 3);
-      if fnum <= 0 || fnum > 536870911 || fnum is int[19000..=19999] { #protoInvalidTag } else {
-        match wt {
-          0 -> match proto_decode_varint(buf, tv.next_off) {
-            #protoTruncated -> #protoTruncated,
-            #protoVarintOverflow -> #protoVarintOverflow,
-            vv -> (GrpcProtoField(field_num: fnum, wire_type: 0, int_val: vv.value), vv.next_off),
-          },
-          1 -> match proto_decode_fixed64(buf, tv.next_off) {
-            #protoTruncated -> #protoTruncated,
-            v64 -> (GrpcProtoField(field_num: fnum, wire_type: 1, int_val: v64), tv.next_off + 8),
-          },
-          2 -> match proto_decode_varint(buf, tv.next_off) {
-            #protoTruncated -> #protoTruncated,
-            #protoVarintOverflow -> #protoVarintOverflow,
-            lv -> if lv.value < 0 || lv.next_off + lv.value > buf.len { #protoTruncated } else {
-              (
-                GrpcProtoField(field_num: fnum, wire_type: 2, bytes_off: lv.next_off, bytes_len: lv.value),
-                lv.next_off + lv.value,
-              )
-            },
-          },
-          5 -> match proto_decode_fixed32(buf, tv.next_off) {
-            #protoTruncated -> #protoTruncated,
-            v32 -> (GrpcProtoField(field_num: fnum, wire_type: 5, int_val: v32), tv.next_off + 4),
-          },
-          _ -> #protoInvalidWireType,
-        }
+  | #protoVarintOverflow = match proto_decode_tag_strict(buf, pos) {
+  #protoTruncated -> #protoTruncated,
+  #protoInvalidTag -> #protoInvalidTag,
+  #protoInvalidWireType -> #protoInvalidWireType,
+  #protoVarintOverflow -> #protoVarintOverflow,
+  t -> match t.wire_type {
+    0 -> {
+      vv = proto_decode_varint_tagged(buf, t.next_off);
+      if vv.next_off == -1 then #protoTruncated else if vv.next_off == -2 then #protoVarintOverflow else (
+        gp_f(t.field_num, 0, vv.value, 0, 0),
+        vv.next_off,
+      )
+    },
+    1 -> if t.next_off + 8 > buf.len then #protoTruncated else (
+      gp_f(t.field_num, 1, proto_decode_fixed64(buf, t.next_off) else #protoTruncated -> 0, 0, 0),
+      t.next_off + 8,
+    ),
+    2 -> {
+      lv = proto_decode_varint_tagged(buf, t.next_off);
+      if lv.next_off == -1 then #protoTruncated else if lv.next_off
+        == -2 then #protoVarintOverflow else if lv.value < 0
+        || lv.value > buf.len - lv.next_off then #protoTruncated else (
+        gp_f(t.field_num, 2, 0, lv.next_off, lv.value),
+        lv.next_off + lv.value,
+      )
+    },
+    3 -> {
+      gr = proto_skip_group_depth(buf, t.next_off, t.field_num, buf.len, PROTO_SPEC_MAX_DEPTH, true);
+      match gr.e {
+        0 -> (gp_f(t.field_num, 3, 0, pos, gr.next - pos), gr.next),
+        1 -> #protoTruncated,
+        3 -> #protoInvalidWireType,
+        4 -> #protoVarintOverflow,
+        _ -> #protoInvalidTag,
       }
     },
-  }
-}
+    5 -> if t.next_off + 4 > buf.len then #protoTruncated else (
+      gp_f(t.field_num, 5, proto_decode_fixed32(buf, t.next_off) else #protoTruncated -> 0, 0, 0),
+      t.next_off + 4,
+    ),
+    4 -> #protoInvalidTag,
+    _ -> #protoInvalidWireType,
+  },
+};
 
 /// Decodes all top-level Protobuf fields in [buf] in a single O(N) pass.
 grpc_pb_decode_fields(buf: [int]) -> [GrpcProtoField]
@@ -228,24 +250,16 @@ grpc_pb_decode_fields(buf: [int]) -> [GrpcProtoField]
     initial .out: [GrpcProtoField] = [];
     initial .err = 0;
     while pos < buf.len && err == 0;
-    match pb_decode_one(buf, pos) {
-      #protoTruncated -> {
-        err' = 1;
-      },
-      #protoInvalidTag -> {
-        err' = 2;
-      },
-      #protoInvalidWireType -> {
-        err' = 3;
-      },
-      #protoVarintOverflow -> {
-        err' = 4;
-      },
-      (fld, np) -> {
-        out' = out.push(fld);
-        pos' = np;
-      },
+    (nout, np, ne) = match pb_decode_one(buf, pos) {
+      #protoTruncated -> (out, pos, 1),
+      #protoInvalidTag -> (out, pos, 2),
+      #protoInvalidWireType -> (out, pos, 3),
+      #protoVarintOverflow -> (out, pos, 4),
+      (fld, npos) -> (out.push(fld), npos, 0),
     };
+    out' = nout;
+    pos' = np;
+    err' = ne;
   };
   match lp.err {
     1 -> #protoTruncated,
@@ -256,23 +270,75 @@ grpc_pb_decode_fields(buf: [int]) -> [GrpcProtoField]
   }
 }
 
-/// Parses gRPC `:path` (`/<Service>/<Method>`) into a [GrpcRoute].
-grpc_parse_route(path: [int]) -> GrpcRoute | #grpcUnimplemented {
-  if path.len < 4 || (path[0] else #outOfBounds -> 0) != 47 { #grpcUnimplemented } else {
-    sl = loop i {
-      initial .p = -1;
-      while 1 + i < path.len && p == -1;
-      p' = if (path[1 + i] else #outOfBounds -> 0) == 47 then 1 + i else -1;
-    }.p;
-    extra_sl = if sl <= 1 { false } else {
-      loop i {
-        initial .found = false;
-        while sl + 1 + i < path.len && !found;
-        found' = (path[sl + 1 + i] else #outOfBounds -> 0) == 47;
-      }.found
+local pb_count_span_elems(buf: [int], next_off: int, wt: int, packed: bool) -> int = if packed && wt == 2 {
+  lv = proto_decode_varint_tagged(buf, next_off);
+  if lv.next_off < 0 then -1 else proto_count_packed_varints(buf, lv.next_off, lv.value)
+    else #protoTruncated -> -1, #protoVarintOverflow -> -4
+} else { 1 };
+
+/// Zero-allocation single-pass wire scanner returning a lazy [ProtoFieldSpan] for [target_fnum] in [buf].
+/// When [packed_varints] is true, validates `wire_type == 2` payloads via branchless
+/// `proto_count_packed_varints`.
+grpc_pb_find_field_span(buf: [int], target_fnum: int, packed_varints: bool) -> ProtoFieldSpan
+  | #protoTruncated
+  | #protoInvalidTag
+  | #protoInvalidWireType
+  | #protoVarintOverflow
+  | #protoDepthExceeded {
+  n = buf.len;
+  lp = loop {
+    initial pos = 0;
+    initial .first_off = -1;
+    initial .end_off = 0;
+    initial .records = 0;
+    initial .elems = 0;
+    initial .err = 0;
+    while pos < n && err == 0;
+    (np, nf, ne_off, nr, nel, ne) = match proto_decode_tag_strict(buf, pos) {
+      #protoTruncated -> (pos, first_off, end_off, records, elems, 1),
+      #protoInvalidTag -> (pos, first_off, end_off, records, elems, 2),
+      #protoInvalidWireType -> (pos, first_off, end_off, records, elems, 3),
+      #protoVarintOverflow -> (pos, first_off, end_off, records, elems, 4),
+      t -> {
+        (nxt, se) = pb_skip_val(buf, t.wire_type, t.field_num, t.next_off);
+        if se != 0 { (pos, first_off, end_off, records, elems, se) } else if t.field_num == target_fnum {
+          add = pb_count_span_elems(buf, t.next_off, t.wire_type, packed_varints);
+          if add < 0 { (pos, first_off, end_off, records, elems, if add == -4 { 4 } else { 1 }) } else {
+            (nxt, if first_off < 0 { pos } else { first_off }, nxt, records + 1, elems + add, 0)
+          }
+        } else { (nxt, first_off, end_off, records, elems, 0) }
+      },
     };
-    if sl <= 1 || sl + 1 >= path.len || extra_sl { #grpcUnimplemented } else {
-      GrpcRoute(service: path.slice(1, sl), method: path.slice(sl + 1, path.len))
+    pos' = np;
+    first_off' = nf;
+    end_off' = ne_off;
+    records' = nr;
+    elems' = nel;
+    err' = ne;
+  };
+  match lp.err {
+    1 -> #protoTruncated,
+    2 -> #protoInvalidTag,
+    3 -> #protoInvalidWireType,
+    4 -> #protoVarintOverflow,
+    5 -> #protoDepthExceeded,
+    _ -> ProtoFieldSpan(first_off: lp.first_off, end_off: lp.end_off, records: lp.records, elems: lp.elems),
+  }
+}
+
+/// Parses gRPC `:path` (`/<Service>/<Method>`) into a [GrpcRoute] in a single pass.
+grpc_parse_route(path: [int]) -> GrpcRoute | #grpcUnimplemented {
+  if path.len < 4 || gb(path, 0) != 47 { #grpcUnimplemented } else {
+    lp = loop i {
+      initial .sl = -1;
+      initial .extra = false;
+      while 1 + i < path.len && !extra;
+      is_sl = gb(path, 1 + i) == 47;
+      extra' = is_sl && sl != -1;
+      sl' = if is_sl && sl == -1 { 1 + i } else { sl };
+    };
+    if lp.sl <= 1 || lp.sl + 1 >= path.len || lp.extra { #grpcUnimplemented } else {
+      GrpcRoute(service: path.slice(1, lp.sl), method: path.slice(lp.sl + 1, path.len))
     }
   }
 }
@@ -300,43 +366,65 @@ grpc_validate_headers(headers: [HttpHeader]) -> GrpcRoute | #grpcInvalidArgument
 /// Builds gRPC HTTP/2 response trailers (`grpc-status` and optional `grpc-message`).
 grpc_trailers(status: int, message: [int]) -> [HttpHeader] {
   base = [HttpHeader(name: http_str_bytes("grpc-status"), value: http_append_uint([], status))];
-  if message.len == 0 { base } else {
-    base.push(HttpHeader(name: http_str_bytes("grpc-message"), value: message))
-  }
+  if message.len == 0 then base else base.push(
+    HttpHeader(name: http_str_bytes("grpc-message"), value: message),
+  )
 }
 
-/// Encodes a Protobuf varint field, returning empty on invalid static tags.
-local pb_vi(fnum: int, val: int) -> [int] = grpc_pb_varint_field(fnum, val)
-  else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+local pb_push_vi(out: [int], fnum: int, val: int) -> [int] = proto_encode_varint_field_into(out, fnum, val)
+  else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> out;
 
-/// Encodes a Protobuf length-delimited field, returning empty on invalid static tags.
-local pb_bs(fnum: int, pl: [int]) -> [int] = proto_encode_len_field(fnum, pl)
-  else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
+local pb_push_bs(out: [int], fnum: int, pl: [int]) -> [int] = proto_encode_len_field_into(out, fnum, pl)
+  else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> out;
 
-/// Executes the `ArenaService/Sum` and `ArenaService/StreamSum` accumulator across [msgs].
+/// Zero-allocation single-pass wire folder extracting/summing up to two varint fields (`f1`, `f2`).
+local grpc_fold_varints(buf: [int], f1: int, f2: int, sum_f1: bool, init_a: int) -> (int, int, bool) {
+  lp = loop {
+    initial pos = 0;
+    initial .a = init_a;
+    initial .b = 0;
+    initial .ok = true;
+    while pos < buf.len && ok;
+    (np, na, nb, nok) = match proto_decode_tag_strict(buf, pos) {
+      (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> (
+        pos,
+        a,
+        b,
+        false,
+      ),
+      t -> if (t.field_num == f1 || f2 > 0 && t.field_num == f2) && t.wire_type == 0 {
+        vv = proto_decode_varint_tagged(buf, t.next_off);
+        if vv.next_off < 0 then (pos, a, b, false) else (
+          vv.next_off,
+          if t.field_num == f1 then if sum_f1 then a + vv.value else vv.value else a,
+          if f2 > 0 && t.field_num == f2 then vv.value else b,
+          true,
+        )
+      } else {
+        (nxt, se) = pb_skip_val(buf, t.wire_type, t.field_num, t.next_off);
+        (nxt, a, b, se == 0)
+      },
+    };
+    pos' = np;
+    a' = na;
+    b' = nb;
+    ok' = nok;
+  };
+  (lp.a, lp.b, lp.ok)
+}
+
+/// Executes the `ArenaService/Sum` and `ArenaService/StreamSum` accumulator across [msgs] in one pass.
 local grpc_run_sum(msgs: [GrpcMessage]) -> GrpcDispatchOut {
   lp = loop i {
     initial .tot = 0;
     initial .bad = false;
     while i < msgs.len && !bad;
-    pl = (msgs[i] else #outOfBounds -> GrpcMessage()).payload;
-    match grpc_pb_decode_fields(pl) {
-      (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> {
-        bad' = true;
-      },
-      fs -> {
-        tot' = tot
-          + loop j {
-            initial .s = 0;
-            while j < fs.len;
-            f = fs[j] else #outOfBounds -> GrpcProtoField();
-            s' = if f.field_num == 1 && f.wire_type == 0 then s + f.int_val else s;
-          }.s;
-      },
-    };
+    (s, _, ok) = grpc_fold_varints((msgs[i] else #outOfBounds -> GrpcMessage()).payload, 1, 0, true, 0);
+    bad' = !ok;
+    tot' = if ok { tot + s } else { tot };
   };
-  if lp.bad { GrpcDispatchOut(status: GRPC_INVALID_ARGUMENT, message: http_str_bytes("bad protobuf")) } else {
-    GrpcDispatchOut(status: GRPC_OK, responses: [http_append_bytes(pb_vi(1, lp.tot), pb_vi(2, msgs.len))])
+  if lp.bad { grpc_err(GRPC_INVALID_ARGUMENT, "bad protobuf") } else {
+    GrpcDispatchOut(status: GRPC_OK, responses: [pb_push_vi(pb_push_vi([], 1, lp.tot), 2, msgs.len)])
   }
 }
 
@@ -344,36 +432,23 @@ local grpc_run_sum(msgs: [GrpcMessage]) -> GrpcDispatchOut {
 /// `ServerStream`).
 grpc_dispatch(route: GrpcRoute, msgs: [GrpcMessage]) -> GrpcDispatchOut {
   if !http_bytes_eq_str(route.service, "ArenaService", false) {
-    GrpcDispatchOut(status: GRPC_UNIMPLEMENTED, message: http_str_bytes("unknown service"))
+    grpc_err(GRPC_UNIMPLEMENTED, "unknown service")
   } else if http_bytes_eq_str(route.method, "Baseline", false) {
     m0 = msgs[0] else #outOfBounds -> GrpcMessage();
-    match grpc_pb_decode_fields(m0.payload) {
-      (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> GrpcDispatchOut(
-        status: GRPC_INVALID_ARGUMENT,
-        message: http_str_bytes("bad protobuf"),
-      ),
-      fs -> {
-        sums = loop i {
-          initial .a = 0;
-          initial .b = 0;
-          while i < fs.len;
-          f = fs[i] else #outOfBounds -> GrpcProtoField();
-          a' = if f.field_num == 2 && f.wire_type == 0 then f.int_val else a;
-          b' = if f.field_num == 3 && f.wire_type == 0 then f.int_val else b;
-        };
-        f3 = grpc_pb_fixed32_field(3, http_crc32(m0.payload))
-          else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
-        resp = http_append_bytes(
-          http_append_bytes(pb_bs(1, http_str_bytes("Hello, World!")), pb_vi(2, sums.a + sums.b)),
-          f3,
-        );
-        GrpcDispatchOut(status: GRPC_OK, responses: [resp])
-      },
+    (a, b, ok) = grpc_fold_varints(m0.payload, 2, 3, false, 0);
+    if !ok { grpc_err(GRPC_INVALID_ARGUMENT, "bad protobuf") } else {
+      r1 = pb_push_bs([], 1, http_str_bytes("Hello, World!"));
+      GrpcDispatchOut(
+        status: GRPC_OK,
+        responses: [proto_encode_fixed32_into(pb_push_vi(r1, 2, a + b).push(29), http_crc32(m0.payload))],
+      )
     }
   } else if http_bytes_eq_str(route.method, "Echo", false) {
     m0 = msgs[0] else #outOfBounds -> GrpcMessage();
-    resp = http_append_bytes(pb_bs(1, m0.payload), pb_vi(2, m0.payload.len));
-    GrpcDispatchOut(status: GRPC_OK, responses: [resp])
+    GrpcDispatchOut(
+      status: GRPC_OK,
+      responses: [pb_push_vi(pb_push_bs([], 1, m0.payload), 2, m0.payload.len)],
+    )
   } else if http_bytes_eq_str(route.method, "Sum", false)
     || http_bytes_eq_str(route.method, "StreamSum", false) { grpc_run_sum(msgs) } else if http_bytes_eq_str(
     route.method,
@@ -381,28 +456,18 @@ grpc_dispatch(route: GrpcRoute, msgs: [GrpcMessage]) -> GrpcDispatchOut {
     false,
   ) {
     m0 = msgs[0] else #outOfBounds -> GrpcMessage();
-    match grpc_pb_decode_fields(m0.payload) {
-      (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> GrpcDispatchOut(
-        status: GRPC_INVALID_ARGUMENT,
-        message: http_str_bytes("bad protobuf"),
-      ),
-      fs -> {
-        n_raw = loop i {
-          initial .c = 1;
-          while i < fs.len;
-          f = fs[i] else #outOfBounds -> GrpcProtoField();
-          c' = if f.field_num == 1 && f.wire_type == 0 then f.int_val else c;
-        }.c;
-        cnt = if n_raw < 1 then 1 else if n_raw > 64 then 64 else n_raw;
-        resps = for i in 0..<cnt { http_append_bytes(pb_vi(1, i), pb_vi(2, i * i)) };
-        GrpcDispatchOut(status: GRPC_OK, responses: resps)
-      },
+    (n_raw, _, ok) = grpc_fold_varints(m0.payload, 1, 0, false, 1);
+    if !ok { grpc_err(GRPC_INVALID_ARGUMENT, "bad protobuf") } else {
+      cnt = if n_raw < 1 then 1 else if n_raw > 64 then 64 else n_raw;
+      GrpcDispatchOut(
+        status: GRPC_OK,
+        responses: for i in 0..<cnt { pb_push_vi(pb_push_vi([], 1, i), 2, i * i) },
+      )
     }
-  } else { GrpcDispatchOut(status: GRPC_UNIMPLEMENTED, message: http_str_bytes("unknown method")) }
+  } else { grpc_err(GRPC_UNIMPLEMENTED, "unknown method") }
 }
 
-/// Executes a full gRPC over HTTP/2 call on [stream_id], emitting `HEADERS`, framed `DATA`, and `grpc-status`
-/// trailers.
+/// Executes a full gRPC over HTTP/2 call on [stream_id] with `HEADERS`, `DATA`, and `grpc-status` trailers.
 grpc_handle_h2_call(
   conn: H2Conn,
   stream_id: int,
@@ -412,24 +477,12 @@ grpc_handle_h2_call(
 ) -> H2RespFramesOut {
   rh = [HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes("application/grpc"))];
   out = match grpc_validate_headers(headers) {
-    #grpcInvalidArgument -> GrpcDispatchOut(
-      status: GRPC_INVALID_ARGUMENT,
-      message: http_str_bytes("invalid grpc headers"),
-    ),
-    #grpcUnimplemented -> GrpcDispatchOut(
-      status: GRPC_UNIMPLEMENTED,
-      message: http_str_bytes("unimplemented"),
-    ),
+    #grpcInvalidArgument -> grpc_err(GRPC_INVALID_ARGUMENT, "invalid grpc headers"),
+    #grpcUnimplemented -> grpc_err(GRPC_UNIMPLEMENTED, "unimplemented"),
     route -> match grpc_decode_stream(body, max_msg_bytes) {
-      #incomplete -> GrpcDispatchOut(status: GRPC_INTERNAL, message: http_str_bytes("truncated frame")),
-      #grpcInternal -> GrpcDispatchOut(
-        status: GRPC_INTERNAL,
-        message: http_str_bytes("bad compression flag"),
-      ),
-      #grpcResourceExhausted -> GrpcDispatchOut(
-        status: GRPC_RESOURCE_EXHAUSTED,
-        message: http_str_bytes("message too large"),
-      ),
+      #incomplete -> grpc_err(GRPC_INTERNAL, "truncated frame"),
+      #grpcInternal -> grpc_err(GRPC_INTERNAL, "bad compression flag"),
+      #grpcResourceExhausted -> grpc_err(GRPC_RESOURCE_EXHAUSTED, "message too large"),
       msgs -> grpc_dispatch(route, msgs),
     },
   };
@@ -437,8 +490,10 @@ grpc_handle_h2_call(
     initial .acc: [int] = [];
     while i < out.responses.len;
     pl: [int] = out.responses[i] else #outOfBounds -> [];
-    fr = grpc_encode_frame(false, pl, max_msg_bytes) else #grpcResourceExhausted -> [];
-    acc' = http_append_bytes(acc, fr);
+    acc' = http_append_bytes(
+      acc,
+      grpc_encode_frame(false, pl, max_msg_bytes) else #grpcResourceExhausted -> [],
+    );
   }.acc;
   h2_encode_response(conn, stream_id, 200, rh, resp_body, grpc_trailers(out.status, out.message))
 }

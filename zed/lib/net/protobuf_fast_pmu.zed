@@ -1,0 +1,92 @@
+//! Core-0 Hardware-PMU linear `O(N)` scaling & fail-closed negative-control benchmark suite for
+//! Wolaz-inspired Protobuf & gRPC codec upgrades (`zed/lib/net/protobuf_fast_pmu.zed`).
+
+import formats.protobuf_wire.{pbw_encode_packed_varints};
+
+import net.grpc.{GrpcMessage, GrpcRoute, grpc_dispatch, grpc_pb_find_field_span};
+
+import net.http_types.{http_str_bytes};
+
+import net.protobuf.{
+  ProtoFieldSpan,
+  proto_count_packed_varints,
+  proto_encode_varint_field_into,
+  proto_rev_finish,
+  proto_rev_len_header,
+  proto_rev_varint_field,
+  proto_scan_fields_spec,
+};
+
+/// Linear `O(N)` single-pass reverse-buffer encoding of `n` nested 2-field records (`0 memmove`).
+bench_proto_rev_encode_n(n: int) -> int {
+  rev = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    mark = acc.len();
+    r1 = proto_rev_varint_field(acc, 2, i mod 1000 + 128)
+      else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> acc;
+    r2 = proto_rev_varint_field(r1, 1, i mod 127)
+      else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> r1;
+    acc' = proto_rev_len_header(r2, 1, r2.len() - mark)
+      else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> r2;
+  }.acc;
+  wire = proto_rev_finish(rev);
+  proto_scan_fields_spec(wire)
+    else (#protoTruncated
+    | #protoInvalidTag
+    | #protoInvalidWireType
+    | #protoVarintOverflow
+    | #protoDepthExceeded) -> 0
+}
+
+/// Linear `O(N)` zero-copy packed-varint encode + branchless `proto_count_packed_varints` + `ProtoFieldSpan`.
+bench_packed_span_n(n: int) -> int {
+  vals = for i in 0..<n { i mod 127 };
+  wire = pbw_encode_packed_varints([], 1, vals) else (#pbwInvalidTag | #pbwVarintOverflow) -> [];
+  sp = grpc_pb_find_field_span(wire, 1, true)
+    else (#protoTruncated
+    | #protoInvalidTag
+    | #protoInvalidWireType
+    | #protoVarintOverflow
+    | #protoDepthExceeded) -> ProtoFieldSpan();
+  sp.elems
+}
+
+/// Linear `O(N)` zero-allocation single-pass gRPC `ArenaService/Sum` dispatch over `n` fields.
+bench_grpc_sum_zero_alloc_n(n: int) -> int {
+  payload = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = proto_encode_varint_field_into(acc, 1, i mod 64)
+      else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> acc;
+  }.acc;
+  out = grpc_dispatch(
+    GrpcRoute(service: http_str_bytes("ArenaService"), method: http_str_bytes("Sum")),
+    [GrpcMessage(payload:)],
+  );
+  (out.responses[0] else #outOfBounds -> []).len()
+}
+
+/// Fail-closed quadratic negative control (`O(N^2)`): must violate `1x -> 8x` linear scaling cap.
+bench_neg_quadratic_n(n: int) -> int {
+  loop i {
+    initial .tot = 0;
+    while i < n;
+    inner = loop j {
+      initial .s = 0;
+      while j < n;
+      s' = s + bitXor(i, j);
+    }.s;
+    tot' = tot + inner;
+  }.tot
+}
+
+/// Smoke test verifying exact linear-workload invariants.
+@test
+test_protobuf_fast_pmu_smoke() -> bool = bench_proto_rev_encode_n(32) == 32
+  && bench_packed_span_n(64) == 64
+  && bench_grpc_sum_zero_alloc_n(64) > 0
+  && proto_count_packed_varints([1, 2, 3, 4], 0, 4) == 4;
+
+/// Entrypoint returning exact invariant sum (`160`) for 4-way parity verification.
+main() -> int = bench_proto_rev_encode_n(32) + bench_packed_span_n(64) + bench_packed_span_n(64);
