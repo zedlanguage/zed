@@ -41,6 +41,14 @@ pub(crate) fn extract_port_spec_from_facets(
         chain.push((*facet, args.as_slice()));
         cur = *base;
     }
+    while let Some(Expr::Annotated { expr, .. }) = ast.expr(cur) {
+        cur = *expr;
+    }
+    if let Some(Expr::ReadFacet { facet, .. }) = ast.expr(cur)
+        && interner.resolve(*facet) == Some("frames")
+    {
+        return None;
+    }
     for (facet, args) in chain.into_iter().rev() {
         let fname = interner.resolve(facet).unwrap_or("");
         let first_atom = args
@@ -167,5 +175,75 @@ fn apply_port_kind(first_atom: Option<&str>, spec: &mut PortSpec, saw_port: &mut
         }
         Some("log") => spec.is_log = true,
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_span::FileId;
+    use zed_syntax::parse_module;
+
+    fn find_with_facet(ast: &AstArena) -> ExprId {
+        for raw in (0..ast.expr_count()).rev() {
+            let eid = ExprId(u32::try_from(raw).unwrap_or(u32::MAX));
+            if matches!(ast.expr(eid), Some(Expr::WithFacet { .. })) {
+                return eid;
+            }
+        }
+        ExprId(u32::MAX)
+    }
+
+    #[test]
+    fn frames_with_bound_zero_and_annotated_frames_are_not_port_specs() {
+        for src in [
+            "f() = { z = loop t { while t < 2; initial .k = 0; k' = k + 1; }; z::frames with bound(0) };",
+            "f() = { z = loop t { while t < 2; initial .k = 0; k' = k + 1; }; (@doc(\"f\") z::frames) with bound(0) };",
+        ] {
+            let mut interner = Interner::new();
+            let parsed = parse_module(FileId(0), src, &mut interner);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let wf = find_with_facet(&parsed.arena);
+            let sym = interner.intern("b0");
+            assert!(
+                extract_port_spec_from_facets(&parsed.arena, wf, sym, &interner).is_none(),
+                "loop ::frames with bound(0) must not be classified as a port descriptor: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_port_with_bound_zero_remains_a_port_spec() {
+        let mut interner = Interner::new();
+        let src = "f(p: int) = p with bound(0);";
+        let parsed = parse_module(FileId(0), src, &mut interner);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let wf = find_with_facet(&parsed.arena);
+        let sym = interner.intern("p");
+        let (spec, has_retry) =
+            extract_port_spec_from_facets(&parsed.arena, wf, sym, &interner).expect("port spec");
+        assert_eq!(spec.bound, Some(0));
+        assert!(!has_retry);
+    }
+
+    #[test]
+    fn all_port_facet_variants_and_kinds_are_extracted() {
+        let cases = [
+            "f(p: int) = p with commutes(#all) with overflow(#block) with bound(4) with coalesce() with timeout() with nonblocking() with commit(#raw) with failure(#abortWave) with portKind(#inStream) with retry();",
+            "f(p: int) = p with commutes(#interchangeable) with overflow(#dropOldest) with commit(#idempotent) with failure(#bubble) with portKind(#listen) with hedge();",
+            "f(p: int) = p with commutes(#keypath) with overflow(#dropNewest) with commit(#transactional) with portKind(#call);",
+            "f(p: int) = p with commutes(#distinctKeys) with overflow(#full) with portKind(#nonPausingSource);",
+            "f(p: int) = p with commutes(#none) with overflow(#other) with portKind(#signals) with unknownFacet();",
+            "f(p: int) = p with portKind(#log);",
+            "f(p: int) = p with portKind(#other);",
+        ];
+        for src in cases {
+            let mut interner = Interner::new();
+            let parsed = parse_module(FileId(0), src, &mut interner);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let wf = find_with_facet(&parsed.arena);
+            let sym = interner.intern("p");
+            assert!(extract_port_spec_from_facets(&parsed.arena, wf, sym, &interner).is_some());
+        }
     }
 }

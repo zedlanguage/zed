@@ -8,7 +8,6 @@ use zed_check::diag::{
     E_ARITY_MISMATCH, E_CONTRACT_NOT_BOOL, E_NO_MATCHING_OVERLOAD, E_RETURN_TYPE_MISMATCH,
     E_TYPE_MISMATCH, E_UNHANDLED_FAILURE,
 };
-use zed_check::elab::ElabError;
 use zed_check::{CheckInputs, TypeEnv, check_module_source, elaborate_module_source};
 use zed_intern::Interner;
 use zed_kernel::Value;
@@ -337,16 +336,10 @@ bad_locals(m: Map(int, int)) -> int = {
     let mut i3 = Interner::new();
     assert!(elaborate_module_source(FileId(0), cap_rec, &mut i3).is_ok());
 
-    let local_meth = "struct S { a: int } f() -> int = { S.m(x: int) -> int = this.a + x; 0 };";
+    let local_meth =
+        "struct S { a: int } f() -> int = { S.m(x: int) -> int = this.a + x; S(a: 2).m(3) };";
     let mut i4 = Interner::new();
-    let err_meth = elaborate_module_source(FileId(0), local_meth, &mut i4);
-    assert!(matches!(
-        err_meth,
-        Err(ElabError::UnsupportedExpr {
-            kind: "block-local method declaration",
-            ..
-        })
-    ));
+    assert!(elaborate_module_source(FileId(0), local_meth, &mut i4).is_ok());
 
     let push_src = "f() -> int = { @note out <- 1; 0 };";
     let mut i5 = Interner::new();

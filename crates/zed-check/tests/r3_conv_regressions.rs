@@ -395,37 +395,35 @@ main() -> int = {
         .expect("main result");
     assert_eq!(cap_rec_val, Value::Int(zed_num::Int::from(7)));
 
-    // Block-local method declarations report `UnsupportedExpr` in both ZIR and kernel lowering.
+    // Block-local method declarations elaborate cleanly in both ZIR and kernel lowering.
     let meth_src = "\
 struct P { v: int }
 main() -> int = {
     P._get() -> int = this.v;
-    1
+    P(v: 41)._get() + 1
 };
 ";
     let (m_int, m_parsed, m_res, m_typed) = check_src(meth_src);
     assert!(!m_typed.has_errors(), "{:?}", m_typed.diags.as_slice());
     let mut m_int2 = m_int.clone();
-    assert!(matches!(
-        elaborate_module_source(FileId(0), meth_src, &mut m_int2),
-        Err(zed_check::elab::ElabError::UnsupportedExpr {
-            kind: "block-local method declaration",
-            ..
-        })
-    ));
-    assert!(matches!(
+    let (_, _, _, m_elab) =
+        elaborate_module_source(FileId(0), meth_src, &mut m_int2).expect("local method elab");
+    let m_val = m_elab
+        .kernel
+        .eval_entry(&mut m_int2)
+        .expect("local method kernel eval")
+        .expect("local method main result");
+    assert_eq!(m_val, Value::Int(zed_num::Int::from(42)));
+    assert!(
         zed_check::elab::lower_unit_to_kernel(
             &m_parsed.arena,
             &m_parsed.top_decls,
             &m_res,
             &m_typed,
             &m_int,
-        ),
-        Err(zed_check::elab::ElabError::UnsupportedExpr {
-            kind: "block-local method declaration",
-            ..
-        })
-    ));
+        )
+        .is_ok()
+    );
 
     // Negative control: calling same-block local overloads with an unsupported type fails cleanly.
     let bad_src = "\

@@ -85,6 +85,27 @@ local apply_port_facet(
   } else if fname == "retry" || fname == "hedge" { (spec, true, true) } else { (spec, saw_port, has_retry) }
 }
 
+/// Returns `true` when [eid] (after peeling annotations) is a `::frames` read facet.
+is_frames_read_facet(ast: AstArena, eid: ExprId, interner: StringInterner) -> bool {
+  base_id = loop {
+    initial .b = eid;
+    initial peeled = false;
+    while !peeled;
+    match arena_expr(ast, b) {
+      #annotated(an) -> {
+        b' = an.expr;
+      },
+      _ -> {
+        peeled' = true;
+      },
+    };
+  }.b;
+  match arena_expr(ast, base_id) {
+    #readFacet(rf) -> match interner_resolve(interner, rf.facet) { "frames" -> true, _ -> false },
+    _ -> false,
+  }
+}
+
 /// Extracts `(PortSpec, has_retry)` from a `WithFacet` chain rooted at [root], or `#none`.
 extract_port_spec_from_facets(ast: AstArena, root: ExprId, name: SymId, interner: StringInterner) -> (
   PortSpec,
@@ -109,7 +130,7 @@ extract_port_spec_from_facets(ast: AstArena, root: ExprId, name: SymId, interner
     span: sp,
   );
   res = loop {
-    initial cur = root;
+    initial .cur = root;
     initial .spec = init_spec;
     initial .saw_port = false;
     initial .has_retry = false;
@@ -139,5 +160,7 @@ extract_port_spec_from_facets(ast: AstArena, root: ExprId, name: SymId, interner
       },
     };
   };
-  if res.saw_port then (res.spec, res.has_retry) else #none
+  if is_frames_read_facet(ast, res.cur, interner) || !res.saw_port { #none } else {
+    (res.spec, res.has_retry)
+  }
 }
