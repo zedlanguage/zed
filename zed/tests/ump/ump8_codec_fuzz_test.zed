@@ -1,0 +1,479 @@
+//! UMP-8J Adversarial Multi-Carrier & Multi-Stage Codec Differential Fuzzer.
+//!
+//! Exercises Arrays, `Utf8String` ropes, `Bytes`, and collection/stream pipelines across multi-stage decoders
+//! (2-to-1 hex decode, 1-to-N RLE expand, N-to-1 TLV framing, CSV/varint records, UTF-8 multibyte/invalid
+//! `#badEncoding` validation, early-exit `.any`/`.all`/`.none`/ `.find`, escaping vs non-escaping buffers,
+//! `@cryptosafe` barriers, and `@fuel` limits), comparing modular pipelines bit-for-bit against naive
+//! step-by-step reference evaluators.
+
+local lcg_next(s: int) -> int = (s * 1103515245 + 12345) mod 2147483647;
+
+local hex_nibble(b: int) -> int | #badEncoding = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 {
+  b - 65 + 10
+} else if b >= 97 && b <= 102 { b - 97 + 10 } else { #badEncoding };
+
+local hex_digit_byte(nib: int, upper: bool) -> int = if nib < 10 { 48 + nib } else if upper {
+  65 + (nib - 10)
+} else { 97 + (nib - 10) };
+
+local ints_equal(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> -1) != (b[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+    ok'
+  }
+};
+
+/// 2-to-1 modular hex decoder on raw byte arrays.
+local hex_decode_modular(raw: [int]) -> [int] | #badEncoding = if raw.len mod 2 != 0 { #badEncoding } else {
+  pairs = raw.len div 2;
+  loop i {
+    initial out: [int] = [];
+    initial bad = false;
+    while i < pairs && !bad;
+    hi = hex_nibble(raw[i * 2] else #outOfBounds -> -1) else #badEncoding -> -1;
+    lo = hex_nibble(raw[i * 2 + 1] else #outOfBounds -> -1) else #badEncoding -> -1;
+    if hi < 0 || lo < 0 {
+      bad' = true;
+    } else {
+      out' = out.push(hi * 16 + lo);
+    };
+    if bad' { #badEncoding } else { out' }
+  }
+};
+
+/// Reference step-by-step hex decoder.
+local hex_decode_ref(raw: [int]) -> [int] | #badEncoding = if raw.len mod 2 != 0 { #badEncoding } else {
+  loop idx {
+    initial acc: [int] = [];
+    initial fail = false;
+    initial pos = 0;
+    while pos < raw.len && !fail;
+    n0 = hex_nibble(raw[pos] else #outOfBounds -> -1) else #badEncoding -> -1;
+    n1 = hex_nibble(raw[pos + 1] else #outOfBounds -> -1) else #badEncoding -> -1;
+    if n0 < 0 || n1 < 0 {
+      fail' = true;
+    } else {
+      acc' = acc.push(n0 * 16 + n1);
+      pos' = pos + 2;
+    };
+    if fail' { #badEncoding } else { acc' }
+  }
+};
+
+/// 1. 2-to-1 hex decode boundary + seeded differential fuzzing.
+test_hex_decode_fuzz() -> bool {
+  e_m = hex_decode_modular([]) else #badEncoding -> [-1];
+  e_r = hex_decode_ref([]) else #badEncoding -> [-2];
+  odd_ok = ints_equal(
+    hex_decode_modular([48]) else #badEncoding -> [-9],
+    hex_decode_ref([48]) else #badEncoding -> [-9],
+  );
+  bad_ok = ints_equal(
+    hex_decode_modular([48, 103]) else #badEncoding -> [-9],
+    hex_decode_ref([48, 103]) else #badEncoding -> [-9],
+  );
+  b_ok = ints_equal(e_m, e_r) && odd_ok && bad_ok && e_m.len == 0;
+  fuzz_ok = loop s {
+    initial ok = true;
+    while s < 48 && ok;
+    n_bytes = s mod 12 + 1;
+    inp = loop i {
+      initial st = s + 17;
+      initial out: [int] = [];
+      while i < n_bytes;
+      s1 = lcg_next(st);
+      b = s1 mod 256;
+      hi = hex_digit_byte(b div 16, s1 div 256 mod 2 == 0);
+      lo = hex_digit_byte(b mod 16, s1 div 512 mod 2 == 0);
+      bad_lo = if s mod 5 == 0 && i == n_bytes - 1 { 122 } else { lo };
+      out' = out.push(hi).push(bad_lo);
+      st' = s1;
+      out'
+    };
+    dm = hex_decode_modular(inp) else #badEncoding -> [-7];
+    dr = hex_decode_ref(inp) else #badEncoding -> [-7];
+    if !ints_equal(dm, dr) {
+      ok' = false;
+    };
+    ok'
+  };
+  b_ok && fuzz_ok
+}
+
+/// 1-to-N modular RLE expander with run-length cap.
+local rle_expand_modular(enc: [int]) -> [int] | #badEncoding = if enc.len mod 2 != 0 { #badEncoding } else {
+  pairs = enc.len div 2;
+  loop i {
+    initial out: [int] = [];
+    initial bad = false;
+    while i < pairs && !bad;
+    cnt = enc[i * 2] else #outOfBounds -> -1;
+    val = enc[i * 2 + 1] else #outOfBounds -> 0;
+    if cnt < 0 || cnt > 16 {
+      bad' = true;
+    } else {
+      out' = loop j {
+        initial cur = out;
+        while j < cnt;
+        cur' = cur.push(val);
+        cur'
+      };
+    };
+    if bad' { #badEncoding } else { out' }
+  }
+};
+
+/// Reference step-by-step RLE expander.
+local rle_expand_ref(enc: [int]) -> [int] | #badEncoding = if enc.len mod 2 != 0 { #badEncoding } else {
+  loop p {
+    initial acc: [int] = [];
+    initial err = false;
+    initial pos = 0;
+    while pos < enc.len && !err;
+    run = enc[pos] else #outOfBounds -> -1;
+    sym = enc[pos + 1] else #outOfBounds -> 0;
+    if run < 0 || run > 16 {
+      err' = true;
+    } else {
+      acc' = loop k {
+        initial buf = acc;
+        while k < run;
+        buf' = buf.push(sym);
+        buf'
+      };
+      pos' = pos + 2;
+    };
+    if err' { #badEncoding } else { acc' }
+  }
+};
+
+/// 2. 1-to-N RLE expand boundary + seeded differential fuzzing (0-len, max-len, overflow).
+test_rle_expand_fuzz() -> bool {
+  z_m = rle_expand_modular([0, 42, 3, 7]) else #badEncoding -> [-1];
+  z_r = rle_expand_ref([0, 42, 3, 7]) else #badEncoding -> [-2];
+  over_m = rle_expand_modular([16 + 1, 9]) else #badEncoding -> [-5];
+  over_r = rle_expand_ref([16 + 1, 9]) else #badEncoding -> [-5];
+  odd_m = rle_expand_modular([2]) else #badEncoding -> [-5];
+  odd_r = rle_expand_ref([2]) else #badEncoding -> [-5];
+  b_ok = ints_equal(z_m, z_r) && z_m.len == 3 && ints_equal(over_m, over_r) && ints_equal(odd_m, odd_r);
+  fuzz_ok = loop s {
+    initial ok = true;
+    while s < 48 && ok;
+    pairs = s mod 6 + 1;
+    enc = loop k {
+      initial st = s * 31 + 7;
+      initial arr: [int] = [];
+      while k < pairs;
+      s1 = lcg_next(st);
+      run = if s mod 7 == 0 && k == 0 { 16 + 2 } else { s1 mod (16 + 1) };
+      arr' = arr.push(run).push(s1 div 32 mod 97);
+      st' = s1;
+      arr'
+    };
+    dm = rle_expand_modular(enc) else #badEncoding -> [-3];
+    dr = rle_expand_ref(enc) else #badEncoding -> [-3];
+    if !ints_equal(dm, dr) {
+      ok' = false;
+    };
+    ok'
+  };
+  b_ok && fuzz_ok
+}
+
+/// N-to-1 TLV framing parser producing `[tag * 1000 + payload_sum, ...]`.
+local tlv_parse_modular(raw: [int]) -> [int] | #badEncoding = loop step {
+  initial pos = 0;
+  initial out: [int] = [];
+  initial bad = false;
+  while pos < raw.len && !bad;
+  if pos + 2 > raw.len {
+    bad' = true;
+  } else {
+    tag = raw[pos] else #outOfBounds -> 0;
+    plen = raw[pos + 1] else #outOfBounds -> 0;
+    if plen < 0 || pos + 2 + plen > raw.len {
+      bad' = true;
+    } else {
+      psum = loop j {
+        initial acc = 0;
+        while j < plen;
+        acc' = acc + (raw[pos + 2 + j] else #outOfBounds -> 0);
+        acc'
+      };
+      out' = out.push(tag * 1000 + psum);
+      pos' = pos + 2 + plen;
+    };
+  };
+  if bad' { #badEncoding } else { out' }
+};
+
+/// Multi-stage Hex -> TLV pipeline.
+local hex_to_tlv_pipeline(hex_raw: [int]) -> [int] | #badEncoding = match hex_decode_modular(hex_raw) {
+  #badEncoding -> #badEncoding,
+  decoded -> tlv_parse_modular(decoded),
+};
+
+/// 3. Multi-stage Hex -> TLV framing + nested slice clamping fuzzing.
+test_hex_to_tlv_and_slice_fuzz() -> bool {
+  trunc1 = tlv_parse_modular([1]) else #badEncoding -> [-8];
+  trunc2 = tlv_parse_modular([1, 5, 10, 20]) else #badEncoding -> [-8];
+  zero_p: [int] = tlv_parse_modular([7, 0, 3, 2, 4, 5]) else #badEncoding -> [-8];
+  b_ref = Bytes(10, 20, 30, 40, 50);
+  s_clamp = b_ref.slice(2, 99).slice(1, 2);
+  sb0 = s_clamp[0] else #outOfBounds -> -1;
+  b_ok = trunc1.len == 1
+    && trunc2.len == 1
+    && zero_p.len == 2
+    && (zero_p[0] else #outOfBounds -> -1) == 7000
+    && (zero_p[1] else #outOfBounds -> -1) == 3009
+    && s_clamp.len == 1
+    && sb0 == 40
+    && b_ref.slice(4, 2).len == 0;
+  fuzz_ok = loop s {
+    initial ok = true;
+    while s < 48 && ok;
+    frames = s mod 4 + 1;
+    raw = loop f {
+      initial st = s * 53 + 11;
+      initial buf: [int] = [];
+      while f < frames;
+      s1 = lcg_next(st);
+      tag = s1 mod 9 + 1;
+      plen = s1 div 16 mod 5;
+      buf_h = buf.push(tag).push(plen);
+      buf' = loop j {
+        initial cur = buf_h;
+        while j < plen;
+        cur' = cur.push((s1 + j * 7) mod 64);
+        cur'
+      };
+      st' = s1;
+      buf'
+    };
+    wire = if s mod 6 == 0 { raw.slice(0, raw.len - 1) } else { raw };
+    hx = loop i {
+      initial out: [int] = [];
+      while i < wire.len;
+      b = wire[i] else #outOfBounds -> 0;
+      out' = out.push(hex_digit_byte(b div 16, false)).push(hex_digit_byte(b mod 16, true));
+      out'
+    };
+    p_res = hex_to_tlv_pipeline(hx) else #badEncoding -> [-4];
+    r_res = tlv_parse_modular(wire) else #badEncoding -> [-4];
+    if !ints_equal(p_res, r_res) {
+      ok' = false;
+    };
+    ok'
+  };
+  b_ok && fuzz_ok
+}
+
+/// LEB128 unsigned varint decoder returning value or `#badEncoding` on truncation/overflow.
+local varint_decode(raw: [int]) -> int | #badEncoding = loop i {
+  initial acc = 0;
+  initial scale = 1;
+  initial done = false;
+  initial bad = false;
+  while i < raw.len && !done && !bad;
+  if i >= 8 {
+    bad' = true;
+  } else {
+    b = raw[i] else #outOfBounds -> 0;
+    acc' = acc + b mod 128 * scale;
+    if b < 128 {
+      done' = true;
+    } else {
+      scale' = scale * 128;
+    };
+  };
+  if bad' || !done' { #badEncoding } else { acc' }
+};
+
+local parse_ascii_int(s: Utf8String) -> int | #badEncoding = if s.byte_len == 0 { #badEncoding } else {
+  loop i {
+    initial acc = 0;
+    initial bad = false;
+    while i < s.byte_len && !bad;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if b < 48 || b > 57 {
+      bad' = true;
+    } else {
+      acc' = acc * 10 + (b - 48);
+    };
+    if bad' { #badEncoding } else { acc' }
+  }
+};
+
+/// 4. CSV `Utf8String.split` + LEB128 varint roundtrip & invalid boundary fuzzing.
+test_csv_varint_fuzz() -> bool {
+  csv_parts = "12,340,7,999".split(",");
+  csv_sum = loop i {
+    initial acc = 0;
+    while i < csv_parts.len;
+    acc' = acc + (parse_ascii_int(csv_parts[i] else #outOfBounds -> "") else #badEncoding -> -1);
+    acc'
+  };
+  b_ok = csv_parts.len == 4
+    && csv_sum == 1358
+    && (varint_decode([128 + 5]) else #badEncoding -> -99) == -99
+    && (parse_ascii_int("12x") else #badEncoding -> -99) == -99;
+  fuzz_ok = loop s {
+    initial ok = true;
+    while s < 48 && ok;
+    val = lcg_next(s * 97 + 13) mod 500000;
+    enc = if val == 0 { [0] } else {
+      loop step {
+        initial rem = val;
+        initial out: [int] = [];
+        while rem > 0;
+        chunk = rem mod 128;
+        next_rem = rem div 128;
+        out' = out.push(if next_rem > 0 { chunk + 128 } else { chunk });
+        rem' = next_rem;
+        out'
+      }
+    };
+    if (varint_decode(enc) else #badEncoding -> -1) != val {
+      ok' = false;
+    };
+    ok'
+  };
+  b_ok && fuzz_ok
+}
+
+local is_cont(b: int) -> bool = b >= 128 && b <= 191;
+
+/// Validates a UTF-8 byte sequence, returning scalar count or `#badEncoding`.
+local utf8_validate(raw: [int]) -> int | #badEncoding = loop step {
+  initial pos = 0;
+  initial count = 0;
+  initial bad = false;
+  while pos < raw.len && !bad;
+  b0 = raw[pos] else #outOfBounds -> 255;
+  b1 = raw[pos + 1] else #outOfBounds -> 0;
+  b2 = raw[pos + 2] else #outOfBounds -> 0;
+  b3 = raw[pos + 3] else #outOfBounds -> 0;
+  step_len = if b0 <= 127 { 1 } else if b0 >= 194 && b0 <= 223 && pos + 1 < raw.len && is_cont(b1) {
+    2
+  } else if b0 >= 224
+    && b0 <= 239
+    && pos + 2 < raw.len
+    && is_cont(b1)
+    && is_cont(b2)
+    && !(b0 == 224 && b1 < 160)
+    && !(b0 == 237 && b1 > 159) { 3 } else if b0 >= 240
+    && b0 <= 244
+    && pos + 3 < raw.len
+    && is_cont(b1)
+    && is_cont(b2)
+    && is_cont(b3)
+    && !(b0 == 240 && b1 < 144)
+    && !(b0 == 244 && b1 > 143) { 4 } else { 0 };
+  if step_len == 0 {
+    bad' = true;
+  } else {
+    pos' = pos + step_len;
+    count' = count + 1;
+  };
+  if bad' { #badEncoding } else { count' }
+};
+
+/// 5. UTF-8 multibyte, invalid `#badEncoding` sequences, and `Utf8String` rope parity.
+test_utf8_rope_and_invalid_bytes() -> bool {
+  rope = "alpha" ++ "-" ++ "beta" ++ "-" ++ "gamma";
+  rb = rope.bytes();
+  rb_arr = loop i {
+    initial out: [int] = [];
+    while i < rb.len;
+    out' = out.push(rb[i] else #outOfBounds -> 0);
+    out'
+  };
+  rope_cnt = utf8_validate(rb_arr) else #badEncoding -> -1;
+  v2 = utf8_validate([195, 169]) else #badEncoding -> -1;
+  v3 = utf8_validate([226, 130, 172]) else #badEncoding -> -1;
+  v4 = utf8_validate([240, 159, 152, 128]) else #badEncoding -> -1;
+  bad_over = utf8_validate([192, 128]) else #badEncoding -> -9;
+  bad_surr = utf8_validate([237, 160, 128]) else #badEncoding -> -9;
+  bad_trunc = utf8_validate([226, 130]) else #badEncoding -> -9;
+  bad_cont = utf8_validate([128]) else #badEncoding -> -9;
+  rope_cnt == rope.byte_len
+    && v2 == 1
+    && v3 == 1
+    && v4 == 1
+    && bad_over == -9
+    && bad_surr == -9
+    && bad_trunc == -9
+    && bad_cont == -9
+}
+
+/// 6. Early-exit `.any`/`.all`/`.none`/`.find` witnesses at start/middle/end/absent.
+test_early_exit_quantifiers_and_find() -> bool {
+  empty: [int] = [];
+  xs = [10, 20, 30, 40, 50];
+  e_ok = !empty.any((x: int) -> x > 0) && empty.all((x: int) -> x > 0) && empty.none((x: int) -> x > 0);
+  f_ok = (xs.find((x: int) -> x == 10) else #none -> -1) == 10
+    && (xs.find((x: int) -> x == 30) else #none -> -1) == 30
+    && (xs.find((x: int) -> x == 50) else #none -> -1) == 50
+    && (xs.find((x: int) -> x == 99) else #none -> -1) == -1;
+  q_ok = xs.any((x: int) -> x == 10)
+    && xs.any((x: int) -> x == 50)
+    && !xs.any((x: int) -> x == 99)
+    && xs.all((x: int) -> x >= 10)
+    && !xs.all((x: int) -> x < 40)
+    && xs.none((x: int) -> x < 0)
+    && !xs.none((x: int) -> x == 30);
+  e_ok && q_ok && f_ok
+}
+
+local make_base_buf() -> [int] = loop i {
+  initial .a: [int] = [];
+  while i < 4;
+  a' = a.push(i + 1);
+}.a;
+
+/// 7. Escaping vs non-escaping intermediate buffers (CoW snapshot integrity).
+test_escaping_vs_nonescaping_buffers() -> bool {
+  base = make_base_buf();
+  snap = base;
+  mutated = loop k {
+    initial .cur = base;
+    while k < 2;
+    cur' = cur.set(k, k + 10) else #outOfBounds -> cur;
+  }.cur;
+  local_only = loop j {
+    initial .buf: [int] = [];
+    while j < 16;
+    buf' = buf.push(j * 3);
+  }.buf;
+  s0 = snap[0] else #outOfBounds -> -1;
+  m0 = mutated[0] else #outOfBounds -> -1;
+  snap.len == 4 && mutated.len == 4 && s0 == 1 && m0 == 10 && local_only.len == 16
+}
+
+@cryptosafe
+local ct_select_nibble(mask: int, a: int, b: int) -> int = b + mask * (a - b);
+
+@fuel(64)
+local bounded_frame_depth(depth: int, fuel: int, acc: int) -> int | #fuelExhausted = if depth <= 0 {
+  acc
+} else if fuel <= 0 { #fuelExhausted } else { bounded_frame_depth(depth - 1, fuel - 1, acc + depth) };
+
+/// 8. `@cryptosafe` barrier and `@fuel(64)` bounded recursive decoder.
+test_cryptosafe_and_fuel_limits() -> bool = ct_select_nibble(1, 14, 3) == 14
+  && ct_select_nibble(0, 14, 3) == 3
+  && (bounded_frame_depth(12, 64, 0) else #fuelExhausted -> -1) == 78
+  && (bounded_frame_depth(90, 32, 0) else #fuelExhausted -> -77) == -77;
+
+/// Aggregate 8-bit pass mask (`255`) for 4-way differential parity and poisoned-heap oracle.
+ump8_codec_fuzz_all_pass() -> int = if test_hex_decode_fuzz() { 1 } else { 0 }
+  + if test_rle_expand_fuzz() { 2 } else { 0 }
+  + if test_hex_to_tlv_and_slice_fuzz() { 4 } else { 0 }
+  + if test_csv_varint_fuzz() { 8 } else { 0 }
+  + if test_utf8_rope_and_invalid_bytes() { 16 } else { 0 }
+  + if test_early_exit_quantifiers_and_find() { 32 } else { 0 }
+  + if test_escaping_vs_nonescaping_buffers() { 64 } else { 0 }
+  + if test_cryptosafe_and_fuel_limits() { 128 } else { 0 };

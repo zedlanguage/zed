@@ -1,0 +1,182 @@
+//! UMP-8J Core-0 Hardware-PMU Scaling & Fail-Closed Negative Controls for Multi-Stage Codecs.
+//!
+//! Benchmarks 1x -> 8x scaling (`RetiredInstructions` and heap bytes) across multi-stage hex -> TLV, RLE ->
+//! CSV/varint, UTF-8 rope scan, early-exit stream quantifiers, zero-alloc scalar varint, and `O(1)`
+//! `@cryptosafe` nibble decode, plus fail-closed negative controls.
+
+local HEX_RADIX = 16;
+
+local ASCII_ZERO = 48;
+
+local ASCII_NINE = 57;
+
+local ASCII_LOWER_A = 97;
+
+local ASCII_LOWER_F = 102;
+
+local HEX_ALPHA_BASE = 10;
+
+local TLV_HDR_LEN = 2;
+
+local VARINT_CONT = 128;
+
+local RLE_RUN = 3;
+
+local CHECKSUM_MOD = 1000000007;
+
+local hex_nib(b: int) -> int = if b >= ASCII_ZERO && b <= ASCII_NINE { b - ASCII_ZERO } else if b
+  >= ASCII_LOWER_A
+  && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + HEX_ALPHA_BASE } else { 0 };
+
+local hex_ch(nib: int) -> int = if nib < HEX_ALPHA_BASE { ASCII_ZERO + nib } else {
+  ASCII_LOWER_A + (nib - HEX_ALPHA_BASE)
+};
+
+/// Multi-stage 2-to-1 hex decode -> N-to-1 TLV frame checksum (`O(n)`, `MustAllocate`).
+bench_alloc_hex_to_tlv(n: int) -> int {
+  raw = loop i {
+    initial out: [int] = [];
+    while i < n;
+    tag = i mod 7 + 1;
+    val = i * 13 mod 127;
+    out' = out
+      .push(hex_ch(tag div HEX_RADIX))
+      .push(hex_ch(tag mod HEX_RADIX))
+      .push(hex_ch(0))
+      .push(hex_ch(1))
+      .push(hex_ch(val div HEX_RADIX))
+      .push(hex_ch(val mod HEX_RADIX));
+    out'
+  };
+  pairs = raw.len div 2;
+  decoded = loop j {
+    initial buf: [int] = [];
+    while j < pairs;
+    hi = hex_nib(raw[j * 2] else #outOfBounds -> 0);
+    lo = hex_nib(raw[j * 2 + 1] else #outOfBounds -> 0);
+    buf' = buf.push(hi * HEX_RADIX + lo);
+    buf'
+  };
+  loop pos {
+    initial idx = 0;
+    initial acc = 0;
+    while idx + TLV_HDR_LEN < decoded.len;
+    tag = decoded[idx] else #outOfBounds -> 0;
+    plen = decoded[idx + 1] else #outOfBounds -> 0;
+    pay = decoded[idx + 2] else #outOfBounds -> 0;
+    acc' = (acc + tag * 31 + pay) mod CHECKSUM_MOD;
+    idx' = idx + TLV_HDR_LEN + plen;
+    acc'
+  }
+}
+
+/// Multi-stage 1-to-N RLE expand -> varint checksum (`O(n)`, `MustAllocate`).
+bench_alloc_rle_to_csv(n: int) -> int {
+  expanded = loop i {
+    initial out: [int] = [];
+    while i < n;
+    v = (i * 5 + 3) mod 120;
+    out' = out.push(v).push(v).push(v);
+    out'
+  };
+  loop j {
+    initial acc = 0;
+    while j < expanded.len;
+    x = expanded[j] else #outOfBounds -> 0;
+    acc' = (acc + x * RLE_RUN + 1) mod CHECKSUM_MOD;
+    acc'
+  }
+}
+
+/// `Utf8String` rope segment array + `.bytes()` UTF-8 scan (`O(n)`, `MustAllocate`).
+bench_alloc_utf8_rope_scan(n: int) -> int {
+  segs = loop i {
+    initial out: [Utf8String] = [];
+    while i < n;
+    seg = if i mod 2 == 0 { "ab" ++ "cd" } else { "ef" ++ "gh" };
+    out' = out.push(seg);
+    out'
+  };
+  loop j {
+    initial acc = 0;
+    while j < segs.len;
+    s = segs[j] else #outOfBounds -> "";
+    bs = s.bytes();
+    b0 = bs[0] else #outOfBounds -> 0;
+    b3 = bs[3] else #outOfBounds -> 0;
+    acc' = acc + b0 + b3;
+    acc'
+  }
+}
+
+/// Array build + early-exit `.any`/`.all`/`.none`/`.find` pipeline (`O(n)`, `MustAllocate`).
+bench_alloc_stream_early_exit(n: int) -> int {
+  xs = loop i {
+    initial out: [int] = [];
+    while i < n;
+    out' = out.push(i + 1);
+    out'
+  };
+  has_end = if xs.any((x: int) -> x == n) { 1 } else { 0 };
+  all_pos = if xs.all((x: int) -> x > 0) { 2 } else { 0 };
+  no_neg = if xs.none((x: int) -> x < 0) { 4 } else { 0 };
+  found = xs.find((x: int) -> x == n) else #none -> 0;
+  has_end + all_pos + no_neg + found
+}
+
+/// Zero-alloc scalar varint encode/decode loop (`O(n)`, `ExpectZero`).
+bench_zero_varint_decode(n: int) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  v = (i * 17 + 9) mod 16000;
+  lo = v mod VARINT_CONT;
+  hi = v div VARINT_CONT;
+  dec = lo + hi * VARINT_CONT;
+  acc' = (acc + dec) mod CHECKSUM_MOD;
+  acc'
+};
+
+@cryptosafe
+local ct_pick(mask: int, a: int, b: int) -> int = b + mask * (a - b);
+
+/// Constant-time `@cryptosafe` nibble decode (`O(1)`, `ExpectZero`).
+bench_o1_cryptosafe_nibble(n: int) -> int {
+  m = n mod 2;
+  ct_pick(m, hex_nib(ASCII_LOWER_F), hex_nib(ASCII_NINE))
+}
+
+/// Fail-closed negative control: quadratic `O(n^2)` TLV scan.
+bench_neg_quadratic_tlv(n: int) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  inner = loop j {
+    initial s = 0;
+    while j < n;
+    s' = s + (i + j) mod 13;
+    s'
+  };
+  acc' = acc + inner;
+  acc'
+};
+
+/// Fail-closed negative control: unexpected heap allocation under `ExpectZero`.
+bench_zero_neg_alloc_codec(n: int) -> int {
+  buf = loop i {
+    initial out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+    out'
+  };
+  buf.len
+}
+
+/// Smoke test verifying all UMP-8J benchmark entry points produce deterministic non-zero outputs.
+test_ump8_codec_pmu_smoke() -> bool {
+  a = bench_alloc_hex_to_tlv(16);
+  b = bench_alloc_rle_to_csv(16);
+  c = bench_alloc_utf8_rope_scan(16);
+  d = bench_alloc_stream_early_exit(16);
+  e = bench_zero_varint_decode(16);
+  f = bench_o1_cryptosafe_nibble(16);
+  a > 0 && b > 0 && c > 0 && d == 23 && e > 0 && f == 9
+}
