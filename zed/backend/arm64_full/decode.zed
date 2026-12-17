@@ -266,7 +266,6 @@ local dec_dp_reg(w: int) -> ArmInst {
   } else { invalid_inst() }
 }
 
-/// Decodes GPR & FP load/store unsigned offset, register-indexed, unscaled, and pair ops.
 local A64_MEM_MODE_REG_OR_LIT = 0;
 
 local A64_MEM_MODE_UOFF = 1;
@@ -277,6 +276,7 @@ local A64_PAIR_MODE_OFFSET = 2;
 
 local A64_PAIR_MODE_PRE = 3;
 
+/// Decodes GPR & FP load/store unsigned offset, register-indexed, unscaled, and pair ops.
 local dec_mem(w: int) -> ArmInst {
   top5 = ubits(w, 27, 5);
   if top5 == 31 {
@@ -284,8 +284,8 @@ local dec_mem(w: int) -> ArmInst {
     mode = ubits(w, 24, 2);
     opc = ubits(w, 22, 2);
     if opc > 1 { invalid_inst() } else if mode == A64_MEM_MODE_UOFF {
-      op = if is_fp == 1 then if opc == 1 then A64_OP_LDR_D_UOFF else A64_OP_STR_D_UOFF else if opc
-        == 1 then A64_OP_LDR_UOFF else A64_OP_STR_UOFF;
+      op = if is_fp == 1 && opc == 1 then A64_OP_LDR_D_UOFF else if is_fp
+        == 1 then A64_OP_STR_D_UOFF else if opc == 1 then A64_OP_LDR_UOFF else A64_OP_STR_UOFF;
       mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, ubits(w, 10, 12) * A64_WORD_BYTES, 0, 0)
     } else if mode == A64_MEM_MODE_REG_OR_LIT && is_fp == 0 && ubits(w, 21, 1) == 1 && ubits(w, 10, 6) == 30 {
       // `LDR/STR Xt, [Xn, Xm, LSL #3]`: `opt=011, S=1, 10` -> `[15:10] == 011110 == 30`

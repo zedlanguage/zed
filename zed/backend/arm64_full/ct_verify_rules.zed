@@ -285,7 +285,7 @@ local check_ct_mem_frame(
         && bitAnd(fp_saved, FRAME_SAVED_LR) != 0;
       if ok_l then CT_OK else CT_ERR_DIT_FRAME
     } else { CT_OK }
-  } else { if a64_is_frame_reg(inst.rd) then CT_ERR_SECRET_ADDR else CT_OK }
+  } else if a64_is_frame_reg(inst.rd) { CT_ERR_SECRET_ADDR } else { CT_OK }
 }
 
 next_ct_fp_saved(inst: ArmInst, fp_saved: int) -> int {

@@ -124,6 +124,9 @@ local struct SpvP1 {
 
 local kv_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
+local kv_sat_mul(a: int, b: int) -> int = if a <= 0 || b <= 0 { 0 } else if a > KV_SMEM_LIMIT_32K
+  || b > KV_SMEM_LIMIT_32K { KV_SMEM_LIMIT_32K + 1 } else { a * b };
+
 local kv_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
@@ -169,23 +172,25 @@ local spv_p1_decl(s: SpvP1, words: [int], pos: int, op: int, wc: int, bnd: int) 
     lx = kv_get(words, pos + 3, 0);
     ly = kv_get(words, pos + 4, 0);
     lz = kv_get(words, pos + 5, 0);
-    tot = lx * ly * lz;
-    if lx < 1 || ly < 1 || lz < 1 || tot > KV_MAX_WG_THREADS || tot mod KV_WARP_SIZE != 0 {
-      s with { err = KV_ERR_WG }
-    } else { s with { lthr = tot } }
+    in_r = lx is int[1..=1024] && ly is int[1..=1024] && lz is int[1..=1024];
+    tot = if in_r then lx * ly * lz else 0;
+    if !in_r || tot > KV_MAX_WG_THREADS || tot mod KV_WARP_SIZE != 0 then s with {
+      err = KV_ERR_WG,
+    } else s with { lthr = tot }
   } else if op is int[21..=22] && wc >= 3 {
     id = kv_get(words, pos + 1, -1);
     sz = kv_get(words, pos + 2, 0) div KV_BYTE_SHIFT;
     if id > 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
   } else if op is int[23..=24] && wc >= 4 {
     id = kv_get(words, pos + 1, -1);
-    sz = kv_get(s.ty_b, kv_get(words, pos + 2, -1), 0) * kv_get(words, pos + 3, 0);
+    sz = kv_sat_mul(kv_get(s.ty_b, kv_get(words, pos + 2, -1), 0), kv_get(words, pos + 3, 0));
     if id > 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
   } else if op == KV_OP_TYPE_ARR && wc >= 4 {
     id = kv_get(words, pos + 1, -1);
-    eb = kv_get(s.ty_b, kv_get(words, pos + 2, -1), 0);
-    cnt = kv_get(s.cval, kv_get(words, pos + 3, -1), 0);
-    sz = if eb > 0 && cnt > 0 then eb * cnt else 0;
+    sz = kv_sat_mul(
+      kv_get(s.ty_b, kv_get(words, pos + 2, -1), 0),
+      kv_get(s.cval, kv_get(words, pos + 3, -1), 0),
+    );
     if id > 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
   } else if op == KV_OP_TYPE_STRUCT && wc >= 2 {
     id = kv_get(words, pos + 1, -1);

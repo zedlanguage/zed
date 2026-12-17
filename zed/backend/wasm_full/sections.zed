@@ -127,28 +127,70 @@ VAL_FUNCREF() -> int[0..=255] = WASM_VAL_FUNCREF;
 /// Core WebAssembly empty block type byte (`0x40`).
 BLOCK_VOID() -> int[0..=255] = WASM_BLOCK_VOID;
 
+local WASM_MAGIC_A = 0x61;
+
+local WASM_MAGIC_S = 0x73;
+
+local WASM_MAGIC_M = 0x6D;
+
+local UTF8_CONT_LO = 0x80;
+
+local UTF8_CONT_HI = 0xBF;
+
+local UTF8_2B_LO = 0xC2;
+
+local UTF8_2B_HI = 0xDF;
+
+local UTF8_3B_LO = 0xE0;
+
+local UTF8_3B_SURR = 0xED;
+
+local UTF8_3B_HI = 0xEF;
+
+local UTF8_3B_E0_MIN = 0xA0;
+
+local UTF8_3B_ED_MAX = 0x9F;
+
+local UTF8_4B_LO = 0xF0;
+
+local UTF8_4B_HI = 0xF4;
+
+local UTF8_4B_F0_MIN = 0x90;
+
+local UTF8_4B_F4_MAX = 0x8F;
+
+local WASM_S32_SIGN = 2147483648;
+
+local WASM_U32_MOD = 4294967296;
+
 /// Returns the canonical 8-byte core WebAssembly binary header (`\0asm\x01\x00\x00\x00`).
-wasm_core_header() -> [int] = [0, 97, 115, 109, 1, 0, 0, 0];
+wasm_core_header() -> [int] = [0, WASM_MAGIC_A, WASM_MAGIC_S, WASM_MAGIC_M, 1, 0, 0, 0];
 
 /// Returns step length (`1..=4`) for a valid RFC-3629 UTF-8 sequence at [pos], or `0` if invalid.
 local utf8_step_len(bytes: [int], pos: int, n: int) -> int {
   b0 = get_byte(bytes, pos, -1);
-  if b0 >= 0 && b0 < 128 { 1 } else if b0 >= 194 && b0 <= 223 {
+  if b0 >= 0 && b0 < UTF8_CONT_LO { 1 } else if b0 >= UTF8_2B_LO && b0 <= UTF8_2B_HI {
     b1 = get_byte(bytes, pos + 1, -1);
-    if pos + 1 < n && b1 >= 128 && b1 <= 191 then 2 else 0
-  } else if b0 >= 224 && b0 <= 239 {
+    if pos + 1 < n && b1 >= UTF8_CONT_LO && b1 <= UTF8_CONT_HI then 2 else 0
+  } else if b0 >= UTF8_3B_LO && b0 <= UTF8_3B_HI {
     b1 = get_byte(bytes, pos + 1, -1);
     b2 = get_byte(bytes, pos + 2, -1);
-    lo = if b0 == 224 then 160 else 128;
-    hi = if b0 == 237 then 159 else 191;
-    if pos + 2 < n && b1 >= lo && b1 <= hi && b2 >= 128 && b2 <= 191 then 3 else 0
-  } else if b0 >= 240 && b0 <= 244 {
+    lo = if b0 == UTF8_3B_LO then UTF8_3B_E0_MIN else UTF8_CONT_LO;
+    hi = if b0 == UTF8_3B_SURR then UTF8_3B_ED_MAX else UTF8_CONT_HI;
+    if pos + 2 < n && b1 >= lo && b1 <= hi && b2 >= UTF8_CONT_LO && b2 <= UTF8_CONT_HI then 3 else 0
+  } else if b0 >= UTF8_4B_LO && b0 <= UTF8_4B_HI {
     b1 = get_byte(bytes, pos + 1, -1);
     b2 = get_byte(bytes, pos + 2, -1);
     b3 = get_byte(bytes, pos + 3, -1);
-    lo = if b0 == 240 then 144 else 128;
-    hi = if b0 == 244 then 143 else 191;
-    if pos + 3 < n && b1 >= lo && b1 <= hi && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 then 4 else 0
+    lo = if b0 == UTF8_4B_LO then UTF8_4B_F0_MIN else UTF8_CONT_LO;
+    hi = if b0 == UTF8_4B_HI then UTF8_4B_F4_MAX else UTF8_CONT_HI;
+    if pos + 3 < n
+      && b1 >= lo
+      && b1 <= hi
+      && b2 >= UTF8_CONT_LO
+      && b2 <= UTF8_CONT_HI
+      && b3 >= UTF8_CONT_LO
+      && b3 <= UTF8_CONT_HI then 4 else 0
   } else { 0 }
 }
 
@@ -243,7 +285,7 @@ emit_memory_section(min_pages: int[0..], max_pages: int) -> [int] {
   frame_section(WASM_SEC_MEMORY, pl) else #wasmSectionBounds -> []
 }
 
-local wrap_s32(v: int) -> int = if v >= 2147483648 && v <= 4294967295 then v - 4294967296 else v;
+local wrap_s32(v: int) -> int = if v >= WASM_S32_SIGN && v <= WASM_MAX_U32() then v - WASM_U32_MOD else v;
 
 /// Encodes one `i32` global entry (`mut`/`const`) initialized to [init_val].
 encode_i32_global(is_mut: bool, init_val: int) -> [int] {

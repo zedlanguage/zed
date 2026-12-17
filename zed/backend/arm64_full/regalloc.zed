@@ -432,7 +432,7 @@ arm64_regalloc_cfg(fn: IrFunc) -> RegAllocResult {
       i,
       crosses,
     ) else pick_bank_slot(f_end, fp_cc, fn.max_fp, i, crosses);
-    phys = if slot >= 0 then if is_fp then fp_slot_to_phys(slot) else gpr_slot_to_phys(slot) else -1;
+    phys = if slot < 0 then -1 else if is_fp then fp_slot_to_phys(slot) else gpr_slot_to_phys(slot);
     (sp_id, nft, nbh, nsn, nsp) = if prod && slot < 0 {
       alloc_spill_slot(rel_fs, rel_ft, bhead, snext, spills, my_end)
     } else { (-1, rel_ft, bhead, snext, spills) };

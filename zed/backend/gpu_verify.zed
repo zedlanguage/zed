@@ -100,9 +100,24 @@ local gv_valid_devices(d: int) -> bool = d is int[1, 2, 4, 8];
 
 /// Verifies hardware accumulator bit-width across all 5 SKUs and 4 Ozaki alphabets (`64` Fixed, `31` INT8,
 /// `24` Blackwell/CDNA4 FP8/FP4); blocks FP6 and Hopper/Metal FP8/FP4 (`#targetBlocker`).
+local GV_ACCUM_FIXED_BITS = 64;
+
+local GV_ACCUM_INT8_BITS = 31;
+
+local GV_ACCUM_FP_BITS = 24;
+
+local GV_DIGEST_SKU_MUL = 1009;
+
+local GV_DIGEST_ALPHA_MUL = 131;
+
+local GV_DIGEST_DEV_MUL = 17;
+
 gpu_verify_sku_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker = if !(sku_id is int[1..=5])
-  || !(alphabet_id is int[0..=2, 4]) { #targetBlocker } else if alphabet_id == 0 { 64 } else if alphabet_id
-  == 1 { 31 } else if sku_id is int[1, 3] { 24 } else { #targetBlocker };
+  || !(alphabet_id is int[0..=2, 4]) { #targetBlocker } else if alphabet_id == 0 {
+  GV_ACCUM_FIXED_BITS
+} else if alphabet_id == 1 { GV_ACCUM_INT8_BITS } else if sku_id is int[1, 3] { GV_ACCUM_FP_BITS } else {
+  #targetBlocker
+};
 
 /// Unified fail-closed pre-emission GPU verification policy check enforcing SKU, budget, opt-in,
 /// `@cryptosafe`, and power-of-two device count (`1, 2, 4, 8`).
@@ -122,7 +137,10 @@ gpu_verify_pre_emission_check(cfg: GpuVerifyConfig) -> GpuVerifyVerdict | GpuVer
   match gpu_verify_sku_accum_bits(cfg.target_sku, cfg.alphabet_id) {
     #targetBlocker -> #targetBlocker,
     acc_bits -> {
-      dg = cfg.target_sku * 1009 + cfg.alphabet_id * 131 + cfg.num_devices * 17 + acc_bits;
+      dg = cfg.target_sku * GV_DIGEST_SKU_MUL
+        + cfg.alphabet_id * GV_DIGEST_ALPHA_MUL
+        + cfg.num_devices * GV_DIGEST_DEV_MUL
+        + acc_bits;
       GpuVerifyVerdict(
         admitted: true,
         ozaki_accum_bits: acc_bits,
@@ -248,5 +266,5 @@ gpu_verify_cross_device_f64_parity(vals: [f64], wave_offsets: [int]) -> int
   b2 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 2));
   b4 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 4));
   b8 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 8));
-  if b1 == b2 && b2 == b4 && b4 == b8 { if b1 <= 0 then 1 else b1 } else { #partitionDivergence }
+  if b1 != b2 || b2 != b4 || b4 != b8 { #partitionDivergence } else if b1 <= 0 { 1 } else { b1 }
 };

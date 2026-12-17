@@ -2,27 +2,81 @@
 //! AArch64 `BL` hot-patcher (`arm64_patch_bl26`) and Mach-O 64-bit relocatable `.o` emitter (`0xFEEDFACF`,
 //! `CPU_TYPE_ARM64`, `LC_SEGMENT_64`, `ARM64_RELOC_BRANCH26`, `LC_SYMTAB`).
 
+local MO_BYTE_RADIX = 256;
+
+local MO_MAX_BYTE = 255;
+
+local A64_INSN_BYTES = 4;
+
+local A64_BL_BASE = 0x9400_0000;
+
+local A64_BL_MIN_WORDS = -33554432;
+
+local A64_BL_MAX_WORDS = 33554431;
+
+local A64_IMM26_MOD = 67108864;
+
+local MH_MAGIC_64 = 0xFEED_FACF;
+
+local CPU_TYPE_ARM64 = 0x0100_000C;
+
+local MH_OBJECT = 1;
+
+local MH_SUBSECTIONS_VIA_SYMBOLS = 0x2000;
+
+local LC_SEGMENT_64 = 0x19;
+
+local LC_SEGMENT_64_SIZE = 152;
+
+local LC_SYMTAB = 2;
+
+local LC_SYMTAB_SIZE = 24;
+
+local MO_HDR_CMDS_SIZE = 176;
+
+local MO_TEXT_OFF = 208;
+
+local MO_RELOC_SIZE = 8;
+
+local MO_NLIST64_SIZE = 16;
+
+local MO_VM_PROT_RWX = 7;
+
+local S_ATTR_PURE_INSNS = 0x8000_0400;
+
+local ARM64_RELOC_BRANCH26_FLAGS = 0x2D00_0000;
+
+local N_SECT_EXT = 0x0F;
+
+local N_UNDF_EXT = 0x01;
+
+local MO_FN_STR_STRIDE = 9;
+
+local MO_EXT_STRX = 37;
+
 local mo_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
 local mo_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
   v.set(idx, val) else #outOfBounds -> []
 } else { v };
 
-local mo_push_u16(buf: Vec(int), v: int) -> Vec(int) = buf.push(v mod 256).push(v div 256 mod 256);
+local mo_push_u16(buf: Vec(int), v: int) -> Vec(int) = buf
+  .push(v mod MO_BYTE_RADIX)
+  .push(v div MO_BYTE_RADIX mod 256);
 
 local mo_push_u32(buf: Vec(int), v: int) -> Vec(int) {
-  b0 = v mod 256;
-  q1 = v div 256;
-  b1 = q1 mod 256;
-  q2 = q1 div 256;
-  b2 = q2 mod 256;
-  b3 = q2 div 256 mod 256;
+  b0 = v mod MO_BYTE_RADIX;
+  q1 = v div MO_BYTE_RADIX;
+  b1 = q1 mod MO_BYTE_RADIX;
+  q2 = q1 div MO_BYTE_RADIX;
+  b2 = q2 mod MO_BYTE_RADIX;
+  b3 = q2 div MO_BYTE_RADIX mod MO_BYTE_RADIX;
   buf.push(b0).push(b1).push(b2).push(b3)
 }
 
 local mo_push_u64(buf: Vec(int), v: int) -> Vec(int) {
   lo = mo_push_u32(buf, v);
-  hi_v = v div 256 div 256 div 256 div 256;
+  hi_v = v div MO_BYTE_RADIX div MO_BYTE_RADIX div MO_BYTE_RADIX div MO_BYTE_RADIX;
   mo_push_u32(lo, hi_v)
 }
 
@@ -35,20 +89,20 @@ local mo_push_zeros(buf: Vec(int), count: int) -> Vec(int) = loop i {
 /// Patches a 26-bit PC-relative AArch64 `BL` word (`0x94000000 | (((target - reloc)/4) & 0x3FFFFFF)`)
 /// in-place inside a `UnitImage` code buffer; returns `[]` fail-closed on OOB, misalignment, or overflow.
 arm64_patch_bl26(code: Vec(int), reloc_off: int, target_off: int) -> Vec(int) {
-  delta = (target_off - reloc_off) div 4;
+  delta = (target_off - reloc_off) div A64_INSN_BYTES;
   if reloc_off < 0
-    || reloc_off + 4 > code.len
-    || reloc_off mod 4 != 0
-    || target_off mod 4 != 0
-    || delta < -33554432
-    || delta > 33554431 { [] } else {
-    word = 2483027968 + delta mod 67108864;
-    b0 = word mod 256;
-    q1 = word div 256;
-    b1 = q1 mod 256;
-    q2 = q1 div 256;
-    b2 = q2 mod 256;
-    b3 = q2 div 256 mod 256;
+    || reloc_off + A64_INSN_BYTES > code.len
+    || reloc_off mod A64_INSN_BYTES != 0
+    || target_off mod A64_INSN_BYTES != 0
+    || delta < A64_BL_MIN_WORDS
+    || delta > A64_BL_MAX_WORDS { [] } else {
+    word = A64_BL_BASE + delta mod A64_IMM26_MOD;
+    b0 = word mod MO_BYTE_RADIX;
+    q1 = word div MO_BYTE_RADIX;
+    b1 = q1 mod MO_BYTE_RADIX;
+    q2 = q1 div MO_BYTE_RADIX;
+    b2 = q2 mod MO_BYTE_RADIX;
+    b3 = q2 div MO_BYTE_RADIX mod MO_BYTE_RADIX;
     c1 = mo_set(code, reloc_off, b0);
     c2 = mo_set(c1, reloc_off + 1, b1);
     c3 = mo_set(c2, reloc_off + 2, b2);
@@ -79,7 +133,7 @@ local mo_inputs_valid(code: Vec(int), fn_offs: Vec(int), reloc_offs: Vec(int), h
       while i < code.len;
       initial .ok = r_ok;
       b = mo_get(code, i, -1);
-      ok' = if ok == 0 || b < 0 || b > 255 then 0 else 1;
+      ok' = if ok == 0 || b < 0 || b > MO_MAX_BYTE then 0 else 1;
     }.ok;
     b_ok != 0
   }
@@ -110,31 +164,37 @@ arm64_emit_macho64(code: Vec(int), fn_offs: Vec(int), reloc_offs: Vec(int), has_
     sym_cnt = fn_cnt + (if has_ext then 1 else 0);
 
     // Layout: mach_header_64 (32) + LC_SEGMENT_64 (72+80=152) + LC_SYMTAB (24) = 208 bytes
-    text_off = 208;
+    text_off = MO_TEXT_OFF;
     rel_off = text_off + code.len;
-    sym_off = rel_off + reloc_offs.len * 8;
-    str_off = sym_off + sym_cnt * 16;
+    sym_off = rel_off + reloc_offs.len * MO_RELOC_SIZE;
+    str_off = sym_off + sym_cnt * MO_NLIST64_SIZE;
 
     // 1. `mach_header_64` (32 B): magic=0xFEEDFACF, ARM64, MH_OBJECT=1, ncmds=2, sizeofcmds=176
-    h0 = mo_push_u32(mo_push_u32(mo_push_u32(mo_push_u32([], 4277009103), 16777228), 0), 1);
-    h1 = mo_push_u32(mo_push_u32(mo_push_u32(mo_push_u32(h0, 2), 176), 8192), 0);
+    h0 = mo_push_u32(mo_push_u32(mo_push_u32(mo_push_u32([], MH_MAGIC_64), CPU_TYPE_ARM64), 0), MH_OBJECT);
+    h1 = mo_push_u32(
+      mo_push_u32(mo_push_u32(mo_push_u32(h0, 2), MO_HDR_CMDS_SIZE), MH_SUBSECTIONS_VIA_SYMBOLS),
+      0,
+    );
 
     // 2. `LC_SEGMENT_64` (cmd=0x19=25, cmdsize=152) + `section_64` (`__TEXT,__text`, align=2^2)
-    seg0 = mo_push_zeros(mo_push_u32(mo_push_u32(h1, 25), 152), 16);
+    seg0 = mo_push_zeros(mo_push_u32(mo_push_u32(h1, LC_SEGMENT_64), LC_SEGMENT_64_SIZE), 16);
     seg1 = mo_push_u64(mo_push_u64(mo_push_u64(mo_push_u64(seg0, 0), code.len), text_off), code.len);
-    seg2 = mo_push_u32(mo_push_u32(mo_push_u32(mo_push_u32(seg1, 7), 7), 1), 0);
+    seg2 = mo_push_u32(mo_push_u32(mo_push_u32(mo_push_u32(seg1, MO_VM_PROT_RWX), MO_VM_PROT_RWX), 1), 0);
     sec0 = mo_push_zeros(seg2.push(95).push(95).push(116).push(101).push(120).push(116), 10);
     sec1 = mo_push_zeros(sec0.push(95).push(95).push(84).push(69).push(88).push(84), 10);
     sec2 = mo_push_u32(mo_push_u32(mo_push_u64(mo_push_u64(sec1, 0), code.len), text_off), 2);
     sec3 = mo_push_u32(
       mo_push_u32(mo_push_u32(sec2, if reloc_offs.len > 0 then rel_off else 0), reloc_offs.len),
-      2147484672,
+      S_ATTR_PURE_INSNS,
     );
     sec4 = mo_push_u32(mo_push_u32(mo_push_u32(sec3, 0), 0), 0);
 
     // 3. `LC_SYMTAB` (cmd=2, cmdsize=24)
     sym_cmd = mo_push_u32(
-      mo_push_u32(mo_push_u32(mo_push_u32(mo_push_u32(mo_push_u32(sec4, 2), 24), sym_off), sym_cnt), str_off),
+      mo_push_u32(
+        mo_push_u32(mo_push_u32(mo_push_u32(mo_push_u32(sec4, LC_SYMTAB), LC_SYMTAB_SIZE), sym_off), sym_cnt),
+        str_off,
+      ),
       strtab.len,
     );
 
@@ -147,16 +207,19 @@ arm64_emit_macho64(code: Vec(int), fn_offs: Vec(int), reloc_offs: Vec(int), has_
     b_rel = loop i {
       while i < reloc_offs.len;
       initial .out = b_text;
-      out' = mo_push_u32(mo_push_u32(out, mo_get(reloc_offs, i, 0)), ext_sym_idx + 754974720);
+      out' = mo_push_u32(
+        mo_push_u32(out, mo_get(reloc_offs, i, 0)),
+        ext_sym_idx + ARM64_RELOC_BRANCH26_FLAGS,
+      );
     }.out;
 
     // 5. `nlist_64` symbols (`0x0F`=N_SECT|N_EXT; `0x01`=N_UNDF|N_EXT) + string table
     b_sym = loop i {
       while i < fn_cnt;
       initial .out = b_rel;
-      out' = emit_nlist64(out, 1 + i * 9, 15, 1, mo_get(fn_offs, i, 0));
+      out' = emit_nlist64(out, 1 + i * MO_FN_STR_STRIDE, N_SECT_EXT, 1, mo_get(fn_offs, i, 0));
     }.out;
-    b_sym2 = if has_ext then emit_nlist64(b_sym, 37, 1, 0, 0) else b_sym;
+    b_sym2 = if has_ext then emit_nlist64(b_sym, MO_EXT_STRX, N_UNDF_EXT, 0, 0) else b_sym;
     loop i {
       while i < strtab.len;
       initial .out = b_sym2;

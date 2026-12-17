@@ -316,5 +316,5 @@ dist_verify_partition_invariance(payloads: [int], wave_offsets: [int]) -> int
   r2 = de_run_waves_on_devices(payloads, wave_offsets, 2);
   r4 = de_run_waves_on_devices(payloads, wave_offsets, 4);
   r8 = de_run_waves_on_devices(payloads, wave_offsets, 8);
-  if r1 == r2 && r2 == r4 && r4 == r8 { if r1 <= 0 then 1 else r1 } else { #partitionDivergence }
+  if r1 != r2 || r2 != r4 || r4 != r8 { #partitionDivergence } else if r1 <= 0 { 1 } else { r1 }
 };

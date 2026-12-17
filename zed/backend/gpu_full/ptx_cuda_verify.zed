@@ -219,7 +219,7 @@ local pcv_parse_uint(bs: [int], pos: int, hi: int) -> int = loop {
   if c < PCV_CH_ZERO || c > PCV_CH_NINE {
     break;
   };
-  val' = val * PCV_DEC_BASE + (c - PCV_CH_ZERO);
+  val' = if val > PCV_SMEM_LIMIT_48K then PCV_SMEM_LIMIT_48K + 1 else val * PCV_DEC_BASE + (c - PCV_CH_ZERO);
   p' = p + 1;
 }.val;
 
@@ -392,10 +392,12 @@ local pcv_step_ptx_line(s: PtxVerSt, bs: [int], pos: int, eol: int) -> PtxVerSt 
     sl1 = if def_h != 0 then s.seen_lbls.set(def_h, s.bars) else s.seen_lbls;
     tgts0 = if def_h != 0 && s.div_tgts.len > 0 then pcv_clear_tgt(s.div_tgts, def_h) else s.div_tgts;
     gp = pcv_parse_guard_pred(bs, pos, eol);
-    gp_div = gp != 0
-      && ((s.div_r.get(gp) else #notFound -> 0) != 0 || (s.def_p.get(gp) else #notFound -> 0) == 0 && st_tid);
+    gp_dr = s.div_r.get(gp) else #notFound -> 0;
+    gp_dp = s.def_p.get(gp) else #notFound -> 0;
+    gp_div = gp != 0 && (gp_dr != 0 || gp_dp == 0 && st_tid);
     bra_h = if gp_div then pcv_parse_bra_target(bs, pos, eol) else 0;
-    back_bars = if bra_h != 0 then (sl1.get(bra_h) else #notFound -> -1) else -1;
+    bra_seen = sl1.get(bra_h) else #notFound -> -1;
+    back_bars = if bra_h != 0 then bra_seen else -1;
     back_div_bar = back_bars >= 0 && s.bars > back_bars;
     tgts1 = if bra_h != 0 && back_bars < 0 then tgts0.push(bra_h) else tgts0;
     dret = s.div_ret || gp_div && pcv_has(bs, pos, eol, pcv_bytes("ret;"));
