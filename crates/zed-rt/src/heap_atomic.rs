@@ -67,7 +67,7 @@ impl RtHeap {
     pub(crate) fn header_tag_raw(ptr: NonNull<RcHeader>) -> ObjTag {
         #[expect(
             unsafe_code,
-            reason = "reading immutable ObjTag field at offset 8 via raw field pointer without forming &RcHeader"
+            reason = "reading immutable ObjTag field at offset 8 via raw field ptr without &RcHeader"
         )]
         // SAFETY: `ptr` points to a live `RcHeader`; `tag` is immutable after allocation.
         unsafe {
@@ -79,7 +79,7 @@ impl RtHeap {
     pub(crate) fn header_aux_raw(ptr: NonNull<RcHeader>) -> u8 {
         #[expect(
             unsafe_code,
-            reason = "reading immutable aux field at offset 9 via raw field pointer without forming &RcHeader"
+            reason = "reading immutable aux field at offset 9 via raw field ptr without &RcHeader"
         )]
         // SAFETY: `ptr` points to a live `RcHeader`; `aux` is immutable after allocation.
         unsafe {
@@ -91,7 +91,7 @@ impl RtHeap {
     pub(crate) fn header_len_raw(ptr: NonNull<RcHeader>) -> u32 {
         #[expect(
             unsafe_code,
-            reason = "reading immutable len field at offset 12 via raw field pointer without forming &RcHeader"
+            reason = "reading immutable len field at offset 12 via raw field ptr without &RcHeader"
         )]
         // SAFETY: `ptr` points to a live `RcHeader`; `len` is immutable once shared.
         unsafe {
@@ -103,7 +103,7 @@ impl RtHeap {
     pub(crate) fn header_cap_raw(ptr: NonNull<RcHeader>) -> u32 {
         #[expect(
             unsafe_code,
-            reason = "reading immutable cap field at offset 16 via raw field pointer without forming &RcHeader"
+            reason = "reading immutable cap field at offset 16 via raw field ptr without &RcHeader"
         )]
         // SAFETY: `ptr` points to a live `RcHeader`; `cap` is immutable after allocation.
         unsafe {
@@ -115,7 +115,7 @@ impl RtHeap {
     pub(crate) fn header_flags_raw(ptr: NonNull<RcHeader>) -> u16 {
         #[expect(
             unsafe_code,
-            reason = "reading immutable flags field at offset 10 via raw field pointer without forming &RcHeader"
+            reason = "reading immutable flags field at offset 10 via raw field ptr without &RcHeader"
         )]
         // SAFETY: `ptr` points to a live `RcHeader`; `flags` is immutable after allocation.
         unsafe {

@@ -188,7 +188,8 @@ impl RtHeap {
     /// Inserts or updates `(key, val)` in `old` with Perceus in-place reuse when unique.
     ///
     /// # Safety
-    /// `old` (consumed), `key` (borrowed), and `val` (borrowed) must be scalars or live objects owned by `self`.
+    /// `old` (consumed), `key` (borrowed), and `val` (borrowed) must be scalars or live objects
+    /// owned by `self`.
     pub unsafe fn pmap_insert(&mut self, old: Word, key: Word, val: Word) -> Result<Word, RtError> {
         self.pmap_insert_inner(old, key, val)
     }

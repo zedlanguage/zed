@@ -1,5 +1,5 @@
 //! Statically-unique (`rc == 1`) Perceus teardown fast path and poisoned-heap
-//! uniqueness oracle for the Unified Memory Plan (`design/05-compilation-and-runtime/10-unified-memory-plan.md`,
+//! uniqueness oracle for the Unified Memory Plan (`design/05-10`,
 //! Phase UMP-1B).
 //!
 //! When static Perceus partial evaluation (`zed_zir::StaticMemoryPlan`) proves a

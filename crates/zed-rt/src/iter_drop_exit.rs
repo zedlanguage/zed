@@ -53,9 +53,9 @@ pub struct ExitReclaimReport {
     pub freed_objects: u64,
     /// Pure heap bytes freed during exit teardown (`0` under `ExitNoFreePure`).
     pub freed_bytes: u64,
-    /// Pure heap objects intentionally skipped in `O(1)` under `ExitNoFreePure` (`0` under `FullTeardownVerify`).
+    /// Pure heap objects skipped in `O(1)` under `ExitNoFreePure` (`0` under `FullTeardownVerify`).
     pub skipped_pure_objects: u64,
-    /// Pure heap bytes intentionally skipped in `O(1)` under `ExitNoFreePure` (`0` under `FullTeardownVerify`).
+    /// Pure heap bytes skipped in `O(1)` under `ExitNoFreePure` (`0` under `FullTeardownVerify`).
     pub skipped_pure_bytes: u64,
 }
 

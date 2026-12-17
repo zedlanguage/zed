@@ -368,7 +368,8 @@ impl RtPolicyTable {
         limiter.try_acquire(now)
     }
 
-    /// Allocates a [`BoundedPortQueue<i64>`] handle (`mode`: 0=#full, 1=#dropOldest, 2=#dropNewest, 3=#block).
+    /// Allocates a [`BoundedPortQueue<i64>`] handle (`mode`: 0=#full, 1=#dropOldest,
+    /// 2=#dropNewest, 3=#block).
     pub fn new_bound(&mut self, capacity: i64, mode: i64) -> Result<u64, PolicyError> {
         let Ok(cap) = usize::try_from(capacity) else {
             return Err(PolicyError::InvalidConfig {
