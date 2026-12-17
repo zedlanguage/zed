@@ -129,15 +129,14 @@ local insert_top_frame_val(
   if stack.len == 0 { (stack, budget0, false) } else {
     (b1, fit) = residual_budget_charge_val(budget0, val);
     if !fit { (stack, budget0, false) } else {
-      top_i = stack.len - 1;
-      match stack[top_i] {
-        #outOfBounds -> (stack, budget0, false),
-        top -> {
+      match stack.pop() {
+        #empty -> ([], budget0, false),
+        (rest, top) -> {
           top1 = top with {
             locals = top.locals.set(out_vid, val),
             frame_bytes = top.frame_bytes + const_val_mem_bytes(val),
           };
-          (stack.set(top_i, top1) else #outOfBounds -> [], b1, true)
+          (rest.push(top1), b1, true)
         },
       }
     }

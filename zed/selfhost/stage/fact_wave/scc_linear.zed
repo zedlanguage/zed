@@ -282,8 +282,9 @@ analyze_pending_guards(n: int, callees: [[int]], pending_edges: [GuardDepPair]) 
     if pe.owner >= 0 && pe.owner < n && pe.subject >= 0 && pe.subject < n {
       owns' = dsid.set_bool(owns, pe.owner, true);
       empty_a: [int] = [];
-      cur_a = (adj[pe.owner] else #outOfBounds -> empty_a).push(pe.subject);
-      adj' = adj.set(pe.owner, cur_a) else #outOfBounds -> [];
+      cur0 = adj[pe.owner] else #outOfBounds -> empty_a;
+      adj_c: [[int]] = adj.set(pe.owner, empty_a) else #outOfBounds -> [];
+      adj' = adj_c.set(pe.owner, cur0.push(pe.subject)) else #outOfBounds -> [];
     };
   };
   built = loop u {

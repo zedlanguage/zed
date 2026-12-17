@@ -435,6 +435,7 @@ struct MixEngine {
   src: ZirModule,
   bta: BtaSummary,
   seeds: BtaSeeds,
+  src_cryptosafe: Map(int, bool),
   l1_context_digest: Digest,
   interner: StringInterner,
   config: MixConfig,

@@ -398,7 +398,8 @@ local check_single_target(
   if funcs.contains(callee.raw) {
     empty_l: [int] = [];
     prev = callers0.get(callee.raw) else #notFound -> empty_l;
-    (true, callers0.set(callee.raw, prev.push(caller)))
+    c_clean = callers0.remove(callee.raw);
+    (true, c_clean.set(callee.raw, prev.push(caller)))
   } else { (is_pure_prelude_def(resolved, interner, callee), callers0) }
 }
 

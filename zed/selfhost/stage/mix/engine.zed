@@ -12,6 +12,8 @@ import intern.interner.{StringInterner};
 
 import span.types.{span_synthetic};
 
+import stage.core_arr.{int_set_from_list};
+
 import stage.bta.types.{BtaSeeds, BtaSummary, bta_summary_node_bta};
 
 import stage.core_topo.{find_region_return_span, module_topo_deps_build};
@@ -270,6 +272,7 @@ local mix_engine_new(
     src:,
     bta:,
     seeds:,
+    src_cryptosafe: int_set_from_list(src.cryptosafe_funcs),
     l1_context_digest:,
     interner:,
     config:,

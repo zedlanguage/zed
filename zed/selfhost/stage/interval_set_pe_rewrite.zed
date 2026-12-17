@@ -134,7 +134,8 @@ local rewrite_node_in_place(
       };
       empty_rm: Map(int, int) = Map();
       rmap = prepend.get(region) else #notFound -> empty_rm;
-      (m1, prepend.set(region, rmap.set(nid, spec_nid)))
+      p0 = prepend.remove(region);
+      (m1, p0.set(region, rmap.set(nid, spec_nid)))
     },
   }
 }

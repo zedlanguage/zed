@@ -6,8 +6,6 @@
 
 import hash.hasher.{hasher_new};
 
-import num.error.{int_dec_str};
-
 import span.types.{Span};
 
 import stage.bta.types.{bta_summary_trick_for_consumer};
@@ -255,9 +253,9 @@ local build_pure_cse_key(eng: MixEngine, op: PrimOp, old_ins: [ValueId]) -> Utf8
     _ -> false,
   };
   if !elig { #none } else {
-    op_h = hash_prim_op(hasher_new(#zir), op, eng.interner).finish.to_hex;
+    h0 = hash_prim_op(hasher_new(#zir), op, eng.interner);
     res = loop i {
-      initial .acc = op_h;
+      initial .h = h0;
       initial .ok = true;
       while i < old_ins.len && ok;
       v = old_ins[i] else #outOfBounds -> -1;
@@ -267,16 +265,15 @@ local build_pure_cse_key(eng: MixEngine, op: PrimOp, old_ins: [ValueId]) -> Utf8
           if nv < 0 {
             ok' = false;
           } else {
-            acc' = acc ++ "|v:" ++ int_dec_str(nv);
+            h' = h.write_tag(1).write_u64(nv);
           };
         },
         cv -> {
-          ch = hash_const(hasher_new(#zir), cv, eng.interner).finish.to_hex;
-          acc' = acc ++ "|c:" ++ ch;
+          h' = hash_const(h.write_tag(2), cv, eng.interner);
         },
       };
     };
-    if res.ok then res.acc else #none
+    if res.ok then res.h.finish.to_hex else #none
   }
 }
 

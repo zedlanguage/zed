@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-stage/src/intrinsics_stage.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
+import stage.core_arr.{int_set_from_list};
+
 import ds.id as dsid;
 
 import intern.interner.{StringInterner, interner_intern, interner_resolve_or_empty};
@@ -145,11 +147,12 @@ local find_tier_sensitive_funcs(
   imap: Map(int, IntrinsicId),
 ) -> [FuncId] {
   t0 = tiers[0] else #outOfBounds -> cpu_tier_baseline(target_arch_host());
+  cs_set = int_set_from_list(module.cryptosafe_funcs);
   loop fid {
     initial .out: [FuncId] = [];
     while fid < module.funcs.len;
     if !imap.contains(fid) {
-      in_cs = zir_is_cryptosafe_func(module, fid);
+      in_cs = cs_set.contains(fid);
       body = match module.funcs[fid] { #outOfBounds -> -1, f -> f.body };
       (qs, calls, _) = scan_func_intrinsics(module, body, imap);
       q_var = loop j {

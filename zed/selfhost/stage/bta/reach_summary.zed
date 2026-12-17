@@ -28,7 +28,7 @@ import stage.bta.types.{
   value_bta_static,
 };
 
-import stage.core_arr.{get_int_or, u32_sentinel};
+import stage.core_arr.{int_set_from_list, get_int_or, u32_sentinel};
 
 import zir.ffi_meta_mod.{zir_is_foreign_import};
 
@@ -60,13 +60,13 @@ local is_pinned_read(kind: NodeKind, seeds: BtaSeeds) -> bool = match kind {
 /// Computes interprocedural per-function purity, recursion, and taint summaries via Tarjan SCCs.
 compute_func_summaries(m: ZirModule, rmeta: RegionTreeMeta, seeds: BtaSeeds) -> [FuncBtaSummary] {
   f_count = m.funcs.len;
+  cs_set = int_set_from_list(m.cryptosafe_funcs);
   loc0 = loop fid {
     initial .out: [FuncBtaSummary] = [];
     while fid < f_count;
     s = func_bta_summary_default() with {
       is_pure_static_callable = !seeds.impure_funcs.contains(fid) && !zir_is_foreign_import(m, fid),
-      introduces_secret = seeds.cryptosafe_funcs.contains(fid)
-        || has_cryptosafe_func(m.cryptosafe_funcs, fid),
+      introduces_secret = seeds.cryptosafe_funcs.contains(fid) || cs_set.contains(fid),
     };
     out' = out.push(s);
   }.out;
@@ -311,12 +311,3 @@ local region_local_summary(
     }.sum
   }
 }
-
-/// Internal helper.
-local has_cryptosafe_func(xs: [FuncId], target: FuncId) -> bool = loop i {
-  initial .hit = false;
-  while i < xs.len && !hit;
-  if (xs[i] else #outOfBounds -> -1) == target {
-    hit' = true;
-  };
-}.hit;

@@ -85,14 +85,17 @@ em_record_outs(
   old_outs: [ValueId],
   new_outs: [ValueId],
 ) -> CompactEmitter {
-  nm1 = dsid.set_int(em.node_map, old_nid, new_nid);
+  nm0 = em.node_map;
+  vm0 = em.val_map;
+  em_e = em with { node_map = [], val_map = [] };
+  nm1 = dsid.set_int(nm0, old_nid, new_nid);
   n = if old_outs.len < new_outs.len then old_outs.len else new_outs.len;
   vm1 = loop i {
-    initial .vm = em.val_map;
+    initial .vm = vm0;
     while i < n;
     vm' = dsid.set_int(vm, get_int(old_outs, i, -1), get_int(new_outs, i, 0));
   }.vm;
-  em with { node_map = nm1, val_map = vm1 }
+  em_e with { node_map = nm1, val_map = vm1 }
 }
 
 /// Maps source `ValueId` [old] into the emitted compact module.
@@ -127,12 +130,14 @@ local em_create_child_region(em: CompactEmitter, kind: RegionKind, src_rid: Regi
         #err(e) -> (em_latch_err(em, e), 0),
         (b1, new_rid, new_params) -> {
           n = if old_reg.params.len < new_params.len then old_reg.params.len else new_params.len;
+          vm0 = em.val_map;
+          em_e = em with { builder = b1, val_map = [] };
           vm1 = loop i {
-            initial .vm = em.val_map;
+            initial .vm = vm0;
             while i < n;
             vm' = dsid.set_int(vm, get_int(old_reg.params, i, -1), get_int(new_params, i, 0));
           }.vm;
-          (em with { builder = b1, val_map = vm1 }, new_rid)
+          (em_e with { val_map = vm1 }, new_rid)
         },
       }
     },

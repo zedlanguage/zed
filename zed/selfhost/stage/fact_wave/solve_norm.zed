@@ -143,8 +143,9 @@ local normalize_live_edges(
             },
             ti -> {
               ea: [int] = [];
-              cur = (adj[ci] else #outOfBounds -> ea).push(ti);
-              adj' = adj.set(ci, cur) else #outOfBounds -> [];
+              cur0 = adj[ci] else #outOfBounds -> ea;
+              adj_c: [[int]] = adj.set(ci, ea) else #outOfBounds -> [];
+              adj' = adj_c.set(ci, cur0.push(ti)) else #outOfBounds -> [];
             },
           },
         };
@@ -252,6 +253,8 @@ assemble_wave_graph(norm: NormalizedWave, guard_state: [int], budget0: WaveBudge
         fs' = if owner >= 0 && owner < fs.len then (fs.set(owner, f2) else #outOfBounds -> []) else fs;
         ea: [int] = [];
         c0 = cs[owner] else #outOfBounds -> ea;
+        cs_c: [[int]] = if owner >= 0 && owner < cs.len then (cs.set(owner, ea)
+          else #outOfBounds -> []) else cs;
         c1 = if inc_then {
           loop j {
             initial .acc = c0;
@@ -266,7 +269,7 @@ assemble_wave_graph(norm: NormalizedWave, guard_state: [int], budget0: WaveBudge
             acc' = acc.push(get_int(g.else_callees, j, 0));
           }.acc
         } else { c1 };
-        cs' = if owner >= 0 && owner < cs.len then (cs.set(owner, c2) else #outOfBounds -> []) else cs;
+        cs' = if owner >= 0 && owner < cs_c.len then (cs_c.set(owner, c2) else #outOfBounds -> []) else cs_c;
       },
     };
   };

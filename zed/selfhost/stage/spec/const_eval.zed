@@ -17,6 +17,8 @@ import syntax.ast.ids.{ExprId};
 
 import zir.ir_ops.{ConstVal};
 
+import stage.core_arr.{sat_add_u64, sat_sub_u64};
+
 import stage.eval_ops.{const_val_mem_bytes, parse_float_const, parse_int_const};
 
 import stage.eval_r1_kernel.{eval_binary_metered, eval_unary_metered, synthetic_builtin_atoms};
@@ -41,7 +43,7 @@ spec_budget_new(limits: StageLimits) -> SpecBudget = SpecBudget(work_used: 0, me
 
 /// Charges [steps] against `b.limits.work_limit`.
 spec_budget_tick(b: SpecBudget, steps: int) -> #ok(SpecBudget) | #err(SpecFallbackReason) {
-  nw = b.work_used + steps;
+  nw = sat_add_u64(b.work_used, steps);
   if nw > b.limits.work_limit then #err(#workLimitExceeded) else #ok(b with { work_used = nw })
 }
 
@@ -50,14 +52,14 @@ local MIN_KERNEL_MEM_BYTES = 64;
 
 /// Charges [bytes] against `b.limits.mem_limit_bytes`.
 spec_budget_charge_bytes(b: SpecBudget, bytes: int) -> #ok(SpecBudget) | #err(SpecFallbackReason) {
-  nm = b.mem_used + bytes;
+  nm = sat_add_u64(b.mem_used, bytes);
   if nm > b.limits.mem_limit_bytes then #err(#memoryLimitExceeded) else #ok(b with { mem_used = nm })
 }
 
 /// Computes remaining `StageLimits` headroom for metered kernel evaluation.
 spec_budget_remaining_kernel_limits(b: SpecBudget) -> StageLimits {
-  rem_w = b.limits.work_limit - b.work_used;
-  rem_m = b.limits.mem_limit_bytes - b.mem_used;
+  rem_w = sat_sub_u64(b.limits.work_limit, b.work_used);
+  rem_m = sat_sub_u64(b.limits.mem_limit_bytes, b.mem_used);
   StageLimits(
     work_limit: if rem_w > 1 then rem_w else 1,
     mem_limit_bytes: if rem_m > MIN_KERNEL_MEM_BYTES then rem_m else MIN_KERNEL_MEM_BYTES,

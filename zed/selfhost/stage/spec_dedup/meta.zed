@@ -27,6 +27,8 @@ import zir.ir_ops.{ConstVal};
 
 import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
 
+import stage.core_arr.{sat_add_u64};
+
 import stage.p2_core.ast_util.{StageResolvedView, push_expr_children, unwrap_decl_id};
 
 import stage.p2_core.limits.{StageError, StageLimits};
@@ -82,7 +84,7 @@ dedup_budget_new(limits: StageLimits) -> DedupBudget = DedupBudget(
 
 /// Charges one candidate-lowering step against [b].
 dedup_budget_charge_step(b: DedupBudget) -> #ok(DedupBudget) | #err(StageError) {
-  ns = b.steps + 1;
+  ns = sat_add_u64(b.steps, 1);
   if ns > b.limits.work_limit { #err(#workLimitExceeded(b.limits.work_limit)) } else {
     #ok(b with { steps = ns })
   }
@@ -90,7 +92,7 @@ dedup_budget_charge_step(b: DedupBudget) -> #ok(DedupBudget) | #err(StageError) 
 
 /// Charges [bytes] against [b].
 dedup_budget_charge_bytes(b: DedupBudget, bytes: int) -> #ok(DedupBudget) | #err(StageError) {
-  nm = b.mem + bytes;
+  nm = sat_add_u64(b.mem, bytes);
   if nm > b.limits.mem_limit_bytes then #err(#memoryLimitExceeded(b.limits.mem_limit_bytes)) else #ok(
     b with { mem = nm },
   )
@@ -239,7 +241,11 @@ index_src_metadata(src: ZirModule) -> (Map(int, int), Map(int, [int])) {
       #outOfBounds -> m,
       k -> match src.values[k.value] {
         #outOfBounds -> m,
-        vd -> m.set(vd.region, (m.get(vd.region) else #notFound -> empty_is).push(i)),
+        vd -> {
+          prev_is = m.get(vd.region) else #notFound -> empty_is;
+          m0 = m.remove(vd.region);
+          m0.set(vd.region, prev_is.push(i))
+        },
       },
     };
   }.m;

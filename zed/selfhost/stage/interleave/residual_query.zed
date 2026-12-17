@@ -228,15 +228,15 @@ local resolve_operand_func(ctx: ResidualQueryContext, operand: CallableOperand, 
     _ -> {
       found = loop i {
         initial .hit = 0;
-        initial done = false;
+        initial .done = false;
         while i < module.funcs.len && !done;
         is_b = match module.funcs[i] { #outOfBounds -> false, f -> f.body == body };
         if is_b {
           hit' = i;
           done' = true;
         };
-      }.hit;
-      #ok(found)
+      };
+      if found.done then #ok(found.hit) else #err(#missingResidualFunc(-1))
     },
   };
   match fid_res {

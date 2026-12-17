@@ -188,7 +188,8 @@ pure_fn_table_finalize_transitive_purity(
           } else if barrier_pass.fs.contains(callee) {
             empty_cs: [int] = [];
             prev_cs = r.get(callee) else #notFound -> empty_cs;
-            r' = r.set(callee, prev_cs.push(caller));
+            r0 = r.remove(callee);
+            r' = r0.set(callee, prev_cs.push(caller));
           };
         };
         (step.r, if step.tainted then impure_work.push(caller) else impure_work)

@@ -34,8 +34,9 @@ local build_slot_graph(n: int, preds_per_slot: [[int]]) -> ([int], [[int]]) {
       if p >= 0 && p != s && !seen.contains(p) {
         seen' = seen.set(p, true);
         ea: [int] = [];
-        cur = (ad[p] else #outOfBounds -> ea).push(s);
-        ad' = ad.set(p, cur) else #outOfBounds -> [];
+        cur0 = ad[p] else #outOfBounds -> ea;
+        ad_c: [[int]] = ad.set(p, ea) else #outOfBounds -> [];
+        ad' = ad_c.set(p, cur0.push(s)) else #outOfBounds -> [];
         deg' = dsid.set_int(deg, s, get_int(deg, s, 0) + 1);
       };
     };

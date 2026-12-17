@@ -194,8 +194,7 @@ local step_gamma(
   br_ids: [int] = match zir_region_pool_slice(eng.src, branches) { #none -> [], #some(xs) -> xs };
   old_pred = old_ins[0] else #outOfBounds -> -1;
   old_fwd = if old_ins.len > 1 then old_ins.slice(1, old_ins.len) else [];
-  in_cs = eng.seeds.cryptosafe_funcs.contains(rw.func_id)
-    || has_cryptosafe_func(eng.src.cryptosafe_funcs, rw.func_id);
+  in_cs = eng.seeds.cryptosafe_funcs.contains(rw.func_id) || eng.src_cryptosafe.contains(rw.func_id);
   isolated = eng_is_node_security_isolated(eng, nid, old_ins) || in_cs;
   taken_idx = if !isolated {
     match eng_get_const(eng, old_pred) { #none -> -1, sel -> static_gamma_branch_index(sel, br_ids.len) }
@@ -405,12 +404,3 @@ local step_else_handle(
   }.s;
   e3 with { stack = stk2 }
 }
-
-/// Internal helper.
-local has_cryptosafe_func(xs: [int], target: int) -> bool = loop i {
-  initial .hit = false;
-  while i < xs.len && !hit;
-  if (xs[i] else #outOfBounds -> -1) == target {
-    hit' = true;
-  };
-}.hit;

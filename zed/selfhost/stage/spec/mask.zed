@@ -417,8 +417,11 @@ local solve_backward_masks(
             } else {
               pseen' = pseen.set(pk, true);
               ea: [int] = [];
-              cur_p = (mp[fi] else #outOfBounds -> ea).push(pi);
-              mp' = if fi >= 0 && fi < mp.len then (mp.set(fi, cur_p) else #outOfBounds -> []) else mp;
+              mp' = if fi >= 0 && fi < mp.len {
+                cur0 = mp[fi] else #outOfBounds -> ea;
+                mp_c: [[int]] = mp.set(fi, ea) else #outOfBounds -> [];
+                mp_c.set(fi, cur0.push(pi)) else #outOfBounds -> []
+              } else { mp };
               (w2, v2) = enqueue_mask_pairs(call_rev.get(pk) else #notFound -> empty_ps, w1, v1);
               wk' = w2;
               vis' = v2;

@@ -4,6 +4,8 @@
 //!
 //! Mirrors: crates/zed-stage/src/residual_rewrite.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
+import stage.core_arr.{int_set_from_list};
+
 import ds.id as dsid;
 
 import intern.interner.{StringInterner};
@@ -26,14 +28,7 @@ import zir.error.{ZirError};
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
 
-import zir.ir.{
-  ZirModule,
-  zir_edge_fact,
-  zir_is_cryptosafe_func,
-  zir_node_inputs,
-  zir_node_outputs,
-  zir_node_span,
-};
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
@@ -380,6 +375,7 @@ rewrite_residual_module_with_impure(
     first_err: #none,
   );
   rw1 = preregister_functions(rw0);
+  cs_set = int_set_from_list(rw1.src.cryptosafe_funcs);
   rw2 = loop fid {
     initial .rw = rw1;
     while fid < rw.src.funcs.len && match rw.first_err { #none -> true, _ -> false };
@@ -393,7 +389,7 @@ rewrite_residual_module_with_impure(
           drain_work_stack(
             rw_z with {
               fold_cache = fc1,
-              cur_func_cryptosafe = zir_is_cryptosafe_func(rw_z.src, fid),
+              cur_func_cryptosafe = cs_set.contains(fid),
               stack = rw_z.stack.push(#region(region_work_normal(func.body, nb, nodes))),
             },
           )

@@ -441,17 +441,19 @@ local collect_region_results(vm: EvalVm, m: ZirModule, frame: EvalFrame) -> (Eva
 /// Binds [results] onto [parent_outs] inside the top frame of `vm.stack`.
 local bind_parent_outs(vm: EvalVm, parent_outs: [ValueId], results: [ConstVal]) -> EvalVm {
   if vm.stack.len == 0 { vm } else {
-    top_idx = vm.stack.len - 1;
+    stk0 = vm.stack;
+    vm_e = vm with { stack = [] };
+    empty_s: [EvalFrame] = [];
     def_fr: EvalFrame = EvalFrame(region: -1, nodes: [], cursor: 0, locals: Map(), kind: #rootFrame);
-    top = vm.stack[top_idx] else #outOfBounds -> def_fr;
+    (rest, top) = stk0.pop() else #empty -> (empty_s, def_fr);
+    locs0 = top.locals;
+    top_e = top with { locals = Map() };
     locs = loop i {
-      initial .mp = top.locals;
+      initial .mp = locs0;
       while i < parent_outs.len && i < results.len;
       mp' = mp.set(parent_outs[i] else #outOfBounds -> -1, results[i] else #outOfBounds -> #unit);
     }.mp;
-    upd = top with { locals = locs };
-    stk2 = vm.stack.set(top_idx, upd) else #outOfBounds -> [];
-    vm with { stack = stk2 }
+    vm_e with { stack = rest.push(top_e with { locals = locs }) }
   }
 }
 

@@ -168,7 +168,8 @@ local push_dep(deps: Map(int, [NodeId]), consumer: NodeId, producer: NodeId) -> 
     empty_ns: [NodeId] = [];
     cur = deps.get(consumer) else #notFound -> empty_ns;
     if cur.len > 0 && get_int(cur, cur.len - 1, -1) == producer { deps } else {
-      deps.set(consumer, cur.push(producer))
+      deps0 = deps.remove(consumer);
+      deps0.set(consumer, cur.push(producer))
     }
   }
 }
@@ -213,8 +214,9 @@ module_topo_deps_build(module: ZirModule) -> ModuleTopoDeps {
             ch = get_int(kids, j, -1);
             if ch >= 0 && ch < r_count {
               e_l: [ChildLink] = [];
-              cur_l = (l1[rid] else #outOfBounds -> e_l).push(ChildLink(owner: nid, child: ch));
-              l1' = l1.set(rid, cur_l) else #outOfBounds -> [];
+              cur0 = l1[rid] else #outOfBounds -> e_l;
+              l1_c: [[ChildLink]] = l1.set(rid, e_l) else #outOfBounds -> [];
+              l1' = l1_c.set(rid, cur0.push(ChildLink(owner: nid, child: ch))) else #outOfBounds -> [];
               (p2, _) = bitset_insert(p1, ch);
               p1' = p2;
               a1' = true;

@@ -330,11 +330,16 @@ decides_registry_register(
           );
           thex = spec.theory_interface_digest.to_hex;
           empty_ds: [DecidesId] = [];
-          tlist = (reg.by_theory.get(thex) else #notFound -> empty_ds).push(id);
-          reg1 = reg with {
-            procs = reg.procs.push(rec),
-            by_name = reg.by_name.set(spec.name.raw, id),
-            by_theory = reg.by_theory.set(thex, tlist),
+          ps0 = reg.procs;
+          bn0 = reg.by_name;
+          bt0 = reg.by_theory;
+          reg_e = reg with { procs = [], by_name = Map(), by_theory = Map() };
+          prev_ds = bt0.get(thex) else #notFound -> empty_ds;
+          bt1 = bt0.remove(thex);
+          reg1 = reg_e with {
+            procs = ps0.push(rec),
+            by_name = bn0.set(spec.name.raw, id),
+            by_theory = bt1.set(thex, prev_ds.push(id)),
           };
           #ok((reg1, id))
         },

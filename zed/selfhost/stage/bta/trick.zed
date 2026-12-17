@@ -25,7 +25,16 @@ import stage.bta.types.{
   value_bta_static,
 };
 
-import stage.core_arr.{get_bool_or, get_int_or, max_int, sat_add_u64, sat_mul_u64, sat_sub_u64, u32_sentinel};
+import stage.core_arr.{
+  int_set_from_list,
+  get_bool_or,
+  get_int_or,
+  max_int,
+  sat_add_u64,
+  sat_mul_u64,
+  sat_sub_u64,
+  u32_sentinel,
+};
 
 import stage.core_const.{const_val_mem_bytes};
 
@@ -55,6 +64,7 @@ admit_finite_domain_tricks(
   prior_bytes: int,
 ) -> TrickOutput {
   (region_owner, region_work, region_bytes) = compute_region_owners_and_costs(m);
+  cs_set = int_set_from_list(m.cryptosafe_funcs);
   def_n = Node(
     region: 0,
     kind: #returnNode,
@@ -79,6 +89,7 @@ admit_finite_domain_tricks(
             acc' = evaluate_candidate(
               m,
               seeds,
+              cs_set,
               interner,
               config,
               prior_work,
@@ -99,6 +110,7 @@ admit_finite_domain_tricks(
 local evaluate_candidate(
   m: ZirModule,
   seeds: BtaSeeds,
+  cs_set: Map(int, bool),
   interner: StringInterner,
   config: BtaConfig,
   prior_work: int,
@@ -108,7 +120,7 @@ local evaluate_candidate(
   vb: ValueBta,
   out: TrickOutput,
 ) -> TrickOutput {
-  match check_security_isolation(m, func, cand.consumer, vb, seeds) {
+  match check_security_isolation(cs_set, func, cand.consumer, vb, seeds) {
     #none -> {
       dom_res = match zir_edge_fact(m, cand.val) {
         #none -> #err(#nonFiniteDomain),
@@ -180,18 +192,17 @@ local check_trick_budget(
 
 /// Enforces fail-closed `#untrusted`, `@cryptosafe`/`#secret`, and hint isolation.
 local check_security_isolation(
-  m: ZirModule,
+  cs_set: Map(int, bool),
   func: FuncId,
   consumer: TrickConsumerKind,
   vb: ValueBta,
   seeds: BtaSeeds,
 ) -> TrickRefusalReason | #none {
   targets_cs = match consumer {
-    #applyStaticParam(_, #some(c), _) -> seeds.cryptosafe_funcs.contains(c)
-      || has_cryptosafe_func(m.cryptosafe_funcs, c),
+    #applyStaticParam(_, #some(c), _) -> seeds.cryptosafe_funcs.contains(c) || cs_set.contains(c),
     _ -> false,
   };
-  in_cs = seeds.cryptosafe_funcs.contains(func) || has_cryptosafe_func(m.cryptosafe_funcs, func);
+  in_cs = seeds.cryptosafe_funcs.contains(func) || cs_set.contains(func);
   if vb.is_untrusted { #untrustedTaint } else if vb.is_secret || in_cs || targets_cs {
     #cryptosafeSecret
   } else if vb.is_hint || vb.is_proof { #hintValue } else { #none }
@@ -390,12 +401,3 @@ local compute_region_owners_and_costs(m: ZirModule) -> ([int], [int], [int]) {
   };
   (res.owners, res.rw, res.rb)
 }
-
-/// Internal helper.
-local has_cryptosafe_func(xs: [FuncId], target: FuncId) -> bool = loop i {
-  initial .hit = false;
-  while i < xs.len && !hit;
-  if (xs[i] else #outOfBounds -> -1) == target {
-    hit' = true;
-  };
-}.hit;

@@ -218,8 +218,11 @@ check_stage_limit_errors(
 /// Appends [ty] onto the `arm_results` entry for [if_expr] in [st].
 local push_arm_result(st: GuardApplyState, if_expr: ExprId, ty: TypeId) -> GuardApplyState {
   empty_ts: [TypeId] = [];
-  cur = st.arm_results.get(if_expr) else #notFound -> empty_ts;
-  st with { arm_results = st.arm_results.set(if_expr, cur.push(ty)) }
+  ar0 = st.arm_results;
+  st_e = st with { arm_results = Map() };
+  cur = ar0.get(if_expr) else #notFound -> empty_ts;
+  ar1 = ar0.remove(if_expr);
+  st_e with { arm_results = ar1.set(if_expr, cur.push(ty)) }
 }
 
 /// Applies a [GuardDecision] to branch narrowings/results and returns `(updated_state, PeOutcome)`, failing

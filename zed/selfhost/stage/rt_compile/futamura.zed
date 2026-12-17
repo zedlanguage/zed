@@ -145,16 +145,19 @@ local validate_second_proj_mask(req: SecondProjectionRequest, param_taints: [Inp
   if req.program_mask.arity != pcnt {
     #err(#refused(#staticArgArityMismatch(pcnt, req.program_mask.arity)))
   } else {
-    oob_p = loop i {
-      initial .bad = -1;
-      while i < req.program_mask.params.len && bad < 0;
+    oob = loop i {
+      initial .has_bad = false;
+      initial .bad = 0;
+      while i < req.program_mask.params.len && !has_bad;
       p = req.program_mask.params[i] else #outOfBounds -> -1;
       if p < 0 || p >= pcnt {
+        has_bad' = true;
         bad' = p;
       };
-    }.bad;
-    if oob_p >= 0 {
-      #err(#refused(#staticArgArityMismatch(pcnt, sat_add_u64(oob_p, 1))))
+    };
+    if oob.has_bad {
+      reported = if oob.bad < 0 then 0 else sat_add_u64(oob.bad, 1);
+      #err(#refused(#staticArgArityMismatch(pcnt, reported)))
     } else if has_transitive_secret_or_cryptosafe(req.interp_zir, req.interp_func, req.seeds) {
       #err(#refused(#secretInputForbidden(#none)))
     } else {

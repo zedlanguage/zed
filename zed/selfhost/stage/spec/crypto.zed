@@ -149,9 +149,11 @@ local propagate_secret_bindings(
         initial .r = rev;
         while j < refs.len;
         src = refs[j] else #outOfBounds -> DefId(raw: -1);
-        r' = if src.raw >= 0 { r.set(src.raw, (r.get(src.raw) else #notFound -> empty_ds).push(dst)) } else {
-          r
-        };
+        r' = if src.raw >= 0 {
+          prev_ds = r.get(src.raw) else #notFound -> empty_ds;
+          r0 = r.remove(src.raw);
+          r0.set(src.raw, prev_ds.push(dst))
+        } else { r };
       }.r;
     };
   };

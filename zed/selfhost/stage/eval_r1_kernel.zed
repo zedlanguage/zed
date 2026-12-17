@@ -69,7 +69,7 @@ local SYNTH_ATOM_OFF = {
 };
 
 /// Disjoint high sentinel symbol base for uninterned built-in atoms (`0xFFFF_FF00`).
-synth_atom_base() -> int = 4294967040;
+synth_atom_base() -> int = 0xFFFF_FF00;
 
 /// Looks up [name] in [interner], falling back to a disjoint synthetic sentinel `SymId`.
 local get_atom_or_synth(interner: StringInterner, name: Utf8String, off: int) -> SymId {
@@ -372,10 +372,10 @@ local eval_shift_metered(
   limits: StageLimits,
   max_pow_bits: int,
 ) -> #ok(ConstVal) | #err(ResidualReason) {
-  a_bits = int_bit_len(int_from_zed(a));
-  if is_shl && a == 0 { #ok(#int(0)) } else if !is_shl && b >= a_bits {
-    #ok(#int(if a < 0 then -1 else 0))
-  } else if pow_exceeds_bit_budget(2, b, max_pow_bits) { #err(#memoryLimitExceeded) } else {
+  if is_shl && a == 0 { #ok(#int(0)) } else if pow_exceeds_bit_budget(2, b, max_pow_bits) {
+    a_bits = int_bit_len(int_from_zed(a));
+    if !is_shl && b >= a_bits then #ok(#int(if a < 0 then -1 else 0)) else #err(#memoryLimitExceeded)
+  } else {
     match run_kernel_prim(#pow, [#int(2), #int(b)], atoms, limits, false) {
       #err(e) -> #err(e),
       #ok(pow2) -> {

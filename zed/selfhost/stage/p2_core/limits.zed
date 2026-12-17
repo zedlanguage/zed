@@ -11,13 +11,13 @@ import zir.rc_model.{RcPlanError};
 ///
 /// ## Returns
 /// `100000000`.
-default_work_limit() -> int = 100000000;
+default_work_limit() -> int = 100_000_000;
 
 /// Default specialized-graph memory limit `M = 64 MiB` in bytes.
 ///
 /// ## Returns
 /// `67108864`.
-default_mem_limit_bytes() -> int = 67108864;
+default_mem_limit_bytes() -> int = 67_108_864;
 
 /// Explicit deterministic resource bounds `(W, M)` governing compile-time staging (`design/05-02 §3.2`).
 ///

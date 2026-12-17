@@ -51,6 +51,7 @@ import stage.spec.const_eval.{SpecBudget, spec_budget_new};
 import stage.spec.crypto.{scan_crypto_info};
 
 import stage.spec.engine_types.{
+  push_edge_bucket,
   ActiveSpecFrame,
   ResolvedCallEdge,
   SpecEngineState,
@@ -466,32 +467,30 @@ local record_resolved_edge(
         )
           else #outOfBounds -> [],
       };
-      e_l: [ResolvedCallEdge] = [];
-      cedges = (st.spec_call_edges[ci] else #outOfBounds -> e_l).push(edge);
-      ce1 = if ci >= 0 && ci < st.spec_call_edges.len {
-        st.spec_call_edges.set(ci, cedges) else #outOfBounds -> []
-      } else { st.spec_call_edges };
+      (ce0, dag0) = (st.spec_call_edges, st.dag);
+      st_e = st with { specs = [], spec_call_edges = [] };
+      ce1 = push_edge_bucket(ce0, ci, edge);
       dag1 = match caller_dag {
-        #none -> st.dag,
+        #none -> dag0,
         p_dag -> match edge.target {
           #clone(ti) -> match specs1[ti] {
-            #outOfBounds -> st.dag,
+            #outOfBounds -> dag0,
             t_sp -> if t_sp.dag_node.raw != p_dag.raw then compile_dag_add_edge(
-              st.dag,
+              dag0,
               t_sp.dag_node,
               p_dag,
               #dynamicDemand,
-            ) else st.dag,
+            ) else dag0,
           },
-          _ -> st.dag,
+          _ -> dag0,
         },
       };
-      st with { specs = specs1, spec_call_edges = ce1, dag = dag1 }
+      st_e with { specs = specs1, spec_call_edges = ce1, dag = dag1 }
     },
     _ -> if caller_fn >= 0 && caller_fn < st.base_live_callees.len {
-      e_l: [ResolvedCallEdge] = [];
-      cur = (st.base_live_callees[caller_fn] else #outOfBounds -> e_l).push(edge);
-      st with { base_live_callees = st.base_live_callees.set(caller_fn, cur) else #outOfBounds -> [] }
+      blc0 = st.base_live_callees;
+      st_e = st with { base_live_callees = [] };
+      st_e with { base_live_callees = push_edge_bucket(blc0, caller_fn, edge) }
     } else { st },
   }
 }

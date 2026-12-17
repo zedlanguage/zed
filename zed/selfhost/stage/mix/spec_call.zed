@@ -105,9 +105,7 @@ eng_step_apply(
 
 /// Returns `true` when [callee] is a pure non-cryptosafe function called with at least one static constant.
 local should_specialize_call(eng: MixEngine, callee: FuncId, old_ins: [ValueId]) -> bool {
-  if eng.seeds.cryptosafe_funcs.contains(callee) || has_cryptosafe_func(eng.src.cryptosafe_funcs, callee) {
-    false
-  } else {
+  if eng.seeds.cryptosafe_funcs.contains(callee) || eng.src_cryptosafe.contains(callee) { false } else {
     match bta_summary_func_summary(eng.bta, callee) {
       #none -> false,
       fsum -> if !fsum.is_pure_static_callable || fsum.introduces_secret || fsum.introduces_untrusted {
@@ -394,12 +392,3 @@ local spawn_specialized_callee(
     }
   }
 }
-
-/// Internal helper.
-local has_cryptosafe_func(xs: [FuncId], target: FuncId) -> bool = loop i {
-  initial .hit = false;
-  while i < xs.len && !hit;
-  if (xs[i] else #outOfBounds -> -1) == target {
-    hit' = true;
-  };
-}.hit;

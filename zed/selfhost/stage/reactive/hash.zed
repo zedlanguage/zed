@@ -9,6 +9,8 @@ import hash.hasher.{FramedHasher, hasher_new};
 
 import num.error.{int_dec_str};
 
+import stage.core_arr.{str_join_balanced};
+
 import stage.reactive.model.{
   ChangeStratum,
   ReactiveAction,
@@ -127,8 +129,8 @@ format_remarks_table(plan: ReactivityPlan) -> Utf8String {
     bytes_spent: 0,
     reason: #structuralControlNode,
   );
-  loop i {
-    initial .out = hdr;
+  parts = loop i {
+    initial .acc: [Utf8String] = [hdr];
     while i < plan.remarks.len;
     r = plan.remarks[i] else #outOfBounds -> def_r;
     line = "  n"
@@ -144,6 +146,7 @@ format_remarks_table(plan: ReactivityPlan) -> Utf8String {
       ++ " reason="
       ++ reactive_reason_name(r.reason)
       ++ "\n";
-    out' = out ++ line;
-  }.out
+    acc' = acc.push(line);
+  }.acc;
+  str_join_balanced(parts)
 }

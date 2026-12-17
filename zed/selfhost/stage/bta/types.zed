@@ -243,9 +243,13 @@ shape_trigger_table_for(tbl: ShapeTriggerTable, def: DefId) -> [ShapeTrigger] {
 /// Appends one [ShapeTrigger] onto [tbl].
 shape_trigger_table_push(tbl: ShapeTriggerTable, tr: ShapeTrigger) -> ShapeTriggerTable {
   idx = tbl.triggers.len;
+  ts0 = tbl.triggers;
+  bd0 = tbl.by_def;
+  tbl_e = tbl with { triggers = [], by_def = Map() };
   empty_ix: [int] = [];
-  prev = tbl.by_def.get(tr.func_def.raw) else #notFound -> empty_ix;
-  tbl with { triggers = tbl.triggers.push(tr), by_def = tbl.by_def.set(tr.func_def.raw, prev.push(idx)) }
+  prev = bd0.get(tr.func_def.raw) else #notFound -> empty_ix;
+  bd1 = bd0.remove(tr.func_def.raw);
+  tbl_e with { triggers = ts0.push(tr), by_def = bd1.set(tr.func_def.raw, prev.push(idx)) }
 }
 
 /// Static-benefiting consumer context where Jones's Trick unlocks specialization.

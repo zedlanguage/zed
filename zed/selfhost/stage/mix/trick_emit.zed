@@ -40,15 +40,13 @@ import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_pr
 
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
-import zir.ir.{zir_is_cryptosafe_func};
-
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ConstVal, IdSpan, PrimOp};
 
 /// Returns `true` when [fid] is marked `@cryptosafe` in BTA seeds or source ZIR.
 local eng_is_func_cryptosafe(eng: MixEngine, fid: FuncId) -> bool = eng.seeds.cryptosafe_funcs.contains(fid)
-  || zir_is_cryptosafe_func(eng.src, fid);
+  || eng.src_cryptosafe.contains(fid);
 
 /// Attempts to admit [trick] under `(W, M)` and security isolation, returning `(eng, admitted)`.
 eng_admit_trick_budget(eng: MixEngine, func_id: FuncId, trick: FiniteDomainTrick) -> (MixEngine, bool) {

@@ -409,11 +409,15 @@ local attach_demand_edge_and_waiter(
   wkey = pack_u32_pair(ti, req_i);
   s2 = if !s1.waiter_pairs.contains(wkey) {
     empty_ws: [CompileNodeId] = [];
-    cur_ws = (s1.waiters[ti] else #outOfBounds -> empty_ws).push(requester);
-    s1 with {
-      waiter_pairs = s1.waiter_pairs.set(wkey, true),
-      waiters = waiter_set_list(s1.waiters, ti, cur_ws),
-      waiter_registrations = s1.waiter_registrations + 1,
+    wp0 = s1.waiter_pairs;
+    ws0 = s1.waiters;
+    s1_e = s1 with { waiter_pairs = Map(), waiters = [] };
+    cur0 = ws0[ti] else #outOfBounds -> empty_ws;
+    ws_c = waiter_set_list(ws0, ti, empty_ws);
+    s1_e with {
+      waiter_pairs = wp0.set(wkey, true),
+      waiters = waiter_set_list(ws_c, ti, cur0.push(requester)),
+      waiter_registrations = s1_e.waiter_registrations + 1,
     }
   } else { s1 };
   s3 = if req.promote_target_to_pe then waiter_promote_reverse_pe_cone(s2, d1, req.target) else s2;

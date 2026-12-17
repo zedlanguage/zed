@@ -230,8 +230,9 @@ local verify_global_mix_dominance(
     m = unique_mix[bit] else #outOfBounds -> CompileNodeId(raw: 0);
     comp = get_int(scc.component_of, m.raw, 0);
     bs0 = rs[comp] else #outOfBounds -> bitset_with_capacity(m_count);
+    rs_c = set_bs(rs, comp, bitset_with_capacity(0));
     (bs1, _) = bitset_insert(bs0, bit);
-    rs' = set_bs(rs, comp, bs1);
+    rs' = set_bs(rs_c, comp, bs1);
   }.rs;
   reach = loop oi {
     initial .rs = reach0;
@@ -244,8 +245,9 @@ local verify_global_mix_dominance(
       while k < succs.len;
       vi = (succs[k] else #outOfBounds -> dsid.node_id(0)).raw;
       v_bs = cur[vi] else #outOfBounds -> bitset_with_capacity(m_count);
+      cur_c = set_bs(cur, vi, bitset_with_capacity(0));
       (merged, _) = bitset_union_with(v_bs, u_bs);
-      cur' = set_bs(cur, vi, merged);
+      cur' = set_bs(cur_c, vi, merged);
     }.cur;
   }.rs;
   err_opt = loop i {

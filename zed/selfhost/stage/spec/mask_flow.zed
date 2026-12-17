@@ -68,8 +68,11 @@ mask_flow_add_rev(st: MaskFlowState, fi: int, dst: DefId, refs: [DefId]) -> Mask
   if refs.len == 0 || dst.raw < 0 { st } else {
     key = pack_u32_pair(fi, dst.raw);
     empty_ds: [DefId] = [];
-    cur = st.local_rev.get(key) else #notFound -> empty_ds;
-    st with { local_rev = st.local_rev.set(key, push_def_ids(cur, refs)) }
+    lr0 = st.local_rev;
+    st_e = st with { local_rev = Map() };
+    cur = lr0.get(key) else #notFound -> empty_ds;
+    lr1 = lr0.remove(key);
+    st_e with { local_rev = lr1.set(key, push_def_ids(cur, refs)) }
   }
 }
 

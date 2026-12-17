@@ -223,7 +223,8 @@ local group_hint_reads(triggers: ShapeTriggerTable) -> Map(int, [int]) {
         tag = BTA_REASON_TAG[hr.kind];
         empty_ts: [int] = [];
         prev = mp.get(hr.func_def.raw) else #notFound -> empty_ts;
-        mp.set(hr.func_def.raw, prev.push(tag))
+        mp0 = mp.remove(hr.func_def.raw);
+        mp0.set(hr.func_def.raw, prev.push(tag))
       },
     };
   }.mp;

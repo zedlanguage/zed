@@ -133,20 +133,24 @@ local apply_result_taints(
     sym = taints[i] else #outOfBounds -> sym_id(0);
     s' = match interner_resolve(interner, sym) {
       "untrusted" -> {
+        uv0 = s.untrusted_values;
+        s_e = s with { untrusted_values = Map() };
         uv = loop j {
-          initial .mp = s.untrusted_values;
+          initial .mp = uv0;
           while j < results.len;
           mp' = mp.set(results[j] else #outOfBounds -> -1, true);
         }.mp;
-        s with { untrusted_values = uv }
+        s_e with { untrusted_values = uv }
       },
       "secret" -> {
+        sv0 = s.secret_values;
+        s_e = s with { secret_values = Map() };
         sv = loop j {
-          initial .mp = s.secret_values;
+          initial .mp = sv0;
           while j < results.len;
           mp' = mp.set(results[j] else #outOfBounds -> -1, true);
         }.mp;
-        s with { secret_values = sv }
+        s_e with { secret_values = sv }
       },
       _ -> s,
     };

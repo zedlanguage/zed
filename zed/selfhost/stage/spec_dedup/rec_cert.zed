@@ -313,6 +313,9 @@ local collapse_policy_clones(preserve_base: [bool], clones: [int]) -> ([bool], b
   (res.pb, res.prog)
 }
 
+/// Maximum policy-collapse retry rounds before falling back to `base_residual`.
+local MAX_COLLAPSE_ATTEMPTS = 16;
+
 /// Performs Level-2 post-fold canonical deduplication in strictly `O(V + E)` time under explicit [limits].
 ///
 /// Mirrors `crates/zed-stage/src/spec_dedup.rs::deduplicate_specializations`.
@@ -341,14 +344,14 @@ deduplicate_specializations(input: SpecDedupInput, limits: StageLimits, interner
           unsafe_f = find_unsafe_fueled_clones(input, cand.module, cand.clone_cand_fids, pol0.fueled_defs);
           if unsafe_f.len > 0 {
             (pb1, prog) = collapse_policy_clones(pb, push_int_list(cand.unsimplified_clones, unsafe_f));
-            if !prog || attempt >= 16 {
+            if !prog || attempt >= MAX_COLLAPSE_ATTEMPTS {
               out' = #ok((input.base_residual, deduplicated_spec_unit_empty(), interner0));
               done' = true;
             } else {
               pb' = pb1;
               attempt' = attempt + 1;
             };
-          } else if cand.unsimplified_clones.len > 0 && attempt < 16 {
+          } else if cand.unsimplified_clones.len > 0 && attempt < MAX_COLLAPSE_ATTEMPTS {
             (pb1, prog) = collapse_policy_clones(pb, cand.unsimplified_clones);
             if prog {
               pb' = pb1;

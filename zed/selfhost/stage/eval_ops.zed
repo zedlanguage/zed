@@ -114,16 +114,15 @@ scope_frames_pop_call(sf: ScopeFrames) -> (ScopeFrames, int) {
 scope_frames_bind_local(sf: ScopeFrames, sym: SymId, val: ConstVal, new_bytes: int) -> (ScopeFrames, int) {
   idx = sf.env_stack.len - 1;
   if idx < 0 { (sf, new_bytes) } else {
-    empty_m: Map(int, ConstVal) = Map();
-    top = sf.env_stack[idx] else #outOfBounds -> empty_m;
+    (es0, fb0) = (sf.env_stack, sf.frame_bytes);
+    sf_e = sf with { env_stack = [], frame_bytes = [] };
+    empty_es: [Map(int, ConstVal)] = [];
+    (es_rest, top) = es0.pop() else #empty -> (empty_es, Map());
     old_bytes = match top.get(sym.raw) { #notFound -> 0, old -> const_val_mem_bytes(old) };
-    top1 = top.set(sym.raw, val);
-    cur_tot = get_int(sf.frame_bytes, idx, 0);
-    raw_tot = cur_tot - old_bytes;
+    raw_tot = get_int(fb0, idx, 0) - old_bytes;
     next_tot = (if raw_tot < 0 then 0 else raw_tot) + new_bytes;
-    es1 = sf.env_stack.set(idx, top1) else #outOfBounds -> [];
-    fb1 = sf.frame_bytes.set(idx, next_tot) else #outOfBounds -> [];
-    (sf with { env_stack = es1, frame_bytes = fb1 }, old_bytes)
+    fb1 = fb0.set(idx, next_tot) else #outOfBounds -> [];
+    (sf_e with { env_stack = es_rest.push(top.set(sym.raw, val)), frame_bytes = fb1 }, old_bytes)
   }
 }
 

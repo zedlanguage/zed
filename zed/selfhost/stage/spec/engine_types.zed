@@ -216,3 +216,13 @@ push_limit_fb(st: SpecEngineState, def: DefId, hit: SpecFallbackReason | #none) 
     reason -> st with { fallbacks = st.fallbacks.push(SpecFallbackRecord(def:, reason:)) },
   }
 }
+
+/// Appends [edge] to bucket [idx] of [buckets] with `RC=1` detach.
+push_edge_bucket(buckets: [[ResolvedCallEdge]], idx: int, edge: ResolvedCallEdge) -> [[ResolvedCallEdge]] {
+  if idx < 0 || idx >= buckets.len { buckets } else {
+    e_l: [ResolvedCallEdge] = [];
+    cur0 = buckets[idx] else #outOfBounds -> e_l;
+    b_c: [[ResolvedCallEdge]] = buckets.set(idx, e_l) else #outOfBounds -> [];
+    b_c.set(idx, cur0.push(edge)) else #outOfBounds -> []
+  }
+}

@@ -342,12 +342,14 @@ local register_emitter_func(em: CompactEmitter, sfid: FuncId, name: SymId, expor
           #err(e) -> (em_latch_err(em, e), #none),
           (b1, _nfid, nbody, nparams) -> {
             n = if reg.params.len < nparams.len then reg.params.len else nparams.len;
+            vm0 = em.val_map;
+            em_e = em with { builder = b1, val_map = [] };
             vm1 = loop k {
-              initial .vm = em.val_map;
+              initial .vm = vm0;
               while k < n;
               vm' = dsid.set_int(vm, get_int(reg.params, k, -1), get_int(nparams, k, 0));
             }.vm;
-            (em with { builder = b1, val_map = vm1 }, (sfid, nbody))
+            (em_e with { val_map = vm1 }, (sfid, nbody))
           },
         }
       },

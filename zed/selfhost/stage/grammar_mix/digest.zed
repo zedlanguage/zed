@@ -66,7 +66,7 @@ local GM_MODE_TAG = { #text -> 0x01, #binary -> 0x02 };
 local GM_RULE_KIND_TAG = { #structPhrase -> 0x01, #token -> 0x02, #union -> 0x03, #binaryStruct -> 0x04 };
 
 /// Auto-total tag map for grammar expression and section hash tags.
-local GM_DIG_A = { #spec -> 0xFF, #rule -> 0x11, #seq -> 0x21, #alt -> 0x22, #item -> 0x23 };
+local GM_DIG_A = { #spec -> 0xFF, #rule -> 0x11, #choice -> 0x21, #seq -> 0x22, #item -> 0x23 };
 
 /// Auto-total tag map for grammar leaf-expression hash tags.
 local GM_DIG_B = { #lit -> 0x24, #bytes -> 0x25, #cc -> 0x26, #sc -> 0x27, #ref -> 0x28 };
@@ -170,12 +170,12 @@ local hash_expr_iterative(spec: UserGrammarSpec, root: GExprId, h0: FramedHasher
     match spec.exprs[id] else #outOfBounds -> #literal("") {
       #choice(sl) -> {
         kids = spec_child_slice(spec, sl.start, sl.len);
-        h' = h.write_tag(GM_DIG_A[#seq]).write_u32(sl.len);
+        h' = h.write_tag(GM_DIG_A[#choice]).write_u32(sl.len);
         stk' = push_gexprs_rev(kids, rest);
       },
       #seq(sl) -> {
         kids = spec_child_slice(spec, sl.start, sl.len);
-        h' = h.write_tag(GM_DIG_A[#alt]).write_u32(sl.len);
+        h' = h.write_tag(GM_DIG_A[#seq]).write_u32(sl.len);
         stk' = push_gexprs_rev(kids, rest);
       },
       #item(it) -> {

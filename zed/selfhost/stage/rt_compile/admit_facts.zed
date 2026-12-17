@@ -15,7 +15,7 @@ import span.types.{span_synthetic};
 
 import stage.bta.types.{BtaSeeds};
 
-import stage.core_arr.{ints_contain};
+import stage.core_arr.{int_set_from_list, ints_contain};
 
 import stage.core_topo.{push_child_regions};
 
@@ -68,6 +68,7 @@ local AF_EXT = { #theta -> 9, #lambda -> 10, #portCall -> 11, #loadParam -> 12, 
 /// touches `#secret` values/parameters.
 has_transitive_secret_or_cryptosafe(pre_spec: ZirModule, root_fid: FuncId, seeds: BtaSeeds) -> bool {
   def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  cs_set = int_set_from_list(pre_spec.cryptosafe_funcs);
   empty_fs: [FuncId] = [];
   loop {
     initial visited: Set(int) = Set();
@@ -79,7 +80,7 @@ has_transitive_secret_or_cryptosafe(pre_spec: ZirModule, root_fid: FuncId, seeds
       fstack' = rest;
     } else {
       visited' = visited.insert(fid);
-      if seeds.cryptosafe_funcs.contains(fid) || has_cryptosafe_func(pre_spec.cryptosafe_funcs, fid) {
+      if seeds.cryptosafe_funcs.contains(fid) || cs_set.contains(fid) {
         found' = true;
       } else if fid >= 0 && fid < pre_spec.funcs.len {
         body = (pre_spec.funcs[fid] else #outOfBounds -> def_f).body;
@@ -451,12 +452,3 @@ hash_pre_spec_structural(pre_spec: ZirModule, interner: StringInterner) -> #ok((
     },
   }
 }
-
-/// Internal helper.
-local has_cryptosafe_func(xs: [FuncId], target: FuncId) -> bool = loop i {
-  initial .hit = false;
-  while i < xs.len && !hit;
-  if (xs[i] else #outOfBounds -> -1) == target {
-    hit' = true;
-  };
-}.hit;

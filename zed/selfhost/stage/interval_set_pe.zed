@@ -11,7 +11,7 @@ import intern.interner.{sym_id};
 
 import span.types.{span_synthetic};
 
-import stage.core_arr.{clamp_int};
+import stage.core_arr.{int_set_from_list, clamp_int};
 
 import stage.core_topo.{push_child_regions};
 
@@ -34,7 +34,6 @@ import zir.ir.{
   zir_edge_fact,
   zir_else_arms,
   zir_has_attached_plans,
-  zir_is_cryptosafe_func,
   zir_node_inputs,
   zir_node_outputs,
   zir_region_pool_slice,
@@ -54,12 +53,13 @@ fold_static_interval_sets(m: ZirModule) -> #ok((ZirModule, int)) | #err(ZirError
     rewrites: Map(),
     eliminable: fill_bools(m.nodes.len, false),
   );
-  st1 = compute_static_fn_interval_sets(m, st0);
+  cs_set = int_set_from_list(m.cryptosafe_funcs);
+  st1 = compute_static_fn_interval_sets(m, st0, cs_set);
   def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
   st2 = loop fid {
     initial .st = st1;
     while fid < m.funcs.len;
-    if !zir_is_cryptosafe_func(m, fid) {
+    if !cs_set.contains(fid) {
       body = (m.funcs[fid] else #outOfBounds -> def_f).body;
       st' = analyze_region_tree(m, st, body);
     };
@@ -85,7 +85,7 @@ fold_static_interval_sets(m: ZirModule) -> #ok((ZirModule, int)) | #err(ZirError
 }
 
 /// Discovers zero-parameter pure functions returning constant `IntervalSet`s (up to 8 fixpoint rounds).
-local compute_static_fn_interval_sets(m: ZirModule, st0: FoldState) -> FoldState {
+local compute_static_fn_interval_sets(m: ZirModule, st0: FoldState, cs_set: Map(int, bool)) -> FoldState {
   max_rounds = clamp_int(m.funcs.len, 1, 8);
   def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
@@ -98,7 +98,7 @@ local compute_static_fn_interval_sets(m: ZirModule, st0: FoldState) -> FoldState
       initial .s = st;
       initial .ch = false;
       while fid < m.funcs.len;
-      if !s.fn_sets.contains(fid) && !zir_is_cryptosafe_func(m, fid) {
+      if !s.fn_sets.contains(fid) && !cs_set.contains(fid) {
         body = (m.funcs[fid] else #outOfBounds -> def_f).body;
         if body >= 0 && body < m.regions.len {
           reg = m.regions[body] else #outOfBounds -> def_reg;

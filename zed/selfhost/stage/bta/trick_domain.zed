@@ -223,8 +223,8 @@ local extract_int_interval_domain(dom: DomainSummary, max_card: int) -> #ok([Con
             (lo + delta, cong.modulus)
           } else { (lo, 1) },
         };
-        if first > hi { #err(#emptyDomain) } else {
-          steps = (hi - first) div step else #divByZero -> 0;
+        if first > hi { #err(#emptyDomain) } else if step <= 0 { #err(#nonFiniteDomain) } else {
+          steps = (hi - first) div step;
           card = steps + 1;
           if card > max_card {
             capped = if card > u64_max() then u64_max() else card;

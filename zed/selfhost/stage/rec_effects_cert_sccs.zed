@@ -21,6 +21,8 @@ import verify.termination.{
   TerminationMemberSpec,
 };
 
+import stage.core_arr.{sat_add_u64};
+
 import stage.p2_core.arr.{pack_u32_pair};
 
 import stage.p2_core.check_types.{DefTerminationVerdict, SizeChangeGraph, TerminationTable};
@@ -406,7 +408,7 @@ compute_claimed_static_bytes(
     };
   };
   if !st.ok { OptIntVal(has: false, val: 0) } else {
-    stage_req = st.max_f + st.max_e;
+    stage_req = sat_add_u64(st.max_f, st.max_e);
     chk_v = if chk.ok then chk.acc else 0;
     OptIntVal(has: true, val: if stage_req > chk_v then stage_req else chk_v)
   }

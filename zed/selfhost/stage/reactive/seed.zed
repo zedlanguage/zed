@@ -258,7 +258,7 @@ local seed_param_and_value_facts(
   sec_list = spec.secret_values.keys();
   sec_st = loop i {
     initial .st = s4;
-    initial .sc = vals0.secret;
+    initial .sc = p_res.sc;
     while i < sec_list.len;
     v = sec_list[i] else #outOfBounds -> -1;
     sc' = set_bool(sc, v, true);

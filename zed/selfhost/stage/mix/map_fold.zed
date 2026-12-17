@@ -161,6 +161,18 @@ local map_key_hex(cval: ConstVal, interner: StringInterner) -> Utf8String = hash
 /// Constructs an empty [StaticConstMap].
 static_const_map_empty() -> StaticConstMap = StaticConstMap(entries: [], index: Map());
 
+/// Estimates byte footprint of [cmap] charged against `StageLimits.mem_limit_bytes`.
+static_const_map_mem_bytes(cmap: StaticConstMap) -> int {
+  loop i {
+    initial .acc = node_arena_bytes();
+    while i < cmap.entries.len;
+    acc' = match cmap.entries[i] {
+      #outOfBounds -> acc,
+      pair -> sat_add_u64(sat_add_u64(acc, const_val_mem_bytes(pair[0])), const_val_mem_bytes(pair[1])),
+    };
+  }.acc
+}
+
 /// Inserts or overwrites `(key, val)` in [cmap], returning `#none` if `MAX_STATIC_MAP_ENTRIES` is exceeded.
 static_const_map_set(
   cmap: StaticConstMap,
@@ -269,9 +281,16 @@ local fold_map_make(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (MixEn
       i' = i + 2;
     };
     if !res.ok { (eng, false) } else {
-      (b1, charged) = mix_budget_charge_work(eng.budget, 1);
-      if !charged { (eng with { budget = b1 }, false) } else {
-        (eng_record_const_map(eng with { budget = b1 }, out0, res.cm), true)
+      (b1, ok_w) = mix_budget_charge_work(eng.budget, 1);
+      if !ok_w { (eng with { budget = b1 }, false) } else {
+        (b2, ok_m) = mix_budget_charge_mem(b1, static_const_map_mem_bytes(res.cm));
+        if !ok_m { (eng with { budget = b2 }, false) } else {
+          e1 = eng with {
+            budget = b2,
+            stats = eng.stats with { folded_values = eng.stats.folded_values + 1 },
+          };
+          (eng_record_const_map(e1, out0, res.cm), true)
+        }
       }
     }
   }
@@ -290,9 +309,16 @@ local fold_map_set(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (MixEng
             match static_const_map_set(cm, k, v, eng.interner) {
               #none -> (eng, false),
               cm2 -> {
-                (b1, charged) = mix_budget_charge_work(eng.budget, 1);
-                if !charged { (eng with { budget = b1 }, false) } else {
-                  (eng_record_const_map(eng with { budget = b1 }, out0, cm2), true)
+                (b1, ok_w) = mix_budget_charge_work(eng.budget, 1);
+                if !ok_w { (eng with { budget = b1 }, false) } else {
+                  (b2, ok_m) = mix_budget_charge_mem(b1, static_const_map_mem_bytes(cm2));
+                  if !ok_m { (eng with { budget = b2 }, false) } else {
+                    e1 = eng with {
+                      budget = b2,
+                      stats = eng.stats with { folded_values = eng.stats.folded_values + 1 },
+                    };
+                    (eng_record_const_map(e1, out0, cm2), true)
+                  }
                 }
               },
             }
@@ -311,10 +337,17 @@ local fold_map_remove(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (Mix
       cm -> match get_const_m(eng, old_ins[1] else #outOfBounds -> -1) {
         #none -> (eng, false),
         k -> if !is_foldable_map_key(k) { (eng, false) } else {
-          (b1, charged) = mix_budget_charge_work(eng.budget, 1);
-          if !charged { (eng with { budget = b1 }, false) } else {
-            cm2 = static_const_map_remove(cm, k, eng.interner);
-            (eng_record_const_map(eng with { budget = b1 }, out0, cm2), true)
+          cm2 = static_const_map_remove(cm, k, eng.interner);
+          (b1, ok_w) = mix_budget_charge_work(eng.budget, 1);
+          if !ok_w { (eng with { budget = b1 }, false) } else {
+            (b2, ok_m) = mix_budget_charge_mem(b1, static_const_map_mem_bytes(cm2));
+            if !ok_m { (eng with { budget = b2 }, false) } else {
+              e1 = eng with {
+                budget = b2,
+                stats = eng.stats with { folded_values = eng.stats.folded_values + 1 },
+              };
+              (eng_record_const_map(e1, out0, cm2), true)
+            }
           }
         },
       },
@@ -330,17 +363,23 @@ local fold_map_get(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (MixEng
       cm -> match get_const_m(eng, old_ins[1] else #outOfBounds -> -1) {
         #none -> (eng, false),
         k -> if !is_foldable_map_key(k) { (eng, false) } else {
-          (b1, charged) = mix_budget_charge_work(eng.budget, 1);
-          if !charged { (eng with { budget = b1 }, false) } else {
-            (e1, result) = match static_const_map_get(cm, k, eng.interner) {
-              #none -> {
-                (it2, nf) = interner_intern(eng.interner, "notFound");
-                (eng with { interner = it2, budget = b1 }, #atom(nf))
-              },
-              v -> (eng with { budget = b1 }, v),
-            };
-            e2 = e1 with { stats = e1.stats with { folded_values = e1.stats.folded_values + 1 } };
-            (record_const_m(e2, out0, result), true)
+          (e0, result) = match static_const_map_get(cm, k, eng.interner) {
+            #none -> {
+              (it2, nf) = interner_intern(eng.interner, "notFound");
+              (eng with { interner = it2 }, #atom(nf))
+            },
+            v -> (eng, v),
+          };
+          (b1, ok_w) = mix_budget_charge_work(e0.budget, 1);
+          if !ok_w { (e0 with { budget = b1 }, false) } else {
+            (b2, ok_m) = mix_budget_charge_mem(b1, const_val_mem_bytes(result));
+            if !ok_m { (e0 with { budget = b2 }, false) } else {
+              e1 = e0 with {
+                budget = b2,
+                stats = e0.stats with { folded_values = e0.stats.folded_values + 1 },
+              };
+              (record_const_m(e1, out0, result), true)
+            }
           }
         },
       },

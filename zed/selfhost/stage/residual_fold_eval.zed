@@ -214,8 +214,9 @@ local scan_func_purity(
                 } else { (rs, p1, c1, q1) },
                 #apply(#direct(callee)) -> if callee >= 0 && callee < n {
                   ea: [int] = [];
-                  cur = (c1[callee] else #outOfBounds -> ea).push(fid);
-                  c_next: [[int]] = c1.set(callee, cur) else #outOfBounds -> [];
+                  cur0 = c1[callee] else #outOfBounds -> ea;
+                  c1_c: [[int]] = c1.set(callee, ea) else #outOfBounds -> [];
+                  c_next: [[int]] = c1_c.set(callee, cur0.push(fid)) else #outOfBounds -> [];
                   (rs, p1, c_next, q1)
                 } else { (rs, p1, c1, q1) },
                 other -> (push_child_regions(module, other, rs), p1, c1, q1),

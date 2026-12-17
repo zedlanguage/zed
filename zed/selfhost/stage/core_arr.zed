@@ -310,3 +310,40 @@ sort_dedup_strs(xs: [Utf8String]) -> [Utf8String] {
 
 /// Reverses an `[int]` array (re-exported from `ds.id`).
 rev_ints(xs: [int]) -> [int] = reverse_ints(xs);
+
+/// Joins [chunks] into a single `Utf8String` in `O(total_bytes * log N)` via balanced pairwise merging,
+/// avoiding `O(N^2)` repeated left-to-right string concatenation in loops.
+str_join_balanced(chunks: [Utf8String]) -> Utf8String {
+  if chunks.len == 0 { "" } else {
+    joined = loop {
+      initial .cur = chunks;
+      while cur.len > 1;
+      n = cur.len;
+      next = loop {
+        initial i = 0;
+        initial .out: [Utf8String] = [];
+        while i < n;
+        a = cur[i] else #outOfBounds -> "";
+        if i + 1 < n {
+          b = cur[i + 1] else #outOfBounds -> "";
+          out' = out.push(a ++ b);
+        } else {
+          out' = out.push(a);
+        };
+        i' = i + 2;
+      }.out;
+      cur' = next;
+    }.cur;
+    joined[0] else #outOfBounds -> ""
+  }
+}
+
+/// Indexes integer list [xs] into a `Map(int, bool)` once for `O(1)` membership queries.
+int_set_from_list(xs: [int]) -> Map(int, bool) {
+  loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> -1;
+    m' = m.set(v, true);
+  }.m
+}

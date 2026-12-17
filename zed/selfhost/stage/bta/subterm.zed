@@ -289,7 +289,8 @@ check_introspective_scc_subterms(
         e = edges[i] else #outOfBounds -> def_e;
         empty_es: [IntrospectCallEdge] = [];
         prev = mp.get(e.src.raw) else #notFound -> empty_es;
-        mp' = mp.set(e.src.raw, prev.push(e));
+        mp0 = mp.remove(e.src.raw);
+        mp' = mp0.set(e.src.raw, prev.push(e));
       }.mp;
       res = loop {
         initial vis: Set(int) = Set();

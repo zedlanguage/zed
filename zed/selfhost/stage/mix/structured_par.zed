@@ -312,6 +312,9 @@ eng_finish_dag_schedule(eng: MixEngine, d: DagScheduleFinish) -> MixEngine {
   }
 }
 
+/// Maximum SSA value visits during conservative total-non-atom proof traversal.
+local MAX_TOTAL_NON_ATOM_VISITS = 64;
+
 /// Conservatively checks whether [root] is guaranteed to evaluate to a non-atom scalar without trapping
 /// (iterative, bounded at 64 SSA nodes).
 eng_is_definitely_total_non_atom(eng: MixEngine, root: ValueId) -> bool {
@@ -329,7 +332,7 @@ eng_is_definitely_total_non_atom(eng: MixEngine, root: ValueId) -> bool {
     } else {
       seen' = seen.insert(vid);
       v1 = visited + 1;
-      if v1 > 64 {
+      if v1 > MAX_TOTAL_NON_ATOM_VISITS {
         ok' = false;
       } else {
         visited' = v1;

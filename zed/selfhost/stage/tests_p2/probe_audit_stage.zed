@@ -1,0 +1,182 @@
+//! Adversarial regression tests for the pre-`v0.0.1` deep audit of `zed/selfhost/stage/**`.
+//!
+//! Mirrors: crates/zed-stage/src/reactive/seed.rs (plus `eval_r1_kernel`, `mix/map_fold`, `spec/const_eval`,
+//! `spec_dedup/meta`, `rt_compile/futamura`, and `core_arr` parity checks).
+
+import ds.id.{fill_bools};
+
+import intern.interner.{interner_intern, interner_new};
+
+import num.int.{DEFAULT_POW_MAX_BITS};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{int_set_from_list, str_join_balanced, u64_max};
+
+import stage.eval_r1_kernel.{eval_binary_metered, synthetic_builtin_atoms};
+
+import stage.mix.map_fold.{static_const_map_empty, static_const_map_mem_bytes, static_const_map_set};
+
+import stage.mix.types.{node_arena_bytes};
+
+import stage.p2_core.limits.{StageLimits, stage_limits_default};
+
+import stage.reactive.model.{ChangeStratum, wave_root_spec_default};
+
+import stage.reactive.seed.{ValueState, seed_initial_facts};
+
+import stage.spec.const_eval.{
+  spec_budget_charge_bytes,
+  spec_budget_new,
+  spec_budget_remaining_kernel_limits,
+  spec_budget_tick,
+};
+
+import stage.spec_dedup.meta.{dedup_budget_charge_bytes, dedup_budget_charge_step, dedup_budget_new};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_record_cryptosafe,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.facts.{edge_fact_typed};
+
+/// Verifies `str_join_balanced` across empty, odd, even, and 64-chunk inputs plus `int_set_from_list`.
+test_audit_str_join_balanced_and_int_set() -> bool {
+  empty_cs: [Utf8String] = [];
+  ok0 = str_join_balanced(empty_cs) == "";
+  ok1 = str_join_balanced(["alpha"]) == "alpha";
+  ok2 = str_join_balanced(["a", "b", "c"]) == "abc";
+  chunks = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < 64;
+    acc' = acc.push("x");
+  }.acc;
+  joined = str_join_balanced(chunks);
+  ok3 = joined.byte_len == 64;
+  iset = int_set_from_list([3, 7, 42]);
+  ok4 = iset.contains(3) && iset.contains(7) && iset.contains(42) && !iset.contains(9);
+  ok0 && ok1 && ok2 && ok3 && ok4
+}
+
+/// Verifies `seed_initial_facts` preserves `@cryptosafe` parameter secret bits when `spec.in_cryptosafe` is
+/// `false` (regression for `vals0.secret` overwriting `p_res.sc`).
+test_audit_reactive_seed_preserves_param_secrets() -> bool {
+  (it0, fn_sym) = interner_intern(interner_new(), "cs_fn");
+  _ = it0;
+  sp = span_synthetic();
+  ps = [param_spec_new(edge_fact_typed(#int))];
+  match builder_begin_function(builder_new(), fn_sym, ps, true, sp) {
+    #err(_) -> false,
+    (b1, fid, body, params) -> {
+      p0 = params[0] else #outOfBounds -> -1;
+      b2 = builder_record_cryptosafe(b1, fid);
+      match builder_set_region_results(b2, body, [p0]) {
+        #err(_) -> false,
+        b3 -> {
+          m = builder_finish(b3);
+          v_n = m.values.len;
+          r_n = m.regions.len;
+          n_n = m.nodes.len;
+          strata0 = loop i {
+            initial .out: [ChangeStratum] = [];
+            while i < v_n;
+            out' = out.push(#staticStratum);
+          }.out;
+          n_strata0 = loop i {
+            initial .out: [ChangeStratum] = [];
+            while i < n_n;
+            out' = out.push(#staticStratum);
+          }.out;
+          r_depth = loop i {
+            initial .out: [int] = [];
+            while i < r_n;
+            out' = out.push(0);
+          }.out;
+          r_cs = fill_bools(r_n, true);
+          vals0 = ValueState(
+            strata: strata0,
+            secret: fill_bools(v_n, false),
+            untrusted: fill_bools(v_n, false),
+          );
+          spec = wave_root_spec_default();
+          seeded = seed_initial_facts(
+            m,
+            spec,
+            r_depth,
+            r_cs,
+            vals0,
+            n_strata0,
+            fill_bools(n_n, false),
+            fill_bools(n_n, false),
+            fill_bools(n_n, false),
+          );
+          p0 >= 0 && (seeded.vals.secret[p0] else #outOfBounds -> false)
+        },
+      }
+    },
+  }
+}
+
+/// Verifies `eval_binary_metered` shift parity on `#shr` and `#shl` with large shifts.
+test_audit_eval_r1_kernel_shift_parity() -> bool {
+  atoms = synthetic_builtin_atoms();
+  lims = stage_limits_default();
+  r1 = eval_binary_metered(#shr, #int(15), #int(64), atoms, lims, DEFAULT_POW_MAX_BITS);
+  r2 = eval_binary_metered(#shr, #int(-15), #int(100000), atoms, lims, 64);
+  r3 = eval_binary_metered(#shl, #int(0), #int(100000), atoms, lims, 64);
+  r4 = eval_binary_metered(#shl, #int(1), #int(100000), atoms, lims, 64);
+  ok1 = match r1 { #ok(#int(0)) -> true, _ -> false };
+  ok2 = match r2 { #ok(#int(-1)) -> true, _ -> false };
+  ok3 = match r3 { #ok(#int(0)) -> true, _ -> false };
+  ok4 = match r4 { #err(#memoryLimitExceeded) -> true, _ -> false };
+  ok1 && ok2 && ok3 && ok4
+}
+
+/// Verifies `SpecBudget` and `DedupBudget` use saturating `u64` arithmetic without overflow.
+test_audit_budget_saturating_math() -> bool {
+  lims = StageLimits(work_limit: 10, mem_limit_bytes: 128);
+  sb0 = spec_budget_new(lims);
+  ok_w = match spec_budget_tick(sb0, u64_max()) { #err(#workLimitExceeded) -> true, _ -> false };
+  ok_m = match spec_budget_charge_bytes(sb0, u64_max()) { #err(#memoryLimitExceeded) -> true, _ -> false };
+  rem = spec_budget_remaining_kernel_limits(sb0 with { work_used = 20, mem_used = 256 });
+  ok_rem = rem.work_limit == 1 && rem.mem_limit_bytes == 64;
+  db0 = dedup_budget_new(lims);
+  ok_dw = match dedup_budget_charge_step(db0 with { steps = u64_max() }) {
+    #err(#workLimitExceeded(_)) -> true,
+    _ -> false,
+  };
+  ok_dm = match dedup_budget_charge_bytes(db0, u64_max()) {
+    #err(#memoryLimitExceeded(_)) -> true,
+    _ -> false,
+  };
+  ok_w && ok_m && ok_rem && ok_dw && ok_dm
+}
+
+/// Verifies `static_const_map_mem_bytes` accounts for base arena bytes plus stored entries.
+test_audit_static_const_map_mem_bytes() -> bool {
+  it0 = interner_new();
+  cm0 = static_const_map_empty();
+  b0 = static_const_map_mem_bytes(cm0);
+  match static_const_map_set(cm0, #int(1), #str("hello"), it0) {
+    #none -> false,
+    cm1 -> {
+      b1 = static_const_map_mem_bytes(cm1);
+      b0 == node_arena_bytes() && b1 > b0
+    },
+  }
+}
+
+/// Runs all audit regression tests and returns the count of passing checks (`5` when all pass).
+probe_audit_stage_smoke() -> int {
+  c1 = if test_audit_str_join_balanced_and_int_set() then 1 else 0;
+  c2 = if test_audit_reactive_seed_preserves_param_secrets() then 1 else 0;
+  c3 = if test_audit_eval_r1_kernel_shift_parity() then 1 else 0;
+  c4 = if test_audit_budget_saturating_math() then 1 else 0;
+  c5 = if test_audit_static_const_map_mem_bytes() then 1 else 0;
+  c1 + c2 + c3 + c4 + c5
+}

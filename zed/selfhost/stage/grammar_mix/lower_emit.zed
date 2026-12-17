@@ -11,7 +11,7 @@ import num.float32.{canon_f32_from_bits};
 
 import span.types.{Span, span_synthetic};
 
-import stage.core_arr.{min_int, sat_add_u64};
+import stage.core_arr.{min_int, sat_add_u64, str_join_balanced};
 
 import stage.core_types.{StageLimits};
 
@@ -358,11 +358,15 @@ local emit_printer_scaffolding(
     out_fact = edge_fact_typed(out_ty);
     match mode {
       #text -> {
-        lit_buf = loop i {
-          initial .s = "";
+        lit_chunks = loop i {
+          initial .parts: [Utf8String] = [];
           while i < literals.len;
-          s' = match literals[i] else #outOfBounds -> #litText("") { #litText(t) -> s ++ t, _ -> s };
-        }.s;
+          parts' = match literals[i] else #outOfBounds -> #litText("") {
+            #litText(t) -> parts.push(t),
+            _ -> parts,
+          };
+        }.parts;
+        lit_buf = str_join_balanced(lit_chunks);
         em_emit_const(em0, rid, #str(lit_buf), out_fact, sp)
       },
       #binary -> {

@@ -11,7 +11,7 @@ import span.types.{Span, file_id_new, span_synthetic};
 
 import stage.ast_walk.{push_expr_children, unwrap_decl_id};
 
-import stage.core_arr.{min_int};
+import stage.core_arr.{min_int, str_join_balanced};
 
 import stage.mix.rewrite_match.{match_expr_pattern};
 
@@ -131,14 +131,14 @@ local slice_utf8_bytes(s: Utf8String, lo: int, hi: int) -> Utf8String = if lo < 
 local apply_edits_bytes(source: Utf8String, edits: [RewriteEdit]) -> Utf8String {
   def_e = RewriteEdit(lo: 0, hi: 0, rep: "", span: span_synthetic());
   res = loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     initial .cursor = 0;
     while i < edits.len;
     e = edits[i] else #outOfBounds -> def_e;
-    out' = out ++ slice_utf8_bytes(source, cursor, e.lo) ++ e.rep;
+    parts' = parts.push(slice_utf8_bytes(source, cursor, e.lo)).push(e.rep);
     cursor' = e.hi;
   };
-  res.out ++ slice_utf8_bytes(source, res.cursor, source.byte_len)
+  str_join_balanced(res.parts.push(slice_utf8_bytes(source, res.cursor, source.byte_len)))
 }
 
 /// Finds non-overlapping AST expression matches under [roots] in ascending source byte order.
@@ -282,7 +282,7 @@ local preprocess_metavars(src: Utf8String) -> (Utf8String, [(Utf8String, Utf8Str
     initial i = 0;
     initial in_str = false;
     initial .seg_start = 0;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     initial .found: [(Utf8String, Utf8String)] = [];
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
@@ -310,7 +310,7 @@ local preprocess_metavars(src: Utf8String) -> (Utf8String, [(Utf8String, Utf8Str
       raw = str_from_bytes(bs.slice(i, end_i)) else #badEncoding -> "";
       name = str_from_bytes(bs.slice(i + 1, end_i)) else #badEncoding -> "";
       synth = "__zed_mv_" ++ name;
-      out' = out ++ prefix ++ synth;
+      parts' = parts.push(prefix).push(synth);
       seg_start' = end_i;
       found' = found.push((synth, raw));
       i' = end_i;
@@ -319,8 +319,9 @@ local preprocess_metavars(src: Utf8String) -> (Utf8String, [(Utf8String, Utf8Str
     };
   };
   final_src = if res.seg_start == 0 { src } else if res.seg_start < n {
-    res.out ++ (str_from_bytes(bs.slice(res.seg_start, n)) else #badEncoding -> "")
-  } else { res.out };
+    tail = str_from_bytes(bs.slice(res.seg_start, n)) else #badEncoding -> "";
+    str_join_balanced(res.parts.push(tail))
+  } else { str_join_balanced(res.parts) };
   (final_src, res.found)
 }
 
@@ -404,7 +405,7 @@ local render_template_walk(
     initial i = 0;
     initial in_str = false;
     initial .seg_start = 0;
-    initial .acc = "";
+    initial .parts: [Utf8String] = [];
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
     if in_str {
@@ -439,7 +440,7 @@ local render_template_walk(
           },
         },
       };
-      acc' = acc ++ prefix ++ sub;
+      parts' = parts.push(prefix).push(sub);
       seg_start' = end_i;
       i' = end_i;
     } else {
@@ -447,8 +448,9 @@ local render_template_walk(
     };
   };
   out = if res.seg_start == 0 { template } else if res.seg_start < n {
-    res.acc ++ (str_from_bytes(bs.slice(res.seg_start, n)) else #badEncoding -> "")
-  } else { res.acc };
+    tail = str_from_bytes(bs.slice(res.seg_start, n)) else #badEncoding -> "";
+    str_join_balanced(res.parts.push(tail))
+  } else { str_join_balanced(res.parts) };
   if allow_outer_parens && tpl_needs_parens then "(" ++ out ++ ")" else out
 }
 
