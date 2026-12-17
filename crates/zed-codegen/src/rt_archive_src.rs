@@ -21,6 +21,9 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_coll",
     "rt_coll_seq",
     "rt_coll_map",
+    "rt_coll_part_win",
+    "rt_coll_part_win_dedup",
+    "rt_coll_part_win_seq",
     "rt_discard",
     "rt_restitute",
     "rt_join_seq",
@@ -209,6 +212,7 @@ export_shim!(zed_jit_group_owned => rt_remap::zed_jit_group_owned : (c: *mut RtC
 export_shim!(zed_jit_map_inverse_owned => rt_remap::zed_jit_map_inverse_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
 export_shim!(zed_jit_map_image_owned => rt_remap::zed_jit_map_image_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
 export_shim!(zed_jit_classes_owned => rt_remap::zed_jit_classes_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, m: u8) -> Word);
+export_shim!(zed_jit_coll_part_win_owned => rt_coll_part_win::zed_jit_coll_part_win_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_str_from_codepoint_owned => rt_str::zed_jit_str_from_codepoint_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
 export_shim!(zed_jit_str_char_at_owned => rt_str::zed_jit_str_char_at_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, it: u64, ip: u64) -> Word);
 export_shim!(zed_jit_str_slice_owned => rt_str::zed_jit_str_slice_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, lot: u64, lop: u64, hit: u64, hip: u64) -> Word);

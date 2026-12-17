@@ -8,13 +8,15 @@
 //! them directly. Heads, patterns, and bodies are parsed through [ParseHooks]. Each expression is parsed in
 //! time linear in its tokens plus the callees' cost.
 
-import intern.interner.{interner_resolve};
+import intern.interner.{interner_intern, interner_resolve};
 
 import span.types.{Span};
 
+import syntax.format.where_match_fmt.{where_match_skip_atom};
+
 import syntax.token.{Token};
 
-import syntax.ast.{arena_alloc_expr};
+import syntax.ast.{arena_alloc_expr, arena_alloc_pat};
 
 import syntax.ast.ids.{ExprId};
 
@@ -236,18 +238,25 @@ parse_for_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
       go' = cont;
     };
     (p2, has_where) = eat_ident_word(r.q, h, "where");
-    f_head = h.expr.parse_head_expr;
-    (p3, guard) = if has_where {
-      (pa, ge) = f_head(p2, h);
-      some_guard: ExprId | #none = ge;
-      (pa, some_guard)
-    } else { (p2, #none) };
-    p4 = recover_before_block(p3, head_err);
-    (p5, body) = if !at(p4, #lBrace) && p4.errors.len > head_err {
-      ctl_alloc_expr(p4, #error, current(p4).span)
+    (p5, guard, body) = if has_where && at_kw(p2, #match) {
+      (pm, bm) = parse_for_where_match(p2, h, r.gens);
+      no_g: ExprId | #none = #none;
+      (pm, no_g, bm)
     } else {
-      f_body = h.expr.parse_body_block;
-      f_body(p4, h, true)
+      f_head = h.expr.parse_head_expr;
+      (p3, gd) = if has_where {
+        (pa, ge) = f_head(p2, h);
+        some_guard: ExprId | #none = ge;
+        (pa, some_guard)
+      } else { (p2, #none) };
+      p4 = recover_before_block(p3, head_err);
+      (pb, bd) = if !at(p4, #lBrace) && p4.errors.len > head_err {
+        ctl_alloc_expr(p4, #error, current(p4).span)
+      } else {
+        f_body = h.expr.parse_body_block;
+        f_body(p4, h, true)
+      };
+      (pb, gd, bd)
     };
     p6 = leave_depth(p5);
     ctl_alloc_expr(p6, #for(ExprFor(gens: r.gens, guard:, body:)), start.merge(prev_span(p6)))
@@ -329,4 +338,69 @@ parse_for_binders(p: Parser) -> (Parser, [BindTarget]) {
     };
   };
   (r.q, r.binders)
+}
+
+/// Parses `where match [scrutinee] { Pat [where guard] -> expr, ... }` inside `for`.
+///
+/// Mirrors `Parser::parse_for_where_match`.
+local parse_for_where_match(p: Parser, h: ParseHooks, gens: [ForGen]) -> (Parser, ExprId) {
+  (p1, match_tok) = bump(p);
+  match_span = match_tok.span;
+  (p2, scrutinee) = if at(p1, #lBrace) {
+    if gens.len == 1 {
+      last_binder = match gens[0] else #outOfBounds -> #none {
+        #none -> #none,
+        g -> if g.binders.len > 0 { g.binders[g.binders.len - 1] else #outOfBounds -> #none } else { #none },
+      };
+      match last_binder {
+        #name(sym) -> {
+          zsp = Span(file: match_span.file, start: match_span.end, end: match_span.end);
+          ctl_alloc_expr(p1, #name(sym), zsp)
+        },
+        _ -> {
+          pe = error_unexpected(p1, "a named generator binder or explicit scrutinee", current(p1));
+          ctl_alloc_expr(pe, #error, match_span)
+        },
+      }
+    } else {
+      pe = error_unexpected(
+        p1,
+        "an explicit scrutinee (e.g. `(a, b)`) for multi-generator `for ... where match`",
+        current(p1),
+      );
+      ctl_alloc_expr(pe, #error, match_span)
+    }
+  } else {
+    f_head = h.expr.parse_head_expr;
+    f_head(p1, h)
+  };
+  (p3, open) = eat(p2, #lBrace);
+  match open {
+    #none -> {
+      pe = error_unexpected(p3, "`{`", current(p3));
+      ctl_alloc_expr(pe, #error, match_span.merge(prev_span(pe)))
+    },
+    open_tok -> {
+      prev_match = p3.in_match_arm;
+      r = loop {
+        initial .q: Parser = p3 with { in_match_arm = false };
+        initial .arms: [MatchArm] = [];
+        initial .go: bool = true;
+        while go && !at(q, #rBrace) && !at_eof(q);
+        q2_arms2_cont = parse_match_arm(q, h, arms);
+        (q2, arms2, cont) = q2_arms2_cont;
+        q' = q2;
+        arms' = arms2;
+        go' = cont;
+      };
+      (p4, _close) = expect_close(r.q with { in_match_arm = prev_match }, "{", open_tok.span, #rBrace);
+      end_sp = prev_span(p4);
+      (it1, skip_sym) = interner_intern(p4.interner, where_match_skip_atom());
+      (a1, skip_pat) = arena_alloc_pat(p4.arena, #wild, end_sp);
+      (a2, skip_body) = arena_alloc_expr(a1, #atom(skip_sym), end_sp);
+      p5 = p4 with { interner = it1, arena = a2 };
+      skip_arm = MatchArm(pat: skip_pat, guard: #none, body: skip_body, span: end_sp);
+      ctl_alloc_expr(p5, #match(ExprMatch(scrutinee:, arms: r.arms.push(skip_arm))), match_span.merge(end_sp))
+    },
+  }
 }

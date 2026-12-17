@@ -332,6 +332,7 @@ impl ZirWalkState<'_> {
                 | PrimOp::PrefixScan
                 | PrimOp::Join3
                 | PrimOp::JoinNWay
+                | PrimOp::CollPartWin
                 | PrimOp::CollPatch
         ) {
             self.facts.has_combinator_op = true;

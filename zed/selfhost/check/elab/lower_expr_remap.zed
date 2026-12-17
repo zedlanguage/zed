@@ -2,6 +2,8 @@
 //! `#reindex` (with `ValueKeyPath` metadata and outer captures) (`R3-02a`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_remap.rs
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_coll_part_win.rs
 
 import span.types.{Span};
 

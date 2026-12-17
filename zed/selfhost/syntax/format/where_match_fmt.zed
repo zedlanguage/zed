@@ -1,0 +1,123 @@
+//! Formatting and recognition helpers for
+//! `for <gens> where match [scrutinee] { Pat [where guard] -> expr, ... }` comprehensions
+//! (`zed/selfhost/syntax/format/where_match_fmt.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/where_match_fmt.rs
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat};
+
+import syntax.ast.expr_ops.{MatchArm};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.format.canon_core.{CanonFmt, canon_push_expr, canon_push_pat, canon_push_text};
+
+import syntax.format.fmt_core.{Fmt, fmt_push_expr, fmt_push_pat, fmt_push_str};
+
+import syntax.format.prec_const.{prec_else};
+
+/// Sentinel atom name appended as the synthetic catch-all arm in `for ... where match`.
+where_match_skip_atom() -> Utf8String {
+  "__where_match_skip"
+}
+
+/// Split result for a recognized `for ... where match` body.
+struct WhereMatchSplit { scrutinee: ExprId, implicit: bool, user_arms: [MatchArm] }
+
+/// Recognizes a `for ... where match` desugared `#match` body.
+split_where_match_body(arena: AstArena, interner: StringInterner, body: ExprId) -> WhereMatchSplit | #none {
+  match arena_expr(arena, body) {
+    #match(em) -> if em.arms.len == 0 { #none } else {
+      last_idx = em.arms.len - 1;
+      match em.arms[last_idx] else #outOfBounds -> #none {
+        #none -> #none,
+        last -> {
+          is_wild = match arena_pat(arena, last.pat) { #wild -> true, _ -> false };
+          no_guard = match last.guard { #none -> true, _ -> false };
+          is_skip = match arena_expr(arena, last.body) {
+            #atom(sym) -> match interner_resolve(interner, sym) {
+              #none -> false,
+              s -> s == where_match_skip_atom(),
+            },
+            _ -> false,
+          };
+          if !is_wild || !no_guard || !is_skip { #none } else {
+            implicit = match arena_expr_span(arena, em.scrutinee) {
+              #none -> false,
+              sp -> sp.start.raw == sp.end.raw,
+            };
+            user_arms = for i in 0..<last_idx { em.arms[i] else #outOfBounds -> last };
+            WhereMatchSplit(scrutinee: em.scrutinee, implicit:, user_arms:)
+          }
+        },
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Formats ` where match [scrutinee] { arms }` when `body` is a `where match` node.
+fmt_try_expand_for_where_match(f: Fmt, body: ExprId, ind: int) -> Fmt | #none {
+  match split_where_match_body(f.arena, f.interner, body) {
+    #none -> #none,
+    sp -> {
+      f1 = fmt_push_str(f, " where match");
+      f2 = if sp.implicit { f1 } else {
+        fmt_push_expr(fmt_push_str(f1, " "), sp.scrutinee, prec_else(), ind, true)
+      };
+      if sp.user_arms.len == 0 { fmt_push_str(f2, " {}") } else {
+        f3 = loop i {
+          initial .cur = fmt_push_str(f2, " { ");
+          while i < sp.user_arms.len;
+          c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+          cur' = match sp.user_arms[i] else #outOfBounds -> #none {
+            #none -> c1,
+            arm -> {
+              c2 = fmt_push_pat(c1, arm.pat);
+              c3 = match arm.guard {
+                #none -> c2,
+                g -> fmt_push_expr(fmt_push_str(c2, " where "), g, prec_else(), ind, false),
+              };
+              fmt_push_expr(fmt_push_str(c3, " -> "), arm.body, prec_else(), ind, false)
+            },
+          };
+        }.cur;
+        fmt_push_str(f3, " }")
+      }
+    },
+  }
+}
+
+/// Canonically formats ` where match [scrutinee] { arms }` for `for ... where match`.
+canon_try_expand_for_where_match(c: CanonFmt, body: ExprId) -> CanonFmt | #none {
+  match split_where_match_body(c.arena, c.interner, body) {
+    #none -> #none,
+    sp -> {
+      c1 = canon_push_text(c, " where match");
+      c2 = if sp.implicit { c1 } else {
+        canon_push_expr(canon_push_text(c1, " "), sp.scrutinee, prec_else(), true)
+      };
+      if sp.user_arms.len == 0 { canon_push_text(c2, " {}") } else {
+        c3 = loop i {
+          initial .cur = canon_push_text(c2, " { ");
+          while i < sp.user_arms.len;
+          ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+          cur' = match sp.user_arms[i] else #outOfBounds -> #none {
+            #none -> ca,
+            arm -> {
+              cb = canon_push_pat(ca, arm.pat);
+              cc = match arm.guard {
+                #none -> cb,
+                g -> canon_push_expr(canon_push_text(cb, " where "), g, prec_else(), false),
+              };
+              canon_push_expr(canon_push_text(cc, " -> "), arm.body, prec_else(), false)
+            },
+          };
+        }.cur;
+        canon_push_text(c3, " }")
+      }
+    },
+  }
+}

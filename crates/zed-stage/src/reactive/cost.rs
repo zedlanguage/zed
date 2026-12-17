@@ -320,7 +320,8 @@ const fn prim_default_cost(op: PrimOp) -> u64 {
         | PrimOp::PrefixScan
         | PrimOp::Join3
         | PrimOp::JoinDiff
-        | PrimOp::JoinNWay => 256,
+        | PrimOp::JoinNWay
+        | PrimOp::CollPartWin => 256,
         _ => 16,
     }
 }

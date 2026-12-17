@@ -151,6 +151,7 @@ const fn is_callback_prim(op: PrimOp) -> bool {
             | PrimOp::Join3
             | PrimOp::JoinDiff
             | PrimOp::JoinNWay
+            | PrimOp::CollPartWin
             | PrimOp::CollPatch
     )
 }

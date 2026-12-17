@@ -311,11 +311,11 @@ pub(crate) fn check_discard_op(
     let narrowed_opt = if top_down {
         None
     } else {
-        arg_exprs
-            .first()
-            .copied()
-            .flatten()
-            .and_then(|pe| try_narrow_where_is(env, inputs, pe, shape.val))
+        arg_exprs.first().copied().flatten().and_then(|pe| {
+            crate::coll_part_win::try_narrow_partition_complement(env, inputs, pe, shape.val)
+                .map(|(yes, _)| yes)
+                .or_else(|| try_narrow_where_is(env, inputs, pe, shape.val))
+        })
     };
     let narrowed_val = narrowed_opt.unwrap_or(shape.val);
     let pred_atom_ty = if narrowed_opt.is_some() {
@@ -339,6 +339,10 @@ pub(crate) fn check_discard_op(
         )
     };
 
+    if !top_down {
+        let recv_expr = crate::coll_part_win_seq::recv_expr_of(inputs.ast, call_id);
+        crate::coll_part_win::propagate_subseq_order(env, recv_expr, call_id, pure_r);
+    }
     record_discard_plan(env, call_id, top_down, two_arg, shape, val_with_pred);
     wrap_atoms(env, out_ty, fn_atoms)
 }

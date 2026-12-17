@@ -18,7 +18,8 @@ use crate::rt_remap::{
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_fuel::emit_post_non_scc_fuel_check;
 use crate::{
-    rt_discard, rt_join_ops, rt_join_scan, rt_join_seq, rt_join_summary, rt_remap, rt_remap_nested,
+    rt_coll_part_win, rt_discard, rt_join_ops, rt_join_scan, rt_join_seq, rt_join_summary,
+    rt_remap, rt_remap_nested,
 };
 
 /// Declared Cranelift `FuncId` handles for `R3-02b2` join/seq/scan and remap runtime shims.
@@ -62,6 +63,8 @@ pub struct JoinRtSymbols {
     pub map_image: ClifFuncId,
     /// `zed_jit_classes_owned` handle.
     pub classes: ClifFuncId,
+    /// `zed_jit_coll_part_win_owned` handle.
+    pub coll_part_win: ClifFuncId,
 }
 
 const I64: Type = types::I64;
@@ -96,6 +99,7 @@ const JOIN_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_map_inverse_owned", W1, WORD),
     ("zed_jit_map_image_owned", W1, WORD),
     ("zed_jit_classes_owned", W1_U8, WORD),
+    ("zed_jit_coll_part_win_owned", W1, WORD),
 ];
 
 /// Registers all `R3-02b2` join/seq/scan and remap C-ABI symbols with Cranelift JIT.
@@ -126,6 +130,7 @@ pub(crate) fn register_join_rt_symbols(builder: &mut JITBuilder) {
         zed_jit_classes_owned,
     ]);
     reg!(rt_remap_nested => [zed_jit_reindex_nested_owned]);
+    reg!(rt_coll_part_win => [zed_jit_coll_part_win_owned]);
 }
 
 /// Declares all `R3-02b2` join/seq/scan and remap C-ABI symbols in `module`.
@@ -157,6 +162,7 @@ pub(crate) fn declare_join_rt_symbols<M: Module>(
         map_inverse: ids[16],
         map_image: ids[17],
         classes: ids[18],
+        coll_part_win: ids[19],
     })
 }
 
@@ -190,6 +196,7 @@ pub(crate) fn try_emit_r3_join_prim<M: Module>(
         PrimOp::Join3 => emit_pack(fl, j.join3, inputs, out_repr),
         PrimOp::JoinDiff => emit_w3(fl, j.join_diff, inputs, out_repr),
         PrimOp::JoinNWay => emit_pack(fl, j.join_nway, inputs, out_repr),
+        PrimOp::CollPartWin => emit_pack(fl, j.coll_part_win, inputs, out_repr),
         PrimOp::Reindex => emit_reindex_prim(fl, nid, inputs, out_repr),
         PrimOp::Group => emit_w2(fl, j.group, inputs, out_repr),
         PrimOp::MapInverse => emit_w1(fl, j.map_inverse, inputs, out_repr),
@@ -218,6 +225,7 @@ fn is_callback_join_prim(op: PrimOp) -> bool {
             | PrimOp::Group
             | PrimOp::Reindex
             | PrimOp::Join3
+            | PrimOp::CollPartWin
     )
 }
 

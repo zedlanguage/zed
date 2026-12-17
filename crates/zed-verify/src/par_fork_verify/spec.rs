@@ -351,6 +351,7 @@ const fn is_forbidden_cancellable_prim(op: PrimOp) -> bool {
             | PrimOp::Join3
             | PrimOp::JoinDiff
             | PrimOp::JoinNWay
+            | PrimOp::CollPartWin
             | PrimOp::CollPatch
             | PrimOp::ParFold
     )

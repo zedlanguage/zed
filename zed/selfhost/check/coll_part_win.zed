@@ -1,0 +1,262 @@
+//! Wave Q3 collection checking mirror: `for ... where match`, `.whereMap`, complement-narrowed `.partition`,
+//! `.partitionMap`, order-sensitive prefix/suffix, `O(n + m)` subsequence search, `OrderTable`-folded
+//! `isSorted`/`isSortedBy`, `windows`/`chunks`/`chunksExact`/`pairs`, `distinct`/`dedup`, and
+//! `frequencies`/`countsBy` (`design/03-03 §3.4.1`).
+//!
+//! Mirrors: crates/zed-check/src/coll_part_win.rs
+//!
+//! Mirrors: crates/zed-check/src/coll_part_win_seq.rs
+//!
+//! Mirrors: crates/zed-check/src/coll_part_win_dedup.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_diff, ty_inter};
+
+/// Canonical mode tag for `PrimOp::CollPartWin` (`crates/zed-zir/src/coll_part_win_mode.rs`).
+struct CollPartWinModeSpec {
+  name: Utf8String,
+  mode_id: int,
+  arg_count: int,
+  requires_finite: bool,
+  preserves_subseq_order: bool,
+}
+
+/// Checked Wave Q3 lowering plan mirroring `crates/zed-check/src/coll_part_win.rs::CollPartWinPlan`.
+struct CollPartWinPlan { mode: int, arg_count: int, const_bool: bool | #none, skip_atom: SymId | #none }
+
+/// Result of automatic complement type narrowing for `partition(v -> v is T)` and negated forms.
+struct ComplementNarrowPair { yes_ty: TypeId, no_ty: TypeId }
+
+/// Looks up the canonical Wave Q3 mode specification for a method or property name.
+lookup_coll_part_win_mode(name: Utf8String, two_arg: bool) -> CollPartWinModeSpec | #none {
+  match name {
+    "whereMap" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 2 } else { 1 },
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: true,
+    ),
+    "partition" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 4 } else { 3 },
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: true,
+    ),
+    "partitionMap" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 6 } else { 5 },
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "takeWhile" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 8 } else { 7 },
+      arg_count: 2,
+      requires_finite: false,
+      preserves_subseq_order: true,
+    ),
+    "dropWhile" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 10 } else { 9 },
+      arg_count: 2,
+      requires_finite: false,
+      preserves_subseq_order: true,
+    ),
+    "span" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 12 } else { 11 },
+      arg_count: 2,
+      requires_finite: false,
+      preserves_subseq_order: true,
+    ),
+    "splitWhen" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 14 } else { 13 },
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "splitBy" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 16 } else { 15 },
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    _ -> lookup_coll_part_win_seq_mode(name, two_arg),
+  }
+}
+
+/// Looks up the canonical Wave Q3 mode specification for subsequence, sortedness, windowing, deduplication,
+/// and frequency methods.
+lookup_coll_part_win_seq_mode(name: Utf8String, two_arg: bool) -> CollPartWinModeSpec | #none {
+  match name {
+    "startsWith" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 17,
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "endsWith" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 18,
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "containsSubseq" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 19,
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "indexOfSubseq" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 20,
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "isSorted" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 21,
+      arg_count: 1,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "isSortedBy" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 23 } else { 22 },
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "windows" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 24,
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "chunks" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 25,
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "chunksExact" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 26,
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "pairs" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 27,
+      arg_count: 1,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    _ -> lookup_coll_part_win_dedup_mode(name, two_arg),
+  }
+}
+
+/// Looks up the canonical Wave Q3 mode specification for deduplication and frequency methods.
+lookup_coll_part_win_dedup_mode(name: Utf8String, two_arg: bool) -> CollPartWinModeSpec | #none {
+  match name {
+    "distinct" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 28,
+      arg_count: 1,
+      requires_finite: true,
+      preserves_subseq_order: true,
+    ),
+    "distinctBy" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 30 } else { 29 },
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: true,
+    ),
+    "dedup" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 31,
+      arg_count: 1,
+      requires_finite: true,
+      preserves_subseq_order: true,
+    ),
+    "dedupBy" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 32,
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: true,
+    ),
+    "frequencies" -> CollPartWinModeSpec(
+      name:,
+      mode_id: 33,
+      arg_count: 1,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    "countsBy" -> CollPartWinModeSpec(
+      name:,
+      mode_id: if two_arg { 35 } else { 34 },
+      arg_count: 2,
+      requires_finite: true,
+      preserves_subseq_order: false,
+    ),
+    _ -> #none,
+  }
+}
+
+/// Returns true when `name` is a zero-argument Wave Q3 field-style collection property.
+is_coll_part_win_field(interner: StringInterner, sym: SymId) -> bool {
+  match interner_resolve(interner, sym) {
+    #none -> false,
+    name -> match name {
+      "isSorted" -> true,
+      "pairs" -> true,
+      "distinct" -> true,
+      "dedup" -> true,
+      "frequencies" -> true,
+      _ -> false,
+    },
+  }
+}
+
+/// Computes complement-narrowed `(yes_ty, no_ty)` for `.partition(v -> v is T)` and negated forms.
+compute_complement_narrowing(arena: TypeArena, val_ty: TypeId, test_ty: TypeId, negated: bool) -> (
+  TypeArena,
+  ComplementNarrowPair,
+) {
+  r1 = ty_inter(arena, [val_ty, test_ty]);
+  r2 = ty_diff(r1.arena, val_ty, test_ty);
+  inter_ty = r1.id;
+  diff_ty = r2.id;
+  a2 = r2.arena;
+  pair = if negated { ComplementNarrowPair(yes_ty: diff_ty, no_ty: inter_ty) } else {
+    ComplementNarrowPair(yes_ty: inter_ty, no_ty: diff_ty)
+  };
+  (a2, pair)
+}
+
+/// Plans `isSorted` with compile-time `OrderTable` folding when ascending order is statically known.
+plan_is_sorted(proved_ascending: bool) -> CollPartWinPlan {
+  CollPartWinPlan(
+    mode: 21,
+    arg_count: 1,
+    const_bool: if proved_ascending { true } else { #none },
+    skip_atom: #none,
+  )
+}

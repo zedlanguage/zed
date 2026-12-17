@@ -47,11 +47,12 @@ pub use diag::{
 };
 pub use format::{
     CANON_INDENT_WIDTH, CANON_LINE_WIDTH, CanonicalFormatError, CanonicalFormatOutput,
-    CommentReflowEdit, DocArena, DocId, FormatOptions, format_expr, format_expr_with_mode,
-    format_module, format_module_canonical, format_module_canonical_with_mode,
-    format_module_with_mode, format_pat, format_source_canonical,
-    format_source_canonical_with_mode, format_source_canonical_with_options, format_stmt,
-    format_stmt_with_mode, format_type, reflow_comment_at_cursor, reflow_comment_block,
+    CommentReflowEdit, DocArena, DocId, FormatOptions, WHERE_MATCH_SKIP_ATOM, format_expr,
+    format_expr_with_mode, format_module, format_module_canonical,
+    format_module_canonical_with_mode, format_module_with_mode, format_pat,
+    format_source_canonical, format_source_canonical_with_mode,
+    format_source_canonical_with_options, format_stmt, format_stmt_with_mode, format_type,
+    reflow_comment_at_cursor, reflow_comment_block, split_where_match_body,
     verify_formatted_ast_equality,
 };
 pub use parser::{

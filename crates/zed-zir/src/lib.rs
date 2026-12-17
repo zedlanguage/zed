@@ -28,6 +28,9 @@ mod codec_text_lex;
 mod codec_text_ops;
 mod codec_text_parse;
 mod codec_text_parse_nodes;
+/// Compact `Copy` handles and flat-arena RVSDG IR types.
+/// Named mode tags for [`PrimOp::CollPartWin`] (`design/03-03 §3.4.1`, Wave Q3).
+pub mod coll_part_win_mode;
 /// Dominator-based direct-style tail-lambda contification analysis and RVSDG rewrite.
 pub mod contify;
 mod contify_ctrl;
@@ -76,7 +79,6 @@ mod interval_set_ops;
 pub mod intrinsics;
 /// Multi-target `--cpu-tiers` specs and ZIR intrinsic side-table helpers (`R9-04b`).
 pub mod intrinsics_tiers;
-/// Compact `Copy` handles and flat-arena RVSDG IR types.
 pub mod ir;
 mod ir_const;
 mod ir_ops;

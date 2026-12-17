@@ -56,7 +56,9 @@ pub(crate) fn try_check_order_field(
 ) -> Option<TypeId> {
     let fname = inputs.interner.resolve(field)?;
     if !matches!(fname, "orderedValues" | "reverse") {
-        return None;
+        return crate::coll_part_win::try_check_coll_part_win_field(
+            env, inputs, id, field, recv_ty, span,
+        );
     }
     let atoms_r = extract_atoms(&mut env.arena, recv_ty);
     let pure_r = without_atoms(&mut env.arena, recv_ty);
@@ -369,12 +371,60 @@ fn check_reverse_method(
     }
 }
 
+fn deprecated_filter_method_span(
+    inputs: &CheckInputs<'_>,
+    call_id: ExprId,
+    fallback: Span,
+) -> Span {
+    let Some(zed_syntax::ast::Expr::MethodCall { receiver, .. }) = inputs.ast.expr(call_id) else {
+        return fallback;
+    };
+    let Some(recv_sp) = inputs.ast.expr_span(*receiver) else {
+        return fallback;
+    };
+    if let Some(src) = inputs.source {
+        let lo = recv_sp.end.as_usize();
+        let hi = fallback.end.as_usize().min(src.len());
+        if lo < hi
+            && let Some(rel) = src[lo..hi].find("filter")
+        {
+            let start = u32::try_from(lo + rel).unwrap_or(fallback.start.0);
+            let end = start.saturating_add(6);
+            return Span::new(
+                fallback.file,
+                zed_span::BytePos(start),
+                zed_span::BytePos(end),
+            );
+        }
+    }
+    let start = recv_sp.end.0.saturating_add(1);
+    let end = start.saturating_add(6).min(fallback.end.0);
+    Span::new(
+        fallback.file,
+        zed_span::BytePos(start),
+        zed_span::BytePos(end),
+    )
+}
+
 fn check_filter_method(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     ctx: OrderCallCtx,
     rest: &[ResolvedCallArg],
 ) -> TypeId {
+    let mspan = deprecated_filter_method_span(inputs, ctx.call_id, ctx.span);
+    env.diags.push(
+        zed_diag::DiagDoc::warning(
+            "W_DEPRECATED_FILTER",
+            mspan,
+            "`.filter` is deprecated; use canonical `.where` instead",
+        )
+        .with_repair(zed_diag::RepairOption::single(
+            mspan,
+            "where",
+            "replace deprecated `.filter` with canonical `.where`",
+        )),
+    );
     if !expect_arity(env, "filter", 1, rest.len(), ctx.span) {
         return env.arena.array(ctx.shape.val);
     }
@@ -415,9 +465,18 @@ fn check_filter_method(
         },
     );
     let pred_atom_ty = env.arena.union(pred_atoms);
+    let narrowed = extract_call_arg_exprs(inputs.ast, ctx.call_id)
+        .1
+        .first()
+        .copied()
+        .and_then(|pe| {
+            crate::coll_part_win::try_narrow_partition_complement(env, inputs, pe, ctx.shape.val)
+        })
+        .map(|(yes, _)| yes)
+        .unwrap_or(ctx.shape.val);
     let out_val = crate::remap_topdown::apply_boundary_atom_typing(
         env,
-        ctx.shape.val,
+        narrowed,
         ctx.shape.permission,
         pred_atom_ty,
     );

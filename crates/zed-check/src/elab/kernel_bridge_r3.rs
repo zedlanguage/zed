@@ -75,6 +75,13 @@ pub(crate) enum KR3Step {
         count: usize,
         span: Span,
     },
+    CollPartWin {
+        mode: i64,
+        count: usize,
+        skip_atom: Option<SymId>,
+        partition_map_tags: Vec<(SymId, SymId)>,
+        span: Span,
+    },
 }
 
 /// Enqueues `zed-kernel` lowering for a checked [`CheckedJoinPlan`].

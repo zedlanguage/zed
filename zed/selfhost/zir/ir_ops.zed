@@ -1,8 +1,12 @@
 //! Constant literals, primitive operations, pool spans, and RVSDG node opcodes.
 //!
-//! Mirrors: crates/zed-zir/src/ir_ops.rs (plus `IdSpan`, `ParBoolOp`, `JoinMode`, and `ForkMode` value enums
-//! to keep the Zed module import DAG strictly acyclic). Every one of the 109 `PrimOp` variants, 9 `ConstVal`
-//! variants, and 13 `NodeKind` variants is faithfully represented in pure `SyntaxMode::DotAssign`.
+//! Mirrors: crates/zed-zir/src/ir_ops.rs
+//!
+//! Mirrors: crates/zed-zir/src/coll_part_win_mode.rs
+//!
+//! Also defines `IdSpan`, `ParBoolOp`, `JoinMode`, and `ForkMode` value enums to keep the Zed module import
+//! DAG strictly acyclic). Every one of the 109 `PrimOp` variants, 9 `ConstVal` variants, and 13 `NodeKind`
+//! variants is faithfully represented in pure `SyntaxMode::DotAssign`.
 
 import zir.intrinsics.{IntrinsicId};
 

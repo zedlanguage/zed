@@ -176,6 +176,8 @@ pub enum PrimOp {
     SeqSort,
     /// Stable contiguous key-run chunking `(coll, key_fn) -> [[T]]` (`R3-02b2`).
     SeqChunkBy,
+    /// Pattern collection, partitioning, prefix/suffix, windows & dedup (`§3.4.1`, Wave Q3).
+    CollPartWin,
     /// `O(log n)` augmented monoid range summary `(seq, lo, hi) -> int` (`R3-02b2`).
     SeqRangeSummary,
     /// Canonical ordered value sequence materialization `(coll) -> [V]` (`R3-02b2`).
@@ -349,9 +351,11 @@ impl PrimOp {
             | Self::BytesMake
             | Self::SeqMake => PrimArity::AtLeast(0),
             Self::AtomWrap(_) | Self::KeypathShow => PrimArity::AtLeast(1),
-            Self::Reindex | Self::SeqSort | Self::BoxAllocZeroed | Self::StoreOp => {
-                PrimArity::AtLeast(2)
-            }
+            Self::Reindex
+            | Self::SeqSort
+            | Self::CollPartWin
+            | Self::BoxAllocZeroed
+            | Self::StoreOp => PrimArity::AtLeast(2),
             Self::SeqSliceByKey
             | Self::PrefixScan
             | Self::Join3

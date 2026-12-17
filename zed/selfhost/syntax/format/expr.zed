@@ -31,6 +31,8 @@ import syntax.format.dot_assign.{fmt_expand_if_with_style};
 
 import syntax.format.else_fmt.{fmt_expand_else};
 
+import syntax.format.where_match_fmt.{fmt_try_expand_for_where_match};
+
 import syntax.format.fmt_core.{
   Fmt,
   fmt_push_call_args_with,
@@ -369,11 +371,16 @@ local fmt_expand_for(f: Fmt, gens: [ForGen], guard: ExprId | #none, body: ExprId
       },
     };
   }.cur;
-  f2 = match guard {
-    #none -> f1,
-    gd -> fmt_push_expr(fmt_push_str(f1, " where "), gd, prec_else(), ind, true),
-  };
-  fmt_push_expr(fmt_push_str(f2, " "), body, prec_lambda(), ind, false)
+  match guard {
+    #none -> match fmt_try_expand_for_where_match(f1, body, ind) {
+      #none -> fmt_push_expr(fmt_push_str(f1, " "), body, prec_lambda(), ind, false),
+      fw -> fw,
+    },
+    gd -> {
+      f2 = fmt_push_expr(fmt_push_str(f1, " where "), gd, prec_else(), ind, true);
+      fmt_push_expr(fmt_push_str(f2, " "), body, prec_lambda(), ind, false)
+    },
+  }
 }
 
 /// Formats an annotated expression `@a @b(x) expr`.

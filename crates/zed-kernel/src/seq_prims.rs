@@ -56,6 +56,7 @@ impl EvalSession<'_, '_> {
             Prim::SeqSliceByKey => self.eval_seq_slice_by_key(args),
             Prim::SeqSort => self.eval_seq_sort(args),
             Prim::SeqChunkBy => self.eval_seq_chunk_by(args),
+            Prim::CollPartWin => self.eval_coll_part_win(args),
             Prim::SeqRangeSummary => self.eval_seq_range_summary(args).map(EvalOutcome::Value),
             Prim::SeqOrderedValues => self.eval_seq_ordered_values(args).map(EvalOutcome::Value),
             Prim::PrefixScan => self.eval_prefix_scan(args),

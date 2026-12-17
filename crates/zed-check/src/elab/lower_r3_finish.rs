@@ -28,6 +28,23 @@ pub(crate) fn run_r3_step(
         | R3Step::Join3 { .. }
         | R3Step::JoinDiff { .. }
         | R3Step::JoinNWay { .. } => emit_r3_scan_join_step(ctx, step, vals),
+        R3Step::CollPartWin {
+            mode,
+            count,
+            skip_atom,
+            partition_map_tags,
+            fact,
+            span,
+        } => crate::elab::lower_coll_part_win::finish_zir_coll_part_win(
+            ctx,
+            mode,
+            count,
+            skip_atom,
+            partition_map_tags,
+            fact,
+            span,
+            vals,
+        ),
     };
     vals.push(out);
     Ok(())

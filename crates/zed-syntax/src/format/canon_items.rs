@@ -287,6 +287,8 @@ impl CanonFmt<'_> {
         if let Some(gd) = guard {
             self.push_static(" where ");
             self.push_expr(gd, PREC_ELSE, true);
+        } else if self.try_expand_for_where_match(body) {
+            return;
         }
         self.push_char(' ');
         self.push_expr(body, PREC_LAMBDA, false);

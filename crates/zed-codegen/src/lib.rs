@@ -78,6 +78,9 @@ pub mod rt_cli_pure;
 pub mod rt_cmp;
 pub mod rt_coll;
 pub mod rt_coll_map;
+pub mod rt_coll_part_win;
+mod rt_coll_part_win_dedup;
+mod rt_coll_part_win_seq;
 pub mod rt_coll_seq;
 #[cfg(test)]
 mod rt_coll_tests;
@@ -465,9 +468,7 @@ pub fn eval_i64_jit(graph: &ZirGraph, opt: OptLevel) -> Result<i64, CodegenError
             unsafe_code,
             reason = "Cranelift JIT returns a finalized function pointer with ABI `extern \"C\" fn(*mut u8) -> i64`"
         )]
-        // SAFETY: `zed_root` was compiled with signature `(*mut u8) -> i64` in the default
-        // host calling convention and finalized above; `module` and `overflowed` remain
-        // alive until after the call returns.
+        // SAFETY: `zed_root` has finalized ABI `(*mut u8) -> i64`; `module` and `overflowed` outlive the call.
         let result = unsafe {
             let entry: extern "C" fn(*mut u8) -> i64 = std::mem::transmute(code_ptr);
             entry(&raw mut overflowed)

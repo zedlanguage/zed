@@ -4,6 +4,7 @@
 use crate::ast::{BinOp, BindTarget, Expr, ExprId, ForGen, MatchArm, StringPart};
 use crate::parser::Parser;
 use crate::token::{Keyword, Token, TokenKind};
+use zed_span::Span;
 
 impl Parser<'_> {
     pub(crate) fn parse_primary(&mut self, in_head: bool) -> ExprId {
@@ -146,51 +147,7 @@ impl Parser<'_> {
                 span,
             );
         };
-        let open_brace = open_tok.span;
-        let arms = self.with_delim_match_arm(|this| {
-            let mut arms = Vec::new();
-            while !this.at(TokenKind::RBrace) && !this.at_eof() {
-                let err_before = this.errors.len();
-                let arm_start = this.current().span;
-                let pat = this.parse_pat();
-                let guard = if this.eat_ident_word("where") {
-                    if !this.enter_depth() {
-                        Some(this.arena.alloc_expr(Expr::Error, this.current().span))
-                    } else {
-                        let g = this.parse_expr12(false);
-                        this.leave_depth();
-                        Some(g)
-                    }
-                } else {
-                    None
-                };
-                if this.eat(TokenKind::Arrow).is_none() {
-                    if this.errors.len() == err_before {
-                        let found = this.current();
-                        this.error_unexpected("`->`", found);
-                    }
-                    if !this.sync_to_delim_item(TokenKind::RBrace) {
-                        break;
-                    }
-                    continue;
-                }
-                this.in_match_arm = true;
-                let body = this.parse_lambda_body();
-                this.in_match_arm = false;
-                let span = arm_start.merge(this.prev_span());
-                arms.push(MatchArm {
-                    pat,
-                    guard,
-                    body,
-                    span,
-                });
-                if !this.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
-                    break;
-                }
-            }
-            arms
-        });
-        self.expect_close("{", open_brace, TokenKind::RBrace);
+        let arms = self.parse_match_arms(open_tok.span);
         self.leave_depth();
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Match { scrutinee, arms }, span)
@@ -242,20 +199,123 @@ impl Parser<'_> {
                 break;
             }
         }
-        let guard = if self.eat_ident_word("where") {
-            Some(self.parse_head_expr())
+        let (guard, body) = if self.eat_ident_word("where") {
+            if self.at_kw(Keyword::Match) {
+                (None, self.parse_for_where_match(&gens))
+            } else {
+                let g = Some(self.parse_head_expr());
+                self.recover_before_block(head_err);
+                let b = if !self.at(TokenKind::LBrace) && self.errors.len() > head_err {
+                    self.arena.alloc_expr(Expr::Error, self.current().span)
+                } else {
+                    self.parse_body_block(true)
+                };
+                (g, b)
+            }
         } else {
-            None
-        };
-        self.recover_before_block(head_err);
-        let body = if !self.at(TokenKind::LBrace) && self.errors.len() > head_err {
-            self.arena.alloc_expr(Expr::Error, self.current().span)
-        } else {
-            self.parse_body_block(true)
+            self.recover_before_block(head_err);
+            let b = if !self.at(TokenKind::LBrace) && self.errors.len() > head_err {
+                self.arena.alloc_expr(Expr::Error, self.current().span)
+            } else {
+                self.parse_body_block(true)
+            };
+            (None, b)
         };
         self.leave_depth();
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::For { gens, guard, body }, span)
+    }
+
+    fn parse_match_arms(&mut self, open_brace: Span) -> Vec<MatchArm> {
+        let arms = self.with_delim_match_arm(|this| {
+            let mut arms = Vec::new();
+            while !this.at(TokenKind::RBrace) && !this.at_eof() {
+                let err_before = this.errors.len();
+                let arm_start = this.current().span;
+                let pat = this.parse_pat();
+                let guard = if this.eat_ident_word("where") {
+                    if !this.enter_depth() {
+                        Some(this.arena.alloc_expr(Expr::Error, this.current().span))
+                    } else {
+                        let g = this.parse_expr12(false);
+                        this.leave_depth();
+                        Some(g)
+                    }
+                } else {
+                    None
+                };
+                if this.eat(TokenKind::Arrow).is_none() {
+                    if this.errors.len() == err_before {
+                        let found = this.current();
+                        this.error_unexpected("`->`", found);
+                    }
+                    if !this.sync_to_delim_item(TokenKind::RBrace) {
+                        break;
+                    }
+                    continue;
+                }
+                this.in_match_arm = true;
+                let body = this.parse_lambda_body();
+                this.in_match_arm = false;
+                let span = arm_start.merge(this.prev_span());
+                arms.push(MatchArm {
+                    pat,
+                    guard,
+                    body,
+                    span,
+                });
+                if !this.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
+                    break;
+                }
+            }
+            arms
+        });
+        self.expect_close("{", open_brace, TokenKind::RBrace);
+        arms
+    }
+
+    fn parse_for_where_match(&mut self, gens: &[ForGen]) -> ExprId {
+        let match_span = self.bump().span;
+        let scrutinee = if self.at(TokenKind::LBrace) {
+            if gens.len() == 1 {
+                if let Some(BindTarget::Name(sym)) = gens[0].binders.last() {
+                    let zsp = Span::new(match_span.file, match_span.end, match_span.end);
+                    self.arena.alloc_expr(Expr::Name(*sym), zsp)
+                } else {
+                    self.error_unexpected(
+                        "a named generator binder or explicit scrutinee",
+                        self.current(),
+                    );
+                    self.arena.alloc_expr(Expr::Error, match_span)
+                }
+            } else {
+                self.error_unexpected("an explicit scrutinee (e.g. `(a, b)`) for multi-generator `for ... where match`", self.current());
+                self.arena.alloc_expr(Expr::Error, match_span)
+            }
+        } else {
+            self.parse_head_expr()
+        };
+        let Some(open_tok) = self.eat(TokenKind::LBrace) else {
+            self.error_unexpected("`{`", self.current());
+            return self
+                .arena
+                .alloc_expr(Expr::Error, match_span.merge(self.prev_span()));
+        };
+        let mut arms = self.parse_match_arms(open_tok.span);
+        let end_sp = self.prev_span();
+        let skip_sym = self
+            .interner
+            .intern(crate::format::where_match_fmt::WHERE_MATCH_SKIP_ATOM);
+        let skip_pat = self.arena.alloc_pat(crate::ast::Pat::Wild, end_sp);
+        let skip_body = self.arena.alloc_expr(Expr::Atom(skip_sym), end_sp);
+        arms.push(MatchArm {
+            pat: skip_pat,
+            guard: None,
+            body: skip_body,
+            span: end_sp,
+        });
+        self.arena
+            .alloc_expr(Expr::Match { scrutinee, arms }, match_span.merge(end_sp))
     }
 
     pub(crate) fn eat_ident_word(&mut self, word: &str) -> bool {
@@ -401,8 +461,7 @@ impl Parser<'_> {
         } else {
             let id = sub.parse_expr();
             if !sub.at_eof() {
-                let tok = sub.current();
-                sub.error_unexpected("`}`", tok);
+                sub.error_unexpected("`}`", sub.current());
             }
             id
         };

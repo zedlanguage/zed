@@ -45,7 +45,19 @@ pub(crate) fn try_enter_r7_kernel_expr(
     expr: &Expr,
     span: Span,
     work: &mut Vec<KStep>,
+    vals: &mut Vec<zed_kernel::TermId>,
 ) -> Result<bool, ElabError> {
+    if let Some(plan) = ctx.typed.orders.coll_part_win_plan(eid).cloned() {
+        crate::elab::lower_coll_part_win::enter_kernel_coll_part_win(
+            ctx,
+            plan,
+            expr.clone(),
+            span,
+            work,
+            vals,
+        )?;
+        return Ok(true);
+    }
     if let Some(plan) = ctx.typed.r7.rt_compile_sites.get(&eid).cloned() {
         work.push(KStep::R7(Box::new(KR7Step::RtCompile {
             target_fid: -1,

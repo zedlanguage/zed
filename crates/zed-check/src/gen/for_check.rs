@@ -201,7 +201,20 @@ pub(crate) fn finish_for_body(
 ) {
     let u_start = vals.len().saturating_sub(state.until_stops.len());
     let until_tys: Vec<TypeId> = vals.drain(u_start..).collect();
-    let body_ty = vals.pop().unwrap_or(env.arena.unit);
+    let mut body_ty = vals.pop().unwrap_or(env.arena.unit);
+    if let Some((_, _, user_arms)) =
+        zed_syntax::split_where_match_body(inputs.ast, inputs.interner, state.body)
+    {
+        body_ty =
+            crate::coll_part_win::strip_where_match_skip(&mut env.arena, inputs.interner, body_ty);
+        if user_arms.is_empty() || body_ty == env.arena.never {
+            env.diags.push(zed_diag::DiagDoc::warning(
+                "W_WHERE_MATCH_EMPTY",
+                state.span,
+                "`for ... where match` has no matching arms and always yields `[]`",
+            ));
+        }
+    }
     let w_start = vals.len().saturating_sub(state.while_stops.len());
     let while_tys: Vec<TypeId> = vals.drain(w_start..).collect();
     let where_ty = state.guard.and_then(|_| vals.pop());

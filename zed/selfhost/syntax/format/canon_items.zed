@@ -24,6 +24,8 @@ import syntax.ast.spec_meta_arena.{arena_is_erased_param};
 
 import syntax.ast.ty_pat.{TypeArg};
 
+import syntax.format.where_match_fmt.{canon_try_expand_for_where_match};
+
 import syntax.format.canon_core.{
   CanonFmt,
   canon_begin_frame,
@@ -332,11 +334,16 @@ canon_expand_for(c: CanonFmt, gens: [ForGen], guard: ExprId | #none, body: ExprI
       },
     };
   }.cur;
-  c2 = match guard {
-    #none -> c1,
-    gd -> canon_push_expr(canon_push_text(c1, " where "), gd, prec_else(), true),
-  };
-  canon_push_expr(canon_push_text(c2, " "), body, prec_lambda(), false)
+  match guard {
+    #none -> match canon_try_expand_for_where_match(c1, body) {
+      #none -> canon_push_expr(canon_push_text(c1, " "), body, prec_lambda(), false),
+      cw -> cw,
+    },
+    gd -> {
+      c2 = canon_push_expr(canon_push_text(c1, " where "), gd, prec_else(), true);
+      canon_push_expr(canon_push_text(c2, " "), body, prec_lambda(), false)
+    },
+  }
 }
 
 /// Formats an annotated expression `@a @b(x) expr`.

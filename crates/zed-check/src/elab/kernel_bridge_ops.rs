@@ -28,6 +28,7 @@ use crate::elab::kernel_bridge_step::{
 };
 use crate::elab::lower_local_decl::enter_klambda_impl;
 use crate::elab::lower_local_decl::order::eval_kpun_arg;
+use crate::elab::lower_r7_wire::try_enter_r7_kernel_expr;
 use crate::elab::{ArgSource, ElabError};
 
 pub(crate) fn lower_compound_kexpr(
@@ -42,7 +43,7 @@ pub(crate) fn lower_compound_kexpr(
         return crate::elab::kernel_bridge_keypath::enter_kkeypath(ctx, q, span, work, vals);
     } else if let Some(p) = ctx.typed.remap_wire.remap_exprs.get(&eid).cloned() {
         return crate::elab::kernel_bridge_remap_expr::enter_kremap_expr(ctx, eid, p, span, work);
-    } else if crate::elab::lower_r7_wire::try_enter_r7_kernel_expr(ctx, eid, &expr, span, work)? {
+    } else if try_enter_r7_kernel_expr(ctx, eid, &expr, span, work, vals)? {
         return Ok(());
     } else if let Some(p) = ctx.typed.remap_plan(eid).cloned() {
         return enter_kremap_op(ctx, eid, p, expr, span, work);
@@ -481,19 +482,18 @@ fn finish_kcompound_term(ctx: &mut KernelLowerer<'_>, step: KStep, vals: &mut Ve
                 ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span)
             };
             let (then_br, cond) = (pop_term(vals), pop_term(vals));
-            vals.push(ctx.arena.alloc_spanned(
-                Term::If {
-                    cond,
-                    then_br,
-                    else_br,
-                },
-                span,
-            ));
+            let t = Term::If {
+                cond,
+                then_br,
+                else_br,
+            };
+            vals.push(ctx.arena.alloc_spanned(t, span));
         }
         KStep::ProjectMutRet { span } => {
-            let raw = pop_term(vals);
-            let out = crate::elab::kernel_bridge_flow::gen_loop::ktuple_get(raw, 1, span, ctx);
-            vals.push(out);
+            let r = pop_term(vals);
+            vals.push(crate::elab::kernel_bridge_flow::gen_loop::ktuple_get(
+                r, 1, span, ctx,
+            ));
         }
         _ => {}
     }

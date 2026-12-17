@@ -127,6 +127,7 @@ const fn is_unsupported_vec_prim(op: PrimOp) -> bool {
             | PrimOp::Join3
             | PrimOp::JoinDiff
             | PrimOp::JoinNWay
+            | PrimOp::CollPartWin
             | PrimOp::ParFold
             | PrimOp::CollPatch
     )
@@ -449,11 +450,7 @@ pub fn plan_module_loop_vectorization(
             non_affine_nodes.insert(r.node);
         }
     }
-    let mut vec_vals: FastHashSet<ValueId> = FastHashSet::default();
-    vec_vals.reserve(ddg.vectorizable_values.len());
-    for &v in &ddg.vectorizable_values {
-        vec_vals.insert(v);
-    }
+    let vec_vals: FastHashSet<ValueId> = ddg.vectorizable_values.iter().copied().collect();
     let mut hyperplanes: FastHashMap<ValueId, HyperplaneWavefrontUnlock> = FastHashMap::default();
     hyperplanes.reserve(ddg.hyperplane_unlocks.len());
     for &hp in &ddg.hyperplane_unlocks {

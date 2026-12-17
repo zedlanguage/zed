@@ -10,12 +10,12 @@ use zed_types::TypeId;
 mod ast_walk;
 mod check;
 mod check_helpers;
-mod check_slice;
+pub(crate) mod check_slice;
 mod chunk;
 mod discharge;
-mod field_alg;
-mod key_extract;
-mod lattice;
+pub(crate) mod field_alg;
+pub(crate) mod key_extract;
+pub(crate) mod lattice;
 mod mono_alg;
 mod monotone;
 mod propagate;
@@ -97,6 +97,7 @@ pub(crate) struct OrderTable {
     array_derived_defs: FastHashSet<DefId>,
     array_derived_fn_rets: FastHashSet<DefId>,
     plans: FastHashMap<ExprId, SeqOrderPlan>,
+    coll_part_win: FastHashMap<ExprId, crate::coll_part_win::CollPartWinPlan>,
 }
 
 impl OrderTable {
@@ -189,6 +190,21 @@ impl OrderTable {
 
     pub(crate) fn record_plan(&mut self, id: ExprId, plan: SeqOrderPlan) {
         self.plans.insert(id, plan);
+    }
+
+    pub(crate) fn record_coll_part_win(
+        &mut self,
+        id: ExprId,
+        plan: crate::coll_part_win::CollPartWinPlan,
+    ) {
+        self.coll_part_win.insert(id, plan);
+    }
+
+    pub(crate) fn coll_part_win_plan(
+        &self,
+        id: ExprId,
+    ) -> Option<&crate::coll_part_win::CollPartWinPlan> {
+        self.coll_part_win.get(&id)
     }
 }
 

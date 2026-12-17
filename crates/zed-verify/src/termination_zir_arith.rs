@@ -331,6 +331,7 @@ pub(crate) fn prim_allocates_heap(op: PrimOp, arity: usize) -> bool {
         | PrimOp::Join3
         | PrimOp::JoinDiff
         | PrimOp::JoinNWay
+        | PrimOp::CollPartWin
         | PrimOp::CollPatch => true,
         _ => false,
     }

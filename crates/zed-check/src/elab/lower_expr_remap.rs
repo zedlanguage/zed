@@ -46,6 +46,20 @@ pub(crate) fn try_enter_r3_wire_expr(
         enter_zir_keypath(ctx, q, fact, span, work, vals)?;
         return Ok(true);
     }
+    if let Some(plan) = ctx.typed.orders.coll_part_win_plan(eid).cloned() {
+        let expr = ctx
+            .ast
+            .expr(eid)
+            .cloned()
+            .ok_or(ElabError::MissingAstNode {
+                kind: "cpw",
+                id: eid.0,
+            })?;
+        crate::elab::lower_coll_part_win::enter_zir_coll_part_win(
+            ctx, plan, expr, fact, span, work, vals,
+        )?;
+        return Ok(true);
+    }
     if let Some(plan) = ctx.typed.remap_wire.remap_exprs.get(&eid).cloned() {
         enter_zir_remap_expr(ctx, eid, plan, fact, span, work)?;
         return Ok(true);

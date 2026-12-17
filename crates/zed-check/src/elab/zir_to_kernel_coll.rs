@@ -393,6 +393,7 @@ const fn map_direct_coll_prim(op: PrimOp) -> Option<Prim> {
         PrimOp::Join3 => Prim::Join3,
         PrimOp::JoinDiff => Prim::JoinDiff,
         PrimOp::JoinNWay => Prim::JoinNWay,
+        PrimOp::CollPartWin => Prim::CollPartWin,
         PrimOp::MapMake => Prim::MapMake,
         PrimOp::MapGet => Prim::MapGet,
         PrimOp::MapSet => Prim::MapSet,
@@ -480,7 +481,6 @@ pub(crate) fn apply_z_fixed(
     let app = ctx.app(h1, vec![h2], span);
     ctx.wrap_lets(&[(f_sym, gen_term)], app, span)
 }
-
 fn z_half(ctx: &mut ZirKernelCtx<'_>, f_sym: SymId, arity: Option<usize>, span: Span) -> TermId {
     let x_sym = ctx.fresh_sym();
     let (x1, x2) = (ctx.var(x_sym, span), ctx.var(x_sym, span));

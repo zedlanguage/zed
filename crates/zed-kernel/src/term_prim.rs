@@ -269,6 +269,8 @@ pub enum Prim {
     SeqSort,
     /// Contiguous key-run grouping `seq.chunkBy(key_fn)` returning `[[T]]`.
     SeqChunkBy,
+    /// Pattern collection, partitioning, prefix/suffix, windows & dedup (`§3.4.1`, Wave Q3).
+    CollPartWin,
     /// Monoid range summary `seq.rangeSummary(lo, hi)`.
     SeqRangeSummary,
     /// Ordered value extraction `coll.orderedValues`.
@@ -433,6 +435,7 @@ impl Prim {
                 | Self::SeqSliceByKey
                 | Self::SeqSort
                 | Self::SeqChunkBy
+                | Self::CollPartWin
                 | Self::SeqRangeSummary
                 | Self::SeqOrderedValues
                 | Self::PrefixScan

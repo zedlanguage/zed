@@ -30,6 +30,21 @@ pub(crate) fn run_kr3_step(
         | KR3Step::Join3 { .. }
         | KR3Step::JoinDiff { .. }
         | KR3Step::JoinNWay { .. } => emit_kr3_scan_join_step(ctx, step, vals),
+        KR3Step::CollPartWin {
+            mode,
+            count,
+            skip_atom,
+            partition_map_tags,
+            span,
+        } => crate::elab::lower_coll_part_win::finish_kernel_coll_part_win(
+            ctx,
+            mode,
+            count,
+            skip_atom,
+            partition_map_tags,
+            span,
+            vals,
+        ),
     };
     vals.push(out);
     Ok(())
@@ -243,7 +258,12 @@ fn guard_katom_operand(
     )
 }
 
-fn k_prim(ctx: &mut KernelLowerer<'_>, prim: Prim, args: Vec<TermId>, span: Span) -> TermId {
+pub(crate) fn k_prim(
+    ctx: &mut KernelLowerer<'_>,
+    prim: Prim,
+    args: Vec<TermId>,
+    span: Span,
+) -> TermId {
     ctx.arena.alloc_spanned(Term::Prim { prim, args }, span)
 }
 

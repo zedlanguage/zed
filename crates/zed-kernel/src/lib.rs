@@ -17,6 +17,11 @@
 
 pub mod analysis;
 mod analysis_ports;
+mod coll_part_win_dedup;
+mod coll_part_win_prims;
+mod coll_part_win_seq;
+#[cfg(test)]
+mod coll_part_win_tests;
 mod coll_prims;
 mod coll_seq_prims;
 mod diff_eq;

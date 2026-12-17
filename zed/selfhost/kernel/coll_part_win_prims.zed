@@ -1,0 +1,168 @@
+//! Pure-Zed selfhost mirror of Wave Q3 collection primitives (`design/03-03 §3.4.1`): mode dispatch,
+//! `O(n + m)` KMP prefix-table & subsequence search, prefix/suffix/split,
+//! `windows`/`chunks`/`chunksExact`/`pairs`, and `distinct`/`dedup`/`frequencies`.
+//!
+//! Mirrors: crates/zed-kernel/src/coll_part_win_prims.rs
+//!
+//! Mirrors: crates/zed-kernel/src/coll_part_win_seq.rs
+//!
+//! Mirrors: crates/zed-kernel/src/coll_part_win_dedup.rs
+
+/// Classification of a `PrimOp::CollPartWin` mode tag (`1..=35`).
+///
+/// ## Variants
+/// - [#higher_order]: Callback-taking collection operation (`whereMap`, `partition`, `partitionMap`,
+///   `takeWhile`, `dropWhile`, `span`, `splitWhen`, `isSortedBy`, `distinctBy`, `dedupBy`, `countsBy`).
+/// - [#seq_subseq]: Order-sensitive prefix/suffix, KMP subsequence, `splitBy`, `isSorted`, or windowing op.
+/// - [#dedup_freq]: Non-callback `distinct`, `dedup`, or `frequencies` op.
+/// - [#unknown]: Unrecognized mode tag.
+type CollPartWinDispatch = #higher_order | #seq_subseq | #dedup_freq | #unknown;
+
+/// Classifies a `PrimOp::CollPartWin` integer mode tag (`1..=35`) into its kernel evaluator family.
+///
+/// ## Parameters
+/// - `mode`: Integer mode tag from `crates/zed-zir/src/coll_part_win_mode.rs`.
+///
+/// ## Returns
+/// The matching [CollPartWinDispatch] family, or `#unknown` if out of range.
+classify_coll_part_win_mode(mode: int) -> CollPartWinDispatch {
+  if mode >= 1 && mode <= 14 { #higher_order } else if mode >= 15 && mode <= 21 { #seq_subseq } else if mode
+    == 22
+    || mode == 23 { #higher_order } else if mode >= 24 && mode <= 27 { #seq_subseq } else if mode == 28
+    || mode == 31
+    || mode == 33 { #dedup_freq } else if mode == 29 || mode == 30 || mode == 32 || mode == 34 || mode == 35 {
+    #higher_order
+  } else { #unknown }
+}
+
+/// Builds the Knuth-Morris-Pratt longest-proper-prefix-suffix (LPS) failure table for `pat` in `O(m)` time.
+///
+/// ## Parameters
+/// - `pat`: Pattern element sequence.
+///
+/// ## Returns
+/// An integer array of length `pat.len` where entry `i` is the length of the longest proper prefix of
+/// `pat[0..=i]` that is also a suffix.
+kmp_lps_table(pat: [int]) -> [int] {
+  m = pat.len;
+  if m == 0 { [] } else {
+    loop step {
+      initial .lps: [int] = [0];
+      initial .k: int = 0;
+      initial .i: int = 1;
+      while i < m && step < m * 2 + 2;
+      pi = pat[i] else #outOfBounds -> 0;
+      pk = pat[k] else #outOfBounds -> 0;
+      (nlps, nk, ni) = if pi == pk {
+        nk1 = k + 1;
+        (lps.push(nk1), nk1, i + 1)
+      } else if k > 0 {
+        prev_k = lps[k - 1] else #outOfBounds -> 0;
+        (lps, prev_k, i)
+      } else { (lps.push(0), 0, i + 1) };
+      lps' = nlps;
+      k' = nk;
+      i' = ni;
+    }.lps
+  }
+}
+
+/// Searches `hay` for the first occurrence of `pat` in strict `O(n + m)` time using KMP.
+///
+/// ## Parameters
+/// - `hay`: Haystack integer sequence.
+/// - `pat`: Needle integer sequence.
+///
+/// ## Returns
+/// The zero-based starting index of the first match, or `-1` when `pat` does not occur in `hay`.
+kmp_index_of(hay: [int], pat: [int]) -> int {
+  n = hay.len;
+  m = pat.len;
+  if m == 0 { 0 } else if m > n { -1 } else {
+    lps = kmp_lps_table(pat);
+    loop step {
+      initial .i: int = 0;
+      initial .j: int = 0;
+      initial .found: int = -1;
+      while i < n && found < 0 && step < (n + m) * 2 + 2;
+      hi = hay[i] else #outOfBounds -> 0;
+      pj = pat[j] else #outOfBounds -> 0;
+      (ni, nj, nfound) = if hi == pj {
+        ni1 = i + 1;
+        nj1 = j + 1;
+        if nj1 == m { (ni1, nj1, ni1 - m) } else { (ni1, nj1, -1) }
+      } else if j > 0 {
+        prev_j = lps[j - 1] else #outOfBounds -> 0;
+        (i, prev_j, -1)
+      } else { (i + 1, 0, -1) };
+      i' = ni;
+      j' = nj;
+      found' = nfound;
+    }.found
+  }
+}
+
+/// Checks whether `xs` is non-decreasing (`xs[i - 1] <= xs[i]` for all `1 <= i < xs.len`).
+///
+/// ## Parameters
+/// - `xs`: Integer sequence to inspect.
+///
+/// ## Returns
+/// `true` if `xs` is sorted in non-decreasing order; `false` otherwise.
+is_sorted_ints(xs: [int]) -> bool {
+  n = xs.len;
+  loop i {
+    initial .ok: bool = true;
+    while i + 1 < n && ok;
+    a = xs[i] else #outOfBounds -> 0;
+    b = xs[i + 1] else #outOfBounds -> 0;
+    ok' = a <= b;
+  }.ok
+}
+
+/// Collapses consecutive equal integers in `xs` in `O(n)` time and `O(1)` auxiliary state.
+///
+/// ## Parameters
+/// - `xs`: Input integer sequence.
+///
+/// ## Returns
+/// A new sequence with adjacent duplicate elements removed.
+dedup_ints(xs: [int]) -> [int] {
+  n = xs.len;
+  if n == 0 { [] } else {
+    first = xs[0] else #outOfBounds -> 0;
+    loop idx {
+      initial .out: [int] = [first];
+      initial .prev: int = first;
+      while idx + 1 < n;
+      v = xs[idx + 1] else #outOfBounds -> 0;
+      (nout, nprev) = if v != prev { (out.push(v), v) } else { (out, prev) };
+      out' = nout;
+      prev' = nprev;
+    }.out
+  }
+}
+
+/// Returns the number of fixed-size sliding windows of width `w` over a sequence of length `n`.
+///
+/// ## Parameters
+/// - `n`: Sequence length.
+/// - `w`: Window width (`w >= 1`).
+///
+/// ## Returns
+/// `n - w + 1` when `w >= 1 && w <= n`, or `0` otherwise.
+window_count(n: int, w: int) -> int {
+  if w <= 0 || w > n { 0 } else { n - w + 1 }
+}
+
+/// Returns the number of full exact chunks of size `k` and the remainder length for length `n`.
+///
+/// ## Parameters
+/// - `n`: Sequence length.
+/// - `k`: Chunk size (`k >= 1`).
+///
+/// ## Returns
+/// `(full_chunks, remainder)` when `k >= 1`, or `(0, n)` when `k <= 0`.
+chunks_exact_shape(n: int, k: int) -> (int, int) {
+  if k <= 0 { (0, n) } else { (n / k, n mod k) }
+}

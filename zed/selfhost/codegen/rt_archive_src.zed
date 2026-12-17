@@ -5,6 +5,12 @@
 //! `render_archive_lib_rs`) remain strictly opt-in for stage0.
 //!
 //! Mirrors: crates/zed-codegen/src/rt_archive_src.rs
+//!
+//! Mirrors: crates/zed-codegen/src/rt_coll_part_win.rs
+//!
+//! Mirrors: crates/zed-codegen/src/rt_coll_part_win_seq.rs
+//!
+//! Mirrors: crates/zed-codegen/src/rt_coll_part_win_dedup.rs
 
 import codegen.rt_archive_abi.{archive_abi_prefix};
 

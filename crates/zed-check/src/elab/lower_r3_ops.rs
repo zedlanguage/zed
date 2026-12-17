@@ -79,6 +79,14 @@ pub(crate) enum R3Step {
         fact: EdgeFact,
         span: Span,
     },
+    CollPartWin {
+        mode: i64,
+        count: usize,
+        skip_atom: Option<zed_intern::SymId>,
+        partition_map_tags: Vec<(zed_intern::SymId, zed_intern::SymId)>,
+        fact: EdgeFact,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Copy)]

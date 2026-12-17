@@ -26,6 +26,8 @@ pub mod doc;
 mod dot_assign;
 mod else_fmt;
 mod expr;
+pub mod where_match_fmt;
+pub use where_match_fmt::{WHERE_MATCH_SKIP_ATOM, split_where_match_body};
 #[path = "gen.rs"]
 mod gen_fmt;
 mod prec;

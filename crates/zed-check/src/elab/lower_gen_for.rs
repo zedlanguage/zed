@@ -11,7 +11,7 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, ForGen, StmtId};
-use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ZirType};
+use zed_zir::{ConstVal, EdgeFact, RegionId, ValueId, ZirType};
 
 use crate::elab::block_elab::{
     ForDiscardPlan, apply_zir_for_discard_guard, classify_for_stmt_discard,
@@ -430,10 +430,12 @@ fn handle_after_for_body(
     } else {
         let body_val = crate::elab::block_elab::emit_zir_for_body_val(ctx, &st, vals);
         let acc_arr_f = EdgeFact::typed(ZirType::Array(Box::new(ctx.expr_fact(st.body_expr).ty)));
-        ctx.emit_prim(
+        crate::elab::lower_coll_part_win::emit_zir_for_push_or_skip(
+            ctx,
             st.cur_reg,
-            PrimOp::ArrayPush,
-            &[st.cur_params[3], body_val],
+            st.body_expr,
+            st.cur_params[3],
+            body_val,
             acc_arr_f,
             st.span,
         )

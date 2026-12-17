@@ -291,7 +291,7 @@ fn prim_pure_total_with_table(
         P::ArrayGet | P::ArrayPop | P::ArraySet | P::ArraySlice => false,
         P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
         P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary | P::ParFold => false,
-        P::PrefixScan | P::JoinDiff | P::JoinNWay | P::CollPatch => false,
+        P::PrefixScan | P::JoinDiff | P::JoinNWay | P::CollPatch | P::CollPartWin => false,
         P::BoxAllocZeroed | P::WriteHoleSlot => false,
         P::StrFromCodepoint
         | P::StrCharAt

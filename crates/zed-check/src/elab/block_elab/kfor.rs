@@ -5,7 +5,7 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_kernel::{Prim, Term, TermId, Value};
+use zed_kernel::{Term, TermId, Value};
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, ForGen, Stmt, StmtId};
 
@@ -23,7 +23,7 @@ use crate::elab::ElabError;
 use crate::elab::block_elab::emit_kernel_form2_record;
 use crate::elab::block_plan::expr_has_loose_atoms;
 use crate::elab::kernel_bridge::KernelLowerer;
-use crate::elab::kernel_bridge_flow::gen_loop::{KGenFrame, KGenFrameKind, kprim, kvar};
+use crate::elab::kernel_bridge_flow::gen_loop::{KGenFrame, KGenFrameKind, kvar};
 use crate::elab::kernel_bridge_flow::gen_loop_tree::lower_ktree_expr;
 use crate::elab::kernel_bridge_step::{KStep, drain_terms, pop_term};
 use crate::elab::lower_gen_branch::TreeMode;
@@ -423,7 +423,9 @@ fn start_kfor_acc_and_until(
             ctx.arena.alloc_spanned(Term::Lit(Value::Unit), st.span)
         };
         let av = kvar(st.acc_sym, st.span, ctx);
-        kprim(Prim::ArrayPush, vec![av, iter_val], st.span, ctx)
+        crate::elab::lower_coll_part_win::emit_kernel_for_push_or_skip(
+            ctx, st.body, av, iter_val, st.span,
+        )
     };
     let next_acc_sym = ctx.fresh_sym();
     st.next_acc = Some((next_acc_sym, next_acc_term));

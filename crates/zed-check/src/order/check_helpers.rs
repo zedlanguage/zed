@@ -36,6 +36,11 @@ pub(crate) fn expected_builtin_method_param_types(
     recv_ty: Option<TypeId>,
     args: &[CallArg],
 ) -> Option<Vec<TypeId>> {
+    if let Some(cpw_exp) =
+        crate::coll_part_win::expected_coll_part_win_param_types(env, inputs, method, recv_ty, args)
+    {
+        return Some(cpw_exp);
+    }
     if let Some(order_exp) = expected_order_method_param_types(env, inputs, method, recv_ty, args) {
         return Some(order_exp);
     }

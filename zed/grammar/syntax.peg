@@ -297,7 +297,8 @@ MatchExpr12   = Or MatchElse                                                    
               | ~Or                                                                L2
 MatchElse     = 'else' !HEAD '{' nest(ElseArm % ',' ','?) '}'                      L2
               | 'else' ElseArm                                                     L2
-For           = 'for' Generator MoreGen* ('where' head(Expr12))? Block             L3
+For           = 'for' Generator MoreGen* 'where' 'match' head(Expr12)? '{' nest((Arm % ',' ','?)?) '}' L3
+              | 'for' Generator MoreGen* ('where' head(Expr12))? Block             L3
 MoreGen       = ',' Generator                                                      L5
 Generator     = InPattern 'in' head(Expr12)                                        L3
 Loop          = 'loop' Name? Block                                                 L6

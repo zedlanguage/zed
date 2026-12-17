@@ -59,6 +59,7 @@ pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
         | PrimOp::SeqMake
         | PrimOp::SeqConcat
         | PrimOp::SeqChunkBy
+        | PrimOp::CollPartWin
         | PrimOp::SeqOrderedValues
         | PrimOp::PrefixScan
         | PrimOp::Join3

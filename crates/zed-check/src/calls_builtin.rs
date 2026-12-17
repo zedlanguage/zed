@@ -44,6 +44,16 @@ pub(crate) fn try_check_builtin_method(
         Err(()) => return Some(env.arena.never),
     };
     let args = reordered.as_deref().unwrap_or(args);
+    if let Some(ty) = crate::coll_part_win::try_check_coll_part_win_method(
+        env,
+        inputs,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    ) {
+        return Some(ty);
+    }
     if let Some(ty) = crate::order::try_check_order_method(
         env,
         inputs,
