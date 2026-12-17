@@ -304,7 +304,6 @@ fn encode_item(
     let attrs = collect_item_facets(spec, facets_start, facets_len, unit_interner, buf);
     if attrs.bits > 0
         && repeat == RepeatKind::One
-        && attrs.endian == 0
         && attrs.len_sym == u32::MAX
         && attrs.tag_sym == u32::MAX
         && let Some(&GExpr::Scalar(sc)) = spec.exprs.get(primary.0 as usize)

@@ -132,8 +132,7 @@ fn octets(hex: &str) -> Res<String> {
 fn certificate_authenticated_wire_exchange() -> Res<()> {
     let mut src = String::from(
         r#"
-import net.tls13.signature.{pss_hash,pss_mask,pss_low_bits,rsa_integer,rsa_bytes};
-import libzed.math.num.{pow_mod};
+import net.tls13.signature.{pss_hash,pss_mask,pss_low_bits,rsa_integer,rsa_bytes,pow_mod};
 import net.tls13.handshake.{TlsTraffic, TlsServerFlight, tls_server_signing_input, tls_hello_record, tls_negotiate, tls_server_flight, tls_client_finish, tls_server_finish};
 import net.tls13.{TlsSession, TlsNetCap, tls_seal, tls_open};
 import crypto.{sha256_bytes};

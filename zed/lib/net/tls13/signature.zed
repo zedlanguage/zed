@@ -1,6 +1,4 @@
 //! TLS 1.3 server CertificateVerify with rsa_pss_rsae_sha256.
-import libzed.math.num.{pow_mod};
-
 import crypto.{sha256_bytes, ct_eq_bytes};
 
 /// Auto-total map of ASN.1 DER, RFC 8017 RSA-PSS, and SHA-256 signature verification constants.
@@ -136,6 +134,22 @@ local pss_verify(encoded: int, width: int, message: [int]) -> bool {
     && bitAnd(encoded, SIG_C[#byteMask]) == SIG_C[#pssTrailer]
     && shr(db, SIG_C[#sha256Bits]) == 1
     && ct_eq_bytes(h, pss_hash(message, rsa_bytes(bitAnd(db, low256), SIG_C[#sha256Len]))) == 1
+}
+
+/// Computes `base^exp mod modulus` via binary square-and-multiply.
+pow_mod(base: int, exp: int, modulus: int) -> int | #divByZero | #negativeExponent {
+  if modulus <= 0 { #divByZero } else if exp < 0 { #negativeExponent } else if modulus == 1 { 0 } else {
+    lp = loop {
+      initial .acc = 1;
+      initial .b = base mod modulus;
+      initial .e = exp;
+      while e > 0;
+      acc' = if bitAnd(e, 1) == 1 { acc * b mod modulus } else { acc };
+      b' = b * b mod modulus;
+      e' = shr(e, 1);
+    };
+    lp.acc
+  }
 }
 
 /// Checks that every element in [bs] is an unsigned byte in `0..=255`.
