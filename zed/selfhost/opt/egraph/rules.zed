@@ -7,23 +7,31 @@
 //! status, and its carrier guard holds; rule construction rejects an RHS with unbound variables. Complexity:
 //! $O(1)$ for the permission check; $O(p)$ to validate a rule.
 
+import opt.egraph.analysis.{RS_TAG};
+
 import opt.egraph.pat.{EPat, EmatchError, em_err_is_ok, em_err_ok, epat_empty};
 
 import opt.egraph.pat_ops.{epat_validate_rhs_vars};
 
 // --- ProofLawFlag Capability Bits (`1, 2, 4, 8`) ---
 
+/// Total singleton-key bitmask map for `ProofLawFlag` bits.
+PLF_BIT = { #exactInt -> 1, #exactBoolBit -> 2, #approxReals -> 4, #distributive -> 8 };
+
+/// Full 4-bit mask covering all `ProofLawFlag` bits (`15`).
+local PLF_ALL_MASK = 15;
+
 /// Exact unbounded-integer ring identities (`+`, `*`, `-`, `neg`, `abs`, factoring).
-plf_exact_int() -> int = 1;
+plf_exact_int() -> int = PLF_BIT[#exactInt];
 
 /// Exact Boolean, bitwise, and branch-free `ctselect` identities.
-plf_exact_bool_bit() -> int = 2;
+plf_exact_bool_bit() -> int = PLF_BIT[#exactBoolBit];
 
 /// Explicit `@approx` / `#reals` opt-in enabling IEEE float algebraic rewrites.
-plf_approx_reals() -> int = 4;
+plf_approx_reals() -> int = PLF_BIT[#approxReals];
 
 /// Explicit opt-in enabling expanding distributive rewrites under backoff budgets.
-plf_distributive() -> int = 8;
+plf_distributive() -> int = PLF_BIT[#distributive];
 
 /// Compact bitmask of active proof-grade law capability flags ($O(1)$ zero-allocation queries).
 ///
@@ -35,10 +43,10 @@ struct ProofLawSet { bits: int }
 pls_empty() -> ProofLawSet = ProofLawSet(bits: 0);
 
 /// Default exact algebraic [ProofLawSet] (`ExactInteger | ExactBooleanBitwise = 3`).
-pls_exact_default() -> ProofLawSet = ProofLawSet(bits: 3);
+pls_exact_default() -> ProofLawSet = ProofLawSet(bits: bitOr(PLF_BIT[#exactInt], PLF_BIT[#exactBoolBit]));
 
 /// Full [ProofLawSet] with all four capability flags enabled (`15`).
-pls_all() -> ProofLawSet = ProofLawSet(bits: 15);
+pls_all() -> ProofLawSet = ProofLawSet(bits: PLF_ALL_MASK);
 
 /// Returns a copy of [set] with capability [flag] enabled.
 ///
@@ -59,7 +67,7 @@ pls_add(set: ProofLawSet, flag: int) -> ProofLawSet = ProofLawSet(bits: bitOr(se
 /// ## Returns
 /// Updated [ProofLawSet].
 pls_remove(set: ProofLawSet, flag: int) -> ProofLawSet = ProofLawSet(
-  bits: bitAnd(set.bits, bitXor(15, flag)),
+  bits: bitAnd(set.bits, bitXor(PLF_ALL_MASK, flag)),
 );
 
 /// Returns `true` when capability [flag] is enabled in [set].
@@ -74,17 +82,20 @@ pls_contains(set: ProofLawSet, flag: int) -> bool = bitAnd(set.bits, flag) != 0;
 
 // --- Structural Match-Time Rule Guards (`RuleGuard`, 0..=3) ---
 
+/// Total singleton-key discriminant map for `RuleGuard` variants (`0..=3`).
+RG_TAG = { #always -> 0, #nonFloat -> 1, #floatOnly -> 2, #noWipe -> 3 };
+
 /// No carrier/wipe restriction beyond `RewriteSafety` and `ProofLawFlag`.
-rg_always() -> int = 0;
+rg_always() -> int = RG_TAG[#always];
 
 /// Only fires when the matched root and bound classes are not IEEE float-tainted.
-rg_non_float() -> int = 1;
+rg_non_float() -> int = RG_TAG[#nonFloat];
 
 /// Only fires when the matched root or a bound class is IEEE float-tainted.
-rg_float_only() -> int = 2;
+rg_float_only() -> int = RG_TAG[#floatOnly];
 
 /// Refuses to fire whenever any matched class carries a `Wipe` barrier.
-rg_no_wipe() -> int = 3;
+rg_no_wipe() -> int = RG_TAG[#noWipe];
 
 // --- Rewrite Rule Struct & Validation ---
 
@@ -116,8 +127,8 @@ rule_empty() -> EGraphRewriteRule = EGraphRewriteRule(
   name: "",
   lhs: epat_empty(),
   rhs: epat_empty(),
-  safety: 0,
-  guard: 0,
+  safety: RS_TAG[#secretSafe],
+  guard: RG_TAG[#always],
   has_proof_flag: false,
   proof_flag: 0,
 );
@@ -220,11 +231,12 @@ rule_is_permitted(
   flag_ok = !rule.has_proof_flag || pls_contains(active_flags, rule.proof_flag);
   if !flag_ok { false } else {
     is_secret = root_secret || any_bound_secret;
-    safety_ok = if rule.safety == 0 { true } else if rule.safety == 1 { !is_secret } else {
-      !is_secret && !any_wipe
-    };
-    if !safety_ok { false } else if rule.guard == 0 { true } else if rule.guard == 1 {
-      !is_float_class
-    } else if rule.guard == 2 { is_float_class } else { !any_wipe }
+    safety_ok = if rule.safety == RS_TAG[#secretSafe] { true } else if rule.safety == RS_TAG[#publicOnly] {
+      !is_secret
+    } else { !is_secret && !any_wipe };
+    if !safety_ok { false } else if rule.guard == RG_TAG[#always] { true } else if rule.guard
+      == RG_TAG[#nonFloat] { !is_float_class } else if rule.guard == RG_TAG[#floatOnly] {
+      is_float_class
+    } else { !any_wipe }
   }
 }

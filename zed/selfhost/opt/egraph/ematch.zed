@@ -7,9 +7,10 @@
 //! patterns give identical programs; repeated pattern variables compile to `CheckEq`; every `EmatchConfig`
 //! bound must be at least `1`. Complexity: $O(p)$ to compile a pattern of $p$ nodes.
 
-import opt.egraph.node.{ENode};
+import opt.egraph.node.{ENODE_TAG, ENode};
 
 import opt.egraph.pat.{
+  EPAT_TAG,
   EPat,
   EPatNode,
   EmatchError,
@@ -67,7 +68,7 @@ ematch_config_validate(cfg: EmatchConfig) -> EmatchError {
 struct ConstPat { tag: int, i_val: int, r_val: Rat, b_val: bool }
 
 /// Returns an empty sentinel [ConstPat].
-const_pat_empty() -> ConstPat = ConstPat(tag: 0, i_val: 0, r_val: rat_zero(), b_val: false);
+const_pat_empty() -> ConstPat = ConstPat(tag: ENODE_TAG[#empty], i_val: 0, r_val: rat_zero(), b_val: false);
 
 /// Returns `true` iff [cp] matches constant e-node [node].
 ///
@@ -78,38 +79,72 @@ const_pat_empty() -> ConstPat = ConstPat(tag: 0, i_val: 0, r_val: rat_zero(), b_
 /// ## Returns
 /// `true` iff [node] carries the identical constant variant and payload.
 const_pat_matches_node(cp: ConstPat, node: ENode) -> bool {
-  if cp.tag != node.tag { false } else if cp.tag == 1 || cp.tag == 3 || cp.tag == 4 {
-    cp.i_val == node.i_val
-  } else if cp.tag == 2 { rat_eq(cp.r_val, node.r_val) } else if cp.tag == 5 { cp.b_val == node.b_val } else {
-    false
-  }
+  if cp.tag != node.tag { false } else if cp.tag == ENODE_TAG[#constInt]
+    || cp.tag == ENODE_TAG[#constF64]
+    || cp.tag == ENODE_TAG[#constF32] { cp.i_val == node.i_val } else if cp.tag == ENODE_TAG[#constRat] {
+    rat_eq(cp.r_val, node.r_val)
+  } else if cp.tag == ENODE_TAG[#constBool] { cp.b_val == node.b_val } else { false }
 }
 
 // --- Bytecode Instructions (`EmatchInst`, 1..=8) ---
 
+/// Total singleton-key discriminant map for `EmatchInst` opcodes (`0=empty`, `1..=8`).
+EI_TAG = {
+  #empty -> 0,
+  #bindRoot -> 1,
+  #matchConst -> 2,
+  #matchUnary -> 3,
+  #matchBinary -> 4,
+  #matchAc -> 5,
+  #matchCtSelect -> 6,
+  #matchOp -> 7,
+  #checkEq -> 8,
+};
+
+/// Total singleton-key discriminant map for `RootFilter` kinds (`0=any`, `1..=10`).
+ROOT_FILTER_TAG = {
+  #any -> 0,
+  #constInt -> 1,
+  #constRat -> 2,
+  #constF64 -> 3,
+  #constF32 -> 4,
+  #constBool -> 5,
+  #unary -> 6,
+  #binary -> 7,
+  #acMulti -> 8,
+  #ctSelect -> 9,
+  #op -> 10,
+};
+
+/// Bit-shift multiplier (`2^32`) and mask (`2^32 - 1`) for packing `RootFilter` keys.
+local RF_KEY_U32_BASE = 4294967296;
+
+/// Low 32-bit mask (`2^32 - 1`) for packing `RootFilter` keys.
+local RF_KEY_U32_MASK = 4294967295;
+
 /// `EmatchInst::BindRoot` (`1`).
-ei_bind_root() -> int = 1;
+ei_bind_root() -> int = EI_TAG[#bindRoot];
 
 /// `EmatchInst::MatchConst` (`2`).
-ei_match_const() -> int = 2;
+ei_match_const() -> int = EI_TAG[#matchConst];
 
 /// `EmatchInst::MatchUnary` (`3`).
-ei_match_unary() -> int = 3;
+ei_match_unary() -> int = EI_TAG[#matchUnary];
 
 /// `EmatchInst::MatchBinary` (`4`).
-ei_match_binary() -> int = 4;
+ei_match_binary() -> int = EI_TAG[#matchBinary];
 
 /// `EmatchInst::MatchAc` (`5`).
-ei_match_ac() -> int = 5;
+ei_match_ac() -> int = EI_TAG[#matchAc];
 
 /// `EmatchInst::MatchCtSelect` (`6`).
-ei_match_ct_select() -> int = 6;
+ei_match_ct_select() -> int = EI_TAG[#matchCtSelect];
 
 /// `EmatchInst::MatchOp` (`7`).
-ei_match_op() -> int = 7;
+ei_match_op() -> int = EI_TAG[#matchOp];
 
 /// `EmatchInst::CheckEq` (`8`).
-ei_check_eq() -> int = 8;
+ei_check_eq() -> int = EI_TAG[#checkEq];
 
 /// Flat-arena bytecode instruction executed by the iterative e-matching VM.
 ///
@@ -126,7 +161,7 @@ struct EmatchInst { tag: int, reg: int, op: int, r1: int, r2: int, r3: int, regs
 
 /// Returns an empty sentinel [EmatchInst] for typed array-indexing fallbacks.
 ematch_inst_empty() -> EmatchInst = EmatchInst(
-  tag: 0,
+  tag: EI_TAG[#empty],
   reg: 0,
   op: 0,
   r1: 0,
@@ -138,7 +173,7 @@ ematch_inst_empty() -> EmatchInst = EmatchInst(
 
 /// Constructs `EmatchInst::BindRoot`.
 inst_bind_root() -> EmatchInst = EmatchInst(
-  tag: 1,
+  tag: EI_TAG[#bindRoot],
   reg: 0,
   op: 0,
   r1: 0,
@@ -157,7 +192,7 @@ inst_bind_root() -> EmatchInst = EmatchInst(
 /// ## Returns
 /// Encoded [EmatchInst].
 inst_match_const(reg: int, expected: ConstPat) -> EmatchInst = EmatchInst(
-  tag: 2,
+  tag: EI_TAG[#matchConst],
   reg:,
   op: 0,
   r1: 0,
@@ -176,7 +211,7 @@ inst_match_const(reg: int, expected: ConstPat) -> EmatchInst = EmatchInst(
 /// ## Returns
 /// Encoded [EmatchInst].
 inst_check_eq(reg_a: int, reg_b: int) -> EmatchInst = EmatchInst(
-  tag: 8,
+  tag: EI_TAG[#checkEq],
   reg: reg_a,
   op: 0,
   r1: reg_b,
@@ -205,7 +240,7 @@ struct RootFilter { tag: int, aux: int }
 ///
 /// ## Returns
 /// Injective integer key.
-rf_to_key(rf: RootFilter) -> int = rf.tag * 4294967296 + bitAnd(rf.aux, 4294967295);
+rf_to_key(rf: RootFilter) -> int = rf.tag * RF_KEY_U32_BASE + bitAnd(rf.aux, RF_KEY_U32_MASK);
 
 /// Extracts the [RootFilter] of canonical e-node [node], returning `(false, ...)` for `Var`.
 ///
@@ -215,13 +250,16 @@ rf_to_key(rf: RootFilter) -> int = rf.tag * 4294967296 + bitAnd(rf.aux, 42949672
 /// ## Returns
 /// Tuple `(has_filter, root_filter)`.
 rf_from_node(node: ENode) -> (bool, RootFilter) {
-  if node.tag == 6 { (false, RootFilter(tag: 0, aux: 0)) } else if node.tag >= 1 && node.tag <= 5 {
-    (true, RootFilter(tag: node.tag, aux: 0))
-  } else if node.tag == 7 { (true, RootFilter(tag: 6, aux: node.op)) } else if node.tag == 8 {
-    (true, RootFilter(tag: 7, aux: node.op))
-  } else if node.tag == 9 { (true, RootFilter(tag: 8, aux: node.op)) } else if node.tag == 10 {
-    (true, RootFilter(tag: 9, aux: 0))
-  } else { (true, RootFilter(tag: 10, aux: node.op)) }
+  if node.tag == ENODE_TAG[#var] { (false, RootFilter(tag: ROOT_FILTER_TAG[#any], aux: 0)) } else if node.tag
+    >= ENODE_TAG[#constInt]
+    && node.tag <= ENODE_TAG[#constBool] { (true, RootFilter(tag: node.tag, aux: 0)) } else if node.tag
+    == ENODE_TAG[#unary] { (true, RootFilter(tag: ROOT_FILTER_TAG[#unary], aux: node.op)) } else if node.tag
+    == ENODE_TAG[#binary] { (true, RootFilter(tag: ROOT_FILTER_TAG[#binary], aux: node.op)) } else if node.tag
+    == ENODE_TAG[#acMulti] {
+    (true, RootFilter(tag: ROOT_FILTER_TAG[#acMulti], aux: node.op))
+  } else if node.tag == ENODE_TAG[#ctSelect] {
+    (true, RootFilter(tag: ROOT_FILTER_TAG[#ctSelect], aux: 0))
+  } else { (true, RootFilter(tag: ROOT_FILTER_TAG[#op], aux: node.op)) }
 }
 
 /// Extracts the [RootFilter] of pattern root node [node] (`Any` for `Var`).
@@ -232,13 +270,15 @@ rf_from_node(node: ENode) -> (bool, RootFilter) {
 /// ## Returns
 /// Matching [RootFilter].
 rf_from_pat(node: EPatNode) -> RootFilter {
-  if node.tag == 1 { RootFilter(tag: 0, aux: 0) } else if node.tag >= 2 && node.tag <= 6 {
-    RootFilter(tag: node.tag - 1, aux: 0)
-  } else if node.tag == 7 { RootFilter(tag: 6, aux: node.op) } else if node.tag == 8 {
-    RootFilter(tag: 7, aux: node.op)
-  } else if node.tag == 9 { RootFilter(tag: 8, aux: node.op) } else if node.tag == 10 {
-    RootFilter(tag: 9, aux: 0)
-  } else { RootFilter(tag: 10, aux: node.op) }
+  if node.tag == EPAT_TAG[#var] { RootFilter(tag: ROOT_FILTER_TAG[#any], aux: 0) } else if node.tag
+    >= EPAT_TAG[#constInt]
+    && node.tag <= EPAT_TAG[#constBool] { RootFilter(tag: node.tag - 1, aux: 0) } else if node.tag
+    == EPAT_TAG[#unary] { RootFilter(tag: ROOT_FILTER_TAG[#unary], aux: node.op) } else if node.tag
+    == EPAT_TAG[#binary] { RootFilter(tag: ROOT_FILTER_TAG[#binary], aux: node.op) } else if node.tag
+    == EPAT_TAG[#acMulti] { RootFilter(tag: ROOT_FILTER_TAG[#acMulti], aux: node.op) } else if node.tag
+    == EPAT_TAG[#ctSelect] { RootFilter(tag: ROOT_FILTER_TAG[#ctSelect], aux: 0) } else {
+    RootFilter(tag: ROOT_FILTER_TAG[#op], aux: node.op)
+  }
 }
 
 // --- Compiled Bytecode Program (`EmatchProgram`) ---
@@ -275,7 +315,7 @@ ematch_program_empty() -> EmatchProgram = EmatchProgram(
   vars: [],
   var_regs: [],
   var_slots: Map(),
-  root_filter: RootFilter(tag: 0, aux: 0),
+  root_filter: RootFilter(tag: ROOT_FILTER_TAG[#any], aux: 0),
 );
 
 /// Mutable compiler state for BFS bytecode emission.
@@ -323,20 +363,20 @@ local alloc_child_regs(st: CompileState, cs: [int]) -> (CompileState, [int]) {
 /// ## Returns
 /// Updated [CompileState].
 local emit_pat_node(st: CompileState, var_slots: int ->? int, node: EPatNode, reg: int) -> CompileState {
-  if node.tag == 1 {
+  if node.tag == EPAT_TAG[#var] {
     slot = var_slots.get(node.op) else #notFound -> 0;
     first = get_int(st.var_first_reg, slot, -1);
     if first >= 0 { st with { insts = st.insts.push(inst_check_eq(first, reg)) } } else {
       st with { var_first_reg = set_int(st.var_first_reg, slot, reg) }
     }
-  } else if node.tag >= 2 && node.tag <= 6 {
+  } else if node.tag >= EPAT_TAG[#constInt] && node.tag <= EPAT_TAG[#constBool] {
     cp = ConstPat(tag: node.tag - 1, i_val: node.i_val, r_val: node.r_val, b_val: node.b_val);
     st with { insts = st.insts.push(inst_match_const(reg, cp)) }
   } else {
     (st1, cregs) = alloc_child_regs(st, node.children);
-    inst = if node.tag == 7 {
+    inst = if node.tag == EPAT_TAG[#unary] {
       EmatchInst(
-        tag: 3,
+        tag: EI_TAG[#matchUnary],
         reg:,
         op: node.op,
         r1: get_int(cregs, 0, 0),
@@ -345,9 +385,9 @@ local emit_pat_node(st: CompileState, var_slots: int ->? int, node: EPatNode, re
         regs: [],
         expected: const_pat_empty(),
       )
-    } else if node.tag == 8 {
+    } else if node.tag == EPAT_TAG[#binary] {
       EmatchInst(
-        tag: 4,
+        tag: EI_TAG[#matchBinary],
         reg:,
         op: node.op,
         r1: get_int(cregs, 0, 0),
@@ -356,11 +396,20 @@ local emit_pat_node(st: CompileState, var_slots: int ->? int, node: EPatNode, re
         regs: [],
         expected: const_pat_empty(),
       )
-    } else if node.tag == 9 {
-      EmatchInst(tag: 5, reg:, op: node.op, r1: 0, r2: 0, r3: 0, regs: cregs, expected: const_pat_empty())
-    } else if node.tag == 10 {
+    } else if node.tag == EPAT_TAG[#acMulti] {
       EmatchInst(
-        tag: 6,
+        tag: EI_TAG[#matchAc],
+        reg:,
+        op: node.op,
+        r1: 0,
+        r2: 0,
+        r3: 0,
+        regs: cregs,
+        expected: const_pat_empty(),
+      )
+    } else if node.tag == EPAT_TAG[#ctSelect] {
+      EmatchInst(
+        tag: EI_TAG[#matchCtSelect],
         reg:,
         op: 0,
         r1: get_int(cregs, 0, 0),
@@ -370,7 +419,16 @@ local emit_pat_node(st: CompileState, var_slots: int ->? int, node: EPatNode, re
         expected: const_pat_empty(),
       )
     } else {
-      EmatchInst(tag: 7, reg:, op: node.op, r1: 0, r2: 0, r3: 0, regs: cregs, expected: const_pat_empty())
+      EmatchInst(
+        tag: EI_TAG[#matchOp],
+        reg:,
+        op: node.op,
+        r1: 0,
+        r2: 0,
+        r3: 0,
+        regs: cregs,
+        expected: const_pat_empty(),
+      )
     };
     st1 with { insts = st1.insts.push(inst) }
   }

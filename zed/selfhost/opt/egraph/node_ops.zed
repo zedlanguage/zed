@@ -20,7 +20,7 @@ import num.int.{int_to_zed};
 
 import num.rat.{rat_cmp, rat_eq};
 
-import opt.egraph.node.{ENode};
+import opt.egraph.node.{ENODE_TAG, ENode};
 
 import opt.egraph.node_limits.{
   EGraphError,
@@ -31,21 +31,6 @@ import opt.egraph.node_limits.{
 };
 
 import zir.arr.{get_int, sort_ints};
-
-/// `ENode::ConstRat` discriminant tag.
-local ENODE_TAG_CONST_RAT = 2;
-
-/// `ENode::ConstBool` discriminant tag.
-local ENODE_TAG_CONST_BOOL = 5;
-
-/// `ENode::Var` discriminant tag.
-local ENODE_TAG_VAR = 6;
-
-/// `ENode::AcMulti` discriminant tag.
-local ENODE_TAG_AC_MULTI = 9;
-
-/// `ENode::CtSelect` discriminant tag.
-local ENODE_TAG_CT_SELECT = 10;
 
 /// 30-bit inline hash mask (`2^30 - 1`).
 local HASH_MASK_30 = 1073741823;
@@ -100,12 +85,15 @@ ints_cmp(a: [int], b: [int]) -> int {
 /// ## Returns
 /// `true` iff variant tag, operator, payload, and child ids all match.
 enode_eq(a: ENode, b: ENode) -> bool {
-  if a.tag != b.tag { false } else if a.tag is int[1, 3..=4] { a.i_val == b.i_val } else if a.tag
-    == ENODE_TAG_CONST_RAT { rat_eq(a.r_val, b.r_val) } else if a.tag == ENODE_TAG_CONST_BOOL {
-    a.b_val == b.b_val
-  } else if a.tag == ENODE_TAG_VAR { a.op == b.op } else if a.tag == ENODE_TAG_CT_SELECT {
-    ints_eq(a.children, b.children)
-  } else { a.op == b.op && ints_eq(a.children, b.children) }
+  if a.tag != b.tag { false } else if a.tag == ENODE_TAG[#constInt]
+    || a.tag == ENODE_TAG[#constF64]
+    || a.tag == ENODE_TAG[#constF32] { a.i_val == b.i_val } else if a.tag == ENODE_TAG[#constRat] {
+    rat_eq(a.r_val, b.r_val)
+  } else if a.tag == ENODE_TAG[#constBool] { a.b_val == b.b_val } else if a.tag == ENODE_TAG[#var] {
+    a.op == b.op
+  } else if a.tag == ENODE_TAG[#ctSelect] { ints_eq(a.children, b.children) } else {
+    a.op == b.op && ints_eq(a.children, b.children)
+  }
 }
 
 /// Deterministic total ordering `-1`, `0`, `1` between two `ENode`s.
@@ -118,10 +106,13 @@ enode_eq(a: ENode, b: ENode) -> bool {
 /// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
 enode_cmp(a: ENode, b: ENode) -> int {
   tc = cmp_int(a.tag, b.tag);
-  if tc != 0 { tc } else if a.tag is int[1, 3..=4] { cmp_int(a.i_val, b.i_val) } else if a.tag
-    == ENODE_TAG_CONST_RAT { ord_to_int(rat_cmp(a.r_val, b.r_val)) } else if a.tag == ENODE_TAG_CONST_BOOL {
+  if tc != 0 { tc } else if a.tag == ENODE_TAG[#constInt]
+    || a.tag == ENODE_TAG[#constF64]
+    || a.tag == ENODE_TAG[#constF32] { cmp_int(a.i_val, b.i_val) } else if a.tag == ENODE_TAG[#constRat] {
+    ord_to_int(rat_cmp(a.r_val, b.r_val))
+  } else if a.tag == ENODE_TAG[#constBool] {
     cmp_int(if a.b_val then 1 else 0, if b.b_val then 1 else 0)
-  } else if a.tag == ENODE_TAG_VAR { cmp_int(a.op, b.op) } else if a.tag == ENODE_TAG_CT_SELECT {
+  } else if a.tag == ENODE_TAG[#var] { cmp_int(a.op, b.op) } else if a.tag == ENODE_TAG[#ctSelect] {
     ints_cmp(a.children, b.children)
   } else {
     oc = cmp_int(a.op, b.op);
@@ -155,10 +146,11 @@ local mix64(h: int, v: int) -> int {
 enode_hash_key(n: ENode) -> int {
   h0 = mix64(mix64(HASH_SEED_30, n.tag), n.op);
   // Fold variant-specific literal payload into `h1`.
-  h1 = if n.tag is int[1, 3..=4] { mix64(mix64(h0, n.i_val), shr(n.i_val, 30)) } else if n.tag
-    == ENODE_TAG_CONST_RAT {
+  h1 = if n.tag == ENODE_TAG[#constInt] || n.tag == ENODE_TAG[#constF64] || n.tag == ENODE_TAG[#constF32] {
+    mix64(mix64(h0, n.i_val), shr(n.i_val, 30))
+  } else if n.tag == ENODE_TAG[#constRat] {
     mix64(mix64(h0, int_to_zed(n.r_val.num)), int_to_zed(n.r_val.den))
-  } else if n.tag == ENODE_TAG_CONST_BOOL { mix64(h0, if n.b_val then 1 else 0) } else { h0 };
+  } else if n.tag == ENODE_TAG[#constBool] { mix64(h0, if n.b_val then 1 else 0) } else { h0 };
   // Fold child e-class ids left-to-right.
   loop i {
     initial .acc = mix64(h1, n.children.len);
@@ -184,7 +176,7 @@ enode_canonicalize_imm(n: ENode, uf: UnionFind) -> ENode {
       c = get_int(n.children, i, 0);
       out' = out.push(uf_find_immutable(uf, c));
     }.out;
-    final_cs = if n.tag == ENODE_TAG_AC_MULTI then sort_ints(resolved) else resolved;
+    final_cs = if n.tag == ENODE_TAG[#acMulti] then sort_ints(resolved) else resolved;
     n with { children = final_cs }
   }
 }
@@ -209,7 +201,7 @@ enode_canonicalize(n: ENode, uf: UnionFind) -> (UnionFind, ENode) {
       u' = u1;
       out' = out.push(root);
     };
-    final_cs = if n.tag == ENODE_TAG_AC_MULTI then sort_ints(res.out) else res.out;
+    final_cs = if n.tag == ENODE_TAG[#acMulti] then sort_ints(res.out) else res.out;
     (res.u, n with { children = final_cs })
   }
 }

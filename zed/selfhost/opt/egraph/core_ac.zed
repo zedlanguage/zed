@@ -13,7 +13,7 @@ import opt.egraph.analysis.{EClassData, eclass_data_empty};
 
 import opt.egraph.core.{EGraph, EgIdResult, eg_add, eg_find};
 
-import opt.egraph.node.{enode_ac_multi, enode_empty};
+import opt.egraph.node.{ENODE_TAG, enode_ac_multi, enode_empty};
 
 import opt.egraph.node_limits.{EGraphError, eg_err_ac_arity_limit, eg_err_is_ok, eg_err_ok};
 
@@ -37,7 +37,7 @@ local singleton_ac_children(eg: EGraph, root: int, op: int) -> (bool, [int]) {
   if data.nodes.len != 1 { (false, []) } else {
     nid = get_int(data.nodes, 0, 0);
     nd = eg.canon_nodes[nid] else #outOfBounds -> enode_empty();
-    if nd.tag == 9 && nd.op == op && nd.children.len > 0 {
+    if nd.tag == ENODE_TAG[#acMulti] && nd.op == op && nd.children.len > 0 {
       // Refuse flattening if `root` carries secret taint that no child carries.
       if data.secret {
         any_child_sec = loop i {

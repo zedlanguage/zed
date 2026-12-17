@@ -18,140 +18,200 @@ import num.rat.{Rat, rat_zero};
 
 // --- Unary Operator Tags (`EUnaryOp`, 1..=9) ---
 
+/// Total singleton-key discriminant map for unary operators (`EUnaryOp`, `1..=9`).
+EUOP = {
+  #neg -> 1,
+  #not -> 2,
+  #bitNot -> 3,
+  #abs -> 4,
+  #exp -> 5,
+  #log -> 6,
+  #sin -> 7,
+  #cos -> 8,
+  #wipe -> 9,
+};
+
 /// Unary arithmetic negation (`-x`).
-euop_neg() -> int = 1;
+euop_neg() -> int = EUOP[#neg];
 
 /// Unary logical negation (`!x`).
-euop_not() -> int = 2;
+euop_not() -> int = EUOP[#not];
 
 /// Unary bitwise complement (`~x`).
-euop_bit_not() -> int = 3;
+euop_bit_not() -> int = EUOP[#bitNot];
 
 /// Unary absolute value (`abs(x)`).
-euop_abs() -> int = 4;
+euop_abs() -> int = EUOP[#abs];
 
 /// Unary natural exponential (`exp(x)`).
-euop_exp() -> int = 5;
+euop_exp() -> int = EUOP[#exp];
 
 /// Unary natural logarithm (`log(x)`).
-euop_log() -> int = 6;
+euop_log() -> int = EUOP[#log];
 
 /// Unary sine (`sin(x)`).
-euop_sin() -> int = 7;
+euop_sin() -> int = EUOP[#sin];
 
 /// Unary cosine (`cos(x)`).
-euop_cos() -> int = 8;
+euop_cos() -> int = EUOP[#cos];
 
 /// `@cryptosafe` return-wiping barrier that optimizer rewrites must never delete.
-euop_wipe() -> int = 9;
+euop_wipe() -> int = EUOP[#wipe];
 
 // --- Non-AC Binary Operator Tags (`EBinOp`, 1..=12) ---
 
+/// Total singleton-key discriminant map for non-AC binary operators (`EBinOp`, `1..=12`).
+EBOP = {
+  #sub -> 1,
+  #div -> 2,
+  #mod -> 3,
+  #pow -> 4,
+  #shl -> 5,
+  #shr -> 6,
+  #eq -> 7,
+  #ne -> 8,
+  #lt -> 9,
+  #le -> 10,
+  #gt -> 11,
+  #ge -> 12,
+};
+
 /// Binary subtraction (`a - b`).
-ebop_sub() -> int = 1;
+ebop_sub() -> int = EBOP[#sub];
 
 /// Binary division (`a / b` or `a div b`).
-ebop_div() -> int = 2;
+ebop_div() -> int = EBOP[#div];
 
 /// Binary remainder / modulo (`a mod b`).
-ebop_mod() -> int = 3;
+ebop_mod() -> int = EBOP[#mod];
 
 /// Binary exponentiation (`a ^ b`).
-ebop_pow() -> int = 4;
+ebop_pow() -> int = EBOP[#pow];
 
 /// Binary bitwise left shift (`a << b`).
-ebop_shl() -> int = 5;
+ebop_shl() -> int = EBOP[#shl];
 
 /// Binary bitwise right shift (`a >> b`).
-ebop_shr() -> int = 6;
+ebop_shr() -> int = EBOP[#shr];
 
 /// Binary structural equality (`a == b`).
-ebop_eq() -> int = 7;
+ebop_eq() -> int = EBOP[#eq];
 
 /// Binary structural inequality (`a != b`).
-ebop_ne() -> int = 8;
+ebop_ne() -> int = EBOP[#ne];
 
 /// Binary strict less-than (`a < b`).
-ebop_lt() -> int = 9;
+ebop_lt() -> int = EBOP[#lt];
 
 /// Binary less-than-or-equal (`a <= b`).
-ebop_le() -> int = 10;
+ebop_le() -> int = EBOP[#le];
 
 /// Binary strict greater-than (`a > b`).
-ebop_gt() -> int = 11;
+ebop_gt() -> int = EBOP[#gt];
 
 /// Binary greater-than-or-equal (`a >= b`).
-ebop_ge() -> int = 12;
+ebop_ge() -> int = EBOP[#ge];
 
 // --- Associative-Commutative Operator Tags (`EAcOp`, 1..=11) ---
 
+/// Total singleton-key discriminant map for associative-commutative operators (`EAcOp`, `1..=11`).
+EAC_OP = {
+  #add -> 1,
+  #mul -> 2,
+  #bitAnd -> 3,
+  #bitOr -> 4,
+  #bitXor -> 5,
+  #min -> 6,
+  #max -> 7,
+  #and -> 8,
+  #or -> 9,
+  #setUnion -> 10,
+  #setInter -> 11,
+};
+
 /// AC addition (`+`).
-eac_add() -> int = 1;
+eac_add() -> int = EAC_OP[#add];
 
 /// AC multiplication (`*`).
-eac_mul() -> int = 2;
+eac_mul() -> int = EAC_OP[#mul];
 
 /// AC bitwise AND (`&`).
-eac_bit_and() -> int = 3;
+eac_bit_and() -> int = EAC_OP[#bitAnd];
 
 /// AC bitwise OR (`|`).
-eac_bit_or() -> int = 4;
+eac_bit_or() -> int = EAC_OP[#bitOr];
 
 /// AC bitwise XOR (`^`).
-eac_bit_xor() -> int = 5;
+eac_bit_xor() -> int = EAC_OP[#bitXor];
 
 /// AC minimum (`min`).
-eac_min() -> int = 6;
+eac_min() -> int = EAC_OP[#min];
 
 /// AC maximum (`max`).
-eac_max() -> int = 7;
+eac_max() -> int = EAC_OP[#max];
 
 /// AC logical conjunction (`&&`).
-eac_and() -> int = 8;
+eac_and() -> int = EAC_OP[#and];
 
 /// AC logical disjunction (`||`).
-eac_or() -> int = 9;
+eac_or() -> int = EAC_OP[#or];
 
 /// AC set union.
-eac_set_union() -> int = 10;
+eac_set_union() -> int = EAC_OP[#setUnion];
 
 /// AC set intersection.
-eac_set_inter() -> int = 11;
+eac_set_inter() -> int = EAC_OP[#setInter];
 
 // --- ENode Variant Discriminant Tags (`1..=11`) ---
 
+/// Total singleton-key discriminant map for `ENode` variants (`0=empty`, `1..=11`).
+ENODE_TAG = {
+  #empty -> 0,
+  #constInt -> 1,
+  #constRat -> 2,
+  #constF64 -> 3,
+  #constF32 -> 4,
+  #constBool -> 5,
+  #var -> 6,
+  #unary -> 7,
+  #binary -> 8,
+  #acMulti -> 9,
+  #ctSelect -> 10,
+  #op -> 11,
+};
+
 /// `ENode::ConstInt` tag (`1`).
-en_const_int() -> int = 1;
+en_const_int() -> int = ENODE_TAG[#constInt];
 
 /// `ENode::ConstRat` tag (`2`).
-en_const_rat() -> int = 2;
+en_const_rat() -> int = ENODE_TAG[#constRat];
 
 /// `ENode::ConstF64` tag (`3`).
-en_const_f64() -> int = 3;
+en_const_f64() -> int = ENODE_TAG[#constF64];
 
 /// `ENode::ConstF32` tag (`4`).
-en_const_f32() -> int = 4;
+en_const_f32() -> int = ENODE_TAG[#constF32];
 
 /// `ENode::ConstBool` tag (`5`).
-en_const_bool() -> int = 5;
+en_const_bool() -> int = ENODE_TAG[#constBool];
 
 /// `ENode::Var` tag (`6`).
-en_var() -> int = 6;
+en_var() -> int = ENODE_TAG[#var];
 
 /// `ENode::Unary` tag (`7`).
-en_unary() -> int = 7;
+en_unary() -> int = ENODE_TAG[#unary];
 
 /// `ENode::Binary` tag (`8`).
-en_binary() -> int = 8;
+en_binary() -> int = ENODE_TAG[#binary];
 
 /// `ENode::AcMulti` tag (`9`).
-en_ac_multi() -> int = 9;
+en_ac_multi() -> int = ENODE_TAG[#acMulti];
 
 /// `ENode::CtSelect` tag (`10`).
-en_ct_select() -> int = 10;
+en_ct_select() -> int = ENODE_TAG[#ctSelect];
 
 /// `ENode::Op` tag (`11`).
-en_op() -> int = 11;
+en_op() -> int = ENODE_TAG[#op];
 
 // --- Canonical Structural E-Node ---
 
@@ -170,7 +230,14 @@ en_op() -> int = 11;
 struct ENode { tag: int, op: int, i_val: int, r_val: Rat, b_val: bool, children: [int] }
 
 /// Returns an empty sentinel [ENode] for typed array-indexing fallbacks.
-enode_empty() -> ENode = ENode(tag: 0, op: 0, i_val: 0, r_val: rat_zero(), b_val: false, children: []);
+enode_empty() -> ENode = ENode(
+  tag: ENODE_TAG[#empty],
+  op: 0,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [],
+);
 
 /// Constructs an exact integer constant [ENode].
 ///
@@ -180,7 +247,7 @@ enode_empty() -> ENode = ENode(tag: 0, op: 0, i_val: 0, r_val: rat_zero(), b_val
 /// ## Returns
 /// `ConstInt` [ENode].
 enode_const_int(v: int) -> ENode = ENode(
-  tag: 1,
+  tag: ENODE_TAG[#constInt],
   op: 0,
   i_val: v,
   r_val: rat_zero(),
@@ -195,7 +262,14 @@ enode_const_int(v: int) -> ENode = ENode(
 ///
 /// ## Returns
 /// `ConstRat` [ENode].
-enode_const_rat(r: Rat) -> ENode = ENode(tag: 2, op: 0, i_val: 0, r_val: r, b_val: false, children: []);
+enode_const_rat(r: Rat) -> ENode = ENode(
+  tag: ENODE_TAG[#constRat],
+  op: 0,
+  i_val: 0,
+  r_val: r,
+  b_val: false,
+  children: [],
+);
 
 /// Constructs a canonical IEEE-754 `f64` constant [ENode].
 ///
@@ -206,7 +280,7 @@ enode_const_rat(r: Rat) -> ENode = ENode(tag: 2, op: 0, i_val: 0, r_val: r, b_va
 /// `ConstF64` [ENode].
 enode_const_f64(f: CanonF64) -> ENode {
   c = canon_f64_from_bits(f.bits);
-  ENode(tag: 3, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+  ENode(tag: ENODE_TAG[#constF64], op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
 }
 
 /// Constructs a canonical IEEE-754 `f32` constant [ENode].
@@ -218,7 +292,7 @@ enode_const_f64(f: CanonF64) -> ENode {
 /// `ConstF32` [ENode].
 enode_const_f32(f: CanonF32) -> ENode {
   c = canon_f32_from_bits(f.bits);
-  ENode(tag: 4, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+  ENode(tag: ENODE_TAG[#constF32], op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
 }
 
 /// Constructs a Boolean constant [ENode].
@@ -229,7 +303,7 @@ enode_const_f32(f: CanonF32) -> ENode {
 /// ## Returns
 /// `ConstBool` [ENode].
 enode_const_bool(b: bool) -> ENode = ENode(
-  tag: 5,
+  tag: ENODE_TAG[#constBool],
   op: 0,
   i_val: 0,
   r_val: rat_zero(),
@@ -245,7 +319,7 @@ enode_const_bool(b: bool) -> ENode = ENode(
 /// ## Returns
 /// `Var` [ENode].
 enode_var(idx: int) -> ENode = ENode(
-  tag: 6,
+  tag: ENODE_TAG[#var],
   op: idx,
   i_val: 0,
   r_val: rat_zero(),
@@ -262,7 +336,7 @@ enode_var(idx: int) -> ENode = ENode(
 /// ## Returns
 /// `Unary` [ENode].
 enode_unary(op: int, arg: int) -> ENode = ENode(
-  tag: 7,
+  tag: ENODE_TAG[#unary],
   op:,
   i_val: 0,
   r_val: rat_zero(),
@@ -280,7 +354,7 @@ enode_unary(op: int, arg: int) -> ENode = ENode(
 /// ## Returns
 /// `Binary` [ENode].
 enode_binary(op: int, lhs: int, rhs: int) -> ENode = ENode(
-  tag: 8,
+  tag: ENODE_TAG[#binary],
   op:,
   i_val: 0,
   r_val: rat_zero(),
@@ -297,7 +371,7 @@ enode_binary(op: int, lhs: int, rhs: int) -> ENode = ENode(
 /// ## Returns
 /// `AcMulti` [ENode].
 enode_ac_multi(op: int, args: [int]) -> ENode = ENode(
-  tag: 9,
+  tag: ENODE_TAG[#acMulti],
   op:,
   i_val: 0,
   r_val: rat_zero(),
@@ -315,7 +389,7 @@ enode_ac_multi(op: int, args: [int]) -> ENode = ENode(
 /// ## Returns
 /// `CtSelect` [ENode].
 enode_ct_select(cond: int, then_val: int, else_val: int) -> ENode = ENode(
-  tag: 10,
+  tag: ENODE_TAG[#ctSelect],
   op: 0,
   i_val: 0,
   r_val: rat_zero(),
@@ -332,7 +406,7 @@ enode_ct_select(cond: int, then_val: int, else_val: int) -> ENode = ENode(
 /// ## Returns
 /// `Op` [ENode].
 enode_op(op_tag: int, args: [int]) -> ENode = ENode(
-  tag: 11,
+  tag: ENODE_TAG[#op],
   op: op_tag,
   i_val: 0,
   r_val: rat_zero(),
@@ -347,7 +421,7 @@ enode_op(op_tag: int, args: [int]) -> ENode = ENode(
 ///
 /// ## Returns
 /// `true` iff `n` is `Unary(Wipe, _)`.
-enode_is_wipe(n: ENode) -> bool = n.tag == 7 && n.op == 9;
+enode_is_wipe(n: ENode) -> bool = n.tag == ENODE_TAG[#unary] && n.op == EUOP[#wipe];
 
 /// Returns the child e-class count (arity) of [n].
 ///

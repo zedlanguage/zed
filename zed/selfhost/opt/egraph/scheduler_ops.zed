@@ -22,7 +22,9 @@ import opt.egraph.ematch_vm_ops.{EGraphIndex, EmatchHit};
 
 import opt.egraph.fold_ops.{SaturationReport, SchedulerConfig, TaintState, taint_is_float, taint_is_wipe};
 
-import opt.egraph.pat.{EPat, EmatchError, em_err_is_ok, em_err_ok, epat_node_empty};
+import opt.egraph.node.{EUOP};
+
+import opt.egraph.pat.{EPAT_TAG, EPat, EmatchError, em_err_is_ok, em_err_ok, epat_node_empty};
 
 import opt.egraph.pat_ops.{epat_collect_vars, epat_validate_rhs_vars};
 
@@ -104,10 +106,10 @@ local scan_pat_taint_markers(pat: EPat) -> (bool, bool) {
     } else {
       visited' = set_bool(visited, pid, true);
       nd = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
-      if nd.tag == 4 || nd.tag == 5 {
+      if nd.tag == EPAT_TAG[#constF64] || nd.tag == EPAT_TAG[#constF32] {
         has_float' = true;
       };
-      if nd.tag == 7 && nd.op == 9 {
+      if nd.tag == EPAT_TAG[#unary] && nd.op == EUOP[#wipe] {
         has_wipe' = true;
       };
       ex = loop j {

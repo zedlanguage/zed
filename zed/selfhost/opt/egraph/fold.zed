@@ -9,13 +9,14 @@
 //! provenance and counted against the merge limit. Complexity: $O(N \cdot a)$ per pass over $N$ indexed nodes
 //! of arity $a$.
 
-import opt.egraph.analysis.{EClassData, eclass_data_empty, mr_const_fold, rs_secret_safe};
+import opt.egraph.analysis.{CL_TAG, EClassData, eclass_data_empty, mr_const_fold, rs_secret_safe};
 
 import opt.egraph.core.{EGraph, eg_add};
 
 import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_nodes_of};
 
 import opt.egraph.fold_ops.{
+  STOP_REASON,
   SaturationError,
   SaturationReport,
   SchedulerConfig,
@@ -31,7 +32,7 @@ import opt.egraph.fold_ops.{
   taint_is_wipe,
 };
 
-import opt.egraph.node.{ENode, enode_const_bool, enode_const_int, enode_empty};
+import opt.egraph.node.{EAC_OP, EBOP, ENODE_TAG, EUOP, ENode, enode_const_bool, enode_const_int, enode_empty};
 
 import opt.egraph.node_limits.{eg_err_is_ok};
 
@@ -40,6 +41,9 @@ import opt.egraph.rebuild.{eg_union};
 import ds.union_find.{uf_find_immutable};
 
 import zir.arr.{get_int};
+
+/// Maximum bit-length permitted for exact integer constant folding (`4096`).
+local MAX_FOLD_INT_BITS = 4096;
 
 /// Output of [apply_const_folds] or `apply_nary_ac_reductions`.
 ///
@@ -68,7 +72,7 @@ struct FoldPassResult {
 class_int_const(eg: EGraph, cid: int) -> (bool, int) {
   r = uf_find_immutable(eg.uf, cid);
   data: EClassData = eg.classes[r] else #outOfBounds -> eclass_data_empty();
-  if data.const_val.tag == 1 then (true, data.const_val.i_val) else (false, 0)
+  if data.const_val.tag == CL_TAG[#int] then (true, data.const_val.i_val) else (false, 0)
 }
 
 /// Reads exact boolean constant value from [cid]'s canonical `ConstLattice`.
@@ -82,7 +86,7 @@ class_int_const(eg: EGraph, cid: int) -> (bool, int) {
 class_bool_const(eg: EGraph, cid: int) -> (bool, bool) {
   r = uf_find_immutable(eg.uf, cid);
   data: EClassData = eg.classes[r] else #outOfBounds -> eclass_data_empty();
-  if data.const_val.tag == 5 then (true, data.const_val.b_val) else (false, false)
+  if data.const_val.tag == CL_TAG[#bool] then (true, data.const_val.b_val) else (false, false)
 }
 
 /// Evaluates an exact `Int` or `Bool` operator [node] whose operands are all constants.
@@ -96,23 +100,25 @@ class_bool_const(eg: EGraph, cid: int) -> (bool, bool) {
 /// ## Returns
 /// Tuple `(folded, constant_node)`.
 local eval_exact_const_node(eg: EGraph, node: ENode) -> (bool, ENode) {
-  if node.tag == 7 && node.op == 1 {
+  if node.tag == ENODE_TAG[#unary] && node.op == EUOP[#neg] {
     (ok, v) = class_int_const(eg, get_int(node.children, 0, 0));
     if ok then (true, enode_const_int(0 - v)) else (false, enode_empty())
-  } else if node.tag == 7 && node.op == 4 {
+  } else if node.tag == ENODE_TAG[#unary] && node.op == EUOP[#abs] {
     (ok, v) = class_int_const(eg, get_int(node.children, 0, 0));
     if ok then (true, enode_const_int(if v < 0 then 0 - v else v)) else (false, enode_empty())
-  } else if node.tag == 7 && node.op == 2 {
+  } else if node.tag == ENODE_TAG[#unary] && node.op == EUOP[#not] {
     (ok, b) = class_bool_const(eg, get_int(node.children, 0, 0));
     if ok then (true, enode_const_bool(!b)) else (false, enode_empty())
-  } else if node.tag == 8 && node.op == 1 {
+  } else if node.tag == ENODE_TAG[#binary] && node.op == EBOP[#sub] {
     (oka, va) = class_int_const(eg, get_int(node.children, 0, 0));
     (okb, vb) = class_int_const(eg, get_int(node.children, 1, 0));
-    if oka && okb && int_bit_len_cap(va) < 4096 && int_bit_len_cap(vb) < 4096 {
+    if oka && okb && int_bit_len_cap(va) < MAX_FOLD_INT_BITS && int_bit_len_cap(vb) < MAX_FOLD_INT_BITS {
       (true, enode_const_int(va - vb))
     } else { (false, enode_empty()) }
-  } else if node.tag == 9 && node.children.len > 0 && (node.op == 1 || node.op == 2) {
-    is_add = node.op == 1;
+  } else if node.tag == ENODE_TAG[#acMulti]
+    && node.children.len > 0
+    && (node.op == EAC_OP[#add] || node.op == EAC_OP[#mul]) {
+    is_add = node.op == EAC_OP[#add];
     res = loop i {
       initial .ok = true;
       initial .acc = if is_add then 0 else 1;
@@ -123,8 +129,8 @@ local eval_exact_const_node(eg: EGraph, node: ENode) -> (bool, ENode) {
       } else {
         al = int_bit_len_cap(acc);
         vl = int_bit_len_cap(v);
-        over = if is_add { (if al > vl then al else vl) >= 4096 } else {
-          acc != 0 && v != 0 && al + vl > 4096
+        over = if is_add { (if al > vl then al else vl) >= MAX_FOLD_INT_BITS } else {
+          acc != 0 && v != 0 && al + vl > MAX_FOLD_INT_BITS
         };
         if over {
           ok' = false;
@@ -134,8 +140,10 @@ local eval_exact_const_node(eg: EGraph, node: ENode) -> (bool, ENode) {
       };
     };
     if res.ok then (true, enode_const_int(res.acc)) else (false, enode_empty())
-  } else if node.tag == 9 && node.children.len > 0 && (node.op == 8 || node.op == 9) {
-    is_and = node.op == 8;
+  } else if node.tag == ENODE_TAG[#acMulti]
+    && node.children.len > 0
+    && (node.op == EAC_OP[#and] || node.op == EAC_OP[#or]) {
+    is_and = node.op == EAC_OP[#and];
     res = loop i {
       initial .ok = true;
       initial .acc = is_and;
@@ -155,7 +163,7 @@ local eval_exact_const_node(eg: EGraph, node: ENode) -> (bool, ENode) {
 local int_bit_len_cap(n: int) -> int = loop {
   initial .bits = 0;
   initial cur = if n < 0 then -n else n;
-  while cur > 0 && bits <= 4096;
+  while cur > 0 && bits <= MAX_FOLD_INT_BITS;
   cur' = cur div 2;
   bits' = bits + 1;
 }.bits;
@@ -227,7 +235,7 @@ apply_const_folds(
     initial .rep = report;
     initial .merges = 0;
     initial .err = sat_err_ok();
-    while ri < roots.len && rep.stop_reason == 0 && sat_err_is_ok(err);
+    while ri < roots.len && rep.stop_reason == STOP_REASON[#none] && sat_err_is_ok(err);
     raw_root = get_int(roots, ri, 0);
     nodes = egraph_index_nodes_of(index, raw_root);
     inner = loop ni {
@@ -237,7 +245,7 @@ apply_const_folds(
       initial .m2 = merges;
       initial .e2 = sat_err_ok();
       initial skipped = false;
-      while ni < nodes.len && !skipped && r2.stop_reason == 0 && sat_err_is_ok(e2);
+      while ni < nodes.len && !skipped && r2.stop_reason == STOP_REASON[#none] && sat_err_is_ok(e2);
       root = uf_find_immutable(g2.uf, raw_root);
       if taint_is_float(t2, root) || taint_is_wipe(t2, root) {
         skipped' = true;

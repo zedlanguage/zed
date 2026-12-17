@@ -16,7 +16,7 @@ import num.float32.{CanonF32, canon_f32_from_bits};
 
 import num.rat.{Rat, rat_eq, rat_zero};
 
-import opt.egraph.node.{ENode, enode_is_wipe};
+import opt.egraph.node.{ENODE_TAG, ENode, enode_is_wipe};
 
 import opt.egraph.node_limits.{
   EGraphError,
@@ -28,28 +28,34 @@ import opt.egraph.node_limits.{
 
 // --- RewriteSafety Constants (`0..=2`) ---
 
+/// Total singleton-key discriminant map for `RewriteSafety` (`0..=2`).
+RS_TAG = { #secretSafe -> 0, #publicOnly -> 1, #eliminatesWipe -> 2 };
+
 /// Safe on both public and `@cryptosafe` secret classes (DIT-preserving, branch-free).
-rs_secret_safe() -> int = 0;
+rs_secret_safe() -> int = RS_TAG[#secretSafe];
 
 /// Forbidden on secret classes (branches, lookups, short-circuits, or non-DIT ops).
-rs_public_only() -> int = 1;
+rs_public_only() -> int = RS_TAG[#publicOnly];
 
 /// Deletes or bypasses a `@cryptosafe` `Wipe` barrier; always refused on wipe/secret classes.
-rs_eliminates_wipe() -> int = 2;
+rs_eliminates_wipe() -> int = RS_TAG[#eliminatesWipe];
 
 // --- MergeReason (`1..=4`) ---
 
+/// Total singleton-key discriminant map for `MergeReason` (`1..=4`).
+MR_TAG = { #explicit -> 1, #congruence -> 2, #acCanon -> 3, #constFold -> 4 };
+
 /// `MergeReason::Explicit` tag (`1`).
-mr_tag_explicit() -> int = 1;
+mr_tag_explicit() -> int = MR_TAG[#explicit];
 
 /// `MergeReason::Congruence` tag (`2`).
-mr_tag_congruence() -> int = 2;
+mr_tag_congruence() -> int = MR_TAG[#congruence];
 
 /// `MergeReason::AcCanonicalize` tag (`3`).
-mr_tag_ac_canon() -> int = 3;
+mr_tag_ac_canon() -> int = MR_TAG[#acCanon];
 
 /// `MergeReason::ConstantFold` tag (`4`).
-mr_tag_const_fold() -> int = 4;
+mr_tag_const_fold() -> int = MR_TAG[#constFold];
 
 /// Provenance reason attached to every proof-forest merge edge.
 ///
@@ -67,13 +73,21 @@ struct MergeReason { tag: int, rule_id: int, safety: int }
 ///
 /// ## Returns
 /// Encoded [MergeReason].
-mr_explicit(rule_id: int, safety: int) -> MergeReason = MergeReason(tag: 1, rule_id:, safety:);
+mr_explicit(rule_id: int, safety: int) -> MergeReason = MergeReason(
+  tag: MR_TAG[#explicit],
+  rule_id:,
+  safety:,
+);
 
 /// Constructs `MergeReason::Congruence`.
-mr_congruence() -> MergeReason = MergeReason(tag: 2, rule_id: 0, safety: 0);
+mr_congruence() -> MergeReason = MergeReason(
+  tag: MR_TAG[#congruence],
+  rule_id: 0,
+  safety: RS_TAG[#secretSafe],
+);
 
 /// Constructs `MergeReason::AcCanonicalize`.
-mr_ac_canon() -> MergeReason = MergeReason(tag: 3, rule_id: 0, safety: 0);
+mr_ac_canon() -> MergeReason = MergeReason(tag: MR_TAG[#acCanon], rule_id: 0, safety: RS_TAG[#secretSafe]);
 
 /// Constructs `MergeReason::ConstantFold { safety }`.
 ///
@@ -82,7 +96,7 @@ mr_ac_canon() -> MergeReason = MergeReason(tag: 3, rule_id: 0, safety: 0);
 ///
 /// ## Returns
 /// Encoded [MergeReason].
-mr_const_fold(safety: int) -> MergeReason = MergeReason(tag: 4, rule_id: 0, safety:);
+mr_const_fold(safety: int) -> MergeReason = MergeReason(tag: MR_TAG[#constFold], rule_id: 0, safety:);
 
 /// Returns the `@cryptosafe` `RewriteSafety` classification of [reason].
 ///
@@ -91,30 +105,34 @@ mr_const_fold(safety: int) -> MergeReason = MergeReason(tag: 4, rule_id: 0, safe
 ///
 /// ## Returns
 /// `RewriteSafety` tag (`0`, `1`, or `2`).
-mr_safety(reason: MergeReason) -> int = if reason.tag == 1 || reason.tag == 4 then reason.safety else 0;
+mr_safety(reason: MergeReason) -> int = if reason.tag == MR_TAG[#explicit]
+  || reason.tag == MR_TAG[#constFold] then reason.safety else RS_TAG[#secretSafe];
 
 // --- Flat Monotone Constant Lattice (`ConstLattice`, 0..=6) ---
 
+/// Total singleton-key discriminant map for `ConstLattice` (`0..=6`).
+CL_TAG = { #unknown -> 0, #int -> 1, #rat -> 2, #f64 -> 3, #f32 -> 4, #bool -> 5, #conflict -> 6 };
+
 /// `ConstLattice::Unknown` tag (`0`, lattice $\bot$).
-cl_tag_unknown() -> int = 0;
+cl_tag_unknown() -> int = CL_TAG[#unknown];
 
 /// `ConstLattice::Int` tag (`1`).
-cl_tag_int() -> int = 1;
+cl_tag_int() -> int = CL_TAG[#int];
 
 /// `ConstLattice::Rat` tag (`2`).
-cl_tag_rat() -> int = 2;
+cl_tag_rat() -> int = CL_TAG[#rat];
 
 /// `ConstLattice::F64` tag (`3`).
-cl_tag_f64() -> int = 3;
+cl_tag_f64() -> int = CL_TAG[#f64];
 
 /// `ConstLattice::F32` tag (`4`).
-cl_tag_f32() -> int = 4;
+cl_tag_f32() -> int = CL_TAG[#f32];
 
 /// `ConstLattice::Bool` tag (`5`).
-cl_tag_bool() -> int = 5;
+cl_tag_bool() -> int = CL_TAG[#bool];
 
 /// `ConstLattice::Conflict` tag (`6`, lattice $\top$).
-cl_tag_conflict() -> int = 6;
+cl_tag_conflict() -> int = CL_TAG[#conflict];
 
 /// Flat monotone constant-value lattice tracked per e-class.
 ///
@@ -129,7 +147,7 @@ cl_tag_conflict() -> int = 6;
 struct ConstLattice { tag: int, i_val: int, r_val: Rat, b_val: bool }
 
 /// Returns `ConstLattice::Unknown` ($\bot$).
-cl_unknown() -> ConstLattice = ConstLattice(tag: 0, i_val: 0, r_val: rat_zero(), b_val: false);
+cl_unknown() -> ConstLattice = ConstLattice(tag: CL_TAG[#unknown], i_val: 0, r_val: rat_zero(), b_val: false);
 
 /// Returns `ConstLattice::Int(v)`.
 ///
@@ -138,7 +156,7 @@ cl_unknown() -> ConstLattice = ConstLattice(tag: 0, i_val: 0, r_val: rat_zero(),
 ///
 /// ## Returns
 /// Constant lattice entry.
-cl_int(v: int) -> ConstLattice = ConstLattice(tag: 1, i_val: v, r_val: rat_zero(), b_val: false);
+cl_int(v: int) -> ConstLattice = ConstLattice(tag: CL_TAG[#int], i_val: v, r_val: rat_zero(), b_val: false);
 
 /// Returns `ConstLattice::Rat(r)`.
 ///
@@ -147,7 +165,7 @@ cl_int(v: int) -> ConstLattice = ConstLattice(tag: 1, i_val: v, r_val: rat_zero(
 ///
 /// ## Returns
 /// Constant lattice entry.
-cl_rat(r: Rat) -> ConstLattice = ConstLattice(tag: 2, i_val: 0, r_val: r, b_val: false);
+cl_rat(r: Rat) -> ConstLattice = ConstLattice(tag: CL_TAG[#rat], i_val: 0, r_val: r, b_val: false);
 
 /// Returns `ConstLattice::F64(f)` with canonical NaN normalization.
 ///
@@ -158,7 +176,7 @@ cl_rat(r: Rat) -> ConstLattice = ConstLattice(tag: 2, i_val: 0, r_val: r, b_val:
 /// Constant lattice entry.
 cl_f64(f: CanonF64) -> ConstLattice {
   c = canon_f64_from_bits(f.bits);
-  ConstLattice(tag: 3, i_val: c.bits, r_val: rat_zero(), b_val: false)
+  ConstLattice(tag: CL_TAG[#f64], i_val: c.bits, r_val: rat_zero(), b_val: false)
 }
 
 /// Returns `ConstLattice::F32(f)` with canonical NaN normalization.
@@ -170,7 +188,7 @@ cl_f64(f: CanonF64) -> ConstLattice {
 /// Constant lattice entry.
 cl_f32(f: CanonF32) -> ConstLattice {
   c = canon_f32_from_bits(f.bits);
-  ConstLattice(tag: 4, i_val: c.bits, r_val: rat_zero(), b_val: false)
+  ConstLattice(tag: CL_TAG[#f32], i_val: c.bits, r_val: rat_zero(), b_val: false)
 }
 
 /// Returns `ConstLattice::Bool(b)`.
@@ -180,10 +198,15 @@ cl_f32(f: CanonF32) -> ConstLattice {
 ///
 /// ## Returns
 /// Constant lattice entry.
-cl_bool(b: bool) -> ConstLattice = ConstLattice(tag: 5, i_val: 0, r_val: rat_zero(), b_val: b);
+cl_bool(b: bool) -> ConstLattice = ConstLattice(tag: CL_TAG[#bool], i_val: 0, r_val: rat_zero(), b_val: b);
 
 /// Returns `ConstLattice::Conflict` ($\top$).
-cl_conflict() -> ConstLattice = ConstLattice(tag: 6, i_val: 0, r_val: rat_zero(), b_val: false);
+cl_conflict() -> ConstLattice = ConstLattice(
+  tag: CL_TAG[#conflict],
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+);
 
 /// Tests exact equality of two [ConstLattice] values.
 ///
@@ -194,11 +217,11 @@ cl_conflict() -> ConstLattice = ConstLattice(tag: 6, i_val: 0, r_val: rat_zero()
 /// ## Returns
 /// `true` iff tags and payloads are identical.
 cl_eq(a: ConstLattice, b: ConstLattice) -> bool {
-  if a.tag != b.tag { false } else if a.tag == 0 || a.tag == 6 { true } else if a.tag == 1
-    || a.tag == 3
-    || a.tag == 4 { a.i_val == b.i_val } else if a.tag == 2 { rat_eq(a.r_val, b.r_val) } else {
-    a.b_val == b.b_val
-  }
+  if a.tag != b.tag { false } else if a.tag == CL_TAG[#unknown] || a.tag == CL_TAG[#conflict] {
+    true
+  } else if a.tag == CL_TAG[#int] || a.tag == CL_TAG[#f64] || a.tag == CL_TAG[#f32] {
+    a.i_val == b.i_val
+  } else if a.tag == CL_TAG[#rat] { rat_eq(a.r_val, b.r_val) } else { a.b_val == b.b_val }
 }
 
 /// Extracts the initial [ConstLattice] value for a newly interned `ENode`.
@@ -209,11 +232,13 @@ cl_eq(a: ConstLattice, b: ConstLattice) -> bool {
 /// ## Returns
 /// Matching constant lattice value, or `Unknown` for non-constant e-nodes.
 cl_from_node(node: ENode) -> ConstLattice {
-  if node.tag == 1 { cl_int(node.i_val) } else if node.tag == 2 { cl_rat(node.r_val) } else if node.tag == 3 {
-    ConstLattice(tag: 3, i_val: node.i_val, r_val: rat_zero(), b_val: false)
-  } else if node.tag == 4 {
-    ConstLattice(tag: 4, i_val: node.i_val, r_val: rat_zero(), b_val: false)
-  } else if node.tag == 5 { cl_bool(node.b_val) } else { cl_unknown() }
+  if node.tag == ENODE_TAG[#constInt] { cl_int(node.i_val) } else if node.tag == ENODE_TAG[#constRat] {
+    cl_rat(node.r_val)
+  } else if node.tag == ENODE_TAG[#constF64] {
+    ConstLattice(tag: CL_TAG[#f64], i_val: node.i_val, r_val: rat_zero(), b_val: false)
+  } else if node.tag == ENODE_TAG[#constF32] {
+    ConstLattice(tag: CL_TAG[#f32], i_val: node.i_val, r_val: rat_zero(), b_val: false)
+  } else if node.tag == ENODE_TAG[#constBool] { cl_bool(node.b_val) } else { cl_unknown() }
 }
 
 /// Computes the commutative, associative, idempotent lattice join $a \sqcup b$.
@@ -225,7 +250,9 @@ cl_from_node(node: ENode) -> ConstLattice {
 /// ## Returns
 /// Least upper bound $a \sqcup b$.
 cl_join(a: ConstLattice, b: ConstLattice) -> ConstLattice {
-  if a.tag == 0 { b } else if b.tag == 0 { a } else if cl_eq(a, b) { a } else { cl_conflict() }
+  if a.tag == CL_TAG[#unknown] { b } else if b.tag == CL_TAG[#unknown] { a } else if cl_eq(a, b) { a } else {
+    cl_conflict()
+  }
 }
 
 // --- Per-E-Class Metadata & Secret Merge Guard ---
@@ -311,7 +338,7 @@ check_merge_secret_invariant(
   either_wipe = lhs.has_wipe || rhs.has_wipe;
   safety = mr_safety(reason);
   // SecretSafe rewrites are always allowed; PublicOnly/EliminatesWipe fail closed.
-  if safety == 0 { eg_err_ok() } else if safety == 1 {
+  if safety == RS_TAG[#secretSafe] { eg_err_ok() } else if safety == RS_TAG[#publicOnly] {
     if either_secret { eg_err_secret_violation(lhs_id, rhs_id, svk_unsafe_rewrite()) } else { eg_err_ok() }
   } else {
     if either_secret || either_wipe { eg_err_secret_violation(lhs_id, rhs_id, svk_wipe_elision()) } else {

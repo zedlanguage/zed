@@ -12,6 +12,7 @@
 import opt.egraph.core.{EGraph};
 
 import opt.egraph.ematch.{
+  EI_TAG,
   EmatchConfig,
   EmatchInst,
   EmatchProgram,
@@ -30,7 +31,7 @@ import opt.egraph.ematch_vm_ops.{
   hit_set_new,
 };
 
-import opt.egraph.node.{enode_empty};
+import opt.egraph.node.{ENODE_TAG, enode_empty};
 
 import opt.egraph.pat.{EmatchError, em_err_is_ok, em_err_ok};
 
@@ -206,14 +207,14 @@ local step_fixed_arity(
     initial .st = stack;
     while i < nodes.len;
     nd = nodes[nodes.len - 1 - i] else #outOfBounds -> enode_empty();
-    if inst.tag == 3 && nd.tag == 7 && nd.op == inst.op {
+    if inst.tag == EI_TAG[#matchUnary] && nd.tag == ENODE_TAG[#unary] && nd.op == inst.op {
       r1 = set_int(regs, inst.r1, get_int(nd.children, 0, 0));
       st' = vm_push(st, next_pc, r1);
-    } else if inst.tag == 4 && nd.tag == 8 && nd.op == inst.op {
+    } else if inst.tag == EI_TAG[#matchBinary] && nd.tag == ENODE_TAG[#binary] && nd.op == inst.op {
       r1 = set_int(regs, inst.r1, get_int(nd.children, 0, 0));
       r2 = set_int(r1, inst.r2, get_int(nd.children, 1, 0));
       st' = vm_push(st, next_pc, r2);
-    } else if inst.tag == 6 && nd.tag == 10 {
+    } else if inst.tag == EI_TAG[#matchCtSelect] && nd.tag == ENODE_TAG[#ctSelect] {
       r1 = set_int(regs, inst.r1, get_int(nd.children, 0, 0));
       r2 = set_int(r1, inst.r2, get_int(nd.children, 1, 0));
       r3 = set_int(r2, inst.r3, get_int(nd.children, 2, 0));
@@ -245,9 +246,15 @@ local step_variadic(
     initial .st = stack;
     while i < nodes.len;
     nd = nodes[nodes.len - 1 - i] else #outOfBounds -> enode_empty();
-    if inst.tag == 5 && nd.tag == 9 && nd.op == inst.op && nd.children.len == inst.regs.len {
+    if inst.tag == EI_TAG[#matchAc]
+      && nd.tag == ENODE_TAG[#acMulti]
+      && nd.op == inst.op
+      && nd.children.len == inst.regs.len {
       st' = push_ac_assignments(nd.children, inst.regs, next_pc, regs, st);
-    } else if inst.tag == 7 && nd.tag == 11 && nd.op == inst.op && nd.children.len == inst.regs.len {
+    } else if inst.tag == EI_TAG[#matchOp]
+      && nd.tag == ENODE_TAG[#op]
+      && nd.op == inst.op
+      && nd.children.len == inst.regs.len {
       next = loop j {
         initial .r = regs;
         while j < inst.regs.len;
@@ -279,11 +286,12 @@ local step_vm(
   stack: VmStack,
 ) -> VmStack {
   next_pc = pc + 1;
-  if inst.tag == 1 { vm_push(stack, next_pc, set_int(regs, 0, root)) } else if inst.tag == 8 {
+  if inst.tag == EI_TAG[#bindRoot] { vm_push(stack, next_pc, set_int(regs, 0, root)) } else if inst.tag
+    == EI_TAG[#checkEq] {
     if get_int(regs, inst.reg, 0) == get_int(regs, inst.r1, 0) { vm_push(stack, next_pc, regs) } else {
       stack
     }
-  } else if inst.tag == 2 {
+  } else if inst.tag == EI_TAG[#matchConst] {
     nodes = egraph_index_nodes_of(index, get_int(regs, inst.reg, 0));
     matched = loop i {
       initial .hit = false;
@@ -294,9 +302,11 @@ local step_vm(
       };
     }.hit;
     if matched then vm_push(stack, next_pc, regs) else stack
-  } else if inst.tag == 3 || inst.tag == 4 || inst.tag == 6 {
-    step_fixed_arity(index, inst, next_pc, regs, stack)
-  } else { step_variadic(index, inst, next_pc, regs, stack) }
+  } else if inst.tag == EI_TAG[#matchUnary]
+    || inst.tag == EI_TAG[#matchBinary]
+    || inst.tag == EI_TAG[#matchCtSelect] { step_fixed_arity(index, inst, next_pc, regs, stack) } else {
+    step_variadic(index, inst, next_pc, regs, stack)
+  }
 }
 
 // --- Public VM Entry Points ---

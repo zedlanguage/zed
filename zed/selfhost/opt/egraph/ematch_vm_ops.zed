@@ -15,7 +15,7 @@ import opt.egraph.core.{EGraph};
 
 import opt.egraph.core_map.{enmap_get, enmap_insert, enmap_new};
 
-import opt.egraph.ematch.{RootFilter, rf_from_node, rf_to_key};
+import opt.egraph.ematch.{ROOT_FILTER_TAG, RootFilter, rf_from_node, rf_to_key};
 
 import opt.egraph.node.{ENode, enode_empty};
 
@@ -35,9 +35,6 @@ local splitmix_mul_64() -> int = 11400714819323198485;
 
 /// Knuth MMIX 64-bit LCG increment (`0x1405_7b7e_f767_814f`).
 local SPLITMIX_INC_64 = 1442695040888963407;
-
-/// `RootFilter::Any` wildcard tag.
-local ROOT_FILTER_ANY = 0;
 
 // --- E-Match Substitution Hit & Open-Addressed Deduplication Set ---
 
@@ -314,7 +311,7 @@ egraph_index_nodes_of(index: EGraphIndex, root: int) -> [ENode] {
 /// ## Returns
 /// Candidate root `EClassId` array.
 egraph_index_candidates(index: EGraphIndex, filter: RootFilter) -> [int] {
-  if filter.tag == ROOT_FILTER_ANY { index.live_roots } else {
+  if filter.tag == ROOT_FILTER_TAG[#any] { index.live_roots } else {
     slot = index.by_root_op_map.get(rf_to_key(filter)) else #notFound -> -1;
     if slot < 0 then [] else (index.by_root_op_buf[slot] else #outOfBounds -> [])
   }

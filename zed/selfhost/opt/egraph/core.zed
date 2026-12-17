@@ -22,7 +22,7 @@ import opt.egraph.analysis.{
 
 import opt.egraph.core_map.{ENodeMap, enmap_get, enmap_insert, enmap_new};
 
-import opt.egraph.node.{ENode};
+import opt.egraph.node.{ENODE_TAG, ENode};
 
 import ds.union_find.{UnionFind, uf_find, uf_find_immutable, uf_make_set, uf_new};
 
@@ -190,7 +190,7 @@ eg_register_parents(classes: [EClassData], node_id: int, class_id: int, node: EN
   if n == 0 { classes } else {
     pref = ParentRef(node: node_id, class_id:);
     // Avoid sorting for unary/binary/AcMulti (already sorted); sort-dedup general `Op`.
-    uniq = if n == 1 { node.children } else if node.tag == 9 {
+    uniq = if n == 1 { node.children } else if node.tag == ENODE_TAG[#acMulti] {
       // `AcMulti` children are already sorted ascending; skip adjacent duplicates.
       loop i {
         initial .out: [int] = [];
@@ -424,7 +424,7 @@ local eg_add_new_class(eg1: EGraph, canon: ENode, secret: bool) -> EgIdResult {
 /// [EgIdResult] containing the canonical `EClassId`.
 local eg_add_with_secret(eg: EGraph, node: ENode, force_secret: bool) -> EgIdResult {
   verr = enode_validate_children(node, eg.classes.len);
-  if !eg_err_is_ok(verr) { EgIdResult(eg:, id: 0, err: verr) } else if node.tag == 9
+  if !eg_err_is_ok(verr) { EgIdResult(eg:, id: 0, err: verr) } else if node.tag == ENODE_TAG[#acMulti]
     && node.children.len > eg.limits.max_ac_arity {
     EgIdResult(eg:, id: 0, err: eg_err_ac_arity_limit(node.children.len, eg.limits.max_ac_arity))
   } else {

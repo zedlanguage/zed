@@ -21,6 +21,7 @@ import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_nodes_of};
 import opt.egraph.fold.{FoldPassResult, class_bool_const, class_int_const};
 
 import opt.egraph.fold_ops.{
+  STOP_REASON,
   SaturationReport,
   SchedulerConfig,
   TaintState,
@@ -35,9 +36,17 @@ import opt.egraph.fold_ops.{
   taint_is_wipe,
 };
 
-import opt.egraph.node.{ENode, enode_ac_multi, enode_const_bool, enode_const_int, enode_empty};
+import opt.egraph.node.{
+  EAC_OP,
+  ENODE_TAG,
+  ENode,
+  enode_ac_multi,
+  enode_const_bool,
+  enode_const_int,
+  enode_empty,
+};
 
-import opt.egraph.node_limits.{eg_err_is_ok, eg_err_ok};
+import opt.egraph.node_limits.{EG_ERR_TAG, eg_err_is_ok, eg_err_ok};
 
 import opt.egraph.rebuild.{eg_union};
 
@@ -46,24 +55,6 @@ import opt.egraph.rules.{ProofLawSet, plf_exact_bool_bit, plf_exact_int, pls_con
 import ds.union_find.{uf_find_immutable};
 
 import zir.arr.{get_int};
-
-/// `EAcOp::Add` discriminant tag.
-local EAC_OP_ADD = 1;
-
-/// `EAcOp::Mul` discriminant tag.
-local EAC_OP_MUL = 2;
-
-/// `EAcOp::And` discriminant tag.
-local EAC_OP_AND = 8;
-
-/// `EAcOp::Or` discriminant tag.
-local EAC_OP_OR = 9;
-
-/// `EGraphError::SecretInvariantViolation` discriminant tag.
-local EG_ERR_SECRET_VIOLATION = 8;
-
-/// `ENode::AcMulti` discriminant tag.
-local ENODE_TAG_AC_MULTI = 9;
 
 /// Minimum operand count for n-ary AC multiset reduction.
 local MIN_NARY_AC_ARITY = 3;
@@ -101,17 +92,17 @@ local try_annihilate_nary_ac(eg: EGraph, op: int, args: [int]) -> AcReduceHit {
     initial .found = false;
     while i < args.len && !found;
     c = get_int(args, i, 0);
-    if op == EAC_OP_MUL {
+    if op == EAC_OP[#mul] {
       (ok, v) = class_int_const(eg, c);
       if ok && v == 0 {
         found' = true;
       };
-    } else if op == EAC_OP_AND {
+    } else if op == EAC_OP[#and] {
       (ok, b) = class_bool_const(eg, c);
       if ok && !b {
         found' = true;
       };
-    } else if op == EAC_OP_OR {
+    } else if op == EAC_OP[#or] {
       (ok, b) = class_bool_const(eg, c);
       if ok && b {
         found' = true;
@@ -119,7 +110,7 @@ local try_annihilate_nary_ac(eg: EGraph, op: int, args: [int]) -> AcReduceHit {
     };
   }.found;
   if !hit { ac_reduce_none() } else {
-    nd = if op == EAC_OP_MUL { enode_const_int(0) } else if op == EAC_OP_AND {
+    nd = if op == EAC_OP[#mul] { enode_const_int(0) } else if op == EAC_OP[#and] {
       enode_const_bool(false)
     } else { enode_const_bool(true) };
     AcReduceHit(
@@ -149,13 +140,13 @@ local filter_ac_identity(eg: EGraph, taint: TaintState, op: int, args: [int]) ->
     c = get_int(args, i, 0);
     rc = uf_find_immutable(eg.uf, c);
     droppable = !taint_is_wipe(taint, rc);
-    is_id = if !droppable { false } else if op == EAC_OP_ADD {
+    is_id = if !droppable { false } else if op == EAC_OP[#add] {
       (ok, v) = class_int_const(eg, c);
       ok && v == 0
-    } else if op == EAC_OP_MUL {
+    } else if op == EAC_OP[#mul] {
       (ok, v) = class_int_const(eg, c);
       ok && v == 1
-    } else if op == EAC_OP_AND {
+    } else if op == EAC_OP[#and] {
       (ok, b) = class_bool_const(eg, c);
       ok && b
     } else {
@@ -255,19 +246,22 @@ local try_reduce_nary_ac(
   taint: TaintState,
   active_flags: ProofLawSet,
 ) -> AcReduceHit {
-  flag_ok = if op is int[1..=2] {
-    pls_contains(active_flags, plf_exact_int())
-  } else if op is int[3..=4, 8..=9] { pls_contains(active_flags, plf_exact_bool_bit()) } else {
-    op is int[6..=7, 10..=11]
-  };
+  is_int_ac = op == EAC_OP[#add] || op == EAC_OP[#mul];
+  is_bool_ac = op == EAC_OP[#and] || op == EAC_OP[#or];
+  is_bit_idem = op == EAC_OP[#bitAnd] || op == EAC_OP[#bitOr];
+  is_order_set = op == EAC_OP[#min]
+    || op == EAC_OP[#max]
+    || op == EAC_OP[#setUnion]
+    || op == EAC_OP[#setInter];
+  flag_ok = if is_int_ac { pls_contains(active_flags, plf_exact_int()) } else if is_bit_idem || is_bool_ac {
+    pls_contains(active_flags, plf_exact_bool_bit())
+  } else { is_order_set };
   if !flag_ok { ac_reduce_none() } else {
     ann = if !is_secret && !has_wipe { try_annihilate_nary_ac(eg, op, args) } else { ac_reduce_none() };
-    if ann.found { ann } else if op is int[1..=2] {
-      filter_ac_identity(eg, taint, op, args)
-    } else if op is int[8..=9] {
+    if ann.found { ann } else if is_int_ac { filter_ac_identity(eg, taint, op, args) } else if is_bool_ac {
       id_hit = filter_ac_identity(eg, taint, op, args);
       if id_hit.found then id_hit else dedup_idempotent_ac(op, args)
-    } else if op is int[3..=4, 6..=7, 10..=11] { dedup_idempotent_ac(op, args) } else { ac_reduce_none() }
+    } else if is_bit_idem || is_order_set { dedup_idempotent_ac(op, args) } else { ac_reduce_none() }
   }
 }
 
@@ -305,7 +299,7 @@ local commit_ac_reduction(
     seeds = taint_collect_merge_flip_seeds(taint, g1, root, target, false, false);
     u = eg_union(g1, root, target, red.reason);
     if !eg_err_is_ok(u.err) {
-      if u.err.tag == EG_ERR_SECRET_VIOLATION {
+      if u.err.tag == EG_ERR_TAG[#secretViolation] {
         rep2 = report with { skipped_by_guard = report.skipped_by_guard + 1 };
         FoldPassResult(eg: u.eg, taint:, report: rep2, merges:, err: sat_err_ok())
       } else { FoldPassResult(eg: u.eg, taint:, report:, merges:, err: sat_err_egraph(u.err)) }
@@ -344,7 +338,7 @@ apply_nary_ac_reductions(
     initial .rep = report;
     initial .merges = 0;
     initial .err = sat_err_ok();
-    while ri < roots.len && rep.stop_reason == 0 && sat_err_is_ok(err);
+    while ri < roots.len && rep.stop_reason == STOP_REASON[#none] && sat_err_is_ok(err);
     raw_root = get_int(roots, ri, 0);
     nodes = egraph_index_nodes_of(index, raw_root);
     inner = loop ni {
@@ -354,13 +348,13 @@ apply_nary_ac_reductions(
       initial .m2 = merges;
       initial .e2 = sat_err_ok();
       initial skipped = false;
-      while ni < nodes.len && !skipped && r2.stop_reason == 0 && sat_err_is_ok(e2);
+      while ni < nodes.len && !skipped && r2.stop_reason == STOP_REASON[#none] && sat_err_is_ok(e2);
       root = uf_find_immutable(g2.uf, raw_root);
       if taint_is_float(t2, root) {
         skipped' = true;
       } else {
         nd = nodes[ni] else #outOfBounds -> enode_empty();
-        if nd.tag == ENODE_TAG_AC_MULTI && nd.children.len >= MIN_NARY_AC_ARITY {
+        if nd.tag == ENODE_TAG[#acMulti] && nd.children.len >= MIN_NARY_AC_ARITY {
           (is_sec, sec_err) = eg_is_secret_imm(g2, root);
           if !eg_err_is_ok(sec_err) {
             e2' = sat_err_egraph(sec_err);

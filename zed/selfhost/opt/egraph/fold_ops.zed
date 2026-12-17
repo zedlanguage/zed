@@ -15,13 +15,13 @@
 
 import opt.egraph.acyclicity.{RuleAdmissionError, adm_err_ok};
 
-import opt.egraph.analysis.{EClassData, eclass_data_empty, parent_ref_empty};
+import opt.egraph.analysis.{CL_TAG, EClassData, eclass_data_empty, parent_ref_empty};
 
 import opt.egraph.core.{EGraph};
 
-import opt.egraph.node.{enode_empty};
+import opt.egraph.node.{ENODE_TAG, enode_empty};
 
-import opt.egraph.node_limits.{EGraphError, eg_err_ok};
+import opt.egraph.node_limits.{EG_ERR_TAG, EGraphError, eg_err_ok};
 
 import opt.egraph.pat.{EmatchError, em_err_invalid_limit, em_err_ok};
 
@@ -50,18 +50,6 @@ local DEFAULT_MAX_BAN_LENGTH = 64;
 
 /// Default e-matching VM step cap per saturation pass.
 local DEFAULT_MAX_VM_STEPS = 200000;
-
-/// `EGraphError::NodeLimitExceeded` discriminant tag.
-local EG_ERR_NODE_LIMIT = 4;
-
-/// `EGraphError::ClassLimitExceeded` discriminant tag.
-local EG_ERR_CLASS_LIMIT = 5;
-
-/// `EGraphError::RebuildLimitExceeded` discriminant tag.
-local EG_ERR_REBUILD_LIMIT = 6;
-
-/// `EGraphError::AcArityLimitExceeded` discriminant tag.
-local EG_ERR_AC_ARITY_LIMIT = 7;
 
 // --- Scheduler Configuration (`SchedulerConfig`) ---
 
@@ -126,32 +114,48 @@ scheduler_config_validate(cfg: SchedulerConfig) -> EmatchError {
 
 // --- Stop Reasons, Reports & Errors ---
 
+/// Total singleton-key discriminant map for saturation stop reasons (`0=none`, `1..=8`).
+STOP_REASON = {
+  #none -> 0,
+  #saturated -> 1,
+  #iterLimit -> 2,
+  #mergeLimit -> 3,
+  #nodeLimit -> 4,
+  #classLimit -> 5,
+  #rebuildLimit -> 6,
+  #acArityLimit -> 7,
+  #vmStepLimit -> 8,
+};
+
+/// Total singleton-key discriminant map for `SaturationError` variants (`0=ok`, `1..=3`).
+SAT_ERR_TAG = { #ok -> 0, #ematch -> 1, #admission -> 2, #egraph -> 3 };
+
 /// No stop reason set yet (`0`).
-stop_none() -> int = 0;
+stop_none() -> int = STOP_REASON[#none];
 
 /// Reached full fixpoint (`1`, `Saturated`).
-stop_saturated() -> int = 1;
+stop_saturated() -> int = STOP_REASON[#saturated];
 
 /// Reached `max_iterations` (`2`, `IterLimit`).
-stop_iter_limit() -> int = 2;
+stop_iter_limit() -> int = STOP_REASON[#iterLimit];
 
 /// Reached `max_total_merges` (`3`, `MergeLimit`).
-stop_merge_limit() -> int = 3;
+stop_merge_limit() -> int = STOP_REASON[#mergeLimit];
 
 /// Hit `EGraphLimits.max_nodes` (`4`, `NodeLimit`).
-stop_node_limit() -> int = 4;
+stop_node_limit() -> int = STOP_REASON[#nodeLimit];
 
 /// Hit `EGraphLimits.max_classes` (`5`, `ClassLimit`).
-stop_class_limit() -> int = 5;
+stop_class_limit() -> int = STOP_REASON[#classLimit];
 
 /// Hit `EGraphLimits.max_rebuild_steps` (`6`, `RebuildLimit`).
-stop_rebuild_limit() -> int = 6;
+stop_rebuild_limit() -> int = STOP_REASON[#rebuildLimit];
 
 /// Hit `EGraphLimits.max_ac_arity` (`7`, `AcArityLimit`).
-stop_ac_arity_limit() -> int = 7;
+stop_ac_arity_limit() -> int = STOP_REASON[#acArityLimit];
 
 /// Hit `SchedulerConfig.max_vm_steps` before reaching fixpoint (`8`, `VmStepLimit`).
-stop_vm_step_limit() -> int = 8;
+stop_vm_step_limit() -> int = STOP_REASON[#vmStepLimit];
 
 /// Summary metrics emitted by `BackoffScheduler`.
 ///
@@ -178,7 +182,7 @@ saturation_report_zero() -> SaturationReport = SaturationReport(
   rule_merges: 0,
   skipped_by_guard: 0,
   backoff_bans: 0,
-  stop_reason: 0,
+  stop_reason: STOP_REASON[#none],
 );
 
 /// Structured error returned by equality saturation (`0=Ok, 1=Ematch, 2=Admission, 3=EGraph`).
@@ -192,7 +196,7 @@ struct SaturationError { tag: int, ematch_err: EmatchError, adm_err: RuleAdmissi
 
 /// Constructs a no-error sentinel [SaturationError] (`tag == 0`).
 sat_err_ok() -> SaturationError = SaturationError(
-  tag: 0,
+  tag: SAT_ERR_TAG[#ok],
   ematch_err: em_err_ok(),
   adm_err: adm_err_ok(),
   eg_err: eg_err_ok(),
@@ -205,7 +209,7 @@ sat_err_ok() -> SaturationError = SaturationError(
 ///
 /// ## Returns
 /// `true` on success.
-sat_err_is_ok(err: SaturationError) -> bool = err.tag == 0;
+sat_err_is_ok(err: SaturationError) -> bool = err.tag == SAT_ERR_TAG[#ok];
 
 /// Wraps an `EmatchError` into [SaturationError] (`tag == 1`).
 ///
@@ -215,7 +219,7 @@ sat_err_is_ok(err: SaturationError) -> bool = err.tag == 0;
 /// ## Returns
 /// Wrapped [SaturationError].
 sat_err_ematch(err: EmatchError) -> SaturationError = SaturationError(
-  tag: 1,
+  tag: SAT_ERR_TAG[#ematch],
   ematch_err: err,
   adm_err: adm_err_ok(),
   eg_err: eg_err_ok(),
@@ -229,7 +233,7 @@ sat_err_ematch(err: EmatchError) -> SaturationError = SaturationError(
 /// ## Returns
 /// Wrapped [SaturationError].
 sat_err_admission(err: RuleAdmissionError) -> SaturationError = SaturationError(
-  tag: 2,
+  tag: SAT_ERR_TAG[#admission],
   ematch_err: em_err_ok(),
   adm_err: err,
   eg_err: eg_err_ok(),
@@ -243,7 +247,7 @@ sat_err_admission(err: RuleAdmissionError) -> SaturationError = SaturationError(
 /// ## Returns
 /// Wrapped [SaturationError].
 sat_err_egraph(err: EGraphError) -> SaturationError = SaturationError(
-  tag: 3,
+  tag: SAT_ERR_TAG[#egraph],
   ematch_err: em_err_ok(),
   adm_err: adm_err_ok(),
   eg_err: err,
@@ -259,11 +263,11 @@ sat_err_egraph(err: EGraphError) -> SaturationError = SaturationError(
 /// ## Returns
 /// Tuple `(stop_reason_tag, sat_err)`.
 map_limit_stop(err: EGraphError) -> (int, SaturationError) {
-  if err.tag == EG_ERR_NODE_LIMIT { (stop_node_limit(), sat_err_ok()) } else if err.tag
-    == EG_ERR_CLASS_LIMIT { (stop_class_limit(), sat_err_ok()) } else if err.tag == EG_ERR_REBUILD_LIMIT {
-    (stop_rebuild_limit(), sat_err_ok())
-  } else if err.tag == EG_ERR_AC_ARITY_LIMIT { (stop_ac_arity_limit(), sat_err_ok()) } else {
-    (0, sat_err_egraph(err))
+  if err.tag == EG_ERR_TAG[#nodeLimit] { (stop_node_limit(), sat_err_ok()) } else if err.tag
+    == EG_ERR_TAG[#classLimit] { (stop_class_limit(), sat_err_ok()) } else if err.tag
+    == EG_ERR_TAG[#rebuildLimit] { (stop_rebuild_limit(), sat_err_ok()) } else if err.tag
+    == EG_ERR_TAG[#acArityLimit] { (stop_ac_arity_limit(), sat_err_ok()) } else {
+    (STOP_REASON[#none], sat_err_egraph(err))
   }
 }
 
@@ -333,13 +337,13 @@ local propagate_bitmap_upward(eg: EGraph, tainted_init: [bool], wl_init: [int]) 
 
 /// Returns `true` iff live class [data] contains an IEEE float constant (`F64`/`F32`).
 local is_float_seed(eg: EGraph, data: EClassData) -> bool {
-  if data.const_val.tag is int[3..=4] { true } else {
+  if data.const_val.tag == CL_TAG[#f64] || data.const_val.tag == CL_TAG[#f32] { true } else {
     loop i {
       initial .hit = false;
       while i < data.nodes.len && !hit;
       nid = get_int(data.nodes, i, 0);
       nd = eg.raw_nodes[nid] else #outOfBounds -> enode_empty();
-      if nd.tag is int[3..=4] {
+      if nd.tag == ENODE_TAG[#constF64] || nd.tag == ENODE_TAG[#constF32] {
         hit' = true;
       };
     }.hit

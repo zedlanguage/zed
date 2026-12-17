@@ -34,6 +34,7 @@ import opt.egraph.node_limits.{eg_err_is_ok, eg_err_ok};
 import opt.egraph.rebuild.{eg_union};
 
 import opt.egraph.pat.{
+  EPAT_TAG,
   EPat,
   EPatNode,
   EmatchError,
@@ -58,6 +59,9 @@ import num.float.{canon_f64_from_bits};
 import num.float32.{canon_f32_from_bits};
 
 import zir.arr.{get_int, sort_dedup_ints, sorted_contains_int};
+
+/// Three-color DFS marker states for iterative cycle detection.
+local DFS_COLOR = { #unvisited -> 0, #visiting -> 1, #visited -> 2 };
 
 /// Result of constructing and validating an `EPat`.
 ///
@@ -118,14 +122,14 @@ local validate_acyclic_and_size(pat: EPat, max_nodes: int) -> EmatchError {
         err' = em_err_pattern_too_large(sz, max_nodes);
         stop' = t_pop;
       } else {
-        color' = set_int(color, pid, 2);
+        color' = set_int(color, pid, DFS_COLOR[#visited]);
         tsize' = set_int(tsize, pid, sz);
         stop' = t_pop;
       };
-    } else if get_int(color, pid, 0) == 2 {
+    } else if get_int(color, pid, 0) == DFS_COLOR[#visited] {
       stop' = t_pop;
     } else {
-      c1 = set_int(color, pid, 1);
+      c1 = set_int(color, pid, DFS_COLOR[#visiting]);
       (i1, f1, t1) = dfs_push(s_ids, s_exit, t_pop, pid, true);
       // Push children in reverse order, failing immediately on any back-edge (`color == 1`).
       ch = loop j {
@@ -136,7 +140,7 @@ local validate_acyclic_and_size(pat: EPat, max_nodes: int) -> EmatchError {
         while j < nd.children.len && em_err_is_ok(cerr);
         cid = get_int(nd.children, nd.children.len - 1 - j, 0);
         ccol = get_int(c1, cid, 0);
-        if ccol == 1 {
+        if ccol == DFS_COLOR[#visiting] {
           cerr' = em_err_cyclic_pattern(cid);
         } else if ccol == 0 {
           (si2, sf2, st2) = dfs_push(si, sf, st, cid, false);
@@ -233,7 +237,7 @@ epat_collect_vars(pat: EPat) -> [int] {
     } else {
       visited' = set_bool(visited, pid, true);
       nd = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
-      if nd.tag == 1 {
+      if nd.tag == EPAT_TAG[#var] {
         vars' = vars.push(nd.op);
         stop' = t_pop;
       } else {
@@ -314,22 +318,22 @@ local instantiate_node(
   subst: [int],
   var_slots: int ->? int,
 ) -> EgIdResult {
-  if node.tag == 1 {
+  if node.tag == EPAT_TAG[#var] {
     slot = var_slots.get(node.op) else #notFound -> 0;
     eg_find(eg, get_int(subst, slot, 0))
-  } else if node.tag == 2 { eg_add(eg, enode_const_int(node.i_val)) } else if node.tag == 3 {
-    eg_add(eg, enode_const_rat(node.r_val))
-  } else if node.tag == 4 { eg_add(eg, enode_const_f64(canon_f64_from_bits(node.i_val))) } else if node.tag
-    == 5 { eg_add(eg, enode_const_f32(canon_f32_from_bits(node.i_val))) } else if node.tag == 6 {
-    eg_add(eg, enode_const_bool(node.b_val))
-  } else if node.tag == 7 {
+  } else if node.tag == EPAT_TAG[#constInt] { eg_add(eg, enode_const_int(node.i_val)) } else if node.tag
+    == EPAT_TAG[#constRat] { eg_add(eg, enode_const_rat(node.r_val)) } else if node.tag
+    == EPAT_TAG[#constF64] { eg_add(eg, enode_const_f64(canon_f64_from_bits(node.i_val))) } else if node.tag
+    == EPAT_TAG[#constF32] { eg_add(eg, enode_const_f32(canon_f32_from_bits(node.i_val))) } else if node.tag
+    == EPAT_TAG[#constBool] { eg_add(eg, enode_const_bool(node.b_val)) } else if node.tag
+    == EPAT_TAG[#unary] {
     ca = get_int(memo, get_int(node.children, 0, 0), 0);
     eg_add(eg, enode_unary(node.op, ca))
-  } else if node.tag == 8 {
+  } else if node.tag == EPAT_TAG[#binary] {
     ca = get_int(memo, get_int(node.children, 0, 0), 0);
     cb = get_int(memo, get_int(node.children, 1, 0), 0);
     eg_add(eg, enode_binary(node.op, ca, cb))
-  } else if node.tag == 10 {
+  } else if node.tag == EPAT_TAG[#ctSelect] {
     c0 = get_int(memo, get_int(node.children, 0, 0), 0);
     c1 = get_int(memo, get_int(node.children, 1, 0), 0);
     c2 = get_int(memo, get_int(node.children, 2, 0), 0);
@@ -340,7 +344,7 @@ local instantiate_node(
       while i < node.children.len;
       out' = out.push(get_int(memo, get_int(node.children, i, 0), 0));
     }.out;
-    if node.tag == 9 { instantiate_ac_multi(eg, node.op, resolved) } else {
+    if node.tag == EPAT_TAG[#acMulti] { instantiate_ac_multi(eg, node.op, resolved) } else {
       eg_add(eg, enode_op(node.op, resolved))
     }
   }

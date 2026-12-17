@@ -38,11 +38,28 @@ egraph_limits_default() -> EGraphLimits = EGraphLimits(
   max_ac_arity: DEFAULT_MAX_AC_ARITY,
 );
 
+/// Total singleton-key discriminant map for `SecretViolationKind` (`1..=2`).
+SVK_TAG = { #unsafeRewrite -> 1, #wipeElision -> 2 };
+
+/// Total singleton-key discriminant map for `EGraphError` variants (`0=ok`, `1..=9`).
+EG_ERR_TAG = {
+  #ok -> 0,
+  #invalidLimits -> 1,
+  #invalidClassId -> 2,
+  #invalidNodeId -> 3,
+  #nodeLimit -> 4,
+  #classLimit -> 5,
+  #rebuildLimit -> 6,
+  #acArityLimit -> 7,
+  #secretViolation -> 8,
+  #unionFindCapacity -> 9,
+};
+
 /// `@cryptosafe` violation: attempted a public-only rewrite on a secret class (`1`).
-svk_unsafe_rewrite() -> int = 1;
+svk_unsafe_rewrite() -> int = SVK_TAG[#unsafeRewrite];
 
 /// `@cryptosafe` violation: attempted a rewrite that deletes a `Wipe` barrier (`2`).
-svk_wipe_elision() -> int = 2;
+svk_wipe_elision() -> int = SVK_TAG[#wipeElision];
 
 /// Structured error returned by e-graph construction, lookup, union, and congruence closure.
 ///
@@ -61,7 +78,15 @@ svk_wipe_elision() -> int = 2;
 struct EGraphError { tag: int, field: Utf8String, id: int, count: int, lhs: int, rhs: int, reason: int }
 
 /// Constructs a no-error sentinel [EGraphError] (`tag == 0`).
-eg_err_ok() -> EGraphError = EGraphError(tag: 0, field: "", id: 0, count: 0, lhs: 0, rhs: 0, reason: 0);
+eg_err_ok() -> EGraphError = EGraphError(
+  tag: EG_ERR_TAG[#ok],
+  field: "",
+  id: 0,
+  count: 0,
+  lhs: 0,
+  rhs: 0,
+  reason: 0,
+);
 
 /// Returns `true` iff [err] represents success (`err.tag == 0`).
 ///
@@ -70,7 +95,7 @@ eg_err_ok() -> EGraphError = EGraphError(tag: 0, field: "", id: 0, count: 0, lhs
 ///
 /// ## Returns
 /// `true` on success.
-eg_err_is_ok(err: EGraphError) -> bool = err.tag == 0;
+eg_err_is_ok(err: EGraphError) -> bool = err.tag == EG_ERR_TAG[#ok];
 
 /// Constructs `EGraphError::InvalidLimits`.
 ///
@@ -80,7 +105,7 @@ eg_err_is_ok(err: EGraphError) -> bool = err.tag == 0;
 /// ## Returns
 /// Error value with `tag == 1`.
 eg_err_invalid_limits(field: Utf8String) -> EGraphError = EGraphError(
-  tag: 1,
+  tag: EG_ERR_TAG[#invalidLimits],
   field:,
   id: 0,
   count: 0,
@@ -98,7 +123,7 @@ eg_err_invalid_limits(field: Utf8String) -> EGraphError = EGraphError(
 /// ## Returns
 /// Error value with `tag == 2`.
 eg_err_invalid_class(id: int, class_count: int) -> EGraphError = EGraphError(
-  tag: 2,
+  tag: EG_ERR_TAG[#invalidClassId],
   field: "",
   id:,
   count: class_count,
@@ -116,7 +141,7 @@ eg_err_invalid_class(id: int, class_count: int) -> EGraphError = EGraphError(
 /// ## Returns
 /// Error value with `tag == 3`.
 eg_err_invalid_node(id: int, node_count: int) -> EGraphError = EGraphError(
-  tag: 3,
+  tag: EG_ERR_TAG[#invalidNodeId],
   field: "",
   id:,
   count: node_count,
@@ -133,7 +158,7 @@ eg_err_invalid_node(id: int, node_count: int) -> EGraphError = EGraphError(
 /// ## Returns
 /// Error value with `tag == 4`.
 eg_err_node_limit(limit: int) -> EGraphError = EGraphError(
-  tag: 4,
+  tag: EG_ERR_TAG[#nodeLimit],
   field: "",
   id: 0,
   count: limit,
@@ -150,7 +175,7 @@ eg_err_node_limit(limit: int) -> EGraphError = EGraphError(
 /// ## Returns
 /// Error value with `tag == 5`.
 eg_err_class_limit(limit: int) -> EGraphError = EGraphError(
-  tag: 5,
+  tag: EG_ERR_TAG[#classLimit],
   field: "",
   id: 0,
   count: limit,
@@ -167,7 +192,7 @@ eg_err_class_limit(limit: int) -> EGraphError = EGraphError(
 /// ## Returns
 /// Error value with `tag == 6`.
 eg_err_rebuild_limit(limit: int) -> EGraphError = EGraphError(
-  tag: 6,
+  tag: EG_ERR_TAG[#rebuildLimit],
   field: "",
   id: 0,
   count: limit,
@@ -185,7 +210,7 @@ eg_err_rebuild_limit(limit: int) -> EGraphError = EGraphError(
 /// ## Returns
 /// Error value with `tag == 7`.
 eg_err_ac_arity_limit(arity: int, limit: int) -> EGraphError = EGraphError(
-  tag: 7,
+  tag: EG_ERR_TAG[#acArityLimit],
   field: "",
   id: arity,
   count: limit,
@@ -204,7 +229,7 @@ eg_err_ac_arity_limit(arity: int, limit: int) -> EGraphError = EGraphError(
 /// ## Returns
 /// Error value with `tag == 8`.
 eg_err_secret_violation(lhs: int, rhs: int, reason: int) -> EGraphError = EGraphError(
-  tag: 8,
+  tag: EG_ERR_TAG[#secretViolation],
   field: "",
   id: 0,
   count: 0,
@@ -218,7 +243,7 @@ eg_err_secret_violation(lhs: int, rhs: int, reason: int) -> EGraphError = EGraph
 /// ## Returns
 /// Error value with `tag == 9`.
 eg_err_uf_capacity() -> EGraphError = EGraphError(
-  tag: 9,
+  tag: EG_ERR_TAG[#unionFindCapacity],
   field: "",
   id: 0,
   count: 0,

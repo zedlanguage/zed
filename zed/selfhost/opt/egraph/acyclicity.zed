@@ -14,6 +14,7 @@
 import opt.egraph.acyclicity_scc.{tarjan_scc_int_graph};
 
 import opt.egraph.pat.{
+  EPAT_TAG,
   EPat,
   EPatNode,
   EmatchError,
@@ -44,38 +45,11 @@ local U16_BASE = 65536;
 /// Unsigned 16-bit bitmask (`2^16 - 1`).
 local U16_MASK = 65535;
 
-/// `EPatNode::Var` discriminant tag.
-local EPAT_TAG_VAR = 1;
+/// Total singleton-key discriminant map for `OpSym` constructor tags (`0=none`, `1..=5`).
+local OP_SYM_TAG = { #none -> 0, #unary -> 1, #binary -> 2, #acMulti -> 3, #ctSelect -> 4, #op -> 5 };
 
-/// `EPatNode::Unary` discriminant tag.
-local EPAT_TAG_UNARY = 7;
-
-/// `EPatNode::Binary` discriminant tag.
-local EPAT_TAG_BINARY = 8;
-
-/// `EPatNode::AcMulti` discriminant tag.
-local EPAT_TAG_AC_MULTI = 9;
-
-/// `EPatNode::CtSelect` discriminant tag.
-local EPAT_TAG_CT_SELECT = 10;
-
-/// `EPatNode::Op` discriminant tag.
-local EPAT_TAG_OP = 11;
-
-/// `OpSym::Unary` discriminant tag.
-local OP_SYM_UNARY = 1;
-
-/// `OpSym::Binary` discriminant tag.
-local OP_SYM_BINARY = 2;
-
-/// `OpSym::AcMulti` discriminant tag.
-local OP_SYM_AC_MULTI = 3;
-
-/// `OpSym::CtSelect` discriminant tag.
-local OP_SYM_CT_SELECT = 4;
-
-/// `OpSym::Op` discriminant tag.
-local OP_SYM_OP = 5;
+/// Total singleton-key discriminant map for `RuleAdmissionError` variants (`0=ok`, `1..=3`).
+local ADM_ERR_TAG = { #ok -> 0, #invalidPattern -> 1, #directExpansion -> 2, #growingCycle -> 3 };
 
 // --- Constructor Symbols, Position Keys & Diagnostics ---
 
@@ -89,7 +63,7 @@ local OP_SYM_OP = 5;
 struct OpSym { tag: int, aux: int }
 
 /// Returns a sentinel [OpSym] representing `None`.
-op_sym_none() -> OpSym = OpSym(tag: 0, aux: 0);
+op_sym_none() -> OpSym = OpSym(tag: OP_SYM_TAG[#none], aux: 0);
 
 /// Packs [op] injectively into a non-negative integer key for sorting and deduplication.
 local op_sym_to_int(op: OpSym) -> int = op.tag * U32_BASE + bitAnd(op.aux, U32_MASK);
@@ -145,7 +119,7 @@ struct RuleAdmissionError { tag: int, rule_id: int, source: EmatchError, positio
 
 /// Constructs a no-error sentinel [RuleAdmissionError] (`tag == 0`).
 adm_err_ok() -> RuleAdmissionError = RuleAdmissionError(
-  tag: 0,
+  tag: ADM_ERR_TAG[#ok],
   rule_id: 0,
   source: em_err_ok(),
   position: pos_key_empty(),
@@ -158,7 +132,7 @@ adm_err_ok() -> RuleAdmissionError = RuleAdmissionError(
 ///
 /// ## Returns
 /// `true` on success.
-adm_err_is_ok(err: RuleAdmissionError) -> bool = err.tag == 0;
+adm_err_is_ok(err: RuleAdmissionError) -> bool = err.tag == ADM_ERR_TAG[#ok];
 
 /// Result returned by [check_weak_term_acyclicity].
 ///
@@ -276,12 +250,11 @@ local dep_add_edge(g: DepGraph, from: PositionKey, to: PositionKey, is_special: 
 
 /// Extracts the constructor [OpSym] of [node], returning `(false, op_sym_none())` for leaves.
 local op_sym_of(node: EPatNode) -> (bool, OpSym) {
-  if node.tag == EPAT_TAG_UNARY { (true, OpSym(tag: OP_SYM_UNARY, aux: node.op)) } else if node.tag
-    == EPAT_TAG_BINARY { (true, OpSym(tag: OP_SYM_BINARY, aux: node.op)) } else if node.tag
-    == EPAT_TAG_AC_MULTI { (true, OpSym(tag: OP_SYM_AC_MULTI, aux: node.op)) } else if node.tag
-    == EPAT_TAG_CT_SELECT { (true, OpSym(tag: OP_SYM_CT_SELECT, aux: 0)) } else if node.tag == EPAT_TAG_OP {
-    (true, OpSym(tag: OP_SYM_OP, aux: node.op))
-  } else { (false, op_sym_none()) }
+  if node.tag == EPAT_TAG[#unary] { (true, OpSym(tag: OP_SYM_TAG[#unary], aux: node.op)) } else if node.tag
+    == EPAT_TAG[#binary] { (true, OpSym(tag: OP_SYM_TAG[#binary], aux: node.op)) } else if node.tag
+    == EPAT_TAG[#acMulti] { (true, OpSym(tag: OP_SYM_TAG[#acMulti], aux: node.op)) } else if node.tag
+    == EPAT_TAG[#ctSelect] { (true, OpSym(tag: OP_SYM_TAG[#ctSelect], aux: 0)) } else if node.tag
+    == EPAT_TAG[#op] { (true, OpSym(tag: OP_SYM_TAG[#op], aux: node.op)) } else { (false, op_sym_none()) }
 }
 
 /// Summarizes [pat] iteratively to collect root op, height, constructor ops, and var occurrences.
@@ -302,7 +275,7 @@ local summarize_pat(pat: EPat) -> PatSummary {
       max_h' = fr.depth;
     };
     nd = pat.nodes[fr.pid] else #outOfBounds -> epat_node_empty();
-    if nd.tag == EPAT_TAG_VAR {
+    if nd.tag == EPAT_TAG[#var] {
       if fr.path.len > 0 {
         pos = fr.path[fr.path.len - 1] else #outOfBounds -> pos_key_empty();
         occs' = occs.push(VarOccurrence(var_id: nd.op, pos:, depth: fr.depth, ancestors: fr.path));
@@ -316,7 +289,7 @@ local summarize_pat(pat: EPat) -> PatSummary {
           initial .sb = sbuf;
           initial .st = t_pop;
           while j < nd.children.len;
-          pos_slot = if op.tag == OP_SYM_AC_MULTI then 0 else j;
+          pos_slot = if op.tag == OP_SYM_TAG[#acMulti] then 0 else j;
           cpath = fr.path.push(PositionKey(op:, pos: pos_slot));
           cfr = PatWalkFrame(pid: get_int(nd.children, j, 0), path: cpath, depth: fr.depth + 1);
           if st < sb.len {
@@ -348,13 +321,29 @@ local add_rule_edges(g: DepGraph, rule: EGraphRewriteRule) -> (DepGraph, RuleAdm
   e2 = if em_err_is_ok(e1) then epat_validate(rule.rhs, default_max_pat_nodes()) else e1;
   e3 = if em_err_is_ok(e2) then epat_validate_rhs_vars(rule.rhs, rule.lhs) else e2;
   if !em_err_is_ok(e3) {
-    (g, RuleAdmissionError(tag: 1, rule_id: rule.id, source: e3, position: pos_key_empty()))
+    (
+      g,
+      RuleAdmissionError(
+        tag: ADM_ERR_TAG[#invalidPattern],
+        rule_id: rule.id,
+        source: e3,
+        position: pos_key_empty(),
+      ),
+    )
   } else {
     ls = summarize_pat(rule.lhs);
     rs = summarize_pat(rule.rhs);
     if !ls.has_root_op {
       if rs.has_root_op {
-        (g, RuleAdmissionError(tag: 2, rule_id: rule.id, source: em_err_ok(), position: pos_key_empty()))
+        (
+          g,
+          RuleAdmissionError(
+            tag: ADM_ERR_TAG[#directExpansion],
+            rule_id: rule.id,
+            source: em_err_ok(),
+            position: pos_key_empty(),
+          ),
+        )
       } else { (g, adm_err_ok()) }
     } else {
       // Emit variable-flow edges (marked growing whenever RHS depth exceeds LHS depth).
@@ -429,7 +418,7 @@ check_weak_term_acyclicity(rules: [EGraphRewriteRule]) -> AcyclicityResult {
         v = get_int(g.to, e, 0);
         if is_sp && get_int(scc_ids, u, -1) == get_int(scc_ids, v, -2) {
           e2' = RuleAdmissionError(
-            tag: 3,
+            tag: ADM_ERR_TAG[#growingCycle],
             rule_id: get_int(g.rule_id, e, 0),
             source: em_err_ok(),
             position: g.id_to_pos[u] else #outOfBounds -> pos_key_empty(),

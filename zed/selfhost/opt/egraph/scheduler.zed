@@ -11,7 +11,7 @@
 
 import opt.egraph.acyclicity.{adm_err_is_ok, check_weak_term_acyclicity};
 
-import opt.egraph.analysis.{EClassData, eclass_data_empty, mr_explicit};
+import opt.egraph.analysis.{CL_TAG, EClassData, eclass_data_empty, mr_explicit};
 
 import opt.egraph.core.{EGraph};
 
@@ -22,6 +22,7 @@ import opt.egraph.fold.{FoldPassResult, apply_const_folds};
 import opt.egraph.fold_ac.{apply_nary_ac_reductions};
 
 import opt.egraph.fold_ops.{
+  STOP_REASON,
   SaturationError,
   SaturationReport,
   SchedulerConfig,
@@ -44,7 +45,7 @@ import opt.egraph.fold_ops.{
   taint_collect_merge_flip_seeds,
 };
 
-import opt.egraph.node_limits.{eg_err_is_ok};
+import opt.egraph.node_limits.{EG_ERR_TAG, eg_err_is_ok};
 
 import opt.egraph.pat.{EmatchError, em_err_is_ok, em_err_ok};
 
@@ -129,12 +130,15 @@ local apply_rule_hit(
     } else {
       rhs_cid = ins.id;
       rdata: EClassData = ins.eg.classes[rhs_cid] else #outOfBounds -> eclass_data_empty();
-      rhs_float = cr.rhs_has_float || ret_float || rdata.const_val.tag == 3 || rdata.const_val.tag == 4;
+      rhs_float = cr.rhs_has_float
+        || ret_float
+        || rdata.const_val.tag == CL_TAG[#f64]
+        || rdata.const_val.tag == CL_TAG[#f32];
       rhs_wipe = cr.rhs_has_wipe || ret_wipe || rdata.has_wipe;
       seeds = taint_collect_merge_flip_seeds(taint, ins.eg, root, rhs_cid, rhs_float, rhs_wipe);
       u = eg_union(ins.eg, root, rhs_cid, mr_explicit(cr.rule.id, cr.rule.safety));
       if !eg_err_is_ok(u.err) {
-        if u.err.tag == 8 {
+        if u.err.tag == EG_ERR_TAG[#secretViolation] {
           rep2 = report with { skipped_by_guard = report.skipped_by_guard + 1 };
           (u.eg, taint, rep2, false, sat_err_ok())
         } else { (u.eg, taint, report, false, sat_err_egraph(u.err)) }
@@ -177,7 +181,7 @@ local apply_iteration(
     initial .rep = report;
     initial .merges = 0;
     initial .err = sat_err_ok();
-    while bi < batches.len && rep.stop_reason == 0 && sat_err_is_ok(err);
+    while bi < batches.len && rep.stop_reason == STOP_REASON[#none] && sat_err_is_ok(err);
     batch = batches[bi] else #outOfBounds -> match_batch_empty();
     cr = compiled[batch.rule_idx] else #outOfBounds -> compiled_rule_empty();
     inner = loop hi {
@@ -186,7 +190,7 @@ local apply_iteration(
       initial .r2 = rep;
       initial .m2 = merges;
       initial .e2 = sat_err_ok();
-      while hi < batch.hits.len && r2.stop_reason == 0 && sat_err_is_ok(e2);
+      while hi < batch.hits.len && r2.stop_reason == STOP_REASON[#none] && sat_err_is_ok(e2);
       hit = batch.hits[hi] else #outOfBounds -> ematch_hit_empty();
       (g3, t3, r3, merged, e3) = apply_rule_hit(config, g2, t2, cr, hit, r2);
       g2' = g3;
@@ -203,12 +207,14 @@ local apply_iteration(
     merges' = inner.m2;
     err' = inner.e2;
   };
-  if !sat_err_is_ok(rb.err) || rb.rep.stop_reason != 0 { (rb.g, rb.rep, rb.merges, rb.err) } else {
+  if !sat_err_is_ok(rb.err) || rb.rep.stop_reason != STOP_REASON[#none] {
+    (rb.g, rb.rep, rb.merges, rb.err)
+  } else {
     cf = if config.enable_const_fold { apply_const_folds(rb.g, index, rb.ts, config, rb.rep) } else {
       FoldPassResult(eg: rb.g, taint: rb.ts, report: rb.rep, merges: 0, err: sat_err_ok())
     };
     m1 = rb.merges + cf.merges;
-    if !sat_err_is_ok(cf.err) || cf.report.stop_reason != 0 {
+    if !sat_err_is_ok(cf.err) || cf.report.stop_reason != STOP_REASON[#none] {
       (cf.eg, cf.report, m1, cf.err)
     } else if config.enable_ac_reduce {
       ac = apply_nary_ac_reductions(cf.eg, index, cf.taint, config, cf.report);
@@ -239,7 +245,7 @@ local run_sat_iteration(cfg: SchedulerConfig, eg: EGraph, comp: [CompiledRule], 
   taint = taint_build(eg);
   (c2, batches, vm_lim, rep2) = match_iteration(cfg, index, c1, rep1);
   (g2, rep3, imerges, aerr) = apply_iteration(cfg, eg, index, taint, c2, batches, rep2);
-  if !sat_err_is_ok(aerr) { (g2, c2, rep3, aerr) } else if rep3.stop_reason != 0 {
+  if !sat_err_is_ok(aerr) { (g2, c2, rep3, aerr) } else if rep3.stop_reason != STOP_REASON[#none] {
     rb_end = eg_rebuild(g2);
     if !eg_err_is_ok(rb_end.err) {
       (sr, se) = map_limit_stop(rb_end.err);
@@ -293,7 +299,7 @@ backoff_saturate(sched: BackoffScheduler, eg: EGraph, rules: [EGraphRewriteRule]
       } else { (eg, 0, sat_err_ok()) };
       if !sat_err_is_ok(pre_err) {
         SaturationResult(eg: eg0, report: saturation_report_zero(), err: pre_err)
-      } else if pre_stop != 0 {
+      } else if pre_stop != STOP_REASON[#none] {
         rep0 = saturation_report_zero() with { stop_reason = pre_stop };
         SaturationResult(eg: eg0, report: rep0, err: sat_err_ok())
       } else {
@@ -302,7 +308,7 @@ backoff_saturate(sched: BackoffScheduler, eg: EGraph, rules: [EGraphRewriteRule]
           initial .comp = comp0;
           initial .rep = saturation_report_zero();
           initial .err = sat_err_ok();
-          while it < cfg.max_iterations && rep.stop_reason == 0 && sat_err_is_ok(err);
+          while it < cfg.max_iterations && rep.stop_reason == STOP_REASON[#none] && sat_err_is_ok(err);
           (g2, c2, r2, e2) = run_sat_iteration(cfg, g, comp, rep);
           g' = g2;
           comp' = c2;
@@ -311,7 +317,7 @@ backoff_saturate(sched: BackoffScheduler, eg: EGraph, rules: [EGraphRewriteRule]
         };
         if !sat_err_is_ok(run.err) {
           SaturationResult(eg: run.g, report: run.rep, err: run.err)
-        } else if run.rep.stop_reason == 0 {
+        } else if run.rep.stop_reason == STOP_REASON[#none] {
           SaturationResult(
             eg: run.g,
             report: run.rep with { stop_reason = stop_iter_limit() },

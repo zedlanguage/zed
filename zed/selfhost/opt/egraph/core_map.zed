@@ -19,6 +19,15 @@ import ds.id.{fill_ints, set_int};
 
 import zir.arr.{get_int};
 
+/// Open-addressed slot state tags.
+local SLOT_STATE = { #empty -> 0, #occupied -> 1, #tombstone -> 2 };
+
+/// Packed probe-put outcome tags.
+local PUT_KIND = { #fresh -> 0, #update -> 1, #reuseTombstone -> 2 };
+
+/// Packing radix for `(slot_idx * PUT_PACK_RADIX) + PUT_KIND[...]`.
+local PUT_PACK_RADIX = 4;
+
 /// Open-addressed linear-probing map from canonical `ENode` to an integer pair `(val_a, val_b)`.
 ///
 /// Slot [states] encoding: `0 = Empty`, `1 = Occupied`, `2 = Tombstone`.
@@ -123,9 +132,9 @@ enmap_get(m: ENodeMap, key: ENode) -> ENodeMapHit {
     initial done = false;
     while !done;
     st = get_int(m.states, idx, 0);
-    if st == 0 {
+    if st == SLOT_STATE[#empty] {
       done' = true;
-    } else if st == 1 {
+    } else if st == SLOT_STATE[#occupied] {
       k = m.keys[idx] else #outOfBounds -> enode_empty();
       if enode_eq(k, key) {
         found' = true;
@@ -159,17 +168,19 @@ local enmap_put_raw(m: ENodeMap, key: ENode, va: int, vb: int) -> ENodeMap {
   packed = loop {
     initial idx = start;
     initial first_tomb = -1;
-    initial .res = start * 4;
+    initial .res = start * PUT_PACK_RADIX;
     initial done = false;
     while !done;
     st = get_int(m.states, idx, 0);
-    if st == 0 {
-      res' = if first_tomb >= 0 then first_tomb * 4 + 2 else idx * 4;
+    if st == SLOT_STATE[#empty] {
+      res' = if first_tomb >= 0 then first_tomb * PUT_PACK_RADIX + PUT_KIND[#reuseTombstone] else idx
+        * PUT_PACK_RADIX
+        + PUT_KIND[#fresh];
       done' = true;
-    } else if st == 1 {
+    } else if st == SLOT_STATE[#occupied] {
       k = m.keys[idx] else #outOfBounds -> enode_empty();
       if enode_eq(k, key) {
-        res' = idx * 4 + 1;
+        res' = idx * PUT_PACK_RADIX + PUT_KIND[#update];
         done' = true;
       } else {
         idx' = bitAnd(idx + 1, mask);
@@ -181,8 +192,8 @@ local enmap_put_raw(m: ENodeMap, key: ENode, va: int, vb: int) -> ENodeMap {
       idx' = bitAnd(idx + 1, mask);
     };
   }.res;
-  target = packed div 4;
-  kind = packed mod 4;
+  target = packed div PUT_PACK_RADIX;
+  kind = packed mod PUT_PACK_RADIX;
   old_len = m.len;
   old_tombs = m.tombstones;
   k0 = m.keys;
@@ -192,9 +203,9 @@ local enmap_put_raw(m: ENodeMap, key: ENode, va: int, vb: int) -> ENodeMap {
   k2 = enode_arr_set(k0, target, key);
   a2 = set_int(a0, target, va);
   b2 = set_int(b0, target, vb);
-  s2 = set_int(s0, target, 1);
-  len2 = if kind == 1 then old_len else old_len + 1;
-  tombs2 = if kind == 2 then old_tombs - 1 else old_tombs;
+  s2 = set_int(s0, target, SLOT_STATE[#occupied]);
+  len2 = if kind == PUT_KIND[#update] then old_len else old_len + 1;
+  tombs2 = if kind == PUT_KIND[#reuseTombstone] then old_tombs - 1 else old_tombs;
   ENodeMap(keys: k2, val_a: a2, val_b: b2, states: s2, len: len2, tombstones: tombs2)
 }
 
@@ -216,19 +227,19 @@ local enmap_rehash(m: ENodeMap, new_cap: int) -> ENodeMap {
     initial .ss = fill_ints(new_cap, 0);
     initial .cnt = 0;
     while i < m.states.len;
-    if get_int(m.states, i, 0) == 1 {
+    if get_int(m.states, i, 0) == SLOT_STATE[#occupied] {
       k = m.keys[i] else #outOfBounds -> enode_empty();
       va = get_int(m.val_a, i, 0);
       vb = get_int(m.val_b, i, 0);
       slot = loop {
         initial .idx = bitAnd(enode_hash_key(k), mask);
-        while get_int(ss, idx, 0) != 0;
+        while get_int(ss, idx, 0) != SLOT_STATE[#empty];
         idx' = bitAnd(idx + 1, mask);
       }.idx;
       ks' = enode_arr_set(ks, slot, k);
       vas' = set_int(vas, slot, va);
       vbs' = set_int(vbs, slot, vb);
-      ss' = set_int(ss, slot, 1);
+      ss' = set_int(ss, slot, SLOT_STATE[#occupied]);
       cnt' = cnt + 1;
     };
   };
@@ -275,9 +286,9 @@ enmap_remove(m: ENodeMap, key: ENode) -> ENodeMap {
     initial done = false;
     while !done;
     st = get_int(m.states, idx, 0);
-    if st == 0 {
+    if st == SLOT_STATE[#empty] {
       done' = true;
-    } else if st == 1 {
+    } else if st == SLOT_STATE[#occupied] {
       k = m.keys[idx] else #outOfBounds -> enode_empty();
       if enode_eq(k, key) {
         found' = idx;
@@ -296,7 +307,7 @@ enmap_remove(m: ENodeMap, key: ENode) -> ENodeMap {
     a0 = m.val_a;
     b0 = m.val_b;
     s0 = m.states;
-    s2 = set_int(s0, hit, 2);
+    s2 = set_int(s0, hit, SLOT_STATE[#tombstone]);
     k2 = enode_arr_set(k0, hit, enode_empty());
     ENodeMap(keys: k2, val_a: a0, val_b: b0, states: s2, len: old_len - 1, tombstones: old_tombs + 1)
   }

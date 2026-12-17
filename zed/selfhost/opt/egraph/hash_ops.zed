@@ -20,28 +20,37 @@ import hash.hasher.{Hasher, hasher_with_domain};
 
 import num.int.{int_to_zed};
 
-import opt.egraph.analysis.{ConstLattice, EClassData, eclass_data_empty};
+import opt.egraph.analysis.{CL_TAG, ConstLattice, EClassData, eclass_data_empty};
 
 import opt.egraph.core.{EGraph};
 
-import opt.egraph.node.{ENode, enode_empty};
+import opt.egraph.node.{ENODE_TAG, ENode, enode_empty};
 
 import zir.arr.{get_int};
 
 /// Framed BLAKE3 domain separation tag for canonical e-graph digests (`"zed.opt.egraph.v1"`).
 egraph_hash_domain() -> Utf8String = "zed.opt.egraph.v1";
 
+/// Total singleton-key discriminant map for e-graph BLAKE3 domain tags.
+HASH_TAG = { #node -> 16, #class -> 32, #cyclicSeed -> 33, #graph -> 48 };
+
+/// Fixed arity (`3`) written for `ENode::CtSelect` during canonical hashing.
+local CT_SELECT_ARITY = 3;
+
+/// Sub-tags for canonical integer hashing (`0=inline i64`, `1=decimal BigInt`).
+local INT_HASH_TAG = { #inlineI64 -> 0, #bigIntDecimal -> 1 };
+
 /// Framed BLAKE3 tag for an interned e-node (`0x10`).
-tag_node() -> int = 16;
+tag_node() -> int = HASH_TAG[#node];
 
 /// Framed BLAKE3 tag for a canonical e-class (`0x20`).
-tag_class() -> int = 32;
+tag_class() -> int = HASH_TAG[#class];
 
 /// Framed BLAKE3 tag for a cyclic SCC seed (`0x21`).
-tag_cyclic_seed() -> int = 33;
+tag_cyclic_seed() -> int = HASH_TAG[#cyclicSeed];
 
 /// Framed BLAKE3 tag for the whole e-graph digest (`0x30`).
-tag_graph() -> int = 48;
+tag_graph() -> int = HASH_TAG[#graph];
 
 // --- Iterative Digest Array Sorting & Deduplication ---
 
@@ -181,8 +190,8 @@ hasher_write_digest_slice(h: Hasher, ds: [Digest]) -> Hasher {
 hash_int_canon(h: Hasher, v: int) -> Hasher {
   i64_min = 0 - shl(1, 63);
   i64_max = shl(1, 63) - 1;
-  if v >= i64_min && v <= i64_max { h.write_tag(0).write_i64(v) } else {
-    h.write_tag(1).write_str(int_to_str(v))
+  if v >= i64_min && v <= i64_max { h.write_tag(INT_HASH_TAG[#inlineI64]).write_i64(v) } else {
+    h.write_tag(INT_HASH_TAG[#bigIntDecimal]).write_str(int_to_str(v))
   }
 }
 
@@ -198,15 +207,18 @@ hash_node_local(h: Hasher, node: ENode) -> Hasher {
   h.write_variant(
     node.tag,
     h1 -> {
-      if node.tag == 1 { hash_int_canon(h1, node.i_val) } else if node.tag == 2 {
+      if node.tag == ENODE_TAG[#constInt] { hash_int_canon(h1, node.i_val) } else if node.tag
+        == ENODE_TAG[#constRat] {
         hash_int_canon(hash_int_canon(h1, int_to_zed(node.r_val.num)), int_to_zed(node.r_val.den))
-      } else if node.tag == 3 { h1.write_u64(node.i_val) } else if node.tag == 4 {
-        h1.write_u32(node.i_val)
-      } else if node.tag == 5 { h1.write_bool(node.b_val) } else if node.tag == 6 {
-        h1.write_u32(node.op)
-      } else if node.tag == 7 || node.tag == 8 { h1.write_u8(node.op) } else if node.tag == 9 {
+      } else if node.tag == ENODE_TAG[#constF64] { h1.write_u64(node.i_val) } else if node.tag
+        == ENODE_TAG[#constF32] { h1.write_u32(node.i_val) } else if node.tag == ENODE_TAG[#constBool] {
+        h1.write_bool(node.b_val)
+      } else if node.tag == ENODE_TAG[#var] { h1.write_u32(node.op) } else if node.tag == ENODE_TAG[#unary]
+        || node.tag == ENODE_TAG[#binary] { h1.write_u8(node.op) } else if node.tag == ENODE_TAG[#acMulti] {
         h1.write_u8(node.op).write_u64(node.children.len)
-      } else if node.tag == 10 { h1.write_u8(3) } else { h1.write_u32(node.op).write_u64(node.children.len) }
+      } else if node.tag == ENODE_TAG[#ctSelect] { h1.write_u8(CT_SELECT_ARITY) } else {
+        h1.write_u32(node.op).write_u64(node.children.len)
+      }
     },
   )
 }
@@ -223,12 +235,13 @@ hash_const_lattice(h: Hasher, cl: ConstLattice) -> Hasher {
   h.write_variant(
     cl.tag,
     h1 -> {
-      if cl.tag == 0 || cl.tag == 6 { h1 } else if cl.tag == 1 { hash_int_canon(h1, cl.i_val) } else if cl.tag
-        == 2 {
+      if cl.tag == CL_TAG[#unknown] || cl.tag == CL_TAG[#conflict] { h1 } else if cl.tag == CL_TAG[#int] {
+        hash_int_canon(h1, cl.i_val)
+      } else if cl.tag == CL_TAG[#rat] {
         hash_int_canon(hash_int_canon(h1, int_to_zed(cl.r_val.num)), int_to_zed(cl.r_val.den))
-      } else if cl.tag == 3 { h1.write_u64(cl.i_val) } else if cl.tag == 4 { h1.write_u32(cl.i_val) } else {
-        h1.write_bool(cl.b_val)
-      }
+      } else if cl.tag == CL_TAG[#f64] { h1.write_u64(cl.i_val) } else if cl.tag == CL_TAG[#f32] {
+        h1.write_u32(cl.i_val)
+      } else { h1.write_bool(cl.b_val) }
     },
   )
 }
@@ -296,7 +309,7 @@ hash_class(eg: EGraph, root_to_dense: [int], digests: [Digest], root: int) -> Di
       dense = get_int(root_to_dense, c_root, 0);
       cs' = cs.push(digests[dense] else #outOfBounds -> digest_zero());
     }.cs;
-    c_ds = if nd.tag == 9 then digest_sort(c_raw) else c_raw;
+    c_ds = if nd.tag == ENODE_TAG[#acMulti] then digest_sort(c_raw) else c_raw;
     out' = out.push(hasher_write_digest_slice(h0, c_ds).finish);
   }.out;
   finalize_class_hash(tag_class(), data, digest_dedup_sorted(digest_sort(ds)))
