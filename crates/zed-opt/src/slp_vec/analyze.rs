@@ -28,13 +28,13 @@ pub(super) struct PlanAcc {
     pub(super) rejected_cryptosafe: usize,
 }
 
-struct CandPack {
-    topo_depth: u32,
-    op: SlpOp,
-    elem: SimdElemKind,
-    lanes: usize,
-    nodes: Vec<NodeId>,
-    outputs: Vec<ValueId>,
+pub(super) struct CandPack {
+    pub(super) topo_depth: u32,
+    pub(super) op: SlpOp,
+    pub(super) elem: SimdElemKind,
+    pub(super) lanes: usize,
+    pub(super) nodes: Vec<NodeId>,
+    pub(super) outputs: Vec<ValueId>,
 }
 
 fn propagate_secret(
@@ -55,7 +55,7 @@ fn propagate_secret(
             .node_inputs(nid)
             .is_some_and(|ins| ins.iter().any(|iv| tainted.contains(iv)));
         if !secret_in {
-            visit_nested_uses(module, nid, &mut work, |iv| {
+            super::mem::visit_nested_uses(module, nid, &mut work, |iv| {
                 if tainted.contains(&iv) {
                     secret_in = true;
                 }
@@ -219,7 +219,13 @@ pub(super) fn plan_region_slp(
         );
     }
     keys.sort_unstable();
-    let cands = build_cand_packs(cfg, &keys, &mut buckets, acc);
+    let mut cands = super::mem::collect_vec_load_cands(
+        module, reg, &depths, cfg, reg_crypto, &secret, non_affine, acc,
+    );
+    cands.extend(build_cand_packs(cfg, &keys, &mut buckets, acc));
+    cands.extend(super::mem::collect_vec_store_cands(
+        module, reg, &depths, cfg, reg_crypto, &secret, non_affine, acc,
+    ));
     score_and_emit(module, rid, cfg, &cands, acc);
 }
 
@@ -351,7 +357,7 @@ fn score_and_emit(
         for &nid in &reg.nodes {
             if !packed_set.contains(&nid) {
                 scalar_uses.extend(module.node_inputs(nid).unwrap_or(&[]).iter().copied());
-                visit_nested_uses(module, nid, &mut work, |iv| {
+                super::mem::visit_nested_uses(module, nid, &mut work, |iv| {
                     scalar_uses.insert(iv);
                 });
             }
@@ -391,7 +397,12 @@ fn score_one_pack(
 ) -> SlpCostBreakdown {
     let mut insert_cost = 0u32;
     let mut prev_lanes: Option<Vec<ValueId>> = None;
-    for slot in 0..cp.op.arity() {
+    let slot_range = match cp.op {
+        SlpOp::VecLoad => 0..0,
+        SlpOp::VecStore => 2..3,
+        _ => 0..cp.op.arity(),
+    };
+    for slot in slot_range {
         let lanes: Vec<ValueId> = cp
             .nodes
             .iter()
@@ -415,11 +426,14 @@ fn score_one_pack(
         }
         prev_lanes = Some(lanes);
     }
-    let extract_cost = cp
-        .outputs
-        .iter()
-        .filter(|v| scalar_uses.contains(v))
-        .count() as u32;
+    let extract_cost = if cp.op == SlpOp::VecStore {
+        0
+    } else {
+        cp.outputs
+            .iter()
+            .filter(|v| scalar_uses.contains(v))
+            .count() as u32
+    };
     let sc = (cp.lanes as u32).saturating_mul(cp.op.scalar_unit_cost());
     SlpCostBreakdown::new(sc, cp.op.scalar_unit_cost(), insert_cost, extract_cost)
 }
@@ -467,34 +481,6 @@ fn emit_profitable_trees(
         } else {
             acc.rejected_unprofitable += 1;
             acc.skipped_nodes += cp.lanes;
-        }
-    }
-}
-
-fn visit_nested_uses(
-    module: &ZirModule,
-    nid: NodeId,
-    work: &mut Vec<RegionId>,
-    mut on_use: impl FnMut(ValueId),
-) {
-    work.clear();
-    if let Some(node) = module.nodes.get(nid) {
-        super::push_child_regions(module, node.kind, work);
-    }
-    while let Some(crid) = work.pop() {
-        let Some(creg) = module.regions.get(crid) else {
-            continue;
-        };
-        for &rv in &creg.results {
-            on_use(rv);
-        }
-        for &cnid in &creg.nodes {
-            for &iv in module.node_inputs(cnid).unwrap_or(&[]) {
-                on_use(iv);
-            }
-            if let Some(cnode) = module.nodes.get(cnid) {
-                super::push_child_regions(module, cnode.kind, work);
-            }
         }
     }
 }

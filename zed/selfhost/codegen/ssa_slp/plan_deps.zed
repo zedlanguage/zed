@@ -10,7 +10,7 @@ import codegen.s3_core.zir_nav.{s3_node_at, s3_node_ins, s3_push_child_regions, 
 
 import codegen.ssa_slp.{ScheduledPack, SlpCarrier, SlpCgOp, slp_carrier_is_float};
 
-import zir.ir.{ZirModule, zir_intrinsic_of};
+import zir.ir.{ZirModule, zir_const_val, zir_intrinsic_of};
 
 /// Candidate horizontal SIMD pack before profitability and schedule filtering.
 struct RawCand {
@@ -25,7 +25,7 @@ struct RawCand {
 /// Complete planned SLP schedule for one region.
 struct RegionSlpPlan { packs: [ScheduledPack], active_count: int }
 
-/// Constructs a typed empty [RawCand] placeholder for bounds-safe array indexing.
+/// Constructs a default empty [RawCand] sentinel for bounds-safe array indexing.
 empty_raw_cand() -> RawCand {
   ns: [int] = [];
   os: [int] = [];
@@ -36,8 +36,93 @@ empty_raw_cand() -> RawCand {
 /// Returns the operand arity of [op] (`1` for unary `neg`/`abs`/`sqrt`, `2` for binary ops).
 slp_cg_op_arity(op: SlpCgOp) -> int = match op { #neg -> 1, #abs -> 1, #sqrt -> 1, _ -> 2 };
 
-/// Returns the scalar latency/throughput cost proxy of [op].
-slp_cg_op_scalar_cost(op: SlpCgOp) -> int = match op { #div -> 4, #sqrt -> 4, #mul -> 2, _ -> 1 };
+/// Total constant map from [SlpCgOp] to scalar latency/throughput cost units.
+SLP_SCALAR_COST: SlpCgOp -> int = {
+  #add -> 4,
+  #sub -> 4,
+  #mul -> 4,
+  #div -> 14,
+  #sqrt -> 16,
+  #neg -> 2,
+  #abs -> 2,
+  #bitAnd -> 2,
+  #bitOr -> 2,
+  #bitXor -> 2,
+};
+
+/// Contiguous 128-bit `FlatF64`/`FlatI64` vector memory operation (`VecLoad`/`VecStore`).
+type SlpMemOp = #vecLoad | #vecStore;
+
+/// Total constant map from [SlpMemOp] to scalar element memory cost units.
+SLP_MEM_COST: SlpMemOp -> int = { #vecLoad -> 5, #vecStore -> 6 };
+
+/// Canonical base of an array index expression (`Const` or `base + offset`).
+type SlpIndexBase = #constBase | #relBase(int);
+
+/// Returns the scalar latency/throughput cost proxy of [op] (exact Rust parity).
+slp_cg_op_scalar_cost(op: SlpCgOp) -> int = SLP_SCALAR_COST(op);
+
+/// Returns `true` iff a contiguous 128-bit vector load/store on [carrier] is legal.
+slp_mem_op_legal(carrier: SlpCarrier, is_cryptosafe: bool) -> bool {
+  if is_cryptosafe { false } else { match carrier { #f64x2 -> true, #i64x2 -> true, #f32x4 -> false } }
+}
+
+/// Resolves [vid] to an `int` constant value when defined by a ZIR `#const(#int(k))` node.
+local const_int_of(zir: ZirModule, vid: int) -> #none | #some(int) {
+  if vid < 0 || vid >= zir.values.len { #none } else {
+    match s3_vdef_at(zir, vid).origin {
+      #nodeOutput(nid, _) -> if nid >= 0 && nid < zir.nodes.len {
+        match s3_node_at(zir, nid).kind {
+          #constVal(cid) -> match zir_const_val(zir, cid) { #some(#int(k)) -> #some(k), _ -> #none },
+          _ -> #none,
+        }
+      } else { #none },
+      #regionParam(_, _) -> #none,
+    }
+  }
+}
+
+/// Decomposes an array index [vid] into `(SlpIndexBase, offset)` in `O(1)`.
+slp_classify_index(zir: ZirModule, vid: int) -> (SlpIndexBase, int) {
+  match const_int_of(zir, vid) {
+    #some(k) -> (#constBase, k),
+    #none -> if vid >= 0 && vid < zir.values.len {
+      match s3_vdef_at(zir, vid).origin {
+        #nodeOutput(nid, _) -> {
+          ins = s3_node_ins(zir, nid);
+          if ins.len == 2 {
+            a = ins[0] else #outOfBounds -> -1;
+            b = ins[1] else #outOfBounds -> -1;
+            match s3_node_at(zir, nid).kind {
+              #prim(#add) -> match const_int_of(zir, b) {
+                #some(k) -> (#relBase(a), k),
+                #none -> match const_int_of(zir, a) {
+                  #some(k) -> (#relBase(b), k),
+                  #none -> (#relBase(vid), 0),
+                },
+              },
+              #prim(#sub) -> match const_int_of(zir, b) {
+                #some(k) -> (#relBase(a), 0 - k),
+                #none -> (#relBase(vid), 0),
+              },
+              _ -> (#relBase(vid), 0),
+            }
+          } else { (#relBase(vid), 0) }
+        },
+        #regionParam(_, _) -> (#relBase(vid), 0),
+      }
+    } else { (#relBase(vid), 0) },
+  }
+}
+
+/// Returns `true` iff `(b0, o0)` and `(b1, o1)` are statically consecutive indices (`o1 == o0 + 1`).
+slp_indices_consecutive(b0: SlpIndexBase, o0: int, b1: SlpIndexBase, o1: int) -> bool {
+  same_base = match b0 {
+    #constBase -> match b1 { #constBase -> o0 >= 0, _ -> false },
+    #relBase(r0) -> match b1 { #relBase(r1) -> r0 == r1, _ -> false },
+  };
+  same_base && o1 == o0 + 1
+}
 
 /// Classifies ZIR node [nid] with output representation [repr] into `(SlpCgOp, SlpCarrier)`.
 classify_cg_node(zir: ZirModule, nid: int, repr: ValRepr) -> #none | #some((SlpCgOp, SlpCarrier)) {
@@ -225,3 +310,21 @@ slp_node_depends_on(
   };
   walk.hit
 }
+
+/// Self-test verifying scalar cost map, memory legality, and consecutive index detection.
+slp_plan_deps_self_test() -> bool {
+  ok_cost = slp_cg_op_scalar_cost(#add) == 4
+    && slp_cg_op_scalar_cost(#div) == 14
+    && slp_cg_op_scalar_cost(#sqrt) == 16
+    && SLP_MEM_COST(#vecLoad) == 5
+    && SLP_MEM_COST(#vecStore) == 6;
+  ok_mem = slp_mem_op_legal(#f64x2, false)
+    && slp_mem_op_legal(#i64x2, false)
+    && !slp_mem_op_legal(#f64x2, true)
+    && !slp_mem_op_legal(#f32x4, false);
+  ok_idx = slp_indices_consecutive(#constBase, 0, #constBase, 1)
+    && !slp_indices_consecutive(#constBase, -1, #constBase, 0)
+    && slp_indices_consecutive(#relBase(7), 2, #relBase(7), 3)
+    && !slp_indices_consecutive(#relBase(7), 2, #relBase(8), 3);
+  ok_cost && ok_mem && ok_idx
+} test { slp_plan_deps_self_test() -> true }

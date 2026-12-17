@@ -32,6 +32,7 @@ pub(super) struct RawCand {
     pub(super) nodes: Vec<NodeId>,
     pub(super) outputs: Vec<ValueId>,
     pub(super) inputs: Vec<Vec<ValueId>>,
+    pub(super) elide_bounds: bool,
 }
 
 fn classify_cg_node(zir: &ZirModule, nid: NodeId, repr: ValRepr) -> Option<(SlpCgOp, SlpCarrier)> {
@@ -211,9 +212,12 @@ pub(crate) fn build_region_slp_plan<M: Module>(
     }
     let reg_crypto = mctx.slp.crypto_regions.contains(&rid);
     let (pos_map, depths) = compute_depths_and_pos(mctx.zir, mctx.opt, rid, node_order);
-    let cands = collect_cands(
+    let arith = collect_cands(
         mctx, rid, node_order, tail_nid, reg_crypto, &pos_map, &depths,
     );
+    let mem =
+        super::mem::collect_cg_mem_cands(mctx, rid, node_order, tail_nid, reg_crypto, &depths);
+    let cands = super::schedule::dedup_mem_vs_arith(arith, mem);
     if cands.is_empty() {
         return RegionSlpPlan::default();
     }
@@ -310,6 +314,7 @@ fn make_cand(
         nodes,
         outputs,
         inputs,
+        elide_bounds: false,
     }
 }
 
@@ -373,6 +378,49 @@ fn chunk_cands(
     cands
 }
 
+fn score_cand_and_union(
+    zir: &ZirModule,
+    cands: &[RawCand],
+    ci: usize,
+    c: &RawCand,
+    val_to_cand: &FastHashMap<ValueId, (usize, usize)>,
+    scalar_uses: &FastHashSet<ValueId>,
+    parent: &mut [usize],
+) -> (u32, u32) {
+    let mut ins_cost = 0u32;
+    let slot_range = match c.op {
+        SlpCgOp::VecLoad => 0..0,
+        SlpCgOp::VecStore => 2..3,
+        _ => 0..c.inputs.len(),
+    };
+    for slot in slot_range {
+        let lanes = &c.inputs[slot];
+        if slot > 0 && c.op != SlpCgOp::VecStore && c.inputs[slot - 1] == *lanes {
+            continue;
+        }
+        if let Some(p) = same_pack_lanes(lanes, val_to_cand)
+            && c.topo_depth.saturating_sub(cands[p].topo_depth) <= MAX_TREE_SPAN
+        {
+            uf_union(parent, ci, p);
+        } else if lanes.windows(2).all(|w| w[0] == w[1])
+            || lanes
+                .iter()
+                .all(|&iv| resolve_const_bits(zir, iv, c.carrier).is_some())
+        {
+            ins_cost += 1;
+        } else {
+            ins_cost += lanes.len() as u32;
+        }
+    }
+    let ext_cost = if c.op == SlpCgOp::VecStore {
+        0
+    } else {
+        c.outputs.iter().filter(|v| scalar_uses.contains(v)).count() as u32
+    };
+    let sc = (c.carrier.lanes() as u32) * c.op.scalar_cost();
+    (sc, c.op.scalar_cost() + ins_cost + ext_cost)
+}
+
 fn schedule_profitable_cands(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
@@ -384,8 +432,10 @@ fn schedule_profitable_cands(
     let mut val_to_cand: FastHashMap<ValueId, (usize, usize)> = FastHashMap::default();
     let mut cand_nodes: FastHashSet<NodeId> = FastHashSet::default();
     for (ci, c) in cands.iter().enumerate() {
-        for (li, &v) in c.outputs.iter().enumerate() {
-            val_to_cand.insert(v, (ci, li));
+        if c.op != SlpCgOp::VecStore {
+            for (li, &v) in c.outputs.iter().enumerate() {
+                val_to_cand.insert(v, (ci, li));
+            }
         }
         cand_nodes.extend(c.nodes.iter().copied());
     }
@@ -402,32 +452,13 @@ fn schedule_profitable_cands(
     }
     let mut parent: Vec<usize> = (0..cands.len()).collect();
     let mut sums: FastHashMap<usize, (u32, u32)> = FastHashMap::default();
-    let mut per_cand = Vec::with_capacity(cands.len());
-    for (ci, c) in cands.iter().enumerate() {
-        let mut ins_cost = 0u32;
-        for (slot, lanes) in c.inputs.iter().enumerate() {
-            if slot > 0 && c.inputs[slot - 1] == *lanes {
-                continue;
-            }
-            if let Some(p) = same_pack_lanes(lanes, &val_to_cand)
-                && c.topo_depth.saturating_sub(cands[p].topo_depth) <= MAX_TREE_SPAN
-            {
-                uf_union(&mut parent, ci, p);
-            } else if lanes.windows(2).all(|w| w[0] == w[1])
-                || lanes
-                    .iter()
-                    .all(|&iv| resolve_const_bits(zir, iv, c.carrier).is_some())
-            {
-                ins_cost += 1;
-            } else {
-                ins_cost += lanes.len() as u32;
-            }
-        }
-        let ext_cost = c.outputs.iter().filter(|v| scalar_uses.contains(v)).count() as u32;
-        let sc = (c.carrier.lanes() as u32) * c.op.scalar_cost();
-        let vc = c.op.scalar_cost() + ins_cost + ext_cost;
-        per_cand.push((sc, vc));
-    }
+    let per_cand: Vec<(u32, u32)> = cands
+        .iter()
+        .enumerate()
+        .map(|(ci, c)| {
+            score_cand_and_union(zir, cands, ci, c, &val_to_cand, &scalar_uses, &mut parent)
+        })
+        .collect();
     for (ci, &(sc, vc)) in per_cand.iter().enumerate() {
         let e = sums.entry(uf_find(&mut parent, ci)).or_insert((0, 0));
         e.0 += sc;

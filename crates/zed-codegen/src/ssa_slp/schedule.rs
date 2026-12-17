@@ -9,7 +9,7 @@ use zed_zir::{NodeId, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::proof_opts::ModuleOptPlan;
 
 use super::plan::{RawCand, visit_node_uses};
-use super::{RegionSlpPlan, ScheduledPack, resolve_const_bits, same_pack_lanes};
+use super::{RegionSlpPlan, ScheduledPack, SlpCgOp, resolve_const_bits, same_pack_lanes};
 
 struct StepMaps {
     val_to_act: FastHashMap<ValueId, usize>,
@@ -150,6 +150,44 @@ pub(super) fn resolve_schedule(
     }
 }
 
+fn collect_needs_extract(
+    zir: &ZirModule,
+    opt: &ModuleOptPlan,
+    rid: RegionId,
+    cands: &[RawCand],
+    active: &[bool],
+    val_to_act: &FastHashMap<ValueId, (usize, usize)>,
+    act_nodes: &FastHashSet<NodeId>,
+) -> FastHashSet<ValueId> {
+    let mut needs_extract: FastHashSet<ValueId> = FastHashSet::default();
+    if let Some(reg) = zir.regions.get(rid) {
+        needs_extract.extend(reg.results.iter().copied());
+        for &nid in &reg.nodes {
+            if !act_nodes.contains(&nid) {
+                visit_node_uses(zir, opt, nid, |iv| {
+                    needs_extract.insert(iv);
+                });
+            }
+        }
+    }
+    for (ci, c) in cands.iter().enumerate() {
+        if !active[ci] {
+            continue;
+        }
+        for (slot, lanes) in c.inputs.iter().enumerate() {
+            let is_vec_slot = match c.op {
+                SlpCgOp::VecLoad => false,
+                SlpCgOp::VecStore => slot == 2,
+                _ => true,
+            };
+            if !is_vec_slot || same_pack_lanes(lanes, val_to_act).is_none() {
+                needs_extract.extend(lanes.iter().copied());
+            }
+        }
+    }
+    needs_extract
+}
+
 /// Materializes the final [`RegionSlpPlan`] in pack-DAG topological order with exact `extract_mask`.
 #[expect(clippy::too_many_arguments, reason = "internal schedule materializer")]
 pub(super) fn materialize_plan(
@@ -170,42 +208,33 @@ pub(super) fn materialize_plan(
     let mut act_nodes: FastHashSet<NodeId> = FastHashSet::default();
     for (ci, c) in cands.iter().enumerate() {
         if active[ci] {
-            for (li, &v) in c.outputs.iter().enumerate() {
-                val_to_act.insert(v, (ci, li));
+            if c.op != SlpCgOp::VecStore {
+                for (li, &v) in c.outputs.iter().enumerate() {
+                    val_to_act.insert(v, (ci, li));
+                }
             }
             act_nodes.extend(c.nodes.iter().copied());
         }
     }
-    let mut needs_extract: FastHashSet<ValueId> = FastHashSet::default();
-    if let Some(reg) = zir.regions.get(rid) {
-        needs_extract.extend(reg.results.iter().copied());
-        for &nid in &reg.nodes {
-            if !act_nodes.contains(&nid) {
-                visit_node_uses(zir, opt, nid, |iv| {
-                    needs_extract.insert(iv);
-                });
-            }
-        }
-    }
-    for (ci, c) in cands.iter().enumerate() {
-        if active[ci] {
-            for lanes in &c.inputs {
-                if same_pack_lanes(lanes, &val_to_act).is_none() {
-                    needs_extract.extend(lanes.iter().copied());
-                }
-            }
-        }
-    }
+    let needs_extract =
+        collect_needs_extract(zir, opt, rid, cands, active, &val_to_act, &act_nodes);
     for &ci in topo_order {
         let c = &cands[ci];
         let pid = plan.packs.len();
         let mut extract_mask = 0u8;
-        for (li, &vid) in c.outputs.iter().enumerate() {
-            plan.val_to_pack.insert(vid, (pid, li));
-            if needs_extract.contains(&vid) {
-                extract_mask |= 1u8 << li;
+        if c.op != SlpCgOp::VecStore {
+            for (li, &vid) in c.outputs.iter().enumerate() {
+                plan.val_to_pack.insert(vid, (pid, li));
+                if needs_extract.contains(&vid) {
+                    extract_mask |= 1u8 << li;
+                }
             }
         }
+        let mem_nodes = if c.op == SlpCgOp::VecStore && c.nodes.len() == 2 {
+            Some([c.nodes[0], c.nodes[1]])
+        } else {
+            None
+        };
         plan.packed_nodes.extend(c.nodes.iter().copied());
         plan.by_pos[emit_pos[ci]].push(pid);
         plan.packs.push(ScheduledPack {
@@ -214,9 +243,57 @@ pub(super) fn materialize_plan(
             inputs: c.inputs.clone(),
             outputs: c.outputs.clone(),
             extract_mask,
+            elide_bounds: c.elide_bounds,
+            mem_nodes,
         });
     }
     plan
+}
+
+/// Collects every region reachable from any `@cryptosafe` function in `zir`.
+pub(crate) fn collect_cryptosafe_regions(zir: &ZirModule) -> FastHashSet<RegionId> {
+    let mut out = FastHashSet::default();
+    let mut stack = Vec::new();
+    for &fid in &zir.cryptosafe_funcs {
+        if let Some(fdef) = zir.funcs.get(fid) {
+            stack.push(fdef.body);
+        }
+    }
+    while let Some(rid) = stack.pop() {
+        if out.insert(rid)
+            && let Some(reg) = zir.regions.get(rid)
+        {
+            for &nid in &reg.nodes {
+                if let Some(node) = zir.nodes.get(nid) {
+                    if let zed_zir::NodeKind::Lambda { body, .. } = node.kind {
+                        stack.push(body);
+                    } else {
+                        crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Checks if a region's `VecLoad`/`VecStore` packs do not interfere with other packed nodes.
+pub(super) fn dedup_mem_vs_arith(arith: Vec<RawCand>, mem: Vec<RawCand>) -> Vec<RawCand> {
+    let mut used: FastHashSet<NodeId> = FastHashSet::default();
+    let mut out = Vec::with_capacity(arith.len() + mem.len());
+    for c in mem {
+        if c.nodes.iter().all(|n| !used.contains(n)) {
+            used.extend(c.nodes.iter().copied());
+            out.push(c);
+        }
+    }
+    for c in arith {
+        if c.nodes.iter().all(|n| !used.contains(n)) {
+            used.extend(c.nodes.iter().copied());
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

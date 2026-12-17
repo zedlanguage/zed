@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod mem;
 mod plan;
 mod schedule;
 
@@ -40,6 +41,8 @@ pub(super) enum SlpCgOp {
     BitAnd,
     BitOr,
     BitXor,
+    VecLoad,
+    VecStore,
 }
 
 impl SlpCgOp {
@@ -53,7 +56,9 @@ impl SlpCgOp {
             | Self::Div
             | Self::BitAnd
             | Self::BitOr
-            | Self::BitXor => 2,
+            | Self::BitXor
+            | Self::VecLoad => 2,
+            Self::VecStore => 3,
         }
     }
 
@@ -64,6 +69,8 @@ impl SlpCgOp {
             Self::Div => 14,
             Self::Sqrt => 16,
             Self::Neg | Self::Abs | Self::BitAnd | Self::BitOr | Self::BitXor => 2,
+            Self::VecLoad => 5,
+            Self::VecStore => 6,
         }
     }
 
@@ -159,6 +166,8 @@ pub(super) struct ScheduledPack {
     pub(super) inputs: Vec<Vec<ValueId>>,
     pub(super) outputs: Vec<ValueId>,
     pub(super) extract_mask: u8,
+    pub(super) elide_bounds: bool,
+    pub(super) mem_nodes: Option<[NodeId; 2]>,
 }
 
 /// Per-region horizontal SLP schedule consumed by [`crate::ssa_lower::lower_region_outcome`].
@@ -184,32 +193,7 @@ pub(crate) struct RegionSlpState {
     live_vecs: FastHashMap<usize, Value>,
 }
 
-/// Collects every region reachable from any `@cryptosafe` function in `zir`.
-pub(crate) fn collect_cryptosafe_regions(zir: &ZirModule) -> FastHashSet<RegionId> {
-    let mut out = FastHashSet::default();
-    let mut stack = Vec::new();
-    for &fid in &zir.cryptosafe_funcs {
-        if let Some(fdef) = zir.funcs.get(fid) {
-            stack.push(fdef.body);
-        }
-    }
-    while let Some(rid) = stack.pop() {
-        if out.insert(rid)
-            && let Some(reg) = zir.regions.get(rid)
-        {
-            for &nid in &reg.nodes {
-                if let Some(node) = zir.nodes.get(nid) {
-                    if let zed_zir::NodeKind::Lambda { body, .. } = node.kind {
-                        stack.push(body);
-                    } else {
-                        crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
+pub(crate) use schedule::collect_cryptosafe_regions;
 
 pub(super) fn same_pack_lanes(
     lanes: &[ValueId],
@@ -276,7 +260,7 @@ fn emit_const_vec<M: Module>(
     Some(fl.builder.ins().vconst(carrier.vec_ty(), handle))
 }
 
-fn resolve_lane_ssa<M: Module>(
+pub(super) fn resolve_lane_ssa<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     carrier: SlpCarrier,
     vid: ValueId,
@@ -294,7 +278,7 @@ fn resolve_lane_ssa<M: Module>(
     }
 }
 
-fn assemble_operand_vec<M: Module>(
+pub(super) fn assemble_operand_vec<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     plan: &RegionSlpPlan,
     state: &RegionSlpState,
@@ -324,6 +308,24 @@ fn assemble_operand_vec<M: Module>(
     Some(vec_val)
 }
 
+fn emit_pack_extracts<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    pack: &ScheduledPack,
+    res_vec: Value,
+) {
+    for (li, &ovid) in pack.outputs.iter().enumerate() {
+        if (pack.extract_mask & (1u8 << li)) != 0 {
+            let lane = fl.builder.ins().extractlane(res_vec, li as u8);
+            let ssa = match pack.carrier.repr() {
+                ValRepr::UnboxedF64 => SsaVal::F64(lane),
+                ValRepr::UnboxedF32 => SsaVal::F32(lane),
+                _ => SsaVal::I64(lane),
+            };
+            fl.set_val(ovid, ssa);
+        }
+    }
+}
+
 /// Emits every 128-bit SIMD SLP pack scheduled at `pos` in `node_order`.
 pub(crate) fn emit_scheduled_slp_packs<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -336,6 +338,21 @@ pub(crate) fn emit_scheduled_slp_packs<M: Module>(
     };
     for &pid in pids {
         let pack = &plan.packs[pid];
+        if pack.op == SlpCgOp::VecStore {
+            if mem::emit_vec_store_pack(fl, plan, state, pack).is_some() {
+                fl.mctx.slp.packs_lowered += 1;
+            }
+            continue;
+        }
+        if pack.op == SlpCgOp::VecLoad {
+            let Some(res_vec) = mem::emit_vec_load_pack(fl, pack) else {
+                continue;
+            };
+            state.live_vecs.insert(pid, res_vec);
+            emit_pack_extracts(fl, pack, res_vec);
+            fl.mctx.slp.packs_lowered += 1;
+            continue;
+        }
         let mut op_vecs = Vec::with_capacity(pack.inputs.len());
         for (slot, lanes) in pack.inputs.iter().enumerate() {
             if slot > 0 && pack.inputs[slot - 1] == *lanes {
@@ -365,17 +382,7 @@ pub(crate) fn emit_scheduled_slp_packs<M: Module>(
             _ => continue,
         };
         state.live_vecs.insert(pid, res_vec);
-        for (li, &ovid) in pack.outputs.iter().enumerate() {
-            if (pack.extract_mask & (1u8 << li)) != 0 {
-                let lane = fl.builder.ins().extractlane(res_vec, li as u8);
-                let ssa = match pack.carrier.repr() {
-                    ValRepr::UnboxedF64 => SsaVal::F64(lane),
-                    ValRepr::UnboxedF32 => SsaVal::F32(lane),
-                    _ => SsaVal::I64(lane),
-                };
-                fl.set_val(ovid, ssa);
-            }
-        }
+        emit_pack_extracts(fl, pack, res_vec);
         fl.mctx.slp.packs_lowered += 1;
     }
 }

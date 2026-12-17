@@ -28,6 +28,8 @@ import codegen.ssa_slp.plan_deps.{
   empty_raw_cand,
   slp_cg_op_arity,
   slp_cg_op_scalar_cost,
+  slp_indices_consecutive,
+  slp_mem_op_legal,
 };
 
 import zir.ir.{ZirModule, zir_edge_fact};
@@ -37,8 +39,8 @@ import zir.rc_model.{ModuleRcPlan, rc_plan_node};
 /// Maximum horizontal SLP tree depth span (`O(V + E)` bound).
 local MAX_TREE_SPAN = 16;
 
-/// Maps [op] to a small stable integer key for bucket grouping.
-local slp_op_key(op: SlpCgOp) -> int = match op {
+/// Total constant map from [SlpCgOp] to bucket grouping key.
+local SLP_OP_KEY: SlpCgOp -> int = {
   #add -> 0,
   #sub -> 1,
   #mul -> 2,
@@ -51,8 +53,14 @@ local slp_op_key(op: SlpCgOp) -> int = match op {
   #bitXor -> 9,
 };
 
+/// Total constant map from [SlpCarrier] to bucket grouping key (`0..3`).
+local SLP_CARRIER_KEY: SlpCarrier -> int = { #f64x2 -> 0, #f32x4 -> 1, #i64x2 -> 2 };
+
+/// Maps [op] to a small stable integer key for bucket grouping.
+local slp_op_key(op: SlpCgOp) -> int = SLP_OP_KEY(op);
+
 /// Maps [carrier] to a small stable integer key (`0..3`).
-local slp_carrier_key(carrier: SlpCarrier) -> int = match carrier { #f64x2 -> 0, #f32x4 -> 1, #i64x2 -> 2 };
+local slp_carrier_key(carrier: SlpCarrier) -> int = SLP_CARRIER_KEY(carrier);
 
 /// Encodes `(depth, op, carrier)` into a single sortable integer bucket key.
 local encode_bucket_key(depth: int, op: SlpCgOp, carrier: SlpCarrier) -> int = depth * 64
@@ -456,3 +464,15 @@ local schedule_profitable_cands(
 /// Returns `true` when [op] is eligible for cross-depth leftover pairing on 2-lane carriers.
 slp_can_pair_leftover(op: SlpCgOp, carrier: SlpCarrier) -> bool = slp_cg_op_is_var_latency(op)
   && slp_carrier_lanes(carrier) == 2;
+
+/// Returns `true` when two `FlatF64`/`FlatI64` array loads or stores can fuse into a 128-bit pack.
+slp_can_fuse_flat_mem_pair(carrier: SlpCarrier, is_cryptosafe: bool, arr_eq: bool, o0: int, o1: int) -> bool {
+  arr_eq
+    && slp_mem_op_legal(carrier, is_cryptosafe)
+    && slp_indices_consecutive(#constBase, o0, #constBase, o1)
+} test {
+  slp_can_fuse_flat_mem_pair(#f64x2, false, true, 0, 1) -> true,
+  slp_can_fuse_flat_mem_pair(#f64x2, true, true, 0, 1) -> false,
+  slp_can_fuse_flat_mem_pair(#i64x2, false, true, 2, 3) -> true,
+  slp_can_fuse_flat_mem_pair(#f64x2, false, true, 0, 2) -> false,
+}

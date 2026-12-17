@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 mod analyze;
+mod mem;
 
 use zed_hash::{FastHashSet, Hasher};
 use zed_num::Int;
@@ -62,6 +63,10 @@ pub enum SlpOp {
     BitOr,
     /// Bitwise XOR on machine-word `i64`.
     BitXor,
+    /// Contiguous 2-lane `FlatF64`/`FlatI64` element vector load.
+    VecLoad,
+    /// Contiguous 2-lane `FlatF64`/`FlatI64` element vector store.
+    VecStore,
 }
 
 impl SlpOp {
@@ -77,7 +82,9 @@ impl SlpOp {
             | Self::Div
             | Self::BitAnd
             | Self::BitOr
-            | Self::BitXor => 2,
+            | Self::BitXor
+            | Self::VecLoad => 2,
+            Self::VecStore => 3,
         }
     }
 
@@ -86,6 +93,13 @@ impl SlpOp {
     #[must_use]
     pub const fn is_var_latency(self) -> bool {
         matches!(self, Self::Div | Self::Sqrt)
+    }
+
+    /// Returns `true` for memory vector ops (`VecLoad`, `VecStore`) banned under `@cryptosafe`.
+    #[inline]
+    #[must_use]
+    pub const fn is_memory(self) -> bool {
+        matches!(self, Self::VecLoad | Self::VecStore)
     }
 
     /// Returns `true` for signed `i64` ops that require static `elide_overflow` proof.
@@ -107,6 +121,8 @@ impl SlpOp {
             Self::Div => 14,
             Self::Sqrt => 16,
             Self::Neg | Self::Abs | Self::BitAnd | Self::BitOr | Self::BitXor => 2,
+            Self::VecLoad => 5,
+            Self::VecStore => 6,
         }
     }
 
@@ -125,6 +141,8 @@ impl SlpOp {
             Self::BitAnd => 8,
             Self::BitOr => 9,
             Self::BitXor => 10,
+            Self::VecLoad => 11,
+            Self::VecStore => 12,
         }
     }
 }
@@ -392,29 +410,27 @@ pub(super) fn i64_proved_no_overflow(
     if out.domain.as_ref().and_then(exact_i64_bounds).is_none() {
         return false;
     }
-    let Some(ins) = module.node_inputs(nid) else {
-        return false;
-    };
     let (lo_lim, hi_lim) = (Int::from(i64::MIN), Int::from(i64::MAX));
-    match (op, ins) {
+    let bin = |a, b, f: fn(&Int, &Int, &Int, &Int, &Int, &Int) -> bool| {
+        i64_bounds_of(module, a)
+            .zip(i64_bounds_of(module, b))
+            .is_some_and(|((al, ah), (bl, bh))| f(&al, &ah, &bl, &bh, &lo_lim, &hi_lim))
+    };
+    match (op, module.node_inputs(nid).unwrap_or(&[])) {
         (SlpOp::Neg | SlpOp::Abs, [a]) => {
             i64_bounds_of(module, *a).is_some_and(|(lo, _)| lo > lo_lim)
         }
-        (SlpOp::Add | SlpOp::Sub | SlpOp::Mul, [a, b]) => {
-            let (Some((al, ah)), Some((bl, bh))) =
-                (i64_bounds_of(module, *a), i64_bounds_of(module, *b))
-            else {
-                return false;
-            };
-            match op {
-                SlpOp::Add => al.add(&bl) >= lo_lim && ah.add(&bh) <= hi_lim,
-                SlpOp::Sub => al.sub(&bh) >= lo_lim && ah.sub(&bl) <= hi_lim,
-                SlpOp::Mul => [al.mul(&bl), al.mul(&bh), ah.mul(&bl), ah.mul(&bh)]
-                    .iter()
-                    .all(|c| *c >= lo_lim && *c <= hi_lim),
-                _ => false,
-            }
-        }
+        (SlpOp::Add, [a, b]) => bin(*a, *b, |al, ah, bl, bh, lo, hi| {
+            al.add(bl) >= *lo && ah.add(bh) <= *hi
+        }),
+        (SlpOp::Sub, [a, b]) => bin(*a, *b, |al, ah, bl, bh, lo, hi| {
+            al.sub(bh) >= *lo && ah.sub(bl) <= *hi
+        }),
+        (SlpOp::Mul, [a, b]) => bin(*a, *b, |al, ah, bl, bh, lo, hi| {
+            [al.mul(bl), al.mul(bh), ah.mul(bl), ah.mul(bh)]
+                .iter()
+                .all(|c| c >= lo && c <= hi)
+        }),
         (SlpOp::BitAnd | SlpOp::BitOr | SlpOp::BitXor, [a, b]) => {
             i64_bounds_of(module, *a).is_some() && i64_bounds_of(module, *b).is_some()
         }
