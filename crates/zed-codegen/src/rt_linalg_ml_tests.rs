@@ -284,3 +284,377 @@ fn rt_linalg_ml_covers_all_guards_and_heap_paths() {
         &[0, 1, 2, 3, 0, 1, 2, 15, 4, 8],
     );
 }
+
+#[expect(
+    unsafe_code,
+    reason = "dummy C-ABI DynLinalgFn returning 0 for rt_linalg bridge tests"
+)]
+extern "C" fn c4_dummy_linalg_ok(
+    _a: *const f64,
+    _b: *const f64,
+    out: *mut f64,
+    _d0: usize,
+    _d1: usize,
+    _d2: usize,
+) -> i64 {
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        if !out.is_null() {
+            *out = 1.0;
+        }
+    }
+    0
+}
+
+extern "C" fn c4_dummy_linalg_sing(
+    _a: *const f64,
+    _b: *const f64,
+    _out: *mut f64,
+    _d0: usize,
+    _d1: usize,
+    _d2: usize,
+) -> i64 {
+    1
+}
+
+#[expect(
+    unsafe_code,
+    reason = "dummy StaticLinalgFn for rt_linalg static gemm test"
+)]
+extern "C" fn c4_dummy_static_gemm(_a: *const f64, _b: *const f64, out: *mut f64) -> i64 {
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        if !out.is_null() {
+            *out = 2.0;
+        }
+    }
+    0
+}
+
+extern "C" fn c4_dummy_swizzle(row: i64, col: i64) -> i64 {
+    row * 2 + col
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test closing all rt_linalg and rt_linalg_buf branches"
+)]
+fn c4_rt_linalg_all_dyn_ops_and_buf_helpers() {
+    use crate::rt_linalg::{op_tag, zed_jit_linalg_dyn_f64, zed_jit_linalg_tiled_gemm_f64};
+    use zed_rt::{RtContext, Word};
+
+    let mut ctx = RtContext::new(64);
+    let at = crate::AtomTable::default();
+    let c = &raw mut ctx;
+    let a = &raw const at;
+    let k_ok = c4_dummy_linalg_ok as *const () as usize;
+    let k_sing = c4_dummy_linalg_sing as *const () as usize;
+    let k_static = c4_dummy_static_gemm as *const () as usize;
+    let k_swiz = c4_dummy_swizzle as *const () as usize;
+    let dim_atom = at.type_mismatch;
+    let sing_atom = at.not_found;
+
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let r2 = (*c)
+            .heap
+            .alloc_flat_f64(&[1.0, 2.0], 2)
+            .unwrap_or(Word::unit());
+        let r3 = (*c)
+            .heap
+            .alloc_flat_f64(&[1.0, 2.0, 3.0], 3)
+            .unwrap_or(Word::unit());
+        let r7 = (*c)
+            .heap
+            .alloc_flat_f64(&[1.0; 7], 7)
+            .unwrap_or(Word::unit());
+        let r_nan = (*c)
+            .heap
+            .alloc_flat_f64(&[1.0, f64::NAN], 2)
+            .unwrap_or(Word::unit());
+        let pv_ok = (*c)
+            .heap
+            .alloc_pvec(&[Word::f64(1.0), Word::f64(2.0)])
+            .unwrap_or(Word::unit());
+        let pv_bad = (*c)
+            .heap
+            .alloc_pvec(&[Word::f64(1.0), Word::bool(true)])
+            .unwrap_or(Word::unit());
+        let mat0 = (*c).heap.alloc_pvec_empty().unwrap_or(Word::unit());
+        let mat2x2 = (*c).heap.alloc_pvec(&[r2, r2]).unwrap_or(Word::unit());
+        let mat2x3 = (*c).heap.alloc_pvec(&[r3, r3]).unwrap_or(Word::unit());
+        let mat_ragged = (*c).heap.alloc_pvec(&[r2, r3]).unwrap_or(Word::unit());
+        let mat_bad_row = (*c)
+            .heap
+            .alloc_pvec(&[pv_bad, pv_bad])
+            .unwrap_or(Word::unit());
+        let mat_pv = (*c)
+            .heap
+            .alloc_pvec(&[pv_ok, pv_ok])
+            .unwrap_or(Word::unit());
+        let batch_ok = (*c)
+            .heap
+            .alloc_pvec(&[mat2x2, mat2x2])
+            .unwrap_or(Word::unit());
+        let batch_bad = (*c)
+            .heap
+            .alloc_pvec(&[mat2x2, mat2x3])
+            .unwrap_or(Word::unit());
+        let batch_empty = (*c).heap.alloc_pvec_empty().unwrap_or(Word::unit());
+        let rec_diag2 = (*c).heap.alloc_record(&[(0, r2)]).unwrap_or(Word::unit());
+        let rec_mat2 = (*c)
+            .heap
+            .alloc_record(&[(0, mat2x2)])
+            .unwrap_or(Word::unit());
+        let rec_mat2x3 = (*c)
+            .heap
+            .alloc_record(&[(0, mat2x3)])
+            .unwrap_or(Word::unit());
+        let rec_diag_bad = (*c)
+            .heap
+            .alloc_record(&[(0, pv_bad)])
+            .unwrap_or(Word::unit());
+        let rec_mat_bad = (*c)
+            .heap
+            .alloc_record(&[(0, mat_ragged)])
+            .unwrap_or(Word::unit());
+
+        let call = |c: *mut RtContext, kf: usize, op: u32, wa: Word, wb: Word| {
+            zed_jit_linalg_dyn_f64(
+                c,
+                a,
+                kf,
+                op,
+                dim_atom,
+                sing_atom,
+                wa.tag(),
+                wa.payload_bits(),
+                wb.tag(),
+                wb.payload_bits(),
+            )
+        };
+
+        for &(kf, op, wa, wb) in &[
+            // Happy paths + dim mismatches across every dynamic linalg op
+            (k_ok, op_tag::DYN_GEMM, mat2x2, mat2x2),
+            (k_ok, op_tag::DYN_GEMM, mat2x3, mat2x2),
+            (k_ok, op_tag::DYN_GEMM, mat0, mat0),
+            (k_ok, op_tag::DYN_GEMM, mat_bad_row, mat2x2),
+            (k_ok, op_tag::DYN_GEMM, mat_pv, mat_pv),
+            (k_ok, op_tag::DYN_BATCHED_GEMM, batch_ok, batch_ok),
+            (k_ok, op_tag::DYN_BATCHED_GEMM, batch_bad, batch_ok),
+            (k_ok, op_tag::DYN_BATCHED_GEMM, batch_empty, batch_empty),
+            (k_ok, op_tag::DYN_GEMV, mat2x2, r2),
+            (k_ok, op_tag::DYN_GEMV, mat2x3, r2),
+            (k_ok, op_tag::DYN_GEMV, mat_ragged, r2),
+            (k_ok, op_tag::DYN_DOT, r2, r2),
+            (k_ok, op_tag::DYN_DOT, r2, r3),
+            (k_ok, op_tag::DYN_DOT, pv_bad, r2),
+            (k_ok, op_tag::DYN_OUTER, r2, r2),
+            (k_ok, op_tag::DYN_OUTER, pv_bad, r2),
+            (k_ok, op_tag::DYN_OUTER, r_nan, r2),
+            (k_ok, op_tag::DYN_STRUCT_MATMUL_DIAG, rec_diag2, mat2x2),
+            (k_ok, op_tag::DYN_STRUCT_MATMUL_DIAG, rec_diag_bad, mat2x2),
+            (k_ok, op_tag::DYN_STRUCT_MATMUL_DIAG, rec_diag2, mat2x3),
+            (k_ok, op_tag::DYN_STRUCT_MATMUL_MAT, rec_mat2, mat2x2),
+            (k_ok, op_tag::DYN_STRUCT_MATMUL_MAT, rec_mat_bad, mat2x2),
+            (k_ok, op_tag::DYN_STRUCT_MATMUL_MAT, rec_mat2x3, mat2x2),
+            (k_ok, op_tag::DYN_STRUCT_MATVEC_DIAG, rec_diag2, r2),
+            (k_ok, op_tag::DYN_STRUCT_MATVEC_DIAG, rec_diag_bad, r2),
+            (k_ok, op_tag::DYN_STRUCT_MATVEC_DIAG, rec_diag2, r3),
+            (k_ok, op_tag::DYN_STRUCT_MATVEC_MAT, rec_mat2, r2),
+            (k_ok, op_tag::DYN_STRUCT_MATVEC_MAT, rec_mat_bad, r2),
+            (k_ok, op_tag::DYN_STRUCT_MATVEC_MAT, rec_mat2x3, r2),
+            (k_ok, op_tag::CROSS3, r3, r3),
+            (k_ok, op_tag::CROSS3, r2, r3),
+            (k_ok, op_tag::CROSS7, r7, r7),
+            (k_ok, op_tag::CROSS7, r3, r2),
+            (k_ok, op_tag::DYN_SOLVE, mat2x2, r2),
+            (k_sing, op_tag::DYN_SOLVE, mat2x2, r2),
+            (k_ok, op_tag::DYN_SOLVE, mat2x2, r3),
+            (k_ok, op_tag::DYN_SOLVE, mat2x3, r2),
+            (k_ok, op_tag::DYN_SOLVE, mat0, r2),
+            (k_ok, op_tag::DYN_INV, mat2x2, Word::unit()),
+            (k_sing, op_tag::DYN_INV, mat2x2, Word::unit()),
+            (k_ok, op_tag::DYN_INV, mat2x3, Word::unit()),
+            (k_ok, op_tag::DYN_INV, mat0, Word::unit()),
+            (k_ok, 19, mat2x2, mat2x2),
+        ] {
+            let r = call(c, kf, op, wa, wb);
+            let _ = (*c).heap.dec_rc(r);
+        }
+
+        // Static tiled GEMM: without swizzle, with swizzle, and with failure atom
+        for &(swiz, wa, wb) in &[
+            (0usize, mat2x2, mat2x2),
+            (k_swiz, mat2x2, mat2x2),
+            (0usize, Word::atom(at.not_found), mat2x2),
+        ] {
+            let r = zed_jit_linalg_tiled_gemm_f64(
+                c,
+                a,
+                k_static,
+                swiz,
+                2,
+                2,
+                2,
+                dim_atom,
+                wa.tag(),
+                wa.payload_bits(),
+                wb.tag(),
+                wb.payload_bits(),
+            );
+            let _ = (*c).heap.dec_rc(r);
+        }
+
+        for w in [
+            rec_mat_bad,
+            rec_diag_bad,
+            rec_mat2x3,
+            rec_mat2,
+            rec_diag2,
+            batch_empty,
+            batch_bad,
+            batch_ok,
+            mat_pv,
+            mat_bad_row,
+            mat_ragged,
+            mat2x3,
+            mat2x2,
+            mat0,
+            pv_bad,
+            pv_ok,
+            r_nan,
+            r7,
+            r3,
+            r2,
+        ] {
+            let _ = (*c).heap.dec_rc(w);
+        }
+        assert_eq!((*c).heap.live_objects(), 0);
+    }
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test closing remaining rt_linalg and rt_linalg_buf lines"
+)]
+fn c4_rt_linalg_singular_nan_and_atom_prop_edges() {
+    use crate::rt_linalg::{op_tag, zed_jit_linalg_dyn_f64};
+    use zed_rt::{RtContext, Word};
+
+    let mut ctx = RtContext::new(64);
+    let at = crate::AtomTable::default();
+    let c = &raw mut ctx;
+    let a = &raw const at;
+    let k_ok = c4_dummy_linalg_ok as *const () as usize;
+    let dim_atom = at.type_mismatch;
+    let sing_atom = at.not_found;
+
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let r2 = (*c)
+            .heap
+            .alloc_flat_f64(&[1.0, 2.0], 2)
+            .unwrap_or(Word::unit());
+        let r_zero = (*c)
+            .heap
+            .alloc_flat_f64(&[0.0, 0.0], 2)
+            .unwrap_or(Word::unit());
+        let r_piv0 = (*c)
+            .heap
+            .alloc_flat_f64(&[0.0, 1.0], 2)
+            .unwrap_or(Word::unit());
+        let mat_nonsing = (*c).heap.alloc_pvec(&[r_piv0, r2]).unwrap_or(Word::unit());
+        let r_nan = (*c)
+            .heap
+            .alloc_flat_f64(&[f64::NAN, 1.0], 2)
+            .unwrap_or(Word::unit());
+        let mat_sing = (*c)
+            .heap
+            .alloc_pvec(&[r_zero, r_zero])
+            .unwrap_or(Word::unit());
+        let mat_nan = (*c).heap.alloc_pvec(&[r_nan, r2]).unwrap_or(Word::unit());
+        let mat2x2 = (*c).heap.alloc_pvec(&[r2, r2]).unwrap_or(Word::unit());
+        let empty_rec = (*c).heap.alloc_record(&[]).unwrap_or(Word::unit());
+        let bad_atom = Word::atom(at.not_found);
+
+        let call = |c: *mut RtContext, op: u32, wa: Word, wb: Word| {
+            zed_jit_linalg_dyn_f64(
+                c,
+                a,
+                k_ok,
+                op,
+                dim_atom,
+                sing_atom,
+                wa.tag(),
+                wa.payload_bits(),
+                wb.tag(),
+                wb.payload_bits(),
+            )
+        };
+
+        for &(op, wa, wb) in &[
+            // Propagate borrowed failure atom in zed_jit_linalg_dyn_f64 (line 90)
+            (op_tag::DYN_GEMM, bad_atom, mat2x2),
+            // Non-matrix / non-record / empty-record / direct-pvec in struct ops
+            (op_tag::DYN_BATCHED_GEMM, Word::int(0), mat2x2),
+            (op_tag::DYN_STRUCT_MATMUL_DIAG, r2, mat2x2),
+            (op_tag::DYN_STRUCT_MATMUL_DIAG, empty_rec, mat2x2),
+            (op_tag::DYN_STRUCT_MATMUL_DIAG, Word::int(0), mat2x2),
+            (op_tag::DYN_STRUCT_MATMUL_MAT, mat2x2, mat2x2),
+            (op_tag::DYN_STRUCT_MATMUL_MAT, empty_rec, mat2x2),
+            (op_tag::DYN_STRUCT_MATVEC_DIAG, r2, r2),
+            (op_tag::DYN_STRUCT_MATVEC_DIAG, empty_rec, r2),
+            (op_tag::DYN_STRUCT_MATVEC_MAT, mat2x2, r2),
+            (op_tag::DYN_STRUCT_MATVEC_MAT, empty_rec, r2),
+            (op_tag::CROSS3, Word::int(0), r2),
+            (op_tag::CROSS7, Word::int(0), r2),
+            // Singular & NaN matrices in DYN_SOLVE and DYN_INV (hits rt_linalg_buf lines 244, 264, 271, 364)
+            (op_tag::DYN_SOLVE, mat_sing, r2),
+            (op_tag::DYN_SOLVE, mat_nan, r2),
+            (op_tag::DYN_SOLVE, Word::int(0), r2),
+            (op_tag::DYN_INV, mat_nonsing, Word::unit()),
+            (op_tag::DYN_INV, mat_sing, Word::unit()),
+            (op_tag::DYN_INV, mat_nan, Word::unit()),
+            (op_tag::DYN_INV, Word::int(0), Word::unit()),
+        ] {
+            let r = call(c, op, wa, wb);
+            let _ = (*c).heap.dec_rc(r);
+        }
+
+        // OOM sweep on DYN_SOLVE and DYN_INV to cover alloc_failed returns in rt_linalg_buf
+        for limit in [16u64, 32, 64, 128, 256] {
+            let mut oom = RtContext::with_limits(64, limit);
+            let oc = &raw mut oom;
+            if let Ok(or2) = (*oc).heap.alloc_flat_f64(&[1.0, 2.0], 2) {
+                if let Ok(omat) = (*oc).heap.alloc_pvec(&[or2, or2]) {
+                    let r1 = call(oc, op_tag::DYN_SOLVE, omat, or2);
+                    let r2_res = call(oc, op_tag::DYN_INV, omat, Word::unit());
+                    let _ = (*oc).heap.dec_rc(r1);
+                    let _ = (*oc).heap.dec_rc(r2_res);
+                    let _ = (*oc).heap.dec_rc(omat);
+                }
+                let _ = (*oc).heap.dec_rc(or2);
+            }
+            assert_eq!((*oc).heap.live_objects(), 0);
+        }
+
+        for w in [
+            empty_rec,
+            mat_nonsing,
+            r_piv0,
+            mat2x2,
+            mat_nan,
+            mat_sing,
+            r_nan,
+            r_zero,
+            r2,
+        ] {
+            let _ = (*c).heap.dec_rc(w);
+        }
+        assert_eq!((*c).heap.live_objects(), 0);
+    }
+}

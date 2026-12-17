@@ -416,3 +416,165 @@ fn rt_cpw_guards_errors_and_edges() {
         }
     }
 }
+
+#[test]
+fn c4_rt_cpw_map_set_take_drop_span_and_kmp_bytes() {
+    let mut ctx = RtContext::new(64);
+    let at = crate::abi_map::AtomTable::default();
+    #[expect(
+        unsafe_code,
+        reason = "testing rt_coll_part_win and rt_coll_part_win_seq shims"
+    )]
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let pmap = ctx
+            .heap
+            .alloc_pmap(&[(Word::int(1), Word::int(10)), (Word::int(3), Word::int(30))])
+            .unwrap_or(Word::unit());
+        let pset = ctx
+            .heap
+            .alloc_pset(&[Word::int(1), Word::int(3)])
+            .unwrap_or(Word::unit());
+        let arr = ctx
+            .heap
+            .alloc_pvec(&[
+                Word::int(1),
+                Word::int(2),
+                Word::int(1),
+                Word::int(2),
+                Word::int(1),
+                Word::int(3),
+            ])
+            .unwrap_or(Word::unit());
+        let pat_arr = ctx
+            .heap
+            .alloc_pvec(&[Word::int(1), Word::int(2), Word::int(1), Word::int(3)])
+            .unwrap_or(Word::unit());
+        let bs = ctx.heap.alloc_bytes(b"aabaaabaaac").unwrap_or(Word::unit());
+        let pat_bs = ctx.heap.alloc_bytes(b"aabaaac").unwrap_or(Word::unit());
+        let miss_bs = ctx.heap.alloc_bytes(b"zzz").unwrap_or(Word::unit());
+        let empty_bs = ctx.heap.alloc_bytes(b"").unwrap_or(Word::unit());
+        let cl_lt2 = ctx
+            .heap
+            .alloc_closure(tramp_lt_2 as *const () as usize, 1, &[])
+            .unwrap_or(Word::unit());
+        let cl_lt2_2 = ctx
+            .heap
+            .alloc_closure(tramp_lt_2 as *const () as usize, 2, &[])
+            .unwrap_or(Word::unit());
+
+        // Map & Set partition (1-arg and 2-arg)
+        for args in [
+            vec![Word::int(m::PARTITION_1), pmap, cl_lt2],
+            vec![Word::int(m::PARTITION_2), pmap, cl_lt2_2],
+            vec![Word::int(m::PARTITION_1), pset, cl_lt2],
+            vec![Word::int(m::TAKE_WHILE_1), arr, cl_lt2],
+            vec![Word::int(m::DROP_WHILE_1), arr, cl_lt2],
+            vec![Word::int(m::SPAN_1), arr, cl_lt2],
+            vec![Word::int(m::TAKE_WHILE_2), arr, cl_lt2_2],
+            vec![Word::int(m::DROP_WHILE_2), arr, cl_lt2_2],
+            vec![Word::int(m::SPAN_2), arr, cl_lt2_2],
+            // KMP with non-trivial LPS fallback on both PVec and Bytes
+            vec![Word::int(m::CONTAINS_SUBSEQ), arr, pat_arr],
+            vec![Word::int(m::INDEX_OF_SUBSEQ), arr, pat_arr],
+            vec![Word::int(m::STARTS_WITH), bs, pat_bs],
+            vec![Word::int(m::ENDS_WITH), bs, pat_bs],
+            vec![Word::int(m::CONTAINS_SUBSEQ), bs, pat_bs],
+            vec![Word::int(m::INDEX_OF_SUBSEQ), bs, pat_bs],
+            vec![Word::int(m::INDEX_OF_SUBSEQ), bs, miss_bs],
+            vec![Word::int(m::INDEX_OF_SUBSEQ), bs, empty_bs],
+            vec![Word::int(m::SPLIT_BY_SUBSEQ), bs, pat_bs],
+            vec![Word::int(m::SPLIT_BY_SUBSEQ), arr, pat_arr],
+        ] {
+            let r = call_cpw(&mut ctx, &at, &args);
+            let _ = ctx.heap.dec_rc(r);
+        }
+
+        for w in [
+            pmap, pset, arr, pat_arr, bs, pat_bs, miss_bs, empty_bs, cl_lt2, cl_lt2_2,
+        ] {
+            let _ = ctx.heap.dec_rc(w);
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test closing rt_coll_part_win and rt_coll_part_win_seq branches"
+)]
+fn c4_rt_cpw_bytes_take_drop_span_and_str_subseq_closure() {
+    use zed_rt::{RtContext, Word};
+    let mut ctx = RtContext::new(64);
+    let at = crate::AtomTable::default();
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let bs = ctx
+            .heap
+            .alloc_bytes(b"\x01\x02\x05\x06\x01\x02")
+            .unwrap_or(Word::unit());
+        let s_hay = ctx
+            .heap
+            .alloc_rope_str("hello_world_hello")
+            .unwrap_or(Word::unit());
+        let s_pre = ctx.heap.alloc_rope_str("hello").unwrap_or(Word::unit());
+        let s_suf = ctx
+            .heap
+            .alloc_rope_str("world_hello")
+            .unwrap_or(Word::unit());
+        let pv = ctx
+            .heap
+            .alloc_pvec(&[Word::int(1), Word::int(2), Word::int(3), Word::int(4)])
+            .unwrap_or(Word::unit());
+        let pv_pre = ctx
+            .heap
+            .alloc_pvec(&[Word::int(1), Word::int(2)])
+            .unwrap_or(Word::unit());
+        let pv_suf = ctx
+            .heap
+            .alloc_pvec(&[Word::int(3), Word::int(4)])
+            .unwrap_or(Word::unit());
+        let pv_empty = ctx.heap.alloc_pvec_empty().unwrap_or(Word::unit());
+        let bs_empty = ctx.heap.alloc_bytes(b"").unwrap_or(Word::unit());
+
+        let cl_lt3 = ctx
+            .heap
+            .alloc_closure(tramp_lt_2 as *const () as usize, 1, &[])
+            .unwrap_or(Word::unit());
+
+        // Bytes TAKE_WHILE_1, DROP_WHILE_1, SPAN_1 + PVec TAKE_WHILE_1
+        for args in [
+            vec![Word::int(m::TAKE_WHILE_1), bs, cl_lt3],
+            vec![Word::int(m::DROP_WHILE_1), bs, cl_lt3],
+            vec![Word::int(m::SPAN_1), bs, cl_lt3],
+            vec![Word::int(m::TAKE_WHILE_1), pv, cl_lt3],
+            // String subseq (STARTS_WITH, ENDS_WITH, CONTAINS, INDEX_OF_SUBSEQ)
+            vec![Word::int(m::STARTS_WITH), s_hay, s_pre],
+            vec![Word::int(m::ENDS_WITH), s_hay, s_suf],
+            vec![Word::int(m::INDEX_OF_SUBSEQ), s_hay, s_suf],
+            // PVec STARTS_WITH, ENDS_WITH, CONTAINS
+            vec![Word::int(m::STARTS_WITH), pv, pv_pre],
+            vec![Word::int(m::ENDS_WITH), pv, pv_suf],
+            // Invalid mode / invalid receiver -> type_mismatch
+            vec![Word::int(999), pv, pv_pre],
+            vec![Word::int(m::STARTS_WITH), Word::int(0), pv_pre],
+            // SPLIT_BY_SUBSEQ with empty separator on PVec and Bytes
+            vec![Word::int(m::SPLIT_BY_SUBSEQ), pv, pv_empty],
+            vec![Word::int(m::SPLIT_BY_SUBSEQ), bs, bs_empty],
+            // WINDOW on Bytes (hits bv.iter().map(|&b| Word::int(i64::from(b))))
+            vec![Word::int(m::WINDOWS), bs, Word::int(2), Word::int(1)],
+            vec![Word::int(m::CHUNKS_EXACT), bs, Word::int(2)],
+        ] {
+            let r = call_cpw(&mut ctx, &at, &args);
+            let _ = ctx.heap.dec_rc(r);
+        }
+
+        for w in [
+            cl_lt3, bs_empty, pv_empty, pv_suf, pv_pre, pv, s_suf, s_pre, s_hay, bs,
+        ] {
+            let _ = ctx.heap.dec_rc(w);
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
+}

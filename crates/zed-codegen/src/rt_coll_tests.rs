@@ -899,3 +899,266 @@ fn flat_concat_shared_and_oom_paths() {
         assert_eq!(oom_s.heap.live_objects(), 0);
     }
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test closing rt_coll_map interval_set and error edges"
+)]
+fn c4_rt_coll_map_interval_set_and_error_edges() {
+    use zed_rt::{RtContext, Word};
+    let mut ctx = RtContext::new(64);
+    let at = crate::AtomTable::default();
+    let c = &raw mut ctx;
+    let a = &raw const at;
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let iv = (*c)
+            .heap
+            .alloc_interval_set(&[(1, 3), (10, 12)])
+            .unwrap_or(Word::unit());
+        assert_eq!(
+            crate::rt_coll_map::zed_jit_pmap_contains(
+                c,
+                a,
+                iv.tag(),
+                iv.payload_bits(),
+                Word::int(2).tag(),
+                Word::int(2).payload_bits()
+            ),
+            Word::bool(true)
+        );
+        assert_eq!(
+            crate::rt_coll_map::zed_jit_pmap_contains(
+                c,
+                a,
+                iv.tag(),
+                iv.payload_bits(),
+                Word::bool(true).tag(),
+                Word::bool(true).payload_bits()
+            ),
+            Word::atom(at.type_mismatch)
+        );
+        let iv_cnt =
+            crate::rt_coll_map::zed_jit_pmap_extract_owned(c, a, iv.tag(), iv.payload_bits(), 2);
+        assert!(iv_cnt.as_int().is_some());
+        let _ = (*c).heap.dec_rc(iv);
+
+        let inner = (*c)
+            .heap
+            .alloc_pvec(&[Word::int(5), Word::atom(at.not_found)])
+            .unwrap_or(Word::unit());
+        let nested_elems = [Word::atom(crate::abi_map::INTERNAL_INTERVAL_SET_TAG), inner];
+        let res = crate::rt_coll_map::zed_jit_pset_make_owned(
+            c,
+            a,
+            nested_elems.as_ptr(),
+            nested_elems.len(),
+        );
+        assert_eq!(res, Word::atom(at.not_found));
+        let _ = (*c).heap.dec_rc(inner);
+        assert_eq!((*c).heap.live_objects(), 0);
+    }
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test closing rt_owned contains_closure and compute_func_closure_flags"
+)]
+fn c4_rt_owned_contains_closure_and_closure_flags() -> Result<(), Box<dyn std::error::Error>> {
+    use zed_intern::Interner;
+    use zed_rt::{RtContext, Word};
+    use zed_span::Span;
+    use zed_zir::{ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ZirType};
+
+    let mut ctx = RtContext::new(64);
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let clo = ctx.heap.alloc_closure(0x1000, 1, &[])?;
+        let arr_c = ctx.heap.alloc_array(&[Word::int(1), clo])?;
+        let pv_c = ctx.heap.alloc_pvec(&[Word::int(1), clo])?;
+        let pam_c = ctx.heap.alloc_pam_seq(&[Word::int(1), clo])?;
+        let ap_c = ctx.heap.alloc_atom_payload(77, clo)?;
+        let tup_c = ctx.heap.alloc_tuple(&[arr_c, arr_c])?;
+        let rec_c = ctx.heap.alloc_record(&[(1, clo)])?;
+        let pmap_c = ctx.heap.alloc_pmap(&[(Word::int(1), clo)])?;
+        let pset_c = ctx.heap.alloc_pset(&[Word::int(1)])?;
+        let rope = ctx.heap.alloc_rope_str("leaf_no_closure")?;
+
+        assert!(!crate::rt_owned::contains_closure(&ctx, Word::int(1)));
+        assert!(!crate::rt_owned::contains_closure(&ctx, rope));
+        assert!(!crate::rt_owned::contains_closure(&ctx, pset_c));
+        assert!(crate::rt_owned::contains_closure(&ctx, clo));
+        assert!(crate::rt_owned::contains_closure(&ctx, arr_c));
+        assert!(crate::rt_owned::contains_closure(&ctx, pv_c));
+        assert!(crate::rt_owned::contains_closure(&ctx, pam_c));
+        assert!(crate::rt_owned::contains_closure(&ctx, ap_c));
+        assert!(crate::rt_owned::contains_closure(&ctx, tup_c));
+        assert!(crate::rt_owned::contains_closure(&ctx, rec_c));
+        assert!(crate::rt_owned::contains_closure(&ctx, pmap_c));
+
+        for w in [
+            rope, pset_c, pmap_c, rec_c, tup_c, ap_c, pam_c, pv_c, arr_c, clo,
+        ] {
+            let _ = ctx.heap.dec_rc(w);
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
+
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let mut mb = ModuleBuilder::new();
+    let p_x = ParamSpec {
+        name: Some(interner.intern("x")),
+        fact: EdgeFact::unknown(),
+    };
+    let (callee_id, r_cal, ps_cal) = mb.begin_function(
+        interner.intern("callee"),
+        std::slice::from_ref(&p_x),
+        true,
+        sp,
+    )?;
+    let (_, c_bool) = mb.emit_const(
+        r_cal,
+        ConstVal::Bool(true),
+        EdgeFact::typed(ZirType::Bool),
+        sp,
+    )?;
+    let (_, c_zero) = mb.emit_const(
+        r_cal,
+        ConstVal::Int(zed_num::Int::from(0)),
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    let (_, c_j3) = mb.emit_const(
+        r_cal,
+        ConstVal::Int(zed_num::Int::from(1024)),
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    let (_, _) = mb.emit_prim(
+        r_cal,
+        PrimOp::PrefixScan,
+        &[ps_cal[0], c_zero, ps_cal[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    let (_, _) = mb.emit_prim(
+        r_cal,
+        PrimOp::Join3,
+        &[ps_cal[0], ps_cal[0], c_j3, ps_cal[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    let (_, _) = mb.emit_prim(
+        r_cal,
+        PrimOp::Reindex,
+        &[ps_cal[0], ps_cal[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    let (_, _) = mb.emit_prim(
+        r_cal,
+        PrimOp::SeqSort,
+        &[ps_cal[0], c_bool, ps_cal[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    let (_, _) = mb.emit_prim(
+        r_cal,
+        PrimOp::SeqSliceByKey,
+        &[ps_cal[0], ps_cal[0], ps_cal[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    let (_, _) = mb.emit_prim(
+        r_cal,
+        PrimOp::SeqChunkBy,
+        &[ps_cal[0], ps_cal[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    let (_, prim_out) = mb.emit_prim(
+        r_cal,
+        PrimOp::Add,
+        &[ps_cal[0], ps_cal[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    let (_, _) = mb.emit_prim(
+        r_cal,
+        PrimOp::PrefixScan,
+        &[ps_cal[0], prim_out, ps_cal[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    let (_, _) = mb.emit_apply(
+        r_cal,
+        ApplyTarget::Indirect,
+        &[ps_cal[0]],
+        &[EdgeFact::unknown()],
+        sp,
+    )?;
+    mb.set_region_results(r_cal, &[ps_cal[0]])?;
+
+    let (caller_id, r_top, ps_top) =
+        mb.begin_function(interner.intern("caller"), &[p_x], true, sp)?;
+    let (_, call_out) = mb.emit_apply(
+        r_top,
+        ApplyTarget::Direct(callee_id),
+        &[ps_top[0]],
+        &[EdgeFact::unknown()],
+        sp,
+    )?;
+    mb.set_region_results(r_top, &call_out)?;
+    mb.set_entry(caller_id);
+
+    let module = mb.finish();
+    let flags = crate::rt_owned::compute_func_closure_flags(&module);
+    assert_ne!(
+        flags[callee_id.0 as usize] & crate::rt_owned::FUNC_MAY_INDIRECT,
+        0
+    );
+    assert_ne!(
+        flags[caller_id.0 as usize] & crate::rt_owned::FUNC_MAY_INDIRECT,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn c4_rt_owned_final_edge_closure() -> Result<(), Box<dyn std::error::Error>> {
+    use zed_rt::{OwnedWord, RtContext};
+    let mut ctx = RtContext::new(64);
+    // word_ref_to_rat with INTERNAL_RAT_TAG wrapping a 1-element tuple (hits line 114)
+    let tup1 = ctx.heap.alloc_tuple_owned(&[&OwnedWord::int(1)])?;
+    let bad_rat = ctx
+        .heap
+        .alloc_atom_payload_owned(crate::abi_map::INTERNAL_RAT_TAG, &tup1)?;
+    assert_eq!(
+        crate::rt_owned::word_ref_to_rat(&ctx, bad_rat.as_ref(&ctx.heap)?),
+        None
+    );
+    ctx.heap.release(bad_rat)?;
+    ctx.heap.release(tup1)?;
+    let bi0 = ctx.heap.alloc_bigint_owned(0, &[])?;
+    assert_eq!(
+        crate::rt_owned::word_ref_to_int(&ctx, bi0.as_ref(&ctx.heap)?),
+        Some(zed_num::Int::from(0))
+    );
+    ctx.heap.release(bi0)?;
+    assert_eq!(ctx.heap.live_objects(), 0);
+
+    // OOM sweep for encode_atom_payload_owned multi-payload (hits line 157-158)
+    let m1 = OwnedWord::int(1);
+    let m2 = OwnedWord::int(2);
+    for limit in [16u64, 24, 32, 40, 48, 56, 64, 72, 80, 96, 112] {
+        let mut oom = RtContext::with_limits(64, limit);
+        if let Ok(w) = crate::rt_owned::encode_atom_payload_owned(&mut oom, 88, &[&m1, &m2]) {
+            oom.heap.release(w)?;
+        }
+        assert_eq!(oom.heap.live_objects(), 0);
+    }
+    Ok(())
+}

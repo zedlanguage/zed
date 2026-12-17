@@ -987,3 +987,598 @@ fn blelloch_parallel_scan_exercises_multi_worker_stealing_and_zero_leaks() -> Te
     }
     Ok(())
 }
+
+#[expect(
+    unsafe_code,
+    reason = "C-ABI closure trampoline releasing owned args and returning 2-key tuple"
+)]
+unsafe extern "C" fn tramp_pair_path_2(
+    ctx: *mut RtContext,
+    _ct: u64,
+    _cp: u64,
+    args: *const Word,
+    len: usize,
+) -> Word {
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let Some(c) = ctx.as_mut() else {
+            return Word::unit();
+        };
+        let v = if len >= 2 && !args.is_null() {
+            *args.add(1)
+        } else {
+            Word::int(0)
+        };
+        let out = c
+            .heap
+            .alloc_tuple(&[v, Word::int(99)])
+            .unwrap_or(Word::unit());
+        if !args.is_null() {
+            for i in 0..len {
+                let _ = c.heap.dec_rc(*args.add(i));
+            }
+        }
+        out
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "C-ABI closure trampoline releasing owned args and returning value + 1"
+)]
+unsafe extern "C" fn tramp_val_add1(
+    ctx: *mut RtContext,
+    _ct: u64,
+    _cp: u64,
+    args: *const Word,
+    len: usize,
+) -> Word {
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let v = if len >= 2 && !args.is_null() {
+            (*args.add(1)).as_int().unwrap_or(0)
+        } else {
+            0
+        };
+        if let Some(c) = ctx.as_mut()
+            && !args.is_null()
+        {
+            for i in 0..len {
+                let _ = c.heap.dec_rc(*args.add(i));
+            }
+        }
+        Word::int(v + 1)
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "C-ABI closure trampoline releasing owned args and returning colliding path"
+)]
+unsafe extern "C" fn tramp_collide_path(
+    ctx: *mut RtContext,
+    _ct: u64,
+    _cp: u64,
+    args: *const Word,
+    len: usize,
+) -> Word {
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let Some(c) = ctx.as_mut() else {
+            return Word::unit();
+        };
+        let out = c
+            .heap
+            .alloc_tuple(&[Word::int(7), Word::int(7)])
+            .unwrap_or(Word::unit());
+        if !args.is_null() {
+            for i in 0..len {
+                let _ = c.heap.dec_rc(*args.add(i));
+            }
+        }
+        out
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "C-ABI closure trampoline releasing owned args and returning none"
+)]
+unsafe extern "C" fn tramp_skip_none(
+    ctx: *mut RtContext,
+    _ct: u64,
+    _cp: u64,
+    args: *const Word,
+    len: usize,
+) -> Word {
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        if let Some(c) = ctx.as_mut()
+            && !args.is_null()
+        {
+            for i in 0..len {
+                let _ = c.heap.dec_rc(*args.add(i));
+            }
+        }
+    }
+    Word::atom(crate::abi_map::AtomTable::default().none)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "testing rt_remap_nested C-ABI shim across happy/error/OOM paths"
+)]
+#[test]
+fn c4_rt_remap_nested_full_closure() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::rt_remap_nested::zed_jit_reindex_nested_owned;
+    let mut ctx = RtContext::new(64);
+    let at = crate::abi_map::AtomTable::default();
+    let c = &raw mut ctx;
+    let a = &raw const at;
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        assert_eq!(
+            zed_jit_reindex_nested_owned(std::ptr::null_mut(), a, [].as_ptr(), 0, 2, 2),
+            Word::atom(zed_rt::builtin_atom::TYPE_MISMATCH)
+        );
+        assert_eq!(
+            zed_jit_reindex_nested_owned(c, a, [Word::int(1)].as_ptr(), 1, 2, 2),
+            Word::atom(at.arity_mismatch)
+        );
+        assert_eq!(
+            zed_jit_reindex_nested_owned(
+                c,
+                a,
+                [Word::atom(at.not_found), Word::int(0)].as_ptr(),
+                2,
+                2,
+                2
+            ),
+            Word::atom(at.not_found)
+        );
+
+        let inner1 = (*c).heap.alloc_pmap(&[
+            (Word::int(10), Word::int(100)),
+            (Word::int(20), Word::int(200)),
+        ])?;
+        let inner2 = (*c).heap.alloc_pmap(&[
+            (Word::int(10), Word::int(300)),
+            (Word::int(30), Word::int(400)),
+        ])?;
+        let outer = (*c)
+            .heap
+            .alloc_pmap(&[(Word::int(1), inner1), (Word::int(2), inner2)])?;
+        let kf_swap = (*c)
+            .heap
+            .alloc_closure(tramp_pair_path_2 as *const () as usize, 2, &[])?;
+        let kf_col = (*c)
+            .heap
+            .alloc_closure(tramp_collide_path as *const () as usize, 2, &[])?;
+        let kf_skip = (*c)
+            .heap
+            .alloc_closure(tramp_skip_none as *const () as usize, 2, &[])?;
+        let vf_add = (*c)
+            .heap
+            .alloc_closure(tramp_val_add1 as *const () as usize, 2, &[])?;
+
+        let r1 = zed_jit_reindex_nested_owned(c, a, [outer, kf_swap].as_ptr(), 2, 2, 2);
+        assert!(r1.is_heap_ptr());
+        let _ = (*c).heap.dec_rc(r1);
+
+        let r2 = zed_jit_reindex_nested_owned(c, a, [outer, kf_swap, vf_add].as_ptr(), 3, 2, 2);
+        assert!(r2.is_heap_ptr());
+        let _ = (*c).heap.dec_rc(r2);
+
+        let r_col = zed_jit_reindex_nested_owned(c, a, [outer, kf_col].as_ptr(), 2, 2, 2);
+        let _ = (*c).heap.dec_rc(r_col);
+        let r_skip = zed_jit_reindex_nested_owned(c, a, [outer, kf_skip].as_ptr(), 2, 2, 2);
+        let _ = (*c).heap.dec_rc(r_skip);
+
+        let r_bk = zed_jit_reindex_nested_owned(c, a, [outer, Word::int(5)].as_ptr(), 2, 2, 2);
+        assert_eq!(r_bk, Word::atom(at.type_mismatch));
+        let r_bv =
+            zed_jit_reindex_nested_owned(c, a, [outer, kf_swap, Word::int(5)].as_ptr(), 3, 2, 2);
+        assert_eq!(r_bv, Word::atom(at.type_mismatch));
+        let r_nm = zed_jit_reindex_nested_owned(c, a, [Word::int(1), kf_swap].as_ptr(), 2, 2, 2);
+        assert_eq!(r_nm, Word::atom(at.type_mismatch));
+
+        for delta in [32u64, 128, 256, 512, 768] {
+            let mut oom = RtContext::with_limits(64, 600 + delta);
+            let Ok(oi1) = oom
+                .heap
+                .alloc_pmap(&[(Word::int(10), Word::int(1)), (Word::int(20), Word::int(2))])
+            else {
+                continue;
+            };
+            let Ok(oi2) = oom
+                .heap
+                .alloc_pmap(&[(Word::int(30), Word::int(3)), (Word::int(40), Word::int(4))])
+            else {
+                let _ = oom.heap.dec_rc(oi1);
+                continue;
+            };
+            let Ok(oout) = oom
+                .heap
+                .alloc_pmap(&[(Word::int(1), oi1), (Word::int(2), oi2)])
+            else {
+                let _ = oom.heap.dec_rc(oi1);
+                let _ = oom.heap.dec_rc(oi2);
+                continue;
+            };
+            let Ok(okf) = oom
+                .heap
+                .alloc_closure(tramp_pair_path_2 as *const () as usize, 2, &[])
+            else {
+                let _ = oom.heap.dec_rc(oout);
+                let _ = oom.heap.dec_rc(oi1);
+                let _ = oom.heap.dec_rc(oi2);
+                continue;
+            };
+            let r_oom =
+                zed_jit_reindex_nested_owned(&raw mut oom, a, [oout, okf].as_ptr(), 2, 2, 2);
+            let _ = oom.heap.dec_rc(r_oom);
+            for w in [okf, oout, oi1, oi2] {
+                let _ = oom.heap.dec_rc(w);
+            }
+            assert_eq!(oom.heap.live_objects(), 0);
+        }
+
+        for w in [vf_add, kf_skip, kf_col, kf_swap, outer, inner1, inner2] {
+            let _ = (*c).heap.dec_rc(w);
+        }
+        assert_eq!((*c).heap.live_objects(), 0);
+    }
+    Ok(())
+}
+
+#[expect(
+    unsafe_code,
+    reason = "5-arg closure trampoline for rt_remap_nested invoke_closure_many"
+)]
+unsafe extern "C" fn c4_tramp_5arg_pair(
+    ctx: *mut zed_rt::RtContext,
+    _ct: u64,
+    _cp: u64,
+    args_ptr: *const zed_rt::Word,
+    n_args: usize,
+) -> zed_rt::Word {
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let c = &mut *ctx;
+        let args = std::slice::from_raw_parts(args_ptr, n_args);
+        let res = if args.len() >= 2 {
+            c.heap
+                .alloc_tuple(&[args[0], args[1]])
+                .unwrap_or(zed_rt::Word::unit())
+        } else {
+            zed_rt::Word::unit()
+        };
+        for &w in args {
+            let _ = c.heap.dec_rc(w);
+        }
+        res
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "1-arg closure returning unit or int or atom for decode_out_path"
+)]
+unsafe extern "C" fn c4_tramp_ret_const(
+    ctx: *mut zed_rt::RtContext,
+    _ct: u64,
+    cp: u64,
+    args_ptr: *const zed_rt::Word,
+    n_args: usize,
+) -> zed_rt::Word {
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let c = &mut *ctx;
+        let args = std::slice::from_raw_parts(args_ptr, n_args);
+        let clo = zed_rt::Word::from_raw_parts(zed_rt::tag::HEAP_PTR, cp);
+        let cap = c
+            .heap
+            .closure_info(clo)
+            .ok()
+            .and_then(|(_, _, caps)| caps.first().copied())
+            .unwrap_or(zed_rt::Word::unit());
+        let _ = c.heap.inc_rc(cap);
+        for &w in args {
+            let _ = c.heap.dec_rc(w);
+        }
+        cap
+    }
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test closing remaining rt_remap_nested branches"
+)]
+fn c4_rt_remap_nested_deep_closure_and_error_edges() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::rt_remap_nested::zed_jit_reindex_nested_owned;
+    use zed_rt::{RtContext, Word};
+
+    let mut ctx = RtContext::new(64);
+    let at = crate::AtomTable::default();
+    let c = &raw mut ctx;
+    let a = &raw const at;
+
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        // 1. in_depth=1, out_depth=1 with 1-arg key_fn and 1-arg val_fn
+        let m1 = (*c).heap.alloc_pmap(&[(Word::int(1), Word::int(10))])?;
+        let kf1 = (*c).heap.alloc_closure(
+            c4_tramp_ret_const as *const () as usize,
+            1,
+            &[Word::int(99)],
+        )?;
+        let vf1 = (*c).heap.alloc_closure(
+            c4_tramp_ret_const as *const () as usize,
+            1,
+            &[Word::int(77)],
+        )?;
+        let r1 = zed_jit_reindex_nested_owned(c, a, [m1, kf1, vf1].as_ptr(), 3, 1, 1);
+        let _ = (*c).heap.dec_rc(r1);
+
+        // 2. in_depth=2 with empty inner map -> FlatEntry { path, leaf: None } + out_depth=1 returning unit -> Skip
+        let empty_m = (*c).heap.alloc_pmap(&[])?;
+        let m_empty_inner = (*c).heap.alloc_pmap(&[(Word::int(1), empty_m)])?;
+        let kf_unit = (*c).heap.alloc_closure(
+            c4_tramp_ret_const as *const () as usize,
+            2,
+            &[Word::unit()],
+        )?;
+        let r_skip1 =
+            zed_jit_reindex_nested_owned(c, a, [m_empty_inner, kf_unit].as_ptr(), 2, 2, 1);
+        let _ = (*c).heap.dec_rc(r_skip1);
+        // Same empty inner map with 3-arg (in_depth+1) closure -> dispatch_entry_fn returns Ok(None) -> Skip
+        let kf3 = (*c)
+            .heap
+            .alloc_closure(c4_tramp_5arg_pair as *const () as usize, 3, &[])?;
+        let r_skip3 = zed_jit_reindex_nested_owned(c, a, [m_empty_inner, kf3].as_ptr(), 2, 2, 2);
+        let _ = (*c).heap.dec_rc(r_skip3);
+        // Empty inner map with 2-arg closure returning 1-elem tuple -> out_path.len() < out_depth -> Push(out_path, None)
+        let tup1 = (*c).heap.alloc_tuple(&[Word::int(5)])?;
+        let kf_t1 =
+            (*c).heap
+                .alloc_closure(c4_tramp_ret_const as *const () as usize, 2, &[tup1])?;
+        let r_partial =
+            zed_jit_reindex_nested_owned(c, a, [m_empty_inner, kf_t1].as_ptr(), 2, 2, 2);
+        let _ = (*c).heap.dec_rc(r_partial);
+
+        // 3. decode_out_path error/skip arms (out_depth=2): non-tuple int, empty tuple, 3-tuple (> out_depth), user atom, arity mismatch
+        let inner = (*c).heap.alloc_pmap(&[(Word::int(2), Word::int(20))])?;
+        let outer = (*c).heap.alloc_pmap(&[(Word::int(1), inner)])?;
+        let tup0 = (*c).heap.alloc_tuple(&[])?;
+        let tup3 = (*c)
+            .heap
+            .alloc_tuple(&[Word::int(1), Word::int(2), Word::int(3)])?;
+        let kf_int = (*c).heap.alloc_closure(
+            c4_tramp_ret_const as *const () as usize,
+            2,
+            &[Word::int(7)],
+        )?;
+        let kf_t0 =
+            (*c).heap
+                .alloc_closure(c4_tramp_ret_const as *const () as usize, 2, &[tup0])?;
+        let kf_t3 =
+            (*c).heap
+                .alloc_closure(c4_tramp_ret_const as *const () as usize, 2, &[tup3])?;
+        let kf_atom = (*c).heap.alloc_closure(
+            c4_tramp_ret_const as *const () as usize,
+            2,
+            &[Word::atom(at.not_found)],
+        )?;
+        let kf_bad_arity =
+            (*c).heap
+                .alloc_closure(c4_tramp_ret_const as *const () as usize, 7, &[tup1])?;
+        for kf in [kf_int, kf_t0, kf_t3, kf_atom, kf_bad_arity] {
+            let r = zed_jit_reindex_nested_owned(c, a, [outer, kf].as_ptr(), 2, 2, 2);
+            let _ = (*c).heap.dec_rc(r);
+        }
+
+        // 4. in_depth=4 (5 args -> invoke_closure_many > 4 args!): direct fn_ptr, descriptor ptr (| 1), and null fn_ptr
+        let l4 = (*c).heap.alloc_pmap(&[(Word::int(4), Word::int(40))])?;
+        let l3 = (*c).heap.alloc_pmap(&[(Word::int(3), l4)])?;
+        let l2 = (*c).heap.alloc_pmap(&[(Word::int(2), l3)])?;
+        let l1 = (*c).heap.alloc_pmap(&[(Word::int(1), l2)])?;
+        let kf5_dir = (*c)
+            .heap
+            .alloc_closure(c4_tramp_5arg_pair as *const () as usize, 5, &[])?;
+        let desc: [usize; 2] = [0, c4_tramp_5arg_pair as *const () as usize];
+        let desc_tagged = (&raw const desc as usize) | 1usize;
+        let kf5_desc = (*c).heap.alloc_closure(desc_tagged, 5, &[])?;
+        let desc_null: [usize; 2] = [0, 0];
+        let kf5_desc_null =
+            (*c).heap
+                .alloc_closure((&raw const desc_null as usize) | 1usize, 5, &[])?;
+        let kf5_zero = (*c).heap.alloc_closure(0, 5, &[])?;
+        for kf in [kf5_dir, kf5_desc, kf5_desc_null, kf5_zero] {
+            let r = zed_jit_reindex_nested_owned(c, a, [l1, kf].as_ptr(), 2, 4, 2);
+            let _ = (*c).heap.dec_rc(r);
+        }
+
+        for w in [
+            kf5_zero,
+            kf5_desc_null,
+            kf5_desc,
+            kf5_dir,
+            l1,
+            l2,
+            l3,
+            l4,
+            kf_bad_arity,
+            kf_atom,
+            kf_t3,
+            kf_t0,
+            kf_int,
+            tup3,
+            tup0,
+            outer,
+            inner,
+            kf_t1,
+            tup1,
+            kf3,
+            kf_unit,
+            m_empty_inner,
+            empty_m,
+            vf1,
+            kf1,
+            m1,
+        ] {
+            let _ = (*c).heap.dec_rc(w);
+        }
+        assert_eq!((*c).heap.live_objects(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test closing is_prefix_path and remaining rt_remap_nested branches"
+)]
+fn c4_rt_remap_nested_prefix_and_empty_closure() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::rt_remap_nested::zed_jit_reindex_nested_owned;
+    use zed_rt::{RtContext, Word};
+
+    let mut ctx = RtContext::new(64);
+    let at = crate::AtomTable::default();
+    let c = &raw mut ctx;
+    let a = &raw const at;
+
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        // 1. Empty outer map -> hits line 420
+        let empty_outer = (*c).heap.alloc_pmap(&[])?;
+        let kf_dummy = (*c).heap.alloc_closure(
+            c4_tramp_ret_const as *const () as usize,
+            2,
+            &[Word::int(1)],
+        )?;
+        let r_empty = zed_jit_reindex_nested_owned(c, a, [empty_outer, kf_dummy].as_ptr(), 2, 2, 2);
+        let _ = (*c).heap.dec_rc(r_empty);
+
+        // 2. Prefix path + full path sharing prefix [1]:
+        //    outer = { 1 -> {}, 2 -> { 10 -> 100, 11 -> 110 } }
+        //    key_fn(kp, v): if v == unit -> (1,) else -> (1, v)
+        //    This exercises is_prefix_path (line 338-347), continue (line 368), and grp_end += 1 (line 440)!
+        unsafe extern "C" fn tramp_prefix_or_full(
+            ctx: *mut RtContext,
+            _ct: u64,
+            _cp: u64,
+            args_ptr: *const Word,
+            n_args: usize,
+        ) -> Word {
+            // SAFETY: valid test RtContext pointer and heap words owned by this test.
+            unsafe {
+                let c = &mut *ctx;
+                let args = std::slice::from_raw_parts(args_ptr, n_args);
+                let v = args.get(1).copied().unwrap_or(Word::unit());
+                let res = if v.is_unit() {
+                    c.heap.alloc_tuple(&[Word::int(1)]).unwrap_or(Word::unit())
+                } else {
+                    c.heap
+                        .alloc_tuple(&[Word::int(1), v])
+                        .unwrap_or(Word::unit())
+                };
+                for &w in args {
+                    let _ = c.heap.dec_rc(w);
+                }
+                res
+            }
+        }
+        let inner_nonempty = (*c).heap.alloc_pmap(&[
+            (Word::int(10), Word::int(100)),
+            (Word::int(11), Word::int(110)),
+        ])?;
+        let outer_mix = (*c)
+            .heap
+            .alloc_pmap(&[(Word::int(1), empty_outer), (Word::int(2), inner_nonempty)])?;
+        let kf_mix = (*c)
+            .heap
+            .alloc_closure(tramp_prefix_or_full as *const () as usize, 2, &[])?;
+        let r_mix = zed_jit_reindex_nested_owned(c, a, [outer_mix, kf_mix].as_ptr(), 2, 2, 2);
+        let _ = (*c).heap.dec_rc(r_mix);
+
+        // 3. val_fn with bad arity -> hits OutEntryRes::Abort in eval_flat_entry (line 246)
+        let vf_bad = (*c).heap.alloc_closure(
+            c4_tramp_ret_const as *const () as usize,
+            7,
+            &[Word::int(1)],
+        )?;
+        let r_vf_err =
+            zed_jit_reindex_nested_owned(c, a, [outer_mix, kf_mix, vf_bad].as_ptr(), 3, 2, 2);
+        let _ = (*c).heap.dec_rc(r_vf_err);
+
+        for limit in (64u64..=1200).step_by(8) {
+            let mut oom = RtContext::with_limits(64, limit);
+            let oc = &raw mut oom;
+            if let Ok(oe) = (*oc).heap.alloc_pmap(&[]) {
+                if let Ok(oi) = (*oc).heap.alloc_pmap(&[
+                    (Word::int(10), Word::int(100)),
+                    (Word::int(11), Word::int(110)),
+                ]) {
+                    if let Ok(oo) = (*oc)
+                        .heap
+                        .alloc_pmap(&[(Word::int(1), oe), (Word::int(2), oi)])
+                    {
+                        unsafe extern "C" fn tramp_non_prefix(
+                            ctx: *mut RtContext,
+                            _ct: u64,
+                            _cp: u64,
+                            ap: *const Word,
+                            n: usize,
+                        ) -> Word {
+                            // SAFETY: valid test RtContext pointer and heap words owned by this test.
+                            unsafe {
+                                let c = &mut *ctx;
+                                let args = std::slice::from_raw_parts(ap, n);
+                                let v = args.get(1).copied().unwrap_or(Word::unit());
+                                let res = if v.is_unit() {
+                                    c.heap.alloc_tuple(&[Word::int(99)]).unwrap_or(Word::unit())
+                                } else {
+                                    c.heap
+                                        .alloc_tuple(&[Word::int(1), v])
+                                        .unwrap_or(Word::unit())
+                                };
+                                for &w in args {
+                                    let _ = c.heap.dec_rc(w);
+                                }
+                                res
+                            }
+                        }
+                        if let Ok(okf) =
+                            (*oc)
+                                .heap
+                                .alloc_closure(tramp_non_prefix as *const () as usize, 2, &[])
+                        {
+                            let ro =
+                                zed_jit_reindex_nested_owned(oc, a, [oo, okf].as_ptr(), 2, 2, 2);
+                            let _ = (*oc).heap.dec_rc(ro);
+                            let _ = (*oc).heap.dec_rc(okf);
+                        }
+                        let _ = (*oc).heap.dec_rc(oo);
+                    }
+                    let _ = (*oc).heap.dec_rc(oi);
+                }
+                let _ = (*oc).heap.dec_rc(oe);
+            }
+            assert_eq!((*oc).heap.live_objects(), 0);
+        }
+
+        for w in [
+            vf_bad,
+            kf_mix,
+            outer_mix,
+            inner_nonempty,
+            kf_dummy,
+            empty_outer,
+        ] {
+            let _ = (*c).heap.dec_rc(w);
+        }
+        assert_eq!((*c).heap.live_objects(), 0);
+    }
+    Ok(())
+}

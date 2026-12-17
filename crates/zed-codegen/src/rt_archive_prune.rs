@@ -120,7 +120,7 @@ fn write_trap_body(body: &mut [u8], machine: u16) -> bool {
     }
 }
 
-fn resolve_shdr_table(obj: &[u8]) -> Option<(u16, usize, usize, usize, usize)> {
+fn resolve_shdr_table(obj: &[u8]) -> Option<(u16, usize, usize, usize, usize, usize)> {
     if obj.len() < 64
         || &obj[..4] != ELF_MAGIC
         || obj[4] != ELFCLASS64
@@ -157,10 +157,11 @@ fn resolve_shdr_table(obj: &[u8]) -> Option<(u16, usize, usize, usize, usize)> {
     let shstr_hdr = shoff + shstrndx * shentsize;
     let shstr_off = u64_le(obj, shstr_hdr + 24) as usize;
     let shstr_size = u64_le(obj, shstr_hdr + 32) as usize;
-    if shstr_off.saturating_add(shstr_size) > obj.len() {
+    let shstr_end = shstr_off.saturating_add(shstr_size);
+    if shstr_end > obj.len() {
         return None;
     }
-    Some((machine, shoff, shentsize, shnum, shstr_off))
+    Some((machine, shoff, shentsize, shnum, shstr_off, shstr_end))
 }
 
 fn cstr_at(buf: &[u8], start: usize) -> Option<&str> {
@@ -170,14 +171,16 @@ fn cstr_at(buf: &[u8], start: usize) -> Option<&str> {
 }
 
 fn prune_elf64_rel_panic_roots(obj: &mut [u8]) -> usize {
-    let Some((machine, shoff, shentsize, shnum, shstr_off)) = resolve_shdr_table(obj) else {
+    let Some((machine, shoff, shentsize, shnum, shstr_off, shstr_end)) = resolve_shdr_table(obj)
+    else {
         return 0;
     };
     let mut ops: Vec<(bool, usize, usize)> = Vec::new();
+    let shstr = &obj[shstr_off..shstr_end];
     for idx in 0..shnum {
         let hdr = shoff + idx * shentsize;
         let name_off = u32_le(obj, hdr) as usize;
-        let Some(sec_name) = cstr_at(obj, shstr_off.saturating_add(name_off)) else {
+        let Some(sec_name) = cstr_at(shstr, name_off) else {
             continue;
         };
         if sec_name == ".eh_frame"

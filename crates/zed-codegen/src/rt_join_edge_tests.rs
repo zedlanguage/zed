@@ -735,3 +735,323 @@ fn rt_join_edge_closures_and_happy_paths() -> Result<(), Box<dyn std::error::Err
     }
     Ok(())
 }
+
+#[expect(
+    unsafe_code,
+    reason = "unit testing C-ABI zed_jit_seq_slice_by_key_owned across all carriers"
+)]
+#[test]
+fn c4_rt_join_seq_slice_and_clamped_range_closure() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::rt_join_seq_slice::zed_jit_seq_slice_by_key_owned;
+    const SLICE_KEY_FLAG_DESC: i64 = 1;
+    const SLICE_KEY_FLAG_HAS_KEY_FN: i64 = 2;
+    const SLICE_KEY_FLAG_RANGE_ARG: i64 = 4;
+    const SLICE_KEY_FLAG_INCLUSIVE_HI: i64 = 8;
+    const SLICE_KEY_FLAG_KEY_FN_MAY_FAIL: i64 = 16;
+    let (mut ctx, at) = make_ctx_and_atoms();
+    let c = &raw mut ctx;
+    let a = &raw const at;
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let call = |c: *mut zed_rt::RtContext, args: &[Word]| -> Word {
+            zed_jit_seq_slice_by_key_owned(c, a, args.as_ptr(), args.len())
+        };
+        // Null ctx, bad arity, atom propagation, non-heap coll
+        assert_eq!(
+            zed_jit_seq_slice_by_key_owned(std::ptr::null_mut(), a, [].as_ptr(), 0),
+            Word::atom(zed_rt::builtin_atom::TYPE_MISMATCH)
+        );
+        assert_eq!(
+            call(c, &[Word::int(1), Word::int(0)]),
+            Word::atom(at.arity_mismatch)
+        );
+        assert_eq!(
+            call(
+                c,
+                &[
+                    Word::atom(at.not_found),
+                    Word::int(0),
+                    Word::int(1),
+                    Word::int(2)
+                ]
+            ),
+            Word::atom(at.not_found)
+        );
+        assert_eq!(
+            call(c, &[Word::int(1), Word::int(0), Word::int(1), Word::int(2)]),
+            Word::atom(at.type_mismatch)
+        );
+
+        let pv = (*c).heap.alloc_pvec(&[
+            Word::int(1),
+            Word::int(2),
+            Word::int(3),
+            Word::int(4),
+            Word::int(5),
+        ])?;
+        let pv_desc = (*c).heap.alloc_pvec(&[
+            Word::int(5),
+            Word::int(4),
+            Word::int(3),
+            Word::int(2),
+            Word::int(1),
+        ])?;
+        let fi64 = (*c).heap.alloc_flat_i64(&[10, 20, 30, 40], 4)?;
+        let pmap = (*c).heap.alloc_pmap(&[
+            (Word::int(1), Word::int(10)),
+            (Word::int(3), Word::int(30)),
+            (Word::int(5), Word::int(50)),
+        ])?;
+        let pset = (*c)
+            .heap
+            .alloc_pset(&[Word::int(1), Word::int(3), Word::int(5)])?;
+        let pam = (*c)
+            .heap
+            .alloc_pam_seq(&[Word::int(1), Word::int(3), Word::int(5)])?;
+        let rng = (*c).heap.alloc_range(0, 10, 1, false)?;
+        let rng_inc = (*c).heap.alloc_range(2, 5, 1, true)?;
+        let rng_open = (*c).heap.alloc_range_open(2, 1)?;
+        let kf_id = (*c)
+            .heap
+            .alloc_closure(tramp_first_arg as *const () as usize, 1, &[])?;
+        let kf_boom = (*c)
+            .heap
+            .alloc_closure(tramp_boom as *const () as usize, 1, &[])?;
+
+        // Bad range arg & bad bound arity
+        assert_eq!(
+            call(
+                c,
+                &[
+                    pv,
+                    Word::int(SLICE_KEY_FLAG_RANGE_ARG),
+                    Word::int(1),
+                    Word::int(2)
+                ]
+            ),
+            Word::atom(at.arity_mismatch)
+        );
+        assert_eq!(
+            call(c, &[pv, Word::int(SLICE_KEY_FLAG_RANGE_ARG), Word::int(1)]),
+            Word::atom(at.type_mismatch)
+        );
+        assert_eq!(
+            call(c, &[pv, Word::int(0), Word::int(1)]),
+            Word::atom(at.arity_mismatch)
+        );
+
+        for args in [
+            // PVec asc, inclusive, desc, empty, range, key_fn, may_fail
+            vec![pv, Word::int(0), Word::int(2), Word::int(4)],
+            vec![
+                pv,
+                Word::int(SLICE_KEY_FLAG_INCLUSIVE_HI),
+                Word::int(2),
+                Word::int(4),
+            ],
+            vec![
+                pv_desc,
+                Word::int(SLICE_KEY_FLAG_DESC),
+                Word::int(4),
+                Word::int(2),
+            ],
+            vec![
+                pv_desc,
+                Word::int(SLICE_KEY_FLAG_DESC | SLICE_KEY_FLAG_INCLUSIVE_HI),
+                Word::int(4),
+                Word::int(2),
+            ],
+            vec![pv, Word::int(SLICE_KEY_FLAG_RANGE_ARG), rng_inc],
+            vec![pv, Word::int(SLICE_KEY_FLAG_RANGE_ARG), rng_open],
+            vec![
+                pv,
+                Word::int(SLICE_KEY_FLAG_HAS_KEY_FN),
+                Word::int(2),
+                Word::int(4),
+                kf_id,
+            ],
+            vec![
+                pv,
+                Word::int(SLICE_KEY_FLAG_HAS_KEY_FN | SLICE_KEY_FLAG_KEY_FN_MAY_FAIL),
+                Word::int(2),
+                Word::int(4),
+                kf_id,
+            ],
+            vec![
+                pv,
+                Word::int(SLICE_KEY_FLAG_HAS_KEY_FN | SLICE_KEY_FLAG_KEY_FN_MAY_FAIL),
+                Word::int(2),
+                Word::int(4),
+                kf_boom,
+            ],
+            vec![fi64, Word::int(0), Word::int(15), Word::int(35)],
+            // Range slicing (exercises alloc_clamped_int_seq: empty, non-empty, open, desc, inclusive)
+            vec![rng, Word::int(0), Word::int(2), Word::int(6)],
+            vec![
+                rng,
+                Word::int(SLICE_KEY_FLAG_INCLUSIVE_HI),
+                Word::int(2),
+                Word::int(6),
+            ],
+            vec![rng, Word::int(0), Word::int(8), Word::int(2)],
+            vec![rng, Word::int(SLICE_KEY_FLAG_RANGE_ARG), rng_inc],
+            vec![rng, Word::int(SLICE_KEY_FLAG_RANGE_ARG), rng_open],
+            vec![
+                rng,
+                Word::int(SLICE_KEY_FLAG_DESC),
+                Word::int(6),
+                Word::int(2),
+            ],
+            vec![rng_open, Word::int(0), Word::int(3), Word::int(6)],
+            // PMap, PSet, PamSeq with & without key_fn
+            vec![pmap, Word::int(0), Word::int(1), Word::int(5)],
+            vec![
+                pmap,
+                Word::int(SLICE_KEY_FLAG_HAS_KEY_FN),
+                Word::int(1),
+                Word::int(5),
+                kf_id,
+            ],
+            vec![
+                pset,
+                Word::int(SLICE_KEY_FLAG_INCLUSIVE_HI),
+                Word::int(1),
+                Word::int(3),
+            ],
+            vec![pam, Word::int(0), Word::int(1), Word::int(5)],
+            vec![
+                pam,
+                Word::int(SLICE_KEY_FLAG_HAS_KEY_FN),
+                Word::int(1),
+                Word::int(5),
+                kf_id,
+            ],
+        ] {
+            let r = call(c, &args);
+            let _ = (*c).heap.dec_rc(r);
+        }
+
+        // OOM path in alloc_clamped_int_seq
+        let mut oom = zed_rt::RtContext::with_limits(64, 16);
+        let r_oom = crate::rt_join_seq_ops::alloc_clamped_int_seq(&mut oom, &at, 0, 100);
+        assert_eq!(r_oom, Word::atom(at.alloc_failed));
+        let r_empty = crate::rt_join_seq_ops::alloc_clamped_int_seq(&mut ctx, &at, 5, 2);
+        let _ = ctx.heap.dec_rc(r_empty);
+
+        for w in [
+            pv, pv_desc, fi64, pmap, pset, pam, rng, rng_inc, rng_open, kf_id, kf_boom,
+        ] {
+            let _ = ctx.heap.dec_rc(w);
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test closing remaining rt_join_seq_slice branches"
+)]
+fn c4_rt_join_seq_slice_empty_and_pset_closure() -> Result<(), Box<dyn std::error::Error>> {
+    use zed_rt::{RtContext, Word};
+    let mut ctx = RtContext::new(64);
+    let at = crate::AtomTable::default();
+    let c = &raw mut ctx;
+    let a = &raw const at;
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let pv_empty = (*c).heap.alloc_pvec_empty()?;
+        let pam_empty = (*c).heap.alloc_pam_seq_empty()?;
+        let pset = (*c)
+            .heap
+            .alloc_pset(&[Word::int(1), Word::int(5), Word::int(10)])?;
+        // Empty PVec, empty PamSeq, invalid receiver, and PSet slice_by_key (flags = 0: lo=2, hi=8)
+        for recv in [pv_empty, pam_empty, Word::int(42), pset] {
+            let args = [recv, Word::int(0), Word::int(2), Word::int(8)];
+            let r = crate::rt_join_seq_slice::zed_jit_seq_slice_by_key_owned(
+                c,
+                a,
+                args.as_ptr(),
+                args.len(),
+            );
+            let _ = (*c).heap.dec_rc(r);
+        }
+        // PSet with open upper bound (flags = 0, hi = unit)
+        let args_open = [pset, Word::int(0), Word::int(2), Word::unit()];
+        let r_open = crate::rt_join_seq_slice::zed_jit_seq_slice_by_key_owned(
+            c,
+            a,
+            args_open.as_ptr(),
+            args_open.len(),
+        );
+        let _ = (*c).heap.dec_rc(r_open);
+
+        for w in [pset, pam_empty, pv_empty] {
+            let _ = (*c).heap.dec_rc(w);
+        }
+        assert_eq!((*c).heap.live_objects(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test closing final 1-region gap in rt_join_seq_slice"
+)]
+fn c4_rt_join_seq_slice_flags_and_pam_empty() -> Result<(), Box<dyn std::error::Error>> {
+    use zed_rt::{RtContext, Word};
+    let mut ctx = RtContext::new(64);
+    let at = crate::AtomTable::default();
+    let c = &raw mut ctx;
+    let a = &raw const at;
+    // SAFETY: valid test RtContext pointer and heap words owned by this test.
+    unsafe {
+        let pset = (*c)
+            .heap
+            .alloc_pset(&[Word::int(1), Word::int(5), Word::int(10)])?;
+        let pam_empty = (*c).heap.alloc_pam_seq_empty()?;
+        let rng_empty = (*c).heap.alloc_range(5, 2, 1, false)?;
+        // Try flags=1 (inclusive) and flags=0 with PSet, PamSeq empty, and non-seq receiver
+        for flags in [0i64, 1, 4, 5] {
+            for recv in [pset, pam_empty, rng_empty, Word::bool(true)] {
+                let args = [recv, Word::int(flags), Word::int(1), Word::int(6)];
+                let r = crate::rt_join_seq_slice::zed_jit_seq_slice_by_key_owned(
+                    c,
+                    a,
+                    args.as_ptr(),
+                    args.len(),
+                );
+                let _ = (*c).heap.dec_rc(r);
+            }
+        }
+        unsafe extern "C" fn tramp_c4_id(
+            _c: *mut RtContext,
+            _t: u64,
+            _p: u64,
+            a: *const Word,
+            n: usize,
+        ) -> Word {
+            // SAFETY: valid test RtContext pointer and heap words owned by this test.
+            unsafe { if n > 0 { *a } else { Word::unit() } }
+        }
+        let kf_id = (*c)
+            .heap
+            .alloc_closure(tramp_c4_id as *const () as usize, 1, &[])?;
+        let args_pset_kf = [pset, Word::int(2), Word::int(1), Word::int(10), kf_id];
+        let r_pk = crate::rt_join_seq_slice::zed_jit_seq_slice_by_key_owned(
+            c,
+            a,
+            args_pset_kf.as_ptr(),
+            args_pset_kf.len(),
+        );
+        let _ = (*c).heap.dec_rc(r_pk);
+        let _ = (*c).heap.dec_rc(kf_id);
+        let _ = (*c).heap.dec_rc(rng_empty);
+        let _ = (*c).heap.dec_rc(pam_empty);
+        let _ = (*c).heap.dec_rc(pset);
+        assert_eq!((*c).heap.live_objects(), 0);
+    }
+    Ok(())
+}

@@ -217,3 +217,40 @@ fn recognizes_extended_diverging_panic_and_unwrap_roots() {
     assert!(!is_prunable_panic_root(".text.zed_aot_run_pure_imm"));
     assert!(!is_prunable_panic_root(".text.main"));
 }
+
+#[test]
+fn shstrtab_bounds_prevent_bleed_into_adjacent_sections() {
+    // Craft an ELF64 ET_REL where `.shstrtab` has size 1 (only leading NUL),
+    // immediately followed in file bytes by `.text.rust_begin_unwind\0`.
+    // A section whose `sh_name` points past `shstr_size` must NOT read into
+    // adjacent payload bytes or patch the section.
+    let mut obj = vec![0u8; 64];
+    obj[..4].copy_from_slice(ELF_MAGIC);
+    obj[4] = ELFCLASS64;
+    obj[5] = ELFDATA2LSB;
+    obj[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+    obj[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+    let shstr_off = obj.len();
+    obj.push(0); // shstr_size = 1
+    let smuggled_off = obj.len() - shstr_off;
+    obj.extend_from_slice(b".text.rust_begin_unwind\0");
+    let text_off = obj.len();
+    obj.extend_from_slice(&[0x90; 8]);
+    let shoff = obj.len();
+    obj[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+    obj[58..60].copy_from_slice(&(SHDR64_MIN_SIZE as u16).to_le_bytes());
+    obj[60..62].copy_from_slice(&3u16.to_le_bytes());
+    obj[62..64].copy_from_slice(&1u16.to_le_bytes());
+    let mut add_h = |noff: u32, off: usize, sz: usize| {
+        let mut h = [0u8; SHDR64_MIN_SIZE];
+        h[0..4].copy_from_slice(&noff.to_le_bytes());
+        h[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+        h[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+        obj.extend_from_slice(&h);
+    };
+    add_h(0, 0, 0);
+    add_h(0, shstr_off, 1); // .shstrtab is strictly 1 byte
+    add_h(smuggled_off as u32, text_off, 8); // sh_name points past shstr_size
+    assert_eq!(prune_elf64_rel_panic_roots(&mut obj), 0);
+    assert_eq!(&obj[text_off..text_off + 8], &[0x90; 8]);
+}
