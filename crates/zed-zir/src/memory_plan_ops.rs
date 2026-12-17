@@ -334,7 +334,7 @@ pub(crate) fn validate_observed_seeds(
                     func: fid,
                     param_index: pi,
                     claimed: seed,
-                    reason: "external/exported/entry/memoized/tier function cannot claim Unique or KnownShared param seed",
+                    reason: "external/exported/entry/memoized/tier fn cannot claim Unique/KnownShared seed",
                 });
             }
             let Some(obs_args) = obs else {

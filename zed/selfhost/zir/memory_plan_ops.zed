@@ -9,7 +9,14 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{NodeKind, PrimOp};
 
-import zir.memory_plan.{NodeElisionPlan, StaticCard, node_elision_plan_empty, static_card_is_known_shared};
+import zir.memory_plan.{
+  NodeElisionPlan,
+  StaticCard,
+  node_elision_plan_empty,
+  static_card_is_known_shared,
+  static_card_join,
+  static_card_tag,
+};
 
 import zir.rc_borrow_init.{borrow_value_needs_rc};
 
@@ -291,3 +298,78 @@ snapshot_input_cards(
     out' = out.push(c);
   }.out
 }
+
+/// Returns `true` iff a `#borrowed` input to [kind] may be retained (`inc_rc`) during execution.
+borrowed_input_may_retain(kind: NodeKind) -> bool = match kind {
+  #constVal(_) -> false,
+  #loadParam(_) -> false,
+  #returnNode -> false,
+  #prim(op) -> !match op {
+    #arrayLen -> true,
+    #arrayGet -> true,
+    #tupleGet(_) -> true,
+    #recordGet(_) -> true,
+    #mapLen -> true,
+    #mapGet -> true,
+    #mapContains -> true,
+    #setLen -> true,
+    #setContains -> true,
+    #bytesLen -> true,
+    #bytesGet -> true,
+    #strLen -> true,
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    #atomIs(_) -> true,
+    #atomTag -> true,
+    #atomPayload -> true,
+    _ -> false,
+  },
+  _ -> true,
+};
+
+/// Joins one `Theta` pass result into [conv], returning `(next_cards, unchanged)`.
+theta_join_step(conv: [StaticCard], pass_res: [StaticCard]) -> ([StaticCard], bool) {
+  r = loop i {
+    initial .acc: [StaticCard] = [];
+    initial .same = true;
+    while i < conv.len;
+    ic = conv[i] else #outOfBounds -> #dynamic;
+    pi = pass_res[1 + i] else #outOfBounds -> #dynamic;
+    jc = static_card_join(ic, pi);
+    acc' = acc.push(jc);
+    same' = same && static_card_tag(jc) == static_card_tag(ic);
+  };
+  (r.acc, r.same)
+}
+
+/// Returns an array of [n] `#dynamic` [StaticCard] entries.
+fill_dynamic_cards(n: int) -> [StaticCard] = fill_cards(n, #dynamic);
+
+/// Returns `true` iff [v0] appears in `ins[1..]`.
+has_dup_tail(ins: [ValueId], v0: ValueId) -> bool = loop i {
+  initial .found = false;
+  while i + 1 < ins.len && !found;
+  v = ins[i + 1] else #outOfBounds -> -1;
+  found' = v == v0;
+}.found;
+
+/// Returns `cards[1..]` for forwarding non-predicate inputs into `Gamma` branches.
+slice_cards_from_1(cards: [StaticCard]) -> [StaticCard] = loop i {
+  initial .out: [StaticCard] = [];
+  while i + 1 < cards.len;
+  c = cards[i + 1] else #outOfBounds -> #dynamic;
+  out' = out.push(c);
+}.out;
+
+/// Joins [arm_cards] pointwise into [joined] with `RC=1` in-place mutation.
+join_card_vec(joined: [StaticCard], arm_cards: [StaticCard]) -> [StaticCard] = loop oi {
+  initial .acc = joined;
+  while oi < acc.len;
+  slot = acc[oi] else #outOfBounds -> #dynamic;
+  c = arm_cards[oi] else #outOfBounds -> #dynamic;
+  acc' = acc.set(oi, static_card_join(slot, c)) else #outOfBounds -> [];
+}.acc;

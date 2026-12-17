@@ -17,6 +17,7 @@ import zir.memory_plan.{
   region_elision_plan_empty,
   static_card_is_unique,
   static_card_join,
+  static_card_tag,
 };
 
 import zir.memory_plan_ctrl.{
@@ -41,7 +42,12 @@ import zir.memory_plan_ops.{
   live_state_unique,
   snapshot_input_cards,
   state_from_joined_card,
+  fill_dynamic_cards,
   state_from_param_card,
+  has_dup_tail,
+  join_card_vec,
+  slice_cards_from_1,
+  theta_join_step,
 };
 
 import zir.memory_plan_rc.{Analyzer, apply_rc_ops, define_val, mark_stack_disqualified, rollback};
@@ -49,31 +55,6 @@ import zir.memory_plan_rc.{Analyzer, apply_rc_ops, define_val, mark_stack_disqua
 import zir.rc_borrow_init.{borrow_value_needs_rc};
 
 import zir.rc_model.{ModuleRcPlan, node_rc_ops_empty, rc_plan_node, rc_plan_region};
-
-/// Returns `true` iff [v0] appears in `ins[1..]`.
-local has_dup_tail(ins: [ValueId], v0: ValueId) -> bool = loop i {
-  initial .found = false;
-  while i + 1 < ins.len && !found;
-  v = ins[i + 1] else #outOfBounds -> -1;
-  found' = v == v0;
-}.found;
-
-/// Returns `cards[1..]` for forwarding non-predicate inputs into `Gamma` branches.
-local slice_cards_from_1(cards: [StaticCard]) -> [StaticCard] = loop i {
-  initial .out: [StaticCard] = [];
-  while i + 1 < cards.len;
-  c = cards[i + 1] else #outOfBounds -> #dynamic;
-  out' = out.push(c);
-}.out;
-
-/// Joins [arm_cards] pointwise into [joined] with `RC=1` in-place mutation.
-local join_card_vec(joined: [StaticCard], arm_cards: [StaticCard]) -> [StaticCard] = loop oi {
-  initial .acc = joined;
-  while oi < acc.len;
-  slot = acc[oi] else #outOfBounds -> #dynamic;
-  c = arm_cards[oi] else #outOfBounds -> #dynamic;
-  acc' = acc.set(oi, static_card_join(slot, c)) else #outOfBounds -> [];
-}.acc;
 
 /// Defines all outputs of a branch/else join node from [joined] cards.
 local define_joined_outputs(
@@ -399,20 +380,44 @@ local eval_theta_outputs(
   in_crypto: bool,
 ) -> Analyzer {
   empty_t: [int] = [];
-  mark1 = a.undo.len;
-  (a1, pass1) = eval_region(m, rc, a, body, in_cards, in_par, in_crypto, true);
-  (a2, to1) = rollback(m, a1, mark1, empty_t, body);
-  converged = loop i {
-    initial .acc: [StaticCard] = [];
-    while i < in_cards.len;
-    ic = in_cards[i] else #outOfBounds -> #dynamic;
-    p1 = pass1[1 + i] else #outOfBounds -> #dynamic;
-    acc' = acc.push(static_card_join(ic, p1));
-  }.acc;
-  mark2 = a2.undo.len;
-  (a3, pass2) = eval_region(m, rc, a2, body, converged, in_par, in_crypto, true);
-  (a4, to2) = rollback(m, a3, mark2, to1, body);
-  a5 = demote_touched_outer(a4, to2);
+  empty_c: [StaticCard] = [];
+  max_it = in_cards.len + 2;
+  fp = loop it {
+    initial .cur_a = a;
+    initial .conv = in_cards;
+    initial .last_p = empty_c;
+    initial .touched = empty_t;
+    initial .done = false;
+    while !done;
+    mark = cur_a.undo.len;
+    (a1, p_res) = eval_region(m, rc, cur_a, body, conv, in_par, in_crypto, true);
+    (a2, t2) = rollback(m, a1, mark, touched, body);
+    (nxt_acc, nxt_same) = theta_join_step(conv, p_res);
+    if nxt_same {
+      cur_a' = a2;
+      last_p' = p_res;
+      touched' = t2;
+      done' = true;
+    } else if it + 1 > max_it {
+      dyn_c = fill_dynamic_cards(in_cards.len);
+      m_f = a2.undo.len;
+      (af1, pf) = eval_region(m, rc, a2, body, dyn_c, in_par, in_crypto, true);
+      (af2, tf) = rollback(m, af1, m_f, t2, body);
+      cur_a' = af2;
+      conv' = dyn_c;
+      last_p' = pf;
+      touched' = tf;
+      done' = true;
+    } else {
+      cur_a' = a2;
+      conv' = nxt_acc;
+      last_p' = p_res;
+      touched' = t2;
+    }
+  };
+  converged = fp.conv;
+  pass2 = fp.last_p;
+  a5 = demote_touched_outer(fp.cur_a, fp.touched);
   def_s = live_state_scalar();
   loop i {
     initial .cur = a5;

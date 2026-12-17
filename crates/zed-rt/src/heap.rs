@@ -231,6 +231,12 @@ impl RtHeap {
             .saturating_sub(self.atomic_freed_objects.load(Ordering::Acquire))
     }
 
+    /// Releases cached dead blocks in internal freelists back to the allocator.
+    pub fn drain_freelists(&mut self) {
+        self.flat_slab.drain_dealloc();
+        self.flat_slab.drain_tuple2(&mut self.tuple2_free);
+    }
+
     /// Returns cumulative heap bytes allocated on this heap since creation.
     #[must_use]
     pub const fn total_alloc_bytes(&self) -> u64 {

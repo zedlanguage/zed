@@ -412,9 +412,13 @@ impl BenchRun {
         f: &str,
         n: usize,
         args: [&[&OwnedWord]; 2],
+        drain_cache: bool,
     ) -> Result<ScalingReport, Box<dyn Error>> {
         let sym = self.sym(f)?;
         let reps = if cfg!(debug_assertions) { 3 } else { 5 };
+        if drain_cache {
+            self.rt.heap.drain_freelists();
+        }
         let pick = |k| if k == n { args[0] } else { args[1] };
         let rep = check_scaling(lbl, n, reps, pick, |a| {
             let v = self
@@ -427,6 +431,9 @@ impl BenchRun {
                     iv
                 })
                 .unwrap_or(-1);
+            if drain_cache {
+                self.rt.heap.drain_freelists();
+            }
             assert!(v > 0, "{f} returned {v}");
             black_box(v)
         })?;
@@ -457,7 +464,7 @@ impl BenchRun {
         p: (&OwnedWord, &OwnedWord),
         cap: f64,
     ) -> BenchRes {
-        let rep = self.measure(lbl, f, n, [&[p.0], &[p.1]])?;
+        let rep = self.measure(lbl, f, n, [&[p.0], &[p.1]], true)?;
         rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
         rep.assert_bytes(BytesExpectation::MustAllocate)?;
         assert!(
@@ -580,6 +587,7 @@ fn scaling_o1_expect_zero_decides_eval_facts_and_guard() -> BenchRes {
         "probe_o1_expect_zero",
         100,
         [&[&fx, &n1][..], &[&fx, &n8][..]],
+        false,
     )?;
     rep_z.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     rep_z.assert_bytes(BytesExpectation::ExpectZero)?;
@@ -589,6 +597,7 @@ fn scaling_o1_expect_zero_decides_eval_facts_and_guard() -> BenchRes {
         "probe_o1_fast",
         100,
         [&[&fx, &n1][..], &[&fx, &n8][..]],
+        true,
     )?;
     rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     rep.assert_bytes(BytesExpectation::MustAllocate)?;

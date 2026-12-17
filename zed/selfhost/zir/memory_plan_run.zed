@@ -7,7 +7,13 @@ import zir.arr.{get_bool};
 
 import zir.ir.{ZirModule};
 
-import zir.memory_plan.{MemoryPlanSeedViolation, StaticCard, StaticMemoryPlan, static_card_is_unique};
+import zir.memory_plan.{
+  MemoryPlanSeedViolation,
+  StaticCard,
+  StaticMemoryPlan,
+  static_card_is_unique,
+  static_card_tag,
+};
 
 import zir.memory_plan_ctrl.{
   analyzer_new,
@@ -24,7 +30,7 @@ import zir.memory_plan_seeds.{validate_observed_seeds};
 
 import zir.rc_model.{ModuleRcPlan};
 
-local K = { #max_fixed_point_passes -> 3, #seed_verify_passes -> 2 };
+local K = { #max_fixed_point_passes -> 8 };
 
 /// Result of [verify_param_seeds_inductive_run].
 type SeedVerifyRes = #ok(StaticMemoryPlan) | #err(MemoryPlanSeedViolation);
@@ -46,8 +52,12 @@ verify_param_seeds_inductive_run(
   a0 = analyzer_new(m, rc, param_seeds, true);
   a1 = loop p {
     initial .cur = a0;
-    while p < K[#seed_verify_passes];
-    cur' = run_single_pass(m, rc, cur);
+    initial .done = false;
+    while p < K[#max_fixed_point_passes] && !done;
+    prev_rets = cur.func_return_cards;
+    nxt = run_single_pass(m, rc, cur);
+    cur' = nxt;
+    done' = p > 0 && card_rows_eq(prev_rets, nxt.func_return_cards);
   }.cur;
   match validate_observed_seeds(m, rc, a1.external_root_mask, param_seeds, a1.observed_call_cards) {
     #err(v) -> #err(v),
@@ -71,16 +81,12 @@ analyze_static_memory(m: ZirModule, rc: ModuleRcPlan, param_seeds: [[StaticCard]
     initial .cur = a0;
     initial .done = false;
     while pass < K[#max_fixed_point_passes] && !done;
+    prev_rets = cur.func_return_cards;
     a_run = run_single_pass(m, rc, cur);
-    if pass == 0 {
-      (a_ref, _) = refine_seeds_after_pass(a_run, !has_explicit);
-      cur' = a_ref;
-      done' = false;
-    } else {
-      (a_ref, changed) = refine_seeds_after_pass(a_run, false);
-      cur' = a_ref;
-      done' = !changed;
-    }
+    rets_changed = !card_rows_eq(prev_rets, a_run.func_return_cards);
+    (a_ref, seeds_changed) = refine_seeds_after_pass(a_run, pass == 0 && !has_explicit);
+    cur' = a_ref;
+    done' = pass > 0 && !seeds_changed && !rets_changed;
   }.cur;
   (a2, demoted) = refine_seeds_after_pass(a1, false);
   a3 = if demoted then run_single_pass(m, rc, a2) else a2;
@@ -114,3 +120,23 @@ local run_single_pass(m: ZirModule, rc: ModuleRcPlan, a: Analyzer) -> Analyzer {
     cur' = a2 with { func_return_cards = rets1 };
   }.cur
 }
+
+/// Returns `true` iff two 2D [StaticCard] tables are element-wise identical.
+local card_rows_eq(a: [[StaticCard]], b: [[StaticCard]]) -> bool = if a.len != b.len { false } else {
+  empty_c: [StaticCard] = [];
+  loop fi {
+    initial .eq = true;
+    while eq && fi < a.len;
+    ra = a[fi] else #outOfBounds -> empty_c;
+    rb = b[fi] else #outOfBounds -> empty_c;
+    eq' = if ra.len != rb.len { false } else {
+      loop ci {
+        initial .req = true;
+        while req && ci < ra.len;
+        ca = ra[ci] else #outOfBounds -> #dynamic;
+        cb = rb[ci] else #outOfBounds -> #dynamic;
+        req' = static_card_tag(ca) == static_card_tag(cb);
+      }.req
+    };
+  }.eq
+};

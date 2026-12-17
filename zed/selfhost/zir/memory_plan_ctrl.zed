@@ -30,6 +30,7 @@ import zir.memory_plan_ops.{
   LiveState,
   OptCallCards,
   bit_popcount,
+  borrowed_input_may_retain,
   escapes_container_elements,
   fill_cards,
   is_fresh_alloc_prim,
@@ -244,6 +245,7 @@ consume_owned_inputs(
     #lambda(_, _, _) -> true,
     _ -> false,
   };
+  may_retain_borrowed = borrowed_input_may_retain(kind);
   def_dyn = live_state_dynamic();
   loop idx {
     initial .cur = a;
@@ -251,16 +253,20 @@ consume_owned_inputs(
     v = ins[idx] else #outOfBounds -> -1;
     mode = modes[idx] else #outOfBounds -> #owned;
     is_owned = match mode { #owned -> true, #borrowed -> false };
-    cur' = if !borrow_value_needs_rc(m, v) || !is_owned { cur } else {
+    cur' = if !borrow_value_needs_rc(m, v) { cur } else if is_owned {
       st0 = cur.live[v] else #outOfBounds -> def_dyn;
       lh = if st0.local_handles > 0 then st0.local_handles - 1 else 0;
-      st1 = if lh > 0 {
-        st0 with { local_handles = lh, escaped = true, exact_rc = 0, card = #dynamic }
-      } else { st0 with { local_handles = lh } };
+      st1 = st0 with { local_handles = lh, escaped = true, exact_rc = 0, card = #dynamic };
       a1 = write_live(cur, v, st1);
       linear_self = idx == 0 && is_cow;
       if escapes_elems && !linear_self || is_call_or_lam { mark_stack_disqualified(a1, v) } else { a1 }
-    };
+    } else if may_retain_borrowed {
+      st0 = cur.live[v] else #outOfBounds -> def_dyn;
+      c1 = if static_card_is_unique(st0.card) then #dynamic else st0.card;
+      st1 = st0 with { escaped = true, exact_rc = 0, card = c1 };
+      a1 = write_live(cur, v, st1);
+      mark_stack_disqualified(a1, v)
+    } else { cur };
   }.cur
 }
 
@@ -340,9 +346,13 @@ eval_load_param_outputs(m: ZirModule, a: Analyzer, rid: RegionId, index: int, ou
     while i < outs.len;
     ov = outs[i] else #outOfBounds -> -1;
     cur' = if !borrow_value_needs_rc(m, ov) { define_val(cur, ov, live_state_scalar()) } else if pvid >= 0 {
-      st = cur.live[pvid] else #outOfBounds -> def_dyn;
-      a1 = define_val(cur, ov, st);
-      mark_stack_disqualified(a1, ov)
+      pst = cur.live[pvid] else #outOfBounds -> def_dyn;
+      xfer = outs.len == 1 && live_is_provably_unique(pst);
+      lh = if pst.local_handles > 0 then pst.local_handles - 1 else 0;
+      consumed = pst with { local_handles = lh, escaped = true, exact_rc = 0, card = #dynamic };
+      a0 = mark_stack_disqualified(write_live(cur, pvid, consumed), pvid);
+      ov_st = if xfer then pst else def_dyn;
+      mark_stack_disqualified(define_val(a0, ov, ov_st), ov)
     } else { define_val(cur, ov, def_dyn) };
   }.cur
 }

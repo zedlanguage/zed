@@ -178,12 +178,25 @@ impl Analyzer<'_> {
             if !value_needs_rc(self.module, ov) {
                 self.define_val(ov, LiveState::scalar());
             } else if let Some(pv) = pvid {
-                let st = self
+                let pst = self
                     .live
                     .get(pv.index())
                     .copied()
                     .unwrap_or(LiveState::dynamic());
-                self.define_val(ov, st);
+                let transfer_unique = outs.len() == 1 && pst.is_provably_unique();
+                let mut consumed = pst;
+                consumed.local_handles = consumed.local_handles.saturating_sub(1);
+                consumed.escaped = true;
+                consumed.exact_rc = 0;
+                consumed.card = StaticCard::Dynamic;
+                self.write_live(pv, consumed);
+                self.stack_disqualified.insert(pv.index());
+                let ov_st = if transfer_unique {
+                    pst
+                } else {
+                    LiveState::dynamic()
+                };
+                self.define_val(ov, ov_st);
                 self.stack_disqualified.insert(ov.index());
             } else {
                 self.define_val(ov, LiveState::dynamic());
@@ -292,7 +305,7 @@ impl Analyzer<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "runs 2-pass monotone fixed point over Theta body preserving loop-carried Unique accumulators"
+        reason = "runs monotone fixed point over Theta body preserving loop-carried Unique accumulators"
     )]
     fn eval_theta_outputs(
         &mut self,
@@ -305,17 +318,23 @@ impl Analyzer<'_> {
         in_crypto: bool,
     ) {
         let mut touched = Vec::new();
-        let mark1 = self.undo.len();
-        let pass1 = self.eval_region(body, in_cards, in_par, in_crypto, true);
-        self.rollback(mark1, &mut touched, body);
-        let converged: Vec<StaticCard> = in_cards
-            .iter()
-            .enumerate()
-            .map(|(i, &ic)| ic.join(pass1.get(1 + i).copied().unwrap_or(StaticCard::Dynamic)))
-            .collect();
-        let mark2 = self.undo.len();
-        let pass2 = self.eval_region(body, &converged, in_par, in_crypto, true);
-        self.rollback(mark2, &mut touched, body);
+        let mut converged: Vec<StaticCard> = in_cards.to_vec();
+        let mut pass2 = Vec::new();
+        let max_iters = converged.len().saturating_mul(2).saturating_add(2);
+        for _ in 0..max_iters {
+            let mark = self.undo.len();
+            pass2 = self.eval_region(body, &converged, in_par, in_crypto, true);
+            self.rollback(mark, &mut touched, body);
+            let next: Vec<StaticCard> = converged
+                .iter()
+                .enumerate()
+                .map(|(i, &ic)| ic.join(pass2.get(1 + i).copied().unwrap_or(StaticCard::Dynamic)))
+                .collect();
+            if next == converged {
+                break;
+            }
+            converged = next;
+        }
         self.demote_touched_outer(&touched);
         for (i, &ov) in outs.iter().enumerate() {
             if !value_needs_rc(self.module, ov) {

@@ -170,3 +170,23 @@ fn c_abi_unique_drop_and_poison_oracle_entrypoints_work_and_guard_null() {
         assert_eq!(zed_rt_ctx_free_checked(ctx), 0);
     }
 }
+
+#[test]
+fn drain_freelists_releases_slab_and_tuple2_caches_cleanly() -> TestRes {
+    let mut heap = RtHeap::new();
+    let flat = heap.alloc_flat_i64(&[10, 20, 30, 40], 4)?;
+    heap.drop_unique_inner(flat)?;
+    #[expect(unsafe_code, reason = "allocating raw-Word tuple on test heap")]
+    // SAFETY: Scalar elements require no heap ownership preconditions.
+    let t2 = unsafe { heap.alloc_tuple(&[Word::int(1), Word::int(2)]) }?;
+    heap.drop_unique_inner(t2)?;
+    assert_eq!(heap.live_objects(), 0);
+
+    heap.drain_freelists();
+    assert_eq!(heap.live_objects(), 0);
+
+    let flat2 = heap.alloc_flat_i64(&[50, 60, 70, 80], 4)?;
+    heap.drop_unique_inner(flat2)?;
+    assert_eq!(heap.live_objects(), 0);
+    Ok(())
+}

@@ -9,7 +9,7 @@
 
 use zed_ds::{BitSet, DenseMap, Id};
 
-use crate::ir::{FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+use crate::ir::{FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 use crate::memory_plan::{
     MemoryPlanSeedViolation, NodeElisionPlan, RegionElisionPlan, StaticCard, StaticMemoryPlan,
 };
@@ -48,13 +48,12 @@ pub(crate) fn analyze_static_memory(
 ) -> StaticMemoryPlan {
     let mut a = Analyzer::new(module, rc, param_seeds, false);
     let has_explicit = !param_seeds.is_empty();
-    for pass in 0..3 {
+    for pass in 0..8 {
+        let prev_rets = a.func_return_cards.clone();
         a.run_single_pass();
-        if pass == 0 {
-            if !a.refine_seeds_after_pass(!has_explicit) && has_explicit {
-                // Keep pass 1 to propagate refined return cards into callers.
-            }
-        } else if !a.refine_seeds_after_pass(false) {
+        let rets_changed = a.func_return_cards != prev_rets;
+        let seeds_changed = a.refine_seeds_after_pass(pass == 0 && !has_explicit);
+        if pass > 0 && !seeds_changed && !rets_changed {
             break;
         }
     }
@@ -71,8 +70,12 @@ pub(crate) fn analyze_and_verify_seeds(
     param_seeds: &DenseMap<FuncId, Vec<StaticCard>>,
 ) -> Result<StaticMemoryPlan, MemoryPlanSeedViolation> {
     let mut a = Analyzer::new(module, rc, param_seeds, true);
-    for _pass in 0..2 {
+    for pass in 0..8 {
+        let prev_rets = a.func_return_cards.clone();
         a.run_single_pass();
+        if pass > 0 && a.func_return_cards == prev_rets {
+            break;
+        }
     }
     validate_observed_seeds(
         module,
@@ -417,11 +420,9 @@ impl<'a> Analyzer<'a> {
                     .copied()
                     .unwrap_or(LiveState::dynamic());
                 st.local_handles = st.local_handles.saturating_sub(1);
-                if st.local_handles > 0 {
-                    st.escaped = true;
-                    st.exact_rc = 0;
-                    st.card = StaticCard::Dynamic;
-                }
+                st.escaped = true;
+                st.exact_rc = 0;
+                st.card = StaticCard::Dynamic;
                 self.write_live(v, st);
                 let linear_self =
                     idx == 0 && matches!(kind, NodeKind::Prim(op) if is_linear_cow_mutator(op));
@@ -435,7 +436,51 @@ impl<'a> Analyzer<'a> {
                 {
                     self.stack_disqualified.insert(v.index());
                 }
+            } else if borrowed_input_may_retain(kind) {
+                let mut st = self
+                    .live
+                    .get(v.index())
+                    .copied()
+                    .unwrap_or(LiveState::dynamic());
+                st.escaped = true;
+                st.exact_rc = 0;
+                if st.card.is_unique() {
+                    st.card = StaticCard::Dynamic;
+                }
+                self.write_live(v, st);
+                self.stack_disqualified.insert(v.index());
             }
         }
+    }
+}
+
+const fn borrowed_input_may_retain(kind: NodeKind) -> bool {
+    match kind {
+        NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return => false,
+        NodeKind::Prim(op) => !matches!(
+            op,
+            PrimOp::ArrayLen
+                | PrimOp::ArrayGet
+                | PrimOp::TupleGet(_)
+                | PrimOp::RecordGet(_)
+                | PrimOp::MapLen
+                | PrimOp::MapGet
+                | PrimOp::MapContains
+                | PrimOp::SetLen
+                | PrimOp::SetContains
+                | PrimOp::BytesLen
+                | PrimOp::BytesGet
+                | PrimOp::StrLen
+                | PrimOp::Eq
+                | PrimOp::Ne
+                | PrimOp::Lt
+                | PrimOp::Le
+                | PrimOp::Gt
+                | PrimOp::Ge
+                | PrimOp::AtomIs(_)
+                | PrimOp::AtomTag
+                | PrimOp::AtomPayload
+        ),
+        _ => true,
     }
 }
