@@ -98,6 +98,28 @@ local span_key(sp: Span) -> Utf8String = int_to_str(sp.file.raw)
   ++ ":"
   ++ int_to_str(sp.end.raw);
 
+/// Encodes an [ImportSpec] deduplication key: real source spans deduplicate by `Span` so rewritten top-level
+/// imports suppress their un-rewritten AST duplicates, while synthetic spans deduplicate by canonical path
+/// segments.
+///
+/// ## Params
+/// - [spec]: Import specification to key.
+///
+/// ## Returns
+/// Canonical deduplication key string.
+local import_dedup_key(spec: ImportSpec) -> Utf8String {
+  if spec.span.is_synthetic {
+    path_key = loop i {
+      initial .acc = "syn:";
+      while i < spec.path.len;
+      seg = spec.path[i] else #outOfBounds -> SymId(raw: 0);
+      acc' = acc ++ int_to_str(seg.raw) ++ ".";
+    }.acc;
+    return path_key;
+  };
+  span_key(spec.span)
+}
+
 /// Builds a cloned `UnitGraph` augmented with all nested block-level imports from [input_map] (deduplicated
 /// by source `Span`) for topological dependency ordering.
 ///
@@ -137,7 +159,7 @@ build_workspace_topo_graph(graph: UnitGraph, input_map: Map(int, WorkspaceUnitIn
       initial .seen: Set(Utf8String) = Set();
       while k < imps.len;
       spec: ImportSpec = imps[k] else #outOfBounds -> dummy_sp;
-      seen' = seen.insert(span_key(spec.span));
+      seen' = seen.insert(import_dedup_key(spec));
       ct' = unit_graph_add_import(ct, tid, spec);
     };
     // Append any nested imports not already seen by span.
@@ -150,7 +172,7 @@ build_workspace_topo_graph(graph: UnitGraph, input_map: Map(int, WorkspaceUnitIn
           initial seen = seeded.seen;
           while k < all_specs.len;
           spec: ImportSpec = all_specs[k] else #outOfBounds -> dummy_sp;
-          sk = span_key(spec.span);
+          sk = import_dedup_key(spec);
           if !seen.contains(sk) {
             seen' = seen.insert(sk);
             ct' = unit_graph_add_import(ct, tid, spec);

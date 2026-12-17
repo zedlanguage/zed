@@ -393,18 +393,31 @@ pub(crate) fn build_workspace_topo_graph(
         for cap in info.required_capabilities.iter() {
             topo.require_capability(tid, cap);
         }
-        let mut seen_imports = zed_hash::FastHashSet::default();
+        let mut seen_spans = zed_hash::FastHashSet::default();
+        let mut seen_synthetic = zed_hash::FastHashSet::default();
         for spec in &info.imports {
-            seen_imports.insert((spec.span, spec.path.clone()));
+            let _ = record_topo_import(&mut seen_spans, &mut seen_synthetic, spec);
             topo.add_import(tid, spec.clone());
         }
         if let Some(&inp) = input_map.get(uid) {
             for spec in extract_all_imports_from_ast(inp.arena, inp.top_decls) {
-                if seen_imports.insert((spec.span, spec.path.clone())) {
+                if record_topo_import(&mut seen_spans, &mut seen_synthetic, &spec) {
                     topo.add_import(tid, spec);
                 }
             }
         }
     }
     topo
+}
+
+fn record_topo_import(
+    seen_spans: &mut zed_hash::FastHashSet<zed_span::Span>,
+    seen_synthetic: &mut zed_hash::FastHashSet<Vec<zed_intern::SymId>>,
+    spec: &ImportSpec,
+) -> bool {
+    if spec.span.is_synthetic() {
+        seen_synthetic.insert(spec.path.clone())
+    } else {
+        seen_spans.insert(spec.span)
+    }
 }
