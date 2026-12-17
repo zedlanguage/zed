@@ -179,31 +179,37 @@ local step_ctrl_op(
     }.cur;
     mark_unr(s1)
   } else if op >= WASM_OP[#call] && op <= WASM_OP[#returnCall] {
-    pk1 = read_u32_pk(bytes, p, end);
-    if pk1 < 0 { fail_body(st) } else if op == WASM_OP[#callIndirect] {
-      bpk = read_u32_pk(bytes, pk_pos(pk1), end);
-      tbl_ok = bpk >= 0
-        && pk_val(bpk) < m.tbl_tys.len
-        && get_byte(m.tbl_tys, pk_val(bpk), -1) == WASM_VAL[#funcref];
-      if !tbl_ok { fail_body(st) } else {
-        step_call_sig(
-          pop_ty(set_pos(st, pk_pos(bpk)), WASM_VAL[#i32], m)[0],
-          pk_val(pk1),
-          false,
-          fn_ty_idx,
-          m,
-        )
-      }
-    } else if pk_val(pk1) >= m.fn_ty.len { fail_body(st) } else {
-      step_call_sig(
-        set_pos(st, pk_pos(pk1)),
-        get_byte(m.fn_ty, pk_val(pk1), -1),
-        op == WASM_OP[#returnCall],
-        fn_ty_idx,
-        m,
-      )
-    }
+    step_call_op(bytes, op, p, end, st, fn_ty_idx, m)
   } else { fail_body(st) }
+}
+
+local step_call_op(
+  bytes: [int],
+  op: int,
+  p: int,
+  end: int,
+  st: BodySt,
+  fn_ty_idx: int,
+  m: WasmModMeta,
+) -> BodySt {
+  pk1 = read_u32_pk(bytes, p, end);
+  if pk1 < 0 { fail_body(st) } else if op == WASM_OP[#callIndirect] {
+    bpk = read_u32_pk(bytes, pk_pos(pk1), end);
+    tbl_ok = bpk >= 0
+      && pk_val(bpk) < m.tbl_tys.len
+      && get_byte(m.tbl_tys, pk_val(bpk), -1) == WASM_VAL[#funcref];
+    if !tbl_ok { fail_body(st) } else {
+      step_call_sig(pop_ty(set_pos(st, pk_pos(bpk)), WASM_VAL[#i32], m)[0], pk_val(pk1), false, fn_ty_idx, m)
+    }
+  } else if pk_val(pk1) >= m.fn_ty.len { fail_body(st) } else {
+    step_call_sig(
+      set_pos(st, pk_pos(pk1)),
+      get_byte(m.fn_ty, pk_val(pk1), -1),
+      op == WASM_OP[#returnCall],
+      fn_ty_idx,
+      m,
+    )
+  }
 }
 
 /// Returns packed `max_align + val_type * 8 + is_store * 2048` for linear memory opcodes (`0x28..=0x3E`).

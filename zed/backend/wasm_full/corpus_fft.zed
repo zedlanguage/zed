@@ -9,7 +9,9 @@ import lower.{lower_zir_module};
 
 import lower_ir.{ZirFunc, ZirModule, zb_finish, zb_new, zb_push_code};
 
-import sections.{VAL_F64, VAL_I32, VAL_I64, validate_core_module};
+import consts.{WASM_VAL};
+
+import sections.{validate_core_module};
 
 /// NTT prime modulus (`p = 998244353 = 119 * 2^23 + 1`, primitive root `g = 3`).
 NTT_MOD() -> int[1..] = 998244353;
@@ -45,17 +47,10 @@ local ref_isqrt(n: int) -> int = if n <= 0 { 0 } else {
   }.x
 };
 
-/// 3-bit reversal for radix-2 length `N = 8` Cooley-Tukey bit-reversal permutation.
-local ref_bit_rev3(k: int[0..=7]) -> int = match k {
-  0 -> 0,
-  1 -> 4,
-  2 -> 2,
-  3 -> 6,
-  4 -> 1,
-  5 -> 5,
-  6 -> 3,
-  7 -> 7,
-};
+/// 3-bit reversal total constant map for radix-2 length `N = 8` Cooley-Tukey bit-reversal permutation.
+local BIT_REV3 = [0, 4, 2, 6, 1, 5, 3, 7];
+
+local ref_bit_rev3(k: int[0..=7]) -> int = BIT_REV3[k];
 
 /// Pure-Zed reference oracle for Corpus App 1: iterative radix-2 Cooley-Tukey NTT (`N = 8`) followed by
 /// Parseval spectral checksum + exact `f64` spectral energy norm.
@@ -116,14 +111,14 @@ local build_zir_mod_pow() -> ZirFunc {
       ++ "56 64 4 3 4 0 12 0 4 2 14 0 5 3 58 0 4 0 4 0 12 0 4 2 14 0 5 0 4 1 2 1 20 0 5 1 59 "
       ++ "0 58 0 58 0 4 3",
   );
-  zb_finish("", [VAL_I64(), VAL_I64(), VAL_I64()], VAL_I64(), [VAL_I64()], b)
+  zb_finish("", [WASM_VAL[#i64], WASM_VAL[#i64], WASM_VAL[#i64]], WASM_VAL[#i64], [WASM_VAL[#i64]], b)
 }
 
 /// Builds Low-ZIR helper func `1`: `bit_rev3(k: i32) -> i32`.
 local build_zir_bit_rev3() -> ZirFunc {
   // ((k & 1) << 2) | (k & 2) | ((k >> 2) & 1)
   b = zb_push_code(zb_new(), "4 0 1 1 31 0 1 2 33 0 4 0 1 2 31 0 32 0 4 0 1 2 34 0 1 1 31 0 32 0");
-  zb_finish("", [VAL_I32()], VAL_I32(), [], b)
+  zb_finish("", [WASM_VAL[#i32]], WASM_VAL[#i32], [], b)
 }
 
 /// Builds Low-ZIR exported func `2`: `ntt8_spectral(seed: i64) -> i64`.
@@ -155,21 +150,21 @@ local build_zir_ntt8_entry() -> ZirFunc {
   );
   zb_finish(
     "ntt8_spectral",
-    [VAL_I64()],
-    VAL_I64(),
+    [WASM_VAL[#i64]],
+    WASM_VAL[#i64],
     [
-      VAL_I32(),
-      VAL_I32(),
-      VAL_I32(),
-      VAL_I32(),
-      VAL_I32(),
-      VAL_I64(),
-      VAL_I64(),
-      VAL_I64(),
-      VAL_I64(),
-      VAL_I64(),
-      VAL_F64(),
-      VAL_F64(),
+      WASM_VAL[#i32],
+      WASM_VAL[#i32],
+      WASM_VAL[#i32],
+      WASM_VAL[#i32],
+      WASM_VAL[#i32],
+      WASM_VAL[#i64],
+      WASM_VAL[#i64],
+      WASM_VAL[#i64],
+      WASM_VAL[#i64],
+      WASM_VAL[#i64],
+      WASM_VAL[#f64],
+      WASM_VAL[#f64],
     ],
     body,
   )
