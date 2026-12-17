@@ -35,12 +35,9 @@ fn collect_step_maps(
         }
     }
     let mut scalar_latest: FastHashMap<ValueId, usize> = FastHashMap::default();
-    if let Some(reg) = zir.regions.get(rid) {
-        for &rv in &reg.results {
-            scalar_latest.entry(rv).or_insert(node_order.len());
-        }
-    }
+    let mut in_order: FastHashSet<NodeId> = FastHashSet::default();
     for (pos, &nid) in node_order.iter().enumerate() {
+        in_order.insert(nid);
         if !act_nodes.contains(&nid) {
             visit_node_uses(zir, opt, nid, |iv| {
                 scalar_latest
@@ -48,6 +45,18 @@ fn collect_step_maps(
                     .and_modify(|p| *p = (*p).min(pos))
                     .or_insert(pos);
             });
+        }
+    }
+    if let Some(reg) = zir.regions.get(rid) {
+        for &rv in &reg.results {
+            scalar_latest.entry(rv).or_insert(node_order.len());
+        }
+        for &nid in &reg.nodes {
+            if !in_order.contains(&nid) && !act_nodes.contains(&nid) {
+                visit_node_uses(zir, opt, nid, |iv| {
+                    scalar_latest.entry(iv).or_insert(node_order.len());
+                });
+            }
         }
     }
     StepMaps {
@@ -170,12 +179,12 @@ pub(super) fn materialize_plan(
     let mut needs_extract: FastHashSet<ValueId> = FastHashSet::default();
     if let Some(reg) = zir.regions.get(rid) {
         needs_extract.extend(reg.results.iter().copied());
-    }
-    for &nid in node_order {
-        if !act_nodes.contains(&nid) {
-            visit_node_uses(zir, opt, nid, |iv| {
-                needs_extract.insert(iv);
-            });
+        for &nid in &reg.nodes {
+            if !act_nodes.contains(&nid) {
+                visit_node_uses(zir, opt, nid, |iv| {
+                    needs_extract.insert(iv);
+                });
+            }
         }
     }
     for (ci, c) in cands.iter().enumerate() {
@@ -209,3 +218,7 @@ pub(super) fn materialize_plan(
     }
     plan
 }
+
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod tests;

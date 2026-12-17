@@ -1,0 +1,434 @@
+//! Deterministic JSON record scanner, 256-byte LUT classifier, and signed int parser (`json_escape_scan`).
+//!
+//! Pre-generates a contiguous pool of 2,048 deterministic JSON records (`seed = 987654321`) with mixed ASCII,
+//! escape sequences, control bytes, and 2-byte UTF-8 pairs, then scans `N` selected records byte-by-byte to
+//! accumulate escape counts, structural tokens, escaped output byte length, signed integer field sums, and a
+//! 56-bit rolling checksum.
+//!
+//! ## Performance Architecture
+//! - Synthesizes the 2,048-record pool via zero-non-tail-call mutual tail recursion (`[build_pool_rec]` <->
+//!   `[build_pool_msg]` <-> `[build_pool_pack]`), storing every raw byte chunk-aligned at 7 bytes per `[U56]`
+//!   word (`~6-7x` fewer array loads per scanned record, zero `Theta`/`pvec_set` setup overhead, zero
+//!   `proof_taint`).
+//! - Scans records via zero-frame mutual tail calls (`[scan_rec_next]` <-> `[scan_byte]` <->
+//!   `[scan_rec_commit]`), eliminating 1,000,000 per-record 6-tuple heap allocations.
+//! - Uses a closed `0..=255` `.rodata` LUT (`match b`) plus a static `IntervalSet` bitmask fast path
+//!   (`b is not int[0..=31, 34, 92]`) to skip escape/integer work on plain string bytes.
+
+/// 31-bit non-negative LCG state (`0..=2^31 - 1`).
+local type U31 = int[0..=2147483647];
+
+/// Unsigned 56-bit rolling checksum or 7-byte packed chunk (`0..=2^56 - 1`).
+local type U56 = int[0..=72057594037927935];
+
+/// Unsigned byte value (`0..=255`).
+local type Byte = int[0..=255];
+
+/// Chunk offset inside the 7-byte-packed 2,048-record pool.
+local type ChunkPos = int[0..=30000];
+
+/// Packed record span word `chunk_start * 256 + rec_len`.
+local type SpanWord = int[0..=67108864];
+
+/// Outer record counter (`0..=10^8`).
+local type RecIdx = int[0..=100000000];
+
+/// Byte length or remaining byte counter for a single JSON record (`0..=255`).
+local type RecLen = int[0..=255];
+
+/// Bounded per-record counter (`0..=10000`).
+local type RecCount = int[0..=10000];
+
+/// Unsigned decimal magnitude accumulator for JSON integer fields (`0..=10^8`).
+local type NumAcc = int[0..=100000000];
+
+/// Signed per-record sum of parsed integer fields.
+local type RecSum = int[-1000000000..=1000000000];
+
+/// Bounded global count accumulator (`0..=10^14`).
+local type TotCount = int[0..=100000000000000];
+
+/// Bounded global signed sum accumulator (`-10^15..=10^15`).
+local type TotSum = int[-1000000000000000..=1000000000000000];
+
+/// Scanner FSM state: `0` normal, `1` string, `2` post-backslash, `3` +int, `4` -int.
+local type ScanMode = int[0..=4];
+
+/// Carry-propagated byte-lane multiplier `256^k` (`1..=256^6`) inside a 7-byte `[U56]` word.
+local type ByteMul = int[1..=281474976710656];
+
+local POOL_SIZE = 2048;
+
+local MASK56 = 72057594037927935;
+
+local SPLIT48_DIV = 281474976710656;
+
+local SPLIT48_MASK = 281474976710655;
+
+local SPAN_SHIFT = 256;
+
+local SPAN_MASK = 255;
+
+local ESC_CHARS = [34, 92, 110, 116, 114, 98, 102, 47];
+
+local PUNCT_CHARS = [123, 125, 91, 93, 58, 44, 32, 45];
+
+/// Maps a bounded decimal digit `0..=9` to its single ASCII character (`"0"`..`"9"`).
+local dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
+
+/// Maps a bounded 4-bit nibble `0..=15` to its lowercase ASCII hex character (`"0"`..`"f"`).
+local hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+
+/// Formats a non-negative integer in canonical base-10 decimal notation without leading zeros.
+local fmt_uint(v: int[0..]) -> Utf8String = if v < 10 then dec_digit(v) else fmt_uint(v div 10)
+  ++ dec_digit(v mod 10);
+
+/// Formats any signed integer [v] in canonical base-10 ASCII.
+local fmt_int(v: int) -> Utf8String = if v < 0 then "-" ++ fmt_uint(abs(v)) else fmt_uint(v);
+
+/// Formats a 56-bit unsigned integer [v] as exactly [rem] zero-padded lowercase hex digits.
+local fmt_hex14(v: int[0..], rem: int[0..=14], acc: Utf8String) -> Utf8String = if rem
+  == 0 then acc else fmt_hex14(v div 16, rem - 1, hex_nibble(bitAnd(v, 15)) ++ acc);
+
+/// Parses a leading non-negative CLI record count (`0..=10^8`) from [s], returning [fallback] if empty.
+local parse_nonneg_int(s: Utf8String, fallback: int[0..=100000000]) -> int[0..=100000000] {
+  len = s.byte_len;
+  if len <= 0 { fallback } else {
+    parsed = loop i {
+      initial .acc: int[0..=100000000] = 0;
+      initial .saw = false;
+      initial .done = false;
+      while i < len;
+      if !done {
+        b = s.byte_at(i) else #outOfBounds -> 0;
+        if b is int[48..=57] {
+          next = acc * 10 + (b - 48);
+          acc' = if next <= 100000000 then next else 100000000;
+          saw' = true;
+        } else if saw {
+          done' = true;
+        };
+      };
+    };
+    if parsed.saw then parsed.acc else fallback
+  }
+}
+
+/// Synthesizes JSON record [idx] header bytes (`{"id":...,"v":...,"m":"`) and chains to `[build_pool_msg]`.
+local build_pool_rec(idx: int[0..=2048], rng: U31, chunks: [U56], c_cnt_tot: ChunkPos, spans: [SpanWord]) -> (
+  [U56],
+  [SpanWord],
+) = if idx >= POOL_SIZE { (chunks, spans) } else {
+  s1 = bitAnd(rng * 1103515245 + 12345, 2147483647);
+  id_val = s1 mod 100000;
+  s2 = bitAnd(s1 * 1103515245 + 12345, 2147483647);
+  score_val = s2 mod 2001 - 1000;
+  s3 = bitAnd(s2 * 1103515245 + 12345, 2147483647);
+  msg_len = 8 + s3 mod 24;
+  b1: [Byte] = [123, 34, 105, 100, 34, 58];
+  b2a = if id_val >= 10000 then b1.push(48 + id_val div 10000 mod 10) else b1;
+  b2b = if id_val >= 1000 then b2a.push(48 + id_val div 1000 mod 10) else b2a;
+  b2c = if id_val >= 100 then b2b.push(48 + id_val div 100 mod 10) else b2b;
+  b2d = if id_val >= 10 then b2c.push(48 + id_val div 10 mod 10) else b2c;
+  b2 = b2d.push(48 + id_val mod 10);
+  b3 = b2.push(44).push(34).push(118).push(34).push(58);
+  b4s = if score_val < 0 then b3.push(45) else b3;
+  asv = if score_val < 0 then -score_val else score_val;
+  b4a = if asv >= 1000 then b4s.push(48 + asv div 1000 mod 10) else b4s;
+  b4b = if asv >= 100 then b4a.push(48 + asv div 100 mod 10) else b4a;
+  b4c = if asv >= 10 then b4b.push(48 + asv div 10 mod 10) else b4b;
+  b4 = b4c.push(48 + asv mod 10);
+  b5 = b4.push(44).push(34).push(109).push(34).push(58).push(34);
+  build_pool_msg(idx, 0, msg_len, s3, b5, chunks, c_cnt_tot, spans)
+};
+
+/// Appends [msg_len] synthetic message items (escapes, control bytes, 2-byte UTF-8, ASCII) for record [idx].
+local build_pool_msg(
+  idx: int[0..=2047],
+  k: int[0..=32],
+  msg_len: int[8..=31],
+  rng: U31,
+  mbuf: [Byte],
+  chunks: [U56],
+  c_start: ChunkPos,
+  spans: [SpanWord],
+) -> ([U56], [SpanWord]) = if k >= msg_len {
+  rec_raw = mbuf.push(34).push(125);
+  rlen = min(rec_raw.len(), 255);
+  build_pool_pack(idx, rec_raw, 0, rlen, 0, 1, 0, rng, chunks, c_start, c_start, spans)
+} else {
+  ms1 = bitAnd(rng * 1103515245 + 12345, 2147483647);
+  t = ms1 mod 100;
+  ms2 = bitAnd(ms1 * 1103515245 + 12345, 2147483647);
+  nbuf = if t < 6 { mbuf.push(92).push(ESC_CHARS[bitAnd(ms2, 7)]) } else if t < 11 {
+    mbuf.push(bitAnd(ms2, 31))
+  } else if t < 16 { mbuf.push(195).push(128 + bitAnd(ms2, 63)) } else if t < 24 {
+    mbuf.push(PUNCT_CHARS[bitAnd(ms2, 7)])
+  } else if t < 42 { mbuf.push(48 + ms2 mod 10) } else {
+    c = ms2 mod 52;
+    mbuf.push(if c < 26 then 97 + c else 65 + (c - 26))
+  };
+  build_pool_msg(idx, min(k + 1, 32), msg_len, ms2, nbuf, chunks, c_start, spans)
+};
+
+/// Packs raw record bytes [raw] (`0..<rlen`) into chunk-aligned 7-byte `[U56]` words and records its span.
+local build_pool_pack(
+  idx: int[0..=2047],
+  raw: [Byte],
+  pos: RecLen,
+  rlen: RecLen,
+  chunk: U56,
+  bmul: ByteMul,
+  cnt: int[0..=6],
+  rng: U31,
+  chunks: [U56],
+  c_start: ChunkPos,
+  c_cur: ChunkPos,
+  spans: [SpanWord],
+) -> ([U56], [SpanWord]) = if pos >= rlen {
+  c2 = if cnt > 0 then chunks.push(chunk) else chunks;
+  nc = if cnt > 0 then min(c_cur + 1, 30000) else c_cur;
+  build_pool_rec(idx + 1, rng, c2, nc, spans.push(c_start * SPAN_SHIFT + rlen))
+} else {
+  b = raw[pos] else #outOfBounds -> 0;
+  cand = chunk + b * bmul;
+  nchunk = if cand <= MASK56 then cand else chunk;
+  next_p = min(pos + 1, 255);
+  if cnt == 6 {
+    build_pool_pack(
+      idx,
+      raw,
+      next_p,
+      rlen,
+      0,
+      1,
+      0,
+      rng,
+      chunks.push(nchunk),
+      c_start,
+      min(c_cur + 1, 30000),
+      spans,
+    )
+  } else {
+    nbmul: ByteMul = if bmul <= 1099511627776 then bmul * 256 else 281474976710656;
+    build_pool_pack(idx, raw, next_p, rlen, nchunk, nbmul, cnt + 1, rng, chunks, c_start, c_cur, spans)
+  }
+};
+
+/// Selects pool record `((i * 131) + (i div 16)) & 2047` and tail-calls `[scan_byte]`.
+local scan_rec_next(
+  i: RecIdx,
+  n: RecIdx,
+  pool: [U56],
+  spans: [SpanWord],
+  esc_needed: TotCount,
+  esc_seqs: TotCount,
+  tokens: TotCount,
+  out_bytes: TotCount,
+  val_sum: TotSum,
+  chk: U56,
+) -> (TotCount, TotCount, TotCount, TotCount, TotSum, U56) = if i >= n {
+  (esc_needed, esc_seqs, tokens, out_bytes, val_sum, chk)
+} else {
+  pidx = bitAnd(i * 131 + i div 16, 2047);
+  sp = spans[pidx] else #outOfBounds -> 0;
+  c_pos = min(sp div SPAN_SHIFT, 30000);
+  rlen = bitAnd(sp, SPAN_MASK);
+  scan_byte(
+    i,
+    n,
+    pool,
+    spans,
+    c_pos,
+    rlen,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    esc_needed,
+    esc_seqs,
+    tokens,
+    out_bytes,
+    val_sum,
+    chk,
+  )
+};
+
+/// Commits one completed record's totals and 56-bit rolling checksum, then chains to `[scan_rec_next]`.
+local scan_rec_commit(
+  i: RecIdx,
+  n: RecIdx,
+  pool: [U56],
+  spans: [SpanWord],
+  mode: ScanMode,
+  num_acc: NumAcc,
+  r_en: RecCount,
+  r_es: RecCount,
+  r_tk: RecCount,
+  r_ob: RecCount,
+  r_sum: RecSum,
+  rchk: U56,
+  esc_needed: TotCount,
+  esc_seqs: TotCount,
+  tokens: TotCount,
+  out_bytes: TotCount,
+  val_sum: TotSum,
+  chk: U56,
+) -> (TotCount, TotCount, TotCount, TotCount, TotSum, U56) {
+  delta = if mode == 3 then num_acc else if mode == 4 then -num_acc else 0;
+  cs = r_sum + delta;
+  fsum = if cs >= -1000000000 && cs <= 1000000000 then cs else r_sum;
+  // 48/8-bit split keeps `(chk * 131) mod 2^56` strictly inside unboxed signed `i64`.
+  lo = bitAnd(chk, SPLIT48_MASK);
+  hi = bitAnd(chk div SPLIT48_DIV, 255);
+  hi_scaled = bitAnd(hi * 131, 255) * SPLIT48_DIV;
+  next_chk = bitAnd(lo * 131 + hi_scaled + rchk + bitAnd(i, 255), MASK56);
+  c_en = esc_needed + r_en;
+  n_en = if c_en <= 100000000000000 then c_en else esc_needed;
+  c_es = esc_seqs + r_es;
+  n_es = if c_es <= 100000000000000 then c_es else esc_seqs;
+  c_tk = tokens + r_tk;
+  n_tk = if c_tk <= 100000000000000 then c_tk else tokens;
+  c_ob = out_bytes + r_ob;
+  n_ob = if c_ob <= 100000000000000 then c_ob else out_bytes;
+  c_vs = val_sum + fsum;
+  n_vs = if c_vs >= -1000000000000000 && c_vs <= 1000000000000000 then c_vs else val_sum;
+  scan_rec_next(min(i + 1, 100000000), n, pool, spans, n_en, n_es, n_tk, n_ob, n_vs, next_chk)
+}
+
+/// Byte-level JSON FSM with 256-entry `.rodata` LUT and static `IntervalSet` unescaped fast path.
+local scan_byte(
+  i: RecIdx,
+  n: RecIdx,
+  pl: [U56],
+  sp: [SpanWord],
+  cp: ChunkPos,
+  rr: RecLen,
+  ch: U56,
+  rc: int[0..=7],
+  m: ScanMode,
+  na: NumAcc,
+  en: RecCount,
+  es: RecCount,
+  tk: RecCount,
+  ob: RecCount,
+  sm: RecSum,
+  rk: U56,
+  te: TotCount,
+  tq: TotCount,
+  tt: TotCount,
+  to: TotCount,
+  tv: TotSum,
+  ck: U56,
+) -> (TotCount, TotCount, TotCount, TotCount, TotSum, U56) = if rr == 0 {
+  scan_rec_commit(i, n, pl, sp, m, na, en, es, tk, ob, sm, rk, te, tq, tt, to, tv, ck)
+} else if rc == 0 {
+  nx = pl[cp] else #outOfBounds -> 0;
+  ncp = min(cp + 1, 30000);
+  scan_byte(i, n, pl, sp, ncp, rr, nx, 7, m, na, en, es, tk, ob, sm, rk, te, tq, tt, to, tv, ck)
+} else {
+  b = bitAnd(ch, 255);
+  nch = ch div 256;
+  nrc = rc - 1;
+  nrr = rr - 1;
+  // Closed 0..=255 range match lowers to a branchless 256-entry `.rodata` LUT.
+  cls = match b {
+    34 -> 1,
+    92 -> 2,
+    (8 | 9 | 10 | 12 | 13) -> 3,
+    (0..=31) -> 4,
+    (123 | 125 | 91 | 93 | 58 | 44) -> 5,
+    32 -> 6,
+    (48..=57) -> 7,
+    45 -> 8,
+    ((65..=90) | (97..=122) | 95) -> 9,
+    (128..=255) -> 10,
+    _ -> 11,
+  };
+  nrk = bitAnd(rk * 31 + cls, MASK56);
+  if m == 1 {
+    if b is not int[0..=31, 34, 92] {
+      nob = min(ob + 1, 10000);
+      scan_byte(i, n, pl, sp, cp, nrr, nch, nrc, 1, 0, en, es, tk, nob, sm, nrk, te, tq, tt, to, tv, ck)
+    } else if cls == 1 {
+      scan_byte(i, n, pl, sp, cp, nrr, nch, nrc, 0, 0, en, es, tk, ob, sm, nrk, te, tq, tt, to, tv, ck)
+    } else {
+      nm: ScanMode = if cls == 2 then 2 else 1;
+      nen = min(en + 1, 10000);
+      nes = if cls == 2 then min(es + 1, 10000) else es;
+      nob = min(ob + (if cls == 4 then 6 else 2), 10000);
+      scan_byte(i, n, pl, sp, cp, nrr, nch, nrc, nm, 0, nen, nes, tk, nob, sm, nrk, te, tq, tt, to, tv, ck)
+    }
+  } else if m == 2 {
+    nob = min(ob + 1, 10000);
+    scan_byte(i, n, pl, sp, cp, nrr, nch, nrc, 1, 0, en, es, tk, nob, sm, nrk, te, tq, tt, to, tv, ck)
+  } else if cls == 7 {
+    d = if b >= 48 && b <= 57 then b - 48 else 0;
+    cn = if m >= 3 then na * 10 + d else d;
+    nna = if cn <= 100000000 then cn else 100000000;
+    nm: ScanMode = if m == 4 then 4 else 3;
+    scan_byte(i, n, pl, sp, cp, nrr, nch, nrc, nm, nna, en, es, tk, ob, sm, nrk, te, tq, tt, to, tv, ck)
+  } else {
+    add_s = if m == 3 then na else if m == 4 then -na else 0;
+    cs = sm + add_s;
+    nsm = if cs >= -1000000000 && cs <= 1000000000 then cs else sm;
+    ntk = if cls == 5 then min(tk + 1, 10000) else tk;
+    nm: ScanMode = if cls == 8 && m == 0 then 4 else if cls == 1 then 1 else 0;
+    scan_byte(i, n, pl, sp, cp, nrr, nch, nrc, nm, 0, en, es, ntk, ob, nsm, nrk, te, tq, tt, to, tv, ck)
+  }
+};
+
+/// Runs `json_escape_scan` over [raw_n] records (`0..=10^8`) and formats the canonical summary line.
+///
+/// ## Params
+/// - [raw_n]: Number of pool-selected records to scan (`0..=10^8`).
+///
+/// ## Returns
+/// Canonical single-line `records=... esc_needed=... chk=<14-hex>\n` report.
+run_bench(raw_n: int[0..=100000000]) -> Utf8String {
+  (pool, spans) = build_pool_rec(0, 987654321, [], 0, []);
+  (esc_needed, esc_seqs, tokens, out_bytes, val_sum, chk) = scan_rec_next(
+    0,
+    raw_n,
+    pool,
+    spans,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+  );
+  "records="
+    ++ fmt_int(raw_n)
+    ++ " esc_needed="
+    ++ fmt_int(esc_needed)
+    ++ " esc_seqs="
+    ++ fmt_int(esc_seqs)
+    ++ " tokens="
+    ++ fmt_int(tokens)
+    ++ " out_bytes="
+    ++ fmt_int(out_bytes)
+    ++ " val_sum="
+    ++ fmt_int(val_sum)
+    ++ " chk="
+    ++ fmt_hex14(chk, 14, "")
+    ++ "\n"
+}
+
+/// CLI entry point reading `N` from `m.args[1]` (default `50000`) and writing to `m.stdout`.
+///
+/// ## Params
+/// - [m]: Capability handle providing argv and raw UTF-8 stdout stream.
+main(m: MainArgs) {
+  raw_n = m.args[1] else #outOfBounds -> "50000";
+  n = parse_nonneg_int(raw_n, 50000);
+  out = run_bench(n);
+  m.stdout <- out;
+}
