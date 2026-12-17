@@ -110,6 +110,7 @@ pub(crate) fn compute_mu_meta(arena: &TypeArena, node: &TypeNode) -> MuMeta {
             .mu_meta_of(*guarantee)
             .join(arena.mu_meta_of(*permission))
             .join(arena.mu_meta_of(*val)),
+        TypeNode::BiMap { key, val, .. } => arena.mu_meta_of(*key).join(arena.mu_meta_of(*val)),
         _ => MuMeta::CLOSED,
     }
 }
@@ -316,6 +317,10 @@ pub(crate) fn push_all_children(node: &TypeNode, depth: u32, stack: &mut Vec<(Ty
         } => {
             stack.push((*guarantee, depth));
             stack.push((*permission, depth));
+            stack.push((*val, depth));
+        }
+        TypeNode::BiMap { key, val, .. } => {
+            stack.push((*key, depth));
             stack.push((*val, depth));
         }
         _ => {}

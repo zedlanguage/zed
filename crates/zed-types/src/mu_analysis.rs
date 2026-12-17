@@ -275,6 +275,11 @@ fn has_neg_occ_from_stack(arena: &TypeArena, mut stack: Vec<(TypeId, u32)>) -> b
                 stack.push((*permission, strict_pos));
                 stack.push((*val, strict_pos));
             }
+            TypeNode::BiMap { key, val, total } => {
+                let p = if *total { 0 } else { strict_pos };
+                stack.push((*key, p));
+                stack.push((*val, p));
+            }
             TypeNode::Neg(inner) => stack.push((*inner, 0)),
             TypeNode::Diff(lhs, rhs) => {
                 stack.push((*lhs, strict_pos));
@@ -343,6 +348,13 @@ fn is_fold_eligible_from_stack(arena: &TypeArena, mut stack: Vec<(TypeId, u32)>)
                     return false;
                 }
                 stack.push((*val, depth));
+            }
+            TypeNode::BiMap { key, val, .. } => {
+                if reaches_bound_var_memo(arena, *key, depth, &mut bound_memo)
+                    || reaches_bound_var_memo(arena, *val, depth, &mut bound_memo)
+                {
+                    return false;
+                }
             }
             _ => {
                 if reaches_bound_var_memo(arena, id, depth, &mut bound_memo) {

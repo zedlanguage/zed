@@ -55,6 +55,7 @@ enum ContainerStep {
     Array(RwKey, Option<IntDomain>),
     Set(RwKey),
     Morphism(RwKey, bool),
+    BiMap(RwKey, bool),
     Range(RwKey, bool),
     Mu(RwKey, Option<SymId>),
 }
@@ -190,6 +191,16 @@ fn enter_container_or_bool(ctx: &mut RewriteCtx<'_, '_>, key: RwKey, depth: u32,
             ctx.work.push(RwStep::Enter(val, depth));
             ctx.work.push(RwStep::Enter(permission, depth));
             ctx.work.push(RwStep::Enter(guarantee, depth));
+        }
+        TypeNode::BiMap {
+            key: bk,
+            val,
+            total,
+        } => {
+            ctx.work
+                .push(RwStep::Container(ContainerStep::BiMap(key, total)));
+            ctx.work.push(RwStep::Enter(val, depth));
+            ctx.work.push(RwStep::Enter(bk, depth));
         }
         TypeNode::Range { elem, finite } => {
             ctx.work
@@ -387,6 +398,16 @@ fn finish_container(
                 permission,
                 val,
                 finite,
+            };
+            Ok((key, intern_rewritten(ctx.arena, node, ctx.pending_unfold)))
+        }
+        ContainerStep::BiMap(key, total) => {
+            let val = ctx.vals.pop().unwrap_or(ctx.arena.never);
+            let bk = ctx.vals.pop().unwrap_or(ctx.arena.never);
+            let node = TypeNode::BiMap {
+                key: bk,
+                val,
+                total,
             };
             Ok((key, intern_rewritten(ctx.arena, node, ctx.pending_unfold)))
         }

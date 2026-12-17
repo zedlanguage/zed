@@ -177,6 +177,7 @@ fn push_key_children(arena: &TypeArena, cur: TypeId, node: &TypeNode, stack: &mu
         TypeNode::Morphism {
             permission, val, ..
         } => stack.extend([*permission, *val]),
+        TypeNode::BiMap { key, val, .. } => stack.extend([*key, *val]),
         _ => {}
     }
 }

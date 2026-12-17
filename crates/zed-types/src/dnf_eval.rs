@@ -321,6 +321,9 @@ fn leaf_node_to_dnf(arena: &TypeArena, id: TypeId, node: &TypeNode) -> Result<Dn
             dnf.maps = CompoundDnf::single(id);
             dnf.sets = CompoundDnf::single(id);
         }
+        TypeNode::BiMap { .. } => {
+            dnf.maps = CompoundDnf::single(id);
+        }
         TypeNode::Range { .. } => dnf.ranges = CompoundDnf::single(id),
         TypeNode::MuVar(_) => return Err(open_mu_refusal()),
         TypeNode::Union(_)

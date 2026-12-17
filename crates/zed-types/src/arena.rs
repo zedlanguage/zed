@@ -122,6 +122,15 @@ pub enum TypeNode {
         /// Whether domain cardinality is statically guaranteed finite (`Map(K, V)`).
         finite: bool,
     },
+    /// First-class bijective map type `K <-> V` (`total` guarantees both forward and inverse totality).
+    BiMap {
+        /// Key domain type.
+        key: TypeId,
+        /// Value codomain type.
+        val: TypeId,
+        /// True when all keys in `key` and all values in `val` are statically guaranteed present.
+        total: bool,
+    },
     /// Ordered interval range type `Range(T)` (finite or unbounded open `a..`).
     Range {
         /// Element domain type (covariant).

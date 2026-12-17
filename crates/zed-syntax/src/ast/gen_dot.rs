@@ -458,10 +458,12 @@ impl NestedLoopScanner<'_> {
                 self.push_expr(*base, n);
                 updates.iter().for_each(|u| self.push_expr(u.value, n));
             }
-            Expr::Display(DisplayExpr::Map(entries)) => entries.iter().for_each(|&(k, v)| {
-                self.push_expr(k, n);
-                self.push_expr(v, n);
-            }),
+            Expr::Display(DisplayExpr::Map(entries) | DisplayExpr::BiMap(entries)) => {
+                entries.iter().for_each(|&(k, v)| {
+                    self.push_expr(k, n);
+                    self.push_expr(v, n);
+                });
+            }
             _ => {}
         }
     }

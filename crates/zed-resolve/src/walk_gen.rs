@@ -399,7 +399,7 @@ pub(crate) fn push_display_expr(display: &DisplayExpr, work: &mut Vec<Work>) {
                 work.push(Work::Expr(item));
             }
         }
-        DisplayExpr::Map(entries) => {
+        DisplayExpr::Map(entries) | DisplayExpr::BiMap(entries) => {
             for &(k, v) in entries.iter().rev() {
                 work.push(Work::Expr(v));
                 work.push(Work::Expr(k));

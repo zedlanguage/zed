@@ -130,7 +130,10 @@ fn push_type_children(node: &TypeNode, out: &mut Vec<TypeId>) {
         | TypeNode::Array { elem: inner, .. }
         | TypeNode::Set(inner)
         | TypeNode::Range { elem: inner, .. } => out.push(*inner),
-        TypeNode::Diff(lhs, rhs) => {
+        TypeNode::Diff(lhs, rhs)
+        | TypeNode::BiMap {
+            key: lhs, val: rhs, ..
+        } => {
             out.push(*lhs);
             out.push(*rhs);
         }

@@ -421,6 +421,13 @@ fn enter_container_or_bool_node(
                 work.push(BuildStep::Enter(*guarantee));
             }
         }
+        TypeNode::BiMap { key, val, total } => {
+            work.push(BuildStep::FinishMorphism(MorphPrintKind::BiMap {
+                total: *total,
+            }));
+            work.push(BuildStep::Enter(*val));
+            work.push(BuildStep::Enter(*key));
+        }
         TypeNode::Union(items) => {
             work.push(BuildStep::FinishUnion(id));
             for &child in items.iter().rev() {

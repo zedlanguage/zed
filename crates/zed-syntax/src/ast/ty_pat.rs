@@ -399,6 +399,13 @@ pub enum Type {
         /// Return type.
         ret: TypeId,
     },
+    /// First-class bijective map type `K <-> V`.
+    BiMap {
+        /// Key domain type.
+        key: TypeId,
+        /// Value codomain type.
+        val: TypeId,
+    },
     /// Recovery placeholder emitted when type parsing fails.
     Error,
 }

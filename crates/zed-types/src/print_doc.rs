@@ -273,6 +273,7 @@ pub(crate) enum MorphPrintKind {
     Map,
     Partial,
     TwoBound,
+    BiMap { total: bool },
 }
 
 pub(crate) fn finish_morphism_doc(kind: MorphPrintKind, out: &mut Vec<(TyDoc, u8)>) {
@@ -309,6 +310,15 @@ pub(crate) fn finish_morphism_doc(kind: MorphPrintKind, out: &mut Vec<(TyDoc, u8
                     TyDoc::Text(" -> ".to_owned()),
                     val_doc,
                 ]),
+                PREC_ARROW,
+            ));
+        }
+        MorphPrintKind::BiMap { total } => {
+            let (key_doc, key_prec) = pop_doc(out);
+            let key_wrapped = wrap_if(key_doc, key_prec < PREC_NOT);
+            let op = if total { " <-> " } else { " <->? " };
+            out.push((
+                TyDoc::Seq(vec![key_wrapped, TyDoc::Text(op.to_owned()), val_doc]),
                 PREC_ARROW,
             ));
         }

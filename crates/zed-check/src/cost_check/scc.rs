@@ -136,7 +136,7 @@ fn push_compound_children(ast: &AstArena, expr: &Expr, stack: &mut Vec<ExprId>) 
         Expr::Display(d) => match d {
             DisplayExpr::Empty => {}
             DisplayExpr::Set(xs) => stack.extend(xs.iter().copied()),
-            DisplayExpr::Map(pairs) => {
+            DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs) => {
                 for &(k, v) in pairs {
                     stack.push(v);
                     stack.push(k);

@@ -98,7 +98,8 @@ impl Parser<'_> {
                     | TokenKind::Amp
                     | TokenKind::Backslash
                     | TokenKind::Arrow
-                    | TokenKind::PartialArrow => {
+                    | TokenKind::PartialArrow
+                    | TokenKind::BiArrow => {
                         k += 1;
                         expect_atom = true;
                     }

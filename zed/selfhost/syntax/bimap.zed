@@ -1,0 +1,107 @@
+//! Bijective map surface syntax, token scanning, and canonical formatting (`zed/selfhost/syntax/bimap.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/token.rs, crates/zed-syntax/src/lexer/mod.rs,
+//! crates/zed-syntax/src/parser/display.rs, crates/zed-syntax/src/format/expr.rs
+
+/// Arrow token classification for bijective maps (`<->`), maps (`->`), and generators (`<-`).
+///
+/// ## Variants
+/// - `#biArrow`: bijective arrow `<->`.
+/// - `#arrow`: directed morphism arrow `->`.
+/// - `#leftArrow`: generator arrow `<-`.
+/// - `#other`: any non-arrow token.
+type ArrowToken = #biArrow | #arrow | #leftArrow | #other;
+
+/// Display entry delimiter classification inside `{ ... }`.
+///
+/// ## Variants
+/// - `#biMap`: bijective entry `k <-> v`.
+/// - `#map`: directed map entry `k -> v`.
+/// - `#set`: set element `x`.
+type DisplayEntryKind = #biMap | #map | #set;
+
+/// Scans an operator spelling into its canonical [ArrowToken].
+///
+/// Mirrors `TokenKind::BiArrow` precedence before `TokenKind::LeftArrow` in `lexer/mod.rs`.
+///
+/// ## Params
+/// - [lexeme]: Candidate operator spelling.
+///
+/// ## Returns
+/// The matching [ArrowToken].
+scan_arrow_token(lexeme: Utf8String) -> ArrowToken = match lexeme {
+  "<->" -> #biArrow,
+  "<-" -> #leftArrow,
+  "->" -> #arrow,
+  _ -> #other,
+} test { "<->" -> #biArrow, "<-" -> #leftArrow, "->" -> #arrow, "=>" -> #other }
+
+/// Formats an [ArrowToken] into its canonical surface spelling.
+///
+/// ## Params
+/// - [tok]: Arrow token to format.
+///
+/// ## Returns
+/// Canonical surface operator string.
+arrow_token_text(tok: ArrowToken) -> Utf8String = match tok {
+  #biArrow -> "<->",
+  #leftArrow -> "<-",
+  #arrow -> "->",
+  #other -> "",
+} test { #biArrow -> "<->", #leftArrow -> "<-", #arrow -> "->", #other -> "" }
+
+local check_homogeneous_from(entries: [DisplayEntryKind], first: DisplayEntryKind, i: int) -> bool = if i
+  >= entries.len { true } else {
+  cur = entries[i] else #outOfBounds -> first;
+  if cur != first { false } else { check_homogeneous_from(entries, first, i + 1) }
+};
+
+/// Checks whether a sequence of brace display entries is homogeneous (all `#biMap`, all `#map`, or all
+/// `#set`).
+///
+/// Mirrors `SyntaxError::MixedDisplayEntries` enforcement in `parser/display.rs`.
+///
+/// ## Params
+/// - [entries]: Sequence of entry kinds observed inside `{ ... }`.
+///
+/// ## Returns
+/// `true` iff all entries share a single kind (or the sequence is empty).
+is_homogeneous_display(entries: [DisplayEntryKind]) -> bool = if entries.len <= 1 { true } else {
+  first = entries[0] else #outOfBounds -> #set;
+  check_homogeneous_from(entries, first, 1)
+} test {
+  [] -> true,
+  [#biMap, #biMap] -> true,
+  [#biMap, #map] -> false,
+  [#biMap, #set] -> false,
+  [#map, #map] -> true,
+}
+
+/// Formats a bijective map type `K <-> V` in canonical `CanonFmt` syntax.
+///
+/// Mirrors `Type::BiMap` formatting in `format/canon_ty_pat.rs` and `format/ty_pat.rs`.
+///
+/// ## Params
+/// - [key_doc]: Formatted key type text.
+/// - [val_doc]: Formatted value type text.
+///
+/// ## Returns
+/// Canonical `K <-> V` string.
+format_bimap_type(key_doc: Utf8String, val_doc: Utf8String) -> Utf8String = "{key_doc} <-> {val_doc}" test {
+  ("int", "str") -> "int <-> str",
+  ("(#add | #sub)", "(0 | 1)") -> "(#add | #sub) <-> (0 | 1)",
+}
+
+/// Formats a single bijective map entry `k <-> v` in canonical `CanonFmt` syntax.
+///
+/// Mirrors `DisplayExpr::BiMap` formatting in `format/canon_expr_ext.rs` and `format/expr.rs`.
+///
+/// ## Params
+/// - [k_doc]: Formatted key expression text.
+/// - [v_doc]: Formatted value expression text.
+///
+/// ## Returns
+/// Canonical `k <-> v` entry string.
+format_bimap_entry(k_doc: Utf8String, v_doc: Utf8String) -> Utf8String = "{k_doc} <-> {v_doc}" test {
+  ("#add", "0") -> "#add <-> 0",
+}

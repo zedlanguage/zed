@@ -375,7 +375,7 @@ fn push_display(disp: &DisplayExpr, work: &mut Vec<ExprId>) {
     match disp {
         DisplayExpr::Empty => {}
         DisplayExpr::Set(xs) => work.extend(xs.iter().rev().copied()),
-        DisplayExpr::Map(pairs) => {
+        DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs) => {
             for &(k, v) in pairs.iter().rev() {
                 work.push(v);
                 work.push(k);
@@ -408,7 +408,11 @@ fn push_child_types(ty: &Type, stack: &mut Vec<AstTypeId>) {
                 stack.push(f.ty);
             }
         }
-        Type::Diff { base, without } => {
+        Type::Diff { base, without }
+        | Type::BiMap {
+            key: base,
+            val: without,
+        } => {
             stack.push(*without);
             stack.push(*base);
         }

@@ -326,6 +326,8 @@ pub enum TokenKind {
     Arrow,
     /// `->?`
     PartialArrow,
+    /// `<->`
+    BiArrow,
     /// `&`
     Amp,
     /// `&&`
@@ -414,6 +416,7 @@ impl TokenKind {
             Self::Reduce => "><",
             Self::Arrow => "->",
             Self::PartialArrow => "->?",
+            Self::BiArrow => "<->",
             Self::Amp => "&",
             Self::AmpAmp => "&&",
             Self::AmpAmpAmp => "&&&",

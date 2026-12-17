@@ -323,7 +323,8 @@ impl EqCtx<'_> {
         match (d1, d2) {
             (DisplayExpr::Empty, DisplayExpr::Empty) => true,
             (DisplayExpr::Set(xs), DisplayExpr::Set(ys)) => self.push_expr_slice(xs, ys),
-            (DisplayExpr::Map(m1), DisplayExpr::Map(m2)) => {
+            (DisplayExpr::Map(m1), DisplayExpr::Map(m2))
+            | (DisplayExpr::BiMap(m1), DisplayExpr::BiMap(m2)) => {
                 if m1.len() != m2.len() {
                     return false;
                 }

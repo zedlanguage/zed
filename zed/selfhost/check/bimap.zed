@@ -1,0 +1,114 @@
+//! Bijective map literal duplicate checking and `.inv`/field typing (`zed/selfhost/check/bimap.zed`).
+//!
+//! Mirrors: crates/zed-check/src/bimap.rs
+
+import types.bimap.{BiMapType, bimap_inv};
+
+/// Diagnostic code for duplicate keys in a bijective map literal (`{ k <-> v1, k <-> v2 }`).
+///
+/// Mirrors `E_DUP_BIMAP_KEY` in `crates/zed-check/src/bimap.rs`.
+e_dup_bimap_key() -> Utf8String = "E_DUP_BIMAP_KEY" test { () -> "E_DUP_BIMAP_KEY" }
+
+/// Diagnostic code for duplicate values in a bijective map literal (`{ k1 <-> v, k2 <-> v }`).
+///
+/// Mirrors `E_DUP_BIMAP_VAL` in `crates/zed-check/src/bimap.rs`.
+e_dup_bimap_val() -> Utf8String = "E_DUP_BIMAP_VAL" test { () -> "E_DUP_BIMAP_VAL" }
+
+/// Static compile-time literal value extracted from a bijective map entry.
+///
+/// Mirrors `BiMapLitVal` in `crates/zed-check/src/bimap.rs`.
+///
+/// ## Variants
+/// - `#atom(int)`: atom symbol ID.
+/// - `#boolVal(bool)`: boolean literal.
+/// - `#intVal(int)`: integer literal.
+/// - `#strVal(Utf8String)`: string literal.
+/// - `#dynamic`: non-literal runtime expression.
+type BiMapLitVal = #atom(int) | #boolVal(bool) | #intVal(int) | #strVal(Utf8String) | #dynamic;
+
+/// A single `(key, val)` literal pair in a bijective map literal.
+///
+/// ## Fields
+/// - [key]: Extracted key literal (or `#dynamic`).
+/// - [val]: Extracted value literal (or `#dynamic`).
+struct BiMapLitEntry { key: BiMapLitVal, val: BiMapLitVal }
+
+/// Duplicate-check outcome for a bijective map literal.
+///
+/// ## Variants
+/// - `#ok`: all statically-known keys and values are pairwise distinct.
+/// - `#dupKey(int)`: duplicate key found at entry index.
+/// - `#dupVal(int)`: duplicate value found at entry index.
+type BiMapDupResult = #ok | #dupKey(int) | #dupVal(int);
+
+local check_dup_step(
+  entries: [BiMapLitEntry],
+  i: int,
+  seen_keys: Map(BiMapLitVal, bool),
+  seen_vals: Map(BiMapLitVal, bool),
+) -> BiMapDupResult = if i >= entries.len { #ok } else {
+  entry = entries[i] else #outOfBounds -> ({ key: #dynamic, val: #dynamic });
+  if entry.key != #dynamic && entry.key in seen_keys { #dupKey(i) } else if entry.val != #dynamic
+    && entry.val in seen_vals { #dupVal(i) } else {
+    next_keys = if entry.key != #dynamic { seen_keys.set(entry.key, true) } else { seen_keys };
+    next_vals = if entry.val != #dynamic { seen_vals.set(entry.val, true) } else { seen_vals };
+    check_dup_step(entries, i + 1, next_keys, next_vals)
+  }
+};
+
+/// Checks a bijective map literal's entries for duplicate static keys and duplicate static values in `O(n)`
+/// using hash-set maps (`seen_keys`, `seen_vals`).
+///
+/// Mirrors `check_dup_bimap_entries` in `crates/zed-check/src/bimap.rs`.
+///
+/// ## Params
+/// - [entries]: Sequence of [BiMapLitEntry] pairs.
+///
+/// ## Returns
+/// `#ok`, `#dupKey(idx)`, or `#dupVal(idx)` on the first violation.
+check_dup_bimap_entries(entries: [BiMapLitEntry]) -> BiMapDupResult = check_dup_step(
+  entries,
+  0,
+  {},
+  {},
+) test {
+  [{ key: #atom(1), val: #intVal(0) }, { key: #atom(2), val: #intVal(1) }] -> #ok,
+  [{ key: #atom(1), val: #intVal(0) }, { key: #atom(1), val: #intVal(1) }] -> #dupKey(1),
+  [{ key: #atom(1), val: #intVal(0) }, { key: #atom(2), val: #intVal(0) }] -> #dupVal(1),
+}
+
+/// Result of resolving a built-in field on a [BiMapType] receiver.
+///
+/// ## Variants
+/// - `#inv(BiMapType)`: `.inv` returns the inverted [BiMapType].
+/// - `#len`: `.len` / `.count` returns non-negative `int[0..]`.
+/// - `#keys(int)`: `.keys` returns `[K]`.
+/// - `#values(int)`: `.values` returns `[V]`.
+/// - `#unknown`: unrecognized field name.
+type BiMapFieldResult = #inv(BiMapType) | #len | #keys(int) | #values(int) | #unknown;
+
+/// Resolves built-in fields (`.inv`, `.len`, `.count`, `.keys`, `.values`) on a [BiMapType].
+///
+/// Mirrors `try_check_bimap_field` in `crates/zed-check/src/bimap.rs`.
+///
+/// ## Params
+/// - [m]: Receiver bijective map type.
+/// - [fname]: Accessed field name.
+///
+/// ## Returns
+/// Matching [BiMapFieldResult].
+try_check_bimap_field(m: BiMapType, fname: Utf8String) -> BiMapFieldResult = match fname {
+  "inv" -> #inv(bimap_inv(m)),
+  "len" -> #len,
+  "count" -> #len,
+  "keys" -> #keys(m.key),
+  "values" -> #values(m.val),
+  _ -> #unknown,
+} test {
+  ({ key: 1, val: 2, total: true }, "inv") -> #inv({ key: 2, val: 1, total: true }),
+  ({ key: 1, val: 2, total: true }, "len") -> #len,
+  ({ key: 1, val: 2, total: true }, "count") -> #len,
+  ({ key: 1, val: 2, total: true }, "keys") -> #keys(1),
+  ({ key: 1, val: 2, total: true }, "values") -> #values(2),
+  ({ key: 1, val: 2, total: true }, "bogus") -> #unknown,
+}

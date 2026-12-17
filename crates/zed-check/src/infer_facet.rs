@@ -244,6 +244,28 @@ pub(crate) fn enter_display_expr(
             });
             push_synth_rev(items, work);
         }
+        DisplayExpr::BiMap(entries) => {
+            crate::bimap::check_dup_bimap_entries(env, inputs, entries);
+            let spans = entries
+                .iter()
+                .map(|&(k, _)| inputs.ast.expr_span(k).unwrap_or_else(Span::synthetic))
+                .collect();
+            work.push(Step::FinishDisplay {
+                id,
+                is_map: true,
+                spans,
+            });
+            for &(k, v) in entries.iter().rev() {
+                work.push(Step::EnterExpr {
+                    id: v,
+                    mode: CheckMode::Synth,
+                });
+                work.push(Step::EnterExpr {
+                    id: k,
+                    mode: CheckMode::Synth,
+                });
+            }
+        }
         DisplayExpr::Map(entries) => {
             check_dup_map_literal_keys(env, inputs, entries);
             let spans = entries
@@ -293,6 +315,19 @@ pub(crate) fn finish_display_expr(
     let raw: Vec<TypeId> = vals.drain(start..).collect();
     let mut keys = Vec::with_capacity(spans.len());
     let mut vs = Vec::with_capacity(spans.len());
+    if let Some(Expr::Display(DisplayExpr::BiMap(entries))) = inputs.ast.expr(id) {
+        for &[k, v] in raw.as_chunks::<2>().0 {
+            keys.push(k);
+            vs.push(v);
+        }
+        let val_spans: Vec<Span> = entries
+            .iter()
+            .map(|&(_, v)| inputs.ast.expr_span(v).unwrap_or_else(Span::synthetic))
+            .collect();
+        return crate::bimap::synthesize_bimap_literal(
+            env, inputs, id, &keys, &vs, spans, &val_spans,
+        );
+    }
     for (&[k, v], &sp) in raw.as_chunks::<2>().0.iter().zip(spans) {
         crate::coll_ops::check_key_type(env, inputs.interner, k, sp);
         keys.push(k);

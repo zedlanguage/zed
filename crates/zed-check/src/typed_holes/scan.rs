@@ -171,7 +171,11 @@ fn step_type_hole_node(
                 ty_stack.push((f.ty, owner));
             }
         }
-        AstType::Diff { base, without } => {
+        AstType::Diff { base, without }
+        | AstType::BiMap {
+            key: base,
+            val: without,
+        } => {
             ty_stack.push((*without, owner));
             ty_stack.push((*base, owner));
         }

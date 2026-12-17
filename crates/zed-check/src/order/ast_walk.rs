@@ -131,7 +131,8 @@ fn push_display_children(d: &zed_syntax::ast::DisplayExpr, stack: &mut Vec<ExprI
     match d {
         zed_syntax::ast::DisplayExpr::Empty => {}
         zed_syntax::ast::DisplayExpr::Set(elems) => stack.extend(elems.iter().copied()),
-        zed_syntax::ast::DisplayExpr::Map(entries) => {
+        zed_syntax::ast::DisplayExpr::Map(entries)
+        | zed_syntax::ast::DisplayExpr::BiMap(entries) => {
             for &(k, v) in entries {
                 stack.push(k);
                 stack.push(v);

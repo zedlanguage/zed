@@ -143,6 +143,10 @@ fn classify_leaf_lookup(arena: &mut TypeArena, node: TypeNode, key_ty: TypeId) -
             val,
             ..
         } => classify_morphism_lookup(arena, guarantee, permission, val, key_ty),
+        TypeNode::BiMap { key, val, total } => {
+            let guarantee = if total { key } else { arena.never };
+            classify_morphism_lookup(arena, guarantee, key, val, key_ty)
+        }
         TypeNode::Set(elem) => {
             if is_disjoint(arena, key_ty, elem).unwrap_or(false) {
                 LookupOutcome::AlwaysMiss
@@ -401,7 +405,9 @@ fn default_miss_kind(arena: &TypeArena, recv: TypeId) -> Option<MissAtomKind> {
                 MissAtomKind::NotFound
             })
         }
-        TypeNode::Set(_) | TypeNode::Record(_) => Some(MissAtomKind::NotFound),
+        TypeNode::BiMap { .. } | TypeNode::Set(_) | TypeNode::Record(_) => {
+            Some(MissAtomKind::NotFound)
+        }
         _ => None,
     }
 }

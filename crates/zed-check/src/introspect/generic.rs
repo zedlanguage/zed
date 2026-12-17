@@ -81,7 +81,10 @@ pub fn collect_regular_subterms(arena: &mut TypeArena, root_ty: TypeId) -> FastH
             | TypeNode::Array { elem: inner, .. }
             | TypeNode::Set(inner)
             | TypeNode::Range { elem: inner, .. } => worklist.push(inner),
-            TypeNode::Diff(lhs, rhs) => {
+            TypeNode::Diff(lhs, rhs)
+            | TypeNode::BiMap {
+                key: lhs, val: rhs, ..
+            } => {
                 worklist.push(lhs);
                 worklist.push(rhs);
             }

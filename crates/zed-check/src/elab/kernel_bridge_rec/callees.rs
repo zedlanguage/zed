@@ -248,7 +248,9 @@ fn push_expr_children(
         Tuple(xs) | Array(xs) | ParBool { operands: xs, .. } | Display(DisplayExpr::Set(xs)) => {
             exprs.extend(xs.iter().copied());
         }
-        Display(DisplayExpr::Map(es)) => exprs.extend(es.iter().flat_map(|&(k, v)| [k, v])),
+        Display(DisplayExpr::Map(es) | DisplayExpr::BiMap(es)) => {
+            exprs.extend(es.iter().flat_map(|&(k, v)| [k, v]))
+        }
         StringInterp { parts, .. } => push_interp_holes(parts, exprs),
         Record(fs) => push_record_fields(fs, exprs, pun_syms),
         With { base, updates } => {

@@ -337,6 +337,7 @@ impl<'a> Scanner<'a> {
         let b1 = self.peek(1);
         let b2 = self.peek(2);
         let three = match (b0, b1, b2) {
+            (b'<', Some(b'-'), Some(b'>')) => Some(TokenKind::BiArrow),
             (b'-', Some(b'>'), Some(b'?')) => Some(TokenKind::PartialArrow),
             (b'.', Some(b'.'), Some(b'.')) => Some(TokenKind::DotDotDot),
             (b'.', Some(b'.'), Some(b'<')) => Some(TokenKind::DotDotLt),

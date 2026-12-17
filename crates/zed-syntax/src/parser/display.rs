@@ -190,6 +190,12 @@ impl Parser<'_> {
                     }
                     j += 1;
                 }
+                TokenKind::BiArrow => {
+                    if !in_for_head && !in_remap && !saw_lambda_arrow {
+                        return BodyBraceKind::Display;
+                    }
+                    j += 1;
+                }
                 TokenKind::RBrace | TokenKind::Eof => {
                     return if saw_lambda_arrow {
                         BodyBraceKind::BareLambda
@@ -333,21 +339,28 @@ impl Parser<'_> {
                 .arena
                 .alloc_expr(Expr::Display(DisplayExpr::Empty), span);
         }
-        let (set_items, map_entries, mixed) = self.with_delim_match_arm(|this| {
+        let (set_items, map_entries, bimap_entries, mixed) = self.with_delim_match_arm(|this| {
             let mut set_items = Vec::new();
             let mut map_entries = Vec::new();
+            let mut bimap_entries = Vec::new();
             let mut mixed = false;
             while !this.at(TokenKind::RBrace) && !this.at_eof() {
                 let err_before = this.errors.len();
                 let key = this.parse_expr12(false);
                 if this.eat(TokenKind::Arrow).is_some() {
                     let val = this.parse_expr12(false);
-                    if !set_items.is_empty() {
+                    if !set_items.is_empty() || !bimap_entries.is_empty() {
                         mixed = true;
                     }
                     map_entries.push((key, val));
+                } else if this.eat(TokenKind::BiArrow).is_some() {
+                    let val = this.parse_expr12(false);
+                    if !set_items.is_empty() || !map_entries.is_empty() {
+                        mixed = true;
+                    }
+                    bimap_entries.push((key, val));
                 } else {
-                    if !map_entries.is_empty() {
+                    if !map_entries.is_empty() || !bimap_entries.is_empty() {
                         mixed = true;
                     }
                     set_items.push(key);
@@ -356,7 +369,7 @@ impl Parser<'_> {
                     break;
                 }
             }
-            (set_items, map_entries, mixed)
+            (set_items, map_entries, bimap_entries, mixed)
         });
         self.expect_close("{", start, TokenKind::RBrace);
         self.leave_depth();
@@ -364,7 +377,9 @@ impl Parser<'_> {
         if mixed {
             self.push_error(SyntaxError::MixedDisplayEntries { span });
         }
-        let display = if !map_entries.is_empty() {
+        let display = if !bimap_entries.is_empty() {
+            DisplayExpr::BiMap(bimap_entries)
+        } else if !map_entries.is_empty() {
             DisplayExpr::Map(map_entries)
         } else {
             DisplayExpr::Set(set_items)

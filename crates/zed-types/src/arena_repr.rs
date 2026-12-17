@@ -57,6 +57,7 @@ pub(crate) fn compute_carriers(arena: &TypeArena, node: &TypeNode) -> CarrierMas
         TypeNode::Array { .. } => Carrier::Array.mask(),
         TypeNode::Set(_) => Carrier::Set.mask(),
         TypeNode::Morphism { .. } => Carrier::Map.mask().union(Carrier::Set.mask()),
+        TypeNode::BiMap { .. } => Carrier::Map.mask(),
         TypeNode::Range { .. } => Carrier::Range.mask(),
         TypeNode::Union(items) => items
             .iter()
@@ -130,6 +131,7 @@ pub(crate) fn classify_type_repr(arena: &TypeArena, id: TypeId) -> ValueRepr {
             | TypeNode::Array { .. }
             | TypeNode::Set(_)
             | TypeNode::Morphism { .. }
+            | TypeNode::BiMap { .. }
             | TypeNode::Range { .. } => ValueRepr::HeapRc,
             TypeNode::Union(items) => {
                 stack.extend(items.iter().copied());
@@ -278,6 +280,21 @@ impl TypeArena {
             val,
             finite,
         })
+    }
+
+    /// Interns a first-class bijective map type `K <-> V` (`total = true` guarantees
+    /// exact forward and inverse totality on `key` and `val`).
+    pub fn bimap(&mut self, key: TypeId, val: TypeId, total: bool) -> TypeId {
+        self.intern_raw(TypeNode::BiMap { key, val, total })
+    }
+
+    /// Returns the O(1) inverse view `V <-> K` for a [`TypeNode::BiMap`], satisfying
+    /// `bimap_inv(bimap_inv(m)) == Some(m)` by hash-consing.
+    pub fn bimap_inv(&mut self, tid: TypeId) -> Option<TypeId> {
+        let TypeNode::BiMap { key, val, total } = *self.get(tid)? else {
+            return None;
+        };
+        Some(self.bimap(val, key, total))
     }
 
     /// Interns a range type `Range(elem)` (canonicalizing `finite = true` when

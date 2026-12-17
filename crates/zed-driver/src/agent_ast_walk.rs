@@ -212,7 +212,8 @@ pub(crate) fn push_expr_children(arena: &AstArena, eid: ExprId, stack: &mut Vec<
             zed_syntax::ast::DisplayExpr::Set(items) => {
                 stack.extend(items.iter().copied().map(WalkItem::Expr));
             }
-            zed_syntax::ast::DisplayExpr::Map(entries) => {
+            zed_syntax::ast::DisplayExpr::Map(entries)
+            | zed_syntax::ast::DisplayExpr::BiMap(entries) => {
                 for &(k, v) in entries {
                     stack.push(WalkItem::Expr(k));
                     stack.push(WalkItem::Expr(v));

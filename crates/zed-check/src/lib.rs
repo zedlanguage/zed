@@ -14,6 +14,7 @@ pub mod arrow_names;
 mod atom_bubble;
 mod atom_fields;
 mod atom_split_policy;
+pub mod bimap;
 pub mod block_check;
 pub mod call_bound;
 pub mod calls;

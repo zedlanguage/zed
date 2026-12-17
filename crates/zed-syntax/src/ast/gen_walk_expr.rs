@@ -175,7 +175,7 @@ impl LoopWalker<'_> {
                     }
                 }
             }
-            Expr::Display(DisplayExpr::Map(entries)) => {
+            Expr::Display(DisplayExpr::Map(entries) | DisplayExpr::BiMap(entries)) => {
                 for &(k, v) in entries {
                     self.push_expr(k, in_nested_for);
                     self.push_expr(v, in_nested_for);

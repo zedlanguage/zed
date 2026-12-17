@@ -400,8 +400,10 @@ pub(crate) fn check_in_op(
         );
     }
     let cop = match env.arena.get(pure_r) {
-        Some(TypeNode::Morphism { .. }) if negated => CollectionOp::MapNotContains,
-        Some(TypeNode::Morphism { .. }) => CollectionOp::MapContains,
+        Some(TypeNode::Morphism { .. } | TypeNode::BiMap { .. }) if negated => {
+            CollectionOp::MapNotContains
+        }
+        Some(TypeNode::Morphism { .. } | TypeNode::BiMap { .. }) => CollectionOp::MapContains,
         Some(TypeNode::Set(_)) if negated => CollectionOp::SetNotContains,
         Some(TypeNode::Set(_)) => CollectionOp::SetContains,
         Some(TypeNode::Array { .. }) if negated => CollectionOp::ArrayNotContains,
@@ -487,7 +489,7 @@ fn index_coll_op(arena: &zed_types::TypeArena, recv_ty: TypeId) -> Option<Collec
         TypeNode::Array { .. } => Some(CollectionOp::ArrayGet),
         TypeNode::Bytes => Some(CollectionOp::BytesGet),
         TypeNode::Range { .. } => Some(CollectionOp::RangeGet),
-        TypeNode::Morphism { .. } => Some(CollectionOp::MapGet),
+        TypeNode::Morphism { .. } | TypeNode::BiMap { .. } => Some(CollectionOp::MapGet),
         TypeNode::Set(_) => Some(CollectionOp::SetGet),
         _ => None,
     }

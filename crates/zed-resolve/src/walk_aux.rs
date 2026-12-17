@@ -62,6 +62,10 @@ impl WalkCtx<'_> {
                 work.push(Work::Type(*without));
                 work.push(Work::Type(*base));
             }
+            Type::BiMap { key, val } => {
+                work.push(Work::Type(*val));
+                work.push(Work::Type(*key));
+            }
             Type::Arrow { params, ret, .. } => {
                 work.push(Work::Type(*ret));
                 if let Some(upper) = self.arena.arrow_domain_upper(id) {

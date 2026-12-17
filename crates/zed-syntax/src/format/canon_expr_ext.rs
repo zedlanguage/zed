@@ -202,7 +202,12 @@ impl CanonFmt<'_> {
                 self.push_char('}');
                 self.end_group();
             }
-            DisplayExpr::Map(entries) => {
+            DisplayExpr::Map(entries) | DisplayExpr::BiMap(entries) => {
+                let sep = if matches!(display, DisplayExpr::BiMap(_)) {
+                    " <-> "
+                } else {
+                    " -> "
+                };
                 self.begin_frame();
                 self.push_char('{');
                 self.begin_frame();
@@ -219,7 +224,7 @@ impl CanonFmt<'_> {
                     }
                     self.push_drain_leading(kstart, false, prev_end, true);
                     self.push_expr(k, PREC_ELSE, false);
-                    self.push_static(" -> ");
+                    self.push_static(sep);
                     let vp = if i + 1 < entries.len() {
                         PREC_OR
                     } else {

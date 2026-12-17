@@ -163,7 +163,7 @@ impl LinalgEvalCtx<'_> {
         match disp {
             DisplayExpr::Empty => self.vals.push(None),
             DisplayExpr::Set(xs) => self.enter_discard(xs),
-            DisplayExpr::Map(pairs) => {
+            DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs) => {
                 let mut kids = Vec::with_capacity(pairs.len() * 2);
                 for &(k, v) in pairs {
                     kids.extend([k, v]);

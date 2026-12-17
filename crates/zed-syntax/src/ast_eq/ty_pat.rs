@@ -281,6 +281,11 @@ impl EqCtx<'_> {
                 self.work.push(EqTask::Type(*w1, *w2));
                 true
             }
+            (Some(Type::BiMap { key: k1, val: v1 }), Some(Type::BiMap { key: k2, val: v2 })) => {
+                self.work.push(EqTask::Type(*v1, *v2));
+                self.work.push(EqTask::Type(*k1, *k2));
+                true
+            }
             (
                 Some(Type::Arrow {
                     params: p1,

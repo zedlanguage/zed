@@ -326,7 +326,7 @@ fn push_display_children(disp: &DisplayExpr, stack: &mut Vec<QueryWalkFrame>) {
     match disp {
         DisplayExpr::Empty => {}
         DisplayExpr::Set(xs) => xs.iter().for_each(|&x| push_f(stack, x, false)),
-        DisplayExpr::Map(kvs) => kvs.iter().for_each(|&(k, v)| {
+        DisplayExpr::Map(kvs) | DisplayExpr::BiMap(kvs) => kvs.iter().for_each(|&(k, v)| {
             push_f(stack, k, false);
             push_f(stack, v, false);
         }),

@@ -235,6 +235,18 @@ fn check_monotone_emptiness_in_body(
                     (*val, depth, under_meet),
                 ]);
             }
+            TypeNode::BiMap { key, val, total } => {
+                let g = if *total { *key } else { arena.never };
+                check_morphism_monotone(
+                    arena,
+                    (g, *key, *val, true),
+                    depth,
+                    group_len,
+                    under_meet,
+                    &mut reach_memo,
+                )?;
+                stack.extend([(*key, depth, under_meet), (*val, depth, under_meet)]);
+            }
             TypeNode::Mu { body: inner, .. } => {
                 stack.push((*inner, depth.saturating_add(1), under_meet));
             }

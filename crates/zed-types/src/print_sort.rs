@@ -149,7 +149,7 @@ fn node_sort_rank(arena: &TypeArena, id: TypeId) -> u8 {
         TypeNode::Record(_) => 12,
         TypeNode::Array { .. } => 13,
         TypeNode::Set(_) => 14,
-        TypeNode::Morphism { .. } => 15,
+        TypeNode::Morphism { .. } | TypeNode::BiMap { .. } => 15,
         TypeNode::Range { .. } => 16,
         TypeNode::Fn { .. } => 17,
         TypeNode::Inter(_) => 18,

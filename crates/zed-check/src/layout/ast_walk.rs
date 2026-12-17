@@ -105,6 +105,10 @@ fn push_type_node(ty: &Type, q: &mut WalkQueues) {
                 q.type_work.push(p.ty);
             }
         }
+        Type::BiMap { key, val } => {
+            q.type_work.push(*val);
+            q.type_work.push(*key);
+        }
         Type::Range {
             base, low, high, ..
         } => {
@@ -358,7 +362,7 @@ fn push_display(disp: &DisplayExpr, work: &mut Vec<ExprId>) {
     match disp {
         DisplayExpr::Empty => {}
         DisplayExpr::Set(xs) => work.extend(xs.iter().rev().copied()),
-        DisplayExpr::Map(pairs) => {
+        DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs) => {
             for &(k, v) in pairs.iter().rev() {
                 work.push(v);
                 work.push(k);

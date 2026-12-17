@@ -45,6 +45,7 @@ fn quick_empty_leaf(arena: &TypeArena, ty: TypeId) -> Option<bool> {
         | TypeNode::Set(_)
         | TypeNode::Range { .. } => Some(false),
         TypeNode::Morphism { guarantee, .. } if *guarantee == arena.never => Some(false),
+        TypeNode::BiMap { total: false, .. } => Some(false),
         TypeNode::Record(rec) if rec.fields.is_empty() => Some(false),
         _ => None,
     }

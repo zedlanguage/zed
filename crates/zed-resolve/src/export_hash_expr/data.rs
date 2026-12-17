@@ -88,6 +88,14 @@ fn hash_display_expr(display: &DisplayExpr, h: &mut Hasher, work: &mut Vec<HashW
                 work.push(HashWork::Expr(k));
             }
         }
+        DisplayExpr::BiMap(entries) => {
+            h.write_tag(0x87);
+            h.write_u64(u64::try_from(entries.len()).unwrap_or(u64::MAX));
+            for &(k, v) in entries.iter().rev() {
+                work.push(HashWork::Expr(v));
+                work.push(HashWork::Expr(k));
+            }
+        }
     }
 }
 

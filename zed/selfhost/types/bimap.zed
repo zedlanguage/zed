@@ -1,0 +1,142 @@
+//! Semantic bijective map type representation, O(1) involution, subtyping, emptiness, and forward/inverse
+//! lookup classification (`zed/selfhost/types/bimap.zed`).
+//!
+//! Mirrors: crates/zed-types/src/arena_repr.rs, crates/zed-types/src/coll_lookup.rs,
+//! crates/zed-types/src/empty_map.rs, crates/zed-types/src/print_doc.rs
+
+/// Semantic representation of `TypeNode::BiMap { key, val, total }`.
+///
+/// ## Fields
+/// - [key]: Interned key domain `TypeId` raw index.
+/// - [val]: Interned value domain `TypeId` raw index.
+/// - [total]: `true` when every singleton key and value is statically guaranteed present (`K <-> V`), `false`
+///   for partial bijective maps (`K <->? V`).
+struct BiMapType { key: int, val: int, total: bool }
+
+/// Lookup totality classification for forward `m[k]` and inverse `m.inv[v]` indexing.
+///
+/// ## Variants
+/// - `#total(int)`: lookup is statically guaranteed present, returning the value `TypeId`.
+/// - `#fallible(int)`: lookup may miss with `#notFound`, returning `val | #notFound`.
+/// - `#alwaysMiss`: lookup key is disjoint from the domain.
+type BiMapLookupClass = #total(int) | #fallible(int) | #alwaysMiss;
+
+/// Computes the exact O(1) algebraic inverse `m.inv` of a [BiMapType].
+///
+/// Satisfies strict involution: `bimap_inv(bimap_inv(m)) == m`. Mirrors `TypeArena::bimap_inv` in
+/// `crates/zed-types/src/arena_repr.rs`.
+///
+/// ## Params
+/// - [m]: Input bijective map type.
+///
+/// ## Returns
+/// Inverted [BiMapType] with `key` and `val` swapped and `total` preserved.
+bimap_inv(m: BiMapType) -> BiMapType = { key: m.val, val: m.key, total: m.total } test {
+  { key: 10, val: 20, total: true } -> { key: 20, val: 10, total: true },
+  { key: 10, val: 20, total: false } -> { key: 20, val: 10, total: false },
+}
+
+/// Verifies the involution law `bimap_inv(bimap_inv(m)) == m`.
+///
+/// ## Params
+/// - [m]: Input bijective map type.
+///
+/// ## Returns
+/// `true` iff double inversion reproduces [m] identically.
+bimap_inv_involution(m: BiMapType) -> bool {
+  inv2 = bimap_inv(bimap_inv(m));
+  inv2.key == m.key && inv2.val == m.val && inv2.total == m.total
+} test { { key: 1, val: 2, total: true } -> true, { key: 3, val: 4, total: false } -> true }
+
+/// Decides self-emptiness of a [BiMapType] given emptiness of its key and value domains.
+///
+/// Mirrors `crates/zed-types/src/empty_map.rs`: a total bijection is uninhabited whenever one side is empty
+/// and the other side is non-empty; a partial bijection is always inhabited by the empty map.
+///
+/// ## Params
+/// - [total]: Whether the bijective map is total (`K <-> V`).
+/// - [key_empty]: Whether the key domain `K` is empty (`never`).
+/// - [val_empty]: Whether the value domain `V` is empty (`never`).
+///
+/// ## Returns
+/// `true` iff no finite bijection can inhabit the type.
+bimap_is_empty(total: bool, key_empty: bool, val_empty: bool) -> bool = total
+  && (key_empty && !val_empty || !key_empty && val_empty) test {
+  (true, true, false) -> true,
+  (true, false, true) -> true,
+  (true, true, true) -> false,
+  (true, false, false) -> false,
+  (false, true, false) -> false,
+  (false, false, true) -> false,
+}
+
+/// Decides subtyping `lhs <: rhs` between two [BiMapType] nodes given domain/codomain subtyping predicates.
+///
+/// Mirrors `crates/zed-types/src/empty_map.rs`:
+/// - `K1 <: K2` and `V1 <: V2` always required.
+/// - When `rhs_total` is `true`, `lhs_total` must be `true` AND exact domain/codomain equivalence (`K2 <: K1`
+///   and `V2 <: V1`) must hold.
+///
+/// ## Params
+/// - [lhs_total]: Whether LHS is total.
+/// - [rhs_total]: Whether RHS is total.
+/// - [k_sub]: `K1 <: K2`.
+/// - [v_sub]: `V1 <: V2`.
+/// - [k_sup]: `K2 <: K1`.
+/// - [v_sup]: `V2 <: V1`.
+///
+/// ## Returns
+/// `true` iff `lhs <: rhs`.
+bimap_is_subtype(
+  lhs_total: bool,
+  rhs_total: bool,
+  k_sub: bool,
+  v_sub: bool,
+  k_sup: bool,
+  v_sup: bool,
+) -> bool = if !k_sub || !v_sub { false } else if rhs_total { lhs_total && k_sup && v_sup } else {
+  true
+} test {
+  (true, false, true, true, false, false) -> true,
+  (false, true, true, true, true, true) -> false,
+  (true, true, true, true, true, true) -> true,
+  (true, true, true, true, false, true) -> false,
+}
+
+/// Classifies a forward lookup `m[k]` on a [BiMapType].
+///
+/// Mirrors `classify_lookup` in `crates/zed-types/src/coll_lookup.rs`.
+///
+/// ## Params
+/// - [m]: Target bijective map type.
+/// - [key_in_domain]: `true` when `key_ty <: m.key`.
+/// - [key_disjoint]: `true` when `key_ty & m.key == never`.
+///
+/// ## Returns
+/// Exact [BiMapLookupClass] for the lookup.
+bimap_classify_lookup(
+  m: BiMapType,
+  key_in_domain: bool,
+  key_disjoint: bool,
+) -> BiMapLookupClass = if key_disjoint { #alwaysMiss } else if m.total && key_in_domain {
+  #total(m.val)
+} else { #fallible(m.val) } test {
+  ({ key: 1, val: 2, total: true }, true, false) -> #total(2),
+  ({ key: 1, val: 2, total: true }, false, false) -> #fallible(2),
+  ({ key: 1, val: 2, total: true }, false, true) -> #alwaysMiss,
+  ({ key: 1, val: 2, total: false }, true, false) -> #fallible(2),
+}
+
+/// Formats a [BiMapType] arrow operator (`<->` when total, `<->?` when partial).
+///
+/// Mirrors `crates/zed-types/src/print_doc.rs`.
+///
+/// ## Params
+/// - [total]: Totality flag of the bijective map type.
+///
+/// ## Returns
+/// `"<->"` when [total] is `true`, `"<->?"` otherwise.
+bimap_arrow_op(total: bool) -> Utf8String = if total { "<->" } else { "<->?" } test {
+  true -> "<->",
+  false -> "<->?",
+}

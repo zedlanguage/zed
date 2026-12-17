@@ -351,7 +351,11 @@ fn type_is_pure_data(
             Type::Record(fields) => {
                 stack.extend(fields.iter().map(|f| f.ty));
             }
-            Type::Diff { base, without } => {
+            Type::Diff { base, without }
+            | Type::BiMap {
+                key: base,
+                val: without,
+            } => {
                 stack.push(*base);
                 stack.push(*without);
             }

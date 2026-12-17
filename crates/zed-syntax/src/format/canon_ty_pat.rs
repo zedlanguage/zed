@@ -39,7 +39,7 @@ impl CanonFmt<'_> {
             return TPREC_POSTFIX;
         }
         match ty {
-            Some(Type::Arrow { .. }) => TPREC_ARROW,
+            Some(Type::Arrow { .. } | Type::BiMap { .. }) => TPREC_ARROW,
             Some(Type::Or(_) | Type::Diff { .. }) => TPREC_UNION,
             Some(Type::And(_)) => TPREC_AND,
             Some(Type::Not(_)) => TPREC_NOT,
@@ -117,6 +117,11 @@ impl CanonFmt<'_> {
                 partial,
                 ret,
             } => self.expand_ty_arrow(id, params, *partial, *ret),
+            Type::BiMap { key, val } => {
+                self.push_ty(*key, TPREC_NOT);
+                self.push_static(" <-> ");
+                self.push_ty(*val, TPREC_ARROW);
+            }
             Type::Error => self.push_static("/* error */"),
         }
         self.expand_ty_suffixes(id);

@@ -292,14 +292,19 @@ impl Fmt<'_> {
                 }
                 self.push_str(" }");
             }
-            DisplayExpr::Map(entries) => {
+            DisplayExpr::Map(entries) | DisplayExpr::BiMap(entries) => {
+                let sep = if matches!(display, DisplayExpr::BiMap(_)) {
+                    " <-> "
+                } else {
+                    " -> "
+                };
                 self.push_str("{ ");
                 for (i, &(k, v)) in entries.iter().enumerate() {
                     if i > 0 {
                         self.push_str(", ");
                     }
                     self.push_expr(k, PREC_ELSE, ind, false);
-                    self.push_str(" -> ");
+                    self.push_str(sep);
                     let vp = if i + 1 < entries.len() {
                         PREC_OR
                     } else {

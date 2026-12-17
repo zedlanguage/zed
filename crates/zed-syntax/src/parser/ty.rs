@@ -78,6 +78,20 @@ impl Parser<'_> {
                 span,
             );
         }
+        if self.eat(TokenKind::BiArrow).is_some() {
+            if is_compound {
+                let op_span = self.prev_span();
+                let op_text = self.slice(op_span).to_owned();
+                self.push_error(crate::token::SyntaxError::UnexpectedToken {
+                    expected: "parenthesized union, intersection, or difference before `<->` (write `(A | B) <-> C` or `A | (B <-> C)`)",
+                    found: op_text,
+                    span: op_span,
+                });
+            }
+            let val = self.parse_arrow_type();
+            let span = start.merge(self.prev_span());
+            return self.arena.alloc_type(Type::BiMap { key: lhs, val }, span);
+        }
         lhs
     }
 

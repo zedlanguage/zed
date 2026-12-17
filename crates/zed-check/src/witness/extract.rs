@@ -255,7 +255,8 @@ fn dispatch_display(d: &zed_syntax::ast::DisplayExpr, work: &mut Vec<Frame>) {
     match d {
         zed_syntax::ast::DisplayExpr::Empty => push_opaque_children(work, &[]),
         zed_syntax::ast::DisplayExpr::Set(elems) => push_opaque_children(work, elems),
-        zed_syntax::ast::DisplayExpr::Map(entries) => {
+        zed_syntax::ast::DisplayExpr::Map(entries)
+        | zed_syntax::ast::DisplayExpr::BiMap(entries) => {
             let flat: Vec<_> = entries.iter().flat_map(|&(k, v)| [k, v]).collect();
             push_opaque_children(work, &flat);
         }

@@ -135,7 +135,7 @@ pub(super) fn eval_display_sched(
                 st.stack.push(FlowStep::Eval(x));
             }
         }
-        DisplayExpr::Map(pairs) => {
+        DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs) => {
             st.stack.push(FlowStep::FinishDisplayKeys {
                 expr_id: eid,
                 count: pairs.len(),

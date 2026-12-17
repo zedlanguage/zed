@@ -207,6 +207,7 @@ fn try_filter_leaf(arena: &mut TypeArena, id: TypeId, mode: AtomFilter) -> Optio
             | TypeNode::Array { .. }
             | TypeNode::Set(_)
             | TypeNode::Morphism { .. }
+            | TypeNode::BiMap { .. }
             | TypeNode::Range { .. },
         ) => None,
     }

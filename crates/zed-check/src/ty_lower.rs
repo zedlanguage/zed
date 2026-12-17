@@ -46,6 +46,7 @@ enum LowerStep {
     FinishDiff,
     FinishArrow(usize, bool, Span),
     FinishBoundedArrow(Span),
+    FinishBiMap(Span),
     FinishRange(Option<ExprId>, RangeKind, Option<ExprId>, Span),
 }
 
@@ -264,6 +265,13 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             let lower = ctx.out.pop().unwrap_or(nev);
             lower_bounded_arrow(ctx.env, ctx.interner, lower, upper, ret, span)
         }
+        LowerStep::FinishBiMap(span) => {
+            let val = ctx.out.pop().unwrap_or(nev);
+            let key = ctx.out.pop().unwrap_or(nev);
+            check_annotation_key_type(ctx.env, ctx.interner, key, span);
+            check_annotation_key_type(ctx.env, ctx.interner, val, span);
+            ctx.env.arena.bimap(key, val, true)
+        }
         LowerStep::FinishArrow(param_count, partial, span) => {
             let ret = ctx.out.pop().unwrap_or(nev);
             let start = ctx.out.len().saturating_sub(param_count);
@@ -398,6 +406,11 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, ty: &AstType,
             LowerStep::FinishDiff,
             LowerStep::Enter(*without),
             LowerStep::Enter(*base),
+        ]),
+        AstType::BiMap { key, val } => ctx.work.extend([
+            LowerStep::FinishBiMap(span),
+            LowerStep::Enter(*val),
+            LowerStep::Enter(*key),
         ]),
         AstType::Arrow {
             params,

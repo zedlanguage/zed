@@ -193,6 +193,8 @@ pub enum DisplayExpr {
     Set(Vec<ExprId>),
     /// Map display `{ k1 -> v1, k2 -> v2, ... }`.
     Map(Vec<(ExprId, ExprId)>),
+    /// Bijective map display `{ k1 <-> v1, k2 <-> v2, ... }`.
+    BiMap(Vec<(ExprId, ExprId)>),
 }
 
 /// Field update entry inside `base with { path = value }`.

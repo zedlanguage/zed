@@ -214,7 +214,7 @@ fn sched_q_display(st: &mut QWalkState, disp: &DisplayExpr) {
     match disp {
         DisplayExpr::Empty => st.vals.push(None),
         DisplayExpr::Set(xs) => sched_q_discard_list(st, xs),
-        DisplayExpr::Map(pairs) => {
+        DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs) => {
             st.stack.push(QStep::FinishDiscard(pairs.len() * 2));
             for &(k, v) in pairs.iter().rev() {
                 st.stack.push(QStep::Eval(v));

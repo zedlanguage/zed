@@ -16,6 +16,8 @@ struct MorphParts {
     permission: TypeId,
     val: TypeId,
     finite: bool,
+    bimap: bool,
+    inv_guarantee: TypeId,
 }
 
 /// Schedules emptiness checks for a `Morphism` / `Map` DNF clause (including
@@ -29,10 +31,12 @@ pub(crate) fn schedule_map_clause(
 ) -> bool {
     let is_universe = pos_conj.is_empty() && pos_disj.is_empty();
     if !is_universe
-        && !pos_conj
-            .iter()
-            .chain(pos_disj.iter())
-            .any(|&p| matches!(arena.get(p), Some(TypeNode::Morphism { .. })))
+        && !pos_conj.iter().chain(pos_disj.iter()).any(|&p| {
+            matches!(
+                arena.get(p),
+                Some(TypeNode::Morphism { .. } | TypeNode::BiMap { .. })
+            )
+        })
     {
         return true;
     }
@@ -73,7 +77,12 @@ pub(crate) fn schedule_map_clause(
     let mut hits = Vec::new();
     let mut filtered_negs = Vec::new();
     for &p in pos_disj {
-        if neg_set.contains(&p) || !matches!(arena.get(p), Some(TypeNode::Morphism { .. })) {
+        if neg_set.contains(&p)
+            || !matches!(
+                arena.get(p),
+                Some(TypeNode::Morphism { .. } | TypeNode::BiMap { .. })
+            )
+        {
             continue;
         }
         if let Some(mp) = extract_morphism(arena, p) {
@@ -141,12 +150,24 @@ fn extract_morphism(arena: &TypeArena, id: TypeId) -> Option<MorphParts> {
             permission: *permission,
             val: *val,
             finite: *finite,
+            bimap: false,
+            inv_guarantee: arena.never,
+        }),
+        TypeNode::BiMap { key, val, total } => Some(MorphParts {
+            guarantee: if *total { *key } else { arena.never },
+            permission: *key,
+            val: *val,
+            finite: true,
+            bimap: true,
+            inv_guarantee: if *total { *val } else { arena.never },
         }),
         TypeNode::Fn { params, ret } if params.len() == 1 => Some(MorphParts {
             guarantee: params[0],
             permission: arena.any,
             val: *ret,
             finite: false,
+            bimap: false,
+            inv_guarantee: arena.never,
         }),
         _ => None,
     }
@@ -160,7 +181,7 @@ fn map_single_goal(arena: &TypeArena, p: MorphParts, neg_maps: &[MorphParts]) ->
         p.guarantee,
         p.permission,
     ))));
-    //    (b) `V1` empty while `L1` non-empty (check `V1` first for recursive domains).
+    //    (b) `V1` empty while `L1` non-empty (and symmetrically `K1` empty while `inv_L1` non-empty).
     or_goals.push(EmptyGoal::All {
         pending: vec![
             EmptyGoal::Negate(Box::new(EmptyGoal::EmptyType(p.guarantee))),
@@ -168,6 +189,15 @@ fn map_single_goal(arena: &TypeArena, p: MorphParts, neg_maps: &[MorphParts]) ->
         ],
         memo: None,
     });
+    if p.bimap {
+        or_goals.push(EmptyGoal::All {
+            pending: vec![
+                EmptyGoal::Negate(Box::new(EmptyGoal::EmptyType(p.inv_guarantee))),
+                EmptyGoal::EmptyType(p.permission),
+            ],
+            memo: None,
+        });
+    }
     //    (c) `finite` requested while `L1` is provably infinite
     if p.finite && is_provably_infinite_domain(arena, p.guarantee) {
         return EmptyGoal::All {
@@ -196,6 +226,7 @@ fn map_sub_goal(arena: &TypeArena, p: MorphParts, n: MorphParts) -> EmptyGoal {
     // is covered iff `L2 == never`.
     let empty_map_only = EmptyGoal::All {
         pending: vec![
+            EmptyGoal::EmptyType(n.inv_guarantee),
             EmptyGoal::EmptyType(n.guarantee),
             EmptyGoal::Any {
                 pending: vec![
@@ -209,12 +240,18 @@ fn map_sub_goal(arena: &TypeArena, p: MorphParts, n: MorphParts) -> EmptyGoal {
         memo: None,
     };
 
+    if n.bimap && !p.bimap {
+        return empty_map_only;
+    }
     let pos_fin = classify_conj_finiteness(arena, p.finite, &[p.permission]);
     if n.finite && pos_fin == ConjFiniteness::ProvablyInfinite {
         return empty_map_only;
     }
 
-    let mut general_parts = Vec::with_capacity(4);
+    let mut general_parts = Vec::with_capacity(5);
+    if n.bimap {
+        general_parts.push(EmptyGoal::Subtype(n.inv_guarantee, p.inv_guarantee));
+    }
     if n.finite && pos_fin == ConjFiniteness::Unknown {
         general_parts.push(EmptyGoal::ConservativeFalse(
             "unproven finite-domain morphism cover",
@@ -317,6 +354,7 @@ fn map_conj_sub_goal(
     let all_l_empty: Vec<EmptyGoal> = ls.iter().rev().map(|&l| EmptyGoal::EmptyType(l)).collect();
     let empty_map_only = EmptyGoal::All {
         pending: vec![
+            EmptyGoal::EmptyType(n.inv_guarantee),
             EmptyGoal::EmptyType(n.guarantee),
             EmptyGoal::Any {
                 pending: vec![

@@ -330,7 +330,7 @@ fn expand_collections_and_calls(ws: &mut WalkState<'_>, eid: ExprId, expr: &Expr
         Expr::Display(d) => match d {
             DisplayExpr::Empty => ws.vals.push(DerivedCost::unit()),
             DisplayExpr::Set(xs) => push_seq(xs, true, &mut ws.stack),
-            DisplayExpr::Map(ps) => {
+            DisplayExpr::Map(ps) | DisplayExpr::BiMap(ps) => {
                 let mut es = Vec::with_capacity(ps.len() * 2);
                 for &(k, v) in ps {
                     es.push(k);

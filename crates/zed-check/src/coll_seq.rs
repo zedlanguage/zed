@@ -39,6 +39,17 @@ pub(crate) fn try_check_coll_field(
     let raw_pure = without_atoms(&mut env.arena, recv_ty);
     let pure = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
     let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
+    if let Some((cop, res)) = crate::bimap::try_check_bimap_field(env, pure, fname) {
+        if let Some(op) = cop {
+            env.coll_ops.insert(id, op);
+        }
+        env.resolved_builtin_spans.insert(span);
+        return Some(if atoms == env.arena.never {
+            res
+        } else {
+            env.arena.union([res, atoms])
+        });
+    }
     let (cop, res) = if pure == env.interval_set_ty {
         match fname {
             "len" => (CollectionOp::IntervalSetLen, non_neg),
@@ -117,6 +128,7 @@ pub(crate) fn try_check_prelude_len(
                 require_finite(env, interner, "len", pure, span);
                 (CollectionOp::MapLen, non_neg)
             }
+            TypeNode::BiMap { .. } => (CollectionOp::MapLen, non_neg),
             TypeNode::Range { .. } => {
                 require_finite(env, interner, "len", pure, span);
                 (CollectionOp::RangeLen, non_neg)
@@ -383,7 +395,12 @@ pub(crate) fn index_carrier_compatible(
         Some(TypeNode::Array { .. } | TypeNode::Bytes | TypeNode::Range { .. }) => {
             is_subtype(arena, idx_ty, arena.int_ty).unwrap_or(false)
         }
-        Some(TypeNode::Morphism { permission, .. }) => {
+        Some(
+            TypeNode::Morphism { permission, .. }
+            | TypeNode::BiMap {
+                key: permission, ..
+            },
+        ) => {
             *permission == arena.never
                 || arena
                     .carriers(idx_ty)

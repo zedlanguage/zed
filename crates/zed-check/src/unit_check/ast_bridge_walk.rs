@@ -107,6 +107,11 @@ pub(super) fn push_type_children(ty: &Type, q: &mut AstWorkQueues) {
                     .push((p.ty, AssumedUnitPosition::ParenthesizedMorphismKey));
             }
         }
+        Type::BiMap { key, val } => {
+            q.types.push((*val, AssumedUnitPosition::ResultType));
+            q.types
+                .push((*key, AssumedUnitPosition::ParenthesizedMorphismKey));
+        }
         Type::Range {
             base, low, high, ..
         } => {
@@ -370,7 +375,7 @@ fn push_display_expr(disp: &DisplayExpr, exprs: &mut Vec<ExprId>) {
     match disp {
         DisplayExpr::Empty => {}
         DisplayExpr::Set(xs) => exprs.extend(xs.iter().rev().copied()),
-        DisplayExpr::Map(pairs) => {
+        DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs) => {
             for &(k, v) in pairs.iter().rev() {
                 exprs.push(v);
                 exprs.push(k);

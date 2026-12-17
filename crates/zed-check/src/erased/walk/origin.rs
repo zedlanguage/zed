@@ -415,7 +415,7 @@ fn step_display_origin(disp: &DisplayExpr, kids: &mut Vec<ExprId>) -> CallableOr
     match disp {
         DisplayExpr::Empty => {}
         DisplayExpr::Set(items) => kids.extend(items.iter().copied()),
-        DisplayExpr::Map(pairs) => {
+        DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs) => {
             for &(k, v) in pairs {
                 kids.push(k);
                 kids.push(v);
