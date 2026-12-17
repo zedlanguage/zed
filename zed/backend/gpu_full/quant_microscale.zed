@@ -5,79 +5,52 @@
 //! payload bytes + `1` `E8M0` byte for `MXFP8`) and verifies carrier ULP error bounds.
 
 // OCP MX block, E8M0, FP4/FP8, IEEE f64, and benchmark constants
-local QM_KIND_MXFP4 = 0;
-
-local QM_KIND_MXFP8 = 1;
-
-local QM_BLOCK_ELEMS = 32;
-
-local QM_MXFP4_BYTES = 16;
-
-local QM_POW2_STEP = 16;
+/// Total constant map for `gpu_full/quant_microscale.zed`.
+local QM = {
+  #kind_mxfp4 -> 0,
+  #kind_mxfp8 -> 1,
+  #block_elems -> 32,
+  #mxfp4_bytes -> 16,
+  #pow2_step -> 16,
+  #e8m0_bias -> 127,
+  #e8m0_min_exp -> -127,
+  #e8m0_max_exp -> 127,
+  #e8m0_nan -> 255,
+  #byte_max -> 255,
+  #nibble_mask -> 15,
+  #nibble_bits -> 4,
+  #fp4_sign_bit -> 8,
+  #fp4_mag_mask -> 7,
+  #fp4_exp_off -> 2,
+  #fp8_sign_bit -> 128,
+  #fp8_mag_mask -> 127,
+  #fp8_max_fin_code -> 126,
+  #fp8_mant_bits -> 3,
+  #fp8_mant_mod -> 8,
+  #fp8_mant_mask -> 7,
+  #fp8_exp_max -> 15,
+  #fp8_bias -> 7,
+  #fp8_exp_off -> 8,
+  #f64_min_exp -> -1022,
+  #f64_bias -> 1023,
+  #f64_mant_bits -> 52,
+  #f64_min_sub_exp -> -1074,
+  #bench_cycle -> 11,
+  #bench_mid -> 5,
+  #bench_mod -> 1000000007,
+};
 
 local QM_POW2_STEP_F64 = 65536.0;
 
 local QM_POW2_INV_STEP_F64 = 0.0000152587890625;
 
-local QM_E8M0_BIAS = 127;
-
-local QM_E8M0_MIN_EXP = -127;
-
-local QM_E8M0_MAX_EXP = 127;
-
-local QM_E8M0_NAN = 255;
-
-local QM_BYTE_MAX = 255;
-
-local QM_NIBBLE_MASK = 15;
-
-local QM_NIBBLE_BITS = 4;
-
-local QM_FP4_SIGN_BIT = 8;
-
-local QM_FP4_MAG_MASK = 7;
-
 local QM_FP4_MAX_F64 = 6.0;
-
-local QM_FP4_EXP_OFF = 2;
-
-local QM_FP8_SIGN_BIT = 128;
-
-local QM_FP8_MAG_MASK = 127;
-
-local QM_FP8_MAX_FIN_CODE = 126;
 
 local QM_FP8_MAX_F64 = 448.0;
 
 local QM_FP8_MIN_NORM_F64 = 0.015625;
 
 local QM_FP8_SUB_SCALE_F64 = 512.0;
-
-local QM_FP8_MANT_BITS = 3;
-
-local QM_FP8_MANT_MOD = 8;
-
-local QM_FP8_MANT_MASK = 7;
-
-local QM_FP8_EXP_MAX = 15;
-
-local QM_FP8_BIAS = 7;
-
-local QM_FP8_EXP_OFF = 8;
-
-local QM_F64_MIN_EXP = -1022;
-
-local QM_F64_BIAS = 1023;
-
-local QM_F64_MANT_BITS = 52;
-
-local QM_F64_MIN_SUB_EXP = -1074;
-
-local QM_BENCH_CYCLE = 11;
-
-local QM_BENCH_MID = 5;
-
-local QM_BENCH_MOD = 1000000007;
 
 /// Packed OCP MX v1.0 32-element microscaled block (`kind: 0=MXFP4, 1=MXFP8`).
 struct QmMxBlock { kind: int[0..=1], e8m0_scale: int[0..=255], packed_bytes: [int] }
@@ -107,10 +80,9 @@ local qm_pow2_f64(exp: int) -> f64 = loop {
   initial k = exp;
   initial v = 1.0;
   while k != 0;
-  dk = if k >= QM_POW2_STEP { -QM_POW2_STEP } else if k <= -QM_POW2_STEP { QM_POW2_STEP } else if k > 0 {
-    -1
-  } else { 1 };
-  fac = if k >= QM_POW2_STEP { QM_POW2_STEP_F64 } else if k <= -QM_POW2_STEP {
+  dk = if k >= QM[#pow2_step] { -QM[#pow2_step] } else if k <= -QM[#pow2_step] { QM[#pow2_step] } else if k
+    > 0 { -1 } else { 1 };
+  fac = if k >= QM[#pow2_step] { QM_POW2_STEP_F64 } else if k <= -QM[#pow2_step] {
     QM_POW2_INV_STEP_F64
   } else if k > 0 { 2.0 } else { 0.5 };
   k' = k + dk;
@@ -139,10 +111,10 @@ local qm_floor_log2(x: f64) -> int {
       while m >= 2.0 || m < 1.0;
       if m >= QM_POW2_STEP_F64 {
         m' = m * QM_POW2_INV_STEP_F64;
-        e' = e + QM_POW2_STEP;
+        e' = e + QM[#pow2_step];
       } else if m < QM_POW2_INV_STEP_F64 {
         m' = m * QM_POW2_STEP_F64;
-        e' = e - QM_POW2_STEP;
+        e' = e - QM[#pow2_step];
       } else if m >= 2.0 {
         m' = m * 0.5;
         e' = e + 1;
@@ -175,13 +147,13 @@ local qm_round_ties_even(u: f64, hi_lim: int) -> int {
 
 /// Encodes shared exponent [exp] (`-127..=127`) into OCP MX `E8M0` scale byte (`0..=254`).
 qm_e8m0_encode_exp(exp: int) -> int | #invalidScale {
-  if exp < QM_E8M0_MIN_EXP || exp > QM_E8M0_MAX_EXP then #invalidScale else exp + QM_E8M0_BIAS
+  if exp < QM[#e8m0_min_exp] || exp > QM[#e8m0_max_exp] then #invalidScale else exp + QM[#e8m0_bias]
 }
 
 /// Decodes OCP MX `E8M0` scale [byte] (`0..=255`, `255` = NaN) into exact `f64` power of two.
 qm_e8m0_decode_f64(byte: int) -> f64 | #invalidScale {
-  if byte < 0 || byte > QM_BYTE_MAX { #invalidScale } else if byte == QM_E8M0_NAN { 0.0 / 0.0 } else {
-    qm_pow2_f64(byte - QM_E8M0_BIAS)
+  if byte < 0 || byte > QM[#byte_max] { #invalidScale } else if byte == QM[#e8m0_nan] { 0.0 / 0.0 } else {
+    qm_pow2_f64(byte - QM[#e8m0_bias])
   }
 }
 
@@ -194,39 +166,39 @@ local qm_fp4_encode(x: f64) -> int {
   ax = if x < 0.0 then -x else x;
   mc = if ax <= 0.25 { 0 } else if ax < 0.75 { 1 } else if ax <= 1.25 { 2 } else if ax < 1.75 { 3 } else if ax
     <= 2.5 { 4 } else if ax < 3.5 { 5 } else if ax <= 5.0 { 6 } else { 7 };
-  if neg then QM_FP4_SIGN_BIT + mc else mc
+  if neg then QM[#fp4_sign_bit] + mc else mc
 }
 
 /// Decodes `fp4` E2M1 [code] (`0..=15`) to exact `f64`.
 local qm_fp4_decode(code: int[0..=15]) -> f64 {
-  neg = code >= QM_FP4_SIGN_BIT;
-  mc = bitAnd(code, QM_FP4_MAG_MASK);
+  neg = code >= QM[#fp4_sign_bit];
+  mc = bitAnd(code, QM[#fp4_mag_mask]);
   mag = match mc { 0 -> 0.0, 1 -> 0.5, 2 -> 1.0, 3 -> 1.5, 4 -> 2.0, 5 -> 3.0, 6 -> 4.0, 7 -> 6.0 };
   if neg then -mag else mag
 }
 
 /// Encodes finite `f64` [x] to `fp8` E4M3FN byte (`0..=255`, bias 7, max `±448.0`, preserving `-0.0`).
 local qm_fp8_e4m3fn_encode(x: f64) -> int {
-  if x == 0.0 { if qm_is_neg_zero(x) then QM_FP8_SIGN_BIT else 0 } else {
+  if x == 0.0 { if qm_is_neg_zero(x) then QM[#fp8_sign_bit] else 0 } else {
     neg = x < 0.0;
-    sbit = if neg then QM_FP8_SIGN_BIT else 0;
+    sbit = if neg then QM[#fp8_sign_bit] else 0;
     ax = if neg then -x else x;
-    if ax >= QM_FP8_MAX_F64 { sbit + QM_FP8_MAX_FIN_CODE } else if ax < QM_FP8_MIN_NORM_F64 {
-      q = qm_round_ties_even(ax * QM_FP8_SUB_SCALE_F64, QM_FP8_MANT_MOD);
-      if q >= QM_FP8_MANT_MOD then sbit + QM_FP8_MANT_MOD else sbit + q
+    if ax >= QM_FP8_MAX_F64 { sbit + QM[#fp8_max_fin_code] } else if ax < QM_FP8_MIN_NORM_F64 {
+      q = qm_round_ties_even(ax * QM_FP8_SUB_SCALE_F64, QM[#fp8_mant_mod]);
+      if q >= QM[#fp8_mant_mod] then sbit + QM[#fp8_mant_mod] else sbit + q
     } else {
       found = loop {
         initial .e = 1;
         initial .p = QM_FP8_MIN_NORM_F64;
-        while e < QM_FP8_EXP_MAX && p * 2.0 <= ax;
+        while e < QM[#fp8_exp_max] && p * 2.0 <= ax;
         e' = e + 1;
         p' = p * 2.0;
       };
-      qm = qm_round_ties_even((ax / found.p - 1.0) * 8.0, QM_FP8_MANT_MOD);
-      fe = if qm >= QM_FP8_MANT_MOD then found.e + 1 else found.e;
-      fm = if qm >= QM_FP8_MANT_MOD then 0 else qm;
-      if fe >= QM_FP8_EXP_MAX && fm >= QM_FP8_MANT_MASK { sbit + QM_FP8_MAX_FIN_CODE } else {
-        sbit + shl(fe, QM_FP8_MANT_BITS) + fm
+      qm = qm_round_ties_even((ax / found.p - 1.0) * 8.0, QM[#fp8_mant_mod]);
+      fe = if qm >= QM[#fp8_mant_mod] then found.e + 1 else found.e;
+      fm = if qm >= QM[#fp8_mant_mod] then 0 else qm;
+      if fe >= QM[#fp8_exp_max] && fm >= QM[#fp8_mant_mask] { sbit + QM[#fp8_max_fin_code] } else {
+        sbit + shl(fe, QM[#fp8_mant_bits]) + fm
       }
     }
   }
@@ -234,14 +206,16 @@ local qm_fp8_e4m3fn_encode(x: f64) -> int {
 
 /// Decodes `fp8` E4M3FN [byte] (`0..=255`, rejecting NaN `0x7F`/`0xFF`) to exact `f64`.
 local qm_fp8_e4m3fn_decode(byte: int) -> f64 | #invalidBlock {
-  if byte < 0 || byte > QM_BYTE_MAX || byte == QM_FP8_MAG_MASK || byte == QM_BYTE_MAX { #invalidBlock } else {
-    neg = byte >= QM_FP8_SIGN_BIT;
-    rem = bitAnd(byte, QM_FP8_MAG_MASK);
-    e = shr(rem, QM_FP8_MANT_BITS);
-    m = bitAnd(rem, QM_FP8_MANT_MASK);
+  if byte < 0 || byte > QM[#byte_max] || byte == QM[#fp8_mag_mask] || byte == QM[#byte_max] {
+    #invalidBlock
+  } else {
+    neg = byte >= QM[#fp8_sign_bit];
+    rem = bitAnd(byte, QM[#fp8_mag_mask]);
+    e = shr(rem, QM[#fp8_mant_bits]);
+    m = bitAnd(rem, QM[#fp8_mant_mask]);
     if e == 0 && m == 0 { if neg then -0.0 else 0.0 } else {
-      sc = qm_pow2_f64((if e == 0 then 1 - QM_FP8_BIAS else e - QM_FP8_BIAS) - QM_FP8_MANT_BITS);
-      mag = qm_uint_to_f64(if e == 0 then m else QM_FP8_MANT_MOD + m) * sc;
+      sc = qm_pow2_f64((if e == 0 then 1 - QM[#fp8_bias] else e - QM[#fp8_bias]) - QM[#fp8_mant_bits]);
+      mag = qm_uint_to_f64(if e == 0 then m else QM[#fp8_mant_mod] + m) * sc;
       if neg then -mag else mag
     }
   }
@@ -252,7 +226,7 @@ local qm_scan_block32(vals: [f64]) -> (f64, bool) {
   st = loop i {
     initial .mx = 0.0;
     initial .bad = false;
-    while i < QM_BLOCK_ELEMS;
+    while i < QM[#block_elems];
     v = qm_get_f(vals, i);
     av = if v < 0.0 then -v else v;
     mx' = if av > mx then av else mx;
@@ -263,25 +237,32 @@ local qm_scan_block32(vals: [f64]) -> (f64, bool) {
 
 /// Quantizes and packs 32 `f64` values into OCP `MXFP4` (`1` `E8M0` byte + `16` packed bytes).
 qm_mxfp4_quantize_pack(vals: [f64]) -> QmMxBlock | #invalidBlock {
-  if vals.len != QM_BLOCK_ELEMS { #invalidBlock } else {
+  if vals.len != QM[#block_elems] { #invalidBlock } else {
     scan = qm_scan_block32(vals);
     if scan[1] { #invalidBlock } else {
       mx = scan[0];
-      e0 = if mx == 0.0 then 0 else qm_floor_log2(mx) - QM_FP4_EXP_OFF;
-      raw_e = if mx > 0.0 && e0 <= QM_E8M0_MAX_EXP && mx > QM_FP4_MAX_F64 * qm_pow2_f64(e0) then e0
+      e0 = if mx == 0.0 then 0 else qm_floor_log2(mx) - QM[#fp4_exp_off];
+      raw_e = if mx > 0.0 && e0 <= QM[#e8m0_max_exp] && mx > QM_FP4_MAX_F64 * qm_pow2_f64(e0) then e0
         + 1 else e0;
-      if raw_e > QM_E8M0_MAX_EXP { #invalidBlock } else {
-        ce = if raw_e < QM_E8M0_MIN_EXP then QM_E8M0_MIN_EXP else raw_e;
+      if raw_e > QM[#e8m0_max_exp] { #invalidBlock } else {
+        ce = if raw_e < QM[#e8m0_min_exp] then QM[#e8m0_min_exp] else raw_e;
         inv_s = qm_pow2_f64(-ce);
         packed = loop p {
           initial out: [int] = [];
-          while p < QM_MXFP4_BYTES;
+          while p < QM[#mxfp4_bytes];
           c0 = qm_fp4_encode(qm_get_f(vals, p * 2) * inv_s);
           c1 = qm_fp4_encode(qm_get_f(vals, p * 2 + 1) * inv_s);
-          out' = out.push(c0 + shl(c1, QM_NIBBLE_BITS));
+          out' = out.push(c0 + shl(c1, QM[#nibble_bits]));
           out'
         };
-        QmMxBlock(kind: QM_KIND_MXFP4, e8m0_scale: ce + QM_E8M0_BIAS, packed_bytes: packed)
+        QmMxBlock(
+          kind: 0,
+          e8m0_scale: {
+            es = ce + QM[#e8m0_bias];
+            if es is int[0..=255] then es else 0
+          },
+          packed_bytes: packed,
+        )
       }
     }
   }
@@ -289,20 +270,20 @@ qm_mxfp4_quantize_pack(vals: [f64]) -> QmMxBlock | #invalidBlock {
 
 /// Unpacks and dequantizes an OCP `MXFP4` [blk] (`16` packed bytes + `E8M0`) back to 32 `f64`s.
 qm_mxfp4_unpack_dequant(blk: QmMxBlock) -> [f64] | #invalidBlock {
-  if blk.kind != QM_KIND_MXFP4 || blk.packed_bytes.len != QM_MXFP4_BYTES || blk.e8m0_scale == QM_E8M0_NAN {
-    #invalidBlock
-  } else {
-    scale = qm_pow2_f64(blk.e8m0_scale - QM_E8M0_BIAS);
+  if blk.kind != QM[#kind_mxfp4]
+    || blk.packed_bytes.len != QM[#mxfp4_bytes]
+    || blk.e8m0_scale == QM[#e8m0_nan] { #invalidBlock } else {
+    scale = qm_pow2_f64(blk.e8m0_scale - QM[#e8m0_bias]);
     st = loop p {
       initial .out: [f64] = [];
       initial .bad = false;
-      while p < QM_MXFP4_BYTES;
+      while p < QM[#mxfp4_bytes];
       b = qm_get_i(blk.packed_bytes, p);
-      if b < 0 || b > QM_BYTE_MAX {
+      if b < 0 || b > QM[#byte_max] {
         bad' = true;
       } else {
-        lo = bitAnd(b, QM_NIBBLE_MASK);
-        hi = bitAnd(shr(b, QM_NIBBLE_BITS), QM_NIBBLE_MASK);
+        lo = bitAnd(b, QM[#nibble_mask]);
+        hi = bitAnd(shr(b, QM[#nibble_bits]), QM[#nibble_mask]);
         out' = out.push(qm_fp4_decode(lo) * scale).push(qm_fp4_decode(hi) * scale);
       };
     };
@@ -312,23 +293,30 @@ qm_mxfp4_unpack_dequant(blk: QmMxBlock) -> [f64] | #invalidBlock {
 
 /// Quantizes and packs 32 `f64` values into OCP `MXFP8` (`1` `E8M0` byte + `32` E4M3FN bytes).
 qm_mxfp8_quantize_pack(vals: [f64]) -> QmMxBlock | #invalidBlock {
-  if vals.len != QM_BLOCK_ELEMS { #invalidBlock } else {
+  if vals.len != QM[#block_elems] { #invalidBlock } else {
     scan = qm_scan_block32(vals);
     if scan[1] { #invalidBlock } else {
       mx = scan[0];
-      e0 = if mx == 0.0 then 0 else qm_floor_log2(mx) - QM_FP8_EXP_OFF;
-      raw_e = if mx > 0.0 && e0 <= QM_E8M0_MAX_EXP && mx > QM_FP8_MAX_F64 * qm_pow2_f64(e0) then e0
+      e0 = if mx == 0.0 then 0 else qm_floor_log2(mx) - QM[#fp8_exp_off];
+      raw_e = if mx > 0.0 && e0 <= QM[#e8m0_max_exp] && mx > QM_FP8_MAX_F64 * qm_pow2_f64(e0) then e0
         + 1 else e0;
-      if raw_e > QM_E8M0_MAX_EXP { #invalidBlock } else {
-        ce = if raw_e < QM_E8M0_MIN_EXP then QM_E8M0_MIN_EXP else raw_e;
+      if raw_e > QM[#e8m0_max_exp] { #invalidBlock } else {
+        ce = if raw_e < QM[#e8m0_min_exp] then QM[#e8m0_min_exp] else raw_e;
         inv_s = qm_pow2_f64(-ce);
         packed = loop i {
           initial out: [int] = [];
-          while i < QM_BLOCK_ELEMS;
+          while i < QM[#block_elems];
           out' = out.push(qm_fp8_e4m3fn_encode(qm_get_f(vals, i) * inv_s));
           out'
         };
-        QmMxBlock(kind: QM_KIND_MXFP8, e8m0_scale: ce + QM_E8M0_BIAS, packed_bytes: packed)
+        QmMxBlock(
+          kind: 1,
+          e8m0_scale: {
+            es = ce + QM[#e8m0_bias];
+            if es is int[0..=255] then es else 0
+          },
+          packed_bytes: packed,
+        )
       }
     }
   }
@@ -336,14 +324,14 @@ qm_mxfp8_quantize_pack(vals: [f64]) -> QmMxBlock | #invalidBlock {
 
 /// Unpacks and dequantizes an OCP `MXFP8` [blk] (`32` E4M3FN bytes + `E8M0`) back to 32 `f64`s.
 qm_mxfp8_unpack_dequant(blk: QmMxBlock) -> [f64] | #invalidBlock {
-  if blk.kind != QM_KIND_MXFP8 || blk.packed_bytes.len != QM_BLOCK_ELEMS || blk.e8m0_scale == QM_E8M0_NAN {
-    #invalidBlock
-  } else {
-    scale = qm_pow2_f64(blk.e8m0_scale - QM_E8M0_BIAS);
+  if blk.kind != QM[#kind_mxfp8]
+    || blk.packed_bytes.len != QM[#block_elems]
+    || blk.e8m0_scale == QM[#e8m0_nan] { #invalidBlock } else {
+    scale = qm_pow2_f64(blk.e8m0_scale - QM[#e8m0_bias]);
     st = loop i {
       initial .out: [f64] = [];
       initial .bad = false;
-      while i < QM_BLOCK_ELEMS;
+      while i < QM[#block_elems];
       b = qm_get_i(blk.packed_bytes, i);
       v = qm_fp8_e4m3fn_decode(b) else #invalidBlock -> 0.0 / 0.0;
       if v != v {
@@ -366,30 +354,30 @@ local qm_f64_mag_bits(x: f64) -> int {
       while v >= 2.0;
       big = v >= QM_POW2_STEP_F64;
       v' = if big then v * QM_POW2_INV_STEP_F64 else v * 0.5;
-      e' = if big then e + QM_POW2_STEP else e + 1;
+      e' = if big then e + QM[#pow2_step] else e + 1;
     };
     n2 = loop {
       initial .v = n1.v;
       initial .e = n1.e;
-      while v < 1.0 && e > QM_F64_MIN_EXP;
-      tiny = v < QM_POW2_INV_STEP_F64 && e - QM_POW2_STEP >= QM_F64_MIN_EXP;
+      while v < 1.0 && e > QM[#f64_min_exp];
+      tiny = v < QM_POW2_INV_STEP_F64 && e - QM[#pow2_step] >= QM[#f64_min_exp];
       v' = if tiny then v * QM_POW2_STEP_F64 else v * 2.0;
-      e' = if tiny then e - QM_POW2_STEP else e - 1;
+      e' = if tiny then e - QM[#pow2_step] else e - 1;
     };
     is_sub = n2.v < 1.0;
-    biased = if is_sub then 0 else n2.e + QM_F64_BIAS;
+    biased = if is_sub then 0 else n2.e + QM[#f64_bias];
     f0 = if is_sub then n2.v else n2.v - 1.0;
     mant = loop k {
       initial frac = f0;
       initial acc = 0;
-      while k < QM_F64_MANT_BITS;
+      while k < QM[#f64_mant_bits];
       d = frac * 2.0;
       b = if d >= 1.0 then 1 else 0;
       acc' = acc * 2 + b;
       frac' = if b == 1 then d - 1.0 else d;
       acc'
     };
-    bitOr(shl(biased, QM_F64_MANT_BITS), mant)
+    bitOr(shl(biased, QM[#f64_mant_bits]), mant)
   }
 }
 
@@ -430,7 +418,7 @@ qm_verify_ulp_bounds(
         ar = if rv < 0.0 then -rv else rv;
         err = if av >= rv then av - rv else rv - av;
         ulp_exp = if ar == 0.0 then -mant_bits else qm_floor_log2(ar) - mant_bits;
-        ulp_step = qm_pow2_f64(if ulp_exp < QM_F64_MIN_SUB_EXP then QM_F64_MIN_SUB_EXP else ulp_exp);
+        ulp_step = qm_pow2_f64(if ulp_exp < QM[#f64_min_sub_exp] then QM[#f64_min_sub_exp] else ulp_exp);
         c_ulps = err / ulp_step;
         f_ulps = qm_ulp_dist_f64(rv, av) else #nonFiniteSample -> 0;
         if c_ulps > max_c {
@@ -451,17 +439,17 @@ qm_verify_ulp_bounds(
 qm_bench_mxfp_pack_linear(n: int) -> int {
   b32 = loop j {
     initial out: [f64] = [];
-    while j < QM_BLOCK_ELEMS;
-    rem = j mod QM_BENCH_CYCLE;
-    v = (if rem < QM_BENCH_MID then -qm_uint_to_f64(QM_BENCH_MID - rem) else qm_uint_to_f64(
-      rem - QM_BENCH_MID,
+    while j < QM[#block_elems];
+    rem = j mod QM[#bench_cycle];
+    v = (if rem < QM[#bench_mid] then -qm_uint_to_f64(QM[#bench_mid] - rem) else qm_uint_to_f64(
+      rem - QM[#bench_mid],
     ))
       * 0.5;
     out' = out.push(v);
     out'
   };
-  empty4 = QmMxBlock(kind: QM_KIND_MXFP4, e8m0_scale: QM_E8M0_BIAS, packed_bytes: []);
-  empty8 = QmMxBlock(kind: QM_KIND_MXFP8, e8m0_scale: QM_E8M0_BIAS, packed_bytes: []);
+  empty4 = QmMxBlock(kind: QM[#kind_mxfp4], e8m0_scale: QM[#e8m0_bias], packed_bytes: []);
+  empty8 = QmMxBlock(kind: QM[#kind_mxfp8], e8m0_scale: QM[#e8m0_bias], packed_bytes: []);
   loop i {
     initial acc = 0;
     while i < n;
@@ -469,7 +457,7 @@ qm_bench_mxfp_pack_linear(n: int) -> int {
     u4 = qm_mxfp4_unpack_dequant(p4) else #invalidBlock -> [];
     p8 = qm_mxfp8_quantize_pack(b32) else #invalidBlock -> empty8;
     u8 = qm_mxfp8_unpack_dequant(p8) else #invalidBlock -> [];
-    acc' = (acc + p4.e8m0_scale + u4.len + p8.e8m0_scale + u8.len) mod QM_BENCH_MOD;
+    acc' = (acc + p4.e8m0_scale + u4.len + p8.e8m0_scale + u8.len) mod QM[#bench_mod];
     acc'
   }
 }

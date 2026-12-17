@@ -3,6 +3,23 @@
 //! `i64.popcnt (0x7b)`, `i64.clz (0x79)`, `i64.ctz (0x7a)`, `i64.rotl (0x89)`, `f64.sqrt (0x9f)`,
 //! `f64.abs (0x99)`, live SIMD128 `i8x16.swizzle` (`0xfd 0x0e`), and scalar vs SIMD128 tier mask dispatch.
 
+/// WebAssembly scalar/SIMD intrinsic opcodes and tier feature mask.
+local WASM_TI_K = {
+  #i64_clz -> 121,
+  #i64_ctz -> 122,
+  #i64_popcnt -> 123,
+  #i64_rotl -> 137,
+  #i64_rotr -> 138,
+  #f64_abs -> 153,
+  #f64_ceil -> 155,
+  #f64_floor -> 156,
+  #f64_trunc -> 157,
+  #f64_nearest -> 158,
+  #f64_sqrt -> 159,
+  #v128_lanes -> 16,
+  #simd128_mask -> 1048576,
+};
+
 local wst_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
 local wst_append(dst: [int], src: [int]) -> [int] = loop i {
@@ -62,28 +79,37 @@ local wst_build_mod(ty_body: [int], expr: [int], mem_bytes: [int]) -> [int] {
 
 /// Emits a `(i64) -> (i64)` Wasm32 module for unary [opcode] (`0x79` clz, `0x7a` ctz, `0x7b` popcnt), or
 /// `[]`.
-wasm_emit_ti_i64_unary_module(opcode: int) -> [int] = if opcode != 121
-  && opcode != 122
-  && opcode != 123 then [] else wst_build_mod([1, 96, 1, 126, 1, 126], [32, 0, opcode], []);
+wasm_emit_ti_i64_unary_module(opcode: int) -> [int] = if opcode != WASM_TI_K[#i64_clz]
+  && opcode != WASM_TI_K[#i64_ctz]
+  && opcode != WASM_TI_K[#i64_popcnt] then [] else wst_build_mod(
+  [1, 96, 1, 126, 1, 126],
+  [32, 0, opcode],
+  [],
+);
 
 /// Emits a `(i64, i64) -> (i64)` Wasm32 module for rotate [opcode] (`0x89` rotl, `0x8a` rotr), or `[]`.
-wasm_emit_ti_i64_rot_module(opcode: int) -> [int] = if opcode != 137
-  && opcode != 138 then [] else wst_build_mod([1, 96, 2, 126, 126, 1, 126], [32, 0, 32, 1, opcode], []);
+wasm_emit_ti_i64_rot_module(opcode: int) -> [int] = if opcode != WASM_TI_K[#i64_rotl]
+  && opcode != WASM_TI_K[#i64_rotr] then [] else wst_build_mod(
+  [1, 96, 2, 126, 126, 1, 126],
+  [32, 0, 32, 1, opcode],
+  [],
+);
 
 /// Emits a `(f64) -> (f64)` Wasm32 module for exact IEEE-754 unary [opcode] (`0x99`, `0x9b..=0x9f`), or `[]`.
-wasm_emit_ti_f64_unary_module(opcode: int) -> [int] = if opcode != 153
-  && opcode != 155
-  && opcode != 156
-  && opcode != 157
-  && opcode != 158
-  && opcode != 159 then [] else wst_build_mod([1, 96, 1, 124, 1, 124], [32, 0, opcode], []);
+wasm_emit_ti_f64_unary_module(opcode: int) -> [int] = if opcode != WASM_TI_K[#f64_abs]
+  && opcode != WASM_TI_K[#f64_ceil]
+  && opcode != WASM_TI_K[#f64_floor]
+  && opcode != WASM_TI_K[#f64_trunc]
+  && opcode != WASM_TI_K[#f64_nearest]
+  && opcode != WASM_TI_K[#f64_sqrt] then [] else wst_build_mod([1, 96, 1, 124, 1, 124], [32, 0, opcode], []);
 
 // --- 2. Real Wasm SIMD128 (`0xfd 0x0e` `i8x16.swizzle`) Live-Executable Module ---
 
 /// Emits a live-executable Wasm SIMD128 `i8x16.swizzle` (`0xfd 0x0e`) module over 16-byte [table16] and
 /// [perm16].
-wasm_emit_ti_simd128_swizzle_module(table16: [int], perm16: [int]) -> [int] = if table16.len != 16
-  || perm16.len != 16 { [] } else {
+wasm_emit_ti_simd128_swizzle_module(table16: [int], perm16: [int]) -> [int] = if table16.len
+  != WASM_TI_K[#v128_lanes]
+  || perm16.len != WASM_TI_K[#v128_lanes] { [] } else {
   mem_ok = loop i {
     while i < 16;
     initial .ok = true;
@@ -152,7 +178,7 @@ wasm_ti_emit_gated(id: int, tier_mask: int, ct_dit: bool, in_cs: bool) -> [int] 
 } else if id == 7 { if in_cs then [] else wasm_emit_ti_f64_unary_module(159) } else if id == 9 {
   if in_cs then [] else wasm_emit_ti_f64_unary_module(153)
 } else if id == 24 {
-  if bitAnd(tier_mask, 1048576) != 1048576
+  if bitAnd(tier_mask, WASM_TI_K[#simd128_mask]) != WASM_TI_K[#simd128_mask]
     || in_cs && !ct_dit then [] else wasm_emit_ti_simd128_swizzle_module(
     [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160],
     [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],

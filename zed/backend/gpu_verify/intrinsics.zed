@@ -6,75 +6,44 @@
 //! 11 = ROCm / AMDGCN (`f64` + `v_dot4_i32_i8` native) 12 = Metal (NO native `f64` -> fails closed to soft
 //! fallback on `7..=16`) 13 = Vulkan / SPIR-V (`f64` capability-gated via `has_f64`)
 
-local GTI_TARGET_CUDA = 10;
-
-local GTI_TARGET_ROCM = 11;
-
-local GTI_TARGET_METAL = 12;
-
-local GTI_TARGET_VULKAN = 13;
-
-local GTI_TARGET_INVALID = 99;
-
-local GTI_INTRINSIC_COUNT = 26;
-
-local GTI_FB_NATIVE = 0;
-
-local GTI_FB_UNSUPPORTED = 1;
-
-local GTI_FB_NO_F64 = 2;
-
-local GTI_FB_CRYPTOSAFE = 3;
-
-local GTI_FB_INVALID = 4;
-
-local GTI_ID_POPCNT = 0;
-
-local GTI_ID_CLZ = 1;
-
-local GTI_ID_CTZ = 2;
-
-local GTI_ID_ROTL = 3;
-
-local GTI_ID_ROTR = 4;
-
-local GTI_ID_BSWAP = 5;
-
-local GTI_ID_BITREV = 6;
-
-local GTI_ID_SQRT = 7;
-
-local GTI_ID_FMA = 8;
-
-local GTI_ID_FABS = 9;
-
-local GTI_ID_FLOOR = 10;
-
-local GTI_ID_CEIL = 11;
-
-local GTI_ID_TRUNC = 12;
-
-local GTI_ID_ROUNDEVEN = 13;
-
-local GTI_ID_COPYSIGN = 14;
-
-local GTI_ID_FMIN = 15;
-
-local GTI_ID_FMAX = 16;
-
-local GTI_ID_AES = 18;
-
-local GTI_ID_SHUFFLE_U8X16 = 24;
-
-local GTI_ID_DOT4_I8 = 25;
-
-local GTI_EXPECT_CUDA_NATIVE = 19;
-
-local GTI_EXPECT_CUDA_FALLBACK = 7;
-
-local GTI_EXPECT_METAL_NATIVE = 9;
-
-local GTI_EXPECT_METAL_FALLBACK = 17;
+/// Total constant map for `gpu_verify/intrinsics.zed`.
+local GTI = {
+  #target_cuda -> 10,
+  #target_rocm -> 11,
+  #target_metal -> 12,
+  #target_vulkan -> 13,
+  #target_invalid -> 99,
+  #intrinsic_count -> 26,
+  #fb_native -> 0,
+  #fb_unsupported -> 1,
+  #fb_no_f64 -> 2,
+  #fb_cryptosafe -> 3,
+  #fb_invalid -> 4,
+  #id_popcnt -> 0,
+  #id_clz -> 1,
+  #id_ctz -> 2,
+  #id_rotl -> 3,
+  #id_rotr -> 4,
+  #id_bswap -> 5,
+  #id_bitrev -> 6,
+  #id_sqrt -> 7,
+  #id_fma -> 8,
+  #id_fabs -> 9,
+  #id_floor -> 10,
+  #id_ceil -> 11,
+  #id_trunc -> 12,
+  #id_roundeven -> 13,
+  #id_copysign -> 14,
+  #id_fmin -> 15,
+  #id_fmax -> 16,
+  #id_aes -> 18,
+  #id_shuffle_u8x16 -> 24,
+  #id_dot4_i8 -> 25,
+  #expect_cuda_native -> 19,
+  #expect_cuda_fallback -> 7,
+  #expect_metal_native -> 9,
+  #expect_metal_fallback -> 17,
+};
 
 /// GPU intrinsic lowering disposition returned by [gpu_ti_effective_lowering].
 ///
@@ -103,33 +72,31 @@ local GTI_SOFT_IDS = IntervalSet([17..=23]);
 local gti_is_ct(id: int) -> bool = id in GTI_CT_IDS;
 
 /// Returns the target GPU hardware opcode name for [target_id] and intrinsic [id], or `""` if none.
-gpu_ti_op_name(target_id: int, id: int) -> Utf8String = if id == GTI_ID_POPCNT {
-  if target_id == GTI_TARGET_CUDA then "popc.b64" else if target_id
-    == GTI_TARGET_ROCM then "v_bcnt_u32_b32" else if target_id
-    == GTI_TARGET_METAL then "popcount" else "OpBitCount"
-} else if id == GTI_ID_CLZ {
-  if target_id == GTI_TARGET_CUDA then "clz.b64" else if target_id
-    == GTI_TARGET_METAL then "clz" else "FindUMsb"
-} else if id == GTI_ID_CTZ {
-  if target_id == GTI_TARGET_CUDA then "brev+clz" else if target_id
-    == GTI_TARGET_METAL then "ctz" else "FindILsb"
-} else if id == GTI_ID_ROTL { "fshl.b64" } else if id == GTI_ID_ROTR { "fshr.b64" } else if id
-  == GTI_ID_BSWAP { "prmt.bswap" } else if id == GTI_ID_BITREV {
-  if target_id == GTI_TARGET_CUDA then "brev.b64" else "OpBitReverse"
-} else if id == GTI_ID_SQRT {
-  if target_id == GTI_TARGET_CUDA then "sqrt.rn.f64" else "ExtInst.Sqrt"
-} else if id == GTI_ID_FMA { if target_id == GTI_TARGET_CUDA then "fma.rn.f64" else "ExtInst.Fma" } else if id
-  == GTI_ID_FABS { "ExtInst.FAbs" } else if id == GTI_ID_FLOOR { "ExtInst.Floor" } else if id == GTI_ID_CEIL {
-  "ExtInst.Ceil"
-} else if id == GTI_ID_TRUNC { "ExtInst.Trunc" } else if id == GTI_ID_ROUNDEVEN {
-  "ExtInst.RoundEven"
-} else if id == GTI_ID_COPYSIGN { "bitselect.copysign" } else if id == GTI_ID_FMIN {
-  "ExtInst.NMin"
-} else if id == GTI_ID_FMAX { "ExtInst.NMax" } else if id == GTI_ID_SHUFFLE_U8X16 {
-  "shuffle.u8x16"
-} else if id == GTI_ID_DOT4_I8 {
-  if target_id == GTI_TARGET_CUDA then "dp4a.s32.s32" else if target_id
-    == GTI_TARGET_ROCM then "v_dot4_i32_i8" else "OpSDot"
+gpu_ti_op_name(target_id: int, id: int) -> Utf8String = if id == GTI[#id_popcnt] {
+  if target_id == GTI[#target_cuda] then "popc.b64" else if target_id
+    == GTI[#target_rocm] then "v_bcnt_u32_b32" else if target_id
+    == GTI[#target_metal] then "popcount" else "OpBitCount"
+} else if id == GTI[#id_clz] {
+  if target_id == GTI[#target_cuda] then "clz.b64" else if target_id
+    == GTI[#target_metal] then "clz" else "FindUMsb"
+} else if id == GTI[#id_ctz] {
+  if target_id == GTI[#target_cuda] then "brev+clz" else if target_id
+    == GTI[#target_metal] then "ctz" else "FindILsb"
+} else if id == GTI[#id_rotl] { "fshl.b64" } else if id == GTI[#id_rotr] { "fshr.b64" } else if id
+  == GTI[#id_bswap] { "prmt.bswap" } else if id == GTI[#id_bitrev] {
+  if target_id == GTI[#target_cuda] then "brev.b64" else "OpBitReverse"
+} else if id == GTI[#id_sqrt] {
+  if target_id == GTI[#target_cuda] then "sqrt.rn.f64" else "ExtInst.Sqrt"
+} else if id == GTI[#id_fma] {
+  if target_id == GTI[#target_cuda] then "fma.rn.f64" else "ExtInst.Fma"
+} else if id == GTI[#id_fabs] { "ExtInst.FAbs" } else if id == GTI[#id_floor] { "ExtInst.Floor" } else if id
+  == GTI[#id_ceil] { "ExtInst.Ceil" } else if id == GTI[#id_trunc] { "ExtInst.Trunc" } else if id
+  == GTI[#id_roundeven] { "ExtInst.RoundEven" } else if id == GTI[#id_copysign] {
+  "bitselect.copysign"
+} else if id == GTI[#id_fmin] { "ExtInst.NMin" } else if id == GTI[#id_fmax] { "ExtInst.NMax" } else if id
+  == GTI[#id_shuffle_u8x16] { "shuffle.u8x16" } else if id == GTI[#id_dot4_i8] {
+  if target_id == GTI[#target_cuda] then "dp4a.s32.s32" else if target_id
+    == GTI[#target_rocm] then "v_dot4_i32_i8" else "OpSDot"
 } else { "" };
 
 /// Evaluates GPU lowering disposition for [target_id], [has_f64], [warp_uniform], [id], and [in_cryptosafe].
@@ -139,49 +106,49 @@ gpu_ti_effective_lowering(
   warp_uniform: bool,
   id: int,
   in_cryptosafe: bool,
-) -> GpuTiLowering = if target_id < GTI_TARGET_CUDA
-  || target_id > GTI_TARGET_VULKAN
+) -> GpuTiLowering = if target_id < GTI[#target_cuda]
+  || target_id > GTI[#target_vulkan]
   || id < 0
-  || id >= GTI_INTRINSIC_COUNT {
+  || id >= GTI[#intrinsic_count] {
   GpuTiLowering(
     valid: false,
     is_native: false,
     const_time_safe: false,
     warp_uniform_ok: false,
-    fallback_reason: GTI_FB_INVALID,
+    fallback_reason: GTI[#fb_invalid],
     op_name: "",
   )
 } else {
   ct = gti_is_ct(id);
   is_fp = id in GTI_FP_IDS;
-  target_f64 = has_f64 && target_id != GTI_TARGET_METAL;
+  target_f64 = has_f64 && target_id != GTI[#target_metal];
   if id in GTI_SOFT_IDS then GpuTiLowering(
     valid: true,
     is_native: false,
     const_time_safe: ct,
     warp_uniform_ok: warp_uniform,
-    fallback_reason: GTI_FB_UNSUPPORTED,
+    fallback_reason: GTI[#fb_unsupported],
     op_name: "zed_gpu_soft_fallback",
   ) else if is_fp && !target_f64 then GpuTiLowering(
     valid: true,
     is_native: false,
     const_time_safe: false,
     warp_uniform_ok: warp_uniform,
-    fallback_reason: GTI_FB_NO_F64,
+    fallback_reason: GTI[#fb_no_f64],
     op_name: "zed_gpu_soft_fp64",
   ) else if in_cryptosafe && (!ct || !warp_uniform) then GpuTiLowering(
     valid: true,
     is_native: false,
     const_time_safe: ct,
     warp_uniform_ok: warp_uniform,
-    fallback_reason: GTI_FB_CRYPTOSAFE,
+    fallback_reason: GTI[#fb_cryptosafe],
     op_name: "zed_gpu_ct_fallback",
   ) else GpuTiLowering(
     valid: true,
     is_native: true,
     const_time_safe: ct,
     warp_uniform_ok: warp_uniform,
-    fallback_reason: GTI_FB_NATIVE,
+    fallback_reason: GTI[#fb_native],
     op_name: gpu_ti_op_name(target_id, id),
   )
 };
@@ -191,9 +158,9 @@ gpu_ti_effective_lowering(
 gpu_ti_audit_target(target_id: int, has_f64: bool, warp_uniform: bool, in_cryptosafe: bool) -> (
   int,
   int,
-) = if target_id < GTI_TARGET_CUDA || target_id > GTI_TARGET_VULKAN { (-1, -1) } else {
+) = if target_id < GTI[#target_cuda] || target_id > GTI[#target_vulkan] { (-1, -1) } else {
   r = loop i {
-    while i < GTI_INTRINSIC_COUNT;
+    while i < GTI[#intrinsic_count];
     initial .nat = 0;
     initial .fb = 0;
     low = gpu_ti_effective_lowering(target_id, has_f64, warp_uniform, i, in_cryptosafe);
@@ -205,27 +172,27 @@ gpu_ti_audit_target(target_id: int, has_f64: bool, warp_uniform: bool, in_crypto
 
 /// Self-check verifying [gpu_ti_effective_lowering] and [gpu_ti_audit_target] across CUDA, Metal, and Vulkan.
 gpu_intrinsics_self_check() -> int {
-  cu_pop = gpu_ti_effective_lowering(GTI_TARGET_CUDA, true, true, GTI_ID_POPCNT, true);
-  cu_sqrt_cs = gpu_ti_effective_lowering(GTI_TARGET_CUDA, true, true, GTI_ID_SQRT, true);
-  cu_pop_div = gpu_ti_effective_lowering(GTI_TARGET_CUDA, true, false, GTI_ID_POPCNT, true);
-  cu_fma = gpu_ti_effective_lowering(GTI_TARGET_CUDA, true, true, GTI_ID_FMA, false);
-  cu_dot = gpu_ti_effective_lowering(GTI_TARGET_CUDA, true, true, GTI_ID_DOT4_I8, true);
-  mt_fma = gpu_ti_effective_lowering(GTI_TARGET_METAL, true, true, GTI_ID_FMA, false);
-  vk_nof64 = gpu_ti_effective_lowering(GTI_TARGET_VULKAN, false, true, GTI_ID_SQRT, false);
-  cu_aes = gpu_ti_effective_lowering(GTI_TARGET_CUDA, true, true, GTI_ID_AES, true);
-  bad = gpu_ti_effective_lowering(GTI_TARGET_INVALID, true, true, GTI_ID_POPCNT, false);
-  cu_all = gpu_ti_audit_target(GTI_TARGET_CUDA, true, true, false);
-  mt_all = gpu_ti_audit_target(GTI_TARGET_METAL, true, true, false);
-  cu_cs = gpu_ti_audit_target(GTI_TARGET_CUDA, true, true, true);
+  cu_pop = gpu_ti_effective_lowering(GTI[#target_cuda], true, true, GTI[#id_popcnt], true);
+  cu_sqrt_cs = gpu_ti_effective_lowering(GTI[#target_cuda], true, true, GTI[#id_sqrt], true);
+  cu_pop_div = gpu_ti_effective_lowering(GTI[#target_cuda], true, false, GTI[#id_popcnt], true);
+  cu_fma = gpu_ti_effective_lowering(GTI[#target_cuda], true, true, GTI[#id_fma], false);
+  cu_dot = gpu_ti_effective_lowering(GTI[#target_cuda], true, true, GTI[#id_dot4_i8], true);
+  mt_fma = gpu_ti_effective_lowering(GTI[#target_metal], true, true, GTI[#id_fma], false);
+  vk_nof64 = gpu_ti_effective_lowering(GTI[#target_vulkan], false, true, GTI[#id_sqrt], false);
+  cu_aes = gpu_ti_effective_lowering(GTI[#target_cuda], true, true, GTI[#id_aes], true);
+  bad = gpu_ti_effective_lowering(GTI[#target_invalid], true, true, GTI[#id_popcnt], false);
+  cu_all = gpu_ti_audit_target(GTI[#target_cuda], true, true, false);
+  mt_all = gpu_ti_audit_target(GTI[#target_metal], true, true, false);
+  cu_cs = gpu_ti_audit_target(GTI[#target_cuda], true, true, true);
   ok = cu_pop.valid
     && cu_pop.is_native
     && cu_pop.op_name == "popc.b64"
     && cu_sqrt_cs.valid
     && !cu_sqrt_cs.is_native
-    && cu_sqrt_cs.fallback_reason == GTI_FB_CRYPTOSAFE
+    && cu_sqrt_cs.fallback_reason == GTI[#fb_cryptosafe]
     && cu_pop_div.valid
     && !cu_pop_div.is_native
-    && cu_pop_div.fallback_reason == GTI_FB_CRYPTOSAFE
+    && cu_pop_div.fallback_reason == GTI[#fb_cryptosafe]
     && cu_fma.valid
     && cu_fma.is_native
     && cu_fma.op_name == "fma.rn.f64"
@@ -234,20 +201,20 @@ gpu_intrinsics_self_check() -> int {
     && cu_dot.op_name == "dp4a.s32.s32"
     && mt_fma.valid
     && !mt_fma.is_native
-    && mt_fma.fallback_reason == GTI_FB_NO_F64
+    && mt_fma.fallback_reason == GTI[#fb_no_f64]
     && vk_nof64.valid
     && !vk_nof64.is_native
-    && vk_nof64.fallback_reason == GTI_FB_NO_F64
+    && vk_nof64.fallback_reason == GTI[#fb_no_f64]
     && cu_aes.valid
     && !cu_aes.is_native
-    && cu_aes.fallback_reason == GTI_FB_UNSUPPORTED
+    && cu_aes.fallback_reason == GTI[#fb_unsupported]
     && !bad.valid
-    && bad.fallback_reason == GTI_FB_INVALID
-    && cu_all[0] == GTI_EXPECT_CUDA_NATIVE
-    && cu_all[1] == GTI_EXPECT_CUDA_FALLBACK
-    && mt_all[0] == GTI_EXPECT_METAL_NATIVE
-    && mt_all[1] == GTI_EXPECT_METAL_FALLBACK
-    && cu_cs[0] == GTI_EXPECT_METAL_NATIVE
-    && cu_cs[1] == GTI_EXPECT_METAL_FALLBACK;
+    && bad.fallback_reason == GTI[#fb_invalid]
+    && cu_all[0] == GTI[#expect_cuda_native]
+    && cu_all[1] == GTI[#expect_cuda_fallback]
+    && mt_all[0] == GTI[#expect_metal_native]
+    && mt_all[1] == GTI[#expect_metal_fallback]
+    && cu_cs[0] == GTI[#expect_metal_native]
+    && cu_cs[1] == GTI[#expect_metal_fallback];
   if ok then 1 else 0
 }

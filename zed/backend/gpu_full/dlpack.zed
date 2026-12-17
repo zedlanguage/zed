@@ -3,57 +3,35 @@
 //! `design/05-04 §4.3`).
 
 // DLPack device types, dtype codes, limits, flags, and wire layout constants
-local DLP_DEV_CPU = 1;
-
-local DLP_DEV_CUDA = 2;
-
-local DLP_DEV_VULKAN = 7;
-
-local DLP_DEV_METAL = 8;
-
-local DLP_DEV_ROCM = 10;
-
-local DLP_CODE_FLOAT = 2;
-
-local DLP_CODE_COMPLEX = 5;
-
-local DLP_CODE_COUNT = 16;
-
-local DLP_MAX_NDIM = 32;
-
-local DLP_MAX_I64 = 9223372036854775807;
-
-local DLP_BITS_PER_BYTE = 8;
-
-local DLP_MAX_ALIGN = 16;
-
-local DLP_FLAG_READ_ONLY = 1;
-
-local DLP_FLAG_COPIED = 2;
-
-local DLP_FLAGS_MAX = 7;
-
-local DLP_VER_MAJOR = 1;
-
-local DLP_VER_MINOR = 0;
-
-local DLP_WIRE_HDR_WORDS = 11;
-
-local DLP_WIRE_NDIM_IDX = 8;
-
-local DLP_WIRE_BOFF_IDX = 9;
-
-local DLP_WIRE_REQ_IDX = 10;
-
-local DLP_ERR_DTYPE = -1;
-
-local DLP_ERR_UNSUP = -2;
-
-local DLP_O1_SLOTS = 4;
-
-local DLP_O1_DT_MUL = 100;
-
-local DLP_O1_CODE_MUL = 10;
+/// Total constant map for `gpu_full/dlpack.zed`.
+local DLP = {
+  #dev_cpu -> 1,
+  #dev_cuda -> 2,
+  #dev_vulkan -> 7,
+  #dev_metal -> 8,
+  #dev_rocm -> 10,
+  #code_float -> 2,
+  #code_complex -> 5,
+  #code_count -> 16,
+  #max_ndim -> 32,
+  #max_i64 -> 9223372036854775807,
+  #bits_per_byte -> 8,
+  #max_align -> 16,
+  #flag_read_only -> 1,
+  #flag_copied -> 2,
+  #flags_max -> 7,
+  #ver_major -> 1,
+  #ver_minor -> 0,
+  #wire_hdr_words -> 11,
+  #wire_ndim_idx -> 8,
+  #wire_boff_idx -> 9,
+  #wire_req_idx -> 10,
+  #err_dtype -> -1,
+  #err_unsup -> -2,
+  #o1_slots -> 4,
+  #o1_dt_mul -> 100,
+  #o1_code_mul -> 10,
+};
 
 /// DLPack device (`device_type`: `1=CPU, 2=CUDA, 3=CUDAHost, 7=Vulkan, 8=Metal, 10=ROCm, 13=Managed`).
 struct DlDevice { device_type: int, device_id: int }
@@ -123,23 +101,23 @@ local dlp_check_dtype_raw(dev_type: int, c: int, b: int, l: int) -> int {
     (14 | 15) -> b == 6,
     _ -> false,
   };
-  if !(c is int[0..=15]) || !valid_bits || !(l is int[1..=64]) { DLP_ERR_DTYPE } else if dev_type
-    == DLP_DEV_METAL
-    && (c == DLP_CODE_FLOAT && b == 64 || c == DLP_CODE_COMPLEX && b == 128) {
-    DLP_ERR_UNSUP
-  } else if dev_type is int[7..=8] && c is int[0..=1] && b == 128 { DLP_ERR_UNSUP } else { 1 }
+  if !(c is int[0..=15]) || !valid_bits || !(l is int[1..=64]) { DLP[#err_dtype] } else if dev_type
+    == DLP[#dev_metal]
+    && (c == DLP[#code_float] && b == 64 || c == DLP[#code_complex] && b == 128) {
+    DLP[#err_unsup]
+  } else if dev_type is int[7..=8] && c is int[0..=1] && b == 128 { DLP[#err_unsup] } else { 1 }
 }
 
 /// Validates [dtype] bit-width, lanes, and compatibility with target [dev].
 dlp_validate_dtype(dev: DlDevice, dtype: DlDataType) -> int | #invalidDtype | #unsupportedDeviceDtype {
   r = dlp_check_dtype_raw(dev.device_type, dtype.code, dtype.bits, dtype.lanes);
-  if r == DLP_ERR_DTYPE then #invalidDtype else if r == DLP_ERR_UNSUP then #unsupportedDeviceDtype else 1
+  if r == DLP[#err_dtype] then #invalidDtype else if r == DLP[#err_unsup] then #unsupportedDeviceDtype else 1
 }
 
 /// Computes canonical C row-major element strides for [shape] (`ndim <= 32`, overflow-checked).
 dlp_c_strides(shape: [int]) -> [int] | #invalidShape {
   n = shape.len;
-  if n > DLP_MAX_NDIM { #invalidShape } else if n == 0 { [] } else {
+  if n > DLP[#max_ndim] { #invalidShape } else if n == 0 { [] } else {
     init = loop i {
       initial out: [int] = [];
       while i < n;
@@ -153,12 +131,12 @@ dlp_c_strides(shape: [int]) -> [int] | #invalidShape {
       while k < n && !bad;
       idx = n - 1 - k;
       d = dlp_get_i(shape, idx, -1);
-      if d < 0 || d > DLP_MAX_I64 {
+      if d < 0 || d > DLP[#max_i64] {
         bad' = true;
       } else {
         cur' = dlp_set_i(cur, idx, acc);
         nxt = acc * (if d == 0 then 1 else d);
-        if nxt > DLP_MAX_I64 {
+        if nxt > DLP[#max_i64] {
           bad' = true;
         } else {
           acc' = nxt;
@@ -172,19 +150,19 @@ dlp_c_strides(shape: [int]) -> [int] | #invalidShape {
 /// Computes canonical Fortran column-major element strides for [shape] (`ndim <= 32`, overflow-checked).
 dlp_f_strides(shape: [int]) -> [int] | #invalidShape {
   n = shape.len;
-  if n > DLP_MAX_NDIM { #invalidShape } else {
+  if n > DLP[#max_ndim] { #invalidShape } else {
     st = loop i {
       initial .out: [int] = [];
       initial .acc = 1;
       initial .bad = false;
       while i < n && !bad;
       d = dlp_get_i(shape, i, -1);
-      if d < 0 || d > DLP_MAX_I64 {
+      if d < 0 || d > DLP[#max_i64] {
         bad' = true;
       } else {
         out' = out.push(acc);
         nxt = acc * (if d == 0 then 1 else d);
-        if nxt > DLP_MAX_I64 {
+        if nxt > DLP[#max_i64] {
           bad' = true;
         } else {
           acc' = nxt;
@@ -293,9 +271,9 @@ dlp_has_broadcast_alias(shape: [int], strides: [int]) -> bool {
 /// Computes required element byte alignment (`1..=16`) for DLPack [dtype].
 local dlp_elem_align(dtype: DlDataType) -> int {
   ibits = dtype.bits * dtype.lanes;
-  if ibits < DLP_BITS_PER_BYTE || ibits mod DLP_BITS_PER_BYTE != 0 { 1 } else {
-    ib = ibits div DLP_BITS_PER_BYTE;
-    if ib >= DLP_MAX_ALIGN { DLP_MAX_ALIGN } else if ib == 8 { 8 } else if ib == 4 { 4 } else if ib == 2 {
+  if ibits < DLP[#bits_per_byte] || ibits mod DLP[#bits_per_byte] != 0 { 1 } else {
+    ib = ibits div DLP[#bits_per_byte];
+    if ib >= DLP[#max_align] { DLP[#max_align] } else if ib == 8 { 8 } else if ib == 4 { 4 } else if ib == 2 {
       2
     } else { 1 }
   }
@@ -308,9 +286,13 @@ dlp_span_and_elems(dtype: DlDataType, shape: [int], strides: [int], byte_offset:
   | #invalidStride {
   n = shape.len;
   al = dlp_elem_align(dtype);
-  if n > DLP_MAX_NDIM || byte_offset < 0 || byte_offset > DLP_MAX_I64 || dtype.bits < 1 || dtype.lanes < 1 {
-    #invalidShape
-  } else if strides.len != n || byte_offset mod al != 0 { #invalidStride } else {
+  if n > DLP[#max_ndim]
+    || byte_offset < 0
+    || byte_offset > DLP[#max_i64]
+    || dtype.bits < 1
+    || dtype.lanes < 1 { #invalidShape } else if strides.len != n || byte_offset mod al != 0 {
+    #invalidStride
+  } else {
     scan = loop i {
       initial .elems = 1;
       initial .max_idx = 0;
@@ -320,9 +302,9 @@ dlp_span_and_elems(dtype: DlDataType, shape: [int], strides: [int], byte_offset:
       while i < n && !bad_shape && !bad_stride;
       d = dlp_get_i(shape, i, -1);
       s = dlp_get_i(strides, i, -1);
-      if d < 0 || d > DLP_MAX_I64 {
+      if d < 0 || d > DLP[#max_i64] {
         bad_shape' = true;
-      } else if s < 0 || s > DLP_MAX_I64 {
+      } else if s < 0 || s > DLP[#max_i64] {
         bad_stride' = true;
       } else if d == 0 {
         has_zero' = true;
@@ -330,9 +312,9 @@ dlp_span_and_elems(dtype: DlDataType, shape: [int], strides: [int], byte_offset:
       } else {
         ne = elems * d;
         nm = max_idx + (d - 1) * s;
-        if ne > DLP_MAX_I64 {
+        if ne > DLP[#max_i64] {
           bad_shape' = true;
-        } else if nm > DLP_MAX_I64 {
+        } else if nm > DLP[#max_i64] {
           bad_stride' = true;
         } else {
           elems' = ne;
@@ -345,9 +327,9 @@ dlp_span_and_elems(dtype: DlDataType, shape: [int], strides: [int], byte_offset:
     } else {
       item_bits = dtype.bits * dtype.lanes;
       span_elems = if n == 0 then 1 else scan.max_idx + 1;
-      payload_bytes = (span_elems * item_bits + DLP_BITS_PER_BYTE - 1) div DLP_BITS_PER_BYTE;
+      payload_bytes = (span_elems * item_bits + DLP[#bits_per_byte] - 1) div DLP[#bits_per_byte];
       tot_bytes = byte_offset + payload_bytes;
-      if tot_bytes > DLP_MAX_I64 then #invalidStride else (tot_bytes, scan.elems)
+      if tot_bytes > DLP[#max_i64] then #invalidStride else (tot_bytes, scan.elems)
     }
   }
 }
@@ -365,10 +347,10 @@ dlp_build_managed(
   dev_ok = dlp_validate_device(device) else #invalidDevice -> -1;
   if dev_ok < 0 { #invalidDevice } else {
     dt_chk = dlp_validate_dtype(device, dtype)
-      else #invalidDtype -> DLP_ERR_DTYPE, #unsupportedDeviceDtype -> DLP_ERR_UNSUP;
-    if dt_chk == DLP_ERR_DTYPE { #invalidDtype } else if dt_chk == DLP_ERR_UNSUP {
+      else #invalidDtype -> DLP[#err_dtype], #unsupportedDeviceDtype -> DLP[#err_unsup];
+    if dt_chk == DLP[#err_dtype] { #invalidDtype } else if dt_chk == DLP[#err_unsup] {
       #unsupportedDeviceDtype
-    } else if flags < 0 || flags > DLP_FLAGS_MAX || backing_bytes < 0 { #invalidDlPackHeader } else {
+    } else if flags < 0 || flags > DLP[#flags_max] || backing_bytes < 0 { #invalidDlPackHeader } else {
       str_res: [int] | #invalidShape = if strides_in.len == 0 { dlp_c_strides(shape) } else { strides_in };
       match str_res {
         #invalidShape -> #invalidShape,
@@ -380,16 +362,16 @@ dlp_build_managed(
             pair -> {
               req = pair[0];
               elems = pair[1];
-              read_only = bitAnd(flags, DLP_FLAG_READ_ONLY) == DLP_FLAG_READ_ONLY;
-              copied = bitAnd(flags, DLP_FLAG_COPIED) == DLP_FLAG_COPIED;
+              read_only = bitAnd(flags, DLP[#flag_read_only]) == DLP[#flag_read_only];
+              copied = bitAnd(flags, DLP[#flag_copied]) == DLP[#flag_copied];
               aliased = dlp_has_broadcast_alias(shape, strides);
               if backing_bytes < req { #bufferTooSmall } else if aliased && !read_only {
                 #mutableBroadcastAlias
               } else {
                 tensor = DlTensor(device:, ndim: shape.len, dtype:, shape:, strides:, byte_offset:);
                 DlManagedTensor(
-                  version_major: DLP_VER_MAJOR,
-                  version_minor: DLP_VER_MINOR,
+                  version_major: DLP[#ver_major],
+                  version_minor: DLP[#ver_minor],
                   flags:,
                   tensor:,
                   is_c_contiguous: dlp_is_c_contiguous(shape, strides),
@@ -439,26 +421,26 @@ dlp_encode_managed_words(mt: DlManagedTensor) -> [int] {
 
 /// Decodes and re-verifies encoded DLPack wire [words] against [backing_bytes]; fails closed on tamper.
 dlp_verify_encoded_words(words: [int], backing_bytes: int) -> int | DlError {
-  if words.len < DLP_WIRE_HDR_WORDS { #invalidDlPackHeader } else {
+  if words.len < DLP[#wire_hdr_words] { #invalidDlPackHeader } else {
     vmaj = dlp_get_i(words, 0, -1);
     vmin = dlp_get_i(words, 1, -1);
     flags = dlp_get_i(words, 2, -1);
-    ndim = dlp_get_i(words, DLP_WIRE_NDIM_IDX, -1);
-    rec_req = dlp_get_i(words, DLP_WIRE_REQ_IDX, -1);
-    if vmaj != DLP_VER_MAJOR
-      || vmin != DLP_VER_MINOR
+    ndim = dlp_get_i(words, DLP[#wire_ndim_idx], -1);
+    rec_req = dlp_get_i(words, DLP[#wire_req_idx], -1);
+    if vmaj != DLP[#ver_major]
+      || vmin != DLP[#ver_minor]
       || ndim < 0
-      || ndim > DLP_MAX_NDIM
-      || words.len != DLP_WIRE_HDR_WORDS + 2 * ndim { #invalidDlPackHeader } else {
+      || ndim > DLP[#max_ndim]
+      || words.len != DLP[#wire_hdr_words] + 2 * ndim { #invalidDlPackHeader } else {
       dev = DlDevice(device_type: dlp_get_i(words, 3, -1), device_id: dlp_get_i(words, 4, -1));
       dtype = DlDataType(
         code: dlp_get_i(words, 5, -1),
         bits: dlp_get_i(words, 6, -1),
         lanes: dlp_get_i(words, 7, -1),
       );
-      shape = words.slice(DLP_WIRE_HDR_WORDS, DLP_WIRE_HDR_WORDS + ndim);
-      strides = words.slice(DLP_WIRE_HDR_WORDS + ndim, DLP_WIRE_HDR_WORDS + 2 * ndim);
-      boff = dlp_get_i(words, DLP_WIRE_BOFF_IDX, -1);
+      shape = words.slice(DLP[#wire_hdr_words], DLP[#wire_hdr_words] + ndim);
+      strides = words.slice(DLP[#wire_hdr_words] + ndim, DLP[#wire_hdr_words] + 2 * ndim);
+      boff = dlp_get_i(words, DLP[#wire_boff_idx], -1);
       built = dlp_build_managed(dev, dtype, shape, strides, boff, backing_bytes, flags);
       match built {
         #invalidDevice -> #invalidDevice,
@@ -478,10 +460,10 @@ dlp_verify_encoded_words(words: [int], backing_bytes: int) -> int | DlError {
 /// Zero-allocation `O(1)` DLPack device + dtype descriptor lookup for PMU scaling (`ExpectZero`).
 dlp_lookup_descriptor_o1(n: int) -> int {
   base = if n < 0 then -n else n;
-  slot = base mod DLP_O1_SLOTS;
-  dt = match slot { 0 -> DLP_DEV_CPU, 1 -> DLP_DEV_CUDA, 2 -> DLP_DEV_VULKAN, _ -> DLP_DEV_ROCM };
-  code = base mod DLP_CODE_COUNT;
+  slot = base mod DLP[#o1_slots];
+  dt = match slot { 0 -> DLP[#dev_cpu], 1 -> DLP[#dev_cuda], 2 -> DLP[#dev_vulkan], _ -> DLP[#dev_rocm] };
+  code = base mod DLP[#code_count];
   bits = match code { (0 | 1 | 2) -> 32, (3 | 5) -> 64, 4 -> 16, 13 -> 4, (14 | 15) -> 6, _ -> 8 };
   ok = dlp_check_dtype_raw(dt, code, bits, 1);
-  dt * DLP_O1_DT_MUL + code * DLP_O1_CODE_MUL + bits + (if ok > 0 then ok else 0)
+  dt * DLP[#o1_dt_mul] + code * DLP[#o1_code_mul] + bits + (if ok > 0 then ok else 0)
 }

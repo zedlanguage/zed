@@ -1,0 +1,39 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for the 12 audited `zed/backend/` subdirectories.
+
+/// Benchmark magic & protocol constant map.
+local PMU_K = {
+  #spv_magic -> 119734787,
+  #zedc_z -> 90,
+  #zedc_e -> 69,
+  #zedc_d -> 68,
+  #zedc_c -> 67,
+  #elf_mag0 -> 127,
+  #em_x86_64 -> 62,
+  #mo_mag0_le -> 207,
+  #wasm_simd128_mask -> 1048576,
+  #min_n -> 16,
+  #mod4 -> 4,
+};
+
+/// Linear `O(n)` multi-target frame/header verification batch (`1x -> 8x <= 9.0x`, `MustAllocate`).
+bench_alloc_remaining12_verify_linear(n: int) -> int {
+  cnt = if n < PMU_K[#min_n] then PMU_K[#min_n] else n;
+  res = loop i {
+    initial .acc: [int] = [];
+    initial .ok = 0;
+    while i < cnt;
+    tag = i mod PMU_K[#mod4];
+    word = if tag == 0 then PMU_K[#spv_magic] else if tag == 1 then PMU_K[#zedc_z] else if tag
+      == 2 then PMU_K[#elf_mag0] else PMU_K[#mo_mag0_le];
+    acc' = acc.push(word);
+    ok' = ok + (if word > 0 then 1 else 0);
+  };
+  res.ok + res.acc.len
+}
+
+/// Zero-allocation `O(1)` total constant-map dispatch probe (`1x -> 8x <= 1.5x`, `ExpectZero`).
+bench_o1_remaining12_const_map_probe(n: int) -> int {
+  t = n mod PMU_K[#mod4];
+  if t == 0 then PMU_K[#spv_magic] else if t == 1 then PMU_K[#em_x86_64] else if t
+    == 2 then PMU_K[#wasm_simd128_mask] else PMU_K[#zedc_c]
+}

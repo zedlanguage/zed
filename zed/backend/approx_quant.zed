@@ -53,23 +53,22 @@ local aq_sku_allows_alphabet(sku: int, alpha: int) -> bool = if sku < 1
   || alpha > 4
   || alpha == 3 then false else if alpha == 1 then true else sku == 1 || sku == 3;
 
-local AQ_KMAX_FP4 = 16384;
+/// Total constant map for `approx_quant.zed`.
+local AQ = {
+  #kmax_fp4 -> 16384,
+  #kmax_fp8 -> 32768,
+  #kmax_int8 -> 65536,
+  #max_mod_fp4 -> 83,
+  #max_mod_default -> 251,
+};
 
-local AQ_KMAX_FP8 = 32768;
-
-local AQ_KMAX_INT8 = 65536;
-
-local AQ_MAX_MOD_FP4 = 83;
-
-local AQ_MAX_MOD_DEFAULT = 251;
-
-local aq_kmax(alpha: int) -> int = if alpha == 4 then AQ_KMAX_FP4 else if alpha
-  == 2 then AQ_KMAX_FP8 else AQ_KMAX_INT8;
+local aq_kmax(alpha: int) -> int = if alpha == 4 then AQ[#kmax_fp4] else if alpha
+  == 2 then AQ[#kmax_fp8] else AQ[#kmax_int8];
 
 // Exact `floor(log2(lcm(1..=max_m)))`: maximum CRT bit capacity over pairwise-coprime moduli `<= max_m`
 // (`251` for INT8/FP8 -> 368 bits; `83` for 3-limb FP4 -> 122 bits).
 local aq_max_crt_bits(alpha: int) -> int {
-  max_m = if alpha == 4 then AQ_MAX_MOD_FP4 else AQ_MAX_MOD_DEFAULT;
+  max_m = if alpha == 4 then AQ[#max_mod_fp4] else AQ[#max_mod_default];
   prod = loop {
     initial n = 2;
     initial .p = 1;

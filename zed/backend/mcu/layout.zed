@@ -2,13 +2,8 @@
 //! frame-offset layout and O(V + E) Kahn topological call-graph stack-depth prover enforcing zero dynamic
 //! heap allocation and bounded stack.
 
-local LAY_SLOT_STRIDE = 4;
-
-local LAY_BYTE_RADIX = 256;
-
-local LAY_BSS_ALIGN = 4;
-
-local LAY_FRAME_ALIGN = 8;
+/// Total constant map for `mcu/layout.zed`.
+local LAY = { #slot_stride -> 4, #byte_radix -> 256, #bss_align -> 4, #frame_align -> 8 };
 
 // --- Error Codes (aligned with `targets.zed`) ---
 /// Returns `0` (`ok`).
@@ -80,7 +75,7 @@ local lay_align_up(val: int, align: int) -> int = if align <= 1 then val else (v
 // --- 1. O(N) Static Arena / BSS / Stack Frame-Offset Allocator ---
 /// Pack static BSS/arena/stack slots (`slots_bs`: 4 bytes/slot = `[kind, size_lo, size_hi, align_p2]`).
 /// Rejects dynamic heap and GPU buffer slots fail-closed; aligns BSS to 4 B and stack frames to 8 B.
-mcu_layout_static_slots(slots_bs: Bytes) -> McuLayoutReport = if slots_bs.len mod LAY_SLOT_STRIDE != 0 {
+mcu_layout_static_slots(slots_bs: Bytes) -> McuLayoutReport = if slots_bs.len mod LAY[#slot_stride] != 0 {
   McuLayoutReport(
     ok: false,
     err: lay_err_invalid_encoding(),
@@ -90,19 +85,19 @@ mcu_layout_static_slots(slots_bs: Bytes) -> McuLayoutReport = if slots_bs.len mo
     offsets: [],
   )
 } else {
-  n = slots_bs.len div LAY_SLOT_STRIDE;
+  n = slots_bs.len div LAY[#slot_stride];
   st = loop idx {
     while idx < n;
     initial .err = lay_err_ok();
     initial .bss = 0;
     initial .frm = 0;
     initial .offs: Vec(int) = [];
-    base = idx * LAY_SLOT_STRIDE;
+    base = idx * LAY[#slot_stride];
     kind = slots_bs.get(base) else #outOfBounds -> 0;
     slo = slots_bs.get(base + 1) else #outOfBounds -> 0;
     shi = slots_bs.get(base + 2) else #outOfBounds -> 0;
     ap2 = slots_bs.get(base + 3) else #outOfBounds -> 0;
-    sz = slo + shi * LAY_BYTE_RADIX;
+    sz = slo + shi * LAY[#byte_radix];
     bad_slot = sz <= 0 || !(ap2 is int[0..=3]);
     align = if ap2 is int[0..=3] then shl(1, ap2) else 1;
     next_err = if err != 0 { err } else if kind == slot_kind_heap_dynamic() {
@@ -123,11 +118,11 @@ mcu_layout_static_slots(slots_bs: Bytes) -> McuLayoutReport = if slots_bs.len mo
   if st.err != 0 {
     McuLayoutReport(ok: false, err: st.err, bss_bytes: 0, frame_bytes: 0, slot_count: 0, offsets: [])
   } else {
-    aligned_frm = if st.frm > 0 then lay_align_up(st.frm, LAY_FRAME_ALIGN) else 0;
+    aligned_frm = if st.frm > 0 then lay_align_up(st.frm, LAY[#frame_align]) else 0;
     McuLayoutReport(
       ok: true,
       err: lay_err_ok(),
-      bss_bytes: lay_align_up(st.bss, LAY_BSS_ALIGN),
+      bss_bytes: lay_align_up(st.bss, LAY[#bss_align]),
       frame_bytes: aligned_frm,
       slot_count: n,
       offsets: st.offs,

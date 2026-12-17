@@ -3,21 +3,39 @@
 //! iterative O(log K) bsearch, and `@cryptosafe` `MSR DIT` + branchless `CSEL`
 //! + `EOR` scrub. All emitters optionally guard boxed `Unknown` scrutinees via `expected_tag >= 0`.
 
-local A64S_BYTE_RADIX = 256;
-
-local A64S_RN_MUL = 32;
-
-local A64S_RM_MUL = 65536;
-
-local A64S_HW_MUL = 2097152;
-
-local A64S_IMM19_MOD = 524288;
-
-local A64S_IMM26_MOD = 67108864;
-
-local A64S_ADR_LO_MUL = 536870912;
-
-local A64S_MAX_LUT_SPAN = 4096;
+/// Total constant map for `arm64/switch_lut.zed`.
+local A64S = {
+  #byte_radix -> 256,
+  #rn_mul -> 32,
+  #rm_mul -> 65536,
+  #hw_mul -> 2097152,
+  #imm19_mod -> 524288,
+  #imm26_mod -> 67108864,
+  #adr_lo_mul -> 536870912,
+  #max_lut_span -> 4096,
+  #nop_word -> 0xD503_201F,
+  #ret_word -> 0xD65F_03C0,
+  #msr_dit_on -> 0xD503_415F,
+  #msr_dit_off -> 0xD503_405F,
+  #mov_rr_base -> 0xAA00_03E0,
+  #add_rr_base -> 0x8B00_0000,
+  #sub_rr_base -> 0xCB00_0000,
+  #eor_rr_base -> 0xCA00_0000,
+  #and_rr_base -> 0x8A00_0000,
+  #cmp_rr_base -> 0xEB00_001F,
+  #cmp_zero_base -> 0xF100_001F,
+  #cset_eq_base -> 0x9A9F_17E0,
+  #csel_eq_base -> 0x9A80_0000,
+  #csel_ne_base -> 0x9A80_1000,
+  #movz_base -> 0xD280_0000,
+  #movk_base -> 0xF280_0000,
+  #b_cond_base -> 0x5400_0000,
+  #b_uncond_base -> 0x1400_0000,
+  #adr_base -> 0x1000_0000,
+  #ldr_x0_x10_x9_lsl3 -> 0xF869_7940,
+  #ldrsw_x11_x10_x9_lsl2 -> 0xB8A9_794B,
+  #br_x10_word -> 0xD61F_0140,
+};
 
 local a64s_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
@@ -26,28 +44,28 @@ local a64s_si(v: [int], i: int, val: int) -> [int] = if i >= 0 && i < v.len {
 } else { v };
 
 local a64s_push_u32(buf: [int], w: int) -> [int] {
-  b0 = w mod A64S_BYTE_RADIX;
-  q1 = w div A64S_BYTE_RADIX;
-  b1 = q1 mod A64S_BYTE_RADIX;
-  q2 = q1 div A64S_BYTE_RADIX;
-  b2 = q2 mod A64S_BYTE_RADIX;
-  b3 = q2 div A64S_BYTE_RADIX mod A64S_BYTE_RADIX;
+  b0 = w mod A64S[#byte_radix];
+  q1 = w div A64S[#byte_radix];
+  b1 = q1 mod A64S[#byte_radix];
+  q2 = q1 div A64S[#byte_radix];
+  b2 = q2 mod A64S[#byte_radix];
+  b3 = q2 div A64S[#byte_radix] mod A64S[#byte_radix];
   buf.push(b0).push(b1).push(b2).push(b3)
 }
 
 local a64s_push_u64(buf: [int], v: int) -> [int] {
   lo = a64s_push_u32(buf, v);
-  hi = v div A64S_BYTE_RADIX div A64S_BYTE_RADIX div A64S_BYTE_RADIX div A64S_BYTE_RADIX;
+  hi = v div A64S[#byte_radix] div A64S[#byte_radix] div A64S[#byte_radix] div A64S[#byte_radix];
   a64s_push_u32(lo, hi)
 }
 
 local a64s_patch_u32(buf: [int], off: int, w: int) -> [int] {
-  b0 = w mod A64S_BYTE_RADIX;
-  q1 = w div A64S_BYTE_RADIX;
-  b1 = q1 mod A64S_BYTE_RADIX;
-  q2 = q1 div A64S_BYTE_RADIX;
-  b2 = q2 mod A64S_BYTE_RADIX;
-  b3 = q2 div A64S_BYTE_RADIX mod A64S_BYTE_RADIX;
+  b0 = w mod A64S[#byte_radix];
+  q1 = w div A64S[#byte_radix];
+  b1 = q1 mod A64S[#byte_radix];
+  q2 = q1 div A64S[#byte_radix];
+  b2 = q2 mod A64S[#byte_radix];
+  b3 = q2 div A64S[#byte_radix] mod A64S[#byte_radix];
   c0 = a64s_si(buf, off, b0);
   c1 = a64s_si(c0, off + 1, b1);
   c2 = a64s_si(c1, off + 2, b2);
@@ -56,133 +74,89 @@ local a64s_patch_u32(buf: [int], off: int, w: int) -> [int] {
 
 // --- Canonical 32-Bit AArch64 Instruction Word Encoders ---
 
-local A64S_NOP_WORD = 0xD503_201F;
+local a64s_nop() -> int = A64S[#nop_word];
 
-local A64S_RET_WORD = 0xD65F_03C0;
+local a64s_ret() -> int = A64S[#ret_word];
 
-local A64S_MSR_DIT_ON = 0xD503_415F;
+local a64s_msr_dit(en: int) -> int = if en != 0 then A64S[#msr_dit_on] else A64S[#msr_dit_off];
 
-local A64S_MSR_DIT_OFF = 0xD503_405F;
+local a64s_mov_rr(xd: int, xs: int) -> int = A64S[#mov_rr_base] + xs * A64S[#rm_mul] + xd;
 
-local A64S_MOV_RR_BASE = 0xAA00_03E0;
-
-local A64S_ADD_RR_BASE = 0x8B00_0000;
-
-local A64S_SUB_RR_BASE = 0xCB00_0000;
-
-local A64S_EOR_RR_BASE = 0xCA00_0000;
-
-local A64S_AND_RR_BASE = 0x8A00_0000;
-
-local A64S_CMP_RR_BASE = 0xEB00_001F;
-
-local A64S_CMP_ZERO_BASE = 0xF100_001F;
-
-local A64S_CSET_EQ_BASE = 0x9A9F_17E0;
-
-local A64S_CSEL_EQ_BASE = 0x9A80_0000;
-
-local A64S_CSEL_NE_BASE = 0x9A80_1000;
-
-local A64S_MOVZ_BASE = 0xD280_0000;
-
-local A64S_MOVK_BASE = 0xF280_0000;
-
-local A64S_B_COND_BASE = 0x5400_0000;
-
-local A64S_B_UNCOND_BASE = 0x1400_0000;
-
-local A64S_ADR_BASE = 0x1000_0000;
-
-local A64S_LDR_X0_X10_X9_LSL3 = 0xF869_7940;
-
-local A64S_LDRSW_X11_X10_X9_LSL2 = 0xB8A9_794B;
-
-local A64S_BR_X10_WORD = 0xD61F_0140;
-
-local a64s_nop() -> int = A64S_NOP_WORD;
-
-local a64s_ret() -> int = A64S_RET_WORD;
-
-local a64s_msr_dit(en: int) -> int = if en != 0 then A64S_MSR_DIT_ON else A64S_MSR_DIT_OFF;
-
-local a64s_mov_rr(xd: int, xs: int) -> int = A64S_MOV_RR_BASE + xs * A64S_RM_MUL + xd;
-
-local a64s_add_rr(xd: int, xn: int, xm: int) -> int = A64S_ADD_RR_BASE
-  + xm * A64S_RM_MUL
-  + xn * A64S_RN_MUL
+local a64s_add_rr(xd: int, xn: int, xm: int) -> int = A64S[#add_rr_base]
+  + xm * A64S[#rm_mul]
+  + xn * A64S[#rn_mul]
   + xd;
 
-local a64s_sub_rr(xd: int, xn: int, xm: int) -> int = A64S_SUB_RR_BASE
-  + xm * A64S_RM_MUL
-  + xn * A64S_RN_MUL
+local a64s_sub_rr(xd: int, xn: int, xm: int) -> int = A64S[#sub_rr_base]
+  + xm * A64S[#rm_mul]
+  + xn * A64S[#rn_mul]
   + xd;
 
-local a64s_eor_rr(xd: int, xn: int, xm: int) -> int = A64S_EOR_RR_BASE
-  + xm * A64S_RM_MUL
-  + xn * A64S_RN_MUL
+local a64s_eor_rr(xd: int, xn: int, xm: int) -> int = A64S[#eor_rr_base]
+  + xm * A64S[#rm_mul]
+  + xn * A64S[#rn_mul]
   + xd;
 
-local a64s_and_rr(xd: int, xn: int, xm: int) -> int = A64S_AND_RR_BASE
-  + xm * A64S_RM_MUL
-  + xn * A64S_RN_MUL
+local a64s_and_rr(xd: int, xn: int, xm: int) -> int = A64S[#and_rr_base]
+  + xm * A64S[#rm_mul]
+  + xn * A64S[#rn_mul]
   + xd;
 
-local a64s_cmp_rr(xn: int, xm: int) -> int = A64S_CMP_RR_BASE + xm * A64S_RM_MUL + xn * A64S_RN_MUL;
+local a64s_cmp_rr(xn: int, xm: int) -> int = A64S[#cmp_rr_base] + xm * A64S[#rm_mul] + xn * A64S[#rn_mul];
 
-local a64s_cmp_zero(xn: int) -> int = A64S_CMP_ZERO_BASE + xn * A64S_RN_MUL;
+local a64s_cmp_zero(xn: int) -> int = A64S[#cmp_zero_base] + xn * A64S[#rn_mul];
 
-local a64s_cset_eq(xd: int) -> int = A64S_CSET_EQ_BASE + xd;
+local a64s_cset_eq(xd: int) -> int = A64S[#cset_eq_base] + xd;
 
-local a64s_csel_eq(xd: int, xn: int, xm: int) -> int = A64S_CSEL_EQ_BASE
-  + xm * A64S_RM_MUL
-  + xn * A64S_RN_MUL
+local a64s_csel_eq(xd: int, xn: int, xm: int) -> int = A64S[#csel_eq_base]
+  + xm * A64S[#rm_mul]
+  + xn * A64S[#rn_mul]
   + xd;
 
-local a64s_csel_ne(xd: int, xn: int, xm: int) -> int = A64S_CSEL_NE_BASE
-  + xm * A64S_RM_MUL
-  + xn * A64S_RN_MUL
+local a64s_csel_ne(xd: int, xn: int, xm: int) -> int = A64S[#csel_ne_base]
+  + xm * A64S[#rm_mul]
+  + xn * A64S[#rn_mul]
   + xd;
 
-local a64s_movz(xd: int, imm16: int, hw: int) -> int = A64S_MOVZ_BASE
-  + hw * A64S_HW_MUL
-  + imm16 mod A64S_RM_MUL * A64S_RN_MUL
+local a64s_movz(xd: int, imm16: int, hw: int) -> int = A64S[#movz_base]
+  + hw * A64S[#hw_mul]
+  + imm16 mod A64S[#rm_mul] * A64S[#rn_mul]
   + xd;
 
-local a64s_movk(xd: int, imm16: int, hw: int) -> int = A64S_MOVK_BASE
-  + hw * A64S_HW_MUL
-  + imm16 mod A64S_RM_MUL * A64S_RN_MUL
+local a64s_movk(xd: int, imm16: int, hw: int) -> int = A64S[#movk_base]
+  + hw * A64S[#hw_mul]
+  + imm16 mod A64S[#rm_mul] * A64S[#rn_mul]
   + xd;
 
 // `B.cond #imm19` (`cond`: 0=EQ, 1=NE, 2=HS/unsigned>=, 11=LT/signed<).
-local a64s_b_cond(word_delta: int, cond: int) -> int = A64S_B_COND_BASE
-  + word_delta mod A64S_IMM19_MOD * A64S_RN_MUL
+local a64s_b_cond(word_delta: int, cond: int) -> int = A64S[#b_cond_base]
+  + word_delta mod A64S[#imm19_mod] * A64S[#rn_mul]
   + cond;
 
 // `B #imm26` (unconditional PC-relative branch).
-local a64s_b_uncond(word_delta: int) -> int = A64S_B_UNCOND_BASE + word_delta mod A64S_IMM26_MOD;
+local a64s_b_uncond(word_delta: int) -> int = A64S[#b_uncond_base] + word_delta mod A64S[#imm26_mod];
 
 // `ADR xd, #byte_delta` (signed 21-bit PC-relative byte offset).
 local a64s_adr(xd: int, byte_delta: int) -> int {
-  u21 = byte_delta mod A64S_HW_MUL;
+  u21 = byte_delta mod A64S[#hw_mul];
   immlo = u21 mod 4;
   immhi = u21 div 4;
-  A64S_ADR_BASE + immlo * A64S_ADR_LO_MUL + immhi * A64S_RN_MUL + xd
+  A64S[#adr_base] + immlo * A64S[#adr_lo_mul] + immhi * A64S[#rn_mul] + xd
 }
 
-local a64s_ldr_x0_x10_x9_lsl3() -> int = A64S_LDR_X0_X10_X9_LSL3;
+local a64s_ldr_x0_x10_x9_lsl3() -> int = A64S[#ldr_x0_x10_x9_lsl3];
 
-local a64s_ldrsw_x11_x10_x9_lsl2() -> int = A64S_LDRSW_X11_X10_X9_LSL2;
+local a64s_ldrsw_x11_x10_x9_lsl2() -> int = A64S[#ldrsw_x11_x10_x9_lsl2];
 
-local a64s_br_x10() -> int = A64S_BR_X10_WORD;
+local a64s_br_x10() -> int = A64S[#br_x10_word];
 
 local a64s_emit_imm64(buf: [int], xd: int, imm: int) -> [int] {
-  c0 = imm mod A64S_RM_MUL;
-  q1 = imm div A64S_RM_MUL;
-  c1 = q1 mod A64S_RM_MUL;
-  q2 = q1 div A64S_RM_MUL;
-  c2 = q2 mod A64S_RM_MUL;
-  c3 = q2 div A64S_RM_MUL mod A64S_RM_MUL;
+  c0 = imm mod A64S[#rm_mul];
+  q1 = imm div A64S[#rm_mul];
+  c1 = q1 mod A64S[#rm_mul];
+  q2 = q1 div A64S[#rm_mul];
+  c2 = q2 mod A64S[#rm_mul];
+  c3 = q2 div A64S[#rm_mul] mod A64S[#rm_mul];
   b0 = a64s_push_u32(buf, a64s_movz(xd, c0, 0));
   b1 = if c1 != 0 then a64s_push_u32(b0, a64s_movk(xd, c1, 1)) else b0;
   b2 = if c2 != 0 then a64s_push_u32(b1, a64s_movk(xd, c2, 2)) else b1;
@@ -198,7 +172,7 @@ arm64_emit_rodata_lut_fn(
   lut_vals: [int],
   default_val: int,
   expected_tag: int,
-) -> [int] = if lut_vals.len == 0 || lut_vals.len > A64S_MAX_LUT_SPAN || expected_tag < -1 { [] } else {
+) -> [int] = if lut_vals.len == 0 || lut_vals.len > A64S[#max_lut_span] || expected_tag < -1 { [] } else {
   span = lut_vals.len;
   p0 = if expected_tag >= 0 {
     b = a64s_push_u32(a64s_emit_imm64([], 10, expected_tag), a64s_cmp_rr(0, 10));
@@ -240,7 +214,7 @@ arm64_emit_jump_table_fn(
   expected_tag: int,
 ) -> [int] = if arm_addends.len == 0
   || jt_arms.len == 0
-  || jt_arms.len > A64S_MAX_LUT_SPAN
+  || jt_arms.len > A64S[#max_lut_span]
   || expected_tag < -1 { [] } else {
   span = jt_arms.len;
   m_arms = arm_addends.len;
@@ -349,7 +323,7 @@ local a64s_patch_bsearch_jumps(
 /// ascending `(keys[i], vals[i])`; returns `[]` fail-closed on empty, unsorted, or mismatched input.
 arm64_emit_bsearch_fn(keys: [int], vals: [int], default_val: int, expected_tag: int) -> [int] = if keys.len
   == 0
-  || keys.len > A64S_MAX_LUT_SPAN
+  || keys.len > A64S[#max_lut_span]
   || keys.len != vals.len
   || expected_tag < -1
   || !a64s_keys_strict_asc(keys) { [] } else {
@@ -423,7 +397,7 @@ arm64_emit_cryptosafe_ct_fn(
   vals: [int],
   default_val: int,
   expected_tag: int,
-) -> [int] = if keys.len == 0 || keys.len > A64S_MAX_LUT_SPAN || keys.len != vals.len || expected_tag < -1 {
+) -> [int] = if keys.len == 0 || keys.len > A64S[#max_lut_span] || keys.len != vals.len || expected_tag < -1 {
   []
 } else {
   // Enter FEAT_DIT (`MSR DIT, #1`), preserve `key` in `x13` and `tag_ok` in `x14`.

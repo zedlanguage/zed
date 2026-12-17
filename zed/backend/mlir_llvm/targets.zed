@@ -3,184 +3,127 @@
 //! (`5..=6`), MCUs (`7..=8`), HDL (`9`), and GPUs (`10..=13`, incl. Vulkan).
 
 // Target IDs (`TargetKind`, 1..=13)
-local MTG_X86_AVX2 = 1;
-
-local MTG_X86_AVX512 = 2;
-
-local MTG_ARM64_NEON = 3;
-
-local MTG_ARM64_SVE = 4;
-
-local MTG_WASM_SIMD128 = 5;
-
-local MTG_WASM_SCALAR = 6;
-
-local MTG_MCU_CORTEX_M = 7;
-
-local MTG_MCU_RV32IM = 8;
-
-local MTG_HDL_SV = 9;
-
-local MTG_GPU_CUDA = 10;
-
-local MTG_GPU_ROCM = 11;
-
-local MTG_GPU_METAL = 12;
-
-local MTG_GPU_VULKAN = 13;
-
-local MTG_COUNT = 13;
+/// Total constant map for `mlir_llvm/targets.zed`.
+local MTG = {
+  #x86_avx2 -> 1,
+  #x86_avx512 -> 2,
+  #arm64_neon -> 3,
+  #arm64_sve -> 4,
+  #wasm_simd128 -> 5,
+  #wasm_scalar -> 6,
+  #mcu_cortex_m -> 7,
+  #mcu_rv32im -> 8,
+  #hdl_sv -> 9,
+  #gpu_cuda -> 10,
+  #gpu_rocm -> 11,
+  #gpu_metal -> 12,
+  #gpu_vulkan -> 13,
+  #count -> 13,
+  #be_cranelift -> 1,
+  #be_mlir_llvm -> 2,
+  #be_wami -> 3,
+  #be_pure_zed -> 4,
+  #simd_scalar -> 0,
+  #simd_128 -> 128,
+  #simd_256 -> 256,
+  #simd_512 -> 512,
+  #simd_1024 -> 1024,
+  #simd_2048 -> 2048,
+  #warp_none -> 0,
+  #warp_32 -> 32,
+  #warp_64 -> 64,
+  #fp8_none -> 0,
+  #fp8_emulated -> 1,
+  #fp8_e4m3_e5m2 -> 2,
+  #fp8_cdna3_fnuz -> 3,
+  #dit_intel_doit -> 1,
+  #dit_arm_dit -> 2,
+  #dit_riscv_zkt -> 3,
+  #dit_sw_branchless -> 4,
+  #dit_hw_clocked_iso -> 5,
+  #sched_heartbeat -> 1,
+  #sched_serial -> 2,
+  #sched_gpu_barrier -> 3,
+  #sched_static_clocked -> 4,
+  #tau_cpu_us -> 30,
+  #tau_gpu_us -> 50,
+  #tau_wasm_us -> 60,
+  #tau_embed_us -> 100,
+  #carrier_i64 -> 1,
+  #carrier_f64 -> 2,
+  #carrier_fp8 -> 4,
+  #carrier_fixed -> 5,
+  #carrier_quant_i4 -> 6,
+  #carrier_count -> 6,
+  #sup_native -> 0,
+  #sup_verified_emul -> 1,
+  #sup_blocker -> 2,
+  #port_clock -> 2,
+  #port_process -> 4,
+  #port_foreign -> 5,
+  #port_gpu_buf -> 6,
+  #port_fifo_pin -> 7,
+  #pass_linalg_gpu -> 3,
+  #pass_hw_fpu -> 4,
+  #pass_par_fork -> 5,
+  #pass_affine_stride -> 6,
+  #pass_xor_swizzle -> 7,
+  #pass_secret_branch -> 8,
+  #pass_secret_lut -> 9,
+  #pass_tag_stride -> 16,
+  #bench_gpu_flag -> 32,
+  #bench_tid_scale -> 100,
+  #bench_carrier_scale -> 10,
+};
 
 // Primary backend kinds
-local MTG_BE_CRANELIFT = 1;
-
-local MTG_BE_MLIR_LLVM = 2;
-
-local MTG_BE_WAMI = 3;
-
-local MTG_BE_PURE_ZED = 4;
 
 // SIMD lane widths (bits) & GPU warp widths
-local MTG_SIMD_SCALAR = 0;
-
-local MTG_SIMD_128 = 128;
-
-local MTG_SIMD_256 = 256;
-
-local MTG_SIMD_512 = 512;
-
-local MTG_SIMD_1024 = 1024;
-
-local MTG_SIMD_2048 = 2048;
-
-local MTG_WARP_NONE = 0;
-
-local MTG_WARP_32 = 32;
-
-local MTG_WARP_64 = 64;
 
 // FP8 support modes
-local MTG_FP8_NONE = 0;
-
-local MTG_FP8_EMULATED = 1;
-
-local MTG_FP8_E4M3_E5M2 = 2;
-
-local MTG_FP8_CDNA3_FNUZ = 3;
 
 // DIT constant-time hardware support modes
-local MTG_DIT_INTEL_DOIT = 1;
-
-local MTG_DIT_ARM_DIT = 2;
-
-local MTG_DIT_RISCV_ZKT = 3;
-
-local MTG_DIT_SW_BRANCHLESS = 4;
-
-local MTG_DIT_HW_CLOCKED_ISO = 5;
 
 // Scheduler kinds & fork thresholds (microseconds)
-local MTG_SCHED_HEARTBEAT = 1;
-
-local MTG_SCHED_SERIAL = 2;
-
-local MTG_SCHED_GPU_BARRIER = 3;
-
-local MTG_SCHED_STATIC_CLOCKED = 4;
-
-local MTG_TAU_CPU_US = 30;
-
-local MTG_TAU_GPU_US = 50;
-
-local MTG_TAU_WASM_US = 60;
-
-local MTG_TAU_EMBED_US = 100;
 
 // Numeric carrier kinds & TargetHooks support dispositions
-local MTG_CARRIER_I64 = 1;
-
-local MTG_CARRIER_F64 = 2;
-
-local MTG_CARRIER_FP8 = 4;
-
-local MTG_CARRIER_FIXED = 5;
-
-local MTG_CARRIER_QUANT_I4 = 6;
-
-local MTG_CARRIER_COUNT = 6;
-
-local MTG_SUP_NATIVE = 0;
-
-local MTG_SUP_VERIFIED_EMUL = 1;
-
-local MTG_SUP_BLOCKER = 2;
 
 // Port capability kinds (0..=7)
-local MTG_PORT_CLOCK = 2;
-
-local MTG_PORT_PROCESS = 4;
-
-local MTG_PORT_FOREIGN = 5;
-
-local MTG_PORT_GPU_BUF = 6;
-
-local MTG_PORT_FIFO_PIN = 7;
 
 // Lowering pass kinds (1..=9) & digest multipliers
-local MTG_PASS_LINALG_GPU = 3;
-
-local MTG_PASS_HW_FPU = 4;
-
-local MTG_PASS_PAR_FORK = 5;
-
-local MTG_PASS_AFFINE_STRIDE = 6;
-
-local MTG_PASS_XOR_SWIZZLE = 7;
-
-local MTG_PASS_SECRET_BRANCH = 8;
-
-local MTG_PASS_SECRET_LUT = 9;
-
-local MTG_PASS_TAG_STRIDE = 16;
-
-local MTG_BENCH_GPU_FLAG = 32;
-
-local MTG_BENCH_TID_SCALE = 100;
-
-local MTG_BENCH_CARRIER_SCALE = 10;
 
 /// Exhaustive per-target hardware capability, SIMD, FP8, DIT, and scheduler descriptor.
 struct MlirTargetProfile {
-  target_id: int = MTG_X86_AVX2,
-  primary_backend: int = MTG_BE_CRANELIFT,
-  simd_lane_bits: int = MTG_SIMD_256,
+  target_id: int = MTG[#x86_avx2],
+  primary_backend: int = MTG[#be_cranelift],
+  simd_lane_bits: int = MTG[#simd_256],
   has_evl_predication: bool = false,
   has_hw_fpu: bool = true,
   supports_f64: bool = true,
   flushes_subnormals: bool = false,
   has_vnni_sdot: bool = false,
   has_pshufb_tbl: bool = true,
-  fp8_support: int = MTG_FP8_EMULATED,
+  fp8_support: int = MTG[#fp8_emulated],
   has_cdna3_fp8_fnuz: bool = false,
   has_generic_addrspace: bool = true,
   has_hw_swizzle_addr: bool = true,
-  dit_support: int = MTG_DIT_INTEL_DOIT,
-  scheduler: int = MTG_SCHED_HEARTBEAT,
-  tau_fork_us: int = MTG_TAU_CPU_US,
-  warp_width: int = MTG_WARP_NONE,
+  dit_support: int = MTG[#dit_intel_doit],
+  scheduler: int = MTG[#sched_heartbeat],
+  tau_fork_us: int = MTG[#tau_cpu_us],
+  warp_width: int = MTG[#warp_none],
 }
 
 /// Total number of supported targets in the exhaustive `MlirTargetProfile` manifest.
-target_count() -> int = MTG_COUNT;
+target_count() -> int = MTG[#count];
 
 /// Minimum fork granularity threshold in microseconds across all supported targets.
-target_min_tau_fork_us() -> int = MTG_TAU_CPU_US;
+target_min_tau_fork_us() -> int = MTG[#tau_cpu_us];
 
 /// True iff `tid` identifies a GPU target (`10..=13`).
-target_is_gpu(tid: int) -> bool = tid >= MTG_GPU_CUDA && tid <= MTG_GPU_VULKAN;
+target_is_gpu(tid: int) -> bool = tid >= MTG[#gpu_cuda] && tid <= MTG[#gpu_vulkan];
 
 /// True iff `tid` identifies a host CPU target (`1..=4`).
-target_is_cpu(tid: int) -> bool = tid >= MTG_X86_AVX2 && tid <= MTG_ARM64_SVE;
+target_is_cpu(tid: int) -> bool = tid >= MTG[#x86_avx2] && tid <= MTG[#arm64_sve];
 
 local mk_embed_profile(
   target_id: int,
@@ -189,183 +132,188 @@ local mk_embed_profile(
   scheduler: int,
 ) -> MlirTargetProfile = MlirTargetProfile(
   target_id:,
-  primary_backend: MTG_BE_PURE_ZED,
-  simd_lane_bits: MTG_SIMD_SCALAR,
+  primary_backend: MTG[#be_pure_zed],
+  simd_lane_bits: MTG[#simd_scalar],
   has_hw_fpu: false,
   supports_f64: false,
   has_pshufb_tbl: false,
-  fp8_support: MTG_FP8_NONE,
+  fp8_support: MTG[#fp8_none],
   has_generic_addrspace:,
   dit_support:,
   scheduler:,
-  tau_fork_us: MTG_TAU_EMBED_US,
+  tau_fork_us: MTG[#tau_embed_us],
 );
 
-local target_profile_gpu(tid: int) -> MlirTargetProfile | #targetBlocker = if tid == MTG_GPU_CUDA {
+local target_profile_gpu(tid: int) -> MlirTargetProfile | #targetBlocker = if tid == MTG[#gpu_cuda] {
   MlirTargetProfile(
-    target_id: MTG_GPU_CUDA,
-    primary_backend: MTG_BE_MLIR_LLVM,
-    simd_lane_bits: MTG_SIMD_1024,
+    target_id: MTG[#gpu_cuda],
+    primary_backend: MTG[#be_mlir_llvm],
+    simd_lane_bits: MTG[#simd_1024],
     has_evl_predication: true,
     has_vnni_sdot: true,
-    fp8_support: MTG_FP8_E4M3_E5M2,
-    dit_support: MTG_DIT_SW_BRANCHLESS,
-    scheduler: MTG_SCHED_GPU_BARRIER,
-    tau_fork_us: MTG_TAU_GPU_US,
-    warp_width: MTG_WARP_32,
+    fp8_support: MTG[#fp8_e4m3_e5m2],
+    dit_support: MTG[#dit_sw_branchless],
+    scheduler: MTG[#sched_gpu_barrier],
+    tau_fork_us: MTG[#tau_gpu_us],
+    warp_width: MTG[#warp_32],
   )
-} else if tid == MTG_GPU_ROCM {
+} else if tid == MTG[#gpu_rocm] {
   MlirTargetProfile(
-    target_id: MTG_GPU_ROCM,
-    primary_backend: MTG_BE_MLIR_LLVM,
-    simd_lane_bits: MTG_SIMD_2048,
+    target_id: MTG[#gpu_rocm],
+    primary_backend: MTG[#be_mlir_llvm],
+    simd_lane_bits: MTG[#simd_2048],
     has_evl_predication: true,
     has_vnni_sdot: true,
-    fp8_support: MTG_FP8_CDNA3_FNUZ,
+    fp8_support: MTG[#fp8_cdna3_fnuz],
     has_cdna3_fp8_fnuz: true,
-    dit_support: MTG_DIT_SW_BRANCHLESS,
-    scheduler: MTG_SCHED_GPU_BARRIER,
-    tau_fork_us: MTG_TAU_GPU_US,
-    warp_width: MTG_WARP_64,
+    dit_support: MTG[#dit_sw_branchless],
+    scheduler: MTG[#sched_gpu_barrier],
+    tau_fork_us: MTG[#tau_gpu_us],
+    warp_width: MTG[#warp_64],
   )
-} else if tid == MTG_GPU_METAL {
+} else if tid == MTG[#gpu_metal] {
   MlirTargetProfile(
-    target_id: MTG_GPU_METAL,
-    primary_backend: MTG_BE_MLIR_LLVM,
-    simd_lane_bits: MTG_SIMD_1024,
+    target_id: MTG[#gpu_metal],
+    primary_backend: MTG[#be_mlir_llvm],
+    simd_lane_bits: MTG[#simd_1024],
     has_evl_predication: true,
     supports_f64: false,
     flushes_subnormals: true,
     has_generic_addrspace: false,
-    dit_support: MTG_DIT_SW_BRANCHLESS,
-    scheduler: MTG_SCHED_GPU_BARRIER,
-    tau_fork_us: MTG_TAU_GPU_US,
-    warp_width: MTG_WARP_32,
+    dit_support: MTG[#dit_sw_branchless],
+    scheduler: MTG[#sched_gpu_barrier],
+    tau_fork_us: MTG[#tau_gpu_us],
+    warp_width: MTG[#warp_32],
   )
-} else if tid == MTG_GPU_VULKAN {
+} else if tid == MTG[#gpu_vulkan] {
   MlirTargetProfile(
-    target_id: MTG_GPU_VULKAN,
-    primary_backend: MTG_BE_MLIR_LLVM,
-    simd_lane_bits: MTG_SIMD_1024,
+    target_id: MTG[#gpu_vulkan],
+    primary_backend: MTG[#be_mlir_llvm],
+    simd_lane_bits: MTG[#simd_1024],
     has_evl_predication: true,
     has_generic_addrspace: false,
-    dit_support: MTG_DIT_SW_BRANCHLESS,
-    scheduler: MTG_SCHED_GPU_BARRIER,
-    tau_fork_us: MTG_TAU_GPU_US,
-    warp_width: MTG_WARP_32,
+    dit_support: MTG[#dit_sw_branchless],
+    scheduler: MTG[#sched_gpu_barrier],
+    tau_fork_us: MTG[#tau_gpu_us],
+    warp_width: MTG[#warp_32],
   )
 } else { #targetBlocker };
 
 /// Exhaustive wildcard-free `TargetProfile` lookup (`1..=13`), failing closed with `#targetBlocker`.
-target_profile_of(tid: int) -> MlirTargetProfile | #targetBlocker = if tid == MTG_X86_AVX2 {
+target_profile_of(tid: int) -> MlirTargetProfile | #targetBlocker = if tid == MTG[#x86_avx2] {
   MlirTargetProfile()
-} else if tid == MTG_X86_AVX512 {
+} else if tid == MTG[#x86_avx512] {
   MlirTargetProfile(
-    target_id: MTG_X86_AVX512,
-    primary_backend: MTG_BE_MLIR_LLVM,
-    simd_lane_bits: MTG_SIMD_512,
+    target_id: MTG[#x86_avx512],
+    primary_backend: MTG[#be_mlir_llvm],
+    simd_lane_bits: MTG[#simd_512],
     has_evl_predication: true,
     has_vnni_sdot: true,
   )
-} else if tid == MTG_ARM64_NEON {
+} else if tid == MTG[#arm64_neon] {
   MlirTargetProfile(
-    target_id: MTG_ARM64_NEON,
-    simd_lane_bits: MTG_SIMD_128,
+    target_id: MTG[#arm64_neon],
+    simd_lane_bits: MTG[#simd_128],
     has_vnni_sdot: true,
-    dit_support: MTG_DIT_ARM_DIT,
+    dit_support: MTG[#dit_arm_dit],
   )
-} else if tid == MTG_ARM64_SVE {
+} else if tid == MTG[#arm64_sve] {
   MlirTargetProfile(
-    target_id: MTG_ARM64_SVE,
-    primary_backend: MTG_BE_MLIR_LLVM,
+    target_id: MTG[#arm64_sve],
+    primary_backend: MTG[#be_mlir_llvm],
     has_evl_predication: true,
     has_vnni_sdot: true,
-    dit_support: MTG_DIT_ARM_DIT,
+    dit_support: MTG[#dit_arm_dit],
   )
-} else if tid == MTG_WASM_SIMD128 {
+} else if tid == MTG[#wasm_simd128] {
   MlirTargetProfile(
-    target_id: MTG_WASM_SIMD128,
-    primary_backend: MTG_BE_WAMI,
-    simd_lane_bits: MTG_SIMD_128,
-    dit_support: MTG_DIT_SW_BRANCHLESS,
-    scheduler: MTG_SCHED_SERIAL,
-    tau_fork_us: MTG_TAU_WASM_US,
+    target_id: MTG[#wasm_simd128],
+    primary_backend: MTG[#be_wami],
+    simd_lane_bits: MTG[#simd_128],
+    dit_support: MTG[#dit_sw_branchless],
+    scheduler: MTG[#sched_serial],
+    tau_fork_us: MTG[#tau_wasm_us],
   )
-} else if tid == MTG_WASM_SCALAR {
+} else if tid == MTG[#wasm_scalar] {
   MlirTargetProfile(
-    target_id: MTG_WASM_SCALAR,
-    primary_backend: MTG_BE_WAMI,
-    simd_lane_bits: MTG_SIMD_SCALAR,
+    target_id: MTG[#wasm_scalar],
+    primary_backend: MTG[#be_wami],
+    simd_lane_bits: MTG[#simd_scalar],
     has_pshufb_tbl: false,
-    dit_support: MTG_DIT_SW_BRANCHLESS,
-    scheduler: MTG_SCHED_SERIAL,
-    tau_fork_us: MTG_TAU_WASM_US,
+    dit_support: MTG[#dit_sw_branchless],
+    scheduler: MTG[#sched_serial],
+    tau_fork_us: MTG[#tau_wasm_us],
   )
-} else if tid == MTG_MCU_CORTEX_M {
-  mk_embed_profile(MTG_MCU_CORTEX_M, true, MTG_DIT_SW_BRANCHLESS, MTG_SCHED_SERIAL)
-} else if tid == MTG_MCU_RV32IM {
-  mk_embed_profile(MTG_MCU_RV32IM, true, MTG_DIT_RISCV_ZKT, MTG_SCHED_SERIAL)
-} else if tid == MTG_HDL_SV {
-  mk_embed_profile(MTG_HDL_SV, false, MTG_DIT_HW_CLOCKED_ISO, MTG_SCHED_STATIC_CLOCKED)
+} else if tid == MTG[#mcu_cortex_m] {
+  mk_embed_profile(MTG[#mcu_cortex_m], true, MTG[#dit_sw_branchless], MTG[#sched_serial])
+} else if tid == MTG[#mcu_rv32im] {
+  mk_embed_profile(MTG[#mcu_rv32im], true, MTG[#dit_riscv_zkt], MTG[#sched_serial])
+} else if tid == MTG[#hdl_sv] {
+  mk_embed_profile(MTG[#hdl_sv], false, MTG[#dit_hw_clocked_iso], MTG[#sched_static_clocked])
 } else { target_profile_gpu(tid) };
 
 /// Exhaustive per-carrier `TargetHooks` disposition: `0` = Native, `1` = VerifiedEmulation, `2` =
 /// TargetBlocker; fails closed on invalid IDs.
 target_hook_support(tid: int, carrier: int) -> int | #targetBlocker {
-  if tid < MTG_X86_AVX2 || tid > MTG_GPU_VULKAN || carrier < MTG_CARRIER_I64 || carrier > MTG_CARRIER_COUNT {
-    #targetBlocker
-  } else if carrier == MTG_CARRIER_I64 || carrier == MTG_CARRIER_FIXED { MTG_SUP_NATIVE } else if tid
-    <= MTG_WASM_SIMD128 {
-    if carrier == MTG_CARRIER_FP8 then MTG_SUP_VERIFIED_EMUL else MTG_SUP_NATIVE
-  } else if tid == MTG_WASM_SCALAR {
-    if carrier == MTG_CARRIER_FP8
-      || carrier == MTG_CARRIER_QUANT_I4 then MTG_SUP_VERIFIED_EMUL else MTG_SUP_NATIVE
-  } else if tid == MTG_MCU_CORTEX_M || tid == MTG_MCU_RV32IM {
-    if carrier == MTG_CARRIER_QUANT_I4 then MTG_SUP_VERIFIED_EMUL else MTG_SUP_BLOCKER
-  } else if tid == MTG_HDL_SV {
-    if carrier == MTG_CARRIER_QUANT_I4 then MTG_SUP_NATIVE else MTG_SUP_BLOCKER
-  } else if tid == MTG_GPU_CUDA || tid == MTG_GPU_ROCM { MTG_SUP_NATIVE } else if tid == MTG_GPU_METAL {
-    if carrier == MTG_CARRIER_F64 || carrier == MTG_CARRIER_FP8 then MTG_SUP_VERIFIED_EMUL else MTG_SUP_NATIVE
-  } else { if carrier == MTG_CARRIER_FP8 then MTG_SUP_VERIFIED_EMUL else MTG_SUP_NATIVE }
+  if tid < MTG[#x86_avx2]
+    || tid > MTG[#gpu_vulkan]
+    || carrier < MTG[#carrier_i64]
+    || carrier > MTG[#carrier_count] { #targetBlocker } else if carrier == MTG[#carrier_i64]
+    || carrier == MTG[#carrier_fixed] { MTG[#sup_native] } else if tid <= MTG[#wasm_simd128] {
+    if carrier == MTG[#carrier_fp8] then MTG[#sup_verified_emul] else MTG[#sup_native]
+  } else if tid == MTG[#wasm_scalar] {
+    if carrier == MTG[#carrier_fp8]
+      || carrier == MTG[#carrier_quant_i4] then MTG[#sup_verified_emul] else MTG[#sup_native]
+  } else if tid == MTG[#mcu_cortex_m] || tid == MTG[#mcu_rv32im] {
+    if carrier == MTG[#carrier_quant_i4] then MTG[#sup_verified_emul] else MTG[#sup_blocker]
+  } else if tid == MTG[#hdl_sv] {
+    if carrier == MTG[#carrier_quant_i4] then MTG[#sup_native] else MTG[#sup_blocker]
+  } else if tid == MTG[#gpu_cuda] || tid == MTG[#gpu_rocm] { MTG[#sup_native] } else if tid
+    == MTG[#gpu_metal] {
+    if carrier == MTG[#carrier_f64]
+      || carrier == MTG[#carrier_fp8] then MTG[#sup_verified_emul] else MTG[#sup_native]
+  } else { if carrier == MTG[#carrier_fp8] then MTG[#sup_verified_emul] else MTG[#sup_native] }
 }
 
 /// Canonical target profile name for target IDs `1..=13`, or `#targetBlocker`.
-target_name(tid: int) -> Utf8String | #targetBlocker = if tid == MTG_X86_AVX2 { "x86_64-avx2" } else if tid
-  == MTG_X86_AVX512 { "x86_64-avx512" } else if tid == MTG_ARM64_NEON { "aarch64-neon" } else if tid
-  == MTG_ARM64_SVE { "aarch64-sve" } else if tid == MTG_WASM_SIMD128 { "wasm32-simd128" } else if tid
-  == MTG_WASM_SCALAR { "wasm32-scalar" } else if tid == MTG_MCU_CORTEX_M { "mcu-cortex-m" } else if tid
-  == MTG_MCU_RV32IM { "mcu-rv32im" } else if tid == MTG_HDL_SV { "hdl-systemverilog" } else if tid
-  == MTG_GPU_CUDA { "gpu-cuda-ptx" } else if tid == MTG_GPU_ROCM { "gpu-rocm-cdna" } else if tid
-  == MTG_GPU_METAL { "gpu-metal-msl" } else if tid == MTG_GPU_VULKAN { "gpu-vulkan-spirv" } else {
+target_name(tid: int) -> Utf8String | #targetBlocker = if tid == MTG[#x86_avx2] { "x86_64-avx2" } else if tid
+  == MTG[#x86_avx512] { "x86_64-avx512" } else if tid == MTG[#arm64_neon] { "aarch64-neon" } else if tid
+  == MTG[#arm64_sve] { "aarch64-sve" } else if tid == MTG[#wasm_simd128] { "wasm32-simd128" } else if tid
+  == MTG[#wasm_scalar] { "wasm32-scalar" } else if tid == MTG[#mcu_cortex_m] { "mcu-cortex-m" } else if tid
+  == MTG[#mcu_rv32im] { "mcu-rv32im" } else if tid == MTG[#hdl_sv] { "hdl-systemverilog" } else if tid
+  == MTG[#gpu_cuda] { "gpu-cuda-ptx" } else if tid == MTG[#gpu_rocm] { "gpu-rocm-cdna" } else if tid
+  == MTG[#gpu_metal] { "gpu-metal-msl" } else if tid == MTG[#gpu_vulkan] { "gpu-vulkan-spirv" } else {
   #targetBlocker
 };
 
 /// Canonical LLVM target triple for target IDs `1..=13`, or `#targetBlocker`.
-target_llvm_triple(tid: int) -> Utf8String | #targetBlocker = if tid == MTG_X86_AVX2
-  || tid == MTG_X86_AVX512 { "x86_64-unknown-linux-gnu" } else if tid == MTG_ARM64_NEON
-  || tid == MTG_ARM64_SVE { "aarch64-unknown-linux-gnu" } else if tid == MTG_WASM_SIMD128
-  || tid == MTG_WASM_SCALAR { "wasm32-unknown-wasi" } else if tid == MTG_MCU_CORTEX_M {
+target_llvm_triple(tid: int) -> Utf8String | #targetBlocker = if tid == MTG[#x86_avx2]
+  || tid == MTG[#x86_avx512] { "x86_64-unknown-linux-gnu" } else if tid == MTG[#arm64_neon]
+  || tid == MTG[#arm64_sve] { "aarch64-unknown-linux-gnu" } else if tid == MTG[#wasm_simd128]
+  || tid == MTG[#wasm_scalar] { "wasm32-unknown-wasi" } else if tid == MTG[#mcu_cortex_m] {
   "thumbv7em-none-eabi"
-} else if tid == MTG_MCU_RV32IM { "riscv32-unknown-none-elf" } else if tid == MTG_HDL_SV {
+} else if tid == MTG[#mcu_rv32im] { "riscv32-unknown-none-elf" } else if tid == MTG[#hdl_sv] {
   "firrtl-unknown-hdl"
-} else if tid == MTG_GPU_CUDA { "nvptx64-nvidia-cuda" } else if tid == MTG_GPU_ROCM {
+} else if tid == MTG[#gpu_cuda] { "nvptx64-nvidia-cuda" } else if tid == MTG[#gpu_rocm] {
   "amdgcn-amd-amdhsa"
-} else if tid == MTG_GPU_METAL { "air64-apple-metal" } else if tid == MTG_GPU_VULKAN {
+} else if tid == MTG[#gpu_metal] { "air64-apple-metal" } else if tid == MTG[#gpu_vulkan] {
   "spirv64-unknown-vulkan"
 } else { #targetBlocker };
 
 /// Port capability matrix (`0=stdio, 1=fs, 2=clock, 3=net, 4=process, 5=foreign, 6=gpu_buffer, 7=fifo_pin`).
 /// Returns `1` if admitted or `#targetBlocker` on unsupported target/port.
 target_check_port(tid: int, port_kind: int) -> int | #targetBlocker {
-  if tid < MTG_X86_AVX2 || tid > MTG_GPU_VULKAN || port_kind < 0 || port_kind > MTG_PORT_FIFO_PIN {
+  if tid < MTG[#x86_avx2] || tid > MTG[#gpu_vulkan] || port_kind < 0 || port_kind > MTG[#port_fifo_pin] {
     #targetBlocker
-  } else if tid <= MTG_ARM64_SVE { if port_kind == MTG_PORT_FIFO_PIN then #targetBlocker else 1 } else if tid
-    <= MTG_WASM_SCALAR {
-    if port_kind == MTG_PORT_PROCESS || port_kind == MTG_PORT_FIFO_PIN then #targetBlocker else 1
-  } else if tid <= MTG_MCU_RV32IM { if port_kind == MTG_PORT_GPU_BUF then #targetBlocker else 1 } else if tid
-    == MTG_HDL_SV {
-    if port_kind == MTG_PORT_CLOCK || port_kind == MTG_PORT_FIFO_PIN then 1 else #targetBlocker
-  } else { if port_kind == MTG_PORT_FOREIGN || port_kind == MTG_PORT_GPU_BUF then 1 else #targetBlocker }
+  } else if tid <= MTG[#arm64_sve] {
+    if port_kind == MTG[#port_fifo_pin] then #targetBlocker else 1
+  } else if tid <= MTG[#wasm_scalar] {
+    if port_kind == MTG[#port_process] || port_kind == MTG[#port_fifo_pin] then #targetBlocker else 1
+  } else if tid <= MTG[#mcu_rv32im] {
+    if port_kind == MTG[#port_gpu_buf] then #targetBlocker else 1
+  } else if tid == MTG[#hdl_sv] {
+    if port_kind == MTG[#port_clock] || port_kind == MTG[#port_fifo_pin] then 1 else #targetBlocker
+  } else { if port_kind == MTG[#port_foreign] || port_kind == MTG[#port_gpu_buf] then 1 else #targetBlocker }
 }
 
 /// Fail-closed lowering-plan pass audit (`pass_kind`: 1=ZirToLinalg, 2=TileVector, 3=LinalgToGpu, 4=HwFpu,
@@ -373,23 +321,23 @@ target_check_port(tid: int, port_kind: int) -> int | #targetBlocker {
 target_validate_pass(tid: int, pass_kind: int, is_cryptosafe: bool, is_affine: bool, est_us: int) -> int
   | #targetBlocker {
   prof = target_profile_of(tid) else #targetBlocker -> MlirTargetProfile(target_id: -1);
-  if prof.target_id < 0 || pass_kind < 1 || pass_kind > MTG_PASS_SECRET_LUT {
+  if prof.target_id < 0 || pass_kind < 1 || pass_kind > MTG[#pass_secret_lut] {
     #targetBlocker
-  } else if is_cryptosafe && (pass_kind == MTG_PASS_SECRET_BRANCH || pass_kind == MTG_PASS_SECRET_LUT) {
+  } else if is_cryptosafe && (pass_kind == MTG[#pass_secret_branch] || pass_kind == MTG[#pass_secret_lut]) {
     #targetBlocker
   } else {
-    tag = prof.target_id * MTG_PASS_TAG_STRIDE + pass_kind;
-    if pass_kind == MTG_PASS_LINALG_GPU {
+    tag = prof.target_id * MTG[#pass_tag_stride] + pass_kind;
+    if pass_kind == MTG[#pass_linalg_gpu] {
       if !target_is_gpu(tid) then #targetBlocker else tag
-    } else if pass_kind == MTG_PASS_HW_FPU {
+    } else if pass_kind == MTG[#pass_hw_fpu] {
       if !prof.has_hw_fpu then #targetBlocker else tag
-    } else if pass_kind == MTG_PASS_PAR_FORK {
-      if prof.scheduler == MTG_SCHED_SERIAL
-        || prof.scheduler == MTG_SCHED_STATIC_CLOCKED
+    } else if pass_kind == MTG[#pass_par_fork] {
+      if prof.scheduler == MTG[#sched_serial]
+        || prof.scheduler == MTG[#sched_static_clocked]
         || est_us < prof.tau_fork_us then #targetBlocker else tag
-    } else if pass_kind == MTG_PASS_AFFINE_STRIDE {
+    } else if pass_kind == MTG[#pass_affine_stride] {
       if !is_affine then #targetBlocker else tag
-    } else if pass_kind == MTG_PASS_XOR_SWIZZLE {
+    } else if pass_kind == MTG[#pass_xor_swizzle] {
       if !prof.has_hw_swizzle_addr then #targetBlocker else tag
     } else { tag }
   }
@@ -398,10 +346,10 @@ target_validate_pass(tid: int, pass_kind: int, is_cryptosafe: bool, is_affine: b
 /// Constant-time O(1) zero-allocation `TargetHooks` + port + pass lookup kernel for PMU scaling.
 targets_bench_o1_lookup(n: int) -> int {
   base = if n < 0 then -n else n;
-  tid = base mod MTG_COUNT + 1;
-  carrier = base mod MTG_CARRIER_COUNT + 1;
+  tid = base mod MTG[#count] + 1;
+  carrier = base mod MTG[#carrier_count] + 1;
   sup = target_hook_support(tid, carrier) else #targetBlocker -> -1;
-  port_ok = target_check_port(tid, MTG_PORT_GPU_BUF) else #targetBlocker -> 0;
-  is_gpu_i = if target_is_gpu(tid) then MTG_BENCH_GPU_FLAG else 0;
-  tid * MTG_BENCH_TID_SCALE + carrier * MTG_BENCH_CARRIER_SCALE + sup + port_ok + is_gpu_i
+  port_ok = target_check_port(tid, MTG[#port_gpu_buf]) else #targetBlocker -> 0;
+  is_gpu_i = if target_is_gpu(tid) then MTG[#bench_gpu_flag] else 0;
+  tid * MTG[#bench_tid_scale] + carrier * MTG[#bench_carrier_scale] + sup + port_ok + is_gpu_i
 }

@@ -3,85 +3,57 @@
 //! analyzer, and target-specific MMA warp-tile planner (CUDA/ROCm/Metal/Vulkan).
 
 // GPU target IDs (`10..=13`) & per-CTA shared-memory limits (bytes)
-local LGPU_TGT_CUDA = 10;
-
-local LGPU_TGT_ROCM = 11;
-
-local LGPU_TGT_METAL = 12;
-
-local LGPU_TGT_VULKAN = 13;
-
-local LGPU_SMEM_64K = 65536;
-
-local LGPU_SMEM_48K = 49152;
-
-local LGPU_SMEM_32K = 32768;
+/// Total constant map for `mlir_llvm/layout_gpu.zed`.
+local LGPU = {
+  #tgt_cuda -> 10,
+  #tgt_rocm -> 11,
+  #tgt_metal -> 12,
+  #tgt_vulkan -> 13,
+  #smem_64k -> 65536,
+  #smem_48k -> 49152,
+  #smem_32k -> 32768,
+  #max_width_bits -> 64,
+  #smem_banks -> 32,
+  #bank_word_bytes -> 4,
+  #elem_bytes_1 -> 1,
+  #elem_bytes_2 -> 2,
+  #elem_bytes_4 -> 4,
+  #elem_bytes_8 -> 8,
+  #dt_f16 -> 1,
+  #dt_fp8 -> 2,
+  #dt_f64 -> 3,
+  #dt_f32 -> 4,
+  #mma_dim_4 -> 4,
+  #mma_dim_8 -> 8,
+  #mma_dim_16 -> 16,
+  #mma_dim_32 -> 32,
+  #warp_32 -> 32,
+  #warp_64 -> 64,
+  #isa_cuda_m16n8k16 -> 1,
+  #isa_rocm_offset -> 3,
+  #isa_metal_8x8x8 -> 7,
+  #isa_spirv_coopmat -> 8,
+  #bench_stride -> 17,
+  #bench_span -> 4096,
+  #bench_sw_bits -> 3,
+  #bench_sw_base -> 4,
+  #bench_sw_shift -> 3,
+  #bench_sw_width -> 12,
+  #bench_mod -> 1000000007,
+};
 
 // Swizzle & shared-memory bank geometry
-local LGPU_MAX_WIDTH_BITS = 64;
-
-local LGPU_SMEM_BANKS = 32;
-
-local LGPU_BANK_WORD_BYTES = 4;
-
-local LGPU_ELEM_BYTES_1 = 1;
-
-local LGPU_ELEM_BYTES_2 = 2;
-
-local LGPU_ELEM_BYTES_4 = 4;
-
-local LGPU_ELEM_BYTES_8 = 8;
 
 // MMA dtype tags, ISA tags, dimensions & warp widths
-local LGPU_DT_F16 = 1;
-
-local LGPU_DT_FP8 = 2;
-
-local LGPU_DT_F64 = 3;
-
-local LGPU_DT_F32 = 4;
-
-local LGPU_MMA_DIM_4 = 4;
-
-local LGPU_MMA_DIM_8 = 8;
-
-local LGPU_MMA_DIM_16 = 16;
-
-local LGPU_MMA_DIM_32 = 32;
-
-local LGPU_WARP_32 = 32;
-
-local LGPU_WARP_64 = 64;
-
-local LGPU_ISA_CUDA_M16N8K16 = 1;
-
-local LGPU_ISA_ROCM_OFFSET = 3;
-
-local LGPU_ISA_METAL_8X8X8 = 7;
-
-local LGPU_ISA_SPIRV_COOPMAT = 8;
 
 // Linear benchmark parameters
-local LGPU_BENCH_STRIDE = 17;
-
-local LGPU_BENCH_SPAN = 4096;
-
-local LGPU_BENCH_SW_BITS = 3;
-
-local LGPU_BENCH_SW_BASE = 4;
-
-local LGPU_BENCH_SW_SHIFT = 3;
-
-local LGPU_BENCH_SW_WIDTH = 12;
-
-local LGPU_BENCH_MOD = 1000000007;
 
 /// Certified shared-memory tile plan with byte footprint and worst-case 32-bank conflict degree.
 struct SmemTilePlan {
-  target_id: int = LGPU_TGT_CUDA,
+  target_id: int = LGPU[#tgt_cuda],
   tile_m: int = 0,
   tile_n: int = 0,
-  elem_bytes: int = LGPU_ELEM_BYTES_2,
+  elem_bytes: int = LGPU[#elem_bytes_2],
   smem_bytes: int = 0,
   max_bank_conflicts: int = 1,
   is_affine: bool = true,
@@ -90,16 +62,16 @@ struct SmemTilePlan {
 
 /// Validated MMA warp-tile distribution across CUDA, ROCm CDNA3, Metal, and Vulkan/SPIR-V.
 struct MmaTilePlan {
-  target_id: int = LGPU_TGT_CUDA,
-  mma_m: int = LGPU_MMA_DIM_16,
-  mma_n: int = LGPU_MMA_DIM_8,
-  mma_k: int = LGPU_MMA_DIM_16,
-  warp_width: int = LGPU_WARP_32,
+  target_id: int = LGPU[#tgt_cuda],
+  mma_m: int = LGPU[#mma_dim_16],
+  mma_n: int = LGPU[#mma_dim_8],
+  mma_k: int = LGPU[#mma_dim_16],
+  warp_width: int = LGPU[#warp_32],
   warps_m: int = 1,
   warps_n: int = 1,
   k_steps: int = 1,
   smem_bytes: int = 0,
-  isa_tag: int = LGPU_ISA_CUDA_M16N8K16,
+  isa_tag: int = LGPU[#isa_cuda_m16n8k16],
 }
 
 local lay_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
@@ -138,7 +110,7 @@ swizzle_xor_bits(a: int, b: int, width_bits: int) -> int = loop i {
 
 /// Validate CuTe `SwizzleSpec(bits, base, shift, width_bits)` field disjointness and width bounds.
 swizzle_spec_valid(bits: int, base: int, shift: int, width_bits: int) -> bool = width_bits >= 1
-  && width_bits <= LGPU_MAX_WIDTH_BITS
+  && width_bits <= LGPU[#max_width_bits]
   && bits >= 1
   && base >= 0
   && shift >= bits
@@ -148,7 +120,7 @@ swizzle_spec_valid(bits: int, base: int, shift: int, width_bits: int) -> bool = 
 /// Evaluate `y = x ^ ((x >> shift) & (((1 << bits) - 1) << base))` over `0..<2^width_bits`. Returns `x`
 /// unchanged when `bits == 0` (identity/unswizzled) after checking bounds.
 swizzle_eval(x: int, bits: int, base: int, shift: int, width_bits: int) -> int | #invalidLayout {
-  if width_bits < 1 || width_bits > LGPU_MAX_WIDTH_BITS || x < 0 { #invalidLayout } else {
+  if width_bits < 1 || width_bits > LGPU[#max_width_bits] || x < 0 { #invalidLayout } else {
     limit = lay_pow2(width_bits);
     if x >= limit { #invalidLayout } else if bits == 0 { x } else if !swizzle_spec_valid(
       bits,
@@ -189,10 +161,10 @@ layout_check_affine_stride(swizzle_bits: int) -> int | #nonAffineLayout {
 }
 
 /// Hardware per-CTA shared-memory capacity in bytes for GPU targets `10..=13`.
-gpu_smem_limit_bytes(target_id: int) -> int | #targetBlocker = if target_id == LGPU_TGT_CUDA
-  || target_id == LGPU_TGT_ROCM { LGPU_SMEM_64K } else if target_id == LGPU_TGT_METAL {
-  LGPU_SMEM_32K
-} else if target_id == LGPU_TGT_VULKAN { LGPU_SMEM_48K } else { #targetBlocker };
+gpu_smem_limit_bytes(target_id: int) -> int | #targetBlocker = if target_id == LGPU[#tgt_cuda]
+  || target_id == LGPU[#tgt_rocm] { LGPU[#smem_64k] } else if target_id == LGPU[#tgt_metal] {
+  LGPU[#smem_32k]
+} else if target_id == LGPU[#tgt_vulkan] { LGPU[#smem_48k] } else { #targetBlocker };
 
 /// Compute exact 32-bank conflict degree for a 32-lane warp striding column `col_idx` across `min(32, rows)`
 /// consecutive rows of a `(rows x cols)` tile (`elem_bytes` per element).
@@ -206,20 +178,20 @@ smem_col_bank_conflicts(
   shift: int,
   width_bits: int,
 ) -> int | #invalidLayout {
-  valid_elem = elem_bytes == LGPU_ELEM_BYTES_1
-    || elem_bytes == LGPU_ELEM_BYTES_2
-    || elem_bytes == LGPU_ELEM_BYTES_4
-    || elem_bytes == LGPU_ELEM_BYTES_8;
+  valid_elem = elem_bytes == LGPU[#elem_bytes_1]
+    || elem_bytes == LGPU[#elem_bytes_2]
+    || elem_bytes == LGPU[#elem_bytes_4]
+    || elem_bytes == LGPU[#elem_bytes_8];
   if rows <= 0
     || cols <= 0
     || col_idx < 0
     || col_idx >= cols
     || !valid_elem
     || bits != 0 && !swizzle_spec_valid(bits, base, shift, width_bits) { #invalidLayout } else {
-    lanes = if rows < LGPU_SMEM_BANKS then rows else LGPU_SMEM_BANKS;
+    lanes = if rows < LGPU[#smem_banks] then rows else LGPU[#smem_banks];
     sim = loop r {
       while r < lanes;
-      initial counts = lay_fill(LGPU_SMEM_BANKS, 0);
+      initial counts = lay_fill(LGPU[#smem_banks], 0);
       initial .max_c = 0;
       initial .bad = false;
       lin_elem = r * cols + col_idx;
@@ -227,7 +199,7 @@ smem_col_bank_conflicts(
       sw_byte = if bits == 0 { lin_byte } else {
         swizzle_eval(lin_byte, bits, base, shift, width_bits) else #invalidLayout -> -1
       };
-      bank = if sw_byte >= 0 then sw_byte div LGPU_BANK_WORD_BYTES mod LGPU_SMEM_BANKS else 0;
+      bank = if sw_byte >= 0 then sw_byte div LGPU[#bank_word_bytes] mod LGPU[#smem_banks] else 0;
       prev = lay_get(counts, bank, 0);
       nxt = prev + 1;
       counts' = if sw_byte >= 0 then lay_set(counts, bank, nxt) else counts;
@@ -303,35 +275,35 @@ mma_plan_warp_tile(
   num_warps: int,
 ) -> MmaTilePlan | #invalidLayout | #targetBlocker {
   limit = gpu_smem_limit_bytes(target_id) else #targetBlocker -> -1;
-  if limit < 0 || dtype_tag < LGPU_DT_F16 || dtype_tag > LGPU_DT_F32 { #targetBlocker } else if target_id
-    == LGPU_TGT_METAL
-    && (dtype_tag == LGPU_DT_FP8 || dtype_tag == LGPU_DT_F64) { #targetBlocker } else if target_id
-    == LGPU_TGT_VULKAN
-    && (dtype_tag == LGPU_DT_F64 || dtype_tag == LGPU_DT_F32) { #targetBlocker } else if (target_id
-    == LGPU_TGT_CUDA
-    || target_id == LGPU_TGT_ROCM)
-    && dtype_tag == LGPU_DT_F32 { #targetBlocker } else if tile_m <= 0
+  if limit < 0 || dtype_tag < LGPU[#dt_f16] || dtype_tag > LGPU[#dt_f32] { #targetBlocker } else if target_id
+    == LGPU[#tgt_metal]
+    && (dtype_tag == LGPU[#dt_fp8] || dtype_tag == LGPU[#dt_f64]) { #targetBlocker } else if target_id
+    == LGPU[#tgt_vulkan]
+    && (dtype_tag == LGPU[#dt_f64] || dtype_tag == LGPU[#dt_f32]) { #targetBlocker } else if (target_id
+    == LGPU[#tgt_cuda]
+    || target_id == LGPU[#tgt_rocm])
+    && dtype_tag == LGPU[#dt_f32] { #targetBlocker } else if tile_m <= 0
     || tile_n <= 0
     || tile_k <= 0
     || num_warps <= 0 { #invalidLayout } else {
-    mma_m = if target_id == LGPU_TGT_CUDA && dtype_tag == LGPU_DT_F64 || target_id == LGPU_TGT_METAL {
-      LGPU_MMA_DIM_8
-    } else { LGPU_MMA_DIM_16 };
-    mma_n = if target_id == LGPU_TGT_CUDA || target_id == LGPU_TGT_METAL { LGPU_MMA_DIM_8 } else {
-      LGPU_MMA_DIM_16
+    mma_m = if target_id == LGPU[#tgt_cuda] && dtype_tag == LGPU[#dt_f64] || target_id == LGPU[#tgt_metal] {
+      LGPU[#mma_dim_8]
+    } else { LGPU[#mma_dim_16] };
+    mma_n = if target_id == LGPU[#tgt_cuda] || target_id == LGPU[#tgt_metal] { LGPU[#mma_dim_8] } else {
+      LGPU[#mma_dim_16]
     };
-    mma_k = if dtype_tag == LGPU_DT_F64 { LGPU_MMA_DIM_4 } else if target_id == LGPU_TGT_METAL {
-      LGPU_MMA_DIM_8
-    } else if dtype_tag == LGPU_DT_FP8 && (target_id == LGPU_TGT_CUDA || target_id == LGPU_TGT_ROCM) {
-      LGPU_MMA_DIM_32
-    } else { LGPU_MMA_DIM_16 };
-    elem_b = if dtype_tag == LGPU_DT_FP8 { LGPU_ELEM_BYTES_1 } else if dtype_tag == LGPU_DT_F16 {
-      LGPU_ELEM_BYTES_2
-    } else if dtype_tag == LGPU_DT_F32 { LGPU_ELEM_BYTES_4 } else { LGPU_ELEM_BYTES_8 };
-    warp_w = if target_id == LGPU_TGT_ROCM then LGPU_WARP_64 else LGPU_WARP_32;
-    isa = if target_id == LGPU_TGT_CUDA { dtype_tag } else if target_id == LGPU_TGT_ROCM {
-      dtype_tag + LGPU_ISA_ROCM_OFFSET
-    } else if target_id == LGPU_TGT_METAL { LGPU_ISA_METAL_8X8X8 } else { LGPU_ISA_SPIRV_COOPMAT };
+    mma_k = if dtype_tag == LGPU[#dt_f64] { LGPU[#mma_dim_4] } else if target_id == LGPU[#tgt_metal] {
+      LGPU[#mma_dim_8]
+    } else if dtype_tag == LGPU[#dt_fp8] && (target_id == LGPU[#tgt_cuda] || target_id == LGPU[#tgt_rocm]) {
+      LGPU[#mma_dim_32]
+    } else { LGPU[#mma_dim_16] };
+    elem_b = if dtype_tag == LGPU[#dt_fp8] { LGPU[#elem_bytes_1] } else if dtype_tag == LGPU[#dt_f16] {
+      LGPU[#elem_bytes_2]
+    } else if dtype_tag == LGPU[#dt_f32] { LGPU[#elem_bytes_4] } else { LGPU[#elem_bytes_8] };
+    warp_w = if target_id == LGPU[#tgt_rocm] then LGPU[#warp_64] else LGPU[#warp_32];
+    isa = if target_id == LGPU[#tgt_cuda] { dtype_tag } else if target_id == LGPU[#tgt_rocm] {
+      dtype_tag + LGPU[#isa_rocm_offset]
+    } else if target_id == LGPU[#tgt_metal] { LGPU[#isa_metal_8x8x8] } else { LGPU[#isa_spirv_coopmat] };
     smem_req = (tile_m * tile_k + tile_k * tile_n) * elem_b;
     if tile_m mod mma_m != 0 || tile_n mod mma_n != 0 || tile_k mod mma_k != 0 || smem_req > limit {
       #invalidLayout
@@ -363,11 +335,17 @@ layout_gpu_bench_linear(n: int) -> int {
     while i < n;
     initial .addrs: Vec(int) = [];
     initial .acc = 0;
-    x = i * LGPU_BENCH_STRIDE mod LGPU_BENCH_SPAN;
-    y = swizzle_eval(x, LGPU_BENCH_SW_BITS, LGPU_BENCH_SW_BASE, LGPU_BENCH_SW_SHIFT, LGPU_BENCH_SW_WIDTH)
+    x = i * LGPU[#bench_stride] mod LGPU[#bench_span];
+    y = swizzle_eval(
+      x,
+      LGPU[#bench_sw_bits],
+      LGPU[#bench_sw_base],
+      LGPU[#bench_sw_shift],
+      LGPU[#bench_sw_width],
+    )
       else #invalidLayout -> 0;
     addrs' = addrs.push(y);
-    acc' = (acc + y + 1) mod LGPU_BENCH_MOD;
+    acc' = (acc + y + 1) mod LGPU[#bench_mod];
   };
   out.addrs.len + out.acc
 }

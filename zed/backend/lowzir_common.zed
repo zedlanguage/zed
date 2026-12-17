@@ -2,6 +2,9 @@
 //! Low-ZIR validation (SSA bounds, `@cryptosafe` secret taint/wipe accounting) and O(N) linear-scan register
 //! allocation with O(1)-amortized expiry-bucket spill-slot reuse.
 
+/// Low-ZIR common opcode discriminants (`div=5`, `select=7`, `wipe=8`, `call=9`, `ret=10`, `invalid=15`).
+local LZ_OP_K = { #div -> 5, #select -> 7, #wipe -> 8, #call -> 9, #ret -> 10, #invalid -> 15 };
+
 struct LzAlloc {
   vreg_pool: Vec(int),
   vreg_spill: Vec(int),
@@ -24,7 +27,7 @@ local lz_fill(n: int, val: int) -> Vec(int) = loop i {
 
 lz_op_is_valid(op: int) -> bool = op >= 0 && op <= 15;
 
-lz_op_produces_val(op: int) -> bool = op != 10 && op != 15;
+lz_op_produces_val(op: int) -> bool = op != LZ_OP_K[#ret] && op != LZ_OP_K[#invalid];
 
 // Pass 1: exact live-interval end position per SSA value (`O(N)`).
 local lz_compute_ends(ops: Vec(int), a0: Vec(int), a1: Vec(int), imm: Vec(int)) -> Vec(int) {
@@ -36,7 +39,7 @@ local lz_compute_ends(ops: Vec(int), a0: Vec(int), a1: Vec(int), imm: Vec(int)) 
     e0 = lz_set(e, i, i);
     u0 = lz_get(a0, i, -1);
     u1 = lz_get(a1, i, -1);
-    u2 = if op == 7 then lz_get(imm, i, -1) else -1;
+    u2 = if op == LZ_OP_K[#select] then lz_get(imm, i, -1) else -1;
     e1 = if u0 >= 0 && u0 < i then lz_set(e0, u0, i) else e0;
     e2 = if u1 >= 0 && u1 < i then lz_set(e1, u1, i) else e1;
     e' = if u2 >= 0 && u2 < i then lz_set(e2, u2, i) else e2;
@@ -167,24 +170,24 @@ lz_validate_ir(
       u0_st = if u0_in then lz_get(sec_st, u0, 0) else 0;
       u0_t = if need_u0 && u0_st != 0 then 1 else 0;
       u1_t = if need_u1 && u1_in && lz_get(sec_st, u1, 0) != 0 then 1 else 0;
-      u2_t = if op == 7 && u2_in && lz_get(sec_st, u2, 0) != 0 then 1 else 0;
+      u2_t = if op == LZ_OP_K[#select] && u2_in && lz_get(sec_st, u2, 0) != 0 then 1 else 0;
       any_sec = sec != 0 || u0_t != 0 || u1_t != 0 || u2_t != 0;
-      eff_sec = if op == 8 then 0 else if any_sec then 1 else 0;
+      eff_sec = if op == LZ_OP_K[#wipe] then 0 else if any_sec then 1 else 0;
       u0_unwiped = u0_st == 1;
-      wipe_new = op == 8 && u0_unwiped;
+      wipe_new = op == LZ_OP_K[#wipe] && u0_unwiped;
       // Exclude the returned value from pre-`Ret` wipe accounting so callers receive it.
-      ret_excl = if op == 10 && u0_unwiped then 1 else 0;
-      bad_op = !lz_op_is_valid(op) || op == 15;
+      ret_excl = if op == LZ_OP_K[#ret] && u0_unwiped then 1 else 0;
+      bad_op = !lz_op_is_valid(op) || op == LZ_OP_K[#invalid];
       bad_const = op == 0 && (u2 < -9223372036854775807 - 1 || u2 > 9223372036854775807);
       bad_param = op == 1 && (!(u2 is int[0..=15]) || seen_non_param != 0);
-      bad_call = op == 9 && u2 < 0;
-      bad_crypto_div = cryptosafe && op == 5;
-      bad_crypto_call = cryptosafe && op == 9 && u0_t != 0;
-      bad_dummy_wipe = cryptosafe && op == 8 && u0_st == 0;
-      bad_unwiped = cryptosafe && op == 10 && pending - ret_excl != 0;
+      bad_call = op == LZ_OP_K[#call] && u2 < 0;
+      bad_crypto_div = cryptosafe && op == LZ_OP_K[#div];
+      bad_crypto_call = cryptosafe && op == LZ_OP_K[#call] && u0_t != 0;
+      bad_dummy_wipe = cryptosafe && op == LZ_OP_K[#wipe] && u0_st == 0;
+      bad_unwiped = cryptosafe && op == LZ_OP_K[#ret] && pending - ret_excl != 0;
       bad_u0 = need_u0 && (!u0_in || !lz_op_produces_val(lz_get(ops, u0, 10)));
       bad_u1 = need_u1 && (!u1_in || !lz_op_produces_val(lz_get(ops, u1, 10)));
-      bad_u2 = op == 7 && (!u2_in || !lz_op_produces_val(lz_get(ops, u2, 10)));
+      bad_u2 = op == LZ_OP_K[#select] && (!u2_in || !lz_op_produces_val(lz_get(ops, u2, 10)));
       ok' = if ok == 0
         || bad_op
         || bad_const
@@ -199,8 +202,8 @@ lz_validate_ir(
         || bad_u1
         || bad_u2 then 0 else 1;
       seen_non_param' = if op != 1 then 1 else seen_non_param;
-      has_ret' = if op == 10 then 1 else has_ret;
-      after_term' = if op == 10 then 1 else after_term;
+      has_ret' = if op == LZ_OP_K[#ret] then 1 else has_ret;
+      after_term' = if op == LZ_OP_K[#ret] then 1 else after_term;
       pending' = pending
         + (if eff_sec != 0 && lz_op_produces_val(op) then 1 else 0)
         - (if wipe_new then 1 else 0);

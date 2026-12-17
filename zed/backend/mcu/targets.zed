@@ -2,35 +2,24 @@
 //! MCU `TargetHooks` and static budget verifier for FPU-less Cortex-M0, Cortex-M4-no-FPU, and RV32IM profiles
 //! (`has_fpu == false`, `has_heap == false`).
 
-local MT_M0_GPRS = 8;
-
-local MT_M4_GPRS = 13;
-
-local MT_RV32_GPRS = 32;
-
-local MT_M0_RAM = 16384;
-
-local MT_M4_RAM = 65536;
-
-local MT_M0_FLASH = 65536;
-
-local MT_M4_FLASH = 262144;
-
-local MT_M0_STACK = 2048;
-
-local MT_M4_STACK = 8192;
-
-local MT_TARGET_COUNT = 3;
-
-local MT_CARRIER_COUNT = 8;
-
-local MT_PORT_COUNT = 8;
-
-local MT_PROBE_W_DIT = 17;
-
-local MT_PROBE_W_CD = 31;
-
-local MT_PROBE_W_PD = 13;
+/// Total constant map for `mcu/targets.zed`.
+local MT = {
+  #m0_gprs -> 8,
+  #m4_gprs -> 13,
+  #rv32_gprs -> 32,
+  #m0_ram -> 16384,
+  #m4_ram -> 65536,
+  #m0_flash -> 65536,
+  #m4_flash -> 262144,
+  #m0_stack -> 2048,
+  #m4_stack -> 8192,
+  #target_count -> 3,
+  #carrier_count -> 8,
+  #port_count -> 8,
+  #probe_w_dit -> 17,
+  #probe_w_cd -> 31,
+  #probe_w_pd -> 13,
+};
 
 // --- Target Identifiers ---
 /// Target ID `1`: ARM Cortex-M0.
@@ -258,10 +247,10 @@ mcu_target_hooks(target_id: int) -> McuTargetHooks = if target_id == mcu_target_
     false,
     false,
     mcu_dit_software_branchless(),
-    MT_M0_GPRS,
-    MT_M0_RAM,
-    MT_M0_FLASH,
-    MT_M0_STACK,
+    MT[#m0_gprs],
+    MT[#m0_ram],
+    MT[#m0_flash],
+    MT[#m0_stack],
     mcu_disp_emulated(),
   )
 } else if target_id == mcu_target_cortex_m4_nofpu() {
@@ -270,10 +259,10 @@ mcu_target_hooks(target_id: int) -> McuTargetHooks = if target_id == mcu_target_
     true,
     true,
     mcu_dit_software_branchless(),
-    MT_M4_GPRS,
-    MT_M4_RAM,
-    MT_M4_FLASH,
-    MT_M4_STACK,
+    MT[#m4_gprs],
+    MT[#m4_ram],
+    MT[#m4_flash],
+    MT[#m4_stack],
     mcu_disp_native(),
   )
 } else if target_id == mcu_target_rv32im() {
@@ -282,10 +271,10 @@ mcu_target_hooks(target_id: int) -> McuTargetHooks = if target_id == mcu_target_
     false,
     true,
     mcu_dit_riscv_zkt(),
-    MT_RV32_GPRS,
-    MT_M4_RAM,
-    MT_M4_FLASH,
-    MT_M4_STACK,
+    MT[#rv32_gprs],
+    MT[#m4_ram],
+    MT[#m4_flash],
+    MT[#m4_stack],
     mcu_disp_native(),
   )
 } else { mcu_invalid_hooks(target_id) };
@@ -358,18 +347,18 @@ mcu_check_budgets(
 
 /// Zero-allocation scalar O(1) RAM budget query for [target_id].
 mcu_target_ram_scalar(target_id: int) -> int = if target_id
-  == mcu_target_cortex_m0() then MT_M0_RAM else if target_id == mcu_target_cortex_m4_nofpu()
-  || target_id == mcu_target_rv32im() then MT_M4_RAM else 0;
+  == mcu_target_cortex_m0() then MT[#m0_ram] else if target_id == mcu_target_cortex_m4_nofpu()
+  || target_id == mcu_target_rv32im() then MT[#m4_ram] else 0;
 
 /// Zero-allocation scalar O(1) Flash budget query for [target_id].
 mcu_target_flash_scalar(target_id: int) -> int = if target_id
-  == mcu_target_cortex_m0() then MT_M0_FLASH else if target_id == mcu_target_cortex_m4_nofpu()
-  || target_id == mcu_target_rv32im() then MT_M4_FLASH else 0;
+  == mcu_target_cortex_m0() then MT[#m0_flash] else if target_id == mcu_target_cortex_m4_nofpu()
+  || target_id == mcu_target_rv32im() then MT[#m4_flash] else 0;
 
 /// Zero-allocation scalar O(1) stack budget query for [target_id].
 mcu_target_stack_scalar(target_id: int) -> int = if target_id
-  == mcu_target_cortex_m0() then MT_M0_STACK else if target_id == mcu_target_cortex_m4_nofpu()
-  || target_id == mcu_target_rv32im() then MT_M4_STACK else 0;
+  == mcu_target_cortex_m0() then MT[#m0_stack] else if target_id == mcu_target_cortex_m4_nofpu()
+  || target_id == mcu_target_rv32im() then MT[#m4_stack] else 0;
 
 /// Zero-allocation scalar O(1) DIT kind query for [target_id].
 mcu_target_dit_scalar(target_id: int) -> int = if target_id == mcu_target_cortex_m0()
@@ -396,14 +385,14 @@ mcu_port_disp_scalar(target_id: int, port_kind: int) -> int = if target_id < mcu
 
 /// Strictly O(1), zero-allocation lookup summary across all target hook fields.
 mcu_target_hooks_o1_probe(seed: int) -> int {
-  tid = abs(seed) mod MT_TARGET_COUNT + 1;
-  cid = abs(seed) mod MT_CARRIER_COUNT + 1;
-  pid = abs(seed) mod MT_PORT_COUNT + 1;
+  tid = abs(seed) mod MT[#target_count] + 1;
+  cid = abs(seed) mod MT[#carrier_count] + 1;
+  pid = abs(seed) mod MT[#port_count] + 1;
   ram = mcu_target_ram_scalar(tid);
   fl = mcu_target_flash_scalar(tid);
   stk = mcu_target_stack_scalar(tid);
   dit = mcu_target_dit_scalar(tid);
   cd = mcu_carrier_disp_scalar(tid, cid);
   pd = mcu_port_disp_scalar(tid, pid);
-  ram + fl + stk + dit * MT_PROBE_W_DIT + cd * MT_PROBE_W_CD + pd * MT_PROBE_W_PD
+  ram + fl + stk + dit * MT[#probe_w_dit] + cd * MT[#probe_w_cd] + pd * MT[#probe_w_pd]
 }

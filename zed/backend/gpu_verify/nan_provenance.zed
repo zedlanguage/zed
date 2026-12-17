@@ -2,89 +2,51 @@
 //! Debug-only `--debug-nan-origin` provenance tracker pinpointing the exact first originating stage of
 //! `NaN`/`±Inf`, with exact IEEE-754 `f64::to_bits()` serialization and zero-alloc disabled bypass.
 
-local NP_CLASS_FINITE = 0;
-
-local NP_CLASS_NAN = 1;
-
-local NP_CLASS_POS_INF = 2;
-
-local NP_CLASS_NEG_INF = 3;
-
-local NP_POW2_STEP = 16;
-
-local NP_IEEE_QNAN_BITS = 9221120237041090560;
-
-local NP_IEEE_POS_INF_BITS = 9218868437227405312;
-
-local NP_IEEE_SIGN_SHIFT = 63;
-
-local NP_IEEE_MANT_BITS = 52;
-
-local NP_IEEE_EXP_BIAS = 1023;
-
-local NP_IEEE_MIN_EXP = -1022;
-
-local NP_BYTE_MASK = 255;
-
-local NP_FP8_NAN_CODE = 128;
-
-local NP_FP8_E4M3_EXP_SHIFT = 3;
-
-local NP_FP8_E4M3_EXP_MASK = 15;
-
-local NP_FP8_E4M3_MANT_MASK = 7;
-
-local NP_FP8_E4M3_BIAS = 8;
-
-local NP_FP8_E4M3_SUB_EXP = -10;
-
-local NP_FP8_E5M2_EXP_SHIFT = 2;
-
-local NP_FP8_E5M2_EXP_MASK = 31;
-
-local NP_FP8_E5M2_MANT_MASK = 3;
-
-local NP_FP8_E5M2_BIAS = 16;
-
-local NP_FP8_E5M2_SUB_EXP = -17;
-
-local NP_OP_ADD = 1;
-
-local NP_OP_SUB = 2;
-
-local NP_OP_MUL = 3;
-
-local NP_OP_DIV = 4;
-
-local NP_OP_SQRT = 5;
-
-local NP_OP_FP8_E4M3 = 6;
-
-local NP_OP_FP8_E5M2 = 7;
-
-local NP_OP_ADD_PREV = 8;
-
-local NP_SQRT_ITERS = 8;
-
-local NP_BENCH_MIN_N = 4;
-
-local NP_WARP_LANES = 32;
-
-local NP_FAULT_KINDS = 4;
-
-local NP_FAULT_LANE_DIV = 7;
-
-local NP_FAULT_LANE_SUB = 11;
-
-local NP_FAULT_LANE_SQRT = 13;
-
-local NP_FAULT_LANE_FP8 = 19;
-
-local NP_BYPASS_ITERS = 64;
-
-local NP_BYPASS_BASE = 100;
-
-local NP_BYPASS_MASK = 7;
+/// Total constant map for `gpu_verify/nan_provenance.zed`.
+local NP = {
+  #class_finite -> 0,
+  #class_nan -> 1,
+  #class_pos_inf -> 2,
+  #class_neg_inf -> 3,
+  #pow2_step -> 16,
+  #ieee_qnan_bits -> 9221120237041090560,
+  #ieee_pos_inf_bits -> 9218868437227405312,
+  #ieee_sign_shift -> 63,
+  #ieee_mant_bits -> 52,
+  #ieee_exp_bias -> 1023,
+  #ieee_min_exp -> -1022,
+  #byte_mask -> 255,
+  #fp8_nan_code -> 128,
+  #fp8_e4m3_exp_shift -> 3,
+  #fp8_e4m3_exp_mask -> 15,
+  #fp8_e4m3_mant_mask -> 7,
+  #fp8_e4m3_bias -> 8,
+  #fp8_e4m3_sub_exp -> -10,
+  #fp8_e5m2_exp_shift -> 2,
+  #fp8_e5m2_exp_mask -> 31,
+  #fp8_e5m2_mant_mask -> 3,
+  #fp8_e5m2_bias -> 16,
+  #fp8_e5m2_sub_exp -> -17,
+  #op_add -> 1,
+  #op_sub -> 2,
+  #op_mul -> 3,
+  #op_div -> 4,
+  #op_sqrt -> 5,
+  #op_fp8_e4m3 -> 6,
+  #op_fp8_e5m2 -> 7,
+  #op_add_prev -> 8,
+  #sqrt_iters -> 8,
+  #bench_min_n -> 4,
+  #warp_lanes -> 32,
+  #fault_kinds -> 4,
+  #fault_lane_div -> 7,
+  #fault_lane_sub -> 11,
+  #fault_lane_sqrt -> 13,
+  #fault_lane_fp8 -> 19,
+  #bypass_iters -> 64,
+  #bypass_base -> 100,
+  #bypass_mask -> 7,
+};
 
 // --- Exact IEEE-754 `f64` Classification & Bit Serialization ---
 
@@ -101,21 +63,21 @@ nan_is_neg_inf(x: f64) -> bool = x == -1.0 / 0.0;
 nan_is_non_finite(x: f64) -> bool = nan_is_nan(x) || nan_is_pos_inf(x) || nan_is_neg_inf(x);
 
 /// Classifies [x]: `0 = Finite`, `1 = NaN`, `2 = +Inf`, `3 = -Inf`.
-nan_classify_f64(x: f64) -> int = if x != x then NP_CLASS_NAN else if x
-  == 1.0 / 0.0 then NP_CLASS_POS_INF else if x == -1.0 / 0.0 then NP_CLASS_NEG_INF else NP_CLASS_FINITE;
+nan_classify_f64(x: f64) -> int = if x != x then NP[#class_nan] else if x
+  == 1.0 / 0.0 then NP[#class_pos_inf] else if x == -1.0 / 0.0 then NP[#class_neg_inf] else NP[#class_finite];
 
 local np_pow2_f64(exp: int) -> f64 = loop {
   initial k = exp;
   initial .v = 1.0;
   while k != 0;
-  step = if k >= NP_POW2_STEP {
+  step = if k >= NP[#pow2_step] {
     {
-      .dk = -NP_POW2_STEP;
+      .dk = -NP[#pow2_step];
       .fac = 65536.0;
     }
-  } else if k <= -NP_POW2_STEP {
+  } else if k <= -NP[#pow2_step] {
     {
-      .dk = NP_POW2_STEP;
+      .dk = NP[#pow2_step];
       .fac = 0.0000152587890625;
     }
   } else if k > 0 {
@@ -135,12 +97,12 @@ local np_pow2_f64(exp: int) -> f64 = loop {
 
 /// Exact pure-Zed IEEE-754 `f64 -> u64` bit serialization matching `f64::to_bits()` bit-for-bit (including
 /// `±0.0`, `±Inf`, canonical quiet `NaN`, normals, and subnormals).
-nan_f64_to_ieee_bits(x: f64) -> int = if x != x { NP_IEEE_QNAN_BITS } else if x == 1.0 / 0.0 {
-  NP_IEEE_POS_INF_BITS
-} else if x == -1.0 / 0.0 { bitOr(shl(1, NP_IEEE_SIGN_SHIFT), NP_IEEE_POS_INF_BITS) } else if x == 0.0 {
-  if 1.0 / x < 0.0 then shl(1, NP_IEEE_SIGN_SHIFT) else 0
+nan_f64_to_ieee_bits(x: f64) -> int = if x != x { NP[#ieee_qnan_bits] } else if x == 1.0 / 0.0 {
+  NP[#ieee_pos_inf_bits]
+} else if x == -1.0 / 0.0 { bitOr(shl(1, NP[#ieee_sign_shift]), NP[#ieee_pos_inf_bits]) } else if x == 0.0 {
+  if 1.0 / x < 0.0 then shl(1, NP[#ieee_sign_shift]) else 0
 } else {
-  sign_bit = if x < 0.0 then shl(1, NP_IEEE_SIGN_SHIFT) else 0;
+  sign_bit = if x < 0.0 then shl(1, NP[#ieee_sign_shift]) else 0;
   ax = if x < 0.0 then -x else x;
   norm = loop {
     initial .v = ax;
@@ -148,31 +110,31 @@ nan_f64_to_ieee_bits(x: f64) -> int = if x != x { NP_IEEE_QNAN_BITS } else if x 
     while v >= 2.0;
     big = v >= 65536.0;
     v' = if big then v * 0.0000152587890625 else v * 0.5;
-    e' = if big then e + NP_POW2_STEP else e + 1;
+    e' = if big then e + NP[#pow2_step] else e + 1;
   };
   norm2 = loop {
     initial .v = norm.v;
     initial .e = norm.e;
-    while v < 1.0 && e > NP_IEEE_MIN_EXP;
-    tiny = v < 0.0000152587890625 && e - NP_POW2_STEP >= NP_IEEE_MIN_EXP;
+    while v < 1.0 && e > NP[#ieee_min_exp];
+    tiny = v < 0.0000152587890625 && e - NP[#pow2_step] >= NP[#ieee_min_exp];
     v' = if tiny then v * 65536.0 else v * 2.0;
-    e' = if tiny then e - NP_POW2_STEP else e - 1;
+    e' = if tiny then e - NP[#pow2_step] else e - 1;
   };
   is_sub = norm2.v < 1.0;
-  biased = if is_sub then 0 else norm2.e + NP_IEEE_EXP_BIAS;
+  biased = if is_sub then 0 else norm2.e + NP[#ieee_exp_bias];
   f0 = if is_sub then norm2.v else norm2.v - 1.0;
   mant = loop {
     initial k = 0;
     initial frac = f0;
     initial .acc = 0;
-    while k < NP_IEEE_MANT_BITS;
+    while k < NP[#ieee_mant_bits];
     d = frac * 2.0;
     b = if d >= 1.0 then 1 else 0;
     acc' = acc * 2 + b;
     frac' = if b == 1 then d - 1.0 else d;
     k' = k + 1;
   }.acc;
-  bitOr(sign_bit, bitOr(shl(biased, NP_IEEE_MANT_BITS), mant))
+  bitOr(sign_bit, bitOr(shl(biased, NP[#ieee_mant_bits]), mant))
 };
 
 // --- CDNA3 FP8 FNUZ Exact Codecs (`0x80 == 128` -> NaN, zero Inf, zero -0.0) ---
@@ -189,28 +151,28 @@ local np_int_to_f64(n: int) -> f64 = loop {
 
 /// Decodes CDNA3 `#fp8_e4m3fnuz` byte [code] (`bias = 8`, `0x80` = NaN, `0x00` = +0.0).
 nan_decode_fp8_e4m3fnuz(code: int) -> f64 {
-  c = bitAnd(code, NP_BYTE_MASK);
-  if c == NP_FP8_NAN_CODE { 0.0 / 0.0 } else if c == 0 { 0.0 } else {
-    neg = c >= NP_FP8_NAN_CODE;
-    exp = bitAnd(shr(c, NP_FP8_E4M3_EXP_SHIFT), NP_FP8_E4M3_EXP_MASK);
-    mant = bitAnd(c, NP_FP8_E4M3_MANT_MASK);
-    mag = if exp == 0 then np_int_to_f64(mant) * np_pow2_f64(NP_FP8_E4M3_SUB_EXP) else (1.0
+  c = bitAnd(code, NP[#byte_mask]);
+  if c == NP[#fp8_nan_code] { 0.0 / 0.0 } else if c == 0 { 0.0 } else {
+    neg = c >= NP[#fp8_nan_code];
+    exp = bitAnd(shr(c, NP[#fp8_e4m3_exp_shift]), NP[#fp8_e4m3_exp_mask]);
+    mant = bitAnd(c, NP[#fp8_e4m3_mant_mask]);
+    mag = if exp == 0 then np_int_to_f64(mant) * np_pow2_f64(NP[#fp8_e4m3_sub_exp]) else (1.0
       + np_int_to_f64(mant) * 0.125)
-      * np_pow2_f64(exp - NP_FP8_E4M3_BIAS);
+      * np_pow2_f64(exp - NP[#fp8_e4m3_bias]);
     if neg then -mag else mag
   }
 }
 
 /// Decodes CDNA3 `#fp8_e5m2fnuz` byte [code] (`bias = 16`, `0x80` = NaN, `0x00` = +0.0).
 nan_decode_fp8_e5m2fnuz(code: int) -> f64 {
-  c = bitAnd(code, NP_BYTE_MASK);
-  if c == NP_FP8_NAN_CODE { 0.0 / 0.0 } else if c == 0 { 0.0 } else {
-    neg = c >= NP_FP8_NAN_CODE;
-    exp = bitAnd(shr(c, NP_FP8_E5M2_EXP_SHIFT), NP_FP8_E5M2_EXP_MASK);
-    mant = bitAnd(c, NP_FP8_E5M2_MANT_MASK);
-    mag = if exp == 0 then np_int_to_f64(mant) * np_pow2_f64(NP_FP8_E5M2_SUB_EXP) else (1.0
+  c = bitAnd(code, NP[#byte_mask]);
+  if c == NP[#fp8_nan_code] { 0.0 / 0.0 } else if c == 0 { 0.0 } else {
+    neg = c >= NP[#fp8_nan_code];
+    exp = bitAnd(shr(c, NP[#fp8_e5m2_exp_shift]), NP[#fp8_e5m2_exp_mask]);
+    mant = bitAnd(c, NP[#fp8_e5m2_mant_mask]);
+    mag = if exp == 0 then np_int_to_f64(mant) * np_pow2_f64(NP[#fp8_e5m2_sub_exp]) else (1.0
       + np_int_to_f64(mant) * 0.25)
-      * np_pow2_f64(exp - NP_FP8_E5M2_BIAS);
+      * np_pow2_f64(exp - NP[#fp8_e5m2_bias]);
     if neg then -mag else mag
   }
 }
@@ -238,14 +200,14 @@ nan_origin_none() -> NanOriginRecord = NanOriginRecord(
   stage_id: -1,
   op_kind: 0,
   lane_id: -1,
-  result_kind: NP_CLASS_FINITE,
+  result_kind: NP[#class_finite],
   a_bits: 0,
   b_bits: 0,
 );
 
 local np_dummy_stage() -> NanStage = NanStage(
   stage_id: -1,
-  op_kind: NP_OP_ADD,
+  op_kind: NP[#op_add],
   lane_id: 0,
   arg_a: 0.0,
   arg_b: 0.0,
@@ -275,7 +237,7 @@ local np_sqrt_f64(x: f64) -> f64 = if x != x || x < 0.0 { 0.0 / 0.0 } else if x 
   root = loop {
     initial k = 0;
     initial .y = 0.5 * (1.0 + m);
-    while k < NP_SQRT_ITERS;
+    while k < NP[#sqrt_iters];
     y' = 0.5 * (y + m / y);
     k' = k + 1;
   }.y;
@@ -283,14 +245,14 @@ local np_sqrt_f64(x: f64) -> f64 = if x != x || x < 0.0 { 0.0 / 0.0 } else if x 
 };
 
 /// Evaluates pipeline stage [st] with prior accumulator [prev] using exact IEEE-754 semantics.
-nan_eval_stage_ieee(prev: f64, st: NanStage) -> f64 = if st.op_kind == NP_OP_ADD {
+nan_eval_stage_ieee(prev: f64, st: NanStage) -> f64 = if st.op_kind == NP[#op_add] {
   st.arg_a + st.arg_b
-} else if st.op_kind == NP_OP_SUB { st.arg_a - st.arg_b } else if st.op_kind == NP_OP_MUL {
+} else if st.op_kind == NP[#op_sub] { st.arg_a - st.arg_b } else if st.op_kind == NP[#op_mul] {
   st.arg_a * st.arg_b
-} else if st.op_kind == NP_OP_DIV { st.arg_a / st.arg_b } else if st.op_kind == NP_OP_SQRT {
+} else if st.op_kind == NP[#op_div] { st.arg_a / st.arg_b } else if st.op_kind == NP[#op_sqrt] {
   np_sqrt_f64(st.arg_a)
-} else if st.op_kind == NP_OP_FP8_E4M3 { nan_decode_fp8_e4m3fnuz(st.raw_code) } else if st.op_kind
-  == NP_OP_FP8_E5M2 { nan_decode_fp8_e5m2fnuz(st.raw_code) } else if st.op_kind == NP_OP_ADD_PREV {
+} else if st.op_kind == NP[#op_fp8_e4m3] { nan_decode_fp8_e4m3fnuz(st.raw_code) } else if st.op_kind
+  == NP[#op_fp8_e5m2] { nan_decode_fp8_e5m2fnuz(st.raw_code) } else if st.op_kind == NP[#op_add_prev] {
   prev + st.arg_b
 } else { 0.0 / 0.0 };
 
@@ -318,12 +280,12 @@ nan_run_pipeline(stages: [NanStage], debug_nan_origin: bool) -> (
     st = stages[i] else #outOfBounds -> np_dummy_stage();
     nxt = nan_eval_stage_ieee(cur, st);
     rkind = nan_classify_f64(nxt);
-    trigger = !orig.found && rkind != NP_CLASS_FINITE;
+    trigger = !orig.found && rkind != NP[#class_finite];
     orig' = if trigger {
-      eff_a = if st.op_kind == NP_OP_ADD_PREV then cur else st.arg_a;
-      is_fp8 = st.op_kind == NP_OP_FP8_E4M3 || st.op_kind == NP_OP_FP8_E5M2;
-      ab = if is_fp8 then bitAnd(st.raw_code, NP_BYTE_MASK) else nan_f64_to_ieee_bits(eff_a);
-      bb = if is_fp8 || st.op_kind == NP_OP_SQRT then 0 else nan_f64_to_ieee_bits(st.arg_b);
+      eff_a = if st.op_kind == NP[#op_add_prev] then cur else st.arg_a;
+      is_fp8 = st.op_kind == NP[#op_fp8_e4m3] || st.op_kind == NP[#op_fp8_e5m2];
+      ab = if is_fp8 then bitAnd(st.raw_code, NP[#byte_mask]) else nan_f64_to_ieee_bits(eff_a);
+      bb = if is_fp8 || st.op_kind == NP[#op_sqrt] then 0 else nan_f64_to_ieee_bits(st.arg_b);
       NanOriginRecord(
         found: true,
         stage_id: st.stage_id,
@@ -344,7 +306,7 @@ nan_run_pipeline(stages: [NanStage], debug_nan_origin: bool) -> (
 
 /// O(N) scaling driver running an `n`-stage pipeline whose penultimate stage triggers a `NaN` (`0/0`,
 /// `inf-inf`, `sqrt(-1)`, or `fp8_e4m3fnuz 0x80`) and verifying exact first-origin capture.
-nan_bench_provenance_scan(n: int) -> int = if n < NP_BENCH_MIN_N { -1 } else {
+nan_bench_provenance_scan(n: int) -> int = if n < NP[#bench_min_n] { -1 } else {
   fault_idx = n - 2;
   stages = loop {
     initial i = 0;
@@ -353,52 +315,52 @@ nan_bench_provenance_scan(n: int) -> int = if n < NP_BENCH_MIN_N { -1 } else {
     st = if i < fault_idx {
       NanStage(
         stage_id: i,
-        op_kind: NP_OP_ADD,
-        lane_id: i mod NP_WARP_LANES,
+        op_kind: NP[#op_add],
+        lane_id: i mod NP[#warp_lanes],
         arg_a: 1.5,
         arg_b: 0.25,
         raw_code: 0,
       )
     } else if i == fault_idx {
-      kind = fault_idx mod NP_FAULT_KINDS;
+      kind = fault_idx mod NP[#fault_kinds];
       if kind == 0 then NanStage(
         stage_id: i,
-        op_kind: NP_OP_DIV,
-        lane_id: NP_FAULT_LANE_DIV,
+        op_kind: NP[#op_div],
+        lane_id: NP[#fault_lane_div],
         arg_a: 0.0,
         arg_b: 0.0,
         raw_code: 0,
       ) else if kind == 1 then NanStage(
         stage_id: i,
-        op_kind: NP_OP_SUB,
-        lane_id: NP_FAULT_LANE_SUB,
+        op_kind: NP[#op_sub],
+        lane_id: NP[#fault_lane_sub],
         arg_a: 1.0 / 0.0,
         arg_b: 1.0 / 0.0,
         raw_code: 0,
       ) else if kind == 2 then NanStage(
         stage_id: i,
-        op_kind: NP_OP_SQRT,
-        lane_id: NP_FAULT_LANE_SQRT,
+        op_kind: NP[#op_sqrt],
+        lane_id: NP[#fault_lane_sqrt],
         arg_a: -1.0,
         arg_b: 0.0,
         raw_code: 0,
       ) else NanStage(
         stage_id: i,
-        op_kind: NP_OP_FP8_E4M3,
-        lane_id: NP_FAULT_LANE_FP8,
+        op_kind: NP[#op_fp8_e4m3],
+        lane_id: NP[#fault_lane_fp8],
         arg_a: 0.0,
         arg_b: 0.0,
-        raw_code: NP_FP8_NAN_CODE,
+        raw_code: NP[#fp8_nan_code],
       )
     } else {
-      NanStage(stage_id: i, op_kind: NP_OP_ADD_PREV, lane_id: 0, arg_a: 0.0, arg_b: 1.0, raw_code: 0)
+      NanStage(stage_id: i, op_kind: NP[#op_add_prev], lane_id: 0, arg_a: 0.0, arg_b: 1.0, raw_code: 0)
     };
     out' = out.push(st);
     i' = i + 1;
   }.out;
   res = nan_run_pipeline(stages, true);
   orig = res[1];
-  if orig.found && orig.stage_id == fault_idx && orig.result_kind == NP_CLASS_NAN then orig.stage_id
+  if orig.found && orig.stage_id == fault_idx && orig.result_kind == NP[#class_nan] then orig.stage_id
     + orig.op_kind
     + orig.lane_id
     + 1 else -2
@@ -413,7 +375,7 @@ local np_disabled_kernel_step(rem: int, acc: f64) -> f64 = if rem <= 0 then acc 
 nan_bench_disabled_bypass_o1(n: int) -> int {
   debug_nan_origin = false;
   if debug_nan_origin || n < 1 { -1 } else {
-    v = np_disabled_kernel_step(NP_BYPASS_ITERS, 1.0);
-    if v > 2.0 && !nan_is_non_finite(v) then NP_BYPASS_BASE + bitAnd(n, NP_BYPASS_MASK) + 1 else -2
+    v = np_disabled_kernel_step(NP[#bypass_iters], 1.0);
+    if v > 2.0 && !nan_is_non_finite(v) then NP[#bypass_base] + bitAnd(n, NP[#bypass_mask]) + 1 else -2
   }
 }

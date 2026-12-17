@@ -2,6 +2,9 @@
 //! Quantization, fixed-point, and CDNA3 FP8 FNUZ carrier catalog (`0..=19`) and bit-exact codecs: `0..=16`
 //! match `QuantElem` (`I1..E8M0`), `17=Fp16, 18=Bf16, 19=Fixed`; `NanEncoding` `0..=4`.
 
+/// Quantization format discriminants and FNUZ negative-zero byte.
+local AQ_FMT_K = { #elem_i64_exact -> 19, #fnuz_neg_zero -> 128 };
+
 qfmt_count() -> int = 20;
 
 qfmt_bits(elem: int) -> int | #unknownFormat = match elem {
@@ -83,7 +86,7 @@ qfmt_check_policy(elem: int, explicit_opt_in: bool, is_cryptosafe: bool, direct_
   | #cryptosafeViolation {
   if !(elem is int[0..=19]) { #unknownFormat } else if !explicit_opt_in {
     #silentPrecisionDowngrade
-  } else if is_cryptosafe && elem != 19 {
+  } else if is_cryptosafe && elem != AQ_FMT_K[#elem_i64_exact] {
     // Float/minifloat and secret-indexed LUT/sub-byte quantization forbidden inside `@cryptosafe`; only
     // constant-time `Fixed(m, n)` (`elem == 19`) is admitted.
     #cryptosafeViolation
@@ -167,7 +170,7 @@ local fp8_decode_generic(
     exp_max = if exp_bits == 3 then 7 else if exp_bits == 4 then 15 else 31;
     e = rem div mant_mod;
     m = rem mod mant_mod;
-    if is_fnuz && byte == 128 {
+    if is_fnuz && byte == AQ_FMT_K[#fnuz_neg_zero] {
       // CDNA3 FNUZ: `0x80` (`-0.0` slot) is strictly NaN; no `-0.0` exists.
       0.0 / 0.0
     } else if !is_fnuz && has_inf && e == exp_max {

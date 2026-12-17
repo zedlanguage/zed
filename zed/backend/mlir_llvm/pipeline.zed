@@ -4,98 +4,71 @@
 //! Vulkan/SPIR-V `ControlBarrier` with deadlock-freedom verification.
 
 // GPU target IDs (`10..=13`) & PipelineBackend tags (`1..=4`)
-local MPIPE_TGT_CUDA = 10;
-
-local MPIPE_TGT_ROCM = 11;
-
-local MPIPE_TGT_METAL = 12;
-
-local MPIPE_TGT_VULKAN = 13;
-
-local MPIPE_BE_CUDA = 1;
-
-local MPIPE_BE_ROCM = 2;
-
-local MPIPE_BE_METAL = 3;
-
-local MPIPE_BE_SPIRV = 4;
+/// Total constant map for `mlir_llvm/pipeline.zed`.
+local MPIPE = {
+  #tgt_cuda -> 10,
+  #tgt_rocm -> 11,
+  #tgt_metal -> 12,
+  #tgt_vulkan -> 13,
+  #be_cuda -> 1,
+  #be_rocm -> 2,
+  #be_metal -> 3,
+  #be_spirv -> 4,
+  #smem_64k -> 65536,
+  #smem_48k -> 49152,
+  #smem_32k -> 32768,
+  #ring_min -> 2,
+  #ring_4 -> 4,
+  #ring_8 -> 8,
+  #ring_max -> 16,
+  #stages_min -> 2,
+  #stages_max -> 64,
+  #min_tile_bytes -> 64,
+  #default_wait_ticks -> 1024,
+  #max_wait_ticks -> 1000000,
+  #sync_ops_cuda -> 3,
+  #sync_ops_barrier -> 2,
+  #dec_base -> 10,
+  #ascii_zero -> 48,
+  #dig_p_tid -> 131,
+  #dig_p_be -> 97,
+  #dig_p_stages -> 37,
+  #dig_p_ring -> 29,
+  #dig_p_prod -> 19,
+  #dig_p_cons -> 13,
+  #dig_p_init -> 7,
+  #dig_mod -> 1000000007,
+};
 
 // Shared-memory capacities & pipeline bounds
-local MPIPE_SMEM_64K = 65536;
-
-local MPIPE_SMEM_48K = 49152;
-
-local MPIPE_SMEM_32K = 32768;
-
-local MPIPE_RING_MIN = 2;
-
-local MPIPE_RING_4 = 4;
-
-local MPIPE_RING_8 = 8;
-
-local MPIPE_RING_MAX = 16;
-
-local MPIPE_STAGES_MIN = 2;
-
-local MPIPE_STAGES_MAX = 64;
-
-local MPIPE_MIN_TILE_BYTES = 64;
-
-local MPIPE_DEFAULT_WAIT_TICKS = 1024;
-
-local MPIPE_MAX_WAIT_TICKS = 1000000;
-
-local MPIPE_SYNC_OPS_CUDA = 3;
-
-local MPIPE_SYNC_OPS_BARRIER = 2;
 
 // Decimal conversion & schedule digest primes
-local MPIPE_DEC_BASE = 10;
-
-local MPIPE_ASCII_ZERO = 48;
-
-local MPIPE_DIG_P_TID = 131;
-
-local MPIPE_DIG_P_BE = 97;
-
-local MPIPE_DIG_P_STAGES = 37;
-
-local MPIPE_DIG_P_RING = 29;
-
-local MPIPE_DIG_P_PROD = 19;
-
-local MPIPE_DIG_P_CONS = 13;
-
-local MPIPE_DIG_P_INIT = 7;
-
-local MPIPE_DIG_MOD = 1000000007;
 
 /// Verified asynchronous GPU pipeline schedule and shared-memory ring allocation plan.
 struct GpuPipelinePlan {
-  target_id: int = MPIPE_TGT_CUDA,
-  backend_kind: int = MPIPE_BE_CUDA,
-  stages: int = MPIPE_STAGES_MIN,
-  ring_depth: int = MPIPE_RING_MIN,
+  target_id: int = MPIPE[#tgt_cuda],
+  backend_kind: int = MPIPE[#be_cuda],
+  stages: int = MPIPE[#stages_min],
+  ring_depth: int = MPIPE[#ring_min],
   prod_rate: int = 1,
   cons_rate: int = 1,
   init_tokens: int = 1,
-  wait_ticks: int = MPIPE_DEFAULT_WAIT_TICKS,
+  wait_ticks: int = MPIPE[#default_wait_ticks],
   smem_total_bytes: int = 0,
   sync_op_count: int = 0,
   deadlock_free: bool = true,
   schedule_digest: int = 0,
 }
 
-local pipe_is_pow2(x: int) -> bool = x == MPIPE_RING_MIN
-  || x == MPIPE_RING_4
-  || x == MPIPE_RING_8
-  || x == MPIPE_RING_MAX;
+local pipe_is_pow2(x: int) -> bool = x == MPIPE[#ring_min]
+  || x == MPIPE[#ring_4]
+  || x == MPIPE[#ring_8]
+  || x == MPIPE[#ring_max];
 
-local pipe_smem_cap(target_id: int) -> int = if target_id == MPIPE_TGT_CUDA || target_id == MPIPE_TGT_ROCM {
-  MPIPE_SMEM_64K
-} else if target_id == MPIPE_TGT_METAL { MPIPE_SMEM_32K } else if target_id == MPIPE_TGT_VULKAN {
-  MPIPE_SMEM_48K
-} else { 0 };
+local pipe_smem_cap(target_id: int) -> int = if target_id == MPIPE[#tgt_cuda]
+  || target_id == MPIPE[#tgt_rocm] { MPIPE[#smem_64k] } else if target_id == MPIPE[#tgt_metal] {
+  MPIPE[#smem_32k]
+} else if target_id == MPIPE[#tgt_vulkan] { MPIPE[#smem_48k] } else { 0 };
 
 local pipe_int_to_str(val: int) -> Utf8String {
   if val == 0 { "0" } else {
@@ -105,9 +78,9 @@ local pipe_int_to_str(val: int) -> Utf8String {
       initial cur = mag;
       initial .out: Utf8String = "";
       while cur > 0;
-      d = cur mod MPIPE_DEC_BASE;
-      cur' = cur div MPIPE_DEC_BASE;
-      out' = from_codepoint(MPIPE_ASCII_ZERO + d) ++ out;
+      d = cur mod MPIPE[#dec_base];
+      cur' = cur div MPIPE[#dec_base];
+      out' = from_codepoint(MPIPE[#ascii_zero] + d) ++ out;
     }.out;
     if neg then "-" ++ digits else digits
   }
@@ -115,11 +88,11 @@ local pipe_int_to_str(val: int) -> Utf8String {
 
 /// Map GPU target (`10..=13`) to `PipelineBackend` mechanism tag (`1..=4`); fails closed with
 /// `#targetBlocker` on non-GPU targets.
-pipeline_backend_kind(target_id: int) -> int | #targetBlocker = if target_id == MPIPE_TGT_CUDA {
-  MPIPE_BE_CUDA
-} else if target_id == MPIPE_TGT_ROCM { MPIPE_BE_ROCM } else if target_id == MPIPE_TGT_METAL {
-  MPIPE_BE_METAL
-} else if target_id == MPIPE_TGT_VULKAN { MPIPE_BE_SPIRV } else { #targetBlocker };
+pipeline_backend_kind(target_id: int) -> int | #targetBlocker = if target_id == MPIPE[#tgt_cuda] {
+  MPIPE[#be_cuda]
+} else if target_id == MPIPE[#tgt_rocm] { MPIPE[#be_rocm] } else if target_id == MPIPE[#tgt_metal] {
+  MPIPE[#be_metal]
+} else if target_id == MPIPE[#tgt_vulkan] { MPIPE[#be_spirv] } else { #targetBlocker };
 
 /// Solve and certify a deadlock-free SDF asynchronous GPU pipeline schedule. Fails closed with
 /// `#targetBlocker` (non-GPU) or `#pipelineRejected` (deadlock/capacity/rate).
@@ -134,18 +107,18 @@ pipeline_verify_and_plan(
   wait_ticks: int,
 ) -> GpuPipelinePlan | #pipelineRejected | #targetBlocker {
   bkind = pipeline_backend_kind(target_id) else #targetBlocker -> -1;
-  if bkind < 0 { #targetBlocker } else if stages < MPIPE_STAGES_MIN
-    || stages > MPIPE_STAGES_MAX
-    || ring_depth < MPIPE_RING_MIN
-    || ring_depth > MPIPE_RING_MAX
+  if bkind < 0 { #targetBlocker } else if stages < MPIPE[#stages_min]
+    || stages > MPIPE[#stages_max]
+    || ring_depth < MPIPE[#ring_min]
+    || ring_depth > MPIPE[#ring_max]
     || prod_rate <= 0
     || cons_rate <= 0
     || init_tokens < 0
-    || tile_bytes < MPIPE_MIN_TILE_BYTES { #pipelineRejected } else if bkind == MPIPE_BE_CUDA
-    && (wait_ticks < 1 || wait_ticks > MPIPE_MAX_WAIT_TICKS) {
+    || tile_bytes < MPIPE[#min_tile_bytes] { #pipelineRejected } else if bkind == MPIPE[#be_cuda]
+    && (wait_ticks < 1 || wait_ticks > MPIPE[#max_wait_ticks]) {
     // CUDA Hopper/Blackwell `mbarrier.try_wait.parity` requires bounded positive warp-suspend ticks.
     #pipelineRejected
-  } else if bkind == MPIPE_BE_ROCM && !pipe_is_pow2(ring_depth) {
+  } else if bkind == MPIPE[#be_rocm] && !pipe_is_pow2(ring_depth) {
     // ROCm atomic ring counters require power-of-two ring capacity for wrap-free bitmasking.
     #pipelineRejected
   } else {
@@ -160,17 +133,17 @@ pipeline_verify_and_plan(
     if total_smem > cap || !capacity_live { #pipelineRejected } else {
       // Sync op counts: CUDA uses init+arrive+try_wait per stage; ROCm uses atomic+lds_barrier; Metal/SPIR-V
       // use enter+exit workgroup barrier per stage transition.
-      syncs = if bkind == MPIPE_BE_CUDA then stages * MPIPE_SYNC_OPS_CUDA else stages
-        * MPIPE_SYNC_OPS_BARRIER;
-      dig = (target_id * MPIPE_DIG_P_TID
-        + bkind * MPIPE_DIG_P_BE
-        + stages * MPIPE_DIG_P_STAGES
-        + ring_depth * MPIPE_DIG_P_RING
-        + prod_rate * MPIPE_DIG_P_PROD
-        + cons_rate * MPIPE_DIG_P_CONS
-        + init_tokens * MPIPE_DIG_P_INIT
+      syncs = if bkind == MPIPE[#be_cuda] then stages * MPIPE[#sync_ops_cuda] else stages
+        * MPIPE[#sync_ops_barrier];
+      dig = (target_id * MPIPE[#dig_p_tid]
+        + bkind * MPIPE[#dig_p_be]
+        + stages * MPIPE[#dig_p_stages]
+        + ring_depth * MPIPE[#dig_p_ring]
+        + prod_rate * MPIPE[#dig_p_prod]
+        + cons_rate * MPIPE[#dig_p_cons]
+        + init_tokens * MPIPE[#dig_p_init]
         + total_smem)
-        mod MPIPE_DIG_MOD;
+        mod MPIPE[#dig_mod];
       GpuPipelinePlan(
         target_id:,
         backend_kind: bkind,
@@ -179,7 +152,7 @@ pipeline_verify_and_plan(
         prod_rate:,
         cons_rate:,
         init_tokens:,
-        wait_ticks: if bkind == MPIPE_BE_CUDA then wait_ticks else 0,
+        wait_ticks: if bkind == MPIPE[#be_cuda] then wait_ticks else 0,
         smem_total_bytes: total_smem,
         sync_op_count: syncs,
         deadlock_free: true,
@@ -194,7 +167,7 @@ pipeline_emit_mlir_schedule(plan: GpuPipelinePlan) -> Utf8String | #targetBlocke
   r_str = pipe_int_to_str(plan.ring_depth);
   b_str = pipe_int_to_str(plan.smem_total_bytes);
   s_str = pipe_int_to_str(plan.stages);
-  if plan.backend_kind == MPIPE_BE_CUDA {
+  if plan.backend_kind == MPIPE[#be_cuda] {
     t_str = pipe_int_to_str(plan.wait_ticks);
     mb_ty = "!nvgpu.mbarrier.group<memorySpace = #gpu.address_space<workgroup>, "
       ++ "num_barriers = "
@@ -219,7 +192,7 @@ pipeline_emit_mlir_schedule(plan: GpuPipelinePlan) -> Utf8String | #targetBlocke
       ++ t_str
       ++ " : "
       ++ mb_ty
-  } else if plan.backend_kind == MPIPE_BE_ROCM {
+  } else if plan.backend_kind == MPIPE[#be_rocm] {
     mask_str = pipe_int_to_str(plan.ring_depth - 1);
     "  // PipelineBackend::RocmAtomicRing (stages="
       ++ s_str
@@ -236,7 +209,7 @@ pipeline_emit_mlir_schedule(plan: GpuPipelinePlan) -> Utf8String | #targetBlocke
       ++ " : index\n"
       ++ "  %prev = memref.atomic_rmw addi %c1, %ring_cnt[%c0] : (i32, memref<1xi32, 3>) -> i32\n"
       ++ "  amdgpu.lds_barrier\n"
-  } else if plan.backend_kind == MPIPE_BE_METAL {
+  } else if plan.backend_kind == MPIPE[#be_metal] {
     "  // PipelineBackend::MetalThreadgroupBarrier (stages="
       ++ s_str
       ++ ", ring="
@@ -248,7 +221,7 @@ pipeline_emit_mlir_schedule(plan: GpuPipelinePlan) -> Utf8String | #targetBlocke
       ++ b_str
       ++ "xi8, #gpu.address_space<workgroup>>\n"
       ++ "  gpu.barrier // metal::threadgroup_barrier(mem_flags::mem_threadgroup)\n"
-  } else if plan.backend_kind == MPIPE_BE_SPIRV {
+  } else if plan.backend_kind == MPIPE[#be_spirv] {
     "  // PipelineBackend::SpirvWorkgroupBarrier (stages="
       ++ s_str
       ++ ", ring="

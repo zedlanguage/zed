@@ -2,57 +2,35 @@
 //! Fail-closed opt-in `@approx` and quantized error-bound auditor comparing candidate outputs against exact
 //! IEEE-754 references across CDNA3 FP8 FNUZ (1,2), MXFP6 (3), NVFP4 (4), Fixed (5), fast-math (6).
 
-local EA_CARRIER_FP8_E4M3FNUZ = 1;
-
-local EA_CARRIER_FIXED = 5;
-
-local EA_CARRIER_FAST_MATH = 6;
-
-local EA_ERR_OK = 0;
-
-local EA_ERR_NON_FINITE = 1;
-
-local EA_ERR_EXCEEDED = 2;
-
-local EA_POW2_STEP = 16;
-
-local EA_U31_TOP_BIT = 30;
-
-local EA_U31_TOP_POW2 = 1073741824;
-
-local EA_FP8_E4M3_BIAS = 8;
-
-local EA_FP8_E4M3_MAX_EXP = 7;
-
-local EA_FP8_E4M3_MANT = 3;
-
-local EA_FP8_E5M2_BIAS = 16;
-
-local EA_FP8_E5M2_MAX_EXP = 15;
-
-local EA_FP8_E5M2_MANT = 2;
-
-local EA_MXFP6_BIAS = 1;
-
-local EA_MXFP6_MAX_EXP = 2;
-
-local EA_MXFP6_MANT = 3;
-
-local EA_NVFP4_BIAS = 1;
-
-local EA_NVFP4_MAX_EXP = 2;
-
-local EA_NVFP4_MANT = 1;
-
-local EA_NR_MAX_STEPS = 6;
-
-local EA_BENCH_MIN_N = 4;
-
-local EA_BENCH_MOD = 128;
-
-local EA_BENCH_NR_STEPS = 4;
-
-local EA_BENCH_CARRIER_COUNT = 3;
+/// Total constant map for `gpu_verify/error_audit.zed`.
+local EA = {
+  #carrier_fp8_e4m3fnuz -> 1,
+  #carrier_fixed -> 5,
+  #carrier_fast_math -> 6,
+  #err_ok -> 0,
+  #err_non_finite -> 1,
+  #err_exceeded -> 2,
+  #pow2_step -> 16,
+  #u31_top_bit -> 30,
+  #u31_top_pow2 -> 1073741824,
+  #fp8_e4m3_bias -> 8,
+  #fp8_e4m3_max_exp -> 7,
+  #fp8_e4m3_mant -> 3,
+  #fp8_e5m2_bias -> 16,
+  #fp8_e5m2_max_exp -> 15,
+  #fp8_e5m2_mant -> 2,
+  #mxfp6_bias -> 1,
+  #mxfp6_max_exp -> 2,
+  #mxfp6_mant -> 3,
+  #nvfp4_bias -> 1,
+  #nvfp4_max_exp -> 2,
+  #nvfp4_mant -> 1,
+  #nr_max_steps -> 6,
+  #bench_min_n -> 4,
+  #bench_mod -> 128,
+  #bench_nr_steps -> 4,
+  #bench_carrier_count -> 3,
+};
 
 local ea_get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
 
@@ -64,14 +42,14 @@ local ea_pow2_f64(exp: int) -> f64 = loop {
   initial k = exp;
   initial .v = 1.0;
   while k != 0;
-  step = if k >= EA_POW2_STEP {
+  step = if k >= EA[#pow2_step] {
     {
-      .dk = -EA_POW2_STEP;
+      .dk = -EA[#pow2_step];
       .fac = 65536.0;
     }
-  } else if k <= -EA_POW2_STEP {
+  } else if k <= -EA[#pow2_step] {
     {
-      .dk = EA_POW2_STEP;
+      .dk = EA[#pow2_step];
       .fac = 0.0000152587890625;
     }
   } else if k > 0 {
@@ -106,8 +84,8 @@ local ea_int_to_f64(n: int) -> f64 {
 // Exact floor of non-negative bounded `f64` (`0.0 <= x < 2^31`) via binary search (covers the full
 // `Fixed(16, 16)` scaled range `32767.0 * 65536.0 = 2,147,418,112 < 2^31`).
 local ea_floor_nonneg_u31(x: f64) -> int = if !(x >= 1.0) then 0 else loop {
-  initial bit = EA_U31_TOP_BIT;
-  initial ip = EA_U31_TOP_POW2;
+  initial bit = EA[#u31_top_bit];
+  initial ip = EA[#u31_top_pow2];
   initial fp = 1073741824.0;
   initial .acc = 0;
   initial rem = x;
@@ -157,10 +135,10 @@ audit_error_bounds(
   max_abs_budget: f64,
   exact_refs: [f64],
   approx_vals: [f64],
-) -> ErrorAuditReport | ErrorAuditError = if carrier_kind < EA_CARRIER_FP8_E4M3FNUZ
-  || carrier_kind > EA_CARRIER_FAST_MATH { #invalidAuditBudget } else if !explicit_opt_in {
+) -> ErrorAuditReport | ErrorAuditError = if carrier_kind < EA[#carrier_fp8_e4m3fnuz]
+  || carrier_kind > EA[#carrier_fast_math] { #invalidAuditBudget } else if !explicit_opt_in {
   #silentPrecisionDowngrade
-} else if is_cryptosafe && carrier_kind != EA_CARRIER_FIXED {
+} else if is_cryptosafe && carrier_kind != EA[#carrier_fixed] {
   // Float/FP8/MXFP/NVFP4/@approx forbidden inside `@cryptosafe`; only `Fixed(m, n)` admitted.
   #cryptosafeViolation
 } else if !(max_rel_budget > 0.0)
@@ -171,11 +149,11 @@ audit_error_bounds(
   || exact_refs.len != approx_vals.len { #invalidAuditBudget } else {
   st = loop {
     initial i = 0;
-    initial .err = EA_ERR_OK;
+    initial .err = EA[#err_ok];
     initial .max_a = 0.0;
     initial .max_r = 0.0;
     initial .worst = 0;
-    while i < exact_refs.len && err == EA_ERR_OK;
+    while i < exact_refs.len && err == EA[#err_ok];
     ex = ea_get_f(exact_refs, i);
     ap = ea_get_f(approx_vals, i);
     bad_nf = ea_is_non_finite(ex) || ea_is_non_finite(ap);
@@ -186,14 +164,14 @@ audit_error_bounds(
     over_rel = ax > 0.000000000001 && rerr > max_rel_budget;
     exceeded = !bad_nf && (over_abs || over_rel);
     is_new_worst = !bad_nf && (aerr > max_a || rerr > max_r);
-    err' = if bad_nf then EA_ERR_NON_FINITE else if exceeded then EA_ERR_EXCEEDED else EA_ERR_OK;
+    err' = if bad_nf then EA[#err_non_finite] else if exceeded then EA[#err_exceeded] else EA[#err_ok];
     max_a' = if !bad_nf && aerr > max_a then aerr else max_a;
     max_r' = if !bad_nf && rerr > max_r then rerr else max_r;
     worst' = if is_new_worst then i else worst;
     i' = i + 1;
   };
-  if st.err == EA_ERR_NON_FINITE then #nonFiniteSample else if st.err
-    == EA_ERR_EXCEEDED then #errorBoundExceeded else ErrorAuditReport(
+  if st.err == EA[#err_non_finite] then #nonFiniteSample else if st.err
+    == EA[#err_exceeded] then #errorBoundExceeded else ErrorAuditReport(
     carrier_kind:,
     sample_count: exact_refs.len,
     max_abs_err: st.max_a,
@@ -248,18 +226,18 @@ local ea_quantize_minifloat(
 /// Quantizes [x] to CDNA3 `#fp8_e4m3fnuz` (exp 4, mant 3, bias 8, max 240.0).
 audit_quantize_fp8_e4m3fnuz(x: f64) -> f64 = ea_quantize_minifloat(
   x,
-  EA_FP8_E4M3_BIAS,
-  EA_FP8_E4M3_MAX_EXP,
-  EA_FP8_E4M3_MANT,
+  EA[#fp8_e4m3_bias],
+  EA[#fp8_e4m3_max_exp],
+  EA[#fp8_e4m3_mant],
   240.0,
 );
 
 /// Quantizes [x] to CDNA3 `#fp8_e5m2fnuz` (exp 5, mant 2, bias 16, max 57344.0).
 audit_quantize_fp8_e5m2fnuz(x: f64) -> f64 = ea_quantize_minifloat(
   x,
-  EA_FP8_E5M2_BIAS,
-  EA_FP8_E5M2_MAX_EXP,
-  EA_FP8_E5M2_MANT,
+  EA[#fp8_e5m2_bias],
+  EA[#fp8_e5m2_max_exp],
+  EA[#fp8_e5m2_mant],
   57344.0,
 );
 
@@ -268,16 +246,16 @@ audit_quantize_fp8_e5m2fnuz(x: f64) -> f64 = ea_quantize_minifloat(
 audit_quantize_mxfp6_e2m3(x: f64, e8m0_exp: int) -> f64 {
   sc = ea_pow2_f64(e8m0_exp);
   inv = ea_pow2_f64(-e8m0_exp);
-  ea_quantize_minifloat(x * inv, EA_MXFP6_BIAS, EA_MXFP6_MAX_EXP, EA_MXFP6_MANT, 7.5) * sc
+  ea_quantize_minifloat(x * inv, EA[#mxfp6_bias], EA[#mxfp6_max_exp], EA[#mxfp6_mant], 7.5) * sc
 }
 
 /// Quantizes [x] to `NVFP4` (`E2M1`, exp 2, mant 1, bias 1, max 6.0) with positive per-block [block_scale].
 audit_quantize_nvfp4_e2m1(x: f64, block_scale: f64) -> f64 = if !(block_scale > 0.0)
   || ea_is_non_finite(block_scale) then 0.0 / 0.0 else ea_quantize_minifloat(
   x / block_scale,
-  EA_NVFP4_BIAS,
-  EA_NVFP4_MAX_EXP,
-  EA_NVFP4_MANT,
+  EA[#nvfp4_bias],
+  EA[#nvfp4_max_exp],
+  EA[#nvfp4_mant],
   6.0,
 )
   * block_scale;
@@ -296,7 +274,7 @@ audit_quantize_fixed_q16(x: f64) -> f64 = if ea_is_non_finite(x) { 0.0 / 0.0 } e
 audit_fast_rcp_nr(x: f64, steps: int) -> f64 = if !(x > 0.0)
   || ea_is_non_finite(x)
   || steps < 1
-  || steps > EA_NR_MAX_STEPS { 0.0 / 0.0 } else {
+  || steps > EA[#nr_max_steps] { 0.0 / 0.0 } else {
   norm = loop {
     initial .v = x;
     initial .e = 0;
@@ -325,7 +303,7 @@ audit_fast_rcp_nr(x: f64, steps: int) -> f64 = if !(x > 0.0)
 
 /// Linear O(N) scaling driver auditing `n` samples across CDNA3 FP8 FNUZ, Fixed(16, 16), and `@approx`
 /// Newton-Raphson reciprocal.
-audit_bench_error_bounds(n: int) -> int = if n < EA_BENCH_MIN_N { -1 } else {
+audit_bench_error_bounds(n: int) -> int = if n < EA[#bench_min_n] { -1 } else {
   built = loop {
     initial i = 0;
     initial .refs: [f64] = [];
@@ -334,15 +312,15 @@ audit_bench_error_bounds(n: int) -> int = if n < EA_BENCH_MIN_N { -1 } else {
     initial .rcp_refs: [f64] = [];
     initial .rcp_aps: [f64] = [];
     while i < n;
-    x = 1.0 + ea_int_to_f64(i mod EA_BENCH_MOD) * 0.03125;
+    x = 1.0 + ea_int_to_f64(i mod EA[#bench_mod]) * 0.03125;
     refs' = refs.push(x);
     fp8s' = fp8s.push(audit_quantize_fp8_e4m3fnuz(x));
     fixeds' = fixeds.push(audit_quantize_fixed_q16(x));
     rcp_refs' = rcp_refs.push(1.0 / x);
-    rcp_aps' = rcp_aps.push(audit_fast_rcp_nr(x, EA_BENCH_NR_STEPS));
+    rcp_aps' = rcp_aps.push(audit_fast_rcp_nr(x, EA[#bench_nr_steps]));
     i' = i + 1;
   };
-  r1 = match audit_error_bounds(EA_CARRIER_FP8_E4M3FNUZ, true, false, 0.1, 0.5, built.refs, built.fp8s) {
+  r1 = match audit_error_bounds(EA[#carrier_fp8_e4m3fnuz], true, false, 0.1, 0.5, built.refs, built.fp8s) {
     #silentPrecisionDowngrade -> -1,
     #cryptosafeViolation -> -1,
     #errorBoundExceeded -> -1,
@@ -350,7 +328,7 @@ audit_bench_error_bounds(n: int) -> int = if n < EA_BENCH_MIN_N { -1 } else {
     #nonFiniteSample -> -1,
     rep -> if rep.passed then 1 else -1,
   };
-  r2 = match audit_error_bounds(EA_CARRIER_FIXED, true, true, 0.0001, 0.0001, built.refs, built.fixeds) {
+  r2 = match audit_error_bounds(EA[#carrier_fixed], true, true, 0.0001, 0.0001, built.refs, built.fixeds) {
     #silentPrecisionDowngrade -> -2,
     #cryptosafeViolation -> -2,
     #errorBoundExceeded -> -2,
@@ -359,7 +337,7 @@ audit_bench_error_bounds(n: int) -> int = if n < EA_BENCH_MIN_N { -1 } else {
     rep -> if rep.passed then 1 else -2,
   };
   r3 = match audit_error_bounds(
-    EA_CARRIER_FAST_MATH,
+    EA[#carrier_fast_math],
     true,
     false,
     0.000001,
@@ -374,5 +352,5 @@ audit_bench_error_bounds(n: int) -> int = if n < EA_BENCH_MIN_N { -1 } else {
     #nonFiniteSample -> -3,
     rep -> if rep.passed then 1 else -3,
   };
-  if r1 == 1 && r2 == 1 && r3 == 1 then n * EA_BENCH_CARRIER_COUNT else -4
+  if r1 == 1 && r2 == 1 && r3 == 1 then n * EA[#bench_carrier_count] else -4
 };

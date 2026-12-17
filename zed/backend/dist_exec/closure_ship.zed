@@ -5,6 +5,8 @@
 
 // --- Compact Helpers & Exact BLAKE3-256 Compression ---
 
+local CS_FRAME_K = { #hash_words -> 8, #z -> 90, #e -> 69, #d -> 68, #c -> 67 };
+
 local cs_get(xs: [int], i: int, fb: int) -> int = xs[i] else #outOfBounds -> fb;
 
 local cs_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
@@ -196,8 +198,8 @@ dist_blake3_u8(msg: [int]) -> [int] {
   }
 }
 
-dist_blake3_eq(a: [int], b: [int]) -> bool = a.len == 8
-  && b.len == 8
+dist_blake3_eq(a: [int], b: [int]) -> bool = a.len == CS_FRAME_K[#hash_words]
+  && b.len == CS_FRAME_K[#hash_words]
   && loop {
     initial i = 0;
     initial .eq = true;
@@ -410,10 +412,10 @@ ship_encode_closure_frame(
   push_u32_le(h1, payload.len).concat(payload)
 }
 
-local cs_has_magic(frame: [int]) -> bool = cs_get(frame, 0, 0) == 90
-  && cs_get(frame, 1, 0) == 69
-  && cs_get(frame, 2, 0) == 68
-  && cs_get(frame, 3, 0) == 67
+local cs_has_magic(frame: [int]) -> bool = cs_get(frame, 0, 0) == CS_FRAME_K[#z]
+  && cs_get(frame, 1, 0) == CS_FRAME_K[#e]
+  && cs_get(frame, 2, 0) == CS_FRAME_K[#d]
+  && cs_get(frame, 3, 0) == CS_FRAME_K[#c]
   && read_u32_le(frame, 4) == 1;
 
 local cs_read_digest(frame: [int]) -> [int] = loop {

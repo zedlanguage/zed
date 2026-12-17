@@ -58,8 +58,9 @@ verify_target_is_remote_or_gpu(target_id: int) -> bool = target_id is int[10..=1
 
 // --- Check 1: BLAKE3-256 Content-Hash Match ---
 
-verify_hash_words(actual_hash: [int], claimed_hash: [int]) -> #ok | #hashMismatch = if actual_hash.len != 8
-  || claimed_hash.len != 8 { #hashMismatch } else {
+verify_hash_words(actual_hash: [int], claimed_hash: [int]) -> #ok | #hashMismatch = if actual_hash.len
+  != VP[#hash_words]
+  || claimed_hash.len != VP[#hash_words] { #hashMismatch } else {
   eq = loop {
     initial i = 0;
     initial .ok = true;
@@ -72,17 +73,19 @@ verify_hash_words(actual_hash: [int], claimed_hash: [int]) -> #ok | #hashMismatc
 
 // --- Check 2: Anti-OOM Structural Bounds on Decoded Payload ---
 
-local VP_MAX_NODES = 65536;
-
-local VP_MAX_CERT_LEN = 65536;
-
-local VP_MAX_PAYLOAD_BYTES = 1048576;
-
-local VP_HEADER_BYTES = 36;
-
-local VP_NODE_BYTES = 16;
-
-local VP_CERT_WORD_BYTES = 4;
+/// Total constant map for `dist_exec/verify_pipe.zed`.
+local VP = {
+  #max_nodes -> 65536,
+  #max_cert_len -> 65536,
+  #max_payload_bytes -> 1048576,
+  #header_bytes -> 36,
+  #node_bytes -> 16,
+  #cert_word_bytes -> 4,
+  #hash_words -> 8,
+  #op_move -> 9,
+  #cert_hyperplane -> 2,
+  #tgt_rv32 -> 8,
+};
 
 verify_wire_bounds(
   node_count: int,
@@ -93,16 +96,16 @@ verify_wire_bounds(
   in0_len: int,
   in1_len: int,
 ) -> #ok | #corruptClosure = if node_count < 1
-  || node_count > VP_MAX_NODES
+  || node_count > VP[#max_nodes]
   || cert_len < 1
-  || cert_len > VP_MAX_CERT_LEN
-  || payload_len < VP_HEADER_BYTES
-  || payload_len > VP_MAX_PAYLOAD_BYTES
+  || cert_len > VP[#max_cert_len]
+  || payload_len < VP[#header_bytes]
+  || payload_len > VP[#max_payload_bytes]
   || ops_len != node_count
   || reprs_len != node_count
   || in0_len != node_count
   || in1_len != node_count
-  || VP_HEADER_BYTES + node_count * VP_NODE_BYTES + cert_len * VP_CERT_WORD_BYTES
+  || VP[#header_bytes] + node_count * VP[#node_bytes] + cert_len * VP[#cert_word_bytes]
     != payload_len then #corruptClosure else #ok;
 
 // --- Check 3: ZIR DAG Acyclicity & Exact Perceus RC Balance --- Opcodes: 0 = ConstScalar (repr 0, -1, -1)
@@ -166,7 +169,7 @@ verify_zir_and_rc(
         }
       };
       next_live = if !step_ok then live_total else if op is int[3..=4] then live_total
-        + 1 else if op is int[6..=7] || op == 9 && rep == 1 then live_total - 1 else live_total;
+        + 1 else if op is int[6..=7] || op == VP[#op_move] && rep == 1 then live_total - 1 else live_total;
       ok' = step_ok;
       is_heap' = next_heap;
       rc' = next_rc;
@@ -183,7 +186,7 @@ verify_zir_and_rc(
         clean' = vp_get(st.rc, j, -1) == 0;
         j' = j + 1;
       }.clean;
-      if zero_leaks && (res_op == 9 || !res_is_heap) then #ok else #invalidZirOrRc
+      if zero_leaks && (res_op == VP[#op_move] || !res_is_heap) then #ok else #invalidZirOrRc
     }
   }
 }
@@ -268,13 +271,12 @@ local vp_verify_hyperplane_cert(cw: [int]) -> #ok | #invalidTraceOrder = if cw.l
 /// Check 4: verifies a `TraceOrderCert` payload (`1` = Tier-1 pointstamp DAG, `2` = affine hyperplane
 /// `w . d >= 1` causality); returns `#invalidTraceOrder` on malformed or non-causal witnesses.
 verify_trace_order_cert(cert_kind: int, cert_words: [int]) -> #ok | #invalidTraceOrder = if cert_kind
-  == 1 then vp_verify_tier1_cert(cert_words) else if cert_kind == 2 then vp_verify_hyperplane_cert(
-  cert_words,
-) else #invalidTraceOrder;
+  == 1 then vp_verify_tier1_cert(cert_words) else if cert_kind
+  == VP[#cert_hyperplane] then vp_verify_hyperplane_cert(cert_words) else #invalidTraceOrder;
 
 // --- Check 5: Capability Grant Subset & `@cryptosafe`/`#secret` Non-Export Guard ---
 
-local vp_cryptosafe_target_ok(t: int) -> bool = t >= 1 && t <= 6 || t == 8;
+local vp_cryptosafe_target_ok(t: int) -> bool = t >= 1 && t <= 6 || t == VP[#tgt_rv32];
 
 /// Check 5: enforces `grant_mask <= worker_allowed_caps` and blocks `@cryptosafe` / `#secret` execution on
 /// disallowed or remote/GPU targets.

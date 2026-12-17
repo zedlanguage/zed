@@ -3,6 +3,10 @@
 //! `E4M3` + outer global scale) microscaling codecs.
 
 /// 32-element OCP MX v1.0 microscaled block with shared E8M0 exponent scale and encoded elements.
+
+/// Microscaling OCP MX / NVFP4 block sizes and E8M0 NaN sentinel.
+local MX_BLK_K = { #e8m0_nan -> 255, #mx_elems -> 32, #nvfp4_elems -> 16, #elem_e2m1 -> 6 };
+
 struct MxBlock { elem_id: int = 8, e8m0_scale: int = 127, codes: Vec(int) = [] }
 
 /// 16-element NVFP4 block carrying an E4M3 local scale, global [tensor_scale], and packed nibble codes.
@@ -95,7 +99,8 @@ e8m0_encode_exp(exp: int) -> int | #invalidScale {
 }
 
 e8m0_decode_f64(byte: int) -> f64 | #invalidScale {
-  if byte < 0 || byte > 255 then #invalidScale else if byte == 255 then 0.0 / 0.0 else mx_pow2_f64(byte - 127)
+  if byte < 0 || byte > 255 then #invalidScale else if byte == MX_BLK_K[#e8m0_nan] then 0.0
+    / 0.0 else mx_pow2_f64(byte - 127)
 }
 
 // --- Self-contained FP4 E2M1, FP6 E2M3/E3M2, & E4M3 scale codecs for microscaling ---
@@ -232,7 +237,7 @@ mx_fp6_e3m2_encode(x: f64) -> int {
 /// Quantizes a 32-element OCP MX v1.0 block with shared `E8M0` exponent scale (`elem_id`:
 /// `6=MXINT8, 8=MXFP4, 9=MXFP6_E2M3, 10=MXFP6_E3M2, 11=MXFP8_E4M3`).
 mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
-  if vals.len != 32 || !(elem_id is int[6, 8..=11]) { #invalidBlock } else {
+  if vals.len != MX_BLK_K[#mx_elems] || !(elem_id is int[6, 8..=11]) { #invalidBlock } else {
     scan = loop i {
       while i < 32;
       initial .mx_v = 0.0;
@@ -243,14 +248,14 @@ mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
       bad' = bad || v != v || av == 1.0 / 0.0;
     };
     if scan.bad { #invalidBlock } else {
-      // OCP MX v1.0 shared exponent: `floor(log2(max_abs)) - elem_max_exp`. MXINT8 (`elem_id == 6`) has
-      // `elem_max_exp = 0` with an implicit `2^-6` factor.
+      // OCP MX v1.0 shared exponent: `floor(log2(max_abs)) - elem_max_exp`. MXINT8
+      // (`elem_id == MX_BLK_K[#elem_e2m1]`) has `elem_max_exp = 0` with an implicit `2^-6` factor.
       elem_max_exp = match elem_id { 6 -> 0, 10 -> 4, 11 -> 8, _ -> 2 };
       raw_exp = if scan.mx_v == 0.0 then 0 else mx_floor_log2(scan.mx_v) - elem_max_exp;
       clamped_exp = if raw_exp < -127 then -127 else if raw_exp > 127 then 127 else raw_exp;
       e8m0_b = clamped_exp + 127;
       scale = mx_pow2_f64(clamped_exp);
-      inv_s = if elem_id == 6 then mx_pow2_f64(6 - clamped_exp) else 1.0 / scale;
+      inv_s = if elem_id == MX_BLK_K[#elem_e2m1] then mx_pow2_f64(6 - clamped_exp) else 1.0 / scale;
       codes = loop i {
         while i < 32;
         initial .out: Vec(int) = [];
@@ -300,7 +305,7 @@ local mx_dequant_one(elem_id: int, c: int, scale: f64) -> (f64, bool) = match el
 
 /// Dequantizes a 32-element `MxBlock` back to `f64`, failing closed on bad length, scale, or code.
 mxfp_dequantize_block(blk: MxBlock) -> Vec(f64) | #invalidBlock {
-  if blk.codes.len != 32 || !(blk.elem_id is int[6, 8..=11]) { #invalidBlock } else {
+  if blk.codes.len != MX_BLK_K[#mx_elems] || !(blk.elem_id is int[6, 8..=11]) { #invalidBlock } else {
     scale = e8m0_decode_f64(blk.e8m0_scale) else #invalidScale -> -1.0;
     if !(scale >= 0.0) { #invalidBlock } else {
       dec = loop i {
@@ -318,7 +323,9 @@ mxfp_dequantize_block(blk: MxBlock) -> Vec(f64) | #invalidBlock {
 
 /// Quantizes a 16-element NVFP4 block (`E4M3` per-block scale + global `tensor_scale`).
 nvfp4_quantize_block(vals: Vec(f64), tensor_scale: f64) -> NvFp4Block | #invalidBlock {
-  if vals.len != 16 || !(tensor_scale > 0.0) || tensor_scale == 1.0 / 0.0 { #invalidBlock } else {
+  if vals.len != MX_BLK_K[#nvfp4_elems] || !(tensor_scale > 0.0) || tensor_scale == 1.0 / 0.0 {
+    #invalidBlock
+  } else {
     scan = loop i {
       while i < 16;
       initial .mx_v = 0.0;
@@ -348,7 +355,7 @@ nvfp4_quantize_block(vals: Vec(f64), tensor_scale: f64) -> NvFp4Block | #invalid
 
 /// Dequantizes a 16-element `NvFp4Block` back to `f64`, rejecting invalid scale or out-of-range codes.
 nvfp4_dequantize_block(blk: NvFp4Block) -> Vec(f64) | #invalidBlock {
-  if blk.codes.len != 16 || !(blk.tensor_scale > 0.0) || blk.tensor_scale == 1.0 / 0.0 {
+  if blk.codes.len != MX_BLK_K[#nvfp4_elems] || !(blk.tensor_scale > 0.0) || blk.tensor_scale == 1.0 / 0.0 {
     #invalidBlock
   } else {
     bs = nvfp4_decode_e4m3_scale(blk.e4m3_scale) else #invalidScale -> -1.0;

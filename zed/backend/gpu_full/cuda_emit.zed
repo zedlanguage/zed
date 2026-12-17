@@ -6,33 +6,24 @@
 //! warp-shuffle reduction, and opt-in `atomicCAS` dynamic NaN-origin capture.
 
 // CUDA tile, warp, shared-memory, and formatting constants
-local CU_DEC_BASE = 10;
-
-local CU_ASCII_ZERO = 48;
-
-local CU_WARP_SIZE = 32;
-
-local CU_SMEM_BANKS = 32;
-
-local CU_TILE_MIN = 4;
-
-local CU_TILE_MAX = 32;
-
-local CU_MAX_BLOCK_THREADS = 1024;
-
-local CU_PAD_MAX = 8;
-
-local CU_F32_BYTES = 4;
-
-local CU_SMEM_LIMIT_48K = 49152;
-
-local CU_BENCH_TILE_LG = 16;
-
-local CU_BENCH_TILE_SM = 8;
-
-local CU_BENCH_REDUCE_THREADS = 128;
-
-local CU_BENCH_NAN_PERIOD = 4;
+/// Total constant map for `gpu_full/cuda_emit.zed`.
+local CU = {
+  #dec_base -> 10,
+  #ascii_zero -> 48,
+  #warp_size -> 32,
+  #smem_banks -> 32,
+  #tile_min -> 4,
+  #tile_max -> 32,
+  #max_block_threads -> 1024,
+  #pad_max -> 8,
+  #f32_bytes -> 4,
+  #smem_limit_48k -> 49152,
+  #bench_tile_lg -> 16,
+  #bench_tile_sm -> 8,
+  #bench_reduce_threads -> 128,
+  #bench_nan_period -> 4,
+  #i64_min_sentinel -> -9223372036854775807,
+};
 
 /// Configuration record controlling CUDA kernel tile geometry and NaN-origin tracing.
 struct CuKernelSpec {
@@ -48,20 +39,17 @@ struct CuKernelSpec {
 /// Fail-closed CUDA emission validation errors.
 type CuEmitError = #invalidTileSpec | #smemLimitExceeded;
 
-/// Iterative exact decimal integer formatter using total `from_codepoint` (zero digit ladders).
-local CU_I64_MIN_SENTINEL = -9223372036854775807;
-
 local cu_int_str(n: int) -> Utf8String {
-  if n == 0 { "0" } else if n < CU_I64_MIN_SENTINEL { "-9223372036854775808" } else if n < 0 {
+  if n == 0 { "0" } else if n < CU[#i64_min_sentinel] { "-9223372036854775808" } else if n < 0 {
     "-" ++ cu_int_str(0 - n)
   } else {
     loop {
       initial cur = n;
       initial out: Utf8String = "";
       while cur > 0;
-      d = cur mod CU_DEC_BASE;
-      ch = from_codepoint(if d >= 0 && d < CU_DEC_BASE then CU_ASCII_ZERO + d else CU_ASCII_ZERO);
-      cur' = cur div CU_DEC_BASE;
+      d = cur mod CU[#dec_base];
+      ch = from_codepoint(if d >= 0 && d < CU[#dec_base] then CU[#ascii_zero] + d else CU[#ascii_zero]);
+      cur' = cur div CU[#dec_base];
       out' = ch ++ out;
       out'
     }
@@ -70,15 +58,15 @@ local cu_int_str(n: int) -> Utf8String {
 
 /// Computes worst-case 32-bank column conflict count for `rows x (cols + pad)` 4-byte shared tile.
 local cu_smem_conflicts(rows: int, cols: int, pad: int) -> int {
-  lanes = if rows < CU_WARP_SIZE then rows else CU_WARP_SIZE;
+  lanes = if rows < CU[#warp_size] then rows else CU[#warp_size];
   stride_w = cols + pad;
   loop b {
     initial .mx = 1;
-    while b < CU_SMEM_BANKS;
+    while b < CU[#smem_banks];
     cnt = loop r {
       initial .c = 0;
       while r < lanes;
-      if r * stride_w mod CU_SMEM_BANKS == b {
+      if r * stride_w mod CU[#smem_banks] == b {
         c' = c + 1;
       };
     }.c;
@@ -96,25 +84,25 @@ cu_validate_spec(spec: CuKernelSpec) -> int | CuEmitError {
   pa = spec.pad_a;
   pb = spec.pad_b;
   rt = spec.block_reduce_threads;
-  if tm < CU_TILE_MIN
-    || tm > CU_TILE_MAX
-    || tn < CU_TILE_MIN
-    || tn > CU_TILE_MAX
-    || tk < CU_TILE_MIN
-    || tk > CU_TILE_MAX
-    || tm * tn > CU_MAX_BLOCK_THREADS
-    || tm * tn mod CU_WARP_SIZE != 0
+  if tm < CU[#tile_min]
+    || tm > CU[#tile_max]
+    || tn < CU[#tile_min]
+    || tn > CU[#tile_max]
+    || tk < CU[#tile_min]
+    || tk > CU[#tile_max]
+    || tm * tn > CU[#max_block_threads]
+    || tm * tn mod CU[#warp_size] != 0
     || pa < 0
-    || pa > CU_PAD_MAX
+    || pa > CU[#pad_max]
     || pb < 0
-    || pb > CU_PAD_MAX
-    || rt < CU_WARP_SIZE
-    || rt > CU_MAX_BLOCK_THREADS
-    || rt mod CU_WARP_SIZE != 0
+    || pb > CU[#pad_max]
+    || rt < CU[#warp_size]
+    || rt > CU[#max_block_threads]
+    || rt mod CU[#warp_size] != 0
     || cu_smem_conflicts(tm, tk, pa) > 1
     || cu_smem_conflicts(tk, tn, pb) > 1 { #invalidTileSpec } else {
-    smem = (tm * (tk + pa) + tk * (tn + pb)) * CU_F32_BYTES;
-    if smem > CU_SMEM_LIMIT_48K then #smemLimitExceeded else smem
+    smem = (tm * (tk + pa) + tk * (tn + pb)) * CU[#f32_bytes];
+    if smem > CU[#smem_limit_48k] then #smemLimitExceeded else smem
   }
 }
 
@@ -352,7 +340,7 @@ cu_emit_warp_reduce(spec: CuKernelSpec) -> Utf8String | CuEmitError {
     #smemLimitExceeded -> #smemLimitExceeded,
     _smem -> {
       bt = cu_int_str(spec.block_reduce_threads);
-      wpb = cu_int_str(spec.block_reduce_threads div CU_WARP_SIZE);
+      wpb = cu_int_str(spec.block_reduce_threads div CU[#warp_size]);
       "extern \"C\" __global__ void zed_warp_reduce_sum_f32(\n"
         ++ "    const float* __restrict__ in_vals, float* __restrict__ block_out,\n"
         ++ "    int n, ZedNanOrigin* nan_rec) {\n"
@@ -413,15 +401,15 @@ cu_bench_emit_batch_linear(n: int) -> int {
     loop i {
       initial acc = 0;
       while i < n;
-      tm = if i mod 2 == 0 then CU_BENCH_TILE_LG else CU_BENCH_TILE_SM;
+      tm = if i mod 2 == 0 then CU[#bench_tile_lg] else CU[#bench_tile_sm];
       spec = CuKernelSpec(
         tile_m: tm,
         tile_n: tm,
         tile_k: tm,
         pad_a: 1,
         pad_b: 1,
-        block_reduce_threads: CU_BENCH_REDUCE_THREADS,
-        enable_nan_origin: i mod CU_BENCH_NAN_PERIOD == 0,
+        block_reduce_threads: CU[#bench_reduce_threads],
+        enable_nan_origin: i mod CU[#bench_nan_period] == 0,
       );
       b = match cu_emit_tiled_gemm(spec) { #invalidTileSpec -> 0, #smemLimitExceeded -> 0, s -> s.byte_len };
       acc' = acc + b;

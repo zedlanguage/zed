@@ -3,110 +3,71 @@
 //! per-target datalayouts, and complete external declarations.
 
 // Target IDs (`1..=13`)
-local LLT_TGT_X86_AVX2 = 1;
-
-local LLT_TGT_X86_AVX512 = 2;
-
-local LLT_TGT_ARM64_NEON = 3;
-
-local LLT_TGT_ARM64_SVE = 4;
-
-local LLT_TGT_WASM_SIMD = 5;
-
-local LLT_TGT_WASM_SCALAR = 6;
-
-local LLT_TGT_MCU_CORTEX_M = 7;
-
-local LLT_TGT_MCU_RV32IM = 8;
-
-local LLT_TGT_HDL = 9;
-
-local LLT_TGT_CUDA = 10;
-
-local LLT_TGT_ROCM = 11;
-
-local LLT_TGT_METAL = 12;
-
-local LLT_TGT_VULKAN = 13;
+/// Total constant map for `mlir_llvm/llvm_text.zed`.
+local LLT = {
+  #tgt_x86_avx2 -> 1,
+  #tgt_x86_avx512 -> 2,
+  #tgt_arm64_neon -> 3,
+  #tgt_arm64_sve -> 4,
+  #tgt_wasm_simd -> 5,
+  #tgt_wasm_scalar -> 6,
+  #tgt_mcu_cortex_m -> 7,
+  #tgt_mcu_rv32im -> 8,
+  #tgt_hdl -> 9,
+  #tgt_cuda -> 10,
+  #tgt_rocm -> 11,
+  #tgt_metal -> 12,
+  #tgt_vulkan -> 13,
+  #op_const_i64 -> 1,
+  #op_const_f64 -> 2,
+  #op_add_i64 -> 3,
+  #op_sub_i64 -> 4,
+  #op_mul_i64 -> 5,
+  #op_div_i64 -> 6,
+  #op_add_f64 -> 7,
+  #op_mul_f64 -> 8,
+  #op_fma_f64 -> 9,
+  #op_select -> 10,
+  #op_ct_select -> 11,
+  #op_ct_wipe -> 12,
+  #op_scf_for -> 13,
+  #op_matmul_f64 -> 14,
+  #op_load_i64 -> 15,
+  #op_store_i64 -> 16,
+  #op_unsupported -> 17,
+  #ty_void -> 0,
+  #ty_i64 -> 1,
+  #ty_f64 -> 2,
+  #arity_0 -> 0,
+  #arity_1 -> 1,
+  #arity_2 -> 2,
+  #arity_3 -> 3,
+  #err_rejected -> -1,
+  #err_cryptosafe -> -2,
+  #err_blocker -> -3,
+  #i64_sign_shift -> 63,
+  #dec_base -> 10,
+  #ascii_zero -> 48,
+  #bench_op_mod -> 3,
+  #i64_min_sentinel -> -9223372036854775807,
+};
 
 // ZIR opcodes (`1..=17`)
-local LLT_OP_CONST_I64 = 1;
-
-local LLT_OP_CONST_F64 = 2;
-
-local LLT_OP_ADD_I64 = 3;
-
-local LLT_OP_SUB_I64 = 4;
-
-local LLT_OP_MUL_I64 = 5;
-
-local LLT_OP_DIV_I64 = 6;
-
-local LLT_OP_ADD_F64 = 7;
-
-local LLT_OP_MUL_F64 = 8;
-
-local LLT_OP_FMA_F64 = 9;
-
-local LLT_OP_SELECT = 10;
-
-local LLT_OP_CT_SELECT = 11;
-
-local LLT_OP_CT_WIPE = 12;
-
-local LLT_OP_SCF_FOR = 13;
-
-local LLT_OP_MATMUL_F64 = 14;
-
-local LLT_OP_LOAD_I64 = 15;
-
-local LLT_OP_STORE_I64 = 16;
-
-local LLT_OP_UNSUPPORTED = 17;
 
 // Value type tags, arities, validation error codes & formatting constants
-local LLT_TY_VOID = 0;
-
-local LLT_TY_I64 = 1;
-
-local LLT_TY_F64 = 2;
-
-local LLT_ARITY_0 = 0;
-
-local LLT_ARITY_1 = 1;
-
-local LLT_ARITY_2 = 2;
-
-local LLT_ARITY_3 = 3;
-
-local LLT_ERR_REJECTED = -1;
-
-local LLT_ERR_CRYPTOSAFE = -2;
-
-local LLT_ERR_BLOCKER = -3;
-
-local LLT_I64_SIGN_SHIFT = 63;
-
-local LLT_DEC_BASE = 10;
-
-local LLT_ASCII_ZERO = 48;
-
-local LLT_BENCH_OP_MOD = 3;
 
 local lt_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-local LLT_I64_MIN_SENTINEL = -9223372036854775807;
-
 local lt_int_str(val: int) -> Utf8String {
-  if val == 0 { "0" } else if val < LLT_I64_MIN_SENTINEL { "-9223372036854775808" } else {
+  if val == 0 { "0" } else if val < LLT[#i64_min_sentinel] { "-9223372036854775808" } else {
     neg = val < 0;
     digits = loop {
       initial cur = if neg then -val else val;
       initial .out: Utf8String = "";
       while cur > 0;
-      d = cur mod LLT_DEC_BASE;
-      cur' = cur div LLT_DEC_BASE;
-      out' = from_codepoint(LLT_ASCII_ZERO + d) ++ out;
+      d = cur mod LLT[#dec_base];
+      cur' = cur div LLT[#dec_base];
+      out' = from_codepoint(LLT[#ascii_zero] + d) ++ out;
     }.out;
     if neg then "-" ++ digits else digits
   }
@@ -135,53 +96,53 @@ local lt_join_balanced(lines: Vec(Utf8String)) -> Utf8String {
   }
 }
 
-local lt_cryptosafe_target_ok(t: int) -> bool = t >= LLT_TGT_X86_AVX2 && t <= LLT_TGT_WASM_SCALAR
-  || t == LLT_TGT_MCU_RV32IM;
+local lt_cryptosafe_target_ok(t: int) -> bool = t >= LLT[#tgt_x86_avx2] && t <= LLT[#tgt_wasm_scalar]
+  || t == LLT[#tgt_mcu_rv32im];
 
-local lt_op_is_float(op: int) -> bool = op == LLT_OP_CONST_F64
-  || op >= LLT_OP_ADD_F64 && op <= LLT_OP_FMA_F64
-  || op == LLT_OP_MATMUL_F64;
+local lt_op_is_float(op: int) -> bool = op == LLT[#op_const_f64]
+  || op >= LLT[#op_add_f64] && op <= LLT[#op_fma_f64]
+  || op == LLT[#op_matmul_f64];
 
-local lt_op_arity(op: int) -> int = if op == LLT_OP_CONST_I64
-  || op == LLT_OP_CONST_F64
-  || op == LLT_OP_MATMUL_F64 { LLT_ARITY_0 } else if op == LLT_OP_CT_WIPE
-  || op == LLT_OP_SCF_FOR
-  || op == LLT_OP_LOAD_I64 { LLT_ARITY_1 } else if op >= LLT_OP_FMA_F64 && op <= LLT_OP_CT_SELECT {
-  LLT_ARITY_3
-} else { LLT_ARITY_2 };
+local lt_op_arity(op: int) -> int = if op == LLT[#op_const_i64]
+  || op == LLT[#op_const_f64]
+  || op == LLT[#op_matmul_f64] { LLT[#arity_0] } else if op == LLT[#op_ct_wipe]
+  || op == LLT[#op_scf_for]
+  || op == LLT[#op_load_i64] { LLT[#arity_1] } else if op >= LLT[#op_fma_f64] && op <= LLT[#op_ct_select] {
+  LLT[#arity_3]
+} else { LLT[#arity_2] };
 
-local lt_op_result_ty(op: int) -> int = if op == LLT_OP_MATMUL_F64
-  || op == LLT_OP_STORE_I64
-  || op == LLT_OP_UNSUPPORTED { LLT_TY_VOID } else if op == LLT_OP_CONST_F64
-  || op >= LLT_OP_ADD_F64 && op <= LLT_OP_FMA_F64 { LLT_TY_F64 } else { LLT_TY_I64 };
+local lt_op_result_ty(op: int) -> int = if op == LLT[#op_matmul_f64]
+  || op == LLT[#op_store_i64]
+  || op == LLT[#op_unsupported] { LLT[#ty_void] } else if op == LLT[#op_const_f64]
+  || op >= LLT[#op_add_f64] && op <= LLT[#op_fma_f64] { LLT[#ty_f64] } else { LLT[#ty_i64] };
 
-local lt_op_operand_ty(op: int) -> int = if op >= LLT_OP_ADD_F64 && op <= LLT_OP_FMA_F64 { LLT_TY_F64 } else {
-  LLT_TY_I64
-};
+local lt_op_operand_ty(op: int) -> int = if op >= LLT[#op_add_f64] && op <= LLT[#op_fma_f64] {
+  LLT[#ty_f64]
+} else { LLT[#ty_i64] };
 
-local lt_target_triple_str(tid: int) -> Utf8String = if tid == LLT_TGT_X86_AVX2 || tid == LLT_TGT_X86_AVX512 {
-  "x86_64-unknown-linux-gnu"
-} else if tid == LLT_TGT_ARM64_NEON || tid == LLT_TGT_ARM64_SVE { "aarch64-unknown-linux-gnu" } else if tid
-  == LLT_TGT_WASM_SIMD
-  || tid == LLT_TGT_WASM_SCALAR { "wasm32-unknown-wasi" } else if tid == LLT_TGT_MCU_CORTEX_M {
+local lt_target_triple_str(tid: int) -> Utf8String = if tid == LLT[#tgt_x86_avx2]
+  || tid == LLT[#tgt_x86_avx512] { "x86_64-unknown-linux-gnu" } else if tid == LLT[#tgt_arm64_neon]
+  || tid == LLT[#tgt_arm64_sve] { "aarch64-unknown-linux-gnu" } else if tid == LLT[#tgt_wasm_simd]
+  || tid == LLT[#tgt_wasm_scalar] { "wasm32-unknown-wasi" } else if tid == LLT[#tgt_mcu_cortex_m] {
   "thumbv7em-none-eabi"
-} else if tid == LLT_TGT_MCU_RV32IM { "riscv32-unknown-none-elf" } else if tid == LLT_TGT_HDL {
+} else if tid == LLT[#tgt_mcu_rv32im] { "riscv32-unknown-none-elf" } else if tid == LLT[#tgt_hdl] {
   "firrtl-unknown-hdl"
-} else if tid == LLT_TGT_CUDA { "nvptx64-nvidia-cuda" } else if tid == LLT_TGT_ROCM {
+} else if tid == LLT[#tgt_cuda] { "nvptx64-nvidia-cuda" } else if tid == LLT[#tgt_rocm] {
   "amdgcn-amd-amdhsa"
-} else if tid == LLT_TGT_METAL { "air64-apple-metal" } else { "spirv64-unknown-vulkan" };
+} else if tid == LLT[#tgt_metal] { "air64-apple-metal" } else { "spirv64-unknown-vulkan" };
 
 /// Return LLVM `target datalayout` string for target IDs `1..=13` (excluding HDL target `9`).
-mlir_target_datalayout_str(tid: int) -> Utf8String = if tid == LLT_TGT_X86_AVX2 || tid == LLT_TGT_X86_AVX512 {
+mlir_target_datalayout_str(tid: int) -> Utf8String = if tid == LLT[#tgt_x86_avx2]
+  || tid == LLT[#tgt_x86_avx512] {
   "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
-} else if tid == LLT_TGT_ARM64_NEON || tid == LLT_TGT_ARM64_SVE {
+} else if tid == LLT[#tgt_arm64_neon] || tid == LLT[#tgt_arm64_sve] {
   "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
-} else if tid == LLT_TGT_WASM_SIMD || tid == LLT_TGT_WASM_SCALAR || tid == LLT_TGT_MCU_RV32IM {
+} else if tid == LLT[#tgt_wasm_simd] || tid == LLT[#tgt_wasm_scalar] || tid == LLT[#tgt_mcu_rv32im] {
   "e-m:e-p:32:32-i64:64-n32:64-S128"
-} else if tid == LLT_TGT_MCU_CORTEX_M { "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64" } else if tid
-  == LLT_TGT_CUDA { "e-i64:64-i128:128-v16:16-v32:32-n16:32:64" } else if tid == LLT_TGT_ROCM {
+} else if tid == LLT[#tgt_mcu_cortex_m] { "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64" } else if tid
+  == LLT[#tgt_cuda] { "e-i64:64-i128:128-v16:16-v32:32-n16:32:64" } else if tid == LLT[#tgt_rocm] {
   "e-p:64:64-p1:64:64-p3:32:32-i64:64-v16:16-v32:32-n32:64"
-} else if tid == LLT_TGT_METAL { "e-p:64:64:64-i64:64-f32:32-v16:16-v32:32-n8:16:32:64" } else {
+} else if tid == LLT[#tgt_metal] { "e-p:64:64:64-i64:64-f32:32-v16:16-v32:32-n8:16:32:64" } else {
   "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024"
 };
 
@@ -195,12 +156,12 @@ local lt_validate_zir_ops(
   aux: Vec(int),
 ) -> int {
   n = ops.len;
-  min_i64 = -shl(1, LLT_I64_SIGN_SHIFT);
-  max_i64 = shl(1, LLT_I64_SIGN_SHIFT) - 1;
-  if target_id < LLT_TGT_X86_AVX2 || target_id > LLT_TGT_VULKAN || target_id == LLT_TGT_HDL {
-    LLT_ERR_BLOCKER
-  } else if n <= 0 || a0.len != n || a1.len != n || aux.len != n { LLT_ERR_REJECTED } else if cryptosafe
-    && (approx_mode || !lt_cryptosafe_target_ok(target_id)) { LLT_ERR_CRYPTOSAFE } else {
+  min_i64 = -shl(1, LLT[#i64_sign_shift]);
+  max_i64 = shl(1, LLT[#i64_sign_shift]) - 1;
+  if target_id < LLT[#tgt_x86_avx2] || target_id > LLT[#tgt_vulkan] || target_id == LLT[#tgt_hdl] {
+    LLT[#err_blocker]
+  } else if n <= 0 || a0.len != n || a1.len != n || aux.len != n { LLT[#err_rejected] } else if cryptosafe
+    && (approx_mode || !lt_cryptosafe_target_ok(target_id)) { LLT[#err_cryptosafe] } else {
     chk = loop i {
       while i < n;
       initial .err = 0;
@@ -210,29 +171,30 @@ local lt_validate_zir_ops(
       av = lt_get(aux, i, 0);
       ar = lt_op_arity(op);
       want_ty = lt_op_operand_ty(op);
-      want_ty2 = if op == LLT_OP_FMA_F64 then LLT_TY_F64 else LLT_TY_I64;
-      bad_const = (op == LLT_OP_CONST_I64 || op == LLT_OP_CONST_F64) && (av < min_i64 || av > max_i64);
-      bad_op = op < LLT_OP_CONST_I64
-        || op > LLT_OP_UNSUPPORTED
-        || op == LLT_OP_SCF_FOR && (av < 0 || av > max_i64)
+      want_ty2 = if op == LLT[#op_fma_f64] then LLT[#ty_f64] else LLT[#ty_i64];
+      bad_const = (op == LLT[#op_const_i64] || op == LLT[#op_const_f64]) && (av < min_i64 || av > max_i64);
+      bad_op = op < LLT[#op_const_i64]
+        || op > LLT[#op_unsupported]
+        || op == LLT[#op_scf_for] && (av < 0 || av > max_i64)
         || bad_const;
-      bad_r0 = ar >= LLT_ARITY_1 && (x0 < 0 || x0 >= i || lt_op_result_ty(lt_get(ops, x0, 0)) != want_ty);
-      bad_r1 = ar >= LLT_ARITY_2 && (x1 < 0 || x1 >= i || lt_op_result_ty(lt_get(ops, x1, 0)) != want_ty);
-      bad_r2 = ar >= LLT_ARITY_3 && (av < 0 || av >= i || lt_op_result_ty(lt_get(ops, av, 0)) != want_ty2);
+      bad_r0 = ar >= LLT[#arity_1] && (x0 < 0 || x0 >= i || lt_op_result_ty(lt_get(ops, x0, 0)) != want_ty);
+      bad_r1 = ar >= LLT[#arity_2] && (x1 < 0 || x1 >= i || lt_op_result_ty(lt_get(ops, x1, 0)) != want_ty);
+      bad_r2 = ar >= LLT[#arity_3] && (av < 0 || av >= i || lt_op_result_ty(lt_get(ops, av, 0)) != want_ty2);
       cs_bad = cryptosafe
         && (lt_op_is_float(op)
-          || op == LLT_OP_DIV_I64
-          || op == LLT_OP_SELECT
-          || op == LLT_OP_LOAD_I64
-          || op == LLT_OP_STORE_I64);
-      no_fpu = (target_id == LLT_TGT_MCU_CORTEX_M || target_id == LLT_TGT_MCU_RV32IM) && lt_op_is_float(op);
-      metal_strict = target_id == LLT_TGT_METAL && !approx_mode && lt_op_is_float(op);
+          || op == LLT[#op_div_i64]
+          || op == LLT[#op_select]
+          || op == LLT[#op_load_i64]
+          || op == LLT[#op_store_i64]);
+      no_fpu = (target_id == LLT[#tgt_mcu_cortex_m] || target_id == LLT[#tgt_mcu_rv32im])
+        && lt_op_is_float(op);
+      metal_strict = target_id == LLT[#tgt_metal] && !approx_mode && lt_op_is_float(op);
       err' = if err != 0 then err else if bad_op
         || bad_r0
         || bad_r1
-        || bad_r2 then LLT_ERR_REJECTED else if cs_bad then LLT_ERR_CRYPTOSAFE else if no_fpu
+        || bad_r2 then LLT[#err_rejected] else if cs_bad then LLT[#err_cryptosafe] else if no_fpu
         || metal_strict
-        || op == LLT_OP_UNSUPPORTED then LLT_ERR_BLOCKER else 0;
+        || op == LLT[#op_unsupported] then LLT[#err_blocker] else 0;
     }.err;
     if chk == 0 then n else chk
   }
@@ -304,15 +266,15 @@ local llvm_emit_fp_op(
   av: int,
   fm: Utf8String,
   ozaki: bool,
-) -> Utf8String = if op == LLT_OP_CONST_F64 {
+) -> Utf8String = if op == LLT[#op_const_f64] {
   if ozaki { "  " ++ dst ++ " = call i64 @zed.ozaki2.const_f64(i64 " ++ lt_int_str(av) ++ ")\n" } else {
     "  " ++ dst ++ " = fadd " ++ fm ++ "double 0.0, " ++ lt_int_str(av) ++ ".0\n"
   }
-} else if op == LLT_OP_ADD_F64 {
+} else if op == LLT[#op_add_f64] {
   if ozaki { "  " ++ dst ++ " = call i64 @zed.ozaki2.add_f64(i64 " ++ s0 ++ ", i64 " ++ s1 ++ ")\n" } else {
     "  " ++ dst ++ " = fadd " ++ fm ++ "double " ++ s0 ++ ", " ++ s1 ++ "\n"
   }
-} else if op == LLT_OP_MUL_F64 {
+} else if op == LLT[#op_mul_f64] {
   if ozaki { "  " ++ dst ++ " = call i64 @zed.ozaki2.mul_f64(i64 " ++ s0 ++ ", i64 " ++ s1 ++ ")\n" } else {
     "  " ++ dst ++ " = fmul " ++ fm ++ "double " ++ s0 ++ ", " ++ s1 ++ "\n"
   }
@@ -349,15 +311,14 @@ local llvm_emit_one_op(
   s1 = "%t" ++ lt_int_str(x1);
   s2 = "%t" ++ lt_int_str(av);
   fm = if approx_mode then "contract afn " else "";
-  if op == LLT_OP_CONST_I64 { "  " ++ dst ++ " = add i64 0, " ++ lt_int_str(av) ++ "\n" } else if op
-    == LLT_OP_CONST_F64
-    || op >= LLT_OP_ADD_F64 && op <= LLT_OP_FMA_F64 {
-    llvm_emit_fp_op(op, dst, s0, s1, s2, av, fm, target_id == LLT_TGT_METAL)
-  } else if op == LLT_OP_ADD_I64 { lt_emit_ovf_op(id_s, dst, "sadd", s0, s1) } else if op == LLT_OP_SUB_I64 {
-    lt_emit_ovf_op(id_s, dst, "ssub", s0, s1)
-  } else if op == LLT_OP_MUL_I64 { lt_emit_ovf_op(id_s, dst, "smul", s0, s1) } else if op == LLT_OP_DIV_I64 {
-    lt_emit_div_euclid(id_s, dst, s0, s1)
-  } else if op == LLT_OP_SELECT {
+  if op == LLT[#op_const_i64] { "  " ++ dst ++ " = add i64 0, " ++ lt_int_str(av) ++ "\n" } else if op
+    == LLT[#op_const_f64]
+    || op >= LLT[#op_add_f64] && op <= LLT[#op_fma_f64] {
+    llvm_emit_fp_op(op, dst, s0, s1, s2, av, fm, target_id == LLT[#tgt_metal])
+  } else if op == LLT[#op_add_i64] { lt_emit_ovf_op(id_s, dst, "sadd", s0, s1) } else if op
+    == LLT[#op_sub_i64] { lt_emit_ovf_op(id_s, dst, "ssub", s0, s1) } else if op == LLT[#op_mul_i64] {
+    lt_emit_ovf_op(id_s, dst, "smul", s0, s1)
+  } else if op == LLT[#op_div_i64] { lt_emit_div_euclid(id_s, dst, s0, s1) } else if op == LLT[#op_select] {
     "  %c"
       ++ id_s
       ++ " = icmp ne i64 "
@@ -371,7 +332,7 @@ local llvm_emit_one_op(
       ++ ", i64 "
       ++ s1
       ++ "\n"
-  } else if op == LLT_OP_CT_SELECT {
+  } else if op == LLT[#op_ct_select] {
     "  "
       ++ dst
       ++ " = call i64 @zed.ct.select.spectre_guard(i64 "
@@ -381,15 +342,15 @@ local llvm_emit_one_op(
       ++ ", i64 "
       ++ s1
       ++ ")\n"
-  } else if op == LLT_OP_CT_WIPE {
+  } else if op == LLT[#op_ct_wipe] {
     "  " ++ dst ++ " = call i64 @zed.ct.wipe.barrier(i64 " ++ s0 ++ ")\n"
-  } else if op == LLT_OP_SCF_FOR {
+  } else if op == LLT[#op_scf_for] {
     "  " ++ dst ++ " = call i64 @zed.scf.for_i64(i64 " ++ s0 ++ ", i64 " ++ lt_int_str(av) ++ ")\n"
-  } else if op == LLT_OP_MATMUL_F64 {
-    if target_id == LLT_TGT_METAL { "  call void @zed.ozaki2.matmul_f64()\n" } else {
+  } else if op == LLT[#op_matmul_f64] {
+    if target_id == LLT[#tgt_metal] { "  call void @zed.ozaki2.matmul_f64()\n" } else {
       "  call void @zed.linalg.matmul_f64()\n"
     }
-  } else if op == LLT_OP_LOAD_I64 {
+  } else if op == LLT[#op_load_i64] {
     "  %ptr"
       ++ id_s
       ++ " = getelementptr inbounds i64, ptr %buf, i64 "
@@ -434,13 +395,13 @@ llvm_emit_module_text(
   aux: Vec(int),
 ) -> Utf8String | #loweringRejected | #cryptosafeViolation | #targetBlocker {
   ok = lt_validate_zir_ops(target_id, approx_mode, cryptosafe, ops, a0, a1, aux);
-  if ok == LLT_ERR_REJECTED { #loweringRejected } else if ok == LLT_ERR_CRYPTOSAFE {
+  if ok == LLT[#err_rejected] { #loweringRejected } else if ok == LLT[#err_cryptosafe] {
     #cryptosafeViolation
-  } else if ok == LLT_ERR_BLOCKER { #targetBlocker } else {
+  } else if ok == LLT[#err_blocker] { #targetBlocker } else {
     last_ty = lt_op_result_ty(lt_get(ops, ok - 1, 0));
-    is_gpu = target_id >= LLT_TGT_CUDA;
-    ret_sig = if is_gpu || last_ty == LLT_TY_VOID then "void" else if last_ty
-      == LLT_TY_F64 then "double" else "i64";
+    is_gpu = target_id >= LLT[#tgt_cuda];
+    ret_sig = if is_gpu || last_ty == LLT[#ty_void] then "void" else if last_ty
+      == LLT[#ty_f64] then "double" else "i64";
     hdr = "target datalayout = \""
       ++ mlir_target_datalayout_str(target_id)
       ++ "\"\ntarget triple = \""
@@ -455,7 +416,7 @@ llvm_emit_module_text(
       initial .out: Vec(Utf8String) = [hdr];
       line = llvm_emit_one_op(
         i,
-        lt_get(ops, i, LLT_OP_CONST_I64),
+        lt_get(ops, i, LLT[#op_const_i64]),
         lt_get(a0, i, 0),
         lt_get(a1, i, 0),
         lt_get(aux, i, 0),
@@ -464,8 +425,8 @@ llvm_emit_module_text(
       );
       out' = out.push(line);
     }.out;
-    ret_line = if is_gpu || last_ty == LLT_TY_VOID then "  ret void\n" else if last_ty
-      == LLT_TY_F64 then "  ret double %t" ++ lt_int_str(ok - 1) ++ "\n" else "  ret i64 %t"
+    ret_line = if is_gpu || last_ty == LLT[#ty_void] then "  ret void\n" else if last_ty
+      == LLT[#ty_f64] then "  ret double %t" ++ lt_int_str(ok - 1) ++ "\n" else "  ret i64 %t"
       ++ lt_int_str(ok - 1)
       ++ "\n";
     trap_blk = "zed_trap:\n  call void @llvm.trap()\n  unreachable\n}\n";
@@ -481,17 +442,17 @@ llvm_bench_emit_text_linear(n: int) -> Utf8String {
     initial .a0: Vec(int) = [];
     initial .a1: Vec(int) = [];
     initial .aux: Vec(int) = [];
-    op = if i < 2 then LLT_OP_CONST_I64 else if i mod LLT_BENCH_OP_MOD == 0 then LLT_OP_ADD_I64 else if i
-      mod LLT_BENCH_OP_MOD
-      == 1 then LLT_OP_MUL_I64 else LLT_OP_CT_SELECT;
+    op = if i < 2 then LLT[#op_const_i64] else if i mod LLT[#bench_op_mod]
+      == 0 then LLT[#op_add_i64] else if i mod LLT[#bench_op_mod]
+      == 1 then LLT[#op_mul_i64] else LLT[#op_ct_select];
     x0 = if i < 2 then 0 else i - 1;
     x1 = if i < 2 then 0 else i - 2;
-    av = if op == LLT_OP_CT_SELECT then i - 1 else i + 1;
+    av = if op == LLT[#op_ct_select] then i - 1 else i + 1;
     ops' = ops.push(op);
     a0' = a0.push(x0);
     a1' = a1.push(x1);
     aux' = aux.push(av);
   };
-  llvm_emit_module_text(LLT_TGT_X86_AVX512, false, true, built.ops, built.a0, built.a1, built.aux)
+  llvm_emit_module_text(LLT[#tgt_x86_avx512], false, true, built.ops, built.a0, built.a1, built.aux)
     else #loweringRejected -> "", #cryptosafeViolation -> "", #targetBlocker -> ""
 }

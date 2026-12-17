@@ -8,30 +8,33 @@ local gv_get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
 
 local gv_is_non_finite(x: f64) -> bool = x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0;
 
-local GV_IEEE_QNAN_BITS = 9221120237041090560;
-
-local GV_IEEE_POS_INF_BITS = 9218868437227405312;
-
-local GV_IEEE_SIGN_SHIFT = 63;
-
-local GV_IEEE_MANT_BITS = 52;
-
-local GV_IEEE_EXP_BIAS = 1023;
-
-local GV_IEEE_MIN_EXP = -1022;
-
-local GV_POW2_STEP = 16;
+/// Total constant map for `gpu_verify.zed`.
+local GV = {
+  #ieee_qnan_bits -> 9221120237041090560,
+  #ieee_pos_inf_bits -> 9218868437227405312,
+  #ieee_sign_shift -> 63,
+  #ieee_mant_bits -> 52,
+  #ieee_exp_bias -> 1023,
+  #ieee_min_exp -> -1022,
+  #pow2_step -> 16,
+  #accum_fixed_bits -> 64,
+  #accum_int8_bits -> 31,
+  #accum_fp_bits -> 24,
+  #digest_sku_mul -> 1009,
+  #digest_alpha_mul -> 131,
+  #digest_dev_mul -> 17,
+};
 
 local GV_POW2_16 = 65536.0;
 
 local GV_POW2_NEG16 = 0.0000152587890625;
 
-local gv_f64_to_bits(x: f64) -> int = if x != x { GV_IEEE_QNAN_BITS } else if x == 1.0 / 0.0 {
-  GV_IEEE_POS_INF_BITS
-} else if x == -1.0 / 0.0 { bitOr(shl(1, GV_IEEE_SIGN_SHIFT), GV_IEEE_POS_INF_BITS) } else if x == 0.0 {
-  if 1.0 / x < 0.0 then shl(1, GV_IEEE_SIGN_SHIFT) else 0
+local gv_f64_to_bits(x: f64) -> int = if x != x { GV[#ieee_qnan_bits] } else if x == 1.0 / 0.0 {
+  GV[#ieee_pos_inf_bits]
+} else if x == -1.0 / 0.0 { bitOr(shl(1, GV[#ieee_sign_shift]), GV[#ieee_pos_inf_bits]) } else if x == 0.0 {
+  if 1.0 / x < 0.0 then shl(1, GV[#ieee_sign_shift]) else 0
 } else {
-  sign_bit = if x < 0.0 then shl(1, GV_IEEE_SIGN_SHIFT) else 0;
+  sign_bit = if x < 0.0 then shl(1, GV[#ieee_sign_shift]) else 0;
   ax = if x < 0.0 then -x else x;
   norm = loop {
     initial .v = ax;
@@ -39,31 +42,31 @@ local gv_f64_to_bits(x: f64) -> int = if x != x { GV_IEEE_QNAN_BITS } else if x 
     while v >= 2.0;
     big = v >= GV_POW2_16;
     v' = if big then v * GV_POW2_NEG16 else v * 0.5;
-    e' = if big then e + GV_POW2_STEP else e + 1;
+    e' = if big then e + GV[#pow2_step] else e + 1;
   };
   norm2 = loop {
     initial .v = norm.v;
     initial .e = norm.e;
-    while v < 1.0 && e > GV_IEEE_MIN_EXP;
-    tiny = v < GV_POW2_NEG16 && e - GV_POW2_STEP >= GV_IEEE_MIN_EXP;
+    while v < 1.0 && e > GV[#ieee_min_exp];
+    tiny = v < GV_POW2_NEG16 && e - GV[#pow2_step] >= GV[#ieee_min_exp];
     v' = if tiny then v * GV_POW2_16 else v * 2.0;
-    e' = if tiny then e - GV_POW2_STEP else e - 1;
+    e' = if tiny then e - GV[#pow2_step] else e - 1;
   };
   is_sub = norm2.v < 1.0;
-  biased = if is_sub then 0 else norm2.e + GV_IEEE_EXP_BIAS;
+  biased = if is_sub then 0 else norm2.e + GV[#ieee_exp_bias];
   f0 = if is_sub then norm2.v else norm2.v - 1.0;
   mant = loop {
     initial k = 0;
     initial frac = f0;
     initial .acc = 0;
-    while k < GV_IEEE_MANT_BITS;
+    while k < GV[#ieee_mant_bits];
     d = frac * 2.0;
     b = if d >= 1.0 then 1 else 0;
     acc' = acc * 2 + b;
     frac' = if b == 1 then d - 1.0 else d;
     k' = k + 1;
   }.acc;
-  bitOr(sign_bit, bitOr(shl(biased, GV_IEEE_MANT_BITS), mant))
+  bitOr(sign_bit, bitOr(shl(biased, GV[#ieee_mant_bits]), mant))
 };
 
 // --- Pre-Emission GPU Verification Config & Policy --- target_sku: 1=Blackwell_SM100, 2=Hopper_SM90,
@@ -98,24 +101,10 @@ type GpuVerifyError = #targetBlocker
 
 local gv_valid_devices(d: int) -> bool = d is int[1, 2, 4, 8];
 
-/// Verifies hardware accumulator bit-width across all 5 SKUs and 4 Ozaki alphabets (`64` Fixed, `31` INT8,
-/// `24` Blackwell/CDNA4 FP8/FP4); blocks FP6 and Hopper/Metal FP8/FP4 (`#targetBlocker`).
-local GV_ACCUM_FIXED_BITS = 64;
-
-local GV_ACCUM_INT8_BITS = 31;
-
-local GV_ACCUM_FP_BITS = 24;
-
-local GV_DIGEST_SKU_MUL = 1009;
-
-local GV_DIGEST_ALPHA_MUL = 131;
-
-local GV_DIGEST_DEV_MUL = 17;
-
 gpu_verify_sku_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker = if !(sku_id is int[1..=5])
   || !(alphabet_id is int[0..=2, 4]) { #targetBlocker } else if alphabet_id == 0 {
-  GV_ACCUM_FIXED_BITS
-} else if alphabet_id == 1 { GV_ACCUM_INT8_BITS } else if sku_id is int[1, 3] { GV_ACCUM_FP_BITS } else {
+  GV[#accum_fixed_bits]
+} else if alphabet_id == 1 { GV[#accum_int8_bits] } else if sku_id is int[1, 3] { GV[#accum_fp_bits] } else {
   #targetBlocker
 };
 
@@ -137,9 +126,9 @@ gpu_verify_pre_emission_check(cfg: GpuVerifyConfig) -> GpuVerifyVerdict | GpuVer
   match gpu_verify_sku_accum_bits(cfg.target_sku, cfg.alphabet_id) {
     #targetBlocker -> #targetBlocker,
     acc_bits -> {
-      dg = cfg.target_sku * GV_DIGEST_SKU_MUL
-        + cfg.alphabet_id * GV_DIGEST_ALPHA_MUL
-        + cfg.num_devices * GV_DIGEST_DEV_MUL
+      dg = cfg.target_sku * GV[#digest_sku_mul]
+        + cfg.alphabet_id * GV[#digest_alpha_mul]
+        + cfg.num_devices * GV[#digest_dev_mul]
         + acc_bits;
       GpuVerifyVerdict(
         admitted: true,

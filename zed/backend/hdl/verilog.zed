@@ -3,89 +3,51 @@
 //! O(V + E) latch-free `always_comb`/`always @(*)` and synchronous `always_ff` emission with zero `#delay`
 //! statements.
 
-local HV_DIALECT_SV2012 = 0;
-
-local HV_DIALECT_V2001 = 1;
-
-local HV_P7_LEN = 7;
-
-local HV_BYTE_BITS = 8;
-
-local HV_BYTE_MASK = 255;
-
-local HV_DEC_BASE = 10;
-
-local HV_U32_BITS = 32;
-
-local HV_U32_MASK = 4294967295;
-
-local HV_SLOTS_PER_NODE = 3;
-
-local HV_INDENT_2 = 2;
-
-local HV_INDENT_4 = 4;
-
-local HV_INDENT_6 = 6;
-
-local HV_CH_LF = 10;
-
-local HV_CH_SP = 32;
-
-local HV_CH_AMP = 38;
-
-local HV_CH_APOS = 39;
-
-local HV_CH_LPAREN = 40;
-
-local HV_CH_RPAREN = 41;
-
-local HV_CH_STAR = 42;
-
-local HV_CH_PLUS = 43;
-
-local HV_CH_COMMA = 44;
-
-local HV_CH_MINUS = 45;
-
-local HV_CH_ZERO = 48;
-
-local HV_CH_COLON = 58;
-
-local HV_CH_SEMI = 59;
-
-local HV_CH_LT = 60;
-
-local HV_CH_EQ = 61;
-
-local HV_CH_GT = 62;
-
-local HV_CH_QMARK = 63;
-
-local HV_CH_LBRACK = 91;
-
-local HV_CH_RBRACK = 93;
-
-local HV_CH_CARET = 94;
-
-local HV_CH_USCORE = 95;
-
-local HV_CH_D = 100;
-
-local HV_CH_F = 102;
-
-local HV_CH_I = 105;
-
-local HV_CH_N = 110;
-
-local HV_CH_O = 111;
-
-local HV_CH_S = 115;
-
-local HV_CH_T = 116;
-
-local HV_CH_U = 117;
-
-local HV_CH_PIPE = 124;
+/// Total constant map for `hdl/verilog.zed`.
+local HV = {
+  #dialect_sv2012 -> 0,
+  #dialect_v2001 -> 1,
+  #p7_len -> 7,
+  #byte_bits -> 8,
+  #byte_mask -> 255,
+  #dec_base -> 10,
+  #u32_bits -> 32,
+  #u32_mask -> 4294967295,
+  #slots_per_node -> 3,
+  #indent_2 -> 2,
+  #indent_4 -> 4,
+  #indent_6 -> 6,
+  #ch_lf -> 10,
+  #ch_sp -> 32,
+  #ch_amp -> 38,
+  #ch_apos -> 39,
+  #ch_lparen -> 40,
+  #ch_rparen -> 41,
+  #ch_star -> 42,
+  #ch_plus -> 43,
+  #ch_comma -> 44,
+  #ch_minus -> 45,
+  #ch_zero -> 48,
+  #ch_colon -> 58,
+  #ch_semi -> 59,
+  #ch_lt -> 60,
+  #ch_eq -> 61,
+  #ch_gt -> 62,
+  #ch_qmark -> 63,
+  #ch_lbrack -> 91,
+  #ch_rbrack -> 93,
+  #ch_caret -> 94,
+  #ch_uscore -> 95,
+  #ch_d -> 100,
+  #ch_f -> 102,
+  #ch_i -> 105,
+  #ch_n -> 110,
+  #ch_o -> 111,
+  #ch_s -> 115,
+  #ch_t -> 116,
+  #ch_u -> 117,
+  #ch_pipe -> 124,
+};
 
 local HV_P7_PIPE_E = 111460398164336;  // "pipe_e"
 
@@ -141,28 +103,28 @@ local HV_P7_SEQ_HDR = [
 ];
 
 // "end else begin\n"
-local HV_P7_ELSE_BEGIN = [32488803912674917, 31078140241649765, HV_CH_LF];
+local HV_P7_ELSE_BEGIN = [32488803912674917, 31078140241649765, HV[#ch_lf]];
 
 /// Dialect tag for SystemVerilog-2012 (`0`).
-HDL_DIALECT_SV2012() -> int = HV_DIALECT_SV2012;
+HDL_DIALECT_SV2012() -> int = HV[#dialect_sv2012];
 
 /// Dialect tag for Verilog-2001 (`1`).
-HDL_DIALECT_V2001() -> int = HV_DIALECT_V2001;
+HDL_DIALECT_V2001() -> int = HV[#dialect_v2001];
 
 local hdl_v_p7(buf: [int], word: int) -> [int] = loop {
   initial i = 0;
   initial cur = word;
   initial .out = buf;
   initial done = false;
-  while i < HV_P7_LEN && !done;
-  b = bitAnd(cur, HV_BYTE_MASK);
+  while i < HV[#p7_len] && !done;
+  b = bitAnd(cur, HV[#byte_mask]);
   if b == 0 {
     done' = true;
   } else {
     done' = false;
     out' = out.push(b);
   };
-  cur' = shr(cur, HV_BYTE_BITS);
+  cur' = shr(cur, HV[#byte_bits]);
   i' = i + 1;
 }.out;
 
@@ -174,82 +136,86 @@ local hdl_v_p7s(buf: [int], ws: [int]) -> [int] = loop {
   i' = i + 1;
 }.out;
 
-local hdl_v_uint(buf: [int], val: int) -> [int] = if val <= 0 { buf.push(HV_CH_ZERO) } else {
+local hdl_v_uint(buf: [int], val: int) -> [int] = if val <= 0 { buf.push(HV[#ch_zero]) } else {
   rev = loop {
     initial rem = val;
     initial .ds = hdl_empty_ints();
     while rem > 0;
-    ds' = ds.push(HV_CH_ZERO + rem mod HV_DEC_BASE);
-    rem' = rem div HV_DEC_BASE;
+    ds' = ds.push(HV[#ch_zero] + rem mod HV[#dec_base]);
+    rem' = rem div HV[#dec_base];
   }.ds;
   loop {
     initial i = rev.len - 1;
     initial .out = buf;
     while i >= 0;
-    out' = out.push(hdl_get_i(rev, i, HV_CH_ZERO));
+    out' = out.push(hdl_get_i(rev, i, HV[#ch_zero]));
     i' = i - 1;
   }.out
 };
 
 /// Mask `val` to unsigned bit-width `w` (fast unboxed <= 32b; exact BigInt up to 128b).
-hdl_mask_u(val: int, w: int) -> int = if w <= 0 then 0 else if w < HV_U32_BITS then bitAnd(
+hdl_mask_u(val: int, w: int) -> int = if w <= 0 then 0 else if w < HV[#u32_bits] then bitAnd(
   val,
   shl(1, w) - 1,
-) else if w == HV_U32_BITS then bitAnd(val, HV_U32_MASK) else bitAnd(val, shl(1, w) - 1);
+) else if w == HV[#u32_bits] then bitAnd(val, HV[#u32_mask]) else bitAnd(val, shl(1, w) - 1);
 
-local hdl_v_semi(buf: [int]) -> [int] = buf.push(HV_CH_SEMI).push(HV_CH_LF);
+local hdl_v_semi(buf: [int]) -> [int] = buf.push(HV[#ch_semi]).push(HV[#ch_lf]);
 
 local hdl_v_sp(buf: [int], n: int) -> [int] = loop {
   initial i = 0;
   initial .out = buf;
   while i < n;
-  out' = out.push(HV_CH_SP);
+  out' = out.push(HV[#ch_sp]);
   i' = i + 1;
 }.out;
 
 local hdl_v_slice(buf: [int], w: int) -> [int] = hdl_v_uint(
-  buf.push(HV_CH_LBRACK),
+  buf.push(HV[#ch_lbrack]),
   if w > 0 then w - 1 else 0,
 )
-  .push(HV_CH_COLON)
-  .push(HV_CH_ZERO)
-  .push(HV_CH_RBRACK)
-  .push(HV_CH_SP);
+  .push(HV[#ch_colon])
+  .push(HV[#ch_zero])
+  .push(HV[#ch_rbrack])
+  .push(HV[#ch_sp]);
 
-local hdl_v_wire(buf: [int], u: int) -> [int] = hdl_v_uint(buf.push(HV_CH_N).push(HV_CH_USCORE), u);
+local hdl_v_wire(buf: [int], u: int) -> [int] = hdl_v_uint(buf.push(HV[#ch_n]).push(HV[#ch_uscore]), u);
 
 local hdl_v_in_port(buf: [int], p: int) -> [int] = hdl_v_uint(
-  buf.push(HV_CH_I).push(HV_CH_N).push(HV_CH_USCORE),
+  buf.push(HV[#ch_i]).push(HV[#ch_n]).push(HV[#ch_uscore]),
   p,
 );
 
 local hdl_v_out_port(buf: [int], p: int) -> [int] = hdl_v_uint(
-  buf.push(HV_CH_O).push(HV_CH_U).push(HV_CH_T).push(HV_CH_USCORE),
+  buf.push(HV[#ch_o]).push(HV[#ch_u]).push(HV[#ch_t]).push(HV[#ch_uscore]),
   p,
 );
 
 local hdl_v_pipe(buf: [int], e: int, s: int) -> [int] = hdl_v_uint(
-  hdl_v_uint(hdl_v_p7(buf, HV_P7_PIPE_E), e).push(HV_CH_USCORE).push(HV_CH_S),
+  hdl_v_uint(hdl_v_p7(buf, HV_P7_PIPE_E), e).push(HV[#ch_uscore]).push(HV[#ch_s]),
   s,
 );
 
 local hdl_v_lit(buf: [int], w: int, val: int) -> [int] = hdl_v_uint(
-  hdl_v_uint(buf, w).push(HV_CH_APOS).push(HV_CH_D),
+  hdl_v_uint(buf, w).push(HV[#ch_apos]).push(HV[#ch_d]),
   hdl_mask_u(val, w),
 );
 
-local hdl_v_nba(buf: [int]) -> [int] = buf.push(HV_CH_SP).push(HV_CH_LT).push(HV_CH_EQ).push(HV_CH_SP);
+local hdl_v_nba(buf: [int]) -> [int] = buf
+  .push(HV[#ch_sp])
+  .push(HV[#ch_lt])
+  .push(HV[#ch_eq])
+  .push(HV[#ch_sp]);
 
-local hdl_v_sp_op_sp(buf: [int], ch: int) -> [int] = buf.push(HV_CH_SP).push(ch).push(HV_CH_SP);
+local hdl_v_sp_op_sp(buf: [int], ch: int) -> [int] = buf.push(HV[#ch_sp]).push(ch).push(HV[#ch_sp]);
 
 /// Precompute flat incoming edge table `in_edge[node * 3 + slot] -> edge_id` in O(V + E).
 hdl_build_in_edge_table(g: HdlGraph) -> [int] = loop {
   initial e = 0;
-  initial .tbl = hdl_fill_ints(g.num_nodes * HV_SLOTS_PER_NODE, -1);
+  initial .tbl = hdl_fill_ints(g.num_nodes * HV[#slots_per_node], -1);
   while e < g.edge_src.len;
   dst = hdl_get_i(g.edge_dst, e, 0);
   sl = hdl_get_i(g.edge_slot, e, 0);
-  tbl' = hdl_set_i(tbl, dst * HV_SLOTS_PER_NODE + sl, e);
+  tbl' = hdl_set_i(tbl, dst * HV[#slots_per_node] + sl, e);
   e' = e + 1;
 }.tbl;
 
@@ -269,26 +235,26 @@ local hdl_v_edge_expr(buf: [int], g: HdlGraph, sched: HdlSchedule, e: int) -> [i
 
 local hdl_v_reg_kw(buf: [int], dialect: int) -> [int] = hdl_v_p7(
   buf,
-  if dialect == HV_DIALECT_V2001 then HV_P7_REG_SP else HV_P7_LOGIC_SP,
+  if dialect == HV[#dialect_v2001] then HV_P7_REG_SP else HV_P7_LOGIC_SP,
 );
 
 local hdl_v_in_kw(buf: [int], dialect: int) -> [int] = hdl_v_p7(
   buf,
-  if dialect == HV_DIALECT_V2001 then HV_P7_WIRE_SP else HV_P7_LOGIC_SP,
+  if dialect == HV[#dialect_v2001] then HV_P7_WIRE_SP else HV_P7_LOGIC_SP,
 );
 
-local hdl_v_binop_byte(op: int) -> int = if op == HDL_OP_ADD() { HV_CH_PLUS } else if op == HDL_OP_SUB() {
-  HV_CH_MINUS
-} else if op == HDL_OP_MUL() { HV_CH_STAR } else if op == HDL_OP_AND() { HV_CH_AMP } else if op
-  == HDL_OP_OR() { HV_CH_PIPE } else { HV_CH_CARET };
+local hdl_v_binop_byte(op: int) -> int = if op == HDL_OP_ADD() { HV[#ch_plus] } else if op == HDL_OP_SUB() {
+  HV[#ch_minus]
+} else if op == HDL_OP_MUL() { HV[#ch_star] } else if op == HDL_OP_AND() { HV[#ch_amp] } else if op
+  == HDL_OP_OR() { HV[#ch_pipe] } else { HV[#ch_caret] };
 
 local hdl_v_emit_decls(g: HdlGraph, sched: HdlSchedule, cfg: [int]) -> [int] {
   dialect = hdl_get_i(cfg, 0, 0);
   n = g.num_nodes;
   m = g.edge_src.len;
   h0 = hdl_v_p7s(hdl_empty_ints(), HV_P7_MODULE_HDR);
-  h1 = hdl_v_p7(hdl_v_in_kw(hdl_v_p7(hdl_v_sp(h0, HV_INDENT_2), HV_P7_INPUT_SP), dialect), HV_P7_CLK_NL);
-  h2 = hdl_v_p7(hdl_v_in_kw(hdl_v_p7(hdl_v_sp(h1, HV_INDENT_2), HV_P7_INPUT_SP), dialect), HV_P7_RST_N);
+  h1 = hdl_v_p7(hdl_v_in_kw(hdl_v_p7(hdl_v_sp(h0, HV[#indent_2]), HV_P7_INPUT_SP), dialect), HV_P7_CLK_NL);
+  h2 = hdl_v_p7(hdl_v_in_kw(hdl_v_p7(hdl_v_sp(h1, HV[#indent_2]), HV_P7_INPUT_SP), dialect), HV_P7_RST_N);
   ports = loop {
     initial u = 0;
     initial .out = h2;
@@ -297,21 +263,21 @@ local hdl_v_emit_decls(g: HdlGraph, sched: HdlSchedule, cfg: [int]) -> [int] {
     w = hdl_get_i(g.node_width, u, 1);
     p = hdl_get_i(g.node_param, u, 0);
     if op == HDL_OP_INPUT() {
-      p0 = hdl_v_p7(hdl_v_sp(out.push(HV_CH_COMMA).push(HV_CH_LF), HV_INDENT_2), HV_P7_INPUT_SP);
+      p0 = hdl_v_p7(hdl_v_sp(out.push(HV[#ch_comma]).push(HV[#ch_lf]), HV[#indent_2]), HV_P7_INPUT_SP);
       out' = hdl_v_in_port(hdl_v_slice(hdl_v_in_kw(p0, dialect), w), p);
     } else if op == HDL_OP_OUTPUT() {
-      p0 = hdl_v_p7(hdl_v_sp(out.push(HV_CH_COMMA).push(HV_CH_LF), HV_INDENT_2), HV_P7_OUTPUT_SP);
+      p0 = hdl_v_p7(hdl_v_sp(out.push(HV[#ch_comma]).push(HV[#ch_lf]), HV[#indent_2]), HV_P7_OUTPUT_SP);
       out' = hdl_v_out_port(hdl_v_slice(hdl_v_reg_kw(p0, dialect), w), p);
     };
     u' = u + 1;
   }.out;
   decls_n = loop {
     initial u = 0;
-    initial .out = hdl_v_semi(ports.push(HV_CH_LF).push(HV_CH_RPAREN));
+    initial .out = hdl_v_semi(ports.push(HV[#ch_lf]).push(HV[#ch_rparen]));
     while u < n;
     out' = hdl_v_semi(
       hdl_v_wire(
-        hdl_v_slice(hdl_v_reg_kw(hdl_v_sp(out, HV_INDENT_2), dialect), hdl_get_i(g.node_width, u, 1)),
+        hdl_v_slice(hdl_v_reg_kw(hdl_v_sp(out, HV[#indent_2]), dialect), hdl_get_i(g.node_width, u, 1)),
         u,
       ),
     );
@@ -327,7 +293,7 @@ local hdl_v_emit_decls(g: HdlGraph, sched: HdlSchedule, cfg: [int]) -> [int] {
       initial s = 0;
       initial .o2 = out;
       while s < extra;
-      o2' = hdl_v_semi(hdl_v_pipe(hdl_v_slice(hdl_v_reg_kw(hdl_v_sp(o2, HV_INDENT_2), dialect), sw), e, s));
+      o2' = hdl_v_semi(hdl_v_pipe(hdl_v_slice(hdl_v_reg_kw(hdl_v_sp(o2, HV[#indent_2]), dialect), sw), e, s));
       s' = s + 1;
     }.o2;
     e' = e + 1;
@@ -337,9 +303,9 @@ local hdl_v_emit_decls(g: HdlGraph, sched: HdlSchedule, cfg: [int]) -> [int] {
 local hdl_v_emit_comb(buf: [int], g: HdlGraph, sched: HdlSchedule, in_edge: [int], cfg: [int]) -> [int] {
   dialect = hdl_get_i(cfg, 0, 0);
   n = g.num_nodes;
-  a0 = hdl_v_p7(hdl_v_sp(buf, HV_INDENT_2), HV_P7_ALWAYS);
+  a0 = hdl_v_p7(hdl_v_sp(buf, HV[#indent_2]), HV_P7_ALWAYS);
   c_hdr = hdl_v_p7(
-    hdl_v_p7(a0, if dialect == HV_DIALECT_V2001 then HV_P7_AT_STAR_B else HV_P7_COMB_B),
+    hdl_v_p7(a0, if dialect == HV[#dialect_v2001] then HV_P7_AT_STAR_B else HV_P7_COMB_B),
     HV_P7_EGIN_NL,
   );
   comb = loop {
@@ -350,11 +316,11 @@ local hdl_v_emit_comb(buf: [int], g: HdlGraph, sched: HdlSchedule, in_edge: [int
     op = hdl_get_i(g.node_op, u, -1);
     w = hdl_get_i(g.node_width, u, 1);
     p = hdl_get_i(g.node_param, u, 0);
-    e0 = hdl_get_i(in_edge, u * HV_SLOTS_PER_NODE, -1);
-    e1 = hdl_get_i(in_edge, u * HV_SLOTS_PER_NODE + 1, -1);
-    e2 = hdl_get_i(in_edge, u * HV_SLOTS_PER_NODE + 2, -1);
+    e0 = hdl_get_i(in_edge, u * HV[#slots_per_node], -1);
+    e1 = hdl_get_i(in_edge, u * HV[#slots_per_node] + 1, -1);
+    e2 = hdl_get_i(in_edge, u * HV[#slots_per_node] + 2, -1);
     if op != HDL_OP_REG() {
-      lhs = hdl_v_sp_op_sp(hdl_v_wire(hdl_v_sp(out, HV_INDENT_4), u), HV_CH_EQ);
+      lhs = hdl_v_sp_op_sp(hdl_v_wire(hdl_v_sp(out, HV[#indent_4]), u), HV[#ch_eq]);
       if op == HDL_OP_INPUT() {
         out' = hdl_v_semi(hdl_v_in_port(lhs, p));
       } else if op == HDL_OP_CONST() {
@@ -363,27 +329,27 @@ local hdl_v_emit_comb(buf: [int], g: HdlGraph, sched: HdlSchedule, in_edge: [int
         b1 = hdl_v_sp_op_sp(hdl_v_edge_expr(lhs, g, sched, e0), hdl_v_binop_byte(op));
         out' = hdl_v_semi(hdl_v_edge_expr(b1, g, sched, e1));
       } else if op == HDL_OP_SHL() || op == HDL_OP_SHR() {
-        shc = if op == HDL_OP_SHL() then HV_CH_LT else HV_CH_GT;
-        b1 = hdl_v_edge_expr(lhs, g, sched, e0).push(HV_CH_SP).push(shc).push(shc).push(HV_CH_SP);
+        shc = if op == HDL_OP_SHL() then HV[#ch_lt] else HV[#ch_gt];
+        b1 = hdl_v_edge_expr(lhs, g, sched, e0).push(HV[#ch_sp]).push(shc).push(shc).push(HV[#ch_sp]);
         out' = hdl_v_semi(hdl_v_uint(b1, p));
       } else if op == HDL_OP_MUX() {
-        b1 = hdl_v_sp_op_sp(hdl_v_edge_expr(lhs, g, sched, e0), HV_CH_QMARK);
-        b2 = hdl_v_sp_op_sp(hdl_v_edge_expr(b1, g, sched, e1), HV_CH_COLON);
+        b1 = hdl_v_sp_op_sp(hdl_v_edge_expr(lhs, g, sched, e0), HV[#ch_qmark]);
+        b2 = hdl_v_sp_op_sp(hdl_v_edge_expr(b1, g, sched, e1), HV[#ch_colon]);
         out' = hdl_v_semi(hdl_v_edge_expr(b2, g, sched, e2));
       } else if op == HDL_OP_CMP_LT() {
-        b1 = hdl_v_sp_op_sp(hdl_v_edge_expr(lhs.push(HV_CH_LPAREN), g, sched, e0), HV_CH_LT);
-        b2 = hdl_v_sp_op_sp(hdl_v_edge_expr(b1, g, sched, e1).push(HV_CH_RPAREN), HV_CH_QMARK);
-        b3 = hdl_v_sp_op_sp(hdl_v_lit(b2, w, 1), HV_CH_COLON);
+        b1 = hdl_v_sp_op_sp(hdl_v_edge_expr(lhs.push(HV[#ch_lparen]), g, sched, e0), HV[#ch_lt]);
+        b2 = hdl_v_sp_op_sp(hdl_v_edge_expr(b1, g, sched, e1).push(HV[#ch_rparen]), HV[#ch_qmark]);
+        b3 = hdl_v_sp_op_sp(hdl_v_lit(b2, w, 1), HV[#ch_colon]);
         out' = hdl_v_semi(hdl_v_lit(b3, w, 0));
       } else {
         b1 = hdl_v_semi(hdl_v_edge_expr(lhs, g, sched, e0));
-        b2 = hdl_v_sp_op_sp(hdl_v_out_port(hdl_v_sp(b1, HV_INDENT_4), p), HV_CH_EQ);
+        b2 = hdl_v_sp_op_sp(hdl_v_out_port(hdl_v_sp(b1, HV[#indent_4]), p), HV[#ch_eq]);
         out' = hdl_v_semi(hdl_v_wire(b2, u));
       };
     };
     idx' = idx + 1;
   }.out;
-  hdl_v_p7(hdl_v_sp(comb, HV_INDENT_2), HV_P7_END_NL)
+  hdl_v_p7(hdl_v_sp(comb, HV[#indent_2]), HV_P7_END_NL)
 }
 
 local hdl_v_emit_seq_pass(buf: [int], g: HdlGraph, sched: HdlSchedule, in_edge: [int], cfg: [int]) -> [int] {
@@ -395,10 +361,10 @@ local hdl_v_emit_seq_pass(buf: [int], g: HdlGraph, sched: HdlSchedule, in_edge: 
     initial .out = buf;
     while u < n;
     if hdl_get_i(g.node_op, u, -1) == HDL_OP_REG() {
-      lhs = hdl_v_nba(hdl_v_wire(hdl_v_sp(out, HV_INDENT_6), u));
+      lhs = hdl_v_nba(hdl_v_wire(hdl_v_sp(out, HV[#indent_6]), u));
       out' = if is_reset then hdl_v_semi(
         hdl_v_lit(lhs, hdl_get_i(g.node_width, u, 1), hdl_get_i(g.node_param, u, 0)),
-      ) else hdl_v_semi(hdl_v_edge_expr(lhs, g, sched, hdl_get_i(in_edge, u * HV_SLOTS_PER_NODE, -1)));
+      ) else hdl_v_semi(hdl_v_edge_expr(lhs, g, sched, hdl_get_i(in_edge, u * HV[#slots_per_node], -1)));
     };
     u' = u + 1;
   }.out;
@@ -413,7 +379,7 @@ local hdl_v_emit_seq_pass(buf: [int], g: HdlGraph, sched: HdlSchedule, in_edge: 
       initial s = 0;
       initial .o2 = out;
       while s < extra;
-      lhs = hdl_v_nba(hdl_v_pipe(hdl_v_sp(o2, HV_INDENT_6), e, s));
+      lhs = hdl_v_nba(hdl_v_pipe(hdl_v_sp(o2, HV[#indent_6]), e, s));
       o2' = if is_reset then hdl_v_semi(hdl_v_lit(lhs, sw, 0)) else if s == 0 then hdl_v_semi(
         hdl_v_wire(lhs, src),
       ) else hdl_v_semi(hdl_v_pipe(lhs, e, s - 1));
@@ -446,13 +412,16 @@ local hdl_emit_rtl_impl(g: HdlGraph, sched: HdlSchedule, cfg: [int]) -> [int] {
   b0 = hdl_v_emit_decls(g, sched, cfg);
   b1 = hdl_v_emit_comb(b0, g, sched, in_edge, cfg);
   b2 = if !hdl_v_has_seq(g, sched) { b1 } else {
-    s0 = hdl_v_p7(hdl_v_sp(b1, HV_INDENT_2), HV_P7_ALWAYS);
-    s1 = if dialect == HV_DIALECT_V2001 then s0 else s0.push(HV_CH_USCORE).push(HV_CH_F).push(HV_CH_F);
+    s0 = hdl_v_p7(hdl_v_sp(b1, HV[#indent_2]), HV_P7_ALWAYS);
+    s1 = if dialect == HV[#dialect_v2001] then s0 else s0
+      .push(HV[#ch_uscore])
+      .push(HV[#ch_f])
+      .push(HV[#ch_f]);
     s_hdr = hdl_v_p7s(s1, HV_P7_SEQ_HDR);
     s_rst = hdl_v_emit_seq_pass(s_hdr, g, sched, in_edge, cfg.push(1));
-    s_mid = hdl_v_p7s(hdl_v_sp(s_rst, HV_INDENT_4), HV_P7_ELSE_BEGIN);
+    s_mid = hdl_v_p7s(hdl_v_sp(s_rst, HV[#indent_4]), HV_P7_ELSE_BEGIN);
     s_upd = hdl_v_emit_seq_pass(s_mid, g, sched, in_edge, cfg.push(0));
-    hdl_v_p7(hdl_v_sp(hdl_v_p7(hdl_v_sp(s_upd, HV_INDENT_4), HV_P7_END_NL), HV_INDENT_2), HV_P7_END_NL)
+    hdl_v_p7(hdl_v_sp(hdl_v_p7(hdl_v_sp(s_upd, HV[#indent_4]), HV_P7_END_NL), HV[#indent_2]), HV_P7_END_NL)
   };
   hdl_v_p7(hdl_v_p7(b2, HV_P7_ENDMOD_0), HV_P7_ENDMOD_1)
 }
@@ -489,7 +458,7 @@ hdl_emit_rtl_bytes(
   | #scheduleOrderViolation
   | #regDelayViolation
   | #combinationalLoopRejected
-  | #logicDepthExceeded = if dialect != HV_DIALECT_SV2012 && dialect != HV_DIALECT_V2001 {
+  | #logicDepthExceeded = if dialect != HV[#dialect_sv2012] && dialect != HV[#dialect_v2001] {
   #invalidDialect
 } else {
   vc = hdl_verify_schedule_code(g, sched, target_id, max_stage_depth);

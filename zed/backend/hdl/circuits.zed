@@ -7,29 +7,21 @@
 //! 5. Parameterized O(N) pipelined ALU chain for 1x -> 8x PMU scaling.
 
 // Canonical circuit wire widths & parameters
-local HC_W16 = 16;
-
-local HC_W1 = 1;
-
-local HC_FIR_NODES = 13;
-
-local HC_IIR_NODES = 6;
-
-local HC_LOOP_NODES = 6;
-
-local HC_STENCIL_NODES = 12;
-
-local HC_STENCIL_DIMS = 2;
-
-local HC_FIR_CONST_3 = 3;
-
-local HC_LOOP_CONST_5 = 5;
-
-local HC_CHAIN_CONST_7 = 7;
-
-local HC_CHAIN_REG_PERIOD = 4;
-
-local HC_CHAIN_REG_PHASE = 3;
+/// Total constant map for `hdl/circuits.zed`.
+local HC = {
+  #w16 -> 16,
+  #w1 -> 1,
+  #fir_nodes -> 13,
+  #iir_nodes -> 6,
+  #loop_nodes -> 6,
+  #stencil_nodes -> 12,
+  #stencil_dims -> 2,
+  #fir_const_3 -> 3,
+  #loop_const_5 -> 5,
+  #chain_const_7 -> 7,
+  #chain_reg_period -> 4,
+  #chain_reg_phase -> 3,
+};
 
 /// Canonical Circuit 1: pure combinational 4-tap FIR / ALU DAG (16-bit datapath + 1-bit MUX sel). Inputs:
 /// 0=x0, 1=x1, 2=x2, 3=x3, 4=sel; Output: 12 = sel ? (((x0+x1)<<1) + x2*3) : (x0^x3).
@@ -43,7 +35,7 @@ hdl_build_fir_alu_dag() -> HdlGraph {
   op_mux = HDL_OP_MUX();
   op_out = HDL_OP_OUTPUT();
   HdlGraph(
-    num_nodes: HC_FIR_NODES,
+    num_nodes: HC[#fir_nodes],
     node_op: [
       op_in,
       op_in,
@@ -60,34 +52,34 @@ hdl_build_fir_alu_dag() -> HdlGraph {
       op_out,
     ],
     node_width: [
-      HC_W16,
-      HC_W16,
-      HC_W16,
-      HC_W16,
-      HC_W1,
-      HC_W16,
-      HC_W16,
-      HC_W16,
-      HC_W16,
-      HC_W16,
-      HC_W16,
-      HC_W16,
-      HC_W16,
+      HC[#w16],
+      HC[#w16],
+      HC[#w16],
+      HC[#w16],
+      HC[#w1],
+      HC[#w16],
+      HC[#w16],
+      HC[#w16],
+      HC[#w16],
+      HC[#w16],
+      HC[#w16],
+      HC[#w16],
+      HC[#w16],
     ],
-    node_param: [0, 1, 2, 3, 4, HC_FIR_CONST_3, 0, 1, 0, 0, 0, 0, 0],
+    node_param: [0, 1, 2, 3, 4, HC[#fir_const_3], 0, 1, 0, 0, 0, 0, 0],
     edge_src: [0, 1, 6, 2, 5, 7, 8, 0, 3, 4, 9, 10, 11],
     edge_dst: [6, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 11, 12],
     edge_slot: [0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 2, 0],
-    edge_delay: hdl_fill_ints(HC_FIR_NODES, 0),
+    edge_delay: hdl_fill_ints(HC[#fir_nodes], 0),
   )
 }
 
 /// Canonical Circuit 2: valid Delta(C) == 1 registered IIR feedback accumulator (16-bit).
 /// `acc_next = (acc + in_0) ^ (acc >> 1)`; `reg(acc)` resets to 0; `out_0 = acc`.
 hdl_build_iir_feedback() -> HdlGraph = HdlGraph(
-  num_nodes: HC_IIR_NODES,
+  num_nodes: HC[#iir_nodes],
   node_op: [HDL_OP_INPUT(), HDL_OP_REG(), HDL_OP_ADD(), HDL_OP_SHR(), HDL_OP_XOR(), HDL_OP_OUTPUT()],
-  node_width: hdl_fill_ints(HC_IIR_NODES, HC_W16),
+  node_width: hdl_fill_ints(HC[#iir_nodes], HC[#w16]),
   node_param: [0, 0, 0, 1, 0, 0],
   edge_src: [1, 0, 1, 2, 3, 4, 1],
   edge_dst: [2, 2, 3, 4, 4, 1, 5],
@@ -97,14 +89,14 @@ hdl_build_iir_feedback() -> HdlGraph = HdlGraph(
 
 /// Canonical Circuit 3: invalid Delta(C) == 0 combinational loop (nodes 2 -> 3 -> 4 -> 2).
 hdl_build_comb_loop() -> HdlGraph = HdlGraph(
-  num_nodes: HC_LOOP_NODES,
+  num_nodes: HC[#loop_nodes],
   node_op: [HDL_OP_INPUT(), HDL_OP_CONST(), HDL_OP_ADD(), HDL_OP_XOR(), HDL_OP_ADD(), HDL_OP_OUTPUT()],
-  node_width: hdl_fill_ints(HC_LOOP_NODES, HC_W16),
-  node_param: [0, HC_LOOP_CONST_5, 0, 0, 0, 0],
+  node_width: hdl_fill_ints(HC[#loop_nodes], HC[#w16]),
+  node_param: [0, HC[#loop_const_5], 0, 0, 0, 0],
   edge_src: [0, 4, 2, 1, 3, 1, 4],
   edge_dst: [2, 2, 3, 3, 4, 4, 5],
   edge_slot: [0, 1, 0, 1, 0, 1, 0],
-  edge_delay: hdl_fill_ints(HC_LOOP_NODES + 1, 0),
+  edge_delay: hdl_fill_ints(HC[#loop_nodes] + 1, 0),
 );
 
 /// Canonical Circuit 4: lower a verified 2D Tier-2/3 `TraceOrderCert` wavefront hyperplane (`normal`, deps
@@ -114,7 +106,7 @@ hdl_build_systolic_stencil_2d(target_id: int, normal: [int], deps_flat: [int], i
   | #invalidWavefront
   | #queueBoundExceeded = match hdl_verify_hyperplane_wavefront(
   target_id,
-  HC_STENCIL_DIMS,
+  HC[#stencil_dims],
   normal,
   deps_flat,
   ii,
@@ -122,7 +114,7 @@ hdl_build_systolic_stencil_2d(target_id: int, normal: [int], deps_flat: [int], i
   #invalidHdlTarget -> #invalidHdlTarget,
   #invalidWavefront -> #invalidWavefront,
   #queueBoundExceeded -> #queueBoundExceeded,
-  fifos -> if fifos.len < HC_STENCIL_DIMS { #invalidWavefront } else {
+  fifos -> if fifos.len < HC[#stencil_dims] { #invalidWavefront } else {
     d_horiz = hdl_get_i(fifos, 0, 1);
     d_vert = hdl_get_i(fifos, 1, 1);
     op_in = HDL_OP_INPUT();
@@ -130,7 +122,7 @@ hdl_build_systolic_stencil_2d(target_id: int, normal: [int], deps_flat: [int], i
     op_add = HDL_OP_ADD();
     op_shr = HDL_OP_SHR();
     HdlGraph(
-      num_nodes: HC_STENCIL_NODES,
+      num_nodes: HC[#stencil_nodes],
       node_op: [
         op_in,
         op_in,
@@ -145,7 +137,7 @@ hdl_build_systolic_stencil_2d(target_id: int, normal: [int], deps_flat: [int], i
         op_shr,
         HDL_OP_OUTPUT(),
       ],
-      node_width: hdl_fill_ints(HC_STENCIL_NODES, HC_W16),
+      node_width: hdl_fill_ints(HC[#stencil_nodes], HC[#w16]),
       node_param: [0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 1, 0],
       edge_src: [0, 1, 3, 4, 5, 2, 6, 7, 8, 4, 9, 10],
       edge_dst: [3, 4, 5, 5, 6, 6, 7, 8, 9, 9, 10, 11],
@@ -162,8 +154,8 @@ hdl_build_linear_chain(n_ops: int) -> HdlGraph {
   built = loop {
     initial i = 0;
     initial .ops = [HDL_OP_INPUT(), HDL_OP_CONST()];
-    initial .widths = [HC_W16, HC_W16];
-    initial .params = [0, HC_CHAIN_CONST_7];
+    initial .widths = [HC[#w16], HC[#w16]];
+    initial .params = [0, HC[#chain_const_7]];
     initial .es = hdl_empty_ints();
     initial .ed = hdl_empty_ints();
     initial .sl = hdl_empty_ints();
@@ -171,10 +163,10 @@ hdl_build_linear_chain(n_ops: int) -> HdlGraph {
     while i < k;
     nid = i + 2;
     prev = if i == 0 then 0 else nid - 1;
-    is_reg = i mod HC_CHAIN_REG_PERIOD == HC_CHAIN_REG_PHASE;
+    is_reg = i mod HC[#chain_reg_period] == HC[#chain_reg_phase];
     op = if is_reg then HDL_OP_REG() else if i mod 2 == 0 then HDL_OP_ADD() else HDL_OP_XOR();
     ops' = ops.push(op);
-    widths' = widths.push(HC_W16);
+    widths' = widths.push(HC[#w16]);
     params' = params.push(0);
     if is_reg {
       es' = es.push(prev);
@@ -193,7 +185,7 @@ hdl_build_linear_chain(n_ops: int) -> HdlGraph {
   HdlGraph(
     num_nodes: out_id + 1,
     node_op: built.ops.push(HDL_OP_OUTPUT()),
-    node_width: built.widths.push(HC_W16),
+    node_width: built.widths.push(HC[#w16]),
     node_param: built.params.push(0),
     edge_src: built.es.push(k + 1),
     edge_dst: built.ed.push(out_id),

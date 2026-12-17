@@ -3,31 +3,23 @@
 //! overflow modes across 8/16/32-bit storage, unbiased ties-to-even rounding shifts, fail-closed division by
 //! zero, rescaling, and un-annotated raw float rejection.
 
-local FIX_WIDTH_8 = 8;
-
-local FIX_WIDTH_16 = 16;
-
-local FIX_WIDTH_32 = 32;
+/// Total constant map for `mcu/fixed.zed`.
+local FIX = {
+  #width_8 -> 8,
+  #width_16 -> 16,
+  #width_32 -> 32,
+  #max_shift -> 62,
+  #q30_frac -> 30,
+  #q15_frac -> 15,
+  #q7_frac -> 7,
+  #qformat_count -> 5,
+  #probe_mod -> 251,
+  #probe_off -> 17,
+  #probe_mul -> 43,
+  #probe_hash_mod -> 997,
+};
 
 local FIX_VALID_WIDTHS = IntervalSet([8, 16, 32]);
-
-local FIX_MAX_SHIFT = 62;
-
-local FIX_Q30_FRAC = 30;
-
-local FIX_Q15_FRAC = 15;
-
-local FIX_Q7_FRAC = 7;
-
-local FIX_QFORMAT_COUNT = 5;
-
-local FIX_PROBE_MOD = 251;
-
-local FIX_PROBE_OFF = 17;
-
-local FIX_PROBE_MUL = 43;
-
-local FIX_PROBE_HASH_MOD = 997;
 
 // --- Overflow Mode Identifiers ---
 /// Overflow mode `1`: two's-complement wrapping.
@@ -90,29 +82,29 @@ struct FixedFmt { m_bits: int, n_bits: int, signed: bool, mode: int }
 struct FixedVal { ok: bool, value: int, err: int, overflowed: bool, truncated: bool }
 
 /// Canonical signed `Q1.30` (`2` integer + `30` fractional bits) format constructor.
-fixed_fmt_q1_30(mode: int) -> FixedFmt = FixedFmt(m_bits: 2, n_bits: FIX_Q30_FRAC, signed: true, mode:);
+fixed_fmt_q1_30(mode: int) -> FixedFmt = FixedFmt(m_bits: 2, n_bits: FIX[#q30_frac], signed: true, mode:);
 
 /// Canonical signed `Q16.16` format constructor.
 fixed_fmt_q16_16(mode: int) -> FixedFmt = FixedFmt(
-  m_bits: FIX_WIDTH_16,
-  n_bits: FIX_WIDTH_16,
+  m_bits: FIX[#width_16],
+  n_bits: FIX[#width_16],
   signed: true,
   mode:,
 );
 
 /// Canonical signed `Q8.8` format constructor.
 fixed_fmt_q8_8(mode: int) -> FixedFmt = FixedFmt(
-  m_bits: FIX_WIDTH_8,
-  n_bits: FIX_WIDTH_8,
+  m_bits: FIX[#width_8],
+  n_bits: FIX[#width_8],
   signed: true,
   mode:,
 );
 
 /// Canonical signed `Q1.15` format constructor.
-fixed_fmt_q1_15(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: FIX_Q15_FRAC, signed: true, mode:);
+fixed_fmt_q1_15(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: FIX[#q15_frac], signed: true, mode:);
 
 /// Canonical signed `Q1.7` format constructor.
-fixed_fmt_q1_7(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: FIX_Q7_FRAC, signed: true, mode:);
+fixed_fmt_q1_7(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: FIX[#q7_frac], signed: true, mode:);
 
 /// Validate `Fixed(m, n)` descriptor: width in `{8, 16, 32}`, valid sign/frac split, valid mode.
 fixed_fmt_valid(f: FixedFmt) -> bool {
@@ -142,7 +134,7 @@ fixed_max_raw(f: FixedFmt) -> int = if !f.signed then shl(1, fixed_nn(fixed_widt
 
 /// Exact unbiased ties-to-even arithmetic right shift for `0 <= shift <= 62`.
 fixed_round_shift_tte(acc: int, shift: int) -> int = if shift <= 0 { acc } else {
-  s = if shift > FIX_MAX_SHIFT then FIX_MAX_SHIFT else shift;
+  s = if shift > FIX[#max_shift] then FIX[#max_shift] else shift;
   bias = shl(1, s - 1) - 1;
   q_lsb = bitAnd(shr(acc, s), 1);
   shr(acc + bias + q_lsb, s)
@@ -282,26 +274,26 @@ fixed_auto_integerize_op(ir_op: int, has_fixed_annot: bool, f: FixedFmt, a: int,
 
 /// Zero-allocation scalar Q-format width (`kind in 0..4`: Q1.30, Q16.16, Q8.8, Q1.15, Q1.7).
 fixed_qformat_width_scalar(kind: int) -> int {
-  if kind is int[0..=1] then FIX_WIDTH_32 else if kind is int[2..=3] then FIX_WIDTH_16 else FIX_WIDTH_8
+  if kind is int[0..=1] then FIX[#width_32] else if kind is int[2..=3] then FIX[#width_16] else FIX[#width_8]
 }
 
 /// Zero-allocation scalar Q-format fractional bit count (`kind in 0..4`).
 fixed_qformat_frac_scalar(kind: int) -> int = match kind {
-  0 -> FIX_Q30_FRAC,
-  1 -> FIX_WIDTH_16,
-  2 -> FIX_WIDTH_8,
-  3 -> FIX_Q15_FRAC,
-  _ -> FIX_Q7_FRAC,
+  0 -> FIX[#q30_frac],
+  1 -> FIX[#width_16],
+  2 -> FIX[#width_8],
+  3 -> FIX[#q15_frac],
+  _ -> FIX[#q7_frac],
 };
 
 /// Strictly O(1), zero-allocation Q-format descriptor and ties-to-even multiply probe.
 fixed_qformat_o1_probe(seed: int) -> int {
-  kind = abs(seed) mod FIX_QFORMAT_COUNT;
+  kind = abs(seed) mod FIX[#qformat_count];
   w = fixed_nn(fixed_qformat_width_scalar(kind));
   frac = fixed_qformat_frac_scalar(kind);
   lo = -shl(1, fixed_nn(w - 1));
   hi = shl(1, fixed_nn(w - 1)) - 1;
-  prod = fixed_round_shift_tte((abs(seed) mod FIX_PROBE_MOD + FIX_PROBE_OFF) * FIX_PROBE_MUL, frac);
+  prod = fixed_round_shift_tte((abs(seed) mod FIX[#probe_mod] + FIX[#probe_off]) * FIX[#probe_mul], frac);
   clamped = if prod < lo then lo else if prod > hi then hi else prod;
-  abs(lo mod FIX_PROBE_HASH_MOD) + abs(hi mod FIX_PROBE_HASH_MOD) + abs(clamped) + w + frac + 1
+  abs(lo mod FIX[#probe_hash_mod]) + abs(hi mod FIX[#probe_hash_mod]) + abs(clamped) + w + frac + 1
 }

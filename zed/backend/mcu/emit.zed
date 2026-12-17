@@ -3,106 +3,62 @@
 //! FPU/VFP opcodes).
 
 // --- RISC-V RV32IM Bitfield, Opcode, & Register Constants ---
-local RV32_MASK_7 = 127;
-
-local RV32_MASK_5 = 31;
-
-local RV32_MASK_3 = 7;
-
-local RV32_MASK_12 = 4095;
-
-local RV32_SH_FUNCT7 = 25;
-
-local RV32_SH_RS2 = 20;
-
-local RV32_SH_RS1 = 15;
-
-local RV32_SH_FUNCT3 = 12;
-
-local RV32_SH_RD = 7;
-
-local RV32_SH_IMM_HI = 5;
-
-local RV32_OPC_OP = 51;
-
-local RV32_OPC_OP_IMM = 19;
-
-local RV32_OPC_LOAD = 3;
-
-local RV32_OPC_STORE = 35;
-
-local RV32_OPC_JALR = 103;
-
-local RV32_FUNCT7_SUB_SRA = 32;
-
-local RV32_FUNCT3_SRA = 5;
-
-local RV32_REG_RA = 1;
-
-local RV32_REG_SP = 2;
-
-local RV32_MIN_ALLOC_REG = 3;
+/// Total constant map for `mcu/emit.zed`.
+local RV32 = {
+  #mask_7 -> 127,
+  #mask_5 -> 31,
+  #mask_3 -> 7,
+  #mask_12 -> 4095,
+  #sh_funct7 -> 25,
+  #sh_rs2 -> 20,
+  #sh_rs1 -> 15,
+  #sh_funct3 -> 12,
+  #sh_rd -> 7,
+  #sh_imm_hi -> 5,
+  #opc_op -> 51,
+  #opc_op_imm -> 19,
+  #opc_load -> 3,
+  #opc_store -> 35,
+  #opc_jalr -> 103,
+  #funct7_sub_sra -> 32,
+  #funct3_sra -> 5,
+  #reg_ra -> 1,
+  #reg_sp -> 2,
+  #min_alloc_reg -> 3,
+  #thumb_mask_low_reg -> 7,
+  #thumb_mask_reg4 -> 15,
+  #thumb_mask_imm5 -> 31,
+  #thumb_mask_imm7 -> 127,
+  #thumb_mask_imm8 -> 255,
+  #thumb_u16_max -> 65535,
+  #thumb_sh_rm -> 6,
+  #thumb_sh_rn -> 3,
+  #thumb_sh_rt -> 8,
+  #thumb_sh_rdlo -> 12,
+  #thumb_sh_hw1 -> 16,
+  #thumb16_adds_base -> 6144,
+  #thumb16_subs_base -> 6656,
+  #thumb16_asrs_base -> 4096,
+  #thumb16_muls_base -> 17216,
+  #thumb16_ldr_sp_base -> 38912,
+  #thumb16_str_sp_base -> 36864,
+  #thumb16_sub_sp_base -> 45184,
+  #thumb16_add_sp_base -> 45056,
+  #thumb16_bx_lr_word -> 18288,
+  #thumb2_mul_hw1 -> 64256,
+  #thumb2_mul_hw2 -> 61440,
+  #thumb2_smull_hw1 -> 64384,
+  #thumb2_addw_hw1 -> 60160,
+  #thumb2_vfp_mask -> 60416,
+  #thumb_scratch_r12 -> 12,
+  #emit_word_bytes -> 4,
+  #emit_ir_stride -> 4,
+  #emit_max_frame_bytes -> 508,
+};
 
 local RV32_FP_OPCODES = IntervalSet([7, 39, 67, 71, 75, 79, 83]);
 
 // --- ARM Thumb-16 & Thumb-2 Bitfield & Opcode Constants ---
-local THUMB_MASK_LOW_REG = 7;
-
-local THUMB_MASK_REG4 = 15;
-
-local THUMB_MASK_IMM5 = 31;
-
-local THUMB_MASK_IMM7 = 127;
-
-local THUMB_MASK_IMM8 = 255;
-
-local THUMB_U16_MAX = 65535;
-
-local THUMB_SH_RM = 6;
-
-local THUMB_SH_RN = 3;
-
-local THUMB_SH_RT = 8;
-
-local THUMB_SH_RDLO = 12;
-
-local THUMB_SH_HW1 = 16;
-
-local THUMB16_ADDS_BASE = 6144;
-
-local THUMB16_SUBS_BASE = 6656;
-
-local THUMB16_ASRS_BASE = 4096;
-
-local THUMB16_MULS_BASE = 17216;
-
-local THUMB16_LDR_SP_BASE = 38912;
-
-local THUMB16_STR_SP_BASE = 36864;
-
-local THUMB16_SUB_SP_BASE = 45184;
-
-local THUMB16_ADD_SP_BASE = 45056;
-
-local THUMB16_BX_LR_WORD = 18288;
-
-local THUMB2_MUL_HW1 = 64256;
-
-local THUMB2_MUL_HW2 = 61440;
-
-local THUMB2_SMULL_HW1 = 64384;
-
-local THUMB2_ADDW_HW1 = 60160;
-
-local THUMB2_VFP_MASK = 60416;
-
-local THUMB_SCRATCH_R12 = 12;
-
-local EMIT_WORD_BYTES = 4;
-
-local EMIT_IR_STRIDE = 4;
-
-local EMIT_MAX_FRAME_BYTES = 508;
 
 // --- Target & Error Codes (aligned with `targets.zed`) ---
 /// Returns `1` (`Cortex-M0`).
@@ -207,32 +163,38 @@ local emit_w_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBou
 // --- 1. RISC-V RV32IM Bit-Accurate 32-Bit Encoders ---
 /// Encode an RV32IM R-type instruction word (`funct7 | rs2 | rs1 | funct3 | rd | opcode`).
 rv32_enc_r(funct7: int, rs2: int, rs1: int, funct3: int, rd: int, opcode: int) -> int = bitOr(
-  bitOr(shl(bitAnd(funct7, RV32_MASK_7), RV32_SH_FUNCT7), shl(bitAnd(rs2, RV32_MASK_5), RV32_SH_RS2)),
+  bitOr(shl(bitAnd(funct7, RV32[#mask_7]), RV32[#sh_funct7]), shl(bitAnd(rs2, RV32[#mask_5]), RV32[#sh_rs2])),
   bitOr(
-    bitOr(shl(bitAnd(rs1, RV32_MASK_5), RV32_SH_RS1), shl(bitAnd(funct3, RV32_MASK_3), RV32_SH_FUNCT3)),
-    bitOr(shl(bitAnd(rd, RV32_MASK_5), RV32_SH_RD), bitAnd(opcode, RV32_MASK_7)),
+    bitOr(
+      shl(bitAnd(rs1, RV32[#mask_5]), RV32[#sh_rs1]),
+      shl(bitAnd(funct3, RV32[#mask_3]), RV32[#sh_funct3]),
+    ),
+    bitOr(shl(bitAnd(rd, RV32[#mask_5]), RV32[#sh_rd]), bitAnd(opcode, RV32[#mask_7])),
   ),
 );
 
 /// Encode an RV32IM I-type instruction word (`imm12 | rs1 | funct3 | rd | opcode`).
 rv32_enc_i(imm12: int, rs1: int, funct3: int, rd: int, opcode: int) -> int = bitOr(
-  bitOr(shl(bitAnd(imm12, RV32_MASK_12), RV32_SH_RS2), shl(bitAnd(rs1, RV32_MASK_5), RV32_SH_RS1)),
+  bitOr(shl(bitAnd(imm12, RV32[#mask_12]), RV32[#sh_rs2]), shl(bitAnd(rs1, RV32[#mask_5]), RV32[#sh_rs1])),
   bitOr(
-    shl(bitAnd(funct3, RV32_MASK_3), RV32_SH_FUNCT3),
-    bitOr(shl(bitAnd(rd, RV32_MASK_5), RV32_SH_RD), bitAnd(opcode, RV32_MASK_7)),
+    shl(bitAnd(funct3, RV32[#mask_3]), RV32[#sh_funct3]),
+    bitOr(shl(bitAnd(rd, RV32[#mask_5]), RV32[#sh_rd]), bitAnd(opcode, RV32[#mask_7])),
   ),
 );
 
 /// Encode an RV32IM S-type store instruction word (`imm[11:5] | rs2 | rs1 | funct3 | imm[4:0] | opcode`).
 rv32_enc_s(imm12: int, rs2: int, rs1: int, funct3: int, opcode: int) -> int {
-  im = bitAnd(imm12, RV32_MASK_12);
-  hi = shr(im, RV32_SH_IMM_HI);
-  lo = bitAnd(im, RV32_MASK_5);
+  im = bitAnd(imm12, RV32[#mask_12]);
+  hi = shr(im, RV32[#sh_imm_hi]);
+  lo = bitAnd(im, RV32[#mask_5]);
   bitOr(
-    bitOr(shl(hi, RV32_SH_FUNCT7), shl(bitAnd(rs2, RV32_MASK_5), RV32_SH_RS2)),
+    bitOr(shl(hi, RV32[#sh_funct7]), shl(bitAnd(rs2, RV32[#mask_5]), RV32[#sh_rs2])),
     bitOr(
-      bitOr(shl(bitAnd(rs1, RV32_MASK_5), RV32_SH_RS1), shl(bitAnd(funct3, RV32_MASK_3), RV32_SH_FUNCT3)),
-      bitOr(shl(lo, RV32_SH_RD), bitAnd(opcode, RV32_MASK_7)),
+      bitOr(
+        shl(bitAnd(rs1, RV32[#mask_5]), RV32[#sh_rs1]),
+        shl(bitAnd(funct3, RV32[#mask_3]), RV32[#sh_funct3]),
+      ),
+      bitOr(shl(lo, RV32[#sh_rd]), bitAnd(opcode, RV32[#mask_7])),
     ),
   )
 }
@@ -240,101 +202,131 @@ rv32_enc_s(imm12: int, rs2: int, rs1: int, funct3: int, opcode: int) -> int {
 // --- 2. ARM Cortex-M Thumb-16 & Thumb-2 Bit-Accurate Encoders ---
 /// Encode 16-bit Thumb `ADDS Rd, Rn, Rm`.
 thumb16_adds(rd: int, rn: int, rm: int) -> int = bitOr(
-  THUMB16_ADDS_BASE,
+  RV32[#thumb16_adds_base],
   bitOr(
-    shl(bitAnd(rm, THUMB_MASK_LOW_REG), THUMB_SH_RM),
-    bitOr(shl(bitAnd(rn, THUMB_MASK_LOW_REG), THUMB_SH_RN), bitAnd(rd, THUMB_MASK_LOW_REG)),
+    shl(bitAnd(rm, RV32[#thumb_mask_low_reg]), RV32[#thumb_sh_rm]),
+    bitOr(
+      shl(bitAnd(rn, RV32[#thumb_mask_low_reg]), RV32[#thumb_sh_rn]),
+      bitAnd(rd, RV32[#thumb_mask_low_reg]),
+    ),
   ),
 );
 
 /// Encode 16-bit Thumb `SUBS Rd, Rn, Rm`.
 thumb16_subs(rd: int, rn: int, rm: int) -> int = bitOr(
-  THUMB16_SUBS_BASE,
+  RV32[#thumb16_subs_base],
   bitOr(
-    shl(bitAnd(rm, THUMB_MASK_LOW_REG), THUMB_SH_RM),
-    bitOr(shl(bitAnd(rn, THUMB_MASK_LOW_REG), THUMB_SH_RN), bitAnd(rd, THUMB_MASK_LOW_REG)),
+    shl(bitAnd(rm, RV32[#thumb_mask_low_reg]), RV32[#thumb_sh_rm]),
+    bitOr(
+      shl(bitAnd(rn, RV32[#thumb_mask_low_reg]), RV32[#thumb_sh_rn]),
+      bitAnd(rd, RV32[#thumb_mask_low_reg]),
+    ),
   ),
 );
 
 /// Encode 16-bit Thumb `LSLS Rd, Rm, #imm5`.
 thumb16_lsls(rd: int, rm: int, imm5: int) -> int = bitOr(
-  shl(bitAnd(imm5, THUMB_MASK_IMM5), THUMB_SH_RM),
-  bitOr(shl(bitAnd(rm, THUMB_MASK_LOW_REG), THUMB_SH_RN), bitAnd(rd, THUMB_MASK_LOW_REG)),
+  shl(bitAnd(imm5, RV32[#thumb_mask_imm5]), RV32[#thumb_sh_rm]),
+  bitOr(
+    shl(bitAnd(rm, RV32[#thumb_mask_low_reg]), RV32[#thumb_sh_rn]),
+    bitAnd(rd, RV32[#thumb_mask_low_reg]),
+  ),
 );
 
 /// Encode 16-bit Thumb `ASRS Rd, Rm, #imm5` (or `MOVS` via `LSLS #0` when `imm5 == 0`).
 thumb16_asrs(rd: int, rm: int, imm5: int) -> int = if imm5 == 0 then thumb16_lsls(rd, rm, 0) else bitOr(
-  THUMB16_ASRS_BASE,
+  RV32[#thumb16_asrs_base],
   bitOr(
-    shl(bitAnd(imm5, THUMB_MASK_IMM5), THUMB_SH_RM),
-    bitOr(shl(bitAnd(rm, THUMB_MASK_LOW_REG), THUMB_SH_RN), bitAnd(rd, THUMB_MASK_LOW_REG)),
+    shl(bitAnd(imm5, RV32[#thumb_mask_imm5]), RV32[#thumb_sh_rm]),
+    bitOr(
+      shl(bitAnd(rm, RV32[#thumb_mask_low_reg]), RV32[#thumb_sh_rn]),
+      bitAnd(rd, RV32[#thumb_mask_low_reg]),
+    ),
   ),
 );
 
 /// Encode 16-bit Thumb `MULS Rdm, Rn, Rdm`.
 thumb16_muls(rdm: int, rn: int) -> int = bitOr(
-  THUMB16_MULS_BASE,
-  bitOr(shl(bitAnd(rn, THUMB_MASK_LOW_REG), THUMB_SH_RN), bitAnd(rdm, THUMB_MASK_LOW_REG)),
+  RV32[#thumb16_muls_base],
+  bitOr(
+    shl(bitAnd(rn, RV32[#thumb_mask_low_reg]), RV32[#thumb_sh_rn]),
+    bitAnd(rdm, RV32[#thumb_mask_low_reg]),
+  ),
 );
 
 /// Encode 16-bit Thumb `LDR Rt, [SP, #word_off*4]`.
 thumb16_ldr_sp(rt: int, word_off: int) -> int = bitOr(
-  THUMB16_LDR_SP_BASE,
-  bitOr(shl(bitAnd(rt, THUMB_MASK_LOW_REG), THUMB_SH_RT), bitAnd(word_off, THUMB_MASK_IMM8)),
+  RV32[#thumb16_ldr_sp_base],
+  bitOr(
+    shl(bitAnd(rt, RV32[#thumb_mask_low_reg]), RV32[#thumb_sh_rt]),
+    bitAnd(word_off, RV32[#thumb_mask_imm8]),
+  ),
 );
 
 /// Encode 16-bit Thumb `STR Rt, [SP, #word_off*4]`.
 thumb16_str_sp(rt: int, word_off: int) -> int = bitOr(
-  THUMB16_STR_SP_BASE,
-  bitOr(shl(bitAnd(rt, THUMB_MASK_LOW_REG), THUMB_SH_RT), bitAnd(word_off, THUMB_MASK_IMM8)),
+  RV32[#thumb16_str_sp_base],
+  bitOr(
+    shl(bitAnd(rt, RV32[#thumb_mask_low_reg]), RV32[#thumb_sh_rt]),
+    bitAnd(word_off, RV32[#thumb_mask_imm8]),
+  ),
 );
 
 /// Encode 16-bit Thumb `SUB SP, SP, #word_cnt*4`.
-thumb16_sub_sp(word_cnt: int) -> int = bitOr(THUMB16_SUB_SP_BASE, bitAnd(word_cnt, THUMB_MASK_IMM7));
+thumb16_sub_sp(word_cnt: int) -> int = bitOr(
+  RV32[#thumb16_sub_sp_base],
+  bitAnd(word_cnt, RV32[#thumb_mask_imm7]),
+);
 
 /// Encode 16-bit Thumb `ADD SP, SP, #word_cnt*4`.
-thumb16_add_sp(word_cnt: int) -> int = bitOr(THUMB16_ADD_SP_BASE, bitAnd(word_cnt, THUMB_MASK_IMM7));
+thumb16_add_sp(word_cnt: int) -> int = bitOr(
+  RV32[#thumb16_add_sp_base],
+  bitAnd(word_cnt, RV32[#thumb_mask_imm7]),
+);
 
 /// Encode 16-bit Thumb `BX LR`.
-thumb16_bx_lr() -> int = THUMB16_BX_LR_WORD;
+thumb16_bx_lr() -> int = RV32[#thumb16_bx_lr_word];
 
 // 32-bit Thumb-2 (Cortex-M4-no-FPU only): `MUL`, `SMULL`, and `ADD.W`.
 /// Encode 32-bit Thumb-2 `MUL Rd, Rn, Rm` packed as `(hw1 << 16) | hw2`.
 thumb2_mul(rd: int, rn: int, rm: int) -> int {
-  hw1 = bitOr(THUMB2_MUL_HW1, bitAnd(rn, THUMB_MASK_REG4));
+  hw1 = bitOr(RV32[#thumb2_mul_hw1], bitAnd(rn, RV32[#thumb_mask_reg4]));
   hw2 = bitOr(
-    THUMB2_MUL_HW2,
-    bitOr(shl(bitAnd(rd, THUMB_MASK_REG4), THUMB_SH_RT), bitAnd(rm, THUMB_MASK_REG4)),
+    RV32[#thumb2_mul_hw2],
+    bitOr(shl(bitAnd(rd, RV32[#thumb_mask_reg4]), RV32[#thumb_sh_rt]), bitAnd(rm, RV32[#thumb_mask_reg4])),
   );
-  bitOr(shl(hw1, THUMB_SH_HW1), hw2)
+  bitOr(shl(hw1, RV32[#thumb_sh_hw1]), hw2)
 }
 
 /// Encode 32-bit Thumb-2 `SMULL RdLo, RdHi, Rn, Rm` packed as `(hw1 << 16) | hw2`.
 thumb2_smull(rdlo: int, rdhi: int, rn: int, rm: int) -> int {
-  hw1 = bitOr(THUMB2_SMULL_HW1, bitAnd(rn, THUMB_MASK_REG4));
+  hw1 = bitOr(RV32[#thumb2_smull_hw1], bitAnd(rn, RV32[#thumb_mask_reg4]));
   hw2 = bitOr(
-    shl(bitAnd(rdlo, THUMB_MASK_REG4), THUMB_SH_RDLO),
-    bitOr(shl(bitAnd(rdhi, THUMB_MASK_REG4), THUMB_SH_RT), bitAnd(rm, THUMB_MASK_REG4)),
+    shl(bitAnd(rdlo, RV32[#thumb_mask_reg4]), RV32[#thumb_sh_rdlo]),
+    bitOr(shl(bitAnd(rdhi, RV32[#thumb_mask_reg4]), RV32[#thumb_sh_rt]), bitAnd(rm, RV32[#thumb_mask_reg4])),
   );
-  bitOr(shl(hw1, THUMB_SH_HW1), hw2)
+  bitOr(shl(hw1, RV32[#thumb_sh_hw1]), hw2)
 }
 
 /// Encode 32-bit Thumb-2 `ADD.W Rd, Rn, Rm` packed as `(hw1 << 16) | hw2`.
 thumb2_add_w(rd: int, rn: int, rm: int) -> int {
-  hw1 = bitOr(THUMB2_ADDW_HW1, bitAnd(rn, THUMB_MASK_REG4));
-  hw2 = bitOr(shl(bitAnd(rd, THUMB_MASK_REG4), THUMB_SH_RT), bitAnd(rm, THUMB_MASK_REG4));
-  bitOr(shl(hw1, THUMB_SH_HW1), hw2)
+  hw1 = bitOr(RV32[#thumb2_addw_hw1], bitAnd(rn, RV32[#thumb_mask_reg4]));
+  hw2 = bitOr(
+    shl(bitAnd(rd, RV32[#thumb_mask_reg4]), RV32[#thumb_sh_rt]),
+    bitAnd(rm, RV32[#thumb_mask_reg4]),
+  );
+  bitOr(shl(hw1, RV32[#thumb_sh_hw1]), hw2)
 }
 
 // --- 3. Post-Emit Machine-Code Verifier (Zero FPU/VFP Opcodes, Flash Budget) ---
 /// Returns true iff RV32 low 7-bit opcode falls in FP space (LOAD/STORE-FP, FMA, OP-FP).
-rv32_word_is_fpu(w: int) -> bool = bitAnd(w, RV32_MASK_7) in RV32_FP_OPCODES;
+rv32_word_is_fpu(w: int) -> bool = bitAnd(w, RV32[#mask_7]) in RV32_FP_OPCODES;
 
 /// ARMv7-M §A5.3.18: 32-bit coprocessor/VFP/FP space spans `hw1[15:10] in {111011, 111111}`
 /// (`(hw1 & 0xEC00) == 0xEC00`, decimal `60416`).
-thumb_word_is_vfp(w: int) -> bool = if w <= THUMB_U16_MAX { false } else {
-  hw1 = shr(w, THUMB_SH_HW1);
-  bitAnd(hw1, THUMB2_VFP_MASK) == THUMB2_VFP_MASK
+thumb_word_is_vfp(w: int) -> bool = if w <= RV32[#thumb_u16_max] { false } else {
+  hw1 = shr(w, RV32[#thumb_sh_hw1]);
+  bitAnd(hw1, RV32[#thumb2_vfp_mask]) == RV32[#thumb2_vfp_mask]
 };
 
 /// Post-emit verifier enforcing zero FPU/VFP opcodes, zero Thumb-2 words on M0, and Flash cap.
@@ -347,8 +339,9 @@ mcu_verify_emitted_words(target_id: int, words: Vec(int), flash_budget: int) -> 
     initial .bytes = 0;
     w = emit_w_get(words, idx, 0);
     bad_fpu = if target_id == emit_target_rv32im() then rv32_word_is_fpu(w) else thumb_word_is_vfp(w);
-    bad_t2 = target_id == emit_target_cortex_m0() && w > THUMB_U16_MAX;
-    w_sz = if target_id == emit_target_rv32im() || w > THUMB_U16_MAX then EMIT_WORD_BYTES else 2;
+    bad_t2 = target_id == emit_target_cortex_m0() && w > RV32[#thumb_u16_max];
+    w_sz = if target_id == emit_target_rv32im()
+      || w > RV32[#thumb_u16_max] then RV32[#emit_word_bytes] else 2;
     err' = if err != 0 { err } else if bad_fpu { emit_err_fpu_rejected() } else if bad_t2 {
       emit_err_thumb2_on_m0()
     } else { emit_err_ok() };
@@ -379,33 +372,35 @@ local mcu_encode_w1(
   r1: int,
   r2: int,
 ) -> int = if is_rv {
-  if op == ir_op_add() || op == ir_op_thumb2_add_w() { rv32_enc_r(0, r2, r1, 0, rd, RV32_OPC_OP) } else if op
-    == ir_op_sub() { rv32_enc_r(RV32_FUNCT7_SUB_SRA, r2, r1, 0, rd, RV32_OPC_OP) } else if op == ir_op_mul() {
-    rv32_enc_r(1, r2, r1, 0, rd, RV32_OPC_OP)
-  } else if op == ir_op_fixed_mul_hi() { rv32_enc_r(1, r2, r1, 1, rd, RV32_OPC_OP) } else if op
-    == ir_op_shl_imm() { rv32_enc_r(0, r2, r1, 1, rd, RV32_OPC_OP_IMM) } else if op == ir_op_ashr_imm()
+  if op == ir_op_add() || op == ir_op_thumb2_add_w() {
+    rv32_enc_r(0, r2, r1, 0, rd, RV32[#opc_op])
+  } else if op == ir_op_sub() { rv32_enc_r(RV32[#funct7_sub_sra], r2, r1, 0, rd, RV32[#opc_op]) } else if op
+    == ir_op_mul() { rv32_enc_r(1, r2, r1, 0, rd, RV32[#opc_op]) } else if op == ir_op_fixed_mul_hi() {
+    rv32_enc_r(1, r2, r1, 1, rd, RV32[#opc_op])
+  } else if op == ir_op_shl_imm() { rv32_enc_r(0, r2, r1, 1, rd, RV32[#opc_op_imm]) } else if op
+    == ir_op_ashr_imm()
     || op == ir_op_cordic_step() {
-    rv32_enc_r(RV32_FUNCT7_SUB_SRA, r2, r1, RV32_FUNCT3_SRA, rd, RV32_OPC_OP_IMM)
+    rv32_enc_r(RV32[#funct7_sub_sra], r2, r1, RV32[#funct3_sra], rd, RV32[#opc_op_imm])
   } else if op == ir_op_load_frame() {
-    rv32_enc_i(r1 * EMIT_WORD_BYTES, RV32_REG_SP, 2, rd, RV32_OPC_LOAD)
+    rv32_enc_i(r1 * RV32[#emit_word_bytes], RV32[#reg_sp], 2, rd, RV32[#opc_load])
   } else if op == ir_op_store_frame() {
-    rv32_enc_s(r1 * EMIT_WORD_BYTES, rd, RV32_REG_SP, 2, RV32_OPC_STORE)
-  } else if frame_bytes > 0 { rv32_enc_i(frame_bytes, RV32_REG_SP, 0, RV32_REG_SP, RV32_OPC_OP_IMM) } else {
-    rv32_enc_i(0, RV32_REG_RA, 0, 0, RV32_OPC_JALR)
-  }
+    rv32_enc_s(r1 * RV32[#emit_word_bytes], rd, RV32[#reg_sp], 2, RV32[#opc_store])
+  } else if frame_bytes > 0 {
+    rv32_enc_i(frame_bytes, RV32[#reg_sp], 0, RV32[#reg_sp], RV32[#opc_op_imm])
+  } else { rv32_enc_i(0, RV32[#reg_ra], 0, 0, RV32[#opc_jalr]) }
 } else if op == ir_op_add() { thumb16_adds(rd, r1, r2) } else if op == ir_op_sub() {
   thumb16_subs(rd, r1, r2)
 } else if op == ir_op_mul() {
   if target_id == emit_target_cortex_m4_nofpu() { thumb2_mul(rd, r1, r2) } else if rd == r1 {
     thumb16_muls(rd, r2)
   } else if rd == r2 { thumb16_muls(rd, r1) } else { thumb16_lsls(rd, r2, 0) }
-} else if op == ir_op_fixed_mul_hi() { thumb2_smull(THUMB_SCRATCH_R12, rd, r1, r2) } else if op
+} else if op == ir_op_fixed_mul_hi() { thumb2_smull(RV32[#thumb_scratch_r12], rd, r1, r2) } else if op
   == ir_op_shl_imm() { thumb16_lsls(rd, r1, r2) } else if op == ir_op_ashr_imm()
   || op == ir_op_cordic_step() { thumb16_asrs(rd, r1, r2) } else if op == ir_op_load_frame() {
   thumb16_ldr_sp(rd, r1)
 } else if op == ir_op_store_frame() { thumb16_str_sp(rd, r1) } else if op == ir_op_thumb2_add_w() {
   thumb2_add_w(rd, r1, r2)
-} else if frame_bytes > 0 { thumb16_add_sp(frame_bytes div EMIT_WORD_BYTES) } else { thumb16_bx_lr() };
+} else if frame_bytes > 0 { thumb16_add_sp(frame_bytes div RV32[#emit_word_bytes]) } else { thumb16_bx_lr() };
 
 /// Lower packed MCU IR (`ir_bs`: 4 bytes/op = `[opcode, dst, src1, src2_or_imm]`) to verified ARM
 /// Thumb-16/Thumb-2 or RV32IM machine words; rejects FPU/heap/par/GPU ops fail-closed. Synthesizes 3-address
@@ -417,52 +412,53 @@ mcu_emit_ir_program(
   flash_budget: int,
 ) -> McuEmitReport = if target_id < emit_target_cortex_m0() || target_id > emit_target_rv32im() {
   McuEmitReport(ok: false, err: emit_err_unknown_target(), code_bytes: 0, words: [])
-} else if ir_bs.len mod EMIT_IR_STRIDE != 0
+} else if ir_bs.len mod RV32[#emit_ir_stride] != 0
   || frame_bytes < 0
-  || frame_bytes mod EMIT_WORD_BYTES != 0
-  || frame_bytes > EMIT_MAX_FRAME_BYTES {
+  || frame_bytes mod RV32[#emit_word_bytes] != 0
+  || frame_bytes > RV32[#emit_max_frame_bytes] {
   McuEmitReport(ok: false, err: emit_err_invalid_encoding(), code_bytes: 0, words: [])
 } else {
   is_rv = target_id == emit_target_rv32im();
   init_words: Vec(int) = if frame_bytes == 0 then [] else if is_rv then [
-    rv32_enc_i(-frame_bytes, RV32_REG_SP, 0, RV32_REG_SP, RV32_OPC_OP_IMM),
-  ] else [thumb16_sub_sp(frame_bytes div EMIT_WORD_BYTES)];
-  init_bytes = if frame_bytes == 0 then 0 else if is_rv then EMIT_WORD_BYTES else 2;
-  n_ops = ir_bs.len div EMIT_IR_STRIDE;
+    rv32_enc_i(-frame_bytes, RV32[#reg_sp], 0, RV32[#reg_sp], RV32[#opc_op_imm]),
+  ] else [thumb16_sub_sp(frame_bytes div RV32[#emit_word_bytes])];
+  init_bytes = if frame_bytes == 0 then 0 else if is_rv then RV32[#emit_word_bytes] else 2;
+  n_ops = ir_bs.len div RV32[#emit_ir_stride];
   st = loop idx {
     while idx < n_ops;
     initial .err = emit_err_ok();
     initial .bytes = init_bytes;
     initial .words = init_words;
-    off = idx * EMIT_IR_STRIDE;
+    off = idx * RV32[#emit_ir_stride];
     op = ir_bs.get(off) else #outOfBounds -> 0;
     rd = ir_bs.get(off + 1) else #outOfBounds -> 0;
     r1 = ir_bs.get(off + 2) else #outOfBounds -> 0;
     r2 = ir_bs.get(off + 3) else #outOfBounds -> 0;
-    max_reg = if is_rv then RV32_MASK_5 else if target_id == emit_target_cortex_m4_nofpu()
-      && op == ir_op_thumb2_add_w() then THUMB_SCRATCH_R12 else THUMB_MASK_LOW_REG;
+    max_reg = if is_rv then RV32[#mask_5] else if target_id == emit_target_cortex_m4_nofpu()
+      && op == ir_op_thumb2_add_w() then RV32[#thumb_scratch_r12] else RV32[#thumb_mask_low_reg];
     is_shift = op == ir_op_shl_imm() || op == ir_op_ashr_imm() || op == ir_op_cordic_step();
     is_mem = op == ir_op_load_frame() || op == ir_op_store_frame();
     bad_reg = op != ir_op_ret()
       && (rd > max_reg
-        || is_rv && op != ir_op_store_frame() && rd < RV32_MIN_ALLOC_REG
+        || is_rv && op != ir_op_store_frame() && rd < RV32[#min_alloc_reg]
         || op == ir_op_cordic_step() && rd == r1
         || !is_mem && r1 > max_reg
         || !is_shift && !is_mem && r2 > max_reg
-        || is_shift && r2 > THUMB_MASK_IMM5
-        || is_mem && (r1 * EMIT_WORD_BYTES >= frame_bytes || r1 > THUMB_MASK_IMM8));
+        || is_shift && r2 > RV32[#thumb_mask_imm5]
+        || is_mem && (r1 * RV32[#emit_word_bytes] >= frame_bytes || r1 > RV32[#thumb_mask_imm8]));
     next_err = mcu_check_ir_op(err, target_id, op, bad_reg);
     m0_mul_3addr = target_id == emit_target_cortex_m0() && op == ir_op_mul() && rd != r1 && rd != r2;
     w1 = if next_err != 0 then 0 else mcu_encode_w1(target_id, is_rv, frame_bytes, op, rd, r1, r2);
     has_w2 = next_err == 0
       && (op == ir_op_cordic_step() || op == ir_op_ret() && frame_bytes > 0 || m0_mul_3addr);
     w2 = if !has_w2 { 0 } else if op == ir_op_cordic_step() {
-      if is_rv then rv32_enc_r(0, rd, r1, 0, rd, RV32_OPC_OP) else thumb16_adds(rd, r1, rd)
+      if is_rv then rv32_enc_r(0, rd, r1, 0, rd, RV32[#opc_op]) else thumb16_adds(rd, r1, rd)
     } else if m0_mul_3addr { thumb16_muls(rd, r1) } else {
-      if is_rv then rv32_enc_i(0, RV32_REG_RA, 0, 0, RV32_OPC_JALR) else thumb16_bx_lr()
+      if is_rv then rv32_enc_i(0, RV32[#reg_ra], 0, 0, RV32[#opc_jalr]) else thumb16_bx_lr()
     };
-    s1 = if next_err != 0 then 0 else if is_rv || w1 > THUMB_U16_MAX then EMIT_WORD_BYTES else 2;
-    s2 = if !has_w2 then 0 else if is_rv || w2 > THUMB_U16_MAX then EMIT_WORD_BYTES else 2;
+    s1 = if next_err != 0 then 0 else if is_rv
+      || w1 > RV32[#thumb_u16_max] then RV32[#emit_word_bytes] else 2;
+    s2 = if !has_w2 then 0 else if is_rv || w2 > RV32[#thumb_u16_max] then RV32[#emit_word_bytes] else 2;
     ws1 = if next_err == 0 then words.push(w1) else words;
     ws2 = if has_w2 then ws1.push(w2) else ws1;
     err' = next_err;

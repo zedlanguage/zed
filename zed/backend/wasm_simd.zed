@@ -14,56 +14,41 @@ WASM_SIMD_KERNEL_T158_BASE3_DOT() -> int = 3;
 
 WASM_SIMD_KERNEL_BROWSER_ZED0() -> int = 4;
 
-/// Exhaustive wildcard-free O(1) zero-allocation Wasm SIMD128 opcode table (IDs `0..=14`): 0=v128.load,
-/// 1=v128.store, 2=v128.const, 3=i8x16.shuffle, 4=i8x16.swizzle, 5=i8x16.splat, 6=i8x16.extract_lane_s,
-/// 7=i8x16.replace_lane, 8=i32x4.extract_lane, 9=v128.and, 10=i8x16.shr_u, 11=i16x8.extend_low_i8x16_s,
-/// 12=i16x8.extend_high_i8x16_s, 13=i32x4.add, 14=i32x4.dot_i16x8_s.
-local WSM_OP_V128_LOAD = 0;
-
-local WSM_OP_V128_STORE = 11;
-
-local WSM_OP_V128_CONST = 12;
-
-local WSM_OP_I8X16_SHUFFLE = 13;
-
-local WSM_OP_I8X16_SWIZZLE = 14;
-
-local WSM_OP_I8X16_SPLAT = 15;
-
-local WSM_OP_I8X16_EXT_S = 21;
-
-local WSM_OP_I8X16_REPLACE = 23;
-
-local WSM_OP_I32X4_EXT = 27;
-
-local WSM_OP_V128_AND = 78;
-
-local WSM_OP_I8X16_SHR_U = 109;
-
-local WSM_OP_I16X8_EXT_LO_S = 135;
-
-local WSM_OP_I16X8_EXT_HI_S = 136;
-
-local WSM_OP_I32X4_ADD = 174;
-
-local WSM_OP_I32X4_DOT_S = 186;
+/// Total constant map for `wasm_simd.zed`.
+local WSM = {
+  #op_v128_load -> 0,
+  #op_v128_store -> 11,
+  #op_v128_const -> 12,
+  #op_i8x16_shuffle -> 13,
+  #op_i8x16_swizzle -> 14,
+  #op_i8x16_splat -> 15,
+  #op_i8x16_ext_s -> 21,
+  #op_i8x16_replace -> 23,
+  #op_i32x4_ext -> 27,
+  #op_v128_and -> 78,
+  #op_i8x16_shr_u -> 109,
+  #op_i16x8_ext_lo_s -> 135,
+  #op_i16x8_ext_hi_s -> 136,
+  #op_i32x4_add -> 174,
+  #op_i32x4_dot_s -> 186,
+};
 
 wasm_simd_opcode_code(op_id: int) -> int | #invalidSimdOp = match op_id {
-  0 -> WSM_OP_V128_LOAD,
-  1 -> WSM_OP_V128_STORE,
-  2 -> WSM_OP_V128_CONST,
-  3 -> WSM_OP_I8X16_SHUFFLE,
-  4 -> WSM_OP_I8X16_SWIZZLE,
-  5 -> WSM_OP_I8X16_SPLAT,
-  6 -> WSM_OP_I8X16_EXT_S,
-  7 -> WSM_OP_I8X16_REPLACE,
-  8 -> WSM_OP_I32X4_EXT,
-  9 -> WSM_OP_V128_AND,
-  10 -> WSM_OP_I8X16_SHR_U,
-  11 -> WSM_OP_I16X8_EXT_LO_S,
-  12 -> WSM_OP_I16X8_EXT_HI_S,
-  13 -> WSM_OP_I32X4_ADD,
-  14 -> WSM_OP_I32X4_DOT_S,
+  0 -> WSM[#op_v128_load],
+  1 -> WSM[#op_v128_store],
+  2 -> WSM[#op_v128_const],
+  3 -> WSM[#op_i8x16_shuffle],
+  4 -> WSM[#op_i8x16_swizzle],
+  5 -> WSM[#op_i8x16_splat],
+  6 -> WSM[#op_i8x16_ext_s],
+  7 -> WSM[#op_i8x16_replace],
+  8 -> WSM[#op_i32x4_ext],
+  9 -> WSM[#op_v128_and],
+  10 -> WSM[#op_i8x16_shr_u],
+  11 -> WSM[#op_i16x8_ext_lo_s],
+  12 -> WSM[#op_i16x8_ext_hi_s],
+  13 -> WSM[#op_i32x4_add],
+  14 -> WSM[#op_i32x4_dot_s],
   _ -> #invalidSimdOp,
 };
 

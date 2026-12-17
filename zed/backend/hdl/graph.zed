@@ -3,117 +3,89 @@
 //! detector with exact cycle witness extraction.
 
 // Hardware operator opcodes (`0..=13`)
-local HG_OP_INPUT = 0;
-
-local HG_OP_CONST = 1;
-
-local HG_OP_ADD = 2;
-
-local HG_OP_SUB = 3;
-
-local HG_OP_MUL = 4;
-
-local HG_OP_AND = 5;
-
-local HG_OP_OR = 6;
-
-local HG_OP_XOR = 7;
-
-local HG_OP_SHL = 8;
-
-local HG_OP_SHR = 9;
-
-local HG_OP_MUX = 10;
-
-local HG_OP_REG = 11;
-
-local HG_OP_OUTPUT = 12;
-
-local HG_OP_CMP_LT = 13;
+/// Total constant map for `hdl/graph.zed`.
+local HG = {
+  #op_input -> 0,
+  #op_const -> 1,
+  #op_add -> 2,
+  #op_sub -> 3,
+  #op_mul -> 4,
+  #op_and -> 5,
+  #op_or -> 6,
+  #op_xor -> 7,
+  #op_shl -> 8,
+  #op_shr -> 9,
+  #op_mux -> 10,
+  #op_reg -> 11,
+  #op_output -> 12,
+  #op_cmp_lt -> 13,
+  #max_slots -> 3,
+  #depth_zero -> 0,
+  #depth_alu -> 1,
+  #depth_mul -> 2,
+  #arity_0 -> 0,
+  #arity_1 -> 1,
+  #arity_2 -> 2,
+  #arity_3 -> 3,
+  #err_ok -> 0,
+  #err_bad_target -> 1,
+  #err_malformed -> 2,
+  #err_bad_op -> 3,
+  #err_width_ovf -> 4,
+  #err_bad_node -> 5,
+  #err_neg_delay -> 6,
+  #err_queue_ovf -> 7,
+  #err_bad_slot -> 8,
+  #err_dup_slot -> 9,
+  #err_missing_op -> 10,
+  #err_width_mismatch -> 11,
+};
 
 // Operator arity, depth, and slot-table stride
-local HG_MAX_SLOTS = 3;
-
-local HG_DEPTH_ZERO = 0;
-
-local HG_DEPTH_ALU = 1;
-
-local HG_DEPTH_MUL = 2;
-
-local HG_ARITY_0 = 0;
-
-local HG_ARITY_1 = 1;
-
-local HG_ARITY_2 = 2;
-
-local HG_ARITY_3 = 3;
 
 // Structured graph validation error codes (`0..=11`)
-local HG_ERR_OK = 0;
-
-local HG_ERR_BAD_TARGET = 1;
-
-local HG_ERR_MALFORMED = 2;
-
-local HG_ERR_BAD_OP = 3;
-
-local HG_ERR_WIDTH_OVF = 4;
-
-local HG_ERR_BAD_NODE = 5;
-
-local HG_ERR_NEG_DELAY = 6;
-
-local HG_ERR_QUEUE_OVF = 7;
-
-local HG_ERR_BAD_SLOT = 8;
-
-local HG_ERR_DUP_SLOT = 9;
-
-local HG_ERR_MISSING_OP = 10;
-
-local HG_ERR_WIDTH_MISMATCH = 11;
 
 /// Hardware opcode for primary input port (`0`).
-HDL_OP_INPUT() -> int = HG_OP_INPUT;
+HDL_OP_INPUT() -> int = HG[#op_input];
 
 /// Hardware opcode for compile-time constant literal (`1`).
-HDL_OP_CONST() -> int = HG_OP_CONST;
+HDL_OP_CONST() -> int = HG[#op_const];
 
 /// Hardware opcode for unsigned wrapping addition (`2`).
-HDL_OP_ADD() -> int = HG_OP_ADD;
+HDL_OP_ADD() -> int = HG[#op_add];
 
 /// Hardware opcode for unsigned wrapping subtraction (`3`).
-HDL_OP_SUB() -> int = HG_OP_SUB;
+HDL_OP_SUB() -> int = HG[#op_sub];
 
 /// Hardware opcode for hardware multiplication (`4`).
-HDL_OP_MUL() -> int = HG_OP_MUL;
+HDL_OP_MUL() -> int = HG[#op_mul];
 
 /// Hardware opcode for bitwise AND (`5`).
-HDL_OP_AND() -> int = HG_OP_AND;
+HDL_OP_AND() -> int = HG[#op_and];
 
 /// Hardware opcode for bitwise OR (`6`).
-HDL_OP_OR() -> int = HG_OP_OR;
+HDL_OP_OR() -> int = HG[#op_or];
 
 /// Hardware opcode for bitwise XOR (`7`).
-HDL_OP_XOR() -> int = HG_OP_XOR;
+HDL_OP_XOR() -> int = HG[#op_xor];
 
 /// Hardware opcode for constant shift-left (`8`).
-HDL_OP_SHL() -> int = HG_OP_SHL;
+HDL_OP_SHL() -> int = HG[#op_shl];
 
 /// Hardware opcode for constant shift-right (`9`).
-HDL_OP_SHR() -> int = HG_OP_SHR;
+HDL_OP_SHR() -> int = HG[#op_shr];
 
 /// Hardware opcode for 3-input multiplexer (`10`).
-HDL_OP_MUX() -> int = HG_OP_MUX;
+HDL_OP_MUX() -> int = HG[#op_mux];
 
 /// Hardware opcode for synchronous D-flip-flop register (`11`).
-HDL_OP_REG() -> int = HG_OP_REG;
+HDL_OP_REG() -> int = HG[#op_reg];
 
 /// Hardware opcode for primary output port (`12`).
-HDL_OP_OUTPUT() -> int = HG_OP_OUTPUT;
+HDL_OP_OUTPUT() -> int = HG[#op_output];
 
 /// Hardware opcode for unsigned less-than comparator (`13`).
-HDL_OP_CMP_LT() -> int = HG_OP_CMP_LT;
+HDL_OP_CMP_LT() -> int = HG[#op_cmp_lt];
 
 /// Construct an empty integer vector.
 hdl_empty_ints() -> [int] = [];
@@ -136,20 +108,21 @@ hdl_set_i(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
 } else { xs };
 
 /// Combinational logic depth cost per hardware operator (`MUL` = 2, ALU/MUX/CMP = 1, I/O/REG = 0).
-hdl_op_logic_depth(op: int) -> int | #invalidOp = if op == HG_OP_INPUT
-  || op == HG_OP_CONST
-  || op == HG_OP_REG
-  || op == HG_OP_OUTPUT { HG_DEPTH_ZERO } else if op == HG_OP_MUL { HG_DEPTH_MUL } else if op >= HG_OP_ADD
-  && op <= HG_OP_CMP_LT { HG_DEPTH_ALU } else { #invalidOp };
+hdl_op_logic_depth(op: int) -> int | #invalidOp = if op == HG[#op_input]
+  || op == HG[#op_const]
+  || op == HG[#op_reg]
+  || op == HG[#op_output] { HG[#depth_zero] } else if op == HG[#op_mul] { HG[#depth_mul] } else if op
+  >= HG[#op_add]
+  && op <= HG[#op_cmp_lt] { HG[#depth_alu] } else { #invalidOp };
 
 /// Required incoming operand count for each hardware operator (`0..=3`).
-hdl_op_arity(op: int) -> int | #invalidOp = if op == HG_OP_INPUT || op == HG_OP_CONST {
-  HG_ARITY_0
-} else if op == HG_OP_SHL || op == HG_OP_SHR || op == HG_OP_REG || op == HG_OP_OUTPUT {
-  HG_ARITY_1
-} else if op == HG_OP_MUX { HG_ARITY_3 } else if op >= HG_OP_ADD && op <= HG_OP_CMP_LT { HG_ARITY_2 } else {
-  #invalidOp
-};
+hdl_op_arity(op: int) -> int | #invalidOp = if op == HG[#op_input] || op == HG[#op_const] {
+  HG[#arity_0]
+} else if op == HG[#op_shl] || op == HG[#op_shr] || op == HG[#op_reg] || op == HG[#op_output] {
+  HG[#arity_1]
+} else if op == HG[#op_mux] { HG[#arity_3] } else if op >= HG[#op_add] && op <= HG[#op_cmp_lt] {
+  HG[#arity_2]
+} else { #invalidOp };
 
 /// Structure-of-arrays hardware netlist with per-node opcode/width/param and directed edges carrying operand
 /// slot (`0..=2`) and explicit register delay `edge_delay`.
@@ -168,7 +141,7 @@ struct HdlGraph {
 /// synchronous D-flip-flop (REG) carries Delta(e) >= 1; zero-delay combinational wires carry Delta(e) == 0.
 hdl_edge_clock_delay(g: HdlGraph, e: int) -> int {
   d = hdl_get_i(g.edge_delay, e, 0);
-  if d > 0 then d else if hdl_get_i(g.node_op, hdl_get_i(g.edge_dst, e, -1), -1) == HG_OP_REG then 1 else 0
+  if d > 0 then d else if hdl_get_i(g.node_op, hdl_get_i(g.edge_dst, e, -1), -1) == HG[#op_reg] then 1 else 0
 }
 
 // Validates all edges (bounds, delays, slot arity, duplicates, SHR width) and missing slots.
@@ -178,39 +151,39 @@ local hdl_validate_edges_impl(g: HdlGraph, cfg: [int]) -> int {
   m = g.edge_src.len;
   ev = loop {
     initial e = 0;
-    initial .seen = hdl_fill_ints(n * HG_MAX_SLOTS, 0);
-    initial .err = HG_ERR_OK;
-    while e < m && err == HG_ERR_OK;
+    initial .seen = hdl_fill_ints(n * HG[#max_slots], 0);
+    initial .err = HG[#err_ok];
+    while e < m && err == HG[#err_ok];
     src = hdl_get_i(g.edge_src, e, -1);
     dst = hdl_get_i(g.edge_dst, e, -1);
     slot = hdl_get_i(g.edge_slot, e, -1);
     del = hdl_get_i(g.edge_delay, e, -1);
     dop = hdl_get_i(g.node_op, dst, -1);
     ar = hdl_op_arity(dop) else #invalidOp -> -1;
-    key = dst * HG_MAX_SLOTS + slot;
-    ne = if src < 0 || src >= n || dst < 0 || dst >= n then HG_ERR_BAD_NODE else if del
-      < 0 then HG_ERR_NEG_DELAY else if del > max_q then HG_ERR_QUEUE_OVF else if slot < 0
-      || slot >= ar then HG_ERR_BAD_SLOT else if dop == HG_OP_SHR
+    key = dst * HG[#max_slots] + slot;
+    ne = if src < 0 || src >= n || dst < 0 || dst >= n then HG[#err_bad_node] else if del
+      < 0 then HG[#err_neg_delay] else if del > max_q then HG[#err_queue_ovf] else if slot < 0
+      || slot >= ar then HG[#err_bad_slot] else if dop == HG[#op_shr]
       && slot == 0
       && hdl_get_i(g.node_width, src, -1)
-        != hdl_get_i(g.node_width, dst, -2) then HG_ERR_WIDTH_MISMATCH else if hdl_get_i(seen, key, 0)
-      != 0 then HG_ERR_DUP_SLOT else HG_ERR_OK;
+        != hdl_get_i(g.node_width, dst, -2) then HG[#err_width_mismatch] else if hdl_get_i(seen, key, 0)
+      != 0 then HG[#err_dup_slot] else HG[#err_ok];
     err' = ne;
-    seen' = if ne == HG_ERR_OK then hdl_set_i(seen, key, 1) else seen;
+    seen' = if ne == HG[#err_ok] then hdl_set_i(seen, key, 1) else seen;
     e' = e + 1;
   };
-  if ev.err != HG_ERR_OK { ev.err } else {
+  if ev.err != HG[#err_ok] { ev.err } else {
     miss = loop {
       initial u = 0;
       initial .bad = false;
       while u < n && !bad;
       ar = hdl_op_arity(hdl_get_i(g.node_op, u, -1)) else #invalidOp -> 0;
-      bad' = ar >= HG_ARITY_1 && hdl_get_i(ev.seen, u * HG_MAX_SLOTS, 0) != 1
-        || ar >= HG_ARITY_2 && hdl_get_i(ev.seen, u * HG_MAX_SLOTS + 1, 0) != 1
-        || ar >= HG_ARITY_3 && hdl_get_i(ev.seen, u * HG_MAX_SLOTS + 2, 0) != 1;
+      bad' = ar >= HG[#arity_1] && hdl_get_i(ev.seen, u * HG[#max_slots], 0) != 1
+        || ar >= HG[#arity_2] && hdl_get_i(ev.seen, u * HG[#max_slots] + 1, 0) != 1
+        || ar >= HG[#arity_3] && hdl_get_i(ev.seen, u * HG[#max_slots] + 2, 0) != 1;
       u' = u + 1;
     }.bad;
-    if miss then HG_ERR_MISSING_OP else HG_ERR_OK
+    if miss then HG[#err_missing_op] else HG[#err_ok]
   }
 }
 
@@ -221,33 +194,33 @@ local hdl_graph_validate_impl(g: HdlGraph, cfg: [int]) -> int {
   max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> -1;
   n = g.num_nodes;
   m = g.edge_src.len;
-  if max_w < 0 || max_q < 0 { HG_ERR_BAD_TARGET } else if n <= 0
+  if max_w < 0 || max_q < 0 { HG[#err_bad_target] } else if n <= 0
     || g.node_op.len != n
     || g.node_width.len != n
     || g.node_param.len != n
     || g.edge_dst.len != m
     || g.edge_slot.len != m
-    || g.edge_delay.len != m { HG_ERR_MALFORMED } else {
+    || g.edge_delay.len != m { HG[#err_malformed] } else {
     nv = loop {
       initial u = 0;
       initial seen_io = hdl_fill_ints(n * 2, 0);
-      initial .err = HG_ERR_OK;
-      while u < n && err == HG_ERR_OK;
+      initial .err = HG[#err_ok];
+      while u < n && err == HG[#err_ok];
       op = hdl_get_i(g.node_op, u, -1);
       w = hdl_get_i(g.node_width, u, 0);
       p = hdl_get_i(g.node_param, u, 0);
       ar = hdl_op_arity(op) else #invalidOp -> -1;
-      is_io = op == HG_OP_INPUT || op == HG_OP_OUTPUT;
-      io_key = p * 2 + (if op == HG_OP_OUTPUT then 1 else 0);
-      bad_sh = (op == HG_OP_SHL || op == HG_OP_SHR) && p < 0;
+      is_io = op == HG[#op_input] || op == HG[#op_output];
+      io_key = p * 2 + (if op == HG[#op_output] then 1 else 0);
+      bad_sh = (op == HG[#op_shl] || op == HG[#op_shr]) && p < 0;
       bad_io = is_io && (p < 0 || p >= n || hdl_get_i(seen_io, io_key, 0) != 0);
-      ne = if ar < 0 then HG_ERR_BAD_OP else if w <= 0 || w > max_w then HG_ERR_WIDTH_OVF else if bad_sh
-        || bad_io then HG_ERR_MALFORMED else HG_ERR_OK;
+      ne = if ar < 0 then HG[#err_bad_op] else if w <= 0 || w > max_w then HG[#err_width_ovf] else if bad_sh
+        || bad_io then HG[#err_malformed] else HG[#err_ok];
       err' = ne;
-      seen_io' = if ne == HG_ERR_OK && is_io then hdl_set_i(seen_io, io_key, 1) else seen_io;
+      seen_io' = if ne == HG[#err_ok] && is_io then hdl_set_i(seen_io, io_key, 1) else seen_io;
       u' = u + 1;
     };
-    if nv.err != HG_ERR_OK then nv.err else hdl_validate_edges_impl(g, [max_q])
+    if nv.err != HG[#err_ok] then nv.err else hdl_validate_edges_impl(g, [max_q])
   }
 }
 
@@ -265,15 +238,15 @@ hdl_graph_err_atom(code: int) -> #invalidHdlTarget
   | #invalidSlot
   | #duplicateSlot
   | #missingOperand
-  | #widthMismatch = if code == HG_ERR_BAD_TARGET { #invalidHdlTarget } else if code == HG_ERR_MALFORMED {
+  | #widthMismatch = if code == HG[#err_bad_target] { #invalidHdlTarget } else if code == HG[#err_malformed] {
   #malformedGraph
-} else if code == HG_ERR_BAD_OP { #invalidOp } else if code == HG_ERR_WIDTH_OVF {
+} else if code == HG[#err_bad_op] { #invalidOp } else if code == HG[#err_width_ovf] {
   #bitWidthOverflow
-} else if code == HG_ERR_BAD_NODE { #invalidNodeId } else if code == HG_ERR_NEG_DELAY {
+} else if code == HG[#err_bad_node] { #invalidNodeId } else if code == HG[#err_neg_delay] {
   #negativeEdgeDelay
-} else if code == HG_ERR_QUEUE_OVF { #queueBoundExceeded } else if code == HG_ERR_BAD_SLOT {
+} else if code == HG[#err_queue_ovf] { #queueBoundExceeded } else if code == HG[#err_bad_slot] {
   #invalidSlot
-} else if code == HG_ERR_DUP_SLOT { #duplicateSlot } else if code == HG_ERR_MISSING_OP {
+} else if code == HG[#err_dup_slot] { #duplicateSlot } else if code == HG[#err_missing_op] {
   #missingOperand
 } else { #widthMismatch };
 
@@ -292,7 +265,7 @@ hdl_graph_validate(g: HdlGraph, target_id: int) -> int
   | #missingOperand
   | #widthMismatch {
   code = hdl_graph_validate_code(g, target_id);
-  if code == HG_ERR_OK then g.num_nodes else hdl_graph_err_atom(code)
+  if code == HG[#err_ok] then g.num_nodes else hdl_graph_err_atom(code)
 }
 
 /// Compressed Sparse Row (CSR) adjacency over zero-delay edges (`delays[e] == 0`), reused for both forward

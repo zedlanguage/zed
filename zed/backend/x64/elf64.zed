@@ -2,6 +2,9 @@
 //! hot-patcher (`x64_patch_rel32`) and relocatable ELF64 `.o` emitter (`EM_X86_64 = 62`, `.text`,
 //! `.rela.text` `R_X86_64_PLT32`, `.symtab`, `.strtab`, `.shstrtab`).
 
+/// ELF64 self-check magic bytes (`0x7F`, `EM_X86_64 = 62`, patched disp `27`).
+local ELF_CHK_K = { #disp_ok -> 27, #elf_mag0 -> 127, #em_x86_64 -> 62 };
+
 local elf_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
 local elf_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
@@ -212,9 +215,9 @@ elf64_self_check() -> int {
   stub: Vec(int) = [232, 0, 0, 0, 0, 195];
   patched = x64_patch_rel32(stub, 1, 32, -4);
   elf = x64_emit_elf64(stub, [0], [6], [1], true);
-  ok = if elf_get(patched, 1, 0) == 27
-    && elf_get(elf, 0, 0) == 127
-    && elf_get(elf, 18, 0) == 62 then 1 else 0;
+  ok = if elf_get(patched, 1, 0) == ELF_CHK_K[#disp_ok]
+    && elf_get(elf, 0, 0) == ELF_CHK_K[#elf_mag0]
+    && elf_get(elf, 18, 0) == ELF_CHK_K[#em_x86_64] then 1 else 0;
   ok * 10000 + elf.len
 }
 

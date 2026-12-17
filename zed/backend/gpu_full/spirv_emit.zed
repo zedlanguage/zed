@@ -6,43 +6,29 @@
 //! parallel tree reduction, and cert-gated Ozaki II CRT integer residue matmul.
 
 // Vulkan workgroup, shared-memory, Ozaki II, and adversarial shader constants
-local SPV_DEC_BASE = 10;
-
-local SPV_ASCII_ZERO = 48;
-
-local SPV_TILE_MIN = 4;
-
-local SPV_TILE_MAX = 32;
-
-local SPV_MAX_WG_THREADS = 1024;
-
-local SPV_SUBGROUP_SIZE = 32;
-
-local SPV_PAD_MAX = 8;
-
-local SPV_F32_BYTES = 4;
-
-local SPV_SMEM_LIMIT_32K = 32768;
-
-local SPV_MIN_OZAKI_MOD = 2;
-
-local SPV_MAX_OZAKI_MOD = 251;
-
-local SPV_ADV_PHI_DIV = 5;
-
-local SPV_ADV_SMEM_DIV = 6;
-
-local SPV_ADV_SWITCH_DIV = 7;
-
-local SPV_ADV_EXTINST_DIV = 8;
-
-local SPV_ADV_SMEM_OVF = 9;
-
-local SPV_BENCH_SIDE_LG = 16;
-
-local SPV_BENCH_SIDE_SM = 8;
-
-local SPV_BENCH_REDUCE_X = 128;
+/// Total constant map for `gpu_full/spirv_emit.zed`.
+local SPV = {
+  #dec_base -> 10,
+  #ascii_zero -> 48,
+  #tile_min -> 4,
+  #tile_max -> 32,
+  #max_wg_threads -> 1024,
+  #subgroup_size -> 32,
+  #pad_max -> 8,
+  #f32_bytes -> 4,
+  #smem_limit_32k -> 32768,
+  #min_ozaki_mod -> 2,
+  #max_ozaki_mod -> 251,
+  #adv_phi_div -> 5,
+  #adv_smem_div -> 6,
+  #adv_switch_div -> 7,
+  #adv_extinst_div -> 8,
+  #adv_smem_ovf -> 9,
+  #bench_side_lg -> 16,
+  #bench_side_sm -> 8,
+  #bench_reduce_x -> 128,
+  #i64_min_sentinel -> -9223372036854775807,
+};
 
 /// Configuration record for Vulkan compute GLSL 450 shader generation.
 struct SpvKernelSpec {
@@ -58,20 +44,17 @@ struct SpvKernelSpec {
 /// Fail-closed Vulkan/SPIR-V shader emission validation errors.
 type SpvEmitError = #invalidWorkgroup | #smemLimitExceeded | #unverifiedOzakiCert | #invalidOzakiModulus;
 
-/// Iterative exact decimal integer formatter using total `from_codepoint` (zero digit ladders).
-local SPV_I64_MIN_SENTINEL = -9223372036854775807;
-
 local spv_int_str(n: int) -> Utf8String {
-  if n == 0 { "0" } else if n < SPV_I64_MIN_SENTINEL { "-9223372036854775808" } else if n < 0 {
+  if n == 0 { "0" } else if n < SPV[#i64_min_sentinel] { "-9223372036854775808" } else if n < 0 {
     "-" ++ spv_int_str(0 - n)
   } else {
     loop {
       initial cur = n;
       initial out: Utf8String = "";
       while cur > 0;
-      d = cur mod SPV_DEC_BASE;
-      ch = from_codepoint(if d >= 0 && d < SPV_DEC_BASE then SPV_ASCII_ZERO + d else SPV_ASCII_ZERO);
-      cur' = cur div SPV_DEC_BASE;
+      d = cur mod SPV[#dec_base];
+      ch = from_codepoint(if d >= 0 && d < SPV[#dec_base] then SPV[#ascii_zero] + d else SPV[#ascii_zero]);
+      cur' = cur div SPV[#dec_base];
       out' = ch ++ out;
       out'
     }
@@ -88,19 +71,19 @@ spv_validate_spec(spec: SpvKernelSpec) -> int | SpvEmitError {
   tk = spec.tile_k;
   pd = spec.pad_smem;
   rx = spec.reduce_local_x;
-  if lx < SPV_TILE_MIN
-    || lx > SPV_TILE_MAX
-    || ly < SPV_TILE_MIN
-    || ly > SPV_TILE_MAX
-    || tk < SPV_TILE_MIN
-    || tk > SPV_TILE_MAX
-    || lx * ly > SPV_MAX_WG_THREADS
-    || lx * ly mod SPV_SUBGROUP_SIZE != 0
+  if lx < SPV[#tile_min]
+    || lx > SPV[#tile_max]
+    || ly < SPV[#tile_min]
+    || ly > SPV[#tile_max]
+    || tk < SPV[#tile_min]
+    || tk > SPV[#tile_max]
+    || lx * ly > SPV[#max_wg_threads]
+    || lx * ly mod SPV[#subgroup_size] != 0
     || pd < 0
-    || pd > SPV_PAD_MAX
+    || pd > SPV[#pad_max]
     || !spv_is_valid_reduce_wg(rx) { #invalidWorkgroup } else {
-    smem = (ly * (tk + pd) + tk * (lx + pd)) * SPV_F32_BYTES;
-    if smem > SPV_SMEM_LIMIT_32K then #smemLimitExceeded else smem
+    smem = (ly * (tk + pd) + tk * (lx + pd)) * SPV[#f32_bytes];
+    if smem > SPV[#smem_limit_32k] then #smemLimitExceeded else smem
   }
 }
 
@@ -299,8 +282,8 @@ spv_emit_workgroup_reduce_glsl(spec: SpvKernelSpec) -> Utf8String | SpvEmitError
 
 /// Cert-gated Vulkan GLSL 450 Ozaki II integer CRT residue tiled GEMM shader (`#unverifiedOzakiCert`).
 spv_emit_ozaki_residue_gemm_glsl(spec: SpvKernelSpec) -> Utf8String | SpvEmitError {
-  if !spec.ozaki_cert_verified { #unverifiedOzakiCert } else if spec.ozaki_modulus < SPV_MIN_OZAKI_MOD
-    || spec.ozaki_modulus > SPV_MAX_OZAKI_MOD { #invalidOzakiModulus } else {
+  if !spec.ozaki_cert_verified { #unverifiedOzakiCert } else if spec.ozaki_modulus < SPV[#min_ozaki_mod]
+    || spec.ozaki_modulus > SPV[#max_ozaki_mod] { #invalidOzakiModulus } else {
     match spv_validate_spec(spec) {
       #invalidWorkgroup -> #invalidWorkgroup,
       #smemLimitExceeded -> #smemLimitExceeded,
@@ -387,23 +370,23 @@ spv_emit_divergent_barrier_mutation() -> Utf8String = "#version 450\n"
 spv_emit_r8_adversarial_glsl(kind: int) -> Utf8String {
   hdr = "#version 450\nlayout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;\n"
     ++ "layout(set = 0, binding = 0) buffer OutBuf { uint dst[]; };\n";
-  if kind == SPV_ADV_PHI_DIV {
+  if kind == SPV[#adv_phi_div] {
     hdr
       ++ "void main() {\n  uint x = 0u;\n  for (uint i = 0u; i < 2u; ++i) {\n"
       ++ "    if (x < 16u) { barrier(); }\n    x = gl_LocalInvocationID.x;\n  }\n  dst[0] = x;\n}\n"
-  } else if kind == SPV_ADV_SMEM_DIV {
+  } else if kind == SPV[#adv_smem_div] {
     hdr
       ++ "shared uint sm[32];\nvoid main() {\n  sm[0] = gl_LocalInvocationID.x;\n"
       ++ "  uint v = sm[0];\n  if (v < 16u) { barrier(); }\n  dst[0] = v;\n}\n"
-  } else if kind == SPV_ADV_SWITCH_DIV {
+  } else if kind == SPV[#adv_switch_div] {
     hdr
       ++ "void main() {\n  switch (gl_LocalInvocationID.x & 3u) {\n"
       ++ "    case 0u: barrier(); dst[0] = 1u; break;\n    default: dst[0] = 2u; break;\n  }\n}\n"
-  } else if kind == SPV_ADV_EXTINST_DIV {
+  } else if kind == SPV[#adv_extinst_div] {
     hdr
       ++ "void main() {\n  float f = abs(float(gl_LocalInvocationID.x));\n"
       ++ "  if (f < 16.0) { barrier(); }\n  dst[0] = uint(f);\n}\n"
-  } else if kind == SPV_ADV_SMEM_OVF {
+  } else if kind == SPV[#adv_smem_ovf] {
     hdr ++ "shared vec4 big[4096];\nvoid main() {\n  big[0] = vec4(1.0);\n  dst[0] = uint(big[0].x);\n}\n"
   } else {
     hdr
@@ -418,15 +401,15 @@ spv_bench_emit_batch_linear(n: int) -> int {
     loop i {
       initial acc = 0;
       while i < n;
-      side = if i mod 2 == 0 then SPV_BENCH_SIDE_LG else SPV_BENCH_SIDE_SM;
+      side = if i mod 2 == 0 then SPV[#bench_side_lg] else SPV[#bench_side_sm];
       spec = SpvKernelSpec(
         local_x: side,
         local_y: side,
         tile_k: side,
         pad_smem: 1,
-        reduce_local_x: SPV_BENCH_REDUCE_X,
+        reduce_local_x: SPV[#bench_reduce_x],
         ozaki_cert_verified: true,
-        ozaki_modulus: SPV_MAX_OZAKI_MOD,
+        ozaki_modulus: SPV[#max_ozaki_mod],
       );
       b = match spv_emit_tiled_gemm_glsl(spec) {
         #invalidWorkgroup -> 0,
