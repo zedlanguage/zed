@@ -3,8 +3,21 @@
 //!
 //! All functions are pure, total, strictly iterative, and `O(n)` in slice length.
 
-/// Exclusive upper bound of 7-bit ASCII bytes (`128`).
-local TU_ASCII_LIMIT = 128;
+local K = {
+  #tu_ascii_limit -> 128,
+  #tu_surrogate_lo_max -> 55295,
+  #tu_surrogate_hi_min -> 57344,
+  #tu_unicode_max -> 1114111,
+  #tu_replacement_cp -> 65533,
+  #tu_dec_base -> 10,
+  #tu_nibble_mask -> 15,
+  #tu_nibble_shift -> 4,
+  #tu_hex_shift_8 -> 8,
+  #tu_hex_shift_12 -> 12,
+  #tu_ascii_zero -> 48,
+  #tu_hex_upper_offset -> 55,
+  #tu_hex_lower_offset -> 87,
+};
 
 /// UTF-8 decoding masks, limits, shifts, and byte widths.
 local TU_UTF8 = {
@@ -23,42 +36,6 @@ local TU_UTF8 = {
   .w3 = 3;
   .w4 = 4;
 };
-
-/// Highest BMP scalar below surrogate gap (`0xD7FF` = `55295`).
-local TU_SURROGATE_LO_MAX = 55295;
-
-/// Lowest BMP scalar above surrogate gap (`0xE000` = `57344`).
-local TU_SURROGATE_HI_MIN = 57344;
-
-/// Maximum Unicode scalar value (`0x10FFFF` = `1114111`).
-local TU_UNICODE_MAX = 1114111;
-
-/// Unicode REPLACEMENT CHARACTER (`U+FFFD` = `65533`).
-local TU_REPLACEMENT_CP = 65533;
-
-/// Decimal radix (`10`).
-local TU_DEC_BASE = 10;
-
-/// 4-bit hex nibble mask (`15`).
-local TU_NIBBLE_MASK = 15;
-
-/// Hex nibble shift (`4`).
-local TU_NIBBLE_SHIFT = 4;
-
-/// Hex nibble shift for byte 1 (`8`).
-local TU_HEX_SHIFT_8 = 8;
-
-/// Hex nibble shift for nibble 3 (`12`).
-local TU_HEX_SHIFT_12 = 12;
-
-/// ASCII `'0'` codepoint (`48`).
-local TU_ASCII_ZERO = 48;
-
-/// Offset mapping `10..15` to uppercase `'A'..'F'` (`55`).
-local TU_HEX_UPPER_OFFSET = 55;
-
-/// Offset mapping `10..15` to lowercase `'a'..'f'` (`87`).
-local TU_HEX_LOWER_OFFSET = 87;
 
 /// ASCII control, quote, escape, and case-conversion byte constants.
 local TU_ASC = {
@@ -109,7 +86,7 @@ struct DecodedChar { cp: int, width: int }
 /// [DecodedChar] with exact Unicode scalar code point and UTF-8 byte width.
 utf8_decode_at(text: Utf8String, pos: int) -> DecodedChar {
   b0 = text.byte_at(pos) else #outOfBounds -> 0;
-  if b0 < TU_ASCII_LIMIT { DecodedChar(cp: b0, width: 1) } else if b0 < TU_UTF8.lim2 {
+  if b0 < K[#tu_ascii_limit] { DecodedChar(cp: b0, width: 1) } else if b0 < TU_UTF8.lim2 {
     b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8.cont_tag;
     cp = bitOr(shl(bitAnd(b0, TU_UTF8.lead2), TU_UTF8.sh1), bitAnd(b1, TU_UTF8.cont));
     DecodedChar(cp:, width: TU_UTF8.w2)
@@ -158,10 +135,9 @@ str_slice_bytes(text: Utf8String, start_byte: int, end_byte: int) -> Utf8String 
 ///
 /// ## Returns
 /// One-scalar `Utf8String` (or U+FFFD if [cp] is outside valid scalar ranges).
-scalar_to_str(cp: int) -> Utf8String = if cp >= 0 && cp <= TU_SURROGATE_LO_MAX
-  || cp >= TU_SURROGATE_HI_MIN && cp <= TU_UNICODE_MAX { from_codepoint(cp) } else {
-  from_codepoint(TU_REPLACEMENT_CP)
-};
+scalar_to_str(cp: int) -> Utf8String = if cp is int[0..=55295] | int[57344..=1114111] {
+  from_codepoint(cp)
+} else { from_codepoint(65533) };
 
 /// Formats an integer [n] in base 10.
 ///
@@ -176,14 +152,14 @@ diag_int_dec(n: int) -> Utf8String {
       initial rem = n;
       initial .ds: [int] = [];
       while rem > 0;
-      ds' = ds.push(rem mod TU_DEC_BASE);
-      rem' = rem div TU_DEC_BASE;
+      ds' = ds.push(rem mod K[#tu_dec_base]);
+      rem' = rem div K[#tu_dec_base];
     }.ds;
     loop i {
       initial .out = "";
       while i < rev.len;
       d = rev[rev.len - 1 - i] else #outOfBounds -> 0;
-      out' = out ++ from_codepoint(TU_ASCII_ZERO + bitAnd(d, TU_NIBBLE_MASK));
+      out' = out ++ from_codepoint(K[#tu_ascii_zero] + bitAnd(d, K[#tu_nibble_mask]));
     }.out
   }
 }
@@ -196,8 +172,8 @@ diag_int_dec(n: int) -> Utf8String {
 /// ## Returns
 /// Single uppercase hex digit `"0"`..`"F"`.
 hex_nibble_upper(n: int) -> Utf8String {
-  v = bitAnd(n, TU_NIBBLE_MASK);
-  from_codepoint(if v < TU_DEC_BASE then TU_ASCII_ZERO + v else TU_HEX_UPPER_OFFSET + v)
+  v = bitAnd(n, K[#tu_nibble_mask]);
+  from_codepoint(if v < K[#tu_dec_base] then K[#tu_ascii_zero] + v else K[#tu_hex_upper_offset] + v)
 }
 
 /// Converts a 4-bit nibble `0..=15` to a lowercase ASCII hex digit string.
@@ -208,8 +184,8 @@ hex_nibble_upper(n: int) -> Utf8String {
 /// ## Returns
 /// Single lowercase hex digit `"0"`..`"f"`.
 hex_nibble_lower(n: int) -> Utf8String {
-  v = bitAnd(n, TU_NIBBLE_MASK);
-  from_codepoint(if v < TU_DEC_BASE then TU_ASCII_ZERO + v else TU_HEX_LOWER_OFFSET + v)
+  v = bitAnd(n, K[#tu_nibble_mask]);
+  from_codepoint(if v < K[#tu_dec_base] then K[#tu_ascii_zero] + v else K[#tu_hex_lower_offset] + v)
 }
 
 /// Formats a non-negative integer [n] as uppercase hexadecimal with no leading zeros (`"0"` for `0`).
@@ -225,8 +201,8 @@ int_to_hex_upper(n: int) -> Utf8String {
       initial rem = n;
       initial .ds: [int] = [];
       while rem > 0;
-      ds' = ds.push(bitAnd(rem, TU_NIBBLE_MASK));
-      rem' = shr(rem, TU_NIBBLE_SHIFT);
+      ds' = ds.push(bitAnd(rem, K[#tu_nibble_mask]));
+      rem' = shr(rem, K[#tu_nibble_shift]);
     }.ds;
     loop i {
       initial .out = "";
@@ -244,9 +220,9 @@ int_to_hex_upper(n: int) -> Utf8String {
 ///
 /// ## Returns
 /// Four-character lowercase hex string.
-int_to_hex_lower_4(n: int) -> Utf8String = hex_nibble_lower(shr(n, TU_HEX_SHIFT_12))
-  ++ hex_nibble_lower(shr(n, TU_HEX_SHIFT_8))
-  ++ hex_nibble_lower(shr(n, TU_NIBBLE_SHIFT))
+int_to_hex_lower_4(n: int) -> Utf8String = hex_nibble_lower(shr(n, K[#tu_hex_shift_12]))
+  ++ hex_nibble_lower(shr(n, K[#tu_hex_shift_8]))
+  ++ hex_nibble_lower(shr(n, K[#tu_nibble_shift]))
   ++ hex_nibble_lower(n);
 
 /// Repeats string [unit] exactly [count] times (`""` when `count <= 0`).

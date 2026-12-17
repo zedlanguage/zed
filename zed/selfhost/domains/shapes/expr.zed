@@ -360,11 +360,7 @@ aff_substitute(a: AffineSize, subst: int ->? AffineSize) -> AffineSize {
   aff_new(st.c, st.raw)
 }
 
-/// Distinct unreachable out-of-bounds sentinel variable IDs for [aff_eq].
-local OOB_VAR_LHS = -1;
-
-/// Distinct unreachable out-of-bounds sentinel variable ID for the right-hand side of [aff_eq].
-local OOB_VAR_RHS = -2;
+local K = { #oob_var_lhs -> -1, #oob_var_rhs -> -2 };
 
 /// Structural equality for two canonical [AffineSize] expressions.
 ///
@@ -380,8 +376,8 @@ aff_eq(a: AffineSize, b: AffineSize) -> bool = if a.constant != b.constant || a.
   loop i {
     initial .same = true;
     while i < a.terms.len() && same;
-    ta = a.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: OOB_VAR_LHS), coeff: 0);
-    tb = b.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: OOB_VAR_RHS), coeff: 0);
+    ta = a.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: K[#oob_var_lhs]), coeff: 0);
+    tb = b.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: K[#oob_var_rhs]), coeff: 0);
     if ta.var.raw != tb.var.raw || ta.coeff != tb.coeff {
       same' = false;
     };

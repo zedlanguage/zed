@@ -8,86 +8,35 @@ import diag.diag_catalog_types.{RuleExplain};
 
 import diag.text_util.{is_unicode_whitespace};
 
-/// Exclusive upper bound of 7-bit ASCII bytes (`128`).
-local IDX_ASCII_LIMIT = 128;
-
-/// ASCII space byte (`32`).
-local IDX_ASCII_SPACE = 32;
-
-/// ASCII horizontal tab byte (`9`).
-local IDX_ASCII_TAB = 9;
-
-/// ASCII carriage return byte (`13`).
-local IDX_ASCII_CR = 13;
-
-/// Exclusive upper bound of 2-byte UTF-8 leading bytes (`224`).
-local IDX_UTF8_2BYTE_LIMIT = 224;
-
-/// Exclusive upper bound of 3-byte UTF-8 leading bytes (`240`).
-local IDX_UTF8_3BYTE_LIMIT = 240;
-
-/// UTF-8 continuation prefix mask (`0xC0` = `192`).
-local IDX_UTF8_CONT_PREFIX_MASK = 192;
-
-/// UTF-8 continuation fallback / tag byte (`0x80` = `128`).
-local IDX_UTF8_CONT_TAG = 128;
-
-/// Payload mask for 2-byte UTF-8 leading byte (`31`).
-local IDX_UTF8_LEAD2_MASK = 31;
-
-/// Payload mask for 3-byte UTF-8 leading byte (`15`).
-local IDX_UTF8_LEAD3_MASK = 15;
-
-/// Payload mask for UTF-8 continuation byte (`63`).
-local IDX_UTF8_CONT_MASK = 63;
-
-/// Bit shift for 1 UTF-8 continuation byte (`6`).
-local IDX_UTF8_SHIFT_1 = 6;
-
-/// Bit shift for 2 UTF-8 continuation bytes (`12`).
-local IDX_UTF8_SHIFT_2 = 12;
-
-/// Byte width of a 2-byte UTF-8 scalar (`2`).
-local IDX_UTF8_WIDTH_2 = 2;
-
-/// Byte width of a 3-byte UTF-8 scalar (`3`).
-local IDX_UTF8_WIDTH_3 = 3;
-
-/// Maximum backward continuation-byte step count (`3`).
-local IDX_UTF8_MAX_BACK_STEPS = 3;
-
-/// Hash finalizer first right shift (`15`).
-local IDX_HASH_SHIFT_1 = 15;
-
-/// Hash finalizer second right shift (`12`).
-local IDX_HASH_SHIFT_2 = 12;
-
-/// Hash finalizer avalanche multiplier (`739982445`).
-local IDX_HASH_MIX_MUL = 739982445;
-
-/// Signed 31-bit hash mask (`0x7FFF_FFFF` = `2147483647`).
-local IDX_HASH_MASK = 2147483647;
-
-/// FNV-1a 32-bit prime (`16777619`).
-local IDX_FNV_PRIME = 16777619;
-
-/// Initial ASCII-uppercase hash seed (`18652613`).
-local IDX_HASH_SEED = 18652613;
-
-/// ASCII `'a'` byte (`97`).
-local IDX_ASCII_LOWER_A = 97;
-
-/// ASCII `'z'` byte (`122`).
-local IDX_ASCII_LOWER_Z = 122;
-
-/// ASCII uppercase-to-lowercase offset (`32`).
-local IDX_ASCII_CASE_DELTA = 32;
-
-/// Minimum hash table capacity (`8`).
-local IDX_MIN_CAP = 8;
-
-/// Table capacity growth multiplier (`2`).
-local IDX_GROW_FACTOR = 2;
+local K = {
+  #idx_ascii_limit -> 128,
+  #idx_ascii_space -> 32,
+  #idx_ascii_tab -> 9,
+  #idx_ascii_cr -> 13,
+  #idx_utf8_2byte_limit -> 224,
+  #idx_utf8_3byte_limit -> 240,
+  #idx_utf8_cont_prefix_mask -> 192,
+  #idx_utf8_cont_tag -> 128,
+  #idx_utf8_lead2_mask -> 31,
+  #idx_utf8_lead3_mask -> 15,
+  #idx_utf8_cont_mask -> 63,
+  #idx_utf8_shift_1 -> 6,
+  #idx_utf8_shift_2 -> 12,
+  #idx_utf8_width_2 -> 2,
+  #idx_utf8_width_3 -> 3,
+  #idx_utf8_max_back_steps -> 3,
+  #idx_hash_shift_1 -> 15,
+  #idx_hash_shift_2 -> 12,
+  #idx_hash_mix_mul -> 739982445,
+  #idx_hash_mask -> 2147483647,
+  #idx_fnv_prime -> 16777619,
+  #idx_hash_seed -> 18652613,
+  #idx_ascii_lower_a -> 97,
+  #idx_ascii_lower_z -> 122,
+  #idx_ascii_case_delta -> 32,
+  #idx_min_cap -> 8,
+  #idx_grow_factor -> 2,
+};
 
 /// Open-addressed power-of-2 index over an arbitrary array of diagnostic rule codes.
 ///
@@ -111,20 +60,26 @@ struct RuleIndex { codes: [Utf8String], slots: [int], mask: int }
 /// Byte width `1..=3` when Unicode whitespace, else `0`.
 local utf8_ws_width_at(s: Utf8String, pos: int) -> int {
   b0 = s.byte_at(pos) else #outOfBounds -> 0;
-  if b0 < IDX_ASCII_LIMIT {
-    if b0 == IDX_ASCII_SPACE || b0 >= IDX_ASCII_TAB && b0 <= IDX_ASCII_CR then 1 else 0
-  } else if b0 < IDX_UTF8_2BYTE_LIMIT {
-    b1 = s.byte_at(pos + 1) else #outOfBounds -> IDX_UTF8_CONT_TAG;
-    cp = bitOr(shl(bitAnd(b0, IDX_UTF8_LEAD2_MASK), IDX_UTF8_SHIFT_1), bitAnd(b1, IDX_UTF8_CONT_MASK));
-    if is_unicode_whitespace(cp) then IDX_UTF8_WIDTH_2 else 0
-  } else if b0 < IDX_UTF8_3BYTE_LIMIT {
-    b1 = s.byte_at(pos + 1) else #outOfBounds -> IDX_UTF8_CONT_TAG;
-    b2 = s.byte_at(pos + 2) else #outOfBounds -> IDX_UTF8_CONT_TAG;
+  if b0 < K[#idx_ascii_limit] {
+    if b0 == K[#idx_ascii_space] || b0 >= K[#idx_ascii_tab] && b0 <= K[#idx_ascii_cr] then 1 else 0
+  } else if b0 < K[#idx_utf8_2byte_limit] {
+    b1 = s.byte_at(pos + 1) else #outOfBounds -> K[#idx_utf8_cont_tag];
     cp = bitOr(
-      shl(bitAnd(b0, IDX_UTF8_LEAD3_MASK), IDX_UTF8_SHIFT_2),
-      bitOr(shl(bitAnd(b1, IDX_UTF8_CONT_MASK), IDX_UTF8_SHIFT_1), bitAnd(b2, IDX_UTF8_CONT_MASK)),
+      shl(bitAnd(b0, K[#idx_utf8_lead2_mask]), K[#idx_utf8_shift_1]),
+      bitAnd(b1, K[#idx_utf8_cont_mask]),
     );
-    if is_unicode_whitespace(cp) then IDX_UTF8_WIDTH_3 else 0
+    if is_unicode_whitespace(cp) then K[#idx_utf8_width_2] else 0
+  } else if b0 < K[#idx_utf8_3byte_limit] {
+    b1 = s.byte_at(pos + 1) else #outOfBounds -> K[#idx_utf8_cont_tag];
+    b2 = s.byte_at(pos + 2) else #outOfBounds -> K[#idx_utf8_cont_tag];
+    cp = bitOr(
+      shl(bitAnd(b0, K[#idx_utf8_lead3_mask]), K[#idx_utf8_shift_2]),
+      bitOr(
+        shl(bitAnd(b1, K[#idx_utf8_cont_mask]), K[#idx_utf8_shift_1]),
+        bitAnd(b2, K[#idx_utf8_cont_mask]),
+      ),
+    );
+    if is_unicode_whitespace(cp) then K[#idx_utf8_width_3] else 0
   } else { 0 }
 }
 
@@ -158,7 +113,7 @@ local trim_start_step(s: Utf8String, pos: int, n: int, rem: int) -> int {
 local find_char_start(s: Utf8String, p: int, start: int, rem: int) -> int {
   if rem <= 0 || p <= start { p } else {
     b = s.byte_at(p) else #outOfBounds -> 0;
-    if bitAnd(b, IDX_UTF8_CONT_PREFIX_MASK) == IDX_UTF8_CONT_TAG then find_char_start(
+    if bitAnd(b, K[#idx_utf8_cont_prefix_mask]) == K[#idx_utf8_cont_tag] then find_char_start(
       s,
       p - 1,
       start,
@@ -180,15 +135,16 @@ local find_char_start(s: Utf8String, p: int, start: int, rem: int) -> int {
 local trim_end_step(s: Utf8String, start: int, end: int, rem: int) -> int {
   if rem <= 0 || end <= start { end } else {
     b_last = s.byte_at(end - 1) else #outOfBounds -> 0;
-    if b_last < IDX_ASCII_LIMIT {
-      if b_last == IDX_ASCII_SPACE || b_last >= IDX_ASCII_TAB && b_last <= IDX_ASCII_CR then trim_end_step(
+    if b_last < K[#idx_ascii_limit] {
+      if b_last == K[#idx_ascii_space]
+        || b_last >= K[#idx_ascii_tab] && b_last <= K[#idx_ascii_cr] then trim_end_step(
         s,
         start,
         end - 1,
         rem - 1,
       ) else end
     } else {
-      prev = find_char_start(s, end - 1, start, IDX_UTF8_MAX_BACK_STEPS);
+      prev = find_char_start(s, end - 1, start, K[#idx_utf8_max_back_steps]);
       w = utf8_ws_width_at(s, prev);
       if w > 0 then trim_end_step(s, start, prev, rem - 1) else end
     }
@@ -208,13 +164,14 @@ local trim_end_step(s: Utf8String, start: int, end: int, rem: int) -> int {
 /// ## Returns
 /// Finalized 31-bit hash in `0..=2147483647`.
 local hash_ascii_upper_step(s: Utf8String, pos: int, rem: int, h: int) -> int = if rem <= 0 {
-  h1 = bitXor(h, shr(h, IDX_HASH_SHIFT_1));
-  h2 = bitAnd(h1 * IDX_HASH_MIX_MUL, IDX_HASH_MASK);
-  bitXor(h2, shr(h2, IDX_HASH_SHIFT_2))
+  h1 = bitXor(h, shr(h, K[#idx_hash_shift_1]));
+  h2 = bitAnd(h1 * K[#idx_hash_mix_mul], K[#idx_hash_mask]);
+  bitXor(h2, shr(h2, K[#idx_hash_shift_2]))
 } else {
   raw = s.byte_at(pos) else #outOfBounds -> 0;
-  b = if raw >= IDX_ASCII_LOWER_A && raw <= IDX_ASCII_LOWER_Z then raw - IDX_ASCII_CASE_DELTA else raw;
-  next_h = bitAnd(bitXor(h, b) * IDX_FNV_PRIME, IDX_HASH_MASK);
+  b = if raw >= K[#idx_ascii_lower_a] && raw <= K[#idx_ascii_lower_z] then raw
+    - K[#idx_ascii_case_delta] else raw;
+  next_h = bitAnd(bitXor(h, b) * K[#idx_fnv_prime], K[#idx_hash_mask]);
   hash_ascii_upper_step(s, pos + 1, rem - 1, next_h)
 };
 
@@ -233,10 +190,10 @@ local eq_ascii_upper_step(a: Utf8String, b: Utf8String, b_off: int, pos: int, re
   if rem <= 0 { true } else {
     ba_raw = a.byte_at(pos) else #outOfBounds -> 0;
     bb_raw = b.byte_at(b_off + pos) else #outOfBounds -> 0;
-    ba = if ba_raw >= IDX_ASCII_LOWER_A && ba_raw <= IDX_ASCII_LOWER_Z then ba_raw
-      - IDX_ASCII_CASE_DELTA else ba_raw;
-    bb = if bb_raw >= IDX_ASCII_LOWER_A && bb_raw <= IDX_ASCII_LOWER_Z then bb_raw
-      - IDX_ASCII_CASE_DELTA else bb_raw;
+    ba = if ba_raw >= K[#idx_ascii_lower_a] && ba_raw <= K[#idx_ascii_lower_z] then ba_raw
+      - K[#idx_ascii_case_delta] else ba_raw;
+    bb = if bb_raw >= K[#idx_ascii_lower_a] && bb_raw <= K[#idx_ascii_lower_z] then bb_raw
+      - K[#idx_ascii_case_delta] else bb_raw;
     if ba != bb then false else eq_ascii_upper_step(a, b, b_off, pos + 1, rem - 1)
   }
 }
@@ -309,9 +266,9 @@ local zero_slots(n: int) -> [int] = loop i {
 /// ## Returns
 /// Power-of-two capacity (`>= 8`).
 local next_pow2_min8(n: int) -> int = loop {
-  initial .cap = IDX_MIN_CAP;
+  initial .cap = K[#idx_min_cap];
   while cap < n;
-  cap' = cap * IDX_GROW_FACTOR;
+  cap' = cap * K[#idx_grow_factor];
 }.cap;
 
 /// Finds the first empty bucket (`slots[slot] == 0`) by linear probing.
@@ -340,13 +297,13 @@ local find_free_slot(slots: [int], mask: int, slot: int, rem: int) -> int {
 /// ## Returns
 /// Constructed [RuleIndex] supporting `O(1)` zero-allocation ASCII-case-insensitive lookup.
 rule_index_from_codes(codes: [Utf8String]) -> RuleIndex {
-  cap = next_pow2_min8(max(codes.len * IDX_GROW_FACTOR, IDX_MIN_CAP));
+  cap = next_pow2_min8(max(codes.len * K[#idx_grow_factor], K[#idx_min_cap]));
   mask = cap - 1;
   slots = loop i {
     initial .tbl = zero_slots(cap);
     while i < codes.len;
     code = codes[i] else #outOfBounds -> "";
-    h = hash_ascii_upper_step(code, 0, code.byte_len, IDX_HASH_SEED);
+    h = hash_ascii_upper_step(code, 0, code.byte_len, K[#idx_hash_seed]);
     free = find_free_slot(tbl, mask, bitAnd(h, mask), cap);
     tbl' = set_slot_rc1(tbl, free, i + 1);
   }.tbl;
@@ -387,7 +344,7 @@ rule_index_get(idx: RuleIndex, code: Utf8String) -> int | #notFound {
   end = trim_end_step(code, start, n, n);
   if start >= end { #notFound } else {
     q_len = end - start;
-    h = hash_ascii_upper_step(code, start, q_len, IDX_HASH_SEED);
+    h = hash_ascii_upper_step(code, start, q_len, K[#idx_hash_seed]);
     slot = bitAnd(h, idx.mask);
     probe_slot(idx.codes, idx.slots, idx.mask, code, start, q_len, slot, idx.slots.len)
   }

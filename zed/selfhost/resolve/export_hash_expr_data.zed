@@ -30,43 +30,27 @@ import resolve.walk_remap.{hash_remap_expr};
 
 import span.types.{span_synthetic};
 
-local TAG_DECL_BIND = 0x06;
-
-local TAG_BIND_NAME = 0x0A;
-
-local TAG_BIND_WILD = 0x0B;
-
-local TAG_BIND_LOCAL_KW = 0x37;
-
-local TAG_EXPR_TUPLE = 0x55;
-
-local TAG_EXPR_LIST = 0x56;
-
-local TAG_EXPR_RECORD = 0x57;
-
-local TAG_EXPR_IS = 0x58;
-
-local TAG_EXPR_RANGE = 0x59;
-
-local TAG_DISP_EMPTY = 0x5A;
-
-local TAG_EXPR_BLOCK = 0x5B;
-
-local TAG_EXPR_IF = 0x5C;
-
-local TAG_EXPR_LAMBDA = 0x5D;
-
-local TAG_EXPR_WITH = 0x66;
-
-local TAG_DISP_SET = 0x68;
-
-local TAG_EXPR_BLOCK_META = 0x7A;
-
-local TAG_DISP_MAP = 0x85;
-
-local TAG_EXPR_PAR_BOOL = 0x86;
-
-local TAG_EXPR_ANNOT = 0x87;
+local K = {
+  #tag_decl_bind -> 0x06,
+  #tag_bind_name -> 0x0A,
+  #tag_bind_wild -> 0x0B,
+  #tag_bind_local_kw -> 0x37,
+  #tag_expr_tuple -> 0x55,
+  #tag_expr_list -> 0x56,
+  #tag_expr_record -> 0x57,
+  #tag_expr_is -> 0x58,
+  #tag_expr_range -> 0x59,
+  #tag_disp_empty -> 0x5A,
+  #tag_expr_block -> 0x5B,
+  #tag_expr_if -> 0x5C,
+  #tag_expr_lambda -> 0x5D,
+  #tag_expr_with -> 0x66,
+  #tag_disp_set -> 0x68,
+  #tag_expr_block_meta -> 0x7A,
+  #tag_disp_map -> 0x85,
+  #tag_expr_par_bool -> 0x86,
+  #tag_expr_annot -> 0x87,
+};
 
 /// Hashes `DisplayExpr` variants (`0x5A` empty, `0x68` set, `0x85` map).
 ///
@@ -81,10 +65,10 @@ local hash_display_expr(display: AstDisplayExpr, h: FramedHasher, work: [HashWor
   FramedHasher,
   [HashWork],
 ) = match display {
-  #dispEmpty -> (h.write_tag(TAG_DISP_EMPTY), work),
+  #dispEmpty -> (h.write_tag(K[#tag_disp_empty]), work),
   #dispSet(items) -> {
     // Distinct tag `0x68` (disjoint from `Expr::Block = 0x5B`).
-    h1 = h.write_tag(TAG_DISP_SET).write_u64(items.len);
+    h1 = h.write_tag(K[#tag_disp_set]).write_u64(items.len);
     w1 = loop i {
       initial .cw = work;
       while i < items.len;
@@ -94,7 +78,7 @@ local hash_display_expr(display: AstDisplayExpr, h: FramedHasher, work: [HashWor
   },
   #dispMap(entries) -> {
     // Distinct tag `0x85` (disjoint from `Expr::If = 0x5C`).
-    h1 = h.write_tag(TAG_DISP_MAP).write_u64(entries.len);
+    h1 = h.write_tag(K[#tag_disp_map]).write_u64(entries.len);
     w1 = loop i {
       initial .cw = work;
       while i < entries.len;
@@ -121,7 +105,7 @@ local hash_step_expr_ctrl(arena: AstArena, expr: AstExpr, h: FramedHasher, work:
   [HashWork],
 ) = match expr {
   #exprBlock(b) -> {
-    h0 = h.write_tag(TAG_EXPR_BLOCK).write_u64(b.stmts.len).write_bool(b.tail >= 0);
+    h0 = h.write_tag(K[#tag_expr_block]).write_u64(b.stmts.len).write_bool(b.tail >= 0);
     w0 = push_hw(work, #hwPopScope);
     w1: [HashWork] = if b.tail >= 0 then push_hw(w0, #hwExpr(b.tail)) else w0;
     w2 = loop i {
@@ -132,12 +116,12 @@ local hash_step_expr_ctrl(arena: AstArena, expr: AstExpr, h: FramedHasher, work:
     (h0, push_hw(w2, #hwPushScope))
   },
   #exprIf(x) -> {
-    h0 = h.write_tag(TAG_EXPR_IF).write_bool(x.else_branch >= 0);
+    h0 = h.write_tag(K[#tag_expr_if]).write_bool(x.else_branch >= 0);
     w0: [HashWork] = if x.else_branch >= 0 then push_hw(work, #hwExpr(x.else_branch)) else work;
     (h0, push_hw(push_hw(w0, #hwExpr(x.then_branch)), #hwExpr(x.cond)))
   },
   #exprLambda(x) -> {
-    h0 = h.write_tag(TAG_EXPR_LAMBDA).write_u64(x.params.len);
+    h0 = h.write_tag(K[#tag_expr_lambda]).write_u64(x.params.len);
     w0 = push_hw(push_hw(work, #hwPopScope), #hwExpr(x.body));
     st = loop i {
       initial .ch = h0;
@@ -175,17 +159,17 @@ local hash_step_expr_range_with(
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) = match expr {
   #exprIs(x) -> (
-    h.write_tag(TAG_EXPR_IS).write_bool(x.negated),
+    h.write_tag(K[#tag_expr_is]).write_bool(x.negated),
     push_hw(push_hw(work, #hwType(x.ty)), #hwExpr(x.expr)),
   ),
   #exprRange(x) -> {
-    h1 = h.write_tag(TAG_EXPR_RANGE).write_u8(range_kind_tag(x.kind)).write_bool(x.end >= 0);
+    h1 = h.write_tag(K[#tag_expr_range]).write_u8(range_kind_tag(x.kind)).write_bool(x.end >= 0);
     w0: [HashWork] = if x.end >= 0 then push_hw(work, #hwExpr(x.end)) else work;
     (h1, push_hw(w0, #hwExpr(x.start)))
   },
   #exprWith(x) -> {
     // Distinct tag `0x66` (disjoint from `DisplayExpr::Empty = 0x5A`).
-    h0 = h.write_tag(TAG_EXPR_WITH).write_u64(x.updates.len);
+    h0 = h.write_tag(K[#tag_expr_with]).write_u64(x.updates.len);
     st = loop i {
       initial .ch = h0;
       initial .cw = work;
@@ -222,7 +206,7 @@ hash_step_expr_data(
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) = match expr {
   #exprTuple(items) -> {
-    h1 = h.write_tag(TAG_EXPR_TUPLE).write_u64(items.len);
+    h1 = h.write_tag(K[#tag_expr_tuple]).write_u64(items.len);
     w1 = loop i {
       initial .cw = work;
       while i < items.len;
@@ -231,7 +215,7 @@ hash_step_expr_data(
     (h1, w1)
   },
   #exprArray(items) -> {
-    h1 = h.write_tag(TAG_EXPR_LIST).write_u64(items.len);
+    h1 = h.write_tag(K[#tag_expr_list]).write_u64(items.len);
     w1 = loop i {
       initial .cw = work;
       while i < items.len;
@@ -240,7 +224,7 @@ hash_step_expr_data(
     (h1, w1)
   },
   #exprRecord(fields) -> {
-    h0 = h.write_tag(TAG_EXPR_RECORD).write_u64(fields.len);
+    h0 = h.write_tag(K[#tag_expr_record]).write_u64(fields.len);
     st = loop i {
       initial .ch = h0;
       initial .cw = work;
@@ -253,7 +237,7 @@ hash_step_expr_data(
     (st.ch, st.cw)
   },
   #exprParBool(x) -> {
-    h1 = h.write_tag(TAG_EXPR_PAR_BOOL).write_u8(par_bool_op_tag(x.op)).write_u64(x.operands.len);
+    h1 = h.write_tag(K[#tag_expr_par_bool]).write_u8(par_bool_op_tag(x.op)).write_u64(x.operands.len);
     w1 = loop i {
       initial .cw = work;
       while i < x.operands.len;
@@ -262,7 +246,7 @@ hash_step_expr_data(
     (h1, w1)
   },
   #exprAnnotated(x) -> {
-    h0 = h.write_tag(TAG_EXPR_ANNOT).write_u64(x.annots.len);
+    h0 = h.write_tag(K[#tag_expr_annot]).write_u64(x.annots.len);
     w0 = push_hw(work, #hwExpr(x.expr));
     st = loop i {
       initial .ch = h0;
@@ -296,7 +280,7 @@ local hash_dot_bind_meta_targets(
   interner: StringInterner,
   h: FramedHasher,
 ) -> FramedHasher {
-  h0 = h.write_tag(TAG_EXPR_BLOCK_META).write_u64(meta.exposed_targets.len);
+  h0 = h.write_tag(K[#tag_expr_block_meta]).write_u64(meta.exposed_targets.len);
   h1 = loop i {
     initial .ch = h0;
     while i < meta.exposed_targets.len;
@@ -412,8 +396,8 @@ hash_decl_bind(
   h: FramedHasher,
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) {
-  h0 = h.write_tag(TAG_DECL_BIND);
-  h1 = if bind_in_alpha && d.local_kw then h0.write_tag(TAG_BIND_LOCAL_KW) else h0;
+  h0 = h.write_tag(K[#tag_decl_bind]);
+  h1 = if bind_in_alpha && d.local_kw then h0.write_tag(K[#tag_bind_local_kw]) else h0;
   h2 = h1.write_u64(d.targets.len).write_bool(d.ty >= 0);
   write_names = include_name || bind_in_alpha && !d.local_kw && !has_dot_meta;
   h3 = loop i {
@@ -422,10 +406,10 @@ hash_decl_bind(
     t: BindTarget = d.targets[i] else #outOfBounds -> #bindWild;
     ch' = match t {
       #bindName(sym) -> {
-        c0 = ch.write_tag(TAG_BIND_NAME);
+        c0 = ch.write_tag(K[#tag_bind_name]);
         if write_names { c0.write_str(interner_resolve_or_empty(interner, sym)) } else { c0 }
       },
-      #bindWild -> ch.write_tag(TAG_BIND_WILD),
+      #bindWild -> ch.write_tag(K[#tag_bind_wild]),
     };
   }.ch;
   wb = if !bind_in_alpha { work } else {

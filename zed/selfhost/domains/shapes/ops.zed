@@ -176,11 +176,7 @@ check_norm_shape(shape: TensorShape) -> #ok(shape: TensorShape)
   } else { #ok(shape: shape_scalar()) },
 };
 
-/// Valid 3D Hurwitz cross-product dimension.
-local HURWITZ_CROSS_DIM_3 = 3;
-
-/// Valid 7D Hurwitz cross-product dimension.
-local HURWITZ_CROSS_DIM_7 = 7;
+local K = { #hurwitz_cross_dim_3 -> 3, #hurwitz_cross_dim_7 -> 7 };
 
 /// Cross product `cross(u, v)` (`§8.4`): by Hurwitz's theorem, strictly defined for rank-1 vectors of
 /// dimension `3` or `7` ONLY.
@@ -217,7 +213,7 @@ check_cross_shapes(u: ShapeUnifier, lhs: TensorShape, rhs: TensorShape) -> #ok(
                   actual: size_display(ax0.extent) ++ " (must be statically proved equal to 3 or 7)",
                 ),
               ),
-              c -> if c == HURWITZ_CROSS_DIM_3 || c == HURWITZ_CROSS_DIM_7 {
+              c -> if c == K[#hurwitz_cross_dim_3] || c == K[#hurwitz_cross_dim_7] {
                 #ok(
                   unifier: nu,
                   shape: TensorShape(axes: [ShapeAxis(name: ax0.name, extent: #affine(aff: aff_const(c)))]),

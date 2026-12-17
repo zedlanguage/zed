@@ -39,38 +39,19 @@ import types.union.witness_data.{
 
 import types.union_witness_synth.{synth_witness_iter};
 
-/// ASCII horizontal tab (`9`).
-local UW_ASCII_TAB = 9;
-
-/// ASCII line feed (`10`).
-local UW_ASCII_LF = 10;
-
-/// ASCII carriage return (`13`).
-local UW_ASCII_CR = 13;
-
-/// ASCII double quote `'"'` (`34`).
-local UW_ASCII_QUOTE = 34;
-
-/// ASCII backslash `'\'` (`92`).
-local UW_ASCII_BACKSLASH = 92;
-
-/// Lowest printable ASCII codepoint (`32`).
-local UW_ASCII_SPACE = 32;
-
-/// ASCII DEL (`127`).
-local UW_ASCII_DEL = 127;
-
-/// Highest C1 control codepoint (`159`).
-local UW_C1_MAX = 159;
-
-/// Hexadecimal radix (`16`).
-local UW_HEX_BASE = 16;
-
-/// Decimal radix (`10`).
-local UW_DEC_BASE = 10;
-
-/// Odd prime factor of 10 (`5`).
-local UW_DEC_FACTOR_5 = 5;
+local K = {
+  #uw_ascii_tab -> 9,
+  #uw_ascii_lf -> 10,
+  #uw_ascii_cr -> 13,
+  #uw_ascii_quote -> 34,
+  #uw_ascii_backslash -> 92,
+  #uw_ascii_space -> 32,
+  #uw_ascii_del -> 127,
+  #uw_c1_max -> 159,
+  #uw_hex_base -> 16,
+  #uw_dec_base -> 10,
+  #uw_dec_factor_5 -> 5,
+};
 
 /// Result of [find_witness] carrying updated [TypeArena] and optional witness.
 ///
@@ -240,11 +221,12 @@ local format_escaped_str(s: Utf8String) -> Utf8String {
     initial .acc = "";
     decoded = utf8_decode_at(s, pos);
     cp = decoded.cp;
-    piece = if cp == 0 { "\\0" } else if cp == UW_ASCII_TAB { "\\t" } else if cp == UW_ASCII_LF {
+    piece = if cp == 0 { "\\0" } else if cp == K[#uw_ascii_tab] { "\\t" } else if cp == K[#uw_ascii_lf] {
       "\\n"
-    } else if cp == UW_ASCII_CR { "\\r" } else if cp == UW_ASCII_QUOTE { "\\\"" } else if cp
-      == UW_ASCII_BACKSLASH { "\\\\" } else if cp < UW_ASCII_SPACE || cp >= UW_ASCII_DEL && cp <= UW_C1_MAX {
-      high = if cp >= UW_HEX_BASE then hex_nibble_lower(cp div UW_HEX_BASE) else "";
+    } else if cp == K[#uw_ascii_cr] { "\\r" } else if cp == K[#uw_ascii_quote] { "\\\"" } else if cp
+      == K[#uw_ascii_backslash] { "\\\\" } else if cp < K[#uw_ascii_space]
+      || cp >= K[#uw_ascii_del] && cp <= K[#uw_c1_max] {
+      high = if cp >= K[#uw_hex_base] then hex_nibble_lower(cp div K[#uw_hex_base]) else "";
       "\\u{" ++ high ++ hex_nibble_lower(cp) ++ "}"
     } else { scalar_to_str(cp) };
     acc' = acc ++ piece;
@@ -280,14 +262,14 @@ local rat_pattern(r: Rat) -> Utf8String = if r.den == 1 { int_to_str(r.num) ++ "
     initial .den = r.den;
     initial .digits = if r.num < 0 then -r.num else r.num;
     initial .places = 0;
-    while den > 1 && (den mod 2 == 0 || den mod UW_DEC_FACTOR_5 == 0);
-    if den mod UW_DEC_BASE == 0 {
-      den' = den div UW_DEC_BASE;
+    while den > 1 && (den mod 2 == 0 || den mod K[#uw_dec_factor_5] == 0);
+    if den mod K[#uw_dec_base] == 0 {
+      den' = den div K[#uw_dec_base];
     } else if den mod 2 == 0 {
       den' = den div 2;
-      digits' = digits * UW_DEC_FACTOR_5;
+      digits' = digits * K[#uw_dec_factor_5];
     } else {
-      den' = den div UW_DEC_FACTOR_5;
+      den' = den div K[#uw_dec_factor_5];
       digits' = digits * 2;
     };
     places' = places + 1;
@@ -296,7 +278,7 @@ local rat_pattern(r: Rat) -> Utf8String = if r.den == 1 { int_to_str(r.num) ++ "
     scale = loop i {
       while i < scaled.places;
       initial .n = 1;
-      n' = n * UW_DEC_BASE;
+      n' = n * K[#uw_dec_base];
     }.n;
     whole = int_to_str(scaled.digits div scale else #divByZero -> 0);
     frac = int_to_str(scaled.digits mod scale else #divByZero -> 0);

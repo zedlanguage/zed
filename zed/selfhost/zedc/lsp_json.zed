@@ -116,20 +116,13 @@ write_lsp_frame_str(body: Utf8String) -> Utf8String {
   "Content-Length: " ++ diag_int_dec(body.byte_len) ++ "\r\n\r\n" ++ body
 }
 
-/// Maximum allowed byte length of a single LSP header line.
-local MAX_LSP_HEADER_LINE_BYTES = 16384;
-
-/// Maximum allowed number of LSP header lines per frame.
-local MAX_LSP_HEADER_LINES = 64;
-
-/// ASCII line-feed (`\n`) byte value.
-local ASCII_LF = 10;
-
-/// ASCII carriage-return (`\r`) byte value.
-local ASCII_CR = 13;
-
-/// Maximum Unicode BMP scalar fitting in one UTF-16 code unit.
-local UTF16_BMP_MAX = 0xFFFF;
+local K = {
+  #max_lsp_header_line_bytes -> 16384,
+  #max_lsp_header_lines -> 64,
+  #ascii_lf -> 10,
+  #ascii_cr -> 13,
+  #utf16_bmp_max -> 0xFFFF,
+};
 
 /// Reads a single LSP `Content-Length` framed UTF-8 JSON message starting at byte [offset] in [stream].
 ///
@@ -163,16 +156,16 @@ read_lsp_frame_at(stream: Utf8String, offset: int) -> #eof | #ok((Utf8String, in
     } else {
       nl = loop {
         initial .q = pos;
-        while q < n && (bs[q] else #outOfBounds -> 0) != ASCII_LF;
+        while q < n && (bs[q] else #outOfBounds -> 0) != K[#ascii_lf];
         q' = q + 1;
       }.q;
       line_end = if nl < n then nl + 1 else n;
       next_lines = lines_seen + 1;
       lines_seen' = next_lines;
-      if line_end - pos > MAX_LSP_HEADER_LINE_BYTES {
+      if line_end - pos > K[#max_lsp_header_line_bytes] {
         err' = "lsp header line exceeds maximum size";
         done' = true;
-      } else if next_lines > MAX_LSP_HEADER_LINES {
+      } else if next_lines > K[#max_lsp_header_lines] {
         err' = "too many lsp header lines";
         done' = true;
       } else {
@@ -247,7 +240,7 @@ line_span_at(source: Utf8String, line_idx: int) -> LineSpan | #none {
     while cur_line < line_idx && ok;
     nl = loop {
       initial .p = start;
-      while p < n && (bs[p] else #outOfBounds -> 0) != ASCII_LF;
+      while p < n && (bs[p] else #outOfBounds -> 0) != K[#ascii_lf];
       p' = p + 1;
     }.p;
     if nl >= n {
@@ -260,11 +253,11 @@ line_span_at(source: Utf8String, line_idx: int) -> LineSpan | #none {
   if !st.ok { #none } else {
     nl = loop {
       initial .p = st.start;
-      while p < n && (bs[p] else #outOfBounds -> 0) != ASCII_LF;
+      while p < n && (bs[p] else #outOfBounds -> 0) != K[#ascii_lf];
       p' = p + 1;
     }.p;
     if nl < n {
-      is_crlf = nl > st.start && (bs[nl - 1] else #outOfBounds -> 0) == ASCII_CR;
+      is_crlf = nl > st.start && (bs[nl - 1] else #outOfBounds -> 0) == K[#ascii_cr];
       text_end = if is_crlf then nl - 1 else nl;
       LineSpan(text: bytes_text(bs, st.start, text_end), has_newline: true, is_crlf:)
     } else { LineSpan(text: bytes_text(bs, st.start, n), has_newline: false, is_crlf: false) }
@@ -272,7 +265,7 @@ line_span_at(source: Utf8String, line_idx: int) -> LineSpan | #none {
 }
 
 /// Returns the UTF-16 code-unit length (`1` or `2`) of Unicode scalar [cp].
-local cp_utf16_len(cp: int) -> int = if cp > UTF16_BMP_MAX then 2 else 1;
+local cp_utf16_len(cp: int) -> int = if cp > K[#utf16_bmp_max] then 2 else 1;
 
 /// Counts total UTF-16 code units in [text].
 ///
@@ -370,12 +363,12 @@ full_doc_end_position(source: Utf8String) -> (int, int) {
     initial .line = 0;
     initial .last_start = 0;
     while i < n;
-    if (bs[i] else #outOfBounds -> 0) == ASCII_LF {
+    if (bs[i] else #outOfBounds -> 0) == K[#ascii_lf] {
       line' = line + 1;
       last_start' = i + 1;
     };
   };
-  tail_end = if n > st.last_start && (bs[n - 1] else #outOfBounds -> 0) == ASCII_CR then n - 1 else n;
+  tail_end = if n > st.last_start && (bs[n - 1] else #outOfBounds -> 0) == K[#ascii_cr] then n - 1 else n;
   tail = bytes_text(bs, st.last_start, tail_end);
   (st.line, str_utf16_len(tail))
 }
@@ -401,7 +394,7 @@ lsp_pos_to_byte_offset(source: Utf8String, line_idx: int, utf16_col: int) -> int
     while cur < line_idx && ok;
     nl = loop {
       initial .p = start;
-      while p < n && (bs[p] else #outOfBounds -> 0) != ASCII_LF;
+      while p < n && (bs[p] else #outOfBounds -> 0) != K[#ascii_lf];
       p' = p + 1;
     }.p;
     if nl >= n {
@@ -414,10 +407,10 @@ lsp_pos_to_byte_offset(source: Utf8String, line_idx: int, utf16_col: int) -> int
   if !st.ok { n } else {
     nl = loop {
       initial .p = st.start;
-      while p < n && (bs[p] else #outOfBounds -> 0) != ASCII_LF;
+      while p < n && (bs[p] else #outOfBounds -> 0) != K[#ascii_lf];
       p' = p + 1;
     }.p;
-    end = if nl > st.start && (bs[nl - 1] else #outOfBounds -> 0) == ASCII_CR then nl - 1 else nl;
+    end = if nl > st.start && (bs[nl - 1] else #outOfBounds -> 0) == K[#ascii_cr] then nl - 1 else nl;
     loop {
       initial .pos = st.start;
       initial u16_pos = 0;

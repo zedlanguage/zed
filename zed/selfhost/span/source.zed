@@ -18,7 +18,6 @@ import span.utf8.{is_valid_source_len};
 /// and zero interior mutability.
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#sourceMap`.
 /// - [files]: Registered [span.source_file.SourceFile] entries in ascending `FileId` order.
 struct SourceMap { local _tag: #sourceMap = #sourceMap, files: [SourceFile] }
 

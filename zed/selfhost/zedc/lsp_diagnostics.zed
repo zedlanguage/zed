@@ -26,35 +26,22 @@ import zedc.lsp_json_lex.{RpcId};
 
 import zedc.lsp_reflow.{begin_rpc_response, write_text_edit};
 
-/// LSP `DiagnosticSeverity::Error` numeric code.
-LSP_SEVERITY_ERROR = 1;
-
-/// LSP `DiagnosticSeverity::Warning` numeric code.
-LSP_SEVERITY_WARNING = 2;
-
-/// LSP `DiagnosticSeverity::Information` numeric code.
-LSP_SEVERITY_NOTE = 3;
-
-/// LSP `DiagnosticSeverity::Hint` numeric code.
-LSP_SEVERITY_REMARK = 4;
-
-/// LSP `TextDocumentSyncKind::Full` numeric code.
-LSP_TEXT_DOC_SYNC_FULL = 1;
+local K = {
+  #lsp_severity_error -> 1,
+  #lsp_severity_warning -> 2,
+  #lsp_severity_note -> 3,
+  #lsp_severity_remark -> 4,
+  #lsp_text_doc_sync_full -> 1,
+  #cp_lf -> 10,
+  #cp_cr -> 13,
+  #utf16_bmp_units -> 1,
+};
 
 /// Diagnostic source label emitted in LSP diagnostic objects.
 LSP_DIAG_SOURCE = "zedc";
 
-/// Unicode scalar code point for ASCII line feed (`\n`).
-CP_LF = 10;
-
-/// Unicode scalar code point for ASCII carriage return (`\r`).
-CP_CR = 13;
-
 /// Maximum Unicode Basic Multilingual Plane scalar represented in one UTF-16 code unit.
 UTF16_BMP_MAX = 0xFFFF;
-
-/// UTF-16 code unit count for a BMP scalar.
-UTF16_BMP_UNITS = 1;
 
 /// UTF-16 code unit count for a supplementary-plane surrogate pair.
 UTF16_SURROGATE_UNITS = 2;
@@ -114,14 +101,14 @@ byte_offset_to_lsp_pos(source: Utf8String, byte_offset: int) -> LspPosition {
     step = if clen > 0 then clen else 1;
     if pos + step > limit {
       pos' = limit;
-    } else if cp == CP_LF {
+    } else if cp == K[#cp_lf] {
       line' = line + 1;
       col' = 0;
       pos' = pos + step;
-    } else if cp == CP_CR {
+    } else if cp == K[#cp_cr] {
       pos' = pos + step;
     } else {
-      u16_w = if cp > UTF16_BMP_MAX then UTF16_SURROGATE_UNITS else UTF16_BMP_UNITS;
+      u16_w = if cp > UTF16_BMP_MAX then UTF16_SURROGATE_UNITS else K[#utf16_bmp_units];
       col' = col + u16_w;
       pos' = pos + step;
     }
@@ -139,10 +126,10 @@ byte_offset_to_lsp_pos(source: Utf8String, byte_offset: int) -> LspPosition {
 /// ## Returns
 /// LSP `DiagnosticSeverity` numeric code.
 lsp_severity_code(sev: LspDiagSeverity) -> int = match sev {
-  #error -> LSP_SEVERITY_ERROR,
-  #warning -> LSP_SEVERITY_WARNING,
-  #note -> LSP_SEVERITY_NOTE,
-  #remark -> LSP_SEVERITY_REMARK,
+  #error -> K[#lsp_severity_error],
+  #warning -> K[#lsp_severity_warning],
+  #note -> K[#lsp_severity_note],
+  #remark -> K[#lsp_severity_remark],
 };
 
 /// Writes `"diagnosticProvider"` inside LSP `initialize` server capabilities.
@@ -254,7 +241,7 @@ build_pull_diagnostics_response(id: RpcId, source: Utf8String, diags: [LspDiagno
 build_initialize_response(id: RpcId, default_max_width: int) -> Utf8String {
   w1 = jw_begin_field_obj(jw_begin_field_obj(begin_rpc_response(id), "result"), "capabilities");
   w2 = jw_field_bool(
-    jw_field_int(w1, "textDocumentSync", LSP_TEXT_DOC_SYNC_FULL),
+    jw_field_int(w1, "textDocumentSync", K[#lsp_text_doc_sync_full]),
     "documentFormattingProvider",
     true,
   );

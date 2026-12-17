@@ -17,23 +17,14 @@ import types.core_rt.fmt_num.{int_to_str};
 
 import types.quant.error.{QuantTypeError, dom_tag_fixed_spec, max_fixed_total_bits};
 
-/// 8-bit integer carrier width (`8`).
-local FX_BITS_8 = 8;
-
-/// 16-bit integer carrier width (`16`).
-local FX_BITS_16 = 16;
-
-/// 32-bit integer carrier width (`32`).
-local FX_BITS_32 = 32;
-
-/// 64-bit integer carrier width (`64`).
-local FX_BITS_64 = 64;
-
-/// 128-bit integer carrier width (`128`).
-local FX_BITS_128 = 128;
-
-/// Saturating `u16::MAX` total bit budget (`65535`).
-local FX_MAX_TOTAL_BITS = 65535;
+local K = {
+  #fx_bits_8 -> 8,
+  #fx_bits_16 -> 16,
+  #fx_bits_32 -> 32,
+  #fx_bits_64 -> 64,
+  #fx_bits_128 -> 128,
+  #fx_max_total_bits -> 65535,
+};
 
 /// Minimal power-of-two hardware integer storage container backing a [FixedSpec].
 ///
@@ -80,16 +71,16 @@ local rat_round_ties_even(r: Rat) -> int {
 /// ## Returns
 /// Hardware container width in bits.
 fixed_storage_bits(s: FixedStorage) -> int = match s {
-  #i8 -> FX_BITS_8,
-  #u8 -> FX_BITS_8,
-  #i16 -> FX_BITS_16,
-  #u16 -> FX_BITS_16,
-  #i32 -> FX_BITS_32,
-  #u32 -> FX_BITS_32,
-  #i64 -> FX_BITS_64,
-  #u64 -> FX_BITS_64,
-  #i128 -> FX_BITS_128,
-  #u128 -> FX_BITS_128,
+  #i8 -> K[#fx_bits_8],
+  #u8 -> K[#fx_bits_8],
+  #i16 -> K[#fx_bits_16],
+  #u16 -> K[#fx_bits_16],
+  #i32 -> K[#fx_bits_32],
+  #u32 -> K[#fx_bits_32],
+  #i64 -> K[#fx_bits_64],
+  #u64 -> K[#fx_bits_64],
+  #i128 -> K[#fx_bits_128],
+  #u128 -> K[#fx_bits_128],
 };
 
 /// Returns `true` iff storage container [s] is signed.
@@ -191,7 +182,7 @@ fixed_spec_eq(a: FixedSpec, b: FixedSpec) -> bool = a.int_bits == b.int_bits
 /// - [s]: fixed-point specification.
 /// ## Returns
 /// Saturating sum `min(s.int_bits + s.frac_bits, 65535)`.
-fixed_spec_total_bits(s: FixedSpec) -> int = min(s.int_bits + s.frac_bits, FX_MAX_TOTAL_BITS);
+fixed_spec_total_bits(s: FixedSpec) -> int = min(s.int_bits + s.frac_bits, K[#fx_max_total_bits]);
 
 /// Minimal power-of-two hardware integer storage container holding $m + n$ bits.
 /// ## Params
@@ -200,9 +191,9 @@ fixed_spec_total_bits(s: FixedSpec) -> int = min(s.int_bits + s.frac_bits, FX_MA
 /// Minimal [FixedStorage] wide enough for `s.total_bits()`.
 fixed_spec_storage(s: FixedSpec) -> FixedStorage {
   bits = fixed_spec_total_bits(s);
-  if bits <= FX_BITS_8 { if s.signed { #i8 } else { #u8 } } else if bits <= FX_BITS_16 {
+  if bits <= K[#fx_bits_8] { if s.signed { #i8 } else { #u8 } } else if bits <= K[#fx_bits_16] {
     if s.signed { #i16 } else { #u16 }
-  } else if bits <= FX_BITS_32 { if s.signed { #i32 } else { #u32 } } else if bits <= FX_BITS_64 {
+  } else if bits <= K[#fx_bits_32] { if s.signed { #i32 } else { #u32 } } else if bits <= K[#fx_bits_64] {
     if s.signed { #i64 } else { #u64 }
   } else if s.signed { #i128 } else { #u128 }
 }

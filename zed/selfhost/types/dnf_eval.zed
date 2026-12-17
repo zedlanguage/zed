@@ -75,7 +75,7 @@ local push_eval_rev(items: [int], ops: [DnfOp]) -> [DnfOp] = loop i {
   acc' = acc.push(#eval(items[items.len - 1 - i] else #outOfBounds -> 0));
 }.acc;
 
-/// Mutable state for the iterative [eval_dnf_ops] interpreter.
+/// Mutable state for the iterative `eval_dnf_ops` interpreter.
 ///
 /// ## Fields
 /// - [ops]: Operation stack.

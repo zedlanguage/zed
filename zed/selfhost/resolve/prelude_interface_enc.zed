@@ -21,17 +21,7 @@ import resolve.prelude_interface_types.{
   prelude_unit_interface_empty,
 };
 
-/// Bitmask isolating the low 8 bits of an integer byte value.
-local PIE_BYTE_MASK = 255;
-
-/// Right-shift width for byte 1 of a little-endian integer.
-local PIE_SHIFT_8 = 8;
-
-/// Right-shift width for byte 2 of a little-endian 32-bit integer.
-local PIE_SHIFT_16 = 16;
-
-/// Right-shift width for byte 3 of a little-endian 32-bit integer.
-local PIE_SHIFT_24 = 24;
+local K = { #pie_byte_mask -> 255, #pie_shift_8 -> 8, #pie_shift_16 -> 16, #pie_shift_24 -> 24 };
 
 /// Fixed byte widths for framed `PreludeInterface` binary layout (`encoded_interface_len`).
 local PIE_LEN = {
@@ -85,21 +75,21 @@ compute_interface_integrity_digest(payload: [int]) -> Digest {
 
 /// Appends [v] as two little-endian bytes onto [buf].
 local enc_u16(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(v, PIE_BYTE_MASK))
-  .push(bitAnd(shr(v, PIE_SHIFT_8), PIE_BYTE_MASK));
+  .push(bitAnd(v, K[#pie_byte_mask]))
+  .push(bitAnd(shr(v, K[#pie_shift_8]), K[#pie_byte_mask]));
 
 /// Appends [v] as four little-endian bytes onto [buf].
 local enc_u32(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(v, PIE_BYTE_MASK))
-  .push(bitAnd(shr(v, PIE_SHIFT_8), PIE_BYTE_MASK))
-  .push(bitAnd(shr(v, PIE_SHIFT_16), PIE_BYTE_MASK))
-  .push(bitAnd(shr(v, PIE_SHIFT_24), PIE_BYTE_MASK));
+  .push(bitAnd(v, K[#pie_byte_mask]))
+  .push(bitAnd(shr(v, K[#pie_shift_8]), K[#pie_byte_mask]))
+  .push(bitAnd(shr(v, K[#pie_shift_16]), K[#pie_byte_mask]))
+  .push(bitAnd(shr(v, K[#pie_shift_24]), K[#pie_byte_mask]));
 
 /// Appends raw low-byte elements of [xs] onto [buf].
 local enc_raw(buf: [int], xs: [int]) -> [int] = loop i {
   initial .out = buf;
   while i < xs.len;
-  out' = out.push(bitAnd(get_int(xs, i, 0), PIE_BYTE_MASK));
+  out' = out.push(bitAnd(get_int(xs, i, 0), K[#pie_byte_mask]));
 }.out;
 
 /// Encodes length-prefixed UTF-8 string [s] onto [buf].

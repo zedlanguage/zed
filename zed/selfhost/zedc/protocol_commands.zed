@@ -78,30 +78,20 @@ type JsonRpcId = #idStr(Utf8String) | #idNum(Utf8String);
 /// - [exec_count]: Updated execution counter.
 struct KernelStepReply { payload: Utf8String, should_exit: bool, exec_count: int }
 
-/// JSON-RPC 2.0 parse error code.
-local JSONRPC_PARSE_ERROR = -32700;
-
-/// ASCII minus sign (`-`) byte value.
-local ASCII_MINUS = 45;
-
-/// ASCII digit `'0'` byte value.
-local ASCII_ZERO = 48;
-
-/// ASCII digit `'9'` byte value.
-local ASCII_NINE = 57;
+local K = { #jsonrpc_parse_error -> -32700, #ascii_minus -> 45, #ascii_zero -> 48, #ascii_nine -> 57 };
 
 /// Checks whether [s] is a valid JSON signed integer lexeme.
 local is_json_int_lexeme(s: Utf8String) -> bool {
   bs = s.bytes();
   if bs.len == 0 { false } else {
-    start = if (bs[0] else #outOfBounds -> 0) == ASCII_MINUS then 1 else 0;
+    start = if (bs[0] else #outOfBounds -> 0) == K[#ascii_minus] then 1 else 0;
     if start >= bs.len { false } else {
       loop {
         initial i = start;
         initial .ok = true;
         while i < bs.len && ok;
         b = bs[i] else #outOfBounds -> 0;
-        ok' = b >= ASCII_ZERO && b <= ASCII_NINE;
+        ok' = b >= K[#ascii_zero] && b <= K[#ascii_nine];
         i' = i + 1;
       }.ok
     }
@@ -249,7 +239,7 @@ handle_mcp_request_stateful(
 ) -> (McpPatchSession, Utf8String, Map(Utf8String, Utf8String)) {
   valid_obj = match parse_json(req) { #ok(doc) -> json_is_obj(doc, doc.root), #err(_) -> false };
   if !valid_obj {
-    (patch_session, mcp_rpc_error(#idNum("null"), JSONRPC_PARSE_ERROR, "parse error"), files)
+    (patch_session, mcp_rpc_error(#idNum("null"), K[#jsonrpc_parse_error], "parse error"), files)
   } else {
     id = extract_json_id(req);
     method = match extract_json_str(req, "method") { #none -> "", s -> s };

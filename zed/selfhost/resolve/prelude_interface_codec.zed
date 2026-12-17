@@ -21,63 +21,37 @@ import resolve.prelude_interface_types.{
   prelude_unit_interface_empty,
 };
 
-local PIC_MIN_FRAME_LEN = 76;
-
-local PIC_ASCII_MAX = 127;
-
-local PIC_UTF8_CONT_MASK = 192;
-
-local PIC_UTF8_CONT_TAG = 128;
-
-local PIC_UTF8_PAYLOAD_MASK = 63;
-
-local PIC_UTF8_2B_MIN = 194;
-
-local PIC_UTF8_2B_MAX = 223;
-
-local PIC_UTF8_2B_MASK = 31;
-
-local PIC_UTF8_3B_MIN = 224;
-
-local PIC_UTF8_3B_MAX = 239;
-
-local PIC_UTF8_3B_MASK = 15;
-
-local PIC_UTF8_3B_MIN_CP = 2048;
-
-local PIC_UTF8_4B_MIN = 240;
-
-local PIC_UTF8_4B_MAX = 244;
-
-local PIC_UTF8_4B_MASK = 7;
-
-local PIC_UTF8_4B_MIN_CP = 65536;
-
-local PIC_UTF8_4B_LEN = 4;
-
-local PIC_SURR_MIN = 55296;
-
-local PIC_SURR_MAX = 57343;
-
-local PIC_UNICODE_MAX = 1114111;
-
-local PIC_SHIFT_6 = 6;
-
-local PIC_SHIFT_8 = 8;
-
-local PIC_SHIFT_12 = 12;
-
-local PIC_SHIFT_16 = 16;
-
-local PIC_SHIFT_18 = 18;
-
-local PIC_SHIFT_24 = 24;
-
-local PIC_U32_BYTES = 4;
-
-local PIC_MAGIC_LEN = 8;
-
-local PIC_DIGEST_OFF = 12;
+local K = {
+  #pic_min_frame_len -> 76,
+  #pic_ascii_max -> 127,
+  #pic_utf8_cont_mask -> 192,
+  #pic_utf8_cont_tag -> 128,
+  #pic_utf8_payload_mask -> 63,
+  #pic_utf8_2b_min -> 194,
+  #pic_utf8_2b_max -> 223,
+  #pic_utf8_2b_mask -> 31,
+  #pic_utf8_3b_min -> 224,
+  #pic_utf8_3b_max -> 239,
+  #pic_utf8_3b_mask -> 15,
+  #pic_utf8_3b_min_cp -> 2048,
+  #pic_utf8_4b_min -> 240,
+  #pic_utf8_4b_max -> 244,
+  #pic_utf8_4b_mask -> 7,
+  #pic_utf8_4b_min_cp -> 65536,
+  #pic_utf8_4b_len -> 4,
+  #pic_surr_min -> 55296,
+  #pic_surr_max -> 57343,
+  #pic_unicode_max -> 1114111,
+  #pic_shift_6 -> 6,
+  #pic_shift_8 -> 8,
+  #pic_shift_12 -> 12,
+  #pic_shift_16 -> 16,
+  #pic_shift_18 -> 18,
+  #pic_shift_24 -> 24,
+  #pic_u32_bytes -> 4,
+  #pic_magic_len -> 8,
+  #pic_digest_off -> 12,
+};
 
 /// Decodes and strictly validates UTF-8 bytes in `bytes[start..end]`, rejecting overlongs and surrogates.
 local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) | #bad {
@@ -87,57 +61,63 @@ local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) |
     initial .ok = true;
     while pos < end && ok;
     b0 = get_int(bytes, pos, -1);
-    if b0 >= 0 && b0 <= PIC_ASCII_MAX {
+    if b0 is int[0..=127] && b0 <= K[#pic_ascii_max] {
       out' = out ++ from_codepoint(b0);
       pos' = pos + 1;
-    } else if b0 >= PIC_UTF8_2B_MIN && b0 <= PIC_UTF8_2B_MAX && pos + 1 < end {
+    } else if b0 >= K[#pic_utf8_2b_min] && b0 <= K[#pic_utf8_2b_max] && pos + 1 < end {
       b1 = get_int(bytes, pos + 1, 0);
-      if bitAnd(b1, PIC_UTF8_CONT_MASK) != PIC_UTF8_CONT_TAG {
+      if bitAnd(b1, K[#pic_utf8_cont_mask]) != K[#pic_utf8_cont_tag] {
         ok' = false;
       } else {
-        cp = bitOr(shl(bitAnd(b0, PIC_UTF8_2B_MASK), PIC_SHIFT_6), bitAnd(b1, PIC_UTF8_PAYLOAD_MASK));
+        cp = bitOr(
+          shl(bitAnd(b0, K[#pic_utf8_2b_mask]), K[#pic_shift_6]),
+          bitAnd(b1, K[#pic_utf8_payload_mask]),
+        );
         out' = out ++ from_codepoint(cp);
         pos' = pos + 2;
       };
-    } else if b0 >= PIC_UTF8_3B_MIN && b0 <= PIC_UTF8_3B_MAX && pos + 2 < end {
+    } else if b0 >= K[#pic_utf8_3b_min] && b0 <= K[#pic_utf8_3b_max] && pos + 2 < end {
       b1 = get_int(bytes, pos + 1, 0);
       b2 = get_int(bytes, pos + 2, 0);
       cp = bitOr(
         bitOr(
-          shl(bitAnd(b0, PIC_UTF8_3B_MASK), PIC_SHIFT_12),
-          shl(bitAnd(b1, PIC_UTF8_PAYLOAD_MASK), PIC_SHIFT_6),
+          shl(bitAnd(b0, K[#pic_utf8_3b_mask]), K[#pic_shift_12]),
+          shl(bitAnd(b1, K[#pic_utf8_payload_mask]), K[#pic_shift_6]),
         ),
-        bitAnd(b2, PIC_UTF8_PAYLOAD_MASK),
+        bitAnd(b2, K[#pic_utf8_payload_mask]),
       );
-      if bitAnd(b1, PIC_UTF8_CONT_MASK) != PIC_UTF8_CONT_TAG
-        || bitAnd(b2, PIC_UTF8_CONT_MASK) != PIC_UTF8_CONT_TAG
-        || cp < PIC_UTF8_3B_MIN_CP
-        || cp >= PIC_SURR_MIN && cp <= PIC_SURR_MAX {
+      if bitAnd(b1, K[#pic_utf8_cont_mask]) != K[#pic_utf8_cont_tag]
+        || bitAnd(b2, K[#pic_utf8_cont_mask]) != K[#pic_utf8_cont_tag]
+        || cp < K[#pic_utf8_3b_min_cp]
+        || cp >= K[#pic_surr_min] && cp <= K[#pic_surr_max] {
         ok' = false;
       } else {
-        out' = out ++ from_codepoint(cp);
+        out' = out ++ (if cp is int[0..=55295] | int[57344..=1114111] then from_codepoint(cp) else "");
         pos' = pos + 3;
       };
-    } else if b0 >= PIC_UTF8_4B_MIN && b0 <= PIC_UTF8_4B_MAX && pos + 3 < end {
+    } else if b0 >= K[#pic_utf8_4b_min] && b0 <= K[#pic_utf8_4b_max] && pos + 3 < end {
       b1 = get_int(bytes, pos + 1, 0);
       b2 = get_int(bytes, pos + 2, 0);
       b3 = get_int(bytes, pos + 3, 0);
       cp = bitOr(
         bitOr(
-          shl(bitAnd(b0, PIC_UTF8_4B_MASK), PIC_SHIFT_18),
-          shl(bitAnd(b1, PIC_UTF8_PAYLOAD_MASK), PIC_SHIFT_12),
+          shl(bitAnd(b0, K[#pic_utf8_4b_mask]), K[#pic_shift_18]),
+          shl(bitAnd(b1, K[#pic_utf8_payload_mask]), K[#pic_shift_12]),
         ),
-        bitOr(shl(bitAnd(b2, PIC_UTF8_PAYLOAD_MASK), PIC_SHIFT_6), bitAnd(b3, PIC_UTF8_PAYLOAD_MASK)),
+        bitOr(
+          shl(bitAnd(b2, K[#pic_utf8_payload_mask]), K[#pic_shift_6]),
+          bitAnd(b3, K[#pic_utf8_payload_mask]),
+        ),
       );
-      if bitAnd(b1, PIC_UTF8_CONT_MASK) != PIC_UTF8_CONT_TAG
-        || bitAnd(b2, PIC_UTF8_CONT_MASK) != PIC_UTF8_CONT_TAG
-        || bitAnd(b3, PIC_UTF8_CONT_MASK) != PIC_UTF8_CONT_TAG
-        || cp < PIC_UTF8_4B_MIN_CP
-        || cp > PIC_UNICODE_MAX {
+      if bitAnd(b1, K[#pic_utf8_cont_mask]) != K[#pic_utf8_cont_tag]
+        || bitAnd(b2, K[#pic_utf8_cont_mask]) != K[#pic_utf8_cont_tag]
+        || bitAnd(b3, K[#pic_utf8_cont_mask]) != K[#pic_utf8_cont_tag]
+        || cp < K[#pic_utf8_4b_min_cp]
+        || cp > K[#pic_unicode_max] {
         ok' = false;
       } else {
-        out' = out ++ from_codepoint(cp);
-        pos' = pos + PIC_UTF8_4B_LEN;
+        out' = out ++ (if cp is int[0..=55295] | int[57344..=1114111] then from_codepoint(cp) else "");
+        pos' = pos + K[#pic_utf8_4b_len];
       };
     } else {
       ok' = false;
@@ -150,19 +130,22 @@ local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) |
 local read_u16(bytes: [int], pos: int, limit: int) -> #ok((int, int)) | #err(PreludeInterfaceError) = if pos
   + 2
   > limit { #err(#piUnexpectedEof(pos, 2)) } else {
-  v = bitOr(get_int(bytes, pos, 0), shl(get_int(bytes, pos + 1, 0), PIC_SHIFT_8));
+  v = bitOr(get_int(bytes, pos, 0), shl(get_int(bytes, pos + 1, 0), K[#pic_shift_8]));
   #ok((v, pos + 2))
 };
 
 /// Reads a little-endian `u32` from `bytes[pos..limit]`, returning `(value, next_pos)`.
 local read_u32(bytes: [int], pos: int, limit: int) -> #ok((int, int)) | #err(PreludeInterfaceError) = if pos
-  + PIC_U32_BYTES
-  > limit { #err(#piUnexpectedEof(pos, PIC_U32_BYTES)) } else {
+  + K[#pic_u32_bytes]
+  > limit { #err(#piUnexpectedEof(pos, K[#pic_u32_bytes])) } else {
   v = bitOr(
-    bitOr(get_int(bytes, pos, 0), shl(get_int(bytes, pos + 1, 0), PIC_SHIFT_8)),
-    bitOr(shl(get_int(bytes, pos + 2, 0), PIC_SHIFT_16), shl(get_int(bytes, pos + 3, 0), PIC_SHIFT_24)),
+    bitOr(get_int(bytes, pos, 0), shl(get_int(bytes, pos + 1, 0), K[#pic_shift_8])),
+    bitOr(
+      shl(get_int(bytes, pos + 2, 0), K[#pic_shift_16]),
+      shl(get_int(bytes, pos + 3, 0), K[#pic_shift_24]),
+    ),
   );
-  #ok((v, pos + PIC_U32_BYTES))
+  #ok((v, pos + K[#pic_u32_bytes]))
 };
 
 /// Reads a bounds-checked element count `u32` (never exceeding remaining bytes) from `bytes[pos..limit]`.
@@ -405,19 +388,22 @@ local validate_decoded_tables(units: [PreludeUnitInterface], decls: [PreludeDecl
 
 /// Decodes and integrity-checks a framed binary `PreludeInterface`, failing closed on any tamper or defect.
 decode_interface(bytes: [int]) -> #ok(PreludeInterface) | #err(PreludeInterfaceError) {
-  if bytes.len < PIC_MIN_FRAME_LEN { #err(#piUnexpectedEof(bytes.len, PIC_MIN_FRAME_LEN)) } else {
+  if bytes.len < K[#pic_min_frame_len] { #err(#piUnexpectedEof(bytes.len, K[#pic_min_frame_len])) } else {
     magic = prelude_interface_magic();
     magic_ok = loop i {
       initial .ok = true;
-      while i < PIC_MAGIC_LEN && ok;
+      while i < K[#pic_magic_len] && ok;
       ok' = get_int(bytes, i, -1) == get_int(magic, i, -2);
     }.ok;
     if !magic_ok { #err(#piInvalidMagic) } else {
       ver = bitOr(
-        bitOr(get_int(bytes, PIC_MAGIC_LEN, 0), shl(get_int(bytes, PIC_MAGIC_LEN + 1, 0), PIC_SHIFT_8)),
         bitOr(
-          shl(get_int(bytes, PIC_MAGIC_LEN + 2, 0), PIC_SHIFT_16),
-          shl(get_int(bytes, PIC_MAGIC_LEN + 3, 0), PIC_SHIFT_24),
+          get_int(bytes, K[#pic_magic_len], 0),
+          shl(get_int(bytes, K[#pic_magic_len] + 1, 0), K[#pic_shift_8]),
+        ),
+        bitOr(
+          shl(get_int(bytes, K[#pic_magic_len] + 2, 0), K[#pic_shift_16]),
+          shl(get_int(bytes, K[#pic_magic_len] + 3, 0), K[#pic_shift_24]),
         ),
       );
       if ver != prelude_interface_version() {
@@ -439,7 +425,7 @@ decode_interface(bytes: [int]) -> #ok(PreludeInterface) | #err(PreludeInterfaceE
 local decode_interface_body(payload: [int], version: int) -> #ok(PreludeInterface)
   | #err(PreludeInterfaceError) {
   lim = payload.len;
-  match read_digest(payload, PIC_DIGEST_OFF, lim) {
+  match read_digest(payload, K[#pic_digest_off], lim) {
     #err(e) -> #err(e),
     #ok((content_hash, p1)) -> match read_count(payload, p1, lim) {
       #err(e) -> #err(e),

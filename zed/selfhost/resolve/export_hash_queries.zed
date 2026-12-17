@@ -48,11 +48,7 @@ import resolve.unit_exports.{ImportItem, ImportSpec, import_spec_qualifier};
 
 import span.types.{span_synthetic};
 
-/// Threshold length below which a key slice is already sorted.
-local SORT_BASE_LEN = 1;
-
-/// Midpoint divisor for bottom-up merge sort.
-local HALF_DIVISOR = 2;
+local K = { #sort_base_len -> 1, #half_divisor -> 2 };
 
 /// Lightweight descriptor of one cross-unit symbol reference collected during resolution.
 struct CrossUnitRefSpec { target_unit: Utf8String, symbol_name: Utf8String, namespace: Namespace }
@@ -367,10 +363,10 @@ local merge_sorted_keys(a: [SymbolQueryKey], b: [SymbolQueryKey]) -> [SymbolQuer
 }
 
 /// Deterministically sorts [keys] in `O(n log n)` matching Rust `BTreeSet<SymbolQueryKey>`.
-local sort_query_keys(keys: [SymbolQueryKey]) -> [SymbolQueryKey] = if keys.len <= SORT_BASE_LEN {
+local sort_query_keys(keys: [SymbolQueryKey]) -> [SymbolQueryKey] = if keys.len <= K[#sort_base_len] {
   keys
 } else {
-  mid = keys.len div HALF_DIVISOR;
+  mid = keys.len div K[#half_divisor];
   left = sort_query_keys(keys.slice(0, mid));
   right = sort_query_keys(keys.slice(mid, keys.len));
   merge_sorted_keys(left, right)
@@ -429,7 +425,7 @@ extract_unit_symbol_queries_from_ast(
   unit_symbol_queries_from_entries(entries)
 }
 
-/// Re-exports [qualified_receiver_units] for callers importing `resolve.export_hash_queries`.
+/// Re-exports `qualified_receiver_units` for callers importing `resolve.export_hash_queries`.
 ///
 /// Mirrors `export_hash_queries::qualified_receiver_units`.
 query_qualified_receiver_units(
@@ -438,7 +434,7 @@ query_qualified_receiver_units(
   alias_to_unit: Map(int, [Utf8String]),
 ) -> [Utf8String] | #none = qualified_receiver_units(arena, receiver, alias_to_unit);
 
-/// Re-exports [is_strictly_local_resolution] for callers importing `resolve.export_hash_queries`.
+/// Re-exports `is_strictly_local_resolution` for callers importing `resolve.export_hash_queries`.
 ///
 /// Mirrors `export_hash_queries::is_strictly_local_resolution`.
 query_is_strictly_local_resolution(

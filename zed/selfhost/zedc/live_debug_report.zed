@@ -151,37 +151,26 @@ struct ReplayContinueReport {
   nan_report: NanOriginReport,
 }
 
-/// Unsigned 64-bit bitmask (`2^64 - 1`).
-local U64_MASK = 0xFFFF_FFFF_FFFF_FFFF;
-
-/// Number of hex nibbles in a 64-bit word.
-local HEX16_NIBBLES = 16;
-
-/// Bit width of one hexadecimal nibble.
-local NIBBLE_BITS = 4;
-
-/// Bitmask extracting a 4-bit hexadecimal nibble (`0xF`).
-local NIBBLE_MASK = 15;
-
-/// Decimal digit cutoff for hex nibble encoding (`10`).
-local HEX_DEC_LIMIT = 10;
-
-/// ASCII codepoint for `'0'`.
-local ASCII_ZERO = 48;
-
-/// Offset such that `ASCII_LOWER_A_OFF + 10 == 'a'` (`97`).
-local ASCII_LOWER_A_OFF = 87;
+local K = {
+  #u64_mask -> 0xFFFF_FFFF_FFFF_FFFF,
+  #hex16_nibbles -> 16,
+  #nibble_bits -> 4,
+  #nibble_mask -> 15,
+  #hex_dec_limit -> 10,
+  #ascii_zero -> 48,
+  #ascii_lower_a_off -> 87,
+};
 
 /// Formats a 64-bit unsigned integer [v] as lowercase `"0x0000000000000000"`.
 local fmt_u64_hex16(v: int) -> Utf8String {
-  u = bitAnd(v, U64_MASK);
+  u = bitAnd(v, K[#u64_mask]);
   parts = loop i {
     initial .acc: [Utf8String] = ["0x"];
-    while i < HEX16_NIBBLES;
-    shift = if i < HEX16_NIBBLES then (HEX16_NIBBLES - 1 - i) * NIBBLE_BITS else 0;
-    nib = bitAnd(shr(u, shift), NIBBLE_MASK);
-    cp = if nib < HEX_DEC_LIMIT then ASCII_ZERO + nib else ASCII_LOWER_A_OFF + nib;
-    acc' = acc.push(from_codepoint(cp));
+    while i < K[#hex16_nibbles];
+    shift = if i < K[#hex16_nibbles] then (K[#hex16_nibbles] - 1 - i) * K[#nibble_bits] else 0;
+    nib = bitAnd(shr(u, if shift is int[0..] then shift else 0), K[#nibble_mask]);
+    cp = if nib < K[#hex_dec_limit] then K[#ascii_zero] + nib else K[#ascii_lower_a_off] + nib;
+    acc' = acc.push(if cp is int[0..=127] then from_codepoint(cp) else "0");
   }.acc;
   join_balanced(parts)
 }

@@ -8,20 +8,7 @@ import syntax.format.text_util.{join_balanced};
 
 import zedc.core.text.{str_join};
 
-/// Scalar byte sizes for SysV AMD64 C primitives.
-local SIZE_1 = 1;
-
-/// Two-byte scalar size (`i16` / `u16`).
-local SIZE_2 = 2;
-
-/// Four-byte scalar size (`i32` / `u32` / `f32`).
-local SIZE_4 = 4;
-
-/// Eight-byte scalar/pointer size (`i64` / `u64` / `f64` / pointer).
-local SIZE_8 = 8;
-
-/// Sixteen-byte scalar size (`i128` / `u128` / `long double`).
-local SIZE_16 = 16;
+local K = { #size_1 -> 1, #size_2 -> 2, #size_4 -> 4, #size_8 -> 8, #size_16 -> 16 };
 
 /// C11 primitive scalar kind.
 type CPrim = #void
@@ -189,24 +176,24 @@ c_arena_enum(arena: CTypeArena, name: Utf8String, repr: CPrim, variants: [CEnumV
 /// Returns the byte size of primitive [p] on LP64 targets.
 local cprim_size(p: CPrim) -> int = match p {
   #void -> 0,
-  #bool -> SIZE_1,
-  #i8 -> SIZE_1,
-  #u8 -> SIZE_1,
-  #i16 -> SIZE_2,
-  #u16 -> SIZE_2,
-  #i32 -> SIZE_4,
-  #u32 -> SIZE_4,
-  #f32 -> SIZE_4,
-  #i128 -> SIZE_16,
-  #u128 -> SIZE_16,
-  #longDouble -> SIZE_16,
-  _ -> SIZE_8,
+  #bool -> K[#size_1],
+  #i8 -> K[#size_1],
+  #u8 -> K[#size_1],
+  #i16 -> K[#size_2],
+  #u16 -> K[#size_2],
+  #i32 -> K[#size_4],
+  #u32 -> K[#size_4],
+  #f32 -> K[#size_4],
+  #i128 -> K[#size_16],
+  #u128 -> K[#size_16],
+  #longDouble -> K[#size_16],
+  _ -> K[#size_8],
 };
 
 /// Computes the solved byte size of [tid] in [arena] (respecting packed struct fields).
 ctype_size(arena: CTypeArena, tid: CTypeId) -> int = match c_type_arena_get(arena, tid) {
   #prim(p) -> cprim_size(p),
-  #pointer(_) -> SIZE_8,
+  #pointer(_) -> K[#size_8],
   #array(ai) -> ctype_size(arena, ai.elem) * ai.len,
   #cEnum(ed) -> cprim_size(ed.repr),
   #opaque(_) -> 0,

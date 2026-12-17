@@ -49,11 +49,7 @@ import domains.units_affine.float_core.{
   rat_to_f64_exact,
 };
 
-/// Extra guard bits shifted before integer division in `bf_div` (`4`).
-local BF_DIV_GUARD_BITS = 4;
-
-/// Alignment cutoff guard bits beyond `BF_WORK_PREC` in `bf_add` (`16`).
-local BF_ADD_CUTOFF_BITS = 16;
+local K = { #bf_div_guard_bits -> 4, #bf_add_cutoff_bits -> 16 };
 
 /// Working binary significand precision (`160` bits).
 ///
@@ -258,7 +254,7 @@ bf_mul(a: BigFloat, b: BigFloat) -> BigFloat = if a.mant == 0 || b.mant == 0 { b
 /// ## Returns
 /// Normalized quotient $a / b$.
 bf_div(a: BigFloat, b: BigFloat) -> BigFloat = if a.mant == 0 || b.mant == 0 { bf_zero() } else {
-  raw_shift = int_bit_len(b.mant) - int_bit_len(a.mant) + bf_prec() + BF_DIV_GUARD_BITS;
+  raw_shift = int_bit_len(b.mant) - int_bit_len(a.mant) + bf_prec() + K[#bf_div_guard_bits];
   shift = if raw_shift > 0 then raw_shift else 0;
   q = div_euclid(mul_pow2(a.mant, shift), b.mant) else #divByZero -> 0;
   bf_from_parts(a.neg != b.neg, q, bf_clamp_exp(a.exp - b.exp - shift))
@@ -274,7 +270,7 @@ bf_div(a: BigFloat, b: BigFloat) -> BigFloat = if a.mant == 0 || b.mant == 0 { b
 /// Normalized sum $a + b$.
 bf_add(a: BigFloat, b: BigFloat) -> BigFloat = if a.mant == 0 { b } else if b.mant == 0 { a } else {
   (hi, lo) = if bf_top_exp(a) >= bf_top_exp(b) then (a, b) else (b, a);
-  if bf_top_exp(hi) - bf_top_exp(lo) > bf_prec() + BF_ADD_CUTOFF_BITS { hi } else {
+  if bf_top_exp(hi) - bf_top_exp(lo) > bf_prec() + K[#bf_add_cutoff_bits] { hi } else {
     (big, small) = if a.exp >= b.exp then (a, b) else (b, a);
     diff = big.exp - small.exp;
     sa = mul_pow2(big.mant, diff);

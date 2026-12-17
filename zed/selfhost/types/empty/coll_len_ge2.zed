@@ -45,7 +45,7 @@ import types.empty.states.{
 
 import types.error.{TypeRefusal};
 
-/// Loop state of [collect_len_ge2_negs].
+/// Loop state of `collect_len_ge2_negs`.
 ///
 /// ## Fields
 /// - [pool]: Current [GoalPool].

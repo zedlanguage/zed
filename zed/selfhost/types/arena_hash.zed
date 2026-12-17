@@ -14,102 +14,45 @@ import types.arena_node.{RecordField, RecordType, TypeId, TypeNode, type_id_eq};
 
 import types.float_domain.{FloatDomain, float_domain_eq, float_domain_key_range, float_kind_rank};
 
-/// 60-bit arena hash modulus ($2^{60}$).
-local ARENA_HASH_MOD = 1152921504606846976;
-
-/// Knuth 32-bit Fibonacci-hash mixing multiplier (`2654435761`).
-local ARENA_HASH_MUL = 2654435761;
-
-/// FNV-inspired additive salt (`1469598103`).
-local ARENA_HASH_ADD = 1469598103;
-
-/// IntBound hash tag for `#finite` (`2`).
-local H_BOUND_FINITE = 2;
-
-/// IntBound hash tag for `#posInf` (`3`).
-local H_BOUND_POS_INF = 3;
-
-/// TypeNode hash tag for `#any` (`2`).
-local H_NODE_ANY = 2;
-
-/// TypeNode hash tag for `#unit` (`3`).
-local H_NODE_UNIT = 3;
-
-/// TypeNode hash tag for `#bool` (`4`).
-local H_NODE_BOOL = 4;
-
-/// TypeNode hash tag for `#boolLit` (`5`).
-local H_NODE_BOOL_LIT = 5;
-
-/// TypeNode hash tag for `#int` (`6`).
-local H_NODE_INT = 6;
-
-/// TypeNode hash tag for `#rat` (`7`).
-local H_NODE_RAT = 7;
-
-/// TypeNode hash tag for `#float` (`8`).
-local H_NODE_FLOAT = 8;
-
-/// TypeNode hash tag for `#utf8String` (`9`).
-local H_NODE_STR = 9;
-
-/// TypeNode hash tag for `#bytes` (`10`).
-local H_NODE_BYTES = 10;
-
-/// TypeNode hash tag for `#anyAtom` (`11`).
-local H_NODE_ANY_ATOM = 11;
-
-/// TypeNode hash tag for `#atom` (`12`).
-local H_NODE_ATOM = 12;
-
-/// TypeNode hash tag for `#atomPayload` (`13`).
-local H_NODE_ATOM_PAYLOAD = 13;
-
-/// TypeNode hash tag for `#tuple` (`14`).
-local H_NODE_TUPLE = 14;
-
-/// TypeNode hash tag for `#record` (`15`).
-local H_NODE_RECORD = 15;
-
-/// TypeNode hash tag for `#fnTy` (`16`).
-local H_NODE_FN = 16;
-
-/// TypeNode hash tag for `#array` (`17`).
-local H_NODE_ARRAY = 17;
-
-/// TypeNode hash tag for `#set` (`18`).
-local H_NODE_SET = 18;
-
-/// TypeNode hash tag for `#morphism` (`19`).
-local H_NODE_MORPHISM = 19;
-
-/// TypeNode hash tag for `#range` (`20`).
-local H_NODE_RANGE = 20;
-
-/// TypeNode hash tag for `#union` (`21`).
-local H_NODE_UNION = 21;
-
-/// TypeNode hash tag for `#inter` (`22`).
-local H_NODE_INTER = 22;
-
-/// TypeNode hash tag for `#neg` (`23`).
-local H_NODE_NEG = 23;
-
-/// TypeNode hash tag for `#diff` (`24`).
-local H_NODE_DIFF = 24;
-
-/// TypeNode hash tag for `#muVar` (`25`).
-local H_NODE_MU_VAR = 25;
-
-/// TypeNode hash tag for `#mu` (`26`).
-local H_NODE_MU = 26;
+local K = {
+  #arena_hash_mod -> 1152921504606846976,
+  #arena_hash_mul -> 2654435761,
+  #arena_hash_add -> 1469598103,
+  #h_bound_finite -> 2,
+  #h_bound_pos_inf -> 3,
+  #h_node_any -> 2,
+  #h_node_unit -> 3,
+  #h_node_bool -> 4,
+  #h_node_bool_lit -> 5,
+  #h_node_int -> 6,
+  #h_node_rat -> 7,
+  #h_node_float -> 8,
+  #h_node_str -> 9,
+  #h_node_bytes -> 10,
+  #h_node_any_atom -> 11,
+  #h_node_atom -> 12,
+  #h_node_atom_payload -> 13,
+  #h_node_tuple -> 14,
+  #h_node_record -> 15,
+  #h_node_fn -> 16,
+  #h_node_array -> 17,
+  #h_node_set -> 18,
+  #h_node_morphism -> 19,
+  #h_node_range -> 20,
+  #h_node_union -> 21,
+  #h_node_inter -> 22,
+  #h_node_neg -> 23,
+  #h_node_diff -> 24,
+  #h_node_mu_var -> 25,
+  #h_node_mu -> 26,
+};
 
 /// Mixing prime (`0x9e3779b97f4a7c15` low 60 bits) keeping hashes within positive `int` range.
 ///
 /// ## Returns
 /// Deterministic positive 60-bit mixing modulus $2^{60}$.
 local hash_mod() -> int[1..] {
-  ARENA_HASH_MOD
+  K[#arena_hash_mod]
 }
 
 /// Mixes integer [v] into running deterministic hash [h].
@@ -124,7 +67,7 @@ local h_mix(h: int, v: int) -> int {
   m = hash_mod();
   // Fold arbitrary-precision integer via positive residue before Fx multiplication.
   u = v mod m;
-  (h * ARENA_HASH_MUL + u + ARENA_HASH_ADD) mod m
+  (h * K[#arena_hash_mul] + u + K[#arena_hash_add]) mod m
 }
 
 /// Mixes a boolean value into running hash [h].
@@ -150,8 +93,8 @@ local h_bool(h: int, b: bool) -> int {
 local h_bound(h: int, b: Bound) -> int {
   match b {
     #negInf -> h_mix(h, 1),
-    #finite(v) -> h_mix(h_mix(h, H_BOUND_FINITE), v),
-    #posInf -> h_mix(h, H_BOUND_POS_INF),
+    #finite(v) -> h_mix(h_mix(h, K[#h_bound_finite]), v),
+    #posInf -> h_mix(h, K[#h_bound_pos_inf]),
   }
 }
 
@@ -258,38 +201,38 @@ local h_record(h: int, rec: RecordType) -> int {
 type_node_hash(node: TypeNode) -> int {
   match node {
     #never -> h_mix(1, 0),
-    #any -> h_mix(H_NODE_ANY, 0),
-    #unit -> h_mix(H_NODE_UNIT, 0),
-    #bool -> h_mix(H_NODE_BOOL, 0),
-    #boolLit(b) -> h_bool(h_mix(H_NODE_BOOL_LIT, 0), b),
-    #int(dom) -> h_int_domain(h_mix(H_NODE_INT, 0), dom),
-    #rat -> h_mix(H_NODE_RAT, 0),
-    #float(fd) -> h_float_domain(h_mix(H_NODE_FLOAT, 0), fd),
-    #utf8String -> h_mix(H_NODE_STR, 0),
-    #bytes -> h_mix(H_NODE_BYTES, 0),
-    #anyAtom -> h_mix(H_NODE_ANY_ATOM, 0),
-    #atom(sym) -> h_mix(h_mix(H_NODE_ATOM, 0), sym),
-    #atomPayload(tag, p) -> h_mix(h_mix(h_mix(H_NODE_ATOM_PAYLOAD, 0), tag), p.raw),
-    #tuple(items) -> h_ids(h_mix(H_NODE_TUPLE, 0), items),
-    #record(rec) -> h_record(h_mix(H_NODE_RECORD, 0), rec),
-    #fnTy(params, ret) -> h_mix(h_ids(h_mix(H_NODE_FN, 0), params), ret.raw),
+    #any -> h_mix(K[#h_node_any], 0),
+    #unit -> h_mix(K[#h_node_unit], 0),
+    #bool -> h_mix(K[#h_node_bool], 0),
+    #boolLit(b) -> h_bool(h_mix(K[#h_node_bool_lit], 0), b),
+    #int(dom) -> h_int_domain(h_mix(K[#h_node_int], 0), dom),
+    #rat -> h_mix(K[#h_node_rat], 0),
+    #float(fd) -> h_float_domain(h_mix(K[#h_node_float], 0), fd),
+    #utf8String -> h_mix(K[#h_node_str], 0),
+    #bytes -> h_mix(K[#h_node_bytes], 0),
+    #anyAtom -> h_mix(K[#h_node_any_atom], 0),
+    #atom(sym) -> h_mix(h_mix(K[#h_node_atom], 0), sym),
+    #atomPayload(tag, p) -> h_mix(h_mix(h_mix(K[#h_node_atom_payload], 0), tag), p.raw),
+    #tuple(items) -> h_ids(h_mix(K[#h_node_tuple], 0), items),
+    #record(rec) -> h_record(h_mix(K[#h_node_record], 0), rec),
+    #fnTy(params, ret) -> h_mix(h_ids(h_mix(K[#h_node_fn], 0), params), ret.raw),
     #array(elem, len_opt) -> {
-      h1 = h_mix(h_mix(H_NODE_ARRAY, 0), elem.raw);
+      h1 = h_mix(h_mix(K[#h_node_array], 0), elem.raw);
       match len_opt { #none -> h_mix(h1, 0), d -> h_int_domain(h_mix(h1, 1), d) }
     },
-    #set(elem) -> h_mix(h_mix(H_NODE_SET, 0), elem.raw),
+    #set(elem) -> h_mix(h_mix(K[#h_node_set], 0), elem.raw),
     #morphism(g, p, v, fin) -> h_bool(
-      h_mix(h_mix(h_mix(h_mix(H_NODE_MORPHISM, 0), g.raw), p.raw), v.raw),
+      h_mix(h_mix(h_mix(h_mix(K[#h_node_morphism], 0), g.raw), p.raw), v.raw),
       fin,
     ),
-    #range(elem, fin) -> h_bool(h_mix(h_mix(H_NODE_RANGE, 0), elem.raw), fin),
-    #union(items) -> h_ids(h_mix(H_NODE_UNION, 0), items),
-    #inter(items) -> h_ids(h_mix(H_NODE_INTER, 0), items),
-    #neg(inner) -> h_mix(h_mix(H_NODE_NEG, 0), inner.raw),
-    #diff(lhs, rhs) -> h_mix(h_mix(h_mix(H_NODE_DIFF, 0), lhs.raw), rhs.raw),
-    #muVar(idx) -> h_mix(h_mix(H_NODE_MU_VAR, 0), idx),
+    #range(elem, fin) -> h_bool(h_mix(h_mix(K[#h_node_range], 0), elem.raw), fin),
+    #union(items) -> h_ids(h_mix(K[#h_node_union], 0), items),
+    #inter(items) -> h_ids(h_mix(K[#h_node_inter], 0), items),
+    #neg(inner) -> h_mix(h_mix(K[#h_node_neg], 0), inner.raw),
+    #diff(lhs, rhs) -> h_mix(h_mix(h_mix(K[#h_node_diff], 0), lhs.raw), rhs.raw),
+    #muVar(idx) -> h_mix(h_mix(K[#h_node_mu_var], 0), idx),
     #mu(name_opt, body) -> {
-      hn = match name_opt { #none -> h_mix(H_NODE_MU, 0), s -> h_mix(h_mix(H_NODE_MU, 1), s) };
+      hn = match name_opt { #none -> h_mix(K[#h_node_mu], 0), s -> h_mix(h_mix(K[#h_node_mu], 1), s) };
       h_mix(hn, body.raw)
     },
   }

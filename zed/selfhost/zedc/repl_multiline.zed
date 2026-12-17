@@ -55,59 +55,26 @@ multi_line_buffer_new() -> MultiLineBuffer = MultiLineBuffer(
 /// `true` iff `b.buf` is non-empty.
 multi_line_buffer_is_pending(b: MultiLineBuffer) -> bool = b.buf.byte_len > 0;
 
-/// ASCII horizontal tab (`\t`).
-local CH_TAB = 9;
-
-/// ASCII line feed (`\n`).
-local CH_LF = 10;
-
-/// ASCII form feed (`\x0c`).
-local CH_FF = 12;
-
-/// ASCII carriage return (`\r`).
-local CH_CR = 13;
-
-/// ASCII space (`' '`).
-local CH_SPACE = 32;
-
-/// ASCII double quote (`"`).
-local CH_QUOTE = 34;
-
-/// ASCII dollar sign (`$`) starting `${...}` interpolation.
-local CH_DOLLAR = 36;
-
-/// ASCII left parenthesis (`(`).
-local CH_LPAREN = 40;
-
-/// ASCII right parenthesis (`)`).
-local CH_RPAREN = 41;
-
-/// ASCII asterisk (`*`) in block comments.
-local CH_STAR = 42;
-
-/// ASCII forward slash (`/`) in comments.
-local CH_SLASH = 47;
-
-/// ASCII semicolon (`;`).
-local CH_SEMI = 59;
-
-/// ASCII left bracket (`[`).
-local CH_LBRACK = 91;
-
-/// ASCII backslash (`\`) string escape prefix.
-local CH_BACKSLASH = 92;
-
-/// ASCII right bracket (`]`).
-local CH_RBRACK = 93;
-
-/// ASCII left brace (`{`).
-local CH_LBRACE = 123;
-
-/// ASCII right brace (`}`).
-local CH_RBRACE = 125;
-
-/// Byte length of a triple-quote `"""` delimiter.
-local TRIPLE_QUOTE_LEN = 3;
+local K = {
+  #ch_tab -> 9,
+  #ch_lf -> 10,
+  #ch_ff -> 12,
+  #ch_cr -> 13,
+  #ch_space -> 32,
+  #ch_quote -> 34,
+  #ch_dollar -> 36,
+  #ch_lparen -> 40,
+  #ch_rparen -> 41,
+  #ch_star -> 42,
+  #ch_slash -> 47,
+  #ch_semi -> 59,
+  #ch_lbrack -> 91,
+  #ch_backslash -> 92,
+  #ch_rbrack -> 93,
+  #ch_lbrace -> 123,
+  #ch_rbrace -> 125,
+  #triple_quote_len -> 3,
+};
 
 /// Returns `true` when `bs[i..i+2]` matches `(a, b)`.
 local match2(bs: Bytes, i: int, a: int, b: int) -> bool = i + 1 < bs.len
@@ -116,12 +83,16 @@ local match2(bs: Bytes, i: int, a: int, b: int) -> bool = i + 1 < bs.len
 
 /// Returns `true` when `bs[i..i+3]` matches `"""`.
 local match_triple(bs: Bytes, i: int) -> bool = i + 2 < bs.len
-  && (bs[i] else #outOfBounds -> 0) == CH_QUOTE
-  && (bs[i + 1] else #outOfBounds -> 0) == CH_QUOTE
-  && (bs[i + 2] else #outOfBounds -> 0) == CH_QUOTE;
+  && (bs[i] else #outOfBounds -> 0) == K[#ch_quote]
+  && (bs[i + 1] else #outOfBounds -> 0) == K[#ch_quote]
+  && (bs[i + 2] else #outOfBounds -> 0) == K[#ch_quote];
 
 /// Returns `true` when byte [b] is ASCII whitespace (`' '`, `\t`, `\n`, `\r`, `\x0c`).
-local is_ascii_ws(b: int) -> bool = b == CH_SPACE || b == CH_TAB || b == CH_LF || b == CH_CR || b == CH_FF;
+local is_ascii_ws(b: int) -> bool = b == K[#ch_space]
+  || b == K[#ch_tab]
+  || b == K[#ch_lf]
+  || b == K[#ch_cr]
+  || b == K[#ch_ff];
 
 /// Pops the last element from [xs], returning the truncated array.
 local pop_ctx(xs: [LexCtx]) -> [LexCtx] {
@@ -172,34 +143,37 @@ struct ScanState {
 }
 
 /// Advances one step inside a nested `/* ... */` block comment.
-local step_block_comment(st: ScanState, bs: Bytes) -> ScanState = if match2(bs, st.i, CH_SLASH, CH_STAR) {
-  st with { cd = st.cd + 1, i = st.i + 2 }
-} else if match2(bs, st.i, CH_STAR, CH_SLASH) {
+local step_block_comment(st: ScanState, bs: Bytes) -> ScanState = if match2(
+  bs,
+  st.i,
+  K[#ch_slash],
+  K[#ch_star],
+) { st with { cd = st.cd + 1, i = st.i + 2 } } else if match2(bs, st.i, K[#ch_star], K[#ch_slash]) {
   st with { cd = if st.cd > 0 then st.cd - 1 else 0, i = st.i + 2 }
 } else { st with { i = st.i + 1 } };
 
 /// Advances one step inside a `"""..."""` triple-quoted string literal.
 local step_triple_str(st: ScanState, bs: Bytes) -> ScanState {
   c = bs[st.i] else #outOfBounds -> 0;
-  if c == CH_BACKSLASH {
+  if c == K[#ch_backslash] {
     nxt = st.i + 2;
     st with { i = if nxt < bs.len then nxt else bs.len }
-  } else if match2(bs, st.i, CH_DOLLAR, CH_LBRACE) {
+  } else if match2(bs, st.i, K[#ch_dollar], K[#ch_lbrace]) {
     st with { ctx = st.ctx.push(#hole(1)), i = st.i + 2 }
-  } else if match_triple(bs, st.i) { st with { ctx = pop_ctx(st.ctx), i = st.i + TRIPLE_QUOTE_LEN } } else {
-    st with { i = st.i + 1 }
-  }
+  } else if match_triple(bs, st.i) {
+    st with { ctx = pop_ctx(st.ctx), i = st.i + K[#triple_quote_len] }
+  } else { st with { i = st.i + 1 } }
 }
 
 /// Advances one step inside a `"..."` single-line string literal.
 local step_single_str(st: ScanState, bs: Bytes) -> ScanState {
   c = bs[st.i] else #outOfBounds -> 0;
-  if c == CH_BACKSLASH {
+  if c == K[#ch_backslash] {
     nxt = st.i + 2;
     st with { i = if nxt < bs.len then nxt else bs.len }
-  } else if match2(bs, st.i, CH_DOLLAR, CH_LBRACE) {
+  } else if match2(bs, st.i, K[#ch_dollar], K[#ch_lbrace]) {
     st with { ctx = st.ctx.push(#hole(1)), i = st.i + 2 }
-  } else if c == CH_QUOTE { st with { ctx = pop_ctx(st.ctx), i = st.i + 1 } } else {
+  } else if c == K[#ch_quote] { st with { ctx = pop_ctx(st.ctx), i = st.i + 1 } } else {
     st with { i = st.i + 1 }
   }
 }
@@ -207,16 +181,16 @@ local step_single_str(st: ScanState, bs: Bytes) -> ScanState {
 /// Advances one step inside a `${...}` string interpolation hole with nested brace depth [hd].
 local step_hole(st: ScanState, bs: Bytes, hd: int) -> ScanState {
   c = bs[st.i] else #outOfBounds -> 0;
-  if match2(bs, st.i, CH_SLASH, CH_SLASH) { st with { stop = true } } else if match2(
+  if match2(bs, st.i, K[#ch_slash], K[#ch_slash]) { st with { stop = true } } else if match2(
     bs,
     st.i,
-    CH_SLASH,
-    CH_STAR,
+    K[#ch_slash],
+    K[#ch_star],
   ) { st with { cd = st.cd + 1, i = st.i + 2 } } else if match_triple(bs, st.i) {
-    st with { ctx = st.ctx.push(#tripleStr), i = st.i + TRIPLE_QUOTE_LEN }
-  } else if c == CH_QUOTE { st with { ctx = st.ctx.push(#singleStr), i = st.i + 1 } } else if c == CH_LBRACE {
-    st with { ctx = replace_top_ctx(st.ctx, #hole(hd + 1)), i = st.i + 1 }
-  } else if c == CH_RBRACE {
+    st with { ctx = st.ctx.push(#tripleStr), i = st.i + K[#triple_quote_len] }
+  } else if c == K[#ch_quote] { st with { ctx = st.ctx.push(#singleStr), i = st.i + 1 } } else if c
+    == K[#ch_lbrace] { st with { ctx = replace_top_ctx(st.ctx, #hole(hd + 1)), i = st.i + 1 } } else if c
+    == K[#ch_rbrace] {
     nd = if hd > 0 then hd - 1 else 0;
     nxt_ctx = if nd == 0 then pop_ctx(st.ctx) else replace_top_ctx(st.ctx, #hole(nd));
     st with { ctx = nxt_ctx, i = st.i + 1 }
@@ -227,19 +201,19 @@ local step_hole(st: ScanState, bs: Bytes, hd: int) -> ScanState {
 local step_code(st: ScanState, bs: Bytes) -> ScanState {
   c = bs[st.i] else #outOfBounds -> 0;
   if match2(bs, st.i, 47, 47) { st with { stop = true } } else {
-    st1 = if match2(bs, st.i, CH_SLASH, CH_STAR) {
+    st1 = if match2(bs, st.i, K[#ch_slash], K[#ch_star]) {
       st with { cd = st.cd + 1, i = st.i + 2 }
     } else if match_triple(bs, st.i) {
-      st with { ctx = st.ctx.push(#tripleStr), i = st.i + TRIPLE_QUOTE_LEN }
-    } else if c == CH_QUOTE { st with { ctx = st.ctx.push(#singleStr), i = st.i + 1 } } else if c
-      == CH_LPAREN { st with { pd = st.pd + 1, i = st.i + 1 } } else if c == CH_RPAREN {
+      st with { ctx = st.ctx.push(#tripleStr), i = st.i + K[#triple_quote_len] }
+    } else if c == K[#ch_quote] { st with { ctx = st.ctx.push(#singleStr), i = st.i + 1 } } else if c
+      == K[#ch_lparen] { st with { pd = st.pd + 1, i = st.i + 1 } } else if c == K[#ch_rparen] {
       st with { pd = if st.pd > 0 then st.pd - 1 else 0, i = st.i + 1 }
-    } else if c == CH_LBRACK { st with { kd = st.kd + 1, i = st.i + 1 } } else if c == CH_RBRACK {
+    } else if c == K[#ch_lbrack] { st with { kd = st.kd + 1, i = st.i + 1 } } else if c == K[#ch_rbrack] {
       st with { kd = if st.kd > 0 then st.kd - 1 else 0, i = st.i + 1 }
-    } else if c == CH_LBRACE { st with { bd = st.bd + 1, i = st.i + 1 } } else if c == CH_RBRACE {
+    } else if c == K[#ch_lbrace] { st with { bd = st.bd + 1, i = st.i + 1 } } else if c == K[#ch_rbrace] {
       st with { bd = if st.bd > 0 then st.bd - 1 else 0, i = st.i + 1 }
     } else { st with { i = st.i + 1 } };
-    keep_code = !is_ascii_ws(c) && !(st1.cd > 0 && c == CH_SLASH);
+    keep_code = !is_ascii_ws(c) && !(st1.cd > 0 && c == K[#ch_slash]);
     if keep_code then st1 with { last_code = c } else st1
   }
 }
@@ -303,7 +277,7 @@ multi_line_buffer_push_line(b: MultiLineBuffer, raw_line: Utf8String) -> (MultiL
     && str_starts_with(trimmed, ":") { (b, #complete(trimmed)) } else {
     joined = if b.buf.byte_len == 0 then raw_line else b.buf ++ "\n" ++ raw_line;
     (b1, last_code) = scan_line_delimiters(b, joined, raw_line.bytes());
-    ends_with_code_semi = match last_code { #none -> false, byte -> byte == CH_SEMI };
+    ends_with_code_semi = match last_code { #none -> false, byte -> byte == K[#ch_semi] };
     complete = b1.brace_depth == 0
       && b1.bracket_depth == 0
       && b1.block_comment_depth == 0

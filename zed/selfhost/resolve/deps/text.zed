@@ -9,41 +9,26 @@
 
 import resolve.deps.arr.{get_str};
 
-local TX_TAB = 9;
-
-local TX_LF = 10;
-
-local TX_VTAB = 11;
-
-local TX_FF = 12;
-
-local TX_CR = 13;
-
-local TX_SPACE = 32;
-
-local TX_ZERO = 48;
-
-local TX_NINE = 57;
-
-local TX_UPPER_A = 65;
-
-local TX_UPPER_Z = 90;
-
-local TX_LOWER_A = 97;
-
-local TX_LOWER_Z = 122;
-
-local TX_DEC_RADIX = 10;
-
-local TX_DEC_MAX_DIGIT = 9;
-
-local TX_BYTE_MASK = 255;
-
-local TX_NIBBLE_SHIFT = 4;
-
-local TX_NIBBLE_MASK = 15;
-
-local TX_HEX_LOWER_OFF = 87;
+local K = {
+  #tx_tab -> 9,
+  #tx_lf -> 10,
+  #tx_vtab -> 11,
+  #tx_ff -> 12,
+  #tx_cr -> 13,
+  #tx_space -> 32,
+  #tx_zero -> 48,
+  #tx_nine -> 57,
+  #tx_upper_a -> 65,
+  #tx_upper_z -> 90,
+  #tx_lower_a -> 97,
+  #tx_lower_z -> 122,
+  #tx_dec_radix -> 10,
+  #tx_dec_max_digit -> 9,
+  #tx_byte_mask -> 255,
+  #tx_nibble_shift -> 4,
+  #tx_nibble_mask -> 15,
+  #tx_hex_lower_off -> 87,
+};
 
 /// Reads byte [i] of [s], returning `-1` when out of bounds.
 ///
@@ -62,12 +47,12 @@ str_byte(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> -1;
 ///
 /// ## Returns
 /// `true` for ASCII whitespace bytes.
-is_ascii_ws(b: int) -> bool = b == TX_SPACE
-  || b == TX_TAB
-  || b == TX_LF
-  || b == TX_CR
-  || b == TX_VTAB
-  || b == TX_FF;
+is_ascii_ws(b: int) -> bool = b == K[#tx_space]
+  || b == K[#tx_tab]
+  || b == K[#tx_lf]
+  || b == K[#tx_cr]
+  || b == K[#tx_vtab]
+  || b == K[#tx_ff];
 
 /// Returns `true` iff ASCII byte [b] is a lowercase letter `'a'..='z'`.
 ///
@@ -76,7 +61,7 @@ is_ascii_ws(b: int) -> bool = b == TX_SPACE
 ///
 /// ## Returns
 /// `true` when `97 <= b <= 122`.
-is_ascii_lower(b: int) -> bool = b >= TX_LOWER_A && b <= TX_LOWER_Z;
+is_ascii_lower(b: int) -> bool = b >= K[#tx_lower_a] && b <= K[#tx_lower_z];
 
 /// Returns `true` iff ASCII byte [b] is an uppercase letter `'A'..='Z'`.
 ///
@@ -85,7 +70,7 @@ is_ascii_lower(b: int) -> bool = b >= TX_LOWER_A && b <= TX_LOWER_Z;
 ///
 /// ## Returns
 /// `true` when `65 <= b <= 90`.
-is_ascii_upper(b: int) -> bool = b >= TX_UPPER_A && b <= TX_UPPER_Z;
+is_ascii_upper(b: int) -> bool = b >= K[#tx_upper_a] && b <= K[#tx_upper_z];
 
 /// Returns `true` iff ASCII byte [b] is a decimal digit `'0'..='9'`.
 ///
@@ -94,7 +79,7 @@ is_ascii_upper(b: int) -> bool = b >= TX_UPPER_A && b <= TX_UPPER_Z;
 ///
 /// ## Returns
 /// `true` when `48 <= b <= 57`.
-is_ascii_digit(b: int) -> bool = b >= TX_ZERO && b <= TX_NINE;
+is_ascii_digit(b: int) -> bool = b >= K[#tx_zero] && b <= K[#tx_nine];
 
 /// Returns `true` iff ASCII byte [b] is alphabetic (`'a'..='z'` or `'A'..='Z'`).
 ///
@@ -277,11 +262,11 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial rem = mag;
     initial .acc = "";
     while rem > 0;
-    d = rem mod TX_DEC_RADIX;
+    d = rem mod K[#tx_dec_radix];
     // Clamp ensures static scalar interval `48..=57`.
-    cp = if d >= 0 && d <= TX_DEC_MAX_DIGIT then TX_ZERO + d else TX_ZERO;
+    cp = if d >= 0 && d <= K[#tx_dec_max_digit] then K[#tx_zero] + d else K[#tx_zero];
     acc' = from_codepoint(cp) ++ acc;
-    rem' = rem div TX_DEC_RADIX;
+    rem' = rem div K[#tx_dec_radix];
   }.acc;
   if neg then "-" ++ digits else digits
 };
@@ -294,13 +279,13 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
 /// ## Returns
 /// Two-character lowercase hexadecimal string.
 byte_hex(b: int) -> Utf8String {
-  clamped = bitAnd(b, TX_BYTE_MASK);
-  hi = shr(clamped, TX_NIBBLE_SHIFT);
-  lo = bitAnd(clamped, TX_NIBBLE_MASK);
-  c_hi = if hi >= 0 && hi <= TX_DEC_MAX_DIGIT then TX_ZERO + hi else if hi >= TX_DEC_RADIX
-    && hi <= TX_NIBBLE_MASK then TX_HEX_LOWER_OFF + hi else TX_ZERO;
-  c_lo = if lo >= 0 && lo <= TX_DEC_MAX_DIGIT then TX_ZERO + lo else if lo >= TX_DEC_RADIX
-    && lo <= TX_NIBBLE_MASK then TX_HEX_LOWER_OFF + lo else TX_ZERO;
+  clamped = bitAnd(b, K[#tx_byte_mask]);
+  hi = shr(clamped, K[#tx_nibble_shift]);
+  lo = bitAnd(clamped, K[#tx_nibble_mask]);
+  c_hi = if hi >= 0 && hi <= K[#tx_dec_max_digit] then K[#tx_zero] + hi else if hi >= K[#tx_dec_radix]
+    && hi <= K[#tx_nibble_mask] then K[#tx_hex_lower_off] + hi else K[#tx_zero];
+  c_lo = if lo >= 0 && lo <= K[#tx_dec_max_digit] then K[#tx_zero] + lo else if lo >= K[#tx_dec_radix]
+    && lo <= K[#tx_nibble_mask] then K[#tx_hex_lower_off] + lo else K[#tx_zero];
   from_codepoint(c_hi) ++ from_codepoint(c_lo)
 }
 

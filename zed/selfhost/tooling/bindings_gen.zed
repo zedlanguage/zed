@@ -3,44 +3,21 @@
 
 import diag.text_util.{diag_int_dec, str_to_ascii_upper};
 
-/// ASCII code for `'0'`.
-local ASCII_ZERO = 48;
-
-/// ASCII code for `'9'`.
-local ASCII_NINE = 57;
-
-/// ASCII code for `'A'`.
-local ASCII_UPPER_A = 65;
-
-/// ASCII code for `'Z'`.
-local ASCII_UPPER_Z = 90;
-
-/// ASCII code for `'_'`.
-local ASCII_UNDERSCORE = 95;
-
-/// ASCII code for `'a'`.
-local ASCII_LOWER_A = 97;
-
-/// ASCII code for `'z'`.
-local ASCII_LOWER_Z = 122;
-
-/// ASCII code for `'"'`.
-local ASCII_QUOTE = 34;
-
-/// ASCII code for `'\\'`.
-local ASCII_BACKSLASH = 92;
-
-/// ASCII code for `'\n'`.
-local ASCII_LF = 10;
-
-/// ASCII code for `'\r'`.
-local ASCII_CR = 13;
-
-/// ASCII code for `'\t'`.
-local ASCII_TAB = 9;
-
-/// Exclusive upper bound of ASCII control characters (`0x20`).
-local ASCII_CTRL_LIMIT = 32;
+local K = {
+  #ascii_zero -> 48,
+  #ascii_nine -> 57,
+  #ascii_upper_a -> 65,
+  #ascii_upper_z -> 90,
+  #ascii_underscore -> 95,
+  #ascii_lower_a -> 97,
+  #ascii_lower_z -> 122,
+  #ascii_quote -> 34,
+  #ascii_backslash -> 92,
+  #ascii_lf -> 10,
+  #ascii_cr -> 13,
+  #ascii_tab -> 9,
+  #ascii_ctrl_limit -> 32,
+};
 
 /// Target bindings language (`#c11` or `#python`).
 type BindingLang = #c11 | #python;
@@ -93,12 +70,12 @@ local join_range(parts: [Utf8String], sep: Utf8String, lo: int, hi: int) -> Utf8
 local join_parts(parts: [Utf8String], sep: Utf8String) -> Utf8String = join_range(parts, sep, 0, parts.len);
 
 /// Returns `true` iff byte [b] is an ASCII identifier start (`A-Z`, `a-z`, `_`).
-local is_ident_start(b: int) -> bool = b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
-  || b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z
-  || b == ASCII_UNDERSCORE;
+local is_ident_start(b: int) -> bool = b >= K[#ascii_upper_a] && b <= K[#ascii_upper_z]
+  || b >= K[#ascii_lower_a] && b <= K[#ascii_lower_z]
+  || b == K[#ascii_underscore];
 
 /// Returns `true` iff byte [b] is an ASCII identifier continuation (`A-Z`, `a-z`, `0-9`, `_`).
-local is_ident_cont(b: int) -> bool = is_ident_start(b) || b >= ASCII_ZERO && b <= ASCII_NINE;
+local is_ident_cont(b: int) -> bool = is_ident_start(b) || b >= K[#ascii_zero] && b <= K[#ascii_nine];
 
 /// Returns `true` iff [raw] is a valid non-empty ASCII C11/Python identifier.
 is_valid_c_ident(raw: Utf8String) -> bool {
@@ -170,11 +147,10 @@ escape_str_lit(raw: Utf8String) -> Utf8String {
     initial .parts: [Utf8String] = [];
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
-    esc = if b == ASCII_QUOTE { "\\\"" } else if b == ASCII_BACKSLASH { "\\\\" } else if b == ASCII_LF {
-      "\\n"
-    } else if b == ASCII_CR { "\\r" } else if b == ASCII_TAB { "\\t" } else if b < ASCII_CTRL_LIMIT {
-      "_"
-    } else { "" };
+    esc = if b == K[#ascii_quote] { "\\\"" } else if b == K[#ascii_backslash] { "\\\\" } else if b
+      == K[#ascii_lf] { "\\n" } else if b == K[#ascii_cr] { "\\r" } else if b == K[#ascii_tab] {
+      "\\t"
+    } else if b < K[#ascii_ctrl_limit] { "_" } else { "" };
     parts' = if esc != "" {
       p1 = if i > seg_start {
         parts.push(str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "")

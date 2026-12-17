@@ -10,29 +10,16 @@ import syntax.format.text_util.{join_balanced};
 
 import syntax.lexer.scanner.{bytes_text};
 
-/// ASCII byte for `'a'` (`97`).
-local ASCII_LOWER_A = 97;
-
-/// ASCII byte for `'z'` (`122`).
-local ASCII_LOWER_Z = 122;
-
-/// Delta between ASCII lowercase and uppercase letters (`32`).
-local ASCII_CASE_DELTA = 32;
-
-/// ASCII byte for `'_'` (`95`).
-local BYTE_UNDERSCORE = 95;
-
-/// ASCII byte for `'-'` (`45`).
-local BYTE_DASH = 45;
-
-/// Exclusive upper bound for single-byte ASCII codepoints (`128`).
-local ASCII_LIMIT = 128;
-
-/// UTF-8 continuation-byte bitmask (`0xC0 = 192`).
-local UTF8_CONT_MASK = 192;
-
-/// UTF-8 continuation-byte tag value (`0x80 = 128`).
-local UTF8_CONT_TAG = 128;
+local K = {
+  #ascii_lower_a -> 97,
+  #ascii_lower_z -> 122,
+  #ascii_case_delta -> 32,
+  #byte_underscore -> 95,
+  #byte_dash -> 45,
+  #ascii_limit -> 128,
+  #utf8_cont_mask -> 192,
+  #utf8_cont_tag -> 128,
+};
 
 /// Converts ASCII lowercase letters `'a'..'z'` in [s] to `'A'..'Z'`.
 ///
@@ -49,16 +36,17 @@ str_to_ascii_upper(s: Utf8String) -> Utf8String {
     initial .acc: [Utf8String] = [];
     while pos < n;
     b = bs[pos] else #outOfBounds -> 0;
-    if b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z {
-      acc' = acc.push(from_codepoint(b - ASCII_CASE_DELTA));
+    if b >= K[#ascii_lower_a] && b <= K[#ascii_lower_z] {
+      up = b - K[#ascii_case_delta];
+      acc' = acc.push(if up is int[0..=127] then from_codepoint(up) else "");
       pos' = pos + 1;
-    } else if b < ASCII_LIMIT {
+    } else if b < K[#ascii_limit] {
       acc' = acc.push(from_codepoint(b));
       pos' = pos + 1;
     } else {
       end = loop {
         initial .p = pos + 1;
-        while p < n && bitAnd(bs[p] else #outOfBounds -> 0, UTF8_CONT_MASK) == UTF8_CONT_TAG;
+        while p < n && bitAnd(bs[p] else #outOfBounds -> 0, K[#utf8_cont_mask]) == K[#utf8_cont_tag];
         p' = p + 1;
       }.p;
       acc' = acc.push(bytes_text(bs, pos, end));
@@ -86,20 +74,23 @@ pascal_case(raw: Utf8String) -> Utf8String {
     initial .acc: [Utf8String] = [];
     while pos < n;
     b = bs[pos] else #outOfBounds -> 0;
-    if b == BYTE_UNDERSCORE || b == BYTE_DASH {
+    if b == K[#byte_underscore] || b == K[#byte_dash] {
       cap' = true;
       pos' = pos + 1;
-    } else if b < ASCII_LIMIT {
-      ch = if cap && b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z { from_codepoint(b - ASCII_CASE_DELTA) } else {
-        from_codepoint(b)
-      };
+    } else if b < K[#ascii_limit] {
+      ch = if cap && b >= K[#ascii_lower_a] && b <= K[#ascii_lower_z] {
+        {
+          up = b - K[#ascii_case_delta];
+          if up is int[0..=127] then from_codepoint(up) else ""
+        }
+      } else { from_codepoint(b) };
       acc' = acc.push(ch);
       cap' = false;
       pos' = pos + 1;
     } else {
       end = loop {
         initial .p = pos + 1;
-        while p < n && bitAnd(bs[p] else #outOfBounds -> 0, UTF8_CONT_MASK) == UTF8_CONT_TAG;
+        while p < n && bitAnd(bs[p] else #outOfBounds -> 0, K[#utf8_cont_mask]) == K[#utf8_cont_tag];
         p' = p + 1;
       }.p;
       acc' = acc.push(bytes_text(bs, pos, end));

@@ -39,32 +39,17 @@ import types.quant.scale.{
   zero_point_mode_eq,
 };
 
-/// Rounding mode hash tag for `#toZero` (`2`).
-local ROUND_TAG_TO_ZERO = 2;
-
-/// Rounding mode hash tag for `#stochastic` (`3`).
-local ROUND_TAG_STOCHASTIC = 3;
-
-/// OCP MXFP block size (`32`).
-local MXFP_BLOCK_SIZE = 32;
-
-/// NVIDIA NVFP4 block size (`16`).
-local NVFP4_BLOCK_SIZE = 16;
-
-/// 32-bit modulus $2^{32}$ used to form $2^{64}$ (`4294967296`).
-local QS_U32_MOD = 4294967296;
-
-/// Bits per byte (`8`).
-local QS_BITS_PER_BYTE = 8;
-
-/// Ceiling-division rounding bias for bit-to-byte conversion (`7`).
-local QS_BYTE_ROUND_UP = 7;
-
-/// SplitMix64 Weyl increment (`0x9e37_79b9_7f4a_7c15`).
-local QS_SM64_GAMMA = 0x9e37_79b9_7f4a_7c15;
-
-/// SplitMix64 mixing multiplier (`0xbf58_476d_1ce4_e5b9`).
-local QS_SM64_K2 = 0xbf58_476d_1ce4_e5b9;
+local K = {
+  #round_tag_to_zero -> 2,
+  #round_tag_stochastic -> 3,
+  #mxfp_block_size -> 32,
+  #nvfp4_block_size -> 16,
+  #qs_u32_mod -> 4294967296,
+  #qs_bits_per_byte -> 8,
+  #qs_byte_round_up -> 7,
+  #qs_sm64_gamma -> 0x9e37_79b9_7f4a_7c15,
+  #qs_sm64_k2 -> 0xbf58_476d_1ce4_e5b9,
+};
 
 /// Deterministic seed source required by `#stochastic(seed:)` (`design/04-05 §6.2`).
 /// ## Variants
@@ -125,11 +110,11 @@ quant_rounding_eq(a: QuantRounding, b: QuantRounding) -> bool = match a {
 quant_rounding_write_hash(r: QuantRounding, h: FramedHasher) -> FramedHasher = match r {
   #nearestEven -> h.write_variant(0, hh -> hh),
   #nearestAway -> h.write_variant(1, hh -> hh),
-  #toZero -> h.write_variant(ROUND_TAG_TO_ZERO, hh -> hh),
+  #toZero -> h.write_variant(K[#round_tag_to_zero], hh -> hh),
   #stochastic(seed) -> {
     // Outer variant tag 3 wraps inner StochasticSeed variant tag 0 (const) or 1 (dynamic).
     h.write_variant(
-      ROUND_TAG_STOCHASTIC,
+      K[#round_tag_stochastic],
       hh -> match seed {
         #constSeed(v) -> hh.write_variant(0, hv -> hv.write_u64(v)),
         #dynamicSeed(sym) -> hh.write_variant(1, hv -> hv.write_u32(sym)),
@@ -161,7 +146,7 @@ quant_rounding_display(r: QuantRounding) -> Utf8String = match r {
 /// ## Returns
 /// `#ok` when valid, or `#err(#invalidMxSpec(...))`.
 local validate_mx(elem: QuantElem, block_size: int, scale_type: ScaleCarrier) -> #ok | #err(QuantTypeError) {
-  if block_size != MXFP_BLOCK_SIZE {
+  if block_size != K[#mxfp_block_size] {
     #err(#invalidMxSpec("OCP MX v1.0 requires `block: 32`, got " ++ int_to_str(block_size)))
   } else if !scale_carrier_eq(scale_type, #e8m0) {
     #err(#invalidMxSpec("OCP MX v1.0 requires `scaleType: #e8m0`, got " ++ scale_carrier_as_str(scale_type)))
@@ -186,7 +171,7 @@ local validate_nvfp4(
 ) -> #ok | #err(QuantTypeError) {
   if !quant_elem_eq(elem, #fp4E2M1) {
     #err(#invalidNvFp4Spec("NVFP4 requires `elem: #fp4_e2m1`, got " ++ quant_elem_display(elem)))
-  } else if block_size != NVFP4_BLOCK_SIZE {
+  } else if block_size != K[#nvfp4_block_size] {
     #err(#invalidNvFp4Spec("NVFP4 requires `block: 16`, got " ++ int_to_str(block_size)))
   } else if !scale_carrier_eq(scale_type, #fp8E4M3) {
     #err(#invalidNvFp4Spec("NVFP4 requires `scaleType: #fp8_e4m3`, got " ++ scale_carrier_as_str(scale_type)))
@@ -266,7 +251,7 @@ quant_spec_effective_bits_per_elem(s: QuantSpec) -> Rat {
 /// Modulus $2^{64}$ of the unsigned 64-bit integers.
 /// ## Returns
 /// $2^{64}$.
-local u64_mod() -> int[1..] = QS_U32_MOD * QS_U32_MOD;
+local u64_mod() -> int[1..] = K[#qs_u32_mod] * K[#qs_u32_mod];
 
 /// Exact `u64::checked_add` over $[0, 2^{64} - 1]$.
 /// ## Params
@@ -314,12 +299,12 @@ local per_unit_scale_bytes(
   zero_point: ZeroPointMode,
   elem_bits: int,
 ) -> int | #none {
-  sb = checked_mul_u64(units, scale_carrier_bits(scale_type) div QS_BITS_PER_BYTE) else #none -> -1;
+  sb = checked_mul_u64(units, scale_carrier_bits(scale_type) div K[#qs_bits_per_byte]) else #none -> -1;
   if sb < 0 { #none } else if zero_point_mode_eq(zero_point, #asymmetric) {
     zp_bits = checked_mul_u64(units, elem_bits) else #none -> -1;
     if zp_bits < 0 { #none } else {
-      zp_plus = checked_add_u64(zp_bits, QS_BYTE_ROUND_UP) else #none -> -1;
-      if zp_plus < 0 { #none } else { checked_add_u64(sb, zp_plus div QS_BITS_PER_BYTE) }
+      zp_plus = checked_add_u64(zp_bits, K[#qs_byte_round_up]) else #none -> -1;
+      if zp_plus < 0 { #none } else { checked_add_u64(sb, zp_plus div K[#qs_bits_per_byte]) }
     }
   } else { sb }
 }
@@ -342,15 +327,15 @@ local scale_storage_bytes(s: QuantSpec, num_elems: int) -> int | #none {
     },
     #mx(block_size, st) -> match ceil_div_u64(num_elems, block_size) {
       #none -> #none,
-      blocks -> checked_mul_u64(blocks, scale_carrier_bits(st) div QS_BITS_PER_BYTE),
+      blocks -> checked_mul_u64(blocks, scale_carrier_bits(st) div K[#qs_bits_per_byte]),
     },
     #nvFp4(block_size, st, ot) -> match ceil_div_u64(num_elems, block_size) {
       #none -> #none,
-      blocks -> match checked_mul_u64(blocks, scale_carrier_bits(st) div QS_BITS_PER_BYTE) {
+      blocks -> match checked_mul_u64(blocks, scale_carrier_bits(st) div K[#qs_bits_per_byte]) {
         #none -> #none,
         inner -> checked_add_u64(
           inner,
-          if num_elems > 0 { scale_carrier_bits(ot) div QS_BITS_PER_BYTE } else { 0 },
+          if num_elems > 0 { scale_carrier_bits(ot) div K[#qs_bits_per_byte] } else { 0 },
         ),
       },
     },
@@ -367,11 +352,11 @@ quant_spec_packed_storage_bytes(s: QuantSpec, num_elems: int) -> int | #none {
   if num_elems < 0 || num_elems >= u64_mod() { #none } else {
     match checked_mul_u64(num_elems, quant_elem_bits_per_elem(s.elem)) {
       #none -> #none,
-      elem_bits -> match checked_add_u64(elem_bits, QS_BYTE_ROUND_UP) {
+      elem_bits -> match checked_add_u64(elem_bits, K[#qs_byte_round_up]) {
         #none -> #none,
         elem_bits_ceil -> match scale_storage_bytes(s, num_elems) {
           #none -> #none,
-          sb -> checked_add_u64(elem_bits_ceil div QS_BITS_PER_BYTE, sb),
+          sb -> checked_add_u64(elem_bits_ceil div K[#qs_bits_per_byte], sb),
         },
       },
     }
@@ -422,8 +407,8 @@ quant_spec_display(s: QuantSpec) -> Utf8String = "Quant(elem: "
 /// Deterministic unsigned 64-bit PRNG output in $[0, 2^{64})$.
 stochastic_prng_u64(seed: int, coords: [int]) -> int {
   m = u64_mod();
-  gamma = QS_SM64_GAMMA;
-  k2 = QS_SM64_K2;
+  gamma = K[#qs_sm64_gamma];
+  k2 = K[#qs_sm64_k2];
   // Both operands lie in [0, 2^64), so `bitXor` equals the Rust `u64` XOR.
   init_seed = bitXor(seed mod m, coords.len * gamma mod m);
   (_rng0, acc0) = splitmix64_new(init_seed).next_u64;

@@ -5,26 +5,15 @@
 
 import types.core_rt.fmt_num.{join_strs};
 
-/// Total number of facet target kinds (`6`).
-FT_TARGET_COUNT = 6;
-
-/// Unary facet op tag for `#not` (`2`).
-FT_UNARY_NOT = 2;
-
-/// Binary facet op tag for `#mul` (`2`).
-FT_BIN_MUL = 2;
-
-/// Binary facet op tag for `#div` (`3`).
-FT_BIN_DIV = 3;
-
-/// Binary facet op tag for `#mod` (`4`).
-FT_BIN_MOD = 4;
-
-/// Binary facet op tag for `#and` (`5`).
-FT_BIN_AND = 5;
-
-/// Binary facet op tag for `#or` (`6`).
-FT_BIN_OR = 6;
+local K = {
+  #ft_target_count -> 6,
+  #ft_unary_not -> 2,
+  #ft_bin_mul -> 2,
+  #ft_bin_div -> 3,
+  #ft_bin_mod -> 4,
+  #ft_bin_and -> 5,
+  #ft_bin_or -> 6,
+};
 
 /// Bitmask of target categories a facet may attach to (`design/04-04 §2.3.2`).
 ///
@@ -209,7 +198,7 @@ facet_target_display_list(t: FacetTarget) -> Utf8String {
   names = loop {
     initial i = 0;
     initial .acc: [Utf8String] = [];
-    while i < FT_TARGET_COUNT;
+    while i < K[#ft_target_count];
     bit_t = bits_tbl[i] else #outOfBounds -> facet_target_none();
     lbl = labels[i] else #outOfBounds -> "";
     i' = i + 1;
@@ -234,7 +223,7 @@ facet_op_unary_all() -> [FacetOpUnary] {
 /// ## Returns
 /// Discriminant in `[0, 2]`.
 facet_op_unary_tag(op: FacetOpUnary) -> int[0..=2] {
-  match op { #neg -> 0, #abs -> 1, #not -> FT_UNARY_NOT }
+  match op { #neg -> 0, #abs -> 1, #not -> K[#ft_unary_not] }
 }
 
 /// Returns the surface atom spelling (`"#neg"`, `"#abs"`, `"#not"`) of [op].
@@ -267,11 +256,11 @@ facet_op_binary_tag(op: FacetOpBinary) -> int[0..=6] {
   match op {
     #add -> 0,
     #sub -> 1,
-    #mul -> FT_BIN_MUL,
-    #div -> FT_BIN_DIV,
-    #mod -> FT_BIN_MOD,
-    #and -> FT_BIN_AND,
-    #or -> FT_BIN_OR,
+    #mul -> K[#ft_bin_mul],
+    #div -> K[#ft_bin_div],
+    #mod -> K[#ft_bin_mod],
+    #and -> K[#ft_bin_and],
+    #or -> K[#ft_bin_or],
   }
 }
 

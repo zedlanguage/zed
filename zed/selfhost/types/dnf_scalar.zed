@@ -52,7 +52,7 @@ type IntSet = #pure([IntSpan]) | #general([IntClause]);
 /// - [#refusal]: Structural or CRT [TypeRefusal].
 type IntSetRes = #ok(IntSet) | #refusal(TypeRefusal);
 
-/// Fallible result of [meet_domain_lists_sweep].
+/// Fallible result of `meet_domain_lists_sweep`.
 ///
 /// ## Variants
 /// - [#ok]: Intersected `IntDomain` array.

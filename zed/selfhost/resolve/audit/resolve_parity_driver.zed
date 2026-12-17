@@ -41,11 +41,7 @@ import resolve.units.{unit_graph_add_import, unit_graph_add_unit, unit_graph_new
 
 import span.types.{BytePos, FileId, Span};
 
-/// Number of monotonic overload appends exercised by the parity driver.
-local DRIVER_OVERLOAD_N = 32;
-
-/// Number of unit-graph imports attached in the parity driver.
-local DRIVER_IMPORT_N = 16;
+local K = { #driver_overload_n -> 32, #driver_import_n -> 16 };
 
 /// Small synthetic span at byte offset [lo].
 local sp(lo: int) -> Span = Span(file: FileId(raw: 0), start: BytePos(raw: lo), end: BytePos(raw: lo + 1));
@@ -64,7 +60,7 @@ run_resolve_parity_checksum() -> int {
     initial .ov = ov0;
     initial .cid = lid;
     initial .clen = l0;
-    while i < DRIVER_OVERLOAD_N - 1;
+    while i < K[#driver_overload_n] - 1;
     st = overload_append_or_fork(ov, cid, clen, DefId(raw: i + 1));
     ov' = st[0];
     cid' = st[1];
@@ -105,7 +101,7 @@ run_resolve_parity_checksum() -> int {
   (g1, ub) = unit_graph_add_unit(g0, [sb]);
   g2 = loop i {
     initial .g = g1;
-    while i < DRIVER_IMPORT_N;
+    while i < K[#driver_import_n];
     g' = unit_graph_add_import(g, ua, ImportSpec(path: [sb], target: #impUnit(-1), pin: -1, span: sp(i)));
   }.g;
   g3 = unit_graph_add_import(g2, ub, ImportSpec(path: [sa], target: #impUnit(-1), pin: -1, span: sp(99)));

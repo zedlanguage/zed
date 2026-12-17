@@ -20,20 +20,13 @@ import zedc.core.text.{str_slice_bytes_safe};
 
 import zedc.info_and_test.mutate_sites_walk.{WalkNode, body_has_port_push, push_expr_kids, push_stmt_kids};
 
-/// ASCII byte for `'/'` (`47`).
-local BYTE_SLASH = 47;
-
-/// ASCII byte for `'*'` (`42`).
-local BYTE_STAR = 42;
-
-/// ASCII byte for `'\n'` (`10`).
-local BYTE_NEWLINE = 10;
-
-/// Sentinel byte returned when indexing out of bounds (`-1`).
-local NO_BYTE = -1;
-
-/// Length of two-byte comment delimiters (`//`, `/*`, `*/`).
-local COMMENT_DELIM_LEN = 2;
+local K = {
+  #byte_slash -> 47,
+  #byte_star -> 42,
+  #byte_newline -> 10,
+  #no_byte -> -1,
+  #comment_delim_len -> 2,
+};
 
 /// One deterministic single-site source mutation splice on bytes `[start..end)`.
 ///
@@ -107,8 +100,8 @@ local bytes_match_at(b: Bytes, pos: int, tb: Bytes) -> bool {
     loop j {
       initial .ok = true;
       while j < tb.len && ok;
-      a = b[pos + j] else #outOfBounds -> NO_BYTE;
-      c = tb[j] else #outOfBounds -> NO_BYTE;
+      a = b[pos + j] else #outOfBounds -> K[#no_byte];
+      c = tb[j] else #outOfBounds -> K[#no_byte];
       if a != c {
         ok' = false;
       };
@@ -122,14 +115,14 @@ local skip_block_comment(b: Bytes, start: int) -> int {
     initial .i = start;
     initial depth = 1;
     while i + 1 < b.len && depth > 0;
-    c0 = b[i] else #outOfBounds -> NO_BYTE;
-    c1 = b[i + 1] else #outOfBounds -> NO_BYTE;
-    if c0 == BYTE_SLASH && c1 == BYTE_STAR {
+    c0 = b[i] else #outOfBounds -> K[#no_byte];
+    c1 = b[i + 1] else #outOfBounds -> K[#no_byte];
+    if c0 == K[#byte_slash] && c1 == K[#byte_star] {
       depth' = depth + 1;
-      i' = i + COMMENT_DELIM_LEN;
-    } else if c0 == BYTE_STAR && c1 == BYTE_SLASH {
+      i' = i + K[#comment_delim_len];
+    } else if c0 == K[#byte_star] && c1 == K[#byte_slash] {
       depth' = depth - 1;
-      i' = i + COMMENT_DELIM_LEN;
+      i' = i + K[#comment_delim_len];
     } else {
       i' = i + 1;
     };
@@ -145,18 +138,18 @@ find_binop_outside_comments(gap: Utf8String, tok: Utf8String) -> int | #none {
   tb = tok.bytes();
   res = loop {
     initial i = 0;
-    initial .hit = NO_BYTE;
+    initial .hit = K[#no_byte];
     while i < b.len && hit < 0;
-    c0 = b[i] else #outOfBounds -> NO_BYTE;
-    c1 = if i + 1 < b.len { b[i + 1] else #outOfBounds -> NO_BYTE } else { NO_BYTE };
-    if c0 == BYTE_SLASH && c1 == BYTE_SLASH {
+    c0 = b[i] else #outOfBounds -> K[#no_byte];
+    c1 = if i + 1 < b.len { b[i + 1] else #outOfBounds -> K[#no_byte] } else { K[#no_byte] };
+    if c0 == K[#byte_slash] && c1 == K[#byte_slash] {
       i' = loop {
-        initial .k = i + COMMENT_DELIM_LEN;
-        while k < b.len && (b[k] else #outOfBounds -> NO_BYTE) != BYTE_NEWLINE;
+        initial .k = i + K[#comment_delim_len];
+        while k < b.len && (b[k] else #outOfBounds -> K[#no_byte]) != K[#byte_newline];
         k' = k + 1;
       }.k;
-    } else if c0 == BYTE_SLASH && c1 == BYTE_STAR {
-      i' = skip_block_comment(b, i + COMMENT_DELIM_LEN);
+    } else if c0 == K[#byte_slash] && c1 == K[#byte_star] {
+      i' = skip_block_comment(b, i + K[#comment_delim_len]);
     } else if bytes_match_at(b, i, tb) {
       hit' = i;
     } else {

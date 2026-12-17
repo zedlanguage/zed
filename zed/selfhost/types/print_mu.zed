@@ -59,7 +59,7 @@ struct MuGroupEnterOut {
 /// - [out]: Updated [DocPrec] output stack.
 struct MuGroupFinishOut { ctx: MuPrintCtx, pool: TyDocPool, out: [DocPrec] }
 
-/// Internal result of [choose_mu_binder_name_indexed].
+/// Internal result of `choose_mu_binder_name_indexed`.
 ///
 /// ## Fields
 /// - [chosen]: Selected non-shadowing binder name.

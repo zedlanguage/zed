@@ -87,38 +87,19 @@ collect_mutation_sites(source: Utf8String, mode: SyntaxMode) -> [MutationSite] {
   core.collect_mutation_sites_from_ast(parsed.arena, parsed.top_decls, it, source)
 }
 
-/// Expected offset of `+` after nested comments in `check_mutation_helpers`.
-local TEST_COMMENT_PLUS_POS = 23;
-
-/// Sample cap used in `cap_mutation_sites` tests.
-local TEST_CAP = 2;
-
-/// Unbounded cap sentinel (`-1`).
-local TEST_UNBOUNDED_CAP = -1;
-
-/// Sample guard span start byte (`4`).
-local TEST_GUARD_START = 4;
-
-/// Sample guard span end byte (`10`).
-local TEST_GUARD_END = 10;
-
-/// Span offset `1` for test fixture (`"x < 1 !b"`).
-local SP_ONE = 1;
-
-/// Span offset `4` for test fixture (`"x < 1 !b"`).
-local SP_FOUR = 4;
-
-/// Span offset `5` for test fixture (`"x < 1 !b"`).
-local SP_FIVE = 5;
-
-/// Span offset `6` for test fixture (`"x < 1 !b"`).
-local SP_SIX = 6;
-
-/// Span offset `7` for test fixture (`"x < 1 !b"`).
-local SP_SEVEN = 7;
-
-/// Span offset `8` for test fixture (`"x < 1 !b"`).
-local SP_EIGHT = 8;
+local K = {
+  #test_comment_plus_pos -> 23,
+  #test_cap -> 2,
+  #test_unbounded_cap -> -1,
+  #test_guard_start -> 4,
+  #test_guard_end -> 10,
+  #sp_one -> 1,
+  #sp_four -> 4,
+  #sp_five -> 5,
+  #sp_six -> 6,
+  #sp_seven -> 7,
+  #sp_eight -> 8,
+};
 
 /// Returns `true` iff any entry in [sites] has matching [rule] and [repl].
 local has_site(sites: [MutationSite], rule: Utf8String, repl: Utf8String) -> bool {
@@ -152,14 +133,14 @@ local check_mutation_helpers() -> bool {
     && match const_mutation_repl("0") { #none -> false, s -> s == "1" }
     && match const_mutation_repl("1") { #none -> false, s -> s == "0" }
     && match const_mutation_repl("42") { #none -> true, _ -> false };
-  gs = guard_negation_site(TEST_GUARD_START, TEST_GUARD_END, "x > 0");
+  gs = guard_negation_site(K[#test_guard_start], K[#test_guard_end], "x > 0");
   guard_ok = gs.rule == "M_GUARD"
-    && gs.start == TEST_GUARD_START
-    && gs.end == TEST_GUARD_END
+    && gs.start == K[#test_guard_start]
+    && gs.end == K[#test_guard_end]
     && gs.replacement == "!(x > 0)";
   gap_hit = match find_binop_outside_comments(" // +\n /* /* + */ x */ + ", "+") {
     #none -> false,
-    pos -> pos == TEST_COMMENT_PLUS_POS,
+    pos -> pos == K[#test_comment_plus_pos],
   };
   gap_none = match find_binop_outside_comments("no op here", "+") { #none -> true, _ -> false };
   div_none && all_ops && repl_ok && guard_ok && gap_hit && gap_none
@@ -177,37 +158,49 @@ local check_collect_from_ast() -> bool {
   (it6, sym_foreign) = interner_intern(it5, "foreign");
   (it7, sym_main_args) = interner_intern(it6, "MainArgs");
   (it8, sym_port) = interner_intern(it7, "io_fn");
-  (a1, e_x) = arena_alloc_expr(arena_new(), #name(sym_x), mk_span(0, SP_ONE));
-  (a2, e_1) = arena_alloc_expr(a1, #int(sym_one), mk_span(SP_FOUR, SP_FIVE));
-  (a3, e_lt) = arena_alloc_expr(a2, #binary(ExprBinary(op: #lt, lhs: e_x, rhs: e_1)), mk_span(0, SP_FIVE));
-  (a4, e_b) = arena_alloc_expr(a3, #name(sym_b), mk_span(SP_SEVEN, SP_EIGHT));
-  (a5, e_not) = arena_alloc_expr(a4, #unary(ExprUnary(op: #not, operand: e_b)), mk_span(SP_SIX, SP_EIGHT));
+  (a1, e_x) = arena_alloc_expr(arena_new(), #name(sym_x), mk_span(0, K[#sp_one]));
+  (a2, e_1) = arena_alloc_expr(a1, #int(sym_one), mk_span(K[#sp_four], K[#sp_five]));
+  (a3, e_lt) = arena_alloc_expr(
+    a2,
+    #binary(ExprBinary(op: #lt, lhs: e_x, rhs: e_1)),
+    mk_span(0, K[#sp_five]),
+  );
+  (a4, e_b) = arena_alloc_expr(a3, #name(sym_b), mk_span(K[#sp_seven], K[#sp_eight]));
+  (a5, e_not) = arena_alloc_expr(
+    a4,
+    #unary(ExprUnary(op: #not, operand: e_b)),
+    mk_span(K[#sp_six], K[#sp_eight]),
+  );
   (a6, e_if) = arena_alloc_expr(
     a5,
     #if(ExprIf(cond: e_lt, then_branch: e_not, else_branch: #none)),
-    mk_span(0, SP_EIGHT),
+    mk_span(0, K[#sp_eight]),
   );
-  (a7, d_pure) = arena_alloc_decl(a6, mk_fn(sym_fn, [], e_if), mk_span(0, SP_EIGHT));
-  (a8, d_test) = arena_alloc_decl(a7, mk_fn(sym_test, [], e_1), mk_span(0, SP_FIVE));
-  (a9, d_for_in) = arena_alloc_decl(a8, mk_fn(sym_fn, [], e_1), mk_span(0, SP_FIVE));
-  an = Annot(name: sym_foreign, args: [], has_parens: false, span: mk_span(0, SP_ONE));
+  (a7, d_pure) = arena_alloc_decl(a6, mk_fn(sym_fn, [], e_if), mk_span(0, K[#sp_eight]));
+  (a8, d_test) = arena_alloc_decl(a7, mk_fn(sym_test, [], e_1), mk_span(0, K[#sp_five]));
+  (a9, d_for_in) = arena_alloc_decl(a8, mk_fn(sym_fn, [], e_1), mk_span(0, K[#sp_five]));
+  an = Annot(name: sym_foreign, args: [], has_parens: false, span: mk_span(0, K[#sp_one]));
   (a10, d_for) = arena_alloc_decl(
     a9,
     #annotated(DeclAnnotated(annots: [an], decl: d_for_in)),
-    mk_span(0, SP_FIVE),
+    mk_span(0, K[#sp_five]),
   );
-  (a11, ty_ma) = arena_alloc_type(a10, #name([sym_main_args]), mk_span(0, SP_ONE));
-  mp = Param(name: sym_x, ty: ty_ma, default: #none, span: mk_span(0, SP_ONE));
-  (a12, d_main) = arena_alloc_decl(a11, mk_fn(sym_fn, [mp], e_1), mk_span(0, SP_FIVE));
+  (a11, ty_ma) = arena_alloc_type(a10, #name([sym_main_args]), mk_span(0, K[#sp_one]));
+  mp = Param(name: sym_x, ty: ty_ma, default: #none, span: mk_span(0, K[#sp_one]));
+  (a12, d_main) = arena_alloc_decl(a11, mk_fn(sym_fn, [mp], e_1), mk_span(0, K[#sp_five]));
   pt = PushTarget(port: #none, path: [sym_x], keys: []);
-  (a13, st_push) = arena_alloc_stmt(a12, #push(StmtPush(target: pt, value: e_1)), mk_span(0, SP_FIVE));
-  (a14, e_blk) = arena_alloc_expr(a13, #block(ExprBlock(stmts: [st_push], tail: #none)), mk_span(0, SP_FIVE));
-  (a15, d_port) = arena_alloc_decl(a14, mk_fn(sym_port, [], e_blk), mk_span(0, SP_FIVE));
+  (a13, st_push) = arena_alloc_stmt(a12, #push(StmtPush(target: pt, value: e_1)), mk_span(0, K[#sp_five]));
+  (a14, e_blk) = arena_alloc_expr(
+    a13,
+    #block(ExprBlock(stmts: [st_push], tail: #none)),
+    mk_span(0, K[#sp_five]),
+  );
+  (a15, d_port) = arena_alloc_decl(a14, mk_fn(sym_port, [], e_blk), mk_span(0, K[#sp_five]));
   sites = collect_mutation_sites_from_ast(a15, [d_pure, d_test, d_for, d_main, d_port], it8, src);
   has_site(sites, "H1", "<=")
     && has_site(sites, "M_CONST", "0")
     && has_site(sites, "M_NOT", "(b)")
     && has_site(sites, "M_GUARD", "!(x < 1)")
-    && cap_mutation_sites(sites, TEST_CAP).len == TEST_CAP
-    && cap_mutation_sites(sites, TEST_UNBOUNDED_CAP).len == sites.len
+    && cap_mutation_sites(sites, K[#test_cap]).len == K[#test_cap]
+    && cap_mutation_sites(sites, K[#test_unbounded_cap]).len == sites.len
 } test { check_collect_from_ast() -> true }

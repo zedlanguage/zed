@@ -101,7 +101,7 @@ local cmp_cycle_edge(a: CycleEdge, b: CycleEdge, names: [[Utf8String]]) -> int {
   if ord != 0 then ord else span_cmp(a.span, b.span)
 }
 
-/// Stably sorts [edges] by [cmp_cycle_edge] using iterative bottom-up merge sort.
+/// Stably sorts [edges] by `cmp_cycle_edge` using iterative bottom-up merge sort.
 ///
 /// ## Params
 /// - [edges]: Unsorted outgoing edges for one unit.
@@ -179,7 +179,7 @@ local cmp_cycle_report(a: ImportCycleReport, b: ImportCycleReport, names: [[Utf8
   }
 }
 
-/// Stably sorts [reports] by [cmp_cycle_report].
+/// Stably sorts [reports] by `cmp_cycle_report`.
 ///
 /// ## Params
 /// - [reports]: Unsorted cycle reports.

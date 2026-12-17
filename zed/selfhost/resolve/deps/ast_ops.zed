@@ -12,37 +12,24 @@ import resolve.deps.intern.{SymId};
 
 import span.types.{Span};
 
-local BINOP_TAG_LT = 4;
-
-local BINOP_TAG_LE = 5;
-
-local BINOP_TAG_GT = 6;
-
-local BINOP_TAG_GE = 7;
-
-local BINOP_TAG_IN = 8;
-
-local BINOP_TAG_NOT_IN = 9;
-
-local BINOP_TAG_REDUCE = 10;
-
-local BINOP_TAG_ADD = 11;
-
-local BINOP_TAG_SUB = 12;
-
-local BINOP_TAG_CONCAT = 13;
-
-local BINOP_TAG_MUL = 14;
-
-local BINOP_TAG_DIV = 15;
-
-local BINOP_TAG_INT_DIV = 16;
-
-local BINOP_TAG_MOD = 17;
-
-local BINOP_TAG_POW = 18;
-
-local RANGE_TAG_EQ = 4;
+local K = {
+  #binop_tag_lt -> 4,
+  #binop_tag_le -> 5,
+  #binop_tag_gt -> 6,
+  #binop_tag_ge -> 7,
+  #binop_tag_in -> 8,
+  #binop_tag_not_in -> 9,
+  #binop_tag_reduce -> 10,
+  #binop_tag_add -> 11,
+  #binop_tag_sub -> 12,
+  #binop_tag_concat -> 13,
+  #binop_tag_mul -> 14,
+  #binop_tag_div -> 15,
+  #binop_tag_int_div -> 16,
+  #binop_tag_mod -> 17,
+  #binop_tag_pow -> 18,
+  #range_tag_eq -> 4,
+};
 
 /// Surface syntax mode under which an AST arena was parsed.
 ///
@@ -175,21 +162,21 @@ bin_op_tag(op: BinOp) -> int = match op {
   #bAnd -> 1,
   #bEq -> 2,
   #bNe -> 3,
-  #bLt -> BINOP_TAG_LT,
-  #bLe -> BINOP_TAG_LE,
-  #bGt -> BINOP_TAG_GT,
-  #bGe -> BINOP_TAG_GE,
-  #bIn -> BINOP_TAG_IN,
-  #bNotIn -> BINOP_TAG_NOT_IN,
-  #bReduce -> BINOP_TAG_REDUCE,
-  #bAdd -> BINOP_TAG_ADD,
-  #bSub -> BINOP_TAG_SUB,
-  #bConcat -> BINOP_TAG_CONCAT,
-  #bMul -> BINOP_TAG_MUL,
-  #bDiv -> BINOP_TAG_DIV,
-  #bIntDiv -> BINOP_TAG_INT_DIV,
-  #bMod -> BINOP_TAG_MOD,
-  #bPow -> BINOP_TAG_POW,
+  #bLt -> K[#binop_tag_lt],
+  #bLe -> K[#binop_tag_le],
+  #bGt -> K[#binop_tag_gt],
+  #bGe -> K[#binop_tag_ge],
+  #bIn -> K[#binop_tag_in],
+  #bNotIn -> K[#binop_tag_not_in],
+  #bReduce -> K[#binop_tag_reduce],
+  #bAdd -> K[#binop_tag_add],
+  #bSub -> K[#binop_tag_sub],
+  #bConcat -> K[#binop_tag_concat],
+  #bMul -> K[#binop_tag_mul],
+  #bDiv -> K[#binop_tag_div],
+  #bIntDiv -> K[#binop_tag_int_div],
+  #bMod -> K[#binop_tag_mod],
+  #bPow -> K[#binop_tag_pow],
 };
 
 /// Maps [ParBoolOp] to its exact Rust `u8` discriminant.
@@ -222,7 +209,7 @@ refine_cmp_op_tag(op: RefineCmpOp) -> int = match op {
   #rLe -> 1,
   #rGt -> 2,
   #rGe -> 3,
-  #rEq -> RANGE_TAG_EQ,
+  #rEq -> K[#range_tag_eq],
 };
 
 /// Maps [FloatClass] to its exact Rust `u8` discriminant.

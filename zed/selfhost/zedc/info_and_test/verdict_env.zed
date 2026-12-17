@@ -31,23 +31,14 @@ struct VerdictEnvFingerprint {
   rt_abi_hash: Digest,
 }
 
-/// Size in bytes of `zed-rt`'s `Word` value representation.
-local WORD_SIZE_BYTES = 16;
-
-/// Alignment and payload word size in bytes of `zed-rt`'s `Word`.
-local WORD_ALIGN_BYTES = 8;
-
-/// Maximum inline small-string byte capacity inside `Word`.
-local INLINE_STR_CAP = 14;
-
-/// Canonical IEEE-754 quiet NaN bit pattern (`0x7FF8_0000_0000_0000`).
-local QUIET_NAN_BITS = 9221120237041090560;
-
-/// Number of `zed-rt` `Word` discriminant tags (`0..=7`).
-local WORD_TAG_COUNT = 8;
-
-/// Number of builtin runtime failure atoms (`1..=19`).
-local BUILTIN_ATOM_COUNT = 19;
+local K = {
+  #word_size_bytes -> 16,
+  #word_align_bytes -> 8,
+  #inline_str_cap -> 14,
+  #quiet_nan_bits -> 9221120237041090560,
+  #word_tag_count -> 8,
+  #builtin_atom_count -> 19,
+};
 
 /// Computes the canonical `zed-rt` `Word` layout and builtin-atom ABI digest.
 ///
@@ -56,20 +47,20 @@ local BUILTIN_ATOM_COUNT = 19;
 verdict_env_rt_abi_hash() -> Digest {
   h0 = hasher_new(#cert).write_str("zed-rt.abi.v1");
   h1 = h0
-    .write_u64(WORD_SIZE_BYTES)
-    .write_u64(WORD_ALIGN_BYTES)
-    .write_u64(WORD_ALIGN_BYTES)
+    .write_u64(K[#word_size_bytes])
+    .write_u64(K[#word_align_bytes])
+    .write_u64(K[#word_align_bytes])
     .write_bool(true)
-    .write_u64(INLINE_STR_CAP);
-  h2 = h1.write_u64(QUIET_NAN_BITS);
+    .write_u64(K[#inline_str_cap]);
+  h2 = h1.write_u64(K[#quiet_nan_bits]);
   ht = loop i {
     initial .ch = h2;
-    while i < WORD_TAG_COUNT;
+    while i < K[#word_tag_count];
     ch' = ch.write_u64(i);
   }.ch;
   ha = loop i {
     initial .ch = ht;
-    while i < BUILTIN_ATOM_COUNT;
+    while i < K[#builtin_atom_count];
     ch' = ch.write_u32(i + 1);
   }.ch;
   ha.finish

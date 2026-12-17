@@ -23,17 +23,14 @@ import cli.args_types.{
 import cli.targets.{canonicalize_target_triple};
 
 // Default benchmark parameters and `--flag=value` lexical constants.
-local DEFAULT_BENCH_SIZE = 64;
-
-local DEFAULT_BENCH_RUNS = 5;
-
-local LONG_EQ_FLAG_MIN_LEN = 4;
-
-local LONG_EQ_POS_MIN = 3;
-
-local ASCII_DASH = 45;
-
-local ASCII_EQ = 61;
+local K = {
+  #default_bench_size -> 64,
+  #default_bench_runs -> 5,
+  #long_eq_flag_min_len -> 4,
+  #long_eq_pos_min -> 3,
+  #ascii_dash -> 45,
+  #ascii_eq -> 61,
+};
 
 /// Parses `zedc bench` arguments (`--size`, `--runs`, `--require-pmu`, `--only`, `--skip`, `--json`,
 /// `--dot-assign`) in `O(n)` time.
@@ -41,8 +38,8 @@ parse_bench_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
   st = loop {
     initial i = 0;
     initial .file: Utf8String | #none = #none;
-    initial .size = DEFAULT_BENCH_SIZE;
-    initial .runs = DEFAULT_BENCH_RUNS;
+    initial .size = K[#default_bench_size];
+    initial .runs = K[#default_bench_runs];
     initial .req_pmu = false;
     initial .only: Utf8String | #none = #none;
     initial .skip: Utf8String | #none = #none;
@@ -398,18 +395,18 @@ local expand_eq_argv(raw: [Utf8String]) -> [Utf8String] = loop i {
     out' = out.push(tok);
   } else {
     bs = tok.bytes();
-    eq = if bs.len >= LONG_EQ_FLAG_MIN_LEN
-      && (bs[0] else #outOfBounds -> 0) == ASCII_DASH
-      && (bs[1] else #outOfBounds -> 0) == ASCII_DASH {
+    eq = if bs.len >= K[#long_eq_flag_min_len]
+      && (bs[0] else #outOfBounds -> 0) == K[#ascii_dash]
+      && (bs[1] else #outOfBounds -> 0) == K[#ascii_dash] {
       loop j {
         initial .pos = -1;
         while j < bs.len && pos < 0;
-        if (bs[j] else #outOfBounds -> 0) == ASCII_EQ {
+        if (bs[j] else #outOfBounds -> 0) == K[#ascii_eq] {
           pos' = j;
         };
       }.pos
     } else { -1 };
-    if eq >= LONG_EQ_POS_MIN {
+    if eq >= K[#long_eq_pos_min] {
       k = str_from_bytes(bs.slice(0, eq)) else #badEncoding -> tok;
       v = str_from_bytes(bs.slice(eq + 1, bs.len)) else #badEncoding -> "";
       out' = out.push(k).push(v);

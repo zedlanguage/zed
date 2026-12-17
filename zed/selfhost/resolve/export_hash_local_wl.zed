@@ -22,13 +22,7 @@ import resolve.export_hash_decl.{hash_decl_alpha};
 
 import resolve.export_hash_local_sort.{DigestIdx, sort_digest_idxs, sort_digests};
 
-local TAG_WL_PARTITION = 0xE2;
-
-local TAG_WL_COMP = 0xE3;
-
-local TAG_WL_MEMBER = 0xE4;
-
-local TAG_WL_DECL = 0xE5;
+local K = { #tag_wl_partition -> 0xE2, #tag_wl_comp -> 0xE3, #tag_wl_member -> 0xE4, #tag_wl_decl -> 0xE5 };
 
 /// One `(decl_id, target_idx)` declaration entry bound to a local helper symbol.
 ///
@@ -79,7 +73,7 @@ hash_local_decl_entry(
   inner = strip_annots(arena, decl_id);
   is_multi_bind = match ast_decl(arena, inner) { #declBind(d) -> d.targets.len > 1, _ -> false };
   if is_multi_bind {
-    h0 = hasher_new(#ast).write_tag(TAG_WL_DECL);
+    h0 = hasher_new(#ast).write_tag(K[#tag_wl_decl]);
     h0.write_digest(base).write_u64(target_idx).finish
   } else { base }
 }
@@ -110,7 +104,7 @@ hash_local_decl_group(
     ps' = ps.push(hash_local_decl_entry(arena, e.decl_id, e.target_idx, interner, env));
   }.ps;
   parts = sort_digests(raw_parts);
-  h0 = hasher_new(#ast).write_tag(TAG_WL_PARTITION).write_u64(parts.len);
+  h0 = hasher_new(#ast).write_tag(K[#tag_wl_partition]).write_u64(parts.len);
   h1 = loop i {
     initial .ch = h0;
     while i < parts.len;
@@ -226,7 +220,7 @@ finalize_unique_scc(
   };
   sorted_members = sort_digests(st.pass_digs);
   // Combine all sorted member digests into a component-wide digest (`0xE3`).
-  ch0 = hasher_new(#ast).write_tag(TAG_WL_COMP).write_u64(sorted_members.len);
+  ch0 = hasher_new(#ast).write_tag(K[#tag_wl_comp]).write_u64(sorted_members.len);
   ch1 = loop i {
     initial .ch = ch0;
     while i < sorted_members.len;
@@ -240,7 +234,7 @@ finalize_unique_scc(
     while i < st.pass_syms.len;
     sym = st.pass_syms[i] else #outOfBounds -> SymId(raw: 0);
     md: Digest = st.pass_digs[i] else #outOfBounds -> digest_zero();
-    mh = hasher_new(#ast).write_tag(TAG_WL_MEMBER).write_digest(component_digest).write_digest(md);
+    mh = hasher_new(#ast).write_tag(K[#tag_wl_member]).write_digest(component_digest).write_digest(md);
     res' = res.set(sym.raw, mh.finish);
   }.res
 }

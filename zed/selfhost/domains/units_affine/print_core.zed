@@ -34,11 +34,7 @@ struct DisplayTerm { name: Utf8String, exp: Rat }
 /// - [label]: Prefixed byte unit symbol (`"kB"`..`"YB"` or `"KiB"`..`"EiB"`).
 struct BestByteUnit { has: bool, quot: int, label: Utf8String }
 
-/// Decimal SI byte prefix step (`1000`).
-local SI_BYTE_BASE = 1000;
-
-/// Binary IEC byte prefix step (`1024`).
-local IEC_BYTE_BASE = 1024;
+local K = { #si_byte_base -> 1000, #iec_byte_base -> 1024 };
 
 /// Resolves the canonical display name of coordinate [axis] in [reg], falling back to `"u<axis>"` if [axis]
 /// is not registered.
@@ -300,7 +296,7 @@ format_diagnostic_bytes(bytes: int) -> Utf8String = if bytes == 0 { "0 B" } else
     initial d = 1;
     initial .best = BestByteUnit(has: false, quot: 0, label: "");
     while i < dec_labels.len();
-    nd = d * SI_BYTE_BASE;
+    nd = d * K[#si_byte_base];
     lbl = dec_labels[i] else #outOfBounds -> "";
     best' = try_byte_divisor(abs_b, nd, lbl, best);
     d' = nd;
@@ -309,7 +305,7 @@ format_diagnostic_bytes(bytes: int) -> Utf8String = if bytes == 0 { "0 B" } else
     initial d = 1;
     initial .best = after_dec;
     while i < bin_labels.len();
-    nd = d * IEC_BYTE_BASE;
+    nd = d * K[#iec_byte_base];
     lbl = bin_labels[i] else #outOfBounds -> "";
     best' = try_byte_divisor(abs_b, nd, lbl, best);
     d' = nd;

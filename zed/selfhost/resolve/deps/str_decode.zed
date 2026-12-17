@@ -12,67 +12,39 @@ import resolve.deps.intern.{StringInterner, SymId, interner_resolve};
 
 import resolve.deps.text.{str_byte, str_slice_bytes, str_strip_prefix, str_strip_suffix};
 
-local SD_TAB = 9;
-
-local SD_LF = 10;
-
-local SD_CR = 13;
-
-local SD_SPACE = 32;
-
-local SD_DQUOTE = 34;
-
-local SD_DOLLAR = 36;
-
-local SD_ZERO = 48;
-
-local SD_NINE = 57;
-
-local SD_UPPER_A = 65;
-
-local SD_UPPER_F = 70;
-
-local SD_BACKSLASH = 92;
-
-local SD_LOWER_A = 97;
-
-local SD_LOWER_F = 102;
-
-local SD_LOWER_N = 110;
-
-local SD_LOWER_R = 114;
-
-local SD_LOWER_T = 116;
-
-local SD_LOWER_U = 117;
-
-local SD_LBRACE = 123;
-
-local SD_RBRACE = 125;
-
-local SD_HEX_UPPER_OFF = 55;
-
-local SD_HEX_LOWER_OFF = 87;
-
-local SD_HEX_RADIX = 16;
-
-local SD_UNI_MAX_DIGITS = 6;
-
-local SD_TRIPLE_MIN_LEN = 6;
-
-local SD_UTF8_ASCII_LIM = 128;
-
-local SD_UTF8_2B_LIM = 224;
-
-local SD_UTF8_3B_LIM = 240;
-
-local SD_UTF8_4B_LEN = 4;
-
-local SD_SURR_LO_MAX = 55295;
-
-local SD_SURR_HI_MIN = 57344;
-
-local SD_SCALAR_MAX = 1114111;
+local K = {
+  #sd_tab -> 9,
+  #sd_lf -> 10,
+  #sd_cr -> 13,
+  #sd_space -> 32,
+  #sd_dquote -> 34,
+  #sd_dollar -> 36,
+  #sd_zero -> 48,
+  #sd_nine -> 57,
+  #sd_upper_a -> 65,
+  #sd_upper_f -> 70,
+  #sd_backslash -> 92,
+  #sd_lower_a -> 97,
+  #sd_lower_f -> 102,
+  #sd_lower_n -> 110,
+  #sd_lower_r -> 114,
+  #sd_lower_t -> 116,
+  #sd_lower_u -> 117,
+  #sd_lbrace -> 123,
+  #sd_rbrace -> 125,
+  #sd_hex_upper_off -> 55,
+  #sd_hex_lower_off -> 87,
+  #sd_hex_radix -> 16,
+  #sd_uni_max_digits -> 6,
+  #sd_triple_min_len -> 6,
+  #sd_utf8_ascii_lim -> 128,
+  #sd_utf8_2b_lim -> 224,
+  #sd_utf8_3b_lim -> 240,
+  #sd_utf8_4b_len -> 4,
+  #sd_surr_lo_max -> 55295,
+  #sd_surr_hi_min -> 57344,
+  #sd_scalar_max -> 1114111,
+};
 
 /// Validated triple-quoted canonical dedent geometry for a closed `"""..."""` literal.
 ///
@@ -94,9 +66,9 @@ local struct TripleDedent { first_line_start: int, content_end: int, prefix: Utf
 local opening_break_end(raw: Utf8String, open_end: int, close_start: int) -> int = if open_end
   >= close_start { -1 } else {
   b0 = str_byte(raw, open_end);
-  if b0 == SD_CR && open_end + 1 < close_start && str_byte(raw, open_end + 1) == SD_LF {
+  if b0 == K[#sd_cr] && open_end + 1 < close_start && str_byte(raw, open_end + 1) == K[#sd_lf] {
     open_end + 2
-  } else if b0 == SD_LF || b0 == SD_CR { open_end + 1 } else { -1 }
+  } else if b0 == K[#sd_lf] || b0 == K[#sd_cr] { open_end + 1 } else { -1 }
 };
 
 /// Analyzes whether a closed `"""..."""` literal has canonical triple-quote dedent geometry.
@@ -117,10 +89,10 @@ local analyze_triple_dedent(raw: Utf8String, open_end: int, close_start: int) ->
       initial .ok = true;
       while pos > first && ok;
       prev = str_byte(raw, pos - 1);
-      if prev == SD_LF || prev == SD_CR {
+      if prev == K[#sd_lf] || prev == K[#sd_cr] {
         // Reached line break preceding the closing delimiter line.
         break;
-      } else if prev == SD_SPACE || prev == SD_TAB {
+      } else if prev == K[#sd_space] || prev == K[#sd_tab] {
         pos' = pos - 1;
       } else {
         ok' = false;
@@ -130,8 +102,8 @@ local analyze_triple_dedent(raw: Utf8String, open_end: int, close_start: int) ->
       close_line = scan.pos;
       prefix = str_slice_bytes(raw, close_line, close_start);
       content_end = if close_line == first { first } else if close_line >= first + 2
-        && str_byte(raw, close_line - 2) == SD_CR
-        && str_byte(raw, close_line - 1) == SD_LF { close_line - 2 } else { close_line - 1 };
+        && str_byte(raw, close_line - 2) == K[#sd_cr]
+        && str_byte(raw, close_line - 1) == K[#sd_lf] { close_line - 2 } else { close_line - 1 };
       TripleDedent(first_line_start: first, content_end:, prefix:)
     }
   }
@@ -150,14 +122,14 @@ local normalize_line_breaks(s: Utf8String) -> Utf8String {
     initial i = 0;
     initial .out = "";
     while i < n;
-    if str_byte(s, i) == SD_CR {
+    if str_byte(s, i) == K[#sd_cr] {
       out' = out ++ "\n";
-      i' = if i + 1 < n && str_byte(s, i + 1) == SD_LF then i + 2 else i + 1;
+      i' = if i + 1 < n && str_byte(s, i + 1) == K[#sd_lf] then i + 2 else i + 1;
     } else {
       // Batch contiguous non-CR bytes in one slice append.
       end = loop {
         initial .j = i;
-        while j < n && str_byte(s, j) != SD_CR;
+        while j < n && str_byte(s, j) != K[#sd_cr];
         j' = j + 1;
       }.j;
       out' = out ++ str_slice_bytes(s, i, end);
@@ -184,13 +156,13 @@ local dedent_content(content: Utf8String, prefix: Utf8String) -> Utf8String {
     // Locate end of current line (`\n` or `\r`).
     eol = loop {
       initial .j = pos;
-      while j < n && str_byte(content, j) != SD_LF && str_byte(content, j) != SD_CR;
+      while j < n && str_byte(content, j) != K[#sd_lf] && str_byte(content, j) != K[#sd_cr];
       j' = j + 1;
     }.j;
     brk_len = if eol < n {
-      if str_byte(content, eol) == SD_CR && eol + 1 < n && str_byte(content, eol + 1) == SD_LF { 2 } else {
-        1
-      }
+      if str_byte(content, eol) == K[#sd_cr] && eol + 1 < n && str_byte(content, eol + 1) == K[#sd_lf] {
+        2
+      } else { 1 }
     } else { 0 };
     // Blank lines (only spaces/tabs) collapse to empty lines without prefix errors.
     is_blank = loop {
@@ -198,7 +170,7 @@ local dedent_content(content: Utf8String, prefix: Utf8String) -> Utf8String {
       initial .blank = true;
       while j < eol && blank;
       b = str_byte(content, j);
-      if b != SD_SPACE && b != SD_TAB {
+      if b != K[#sd_space] && b != K[#sd_tab] {
         blank' = false;
       };
       j' = j + 1;
@@ -221,9 +193,10 @@ local dedent_content(content: Utf8String, prefix: Utf8String) -> Utf8String {
 ///
 /// ## Returns
 /// Hex digit value `0..=15`, or `-1`.
-local hex_digit_any(b: int) -> int = if b >= SD_ZERO && b <= SD_NINE { b - SD_ZERO } else if b >= SD_LOWER_A
-  && b <= SD_LOWER_F { b - SD_HEX_LOWER_OFF } else if b >= SD_UPPER_A && b <= SD_UPPER_F {
-  b - SD_HEX_UPPER_OFF
+local hex_digit_any(b: int) -> int = if b >= K[#sd_zero] && b <= K[#sd_nine] { b - K[#sd_zero] } else if b
+  >= K[#sd_lower_a]
+  && b <= K[#sd_lower_f] { b - K[#sd_hex_lower_off] } else if b >= K[#sd_upper_a] && b <= K[#sd_upper_f] {
+  b - K[#sd_hex_upper_off]
 } else { -1 };
 
 /// Attempts to decode a `\u{H..H}` Unicode scalar escape starting at `inner[pos]`.
@@ -239,19 +212,19 @@ local hex_digit_any(b: int) -> int = if b >= SD_ZERO && b <= SD_NINE { b - SD_ZE
 /// Pair `(emitted_string, next_pos)`.
 local decode_unicode_escape(inner: Utf8String, pos: int) -> (Utf8String, int) {
   n = inner.byte_len;
-  if pos >= n || str_byte(inner, pos) != SD_LBRACE { ("u", pos) } else {
+  if pos >= n || str_byte(inner, pos) != K[#sd_lbrace] { ("u", pos) } else {
     // Parse 1..=6 hex digits inside `{...}`.
     st = loop {
       initial .i = pos + 1;
       initial .code = 0;
       initial .digits = 0;
       initial done = false;
-      while digits < SD_UNI_MAX_DIGITS && i < n && !done;
+      while digits < K[#sd_uni_max_digits] && i < n && !done;
       d = hex_digit_any(str_byte(inner, i));
       if d < 0 {
         done' = true;
       } else {
-        code' = code * SD_HEX_RADIX + d;
+        code' = code * K[#sd_hex_radix] + d;
         digits' = digits + 1;
         i' = i + 1;
       };
@@ -259,12 +232,11 @@ local decode_unicode_escape(inner: Utf8String, pos: int) -> (Utf8String, int) {
     code = st.code;
     valid_scalar = st.digits > 0
       && st.i < n
-      && str_byte(inner, st.i) == SD_RBRACE
-      && (code >= 0 && code <= SD_SURR_LO_MAX || code >= SD_SURR_HI_MIN && code <= SD_SCALAR_MAX);
+      && str_byte(inner, st.i) == K[#sd_rbrace]
+      && (code >= 0 && code <= K[#sd_surr_lo_max] || code >= K[#sd_surr_hi_min] && code <= K[#sd_scalar_max]);
     if valid_scalar {
       // Narrow local scalar `code` directly for static `from_codepoint` interval check.
-      cp_str = if code >= 0 && code <= SD_SURR_LO_MAX { from_codepoint(code) } else if code >= SD_SURR_HI_MIN
-        && code <= SD_SCALAR_MAX { from_codepoint(code) } else { "u" };
+      cp_str = if code is int[0..=55295] | int[57344..=1114111] { from_codepoint(code) } else { "u" };
       (cp_str, st.i + 1)
     } else { ("u", pos) }
   }
@@ -287,11 +259,11 @@ decode_escapes(inner: Utf8String) -> Utf8String | #none {
     initial .ok = true;
     while i < n && ok;
     b = str_byte(inner, i);
-    if b != SD_BACKSLASH {
+    if b != K[#sd_backslash] {
       // Batch contiguous non-backslash bytes cleanly.
       end = loop {
         initial .j = i;
-        while j < n && str_byte(inner, j) != SD_BACKSLASH;
+        while j < n && str_byte(inner, j) != K[#sd_backslash];
         j' = j + 1;
       }.j;
       out' = out ++ str_slice_bytes(inner, i, end);
@@ -300,35 +272,35 @@ decode_escapes(inner: Utf8String) -> Utf8String | #none {
       ok' = false;
     } else {
       esc = str_byte(inner, i + 1);
-      if esc == SD_LOWER_N {
+      if esc == K[#sd_lower_n] {
         out' = out ++ "\n";
         i' = i + 2;
-      } else if esc == SD_LOWER_R {
+      } else if esc == K[#sd_lower_r] {
         out' = out ++ "\r";
         i' = i + 2;
-      } else if esc == SD_LOWER_T {
+      } else if esc == K[#sd_lower_t] {
         out' = out ++ "\t";
         i' = i + 2;
-      } else if esc == SD_ZERO {
+      } else if esc == K[#sd_zero] {
         out' = out ++ from_codepoint(0);
         i' = i + 2;
-      } else if esc == SD_BACKSLASH {
+      } else if esc == K[#sd_backslash] {
         out' = out ++ "\\";
         i' = i + 2;
-      } else if esc == SD_DQUOTE {
+      } else if esc == K[#sd_dquote] {
         out' = out ++ "\"";
         i' = i + 2;
-      } else if esc == SD_DOLLAR {
+      } else if esc == K[#sd_dollar] {
         out' = out ++ "$";
         i' = i + 2;
-      } else if esc == SD_LOWER_U {
+      } else if esc == K[#sd_lower_u] {
         u_res = decode_unicode_escape(inner, i + 2);
         out' = out ++ u_res[0];
         i' = u_res[1];
       } else {
         // Decode one full UTF-8 scalar after `\` verbatim (matching Rust `other => out.push(other)`).
-        step_bytes = if esc < SD_UTF8_ASCII_LIM { 1 } else if esc < SD_UTF8_2B_LIM { 2 } else if esc
-          < SD_UTF8_3B_LIM { 3 } else { SD_UTF8_4B_LEN };
+        step_bytes = if esc < K[#sd_utf8_ascii_lim] { 1 } else if esc < K[#sd_utf8_2b_lim] { 2 } else if esc
+          < K[#sd_utf8_3b_lim] { 3 } else { K[#sd_utf8_4b_len] };
         end_b = if i + 1 + step_bytes <= n then i + 1 + step_bytes else n;
         out' = out ++ str_slice_bytes(inner, i + 1, end_b);
         i' = end_b;
@@ -348,7 +320,7 @@ decode_escapes(inner: Utf8String) -> Utf8String | #none {
 /// Decoded UTF-8 string, or `[#none]` on unterminated escape.
 decode_string_literal(raw: Utf8String) -> Utf8String | #none {
   n = raw.byte_len;
-  is_triple = n >= SD_TRIPLE_MIN_LEN
+  is_triple = n >= K[#sd_triple_min_len]
     && str_slice_bytes(raw, 0, 3) == "\"\"\""
     && str_slice_bytes(raw, n - 3, n) == "\"\"\"";
   if is_triple {
@@ -362,7 +334,7 @@ decode_string_literal(raw: Utf8String) -> Utf8String | #none {
       },
     }
   } else {
-    inner = if n >= 2 && str_byte(raw, 0) == SD_DQUOTE && str_byte(raw, n - 1) == SD_DQUOTE {
+    inner = if n >= 2 && str_byte(raw, 0) == K[#sd_dquote] && str_byte(raw, n - 1) == K[#sd_dquote] {
       str_slice_bytes(raw, 1, n - 1)
     } else { raw };
     decode_escapes(inner)

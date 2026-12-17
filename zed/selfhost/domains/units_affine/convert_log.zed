@@ -58,11 +58,7 @@ import domains.units_affine.types.{
   opt_rat_some,
 };
 
-/// Maximum common radical denominator LCM for exact log-scale folding (`256`).
-local MAX_RADICAL_LCM = 256;
-
-/// Maximum rational factor bit width for exact log-scale folding (`4096`).
-local MAX_FACTOR_BITS = 4096;
+local K = { #max_radical_lcm -> 256, #max_factor_bits -> 4096 };
 
 /// Returns the 160-bit natural logarithm $\ln(b)$ for logarithmic base [b] (`1`, `ln2`, `ln10`).
 ///
@@ -130,7 +126,7 @@ local common_radical_lcm(factors: [FracFactor]) -> int {
     ff = factors[i] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
     g = gcd(d, ff.exp.den);
     nd = (floor_div(d, g) else #divByZero -> 1) * ff.exp.den;
-    if nd <= 0 || nd > MAX_RADICAL_LCM {
+    if nd <= 0 || nd > K[#max_radical_lcm] {
       ok' = false;
     } else {
       d' = nd;
@@ -149,7 +145,7 @@ local common_radical_lcm(factors: [FracFactor]) -> int {
 /// ## Returns
 /// Present `OptRat` with exact product, or absent `OptRat` on bit-width overflow.
 local fold_radical_product(ratio_exp: BaseExpansion, d_int: int) -> OptRat {
-  max_bits = MAX_FACTOR_BITS;
+  max_bits = K[#max_factor_bits];
   n = ratio_exp.fractional_factors.len();
   match rat_pow_checked(ratio_exp.rational_factor, d_int, max_bits) {
     #divByZero -> opt_rat_none(),

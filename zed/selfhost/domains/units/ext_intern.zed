@@ -350,8 +350,7 @@ f32_is_inf(v: CanonF32) -> bool {
   exp == F32_EXP_MASK && frac == 0
 }
 
-/// Bit mask clearing the IEEE-754 `f32` sign bit (`0x7FFF_FFFF`).
-local F32_ABS_MASK = 0x7FFF_FFFF;
+local K = { #f32_abs_mask -> 0x7FFF_FFFF, #f32_mag_mask -> 2147483647 };
 
 /// Returns `true` iff [v] is `+0.0f32` or `-0.0f32`.
 ///
@@ -360,7 +359,7 @@ local F32_ABS_MASK = 0x7FFF_FFFF;
 ///
 /// ## Returns
 /// `true` when bits `0..31` are all zero.
-f32_is_zero(v: CanonF32) -> bool = bitAnd(v.bits, F32_ABS_MASK) == 0;
+f32_is_zero(v: CanonF32) -> bool = bitAnd(v.bits, K[#f32_abs_mask]) == 0;
 
 /// Returns `true` iff the sign bit (bit 31) of [v] is set.
 ///
@@ -383,9 +382,6 @@ f32_from_bits(bits: int) -> CanonF32 {
   if f32_is_nan(raw) then f32_canon_nan() else raw
 }
 
-/// Bitmask stripping the sign bit of an IEEE 754 `f32` (`0x7FFF_FFFF`).
-local F32_MAG_MASK = 2147483647;
-
 /// IEEE 754 partial comparison matching Rust `f32::partial_cmp` (`-0.0 == +0.0`, NaN -> `#none`).
 ///
 /// ## Params
@@ -400,8 +396,8 @@ f32_partial_cmp(a: CanonF32, b: CanonF32) -> Ordering | #none = if f32_is_nan(a)
   neg_a = f32_is_sign_neg(a);
   neg_b = f32_is_sign_neg(b);
   if neg_a && !neg_b { #lt } else if !neg_a && neg_b { #gt } else {
-    mag_a = bitAnd(a.bits, F32_MAG_MASK);
-    mag_b = bitAnd(b.bits, F32_MAG_MASK);
+    mag_a = bitAnd(a.bits, K[#f32_mag_mask]);
+    mag_b = bitAnd(b.bits, K[#f32_mag_mask]);
     if neg_a then int_cmp(mag_b, mag_a) else int_cmp(mag_a, mag_b)
   }
 };

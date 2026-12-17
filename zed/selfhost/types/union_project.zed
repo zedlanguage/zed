@@ -34,7 +34,7 @@ import types.value_stack.{pop_ids};
 /// - [#recordField]: Structural record field `name`.
 type ProjKind = #tuple((int, int)) | #atomPayload(int) | #recordField(int);
 
-/// Iterative worklist frame for [project_iter].
+/// Iterative worklist frame for `project_iter`.
 ///
 /// ## Variants
 /// - [#enter]: Inspect `TypeId`.
@@ -104,7 +104,7 @@ local push_proj_enter_rev(items: [int], work: [ProjStep]) -> [ProjStep] = loop i
   acc' = acc.push(#enter(items[items.len - 1 - i] else #outOfBounds -> 0));
 }.acc;
 
-/// Expands one uncached `TypeId` node onto the [project_iter] work/value stacks.
+/// Expands one uncached `TypeId` node onto the `project_iter` work/value stacks.
 local enter_proj_node(ar: TypeArena, id: int, kind: ProjKind, w_m: [ProjStep], vals: [int]) -> (
   [ProjStep],
   [int],

@@ -72,31 +72,18 @@ ordering_rev(o: Ordering) -> Ordering = match o { #lt -> #gt, #eq -> #eq, #gt ->
 int_to_str(n: int) -> Utf8String = if n == 0 then "0" else if n < 0 then "-"
   ++ nat_to_str(-n) else nat_to_str(n);
 
-/// Formats a strictly positive integer as decimal ASCII digits in $O(\log_{10} n)$.
-///
-/// ## Params
-/// - [n]: Strictly positive integer.
-///
-/// ## Returns
-/// Non-empty decimal digit string. ASCII codepoint of `'0'`.
-local ASCII_ZERO = 48;
-
-/// Decimal radix for integer formatting.
-local DECIMAL_BASE = 10;
+local K = { #ascii_zero -> 48, #decimal_base -> 10, #bit_len_limb_bits -> 64 };
 
 local nat_to_str(n: int) -> Utf8String = loop {
   // Accumulate least-significant decimal digits right-to-left.
   initial rem = n;
   initial .out: Utf8String = "";
   while rem > 0;
-  digit = rem mod DECIMAL_BASE;
-  ch = from_codepoint(ASCII_ZERO + digit);
+  digit = rem mod K[#decimal_base];
+  ch = from_codepoint(K[#ascii_zero] + digit);
   out' = ch ++ out;
-  rem' = rem div DECIMAL_BASE;
+  rem' = rem div K[#decimal_base];
 }.out;
-
-/// Coarse limb width in bits for `int_bit_len` stripping.
-local BIT_LEN_LIMB_BITS = 64;
 
 /// Computes the exact binary bit length $\lfloor \log_2 |n| \rfloor + 1$ (`0` for `0`).
 ///
@@ -111,13 +98,13 @@ int_bit_len(n: int) -> int {
   mag = abs(n);
   if mag == 0 { 0 } else {
     // Coarsely strip 64-bit limbs until the remaining value fits below 2^64.
-    limb_limit = shl(1, BIT_LEN_LIMB_BITS);
+    limb_limit = shl(1, K[#bit_len_limb_bits]);
     coarse = loop {
       initial .cur = mag;
       initial .bits = 0;
       while cur >= limb_limit;
-      cur' = shr(cur, BIT_LEN_LIMB_BITS);
-      bits' = bits + BIT_LEN_LIMB_BITS;
+      cur' = shr(cur, K[#bit_len_limb_bits]);
+      bits' = bits + K[#bit_len_limb_bits];
     };
     // Finish the remaining low limb (< 64 bits) one bit at a time.
     loop {

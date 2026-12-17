@@ -28,45 +28,28 @@ import resolve.export_hash_core.{
 
 import span.types.{span_synthetic};
 
-local TAG_GEN_BIND_NAME = 0x35;
-
-local TAG_GEN_BIND_WILD = 0x36;
-
-local TAG_GEN_LOCAL_KW = 0x37;
-
-local TAG_GEN_INIT_CARRY = 0x38;
-
-local TAG_GEN_PUSH_ANON = 0x3D;
-
-local TAG_GEN_PUSH_NAMED = 0x3E;
-
-local TAG_EXPR_MATCH = 0x5E;
-
-local TAG_EXPR_ELSE = 0x5F;
-
-local TAG_EXPR_FOR = 0x60;
-
-local TAG_EXPR_ERROR = 0x61;
-
-local TAG_EXPR_LOOP = 0x63;
-
-local TAG_EXPR_FACET_GEN = 0x65;
-
-local TAG_INIT_NONE = 0x70;
-
-local TAG_INIT_NAMES = 0x71;
-
-local TAG_INIT_FEEDBACK = 0x72;
-
-local TAG_INIT_INDEXED = 0x73;
-
-local TAG_IDX_BOUND = 0x74;
-
-local TAG_IDX_EXPR = 0x75;
-
-local TAG_IDX_KEY_LIST = 0x76;
-
-local TAG_EXPR_FACET_META = 0x88;
+local K = {
+  #tag_gen_bind_name -> 0x35,
+  #tag_gen_bind_wild -> 0x36,
+  #tag_gen_local_kw -> 0x37,
+  #tag_gen_init_carry -> 0x38,
+  #tag_gen_push_anon -> 0x3D,
+  #tag_gen_push_named -> 0x3E,
+  #tag_expr_match -> 0x5E,
+  #tag_expr_else -> 0x5F,
+  #tag_expr_for -> 0x60,
+  #tag_expr_error -> 0x61,
+  #tag_expr_loop -> 0x63,
+  #tag_expr_facet_gen -> 0x65,
+  #tag_init_none -> 0x70,
+  #tag_init_names -> 0x71,
+  #tag_init_feedback -> 0x72,
+  #tag_init_indexed -> 0x73,
+  #tag_idx_bound -> 0x74,
+  #tag_idx_expr -> 0x75,
+  #tag_idx_key_list -> 0x76,
+  #tag_expr_facet_meta -> 0x88,
+};
 
 /// Writes length-prefixed discriminant tags (`0x74` bound, `0x75` expr) for [keys].
 ///
@@ -82,7 +65,10 @@ local write_index_key_tags(keys: [AstIndexKey], h: FramedHasher) -> FramedHasher
     initial .ch = h0;
     while i < keys.len;
     k: AstIndexKey = keys[i] else #outOfBounds -> dummy_index_key();
-    ch' = match k { #idxBound(_) -> ch.write_tag(TAG_IDX_BOUND), #idxExpr(_) -> ch.write_tag(TAG_IDX_EXPR) };
+    ch' = match k {
+      #idxBound(_) -> ch.write_tag(K[#tag_idx_bound]),
+      #idxExpr(_) -> ch.write_tag(K[#tag_idx_expr]),
+    };
   }.ch
 }
 
@@ -140,7 +126,7 @@ hash_indexed_def(
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) {
   h0 = h.write_tag(tag);
-  h1 = if bind_in_alpha && is_local then h0.write_tag(TAG_GEN_LOCAL_KW) else h0;
+  h1 = if bind_in_alpha && is_local then h0.write_tag(K[#tag_gen_local_kw]) else h0;
   h2 = if include_name then h1.write_str(interner_resolve_or_empty(interner, name)) else h1;
   h3 = write_index_key_tags(keys, h2);
   h4 = h3.write_u64(boundaries.len);
@@ -149,7 +135,7 @@ hash_indexed_def(
     initial .ch = h4;
     while i < boundaries.len;
     b: AstBoundaryItem = boundaries[i] else #outOfBounds -> dummy_boundary_item();
-    ch' = write_index_key_tags(b.keys, ch.write_tag(TAG_IDX_KEY_LIST));
+    ch' = write_index_key_tags(b.keys, ch.write_tag(K[#tag_idx_key_list]));
   }.ch;
   // Schedule boundary clauses in reverse, then primary recurrence, then optional local binder.
   w0 = loop i {
@@ -187,14 +173,14 @@ hash_stmt_initial(
   h: FramedHasher,
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) {
-  h0 = h.write_tag(TAG_GEN_INIT_CARRY).write_bool(carry_forward);
+  h0 = h.write_tag(K[#tag_gen_init_carry]).write_bool(carry_forward);
   match target {
     #initTyped(it) -> (
-      h0.write_tag(TAG_INIT_NONE),
+      h0.write_tag(K[#tag_init_none]),
       push_hw(push_hw(push_hw(work, #hwBindLocal(it.name)), #hwExpr(value)), #hwType(it.ty)),
     ),
     #initNames(names) -> {
-      h1 = h0.write_tag(TAG_INIT_NAMES).write_u64(names.len);
+      h1 = h0.write_tag(K[#tag_init_names]).write_u64(names.len);
       w0 = loop i {
         initial .cw = work;
         while i < names.len;
@@ -204,13 +190,13 @@ hash_stmt_initial(
       (h1, push_hw(w0, #hwExpr(value)))
     },
     #initFrameBoundary(fb) -> {
-      h1 = hash_ident_ref(fb.loop_name, interner, local_env, alpha, h0.write_tag(TAG_INIT_FEEDBACK));
+      h1 = hash_ident_ref(fb.loop_name, interner, local_env, alpha, h0.write_tag(K[#tag_init_feedback]));
       h2 = h1.write_str(interner_resolve_or_empty(interner, fb.facet));
       h3 = h2.write_str(interner_resolve_or_empty(interner, fb.field));
       (write_index_key_tags(fb.keys, h3), push_scoped_index_hash(fb.keys, value, work))
     },
     #initIndexed(ix) -> {
-      h1 = hash_ident_ref(ix.name, interner, local_env, alpha, h0.write_tag(TAG_INIT_INDEXED));
+      h1 = hash_ident_ref(ix.name, interner, local_env, alpha, h0.write_tag(K[#tag_init_indexed]));
       (write_index_key_tags(ix.keys, h1), push_scoped_index_hash(ix.keys, value, work))
     },
   }
@@ -283,8 +269,8 @@ hash_emit_stmt(
   h: FramedHasher,
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) = match target {
-  #none -> (h.write_tag(TAG_GEN_PUSH_ANON), push_hw(work, #hwExpr(value))),
-  t -> hash_push(TAG_GEN_PUSH_NAMED, t, value, interner, local_env, alpha, h, work),
+  #none -> (h.write_tag(K[#tag_gen_push_anon]), push_hw(work, #hwExpr(value))),
+  t -> hash_push(K[#tag_gen_push_named], t, value, interner, local_env, alpha, h, work),
 };
 
 /// Hashes `Expr::Without` (`0x88`) facet removal expression.
@@ -309,7 +295,7 @@ hash_without_expr(
   h: FramedHasher,
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) {
-  h0 = h.write_tag(TAG_EXPR_FACET_META).write_str(interner_resolve_or_empty(interner, facet));
+  h0 = h.write_tag(K[#tag_expr_facet_meta]).write_str(interner_resolve_or_empty(interner, facet));
   h1 = h0.write_bool(has_args);
   res = if has_args then hash_call_args(args, interner, h1, work) else (h1, work);
   (res[0], push_hw(res[1], #hwExpr(base)))
@@ -330,7 +316,7 @@ hash_loop_expr(step_var: SymId | #none, body: int, h: FramedHasher, work: [HashW
   [HashWork],
 ) {
   has_step = match step_var { #none -> false, _ -> true };
-  h1 = h.write_tag(TAG_EXPR_LOOP).write_bool(has_step);
+  h1 = h.write_tag(K[#tag_expr_loop]).write_bool(has_step);
   w0 = push_hw(push_hw(work, #hwPopScope), #hwExpr(body));
   w1: [HashWork] = match step_var { #none -> w0, step -> push_hw(w0, #hwBindLocal(step)) };
   (h1, push_hw(w1, #hwPushScope))
@@ -356,7 +342,7 @@ hash_with_facet_expr(
   h: FramedHasher,
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) {
-  h0 = h.write_tag(TAG_EXPR_FACET_GEN).write_str(interner_resolve_or_empty(interner, facet));
+  h0 = h.write_tag(K[#tag_expr_facet_gen]).write_str(interner_resolve_or_empty(interner, facet));
   res = hash_call_args(args, interner, h0, work);
   (res[0], push_hw(res[1], #hwExpr(base)))
 }
@@ -376,7 +362,7 @@ local hash_for_expr(gens: [AstForGen], guard: int, body: int, h: FramedHasher, w
   FramedHasher,
   [HashWork],
 ) {
-  h0 = h.write_tag(TAG_EXPR_FOR).write_u64(gens.len).write_bool(guard >= 0);
+  h0 = h.write_tag(K[#tag_expr_for]).write_u64(gens.len).write_bool(guard >= 0);
   w0 = push_hw(push_hw(work, #hwPopScope), #hwExpr(body));
   w1: [HashWork] = if guard >= 0 then push_hw(w0, #hwExpr(guard)) else w0;
   // Match Rust exact reverse generator & binder write + worklist order.
@@ -394,11 +380,11 @@ local hash_for_expr(gens: [AstForGen], guard: int, body: int, h: FramedHasher, w
       b: BindTarget = g.binders[g.binders.len - 1 - j] else #outOfBounds -> #bindWild;
       match b {
         #bindName(sym) -> {
-          bh' = bh.write_tag(TAG_GEN_BIND_NAME);
+          bh' = bh.write_tag(K[#tag_gen_bind_name]);
           bw' = push_hw(bw, #hwBindLocal(sym));
         },
         #bindWild -> {
-          bh' = bh.write_tag(TAG_GEN_BIND_WILD);
+          bh' = bh.write_tag(K[#tag_gen_bind_wild]);
         },
       };
     };
@@ -423,7 +409,7 @@ hash_step_expr_match_for(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
   [HashWork],
 ) = match expr {
   #exprElse(x) -> {
-    h0 = h.write_tag(TAG_EXPR_MATCH).write_u64(x.arms.len);
+    h0 = h.write_tag(K[#tag_expr_match]).write_u64(x.arms.len);
     st = loop i {
       initial .ch = h0;
       initial .cw = work;
@@ -438,7 +424,7 @@ hash_step_expr_match_for(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
     (st.ch, push_hw(st.cw, #hwExpr(x.expr)))
   },
   #exprMatch(x) -> {
-    h0 = h.write_tag(TAG_EXPR_ELSE).write_u64(x.arms.len);
+    h0 = h.write_tag(K[#tag_expr_else]).write_u64(x.arms.len);
     st = loop i {
       initial .ch = h0;
       initial .cw = work;
@@ -454,6 +440,6 @@ hash_step_expr_match_for(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
   },
   #exprFor(x) -> hash_for_expr(x.gens, x.guard, x.body, h, work),
   #exprLoop(x) -> hash_loop_expr(x.step_var, x.body, h, work),
-  #exprError -> (h.write_tag(TAG_EXPR_ERROR), work),
+  #exprError -> (h.write_tag(K[#tag_expr_error]), work),
   _ -> (h, work),
 };

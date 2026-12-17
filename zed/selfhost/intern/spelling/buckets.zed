@@ -45,22 +45,15 @@ spelling_key_exact(len: int, hash: int) -> SpellingKey = (0, len, 0, hash);
 /// Key tuple `(1, len, 0, hash)`.
 spelling_key_del(len: int, hash: int) -> SpellingKey = (1, len, 0, hash);
 
-/// Constructs a positioned `DelAt` [SpellingKey] for substitution matching.
-///
-/// ## Params
-/// - [len]: Original Unicode scalar length `L`.
-/// - [pos]: Deleted character index `0..L`.
-/// - [hash]: Deletion Mersenne hash at [pos].
-///
-/// ## Returns
-/// Key tuple `(2, len, pos, hash)`. Bucket key kind tag for single-character deletion keys (`2`).
-local SPELLING_KEY_TAG_DEL_AT = 2;
-
-/// Bucket key kind tag for case-folded identifier keys (`3`).
-local SPELLING_KEY_TAG_FOLDED = 3;
+local K = { #spelling_key_tag_del_at -> 2, #spelling_key_tag_folded -> 3 };
 
 /// Constructs a single-character deletion [SpellingKey] at position [pos].
-spelling_key_del_at(len: int, pos: int, hash: int) -> SpellingKey = (SPELLING_KEY_TAG_DEL_AT, len, pos, hash);
+spelling_key_del_at(len: int, pos: int, hash: int) -> SpellingKey = (
+  K[#spelling_key_tag_del_at],
+  len,
+  pos,
+  hash,
+);
 
 /// Constructs a case-and-underscore `Folded` [SpellingKey].
 ///
@@ -70,7 +63,7 @@ spelling_key_del_at(len: int, pos: int, hash: int) -> SpellingKey = (SPELLING_KE
 ///
 /// ## Returns
 /// Key tuple `(3, len, 0, hash)`.
-spelling_key_folded(len: int, hash: int) -> SpellingKey = (SPELLING_KEY_TAG_FOLDED, len, 0, hash);
+spelling_key_folded(len: int, hash: int) -> SpellingKey = (K[#spelling_key_tag_folded], len, 0, hash);
 
 /// Metadata header for one AVL-ordered spelling bucket.
 ///

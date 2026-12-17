@@ -8,17 +8,7 @@ import ds.bit_ops.{bs_word_ctz, bs_word_mask, bs_word_not, bs_word_popcount};
 
 import ds.id.{set_int, u32_max};
 
-/// Dense bit set backed by contiguous 60-bit words.
-///
-/// Mirrors `zed_ds::BitSet`.
-///
-/// ## Fields
-/// - [words]: Contiguous array of 60-bit words (`words[k]` covers bits `60*k..60*(k+1)`). Bits stored per
-///   packed bitset word (`60`).
-local BS_WORD_WIDTH = 60;
-
-/// Maximum bit offset inside a 60-bit word (`59`).
-local BS_WORD_LAST_BIT = 59;
+local K = { #bs_word_width -> 60, #bs_word_last_bit -> 59 };
 
 /// Dense bit set backed by contiguous 60-bit words (`words[k]` covers bits `60*k..60*(k+1)`).
 struct BitSet { words: [int] }
@@ -77,10 +67,10 @@ local bs_grow_words(words: [int], need_words: int) -> [int] = if words.len >= ne
 /// Mirrors `BitSet::trimmed_words`.
 ///
 /// ## Params
-/// - [bs]: Bit set to measure.
+/// - `bs`: Bit set to measure.
 ///
 /// ## Returns
-/// Smallest prefix length containing every non-zero word of [bs].
+/// Smallest prefix length containing every non-zero word of `bs`.
 bitset_trimmed_len(bs: BitSet) -> int = loop {
   initial .end = bs.words.len;
   while end > 0 && (bs.words[end - 1] else #outOfBounds -> 0) == 0;
@@ -88,19 +78,19 @@ bitset_trimmed_len(bs: BitSet) -> int = loop {
   end' = end - 1;
 }.end;
 
-/// Inserts [bit] into [bs], returning `(next_bs, was_fresh)` in `$O(1)$` amortized time.
+/// Inserts [bit] into `bs`, returning `(next_bs, was_fresh)` in `$O(1)$` amortized time.
 ///
 /// Mirrors `BitSet::insert`. Negative bit indices are ignored and return `false`.
 ///
 /// ## Params
-/// - [bs]: Owned bit set to update.
+/// - `bs`: Owned bit set to update.
 /// - [bit]: Zero-based bit index to set.
 ///
 /// ## Returns
 /// Pair `(next_bs, fresh)` where `fresh` is `true` iff [bit] was previously absent.
 bitset_insert(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 || bit >= u32_max() { (bs, false) } else {
-  word_idx = bit div BS_WORD_WIDTH;
-  mask = shl(1, bit mod BS_WORD_WIDTH);
+  word_idx = bit div K[#bs_word_width];
+  mask = shl(1, bit mod K[#bs_word_width]);
   // Grow backing words lazily when inserting past the current upper word.
   ws = bs_grow_words(bs.words, word_idx + 1);
   old_w = ws[word_idx] else #outOfBounds -> 0;
@@ -109,20 +99,20 @@ bitset_insert(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 || bit >= u32
   (BitSet(words: next_ws), fresh)
 };
 
-/// Removes [bit] from [bs], returning `(next_bs, existed)` in `$O(1)$` time.
+/// Removes [bit] from `bs`, returning `(next_bs, existed)` in `$O(1)$` time.
 ///
 /// Mirrors `BitSet::remove`.
 ///
 /// ## Params
-/// - [bs]: Owned bit set to update.
+/// - `bs`: Owned bit set to update.
 /// - [bit]: Zero-based bit index to clear.
 ///
 /// ## Returns
 /// Pair `(next_bs, existed)` where `existed` is `true` iff [bit] was previously set.
 bitset_remove(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false) } else {
-  word_idx = bit div BS_WORD_WIDTH;
+  word_idx = bit div K[#bs_word_width];
   if word_idx >= bs.words.len { (bs, false) } else {
-    mask = shl(1, bit mod BS_WORD_WIDTH);
+    mask = shl(1, bit mod K[#bs_word_width]);
     old_w = bs.words[word_idx] else #outOfBounds -> 0;
     existed = bitAnd(old_w, mask) != 0;
     next_ws = set_int(bs.words, word_idx, bitAnd(old_w, bs_word_not(mask)));
@@ -130,30 +120,30 @@ bitset_remove(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false)
   }
 };
 
-/// Returns `true` when [bit] is present in [bs] in `$O(1)$` time.
+/// Returns `true` when [bit] is present in `bs` in `$O(1)$` time.
 ///
 /// Mirrors `BitSet::contains`.
 ///
 /// ## Params
-/// - [bs]: Bit set to query.
+/// - `bs`: Bit set to query.
 /// - [bit]: Zero-based bit index to test.
 ///
 /// ## Returns
-/// `true` iff [bit] is set in [bs].
+/// `true` iff [bit] is set in `bs`.
 bitset_contains(bs: BitSet, bit: int) -> bool = if bit < 0 { false } else {
-  word_idx = bit div BS_WORD_WIDTH;
+  word_idx = bit div K[#bs_word_width];
   if word_idx >= bs.words.len { false } else {
     w = bs.words[word_idx] else #outOfBounds -> 0;
-    bitAnd(w, shl(1, bit mod BS_WORD_WIDTH)) != 0
+    bitAnd(w, shl(1, bit mod K[#bs_word_width])) != 0
   }
 };
 
-/// Clears all bits in [bs] in `$O(1)$` time.
+/// Clears all bits in `bs` in `$O(1)$` time.
 ///
 /// Mirrors `BitSet::clear`.
 ///
 /// ## Params
-/// - [bs]: Bit set to clear.
+/// - `bs`: Bit set to clear.
 ///
 /// ## Returns
 /// An empty [BitSet].
@@ -162,12 +152,12 @@ bitset_clear(bs: BitSet) -> BitSet {
   BitSet(words: [])
 }
 
-/// Counts the total number of set bits in [bs] in `$O(\text{words})$` time.
+/// Counts the total number of set bits in `bs` in `$O(\text{words})$` time.
 ///
 /// Mirrors `BitSet::count_ones`.
 ///
 /// ## Params
-/// - [bs]: Bit set to count.
+/// - `bs`: Bit set to count.
 ///
 /// ## Returns
 /// Cardinality `$|\text{bs}|$`.
@@ -178,12 +168,12 @@ bitset_count_ones(bs: BitSet) -> int = loop i {
   total' = total + bs_word_popcount(bs.words[i] else #outOfBounds -> 0);
 }.total;
 
-/// Returns `true` when no bits are set in [bs].
+/// Returns `true` when no bits are set in `bs`.
 ///
 /// Mirrors `BitSet::is_empty`.
 ///
 /// ## Params
-/// - [bs]: Bit set to inspect.
+/// - `bs`: Bit set to inspect.
 ///
 /// ## Returns
 /// `true` iff every backing word is zero.
@@ -349,15 +339,15 @@ bitset_eq(a: BitSet, b: BitSet) -> bool {
   }
 }
 
-/// Constructs a deterministic ascending [BitSetOnes] iterator over [bs].
+/// Constructs a deterministic ascending [BitSetOnes] iterator over `bs`.
 ///
 /// Mirrors `BitSet::ones`.
 ///
 /// ## Params
-/// - [bs]: Bit set to iterate.
+/// - `bs`: Bit set to iterate.
 ///
 /// ## Returns
-/// A [BitSetOnes] cursor positioned at the first word of [bs].
+/// A [BitSetOnes] cursor positioned at the first word of `bs`.
 bitset_ones(bs: BitSet) -> BitSetOnes {
   first = if bs.words.len > 0 then (bs.words[0] else #outOfBounds -> 0) else 0;
   BitSetOnes(words: bs.words, word_idx: 0, current: first)
@@ -386,18 +376,18 @@ bitset_ones_next(it: BitSetOnes) -> (BitSetOnes, int | #none) {
     // Extract lowest set bit via O(1) ctz and clear it with cur & (cur - 1).
     tz = bs_word_ctz(found.cur);
     rem = bitAnd(found.cur, found.cur - 1);
-    bit = found.wi * BS_WORD_WIDTH + tz;
+    bit = found.wi * K[#bs_word_width] + tz;
     (it with { word_idx = found.wi, current = rem }, bit)
   }
 }
 
-/// Collects all set bit indices of [bs] in strictly ascending order.
+/// Collects all set bit indices of `bs` in strictly ascending order.
 ///
 /// ## Params
-/// - [bs]: Bit set to enumerate.
+/// - `bs`: Bit set to enumerate.
 ///
 /// ## Returns
-/// Strictly ascending array of every bit index present in [bs].
+/// Strictly ascending array of every bit index present in `bs`.
 bitset_ones_collect(bs: BitSet) -> [int] = loop {
   initial it = bitset_ones(bs);
   initial .out: [int] = [];
@@ -416,7 +406,7 @@ bitset_ones_collect(bs: BitSet) -> [int] = loop {
   };
 }.out;
 
-/// Returns `true` if [bs] contains at least one bit in the inclusive range `[lo, hi]`.
+/// Returns `true` if `bs` contains at least one bit in the inclusive range `[lo, hi]`.
 ///
 /// Tests whether any bit in `[lo_bit, hi_bit]` (`0 <= lo_bit <= hi_bit < 60`) is set in a single 60-bit word
 /// [word] using strictly unboxed `< 2^60` arithmetic (zero BigInt allocation).
@@ -431,37 +421,38 @@ bitset_ones_collect(bs: BitSet) -> [int] = loop {
 bitset_word_has_any_in_range(word: int, lo_bit: int, hi_bit: int) -> bool = if word == 0
   || lo_bit > hi_bit
   || hi_bit < 0
-  || lo_bit > BS_WORD_LAST_BIT { false } else {
+  || lo_bit > K[#bs_word_last_bit] { false } else {
   clo = if lo_bit < 0 then 0 else lo_bit;
-  chi = if hi_bit > BS_WORD_LAST_BIT then BS_WORD_LAST_BIT else hi_bit;
+  chi = if hi_bit > K[#bs_word_last_bit] then K[#bs_word_last_bit] else hi_bit;
   full = bs_word_mask();
   mask_lo = full - (shl(1, clo) - 1);
-  mask_hi = shr(full, BS_WORD_LAST_BIT - chi);
+  sh = K[#bs_word_last_bit] - chi;
+  mask_hi = shr(full, if sh is int[0..] then sh else 0);
   bitAnd(word, bitAnd(mask_lo, mask_hi)) != 0
 };
 
 /// Word-parallel range probe used by `SymSet::has_any_in_range` in `$O((hi - lo) / 60)`.
 ///
 /// ## Params
-/// - [bs]: Bit set to query.
+/// - `bs`: Bit set to query.
 /// - [lo]: Inclusive lower bit bound.
 /// - [hi]: Inclusive upper bit bound.
 ///
 /// ## Returns
-/// `true` iff `$\exists b \in [\text{lo}, \text{hi}]$` set in [bs].
+/// `true` iff `$\exists b \in [\text{lo}, \text{hi}]$` set in `bs`.
 bitset_has_any_in_range(bs: BitSet, lo: int, hi: int) -> bool = if bs.words.len == 0 || hi < 0 || lo > hi {
   false
 } else {
   clo = if lo < 0 then 0 else lo;
-  w_lo = clo div BS_WORD_WIDTH;
+  w_lo = clo div K[#bs_word_width];
   if w_lo >= bs.words.len { false } else {
-    w_hi = hi div BS_WORD_WIDTH;
+    w_hi = hi div K[#bs_word_width];
     last_w = if w_hi < bs.words.len - 1 then w_hi else bs.words.len - 1;
     full = bs_word_mask();
     // Mask bits >= (clo mod BS_WORD_WIDTH) inside the starting word.
-    mask_lo = full - (shl(1, clo mod BS_WORD_WIDTH) - 1);
+    mask_lo = full - (shl(1, clo mod K[#bs_word_width]) - 1);
     // Mask bits <= (hi mod BS_WORD_WIDTH) inside the ending word when w_hi lies in bounds.
-    mask_hi = if w_hi == last_w then shr(full, BS_WORD_LAST_BIT - hi mod BS_WORD_WIDTH) else full;
+    mask_hi = if w_hi == last_w then shr(full, K[#bs_word_last_bit] - hi mod K[#bs_word_width]) else full;
     if w_lo == last_w {
       bitAnd(bs.words[w_lo] else #outOfBounds -> 0, bitAnd(mask_lo, mask_hi)) != 0
     } else if bitAnd(bs.words[w_lo] else #outOfBounds -> 0, mask_lo) != 0 { true } else {

@@ -13,71 +13,30 @@ import domains.low_float.{
   float_format_tag,
 };
 
-/// Minimum byte length of an integer width name (`i1`, `u1`: `2`).
-local NF_MIN_NAME_LEN = 2;
-
-/// Maximum byte length of an integer width name (`i128`, `u128`: `4`).
-local NF_MAX_NAME_LEN = 4;
-
-/// ASCII `'0'` byte (`48`).
-local NF_ASCII_0 = 48;
-
-/// ASCII `'1'` byte (`49`).
-local NF_ASCII_1 = 49;
-
-/// ASCII `'9'` byte (`57`).
-local NF_ASCII_9 = 57;
-
-/// ASCII `'i'` byte (`105`).
-local NF_ASCII_LOWER_I = 105;
-
-/// ASCII `'u'` byte (`117`).
-local NF_ASCII_LOWER_U = 117;
-
-/// Decimal radix (`10`).
-local NF_DEC_BASE = 10;
-
-/// Bit width of packed ternary `t1_58` elements (`2`).
-local NF_TERNARY_BITS = 2;
-
-/// 4-bit IMMA integer width (`4`).
-local NF_BITS_4 = 4;
-
-/// 8-bit byte / register width (`8`).
-local NF_BITS_8 = 8;
-
-/// Rounding bias for ceiling bit-to-byte division (`7`).
-local NF_BYTE_ROUND_UP = 7;
-
-/// 16-bit register width (`16`).
-local NF_BITS_16 = 16;
-
-/// 32-bit register width (`32`).
-local NF_BITS_32 = 32;
-
-/// 64-bit register width (`64`).
-local NF_BITS_64 = 64;
-
-/// 128-bit maximum integer / register width (`128`).
-local NF_BITS_128 = 128;
-
-/// Float format tag for `f16` (`6`).
-local NF_FMT_F16 = 6;
-
-/// Float format tag for `bf16` (`7`).
-local NF_FMT_BF16 = 7;
-
-/// Float format tag for `f32` (`8`).
-local NF_FMT_F32 = 8;
-
-/// Float format tag for `fp8E4M3` (`9`).
-local NF_FMT_FP8_E4M3 = 9;
-
-/// Float format tag for `fp8E5M2` (`10`).
-local NF_FMT_FP8_E5M2 = 10;
-
-/// Float format tag for exponent-only scale carrier `e8m0` (`14`).
-local NF_FMT_E8M0 = 14;
+local K = {
+  #nf_min_name_len -> 2,
+  #nf_max_name_len -> 4,
+  #nf_ascii_0 -> 48,
+  #nf_ascii_1 -> 49,
+  #nf_ascii_9 -> 57,
+  #nf_ascii_lower_i -> 105,
+  #nf_ascii_lower_u -> 117,
+  #nf_dec_base -> 10,
+  #nf_ternary_bits -> 2,
+  #nf_bits_4 -> 4,
+  #nf_bits_8 -> 8,
+  #nf_byte_round_up -> 7,
+  #nf_bits_16 -> 16,
+  #nf_bits_32 -> 32,
+  #nf_bits_64 -> 64,
+  #nf_bits_128 -> 128,
+  #nf_fmt_f16 -> 6,
+  #nf_fmt_bf16 -> 7,
+  #nf_fmt_f32 -> 8,
+  #nf_fmt_fp8_e4m3 -> 9,
+  #nf_fmt_fp8_e5m2 -> 10,
+  #nf_fmt_e8m0 -> 14,
+};
 
 /// SIMD / vector lowering family for a fixed-width or sub-byte integer carrier.
 type IntSimdKind = #xnorPopcnt | #ternaryLut | #nibbleLut | #int8Dot | #nativeScalar | #widePair128;
@@ -126,36 +85,35 @@ local pow2_int(n: int) -> int = loop {
 /// Helper `parse_width_digits` for numeric family type checking.
 local parse_width_digits(s: Utf8String) -> int {
   n = s.byte_len;
-  if n < NF_MIN_NAME_LEN || n > NF_MAX_NAME_LEN { 0 } else {
+  if n < K[#nf_min_name_len] || n > K[#nf_max_name_len] { 0 } else {
     first_d = s.byte_at(1) else #outOfBounds -> 0;
-    if first_d < NF_ASCII_1 || first_d > NF_ASCII_9 { 0 } else {
+    if first_d < K[#nf_ascii_1] || first_d > K[#nf_ascii_9] { 0 } else {
       r = loop {
         initial i = 1;
         initial .acc = 0;
         initial .ok = true;
         while ok && i < n;
         b = s.byte_at(i) else #outOfBounds -> 0;
-        if b < NF_ASCII_0 || b > NF_ASCII_9 {
+        if b < K[#nf_ascii_0] || b > K[#nf_ascii_9] {
           ok' = false;
           acc' = 0;
         } else {
-          acc' = acc * NF_DEC_BASE + (b - NF_ASCII_0);
+          acc' = acc * K[#nf_dec_base] + (b - K[#nf_ascii_0]);
         };
         i' = i + 1;
       };
-      if r.ok && r.acc >= 1 && r.acc <= NF_BITS_128 then r.acc else 0
+      if r.ok && r.acc >= 1 && r.acc <= K[#nf_bits_128] then r.acc else 0
     }
   }
 }
 
 /// Parses `i<N>`, `u<N>` (`1 <= N <= 128`, no leading zeros) or `t1_58`.
 int_width_parse(raw: Utf8String) -> IntWidth | #none {
-  if raw == "t1_58" { #ternaryT158 } else if raw.byte_len < NF_MIN_NAME_LEN { #none } else {
+  if raw == "t1_58" { #ternaryT158 } else if raw.byte_len < K[#nf_min_name_len] { #none } else {
     lead = raw.byte_at(0) else #outOfBounds -> 0;
     n = parse_width_digits(raw);
-    if n == 0 { #none } else if lead == NF_ASCII_LOWER_I { #signed(n) } else if lead == NF_ASCII_LOWER_U {
-      #unsigned(n)
-    } else { #none }
+    if n == 0 { #none } else if lead == K[#nf_ascii_lower_i] { #signed(n) } else if lead
+      == K[#nf_ascii_lower_u] { #unsigned(n) } else { #none }
   }
 }
 
@@ -180,24 +138,25 @@ int_width_layout(w: IntWidth) -> IntLayoutMeta {
   (bit_width, signed, is_ternary) = match w {
     #signed(n) -> (n, true, false),
     #unsigned(n) -> (n, false, false),
-    #ternaryT158 -> (NF_TERNARY_BITS, true, true),
+    #ternaryT158 -> (K[#nf_ternary_bits], true, true),
   };
-  register_bits = if bit_width <= NF_BITS_8 then NF_BITS_8 else if bit_width
-    <= NF_BITS_16 then NF_BITS_16 else if bit_width <= NF_BITS_32 then NF_BITS_32 else if bit_width
-    <= NF_BITS_64 then NF_BITS_64 else NF_BITS_128;
-  is_sub_byte = bit_width < NF_BITS_8 || is_ternary;
+  register_bits = if bit_width <= K[#nf_bits_8] then K[#nf_bits_8] else if bit_width
+    <= K[#nf_bits_16] then K[#nf_bits_16] else if bit_width
+    <= K[#nf_bits_32] then K[#nf_bits_32] else if bit_width
+    <= K[#nf_bits_64] then K[#nf_bits_64] else K[#nf_bits_128];
+  is_sub_byte = bit_width < K[#nf_bits_8] || is_ternary;
   simd_kind = if is_ternary then #ternaryLut else if bit_width == 1 then #xnorPopcnt else if bit_width
-    < NF_BITS_8 then #nibbleLut else if bit_width == NF_BITS_8 then #int8Dot else if bit_width
-    <= NF_BITS_64 then #nativeScalar else #widePair128;
+    < K[#nf_bits_8] then #nibbleLut else if bit_width == K[#nf_bits_8] then #int8Dot else if bit_width
+    <= K[#nf_bits_64] then #nativeScalar else #widePair128;
   tensor_core_mma = if is_ternary then #none else if bit_width == 1 then #bmma1Bit else if bit_width
-    == NF_BITS_4 then #immaInt4 else if bit_width == NF_BITS_8 then #immaInt8 else #none;
+    == K[#nf_bits_4] then #immaInt4 else if bit_width == K[#nf_bits_8] then #immaInt8 else #none;
   IntLayoutMeta(
     width: w,
     bit_width:,
     signed:,
     is_ternary:,
     register_bits:,
-    alignment_bytes: register_bits div NF_BITS_8,
+    alignment_bytes: register_bits div K[#nf_bits_8],
     is_sub_byte:,
     storage_only: is_sub_byte,
     simd_kind:,
@@ -207,18 +166,18 @@ int_width_layout(w: IntWidth) -> IntLayoutMeta {
 
 /// Minimum packed byte count storing [count] contiguous elements of [w].
 int_width_packed_bytes(w: IntWidth, count: int) -> int {
-  bits = match w { #signed(n) -> n, #unsigned(n) -> n, #ternaryT158 -> NF_TERNARY_BITS };
-  (count * bits + NF_BYTE_ROUND_UP) div NF_BITS_8
+  bits = match w { #signed(n) -> n, #unsigned(n) -> n, #ternaryT158 -> K[#nf_ternary_bits] };
+  (count * bits + K[#nf_byte_round_up]) div K[#nf_bits_8]
 }
 
 /// Helper `is_fnuz_vs_standard_fp8_pair` for numeric family type checking.
 local is_fnuz_vs_standard_fp8_pair(a: FloatFormat, b: FloatFormat) -> bool {
   ta = float_format_tag(a);
   tb = float_format_tag(b);
-  ta == NF_FMT_F32 && (tb == NF_FMT_F16 || tb == NF_FMT_BF16)
-    || (ta == NF_FMT_F16 || ta == NF_FMT_BF16) && tb == NF_FMT_F32
-    || ta == NF_FMT_FP8_E5M2 && tb == NF_FMT_FP8_E4M3
-    || ta == NF_FMT_FP8_E4M3 && tb == NF_FMT_FP8_E5M2
+  ta == K[#nf_fmt_f32] && (tb == K[#nf_fmt_f16] || tb == K[#nf_fmt_bf16])
+    || (ta == K[#nf_fmt_f16] || ta == K[#nf_fmt_bf16]) && tb == K[#nf_fmt_f32]
+    || ta == K[#nf_fmt_fp8_e5m2] && tb == K[#nf_fmt_fp8_e4m3]
+    || ta == K[#nf_fmt_fp8_e4m3] && tb == K[#nf_fmt_fp8_e5m2]
 }
 
 /// Helper `is_lossless_widening` for numeric family type checking.
@@ -253,7 +212,7 @@ classify_float_conversion(
 promote_mixed_accumulator(lhs: FloatFormat, rhs: FloatFormat) -> #ok(FloatFormat) | #err(NumericFamilyError) {
   if is_fnuz_vs_standard_fp8_pair(lhs, rhs) {
     #err(#fnuzAliasingForbidden(lhs, rhs))
-  } else if float_format_tag(lhs) == NF_FMT_E8M0 || float_format_tag(rhs) == NF_FMT_E8M0 {
+  } else if float_format_tag(lhs) == K[#nf_fmt_e8m0] || float_format_tag(rhs) == K[#nf_fmt_e8m0] {
     #err(#storageOnlyScalarArith(#e8m0))
   } else {
     al = float_format_preferred_acc(lhs);
@@ -287,7 +246,7 @@ ad_tangent_format(fmt: FloatFormat) -> FloatFormat | #none = match fmt {
 };
 
 /// Returns `true` iff [fmt] admits physical units (`with units(...)`).
-physical_unit_compatible(fmt: FloatFormat) -> bool = float_format_tag(fmt) != NF_FMT_E8M0;
+physical_unit_compatible(fmt: FloatFormat) -> bool = float_format_tag(fmt) != K[#nf_fmt_e8m0];
 
 /// Returns the default `OverflowMode` for explicit casts into [fmt].
 default_overflow_mode(fmt: FloatFormat) -> OverflowMode = match fmt {

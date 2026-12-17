@@ -9,26 +9,16 @@
 
 import intern.unicode_case.{fold_scalars, utf8_decode_scalars};
 
-/// Mersenne prime modulus `$2^{61} - 1 = 2305843009213693951$`.
-///
-/// ## Returns
-/// The constant `2305843009213693951`. Mersenne prime modulus $2^{61} - 1$ for rolling polynomial hash.
-local ROLLING_MOD = 2305843009213693951;
-
-/// Fixed deterministic polynomial hash base.
-local ROLLING_BASE = 1029098259041555;
-
-/// Distinct out-of-bounds sentinel for right-hand sequence comparison (`-2`).
-local ROLLING_OOB_RHS = -2;
+local K = { #rolling_mod -> 2305843009213693951, #rolling_base -> 1029098259041555, #rolling_oob_rhs -> -2 };
 
 /// Returns the prime modulus for polynomial rolling hashes.
-rolling_mod() -> int = ROLLING_MOD;
+rolling_mod() -> int = K[#rolling_mod];
 
 /// Fixed polynomial hash base `0x0003_a7f5_9c2b_4d13` (`1029098259041555`).
 ///
 /// ## Returns
 /// The exact base constant matching `crates/zed-intern/src/rolling.rs`.
-rolling_base() -> int = ROLLING_BASE;
+rolling_base() -> int = K[#rolling_base];
 
 /// Computes `$(a + b) \bmod (2^{61} - 1)$` for reduced inputs `$0 \le a, b < M$`.
 ///
@@ -65,7 +55,7 @@ rolling_sub_mod(a: int, b: int) -> int = if a >= b then a - b else a + rolling_m
 ///
 /// ## Returns
 /// Exact modular product in `$[0, M - 1]$`.
-rolling_mul_mod(a: int, b: int) -> int = a * b mod ROLLING_MOD;
+rolling_mul_mod(a: int, b: int) -> int = a * b mod K[#rolling_mod];
 
 /// Encodes a Unicode scalar codepoint [cp] as a non-zero polynomial digit `cp + 1`.
 ///
@@ -245,7 +235,7 @@ local tails_eq(a: [int], sa: int, b: [int], sb: int) -> bool {
     loop k {
       initial .eq = true;
       while k < la && eq;
-      if (a[sa + k] else #outOfBounds -> -1) != (b[sb + k] else #outOfBounds -> ROLLING_OOB_RHS) {
+      if (a[sa + k] else #outOfBounds -> -1) != (b[sb + k] else #outOfBounds -> K[#rolling_oob_rhs]) {
         eq' = false;
       };
     }.eq
@@ -279,7 +269,7 @@ osa_distance_le_one(a: Utf8String, b: Utf8String) -> int | #none = if a == b { 0
       initial .pos = 0;
       initial same = true;
       while i < min_l && same;
-      if (sa[i] else #outOfBounds -> -1) == (sb[i] else #outOfBounds -> ROLLING_OOB_RHS) {
+      if (sa[i] else #outOfBounds -> -1) == (sb[i] else #outOfBounds -> K[#rolling_oob_rhs]) {
         pos' = i + 1;
       } else {
         same' = false;
@@ -291,7 +281,7 @@ osa_distance_le_one(a: Utf8String, b: Utf8String) -> int | #none = if a == b { 0
       1
     } else {
       ca = sa[p] else #outOfBounds -> -1;
-      cb = sb[p] else #outOfBounds -> ROLLING_OOB_RHS;
+      cb = sb[p] else #outOfBounds -> K[#rolling_oob_rhs];
       // Substitution: tails after p + 1 match.
       sub_ok = tails_eq(sa, p + 1, sb, p + 1);
       // Delete from a (sa[p+1] == cb and rest matches sb[p+1..]).
@@ -327,7 +317,7 @@ matches_folded(a: Utf8String, b: Utf8String) -> bool {
     loop i {
       initial .eq = true;
       while i < fa.len && eq;
-      if (fa[i] else #outOfBounds -> -1) != (fb[i] else #outOfBounds -> ROLLING_OOB_RHS) {
+      if (fa[i] else #outOfBounds -> -1) != (fb[i] else #outOfBounds -> K[#rolling_oob_rhs]) {
         eq' = false;
       };
     }.eq

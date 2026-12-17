@@ -18,32 +18,17 @@ import types.float_domain.{
   float_kind_eq,
 };
 
-/// Shift multiplier widening `bf16` raw bits to `f32` ($2^{16}$ = `65536`).
-local FDO_BF16_TO_F32_MUL = 65536;
-
-/// IEEE 754 `f64` significand bit count (`52`).
-local FDO_F64_FRAC_BITS = 52;
-
-/// IEEE 754 `f32` significand bit count (`23`).
-local FDO_F32_FRAC_BITS = 23;
-
-/// IEEE 754 `f64` exponent bias (`1023`).
-local FDO_F64_EXP_BIAS = 1023;
-
-/// IEEE 754 `f32` exponent bias (`127`).
-local FDO_F32_EXP_BIAS = 127;
-
-/// IEEE 754 `f64` significand scale ($2^{52}$ = `4503599627370496`).
-local FDO_F64_FRAC_SCALE = 4503599627370496;
-
-/// IEEE 754 `f32` significand scale ($2^{23}$ = `8388608`).
-local FDO_F32_FRAC_SCALE = 8388608;
-
-/// IEEE 754 `f64` exponent field cardinality ($2^{11}$ = `2048`).
-local FDO_F64_EXP_SIZE = 2048;
-
-/// IEEE 754 `f32` exponent field cardinality ($2^8$ = `256`).
-local FDO_F32_EXP_SIZE = 256;
+local K = {
+  #fdo_bf16_to_f32_mul -> 65536,
+  #fdo_f64_frac_bits -> 52,
+  #fdo_f32_frac_bits -> 23,
+  #fdo_f64_exp_bias -> 1023,
+  #fdo_f32_exp_bias -> 127,
+  #fdo_f64_frac_scale -> 4503599627370496,
+  #fdo_f32_frac_scale -> 8388608,
+  #fdo_f64_exp_size -> 2048,
+  #fdo_f32_exp_size -> 256,
+};
 
 /// Collected non-NaN key ranges and combined `may_nan` flag from a `FloatDomain` slice.
 ///
@@ -373,14 +358,14 @@ format_float_endpoint(kind: FloatKind, raw_bits: int) -> Utf8String {
     #f64 -> raw_bits,
     #f32 -> raw_bits,
     #f16 -> widen_f16_bits_to_f32(raw_bits),
-    #bf16 -> raw_bits * FDO_BF16_TO_F32_MUL,
+    #bf16 -> raw_bits * K[#fdo_bf16_to_f32_mul],
   };
   wide = match kind { #f64 -> true, #f32 -> false, #f16 -> false, #bf16 -> false };
-  frac_bits = if wide { FDO_F64_FRAC_BITS } else { FDO_F32_FRAC_BITS };
-  bias = if wide { FDO_F64_EXP_BIAS } else { FDO_F32_EXP_BIAS };
+  frac_bits = if wide { K[#fdo_f64_frac_bits] } else { K[#fdo_f32_frac_bits] };
+  bias = if wide { K[#fdo_f64_exp_bias] } else { K[#fdo_f32_exp_bias] };
   // `2^frac_bits` and the exponent-field size `2^exp_bits` (`11` bits for `f64`, `8` for `f32`).
-  frac_scale = if wide { FDO_F64_FRAC_SCALE } else { FDO_F32_FRAC_SCALE };
-  exp_size = if wide { FDO_F64_EXP_SIZE } else { FDO_F32_EXP_SIZE };
+  frac_scale = if wide { K[#fdo_f64_frac_scale] } else { K[#fdo_f32_frac_scale] };
+  exp_size = if wide { K[#fdo_f64_exp_size] } else { K[#fdo_f32_exp_size] };
   // Split the sign, biased exponent, and fraction fields.
   neg = bits div frac_scale div exp_size mod 2 == 1;
   biased_exp = bits div frac_scale mod exp_size;

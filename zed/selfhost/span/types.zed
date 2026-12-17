@@ -4,25 +4,15 @@
 //! Mirrors `crates/zed-span/src/lib.rs`. All identifier and span types are compact value records with zero
 //! external runtime dependencies and strictly $O(1)$ operations.
 
-/// Maximum 32-bit unsigned integer value ($2^{32} - 1 = 4294967295$).
-///
-/// Used as the sentinel value for [file_id_synthetic] and the upper bound for [SpanError] diagnostics.
-///
-/// ## Returns
-/// Exact integer `SPAN_U32_MAX` (`4294967295`). Maximum 32-bit unsigned integer (`SPAN_U32_MAX`).
-local SPAN_U32_MAX = 0xFFFF_FFFF;
-
-/// Decimal radix (`10`).
-local SPAN_DEC_BASE = 10;
-
-/// 4-bit nibble mask (`15`).
-local SPAN_NIBBLE_MASK = 15;
-
-/// ASCII `'0'` codepoint (`48`).
-local SPAN_ASCII_ZERO = 48;
+local K = {
+  #span_u32_max -> 0xFFFF_FFFF,
+  #span_dec_base -> 10,
+  #span_nibble_mask -> 15,
+  #span_ascii_zero -> 48,
+};
 
 /// Returns the maximum unsigned 32-bit span offset (`2^32 - 1`).
-u32_max() -> int = SPAN_U32_MAX;
+u32_max() -> int = K[#span_u32_max];
 
 /// Formats an arbitrary-precision signed integer as canonical base-10 decimal text.
 ///
@@ -42,8 +32,8 @@ span_int_to_dec(n: int) -> Utf8String {
       initial rem = n;
       initial .rev: [int] = [];
       while rem > 0;
-      rev' = rev.push(rem mod SPAN_DEC_BASE);
-      rem' = rem div SPAN_DEC_BASE;
+      rev' = rev.push(rem mod K[#span_dec_base]);
+      rem' = rem div K[#span_dec_base];
     }.rev;
     // Pop digits from most-significant to least-significant into UTF-8 text.
     loop {
@@ -51,8 +41,8 @@ span_int_to_dec(n: int) -> Utf8String {
       initial .out = "";
       while i >= 0;
       // Mask to `0..=15` and guard `< 10` so `from_codepoint` is statically total.
-      d = bitAnd(digits[i] else #outOfBounds -> 0, SPAN_NIBBLE_MASK);
-      ch = from_codepoint(if d < SPAN_DEC_BASE then SPAN_ASCII_ZERO + d else SPAN_ASCII_ZERO);
+      d = bitAnd(digits[i] else #outOfBounds -> 0, K[#span_nibble_mask]);
+      ch = from_codepoint(if d < K[#span_dec_base] then K[#span_ascii_zero] + d else K[#span_ascii_zero]);
       out' = out ++ ch;
       i' = i - 1;
     }.out
@@ -65,7 +55,6 @@ span_int_to_dec(n: int) -> Utf8String {
 /// [span.source.SourceMap], while `SPAN_U32_MAX` denotes compiler-synthetic locations.
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#fileId`.
 /// - [raw]: Unsigned 32-bit file index (`0..=SPAN_U32_MAX`).
 struct FileId { local _tag: #fileId = #fileId, raw: int }
 
@@ -76,7 +65,7 @@ struct FileId { local _tag: #fileId = #fileId, raw: int }
 ///
 /// ## Returns
 /// Normalized [FileId] whose [raw] field lies in `0..=SPAN_U32_MAX`.
-file_id_new(raw: int) -> FileId = FileId(raw: bitAnd(raw, SPAN_U32_MAX));
+file_id_new(raw: int) -> FileId = FileId(raw: bitAnd(raw, K[#span_u32_max]));
 
 /// Sentinel [FileId] for synthetic or compiler-generated source locations.
 ///
@@ -84,7 +73,7 @@ file_id_new(raw: int) -> FileId = FileId(raw: bitAnd(raw, SPAN_U32_MAX));
 ///
 /// ## Returns
 /// [FileId] with `raw == SPAN_U32_MAX`.
-file_id_synthetic() -> FileId = FileId(raw: SPAN_U32_MAX);
+file_id_synthetic() -> FileId = FileId(raw: K[#span_u32_max]);
 
 /// Returns the raw zero-based index for dense table indexing.
 ///
@@ -100,7 +89,7 @@ FileId.index -> int = this.raw;
 ///
 /// ## Returns
 /// `true` iff `this.raw == SPAN_U32_MAX`.
-FileId.is_synthetic -> bool = this.raw == SPAN_U32_MAX;
+FileId.is_synthetic -> bool = this.raw == K[#span_u32_max];
 
 /// Checks exact equality of two [FileId] values.
 ///
@@ -127,7 +116,6 @@ file_id_cmp(a: FileId, b: FileId) -> int = if a.raw < b.raw then -1 else if a.ra
 /// Mirrors `zed_span::BytePos(pub u32)`.
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#bytePos`.
 /// - [raw]: Unsigned 32-bit UTF-8 byte offset (`0..=SPAN_U32_MAX`).
 struct BytePos { local _tag: #bytePos = #bytePos, raw: int }
 
@@ -138,7 +126,7 @@ struct BytePos { local _tag: #bytePos = #bytePos, raw: int }
 ///
 /// ## Returns
 /// Normalized [BytePos] in `0..=SPAN_U32_MAX`.
-byte_pos_new(raw: int) -> BytePos = BytePos(raw: bitAnd(raw, SPAN_U32_MAX));
+byte_pos_new(raw: int) -> BytePos = BytePos(raw: bitAnd(raw, K[#span_u32_max]));
 
 /// Returns the default zero offset (`BytePos(0)`).
 ///
@@ -182,7 +170,6 @@ byte_pos_cmp(a: BytePos, b: BytePos) -> int = if a.raw < b.raw then -1 else if a
 /// constructed through the public API satisfies `start.raw <= end.raw`.
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#span`.
 /// - [file]: Source file identifier containing this span.
 /// - [start]: Inclusive start UTF-8 byte offset.
 /// - [end]: Exclusive end UTF-8 byte offset.
@@ -310,7 +297,6 @@ span_cmp(a: Span, b: Span) -> int {
 /// counts Unicode scalar values, raw bytes, or UTF-16 code units.
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#lineCol`.
 /// - [line]: One-based line number (`>= 1`).
 /// - [col]: One-based column offset from the start of the line (`>= 1`).
 struct LineCol { local _tag: #lineCol = #lineCol, line: int, col: int }

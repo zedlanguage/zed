@@ -5,29 +5,16 @@
 //! records in static UTF-8 `.rodata`, enabling zero-allocation `O(log R)` binary search per Unicode scalar
 //! without constructing per-call heap arrays.
 
-/// ASCII `'A'` byte (`65`).
-local UW_ASCII_UPPER_A = 65;
-
-/// Offset mapping uppercase `'A'..'F'` to `10..15` (`55`).
-local UW_HEX_UPPER_OFFSET = 55;
-
-/// ASCII `'0'` byte (`48`).
-local UW_ASCII_ZERO = 48;
-
-/// Hexadecimal radix (`16`).
-local UW_HEX_BASE = 16;
-
-/// Bytes per packed `(lo5, hi5)` hex range record (`10`).
-local UW_RECORD_BYTES = 10;
-
-/// Byte offset of `hi` hex5 field within a range record (`5`).
-local UW_HI_OFFSET = 5;
-
-/// First non-ASCII codepoint where zero-width / wide tables begin (`U+00AD` = `173`).
-local UW_FAST_ASCII_LIMIT = 173;
-
-/// Display cell width for East Asian Wide / Emoji characters (`2`).
-local UW_WIDE_CELLS = 2;
+local K = {
+  #uw_ascii_upper_a -> 65,
+  #uw_hex_upper_offset -> 55,
+  #uw_ascii_zero -> 48,
+  #uw_hex_base -> 16,
+  #uw_record_bytes -> 10,
+  #uw_hi_offset -> 5,
+  #uw_fast_ascii_limit -> 173,
+  #uw_wide_cells -> 2,
+};
 
 /// Unicode standard version from which the embedded width tables were generated.
 UNICODE_WIDTH_VERSION = "17.0.0";
@@ -109,8 +96,8 @@ local WIDE_HEX = "011000115F0231A0231B023290232A023E9023EC023F0023F0023F3023F302
 ///
 /// ## Returns
 /// Nibble value in `0..=15`.
-local hex_byte_val(b: int) -> int = if b >= UW_ASCII_UPPER_A then b - UW_HEX_UPPER_OFFSET else b
-  - UW_ASCII_ZERO;
+local hex_byte_val(b: int) -> int = if b >= K[#uw_ascii_upper_a] then b - K[#uw_hex_upper_offset] else b
+  - K[#uw_ascii_zero];
 
 /// Reads a 5-hex-digit big-endian Unicode scalar from [bs] starting at byte offset [off].
 ///
@@ -121,12 +108,12 @@ local hex_byte_val(b: int) -> int = if b >= UW_ASCII_UPPER_A then b - UW_HEX_UPP
 /// ## Returns
 /// Decoded Unicode scalar value in `0..=0x10FFFF`.
 local read_hex5(bs: Bytes, off: int) -> int {
-  b0 = hex_byte_val(bs[off] else #outOfBounds -> UW_ASCII_ZERO);
-  b1 = hex_byte_val(bs[off + 1] else #outOfBounds -> UW_ASCII_ZERO);
-  b2 = hex_byte_val(bs[off + 2] else #outOfBounds -> UW_ASCII_ZERO);
-  b3 = hex_byte_val(bs[off + 3] else #outOfBounds -> UW_ASCII_ZERO);
-  b4 = hex_byte_val(bs[off + 4] else #outOfBounds -> UW_ASCII_ZERO);
-  (((b0 * UW_HEX_BASE + b1) * UW_HEX_BASE + b2) * UW_HEX_BASE + b3) * UW_HEX_BASE + b4
+  b0 = hex_byte_val(bs[off] else #outOfBounds -> K[#uw_ascii_zero]);
+  b1 = hex_byte_val(bs[off + 1] else #outOfBounds -> K[#uw_ascii_zero]);
+  b2 = hex_byte_val(bs[off + 2] else #outOfBounds -> K[#uw_ascii_zero]);
+  b3 = hex_byte_val(bs[off + 3] else #outOfBounds -> K[#uw_ascii_zero]);
+  b4 = hex_byte_val(bs[off + 4] else #outOfBounds -> K[#uw_ascii_zero]);
+  (((b0 * K[#uw_hex_base] + b1) * K[#uw_hex_base] + b2) * K[#uw_hex_base] + b3) * K[#uw_hex_base] + b4
 }
 
 /// Binary-searches a packed 10-hex-char sorted `(lo, hi)` range table for scalar [cp].
@@ -139,16 +126,16 @@ local read_hex5(bs: Bytes, off: int) -> int {
 /// `true` iff [cp] falls inside any inclusive `[lo, hi]` range in [tbl].
 local hex_ranges_contain(tbl: Utf8String, cp: int) -> bool {
   bs = tbl.bytes();
-  count = bs.len div UW_RECORD_BYTES;
+  count = bs.len div K[#uw_record_bytes];
   loop {
     initial lo = 0;
     initial hi = count;
     initial .found = false;
     while lo < hi && !found;
     mid = lo + (hi - lo) div 2;
-    off = mid * UW_RECORD_BYTES;
+    off = mid * K[#uw_record_bytes];
     r_lo = read_hex5(bs, off);
-    r_hi = read_hex5(bs, off + UW_HI_OFFSET);
+    r_hi = read_hex5(bs, off + K[#uw_hi_offset]);
     if cp < r_lo {
       hi' = mid;
     } else if cp > r_hi {
@@ -172,8 +159,8 @@ local hex_ranges_contain(tbl: Utf8String, cp: int) -> bool {
 /// and format marks, `2` for East Asian Wide / Fullwidth / emoji, and `1` for other narrow scalars.
 display_cell_width(cp: int) -> int {
   // Fast path matching Rust `if cp < 0x00AD { return 1; }`: no scalar below U+00AD is in either table.
-  if cp < UW_FAST_ASCII_LIMIT { 1 } else if hex_ranges_contain(ZERO_WIDTH_HEX_1, cp)
+  if cp < K[#uw_fast_ascii_limit] { 1 } else if hex_ranges_contain(ZERO_WIDTH_HEX_1, cp)
     || hex_ranges_contain(ZERO_WIDTH_HEX_2, cp) { 0 } else if hex_ranges_contain(WIDE_HEX, cp) {
-    UW_WIDE_CELLS
+    K[#uw_wide_cells]
   } else { 1 }
 }

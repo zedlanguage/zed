@@ -7,32 +7,17 @@
 //! 64-bit integer arithmetic via tail-call eliminated descent so [facet_name_index_get] performs strictly
 //! zero heap allocations.
 
-/// Hash finalizer first right shift (`15`).
-local FNI_HASH_SHIFT_1 = 15;
-
-/// Hash finalizer second right shift (`12`).
-local FNI_HASH_SHIFT_2 = 12;
-
-/// Hash finalizer avalanche multiplier (`739982445`).
-local FNI_HASH_MIX_MUL = 739982445;
-
-/// 31-bit hash mask (`0x7FFF_FFFF` = `2147483647`).
-local FNI_HASH_MASK = 2147483647;
-
-/// FNV-1a 32-bit prime (`16777619`).
-local FNI_FNV_PRIME = 16777619;
-
-/// FNV-1a 32-bit offset basis (`2166136261`).
-local FNI_FNV_SEED = 2166136261;
-
-/// Minimum hash table capacity (`8`).
-local FNI_MIN_CAP = 8;
-
-/// Initial mask for empty 8-slot table (`7`).
-local FNI_MIN_MASK = 7;
-
-/// Table capacity doubling factor (`2`).
-local FNI_GROW_FACTOR = 2;
+local K = {
+  #fni_hash_shift_1 -> 15,
+  #fni_hash_shift_2 -> 12,
+  #fni_hash_mix_mul -> 739982445,
+  #fni_hash_mask -> 2147483647,
+  #fni_fnv_prime -> 16777619,
+  #fni_fnv_seed -> 2166136261,
+  #fni_min_cap -> 8,
+  #fni_min_mask -> 7,
+  #fni_grow_factor -> 2,
+};
 
 /// Power-of-2 open-addressed linear-probing index mapping exact UTF-8 names to dense array indices.
 ///
@@ -55,12 +40,12 @@ struct FacetNameIndex { keys: [Utf8String], slots: [int], mask: int }
 /// ## Returns
 /// Finalized 31-bit hash in `0..=2147483647`.
 local hash_bytes_step(s: Utf8String, pos: int, rem: int, h: int) -> int = if rem <= 0 {
-  h1 = bitXor(h, shr(h, FNI_HASH_SHIFT_1));
-  h2 = bitAnd(h1 * FNI_HASH_MIX_MUL, FNI_HASH_MASK);
-  bitXor(h2, shr(h2, FNI_HASH_SHIFT_2))
+  h1 = bitXor(h, shr(h, K[#fni_hash_shift_1]));
+  h2 = bitAnd(h1 * K[#fni_hash_mix_mul], K[#fni_hash_mask]);
+  bitXor(h2, shr(h2, K[#fni_hash_shift_2]))
 } else {
   b = s.byte_at(pos) else #outOfBounds -> 0;
-  next_h = bitAnd(bitXor(h, b) * FNI_FNV_PRIME, FNI_HASH_MASK);
+  next_h = bitAnd(bitXor(h, b) * K[#fni_fnv_prime], K[#fni_hash_mask]);
   hash_bytes_step(s, pos + 1, rem - 1, next_h)
 };
 
@@ -147,9 +132,9 @@ local zero_slots(n: int) -> [int] = loop i {
 /// ## Returns
 /// Power-of-two capacity (`>= 8`).
 local next_pow2_min8(n: int) -> int = loop {
-  initial .cap = FNI_MIN_CAP;
+  initial .cap = K[#fni_min_cap];
   while cap < n;
-  cap' = cap * FNI_GROW_FACTOR;
+  cap' = cap * K[#fni_grow_factor];
 }.cap;
 
 /// Finds the first empty bucket (`slots[slot] == 0`) by linear probing.
@@ -174,8 +159,8 @@ local find_free_slot(slots: [int], mask: int, slot: int, rem: int) -> int {
 /// Empty [FacetNameIndex].
 facet_name_index_empty() -> FacetNameIndex = FacetNameIndex(
   keys: [],
-  slots: zero_slots(FNI_MIN_CAP),
-  mask: FNI_MIN_MASK,
+  slots: zero_slots(K[#fni_min_cap]),
+  mask: K[#fni_min_mask],
 );
 
 /// Builds an `O(1)` lookup [FacetNameIndex] over [keys] in `O(N)` time.
@@ -186,13 +171,13 @@ facet_name_index_empty() -> FacetNameIndex = FacetNameIndex(
 /// ## Returns
 /// Populated [FacetNameIndex].
 facet_name_index_from_keys(keys: [Utf8String]) -> FacetNameIndex {
-  cap = next_pow2_min8(keys.len * FNI_GROW_FACTOR);
+  cap = next_pow2_min8(keys.len * K[#fni_grow_factor]);
   mask = cap - 1;
   slots = loop i {
     initial .cur = zero_slots(cap);
     while i < keys.len;
     k = keys[i] else #outOfBounds -> "";
-    h = hash_bytes_step(k, 0, k.byte_len, FNI_FNV_SEED);
+    h = hash_bytes_step(k, 0, k.byte_len, K[#fni_fnv_seed]);
     slot = find_free_slot(cur, mask, bitAnd(h, mask), cap);
     cur' = set_slot_rc1(cur, slot, i + 1);
   }.cur;
@@ -211,8 +196,8 @@ facet_name_index_from_keys(keys: [Utf8String]) -> FacetNameIndex {
 facet_name_index_push(ix: FacetNameIndex, key: Utf8String) -> FacetNameIndex {
   idx = ix.keys.len;
   next_keys = ix.keys.push(key);
-  if next_keys.len * FNI_GROW_FACTOR > ix.slots.len { facet_name_index_from_keys(next_keys) } else {
-    h = hash_bytes_step(key, 0, key.byte_len, FNI_FNV_SEED);
+  if next_keys.len * K[#fni_grow_factor] > ix.slots.len { facet_name_index_from_keys(next_keys) } else {
+    h = hash_bytes_step(key, 0, key.byte_len, K[#fni_fnv_seed]);
     slot = find_free_slot(ix.slots, ix.mask, bitAnd(h, ix.mask), ix.slots.len);
     FacetNameIndex(keys: next_keys, slots: set_slot_rc1(ix.slots, slot, idx + 1), mask: ix.mask)
   }
@@ -228,6 +213,6 @@ facet_name_index_push(ix: FacetNameIndex, key: Utf8String) -> FacetNameIndex {
 /// Zero-based index into `ix.keys`, or `#notFound` when absent.
 facet_name_index_get(ix: FacetNameIndex, query: Utf8String) -> int | #notFound {
   q_len = query.byte_len;
-  h = hash_bytes_step(query, 0, q_len, FNI_FNV_SEED);
+  h = hash_bytes_step(query, 0, q_len, K[#fni_fnv_seed]);
   probe_name_slot(ix.keys, ix.slots, ix.mask, query, q_len, bitAnd(h, ix.mask), ix.slots.len)
 }

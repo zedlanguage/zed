@@ -24,27 +24,19 @@ import resolve.export_hash_core.{HashWork, push_hw};
 
 import span.types.{span_synthetic};
 
-local TAG_BR_CMP = 0x01;
-
-local TAG_BR_FLOAT_CLASS = 0x02;
-
-local TAG_BR_MEASURE = 0x03;
-
-local TAG_MC_RANGE = 0x01;
-
-local TAG_MC_CMP = 0x02;
-
-local TAG_BR_RANGE = 0x04;
-
-local TAG_BR_UNKNOWN_WORD = 0x05;
-
-local TAG_ARROW_PLAIN = 0x83;
-
-local TAG_ARROW_UPPER = 0x86;
-
-local TAG_ATOM_FAMILY = 0x87;
-
-local TAG_SIDE_TABLES = 0x88;
+local K = {
+  #tag_br_cmp -> 0x01,
+  #tag_br_float_class -> 0x02,
+  #tag_br_measure -> 0x03,
+  #tag_mc_range -> 0x01,
+  #tag_mc_cmp -> 0x02,
+  #tag_br_range -> 0x04,
+  #tag_br_unknown_word -> 0x05,
+  #tag_arrow_plain -> 0x83,
+  #tag_arrow_upper -> 0x86,
+  #tag_atom_family -> 0x87,
+  #tag_side_tables -> 0x88,
+};
 
 /// Hashes a single `AstBracketRefineItem` inside a bracket refinement group.
 ///
@@ -61,34 +53,34 @@ local hash_bracket_item(item: AstBracketRefineItem, h: FramedHasher, work: [Hash
 ) = match item {
   #brCmp(c) -> {
     has_b = match c.binder { #none -> false, _ -> true };
-    h1 = h.write_tag(TAG_BR_CMP).write_bool(has_b).write_u8(refine_cmp_op_tag(c.op));
+    h1 = h.write_tag(K[#tag_br_cmp]).write_bool(has_b).write_u8(refine_cmp_op_tag(c.op));
     (h1, push_hw(work, #hwExpr(c.rhs)))
   },
-  #brFloatClass(fc) -> (h.write_tag(TAG_BR_FLOAT_CLASS).write_u8(float_class_tag(fc)), work),
+  #brFloatClass(fc) -> (h.write_tag(K[#tag_br_float_class]).write_u8(float_class_tag(fc)), work),
   #brMeasure(m) -> {
-    h0 = h.write_tag(TAG_BR_MEASURE).write_u8(refine_measure_tag(m.measure));
+    h0 = h.write_tag(K[#tag_br_measure]).write_u8(refine_measure_tag(m.measure));
     match m.constraint {
       #mcRange(r) -> {
-        h1 = h0.write_tag(TAG_MC_RANGE).write_u8(range_kind_tag(r.kind));
+        h1 = h0.write_tag(K[#tag_mc_range]).write_u8(range_kind_tag(r.kind));
         h2 = h1.write_bool(r.low >= 0).write_bool(r.high >= 0);
         w1: [HashWork] = if r.high >= 0 then push_hw(work, #hwExpr(r.high)) else work;
         w2: [HashWork] = if r.low >= 0 then push_hw(w1, #hwExpr(r.low)) else w1;
         (h2, w2)
       },
       #mcCmp(c) -> {
-        h1 = h0.write_tag(TAG_MC_CMP).write_u8(refine_cmp_op_tag(c.op));
+        h1 = h0.write_tag(K[#tag_mc_cmp]).write_u8(refine_cmp_op_tag(c.op));
         (h1, push_hw(work, #hwExpr(c.rhs)))
       },
     }
   },
   #brRange(r) -> {
-    h1 = h.write_tag(TAG_BR_RANGE).write_u8(range_kind_tag(r.kind));
+    h1 = h.write_tag(K[#tag_br_range]).write_u8(range_kind_tag(r.kind));
     h2 = h1.write_bool(r.low >= 0).write_bool(r.high >= 0);
     w1: [HashWork] = if r.high >= 0 then push_hw(work, #hwExpr(r.high)) else work;
     w2: [HashWork] = if r.low >= 0 then push_hw(w1, #hwExpr(r.low)) else w1;
     (h2, w2)
   },
-  #brUnknownWord(_) -> (h.write_tag(TAG_BR_UNKNOWN_WORD), work),
+  #brUnknownWord(_) -> (h.write_tag(K[#tag_br_unknown_word]), work),
 };
 
 /// Hashes optional bracket and `where` refinements on type [id] under prefix tag `0x88`.
@@ -109,7 +101,7 @@ hash_type_refines(arena: AstArena, id: int, h: FramedHasher, work: [HashWork]) -
   if !has_br && !has_wr { (h, work) } else {
     groups: [[AstBracketRefineItem]] = arena.type_bracket_map.get(id) else #notFound -> [];
     wrs: [AstTypeWhereRefine] = arena.type_where_map.get(id) else #notFound -> [];
-    h0 = h.write_tag(TAG_SIDE_TABLES).write_u64(groups.len);
+    h0 = h.write_tag(K[#tag_side_tables]).write_u64(groups.len);
     // Hash bracket refinement groups and items in forward order.
     br_st = loop gi {
       initial .ch = h0;
@@ -184,7 +176,7 @@ hash_type_side_tables_prefix(
   any_tuple = arena.any_tuple_types.contains(id);
   any_payload = arena.any_payload_atoms.contains(id);
   if !has_facets && !has_bounds && !has_grammar && !any_tuple && !any_payload { (h_ref, w_ref) } else {
-    h0 = h_ref.write_tag(TAG_ATOM_FAMILY).write_bool(any_tuple).write_bool(any_payload);
+    h0 = h_ref.write_tag(K[#tag_atom_family]).write_bool(any_tuple).write_bool(any_payload);
     h1 = match arena.type_grammar_map.get(id) {
       #notFound -> h0.write_bool(false),
       g -> h0.write_bool(true).write_str(interner_resolve_or_empty(interner, g)),
@@ -248,7 +240,7 @@ hash_arrow_type(
   upper = arena.arrow_upper_map.get(id) else #notFound -> -1;
   has_upper = arena.arrow_upper_map.contains(id);
   h0 = h
-    .write_tag(if has_upper then TAG_ARROW_UPPER else TAG_ARROW_PLAIN)
+    .write_tag(if has_upper then K[#tag_arrow_upper] else K[#tag_arrow_plain])
     .write_bool(partial)
     .write_u64(params.len);
   // Write parameter metadata in forward order.

@@ -4,32 +4,17 @@
 //! Mirrors the UTF-8 boundary and newline-normalization routines of `crates/zed-span/src/line_index.rs`. All
 //! boundary queries run in worst-case $O(1)$ time (at most 3 continuation-byte steps) and never trap.
 
-/// Maximum source byte length accepted by [span.source.SourceMap] and [span.line_index.line_index_try_new].
-///
-/// Equals $2^{32} - 2$ (`0xFFFF_FFFE`) so all 1-based EOF columns (`len + 1`) and 1-based line numbers
-/// (`<= len + 1`) fit in `u32` without saturating or aliasing.
-///
-/// ## Returns
-/// `4294967294` (`u32::MAX - 1`). Maximum non-aliasing `u32` source byte length (`0xFFFF_FFFE`).
-local UTF8_MAX_SOURCE_LEN = 0xFFFF_FFFE;
-
-/// UTF-8 continuation-byte prefix mask (`0b1100_0000` = `0xC0`).
-local UTF8_CONT_MASK = 0xC0;
-
-/// UTF-8 continuation-byte prefix tag (`0b1000_0000` = `0x80`).
-local UTF8_CONT_TAG = 0x80;
-
-/// ASCII line-feed byte (`'\n'`, `10`).
-local UTF8_ASCII_LF = 10;
-
-/// ASCII carriage-return byte (`'\r'`, `13`).
-local UTF8_ASCII_CR = 13;
-
-/// Byte length of a `\r\n` newline sequence (`2`).
-local UTF8_CRLF_LEN = 2;
+local K = {
+  #utf8_max_source_len -> 0xFFFF_FFFE,
+  #utf8_cont_mask -> 0xC0,
+  #utf8_cont_tag -> 0x80,
+  #utf8_ascii_lf -> 10,
+  #utf8_ascii_cr -> 13,
+  #utf8_crlf_len -> 2,
+};
 
 /// Returns the maximum supported UTF-8 source byte length.
-max_source_len() -> int = UTF8_MAX_SOURCE_LEN;
+max_source_len() -> int = K[#utf8_max_source_len];
 
 /// Returns `true` when [len] satisfies the non-aliasing `u32` source length contract.
 ///
@@ -59,7 +44,7 @@ clamp_byte_pos(idx: int, limit: int) -> int = if idx < 0 then 0 else if idx > li
 ///
 /// ## Returns
 /// `true` iff `(b & 0xC0) == 0x80`.
-is_utf8_cont_byte(b: int) -> bool = bitAnd(b, UTF8_CONT_MASK) == UTF8_CONT_TAG;
+is_utf8_cont_byte(b: int) -> bool = bitAnd(b, K[#utf8_cont_mask]) == K[#utf8_cont_tag];
 
 /// Returns `true` when [idx] lies on a UTF-8 character boundary of [text].
 ///
@@ -137,8 +122,8 @@ clamp_source_len(source: Utf8String, max_len: int) -> int {
   if max_len <= 0 { 0 } else if source.byte_len <= max_len { source.byte_len } else {
     len = floor_char_boundary(source, max_len);
     if len > 0
-      && (source.byte_at(len - 1) else #outOfBounds -> 0) == UTF8_ASCII_CR
-      && (source.byte_at(len) else #outOfBounds -> 0) == UTF8_ASCII_LF { len - 1 } else { len }
+      && (source.byte_at(len - 1) else #outOfBounds -> 0) == K[#utf8_ascii_cr]
+      && (source.byte_at(len) else #outOfBounds -> 0) == K[#utf8_ascii_lf] { len - 1 } else { len }
   }
 }
 
@@ -162,8 +147,8 @@ clamp_source_len_bytes(bs: Bytes, max_len: int) -> int {
       pos' = pos - 1;
     }.pos;
     if len > 0
-      && (bs.get(len - 1) else #outOfBounds -> 0) == UTF8_ASCII_CR
-      && (bs.get(len) else #outOfBounds -> 0) == UTF8_ASCII_LF { len - 1 } else { len }
+      && (bs.get(len - 1) else #outOfBounds -> 0) == K[#utf8_ascii_cr]
+      && (bs.get(len) else #outOfBounds -> 0) == K[#utf8_ascii_lf] { len - 1 } else { len }
   }
 }
 
@@ -189,7 +174,7 @@ local has_cr_byte(bs: Bytes) -> bool {
     initial .found = false;
     while i < n && !found;
     b = bs.get(i) else #outOfBounds -> 0;
-    found' = b == UTF8_ASCII_CR;
+    found' = b == K[#utf8_ascii_cr];
   }.found
 }
 
@@ -214,12 +199,12 @@ local normalize_crlf_alloc(bs: Bytes) -> Utf8String {
     initial .out = "";
     while i < n;
     b = bs.get(i) else #outOfBounds -> 0;
-    if b == UTF8_ASCII_CR {
+    if b == K[#utf8_ascii_cr] {
       // Slice `[seg_start, i)` in O(1) without copying the full buffer, then convert only that segment.
       seg = if i > seg_start { str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "" } else { "" };
       // Consume both bytes of `\r\n`, or just the lone `\r`.
-      next_is_lf = i + 1 < n && (bs.get(i + 1) else #outOfBounds -> 0) == UTF8_ASCII_LF;
-      next_i = if next_is_lf then i + UTF8_CRLF_LEN else i + 1;
+      next_is_lf = i + 1 < n && (bs.get(i + 1) else #outOfBounds -> 0) == K[#utf8_ascii_lf];
+      next_i = if next_is_lf then i + K[#utf8_crlf_len] else i + 1;
       out' = out ++ seg ++ "\n";
       seg_start' = next_i;
       i' = next_i;
@@ -238,7 +223,7 @@ local normalize_crlf_alloc(bs: Bytes) -> Utf8String {
 /// [NormalizedText].
 ///
 /// Mirrors `zed_span::normalize_newlines`. Fast path returns `[#borrowed]` whenever no `\r` byte is present,
-/// and slow path rewrites line endings in $O(N)$ time via [normalize_crlf_alloc] reusing the scanned `Bytes`.
+/// and slow path rewrites line endings in $O(N)$ time via `normalize_crlf_alloc` reusing the scanned `Bytes`.
 ///
 /// ## Params
 /// - [text]: Input UTF-8 string.

@@ -18,17 +18,14 @@ import resolve.export_hash_core.{AlphaScope, HashWork, alpha_push_scope, push_hw
 
 import span.types.{span_synthetic};
 
-local TAG_IFACE_FIELD = 0x01;
-
-local TAG_IFACE_IMPORT = 0x02;
-
-local TAG_IFACE_LAW = 0x03;
-
-local TAG_DECL_SPEC = 0x0C;
-
-local TAG_SPEC_LAW = 0x0D;
-
-local TAG_SPEC_ITEM = 0x0E;
+local K = {
+  #tag_iface_field -> 0x01,
+  #tag_iface_import -> 0x02,
+  #tag_iface_law -> 0x03,
+  #tag_decl_spec -> 0x0C,
+  #tag_spec_law -> 0x0D,
+  #tag_spec_item -> 0x0E,
+};
 
 /// Hashes `Decl::Interface` (`0x0C`) type parameters and members in Rust's exact reverse order.
 ///
@@ -52,7 +49,7 @@ local hash_interface_decl(
   h: FramedHasher,
   work: [HashWork],
 ) -> (AlphaScope, FramedHasher, [HashWork]) {
-  h0 = h.write_tag(TAG_DECL_SPEC);
+  h0 = h.write_tag(K[#tag_decl_spec]);
   h1 = if include_name then h0.write_str(interner_resolve_or_empty(interner, d.name)) else h0;
   ta0 = alpha_push_scope(ty_alpha);
   w0 = push_hw(work, #hwPopTypeScope);
@@ -68,17 +65,17 @@ local hash_interface_decl(
       else #outOfBounds -> #ifField(AstIfaceField(name: SymId(raw: 0), ty: -1, span: span_synthetic()));
     match m {
       #ifField(f) -> {
-        ch' = ch.write_tag(TAG_IFACE_FIELD).write_str(interner_resolve_or_empty(interner, f.name));
+        ch' = ch.write_tag(K[#tag_iface_field]).write_str(interner_resolve_or_empty(interner, f.name));
         cw' = push_hw(cw, #hwType(f.ty));
       },
       #ifImport(imp) -> {
-        ch0 = hash_sym_slice(imp.path, interner, ch.write_tag(TAG_IFACE_IMPORT));
+        ch0 = hash_sym_slice(imp.path, interner, ch.write_tag(K[#tag_iface_import]));
         r = hash_type_args(imp.args, interner, ch0, cw);
         ch' = r[0];
         cw' = r[1];
       },
       #ifLaw(lw) -> {
-        ch1 = ch.write_tag(TAG_IFACE_LAW).write_str(interner_resolve_or_empty(interner, lw.name));
+        ch1 = ch.write_tag(K[#tag_iface_law]).write_str(interner_resolve_or_empty(interner, lw.name));
         r = push_hash_law_body(arena, lw.params, lw.body, -1, ch1, cw);
         ch' = r[0];
         cw' = r[1];
@@ -112,14 +109,14 @@ hash_spec_decl(
 ) -> (AlphaScope, FramedHasher, [HashWork]) = match decl {
   #declInterface(d) -> hash_interface_decl(arena, d, include_name, interner, ty_alpha, h, work),
   #declLaw(d) -> {
-    h0 = h.write_tag(TAG_SPEC_LAW);
+    h0 = h.write_tag(K[#tag_spec_law]);
     h1 = if include_name { h0.write_str(interner_resolve_or_empty(interner, d.name)) } else { h0 };
     r = push_hash_law_body(arena, d.params, d.body, d.proof_expr, h1, work);
     (ty_alpha, r[0], r[1])
   },
   #declProof(d) -> {
     has_nm = match d.name { #none -> false, _ -> true };
-    h0 = h.write_tag(TAG_SPEC_ITEM).write_bool(has_nm);
+    h0 = h.write_tag(K[#tag_spec_item]).write_bool(has_nm);
     h1 = match d.name {
       #none -> h0,
       sym -> if include_name { h0.write_str(interner_resolve_or_empty(interner, sym)) } else { h0 },

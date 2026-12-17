@@ -19,23 +19,14 @@ import span.utf8.{
   max_source_len,
 };
 
-/// Log2 of the coarse block stride in bytes ($2^7 = 128$ bytes per block).
-local BLOCK_SHIFT = 7;
-
-/// Bitmask detecting 128-byte block boundaries (`idx & 127 == 0`).
-local BLOCK_MASK = 127;
-
-/// ASCII line-feed byte (`'\n'`, `10`).
-local ASCII_LF = 10;
-
-/// ASCII carriage-return byte (`'\r'`, `13`).
-local ASCII_CR = 13;
-
-/// Leading byte threshold for 4-byte UTF-8 sequences (astral planes, UTF-16 surrogate pairs, `0xF0`).
-local UTF8_4BYTE_LEAD = 0xF0;
-
-/// UTF-16 code-unit count for a supplementary-plane scalar (`2`).
-local UTF16_SURROGATE_UNITS = 2;
+local K = {
+  #block_shift -> 7,
+  #block_mask -> 127,
+  #ascii_lf -> 10,
+  #ascii_cr -> 13,
+  #utf8_4byte_lead -> 0xF0,
+  #utf16_surrogate_units -> 2,
+};
 
 /// Returns the smaller of two integers.
 ///
@@ -54,7 +45,6 @@ local min_int(a: int, b: int) -> int = if a <= b then a else b;
 /// allocation).
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#lineIndex`.
 /// - [line_starts]: Strictly increasing byte offsets of each 0-based line (`line_starts[0] == 0`).
 /// - [line_blocks]: For each 128-byte block `b`, `max { i : line_starts[i] <= b * 128 }`.
 /// - [cont_bytes]: Sorted byte offsets of UTF-8 continuation bytes (`(b & 0xC0) == 0x80`).
@@ -85,7 +75,7 @@ local build_cont_blocks(cont_bytes: [int], num_blocks: int) -> [int] {
       initial ci = 0;
       initial .cb: [int] = [];
       while b < num_blocks;
-      start_off = shl(b, BLOCK_SHIFT);
+      start_off = shl(b, K[#block_shift]);
       next_ci = loop {
         initial .k = ci;
         while k < c_len && (cont_bytes[k] else #outOfBounds -> start_off) < start_off;
@@ -127,7 +117,7 @@ line_index_try_new(source: Utf8String) -> LineIndex | SpanError {
 /// Constructed [LineIndex] with $O(1)$ lookup tables.
 line_index_from_bytes(bs: Bytes) -> LineIndex {
   clamped_len = clamp_source_len_bytes(bs, max_source_len());
-  num_blocks = shr(clamped_len, BLOCK_SHIFT) + 1;
+  num_blocks = shr(clamped_len, K[#block_shift]) + 1;
   // Single linear pass: record block directory entries, line starts, and UTF-8 cont bytes.
   scan = loop idx {
     initial .line_starts: [int] = [0];
@@ -136,10 +126,12 @@ line_index_from_bytes(bs: Bytes) -> LineIndex {
     while idx < clamped_len;
     byte = bs.get(idx) else #outOfBounds -> 0;
     // Invariant: before inspecting `bytes[idx]`, `line_starts` contains every start <= `idx`.
-    next_lb = if bitAnd(idx, BLOCK_MASK) == 0 { line_blocks.push(line_starts.len - 1) } else { line_blocks };
-    is_lf = byte == ASCII_LF;
-    is_bare_cr = byte == ASCII_CR
-      && (idx + 1 >= clamped_len || (bs.get(idx + 1) else #outOfBounds -> 0) != ASCII_LF);
+    next_lb = if bitAnd(idx, K[#block_mask]) == 0 { line_blocks.push(line_starts.len - 1) } else {
+      line_blocks
+    };
+    is_lf = byte == K[#ascii_lf];
+    is_bare_cr = byte == K[#ascii_cr]
+      && (idx + 1 >= clamped_len || (bs.get(idx + 1) else #outOfBounds -> 0) != K[#ascii_lf]);
     if is_lf || is_bare_cr {
       line_starts' = line_starts.push(idx + 1);
       line_blocks' = next_lb;
@@ -282,7 +274,7 @@ local partition_point_lt(arr: [int], lo: int, hi: int, target: int) -> int {
 /// ## Returns
 /// Zero-based line index containing [clamped].
 local line_index_of(idx: LineIndex, clamped: int) -> int {
-  block = shr(clamped, BLOCK_SHIFT);
+  block = shr(clamped, K[#block_shift]);
   lo = idx.line_blocks[block] else #outOfBounds -> 0;
   hi = if block + 1 < idx.line_blocks.len {
     min_int((idx.line_blocks[block + 1] else #outOfBounds -> 0) + 1, idx.line_starts.len)
@@ -304,7 +296,7 @@ local line_index_of(idx: LineIndex, clamped: int) -> int {
 /// ## Returns
 /// Count of UTF-8 continuation bytes strictly preceding [pos].
 local count_cont_below(idx: LineIndex, pos: int) -> int {
-  block = shr(pos, BLOCK_SHIFT);
+  block = shr(pos, K[#block_shift]);
   lo = idx.cont_blocks[block] else #outOfBounds -> 0;
   hi = if block + 1 < idx.cont_blocks.len {
     idx.cont_blocks[block + 1] else #outOfBounds -> idx.cont_bytes.len
@@ -415,7 +407,8 @@ LineIndex.line_col_utf16(source: Utf8String, offset: BytePos) -> LineCol {
     while i < snapped;
     b = source.byte_at(i) else #outOfBounds -> 0;
     // Skip continuation bytes; 4-byte supplementary lead bytes (`>= 0xF0`) contribute 2 units.
-    step = if is_utf8_cont_byte(b) then 0 else if b >= UTF8_4BYTE_LEAD then UTF16_SURROGATE_UNITS else 1;
+    step = if is_utf8_cont_byte(b) then 0 else if b
+      >= K[#utf8_4byte_lead] then K[#utf16_surrogate_units] else 1;
     acc' = acc + step;
     i' = i + 1;
   }.acc;
@@ -447,7 +440,8 @@ LineIndex.line_col_utf16_bytes(raw_bytes: Bytes, offset: BytePos) -> LineCol {
     initial .acc = 0;
     while i < snapped;
     b = raw_bytes.get(i) else #outOfBounds -> 0;
-    step = if is_utf8_cont_byte(b) then 0 else if b >= UTF8_4BYTE_LEAD then UTF16_SURROGATE_UNITS else 1;
+    step = if is_utf8_cont_byte(b) then 0 else if b
+      >= K[#utf8_4byte_lead] then K[#utf16_surrogate_units] else 1;
     acc' = acc + step;
     i' = i + 1;
   }.acc;
@@ -481,10 +475,10 @@ LineIndex.line_byte_range(source: Utf8String, line: int) -> (int, int) | #none {
     valid_utf8 = in_bounds && is_char_boundary(source, start) && is_char_boundary(source, raw_end);
     if !valid_utf8 { #none } else {
       // Strip at most one trailing `\n` (`10`) and then at most one trailing `\r` (`13`).
-      no_lf = if raw_end > start && (source.byte_at(raw_end - 1) else #outOfBounds -> 0) == ASCII_LF {
+      no_lf = if raw_end > start && (source.byte_at(raw_end - 1) else #outOfBounds -> 0) == K[#ascii_lf] {
         raw_end - 1
       } else { raw_end };
-      trimmed = if no_lf > start && (source.byte_at(no_lf - 1) else #outOfBounds -> 0) == ASCII_CR {
+      trimmed = if no_lf > start && (source.byte_at(no_lf - 1) else #outOfBounds -> 0) == K[#ascii_cr] {
         no_lf - 1
       } else { no_lf };
       (start, trimmed)

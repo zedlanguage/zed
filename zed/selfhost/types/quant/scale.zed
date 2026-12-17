@@ -10,44 +10,21 @@ import types.core_rt.fmt_num.{int_to_str};
 
 import types.quant.error.{strip_leading_hash};
 
-/// Scale carrier discriminant for `#f16` (`2`).
-local SC_DISC_F16 = 2;
-
-/// Scale carrier discriminant for `#bf16` (`3`).
-local SC_DISC_BF16 = 3;
-
-/// Scale carrier discriminant for `#e8m0` (`4`).
-local SC_DISC_E8M0 = 4;
-
-/// Scale carrier discriminant for `#fp8E4M3` (`5`).
-local SC_DISC_FP8_E4M3 = 5;
-
-/// Scale carrier discriminant for `#fp8E5M2` (`6`).
-local SC_DISC_FP8_E5M2 = 6;
-
-/// 8-bit scale carrier width (`8`).
-local SC_BITS_8 = 8;
-
-/// 16-bit scale carrier width (`16`).
-local SC_BITS_16 = 16;
-
-/// 32-bit scale carrier width (`32`).
-local SC_BITS_32 = 32;
-
-/// 64-bit scale carrier width (`64`).
-local SC_BITS_64 = 64;
-
-/// Scale scheme hash variant tag for `#perGroup` (`2`).
-local SC_SCHEME_PER_GROUP = 2;
-
-/// Scale scheme hash variant tag for `#perBlock` (`3`).
-local SC_SCHEME_PER_BLOCK = 3;
-
-/// Scale scheme hash variant tag for `#mxfpBlock` (`4`).
-local SC_SCHEME_MXFP_BLOCK = 4;
-
-/// Scale scheme hash variant tag for `#doubleQuant` (`5`).
-local SC_SCHEME_DOUBLE_QUANT = 5;
+local K = {
+  #sc_disc_f16 -> 2,
+  #sc_disc_bf16 -> 3,
+  #sc_disc_e8m0 -> 4,
+  #sc_disc_fp8_e4m3 -> 5,
+  #sc_disc_fp8_e5m2 -> 6,
+  #sc_bits_8 -> 8,
+  #sc_bits_16 -> 16,
+  #sc_bits_32 -> 32,
+  #sc_bits_64 -> 64,
+  #sc_scheme_per_group -> 2,
+  #sc_scheme_per_block -> 3,
+  #sc_scheme_mxfp_block -> 4,
+  #sc_scheme_double_quant -> 5,
+};
 
 /// Numeric carrier storing quantization block/channel/tensor scales.
 ///
@@ -101,11 +78,11 @@ scale_carrier_disc(c: ScaleCarrier) -> int {
   match c {
     #f64 -> 0,
     #f32 -> 1,
-    #f16 -> SC_DISC_F16,
-    #bf16 -> SC_DISC_BF16,
-    #e8m0 -> SC_DISC_E8M0,
-    #fp8E4M3 -> SC_DISC_FP8_E4M3,
-    #fp8E5M2 -> SC_DISC_FP8_E5M2,
+    #f16 -> K[#sc_disc_f16],
+    #bf16 -> K[#sc_disc_bf16],
+    #e8m0 -> K[#sc_disc_e8m0],
+    #fp8E4M3 -> K[#sc_disc_fp8_e4m3],
+    #fp8E5M2 -> K[#sc_disc_fp8_e5m2],
   }
 }
 
@@ -147,13 +124,13 @@ scale_carrier_parse(raw: Utf8String) -> ScaleCarrier | #none {
 /// Storage bit width (`64`, `32`, `16`, or `8`).
 scale_carrier_bits(c: ScaleCarrier) -> int {
   match c {
-    #f64 -> SC_BITS_64,
-    #f32 -> SC_BITS_32,
-    #f16 -> SC_BITS_16,
-    #bf16 -> SC_BITS_16,
-    #e8m0 -> SC_BITS_8,
-    #fp8E4M3 -> SC_BITS_8,
-    #fp8E5M2 -> SC_BITS_8,
+    #f64 -> K[#sc_bits_64],
+    #f32 -> K[#sc_bits_32],
+    #f16 -> K[#sc_bits_16],
+    #bf16 -> K[#sc_bits_16],
+    #e8m0 -> K[#sc_bits_8],
+    #fp8E4M3 -> K[#sc_bits_8],
+    #fp8E5M2 -> K[#sc_bits_8],
   }
 }
 
@@ -249,25 +226,28 @@ quant_scale_write_hash(s: QuantScale, h: FramedHasher) -> FramedHasher {
     #perChannel(axis, st, zp) -> {
       // Tag 2: axis (u32), scale_type (u8), zero_point (u8).
       h.write_variant(
-        SC_SCHEME_PER_GROUP,
+        K[#sc_scheme_per_group],
         hh -> { hh.write_u32(axis).write_u8(scale_carrier_disc(st)).write_u8(zero_point_mode_disc(zp)) },
       )
     },
     #group(size, st, zp) -> {
       // Tag 3: size (u32), scale_type (u8), zero_point (u8).
       h.write_variant(
-        SC_SCHEME_PER_BLOCK,
+        K[#sc_scheme_per_block],
         hh -> { hh.write_u32(size).write_u8(scale_carrier_disc(st)).write_u8(zero_point_mode_disc(zp)) },
       )
     },
     #mx(block_size, st) -> {
       // Tag 4: block_size (u32), scale_type (u8).
-      h.write_variant(SC_SCHEME_MXFP_BLOCK, hh -> hh.write_u32(block_size).write_u8(scale_carrier_disc(st)))
+      h.write_variant(
+        K[#sc_scheme_mxfp_block],
+        hh -> hh.write_u32(block_size).write_u8(scale_carrier_disc(st)),
+      )
     },
     #nvFp4(block_size, st, ot) -> {
       // Tag 5: block_size (u32), scale_type (u8), outer_type (u8).
       h.write_variant(
-        SC_SCHEME_DOUBLE_QUANT,
+        K[#sc_scheme_double_quant],
         hh -> { hh.write_u32(block_size).write_u8(scale_carrier_disc(st)).write_u8(scale_carrier_disc(ot)) },
       )
     },

@@ -113,11 +113,7 @@ unwrap_decl_annots(ast: AstArena, id: DeclId) -> ([Annot], DeclId) {
   (st.annots, st.cur)
 }
 
-/// ASCII underscore (`'_'`).
-local ASCII_UNDERSCORE = 95;
-
-/// ASCII double quote (`'"'`).
-local ASCII_QUOTE = 34;
+local K = { #ascii_underscore -> 95, #ascii_quote -> 34 };
 
 /// Removes ASCII underscore digit separators from integer literal text [s].
 ///
@@ -132,7 +128,7 @@ strip_underscores(s: Utf8String) -> Utf8String {
     initial .acc: [Utf8String] = [];
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
-    acc' = if b == ASCII_UNDERSCORE then acc else acc.push(from_codepoint(b));
+    acc' = if b == K[#ascii_underscore] then acc else acc.push(from_codepoint(b));
   }.acc;
   join_balanced(parts)
 }
@@ -142,12 +138,12 @@ local trim_quotes(s: Utf8String) -> Utf8String {
   bs = s.bytes();
   lo = loop {
     initial .p = 0;
-    while p < bs.len && (bs[p] else #outOfBounds -> 0) == ASCII_QUOTE;
+    while p < bs.len && (bs[p] else #outOfBounds -> 0) == K[#ascii_quote];
     p' = p + 1;
   }.p;
   hi = loop {
     initial .q = bs.len;
-    while q > lo && (bs[q - 1] else #outOfBounds -> 0) == ASCII_QUOTE;
+    while q > lo && (bs[q - 1] else #outOfBounds -> 0) == K[#ascii_quote];
     q' = q - 1;
   }.q;
   if lo == 0 && hi == bs.len then s else bytes_text(bs, lo, hi)

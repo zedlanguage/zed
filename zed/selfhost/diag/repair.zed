@@ -12,20 +12,13 @@ import span.utf8.{is_char_boundary};
 
 import diag.text_util.{str_cmp_bytes, str_trim};
 
-/// Repair safety rank for `#localControlOrFallback` (`2`).
-local SAFETY_RANK_LOCAL_FALLBACK = 2;
-
-/// Repair safety rank for `#apiChanging` (`3`).
-local SAFETY_RANK_API_CHANGING = 3;
-
-/// Repair safety rank for `#capabilityOrTargetChanging` (`4`).
-local SAFETY_RANK_CAP_TARGET = 4;
-
-/// Repair safety rank for `#precisionOrOrderRelaxing` (`5`).
-local SAFETY_RANK_PRECISION = 5;
-
-/// Repair safety rank for `#proofWaiver` (`6`).
-local SAFETY_RANK_PROOF_WAIVER = 6;
+local K = {
+  #safety_rank_local_fallback -> 2,
+  #safety_rank_api_changing -> 3,
+  #safety_rank_cap_target -> 4,
+  #safety_rank_precision -> 5,
+  #safety_rank_proof_waiver -> 6,
+};
 
 /// Closed 7-variant semantic safety classification for verified surface repairs (`design/04-07 §4.3`).
 ///
@@ -108,11 +101,11 @@ repair_safety_all() -> [RepairSafety] = [
 repair_safety_rank(s: RepairSafety) -> int = match s {
   #formatOnly -> 0,
   #behaviorPreserving -> 1,
-  #localControlOrFallback -> SAFETY_RANK_LOCAL_FALLBACK,
-  #apiChanging -> SAFETY_RANK_API_CHANGING,
-  #capabilityOrTargetChanging -> SAFETY_RANK_CAP_TARGET,
-  #precisionOrOrderRelaxing -> SAFETY_RANK_PRECISION,
-  #proofWaiver -> SAFETY_RANK_PROOF_WAIVER,
+  #localControlOrFallback -> K[#safety_rank_local_fallback],
+  #apiChanging -> K[#safety_rank_api_changing],
+  #capabilityOrTargetChanging -> K[#safety_rank_cap_target],
+  #precisionOrOrderRelaxing -> K[#safety_rank_precision],
+  #proofWaiver -> K[#safety_rank_proof_waiver],
 };
 
 /// Returns `true` when [a] is at most as invasive as [b] (`a <= b`).

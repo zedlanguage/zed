@@ -36,19 +36,15 @@ import resolve.manifest_model.{
 
 import span.types.{Span};
 
-local MP_DQUOTE = 34;
-
-local MP_COMMA = 44;
-
-local MP_DOT = 46;
-
-local MP_COLON = 58;
-
-local MP_SEMI = 59;
-
-local MP_EQ = 61;
-
-local MP_TRIPLE_MIN_LEN = 6;
+local K = {
+  #mp_dquote -> 34,
+  #mp_comma -> 44,
+  #mp_dot -> 46,
+  #mp_colon -> 58,
+  #mp_semi -> 59,
+  #mp_eq -> 61,
+  #mp_triple_min_len -> 6,
+};
 
 /// Structured error returned when validating a dotted unit path (`a.b.c`).
 ///
@@ -105,7 +101,7 @@ grants_parse_error_display(err: GrantsParseError) -> Utf8String = match err {
 parse_dotted_name(raw: Utf8String) -> #pathOk([Utf8String]) | #pathErr(PathParseError) {
   trimmed = str_trim(raw);
   if trimmed.byte_len == 0 { #pathErr(#pathErrEmpty) } else {
-    parts = str_split_byte(trimmed, MP_DOT);
+    parts = str_split_byte(trimmed, K[#mp_dot]);
     res = loop i {
       initial .segs: [Utf8String] = [];
       initial .has_err = false;
@@ -132,7 +128,7 @@ parse_dotted_name(raw: Utf8String) -> #pathOk([Utf8String]) | #pathErr(PathParse
 /// ## Returns
 /// `#grantsOk([GrantEntry])` or `#grantsErr(GrantsParseError)`.
 parse_grants_str(input: Utf8String, span: Span) -> #grantsOk([GrantEntry]) | #grantsErr(GrantsParseError) {
-  raw_entries = str_split_byte(input, MP_SEMI);
+  raw_entries = str_split_byte(input, K[#mp_semi]);
   res = loop i {
     initial .entries: [GrantEntry] = [];
     initial .has_err = false;
@@ -140,7 +136,7 @@ parse_grants_str(input: Utf8String, span: Span) -> #grantsOk([GrantEntry]) | #gr
     while i < raw_entries.len && !has_err;
     entry = str_trim(raw_entries[i] else #outOfBounds -> "");
     if entry.byte_len > 0 {
-      match str_split_once_byte(entry, MP_COLON) {
+      match str_split_once_byte(entry, K[#mp_colon]) {
         #none -> {
           has_err' = true;
           err' = #grantsErrMissingColon(entry);
@@ -154,7 +150,7 @@ parse_grants_str(input: Utf8String, span: Span) -> #grantsOk([GrantEntry]) | #gr
               err' = #grantsErrPath(pe);
             },
             #pathOk(target) -> {
-              toks = str_split_byte(rhs, MP_COMMA);
+              toks = str_split_byte(rhs, K[#mp_comma]);
               parsed_caps = loop j {
                 initial .cs: [Capability] = [];
                 initial .c_bad = false;
@@ -200,7 +196,7 @@ parse_options_str(input: Utf8String) -> #optsOk([Utf8String]) | #optsErr(Utf8Str
   input,
 ).byte_len
   == 0 { #optsOk([]) } else {
-  parts = str_split_byte(input, MP_COMMA);
+  parts = str_split_byte(input, K[#mp_comma]);
   res = loop i {
     initial .out: [Utf8String] = [];
     initial seen: Set(Utf8String) = Set();
@@ -231,7 +227,7 @@ parse_options_str(input: Utf8String) -> #optsOk([Utf8String]) | #optsErr(Utf8Str
 /// ## Returns
 /// `#libsOk([LibraryEntry])` or `#libsErr(Utf8String)`.
 parse_libraries_str(input: Utf8String, span: Span) -> #libsOk([LibraryEntry]) | #libsErr(Utf8String) {
-  raw_entries = str_split_byte(input, MP_SEMI);
+  raw_entries = str_split_byte(input, K[#mp_semi]);
   res = loop i {
     initial .entries: [LibraryEntry] = [];
     initial seen_libs: Set(Utf8String) = Set();
@@ -240,7 +236,7 @@ parse_libraries_str(input: Utf8String, span: Span) -> #libsOk([LibraryEntry]) | 
     while i < raw_entries.len && !has_err;
     entry = str_trim(raw_entries[i] else #outOfBounds -> "");
     if entry.byte_len > 0 {
-      match str_split_once_byte(entry, MP_COLON) {
+      match str_split_once_byte(entry, K[#mp_colon]) {
         #none -> {
           has_err' = true;
           msg' = "missing `:` in library entry `" ++ entry ++ "`";
@@ -259,14 +255,14 @@ parse_libraries_str(input: Utf8String, span: Span) -> #libsOk([LibraryEntry]) | 
             msg' = "duplicate library `" ++ lib_name ++ "`";
           } else {
             seen_libs' = seen_libs.insert(lib_name);
-            pairs = str_split_byte(rhs, MP_COMMA);
+            pairs = str_split_byte(rhs, K[#mp_comma]);
             tp = loop j {
               initial .targets: Map(Utf8String, Utf8String) = Map();
               initial .t_err = false;
               initial .t_msg = "";
               while j < pairs.len && !t_err;
               p = str_trim(pairs[j] else #outOfBounds -> "");
-              match str_split_once_byte(p, MP_EQ) {
+              match str_split_once_byte(p, K[#mp_eq]) {
                 #none -> {
                   t_err' = true;
                   t_msg' = "missing `=` in target mapping `" ++ p ++ "`";
@@ -308,12 +304,12 @@ parse_libraries_str(input: Utf8String, span: Span) -> #libsOk([LibraryEntry]) | 
 /// ## Returns
 /// `#strOk(Utf8String)` or `#strErr(Utf8String)`.
 unescape_zed_string(raw: Utf8String) -> #strOk(Utf8String) | #strErr(Utf8String) {
-  is_triple = raw.byte_len >= MP_TRIPLE_MIN_LEN
+  is_triple = raw.byte_len >= K[#mp_triple_min_len]
     && match str_strip_prefix(raw, "\"\"\"") { #none -> false, _ -> true }
     && match str_strip_suffix(raw, "\"\"\"") { #none -> false, _ -> true };
   is_quoted = raw.byte_len >= 2
-    && str_byte(raw, 0) == MP_DQUOTE
-    && str_byte(raw, raw.byte_len - 1) == MP_DQUOTE;
+    && str_byte(raw, 0) == K[#mp_dquote]
+    && str_byte(raw, raw.byte_len - 1) == K[#mp_dquote];
   if !is_triple && !is_quoted { #strErr("malformed string literal `" ++ raw ++ "`") } else {
     match decode_string_literal(raw) {
       #none -> #strErr("unterminated escape sequence in string literal"),

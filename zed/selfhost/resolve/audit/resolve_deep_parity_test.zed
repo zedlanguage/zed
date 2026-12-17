@@ -52,14 +52,7 @@ import span.types.{BytePos, FileId, Span};
 /// Helper constructing a small synthetic span at byte offset [lo].
 local sp(lo: int) -> Span = Span(file: FileId(raw: 0), start: BytePos(raw: lo), end: BytePos(raw: lo + 1));
 
-/// Expected overload count in RC=1 chain append test.
-local TEST_OVERLOAD_COUNT = 64;
-
-/// Expected scope definition count in RC=1 scope append test.
-local TEST_SCOPE_DEF_COUNT = 64;
-
-/// Expected unit import count in RC=1 unit-graph import test.
-local TEST_UNIT_IMPORT_COUNT = 64;
+local K = { #test_overload_count -> 64, #test_scope_def_count -> 64, #test_unit_import_count -> 64 };
 
 /// Verifies lexical scope shadowing, restoration on exit, and RC=1 multi-def allocation.
 test_lexical_shadowing_and_scope_unwind() -> bool {
@@ -112,7 +105,7 @@ test_overload_and_ufcs_resolution() -> bool {
     initial .ov = ov0;
     initial .cur_id = lid;
     initial .cur_len = l0;
-    while i < TEST_OVERLOAD_COUNT - 1;
+    while i < K[#test_overload_count] - 1;
     step = overload_append_or_fork(ov, cur_id, cur_len, DefId(raw: i + 1));
     ov' = step[0];
     cur_id' = step[1];
@@ -132,8 +125,8 @@ test_overload_and_ufcs_resolution() -> bool {
   ufcs = env_lookup_ufcs(env3, sym_m);
   k_fn: DefKind = #dkFunc;
   k_val: DefKind = #dkValue;
-  built.cur_len == TEST_OVERLOAD_COUNT
-    && sl.len == TEST_OVERLOAD_COUNT
+  built.cur_len == K[#test_overload_count]
+    && sl.len == K[#test_overload_count]
     && ufcs.len == 1
     && def_kind_is_overloadable(k_fn)
     && !def_kind_is_overloadable(k_val)
@@ -211,7 +204,7 @@ test_unit_graph_cycles_and_rc1_imports() -> bool {
   (g0, u0) = unit_graph_add_unit(unit_graph_new(), [sym_a]);
   g_done = loop i {
     initial .g = g0;
-    while i < TEST_UNIT_IMPORT_COUNT;
+    while i < K[#test_unit_import_count];
     g' = unit_graph_add_import(g, u0, ImportSpec(path: [sym_b], target: #impUnit(-1), pin: -1, span: sp(i)));
   }.g;
   has_cyc && rep.len == 1 && g_done.units.len == 1
@@ -243,7 +236,7 @@ test_scope_stack_pins_and_bulk_defs() -> bool {
   };
   env3 = loop i {
     initial .e = env2;
-    while i < TEST_SCOPE_DEF_COUNT;
+    while i < K[#test_scope_def_count];
     e' = match env_define_value(e, SymId(raw: 100 + i), #dkValue, #visPublic, sp(i), true, false) {
       #defOk(ne, _) -> ne,
       #defErr(ne, _) -> ne,
@@ -255,7 +248,7 @@ test_scope_stack_pins_and_bulk_defs() -> bool {
     && unb_ok
     && st2.frames.len == 1
     && pin_err_cnt == 1
-    && env3.defs.len >= TEST_SCOPE_DEF_COUNT
+    && env3.defs.len >= K[#test_scope_def_count]
     && sug[1].len >= 1
 }
 

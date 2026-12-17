@@ -12,35 +12,23 @@ import resolve.deps.text.{is_ascii_alnum, is_ascii_alpha, is_ascii_digit, is_asc
 
 import span.types.{BytePos, FileId, Span, span_new};
 
-local ML_LF = 10;
-
-local ML_DQUOTE = 34;
-
-local ML_LPAREN = 40;
-
-local ML_RPAREN = 41;
-
-local ML_STAR = 42;
-
-local ML_COMMA = 44;
-
-local ML_DOT = 46;
-
-local ML_SLASH = 47;
-
-local ML_COLON = 58;
-
-local ML_SEMI = 59;
-
-local ML_EQ = 61;
-
-local ML_BACKSLASH = 92;
-
-local ML_UNDERSCORE = 95;
-
-local ML_LBRACE = 123;
-
-local ML_RBRACE = 125;
+local K = {
+  #ml_lf -> 10,
+  #ml_dquote -> 34,
+  #ml_lparen -> 40,
+  #ml_rparen -> 41,
+  #ml_star -> 42,
+  #ml_comma -> 44,
+  #ml_dot -> 46,
+  #ml_slash -> 47,
+  #ml_colon -> 58,
+  #ml_semi -> 59,
+  #ml_eq -> 61,
+  #ml_backslash -> 92,
+  #ml_underscore -> 95,
+  #ml_lbrace -> 123,
+  #ml_rbrace -> 125,
+};
 
 /// Single syntax error produced by the pure-Zed manifest/module scanner or parser.
 ///
@@ -107,21 +95,21 @@ local skip_ws_and_comments(src: Utf8String, pos: int) -> int {
     b = str_byte(src, i);
     if is_ascii_ws(b) {
       i' = i + 1;
-    } else if b == ML_SLASH && i + 1 < n && str_byte(src, i + 1) == ML_SLASH {
+    } else if b == K[#ml_slash] && i + 1 < n && str_byte(src, i + 1) == K[#ml_slash] {
       // A line comment runs up to (not including) the next newline byte (10).
       j = loop {
         initial .k = i + 2;
-        while k < n && str_byte(src, k) != ML_LF;
+        while k < n && str_byte(src, k) != K[#ml_lf];
         k' = k + 1;
       }.k;
       i' = j;
-    } else if b == ML_SLASH && i + 1 < n && str_byte(src, i + 1) == ML_STAR {
+    } else if b == K[#ml_slash] && i + 1 < n && str_byte(src, i + 1) == K[#ml_star] {
       // A block comment runs to the first `*/`; `closed` records whether it was found.
       j = loop {
         initial .k = i + 2;
         initial closed = false;
         while k < n && !closed;
-        if str_byte(src, k) == ML_STAR && k + 1 < n && str_byte(src, k + 1) == ML_SLASH {
+        if str_byte(src, k) == K[#ml_star] && k + 1 < n && str_byte(src, k + 1) == K[#ml_slash] {
           k' = k + 2;
           closed' = true;
         } else {
@@ -145,7 +133,9 @@ local skip_ws_and_comments(src: Utf8String, pos: int) -> int {
 /// Pair `(end_offset, closed_ok)`.
 local scan_string(src: Utf8String, start: int) -> (int, bool) {
   n = src.byte_len;
-  is_triple = start + 2 < n && str_byte(src, start + 1) == ML_DQUOTE && str_byte(src, start + 2) == ML_DQUOTE;
+  is_triple = start + 2 < n
+    && str_byte(src, start + 1) == K[#ml_dquote]
+    && str_byte(src, start + 2) == K[#ml_dquote];
   if is_triple {
     // Triple-quoted string: scan for the closing `"""`.
     st = loop {
@@ -153,12 +143,12 @@ local scan_string(src: Utf8String, start: int) -> (int, bool) {
       initial .closed = false;
       while i < n && !closed;
       b = str_byte(src, i);
-      if b == ML_BACKSLASH && i + 1 < n {
+      if b == K[#ml_backslash] && i + 1 < n {
         i' = i + 2;
-      } else if b == ML_DQUOTE
+      } else if b == K[#ml_dquote]
         && i + 2 < n
-        && str_byte(src, i + 1) == ML_DQUOTE
-        && str_byte(src, i + 2) == ML_DQUOTE {
+        && str_byte(src, i + 1) == K[#ml_dquote]
+        && str_byte(src, i + 2) == K[#ml_dquote] {
         i' = i + 3;
         closed' = true;
       } else {
@@ -173,12 +163,12 @@ local scan_string(src: Utf8String, start: int) -> (int, bool) {
       initial .closed = false;
       while i < n && !closed;
       b = str_byte(src, i);
-      if b == ML_BACKSLASH && i + 1 < n {
+      if b == K[#ml_backslash] && i + 1 < n {
         i' = i + 2;
-      } else if b == ML_DQUOTE {
+      } else if b == K[#ml_dquote] {
         i' = i + 1;
         closed' = true;
-      } else if b == ML_LF {
+      } else if b == K[#ml_lf] {
         break;
       } else {
         i' = i + 1;
@@ -195,11 +185,12 @@ local scan_string(src: Utf8String, start: int) -> (int, bool) {
 ///
 /// ## Returns
 /// Matching [TokKind].
-local classify_punct(b: int) -> TokKind = if b == ML_EQ { #tokEq } else if b == ML_SEMI { #tokSemi } else if b
-  == ML_COLON { #tokColon } else if b == ML_DOT { #tokDot } else if b == ML_LPAREN { #tokLParen } else if b
-  == ML_RPAREN { #tokRParen } else if b == ML_LBRACE { #tokLBrace } else if b == ML_RBRACE {
-  #tokRBrace
-} else if b == ML_COMMA { #tokComma } else { #tokOther };
+local classify_punct(b: int) -> TokKind = if b == K[#ml_eq] { #tokEq } else if b == K[#ml_semi] {
+  #tokSemi
+} else if b == K[#ml_colon] { #tokColon } else if b == K[#ml_dot] { #tokDot } else if b == K[#ml_lparen] {
+  #tokLParen
+} else if b == K[#ml_rparen] { #tokRParen } else if b == K[#ml_lbrace] { #tokLBrace } else if b
+  == K[#ml_rbrace] { #tokRBrace } else if b == K[#ml_comma] { #tokComma } else { #tokOther };
 
 /// Lexes [src] into a flat [MiniTok] stream plus any unterminated-string errors.
 ///
@@ -222,16 +213,16 @@ lex_mini(file: FileId, src: Utf8String) -> ([MiniTok], [MiniSyntaxError]) {
       pos' = n;
     } else {
       b = str_byte(src, s);
-      if is_ascii_alpha(b) || b == ML_UNDERSCORE {
+      if is_ascii_alpha(b) || b == K[#ml_underscore] {
         // Identifier tail: ASCII letters, digits, and `_`.
         e = loop {
           initial .k = s + 1;
-          while k < n && (is_ascii_alnum(str_byte(src, k)) || str_byte(src, k) == ML_UNDERSCORE);
+          while k < n && (is_ascii_alnum(str_byte(src, k)) || str_byte(src, k) == K[#ml_underscore]);
           k' = k + 1;
         }.k;
         toks' = toks.push(MiniTok(kind: #tokIdent, start: s, end: e));
         pos' = e;
-      } else if b == ML_DQUOTE {
+      } else if b == K[#ml_dquote] {
         sr = scan_string(src, s);
         if !sr[1] {
           sp = span_new(file, BytePos(raw: s), BytePos(raw: sr[0]));
@@ -243,7 +234,7 @@ lex_mini(file: FileId, src: Utf8String) -> ([MiniTok], [MiniSyntaxError]) {
         // Number tail: ASCII digits and `_` separators.
         e = loop {
           initial .k = s + 1;
-          while k < n && (is_ascii_digit(str_byte(src, k)) || str_byte(src, k) == ML_UNDERSCORE);
+          while k < n && (is_ascii_digit(str_byte(src, k)) || str_byte(src, k) == K[#ml_underscore]);
           k' = k + 1;
         }.k;
         toks' = toks.push(MiniTok(kind: #tokInt, start: s, end: e));

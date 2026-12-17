@@ -116,35 +116,18 @@ struct EGraphProofFile {
   entries: [EGraphCertRecord],
 }
 
-/// Unsigned byte mask (`0xFF`).
-local BYTE_MASK = 255;
-
-/// Bit shift / width of one hexadecimal nibble.
-local NIBBLE_BITS = 4;
-
-/// Low 4-bit hexadecimal nibble mask (`0x0F`).
-local NIBBLE_MASK = 15;
-
-/// ASCII digit `'0'`.
-local ASCII_0 = 48;
-
-/// ASCII digit `'9'`.
-local ASCII_9 = 57;
-
-/// ASCII lowercase `'a'`.
-local ASCII_LOWER_A = 97;
-
-/// ASCII lowercase `'f'`.
-local ASCII_LOWER_F = 102;
-
-/// Offset mapping lowercase `'a'..'f'` to nibble `10..=15`.
-local HEX_LOWER_OFFSET = 87;
-
-/// Exact JSON field count of an [EGraphCertRecord] object.
-local CERT_RECORD_FIELDS = 10;
-
-/// Exact JSON field count of an [EGraphProofFile] object.
-local PROOF_FILE_FIELDS = 5;
+local K = {
+  #byte_mask -> 255,
+  #nibble_bits -> 4,
+  #nibble_mask -> 15,
+  #ascii_0 -> 48,
+  #ascii_9 -> 57,
+  #ascii_lower_a -> 97,
+  #ascii_lower_f -> 102,
+  #hex_lower_offset -> 87,
+  #cert_record_fields -> 10,
+  #proof_file_fields -> 5,
+};
 
 /// Encodes raw byte array [bytes] into lowercase hexadecimal text in `O(n)` time.
 ///
@@ -159,16 +142,18 @@ encode_hex_bytes(bytes: [int]) -> Utf8String {
   parts = loop i {
     initial .acc: [Utf8String] = [];
     while i < bytes.len;
-    b = bitAnd(bytes[i] else #outOfBounds -> 0, BYTE_MASK);
-    acc' = acc.push(hex_nibble_lower(shr(b, NIBBLE_BITS)) ++ hex_nibble_lower(bitAnd(b, NIBBLE_MASK)));
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, K[#byte_mask]);
+    acc' = acc.push(
+      hex_nibble_lower(shr(b, K[#nibble_bits])) ++ hex_nibble_lower(bitAnd(b, K[#nibble_mask])),
+    );
   }.acc;
   join_balanced(parts)
 }
 
 /// Decodes one lowercase hex ASCII byte into `0..=15`, or `-1` when invalid.
-local hex_nibble_byte(b: int) -> int = if b >= ASCII_0 && b <= ASCII_9 { b - ASCII_0 } else if b
-  >= ASCII_LOWER_A
-  && b <= ASCII_LOWER_F { b - HEX_LOWER_OFFSET } else { -1 };
+local hex_nibble_byte(b: int) -> int = if b >= K[#ascii_0] && b <= K[#ascii_9] { b - K[#ascii_0] } else if b
+  >= K[#ascii_lower_a]
+  && b <= K[#ascii_lower_f] { b - K[#hex_lower_offset] } else { -1 };
 
 /// Decodes strict lowercase hexadecimal string [raw] into an unsigned byte array.
 ///
@@ -192,7 +177,7 @@ decode_hex_bytes(raw: Utf8String) -> #ok([int]) | #err(Utf8String) {
       if hi < 0 || lo < 0 {
         ok' = false;
       } else {
-        out' = out.push(bitOr(shl(hi, NIBBLE_BITS), lo));
+        out' = out.push(bitOr(shl(hi, K[#nibble_bits]), lo));
         i' = i + 2;
       };
     };
@@ -302,7 +287,7 @@ local json_field_uint(doc: JsonDoc, id: int, key: Utf8String) -> int | #none = m
 local decode_cert_record_node(doc: JsonDoc, id: int) -> #ok(EGraphCertRecord) | #err(Utf8String) {
   bad = #err("invalid e-graph proof artifact");
   match json_node(doc, id) {
-    #jObj(m) -> if m.len != CERT_RECORD_FIELDS { bad } else {
+    #jObj(m) -> if m.len != K[#cert_record_fields] { bad } else {
       fn_opt = json_field_str(doc, id, "func_name");
       cs_opt = json_field_bool(doc, id, "is_cryptosafe");
       rm_opt = json_field_uint(doc, id, "rule_merges");
@@ -374,7 +359,7 @@ decode_egraph_proof_json(raw: Utf8String) -> #ok(EGraphProofFile) | #err(Utf8Str
   match parse_json(raw) {
     #err(_) -> bad,
     #ok(doc) -> match json_node(doc, doc.root) {
-      #jObj(m) -> if m.len != PROOF_FILE_FIELDS { bad } else {
+      #jObj(m) -> if m.len != K[#proof_file_fields] { bad } else {
         sc = json_field_str(doc, doc.root, "schema");
         sb = json_field_str(doc, doc.root, "source_blake3");
         zb = json_field_str(doc, doc.root, "zir_blake3");

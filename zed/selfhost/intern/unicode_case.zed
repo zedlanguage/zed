@@ -8,68 +8,29 @@
 
 import intern.unicode_case_table.{unicode_lower_runs};
 
-/// Exclusive upper bound of 7-bit ASCII bytes (`128`).
-local UTF8_ASCII_LIMIT = 128;
-
-/// Exclusive upper bound of 2-byte UTF-8 leading bytes (`224`).
-local UTF8_2BYTE_LIMIT = 224;
-
-/// Exclusive upper bound of 3-byte UTF-8 leading bytes (`240`).
-local UTF8_3BYTE_LIMIT = 240;
-
-/// Fallback continuation byte (`0x80` = `128`).
-local UTF8_CONT_FALLBACK = 128;
-
-/// Payload mask for 2-byte UTF-8 leading byte (`0x1F` = `31`).
-local UTF8_LEAD2_MASK = 31;
-
-/// Payload mask for 3-byte UTF-8 leading byte (`0x0F` = `15`).
-local UTF8_LEAD3_MASK = 15;
-
-/// Payload mask for 4-byte UTF-8 leading byte (`0x07` = `7`).
-local UTF8_LEAD4_MASK = 7;
-
-/// Payload mask for UTF-8 continuation bytes (`0x3F` = `63`).
-local UTF8_CONT_MASK = 63;
-
-/// Bit shift for 1 continuation byte (`6`).
-local UTF8_SHIFT_1 = 6;
-
-/// Bit shift for 2 continuation bytes (`12`).
-local UTF8_SHIFT_2 = 12;
-
-/// Bit shift for 3 continuation bytes (`18`).
-local UTF8_SHIFT_3 = 18;
-
-/// Byte length of a 2-byte UTF-8 scalar (`2`).
-local UTF8_LEN_2 = 2;
-
-/// Byte length of a 3-byte UTF-8 scalar (`3`).
-local UTF8_LEN_3 = 3;
-
-/// Byte length of a 4-byte UTF-8 scalar (`4`).
-local UTF8_LEN_4 = 4;
-
-/// ASCII `'A'` codepoint (`65`).
-local ASCII_UPPER_A = 65;
-
-/// ASCII `'Z'` codepoint (`90`).
-local ASCII_UPPER_Z = 90;
-
-/// Offset converting ASCII uppercase to lowercase (`32`).
-local ASCII_CASE_DELTA = 32;
-
-/// ASCII `'_'` codepoint (`95`).
-local ASCII_UNDERSCORE = 95;
-
-/// Unicode `U+0130` LATIN CAPITAL LETTER I WITH DOT ABOVE (`304`).
-local UNICODE_LATIN_I_DOT = 304;
-
-/// ASCII `'i'` codepoint (`105`).
-local ASCII_LOWER_I = 105;
-
-/// Unicode `U+0307` COMBINING DOT ABOVE (`775`).
-local UNICODE_COMBINING_DOT = 775;
+local K = {
+  #utf8_ascii_limit -> 128,
+  #utf8_2byte_limit -> 224,
+  #utf8_3byte_limit -> 240,
+  #utf8_cont_fallback -> 128,
+  #utf8_lead2_mask -> 31,
+  #utf8_lead3_mask -> 15,
+  #utf8_lead4_mask -> 7,
+  #utf8_cont_mask -> 63,
+  #utf8_shift_1 -> 6,
+  #utf8_shift_2 -> 12,
+  #utf8_shift_3 -> 18,
+  #utf8_len_2 -> 2,
+  #utf8_len_3 -> 3,
+  #utf8_len_4 -> 4,
+  #ascii_upper_a -> 65,
+  #ascii_upper_z -> 90,
+  #ascii_case_delta -> 32,
+  #ascii_underscore -> 95,
+  #unicode_latin_i_dot -> 304,
+  #ascii_lower_i -> 105,
+  #unicode_combining_dot -> 775,
+};
 
 /// Decodes a valid `Utf8String` into its exact array of Unicode scalar values in `$O(L)$`.
 ///
@@ -88,37 +49,43 @@ utf8_decode_scalars(text: Utf8String) -> [int] {
     initial .out: [int] = [];
     while i < n;
     b0 = text.byte_at(i) else #outOfBounds -> 0;
-    if b0 < UTF8_ASCII_LIMIT {
+    if b0 < K[#utf8_ascii_limit] {
       // 1-byte ASCII sequence: 0xxxxxxx.
       out' = out.push(b0);
       i' = i + 1;
-    } else if b0 < UTF8_2BYTE_LIMIT {
+    } else if b0 < K[#utf8_2byte_limit] {
       // 2-byte UTF-8 sequence: 110xxxxx 10xxxxxx.
-      b1 = text.byte_at(i + 1) else #outOfBounds -> UTF8_CONT_FALLBACK;
-      cp = bitOr(shl(bitAnd(b0, UTF8_LEAD2_MASK), UTF8_SHIFT_1), bitAnd(b1, UTF8_CONT_MASK));
+      b1 = text.byte_at(i + 1) else #outOfBounds -> K[#utf8_cont_fallback];
+      cp = bitOr(shl(bitAnd(b0, K[#utf8_lead2_mask]), K[#utf8_shift_1]), bitAnd(b1, K[#utf8_cont_mask]));
       out' = out.push(cp);
-      i' = i + UTF8_LEN_2;
-    } else if b0 < UTF8_3BYTE_LIMIT {
+      i' = i + K[#utf8_len_2];
+    } else if b0 < K[#utf8_3byte_limit] {
       // 3-byte UTF-8 sequence: 1110xxxx 10xxxxxx 10xxxxxx.
-      b1 = text.byte_at(i + 1) else #outOfBounds -> UTF8_CONT_FALLBACK;
-      b2 = text.byte_at(i + 2) else #outOfBounds -> UTF8_CONT_FALLBACK;
+      b1 = text.byte_at(i + 1) else #outOfBounds -> K[#utf8_cont_fallback];
+      b2 = text.byte_at(i + 2) else #outOfBounds -> K[#utf8_cont_fallback];
       cp = bitOr(
-        bitOr(shl(bitAnd(b0, UTF8_LEAD3_MASK), UTF8_SHIFT_2), shl(bitAnd(b1, UTF8_CONT_MASK), UTF8_SHIFT_1)),
-        bitAnd(b2, UTF8_CONT_MASK),
+        bitOr(
+          shl(bitAnd(b0, K[#utf8_lead3_mask]), K[#utf8_shift_2]),
+          shl(bitAnd(b1, K[#utf8_cont_mask]), K[#utf8_shift_1]),
+        ),
+        bitAnd(b2, K[#utf8_cont_mask]),
       );
       out' = out.push(cp);
-      i' = i + UTF8_LEN_3;
+      i' = i + K[#utf8_len_3];
     } else {
       // 4-byte UTF-8 sequence: 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx.
-      b1 = text.byte_at(i + 1) else #outOfBounds -> UTF8_CONT_FALLBACK;
-      b2 = text.byte_at(i + 2) else #outOfBounds -> UTF8_CONT_FALLBACK;
-      b3 = text.byte_at(i + 3) else #outOfBounds -> UTF8_CONT_FALLBACK;
+      b1 = text.byte_at(i + 1) else #outOfBounds -> K[#utf8_cont_fallback];
+      b2 = text.byte_at(i + 2) else #outOfBounds -> K[#utf8_cont_fallback];
+      b3 = text.byte_at(i + 3) else #outOfBounds -> K[#utf8_cont_fallback];
       cp = bitOr(
-        bitOr(shl(bitAnd(b0, UTF8_LEAD4_MASK), UTF8_SHIFT_3), shl(bitAnd(b1, UTF8_CONT_MASK), UTF8_SHIFT_2)),
-        bitOr(shl(bitAnd(b2, UTF8_CONT_MASK), UTF8_SHIFT_1), bitAnd(b3, UTF8_CONT_MASK)),
+        bitOr(
+          shl(bitAnd(b0, K[#utf8_lead4_mask]), K[#utf8_shift_3]),
+          shl(bitAnd(b1, K[#utf8_cont_mask]), K[#utf8_shift_2]),
+        ),
+        bitOr(shl(bitAnd(b2, K[#utf8_cont_mask]), K[#utf8_shift_1]), bitAnd(b3, K[#utf8_cont_mask])),
       );
       out' = out.push(cp);
-      i' = i + UTF8_LEN_4;
+      i' = i + K[#utf8_len_4];
     };
   }.out
 }
@@ -153,9 +120,9 @@ local lower_run_count(runs: [(int, int, int, int)], cp: int, lo: int, hi: int) -
 ///
 /// ## Returns
 /// Lowercase scalar matching Rust `char::to_lowercase` for every single-scalar mapping.
-lowercase_with(runs: [(int, int, int, int)], cp: int) -> int = if cp < UTF8_ASCII_LIMIT {
+lowercase_with(runs: [(int, int, int, int)], cp: int) -> int = if cp < K[#utf8_ascii_limit] {
   // ASCII A..Z -> a..z.
-  if cp >= ASCII_UPPER_A && cp <= ASCII_UPPER_Z then cp + ASCII_CASE_DELTA else cp
+  if cp >= K[#ascii_upper_a] && cp <= K[#ascii_upper_z] then cp + K[#ascii_case_delta] else cp
 } else {
   // `k` is the number of runs starting at or before `cp`; run `k - 1` is the only candidate.
   k = lower_run_count(runs, cp, 0, runs.len);
@@ -181,10 +148,10 @@ fold_scalars(text: Utf8String) -> [int] {
     initial .out: [int] = [];
     while i < raw.len;
     cp = raw[i] else #outOfBounds -> 0;
-    if cp != ASCII_UNDERSCORE {
-      if cp == UNICODE_LATIN_I_DOT {
+    if cp != K[#ascii_underscore] {
+      if cp == K[#unicode_latin_i_dot] {
         // SpecialCasing: U+0130 ('İ') lowercases to 'i' (105) + U+0307 (775).
-        out' = out.push(ASCII_LOWER_I).push(UNICODE_COMBINING_DOT);
+        out' = out.push(K[#ascii_lower_i]).push(K[#unicode_combining_dot]);
       } else {
         out' = out.push(lowercase_with(runs, cp));
       };

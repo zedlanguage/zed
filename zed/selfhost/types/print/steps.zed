@@ -103,7 +103,7 @@ push_enter_rev(items: [int], work: [BuildStep]) -> [BuildStep] = loop i {
 }.acc;
 
 /// Expands one `#enter(id)` step on [st] (mutual-SCC check, leaves, `MuVar`, `Mu`, then delegating compound
-/// nodes to [enter_compound_node]).
+/// nodes to `enter_compound_node`).
 ///
 /// ## Params
 /// - [arena]: Type arena.

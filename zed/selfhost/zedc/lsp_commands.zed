@@ -73,23 +73,14 @@ import zedc.lsp_session_rpc.{
   write_semantic_capabilities,
 };
 
-/// JSON-RPC 2.0 parse error (`-32700`).
-local RPC_ERR_PARSE = -32700;
-
-/// JSON-RPC 2.0 invalid request (`-32600`).
-local RPC_ERR_INVALID_REQUEST = -32600;
-
-/// JSON-RPC 2.0 method not found (`-32601`).
-local RPC_ERR_METHOD_NOT_FOUND = -32601;
-
-/// JSON-RPC 2.0 invalid params (`-32602`).
-local RPC_ERR_INVALID_PARAMS = -32602;
-
-/// JSON-RPC 2.0 internal error (`-32603`).
-local RPC_ERR_INTERNAL = -32603;
-
-/// Minimum allowed comment reflow column width.
-local MIN_REFLOW_WIDTH = 20;
+local K = {
+  #rpc_err_parse -> -32700,
+  #rpc_err_invalid_request -> -32600,
+  #rpc_err_method_not_found -> -32601,
+  #rpc_err_invalid_params -> -32602,
+  #rpc_err_internal -> -32603,
+  #min_reflow_width -> 20,
+};
 
 /// CLI arguments for `zedc lsp` (mirrors `LspArgs`).
 struct LspArgs { max_width: int, dot_assign: bool, once: bool, live_patch: bool = false }
@@ -121,7 +112,7 @@ struct LspServer {
 /// Creates a fresh [LspServer] with [default_max_width] (`>= 20`) and [syntax_mode] (mirrors
 /// `LspServer::new`).
 lsp_server_new(default_max_width: int, syntax_mode: SyntaxMode) -> LspServer {
-  w = if default_max_width < MIN_REFLOW_WIDTH then MIN_REFLOW_WIDTH else default_max_width;
+  w = if default_max_width < K[#min_reflow_width] then K[#min_reflow_width] else default_max_width;
   LspServer(
     docs: Map(),
     session: lsp_workspace_session_new(syntax_mode),
@@ -303,12 +294,12 @@ local build_initialize_response(srv: LspServer, id: RpcId) -> Utf8String {
 /// Handles `textDocument/formatting` using canonical 110-column formatting.
 local handle_formatting(srv: LspServer, id: RpcId, doc: JsonDoc, params_id: int | #none) -> Utf8String {
   match resolve_doc_text(srv, doc, params_id) {
-    #none -> json_rpc_error(id, RPC_ERR_INVALID_PARAMS, "unknown document uri"),
+    #none -> json_rpc_error(id, K[#rpc_err_invalid_params], "unknown document uri"),
     src -> match format_source_canonical_with_mode(file_id_new(0), src, srv.syntax_mode) {
-      #parseFailed(_) -> json_rpc_error(id, RPC_ERR_INTERNAL, "format failed: parse failed"),
-      #reparseFailed(_) -> json_rpc_error(id, RPC_ERR_INTERNAL, "format failed: reparse failed"),
-      #astMismatch(_) -> json_rpc_error(id, RPC_ERR_INTERNAL, "format failed: ast mismatch"),
-      #commentRelocated(_) -> json_rpc_error(id, RPC_ERR_INTERNAL, "format failed: comment relocated"),
+      #parseFailed(_) -> json_rpc_error(id, K[#rpc_err_internal], "format failed: parse failed"),
+      #reparseFailed(_) -> json_rpc_error(id, K[#rpc_err_internal], "format failed: reparse failed"),
+      #astMismatch(_) -> json_rpc_error(id, K[#rpc_err_internal], "format failed: ast mismatch"),
+      #commentRelocated(_) -> json_rpc_error(id, K[#rpc_err_internal], "format failed: comment relocated"),
       out -> {
         w0 = jw_begin_field_arr(begin_rpc_response(id), "result");
         w1 = if out.formatted != src {
@@ -341,11 +332,11 @@ local handle_reflow_request(
     },
   };
   match resolve_doc_text(srv, doc, params_id) {
-    #none -> json_rpc_error(id, RPC_ERR_INVALID_PARAMS, "unknown document uri"),
+    #none -> json_rpc_error(id, K[#rpc_err_invalid_params], "unknown document uri"),
     src -> {
       pos_node = match params_id { #none -> #none, pid -> json_get(doc, pid, "position") };
       match extract_position(doc, pos_node) {
-        #none -> json_rpc_error(id, RPC_ERR_INVALID_PARAMS, "missing position"),
+        #none -> json_rpc_error(id, K[#rpc_err_invalid_params], "missing position"),
         pair -> {
           (line, u16) = pair;
           w_lim = match opt_w { #none -> srv.default_max_width, v -> v };
@@ -369,7 +360,7 @@ local dispatch_readonly(
   == "textDocument/formatting" { handle_formatting(srv, id, doc, params_id) } else if method
   == "textDocument/onTypeFormatting" { handle_reflow_request(srv, id, doc, params_id, false) } else if method
   == "zed/reflowComment" { handle_reflow_request(srv, id, doc, params_id, true) } else {
-  json_rpc_error(id, RPC_ERR_METHOD_NOT_FOUND, "method not found")
+  json_rpc_error(id, K[#rpc_err_method_not_found], "method not found")
 };
 
 /// Processes one JSON-RPC 2.0 message on [srv], returning `(next_server, optional_response)`.
@@ -384,9 +375,9 @@ local dispatch_readonly(
 /// Updated [LspServer] paired with optional JSON response (`#none` for notifications).
 lsp_handle_message(srv: LspServer, payload: Utf8String) -> (LspServer, Utf8String | #none) {
   match parse_json(payload) {
-    #err(_) -> (srv, json_rpc_error(#rpcNull, RPC_ERR_PARSE, "parse error")),
+    #err(_) -> (srv, json_rpc_error(#rpcNull, K[#rpc_err_parse], "parse error")),
     #ok(doc) -> if !json_is_obj(doc, doc.root) {
-      (srv, json_rpc_error(#rpcNull, RPC_ERR_INVALID_REQUEST, "invalid request"))
+      (srv, json_rpc_error(#rpcNull, K[#rpc_err_invalid_request], "invalid request"))
     } else {
       id_opt = match json_get(doc, doc.root, "id") { #none -> #none, nid -> rpc_id_from_node(doc, nid) };
       method = match json_get(doc, doc.root, "method") {
@@ -397,7 +388,7 @@ lsp_handle_message(srv: LspServer, payload: Utf8String) -> (LspServer, Utf8Strin
       match id_opt {
         #none -> (handle_notification(srv, method, doc, params_id), #none),
         req_id -> if srv.shutdown_requested {
-          (srv, json_rpc_error(req_id, RPC_ERR_INVALID_REQUEST, "server is shutting down"))
+          (srv, json_rpc_error(req_id, K[#rpc_err_invalid_request], "server is shutting down"))
         } else if method == "initialize" {
           srv1 = srv with {
             workspace_roots = merge_workspace_roots(
@@ -431,9 +422,9 @@ lsp_handle_message(srv: LspServer, payload: Utf8String) -> (LspServer, Utf8Strin
 /// `LspServer::handle_readonly_request`).
 lsp_handle_readonly_request(srv: LspServer, payload: Utf8String) -> Utf8String {
   match parse_json(payload) {
-    #err(_) -> json_rpc_error(#rpcNull, RPC_ERR_PARSE, "parse error"),
+    #err(_) -> json_rpc_error(#rpcNull, K[#rpc_err_parse], "parse error"),
     #ok(doc) -> if !json_is_obj(doc, doc.root) {
-      json_rpc_error(#rpcNull, RPC_ERR_INVALID_REQUEST, "invalid request")
+      json_rpc_error(#rpcNull, K[#rpc_err_invalid_request], "invalid request")
     } else {
       req_id = match json_get(doc, doc.root, "id") {
         #none -> #rpcNull,
@@ -471,7 +462,7 @@ lsp_serve_transcript_with_live_patch(
         done' = true;
       },
       #err(msg) -> {
-        frames' = frames.push(write_lsp_frame_str(json_rpc_error(#rpcNull, RPC_ERR_PARSE, msg)));
+        frames' = frames.push(write_lsp_frame_str(json_rpc_error(#rpcNull, K[#rpc_err_parse], msg)));
         clean' = false;
         done' = true;
       },

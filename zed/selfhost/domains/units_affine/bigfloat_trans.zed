@@ -47,17 +47,12 @@ local max_direct_root_den() -> int = 32;
 /// `1024`.
 local max_direct_pow_num() -> int = 1024;
 
-/// Number of atanh series terms in `bf_ln` (`42`).
-local BF_LN_SERIES_TERMS = 42;
-
-/// Leading-bit exponent saturation threshold for `bf_exp` (`20`).
-local BF_EXP_SAT_TOP_EXP = 20;
-
-/// Extra guard bits for `bf_exp` Taylor series termination (`16`).
-local BF_EXP_GUARD_BITS = 16;
-
-/// Maximum Taylor series terms in `bf_exp` (`40`).
-local BF_EXP_MAX_TERMS = 40;
+local K = {
+  #bf_ln_series_terms -> 42,
+  #bf_exp_sat_top_exp -> 20,
+  #bf_exp_guard_bits -> 16,
+  #bf_exp_max_terms -> 40,
+};
 
 /// Rounds a `BigFloat` to the nearest signed 64-bit integer matching Rust `BigFloat::round_to_i64`
 /// (saturating at `i64::MIN`/`i64::MAX` for `top_exp >= 63` and shifting left for `exp >= 0`).
@@ -112,7 +107,7 @@ bf_ln(x: BigFloat) -> BigFloat {
     initial step = 1;
     initial term = t;
     initial .sum = t;
-    while step <= BF_LN_SERIES_TERMS;
+    while step <= K[#bf_ln_series_terms];
     nt = bf_mul(term, t2);
     denom = bf_from_positive_int(2 * step + 1);
     sum' = bf_add(sum, bf_div(nt, denom));
@@ -147,7 +142,8 @@ bf_ln_rat(r: Rat) -> BigFloat = if rat_is_one(r) || !rat_is_pos(r) { bf_zero() }
 ///
 /// ## Returns
 /// 160-bit `BigFloat` approximation of $e^x$.
-bf_exp(x: BigFloat) -> BigFloat = if x.mant == 0 { bf_one() } else if bf_top_exp(x) >= BF_EXP_SAT_TOP_EXP {
+bf_exp(x: BigFloat) -> BigFloat = if x.mant == 0 { bf_one() } else if bf_top_exp(x)
+  >= K[#bf_exp_sat_top_exp] {
   sat = if x.neg then bf_exp_sat_neg() else bf_exp_sat_pos();
   bf_from_parts(false, 1, sat)
 } else {
@@ -156,13 +152,13 @@ bf_exp(x: BigFloat) -> BigFloat = if x.mant == 0 { bf_one() } else if bf_top_exp
     kl = bf_neg(bf_mul(bf_from_int(k), bf_ln2()));
     bf_add(x, kl)
   };
-  min_term_exp = -bf_prec() - BF_EXP_GUARD_BITS;
+  min_term_exp = -bf_prec() - K[#bf_exp_guard_bits];
   sum = loop {
     initial n = 1;
     initial .acc = bf_one();
     initial term = bf_one();
     initial done = false;
-    while n <= BF_EXP_MAX_TERMS && !done;
+    while n <= K[#bf_exp_max_terms] && !done;
     nt = bf_div(bf_mul(term, r), bf_from_positive_int(n));
     if nt.mant == 0 || bf_top_exp(nt) < min_term_exp {
       done' = true;

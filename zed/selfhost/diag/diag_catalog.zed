@@ -90,7 +90,7 @@ local merge_rule_runs(
 /// Returns an empty sentinel `RuleExplain` for unreachable bounds-check fallbacks.
 ///
 /// ## Returns
-/// Placeholder `RuleExplain`.
+/// Empty sentinel `RuleExplain` returned only on unreachable bounds-check fallbacks.
 local empty_rule_sentinel() -> RuleExplain = rule_explain_new(
   "",
   "",

@@ -1,29 +1,16 @@
 //! Pure-Zed **Trust-Boundary Summary Box** renderer (HTML + Markdown) for `zedc doc` and `relevant_laws` law
 //! classifier for `zedc query` / `zedc inspect` (`PortCaps = []`).
 
-/// ASCII code for `'&'`.
-local ASCII_AMP = 38;
-
-/// ASCII code for `'<'`.
-local ASCII_LT = 60;
-
-/// ASCII code for `'>'`.
-local ASCII_GT = 62;
-
-/// ASCII code for `'"'`.
-local ASCII_QUOTE = 34;
-
-/// ASCII code for `'\''`.
-local ASCII_APOS = 39;
-
-/// ASCII code for `` '`' ``.
-local ASCII_BACKTICK = 96;
-
-/// ASCII code for `'\n'`.
-local ASCII_LF = 10;
-
-/// ASCII code for `'\r'`.
-local ASCII_CR = 13;
+local K = {
+  #ascii_amp -> 38,
+  #ascii_lt -> 60,
+  #ascii_gt -> 62,
+  #ascii_quote -> 34,
+  #ascii_apos -> 39,
+  #ascii_backtick -> 96,
+  #ascii_lf -> 10,
+  #ascii_cr -> 13,
+};
 
 /// Concise trust-boundary summary attached to a documented module or function.
 ///
@@ -90,9 +77,9 @@ local html_escape_trust(s: Utf8String) -> Utf8String {
     initial .parts: [Utf8String] = [];
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
-    esc = if b == ASCII_AMP { "&amp;" } else if b == ASCII_LT { "&lt;" } else if b == ASCII_GT {
+    esc = if b == K[#ascii_amp] { "&amp;" } else if b == K[#ascii_lt] { "&lt;" } else if b == K[#ascii_gt] {
       "&gt;"
-    } else if b == ASCII_QUOTE { "&quot;" } else if b == ASCII_APOS { "&#39;" } else { "" };
+    } else if b == K[#ascii_quote] { "&quot;" } else if b == K[#ascii_apos] { "&#39;" } else { "" };
     parts' = if esc != "" {
       p1 = if i > seg_start {
         parts.push(str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "")
@@ -123,7 +110,9 @@ local md_escape_trust(s: Utf8String) -> Utf8String {
     initial .parts: [Utf8String] = [];
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
-    repl = if b == ASCII_BACKTICK { "'" } else if b == ASCII_LF || b == ASCII_CR { " " } else { "" };
+    repl = if b == K[#ascii_backtick] { "'" } else if b == K[#ascii_lf] || b == K[#ascii_cr] { " " } else {
+      ""
+    };
     parts' = if repl != "" {
       p1 = if i > seg_start {
         parts.push(str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "")

@@ -116,7 +116,6 @@ utf8_byte_slice(text: Utf8String, start: int, end: int) -> Utf8String | #none {
 /// query, and UTF-16 column query avoids full-file flattening.
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#sourceFile`.
 /// - [id]: Dense [span.types.FileId] within the owning [span.source.SourceMap].
 /// - [name]: Logical display name or path of this file.
 /// - [text]: Full immutable raw UTF-8 source text.

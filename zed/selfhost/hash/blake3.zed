@@ -32,7 +32,6 @@ import hash.blake3_compress.{
 /// arbitrary-length XOF root output bytes.
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#b3Output`.
 /// - [input_cv]: 8-word input chaining value.
 /// - [block_words]: 16-word message or parent-pair block.
 /// - [counter]: 64-bit chunk counter (for leaves) or `0` (for parent nodes).
@@ -81,7 +80,6 @@ Blake3Output.root_bytes(out_len: int) -> [int] {
 /// Incremental state for the active 1024-byte BLAKE3 leaf chunk.
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#b3ChunkState`.
 /// - [chaining_value]: Running 8-word chaining value across completed 64-byte blocks.
 /// - [chunk_counter]: Zero-based 64-bit chunk index in the input stream.
 /// - [block]: Buffered bytes of the current 64-byte block (`0..=64` bytes).
@@ -294,7 +292,6 @@ local add_chunk_cv(
 /// underlying chunk state or CV stack.
 ///
 /// ## Fields
-/// - [_tag]: Nominal structural brand tag `#b3Hasher`.
 /// - [chunk_state]: Active 1024-byte leaf chunk state.
 /// - [key_words]: 8-word base key/IV words.
 /// - [cv_stack]: Merkle stack of pending subtree chaining values (depth $\le 54$).

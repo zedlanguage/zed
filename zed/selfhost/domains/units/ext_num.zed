@@ -410,11 +410,7 @@ iroot(n: int, k: int) -> int | #invalidRoot = if k <= 0 { #invalidRoot } else if
   if n < 0 then -root_mag else root_mag
 };
 
-/// ASCII code point for `'0'` (`48`).
-local ASCII_DIGIT_0 = 48;
-
-/// Maximum base-10 digit value (`9`).
-local DEC_MAX_DIGIT = 9;
+local K = { #ascii_digit_0 -> 48, #dec_max_digit -> 9 };
 
 /// Joins [chunks] via balanced pairwise concatenation in `O(n log n)` total work (zero quadratic prefix
 /// rebuilding).
@@ -469,7 +465,8 @@ int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial .out: [Utf8String] = [];
     while idx >= 0;
     d = rev[idx] else #outOfBounds -> 0;
-    ch = if d >= 0 && d <= DEC_MAX_DIGIT then from_codepoint(ASCII_DIGIT_0 + d) else "0";
+    cp = K[#ascii_digit_0] + d;
+    ch = if d >= 0 && d <= K[#dec_max_digit] && cp is int[0..=127] then from_codepoint(cp) else "0";
     out' = out.push(ch);
     idx' = idx - 1;
   }.out;

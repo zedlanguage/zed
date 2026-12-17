@@ -6,13 +6,12 @@
 
 import resolve.deps.arr.{fill_ints, get_int, get_str, set_int_at};
 
-local SBM_FNV1A_OFFSET = 2166136261;
-
-local SBM_FNV1A_PRIME = 16777619;
-
-local SBM_HASH_MASK_61 = 2305843009213693951;
-
-local SBM_INIT_CAP = 32;
+local K = {
+  #sbm_fnv1a_offset -> 2166136261,
+  #sbm_fnv1a_prime -> 16777619,
+  #sbm_hash_mask_61 -> 2305843009213693951,
+  #sbm_init_cap -> 32,
+};
 
 /// Open-addressed string-keyed multimap storing integer bucket entries in a flat intrusive chain.
 ///
@@ -28,10 +27,10 @@ struct StrBucketMap { keys: [Utf8String], heads: [int], vals: [int], nexts: [int
 local hash_utf8_61(s: Utf8String) -> int {
   n = s.byte_len;
   loop i {
-    initial .h = SBM_FNV1A_OFFSET;
+    initial .h = K[#sbm_fnv1a_offset];
     while i < n;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    h' = bitAnd(bitXor(h, b) * SBM_FNV1A_PRIME, SBM_HASH_MASK_61);
+    h' = bitAnd(bitXor(h, b) * K[#sbm_fnv1a_prime], K[#sbm_hash_mask_61]);
   }.h
 }
 
@@ -51,8 +50,8 @@ local set_str_at(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] = 
 
 /// Creates an empty [StrBucketMap] with initial power-of-two capacity `32`.
 str_bucket_new() -> StrBucketMap = StrBucketMap(
-  keys: fill_strs(SBM_INIT_CAP),
-  heads: fill_ints(SBM_INIT_CAP, -1),
+  keys: fill_strs(K[#sbm_init_cap]),
+  heads: fill_ints(K[#sbm_init_cap], -1),
   vals: [],
   nexts: [],
   len: 0,
@@ -86,7 +85,8 @@ local str_bucket_rehash(m: StrBucketMap, new_cap: int) -> StrBucketMap {
   StrBucketMap(keys: re.ks, heads: re.hs, vals:, nexts:, len: old_len)
 }
 
-/// Appends [raw] into the bucket for [key] in [m] in amortized `O(1)` time, deduplicating consecutive pushes.
+/// Appends [raw] into the bucket for [key] in [m0] in amortized `O(1)` time, deduplicating consecutive
+/// pushes.
 str_bucket_push(m0: StrBucketMap, key: Utf8String, raw: int) -> StrBucketMap {
   m = if (m0.len + 1) * 2 >= m0.heads.len { str_bucket_rehash(m0, m0.heads.len * 2) } else { m0 };
   ks0 = m.keys;

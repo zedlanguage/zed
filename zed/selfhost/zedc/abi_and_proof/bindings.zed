@@ -35,14 +35,7 @@ import zedc.abi_and_proof.bindings_py_types.{cprim_to_ctypes, pascal_case, py_id
 
 import zedc.core.text.{str_contains, str_join, str_slice_bytes_safe, str_to_ascii_lower, str_trim_end_crlf};
 
-/// Pack alignment (`4`) used in struct packing unit test.
-local TEST_PACK_ALIGN = 4;
-
-/// Sample enum value (`1`) used in unit test.
-local TEST_ENUM_ONE = 1;
-
-/// Sample struct byte size (`16`) used in assertion unit tests.
-local TEST_STRUCT_SIZE = 16;
+local K = { #test_pack_align -> 4, #test_enum_one -> 1, #test_struct_size -> 16 };
 
 /// Target language supported by `zedc abi bindings`.
 type BindingsLang = #langC | #langPython;
@@ -300,9 +293,9 @@ local check_bindings_helpers() -> bool {
     && cprim_to_ctypes(#f64) == "ctypes.c_double"
     && cprim_to_ctypes(#i128) == "ctypes.c_int64"
     && cprim_to_ctypes_str("usize") == "ctypes.c_size_t"
-    && emit_c11_struct_assert("pt", TEST_STRUCT_SIZE)
+    && emit_c11_struct_assert("pt", K[#test_struct_size])
       == "static_assert(sizeof(struct pt) == 16, \"struct pt size\");"
-    && emit_python_sizeof_assert("Pt", TEST_STRUCT_SIZE)
+    && emit_python_sizeof_assert("Pt", K[#test_struct_size])
       == "assert ctypes.sizeof(Pt) == 16, \"ABI size drift on Pt\"";
   lang_ok && ident_ok && prim_ok
 } test { check_bindings_helpers() -> true }
@@ -316,9 +309,14 @@ local check_emit_bindings_end_to_end() -> bool {
     a3,
     "pair_box",
     [c_field_new("x", t_i64), c_field_new("y", t_i64)],
-    layout_attr_packed(TEST_PACK_ALIGN),
+    layout_attr_packed(K[#test_pack_align]),
   );
-  (arena, t_enum) = c_arena_enum(a4, "mode_kind", #i32, [CEnumVariant(name: "fast", value: TEST_ENUM_ONE)]);
+  (arena, t_enum) = c_arena_enum(
+    a4,
+    "mode_kind",
+    #i32,
+    [CEnumVariant(name: "fast", value: K[#test_enum_one])],
+  );
   spec = ExportModuleSpec(
     prefix: "pycov",
     version: "0.1.0",

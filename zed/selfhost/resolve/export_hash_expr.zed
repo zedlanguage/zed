@@ -26,57 +26,34 @@ import resolve.export_hash_core.{
 
 import resolve.export_hash_expr_data.{hash_step_expr_data};
 
-local TAG_STR_PART_LIT = 0x01;
-
-local TAG_STR_PART_HOLE = 0x02;
-
-local TAG_EXPR_INT = 0x40;
-
-local TAG_EXPR_RAT = 0x41;
-
-local TAG_EXPR_FLOAT = 0x42;
-
-local TAG_EXPR_STRING = 0x43;
-
-local TAG_EXPR_BOOL = 0x44;
-
-local TAG_EXPR_ATOM = 0x45;
-
-local TAG_EXPR_INTERP_DEFAULT = 0x48;
-
-local TAG_EXPR_THIS = 0x4A;
-
-local TAG_EXPR_UNARY = 0x4B;
-
-local TAG_EXPR_BINARY = 0x4C;
-
-local TAG_EXPR_CALL = 0x4D;
-
-local TAG_EXPR_FIELD = 0x4E;
-
-local TAG_EXPR_METHOD = 0x4F;
-
-local TAG_EXPR_MUT_METHOD = 0x50;
-
-local TAG_EXPR_INDEX = 0x51;
-
-local TAG_EXPR_INFIX = 0x52;
-
-local TAG_EXPR_FACET = 0x53;
-
-local TAG_EXPR_OP_FUNC = 0x54;
-
-local TAG_EXPR_OPT_FIELD = 0x64;
-
-local TAG_EXPR_INTERP = 0x67;
-
-local TAG_EXPR_FIELD_META = 0x6C;
-
-local TAG_EXPR_METHOD_META = 0x6D;
-
-local TAG_EXPR_MUT_METHOD_META = 0x6E;
-
-local TAG_EXPR_OPT_FIELD_META = 0x6F;
+local K = {
+  #tag_str_part_lit -> 0x01,
+  #tag_str_part_hole -> 0x02,
+  #tag_expr_int -> 0x40,
+  #tag_expr_rat -> 0x41,
+  #tag_expr_float -> 0x42,
+  #tag_expr_string -> 0x43,
+  #tag_expr_bool -> 0x44,
+  #tag_expr_atom -> 0x45,
+  #tag_expr_interp_default -> 0x48,
+  #tag_expr_this -> 0x4A,
+  #tag_expr_unary -> 0x4B,
+  #tag_expr_binary -> 0x4C,
+  #tag_expr_call -> 0x4D,
+  #tag_expr_field -> 0x4E,
+  #tag_expr_method -> 0x4F,
+  #tag_expr_mut_method -> 0x50,
+  #tag_expr_index -> 0x51,
+  #tag_expr_infix -> 0x52,
+  #tag_expr_facet -> 0x53,
+  #tag_expr_op_func -> 0x54,
+  #tag_expr_opt_field -> 0x64,
+  #tag_expr_interp -> 0x67,
+  #tag_expr_field_meta -> 0x6C,
+  #tag_expr_method_meta -> 0x6D,
+  #tag_expr_mut_method_meta -> 0x6E,
+  #tag_expr_opt_field_meta -> 0x6F,
+};
 
 /// Resolves [receiver] to its canonical imported dotted unit path when it is an unshadowed whole-unit
 /// qualifier alias.
@@ -196,8 +173,8 @@ local hash_step_expr_member_ops(
 ) -> (FramedHasher, [HashWork]) = match expr {
   #exprMethodCall(x) -> hash_member_access(
     arena,
-    TAG_EXPR_FIELD_META,
-    TAG_EXPR_FIELD,
+    K[#tag_expr_field_meta],
+    K[#tag_expr_field],
     x.receiver,
     x.method,
     true,
@@ -210,8 +187,8 @@ local hash_step_expr_member_ops(
   ),
   #exprMutMethodCall(x) -> hash_member_access(
     arena,
-    TAG_EXPR_OPT_FIELD_META,
-    TAG_EXPR_OPT_FIELD,
+    K[#tag_expr_opt_field_meta],
+    K[#tag_expr_opt_field],
     x.receiver,
     x.method,
     true,
@@ -224,8 +201,8 @@ local hash_step_expr_member_ops(
   ),
   #exprField(x) -> hash_member_access(
     arena,
-    TAG_EXPR_METHOD_META,
-    TAG_EXPR_METHOD,
+    K[#tag_expr_method_meta],
+    K[#tag_expr_method],
     x.receiver,
     x.field,
     false,
@@ -238,8 +215,8 @@ local hash_step_expr_member_ops(
   ),
   #exprSafeField(x) -> hash_member_access(
     arena,
-    TAG_EXPR_MUT_METHOD_META,
-    TAG_EXPR_MUT_METHOD,
+    K[#tag_expr_mut_method_meta],
+    K[#tag_expr_mut_method],
     x.receiver,
     x.field,
     false,
@@ -276,15 +253,15 @@ local hash_step_expr_ops(
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) = match expr {
   #exprUnary(x) -> (
-    h.write_tag(TAG_EXPR_UNARY).write_u8(unary_op_tag(x.op)),
+    h.write_tag(K[#tag_expr_unary]).write_u8(unary_op_tag(x.op)),
     push_hw(work, #hwExpr(x.operand)),
   ),
   #exprBinary(x) -> (
-    h.write_tag(TAG_EXPR_BINARY).write_u8(bin_op_tag(x.op)),
+    h.write_tag(K[#tag_expr_binary]).write_u8(bin_op_tag(x.op)),
     push_hw(push_hw(work, #hwExpr(x.rhs)), #hwExpr(x.lhs)),
   ),
   #exprCall(x) -> {
-    res = hash_call_args(x.args, interner, h.write_tag(TAG_EXPR_CALL), work);
+    res = hash_call_args(x.args, interner, h.write_tag(K[#tag_expr_call]), work);
     (res[0], push_hw(res[1], #hwExpr(x.callee)))
   },
   #exprMethodCall(x) -> hash_step_expr_member_ops(
@@ -316,18 +293,18 @@ local hash_step_expr_ops(
     work,
   ),
   #exprIndex(x) -> (
-    h.write_tag(TAG_EXPR_INDEX),
+    h.write_tag(K[#tag_expr_index]),
     push_hw(push_hw(work, #hwExpr(x.index)), #hwExpr(x.receiver)),
   ),
   #exprInfixCall(x) -> (
-    hash_ident_ref(x.op, interner, local_env, alpha, h.write_tag(TAG_EXPR_INFIX)),
+    hash_ident_ref(x.op, interner, local_env, alpha, h.write_tag(K[#tag_expr_infix])),
     push_hw(push_hw(work, #hwExpr(x.rhs)), #hwExpr(x.lhs)),
   ),
   #exprReadFacet(x) -> (
-    h.write_tag(TAG_EXPR_FACET).write_str(interner_resolve_or_empty(interner, x.facet)),
+    h.write_tag(K[#tag_expr_facet]).write_str(interner_resolve_or_empty(interner, x.facet)),
     push_hw(work, #hwExpr(x.receiver)),
   ),
-  #exprOpFunc(op) -> (h.write_tag(TAG_EXPR_OP_FUNC).write_u8(bin_op_tag(op)), work),
+  #exprOpFunc(op) -> (h.write_tag(K[#tag_expr_op_func]).write_u8(bin_op_tag(op)), work),
   other -> hash_step_expr_data(arena, other, interner, h, work),
 };
 
@@ -351,10 +328,10 @@ local hash_string_interp(
   h: FramedHasher,
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) {
-  h0 = h.write_tag(TAG_EXPR_INTERP).write_u64(parts.len);
+  h0 = h.write_tag(K[#tag_expr_interp]).write_u64(parts.len);
   // Reference `Utf8String` so shadowing or local redefinitions affect interpolation digests.
   h1 = match interner_get(interner, "Utf8String") {
-    #none -> h0.write_tag(TAG_EXPR_INTERP_DEFAULT).write_str("Utf8String"),
+    #none -> h0.write_tag(K[#tag_expr_interp_default]).write_str("Utf8String"),
     utf8_sym -> hash_ident_ref(utf8_sym, interner, local_env, alpha, h0),
   };
   w1 = loop i {
@@ -368,8 +345,8 @@ local hash_string_interp(
     while i < parts.len;
     pt: AstStringPart = parts[i] else #outOfBounds -> #strLit(SymId(raw: 0));
     ch' = match pt {
-      #strLit(s) -> ch.write_tag(TAG_STR_PART_LIT).write_str(interner_resolve_or_empty(interner, s)),
-      #strHole(_) -> ch.write_tag(TAG_STR_PART_HOLE),
+      #strLit(s) -> ch.write_tag(K[#tag_str_part_lit]).write_str(interner_resolve_or_empty(interner, s)),
+      #strHole(_) -> ch.write_tag(K[#tag_str_part_hole]),
     };
   }.ch;
   (h2, w1)
@@ -399,15 +376,15 @@ hash_step_expr(
 ) -> (FramedHasher, [HashWork]) = match ast_expr(arena, id) {
   #none -> (h, work),
   expr -> match expr {
-    #exprInt(s) -> (hash_lit(TAG_EXPR_INT, s, interner, h), work),
-    #exprRat(s) -> (hash_lit(TAG_EXPR_RAT, s, interner, h), work),
-    #exprFloat(s) -> (hash_lit(TAG_EXPR_FLOAT, s, interner, h), work),
-    #exprString(s) -> (hash_lit(TAG_EXPR_STRING, s, interner, h), work),
+    #exprInt(s) -> (hash_lit(K[#tag_expr_int], s, interner, h), work),
+    #exprRat(s) -> (hash_lit(K[#tag_expr_rat], s, interner, h), work),
+    #exprFloat(s) -> (hash_lit(K[#tag_expr_float], s, interner, h), work),
+    #exprString(s) -> (hash_lit(K[#tag_expr_string], s, interner, h), work),
     #exprStringInterp(parts) -> hash_string_interp(parts, interner, local_env, alpha, h, work),
-    #exprBool(b) -> (h.write_tag(TAG_EXPR_BOOL).write_bool(b), work),
-    #exprAtom(s) -> (hash_lit(TAG_EXPR_ATOM, s, interner, h), work),
+    #exprBool(b) -> (h.write_tag(K[#tag_expr_bool]).write_bool(b), work),
+    #exprAtom(s) -> (hash_lit(K[#tag_expr_atom], s, interner, h), work),
     #exprName(sym) -> (hash_ident_ref(sym, interner, local_env, alpha, h), work),
-    #exprThis -> (h.write_tag(TAG_EXPR_THIS), work),
+    #exprThis -> (h.write_tag(K[#tag_expr_this]), work),
     other -> hash_step_expr_ops(arena, other, interner, local_env, alpha, h, work),
   },
 };

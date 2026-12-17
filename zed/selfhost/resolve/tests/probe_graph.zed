@@ -103,7 +103,7 @@ local render_cycle(rep: ImportCycleReport, it: StringInterner) -> Utf8String {
   str_join(ids, ",") ++ "|" ++ str_join(paths, ">") ++ "|" ++ str_join(spans, ",") ++ "|" ++ flag
 }
 
-/// Runs `canonical_import_cycles` and renders each report with [render_cycle], as `item;` each.
+/// Runs `canonical_import_cycles` and renders each report with `render_cycle`, as `item;` each.
 ///
 /// ## Returns
 /// The rendered reports.

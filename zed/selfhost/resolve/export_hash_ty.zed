@@ -38,55 +38,33 @@ import resolve.export_hash_ty_meta.{hash_arrow_type, hash_type_side_tables_prefi
 
 import span.types.{span_synthetic};
 
-local TAG_DECL_STRUCT = 0x04;
-
-local TAG_STRUCT_FIELD = 0x10;
-
-local TAG_STRUCT_IMPLEMENTS = 0x11;
-
-local TAG_STRUCT_LAW = 0x12;
-
-local TAG_TY_NAME = 0x70;
-
-local TAG_TY_APP = 0x71;
-
-local TAG_TY_ATOM = 0x72;
-
-local TAG_TY_ATOM_APP = 0x73;
-
-local TAG_TY_ANY_ATOM = 0x74;
-
-local TAG_TY_INFER = 0x75;
-
-local TAG_TY_LIT_INT = 0x76;
-
-local TAG_TY_LIT_RAT = 0x77;
-
-local TAG_TY_LIT_FLOAT = 0x78;
-
-local TAG_TY_LIT_BOOL = 0x79;
-
-local TAG_TY_LIT_STRING = 0x7A;
-
-local TAG_TY_RANGE = 0x7B;
-
-local TAG_TY_ARRAY = 0x7C;
-
-local TAG_TY_TUPLE = 0x7D;
-
-local TAG_TY_RECORD = 0x7E;
-
-local TAG_TY_NOT = 0x7F;
-
-local TAG_TY_AND = 0x80;
-
-local TAG_TY_OR = 0x81;
-
-local TAG_TY_DIFF = 0x82;
-
-local TAG_TY_ERROR = 0x84;
-
-local TAG_TY_ARRAY_DIMS = 0x85;
+local K = {
+  #tag_decl_struct -> 0x04,
+  #tag_struct_field -> 0x10,
+  #tag_struct_implements -> 0x11,
+  #tag_struct_law -> 0x12,
+  #tag_ty_name -> 0x70,
+  #tag_ty_app -> 0x71,
+  #tag_ty_atom -> 0x72,
+  #tag_ty_atom_app -> 0x73,
+  #tag_ty_any_atom -> 0x74,
+  #tag_ty_infer -> 0x75,
+  #tag_ty_lit_int -> 0x76,
+  #tag_ty_lit_rat -> 0x77,
+  #tag_ty_lit_float -> 0x78,
+  #tag_ty_lit_bool -> 0x79,
+  #tag_ty_lit_string -> 0x7A,
+  #tag_ty_range -> 0x7B,
+  #tag_ty_array -> 0x7C,
+  #tag_ty_tuple -> 0x7D,
+  #tag_ty_record -> 0x7E,
+  #tag_ty_not -> 0x7F,
+  #tag_ty_and -> 0x80,
+  #tag_ty_or -> 0x81,
+  #tag_ty_diff -> 0x82,
+  #tag_ty_error -> 0x84,
+  #tag_ty_array_dims -> 0x85,
+};
 
 /// Frames named/unnamed type arguments and schedules their `TypeId`s in reverse.
 ///
@@ -164,9 +142,9 @@ local hash_array_type(
   h: FramedHasher,
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) = match arena.array_dims_map.get(id) {
-  #notFound -> (h.write_tag(TAG_TY_ARRAY), push_hw(work, #hwType(inner))),
+  #notFound -> (h.write_tag(K[#tag_ty_array]), push_hw(work, #hwType(inner))),
   dims -> {
-    h0 = h.write_tag(TAG_TY_ARRAY_DIMS).write_u64(dims.len);
+    h0 = h.write_tag(K[#tag_ty_array_dims]).write_u64(dims.len);
     h1 = loop i {
       initial .ch = h0;
       while i < dims.len;
@@ -210,16 +188,16 @@ local hash_step_type_compound(
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) = match ty {
   #tyRange(r) -> {
-    h1 = h.write_tag(TAG_TY_RANGE).write_u8(range_kind_tag(r.kind));
+    h1 = h.write_tag(K[#tag_ty_range]).write_u8(range_kind_tag(r.kind));
     h2 = h1.write_bool(r.low >= 0).write_bool(r.high >= 0);
     w1: [HashWork] = if r.high >= 0 then push_hw(work, #hwExpr(r.high)) else work;
     w2: [HashWork] = if r.low >= 0 then push_hw(w1, #hwExpr(r.low)) else w1;
     (h2, push_hw(w2, #hwType(r.base)))
   },
   #tyArray(inner) -> hash_array_type(arena, id, inner, interner, h, work),
-  #tyTuple(items) -> hash_type_list(TAG_TY_TUPLE, items, h, work),
+  #tyTuple(items) -> hash_type_list(K[#tag_ty_tuple], items, h, work),
   #tyRecord(fields) -> {
-    h0 = h.write_tag(TAG_TY_RECORD).write_u64(fields.len);
+    h0 = h.write_tag(K[#tag_ty_record]).write_u64(fields.len);
     h1 = loop i {
       initial .ch = h0;
       while i < fields.len;
@@ -235,12 +213,12 @@ local hash_step_type_compound(
     }.cw;
     (h1, w1)
   },
-  #tyNot(inner) -> (h.write_tag(TAG_TY_NOT), push_hw(work, #hwType(inner))),
-  #tyAnd(items) -> hash_type_list(TAG_TY_AND, items, h, work),
-  #tyOr(items) -> hash_type_list(TAG_TY_OR, items, h, work),
-  #tyDiff(d) -> (h.write_tag(TAG_TY_DIFF), push_hw(push_hw(work, #hwType(d.excluded)), #hwType(d.base))),
+  #tyNot(inner) -> (h.write_tag(K[#tag_ty_not]), push_hw(work, #hwType(inner))),
+  #tyAnd(items) -> hash_type_list(K[#tag_ty_and], items, h, work),
+  #tyOr(items) -> hash_type_list(K[#tag_ty_or], items, h, work),
+  #tyDiff(d) -> (h.write_tag(K[#tag_ty_diff]), push_hw(push_hw(work, #hwType(d.excluded)), #hwType(d.base))),
   #tyArrow(ar) -> hash_arrow_type(arena, id, ar.params, ar.partial, ar.ret, interner, h, work),
-  #tyError -> (h.write_tag(TAG_TY_ERROR), work),
+  #tyError -> (h.write_tag(K[#tag_ty_error]), work),
   _ -> (h, work),
 };
 
@@ -272,23 +250,26 @@ hash_step_type(
     h0 = pre[0];
     w0 = pre[1];
     match ty {
-      #tyName(path) -> (hash_type_path(path, interner, local_env, ty_alpha, h0.write_tag(TAG_TY_NAME)), w0),
+      #tyName(path) -> (
+        hash_type_path(path, interner, local_env, ty_alpha, h0.write_tag(K[#tag_ty_name])),
+        w0,
+      ),
       #tyApply(a) -> {
-        h1 = hash_type_path(a.path, interner, local_env, ty_alpha, h0.write_tag(TAG_TY_APP));
+        h1 = hash_type_path(a.path, interner, local_env, ty_alpha, h0.write_tag(K[#tag_ty_app]));
         hash_type_args(a.args, interner, h1, w0)
       },
-      #tyAtom(sym) -> (hash_lit(TAG_TY_ATOM, sym, interner, h0), w0),
+      #tyAtom(sym) -> (hash_lit(K[#tag_ty_atom], sym, interner, h0), w0),
       #tyAtomApply(a) -> {
-        h1 = h0.write_tag(TAG_TY_ATOM_APP).write_str(interner_resolve_or_empty(interner, a.name));
+        h1 = h0.write_tag(K[#tag_ty_atom_app]).write_str(interner_resolve_or_empty(interner, a.name));
         hash_type_args(a.args, interner, h1, w0)
       },
-      #tyAnyAtom -> (h0.write_tag(TAG_TY_ANY_ATOM), w0),
-      #tyInfer -> (h0.write_tag(TAG_TY_INFER), w0),
-      #tyLitInt(sl) -> (hash_signed_lit(TAG_TY_LIT_INT, sl.neg, sl.text, interner, h0), w0),
-      #tyLitRat(sl) -> (hash_signed_lit(TAG_TY_LIT_RAT, sl.neg, sl.text, interner, h0), w0),
-      #tyLitFloat(sl) -> (hash_signed_lit(TAG_TY_LIT_FLOAT, sl.neg, sl.text, interner, h0), w0),
-      #tyLitBool(b) -> (h0.write_tag(TAG_TY_LIT_BOOL).write_bool(b), w0),
-      #tyLitString(s) -> (hash_lit(TAG_TY_LIT_STRING, s, interner, h0), w0),
+      #tyAnyAtom -> (h0.write_tag(K[#tag_ty_any_atom]), w0),
+      #tyInfer -> (h0.write_tag(K[#tag_ty_infer]), w0),
+      #tyLitInt(sl) -> (hash_signed_lit(K[#tag_ty_lit_int], sl.neg, sl.text, interner, h0), w0),
+      #tyLitRat(sl) -> (hash_signed_lit(K[#tag_ty_lit_rat], sl.neg, sl.text, interner, h0), w0),
+      #tyLitFloat(sl) -> (hash_signed_lit(K[#tag_ty_lit_float], sl.neg, sl.text, interner, h0), w0),
+      #tyLitBool(b) -> (h0.write_tag(K[#tag_ty_lit_bool]).write_bool(b), w0),
+      #tyLitString(s) -> (hash_lit(K[#tag_ty_lit_string], s, interner, h0), w0),
       other -> hash_step_type_compound(arena, id, other, interner, h0, w0),
     }
   },
@@ -325,7 +306,7 @@ hash_struct_decl(
   h: FramedHasher,
   work: [HashWork],
 ) -> (AlphaScope, FramedHasher, [HashWork]) {
-  h0 = h.write_tag(TAG_DECL_STRUCT);
+  h0 = h.write_tag(K[#tag_decl_struct]);
   h1 = if include_name then h0.write_str(interner_resolve_or_empty(interner, name)) else h0;
   ta0 = alpha_push_scope(ty_alpha);
   w0 = push_hw(work, #hwPopTypeScope);
@@ -339,7 +320,7 @@ hash_struct_decl(
     while i < laws.len;
     lw: AstStructLaw = laws[laws.len - 1 - i]
       else #outOfBounds -> AstStructLaw(name: SymId(raw: 0), params: [], body: -1, span: span_synthetic());
-    c0 = ch.write_tag(TAG_STRUCT_LAW).write_str(interner_resolve_or_empty(interner, lw.name));
+    c0 = ch.write_tag(K[#tag_struct_law]).write_str(interner_resolve_or_empty(interner, lw.name));
     lr = push_hash_law_body(arena, lw.params, lw.body, -1, c0, cw);
     ch' = lr[0];
     cw' = lr[1];
@@ -362,14 +343,14 @@ hash_struct_decl(
       );
     match f {
       #sfTyped(sf) -> {
-        c0 = ch.write_tag(TAG_STRUCT_FIELD).write_bool(sf.local_kw);
+        c0 = ch.write_tag(K[#tag_struct_field]).write_bool(sf.local_kw);
         c1 = c0.write_bool(sf.default_expr >= 0);
         ch' = c1.write_str(interner_resolve_or_empty(interner, sf.name));
         w_d: [HashWork] = if sf.default_expr >= 0 then push_hw(cw, #hwExpr(sf.default_expr)) else cw;
         cw' = push_hw(w_d, #hwType(sf.ty));
       },
       #sfImport(imp) -> {
-        c0 = hash_type_path(imp.path, interner, local_env, ta1, ch.write_tag(TAG_STRUCT_IMPLEMENTS));
+        c0 = hash_type_path(imp.path, interner, local_env, ta1, ch.write_tag(K[#tag_struct_implements]));
         c1 = c0.write_u64(imp.args.len);
         ar = loop j {
           initial .ah = c1;

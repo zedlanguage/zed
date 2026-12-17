@@ -4,24 +4,10 @@
 //! Mirrors `crates/zed-ds/src/id.rs` with zero ambient capabilities and linear `RC=1` array update helpers
 //! (`set_int`, `set_bool`, `set_str`, `set_node`) so hot loops never trigger Perceus `RC=2` array copies.
 
-/// Maximum unsigned 32-bit integer value (`2^32 - 1 = 4294967295`), reserved as the out-of-band sentinel
-/// across arenas, graphs, and union-find forests.
-///
-/// ## Returns
-/// The exact integer constant `$2^{32} - 1$`. Maximum unsigned 32-bit integer (`2^32 - 1`).
-local DS_U32_MAX = 4294967295;
-
-/// Decimal radix (`10`).
-local DS_DEC_BASE = 10;
-
-/// Maximum decimal digit (`9`).
-local DS_DEC_MAX_DIGIT = 9;
-
-/// ASCII `'0'` codepoint (`48`).
-local DS_ASCII_ZERO = 48;
+local K = { #ds_u32_max -> 4294967295, #ds_dec_base -> 10, #ds_dec_max_digit -> 9, #ds_ascii_zero -> 48 };
 
 /// Returns the maximum unsigned 32-bit identifier sentinel (`2^32 - 1`).
-u32_max() -> int = DS_U32_MAX;
+u32_max() -> int = K[#ds_u32_max];
 
 /// Constructs a raw `u32`-backed identifier handle from its zero-based integer.
 ///
@@ -127,8 +113,8 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial cur = mag;
     initial .rev: [int] = [];
     while cur > 0;
-    rev' = rev.push(cur mod DS_DEC_BASE);
-    cur' = cur div DS_DEC_BASE;
+    rev' = rev.push(cur mod K[#ds_dec_base]);
+    cur' = cur div K[#ds_dec_base];
   }.rev;
   // Concatenate digit characters in most-significant-first order.
   body = loop {
@@ -136,7 +122,8 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial .acc = "";
     while i >= 0;
     d = digits[i] else #outOfBounds -> 0;
-    ch = if d >= 0 && d <= DS_DEC_MAX_DIGIT then from_codepoint(DS_ASCII_ZERO + d) else "0";
+    cp = K[#ds_ascii_zero] + d;
+    ch = if d >= 0 && d <= K[#ds_dec_max_digit] && cp is int[0..=127] then from_codepoint(cp) else "0";
     acc' = acc ++ ch;
     i' = i - 1;
   }.acc;

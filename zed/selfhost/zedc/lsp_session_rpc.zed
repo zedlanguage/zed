@@ -44,11 +44,7 @@ import zedc.lsp_session_rpc_index.{
   semantic_token_types,
 };
 
-/// JSON-RPC 2.0 invalid params error code (`-32602`).
-local RPC_ERR_INVALID_PARAMS = -32602;
-
-/// JSON-RPC 2.0 internal error code (`-32603`).
-local RPC_ERR_INTERNAL = -32603;
+local K = { #rpc_err_invalid_params -> -32602, #rpc_err_internal -> -32603 };
 
 /// Pure incremental workspace session embedded inside `LspServer`.
 ///
@@ -267,7 +263,7 @@ local sync_doc_from_params(
     u -> u,
   };
   match uri_opt {
-    #none -> #err(json_rpc_error(id, RPC_ERR_INVALID_PARAMS, "missing textDocument.uri")),
+    #none -> #err(json_rpc_error(id, K[#rpc_err_invalid_params], "missing textDocument.uri")),
     uri -> {
       inline = match params_id {
         #none -> #none,
@@ -275,7 +271,7 @@ local sync_doc_from_params(
       };
       src_opt: Utf8String | #none = match inline { #none -> docs.get(uri) else #notFound -> #none, s -> s };
       match src_opt {
-        #none -> #err(json_rpc_error(id, RPC_ERR_INVALID_PARAMS, "unknown document uri")),
+        #none -> #err(json_rpc_error(id, K[#rpc_err_invalid_params], "unknown document uri")),
         src -> #ok((lsp_workspace_session_apply_edit(session, uri, src), uri, src)),
       }
     },
@@ -287,7 +283,7 @@ local resolve_scalar_pos(src: Utf8String, id: RpcId, doc: JsonDoc, params_id: in
   | #err(Utf8String) {
   pos_node = match params_id { #none -> #none, pid -> json_get(doc, pid, "position") };
   match extract_position(doc, pos_node) {
-    #none -> #err(json_rpc_error(id, RPC_ERR_INVALID_PARAMS, "missing position")),
+    #none -> #err(json_rpc_error(id, K[#rpc_err_invalid_params], "missing position")),
     pair -> {
       (line, utf16_col) = pair;
       sc = match line_span_at(src, line) {
@@ -356,14 +352,14 @@ local handle_live_patch(
       match fn_opt {
         #none -> (
           s1,
-          json_rpc_error(id, RPC_ERR_INVALID_PARAMS, "missing `function` parameter for zed/livePatch"),
+          json_rpc_error(id, K[#rpc_err_invalid_params], "missing `function` parameter for zed/livePatch"),
         ),
         fn_name -> if !s1.live_patch_enabled {
-          (s1, json_rpc_error(id, RPC_ERR_INTERNAL, "live patching disabled (pass `--live-patch`)"))
+          (s1, json_rpc_error(id, K[#rpc_err_internal], "live patching disabled (pass `--live-patch`)"))
         } else {
           (_atoms, exists) = inspect_unit_atoms_pure(src, s1.syntax_mode, fn_name);
           if !exists {
-            (s1, json_rpc_error(id, RPC_ERR_INTERNAL, "unknown function `" ++ fn_name ++ "`"))
+            (s1, json_rpc_error(id, K[#rpc_err_internal], "unknown function `" ++ fn_name ++ "`"))
           } else {
             key = uri ++ "::" ++ fn_name;
             prev_ver = s1.fn_versions.get(key) else #notFound -> 0;

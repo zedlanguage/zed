@@ -62,7 +62,7 @@ struct PatAllocOut { pats: PatArena, idx: int }
 /// - [cover]: Semantic coverage `TypeId`.
 struct PatTypesOut { arena: TypeArena, accept: int, cover: int }
 
-/// Evaluation mode for [eval_pat_type].
+/// Evaluation mode for `eval_pat_type`.
 ///
 /// ## Variants
 /// - [#accept]: Compute acceptance type and detect any non-exact sub-pattern.
@@ -70,7 +70,7 @@ struct PatTypesOut { arena: TypeArena, accept: int, cover: int }
 /// - [#override]: Replace `(target_idx, replacement_ty)` in one `$O(|pat|)` pass.
 type PatEvalMode = #accept | #cover | #override((int, int));
 
-/// Iterative worklist frame for [eval_pat_type].
+/// Iterative worklist frame for `eval_pat_type`.
 ///
 /// ## Variants
 /// - [#enter]: Visit `PatIdx`.
@@ -172,7 +172,7 @@ local push_flat_or(
   }.w
 }
 
-/// Loop state for [eval_pat_type].
+/// Loop state for `eval_pat_type`.
 ///
 /// ## Fields
 /// - [ar]: Current type arena.
@@ -181,7 +181,7 @@ local push_flat_or(
 /// - [has_non_exact]: `true` once a non-exact sub-pattern was visited.
 local struct PatEvalState { ar: TypeArena, work: [PatEvalStep], out: [int], has_non_exact: bool }
 
-/// Mode-derived constants for [eval_pat_type].
+/// Mode-derived constants for `eval_pat_type`.
 ///
 /// ## Fields
 /// - [is_cover]: `true` in [PatEvalMode] `#cover`.
@@ -276,7 +276,7 @@ local enter_record(st: PatEvalState, rp: (bool, int, [(int, int)])) -> PatEvalSt
   }
 }
 
-/// Visits pattern node [idx] (the `#enter` step of [eval_pat_type]).
+/// Visits pattern node [idx] (the `#enter` step of `eval_pat_type`).
 ///
 /// ## Params
 /// - [pats]: Pattern arena.
@@ -331,7 +331,7 @@ local finish_record(st: PatEvalState, rp: (bool, int, [int])) -> PatEvalState {
   st with { ar = s.arena, out = orest.push(s.id) }
 }
 
-/// Runs one non-`#enter` step of [eval_pat_type].
+/// Runs one non-`#enter` step of `eval_pat_type`.
 ///
 /// ## Params
 /// - [st]: Loop state (current step already popped).

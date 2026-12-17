@@ -73,20 +73,13 @@ import resolve.walk_tables.{ResolutionTables};
 
 import span.types.{span_synthetic};
 
-/// Out-of-bounds test handle for negative lookup checks.
-local OOB_TEST_ID = 99999;
-
-/// Sentinel negative ID indicating a punned field or argument without an explicit value expression.
-local PUNNED_VALUE_ID = -1;
-
-/// Synthetic unit ID for the current compilation unit under test.
-local CUR_UNIT_RAW = 0;
-
-/// Synthetic unit ID for an imported upstream compilation unit.
-local UPSTREAM_UNIT_RAW = 1;
-
-/// Synthetic BLAKE3 tag for building distinct test fingerprints.
-local TEST_FP_TAG = 7;
+local K = {
+  #oob_test_id -> 99999,
+  #punned_value_id -> -1,
+  #cur_unit_raw -> 0,
+  #upstream_unit_raw -> 1,
+  #test_fp_tag -> 7,
+};
 
 /// Bundle of interned test symbols for AST query extraction tests.
 struct TestSyms {
@@ -120,7 +113,7 @@ struct QueryTestFixture {
 
 /// Builds a synthetic non-absent [DefFingerprint] from [label].
 local make_test_fp(label: Utf8String) -> DefFingerprint = DefFingerprint(
-  digest: hasher_new(#module).write_tag(TEST_FP_TAG).write_str(label).finish,
+  digest: hasher_new(#module).write_tag(K[#test_fp_tag]).write_str(label).finish,
 );
 
 /// Builds an empty [ResolutionTables] value for test fixtures.
@@ -216,13 +209,13 @@ local push_expr_and_ty_nodes(a0: AstArena, s: TestSyms) -> (AstArena, int, int) 
   (a4, e_loc) = ast_push_expr(a3, #exprName(s.loc_val), sp);
   (a5, _) = ast_push_expr(
     a4,
-    #exprRecord([AstRecordField(name: s.pun_rec, value: PUNNED_VALUE_ID, span: sp)]),
+    #exprRecord([AstRecordField(name: s.pun_rec, value: K[#punned_value_id], span: sp)]),
     sp,
   );
   (a6, _) = ast_push_expr(
     a5,
     #exprCall(
-      AstExprCall(callee: e_loc, args: [AstCallArg(label: s.pun_arg, value: PUNNED_VALUE_ID, span: sp)]),
+      AstExprCall(callee: e_loc, args: [AstCallArg(label: s.pun_arg, value: K[#punned_value_id], span: sp)]),
     ),
     sp,
   );
@@ -261,7 +254,7 @@ local build_query_test_fixture() -> QueryTestFixture {
         receiver: s.recv,
         name: s.sin,
         params: [],
-        ret_ty: PUNNED_VALUE_ID,
+        ret_ty: K[#punned_value_id],
         body: e_loc,
         tests: [],
       ),
@@ -313,7 +306,7 @@ local build_query_test_resolved(s: TestSyms, e_m: int, e_loc: int) -> ResolvedUn
     name: s.loc_val,
     kind: #dkParam,
     visibility: #visLocal,
-    unit: UnitId(raw: CUR_UNIT_RAW),
+    unit: UnitId(raw: K[#cur_unit_raw]),
     scope: ScopeId(raw: 0),
     span: sp,
     is_top: false,
@@ -322,15 +315,15 @@ local build_query_test_resolved(s: TestSyms, e_m: int, e_loc: int) -> ResolvedUn
     name: s.sin,
     kind: #dkFunc,
     visibility: #visPublic,
-    unit: UnitId(raw: UPSTREAM_UNIT_RAW),
+    unit: UnitId(raw: K[#upstream_unit_raw]),
     scope: ScopeId(raw: 0),
     span: sp,
     is_top: true,
   );
   er0: Map(int, Resolution) = Map();
-  er1 = er0.set(e_m, #resUnitQual(UnitId(raw: UPSTREAM_UNIT_RAW))).set(e_loc, #resSingle(DefId(raw: 0)));
+  er1 = er0.set(e_m, #resUnitQual(UnitId(raw: K[#upstream_unit_raw]))).set(e_loc, #resSingle(DefId(raw: 0)));
   ResolvedUnit(
-    unit: UnitId(raw: CUR_UNIT_RAW),
+    unit: UnitId(raw: K[#cur_unit_raw]),
     root_scope: ScopeId(raw: 0),
     defs: [def_local, def_upstream],
     scopes: [],
@@ -352,7 +345,10 @@ local test_query_helper_edge_branches() -> bool {
   alias_map = empty_alias.set(sym_b.raw, ["pkg.math"]);
 
   no_lit = match query_qualified_receiver_units(arena2, eid_lit, alias_map) { #none -> true, _ -> false };
-  no_oob = match query_qualified_receiver_units(arena2, OOB_TEST_ID, alias_map) { #none -> true, _ -> false };
+  no_oob = match query_qualified_receiver_units(arena2, K[#oob_test_id], alias_map) {
+    #none -> true,
+    _ -> false,
+  };
   hit_name = match query_qualified_receiver_units(arena2, eid_name, alias_map) {
     #none -> false,
     us -> us.len == 1,
@@ -362,7 +358,7 @@ local test_query_helper_edge_branches() -> bool {
     name: sym_a,
     kind: #dkParam,
     visibility: #visLocal,
-    unit: UnitId(raw: CUR_UNIT_RAW),
+    unit: UnitId(raw: K[#cur_unit_raw]),
     scope: ScopeId(raw: 0),
     span: sp,
     is_top: false,
@@ -371,13 +367,13 @@ local test_query_helper_edge_branches() -> bool {
     name: sym_b,
     kind: #dkFunc,
     visibility: #visPublic,
-    unit: UnitId(raw: CUR_UNIT_RAW),
+    unit: UnitId(raw: K[#cur_unit_raw]),
     scope: ScopeId(raw: 0),
     span: sp,
     is_top: true,
   );
   resolved = ResolvedUnit(
-    unit: UnitId(raw: CUR_UNIT_RAW),
+    unit: UnitId(raw: K[#cur_unit_raw]),
     root_scope: ScopeId(raw: 0),
     defs: [local_param_def, same_func_def],
     scopes: [],
@@ -387,12 +383,12 @@ local test_query_helper_edge_branches() -> bool {
     errors: [],
   );
 
-  oob_not_local = !query_is_strictly_local_resolution(resolved, #resSingle(DefId(raw: OOB_TEST_ID)));
+  oob_not_local = !query_is_strictly_local_resolution(resolved, #resSingle(DefId(raw: K[#oob_test_id])));
   param_is_local = query_is_strictly_local_resolution(resolved, #resSingle(DefId(raw: 0)));
   func_not_local = !query_is_strictly_local_resolution(resolved, #resSingle(DefId(raw: 1)));
 
   prel_ns = ns_index(def_kind_namespace(#dkPrelude(false), #nsType)) == ns_index(#nsType);
-  imp_info = DefImportInfo(target_unit: UnitId(raw: CUR_UNIT_RAW), target_def: PUNNED_VALUE_ID);
+  imp_info = DefImportInfo(target_unit: UnitId(raw: K[#cur_unit_raw]), target_def: K[#punned_value_id]);
   imp_ns = ns_index(def_kind_namespace(#dkImport(imp_info), #nsValue)) == ns_index(#nsValue);
   struct_ns = ns_index(def_kind_namespace(#dkStruct, #nsValue)) == ns_index(#nsType);
   dotted_ok = format_dotted(it2, [sym_a, sym_b]) == "pkg.math";
@@ -442,7 +438,7 @@ local test_extract_from_ref_specs() -> bool {
 local test_extract_unit_symbol_queries_from_ast() -> bool {
   fx = build_query_test_fixture();
   unames0: Map(int, Utf8String) = Map();
-  unit_names = unames0.set(UPSTREAM_UNIT_RAW, "pkg.math");
+  unit_names = unames0.set(K[#upstream_unit_raw], "pkg.math");
   fp_sin = make_test_fp("pkg.math::sin");
   base_fps = unit_export_fingerprints_empty();
   math_fps = base_fps with { value_fps = base_fps.value_fps.set("sin", fp_sin) };
