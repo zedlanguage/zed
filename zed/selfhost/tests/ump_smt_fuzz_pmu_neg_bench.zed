@@ -1,0 +1,19 @@
+//! UMP-6A Fail-Closed Core-0 Hardware-PMU Negative Controls (MUST FAIL CLOSED).
+
+/// Intentional O(n^2) pairwise collision scan: MUST fail the O(n) work-ratio PMU gate.
+bench_neg_quadratic_collision_scan(n: int[0..=65536]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (if i * 2 == j * 2 then 1 else 0);
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Intentional heap allocation inside an `O(1)` `ExpectZero` benchmark: MUST fail closed.
+bench_o1_neg_unexpected_alloc(n: int[0..=65536]) -> int {
+  a = [n, n + 1, n + 2, n + 3];
+  a.len
+}

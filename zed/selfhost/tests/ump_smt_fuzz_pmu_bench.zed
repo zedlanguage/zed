@@ -1,0 +1,111 @@
+//! UMP-6A Core-0 Hardware-PMU Scaling Benchmarks (`1x -> 8x`, `ZED_BENCH_REQUIRE_PMU=1`) for the pure-Zed
+//! QF_BV key-collision solver, Law M2a/M3 fuzzers, and `StaticMemoryPlan` BLAKE3 commitment.
+
+import zir.memory_plan.{
+  NodeElisionPlan,
+  RegionElisionPlan,
+  StaticCard,
+  StaticMemoryPlan,
+  StaticMemoryPlanStats,
+  StaticPlacement,
+  node_elision_plan_empty,
+  region_elision_plan_empty,
+  static_memory_plan_digest,
+};
+
+/// Bit-width of unboxed 62-bit modular arithmetic (fits in machine `i64` with zero BigInt allocation).
+local BV62_BITS = 62;
+
+/// Unboxed 62-bit modulus (`2^62`).
+local BV62_MOD = 4611686018427387904;
+
+/// Unboxed 62-bit half-modulus (`2^61`).
+local BV62_HALF = 2305843009213693952;
+
+/// Projects [x] into signed 62-bit two's-complement space without heap allocation.
+local wrap_i62(x: int) -> int {
+  r = x mod BV62_MOD;
+  u = if r < 0 then r + BV62_MOD else r;
+  if u >= BV62_HALF then u - BV62_MOD else u
+}
+
+/// Zeroed [StaticMemoryPlanStats] helper.
+local empty_stats() -> StaticMemoryPlanStats = StaticMemoryPlanStats(
+  unique_values: 0,
+  known_shared_values: 0,
+  borrowed_values: 0,
+  stack_local_values: 0,
+  elided_cow_checks: 0,
+  unconditional_reuses: 0,
+  unconditional_dismantles: 0,
+  unique_drops: 0,
+  shared_drops: 0,
+);
+
+/// O(1) zero-allocation Core-0 PMU benchmark: 2-adic QF_BV collision partner check.
+bench_o1_smt_2adic_witness(n: int[0..=65536]) -> int {
+  k = 3;
+  step = shl(1, BV62_BITS - k);
+  i2 = wrap_i62(n + step);
+  if i2 != n then 1 else 0
+}
+
+/// O(n) Core-0 PMU benchmark: Law M2a duplicate-key last-write-wins Map fuzzing over `n` keys.
+bench_alloc_law_m2a_map_fuzz(n: int[0..=65536]) -> int {
+  res = loop i {
+    initial .m: Map(int, int) = {};
+    while i < n;
+    m1 = m.set(i, i * 2 + 1);
+    m' = m1.set(i, i * 2 + 2);
+  }.m;
+  res.len
+}
+
+/// O(n) Core-0 PMU benchmark: Law M3 Set idempotence fuzzing over `n` keys.
+bench_alloc_law_m3_set_fuzz(n: int[0..=65536]) -> int {
+  res = loop i {
+    initial .s: Set(int) = Set();
+    while i < n;
+    s1 = s.insert(i);
+    s' = s1.insert(i);
+  }.s;
+  res.len
+}
+
+/// O(n) Core-0 PMU benchmark: linear-time `static_memory_plan_digest` over an `n`-value plan.
+bench_alloc_cert_digest_linear(n: int[0..=65536]) -> int {
+  cards = loop i {
+    initial .acc: [StaticCard] = [];
+    while i < n;
+    acc' = acc.push(if i mod 2 == 0 then #unique else #dynamic);
+  }.acc;
+  places = loop i {
+    initial .acc: [StaticPlacement] = [];
+    while i < n;
+    acc' = acc.push(#heap);
+  }.acc;
+  nodes = loop i {
+    initial .acc: [NodeElisionPlan] = [];
+    while i < n;
+    acc' = acc.push(node_elision_plan_empty());
+  }.acc;
+  plan = StaticMemoryPlan(
+    value_card: cards,
+    value_placement: places,
+    node_elisions: nodes,
+    region_elisions: [region_elision_plan_empty()],
+    func_return_cards: [],
+    func_param_seeds: [],
+    stats: empty_stats(),
+  );
+  static_memory_plan_digest(plan).bytes.len
+}
+
+/// Entry point verifying all 4 positive benchmark kernels return expected outputs.
+main() -> int {
+  ok = bench_o1_smt_2adic_witness(7) == 1
+    && bench_alloc_law_m2a_map_fuzz(8) == 8
+    && bench_alloc_law_m3_set_fuzz(8) == 8
+    && bench_alloc_cert_digest_linear(8) == 32;
+  if ok { 0 } else { 1 }
+}
