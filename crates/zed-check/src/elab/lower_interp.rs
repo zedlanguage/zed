@@ -417,17 +417,16 @@ fn lower_kernel_hole_conv(
         if is_prelude {
             let term = raw_terms.get(*cursor).copied().unwrap_or(TermId(0));
             *cursor += 1;
-            if let Some(kind) = classify_prelude_cast(&ctx.typed.arena, "Utf8String", hole_ty) {
-                let bubbles = [bubble];
-                return wrap_kcall_atom_bubbles(
-                    ctx,
-                    vec![term],
-                    Some(&bubbles),
-                    hole_span,
-                    |c, args| Ok(emit_kernel_prelude_cast(c, kind, args[0], hole_span)),
-                );
-            }
-            return Ok(term);
+            let kind = classify_prelude_cast(&ctx.typed.arena, "Utf8String", hole_ty)
+                .unwrap_or(crate::elab::lower_cast::PreludeCastKind::Identity);
+            let bubbles = [bubble];
+            return wrap_kcall_atom_bubbles(
+                ctx,
+                vec![term],
+                Some(&bubbles),
+                hole_span,
+                |c, args| Ok(emit_kernel_prelude_cast(c, kind, args[0], hole_span)),
+            );
         }
         if !is_prelude {
             let sym = def_sym(def_id);
@@ -464,4 +463,36 @@ fn lower_kernel_hole_conv(
     let term = raw_terms.get(*cursor).copied().unwrap_or(TermId(0));
     *cursor += 1;
     Ok(term)
+}
+
+#[cfg(test)]
+mod d1_cov_interp {
+    use super::*;
+    #[test]
+    fn d1_kernel_hole_conv_prelude_passthrough() {
+        let mut i = zed_intern::Interner::new();
+        let (p, r, t, _) =
+            crate::elaborate_module_source(zed_span::FileId(0), "main() -> int = 1;", &mut i)
+                .expect("elab");
+        let mut kctx = KernelLowerer::new(&p.arena, &r, &t, &i);
+        let pdef = (0..r.defs.len())
+            .map(|i| zed_resolve::DefId(i as u32))
+            .find(|&d| {
+                r.def(d)
+                    .is_some_and(|x| matches!(x.kind, DefKind::Prelude { is_func: true }))
+            });
+        let mut cur = 0usize;
+        assert!(
+            lower_kernel_hole_conv(
+                &mut kctx,
+                pdef,
+                Some(t.arena.str_ty),
+                AtomBubblePolicy::None,
+                &[TermId(0)],
+                &mut cur,
+                Span::synthetic()
+            )
+            .is_ok()
+        );
+    }
 }

@@ -371,7 +371,7 @@ fn lower_rec_helper_body(
         if let Some(&cv) = m.param_vids.get(cap_slot) {
             ctx.def_values.insert(d, cv);
             if let Some(info) = ctx.resolved.def(d) {
-                ctx.scope_syms.insert(info.name, d);
+                ctx.scope_syms.entry(info.name).or_insert(d);
             }
             inner_cap_vids.push(cv);
             inner_cap_facts.push(value_edge_fact(ctx, cv));
@@ -389,7 +389,7 @@ fn lower_rec_helper_body(
             m.span,
         );
         ctx.def_values.insert(peer.def_id, self_lam);
-        ctx.scope_syms.insert(peer.name, peer.def_id);
+        ctx.scope_syms.entry(peer.name).or_insert(peer.def_id);
     }
 
     let body_res = lower_expr_iter(ctx, m.body);

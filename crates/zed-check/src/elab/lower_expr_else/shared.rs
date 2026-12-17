@@ -341,7 +341,7 @@ fn swap_in_thunk_env(
         if let Some(&cap_param_vid) = body_params.get(cap_slot) {
             ctx.def_values.insert(def_id, cap_param_vid);
             if let Some(info) = ctx.resolved.def(def_id) {
-                ctx.scope_syms.insert(info.name, def_id);
+                ctx.scope_syms.entry(info.name).or_insert(def_id);
             }
             cap_slot += 1;
         }

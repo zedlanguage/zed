@@ -454,7 +454,7 @@ fn swap_in_lambda_env(
         if let Some(&cap_param_vid) = body_params.get(cap_slot) {
             ctx.def_values.insert(def_id, cap_param_vid);
             if let Some(info) = ctx.resolved.def(def_id) {
-                ctx.scope_syms.insert(info.name, def_id);
+                ctx.scope_syms.entry(info.name).or_insert(def_id);
             }
             cap_slot += 1;
         }
@@ -462,10 +462,7 @@ fn swap_in_lambda_env(
     saved
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "lambda finalization restores saved outer env and emits NodeKind::Lambda with explicit captures"
-)]
+#[expect(clippy::too_many_arguments, reason = "lambda finalization")]
 fn finish_lambda(
     ctx: &mut ZirLowerer<'_>,
     saved: SavedLambdaEnv,

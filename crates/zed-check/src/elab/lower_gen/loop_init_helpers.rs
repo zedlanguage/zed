@@ -330,3 +330,65 @@ pub(crate) fn step_after_until(
     st.step_fail_atom = u_fail;
     schedule_next_while_or_finish(ctx, st)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::elab::lower_unit_to_kernel;
+    use crate::elaborate_module_source;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+
+    #[test]
+    fn loop_fallible_guard_frames_per_step_state_only_and_for_atom_union() {
+        let src = r#"
+may_ok(c: bool, i: int) -> bool | #bad = if c then i < 3 else #bad;
+may_arr(c: bool) -> [int] | #noArr = if c then [1, 2, 3] else #noArr;
+fallible_per_step_with_frames(c: bool) -> int = {
+    lp = loop i {
+        initial acc = 4;
+        while may_ok(c, i);
+        acc' = @pure (acc + 1);
+        acc
+    };
+    _fs = lp::frames with bound(4);
+    lp else #bad -> -1
+};
+fallible_per_step_no_frames(c: bool) -> int = {
+    lp = loop i {
+        initial acc = 4;
+        while may_ok(c, i);
+        acc' = acc + 1;
+        acc
+    };
+    lp else #bad -> -1
+};
+for_atom_union(c: bool) -> [int] | #noArr = {
+    s[-1] = 0;
+    for x in may_arr(c) {
+        s = s[-1] + x;
+        s
+    }
+};
+"#;
+        let mut interner = Interner::new();
+        let (p, r, t, _) = elaborate_module_source(FileId(0), src, &mut interner).expect("elab");
+        assert!(lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner).is_ok());
+    }
+
+    #[test]
+    fn packed_ten_gen_vars_until_loop() {
+        let src = r#"
+packed_ten() -> int = loop i {
+    initial a0 = 0; initial a1 = 1; initial a2 = 2; initial a3 = 3; initial a4 = 4;
+    initial a5 = 5; initial a6 = 6; initial a7 = 7; initial a8 = 8; initial a9 = 9;
+    a0' = a0 + 1; a1' = a1 + 1; a2' = a2 + 1; a3' = a3 + 1; a4' = a4 + 1;
+    a5' = a5 + 1; a6' = a6 + 1; a7' = a7 + 1; a8' = a8 + 1; a9' = a9 + 1;
+    until i >= 2;
+    a0' + a9'
+};
+"#;
+        let mut interner = Interner::new();
+        let (p, r, t, _) = elaborate_module_source(FileId(0), src, &mut interner).expect("elab");
+        assert!(lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner).is_ok());
+    }
+}

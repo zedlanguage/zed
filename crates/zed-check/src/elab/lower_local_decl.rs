@@ -471,3 +471,25 @@ pub(super) fn allocate_lifted_zir_fn(
     };
     ctx.func_meta.insert(def_id, meta);
 }
+
+#[cfg(test)]
+mod d1_cov_local_decl {
+    use super::*;
+    use crate::elaborate_module_source;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+
+    #[test]
+    fn d1_local_decl_lifted_fallback_and_missing() {
+        let mut interner = Interner::new();
+        let (p, r, t, _) =
+            elaborate_module_source(FileId(0), "main() -> int = 1;", &mut interner).expect("elab");
+        let sp = Span::synthetic();
+        let sym = interner.intern("f");
+        let mut zctx = ZirLowerer::new(&p.arena, &r, &t, &interner);
+        allocate_lifted_zir_fn(&mut zctx, DefId(u32::MAX), sym, &[], ExprId(0), sp);
+        let mut w = Vec::new();
+        let mut v = Vec::new();
+        assert!(exec_zir_local_decl(&mut zctx, DeclId(u32::MAX), sp, &mut w, &mut v).is_ok());
+    }
+}

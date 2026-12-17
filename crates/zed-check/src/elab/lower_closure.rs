@@ -68,8 +68,10 @@ impl CaptureScratch {
             let mut m = FastHashMap::default();
             for raw in 0..u32::try_from(ast.decl_count()).unwrap_or(0) {
                 let did = unwrap_annotated(ast, DeclId(raw));
-                if matches!(ast.decl(did), Some(Decl::Function { .. }))
-                    && let Some(d) = resolved.decl_def(did)
+                if matches!(
+                    ast.decl(did),
+                    Some(Decl::Function { .. } | Decl::Method { .. })
+                ) && let Some(d) = resolved.decl_def(did)
                     && resolved.def(d).is_some_and(|info| !info.is_top)
                 {
                     m.insert(d, did);
@@ -309,8 +311,10 @@ fn queue_omitted_default_captures(
     let Some(decl_id) = scratch.local_fn_decl(inputs.ast, inputs.resolved, callee_def) else {
         return;
     };
-    let Some(Decl::Function { params, .. }) = inputs.ast.decl(decl_id) else {
-        return;
+    let (params, is_method) = match inputs.ast.decl(decl_id) {
+        Some(Decl::Function { params, .. }) => (params, false),
+        Some(Decl::Method { params, .. }) => (params, true),
+        _ => return,
     };
     if !params.iter().any(|p| p.default.is_some()) {
         return;
@@ -330,7 +334,7 @@ fn queue_omitted_default_captures(
             Some(Expr::Field { receiver, .. }) => (Some(*receiver), &[]),
             _ => return,
         };
-    for src in match_call_args(params, false, receiver, args) {
+    for src in match_call_args(params, is_method, receiver, args) {
         if let ArgSource::Default(def_expr) = src
             && scratch.seen_defaults.insert(def_expr)
         {
@@ -433,3 +437,63 @@ fn visit_expr(
 #[cfg(test)]
 #[path = "lower_closure_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod d1_cov_closure {
+    use super::*;
+    use crate::elaborate_module_source;
+    use zed_intern::Interner;
+    use zed_span::{FileId, Span};
+    use zed_syntax::ast::Expr;
+
+    #[test]
+    fn d1_closure_default_field_and_overload_interp() {
+        let src = "main(k: int) -> int = { ov(x: int) -> int = x + k; ov(x: f64) -> f64 = 1; f(a: int, b: int = k) -> int = a + b; ov(1) + f(2) };";
+        let mut interner = Interner::new();
+        let (mut parsed, resolved, _, _) =
+            elaborate_module_source(FileId(0), src, &mut interner).expect("elab");
+        let (sp, sym_f) = (Span::synthetic(), interner.intern("f"));
+        let e_err = parsed.arena.alloc_expr(Expr::Error, sp);
+        let e_field = parsed.arena.alloc_expr(
+            Expr::Field {
+                receiver: e_err,
+                field: sym_f,
+            },
+            sp,
+        );
+        let mut outer_locals = FastHashMap::default();
+        let mut f_def = None;
+        for i in 0..resolved.defs.len() {
+            let did = DefId(i as u32);
+            outer_locals.insert(did, ValueId(0));
+            if resolved.def(did).is_some_and(|d| d.name == sym_f) {
+                f_def = Some(did);
+            }
+        }
+        let binder_defs = FastHashMap::default();
+        let outer_scope_syms = FastHashMap::default();
+        let inputs = CaptureInputs {
+            ast: &parsed.arena,
+            resolved: &resolved,
+            binder_defs: &binder_defs,
+            outer_locals: &outer_locals,
+            outer_scope_syms: &outer_scope_syms,
+            has_this: false,
+        };
+        let mut scratch = CaptureScratch::with_defs(resolved.defs.len());
+        let mut caps = CaptureSet::default();
+        if let Some(did) = f_def {
+            queue_omitted_default_captures(&inputs, e_field, did, &mut scratch);
+            queue_omitted_default_captures(&inputs, e_err, did, &mut scratch);
+        }
+        // Exercise record_interp_res_captures on None + Overload expr resolution
+        record_interp_res_captures(&inputs, e_err, &mut caps, &mut scratch);
+        for raw in 0..e_field.0 {
+            let eid = ExprId(raw);
+            if matches!(resolved.expr_resolution(eid), Some(Resolution::Overload(_))) {
+                record_interp_res_captures(&inputs, eid, &mut caps, &mut scratch);
+                break;
+            }
+        }
+    }
+}

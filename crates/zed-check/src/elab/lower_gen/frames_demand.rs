@@ -399,3 +399,28 @@ fn collect_field_parents(ast: &AstArena, loop_expr: ExprId) -> FastHashMap<ExprI
     }
     map
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_demand_merge_covers_bounded_max() {
+        assert_eq!(
+            ExternalFramesDemand::Bounded(2).join(ExternalFramesDemand::Bounded(5)),
+            ExternalFramesDemand::Bounded(5)
+        );
+        assert_eq!(
+            ExternalFramesDemand::Bounded(4).join(ExternalFramesDemand::Unbounded),
+            ExternalFramesDemand::Unbounded
+        );
+        assert_eq!(
+            ExternalFramesDemand::None.join(ExternalFramesDemand::Bounded(3)),
+            ExternalFramesDemand::Bounded(3)
+        );
+        assert_eq!(
+            ExternalFramesDemand::None.join(ExternalFramesDemand::None),
+            ExternalFramesDemand::None
+        );
+    }
+}

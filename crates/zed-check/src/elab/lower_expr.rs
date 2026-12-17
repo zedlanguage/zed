@@ -294,10 +294,15 @@ pub(crate) fn binop_to_prim(op: BinOp, span: Span) -> Result<PrimOp, ElabError> 
 
 impl ZirLowerer<'_> {
     pub(crate) fn try_zir<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
-        res.unwrap_or_else(|e| {
-            self.first_err.get_or_insert_with(|| ElabError::from(e));
-            fallback
-        })
+        match res {
+            Ok(v) => v,
+            Err(e) => {
+                if self.first_err.is_none() {
+                    self.first_err = Some(ElabError::from(e));
+                }
+                fallback
+            }
+        }
     }
 
     pub(crate) fn take_err(&mut self) -> Result<(), ElabError> {

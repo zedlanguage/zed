@@ -299,3 +299,152 @@ pub(crate) fn extract_grammar_arg_exprs(expr: &Expr, gop: GrammarOpCall) -> (Vec
         _ => (Vec::new(), false),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::elab::lower_unit_to_kernel;
+    use crate::elaborate_module_source;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+
+    #[test]
+    fn grammar_parse_recover_prop_and_atom_payload_patterns() {
+        let src = r#"
+struct Tok grammar {
+    w: alnum
+}
+rec_default(s: Utf8String) = Tok.parseTextRecovering(s);
+rec_delim(s: Utf8String) = Tok.parseTextRecovering(s, ";");
+ser_prop(t: Tok) -> Utf8String = t.serializeText;
+pat_atom_rec(x: #pair(a: int, b: int) | #none) -> int = match x {
+    #pair(a:, b:) -> a + b,
+    #none -> 0
+};
+pat_atom_rec_nested(x: #tag({ a: int }) | #none) -> int = match x {
+    #tag({ a: v }) -> v,
+    #none -> 0
+};
+pat_atom_single_slot(x: #one(int) | #none) -> int = match x {
+    #one(v) -> v,
+    #none -> 0
+};
+"#;
+        let mut interner = Interner::new();
+        let (parsed, resolved, typed, _) =
+            elaborate_module_source(FileId(0), src, &mut interner).expect("elab");
+        assert!(
+            lower_unit_to_kernel(
+                &parsed.arena,
+                &parsed.top_decls,
+                &resolved,
+                &typed,
+                &interner
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn coll_args_to_sources_pun_and_user_facet_with() {
+        let mut interner = Interner::new();
+        let s = interner.intern("x");
+        let args = [zed_syntax::ast::CallArg {
+            label: Some(s),
+            value: None,
+            span: zed_span::Span::synthetic(),
+        }];
+        let srcs = crate::elab::lower_expr_coll::args_to_sources(&args);
+        assert_eq!(srcs.len(), 1);
+    }
+
+    #[test]
+    fn dot_assign_decl_push_and_closure_walk_emit_push() {
+        let src = r#"
+ack = stdout <- "hi";
+push_top(msg: Utf8String) -> int {
+    _a = stdout <- msg;
+    1
+}
+"#;
+        let mut interner = Interner::new();
+        let parsed = zed_syntax::parse_module_with_mode(
+            FileId(0),
+            src,
+            &mut interner,
+            zed_syntax::SyntaxMode::DotAssign,
+        );
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let prelude = crate::standard_prelude_with_collections(&mut interner);
+        let resolved =
+            zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+        let typed = crate::check_unit(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &mut interner,
+            Some(src),
+        );
+        let _ = crate::elab::lower_unit_to_zir(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &typed,
+            &interner,
+        );
+        let _ = lower_unit_to_kernel(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &typed,
+            &interner,
+        );
+        let cl_src = r#"
+outer(msg: Utf8String) -> int {
+    f = (k: int) -> {
+        _a = stdout <- msg;
+        _u = k with units("m");
+        k
+    };
+    f(1)
+}
+"#;
+        let p2 = zed_syntax::parse_module_with_mode(
+            FileId(0),
+            cl_src,
+            &mut interner,
+            zed_syntax::SyntaxMode::DotAssign,
+        );
+        let r2 = zed_resolve::resolve_unit(&p2.arena, &p2.top_decls, &interner, &prelude);
+        let mut outer_locals = zed_hash::FastHashMap::default();
+        let mut outer_scope_syms = zed_hash::FastHashMap::default();
+        let mut binder_defs = zed_hash::FastHashMap::default();
+        for raw in 0..r2.defs.len() {
+            let did = zed_resolve::DefId(raw as u32);
+            outer_locals.insert(did, zed_zir::ValueId(raw as u32));
+            if let Some(info) = r2.def(did) {
+                outer_scope_syms.insert(info.name, did);
+                binder_defs.insert((info.name, info.span), did);
+            }
+        }
+        let inputs = crate::elab::lower_closure::CaptureInputs {
+            ast: &p2.arena,
+            resolved: &r2,
+            binder_defs: &binder_defs,
+            outer_locals: &outer_locals,
+            outer_scope_syms: &outer_scope_syms,
+            has_this: false,
+        };
+        let mut scratch = crate::elab::lower_closure::CaptureScratch::with_defs(r2.defs.len());
+        for raw in 0..p2.arena.expr_count() {
+            let eid = zed_syntax::ast::ExprId(raw as u32);
+            if let Some(zed_syntax::ast::Expr::Lambda { params, body, .. }) = p2.arena.expr(eid) {
+                let _ = crate::elab::lower_closure::compute_lambda_captures(
+                    &inputs,
+                    params,
+                    *body,
+                    &mut scratch,
+                );
+            }
+        }
+    }
+}

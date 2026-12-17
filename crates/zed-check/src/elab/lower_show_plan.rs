@@ -247,3 +247,183 @@ fn build_union_plan(
     }
     ShowPlan::Union { branches, fallback }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_types::RecordType;
+
+    #[test]
+    fn scalar_carrier_and_const_show_plans() {
+        let mut arena = TypeArena::new();
+        let mut interner = Interner::new();
+        let a_sym = interner.intern("ok");
+        assert_eq!(
+            scalar_carrier_of(&arena, arena.bool_ty),
+            Some(TypeTestCarrier::Bool)
+        );
+        assert_eq!(
+            scalar_carrier_of(&arena, arena.rat_ty),
+            Some(TypeTestCarrier::Rat)
+        );
+        assert_eq!(scalar_carrier_of(&arena, arena.unit), None);
+        let closed_rec = arena.intern(TypeNode::Record(RecordType {
+            fields: Box::new([]),
+            open: false,
+        }));
+        let open_rec = arena.intern(TypeNode::Record(RecordType {
+            fields: Box::new([]),
+            open: true,
+        }));
+        let atom_ty = arena.atom(a_sym);
+        assert!(matches!(
+            classify_show_plan(&arena, &interner, None, 0),
+            ShowPlan::DynamicAny
+        ));
+        assert!(matches!(
+            classify_show_plan(&arena, &interner, Some(arena.unit), MAX_SHOW_DEPTH),
+            ShowPlan::DynamicAny
+        ));
+        assert!(matches!(
+            classify_show_plan(&arena, &interner, Some(arena.unit), 0),
+            ShowPlan::ConstStr(_)
+        ));
+        assert!(matches!(
+            classify_show_plan(&arena, &interner, Some(closed_rec), 0),
+            ShowPlan::ConstStr(_)
+        ));
+        assert!(matches!(
+            classify_show_plan(&arena, &interner, Some(open_rec), 0),
+            ShowPlan::DynamicAny
+        ));
+        let u1 = arena.union([arena.f32_ty, arena.f64_ty, atom_ty, arena.rat_ty]);
+        assert!(matches!(
+            classify_show_plan(&arena, &interner, Some(u1), 0),
+            ShowPlan::Union { .. }
+        ));
+        let u2 = arena.union([arena.f32_ty, atom_ty, closed_rec]);
+        assert!(matches!(
+            classify_show_plan(&arena, &interner, Some(u2), 0),
+            ShowPlan::Union { .. }
+        ));
+        let u_empty = arena.intern(TypeNode::Union(Box::new([])));
+        assert!(matches!(
+            classify_show_plan(&arena, &interner, Some(u_empty), 0),
+            ShowPlan::DynamicAny
+        ));
+    }
+
+    fn check_and_lower_both(src: &str) {
+        let mut interner = zed_intern::Interner::new();
+        let (parsed, resolved, typed, _) =
+            crate::elaborate_module_source(zed_span::FileId(0), src, &mut interner).expect("elab");
+        let _ = crate::elab::lower_unit_to_kernel(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &typed,
+            &interner,
+        );
+    }
+
+    #[test]
+    fn batch2_coll_corpus_reduce_mut_places_and_for_theta_break() {
+        let src = r#"
+struct BoxV { v: int }
+int.bump_pair(d: int) -> (int, int) = (this + d, this);
+
+coll_corpus_ops(xs: [int], m: Map(int, int), s: Set(int), s2: Set(int), bs: Bytes) -> int {
+    p1 = xs.pop() else #empty -> (xs, 0);
+    sl = xs.slice(0, 1);
+    ks = m.keys();
+    vs = m.values();
+    si = s.insert(1);
+    sr = si.remove(1);
+    sint = s.inter(s2);
+    sdiff = s.diff(s2);
+    bg = bs.get(0) else #outOfBounds -> 0;
+    bsl = bs.slice(0, 1);
+    p1[1] + sl.len + ks.len + vs.len + sr.len + sint.len + sdiff.len + bg + bsl.len
+}
+
+map_bool_reduce_and_empty(mb: Map(int, bool)) -> (bool, bool, int) = (
+    mb >< (&&) else #empty -> true,
+    mb >< (||) else #empty -> false,
+    (Set() >< (+)) else #empty -> 0
+);
+
+loop_field_and_map_mut(p: BoxV, m0: Map(int, int)) -> int {
+    r1 = loop i {
+        initial b = p;
+        while i < 2;
+        got = b.v*.bump_pair(1);
+        b.v + got
+    };
+    r2 = loop i {
+        initial m = m0;
+        while i < 2;
+        _ = (m[0]*.bump_pair(1)) else #notFound -> 0;
+        0
+    };
+    r1 + r2
+}
+
+for_frames_with_break(xs: [int]) -> int {
+    w = for x in xs {
+        if x < 0 { break; };
+        x + 1
+    };
+    w.len
+}
+"#;
+        check_and_lower_both(src);
+    }
+
+    #[test]
+    fn batch2_closure_interp_prop_def_push_and_branch_subexpr() {
+        let src = r#"
+closure_interp_and_prop_default(base: int, tag: Utf8String) -> Utf8String {
+    def_prop(self: int, d: int = base) -> int = self + d;
+    f = (k: int) -> {
+        n = k.def_prop();
+        "${tag}-${n}"
+    };
+    f(5)
+}
+
+block_bare_push_decl(msg: Utf8String) -> int {
+    x = 1;
+    stdout <- msg;
+    y = x + 1;
+    y
+}
+
+loop_branch_bind_then_subexpr(flag: bool, flag2: bool) -> int = loop i {
+    initial a = 0;
+    initial b = 0;
+    if flag {
+        t = if flag2 {
+            a' = a + 1;
+            10
+        } else {
+            a' = a + 2;
+            20
+        };
+        b' = b + t;
+    } else {
+        a' = a + 3;
+        b' = b + 3;
+    };
+    if i >= 2 { break; };
+    a' + b'
+};
+
+record_and_call_puns(x: int, y: int) -> int {
+    mk(x: int, y: int) -> { x: int, y: int } = { x:, y: };
+    r = mk(x:, y:);
+    r.x + r.y
+}
+"#;
+        check_and_lower_both(src);
+    }
+}

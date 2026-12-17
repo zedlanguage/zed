@@ -425,7 +425,8 @@ pub(crate) fn start_cond_tree_batch(
     }];
     let mut carry_in = vec![first_carry];
     let mut batch_idxs = vec![first_upd_idx];
-    let mut seen_gvs = vec![first.gv_idx];
+    let mut seen_gvs = FastHashSet::default();
+    seen_gvs.insert(first.gv_idx);
     if !first.primed_sym.is_some_and(|ps| rvalue_seen.contains(&ps)) {
         while let Some(&StepItem::Primed(next_idx)) = st.pending_items.last() {
             let Some(next_upd) = st.parsed.primed_updates.get(next_idx) else {
@@ -443,7 +444,7 @@ pub(crate) fn start_cond_tree_batch(
                 break;
             };
             st.pending_items.pop();
-            seen_gvs.push(next_upd.gv_idx);
+            seen_gvs.insert(next_upd.gv_idx);
             batch_idxs.push(next_idx);
             carry_in.push(next_carry);
             targets.push(PrimedTreeTarget {

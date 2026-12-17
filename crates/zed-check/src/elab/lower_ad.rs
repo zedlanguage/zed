@@ -460,3 +460,41 @@ pub(crate) fn lower_pending_ad_inline_lambdas(ctx: &mut ZirLowerer<'_>) -> Resul
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod d1_cov_ad {
+    use super::*;
+    use crate::ad::wire::{AdInvokeMode, AdSurfaceKind};
+    #[test]
+    fn d1_ad_inline_lambda_helper_cache_and_err() {
+        let mut i = zed_intern::Interner::new();
+        let (p, r, t, _) =
+            crate::elaborate_module_source(zed_span::FileId(0), "main() -> int = 1;", &mut i)
+                .expect("elab");
+        let mut z = ZirLowerer::new(&p.arena, &r, &t, &i);
+        let plan = AdCallPlan {
+            kind: AdSurfaceKind::Grad,
+            mode: AdInvokeMode::Applied,
+            target: AdTarget::InlineLambda(ExprId(u32::MAX)),
+            target_expr: ExprId(u32::MAX),
+            arg_exprs: vec![],
+            arg_tys: vec![],
+            param_tys: vec![],
+            ret_ty: t.arena.f64_ty,
+            result_ty: t.arena.f64_ty,
+            axis: 0,
+            use_reals: false,
+            kinks_zero: false,
+            checkpoints: None,
+            steps: None,
+            may_kink: false,
+            span: Span::synthetic(),
+        };
+        assert!(alloc_inline_lambda_helper(&mut z, ExprId(u32::MAX), &plan).is_err());
+        z.pending_ad.lambda_funcs.insert(ExprId(0), FuncId(0));
+        assert_eq!(
+            alloc_inline_lambda_helper(&mut z, ExprId(0), &plan).ok(),
+            Some(FuncId(0))
+        );
+    }
+}

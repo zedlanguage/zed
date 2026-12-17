@@ -424,3 +424,36 @@ fn resolve_pat_binder(
     }
     None
 }
+
+#[cfg(test)]
+mod d1_cov_pat_bind {
+    use super::*;
+    use crate::elaborate_module_source;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+    use zed_syntax::ast::{Pat, PatField};
+
+    #[test]
+    fn d1_pat_bind_collect_ordered_edge_cases() {
+        let mut interner = Interner::new();
+        let (mut p, r, t, _) =
+            elaborate_module_source(FileId(0), "main() -> int = 1;", &mut interner).expect("elab");
+        let sp = Span::synthetic();
+        let sym = interner.intern("x");
+        let np = p.arena.alloc_pat(Pat::Name(sym), sp);
+        let rp = p.arena.alloc_pat(
+            Pat::Record(vec![PatField {
+                name: sym,
+                pat: None,
+                span: sp,
+            }]),
+            sp,
+        );
+        let op = p.arena.alloc_pat(Pat::Or(Vec::new()), sp);
+        let zctx = ZirLowerer::new(&p.arena, &r, &t, &interner);
+        assert!(collect_ordered_pat_binders(&zctx, PatId(u32::MAX)).is_empty());
+        assert!(collect_ordered_pat_binders(&zctx, np).is_empty());
+        assert!(collect_ordered_pat_binders(&zctx, rp).is_empty());
+        assert!(collect_ordered_pat_binders(&zctx, op).is_empty());
+    }
+}

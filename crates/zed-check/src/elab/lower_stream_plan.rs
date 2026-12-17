@@ -378,3 +378,80 @@ fn make_injectivity_witness(
         cert_digest: digest,
     }
 }
+
+#[cfg(test)]
+mod d1_cov_wave_d {
+    use crate::elab::lower_unit_to_kernel;
+    use crate::elaborate_module_source;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+
+    fn elab_only(src: &str) {
+        let mut interner = Interner::new();
+        let (p, r, t, _) = elaborate_module_source(FileId(0), src, &mut interner).expect("elab");
+        let _ = lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner);
+    }
+
+    #[test]
+    fn d1_wave_d_nested_ad_closure_field_and_order() {
+        for t in [Some(1), Some(2), Some(3), Some(4), Some(5), Some(9), None] {
+            let _ = super::lower_pred_op(t, Some(2));
+        }
+        let _ = super::lower_pred_op(Some(5), Some(0));
+        for (t, p) in [
+            (Some(1), Some(3)),
+            (Some(2), Some(1)),
+            (Some(2), Some(-1)),
+            (Some(2), Some(3)),
+            (Some(2), Some(0)),
+            (Some(3), Some(5)),
+            (Some(4), Some(2)),
+            (Some(4), Some(0)),
+            (Some(5), Some(3)),
+            (Some(5), Some(0)),
+            (None, None),
+        ] {
+            let _ = super::lower_map_op(t, p);
+        }
+        elab_only(
+            r#"
+poly(x: f64) -> f64 = x * x * x;
+d2_direct(x: f64) -> f64 = grad((t: f64) -> grad(poly, t), x);
+"#,
+        );
+        elab_only(
+            r#"
+closure_field_default(outer: int) -> int = {
+    int.add_k(k: int = outer) -> int = this + k;
+    f = (x: int) -> x.add_k();
+    f(3)
+};
+"#,
+        );
+        elab_only(
+            r#"
+order_with_expr_and_field(seed: int) -> int = {
+    int.inc(d: int = seed) -> int = this + d;
+    _ = 1 + 2;
+    a = 10.inc();
+    b = a + 1;
+    b
+};
+"#,
+        );
+        elab_only(
+            r#"
+branch_bind_then_primed(n: int) = loop t {
+    while t < n;
+    initial .x = 0;
+    if t < 2 {
+        u = t + 1;
+        x' = x + u;
+    } else {
+        x' = x + 1;
+    };
+};
+"#,
+        );
+    }
+}

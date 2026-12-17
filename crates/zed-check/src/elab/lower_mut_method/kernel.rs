@@ -334,3 +334,61 @@ fn lower_kmut_callee_iter(
     ctx.drive_worklist(frame_base, &mut work, &mut vals)?;
     Ok(vals.pop().unwrap_or(TermId(0)))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::elab::lower_unit_to_kernel;
+    use crate::elaborate_module_source;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+
+    fn must_elab(src: &str) {
+        let mut interner = Interner::new();
+        let (p, r, t, _) = elaborate_module_source(FileId(0), src, &mut interner).expect("elab");
+        assert!(lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner).is_ok());
+    }
+
+    #[test]
+    fn nested_record_map_mut_methods_and_reduce_non_binop() {
+        must_elab(
+            r#"
+int.bump(k: int) -> int = this + k;
+int.take(k: int) -> (int, int) = (this + k, this * k);
+struct Inner { v: int }
+struct Outer { inn: Inner, mp: Map(int, int) }
+mut_nested_rec_and_map(mp: Map(int, int)) -> int = {
+    o = Outer(inn: Inner(v: 5), mp: mp);
+    r1 = o.inn.v*.bump(2);
+    r2 = o.mp[1]*.bump(3) else #notFound -> 0;
+    r3 = o.inn.v*.take(2);
+    r4 = o.mp[1]*.take(3) else #notFound -> 0;
+    rec = { sub: { v: 5 }, mp: mp };
+    r5 = rec.sub.v*.take(2);
+    r6 = rec.mp[1]*.take(3) else #notFound -> 0;
+    r1 + r2 + r3 + r4 + r5 + r6 + o.inn.v + rec.sub.v
+};
+may_set(c: bool, s: Set(int)) -> Set(int) | #bad = if c then s else #bad;
+may_bools(c: bool, bs: [bool]) -> [bool] | #bad = if c then bs else #bad;
+may_fn(c: bool) -> ((int, int) -> int) | #badFn =
+    if c then ((a: int, b: int) -> a * 2 + b) else #badFn;
+red_set_and_fallible(c: bool, s: Set(int), xs: [int], bs: [bool], bxs: [Bytes], def_b: Bytes) -> int = {
+    a = s >< ((x: int, y: int) -> x * 2 + y) else #empty -> 0;
+    b = (may_set(c, s) >< ((x: int, y: int) -> x * 2 + y)) else #empty -> 0, #bad -> -1;
+    d = (xs >< may_fn(c)) else #empty -> 0, #badFn -> -2;
+    e = ([] >< ((x: int, y: int) -> x + y)) else #empty -> 0;
+    f = (xs >< (@pure ((x: int, y: int) -> x + y))) else #empty -> 0;
+    g1 = (may_bools(c, bs) >< (&&)) else #empty -> false, #bad -> false;
+    g2 = (may_bools(c, bs) >< (||)) else #empty -> false, #bad -> false;
+    g3 = bxs >< (++) else #empty -> def_b;
+    a + b + d + e + f + (if g1 then 1 else 0) + (if g2 then 2 else 0) + g3.len
+};
+closure_captures(s: Utf8String, r: { x: int }) -> Utf8String = {
+    ls = s;
+    lr = r;
+    f = () -> "${ls}:${lr.x}:${ls.len}";
+    f()
+};
+"#,
+        );
+    }
+}
