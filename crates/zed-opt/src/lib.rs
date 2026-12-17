@@ -83,6 +83,12 @@ pub use intrinsic_vec::{
 pub mod certify_inline_sroa;
 /// General loop-result and branch-result `RecordMake` / `RecordGet` SROA.
 pub mod interproc_arr_domain;
+/// Certified UMP-3A inter-procedural SROA across direct call boundaries.
+pub mod interproc_sroa;
+pub use interproc_sroa::{
+    InterprocSroaConfig, InterprocSroaError, InterprocSroaResult, InterprocSroaStats,
+    sroa_interproc_aggregates,
+};
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
 pub mod laws;
 /// General nested-loop invariant reduction hoisting, unit-stride modulo strength

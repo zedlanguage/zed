@@ -31,6 +31,8 @@ mod hoist_check_replay;
 pub mod inline_check;
 pub mod inline_check_codec;
 mod inline_check_replay;
+pub mod interproc_sroa_check;
+mod interproc_sroa_replay;
 mod law_replay;
 mod linear;
 pub mod memory_plan_check;
@@ -138,6 +140,13 @@ pub use inline_check::{
     verify_inline_cert,
 };
 pub use inline_check_codec::{KIND_INLINE_CERT, decode_inline_cert, encode_inline_cert};
+pub use interproc_sroa_check::{
+    INTERPROC_SROA_CERT_HASH_TAG, InterprocSroaAuditReport, InterprocSroaCert,
+    InterprocSroaCertError, InterprocSroaEntry, InterprocSroaEntryKind, MAX_INTERPROC_SROA_FIELDS,
+    MAX_INTERPROC_SROA_MAP_KEYS, SroaAggShape, SroaMapKey, build_interproc_sroa_cert,
+    compute_interproc_sroa_cert_digest, extract_const_scalar_key, extract_shape_from_make,
+    verify_interproc_sroa_cert,
+};
 pub use law_replay::{
     DEFAULT_MAX_UNFOLD_NODES, LawReplayContext, LawReplayError, PortCommutePolicy, replay_law_cert,
     replay_law_step, replay_law_trace,
