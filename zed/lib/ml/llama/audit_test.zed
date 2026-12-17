@@ -1,15 +1,9 @@
 //! Adversarial audit regression tests for `zed/lib/ml/llama/` (`PortCaps = []`).
 
-import gguf.{GGUF_MAX_ALIGNMENT, GgufFile, gguf_get_kv, gguf_get_tensor, gguf_parse, gguf_serialize};
+import gguf.{GgufFile, gguf_get_kv, gguf_get_tensor, gguf_parse, gguf_serialize};
 
 import gguf_wire.{
-  GGML_TYPE_F32,
-  GGUF_TYPE_ARRAY,
-  GGUF_TYPE_FLOAT64,
-  GGUF_TYPE_INT32,
-  GGUF_TYPE_INT64,
-  GGUF_TYPE_STRING,
-  GGUF_TYPE_UINT32,
+  GGUF_SPEC,
   GgufKv,
   GgufTensorInfo,
   gguf_encode_kv,
@@ -45,25 +39,45 @@ import quant.{mxfp4_quantize_block, q4_0_quantize_block, q4_k_quantize_block, q8
 
 import sampler.{SamplerRng, sample_greedy, sample_top_p};
 
-/// BUG-01: `GGUF_TYPE_INT64` must sign-extend at bit 63 (64-bit two's complement), not bit 62.
+/// Auto-total map of expected bit patterns, indices, and lengths for `audit_test.zed`.
+local AUDIT_C = {
+  #bigInt64 -> 4611686018427387904,
+  #e8m0Nan -> 255,
+  #f16MinNorm -> 0x0400,
+  #f32MinNorm -> 0x00800000,
+  #greedyNanIdx -> 2,
+  #f16PosInf -> 0x7C00,
+  #f16NegInf -> 0xFC00,
+  #f16Max -> 0x7BFF,
+  #f32PosInf -> 0x7F800000,
+  #f32NegInf -> 0xFF800000,
+  #f16NegZero -> 0x8000,
+  #f32NegZero -> 0x80000000,
+  #f64NegZero -> 0x8000_0000_0000_0000,
+  #nanIdx -> 5,
+  #mxfp4QsLen -> 16,
+  #q4kQsLen -> 128,
+};
+
+/// BUG-01: `#int64` must sign-extend at bit 63 (64-bit two's complement), not bit 62.
 test_bug01_gguf_int64_sign_extension() -> bool {
-  kv_neg = GgufKv(key: "neg", vtype: GGUF_TYPE_INT64, int_val: -1);
-  kv_big = GgufKv(key: "big", vtype: GGUF_TYPE_INT64, int_val: 4611686018427387904);
+  kv_neg = GgufKv(key: "neg", vtype: #int64, int_val: -1);
+  kv_big = GgufKv(key: "big", vtype: #int64, int_val: 4611686018427387904);
   neg_ok = match gguf_parse_kv(gguf_encode_kv(kv_neg), 0) { (parsed, _) -> parsed.int_val == -1, _ -> false };
   big_ok = match gguf_parse_kv(gguf_encode_kv(kv_big), 0) {
-    (parsed, _) -> parsed.int_val == 4611686018427387904,
+    (parsed, _) -> parsed.int_val == AUDIT_C[#bigInt64],
     _ -> false,
   };
   neg_ok && big_ok
 }
 
-/// BUG-02: `GGUF_TYPE_FLOAT64` must round-trip cleanly through `gguf_encode_kv` and `gguf_parse_kv`.
+/// BUG-02: `#float64` must round-trip cleanly through `gguf_encode_kv` and `gguf_parse_kv`.
 test_bug02_gguf_float64_roundtrip() -> bool {
-  kv = GgufKv(key: "pi", vtype: GGUF_TYPE_FLOAT64, float_val: -3.141592653589793);
+  kv = GgufKv(key: "pi", vtype: #float64, float_val: -3.141592653589793);
   raw = gguf_encode_kv(kv);
   match gguf_parse_kv(raw, 0) {
     (parsed, pos) -> pos == raw.len
-      && parsed.vtype == GGUF_TYPE_FLOAT64
+      && match parsed.vtype { #float64 -> true, _ -> false }
       && fabs(parsed.float_val - -3.141592653589793) <= 1.0e-12,
     _ -> false,
   }
@@ -72,7 +86,7 @@ test_bug02_gguf_float64_roundtrip() -> bool {
 /// BUG-03: `f64_to_e8m0` must return the OCP MX NaN sentinel (`255`) on `NaN` rather than `0`.
 test_bug03_e8m0_nan_sentinel() -> bool {
   nan = 0.0 / 0.0;
-  f64_to_e8m0(nan, 6.0) == 255
+  f64_to_e8m0(nan, 6.0) == AUDIT_C[#e8m0Nan]
 }
 
 /// BUG-04: `f64_to_f16_bits` and `f64_to_f32_bits` must round subnormals accurately at both boundaries.
@@ -80,11 +94,11 @@ test_bug04_subnormal_rounding_boundaries() -> bool {
   // 0.75 * 2^-24 must round up to smallest f16 subnormal 0x0001 (not 0x0000).
   f16_lo = f64_to_f16_bits(0.75 * pow2_f64(-24)) == 1;
   // 1023.75 * 2^-24 must round up to smallest f16 normal 0x0400 (not 0x03FF).
-  f16_hi = f64_to_f16_bits(1023.75 * pow2_f64(-24)) == 0x0400;
+  f16_hi = f64_to_f16_bits(1023.75 * pow2_f64(-24)) == AUDIT_C[#f16MinNorm];
   // 0.75 * 2^-149 must round up to smallest f32 subnormal 0x00000001 (not 0x00000000).
   f32_lo = f64_to_f32_bits(0.75 * pow2_f64(-149)) == 1;
   // (2^23 - 0.25) * 2^-149 must round up to smallest f32 normal 0x00800000 (not 0x007FFFFF).
-  f32_hi = f64_to_f32_bits(8388607.75 * pow2_f64(-149)) == 0x00800000;
+  f32_hi = f64_to_f32_bits(8388607.75 * pow2_f64(-149)) == AUDIT_C[#f32MinNorm];
   f16_lo && f16_hi && f32_lo && f32_hi
 }
 
@@ -159,7 +173,7 @@ test_bug06_gguf_truncated_tensor_payload_rejected() -> bool {
   // Empty tensor_data with a non-empty F32 tensor at offset 0 must fail closed.
   empty_rejected = match gguf_serialize(
     [],
-    [GgufTensorInfo(name: "w", dims: [4], ggml_type: GGML_TYPE_F32, offset: 0)],
+    [GgufTensorInfo(name: "w", dims: [4], ggml_type: #f32, offset: 0)],
     Bytes(),
     32,
   ) {
@@ -224,7 +238,7 @@ test_bug07_kv_cache_oob_no_cross_layer_aliasing() -> bool {
 /// BUG-08: `sample_greedy` must ignore leading `NaN` logits and pick the highest finite logit.
 test_bug08_sample_greedy_leading_nan() -> bool {
   nan = 0.0 / 0.0;
-  sample_greedy([nan, 1.0, 5.0, 2.0]) == 2
+  sample_greedy([nan, 1.0, 5.0, 2.0]) == AUDIT_C[#greedyNanIdx]
 }
 
 /// Audit: `softmax_f64` must propagate non-first `NaN` across all outputs, map all-`-Inf` to `0.0`, and split
@@ -257,13 +271,13 @@ test_audit_f16_f32_inf_bits() -> bool {
   h_sat = f64_to_f16_bits(65504.0);
   f_pos = f64_to_f32_bits(pinf);
   f_neg = f64_to_f32_bits(ninf);
-  h_pos == 0x7C00
-    && h_neg == 0xFC00
-    && h_sat == 0x7BFF
+  h_pos == AUDIT_C[#f16PosInf]
+    && h_neg == AUDIT_C[#f16NegInf]
+    && h_sat == AUDIT_C[#f16Max]
     && f16_bits_to_f64(h_pos) == pinf
     && f16_bits_to_f64(h_neg) == ninf
-    && f_pos == 0x7F800000
-    && f_neg == 0xFF800000
+    && f_pos == AUDIT_C[#f32PosInf]
+    && f_neg == AUDIT_C[#f32NegInf]
     && f32_bits_to_f64(f_pos) == pinf
     && f32_bits_to_f64(f_neg) == ninf
 }
@@ -303,9 +317,9 @@ test_audit_signed_zero_sin_and_float_codecs() -> bool {
     && 1.0 / sn_nz == ninf
     && sn_pz == 0.0
     && 1.0 / sn_pz > 0.0
-    && h_nz == 0x8000
-    && f_nz == 0x80000000
-    && d_nz == 0x8000_0000_0000_0000
+    && h_nz == AUDIT_C[#f16NegZero]
+    && f_nz == AUDIT_C[#f32NegZero]
+    && d_nz == AUDIT_C[#f64NegZero]
     && h_rt == 0.0
     && 1.0 / h_rt == ninf
     && f_rt == 0.0
@@ -326,7 +340,7 @@ test_audit_num_subnormal_nan_and_gguf_align_type() -> bool {
   p_nan = pow_f64(nan, 0.0);
   pow_ok = !(p_nan == p_nan) && pow_f64(0.0, 2.0) == 0.0;
   tr_ok = trunc_to_int(nan) == 0;
-  bad_kv = GgufKv(key: "general.alignment", vtype: GGUF_TYPE_STRING, str_val: "32");
+  bad_kv = GgufKv(key: "general.alignment", vtype: #string, str_val: "32");
   raw = gguf_serialize([bad_kv], [], Bytes(), 32);
   bs = raw
     else #ggufBadMagic -> Bytes(),
@@ -341,7 +355,7 @@ test_audit_num_subnormal_nan_and_gguf_align_type() -> bool {
 }
 
 /// Audit: `silu_f64(-Inf)`, `pow_f64(1.0, Inf)`, overflow-safe `rms_norm`, precomputed `rope_apply`,
-/// subnormal `sample_top_p`, `quant` `NaN`/non-finite scale guards, and `GGUF_MAX_ALIGNMENT` DoS rejection.
+/// subnormal `sample_top_p`, `quant` `NaN`/non-finite scale guards, and `GGUF_SPEC[#maxAlign]` DoS rejection.
 test_audit_llama_stability_and_dos_guards() -> bool {
   pinf = 1.0 / 0.0;
   ninf = -1.0 / 0.0;
@@ -362,7 +376,7 @@ test_audit_llama_stability_and_dos_guards() -> bool {
   xs32 = loop i {
     initial .out: [f64] = [];
     while i < 32;
-    out' = out.push(if i == 5 then nan else 1.0);
+    out' = out.push(if i == AUDIT_C[#nanIdx] then nan else 1.0);
   }.out;
   d8 = f16_bits_to_f64(q8_0_quantize_block(xs32, 0).d_bits);
   d4 = f16_bits_to_f64(q4_0_quantize_block(xs32, 0).d_bits);
@@ -373,8 +387,8 @@ test_audit_llama_stability_and_dos_guards() -> bool {
     out' = out.push(if i == 0 then nan else 2.0);
   }.out;
   bk = q4_k_quantize_block(xs256, 0);
-  q_ok = d8 != d8 && d4 != d4 && bm.qs.len == 16 && bk.qs.len == 128;
-  bad_align = match gguf_serialize([], [], Bytes(), GGUF_MAX_ALIGNMENT * 2) {
+  q_ok = d8 != d8 && d4 != d4 && bm.qs.len == AUDIT_C[#mxfp4QsLen] && bk.qs.len == AUDIT_C[#q4kQsLen];
+  bad_align = match gguf_serialize([], [], Bytes(), GGUF_SPEC[#maxAlign] * 2) {
     #ggufBadAlignment -> true,
     _ -> false,
   };
@@ -389,12 +403,7 @@ test_audit_gguf_balanced_serialize_and_zero_pad() -> bool {
   z_ok = z.len == pad_n && (z[0] else #outOfBounds -> -1) == 0 && (z[pad_n - 1] else #outOfBounds -> -1) == 0;
   arr_n = 96;
   arr_vals = for i in 0..<arr_n { i * 7 - 100 };
-  kv_arr = GgufKv(
-    key: "audit.arr",
-    vtype: GGUF_TYPE_ARRAY,
-    arr_elem_type: GGUF_TYPE_INT32,
-    arr_ints: arr_vals,
-  );
+  kv_arr = GgufKv(key: "audit.arr", vtype: #array, arr_elem_type: #int32, arr_ints: arr_vals);
   enc_arr = gguf_encode_kv(kv_arr);
   arr_ok = match gguf_parse_kv(enc_arr, 0) {
     (dec, end_p) -> end_p == enc_arr.len
@@ -402,13 +411,13 @@ test_audit_gguf_balanced_serialize_and_zero_pad() -> bool {
       && (dec.arr_ints[arr_n - 1] else #outOfBounds -> 0) == (arr_n - 1) * 7 - 100,
     _ -> false,
   };
-  kvs = for i in 0..<arr_n { GgufKv(key: "k", vtype: GGUF_TYPE_UINT32, int_val: i * 3 + 1) };
+  kvs = for i in 0..<arr_n { GgufKv(key: "k", vtype: #uint32, int_val: i * 3 + 1) };
   ser = gguf_serialize(kvs, [], Bytes());
   ser_ok = if ser is Bytes {
     parsed = gguf_parse(ser);
     if parsed is GgufFile {
       parsed.kvs.len == arr_n
-        && (parsed.kvs[arr_n - 1] else #outOfBounds -> GgufKv(key: "", vtype: 0)).int_val
+        && (parsed.kvs[arr_n - 1] else #outOfBounds -> GgufKv(key: "", vtype: #uint8)).int_val
           == (arr_n - 1) * 3 + 1
     } else { false }
   } else { false };
@@ -421,13 +430,13 @@ bench_alloc_gguf_zero_pad(n: int) -> int = gguf_zero_pad(n * 8).len;
 /// Core-0 PMU `O(n log n)` balanced-join `gguf_encode_kv` array scaling benchmark (`MustAllocate`).
 bench_alloc_gguf_kv_array_encode(n: int) -> int {
   arr = for i in 0..<n { i * 5 + 3 };
-  kv = GgufKv(key: "tok.ids", vtype: GGUF_TYPE_ARRAY, arr_elem_type: GGUF_TYPE_INT32, arr_ints: arr);
+  kv = GgufKv(key: "tok.ids", vtype: #array, arr_elem_type: #int32, arr_ints: arr);
   gguf_encode_kv(kv).len
 }
 
 /// Core-0 PMU `O(n log n)` balanced-join `gguf_serialize` multi-KV scaling benchmark (`MustAllocate`).
 bench_alloc_gguf_serialize_multi_kv(n: int) -> int {
-  kvs = for i in 0..<n { GgufKv(key: "k", vtype: GGUF_TYPE_UINT32, int_val: i) };
+  kvs = for i in 0..<n { GgufKv(key: "k", vtype: #uint32, int_val: i) };
   ts: [GgufTensorInfo] = [];
   match gguf_serialize(kvs, ts, Bytes()) {
     (#ggufBadMagic

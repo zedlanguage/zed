@@ -8,22 +8,17 @@ import num.{get_f64, get_int, is_finite_f64, softmax_f64};
 
 // --- 1. Keyed SplitMix64 PRNG ---
 
-/// Named SplitMix64 PRNG and IEEE-754 mantissa extraction constants.
-local SM64_MASK = 0xFFFF_FFFF_FFFF_FFFF;
-
-local SM64_GAMMA = 0x9e37_79b9_7f4a_7c15;
-
-local SM64_MUL1 = 0xbf58_476d_1ce4_e5b9;
-
-local SM64_MUL2 = 0x94d0_49bb_1331_11eb;
-
-local SM64_SH1 = 30;
-
-local SM64_SH2 = 27;
-
-local SM64_SH3 = 31;
-
-local F64_TOP53_SHIFT = 11;
+/// Auto-total map of SplitMix64 PRNG bitmasks, multipliers, and shift widths.
+local SM64_C = {
+  #mask -> 0xFFFF_FFFF_FFFF_FFFF,
+  #gamma -> 0x9e37_79b9_7f4a_7c15,
+  #mul1 -> 0xbf58_476d_1ce4_e5b9,
+  #mul2 -> 0x94d0_49bb_1331_11eb,
+  #sh1 -> 30,
+  #sh2 -> 27,
+  #sh3 -> 31,
+  #top53Shift -> 11,
+};
 
 local F64_TOP53_SCALE = 9007199254740992.0;
 
@@ -32,17 +27,17 @@ struct SamplerRng { state: int }
 
 /// Advances SplitMix64 state [rng] and returns `(next_u64, next_rng)`.
 rng_next_u64(rng: SamplerRng) -> (int, SamplerRng) {
-  s1 = bitAnd(rng.state + SM64_GAMMA, SM64_MASK);
-  z1 = bitAnd(bitXor(s1, shr(s1, SM64_SH1)) * SM64_MUL1, SM64_MASK);
-  z2 = bitAnd(bitXor(z1, shr(z1, SM64_SH2)) * SM64_MUL2, SM64_MASK);
-  out = bitAnd(bitXor(z2, shr(z2, SM64_SH3)), SM64_MASK);
+  s1 = bitAnd(rng.state + SM64_C[#gamma], SM64_C[#mask]);
+  z1 = bitAnd(bitXor(s1, shr(s1, SM64_C[#sh1])) * SM64_C[#mul1], SM64_C[#mask]);
+  z2 = bitAnd(bitXor(z1, shr(z1, SM64_C[#sh2])) * SM64_C[#mul2], SM64_C[#mask]);
+  out = bitAnd(bitXor(z2, shr(z2, SM64_C[#sh3])), SM64_C[#mask]);
   (out, SamplerRng(state: s1))
 }
 
 /// Draws a deterministic uniform float in `[0.0, 1.0)` from [rng] using the top 53 bits of SplitMix64.
 rng_next_f64(rng: SamplerRng) -> (f64, SamplerRng) {
   (u, nxt) = rng_next_u64(rng);
-  top53 = shr(u, F64_TOP53_SHIFT);
+  top53 = shr(u, SM64_C[#top53Shift]);
   (f64(top53) / F64_TOP53_SCALE, nxt)
 }
 

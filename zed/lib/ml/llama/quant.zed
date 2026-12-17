@@ -20,23 +20,11 @@ import num.{
 
 // --- 1. Block Geometry Constants ---
 
-/// Elements per `Q8_0`, `Q4_0`, and OCP `MXFP4` block (`32`).
-QK32 = 32;
+/// Total singleton-key constant map of quantization block element counts (`#qk32`, `#qkK`).
+QUANT_BLOCK_ELEMS = { #qk32 -> 32, #qkK -> 256 };
 
-/// Elements per `Q4_K` super-block (`256`, split into 8 sub-blocks of 32).
-QK_K = 256;
-
-/// Serialized byte size of a `Q8_0` block (34 bytes).
-Q8_0_BYTES = 34;
-
-/// Serialized byte size of a `Q4_0` block (18 bytes).
-Q4_0_BYTES = 18;
-
-/// Serialized byte size of a `Q4_K` super-block (144 bytes).
-Q4_K_BYTES = 144;
-
-/// Serialized byte size of an OCP `MXFP4` block (17 bytes).
-MXFP4_BYTES = 17;
+/// Total singleton-key constant map of serialized quantization block byte sizes.
+QUANT_BLOCK_BYTES = { #q8_0 -> 34, #q4_0 -> 18, #q4_k -> 144, #mxfp4 -> 17 };
 
 /// Closed union of quantization wire decode errors.
 type QuantError = #quantTruncated | #quantDimMismatch;
@@ -56,13 +44,13 @@ local block_amax(xs: [f64], off: int, n: int[0..]) -> f64 = loop i {
 
 /// Quantizes 32 floats starting at `xs[off]` into a GGUF [Q8_0Block].
 q8_0_quantize_block(xs: [f64], off: int) -> Q8_0Block {
-  amax = block_amax(xs, off, QK32);
+  amax = block_amax(xs, off, QUANT_BLOCK_ELEMS[#qk32]);
   d_bits = f64_to_f16_bits(amax / 127.0);
   d = f16_bits_to_f64(d_bits);
   inv_d = if d > 0.0 && is_finite_f64(d) then 1.0 / d else 0.0;
   qs = loop i {
     initial .out: [int] = [];
-    while i < QK32;
+    while i < QUANT_BLOCK_ELEMS[#qk32];
     q = round_clamp_int(get_f64(xs, off + i, 0.0) * inv_d, -127, 127);
     out' = out.push(q);
   }.out;
@@ -74,7 +62,7 @@ q8_0_dequantize_block(blk: Q8_0Block) -> [f64] {
   d = f16_bits_to_f64(blk.d_bits);
   loop i {
     initial .out: [f64] = [];
-    while i < QK32;
+    while i < QUANT_BLOCK_ELEMS[#qk32];
     out' = out.push(d * f64(get_int(blk.qs, i, 0)));
   }.out
 }
@@ -84,7 +72,7 @@ q8_0_dot_f64(blk: Q8_0Block, x: [f64], off: int) -> f64 {
   d = f16_bits_to_f64(blk.d_bits);
   acc = loop i {
     initial .s = 0.0;
-    while i < QK32;
+    while i < QUANT_BLOCK_ELEMS[#qk32];
     s' = s + f64(get_int(blk.qs, i, 0)) * get_f64(x, off + i, 0.0);
   }.s;
   d * acc
@@ -94,7 +82,7 @@ q8_0_dot_f64(blk: Q8_0Block, x: [f64], off: int) -> f64 {
 q8_0_dot_q8_0(a: Q8_0Block, b: Q8_0Block) -> f64 {
   isum = loop i {
     initial .s = 0;
-    while i < QK32;
+    while i < QUANT_BLOCK_ELEMS[#qk32];
     s' = s + get_int(a.qs, i, 0) * get_int(b.qs, i, 0);
   }.s;
   f16_bits_to_f64(a.d_bits) * f16_bits_to_f64(b.d_bits) * f64(isum)
@@ -105,21 +93,21 @@ q8_0_encode_bytes(blk: Q8_0Block) -> [int] {
   base = [bitAnd(blk.d_bits, 0xFF), bitAnd(shr(blk.d_bits, 8), 0xFF)];
   loop i {
     initial .out = base;
-    while i < QK32;
+    while i < QUANT_BLOCK_ELEMS[#qk32];
     out' = out.push(bitAnd(get_int(blk.qs, i, 0), 0xFF));
   }.out
 }
 
 /// Decodes a 34-byte GGUF `Q8_0` block from `raw[off..off+34]`.
 q8_0_decode_bytes(raw: [int], off: int) -> Q8_0Block | #quantTruncated {
-  if off < 0 || off + Q8_0_BYTES > raw.len { #quantTruncated } else {
+  if off < 0 || off + QUANT_BLOCK_BYTES[#q8_0] > raw.len { #quantTruncated } else {
     lo = bitAnd(get_int(raw, off, 0), 0xFF);
     hi = bitAnd(get_int(raw, off + 1, 0), 0xFF);
     d_raw = bitOr(lo, shl(hi, 8));
     d_bits = if d_raw < 0 then 0 else if d_raw > 65535 then 65535 else d_raw;
     qs = loop i {
       initial .out: [int] = [];
-      while i < QK32;
+      while i < QUANT_BLOCK_ELEMS[#qk32];
       b = bitAnd(get_int(raw, off + 2 + i, 0), 0xFF);
       s = if b >= 128 then b - 256 else b;
       out' = out.push(s);
@@ -136,7 +124,7 @@ struct Q4_0Block { d_bits: int[0..=65535], qs: [int] }
 
 /// Quantizes 32 floats starting at `xs[off]` into a GGUF [Q4_0Block].
 q4_0_quantize_block(xs: [f64], off: int) -> Q4_0Block {
-  amax = block_amax(xs, off, QK32);
+  amax = block_amax(xs, off, QUANT_BLOCK_ELEMS[#qk32]);
   d_bits = f64_to_f16_bits(amax / 7.5);
   d = f16_bits_to_f64(d_bits);
   inv_d = if d > 0.0 && is_finite_f64(d) then 1.0 / d else 0.0;
@@ -193,7 +181,7 @@ q4_0_encode_bytes(blk: Q4_0Block) -> [int] {
 
 /// Decodes an 18-byte GGUF `Q4_0` block from `raw[off..off+18]`.
 q4_0_decode_bytes(raw: [int], off: int) -> Q4_0Block | #quantTruncated {
-  if off < 0 || off + Q4_0_BYTES > raw.len { #quantTruncated } else {
+  if off < 0 || off + QUANT_BLOCK_BYTES[#q4_0] > raw.len { #quantTruncated } else {
     d_raw = bitOr(bitAnd(get_int(raw, off, 0), 0xFF), shl(bitAnd(get_int(raw, off + 1, 0), 0xFF), 8));
     d_bits = if d_raw < 0 then 0 else if d_raw > 65535 then 65535 else d_raw;
     qs = loop i {
@@ -376,7 +364,7 @@ struct MxFp4Block { e8m0: Byte, qs: [int] }
 
 /// Quantizes 32 floats starting at `xs[off]` into an OCP [MxFp4Block].
 mxfp4_quantize_block(xs: [f64], off: int) -> MxFp4Block {
-  amax = block_amax(xs, off, QK32);
+  amax = block_amax(xs, off, QUANT_BLOCK_ELEMS[#qk32]);
   e8m0 = f64_to_e8m0(amax, 6.0);
   scale = e8m0_to_f64(e8m0);
   inv_s = if scale > 0.0 && is_finite_f64(scale) then 1.0 / scale else 0.0;
@@ -426,7 +414,7 @@ mxfp4_encode_bytes(blk: MxFp4Block) -> [int] = loop i {
 
 /// Decodes a 17-byte OCP `MXFP4` block from `raw[off..off+17]`.
 mxfp4_decode_bytes(raw: [int], off: int) -> MxFp4Block | #quantTruncated {
-  if off < 0 || off + MXFP4_BYTES > raw.len { #quantTruncated } else {
+  if off < 0 || off + QUANT_BLOCK_BYTES[#mxfp4] > raw.len { #quantTruncated } else {
     e_raw = bitAnd(get_int(raw, off, 0), 0xFF);
     e8m0 = if e_raw < 0 then 0 else if e_raw > 255 then 255 else e_raw;
     qs = loop i {
@@ -443,8 +431,8 @@ mxfp4_decode_bytes(raw: [int], off: int) -> MxFp4Block | #quantTruncated {
 /// Computes quantized matrix-vector product `y = W_q8 @ x` for `[rows, cols]` matrix stored as flat `Q8_0`
 /// blocks (`cols` must be a positive multiple of `32`).
 matvec_q8_0(blocks: [Q8_0Block], x: [f64], rows: int[0..], cols: int[0..]) -> [f64] | #quantDimMismatch {
-  if cols == 0 || cols mod QK32 != 0 || x.len != cols { #quantDimMismatch } else {
-    bpr = cols div QK32;
+  if cols == 0 || cols mod QUANT_BLOCK_ELEMS[#qk32] != 0 || x.len != cols { #quantDimMismatch } else {
+    bpr = cols div QUANT_BLOCK_ELEMS[#qk32];
     if blocks.len != rows * bpr { #quantDimMismatch } else {
       loop r {
         initial .out: [f64] = [];
@@ -453,7 +441,7 @@ matvec_q8_0(blocks: [Q8_0Block], x: [f64], rows: int[0..], cols: int[0..]) -> [f
           initial .acc = 0.0;
           while b < bpr;
           blk = blocks[r * bpr + b] else #outOfBounds -> Q8_0Block(d_bits: 0, qs: []);
-          acc' = acc + q8_0_dot_f64(blk, x, b * QK32);
+          acc' = acc + q8_0_dot_f64(blk, x, b * QUANT_BLOCK_ELEMS[#qk32]);
         }.acc;
         out' = out.push(row_sum);
       }.out
@@ -464,8 +452,8 @@ matvec_q8_0(blocks: [Q8_0Block], x: [f64], rows: int[0..], cols: int[0..]) -> [f
 /// Computes quantized matrix-vector product `y = W_mxfp4 @ x` for `[rows, cols]` matrix stored as flat OCP
 /// `MXFP4` blocks (`cols` must be a positive multiple of `32`).
 matvec_mxfp4(blocks: [MxFp4Block], x: [f64], rows: int[0..], cols: int[0..]) -> [f64] | #quantDimMismatch {
-  if cols == 0 || cols mod QK32 != 0 || x.len != cols { #quantDimMismatch } else {
-    bpr = cols div QK32;
+  if cols == 0 || cols mod QUANT_BLOCK_ELEMS[#qk32] != 0 || x.len != cols { #quantDimMismatch } else {
+    bpr = cols div QUANT_BLOCK_ELEMS[#qk32];
     if blocks.len != rows * bpr { #quantDimMismatch } else {
       loop r {
         initial .out: [f64] = [];
@@ -474,7 +462,7 @@ matvec_mxfp4(blocks: [MxFp4Block], x: [f64], rows: int[0..], cols: int[0..]) -> 
           initial .acc = 0.0;
           while b < bpr;
           blk = blocks[r * bpr + b] else #outOfBounds -> MxFp4Block(e8m0: 0, qs: []);
-          acc' = acc + mxfp4_dot_f64(blk, x, b * QK32);
+          acc' = acc + mxfp4_dot_f64(blk, x, b * QUANT_BLOCK_ELEMS[#qk32]);
         }.acc;
         out' = out.push(row_sum);
       }.out

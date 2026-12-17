@@ -4,11 +4,7 @@
 import gguf.{GgufFile, gguf_align_up, gguf_get_kv, gguf_get_tensor, gguf_parse, gguf_serialize};
 
 import gguf_wire.{
-  GGML_TYPE_F32,
-  GGUF_DEFAULT_ALIGNMENT,
-  GGUF_TYPE_FLOAT32,
-  GGUF_TYPE_STRING,
-  GGUF_TYPE_UINT32,
+  GGUF_SPEC,
   GgufError,
   GgufKv,
   GgufTensorInfo,
@@ -214,7 +210,7 @@ local append_f32_tensor(
 ) -> ([GgufTensorInfo], Bytes) {
   off = gguf_align_up(data.len, align);
   padded = data ++ gguf_zero_pad(off - data.len);
-  ti = GgufTensorInfo(name:, dims:, ggml_type: GGML_TYPE_F32, offset: off);
+  ti = GgufTensorInfo(name:, dims:, ggml_type: #f32, offset: off);
   (tensors.push(ti), padded ++ pack_f32_tensor(vals))
 }
 
@@ -236,19 +232,19 @@ local blk_name(idx: int, suffix: Utf8String) -> Utf8String {
 /// Serializes [model] (hyperparameters + all F32 weights) into a canonical GGUF v3 `Bytes` buffer.
 llama_model_to_gguf(model: LlamaModel) -> Bytes | GgufError {
   c = model.cfg;
-  al = GGUF_DEFAULT_ALIGNMENT;
+  al = GGUF_SPEC[#defaultAlign];
   kvs = [
-    GgufKv(key: "general.architecture", vtype: GGUF_TYPE_STRING, str_val: "llama"),
-    GgufKv(key: "general.alignment", vtype: GGUF_TYPE_UINT32, int_val: al),
-    GgufKv(key: "llama.vocab_size", vtype: GGUF_TYPE_UINT32, int_val: c.vocab_size),
-    GgufKv(key: "llama.embedding_length", vtype: GGUF_TYPE_UINT32, int_val: c.dim),
-    GgufKv(key: "llama.feed_forward_length", vtype: GGUF_TYPE_UINT32, int_val: c.hidden_dim),
-    GgufKv(key: "llama.block_count", vtype: GGUF_TYPE_UINT32, int_val: c.n_layers),
-    GgufKv(key: "llama.attention.head_count", vtype: GGUF_TYPE_UINT32, int_val: c.n_heads),
-    GgufKv(key: "llama.attention.head_count_kv", vtype: GGUF_TYPE_UINT32, int_val: c.n_kv_heads),
-    GgufKv(key: "llama.context_length", vtype: GGUF_TYPE_UINT32, int_val: c.max_seq),
-    GgufKv(key: "llama.rope.freq_base", vtype: GGUF_TYPE_FLOAT32, float_val: c.rope_theta),
-    GgufKv(key: "llama.attention.layer_norm_rms_epsilon", vtype: GGUF_TYPE_FLOAT32, float_val: c.rms_eps),
+    GgufKv(key: "general.architecture", vtype: #string, str_val: "llama"),
+    GgufKv(key: "general.alignment", vtype: #uint32, int_val: al),
+    GgufKv(key: "llama.vocab_size", vtype: #uint32, int_val: c.vocab_size),
+    GgufKv(key: "llama.embedding_length", vtype: #uint32, int_val: c.dim),
+    GgufKv(key: "llama.feed_forward_length", vtype: #uint32, int_val: c.hidden_dim),
+    GgufKv(key: "llama.block_count", vtype: #uint32, int_val: c.n_layers),
+    GgufKv(key: "llama.attention.head_count", vtype: #uint32, int_val: c.n_heads),
+    GgufKv(key: "llama.attention.head_count_kv", vtype: #uint32, int_val: c.n_kv_heads),
+    GgufKv(key: "llama.context_length", vtype: #uint32, int_val: c.max_seq),
+    GgufKv(key: "llama.rope.freq_base", vtype: #float32, float_val: c.rope_theta),
+    GgufKv(key: "llama.attention.layer_norm_rms_epsilon", vtype: #float32, float_val: c.rms_eps),
   ];
   (t0, d0) = append_f32_tensor([], Bytes(), "token_embd.weight", [c.vocab_size, c.dim], model.tok_emb, al);
   (t1, d1) = append_f32_tensor(t0, d0, "output_norm.weight", [c.dim], model.final_norm, al);

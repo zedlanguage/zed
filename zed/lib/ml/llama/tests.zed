@@ -16,18 +16,16 @@ import gguf.{
 };
 
 import gguf_wire.{
-  GGML_TYPE_Q8_0,
-  GGUF_MAGIC,
-  GGUF_TYPE_ARRAY,
-  GGUF_TYPE_BOOL,
-  GGUF_TYPE_FLOAT32,
-  GGUF_TYPE_INT32,
-  GGUF_TYPE_STRING,
-  GGUF_TYPE_UINT32,
+  GGML_TYPE_TAG,
+  GGUF_SPEC,
+  GGUF_VALUE_TAG,
   GgufHeader,
   GgufKv,
   GgufTensorInfo,
+  ggml_type_from_tag,
+  ggml_type_to_tag,
   gguf_le_bytes,
+  gguf_value_type_from_tag,
 };
 
 import model.{
@@ -63,9 +61,8 @@ import num.{
 import ops.{gqa_attention, kv_cache_init, kv_cache_update, rms_norm, rope_apply, swiglu_mlp};
 
 import quant.{
-  MXFP4_BYTES,
-  Q4_0_BYTES,
-  Q8_0_BYTES,
+  QUANT_BLOCK_BYTES,
+  QUANT_BLOCK_ELEMS,
   matvec_mxfp4,
   matvec_q8_0,
   mxfp4_decode_bytes,
@@ -111,6 +108,21 @@ local eq_int_vec(a: [int], b: [int]) -> bool = a.len == b.len
     ok' = get_int(a, i, 0) == get_int(b, i, 1);
   }.ok;
 
+/// Auto-total map of expected sizes and fixture parameters for `tests.zed` assertions.
+local EXPECT = {
+  #align64 -> 64,
+  #payloadLen -> 128,
+  #tokCount -> 3,
+  #dims2d -> 2,
+  #q4kScales -> 12,
+  #q4kQs -> 128,
+  #mvRows -> 2,
+  #gqaDim -> 8,
+  #mlpDim -> 2,
+  #genTokens -> 3,
+  #toyVocab -> 16,
+};
+
 /// Tests pure-Zed transcendentals, softmax, IEEE `f16`/`f32`, and OCP MX `E8M0`/`F4E2M1` codecs.
 test_num_transcendentals_and_bit_codecs() -> bool {
   trans_ok = approx(exp_f64(1.0), 2.718281828459045, 1e-12)
@@ -129,8 +141,8 @@ test_num_transcendentals_and_bit_codecs() -> bool {
     && approx(f32_bits_to_f64(f64_to_f32_bits(-42.5)), -42.5, 1e-7);
   mx_e = f64_to_e8m0(12.0, 6.0);
   mx_ok = approx(e8m0_to_f64(mx_e), 2.0, 1e-12)
-    && f4e2m1_to_f64(f64_to_f4e2m1(-3.0)) == -3.0
-    && f4e2m1_to_f64(f64_to_f4e2m1(6.0)) == 6.0;
+    && approx(f4e2m1_to_f64(f64_to_f4e2m1(-3.0)), -3.0, 1e-12)
+    && approx(f4e2m1_to_f64(f64_to_f4e2m1(6.0)), 6.0, 1e-12);
   trans_ok && approx(sm_sum, 1.0, 1e-12) && f16_ok && f32_ok && mx_ok
 }
 
@@ -138,15 +150,15 @@ test_num_transcendentals_and_bit_codecs() -> bool {
 /// checksum verification.
 test_gguf_v3_roundtrip_and_checksum() -> bool {
   kvs = [
-    GgufKv(key: "general.architecture", vtype: GGUF_TYPE_STRING, str_val: "llama"),
-    GgufKv(key: "general.alignment", vtype: GGUF_TYPE_UINT32, int_val: 64),
-    GgufKv(key: "llama.block_count", vtype: GGUF_TYPE_INT32, int_val: 2),
-    GgufKv(key: "llama.rope.freq_base", vtype: GGUF_TYPE_FLOAT32, float_val: 10000.0),
-    GgufKv(key: "llama.flag", vtype: GGUF_TYPE_BOOL, int_val: 1),
+    GgufKv(key: "general.architecture", vtype: #string, str_val: "llama"),
+    GgufKv(key: "general.alignment", vtype: #uint32, int_val: 64),
+    GgufKv(key: "llama.block_count", vtype: #int32, int_val: 2),
+    GgufKv(key: "llama.rope.freq_base", vtype: #float32, float_val: 10000.0),
+    GgufKv(key: "llama.flag", vtype: #bool, int_val: 1),
     GgufKv(
       key: "tokenizer.ggml.tokens",
-      vtype: GGUF_TYPE_ARRAY,
-      arr_elem_type: GGUF_TYPE_STRING,
+      vtype: #array,
+      arr_elem_type: #string,
       arr_strs: ["<bos>", "hello", "zed"],
     ),
   ];
@@ -156,8 +168,8 @@ test_gguf_v3_roundtrip_and_checksum() -> bool {
     out' = out ++ gguf_le_bytes(bitAnd(i * 7 + 3, 255), 1);
   }.out;
   tensors = [
-    GgufTensorInfo(name: "blk.0.attn_q.weight", dims: [32, 32], ggml_type: GGML_TYPE_Q8_0, offset: 0),
-    GgufTensorInfo(name: "blk.0.attn_k.weight", dims: [32, 32], ggml_type: GGML_TYPE_Q8_0, offset: 64),
+    GgufTensorInfo(name: "blk.0.attn_q.weight", dims: [32, 32], ggml_type: #q8_0, offset: 0),
+    GgufTensorInfo(name: "blk.0.attn_k.weight", dims: [32, 32], ggml_type: #q8_0, offset: 64),
   ];
   match gguf_serialize(kvs, tensors, payload, 64) {
     (raw is Bytes) -> {
@@ -170,18 +182,20 @@ test_gguf_v3_roundtrip_and_checksum() -> bool {
           };
           tok_ok = match gguf_get_kv(f, "tokenizer.ggml.tokens") {
             #notFound -> false,
-            kv -> kv.arr_strs.len == 3 && (kv.arr_strs[2] else #outOfBounds -> "") == "zed",
+            kv -> kv.arr_strs.len == EXPECT[#tokCount] && (kv.arr_strs[2] else #outOfBounds -> "") == "zed",
           };
           t_ok = match gguf_get_tensor(f, "blk.0.attn_k.weight") {
             #notFound -> false,
-            ti -> ti.offset == 64 && ti.ggml_type == GGML_TYPE_Q8_0 && ti.dims.len == 2,
+            ti -> ti.offset == EXPECT[#align64]
+              && match ti.ggml_type { #q8_0 -> true, _ -> false }
+              && ti.dims.len == EXPECT[#dims2d],
           };
-          f.version == 3
-            && f.alignment == 64
-            && f.data_offset mod 64 == 0
-            && f.tensor_data.len == 128
+          f.version == GGUF_SPEC[#version]
+            && f.alignment == EXPECT[#align64]
+            && f.data_offset mod EXPECT[#align64] == 0
+            && f.tensor_data.len == EXPECT[#payloadLen]
             && f.checksum == ck
-            && gguf_align_up(33, 32) == 64
+            && gguf_align_up(33, GGUF_SPEC[#defaultAlign]) == EXPECT[#align64]
             && arch_ok
             && tok_ok
             && t_ok
@@ -199,19 +213,19 @@ test_gguf_v3_fail_closed_errors() -> bool {
   trunc_ok = match gguf_parse(Bytes()) { #ggufTruncated -> true, _ -> false };
   bad_magic_raw = GgufHeader(magic: 0x12345678, version: 3, tensor_count: 0, kv_count: 0).serializeBytes;
   magic_ok = match gguf_parse(bad_magic_raw) { #ggufBadMagic -> true, _ -> false };
-  bad_ver_raw = GgufHeader(magic: GGUF_MAGIC, version: 2, tensor_count: 0, kv_count: 0).serializeBytes;
+  bad_ver_raw = GgufHeader(magic: GGUF_SPEC[#magic], version: 2, tensor_count: 0, kv_count: 0).serializeBytes;
   ver_ok = match gguf_parse(bad_ver_raw) { #ggufBadVersion -> true, _ -> false };
   bad_align_ok = match gguf_serialize([], [], Bytes(), 24) { #ggufBadAlignment -> true, _ -> false };
   bad_off_ok = match gguf_serialize(
     [],
-    [GgufTensorInfo(name: "t", dims: [4], ggml_type: 0, offset: 12)],
+    [GgufTensorInfo(name: "t", dims: [4], ggml_type: #f32, offset: 12)],
     Bytes(),
     32,
   ) {
     #ggufBadOffset -> true,
     _ -> false,
   };
-  good_raw = GgufHeader(magic: GGUF_MAGIC, version: 3, tensor_count: 0, kv_count: 0).serializeBytes;
+  good_raw = GgufHeader(magic: GGUF_SPEC[#magic], version: 3, tensor_count: 0, kv_count: 0).serializeBytes;
   ck_ok = match gguf_parse_verified(good_raw, 12345) { #ggufChecksumMismatch -> true, _ -> false };
   trunc_ok && magic_ok && ver_ok && bad_align_ok && bad_off_ok && ck_ok
 }
@@ -237,8 +251,8 @@ test_quant_q8_0_q4_0_q4_k_mxfp4() -> bool {
   q8_rt = q8_0_decode_bytes(q8_bytes, 0) else #quantTruncated -> q8;
   q8_deq = q8_0_dequantize_block(q8_rt);
   q8_x = q8_0_quantize_block(x32, 0);
-  q8_ok = q8_bytes.len == Q8_0_BYTES
-    && q8_deq.len == 32
+  q8_ok = q8_bytes.len == QUANT_BLOCK_BYTES[#q8_0]
+    && q8_deq.len == QUANT_BLOCK_ELEMS[#qk32]
     && approx(q8_0_dot_f64(q8_rt, x32, 0), ref32, 0.05)
     && approx(q8_0_dot_q8_0(q8_rt, q8_x), ref32, 0.08);
 
@@ -246,8 +260,8 @@ test_quant_q8_0_q4_0_q4_k_mxfp4() -> bool {
   q4 = q4_0_quantize_block(w32, 0);
   q4_bytes = q4_0_encode_bytes(q4);
   q4_rt = q4_0_decode_bytes(q4_bytes, 0) else #quantTruncated -> q4;
-  q4_ok = q4_bytes.len == Q4_0_BYTES
-    && q4_0_dequantize_block(q4_rt).len == 32
+  q4_ok = q4_bytes.len == QUANT_BLOCK_BYTES[#q4_0]
+    && q4_0_dequantize_block(q4_rt).len == QUANT_BLOCK_ELEMS[#qk32]
     && approx(q4_0_dot_f64(q4_rt, x32, 0), ref32, 0.6);
 
   // Q4_K: 256-element super-block quantize, scale/min unpack, dequantize, and fused dot.
@@ -264,11 +278,11 @@ test_quant_q8_0_q4_0_q4_k_mxfp4() -> bool {
   ref256 = neumaier_dot(w256, 0, x256, 0, 256);
   q4k = q4_k_quantize_block(w256, 0);
   (sc5, mn5) = q4_k_scale_min(q4k.scales, 5);
-  q4k_ok = q4k.scales.len == 12
-    && q4k.qs.len == 128
+  q4k_ok = q4k.scales.len == EXPECT[#q4kScales]
+    && q4k.qs.len == EXPECT[#q4kQs]
     && sc5 >= 0
     && mn5 >= 0
-    && q4_k_dequantize_block(q4k).len == 256
+    && q4_k_dequantize_block(q4k).len == QUANT_BLOCK_ELEMS[#qkK]
     && approx(q4_k_dot_f64(q4k, x256, 0), ref256, 1.5);
 
   // OCP MXFP4: E8M0 + F4E2M1 quantize, 17-byte wire round-trip, fused dot, and GEMV.
@@ -277,12 +291,12 @@ test_quant_q8_0_q4_0_q4_k_mxfp4() -> bool {
   mx_rt = mxfp4_decode_bytes(mx_bytes, 0) else #quantTruncated -> mx;
   mv_q8 = matvec_q8_0([q8_rt, q8_rt], x32, 2, 32) else #quantDimMismatch -> [];
   mv_mx = matvec_mxfp4([mx_rt, mx_rt], x32, 2, 32) else #quantDimMismatch -> [];
-  mx_ok = mx_bytes.len == MXFP4_BYTES
-    && mxfp4_dequantize_block(mx_rt).len == 32
+  mx_ok = mx_bytes.len == QUANT_BLOCK_BYTES[#mxfp4]
+    && mxfp4_dequantize_block(mx_rt).len == QUANT_BLOCK_ELEMS[#qk32]
     && approx(mxfp4_dot_f64(mx_rt, x32, 0), ref32, 0.8)
-    && mv_q8.len == 2
+    && mv_q8.len == EXPECT[#mvRows]
     && approx(get_f64(mv_q8, 0, 0.0), q8_0_dot_f64(q8_rt, x32, 0), 1e-12)
-    && mv_mx.len == 2
+    && mv_mx.len == EXPECT[#mvRows]
     && approx(get_f64(mv_mx, 1, 0.0), mxfp4_dot_f64(mx_rt, x32, 0), 1e-12);
   q8_ok && q4_ok && q4k_ok && mx_ok
 }
@@ -308,13 +322,13 @@ test_transformer_ops_rmsnorm_rope_gqa_swiglu() -> bool {
   c2 = kv_cache_update(c1, 0, 1, [0.0, 1.0, 1.0, 0.0], [50.0, 60.0, 70.0, 80.0]);
   ao = gqa_attention([1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0], c2, 0, 1, 4, 2, 2);
   // Head 0 and Head 1 share KV head 0 with identical Q -> identical outputs.
-  gqa_ok = ao.len == 8
+  gqa_ok = ao.len == EXPECT[#gqaDim]
     && approx(get_f64(ao, 0, 0.0), get_f64(ao, 2, 1.0), 1e-12)
     && approx(get_f64(ao, 1, 0.0), get_f64(ao, 3, 1.0), 1e-12);
 
   // SwiGLU MLP: dim=2, hidden=2 with identity weights.
   sw = swiglu_mlp([1.0, -1.0], [1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 2.0], [1.0, 0.0, 0.0, 1.0], 2, 2);
-  swiglu_ok = sw.len == 2
+  swiglu_ok = sw.len == EXPECT[#mlpDim]
     && approx(get_f64(sw, 0, 0.0), silu_f64(1.0) * 2.0, 1e-12)
     && approx(get_f64(sw, 1, 0.0), silu_f64(-1.0) * -2.0, 1e-12);
   rms_ok && rope_ok && gqa_ok && swiglu_ok
@@ -347,8 +361,8 @@ test_e2e_toy_llama_gguf_roundtrip_bit_identical() -> bool {
         c0 = kv_cache_init(2, 8, 4);
         (step0_a, _) = llama_forward_token(orig, c0, 1, 0);
         (step0_b, _) = llama_forward_token(reloaded, c0, 1, 0);
-        toks_orig_1.len == 3
-          && lg_orig_1.len == 16
+        toks_orig_1.len == EXPECT[#genTokens]
+          && lg_orig_1.len == EXPECT[#toyVocab]
           && eq_int_vec(toks_orig_1, toks_orig_2)
           && eq_f64_vec(lg_orig_1, lg_orig_2)
           && eq_int_vec(toks_orig_1, toks_gguf)
@@ -360,4 +374,21 @@ test_e2e_toy_llama_gguf_roundtrip_bit_identical() -> bool {
     },
     _ -> false,
   }
+}
+
+/// Verifies GGUF value/GGML tensor atom-to-wire-tag bijections and `#other(tag)` preservation.
+test_gguf_and_ggml_wire_tag_bijections() -> bool {
+  vt_ok = match gguf_value_type_from_tag(GGUF_VALUE_TAG[#uint8]) { #uint8 -> true, _ -> false }
+    && match gguf_value_type_from_tag(GGUF_VALUE_TAG[#string]) { #string -> true, _ -> false }
+    && match gguf_value_type_from_tag(GGUF_VALUE_TAG[#array]) { #array -> true, _ -> false }
+    && match gguf_value_type_from_tag(GGUF_VALUE_TAG[#float64]) { #float64 -> true, _ -> false }
+    && match gguf_value_type_from_tag(99) { #ggufBadValueType -> true, _ -> false };
+  gt_ok = match ggml_type_from_tag(GGML_TYPE_TAG[#f32]) { #f32 -> true, _ -> false }
+    && match ggml_type_from_tag(GGML_TYPE_TAG[#q4_0]) { #q4_0 -> true, _ -> false }
+    && match ggml_type_from_tag(GGML_TYPE_TAG[#q8_0]) { #q8_0 -> true, _ -> false }
+    && match ggml_type_from_tag(GGML_TYPE_TAG[#q4_k]) { #q4_k -> true, _ -> false }
+    && match ggml_type_from_tag(GGML_TYPE_TAG[#mxfp4]) { #mxfp4 -> true, _ -> false }
+    && match ggml_type_from_tag(29) { #other(t) -> ggml_type_to_tag(#other(t)) == t, _ -> false }
+    && match ggml_type_from_tag(64) { #ggufBadValueType -> true, _ -> false };
+  vt_ok && gt_ok
 }

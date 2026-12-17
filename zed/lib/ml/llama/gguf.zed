@@ -1,25 +1,14 @@
 //! High-level GGUF v3 container serialize, parse, alignment, checksum, and lookup API (`PortCaps = []`).
 
 import gguf_wire.{
-  GGUF_DEFAULT_ALIGNMENT,
-  GGUF_MAGIC,
-  GGUF_TYPE_INT16,
-  GGUF_TYPE_INT32,
-  GGUF_TYPE_INT64,
-  GGUF_TYPE_INT8,
-  GGUF_TYPE_UINT16,
-  GGUF_TYPE_UINT32,
-  GGUF_TYPE_UINT64,
-  GGUF_TYPE_UINT8,
-  GGUF_VERSION,
+  GGUF_SPEC,
   GgufError,
   GgufHeader,
   GgufKv,
   GgufTensorInfo,
-  gguf_code_to_err,
+  GgufValueType,
   gguf_encode_kv,
   gguf_encode_tensor_info,
-  gguf_err_to_code,
   gguf_join_bytes,
   gguf_parse_kv,
   gguf_parse_tensor_info,
@@ -73,7 +62,7 @@ gguf_fnv1a_64(raw: Bytes, lo: int, hi: int) -> int {
 local validate_tensors(tensors: [GgufTensorInfo], alignment: int[1..], data_len: int) -> bool = loop i {
   initial .ok = true;
   while i < tensors.len && ok;
-  t = tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: 0, offset: 0);
+  t = tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: #f32, offset: 0);
   dims_ok = t.dims.len >= 1
     && t.dims.len <= 4
     && loop j {
@@ -84,37 +73,34 @@ local validate_tensors(tensors: [GgufTensorInfo], alignment: int[1..], data_len:
   ok' = dims_ok && t.offset >= 0 && t.offset < data_len && t.offset mod alignment == 0;
 }.ok;
 
-/// Maximum GGUF tensor alignment accepted by serialize and parse (64 KiB; prevents padding OOM DoS).
-GGUF_MAX_ALIGNMENT = 65536;
-
 /// Serializes metadata [kvs], tensor index [tensors], and raw [tensor_data] into canonical GGUF v3 bytes
-/// aligned to [alignment] (must be a power of two in `1..=GGUF_MAX_ALIGNMENT`).
+/// aligned to [alignment] (must be a power of two in `1..=GGUF_SPEC[#maxAlign]`).
 gguf_serialize(
   kvs: [GgufKv],
   tensors: [GgufTensorInfo],
   tensor_data: Bytes,
-  alignment: int = GGUF_DEFAULT_ALIGNMENT,
+  alignment: int = GGUF_SPEC[#defaultAlign],
 ) -> Bytes | GgufError {
-  if alignment < 1 || alignment > GGUF_MAX_ALIGNMENT || !gguf_is_pow2(alignment) {
+  if alignment < 1 || alignment > GGUF_SPEC[#maxAlign] || !gguf_is_pow2(alignment) {
     #ggufBadAlignment
   } else if !validate_tensors(tensors, alignment, tensor_data.len) { #ggufBadOffset } else {
     hdr = GgufHeader(
-      magic: GGUF_MAGIC,
-      version: GGUF_VERSION,
+      magic: GGUF_SPEC[#magic],
+      version: GGUF_SPEC[#version],
       tensor_count: tensors.len,
       kv_count: kvs.len,
     ).serializeBytes;
     kv_parts = loop i {
       initial .acc: [Bytes] = [hdr];
       while i < kvs.len;
-      acc' = acc.push(gguf_encode_kv(kvs[i] else #outOfBounds -> GgufKv(key: "", vtype: 0)));
+      acc' = acc.push(gguf_encode_kv(kvs[i] else #outOfBounds -> GgufKv(key: "", vtype: #uint8)));
     }.acc;
     all_parts = loop i {
       initial .acc = kv_parts;
       while i < tensors.len;
       acc' = acc.push(
         gguf_encode_tensor_info(
-          tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: 0, offset: 0),
+          tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: #f32, offset: 0),
         ),
       );
     }.acc;
@@ -124,15 +110,18 @@ gguf_serialize(
   }
 }
 
-/// Returns `true` iff GGUF value type tag [vt] is an integer scalar type.
-local gguf_is_int_vtype(vt: int) -> bool = vt == GGUF_TYPE_UINT8
-  || vt == GGUF_TYPE_INT8
-  || vt == GGUF_TYPE_UINT16
-  || vt == GGUF_TYPE_INT16
-  || vt == GGUF_TYPE_UINT32
-  || vt == GGUF_TYPE_INT32
-  || vt == GGUF_TYPE_UINT64
-  || vt == GGUF_TYPE_INT64;
+/// Returns `true` iff GGUF value type [vt] is an integer scalar type.
+local gguf_is_int_vtype(vt: GgufValueType) -> bool = match vt {
+  #uint8 -> true,
+  #int8 -> true,
+  #uint16 -> true,
+  #int16 -> true,
+  #uint32 -> true,
+  #int32 -> true,
+  #uint64 -> true,
+  #int64 -> true,
+  _ -> false,
+};
 
 /// Parses KV entries, tensor descriptors, alignment, and payload slice after [hdr] validation.
 local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {
@@ -142,9 +131,9 @@ local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {
     kv_lp = loop i {
       initial .cur = GGUF_C[#hdrBytes];
       initial .kvs: [GgufKv] = [];
-      initial .err: int[0..=9] = 0;
-      initial .align = GGUF_DEFAULT_ALIGNMENT;
-      while i < hdr.kv_count && err == 0;
+      initial .err: #ok | GgufError = #ok;
+      initial .align = GGUF_SPEC[#defaultAlign];
+      while i < hdr.kv_count && match err { #ok -> true, _ -> false };
       match gguf_parse_kv(raw, cur) {
         (kv, nxt) -> {
           cur' = nxt;
@@ -153,56 +142,58 @@ local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {
             if gguf_is_int_vtype(kv.vtype) {
               align' = kv.int_val;
             } else {
-              err' = 4;
+              err' = #ggufBadAlignment;
             };
           };
         },
         e -> {
-          err' = gguf_err_to_code(e);
+          err' = e;
         },
       };
     };
-    kv_ec = kv_lp.err;
     al = kv_lp.align;
-    if kv_ec > 0 { gguf_code_to_err(kv_ec) } else if al < 1 || al > GGUF_MAX_ALIGNMENT || !gguf_is_pow2(al) {
-      #ggufBadAlignment
-    } else {
-      t_lp = loop i {
-        initial .cur = kv_lp.cur;
-        initial .ts: [GgufTensorInfo] = [];
-        initial .err: int[0..=9] = 0;
-        while i < hdr.tensor_count && err == 0;
-        match gguf_parse_tensor_info(raw, cur) {
-          (ti, nxt) -> {
-            cur' = nxt;
-            ts' = ts.push(ti);
-          },
-          e -> {
-            err' = gguf_err_to_code(e);
-          },
+    match kv_lp.err {
+      #ok -> if al < 1 || al > GGUF_SPEC[#maxAlign] || !gguf_is_pow2(al) { #ggufBadAlignment } else {
+        t_lp = loop i {
+          initial .cur = kv_lp.cur;
+          initial .ts: [GgufTensorInfo] = [];
+          initial .err: #ok | GgufError = #ok;
+          while i < hdr.tensor_count && match err { #ok -> true, _ -> false };
+          match gguf_parse_tensor_info(raw, cur) {
+            (ti, nxt) -> {
+              cur' = nxt;
+              ts' = ts.push(ti);
+            },
+            e -> {
+              err' = e;
+            },
+          };
         };
-      };
-      t_ec = t_lp.err;
-      if t_ec > 0 { gguf_code_to_err(t_ec) } else {
-        cur_raw = t_lp.cur;
-        if cur_raw < 0 { #ggufTruncated } else {
-          data_off = gguf_align_up(cur_raw, al);
-          if data_off > raw.len { #ggufTruncated } else {
-            td = raw.slice(data_off, raw.len);
-            if !validate_tensors(t_lp.ts, al, td.len) { #ggufBadOffset } else {
-              GgufFile(
-                version: hdr.version,
-                alignment: al,
-                kvs: kv_lp.kvs,
-                tensors: t_lp.ts,
-                data_offset: data_off,
-                tensor_data: td,
-                checksum: gguf_fnv1a_64(raw, 0, raw.len),
-              )
+        match t_lp.err {
+          #ok -> {
+            cur_raw = t_lp.cur;
+            if cur_raw < 0 { #ggufTruncated } else {
+              data_off = gguf_align_up(cur_raw, al);
+              if data_off > raw.len { #ggufTruncated } else {
+                td = raw.slice(data_off, raw.len);
+                if !validate_tensors(t_lp.ts, al, td.len) { #ggufBadOffset } else {
+                  GgufFile(
+                    version: hdr.version,
+                    alignment: al,
+                    kvs: kv_lp.kvs,
+                    tensors: t_lp.ts,
+                    data_offset: data_off,
+                    tensor_data: td,
+                    checksum: gguf_fnv1a_64(raw, 0, raw.len),
+                  )
+                }
+              }
             }
-          }
+          },
+          e -> e,
         }
-      }
+      },
+      e -> e,
     }
   }
 }
@@ -215,7 +206,7 @@ gguf_parse(raw: Bytes) -> GgufFile | GgufError = if raw.len < GGUF_C[#hdrBytes] 
       _ = (pos, expected);
       #ggufTruncated
     },
-    hdr -> if hdr.magic != GGUF_MAGIC { #ggufBadMagic } else if hdr.version != GGUF_VERSION {
+    hdr -> if hdr.magic != GGUF_SPEC[#magic] { #ggufBadMagic } else if hdr.version != GGUF_SPEC[#version] {
       #ggufBadVersion
     } else { parse_gguf_body(raw, hdr) },
   }
@@ -234,7 +225,7 @@ gguf_get_kv(file: GgufFile, key: Utf8String) -> GgufKv | #notFound {
   hit = loop i {
     initial .idx = -1;
     while i < file.kvs.len && idx < 0;
-    kv = file.kvs[i] else #outOfBounds -> GgufKv(key: "", vtype: 0);
+    kv = file.kvs[i] else #outOfBounds -> GgufKv(key: "", vtype: #uint8);
     if kv.key == key {
       idx' = i;
     };
@@ -247,7 +238,7 @@ gguf_get_tensor(file: GgufFile, name: Utf8String) -> GgufTensorInfo | #notFound 
   hit = loop i {
     initial .idx = -1;
     while i < file.tensors.len && idx < 0;
-    t = file.tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: 0, offset: 0);
+    t = file.tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: #f32, offset: 0);
     if t.name == name {
       idx' = i;
     };
