@@ -99,12 +99,12 @@ local def_clone_entry() -> RcSpecCloneEntry {
 /// Computes the framed `Domain::Zir` BLAKE3-256 commitment over `(before_digest, after_digest, clones)`.
 ///
 /// ## Params
-/// - [before_digest]: Pre-specialization module [Digest].
-/// - [after_digest]: Post-specialization module [Digest].
+/// - [before_digest]: Pre-specialization module `Digest`.
+/// - [after_digest]: Post-specialization module `Digest`.
 /// - [clones]: Ordered specialization clone entries.
 ///
 /// ## Returns
-/// Framed 256-bit commitment [Digest].
+/// Framed 256-bit commitment `Digest`.
 compute_rc_spec_cert_digest(
   before_digest: Digest,
   after_digest: Digest,
@@ -127,9 +127,9 @@ compute_rc_spec_cert_digest(
 /// Builds a [RcSpecCert] committing to `(before, after, clones)`.
 ///
 /// ## Params
-/// - [before]: Pre-specialization [ZirModule].
-/// - [after]: Post-specialization [ZirModule].
-/// - [interner]: Symbol [StringInterner].
+/// - [before]: Pre-specialization `ZirModule`.
+/// - [after]: Post-specialization `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
 /// - [clones]: Specialized clone descriptors.
 ///
 /// ## Returns
@@ -158,8 +158,8 @@ local contains_fid(ids: [FuncId], fid: FuncId) -> bool = loop i {
   found' = cur == fid;
 }.found;
 
-/// Returns `true` iff [fid] appears in `tier_variants` or `intrinsics` of [m].
-local is_tier_or_intrinsic(m: ZirModule, fid: FuncId) -> bool {
+/// Returns `true` iff [fid] appears in `tier_variants`, `intrinsics`, or `c_exports` of [m].
+local is_special_func(m: ZirModule, fid: FuncId) -> bool {
   in_tv = loop i {
     initial .found = false;
     while i < m.tier_variants.len && !found;
@@ -169,15 +169,22 @@ local is_tier_or_intrinsic(m: ZirModule, fid: FuncId) -> bool {
     };
   }.found;
   if in_tv { true } else {
-    loop j {
+    in_intr = loop j {
       initial .found = false;
       while j < m.intrinsics.len && !found;
       found' = match m.intrinsics[j] { #outOfBounds -> false, t -> t.func == fid };
-    }.found
+    }.found;
+    if in_intr { true } else {
+      loop k {
+        initial .found = false;
+        while k < m.c_exports.len && !found;
+        found' = match m.c_exports[k] { #outOfBounds -> false, c -> c.func == fid };
+      }.found
+    }
   }
 }
 
-/// Checks `@cryptosafe`, `@memoized`, `tier_variants`, and `intrinsics` isolation for [fid] inside [m].
+/// Checks `@cryptosafe`, `@memoized`, `tier_variants`, `intrinsics`, and `@export("c")` isolation for [fid].
 local check_func_isolation(m: ZirModule, fid: FuncId) -> #ok | #err(RcSpecCertError) = if contains_fid(
   m.cryptosafe_funcs,
   fid,
@@ -185,8 +192,13 @@ local check_func_isolation(m: ZirModule, fid: FuncId) -> #ok | #err(RcSpecCertEr
   if contains_fid(m.memoized_funcs, fid) {
     #err(#isolationViolation(fid, "@memoized function cannot be ownership-specialized"))
   } else {
-    if is_tier_or_intrinsic(m, fid) {
-      #err(#isolationViolation(fid, "tier-variant or intrinsic function cannot be ownership-specialized"))
+    if is_special_func(m, fid) {
+      #err(
+        #isolationViolation(
+          fid,
+          "tier-variant, intrinsic, or @export(c) function cannot be ownership-specialized",
+        ),
+      )
     } else { #ok }
   }
 };
@@ -198,8 +210,12 @@ local iso_to_cert_err(res: IsoCheckResult) -> #ok | #err(RcSpecCertError) = matc
 };
 
 /// Verifies a single [RcSpecCloneEntry] for bounds, privacy, isolation, and structural body isomorphism.
-local verify_single_clone(before: ZirModule, after: ZirModule, e: RcSpecCloneEntry, seen: [FuncId]) -> #ok
-  | #err(RcSpecCertError) {
+local verify_single_clone(
+  before: ZirModule,
+  after: ZirModule,
+  e: RcSpecCloneEntry,
+  seen: Map(int, bool),
+) -> #ok | #err(RcSpecCertError) {
   is_entry = match after.entry { #none -> false, #some(ef) -> ef == e.spec_func };
   match before.funcs[e.base_func] {
     #outOfBounds -> #err(#invalidCloneMeta(e.spec_func, "base_func does not exist in before module")),
@@ -208,7 +224,7 @@ local verify_single_clone(before: ZirModule, after: ZirModule, e: RcSpecCloneEnt
       spec_def -> if e.spec_func == e.base_func || e.spec_func < before.funcs.len {
         #err(#invalidCloneMeta(e.spec_func, "spec_func must be newly appended past before.funcs"))
       } else {
-        if contains_fid(seen, e.spec_func) {
+        if seen.get(e.spec_func) else #notFound -> false {
           #err(#invalidCloneMeta(e.spec_func, "duplicate spec_func entry in certificate"))
         } else {
           if spec_def.exported || is_entry {
@@ -285,12 +301,12 @@ local check_clones_and_bodies(before: ZirModule, after: ZirModule, clones: [RcSp
   } else {
     res = loop i {
       initial .err_out: #none | #some(RcSpecCertError) = #none;
-      initial .seen: [FuncId] = [];
+      initial .seen: Map(int, bool) = {};
       initial .rewires: [(FuncId, FuncId)] = [];
       while i < clones.len && match err_out { #none -> true, #some(_) -> false };
       e = clones[i] else #outOfBounds -> def_entry;
       err_out' = match verify_single_clone(before, after, e, seen) { #ok -> #none, #err(err) -> #some(err) };
-      seen' = seen.push(e.spec_func);
+      seen' = seen.set(e.spec_func, true);
       rewires' = rewires.push((e.base_func, e.spec_func));
     };
     match res.err_out {
@@ -327,9 +343,9 @@ local check_proved_unique_seeds(clones: [RcSpecCloneEntry], proved_seeds: [[Stat
 /// whole-module preservation, and proved uniqueness seeds.
 ///
 /// ## Params
-/// - [before]: Pre-specialization [ZirModule].
-/// - [after]: Post-specialization [ZirModule].
-/// - [interner]: Symbol [StringInterner].
+/// - [before]: Pre-specialization `ZirModule`.
+/// - [after]: Post-specialization `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
 /// - [cert]: Candidate [RcSpecCert].
 /// - [proved_seeds]: Independently proved parameter seeds per `FuncId` in [after].
 ///

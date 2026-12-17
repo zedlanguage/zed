@@ -24,11 +24,8 @@ import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
 
 import zir.ir_ops.{IdSpan};
 
-/// Sentinel indicating no stage/value link (`-1`).
-local NO_LINK = -1;
-
-/// Fuel units charged per stage in the scaling chain (`1`).
-local UNIT_FUEL = 1;
+/// Module-local constant map.
+local CONSTS = { #noLink -> -1, #unitFuel -> 1 };
 
 /// Builds a valid `n`-stage carrier fusion chain (`n >= 2`) in `O(n)` time with `RC=1`.
 local mk_scaling_chain(n: int) -> (ZirModule, ZirModule, CarrierCodecFusionCert) {
@@ -69,12 +66,12 @@ local mk_scaling_chain(n: int) -> (ZirModule, ZirModule, CarrierCodecFusionCert)
       carrier: #array,
       op_kind: if i == 0 then #producer else if is_last then #foldConsumer else #mapStage,
       pre_node: nid,
-      in_edge: if i == 0 then NO_LINK else i,
+      in_edge: if i == 0 then CONSTS[#noLink] else i,
       out_edge: nid,
-      next_stage: if is_last then NO_LINK else i + 1,
+      next_stage: if is_last then CONSTS[#noLink] else i + 1,
       may_fail: false,
       error_atoms: [],
-      fuel_cost: UNIT_FUEL,
+      fuel_cost: CONSTS[#unitFuel],
     );
     nodes' = nodes.push(nd);
     spans' = spans.push(sp);

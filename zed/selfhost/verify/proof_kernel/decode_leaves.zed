@@ -42,80 +42,34 @@ import intern.interner.{SymId};
 
 import zir.arr.{get_int};
 
-/// Named constant `DL_ASCII_MAX`.
-local DL_ASCII_MAX = 127;
-
-/// Named constant `DL_CONT_MIN`.
-local DL_CONT_MIN = 128;
-
-/// Named constant `DL_CONT_MAX`.
-local DL_CONT_MAX = 191;
-
-/// Named constant `DL_PAYLOAD_MASK`.
-local DL_PAYLOAD_MASK = 63;
-
-/// Named constant `DL_2B_MIN`.
-local DL_2B_MIN = 194;
-
-/// Named constant `DL_2B_MAX`.
-local DL_2B_MAX = 223;
-
-/// Named constant `DL_2B_MASK`.
-local DL_2B_MASK = 31;
-
-/// Named constant `DL_3B_MIN`.
-local DL_3B_MIN = 224;
-
-/// Named constant `DL_3B_MAX`.
-local DL_3B_MAX = 239;
-
-/// Named constant `DL_3B_MASK`.
-local DL_3B_MASK = 15;
-
-/// Named constant `DL_3B_SURR_LEAD`.
-local DL_3B_SURR_LEAD = 237;
-
-/// Named constant `DL_3B_E0_B1_MIN`.
-local DL_3B_E0_B1_MIN = 160;
-
-/// Named constant `DL_3B_ED_B1_MAX`.
-local DL_3B_ED_B1_MAX = 159;
-
-/// Named constant `DL_4B_MIN`.
-local DL_4B_MIN = 240;
-
-/// Named constant `DL_4B_MAX`.
-local DL_4B_MAX = 244;
-
-/// Named constant `DL_4B_MASK`.
-local DL_4B_MASK = 7;
-
-/// Named constant `DL_4B_F0_B1_MIN`.
-local DL_4B_F0_B1_MIN = 144;
-
-/// Named constant `DL_4B_F4_B1_MAX`.
-local DL_4B_F4_B1_MAX = 143;
-
-/// Named constant `DL_4B_LEN`.
-local DL_4B_LEN = 4;
-
-/// Named constant `DL_SHIFT_6`.
-local DL_SHIFT_6 = 6;
-
-/// Named constant `DL_SHIFT_12`.
-local DL_SHIFT_12 = 12;
-
-/// Named constant `DL_SHIFT_18`.
-local DL_SHIFT_18 = 18;
-
-/// Named constant `DL_SURR_LO_MAX`.
-local DL_SURR_LO_MAX = 55295;
-
-/// Named constant `DL_SURR_HI_MIN`.
-local DL_SURR_HI_MIN = 57344;
-
-/// Named constant `DL_SCALAR_MAX`.
-local DL_SCALAR_MAX = 1114111;
+/// Module-local constant map.
+local CONSTS = {
+  #dlAsciiMax -> 127,
+  #dlContMin -> 128,
+  #dlContMax -> 191,
+  #dlPayloadMask -> 63,
+  #dl2bMin -> 194,
+  #dl2bMax -> 223,
+  #dl2bMask -> 31,
+  #dl3bMin -> 224,
+  #dl3bMax -> 239,
+  #dl3bMask -> 15,
+  #dl3bSurrLead -> 237,
+  #dl3bE0B1Min -> 160,
+  #dl3bEdB1Max -> 159,
+  #dl4bMin -> 240,
+  #dl4bMax -> 244,
+  #dl4bMask -> 7,
+  #dl4bF0B1Min -> 144,
+  #dl4bF4B1Max -> 143,
+  #dl4bLen -> 4,
+  #dlShift6 -> 6,
+  #dlShift12 -> 12,
+  #dlShift18 -> 18,
+  #dlSurrLoMax -> 55295,
+  #dlSurrHiMin -> 57344,
+  #dlScalarMax -> 1114111,
+};
 
 /// Pair returned when decoding one [ProofTerm].
 ///
@@ -131,7 +85,7 @@ struct ReadTerm { reader: Reader, term: ProofTerm }
 ///
 /// ## Returns
 /// `true` iff `128 <= b <= 191`.
-local is_utf8_cont(b: int) -> bool = b >= DL_CONT_MIN && b <= DL_CONT_MAX;
+local is_utf8_cont(b: int) -> bool = b >= CONSTS[#dlContMin] && b <= CONSTS[#dlContMax];
 
 /// Converts a high-plane Unicode scalar (`0xE000..=0x10FFFF`) into a 1-char string.
 ///
@@ -140,8 +94,10 @@ local is_utf8_cont(b: int) -> bool = b >= DL_CONT_MIN && b <= DL_CONT_MAX;
 ///
 /// ## Returns
 /// `#some(Utf8String)` when `57344 <= cp <= 1114111`, else `#none`.
-local hi_scalar_to_str(cp: int) -> #some(Utf8String) | #none = if cp >= DL_SURR_HI_MIN
-  && cp <= DL_SCALAR_MAX then #some(from_codepoint(cp)) else #none;
+local hi_scalar_to_str(cp: int) -> #some(Utf8String) | #none = if cp >= 57344
+  && cp <= 1114111
+  && cp >= CONSTS[#dlSurrHiMin]
+  && cp <= CONSTS[#dlScalarMax] then #some(from_codepoint(cp)) else #none;
 
 /// Converts validated scalar codepoint [cp] into a 1-character `Utf8String` or `#none`.
 ///
@@ -153,9 +109,9 @@ local hi_scalar_to_str(cp: int) -> #some(Utf8String) | #none = if cp >= DL_SURR_
 ///
 /// ## Returns
 /// `#some(Utf8String)` when [cp] is a valid Unicode scalar, else `#none`.
-local scalar_to_str(cp: int) -> #some(Utf8String) | #none = if cp >= 0 && cp <= DL_SURR_LO_MAX then #some(
-  from_codepoint(cp),
-) else hi_scalar_to_str(cp);
+local scalar_to_str(cp: int) -> #some(Utf8String) | #none = if cp >= 0
+  && cp <= 55295
+  && cp <= CONSTS[#dlSurrLoMax] then #some(from_codepoint(cp)) else hi_scalar_to_str(cp);
 
 /// Decodes a 4-byte UTF-8 sequence starting at [i] with lead byte [b0].
 local decode_utf8_4b(raw: [int], i: int, b0: int) -> #some(Utf8String) | #none {
@@ -163,14 +119,14 @@ local decode_utf8_4b(raw: [int], i: int, b0: int) -> #some(Utf8String) | #none {
   b2 = get_int(raw, i + 2, 0);
   b3 = get_int(raw, i + 3, 0);
   valid_b1 = is_utf8_cont(b1)
-    && (b0 != DL_4B_MIN || b1 >= DL_4B_F0_B1_MIN)
-    && (b0 != DL_4B_MAX || b1 <= DL_4B_F4_B1_MAX);
+    && (b0 != CONSTS[#dl4bMin] || b1 >= CONSTS[#dl4bF0B1Min])
+    && (b0 != CONSTS[#dl4bMax] || b1 <= CONSTS[#dl4bF4B1Max]);
   if !valid_b1 || !is_utf8_cont(b2) || !is_utf8_cont(b3) { #none } else {
     cp = bitOr(
-      shl(bitAnd(b0, DL_4B_MASK), DL_SHIFT_18),
+      shl(bitAnd(b0, CONSTS[#dl4bMask]), CONSTS[#dlShift18]),
       bitOr(
-        shl(bitAnd(b1, DL_PAYLOAD_MASK), DL_SHIFT_12),
-        bitOr(shl(bitAnd(b2, DL_PAYLOAD_MASK), DL_SHIFT_6), bitAnd(b3, DL_PAYLOAD_MASK)),
+        shl(bitAnd(b1, CONSTS[#dlPayloadMask]), CONSTS[#dlShift12]),
+        bitOr(shl(bitAnd(b2, CONSTS[#dlPayloadMask]), CONSTS[#dlShift6]), bitAnd(b3, CONSTS[#dlPayloadMask])),
       ),
     );
     scalar_to_str(cp)
@@ -196,15 +152,15 @@ local decode_utf8_strict(raw: [int], str_offset: int) -> #ok(Utf8String) | #err(
     initial .ok = true;
     while i < raw.len && ok;
     b0 = get_int(raw, i, -1);
-    if b0 >= 0 && b0 <= DL_ASCII_MAX {
+    if b0 >= 0 && b0 <= 127 && b0 <= CONSTS[#dlAsciiMax] {
       out' = out ++ from_codepoint(b0);
       i' = i + 1;
-    } else if b0 >= DL_2B_MIN && b0 <= DL_2B_MAX && i + 1 < raw.len {
+    } else if b0 >= CONSTS[#dl2bMin] && b0 <= CONSTS[#dl2bMax] && i + 1 < raw.len {
       b1 = get_int(raw, i + 1, 0);
       if !is_utf8_cont(b1) {
         ok' = false;
       } else {
-        cp = bitOr(shl(bitAnd(b0, DL_2B_MASK), DL_SHIFT_6), bitAnd(b1, DL_PAYLOAD_MASK));
+        cp = bitOr(shl(bitAnd(b0, CONSTS[#dl2bMask]), CONSTS[#dlShift6]), bitAnd(b1, CONSTS[#dlPayloadMask]));
         match scalar_to_str(cp) {
           #none -> {
             ok' = false;
@@ -215,18 +171,21 @@ local decode_utf8_strict(raw: [int], str_offset: int) -> #ok(Utf8String) | #err(
           },
         };
       };
-    } else if b0 >= DL_3B_MIN && b0 <= DL_3B_MAX && i + 2 < raw.len {
+    } else if b0 >= CONSTS[#dl3bMin] && b0 <= CONSTS[#dl3bMax] && i + 2 < raw.len {
       b1 = get_int(raw, i + 1, 0);
       b2 = get_int(raw, i + 2, 0);
       valid_b1 = is_utf8_cont(b1)
-        && (b0 != DL_3B_MIN || b1 >= DL_3B_E0_B1_MIN)
-        && (b0 != DL_3B_SURR_LEAD || b1 <= DL_3B_ED_B1_MAX);
+        && (b0 != CONSTS[#dl3bMin] || b1 >= CONSTS[#dl3bE0B1Min])
+        && (b0 != CONSTS[#dl3bSurrLead] || b1 <= CONSTS[#dl3bEdB1Max]);
       if !valid_b1 || !is_utf8_cont(b2) {
         ok' = false;
       } else {
         cp = bitOr(
-          shl(bitAnd(b0, DL_3B_MASK), DL_SHIFT_12),
-          bitOr(shl(bitAnd(b1, DL_PAYLOAD_MASK), DL_SHIFT_6), bitAnd(b2, DL_PAYLOAD_MASK)),
+          shl(bitAnd(b0, CONSTS[#dl3bMask]), CONSTS[#dlShift12]),
+          bitOr(
+            shl(bitAnd(b1, CONSTS[#dlPayloadMask]), CONSTS[#dlShift6]),
+            bitAnd(b2, CONSTS[#dlPayloadMask]),
+          ),
         );
         match scalar_to_str(cp) {
           #none -> {
@@ -238,14 +197,14 @@ local decode_utf8_strict(raw: [int], str_offset: int) -> #ok(Utf8String) | #err(
           },
         };
       };
-    } else if b0 >= DL_4B_MIN && b0 <= DL_4B_MAX && i + 3 < raw.len {
+    } else if b0 >= CONSTS[#dl4bMin] && b0 <= CONSTS[#dl4bMax] && i + 3 < raw.len {
       match decode_utf8_4b(raw, i, b0) {
         #none -> {
           ok' = false;
         },
         #some(ch) -> {
           out' = out ++ ch;
-          i' = i + DL_4B_LEN;
+          i' = i + CONSTS[#dl4bLen];
         },
       };
     } else {

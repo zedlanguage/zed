@@ -27,14 +27,8 @@ STAGE_FUEL() -> int = 10;
 /// Total fuel budget for 2-stage pipelines (`20`).
 TWO_STAGE_FUEL() -> int = 20;
 
-/// Total fuel budget for 3-stage pipelines (`30`).
-local THREE_STAGE_FUEL = 30;
-
-/// Total fuel budget for 4-stage pipelines (`40`).
-local FOUR_STAGE_FUEL = 40;
-
-/// Custom `ElseHandle` tag identifier used in codec error-order tests (`42`).
-local ELSE_TAG_DECODE = 42;
+/// Module-local constant map.
+local CONSTS = { #threeStageFuel -> 30, #fourStageFuel -> 40, #elseTagDecode -> 42 };
 
 /// Sentinel value indicating no stage/value link (`-1`).
 NO_LINK() -> int = -1;
@@ -229,9 +223,9 @@ mk_codec_chain_fixture(four_stage: bool) -> (ZirModule, ZirModule, CarrierCodecF
   stages = mk_codec_stages(four_stage);
   elided = if four_stage then [1, 2, 3] else [1, 2];
   errs: [ErrorAtomKind] = if four_stage {
-    [#truncated, #badEncoding, #outOfBounds, #elseHandle(ELSE_TAG_DECODE)]
+    [#truncated, #badEncoding, #outOfBounds, #elseHandle(CONSTS[#elseTagDecode])]
   } else { [#truncated, #badEncoding] };
-  fuel = if four_stage then FOUR_STAGE_FUEL else THREE_STAGE_FUEL;
+  fuel = if four_stage then CONSTS[#fourStageFuel] else CONSTS[#threeStageFuel];
   (pre_mod, post_mod, sign_fixture(pre_mod, post_mod, stages, elided, errs, fuel))
 }
 
@@ -271,7 +265,7 @@ local mk_codec_stages(four_stage: bool) -> [FusionStageWitness] {
       out_edge: 3,
       next_stage: 3,
       may_fail: true,
-      error_atoms: [#outOfBounds, #elseHandle(ELSE_TAG_DECODE)],
+      error_atoms: [#outOfBounds, #elseHandle(CONSTS[#elseTagDecode])],
       fuel_cost: STAGE_FUEL(),
     );
     st3 = FusionStageWitness(

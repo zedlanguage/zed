@@ -358,8 +358,8 @@ local check_region_iso_rec(
 /// Verifies structural RVSDG body isomorphism between [r_b] in [before] and [r_a] in [after] under [mode].
 ///
 /// ## Params
-/// - [before]: Pre-specialization [ZirModule].
-/// - [after]: Post-specialization [ZirModule].
+/// - [before]: Pre-specialization `ZirModule`.
+/// - [after]: Post-specialization `ZirModule`.
 /// - [r_b]: Region handle in [before].
 /// - [r_a]: Region handle in [after].
 /// - [mode]: Direct-call rewrite policy ([IsoMode]).

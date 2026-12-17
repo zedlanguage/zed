@@ -19,11 +19,8 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{IdSpan, PrimOp};
 
-/// Minimum signed 64-bit two's-complement integer (`-2^63`).
-local I64_MIN = -9223372036854775808;
-
-/// Maximum signed 64-bit two's-complement integer (`2^63 - 1`).
-local I64_MAX = 9223372036854775807;
+/// Module-local constant map.
+local CONSTS = { #i64Min -> -9223372036854775808, #i64Max -> 9223372036854775807 };
 
 /// Optional pair of optional integer interval bounds `(lo, hi)`.
 local type SoundBounds = #none | #some((OptInt, OptInt));
@@ -46,7 +43,7 @@ spec_arm_err(
 ) -> ParForkVerifyError = #speculativeArmViolation(node, branch, inner, reason);
 
 /// Returns `true` iff [x] fits in a signed 64-bit integer (`i64::MIN..=i64::MAX`).
-local fits_i64(x: int) -> bool = x >= I64_MIN && x <= I64_MAX;
+local fits_i64(x: int) -> bool = x >= CONSTS[#i64Min] && x <= CONSTS[#i64Max];
 
 /// Returns the producing `NodeId` of value [vid], or `#none` for a region parameter or OOB id.
 local producer_of(m: ZirModule, vid: ValueId) -> #none | #some(NodeId) {

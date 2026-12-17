@@ -32,20 +32,8 @@ import zir.validate.{validate_module};
 /// Domain-separation version tag for [SroaCert] BLAKE3 commitments.
 sroa_cert_hash_tag() -> Utf8String = "zed.verify.sroa_cert.v1";
 
-/// Site kind tag for `#directRecordMake`.
-local TAG_DIRECT = 0;
-
-/// Site kind tag for `#gammaRecordSplit`.
-local TAG_GAMMA = 1;
-
-/// Site kind tag for `#thetaRecordState`.
-local TAG_THETA = 2;
-
-/// Sentinel invalid handle index.
-local INVALID_ID = -1;
-
-/// Stride of `(field_atom, field_val)` pairs in `RecordMake`.
-local RECORD_PAIR_STRIDE = 2;
+/// Module-local constant map.
+local CONSTS = { #tagDirect -> 0, #tagGamma -> 1, #tagTheta -> 2, #invalidId -> -1, #recordPairStride -> 2 };
 
 /// Kind of record-scalarizing site witnessed by [SroaSiteCert].
 type SroaSiteKind = #directRecordMake | #gammaRecordSplit | #thetaRecordState;
@@ -108,9 +96,9 @@ type SroaBuildRes = #ok(SroaCert) | #err(SroaCheckError);
 /// Default empty [SroaSiteCert] sentinel for bounds-checked indexing.
 default_sroa_site() -> SroaSiteCert = SroaSiteCert(
   kind: #directRecordMake,
-  region: INVALID_ID,
-  source_node: INVALID_ID,
-  record_value: INVALID_ID,
+  region: CONSTS[#invalidId],
+  source_node: CONSTS[#invalidId],
+  record_value: CONSTS[#invalidId],
   slots: [],
   folded_gets: [],
   preserved_failure_atoms: [],
@@ -118,18 +106,18 @@ default_sroa_site() -> SroaSiteCert = SroaSiteCert(
 
 /// Default [SroaSlotMap] sentinel for bounds-checked indexing.
 local default_sroa_slot() -> SroaSlotMap = SroaSlotMap(
-  field_sym: SymId(raw: INVALID_ID),
-  field_index: INVALID_ID,
-  orig_value: INVALID_ID,
-  scalar_value: INVALID_ID,
+  field_sym: SymId(raw: CONSTS[#invalidId]),
+  field_index: CONSTS[#invalidId],
+  orig_value: CONSTS[#invalidId],
+  scalar_value: CONSTS[#invalidId],
 );
 
 /// Hashes one [SroaSiteCert] into [h].
 local hash_sroa_site(h: Hasher, s: SroaSiteCert) -> Hasher {
   ktag = match s.kind {
-    #directRecordMake -> TAG_DIRECT,
-    #gammaRecordSplit -> TAG_GAMMA,
-    #thetaRecordState -> TAG_THETA,
+    #directRecordMake -> CONSTS[#tagDirect],
+    #gammaRecordSplit -> CONSTS[#tagGamma],
+    #thetaRecordState -> CONSTS[#tagTheta],
   };
   h1 = h.write_tag(ktag).write_u64(s.region).write_u64(s.source_node).write_u64(s.record_value);
   def_slot = default_sroa_slot();
@@ -259,7 +247,7 @@ local verify_sroa_source(before: ZirModule, after: ZirModule, site: SroaSiteCert
           #err(#sourceKindMismatch(site.source_node))
         } else {
           ins = match zir_node_inputs(before, site.source_node) { #none -> [], #some(xs) -> xs };
-          if ins.len != site.slots.len * RECORD_PAIR_STRIDE {
+          if ins.len != site.slots.len * CONSTS[#recordPairStride] {
             #err(#fieldIndexOrSymbolMismatch(site.source_node, 0))
           } else {
             def_slot = default_sroa_slot();
@@ -267,12 +255,12 @@ local verify_sroa_source(before: ZirModule, after: ZirModule, site: SroaSiteCert
               initial .e: #ok | #err(SroaCheckError) = #ok;
               while i < site.slots.len && match e { #ok -> true, _ -> false };
               sl = site.slots[i] else #outOfBounds -> def_slot;
-              base = sl.field_index * RECORD_PAIR_STRIDE;
-              sym_ok = match const_atom_of_value(before, get_int(ins, base, INVALID_ID)) {
+              base = sl.field_index * CONSTS[#recordPairStride];
+              sym_ok = match const_atom_of_value(before, get_int(ins, base, CONSTS[#invalidId])) {
                 #some(s) -> s.raw == sl.field_sym.raw,
                 #none -> false,
               };
-              val_ok = get_int(ins, base + 1, INVALID_ID) == sl.orig_value;
+              val_ok = get_int(ins, base + 1, CONSTS[#invalidId]) == sl.orig_value;
               e' = if sym_ok && val_ok then #ok else #err(#fieldIndexOrSymbolMismatch(site.source_node, i));
             }.e
           }
@@ -302,7 +290,7 @@ local verify_sroa_uses_and_atoms(before: ZirModule, after: ZirModule, site: Sroa
   }.hit;
   if escapes_res { #err(#escapingRecordValue(site.record_value)) } else {
     def_slot = default_sroa_slot();
-    def_get = SroaFoldedGet(get_node: INVALID_ID, folded_value: INVALID_ID, slot_index: 0);
+    def_get = SroaFoldedGet(get_node: CONSTS[#invalidId], folded_value: CONSTS[#invalidId], slot_index: 0);
     get_nodes = loop i {
       initial .ids: [int] = [];
       initial .err: #ok | #err(SroaCheckError) = #ok;
@@ -318,7 +306,7 @@ local verify_sroa_uses_and_atoms(before: ZirModule, after: ZirModule, site: Sroa
             gins = match zir_node_inputs(before, fg.get_node) { #none -> [], #some(xs) -> xs };
             match gnode.kind { #prim(#recordGet(sym)) -> sym.raw == sl.field_sym.raw, _ -> false }
               && gins.len == 1
-              && get_int(gins, 0, INVALID_ID) == site.record_value
+              && get_int(gins, 0, CONSTS[#invalidId]) == site.record_value
               && fg.folded_value == sl.scalar_value
           },
         };
@@ -344,7 +332,7 @@ local verify_sroa_uses_and_atoms(before: ZirModule, after: ZirModule, site: Sroa
           loop i {
             initial .err: #ok | #err(SroaCheckError) = #ok;
             while i < site.preserved_failure_atoms.len && match err { #ok -> true, _ -> false };
-            atom = site.preserved_failure_atoms[i] else #outOfBounds -> SymId(raw: INVALID_ID);
+            atom = site.preserved_failure_atoms[i] else #outOfBounds -> SymId(raw: CONSTS[#invalidId]);
             kept = loop j {
               initial .hit = false;
               while j < site.slots.len && !hit;

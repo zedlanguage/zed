@@ -18,7 +18,7 @@ import zir.ir_ids.{RegionId};
 
 import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 
-/// Default fallback [Node] for unreachable out-of-bounds arms.
+/// Default fallback `Node` for unreachable out-of-bounds arms.
 arena_def_node() -> Node = Node(
   region: 0,
   kind: #returnNode,
@@ -26,7 +26,7 @@ arena_def_node() -> Node = Node(
   outputs: IdSpan(start: 0, len: 0),
 );
 
-/// Default fallback [Region] for unreachable out-of-bounds arms.
+/// Default fallback `Region` for unreachable out-of-bounds arms.
 arena_def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 
 /// Explicit iterative DFS frame for Euler-tour region indexing.

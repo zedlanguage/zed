@@ -36,7 +36,7 @@ import zir.memory_plan.{
 /// Domain-separated version tag for [MemoryPlanCert] BLAKE3 commitments.
 local MEMORY_PLAN_CERT_HASH_TAG = "zed.verify.memory_plan_cert.v1";
 
-/// Cryptographically framed certificate binding a [ZirModule] to a [StaticMemoryPlan].
+/// Cryptographically framed certificate binding a `ZirModule` to a `StaticMemoryPlan`.
 ///
 /// ## Fields
 /// - [module_digest]: Alpha-invariant BLAKE3-256 digest of the certified module.
@@ -65,11 +65,11 @@ type MemoryPlanCertError = #invalidZir(ZirError)
 /// Computes the framed `Domain::Zir` BLAKE3-256 commitment over `(module_digest, plan_digest)`.
 ///
 /// ## Params
-/// - [module_digest]: Module alpha-invariant [Digest].
-/// - [plan_digest]: Plan [Digest].
+/// - [module_digest]: Module alpha-invariant `Digest`.
+/// - [plan_digest]: Plan `Digest`.
 ///
 /// ## Returns
-/// Framed 256-bit commitment [Digest].
+/// Framed 256-bit commitment `Digest`.
 compute_memory_plan_cert_digest(module_digest: Digest, plan_digest: Digest) -> Digest = hasher_new(#zir)
   .write_str(MEMORY_PLAN_CERT_HASH_TAG)
   .write_bytes(module_digest.bytes)
@@ -78,9 +78,9 @@ compute_memory_plan_cert_digest(module_digest: Digest, plan_digest: Digest) -> D
 /// Builds a [MemoryPlanCert] committing to `(module, plan)`.
 ///
 /// ## Params
-/// - [module]: Target [ZirModule].
-/// - [interner]: Symbol [StringInterner].
-/// - [plan]: Candidate [StaticMemoryPlan].
+/// - [module]: Target `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [plan]: Candidate `StaticMemoryPlan`.
 ///
 /// ## Returns
 /// `#ok(MemoryPlanCert)` or `#err(MemoryPlanCertError)`.
@@ -99,8 +99,8 @@ build_memory_plan_cert(module: ZirModule, interner: StringInterner, plan: Static
 /// Returns `true` iff [claimed] is identical to or a sound conservative demotion of [proved].
 ///
 /// ## Params
-/// - [claimed]: Candidate [StaticCard].
-/// - [proved]: Independently proved [StaticCard].
+/// - [claimed]: Candidate `StaticCard`.
+/// - [proved]: Independently proved `StaticCard`.
 ///
 /// ## Returns
 /// `true` iff the cardinality claim is sound.
@@ -124,8 +124,8 @@ card_is_sound_demotion(claimed: StaticCard, proved: StaticCard) -> bool = if sta
 /// Returns `true` iff [claimed] placement is identical to or a sound demotion of [proved].
 ///
 /// ## Params
-/// - [claimed]: Candidate [StaticPlacement].
-/// - [proved]: Independently proved [StaticPlacement].
+/// - [claimed]: Candidate `StaticPlacement`.
+/// - [proved]: Independently proved `StaticPlacement`.
 ///
 /// ## Returns
 /// `true` iff the placement claim is sound.
@@ -154,9 +154,9 @@ placement_is_sound_demotion(claimed: StaticPlacement, proved: StaticPlacement) -
 /// Checks that every bitmask and boolean elision claim in [claimed] is a subset of [proved].
 ///
 /// ## Params
-/// - [nid]: Target [NodeId].
-/// - [claimed]: Candidate [NodeElisionPlan].
-/// - [proved]: Authoritative [NodeElisionPlan].
+/// - [nid]: Target `NodeId`.
+/// - [claimed]: Candidate `NodeElisionPlan`.
+/// - [proved]: Authoritative `NodeElisionPlan`.
 ///
 /// ## Returns
 /// `#ok` or `#err(MemoryPlanCertError)`.
@@ -188,9 +188,9 @@ check_node_elision_subset(nid: NodeId, claimed: NodeElisionPlan, proved: NodeEli
 /// Checks that every region drop mask bit in [claimed] is a subset of [proved].
 ///
 /// ## Params
-/// - [rid]: Target [RegionId].
-/// - [claimed]: Candidate [RegionElisionPlan].
-/// - [proved]: Authoritative [RegionElisionPlan].
+/// - [rid]: Target `RegionId`.
+/// - [claimed]: Candidate `RegionElisionPlan`.
+/// - [proved]: Authoritative `RegionElisionPlan`.
 ///
 /// ## Returns
 /// `#ok` or `#err(MemoryPlanCertError)`.
@@ -209,10 +209,10 @@ check_region_elision_subset(rid: RegionId, claimed: RegionElisionPlan, proved: R
 /// Verifies certificate commitments and soundness of [plan] against authoritative [truth].
 ///
 /// ## Params
-/// - [module]: Target [ZirModule].
-/// - [interner]: Symbol [StringInterner].
-/// - [plan]: Candidate [StaticMemoryPlan].
-/// - [truth]: Authoritative [StaticMemoryPlan].
+/// - [module]: Target `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [plan]: Candidate `StaticMemoryPlan`.
+/// - [truth]: Authoritative `StaticMemoryPlan`.
 /// - [cert]: Cryptographic [MemoryPlanCert].
 ///
 /// ## Returns

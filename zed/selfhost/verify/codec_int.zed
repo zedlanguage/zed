@@ -17,38 +17,20 @@ import zir.arr.{get_int};
 
 import zir.bytes.{int_to_le_bytes};
 
-/// Named constant `CI_SHIFT_CHUNK`.
-local CI_SHIFT_CHUNK = 60;
-
-/// Named constant `CI_BYTE_BITS`.
-local CI_BYTE_BITS = 8;
-
-/// Named constant `CI_BYTE_MASK`.
-local CI_BYTE_MASK = 255;
-
-/// Named constant `CI_BYTE_BASE`.
-local CI_BYTE_BASE = 256;
-
-/// Named constant `CI_SIGN_BIT`.
-local CI_SIGN_BIT = 128;
-
-/// Named constant `CI_U32_BYTES`.
-local CI_U32_BYTES = 4;
-
-/// Named constant `CI_U64_BYTES`.
-local CI_U64_BYTES = 8;
-
-/// Named constant `CI_TAG_SEQ`.
-local CI_TAG_SEQ = 12;
-
-/// Named constant `CI_TAG_OPT`.
-local CI_TAG_OPT = 13;
-
-/// Named constant `CI_TAG_VARIANT`.
-local CI_TAG_VARIANT = 14;
-
-/// Named constant `CI_TAG_END`.
-local CI_TAG_END = 15;
+/// Module-local constant map.
+local CONSTS = {
+  #ciShiftChunk -> 60,
+  #ciByteBits -> 8,
+  #ciByteMask -> 255,
+  #ciByteBase -> 256,
+  #ciSignBit -> 128,
+  #ciU32Bytes -> 4,
+  #ciU64Bytes -> 8,
+  #ciTagSeq -> 12,
+  #ciTagOpt -> 13,
+  #ciTagVariant -> 14,
+  #ciTagEnd -> 15,
+};
 
 /// Result of exact Euclidean division returning `(quot, rem)` with `0 <= rem < |divisor|`.
 ///
@@ -159,7 +141,7 @@ safe_shl(x: int, bits: int) -> int {
       initial .acc = x;
       initial rem = bits;
       while rem > 0;
-      step = if rem > CI_SHIFT_CHUNK then CI_SHIFT_CHUNK else if rem < 0 then 0 else rem;
+      step = if rem > CONSTS[#ciShiftChunk] then CONSTS[#ciShiftChunk] else if rem < 0 then 0 else rem;
       acc' = shl(acc, step);
       rem' = rem - step;
     }.acc
@@ -173,7 +155,7 @@ safe_shr(x: int, bits: int) -> int {
       initial .acc = x;
       initial rem = bits;
       while rem > 0 && acc != 0;
-      step = if rem > CI_SHIFT_CHUNK then CI_SHIFT_CHUNK else if rem < 0 then 0 else rem;
+      step = if rem > CONSTS[#ciShiftChunk] then CONSTS[#ciShiftChunk] else if rem < 0 then 0 else rem;
       acc' = shr(acc, step);
       rem' = rem - step;
     }.acc
@@ -186,8 +168,8 @@ int_is_redundant_top(bytes: [int]) -> bool {
   if n == 0 { false } else if n == 1 { get_int(bytes, 0, -1) == 0 } else {
     below = get_int(bytes, n - 2, 0);
     top = get_int(bytes, n - 1, 0);
-    below_neg = bitAnd(below, CI_SIGN_BIT) != 0;
-    top == 0 && !below_neg || top == CI_BYTE_MASK && below_neg
+    below_neg = bitAnd(below, CONSTS[#ciSignBit]) != 0;
+    top == 0 && !below_neg || top == CONSTS[#ciByteMask] && below_neg
   }
 }
 
@@ -199,9 +181,9 @@ int_to_signed_le_minimal(value: int) -> [int] {
       initial .out: [int] = [];
       initial done = false;
       while !done;
-      b = bitAnd(rem, CI_BYTE_MASK);
-      next_rem = (rem - b) div CI_BYTE_BASE;
-      sign_bit = bitAnd(b, CI_SIGN_BIT) != 0;
+      b = bitAnd(rem, CONSTS[#ciByteMask]);
+      next_rem = (rem - b) div CONSTS[#ciByteBase];
+      sign_bit = bitAnd(b, CONSTS[#ciSignBit]) != 0;
       out' = out.push(b);
       rem' = next_rem;
       if next_rem == 0 && !sign_bit || next_rem == -1 && sign_bit {
@@ -218,11 +200,11 @@ int_from_signed_le(bytes: [int]) -> int {
     mag = loop i {
       initial .acc = 0;
       while i < n;
-      b = bitAnd(get_int(bytes, i, 0), CI_BYTE_MASK);
-      acc' = acc + safe_shl(b, i * CI_BYTE_BITS);
+      b = bitAnd(get_int(bytes, i, 0), CONSTS[#ciByteMask]);
+      acc' = acc + safe_shl(b, i * CONSTS[#ciByteBits]);
     }.acc;
-    top = bitAnd(get_int(bytes, n - 1, 0), CI_BYTE_MASK);
-    if bitAnd(top, CI_SIGN_BIT) != 0 then mag - safe_shl(1, n * CI_BYTE_BITS) else mag
+    top = bitAnd(get_int(bytes, n - 1, 0), CONSTS[#ciByteMask]);
+    if bitAnd(top, CONSTS[#ciSignBit]) != 0 then mag - safe_shl(1, n * CONSTS[#ciByteBits]) else mag
   }
 }
 
@@ -288,10 +270,10 @@ str_cmp(a: Utf8String, b: Utf8String) -> int {
 u16_to_le_bytes(v: int) -> [int] = int_to_le_bytes(v, 2);
 
 /// Encodes an unsigned 32-bit integer as 4 little-endian bytes.
-u32_to_le_bytes(v: int) -> [int] = int_to_le_bytes(v, CI_U32_BYTES);
+u32_to_le_bytes(v: int) -> [int] = int_to_le_bytes(v, CONSTS[#ciU32Bytes]);
 
 /// Encodes an unsigned 64-bit integer as 8 little-endian bytes.
-u64_to_le_bytes(v: int) -> [int] = int_to_le_bytes(v, CI_U64_BYTES);
+u64_to_le_bytes(v: int) -> [int] = int_to_le_bytes(v, CONSTS[#ciU64Bytes]);
 
 /// Appends [width] little-endian bytes of [val] onto [buf].
 push_le_bytes(buf: [int], val: int, width: int) -> [int] {
@@ -299,29 +281,29 @@ push_le_bytes(buf: [int], val: int, width: int) -> [int] {
     initial .out = buf;
     initial cur = val;
     while i < width;
-    out' = out.push(bitAnd(cur, CI_BYTE_MASK));
-    cur' = shr(cur, CI_BYTE_BITS);
+    out' = out.push(bitAnd(cur, CONSTS[#ciByteMask]));
+    cur' = shr(cur, CONSTS[#ciByteBits]);
   }.out
 }
 
 /// Begins a length-framed slice header (`KIND_SLICE = 0x0c` + 8-byte LE [len]) on a live `Hasher`.
 hasher_begin_slice(h: Hasher, len: int) -> Hasher = Hasher(
-  inner: h.inner.update(push_le_bytes([CI_TAG_SEQ], len, CI_U64_BYTES)),
+  inner: h.inner.update(push_le_bytes([CONSTS[#ciTagSeq]], len, CONSTS[#ciU64Bytes])),
 );
 
 /// Writes an `Option::None` frame marker (`KIND_OPTION = 0x0d, 0`) onto a live `Hasher`.
-hasher_write_option_none(h: Hasher) -> Hasher = Hasher(inner: h.inner.update([CI_TAG_OPT, 0]));
+hasher_write_option_none(h: Hasher) -> Hasher = Hasher(inner: h.inner.update([CONSTS[#ciTagOpt], 0]));
 
 /// Writes an `Option::Some` opening marker (`KIND_OPTION = 0x0d, 1`) onto a live `Hasher`.
-hasher_begin_option_some(h: Hasher) -> Hasher = Hasher(inner: h.inner.update([CI_TAG_OPT, 1]));
+hasher_begin_option_some(h: Hasher) -> Hasher = Hasher(inner: h.inner.update([CONSTS[#ciTagOpt], 1]));
 
 /// Writes an enum variant opening marker (`KIND_VARIANT = 0x0e`, [tag]) onto a live `Hasher`.
 hasher_begin_variant(h: Hasher, tag: int) -> Hasher = Hasher(
-  inner: h.inner.update([CI_TAG_VARIANT, bitAnd(tag, CI_BYTE_MASK)]),
+  inner: h.inner.update([CONSTS[#ciTagVariant], bitAnd(tag, CONSTS[#ciByteMask])]),
 );
 
 /// Writes the closing frame marker (`KIND_END = 0x0f`) onto a live `Hasher`.
-hasher_write_end(h: Hasher) -> Hasher = Hasher(inner: h.inner.update([CI_TAG_END]));
+hasher_write_end(h: Hasher) -> Hasher = Hasher(inner: h.inner.update([CONSTS[#ciTagEnd]]));
 
 /// Converts a live `Ord` value to `-1`, `0`, or `1`.
 ord_to_int(o: Ord) -> int = match o { #lt -> -1, #eq -> 0, #gt -> 1 };

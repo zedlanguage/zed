@@ -40,23 +40,15 @@ import zir.arr.{get_int};
 /// Binary wire kind tag for [SroaCert] (`ZEDVCERT`, version 1, kind 14).
 kind_sroa_cert() -> int = 14;
 
-/// Site kind tag for `#directRecordMake`.
-local TAG_DIRECT = 0;
-
-/// Site kind tag for `#gammaRecordSplit`.
-local TAG_GAMMA = 1;
-
-/// Site kind tag for `#thetaRecordState`.
-local TAG_THETA = 2;
-
-/// Minimum encoded bytes per [SroaSiteCert] entry.
-local MIN_SITE_BYTES = 7;
-
-/// Minimum encoded bytes per [SroaSlotMap] entry.
-local MIN_SLOT_BYTES = 4;
-
-/// Minimum encoded bytes per [SroaFoldedGet] entry.
-local MIN_GET_BYTES = 3;
+/// Module-local constant map.
+local CONSTS = {
+  #tagDirect -> 0,
+  #tagGamma -> 1,
+  #tagTheta -> 2,
+  #minSiteBytes -> 7,
+  #minSlotBytes -> 4,
+  #minGetBytes -> 3,
+};
 
 /// Decoded [SroaCert] result.
 type DecodeSroaCertRes = #ok(SroaCert) | #err(CertError);
@@ -88,9 +80,9 @@ type ReadAtomListRes = #ok(ReadAtomList) | #err(CertError);
 /// Encodes one [SroaSiteCert] into [w].
 local write_sroa_site(w: Writer, s: SroaSiteCert) -> Writer {
   ktag = match s.kind {
-    #directRecordMake -> TAG_DIRECT,
-    #gammaRecordSplit -> TAG_GAMMA,
-    #thetaRecordState -> TAG_THETA,
+    #directRecordMake -> CONSTS[#tagDirect],
+    #gammaRecordSplit -> CONSTS[#tagGamma],
+    #thetaRecordState -> CONSTS[#tagTheta],
   };
   w1 = writer_u32v(writer_u32v(writer_u32v(writer_tag(w, ktag), s.region), s.source_node), s.record_value);
   def_slot = SroaSlotMap(field_sym: SymId(raw: 0), field_index: 0, orig_value: 0, scalar_value: 0);
@@ -139,7 +131,7 @@ encode_sroa_cert(cert: SroaCert) -> [int] {
 }
 
 /// Decodes a length-prefixed [SroaSlotMap] list from [r].
-local read_slot_list(r: Reader) -> ReadSlotListRes = match reader_count_min(r, MIN_SLOT_BYTES) {
+local read_slot_list(r: Reader) -> ReadSlotListRes = match reader_count_min(r, CONSTS[#minSlotBytes]) {
   #err(e) -> #err(e),
   #ok(sc) -> {
     st = loop i {
@@ -184,7 +176,7 @@ local read_slot_list(r: Reader) -> ReadSlotListRes = match reader_count_min(r, M
 };
 
 /// Decodes a length-prefixed [SroaFoldedGet] list from [r].
-local read_get_list(r: Reader) -> ReadGetListRes = match reader_count_min(r, MIN_GET_BYTES) {
+local read_get_list(r: Reader) -> ReadGetListRes = match reader_count_min(r, CONSTS[#minGetBytes]) {
   #err(e) -> #err(e),
   #ok(gc) -> {
     st = loop i {
@@ -245,9 +237,9 @@ local read_sroa_site(r: Reader) -> ReadSroaSiteRes {
   match reader_byte(r) {
     #err(e) -> #err(e),
     #ok(kb) -> {
-      kres: #ok(SroaSiteKind) | #err(CertError) = if kb.val == TAG_DIRECT {
+      kres: #ok(SroaSiteKind) | #err(CertError) = if kb.val == CONSTS[#tagDirect] {
         #ok(#directRecordMake)
-      } else if kb.val == TAG_GAMMA { #ok(#gammaRecordSplit) } else if kb.val == TAG_THETA {
+      } else if kb.val == CONSTS[#tagGamma] { #ok(#gammaRecordSplit) } else if kb.val == CONSTS[#tagTheta] {
         #ok(#thetaRecordState)
       } else { #err(#invalidTag(off, kb.val)) };
       match kres {
@@ -299,7 +291,7 @@ decode_sroa_cert(bytes: [int]) -> DecodeSroaCertRes = match reader_header(
     #err(e) -> #err(e),
     #ok(bh) -> match reader_digest(bh.reader) {
       #err(e) -> #err(e),
-      #ok(ah) -> match reader_count_min(ah.reader, MIN_SITE_BYTES) {
+      #ok(ah) -> match reader_count_min(ah.reader, CONSTS[#minSiteBytes]) {
         #err(e) -> #err(e),
         #ok(sc) -> {
           st = loop i {

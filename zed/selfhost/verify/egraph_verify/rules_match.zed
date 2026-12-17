@@ -16,38 +16,24 @@ import verify.egraph_verify.rules_match_pass4.{match_builtin_pass4};
 
 import zir.arr.{get_int};
 
-/// Named constant `RM_F64_ONE_BITS`.
-local RM_F64_ONE_BITS = 4607182418800017408;
-
-/// Named constant `RM_CONST_F64_ONE`.
-local RM_CONST_F64_ONE = 4;
-
-/// Named constant `RM_CONST_INT_NEG_ONE`.
-local RM_CONST_INT_NEG_ONE = 5;
-
-/// Named constant `RM_AC_TAG_BITXOR`.
-local RM_AC_TAG_BITXOR = 5;
-
-/// Named constant `RM_RULE_CT_SAME`.
-local RM_RULE_CT_SAME = 13;
-
-/// Named constant `RM_RULE_CT_TRUE`.
-local RM_RULE_CT_TRUE = 14;
-
-/// Named constant `RM_RULE_CT_FALSE`.
-local RM_RULE_CT_FALSE = 15;
-
-/// Named constant `RM_PASS4_MIN`.
-local RM_PASS4_MIN = 31;
-
-/// Named constant `RM_PASS4_MAX`.
-local RM_PASS4_MAX = 47;
+/// Module-local constant map.
+local CONSTS = {
+  #rmF64OneBits -> 4607182418800017408,
+  #rmConstF64One -> 4,
+  #rmConstIntNegOne -> 5,
+  #rmAcTagBitxor -> 5,
+  #rmRuleCtSame -> 13,
+  #rmRuleCtTrue -> 14,
+  #rmRuleCtFalse -> 15,
+  #rmPass4Min -> 31,
+  #rmPass4Max -> 47,
+};
 
 /// IEEE-754 binary64 bit pattern for `+1.0` (`0x3ff0_0000_0000_0000`).
 ///
 /// ## Returns
 /// `4607182418800017408`.
-local f64_one_bits() -> int = RM_F64_ONE_BITS;
+local f64_one_bits() -> int = CONSTS[#rmF64OneBits];
 
 /// Tests whether [node] matches constant predicate selector [kind]: `0` = `ConstInt(0)`, `1` = `ConstInt(1)`,
 /// `2` = `ConstBool(false)`, `3` = `ConstF64(+0.0)`, `4` = `ConstF64(+1.0)`, `5` = `ConstInt(-1)`.
@@ -59,9 +45,11 @@ local f64_one_bits() -> int = RM_F64_ONE_BITS;
 /// ## Returns
 /// `true` iff [node] matches the specified constant.
 local is_const_kind(node: CertNode, kind: int) -> bool = match node {
-  #cnConstInt(v) -> kind == 0 && v == 0 || kind == 1 && v == 1 || kind == RM_CONST_INT_NEG_ONE && v == -1,
+  #cnConstInt(v) -> kind == 0 && v == 0
+    || kind == 1 && v == 1
+    || kind == CONSTS[#rmConstIntNegOne] && v == -1,
   #cnConstBool(b) -> kind == 2 && !b,
-  #cnConstF64(bits) -> kind == 3 && bits == 0 || kind == RM_CONST_F64_ONE && bits == f64_one_bits(),
+  #cnConstF64(bits) -> kind == 3 && bits == 0 || kind == CONSTS[#rmConstF64One] && bits == f64_one_bits(),
   _ -> false,
 };
 
@@ -336,9 +324,9 @@ local match_ct_select_rule(terms: [CertNode], rule_id: int, src: int, dst: int) 
   def_nd: CertNode = #cnConstBool(false);
   sn: CertNode = terms[src] else #outOfBounds -> def_nd;
   match sn {
-    #cnCtSelect(s) -> if rule_id == RM_RULE_CT_SAME {
+    #cnCtSelect(s) -> if rule_id == CONSTS[#rmRuleCtSame] {
       s.then_val == s.else_val && s.then_val == dst
-    } else if rule_id == RM_RULE_CT_TRUE {
+    } else if rule_id == CONSTS[#rmRuleCtTrue] {
       cn: CertNode = terms[s.cond] else #outOfBounds -> def_nd;
       s.then_val == dst && match cn { #cnConstBool(b) -> b, _ -> false }
     } else {
@@ -377,7 +365,7 @@ match_builtin_rule(terms: [CertNode], rule_id: int, src: int, dst: int) -> bool 
       sn: CertNode = terms[src] else #outOfBounds -> def_nd;
       dn: CertNode = terms[dst] else #outOfBounds -> def_nd;
       match sn {
-        #cnAcMulti(a) -> cert_ac_tag(a.op) == RM_AC_TAG_BITXOR
+        #cnAcMulti(a) -> cert_ac_tag(a.op) == CONSTS[#rmAcTagBitxor]
           && a.args.len == 2
           && get_int(a.args, 0, -1) == get_int(a.args, 1, -2)
           && is_const_kind(dn, 0),
@@ -386,26 +374,26 @@ match_builtin_rule(terms: [CertNode], rule_id: int, src: int, dst: int) -> bool 
     },
     11 -> match_double_unary(terms, src, dst, #cuNot, false),
     12 -> match_ac2_const_to_const(terms, src, dst, #caAnd, 2),
-    13 -> match_ct_select_rule(terms, RM_RULE_CT_SAME, src, dst),
-    14 -> match_ct_select_rule(terms, RM_RULE_CT_TRUE, src, dst),
-    15 -> match_ct_select_rule(terms, RM_RULE_CT_FALSE, src, dst),
+    13 -> match_ct_select_rule(terms, CONSTS[#rmRuleCtSame], src, dst),
+    14 -> match_ct_select_rule(terms, CONSTS[#rmRuleCtTrue], src, dst),
+    15 -> match_ct_select_rule(terms, CONSTS[#rmRuleCtFalse], src, dst),
     16 -> match_distribute_pair(terms, dst, src),
     17 -> match_ac2_const_to_var(terms, src, dst, #caAdd, 3),
-    18 -> match_ac2_const_to_var(terms, src, dst, #caMul, RM_CONST_F64_ONE),
+    18 -> match_ac2_const_to_var(terms, src, dst, #caMul, CONSTS[#rmConstF64One]),
     19 -> match_sub_self(terms, src, dst, true),
     20 -> match_bin_const_zero_to_var(terms, src, dst, #cbSub),
     21 -> match_double_unary(terms, src, dst, #cuBitNot, false),
     22 -> match_ac2_const_to_const(terms, src, dst, #caBitAnd, 0),
-    23 -> match_ac2_const_to_var(terms, src, dst, #caBitAnd, RM_CONST_INT_NEG_ONE),
+    23 -> match_ac2_const_to_var(terms, src, dst, #caBitAnd, CONSTS[#rmConstIntNegOne]),
     24 -> match_ac2_const_to_var(terms, src, dst, #caBitOr, 0),
-    25 -> match_ac2_const_to_const(terms, src, dst, #caBitOr, RM_CONST_INT_NEG_ONE),
+    25 -> match_ac2_const_to_const(terms, src, dst, #caBitOr, CONSTS[#rmConstIntNegOne]),
     26 -> match_ac2_const_to_var(terms, src, dst, #caBitXor, 0),
     27 -> match_bin_const_zero_to_var(terms, src, dst, #cbShl),
     28 -> match_bin_const_zero_to_var(terms, src, dst, #cbShr),
     29 -> match_ac2_same_to_var(terms, src, dst, #caMin),
     30 -> match_ac2_same_to_var(terms, src, dst, #caMax),
     100 -> match_distribute_pair(terms, src, dst),
-    _ -> if rule_id >= RM_PASS4_MIN && rule_id <= RM_PASS4_MAX then match_builtin_pass4(
+    _ -> if rule_id >= CONSTS[#rmPass4Min] && rule_id <= CONSTS[#rmPass4Max] then match_builtin_pass4(
       terms,
       rule_id,
       src,

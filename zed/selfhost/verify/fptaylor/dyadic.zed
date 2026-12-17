@@ -33,11 +33,8 @@ import verify.codec_int.{
   safe_shl,
 };
 
-/// Target precision bits for dyadic division mantissa scaling.
-local DIV_TARGET_BITS = 110;
-
-/// Signed 128-bit magnitude bit width (`2^127`).
-local I128_MAGNITUDE_BITS = 127;
+/// Module-local constant map.
+local CONSTS = { #divTargetBits -> 110, #i128MagnitudeBits -> 127 };
 
 /// Adds [lhs] and [rhs] rounded downward toward $-\infty$, propagating sticky overflow.
 ///
@@ -157,7 +154,7 @@ dyadic_div_lo(lhs: Dyadic, rhs: Dyadic) -> Dyadic {
     a = if rhs.mant < 0 then dyadic_neg(lhs) else lhs;
     b = if rhs.mant < 0 then dyadic_neg(rhs) else rhs;
     abits = int_bit_len(a.mant);
-    sh = if DIV_TARGET_BITS > abits then DIV_TARGET_BITS - abits else 0;
+    sh = if CONSTS[#divTargetBits] > abits then CONSTS[#divTargetBits] - abits else 0;
     num = int_shl_signed(a.mant, sh);
     q = int_div_floor(num, b.mant) else #divByZero -> 0;
     dyadic_norm_lo(q, a.exp - b.exp - sh)
@@ -212,7 +209,7 @@ dyadic_from_rat_lo(r: Rat) -> Dyadic {
         -(if neg_exp > max_e then max_e else neg_exp)
       };
       // Mirror Rust `q.to_i128()` overflow guard faithfully.
-      i128_lim = safe_shl(1, I128_MAGNITUDE_BITS);
+      i128_lim = safe_shl(1, CONSTS[#i128MagnitudeBits]);
       if q < -i128_lim || q > i128_lim - 1 { dyadic_overflow() } else { dyadic_norm_lo(q, e) }
     }
   }

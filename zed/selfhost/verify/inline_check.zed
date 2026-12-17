@@ -38,14 +38,8 @@ max_inline_growth_num() -> int = 135;
 /// Maximum permitted post-inlining node growth denominator (`1.35x = 135 / 100`).
 max_inline_growth_den() -> int = 100;
 
-/// Option tag for `#none`.
-local TAG_NONE = 0;
-
-/// Option tag for `#some`.
-local TAG_SOME = 1;
-
-/// Sentinel invalid handle index.
-local INVALID_ID = -1;
+/// Module-local constant map.
+local CONSTS = { #tagNone -> 0, #tagSome -> 1, #invalidId -> -1 };
 
 /// Per-call-site witness proving a single inlined direct call preserves semantics.
 struct InlineSiteCert {
@@ -116,10 +110,10 @@ type InlineBuildRes = #ok(InlineCert) | #err(InlineCheckError);
 
 /// Default empty [InlineSiteCert] sentinel for bounds-checked indexing.
 default_inline_site() -> InlineSiteCert = InlineSiteCert(
-  caller_func: INVALID_ID,
-  callee_func: INVALID_ID,
-  call_node: INVALID_ID,
-  caller_region: INVALID_ID,
+  caller_func: CONSTS[#invalidId],
+  callee_func: CONSTS[#invalidId],
+  call_node: CONSTS[#invalidId],
+  caller_region: CONSTS[#invalidId],
   caller_cryptosafe: false,
   callee_cryptosafe: false,
   caller_fuel: #none,
@@ -135,8 +129,8 @@ default_inline_site() -> InlineSiteCert = InlineSiteCert(
 
 /// Hashes an optional integer field into [h].
 local hash_opt_int(h: Hasher, v: #none | #some(int)) -> Hasher = match v {
-  #none -> h.write_tag(TAG_NONE),
-  #some(x) -> h.write_tag(TAG_SOME).write_u64(x),
+  #none -> h.write_tag(CONSTS[#tagNone]),
+  #some(x) -> h.write_tag(CONSTS[#tagSome]).write_u64(x),
 };
 
 /// Hashes an integer ID list into [h].
@@ -251,7 +245,7 @@ type_admits_specific_atom(ty: ZirType, atom: SymId) -> bool = match ty {
 local map_lookup(pairs: [(int, int)], key: int) -> #none | #some(int) = loop i {
   initial .res: #none | #some(int) = #none;
   while i < pairs.len && match res { #none -> true, _ -> false };
-  (k, v) = pairs[i] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+  (k, v) = pairs[i] else #outOfBounds -> (CONSTS[#invalidId], CONSTS[#invalidId]);
   res' = if k == key then #some(v) else #none;
 }.res;
 
@@ -259,11 +253,11 @@ local map_lookup(pairs: [(int, int)], key: int) -> #none | #some(int) = loop i {
 local map_keys_unique(pairs: [(int, int)]) -> bool = loop i {
   initial .ok = true;
   while i < pairs.len && ok;
-  (pk, _pv) = pairs[i] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+  (pk, _pv) = pairs[i] else #outOfBounds -> (CONSTS[#invalidId], CONSTS[#invalidId]);
   dup = loop j {
     initial .found = false;
     while j < i && !found;
-    (qk, _qv) = pairs[j] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+    (qk, _qv) = pairs[j] else #outOfBounds -> (CONSTS[#invalidId], CONSTS[#invalidId]);
     found' = qk == pk;
   }.found;
   ok' = !dup;
@@ -289,22 +283,25 @@ local is_recursive_func(before: ZirModule, callee: FuncId) -> bool {
     initial .visited = fill_bools(n, false);
     initial .found = false;
     while work.len > 0 && !found;
-    cur = get_int(work, work.len - 1, INVALID_ID);
+    cur = get_int(work, work.len - 1, CONSTS[#invalidId]);
     rest = work.slice(0, work.len - 1);
     if cur < 0 || cur >= n {
       work' = rest;
     } else {
-      body_id = match before.funcs[cur] else #outOfBounds -> #none { #none -> INVALID_ID, fdef -> fdef.body };
+      body_id = match before.funcs[cur] else #outOfBounds -> #none {
+        #none -> CONSTS[#invalidId],
+        fdef -> fdef.body,
+      };
       reg_nodes = match before.regions[body_id] else #outOfBounds -> #none { #none -> [], reg -> reg.nodes };
       step = loop j {
         initial .w = rest;
         initial .vis = visited;
         initial .hit = false;
         while j < reg_nodes.len && !hit;
-        nid = get_int(reg_nodes, j, INVALID_ID);
+        nid = get_int(reg_nodes, j, CONSTS[#invalidId]);
         tf = match before.nodes[nid] else #outOfBounds -> #none {
-          #none -> INVALID_ID,
-          nd -> match nd.kind { #apply(#direct(f)) -> f, _ -> INVALID_ID },
+          #none -> CONSTS[#invalidId],
+          nd -> match nd.kind { #apply(#direct(f)) -> f, _ -> CONSTS[#invalidId] },
         };
         if tf == callee {
           hit' = true;
@@ -386,10 +383,10 @@ local verify_inline_wiring(
     && loop i {
       initial .ok = true;
       while i < cins.len && ok;
-      ok' = get_int(cins, i, INVALID_ID) == get_int(site.arg_values, i, INVALID_ID);
+      ok' = get_int(cins, i, CONSTS[#invalidId]) == get_int(site.arg_values, i, CONSTS[#invalidId]);
     }.ok;
   if !args_ok { #err(#argWiringMismatch(site.call_node)) } else if !map_keys_unique(site.value_map) {
-    #err(#unboundSplicedValue(site.call_node, INVALID_ID))
+    #err(#unboundSplicedValue(site.call_node, CONSTS[#invalidId]))
   } else if !map_keys_unique(site.region_map)
     || match map_lookup(site.region_map, callee_body) { #none -> true, #some(_) -> false }
     || site.spliced_nodes.len != creg.nodes.len {
@@ -399,19 +396,19 @@ local verify_inline_wiring(
       && loop i {
         initial .ok = true;
         while i < creg.results.len && ok;
-        cr = get_int(creg.results, i, INVALID_ID);
-        sr = get_int(site.return_values, i, INVALID_ID);
+        cr = get_int(creg.results, i, CONSTS[#invalidId]);
+        sr = get_int(site.return_values, i, CONSTS[#invalidId]);
         ok' = match map_lookup(site.value_map, cr) { #some(v) -> v == sr, #none -> false };
       }.ok;
     if !rets_ok { #err(#returnWiringMismatch(site.call_node)) } else {
       loop i {
         initial .err: #ok | #err(InlineCheckError) = #ok;
         while i < site.preserved_failure_atoms.len && match err { #ok -> true, _ -> false };
-        atom = site.preserved_failure_atoms[i] else #outOfBounds -> SymId(raw: INVALID_ID);
+        atom = site.preserved_failure_atoms[i] else #outOfBounds -> SymId(raw: CONSTS[#invalidId]);
         kept = loop j {
           initial .hit = false;
           while j < site.return_values.len && !hit;
-          rv = get_int(site.return_values, j, INVALID_ID);
+          rv = get_int(site.return_values, j, CONSTS[#invalidId]);
           hit' = match zir_edge_fact(after, rv) {
             #none -> false,
             #some(ef) -> type_admits_specific_atom(ef.ty, atom),

@@ -36,41 +36,21 @@ import verify.proof_replay.types.{
   witness_kind_parse_str,
 };
 
-/// Named constant `PRC_SPACE`.
-local PRC_SPACE = 32;
-
-/// Named constant `PRC_COMMA`.
-local PRC_COMMA = 44;
-
-/// Named constant `PRC_LBRACKET`.
-local PRC_LBRACKET = 91;
-
-/// Named constant `PRC_RBRACKET`.
-local PRC_RBRACKET = 93;
-
-/// Named constant `PRC_WITNESS_PARTS`.
-local PRC_WITNESS_PARTS = 4;
-
-/// Named constant `PRC_SUBJECT_PARTS`.
-local PRC_SUBJECT_PARTS = 8;
-
-/// Named constant `PRC_SUBJ_DECIDES_IDX`.
-local PRC_SUBJ_DECIDES_IDX = 4;
-
-/// Named constant `PRC_SUBJ_IFACES_IDX`.
-local PRC_SUBJ_IFACES_IDX = 5;
-
-/// Named constant `PRC_SUBJ_ARROW_IDX`.
-local PRC_SUBJ_ARROW_IDX = 6;
-
-/// Named constant `PRC_SUBJ_DIGEST_IDX`.
-local PRC_SUBJ_DIGEST_IDX = 7;
-
-/// Named constant `PRC_MIN_WITNESS_BYTES`.
-local PRC_MIN_WITNESS_BYTES = 64;
-
-/// Named constant `PRC_MIN_SUBJECT_BYTES`.
-local PRC_MIN_SUBJECT_BYTES = 128;
+/// Module-local constant map.
+local CONSTS = {
+  #prcSpace -> 32,
+  #prcComma -> 44,
+  #prcLbracket -> 91,
+  #prcRbracket -> 93,
+  #prcWitnessParts -> 4,
+  #prcSubjectParts -> 8,
+  #prcSubjDecidesIdx -> 4,
+  #prcSubjIfacesIdx -> 5,
+  #prcSubjArrowIdx -> 6,
+  #prcSubjDigestIdx -> 7,
+  #prcMinWitnessBytes -> 64,
+  #prcMinSubjectBytes -> 128,
+};
 
 /// Encodes [artifact] into its deterministic canonical text `zed.proof` format.
 ///
@@ -154,7 +134,7 @@ local parse_text_header(line: Utf8String) -> #ok((int, int, int))
   | #err(ReplayError) = match strip_prefix_str(line, proof_artifact_text_header()) {
   #none -> #err(#textParse(1, "missing `zed.proof v1` header")),
   #some(rest) -> {
-    raw_parts = split_by_byte(rest, PRC_SPACE);
+    raw_parts = split_by_byte(rest, CONSTS[#prcSpace]);
     parts = loop i {
       initial acc: [Utf8String] = [];
       while i < raw_parts.len;
@@ -191,8 +171,8 @@ local parse_text_header(line: Utf8String) -> #ok((int, int, int))
 /// ## Returns
 /// `#ok(WitnessBlock)` or `#err(ReplayError)`.
 local parse_witness_line(line_no: int, line: Utf8String) -> #ok(WitnessBlock) | #err(ReplayError) {
-  parts = split_by_byte(line, PRC_SPACE);
-  if parts.len != PRC_WITNESS_PARTS || (parts[0] else #outOfBounds -> "") != "witness" {
+  parts = split_by_byte(line, CONSTS[#prcSpace]);
+  if parts.len != CONSTS[#prcWitnessParts] || (parts[0] else #outOfBounds -> "") != "witness" {
     #err(#textParse(line_no, "expected `witness <kind> <digest> <hex-payload>`"))
   } else {
     kind_s = parts[1] else #outOfBounds -> "";
@@ -226,13 +206,13 @@ local parse_bracket_digests(tok: Utf8String, prefix: Utf8String, line_no: int) -
   #some(rest) -> {
     rn = rest.byte_len;
     if rn < 2
-      || (rest.byte_at(0) else #outOfBounds -> 0) != PRC_LBRACKET
-      || (rest.byte_at(rn - 1) else #outOfBounds -> 0) != PRC_RBRACKET {
+      || (rest.byte_at(0) else #outOfBounds -> 0) != CONSTS[#prcLbracket]
+      || (rest.byte_at(rn - 1) else #outOfBounds -> 0) != CONSTS[#prcRbracket] {
       #err(#textParse(line_no, "unclosed bracket digest list"))
     } else {
       inner = rest.slice(1, rn - 1);
       if inner.byte_len == 0 { #ok([]) } else {
-        items = split_by_byte(inner, PRC_COMMA);
+        items = split_by_byte(inner, CONSTS[#prcComma]);
         if items.len > max_key_digests() {
           #err(#textParse(line_no, "digest list exceeds MAX_KEY_DIGESTS"))
         } else {
@@ -266,10 +246,10 @@ local parse_bracket_digests(tok: Utf8String, prefix: Utf8String, line_no: int) -
 /// ## Returns
 /// `#ok(ProofSubjectBinding)` or `#err(ReplayError)`.
 local parse_subject_line(line_no: int, line: Utf8String) -> #ok(ProofSubjectBinding) | #err(ReplayError) {
-  parts = split_by_byte(line, PRC_SPACE);
-  if parts.len != PRC_SUBJECT_PARTS
+  parts = split_by_byte(line, CONSTS[#prcSpace]);
+  if parts.len != CONSTS[#prcSubjectParts]
     || (parts[0] else #outOfBounds -> "") != "subject"
-    || (parts[PRC_SUBJ_ARROW_IDX] else #outOfBounds -> "") != "->" {
+    || (parts[CONSTS[#prcSubjArrowIdx]] else #outOfBounds -> "") != "->" {
     #err(#textParse(line_no, "expected `subject <subj> <obl> <kv> decides=[...] interfaces=[...] -> <wit>`"))
   } else {
     match parse_lower_digest(parts[1] else #outOfBounds -> "") {
@@ -302,18 +282,18 @@ local parse_subject_lists(parts: [Utf8String], sdig: Digest, odig: Digest, kv: i
   ProofSubjectBinding,
 )
   | #err(ReplayError) = match parse_bracket_digests(
-  parts[PRC_SUBJ_DECIDES_IDX] else #outOfBounds -> "",
+  parts[CONSTS[#prcSubjDecidesIdx]] else #outOfBounds -> "",
   "decides=",
   line_no,
 ) {
   #err(e) -> #err(e),
   #ok(decs) -> match parse_bracket_digests(
-    parts[PRC_SUBJ_IFACES_IDX] else #outOfBounds -> "",
+    parts[CONSTS[#prcSubjIfacesIdx]] else #outOfBounds -> "",
     "interfaces=",
     line_no,
   ) {
     #err(e) -> #err(e),
-    #ok(ifs) -> match parse_lower_digest(parts[PRC_SUBJ_DIGEST_IDX] else #outOfBounds -> "") {
+    #ok(ifs) -> match parse_lower_digest(parts[CONSTS[#prcSubjDigestIdx]] else #outOfBounds -> "") {
       #none -> #err(#textParse(line_no, "invalid target witness digest")),
       #some(wdig) -> #ok(
         ProofSubjectBinding(
@@ -398,9 +378,9 @@ decode_proof_artifact_text(text: Utf8String) -> #ok(ZedProofArtifact) | #err(Rep
       #ok(hp) -> {
         (kv, exp_s, exp_w) = hp;
         body_bytes = max(0, text.byte_len - hdr.byte_len);
-        if exp_w > body_bytes div PRC_MIN_WITNESS_BYTES {
+        if exp_w > body_bytes div CONSTS[#prcMinWitnessBytes] {
           #err(#textParse(1, "declared witness count exceeds text size"))
-        } else if exp_s > body_bytes div PRC_MIN_SUBJECT_BYTES {
+        } else if exp_s > body_bytes div CONSTS[#prcMinSubjectBytes] {
           #err(#textParse(1, "declared subject count exceeds text size"))
         } else if lines.len < 1 + exp_w {
           #err(#textParse(lines.len + 1, "truncated zed.proof witness table"))

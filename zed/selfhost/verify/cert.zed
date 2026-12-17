@@ -17,80 +17,34 @@ import verify.linear.{FarkasCert, LinearProblem, farkas_cert_default, linear_pro
 
 import zir.arr.{get_int};
 
-/// Named constant `LAW_NUM_DISCARD_ID`.
-local LAW_NUM_DISCARD_ID = 4;
-
-/// Named constant `LAW_NUM_DISCARD_REINDEX`.
-local LAW_NUM_DISCARD_REINDEX = 5;
-
-/// Named constant `LAW_NUM_DISJOINT_DIST`.
-local LAW_NUM_DISJOINT_DIST = 6;
-
-/// Named constant `LAW_NUM_EMPTY_FOLD`.
-local LAW_NUM_EMPTY_FOLD = 7;
-
-/// Named constant `LAW_NUM_SINGLETON_FOLD`.
-local LAW_NUM_SINGLETON_FOLD = 8;
-
-/// Named constant `LAW_NUM_FOLD_DISJOINT`.
-local LAW_NUM_FOLD_DISJOINT = 9;
-
-/// Named constant `LAW_NUM_MAP_REDUCE`.
-local LAW_NUM_MAP_REDUCE = 10;
-
-/// Named constant `LAW_NUM_DEAD_PRUNING`.
-local LAW_NUM_DEAD_PRUNING = 11;
-
-/// Named constant `LAW_NUM_FIX_UNFOLD`.
-local LAW_NUM_FIX_UNFOLD = 12;
-
-/// Named constant `LAW_NUM_FIX_FUSION`.
-local LAW_NUM_FIX_FUSION = 13;
-
-/// Named constant `LAW_NUM_GEN_PEEL`.
-local LAW_NUM_GEN_PEEL = 14;
-
-/// Named constant `LAW_NUM_GEN_KEY_SPLIT`.
-local LAW_NUM_GEN_KEY_SPLIT = 15;
-
-/// Named constant `LAW_NUM_FAIL_BUBBLE`.
-local LAW_NUM_FAIL_BUBBLE = 16;
-
-/// Named constant `LAW_NUM_ELSE_RECOVER`.
-local LAW_NUM_ELSE_RECOVER = 17;
-
-/// Named constant `LAW_NUM_COND_COMMUTE`.
-local LAW_NUM_COND_COMMUTE = 18;
-
-/// Named constant `LAW_NUM_EMPTY_SINGLETON_FAM`.
-local LAW_NUM_EMPTY_SINGLETON_FAM = 19;
-
-/// Named constant `LAW_NUM_DISCARD_FAM`.
-local LAW_NUM_DISCARD_FAM = 20;
-
-/// Named constant `LAW_NUM_JOIN_EQUIV`.
-local LAW_NUM_JOIN_EQUIV = 21;
-
-/// Named constant `LAW_NUM_PRED_PUSHDOWN`.
-local LAW_NUM_PRED_PUSHDOWN = 22;
-
-/// Named constant `LAW_NUM_PORT_BARRIER`.
-local LAW_NUM_PORT_BARRIER = 23;
-
-/// Named constant `LAW_NUM_LOOKUP_FAM`.
-local LAW_NUM_LOOKUP_FAM = 24;
-
-/// Named constant `LAW_NUM_LOOKUP_GROUP`.
-local LAW_NUM_LOOKUP_GROUP = 25;
-
-/// Named constant `LAW_NUM_ORDER_REINDEX`.
-local LAW_NUM_ORDER_REINDEX = 26;
-
-/// Named constant `LAW_NUM_RANK_BIJECTION`.
-local LAW_NUM_RANK_BIJECTION = 27;
-
-/// Named constant `LAW_NUM_ORDER_DUAL_FOLD`.
-local LAW_NUM_ORDER_DUAL_FOLD = 28;
+/// Module-local constant map.
+local CONSTS = {
+  #lawNumDiscardId -> 4,
+  #lawNumDiscardReindex -> 5,
+  #lawNumDisjointDist -> 6,
+  #lawNumEmptyFold -> 7,
+  #lawNumSingletonFold -> 8,
+  #lawNumFoldDisjoint -> 9,
+  #lawNumMapReduce -> 10,
+  #lawNumDeadPruning -> 11,
+  #lawNumFixUnfold -> 12,
+  #lawNumFixFusion -> 13,
+  #lawNumGenPeel -> 14,
+  #lawNumGenKeySplit -> 15,
+  #lawNumFailBubble -> 16,
+  #lawNumElseRecover -> 17,
+  #lawNumCondCommute -> 18,
+  #lawNumEmptySingletonFam -> 19,
+  #lawNumDiscardFam -> 20,
+  #lawNumJoinEquiv -> 21,
+  #lawNumPredPushdown -> 22,
+  #lawNumPortBarrier -> 23,
+  #lawNumLookupFam -> 24,
+  #lawNumLookupGroup -> 25,
+  #lawNumOrderReindex -> 26,
+  #lawNumRankBijection -> 27,
+  #lawNumOrderDualFold -> 28,
+};
 
 /// Current binary certificate format version (`1`).
 ///
@@ -326,31 +280,31 @@ algebra_law_number(law_id: AlgebraLawId) -> int = match law_id {
   #identityReindex -> 1,
   #reindexFusion -> 2,
   #famReindexFusion -> 3,
-  #discardIdentityFusion -> LAW_NUM_DISCARD_ID,
-  #discardReindexCommutation -> LAW_NUM_DISCARD_REINDEX,
-  #disjointUnionDistribution -> LAW_NUM_DISJOINT_DIST,
-  #emptyFold -> LAW_NUM_EMPTY_FOLD,
-  #singletonFold -> LAW_NUM_SINGLETON_FOLD,
-  #foldDisjointUnion -> LAW_NUM_FOLD_DISJOINT,
-  #mapReduceFusion -> LAW_NUM_MAP_REDUCE,
-  #deadPruning -> LAW_NUM_DEAD_PRUNING,
-  #fixUnfolding -> LAW_NUM_FIX_UNFOLD,
-  #fixFusion -> LAW_NUM_FIX_FUSION,
-  #genUnfoldingPeel -> LAW_NUM_GEN_PEEL,
-  #genKeyOnlySplit -> LAW_NUM_GEN_KEY_SPLIT,
-  #failureBubbling -> LAW_NUM_FAIL_BUBBLE,
-  #elseRecovery -> LAW_NUM_ELSE_RECOVER,
-  #conditionalCommuting -> LAW_NUM_COND_COMMUTE,
-  #emptySingletonFam -> LAW_NUM_EMPTY_SINGLETON_FAM,
-  #discardFamFusion -> LAW_NUM_DISCARD_FAM,
-  #joinEquivalence -> LAW_NUM_JOIN_EQUIV,
-  #predicatePushdown -> LAW_NUM_PRED_PUSHDOWN,
-  #portCommutationBarrier -> LAW_NUM_PORT_BARRIER,
-  #lookupThroughFam -> LAW_NUM_LOOKUP_FAM,
-  #lookupThroughGroup -> LAW_NUM_LOOKUP_GROUP,
-  #orderPreservingReindex -> LAW_NUM_ORDER_REINDEX,
-  #rankPassBijection -> LAW_NUM_RANK_BIJECTION,
-  #orderReversalDualFold -> LAW_NUM_ORDER_DUAL_FOLD,
+  #discardIdentityFusion -> CONSTS[#lawNumDiscardId],
+  #discardReindexCommutation -> CONSTS[#lawNumDiscardReindex],
+  #disjointUnionDistribution -> CONSTS[#lawNumDisjointDist],
+  #emptyFold -> CONSTS[#lawNumEmptyFold],
+  #singletonFold -> CONSTS[#lawNumSingletonFold],
+  #foldDisjointUnion -> CONSTS[#lawNumFoldDisjoint],
+  #mapReduceFusion -> CONSTS[#lawNumMapReduce],
+  #deadPruning -> CONSTS[#lawNumDeadPruning],
+  #fixUnfolding -> CONSTS[#lawNumFixUnfold],
+  #fixFusion -> CONSTS[#lawNumFixFusion],
+  #genUnfoldingPeel -> CONSTS[#lawNumGenPeel],
+  #genKeyOnlySplit -> CONSTS[#lawNumGenKeySplit],
+  #failureBubbling -> CONSTS[#lawNumFailBubble],
+  #elseRecovery -> CONSTS[#lawNumElseRecover],
+  #conditionalCommuting -> CONSTS[#lawNumCondCommute],
+  #emptySingletonFam -> CONSTS[#lawNumEmptySingletonFam],
+  #discardFamFusion -> CONSTS[#lawNumDiscardFam],
+  #joinEquivalence -> CONSTS[#lawNumJoinEquiv],
+  #predicatePushdown -> CONSTS[#lawNumPredPushdown],
+  #portCommutationBarrier -> CONSTS[#lawNumPortBarrier],
+  #lookupThroughFam -> CONSTS[#lawNumLookupFam],
+  #lookupThroughGroup -> CONSTS[#lawNumLookupGroup],
+  #orderPreservingReindex -> CONSTS[#lawNumOrderReindex],
+  #rankPassBijection -> CONSTS[#lawNumRankBijection],
+  #orderReversalDualFold -> CONSTS[#lawNumOrderDualFold],
 };
 
 /// Looks up an [AlgebraLawId] by its normative number (`1..=28`) via direct table index.
@@ -363,7 +317,7 @@ algebra_law_number(law_id: AlgebraLawId) -> int = match law_id {
 /// ## Returns
 /// `#some(law)` when `1 <= number <= 28`, otherwise `#none`.
 algebra_law_from_number(number: int) -> OptAlgebraLawId {
-  if number < 1 || number > LAW_NUM_ORDER_DUAL_FOLD { #none } else {
+  if number < 1 || number > CONSTS[#lawNumOrderDualFold] { #none } else {
     tbl = algebra_law_all();
     def_law: AlgebraLawId = #identityReindex;
     law_id: AlgebraLawId = tbl[number - 1] else #outOfBounds -> def_law;

@@ -19,11 +19,8 @@ import zir.arr.{get_int};
 
 import zir.bytes.{int_to_le_bytes, le_bytes_to_uint};
 
-/// Named constant `FAC_U128_BITS`.
-local FAC_U128_BITS = 128;
-
-/// Named constant `FAC_U128_BYTES`.
-local FAC_U128_BYTES = 16;
+/// Module-local constant map.
+local CONSTS = { #facU128Bits -> 128, #facU128Bytes -> 16 };
 
 /// 512-bit modular multiset accumulator plus 128-bit leaf count `(l0, l1, l2, l3, cnt)` modulo `2^128`.
 local struct AcAccum { l0: int, l1: int, l2: int, l3: int, cnt: int }
@@ -32,7 +29,7 @@ local struct AcAccum { l0: int, l1: int, l2: int, l3: int, cnt: int }
 local type OptAcEntry = #none | #some((CertAcOp, AcAccum));
 
 /// Returns the 128-bit all-ones mask `2^128 - 1`.
-local u128_mask() -> int = safe_shl(1, FAC_U128_BITS) - 1;
+local u128_mask() -> int = safe_shl(1, CONSTS[#facU128Bits]) - 1;
 
 /// Wraps [x] modulo `2^128`.
 local wrap_u128(x: int) -> int = bitAnd(x, u128_mask());
@@ -40,8 +37,8 @@ local wrap_u128(x: int) -> int = bitAnd(x, u128_mask());
 /// Hashes `(tag, op, d)` under `#cert` and splits the 32-byte digest into two little-endian `u128` lanes.
 local hash_ac_pair(tag: Utf8String, op: CertAcOp, d: Digest) -> (int, int) {
   b = hasher_new(#cert).write_str(tag).write_u8(cert_ac_tag(op)).write_digest(d).finish.as_bytes;
-  lo = le_bytes_to_uint(b, 0, FAC_U128_BYTES);
-  hi = le_bytes_to_uint(b, FAC_U128_BYTES, FAC_U128_BYTES);
+  lo = le_bytes_to_uint(b, 0, CONSTS[#facU128Bytes]);
+  hi = le_bytes_to_uint(b, CONSTS[#facU128Bytes], CONSTS[#facU128Bytes]);
   (lo, hi)
 }
 
@@ -64,11 +61,11 @@ local add_ac_accum(a: AcAccum, b: AcAccum) -> AcAccum = AcAccum(
 /// Finalizes an `AcMulti` accumulator [sum] under [op] into its canonical flattened `Digest`.
 local finish_ac_digest(op: CertAcOp, sum: AcAccum) -> Digest {
   h0 = hasher_new(#cert).write_str("zed.egraph_flat_ac.v1").write_u8(cert_ac_tag(op));
-  h1 = h0.write_bytes(int_to_le_bytes(sum.l0, FAC_U128_BYTES));
-  h2 = h1.write_bytes(int_to_le_bytes(sum.l1, FAC_U128_BYTES));
-  h3 = h2.write_bytes(int_to_le_bytes(sum.l2, FAC_U128_BYTES));
-  h4 = h3.write_bytes(int_to_le_bytes(sum.l3, FAC_U128_BYTES));
-  h4.write_bytes(int_to_le_bytes(sum.cnt, FAC_U128_BYTES)).finish
+  h1 = h0.write_bytes(int_to_le_bytes(sum.l0, CONSTS[#facU128Bytes]));
+  h2 = h1.write_bytes(int_to_le_bytes(sum.l1, CONSTS[#facU128Bytes]));
+  h3 = h2.write_bytes(int_to_le_bytes(sum.l2, CONSTS[#facU128Bytes]));
+  h4 = h3.write_bytes(int_to_le_bytes(sum.l3, CONSTS[#facU128Bytes]));
+  h4.write_bytes(int_to_le_bytes(sum.cnt, CONSTS[#facU128Bytes])).finish
 }
 
 /// Computes strictly `O(|terms|)` associative-commutative flattened digests for every node in [terms].

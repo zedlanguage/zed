@@ -35,10 +35,10 @@ import zir.rc_model.{ModuleRcPlan};
 /// Summary audit returned by [verify_region_arena_placements].
 struct RegionArenaAuditReport { verified_arena_values: int, verified_arena_regions: int }
 
-/// Claimed `(vid, enclosing_region)` pair extracted from a [StaticMemoryPlan].
+/// Claimed `(vid, enclosing_region)` pair extracted from a `StaticMemoryPlan`.
 struct ArenaClaim { vid: ValueId, enc: RegionId }
 
-/// Internal connected-component summary computed by [analyze_component_bfs].
+/// Internal connected-component summary computed by `analyze_component_bfs`.
 struct CompSummary { escaped: bool, shallowest_reg: RegionId, max_theta_depth: int, min_result_depth: int }
 
 /// Returns an empty zero-initialized [RegionArenaAuditReport].

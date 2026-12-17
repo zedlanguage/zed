@@ -2,15 +2,16 @@
 //!
 //! Mirrors: crates/zed-verify/src/trace_order_error.rs
 
-/// ASCII `'0'` codepoint for decimal formatting.
-local ASCII_ZERO_CP = 48;
-
-/// Decimal radix for integer formatting.
-local DEC_RADIX = 10;
+/// Module-local constant map.
+local CONSTS = { #asciiZeroCp -> 48, #decRadix -> 10 };
 
 /// Formats a non-negative integer [n] in base-10 decimal notation.
-local fmt_nat_dec(n: int[0..]) -> Utf8String = if n < DEC_RADIX { from_codepoint(ASCII_ZERO_CP + n) } else {
-  fmt_nat_dec(n div DEC_RADIX) ++ from_codepoint(ASCII_ZERO_CP + n mod DEC_RADIX)
+local fmt_digit(d: int) -> Utf8String = if d >= 0 && d < 10 {
+  from_codepoint(CONSTS[#asciiZeroCp] + d)
+} else { "0" };
+
+local fmt_nat_dec(n: int[0..]) -> Utf8String = if n < CONSTS[#decRadix] { fmt_digit(n) } else {
+  fmt_nat_dec(n div CONSTS[#decRadix]) ++ fmt_digit(n mod CONSTS[#decRadix])
 };
 
 /// Formats a signed integer [n] in canonical base-10 decimal notation.

@@ -28,11 +28,8 @@ import verify.egraph_verify.uf.{get_sort, sort_err, unify_sorts};
 
 import zir.arr.{get_int};
 
-/// Lowest operator tag reserved for IEEE-754 floating-point ops (`0x1001`).
-local TAG_IEEE_OP_MIN = 0x1001;
-
-/// Highest operator tag reserved for IEEE-754 floating-point ops (`0x1006`).
-local TAG_IEEE_OP_MAX = 0x1006;
+/// Module-local constant map.
+local CONSTS = { #tagIeeeOpMin -> 0x1001, #tagIeeeOpMax -> 0x1006 };
 
 /// Validated secret-variable map and `(var_id -> sort)` table.
 ///
@@ -55,7 +52,7 @@ struct ConstrainOut { suf: SortUnionFind, var_slots: int ->? int }
 type ConstrainRes = #ok(ConstrainOut) | #err(EGraphVerifyError);
 
 /// Returns `true` iff [tag] is an IEEE-754 operator tag (`0x1001..=0x1006`).
-is_ieee_op_tag(tag: int) -> bool = tag >= TAG_IEEE_OP_MIN && tag <= TAG_IEEE_OP_MAX;
+is_ieee_op_tag(tag: int) -> bool = tag >= CONSTS[#tagIeeeOpMin] && tag <= CONSTS[#tagIeeeOpMax];
 
 /// Unifies every merged `var_sorts` entry against `bound.param_sorts` (post-`d68fcacad` invariant).
 local apply_bound_param_sorts(entries: [VarSortEntry], bound: BoundSorts) -> #ok([VarSortEntry])

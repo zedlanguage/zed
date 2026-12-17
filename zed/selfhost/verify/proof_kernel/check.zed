@@ -63,32 +63,18 @@ import verify.grade.{Grade, grade_ge};
 
 import zir.arr.{sort_ints};
 
-/// Named constant `PKC_UTF8_ASCII_LIM`.
-local PKC_UTF8_ASCII_LIM = 128;
-
-/// Named constant `PKC_UTF8_2B_LIM`.
-local PKC_UTF8_2B_LIM = 224;
-
-/// Named constant `PKC_UTF8_3B_LIM`.
-local PKC_UTF8_3B_LIM = 240;
-
-/// Named constant `PKC_UTF8_2B_MASK`.
-local PKC_UTF8_2B_MASK = 31;
-
-/// Named constant `PKC_UTF8_3B_MASK`.
-local PKC_UTF8_3B_MASK = 15;
-
-/// Named constant `PKC_UTF8_PAYLOAD_MASK`.
-local PKC_UTF8_PAYLOAD_MASK = 63;
-
-/// Named constant `PKC_UTF8_SHIFT_6`.
-local PKC_UTF8_SHIFT_6 = 6;
-
-/// Named constant `PKC_UTF8_SHIFT_12`.
-local PKC_UTF8_SHIFT_12 = 12;
-
-/// Named constant `PKC_UTF8_4B_LEN`.
-local PKC_UTF8_4B_LEN = 4;
+/// Module-local constant map.
+local CONSTS = {
+  #pkcUtf8AsciiLim -> 128,
+  #pkcUtf82bLim -> 224,
+  #pkcUtf83bLim -> 240,
+  #pkcUtf82bMask -> 31,
+  #pkcUtf83bMask -> 15,
+  #pkcUtf8PayloadMask -> 63,
+  #pkcUtf8Shift6 -> 6,
+  #pkcUtf8Shift12 -> 12,
+  #pkcUtf84bLen -> 4,
+};
 
 /// Returns `true` when Unicode scalar codepoint [cp] has the Unicode `White_Space` property.
 ///
@@ -118,24 +104,30 @@ local is_blank_utf8(s: Utf8String) -> bool = loop {
   initial blank = true;
   while i < s.byte_len && blank;
   b0 = s.byte_at(i) else #outOfBounds -> 0;
-  if b0 < PKC_UTF8_ASCII_LIM {
+  if b0 < CONSTS[#pkcUtf8AsciiLim] {
     if !is_unicode_whitespace(b0) {
       blank' = false;
     };
     i' = i + 1;
-  } else if b0 < PKC_UTF8_2B_LIM {
-    b1 = s.byte_at(i + 1) else #outOfBounds -> PKC_UTF8_ASCII_LIM;
-    cp = bitOr(shl(bitAnd(b0, PKC_UTF8_2B_MASK), PKC_UTF8_SHIFT_6), bitAnd(b1, PKC_UTF8_PAYLOAD_MASK));
+  } else if b0 < CONSTS[#pkcUtf82bLim] {
+    b1 = s.byte_at(i + 1) else #outOfBounds -> CONSTS[#pkcUtf8AsciiLim];
+    cp = bitOr(
+      shl(bitAnd(b0, CONSTS[#pkcUtf82bMask]), CONSTS[#pkcUtf8Shift6]),
+      bitAnd(b1, CONSTS[#pkcUtf8PayloadMask]),
+    );
     if !is_unicode_whitespace(cp) {
       blank' = false;
     };
     i' = i + 2;
-  } else if b0 < PKC_UTF8_3B_LIM {
-    b1 = s.byte_at(i + 1) else #outOfBounds -> PKC_UTF8_ASCII_LIM;
-    b2 = s.byte_at(i + 2) else #outOfBounds -> PKC_UTF8_ASCII_LIM;
+  } else if b0 < CONSTS[#pkcUtf83bLim] {
+    b1 = s.byte_at(i + 1) else #outOfBounds -> CONSTS[#pkcUtf8AsciiLim];
+    b2 = s.byte_at(i + 2) else #outOfBounds -> CONSTS[#pkcUtf8AsciiLim];
     cp = bitOr(
-      shl(bitAnd(b0, PKC_UTF8_3B_MASK), PKC_UTF8_SHIFT_12),
-      bitOr(shl(bitAnd(b1, PKC_UTF8_PAYLOAD_MASK), PKC_UTF8_SHIFT_6), bitAnd(b2, PKC_UTF8_PAYLOAD_MASK)),
+      shl(bitAnd(b0, CONSTS[#pkcUtf83bMask]), CONSTS[#pkcUtf8Shift12]),
+      bitOr(
+        shl(bitAnd(b1, CONSTS[#pkcUtf8PayloadMask]), CONSTS[#pkcUtf8Shift6]),
+        bitAnd(b2, CONSTS[#pkcUtf8PayloadMask]),
+      ),
     );
     if !is_unicode_whitespace(cp) {
       blank' = false;
@@ -144,7 +136,7 @@ local is_blank_utf8(s: Utf8String) -> bool = loop {
   } else {
     // 4-byte UTF-8 scalars (U+10000..U+10FFFF) contain no Unicode White_Space characters.
     blank' = false;
-    i' = i + PKC_UTF8_4B_LEN;
+    i' = i + CONSTS[#pkcUtf84bLen];
   };
   blank'
 };

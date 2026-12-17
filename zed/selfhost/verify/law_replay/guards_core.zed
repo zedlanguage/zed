@@ -23,26 +23,16 @@ import zir.remap.{NodeRemapInfo, ZirEdgeInvertibility, ZirInjectivityCert, zir_i
 
 import zir.remap_hash.{hash_cert_canonical};
 
-/// Packed `Join3` 2-bit policy/action field mask.
-local JOIN3_FIELD_MASK = 0x3;
-
-/// Packed `Join3` both-policy bit shift (`bits 2..=3`).
-local JOIN3_BP_SHIFT = 2;
-
-/// Packed `Join3` right-policy bit shift (`bits 4..=5`).
-local JOIN3_RP_SHIFT = 4;
-
-/// Packed `Join3` left-action bit shift (`bits 6..=7`).
-local JOIN3_LA_SHIFT = 6;
-
-/// Packed `Join3` right-action bit shift (`bits 8..=9`).
-local JOIN3_RA_SHIFT = 8;
-
-/// Packed `Join3` bit indicating attached failure handlers (`1 << 10`).
-local JOIN3_HAS_HANDLERS_BIT = 0x0400;
-
-/// Packed `Join3` bit indicating left-semijoin mode (`1 << 11`).
-local JOIN3_LEFT_SEMI_BIT = 0x0800;
+/// Module-local constant map.
+local CONSTS = {
+  #join3FieldMask -> 0x3,
+  #join3BpShift -> 2,
+  #join3RpShift -> 4,
+  #join3LaShift -> 6,
+  #join3RaShift -> 8,
+  #join3HasHandlersBit -> 0x0400,
+  #join3LeftSemiBit -> 0x0800,
+};
 
 /// Decoded `Join3` packed flags matching `zed-check` / `zed-codegen`.
 ///
@@ -82,13 +72,13 @@ policy_assert_empty() -> int = 2;
 /// ## Returns
 /// Decoded [Join3Flags].
 decode_join3_flags(raw: int) -> Join3Flags = Join3Flags(
-  lp: bitAnd(raw, JOIN3_FIELD_MASK),
-  bp: bitAnd(shr(raw, JOIN3_BP_SHIFT), JOIN3_FIELD_MASK),
-  rp: bitAnd(shr(raw, JOIN3_RP_SHIFT), JOIN3_FIELD_MASK),
-  la: bitAnd(shr(raw, JOIN3_LA_SHIFT), JOIN3_FIELD_MASK),
-  ra: bitAnd(shr(raw, JOIN3_RA_SHIFT), JOIN3_FIELD_MASK),
-  has_handlers: bitAnd(raw, JOIN3_HAS_HANDLERS_BIT) != 0,
-  left_semi: bitAnd(raw, JOIN3_LEFT_SEMI_BIT) != 0,
+  lp: bitAnd(raw, CONSTS[#join3FieldMask]),
+  bp: bitAnd(shr(raw, CONSTS[#join3BpShift]), CONSTS[#join3FieldMask]),
+  rp: bitAnd(shr(raw, CONSTS[#join3RpShift]), CONSTS[#join3FieldMask]),
+  la: bitAnd(shr(raw, CONSTS[#join3LaShift]), CONSTS[#join3FieldMask]),
+  ra: bitAnd(shr(raw, CONSTS[#join3RaShift]), CONSTS[#join3FieldMask]),
+  has_handlers: bitAnd(raw, CONSTS[#join3HasHandlersBit]) != 0,
+  left_semi: bitAnd(raw, CONSTS[#join3LeftSemiBit]) != 0,
 );
 
 /// Extracts an exact signed 64-bit integer constant from [vid], or `#none`.

@@ -21,38 +21,20 @@ import zir.arr.{concat_ints, get_int, slice_ints};
 /// Named constant `CERT_MAGIC_BYTES`.
 local cert_magic_bytes() -> [int] = [90, 69, 68, 86, 67, 69, 82, 84];
 
-/// Named constant `CC_BYTE_MASK`.
-local CC_BYTE_MASK = 255;
-
-/// Named constant `CC_BYTE_BITS`.
-local CC_BYTE_BITS = 8;
-
-/// Named constant `CC_BYTE_BASE`.
-local CC_BYTE_BASE = 256;
-
-/// Named constant `CC_LEB_PAYLOAD_MASK`.
-local CC_LEB_PAYLOAD_MASK = 127;
-
-/// Named constant `CC_LEB_CONT_BIT`.
-local CC_LEB_CONT_BIT = 128;
-
-/// Named constant `CC_LEB_SHIFT_STEP`.
-local CC_LEB_SHIFT_STEP = 7;
-
-/// Named constant `CC_LEB_MAX_SHIFT`.
-local CC_LEB_MAX_SHIFT = 64;
-
-/// Named constant `CC_LEB_LAST_SHIFT`.
-local CC_LEB_LAST_SHIFT = 63;
-
-/// Named constant `CC_MAGIC_LEN`.
-local CC_MAGIC_LEN = 8;
-
-/// Named constant `CC_U32_MAX`.
-local CC_U32_MAX = 4294967295;
-
-/// Named constant `CC_DIGEST_LEN`.
-local CC_DIGEST_LEN = 32;
+/// Module-local constant map.
+local CONSTS = {
+  #ccByteMask -> 255,
+  #ccByteBits -> 8,
+  #ccByteBase -> 256,
+  #ccLebPayloadMask -> 127,
+  #ccLebContBit -> 128,
+  #ccLebShiftStep -> 7,
+  #ccLebMaxShift -> 64,
+  #ccLebLastShift -> 63,
+  #ccMagicLen -> 8,
+  #ccU32Max -> 4294967295,
+  #ccDigestLen -> 32,
+};
 
 /// Canonical 8-byte ASCII certificate magic `"ZEDVCERT"`.
 cert_magic() -> [int] = cert_magic_bytes();
@@ -115,8 +97,8 @@ writer_new() -> Writer = Writer(buf: []);
 /// Creates a [Writer] initialized with the canonical 11-byte certificate header (`ZEDVCERT`, v1, [kind]).
 writer_header(kind: int) -> Writer {
   w0 = writer_raw(writer_new(), cert_magic());
-  w1 = writer_tag(w0, bitAnd(cert_wire_version(), CC_BYTE_MASK));
-  w2 = writer_tag(w1, bitAnd(shr(cert_wire_version(), CC_BYTE_BITS), CC_BYTE_MASK));
+  w1 = writer_tag(w0, bitAnd(cert_wire_version(), CONSTS[#ccByteMask]));
+  w2 = writer_tag(w1, bitAnd(shr(cert_wire_version(), CONSTS[#ccByteBits]), CONSTS[#ccByteMask]));
   writer_tag(w2, kind)
 }
 
@@ -127,7 +109,7 @@ writer_into_bytes(w: Writer) -> [int] = w.buf;
 writer_raw(w: Writer, bytes: [int]) -> Writer = Writer(buf: concat_ints(w.buf, bytes));
 
 /// Appends a single unsigned tag byte [tag] onto [w].
-writer_tag(w: Writer, tag: int) -> Writer = Writer(buf: w.buf.push(bitAnd(tag, CC_BYTE_MASK)));
+writer_tag(w: Writer, tag: int) -> Writer = Writer(buf: w.buf.push(bitAnd(tag, CONSTS[#ccByteMask])));
 
 /// Appends minimal unsigned LEB128 varint encoding of non-negative [value] onto [w].
 writer_uvarint(w: Writer, value: int) -> Writer {
@@ -136,13 +118,13 @@ writer_uvarint(w: Writer, value: int) -> Writer {
     initial .out = w.buf;
     initial done = false;
     while !done;
-    low = bitAnd(cur, CC_LEB_PAYLOAD_MASK);
-    next_cur = shr(cur, CC_LEB_SHIFT_STEP);
+    low = bitAnd(cur, CONSTS[#ccLebPayloadMask]);
+    next_cur = shr(cur, CONSTS[#ccLebShiftStep]);
     if next_cur == 0 {
       out' = out.push(low);
       done' = true;
     } else {
-      out' = out.push(bitOr(low, CC_LEB_CONT_BIT));
+      out' = out.push(bitOr(low, CONSTS[#ccLebContBit]));
       cur' = next_cur;
     };
   }.out;
@@ -186,19 +168,19 @@ reader_take(r: Reader, len: int) -> ReadBytesRes {
 /// Consumes one unsigned byte from [r].
 reader_byte(r: Reader) -> ReadIntRes {
   if r.pos >= r.bytes.len { #err(#truncated(r.pos)) } else {
-    b = bitAnd(get_int(r.bytes, r.pos, 0), CC_BYTE_MASK);
+    b = bitAnd(get_int(r.bytes, r.pos, 0), CONSTS[#ccByteMask]);
     #ok(ReadInt(val: b, reader: Reader(bytes: r.bytes, pos: r.pos + 1)))
   }
 }
 
 /// Decodes and validates the canonical 11-byte certificate header (`ZEDVCERT`, version `1`, [expected_kind]).
-reader_header(r: Reader, expected_kind: int) -> ReadHeaderRes = match reader_take(r, CC_MAGIC_LEN) {
+reader_header(r: Reader, expected_kind: int) -> ReadHeaderRes = match reader_take(r, CONSTS[#ccMagicLen]) {
   #err(e) -> #err(e),
   #ok(m) -> if !arr_eq_int(m.bytes, cert_magic()) { #err(#badMagic) } else {
     match reader_take(m.reader, 2) {
       #err(e) -> #err(e),
       #ok(vb) -> {
-        ver = get_int(vb.bytes, 0, 0) + get_int(vb.bytes, 1, 0) * CC_BYTE_BASE;
+        ver = get_int(vb.bytes, 0, 0) + get_int(vb.bytes, 1, 0) * CONSTS[#ccByteBase];
         if ver != cert_wire_version() { #err(#unsupportedVersion(ver)) } else {
           match reader_byte(vb.reader) {
             #err(e) -> #err(e),
@@ -221,27 +203,27 @@ reader_uvarint(r: Reader) -> ReadIntRes {
     initial .cur = r;
     initial .done = false;
     initial .err: #ok | #err(CertError) = #ok;
-    while !done && shift < CC_LEB_MAX_SHIFT && match err { #ok -> true, _ -> false };
+    while !done && shift < CONSTS[#ccLebMaxShift] && match err { #ok -> true, _ -> false };
     match reader_byte(cur) {
       #err(e) -> {
         err' = #err(e);
       },
       #ok(rb) -> {
         byte = rb.val;
-        payload = bitAnd(byte, CC_LEB_PAYLOAD_MASK);
+        payload = bitAnd(byte, CONSTS[#ccLebPayloadMask]);
         cur' = rb.reader;
-        if shift == CC_LEB_LAST_SHIFT && payload > 1 {
+        if shift == CONSTS[#ccLebLastShift] && payload > 1 {
           err' = #err(#varintOutOfRange(offset));
         } else {
           acc' = bitOr(acc, safe_shl(payload, shift));
-          if bitAnd(byte, CC_LEB_CONT_BIT) == 0 {
+          if bitAnd(byte, CONSTS[#ccLebContBit]) == 0 {
             if byte == 0 && shift > 0 {
               err' = #err(#nonCanonicalVarint(offset));
             } else {
               done' = true;
             };
           } else {
-            shift' = shift + CC_LEB_SHIFT_STEP;
+            shift' = shift + CONSTS[#ccLebShiftStep];
           };
         };
       },
@@ -258,7 +240,7 @@ reader_u32v(r: Reader) -> ReadIntRes {
   offset = r.pos;
   match reader_uvarint(r) {
     #err(e) -> #err(e),
-    #ok(res) -> if res.val > CC_U32_MAX { #err(#varintOutOfRange(offset)) } else { #ok(res) },
+    #ok(res) -> if res.val > CONSTS[#ccU32Max] { #err(#varintOutOfRange(offset)) } else { #ok(res) },
   }
 }
 
@@ -280,7 +262,7 @@ reader_count_min(r: Reader, min_elem_bytes: int) -> ReadIntRes {
 reader_count(r: Reader) -> ReadIntRes = reader_count_min(r, 1);
 
 /// Reads a raw 32-byte `Digest` from [r].
-reader_digest(r: Reader) -> ReadDigestRes = match reader_take(r, CC_DIGEST_LEN) {
+reader_digest(r: Reader) -> ReadDigestRes = match reader_take(r, CONSTS[#ccDigestLen]) {
   #err(e) -> #err(e),
   #ok(tb) -> #ok(ReadDigest(digest: digest_from_bytes(tb.bytes), reader: tb.reader)),
 };

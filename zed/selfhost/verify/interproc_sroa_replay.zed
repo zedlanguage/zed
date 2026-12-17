@@ -23,13 +23,13 @@ import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 /// Map from packed `(FuncId, slot)` keys to certified [SroaAggShape].
 type ShapeMap = Map(int, SroaAggShape);
 
-/// Single use site of a [ValueId] in a [ZirModule].
+/// Single use site of a `ValueId` in a `ZirModule`.
 type ValUse = #nodeInput(NodeId, int) | #regionResult;
 
 /// Direct call site `(caller, call_node)` targeting a callee function.
 struct CallSite { caller: FuncId, call_node: NodeId }
 
-/// Precomputed `O(V + E)` structural use/call/isolation index for a [ZirModule].
+/// Precomputed `O(V + E)` structural use/call/isolation index for a `ZirModule`.
 struct ModuleIndex { val_uses: Map(int, [ValUse]), calls_to: Map(int, [CallSite]), isolated: BitSet }
 
 /// Fail-closed structural replay error taxonomy matching `InterprocSroaCertError`.
@@ -132,7 +132,7 @@ local region_owners(m: ZirModule) -> Map(int, FuncId) {
   }.ow
 }
 
-/// Computes the isolation [BitSet] over all functions in [m] in `O(F)`.
+/// Computes the isolation `BitSet` over all functions in [m] in `O(F)`.
 compute_isolated_mask(m: ZirModule) -> BitSet {
   nf = m.funcs.len;
   nmax = nf

@@ -27,62 +27,28 @@ import zir.validate.{validate_module};
 /// Domain-separation version tag for [InterprocSroaCert] BLAKE3 commitments.
 local INTERPROC_SROA_CERT_HASH_TAG = "zed.verify.interproc_sroa_cert.v1";
 
-/// Maximum number of record fields or tuple elements eligible for inter-procedural SROA.
-local MAX_INTERPROC_SROA_FIELDS = 16;
-
-/// Maximum number of constant scalar keys in a small `MapMake` eligible for param SROA.
-local MAX_INTERPROC_SROA_MAP_KEYS = 8;
-
-/// Minimum number of fields or elements required for an eligible aggregate shape.
-local MIN_AGG_SLOTS = 1;
-
-/// Entry kind tag for parameter SROA.
-local KIND_PARAM = 1;
-
-/// Entry kind tag for return SROA.
-local KIND_RETURN = 2;
-
-/// Sort-order direction rank for parameter entries.
-local DIR_PARAM = 0;
-
-/// Sort-order direction rank for return entries.
-local DIR_RETURN = 1;
-
-/// Aggregate shape tag for structural records.
-local SHAPE_RECORD = 1;
-
-/// Aggregate shape tag for positional tuples.
-local SHAPE_TUPLE = 2;
-
-/// Aggregate shape tag for fixed-key small maps.
-local SHAPE_MAP = 3;
-
-/// Map key discriminant tag for exact integer keys.
-local KEY_INT = 1;
-
-/// Map key discriminant tag for boolean keys.
-local KEY_BOOL = 2;
-
-/// Map key discriminant tag for interned atom keys.
-local KEY_ATOM = 3;
-
-/// Map key discriminant tag for UTF-8 string keys.
-local KEY_STR = 4;
-
-/// Numeric encoding for `false` boolean key payload.
-local BOOL_FALSE = 0;
-
-/// Numeric encoding for `true` boolean key payload.
-local BOOL_TRUE = 1;
-
-/// Sentinel invalid index value.
-local INVALID_IDX = -1;
-
-/// Zero-based initial loop index.
-local ZERO_IDX = 0;
-
-/// Unit loop increment.
-local STEP_ONE = 1;
+/// Module-local constant map.
+local CONSTS = {
+  #maxInterprocSroaFields -> 16,
+  #maxInterprocSroaMapKeys -> 8,
+  #minAggSlots -> 1,
+  #kindParam -> 1,
+  #kindReturn -> 2,
+  #dirParam -> 0,
+  #dirReturn -> 1,
+  #shapeRecord -> 1,
+  #shapeTuple -> 2,
+  #shapeMap -> 3,
+  #keyInt -> 1,
+  #keyBool -> 2,
+  #keyAtom -> 3,
+  #keyStr -> 4,
+  #boolFalse -> 0,
+  #boolTrue -> 1,
+  #invalidIdx -> -1,
+  #zeroIdx -> 0,
+  #stepOne -> 1,
+};
 
 /// Constant scalar key for a fixed-key small `MapMake` / `MapGet`.
 type SroaMapKey = #intKey(int) | #boolKey(bool) | #atomKey(SymId) | #strKey(Utf8String);
@@ -124,32 +90,34 @@ sroa_shape_field_count(shape: SroaAggShape) -> int = match shape {
 /// Returns `true` iff [fields] are strictly ascending by raw [SymId].
 local sym_ids_strictly_sorted(fields: [SymId]) -> bool = loop i {
   initial .ok = true;
-  while i + STEP_ONE < fields.len && ok;
-  prev = fields[i] else #outOfBounds -> SymId(raw: INVALID_IDX);
-  curr = fields[i + STEP_ONE] else #outOfBounds -> SymId(raw: INVALID_IDX);
+  while i + CONSTS[#stepOne] < fields.len && ok;
+  prev = fields[i] else #outOfBounds -> SymId(raw: CONSTS[#invalidIdx]);
+  curr = fields[i + CONSTS[#stepOne]] else #outOfBounds -> SymId(raw: CONSTS[#invalidIdx]);
   ok' = ok && curr.raw > prev.raw;
 }.ok;
 
 /// Returns `true` iff [shape] satisfies bounds and uniqueness invariants.
 sroa_shape_is_valid(shape: SroaAggShape, is_return: bool) -> bool = match shape {
-  #recordShape(fields) -> fields.len >= MIN_AGG_SLOTS
-    && fields.len <= MAX_INTERPROC_SROA_FIELDS
+  #recordShape(fields) -> fields.len >= CONSTS[#minAggSlots]
+    && fields.len <= CONSTS[#maxInterprocSroaFields]
     && sym_ids_strictly_sorted(fields),
-  #tupleShape(arity) -> arity >= MIN_AGG_SLOTS && arity <= MAX_INTERPROC_SROA_FIELDS,
-  #mapShape(keys) -> !is_return && keys.len >= MIN_AGG_SLOTS && keys.len <= MAX_INTERPROC_SROA_MAP_KEYS,
+  #tupleShape(arity) -> arity >= CONSTS[#minAggSlots] && arity <= CONSTS[#maxInterprocSroaFields],
+  #mapShape(keys) -> !is_return
+    && keys.len >= CONSTS[#minAggSlots]
+    && keys.len <= CONSTS[#maxInterprocSroaMapKeys],
 };
 
 /// Hashes one [SroaAggShape] into [h] matching `hash_shape` in Rust.
 local hash_shape(h: Hasher, shape: SroaAggShape, interner: StringInterner) -> Hasher = match shape {
   #recordShape(fields) -> loop i {
-    initial .acc = h.write_tag(SHAPE_RECORD).write_u32(fields.len);
+    initial .acc = h.write_tag(CONSTS[#shapeRecord]).write_u32(fields.len);
     while i < fields.len;
-    sym = fields[i] else #outOfBounds -> SymId(raw: INVALID_IDX);
+    sym = fields[i] else #outOfBounds -> SymId(raw: CONSTS[#invalidIdx]);
     acc' = acc.write_str(interner_resolve_or_empty(interner, sym));
   }.acc,
-  #tupleShape(arity) -> h.write_tag(SHAPE_TUPLE).write_u32(arity),
+  #tupleShape(arity) -> h.write_tag(CONSTS[#shapeTuple]).write_u32(arity),
   #mapShape(keys) -> loop i {
-    initial .acc = h.write_tag(SHAPE_MAP).write_u32(keys.len);
+    initial .acc = h.write_tag(CONSTS[#shapeMap]).write_u32(keys.len);
     while i < keys.len;
     key = keys[i] else #outOfBounds -> #boolKey(false);
     acc' = hash_map_key(acc, key, interner);
@@ -158,10 +126,12 @@ local hash_shape(h: Hasher, shape: SroaAggShape, interner: StringInterner) -> Ha
 
 /// Hashes one [SroaMapKey] into [h].
 local hash_map_key(h: Hasher, key: SroaMapKey, interner: StringInterner) -> Hasher = match key {
-  #intKey(v) -> h.write_tag(KEY_INT).write_u64(v),
-  #boolKey(b) -> h.write_tag(KEY_BOOL).write_tag(if b { BOOL_TRUE } else { BOOL_FALSE }),
-  #atomKey(sym) -> h.write_tag(KEY_ATOM).write_str(interner_resolve_or_empty(interner, sym)),
-  #strKey(s) -> h.write_tag(KEY_STR).write_str(s),
+  #intKey(v) -> h.write_tag(CONSTS[#keyInt]).write_u64(v),
+  #boolKey(b) -> h
+    .write_tag(CONSTS[#keyBool])
+    .write_tag(if b { CONSTS[#boolTrue] } else { CONSTS[#boolFalse] }),
+  #atomKey(sym) -> h.write_tag(CONSTS[#keyAtom]).write_str(interner_resolve_or_empty(interner, sym)),
+  #strKey(s) -> h.write_tag(CONSTS[#keyStr]).write_str(s),
 };
 
 /// Computes the framed `Domain::Zir` BLAKE3 commitment over `(before_digest, after_digest, entries)`.
@@ -176,15 +146,26 @@ compute_interproc_sroa_cert_digest(
     .write_bytes(before_digest.as_bytes)
     .write_bytes(after_digest.as_bytes)
     .write_u64(entries.len);
-  fallback = InterprocSroaEntry(func: INVALID_IDX, kind: #paramSroa(ZERO_IDX, #tupleShape(MIN_AGG_SLOTS)));
+  fallback = InterprocSroaEntry(
+    func: CONSTS[#invalidIdx],
+    kind: #paramSroa(CONSTS[#zeroIdx], #tupleShape(CONSTS[#minAggSlots])),
+  );
   h1 = loop i {
     initial .acc = h0;
     while i < entries.len;
     entry = entries[i] else #outOfBounds -> fallback;
     base = acc.write_u32(entry.func);
     acc' = match entry.kind {
-      #paramSroa(slot, shape) -> hash_shape(base.write_tag(KIND_PARAM).write_u32(slot), shape, interner),
-      #returnSroa(slot, shape) -> hash_shape(base.write_tag(KIND_RETURN).write_u32(slot), shape, interner),
+      #paramSroa(slot, shape) -> hash_shape(
+        base.write_tag(CONSTS[#kindParam]).write_u32(slot),
+        shape,
+        interner,
+      ),
+      #returnSroa(slot, shape) -> hash_shape(
+        base.write_tag(CONSTS[#kindReturn]).write_u32(slot),
+        shape,
+        interner,
+      ),
     };
   }.acc;
   h1.finish
@@ -209,7 +190,7 @@ build_interproc_sroa_cert(
 
 /// Returns `true` iff [fid] is isolated (exported, entry, `@cryptosafe`, `@memoized`, tier, intrinsic, or C
 /// export).
-local is_isolated_func(m: ZirModule, fid: FuncId) -> bool = if fid < ZERO_IDX || fid >= m.funcs.len {
+local is_isolated_func(m: ZirModule, fid: FuncId) -> bool = if fid < CONSTS[#zeroIdx] || fid >= m.funcs.len {
   true
 } else {
   is_exported = match m.funcs[fid] { #outOfBounds -> true, f -> f.exported };
@@ -307,33 +288,36 @@ local verify_entries_and_arities(before: ZirModule, after: ZirModule, entries: [
 )
   | #err(InterprocSroaCertError) {
   nf = before.funcs.len;
-  fallback = InterprocSroaEntry(func: INVALID_IDX, kind: #paramSroa(ZERO_IDX, #tupleShape(MIN_AGG_SLOTS)));
+  fallback = InterprocSroaEntry(
+    func: CONSTS[#invalidIdx],
+    kind: #paramSroa(CONSTS[#zeroIdx], #tupleShape(CONSTS[#minAggSlots])),
+  );
   st = loop i {
     initial .param_delta = fill_zeros(nf);
     initial .ret_delta = fill_zeros(nf);
-    initial .prev_f = INVALID_IDX;
-    initial .prev_dir = INVALID_IDX;
-    initial .prev_slot = INVALID_IDX;
-    initial .p_cnt = ZERO_IDX;
-    initial .r_cnt = ZERO_IDX;
+    initial .prev_f = CONSTS[#invalidIdx];
+    initial .prev_dir = CONSTS[#invalidIdx];
+    initial .prev_slot = CONSTS[#invalidIdx];
+    initial .p_cnt = CONSTS[#zeroIdx];
+    initial .r_cnt = CONSTS[#zeroIdx];
     initial .err: #none | #some(InterprocSroaCertError) = #none;
     while i < entries.len && match err { #none -> true, #some(_) -> false };
     entry = entries[i] else #outOfBounds -> fallback;
     fid = entry.func;
     (dir, slot, shape, is_ret) = match entry.kind {
-      #paramSroa(s, sh) -> (DIR_PARAM, s, sh, false),
-      #returnSroa(s, sh) -> (DIR_RETURN, s, sh, true),
+      #paramSroa(s, sh) -> (CONSTS[#dirParam], s, sh, false),
+      #returnSroa(s, sh) -> (CONSTS[#dirReturn], s, sh, true),
     };
     not_gt = fid < prev_f
       || fid == prev_f && dir < prev_dir
       || fid == prev_f && dir == prev_dir && slot <= prev_slot;
-    step_err: #none | #some(InterprocSroaCertError) = if fid < ZERO_IDX || fid >= nf {
+    step_err: #none | #some(InterprocSroaCertError) = if fid < CONSTS[#zeroIdx] || fid >= nf {
       #some(#invalidEntry(fid, "function id out of bounds"))
     } else {
       if is_isolated_func(before, fid) || is_isolated_func(after, fid) {
         #some(#isolationViolation(fid, "isolated function cannot be scalarized"))
       } else {
-        if i > ZERO_IDX && not_gt {
+        if i > CONSTS[#zeroIdx] && not_gt {
           #some(#invalidEntry(fid, "entries must be strictly sorted and duplicate-free"))
         } else {
           if !sroa_shape_is_valid(shape, is_ret) {
@@ -343,9 +327,9 @@ local verify_entries_and_arities(before: ZirModule, after: ZirModule, entries: [
       }
     };
     is_ok = match step_err { #none -> true, #some(_) -> false };
-    delta = sroa_shape_field_count(shape) - MIN_AGG_SLOTS;
-    cur_r = ret_delta[fid] else #outOfBounds -> ZERO_IDX;
-    cur_p = param_delta[fid] else #outOfBounds -> ZERO_IDX;
+    delta = sroa_shape_field_count(shape) - CONSTS[#minAggSlots];
+    cur_r = ret_delta[fid] else #outOfBounds -> CONSTS[#zeroIdx];
+    cur_p = param_delta[fid] else #outOfBounds -> CONSTS[#zeroIdx];
     err' = step_err;
     prev_f' = if is_ok { fid } else { prev_f };
     prev_dir' = if is_ok { dir } else { prev_dir };
@@ -356,8 +340,8 @@ local verify_entries_and_arities(before: ZirModule, after: ZirModule, entries: [
     param_delta' = if is_ok && !is_ret {
       param_delta.set(fid, cur_p + delta) else #outOfBounds -> param_delta
     } else { param_delta };
-    r_cnt' = if is_ok && is_ret { r_cnt + STEP_ONE } else { r_cnt };
-    p_cnt' = if is_ok && !is_ret { p_cnt + STEP_ONE } else { p_cnt };
+    r_cnt' = if is_ok && is_ret { r_cnt + CONSTS[#stepOne] } else { r_cnt };
+    p_cnt' = if is_ok && !is_ret { p_cnt + CONSTS[#stepOne] } else { p_cnt };
   };
   match st.err {
     #some(e) -> #err(e),
@@ -377,8 +361,8 @@ local check_func_arities(
   err = loop fid {
     initial .cur: #none | #some(InterprocSroaCertError) = #none;
     while fid < before.funcs.len && match cur { #none -> true, #some(_) -> false };
-    pd = param_delta[fid] else #outOfBounds -> ZERO_IDX;
-    rd = ret_delta[fid] else #outOfBounds -> ZERO_IDX;
+    pd = param_delta[fid] else #outOfBounds -> CONSTS[#zeroIdx];
+    rd = ret_delta[fid] else #outOfBounds -> CONSTS[#zeroIdx];
     cur' = check_single_func_arity(before, after, fid, pd, rd);
   }.cur;
   match err {
@@ -417,5 +401,5 @@ local check_single_func_arity(before: ZirModule, after: ZirModule, fid: FuncId, 
 local fill_zeros(n: int) -> [int] = loop i {
   initial .out: [int] = [];
   while i < n;
-  out' = out.push(ZERO_IDX);
+  out' = out.push(CONSTS[#zeroIdx]);
 }.out;

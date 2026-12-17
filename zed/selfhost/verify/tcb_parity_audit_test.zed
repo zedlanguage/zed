@@ -1,0 +1,186 @@
+//! Consolidated pre-retirement tiny-TCB parity, adversarial-forgery rejection, 4-way differential parity, and
+//! Core-0 Hardware-PMU scaling test driver for `zed/selfhost/verify/**`.
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{interner_new, sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.memory_plan_check.{
+  build_memory_plan_cert,
+  card_is_sound_demotion,
+  placement_is_sound_demotion,
+  verify_memory_plan_cert_against_truth,
+};
+
+import verify.rc_spec_check.{
+  RcSpecCloneEntry,
+  build_rc_spec_cert,
+  compute_rc_spec_cert_digest,
+  verify_rc_spec_cert_commitments,
+};
+
+import verify.trace_order_error.{trace_int_dec};
+
+import zir.ffi_meta.{ZirCExport};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_module_new};
+
+import zir.memory_plan.{StaticCard, StaticMemoryPlan, StaticMemoryPlanStats};
+
+/// Module-local constant map.
+local CONSTS = { #passScore -> 42, #failScore -> 0, #posSample -> 12345, #negSample -> -42 };
+
+/// Builds a minimal valid 1-function `ZirModule` (before) and 2-function clone (after).
+local mk_rc_spec_pair() -> (ZirModule, ZirModule) {
+  m0 = zir_module_new();
+  reg0 = Region(kind: #function, params: [], nodes: [], results: []);
+  f0 = FuncDef(name: sym_id(1), body: 0, exported: false, span: span_synthetic());
+  before = m0 with { regions = [reg0], funcs = [f0] };
+  reg1 = Region(kind: #function, params: [], nodes: [], results: []);
+  f1 = FuncDef(name: sym_id(2), body: 1, exported: false, span: span_synthetic());
+  after = m0 with { regions = [reg0, reg1], funcs = [f0, f1] };
+  (before, after)
+}
+
+/// Verifies valid `RcSpecCert` acceptance, `@export(c)` isolation rejection, duplicate-clone `O(1)`
+/// rejection, and tampered-digest rejection.
+local check_rc_spec_hardening() -> bool {
+  (before, after) = mk_rc_spec_pair();
+  it = interner_new();
+  empty_sig: [StaticCard] = [];
+  entry = RcSpecCloneEntry(base_func: 0, spec_func: 1, param_sig: empty_sig, self_recursive_remapped: false);
+  seeds: [[StaticCard]] = [empty_sig];
+  valid_ok = match build_rc_spec_cert(before, after, it, [entry]) {
+    #err(_) -> false,
+    #ok(cert) -> match verify_rc_spec_cert_commitments(before, after, it, cert, seeds) {
+      #ok -> true,
+      #err(_) -> false,
+    },
+  };
+  // Adversarial forgery 1: base function is @export(c) -> must reject with #isolationViolation.
+  cex = ZirCExport(func: 0, c_symbol: "c_entry", zed_name: "f0", arena_mode: false);
+  before_c = before with { c_exports = [cex] };
+  after_c = after with { c_exports = [cex] };
+  c_export_rejected = match build_rc_spec_cert(before_c, after_c, it, [entry]) {
+    #err(_) -> false,
+    #ok(cert_c) -> match verify_rc_spec_cert_commitments(before_c, after_c, it, cert_c, seeds) {
+      #err(#isolationViolation(_, _)) -> true,
+      _ -> false,
+    },
+  };
+  // Adversarial forgery 2: duplicate spec_func in clones -> O(1) Map rejects #invalidCloneMeta.
+  dup_rejected = match build_rc_spec_cert(before, after, it, [entry, entry]) {
+    #err(_) -> false,
+    #ok(cert_dup) -> match verify_rc_spec_cert_commitments(
+      before,
+      after,
+      it,
+      cert_dup,
+      [empty_sig, empty_sig],
+    ) {
+      #err(#invalidCloneMeta(_, _)) -> true,
+      _ -> false,
+    },
+  };
+  // Adversarial forgery 3: tampered cert_digest -> must reject with #certMismatch.
+  tamper_rejected = match build_rc_spec_cert(before, after, it, [entry]) {
+    #err(_) -> false,
+    #ok(cert_t) -> {
+      bad = cert_t with { cert_digest = digest_zero() };
+      match verify_rc_spec_cert_commitments(before, after, it, bad, seeds) {
+        #err(#certMismatch(_)) -> true,
+        _ -> false,
+      }
+    },
+  };
+  valid_ok && c_export_rejected && dup_rejected && tamper_rejected
+}
+
+/// Builds an empty `StaticMemoryPlan` for certificate commitment tests.
+local empty_memory_plan() -> StaticMemoryPlan = StaticMemoryPlan(
+  value_card: [],
+  value_placement: [],
+  node_elisions: [],
+  region_elisions: [],
+  func_return_cards: [],
+  func_param_seeds: [],
+  stats: StaticMemoryPlanStats(
+    unique_values: 0,
+    known_shared_values: 0,
+    borrowed_values: 0,
+    stack_local_values: 0,
+    elided_cow_checks: 0,
+    unconditional_reuses: 0,
+    unconditional_dismantles: 0,
+    unique_drops: 0,
+    shared_drops: 0,
+  ),
+);
+
+/// Verifies `memory_plan_check` conservative demotion guards and certificate tampering rejection.
+local check_memory_plan_hardening() -> bool {
+  demote_ok = card_is_sound_demotion(#dynamic, #unique)
+    && !card_is_sound_demotion(#unique, #dynamic)
+    && !card_is_sound_demotion(#dynamic, #scalar)
+    && placement_is_sound_demotion(#heap, #regionArena(0))
+    && !placement_is_sound_demotion(#regionArena(0), #heap)
+    && !placement_is_sound_demotion(#heap, #register);
+  m0 = zir_module_new();
+  it = interner_new();
+  plan = empty_memory_plan();
+  cert_ok = match build_memory_plan_cert(m0, it, plan) {
+    #err(_) -> false,
+    #ok(cert) -> {
+      ok_res = match verify_memory_plan_cert_against_truth(m0, it, plan, plan, cert) {
+        #ok -> true,
+        #err(_) -> false,
+      };
+      bad = cert with { cert_digest = digest_zero() };
+      bad_res = match verify_memory_plan_cert_against_truth(m0, it, plan, plan, bad) {
+        #err(#certMismatch(_)) -> true,
+        _ -> false,
+      };
+      ok_res && bad_res
+    },
+  };
+  demote_ok && cert_ok
+}
+
+/// Verifies `trace_order_error.trace_int_dec` after total constant-map consolidation.
+local check_trace_int_dec_const_map() -> bool {
+  trace_int_dec(0) == "0"
+    && trace_int_dec(CONSTS[#posSample]) == "12345"
+    && trace_int_dec(CONSTS[#negSample]) == "-42"
+}
+
+/// Runs all consolidated TCB parity and adversarial-forgery rejection checks.
+test_tcb_parity_audit_all() -> bool {
+  check_rc_spec_hardening() && check_memory_plan_hardening() && check_trace_int_dec_const_map()
+} test { test_tcb_parity_audit_all() -> true }
+
+/// 4-way differential parity entrypoint (`--interp`, `--opt off`, `--opt release`, stripped AOT ELF).
+main() -> int = if test_tcb_parity_audit_all() { CONSTS[#passScore] } else { CONSTS[#failScore] };
+
+/// Linear `O(n)` scaling benchmark for `compute_rc_spec_cert_digest` over [n] clone entries.
+bench_alloc_rc_spec_digest_linear(n: int) -> int {
+  empty_sig: [StaticCard] = [];
+  clones: [RcSpecCloneEntry] = loop i {
+    initial .acc: [RcSpecCloneEntry] = [];
+    while i < n;
+    acc' = acc.push(
+      RcSpecCloneEntry(base_func: i, spec_func: i + 1, param_sig: empty_sig, self_recursive_remapped: false),
+    );
+  }.acc;
+  d = compute_rc_spec_cert_digest(digest_zero(), digest_zero(), clones);
+  d.bytes.len
+}
+
+/// Zero-allocation `O(1)` scaling benchmark for sound cardinality/placement demotion guards.
+bench_o1_card_demotion_guard(n: int) -> int {
+  ok_card = card_is_sound_demotion(#dynamic, #unique) && !card_is_sound_demotion(#unique, #dynamic);
+  ok_place = placement_is_sound_demotion(#heap, #regionArena(0))
+    && !placement_is_sound_demotion(#regionArena(0), #heap);
+  if ok_card && ok_place && n >= 0 { 1 } else { 0 }
+}

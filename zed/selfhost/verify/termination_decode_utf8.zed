@@ -26,83 +26,35 @@ import verify.termination.{OptIntVal};
 
 import verify.termination_zir_arith.{int_fits_i64};
 
-/// Named constant `TU_ASCII_MAX`.
-local TU_ASCII_MAX = 127;
-
-/// Named constant `TU_CONT_MIN`.
-local TU_CONT_MIN = 128;
-
-/// Named constant `TU_CONT_MAX`.
-local TU_CONT_MAX = 191;
-
-/// Named constant `TU_PAYLOAD_MASK`.
-local TU_PAYLOAD_MASK = 63;
-
-/// Named constant `TU_2B_MIN`.
-local TU_2B_MIN = 194;
-
-/// Named constant `TU_2B_MAX`.
-local TU_2B_MAX = 223;
-
-/// Named constant `TU_2B_MASK`.
-local TU_2B_MASK = 31;
-
-/// Named constant `TU_3B_MIN`.
-local TU_3B_MIN = 224;
-
-/// Named constant `TU_3B_MAX`.
-local TU_3B_MAX = 239;
-
-/// Named constant `TU_3B_MASK`.
-local TU_3B_MASK = 15;
-
-/// Named constant `TU_3B_SURR_LEAD`.
-local TU_3B_SURR_LEAD = 237;
-
-/// Named constant `TU_3B_E0_B1_MIN`.
-local TU_3B_E0_B1_MIN = 160;
-
-/// Named constant `TU_3B_ED_B1_MAX`.
-local TU_3B_ED_B1_MAX = 159;
-
-/// Named constant `TU_4B_MIN`.
-local TU_4B_MIN = 240;
-
-/// Named constant `TU_4B_MAX`.
-local TU_4B_MAX = 244;
-
-/// Named constant `TU_4B_MASK`.
-local TU_4B_MASK = 7;
-
-/// Named constant `TU_4B_F0_B1_MIN`.
-local TU_4B_F0_B1_MIN = 144;
-
-/// Named constant `TU_4B_F4_B1_MAX`.
-local TU_4B_F4_B1_MAX = 143;
-
-/// Named constant `TU_4B_LEN`.
-local TU_4B_LEN = 4;
-
-/// Named constant `TU_SHIFT_6`.
-local TU_SHIFT_6 = 6;
-
-/// Named constant `TU_SHIFT_12`.
-local TU_SHIFT_12 = 12;
-
-/// Named constant `TU_SHIFT_18`.
-local TU_SHIFT_18 = 18;
-
-/// Named constant `TU_SURR_LO_MAX`.
-local TU_SURR_LO_MAX = 55295;
-
-/// Named constant `TU_SURR_HI_MIN`.
-local TU_SURR_HI_MIN = 57344;
-
-/// Named constant `TU_SCALAR_MAX`.
-local TU_SCALAR_MAX = 1114111;
-
-/// Named constant `TU_INVALID_TAG_BYTE`.
-local TU_INVALID_TAG_BYTE = 255;
+/// Module-local constant map.
+local CONSTS = {
+  #tuAsciiMax -> 127,
+  #tuContMin -> 128,
+  #tuContMax -> 191,
+  #tuPayloadMask -> 63,
+  #tu2bMin -> 194,
+  #tu2bMax -> 223,
+  #tu2bMask -> 31,
+  #tu3bMin -> 224,
+  #tu3bMax -> 239,
+  #tu3bMask -> 15,
+  #tu3bSurrLead -> 237,
+  #tu3bE0B1Min -> 160,
+  #tu3bEdB1Max -> 159,
+  #tu4bMin -> 240,
+  #tu4bMax -> 244,
+  #tu4bMask -> 7,
+  #tu4bF0B1Min -> 144,
+  #tu4bF4B1Max -> 143,
+  #tu4bLen -> 4,
+  #tuShift6 -> 6,
+  #tuShift12 -> 12,
+  #tuShift18 -> 18,
+  #tuSurrLoMax -> 55295,
+  #tuSurrHiMin -> 57344,
+  #tuScalarMax -> 1114111,
+  #tuInvalidTagByte -> 255,
+};
 
 /// Decoded boolean value paired with the advanced [Reader].
 ///
@@ -156,7 +108,7 @@ local type DecodeUtf8Res = #ok(Utf8String) | #invalid;
 ///
 /// ## Returns
 /// `true` when `128 <= b <= 191`.
-local is_utf8_cont(b: int) -> bool = b >= TU_CONT_MIN && b <= TU_CONT_MAX;
+local is_utf8_cont(b: int) -> bool = b >= CONSTS[#tuContMin] && b <= CONSTS[#tuContMax];
 
 /// Converts a high Unicode scalar value in `U+E000..=U+10FFFF` (`57344..=1114111`) to a single-codepoint
 /// `Utf8String`.
@@ -169,7 +121,9 @@ local is_utf8_cont(b: int) -> bool = b >= TU_CONT_MIN && b <= TU_CONT_MAX;
 /// ## Returns
 /// One-codepoint string when in `57344..=1114111`, otherwise `""`.
 local cp_high_to_str(cp: int) -> Utf8String {
-  if cp >= TU_SURR_HI_MIN && cp <= TU_SCALAR_MAX { from_codepoint(cp) } else { "" }
+  if cp >= 57344 && cp <= 1114111 && cp >= CONSTS[#tuSurrHiMin] && cp <= CONSTS[#tuScalarMax] {
+    from_codepoint(cp)
+  } else { "" }
 }
 
 /// Converts any valid Unicode scalar value (`0..=55295` or `57344..=1114111`) to a single-codepoint
@@ -181,7 +135,7 @@ local cp_high_to_str(cp: int) -> Utf8String {
 /// ## Returns
 /// Single-codepoint UTF-8 string.
 local cp_to_str(cp: int) -> Utf8String {
-  if cp >= 0 && cp <= TU_SURR_LO_MAX { from_codepoint(cp) } else { cp_high_to_str(cp) }
+  if cp >= 0 && cp <= 55295 && cp <= CONSTS[#tuSurrLoMax] { from_codepoint(cp) } else { cp_high_to_str(cp) }
 }
 
 /// Decodes a 2-byte UTF-8 sequence starting at [pos] (`b0` in `0xC2..=0xDF`).
@@ -197,7 +151,7 @@ local step_utf8_2(bytes: [int], pos: int, b0: int) -> Utf8Step {
   if pos + 1 >= bytes.len { Utf8Step(ok: false, cp: 0, next_pos: pos) } else {
     b1 = get_int(bytes, pos + 1, -1);
     if is_utf8_cont(b1) {
-      cp = shl(bitAnd(b0, TU_2B_MASK), TU_SHIFT_6) + bitAnd(b1, TU_PAYLOAD_MASK);
+      cp = shl(bitAnd(b0, CONSTS[#tu2bMask]), CONSTS[#tuShift6]) + bitAnd(b1, CONSTS[#tuPayloadMask]);
       Utf8Step(ok: true, cp:, next_pos: pos + 2)
     } else { Utf8Step(ok: false, cp: 0, next_pos: pos) }
   }
@@ -218,13 +172,14 @@ local step_utf8_3(bytes: [int], pos: int, b0: int) -> Utf8Step {
     b1 = get_int(bytes, pos + 1, -1);
     b2 = get_int(bytes, pos + 2, -1);
     // Enforce RFC 3629 first-continuation range for `0xE0` (overlong) and `0xED` (surrogates).
-    b1_ok = if b0 == TU_3B_MIN { b1 >= TU_3B_E0_B1_MIN && b1 <= TU_CONT_MAX } else if b0 == TU_3B_SURR_LEAD {
-      b1 >= TU_CONT_MIN && b1 <= TU_3B_ED_B1_MAX
-    } else { is_utf8_cont(b1) };
+    b1_ok = if b0 == CONSTS[#tu3bMin] { b1 >= CONSTS[#tu3bE0B1Min] && b1 <= CONSTS[#tuContMax] } else if b0
+      == CONSTS[#tu3bSurrLead] { b1 >= CONSTS[#tuContMin] && b1 <= CONSTS[#tu3bEdB1Max] } else {
+      is_utf8_cont(b1)
+    };
     if b1_ok && is_utf8_cont(b2) {
-      cp = shl(bitAnd(b0, TU_3B_MASK), TU_SHIFT_12)
-        + shl(bitAnd(b1, TU_PAYLOAD_MASK), TU_SHIFT_6)
-        + bitAnd(b2, TU_PAYLOAD_MASK);
+      cp = shl(bitAnd(b0, CONSTS[#tu3bMask]), CONSTS[#tuShift12])
+        + shl(bitAnd(b1, CONSTS[#tuPayloadMask]), CONSTS[#tuShift6])
+        + bitAnd(b2, CONSTS[#tuPayloadMask]);
       Utf8Step(ok: true, cp:, next_pos: pos + 3)
     } else { Utf8Step(ok: false, cp: 0, next_pos: pos) }
   }
@@ -246,15 +201,16 @@ local step_utf8_4(bytes: [int], pos: int, b0: int) -> Utf8Step {
     b2 = get_int(bytes, pos + 2, -1);
     b3 = get_int(bytes, pos + 3, -1);
     // Enforce RFC 3629 first-continuation bounds for `0xF0` (>= U+10000) and `0xF4` (<= U+10FFFF).
-    b1_ok = if b0 == TU_4B_MIN { b1 >= TU_4B_F0_B1_MIN && b1 <= TU_CONT_MAX } else if b0 == TU_4B_MAX {
-      b1 >= TU_CONT_MIN && b1 <= TU_4B_F4_B1_MAX
-    } else { is_utf8_cont(b1) };
+    b1_ok = if b0 == CONSTS[#tu4bMin] { b1 >= CONSTS[#tu4bF0B1Min] && b1 <= CONSTS[#tuContMax] } else if b0
+      == CONSTS[#tu4bMax] { b1 >= CONSTS[#tuContMin] && b1 <= CONSTS[#tu4bF4B1Max] } else {
+      is_utf8_cont(b1)
+    };
     if b1_ok && is_utf8_cont(b2) && is_utf8_cont(b3) {
-      cp = shl(bitAnd(b0, TU_4B_MASK), TU_SHIFT_18)
-        + shl(bitAnd(b1, TU_PAYLOAD_MASK), TU_SHIFT_12)
-        + shl(bitAnd(b2, TU_PAYLOAD_MASK), TU_SHIFT_6)
-        + bitAnd(b3, TU_PAYLOAD_MASK);
-      Utf8Step(ok: true, cp:, next_pos: pos + TU_4B_LEN)
+      cp = shl(bitAnd(b0, CONSTS[#tu4bMask]), CONSTS[#tuShift18])
+        + shl(bitAnd(b1, CONSTS[#tuPayloadMask]), CONSTS[#tuShift12])
+        + shl(bitAnd(b2, CONSTS[#tuPayloadMask]), CONSTS[#tuShift6])
+        + bitAnd(b3, CONSTS[#tuPayloadMask]);
+      Utf8Step(ok: true, cp:, next_pos: pos + CONSTS[#tu4bLen])
     } else { Utf8Step(ok: false, cp: 0, next_pos: pos) }
   }
 }
@@ -273,11 +229,11 @@ local decode_utf8_bytes(bytes: [int]) -> DecodeUtf8Res {
     initial .ok = true;
     while pos < bytes.len && ok;
     b0 = get_int(bytes, pos, -1);
-    if b0 >= 0 && b0 <= TU_ASCII_MAX {
+    if b0 >= 0 && b0 <= CONSTS[#tuAsciiMax] {
       // Single-byte ASCII scalar `U+0000..=U+007F`.
       out' = out ++ cp_to_str(b0);
       pos' = pos + 1;
-    } else if b0 >= TU_2B_MIN && b0 <= TU_2B_MAX {
+    } else if b0 >= CONSTS[#tu2bMin] && b0 <= CONSTS[#tu2bMax] {
       s = step_utf8_2(bytes, pos, b0);
       if s.ok {
         out' = out ++ cp_to_str(s.cp);
@@ -285,7 +241,7 @@ local decode_utf8_bytes(bytes: [int]) -> DecodeUtf8Res {
       } else {
         ok' = false;
       };
-    } else if b0 >= TU_3B_MIN && b0 <= TU_3B_MAX {
+    } else if b0 >= CONSTS[#tu3bMin] && b0 <= CONSTS[#tu3bMax] {
       s = step_utf8_3(bytes, pos, b0);
       if s.ok {
         out' = out ++ cp_to_str(s.cp);
@@ -293,7 +249,7 @@ local decode_utf8_bytes(bytes: [int]) -> DecodeUtf8Res {
       } else {
         ok' = false;
       };
-    } else if b0 >= TU_4B_MIN && b0 <= TU_4B_MAX {
+    } else if b0 >= CONSTS[#tu4bMin] && b0 <= CONSTS[#tu4bMax] {
       s = step_utf8_4(bytes, pos, b0);
       if s.ok {
         out' = out ++ cp_to_str(s.cp);
@@ -346,7 +302,7 @@ read_str(r: Reader) -> ReadTermStrRes {
       #err(e) -> #err(e),
       #ok(tb) -> match decode_utf8_bytes(tb.bytes) {
         #ok(text) -> #ok(ReadTermStr(text:, reader: tb.reader)),
-        #invalid -> #err(#invalidTag(offset, TU_INVALID_TAG_BYTE)),
+        #invalid -> #err(#invalidTag(offset, CONSTS[#tuInvalidTagByte])),
       },
     },
   }

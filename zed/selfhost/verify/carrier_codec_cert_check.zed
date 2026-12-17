@@ -36,14 +36,8 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{PrimOp};
 
-/// Minimum number of stages required in a fused carrier/codec pipeline (`2`).
-local MIN_FUSION_STAGES = 2;
-
-/// Sentinel value indicating no upstream/downstream stage or value edge (`-1`).
-local NO_LINK = -1;
-
-/// Maximum carrier allocation nodes permitted in post-ZIR for a `#materialize` terminal (`1`).
-local MAX_MATERIALIZE_ALLOCS = 1;
+/// Module-local constant map.
+local CONSTS = { #minFusionStages -> 2, #noLink -> -1, #maxMaterializeAllocs -> 1 };
 
 /// Internal pass/fail check result before wrapping into [CarrierCodecVerdict].
 type CertStepRes = #ok | #err(CarrierCodecCertError);
@@ -138,7 +132,7 @@ local verify_isolation(
   match pre_chk {
     #err(e) -> #err(e),
     #ok -> {
-      post_body = match post_mod.funcs[cert.func_id] { #outOfBounds -> NO_LINK, fd -> fd.body };
+      post_body = match post_mod.funcs[cert.func_id] { #outOfBounds -> CONSTS[#noLink], fd -> fd.body };
       if post_body < 0 || post_body >= post_mod.regions.len { #err(#invalidNodeOrValueRef(post_body)) } else {
         post_nodes: [NodeId] = match post_mod.regions[post_body] { #outOfBounds -> [], r -> r.nodes };
         scan_region_for_ports(post_mod, post_nodes)
@@ -151,7 +145,7 @@ local verify_isolation(
 local scan_region_for_ports(m: ZirModule, nids: [NodeId]) -> CertStepRes = loop i {
   initial .res: CertStepRes = #ok;
   while i < nids.len && match res { #ok -> true, #err(_) -> false };
-  nid = nids[i] else #outOfBounds -> NO_LINK;
+  nid = nids[i] else #outOfBounds -> CONSTS[#noLink];
   res' = if nid < 0 || nid >= m.nodes.len { #err(#invalidNodeOrValueRef(nid)) } else {
     match m.nodes[nid] {
       #outOfBounds -> #err(#invalidNodeOrValueRef(nid)),
@@ -164,11 +158,11 @@ local scan_region_for_ports(m: ZirModule, nids: [NodeId]) -> CertStepRes = loop 
 local verify_stage_chain(pre_mod: ZirModule, cert: CarrierCodecFusionCert) -> #ok([bool])
   | #err(CarrierCodecCertError) {
   n_stages = cert.stages.len;
-  if n_stages < MIN_FUSION_STAGES { #err(#emptyOrTrivialChain(n_stages)) } else {
+  if n_stages < CONSTS[#minFusionStages] { #err(#emptyOrTrivialChain(n_stages)) } else {
     res = loop i {
       initial .seen = fill_bools(n_stages, false);
       initial .chain_nodes = fill_bools(pre_mod.nodes.len, false);
-      initial .prev_out = NO_LINK;
+      initial .prev_out = CONSTS[#noLink];
       initial .err: CertStepRes = #ok;
       while i < n_stages && match err { #ok -> true, #err(_) -> false };
       match cert.stages[i] {
@@ -177,7 +171,7 @@ local verify_stage_chain(pre_mod: ZirModule, cert: CarrierCodecFusionCert) -> #o
         },
         st -> {
           sid = st.stage_id;
-          expected_next = if i + 1 < n_stages then i + 1 else NO_LINK;
+          expected_next = if i + 1 < n_stages then i + 1 else CONSTS[#noLink];
           if sid < 0 || sid >= n_stages || get_bool(seen, sid, false) {
             err' = #err(#duplicateStageId(sid));
           } else if st.next_stage != expected_next {
@@ -185,7 +179,7 @@ local verify_stage_chain(pre_mod: ZirModule, cert: CarrierCodecFusionCert) -> #o
           } else if st.pre_node < 0 || st.pre_node >= pre_mod.nodes.len {
             err' = #err(#invalidNodeOrValueRef(st.pre_node));
           } else {
-            nd_reg = match pre_mod.nodes[st.pre_node] { #outOfBounds -> NO_LINK, nd -> nd.region };
+            nd_reg = match pre_mod.nodes[st.pre_node] { #outOfBounds -> CONSTS[#noLink], nd -> nd.region };
             if nd_reg != cert.region_id {
               err' = #err(#invalidNodeOrValueRef(st.pre_node));
             } else if i > 0 && st.in_edge != prev_out {
@@ -262,11 +256,11 @@ local verify_elided_buffers_non_escaping(
     initial .mask = fill_bools(nv, false);
     initial .err: CertStepRes = #ok;
     while i < cert.elided_buffers.len && match err { #ok -> true, #err(_) -> false };
-    vid = cert.elided_buffers[i] else #outOfBounds -> NO_LINK;
+    vid = cert.elided_buffers[i] else #outOfBounds -> CONSTS[#noLink];
     if vid < 0 || vid >= nv {
       err' = #err(#invalidNodeOrValueRef(vid));
     } else {
-      vreg = match pre_mod.values[vid] { #outOfBounds -> NO_LINK, vd -> vd.region };
+      vreg = match pre_mod.values[vid] { #outOfBounds -> CONSTS[#noLink], vd -> vd.region };
       if vreg != cert.region_id {
         err' = #err(#bufferEscapes(vid, "elided buffer not defined in fused region"));
       } else {
@@ -282,7 +276,7 @@ local verify_elided_buffers_non_escaping(
       esc_res = loop i {
         initial .st: CertStepRes = #ok;
         while i < r_res.len && match st { #ok -> true, #err(_) -> false };
-        rv = r_res[i] else #outOfBounds -> NO_LINK;
+        rv = r_res[i] else #outOfBounds -> CONSTS[#noLink];
         st' = if get_bool(mk.mask, rv, false) {
           #err(#bufferEscapes(rv, "elided buffer escapes region results"))
         } else { #ok };
@@ -313,7 +307,7 @@ local scan_pre_nodes_for_buffer_escape(
       initial .u = uses;
       initial .ok: CertStepRes = #ok;
       while k < ins.len && match ok { #ok -> true, #err(_) -> false };
-      v = ins[k] else #outOfBounds -> NO_LINK;
+      v = ins[k] else #outOfBounds -> CONSTS[#noLink];
       if get_bool(elided_mask, v, false) {
         if !in_chain {
           ok' = #err(#bufferEscapes(v, "elided buffer used outside fused chain"));
@@ -340,14 +334,14 @@ local verify_post_alloc_absence(post_mod: ZirModule, cert: CarrierCodecFusionCer
       #outOfBounds -> false,
       st -> stage_allows_terminal_alloc(st.op_kind),
     };
-    max_allocs = if allow_term then MAX_MATERIALIZE_ALLOCS else 0;
-    post_body = match post_mod.funcs[cert.func_id] { #outOfBounds -> NO_LINK, fd -> fd.body };
+    max_allocs = if allow_term then CONSTS[#maxMaterializeAllocs] else 0;
+    post_body = match post_mod.funcs[cert.func_id] { #outOfBounds -> CONSTS[#noLink], fd -> fd.body };
     post_nodes: [NodeId] = match post_mod.regions[post_body] { #outOfBounds -> [], r -> r.nodes };
     loop i {
       initial .allocs = 0;
       initial .st: CertStepRes = #ok;
       while i < post_nodes.len && match st { #ok -> true, #err(_) -> false };
-      nid = post_nodes[i] else #outOfBounds -> NO_LINK;
+      nid = post_nodes[i] else #outOfBounds -> CONSTS[#noLink];
       is_alloc = match post_mod.nodes[nid] {
         #outOfBounds -> false,
         nd -> match nd.kind { #prim(op) -> is_carrier_alloc_prim(op), _ -> false },

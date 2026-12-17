@@ -20,11 +20,8 @@ import verify.fptaylor.dyadic_iv.{DyadicInterval, dyadic_iv_inflate, dyadic_iv_i
 
 import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64_range, rat_iv_inflate, rat_iv_new};
 
-/// Named constant `PASS_SCORE` returned by [main] when every enclosure invariant holds.
-local PASS_SCORE = 100;
-
-/// Named constant `WIDE_SHIFT_BITS` used to construct a denominator exceeding the 64-bit tightening cap.
-local WIDE_SHIFT_BITS = 120;
+/// Module-local constant map.
+local CONSTS = { #passScore -> 100, #wideShiftBits -> 120 };
 
 /// Verifies `rat_iv_inflate` preserves `[lo, hi]` enclosure across negative, zero, positive, and wide radii.
 ///
@@ -50,7 +47,7 @@ check_rat_iv_inflate() -> bool {
   lo = rat_new_zed(1, 7) else #divByZero -> rat_zero();
   hi = rat_new_zed(2, 7) else #divByZero -> rat_zero();
   w_base = match rat_iv_new(lo, hi) { #some(v) -> v, #none -> RatInterval(lo: rat_zero(), hi: rat_zero()) };
-  big_den = safe_shl(1, WIDE_SHIFT_BITS) + 3;
+  big_den = safe_shl(1, CONSTS[#wideShiftBits]) + 3;
   wide_r = rat_new_zed(1, big_den) else #divByZero -> rat_zero();
   wide_neg = rat_neg(wide_r);
   w_out = rat_iv_inflate(w_base, wide_neg);
@@ -83,8 +80,8 @@ check_dyadic_iv_inflate() -> bool {
   ok_neg && ok_zero && ok_pos && ok_ovf
 }
 
-/// 4-way differential parity entrypoint returning [PASS_SCORE] when all inflation invariants hold.
+/// 4-way differential parity entrypoint returning `PASS_SCORE` when all inflation invariants hold.
 ///
 /// ## Returns
 /// `100` on pass, `0` on failure.
-main() -> int = if check_rat_iv_inflate() && check_dyadic_iv_inflate() then PASS_SCORE else 0;
+main() -> int = if check_rat_iv_inflate() && check_dyadic_iv_inflate() then CONSTS[#passScore] else 0;

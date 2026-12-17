@@ -35,17 +35,8 @@ import zir.arr.{get_int};
 /// Binary wire kind tag for [InlineCert] (`ZEDVCERT`, version 1, kind 13).
 kind_inline_cert() -> int = 13;
 
-/// Minimum encoded bytes per [InlineSiteCert] entry.
-local MIN_SITE_BYTES = 15;
-
-/// Minimum encoded bytes per pair entry.
-local MIN_PAIR_BYTES = 2;
-
-/// Boolean tag for `false`.
-local TAG_FALSE = 0;
-
-/// Boolean tag for `true`.
-local TAG_TRUE = 1;
+/// Module-local constant map.
+local CONSTS = { #minSiteBytes -> 15, #minPairBytes -> 2, #tagFalse -> 0, #tagTrue -> 1 };
 
 /// Decoded [InlineCert] result.
 type DecodeInlineCertRes = #ok(InlineCert) | #err(CertError);
@@ -82,8 +73,8 @@ type ReadPairListRes = #ok(ReadPairList) | #err(CertError);
 
 /// Encodes an optional int into [w].
 local write_opt_int(w: Writer, v: #none | #some(int)) -> Writer = match v {
-  #none -> writer_tag(w, TAG_FALSE),
-  #some(x) -> writer_uvarint(writer_tag(w, TAG_TRUE), x),
+  #none -> writer_tag(w, CONSTS[#tagFalse]),
+  #some(x) -> writer_uvarint(writer_tag(w, CONSTS[#tagTrue]), x),
 };
 
 /// Encodes a list of u32 IDs into [w].
@@ -115,12 +106,12 @@ local write_inline_site(w: Writer, s: InlineSiteCert) -> Writer {
     s.caller_region,
   );
   w2 = writer_tag(
-    writer_tag(w1, if s.caller_cryptosafe then TAG_TRUE else TAG_FALSE),
-    if s.callee_cryptosafe then TAG_TRUE else TAG_FALSE,
+    writer_tag(w1, if s.caller_cryptosafe then CONSTS[#tagTrue] else CONSTS[#tagFalse]),
+    if s.callee_cryptosafe then CONSTS[#tagTrue] else CONSTS[#tagFalse],
   );
   w3 = writer_tag(
     write_opt_int(write_opt_int(w2, s.caller_fuel), s.callee_fuel),
-    if s.callee_noinline then TAG_TRUE else TAG_FALSE,
+    if s.callee_noinline then CONSTS[#tagTrue] else CONSTS[#tagFalse],
   );
   w4 = write_id_list(write_id_list(write_id_list(w3, s.arg_values), s.return_values), s.spliced_nodes);
   w5 = write_pair_list(write_pair_list(w4, s.value_map), s.region_map);
@@ -147,8 +138,10 @@ local read_bool(r: Reader) -> ReadBoolRes {
   off = reader_offset(r);
   match reader_byte(r) {
     #err(e) -> #err(e),
-    #ok(b) -> if b.val == TAG_FALSE { #ok(ReadBool(val: false, reader: b.reader)) } else if b.val
-      == TAG_TRUE { #ok(ReadBool(val: true, reader: b.reader)) } else { #err(#invalidTag(off, b.val)) },
+    #ok(b) -> if b.val == CONSTS[#tagFalse] { #ok(ReadBool(val: false, reader: b.reader)) } else if b.val
+      == CONSTS[#tagTrue] { #ok(ReadBool(val: true, reader: b.reader)) } else {
+      #err(#invalidTag(off, b.val))
+    },
   }
 }
 
@@ -157,8 +150,8 @@ local read_opt_int(r: Reader) -> ReadOptIntRes {
   off = reader_offset(r);
   match reader_byte(r) {
     #err(e) -> #err(e),
-    #ok(b) -> if b.val == TAG_FALSE { #ok(ReadOptInt(val: #none, reader: b.reader)) } else if b.val
-      == TAG_TRUE {
+    #ok(b) -> if b.val == CONSTS[#tagFalse] { #ok(ReadOptInt(val: #none, reader: b.reader)) } else if b.val
+      == CONSTS[#tagTrue] {
       match reader_uvarint(b.reader) {
         #err(e) -> #err(e),
         #ok(v) -> #ok(ReadOptInt(val: #some(v.val), reader: v.reader)),
@@ -197,7 +190,7 @@ local read_id_list(r: Reader) -> ReadIntListRes = match reader_count(r) {
 };
 
 /// Decodes a length-prefixed list of `(u32, u32)` pairs from [r].
-local read_pair_list(r: Reader) -> ReadPairListRes = match reader_count_min(r, MIN_PAIR_BYTES) {
+local read_pair_list(r: Reader) -> ReadPairListRes = match reader_count_min(r, CONSTS[#minPairBytes]) {
   #err(e) -> #err(e),
   #ok(cnt) -> {
     st = loop i {
@@ -332,7 +325,7 @@ decode_inline_cert(bytes: [int]) -> DecodeInlineCertRes = match reader_header(
         #err(e) -> #err(e),
         #ok(gn) -> match reader_uvarint(gn.reader) {
           #err(e) -> #err(e),
-          #ok(gd) -> match reader_count_min(gd.reader, MIN_SITE_BYTES) {
+          #ok(gd) -> match reader_count_min(gd.reader, CONSTS[#minSiteBytes]) {
             #err(e) -> #err(e),
             #ok(sc) -> {
               st = loop i {

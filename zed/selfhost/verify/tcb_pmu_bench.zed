@@ -1,0 +1,86 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling & 4-way differential parity benchmark driver for
+//! `zed/selfhost/verify/**`.
+
+import verify.map_fuse_check.{
+  MapFuseCert,
+  hash_map_fuse_cert,
+  injectivity_tag,
+  is_assoc_comm_op,
+  is_idempotent_op,
+  law_tag,
+  test_map_fuse_check,
+  verify_injectivity,
+  verify_map_fuse_cert,
+};
+
+/// Module-local constant map.
+local CONSTS = { #passScore -> 42, #failScore -> 0, #beforeDigest -> 1001, #afterDigest -> 2002 };
+
+/// Builds a valid `MapFuseCert` for caller [cid] with its canonical hash stamped.
+local mk_valid_map_fuse_cert(cid: int) -> MapFuseCert {
+  base = {
+    before_digest: CONSTS[#beforeDigest],
+    after_digest: CONSTS[#afterDigest],
+    caller_func_id: cid,
+    fuse_law: #m2aInjectiveStream,
+    injectivity: #affineInt,
+    red_op: #add,
+    is_value_stream: false,
+    has_remove_op: false,
+    max_inserts_per_iter: 1,
+    is_cryptosafe: false,
+    is_memoized: false,
+    escapes_region: false,
+    before_allocs: 2,
+    after_allocs: 0,
+    cert_hash: 0,
+  };
+  h = hash_map_fuse_cert(base);
+  base with { cert_hash = h }
+}
+
+/// Verifies `map_fuse_check` positive acceptance and fail-closed adversarial forgery rejections.
+test_tcb_map_fuse_parity() -> bool {
+  c_ok = mk_valid_map_fuse_cert(7);
+  ok_res = verify_map_fuse_cert(c_ok, CONSTS[#beforeDigest], CONSTS[#afterDigest]) == #ok;
+  bad_hash = verify_map_fuse_cert(c_ok with { cert_hash = 0 }, CONSTS[#beforeDigest], CONSTS[#afterDigest])
+    == #badHash;
+  c_crypto = c_ok with { is_cryptosafe = true };
+  c_crypto_h = c_crypto with { cert_hash = hash_map_fuse_cert(c_crypto) };
+  bad_crypto = verify_map_fuse_cert(c_crypto_h, CONSTS[#beforeDigest], CONSTS[#afterDigest]) == #cryptosafe;
+  c_esc = c_ok with { escapes_region = true };
+  c_esc_h = c_esc with { cert_hash = hash_map_fuse_cert(c_esc) };
+  bad_esc = verify_map_fuse_cert(c_esc_h, CONSTS[#beforeDigest], CONSTS[#afterDigest]) == #escapes;
+  test_map_fuse_check() && ok_res && bad_hash && bad_crypto && bad_esc
+} test { test_tcb_map_fuse_parity() -> true }
+
+/// 4-way differential parity entrypoint (`--interp`, `--opt off`, `--opt release`, stripped AOT ELF).
+main() -> int = if test_tcb_map_fuse_parity() { CONSTS[#passScore] } else { CONSTS[#failScore] };
+
+/// Linear `O(n)` scaling benchmark verifying [n] `MapFuseCert` instances (`1x -> 8x <= 9.0x`).
+bench_alloc_map_fuse_verify_linear(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    c = mk_valid_map_fuse_cert(i);
+    ok = verify_map_fuse_cert(c, CONSTS[#beforeDigest], CONSTS[#afterDigest]) == #ok;
+    acc' = acc + if ok { 1 } else { 0 };
+  }.acc
+}
+
+/// Zero-allocation `O(1)` scaling benchmark for algebraic fusion tag/predicate guards (`<= 1.5x`, `0 B`).
+bench_o1_map_fuse_tag_guard(n: int) -> int {
+  t = law_tag(#m2cFusedPipeline) + injectivity_tag(#affineInt);
+  ok = verify_injectivity(#affineInt, 1) && is_idempotent_op(#min) && is_assoc_comm_op(#add);
+  if ok && n >= 0 { t } else { 0 }
+}
+
+/// Zero-allocation `ExpectZero` `O(n)` benchmark verifying [n] tag/predicate checks with `0 B` heap.
+bench_zero_map_fuse_tags(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    t = law_tag(#m1PointQuery) + injectivity_tag(#disjointBranches);
+    acc' = acc + t;
+  }.acc
+}

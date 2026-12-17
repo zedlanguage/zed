@@ -10,14 +10,8 @@ import verify.proof_replay.text_util.{parse_lower_digest, split_by_byte};
 
 import verify.proof_replay.types.{ProofPinLine, ReplayError, ZedProofArtifact, max_pin_package_bytes};
 
-/// Lowest printable non-space ASCII byte (`!`).
-local ASCII_PRINTABLE_MIN = 33;
-
-/// Highest printable ASCII byte (`~`).
-local ASCII_PRINTABLE_MAX = 126;
-
-/// ASCII line-feed byte (`\n`).
-local ASCII_LF = 10;
+/// Module-local constant map.
+local CONSTS = { #asciiPrintableMin -> 33, #asciiPrintableMax -> 126, #asciiLf -> 10 };
 
 /// Validates a package identifier for `zed.pins` (`1..=256` printable non-whitespace ASCII).
 ///
@@ -34,7 +28,7 @@ local validate_package_name(pkg: Utf8String) -> #ok | #err(ReplayError) {
       initial valid = true;
       while i < pkg.byte_len && valid;
       b = pkg.byte_at(i) else #outOfBounds -> 0;
-      if b < ASCII_PRINTABLE_MIN || b > ASCII_PRINTABLE_MAX {
+      if b < CONSTS[#asciiPrintableMin] || b > CONSTS[#asciiPrintableMax] {
         valid' = false;
       };
       valid'
@@ -67,7 +61,7 @@ format_proof_pin(digest: Digest, package: Utf8String) -> #ok(Utf8String)
 parse_proof_pin(line: Utf8String) -> #ok(ProofPinLine) | #err(ReplayError) {
   // Strip at most one trailing LF without masking spaces or CR.
   n = line.byte_len;
-  trimmed = if n > 0 && (line.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_LF {
+  trimmed = if n > 0 && (line.byte_at(n - 1) else #outOfBounds -> 0) == CONSTS[#asciiLf] {
     line.slice(0, n - 1)
   } else { line };
   parts = split_by_byte(trimmed, 32);

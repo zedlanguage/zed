@@ -25,29 +25,17 @@ import num.rat.{Rat, rat_abs, rat_add, rat_mul, rat_neg, rat_one, rat_sub, rat_z
 
 import verify.codec_int.{rat_cmp_int, rat_floor_zed, rat_from_zed, rat_new_zed};
 
-/// Named constant `TRIG_MACHIN_DEN_A`.
-local TRIG_MACHIN_DEN_A = 5;
-
-/// Named constant `TRIG_MACHIN_TERMS_A`.
-local TRIG_MACHIN_TERMS_A = 14;
-
-/// Named constant `TRIG_MACHIN_DEN_B`.
-local TRIG_MACHIN_DEN_B = 239;
-
-/// Named constant `TRIG_MACHIN_TERMS_B`.
-local TRIG_MACHIN_TERMS_B = 6;
-
-/// Named constant `TRIG_MACHIN_COEFF_A`.
-local TRIG_MACHIN_COEFF_A = 16;
-
-/// Named constant `TRIG_MACHIN_COEFF_B`.
-local TRIG_MACHIN_COEFF_B = 4;
-
-/// Named constant `TRIG_SERIES_TERMS`.
-local TRIG_SERIES_TERMS = 12;
-
-/// Named constant `TRIG_RED_MID_MAX`.
-local TRIG_RED_MID_MAX = 4;
+/// Module-local constant map.
+local CONSTS = {
+  #trigMachinDenA -> 5,
+  #trigMachinTermsA -> 14,
+  #trigMachinDenB -> 239,
+  #trigMachinTermsB -> 6,
+  #trigMachinCoeffA -> 16,
+  #trigMachinCoeffB -> 4,
+  #trigSeriesTerms -> 12,
+  #trigRedMidMax -> 4,
+};
 
 /// Pair of proved rational enclosures for $(\sin(t), \cos(t))$ at a reduced point $t$.
 ///
@@ -90,11 +78,11 @@ atan_recip_int(d: int, terms: int) -> RatInterval {
 /// ## Returns
 /// Tight outward-rounded [RatInterval] enclosing $\pi$.
 pi_interval() -> RatInterval {
-  a = atan_recip_int(TRIG_MACHIN_DEN_A, TRIG_MACHIN_TERMS_A);
-  b = atan_recip_int(TRIG_MACHIN_DEN_B, TRIG_MACHIN_TERMS_B);
+  a = atan_recip_int(CONSTS[#trigMachinDenA], CONSTS[#trigMachinTermsA]);
+  b = atan_recip_int(CONSTS[#trigMachinDenB], CONSTS[#trigMachinTermsB]);
   rat_iv_sub(
-    rat_iv_mul(rat_iv_from_i64(TRIG_MACHIN_COEFF_A), a),
-    rat_iv_mul(rat_iv_from_i64(TRIG_MACHIN_COEFF_B), b),
+    rat_iv_mul(rat_iv_from_i64(CONSTS[#trigMachinCoeffA]), a),
+    rat_iv_mul(rat_iv_from_i64(CONSTS[#trigMachinCoeffB]), b),
   )
 }
 
@@ -117,7 +105,7 @@ sin_cos_small_point(t: Rat) -> SinCosPair {
     initial .cos_sum = rat_zero();
     initial .sin_term = t;
     initial .cos_term = rat_one();
-    while k < TRIG_SERIES_TERMS;
+    while k < CONSTS[#trigSeriesTerms];
     if bitAnd(k, 1) == 0 {
       sin_sum' = rat_add(sin_sum, sin_term);
       cos_sum' = rat_add(cos_sum, cos_term);
@@ -175,9 +163,8 @@ trig_interval(iv: RatInterval, is_sin: bool) -> RatInterval {
     red_mid = rat_iv_midpoint(red);
     red_half_w = rat_mul(rat_sub(red.hi, red.lo), rat_inv_pow2(1));
     total_r = rat_add(half_w, red_half_w);
-    if rat_cmp_int(total_r, two) >= 0 || rat_cmp_int(rat_abs(red_mid), rat_from_zed(TRIG_RED_MID_MAX)) > 0 {
-      unit
-    } else {
+    if rat_cmp_int(total_r, two) >= 0
+      || rat_cmp_int(rat_abs(red_mid), rat_from_zed(CONSTS[#trigRedMidMax])) > 0 { unit } else {
       // Combine point evaluation at `red_mid`, linear slope term, and `0.5 * total_r^2` remainder.
       sc = sin_cos_small_point(red_mid);
       val_mid = if is_sin then sc.sin_iv else sc.cos_iv;

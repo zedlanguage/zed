@@ -32,14 +32,8 @@ import zir.validate.{validate_module};
 /// Domain-separation version tag for [HoistCert] BLAKE3 commitments.
 hoist_cert_hash_tag() -> Utf8String = "zed.verify.hoist_cert.v1";
 
-/// Kind tag for `#initOnce` hoist steps.
-local TAG_INIT_ONCE = 0;
-
-/// Kind tag for `#loopInvariant` hoist steps.
-local TAG_LOOP_INVARIANT = 1;
-
-/// Sentinel invalid index for out-of-bounds guards.
-local INVALID_ID = -1;
+/// Module-local constant map.
+local CONSTS = { #tagInitOnce -> 0, #tagLoopInvariant -> 1, #invalidId -> -1 };
 
 /// Hoisting strategy recorded in one [HoistStepCert].
 type HoistStepKind = #initOnce | #loopInvariant(int, bool);
@@ -107,9 +101,9 @@ compute_hoist_cert_digest(
   discharged_fallible_nodes: [NodeId],
 ) -> Digest {
   def_step = HoistStepCert(
-    node: INVALID_ID,
-    from_region: INVALID_ID,
-    to_region: INVALID_ID,
+    node: CONSTS[#invalidId],
+    from_region: CONSTS[#invalidId],
+    to_region: CONSTS[#invalidId],
     from_depth: 0,
     to_depth: 0,
     kind: #initOnce,
@@ -129,8 +123,8 @@ compute_hoist_cert_digest(
       .write_u64(s.from_depth)
       .write_u64(s.to_depth);
     hb = match s.kind {
-      #initOnce -> ha.write_tag(TAG_INIT_ONCE),
-      #loopInvariant(td, lg) -> ha.write_tag(TAG_LOOP_INVARIANT).write_u64(td).write_bool(lg),
+      #initOnce -> ha.write_tag(CONSTS[#tagInitOnce]),
+      #loopInvariant(td, lg) -> ha.write_tag(CONSTS[#tagLoopInvariant]).write_u64(td).write_bool(lg),
     };
     h' = hb.write_u64(s.remapped_inputs);
   }.h;
@@ -263,7 +257,7 @@ local check_step_purity(m: ZirModule, nid: NodeId, kind: NodeKind) -> #ok | #err
   impure = loop i {
     initial .bad = false;
     while i < outs.len && !bad;
-    v = outs[i] else #outOfBounds -> INVALID_ID;
+    v = outs[i] else #outOfBounds -> CONSTS[#invalidId];
     bad' = match zir_edge_fact(m, v) { #none -> false, #some(f) -> f.purity != #pure };
   }.bad;
   if impure || match kind { #portCall(_, _) -> true, _ -> false } {
@@ -286,7 +280,7 @@ local check_step_fallibility(
   admits_atom = loop i {
     initial .bad = false;
     while i < outs.len && !bad;
-    v = outs[i] else #outOfBounds -> INVALID_ID;
+    v = outs[i] else #outOfBounds -> CONSTS[#invalidId];
     bad' = match zir_edge_fact(m, v) { #none -> false, #some(f) -> type_admits_atom(f.ty) };
   }.bad;
   fallible = (is_fallible_kind(kind) || admits_atom) && !discharged.contains(nid);
@@ -294,7 +288,7 @@ local check_step_fallibility(
     has_zero = loop i {
       initial .z = false;
       while i < crossed_thetas.len && !z;
-      t = crossed_thetas[i] else #outOfBounds -> INVALID_ID;
+      t = crossed_thetas[i] else #outOfBounds -> CONSTS[#invalidId];
       z' = !non_zero.contains(t);
     }.z;
     if has_zero { #err(#fallibleInZeroTripLoop(nid)) } else { #ok }
@@ -345,9 +339,9 @@ local verify_steps_loop(before: ZirModule, cert: HoistCert, bh: Digest, ah: Dige
     outputs: IdSpan(start: 0, len: 0),
   );
   def_step = HoistStepCert(
-    node: INVALID_ID,
-    from_region: INVALID_ID,
-    to_region: INVALID_ID,
+    node: CONSTS[#invalidId],
+    from_region: CONSTS[#invalidId],
+    to_region: CONSTS[#invalidId],
     from_depth: 0,
     to_depth: 0,
     kind: #initOnce,
@@ -356,12 +350,12 @@ local verify_steps_loop(before: ZirModule, cert: HoistCert, bh: Digest, ah: Dige
   non_zero = loop i {
     initial .s: Set(int) = Set();
     while i < cert.known_non_zero_trip_loops.len;
-    s' = s.insert(cert.known_non_zero_trip_loops[i] else #outOfBounds -> INVALID_ID);
+    s' = s.insert(cert.known_non_zero_trip_loops[i] else #outOfBounds -> CONSTS[#invalidId]);
   }.s;
   discharged = loop i {
     initial .s: Set(int) = Set();
     while i < cert.discharged_fallible_nodes.len;
-    s' = s.insert(cert.discharged_fallible_nodes[i] else #outOfBounds -> INVALID_ID);
+    s' = s.insert(cert.discharged_fallible_nodes[i] else #outOfBounds -> CONSTS[#invalidId]);
   }.s;
   seen0 = fill_bools(before.nodes.len, false);
   res = loop i {
