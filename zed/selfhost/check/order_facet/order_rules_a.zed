@@ -107,7 +107,7 @@ local port_order_mode_hash_tag(m: PortOrderMode) -> int = match m {
 ///
 /// ## Variants
 /// - [#unordered]: No explicit `order(...)` facet attached.
-/// - [#sequence(SeqOrderFact)]: Total key order backed by [SeqOrderFact].
+/// - [#sequence(SeqOrderFact)]: Total key order backed by `SeqOrderFact`.
 /// - [#named(Utf8String)]: Named declarative level ordering (`#insertion`, `#declared`, ...).
 /// - [#portMode(PortOrderMode)]: Output port ordering policy.
 type OrderLevelFacet = #unordered | #sequence(SeqOrderFact) | #named(Utf8String) | #portMode(PortOrderMode);
@@ -185,7 +185,7 @@ order_facet_preserve_reverse(f: OrderLevelFacet) -> OrderLevelFacet = match f {
   other -> other,
 };
 
-/// Transfer rule for element-wise `.map` given the lambda's [Monotonicity].
+/// Transfer rule for element-wise `.map` given the lambda's `Monotonicity`.
 ///
 /// ## Params
 /// - [f]: Input order facet.

@@ -22,7 +22,7 @@ import types.arena.{ty_arena_new, ty_float};
 /// IEEE-754 `f64` bit representation of `1.0`.
 local F64_ONE_BITS = 4607182418800017408;
 
-/// Extracts a small integer tag from a [Int].
+/// Extracts a small integer tag from a `Int`.
 bigint_small_val(b: Int) -> int = match b.repr { #small(v) -> v, #big(_) -> 1 };
 
 /// Measured `O(n)` benchmark: folds `n` sequence cost items via `finish_seq` and `finish_block_costs`.

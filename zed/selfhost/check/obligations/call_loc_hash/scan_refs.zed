@@ -350,7 +350,7 @@ propagate_owner_set(seed: Map(Utf8String, FnOwner), callers_of: Map(Utf8String, 
   }.set_m
 }
 
-/// Assembles the immutable [DiagFnIndex] from a completed [UnitScan].
+/// Assembles the immutable `DiagFnIndex` from a completed [UnitScan].
 build_diag_fn_index(sc: UnitScan) -> DiagFnIndex {
   eff_ks = sc.effectful_owners.keys();
   eff_st = loop i {

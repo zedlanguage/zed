@@ -56,7 +56,7 @@ import syntax.ast.ids.{DeclId, ExprId};
 /// - [cnids]: Candidate callable node indices.
 ///
 /// ## Returns
-/// Joined [ExprFlowVal].
+/// Joined `ExprFlowVal`.
 flow_from_fn_returns(b: TaintBuilder, cnids: [int]) -> ExprFlowVal = loop i {
   initial .out = expr_flow_val_empty();
   while i < cnids.len;

@@ -109,7 +109,7 @@ validate_order_facet_args(ast: AstArena, interner: StringInterner, diags: [DiagD
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Extracted [OrderLevelFacet] (`#unordered` when absent).
+/// Extracted `OrderLevelFacet` (`#unordered` when absent).
 extract_ast_type_order(ast: AstArena, root: TypeId, interner: StringInterner) -> OrderLevelFacet {
   res = loop {
     initial stack: [TypeId] = [root];

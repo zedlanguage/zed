@@ -289,7 +289,7 @@ local finish_q_return(st: QWalkState, n: int, sp: Span, report: QuantCheckReport
   (st0 with { vals = rest }, rep1)
 }
 
-/// Runs expression-finishing [QStep] variants.
+/// Runs expression-finishing `QStep` variants.
 ///
 /// ## Params
 /// - [ctx]: Walk context.
@@ -366,7 +366,7 @@ local run_q_expr_finish(ctx: QuantWalkCtx, st: QWalkState, step: QStep, report: 
   other -> run_q_call_finish(ctx, st, other, report),
 };
 
-/// Dispatches one popped [QStep] on [st].
+/// Dispatches one popped `QStep` on [st].
 ///
 /// ## Params
 /// - [ctx]: Walk context.

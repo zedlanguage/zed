@@ -37,7 +37,7 @@ import syntax.ast.ids.{ExprId};
 /// - [dst]: Target taint value.
 ///
 /// ## Returns
-/// Updated [TaintVal].
+/// Updated `TaintVal`.
 apply_captured_outer(b: TaintBuilder, callee_nid: int, dst: TaintVal) -> TaintVal {
   cap = b.node_captured_pmask[callee_nid] else #outOfBounds -> outer_captures_empty();
   if cap.entries.len == 0 { dst } else {

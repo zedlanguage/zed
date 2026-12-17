@@ -1,5 +1,5 @@
 //! Strictly `O(|AST| + V + E)` Tarjan-SCC callable taint summary solver, top-level driver, and dense
-//! [TaintTable] finalization (`design/04-04 §6.1`, `design/05-02 §2.5`).
+//! `TaintTable` finalization (`design/04-04 §6.1`, `design/05-02 §2.5`).
 //!
 //! Mirrors: crates/zed-check/src/taint/analyze.rs
 
@@ -77,7 +77,7 @@ import syntax.ast.ids.{DeclId, ExprId};
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Populated immutable [TaintTable].
+/// Populated immutable `TaintTable`.
 analyze_unit_taint(
   ast: AstArena,
   top_decls: [DeclId],
@@ -104,10 +104,10 @@ analyze_unit_taint(
 /// - [selected_calls]: Optional overload-selected callee map.
 /// - [effects]: External-effect and dead-branch table.
 /// - [interner]: String interner.
-/// - [config]: Active [TaintConfig].
+/// - [config]: Active `TaintConfig`.
 ///
 /// ## Returns
-/// Populated immutable [TaintTable].
+/// Populated immutable `TaintTable`.
 analyze_unit_taint_with_config(
   ast: AstArena,
   top_decls: [DeclId],
@@ -137,10 +137,10 @@ analyze_unit_taint_with_config(
 /// - [indirect_arg_orders]: Optional indirect-call argument slot permutations.
 /// - [effects]: External-effect and dead-branch table.
 /// - [interner]: String interner.
-/// - [config]: Active [TaintConfig].
+/// - [config]: Active `TaintConfig`.
 ///
 /// ## Returns
-/// Populated immutable [TaintTable].
+/// Populated immutable `TaintTable`.
 analyze_unit_taint_full(
   ast: AstArena,
   top_decls: [DeclId],

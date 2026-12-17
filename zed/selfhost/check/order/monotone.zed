@@ -24,7 +24,7 @@ import domains.injective.types.{InjectivityWitness, KeyDomain, KeyExpr};
 /// - [domain]: Coordinate domain.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 local classify_key_expr_iter(root: KeyExpr, domain: KeyDomain) -> Monotonicity {
   is_int_dom = match domain { #intDom(_) -> true, _ -> false };
   is_num_dom = match domain { #intDom(_) -> true, #ratDom(_) -> true, _ -> false };
@@ -102,7 +102,7 @@ local classify_key_expr_iter(root: KeyExpr, domain: KeyDomain) -> Monotonicity {
 /// - [domain]: Coordinate domain.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 classify_witness_monotonicity(witness: InjectivityWitness, domain: KeyDomain) -> Monotonicity {
   is_int_dom = match domain { #intDom(_) -> true, _ -> false };
   is_num_dom = match domain { #intDom(_) -> true, #ratDom(_) -> true, _ -> false };
@@ -148,7 +148,7 @@ classify_witness_monotonicity(witness: InjectivityWitness, domain: KeyDomain) ->
 /// - [witness]: Optional verified injectivity witness.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 classify_key_expr_monotonicity(
   expr: KeyExpr,
   domain: KeyDomain,

@@ -32,29 +32,29 @@ import span.types.{Span};
 
 import syntax.ast.ids.{DeclId, ExprId, PatId};
 
-/// Creates a pure [ExternalEffects] summary (`reads_external = false`, `writes_external = false`).
+/// Creates a pure `ExternalEffects` summary (`reads_external = false`, `writes_external = false`).
 ///
 /// ## Returns
-/// Pure [ExternalEffects].
+/// Pure `ExternalEffects`.
 external_effects_pure() -> ExternalEffects = ExternalEffects(reads_external: false, writes_external: false);
 
-/// Joins two [ExternalEffects] summaries pointwise (`|`).
+/// Joins two `ExternalEffects` summaries pointwise (`|`).
 ///
 /// ## Params
 /// - [a]: First effect summary.
 /// - [b]: Second effect summary.
 ///
 /// ## Returns
-/// Joined [ExternalEffects].
+/// Joined `ExternalEffects`.
 external_effects_join(a: ExternalEffects, b: ExternalEffects) -> ExternalEffects = ExternalEffects(
   reads_external: a.reads_external || b.reads_external,
   writes_external: a.writes_external || b.writes_external,
 );
 
-/// Creates an empty [EffectTable].
+/// Creates an empty `EffectTable`.
 ///
 /// ## Returns
-/// Empty [EffectTable].
+/// Empty `EffectTable`.
 effect_table_new() -> EffectTable = EffectTable(
   def_effects: Map(),
   expr_effects: Map(),
@@ -62,33 +62,33 @@ effect_table_new() -> EffectTable = EffectTable(
   dead_branches: Map(),
 );
 
-/// Creates a default [CheckConfig] (`enforce_uniform_blocks = false`, `dot_assign = false`).
+/// Creates a default `CheckConfig` (`enforce_uniform_blocks = false`, `dot_assign = false`).
 ///
 /// ## Returns
-/// Default [CheckConfig].
+/// Default `CheckConfig`.
 check_config_default() -> CheckConfig = CheckConfig(enforce_uniform_blocks: false, dot_assign: false);
 
-/// Creates a `DotAssign` [CheckConfig] (`enforce_uniform_blocks = true`, `dot_assign = true`).
+/// Creates a `DotAssign` `CheckConfig` (`enforce_uniform_blocks = true`, `dot_assign = true`).
 ///
 /// ## Returns
-/// `DotAssign` [CheckConfig].
+/// `DotAssign` `CheckConfig`.
 check_config_dot_assign() -> CheckConfig = CheckConfig(enforce_uniform_blocks: true, dot_assign: true);
 
-/// Creates an empty [BlockTable].
+/// Creates an empty `BlockTable`.
 ///
 /// ## Returns
-/// Empty [BlockTable].
+/// Empty `BlockTable`.
 block_table_new() -> BlockTable = BlockTable(diverging_exprs: Set());
 
-/// Creates a strict [QuantityType] (`assumed = false`).
+/// Creates a strict `QuantityType` (`assumed = false`).
 ///
 /// ## Params
 /// - [numeric]: Numeric carrier.
 /// - [unit]: Physical `Unit`.
-/// - [origin]: [UnitOrigin].
+/// - [origin]: `UnitOrigin`.
 ///
 /// ## Returns
-/// Strict [QuantityType].
+/// Strict `QuantityType`.
 quantity_strict(numeric: NumericKind, unit: Unit, origin: UnitOrigin) -> QuantityType = QuantityType(
   numeric:,
   unit:,
@@ -96,15 +96,15 @@ quantity_strict(numeric: NumericKind, unit: Unit, origin: UnitOrigin) -> Quantit
   origin:,
 );
 
-/// Creates an assumed [QuantityType] (`assumed = true`).
+/// Creates an assumed `QuantityType` (`assumed = true`).
 ///
 /// ## Params
 /// - [numeric]: Numeric carrier.
 /// - [unit]: Physical `Unit`.
-/// - [origin]: [UnitOrigin].
+/// - [origin]: `UnitOrigin`.
 ///
 /// ## Returns
-/// Assumed [QuantityType].
+/// Assumed `QuantityType`.
 quantity_assumed(numeric: NumericKind, unit: Unit, origin: UnitOrigin) -> QuantityType = QuantityType(
   numeric:,
   unit:,
@@ -112,13 +112,13 @@ quantity_assumed(numeric: NumericKind, unit: Unit, origin: UnitOrigin) -> Quanti
   origin:,
 );
 
-/// Creates a unitless [QuantityType] for [numeric].
+/// Creates a unitless `QuantityType` for [numeric].
 ///
 /// ## Params
 /// - [numeric]: Numeric carrier.
 ///
 /// ## Returns
-/// Dimensionless [QuantityType].
+/// Dimensionless `QuantityType`.
 quantity_unitless(numeric: NumericKind) -> QuantityType = QuantityType(
   numeric:,
   unit: unit_one(),
@@ -126,10 +126,10 @@ quantity_unitless(numeric: NumericKind) -> QuantityType = QuantityType(
   origin: #derived,
 );
 
-/// Creates a [UnitCheckEnv] pre-populated with all prelude physical, information, and text units.
+/// Creates a `UnitCheckEnv` pre-populated with all prelude physical, information, and text units.
 ///
 /// ## Returns
-/// Populated [UnitCheckEnv].
+/// Populated `UnitCheckEnv`.
 unit_check_env_with_prelude() -> UnitCheckEnv = match build_prelude_registry(interner_new()) {
   #ok(reg, _, _) -> UnitCheckEnv(registry: reg),
   _ -> UnitCheckEnv(registry: reg_new()),
@@ -144,13 +144,13 @@ unit_check_env_with_prelude() -> UnitCheckEnv = match build_prelude_registry(int
 /// Tuple `(file.raw, start.raw, end.raw)`.
 span_key(sp: Span) -> (int, int, int) = (sp.file.raw, sp.start.raw, sp.end.raw);
 
-/// Creates an empty [ArrowShapeTable] with wildcard symbol [wild_sym].
+/// Creates an empty `ArrowShapeTable` with wildcard symbol [wild_sym].
 ///
 /// ## Params
 /// - [wild_sym]: Interned `"_"` wildcard symbol.
 ///
 /// ## Returns
-/// Fresh [ArrowShapeTable].
+/// Fresh `ArrowShapeTable`.
 arrow_shape_table_new(wild_sym: SymId) -> ArrowShapeTable = ArrowShapeTable(
   ast_type_shapes: Map(),
   alias_shapes: Map(),
@@ -165,10 +165,10 @@ arrow_shape_table_new(wild_sym: SymId) -> ArrowShapeTable = ArrowShapeTable(
   wild_sym:,
 );
 
-/// Creates an empty [ResolvedUnitView].
+/// Creates an empty `ResolvedUnitView`.
 ///
 /// ## Returns
-/// Empty [ResolvedUnitView].
+/// Empty `ResolvedUnitView`.
 resolved_view_empty() -> ResolvedUnitView = ResolvedUnitView(
   defs: [],
   overloads: [],
@@ -247,20 +247,20 @@ resolved_view_pat(rv: ResolvedUnitView, pid: PatId) -> Resolution | #none = rv.p
 resolved_view_decl_def(rv: ResolvedUnitView, did: DeclId) -> DefId | #none = rv.decl_defs.get(did)
   else #notFound -> #none;
 
-/// Creates a default empty [FnContext].
+/// Creates a default empty `FnContext`.
 ///
 /// ## Returns
-/// Default [FnContext].
+/// Default `FnContext`.
 fn_context_default() -> FnContext = FnContext(ret_ty: #none, ret_span: #none, this_ty: #none);
 
-/// Creates a [CallableFrame] with context [ctx] and optional callable [def_id].
+/// Creates a `CallableFrame` with context [ctx] and optional callable [def_id].
 ///
 /// ## Params
-/// - [ctx]: Enclosing [FnContext].
+/// - [ctx]: Enclosing `FnContext`.
 /// - [def_id]: Optional callable `DefId`.
 ///
 /// ## Returns
-/// Fresh [CallableFrame].
+/// Fresh `CallableFrame`.
 callable_frame_new(ctx: FnContext, def_id: DefId | #none) -> CallableFrame = CallableFrame(
   ctx:,
   def_id:,

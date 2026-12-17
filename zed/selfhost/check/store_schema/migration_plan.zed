@@ -19,7 +19,7 @@ import intern.interner.{StringInterner, SymId};
 
 import span.types.{Span, span_synthetic};
 
-/// Indexed `O(1)` lookup tables over a [MigrationPlan]'s steps.
+/// Indexed `O(1)` lookup tables over a `MigrationPlan`'s steps.
 struct IndexedPlan {
   rename_by_from: Map(int, (SymId, Span)),
   rename_by_to: Map(int, (SymId, Span)),

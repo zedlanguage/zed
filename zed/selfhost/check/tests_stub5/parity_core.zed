@@ -71,7 +71,7 @@ import types.float_domain.{float_domain_is_empty};
 /// IEEE-754 `f64` bit representation of `1.0`.
 local F64_ONE_BITS = 4607182418800017408;
 
-/// Extracts a small positive flag from a [Int].
+/// Extracts a small positive flag from a `Int`.
 bigint_pos_flag(b: Int) -> int = match b.repr { #small(v) -> if v > 0 then 1 else 0, #big(_) -> 1 };
 
 /// Probes `cost_check/derive_finish` arithmetic, sequence, branch, loop, and block cost combinators.

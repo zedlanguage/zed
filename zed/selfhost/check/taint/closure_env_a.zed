@@ -241,7 +241,7 @@ local resolve_arg_param_accesses(
 /// - [o_infos]: Discovered `(owner_nid, fn_param, field_path)` triples.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 local record_collection_hof_outer_cbs(
   bx: TaintBuilder,
   mname: Utf8String,
@@ -362,7 +362,7 @@ record_collection_hof_param_cbs(
 /// - [remaining_chain]: Chained follow-up steps.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 forward_call_chain_slot(
   b: TaintBuilder,
   chain: ParamCallChain,

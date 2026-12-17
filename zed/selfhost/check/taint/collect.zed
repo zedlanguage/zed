@@ -364,7 +364,7 @@ local collect_expr(
 /// - [top_decls]: Top-level declaration handles.
 ///
 /// ## Returns
-/// Populated [TaintBuilder].
+/// Populated `TaintBuilder`.
 collect_unit(b: TaintBuilder, top_decls: [DeclId]) -> TaintBuilder {
   struct_table = unit_struct_index_from_unit(b.ast, top_decls);
   dw0 = loop i {

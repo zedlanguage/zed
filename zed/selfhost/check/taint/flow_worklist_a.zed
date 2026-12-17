@@ -58,7 +58,7 @@ local struct FlowDepGraph {
   struct_seen: Set(Utf8String),
 }
 
-/// Empty [FlowDepGraph].
+/// Empty `FlowDepGraph`.
 ///
 /// ## Returns
 /// Empty `FlowDepGraph`.
@@ -79,7 +79,7 @@ flow_dep_graph_empty() -> FlowDepGraph = FlowDepGraph(
 /// - [deps]: Recorded read dependencies.
 ///
 /// ## Returns
-/// Updated [FlowDepGraph].
+/// Updated `FlowDepGraph`.
 local flow_dep_register(g: FlowDepGraph, item: int, deps: FlowReadDeps) -> FlowDepGraph {
   is_s = s1_int_to_str(item);
   g1 = loop i {
@@ -158,7 +158,7 @@ local wake_list(readers: [int], in_q: [bool], queue: [int]) -> ([bool], [int]) {
 /// - [b]: Taint builder.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 init_sink_and_param_owners(b: TaintBuilder) -> TaintBuilder {
   scan = loop nid {
     initial .smap: Map(Utf8String, int) = Map();

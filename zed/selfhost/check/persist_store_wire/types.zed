@@ -154,7 +154,7 @@ store_wire_state_init(arena: TypeArena, it0: StringInterner) -> (TypeArena, Stri
   (r8.arena, it8, st)
 }
 
-/// Converts a parsed [VersionedStoreSchema] into its closed structural record row `TypeId`.
+/// Converts a parsed `VersionedStoreSchema` into its closed structural record row `TypeId`.
 ///
 /// ## Params
 /// - [arena]: Semantic `TypeArena`.

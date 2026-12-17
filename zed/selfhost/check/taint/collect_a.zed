@@ -91,7 +91,7 @@ intern_param_default_node(
   )
 }
 
-/// Builds [ParamTaintInfo] descriptors for formal [params], seeding declared param taints and default nodes.
+/// Builds `ParamTaintInfo` descriptors for formal [params], seeding declared param taints and default nodes.
 ///
 /// ## Params
 /// - [b]: Taint builder.
@@ -101,7 +101,7 @@ intern_param_default_node(
 /// - [in_cs]: Enclosing `@cryptosafe` flag.
 ///
 /// ## Returns
-/// `(next_b, [ParamTaintInfo])` pair.
+/// `(next_b, `ParamTaintInfo`)` pair.
 build_param_infos(b: TaintBuilder, params: [Param], is_method: bool, owner_name: Utf8String, in_cs: bool) -> (
   TaintBuilder,
   [ParamTaintInfo],
@@ -369,7 +369,7 @@ local push_field_pat_flow_binds(
 /// - [owner_nid]: Optional enclosing callable owner.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 local seed_pat_binds_iter(b: TaintBuilder, root: PatId, src: ExprId, owner_nid: int | #none) -> TaintBuilder {
   binds = loop {
     initial stack: [(PatId, [SymId])] = [(root, [])];
@@ -429,7 +429,7 @@ local seed_pat_binds_iter(b: TaintBuilder, root: PatId, src: ExprId, owner_nid: 
 /// - [owner_nid]: Optional enclosing callable owner.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 collect_pat_flow_binds(b: TaintBuilder, expr: Expr, owner_nid: int | #none) -> TaintBuilder = match expr {
   #match(mx) -> loop i {
     initial .cur = b;

@@ -34,7 +34,7 @@ import types.arena_node.{TypeArena};
 /// ## Fields
 /// - [decls]: Registered theory declarations in allocation order.
 /// - [expanded]: Flattened, diamond-deduplicated theory views.
-/// - [by_name]: Map from theory `SymId.raw` to [TheoryId].
+/// - [by_name]: Map from theory `SymId.raw` to `TheoryId`.
 /// - [conformance_cache]: Cached model conformance reports keyed by key digest hex.
 struct TheoryRegistry {
   decls: [TheoryDecl],

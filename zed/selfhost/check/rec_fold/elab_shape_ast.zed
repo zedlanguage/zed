@@ -190,7 +190,7 @@ local finish_ast_shape_step(ns: [ShapeNode], step: AstShapeStep, vals: [int]) ->
   }
 }
 
-/// Lowers an AST type node [root_tid] iteratively into [ShapeNode]s.
+/// Lowers an AST type node [root_tid] iteratively into `ShapeNode`s.
 ///
 /// ## Params
 /// - [inputs]: Unit `CheckInputs`.

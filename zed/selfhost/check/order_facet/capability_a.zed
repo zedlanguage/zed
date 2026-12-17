@@ -235,12 +235,12 @@ capability_summary_join(a: CapabilitySummary, b: CapabilitySummary) -> Capabilit
   required = merge_sorted_capabilities(a.required, b.required),
 };
 
-/// Merges demanded capabilities of [s] into [dst] [FactSummary] for `zed-stage` waves.
+/// Merges demanded capabilities of [s] into [dst] `FactSummary` for `zed-stage` waves.
 ///
 /// ## Params
 /// - [s]: Capability summary.
 /// - [interner]: String interner.
-/// - [dst]: Existing [FactSummary].
+/// - [dst]: Existing `FactSummary`.
 ///
 /// ## Returns
 /// `(next_interner, merged_fact_summary)` pair.

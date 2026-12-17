@@ -108,7 +108,7 @@ local type LowerStep = #enter(AstTypeId)
 /// Iteratively lowers surface AST type [root] into a canonical `TypeId` on [env].
 ///
 /// ## Params
-/// - [env]: Active [TypeEnv].
+/// - [env]: Active `TypeEnv`.
 /// - [ast]: Parsed `AstArena`.
 /// - [resolved]: Resolved unit view.
 /// - [interner]: Shared `StringInterner`.

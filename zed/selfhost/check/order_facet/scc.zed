@@ -1,5 +1,5 @@
 //! Phase 2 of ordering/nonblocking/capability analysis: strictly `$O(V + E)` live-only Tarjan-SCC propagation
-//! of [NonblockingStatus] and [CapabilitySummary] with undo-logged local port scoping.
+//! of `NonblockingStatus` and `CapabilitySummary` with undo-logged local port scoping.
 //!
 //! Mirrors: crates/zed-check/src/order_facet/scc.rs
 
@@ -171,7 +171,7 @@ local propagate_scc_component(
   }.ss
 }
 
-/// Builds the live call graph and computes SCC-propagated [OrderCapSummary] records in `$O(V + E)`.
+/// Builds the live call graph and computes SCC-propagated `OrderCapSummary` records in `$O(V + E)`.
 ///
 /// ## Params
 /// - [b]: Order/cap builder after alias resolution.

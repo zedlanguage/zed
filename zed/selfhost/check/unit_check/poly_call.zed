@@ -28,7 +28,7 @@ import domains.units.types.{GradedUnit, Unit, UnitVarId, unit_linear, unit_one};
 
 import span.types.{Span};
 
-/// Instantiates a polymorphic [PolyUnitScheme] against concrete call arguments (`§4.1`, `§4.7`, `§4.10.3`).
+/// Instantiates a polymorphic `PolyUnitScheme` against concrete call arguments (`§4.1`, `§4.7`, `§4.10.3`).
 /// Materializes solved concrete bindings for every quantified unit variable in [scheme].
 ///
 /// ## Params
@@ -69,7 +69,7 @@ local collect_var_bindings(scheme: PolyUnitScheme, sol: UnitSolution, st: CallIn
   };
 }.res;
 
-/// Instantiates a polymorphic [PolyUnitScheme] at a call site with concrete [args].
+/// Instantiates a polymorphic `PolyUnitScheme` at a call site with concrete [args].
 ///
 /// ## Params
 /// - [env]: Unit checking environment.

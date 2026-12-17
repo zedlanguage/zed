@@ -1,5 +1,5 @@
-//! Core `order_facet` builder types (`OrderCapConfig`, [OrderCapSummary], `OrderCapTable`,
-//! [OrderCapBuilder]), `$O(N + E)` alias worklist resolver, call resolution, and reverse-BFS helpers.
+//! Core `order_facet` builder types (`OrderCapConfig`, `OrderCapSummary`, `OrderCapTable`,
+//! `OrderCapBuilder`), `$O(N + E)` alias worklist resolver, call resolution, and reverse-BFS helpers.
 //!
 //! Mirrors: crates/zed-check/src/order_facet/alias_resolve.rs
 
@@ -47,7 +47,7 @@ import syntax.ast.ids.{ExprId};
 /// - [b]: Order/cap builder after collection.
 ///
 /// ## Returns
-/// Updated [OrderCapBuilder] with converged `fn_aliases` and `builtin_aliases`.
+/// Updated `OrderCapBuilder` with converged `fn_aliases` and `builtin_aliases`.
 resolve_collected_aliases(b: OrderCapBuilder) -> OrderCapBuilder {
   seeded = seed_alias_worklist(b);
   prop = loop {

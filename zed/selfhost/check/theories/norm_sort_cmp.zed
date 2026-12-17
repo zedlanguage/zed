@@ -1,4 +1,4 @@
-//! Iterative 64-bit structural hashing and total structural ordering for [TheoryExpr].
+//! Iterative 64-bit structural hashing and total structural ordering for `TheoryExpr`.
 //!
 //! Mirrors: crates/zed-check/src/theories/norm_sort.rs
 
@@ -137,7 +137,7 @@ local val_rank(v: TheoryVal) -> int = match v {
   #tuple(_) -> VAL_RANK_TUPLE,
 };
 
-/// Rank tag for [TheoryExpr] ordering.
+/// Rank tag for `TheoryExpr` ordering.
 local expr_rank(e: TheoryExpr) -> int = match e {
   #val(_) -> 0,
   #var(_) -> 1,
@@ -264,7 +264,7 @@ local cmp_expr_compound(lhs: TheoryExpr, rhs: TheoryExpr, rest: [(TheoryExpr, Th
   _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
 };
 
-/// Strictly iterative total structural ordering over [TheoryExpr].
+/// Strictly iterative total structural ordering over `TheoryExpr`.
 cmp_theory_expr_total(a: TheoryExpr, b: TheoryExpr) -> int = loop {
   initial stack: [(TheoryExpr, TheoryExpr)] = [(a, b)];
   initial .ord = 0;

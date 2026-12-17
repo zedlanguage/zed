@@ -63,7 +63,7 @@ import types.atoms.{extract_atoms, without_atoms};
 /// - [recv_expr]: Optional receiver expression handle.
 /// - [recv_span]: Receiver expression span.
 /// - [pure_r]: Atom-stripped receiver type.
-/// - [shape]: Extracted [CollShape].
+/// - [shape]: Extracted `CollShape`.
 /// - [is_set]: `true` when receiver is a `Set(T)`.
 /// - [is_bytes]: `true` when receiver is `Bytes`.
 /// - [span]: Whole call span.
@@ -96,7 +96,7 @@ intrinsic_type_order(arena: TypeArena, pure: TypeId) -> SeqOrderFact = if is_typ
   }
 };
 
-/// Resolves the observed receiver [SeqOrderFact] at a method call site.
+/// Resolves the observed receiver `SeqOrderFact` at a method call site.
 ///
 /// ## Params
 /// - [env]: Order check environment.
@@ -105,7 +105,7 @@ intrinsic_type_order(arena: TypeArena, pure: TypeId) -> SeqOrderFact = if is_typ
 /// - [allow_map_key_order]: `true` when genuine map-key ordering is admissible (`sliceByKey`).
 ///
 /// ## Returns
-/// Resolved [SeqOrderFact].
+/// Resolved `SeqOrderFact`.
 resolve_receiver_order(
   env: OrderCheckEnv,
   recv_expr: ExprId | #none,
@@ -278,7 +278,7 @@ resolve_slice_key_ty(
   kty -> (env, kty),
 };
 
-/// Checks `sliceByKey(lo..hi)` / `sliceByKey(k, lo..hi)` and records its [RangeSlicePlan].
+/// Checks `sliceByKey(lo..hi)` / `sliceByKey(k, lo..hi)` and records its `RangeSlicePlan`.
 ///
 /// Extracts optional leading key-projector callback metadata for `.sliceByKey(...)`.
 ///

@@ -1,5 +1,5 @@
 //! Field-sensitive closure environment propagation across non-call expressions, pattern-binder projection,
-//! indirect `Ty::Fn` call-site classification, and dense [TaintTable] finalization.
+//! indirect `Ty::Fn` call-site classification, and dense `TaintTable` finalization.
 //!
 //! Mirrors: crates/zed-check/src/taint/closure_env_prop.rs
 
@@ -117,7 +117,7 @@ bind_match_closure_envs(b: TaintBuilder, pat: PatId, src: ExprId, cenv: ClosureE
   }
 }
 
-/// Propagates [CallChainMap] across non-call wrapper expressions.
+/// Propagates `CallChainMap` across non-call wrapper expressions.
 ///
 /// ## Params
 /// - [b]: Taint builder.
@@ -126,7 +126,7 @@ bind_match_closure_envs(b: TaintBuilder, pat: PatId, src: ExprId, cenv: ClosureE
 /// - [call_chains]: Active call-chain map.
 ///
 /// ## Returns
-/// Updated [CallChainMap].
+/// Updated `CallChainMap`.
 propagate_call_chain_non_call(
   b: TaintBuilder,
   eid: ExprId,
@@ -189,7 +189,7 @@ is_indirect_call_site(b: TaintBuilder, call_eid: ExprId, callee: ExprId) -> bool
   }
 }
 
-/// Finalizes all converged summaries, expression values, violations, and diagnostics into [TaintTable].
+/// Finalizes all converged summaries, expression values, violations, and diagnostics into `TaintTable`.
 ///
 /// ## Params
 /// - [b]: Completed taint builder.
@@ -199,7 +199,7 @@ is_indirect_call_site(b: TaintBuilder, call_eid: ExprId, callee: ExprId) -> bool
 /// - [diags]: Diagnostic bag.
 ///
 /// ## Returns
-/// Immutable [TaintTable].
+/// Immutable `TaintTable`.
 finish_taint_table(
   b: TaintBuilder,
   summaries: [TaintSummary],

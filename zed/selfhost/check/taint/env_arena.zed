@@ -157,7 +157,7 @@ arena_instantiate(arena: ClosureEnvArena, env_id: EnvId, callee_slots: SlotSetId
   )
 };
 
-/// Instantiates a single [MappedArgSlot] against [callee_slots].
+/// Instantiates a single `MappedArgSlot` against [callee_slots].
 ///
 /// ## Params
 /// - [arena]: Closure environment arena.

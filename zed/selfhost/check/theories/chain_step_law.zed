@@ -37,7 +37,7 @@ CHAIN_DERIVATION_HASH_TAG = "zed.check.theories.chain.v1";
 /// Transitive binary relation connecting adjacent `#chain` claims.
 type ChainRelation = #eq | #le | #lt | #ge | #gt | #implies;
 
-/// Converts [rel] to its corresponding [TheoryBinOp].
+/// Converts [rel] to its corresponding `TheoryBinOp`.
 chain_relation_to_bin_op(rel: ChainRelation) -> TheoryBinOp = match rel {
   #eq -> #eq,
   #le -> #le,

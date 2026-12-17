@@ -100,7 +100,7 @@ path_binding_map_merge_one(
   }
 };
 
-/// Merges [other] into [dst] [PathClosureEnv], returning `(next_arena, next_dst, changed)`.
+/// Merges [other] into [dst] `PathClosureEnv`, returning `(next_arena, next_dst, changed)`.
 ///
 /// ## Params
 /// - [arena]: Closure environment arena.
@@ -312,7 +312,7 @@ arena_prefix_env(arena: ClosureEnvArena, root: EnvId, prefix: [SymId]) -> (
   (run.ar, run.memo.get(root.raw) else #notFound -> env_id_empty())
 };
 
-/// Attaches [child_id] under [prefix] inside [dst] [PathClosureEnv].
+/// Attaches [child_id] under [prefix] inside [dst] `PathClosureEnv`.
 ///
 /// ## Params
 /// - [arena]: Closure environment arena.

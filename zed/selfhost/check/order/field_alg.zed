@@ -351,7 +351,7 @@ array_len_bounds(arena: TypeArena, ty: TypeId) -> (int, int) | #none = match are
   _ -> #none,
 };
 
-/// Normalized [CollShape] for `Bytes` receivers (`[0..=255]` elements).
+/// Normalized `CollShape` for `Bytes` receivers (`[0..=255]` elements).
 ///
 /// ## Params
 /// - [arena]: Semantic type arena.
@@ -411,7 +411,7 @@ parse_dir_arg(env: OrderCheckEnv, interner: StringInterner, arg: ResolvedCallArg
 /// - [output_order]: Propagated order fact.
 ///
 /// ## Returns
-/// Updated [OrderCheckEnv].
+/// Updated `OrderCheckEnv`.
 preserve_recv_key_type(
   env: OrderCheckEnv,
   recv_expr: ExprId | #none,

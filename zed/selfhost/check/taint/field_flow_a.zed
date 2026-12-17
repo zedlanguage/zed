@@ -170,15 +170,15 @@ peel_field_chain_full(b: TaintBuilder, eid: ExprId) -> (ExprId, [SymId], [[SymId
   (walk.cur, reverse_syms(walk.rev), walk.overwritten)
 }
 
-/// Reads the live [TaintVal] for [eid] from [expr_vals] (clean when dead or absent).
+/// Reads the live `TaintVal` for [eid] from [expr_vals] (clean when dead or absent).
 ///
 /// ## Params
 /// - [b]: Taint builder.
 /// - [eid]: Expression handle.
-/// - [expr_vals]: Map from `ExprId` to evaluated [TaintVal].
+/// - [expr_vals]: Map from `ExprId` to evaluated `TaintVal`.
 ///
 /// ## Returns
-/// Live [TaintVal].
+/// Live `TaintVal`.
 live_expr_val(
   b: TaintBuilder,
   eid: ExprId,
@@ -204,7 +204,7 @@ local suffix_is_overwritten(overwritten: [[SymId]], suffix: [SymId]) -> bool = l
   };
 }.hit;
 
-/// Extracts a [ParamPathBind] for binding `i = rhs`, preserving relative subpaths overwritten by `with`.
+/// Extracts a `ParamPathBind` for binding `i = rhs`, preserving relative subpaths overwritten by `with`.
 ///
 /// ## Params
 /// - [b]: Taint builder.
@@ -213,7 +213,7 @@ local suffix_is_overwritten(overwritten: [[SymId]], suffix: [SymId]) -> bool = l
 /// - [expr_vals]: Evaluated expression taint values.
 ///
 /// ## Returns
-/// [ParamPathBind] or `#none`.
+/// `ParamPathBind` or `#none`.
 extract_param_path_bind(
   b: TaintBuilder,
   expr_id: ExprId,

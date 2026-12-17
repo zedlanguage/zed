@@ -88,7 +88,7 @@ taint_summary_clean() -> TaintSummary = TaintSummary(
 /// - [s]: Taint summary.
 ///
 /// ## Returns
-/// Effective [TaintSet].
+/// Effective `TaintSet`.
 taint_summary_effective(s: TaintSummary) -> TaintSet = taint_set_join(s.value_taint, s.domain_taint);
 
 /// Returns `true` in `$O(1)$` iff both value and domain taints of [s] are `#clean`.
@@ -139,7 +139,7 @@ compute_taint_summary_digest(summary: TaintSummary, lattice: TaintLattice) -> Di
   h5.finish
 }
 
-/// Converts a live [TaintVal] into a digested [TaintSummary].
+/// Converts a live `TaintVal` into a digested [TaintSummary].
 ///
 /// ## Params
 /// - [tv]: Evaluated taint value.
@@ -347,17 +347,17 @@ struct StructDefaultExprRec { decl_id: DeclId, field: SymId, def_expr: ExprId, d
 /// - [struct_default_exprs]: Collected struct field default records.
 /// - [struct_default_sinks]: Map from `struct_field_key` to direct sink names.
 /// - [struct_default_fns]: Map from `struct_field_key` to direct callable node IDs.
-/// - [struct_default_field_sinks]: Map from `struct_field_key` to nested [PathStrMap].
-/// - [struct_default_field_fns]: Map from `struct_field_key` to nested [PathIntMap].
-/// - [local_field_sinks]: Map from `DefId.raw` to nested [PathStrMap].
-/// - [local_field_fns]: Map from `DefId.raw` to nested [PathIntMap].
+/// - [struct_default_field_sinks]: Map from `struct_field_key` to nested `PathStrMap`.
+/// - [struct_default_field_fns]: Map from `struct_field_key` to nested `PathIntMap`.
+/// - [local_field_sinks]: Map from `DefId.raw` to nested `PathStrMap`.
+/// - [local_field_fns]: Map from `DefId.raw` to nested `PathIntMap`.
 /// - [param_def_owner]: Map from parameter `DefId.raw` to `(owner_nid, param_idx)`.
 /// - [local_param_refs]: Map from `DefId.raw` to direct `[ParamFlowRef]`.
-/// - [local_field_param_refs]: Map from `DefId.raw` to nested [PathParamMap].
+/// - [local_field_param_refs]: Map from `DefId.raw` to nested `PathParamMap`.
 /// - [fn_ret_sinks]: Map from `fn_nid` to returned sink names.
 /// - [fn_ret_fns]: Map from `fn_nid` to returned callable node IDs.
-/// - [fn_ret_field_sinks]: Map from `fn_nid` to returned nested [PathStrMap].
-/// - [fn_ret_field_fns]: Map from `fn_nid` to returned nested [PathIntMap].
+/// - [fn_ret_field_sinks]: Map from `fn_nid` to returned nested `PathStrMap`.
+/// - [fn_ret_field_fns]: Map from `fn_nid` to returned nested `PathIntMap`.
 /// - [fn_ret_param_flows]: Map from `fn_nid` to polymorphic `[FnParamRetFlow]`.
 /// - [pat_flow_binds]: Pattern/comprehension flow bindings.
 /// - [sink_decl_meta_by_name]: Map from sink name to declared callable node id.

@@ -49,7 +49,7 @@ import syntax.ast.ids.{ExprId};
 /// - [b0]: Taint builder after Phase-1 collection.
 ///
 /// ## Returns
-/// Updated [TaintBuilder] with converged Phase-1 flow tables.
+/// Updated `TaintBuilder` with converged Phase-1 flow tables.
 resolve_all_sink_and_fn_flows(b0: TaintBuilder) -> TaintBuilder {
   b = init_sink_and_param_owners(b0);
   struct_defs = b.flows.struct_default_exprs;
@@ -103,14 +103,14 @@ resolve_all_sink_and_fn_flows(b0: TaintBuilder) -> TaintBuilder {
   }
 }
 
-/// Seeds the initial [TaintSummary] for [meta] before SCC solving.
+/// Seeds the initial `TaintSummary` for [meta] before SCC solving.
 ///
 /// ## Params
 /// - [b]: Taint builder.
 /// - [meta]: Callable metadata.
 ///
 /// ## Returns
-/// Seeded [TaintSummary].
+/// Seeded `TaintSummary`.
 seed_summary(b: TaintBuilder, meta: CallableMeta) -> TaintSummary {
   v0 = match meta.declared_annot_taint { #none -> taint_set_clean(), t -> t };
   no_body = meta.body is #none;
@@ -135,14 +135,14 @@ seed_summary(b: TaintBuilder, meta: CallableMeta) -> TaintSummary {
   )
 }
 
-/// Joins two [TaintSummary] records monotonically.
+/// Joins two `TaintSummary` records monotonically.
 ///
 /// ## Params
 /// - [prev]: Previous summary.
 /// - [next]: Newly computed summary.
 ///
 /// ## Returns
-/// Joined [TaintSummary].
+/// Joined `TaintSummary`.
 join_summary(prev: TaintSummary, next: TaintSummary) -> TaintSummary = if next.is_sanitizer { next } else {
   next with {
     value_taint = taint_set_join(prev.value_taint, next.value_taint),
@@ -196,7 +196,7 @@ is_user_run_method(b: TaintBuilder, mname: Utf8String, call_eid: ExprId) -> bool
 /// - [in_taint]: Observed input taint set.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_user_sanitizer_use(
   b: TaintBuilder,
   nid: int,
@@ -236,7 +236,7 @@ record_user_sanitizer_use(
 /// - [in_taint]: Observed input taint.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_prelude_sanitizer_use(
   b: TaintBuilder,
   name: Utf8String,

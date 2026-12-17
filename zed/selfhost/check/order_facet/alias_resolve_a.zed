@@ -247,7 +247,7 @@ sentinel_cap_node_meta() -> CapNodeMeta = CapNodeMeta(
 /// - [raw_alias_binds]: Collected `(DefId, ExprId)` alias bindings.
 /// - [fn_aliases]: Map from `DefId.raw` to aliased callable node IDs.
 /// - [builtin_aliases]: Map from `DefId.raw` to aliased built-in `SymId`.
-/// - [def_orders]: Map from `DefId.raw` to [OrderLevelFacet].
+/// - [def_orders]: Map from `DefId.raw` to `OrderLevelFacet`.
 /// - [method_defs]: Map from method `SymId.raw` to candidate node IDs.
 /// - [direct_nb_sites]: Per-node direct blocking status before SCC propagation.
 /// - [direct_cap_sites]: Per-node direct capability demand sites before SCC propagation.

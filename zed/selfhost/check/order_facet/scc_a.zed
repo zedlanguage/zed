@@ -1,5 +1,5 @@
 //! Phase 2 of ordering/nonblocking/capability analysis: strictly `$O(V + E)` live-only Tarjan-SCC propagation
-//! of [NonblockingStatus] and `CapabilitySummary` with undo-logged local port scoping.
+//! of `NonblockingStatus` and `CapabilitySummary` with undo-logged local port scoping.
 //!
 //! Mirrors: crates/zed-check/src/order_facet/scc.rs
 
@@ -68,13 +68,13 @@ type ScanWork = #wExpr(ExprId) | #wStmt(StmtId) | #bindLocalPort(StmtId) | #popS
 /// - [undo]: Undo trail `(sym_raw, was_nb, was_shadowed)`.
 local struct PortScopeState { local_nb: Set(int), local_shadowed: Set(int), undo: [(int, bool, bool)] }
 
-/// Initializes a [PortScopeState] shadowing formal [params].
+/// Initializes a `PortScopeState` shadowing formal [params].
 ///
 /// ## Params
 /// - [params]: Formal parameter symbols.
 ///
 /// ## Returns
-/// Initialized [PortScopeState].
+/// Initialized `PortScopeState`.
 port_scope_new(params: [SymId]) -> PortScopeState {
   sh = loop i {
     initial .s: Set(int) = Set();
@@ -92,7 +92,7 @@ port_scope_new(params: [SymId]) -> PortScopeState {
 /// - [is_nb]: `true` when initializer declares a nonblocking port.
 ///
 /// ## Returns
-/// Updated [PortScopeState].
+/// Updated `PortScopeState`.
 local port_scope_bind(sc: PortScopeState, sym: SymId, is_nb: bool) -> PortScopeState {
   was_nb = sc.local_nb.contains(sym.raw);
   was_sh = sc.local_shadowed.contains(sym.raw);
@@ -111,7 +111,7 @@ local port_scope_bind(sc: PortScopeState, sym: SymId, is_nb: bool) -> PortScopeS
 /// - [mark]: Saved undo trail length.
 ///
 /// ## Returns
-/// Rolled-back [PortScopeState].
+/// Rolled-back `PortScopeState`.
 port_scope_rollback(sc: PortScopeState, mark: int) -> PortScopeState {
   undo0 = sc.undo;
   nb0 = sc.local_nb;
@@ -143,7 +143,7 @@ port_scope_rollback(sc: PortScopeState, mark: int) -> PortScopeState {
 /// - [scope]: Active port scope.
 ///
 /// ## Returns
-/// Updated [PortScopeState].
+/// Updated `PortScopeState`.
 record_local_port_bind(b: OrderCapBuilder, sid: StmtId, scope: PortScopeState) -> PortScopeState {
   pair: ([BindTarget], ExprId) | #none = match arena_stmt(b.ast, sid) {
     #bind(bd) -> (bd.targets, bd.value),

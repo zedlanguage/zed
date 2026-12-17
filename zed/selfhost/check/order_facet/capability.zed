@@ -433,7 +433,7 @@ make_main_misuse_diag(kind: MainMisuseKind, span: Span) -> DiagDoc {
   )
 }
 
-/// Builds a [CapabilityViolation] with call-chain witness and canonical `grants` repair suggestion.
+/// Builds a `CapabilityViolation` with call-chain witness and canonical `grants` repair suggestion.
 ///
 /// ## Params
 /// - [decl_name]: Enclosing declaration name.
@@ -443,7 +443,7 @@ make_main_misuse_diag(kind: MainMisuseKind, span: Span) -> DiagDoc {
 /// - [policy]: Active capability policy.
 ///
 /// ## Returns
-/// Populated [CapabilityViolation].
+/// Populated `CapabilityViolation`.
 make_capability_violation(
   decl_name: Utf8String,
   cap: Capability,

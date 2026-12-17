@@ -145,7 +145,7 @@ taint_val_strip_param_masks(tv: TaintVal) -> TaintVal = tv with {
 /// - [tv]: Taint value.
 ///
 /// ## Returns
-/// Combined [TaintSet].
+/// Combined `TaintSet`.
 taint_val_effective(tv: TaintVal) -> TaintSet = taint_set_join(tv.val, tv.domain);
 
 /// Sets parameter bit [idx] in [tv].
@@ -181,7 +181,7 @@ struct DeclTaintAnnots {
 /// - [add]: Incoming taint set.
 ///
 /// ## Returns
-/// Joined [TaintSet].
+/// Joined `TaintSet`.
 local join_opt_taint(cur: TaintSet | #none, add: TaintSet) -> TaintSet = match cur {
   #none -> add,
   prev -> taint_set_join(prev, add),

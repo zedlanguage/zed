@@ -48,7 +48,7 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId, PatId, StmtId};
 
-/// Reads the live [OrderLevelFacet] for [eid] (`#unordered` when dead or absent).
+/// Reads the live `OrderLevelFacet` for [eid] (`#unordered` when dead or absent).
 ///
 /// ## Params
 /// - [b]: Order/cap builder.
@@ -56,7 +56,7 @@ import syntax.ast.ids.{ExprId, PatId, StmtId};
 /// - [expr_orders]: Evaluated expression order map.
 ///
 /// ## Returns
-/// Live [OrderLevelFacet].
+/// Live `OrderLevelFacet`.
 live_order(
   b: OrderCapBuilder,
   eid: ExprId,

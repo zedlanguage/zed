@@ -1,4 +1,4 @@
-//! Compile-time-finite per-level unit maps and unit-bearing [TensorType] descriptors (`design/04-05 §8.4`).
+//! Compile-time-finite per-level unit maps and unit-bearing `TensorType` descriptors (`design/04-05 §8.4`).
 //!
 //! Mirrors: crates/zed-check/src/tensor/units.rs
 

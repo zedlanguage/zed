@@ -1,4 +1,4 @@
-//! Top-level driver and dense [OrderCapTable] finalization for dead-branch-excluded ordering, `@nonblocking`,
+//! Top-level driver and dense `OrderCapTable` finalization for dead-branch-excluded ordering, `@nonblocking`,
 //! and capability-flow analysis (`R6-01b/order-cap`, `design/04-04 §5 & §6.2`).
 //!
 //! Mirrors: crates/zed-check/src/order_facet/analyze.rs
@@ -62,7 +62,7 @@ import syntax.ast.{AstArena};
 import syntax.ast.ids.{DeclId};
 
 /// Runs dead-branch-excluded `$O(|AST| + V + E)` ordering, `@nonblocking`, and capability-flow analysis with
-/// default [OrderCapConfig].
+/// default `OrderCapConfig`.
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
@@ -74,7 +74,7 @@ import syntax.ast.ids.{DeclId};
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Immutable [OrderCapTable].
+/// Immutable `OrderCapTable`.
 analyze_unit_order_cap(
   ast: AstArena,
   top_decls: [DeclId],
@@ -105,10 +105,10 @@ analyze_unit_order_cap(
 /// - [order_table]: Optional sequence order table.
 /// - [effects]: Unit external-effect and dead-branch table.
 /// - [interner]: String interner.
-/// - [config]: Active [OrderCapConfig].
+/// - [config]: Active `OrderCapConfig`.
 ///
 /// ## Returns
-/// Immutable [OrderCapTable].
+/// Immutable `OrderCapTable`.
 analyze_unit_order_cap_with_config(
   ast: AstArena,
   top_decls: [DeclId],
@@ -167,7 +167,7 @@ analyze_unit_order_cap_with_config(
   finish_order_cap_table(b4, sums1, expr_summaries, nb_vs, cap_vs, bag2)
 }
 
-/// Finalizes all converged per-def, per-lambda, and per-expression summaries into [OrderCapTable].
+/// Finalizes all converged per-def, per-lambda, and per-expression summaries into `OrderCapTable`.
 ///
 /// ## Params
 /// - [b]: Completed order/cap builder.
@@ -178,7 +178,7 @@ analyze_unit_order_cap_with_config(
 /// - [diags]: Diagnostic bag.
 ///
 /// ## Returns
-/// Immutable [OrderCapTable].
+/// Immutable `OrderCapTable`.
 local finish_order_cap_table(
   b: OrderCapBuilder,
   summaries: [OrderCapSummary],

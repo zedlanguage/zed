@@ -148,7 +148,7 @@ resolve_method_nodes(b: TaintBuilder, call_eid: ExprId, method: SymId, out: [int
   }
 }
 
-/// Computes the [ExprFlowVal] of [def_id] in lexical context [cur_owner], recording read deps.
+/// Computes the `ExprFlowVal` of [def_id] in lexical context [cur_owner], recording read deps.
 ///
 /// ## Params
 /// - [b]: Taint builder.
@@ -196,7 +196,7 @@ flow_for_def_deps_in(b: TaintBuilder, def_id: DefId, cur_owner: int | #none, dep
 /// - [cur_owner]: Optional active owner node index.
 ///
 /// ## Returns
-/// Projected [ExprFlowVal].
+/// Projected `ExprFlowVal`.
 local project_def_field_flow(
   b: TaintBuilder,
   def_id: DefId,

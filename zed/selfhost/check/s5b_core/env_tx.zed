@@ -1,4 +1,4 @@
-//! Undo-tracked transactional operations and finalization on [TypeEnv].
+//! Undo-tracked transactional operations and finalization on `TypeEnv`.
 //!
 //! Mirrors: crates/zed-check/src/lib.rs
 
@@ -194,7 +194,7 @@ env_clear_dead_branch(env: TypeEnv, branch: ExprId) -> TypeEnv {
   }
 }
 
-/// Finalizes [env] into an immutable [TypedUnit] with canonically sorted, deduplicated diagnostics.
+/// Finalizes [env] into an immutable `TypedUnit` with canonically sorted, deduplicated diagnostics.
 env_into_typed_unit(env: TypeEnv) -> TypedUnit {
   bag = diag_bag_sort_and_dedup(diag_bag_extend(diag_bag_new(), env.diags));
   TypedUnit(

@@ -51,9 +51,9 @@ import syntax.ast.ids.{DeclId, ExprId};
 /// - [cur_call_eid]: Currently active call `ExprId` for indirect slot permutation lookup.
 /// - [effects]: External-effect and dead-branch table.
 /// - [interner]: String interner.
-/// - [config]: Active [TaintConfig].
-/// - [lattice]: Active [TaintLattice].
-/// - [nodes]: Dense table of [CallableMeta] nodes.
+/// - [config]: Active `TaintConfig`.
+/// - [lattice]: Active `TaintLattice`.
+/// - [nodes]: Dense table of `CallableMeta` nodes.
 /// - [node_parent]: Lexical enclosing parent node index per node.
 /// - [node_idx]: Map from `taint_node_key_str(key)` to node index.
 /// - [param_default_owner]: Map from `dnid` to `(owner_nid, param_idx)`.
@@ -62,15 +62,15 @@ import syntax.ast.ids.{DeclId, ExprId};
 /// - [struct_field_def_idx]: Map from `struct_field_key` (`did:def_raw`) to field index.
 /// - [binder_defs]: Map from `binder_def_key(sym, span)` to `DefId`.
 /// - [port_defs]: Set of external-port `DefId.raw` values.
-/// - [def_var_taint]: Map from `DefId.raw` to captured/declared [TaintVal].
-/// - [def_outer_pmask]: Map from `DefId.raw` to captured [OuterCaptures].
+/// - [def_var_taint]: Map from `DefId.raw` to captured/declared `TaintVal`.
+/// - [def_outer_pmask]: Map from `DefId.raw` to captured `OuterCaptures`.
 /// - [def_readers]: Map from `DefId.raw` to reading node indices.
 /// - [def_reader_seen]: Set of `def_raw:nid` pairs already registered.
-/// - [node_captured_pmask]: Per-node captured [OuterCaptures].
-/// - [lambda_param_taint]: Map from `lam_eid:slot` to observed [TaintSet].
+/// - [node_captured_pmask]: Per-node captured `OuterCaptures`.
+/// - [lambda_param_taint]: Map from `lam_eid:slot` to observed `TaintSet`.
 /// - [raw_alias_binds]: Collected `(DefId, ExprId, owner_nid)` alias bindings.
 /// - [local_fn_aliases]: Map from `DefId.raw` to aliased callable node IDs.
-/// - [flows]: Phase-1 [SinkFlowState].
+/// - [flows]: Phase-1 `SinkFlowState`.
 /// - [value_bind_nodes]: Map from top-level value `DefId.raw` to node id.
 /// - [bind_alias_defs]: Map from primary `DefId.raw` to sibling tuple-bind `[DefId]`.
 /// - [method_defs]: Map from method `SymId.raw` to candidate node IDs.
@@ -82,12 +82,12 @@ import syntax.ast.ids.{DeclId, ExprId};
 /// - [record_flows]: `true` during summary fixpoint passes, `false` during final check pass.
 /// - [dirty_nodes]: Queue of node indices dirtied by capture/lambda updates.
 /// - [cur_sink_pmask]: Accumulated parameter-to-sink mask for `cur_eval_nid`.
-/// - [node_ret_pmask]: Per-node exact parameter-to-return [ParamMask].
-/// - [node_sink_pmask]: Per-node exact parameter-to-sink [ParamMask].
+/// - [node_ret_pmask]: Per-node exact parameter-to-return `ParamMask`.
+/// - [node_sink_pmask]: Per-node exact parameter-to-sink `ParamMask`.
 /// - [node_param_fn_calls]: Per-node recorded `[ParamFnCall]`.
 /// - [node_outer_param_fn_calls]: Per-node recorded `[OuterParamFnCall]`.
-/// - [env_arena]: Hash-consed [ClosureEnvArena].
-/// - [node_ret_closure_env]: Per-node returned [EnvId].
+/// - [env_arena]: Hash-consed `ClosureEnvArena`.
+/// - [node_ret_closure_env]: Per-node returned `EnvId`.
 /// - [ret_env_changed]: Flag set when any node's return closure env grew.
 struct TaintBuilder {
   ast: AstArena,
@@ -365,7 +365,7 @@ taint_builder_param_owner(b: TaintBuilder, nid: int) -> int = match b.param_defa
 /// - [nid]: Node index.
 ///
 /// ## Returns
-/// [CallableMeta] record.
+/// `CallableMeta` record.
 taint_builder_node(b: TaintBuilder, nid: int) -> CallableMeta = b.nodes[nid]
   else #outOfBounds -> sentinel_callable_meta();
 

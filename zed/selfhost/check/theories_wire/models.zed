@@ -414,7 +414,7 @@ local check_single_model(
 /// Checks every `@model(...)` declaration across [top_decls], updating [summary] and [diags].
 ///
 /// ## Params
-/// - [summary]: Accumulating [TheoriesWireSummary].
+/// - [summary]: Accumulating `TheoriesWireSummary`.
 /// - [arena]: Semantic `TypeArena`.
 /// - [diags]: Accumulating `DiagBag`.
 /// - [ast]: Parsed `AstArena`.

@@ -156,7 +156,7 @@ taint_sink_is_handle_receiver_method(rule: TaintSinkRule) -> bool = rule.name ==
 /// - [sinks]: Registered sensitive clean-only sink rules.
 /// - [prelude_sanitizers]: Prelude sanitizer names accepted only when unresolved/prelude.
 /// - [strict_cryptosafe_secrets]: Preserve `#secret` across `@sanitizer` inside `@cryptosafe`.
-/// - [base_lattice]: Starting [TaintLattice].
+/// - [base_lattice]: Starting `TaintLattice`.
 struct TaintConfig {
   sinks: [TaintSinkRule],
   prelude_sanitizers: [Utf8String],
@@ -228,7 +228,7 @@ taint_config_with_sink(cfg: TaintConfig, rule: TaintSinkRule) -> TaintConfig = c
 ///
 /// ## Params
 /// - [cfg]: Existing configuration.
-/// - [lattice]: Custom [TaintLattice].
+/// - [lattice]: Custom `TaintLattice`.
 ///
 /// ## Returns
 /// Updated [TaintConfig].

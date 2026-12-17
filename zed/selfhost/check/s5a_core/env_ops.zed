@@ -43,7 +43,7 @@ import types.carrier.{carrier_mask, carrier_mask_eq};
 
 import types.record.{rec_open};
 
-/// Creates a fresh [TypeEnv] seeded with pre-interned failure atoms and standard prelude handles, returning
+/// Creates a fresh `TypeEnv` seeded with pre-interned failure atoms and standard prelude handles, returning
 /// `(env, updated_interner)`.
 ///
 /// ## Params
@@ -295,13 +295,13 @@ expr_always_returns(ast: AstArena, eid: ExprId) -> bool {
   }
 }
 
-/// Converts [env] into an immutable [TypedUnit].
+/// Converts [env] into an immutable `TypedUnit`.
 ///
 /// ## Params
-/// - [env]: Completed [TypeEnv].
+/// - [env]: Completed `TypeEnv`.
 ///
 /// ## Returns
-/// Immutable [TypedUnit].
+/// Immutable `TypedUnit`.
 type_env_into_typed_unit(env: TypeEnv) -> TypedUnit {
   bag = loop i {
     initial .b = diag_bag_new();

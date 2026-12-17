@@ -303,8 +303,8 @@ local finish_remap_expr(
 /// Result record returned by [eval_expr_tree].
 ///
 /// ## Fields
-/// - [b]: Updated [TaintBuilder].
-/// - [val]: Evaluated root [TaintVal].
+/// - [b]: Updated `TaintBuilder`.
+/// - [val]: Evaluated root `TaintVal`.
 /// - [locals]: Updated local taint map.
 /// - [expr_vals]: Updated expression taint map.
 /// - [expr_keys]: Updated expression key list.
@@ -325,7 +325,7 @@ struct EvalExprResult {
 /// - [root]: Root expression handle.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 local record_root_ret_closure_env(st: BindLocalState, root: ExprId) -> TaintBuilder = if !st.b.record_flows {
   st.b
 } else {

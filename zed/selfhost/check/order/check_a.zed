@@ -411,7 +411,7 @@ check_reverse_method(env: OrderCheckEnv, ctx: OrderCallCtx, rest: [ResolvedCallA
   }
 }
 
-/// Checks `.filter(pred)` preserving sequence order as a subsequence.
+/// Checks `.where(pred)` preserving sequence order as a subsequence.
 ///
 /// ## Params
 /// - [env]: Order check environment.

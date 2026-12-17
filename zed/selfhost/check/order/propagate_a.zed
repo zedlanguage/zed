@@ -1,4 +1,4 @@
-//! Automatic per-expression and inter-binding [SeqOrderFact] propagation across literals, ranges, blocks,
+//! Automatic per-expression and inter-binding `SeqOrderFact` propagation across literals, ranges, blocks,
 //! `if`/`match`/`else` joins, bindings, `.where`/`.discard`, `.map`, 2-arg `.slice`, `.keys`, `Set(...)`, and
 //! callee return summaries (`R3-02b2`).
 //!
@@ -92,7 +92,7 @@ join_expr_key_types(env: OrderCheckEnv, exprs: [ExprId]) -> (OrderCheckEnv, Type
   }
 }
 
-/// Joins [SeqOrderFact]s across live branches [live] and propagates key type onto [dst_id].
+/// Joins `SeqOrderFact`s across live branches [live] and propagates key type onto [dst_id].
 ///
 /// ## Params
 /// - [env]: Order check environment.

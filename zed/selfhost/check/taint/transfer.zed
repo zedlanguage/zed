@@ -1,4 +1,4 @@
-//! Iterative taint-facet AST extraction, port-source classification, and zero-allocation [TaintVal] transfer
+//! Iterative taint-facet AST extraction, port-source classification, and zero-allocation `TaintVal` transfer
 //! algebra (`design/04-04 §6.1`).
 //!
 //! Mirrors: crates/zed-check/src/taint/transfer.rs
@@ -254,7 +254,7 @@ is_taint_label_builtin_port(ast: AstArena, root: ExprId, interner: StringInterne
   };
 }.found;
 
-/// Applies `with taint(...)` / `with secret()` to a live [TaintVal].
+/// Applies `with taint(...)` / `with secret()` to a live `TaintVal`.
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
@@ -299,7 +299,7 @@ apply_with_facet_taint(
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Result [TaintVal].
+/// Result `TaintVal`.
 apply_read_facet_taint(rv: TaintVal, facet: SymId, interner: StringInterner) -> TaintVal {
   nm = match interner_resolve(interner, facet) { #none -> "", s -> s };
   if is_domain_read_facet(nm) { rv with { val = rv.domain } } else { rv }

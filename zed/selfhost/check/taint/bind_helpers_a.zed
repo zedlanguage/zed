@@ -57,7 +57,7 @@ import syntax.ast.ids.{DeclId, ExprId, TypeId};
 /// - [tv]: Taint value to join.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_def_var_taint(b: TaintBuilder, def_id: DefId, tv: TaintVal) -> TaintBuilder {
   prev = b.def_var_taint.get(def_id.raw) else #notFound -> taint_val_clean();
   joined = taint_val_join(prev, tv);
@@ -83,7 +83,7 @@ record_def_var_taint(b: TaintBuilder, def_id: DefId, tv: TaintVal) -> TaintBuild
 /// - [tv]: Evaluated RHS taint value.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_local_capture_flow(b: TaintBuilder, def_id: DefId, tv: TaintVal) -> TaintBuilder = if !b.record_flows {
   b
 } else {
@@ -106,7 +106,7 @@ record_local_capture_flow(b: TaintBuilder, def_id: DefId, tv: TaintVal) -> Taint
 /// - [nid]: Interned value-bind node index.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 register_bind_aliases(b: TaintBuilder, did: DeclId, primary: DefId | #none, nid: int) -> TaintBuilder {
   all_defs = resolved_decl_all_defs(b.resolved, did);
   loop i {
@@ -139,7 +139,7 @@ register_bind_aliases(b: TaintBuilder, did: DeclId, primary: DefId | #none, nid:
 /// - [tv]: Stripped taint value.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_value_bind_taint(b: TaintBuilder, primary: DefId, tv: TaintVal) -> TaintBuilder {
   b1 = record_def_var_taint(b, primary, tv);
   aliases: [DefId] = b1.bind_alias_defs.get(primary.raw) else #notFound -> [];
@@ -264,7 +264,7 @@ register_top_expr(
 /// - [owner_nid]: Optional enclosing callable owner.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 local push_alias_binds(
   b: TaintBuilder,
   targets: [BindTarget],
@@ -326,7 +326,7 @@ local push_alias_binds(
 /// - [owner_nid]: Optional enclosing callable owner.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_bind_meta(
   b: TaintBuilder,
   targets: [BindTarget],

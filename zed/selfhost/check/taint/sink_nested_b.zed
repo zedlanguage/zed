@@ -181,7 +181,7 @@ schedule_ctor_flow(
 
 /// Evaluates expression value flow bottom-up iteratively with optional dependency recording.
 ///
-/// Attaches [fields] slice values starting at [start] into a new [ExprFlowVal].
+/// Attaches [fields] slice values starting at [start] into a new `ExprFlowVal`.
 ///
 /// ## Params
 /// - [vals]: Value stack.
@@ -189,7 +189,7 @@ schedule_ctor_flow(
 /// - [fields]: Field symbol names.
 ///
 /// ## Returns
-/// Aggregated [ExprFlowVal].
+/// Aggregated `ExprFlowVal`.
 attach_flow_fields_slice(vals: [ExprFlowVal], start: int, fields: [SymId]) -> ExprFlowVal = loop i {
   initial .acc = expr_flow_val_empty();
   while i < fields.len;

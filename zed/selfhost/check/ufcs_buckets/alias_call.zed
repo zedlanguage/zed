@@ -110,7 +110,7 @@ local prepare_alias_pre_dispatch(
   }
 }
 
-/// Dispatches an overload-alias call through [resolve_overload_set], enforcing alias annotation domains.
+/// Dispatches an overload-alias call through `resolve_overload_set`, enforcing alias annotation domains.
 dispatch_alias_call(
   env: TypeEnv,
   resolved: ResolvedUnit,

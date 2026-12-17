@@ -1,4 +1,4 @@
-//! Strictly iterative path-addressed subexpression rewriting for [TheoryExpr].
+//! Strictly iterative path-addressed subexpression rewriting for `TheoryExpr`.
 //!
 //! Mirrors: crates/zed-check/src/theories/expr_subst.rs
 
@@ -28,7 +28,7 @@ import intern.interner.{SymId};
 
 import span.types.{Span};
 
-/// Zipper frame used to rebuild [TheoryExpr] after replacing the target subterm.
+/// Zipper frame used to rebuild `TheoryExpr` after replacing the target subterm.
 local type ZipFrame = #zUnary(TheoryUnOp)
   | #zBinLhs(TheoryBinOp, TheoryExpr)
   | #zBinRhs(TheoryBinOp, TheoryExpr)

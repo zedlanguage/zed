@@ -58,7 +58,7 @@ slot_set_id_empty() -> SlotSetId = SlotSetId(raw: 0);
 /// - [expr]: Optional explicit argument expression handle.
 /// - [pun_def]: Optional punned argument `DefId`.
 /// - [src_path]: Projected relative field path.
-/// - [val]: Evaluated [TaintVal].
+/// - [val]: Evaluated `TaintVal`.
 /// - [span]: Source span.
 /// - [carried_env]: Optional arena [EnvId].
 struct MappedArgSlot {

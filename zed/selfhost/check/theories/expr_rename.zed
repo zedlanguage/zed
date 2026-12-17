@@ -152,7 +152,7 @@ rename_ops_in_expr(expr: TheoryExpr, op_map: Map(int, SymId)) -> TheoryExpr {
 /// - [op_map]: Operation renaming map.
 ///
 /// ## Returns
-/// Updated [TheoryLawKind].
+/// Updated `TheoryLawKind`.
 rename_law_kind(kind: TheoryLawKind, op_map: Map(int, SymId)) -> TheoryLawKind = match kind {
   #associative(s) -> #associative(map_sym(op_map, s)),
   #commutative(s) -> #commutative(map_sym(op_map, s)),
@@ -184,7 +184,7 @@ rename_law_kind(kind: TheoryLawKind, op_map: Map(int, SymId)) -> TheoryLawKind =
 /// - [op_map]: Operation renaming map.
 ///
 /// ## Returns
-/// Updated [TheoryOpSpec].
+/// Updated `TheoryOpSpec`.
 rename_op_spec(op: TheoryOpSpec, op_map: Map(int, SymId)) -> TheoryOpSpec {
   if op_map.keys().len == 0 { op } else {
     refs = loop i {
@@ -224,7 +224,7 @@ rename_op_spec(op: TheoryOpSpec, op_map: Map(int, SymId)) -> TheoryOpSpec {
 /// - [law_renames]: Optional law name map.
 ///
 /// ## Returns
-/// Renamed [TheoryLaw].
+/// Renamed `TheoryLaw`.
 rename_law(item: TheoryLaw, op_map: Map(int, SymId), law_renames: Map(int, SymId)) -> TheoryLaw {
   new_name = map_sym(law_renames, item.name);
   if op_map.keys().len == 0 { item with { name = new_name } } else {

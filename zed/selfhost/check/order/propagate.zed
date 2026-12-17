@@ -1,4 +1,4 @@
-//! Automatic per-expression and inter-binding [SeqOrderFact] propagation across literals, ranges, blocks,
+//! Automatic per-expression and inter-binding `SeqOrderFact` propagation across literals, ranges, blocks,
 //! `if`/`match`/`else` joins, bindings, `.where`/`.discard`, `.map`, 2-arg `.slice`, `.keys`, `Set(...)`, and
 //! callee return summaries (`R3-02b2`).
 //!
@@ -53,7 +53,7 @@ import types.atoms.{without_atoms};
 /// - [ty]: Inferred type of [id].
 ///
 /// ## Returns
-/// Updated [OrderCheckEnv].
+/// Updated `OrderCheckEnv`.
 propagate_expr_order(
   env: OrderCheckEnv,
   inputs: OrderCheckInputs,
@@ -130,7 +130,7 @@ propagate_expr_order(
   }
 };
 
-/// Records the sound joined return [SeqOrderFact] for callable [def_id], walking all early returns.
+/// Records the sound joined return `SeqOrderFact` for callable [def_id], walking all early returns.
 ///
 /// ## Params
 /// - [env]: Order check environment.
@@ -139,7 +139,7 @@ propagate_expr_order(
 /// - [body]: Callable body expression handle.
 ///
 /// ## Returns
-/// Updated [OrderCheckEnv].
+/// Updated `OrderCheckEnv`.
 record_callable_return_order(
   env: OrderCheckEnv,
   inputs: OrderCheckInputs,

@@ -250,7 +250,7 @@ local check_literal_store_schemas_and_migrations(
 /// schemas.
 ///
 /// ## Params
-/// - [sw]: Active [StoreWireState].
+/// - [sw]: Active `StoreWireState`.
 /// - [arena]: Semantic `TypeArena`.
 /// - [diags]: Accumulating `DiagBag`.
 /// - [ast]: Parsed `AstArena`.

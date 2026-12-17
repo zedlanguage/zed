@@ -59,7 +59,7 @@ probe_arrow_compat_n(inp: BenchArrowInput) -> int = match check_arrow_name_compa
   #err(_) -> 0,
 };
 
-/// Builds an [OffsetStack] of depth [n] (strictly outside measured closure).
+/// Builds an `OffsetStack` of depth [n] (strictly outside measured closure).
 setup_offset_stack(n: int) -> OffsetStack = loop i {
   initial .st = offset_stack_new();
   while i < n;

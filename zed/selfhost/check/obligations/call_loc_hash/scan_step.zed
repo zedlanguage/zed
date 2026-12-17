@@ -44,7 +44,7 @@ import syntax.ast.decl_annot.{Annot};
 
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
 
-/// Worklist task for strictly iterative [UnitScan] traversal.
+/// Worklist task for strictly iterative `UnitScan` traversal.
 type ScanTask = #expr(ExprId)
   | #stmt(StmtId)
   | #pat(PatId)

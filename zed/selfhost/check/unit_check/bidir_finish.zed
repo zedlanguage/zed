@@ -180,7 +180,7 @@ local finish_op_or_call_step(st: EvalState, arena: UnitArena, ctx: UnitCheckCont
   other -> finish_scope_or_meta_step(st, arena, other),
 };
 
-/// Dispatches one post-order [WorkItem] step on [st].
+/// Dispatches one post-order `WorkItem` step on [st].
 ///
 /// ## Params
 /// - [st]: Current evaluator state.

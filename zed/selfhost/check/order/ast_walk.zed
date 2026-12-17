@@ -1,5 +1,5 @@
 //! Exhaustive iterative AST traversal helpers for static sequence order soundness, plus unit-wide
-//! `OrderTable`, `SeqOrderPlan`, and [OrderCheckEnv] state (`R3-02b2`).
+//! `OrderTable`, `SeqOrderPlan`, and `OrderCheckEnv` state (`R3-02b2`).
 //!
 //! Mirrors: crates/zed-check/src/order/ast_walk.rs
 

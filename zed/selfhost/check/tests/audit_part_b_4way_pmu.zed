@@ -1,0 +1,58 @@
+//! Consolidated 4-way differential parity & Core-0 Hardware-PMU scaling suite for `zed/selfhost/check/` Part
+//! B (`N–Z` subdirectories: `order`, `taint`, `witness`).
+
+import check.order.lattice_a.{
+  order_dir_flip,
+  order_key_identity,
+  order_key_surface_lambda_hint,
+  order_key_tuple_index,
+  order_rel_reversed,
+  order_rel_strict_asc,
+};
+
+import check.taint.path_map_a.{sym_path_key};
+
+import check.witness.diag.{format_witness_val};
+
+import domains.injective.types.{WitnessVal};
+
+import intern.interner.{SymId, interner_new};
+
+/// 4-way differential parity entry point (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF`).
+///
+/// Returns `0` when all Part B (`N–Z`) subsystem parity assertions hold.
+main() -> int {
+  o_ok = order_dir_flip(order_dir_flip(#asc)) == #asc
+    && order_rel_reversed(order_rel_strict_asc(order_key_identity())).dir == #desc
+    && order_key_surface_lambda_hint(order_key_tuple_index([1, 3])) == "x -> x[1][3]";
+  t_ok = sym_path_key([SymId(raw: 2), SymId(raw: 5), SymId(raw: 8)]) == "2.5.8";
+  wit_ok = format_witness_val(#wTuple(vals: [#wInt(v: 7), #wInt(v: 9)]), interner_new()) == "(7, 9)";
+  if o_ok && t_ok && wit_ok { 0 } else { 1 }
+}
+
+/// Core-0 PMU `O(1)` zero-allocation benchmark on `order_dir_flip` involution.
+bench_o1_order_dir_flip(n: int[0..=65536]) -> int {
+  d = if n mod 2 == 0 { #asc } else { #desc };
+  d2 = order_dir_flip(order_dir_flip(d));
+  if d2 == d { 1 } else { 0 }
+}
+
+/// Core-0 PMU `O(n)` linear scaling benchmark on `taint.path_map_a::sym_path_key`.
+bench_linear_taint_sym_path_key(n: int[0..=65536]) -> int {
+  syms = loop i {
+    initial .acc: [SymId] = [];
+    while i < n;
+    acc' = acc.push(SymId(raw: i + 1));
+  }.acc;
+  sym_path_key(syms).byte_len
+}
+
+/// Core-0 PMU `O(n)` linear scaling benchmark on `order.lattice_a::order_key_tuple_index`.
+bench_linear_order_tuple_key(n: int[0..=65536]) -> int {
+  idxs = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(i);
+  }.acc;
+  order_key_tuple_index(idxs).canonical.byte_len
+}

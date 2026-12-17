@@ -32,7 +32,7 @@ import syntax.ast.ids.{ExprId};
 /// - [expr]: Control-flow expression node.
 ///
 /// ## Returns
-/// Updated [QWalkState].
+/// Updated `QWalkState`.
 local sched_q_ctrl(dead: DeadBranchTable, st: QWalkState, expr: Expr) -> QWalkState = match expr {
   #if(ix) -> {
     l0: [ExprId] = [];
@@ -107,7 +107,7 @@ local sched_q_ctrl(dead: DeadBranchTable, st: QWalkState, expr: Expr) -> QWalkSt
 /// - [eid]: Expression handle.
 ///
 /// ## Returns
-/// Updated [QWalkState].
+/// Updated `QWalkState`.
 sched_q_expr(
   ctx: QuantWalkCtx,
   dead: DeadBranchTable,

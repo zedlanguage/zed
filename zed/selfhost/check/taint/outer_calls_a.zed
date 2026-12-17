@@ -96,7 +96,7 @@ local join_outer_arg_taints(
 /// - [call]: Outer parameter call record.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 push_outer_param_fn_call(b: TaintBuilder, nid: int, call: OuterParamFnCall) -> TaintBuilder = if nid < 0
   || nid >= b.node_outer_param_fn_calls.len { b } else {
   all0 = b.node_outer_param_fn_calls;
@@ -161,7 +161,7 @@ local is_direct_node_param(b: TaintBuilder, nid: int, expr: ExprId | #none) -> b
 /// - [chained_args]: Chained follow-up call arguments.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_outer_param_fn_call(
   b: TaintBuilder,
   owner_nid: int,

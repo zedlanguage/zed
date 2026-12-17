@@ -148,7 +148,7 @@ local record_reflect_goal(
 /// Checks all `#chain(...)` and `#reflect(...)` proof blocks across [top_decls].
 ///
 /// ## Params
-/// - [summary]: Accumulating [TheoriesWireSummary].
+/// - [summary]: Accumulating `TheoriesWireSummary`.
 /// - [diags]: Accumulating `DiagBag`.
 /// - [ast]: Parsed `AstArena`.
 /// - [top_decls]: Top-level declaration handles.

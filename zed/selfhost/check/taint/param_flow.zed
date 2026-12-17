@@ -105,7 +105,7 @@ collect_loop_flow_fields(ast: AstArena, interner: StringInterner, body: ExprId) 
   (res.fields, res.roots)
 }
 
-/// Builds a parameter-to-sink [TaintViolation].
+/// Builds a parameter-to-sink `TaintViolation`.
 ///
 /// ## Params
 /// - [callee_name]: Callee name.
@@ -116,7 +116,7 @@ collect_loop_flow_fields(ast: AstArena, interner: StringInterner, body: ExprId) 
 /// - [lattice]: Active taint lattice.
 ///
 /// ## Returns
-/// Populated [TaintViolation].
+/// Populated `TaintViolation`.
 make_param_sink_violation(
   callee_name: Utf8String,
   param_idx: int,

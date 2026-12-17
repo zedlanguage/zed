@@ -1,4 +1,4 @@
-//! Surface AST lambda and key-extractor analysis for [OrderKeyId] and element-wise `.map` order propagation
+//! Surface AST lambda and key-extractor analysis for `OrderKeyId` and element-wise `.map` order propagation
 //! (`R3-02b2`). 100% iterative (zero native AST recursion).
 //!
 //! Mirrors: crates/zed-check/src/order/key_extract.rs
@@ -161,7 +161,7 @@ local extract_tuple_key(
   (run.ar, extracted_key_direct(k))
 }
 
-/// Extracts canonical [ExtractedOrderKey] from a lambda body expression [body].
+/// Extracts canonical `ExtractedOrderKey` from a lambda body expression [body].
 ///
 /// ## Params
 /// - [inputs]: Order check inputs.
@@ -207,7 +207,7 @@ local extract_body_order_key(
   }
 };
 
-/// Extracts a canonical [ExtractedOrderKey] from key-extractor expression [key_expr].
+/// Extracts a canonical `ExtractedOrderKey` from key-extractor expression [key_expr].
 ///
 /// ## Params
 /// - [inputs]: Order check inputs.
@@ -281,7 +281,7 @@ extract_order_key(
   }
 }
 
-/// Extracts a canonical [ExtractedOrderKey] from the first expression in [arg_exprs], or identity.
+/// Extracts a canonical `ExtractedOrderKey` from the first expression in [arg_exprs], or identity.
 ///
 /// ## Params
 /// - [inputs]: Order check inputs.

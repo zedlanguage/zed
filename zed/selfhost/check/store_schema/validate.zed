@@ -291,7 +291,7 @@ local validate_indexes(
   (st.idx_index, st.diags)
 }
 
-/// Validates a compile-time pinned [VersionedStoreSchema] in `O(|cols| + |indexes|)`.
+/// Validates a compile-time pinned `VersionedStoreSchema` in `O(|cols| + |indexes|)`.
 validate_store_schema(schema: VersionedStoreSchema, it: StringInterner) -> ValidateSchemaRes {
   sname = sym_name(it, schema.name);
   d0 = validate_header(schema, sname);

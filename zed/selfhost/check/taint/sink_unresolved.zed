@@ -47,7 +47,7 @@ import span.types.{span_synthetic};
 /// - [summaries]: Converged summaries.
 ///
 /// ## Returns
-/// Evaluated callback return [TaintVal].
+/// Evaluated callback return `TaintVal`.
 eval_hof_callback_ret_base(
   b: TaintBuilder,
   tid: int,

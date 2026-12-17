@@ -1,5 +1,5 @@
 //! Per-evaluation closure environment map (`ClosureEnvMap`) and higher-order parameter-call records
-//! (`ParamFnCall`, `OuterParamFnCall`, `HofCallback`) over [ClosureEnvArena] handles.
+//! (`ParamFnCall`, `OuterParamFnCall`, `HofCallback`) over `ClosureEnvArena` handles.
 //!
 //! Mirrors: crates/zed-check/src/taint/closure_env_map.rs
 
@@ -32,11 +32,11 @@ import span.types.{Span};
 
 import syntax.ast.ids.{ExprId};
 
-/// Per-evaluation field-sensitive capture environment map storing compact [EnvId] handles.
+/// Per-evaluation field-sensitive capture environment map storing compact `EnvId` handles.
 ///
 /// ## Fields
-/// - [expr_env]: Map from `ExprId` to [EnvId].
-/// - [local_env]: Map from `DefId.raw` to [EnvId].
+/// - [expr_env]: Map from `ExprId` to `EnvId`.
+/// - [local_env]: Map from `DefId.raw` to `EnvId`.
 struct ClosureEnvMap { expr_env: Map(int, EnvId), local_env: Map(int, EnvId) }
 
 /// Empty [ClosureEnvMap].
@@ -170,10 +170,10 @@ cenv_attach_expr_field(
 /// - [m]: Closure environment map.
 /// - [def_id]: Definition handle.
 /// - [value_bind_nodes]: Map from `DefId.raw` to value-bind node id.
-/// - [node_ret_closure_env]: Per-node returned [EnvId] array.
+/// - [node_ret_closure_env]: Per-node returned `EnvId` array.
 ///
 /// ## Returns
-/// Non-empty [EnvId] or `#none`.
+/// Non-empty `EnvId` or `#none`.
 cenv_get_def(
   m: ClosureEnvMap,
   def_id: DefId,
@@ -200,7 +200,7 @@ cenv_get_def(
 /// - [node_ret_closure_env]: Per-node returned environments.
 ///
 /// ## Returns
-/// Non-empty [EnvId] or `#none`.
+/// Non-empty `EnvId` or `#none`.
 cenv_get_expr_or_def(
   m: ClosureEnvMap,
   expr: ExprId | #none,

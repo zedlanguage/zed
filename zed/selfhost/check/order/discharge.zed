@@ -48,7 +48,7 @@ sort_decision_hash_tag(d: SortPruningDecision) -> int = match d {
   #stableSort -> 3,
 };
 
-/// Parameters describing a sort operation to discharge against a known [SeqOrderFact].
+/// Parameters describing a sort operation to discharge against a known `SeqOrderFact`.
 ///
 /// ## Fields
 /// - [key_id]: Requested canonical sort key.

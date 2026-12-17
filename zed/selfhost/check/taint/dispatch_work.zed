@@ -349,7 +349,7 @@ local run_dispatch_worklist(
   (run.cur, run.out, run.vs)
 }
 
-/// Iterative entry point for dispatching one [ParamFnCall] across mapped caller [slots].
+/// Iterative entry point for dispatching one `ParamFnCall` across mapped caller [slots].
 ///
 /// ## Params
 /// - [b]: Taint builder.

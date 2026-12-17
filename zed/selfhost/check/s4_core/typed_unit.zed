@@ -139,7 +139,7 @@ typed_selected_pun_entry(u: TypedUnit, site: PunSite) -> #some(DefId | #none) | 
   match u.selected_puns.get(pun_site_key(site)) { #notFound -> #absent, entry -> #some(entry) }
 }
 
-/// Returns the lowered [StructInfo] for [def_id], or `#none`.
+/// Returns the lowered `StructInfo` for [def_id], or `#none`.
 typed_struct_info(u: TypedUnit, def_id: DefId) -> StructInfo | #none = u.structs.get(def_id.raw)
   else #notFound -> #none;
 

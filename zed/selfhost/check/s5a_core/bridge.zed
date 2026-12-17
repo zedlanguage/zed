@@ -241,7 +241,7 @@ extract_single_str_arg(ast: AstArena, args: [CallArg], interner: StringInterner)
 /// Synthesizes a unary operator (`-`, `!`) in [env].
 ///
 /// ## Params
-/// - [env]: Active [TypeEnv].
+/// - [env]: Active `TypeEnv`.
 /// - [op]: Unary operator.
 /// - [arg]: Operand `TypeId`.
 ///
@@ -266,7 +266,7 @@ synth_unary_op(env: TypeEnv, op: UnaryOp, arg: TypeId) -> (TypeEnv, TypeId) {
 /// Synthesizes a binary operator (`+`, `-`, `*`, `/`, `div`, `mod`, `++`, comparisons) in [env].
 ///
 /// ## Params
-/// - [env]: Active [TypeEnv].
+/// - [env]: Active `TypeEnv`.
 /// - [op]: Binary operator.
 /// - [lhs]: Left operand `TypeId`.
 /// - [rhs]: Right operand `TypeId`.
@@ -307,7 +307,7 @@ synth_binary_op(env: TypeEnv, op: BinOp, lhs: TypeId, rhs: TypeId) -> (TypeEnv, 
 /// Synthesizes a range expression `start..<end` / `start..=end` / `start..`.
 ///
 /// ## Params
-/// - [env]: Active [TypeEnv].
+/// - [env]: Active `TypeEnv`.
 /// - [start_ty]: Lower endpoint `TypeId`.
 /// - [end_opt]: Optional upper endpoint `TypeId`.
 ///
@@ -328,7 +328,7 @@ synth_range_op(env: TypeEnv, start_ty: TypeId, end_opt: TypeId | #none) -> (Type
 /// Validates a port descriptor [port] against `@nonblocking` rules (`ports.rs::check_port_descriptor`).
 ///
 /// ## Params
-/// - [port]: Capability [PortSpec].
+/// - [port]: Capability `PortSpec`.
 /// - [in_nonblocking_fn]: `true` inside a `@nonblocking` function.
 /// - [interner]: Shared `StringInterner`.
 ///
@@ -352,7 +352,7 @@ check_port_descriptor_basic(port: PortSpec, in_nonblocking_fn: bool, interner: S
 /// Validates a port operation against enclosing `PureRegionKind` regions (`ports.rs::check_port_purity`).
 ///
 /// ## Params
-/// - [port]: Capability [PortSpec].
+/// - [port]: Capability `PortSpec`.
 /// - [regions]: Enclosing pure region stack.
 /// - [is_write]: `true` for output push / store write.
 /// - [span]: Call/use span.

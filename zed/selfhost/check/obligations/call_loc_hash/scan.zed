@@ -130,7 +130,7 @@ local classify_top_decl(ast: AstArena, did: DeclId, it: StringInterner, top: Top
   }
 }
 
-/// Scans [top_decls] in one iterative `O(V + E)` pass to construct [DiagFnIndex].
+/// Scans [top_decls] in one iterative `O(V + E)` pass to construct `DiagFnIndex`.
 collect_diag_fn_index(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> DiagFnIndex {
   top = loop i {
     initial .t = top_class_empty();

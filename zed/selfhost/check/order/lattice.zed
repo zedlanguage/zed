@@ -29,7 +29,7 @@ import hash.hasher.{Hasher, hasher_new};
 /// - [b]: Second branch order fact.
 ///
 /// ## Returns
-/// Joined [SeqOrderFact].
+/// Joined `SeqOrderFact`.
 seq_order_join(a: SeqOrderFact, b: SeqOrderFact) -> SeqOrderFact = match (a, b) {
   (#trivial, x) -> x,
   (x, #trivial) -> x,
@@ -54,7 +54,7 @@ seq_order_join(a: SeqOrderFact, b: SeqOrderFact) -> SeqOrderFact = match (a, b) 
 /// - [b]: Second order fact.
 ///
 /// ## Returns
-/// Meet [SeqOrderFact].
+/// Meet `SeqOrderFact`.
 seq_order_meet(a: SeqOrderFact, b: SeqOrderFact) -> SeqOrderFact = match (a, b) {
   (#unknown, x) -> x,
   (x, #unknown) -> x,
@@ -78,7 +78,7 @@ seq_order_meet(a: SeqOrderFact, b: SeqOrderFact) -> SeqOrderFact = match (a, b) 
 /// - [f]: Input order fact.
 ///
 /// ## Returns
-/// Reversed [SeqOrderFact].
+/// Reversed `SeqOrderFact`.
 seq_order_reverse(f: SeqOrderFact) -> SeqOrderFact = match f {
   #trivial -> #trivial,
   #unknown -> #unknown,
@@ -92,7 +92,7 @@ seq_order_reverse(f: SeqOrderFact) -> SeqOrderFact = match f {
 /// - [is_len_le_one]: `true` when length `<= 1` is proven.
 ///
 /// ## Returns
-/// Refined [SeqOrderFact].
+/// Refined `SeqOrderFact`.
 seq_order_refine_trivial(f: SeqOrderFact, is_len_le_one: bool) -> SeqOrderFact = if is_len_le_one {
   #trivial
 } else { f };

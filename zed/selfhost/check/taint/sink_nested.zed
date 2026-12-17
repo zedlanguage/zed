@@ -343,7 +343,7 @@ eval_expr_flow_in_deps(
 /// - [root]: Root expression.
 ///
 /// ## Returns
-/// Evaluated [ExprFlowVal].
+/// Evaluated `ExprFlowVal`.
 eval_expr_flow(b: TaintBuilder, root: ExprId) -> ExprFlowVal = eval_expr_flow_in_deps(
   b,
   root,
@@ -359,7 +359,7 @@ eval_expr_flow(b: TaintBuilder, root: ExprId) -> ExprFlowVal = eval_expr_flow_in
 /// - [cur_fn_nid]: Optional enclosing callable owner.
 ///
 /// ## Returns
-/// Evaluated [ExprFlowVal].
+/// Evaluated `ExprFlowVal`.
 eval_expr_flow_in(
   b: TaintBuilder,
   root: ExprId,

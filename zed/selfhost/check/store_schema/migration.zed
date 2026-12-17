@@ -91,7 +91,7 @@ type CheckMigrationRes = #ok(MigrationReport) | #err([DiagDoc]);
 /// Result of [check_migration_chain].
 type CheckMigrationChainRes = #ok([MigrationReport]) | #err([DiagDoc]);
 
-/// Constructs an empty strict-lossless [MigrationPlan] between [from_version] and [to_version].
+/// Constructs an empty strict-lossless `MigrationPlan` between [from_version] and [to_version].
 migration_plan_empty(from_version: int, to_version: int, span: Span) -> MigrationPlan = MigrationPlan(
   from_version:,
   to_version:,
@@ -285,7 +285,7 @@ local check_migration_headers(
   } else { d3 }
 }
 
-/// Verifies a [MigrationPlan] transitioning between already-validated [from] and [to] schemas.
+/// Verifies a `MigrationPlan` transitioning between already-validated [from] and [to] schemas.
 check_validated_migration(
   from: ValidatedStoreSchema,
   to: ValidatedStoreSchema,

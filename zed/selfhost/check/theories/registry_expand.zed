@@ -348,7 +348,7 @@ local has_comm_law(laws: [TheoryLaw], op_opt: SymId | #none) -> bool = match op_
   }.found,
 };
 
-/// Finalizes an accumulated [ExpandAcc] into a validated [ExpandedTheory].
+/// Finalizes an accumulated [ExpandAcc] into a validated `ExpandedTheory`.
 local finalize_expanded(
   acc: ExpandAcc,
   next_id: TheoryId,
@@ -392,7 +392,7 @@ local finalize_expanded(
   }
 }
 
-/// Expands all imports and own declarations of [decl] into a validated [ExpandedTheory].
+/// Expands all imports and own declarations of [decl] into a validated `ExpandedTheory`.
 expand_theory_dag(
   existing: [ExpandedTheory],
   next_id: TheoryId,

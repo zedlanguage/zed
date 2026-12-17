@@ -347,7 +347,7 @@ const_val_as_rat(val: ConstNumericVal | #none) -> Rat | #none = match val {
   } else { #none },
 };
 
-/// Constructs a derived [QuantityType] with explicit [numeric], [unit], and [assumed] flag.
+/// Constructs a derived `QuantityType` with explicit [numeric], [unit], and [assumed] flag.
 ///
 /// ## Params
 /// - [numeric]: Scalar numeric kind.
@@ -355,7 +355,7 @@ const_val_as_rat(val: ConstNumericVal | #none) -> Rat | #none = match val {
 /// - [assumed]: Propagated 1-bit `assumed` flag.
 ///
 /// ## Returns
-/// Derived [QuantityType].
+/// Derived `QuantityType`.
 make_derived_qty(numeric: NumericKind, unit: Unit, assumed: bool) -> QuantityType = QuantityType(
   numeric:,
   unit: GradedUnit(unit:, assumed:),

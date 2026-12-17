@@ -1,4 +1,4 @@
-//! Surface AST lambda and key-extractor analysis for [OrderKeyId] and element-wise `.map` order propagation
+//! Surface AST lambda and key-extractor analysis for `OrderKeyId` and element-wise `.map` order propagation
 //! (`R3-02b2`). 100% iterative (zero native AST recursion).
 //!
 //! Mirrors: crates/zed-check/src/order/key_extract.rs

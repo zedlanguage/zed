@@ -218,7 +218,7 @@ cmp_to_int_interval(op: RefineCmpOp, k: int) -> Interval = match op {
   #eq -> iv_singleton(k),
 };
 
-/// Maps a bracket `RefineCmpOp` to its corresponding [WhereBinOp].
+/// Maps a bracket `RefineCmpOp` to its corresponding `WhereBinOp`.
 refine_cmp_to_where(op: RefineCmpOp) -> WhereBinOp = match op {
   #lt -> #lt,
   #le -> #le,

@@ -32,7 +32,7 @@ import syntax.ast.ids.{ExprId};
 /// - [closure_envs]: Active closure environment map.
 ///
 /// ## Returns
-/// Map from field `SymId.raw` to [MappedArgSlot].
+/// Map from field `SymId.raw` to `MappedArgSlot`.
 map_ctor_arg_slots(
   b: TaintBuilder,
   call_eid: ExprId,

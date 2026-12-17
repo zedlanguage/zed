@@ -16,7 +16,7 @@ import diag.model.{diag_error, diag_with_note, diag_with_secondary_label};
 
 import span.types.{Span};
 
-/// Builds a [TaintViolation] for a declared return-taint violation.
+/// Builds a `TaintViolation` for a declared return-taint violation.
 ///
 /// ## Params
 /// - [fn_name]: Enclosing function name.
@@ -27,7 +27,7 @@ import span.types.{Span};
 /// - [lattice]: Active taint lattice.
 ///
 /// ## Returns
-/// Populated [TaintViolation].
+/// Populated `TaintViolation`.
 make_return_violation(
   fn_name: Utf8String,
   actual: TaintSet,
@@ -67,7 +67,7 @@ make_return_violation(
   )
 }
 
-/// Builds a [TaintViolation] for a declared parameter-taint violation.
+/// Builds a `TaintViolation` for a declared parameter-taint violation.
 ///
 /// ## Params
 /// - [callee_name]: Callee name.
@@ -79,7 +79,7 @@ make_return_violation(
 /// - [lattice]: Active taint lattice.
 ///
 /// ## Returns
-/// Populated [TaintViolation].
+/// Populated `TaintViolation`.
 make_param_violation(
   callee_name: Utf8String,
   param_idx: int,

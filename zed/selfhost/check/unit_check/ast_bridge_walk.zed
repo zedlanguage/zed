@@ -34,7 +34,7 @@ import syntax.ast.remap.{remap_child_exprs_rev};
 /// - [q]: Active work queues.
 ///
 /// ## Returns
-/// Updated [AstWorkQueues].
+/// Updated `AstWorkQueues`.
 local push_ctrl_expr_children(expr: Expr, q: AstWorkQueues) -> AstWorkQueues = match expr {
   #if(ix) -> {
     e1 = match ix.else_branch { #none -> q.exprs, eb -> q.exprs.push(eb) };
@@ -97,7 +97,7 @@ local push_ctrl_expr_children(expr: Expr, q: AstWorkQueues) -> AstWorkQueues = m
 /// - [q]: Active work queues.
 ///
 /// ## Returns
-/// Updated [AstWorkQueues].
+/// Updated `AstWorkQueues`.
 local push_compound_expr_children(expr: Expr, q: AstWorkQueues) -> AstWorkQueues = match expr {
   #record(fs) -> {
     def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
@@ -150,7 +150,7 @@ local push_compound_expr_children(expr: Expr, q: AstWorkQueues) -> AstWorkQueues
 /// - [q]: Active work queues.
 ///
 /// ## Returns
-/// Updated [AstWorkQueues].
+/// Updated `AstWorkQueues`.
 local push_stmt_children(stmt: Stmt, q: AstWorkQueues) -> AstWorkQueues = match stmt {
   #bind(b) -> {
     ts = match b.ty { #none -> q.types, tid -> q.types.push((tid, #localBinding)) };
@@ -188,7 +188,7 @@ local push_stmt_children(stmt: Stmt, q: AstWorkQueues) -> AstWorkQueues = match 
 /// - [q]: Active work queues.
 ///
 /// ## Returns
-/// Updated [AstWorkQueues].
+/// Updated `AstWorkQueues`.
 local push_block(stmts: [StmtId], tail: ExprId | #none, ast: AstArena, q: AstWorkQueues) -> AstWorkQueues {
   q0 = match tail { #none -> q, t -> q with { exprs = q.exprs.push(t) } };
   loop {
@@ -209,7 +209,7 @@ local push_block(stmts: [StmtId], tail: ExprId | #none, ast: AstArena, q: AstWor
 /// - [q]: Active work queues.
 ///
 /// ## Returns
-/// Updated [AstWorkQueues].
+/// Updated `AstWorkQueues`.
 push_expr_children(expr: Expr, ast: AstArena, q: AstWorkQueues) -> AstWorkQueues = match expr {
   #withFacet(wf) -> q with { exprs = push_callee_and_args(q.exprs, wf.base, wf.args) },
   #without(wo) -> {

@@ -329,10 +329,10 @@ wire_omitted_struct_default_edges(
 /// - [b]: Taint builder.
 /// - [dnid]: Struct default node index.
 /// - [summaries]: Converged callable summaries.
-/// - [field_slots]: Map from preceding field `SymId.raw` to [MappedArgSlot].
+/// - [field_slots]: Map from preceding field `SymId.raw` to `MappedArgSlot`.
 ///
 /// ## Returns
-/// Evaluated [TaintVal].
+/// Evaluated `TaintVal`.
 eval_struct_default_scalar_val(
   b: TaintBuilder,
   dnid: int,

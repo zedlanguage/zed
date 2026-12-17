@@ -92,7 +92,7 @@ local collect_expr(b: OrderCapBuilder, eid: ExprId, decl_work: [(DeclId, bool)],
 /// - [top_decls]: Top-level declaration handles.
 ///
 /// ## Returns
-/// Populated [OrderCapBuilder].
+/// Populated `OrderCapBuilder`.
 collect_order_cap_unit(b: OrderCapBuilder, top_decls: [DeclId]) -> OrderCapBuilder {
   dw0 = loop i {
     initial .dw: [(DeclId, bool)] = [];

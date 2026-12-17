@@ -31,7 +31,7 @@ import check.taint.transfer_a.{taint_val_clean, taint_val_from_set, taint_val_jo
 
 import span.types.{Span};
 
-/// Instantiates a recorded [OuterParamFnCallArg] against [callee_slots] and optional captured [env].
+/// Instantiates a recorded `OuterParamFnCallArg` against [callee_slots] and optional captured [env].
 ///
 /// ## Params
 /// - [arena]: Closure environment arena.

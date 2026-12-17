@@ -100,7 +100,7 @@ expr_may_name_direct_sink(resolved: ResolvedUnitCtx, expr: ExprId) -> bool = mat
 /// - [tv]: Taint value reaching a clean sink.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_sink_demand(b: TaintBuilder, tv: TaintVal) -> TaintBuilder {
   b0 = b with { cur_sink_pmask = param_mask_union(b.cur_sink_pmask, tv.param_mask) };
   loop i {
@@ -144,7 +144,7 @@ local param_fn_args_eq(a: [ParamFnCallArg], b: [ParamFnCallArg]) -> bool = if a.
   }.ok
 };
 
-/// Structural equality of two [ParamFnCall] entries.
+/// Structural equality of two `ParamFnCall` entries.
 ///
 /// ## Params
 /// - [a]: Left call.
@@ -174,7 +174,7 @@ param_fn_call_eq(a: ParamFnCall, b: ParamFnCall) -> bool = a.fn_param == b.fn_pa
 /// - [call]: Parameter call record.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 push_param_fn_call(b: TaintBuilder, nid: int, call: ParamFnCall) -> TaintBuilder = if nid < 0
   || nid >= b.node_param_fn_calls.len { b } else {
   all0 = b.node_param_fn_calls;
@@ -204,7 +204,7 @@ push_param_fn_call(b: TaintBuilder, nid: int, call: ParamFnCall) -> TaintBuilder
 /// - [call_args]: Recorded argument descriptions.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_synthetic_param_fn_call(
   b: TaintBuilder,
   callee_pmask: ParamMask,
@@ -239,7 +239,7 @@ record_synthetic_param_fn_call(
 /// - [arg_vals]: Evaluated argument taint values.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_param_fn_call(
   b: TaintBuilder,
   callee_pmask: ParamMask,
@@ -291,7 +291,7 @@ is_param_ufcs_call(b: TaintBuilder, call_eid: ExprId, method: SymId) -> bool {
 /// - [arg_vals]: Evaluated argument taint values.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_param_ufcs_call(
   b: TaintBuilder,
   method: SymId,
@@ -338,7 +338,7 @@ record_param_ufcs_call(
 /// - [def_id]: Referenced identifier `DefId`.
 ///
 /// ## Returns
-/// [TaintVal] or `#none`.
+/// `TaintVal` or `#none`.
 lookup_default_preceding_taint(b: TaintBuilder, def_id: DefId) -> TaintVal | #none = match b.cur_eval_nid {
   #none -> #none,
   cur -> {

@@ -70,7 +70,7 @@ import syntax.ast.ids.{ExprId};
 /// - [t]: Observed argument taint.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_lambda_param_taint(
   b: TaintBuilder,
   lam_eid: ExprId,
@@ -99,7 +99,7 @@ record_lambda_param_taint(
 /// - [prev_vals]: Preceding parameter slot values.
 ///
 /// ## Returns
-/// Evaluated [TaintVal].
+/// Evaluated `TaintVal`.
 eval_omitted_param_default(
   b: TaintBuilder,
   dnid: int,

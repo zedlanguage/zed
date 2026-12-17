@@ -32,7 +32,7 @@ import domains.units.ext_rat.{Rat, rat_add, rat_is_zero, rat_zero};
 /// - [slope]: Integer slope.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 classify_int_slope(slope: int) -> Monotonicity = if slope == 0 { #constant } else if slope > 0 {
   #strictIncreasing
 } else { #strictDecreasing };
@@ -43,7 +43,7 @@ classify_int_slope(slope: int) -> Monotonicity = if slope == 0 { #constant } els
 /// - [slope]: Rational slope.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 classify_rat_slope(slope: Rat) -> Monotonicity = if rat_is_zero(slope) { #constant } else if slope.num > 0 {
   #strictIncreasing
 } else { #strictDecreasing };
@@ -54,7 +54,7 @@ classify_rat_slope(slope: Rat) -> Monotonicity = if rat_is_zero(slope) { #consta
 /// - [terms]: Integer linear terms.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 classify_int_linear_terms(terms: [IntTerm]) -> Monotonicity {
   scan = loop i {
     initial .slope = 0;
@@ -78,7 +78,7 @@ classify_int_linear_terms(terms: [IntTerm]) -> Monotonicity {
 /// - [terms]: Rational linear terms.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 classify_rat_linear_terms(terms: [RatTerm]) -> Monotonicity {
   scan = loop i {
     initial .slope = rat_zero();
@@ -103,7 +103,7 @@ classify_rat_linear_terms(terms: [RatTerm]) -> Monotonicity {
 /// - [domain]: Coordinate domain.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 classify_int_pow_monotonicity(exp: int, domain: KeyDomain) -> Monotonicity = match domain {
   #intDom(id) -> if exp == 0 { #constant } else if exp mod 2 == 1 { #strictIncreasing } else {
     non_neg = match iv_lo(id.interval) { #none -> false, lo -> bound_cmp(lo, #finite(v: 0)) != #lt };
@@ -256,7 +256,7 @@ local pieces_disjoint_and_cover(base_iv: Interval, pieces: [ActivePiece]) -> boo
 /// - [pieces]: Sorted active pieces.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 local classify_sorted_pieces(pieces: [ActivePiece]) -> Monotonicity {
   sent = ActivePiece(iv: #empty, slope: 0, img_lo: #negInf, img_hi: #negInf, is_singleton: false);
   all_const = loop i {
@@ -316,7 +316,7 @@ local classify_sorted_pieces(pieces: [ActivePiece]) -> Monotonicity {
 /// - [domain]: Coordinate domain.
 ///
 /// ## Returns
-/// [Monotonicity].
+/// `Monotonicity`.
 classify_piecewise_monotonicity(branches: [PieceBranch], domain: KeyDomain) -> Monotonicity = match domain {
   #intDom(base_dom) -> {
     _ = cong_top();

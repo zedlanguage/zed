@@ -57,7 +57,7 @@ import syntax.ast.ids.{ExprId};
 /// - [remaining_chain]: Chained follow-up steps.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 forward_outer_slot_call(
   b: TaintBuilder,
   outer: OuterCaptures,
@@ -285,7 +285,7 @@ lift_outer_call_to_owner(
 /// - [remaining_chain]: Chained follow-up steps.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 forward_outer_call_to_cur(
   b: TaintBuilder,
   oc: OuterParamFnCall,

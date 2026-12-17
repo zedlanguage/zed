@@ -1,4 +1,4 @@
-//! Strictly iterative bottom-up `O(N log N)` commutative-monoid AC normalizer for [TheoryExpr].
+//! Strictly iterative bottom-up `O(N log N)` commutative-monoid AC normalizer for `TheoryExpr`.
 //!
 //! Mirrors: crates/zed-check/src/theories/norm_sort.rs
 

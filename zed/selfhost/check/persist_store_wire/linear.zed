@@ -388,7 +388,7 @@ local run_linear_walk(
 /// Checks linear `StoreTxn` consumption across all top-level functions, methods, and bindings.
 ///
 /// ## Params
-/// - [sw]: Active [StoreWireState].
+/// - [sw]: Active `StoreWireState`.
 /// - [diags]: Accumulating `DiagBag`.
 /// - [ast]: Parsed `AstArena`.
 /// - [top_decls]: Top-level declarations.

@@ -54,7 +54,7 @@ type RefineCoercionOutcome = #staticallyEntailed(RefinedType)
   | #alwaysFailing(DiagDoc)
   | #runtimeChecked(RefinedType, TypeId);
 
-/// Builds an opaque fallback [RefinedType] for [expr] with polarity [pol].
+/// Builds an opaque fallback `RefinedType` for [expr] with polarity [pol].
 local mk_opaque_refined(
   arena: TypeArena,
   interner: StringInterner,
@@ -139,7 +139,7 @@ local eval_leaf(
   _ -> #ok(mk_opaque_refined(arena, interner, base_ty, binder, leaf, pol)),
 };
 
-/// Combines two [RefinedType]s conjunctively (`lhs && rhs`).
+/// Combines two `RefinedType`s conjunctively (`lhs && rhs`).
 local combine_and_refined(arena: TypeArena, lhs: RefinedType, rhs: RefinedType) -> (TypeArena, RefinedType) {
   ib = ty_inter(arena, [lhs.base, rhs.base]);
   op = opaque_and(lhs.opaque, rhs.opaque);
@@ -159,7 +159,7 @@ local combine_and_refined(arena: TypeArena, lhs: RefinedType, rhs: RefinedType) 
   (ib.arena, rt)
 }
 
-/// Combines two [RefinedType]s disjunctively (`lhs || rhs`).
+/// Combines two `RefinedType`s disjunctively (`lhs || rhs`).
 local combine_or_refined(
   arena: TypeArena,
   interner: StringInterner,
@@ -221,7 +221,7 @@ local step_norm_eval(
   },
 };
 
-/// Normalizes `(binder: base_ty where pred)` iteratively into a canonical [RefinedType].
+/// Normalizes `(binder: base_ty where pred)` iteratively into a canonical `RefinedType`.
 normalize_where_refinement(
   arena: TypeArena,
   interner: StringInterner,

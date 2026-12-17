@@ -58,7 +58,7 @@ import span.types.{span_synthetic};
 /// - [remaining_chain]: Remaining chained calls.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 local forward_param_fn_call(
   b: TaintBuilder,
   fn_pmask: ParamMask,
@@ -132,7 +132,7 @@ local forward_param_fn_call(
 /// - [expr_vals]: Evaluated expression taint map.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 maybe_forward_slot_call(
   b: TaintBuilder,
   fn_slot: MappedArgSlot,

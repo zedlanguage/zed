@@ -76,7 +76,7 @@ param_bit(idx: int) -> int = shl(1, if idx < 0 then 0 else if idx < 63 then idx 
 /// - [extra]: Extra/initial argument taint value.
 ///
 /// ## Returns
-/// Carried [TaintVal].
+/// Carried `TaintVal`.
 carried_operand(m: Utf8String, recv: TaintVal, extra: TaintVal) -> TaintVal = if m == "find"
   || m == "sortBy"
   || m == "sort"
@@ -101,7 +101,7 @@ carried_operand(m: Utf8String, recv: TaintVal, extra: TaintVal) -> TaintVal = if
 /// - [extra]: Extra/initial argument taint value.
 ///
 /// ## Returns
-/// Carried [TaintVal].
+/// Carried `TaintVal`.
 carried_for_sanitizer_hof(
   mname: Utf8String,
   arg_pos: int,
@@ -154,13 +154,13 @@ push_indexed_extra_exprs(keys: [IndexKey], boundaries: [BoundaryItem], out: [Exp
   }.acc
 }
 
-/// Builds a fail-closed `#invalidFacet` [TaintViolation] when lattice capacity overflows.
+/// Builds a fail-closed `#invalidFacet` `TaintViolation` when lattice capacity overflows.
 ///
 /// ## Params
 /// - [span]: Diagnostic source span.
 ///
 /// ## Returns
-/// Populated [TaintViolation].
+/// Populated `TaintViolation`.
 make_invalid_facet_violation(span: Span) -> TaintViolation = TaintViolation(
   kind: #invalidFacet,
   actual: taint_set_top(),
@@ -198,7 +198,7 @@ hof_callback_arg_taints(mname: Utf8String, recv: TaintSet, extra: TaintSet) -> [
 /// - [extra_val]: Extra argument taint value.
 ///
 /// ## Returns
-/// Projected [ParamMask].
+/// Projected `ParamMask`.
 hof_callback_pmask(
   mname: Utf8String,
   ret_mask: ParamMask,
@@ -220,7 +220,7 @@ hof_callback_pmask(
   param_mask_empty()
 };
 
-/// Resolves a recorded [ParamFnCallArg] against mapped caller [slots].
+/// Resolves a recorded `ParamFnCallArg` against mapped caller [slots].
 ///
 /// ## Params
 /// - [arg]: Recorded parameter call argument.
@@ -228,7 +228,7 @@ hof_callback_pmask(
 /// - [default_span]: Fallback span.
 ///
 /// ## Returns
-/// Populated [ResolvedCallArg].
+/// Populated `ResolvedCallArg`.
 gather_call_arg(arg: ParamFnCallArg, slots: [MappedArgSlot], default_span: Span) -> ResolvedCallArg {
   bits = param_mask_bits(arg.param_mask);
   scan = loop i {
@@ -287,7 +287,7 @@ is_non_flow_leaf(expr_opt: Expr | #none) -> bool = match expr_opt {
   _ -> false,
 };
 
-/// Allocates synthetic [SlotSetId] callback argument slots for collection HOF [mname].
+/// Allocates synthetic `SlotSetId` callback argument slots for collection HOF [mname].
 ///
 /// ## Params
 /// - [arena]: Closure environment arena.
@@ -329,7 +329,7 @@ synth_hof_slots(
 /// - [outer]: Joined outer captures.
 ///
 /// ## Returns
-/// Combined [TaintVal].
+/// Combined `TaintVal`.
 combine_hof_value(
   mname: Utf8String,
   recv_val: TaintVal,
@@ -368,7 +368,7 @@ combine_hof_value(
 /// - [outer]: Joined outer captures.
 ///
 /// ## Returns
-/// Combined [TaintVal].
+/// Combined `TaintVal`.
 finish_domain_hof_val(
   interner: StringInterner,
   mname: Utf8String,
@@ -412,7 +412,7 @@ finish_domain_hof_val(
 /// - [cap]: Incoming outer captures.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 record_def_outer_capture(
   b: TaintBuilder,
   def_id: DefId,

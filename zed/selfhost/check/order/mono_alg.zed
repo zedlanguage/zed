@@ -114,7 +114,7 @@ monotonicity_hash_tag(m: Monotonicity) -> int = match m {
 /// - [mono]: Classified monotonicity of `f`.
 ///
 /// ## Returns
-/// Output [SeqOrderFact].
+/// Output `SeqOrderFact`.
 propagate_monotone_order(input: SeqOrderFact, mono: Monotonicity) -> SeqOrderFact = match input {
   #trivial -> #trivial,
   #unknown -> match mono { #constant -> #ordered(order_rel_stable_asc(order_key_identity())), _ -> #unknown },

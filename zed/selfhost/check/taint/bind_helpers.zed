@@ -29,7 +29,7 @@ import syntax.ast.ids.{ExprId};
 /// - [expr_vals]: Evaluated expression taint map.
 ///
 /// ## Returns
-/// Updated [BindLocalState].
+/// Updated `BindLocalState`.
 bind_for_gen_locals(
   st: BindLocalState,
   binders: [BindTarget],

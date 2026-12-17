@@ -217,7 +217,7 @@ local build_map_members(
   (built.ns, built.mems, built.ok)
 }
 
-/// Builds a [RecShapeGraph] for a regular parameterized `.map` plan.
+/// Builds a `RecShapeGraph` for a regular parameterized `.map` plan.
 ///
 /// ## Params
 /// - [env]: Active `CheckEnv`.

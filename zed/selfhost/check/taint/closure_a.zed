@@ -56,7 +56,7 @@ import syntax.ast.ids.{ExprId};
 /// - [b]: Taint builder.
 ///
 /// ## Returns
-/// Updated [TaintBuilder].
+/// Updated `TaintBuilder`.
 resolve_collected_aliases(b: TaintBuilder) -> TaintBuilder = resolve_all_sink_and_fn_flows(b);
 
 /// Seeds local taint map and def-key list for formal parameters of callable [nid].

@@ -1,4 +1,4 @@
-//! Strictly iterative structural equality and hashing for [TheoryVal] and [TheoryExpr].
+//! Strictly iterative structural equality and hashing for `TheoryVal` and `TheoryExpr`.
 //!
 //! Mirrors: crates/zed-check/src/theories/expr_traits.rs
 
@@ -12,7 +12,7 @@ import check.theories.expr.{
   theory_unop_tag,
 };
 
-/// Compares two [TheoryUnOp] values for equality.
+/// Compares two `TheoryUnOp` values for equality.
 ///
 /// ## Params
 /// - [a]: Left unary operator.
@@ -22,7 +22,7 @@ import check.theories.expr.{
 /// `true` iff [a] and [b] are identical.
 theory_unop_eq(a: TheoryUnOp, b: TheoryUnOp) -> bool = theory_unop_tag(a) == theory_unop_tag(b);
 
-/// Compares two [TheoryBinOp] values for equality.
+/// Compares two `TheoryBinOp` values for equality.
 ///
 /// ## Params
 /// - [a]: Left binary operator.
@@ -54,7 +54,7 @@ local push_val_pairs_rev(stack: [(TheoryVal, TheoryVal)], xs: [TheoryVal], ys: [
   i' = i - 1;
 }.acc;
 
-/// Strictly iterative structural equality over [TheoryVal].
+/// Strictly iterative structural equality over `TheoryVal`.
 ///
 /// ## Params
 /// - [a]: Left ground value.
@@ -207,7 +207,7 @@ local eq_step(a: TheoryExpr, b: TheoryExpr, rest: [(TheoryExpr, TheoryExpr)]) ->
   _ -> eq_step_compound(a, b, rest),
 };
 
-/// Strictly iterative structural equality over [TheoryExpr].
+/// Strictly iterative structural equality over `TheoryExpr`.
 ///
 /// ## Params
 /// - [a]: Left expression.
@@ -231,7 +231,7 @@ theory_expr_eq(a: TheoryExpr, b: TheoryExpr) -> bool = loop {
   };
 }.same;
 
-/// Compares two optional [TheoryExpr] values for structural equality.
+/// Compares two optional `TheoryExpr` values for structural equality.
 ///
 /// ## Params
 /// - [a]: Left optional expression.

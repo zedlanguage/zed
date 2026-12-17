@@ -51,14 +51,14 @@ import types.atoms.{extract_atoms, without_atoms};
 
 import types.subtype.{arena_is_subtype};
 
-/// Extracts a normalized [CollShape] from any single collection type (array, set, morphism, range).
+/// Extracts a normalized `CollShape` from any single collection type (array, set, morphism, range).
 ///
 /// ## Params
 /// - [arena]: Semantic type arena.
 /// - [ty]: Pure collection `TypeId`.
 ///
 /// ## Returns
-/// [CollShape] or `#none`.
+/// `CollShape` or `#none`.
 extract_single_coll_shape(arena: TypeArena, ty: TypeId) -> CollShape | #none = match arena_get(arena, ty) {
   #array(elem, _) -> CollShape(key_ty: arena.int_ty, val_ty: elem, is_array: true, is_finite: true),
   #set(elem) -> CollShape(key_ty: elem, val_ty: elem, is_array: false, is_finite: true),
@@ -67,7 +67,7 @@ extract_single_coll_shape(arena: TypeArena, ty: TypeId) -> CollShape | #none = m
   _ -> #none,
 };
 
-/// Extracts a normalized [CollShape] from any single collection type OR union of collection types.
+/// Extracts a normalized `CollShape` from any single collection type OR union of collection types.
 ///
 /// ## Params
 /// - [arena]: Semantic type arena.
@@ -335,7 +335,7 @@ local extract_const_int(inputs: OrderCheckInputs, eid: ExprId) -> Int | #none = 
 /// - [elems]: Array literal element expressions.
 ///
 /// ## Returns
-/// Proven [SeqOrderFact].
+/// Proven `SeqOrderFact`.
 propagate_array_lit_order(inputs: OrderCheckInputs, elems: [ExprId]) -> SeqOrderFact = if elems.len <= 1 {
   #trivial
 } else {
@@ -384,7 +384,7 @@ propagate_array_lit_order(inputs: OrderCheckInputs, elems: [ExprId]) -> SeqOrder
   }
 };
 
-/// Selects the sound [SortPruningPlan] for `sortBy` accounting for position dependence and callback atoms.
+/// Selects the sound `SortPruningPlan` for `sortBy` accounting for position dependence and callback atoms.
 ///
 /// ## Params
 /// - [input_order]: Observed receiver order fact.
@@ -393,7 +393,7 @@ propagate_array_lit_order(inputs: OrderCheckInputs, elems: [ExprId]) -> SeqOrder
 /// - [has_cb_atoms]: `true` when callback carries failure atoms.
 ///
 /// ## Returns
-/// Discharged or forced [SortPruningPlan].
+/// Discharged or forced `SortPruningPlan`.
 choose_sort_by_plan(
   input_order: SeqOrderFact,
   req: SortRequest,

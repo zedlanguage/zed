@@ -54,7 +54,7 @@ local ASCII_PRIME = 39;
 /// - [child]: Child flow summary.
 ///
 /// ## Returns
-/// Updated [ExprFlowVal].
+/// Updated `ExprFlowVal`.
 expr_flow_val_attach_under_path(
   dst: ExprFlowVal,
   prefix: [SymId],
@@ -82,14 +82,14 @@ expr_flow_val_attach_under_path(
   dst with { field_sinks = fs1, field_fns = ff1, field_param_refs = fpr1 }
 };
 
-/// Projects [flow] along [path] into a fresh [ExprFlowVal].
+/// Projects [flow] along [path] into a fresh `ExprFlowVal`.
 ///
 /// ## Params
 /// - [flow]: Source flow summary.
 /// - [path]: Field path.
 ///
 /// ## Returns
-/// Projected [ExprFlowVal].
+/// Projected `ExprFlowVal`.
 project_flow_by_path(flow: ExprFlowVal, path: [SymId]) -> ExprFlowVal = if path.len == 0 { flow } else {
   (sinks, fs) = project_str_entries_by_path(flow.field_sinks, path, [], path_str_map_empty());
   (fns, ff) = project_int_entries_by_path(flow.field_fns, path, [], path_int_map_empty());
@@ -111,7 +111,7 @@ project_flow_by_path(flow: ExprFlowVal, path: [SymId]) -> ExprFlowVal = if path.
 /// - [allow_fallback]: `true` when receiver is not a known structured literal.
 ///
 /// ## Returns
-/// Projected [ExprFlowVal].
+/// Projected `ExprFlowVal`.
 project_flow_field(rv: ExprFlowVal, field: SymId, allow_fallback: bool) -> ExprFlowVal {
   had_fields = rv.field_sinks.entries.len > 0
     || rv.field_fns.entries.len > 0
@@ -127,7 +127,7 @@ project_flow_field(rv: ExprFlowVal, field: SymId, allow_fallback: bool) -> ExprF
 /// - [excluded]: Overwritten relative paths.
 ///
 /// ## Returns
-/// Filtered [ExprFlowVal].
+/// Filtered `ExprFlowVal`.
 filter_flow_excluded(flow: ExprFlowVal, excluded: [[SymId]]) -> ExprFlowVal {
   fs = filter_str_map_excluded(flow.field_sinks, excluded);
   ff = filter_int_map_excluded(flow.field_fns, excluded);
@@ -180,7 +180,7 @@ filter_flow_excluded(flow: ExprFlowVal, excluded: [[SymId]]) -> ExprFlowVal {
 /// - [out]: Base return flow summary.
 ///
 /// ## Returns
-/// Updated [ExprFlowVal].
+/// Updated `ExprFlowVal`.
 apply_param_ret_flows(
   flows: [FnParamRetFlow],
   slot_flows: [ExprFlowVal],
@@ -200,14 +200,14 @@ apply_param_ret_flows(
   };
 }.acc;
 
-/// Extracts [FnParamRetFlow] edges owned by [fn_nid] from [flow].
+/// Extracts `FnParamRetFlow` edges owned by [fn_nid] from [flow].
 ///
 /// ## Params
 /// - [fn_nid]: Owning callable node index.
 /// - [flow]: Body flow summary.
 ///
 /// ## Returns
-/// Deduplicated `[FnParamRetFlow]` list.
+/// Deduplicated ``FnParamRetFlow`` list.
 extract_fn_param_ret_flows(fn_nid: int, flow: ExprFlowVal) -> [FnParamRetFlow] {
   d0 = loop i {
     initial .out: [FnParamRetFlow] = [];

@@ -101,7 +101,7 @@ local make_top_entry(env: TypeEnv, def_id: DefId, kind: DefKind, name: Utf8Strin
   _ -> #none,
 };
 
-/// Lazily builds the carrier-bucketed [TopHoleIndex] at most once per unit in `$O(N \log N)` time.
+/// Lazily builds the carrier-bucketed `TopHoleIndex` at most once per unit in `$O(N \log N)` time.
 ///
 /// ## Params
 /// - [idx]: Current `TopHoleIndex`.

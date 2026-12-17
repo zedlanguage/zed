@@ -148,7 +148,7 @@ local collect_zst1_syms(sw: StoreWireState, ast: AstArena, it: StringInterner) -
 /// Encodes `ZST1` symbol blob covering all struct/record/schema column names in [ast] and [sw].
 ///
 /// ## Params
-/// - [sw]: Active [StoreWireState].
+/// - [sw]: Active `StoreWireState`.
 /// - [ast]: Parsed `AstArena`.
 /// - [it0]: Active `StringInterner`.
 ///

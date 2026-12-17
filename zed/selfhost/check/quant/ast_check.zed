@@ -294,7 +294,7 @@ local seed_global_quant_binds(
 /// - [dead]: Dead branch table.
 ///
 /// ## Returns
-/// Complete [QuantCheckReport].
+/// Complete `QuantCheckReport`.
 check_unit_fixed_quant_with_dead(
   ast: AstArena,
   top_decls: [DeclId],
@@ -355,7 +355,7 @@ check_unit_fixed_quant_with_dead(
 /// - [interner]: AST interner.
 ///
 /// ## Returns
-/// Complete [QuantCheckReport].
+/// Complete `QuantCheckReport`.
 check_unit_fixed_quant(
   ast: AstArena,
   top_decls: [DeclId],

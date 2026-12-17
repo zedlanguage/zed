@@ -116,14 +116,14 @@ cchain_get_expr_or_def(m: CallChainMap, expr: ExprId | #none, pun_def: DefId | #
   e -> m.expr_chain.get(e) else #notFound -> #none,
 };
 
-/// Builds a [ParamFnCallArg] list of length [count] from evaluated [arg_vals].
+/// Builds a `ParamFnCallArg` list of length [count] from evaluated [arg_vals].
 ///
 /// ## Params
 /// - [count]: Number of call arguments.
 /// - [arg_vals]: Evaluated argument taint values.
 ///
 /// ## Returns
-/// Recorded `[ParamFnCallArg]` step.
+/// Recorded ``ParamFnCallArg`` step.
 build_param_call_args(count: int, arg_vals: [TaintVal]) -> [ParamFnCallArg] = loop pos {
   initial .out: [ParamFnCallArg] = [];
   while pos < count;
@@ -131,13 +131,13 @@ build_param_call_args(count: int, arg_vals: [TaintVal]) -> [ParamFnCallArg] = lo
   out' = out.push(ParamFnCallArg(label: #none, param_mask: av.param_mask, taint: taint_val_effective(av)));
 }.out;
 
-/// Converts a local [ParamFnCallArg] into an [OuterParamFnCallArg].
+/// Converts a local `ParamFnCallArg` into an `OuterParamFnCallArg`.
 ///
 /// ## Params
 /// - [a]: Local parameter call argument.
 ///
 /// ## Returns
-/// Equivalent [OuterParamFnCallArg].
+/// Equivalent `OuterParamFnCallArg`.
 param_arg_to_outer(a: ParamFnCallArg) -> OuterParamFnCallArg = OuterParamFnCallArg(
   label: a.label,
   param_mask: a.param_mask,
@@ -153,7 +153,7 @@ param_arg_to_outer(a: ParamFnCallArg) -> OuterParamFnCallArg = OuterParamFnCallA
 /// - [owner_nid]: Optional enclosing outer owner.
 /// - [fn_param_mask]: Parameter mask of callee.
 /// - [field_path]: Field path inside parameter.
-/// - [step]: Slot-ordered `[ParamFnCallArg]` step.
+/// - [step]: Slot-ordered ``ParamFnCallArg`` step.
 ///
 /// ## Returns
 /// Updated [CallChainMap].

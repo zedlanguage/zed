@@ -124,7 +124,7 @@ lookup_resolution_taint(b: TaintBuilder, res: Resolution | #none, locals: Map(in
   _ -> (b, taint_val_clean()),
 };
 
-/// Collects evaluated [TaintVal]s for call arguments [args], resolving punned arguments against [locals].
+/// Collects evaluated `TaintVal`s for call arguments [args], resolving punned arguments against [locals].
 ///
 /// ## Params
 /// - [b]: Taint builder.
@@ -134,7 +134,7 @@ lookup_resolution_taint(b: TaintBuilder, res: Resolution | #none, locals: Map(in
 /// - [expr_vals]: Evaluated expression taint map.
 ///
 /// ## Returns
-/// `(next_b, [TaintVal])` pair.
+/// `(next_b, `TaintVal`)` pair.
 collect_arg_vals(
   b: TaintBuilder,
   call_eid: ExprId,
@@ -199,7 +199,7 @@ eval_record_taint(
 /// - [expr_vals]: Evaluated expression taint map.
 ///
 /// ## Returns
-/// Contributed [TaintVal].
+/// Contributed `TaintVal`.
 stmt_block_taint(
   b: TaintBuilder,
   sid: StmtId,
@@ -260,7 +260,7 @@ local eval_expr_stmt_block_taint(b: TaintBuilder, e: ExprId, expr_vals: Map(int,
 /// - [expr_vals]: Evaluated expression taint map.
 ///
 /// ## Returns
-/// Joined [TaintVal].
+/// Joined `TaintVal`.
 eval_control_taint(b: TaintBuilder, expr: Expr, expr_vals: Map(int, TaintVal)) -> TaintVal = match expr {
   #if(ix) -> {
     o1 = taint_val_join(live_expr_val(b, ix.cond, expr_vals), live_expr_val(b, ix.then_branch, expr_vals));

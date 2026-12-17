@@ -121,8 +121,8 @@ struct DispatchTargetTask {
 /// Explicit stack frame for iterative HOF/closure call dispatch.
 ///
 /// ## Variants
-/// - [#paramCall]: Dispatch one [ParamFnCall].
-/// - [#outerCalls]: Dispatch all [OuterParamFnCall]s of a callee.
+/// - [#paramCall]: Dispatch one `ParamFnCall`.
+/// - [#outerCalls]: Dispatch all `OuterParamFnCall`s of a callee.
 /// - [#target]: Check and descend into one concrete callable target.
 type DispatchTask = #paramCall(DispatchParamCallTask)
   | #outerCalls(DispatchOuterCallsTask)
@@ -391,7 +391,7 @@ step_param_call_task(
   }
 }
 
-/// Instantiates primary and chained outer-parameter arguments for one [OuterParamFnCall].
+/// Instantiates primary and chained outer-parameter arguments for one `OuterParamFnCall`.
 ///
 /// ## Params
 /// - [ar0]: Env arena.
