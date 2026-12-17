@@ -11,7 +11,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{ExprId, PatField, PatId};
 use zed_types::{
@@ -76,11 +76,12 @@ impl AtomFieldTable {
             return;
         }
         let mut fields = Vec::with_capacity(labels.len());
+        let mut seen = FastHashSet::default();
         for label in labels {
             let Some(sym) = *label else {
                 return;
             };
-            if fields.contains(&sym) {
+            if !seen.insert(sym) {
                 return;
             }
             fields.push(sym);
@@ -109,9 +110,10 @@ impl AtomFieldTable {
             return None;
         }
         let mut call_labels = Vec::with_capacity(args.len());
+        let mut seen = FastHashSet::default();
         for a in args {
             let sym = a.label?;
-            if call_labels.contains(&sym) {
+            if !seen.insert(sym) {
                 return None;
             }
             call_labels.push(sym);
@@ -235,10 +237,14 @@ fn match_full_permutation(schema: &[SymId], call_labels: &[SymId]) -> Option<Vec
     if schema.len() != call_labels.len() {
         return None;
     }
+    let label_pos: FastHashMap<SymId, usize> = call_labels
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, i))
+        .collect();
     let mut perm = Vec::with_capacity(schema.len());
     for expected in schema {
-        let pos = call_labels.iter().position(|c| c == expected)?;
-        perm.push(pos);
+        perm.push(*label_pos.get(expected)?);
     }
     Some(perm)
 }
@@ -275,10 +281,13 @@ fn pick_best_slot_plan(
 }
 
 fn map_fields_to_layout(schema: &[SymId], fields: &[PatField]) -> Option<Vec<usize>> {
+    let schema_pos: FastHashMap<SymId, usize> =
+        schema.iter().enumerate().map(|(i, &s)| (s, i)).collect();
     let mut slots = Vec::with_capacity(fields.len());
+    let mut seen = FastHashSet::default();
     for f in fields {
-        let pos = schema.iter().position(|&s| s == f.name)?;
-        if slots.contains(&pos) {
+        let pos = *schema_pos.get(&f.name)?;
+        if !seen.insert(pos) {
             return None;
         }
         slots.push(pos);

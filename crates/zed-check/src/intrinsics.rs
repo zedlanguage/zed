@@ -225,7 +225,7 @@ fn check_intrinsic_decl(
     let trusted = config.allow_intrinsic_decls
         || config
             .trusted_prelude_start
-            .is_some_and(|off| decl_span.start.0 >= off);
+            .is_some_and(|off| annot.span.start.0 >= off && decl_span.start.0 >= off);
     if !trusted {
         diags.push(DiagDoc::error(
             E_INTRINSIC_RESTRICTED,

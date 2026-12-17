@@ -53,15 +53,14 @@ pub(super) fn check_pred_search(
     if ret_pure != env.arena.never
         && !is_subtype(&env.arena, ret_pure, env.arena.bool_ty).unwrap_or(false)
     {
-        let d = invalid_op_diag(
+        env.push_diag(invalid_op_diag(
             &env.arena,
             interner,
             rest[0].span,
             mname,
             &[ret_ty],
             "search predicate must return `bool`",
-        );
-        env.push_diag(d);
+        ));
     }
     let (kind, core) = match mname {
         "find" => (
@@ -279,39 +278,37 @@ pub(super) fn check_foldr_method(
     let ret_ty = match extract_fn_sig(&env.arena, fn_pure) {
         Some((params, ret)) if params.len() == 2 => {
             if !is_subtype(&env.arena, shape.val, params[0]).unwrap_or(false) {
-                let d = invalid_op_diag(
+                env.push_diag(invalid_op_diag(
                     &env.arena,
                     interner,
                     rest[1].span,
                     "foldr",
                     &[shape.val, params[0]],
                     "`foldr` element parameter does not match collection elements",
-                );
-                env.push_diag(d);
+                ));
             }
             if !is_subtype(&env.arena, init_ty, params[1]).unwrap_or(false) {
-                let d = invalid_op_diag(
+                env.push_diag(invalid_op_diag(
                     &env.arena,
                     interner,
                     rest[0].span,
                     "foldr",
                     &[init_ty, params[1]],
                     "`foldr` initial value does not match accumulator parameter type",
-                );
-                env.push_diag(d);
+                ));
             }
+            check_acc_ret_subtype(env, interner, "foldr", rest[1].span, ret, params[1]);
             env.arena.union([init_ty, ret])
         }
         _ => {
-            let d = invalid_op_diag(
+            env.push_diag(invalid_op_diag(
                 &env.arena,
                 interner,
                 rest[1].span,
                 "foldr",
                 &[rest[1].ty],
                 "`foldr` expects a 2-argument `(elem, acc) -> next` step function",
-            );
-            env.push_diag(d);
+            ));
             init_ty
         }
     };
@@ -371,39 +368,37 @@ fn check_reduce2_sig(
     match extract_fn_sig(&env.arena, fn_pure) {
         Some((params, ret)) if params.len() == 2 => {
             if !is_subtype(&env.arena, init_ty, params[0]).unwrap_or(false) {
-                let d = invalid_op_diag(
+                env.push_diag(invalid_op_diag(
                     &env.arena,
                     interner,
                     init_arg.span,
                     "reduce",
                     &[init_ty, params[0]],
                     "`reduce` initial value does not match accumulator parameter type",
-                );
-                env.push_diag(d);
+                ));
             }
             if !is_subtype(&env.arena, val_ty, params[1]).unwrap_or(false) {
-                let d = invalid_op_diag(
+                env.push_diag(invalid_op_diag(
                     &env.arena,
                     interner,
                     op_arg.span,
                     "reduce",
                     &[val_ty, params[1]],
                     "`reduce` element parameter does not match collection elements",
-                );
-                env.push_diag(d);
+                ));
             }
+            check_acc_ret_subtype(env, interner, "reduce", op_arg.span, ret, params[0]);
             env.arena.union([init_ty, ret])
         }
         _ => {
-            let d = invalid_op_diag(
+            env.push_diag(invalid_op_diag(
                 &env.arena,
                 interner,
                 op_arg.span,
                 "reduce",
                 &[op_arg.ty],
                 "`reduce` expects a 2-argument `(acc, elem) -> next` combiner",
-            );
-            env.push_diag(d);
+            ));
             init_ty
         }
     }
@@ -422,28 +417,27 @@ fn check_reduce1_sig(
             if !is_subtype(&env.arena, val_ty, params[0]).unwrap_or(false)
                 || !is_subtype(&env.arena, val_ty, params[1]).unwrap_or(false)
             {
-                let d = invalid_op_diag(
+                env.push_diag(invalid_op_diag(
                     &env.arena,
                     interner,
                     op_arg.span,
                     "reduce",
                     &[val_ty, params[0]],
                     "`reduce` combiner parameters must accept collection elements",
-                );
-                env.push_diag(d);
+                ));
             }
+            check_acc_ret_subtype(env, interner, "reduce", op_arg.span, ret, params[0]);
             env.arena.union([val_ty, ret])
         }
         _ => {
-            let d = invalid_op_diag(
+            env.push_diag(invalid_op_diag(
                 &env.arena,
                 interner,
                 op_arg.span,
                 "reduce",
                 &[op_arg.ty],
                 "`reduce` expects a 2-argument `(acc, elem) -> next` combiner",
-            );
-            env.push_diag(d);
+            ));
             val_ty
         }
     };
@@ -477,5 +471,25 @@ fn extract_fn_sig(arena: &TypeArena, ty: TypeId) -> Option<(Vec<TypeId>, TypeId)
     match arena.get(peel_mu_head(arena, ty))? {
         TypeNode::Fn { params, ret } => Some((params.to_vec(), *ret)),
         _ => None,
+    }
+}
+
+fn check_acc_ret_subtype(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    op: &'static str,
+    span: Span,
+    ret: TypeId,
+    acc_param: TypeId,
+) {
+    if ret != env.arena.never && !is_subtype(&env.arena, ret, acc_param).unwrap_or(false) {
+        env.push_diag(invalid_op_diag(
+            &env.arena,
+            interner,
+            span,
+            op,
+            &[ret, acc_param],
+            "step function return type does not match accumulator parameter type",
+        ));
     }
 }

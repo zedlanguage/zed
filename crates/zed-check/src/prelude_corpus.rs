@@ -414,4 +414,72 @@ use_all(s: Utf8String, n: int) -> (int, f64, int) {
             typed.diags
         );
     }
+
+    #[test]
+    fn defensive_guards_for_prelude_corpus_and_member_res() {
+        use super::{
+            ResolvedCallArg as Arg, classify_atom_complement_is, prune_const_cast_invalid,
+            refine_corpus_prelude_return,
+        };
+        use crate::infer::CheckInputs;
+        use crate::member_res::{
+            record_field_projection as rec_fp, record_match_pat_origin as rec_mp,
+        };
+        use zed_span::Span;
+        use zed_syntax::ast::{ExprId, PatId};
+        let src = "struct Pt { x: int }\nf(p: Pt) -> int = match p { q -> q.x };\n";
+        let mut it = Interner::new();
+        let p = parse_module_with_mode(FileId(0), src, &mut it, SyntaxMode::DotAssign);
+        assert!(p.errors.is_empty());
+        let pre = standard_prelude_with_collections(&mut it);
+        let res = resolve_unit(&p.arena, &p.top_decls, &it, &pre);
+        let typed = check_unit(&p.arena, &p.top_decls, &res, &mut it, Some(src));
+        assert!(classify_atom_complement_is(&typed, &p.arena, ExprId(999)).is_none());
+        let x = it.intern("x");
+        let mut env = crate::env::TypeEnv::new(&res, &mut it);
+        let inp = CheckInputs {
+            ast: &p.arena,
+            resolved: &res,
+            interner: &it,
+            source: Some(src),
+        };
+        let ty = env.arena.int_ty;
+        assert_eq!(
+            prune_const_cast_invalid(&mut env, &inp, ExprId(999), ty),
+            ty
+        );
+        let arg = Arg {
+            label: None,
+            ty,
+            span: Span::synthetic(),
+        };
+        assert!(refine_corpus_prelude_return(&mut env, "mix", &[arg, arg]).is_none());
+        rec_fp(&mut env, &inp, ExprId(999), x, ty, ty);
+        rec_mp(&mut env, &inp, PatId(999), ExprId(999));
+        let empty = resolve_unit(&p.arena, &[], &it, &pre);
+        let u = CheckInputs {
+            ast: &p.arena,
+            resolved: &empty,
+            interner: &it,
+            source: Some(src),
+        };
+        for raw in 0..p.arena.pat_count() {
+            rec_mp(
+                &mut env,
+                &u,
+                PatId(u32::try_from(raw).unwrap_or(u32::MAX)),
+                ExprId(0),
+            );
+        }
+        for raw in 0..p.arena.expr_count() {
+            rec_fp(
+                &mut env,
+                &u,
+                ExprId(u32::try_from(raw).unwrap_or(u32::MAX)),
+                x,
+                ty,
+                ty,
+            );
+        }
+    }
 }

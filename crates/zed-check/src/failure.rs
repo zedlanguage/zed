@@ -3,7 +3,7 @@
 //! surface repairs.
 
 use zed_diag::{DiagDoc, RepairSafety};
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{Resolution, ResolvedUnit};
 use zed_span::Span;
@@ -168,7 +168,12 @@ fn apply_else_tag_arm(
 ) -> TypeId {
     let mut next_remaining = remaining_atoms;
     let mut matched_any = false;
-    let present_tags = atom_tags(&env.arena, remaining_atoms);
+    let present_tags: FastHashSet<SymId> =
+        atom_tags(&env.arena, remaining_atoms).into_iter().collect();
+    let mut binders_by_tag: FastHashMap<SymId, Vec<PatId>> = FastHashMap::default();
+    for &(pid, t) in payload_binders {
+        binders_by_tag.entry(t).or_default().push(pid);
+    }
     let mut tag_entries = Vec::with_capacity(tags.len());
     for &tag in tags {
         let tag_ty = env.arena.atom(tag);
@@ -178,10 +183,7 @@ fn apply_else_tag_arm(
         if tag_present {
             matched_any = true;
         }
-        let matching: Vec<PatId> = payload_binders
-            .iter()
-            .filter_map(|&(pid, t)| (t == tag).then_some(pid))
-            .collect();
+        let matching = binders_by_tag.get(&tag).cloned().unwrap_or_default();
         let payload_ty = extract_payload_for_tag(&mut env.arena, remaining_atoms, tag);
         let irrefutable = check_else_payload_irrefutable(
             env,
