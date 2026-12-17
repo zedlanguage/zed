@@ -364,3 +364,68 @@ pub(crate) fn check_uniform_single_map(
     }
     Ok(first.clone())
 }
+
+#[cfg(test)]
+mod slice_d4_cov_tests {
+    use super::*;
+    use crate::tensor::ops::{
+        EntrywiseOp, ScalarScaleOp, check_tensor_binary_mul_rejected, check_tensor_cross,
+        check_tensor_dot, check_tensor_entrywise, check_tensor_inv, check_tensor_matmul,
+        check_tensor_neg, check_tensor_norm, check_tensor_scalar_scale, check_tensor_solve,
+    };
+    use zed_domains::{ShapeAxis, ShapeUnifier, SizeExpr, TensorShape, Unit};
+    use zed_span::{BytePos, FileId};
+
+    #[test]
+    fn tensor_units_and_ops_error_paths() {
+        let mut interner = zed_intern::Interner::new();
+        let env = UnitCheckEnv::with_prelude(&mut interner).expect("prelude");
+        let sp = Span::new(FileId(0), BytePos(0), BytePos(1));
+        let one = Unit::one();
+        let s2 = TensorShape::new(vec![ShapeAxis::unnamed(SizeExpr::from_usize(2))]).expect("s2");
+        let s3 = TensorShape::new(vec![ShapeAxis::unnamed(SizeExpr::from_usize(3))]).expect("s3");
+        let s22 = TensorShape::new(vec![
+            ShapeAxis::unnamed(SizeExpr::from_usize(2)),
+            ShapeAxis::unnamed(SizeExpr::from_usize(2)),
+        ])
+        .expect("s22");
+        let v2 = TensorType::with_units(TensorCarrier::F64, s2, one.clone(), vec![None], sp)
+            .expect("v2");
+        let v3 = TensorType::with_units(TensorCarrier::F64, s3, one.clone(), vec![None], sp)
+            .expect("v3");
+        let m22 =
+            TensorType::with_units(TensorCarrier::F64, s22, one.clone(), vec![None, None], sp)
+                .expect("m22");
+
+        // Indexing errors: rank mismatch & out-of-bounds
+        assert!(v2.entry_unit(&[0, 1], &env, sp).is_err());
+        assert!(v2.entry_unit(&[5], &env, sp).is_err());
+        assert!(static_usize(&SizeExpr::var(zed_domains::SizeVarId(0))).is_none());
+
+        // Ops error & happy paths
+        let mut u = ShapeUnifier::new();
+        assert!(
+            check_tensor_entrywise(&mut u, &env, EntrywiseOp::Add, &v2, &v3, &interner, sp)
+                .is_err()
+        );
+        assert!(check_tensor_neg(&v2, sp).is_ok());
+        assert!(
+            check_tensor_scalar_scale(
+                &env,
+                ScalarScaleOp::LeftMul,
+                &v2,
+                TensorCarrier::F64,
+                &one,
+                sp,
+            )
+            .is_ok()
+        );
+        let _ = check_tensor_binary_mul_rejected(&v2, &v2, sp);
+        assert!(check_tensor_matmul(&mut u, &env, &v2, &v3, &interner, sp).is_err());
+        assert!(check_tensor_dot(&mut u, &env, &v2, &v3, &interner, sp).is_err());
+        assert!(check_tensor_norm(&env, &m22, &interner, sp).is_ok());
+        assert!(check_tensor_cross(&mut u, &env, &v2, &v2, &interner, sp).is_err());
+        assert!(check_tensor_inv(&mut u, &env, &v2, sp).is_err());
+        assert!(check_tensor_solve(&mut u, &env, &v2, &v2, &interner, sp).is_err());
+    }
+}

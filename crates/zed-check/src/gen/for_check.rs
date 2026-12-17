@@ -238,27 +238,7 @@ pub(crate) fn finish_for_body(
     }
 
     if state.domain_may_exceed_one {
-        for v in find_non_injective_mut_calls(env, inputs, state.body, &state.bound_keys) {
-            if v.unindexed {
-                emit_gen_error(
-                    env,
-                    E_GEN_NON_DISJOINT_MUT,
-                    v.span,
-                    "mutating `*.` call inside `for` does not depend on the loop key (concurrent write collision)".to_owned(),
-                );
-            } else {
-                emit_gen_error_with_note(
-                    env,
-                    E_GEN_NON_INJECTIVE_MUT_KEY,
-                    v.span,
-                    format!(
-                        "mutating `*.` call inside `for` has non-injective key map: {}",
-                        v.reason
-                    ),
-                    "use an injective key map (identity, affine `a*i + b`, monotone, bit-swizzle, or `@injective`) or declare `with reducer(...)`".to_owned(),
-                );
-            }
-        }
+        report_for_non_injective_muts(env, inputs, state.body, &state.bound_keys);
     }
 
     let flow = analyze_loop_flow(
@@ -284,6 +264,32 @@ pub(crate) fn finish_for_body(
         guard_atoms,
     );
     record(env, state.id, result_ty, vals);
+}
+
+fn report_for_non_injective_muts(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    body: ExprId,
+    bound_keys: &[(SymId, Option<DefId>, TypeId)],
+) {
+    for v in find_non_injective_mut_calls(env, inputs, body, bound_keys) {
+        if v.unindexed {
+            emit_gen_error(
+                env,
+                E_GEN_NON_DISJOINT_MUT,
+                v.span,
+                "mutating `*.` call inside `for` does not depend on the loop key (concurrent write collision)".to_owned(),
+            );
+        } else {
+            emit_gen_error_with_note(
+                env,
+                E_GEN_NON_INJECTIVE_MUT_KEY,
+                v.span,
+                format!("mutating `*.` call inside `for` has non-injective key map: {}", v.reason),
+                "use an injective key map (identity, affine `a*i + b`, monotone, bit-swizzle, or `@injective`) or declare `with reducer(...)`".to_owned(),
+            );
+        }
+    }
 }
 
 fn record_for_plan(

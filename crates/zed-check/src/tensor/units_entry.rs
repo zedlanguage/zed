@@ -185,3 +185,124 @@ fn check_axis_kinds_with_picks(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod slice_d4_cov_tests {
+    use super::*;
+    use crate::tensor::ops::TensorCarrier;
+    use zed_domains::shapes::{ShapeAxis, SizeExpr, TensorShape};
+    use zed_intern::Interner;
+
+    #[test]
+    fn entrywise_units_one_sided_neutral_picks_and_kind_mismatch() {
+        let mut interner = Interner::new();
+        let mut env = UnitCheckEnv::with_prelude(&mut interner).expect("prelude");
+        let sp = Span::synthetic();
+        let shape =
+            TensorShape::new(vec![ShapeAxis::unnamed(SizeExpr::from_usize(2))]).expect("shape");
+        let one = Unit::one();
+        let m_unit = env.resolve_unit_text("m", &mut interner, sp).expect("m");
+        let rad = env
+            .resolve_unit_text("rad", &mut interner, sp)
+            .expect("rad");
+        let sr = env.resolve_unit_text("sr", &mut interner, sp).expect("sr");
+
+        let mk = |lu: Option<Vec<Unit>>| {
+            TensorType::with_units(
+                TensorCarrier::F64,
+                shape.clone(),
+                one.clone(),
+                vec![lu.map(|key_units| LevelUnitMap {
+                    axis_name: None,
+                    key_units,
+                })],
+                sp,
+            )
+            .expect("valid tensor")
+        };
+
+        // One-sided level_units: lhs None vs rhs Some([1, 1]) -> OK
+        let t_none = mk(None);
+        let t_ones = mk(Some(vec![one.clone(), one.clone()]));
+        assert!(check_entrywise_units_equal(&env, &t_none, &t_ones, &interner, sp).is_ok());
+        assert!(check_entrywise_units_equal(&env, &t_ones, &t_none, &interner, sp).is_ok());
+
+        // Relative factor mismatch with one-sided None
+        let t_mixed = mk(Some(vec![one.clone(), m_unit.clone()]));
+        assert!(check_entrywise_units_equal(&env, &t_none, &t_mixed, &interner, sp).is_err());
+
+        // Differing neutral pick indices + kind mismatch (rad vs sr on key 1)
+        let t_k1 = mk(Some(vec![one.clone(), rad.clone()]));
+        let t_k2 = mk(Some(vec![sr.clone(), sr.clone()]));
+        assert!(check_entrywise_units_equal(&env, &t_k1, &t_k2, &interner, sp).is_err());
+
+        // 2D tensor where axis 0 = [m, 1] masks axis 1 = [rad, rad] vs [sr, sr] at key 0,
+        // so check_entrywise_units_equal reaches check_axis_kinds_with_picks and catches rad vs sr.
+        let s2 = TensorShape::new(vec![
+            ShapeAxis::unnamed(SizeExpr::from_usize(2)),
+            ShapeAxis::unnamed(SizeExpr::from_usize(2)),
+        ])
+        .expect("2d");
+        let a0 = Some(LevelUnitMap {
+            axis_name: None,
+            key_units: vec![m_unit.clone(), one.clone()],
+        });
+        let t2_rad = TensorType::with_units(
+            TensorCarrier::F64,
+            s2.clone(),
+            one.clone(),
+            vec![
+                a0.clone(),
+                Some(LevelUnitMap {
+                    axis_name: None,
+                    key_units: vec![rad.clone(), rad],
+                }),
+            ],
+            sp,
+        )
+        .expect("t2_rad");
+        let t2_sr = TensorType::with_units(
+            TensorCarrier::F64,
+            s2,
+            one.clone(),
+            vec![
+                a0,
+                Some(LevelUnitMap {
+                    axis_name: None,
+                    key_units: vec![sr.clone(), sr.clone()],
+                }),
+            ],
+            sp,
+        )
+        .expect("t2_sr");
+        assert!(check_entrywise_units_equal(&env, &t2_rad, &t2_sr, &interner, sp).is_err());
+
+        // Differing neutral picks: lhs leaf=m axis=[1, 1/m] (pick=0) vs rhs leaf=1 axis=[m, 1] (pick=1)
+        let inv_m = env
+            .resolve_unit_text("1/m", &mut interner, sp)
+            .expect("1/m");
+        let p_lhs = TensorType::with_units(
+            TensorCarrier::F64,
+            shape.clone(),
+            m_unit.clone(),
+            vec![Some(LevelUnitMap {
+                axis_name: None,
+                key_units: vec![one.clone(), inv_m],
+            })],
+            sp,
+        )
+        .expect("p_lhs");
+        let p_rhs = TensorType::with_units(
+            TensorCarrier::F64,
+            shape,
+            one.clone(),
+            vec![Some(LevelUnitMap {
+                axis_name: None,
+                key_units: vec![m_unit, one],
+            })],
+            sp,
+        )
+        .expect("p_rhs");
+        assert!(check_entrywise_units_equal(&env, &p_lhs, &p_rhs, &interner, sp).is_ok());
+    }
+}

@@ -434,3 +434,28 @@ impl LinalgEvalCtx<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod slice_d4_cov_tests {
+    use crate::linalg::check_ast_linalg;
+    use crate::unit_check::UnitCheckEnv;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+    use zed_syntax::{SyntaxMode, parse_module_with_mode};
+
+    #[test]
+    fn ast_enter_walks_facet_remap_and_stmt_expr() {
+        let src = r#"
+            @pure
+            f(xs: [int]) -> int = {
+                xs#len;
+                local ys = xs.where(x -> x > 0);
+                ys#len
+            };
+        "#;
+        let mut interner = Interner::new();
+        let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
+        let mut env = UnitCheckEnv::with_prelude(&mut interner).expect("prelude");
+        let _ = check_ast_linalg(&mut env, &parsed.arena, &parsed.top_decls, &mut interner);
+    }
+}

@@ -196,3 +196,264 @@ pub(crate) fn match_nested_family_index(
         (rev_indices, span)
     })
 }
+
+#[cfg(test)]
+mod slice_d4_cov_tests {
+    use super::*;
+    use crate::gen_check::disjoint::PiecewiseDomain;
+
+    fn sp(n: u32) -> Span {
+        Span::new(
+            zed_span::FileId(0),
+            zed_span::BytePos(n),
+            zed_span::BytePos(n + 1),
+        )
+    }
+
+    #[test]
+    fn md_disjoint_all_tiers_and_fallbacks() {
+        // Empty pieces / zero-dim pieces
+        assert_eq!(
+            check_multi_dim_piecewise_disjointness(&[]),
+            DisjointnessProof::Disjoint
+        );
+        assert_eq!(
+            check_multi_dim_piecewise_disjointness(&[vec![]]),
+            DisjointnessProof::Disjoint
+        );
+
+        // Tier 2: pure interval boxes (disjoint + empty box + collision)
+        let b1 = vec![
+            PiecewiseDomain::Interval {
+                lo: 0,
+                hi: 5,
+                span: sp(1),
+                arm: None,
+            },
+            PiecewiseDomain::Interval {
+                lo: 0,
+                hi: 5,
+                span: sp(2),
+                arm: None,
+            },
+        ];
+        let b2 = vec![
+            PiecewiseDomain::Interval {
+                lo: 3,
+                hi: 8,
+                span: sp(3),
+                arm: None,
+            },
+            PiecewiseDomain::Interval {
+                lo: 6,
+                hi: 10,
+                span: sp(4),
+                arm: None,
+            },
+        ];
+        let b_empty = vec![
+            PiecewiseDomain::Interval {
+                lo: 10,
+                hi: 2,
+                span: sp(5),
+                arm: None,
+            },
+            PiecewiseDomain::Interval {
+                lo: 0,
+                hi: 5,
+                span: sp(6),
+                arm: None,
+            },
+        ];
+        assert_eq!(
+            check_multi_dim_piecewise_disjointness(&[b1.clone(), b2.clone(), b_empty]),
+            DisjointnessProof::Disjoint
+        );
+
+        // Tier 2 bailout (mismatched dims) -> Tier 3 pairwise
+        let b_3d = vec![
+            PiecewiseDomain::Interval {
+                lo: 0,
+                hi: 5,
+                span: sp(7),
+                arm: None,
+            },
+            PiecewiseDomain::Interval {
+                lo: 0,
+                hi: 5,
+                span: sp(8),
+                arm: None,
+            },
+            PiecewiseDomain::Interval {
+                lo: 0,
+                hi: 5,
+                span: sp(9),
+                arm: None,
+            },
+        ];
+        assert!(matches!(
+            check_multi_dim_piecewise_disjointness(&[b1.clone(), b_3d]),
+            DisjointnessProof::Collision(_)
+        ));
+
+        // Tier 3 pairwise: residue disjoint on axis 1, arbitrary obligation, and collision
+        let r1 = vec![
+            PiecewiseDomain::Interval {
+                lo: 0,
+                hi: 10,
+                span: sp(10),
+                arm: None,
+            },
+            PiecewiseDomain::Residue {
+                modulus: 2,
+                rem: 0,
+                lo: Some(0),
+                hi: Some(10),
+                span: sp(11),
+                arm: None,
+            },
+        ];
+        let r2 = vec![
+            PiecewiseDomain::Interval {
+                lo: 0,
+                hi: 10,
+                span: sp(12),
+                arm: None,
+            },
+            PiecewiseDomain::Residue {
+                modulus: 2,
+                rem: 1,
+                lo: Some(0),
+                hi: Some(10),
+                span: sp(13),
+                arm: None,
+            },
+        ];
+        let r3 = vec![
+            PiecewiseDomain::Interval {
+                lo: 0,
+                hi: 10,
+                span: sp(14),
+                arm: None,
+            },
+            PiecewiseDomain::Arbitrary {
+                span: sp(15),
+                arm: None,
+            },
+        ];
+        assert_eq!(
+            check_multi_dim_piecewise_disjointness(&[r1.clone(), r2.clone()]),
+            DisjointnessProof::Disjoint
+        );
+        assert!(matches!(
+            check_multi_dim_piecewise_disjointness(&[r1.clone(), r3]),
+            DisjointnessProof::RequiresAssertEmpty(_)
+        ));
+
+        // Tier 3 > PAIRWISE_CAP (65 pieces with Arbitrary) -> O(w) RequiresAssertEmpty
+        let many: Vec<Vec<PiecewiseDomain>> = (0..66)
+            .map(|i| {
+                vec![
+                    PiecewiseDomain::Arbitrary {
+                        span: sp(100 + i),
+                        arm: None,
+                    },
+                    PiecewiseDomain::Interval {
+                        lo: 0,
+                        hi: 10,
+                        span: sp(200 + i),
+                        arm: None,
+                    },
+                ]
+            })
+            .collect();
+        assert!(matches!(
+            check_multi_dim_piecewise_disjointness(&many),
+            DisjointnessProof::RequiresAssertEmpty(obs) if obs.len() == 65
+        ));
+    }
+
+    #[test]
+    fn d4_boundary_boxes_radix_sort_and_2d_sweeps() {
+        use crate::gen_check::boundary::MultiDimBoundary;
+        use crate::gen_check::boundary::check_multi_dim_boundary_collisions;
+        use zed_span::{BytePos, FileId, Span};
+
+        let sp = |i: u32| Span::new(FileId(0), BytePos(i), BytePos(i + 1));
+        // 75 2D boxes -> exceeds RADIX_SORT_THRESHOLD (64), hitting both radix_sort_by_u64 closures
+        let mut boxes = Vec::new();
+        for i in 0..75i64 {
+            boxes.push(MultiDimBoundary {
+                box_bounds: vec![(i * 2, i * 2 + 3), (i % 5, (i % 5) + 2)],
+                span: sp(i as u32),
+            });
+        }
+        let cols = check_multi_dim_boundary_collisions(&boxes);
+        assert!(!cols.is_empty());
+    }
+
+    #[test]
+    fn d4_disjoint_horizon_crt_prefix_max_and_branch_exclusive() {
+        use crate::gen_check::disjoint::{
+            ExclusiveArm, PiecewiseDomain, check_piecewise_disjointness,
+        };
+        use crate::gen_check::disjoint_cross::branch_paths_exclusive;
+        use zed_span::{BytePos, FileId, Span};
+
+        let sp = |n: u32| Span::new(FileId(0), BytePos(n), BytePos(n + 1));
+        let res = |modulus, rem, lo, hi, s| PiecewiseDomain::Residue {
+            modulus,
+            rem,
+            lo: Some(lo),
+            hi: Some(hi),
+            span: sp(s),
+            arm: None,
+        };
+        let p1 = vec![ExclusiveArm {
+            branch_id: 1,
+            arm_idx: 0,
+        }];
+        let p2 = vec![ExclusiveArm {
+            branch_id: 1,
+            arm_idx: 1,
+        }];
+        let p3 = vec![ExclusiveArm {
+            branch_id: 2,
+            arm_idx: 0,
+        }];
+        assert!(branch_paths_exclusive(&p1, &p2));
+        assert!(!branch_paths_exclusive(&p1, &p3));
+
+        let doms_pmax = vec![
+            res(4, 0, 0, 18, 8),
+            res(4, 1, 1, 5, 9),
+            res(4, 1, 2, 18, 10),
+            res(4, 0, 10, 30, 11),
+            res(6, 1, 12, 18, 12),
+            res(6, 2, 12, 14, 13),
+        ];
+        let proof_pmax = check_piecewise_disjointness(&doms_pmax, false);
+        assert!(!matches!(
+            proof_pmax,
+            crate::gen_check::disjoint::DisjointnessProof::Disjoint
+        ));
+
+        let doms_swapped = vec![
+            res(4, 1, 0, 18, 20),
+            res(6, 1, 0, 18, 21),
+            res(6, 3, 1, 20, 22),
+        ];
+        let _ = check_piecewise_disjointness(&doms_swapped, false);
+
+        let doms = vec![
+            res(4, 1, 0, 12, 1),
+            res(4, 0, 0, 20, 2),
+            res(6, 3, 1, 15, 3),
+        ];
+        let proof = check_piecewise_disjointness(&doms, false);
+        assert!(!matches!(
+            proof,
+            crate::gen_check::disjoint::DisjointnessProof::Disjoint
+        ));
+    }
+}

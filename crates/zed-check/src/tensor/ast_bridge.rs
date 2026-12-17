@@ -429,3 +429,28 @@ fn push_child_types(ty: &Type, stack: &mut Vec<AstTypeId>) {
         | Type::Error => {}
     }
 }
+
+#[cfg(test)]
+mod slice_d4_cov_tests {
+    use super::*;
+    use zed_span::FileId;
+    use zed_syntax::{SyntaxMode, parse_module_with_mode};
+
+    #[test]
+    fn ast_bridge_walks_annotated_remap_for_with_interp_and_return() {
+        let src = r#"            @pure
+            walk_all(xs: [int], r: { a: int }) = {
+                local w = xs.where(x -> x > 0);
+                local s = "val=${xs[0]}";
+                local u = r with { a = 1 };
+                local f = for x in xs { x + 1 };
+                if true { return (w, s, u, f) };
+                (w, s, u, f)
+            };
+"#;
+        let mut interner = Interner::new();
+        let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
+        let mut env = UnitCheckEnv::with_prelude(&mut interner).expect("prelude");
+        let _ = check_ast_tensor_shapes(&mut env, &parsed.arena, &parsed.top_decls, &mut interner);
+    }
+}

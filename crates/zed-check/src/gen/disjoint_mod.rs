@@ -326,3 +326,90 @@ fn seg_query(
     }
     best
 }
+
+#[cfg(test)]
+mod slice_d4_cov_tests {
+    use super::*;
+
+    fn sp(n: u32) -> Span {
+        Span::new(
+            zed_span::FileId(0),
+            zed_span::BytePos(n),
+            zed_span::BytePos(n + 1),
+        )
+    }
+
+    #[test]
+    fn mod_diversity_and_wrap_around_narrow_sweep() {
+        // 1. > MAX_DISTINCT_MODULI (17 distinct moduli) triggers fail-closed obligations
+        let mut by_mod: FastHashMap<i64, Vec<ResidueEntry<'_>>> = FastHashMap::default();
+        for m in 2..=18 {
+            by_mod.insert(
+                m,
+                vec![ResidueEntry {
+                    rem: 0,
+                    lo: 0,
+                    hi: 100,
+                    span: sp(m as u32),
+                    path: &[],
+                }],
+            );
+        }
+        let intervals: Vec<IntervalItem<'_>> = vec![(0, 10, sp(99), &[])];
+        let mut cols = Vec::new();
+        let mut obs = Vec::new();
+        check_residue_moduli_guarded(&intervals, &by_mod, &mut cols, &mut obs);
+        assert!(!obs.is_empty());
+
+        // 2. Wrap-around narrow piece (r_lo > r_hi): [7, 10] mod 5 -> r_lo=2, r_hi=0
+        let mut by_mod5: FastHashMap<i64, Vec<ResidueEntry<'_>>> = FastHashMap::default();
+        by_mod5.insert(
+            5,
+            vec![
+                ResidueEntry {
+                    rem: 0,
+                    lo: 0,
+                    hi: 20,
+                    span: sp(201),
+                    path: &[],
+                },
+                ResidueEntry {
+                    rem: 3,
+                    lo: 0,
+                    hi: 20,
+                    span: sp(202),
+                    path: &[],
+                },
+            ],
+        );
+        let ivs: Vec<IntervalItem<'_>> = vec![
+            (7, 10, sp(210), &[]), // narrow wrap-around colliding at 8 (rem 3) and 10 (rem 0)
+            (0, 15, sp(211), &[]), // wide interval covering re.lo=0
+            (25, 40, sp(212), &[]), // wide interval after re.hi
+        ];
+        cols.clear();
+        obs.clear();
+        check_residue_moduli_guarded(&ivs, &by_mod5, &mut cols, &mut obs);
+        assert!(!cols.is_empty());
+
+        // 8 distinct remainders mod 11 -> exercises segment tree right-child (r -= 1) & merge_best
+        let mut by_mod11: FastHashMap<i64, Vec<ResidueEntry<'_>>> = FastHashMap::default();
+        by_mod11.insert(
+            11,
+            (0..8i64)
+                .map(|r| ResidueEntry {
+                    rem: r,
+                    lo: 0,
+                    hi: 100,
+                    span: sp(220 + r as u32),
+                    path: &[],
+                })
+                .collect(),
+        );
+        let ivs11: Vec<IntervalItem<'_>> = vec![(5, 50, sp(240), &[]), (13, 18, sp(241), &[])];
+        cols.clear();
+        obs.clear();
+        check_residue_moduli_guarded(&ivs11, &by_mod11, &mut cols, &mut obs);
+        assert!(!cols.is_empty());
+    }
+}

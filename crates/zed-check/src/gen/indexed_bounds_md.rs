@@ -7,26 +7,12 @@ use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId};
 
 use crate::env::TypeEnv;
-use crate::gen_check::boundary::boundary_sym::{
-    SymBoundaryBox, SymReadDemand, check_sym_box_overlap, check_sym_read_obligation,
-    extract_index_key_sym_interval, extract_sym_endpoint,
-};
-use crate::gen_check::boundary::hyperplane::{
-    HyperplaneOutcome, HyperplaneWitness, solve_hyperplane_wavefront,
-};
-use crate::gen_check::boundary::{
-    MultiDimBoundary, MultiDimObligation, MultiDimRead, check_multi_dim_boundaries,
-    check_multi_dim_boundary_collisions,
-};
-use crate::gen_check::boundary_expr::{
-    E_GEN_SELF_CYCLE, E_GEN_UNVERSIONED_SELF_READ, RelativeOffset, SymAxisInterval, SymEndpoint,
-    classify_relative_offset_typed, extract_index_key_const_interval, push_expr_children,
-};
+use crate::gen_check::boundary::boundary_sym::*;
+use crate::gen_check::boundary::hyperplane::*;
+use crate::gen_check::boundary::*;
+use crate::gen_check::boundary_expr::*;
 use crate::gen_check::state::IndexedDefState;
-use crate::gen_check::{
-    E_GEN_BOUNDARY_COLLISION, E_GEN_FORWARD_READ, E_GEN_UNBOUNDED_LOOKBACK, IndexedWavefrontPlan,
-    emit_gen_error,
-};
+use crate::gen_check::*;
 use crate::infer::CheckInputs;
 
 use super::piecewise_domain_to_sym_interval;
@@ -73,8 +59,9 @@ pub(super) fn check_indexed_def_multi_dim(
     let mut valid_reads: Vec<(Vec<AxisReadKind>, Span)> = Vec::new();
 
     for (kinds, span) in raw_reads {
-        if let Some(ref domain) = full_dom
-            && domain.iter().any(|d| d.is_statically_empty())
+        if full_dom
+            .as_ref()
+            .is_some_and(|d| d.iter().any(|a| a.is_statically_empty()))
         {
             obligations.push(MultiDimObligation {
                 span,
@@ -106,24 +93,49 @@ pub(super) fn check_indexed_def_multi_dim(
         dependence_vectors: dep_vecs,
     });
 
+    discharge_md_read_obligations(
+        env,
+        inputs,
+        state.name,
+        full_dom.as_deref(),
+        valid_reads,
+        (&const_bounds, &sym_bounds, &prior_sym),
+        &mut obligations,
+    );
+    (obligations, wavefront)
+}
+
+type MdBounds<'a> = (
+    &'a [MultiDimBoundary],
+    &'a [SymBoundaryBox],
+    &'a [SymBoundaryBox],
+);
+
+fn discharge_md_read_obligations(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    name: SymId,
+    full_dom: Option<&[SymAxisInterval]>,
+    valid_reads: Vec<(Vec<AxisReadKind>, Span)>,
+    bounds: MdBounds<'_>,
+    obligations: &mut Vec<MultiDimObligation>,
+) {
     for (kinds, span) in valid_reads {
-        let Some(ref domain) = full_dom else {
-            emit_missing_md_boundary(env, inputs, state.name, span, &None);
-            obligations.push(MultiDimObligation {
+        let ob = match full_dom {
+            None => MultiDimObligation {
                 span,
                 discharged: false,
                 counterexample: None,
-            });
-            continue;
+            },
+            Some(domain) => {
+                evaluate_md_obligation(domain, &kinds, span, bounds.0, bounds.1, bounds.2)
+            }
         };
-        let ob =
-            evaluate_md_obligation(domain, &kinds, span, &const_bounds, &sym_bounds, &prior_sym);
         if !ob.discharged {
-            emit_missing_md_boundary(env, inputs, state.name, ob.span, &ob.counterexample);
+            emit_missing_md_boundary(env, inputs, name, ob.span, &ob.counterexample);
         }
         obligations.push(ob);
     }
-    (obligations, wavefront)
 }
 
 fn check_md_wavefront(

@@ -318,17 +318,13 @@ fn push_compound_owned(
         Expr::Match { scrutinee, arms } => {
             work.push((*scrutinee, owner));
             for a in arms {
-                if let Some(g) = a.guard {
-                    work.push((g, owner));
-                }
+                work.extend(a.guard.map(|g| (g, owner)));
                 work.push((a.body, owner));
             }
         }
         Expr::For { gens, guard, body } => {
             work.extend(gens.iter().map(|g| (g.iter, owner)));
-            if let Some(g) = guard {
-                work.push((*g, owner));
-            }
+            work.extend(guard.map(|g| (g, owner)));
             work.push((*body, owner));
         }
         Expr::ParBool { operands, .. } => {

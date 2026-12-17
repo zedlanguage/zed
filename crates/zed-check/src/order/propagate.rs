@@ -26,7 +26,7 @@ pub(crate) fn propagate_expr_order(
     id: ExprId,
     ty: TypeId,
 ) {
-    if env.orders.has_expr_fact(id) {
+    if env.orders.has_expr_fact(id) && !env.remaps.plans.contains_key(&id) {
         return;
     }
     let Some(expr) = inputs.ast.expr(id) else {

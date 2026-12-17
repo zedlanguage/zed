@@ -120,9 +120,10 @@ pub(super) fn collect_root_atom_tags(nodes: &[ShapeNode], root_node: u32) -> Vec
     match nodes.get(root_node as usize) {
         Some(ShapeNode::Atom { tag, .. }) => tags.push(*tag),
         Some(ShapeNode::Union { arms }) => {
+            let mut seen: FastHashSet<SymId> = FastHashSet::default();
             for (disc, _) in arms {
                 if let VariantDisc::Atom(t) = disc
-                    && !tags.contains(t)
+                    && seen.insert(*t)
                 {
                     tags.push(*t);
                 }

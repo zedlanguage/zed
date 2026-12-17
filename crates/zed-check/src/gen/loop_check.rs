@@ -133,33 +133,8 @@ pub(crate) fn finish_loop_initials(
         env.bind_scope_sym(t, def_id);
     }
 
-    let mut cur_carriers: FastHashMap<SymId, TypeId> = FastHashMap::default();
-    let mut primed_defs: FastHashMap<SymId, (SymId, DefId)> = FastHashMap::default();
-    for &gv in &state.summary.gen_vars {
-        let seed = init_var_tys.get(&gv).copied().unwrap_or(env.arena.never);
-        cur_carriers.insert(gv, seed);
-        if let Some(text) = inputs.interner.resolve(gv)
-            && let Some(psym) = inputs.interner.get(&format!("{text}'"))
-            && let Some(pdef) = env.binder_def(psym, state.span)
-        {
-            let init_ty = if seed == env.arena.never {
-                env.arena.any
-            } else {
-                seed
-            };
-            env.set_def_type(pdef, init_ty);
-            env.bind_scope_sym(psym, pdef);
-            primed_defs.insert(gv, (psym, pdef));
-        }
-    }
-    for upd in &state.summary.gen_updates {
-        if upd.base_sym.is_none()
-            && let Some(pdef) = env.binder_def(upd.sym, state.span)
-        {
-            env.set_def_type(pdef, env.arena.any);
-            env.bind_scope_sym(upd.sym, pdef);
-        }
-    }
+    let (cur_carriers, primed_defs) =
+        seed_loop_carriers(env, inputs, &state.summary, &init_var_tys, state.span);
 
     let prelim_frame = build_prelim_frame_ty(env, state.loop_name, &state.summary, &cur_carriers);
     env.gen_plans.active_loops.push(ActiveLoopCtx {
@@ -202,6 +177,46 @@ pub(crate) fn finish_loop_initials(
         state: Box::new(body_state),
     });
     crate::gen_check::for_check::schedule_loop_body_steps(&while_stops, body, &until_stops, work);
+}
+
+fn seed_loop_carriers(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    summary: &LoopSyntaxSummary,
+    init_var_tys: &FastHashMap<SymId, TypeId>,
+    span: Span,
+) -> (
+    FastHashMap<SymId, TypeId>,
+    FastHashMap<SymId, (SymId, DefId)>,
+) {
+    let mut cur_carriers: FastHashMap<SymId, TypeId> = FastHashMap::default();
+    let mut primed_defs: FastHashMap<SymId, (SymId, DefId)> = FastHashMap::default();
+    for &gv in &summary.gen_vars {
+        let seed = init_var_tys.get(&gv).copied().unwrap_or(env.arena.never);
+        cur_carriers.insert(gv, seed);
+        if let Some(text) = inputs.interner.resolve(gv)
+            && let Some(psym) = inputs.interner.get(&format!("{text}'"))
+            && let Some(pdef) = env.binder_def(psym, span)
+        {
+            let init_ty = if seed == env.arena.never {
+                env.arena.any
+            } else {
+                seed
+            };
+            env.set_def_type(pdef, init_ty);
+            env.bind_scope_sym(psym, pdef);
+            primed_defs.insert(gv, (psym, pdef));
+        }
+    }
+    for upd in &summary.gen_updates {
+        if upd.base_sym.is_none()
+            && let Some(pdef) = env.binder_def(upd.sym, span)
+        {
+            env.set_def_type(pdef, env.arena.any);
+            env.bind_scope_sym(upd.sym, pdef);
+        }
+    }
+    (cur_carriers, primed_defs)
 }
 
 struct BoundInitials {

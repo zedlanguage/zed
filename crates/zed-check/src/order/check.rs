@@ -406,13 +406,13 @@ fn deprecated_filter_method_span(
     )
 }
 
-fn check_filter_method(
+fn emit_deprecated_filter_warn(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    ctx: OrderCallCtx,
-    rest: &[ResolvedCallArg],
-) -> TypeId {
-    let mspan = deprecated_filter_method_span(inputs, ctx.call_id, ctx.span);
+    call_id: ExprId,
+    span: Span,
+) {
+    let mspan = deprecated_filter_method_span(inputs, call_id, span);
     env.diags.push(
         zed_diag::DiagDoc::warning(
             "W_DEPRECATED_FILTER",
@@ -425,6 +425,15 @@ fn check_filter_method(
             "replace deprecated `.filter` with canonical `.where`",
         )),
     );
+}
+
+fn check_filter_method(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    ctx: OrderCallCtx,
+    rest: &[ResolvedCallArg],
+) -> TypeId {
+    emit_deprecated_filter_warn(env, inputs, ctx.call_id, ctx.span);
     if !expect_arity(env, "filter", 1, rest.len(), ctx.span) {
         return env.arena.array(ctx.shape.val);
     }

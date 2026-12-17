@@ -321,3 +321,37 @@ impl ObligationsReport {
             .count()
     }
 }
+
+#[cfg(test)]
+mod slice_d4_cov_tests {
+    use crate::obligations::call_loc_hash::semantic_ast_digest_erasing_call_location;
+    use crate::obligations::{CheckBuildPolicy, check_unit_obligations};
+    use zed_intern::Interner;
+    use zed_span::FileId;
+    use zed_syntax::{SyntaxMode, parse_module_with_mode};
+
+    #[test]
+    fn obligations_surface_eval_and_call_loc_hash_paths() {
+        let src = r#"
+            @law
+            law_imp(a: bool, b: bool) = a.implies(b || true);
+            @call_location
+            log_with_facet(xs: [int]) = {
+                local n = xs#len;
+                local r = 1/2;
+                (n, r)
+            };
+        "#;
+        let mut interner = Interner::new();
+        let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
+        let _ = check_unit_obligations(
+            &parsed.arena,
+            &parsed.top_decls,
+            &interner,
+            Some(src),
+            CheckBuildPolicy::default(),
+        );
+        let _ =
+            semantic_ast_digest_erasing_call_location(&parsed.arena, &parsed.top_decls, &interner);
+    }
+}

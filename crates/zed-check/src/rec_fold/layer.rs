@@ -103,3 +103,27 @@ pub(super) fn insert_concrete_tparam_subst(
         }
     }
 }
+
+#[cfg(test)]
+mod slice_d4_cov_tests {
+    use crate::elab::elaborate_module_source;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+
+    #[test]
+    fn elab_shape_handles_struct_union_and_map_carriers() {
+        let src = r#"
+            type Pair = { a: int, b: int };
+            type OptInt = :none | { some: int };
+            @pure
+            sum_pair(p: Pair) -> int = p.a + p.b;
+            @pure
+            unwrap_opt(o: OptInt) -> int = match o {
+                :none -> 0,
+                { some } -> some,
+            };
+        "#;
+        let mut interner = Interner::new();
+        let _ = elaborate_module_source(FileId(0), src, &mut interner);
+    }
+}

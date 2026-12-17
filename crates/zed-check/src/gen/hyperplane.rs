@@ -415,3 +415,33 @@ const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     }
     a
 }
+
+#[cfg(test)]
+mod slice_d4_cov_tests {
+    use super::*;
+
+    #[test]
+    fn exact_overflow_fallbacks_and_length_mismatch() {
+        assert!(!verify_normal(&[1, 0], &[vec![1]]));
+        assert!(verify_normal(
+            &[i64::MAX, i64::MAX, i64::MAX],
+            &[vec![i64::MAX, i64::MAX, i64::MAX]]
+        ));
+        assert!(!verify_normal(
+            &[i64::MAX, i64::MAX, i64::MAX],
+            &[vec![-i64::MAX, -i64::MAX, -i64::MAX]]
+        ));
+        assert_eq!(
+            dot2_cmp((i128::MAX / 2, i128::MAX / 2), (4, 4)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            dot2_cmp((i128::MAX / 2, i128::MAX / 2), (-4, -4)),
+            Ordering::Less
+        );
+        assert_eq!(
+            dot2_cmp((i128::MAX / 2, -(i128::MAX / 2)), (4, 4)),
+            Ordering::Equal
+        );
+    }
+}

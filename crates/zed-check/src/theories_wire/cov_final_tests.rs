@@ -163,3 +163,33 @@ main() -> int = 0;
     assert!(typed.theories.is_some());
     assert!(typed.has_errors());
 }
+
+#[test]
+fn models_tuple_and_refined_carrier_walk() {
+    let src = r#"
+@theory
+interface Semi(T) {
+    op: (T, T) -> T,
+    law assoc(a: T, b: T, c: T) = op(op(a, b), c) == op(a, op(b, c)),
+}
+
+@model(Semi)
+struct TupleCarrierModel {
+    op: ((int, int), (int, int)) -> (int, int) = (x, y) -> x,
+}
+
+@model(Semi)
+struct ArrayCarrierModel {
+    op: ([int], [int]) -> [int] = (x, y) -> x,
+}
+
+@model(Semi)
+struct UnknownCarrierModel {
+    op: (string, string) -> string = (x, y) -> x,
+}
+
+main() -> int = 0;
+"#;
+    let (_syms, typed) = check_src(src);
+    assert!(typed.theories.is_some());
+}
