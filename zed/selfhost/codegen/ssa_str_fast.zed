@@ -1,0 +1,424 @@
+//! Inline SSA fast paths for `StrByteLen`, `StrByteAt`, and iterative stack-buffer `RopeConcat` flattening.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_str_fast.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  box_to_word_ir,
+  ir_alloc_slot,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import rt.heap_tags.{obj_tag_rope_concat, obj_tag_rope_leaf};
+
+import rt.word_atoms.{tag_heap_ptr, tag_int, tag_small_str};
+
+/// Maximum flat byte buffer size (`512` B) for inline `RopeConcat` DFS flattening.
+ROPE_FLAT_STACK_CAP = 512;
+
+/// Maximum explicit DFS stack depth (`32` `Word` entries, `512` B) for `RopeConcat` flattening.
+ROPE_DFS_STACK_CAP = 32;
+
+ROPE_DFS_STACK_BYTES = 512;
+
+/// Stride of one `(tag, payload)` `Word` entry on the DFS stack (`16` B) and payload offset (`8`).
+ROPE_DFS_ENTRY_BYTES = 16;
+
+WORD_PTR_OFF = 8;
+
+/// Alignment shift (`3`, i.e. 8-byte aligned) for stack slots.
+STACK_ALIGN_SHIFT = 3;
+
+/// Byte offsets inside `RcHeader` / `RopeLeaf` / `RopeConcat`.
+FLAT_TAG_OFF = 8;
+
+FLAT_LEN_OFF = 12;
+
+FLAT_DATA_OFF = 24;
+
+ROPE_LEFT_TAG_OFF = 24;
+
+ROPE_LEFT_PTR_OFF = 32;
+
+ROPE_RIGHT_TAG_OFF = 40;
+
+ROPE_RIGHT_PTR_OFF = 48;
+
+ROPE_TOTAL_BYTES_OFF = 64;
+
+/// `SmallString` layout constants (`<= 14` bytes inline, `6` in `Word.tag[2..8]`, `8` in payload).
+SMALL_INLINE_CAP = 14;
+
+SMALL_TAG_SLOTS = 6;
+
+SMALL_TAG_DATA_OFF = 2;
+
+TAG_LEN_SHIFT = 8;
+
+BYTE_MASK = 255;
+
+BITS_PER_BYTE_SHIFT = 3;
+
+/// Common integer immediates for IR emission.
+ZERO_VAL = 0;
+
+ONE_VAL = 1;
+
+TWO_RESULTS = 2;
+
+/// Returns maximum flat buffer capacity (`512` B) for inline `RopeConcat` flattening.
+rope_flat_stack_cap() -> int = ROPE_FLAT_STACK_CAP;
+
+/// Returns maximum DFS stack capacity (`32` entries) for inline `RopeConcat` flattening.
+rope_dfs_stack_cap() -> int = ROPE_DFS_STACK_CAP;
+
+/// Returns byte offset of `RopeConcat.total_bytes` (`64`).
+rope_total_bytes_off() -> int = ROPE_TOTAL_BYTES_OFF;
+
+/// Wraps an `i64` result register into merge-block arguments matching [out_repr].
+local wrap_i64_args(f: IrFunc, val_reg: int, out_repr: ValRepr) -> (IrFunc, [int]) = match out_repr {
+  #unboxedI64 -> (f, [val_reg]),
+  _ -> {
+    (ft, t_int) = ir_iconst(f, #i64, tag_int());
+    (ft, [t_int, val_reg])
+  },
+};
+
+/// Creates merge-block params matching [out_repr] (`#unboxedI64` -> 1 param, else 2 params).
+local append_merge_params(f: IrFunc, merge_blk: int, out_repr: ValRepr) -> (
+  IrFunc,
+  int,
+  int,
+) = match out_repr {
+  #unboxedI64 -> {
+    (f1, mp) = ir_append_block_param(f, merge_blk, #i64);
+    (f1, ZERO_VAL, mp)
+  },
+  _ -> {
+    (f1, mt) = ir_append_block_param(f, merge_blk, #i64);
+    (f2, mp) = ir_append_block_param(f1, merge_blk, #i64);
+    (f2, mt, mp)
+  },
+};
+
+/// Converts merge-block params back to `SsaVal` according to [out_repr].
+local finish_str_merge(f: IrFunc, merge_blk: int, mt: int, mp: int, out_repr: ValRepr) -> (IrFunc, SsaVal) {
+  f1 = ir_seal_block(ir_switch_to_block(f, merge_blk), merge_blk);
+  match out_repr { #unboxedI64 -> (f1, #i64Reg(mp)), _ -> unbox_from_word_ir(f1, mt, mp, out_repr) }
+}
+
+/// Emits inline `StrByteLen` fast paths for `SmallString` (`tag & 0xFF == 6`), `RopeLeaf` (`uload32(+12)`),
+/// and `RopeConcat` (`load64(+64)`), with cold `zed_jit_str_byte_len` fallback.
+emit_str_byte_len_fast(f: IrFunc, ctx_reg: int, str_sv: SsaVal, out_repr: ValRepr) -> (IrFunc, SsaVal) {
+  (f0, sw) = box_to_word_ir(f, str_sv);
+  (st, sp) = sw;
+  (f1, lo_t) = ir_emit1(f0, "band_imm", #i64, [st], BYTE_MASK, "");
+  (f2, is_sm) = ir_emit1(f1, "icmp_imm", #i8, [lo_t], tag_small_str(), "eq");
+  (f3, sm_blk) = ir_create_block(f2);
+  (f4, heap_blk) = ir_create_block(f3);
+  (f5, leaf_blk) = ir_create_block(f4);
+  (f6, concat_blk) = ir_create_block(f5);
+  (f7, slow_blk) = ir_create_block(f6);
+  (f8, merge_blk) = ir_create_block(f7);
+  (f9, mt, mp) = append_merge_params(f8, merge_blk, out_repr);
+  f10 = ir_emit0(f9, "brif", #i8, [is_sm], sm_blk, "heap");
+  f11 = ir_seal_block(ir_switch_to_block(f10, sm_blk), sm_blk);
+  (f12, sh8) = ir_emit1(f11, "ushr_imm", #i64, [st], TAG_LEN_SHIFT, "");
+  (f13, slen) = ir_emit1(f12, "band_imm", #i64, [sh8], BYTE_MASK, "");
+  (f14, sm_args) = wrap_i64_args(f13, slen, out_repr);
+  f15 = ir_emit0(f14, "jump", #i64, sm_args, merge_blk, "");
+  f16 = ir_seal_block(ir_switch_to_block(f15, heap_blk), heap_blk);
+  (f17, is_hp) = ir_emit1(f16, "icmp_imm", #i8, [st], tag_heap_ptr(), "eq");
+  (f18, non_null) = ir_emit1(f17, "icmp_imm", #i8, [sp], ZERO_VAL, "ne");
+  (f19, hp_ok) = ir_emit1(f18, "band", #i8, [is_hp, non_null], ZERO_VAL, "");
+  (f20, tag_chk) = ir_create_block(f19);
+  f21 = ir_emit0(f20, "brif", #i8, [hp_ok], tag_chk, "slow");
+  f22 = ir_seal_block(ir_switch_to_block(f21, tag_chk), tag_chk);
+  (f23, otag) = ir_emit1(f22, "uload8", #i64, [sp], FLAT_TAG_OFF, "");
+  (f24, is_leaf) = ir_emit1(f23, "icmp_imm", #i8, [otag], obj_tag_rope_leaf(), "eq");
+  (f25, cc_chk) = ir_create_block(f24);
+  f26 = ir_emit0(f25, "brif", #i8, [is_leaf], leaf_blk, "cc_chk");
+  f27 = ir_seal_block(ir_switch_to_block(f26, leaf_blk), leaf_blk);
+  (f28, llen) = ir_emit1(f27, "uload32", #i64, [sp], FLAT_LEN_OFF, "");
+  (f29, lf_args) = wrap_i64_args(f28, llen, out_repr);
+  f30 = ir_emit0(f29, "jump", #i64, lf_args, merge_blk, "");
+  f31 = ir_seal_block(ir_switch_to_block(f30, cc_chk), cc_chk);
+  (f32, is_cc) = ir_emit1(f31, "icmp_imm", #i8, [otag], obj_tag_rope_concat(), "eq");
+  f33 = ir_emit0(f32, "brif", #i8, [is_cc], concat_blk, "slow");
+  f34 = ir_seal_block(ir_switch_to_block(f33, concat_blk), concat_blk);
+  (f35, tlen) = ir_emit1(f34, "load", #i64, [sp], ROPE_TOTAL_BYTES_OFF, "");
+  (f36, cc_args) = wrap_i64_args(f35, tlen, out_repr);
+  f37 = ir_emit0(f36, "jump", #i64, cc_args, merge_blk, "");
+  f38 = ir_seal_block(ir_switch_to_block(f37, slow_blk), slow_blk);
+  (f39, rs) = ir_emit_inst(
+    f38,
+    "call",
+    #i64,
+    [ctx_reg, st, sp],
+    ZERO_VAL,
+    "zed_jit_str_byte_len",
+    TWO_RESULTS,
+  );
+  (f40, sl_args) = wrap_i64_args(f39, rs[ONE_VAL] else #outOfBounds -> ZERO_VAL, out_repr);
+  f41 = ir_emit0(f40, "jump", #i64, sl_args, merge_blk, "");
+  finish_str_merge(f41, merge_blk, mt, mp, out_repr)
+}
+
+/// Emits the C-ABI slow fallback for `StrByteAt`.
+local emit_str_byte_at_slow(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  st: int,
+  sp: int,
+  idx_sv: SsaVal,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  (f1, iw) = box_to_word_ir(f, idx_sv);
+  (it, ip) = iw;
+  (f2, rs) = ir_emit_inst(
+    f1,
+    "call",
+    #i64,
+    [ctx_reg, atoms_reg, st, sp, it, ip],
+    ZERO_VAL,
+    "zed_jit_str_byte_at",
+    TWO_RESULTS,
+  );
+  unbox_from_word_ir(
+    f2,
+    rs[ZERO_VAL] else #outOfBounds -> ZERO_VAL,
+    rs[ONE_VAL] else #outOfBounds -> ZERO_VAL,
+    out_repr,
+  )
+}
+
+/// Emits the `SmallString` register-only byte extraction into [merge_blk].
+local emit_small_str_byte_at(
+  f: IrFunc,
+  st: int,
+  sp: int,
+  idx_reg: int,
+  elide_bounds: bool,
+  out_repr: ValRepr,
+  merge_blk: int,
+) -> IrFunc {
+  (f1, sh8) = ir_emit1(f, "ushr_imm", #i64, [st], TAG_LEN_SHIFT, "");
+  (f2, slen) = ir_emit1(f1, "band_imm", #i64, [sh8], BYTE_MASK, "");
+  (f3, cap_ok) = ir_emit1(f2, "icmp_imm", #i8, [slen], SMALL_INLINE_CAP, "ule");
+  (f4, ok) = if elide_bounds { (f3, cap_ok) } else {
+    (fa, in_b) = ir_emit1(f3, "icmp", #i8, [idx_reg, slen], ZERO_VAL, "ult");
+    ir_emit1(fa, "band", #i8, [cap_ok, in_b], ZERO_VAL, "")
+  };
+  (f5, ext_blk) = ir_create_block(f4);
+  f6 = ir_emit0(f5, "brif", #i8, [ok], ext_blk, "slow");
+  f7 = ir_seal_block(ir_switch_to_block(f6, ext_blk), ext_blk);
+  (f8, in_tag) = ir_emit1(f7, "icmp_imm", #i8, [idx_reg], SMALL_TAG_SLOTS, "ult");
+  (f9, word_v) = ir_emit1(f8, "select", #i64, [in_tag, st, sp], ZERO_VAL, "");
+  (f10, hi_off) = ir_emit1(f9, "iadd_imm", #i64, [idx_reg], SMALL_TAG_DATA_OFF, "");
+  (f11, lo_off) = ir_emit1(f10, "iadd_imm", #i64, [idx_reg], -SMALL_TAG_SLOTS, "");
+  (f12, bpos) = ir_emit1(f11, "select", #i64, [in_tag, hi_off, lo_off], ZERO_VAL, "");
+  (f13, bsh) = ir_emit1(f12, "ishl_imm", #i64, [bpos], BITS_PER_BYTE_SHIFT, "");
+  (f14, shv) = ir_emit1(f13, "ushr", #i64, [word_v, bsh], ZERO_VAL, "");
+  (f15, byte_v) = ir_emit1(f14, "band_imm", #i64, [shv], BYTE_MASK, "");
+  (f16, args) = wrap_i64_args(f15, byte_v, out_repr);
+  ir_emit0(f16, "jump", #i64, args, merge_blk, "")
+}
+
+/// Emits `StrByteAt` using a hoisted loop-invariant `(ptr, len)` string view.
+local emit_str_byte_at_hoisted(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  st: int,
+  sp: int,
+  idx_sv: SsaVal,
+  idx_reg: int,
+  out_repr: ValRepr,
+  elide_bounds: bool,
+  hoisted_ptr: int,
+  hoisted_len: int,
+) -> (IrFunc, SsaVal) {
+  (f1, merge_blk) = ir_create_block(f);
+  (f2, slow_blk) = ir_create_block(f1);
+  (f3, load_blk) = ir_create_block(f2);
+  (f4, mt, mp) = append_merge_params(f3, merge_blk, out_repr);
+  f5 = if elide_bounds { ir_emit0(f4, "jump", #i64, [], load_blk, "") } else {
+    (fa, ok) = ir_emit1(f4, "icmp", #i8, [idx_reg, hoisted_len], ZERO_VAL, "ult");
+    ir_emit0(fa, "brif", #i8, [ok], load_blk, "slow")
+  };
+  f6 = ir_seal_block(ir_switch_to_block(f5, load_blk), load_blk);
+  (f7, addr) = ir_emit1(f6, "iadd", #i64, [hoisted_ptr, idx_reg], ZERO_VAL, "");
+  (f8, bv) = ir_emit1(f7, "uload8", #i64, [addr], ZERO_VAL, "");
+  (f9, args) = wrap_i64_args(f8, bv, out_repr);
+  f10 = ir_emit0(f9, "jump", #i64, args, merge_blk, "");
+  f11 = ir_seal_block(ir_switch_to_block(f10, slow_blk), slow_blk);
+  (f12, s_sv) = emit_str_byte_at_slow(f11, ctx_reg, atoms_reg, st, sp, idx_sv, out_repr);
+  (f13, s_args) = match s_sv {
+    #i64Reg(r) -> (f12, [r]),
+    #wordReg(t, p) -> (f12, [t, p]),
+    _ -> wrap_i64_args(f12, ZERO_VAL, out_repr),
+  };
+  f14 = ir_emit0(f13, "jump", #i64, s_args, merge_blk, "");
+  finish_str_merge(f14, merge_blk, mt, mp, out_repr)
+}
+
+/// Emits `StrByteAt` with optional hoisted loop-invariant `(ptr, len)` view, `SmallString` branchless
+/// register shift, and `RopeLeaf` raw `uload8`, falling back to `zed_jit_str_byte_at`.
+emit_str_byte_at_fast(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  str_sv: SsaVal,
+  idx_sv: SsaVal,
+  out_repr: ValRepr,
+  elide_bounds: bool,
+  hoisted_ptr: int,
+  hoisted_len: int,
+) -> (IrFunc, SsaVal) {
+  (f0, sw) = box_to_word_ir(f, str_sv);
+  (st, sp) = sw;
+  idx_reg = match idx_sv { #i64Reg(r) -> r, #wordReg(_, r) -> r, _ -> -ONE_VAL };
+  if idx_reg < ZERO_VAL {
+    emit_str_byte_at_slow(f0, ctx_reg, atoms_reg, st, sp, idx_sv, out_repr)
+  } else if hoisted_ptr >= ZERO_VAL && hoisted_len >= ZERO_VAL {
+    emit_str_byte_at_hoisted(
+      f0,
+      ctx_reg,
+      atoms_reg,
+      st,
+      sp,
+      idx_sv,
+      idx_reg,
+      out_repr,
+      elide_bounds,
+      hoisted_ptr,
+      hoisted_len,
+    )
+  } else {
+    (f1, lo_t) = ir_emit1(f0, "band_imm", #i64, [st], BYTE_MASK, "");
+    (f2, is_sm) = ir_emit1(f1, "icmp_imm", #i8, [lo_t], tag_small_str(), "eq");
+    (f3, sm_blk) = ir_create_block(f2);
+    (f4, leaf_chk) = ir_create_block(f3);
+    (f5, leaf_load) = ir_create_block(f4);
+    (f6, slow_blk) = ir_create_block(f5);
+    (f7, merge_blk) = ir_create_block(f6);
+    (f8, mt, mp) = append_merge_params(f7, merge_blk, out_repr);
+    f9 = ir_emit0(f8, "brif", #i8, [is_sm], sm_blk, "leaf_chk");
+    f10 = ir_seal_block(ir_switch_to_block(f9, sm_blk), sm_blk);
+    f11 = emit_small_str_byte_at(f10, st, sp, idx_reg, elide_bounds, out_repr, merge_blk);
+    f12 = ir_seal_block(ir_switch_to_block(f11, leaf_chk), leaf_chk);
+    (f13, is_hp) = ir_emit1(f12, "icmp_imm", #i8, [st], tag_heap_ptr(), "eq");
+    (f14, non_null) = ir_emit1(f13, "icmp_imm", #i8, [sp], ZERO_VAL, "ne");
+    (f15, hp_ok) = ir_emit1(f14, "band", #i8, [is_hp, non_null], ZERO_VAL, "");
+    (f16, tag_blk) = ir_create_block(f15);
+    f17 = ir_emit0(f16, "brif", #i8, [hp_ok], tag_blk, "slow");
+    f18 = ir_seal_block(ir_switch_to_block(f17, tag_blk), tag_blk);
+    (f19, otag) = ir_emit1(f18, "uload8", #i64, [sp], FLAT_TAG_OFF, "");
+    (f20, is_lf) = ir_emit1(f19, "icmp_imm", #i8, [otag], obj_tag_rope_leaf(), "eq");
+    (f21, lf_ok) = if elide_bounds { (f20, is_lf) } else {
+      (fa, llen) = ir_emit1(f20, "uload32", #i64, [sp], FLAT_LEN_OFF, "");
+      (fb, in_b) = ir_emit1(fa, "icmp", #i8, [idx_reg, llen], ZERO_VAL, "ult");
+      ir_emit1(fb, "band", #i8, [is_lf, in_b], ZERO_VAL, "")
+    };
+    f22 = ir_emit0(f21, "brif", #i8, [lf_ok], leaf_load, "slow");
+    f23 = ir_seal_block(ir_switch_to_block(f22, leaf_load), leaf_load);
+    (f24, addr) = ir_emit1(f23, "iadd", #i64, [sp, idx_reg], ZERO_VAL, "");
+    (f25, bv) = ir_emit1(f24, "uload8", #i64, [addr], FLAT_DATA_OFF, "");
+    (f26, lf_args) = wrap_i64_args(f25, bv, out_repr);
+    f27 = ir_emit0(f26, "jump", #i64, lf_args, merge_blk, "");
+    f28 = ir_seal_block(ir_switch_to_block(f27, slow_blk), slow_blk);
+    (f29, s_sv) = emit_str_byte_at_slow(f28, ctx_reg, atoms_reg, st, sp, idx_sv, out_repr);
+    (f30, s_args) = match s_sv {
+      #i64Reg(r) -> (f29, [r]),
+      #wordReg(t, p) -> (f29, [t, p]),
+      _ -> wrap_i64_args(f29, ZERO_VAL, out_repr),
+    };
+    f31 = ir_emit0(f30, "jump", #i64, s_args, merge_blk, "");
+    finish_str_merge(f31, merge_blk, mt, mp, out_repr)
+  }
+}
+
+/// Emits iterative DFS flattening of a `RopeConcat` (total bytes `<= 512`, DFS stack `<= 32` entries) into a
+/// 512-byte stack buffer, jumping to [done_blk] with `(buf_base, dst_len)` or to [none_blk] if capacity or
+/// DFS depth would overflow.
+emit_rope_concat_flatten(f: IrFunc, root_t: int, root_p: int, done_blk: int, none_blk: int) -> IrFunc {
+  (f1, total) = ir_emit1(f, "load", #i64, [root_p], ROPE_TOTAL_BYTES_OFF, "");
+  (f2, cap_ok) = ir_emit1(f1, "icmp_imm", #i8, [total], ROPE_FLAT_STACK_CAP, "ule");
+  (f3, init_blk) = ir_create_block(f2);
+  f4 = ir_emit0(f3, "brif", #i8, [cap_ok], init_blk, "none");
+  f5 = ir_seal_block(ir_switch_to_block(f4, init_blk), init_blk);
+  (f6, buf_slot) = ir_alloc_slot(f5, ROPE_FLAT_STACK_CAP, STACK_ALIGN_SHIFT);
+  (f7, dfs_slot) = ir_alloc_slot(f6, ROPE_DFS_STACK_BYTES, STACK_ALIGN_SHIFT);
+  (f8, buf_base) = ir_emit1(f7, "stack_addr", #i64, [], buf_slot, "");
+  (f9, dfs_base) = ir_emit1(f8, "stack_addr", #i64, [], dfs_slot, "");
+  f10 = ir_emit0(f9, "store", #i64, [root_t, dfs_base], ZERO_VAL, "");
+  f11 = ir_emit0(f10, "store", #i64, [root_p, dfs_base], WORD_PTR_OFF, "");
+  (f12, loop_hdr) = ir_create_block(f11);
+  (f13, sp_reg) = ir_append_block_param(f12, loop_hdr, #i64);
+  (f14, dst_reg) = ir_append_block_param(f13, loop_hdr, #i64);
+  (f15, init_sp) = ir_iconst(f14, #i64, ONE_VAL);
+  (f16, init_dst) = ir_iconst(f15, #i64, ZERO_VAL);
+  f17 = ir_emit0(f16, "jump", #i64, [init_sp, init_dst], loop_hdr, "");
+  f18 = ir_switch_to_block(f17, loop_hdr);
+  (f19, is_empty) = ir_emit1(f18, "icmp_imm", #i8, [sp_reg], ZERO_VAL, "eq");
+  (f20, pop_blk) = ir_create_block(f19);
+  f21 = ir_emit0(f20, "brif", #i8, [is_empty], done_blk, "pop");
+  f22 = ir_seal_block(ir_switch_to_block(f21, pop_blk), pop_blk);
+  (f23, sp_pop) = ir_emit1(f22, "iadd_imm", #i64, [sp_reg], -ONE_VAL, "");
+  (f24, off_pop) = ir_emit1(f23, "imul_imm", #i64, [sp_pop], ROPE_DFS_ENTRY_BYTES, "");
+  (f25, entry_p) = ir_emit1(f24, "iadd", #i64, [dfs_base, off_pop], ZERO_VAL, "");
+  (f26, nt) = ir_emit1(f25, "load", #i64, [entry_p], ZERO_VAL, "");
+  (f27, np) = ir_emit1(f26, "load", #i64, [entry_p], WORD_PTR_OFF, "");
+  (f28, lo_nt) = ir_emit1(f27, "band_imm", #i64, [nt], BYTE_MASK, "");
+  (f29, is_sm) = ir_emit1(f28, "icmp_imm", #i8, [lo_nt], tag_small_str(), "eq");
+  (f30, sm_copy) = ir_create_block(f29);
+  (f31, hp_chk) = ir_create_block(f30);
+  f32 = ir_emit0(f31, "brif", #i8, [is_sm], sm_copy, "hp_chk");
+  f33 = ir_seal_block(ir_switch_to_block(f32, sm_copy), sm_copy);
+  (f34, sh8) = ir_emit1(f33, "ushr_imm", #i64, [nt], TAG_LEN_SHIFT, "");
+  (f35, slen) = ir_emit1(f34, "band_imm", #i64, [sh8], BYTE_MASK, "");
+  (f36, sm_dst) = ir_emit1(f35, "iadd", #i64, [dst_reg, slen], ZERO_VAL, "");
+  f37 = ir_emit0(f36, "jump", #i64, [sp_pop, sm_dst], loop_hdr, "");
+  f38 = ir_seal_block(ir_switch_to_block(f37, hp_chk), hp_chk);
+  (f39, otag) = ir_emit1(f38, "uload8", #i64, [np], FLAT_TAG_OFF, "");
+  (f40, is_lf) = ir_emit1(f39, "icmp_imm", #i8, [otag], obj_tag_rope_leaf(), "eq");
+  (f41, lf_copy) = ir_create_block(f40);
+  (f42, cc_push) = ir_create_block(f41);
+  f43 = ir_emit0(f42, "brif", #i8, [is_lf], lf_copy, "cc_push");
+  f44 = ir_seal_block(ir_switch_to_block(f43, lf_copy), lf_copy);
+  (f45, llen) = ir_emit1(f44, "uload32", #i64, [np], FLAT_LEN_OFF, "");
+  (f46, dst_ptr) = ir_emit1(f45, "iadd", #i64, [buf_base, dst_reg], ZERO_VAL, "");
+  (f47, src_ptr) = ir_emit1(f46, "iadd_imm", #i64, [np], FLAT_DATA_OFF, "");
+  f48 = ir_emit0(f47, "memcpy", #i64, [dst_ptr, src_ptr, llen], ZERO_VAL, "");
+  (f49, lf_dst) = ir_emit1(f48, "iadd", #i64, [dst_reg, llen], ZERO_VAL, "");
+  f50 = ir_emit0(f49, "jump", #i64, [sp_pop, lf_dst], loop_hdr, "");
+  f51 = ir_seal_block(ir_switch_to_block(f50, cc_push), cc_push);
+  (f52, next_sp) = ir_emit1(f51, "iadd_imm", #i64, [sp_pop], TWO_RESULTS, "");
+  (f53, depth_ok) = ir_emit1(f52, "icmp_imm", #i8, [next_sp], ROPE_DFS_STACK_CAP, "ule");
+  (f54, push_ok) = ir_create_block(f53);
+  f55 = ir_emit0(f54, "brif", #i8, [depth_ok], push_ok, "none");
+  f56 = ir_seal_block(ir_switch_to_block(f55, push_ok), push_ok);
+  (f57, rt_v) = ir_emit1(f56, "load", #i64, [np], ROPE_RIGHT_TAG_OFF, "");
+  (f58, rp_v) = ir_emit1(f57, "load", #i64, [np], ROPE_RIGHT_PTR_OFF, "");
+  (f59, lt_v) = ir_emit1(f58, "load", #i64, [np], ROPE_LEFT_TAG_OFF, "");
+  (f60, lp_v) = ir_emit1(f59, "load", #i64, [np], ROPE_LEFT_PTR_OFF, "");
+  f61 = ir_emit0(f60, "store", #i64, [rt_v, entry_p], ZERO_VAL, "");
+  f62 = ir_emit0(f61, "store", #i64, [rp_v, entry_p], WORD_PTR_OFF, "");
+  f63 = ir_emit0(f62, "store", #i64, [lt_v, entry_p], ROPE_DFS_ENTRY_BYTES, "");
+  f64 = ir_emit0(f63, "store", #i64, [lp_v, entry_p], ROPE_DFS_ENTRY_BYTES + WORD_PTR_OFF, "");
+  f65 = ir_emit0(f64, "jump", #i64, [next_sp, dst_reg], loop_hdr, "");
+  f66 = ir_seal_block(f65, loop_hdr);
+  f67 = ir_seal_block(ir_switch_to_block(f66, done_blk), done_blk);
+  ir_emit0(f67, "nop", #i64, [buf_base, dst_reg], none_blk, "")
+}

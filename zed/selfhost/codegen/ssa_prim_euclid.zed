@@ -1,0 +1,392 @@
+//! Inline SSA fast paths for Euclidean `Div`/`Mod`, heap-guarded RC calls, inline small constants, small
+//! `Word` equality, and `AtomIs` checks.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_prim_euclid.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  box_to_word_ir,
+  convert_repr_ir,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_fast_div.{emit_const_euclid_div_ir, emit_const_euclid_mod_ir, find_ir_const_i64};
+
+import codegen.ssa_flat_mut.{in_direct_loop_or_small_module};
+
+import rt.heap_tags.{obj_tag_atom_payload};
+
+import rt.word_atoms.{
+  atom_div_by_zero,
+  i64_min,
+  tag_atom,
+  tag_bool,
+  tag_heap_ptr,
+  tag_int,
+  tag_small_bytes,
+  tag_small_str,
+};
+
+import rt.word_small.{word_small_bytes, word_small_str_from_bytes};
+
+/// Byte offset of `ObjTag` inside `RcHeader` (`8`).
+HEAP_OBJ_TAG_OFF = 8;
+
+/// Byte offset of `AtomPayload.atom_id` inside `RcHeader` (`12`).
+HEAP_ATOM_ID_OFF = 12;
+
+/// Arithmetic right-shift distance to broadcast the `i64` sign bit (`63`).
+SIGN_SHIFT_I64 = 63;
+
+/// Low-byte mask (`0xFF`) for inline tag checks.
+BYTE_MASK = 255;
+
+/// Boolean inversion mask for `Ne` (`1`).
+BOOL_FLIP_MASK = 1;
+
+/// C-ABI `zed_jit_prim_binary_int_divmod` opcode for `Div` (`4`).
+DIV_OPCODE = 4;
+
+/// C-ABI `zed_jit_prim_binary_eq` opcodes for `Eq` (`9`) and `Ne` (`10`).
+EQ_OPCODE = 9;
+
+NE_OPCODE = 10;
+
+/// Maximum inline byte count carried by a `SmallStr` or `SmallBytes` word (`14`).
+SMALL_CONST_MAX_LEN = 14;
+
+/// Common integer immediates for branchless Euclidean lowering.
+ZERO_VAL = 0;
+
+ONE_VAL = 1;
+
+NEG_ONE = -1;
+
+NEG_TWO = -2;
+
+TWO_RESULTS = 2;
+
+/// Emits a call to a C-ABI RC helper (`zed_jit_inc_rc` / `zed_jit_dec_rc`), guarding behind
+/// `wt == tag::HEAP_PTR` in direct loops or small modules to skip the C call on scalar `Word`s.
+emit_heap_guarded_rc_call(
+  f: IrFunc,
+  ctx_reg: int,
+  sym: Utf8String,
+  wt: int,
+  wp: int,
+  func_count: int,
+  node_count: int,
+  in_loop: bool,
+) -> IrFunc = if !in_direct_loop_or_small_module(func_count, node_count, in_loop) {
+  ir_emit0(f, "call", #i64, [ctx_reg, wt, wp], ZERO_VAL, sym)
+} else {
+  (f1, is_heap) = ir_emit1(f, "icmp_imm", #i8, [wt], tag_heap_ptr(), "eq");
+  (f2, call_blk) = ir_create_block(f1);
+  (f3, done_blk) = ir_create_block(f2);
+  f4 = ir_emit0(f3, "brif", #i8, [is_heap], call_blk, "done");
+  f5 = ir_seal_block(ir_switch_to_block(f4, call_blk), call_blk);
+  f6 = ir_emit0(f5, "call", #i64, [ctx_reg, wt, wp], ZERO_VAL, sym);
+  f7 = ir_emit0(f6, "jump", #i64, [], done_blk, "");
+  ir_seal_block(ir_switch_to_block(f7, done_blk), done_blk)
+};
+
+/// Emits an inline `SmallStr` or `SmallBytes` constant directly as a `Word` register pair when
+/// `bytes.len <= 14`, avoiding any heap or C-ABI constant materialization.
+try_emit_small_const(f: IrFunc, is_str: bool, bytes: [int], repr: ValRepr) -> #none
+  | #some((IrFunc, SsaVal)) = if bytes.len > SMALL_CONST_MAX_LEN { #none } else {
+  packed = if is_str { word_small_str_from_bytes(bytes) } else { word_small_bytes(bytes) };
+  match packed {
+    #none -> #none,
+    w -> {
+      (f1, wt) = ir_iconst(f, #i64, w.tag);
+      (f2, wp) = ir_iconst(f1, #i64, w.payload);
+      (f3, sv) = convert_repr_ir(f2, #wordReg(wt, wp), repr);
+      #some((f3, sv))
+    },
+  }
+};
+
+/// Emits branchless Euclidean integer division `a.div_euclid(b)` for non-zero, non-overflowing signed 64-bit
+/// operands `(a, b)`.
+emit_inline_euclid_div(f: IrFunc, a: int, b: int) -> (IrFunc, int) {
+  (f1, q) = ir_emit1(f, "sdiv", #i64, [a, b], ZERO_VAL, "");
+  (f2, qb) = ir_emit1(f1, "imul", #i64, [q, b], ZERO_VAL, "");
+  (f3, r) = ir_emit1(f2, "isub", #i64, [a, qb], ZERO_VAL, "");
+  (f4, r_mask) = ir_emit1(f3, "sshr_imm", #i64, [r], SIGN_SHIFT_I64, "");
+  (f5, b_sign) = ir_emit1(f4, "sshr_imm", #i64, [b], SIGN_SHIFT_I64, "");
+  (f6, rx_bs) = ir_emit1(f5, "bxor", #i64, [r_mask, b_sign], ZERO_VAL, "");
+  (f7, adj) = ir_emit1(f6, "isub", #i64, [rx_bs, b_sign], ZERO_VAL, "");
+  ir_emit1(f7, "iadd", #i64, [q, adj], ZERO_VAL, "")
+}
+
+/// Wraps a merge block's `(tag, payload)` result into `out_repr`.
+local finish_word_merge(f: IrFunc, merge_blk: int, m_tag: int, m_pay: int, out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) {
+  f1 = ir_seal_block(ir_switch_to_block(f, merge_blk), merge_blk);
+  unbox_from_word_ir(f1, m_tag, m_pay, out_repr)
+}
+
+/// Emits the guarded Euclidean division body (zero check + `(i64::MIN, -1)` overflow fallback).
+emit_guarded_euclid_div(
+  f: IrFunc,
+  ctx_reg: int,
+  a: int,
+  b: int,
+  need_zero_check: bool,
+  need_ovf_check: bool,
+  const_b: #none | #some(int),
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  (f1, merge_blk) = ir_create_block(f);
+  (f2, m_tag) = ir_append_block_param(f1, merge_blk, #i64);
+  (f3, m_pay) = ir_append_block_param(f2, merge_blk, #i64);
+  f4 = if need_zero_check {
+    (fa, is_zero) = ir_emit1(f3, "icmp_imm", #i8, [b], ZERO_VAL, "eq");
+    (fb, dz_blk) = ir_create_block(fa);
+    (fc, nz_blk) = ir_create_block(fb);
+    fd = ir_emit0(fc, "brif", #i8, [is_zero], dz_blk, "nz");
+    fe = ir_seal_block(ir_switch_to_block(fd, dz_blk), dz_blk);
+    (ff, at_tag) = ir_iconst(fe, #i64, tag_atom());
+    (fg, at_pay) = ir_iconst(ff, #i64, atom_div_by_zero());
+    fh = ir_emit0(fg, "jump", #i64, [at_tag, at_pay], merge_blk, "");
+    ir_seal_block(ir_switch_to_block(fh, nz_blk), nz_blk)
+  } else { f3 };
+  f5 = if need_ovf_check {
+    (fa, is_min) = ir_emit1(f4, "icmp_imm", #i8, [a], i64_min(), "eq");
+    (fb, is_m1) = ir_emit1(fa, "icmp_imm", #i8, [b], NEG_ONE, "eq");
+    (fc, is_ovf) = ir_emit1(fb, "band", #i8, [is_min, is_m1], ZERO_VAL, "");
+    (fd, ovf_blk) = ir_create_block(fc);
+    (fe, ok_blk) = ir_create_block(fd);
+    ff = ir_emit0(fe, "brif", #i8, [is_ovf], ovf_blk, "ok");
+    fg = ir_seal_block(ir_switch_to_block(ff, ovf_blk), ovf_blk);
+    (fh, op_c) = ir_iconst(fg, #i32, DIV_OPCODE);
+    (fi, rs) = ir_emit_inst(
+      fh,
+      "call",
+      #i64,
+      [ctx_reg, op_c, a, b],
+      ZERO_VAL,
+      "zed_jit_prim_binary_int_divmod",
+      TWO_RESULTS,
+    );
+    fj = ir_emit0(
+      fi,
+      "jump",
+      #i64,
+      [rs[ZERO_VAL] else #outOfBounds -> ZERO_VAL, rs[ONE_VAL] else #outOfBounds -> ZERO_VAL],
+      merge_blk,
+      "",
+    );
+    ir_seal_block(ir_switch_to_block(fj, ok_blk), ok_blk)
+  } else { f4 };
+  (f6, q_val) = match const_b {
+    #some(d) -> match emit_const_euclid_div_ir(f5, a, d) {
+      #some(pair) -> pair,
+      #none -> emit_inline_euclid_div(f5, a, b),
+    },
+    #none -> emit_inline_euclid_div(f5, a, b),
+  };
+  (f7, int_t) = ir_iconst(f6, #i64, tag_int());
+  f8 = ir_emit0(f7, "jump", #i64, [int_t, q_val], merge_blk, "");
+  finish_word_merge(f8, merge_blk, m_tag, m_pay, out_repr)
+}
+
+/// Emits branchless Euclidean remainder `a.rem_euclid(b)` for strictly positive divisor `b > 0`.
+emit_inline_euclid_mod_pos(f: IrFunc, a: int, b: int) -> (IrFunc, int) {
+  (f1, r) = ir_emit1(f, "srem", #i64, [a, b], ZERO_VAL, "");
+  (f2, mask) = ir_emit1(f1, "sshr_imm", #i64, [r], SIGN_SHIFT_I64, "");
+  (f3, adj) = ir_emit1(f2, "band", #i64, [mask, b], ZERO_VAL, "");
+  ir_emit1(f3, "iadd", #i64, [r, adj], ZERO_VAL, "")
+}
+
+/// Emits guarded Euclidean modulo (`b <= 0` returns `#divByZero`, else `a.rem_euclid(b)`).
+emit_guarded_euclid_mod(f: IrFunc, a: int, b: int, out_repr: ValRepr) -> (IrFunc, SsaVal) {
+  (f1, bad) = ir_emit1(f, "icmp_imm", #i8, [b], ZERO_VAL, "sle");
+  (f2, err_blk) = ir_create_block(f1);
+  (f3, ok_blk) = ir_create_block(f2);
+  (f4, merge_blk) = ir_create_block(f3);
+  (f5, m_tag) = ir_append_block_param(f4, merge_blk, #i64);
+  (f6, m_pay) = ir_append_block_param(f5, merge_blk, #i64);
+  f7 = ir_emit0(f6, "brif", #i8, [bad], err_blk, "ok");
+  f8 = ir_seal_block(ir_switch_to_block(f7, err_blk), err_blk);
+  (f9, at_tag) = ir_iconst(f8, #i64, tag_atom());
+  (f10, at_pay) = ir_iconst(f9, #i64, atom_div_by_zero());
+  f11 = ir_emit0(f10, "jump", #i64, [at_tag, at_pay], merge_blk, "");
+  f12 = ir_seal_block(ir_switch_to_block(f11, ok_blk), ok_blk);
+  (f13, rem_val) = emit_inline_euclid_mod_pos(f12, a, b);
+  (f14, int_t) = ir_iconst(f13, #i64, tag_int());
+  f15 = ir_emit0(f14, "jump", #i64, [int_t, rem_val], merge_blk, "");
+  finish_word_merge(f15, merge_blk, m_tag, m_pay, out_repr)
+}
+
+/// Emits inline `i64` Euclidean division or modulo when eligible; returns `#none` to fall back to the C-ABI
+/// helper when dynamic division occurs outside a direct loop / small module or under `@cryptosafe`.
+emit_i64_div_or_mod(
+  f: IrFunc,
+  ctx_reg: int,
+  is_div: bool,
+  a: int,
+  b: int,
+  elide_div_zero: bool,
+  elide_ovf: bool,
+  is_cryptosafe: bool,
+  func_count: int,
+  node_count: int,
+  in_loop: bool,
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) {
+  const_b = find_ir_const_i64(f, b);
+  is_const = match const_b { #some(_) -> true, #none -> false };
+  if !is_const && (!in_direct_loop_or_small_module(func_count, node_count, in_loop) || is_cryptosafe) {
+    #none
+  } else if is_div {
+    match const_b {
+      #some(d) -> if d > ZERO_VAL || d <= NEG_TWO {
+        (f1, q) = match emit_const_euclid_div_ir(f, a, d) {
+          #some(pair) -> pair,
+          #none -> emit_inline_euclid_div(f, a, b),
+        };
+        (f2, sv) = convert_repr_ir(f1, #i64Reg(q), out_repr);
+        #some((f2, sv))
+      } else if d == NEG_ONE {
+        if elide_ovf {
+          (f1, q) = ir_emit1(f, "ineg", #i64, [a], ZERO_VAL, "");
+          (f2, sv) = convert_repr_ir(f1, #i64Reg(q), out_repr);
+          #some((f2, sv))
+        } else { #some(emit_guarded_euclid_div(f, ctx_reg, a, b, false, true, #none, out_repr)) }
+      } else { #some(emit_guarded_euclid_div(f, ctx_reg, a, b, true, false, #none, out_repr)) },
+      #none -> if elide_div_zero && elide_ovf {
+        (f1, q) = emit_inline_euclid_div(f, a, b);
+        (f2, sv) = convert_repr_ir(f1, #i64Reg(q), out_repr);
+        #some((f2, sv))
+      } else {
+        #some(emit_guarded_euclid_div(f, ctx_reg, a, b, !elide_div_zero, !elide_ovf, #none, out_repr))
+      },
+    }
+  } else {
+    match const_b {
+      #some(d) -> if d > ZERO_VAL {
+        (f1, r) = match emit_const_euclid_mod_ir(f, a, d) {
+          #some(pair) -> pair,
+          #none -> emit_inline_euclid_mod_pos(f, a, b),
+        };
+        (f2, sv) = convert_repr_ir(f1, #i64Reg(r), out_repr);
+        #some((f2, sv))
+      } else { #some(emit_guarded_euclid_mod(f, a, b, out_repr)) },
+      #none -> if elide_div_zero {
+        (f1, r) = emit_inline_euclid_mod_pos(f, a, b);
+        (f2, sv) = convert_repr_ir(f1, #i64Reg(r), out_repr);
+        #some((f2, sv))
+      } else { #some(emit_guarded_euclid_mod(f, a, b, out_repr)) },
+    }
+  }
+}
+
+/// Emits inline register equality/inequality for `Word` pairs when both operands are `SmallStr`,
+/// `SmallBytes`, or `Int`; falls back to `zed_jit_prim_binary_eq` for heap/mixed operands.
+try_emit_small_word_eq(
+  f: IrFunc,
+  ctx_reg: int,
+  is_eq: bool,
+  a_sv: SsaVal,
+  b_sv: SsaVal,
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) {
+  is_word_pair = match a_sv {
+    #wordReg(_, _) -> match b_sv { #wordReg(_, _) -> true, _ -> false },
+    _ -> false,
+  };
+  if !is_word_pair { #none } else {
+    (f0, aw) = box_to_word_ir(f, a_sv);
+    (ta, pa) = aw;
+    (f1, bw) = box_to_word_ir(f0, b_sv);
+    (tb, pb) = bw;
+    (f2, lo_a) = ir_emit1(f1, "band_imm", #i64, [ta], BYTE_MASK, "");
+    (f3, lo_b) = ir_emit1(f2, "band_imm", #i64, [tb], BYTE_MASK, "");
+    (f4, a_ss) = ir_emit1(f3, "icmp_imm", #i8, [lo_a], tag_small_str(), "eq");
+    (f5, b_ss) = ir_emit1(f4, "icmp_imm", #i8, [lo_b], tag_small_str(), "eq");
+    (f6, both_ss) = ir_emit1(f5, "band", #i8, [a_ss, b_ss], ZERO_VAL, "");
+    (f7, a_sb) = ir_emit1(f6, "icmp_imm", #i8, [lo_a], tag_small_bytes(), "eq");
+    (f8, b_sb) = ir_emit1(f7, "icmp_imm", #i8, [lo_b], tag_small_bytes(), "eq");
+    (f9, both_sb) = ir_emit1(f8, "band", #i8, [a_sb, b_sb], ZERO_VAL, "");
+    (f10, a_int) = ir_emit1(f9, "icmp_imm", #i8, [ta], tag_int(), "eq");
+    (f11, b_int) = ir_emit1(f10, "icmp_imm", #i8, [tb], tag_int(), "eq");
+    (f12, both_int) = ir_emit1(f11, "band", #i8, [a_int, b_int], ZERO_VAL, "");
+    (f13, sm_ok) = ir_emit1(f12, "bor", #i8, [both_ss, both_sb], ZERO_VAL, "");
+    (f14, fast_ok) = ir_emit1(f13, "bor", #i8, [sm_ok, both_int], ZERO_VAL, "");
+    (f15, fast_blk) = ir_create_block(f14);
+    (f16, slow_blk) = ir_create_block(f15);
+    (f17, merge_blk) = ir_create_block(f16);
+    (f18, m_res) = ir_append_block_param(f17, merge_blk, #i8);
+    f19 = ir_emit0(f18, "brif", #i8, [fast_ok], fast_blk, "slow");
+    f20 = ir_seal_block(ir_switch_to_block(f19, fast_blk), fast_blk);
+    (f21, eq_t) = ir_emit1(f20, "icmp", #i8, [ta, tb], ZERO_VAL, "eq");
+    (f22, eq_p) = ir_emit1(f21, "icmp", #i8, [pa, pb], ZERO_VAL, "eq");
+    (f23, both_eq) = ir_emit1(f22, "band", #i8, [eq_t, eq_p], ZERO_VAL, "");
+    (f24, res_fast) = if is_eq { (f23, both_eq) } else {
+      ir_emit1(f23, "bxor_imm", #i8, [both_eq], BOOL_FLIP_MASK, "")
+    };
+    f25 = ir_emit0(f24, "jump", #i64, [res_fast], merge_blk, "");
+    f26 = ir_seal_block(ir_switch_to_block(f25, slow_blk), slow_blk);
+    (f27, op_c) = ir_iconst(f26, #i32, if is_eq { EQ_OPCODE } else { NE_OPCODE });
+    (f28, rs) = ir_emit_inst(
+      f27,
+      "call",
+      #i64,
+      [ctx_reg, op_c, ta, pa, tb, pb],
+      ZERO_VAL,
+      "zed_jit_prim_binary_eq",
+      TWO_RESULTS,
+    );
+    (f29, slow_b) = ir_emit1(f28, "ireduce", #i8, [rs[ONE_VAL] else #outOfBounds -> ZERO_VAL], ZERO_VAL, "");
+    f30 = ir_emit0(f29, "jump", #i64, [slow_b], merge_blk, "");
+    f31 = ir_seal_block(ir_switch_to_block(f30, merge_blk), merge_blk);
+    (f32, sv) = convert_repr_ir(f31, #boolReg(m_res), out_repr);
+    #some((f32, sv))
+  }
+}
+
+/// Emits inline `AtomIs` check against `(wt, wp)` matching either a bare `tag::ATOM` with `wp == atom_id` or
+/// a non-null `tag::HEAP_PTR` carrying `ObjTag::AtomPayload` and matching `u32` `atom_id` at `+12`.
+emit_atom_is_inline_word(f: IrFunc, wt: int, wp: int, atom_id: int) -> (IrFunc, int) {
+  (f1, is_atom) = ir_emit1(f, "icmp_imm", #i8, [wt], tag_atom(), "eq");
+  (f2, bare_blk) = ir_create_block(f1);
+  (f3, heap_chk_blk) = ir_create_block(f2);
+  (f4, heap_load_blk) = ir_create_block(f3);
+  (f5, false_blk) = ir_create_block(f4);
+  (f6, merge_blk) = ir_create_block(f5);
+  (f7, m_res) = ir_append_block_param(f6, merge_blk, #i8);
+  f8 = ir_emit0(f7, "brif", #i8, [is_atom], bare_blk, "heap_chk");
+  f9 = ir_seal_block(ir_switch_to_block(f8, bare_blk), bare_blk);
+  (f10, bare_eq) = ir_emit1(f9, "icmp_imm", #i8, [wp], atom_id, "eq");
+  f11 = ir_emit0(f10, "jump", #i64, [bare_eq], merge_blk, "");
+  f12 = ir_seal_block(ir_switch_to_block(f11, heap_chk_blk), heap_chk_blk);
+  (f13, is_heap) = ir_emit1(f12, "icmp_imm", #i8, [wt], tag_heap_ptr(), "eq");
+  (f14, non_null) = ir_emit1(f13, "icmp_imm", #i8, [wp], ZERO_VAL, "ne");
+  (f15, can_load) = ir_emit1(f14, "band", #i8, [is_heap, non_null], ZERO_VAL, "");
+  f16 = ir_emit0(f15, "brif", #i8, [can_load], heap_load_blk, "false");
+  f17 = ir_seal_block(ir_switch_to_block(f16, heap_load_blk), heap_load_blk);
+  (f18, obj_tag) = ir_emit1(f17, "uload8", #i64, [wp], HEAP_OBJ_TAG_OFF, "");
+  (f19, is_ap) = ir_emit1(f18, "icmp_imm", #i8, [obj_tag], obj_tag_atom_payload(), "eq");
+  (f20, aid_u32) = ir_emit1(f19, "uload32", #i64, [wp], HEAP_ATOM_ID_OFF, "");
+  (f21, id_eq) = ir_emit1(f20, "icmp_imm", #i8, [aid_u32], atom_id, "eq");
+  (f22, heap_eq) = ir_emit1(f21, "band", #i8, [is_ap, id_eq], ZERO_VAL, "");
+  f23 = ir_emit0(f22, "jump", #i64, [heap_eq], merge_blk, "");
+  f24 = ir_seal_block(ir_switch_to_block(f23, false_blk), false_blk);
+  (f25, z_b) = ir_iconst(f24, #i8, ZERO_VAL);
+  f26 = ir_emit0(f25, "jump", #i64, [z_b], merge_blk, "");
+  f27 = ir_seal_block(ir_switch_to_block(f26, merge_blk), merge_blk);
+  (f27, m_res)
+}

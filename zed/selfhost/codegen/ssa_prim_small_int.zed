@@ -1,0 +1,338 @@
+//! Inline SSA fast paths for boxed `Word` small-int binary operations and boxed unary `Not`/`Neg`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_prim_small_int.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  box_to_word_ir,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_flat_mut.{in_direct_loop_or_small_module};
+
+import codegen.ssa_prim.{prim_opcode};
+
+import rt.word_atoms.{i64_min, tag_bool, tag_int};
+
+import zir.ir_ops.{PrimOp};
+
+/// Maximum module function count eligible for non-loop small-int inline fast paths (`32`).
+SMALL_INT_NONLOOP_MAX_FUNCS = 32;
+
+/// Unsigned shift-count bound for 64-bit integer shifts (`64`).
+SHIFT_WIDTH_I64 = 64;
+
+/// Boolean bit-flip mask (`1`).
+BOOL_FLIP_MASK = 1;
+
+/// C-ABI `zed_jit_prim_unary` opcodes for `Neg` (`6`) and `Not` (`17`).
+OPCODE_NEG = 6;
+
+OPCODE_NOT = 17;
+
+/// Common integer immediates for IR emission.
+ZERO_VAL = 0;
+
+ONE_VAL = 1;
+
+TWO_RESULTS = 2;
+
+/// Returns the non-loop small-int function-count cap (`32`).
+small_int_nonloop_max_funcs() -> int = SMALL_INT_NONLOOP_MAX_FUNCS;
+
+/// Returns true iff [op] is eligible for the inline boxed-`Word` small-int fast path.
+is_small_int_fast_op(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #shl -> true,
+  #shr -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #eq -> true,
+  #ne -> true,
+  _ -> false,
+};
+
+/// Returns true iff the boxed small-int fast path is enabled for [op] under the given module parameters
+/// (`f32_flag == 0`, fast-path op, and in-loop or `func_count <= 32`).
+small_int_fast_eligible(op: PrimOp, f32_flag: int, in_loop: bool, func_count: int) -> bool = f32_flag
+  == ZERO_VAL
+  && is_small_int_fast_op(op)
+  && (in_loop || func_count <= SMALL_INT_NONLOOP_MAX_FUNCS);
+
+/// Maps comparison [PrimOp] variants to Cranelift signed-integer condition code names.
+cmp_cc_name(op: PrimOp) -> #none | #some(Utf8String) = match op {
+  #lt -> #some("slt"),
+  #le -> #some("sle"),
+  #gt -> #some("sgt"),
+  #ge -> #some("sge"),
+  #eq -> #some("eq"),
+  #ne -> #some("ne"),
+  _ -> #none,
+};
+
+/// Emits the C-ABI `zed_jit_prim_binary` fallback into [merge_blk].
+local emit_word_binop_slow(
+  f: IrFunc,
+  ctx_reg: int,
+  opcode: int,
+  a_sv: SsaVal,
+  b_sv: SsaVal,
+  merge_blk: int,
+) -> IrFunc {
+  (f1, aw) = box_to_word_ir(f, a_sv);
+  (at, ap) = aw;
+  (f2, bw) = box_to_word_ir(f1, b_sv);
+  (bt, bp) = bw;
+  (f3, op_c) = ir_iconst(f2, #i32, opcode);
+  (f4, rs) = ir_emit_inst(
+    f3,
+    "call",
+    #i64,
+    [ctx_reg, op_c, at, ap, bt, bp],
+    ZERO_VAL,
+    "zed_jit_prim_binary",
+    TWO_RESULTS,
+  );
+  ir_emit0(
+    f4,
+    "jump",
+    #i64,
+    [rs[ZERO_VAL] else #outOfBounds -> ZERO_VAL, rs[ONE_VAL] else #outOfBounds -> ZERO_VAL],
+    merge_blk,
+    "",
+  )
+}
+
+/// Emits the checked arithmetic (`Add`/`Sub`/`Mul`) fast body into [merge_blk] or [slow_blk].
+local emit_small_int_arith_body(
+  f: IrFunc,
+  op: PrimOp,
+  ap: int,
+  bp: int,
+  slow_blk: int,
+  merge_blk: int,
+) -> IrFunc {
+  op_name = match op { #add -> "sadd_overflow", #sub -> "ssub_overflow", _ -> "smul_overflow" };
+  (f1, rs) = ir_emit_inst(f, op_name, #i64, [ap, bp], ZERO_VAL, "", TWO_RESULTS);
+  res = rs[ZERO_VAL] else #outOfBounds -> ZERO_VAL;
+  ovf = rs[ONE_VAL] else #outOfBounds -> ZERO_VAL;
+  (f2, ok_blk) = ir_create_block(f1);
+  f3 = ir_emit0(f2, "brif", #i8, [ovf], slow_blk, "ok");
+  f4 = ir_seal_block(ir_switch_to_block(f3, ok_blk), ok_blk);
+  (f5, int_t) = ir_iconst(f4, #i64, tag_int());
+  ir_emit0(f5, "jump", #i64, [int_t, res], merge_blk, "")
+}
+
+/// Emits the fast-path body for an already tag-verified `(ap, bp)` integer pair.
+local emit_small_int_fast_body(
+  f: IrFunc,
+  op: PrimOp,
+  ap: int,
+  bp: int,
+  slow_blk: int,
+  merge_blk: int,
+) -> IrFunc = match cmp_cc_name(op) {
+  #some(cc) -> {
+    (f1, cmp_b) = ir_emit1(f, "icmp", #i8, [ap, bp], ZERO_VAL, cc);
+    (f2, pay) = ir_emit1(f1, "uextend", #i64, [cmp_b], ZERO_VAL, "");
+    (f3, b_tag) = ir_iconst(f2, #i64, tag_bool());
+    ir_emit0(f3, "jump", #i64, [b_tag, pay], merge_blk, "")
+  },
+  #none -> match op {
+    #bitAnd -> {
+      (f1, res) = ir_emit1(f, "band", #i64, [ap, bp], ZERO_VAL, "");
+      (f2, int_t) = ir_iconst(f1, #i64, tag_int());
+      ir_emit0(f2, "jump", #i64, [int_t, res], merge_blk, "")
+    },
+    #bitOr -> {
+      (f1, res) = ir_emit1(f, "bor", #i64, [ap, bp], ZERO_VAL, "");
+      (f2, int_t) = ir_iconst(f1, #i64, tag_int());
+      ir_emit0(f2, "jump", #i64, [int_t, res], merge_blk, "")
+    },
+    #bitXor -> {
+      (f1, res) = ir_emit1(f, "bxor", #i64, [ap, bp], ZERO_VAL, "");
+      (f2, int_t) = ir_iconst(f1, #i64, tag_int());
+      ir_emit0(f2, "jump", #i64, [int_t, res], merge_blk, "")
+    },
+    #shl -> {
+      (f1, in_range) = ir_emit1(f, "icmp_imm", #i8, [bp], SHIFT_WIDTH_I64, "ult");
+      (f2, sh_blk) = ir_create_block(f1);
+      f3 = ir_emit0(f2, "brif", #i8, [in_range], sh_blk, "slow");
+      f4 = ir_seal_block(ir_switch_to_block(f3, sh_blk), sh_blk);
+      (f5, res) = ir_emit1(f4, "ishl", #i64, [ap, bp], ZERO_VAL, "");
+      (f6, back) = ir_emit1(f5, "sshr", #i64, [res, bp], ZERO_VAL, "");
+      (f7, exact) = ir_emit1(f6, "icmp", #i8, [back, ap], ZERO_VAL, "eq");
+      (f8, ok_blk) = ir_create_block(f7);
+      f9 = ir_emit0(f8, "brif", #i8, [exact], ok_blk, "slow");
+      f10 = ir_seal_block(ir_switch_to_block(f9, ok_blk), ok_blk);
+      (f11, int_t) = ir_iconst(f10, #i64, tag_int());
+      ir_emit0(f11, "jump", #i64, [int_t, res], merge_blk, "")
+    },
+    #shr -> {
+      (f1, in_range) = ir_emit1(f, "icmp_imm", #i8, [bp], SHIFT_WIDTH_I64, "ult");
+      (f2, ok_blk) = ir_create_block(f1);
+      f3 = ir_emit0(f2, "brif", #i8, [in_range], ok_blk, "slow");
+      f4 = ir_seal_block(ir_switch_to_block(f3, ok_blk), ok_blk);
+      (f5, res) = ir_emit1(f4, "sshr", #i64, [ap, bp], ZERO_VAL, "");
+      (f6, int_t) = ir_iconst(f5, #i64, tag_int());
+      ir_emit0(f6, "jump", #i64, [int_t, res], merge_blk, "")
+    },
+    _ -> emit_small_int_arith_body(f, op, ap, bp, slow_blk, merge_blk),
+  },
+};
+
+/// Emits the tag check for `(a_sv, b_sv)` and extracts `(ap, bp)` if compatible with the fast path.
+local emit_small_int_tag_guard(f: IrFunc, a_sv: SsaVal, b_sv: SsaVal) -> #none
+  | #some((IrFunc, int, int, #none | #some(int))) = match a_sv {
+  #i64Reg(ap) -> match b_sv {
+    #i64Reg(bp) -> #some((f, ap, bp, #none)),
+    #wordReg(tb, bp) -> {
+      (f1, ok) = ir_emit1(f, "icmp_imm", #i8, [tb], tag_int(), "eq");
+      #some((f1, ap, bp, #some(ok)))
+    },
+    _ -> #none,
+  },
+  #wordReg(ta, ap) -> match b_sv {
+    #i64Reg(bp) -> {
+      (f1, ok) = ir_emit1(f, "icmp_imm", #i8, [ta], tag_int(), "eq");
+      #some((f1, ap, bp, #some(ok)))
+    },
+    #wordReg(tb, bp) -> {
+      (f1, xa) = ir_emit1(f, "bxor_imm", #i64, [ta], tag_int(), "");
+      (f2, xb) = ir_emit1(f1, "bxor_imm", #i64, [tb], tag_int(), "");
+      (f3, xab) = ir_emit1(f2, "bor", #i64, [xa, xb], ZERO_VAL, "");
+      (f4, ok) = ir_emit1(f3, "icmp_imm", #i8, [xab], ZERO_VAL, "eq");
+      #some((f4, ap, bp, #some(ok)))
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Emits the inline boxed-`Word` small-int binary fast path for [op], falling back to `zed_jit_prim_binary`
+/// on non-`Int` tags, overflow, or out-of-range shifts.
+try_emit_word_small_int_binop(
+  f: IrFunc,
+  ctx_reg: int,
+  op: PrimOp,
+  f32_flag: int,
+  in_loop: bool,
+  func_count: int,
+  is_cryptosafe: bool,
+  is_known_str_concat: bool,
+  a_sv: SsaVal,
+  b_sv: SsaVal,
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) {
+  if !small_int_fast_eligible(op, f32_flag, in_loop, func_count) || is_cryptosafe || is_known_str_concat {
+    #none
+  } else {
+    match prim_opcode(op) {
+      #err(_) -> #none,
+      #ok(opcode) -> match emit_small_int_tag_guard(f, a_sv, b_sv) {
+        #none -> #none,
+        #some(guard) -> {
+          (f0, ap, bp, opt_cond) = guard;
+          (f1, fast_blk) = ir_create_block(f0);
+          (f2, slow_blk) = ir_create_block(f1);
+          (f3, merge_blk) = ir_create_block(f2);
+          (f4, m_tag) = ir_append_block_param(f3, merge_blk, #i64);
+          (f5, m_pay) = ir_append_block_param(f4, merge_blk, #i64);
+          f6 = match opt_cond {
+            #some(cond) -> ir_emit0(f5, "brif", #i8, [cond], fast_blk, "slow"),
+            #none -> ir_emit0(f5, "jump", #i64, [], fast_blk, ""),
+          };
+          f7 = ir_seal_block(ir_switch_to_block(f6, fast_blk), fast_blk);
+          f8 = emit_small_int_fast_body(f7, op, ap, bp, slow_blk, merge_blk);
+          f9 = ir_seal_block(ir_switch_to_block(f8, slow_blk), slow_blk);
+          f10 = emit_word_binop_slow(f9, ctx_reg, opcode, a_sv, b_sv, merge_blk);
+          f11 = ir_seal_block(ir_switch_to_block(f10, merge_blk), merge_blk);
+          #some(unbox_from_word_ir(f11, m_tag, m_pay, out_repr))
+        },
+      },
+    }
+  }
+}
+
+/// Emits inline boxed unary `Not` (`tag::BOOL`) and `Neg` (`tag::INT && pa != i64::MIN`) fast paths when in a
+/// direct loop or small module, with cold `zed_jit_prim_unary` fallback.
+try_emit_boxed_unary_fast(
+  f: IrFunc,
+  ctx_reg: int,
+  op: PrimOp,
+  a_sv: SsaVal,
+  out_repr: ValRepr,
+  func_count: int,
+  node_count: int,
+  in_loop: bool,
+) -> #none | #some((IrFunc, SsaVal)) {
+  if !in_direct_loop_or_small_module(func_count, node_count, in_loop) { #none } else {
+    is_not_or_neg = match op { #not -> true, #neg -> true, _ -> false };
+    is_word = match a_sv { #wordReg(_, _) -> true, _ -> false };
+    if !is_not_or_neg || !is_word { #none } else {
+      (f0, aw) = box_to_word_ir(f, a_sv);
+      (ta, pa) = aw;
+      (f1, fast_blk) = ir_create_block(f0);
+      (f2, slow_blk) = ir_create_block(f1);
+      (f3, merge_blk) = ir_create_block(f2);
+      (f4, m_tag) = ir_append_block_param(f3, merge_blk, #i64);
+      (f5, m_pay) = ir_append_block_param(f4, merge_blk, #i64);
+      is_not = match op { #not -> true, _ -> false };
+      (f6, fast_ok) = if is_not { ir_emit1(f5, "icmp_imm", #i8, [ta], tag_bool(), "eq") } else {
+        (fa, is_int) = ir_emit1(f5, "icmp_imm", #i8, [ta], tag_int(), "eq");
+        (fb, not_min) = ir_emit1(fa, "icmp_imm", #i8, [pa], i64_min(), "ne");
+        ir_emit1(fb, "band", #i8, [is_int, not_min], ZERO_VAL, "")
+      };
+      f7 = ir_emit0(f6, "brif", #i8, [fast_ok], fast_blk, "slow");
+      f8 = ir_seal_block(ir_switch_to_block(f7, fast_blk), fast_blk);
+      (f9, fast_t, fast_p) = if is_not {
+        (fa, res) = ir_emit1(f8, "bxor_imm", #i64, [pa], BOOL_FLIP_MASK, "");
+        (fb, bt) = ir_iconst(fa, #i64, tag_bool());
+        (fb, bt, res)
+      } else {
+        (fa, res) = ir_emit1(f8, "ineg", #i64, [pa], ZERO_VAL, "");
+        (fb, it) = ir_iconst(fa, #i64, tag_int());
+        (fb, it, res)
+      };
+      f10 = ir_emit0(f9, "jump", #i64, [fast_t, fast_p], merge_blk, "");
+      f11 = ir_seal_block(ir_switch_to_block(f10, slow_blk), slow_blk);
+      (f12, op_c) = ir_iconst(f11, #i32, if is_not { OPCODE_NOT } else { OPCODE_NEG });
+      (f13, rs) = ir_emit_inst(
+        f12,
+        "call",
+        #i64,
+        [ctx_reg, op_c, ta, pa],
+        ZERO_VAL,
+        "zed_jit_prim_unary",
+        TWO_RESULTS,
+      );
+      f14 = ir_emit0(
+        f13,
+        "jump",
+        #i64,
+        [rs[ZERO_VAL] else #outOfBounds -> ZERO_VAL, rs[ONE_VAL] else #outOfBounds -> ZERO_VAL],
+        merge_blk,
+        "",
+      );
+      f15 = ir_seal_block(ir_switch_to_block(f14, merge_blk), merge_blk);
+      #some(unbox_from_word_ir(f15, m_tag, m_pay, out_repr))
+    }
+  }
+}

@@ -1,0 +1,500 @@
+//! Lockstep unit tests and 4-way differential parity driver for the 5 pure-Zed codegen fast-path mirrors
+//! (`ssa_prim_euclid`, `ssa_prim_small_int`, `ssa_stack_fast`, `ssa_str_fast`, `ssa_flat_push`).
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrSig,
+  ir_create_block,
+  ir_empty_block,
+  ir_empty_inst,
+  ir_func_inst_count,
+  ir_func_new,
+  ir_iconst,
+  ir_switch_to_block,
+};
+
+import codegen.ssa_flat_push.{
+  classify_push_elem,
+  emit_array_push_fast,
+  emit_flat_elem_store,
+  extract_fused_elem,
+  extract_fused_index,
+  flat_elem_tag_and_stride,
+  is_guaranteed_heap_array,
+};
+
+import codegen.ssa_prim_euclid.{
+  emit_atom_is_inline_word,
+  emit_guarded_euclid_div,
+  emit_guarded_euclid_mod,
+  emit_heap_guarded_rc_call,
+  emit_i64_div_or_mod,
+  emit_inline_euclid_div,
+  emit_inline_euclid_mod_pos,
+  try_emit_small_const,
+  try_emit_small_word_eq,
+};
+
+import codegen.ssa_prim_small_int.{
+  cmp_cc_name,
+  is_small_int_fast_op,
+  small_int_fast_eligible,
+  small_int_nonloop_max_funcs,
+  try_emit_boxed_unary_fast,
+  try_emit_word_small_int_binop,
+};
+
+import codegen.ssa_stack_fast.{
+  emit_stack_enter_fast,
+  emit_stack_leave_inline,
+  emit_tuple_elem_inc_rc,
+  rc_inline_max_minus_one,
+  stack_depth_off,
+  stack_fast_limit_off,
+  stack_peak_off,
+};
+
+import codegen.ssa_str_fast.{
+  emit_rope_concat_flatten,
+  emit_str_byte_at_fast,
+  emit_str_byte_len_fast,
+  rope_dfs_stack_cap,
+  rope_flat_stack_cap,
+  rope_total_bytes_off,
+};
+
+import rt.heap_tags.{obj_tag_array, obj_tag_flat_f64, obj_tag_flat_i64};
+
+import zir.ir_ops.{PrimOp};
+
+ZERO_VAL = 0;
+
+ONE_VAL = 1;
+
+TWO_VAL = 2;
+
+THREE_VAL = 3;
+
+FOUR_VAL = 4;
+
+FIVE_VAL = 5;
+
+SEVEN_VAL = 7;
+
+EIGHT_VAL = 8;
+
+TWELVE_VAL = 12;
+
+FIFTEEN_VAL = 15;
+
+SIXTEEN_VAL = 16;
+
+THIRTY_TWO_VAL = 32;
+
+THIRTY_THREE_VAL = 33;
+
+SIXTY_FOUR_VAL = 64;
+
+LARGE_MOD_FUNCS = 128;
+
+LARGE_MOD_NODES = 4096;
+
+ROPE_CAP_EXPECTED = 512;
+
+RC_MAX_M1_EXPECTED = 9223372036854775806;
+
+ASCII_A = 65;
+
+ASCII_B = 66;
+
+ASCII_C = 67;
+
+NO_HOIST = -1;
+
+local ssa_val_ok(sv: SsaVal) -> bool = match sv {
+  #unit -> true,
+  #boolReg(_) -> true,
+  #i64Reg(_) -> true,
+  #f32Reg(_) -> true,
+  #f64Reg(_) -> true,
+  #atomReg(_) -> true,
+  #wordReg(_, _) -> true,
+};
+
+local opt_sv_some(r: #none | #some((IrFunc, SsaVal))) -> bool = match r {
+  #some(p) -> {
+    (_, sv) = p;
+    ssa_val_ok(sv)
+  },
+  #none -> false,
+};
+
+local mk_ir_func(name: Utf8String) -> IrFunc {
+  f0 = ir_func_new(name, IrSig(params: [#i64, #i64, #i64, #i64], returns: [#i64]));
+  (f1, b0) = ir_create_block(f0);
+  ir_switch_to_block(f1, b0)
+}
+
+/// Counts emitted instructions matching [target_op] (and [target_sym] when non-empty).
+local count_ir(f: IrFunc, target_op: Utf8String, target_sym: Utf8String) -> int = loop bi {
+  initial .acc = ZERO_VAL;
+  while bi < f.blocks.len;
+  blk = f.blocks[bi] else #outOfBounds -> ir_empty_block();
+  b_cnt = loop ii {
+    initial .c = ZERO_VAL;
+    while ii < blk.insts.len;
+    inst = blk.insts[ii] else #outOfBounds -> ir_empty_inst();
+    hit = inst.op == target_op && (target_sym == "" || inst.sym == target_sym);
+    c' = if hit then c + ONE_VAL else c;
+  }.c;
+  acc' = acc + b_cnt;
+}.acc;
+
+local count_op(f: IrFunc, op: Utf8String) -> int = count_ir(f, op, "");
+
+local count_call_sym(f: IrFunc, sym: Utf8String) -> int = count_ir(f, "call", sym);
+
+local run_si_bin(f: IrFunc, op: PrimOp, is_ct: bool, a: SsaVal, b: SsaVal) -> #none
+  | #some((IrFunc, SsaVal)) = try_emit_word_small_int_binop(
+  f,
+  ZERO_VAL,
+  op,
+  ZERO_VAL,
+  true,
+  FOUR_VAL,
+  is_ct,
+  false,
+  a,
+  b,
+  #boxedWord,
+);
+
+/// Verifies `ssa_prim_euclid` heap-guarded RC calls, small inline constants, and `AtomIs`.
+test_ssa_prim_euclid_rc_const() -> bool {
+  f0 = mk_ir_func("euclid_rc");
+  f_dir = emit_heap_guarded_rc_call(
+    f0,
+    ZERO_VAL,
+    "zed_jit_inc_rc",
+    ONE_VAL,
+    TWO_VAL,
+    LARGE_MOD_FUNCS,
+    LARGE_MOD_NODES,
+    false,
+  );
+  f_grd = emit_heap_guarded_rc_call(
+    f0,
+    ZERO_VAL,
+    "zed_jit_inc_rc",
+    ONE_VAL,
+    TWO_VAL,
+    FOUR_VAL,
+    SIXTEEN_VAL,
+    true,
+  );
+  ok_rc = count_op(f_dir, "brif") == ZERO_VAL
+    && count_op(f_grd, "brif") == ONE_VAL
+    && count_call_sym(f_grd, "zed_jit_inc_rc") == ONE_VAL;
+  sm_str = try_emit_small_const(f0, true, [ASCII_A, ASCII_B, ASCII_C], #boxedWord);
+  big_bytes = loop i {
+    initial .bs = [];
+    while i < FIFTEEN_VAL;
+    bs' = bs.push(ASCII_A);
+  }.bs;
+  sm_big = try_emit_small_const(f0, false, big_bytes, #boxedWord);
+  (f_at, _) = emit_atom_is_inline_word(f0, ONE_VAL, TWO_VAL, FIVE_VAL);
+  ok_rc && opt_sv_some(sm_str) && !opt_sv_some(sm_big) && count_op(f_at, "uload32") == ONE_VAL
+}
+
+/// Verifies `ssa_prim_euclid` inline/guarded Euclidean div/mod and small `Word` equality.
+test_ssa_prim_euclid_divmod_eq() -> bool {
+  f0 = mk_ir_func("euclid_dm");
+  (f_d, _) = emit_inline_euclid_div(f0, ONE_VAL, TWO_VAL);
+  (f_m, _) = emit_inline_euclid_mod_pos(f0, ONE_VAL, TWO_VAL);
+  (f_gd, sv_gd) = emit_guarded_euclid_div(f0, ZERO_VAL, ONE_VAL, TWO_VAL, true, true, #none, #boxedWord);
+  (f_gm, sv_gm) = emit_guarded_euclid_mod(f0, ONE_VAL, TWO_VAL, #boxedWord);
+  (f_c, c_reg) = ir_iconst(f0, #i64, SEVEN_VAL);
+  const_div = emit_i64_div_or_mod(
+    f_c,
+    ZERO_VAL,
+    true,
+    ONE_VAL,
+    c_reg,
+    false,
+    false,
+    true,
+    LARGE_MOD_FUNCS,
+    LARGE_MOD_NODES,
+    false,
+    #unboxedI64,
+  );
+  dyn_ct = emit_i64_div_or_mod(
+    f0,
+    ZERO_VAL,
+    true,
+    ONE_VAL,
+    TWO_VAL,
+    false,
+    false,
+    true,
+    FOUR_VAL,
+    SIXTEEN_VAL,
+    true,
+    #unboxedI64,
+  );
+  eq_r = try_emit_small_word_eq(
+    f0,
+    ZERO_VAL,
+    false,
+    #wordReg(ONE_VAL, TWO_VAL),
+    #wordReg(THREE_VAL, FOUR_VAL),
+    #unboxedBool,
+  );
+  eq_nonw = try_emit_small_word_eq(f0, ZERO_VAL, true, #i64Reg(ONE_VAL), #i64Reg(TWO_VAL), #unboxedBool);
+  ok_dm = ssa_val_ok(sv_gd)
+    && ssa_val_ok(sv_gm)
+    && count_op(f_d, "sdiv") == ONE_VAL
+    && count_op(f_m, "srem") == ONE_VAL
+    && count_call_sym(f_gd, "zed_jit_prim_binary_int_divmod") == ONE_VAL
+    && count_op(f_gm, "brif") == ONE_VAL
+    && opt_sv_some(const_div)
+    && !opt_sv_some(dyn_ct);
+  ok_eq = match eq_r {
+    #some(p) -> {
+      (feq, sv) = p;
+      ssa_val_ok(sv)
+        && count_call_sym(feq, "zed_jit_prim_binary_eq") == ONE_VAL
+        && count_op(feq, "bxor_imm") == ONE_VAL
+    },
+    #none -> false,
+  }
+    && !opt_sv_some(eq_nonw);
+  ok_dm && ok_eq
+}
+
+/// Verifies `ssa_prim_small_int` eligibility gates and condition codes.
+test_ssa_prim_small_int_gates() -> bool {
+  ok_gates = small_int_nonloop_max_funcs() == THIRTY_TWO_VAL
+    && is_small_int_fast_op(#add)
+    && is_small_int_fast_op(#shl)
+    && is_small_int_fast_op(#ne)
+    && !is_small_int_fast_op(#div)
+    && small_int_fast_eligible(#add, ZERO_VAL, false, THIRTY_TWO_VAL)
+    && !small_int_fast_eligible(#add, ZERO_VAL, false, THIRTY_THREE_VAL)
+    && small_int_fast_eligible(#add, ZERO_VAL, true, LARGE_MOD_FUNCS)
+    && !small_int_fast_eligible(#add, ONE_VAL, true, FOUR_VAL);
+  ok_cc = match cmp_cc_name(#lt) { #some(s) -> s == "slt", #none -> false }
+    && match cmp_cc_name(#ge) { #some(s) -> s == "sge", #none -> false }
+    && match cmp_cc_name(#add) { #none -> true, #some(_) -> false };
+  ok_gates && ok_cc
+}
+
+/// Verifies `ssa_prim_small_int` boxed binary (`Add`/`Shl`, `@cryptosafe` bailout) and unary (`Not`/`Neg`)
+/// fast-path emission.
+test_ssa_prim_small_int_emit() -> bool {
+  f0 = mk_ir_func("small_int");
+  w12 = #wordReg(ONE_VAL, TWO_VAL);
+  w34 = #wordReg(THREE_VAL, FOUR_VAL);
+  add_r = run_si_bin(f0, #add, false, w12, w34);
+  shl_r = run_si_bin(f0, #shl, false, #i64Reg(ONE_VAL), #wordReg(TWO_VAL, THREE_VAL));
+  ct_r = run_si_bin(f0, #add, true, w12, w34);
+  not_r = try_emit_boxed_unary_fast(f0, ZERO_VAL, #not, w12, #boxedWord, FOUR_VAL, SIXTEEN_VAL, true);
+  neg_r = try_emit_boxed_unary_fast(f0, ZERO_VAL, #neg, w12, #boxedWord, FOUR_VAL, SIXTEEN_VAL, true);
+  big_u = try_emit_boxed_unary_fast(
+    f0,
+    ZERO_VAL,
+    #neg,
+    w12,
+    #boxedWord,
+    LARGE_MOD_FUNCS,
+    LARGE_MOD_NODES,
+    false,
+  );
+  ok_bin = match add_r {
+    #some(p) -> {
+      (fa, sv) = p;
+      ssa_val_ok(sv)
+        && count_op(fa, "sadd_overflow") == ONE_VAL
+        && count_call_sym(fa, "zed_jit_prim_binary") == ONE_VAL
+    },
+    #none -> false,
+  }
+    && match shl_r {
+      #some(p) -> {
+        (fs, sv) = p;
+        ssa_val_ok(sv) && count_op(fs, "ishl") == ONE_VAL && count_op(fs, "sshr") == ONE_VAL
+      },
+      #none -> false,
+    }
+    && !opt_sv_some(ct_r);
+  ok_un = match not_r {
+    #some(p) -> {
+      (fn1, sv) = p;
+      ssa_val_ok(sv) && count_call_sym(fn1, "zed_jit_prim_unary") == ONE_VAL
+    },
+    #none -> false,
+  }
+    && match neg_r {
+      #some(p) -> {
+        (fn2, sv) = p;
+        ssa_val_ok(sv) && count_op(fn2, "ineg") == ONE_VAL
+      },
+      #none -> false,
+    }
+    && !opt_sv_some(big_u);
+  ok_bin && ok_un
+}
+
+/// Verifies `ssa_stack_fast`: `StackGuard` ABI offsets, inline enter/leave, and tuple `inc_rc`.
+test_ssa_stack_fast() -> bool {
+  ok_off = stack_depth_off() == ZERO_VAL
+    && stack_fast_limit_off() == FOUR_VAL
+    && stack_peak_off() == TWELVE_VAL
+    && rc_inline_max_minus_one() == RC_MAX_M1_EXPECTED;
+  f0 = mk_ir_func("stack_fast");
+  (f1, body_blk) = ir_create_block(f0);
+  (f2, ovf_blk) = ir_create_block(f1);
+  f_ent = emit_stack_enter_fast(f2, ZERO_VAL, body_blk, ovf_blk);
+  f_lv = emit_stack_leave_inline(f0, ZERO_VAL);
+  (f_rc, _) = emit_tuple_elem_inc_rc(f0, ZERO_VAL, ONE_VAL, TWO_VAL);
+  ok_ir = count_call_sym(f_ent, "zed_rt_stack_enter") == ONE_VAL
+    && count_op(f_ent, "select") == ONE_VAL
+    && count_op(f_lv, "select") == ONE_VAL
+    && count_op(f_lv, "store") == ONE_VAL
+    && count_call_sym(f_rc, "zed_jit_inc_rc") == ONE_VAL
+    && count_op(f_rc, "store") == ONE_VAL;
+  ok_off && ok_ir
+}
+
+/// Verifies `ssa_str_fast`: `StrByteLen`, `StrByteAt` (hoisted + unhoisted), and `RopeConcat` DFS.
+test_ssa_str_fast() -> bool {
+  ok_const = rope_flat_stack_cap() == ROPE_CAP_EXPECTED
+    && rope_dfs_stack_cap() == THIRTY_TWO_VAL
+    && rope_total_bytes_off() == SIXTY_FOUR_VAL;
+  f0 = mk_ir_func("str_fast");
+  (f_len, sv_len) = emit_str_byte_len_fast(f0, ZERO_VAL, #wordReg(ONE_VAL, TWO_VAL), #unboxedI64);
+  (f_at, sv_at) = emit_str_byte_at_fast(
+    f0,
+    ZERO_VAL,
+    ONE_VAL,
+    #wordReg(TWO_VAL, THREE_VAL),
+    #i64Reg(FOUR_VAL),
+    #unboxedI64,
+    false,
+    NO_HOIST,
+    NO_HOIST,
+  );
+  (f_hoist, sv_h) = emit_str_byte_at_fast(
+    f0,
+    ZERO_VAL,
+    ONE_VAL,
+    #wordReg(TWO_VAL, THREE_VAL),
+    #i64Reg(FOUR_VAL),
+    #unboxedI64,
+    true,
+    FIVE_VAL,
+    SEVEN_VAL,
+  );
+  (f1, done_blk) = ir_create_block(f0);
+  (f2, none_blk) = ir_create_block(f1);
+  f_flat = emit_rope_concat_flatten(f2, ONE_VAL, TWO_VAL, done_blk, none_blk);
+  ok_ir = ssa_val_ok(sv_len)
+    && ssa_val_ok(sv_at)
+    && ssa_val_ok(sv_h)
+    && count_call_sym(f_len, "zed_jit_str_byte_len") == ONE_VAL
+    && count_op(f_len, "uload32") == ONE_VAL
+    && count_call_sym(f_at, "zed_jit_str_byte_at") == ONE_VAL
+    && count_op(f_at, "uload8") == TWO_VAL
+    && count_op(f_hoist, "uload8") == ONE_VAL
+    && f_flat.slots.len == TWO_VAL
+    && count_op(f_flat, "memcpy") == ONE_VAL;
+  ok_const && ok_ir
+}
+
+/// Verifies `ssa_flat_push`: guaranteed heap-array predicate, element classification, inline push, and fused
+/// index/element extraction.
+test_ssa_flat_push() -> bool {
+  ok_pred = is_guaranteed_heap_array(true, false, true, false)
+    && !is_guaranteed_heap_array(false, false, true, false)
+    && !is_guaranteed_heap_array(true, true, true, false)
+    && !is_guaranteed_heap_array(true, false, true, true);
+  c_i64 = classify_push_elem(#wordReg(ONE_VAL, TWO_VAL), true);
+  c_word = classify_push_elem(#wordReg(ONE_VAL, TWO_VAL), false);
+  c_unit = classify_push_elem(#unit, false);
+  (t_i64, s_i64) = flat_elem_tag_and_stride(#i64(ONE_VAL));
+  (t_f64, s_f64) = flat_elem_tag_and_stride(#f64(ONE_VAL));
+  (t_w, s_w) = flat_elem_tag_and_stride(#word(ONE_VAL, TWO_VAL));
+  ok_cls = match c_i64 { #some(#i64(r)) -> r == TWO_VAL, _ -> false }
+    && match c_word { #some(#word(_, _)) -> true, _ -> false }
+    && match c_unit { #none -> true, _ -> false }
+    && t_i64 == obj_tag_flat_i64()
+    && s_i64 == EIGHT_VAL
+    && t_f64 == obj_tag_flat_f64()
+    && s_f64 == EIGHT_VAL
+    && t_w == obj_tag_array()
+    && s_w == SIXTEEN_VAL;
+  f0 = mk_ir_func("flat_push");
+  f_st = emit_flat_elem_store(f0, #word(ONE_VAL, TWO_VAL), THREE_VAL);
+  (f_fast, sv_f) = emit_array_push_fast(
+    f0,
+    ZERO_VAL,
+    #wordReg(ONE_VAL, TWO_VAL),
+    #i64Reg(THREE_VAL),
+    false,
+    true,
+    FOUR_VAL,
+    SIXTEEN_VAL,
+    true,
+    #boxedWord,
+  );
+  (f_slow, sv_s) = emit_array_push_fast(
+    f0,
+    ZERO_VAL,
+    #wordReg(ONE_VAL, TWO_VAL),
+    #i64Reg(THREE_VAL),
+    false,
+    false,
+    LARGE_MOD_FUNCS,
+    LARGE_MOD_NODES,
+    false,
+    #boxedWord,
+  );
+  fi_ok = extract_fused_index(f0, #wordReg(ONE_VAL, TWO_VAL), true);
+  fi_no = extract_fused_index(f0, #wordReg(ONE_VAL, TWO_VAL), false);
+  fe_f64 = extract_fused_elem(f0, #f64Reg(ONE_VAL));
+  ok_emit = ssa_val_ok(sv_f)
+    && ssa_val_ok(sv_s)
+    && count_op(f_st, "store") == TWO_VAL
+    && count_op(f_fast, "store") == TWO_VAL
+    && count_call_sym(f_fast, "zed_jit_pvec_push") == ONE_VAL
+    && count_op(f_slow, "store") == ZERO_VAL
+    && count_call_sym(f_slow, "zed_jit_pvec_push") == ONE_VAL
+    && match fi_ok { #some(_) -> true, #none -> false }
+    && match fi_no { #none -> true, #some(_) -> false }
+    && match fe_f64 {
+      #some(p) -> {
+        (ff, _) = p;
+        count_op(ff, "bitcast") == ONE_VAL
+      },
+      #none -> false,
+    }
+    && ir_func_inst_count(f_fast) > ir_func_inst_count(f_slow);
+  ok_pred && ok_cls && ok_emit
+}
+
+local b2i(b: bool) -> int = if b then ONE_VAL else ZERO_VAL;
+
+/// Entrypoint returning `7` when all 7 lockstep mirror test functions pass (4-way parity & AOT gate).
+main() -> int = b2i(test_ssa_prim_euclid_rc_const())
+  + b2i(test_ssa_prim_euclid_divmod_eq())
+  + b2i(test_ssa_prim_small_int_gates())
+  + b2i(test_ssa_prim_small_int_emit())
+  + b2i(test_ssa_stack_fast())
+  + b2i(test_ssa_str_fast())
+  + b2i(test_ssa_flat_push());
+
+/// Constant-time `@cryptosafe` sentinel isolating the test harness.
+@cryptosafe
+ct_harness_sentinel(x: int) -> int = x;

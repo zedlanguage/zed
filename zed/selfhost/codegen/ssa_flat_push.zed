@@ -1,0 +1,208 @@
+//! Inline SSA fast path for `ArrayPush` on uniquely-owned flat arrays (`FlatI64`/`FlatF64`/`Array`), plus
+//! fused index/element extraction helpers.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_push.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  box_to_word_ir,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_flat_mut.{in_hot_loop_or_small_module};
+
+import rt.heap_tags.{obj_tag_array, obj_tag_flat_f64, obj_tag_flat_i64};
+
+import rt.word_atoms.{tag_heap_ptr};
+
+/// Byte offset of `RcHeader.rc` (`u64`) inside a flat array header (`0`).
+FLAT_RC_OFF = 0;
+
+/// Byte offset of `RcHeader.tag` (`u8`) inside a flat array header (`8`).
+FLAT_TAG_OFF = 8;
+
+/// Byte offset of `RcHeader.len` (`u32`) inside a flat array header (`12`).
+FLAT_LEN_OFF = 12;
+
+/// Byte offset of `RcHeader.cap` (`u32`) inside a flat array header (`16`).
+FLAT_CAP_OFF = 16;
+
+/// Byte offset of element `0` inside a flat array header (`24`).
+FLAT_DATA_OFF = 24;
+
+/// Stride in bytes of one unboxed `i64`/`f64` element (`8`).
+FLAT_ELEM_STRIDE = 8;
+
+/// Stride in bytes of one boxed `Word` element (`16`) and payload offset (`8`).
+WORD_ELEM_STRIDE = 16;
+
+WORD_PAYLOAD_OFF = 8;
+
+/// Unique reference count (`1`) required for in-place `ArrayPush` mutation.
+UNIQUE_RC = 1;
+
+/// Common integer immediates for IR emission.
+ZERO_VAL = 0;
+
+ONE_VAL = 1;
+
+TWO_RESULTS = 2;
+
+/// Element representation classification for inline flat `ArrayPush`.
+///
+/// ## Variants
+/// - [#i64]: Unboxed 64-bit integer element targeting `ObjTag::FlatI64`.
+/// - [#f64]: Unboxed 64-bit float element targeting `ObjTag::FlatF64`.
+/// - [#word]: Boxed 16-byte `(tag, payload)` element targeting `ObjTag::Array`.
+type FlatElemSsa = #i64(int) | #f64(int) | #word(int, int);
+
+/// Returns true iff a value is statically proved to be a heap array (`opt_enabled`, not atom-tainted, typed
+/// `#array(_)`, and not a fresh un-lowered array producer whose tag check must still be guarded).
+is_guaranteed_heap_array(
+  opt_enabled: bool,
+  is_atom_tainted: bool,
+  is_array_type: bool,
+  is_fresh_array_producer: bool,
+) -> bool = opt_enabled && !is_atom_tainted && is_array_type && !is_fresh_array_producer;
+
+/// Classifies an `ArrayPush` element `SsaVal` into `FlatElemSsa`. A boxed `#wordReg(_, vp)` with a proved
+/// non-tainted `ZirType::Int` promotes directly to `#i64(vp)`.
+classify_push_elem(sv: SsaVal, is_non_tainted_int: bool) -> #none | #some(FlatElemSsa) = match sv {
+  #i64Reg(r) -> #some(#i64(r)),
+  #f64Reg(r) -> #some(#f64(r)),
+  #wordReg(t, p) -> if is_non_tainted_int { #some(#i64(p)) } else { #some(#word(t, p)) },
+  _ -> #none,
+};
+
+/// Returns the expected `ObjTag` and element byte stride for [elem].
+flat_elem_tag_and_stride(elem: FlatElemSsa) -> (int, int) = match elem {
+  #i64(_) -> (obj_tag_flat_i64(), FLAT_ELEM_STRIDE),
+  #f64(_) -> (obj_tag_flat_f64(), FLAT_ELEM_STRIDE),
+  #word(_, _) -> (obj_tag_array(), WORD_ELEM_STRIDE),
+};
+
+/// Emits the raw element store at [elem_ptr] for [elem].
+emit_flat_elem_store(f: IrFunc, elem: FlatElemSsa, elem_ptr: int) -> IrFunc = match elem {
+  #i64(v) -> ir_emit0(f, "store", #i64, [v, elem_ptr], ZERO_VAL, ""),
+  #f64(v) -> ir_emit0(f, "store", #f64, [v, elem_ptr], ZERO_VAL, ""),
+  #word(t, p) -> {
+    f1 = ir_emit0(f, "store", #i64, [t, elem_ptr], ZERO_VAL, "");
+    ir_emit0(f1, "store", #i64, [p, elem_ptr], WORD_PAYLOAD_OFF, "")
+  },
+};
+
+/// Emits the C-ABI slow fallback `zed_jit_pvec_push`.
+local emit_array_push_slow(f: IrFunc, ctx_reg: int, at: int, ap: int, elem_sv: SsaVal, out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) {
+  (f1, ew) = box_to_word_ir(f, elem_sv);
+  (et, ep) = ew;
+  (f2, rs) = ir_emit_inst(
+    f1,
+    "call",
+    #i64,
+    [ctx_reg, at, ap, et, ep],
+    ZERO_VAL,
+    "zed_jit_pvec_push",
+    TWO_RESULTS,
+  );
+  unbox_from_word_ir(
+    f2,
+    rs[ZERO_VAL] else #outOfBounds -> ZERO_VAL,
+    rs[ONE_VAL] else #outOfBounds -> ZERO_VAL,
+    out_repr,
+  )
+}
+
+/// Emits inline uniquely-owned `ArrayPush` (`rc == 1`, matching `ObjTag`, `len < cap`) with in-place element
+/// store and `len += 1`, falling back to `zed_jit_pvec_push` on shared arrays, capacity growth, or non-hot
+/// large-module sites.
+emit_array_push_fast(
+  f: IrFunc,
+  ctx_reg: int,
+  arr_sv: SsaVal,
+  elem_sv: SsaVal,
+  is_non_tainted_int: bool,
+  is_guaranteed_heap: bool,
+  func_count: int,
+  node_count: int,
+  in_loop: bool,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  (f0, aw) = box_to_word_ir(f, arr_sv);
+  (at, ap) = aw;
+  if !in_hot_loop_or_small_module(func_count, node_count, in_loop) {
+    emit_array_push_slow(f0, ctx_reg, at, ap, elem_sv, out_repr)
+  } else {
+    match classify_push_elem(elem_sv, is_non_tainted_int) {
+      #none -> emit_array_push_slow(f0, ctx_reg, at, ap, elem_sv, out_repr),
+      #some(elem) -> {
+        (expected_tag, stride) = flat_elem_tag_and_stride(elem);
+        (f1, chk_blk) = ir_create_block(f0);
+        (f2, fast_blk) = ir_create_block(f1);
+        (f3, slow_blk) = ir_create_block(f2);
+        (f4, merge_blk) = ir_create_block(f3);
+        (f5, m_tag) = ir_append_block_param(f4, merge_blk, #i64);
+        (f6, m_pay) = ir_append_block_param(f5, merge_blk, #i64);
+        f7 = if is_guaranteed_heap { ir_emit0(f6, "jump", #i64, [], chk_blk, "") } else {
+          (fa, is_hp) = ir_emit1(f6, "icmp_imm", #i8, [at], tag_heap_ptr(), "eq");
+          (fb, nz) = ir_emit1(fa, "icmp_imm", #i8, [ap], ZERO_VAL, "ne");
+          (fc, hp_ok) = ir_emit1(fb, "band", #i8, [is_hp, nz], ZERO_VAL, "");
+          ir_emit0(fc, "brif", #i8, [hp_ok], chk_blk, "slow")
+        };
+        f8 = ir_seal_block(ir_switch_to_block(f7, chk_blk), chk_blk);
+        (f9, rc) = ir_emit1(f8, "load", #i64, [ap], FLAT_RC_OFF, "");
+        (f10, is_uniq) = ir_emit1(f9, "icmp_imm", #i8, [rc], UNIQUE_RC, "eq");
+        (f11, otag) = ir_emit1(f10, "uload8", #i64, [ap], FLAT_TAG_OFF, "");
+        (f12, tag_ok) = ir_emit1(f11, "icmp_imm", #i8, [otag], expected_tag, "eq");
+        (f13, len_v) = ir_emit1(f12, "uload32", #i64, [ap], FLAT_LEN_OFF, "");
+        (f14, cap_v) = ir_emit1(f13, "uload32", #i64, [ap], FLAT_CAP_OFF, "");
+        (f15, has_cap) = ir_emit1(f14, "icmp", #i8, [len_v, cap_v], ZERO_VAL, "ult");
+        (f16, ut_ok) = ir_emit1(f15, "band", #i8, [is_uniq, tag_ok], ZERO_VAL, "");
+        (f17, all_ok) = ir_emit1(f16, "band", #i8, [ut_ok, has_cap], ZERO_VAL, "");
+        f18 = ir_emit0(f17, "brif", #i8, [all_ok], fast_blk, "slow");
+        f19 = ir_seal_block(ir_switch_to_block(f18, fast_blk), fast_blk);
+        (f20, byte_off) = ir_emit1(f19, "imul_imm", #i64, [len_v], stride, "");
+        (f21, data_base) = ir_emit1(f20, "iadd_imm", #i64, [ap], FLAT_DATA_OFF, "");
+        (f22, elem_ptr) = ir_emit1(f21, "iadd", #i64, [data_base, byte_off], ZERO_VAL, "");
+        f23 = emit_flat_elem_store(f22, elem, elem_ptr);
+        (f24, next_len) = ir_emit1(f23, "iadd_imm", #i32, [len_v], ONE_VAL, "");
+        f25 = ir_emit0(f24, "store", #i32, [next_len, ap], FLAT_LEN_OFF, "");
+        f26 = ir_emit0(f25, "jump", #i64, [at, ap], merge_blk, "");
+        f27 = ir_seal_block(ir_switch_to_block(f26, slow_blk), slow_blk);
+        (f28, s_sv) = emit_array_push_slow(f27, ctx_reg, at, ap, elem_sv, #boxedWord);
+        (f29, sw) = box_to_word_ir(f28, s_sv);
+        (st, sp) = sw;
+        f30 = ir_emit0(f29, "jump", #i64, [st, sp], merge_blk, "");
+        f31 = ir_seal_block(ir_switch_to_block(f30, merge_blk), merge_blk);
+        unbox_from_word_ir(f31, m_tag, m_pay, out_repr)
+      },
+    }
+  }
+}
+
+/// Extracts an unboxed `i64` index register for fused array indexing when `elide_bounds` is proved or the
+/// index is already `#i64Reg(r)`.
+extract_fused_index(f: IrFunc, idx_sv: SsaVal, elide_bounds: bool) -> #none
+  | #some((IrFunc, int)) = match idx_sv {
+  #i64Reg(r) -> #some((f, r)),
+  #wordReg(_, p) -> if elide_bounds { #some((f, p)) } else { #none },
+  _ -> #none,
+};
+
+/// Extracts an unboxed `i64` element register (or bitcast `f64` bits) for fused flat array stores.
+extract_fused_elem(f: IrFunc, val_sv: SsaVal) -> #none | #some((IrFunc, int)) = match val_sv {
+  #i64Reg(r) -> #some((f, r)),
+  #f64Reg(r) -> #some(ir_emit1(f, "bitcast", #i64, [r], ZERO_VAL, "")),
+  _ -> #none,
+};

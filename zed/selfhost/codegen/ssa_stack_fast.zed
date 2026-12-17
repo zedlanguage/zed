@@ -1,0 +1,116 @@
+//! Inline SSA fast paths for stack-depth guard enter/leave and tuple-element non-atomic `inc_rc`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_stack_fast.rs
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import rt.word_atoms.{tag_heap_ptr, tag_unit};
+
+/// Byte offset of `StackGuard.depth` (`u32`) inside `JitContext` (`0`).
+STACK_DEPTH_OFF = 0;
+
+/// Byte offset of `StackGuard.fast_limit` (`u32`) inside `JitContext` (`4`).
+STACK_FAST_LIMIT_OFF = 4;
+
+/// Byte offset of `StackGuard.peak` (`u32`) inside `JitContext` (`12`).
+STACK_PEAK_OFF = 12;
+
+/// Byte offset of `RcHeader.rc` (`u64`) inside a heap object (`0`).
+FLAT_RC_OFF = 0;
+
+/// Upper bound `(RC_COUNT_MASK - 1)` for inline non-atomic RC increment (`(1 << 63) - 2`).
+RC_INLINE_MAX_MINUS_ONE = 9223372036854775806;
+
+/// Common integer immediates for IR emission.
+ZERO_VAL = 0;
+
+ONE_VAL = 1;
+
+NEG_ONE = -1;
+
+TWO_RESULTS = 2;
+
+/// Returns byte offset of `StackGuard.depth` (`0`).
+stack_depth_off() -> int = STACK_DEPTH_OFF;
+
+/// Returns byte offset of `StackGuard.fast_limit` (`4`).
+stack_fast_limit_off() -> int = STACK_FAST_LIMIT_OFF;
+
+/// Returns byte offset of `StackGuard.peak` (`12`).
+stack_peak_off() -> int = STACK_PEAK_OFF;
+
+/// Returns upper bound `(RC_COUNT_MASK - 1)` for inline non-atomic `inc_rc`.
+rc_inline_max_minus_one() -> int = RC_INLINE_MAX_MINUS_ONE;
+
+/// Emits an inline `StackGuard::enter` fast path (`depth <u fast_limit` -> increment `depth`, branchlessly
+/// update `peak`, jump to [body_blk]); falls back to `zed_rt_stack_enter` on limit or active frame-budget
+/// overflow and branches to [ovf_blk] with `(st, sp)`.
+emit_stack_enter_fast(f: IrFunc, ctx_reg: int, body_blk: int, ovf_blk: int) -> IrFunc {
+  (f1, depth) = ir_emit1(f, "load", #i32, [ctx_reg], STACK_DEPTH_OFF, "");
+  (f2, limit) = ir_emit1(f1, "load", #i32, [ctx_reg], STACK_FAST_LIMIT_OFF, "");
+  (f3, can_fast) = ir_emit1(f2, "icmp", #i8, [depth, limit], ZERO_VAL, "ult");
+  (f4, fast_blk) = ir_create_block(f3);
+  (f5, slow_blk) = ir_create_block(f4);
+  f6 = ir_emit0(f5, "brif", #i8, [can_fast], fast_blk, "slow");
+  f7 = ir_seal_block(ir_switch_to_block(f6, fast_blk), fast_blk);
+  (f8, next_d) = ir_emit1(f7, "iadd_imm", #i32, [depth], ONE_VAL, "");
+  f9 = ir_emit0(f8, "store", #i32, [next_d, ctx_reg], STACK_DEPTH_OFF, "");
+  (f10, peak) = ir_emit1(f9, "load", #i32, [ctx_reg], STACK_PEAK_OFF, "");
+  (f11, gt_peak) = ir_emit1(f10, "icmp", #i8, [next_d, peak], ZERO_VAL, "ugt");
+  (f12, new_peak) = ir_emit1(f11, "select", #i32, [gt_peak, next_d, peak], ZERO_VAL, "");
+  f13 = ir_emit0(f12, "store", #i32, [new_peak, ctx_reg], STACK_PEAK_OFF, "");
+  f14 = ir_emit0(f13, "jump", #i64, [], body_blk, "");
+  f15 = ir_seal_block(ir_switch_to_block(f14, slow_blk), slow_blk);
+  (f16, rs) = ir_emit_inst(f15, "call", #i64, [ctx_reg], ZERO_VAL, "zed_rt_stack_enter", TWO_RESULTS);
+  st = rs[ZERO_VAL] else #outOfBounds -> ZERO_VAL;
+  sp = rs[ONE_VAL] else #outOfBounds -> ZERO_VAL;
+  (f17, is_ok) = ir_emit1(f16, "icmp_imm", #i8, [st], tag_unit(), "eq");
+  f18 = ir_emit0(f17, "brif", #i8, [is_ok], body_blk, "ovf");
+  ir_emit0(f18, "jump", #i64, [st, sp], ovf_blk, "")
+}
+
+/// Emits branchless saturating `StackGuard::leave` (`depth = (depth != 0) ? depth - 1 : depth`).
+emit_stack_leave_inline(f: IrFunc, ctx_reg: int) -> IrFunc {
+  (f1, depth) = ir_emit1(f, "load", #i32, [ctx_reg], STACK_DEPTH_OFF, "");
+  (f2, nz) = ir_emit1(f1, "icmp_imm", #i8, [depth], ZERO_VAL, "ne");
+  (f3, dec) = ir_emit1(f2, "iadd_imm", #i32, [depth], NEG_ONE, "");
+  (f4, next_d) = ir_emit1(f3, "select", #i32, [nz, dec, depth], ZERO_VAL, "");
+  ir_emit0(f4, "store", #i32, [next_d, ctx_reg], STACK_DEPTH_OFF, "")
+}
+
+/// Emits inline non-atomic `inc_rc` for a tuple element `(et, ep)` when `et == tag::HEAP_PTR` and
+/// `(rc - 1) <u (RC_COUNT_MASK - 1)`, falling back to `zed_jit_inc_rc` for atomic, immortal, or saturating
+/// counts.
+emit_tuple_elem_inc_rc(f: IrFunc, ctx_reg: int, et: int, ep: int) -> (IrFunc, (int, int)) {
+  (f1, is_heap) = ir_emit1(f, "icmp_imm", #i8, [et], tag_heap_ptr(), "eq");
+  (f2, chk_blk) = ir_create_block(f1);
+  (f3, fast_blk) = ir_create_block(f2);
+  (f4, slow_blk) = ir_create_block(f3);
+  (f5, done_blk) = ir_create_block(f4);
+  (f6, d_tag) = ir_append_block_param(f5, done_blk, #i64);
+  (f7, d_pay) = ir_append_block_param(f6, done_blk, #i64);
+  f8 = ir_emit0(f7, "brif", #i8, [is_heap], chk_blk, "done");
+  f9 = ir_seal_block(ir_switch_to_block(f8, chk_blk), chk_blk);
+  (f10, rc) = ir_emit1(f9, "load", #i64, [ep], FLAT_RC_OFF, "");
+  (f11, rc_m1) = ir_emit1(f10, "iadd_imm", #i64, [rc], NEG_ONE, "");
+  (f12, can_fast) = ir_emit1(f11, "icmp_imm", #i8, [rc_m1], RC_INLINE_MAX_MINUS_ONE, "ult");
+  f13 = ir_emit0(f12, "brif", #i8, [can_fast], fast_blk, "slow");
+  f14 = ir_seal_block(ir_switch_to_block(f13, fast_blk), fast_blk);
+  (f15, rc_inc) = ir_emit1(f14, "iadd_imm", #i64, [rc], ONE_VAL, "");
+  f16 = ir_emit0(f15, "store", #i64, [rc_inc, ep], FLAT_RC_OFF, "");
+  f17 = ir_emit0(f16, "jump", #i64, [et, ep], done_blk, "");
+  f18 = ir_seal_block(ir_switch_to_block(f17, slow_blk), slow_blk);
+  f19 = ir_emit0(f18, "call", #i64, [ctx_reg, et, ep], ZERO_VAL, "zed_jit_inc_rc");
+  f20 = ir_emit0(f19, "jump", #i64, [et, ep], done_blk, "");
+  f21 = ir_seal_block(ir_switch_to_block(f20, done_blk), done_blk);
+  (f21, (d_tag, d_pay))
+}

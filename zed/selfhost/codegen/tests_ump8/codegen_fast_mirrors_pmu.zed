@@ -1,0 +1,146 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for the 5 pure-Zed codegen fast-path mirrors
+//! (`ssa_prim_euclid`, `ssa_prim_small_int`, `ssa_stack_fast`, `ssa_str_fast`, `ssa_flat_push`).
+//!
+//! Run with: `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu` on this file.
+//!
+//! Verifies:
+//! - `bench_alloc_euclid_small_int`: `O(n)` linear scaling (`1x -> 8x <= 9.0x`) for Euclidean div/mod + boxed
+//!   small-int fast-path SSA emission.
+//! - `bench_alloc_stack_str_push`: `O(n)` linear scaling (`1x -> 8x <= 9.0x`) for stack-guard,
+//!   `StrByteLen`/`StrByteAt`, `RopeConcat` flatten, and flat `ArrayPush` SSA emission.
+//! - `bench_o1_fast_path_predicates`: `O(1)` zero-allocation (`0 -> 0 B`, `<= 1.5x`) eligibility and
+//!   ABI-offset predicate checks.
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrSig,
+  ir_create_block,
+  ir_func_inst_count,
+  ir_func_new,
+  ir_switch_to_block,
+};
+
+import codegen.ssa_flat_push.{emit_array_push_fast, is_guaranteed_heap_array};
+
+import codegen.ssa_prim_euclid.{emit_guarded_euclid_div, emit_inline_euclid_mod_pos};
+
+import codegen.ssa_prim_small_int.{small_int_fast_eligible, try_emit_word_small_int_binop};
+
+import codegen.ssa_stack_fast.{emit_stack_leave_inline, emit_tuple_elem_inc_rc, stack_peak_off};
+
+import codegen.ssa_str_fast.{emit_str_byte_len_fast, rope_dfs_stack_cap, rope_flat_stack_cap};
+
+import zir.ir_ops.{PrimOp};
+
+/// Named benchmark constants.
+BENCH_ZERO = 0;
+
+BENCH_ONE = 1;
+
+BENCH_TWO = 2;
+
+BENCH_THREE = 3;
+
+BENCH_FOUR = 4;
+
+BENCH_SIXTEEN = 16;
+
+BENCH_MOD_FOUR = 4;
+
+/// Consumes an `SsaVal` exhaustively so atom-union variants are explicitly handled.
+local ssa_tag_val(sv: SsaVal) -> int = match sv {
+  #unit -> BENCH_ZERO,
+  #boolReg(_) -> BENCH_ONE,
+  #i64Reg(_) -> BENCH_ONE,
+  #f32Reg(_) -> BENCH_ONE,
+  #f64Reg(_) -> BENCH_ONE,
+  #atomReg(_) -> BENCH_ONE,
+  #wordReg(_, _) -> BENCH_TWO,
+};
+
+/// Creates a fresh empty `IrFunc` positioned at entry block `0`.
+local mk_bench_func(name: Utf8String) -> IrFunc {
+  f0 = ir_func_new(name, IrSig(params: [#i64, #i64, #i64, #i64], returns: [#i64]));
+  (f1, b0) = ir_create_block(f0);
+  ir_switch_to_block(f1, b0)
+}
+
+/// Emits one combined `ssa_prim_euclid` + `ssa_prim_small_int` IR round and returns its instruction count.
+local run_euclid_si_step() -> int {
+  f0 = mk_bench_func("pmu_euclid_si");
+  (f1, sv1) = emit_guarded_euclid_div(f0, BENCH_ZERO, BENCH_ONE, BENCH_TWO, true, true, #none, #boxedWord);
+  (f2, _) = emit_inline_euclid_mod_pos(f1, BENCH_ONE, BENCH_TWO);
+  (f3, extra) = match try_emit_word_small_int_binop(
+    f2,
+    BENCH_ZERO,
+    #add,
+    BENCH_ZERO,
+    true,
+    BENCH_FOUR,
+    false,
+    false,
+    #wordReg(BENCH_ONE, BENCH_TWO),
+    #wordReg(BENCH_THREE, BENCH_FOUR),
+    #boxedWord,
+  ) {
+    #some(p) -> {
+      (fx, sv2) = p;
+      (fx, ssa_tag_val(sv2))
+    },
+    #none -> (f2, BENCH_ZERO),
+  };
+  ir_func_inst_count(f3) + ssa_tag_val(sv1) + extra
+}
+
+/// Emits one combined `ssa_stack_fast` + `ssa_str_fast` + `ssa_flat_push` IR round.
+local run_stack_str_push_step() -> int {
+  f0 = mk_bench_func("pmu_stack_str_push");
+  f1 = emit_stack_leave_inline(f0, BENCH_ZERO);
+  (f2, _) = emit_tuple_elem_inc_rc(f1, BENCH_ZERO, BENCH_ONE, BENCH_TWO);
+  (f3, sv3) = emit_str_byte_len_fast(f2, BENCH_ZERO, #wordReg(BENCH_ONE, BENCH_TWO), #unboxedI64);
+  (f4, sv4) = emit_array_push_fast(
+    f3,
+    BENCH_ZERO,
+    #wordReg(BENCH_ONE, BENCH_TWO),
+    #i64Reg(BENCH_THREE),
+    false,
+    true,
+    BENCH_FOUR,
+    BENCH_SIXTEEN,
+    true,
+    #boxedWord,
+  );
+  ir_func_inst_count(f4) + ssa_tag_val(sv3) + ssa_tag_val(sv4)
+}
+
+/// Benchmarks `O(n)` linear scaling (`1x -> 8x`) of `ssa_prim_euclid` + `ssa_prim_small_int` IR emission
+/// across `n` independent emission rounds.
+bench_alloc_euclid_small_int(n: int[0..]) -> int = loop i {
+  initial .acc = BENCH_ZERO;
+  while i < n;
+  acc' = acc + run_euclid_si_step();
+}.acc;
+
+/// Benchmarks `O(n)` linear scaling (`1x -> 8x`) of `ssa_stack_fast` + `ssa_str_fast` + `ssa_flat_push` IR
+/// emission across `n` independent emission rounds.
+bench_alloc_stack_str_push(n: int[0..]) -> int = loop i {
+  initial .acc = BENCH_ZERO;
+  while i < n;
+  acc' = acc + run_stack_str_push_step();
+}.acc;
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`) fast-path eligibility and ABI offset queries.
+bench_o1_fast_path_predicates(n: int[0..]) -> int {
+  op: PrimOp = if n mod BENCH_MOD_FOUR == BENCH_ZERO { #add } else if n mod BENCH_MOD_FOUR == BENCH_ONE {
+    #shl
+  } else if n mod BENCH_MOD_FOUR == BENCH_TWO { #lt } else { #div };
+  e1 = if small_int_fast_eligible(op, BENCH_ZERO, false, BENCH_SIXTEEN) then BENCH_ONE else BENCH_ZERO;
+  e2 = if is_guaranteed_heap_array(true, false, true, false) then BENCH_ONE else BENCH_ZERO;
+  e1 + e2 + stack_peak_off() + rope_flat_stack_cap() + rope_dfs_stack_cap()
+}
+
+/// Constant-time `@cryptosafe` sentinel isolating the benchmark harness.
+@cryptosafe
+ct_harness_sentinel(x: int) -> int = x;
