@@ -1,8 +1,29 @@
-//! Compact forwarding stubs for top-level functions that already emit an internal restitution body.
+//! Compact forwarding thunks for top-level functions that already emit a companion
+//! `zed_fn_{fid}_rest(..., restitute_mask: I64)` body.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_restitute_fwd.rs
+//!
+//! When a non-fueled, non-scalar-return, non-memoized function has a restitution companion (and any tail-call
+//! / `tail_borrow_mask` usage lies in a finite acyclic direct-call DAG), `zed_fn_{fid}` forwards directly to
+//! `zed_fn_{fid}_rest(params..., 0)` instead of duplicating the full function body in native AOT binaries.
 
-/// Descriptor for a compact top-level restitution forwarding stub (`RestituteFwdStubSpec`).
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+import zir.ir_ops.{NodeKind};
+
+/// Minimum ZIR node count in a function's region tree before `zed_fn_{fid}` forwards to
+/// `zed_fn_{fid}_rest(..., 0)` instead of duplicating its body (`8`).
+REST_FORWARD_MIN_NODES = 8;
+
+/// Maximum parameter count supported by the 64-bit restitution mask (`64`).
+REST_FORWARD_MAX_PARAMS = 64;
+
+/// DFS visit state tags for `func_is_acyclic_direct_dag`.
+local DFS_STATE = { #unvisited -> 0, #visiting -> 1, #done -> 2 };
+
+/// Descriptor for a compact top-level restitution forwarding thunk (`RestituteFwdStubSpec`).
 ///
 /// ## Fields
 /// - [param_count]: Number of formal parameters forwarded to the internal restitution entry.
@@ -10,11 +31,223 @@
 /// - [is_exported]: `true` when the public symbol must remain callable via standard ABI.
 struct RestituteFwdStubSpec { param_count: int, has_restitute_body: bool, is_exported: bool }
 
-/// Returns `true` when [s] should emit a thin forwarding stub instead of duplicating the function body.
+/// Full lowering eligibility snapshot mirroring `try_define_rest_forwarder` guards in Rust.
+struct RestFwdEligibility {
+  has_tail_borrow_mask: bool,
+  has_fuel_worker: bool,
+  has_fueled_rest_worker: bool,
+  has_scalar_plan: bool,
+  is_memoized: bool,
+  has_clif_dump: bool,
+  has_inspect_capture: bool,
+  rest_clif_id: #none | #some(int),
+  tail_count: int,
+}
+
+/// Lowering action selected by [plan_rest_forwarder].
+type RestFwdAction = #skip | #directTailForward(int) | #tailBorrowForward(int);
+
+/// Returns `true` when [s] satisfies the compact restitution forwarding mask bound.
 ///
 /// ## Params
 /// - [s]: Candidate [RestituteFwdStubSpec].
 ///
 /// ## Returns
 /// `true` iff the restitution body exists and fits within the 64-parameter mask limit.
-should_emit_restitute_fwd_stub(s: RestituteFwdStubSpec) -> bool = s.has_restitute_body && s.param_count < 64;
+should_emit_restitute_fwd_stub(s: RestituteFwdStubSpec) -> bool = s.has_restitute_body
+  && s.param_count < REST_FORWARD_MAX_PARAMS;
+
+/// Appends all direct child regions referenced by [kind] in [zir] onto [stack].
+local push_nested_regions(zir: ZirModule, kind: NodeKind, stack: [RegionId]) -> [RegionId] = match kind {
+  #gamma(branches) -> match zir_region_pool_slice(zir, branches) {
+    #none -> stack,
+    #some(rs) -> append_ids(stack, rs),
+  },
+  #parBool(_, _, branches) -> match zir_region_pool_slice(zir, branches) {
+    #none -> stack,
+    #some(rs) -> append_ids(stack, rs),
+  },
+  #parFork(_, _, _, branches) -> match zir_region_pool_slice(zir, branches) {
+    #none -> stack,
+    #some(rs) -> append_ids(stack, rs),
+  },
+  #dagSchedule(_, chunks, _) -> match zir_region_pool_slice(zir, chunks) {
+    #none -> stack,
+    #some(rs) -> append_ids(stack, rs),
+  },
+  #theta(body) -> stack.push(body),
+  #lambda(_, body, _) -> stack.push(body),
+  #elseHandle(body, arms, default_arm) -> {
+    s1 = stack.push(body);
+    s2 = match zir_else_arms(zir, arms) {
+      #none -> s1,
+      #some(xs) -> loop i {
+        initial .acc = s1;
+        while i < xs.len;
+        acc' = match xs[i] { #outOfBounds -> acc, arm -> acc.push(arm.handler) };
+      }.acc,
+    };
+    match default_arm { #none -> s2, #some(dr) -> s2.push(dr) }
+  },
+  _ -> stack,
+};
+
+/// Appends all elements of [src] onto [dst].
+local append_ids(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = match src[i] { #outOfBounds -> acc, x -> acc.push(x) };
+}.acc;
+
+/// Counts total ZIR nodes reachable within [root] and its nested regions, stopping early once [limit] is
+/// reached.
+region_tree_node_count_capped(zir: ZirModule, root: RegionId, limit: int) -> int {
+  if limit <= 0 { 0 } else {
+    loop {
+      initial .stack: [RegionId] = [root];
+      initial .count = 0;
+      while stack.len > 0 && count < limit;
+      top = stack.len - 1;
+      rid = stack[top] else #outOfBounds -> -1;
+      popped = stack.slice(0, top);
+      (next_count, next_stack) = match zir.regions[rid] {
+        #outOfBounds -> (count, popped),
+        reg -> {
+          c2 = count + reg.nodes.len;
+          if c2 >= limit { (c2, []) } else {
+            s2 = loop i {
+              initial .s = popped;
+              while i < reg.nodes.len;
+              nid: NodeId = reg.nodes[i] else #outOfBounds -> -1;
+              s' = match zir.nodes[nid] { #outOfBounds -> s, nd -> push_nested_regions(zir, nd.kind, s) };
+            }.s;
+            (c2, s2)
+          }
+        },
+      };
+      count' = next_count;
+      stack' = next_stack;
+    }.count
+  }
+}
+
+/// Collects all direct callees of [fid] in [zir], returning `#none` if any indirect call is present or [fid]
+/// is out of bounds.
+collect_func_callees(zir: ZirModule, fid: FuncId) -> #none | #some([FuncId]) = match zir.funcs[fid] {
+  #outOfBounds -> #none,
+  fdef -> {
+    res = loop {
+      initial .stack: [RegionId] = [fdef.body];
+      initial .callees: [FuncId] = [];
+      initial .ok = true;
+      while stack.len > 0 && ok;
+      top = stack.len - 1;
+      rid = stack[top] else #outOfBounds -> -1;
+      popped = stack.slice(0, top);
+      (next_ok, next_stack, next_callees) = match zir.regions[rid] {
+        #outOfBounds -> (ok, popped, callees),
+        reg -> {
+          r = loop i {
+            initial .rok = true;
+            initial .rs = popped;
+            initial .rc = callees;
+            while i < reg.nodes.len && rok;
+            nid: NodeId = reg.nodes[i] else #outOfBounds -> -1;
+            (o2, s2, c2) = match zir.nodes[nid] {
+              #outOfBounds -> (rok, rs, rc),
+              nd -> match nd.kind {
+                #apply(#indirect) -> (false, rs, rc),
+                #apply(#direct(callee)) -> (true, rs, rc.push(callee)),
+                k -> (true, push_nested_regions(zir, k, rs), rc),
+              },
+            };
+            rok' = o2;
+            rs' = s2;
+            rc' = c2;
+          };
+          (r.rok, r.rs, r.rc)
+        },
+      };
+      ok' = next_ok;
+      stack' = next_stack;
+      callees' = next_callees;
+    };
+    if res.ok { #some(res.callees) } else { #none }
+  },
+};
+
+/// Returns `true` iff the entire transitive call graph reachable from [start_fid] consists solely of direct
+/// calls and contains zero cycles.
+func_is_acyclic_direct_dag(zir: ZirModule, start_fid: FuncId) -> bool {
+  init_state = loop i {
+    initial .acc: [int] = [];
+    while i < zir.funcs.len;
+    acc' = acc.push(DFS_STATE[#unvisited]);
+  }.acc;
+  res = loop {
+    initial .state = init_state;
+    initial .dfs: [(FuncId, bool)] = [(start_fid, false)];
+    initial .ok = true;
+    while dfs.len > 0 && ok;
+    top = dfs.len - 1;
+    (fid, exiting) = dfs[top] else #outOfBounds -> (-1, false);
+    popped = dfs.slice(0, top);
+    (next_ok, next_state, next_dfs) = if fid < 0 || fid >= state.len {
+      (false, state, popped)
+    } else if exiting { (true, state.set(fid, DFS_STATE[#done]) else #outOfBounds -> state, popped) } else {
+      cur = state[fid] else #outOfBounds -> DFS_STATE[#done];
+      if cur == DFS_STATE[#done] { (true, state, popped) } else {
+        st1 = state.set(fid, DFS_STATE[#visiting]) else #outOfBounds -> state;
+        dfs1 = popped.push((fid, true));
+        match collect_func_callees(zir, fid) {
+          #none -> (false, st1, dfs1),
+          #some(callees) -> {
+            r = loop j {
+              initial .cok = true;
+              initial .cdfs = dfs1;
+              while j < callees.len && cok;
+              c = callees[j] else #outOfBounds -> -1;
+              cst = if c >= 0 && c < st1.len { st1[c] else #outOfBounds -> -1 } else { -1 };
+              (o2, d2) = if cst < 0 || cst == DFS_STATE[#visiting] { (false, cdfs) } else if cst
+                == DFS_STATE[#unvisited] { (true, cdfs.push((c, false))) } else { (true, cdfs) };
+              cok' = o2;
+              cdfs' = d2;
+            };
+            (r.cok, st1, r.cdfs)
+          },
+        }
+      }
+    };
+    ok' = next_ok;
+    state' = next_state;
+    dfs' = next_dfs;
+  };
+  res.ok
+}
+
+/// Evaluates all `try_define_rest_forwarder` guards and selects `#directTailForward`, `#tailBorrowForward`,
+/// or `#skip`.
+plan_rest_forwarder(zir: ZirModule, fid: FuncId, body: RegionId, elig: RestFwdEligibility) -> RestFwdAction {
+  blocked = elig.has_fuel_worker
+    || elig.has_fueled_rest_worker
+    || elig.has_scalar_plan
+    || elig.is_memoized
+    || elig.has_clif_dump
+    || elig.has_inspect_capture;
+  if blocked { #skip } else {
+    match elig.rest_clif_id {
+      #none -> #skip,
+      #some(rest_id) -> {
+        need_dag = elig.tail_count > 0 || elig.has_tail_borrow_mask;
+        if need_dag && !func_is_acyclic_direct_dag(zir, fid) { #skip } else if region_tree_node_count_capped(
+          zir,
+          body,
+          REST_FORWARD_MIN_NODES,
+        )
+          < REST_FORWARD_MIN_NODES { #skip } else if elig.has_tail_borrow_mask {
+          #tailBorrowForward(rest_id)
+        } else { #directTailForward(rest_id) }
+      },
+    }
+  }
+}

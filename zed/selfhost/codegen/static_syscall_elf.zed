@@ -442,3 +442,12 @@ is_tier0_verbatim_ascii(b: int) -> bool = b >= ASCII_ESC[#space]
   && b <= ASCII_ESC[#tilde]
   && b != ASCII_ESC[#quote]
   && b != ASCII_ESC[#backslash];
+
+/// Returns `true` iff [max_steps], [max_wall_ns], and [max_heap_bytes] are all `0` (unlimited), matching
+/// `limits_allow_static_fast_path` in Rust `static_syscall_elf.rs`.
+limits_allow_static_fast_path(max_steps: int, max_wall_ns: int, max_heap_bytes: int) -> bool = max_steps == 0
+  && max_wall_ns == 0
+  && max_heap_bytes == 0;
+
+/// Converts an integer return constant [v] into a valid POSIX 8-bit exit status (`0..=255`), or `#none`.
+const_exit_code(v: int) -> #none | #some(int) = if v >= 0 && v <= 255 { #some(v) } else { #none };

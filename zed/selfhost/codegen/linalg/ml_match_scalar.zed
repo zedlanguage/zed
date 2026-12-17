@@ -41,7 +41,7 @@ local POW2_MAX_ACTIVE = 4;
 /// Minimum slot count per `Theta` in `TruncF64ToInt`.
 local TRUNC_MIN_SLOTS = 4;
 
-/// Returns `true` when [slot] carries a `Const(Unit)` placeholder value.
+/// Returns `true` when [slot] carries a `Const(Unit)` sentinel value.
 local is_unit_slot(v: ZirView, slot: ThetaSlot) -> bool = zv_is_const_unit(v, slot.next)
   || zv_is_const_unit(v, slot.init);
 

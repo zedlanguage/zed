@@ -76,7 +76,7 @@ small_int_fast_eligible(op: PrimOp, f32_flag: int, in_loop: bool, func_count: in
   && is_small_int_fast_op(op)
   && (in_loop || func_count <= SMALL_INT_NONLOOP_MAX_FUNCS);
 
-/// Maps comparison [PrimOp] variants to Cranelift signed-integer condition code names.
+/// Maps comparison `PrimOp` variants to Cranelift signed-integer condition code names.
 cmp_cc_name(op: PrimOp) -> #none | #some(Utf8String) = match op {
   #lt -> #some("slt"),
   #le -> #some("sle"),

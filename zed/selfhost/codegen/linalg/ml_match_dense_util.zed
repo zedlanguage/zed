@@ -23,7 +23,7 @@ import codegen.linalg.ml_view_cg.{
 /// Maximum shift amount accepted for power-of-two stride strength reduction (`< 30`).
 local MAX_SHIFT_STRIDE = 30;
 
-/// Empty placeholder [ThetaSlot] for bounds-safe indexing.
+/// Default sentinel [ThetaSlot] for bounds-safe indexing.
 local ThetaSlot(index: 0, param: -1, init: -1, next: -1) -> ThetaSlot = ThetaSlot(
   index: 0,
   param: -1,

@@ -47,10 +47,10 @@ local set_res(
   vals: [ValueId],
 ) -> ModuleBuilder = match builder_set_region_results(b, rid, vals) { #err(_) -> b, ok -> ok };
 
-/// Builds a linear `ZirModule` containing [n] `Theta` nodes (total nodes/regions = $O(n)$). Prebuilt ZIR
-/// module + seed value fixture.
+/// Prebuilt ZIR module and seed value fixture.
 local struct PmuFixture { zir: ZirModule, seed: ValueId }
 
+/// Builds a linear `ZirModule` containing [n] `Theta` nodes (total nodes/regions = $O(n)$).
 local build_linear_theta_module(n: int) -> PmuFixture {
   sp = span_synthetic();
   af = edge_fact_typed(#array(#int));

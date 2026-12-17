@@ -1,0 +1,74 @@
+//! Core-0 Hardware-PMU Scaling Benchmarks (`1x -> 8x`, `zedc bench --require-pmu`) for
+//! `codegen.ssa_restitute_fwd` and `codegen.static_syscall_elf`.
+
+import codegen.ssa_restitute_fwd.{
+  REST_FORWARD_MAX_PARAMS,
+  REST_FORWARD_MIN_NODES,
+  region_tree_node_count_capped,
+};
+
+import codegen.static_syscall_elf.{
+  arch_e_machine,
+  arch_write_stub_bytes,
+  is_tier0_canonical_ascii,
+  is_tier0_verbatim_ascii,
+  limits_allow_static_fast_path,
+};
+
+import zir.ir.{Node, Region, zir_module_new};
+
+import zir.ir_ops.{IdSpan};
+
+/// Constant iteration count for `O(1)` zero-allocation check (`256`).
+local O1_REPS = 256;
+
+/// `O(1)` zero-allocation Core-0 PMU benchmark: static fast-path guards, ASCII check, and ISA constants.
+bench_o1_rest_fwd_and_static_guards(n: int[0..=65536]) -> int {
+  base = n mod 32;
+  loop i {
+    initial .acc = 0;
+    while i < O1_REPS;
+    ok1 = if (base + i) mod REST_FORWARD_MAX_PARAMS < REST_FORWARD_MAX_PARAMS { 1 } else { 0 };
+    ok2 = if limits_allow_static_fast_path(0, 0, 0) { 1 } else { 0 };
+    ok3 = if is_tier0_verbatim_ascii(65 + (base + i) mod 26) { 1 } else { 0 };
+    ok4 = if arch_e_machine(#x86_64) == 62 && arch_write_stub_bytes(#x86_64) > REST_FORWARD_MIN_NODES {
+      1
+    } else { 0 };
+    acc' = acc + ok1 + ok2 + ok3 + ok4;
+  }.acc
+}
+
+/// `O(n)` Core-0 PMU benchmark: `region_tree_node_count_capped` across a linear `n`-node region.
+bench_alloc_region_node_count_linear(n: int[0..=65536]) -> int {
+  z = IdSpan(start: 0, len: 0);
+  built = loop i {
+    initial .nodes: [Node] = [];
+    initial .ids: [int] = [];
+    while i < n;
+    nodes' = nodes.push(Node(region: 0, kind: #constVal(0), inputs: z, outputs: z));
+    ids' = ids.push(i);
+  };
+  zir = zir_module_new() with {
+    regions = [Region(kind: #function, params: [], nodes: built.ids, results: [])],
+    nodes = built.nodes,
+  };
+  region_tree_node_count_capped(zir, 0, n + 1)
+}
+
+/// `O(n)` Core-0 PMU benchmark: `is_tier0_canonical_ascii` across an `n`-byte ASCII payload.
+bench_alloc_canonical_ascii_linear(n: int[0..=65536]) -> int {
+  raw = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(65 + i mod 26);
+  }.acc;
+  if is_tier0_canonical_ascii(raw) { raw.len } else { 0 }
+}
+
+/// Entrypoint verifying all 3 positive PMU benchmark kernels.
+main() -> int {
+  ok = bench_o1_rest_fwd_and_static_guards(5) == 1024
+    && bench_alloc_region_node_count_linear(8) == 8
+    && bench_alloc_canonical_ascii_linear(8) == 8;
+  if ok { 0 } else { 1 }
+}
