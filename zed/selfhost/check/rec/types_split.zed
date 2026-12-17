@@ -45,6 +45,13 @@ struct TypeDeclNode {
   type_params: [TypeParamDecl],
 }
 
+/// Appends all elements of [xs] onto [stack] in-place (`RC=1`, `O(xs.len)`).
+local push_int_slice(stack: [int], xs: [int]) -> [int] = loop i {
+  initial .s = stack;
+  while i < xs.len;
+  s' = match xs[i] { #outOfBounds -> s, x -> s.push(x) };
+}.s;
+
 /// Pushes child AST type IDs of [tid] onto [stack] strictly iteratively.
 push_ast_type_children(ast: AstArena, tid: int, stack: [int]) -> [int] = match arena_ty(ast, tid) {
   #apply(ap) -> loop i {
@@ -60,9 +67,9 @@ push_ast_type_children(ast: AstArena, tid: int, stack: [int]) -> [int] = match a
   #array(e) -> stack.push(e),
   #not(e) -> stack.push(e),
   #range(r) -> stack.push(r.base),
-  #tuple(xs) -> stack ++ xs,
-  #and(xs) -> stack ++ xs,
-  #or(xs) -> stack ++ xs,
+  #tuple(xs) -> push_int_slice(stack, xs),
+  #and(xs) -> push_int_slice(stack, xs),
+  #or(xs) -> push_int_slice(stack, xs),
   #record(fs) -> loop i {
     initial .s = stack;
     while i < fs.len;

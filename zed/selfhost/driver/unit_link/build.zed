@@ -1,0 +1,254 @@
+//! Memory-lean AOT workspace compilation that drops multi-unit arenas after linking.
+//!
+//! Mirrors: crates/zed-driver/src/unit_link/build.rs
+
+import diag.bag.{DiagBag, diag_bag_has_errors, diag_bag_new, diag_bag_push};
+
+import driver.manifest_caps.{RuntimePolicy, derive_workspace_runtime_policy};
+
+import driver.unit_link.{CompiledWorkspaceSummary, LinkUnitBundle, link_workspace_units_mapped};
+
+import driver.unit_link.interp.{InterpShimLines};
+
+import driver.unit_link_map.{LinkedSpanMap, linked_span_map_remap_diag};
+
+import driver.unit_link_ufcs.{FieldUfcsCandidate, MangleDefInfo};
+
+import resolve.manifest_model.{PackageManifest};
+
+import span.types.{FileId};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+/// Optimization level of the driver middle end (`#meOff`, `#meDebug`, or `#meRelease`).
+type BuildOptLevel = #meOff | #meDebug | #meRelease;
+
+/// Compact source metadata extracted from a loaded multi-unit workspace before dropping its arenas.
+///
+/// Mirrors the tuple returned by `into_build_sources` in `crates/zed-driver/src/unit_link/build.rs`.
+///
+/// ## Fields
+/// - [entry_file_id]: Originating `FileId` of the entry unit (or `#none` if unavailable).
+/// - [syntax_mode]: Effective workspace `SyntaxMode`.
+/// - [use_prelude]: Whether the embedded standard prelude is required.
+/// - [unit_count]: Number of units in the loaded workspace prior to dropping arenas.
+struct BuildSourcesMeta {
+  entry_file_id: FileId | #none,
+  syntax_mode: SyntaxMode,
+  use_prelude: bool,
+  unit_count: int,
+}
+
+/// Package-level AOT build configuration options (`link_workers` and `middle_end`).
+///
+/// ## Fields
+/// - [link_workers]: Parallel frontier worker count for multi-unit linking.
+/// - [middle_end]: Middle-end optimization level (`#meOff`, `#meDebug`, or `#meRelease`).
+struct BuildPackageOpts { link_workers: int, middle_end: BuildOptLevel }
+
+/// Effective single-unit compile options derived for AOT build compilation.
+///
+/// ## Fields
+/// - [use_prelude]: Whether embedded standard prelude linking is enabled.
+/// - [middle_end]: Middle-end optimization level.
+struct BuildCompileOpts { use_prelude: bool, middle_end: BuildOptLevel }
+
+/// Pure-Zed memory-lean build input bundle representing a loaded workspace ready for AOT linking.
+///
+/// ## Fields
+/// - [entry_unit]: Index of the entry unit in [bundles].
+/// - [entry_file_id]: Entry unit `FileId` when present.
+/// - [syntax_mode]: Effective workspace `SyntaxMode`.
+/// - [use_prelude]: Whether prelude linking is active.
+/// - [manifest]: Optional governing `PackageManifest`.
+/// - [unit_paths]: Per-unit path segments used for manifest policy derivation.
+/// - [package_root]: Package root directory string (empty for standalone files).
+/// - [diagnostics]: Workspace-load diagnostics (non-empty triggers fail-closed early return).
+/// - [bundles]: Per-unit link bundles.
+/// - [compile_order]: Topologically sorted unit indices.
+/// - [imports_by_unit]: Per-unit dependency lists.
+/// - [defs]: Cross-unit mangling definitions.
+/// - [field_cands]: UFCS field candidates.
+/// - [is_ufcs]: Per-unit UFCS flags.
+/// - [interp_shims]: Cross-unit interpolated string shim lines.
+/// - [extra_shim_code]: Additional generated shim declarations.
+struct BuildWorkspaceInput {
+  entry_unit: int,
+  entry_file_id: FileId | #none,
+  syntax_mode: SyntaxMode,
+  use_prelude: bool,
+  manifest: PackageManifest | #none,
+  unit_paths: [[Utf8String]],
+  package_root: Utf8String,
+  diagnostics: DiagBag,
+  bundles: [LinkUnitBundle],
+  compile_order: [int],
+  imports_by_unit: [[int]],
+  defs: [MangleDefInfo],
+  field_cands: [FieldUfcsCandidate],
+  is_ufcs: [bool],
+  interp_shims: InterpShimLines,
+  extra_shim_code: Utf8String,
+}
+
+/// Intermediate build handoff produced after linking and dropping multi-unit workspace arenas.
+///
+/// ## Fields
+/// - [meta]: Retained compact [BuildSourcesMeta].
+/// - [config]: Effective [BuildCompileOpts] with `use_prelude` resolved.
+/// - [policy]: Derived [RuntimePolicy] from manifest or default CLI caps.
+/// - [linked_source]: Canonical linked source text (`#none` when workspace load failed).
+/// - [span_map]: Origin [LinkedSpanMap] for diagnostic and DWARF remapping.
+/// - [parallel_link_units]: Units scheduled in parallel import frontier batches.
+/// - [diagnostics]: Diagnostics collected before compilation.
+/// - [ready]: `true` when downstream `Check <-> PE` compilation should proceed.
+struct BuildLinkHandoff {
+  meta: BuildSourcesMeta,
+  config: BuildCompileOpts,
+  policy: RuntimePolicy,
+  linked_source: Utf8String | #none,
+  span_map: LinkedSpanMap,
+  parallel_link_units: int,
+  diagnostics: DiagBag,
+  ready: bool,
+}
+
+/// Extracts compact [BuildSourcesMeta] from [ws] so full multi-unit arenas can be dropped immediately.
+///
+/// Mirrors `into_build_sources` in `crates/zed-driver/src/unit_link/build.rs`.
+///
+/// ## Params
+/// - [ws]: Loaded workspace build input.
+///
+/// ## Returns
+/// Compact [BuildSourcesMeta].
+into_build_sources(ws: BuildWorkspaceInput) -> BuildSourcesMeta = BuildSourcesMeta(
+  entry_file_id: ws.entry_file_id,
+  syntax_mode: ws.syntax_mode,
+  use_prelude: ws.use_prelude,
+  unit_count: ws.bundles.len,
+);
+
+/// Prepares a memory-lean AOT build handoff from [ws] and [opts], mirroring the pre-compile phase of
+/// `compile_workspace_for_build`.
+///
+/// If workspace loading reported errors, returns immediately with `ready = false` and `linked_source = #none`
+/// while preserving the derived [RuntimePolicy]. Otherwise links units into canonical source, records
+/// `parallel_link_units`, and extracts compact [BuildSourcesMeta] so multi-unit arenas can be released.
+///
+/// ## Params
+/// - [ws]: Loaded workspace build input.
+/// - [opts]: Package-level build options.
+///
+/// ## Returns
+/// [BuildLinkHandoff] ready for downstream single-unit compilation or fail-closed error reporting.
+prepare_workspace_for_build(ws: BuildWorkspaceInput, opts: BuildPackageOpts) -> BuildLinkHandoff {
+  policy = derive_workspace_runtime_policy(ws.manifest, ws.unit_paths, ws.package_root);
+  meta = into_build_sources(ws);
+  cfg = BuildCompileOpts(use_prelude: meta.use_prelude, middle_end: opts.middle_end);
+  if diag_bag_has_errors(ws.diagnostics) {
+    BuildLinkHandoff(
+      meta:,
+      config: cfg,
+      policy:,
+      linked_source: #none,
+      span_map: LinkedSpanMap(linked_file: FileId(raw: 0), segments: []),
+      parallel_link_units: 0,
+      diagnostics: ws.diagnostics,
+      ready: false,
+    )
+  } else {
+    (linked, span_map, frontier, _mangled) = link_workspace_units_mapped(
+      ws.entry_unit,
+      ws.compile_order,
+      ws.imports_by_unit,
+      ws.bundles,
+      ws.defs,
+      ws.field_cands,
+      ws.is_ufcs,
+      ws.interp_shims,
+      ws.extra_shim_code,
+      opts.link_workers,
+    );
+    BuildLinkHandoff(
+      meta:,
+      config: cfg,
+      policy:,
+      linked_source: linked,
+      span_map:,
+      parallel_link_units: frontier.parallel_submitted,
+      diagnostics: ws.diagnostics,
+      ready: true,
+    )
+  }
+}
+
+/// Remaps every diagnostic in [diags] through [span_map] back to originating unit spans.
+///
+/// ## Params
+/// - [span_map]: Origin [LinkedSpanMap].
+/// - [linked_file]: Synthetic linked file identifier.
+/// - [diags]: Diagnostics emitted against the linked compilation unit.
+///
+/// ## Returns
+/// Remapped `DiagBag`.
+remap_build_diagnostics(span_map: LinkedSpanMap, linked_file: FileId, diags: DiagBag) -> DiagBag = loop i {
+  initial .out = diag_bag_new();
+  while i < diags.items.len;
+  out' = match diags.items[i] {
+    #outOfBounds -> out,
+    doc -> diag_bag_push(out, linked_span_map_remap_diag(span_map, doc, linked_file)),
+  };
+}.out;
+
+/// Finalizes a memory-lean [CompiledWorkspaceSummary] after compiling the linked source and remapping
+/// diagnostics, intentionally dropping `linked_source` (`#none`) to bound peak RAM.
+///
+/// Mirrors the post-compile assembly of `compile_workspace_for_build` in
+/// `crates/zed-driver/src/unit_link/build.rs`.
+///
+/// ## Params
+/// - [handoff]: Pre-compile [BuildLinkHandoff].
+/// - [unit_diags]: Diagnostics produced by compiling the linked source.
+/// - [linked_file]: Synthetic linked `FileId` for span remapping.
+///
+/// ## Returns
+/// Tuple `(CompiledWorkspaceSummary, RuntimePolicy)` with `linked_source = #none`.
+finalize_workspace_for_build(handoff: BuildLinkHandoff, unit_diags: DiagBag, linked_file: FileId) -> (
+  CompiledWorkspaceSummary,
+  RuntimePolicy,
+) {
+  if !handoff.ready {
+    (
+      CompiledWorkspaceSummary(
+        unit_count: handoff.meta.unit_count,
+        linked_source: #none,
+        parallel_link_units: 0,
+        has_compiled: false,
+        diagnostics: handoff.diagnostics,
+      ),
+      handoff.policy,
+    )
+  } else {
+    remapped = remap_build_diagnostics(handoff.span_map, linked_file, unit_diags);
+    (
+      CompiledWorkspaceSummary(
+        unit_count: handoff.meta.unit_count,
+        linked_source: #none,
+        parallel_link_units: handoff.parallel_link_units,
+        has_compiled: !diag_bag_has_errors(remapped),
+        diagnostics: remapped,
+      ),
+      handoff.policy,
+    )
+  }
+}
+
+/// Checks whether a [BuildOptLevel] enables full release optimization.
+///
+/// ## Params
+/// - [level]: Middle-end optimization level.
+///
+/// ## Returns
+/// `true` for `#meRelease`.
+build_is_release_opt(level: BuildOptLevel) -> bool = match level { #meRelease -> true, _ -> false };

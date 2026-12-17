@@ -68,6 +68,8 @@ import driver.test_runner.{format_test_args};
 
 import driver.unit_link.{overload_registry_is_empty};
 
+import driver.unit_link.build.{build_is_release_opt};
+
 import driver.unit_link.frontier.{compute_import_frontiers};
 
 import driver.unit_link.interp.{format_zed_str_lit};
@@ -150,6 +152,7 @@ driver_shard2_smoke() -> int {
   (_la, goals) = split_linear_goals(la0, g0);
   (_mt, _ov) = build_mangle_table(0, []);
   ul_ok = overload_registry_is_empty(overload_shim_registry_new())
+    && build_is_release_opt(#meRelease)
     && compute_import_frontiers(2, [0, 1], [[], [0]], 2).batches.len == 2
     && format_zed_str_lit("a\n") == "\"a\\n\""
     && demangle_linker_text("__zed_u1_pub_foo") == "foo"

@@ -183,14 +183,32 @@ local check_missing_member_algs(
   members: [MemberSlot],
   asg: [int],
 ) -> (CheckEnv, [int] | #none) {
-  miss = loop i {
-    initial .acc = "";
+  miss_list = loop i {
+    initial .acc: [Utf8String] = [];
     while i < members.len;
     if (asg[i] else #outOfBounds -> -1) < 0 {
       mn = match members[i] { #outOfBounds -> "?", m -> sym_or(inputs, m.name, "?") };
-      acc' = if acc.byte_len == 0 then mn else acc ++ ", " ++ mn;
+      acc' = acc.push(mn);
     };
   }.acc;
+  miss = if miss_list.len == 0 { "" } else {
+    cur = loop {
+      initial .ps = miss_list;
+      while ps.len > 1;
+      ps' = loop {
+        initial j = 0;
+        initial .next: [Utf8String] = [];
+        while j < ps.len;
+        a = ps[j] else #outOfBounds -> "";
+        next' = if j + 1 < ps.len {
+          b = ps[j + 1] else #outOfBounds -> "";
+          next.push(a ++ ", " ++ b)
+        } else { next.push(a) };
+        j' = j + 2;
+      }.next;
+    }.ps;
+    cur[0] else #outOfBounds -> ""
+  };
   if miss.byte_len > 0 {
     msg = "mutually recursive `.fold` is missing algebra(s) for member(s): " ++ miss;
     (check_env_push_diag(env, diag_error(E_REC_FOLD_MISSING_MEMBER, span, msg)), #none)

@@ -97,32 +97,66 @@ struct AstUnitWalker {
   queues: AstWorkQueues,
 }
 
-/// Unescapes `\"` and `\\` pairs inside a string literal interior.
+/// ASCII `'"'` byte code.
+local ASCII_DQUOTE = 34;
+
+/// ASCII `'\'` byte code.
+local ASCII_BACKSLASH = 92;
+
+/// Concatenates [parts] via pairwise balanced reduction (`O(n log k)`).
+local join_unescape_parts(parts: [Utf8String]) -> Utf8String = if parts.len == 0 { "" } else {
+  cur = loop {
+    initial .ps = parts;
+    while ps.len > 1;
+    ps' = loop {
+      initial j = 0;
+      initial .next: [Utf8String] = [];
+      while j < ps.len;
+      a = ps[j] else #outOfBounds -> "";
+      next' = if j + 1 < ps.len {
+        b = ps[j + 1] else #outOfBounds -> "";
+        next.push(a ++ b)
+      } else { next.push(a) };
+      j' = j + 2;
+    }.next;
+  }.ps;
+  cur[0] else #outOfBounds -> ""
+};
+
+/// Unescapes `\"` and `\\` pairs inside a string literal interior in `O(n log k)` (`O(n)` fast path).
 ///
 /// ## Params
 /// - [s]: Interior string text.
 ///
 /// ## Returns
 /// Unescaped UTF-8 string.
-local unescape_basic_str(s: Utf8String) -> Utf8String = loop {
-  initial i = 0;
-  initial .out = "";
-  while i < s.byte_len;
-  b = s.byte_at(i) else #outOfBounds -> 0;
-  if b == 92 && i + 1 < s.byte_len {
-    b2 = s.byte_at(i + 1) else #outOfBounds -> 0;
-    if b2 is int[34, 92] {
-      out' = out ++ s.slice(i + 1, i + 2);
-      i' = i + 2;
+local unescape_basic_str(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  st = loop {
+    initial i = 0;
+    initial .seg_start = 0;
+    initial .parts: [Utf8String] = [];
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if b == ASCII_BACKSLASH && i + 1 < n {
+      b2 = s.byte_at(i + 1) else #outOfBounds -> 0;
+      if b2 is int[ASCII_DQUOTE, ASCII_BACKSLASH] {
+        p1 = if i > seg_start { parts.push(s.slice(seg_start, i)) } else { parts };
+        parts' = p1.push(s.slice(i + 1, i + 2));
+        seg_start' = i + 2;
+        i' = i + 2;
+      } else {
+        i' = i + 1;
+      };
     } else {
-      out' = out ++ s.slice(i, i + 1);
       i' = i + 1;
     };
-  } else {
-    out' = out ++ s.slice(i, i + 1);
-    i' = i + 1;
   };
-}.out;
+  if st.seg_start == 0 { s } else {
+    all = if st.seg_start < n { st.parts.push(s.slice(st.seg_start, n)) } else { st.parts };
+    join_unescape_parts(all)
+  }
+}
 
 /// Strips outer quotes and unescapes `\"` / `\\` from a single string literal call argument.
 ///

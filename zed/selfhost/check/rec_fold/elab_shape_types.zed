@@ -97,7 +97,10 @@ local type TyShapeStep = #visit(TypeId)
 ///
 /// ## Returns
 /// Pair `(updated_nodes, node_id)`.
-push_shape(nodes: [ShapeNode], node: ShapeNode) -> ([ShapeNode], int) = (nodes.push(node), nodes.len);
+push_shape(nodes: [ShapeNode], node: ShapeNode) -> ([ShapeNode], int) {
+  idx = nodes.len;
+  (nodes.push(node), idx)
+}
 
 /// Pops [n] integer node IDs in forward order from [vals].
 ///

@@ -313,19 +313,36 @@ attach_text_repairs(
 /// - [val]: Optional compile-time constant numeric value.
 ///
 /// ## Returns
-/// Exact `Rat` or `#none`.
+/// Exact `Rat` or `#none`. IEEE-754 `f64` bit pattern for `2.0`.
+local F64_TWO_BITS = 4611686018427387904;
+
+/// IEEE-754 `f64` bit pattern for `10.0`.
+local F64_TEN_BITS = 4621819117588971520;
+
+/// IEEE-754 `f64` bit pattern for `0.5`.
+local F64_HALF_BITS = 4602678819172646912;
+
+/// IEEE-754 `f32` bit pattern for `2.0`.
+local F32_TWO_BITS = 1073741824;
+
+/// IEEE-754 `f32` bit pattern for `10.0`.
+local F32_TEN_BITS = 1092616192;
+
+/// IEEE-754 `f32` bit pattern for `0.5`.
+local F32_HALF_BITS = 1056964608;
+
 const_val_as_rat(val: ConstNumericVal | #none) -> Rat | #none = match val {
   #none -> #none,
   #int(n) -> rat_from_int(n),
   #rat(r) -> r,
-  #f64(f) -> if f.bits == 0 { rat_from_int(0) } else if f.bits == 4611686018427387904 {
+  #f64(f) -> if f.bits == 0 { rat_from_int(0) } else if f.bits == F64_TWO_BITS {
     rat_from_int(2)
-  } else if f.bits == 4621819117588971520 { rat_from_int(10) } else if f.bits == 4602678819172646912 {
+  } else if f.bits == F64_TEN_BITS { rat_from_int(10) } else if f.bits == F64_HALF_BITS {
     match rat_new(1, 2) { #divByZero -> #none, r -> r }
   } else { #none },
-  #f32(f) -> if f.bits == 0 { rat_from_int(0) } else if f.bits == 1073741824 {
+  #f32(f) -> if f.bits == 0 { rat_from_int(0) } else if f.bits == F32_TWO_BITS {
     rat_from_int(2)
-  } else if f.bits == 1092616192 { rat_from_int(10) } else if f.bits == 1056964608 {
+  } else if f.bits == F32_TEN_BITS { rat_from_int(10) } else if f.bits == F32_HALF_BITS {
     match rat_new(1, 2) { #divByZero -> #none, r -> r }
   } else { #none },
 };

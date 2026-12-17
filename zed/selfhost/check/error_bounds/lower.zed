@@ -122,20 +122,39 @@ validate_approx_budget(carrier: NumericCarrier, spec: ApproxSpec) -> #ok | #err(
   }
 }
 
-/// Formats worst-case corner witness pairs `(name, val)` into a comma-separated string.
-local format_witness(w: [(Utf8String, Rat)]) -> Utf8String = loop i {
-  initial .s = "";
-  while i < w.len;
-  match w[i] {
-    #outOfBounds -> {
-      break;
-    },
-    pair -> {
-      tok = pair[0] ++ " = " ++ rat_to_string(pair[1]);
-      s' = if i == 0 then tok else s ++ ", " ++ tok;
-    },
-  };
-}.s;
+/// Formats worst-case corner witness pairs `(name, val)` into a comma-separated string (`O(n log n)`).
+local format_witness(w: [(Utf8String, Rat)]) -> Utf8String {
+  toks = loop i {
+    initial .out: [Utf8String] = [];
+    while i < w.len;
+    match w[i] {
+      #outOfBounds -> {
+        break;
+      },
+      pair -> {
+        out' = out.push(pair[0] ++ " = " ++ rat_to_string(pair[1]));
+      },
+    };
+  }.out;
+  if toks.len == 0 { "" } else {
+    cur = loop {
+      initial .ps = toks;
+      while ps.len > 1;
+      ps' = loop {
+        initial j = 0;
+        initial .next: [Utf8String] = [];
+        while j < ps.len;
+        a = ps[j] else #outOfBounds -> "";
+        next' = if j + 1 < ps.len {
+          b = ps[j + 1] else #outOfBounds -> "";
+          next.push(a ++ ", " ++ b)
+        } else { next.push(a) };
+        j' = j + 2;
+      }.next;
+    }.ps;
+    cur[0] else #outOfBounds -> ""
+  }
+}
 
 /// Converts an [ErrorBoundRefusal] into a structured `DiagDoc`.
 refusal_to_diag(refusal: ErrorBoundRefusal) -> DiagDoc = match refusal {

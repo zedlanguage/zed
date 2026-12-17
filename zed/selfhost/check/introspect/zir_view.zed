@@ -231,48 +231,68 @@ zir_ref_cmp(a: ZirRef, b: ZirRef) -> int {
   }
 }
 
+/// Fallback `ZirRef` sentinel for unreachable bounds branches.
+local empty_zir_ref() -> ZirRef = ZirRef(
+  func_id: -1,
+  unit_name: "",
+  decl_name: "",
+  written_pos: 0,
+  shape: TypeId(raw: 0),
+  zir: #zrNotReadable(#nrBodylessForeign),
+);
+
+/// Merges two adjacent sorted runs `[lo, mid)` and `[mid, hi)` of [src] into [dst] (`O(hi - lo)`).
+local zir_ref_merge_runs(src: [ZirRef], dst: [ZirRef], lo: int, mid: int, hi: int) -> [ZirRef] {
+  def_r = empty_zir_ref();
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .out = dst;
+    while l < mid || r < hi;
+    if l < mid
+      && (r >= hi || zir_ref_cmp(src[l] else #outOfBounds -> def_r, src[r] else #outOfBounds -> def_r) <= 0) {
+      out' = out.push(src[l] else #outOfBounds -> def_r);
+      l' = l + 1;
+    } else {
+      out' = out.push(src[r] else #outOfBounds -> def_r);
+      r' = r + 1;
+    };
+  }.out
+}
+
+/// Stable `O(n log n)` bottom-up merge sort over [items] by [zir_ref_cmp].
+local sort_zir_refs(items: [ZirRef]) -> [ZirRef] {
+  n = items.len;
+  if n <= 1 { items } else {
+    loop {
+      initial .cur = items;
+      initial width = 1;
+      while width < n;
+      cur' = loop {
+        initial pos = 0;
+        initial .next: [ZirRef] = [];
+        while pos < n;
+        mid = min(pos + width, n);
+        hi = min(pos + 2 * width, n);
+        next' = zir_ref_merge_runs(cur, next, pos, mid, hi);
+        pos' = hi;
+      }.next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
 /// Returns all declaration references registered in [view], sorted by `(unit_name, decl_name, written_pos)`.
 zir_view_sorted_refs(view: ZirView) -> [ZirRef] {
   ks = view.decl_by_func.keys();
+  def_r = empty_zir_ref();
   raw = loop i {
     initial .out: [ZirRef] = [];
     while i < ks.len;
     k = ks[i] else #outOfBounds -> 0;
     if view.decl_by_func.contains(k) {
-      r = view.decl_by_func.get(k)
-        else #notFound -> ZirRef(
-          func_id: -1,
-          unit_name: "",
-          decl_name: "",
-          written_pos: 0,
-          shape: TypeId(raw: 0),
-          zir: #zrNotReadable(#nrBodylessForeign),
-        );
-      out' = out.push(r);
+      out' = out.push(view.decl_by_func.get(k) else #notFound -> def_r);
     };
   }.out;
-  loop i {
-    initial .arr = raw;
-    while i < arr.len;
-    key = arr[i]
-      else #outOfBounds -> ZirRef(
-        func_id: -1,
-        unit_name: "",
-        decl_name: "",
-        written_pos: 0,
-        shape: TypeId(raw: 0),
-        zir: #zrNotReadable(#nrBodylessForeign),
-      );
-    st = loop {
-      initial .j = i;
-      initial .cur = arr;
-      while j > 0 && zir_ref_cmp(cur[j - 1] else #outOfBounds -> key, key) > 0;
-      prev = cur[j - 1] else #outOfBounds -> key;
-      cur' = if j >= 0 && j < cur.len { cur.set(j, prev) else #outOfBounds -> [] } else { cur };
-      j' = j - 1;
-    };
-    arr' = if st.j >= 0 && st.j < st.cur.len { st.cur.set(st.j, key) else #outOfBounds -> [] } else {
-      st.cur
-    };
-  }.arr
+  sort_zir_refs(raw)
 }

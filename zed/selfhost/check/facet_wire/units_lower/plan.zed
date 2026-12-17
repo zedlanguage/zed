@@ -45,6 +45,12 @@ import syntax.ast.ids.{ExprId, StmtId};
 local INEXACT_FLOAT_CMP: Utf8String = "a cross-unit float comparison has no exact scaled form; "
   ++ "convert one side explicitly with `.to(...)`";
 
+/// IEEE-754 `f64` bit pattern for `1.0`.
+local F64_ONE_BITS = 4607182418800017408;
+
+/// IEEE-754 `f32` bit pattern for `1.0`.
+local F32_ONE_BITS = 1065353216;
+
 /// Appends [node] to [p] returning `(updated_prog, node_idx)`.
 rw_push(p: RwProgram, node: RwNode) -> (RwProgram, int) {
   idx = p.nodes.len;
@@ -139,8 +145,8 @@ local mul_add(p: RwProgram, x: int, s: RwConst, o: RwConst) -> RwProgram {
 local const_is_one(c: RwConst) -> bool = match c {
   #int(n) -> n == 1,
   #rat(r) -> rat_is_one(r),
-  #f64Bits(b) -> b == 4607182418800017408,
-  #f32Bits(b) -> b == 1065353216,
+  #f64Bits(b) -> b == F64_ONE_BITS,
+  #f32Bits(b) -> b == F32_ONE_BITS,
   (#bool(_) | #str(_) | #atom(_)) -> false,
 };
 
@@ -257,17 +263,18 @@ compose_rw_prog(first: RwProgram, second: RwProgram) -> RwProgram {
     initial map_idx: [int] = [];
     while i < second.nodes.len;
     nd = second.nodes[i] else #outOfBounds -> #input(0);
+    next_id = out.len;
     (next_out, mapped) = match nd {
       #input(_) -> (out, first_out),
-      #konst(c) -> (out.push(#konst(c)), out.len),
+      #konst(c) -> (out.push(#konst(c)), next_id),
       #un(op, a) -> {
         ma = map_idx[a] else #outOfBounds -> base;
-        (out.push(#un(op, ma)), out.len)
+        (out.push(#un(op, ma)), next_id)
       },
       #bin(op, a, b) -> {
         ma = map_idx[a] else #outOfBounds -> base;
         mb = map_idx[b] else #outOfBounds -> base;
-        (out.push(#bin(op, ma, mb)), out.len)
+        (out.push(#bin(op, ma, mb)), next_id)
       },
     };
     out' = next_out;

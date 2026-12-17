@@ -117,6 +117,13 @@ local collect_type_decl_nodes(ast: AstArena, top_decls: [DeclId]) -> [TypeDeclNo
   };
 }.out;
 
+/// Appends all elements of [xs] onto [stack] in-place (`RC=1`, `O(xs.len)`).
+local push_int_vec(stack: [int], xs: [int]) -> [int] = loop i {
+  initial .s = stack;
+  while i < xs.len;
+  s' = match xs[i] { #outOfBounds -> s, x -> s.push(x) };
+}.s;
+
 /// Checks whether a recursive type body passes through a contractive guard (`struct`, `tuple`, `arrow`,
 /// `array`).
 local has_contractive_guard(ast: AstArena, root: int, scc_names: Map(int, bool)) -> bool = loop {
@@ -135,10 +142,10 @@ local has_contractive_guard(ast: AstArena, root: int, scc_names: Map(int, bool))
         };
       },
       #or(ms) -> {
-        stk' = rest ++ ms;
+        stk' = push_int_vec(rest, ms);
       },
       #and(ms) -> {
-        stk' = rest ++ ms;
+        stk' = push_int_vec(rest, ms);
       },
       #not(inner) -> {
         stk' = rest.push(inner);

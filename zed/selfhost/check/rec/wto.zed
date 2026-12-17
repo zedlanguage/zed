@@ -21,6 +21,13 @@ import syntax.ast.ids.{DeclId, ExprId};
 /// Metadata recorded for a recursive function or binding SCC checked via Bourdoncle WTO.
 struct FnSccInfo { members: [int], is_recursive: bool, wto_heads: [int], wto_iterations: int, widened: bool }
 
+/// Appends all elements of [xs] onto [stack] in-place (`RC=1`, `O(xs.len)`).
+local push_wto_slice(stack: [WtoElem], xs: [WtoElem]) -> [WtoElem] = loop i {
+  initial .s = stack;
+  while i < xs.len;
+  s' = match xs[i] { #outOfBounds -> s, x -> s.push(x) };
+}.s;
+
 /// Extracts all component widening-head vertex IDs from a Bourdoncle WTO list iteratively.
 collect_wto_heads(wto: [WtoElem]) -> [int] = loop {
   initial stk = wto;
@@ -36,7 +43,7 @@ collect_wto_heads(wto: [WtoElem]) -> [int] = loop {
       },
       #component(head, body) -> {
         heads' = heads.push(head.raw);
-        stk' = rest ++ body;
+        stk' = push_wto_slice(rest, body);
       },
     },
   };

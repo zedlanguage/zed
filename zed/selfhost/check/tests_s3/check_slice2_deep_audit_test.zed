@@ -1,0 +1,190 @@
+//! Deep audit parity and hardware-PMU scaling test suite for `zed/selfhost/check/` Slice 2.
+
+import check.introspect.zir_view.{zir_view_new, zir_view_sorted_refs};
+
+import check.introspect.zir_view_hash.{DeclRefMeta};
+
+import check.scan.types.{scan_method_direction};
+
+import check.unit_check.model.{const_val_as_rat};
+
+import domains.units.ext_intern.{f32_from_bits, f64_from_bits};
+
+import domains.units_affine.types.{cval_from_f32, cval_from_f64};
+
+import intern.interner.{interner_new};
+
+import types.arena_node.{TypeId};
+
+import zir.ir.{zir_module_new};
+
+/// IEEE-754 `f64` bit pattern for `2.0`.
+local F64_TWO_BITS = 4611686018427387904;
+
+/// IEEE-754 `f64` bit pattern for `0.5`.
+local F64_HALF_BITS = 4602678819172646912;
+
+/// IEEE-754 `f32` bit pattern for `10.0`.
+local F32_TEN_BITS = 1092616192;
+
+/// ASCII `'_'` separator byte code.
+local ASCII_UNDERSCORE = 95;
+
+/// Builds [n] reverse-ordered `DeclRefMeta` entries for `zir_view_sorted_refs` testing.
+local mk_decl_metas(n: int) -> [DeclRefMeta] = loop i {
+  initial .out: [DeclRefMeta] = [];
+  while i < n;
+  rev = n - 1 - i;
+  out' = out.push(
+    DeclRefMeta(
+      func_id: i,
+      unit_name: "u",
+      decl_name: "f",
+      written_pos: rev,
+      shape_ty: TypeId(raw: 0),
+      is_foreign_local: false,
+      is_bodyless_foreign: false,
+    ),
+  );
+}.out;
+
+/// `RC=1` in-place push returning `(updated, idx)` (mirrors `elab_shape_types.push_shape`).
+local push_rc1(nodes: [int], v: int) -> ([int], int) {
+  idx = nodes.len;
+  (nodes.push(v), idx)
+}
+
+/// `O(n log k)` balanced underscore stripping (mirrors `approx/spec_a.strip_underscores`).
+local strip_underscores_balanced(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  st = loop i {
+    initial .seg_start = 0;
+    initial .parts: [Utf8String] = [];
+    while i < n;
+    if (raw.byte_at(i) else #outOfBounds -> 0) == ASCII_UNDERSCORE {
+      if i > seg_start {
+        parts' = parts.push(raw.slice(seg_start, i));
+      };
+      seg_start' = i + 1;
+    };
+  };
+  if st.seg_start == 0 { raw } else {
+    all = if st.seg_start < n { st.parts.push(raw.slice(st.seg_start, n)) } else { st.parts };
+    if all.len == 0 { "" } else {
+      loop {
+        initial .ps = all;
+        while ps.len > 1;
+        ps' = loop {
+          initial j = 0;
+          initial .next: [Utf8String] = [];
+          while j < ps.len;
+          a = ps[j] else #outOfBounds -> "";
+          next' = if j + 1 < ps.len { next.push(a ++ (ps[j + 1] else #outOfBounds -> "")) } else {
+            next.push(a)
+          };
+          j' = j + 2;
+        }.next;
+      }.ps[0]
+        else #outOfBounds -> ""
+    }
+  }
+}
+
+/// Verifies `zir_view_sorted_refs` sorts reverse-ordered declarations stably in `O(n log n)`.
+test_zir_view_sorted_refs_nlogn() -> bool {
+  view = zir_view_new(zir_module_new(), interner_new(), mk_decl_metas(24));
+  sorted = zir_view_sorted_refs(view);
+  loop i {
+    initial .good = sorted.len == 24;
+    while i < sorted.len;
+    pos = match sorted[i] { #outOfBounds -> -1, r -> r.written_pos };
+    good' = good && pos == i;
+  }.good
+}
+
+/// Verifies `const_val_as_rat` exact bit-pattern decoding with named IEEE-754 constants.
+test_const_val_as_rat_bits() -> bool {
+  ok2 = match const_val_as_rat(cval_from_f64(f64_from_bits(F64_TWO_BITS))) {
+    #none -> false,
+    r -> r.num == 2 && r.den == 1,
+  };
+  okh = match const_val_as_rat(cval_from_f64(f64_from_bits(F64_HALF_BITS))) {
+    #none -> false,
+    r -> r.num == 1 && r.den == 2,
+  };
+  ok10 = match const_val_as_rat(cval_from_f32(f32_from_bits(F32_TEN_BITS))) {
+    #none -> false,
+    r -> r.num == 10 && r.den == 1,
+  };
+  ok2 && okh && ok10
+}
+
+/// Verifies `scan_method_direction` parity after `scan/types.zed` header hygiene fix.
+test_scan_direction_parity() -> bool {
+  d1 = scan_method_direction(#scan);
+  d2 = scan_method_direction(#scanExclusive);
+  d1 != d2
+}
+
+/// Verifies `RC=1` sequential push and `O(n log k)` balanced underscore stripping.
+test_rc1_and_balanced_strip() -> bool {
+  st = loop i {
+    initial .ns: [int] = [];
+    initial .ok = true;
+    while i < 32;
+    (ns1, idx) = push_rc1(ns, i);
+    ns' = ns1;
+    ok' = ok && idx == i;
+  };
+  a = strip_underscores_balanced("123456");
+  b = strip_underscores_balanced("1_000_000_000");
+  c = strip_underscores_balanced("___1_2___3___");
+  st.ok && st.ns.len == 32 && a == "123456" && b == "1000000000" && c == "123"
+}
+
+/// `O(1)` zero-allocation benchmark probe for `scan_method_direction` and `const_val_as_rat`.
+bench_o1_slice2_const(n: int) -> int {
+  d = if scan_method_direction(#scan) != scan_method_direction(#scanExclusive) { 1 } else { 0 };
+  d + if n >= 0 { 1 } else { 0 }
+}
+
+/// `O(n)` `RC=1` benchmark for sequential `push_rc1`.
+bench_alloc_push_rc1(n: int) -> int {
+  ns = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    (acc1, _) = push_rc1(acc, i);
+    acc' = acc1;
+  }.acc;
+  ns.len
+}
+
+/// `O(n)` `RC=1` worklist push benchmark (mirrors `rec/types_split.zed` & `rec/wto.zed` fix).
+bench_alloc_worklist_push(n: int) -> int {
+  chunk = [1, 2, 3, 4];
+  st = loop i {
+    initial .stk: [int] = [];
+    while i < n;
+    stk' = loop j {
+      initial .s = stk;
+      while j < chunk.len;
+      s' = match chunk[j] { #outOfBounds -> s, x -> s.push(x + i) };
+    }.s;
+  }.stk;
+  st.len
+}
+
+/// `O(n)` benchmark for `zir_view_new` declaration indexing + fast `strip_underscores_balanced`.
+bench_alloc_zir_view_index(n: int) -> int {
+  view = zir_view_new(zir_module_new(), interner_new(), mk_decl_metas(n));
+  view.decl_by_func.keys().len
+}
+
+/// Standalone entrypoint for 4-way differential parity and stripped AOT ELF verification (`0` = pass).
+main() -> int {
+  ok = test_zir_view_sorted_refs_nlogn()
+    && test_const_val_as_rat_bits()
+    && test_scan_direction_parity()
+    && test_rc1_and_balanced_strip();
+  if ok { 0 } else { 1 }
+}

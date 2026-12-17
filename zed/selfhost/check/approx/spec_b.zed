@@ -12,6 +12,7 @@ import check.approx.spec_a.{
   e_approx_nonconst_tolerance,
   e_approx_nonfinite_tolerance,
   max_decimal_exp,
+  strip_underscores,
 };
 
 import check.shared_s1.arr.{s1_int_to_str};
@@ -62,8 +63,20 @@ local ASCII_MINUS = 45;
 /// ASCII `'0'` byte code.
 local ASCII_DIGIT_0 = 48;
 
-/// ASCII `'_'` separator byte code.
-local ASCII_UNDERSCORE = 95;
+/// ASCII `'E'` byte code.
+local ASCII_UPPER_E = 69;
+
+/// ASCII `'b'` byte code.
+local ASCII_LOWER_B = 98;
+
+/// ASCII `'e'` byte code.
+local ASCII_LOWER_E = 101;
+
+/// ASCII `'o'` byte code.
+local ASCII_LOWER_O = 111;
+
+/// ASCII `'x'` byte code.
+local ASCII_LOWER_X = 120;
 
 /// ASCII `'r'` rational suffix byte code.
 local ASCII_LOWER_R = 114;
@@ -166,17 +179,10 @@ local parse_signed_exp(s: Utf8String) -> int | #none = if s.byte_len == 0 { #non
 /// ## Returns
 /// [ToleranceValue] classification.
 local parse_decimal_exact(raw: Utf8String) -> ToleranceValue {
-  clean = loop i {
-    initial .out = "";
-    while i < raw.byte_len;
-    b = raw.byte_at(i) else #outOfBounds -> 0;
-    if b != ASCII_UNDERSCORE {
-      out' = out ++ raw.slice(i, i + 1);
-    };
-  }.out;
+  clean = strip_underscores(raw);
   is_pref = clean.byte_len >= 2
     && (clean.byte_at(0) else #outOfBounds -> 0) == ASCII_DIGIT_0
-    && (clean.byte_at(1) else #outOfBounds -> 0) is int[98, 111, 120];
+    && (clean.byte_at(1) else #outOfBounds -> 0) is int[ASCII_LOWER_B, ASCII_LOWER_O, ASCII_LOWER_X];
   if is_pref {
     match parse_int_lexeme(clean, false) { #none -> #nonConst, iv -> #finite(rat_from_int(iv)) }
   } else {
@@ -185,7 +191,7 @@ local parse_decimal_exact(raw: Utf8String) -> ToleranceValue {
       initial .hit = -1;
       while i < body.byte_len && hit < 0;
       b = body.byte_at(i) else #outOfBounds -> 0;
-      if b is int[69, 101] {
+      if b is int[ASCII_UPPER_E, ASCII_LOWER_E] {
         hit' = i;
       };
     }.hit;

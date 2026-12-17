@@ -445,11 +445,27 @@ register_unit_grammars(
   if raws.len == 0 {
     RegisterGrammarsOut(arena:, table: unit_grammar_table_new(), struct_defs: Map(), def_types: Map(), diags:)
   } else {
-    combined = loop i {
-      initial .s = "";
+    lines = loop i {
+      initial .ls: [Utf8String] = [];
       while i < raws.len;
-      s' = match raws[i] { #outOfBounds -> s, r -> s ++ r.src_line ++ "\n" };
-    }.s;
+      ls' = match raws[i] { #outOfBounds -> ls, r -> ls.push(r.src_line ++ "\n") };
+    }.ls;
+    combined = loop {
+      initial .ps = lines;
+      while ps.len > 1;
+      ps' = loop {
+        initial j = 0;
+        initial .next: [Utf8String] = [];
+        while j < ps.len;
+        a = ps[j] else #outOfBounds -> "";
+        next' = if j + 1 < ps.len {
+          b = ps[j + 1] else #outOfBounds -> "";
+          next.push(a ++ b)
+        } else { next.push(a) };
+        j' = j + 2;
+      }.next;
+    }.ps[0]
+      else #outOfBounds -> "";
     first_span = match raws[0] { #outOfBounds -> span_synthetic(), r -> r.span };
     match build_zug1_blob(combined, meta_syms, interner) {
       #err(msg) -> RegisterGrammarsOut(
