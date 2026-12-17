@@ -11,63 +11,44 @@
 //! LEB128 count, then per `MOp` one kind byte followed by six zigzag LEB128 fields. Decoding is strict:
 //! overlong varints, unknown kinds, and trailing bytes fail closed with `#certError`.
 
-import consts.{
-  BYTE_MAX,
-  CERT_HEADER_LEN,
-  CERT_MAGIC_M,
-  CERT_MAGIC_Z,
-  MOP_MAX_KIND,
-  MOP_NO_REG,
-  VARINT_CONT_BIT,
-  VARINT_DATA_MASK,
-  VARINT_MAX_SHIFT,
-  VARINT_SHIFT_STEP,
+import consts.{INT_SPEC, MOP_WIRE};
+
+/// Canonical `MOp` kind wire bytes (`0..=8`).
+MOP_KIND = {
+  #setReg -> 0,
+  #load -> 1,
+  #store -> 2,
+  #flags -> 3,
+  #branch -> 4,
+  #guard -> 5,
+  #unmodeled -> 6,
+  #sys -> 7,
+  #ite -> 8,
 };
 
-/// Register assignment `dst = f(src1, src2, imm)` (`flag`: `0` ALU-imm, `1` constant, `2` ALU-reg, `3` mul).
-MOP_SET_REG = 0;
+/// `MOP_KIND[#sys]` flag wire bytes: direct call (`0`), return (`2`), DIT/DOIT (`4`), Perceus free (`5`).
+SYS_FLAG = { #call -> 0, #ret -> 2, #dit -> 4, #free -> 5 };
 
-/// Memory load `dst = mem[src1 + imm]` (8-byte access).
-MOP_LOAD = 1;
+/// Cross-package wire-byte exports preserved for external regression suites.
+MOP_SET_REG = MOP_KIND[#setReg];
 
-/// Memory store `mem[src1 + imm] = src2` (8-byte access).
-MOP_STORE = 2;
+/// Cross-package wire-byte export for `MOP_KIND[#load]`.
+MOP_LOAD = MOP_KIND[#load];
 
-/// Condition-flags update `flags = cmp(src1, src2)`.
-MOP_FLAGS = 3;
+/// Cross-package wire-byte export for `MOP_KIND[#flags]`.
+MOP_FLAGS = MOP_KIND[#flags];
 
-/// Branch to absolute instruction index `imm` (`flag == 1`: conditional on flags).
-MOP_BRANCH = 4;
+/// Cross-package wire-byte export for `MOP_KIND[#branch]`.
+MOP_BRANCH = MOP_KIND[#branch];
 
-/// Unconditional safety trap (`ud2` / `brk`).
-MOP_GUARD = 5;
+/// Cross-package wire-byte export for `MOP_KIND[#sys]`.
+MOP_SYS = MOP_KIND[#sys];
 
-/// Deterministic register-only opaque footprint `dst = g(src1, src2)` (`unmodeledStep`).
-MOP_UNMODELED = 6;
+/// Cross-package wire-byte export for `SYS_FLAG[#ret]`.
+SYS_RET = SYS_FLAG[#ret];
 
-/// ABI / runtime boundary (`flag`: `0` call, `2` ret, `4` DIT/DOIT set to `imm`, `5` free region `imm`).
-MOP_SYS = 7;
-
-/// Branchless conditional select `dst = flags ? src1 : src2` (`cmov` / `csel`).
-MOP_ITE = 8;
-
-/// `MOP_SYS` flag: direct call.
-SYS_CALL = 0;
-
-/// `MOP_SYS` flag: return.
-SYS_RET = 2;
-
-/// `MOP_SYS` flag: hardware data-independent timing (`DIT` / `DOITM`) mode set to `imm`.
-SYS_DIT = 4;
-
-/// `MOP_SYS` flag: Perceus drop / free of region `imm`.
-SYS_FREE = 5;
-
-/// Sentinel invalid kind A for out-of-bounds comparison mismatch.
-local INVALID_KIND_A = -1;
-
-/// Sentinel invalid kind B for out-of-bounds comparison mismatch.
-local INVALID_KIND_B = -2;
+/// Sentinel invalid kinds for out-of-bounds comparison mismatch.
+local SENTINEL_KIND = { #a -> -1, #b -> -2 };
 
 /// One ISA-generic micro-operation (register fields are `-1` when unused).
 ///
@@ -142,8 +123,8 @@ mops_eq(xs: [MOp], ys: [MOp]) -> bool = xs.len == ys.len
   && loop k {
     initial .ok = true;
     while k < xs.len && ok;
-    a = xs[k] else #outOfBounds -> mk_mop(INVALID_KIND_A, 0, 0, 0, 0, 0);
-    b = ys[k] else #outOfBounds -> mk_mop(INVALID_KIND_B, 0, 0, 0, 0, 0);
+    a = xs[k] else #outOfBounds -> mk_mop(SENTINEL_KIND[#a], 0, 0, 0, 0, 0);
+    b = ys[k] else #outOfBounds -> mk_mop(SENTINEL_KIND[#b], 0, 0, 0, 0, 0);
     ok' = mop_eq(a, b);
   }.ok;
 
@@ -155,9 +136,9 @@ local push_varint(buf: [int], v: int) -> [int] {
     initial rest = z;
     initial done = false;
     while !done;
-    low = bitAnd(rest, VARINT_DATA_MASK);
-    hi = shr(rest, VARINT_SHIFT_STEP);
-    out' = out.push(if hi == 0 then low else low + VARINT_CONT_BIT);
+    low = bitAnd(rest, MOP_WIRE[#varintData]);
+    hi = shr(rest, MOP_WIRE[#varintShift]);
+    out' = out.push(if hi == 0 then low else low + MOP_WIRE[#varintCont]);
     rest' = hi;
     done' = hi == 0;
   }.out
@@ -173,11 +154,11 @@ local read_varint(buf: [int], off: int) -> VarDec | #certError {
     initial .bad = false;
     while !done && !bad;
     b = buf[pos] else #outOfBounds -> -1;
-    bad' = b < 0 || b > BYTE_MAX || shift > VARINT_MAX_SHIFT || b == 0 && pos > off;
-    acc' = acc + shl(bitAnd(b, VARINT_DATA_MASK), max(shift, 0));
-    shift' = shift + VARINT_SHIFT_STEP;
+    bad' = b < 0 || b > INT_SPEC[#byteMax] || shift > MOP_WIRE[#varintMaxShift] || b == 0 && pos > off;
+    acc' = acc + shl(bitAnd(b, MOP_WIRE[#varintData]), max(shift, 0));
+    shift' = shift + MOP_WIRE[#varintShift];
     pos' = pos + 1;
-    done' = b >= 0 && b < VARINT_CONT_BIT;
+    done' = b >= 0 && b < MOP_WIRE[#varintCont];
   };
   if st.bad { #certError } else {
     z = st.acc;
@@ -208,7 +189,7 @@ mop_encode_into(buf: [int], m: MOp) -> [int] {
 /// [MopDec] or `#certError`.
 mop_decode_at(buf: [int], off: int) -> MopDec | #certError {
   k = buf[off] else #outOfBounds -> -1;
-  if k < 0 || k > MOP_MAX_KIND { #certError } else {
+  if k < 0 || k > MOP_WIRE[#maxKind] { #certError } else {
     match read_varint(buf, off + 1) {
       #certError -> #certError,
       d -> match read_varint(buf, d.next) {
@@ -242,9 +223,10 @@ mop_decode_at(buf: [int], off: int) -> MopDec | #certError {
 /// ## Returns
 /// Canonical certificate bytes.
 cert_encode(ms: [MOp]) -> [int] = loop k {
-  initial .out = push_varint([CERT_MAGIC_Z, CERT_MAGIC_M], ms.len);
+  initial .out = push_varint([MOP_WIRE[#magicZ], MOP_WIRE[#magicM]], ms.len);
   while k < ms.len;
-  m = ms[k] else #outOfBounds -> mk_mop(MOP_GUARD, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0);
+  no_reg = MOP_WIRE[#noReg];
+  m = ms[k] else #outOfBounds -> mk_mop(MOP_KIND[#guard], no_reg, no_reg, no_reg, 0, 0);
   out' = mop_encode_into(out, m);
 }.out;
 
@@ -258,8 +240,8 @@ cert_encode(ms: [MOp]) -> [int] = loop k {
 cert_decode(bytes: [int]) -> [MOp] | #certError {
   m0 = bytes[0] else #outOfBounds -> -1;
   m1 = bytes[1] else #outOfBounds -> -1;
-  if m0 != CERT_MAGIC_Z || m1 != CERT_MAGIC_M { #certError } else {
-    match read_varint(bytes, CERT_HEADER_LEN) {
+  if m0 != MOP_WIRE[#magicZ] || m1 != MOP_WIRE[#magicM] { #certError } else {
+    match read_varint(bytes, MOP_WIRE[#headerLen]) {
       #certError -> #certError,
       cnt -> {
         st = loop {

@@ -9,48 +9,12 @@
 //! forward CFGs. If `ct_check` accepts, two runs from states agreeing on public registers and memory emit
 //! identical `(pc, address)` traces. Pure module (`PortCaps = []`).
 
-import consts.{
-  BRANCH_UNCOND,
-  CT_ALL_TAINT_MASK,
-  CT_DIT_OFF,
-  CT_DIT_ON,
-  CT_ERR_CFG,
-  CT_ERR_HINT_MISMATCH,
-  CT_ERR_VIOLATION,
-  CT_MAX_GPR,
-  CT_OK,
-  CT_STEP_VIOLATION,
-  MOP_NO_REG,
-  SET_REG_ALU_IMM,
-  SET_REG_ALU_REG,
-  SET_REG_CONST,
-  SET_REG_MUL,
-  UNMODELED_VAR_LAT,
-  WORD_BYTES,
-};
+import consts.{BRANCH_OP, CT_SPEC, INT_SPEC, MOP_WIRE, SET_REG_OP, UNMODELED_OP};
 
-import mop.{
-  MOP_BRANCH,
-  MOP_FLAGS,
-  MOP_GUARD,
-  MOP_ITE,
-  MOP_LOAD,
-  MOP_SET_REG,
-  MOP_STORE,
-  MOP_SYS,
-  MOP_UNMODELED,
-  MOp,
-  SYS_CALL,
-  SYS_DIT,
-  SYS_RET,
-  mk_mop,
-};
+import mop.{MOP_KIND, MOp, SYS_FLAG, mk_mop};
 
-/// Taint-mask bit holding the flags taint.
-CT_FLAGS_BIT = 32;
-
-/// Taint-mask bit holding the (summarized) memory taint.
-CT_MEM_BIT = 33;
+/// Internal per-PC constant-time status discriminant.
+local type CtStatus = #ok | #ctViolation | #cfgError | #hintMismatch;
 
 /// Untrusted per-PC constant-time hints.
 ///
@@ -76,53 +40,57 @@ struct CtReport { mops: int, secret_selects: int, dit_ops: int }
 struct RunOut { trace: [int], regs: [int], trapped: bool }
 
 /// Returns `true` iff taint bit [r] is set in [mask].
-local is_sec(mask: int, r: int) -> bool = r >= 0 && r <= CT_MEM_BIT && bitAnd(shr(mask, r), 1) == 1;
+local is_sec(mask: int, r: int) -> bool = r >= 0 && r <= CT_SPEC[#memBit] && bitAnd(shr(mask, r), 1) == 1;
 
 /// Sets taint bit [r] of [mask] to [t] (registers outside `0..=33` are ignored).
-local set_sec(mask: int, r: int, t: bool) -> int = if r < 0 || r > CT_MEM_BIT then mask else if t then bitOr(
-  mask,
-  shl(1, r),
-) else mask - bitAnd(mask, shl(1, r));
+local set_sec(mask: int, r: int, t: bool) -> int = if r < 0
+  || r > CT_SPEC[#memBit] then mask else if t then bitOr(mask, shl(1, r)) else mask - bitAnd(mask, shl(1, r));
 
 /// Returns `true` iff [r] is a valid GPR index (`0..=31`) or unused (`-1`).
-local gpr_ok(r: int) -> bool = r >= MOP_NO_REG && r <= CT_MAX_GPR;
+local gpr_ok(r: int) -> bool = r >= MOP_WIRE[#noReg] && r <= CT_SPEC[#maxGpr];
 
 /// Taint transfer and local CT rule check of [m]; returns the post mask or `-1` on a violation.
 local ct_step(m: MOp, mask: int, dit: int) -> int {
-  if !gpr_ok(m.dst) || !gpr_ok(m.src1) || !gpr_ok(m.src2) { CT_STEP_VIOLATION } else {
+  viol = CT_SPEC[#stepViolation];
+  if !gpr_ok(m.dst) || !gpr_ok(m.src1) || !gpr_ok(m.src2) { viol } else {
     s1 = is_sec(mask, m.src1);
     s2 = is_sec(mask, m.src2);
     k = m.kind;
-    if k == MOP_SET_REG {
-      t = if m.flag == SET_REG_CONST then false else s1 || m.flag != SET_REG_ALU_IMM && s2;
-      if m.flag == SET_REG_MUL && t && dit != CT_DIT_ON then CT_STEP_VIOLATION else set_sec(mask, m.dst, t)
-    } else if k == MOP_LOAD {
-      if s1 then CT_STEP_VIOLATION else set_sec(mask, m.dst, is_sec(mask, CT_MEM_BIT))
-    } else if k == MOP_STORE {
-      if s1 then CT_STEP_VIOLATION else set_sec(mask, CT_MEM_BIT, is_sec(mask, CT_MEM_BIT) || s2)
-    } else if k == MOP_FLAGS { set_sec(mask, CT_FLAGS_BIT, s1 || s2) } else if k == MOP_BRANCH {
-      if m.flag != BRANCH_UNCOND && is_sec(mask, CT_FLAGS_BIT) then CT_STEP_VIOLATION else mask
-    } else if k == MOP_UNMODELED {
-      if m.flag == UNMODELED_VAR_LAT && s2 && dit != CT_DIT_ON then CT_STEP_VIOLATION else set_sec(
+    if k == MOP_KIND[#setReg] {
+      t = if m.flag == SET_REG_OP[#const] then false else s1 || m.flag != SET_REG_OP[#aluImm] && s2;
+      if m.flag == SET_REG_OP[#mul] && t && dit != CT_SPEC[#ditOn] then viol else set_sec(mask, m.dst, t)
+    } else if k == MOP_KIND[#load] {
+      if s1 then viol else set_sec(mask, m.dst, is_sec(mask, CT_SPEC[#memBit]))
+    } else if k == MOP_KIND[#store] {
+      if s1 then viol else set_sec(mask, CT_SPEC[#memBit], is_sec(mask, CT_SPEC[#memBit]) || s2)
+    } else if k == MOP_KIND[#flags] { set_sec(mask, CT_SPEC[#flagsBit], s1 || s2) } else if k
+      == MOP_KIND[#branch] {
+      if m.flag != BRANCH_OP[#uncond] && is_sec(mask, CT_SPEC[#flagsBit]) then viol else mask
+    } else if k == MOP_KIND[#unmodeled] {
+      if m.flag == UNMODELED_OP[#varLat] && s2 && dit != CT_SPEC[#ditOn] then viol else set_sec(
         mask,
         m.dst,
         s1 || s2,
       )
-    } else if k == MOP_ITE { set_sec(mask, m.dst, is_sec(mask, CT_FLAGS_BIT) || s1 || s2) } else if k
-      == MOP_SYS
-      && m.flag == SYS_CALL { set_sec(mask, m.dst, bitAnd(mask, CT_ALL_TAINT_MASK) != 0) } else { mask }
+    } else if k == MOP_KIND[#ite] {
+      set_sec(mask, m.dst, is_sec(mask, CT_SPEC[#flagsBit]) || s1 || s2)
+    } else if k == MOP_KIND[#sys] && m.flag == SYS_FLAG[#call] {
+      set_sec(mask, m.dst, bitAnd(mask, CT_SPEC[#allTaintMask]) != 0)
+    } else { mask }
   }
 }
 
-/// DIT/DOIT must-be-on state after [m] (`SYS_DIT` sets it; calls conservatively clear it).
-local dit_post(m: MOp, dit: int) -> int = if m.kind == MOP_SYS && m.flag == SYS_DIT { m.imm } else if m.kind
-  == MOP_SYS
-  && m.flag == SYS_CALL { CT_DIT_OFF } else { dit };
+/// DIT/DOIT must-be-on state after [m] (`SYS_FLAG[#dit]` sets it; calls conservatively clear it).
+local dit_post(m: MOp, dit: int) -> int = if m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#dit] {
+  m.imm
+} else if m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#call] { CT_SPEC[#ditOff] } else { dit };
 
 /// Successor micro-op indices of [m] at [pc].
-local ct_successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_BRANCH {
-  if m.flag != BRANCH_UNCOND then [pc + 1, m.imm] else [m.imm]
-} else if m.kind == MOP_GUARD || m.kind == MOP_SYS && m.flag == SYS_RET { [] } else { [pc + 1] };
+local ct_successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_KIND[#branch] {
+  if m.flag != BRANCH_OP[#uncond] then [pc + 1, m.imm] else [m.imm]
+} else if m.kind == MOP_KIND[#guard] || m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#ret] { [] } else {
+  [pc + 1]
+};
 
 /// Untrusted hint producer for forward CFGs: joins taint and meets DIT along forward edges in $O(n)$.
 ///
@@ -134,16 +102,19 @@ local ct_successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_BRANCH {
 /// Candidate [CtHints] (re-validated by [ct_check]; back edges are rejected there).
 ct_infer_hints(prog: [MOp], entry_secret: int) -> CtHints {
   n = prog.len;
+  nr = MOP_WIRE[#noReg];
+  dit_off = CT_SPEC[#ditOff];
+  dit_on = CT_SPEC[#ditOn];
   if n == 0 { CtHints(sec_in: [], dit_in: []) } else {
     st = loop pc {
       initial .sec: [int] = [entry_secret];
-      initial .dit: [int] = [CT_DIT_OFF];
+      initial .dit: [int] = [dit_off];
       initial acc_sec: Map(int, int) = Map();
       initial acc_dit: Map(int, int) = Map();
       while pc < n;
       cur_s = if pc == 0 { entry_secret } else { acc_sec.get(pc) else #notFound -> 0 };
-      cur_d = if pc == 0 { CT_DIT_OFF } else { acc_dit.get(pc) else #notFound -> CT_DIT_ON };
-      m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0);
+      cur_d = if pc == 0 { dit_off } else { acc_dit.get(pc) else #notFound -> dit_on };
+      m = prog[pc] else #outOfBounds -> mk_mop(MOP_KIND[#guard], nr, nr, nr, 0, 0);
       post = ct_step(m, cur_s, cur_d);
       dp = dit_post(m, cur_d);
       succ = ct_successors(m, pc);
@@ -153,7 +124,7 @@ ct_infer_hints(prog: [MOp], entry_secret: int) -> CtHints {
         while k < succ.len;
         s = succ[k] else #outOfBounds -> -1;
         ms' = ms.set(s, bitOr(ms.get(s) else #notFound -> 0, if post < 0 then 0 else post));
-        md' = md.set(s, bitAnd(md.get(s) else #notFound -> CT_DIT_ON, dp));
+        md' = md.set(s, bitAnd(md.get(s) else #notFound -> dit_on, dp));
       };
       sec' = if pc == 0 then sec else sec.push(cur_s);
       dit' = if pc == 0 then dit else dit.push(cur_d);
@@ -179,48 +150,56 @@ ct_check(prog: [MOp], hints: CtHints, entry_secret: int) -> CtReport
   | #cfgError
   | #hintMismatch {
   n = prog.len;
+  nr = MOP_WIRE[#noReg];
+  dit_off = CT_SPEC[#ditOff];
+  dit_on = CT_SPEC[#ditOn];
   s0 = hints.sec_in[0] else #outOfBounds -> 0;
-  d0 = hints.dit_in[0] else #outOfBounds -> CT_DIT_ON;
+  d0 = hints.dit_in[0] else #outOfBounds -> dit_on;
   hints_bad = hints.sec_in.len != n
     || hints.dit_in.len != n
     || entry_secret < 0
     || bitAnd(s0, entry_secret) != entry_secret
-    || d0 != CT_DIT_OFF
+    || d0 != dit_off
     || loop k {
       initial .bad = false;
       while k < n && !bad;
       sk = hints.sec_in[k] else #outOfBounds -> -1;
       dk = hints.dit_in[k] else #outOfBounds -> -1;
-      bad' = sk < 0 || dk != CT_DIT_OFF && dk != CT_DIT_ON;
+      bad' = sk < 0 || dk != dit_off && dk != dit_on;
     }.bad;
   if hints_bad { #hintError } else {
     st = loop pc {
-      initial .code = CT_OK;
+      initial .code: CtStatus = #ok;
       initial .sel = 0;
       initial .dops = 0;
-      while pc < n && code == CT_OK;
-      m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0);
+      while pc < n && code == #ok;
+      m = prog[pc] else #outOfBounds -> mk_mop(MOP_KIND[#guard], nr, nr, nr, 0, 0);
       cur_s = hints.sec_in[pc] else #outOfBounds -> 0;
-      cur_d = hints.dit_in[pc] else #outOfBounds -> CT_DIT_OFF;
+      cur_d = hints.dit_in[pc] else #outOfBounds -> dit_off;
       post = ct_step(m, cur_s, cur_d);
       dp = dit_post(m, cur_d);
       succ = ct_successors(m, pc);
       bad = loop k {
-        initial .c = CT_OK;
-        while k < succ.len && c == CT_OK;
+        initial .c: CtStatus = #ok;
+        while k < succ.len && c == #ok;
         s = succ[k] else #outOfBounds -> -1;
         ss = hints.sec_in[s] else #outOfBounds -> -1;
-        sd = hints.dit_in[s] else #outOfBounds -> CT_DIT_ON;
-        c' = if s < 0 || s >= n then CT_ERR_CFG else if bitAnd(post, ss) != post
-          || sd == CT_DIT_ON && dp != CT_DIT_ON then CT_ERR_HINT_MISMATCH else CT_OK;
+        sd = hints.dit_in[s] else #outOfBounds -> dit_on;
+        c' = if s < 0 || s >= n then #cfgError else if bitAnd(post, ss) != post
+          || sd == dit_on && dp != dit_on then #hintMismatch else #ok;
       }.c;
-      call_bad = m.kind == MOP_SYS && m.flag == SYS_CALL && (m.imm < 0 || m.imm >= n);
-      code' = if post < 0 then CT_ERR_VIOLATION else if call_bad then CT_ERR_CFG else bad;
-      sel' = sel + (if m.kind == MOP_ITE && is_sec(cur_s, CT_FLAGS_BIT) then 1 else 0);
-      dops' = dops + (if cur_d == CT_DIT_ON && m.kind == MOP_SET_REG && m.flag == SET_REG_MUL then 1 else 0);
+      call_bad = m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#call] && (m.imm < 0 || m.imm >= n);
+      code' = if post < 0 then #ctViolation else if call_bad then #cfgError else bad;
+      sel' = sel + (if m.kind == MOP_KIND[#ite] && is_sec(cur_s, CT_SPEC[#flagsBit]) then 1 else 0);
+      dops' = dops
+        + (if cur_d == dit_on && m.kind == MOP_KIND[#setReg] && m.flag == SET_REG_OP[#mul] then 1 else 0);
     };
-    if st.code == CT_OK { CtReport(mops: n, secret_selects: st.sel, dit_ops: st.dops) } else if st.code
-      == CT_ERR_VIOLATION { #ctViolation } else if st.code == CT_ERR_CFG { #cfgError } else { #hintMismatch }
+    match st.code {
+      #ok -> CtReport(mops: n, secret_selects: st.sel, dit_ops: st.dops),
+      #ctViolation -> #ctViolation,
+      #cfgError -> #cfgError,
+      #hintMismatch -> #hintMismatch,
+    }
   }
 }
 
@@ -243,6 +222,8 @@ local set_reg(regs: [int], r: int, v: int) -> [int] = if r >= 0 && r < regs.len 
 /// ## Returns
 /// [RunOut] with the observation trace.
 mop_run(prog: [MOp], regs0: [int], mem0: [int], fuel: int) -> RunOut {
+  nr = MOP_WIRE[#noReg];
+  wb = INT_SPEC[#wordBytes];
   st = loop {
     initial pc = 0;
     initial steps = 0;
@@ -253,29 +234,35 @@ mop_run(prog: [MOp], regs0: [int], mem0: [int], fuel: int) -> RunOut {
     initial .trapped = false;
     initial done = false;
     while !done && steps < fuel && pc >= 0 && pc < prog.len;
-    m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0);
+    m = prog[pc] else #outOfBounds -> mk_mop(MOP_KIND[#guard], nr, nr, nr, 0, 0);
     a = reg(regs, m.src1);
     b = reg(regs, m.src2);
     addr = a + m.imm;
-    widx = addr div WORD_BYTES;
-    is_mem = m.kind == MOP_LOAD || m.kind == MOP_STORE;
-    bad_mem = is_mem && (addr mod WORD_BYTES != 0 || widx < 0 || widx >= mem.len);
+    widx = addr div wb;
+    is_mem = m.kind == MOP_KIND[#load] || m.kind == MOP_KIND[#store];
+    bad_mem = is_mem && (addr mod wb != 0 || widx < 0 || widx >= mem.len);
     t0 = trace.push(pc);
     trace' = if is_mem then t0.push(-1 - addr) else t0;
-    val = if m.kind == MOP_SET_REG {
-      if m.flag == SET_REG_CONST then m.imm else if m.flag == SET_REG_ALU_REG then a
-        + shl(b, max(m.imm, 0)) else if m.flag == SET_REG_MUL then a * b else a + m.imm
-    } else if m.kind == MOP_LOAD { mem[widx] else #outOfBounds -> 0 } else if m.kind == MOP_ITE {
-      if flag then a else b
-    } else if m.kind == MOP_UNMODELED { bitXor(a, b) } else { 0 };
-    writes = m.kind == MOP_SET_REG || m.kind == MOP_LOAD || m.kind == MOP_ITE || m.kind == MOP_UNMODELED;
-    regs' = if bad_mem { regs } else if writes { set_reg(regs, m.dst, val) } else if m.kind == MOP_SYS
-      && m.flag == SYS_CALL { set_reg(regs, m.dst, 0) } else { regs };
-    mem' = if m.kind == MOP_STORE && !bad_mem { mem.set(widx, b) else #outOfBounds -> mem } else { mem };
-    flag' = if m.kind == MOP_FLAGS then a < b else flag;
-    trapped' = bad_mem || m.kind == MOP_GUARD;
-    done' = bad_mem || m.kind == MOP_GUARD || m.kind == MOP_SYS && m.flag == SYS_RET;
-    pc' = if m.kind == MOP_BRANCH && (m.flag == BRANCH_UNCOND || flag) then m.imm else pc + 1;
+    val = if m.kind == MOP_KIND[#setReg] {
+      if m.flag == SET_REG_OP[#const] then m.imm else if m.flag == SET_REG_OP[#aluReg] then a
+        + shl(b, max(m.imm, 0)) else if m.flag == SET_REG_OP[#mul] then a * b else a + m.imm
+    } else if m.kind == MOP_KIND[#load] { mem[widx] else #outOfBounds -> 0 } else if m.kind
+      == MOP_KIND[#ite] { if flag then a else b } else if m.kind == MOP_KIND[#unmodeled] {
+      bitXor(a, b)
+    } else { 0 };
+    writes = m.kind == MOP_KIND[#setReg]
+      || m.kind == MOP_KIND[#load]
+      || m.kind == MOP_KIND[#ite]
+      || m.kind == MOP_KIND[#unmodeled];
+    regs' = if bad_mem { regs } else if writes { set_reg(regs, m.dst, val) } else if m.kind == MOP_KIND[#sys]
+      && m.flag == SYS_FLAG[#call] { set_reg(regs, m.dst, 0) } else { regs };
+    mem' = if m.kind == MOP_KIND[#store] && !bad_mem { mem.set(widx, b) else #outOfBounds -> mem } else {
+      mem
+    };
+    flag' = if m.kind == MOP_KIND[#flags] then a < b else flag;
+    trapped' = bad_mem || m.kind == MOP_KIND[#guard];
+    done' = bad_mem || m.kind == MOP_KIND[#guard] || m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#ret];
+    pc' = if m.kind == MOP_KIND[#branch] && (m.flag == BRANCH_OP[#uncond] || flag) then m.imm else pc + 1;
     steps' = steps + 1;
   };
   RunOut(trace: st.trace, regs: st.regs, trapped: st.trapped)

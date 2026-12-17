@@ -6,11 +6,11 @@
 //! `cert_lower_x64 + ct_infer_hints + ct_check`, and `cert_encode + cert_decode`) with zero setup/teardown
 //! noise. Pure module (`PortCaps = []`).
 
-import a64.{A64_LDR, A64_RET, A64_STR, a64_encode, a64_inst};
+import a64.{a64_encode, a64_inst};
 
 import check.{MopHints, PtrFact, mop_check};
 
-import consts.{MOP_KIND_COUNT, MOP_NO_REG, WORD_BYTES};
+import consts.{INT_SPEC, MOP_WIRE};
 
 import ct.{ct_check, ct_infer_hints};
 
@@ -18,37 +18,28 @@ import mop.{MOp, cert_decode, cert_encode, mk_mop, mops_eq};
 
 import pipeline.{cert_lower_a64, cert_lower_x64};
 
-import x64.{X64_CMOVCC, X64_CMP_RR, X64_LOAD, X64_RET, X64_STORE, x64_encode_into, x64_inst};
+import x64.{x64_encode_into, x64_inst};
 
-/// Benchmark region byte length (`8 * WORD_BYTES = 64`).
-local BENCH_REGION_LEN = 64;
+/// Benchmark region geometry, secret mask, condition code, and digest scaling factors.
+local BENCH = {
+  #regionLen -> 64,
+  #a64Slots -> 8,
+  #x64Slots -> 7,
+  #x64CcL -> 12,
+  #secretReg1 -> 2,
+  #a64DigestScale -> 100000,
+  #x64DigestScale -> 10000,
+};
 
-/// Number of 8-byte slots in the A64 memory-safety benchmark region.
-local BENCH_A64_SLOTS = 8;
-
-/// Number of base 8-byte slots in the x64 CT benchmark (`off + WORD_BYTES` stays within 64 bytes).
-local BENCH_X64_SLOTS = 7;
-
-/// x86-64 `CMOVL` condition code (`12`) used in the `@cryptosafe` block benchmark.
-local BENCH_X64_CC_L = 12;
-
-/// Entry secret taint mask marking register `1` (`rcx`) as `#secret`.
-local BENCH_SECRET_REG1_MASK = 2;
-
-/// Digest multiplier for `mv_bench_run_a64_check`.
-local BENCH_A64_DIGEST_SCALE = 100000;
-
-/// Digest multiplier for `mv_bench_run_x64_ct`.
-local BENCH_X64_DIGEST_SCALE = 10000;
-
-/// Knuth multiplicative hash constant for deterministic certificate benchmark immediates.
-local BENCH_CERT_HASH_MULT = 2654435761;
-
-/// Prime modulus for deterministic certificate benchmark immediates.
-local BENCH_CERT_IMM_MOD = 2000003;
-
-/// Centering offset for signed certificate benchmark immediates.
-local BENCH_CERT_IMM_BIAS = 1000001;
+/// Deterministic certificate benchmark generator parameters.
+local BENCH_CERT = {
+  #hashMult -> 2654435761,
+  #immMod -> 2000003,
+  #immBias -> 1000001,
+  #dstMod -> 31,
+  #src2Mod -> 29,
+  #flagMod -> 6,
+};
 
 /// Pre-built AArch64 `.text` word buffer and matching untrusted [MopHints] for memory-safety scaling.
 ///
@@ -66,21 +57,22 @@ struct BenchA64Case { words: [int], hints: MopHints }
 /// Populated [BenchA64Case] ready for [mv_bench_run_a64_check].
 mv_bench_build_a64_check(n: int) -> BenchA64Case {
   count = max(n, 2);
+  wb = INT_SPEC[#wordBytes];
   st = loop i {
     initial .words: [int] = [];
     initial .facts: [PtrFact] = [];
     initial .live: [int] = [];
     while i < count;
     is_last = i + 1 == count;
-    off = i mod BENCH_A64_SLOTS * WORD_BYTES;
-    inst = if is_last then a64_inst(A64_RET, 0, 0, 0, 0, 0) else if i mod 2 == 0 then a64_inst(
-      A64_LDR,
+    off = i mod BENCH[#a64Slots] * wb;
+    inst = if is_last then a64_inst(#ret, 0, 0, 0, 0, 0) else if i mod 2 == 0 then a64_inst(
+      #ldr,
       1,
       0,
       0,
       off,
       0,
-    ) else a64_inst(A64_STR, 1, 0, 0, off, 0);
+    ) else a64_inst(#str, 1, 0, 0, off, 0);
     w = match a64_encode(inst) { #invalidInst -> -1, v -> v };
     words' = words.push(w);
     facts' = if is_last then facts else facts.push(
@@ -90,7 +82,7 @@ mv_bench_build_a64_check(n: int) -> BenchA64Case {
   };
   BenchA64Case(
     words: st.words,
-    hints: MopHints(region_lens: [BENCH_REGION_LEN], facts: st.facts, live: st.live, callee_saved: 0),
+    hints: MopHints(region_lens: [BENCH[#regionLen]], facts: st.facts, live: st.live, callee_saved: 0),
   )
 }
 
@@ -110,7 +102,7 @@ mv_bench_run_a64_check(c: BenchA64Case) -> int = match cert_lower_a64(c.words) {
     #alignFault -> -1,
     #cfgError -> -1,
     #hintMismatch -> -1,
-    r -> r.accesses * BENCH_A64_DIGEST_SCALE + r.edges,
+    r -> r.accesses * BENCH[#a64DigestScale] + r.edges,
   },
 };
 
@@ -124,18 +116,18 @@ mv_bench_run_a64_check(c: BenchA64Case) -> int = match cert_lower_a64(c.words) {
 /// Linked x86-64 machine-code byte buffer ready for [mv_bench_run_x64_ct].
 mv_bench_build_x64_ct(blocks: int) -> [int] {
   count = max(blocks, 1);
+  wb = INT_SPEC[#wordBytes];
   empty: [int] = [];
   body = loop i {
     initial .buf: [int] = [];
     while i < count;
-    off = i mod BENCH_X64_SLOTS * WORD_BYTES;
-    b0 = x64_encode_into(buf, x64_inst(X64_LOAD, 3, 0, 0, 0, off, 0)) else #invalidInst -> empty;
-    b1 = x64_encode_into(b0, x64_inst(X64_CMP_RR, 1, 5, 0, 0, 0, 0)) else #invalidInst -> empty;
-    b2 = x64_encode_into(b1, x64_inst(X64_CMOVCC, 6, 1, 0, 0, 0, BENCH_X64_CC_L)) else #invalidInst -> empty;
-    buf' = x64_encode_into(b2, x64_inst(X64_STORE, 6, 0, 0, 0, off + WORD_BYTES, 0))
-      else #invalidInst -> empty;
+    off = i mod BENCH[#x64Slots] * wb;
+    b0 = x64_encode_into(buf, x64_inst(#load, 3, 0, 0, 0, off, 0)) else #invalidInst -> empty;
+    b1 = x64_encode_into(b0, x64_inst(#cmpRr, 1, 5, 0, 0, 0, 0)) else #invalidInst -> empty;
+    b2 = x64_encode_into(b1, x64_inst(#cmovcc, 6, 1, 0, 0, 0, BENCH[#x64CcL])) else #invalidInst -> empty;
+    buf' = x64_encode_into(b2, x64_inst(#store, 6, 0, 0, 0, off + wb, 0)) else #invalidInst -> empty;
   }.buf;
-  x64_encode_into(body, x64_inst(X64_RET, 0, 0, 0, 0, 0, 0)) else #invalidInst -> empty
+  x64_encode_into(body, x64_inst(#ret, 0, 0, 0, 0, 0, 0)) else #invalidInst -> empty
 }
 
 /// Runs `cert_lower_x64` + `ct_infer_hints` + `ct_check` on a pre-built x86-64 byte stream (`O(n log n)`).
@@ -148,13 +140,14 @@ mv_bench_build_x64_ct(blocks: int) -> [int] {
 mv_bench_run_x64_ct(code: [int]) -> int = match cert_lower_x64(code) {
   #decodeError -> -1,
   prog -> {
-    h = ct_infer_hints(prog, BENCH_SECRET_REG1_MASK);
-    match ct_check(prog, h, BENCH_SECRET_REG1_MASK) {
+    sec = BENCH[#secretReg1];
+    h = ct_infer_hints(prog, sec);
+    match ct_check(prog, h, sec) {
       #hintError -> -1,
       #ctViolation -> -1,
       #cfgError -> -1,
       #hintMismatch -> -1,
-      r -> r.mops * BENCH_X64_DIGEST_SCALE + r.secret_selects,
+      r -> r.mops * BENCH[#x64DigestScale] + r.secret_selects,
     }
   },
 };
@@ -169,8 +162,17 @@ mv_bench_run_x64_ct(code: [int]) -> int = match cert_lower_x64(code) {
 mv_bench_build_cert(n: int) -> [MOp] = loop i {
   initial .out: [MOp] = [];
   while i < n;
-  imm = i * BENCH_CERT_HASH_MULT mod BENCH_CERT_IMM_MOD - BENCH_CERT_IMM_BIAS;
-  out' = out.push(mk_mop(i mod MOP_KIND_COUNT, i mod 31, MOP_NO_REG, i mod 29, imm, i mod 6));
+  imm = i * BENCH_CERT[#hashMult] mod BENCH_CERT[#immMod] - BENCH_CERT[#immBias];
+  out' = out.push(
+    mk_mop(
+      i mod MOP_WIRE[#kindCount],
+      i mod BENCH_CERT[#dstMod],
+      MOP_WIRE[#noReg],
+      i mod BENCH_CERT[#src2Mod],
+      imm,
+      i mod BENCH_CERT[#flagMod],
+    ),
+  );
 }.out;
 
 /// Runs canonical `cert_encode` + `cert_decode` + equality check on pre-built micro-ops (`O(n)`).

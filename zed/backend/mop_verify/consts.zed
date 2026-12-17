@@ -1,478 +1,175 @@
-//! Canonical micro-op sub-tags, certificate wire-format constants, memory-safety / constant-time checker
-//! status codes, and AArch64 / x86-64 encoding constants for `zed/backend/mop_verify/` (`PortCaps = []`).
-
-// --- 1. `MOp` Sub-Tags, Sentinels, and Certificate Wire Format ---
-
-/// Sentinel register index when a `MOp` operand slot is unused.
-MOP_NO_REG = -1;
-
-/// Highest valid `MOp` kind ID (`MOP_ITE`).
-MOP_MAX_KIND = 8;
-
-/// Total number of `MOp` kinds (`0..=8`).
-MOP_KIND_COUNT = 9;
-
-/// `MOP_SET_REG` flag: ALU with immediate (`dst = src1 + imm`).
-SET_REG_ALU_IMM = 0;
-
-/// `MOP_SET_REG` flag: constant load (`dst = imm`).
-SET_REG_CONST = 1;
-
-/// `MOP_SET_REG` flag: shifted register ALU (`dst = src1 + (src2 << imm)`).
-SET_REG_ALU_REG = 2;
-
-/// `MOP_SET_REG` flag: variable-latency multiply (`dst = src1 * src2`).
-SET_REG_MUL = 3;
-
-/// `MOP_FLAGS` flag: comparison (`cmp`).
-FLAGS_CMP = 0;
-
-/// `MOP_FLAGS` flag: arithmetic flag update (`add`).
-FLAGS_ADD = 1;
-
-/// `MOP_BRANCH` flag: unconditional branch.
-BRANCH_UNCOND = 0;
-
-/// `MOP_BRANCH` flag: conditional branch on flags.
-BRANCH_COND = 1;
-
-/// `MOP_UNMODELED` flag: fixed-latency opaque register op.
-UNMODELED_FIXED_LAT = 0;
-
-/// `MOP_UNMODELED` flag: variable-latency opaque register op requiring DIT on secret `src2`.
-UNMODELED_VAR_LAT = 1;
-
-/// Certificate magic byte 0 (`'Z'`, `0x5A`).
-CERT_MAGIC_Z = 0x5A;
-
-/// Certificate magic byte 1 (`'M'`, `0x4D`).
-CERT_MAGIC_M = 0x4D;
-
-/// Byte length of the certificate magic header.
-CERT_HEADER_LEN = 2;
-
-/// LEB128 low 7-bit data mask (`0x7F`).
-VARINT_DATA_MASK = 0x7F;
-
-/// LEB128 continuation bit (`0x80`).
-VARINT_CONT_BIT = 0x80;
-
-/// LEB128 bit shift per payload byte.
-VARINT_SHIFT_STEP = 7;
-
-/// Maximum LEB128 bit shift accepted before rejecting overlong varints.
-VARINT_MAX_SHIFT = 70;
-
-/// Maximum unsigned byte value (`0xFF`).
-BYTE_MAX = 0xFF;
-
-/// Unsigned byte modulus (`2^8`).
-BYTE_MOD = 256;
-
-/// Signed 8-bit sign-bit threshold (`2^7`).
-BYTE_SIGN_BIT = 128;
-
-/// Bits per byte.
-BITS_PER_BYTE = 8;
-
-/// Native 64-bit word width and alignment in bytes.
-WORD_BYTES = 8;
-
-/// Maximum unsigned 32-bit value (`0xFFFF_FFFF`).
-U32_MAX = 0xFFFF_FFFF;
-
-/// Unsigned 32-bit modulus (`2^32`).
-U32_MOD = 0x1_0000_0000;
-
-/// Minimum signed 32-bit integer (`-2^31`).
-I32_MIN = -2147483648;
-
-/// Maximum signed 32-bit integer (`2^31 - 1`).
-I32_MAX = 2147483647;
-
-/// Signed 32-bit sign-bit threshold (`2^31`).
-I32_SIGN_BIT = 0x8000_0000;
-
-/// Minimum signed 8-bit integer (`-128`).
-I8_MIN = -128;
-
-/// Maximum signed 8-bit integer (`127`).
-I8_MAX = 127;
-
-// --- 2. Memory-Safety & Constant-Time Checker Constants ---
-
-/// Maximum register index accepted by the memory-safety checker (`0..=63`).
-CHECK_MAX_REG = 63;
-
-/// Maximum live-region count representable in a non-negative 64-bit signed bitmask (`0..=61`).
-CHECK_MAX_REGIONS = 62;
-
-/// Stride used to pack `(pc, reg)` keys (`64`).
-CHECK_REG_STRIDE = 64;
-
-/// Memory-safety checker internal status: accepted.
-CHK_OK = 0;
-
-/// Memory-safety checker internal status: `#boundsFault`.
-CHK_BOUNDS = 1;
-
-/// Memory-safety checker internal status: `#uafFault`.
-CHK_UAF = 2;
-
-/// Memory-safety checker internal status: `#alignFault`.
-CHK_ALIGN = 3;
-
-/// Memory-safety checker internal status: `#cfgError`.
-CHK_CFG = 4;
-
-/// Memory-safety checker internal status: `#hintMismatch`.
-CHK_HINT_MISMATCH = 5;
-
-/// Highest GPR index tracked by the constant-time checker (`0..=31`).
-CT_MAX_GPR = 31;
-
-/// Bitmask covering all 34 constant-time taint bits (`0..=33`).
-CT_ALL_TAINT_MASK = 0x3_FFFF_FFFF;
-
-/// DIT/DOIT mode disabled state.
-CT_DIT_OFF = 0;
-
-/// DIT/DOIT mode enabled state.
-CT_DIT_ON = 1;
-
-/// Sentinel returned by `ct_step` on a local constant-time rule violation.
-CT_STEP_VIOLATION = -1;
-
-/// Constant-time checker internal status: accepted.
-CT_OK = 0;
-
-/// Constant-time checker internal status: `#ctViolation`.
-CT_ERR_VIOLATION = 2;
-
-/// Constant-time checker internal status: `#cfgError`.
-CT_ERR_CFG = 3;
-
-/// Constant-time checker internal status: `#hintMismatch`.
-CT_ERR_HINT_MISMATCH = 4;
-
-// --- 3. AArch64 (`a64.zed`) Encoding & Decoding Constants ---
-
-/// Highest general-purpose register accepted by the canonical A64 subset (`X0..=X30`).
-A64_MAX_GPR = 30;
-
-/// A64 architectural register `X0` (return-value register).
-A64_REG_X0 = 0;
-
-/// A64 architectural link register `X30`.
-A64_REG_LR = 30;
-
-/// A64 architectural zero / stack-pointer encoding (`31`).
-A64_REG_XZR = 31;
-
-/// 5-bit A64 register field mask (`0x1F`).
-A64_REG_MASK = 0x1F;
-
-/// Bit shift of `Rn` / `imm16` / `imm19` fields (`5`).
-A64_RN_SHIFT = 5;
-
-/// Bit shift of `imm12` / `imm6` / `Ra` fields (`10`).
-A64_IMM_SHIFT = 10;
-
-/// Bit shift of `CSEL` condition field (`12`).
-A64_COND_SHIFT = 12;
-
-/// Bit shift of `Rm` field (`16`).
-A64_RM_SHIFT = 16;
-
-/// Bit shift of top 10 opcode bits (`22`).
-A64_HI10_SHIFT = 22;
-
-/// Bit shift of top 6 opcode bits (`26`).
-A64_TOP6_SHIFT = 26;
-
-/// Bit shift of `MSR DIT` immediate bit (`8`).
-A64_DIT_SHIFT = 8;
-
-/// Maximum 12-bit unsigned immediate (`4095`).
-A64_IMM12_MAX = 0xFFF;
-
-/// Maximum 6-bit shift immediate (`63`).
-A64_SHIFT6_MAX = 63;
-
-/// Maximum 64-bit scaled unsigned offset for `LDR`/`STR` (`4095 * 8`).
-A64_LDR_OFF_MAX = 32760;
-
-/// Alignment mask for 8-byte `LDR`/`STR` offsets (`7`).
-A64_LDR_ALIGN_MASK = 7;
-
-/// Maximum valid condition code (`0..=13`, excluding `AL`/`NV`).
-A64_COND_MAX = 13;
-
-/// 4-bit condition-code mask (`0xF`).
-A64_COND_MASK = 0xF;
-
-/// Bit width of signed `B.cond` word offset (`19`).
-A64_IMM19_BITS = 19;
-
-/// Minimum signed 19-bit word offset (`-2^18`).
-A64_IMM19_MIN = -262144;
-
-/// Exclusive upper bound of signed 19-bit word offset (`2^18`).
-A64_IMM19_LIMIT = 262144;
-
-/// 19-bit field mask (`0x7_FFFF`).
-A64_IMM19_MASK = 0x7_FFFF;
-
-/// Bit width of signed `B`/`BL` word offset (`26`).
-A64_IMM26_BITS = 26;
-
-/// Minimum signed 26-bit word offset (`-2^25`).
-A64_IMM26_MIN = -33554432;
-
-/// Exclusive upper bound of signed 26-bit word offset (`2^25`).
-A64_IMM26_LIMIT = 33554432;
-
-/// 26-bit field mask (`0x3FF_FFFF`).
-A64_IMM26_MASK = 0x3FF_FFFF;
-
-/// Maximum 16-bit unsigned immediate (`0xFFFF`).
-A64_IMM16_MAX = 0xFFFF;
-
-/// Fixed A64 base word for `ADD Xd, Xn, #imm12`.
-A64_BASE_ADD_IMM = 0x9100_0000;
-
-/// Fixed A64 base word for `SUB Xd, Xn, #imm12`.
-A64_BASE_SUB_IMM = 0xD100_0000;
-
-/// Top-10 opcode bits for `ADD Xd, Xn, #imm12`.
-A64_HI10_ADD_IMM = 0x244;
-
-/// Top-10 opcode bits for `SUB Xd, Xn, #imm12`.
-A64_HI10_SUB_IMM = 0x344;
-
-/// Fixed A64 base word for `ADD Xd, Xn, Xm, LSL #imm6`.
-A64_BASE_ADD_LSL = 0x8B00_0000;
-
-/// Fixed A64 decode mask for `ADD Xd, Xn, Xm, LSL #imm6` and `MOVZ`.
-A64_MASK_TOP11 = 0xFFE0_0000;
-
-/// Fixed A64 base word for `MADD`/`MUL`.
-A64_BASE_MUL = 0x9B00_0000;
-
-/// Fixed A64 decode mask for `MUL`.
-A64_MASK_MUL = 0xFFE0_8000;
-
-/// Fixed A64 base word for `LDR Xt, [Xn, #uimm12*8]`.
-A64_BASE_LDR = 0xF940_0000;
-
-/// Fixed A64 base word for `STR Xt, [Xn, #uimm12*8]`.
-A64_BASE_STR = 0xF900_0000;
-
-/// Top-10 opcode bits for `LDR Xt, [Xn, #uimm12*8]`.
-A64_HI10_LDR = 0x3E5;
-
-/// Top-10 opcode bits for `STR Xt, [Xn, #uimm12*8]`.
-A64_HI10_STR = 0x3E4;
-
-/// Fixed A64 base word for `CMP Xn, Xm` (`SUBS XZR, Xn, Xm`).
-A64_BASE_CMP = 0xEB00_001F;
-
-/// Fixed A64 decode mask for `CMP Xn, Xm`.
-A64_MASK_CMP = 0xFFE0_FC1F;
-
-/// Fixed A64 base word for `CSEL Xd, Xn, Xm, cond`.
-A64_BASE_CSEL = 0x9A80_0000;
-
-/// Fixed A64 decode mask for `CSEL Xd, Xn, Xm, cond`.
-A64_MASK_CSEL = 0xFFE0_0C00;
-
-/// Fixed A64 base word for `B.cond`.
-A64_BASE_BCOND = 0x5400_0000;
-
-/// Fixed A64 decode mask for `B.cond`.
-A64_MASK_BCOND = 0xFF00_0010;
-
-/// Fixed A64 base word for `B`.
-A64_BASE_B = 0x1400_0000;
-
-/// Fixed A64 base word for `BL`.
-A64_BASE_BL = 0x9400_0000;
-
-/// Top-6 opcode bits for `B`.
-A64_TOP6_B = 0x05;
-
-/// Top-6 opcode bits for `BL`.
-A64_TOP6_BL = 0x25;
-
-/// Canonical 32-bit word for `RET` (`X30`).
-A64_WORD_RET = 0xD65F_03C0;
-
-/// Fixed A64 base word for `BRK #imm16`.
-A64_BASE_BRK = 0xD420_0000;
-
-/// Fixed A64 decode mask for `BRK #imm16`.
-A64_MASK_BRK = 0xFFE0_001F;
-
-/// Fixed A64 base word for `MOVZ Xd, #imm16`.
-A64_BASE_MOVZ = 0xD280_0000;
-
-/// Canonical 32-bit word for `MSR DIT, #0`.
-A64_WORD_MSR_DIT_0 = 0xD503_405F;
-
-/// Canonical 32-bit word for `MSR DIT, #1`.
-A64_WORD_MSR_DIT_1 = 0xD503_415F;
-
-// --- 4. x86-64 (`x64.zed`) Encoding & Decoding Constants ---
-
-/// Highest GPR index in x86-64 (`0..=15`).
-X64_MAX_GPR = 15;
-
-/// Architectural x86-64 `RAX` register index (`0`).
-X64_REG_RAX = 0;
-
-/// Architectural x86-64 `RSP` register index (`4`; SIB escape / forbidden index).
-X64_REG_RSP = 4;
-
-/// Low 3-bit register encoding mask (`7`).
-X64_REG_LO_MASK = 7;
-
-/// Bit shift extracting the high REX register extension bit (`3`).
-X64_REG_HI_SHIFT = 3;
-
-/// Register offset contributed by a set REX extension bit (`8`).
-X64_REG_HI_OFFSET = 8;
-
-/// Maximum SIB scale exponent (`0..=3`).
-X64_MAX_SCALE = 3;
-
-/// Maximum x86-64 condition code (`0..=15`).
-X64_MAX_CC = 15;
-
-/// Minimum `REX.W` prefix byte (`0x48`).
-X64_REX_W_MIN = 0x48;
-
-/// Maximum `REX.W` prefix byte (`0x4F`).
-X64_REX_W_MAX = 0x4F;
-
-/// `REX.R` bit mask (`0x04`).
-X64_REX_R_BIT = 4;
-
-/// `REX.X` bit mask (`0x02`).
-X64_REX_X_BIT = 2;
-
-/// `REX.B` bit mask (`0x01`).
-X64_REX_B_BIT = 1;
-
-/// ModRM `mod = 01` (`[base + disp8]`) field value.
-X64_MOD_DISP8 = 1;
-
-/// ModRM `mod = 11` (register-direct) field value.
-X64_MOD_REG = 3;
-
-/// ModRM base byte for `mod = 01` (`0x40`).
-X64_MODRM_DISP8_BASE = 0x40;
-
-/// ModRM base byte for `mod = 01, rm = 4` (SIB + `disp8`, `0x44`).
-X64_MODRM_DISP8_SIB = 0x44;
-
-/// ModRM base byte for `mod = 11` (`0xC0`).
-X64_MODRM_REG_BASE = 0xC0;
-
-/// ModRM `reg` field mask (`0x38`).
-X64_MODRM_REG_MASK = 0x38;
-
-/// ModRM `mod | rm` field mask (`0xC7`).
-X64_MODRM_MOD_RM_MASK = 0xC7;
-
-/// Bit shift of the ModRM `mod` field (`6`).
-X64_MODRM_MOD_SHIFT = 6;
-
-/// Bit shift of the ModRM `reg` field (`3`).
-X64_MODRM_REG_SHIFT = 3;
-
-/// SIB byte encoding `[rsp/r12 + disp8]` with no index (`0x24`).
-X64_SIB_RSP_BASE = 0x24;
-
-/// Bit shift of the SIB `scale` field (`6`).
-X64_SIB_SCALE_SHIFT = 6;
-
-/// Bit shift of the SIB `index` field (`3`).
-X64_SIB_IDX_SHIFT = 3;
-
-/// Opcode byte for `add r/m64, r64` (`0x01`).
-X64_OPC_ADD_MR = 0x01;
-
-/// Two-byte opcode escape prefix (`0x0F`).
-X64_OPC_ESC_0F = 0x0F;
-
-/// Second opcode byte for `ud2` (`0x0B`).
-X64_OPC_UD2_2 = 0x0B;
-
-/// Opcode byte for `cmp r/m64, r64` (`0x39`).
-X64_OPC_CMP_MR = 0x39;
-
-/// Base second opcode byte for `cmovcc` (`0x40`).
-X64_OPC_CMOV_MIN = 0x40;
-
-/// Highest second opcode byte for `cmovcc` (`0x4F`).
-X64_OPC_CMOV_MAX = 0x4F;
-
-/// Base second opcode byte for `jcc rel32` (`0x80`).
-X64_OPC_JCC_MIN = 0x80;
-
-/// Highest second opcode byte for `jcc rel32` (`0x8F`).
-X64_OPC_JCC_MAX = 0x8F;
-
-/// Opcode byte for `mov r/m64, r64` (`0x89`).
-X64_OPC_MOV_MR = 0x89;
-
-/// Opcode byte for `mov r64, r/m64` (`0x8B`).
-X64_OPC_MOV_RM = 0x8B;
-
-/// Opcode byte for `lea r64, m` (`0x8D`).
-X64_OPC_LEA = 0x8D;
-
-/// Second opcode byte for `imul r64, r/m64` (`0xAF`).
-X64_OPC_IMUL_2 = 0xAF;
-
-/// Opcode byte for `ret` (`0xC3`).
-X64_OPC_RET = 0xC3;
-
-/// Opcode byte for `call rel32` (`0xE8`).
-X64_OPC_CALL_REL32 = 0xE8;
-
-/// Opcode byte for `jmp rel32` (`0xE9`).
-X64_OPC_JMP_REL32 = 0xE9;
-
-/// Encoded byte length of `ret`.
-X64_LEN_RET = 1;
-
-/// Encoded byte length of `ud2`.
-X64_LEN_UD2 = 2;
-
-/// Encoded byte length of `REX.W op ModRM`.
-X64_LEN_RR = 3;
-
-/// Encoded byte length of `REX.W 0F op2 ModRM`.
-X64_LEN_0F_RR = 4;
-
-/// Base encoded byte length of `[base + disp8]` without SIB.
-X64_LEN_MEM8 = 4;
-
-/// Encoded byte length of `lea r64, [base + idx*scale + disp8]`.
-X64_LEN_LEA = 5;
-
-/// Encoded byte length of `jmp rel32` / `call rel32`.
-X64_LEN_REL32 = 5;
-
-/// Encoded byte length of `jcc rel32`.
-X64_LEN_JCC = 6;
-
-/// Little-endian byte shift for byte 1 (`8`), byte 2 (`16`), byte 3 (`24`).
-LE_SHIFT_B1 = 8;
-
-/// Little-endian byte shift for byte 2 (`16`).
-LE_SHIFT_B2 = 16;
-
-/// Little-endian byte shift for byte 3 (`24`).
-LE_SHIFT_B3 = 24;
+//! Shared wire-format constants, integer/checker limits, and AArch64 / x86-64 encoding tables for
+//! `zed/backend/mop_verify/` (`PortCaps = []`).
+
+/// `MOp` wire-format sentinels, certificate magic bytes, and LEB128 varint masks/shifts.
+MOP_WIRE = {
+  #noReg -> -1,
+  #maxKind -> 8,
+  #kindCount -> 9,
+  #headerLen -> 2,
+  #magicZ -> 90,
+  #magicM -> 77,
+  #varintCont -> 0x80,
+  #varintData -> 0x7F,
+  #varintShift -> 7,
+  #varintMaxShift -> 70,
+};
+
+/// `MOP_KIND[#setReg]` sub-tags: ALU-imm (`0`), constant (`1`), ALU-reg (`2`), multiply (`3`).
+SET_REG_OP = { #aluImm -> 0, #const -> 1, #aluReg -> 2, #mul -> 3 };
+
+/// `MOP_KIND[#flags]` sub-tags: compare (`0`) and add-setting-flags (`1`).
+FLAGS_OP = { #cmp -> 0, #add -> 1 };
+
+/// `MOP_KIND[#branch]` sub-tags: unconditional (`0`) and conditional (`1`).
+BRANCH_OP = { #uncond -> 0, #cond -> 1 };
+
+/// `MOP_KIND[#unmodeled]` sub-tags: fixed-latency (`0`) and variable-latency (`1`).
+UNMODELED_OP = { #fixedLat -> 0, #varLat -> 1 };
+
+/// Primitive integer width, sign-bit, and range constants shared by codecs and encoders.
+INT_SPEC = {
+  #byteMax -> 255,
+  #byteMod -> 256,
+  #byteSign -> 128,
+  #bitsPerByte -> 8,
+  #wordBytes -> 8,
+  #u32Max -> 4294967295,
+  #u32Mod -> 4294967296,
+  #i32Min -> -2147483648,
+  #i32Max -> 2147483647,
+  #i32Sign -> 2147483648,
+  #i8Min -> -128,
+  #i8Max -> 127,
+};
+
+/// Little-endian 32-bit byte shift amounts (`8`, `16`, `24`).
+LE_SHIFT = { #b1 -> 8, #b2 -> 16, #b3 -> 24 };
+
+/// Memory-safety checker register and region capacity limits.
+CHECK_LIM = { #maxReg -> 63, #maxRegions -> 62, #regStride -> 64 };
+
+/// Constant-time checker taint-bit positions, masks, DIT states, and violation sentinel.
+CT_SPEC = {
+  #maxGpr -> 31,
+  #flagsBit -> 32,
+  #memBit -> 33,
+  #allTaintMask -> 17179869183,
+  #ditOff -> 0,
+  #ditOn -> 1,
+  #stepViolation -> -1,
+};
+
+/// AArch64 register indices and 5-bit register field mask.
+A64_REG = { #x0 -> 0, #lr -> 30, #xzr -> 31, #maxGpr -> 30, #mask -> 0x1F };
+
+/// AArch64 instruction bit-field shifts.
+A64_SHIFT = { #rn -> 5, #imm -> 10, #cond -> 12, #rm -> 16, #hi10 -> 22, #dit -> 8, #top6 -> 26 };
+
+/// AArch64 operand range limits, bit widths, and field masks.
+A64_LIM = {
+  #imm12Max -> 4095,
+  #shift6Max -> 63,
+  #ldrOffMax -> 32760,
+  #ldrAlignMask -> 7,
+  #condMax -> 13,
+  #condMask -> 0xF,
+  #imm16Max -> 65535,
+  #imm19Bits -> 19,
+  #imm19Min -> -262144,
+  #imm19Limit -> 262144,
+  #imm19Mask -> 0x7FFFF,
+  #imm26Bits -> 26,
+  #imm26Min -> -33554432,
+  #imm26Limit -> 33554432,
+  #imm26Mask -> 0x3FFFFFF,
+};
+
+/// AArch64 fixed opcode base words.
+A64_BASE = {
+  #addImm -> 0x91000000,
+  #subImm -> 0xD1000000,
+  #addLsl -> 0x8B000000,
+  #mul -> 0x9B000000,
+  #ldr -> 0xF9400000,
+  #str -> 0xF9000000,
+  #cmp -> 0xEB00001F,
+  #csel -> 0x9A800000,
+  #bcond -> 0x54000000,
+  #b -> 0x14000000,
+  #bl -> 0x94000000,
+  #brk -> 0xD4200000,
+  #movz -> 0xD2800000,
+};
+
+/// AArch64 decode masks for exact opcode class matching.
+A64_MASK = {
+  #top11 -> 0xFFE00000,
+  #mul -> 0xFFE08000,
+  #cmp -> 0xFFE0FC1F,
+  #csel -> 0xFFE00C00,
+  #bcond -> 0xFF000010,
+  #brk -> 0xFFE0001F,
+};
+
+/// AArch64 top-10-bit class opcodes (`w >> 22`).
+A64_HI10 = { #addImm -> 0x244, #subImm -> 0x344, #ldr -> 0x3E5, #str -> 0x3E4 };
+
+/// AArch64 top-6-bit branch opcodes (`w >> 26`).
+A64_TOP6 = { #b -> 0x05, #bl -> 0x25 };
+
+/// AArch64 canonical fixed instruction words (`RET`, `MSR DIT, #0`, `MSR DIT, #1`).
+A64_WORD = { #ret -> 0xD65F03C0, #msrDit0 -> 0xD503405F, #msrDit1 -> 0xD503415F };
+
+/// x86-64 register indices, split masks/shifts, condition-code max, and SIB scale max.
+X64_REG = {
+  #rax -> 0,
+  #rsp -> 4,
+  #maxGpr -> 15,
+  #loMask -> 7,
+  #hiShift -> 3,
+  #hiOffset -> 8,
+  #maxCc -> 15,
+  #maxScale -> 3,
+};
+
+/// x86-64 `REX.W` prefix range, extension bit masks, and bit shifts.
+X64_REX = { #wMin -> 0x48, #wMax -> 0x4F, #rBit -> 4, #xBit -> 2, #bBit -> 1, #rShift -> 2, #xShift -> 1 };
+
+/// x86-64 ModRM field bases, shifts, and masks.
+X64_MODRM = {
+  #regBase -> 0xC0,
+  #disp8Base -> 0x40,
+  #disp8Sib -> 0x44,
+  #regShift -> 3,
+  #regMask -> 0x38,
+  #modShift -> 6,
+  #modReg -> 3,
+  #modDisp8 -> 1,
+  #modRmMask -> 0xC7,
+};
+
+/// x86-64 SIB byte constants (`rsp`/`r12` base, index shift, scale shift).
+X64_SIB = { #rspBase -> 0x24, #idxShift -> 3, #scaleShift -> 6 };
+
+/// x86-64 primary and `0F`-escaped opcode bytes.
+X64_OPC = {
+  #addMr -> 0x01,
+  #esc0f -> 0x0F,
+  #cmpMr -> 0x39,
+  #movMr -> 0x89,
+  #movRm -> 0x8B,
+  #lea -> 0x8D,
+  #ret -> 0xC3,
+  #callRel32 -> 0xE8,
+  #jmpRel32 -> 0xE9,
+  #ud2 -> 0x0B,
+  #cmovMin -> 0x40,
+  #cmovMax -> 0x4F,
+  #jccMin -> 0x80,
+  #jccMax -> 0x8F,
+  #imul2 -> 0xAF,
+};
+
+/// x86-64 canonical instruction lengths in bytes.
+X64_LEN = { #ret -> 1, #ud2 -> 2, #rr -> 3, #ofRr -> 4, #mem8 -> 4, #lea -> 5, #rel32 -> 5, #jcc -> 6 };

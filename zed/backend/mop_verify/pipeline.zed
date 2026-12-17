@@ -7,11 +7,11 @@
 
 import a64.{a64_decode, a64_lower_exact};
 
-import consts.{MOP_NO_REG};
+import consts.{MOP_WIRE};
 
-import mop.{MOP_BRANCH, MOP_SET_REG, MOP_SYS, MOp, SYS_CALL, mk_mop};
+import mop.{MOP_KIND, MOp, SYS_FLAG, mk_mop};
 
-import x64.{X64_CALL, X64_JCC, X64_JMP, X64_MOV_RR, X64Inst, x64_decode_at, x64_inst, x64_lower_exact};
+import x64.{X64Inst, x64_decode_at, x64_inst, x64_lower_exact};
 
 /// Decoded x86-64 instruction stream with byte offsets.
 ///
@@ -32,6 +32,7 @@ struct X64Stream { insts: [X64Inst], pcs: [int], index_of: Map(int, int), end: i
 /// Flat micro-op program.
 flatten_mops(per_inst: [[MOp]]) -> [MOp] {
   empty: [MOp] = [];
+  nr = MOP_WIRE[#noReg];
   starts = loop i {
     initial .out: [int] = [];
     initial .cur = 0;
@@ -39,18 +40,19 @@ flatten_mops(per_inst: [[MOp]]) -> [MOp] {
     out' = out.push(cur);
     cur' = cur + (per_inst[i] else #outOfBounds -> empty).len;
   }.out;
-  loop i {
+  loop {
     initial .out: [MOp] = [];
+    initial i = 0;
+    initial k = 0;
     while i < per_inst.len;
     ms = per_inst[i] else #outOfBounds -> empty;
-    out' = loop k {
-      initial .o = out;
-      while k < ms.len;
-      m = ms[k] else #outOfBounds -> mk_mop(MOP_SET_REG, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0);
-      is_ctrl = m.kind == MOP_BRANCH || m.kind == MOP_SYS && m.flag == SYS_CALL;
-      tgt = if is_ctrl { starts[m.imm] else #outOfBounds -> -1 } else { m.imm };
-      o' = o.push(mk_mop(m.kind, m.dst, m.src1, m.src2, tgt, m.flag));
-    }.o;
+    done_i = k >= ms.len;
+    m = ms[k] else #outOfBounds -> mk_mop(MOP_KIND[#setReg], nr, nr, nr, 0, 0);
+    is_ctrl = m.kind == MOP_KIND[#branch] || m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#call];
+    tgt = if is_ctrl { starts[m.imm] else #outOfBounds -> -1 } else { m.imm };
+    out' = if done_i then out else out.push(mk_mop(m.kind, m.dst, m.src1, m.src2, tgt, m.flag));
+    i' = if done_i then i + 1 else i;
+    k' = if done_i then 0 else k + 1;
   }.out
 }
 
@@ -62,20 +64,27 @@ flatten_mops(per_inst: [[MOp]]) -> [MOp] {
 /// ## Returns
 /// Flat micro-op program, or `#decodeError` on any non-canonical word.
 cert_lower_a64(words: [int]) -> [MOp] | #decodeError {
+  n = words.len;
+  nr = MOP_WIRE[#noReg];
   st = loop i {
-    initial .per: [[MOp]] = [];
+    initial .out: [MOp] = [];
     initial .bad = false;
-    while i < words.len && !bad;
-    match a64_decode(words[i] else #outOfBounds -> -1) {
-      #decodeError -> {
-        bad' = true;
-      },
+    while i < n && !bad;
+    dec = a64_decode(words[i] else #outOfBounds -> -1);
+    m0 = match dec {
+      #decodeError -> mk_mop(MOP_KIND[#guard], nr, nr, nr, 0, 0),
       inst -> {
-        per' = per.push(a64_lower_exact(inst, i));
+        ms = a64_lower_exact(inst, i);
+        m = ms[0] else #outOfBounds -> mk_mop(MOP_KIND[#setReg], nr, nr, nr, 0, 0);
+        is_ctrl = m.kind == MOP_KIND[#branch] || m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#call];
+        tgt = if is_ctrl && (m.imm < 0 || m.imm >= n) then -1 else m.imm;
+        mk_mop(m.kind, m.dst, m.src1, m.src2, tgt, m.flag)
       },
     };
+    bad' = match dec { #decodeError -> true, _ -> false };
+    out' = out.push(m0);
   };
-  if st.bad then #decodeError else flatten_mops(st.per)
+  if st.bad then #decodeError else st.out
 }
 
 /// Decodes a linked x86-64 `.text` byte sequence into an instruction stream.
@@ -121,9 +130,9 @@ cert_lower_x64(bytes: [int]) -> [MOp] | #decodeError = match decode_x64_stream(b
     per = loop i {
       initial .out: [[MOp]] = [];
       while i < s.insts.len;
-      inst = s.insts[i] else #outOfBounds -> x64_inst(X64_MOV_RR, 0, 0, 0, 0, 0, 0);
+      inst = s.insts[i] else #outOfBounds -> x64_inst(#movRr, 0, 0, 0, 0, 0, 0);
       next_pc = if i + 1 < s.pcs.len { s.pcs[i + 1] else #outOfBounds -> s.end } else { s.end };
-      is_rel = inst.op == X64_JCC || inst.op == X64_JMP || inst.op == X64_CALL;
+      is_rel = inst.op == #jcc || inst.op == #jmp || inst.op == #call;
       tgt = if is_rel { s.index_of.get(next_pc + inst.disp) else #notFound -> -1 } else { 0 };
       out' = out.push(x64_lower_exact(inst, tgt));
     }.out;

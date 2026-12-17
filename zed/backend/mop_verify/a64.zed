@@ -6,158 +6,64 @@
 //! or decodes to a different canonical instruction. Pure module (`PortCaps = []`).
 
 import consts.{
-  A64_BASE_ADD_IMM,
-  A64_BASE_ADD_LSL,
-  A64_BASE_B,
-  A64_BASE_BCOND,
-  A64_BASE_BL,
-  A64_BASE_BRK,
-  A64_BASE_CMP,
-  A64_BASE_CSEL,
-  A64_BASE_LDR,
-  A64_BASE_MOVZ,
-  A64_BASE_MUL,
-  A64_BASE_STR,
-  A64_BASE_SUB_IMM,
-  A64_COND_MASK,
-  A64_COND_MAX,
-  A64_COND_SHIFT,
-  A64_DIT_SHIFT,
-  A64_HI10_ADD_IMM,
-  A64_HI10_LDR,
-  A64_HI10_SHIFT,
-  A64_HI10_STR,
-  A64_HI10_SUB_IMM,
-  A64_IMM12_MAX,
-  A64_IMM16_MAX,
-  A64_IMM19_BITS,
-  A64_IMM19_LIMIT,
-  A64_IMM19_MASK,
-  A64_IMM19_MIN,
-  A64_IMM26_BITS,
-  A64_IMM26_LIMIT,
-  A64_IMM26_MASK,
-  A64_IMM26_MIN,
-  A64_IMM_SHIFT,
-  A64_LDR_ALIGN_MASK,
-  A64_LDR_OFF_MAX,
-  A64_MASK_BCOND,
-  A64_MASK_BRK,
-  A64_MASK_CMP,
-  A64_MASK_CSEL,
-  A64_MASK_MUL,
-  A64_MASK_TOP11,
-  A64_MAX_GPR,
-  A64_REG_LR,
-  A64_REG_MASK,
-  A64_REG_X0,
-  A64_REG_XZR,
-  A64_RM_SHIFT,
-  A64_RN_SHIFT,
-  A64_SHIFT6_MAX,
-  A64_TOP6_B,
-  A64_TOP6_BL,
-  A64_TOP6_SHIFT,
-  A64_WORD_MSR_DIT_0,
-  A64_WORD_MSR_DIT_1,
-  A64_WORD_RET,
-  BRANCH_COND,
-  BRANCH_UNCOND,
-  CT_DIT_OFF,
-  CT_DIT_ON,
-  FLAGS_CMP,
-  MOP_NO_REG,
-  SET_REG_ALU_IMM,
-  SET_REG_ALU_REG,
-  SET_REG_CONST,
-  SET_REG_MUL,
-  U32_MAX,
-  WORD_BYTES,
+  A64_BASE,
+  A64_HI10,
+  A64_LIM,
+  A64_MASK,
+  A64_REG,
+  A64_SHIFT,
+  A64_TOP6,
+  A64_WORD,
+  BRANCH_OP,
+  CT_SPEC,
+  FLAGS_OP,
+  INT_SPEC,
+  MOP_WIRE,
+  SET_REG_OP,
 };
 
-import mop.{
-  MOP_BRANCH,
-  MOP_FLAGS,
-  MOP_GUARD,
-  MOP_ITE,
-  MOP_LOAD,
-  MOP_SET_REG,
-  MOP_STORE,
-  MOP_SYS,
-  MOp,
-  SYS_CALL,
-  SYS_DIT,
-  SYS_RET,
-  mk_mop,
-};
+import mop.{MOP_KIND, MOp, SYS_FLAG, mk_mop};
 
-/// `ADD Xd, Xn, #imm12`.
-A64_ADD_IMM = 0;
+/// Internal AArch64 opcode discriminant (`#invalidOp` marks out-of-bounds fallback slots).
+type A64Op = #addImm
+  | #subImm
+  | #addLsl
+  | #mul
+  | #ldr
+  | #str
+  | #cmp
+  | #csel
+  | #bcond
+  | #b
+  | #bl
+  | #ret
+  | #brk
+  | #movz
+  | #msrDit
+  | #invalidOp;
 
-/// `SUB Xd, Xn, #imm12`.
-A64_SUB_IMM = 1;
+/// Cross-package opcode export preserved for external regression suites (`#addImm`).
+A64_ADD_IMM = #addImm;
 
-/// `ADD Xd, Xn, Xm, LSL #imm` (`imm` in `0..=63`; `lea`-style strength reduction).
-A64_ADD_LSL = 2;
+/// Cross-package opcode export preserved for external regression suites (`#bl`).
+A64_BL = #bl;
 
-/// `MUL Xd, Xn, Xm` (`MADD Xd, Xn, Xm, XZR`).
-A64_MUL = 3;
+/// Cross-package opcode export preserved for external regression suites (`#ret`).
+A64_RET = #ret;
 
-/// `LDR Xt, [Xn, #imm]` (unsigned offset, multiple of `8`, `0..=32760`).
-A64_LDR = 4;
-
-/// `STR Xt, [Xn, #imm]` (unsigned offset, multiple of `8`, `0..=32760`).
-A64_STR = 5;
-
-/// `CMP Xn, Xm` (`SUBS XZR, Xn, Xm`).
-A64_CMP = 6;
-
-/// `CSEL Xd, Xn, Xm, cond`.
-A64_CSEL = 7;
-
-/// `B.cond` to instruction-relative word offset `imm` (`-2^18..2^18`).
-A64_BCOND = 8;
-
-/// `B` to instruction-relative word offset `imm` (`-2^25..2^25`).
-A64_B = 9;
-
-/// `BL` to instruction-relative word offset `imm` (`-2^25..2^25`).
-A64_BL = 10;
-
-/// `RET` (`X30`).
-A64_RET = 11;
-
-/// `BRK #imm16` trap.
-A64_BRK = 12;
-
-/// `MOVZ Xd, #imm16`.
-A64_MOVZ = 13;
-
-/// `MSR DIT, #imm` (`imm` in `0..=1`, data-independent timing).
-A64_MSR_DIT = 14;
-
-/// Sample A64 `MOVZ` immediate (`0x1234`).
-local SAMPLE_MOVZ_IMM = 0x1234;
-
-/// Sample A64 condition code `LT` (`11`).
-local SAMPLE_COND_LT = 11;
-
-/// Sample A64 condition code `NE` (`1`).
-local SAMPLE_COND_NE = 1;
-
-/// Sample A64 condition code `LE` (`13`).
-local SAMPLE_COND_LE = 13;
+/// Sample immediate and condition codes used by [a64_samples].
+local A64_SAMPLE = { #movzImm -> 0x1234, #condNe -> 1, #condLt -> 11, #condLe -> 13 };
 
 /// Canonical decoded A64 instruction (unused fields are `0`).
 ///
 /// ## Fields
-/// - [op]: Opcode tag `A64_*`.
+/// - [op]: Opcode atom [A64Op].
 /// - [rd]: Destination / transfer register (`0..=30`).
 /// - [rn]: First source / base register (`0..=30`).
 /// - [rm]: Second source register (`0..=30`).
 /// - [imm]: Immediate, byte offset, shift, or word-relative branch offset.
 /// - [cond]: Condition code (`0..=13`) for `B.cond` / `CSEL`.
-struct A64Inst { op: int, rd: int, rn: int, rm: int, imm: int, cond: int }
+struct A64Inst { op: A64Op, rd: int, rn: int, rm: int, imm: int, cond: int }
 
 /// Memory footprint of one instruction (`lower_access`).
 ///
@@ -172,7 +78,7 @@ struct MemAccess { is_mem: bool, is_store: bool, base: int, disp: int, width: in
 /// Constructs an [A64Inst].
 ///
 /// ## Params
-/// - [op]: Opcode tag.
+/// - [op]: Opcode atom.
 /// - [rd]: Destination register.
 /// - [rn]: First source register.
 /// - [rm]: Second source register.
@@ -181,7 +87,7 @@ struct MemAccess { is_mem: bool, is_store: bool, base: int, disp: int, width: in
 ///
 /// ## Returns
 /// Populated [A64Inst].
-a64_inst(op: int, rd: int, rn: int, rm: int, imm: int, cond: int) -> A64Inst = A64Inst(
+a64_inst(op: A64Op, rd: int, rn: int, rm: int, imm: int, cond: int) -> A64Inst = A64Inst(
   op:,
   rd:,
   rn:,
@@ -206,7 +112,7 @@ a64_eq(a: A64Inst, b: A64Inst) -> bool = a.op == b.op
   && a.cond == b.cond;
 
 /// Returns `true` iff [r] is a general-purpose register index `0..=30`.
-local reg_ok(r: int) -> bool = r >= 0 && r <= A64_MAX_GPR;
+local reg_ok(r: int) -> bool = r >= 0 && r <= A64_REG[#maxGpr];
 
 /// Two's-complement field of [bits] width for signed [v].
 local sfield(v: int, bits: int) -> int = if bits <= 0 then 0 else bitAnd(v + shl(1, bits), shl(1, bits) - 1);
@@ -217,33 +123,56 @@ local sext(f: int, bits: int) -> int = if bits <= 0 then f else if f >= shl(1, b
 
 /// Returns `true` iff the operand fields of [i] are inside their architectural ranges.
 local a64_fields_ok(i: A64Inst) -> bool {
-  op = i.op;
   regs3 = reg_ok(i.rd) && reg_ok(i.rn) && reg_ok(i.rm);
   z_regs = i.rd == 0 && i.rn == 0 && i.rm == 0;
-  if op == A64_ADD_IMM || op == A64_SUB_IMM {
-    reg_ok(i.rd) && reg_ok(i.rn) && i.rm == 0 && i.cond == 0 && i.imm >= 0 && i.imm <= A64_IMM12_MAX
-  } else if op == A64_ADD_LSL { regs3 && i.cond == 0 && i.imm >= 0 && i.imm <= A64_SHIFT6_MAX } else if op
-    == A64_MUL { regs3 && i.imm == 0 && i.cond == 0 } else if op == A64_LDR || op == A64_STR {
-    reg_ok(i.rd)
+  match i.op {
+    #addImm -> reg_ok(i.rd)
       && reg_ok(i.rn)
       && i.rm == 0
       && i.cond == 0
       && i.imm >= 0
-      && i.imm <= A64_LDR_OFF_MAX
-      && bitAnd(i.imm, A64_LDR_ALIGN_MASK) == 0
-  } else if op == A64_CMP {
-    i.rd == 0 && reg_ok(i.rn) && reg_ok(i.rm) && i.imm == 0 && i.cond == 0
-  } else if op == A64_CSEL { regs3 && i.imm == 0 && i.cond >= 0 && i.cond <= A64_COND_MAX } else if op
-    == A64_BCOND {
-    z_regs && i.imm >= A64_IMM19_MIN && i.imm < A64_IMM19_LIMIT && i.cond >= 0 && i.cond <= A64_COND_MAX
-  } else if op == A64_B || op == A64_BL {
-    z_regs && i.cond == 0 && i.imm >= A64_IMM26_MIN && i.imm < A64_IMM26_LIMIT
-  } else if op == A64_RET { z_regs && i.imm == 0 && i.cond == 0 } else if op == A64_BRK {
-    z_regs && i.cond == 0 && i.imm >= 0 && i.imm <= A64_IMM16_MAX
-  } else if op == A64_MOVZ {
-    reg_ok(i.rd) && i.rn == 0 && i.rm == 0 && i.cond == 0 && i.imm >= 0 && i.imm <= A64_IMM16_MAX
-  } else if op == A64_MSR_DIT { z_regs && i.cond == 0 && (i.imm == CT_DIT_OFF || i.imm == CT_DIT_ON) } else {
-    false
+      && i.imm <= A64_LIM[#imm12Max],
+    #subImm -> reg_ok(i.rd)
+      && reg_ok(i.rn)
+      && i.rm == 0
+      && i.cond == 0
+      && i.imm >= 0
+      && i.imm <= A64_LIM[#imm12Max],
+    #addLsl -> regs3 && i.cond == 0 && i.imm >= 0 && i.imm <= A64_LIM[#shift6Max],
+    #mul -> regs3 && i.imm == 0 && i.cond == 0,
+    #ldr -> reg_ok(i.rd)
+      && reg_ok(i.rn)
+      && i.rm == 0
+      && i.cond == 0
+      && i.imm >= 0
+      && i.imm <= A64_LIM[#ldrOffMax]
+      && bitAnd(i.imm, A64_LIM[#ldrAlignMask]) == 0,
+    #str -> reg_ok(i.rd)
+      && reg_ok(i.rn)
+      && i.rm == 0
+      && i.cond == 0
+      && i.imm >= 0
+      && i.imm <= A64_LIM[#ldrOffMax]
+      && bitAnd(i.imm, A64_LIM[#ldrAlignMask]) == 0,
+    #cmp -> i.rd == 0 && reg_ok(i.rn) && reg_ok(i.rm) && i.imm == 0 && i.cond == 0,
+    #csel -> regs3 && i.imm == 0 && i.cond >= 0 && i.cond <= A64_LIM[#condMax],
+    #bcond -> z_regs
+      && i.imm >= A64_LIM[#imm19Min]
+      && i.imm < A64_LIM[#imm19Limit]
+      && i.cond >= 0
+      && i.cond <= A64_LIM[#condMax],
+    #b -> z_regs && i.cond == 0 && i.imm >= A64_LIM[#imm26Min] && i.imm < A64_LIM[#imm26Limit],
+    #bl -> z_regs && i.cond == 0 && i.imm >= A64_LIM[#imm26Min] && i.imm < A64_LIM[#imm26Limit],
+    #ret -> z_regs && i.imm == 0 && i.cond == 0,
+    #brk -> z_regs && i.cond == 0 && i.imm >= 0 && i.imm <= A64_LIM[#imm16Max],
+    #movz -> reg_ok(i.rd)
+      && i.rn == 0
+      && i.rm == 0
+      && i.cond == 0
+      && i.imm >= 0
+      && i.imm <= A64_LIM[#imm16Max],
+    #msrDit -> z_regs && i.cond == 0 && (i.imm == CT_SPEC[#ditOff] || i.imm == CT_SPEC[#ditOn]),
+    #invalidOp -> false,
   }
 }
 
@@ -255,98 +184,97 @@ local a64_fields_ok(i: A64Inst) -> bool {
 /// ## Returns
 /// 32-bit instruction word, or `#invalidInst` for out-of-range operands.
 a64_encode(i: A64Inst) -> int | #invalidInst {
-  op = i.op;
   rd = i.rd;
-  rn5 = shl(i.rn, A64_RN_SHIFT);
-  rm16 = shl(i.rm, A64_RM_SHIFT);
-  if !a64_fields_ok(i) { #invalidInst } else if op == A64_ADD_IMM || op == A64_SUB_IMM {
-    (if op == A64_ADD_IMM then A64_BASE_ADD_IMM else A64_BASE_SUB_IMM) + shl(i.imm, A64_IMM_SHIFT) + rn5 + rd
-  } else if op == A64_ADD_LSL { A64_BASE_ADD_LSL + rm16 + shl(i.imm, A64_IMM_SHIFT) + rn5 + rd } else if op
-    == A64_MUL { A64_BASE_MUL + rm16 + shl(A64_REG_XZR, A64_IMM_SHIFT) + rn5 + rd } else if op == A64_LDR
-    || op == A64_STR {
-    (if op == A64_LDR then A64_BASE_LDR else A64_BASE_STR)
-      + shl(i.imm div WORD_BYTES, A64_IMM_SHIFT)
-      + rn5
-      + rd
-  } else if op == A64_CMP { A64_BASE_CMP + rm16 + rn5 } else if op == A64_CSEL {
-    A64_BASE_CSEL + rm16 + shl(i.cond, A64_COND_SHIFT) + rn5 + rd
-  } else if op == A64_BCOND {
-    A64_BASE_BCOND + shl(sfield(i.imm, A64_IMM19_BITS), A64_RN_SHIFT) + i.cond
-  } else if op == A64_B { A64_BASE_B + sfield(i.imm, A64_IMM26_BITS) } else if op == A64_BL {
-    A64_BASE_BL + sfield(i.imm, A64_IMM26_BITS)
-  } else if op == A64_RET { A64_WORD_RET } else if op == A64_BRK {
-    A64_BASE_BRK + shl(i.imm, A64_RN_SHIFT)
-  } else if op == A64_MOVZ { A64_BASE_MOVZ + shl(i.imm, A64_RN_SHIFT) + rd } else {
-    A64_WORD_MSR_DIT_0 + shl(i.imm, A64_DIT_SHIFT)
+  rn5 = shl(i.rn, A64_SHIFT[#rn]);
+  rm16 = shl(i.rm, A64_SHIFT[#rm]);
+  if !a64_fields_ok(i) { #invalidInst } else {
+    match i.op {
+      #addImm -> A64_BASE[#addImm] + shl(i.imm, A64_SHIFT[#imm]) + rn5 + rd,
+      #subImm -> A64_BASE[#subImm] + shl(i.imm, A64_SHIFT[#imm]) + rn5 + rd,
+      #addLsl -> A64_BASE[#addLsl] + rm16 + shl(i.imm, A64_SHIFT[#imm]) + rn5 + rd,
+      #mul -> A64_BASE[#mul] + rm16 + shl(A64_REG[#xzr], A64_SHIFT[#imm]) + rn5 + rd,
+      #ldr -> A64_BASE[#ldr] + shl(i.imm div INT_SPEC[#wordBytes], A64_SHIFT[#imm]) + rn5 + rd,
+      #str -> A64_BASE[#str] + shl(i.imm div INT_SPEC[#wordBytes], A64_SHIFT[#imm]) + rn5 + rd,
+      #cmp -> A64_BASE[#cmp] + rm16 + rn5,
+      #csel -> A64_BASE[#csel] + rm16 + shl(i.cond, A64_SHIFT[#cond]) + rn5 + rd,
+      #bcond -> A64_BASE[#bcond] + shl(sfield(i.imm, A64_LIM[#imm19Bits]), A64_SHIFT[#rn]) + i.cond,
+      #b -> A64_BASE[#b] + sfield(i.imm, A64_LIM[#imm26Bits]),
+      #bl -> A64_BASE[#bl] + sfield(i.imm, A64_LIM[#imm26Bits]),
+      #ret -> A64_WORD[#ret],
+      #brk -> A64_BASE[#brk] + shl(i.imm, A64_SHIFT[#rn]),
+      #movz -> A64_BASE[#movz] + shl(i.imm, A64_SHIFT[#rn]) + rd,
+      #msrDit -> A64_WORD[#msrDit0] + shl(i.imm, A64_SHIFT[#dit]),
+      #invalidOp -> #invalidInst,
+    }
   }
 }
 
 /// Decodes the register-form classes (`ADD/SUB imm`, `ADD LSL`, `MUL`, `LDR/STR`, `CMP`, `CSEL`).
 local a64_decode_regs(w: int) -> A64Inst | #decodeError {
-  rd = bitAnd(w, A64_REG_MASK);
-  rn = bitAnd(shr(w, A64_RN_SHIFT), A64_REG_MASK);
-  rm = bitAnd(shr(w, A64_RM_SHIFT), A64_REG_MASK);
-  hi10 = shr(w, A64_HI10_SHIFT);
-  if hi10 == A64_HI10_ADD_IMM || hi10 == A64_HI10_SUB_IMM {
+  rd = bitAnd(w, A64_REG[#mask]);
+  rn = bitAnd(shr(w, A64_SHIFT[#rn]), A64_REG[#mask]);
+  rm = bitAnd(shr(w, A64_SHIFT[#rm]), A64_REG[#mask]);
+  hi10 = shr(w, A64_SHIFT[#hi10]);
+  if hi10 == A64_HI10[#addImm] || hi10 == A64_HI10[#subImm] {
     a64_inst(
-      if hi10 == A64_HI10_ADD_IMM then A64_ADD_IMM else A64_SUB_IMM,
+      if hi10 == A64_HI10[#addImm] then #addImm else #subImm,
       rd,
       rn,
       0,
-      bitAnd(shr(w, A64_IMM_SHIFT), A64_IMM12_MAX),
+      bitAnd(shr(w, A64_SHIFT[#imm]), A64_LIM[#imm12Max]),
       0,
     )
-  } else if bitAnd(w, A64_MASK_TOP11) == A64_BASE_ADD_LSL {
-    a64_inst(A64_ADD_LSL, rd, rn, rm, bitAnd(shr(w, A64_IMM_SHIFT), A64_SHIFT6_MAX), 0)
-  } else if bitAnd(w, A64_MASK_MUL) == A64_BASE_MUL
-    && bitAnd(shr(w, A64_IMM_SHIFT), A64_REG_MASK) == A64_REG_XZR {
-    a64_inst(A64_MUL, rd, rn, rm, 0, 0)
-  } else if hi10 == A64_HI10_LDR || hi10 == A64_HI10_STR {
+  } else if bitAnd(w, A64_MASK[#top11]) == A64_BASE[#addLsl] {
+    a64_inst(#addLsl, rd, rn, rm, bitAnd(shr(w, A64_SHIFT[#imm]), A64_LIM[#shift6Max]), 0)
+  } else if bitAnd(w, A64_MASK[#mul]) == A64_BASE[#mul]
+    && bitAnd(shr(w, A64_SHIFT[#imm]), A64_REG[#mask]) == A64_REG[#xzr] {
+    a64_inst(#mul, rd, rn, rm, 0, 0)
+  } else if hi10 == A64_HI10[#ldr] || hi10 == A64_HI10[#str] {
     a64_inst(
-      if hi10 == A64_HI10_LDR then A64_LDR else A64_STR,
+      if hi10 == A64_HI10[#ldr] then #ldr else #str,
       rd,
       rn,
       0,
-      bitAnd(shr(w, A64_IMM_SHIFT), A64_IMM12_MAX) * WORD_BYTES,
+      bitAnd(shr(w, A64_SHIFT[#imm]), A64_LIM[#imm12Max]) * INT_SPEC[#wordBytes],
       0,
     )
-  } else if bitAnd(w, A64_MASK_CMP) == A64_BASE_CMP { a64_inst(A64_CMP, 0, rn, rm, 0, 0) } else if bitAnd(
+  } else if bitAnd(w, A64_MASK[#cmp]) == A64_BASE[#cmp] { a64_inst(#cmp, 0, rn, rm, 0, 0) } else if bitAnd(
     w,
-    A64_MASK_CSEL,
+    A64_MASK[#csel],
   )
-    == A64_BASE_CSEL {
-    a64_inst(A64_CSEL, rd, rn, rm, 0, bitAnd(shr(w, A64_COND_SHIFT), A64_COND_MASK))
+    == A64_BASE[#csel] {
+    a64_inst(#csel, rd, rn, rm, 0, bitAnd(shr(w, A64_SHIFT[#cond]), A64_LIM[#condMask]))
   } else { #decodeError }
 }
 
 /// Decodes the control / system classes (`B.cond`, `B`, `BL`, `RET`, `BRK`, `MOVZ`, `MSR DIT`).
 local a64_decode_ctrl(w: int) -> A64Inst | #decodeError {
-  top6 = shr(w, A64_TOP6_SHIFT);
-  if bitAnd(w, A64_MASK_BCOND) == A64_BASE_BCOND {
+  top6 = shr(w, A64_SHIFT[#top6]);
+  if bitAnd(w, A64_MASK[#bcond]) == A64_BASE[#bcond] {
     a64_inst(
-      A64_BCOND,
+      #bcond,
       0,
       0,
       0,
-      sext(bitAnd(shr(w, A64_RN_SHIFT), A64_IMM19_MASK), A64_IMM19_BITS),
-      bitAnd(w, A64_COND_MASK),
+      sext(bitAnd(shr(w, A64_SHIFT[#rn]), A64_LIM[#imm19Mask]), A64_LIM[#imm19Bits]),
+      bitAnd(w, A64_LIM[#condMask]),
     )
-  } else if top6 == A64_TOP6_B || top6 == A64_TOP6_BL {
+  } else if top6 == A64_TOP6[#b] || top6 == A64_TOP6[#bl] {
     a64_inst(
-      if top6 == A64_TOP6_B then A64_B else A64_BL,
+      if top6 == A64_TOP6[#b] then #b else #bl,
       0,
       0,
       0,
-      sext(bitAnd(w, A64_IMM26_MASK), A64_IMM26_BITS),
+      sext(bitAnd(w, A64_LIM[#imm26Mask]), A64_LIM[#imm26Bits]),
       0,
     )
-  } else if w == A64_WORD_RET { a64_inst(A64_RET, 0, 0, 0, 0, 0) } else if bitAnd(w, A64_MASK_BRK)
-    == A64_BASE_BRK {
-    a64_inst(A64_BRK, 0, 0, 0, bitAnd(shr(w, A64_RN_SHIFT), A64_IMM16_MAX), 0)
-  } else if bitAnd(w, A64_MASK_TOP11) == A64_BASE_MOVZ {
-    a64_inst(A64_MOVZ, bitAnd(w, A64_REG_MASK), 0, 0, bitAnd(shr(w, A64_RN_SHIFT), A64_IMM16_MAX), 0)
-  } else if w == A64_WORD_MSR_DIT_0 || w == A64_WORD_MSR_DIT_1 {
-    a64_inst(A64_MSR_DIT, 0, 0, 0, shr(w - A64_WORD_MSR_DIT_0, A64_DIT_SHIFT), 0)
+  } else if w == A64_WORD[#ret] { a64_inst(#ret, 0, 0, 0, 0, 0) } else if bitAnd(w, A64_MASK[#brk])
+    == A64_BASE[#brk] {
+    a64_inst(#brk, 0, 0, 0, bitAnd(shr(w, A64_SHIFT[#rn]), A64_LIM[#imm16Max]), 0)
+  } else if bitAnd(w, A64_MASK[#top11]) == A64_BASE[#movz] {
+    a64_inst(#movz, bitAnd(w, A64_REG[#mask]), 0, 0, bitAnd(shr(w, A64_SHIFT[#rn]), A64_LIM[#imm16Max]), 0)
+  } else if w == A64_WORD[#msrDit0] || w == A64_WORD[#msrDit1] {
+    a64_inst(#msrDit, 0, 0, 0, shr(w - A64_WORD[#msrDit0], A64_SHIFT[#dit]), 0)
   } else { a64_decode_regs(w) }
 }
 
@@ -357,7 +285,7 @@ local a64_decode_ctrl(w: int) -> A64Inst | #decodeError {
 ///
 /// ## Returns
 /// Canonical [A64Inst] or `#decodeError`.
-a64_decode(w: int) -> A64Inst | #decodeError = if w < 0 || w > U32_MAX { #decodeError } else {
+a64_decode(w: int) -> A64Inst | #decodeError = if w < 0 || w > INT_SPEC[#u32Max] { #decodeError } else {
   match a64_decode_ctrl(w) {
     #decodeError -> #decodeError,
     i -> match a64_encode(i) { #invalidInst -> #decodeError, w2 -> if w2 == w then i else #decodeError },
@@ -373,30 +301,21 @@ a64_decode(w: int) -> A64Inst | #decodeError = if w < 0 || w > U32_MAX { #decode
 /// ## Returns
 /// Deterministic `[MOp]` modeling exact register, memory, flag, and control effects.
 a64_lower_exact(i: A64Inst, pc: int) -> [MOp] {
-  op = i.op;
-  if op == A64_ADD_IMM || op == A64_SUB_IMM {
-    [
-      mk_mop(
-        MOP_SET_REG,
-        i.rd,
-        i.rn,
-        MOP_NO_REG,
-        if op == A64_ADD_IMM then i.imm else -i.imm,
-        SET_REG_ALU_IMM,
-      ),
-    ]
-  } else if op == A64_ADD_LSL { [mk_mop(MOP_SET_REG, i.rd, i.rn, i.rm, i.imm, SET_REG_ALU_REG)] } else if op
-    == A64_MUL { [mk_mop(MOP_SET_REG, i.rd, i.rn, i.rm, 0, SET_REG_MUL)] } else if op == A64_LDR {
-    [mk_mop(MOP_LOAD, i.rd, i.rn, MOP_NO_REG, i.imm, 0)]
-  } else if op == A64_STR { [mk_mop(MOP_STORE, MOP_NO_REG, i.rn, i.rd, i.imm, 0)] } else if op == A64_CMP {
-    [mk_mop(MOP_FLAGS, MOP_NO_REG, i.rn, i.rm, 0, FLAGS_CMP)]
-  } else if op == A64_CSEL { [mk_mop(MOP_ITE, i.rd, i.rn, i.rm, i.cond, 0)] } else if op == A64_BCOND {
-    [mk_mop(MOP_BRANCH, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, pc + i.imm, BRANCH_COND)]
-  } else if op == A64_B {
-    [mk_mop(MOP_BRANCH, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, pc + i.imm, BRANCH_UNCOND)]
-  } else if op == A64_MOVZ {
-    [mk_mop(MOP_SET_REG, i.rd, MOP_NO_REG, MOP_NO_REG, i.imm, SET_REG_CONST)]
-  } else { a64_lower_sys(i, pc) }
+  nr = MOP_WIRE[#noReg];
+  match i.op {
+    #addImm -> [mk_mop(MOP_KIND[#setReg], i.rd, i.rn, nr, i.imm, SET_REG_OP[#aluImm])],
+    #subImm -> [mk_mop(MOP_KIND[#setReg], i.rd, i.rn, nr, -i.imm, SET_REG_OP[#aluImm])],
+    #addLsl -> [mk_mop(MOP_KIND[#setReg], i.rd, i.rn, i.rm, i.imm, SET_REG_OP[#aluReg])],
+    #mul -> [mk_mop(MOP_KIND[#setReg], i.rd, i.rn, i.rm, 0, SET_REG_OP[#mul])],
+    #ldr -> [mk_mop(MOP_KIND[#load], i.rd, i.rn, nr, i.imm, 0)],
+    #str -> [mk_mop(MOP_KIND[#store], nr, i.rn, i.rd, i.imm, 0)],
+    #cmp -> [mk_mop(MOP_KIND[#flags], nr, i.rn, i.rm, 0, FLAGS_OP[#cmp])],
+    #csel -> [mk_mop(MOP_KIND[#ite], i.rd, i.rn, i.rm, i.cond, 0)],
+    #bcond -> [mk_mop(MOP_KIND[#branch], nr, nr, nr, pc + i.imm, BRANCH_OP[#cond])],
+    #b -> [mk_mop(MOP_KIND[#branch], nr, nr, nr, pc + i.imm, BRANCH_OP[#uncond])],
+    #movz -> [mk_mop(MOP_KIND[#setReg], i.rd, nr, nr, i.imm, SET_REG_OP[#const])],
+    _ -> a64_lower_sys(i, pc),
+  }
 }
 
 /// `lower_sys`: lowers ABI / trap / timing-mode instructions (`BL`, `RET`, `BRK`, `MSR DIT`).
@@ -407,11 +326,16 @@ a64_lower_exact(i: A64Inst, pc: int) -> [MOp] {
 ///
 /// ## Returns
 /// `[MOp]` for system-class instructions (empty for non-system instructions).
-a64_lower_sys(i: A64Inst, pc: int) -> [MOp] = if i.op == A64_BL {
-  [mk_mop(MOP_SYS, A64_REG_X0, MOP_NO_REG, MOP_NO_REG, pc + i.imm, SYS_CALL)]
-} else if i.op == A64_RET { [mk_mop(MOP_SYS, MOP_NO_REG, A64_REG_LR, MOP_NO_REG, 0, SYS_RET)] } else if i.op
-  == A64_BRK { [mk_mop(MOP_GUARD, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, i.imm, 0)] } else if i.op
-  == A64_MSR_DIT { [mk_mop(MOP_SYS, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, i.imm, SYS_DIT)] } else { [] };
+a64_lower_sys(i: A64Inst, pc: int) -> [MOp] {
+  nr = MOP_WIRE[#noReg];
+  match i.op {
+    #bl -> [mk_mop(MOP_KIND[#sys], A64_REG[#x0], nr, nr, pc + i.imm, SYS_FLAG[#call])],
+    #ret -> [mk_mop(MOP_KIND[#sys], nr, A64_REG[#lr], nr, 0, SYS_FLAG[#ret])],
+    #brk -> [mk_mop(MOP_KIND[#guard], nr, nr, nr, i.imm, 0)],
+    #msrDit -> [mk_mop(MOP_KIND[#sys], nr, nr, nr, i.imm, SYS_FLAG[#dit])],
+    _ -> [],
+  }
+}
 
 /// `lower_access`: exact memory footprint of one A64 instruction.
 ///
@@ -421,11 +345,11 @@ a64_lower_sys(i: A64Inst, pc: int) -> [MOp] = if i.op == A64_BL {
 /// ## Returns
 /// [MemAccess] (8-byte width for `LDR`/`STR`, `is_mem == false` otherwise).
 a64_lower_access(i: A64Inst) -> MemAccess = MemAccess(
-  is_mem: i.op == A64_LDR || i.op == A64_STR,
-  is_store: i.op == A64_STR,
+  is_mem: i.op == #ldr || i.op == #str,
+  is_store: i.op == #str,
   base: i.rn,
   disp: i.imm,
-  width: if i.op == A64_LDR || i.op == A64_STR then WORD_BYTES else 0,
+  width: if i.op == #ldr || i.op == #str then INT_SPEC[#wordBytes] else 0,
 );
 
 /// Canonical A64 sample set covering every opcode class and boundary immediates.
@@ -433,22 +357,22 @@ a64_lower_access(i: A64Inst) -> MemAccess = MemAccess(
 /// ## Returns
 /// Sample instructions.
 a64_samples() -> [A64Inst] = [
-  a64_inst(A64_ADD_IMM, 1, 2, 0, A64_IMM12_MAX, 0),
-  a64_inst(A64_SUB_IMM, A64_REG_LR, A64_REG_X0, 0, 0, 0),
-  a64_inst(A64_ADD_LSL, 3, 4, 4, 1, 0),
-  a64_inst(A64_ADD_LSL, 29, 28, 27, A64_SHIFT6_MAX, 0),
-  a64_inst(A64_MUL, 5, 6, 7, 0, 0),
-  a64_inst(A64_LDR, 8, 9, 0, A64_LDR_OFF_MAX, 0),
-  a64_inst(A64_STR, 10, 11, 0, WORD_BYTES, 0),
-  a64_inst(A64_CMP, 0, 12, 13, 0, 0),
-  a64_inst(A64_CSEL, 14, 15, 16, 0, SAMPLE_COND_LT),
-  a64_inst(A64_BCOND, 0, 0, 0, A64_IMM19_MIN, SAMPLE_COND_LE),
-  a64_inst(A64_BCOND, 0, 0, 0, A64_IMM19_LIMIT - 1, SAMPLE_COND_NE),
-  a64_inst(A64_B, 0, 0, 0, A64_IMM26_MIN, 0),
-  a64_inst(A64_BL, 0, 0, 0, A64_IMM26_LIMIT - 1, 0),
-  a64_inst(A64_RET, 0, 0, 0, 0, 0),
-  a64_inst(A64_BRK, 0, 0, 0, A64_IMM16_MAX, 0),
-  a64_inst(A64_MOVZ, 17, 0, 0, SAMPLE_MOVZ_IMM, 0),
-  a64_inst(A64_MSR_DIT, 0, 0, 0, CT_DIT_ON, 0),
-  a64_inst(A64_MSR_DIT, 0, 0, 0, CT_DIT_OFF, 0),
+  a64_inst(#addImm, 1, 2, 0, A64_LIM[#imm12Max], 0),
+  a64_inst(#subImm, A64_REG[#lr], A64_REG[#x0], 0, 0, 0),
+  a64_inst(#addLsl, 3, 4, 4, 1, 0),
+  a64_inst(#addLsl, 29, 28, 27, A64_LIM[#shift6Max], 0),
+  a64_inst(#mul, 5, 6, 7, 0, 0),
+  a64_inst(#ldr, 8, 9, 0, A64_LIM[#ldrOffMax], 0),
+  a64_inst(#str, 10, 11, 0, INT_SPEC[#wordBytes], 0),
+  a64_inst(#cmp, 0, 12, 13, 0, 0),
+  a64_inst(#csel, 14, 15, 16, 0, A64_SAMPLE[#condLt]),
+  a64_inst(#bcond, 0, 0, 0, A64_LIM[#imm19Min], A64_SAMPLE[#condLe]),
+  a64_inst(#bcond, 0, 0, 0, A64_LIM[#imm19Limit] - 1, A64_SAMPLE[#condNe]),
+  a64_inst(#b, 0, 0, 0, A64_LIM[#imm26Min], 0),
+  a64_inst(#bl, 0, 0, 0, A64_LIM[#imm26Limit] - 1, 0),
+  a64_inst(#ret, 0, 0, 0, 0, 0),
+  a64_inst(#brk, 0, 0, 0, A64_LIM[#imm16Max], 0),
+  a64_inst(#movz, 17, 0, 0, A64_SAMPLE[#movzImm], 0),
+  a64_inst(#msrDit, 0, 0, 0, CT_SPEC[#ditOn], 0),
+  a64_inst(#msrDit, 0, 0, 0, CT_SPEC[#ditOff], 0),
 ];
