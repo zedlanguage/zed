@@ -1,0 +1,140 @@
+//! Core-0 hardware-PMU `1x -> 8x` scaling benchmarks (`O(1)` `ExpectZero`, `O(n)` `MustAllocate`) and
+//! fail-closed negative controls (`O(n^2)` and unexpected allocation under `ExpectZero`) for
+//! `driver.middle_end.ump_interproc_sroa_pass` and `driver.middle_end.sm_fuse_pass`.
+
+import driver.middle_end.sm_fuse_pass.{sm_fuse_pass_can_run};
+
+import driver.middle_end.ump_interproc_sroa_pass.{
+  MAX_TAIL_RETURN_REGS,
+  count_distinct_funcs,
+  region_contains_apply,
+  ump_interproc_sroa_can_run,
+};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{BytePos, FileId, Span, span_new};
+
+import verify.interproc_sroa_check.{InterprocSroaEntry};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{builder_emit_const};
+
+import zir.error.{ZirError};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Default benchmark probe size for `main`.
+local PROBE_N = 64;
+
+/// Shared dummy span for synthetic ZIR fixtures.
+local dummy_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+
+/// Unwraps a fallible single-output builder call.
+local unwrap_v(res: (ModuleBuilder, int, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  ValueId,
+) = match res { #err(_) -> (fb, INVALID_IDX), (b1, _, v) -> (b1, v) };
+
+/// Unwraps a fallible `builder_begin_function` call.
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, INVALID_IDX, INVALID_IDX, []), (b1, f, r, ps) -> (b1, f, r, ps) };
+
+/// Builds a synthetic single-region leaf `ZirModule` containing `n` integer-constant nodes.
+local build_linear_leaf_module(n: int) -> (ZirModule, RegionId) {
+  sp = dummy_span();
+  (_, s_fn) = interner_intern(interner_new(), "pmu_leaf");
+  f_int = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, f_id, r_id, _) = unwrap_fn(builder_begin_function(b0, s_fn, [], true, sp), b0);
+  res = loop i {
+    initial .b = b1;
+    initial .last = INVALID_IDX;
+    while i < n;
+    (b_next, v) = unwrap_v(builder_emit_const(b, r_id, #int(i), f_int, sp), b);
+    b' = b_next;
+    last' = v;
+  };
+  b2 = if res.last >= 0 {
+    match builder_set_region_results(res.b, r_id, [res.last]) { #err(_) -> res.b, ok -> ok }
+  } else { res.b };
+  (builder_finish(builder_set_entry(b2, f_id)), r_id)
+}
+
+/// Measured `O(1)` `ExpectZero` fast-path benchmark: checks release/isolation gates with zero allocation.
+bench_o1_can_run_and_abi_gate(n: int) -> int {
+  ok = ump_interproc_sroa_can_run(true, 0)
+    && !ump_interproc_sroa_can_run(false, 0)
+    && !ump_interproc_sroa_can_run(true, 1)
+    && sm_fuse_pass_can_run(true, 0)
+    && !sm_fuse_pass_can_run(true, 1)
+    && MAX_TAIL_RETURN_REGS == 3;
+  if ok && n >= 0 then 1 else 0
+}
+
+/// Measured `O(n)` `MustAllocate` benchmark: counts distinct `FuncId`s across `n` sorted SROA entries.
+bench_alloc_count_distinct_funcs_linear(n: int) -> int {
+  entries = loop i {
+    initial .acc: [InterprocSroaEntry] = [];
+    while i < n;
+    entry = InterprocSroaEntry(func: i div 2, kind: #paramSroa(0, #tupleShape(2)));
+    acc' = acc.push(entry);
+  }.acc;
+  count_distinct_funcs(entries)
+}
+
+/// Measured `O(n)` `MustAllocate` benchmark: builds an `n`-node leaf region and scans via
+/// `region_contains_apply`.
+bench_alloc_region_contains_apply_linear(n: int) -> int {
+  (m, r_id) = build_linear_leaf_module(n);
+  if region_contains_apply(m, r_id) then 1 else 0
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+bench_neg_quadratic_n(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod 11;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Fail-closed negative control (`ExpectZero` violation): intentionally allocates heap memory.
+bench_zero_neg_unexpected_alloc(n: int) -> int {
+  xs = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(i);
+  }.acc;
+  xs.len
+}
+
+/// Entry point exercising both `O(1)` and `O(n)` mirror probes for 4-way differential parity.
+main() -> int {
+  g = bench_o1_can_run_and_abi_gate(PROBE_N);
+  c = bench_alloc_count_distinct_funcs_linear(PROBE_N);
+  r = bench_alloc_region_contains_apply_linear(PROBE_N);
+  g + c + r
+}

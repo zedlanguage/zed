@@ -1,0 +1,102 @@
+//! Release middle-end bridge for Law M4 producer-consumer state-machine product co-specialization (Unified
+//! Memory Plan Phase UMP-5: `opt.sm_fuse`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/sm_fuse_pass.rs
+
+import driver.s1_core.error.{DriverError};
+
+import opt.sm_fuse.{
+  ConsumerAutomatonSummary,
+  ProducerAutomatonSummary,
+  SmFuseStats,
+  evaluate_sm_fuse_candidate,
+  sm_fuse_config_release,
+  sm_fuse_stats_empty,
+  sm_fuse_stats_total,
+};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+/// Output of [run_sm_fuse_pass] carrying the updated module, RC plan, and fusion counters.
+struct SmFusePassOutput { module: ZirModule, rc: ModuleRcPlan, stats: SmFuseStats, changed: bool }
+
+/// Returns `true` iff Law M4 state-machine fusion may run (`allow_rec_transform` and zero `@cryptosafe`).
+sm_fuse_pass_can_run(allow_rec_transform: bool, cryptosafe_count: int) -> bool = allow_rec_transform
+  && cryptosafe_count == 0;
+
+/// Validates `m` and computes a verified Perceus RC plan (`validate_and_plan_rc`).
+local validate_and_plan_rc(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan))
+  | #err(DriverError) = match validate_module(m) {
+  #err(e) -> #err(#opt(zir_error_show(e))),
+  #ok -> match plan_module_rc(m) {
+    #err(e) -> #err(#opt(rc_plan_error_show(e))),
+    #ok(rc) -> {
+      m_aliased = apply_alias_facts(m, rc);
+      match verify_rc_balance(m_aliased, rc) {
+        #err(e) -> #err(#opt(rc_plan_error_show(e))),
+        #ok -> #ok((m_aliased, rc)),
+      }
+    },
+  },
+};
+
+/// Runs Law M4 state-machine product co-specialization with a precomputed candidate and `stats`,
+/// re-validating ZIR and Perceus RC when at least one pair fused.
+run_sm_fuse_pass_with(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  allow_rec_transform: bool,
+  candidate: ZirModule,
+  stats: SmFuseStats,
+) -> #ok(SmFusePassOutput) | #err(DriverError) = if !sm_fuse_pass_can_run(
+  allow_rec_transform,
+  opt.cryptosafe_funcs.len,
+) {
+  #ok(SmFusePassOutput(module: opt, rc:, stats: sm_fuse_stats_empty(), changed: false))
+} else if sm_fuse_stats_total(stats) == 0 {
+  #ok(SmFusePassOutput(module: opt, rc:, stats:, changed: false))
+} else {
+  match validate_and_plan_rc(candidate) {
+    #err(e) -> #err(e),
+    #ok((m_valid, new_rc)) -> #ok(SmFusePassOutput(module: m_valid, rc: new_rc, stats:, changed: true)),
+  }
+};
+
+/// Evaluates Law M4 producer-consumer eligibility over `opt` in release mode (skipped under `@fuel` or
+/// `@cryptosafe` isolation), validating and recomputing Perceus RC when fusion is admitted.
+run_sm_fuse_pass(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  allow_rec_transform: bool,
+  prod: ProducerAutomatonSummary,
+  cons: ConsumerAutomatonSummary,
+  pre_nodes: int,
+  est_post_nodes: int,
+) -> #ok(SmFusePassOutput) | #err(DriverError) = if !sm_fuse_pass_can_run(
+  allow_rec_transform,
+  opt.cryptosafe_funcs.len,
+) { #ok(SmFusePassOutput(module: opt, rc:, stats: sm_fuse_stats_empty(), changed: false)) } else {
+  cfg = sm_fuse_config_release();
+  match evaluate_sm_fuse_candidate(cfg, prod, cons, pre_nodes, est_post_nodes) {
+    #fuse(short_circuit) -> {
+      sc_count = if short_circuit { 1 } else { 0 };
+      st = sm_fuse_stats_empty() with { intra_proc_fusions = 1, early_exit_short_circuits = sc_count };
+      run_sm_fuse_pass_with(opt, rc, allow_rec_transform, opt, st)
+    },
+    _ -> #ok(SmFusePassOutput(module: opt, rc:, stats: sm_fuse_stats_empty(), changed: false)),
+  }
+};

@@ -1,0 +1,320 @@
+//! Release middle-end bridge for UMP-3A certified inter-procedural SROA
+//! (`opt.interproc_sroa.pass.sroa_interproc_aggregates`) certified fail-closed by
+//! `verify.interproc_sroa_check.verify_interproc_sroa_cert` (`#proved`) and
+//! `verify.memory_plan_check.verify_memory_plan_cert_against_truth`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/ump_interproc_sroa_pass.rs
+
+import driver.middle_end.ump_rc_spec_pass.{finalize_rc_spec_candidate};
+
+import driver.s1_core.error.{DriverError};
+
+import intern.interner.{StringInterner};
+
+import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_release};
+
+import opt.interproc_sroa.pass.{InterprocSroaError, InterprocSroaOutcome, sroa_interproc_aggregates};
+
+import opt.interproc_sroa.rewrite_ops.{interproc_sroa_stats_changed};
+
+import verify.grade.{Grade};
+
+import verify.interproc_sroa_check.{InterprocSroaCertError, InterprocSroaEntry, verify_interproc_sroa_cert};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{ZirModule, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.memory_plan_eval.{plan_static_memory};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+/// Maximum register-return width for widened `CallConv::Tail` multi-return signatures.
+MAX_TAIL_RETURN_REGS = 3;
+
+/// Output of [run_ump_interproc_sroa_pass] carrying the updated module, RC plan, and counters.
+struct UmpInterprocSroaPassOutput {
+  module: ZirModule,
+  rc: ModuleRcPlan,
+  funcs_rewritten: int,
+  aggregates_eliminated: int,
+  changed: bool,
+}
+
+/// Returns `true` iff UMP-3A inter-procedural SROA may run (`allow_rec_transform` and zero `@cryptosafe`).
+ump_interproc_sroa_can_run(allow_rec_transform: bool, cryptosafe_count: int) -> bool = allow_rec_transform
+  && cryptosafe_count == 0;
+
+/// Enforces `Grade == #proved`, failing closed on any lower certification grade.
+local ensure_proved_grade(grade: Grade) -> #ok | #err(DriverError) = match grade {
+  #proved -> #ok,
+  #checked -> #err(#runtime("ump interproc_sroa_cert grade #checked is below #proved")),
+  #assumed -> #err(#runtime("ump interproc_sroa_cert grade #assumed is below #proved")),
+  #axiom -> #err(#runtime("ump interproc_sroa_cert grade #axiom is below #proved")),
+};
+
+/// Formats an `InterprocSroaCertError` into a concise fail-closed diagnostic string.
+local format_sroa_cert_err(err: InterprocSroaCertError) -> Utf8String = match err {
+  #invalidZir(e) -> "invalid ZIR: " ++ zir_error_show(e),
+  #certMismatch(msg) -> "cert mismatch: " ++ msg,
+  #isolationViolation(_, msg) -> "isolation violation: " ++ msg,
+  #invalidEntry(_, msg) -> "invalid entry: " ++ msg,
+  #arityMismatch(_, _, _, msg) -> "arity mismatch: " ++ msg,
+};
+
+/// Formats an `InterprocSroaError` into a concise fail-closed diagnostic string.
+local format_sroa_err(err: InterprocSroaError) -> Utf8String = match err {
+  #invalidZir(e) -> "invalid ZIR: " ++ zir_error_show(e),
+  #certFailed(ce) -> format_sroa_cert_err(ce),
+};
+
+/// Counts distinct consecutive `FuncId`s in sorted `entries`.
+count_distinct_funcs(entries: [InterprocSroaEntry]) -> int = loop i {
+  initial .count = 0;
+  initial .has_prev = false;
+  initial .prev = 0;
+  if i >= entries.len {
+    break;
+  };
+  fid = match entries[i] { #outOfBounds -> -1, entry -> entry.func };
+  if fid >= 0 && (!has_prev || prev != fid) {
+    count' = count + 1;
+    has_prev' = true;
+    prev' = fid;
+  };
+}.count;
+
+/// Appends all region IDs in `xs` onto `stack`.
+local push_regions(stack: [RegionId], xs: [RegionId]) -> [RegionId] = loop i {
+  initial .acc = stack;
+  if i >= xs.len {
+    break;
+  };
+  match xs[i] {
+    #outOfBounds -> {
+      break;
+    },
+    rid -> {
+      acc' = acc.push(rid);
+    },
+  };
+}.acc;
+
+/// Inspects a single node at `nid` for `#apply`/`#elseHandle` or pushes its child regions onto `st`.
+local step_node_scan(m: ZirModule, nid: int, st: [RegionId]) -> (bool, [RegionId]) = match m.nodes[nid] {
+  #outOfBounds -> (false, st),
+  node -> match node.kind {
+    #apply(_) -> (true, st),
+    #elseHandle(_, _, _) -> (true, st),
+    #theta(body) -> (false, st.push(body)),
+    #lambda(body, _, _) -> (false, st.push(body)),
+    #gamma(branches) -> {
+      brs: [RegionId] = match zir_region_pool_slice(m, branches) { #none -> [], #some(xs) -> xs };
+      (false, push_regions(st, brs))
+    },
+    #parBool(_, _, branches) -> {
+      brs: [RegionId] = match zir_region_pool_slice(m, branches) { #none -> [], #some(xs) -> xs };
+      (false, push_regions(st, brs))
+    },
+    #parFork(_, _, _, branches) -> {
+      brs: [RegionId] = match zir_region_pool_slice(m, branches) { #none -> [], #some(xs) -> xs };
+      (false, push_regions(st, brs))
+    },
+    #dagSchedule(_, branches, _) -> {
+      brs: [RegionId] = match zir_region_pool_slice(m, branches) { #none -> [], #some(xs) -> xs };
+      (false, push_regions(st, brs))
+    },
+    _ -> (false, st),
+  },
+};
+
+/// Scans nodes of region `rid` for `#apply`/`#elseHandle`, pushing nested child regions onto `stack`.
+local scan_region_nodes(m: ZirModule, rid: RegionId, stack: [RegionId]) -> (
+  bool,
+  [RegionId],
+) = match m.regions[rid] {
+  #outOfBounds -> (false, stack),
+  reg -> {
+    nodes = reg.nodes;
+    res = loop i {
+      initial .found = false;
+      initial .st = stack;
+      if i >= nodes.len || found {
+        break;
+      };
+      nid = match nodes[i] { #outOfBounds -> -1, v -> v };
+      (hit, next_st) = step_node_scan(m, nid, st);
+      if hit {
+        found' = true;
+      } else {
+        st' = next_st;
+      };
+    };
+    (res.found, res.st)
+  },
+};
+
+/// Returns `true` iff any region reachable from `root` contains `#apply` or `#elseHandle`.
+region_contains_apply(m: ZirModule, root: RegionId) -> bool = loop {
+  initial .stack = [root];
+  initial .found = false;
+  if found || stack.len == 0 {
+    break;
+  };
+  top_idx = stack.len - 1;
+  top = match stack[top_idx] { #outOfBounds -> -1, v -> v };
+  rest = stack.slice(0, top_idx);
+  (hit, next_st) = scan_region_nodes(m, top, rest);
+  if hit {
+    found' = true;
+    stack' = [];
+  } else {
+    stack' = next_st;
+  };
+}.found;
+
+/// Returns `true` iff `fid` is a leaf function whose widened result count fits within `max_regs`.
+is_leaf_multi_return_safe(m: ZirModule, fid: FuncId, max_regs: int) -> bool = match m.funcs[fid] {
+  #outOfBounds -> false,
+  func -> match m.regions[func.body] {
+    #outOfBounds -> false,
+    body -> body.results.len <= max_regs && !region_contains_apply(m, func.body),
+  },
+};
+
+/// Returns `true` iff any `#returnSroa` entry violates leaf register-return ABI constraints.
+has_incompatible_return_abi(m: ZirModule, entries: [InterprocSroaEntry]) -> bool = loop i {
+  initial .bad = false;
+  if i >= entries.len || bad {
+    break;
+  };
+  match entries[i] {
+    #outOfBounds -> {
+      break;
+    },
+    entry -> {
+      is_ret = match entry.kind { #returnSroa(_, _) -> true, #paramSroa(_, _) -> false };
+      if is_ret && !is_leaf_multi_return_safe(m, entry.func, MAX_TAIL_RETURN_REGS) {
+        bad' = true;
+      };
+    },
+  };
+}.bad;
+
+/// Finalizes a verified SROA candidate by computing its `StaticMemoryPlan` and invoking
+/// `finalize_rc_spec_candidate`.
+local finalize_sroa_candidate(candidate: ZirModule, interner: StringInterner, had_ddg: bool) -> #ok(
+  (ZirModule, ModuleRcPlan),
+)
+  | #err(DriverError) = match plan_module_rc(candidate) {
+  #err(e) -> #err(#opt(rc_plan_error_show(e))),
+  #ok(rc_cand) -> match plan_static_memory(candidate, rc_cand) {
+    #err(e) -> #err(#runtime("ump interproc_sroa memory plan failed: " ++ rc_plan_error_show(e))),
+    #ok(mem_plan) -> finalize_rc_spec_candidate(candidate, interner, had_ddg, mem_plan, mem_plan, #proved),
+  },
+};
+
+/// Runs UMP-3A inter-procedural SROA against an injectable `sroa_outcome`; every tiny-TCB
+/// `verify.interproc_sroa_check` and memory-plan check runs unconditionally so tampered rewrites fail closed.
+run_ump_interproc_sroa_pass_with(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  interner: StringInterner,
+  allow_rec_transform: bool,
+  sroa_outcome: InterprocSroaOutcome,
+) -> #ok(UmpInterprocSroaPassOutput) | #err(DriverError) = if !ump_interproc_sroa_can_run(
+  allow_rec_transform,
+  opt.cryptosafe_funcs.len,
+) {
+  #ok(
+    UmpInterprocSroaPassOutput(
+      module: opt,
+      rc:,
+      funcs_rewritten: 0,
+      aggregates_eliminated: 0,
+      changed: false,
+    ),
+  )
+} else {
+  match sroa_outcome {
+    #err(e) -> #err(#runtime("ump interproc_sroa failed: " ++ format_sroa_err(e))),
+    #ok(out) -> if !interproc_sroa_stats_changed(out.stats) {
+      #ok(
+        UmpInterprocSroaPassOutput(
+          module: opt,
+          rc:,
+          funcs_rewritten: 0,
+          aggregates_eliminated: 0,
+          changed: false,
+        ),
+      )
+    } else {
+      match out.cert {
+        #none -> #err(#runtime("ump interproc_sroa_cert missing for changed module")),
+        #some(cert) -> match verify_interproc_sroa_cert(opt, out.module, interner, cert) {
+          #err(e) -> #err(#runtime("ump interproc_sroa_cert rejected: " ++ format_sroa_cert_err(e))),
+          #ok(cert_report) -> match ensure_proved_grade(cert_report.grade) {
+            #err(e) -> #err(e),
+            #ok -> if has_incompatible_return_abi(out.module, cert.entries) {
+              #ok(
+                UmpInterprocSroaPassOutput(
+                  module: opt,
+                  rc:,
+                  funcs_rewritten: 0,
+                  aggregates_eliminated: 0,
+                  changed: false,
+                ),
+              )
+            } else {
+              had_ddg = opt.ddg_ranks.len > 0;
+              match finalize_sroa_candidate(out.module, interner, had_ddg) {
+                #err(e) -> #err(e),
+                #ok((final_mod, new_rc)) -> #ok(
+                  UmpInterprocSroaPassOutput(
+                    module: final_mod,
+                    rc: new_rc,
+                    funcs_rewritten: count_distinct_funcs(cert.entries),
+                    aggregates_eliminated: out.stats.allocations_eliminated,
+                    changed: true,
+                  ),
+                ),
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+};
+
+/// Runs certified inter-procedural SROA (`UMP-3A`) in release mode, skipped under `@fuel`
+/// (`!allow_rec_transform`) or `@cryptosafe` isolation.
+run_ump_interproc_sroa_pass(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  interner: StringInterner,
+  allow_rec_transform: bool,
+) -> #ok(UmpInterprocSroaPassOutput) | #err(DriverError) = if !ump_interproc_sroa_can_run(
+  allow_rec_transform,
+  opt.cryptosafe_funcs.len,
+) {
+  #ok(
+    UmpInterprocSroaPassOutput(
+      module: opt,
+      rc:,
+      funcs_rewritten: 0,
+      aggregates_eliminated: 0,
+      changed: false,
+    ),
+  )
+} else {
+  cfg = interproc_sroa_config_release() with { max_fields = MAX_TAIL_RETURN_REGS };
+  out = sroa_interproc_aggregates(opt, interner, cfg);
+  run_ump_interproc_sroa_pass_with(opt, rc, interner, allow_rec_transform, out)
+};

@@ -1,0 +1,306 @@
+//! Pure-Zed parity and fail-closed unit tests for `driver.middle_end.ump_interproc_sroa_pass` and
+//! `driver.middle_end.sm_fuse_pass`.
+
+import driver.middle_end.sm_fuse_pass.{run_sm_fuse_pass, sm_fuse_pass_can_run};
+
+import driver.middle_end.ump_interproc_sroa_pass.{
+  MAX_TAIL_RETURN_REGS,
+  count_distinct_funcs,
+  has_incompatible_return_abi,
+  is_leaf_multi_return_safe,
+  region_contains_apply,
+  run_ump_interproc_sroa_pass,
+  run_ump_interproc_sroa_pass_with,
+  ump_interproc_sroa_can_run,
+};
+
+import hash.digest.{digest_from_bytes};
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_release};
+
+import opt.interproc_sroa.pass.{InterprocSroaResult, sroa_interproc_aggregates};
+
+import opt.interproc_sroa.rewrite_ops.{interproc_sroa_stats_zero};
+
+import opt.interproc_sroa.sroa_test.{build_return_param_chain_mod};
+
+import opt.sm_fuse.{ConsumerAutomatonSummary, ProducerAutomatonSummary};
+
+import span.types.{BytePos, FileId, Span, span_new};
+
+import verify.interproc_sroa_check.{InterprocSroaEntry};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_record_cryptosafe,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_typed,
+};
+
+import zir.builder_emit.{builder_emit_apply, builder_emit_const};
+
+import zir.error.{ZirError};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.rc_insert.{plan_module_rc};
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Sample integer constant used in synthetic ZIR fixtures.
+local SAMPLE_VAL = 42;
+
+/// Width exceeding `MAX_TAIL_RETURN_REGS` (`3`).
+local WIDE_RETURN_ARITY = 4;
+
+/// Shared dummy span for synthetic ZIR fixtures.
+local dummy_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+
+/// Unwraps a fallible single-output builder call.
+local unwrap_v(res: (ModuleBuilder, int, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  ValueId,
+) = match res { #err(_) -> (fb, INVALID_IDX), (b1, _, v) -> (b1, v) };
+
+/// Unwraps a fallible `builder_begin_function` call.
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, INVALID_IDX, INVALID_IDX, []), (b1, f, r, ps) -> (b1, f, r, ps) };
+
+/// Unwraps a fallible `builder_emit_apply` call.
+local unwrap_apply(res: (ModuleBuilder, int, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  [ValueId],
+) = match res { #err(_) -> (fb, []), (b1, _, vs) -> (b1, vs) };
+
+/// Builds a synthetic 2-function module with a leaf function returning `ret_arity` ints and a non-leaf
+/// caller.
+local build_leaf_and_caller(ret_arity: int) -> (ZirModule, FuncId, FuncId) {
+  sp = dummy_span();
+  (it0, s_leaf) = interner_intern(interner_new(), "leaf_fn");
+  (_, s_caller) = interner_intern(it0, "caller_fn");
+  f_int = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, f_leaf, r_leaf, _) = unwrap_fn(builder_begin_function(b0, s_leaf, [], false, sp), b0);
+  (b2, c0) = unwrap_v(builder_emit_const(b1, r_leaf, #int(SAMPLE_VAL), f_int, sp), b1);
+  rets = loop i {
+    initial .acc: [ValueId] = [];
+    while i < ret_arity;
+    acc' = acc.push(c0);
+  }.acc;
+  b3 = match builder_set_region_results(b2, r_leaf, rets) { #err(_) -> b2, ok -> ok };
+  (b4, f_caller, r_caller, _) = unwrap_fn(builder_begin_function(b3, s_caller, [], true, sp), b3);
+  out_facts = loop i {
+    initial .acc = [];
+    while i < ret_arity;
+    acc' = acc.push(f_int);
+  }.acc;
+  (b5, outs) = unwrap_apply(builder_emit_apply(b4, r_caller, #direct(f_leaf), [], out_facts, sp), b4);
+  r0 = outs[0] else #outOfBounds -> c0;
+  b6 = match builder_set_region_results(b5, r_caller, [r0]) { #err(_) -> b5, ok -> ok };
+  (builder_finish(builder_set_entry(b6, f_caller)), f_leaf, f_caller)
+}
+
+/// Builds a tiny valid 1-function ZIR module for `sm_fuse_pass` tests.
+local build_tiny_valid_mod(mark_crypto: bool) -> (ZirModule, StringInterner) {
+  sp = dummy_span();
+  (it0, s_main) = interner_intern(interner_new(), "tiny_main");
+  b0 = builder_new();
+  (b1, f_main, r_main, ps) = unwrap_fn(
+    builder_begin_function(b0, s_main, [param_spec_typed(#none, #int)], true, sp),
+    b0,
+  );
+  p0 = ps[0] else #outOfBounds -> INVALID_IDX;
+  b2 = match builder_set_region_results(b1, r_main, [p0]) { #err(_) -> b1, ok -> ok };
+  b3 = if mark_crypto { builder_record_cryptosafe(b2, f_main) } else { b2 };
+  (builder_finish(builder_set_entry(b3, f_main)), it0)
+}
+
+/// Verifies `ump_interproc_sroa_can_run` and `sm_fuse_pass_can_run` under release, `@fuel`, and
+/// `@cryptosafe`.
+test_pass_can_run_gates() -> bool {
+  sroa_rel = ump_interproc_sroa_can_run(true, 0);
+  sroa_fuel = !ump_interproc_sroa_can_run(false, 0);
+  sroa_crypto = !ump_interproc_sroa_can_run(true, 1);
+  sm_rel = sm_fuse_pass_can_run(true, 0);
+  sm_fuel = !sm_fuse_pass_can_run(false, 0);
+  sm_crypto = !sm_fuse_pass_can_run(true, 2);
+  sroa_rel && sroa_fuel && sroa_crypto && sm_rel && sm_fuel && sm_crypto
+}
+
+/// Verifies `count_distinct_funcs` on empty, singleton, duplicate, and multi-function sorted lists.
+test_count_distinct_funcs() -> bool {
+  e0 = InterprocSroaEntry(func: 0, kind: #paramSroa(0, #tupleShape(2)));
+  e0_dup = InterprocSroaEntry(func: 0, kind: #returnSroa(0, #tupleShape(2)));
+  e2 = InterprocSroaEntry(func: 2, kind: #paramSroa(0, #tupleShape(2)));
+  e5 = InterprocSroaEntry(func: 5, kind: #returnSroa(0, #tupleShape(2)));
+  count_distinct_funcs([]) == 0
+    && count_distinct_funcs([e0]) == 1
+    && count_distinct_funcs([e0, e0_dup]) == 1
+    && count_distinct_funcs([e0, e0_dup, e2, e5]) == 3
+}
+
+/// Verifies `region_contains_apply`, `is_leaf_multi_return_safe`, and `has_incompatible_return_abi`.
+test_leaf_and_return_abi_guards() -> bool {
+  (m_ok, f_leaf_ok, f_caller_ok) = build_leaf_and_caller(MAX_TAIL_RETURN_REGS);
+  (m_wide, f_leaf_wide, _) = build_leaf_and_caller(WIDE_RETURN_ARITY);
+  leaf_body = match m_ok.funcs[f_leaf_ok] { #outOfBounds -> INVALID_IDX, fn_rec -> fn_rec.body };
+  caller_body = match m_ok.funcs[f_caller_ok] { #outOfBounds -> INVALID_IDX, fn_rec -> fn_rec.body };
+  no_apply_leaf = !region_contains_apply(m_ok, leaf_body);
+  has_apply_caller = region_contains_apply(m_ok, caller_body);
+  leaf_safe = is_leaf_multi_return_safe(m_ok, f_leaf_ok, MAX_TAIL_RETURN_REGS);
+  caller_unsafe = !is_leaf_multi_return_safe(m_ok, f_caller_ok, MAX_TAIL_RETURN_REGS);
+  wide_unsafe = !is_leaf_multi_return_safe(m_wide, f_leaf_wide, MAX_TAIL_RETURN_REGS);
+  ret_leaf = InterprocSroaEntry(func: f_leaf_ok, kind: #returnSroa(0, #tupleShape(2)));
+  ret_caller = InterprocSroaEntry(func: f_caller_ok, kind: #returnSroa(0, #tupleShape(2)));
+  param_caller = InterprocSroaEntry(func: f_caller_ok, kind: #paramSroa(0, #tupleShape(2)));
+  abi_ok = !has_incompatible_return_abi(m_ok, [ret_leaf, param_caller]);
+  abi_bad = has_incompatible_return_abi(m_ok, [ret_caller]);
+  no_apply_leaf && has_apply_caller && leaf_safe && caller_unsafe && wide_unsafe && abi_ok && abi_bad
+}
+
+/// Verifies release `run_ump_interproc_sroa_pass` rewrites `build_return_param_chain_mod` and skips `@fuel`.
+test_sroa_pass_release_and_fuel_skip() -> bool {
+  (m, interner) = build_return_param_chain_mod();
+  match plan_module_rc(m) {
+    #err(_) -> false,
+    #ok(rc) -> {
+      fuel_ok = match run_ump_interproc_sroa_pass(m, rc, interner, false) {
+        #ok(out) -> !out.changed && out.funcs_rewritten == 0 && out.aggregates_eliminated == 0,
+        #err(_) -> false,
+      };
+      rel_ok = match run_ump_interproc_sroa_pass(m, rc, interner, true) {
+        #ok(out) -> out.changed && out.funcs_rewritten >= 1 && out.aggregates_eliminated >= 1,
+        #err(_) -> false,
+      };
+      fuel_ok && rel_ok
+    },
+  }
+}
+
+/// Verifies fail-closed rejection when `cert` is missing or tampered on a changed SROA rewrite.
+test_sroa_pass_fail_closed_cert_tamper() -> bool {
+  (m, interner) = build_return_param_chain_mod();
+  match plan_module_rc(m) {
+    #err(_) -> false,
+    #ok(rc) -> {
+      cfg = interproc_sroa_config_release() with { max_fields = MAX_TAIL_RETURN_REGS };
+      raw_out = sroa_interproc_aggregates(m, interner, cfg);
+      missing_rejected = match raw_out {
+        #err(_) -> false,
+        #ok(res) -> {
+          no_cert = InterprocSroaResult(module: res.module, stats: res.stats, cert: #none, audit: #none);
+          match run_ump_interproc_sroa_pass_with(m, rc, interner, true, #ok(no_cert)) {
+            #err(_) -> true,
+            #ok(_) -> false,
+          }
+        },
+      };
+      tamper_rejected = match raw_out {
+        #err(_) -> false,
+        #ok(res) -> match res.cert {
+          #none -> false,
+          #some(c) -> {
+            bad_cert = c with { cert_digest = digest_from_bytes([0, 0, 0, 0]) };
+            bad_res = InterprocSroaResult(
+              module: res.module,
+              stats: res.stats,
+              cert: #some(bad_cert),
+              audit: #none,
+            );
+            match run_ump_interproc_sroa_pass_with(m, rc, interner, true, #ok(bad_res)) {
+              #err(_) -> true,
+              #ok(_) -> false,
+            }
+          },
+        },
+      };
+      unchanged_ok = {
+        noop_res = InterprocSroaResult(
+          module: m,
+          stats: interproc_sroa_stats_zero(),
+          cert: #none,
+          audit: #none,
+        );
+        match run_ump_interproc_sroa_pass_with(m, rc, interner, true, #ok(noop_res)) {
+          #ok(out) -> !out.changed && out.funcs_rewritten == 0,
+          #err(_) -> false,
+        }
+      };
+      missing_rejected && tamper_rejected && unchanged_ok
+    },
+  }
+}
+
+/// Verifies `run_sm_fuse_pass` handles `@fuel`/`@cryptosafe` skip, rejection, and admitted RC validation.
+test_sm_fuse_pass_parity() -> bool {
+  (m, _) = build_tiny_valid_mod(false);
+  (m_crypto, _) = build_tiny_valid_mod(true);
+  good_prod = ProducerAutomatonSummary(
+    outer_node: 0,
+    state_arity: 2,
+    emission_sites: 1,
+    proved_total: true,
+    violates_isolation: false,
+  );
+  good_cons = ConsumerAutomatonSummary(
+    outer_node: 1,
+    state_arity: 2,
+    has_early_exit: true,
+    mid_escapes: false,
+    violates_isolation: false,
+  );
+  bad_cons = good_cons with { mid_escapes = true };
+  match plan_module_rc(m) {
+    #err(_) -> false,
+    #ok(rc) -> match plan_module_rc(m_crypto) {
+      #err(_) -> false,
+      #ok(rc_crypto) -> {
+        fuel_skip = match run_sm_fuse_pass(m, rc, false, good_prod, good_cons, 10, 12) {
+          #ok(out) -> !out.changed && out.stats.intra_proc_fusions == 0,
+          #err(_) -> false,
+        };
+        crypto_skip = match run_sm_fuse_pass(m_crypto, rc_crypto, true, good_prod, good_cons, 10, 12) {
+          #ok(out) -> !out.changed && out.stats.intra_proc_fusions == 0,
+          #err(_) -> false,
+        };
+        rejected_ok = match run_sm_fuse_pass(m, rc, true, good_prod, bad_cons, 10, 12) {
+          #ok(out) -> !out.changed && out.stats.intra_proc_fusions == 0,
+          #err(_) -> false,
+        };
+        admitted_ok = match run_sm_fuse_pass(m, rc, true, good_prod, good_cons, 10, 12) {
+          #ok(out) -> out.changed
+            && out.stats.intra_proc_fusions == 1
+            && out.stats.early_exit_short_circuits == 1,
+          #err(_) -> false,
+        };
+        fuel_skip && crypto_skip && rejected_ok && admitted_ok
+      },
+    },
+  }
+}
+
+/// Entry point executing all UMP-3A SROA and Law M4 `sm_fuse_pass` unit assertions.
+main() -> int {
+  ok = test_pass_can_run_gates()
+    && test_count_distinct_funcs()
+    && test_leaf_and_return_abi_guards()
+    && test_sroa_pass_release_and_fuel_skip()
+    && test_sroa_pass_fail_closed_cert_tamper()
+    && test_sm_fuse_pass_parity();
+  if ok then 0 else 1
+}

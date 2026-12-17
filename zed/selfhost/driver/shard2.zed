@@ -8,6 +8,10 @@ import driver.live_patch.{live_patch_self_check};
 
 import driver.middle_end.{compile_config_default, middle_end_report_new};
 
+import driver.middle_end.sm_fuse_pass.{sm_fuse_pass_can_run};
+
+import driver.middle_end.ump_interproc_sroa_pass.{ump_interproc_sroa_can_run};
+
 import driver.middle_end.ump_rc_spec_pass.{ump_rc_spec_can_run};
 
 import driver.oracle.{oracle_config_default, sanitize_oracle_tag};
@@ -111,7 +115,11 @@ driver_shard2_smoke() -> int {
   me_ok = compile_config_default().use_prelude
     && middle_end_report_new(#meRelease, 4).nodes_before == 4
     && ump_rc_spec_can_run(true, 0)
-    && !ump_rc_spec_can_run(true, 1);
+    && !ump_rc_spec_can_run(true, 1)
+    && ump_interproc_sroa_can_run(true, 0)
+    && !ump_interproc_sroa_can_run(true, 1)
+    && sm_fuse_pass_can_run(true, 0)
+    && !sm_fuse_pass_can_run(true, 1);
   (exit_c, supp) = classify_cli_exit(#cliRetInt(0), true);
   orc_ok = sanitize_oracle_tag("a/b") == "a_b"
     && normalize_any_canon("set:{int:1}") == "map:{int:1=>int:1}"
