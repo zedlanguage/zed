@@ -1,0 +1,235 @@
+//! Closure Defunctionalization & Known-Closure Devirtualization Pass (`docs/TODO.md` §6.1).
+//!
+//! Mirrors: crates/zed-opt/src/closure_defunc/mod.rs Mirrors: crates/zed-opt/src/closure_defunc/plan.rs
+//! Mirrors: crates/zed-opt/src/closure_defunc/analyze.rs Mirrors:
+//! crates/zed-opt/src/closure_defunc/analyze_ctrl.rs Mirrors: crates/zed-opt/src/closure_defunc/clone.rs
+//! Mirrors: crates/zed-opt/src/closure_defunc/rewrite.rs Mirrors: crates/zed-opt/src/closure_defunc/prune.rs
+//! Mirrors: crates/zed-opt/src/closure_defunc/verify.rs
+
+/// Default maximum distinct lambda tags lowered to a tagged-switch `Gamma`.
+DEFAULT_MAX_SWITCH_TAGS = 4;
+
+/// Default maximum ZIR node count in a pure closure-returning factory body.
+DEFAULT_MAX_FACTORY_NODES = 16;
+
+/// Default maximum unboxed capture count per specialized closure.
+DEFAULT_MAX_CAPTURES = 8;
+
+/// Hard upper bound on tagged-switch variants accepted by the tiny-TCB certificate verifier.
+MAX_CERT_SWITCH_TAGS = 4;
+
+/// Configuration bounds for closure defunctionalization and devirtualization.
+struct ClosureDefuncConfig {
+  enabled: bool,
+  max_switch_tags: int,
+  max_factory_nodes: int,
+  max_captures: int,
+  certify: bool,
+}
+
+/// Default release configuration for [ClosureDefuncConfig].
+closure_defunc_config_release() -> ClosureDefuncConfig = {
+  enabled: true,
+  max_switch_tags: DEFAULT_MAX_SWITCH_TAGS,
+  max_factory_nodes: DEFAULT_MAX_FACTORY_NODES,
+  max_captures: DEFAULT_MAX_CAPTURES,
+  certify: true,
+};
+
+/// Disabled configuration for [ClosureDefuncConfig].
+closure_defunc_config_disabled() -> ClosureDefuncConfig = {
+  enabled: false,
+  max_switch_tags: DEFAULT_MAX_SWITCH_TAGS,
+  max_factory_nodes: DEFAULT_MAX_FACTORY_NODES,
+  max_captures: DEFAULT_MAX_CAPTURES,
+  certify: false,
+};
+
+/// Summary counters emitted by a closure defunctionalization pass.
+struct ClosureDefuncStats {
+  direct_calls_devirtualized: int,
+  switch_calls_devirtualized: int,
+  specialized_funcs_created: int,
+  factories_eliminated: int,
+  lambdas_eliminated: int,
+  captures_unboxed: int,
+}
+
+/// Constructs zeroed [ClosureDefuncStats].
+closure_defunc_stats_empty() -> ClosureDefuncStats = {
+  direct_calls_devirtualized: 0,
+  switch_calls_devirtualized: 0,
+  specialized_funcs_created: 0,
+  factories_eliminated: 0,
+  lambdas_eliminated: 0,
+  captures_unboxed: 0,
+};
+
+/// Total indirect call sites rewritten (direct + tagged switch).
+closure_defunc_total_devirtualized(s: ClosureDefuncStats) -> int = s.direct_calls_devirtualized
+  + s.switch_calls_devirtualized;
+
+/// Total dead closure allocations eliminated (lambdas + pure factories).
+closure_defunc_total_eliminated(s: ClosureDefuncStats) -> int = s.lambdas_eliminated + s.factories_eliminated;
+
+/// Summary of a candidate pure closure-returning factory function.
+struct FactoryCandidate {
+  in_cryptosafe: bool,
+  result_count: int,
+  node_count: int,
+  returns_lambda: bool,
+  pure_setup_only: bool,
+  all_captures_are_params: bool,
+  capture_count: int,
+}
+
+/// Summary of a candidate `ApplyTarget::Indirect` devirtualization site.
+struct CallSiteSummary {
+  in_cryptosafe: bool,
+  known_tag_count: int,
+  max_capture_count: int,
+  call_arg_count: int,
+  expected_param_count: int,
+}
+
+/// Decision outcome for factory eligibility or indirect call devirtualization.
+type DefuncDecision = #devirtDirect(int)
+  | #devirtSwitch(int)
+  | #factoryAccepted(int)
+  | #rejectDisabled
+  | #rejectCryptosafe
+  | #rejectFactoryShape
+  | #rejectFactoryBudget
+  | #rejectCaptureBudget
+  | #rejectSwitchBudget
+  | #rejectArity;
+
+/// Evaluates whether a function qualifies as a pure closure-returning factory.
+evaluate_factory_candidate(
+  cfg: ClosureDefuncConfig,
+  f: FactoryCandidate,
+) -> DefuncDecision = if !cfg.enabled { #rejectDisabled } else if f.in_cryptosafe {
+  #rejectCryptosafe
+} else if f.node_count > cfg.max_factory_nodes { #rejectFactoryBudget } else if f.capture_count
+  > cfg.max_captures { #rejectCaptureBudget } else if f.result_count != 1
+  || !f.returns_lambda
+  || !f.pure_setup_only
+  || !f.all_captures_are_params { #rejectFactoryShape } else { #factoryAccepted(f.capture_count) };
+
+/// Evaluates whether an `ApplyTarget::Indirect` site lowers to direct call or tagged switch.
+evaluate_devirt_site(cfg: ClosureDefuncConfig, site: CallSiteSummary) -> DefuncDecision = if !cfg.enabled {
+  #rejectDisabled
+} else if site.in_cryptosafe { #rejectCryptosafe } else if site.call_arg_count != site.expected_param_count {
+  #rejectArity
+} else if site.max_capture_count > cfg.max_captures { #rejectCaptureBudget } else {
+  cap_tags = if cfg.max_switch_tags < MAX_CERT_SWITCH_TAGS { cfg.max_switch_tags } else {
+    MAX_CERT_SWITCH_TAGS
+  };
+  if site.known_tag_count == 1 { #devirtDirect(site.max_capture_count) } else if site.known_tag_count >= 2
+    && site.known_tag_count <= cap_tags { #devirtSwitch(site.known_tag_count) } else { #rejectSwitchBudget }
+};
+
+/// Tiny-TCB certificate entry summary mirroring `crates/zed-opt/src/closure_defunc/verify.rs`.
+struct CertEntrySummary {
+  apply_in_cryptosafe: bool,
+  lambda_in_cryptosafe: bool,
+  tag_count: int,
+  spec_exported: bool,
+  lambda_param_count: int,
+  capture_count: int,
+  spec_param_count: int,
+  indirect_before: int,
+  indirect_after: int,
+}
+
+/// Checks core tiny-TCB soundness invariants for a closure defunctionalization certificate entry.
+verify_cert_entry_summary(e: CertEntrySummary) -> bool = !e.apply_in_cryptosafe
+  && !e.lambda_in_cryptosafe
+  && !e.spec_exported
+  && e.tag_count >= 1
+  && e.tag_count <= MAX_CERT_SWITCH_TAGS
+  && e.spec_param_count == e.lambda_param_count + e.capture_count
+  && e.indirect_after < e.indirect_before;
+
+/// Counts eligible factories from a candidate list using `.where`.
+count_eligible_factories(cfg: ClosureDefuncConfig, items: [FactoryCandidate]) -> int = items
+  .where(f -> match evaluate_factory_candidate(cfg, f) { #factoryAccepted(_) -> true, _ -> false })
+  .len();
+
+/// Self-test verifying factory rules, direct/switch devirtualization, `@cryptosafe` skip, and cert audit.
+test_closure_defunc_mirror() -> bool {
+  cfg = closure_defunc_config_release();
+  good_fac = {
+    in_cryptosafe: false,
+    result_count: 1,
+    node_count: 3,
+    returns_lambda: true,
+    pure_setup_only: true,
+    all_captures_are_params: true,
+    capture_count: 2,
+  };
+  crypto_fac = {
+    in_cryptosafe: true,
+    result_count: 1,
+    node_count: 2,
+    returns_lambda: true,
+    pure_setup_only: true,
+    all_captures_are_params: true,
+    capture_count: 1,
+  };
+  direct_site = {
+    in_cryptosafe: false,
+    known_tag_count: 1,
+    max_capture_count: 2,
+    call_arg_count: 1,
+    expected_param_count: 1,
+  };
+  switch_site = {
+    in_cryptosafe: false,
+    known_tag_count: 3,
+    max_capture_count: 2,
+    call_arg_count: 1,
+    expected_param_count: 1,
+  };
+  over_switch = {
+    in_cryptosafe: false,
+    known_tag_count: 5,
+    max_capture_count: 1,
+    call_arg_count: 1,
+    expected_param_count: 1,
+  };
+  ok1 = match evaluate_factory_candidate(cfg, good_fac) { #factoryAccepted(n) -> n == 2, _ -> false };
+  ok2 = match evaluate_factory_candidate(cfg, crypto_fac) { #rejectCryptosafe -> true, _ -> false };
+  ok3 = match evaluate_devirt_site(cfg, direct_site) { #devirtDirect(c) -> c == 2, _ -> false };
+  ok4 = match evaluate_devirt_site(cfg, switch_site) { #devirtSwitch(k) -> k == 3, _ -> false };
+  ok5 = match evaluate_devirt_site(cfg, over_switch) { #rejectSwitchBudget -> true, _ -> false };
+  ok6 = match evaluate_devirt_site(closure_defunc_config_disabled(), direct_site) {
+    #rejectDisabled -> true,
+    _ -> false,
+  };
+  ok7 = count_eligible_factories(cfg, [good_fac, crypto_fac]) == 1;
+  good_cert = {
+    apply_in_cryptosafe: false,
+    lambda_in_cryptosafe: false,
+    tag_count: 1,
+    spec_exported: false,
+    lambda_param_count: 1,
+    capture_count: 2,
+    spec_param_count: 3,
+    indirect_before: 7,
+    indirect_after: 0,
+  };
+  bad_cert = {
+    apply_in_cryptosafe: true,
+    lambda_in_cryptosafe: false,
+    tag_count: 1,
+    spec_exported: false,
+    lambda_param_count: 1,
+    capture_count: 2,
+    spec_param_count: 3,
+    indirect_before: 7,
+    indirect_after: 0,
+  };
+  ok8 = verify_cert_entry_summary(good_cert) && !verify_cert_entry_summary(bad_cert);
+  ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8
+}

@@ -20,6 +20,8 @@ pub mod bilinear_lower;
 pub mod bv_peephole;
 /// UMP-8A universal multi-carrier producer-consumer deforestation and algebraic fusion.
 pub mod carrier_fuse;
+/// Certified closure defunctionalization and known-closure devirtualization (`docs/TODO.md` §6.1).
+pub mod closure_defunc;
 /// UMP-8B multi-stage allocation-less push-automaton codec fusion (`Law M6`).
 pub mod codec_fuse;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
