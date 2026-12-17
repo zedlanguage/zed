@@ -14998,3 +14998,1027 @@ theorem div_s_guard_4insn_equiv (ra rb : BitVec 64) :
 #print axioms ZedVerify.BoundsRemFlags.div_s_guard_4insn_equiv
 
 end ZedVerify.BoundsRemFlags
+
+/-
+  ZedVerify.LemireFastMod — Machine-checked Lean 4 soundness proofs for:
+  * Lemire's 2-instruction direct remainder `fastmod` (`compute_lemire_fastmod` in
+    `crates/zed-codegen/src/ssa_fast_div.rs`),
+  * Non-negative power-of-two Euclidean division/modulo shift-and-mask lowering,
+  * `BitVec 64` peephole identities (`ClearLowestSetBit`, `add_neg`, `sub_neg` in
+    `crates/zed-opt/src/bv_peephole.rs`),
+  * Concrete divisor witnesses (`d = 3, 7, 10, 100`) and negative-control boundary failure.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.LemireFastMod
+
+/-- 64-bit unsigned modulus `2^64`. -/
+def W64 : Nat := 2 ^ 64
+
+/-- Ceiling division `ceil(2^64 / d)` matching `two64.div_ceil(d)` in `ssa_fast_div.rs`. -/
+def ceilDivW64 (d : Nat) : Nat := (W64 + d - 1) / d
+
+/-- Lemire over-approximation error `e = ceil(2^64 / d) * d - 2^64`. -/
+def lemireErr (d : Nat) : Nat := ceilDivW64 d * d - W64
+
+/-- Exactness preconditions checked by `compute_lemire_fastmod` for `0 <= a <= a_hi`. -/
+def lemirePrecond (d a_hi : Nat) : Prop :=
+  0 < d ∧ d < W64 ∧ a_hi * lemireErr d < W64 ∧ (a_hi / d + 1) * lemireErr d < ceilDivW64 d
+
+/-- Two-instruction Lemire fastmod: `umulhi((a * c) mod 2^64, d)`. -/
+def lemireFastMod (a d : Nat) : Nat :=
+  ((a * ceilDivW64 d) % W64) * d / W64
+
+/-- Executable model of `compute_lemire_fastmod(d, a_hi)` returning `some c` when valid. -/
+def computeLemireFastMod (d a_hi : Nat) : Option Nat :=
+  if 3 ≤ d ∧ d < W64 ∧ a_hi * lemireErr d < W64 ∧ (a_hi / d + 1) * lemireErr d < ceilDivW64 d then
+    some (ceilDivW64 d)
+  else
+    none
+
+theorem ceilDivW64_mul_ge (d : Nat) (hd : 0 < d) : W64 ≤ ceilDivW64 d * d := by
+  unfold ceilDivW64
+  have hmod := Nat.div_add_mod (W64 + d - 1) d
+  have hlt : (W64 + d - 1) % d < d := Nat.mod_lt _ hd
+  have hcomm : d * ((W64 + d - 1) / d) = ((W64 + d - 1) / d) * d := Nat.mul_comm _ _
+  omega
+/-- info: 'ZedVerify.LemireFastMod.ceilDivW64_mul_ge' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.ceilDivW64_mul_ge
+
+theorem lemireErr_lt_d (d : Nat) (hd : 0 < d) : lemireErr d < d := by
+  unfold lemireErr ceilDivW64
+  have hmod := Nat.div_add_mod (W64 + d - 1) d
+  have hcomm : d * ((W64 + d - 1) / d) = ((W64 + d - 1) / d) * d := Nat.mul_comm _ _
+  omega
+/-- info: 'ZedVerify.LemireFastMod.lemireErr_lt_d' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.lemireErr_lt_d
+
+theorem ceilDivW64_mul_eq (d : Nat) (hd : 0 < d) : ceilDivW64 d * d = W64 + lemireErr d := by
+  have hge := ceilDivW64_mul_ge d hd
+  unfold lemireErr
+  omega
+/-- info: 'ZedVerify.LemireFastMod.ceilDivW64_mul_eq' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.ceilDivW64_mul_eq
+
+/-- Main Lemire fastmod exactness theorem: under `lemirePrecond d a_hi`, every
+    `a <= a_hi` satisfies `((a * c) % 2^64) * d / 2^64 = a % d`. -/
+theorem lemire_fastmod_exact (d a_hi a : Nat) (hpre : lemirePrecond d a_hi) (ha : a ≤ a_hi) :
+    lemireFastMod a d = a % d := by
+  rcases hpre with ⟨hd, _, hae_hi, hqe_hi⟩
+  unfold lemireFastMod
+  let c := ceilDivW64 d
+  let e := lemireErr d
+  let q := a / d
+  let r := a % d
+  have hcd : c * d = W64 + e := ceilDivW64_mul_eq d hd
+  have ha_eq : a = q * d + r := by
+    have h := Nat.div_add_mod a d
+    rw [Nat.mul_comm] at h
+    exact h.symm
+  have hr_lt : r < d := Nat.mod_lt a hd
+  have hq_le : q ≤ a_hi / d := Nat.div_le_div_right ha
+  have hqe : (q + 1) * e < c :=
+    Nat.lt_of_le_of_lt (Nat.mul_le_mul_right e (Nat.add_le_add_right hq_le 1)) hqe_hi
+  have hae : a * e < W64 :=
+    Nat.lt_of_le_of_lt (Nat.mul_le_mul_right e ha) hae_hi
+  have hrc_le : (r + 1) * c ≤ d * c := Nat.mul_le_mul_right c hr_lt
+  have hdc : d * c = W64 + e := by rw [Nat.mul_comm, hcd]
+  have hlow_lt : q * e + r * c < W64 := by
+    have h1 : r * c + c ≤ W64 + e := by
+      have h2 : (r + 1) * c = r * c + c := by rw [Nat.add_mul, Nat.one_mul]
+      omega
+    have h3 : (q + 1) * e = q * e + e := by rw [Nat.add_mul, Nat.one_mul]
+    omega
+  have hac_eq : a * c = q * W64 + (q * e + r * c) := by
+    calc
+      a * c = (q * d + r) * c := by rw [ha_eq]
+      _ = q * (d * c) + r * c := by rw [Nat.add_mul, Nat.mul_assoc]
+      _ = q * (W64 + e) + r * c := by rw [hdc]
+      _ = q * W64 + q * e + r * c := by rw [Nat.mul_add]
+      _ = q * W64 + (q * e + r * c) := by rw [Nat.add_assoc]
+  have hmod : (a * c) % W64 = q * e + r * c := by
+    rw [hac_eq, Nat.mul_comm q W64, Nat.mul_add_mod, Nat.mod_eq_of_lt hlow_lt]
+  have hprod_eq : (q * e + r * c) * d = r * W64 + a * e := by
+    calc
+      (q * e + r * c) * d = q * e * d + r * (c * d) := by rw [Nat.add_mul, Nat.mul_assoc r c d]
+      _ = q * e * d + r * (W64 + e) := by rw [hcd]
+      _ = q * e * d + (r * W64 + r * e) := by rw [Nat.mul_add]
+      _ = r * W64 + (q * d * e + r * e) := by
+        have hswap : q * e * d = q * d * e := by
+          rw [Nat.mul_assoc, Nat.mul_comm e d, ← Nat.mul_assoc]
+        omega
+      _ = r * W64 + (q * d + r) * e := by rw [← Nat.add_mul]
+      _ = r * W64 + a * e := by rw [← ha_eq]
+  have hWpos : 0 < W64 := by decide
+  change ((a * c) % W64) * d / W64 = r
+  rw [hmod, hprod_eq, Nat.mul_comm r W64, Nat.mul_add_div hWpos, Nat.div_eq_of_lt hae, Nat.add_zero]
+/-- info: 'ZedVerify.LemireFastMod.lemire_fastmod_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.lemire_fastmod_exact
+
+/-- Soundness of the executable `computeLemireFastMod` gate. -/
+theorem compute_lemire_fastmod_sound (d a_hi c a : Nat)
+    (hres : computeLemireFastMod d a_hi = some c) (ha : a ≤ a_hi) :
+    ((a * c) % W64) * d / W64 = a % d := by
+  unfold computeLemireFastMod at hres
+  split at hres
+  · rename_i hcond
+    injection hres with hc
+    subst hc
+    exact lemire_fastmod_exact d a_hi a ⟨by omega, hcond.2.1, hcond.2.2.1, hcond.2.2.2⟩ ha
+  · contradiction
+/-- info: 'ZedVerify.LemireFastMod.compute_lemire_fastmod_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.compute_lemire_fastmod_sound
+
+/-- Non-negative power-of-two division equals unsigned logical right shift (`ushr`). -/
+theorem nonneg_pow2_div_shift (a : BitVec 64) (k : Nat) :
+    (a >>> k).toNat = a.toNat / 2 ^ k := by
+  simp [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+/-- info: 'ZedVerify.LemireFastMod.nonneg_pow2_div_shift' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.nonneg_pow2_div_shift
+
+/-- Non-negative power-of-two remainder equals bitwise AND with `(2^k - 1)`. -/
+theorem nonneg_pow2_mod_mask (a : BitVec 64) (k : Nat) (hk : k < 64) :
+    (a &&& BitVec.ofNat 64 (2 ^ k - 1)).toNat = a.toNat % 2 ^ k := by
+  have hpow : 2 ^ k ≤ 2 ^ 64 := Nat.pow_le_pow_right (by decide) (Nat.le_of_lt hk)
+  have hsub : 2 ^ k - 1 < 2 ^ 64 := by
+    have hp : 0 < 2 ^ k := Nat.two_pow_pos k
+    omega
+  rw [BitVec.toNat_and, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hsub]
+  exact Nat.and_two_pow_sub_one_eq_mod a.toNat k
+/-- info: 'ZedVerify.LemireFastMod.nonneg_pow2_mod_mask'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.LemireFastMod.nonneg_pow2_mod_mask
+
+/-- `bv_peephole::ClearLowestSetBit`: `x ^ (x & (0 - x)) == x & (x - 1)` for all `BitVec 64`. -/
+theorem bv64_clear_lowest_set_bit (x : BitVec 64) :
+    (x ^^^ (x &&& (0#64 - x))) = (x &&& (x - 1#64)) := by
+  have hneg : 0#64 - x = ~~~(x - 1#64) := by
+    apply BitVec.eq_of_toNat_eq
+    have hx : x.toNat < 2 ^ 64 := x.isLt
+    simp only [BitVec.toNat_sub, BitVec.toNat_not, BitVec.toNat_ofNat]
+    omega
+  rw [hneg]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_not, hi, decide_true,
+    Bool.true_and]
+  cases x.getLsbD i <;> cases (x - 1#64).getLsbD i <;> rfl
+/-- info: 'ZedVerify.LemireFastMod.bv64_clear_lowest_set_bit'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.LemireFastMod.bv64_clear_lowest_set_bit
+
+/-- `bv_peephole`: `a + (-b) == a - b` for all `BitVec 64`. -/
+theorem bv64_add_neg_eq_sub (a b : BitVec 64) : a + (-b) = a - b := by
+  exact (BitVec.sub_eq_add_neg a b).symm
+/-- info: 'ZedVerify.LemireFastMod.bv64_add_neg_eq_sub' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.bv64_add_neg_eq_sub
+
+/-- `bv_peephole`: `a - (-b) == a + b` for all `BitVec 64`. -/
+theorem bv64_sub_neg_eq_add (a b : BitVec 64) : a - (-b) = a + b := by
+  rw [BitVec.sub_eq_add_neg, BitVec.neg_neg]
+/-- info: 'ZedVerify.LemireFastMod.bv64_sub_neg_eq_add' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.bv64_sub_neg_eq_add
+
+/-- Concrete witness: Lemire `fastmod` preconditions hold for realistic divisors
+    `d ∈ {3, 7, 10, 100}` across large practical ranges. -/
+theorem lemire_witness_divisors :
+    lemirePrecond 3 (2 ^ 62 - 1) ∧
+    lemirePrecond 7 (2 ^ 61 - 1) ∧
+    lemirePrecond 10 (2 ^ 60 - 1) ∧
+    lemirePrecond 100 (2 ^ 56 - 1) := by
+  unfold lemirePrecond lemireErr ceilDivW64 W64
+  decide
+/-- info: 'ZedVerify.LemireFastMod.lemire_witness_divisors' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.lemire_witness_divisors
+
+/-- Negative-control boundary soundness: when `a_hi` exceeds the safe Lemire bound
+    (`d = 3`, `a_hi = 2^63`, where `a_hi * e = 2^63 * 2 = 2^64`), `lemirePrecond`
+    fails and `computeLemireFastMod` rejects with `none`. -/
+theorem lemire_negative_control_boundary :
+    ¬ lemirePrecond 3 (2 ^ 63) ∧ computeLemireFastMod 3 (2 ^ 63) = none := by
+  unfold lemirePrecond computeLemireFastMod lemireErr ceilDivW64 W64
+  decide
+/-- info: 'ZedVerify.LemireFastMod.lemire_negative_control_boundary' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.LemireFastMod.lemire_negative_control_boundary
+
+end ZedVerify.LemireFastMod
+
+/-
+  ZedVerify.DropResidualMask — Machine-checked Lean 4 soundness proofs for
+  `direct_field_drop_mask` (`crates/zed-codegen/src/ssa_ump_reuse.rs`) and
+  flattened ownership-slot layouts (`crates/zed-zir/src/rc_dismantle_layout.rs`).
+
+  Proves:
+  * Exact bit-level equivalence between flattened ownership masks and direct
+    runtime field-index masks under `WellFormedTupleLayout`.
+  * Zero-Leak & Zero-Double-Free soundness for unique (`rc == 1`) aggregates
+    across `DismantleTake` (overwriting taken slots with `Unit`) followed by
+    `DropResidual` (`zed_jit_drop_residual_unique_owned`).
+  * Fail-closed `U64_MAX` fallback soundness on `Record` and erased layouts.
+  * Concrete `reactor_test` `(State, Inner | #empty)` witness ruling out the
+    `0b100 >> 1 == 0` flattened-vs-direct bitspace mismatch bug.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.DropResidualMask
+
+/-- 64-bit all-ones mask matching `u64::MAX`. -/
+def U64_MAX : Nat := 2 ^ 64 - 1
+
+/-- Bitmask covering `[offset .. offset + count)` matching `bitmask_range` in `rc_dismantle_layout.rs`. -/
+def bitmaskRange (offset count : Nat) : Nat :=
+  if count == 0 || offset ≥ 64 then
+    0
+  else
+    let widthMask := if count ≥ 64 then U64_MAX else (1 <<< count) - 1
+    widthMask <<< offset
+
+/-- Runtime slot payload inside a heap aggregate. -/
+inductive SlotVal where
+  | scalarUnit
+  | heapObj (id : Nat)
+  deriving Repr, DecidableEq
+
+/-- Returns `true` iff a runtime slot holds a refcounted heap object. -/
+def SlotVal.isHeap : SlotVal → Bool
+  | .scalarUnit => false
+  | .heapObj _ => true
+
+/-- Flattened ownership-slot descriptor mirroring `FieldSlotInfo`. -/
+structure FieldLayout where
+  fieldIndex : Nat
+  slotOffset : Nat
+  slotCount : Nat
+  mask : Nat
+  deriving Repr, DecidableEq
+
+/-- Aggregate ownership layout mirroring `AggregateOwnershipLayout`. -/
+structure AggLayout where
+  isRecord : Bool
+  fields : List FieldLayout
+  deriving Repr, DecidableEq
+
+/-- Accumulator step of `direct_field_drop_mask` over `layout.fields`. -/
+def foldDirectMask (remainingMask : Nat) : List FieldLayout → Nat
+  | [] => 0
+  | f :: fs =>
+    let rest := foldDirectMask remainingMask fs
+    if f.fieldIndex < 64 && (remainingMask &&& f.mask) != 0 then
+      rest ||| (1 <<< f.fieldIndex)
+    else
+      rest
+
+/-- Exact model of `direct_field_drop_mask(zir, agg, remaining_mask)`. -/
+def directFieldDropMask (layoutOpt : Option AggLayout) (remainingMask : Nat) : Nat :=
+  if remainingMask == 0 then
+    0
+  else
+    match layoutOpt with
+    | none => U64_MAX
+    | some layout =>
+      if layout.isRecord || layout.fields.length > 64 then
+        U64_MAX
+      else
+        foldDirectMask remainingMask layout.fields
+
+/-- Overwriting a taken slot with `SlotVal.scalarUnit` during `DismantleTake` (`rc == 1`). -/
+def afterDismantleTake {n : Nat} (vals : Fin n → SlotVal) (taken : Fin n → Bool) :
+    Fin n → SlotVal :=
+  fun i => if taken i then .scalarUnit else vals i
+
+/-- Drop count performed by `zed_jit_drop_residual_unique_owned` on direct field `i`. -/
+def dropResidualCount {n : Nat} (vals' : Fin n → SlotVal) (fieldMask : Nat) (i : Fin n) : Nat :=
+  if fieldMask.testBit i.val && (vals' i).isHeap then 1 else 0
+
+/-- Total ownership release/transfer count for field `i`:
+    1 if transferred via `DismantleTake` (when heap) plus `dropResidualCount`. -/
+def totalOwnershipCount {n : Nat} (vals : Fin n → SlotVal) (taken : Fin n → Bool)
+    (fieldMask : Nat) (i : Fin n) : Nat :=
+  (if taken i && (vals i).isHeap then 1 else 0) +
+    dropResidualCount (afterDismantleTake vals taken) fieldMask i
+
+/-- Well-formedness invariant for a `Tuple` `AggLayout` matching `vals : Fin n → SlotVal`. -/
+structure WellFormedTupleLayout {n : Nat} (layout : AggLayout) (vals : Fin n → SlotVal) : Prop where
+  notRecord : layout.isRecord = false
+  lenEq : layout.fields.length = n
+  lenLe : n ≤ 64
+  idxMatch : ∀ (i : Fin n) (f : FieldLayout),
+    layout.fields[i.val]'(by omega) = f → f.fieldIndex = i.val
+  heapMaskNonzero : ∀ (i : Fin n) (f : FieldLayout),
+    layout.fields[i.val]'(by omega) = f →
+    ((vals i).isHeap = true ↔ f.mask ≠ 0)
+  disjointMasks : ∀ (i j : Fin n) (fi fj : FieldLayout),
+    layout.fields[i.val]'(by omega) = fi →
+    layout.fields[j.val]'(by omega) = fj →
+    i ≠ j → (fi.mask &&& fj.mask) = 0
+
+/-- Bitwise OR of remaining (non-taken) flattened field masks. -/
+def remainingMaskOf {n : Nat} (layout : AggLayout) (hlen : layout.fields.length = n)
+    (taken : Fin n → Bool) : Nat :=
+  (List.finRange n).foldl
+    (fun acc i => if taken i then acc else acc ||| (layout.fields[i.val]'(by omega)).mask)
+    0
+
+theorem directFieldDropMask_zero (layoutOpt : Option AggLayout) :
+    directFieldDropMask layoutOpt 0 = 0 := by
+  simp [directFieldDropMask]
+/-- info: 'ZedVerify.DropResidualMask.directFieldDropMask_zero'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.DropResidualMask.directFieldDropMask_zero
+
+theorem foldDirectMask_testBit_iff (rem : Nat) (fs : List FieldLayout) (k : Nat) :
+    (foldDirectMask rem fs).testBit k = true ↔
+      ∃ f ∈ fs, f.fieldIndex = k ∧ f.fieldIndex < 64 ∧ (rem &&& f.mask) ≠ 0 := by
+  induction fs with
+  | nil =>
+    simp [foldDirectMask]
+  | cons f fs ih =>
+    unfold foldDirectMask
+    cases hcond : (f.fieldIndex < 64 && (rem &&& f.mask) != 0) with
+    | true =>
+      simp only [↓reduceIte, Nat.testBit_or, Bool.or_eq_true]
+      simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq] at hcond
+      have hbit : (1 <<< f.fieldIndex).testBit k = decide (f.fieldIndex = k) := by
+        rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.testBit_two_pow]
+      rw [hbit, decide_eq_true_eq, ih]
+      constructor
+      · intro h
+        rcases h with ⟨g, hg, hidx, hlt, hnz⟩ | heq
+        · exact ⟨g, List.mem_cons_of_mem f hg, hidx, hlt, hnz⟩
+        · exact ⟨f, List.mem_cons_self, heq, hcond.1, hcond.2⟩
+      · rintro ⟨g, hg, hidx, hlt, hnz⟩
+        rcases List.mem_cons.mp hg with rfl | hmem
+        · exact Or.inr hidx
+        · exact Or.inl ⟨g, hmem, hidx, hlt, hnz⟩
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, ih]
+      have hnotc : ¬ (f.fieldIndex < 64 ∧ (rem &&& f.mask) ≠ 0) := by
+        intro ⟨hlt, hnz⟩
+        have ht : (f.fieldIndex < 64 && (rem &&& f.mask) != 0) = true := by
+          simp [hlt, hnz]
+        rw [hcond] at ht
+        contradiction
+      constructor
+      · rintro ⟨g, hg, hidx, hlt, hnz⟩
+        exact ⟨g, List.mem_cons_of_mem f hg, hidx, hlt, hnz⟩
+      · rintro ⟨g, hg, hidx, hlt, hnz⟩
+        rcases List.mem_cons.mp hg with rfl | hmem
+        · exact False.elim (hnotc ⟨hlt, hnz⟩)
+        · exact ⟨g, hmem, hidx, hlt, hnz⟩
+/-- info: 'ZedVerify.DropResidualMask.foldDirectMask_testBit_iff'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.DropResidualMask.foldDirectMask_testBit_iff
+
+theorem foldl_or_and_eq_zero {α : Type} (l : List α) (f : α → Nat) (m : Nat) (init : Nat)
+    (hinit : (init &&& m) = 0) (hall : ∀ x ∈ l, (f x &&& m) = 0) :
+    (l.foldl (fun acc x => acc ||| f x) init &&& m) = 0 := by
+  induction l generalizing init with
+  | nil => exact hinit
+  | cons x xs ih =>
+    apply ih
+    · apply Nat.eq_of_testBit_eq
+      intro b
+      simp only [Nat.testBit_and, Nat.testBit_or, Nat.zero_testBit]
+      have h1 : (init &&& m).testBit b = false := by rw [hinit]; simp
+      have h2 : (f x &&& m).testBit b = false := by
+        rw [hall x List.mem_cons_self]; simp
+      simp only [Nat.testBit_and] at h1 h2
+      cases hi : init.testBit b <;> cases hf : (f x).testBit b <;> cases hm : m.testBit b <;>
+        simp_all
+    · intro y hy
+      exact hall y (List.mem_cons_of_mem x hy)
+/-- info: 'ZedVerify.DropResidualMask.foldl_or_and_eq_zero' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.DropResidualMask.foldl_or_and_eq_zero
+
+theorem foldl_or_submask {α : Type} (l : List α) (f : α → Nat) (x : α) (hx : x ∈ l)
+    (init : Nat) (b : Nat) (hb : (f x).testBit b = true) :
+    (l.foldl (fun acc y => acc ||| f y) init).testBit b = true := by
+  induction l generalizing init with
+  | nil => cases hx
+  | cons y ys ih =>
+    rcases List.mem_cons.mp hx with rfl | hmem
+    · have hstep : (init ||| f x).testBit b = true := by
+        rw [Nat.testBit_or, hb, Bool.or_true]
+      clear hx hb
+      induction ys generalizing init with
+      | nil => exact hstep
+      | cons z zs ihz =>
+        simp only [List.foldl_cons]
+        have hstep' : ((init ||| f x) ||| f z).testBit b = true := by
+          rw [Nat.testBit_or, hstep, Bool.true_or]
+        have hacc : ∀ (a : Nat) (zs' : List α), a.testBit b = true →
+            (zs'.foldl (fun acc w => acc ||| f w) a).testBit b = true := by
+          intro a zs' ha
+          induction zs' generalizing a with
+          | nil => exact ha
+          | cons w ws ihw =>
+            apply ihw
+            rw [Nat.testBit_or, ha, Bool.true_or]
+        exact hacc ((init ||| f x) ||| f z) zs hstep'
+    · exact ih hmem (init ||| f y)
+/-- info: 'ZedVerify.DropResidualMask.foldl_or_submask' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.DropResidualMask.foldl_or_submask
+
+theorem remainingMask_and_field_nonzero {n : Nat} (layout : AggLayout)
+    (vals : Fin n → SlotVal) (wf : WellFormedTupleLayout layout vals)
+    (taken : Fin n → Bool) (i : Fin n) (hheap : (vals i).isHeap = true) (hnot : taken i = false) :
+    (remainingMaskOf layout wf.lenEq taken &&&
+      (layout.fields[i.val]'(by have := wf.lenEq; omega)).mask) ≠ 0 := by
+  have hlen := wf.lenEq
+  let fi := layout.fields[i.val]'(by omega)
+  have hnz : fi.mask ≠ 0 := (wf.heapMaskNonzero i fi rfl).mp hheap
+  have hex : ∃ b, fi.mask.testBit b = true := Classical.byContradiction fun hnone => by
+    apply hnz
+    apply Nat.eq_of_testBit_eq
+    intro b
+    simp only [Nat.zero_testBit]
+    cases hb : fi.mask.testBit b with
+    | false => rfl
+    | true => exact False.elim (hnone ⟨b, hb⟩)
+  rcases hex with ⟨b, hb⟩
+  intro hzero
+  have hbit := congrArg (fun x => x.testBit b) hzero
+  simp only [Nat.testBit_and, Nat.zero_testBit] at hbit
+  change ((remainingMaskOf layout hlen taken).testBit b && fi.mask.testBit b) = false at hbit
+  rw [hb, Bool.and_true] at hbit
+  have hrem_bit : (remainingMaskOf layout hlen taken).testBit b = true := by
+    unfold remainingMaskOf
+    have hmem : i ∈ List.finRange n := List.mem_finRange i
+    let g : Fin n → Nat := fun j => if taken j then 0 else (layout.fields[j.val]'(by omega)).mask
+    have hfold :
+        (List.finRange n).foldl
+          (fun acc j => if taken j then acc else acc ||| (layout.fields[j.val]'(by omega)).mask) 0 =
+        (List.finRange n).foldl (fun acc j => acc ||| g j) 0 := by
+      have hgen : ∀ (l : List (Fin n)) (init : Nat),
+          l.foldl
+            (fun acc j => if taken j then acc else acc ||| (layout.fields[j.val]'(by omega)).mask) init =
+          l.foldl (fun acc j => acc ||| g j) init := by
+        intro l
+        induction l with
+        | nil => intro init; rfl
+        | cons x xs ih =>
+          intro init
+          simp only [List.foldl_cons, g]
+          cases taken x <;> simp [ih, g]
+      exact hgen (List.finRange n) 0
+    rw [hfold]
+    apply foldl_or_submask (List.finRange n) g i hmem 0 b
+    simp only [g, hnot, Bool.false_eq_true, ↓reduceIte]
+    exact hb
+  rw [hrem_bit] at hbit
+  contradiction
+/-- info: 'ZedVerify.DropResidualMask.remainingMask_and_field_nonzero'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.DropResidualMask.remainingMask_and_field_nonzero
+
+/-- Zero-Leak & Zero-Double-Free Soundness for `directFieldDropMask` on unique (`rc == 1`)
+    tuple aggregates after `DismantleTake` + `DropResidual`. -/
+theorem drop_residual_zero_leak_and_no_double_free {n : Nat} (layout : AggLayout)
+    (vals : Fin n → SlotVal) (wf : WellFormedTupleLayout layout vals)
+    (taken : Fin n → Bool) (i : Fin n) :
+    let rem := remainingMaskOf layout wf.lenEq taken
+    let fmask := directFieldDropMask (some layout) rem
+    let vals' := afterDismantleTake vals taken
+    (if (vals i).isHeap && !taken i then dropResidualCount vals' fmask i = 1
+     else dropResidualCount vals' fmask i = 0) ∧
+    (if (vals i).isHeap then totalOwnershipCount vals taken fmask i = 1
+     else totalOwnershipCount vals taken fmask i = 0) := by
+  intro rem fmask vals'
+  have hlen := wf.lenEq
+  have hle := wf.lenLe
+  cases hheap : (vals i).isHeap with
+  | false =>
+    have hval' : (afterDismantleTake vals taken i).isHeap = false := by
+      unfold afterDismantleTake
+      cases taken i with
+      | true => rfl
+      | false => exact hheap
+    simp [vals', dropResidualCount, totalOwnershipCount, hheap, hval']
+  | true =>
+    cases htak : taken i with
+    | true =>
+      have hval' : (afterDismantleTake vals taken i).isHeap = false := by
+        simp [afterDismantleTake, htak, SlotVal.isHeap]
+      simp [vals', dropResidualCount, totalOwnershipCount, hheap, htak, hval']
+    | false =>
+      have hval' : (afterDismantleTake vals taken i).isHeap = true := by
+        simp [afterDismantleTake, htak, hheap]
+      have hnz : (rem &&& (layout.fields[i.val]'(by omega)).mask) ≠ 0 :=
+        remainingMask_and_field_nonzero layout vals wf taken i hheap htak
+      have hrem_nz : rem ≠ 0 := by
+        intro h0
+        rw [h0] at hnz
+        simp at hnz
+      have hfmask_bit : fmask.testBit i.val = true := by
+        have hnotrec : layout.isRecord = false := wf.notRecord
+        have hnotgt : ¬ (layout.fields.length > 64) := by omega
+        have hfmask_eq : fmask = foldDirectMask rem layout.fields := by
+          unfold fmask directFieldDropMask
+          have hbeq : (rem == 0) = false := beq_false_of_ne hrem_nz
+          simp [hbeq, hnotrec, hnotgt]
+        rw [hfmask_eq, foldDirectMask_testBit_iff]
+        refine ⟨layout.fields[i.val]'(by omega), List.getElem_mem (by omega), ?_, ?_, hnz⟩
+        · exact wf.idxMatch i _ rfl
+        · have hidx := wf.idxMatch i _ rfl
+          omega
+      simp [vals', dropResidualCount, totalOwnershipCount, hheap, htak, hval', hfmask_bit]
+/--
+info: 'ZedVerify.DropResidualMask.drop_residual_zero_leak_and_no_double_free' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DropResidualMask.drop_residual_zero_leak_and_no_double_free
+
+/-- Fail-closed `U64_MAX` fallback soundness: on `Record` layouts, >64-field layouts,
+    or erased (`none`) layouts, `directFieldDropMask` returns `U64_MAX` (for `rem != 0`),
+    which still drops every non-taken heap field exactly once and never double-drops
+    any taken field (because `DismantleTake` overwrote taken slots with `Unit`). -/
+theorem drop_residual_fail_closed_sound {n : Nat} (hn : n ≤ 64)
+    (layoutOpt : Option AggLayout) (rem : Nat) (hrem : rem ≠ 0)
+    (hfail : layoutOpt = none ∨ ∃ l, layoutOpt = some l ∧ (l.isRecord = true ∨ l.fields.length > 64))
+    (vals : Fin n → SlotVal) (taken : Fin n → Bool) (i : Fin n) :
+    let fmask := directFieldDropMask layoutOpt rem
+    let vals' := afterDismantleTake vals taken
+    fmask = U64_MAX ∧
+    (if (vals i).isHeap && !taken i then dropResidualCount vals' fmask i = 1
+     else dropResidualCount vals' fmask i = 0) ∧
+    (if (vals i).isHeap then totalOwnershipCount vals taken fmask i = 1
+     else totalOwnershipCount vals taken fmask i = 0) := by
+  intro fmask vals'
+  have hfmask : fmask = U64_MAX := by
+    unfold fmask directFieldDropMask
+    have hbeq : (rem == 0) = false := beq_false_of_ne hrem
+    rw [hbeq]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rcases hfail with rfl | ⟨l, rfl, hl⟩
+    · rfl
+    · rcases hl with hr | hlen
+      · simp [hr]
+      · simp [hlen]
+  have hbit : fmask.testBit i.val = true := by
+    rw [hfmask]
+    unfold U64_MAX
+    have hi : i.val < 64 := by omega
+    rw [Nat.testBit_two_pow_sub_one]
+    simp [hi]
+  refine ⟨hfmask, ?_⟩
+  cases hheap : (vals i).isHeap with
+  | false =>
+    have hval' : (afterDismantleTake vals taken i).isHeap = false := by
+      unfold afterDismantleTake
+      cases taken i with
+      | true => rfl
+      | false => exact hheap
+    simp [vals', dropResidualCount, totalOwnershipCount, hheap, hval']
+  | true =>
+    cases htak : taken i with
+    | true =>
+      have hval' : (afterDismantleTake vals taken i).isHeap = false := by
+        simp [afterDismantleTake, htak, SlotVal.isHeap]
+      simp [vals', dropResidualCount, totalOwnershipCount, hheap, htak, hval']
+    | false =>
+      have hval' : (afterDismantleTake vals taken i).isHeap = true := by
+        simp [afterDismantleTake, htak, hheap]
+      simp [vals', dropResidualCount, totalOwnershipCount, hheap, htak, hval', hbit]
+/-- info: 'ZedVerify.DropResidualMask.drop_residual_fail_closed_sound'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.DropResidualMask.drop_residual_fail_closed_sound
+
+/-- Concrete `reactor_test` `(State, Inner | #empty)` layout:
+    field 0 (`State`, 2 flattened RC slots) -> `mask = 0b011`,
+    field 1 (`Inner | #empty`, 1 flattened RC slot) -> `mask = 0b100`. -/
+def reactorTupleLayout : AggLayout :=
+  { isRecord := false
+    fields :=
+      [ { fieldIndex := 0, slotOffset := 0, slotCount := 2, mask := bitmaskRange 0 2 }
+      , { fieldIndex := 1, slotOffset := 2, slotCount := 1, mask := bitmaskRange 2 1 } ] }
+
+/-- Concrete leading-scalar `(Bool, Array Int)` layout:
+    field 0 (`Bool`, 0 RC slots) -> `mask = 0`,
+    field 1 (`Array Int`, 1 RC slot) -> `mask = 0b1`. -/
+def leadingScalarTupleLayout : AggLayout :=
+  { isRecord := false
+    fields :=
+      [ { fieldIndex := 0, slotOffset := 0, slotCount := 0, mask := bitmaskRange 0 0 }
+      , { fieldIndex := 1, slotOffset := 0, slotCount := 1, mask := bitmaskRange 0 1 } ] }
+
+/-- Concrete witness formally ruling out the `reactor_test` `0b100 >> 1 == 0` leak bug
+    and matching all test assertions in `ssa_ump_reuse.rs::direct_field_drop_mask_maps_...`. -/
+theorem reactor_test_nested_mask_sound :
+    ((0b100 : Nat).testBit 1 = false) ∧
+    (directFieldDropMask (some reactorTupleLayout) 0b100 = 0b10) ∧
+    ((directFieldDropMask (some reactorTupleLayout) 0b100).testBit 1 = true) ∧
+    (directFieldDropMask (some reactorTupleLayout) 0b011 = 0b01) ∧
+    (directFieldDropMask (some leadingScalarTupleLayout) 0b1 = 0b10) ∧
+    (directFieldDropMask (some { reactorTupleLayout with isRecord := true }) 0b10 = U64_MAX) ∧
+    (directFieldDropMask none 0b1 = U64_MAX) := by
+  decide
+/-- info: 'ZedVerify.DropResidualMask.reactor_test_nested_mask_sound' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DropResidualMask.reactor_test_nested_mask_sound
+
+end ZedVerify.DropResidualMask
+
+/-
+  ZedVerify.GammaTupleSplitTree — Machine-checked Lean 4 soundness proofs for
+  Wave P1 nested `Gamma` tree tuple scalarization
+  (`crates/zed-opt/src/gamma_tuple_split_tree.rs` & `gamma_tuple_split.rs`).
+
+  Proves:
+  * Denotational semantics preservation across arbitrarily nested `if / else if / else`
+    chains and balanced `Gamma` trees (`k`-tuple construction + `TupleGet` projection
+    equals direct `k`-output scalarized `Gamma` tree evaluation).
+  * Bottom-up closed `IntInterval` hull soundness (`[min(lo_a, lo_b), max(hi_a, hi_b)]`)
+    over-approximating every reachable branch value at every tree node.
+  * `@cryptosafe` isolation: any `@cryptosafe` node anywhere in the tree leaves the
+    entire tree unchanged.
+  * Arity (`1 <= k <= 64`) and depth (`<= 256`) guard isolation, plus concrete
+    nested-chain and balanced-tree witnesses.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.GammaTupleSplitTree
+
+/-- Maximum tuple arity scalarized across a `Gamma` join (`MAX_GAMMA_TUPLE_SPLIT_ARITY`). -/
+def MAX_ARITY : Nat := 64
+
+/-- Maximum nesting depth of `Gamma` trees scalarized atomically (`MAX_GAMMA_TREE_DEPTH`). -/
+def MAX_DEPTH : Nat := 256
+
+/-- Closed integer interval `[lo, hi]` mirroring `zed_zir::IntInterval::closed`. -/
+structure IntInterval where
+  lo : Int
+  hi : Int
+  deriving Repr, DecidableEq
+
+/-- Interval membership `lo <= v <= hi`. -/
+def IntInterval.contains (iv : IntInterval) (v : Int) : Prop :=
+  iv.lo ≤ v ∧ v ≤ iv.hi
+
+/-- Closed interval hull `[min(lo_a, lo_b), max(hi_a, hi_b)]` mirroring `build_slot_fact`. -/
+def IntInterval.hull (a b : IntInterval) : IntInterval :=
+  { lo := min a.lo b.lo, hi := max a.hi b.hi }
+
+/-- Pure `Gamma` tree returning a `k`-tuple (`TupleMake(k)` at leaves, `Gamma` internally). -/
+inductive GammaTree (k : Nat) where
+  | make (elems : Fin k → Int)
+  | gamma (crypto : Bool) (sel : Nat) (branches : List (GammaTree k))
+
+/-- Scalarized `k`-output `Gamma` tree with all `TupleMake` allocations eliminated. -/
+inductive ScalarGammaTree (k : Nat) where
+  | leaf (elems : Fin k → Int)
+  | sgamma (sel : Nat) (branches : List (ScalarGammaTree k))
+
+/-- Evaluates the original `Gamma` tree to an optional `k`-tuple. -/
+def evalOrig {k : Nat} : GammaTree k → Option (Fin k → Int)
+  | .make elems => some elems
+  | .gamma _ sel branches =>
+    match _h : branches[sel]? with
+    | none => none
+    | some b => evalOrig b
+termination_by t => sizeOf t
+decreasing_by
+  have hlt := List.sizeOf_lt_of_mem (List.mem_of_getElem? _h)
+  simp only [GammaTree.gamma.sizeOf_spec]
+  omega
+
+/-- Evaluates the scalarized `k`-output `Gamma` tree directly at projection slot `s`. -/
+def evalScalar {k : Nat} : ScalarGammaTree k → Fin k → Option Int
+  | .leaf elems, s => some (elems s)
+  | .sgamma sel branches, s =>
+    match _h : branches[sel]? with
+    | none => none
+    | some b => evalScalar b s
+termination_by t => sizeOf t
+decreasing_by
+  have hlt := List.sizeOf_lt_of_mem (List.mem_of_getElem? _h)
+  simp only [ScalarGammaTree.sgamma.sizeOf_spec]
+  omega
+
+/-- Returns `true` iff any node anywhere in `t` is marked `@cryptosafe`. -/
+def hasCrypto {k : Nat} : GammaTree k → Bool
+  | .make _ => false
+  | .gamma crypto _ branches =>
+    crypto || branches.attach.any (fun ⟨b, hb⟩ =>
+      have : sizeOf b < sizeOf (GammaTree.gamma crypto 0 branches) := by
+        have hlt := List.sizeOf_lt_of_mem hb
+        simp only [GammaTree.gamma.sizeOf_spec]
+        omega
+      hasCrypto b)
+termination_by t => sizeOf t
+
+/-- Maximum nesting depth of `Gamma` nodes in `t`. -/
+def treeDepth {k : Nat} : GammaTree k → Nat
+  | .make _ => 0
+  | .gamma _ _ branches =>
+    1 + branches.attach.foldl (fun acc ⟨b, hb⟩ =>
+      have : sizeOf b < sizeOf (GammaTree.gamma false 0 branches) := by
+        have hlt := List.sizeOf_lt_of_mem hb
+        simp only [GammaTree.gamma.sizeOf_spec]
+        omega
+      max acc (treeDepth b)) 0
+termination_by t => sizeOf t
+
+/-- Bottom-up scalarization transform eliminating all `TupleMake` nodes in `t`. -/
+def toScalarTree {k : Nat} : GammaTree k → ScalarGammaTree k
+  | .make elems => .leaf elems
+  | .gamma _ sel branches =>
+    .sgamma sel (branches.attach.map (fun ⟨b, hb⟩ =>
+      have : sizeOf b < sizeOf (GammaTree.gamma false sel branches) := by
+        have hlt := List.sizeOf_lt_of_mem hb
+        simp only [GammaTree.gamma.sizeOf_spec]
+        omega
+      toScalarTree b))
+termination_by t => sizeOf t
+
+/-- Eligibility predicate mirroring `analyze_gamma_tuple` / `analyze_gamma_node`. -/
+def canScalarize {k : Nat} (t : GammaTree k) : Bool :=
+  (0 < k) && (k ≤ MAX_ARITY) && (treeDepth t ≤ MAX_DEPTH) && !hasCrypto t
+
+/-- Full gated rewrite: scalarizes `t` iff `canScalarize t = true`, else leaves `t` unchanged. -/
+def rewriteTree {k : Nat} (t : GammaTree k) : GammaTree k ⊕ ScalarGammaTree k :=
+  if canScalarize t then Sum.inr (toScalarTree t) else Sum.inl t
+
+/-- Evaluates the rewritten representation at projection slot `s`. -/
+def evalRewritten {k : Nat} (r : GammaTree k ⊕ ScalarGammaTree k) (s : Fin k) : Option Int :=
+  match r with
+  | Sum.inl t => (evalOrig t).map (· s)
+  | Sum.inr st => evalScalar st s
+
+/-- Folds optional intervals with `IntInterval.hull`, failing closed (`none`) if any is `none`. -/
+def foldHull : List (Option IntInterval) → Option IntInterval
+  | [] => none
+  | [x] => x
+  | x :: xs =>
+    match x, foldHull xs with
+    | some a, some b => some (a.hull b)
+    | _, _ => none
+
+/-- Bottom-up slot interval hull mirroring `build_slot_fact` in `gamma_tuple_split_tree.rs`. -/
+def treeSlotHull {k : Nat} (leafBound : (Fin k → Int) → Fin k → IntInterval) :
+    GammaTree k → Fin k → Option IntInterval
+  | .make elems, s => some (leafBound elems s)
+  | .gamma _ _ branches, s =>
+    foldHull (branches.attach.map (fun ⟨b, hb⟩ =>
+      have : sizeOf b < sizeOf (GammaTree.gamma false 0 branches) := by
+        have hlt := List.sizeOf_lt_of_mem hb
+        simp only [GammaTree.gamma.sizeOf_spec]
+        omega
+      treeSlotHull leafBound b s))
+termination_by t => sizeOf t
+
+theorem hull_contains_left (a b : IntInterval) (v : Int) (ha : a.contains v) :
+    (a.hull b).contains v := by
+  simp only [IntInterval.contains, IntInterval.hull] at *
+  omega
+/-- info: 'ZedVerify.GammaTupleSplitTree.hull_contains_left'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.GammaTupleSplitTree.hull_contains_left
+
+theorem hull_contains_right (a b : IntInterval) (v : Int) (hb : b.contains v) :
+    (a.hull b).contains v := by
+  simp only [IntInterval.contains, IntInterval.hull] at *
+  omega
+/-- info: 'ZedVerify.GammaTupleSplitTree.hull_contains_right'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.GammaTupleSplitTree.hull_contains_right
+
+theorem foldHull_mem_contains (xs : List (Option IntInterval)) (iv : IntInterval)
+    (hfold : foldHull xs = some iv) (o : Option IntInterval) (ho : o ∈ xs) :
+    ∃ a, o = some a ∧ ∀ v, a.contains v → iv.contains v := by
+  induction xs generalizing iv with
+  | nil => cases ho
+  | cons x rest ih =>
+    cases rest with
+    | nil =>
+      simp only [foldHull] at hfold
+      rcases List.mem_cons.mp ho with rfl | hmem
+      · exact ⟨iv, hfold, fun _ h => h⟩
+      · cases hmem
+    | cons y ys =>
+      unfold foldHull at hfold
+      cases hx : x with
+      | none => simp [hx] at hfold
+      | some a =>
+        cases hr : foldHull (y :: ys) with
+        | none => simp [hx, hr] at hfold
+        | some b =>
+          simp only [hx, hr, Option.some.injEq] at hfold
+          subst hfold
+          rcases List.mem_cons.mp ho with rfl | hmem
+          · exact ⟨a, hx, fun v hv => hull_contains_left a b v hv⟩
+          · rcases ih b hr hmem with ⟨c, hc, hsub⟩
+            exact ⟨c, hc, fun v hv => hull_contains_right a b v (hsub v hv)⟩
+/-- info: 'ZedVerify.GammaTupleSplitTree.foldHull_mem_contains'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.GammaTupleSplitTree.foldHull_mem_contains
+
+/-- Denotational semantics preservation for bottom-up `toScalarTree`:
+    evaluating the scalarized `k`-output tree at slot `s` equals evaluating
+    the original `Gamma` tree followed by `TupleGet(s)`. -/
+theorem toScalarTree_preserves_denotation {k : Nat} (t : GammaTree k) (s : Fin k) :
+    evalScalar (toScalarTree t) s = (evalOrig t).map (· s) := by
+  match t with
+  | .make elems =>
+    simp [toScalarTree, evalScalar, evalOrig]
+  | .gamma crypto sel branches =>
+    rw [toScalarTree, evalScalar, evalOrig]
+    have hget :
+        (branches.attach.map (fun x => toScalarTree x.1))[sel]? =
+        (branches[sel]?).map toScalarTree := by
+      rw [List.getElem?_map, List.getElem?_attach]
+      simp [Option.map_pmap]
+    split
+    · rename_i b_none
+      rw [hget] at b_none
+      split
+      · rfl
+      · rename_i b hb
+        simp [hb] at b_none
+    · rename_i b_s hb_s
+      rw [hget] at hb_s
+      split
+      · rename_i hb_none
+        simp [hb_none] at hb_s
+      · rename_i b hb
+        simp only [hb, Option.map_some, Option.some.injEq] at hb_s
+        subst hb_s
+        have hmem_b : b ∈ branches := List.mem_of_getElem? hb
+        have _hlt_b : sizeOf b < sizeOf (GammaTree.gamma crypto sel branches) := by
+          have hlt := List.sizeOf_lt_of_mem hmem_b
+          simp only [GammaTree.gamma.sizeOf_spec]
+          omega
+        exact toScalarTree_preserves_denotation b s
+termination_by sizeOf t
+/-- info: 'ZedVerify.GammaTupleSplitTree.toScalarTree_preserves_denotation'
+  depends on axioms: [propext, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.GammaTupleSplitTree.toScalarTree_preserves_denotation
+
+/-- Full gated rewrite denotational semantics preservation. -/
+theorem rewriteTree_preserves_denotation {k : Nat} (t : GammaTree k) (s : Fin k) :
+    evalRewritten (rewriteTree t) s = (evalOrig t).map (· s) := by
+  unfold rewriteTree evalRewritten
+  cases canScalarize t with
+  | false => rfl
+  | true => exact toScalarTree_preserves_denotation t s
+/-- info: 'ZedVerify.GammaTupleSplitTree.rewriteTree_preserves_denotation'
+  depends on axioms: [propext, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.GammaTupleSplitTree.rewriteTree_preserves_denotation
+
+/-- Bottom-up interval-hull soundness: if leaf bounds over-approximate leaf values,
+    then `treeSlotHull` over-approximates every reachable branch value at every node. -/
+theorem treeSlotHull_sound {k : Nat}
+    (leafBound : (Fin k → Int) → Fin k → IntInterval)
+    (hleaf : ∀ elems s, (leafBound elems s).contains (elems s))
+    (t : GammaTree k) (s : Fin k) (tup : Fin k → Int) (iv : IntInterval)
+    (heval : evalOrig t = some tup) (hhull : treeSlotHull leafBound t s = some iv) :
+    iv.contains (tup s) := by
+  match t with
+  | .make elems =>
+    simp only [evalOrig, Option.some.injEq] at heval
+    simp only [treeSlotHull, Option.some.injEq] at hhull
+    subst heval; subst hhull
+    exact hleaf elems s
+  | .gamma crypto sel branches =>
+    rw [evalOrig] at heval
+    rw [treeSlotHull] at hhull
+    split at heval
+    · contradiction
+    · rename_i b hb
+      have hmem : b ∈ branches := List.mem_of_getElem? hb
+      have hmem_map :
+          treeSlotHull leafBound b s ∈
+            branches.attach.map (fun x => treeSlotHull leafBound x.1 s) := by
+        exact List.mem_map.mpr ⟨⟨b, hmem⟩, List.mem_attach branches ⟨b, hmem⟩, rfl⟩
+      rcases foldHull_mem_contains _ iv hhull _ hmem_map with ⟨bi, hbi, hsub⟩
+      exact hsub (tup s) (treeSlotHull_sound leafBound hleaf b s tup bi heval hbi)
+termination_by sizeOf t
+decreasing_by
+  have hlt := List.sizeOf_lt_of_mem hmem
+  simp only [GammaTree.gamma.sizeOf_spec]
+  omega
+/-- info: 'ZedVerify.GammaTupleSplitTree.treeSlotHull_sound'
+  depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs(whitespace := lax) in
+#print axioms ZedVerify.GammaTupleSplitTree.treeSlotHull_sound
+
+/-- `@cryptosafe` isolation: if any node anywhere in `t` is marked `@cryptosafe`,
+    `rewriteTree` leaves `t` completely unchanged (`Sum.inl t`). -/
+theorem cryptosafe_isolation {k : Nat} (t : GammaTree k) (hc : hasCrypto t = true) :
+    rewriteTree t = Sum.inl t := by
+  unfold rewriteTree canScalarize
+  simp [hc]
+/-- info: 'ZedVerify.GammaTupleSplitTree.cryptosafe_isolation' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.GammaTupleSplitTree.cryptosafe_isolation
+
+/-- Arity guard isolation: arities outside `1..=64` are left unchanged. -/
+theorem arity_guard_isolation {k : Nat} (t : GammaTree k) (hk : k = 0 ∨ k > MAX_ARITY) :
+    rewriteTree t = Sum.inl t := by
+  unfold rewriteTree canScalarize
+  rcases hk with rfl | hgt
+  · simp
+  · have hle : ¬ (k ≤ MAX_ARITY) := by omega
+    simp [hle]
+/-- info: 'ZedVerify.GammaTupleSplitTree.arity_guard_isolation' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.GammaTupleSplitTree.arity_guard_isolation
+
+/-- Depth guard isolation: trees exceeding `MAX_DEPTH` (256) are left unchanged. -/
+theorem depth_guard_isolation {k : Nat} (t : GammaTree k) (hd : treeDepth t > MAX_DEPTH) :
+    rewriteTree t = Sum.inl t := by
+  unfold rewriteTree canScalarize
+  have hle : ¬ (treeDepth t ≤ MAX_DEPTH) := by omega
+  simp [hle]
+/-- info: 'ZedVerify.GammaTupleSplitTree.depth_guard_isolation' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.GammaTupleSplitTree.depth_guard_isolation
+
+/-- Singleton leaf interval bound for concrete witnesses. -/
+def singletonBound {k : Nat} (elems : Fin k → Int) (s : Fin k) : IntInterval :=
+  { lo := elems s, hi := elems s }
+
+/-- Concrete 3-level nested `if / else if / else` chain returning a 2-tuple. -/
+def sampleChain (sel0 sel1 : Nat) : GammaTree 2 :=
+  .gamma false sel0
+    [ .make (fun i => if i.val == 0 then 10 else 100)
+    , .gamma false sel1
+        [ .make (fun i => if i.val == 0 then 20 else 200)
+        , .make (fun i => if i.val == 0 then 30 else 300) ] ]
+
+/-- Concrete 3-level chain with an inner `@cryptosafe` node. -/
+def sampleCryptoChain (sel0 sel1 : Nat) : GammaTree 2 :=
+  .gamma false sel0
+    [ .make (fun i => if i.val == 0 then 10 else 100)
+    , .gamma true sel1
+        [ .make (fun i => if i.val == 0 then 20 else 200)
+        , .make (fun i => if i.val == 0 then 30 else 300) ] ]
+
+/-- Concrete balanced 2x2 `Gamma` tree returning a 2-tuple. -/
+def sampleBalanced (sel0 selL selR : Nat) : GammaTree 2 :=
+  .gamma false sel0
+    [ .gamma false selL
+        [ .make (fun i => if i.val == 0 then 1 else 5)
+        , .make (fun i => if i.val == 0 then 3 else 7) ]
+    , .gamma false selR
+        [ .make (fun i => if i.val == 0 then 2 else 6)
+        , .make (fun i => if i.val == 0 then 4 else 8) ] ]
+
+/-- Concrete witness verifying exact scalarized projection, bottom-up interval hulls,
+    and `@cryptosafe` isolation across nested chains and balanced trees. -/
+theorem nested_chain_and_balanced_witness :
+    (evalRewritten (rewriteTree (sampleChain 1 1)) ⟨0, by decide⟩ = some 30) ∧
+    (evalRewritten (rewriteTree (sampleChain 1 1)) ⟨1, by decide⟩ = some 300) ∧
+    (treeSlotHull singletonBound (sampleChain 0 0) ⟨0, by decide⟩ = some { lo := 10, hi := 30 }) ∧
+    (treeSlotHull singletonBound (sampleBalanced 0 0 0) ⟨1, by decide⟩ = some { lo := 5, hi := 8 }) ∧
+    (hasCrypto (sampleCryptoChain 0 0) = true) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · rw [rewriteTree_preserves_denotation]
+    unfold sampleChain
+    rw [evalOrig]; simp only [List.getElem?_cons_succ, List.getElem?_cons_zero]
+    rw [evalOrig]; simp only [List.getElem?_cons_succ, List.getElem?_cons_zero]
+    rw [evalOrig]; simp
+  · rw [rewriteTree_preserves_denotation]
+    unfold sampleChain
+    rw [evalOrig]; simp only [List.getElem?_cons_succ, List.getElem?_cons_zero]
+    rw [evalOrig]; simp only [List.getElem?_cons_succ, List.getElem?_cons_zero]
+    rw [evalOrig]; simp
+  · simp [sampleChain, treeSlotHull, foldHull, singletonBound, IntInterval.hull]; decide
+  · simp [sampleBalanced, treeSlotHull, foldHull, singletonBound, IntInterval.hull]; decide
+  · simp [sampleCryptoChain, hasCrypto]
+/--
+info: 'ZedVerify.GammaTupleSplitTree.nested_chain_and_balanced_witness' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.GammaTupleSplitTree.nested_chain_and_balanced_witness
+
+end ZedVerify.GammaTupleSplitTree
