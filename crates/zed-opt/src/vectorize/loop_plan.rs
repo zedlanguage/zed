@@ -164,6 +164,8 @@ fn summarize_region_local(
                         sum.has_impure = true;
                         sum.has_unsupported_ctrl = true;
                     }
+                    NodeKind::ElseHandle { .. }
+                        if super::types::is_guarded_scalar_load_else(module, nid) => {}
                     NodeKind::Apply { .. }
                     | NodeKind::ElseHandle { .. }
                     | NodeKind::Lambda { .. }

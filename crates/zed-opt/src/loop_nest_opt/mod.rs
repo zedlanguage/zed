@@ -16,6 +16,8 @@ pub mod nested_licm;
 /// General independent-loop auto-vectorization and multi-core parallelization planner.
 pub mod par_vec_plan;
 mod signs;
+/// Deterministic 4x inner-`Theta` unrolling / blocking for dense numeric and array loops.
+pub mod unroll_tile;
 mod util;
 
 #[cfg(test)]
@@ -24,6 +26,8 @@ mod tests;
 mod tests_cov_a;
 #[cfg(test)]
 mod tests_cov_b;
+#[cfg(test)]
+mod unroll_tile_tests;
 
 use zed_num::Int;
 use zed_span::Span;
@@ -44,6 +48,7 @@ pub use self::par_vec_plan::{
     LoopParVecPlan, ParVecRejectReason, ThetaLoopPlanEntry, plan_loop_nest_par_vec,
 };
 use self::signs::{const_int_i64, int_interval_fact, is_float_carrier};
+pub use self::unroll_tile::{INNER_UNROLL_FACTOR, unroll_inner_counted_thetas};
 
 /// Default minimum work quantum (`65_536` scalar steps) required before multi-core dispatch.
 pub const DEFAULT_MIN_WORK_QUANTUM: usize = 65_536;
@@ -116,6 +121,8 @@ pub struct LoopNestOptReport {
     pub data_parallel_loops: usize,
     /// `Theta` loops classified as `LoopParVecPlan::SimdReduction`.
     pub simd_reduction_loops: usize,
+    /// Innermost counted numeric/array `Theta` loops unrolled by 4x.
+    pub inner_loops_unrolled: usize,
     /// `true` iff at least one structural ZIR transformation was committed.
     pub changed: bool,
 }
@@ -156,29 +163,42 @@ pub fn optimize_loop_nests_with_config(
     let mut work = module.clone();
     let before_licm = work.clone();
     nested_licm::hoist_nested_in_place(&mut work, cfg, &mut report);
-    if report.nested_reductions_hoisted > 0 && validate_module(&work).is_err() {
-        work = before_licm;
-        report.nested_reductions_hoisted = 0;
-        report.nested_zero_trip_guarded = 0;
-    } else {
-        drop(before_licm);
+    if !commit_or_rollback(&mut work, before_licm, report.nested_reductions_hoisted > 0) {
+        (
+            report.nested_reductions_hoisted,
+            report.nested_zero_trip_guarded,
+        ) = (0, 0);
     }
     let before_sr = work.clone();
     iv_mod_sr::strength_reduce_in_place(&mut work, &mut report);
-    if report.iv_mod_strength_reduced > 0 && validate_module(&work).is_err() {
-        work = before_sr;
-        report.iv_mod_strength_reduced = 0;
-        report.iv_mod_guarded_unswitched = 0;
-    } else {
-        drop(before_sr);
+    if !commit_or_rollback(&mut work, before_sr, report.iv_mod_strength_reduced > 0) {
+        (
+            report.iv_mod_strength_reduced,
+            report.iv_mod_guarded_unswitched,
+        ) = (0, 0);
     }
-    report.changed = report.nested_reductions_hoisted > 0 || report.iv_mod_strength_reduced > 0;
     let plans = par_vec_plan::plan_in_place(&work, cfg, &mut report);
+    let before_unroll = work.clone();
+    unroll_tile::unroll_inner_in_place(&mut work, &mut report);
+    if !commit_or_rollback(&mut work, before_unroll, report.inner_loops_unrolled > 0) {
+        report.inner_loops_unrolled = 0;
+    }
+    report.changed = report.nested_reductions_hoisted > 0
+        || report.iv_mod_strength_reduced > 0
+        || report.inner_loops_unrolled > 0;
     LoopNestOptResult {
         module: work,
         report,
         plans,
     }
+}
+
+pub(super) fn commit_or_rollback(work: &mut ZirModule, before: ZirModule, changed: bool) -> bool {
+    if changed && validate_module(work).is_err() {
+        *work = before;
+        return false;
+    }
+    true
 }
 
 pub(crate) struct LoopEmit<'a> {

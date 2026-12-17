@@ -420,7 +420,9 @@ fn body_is_simd_lowerable(module: &ZirModule, body_rid: RegionId) -> bool {
                     | P::Not
                     | P::Xor
                     | P::ArrayGet
-                    | P::ArrayLen,
+                    | P::ArrayLen
+                    | P::BytesGet
+                    | P::StrByteAt,
                 ) => {}
                 NodeKind::Gamma { branches } => {
                     let brs = module.gamma_branches(branches).unwrap_or(&[]);

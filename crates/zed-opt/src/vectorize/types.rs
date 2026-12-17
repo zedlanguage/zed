@@ -328,7 +328,8 @@ pub enum LoopVecRejectReason {
     ImpureLoopBody,
     /// Loop outputs or nested DDG ranks lacked complete verified alias-free / hyperplane certification.
     UnprovenDependenceOrAlias,
-    /// Loop body or nested child region performs unsupported control flow (`PortCall`/`Apply`/`ElseHandle`/`Lambda`).
+    /// Loop body or nested child region performs unsupported control flow
+    /// (`PortCall`/`Apply`/`ElseHandle`/`Lambda`).
     UnsupportedControlOp,
 }
 
@@ -411,4 +412,55 @@ pub struct LoopVecPlan {
     pub non_affine_swizzle_guards: usize,
     /// Canonical framed BLAKE3 digest over the full plan.
     pub plan_digest: [u8; 32],
+}
+
+pub(super) fn is_guarded_scalar_load_else(
+    module: &zed_zir::ZirModule,
+    nid: zed_zir::NodeId,
+) -> bool {
+    let Some(zed_zir::NodeKind::ElseHandle {
+        body,
+        arms,
+        default_arm,
+    }) = module.nodes.get(nid).map(|n| n.kind)
+    else {
+        return false;
+    };
+    let bnodes = module.regions.get(body).map_or(&[][..], |r| &r.nodes);
+    let mut has_load = false;
+    for &bnid in bnodes {
+        match module.nodes.get(bnid).map(|n| n.kind) {
+            Some(
+                zed_zir::NodeKind::LoadParam { .. }
+                | zed_zir::NodeKind::Const(_)
+                | zed_zir::NodeKind::Return,
+            ) => {}
+            Some(zed_zir::NodeKind::Prim(
+                zed_zir::PrimOp::ArrayGet | zed_zir::PrimOp::BytesGet | zed_zir::PrimOp::StrByteAt,
+            )) => has_load = true,
+            Some(zed_zir::NodeKind::Prim(
+                zed_zir::PrimOp::Add | zed_zir::PrimOp::Sub | zed_zir::PrimOp::Mul,
+            )) => {}
+            _ => return false,
+        }
+    }
+    let handler_ok = |hrid: zed_zir::RegionId| -> bool {
+        module.regions.get(hrid).is_some_and(|hreg| {
+            hreg.nodes.iter().all(|&hnid| {
+                matches!(
+                    module.nodes.get(hnid).map(|n| n.kind),
+                    Some(
+                        zed_zir::NodeKind::Const(_)
+                            | zed_zir::NodeKind::LoadParam { .. }
+                            | zed_zir::NodeKind::Return
+                    )
+                )
+            })
+        })
+    };
+    has_load
+        && module
+            .else_arms(arms)
+            .is_some_and(|sl| !sl.is_empty() && sl.iter().all(|a| handler_ok(a.handler)))
+        && default_arm.is_none_or(handler_ok)
 }
