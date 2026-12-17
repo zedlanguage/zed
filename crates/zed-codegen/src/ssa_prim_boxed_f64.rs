@@ -1,20 +1,23 @@
-//! Inline `BoxedWord` `tag::F64` arithmetic and comparison fast paths (`Wave O15`).
+//! Inline `BoxedWord` `tag::F64` arithmetic and comparison fast paths
+//! (`Wave O15` + `§6.1` `Union([F64, Atom])` AD unboxing and cold-tag sinking).
 //!
 //! When one or both operands of a floating-point `PrimOp` have `ValRepr::BoxedWord`
-//! (e.g. `f64` values crossing dynamic boundaries or loaded from polymorphic containers),
-//! emits a branch-predicted inline `tag::F64` fast path with a cold `zed_jit_prim_binary`
-//! fallback on non-`tag::F64` tags (`Atom`, `Int`, `Rat`, `HeapPtr`).
+//! (e.g. `f64` values crossing dynamic boundaries, `f64 | #notDifferentiable` AD
+//! unions, or polymorphic containers), emits a branch-predicted inline `tag::F64`
+//! fast path with a cold `zed_jit_prim_binary` fallback on non-`tag::F64` tags.
 
 #![forbid(unsafe_code)]
 
 use crate::abi_map::{SsaVal, ValRepr, canonicalize_f64_ssa};
 use crate::ssa_coll::unbox_owned_word;
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_prim_f64::zir_type_is_f64_only;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_rt::tag;
-use zed_zir::{PrimOp, ValueId, ZirType};
+use zed_zir::{PrimOp, ValueId};
+
 #[derive(Clone, Copy)]
 enum BoxedF64Args {
     LeftWord(Value, Value, Value),
@@ -39,13 +42,14 @@ impl BoxedF64Args {
                         fl.mctx
                             .zir
                             .edge_fact(v)
-                            .is_some_and(|f| f.ty == ZirType::F64)
+                            .is_some_and(|f| zir_type_is_f64_only(&f.ty))
                     });
                 hinted_f64.then_some(Self::BothWords(ta, pa, tb, pb))
             }
             _ => None,
         }
     }
+
     fn emit_tag_ok<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) -> Value {
         match self {
             Self::BothWords(ta, _, tb, _) => {
@@ -61,37 +65,33 @@ impl BoxedF64Args {
             }
         }
     }
+
     fn unbox_fast<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) -> (Value, Value) {
         let mf = MachMemFlags::new();
         match self {
-            Self::LeftWord(_, pa, fb) => {
-                let fa = fl.builder.ins().bitcast(types::F64, mf, pa);
-                (fa, fb)
-            }
-            Self::RightWord(fa, _, pb) => {
-                let fb = fl.builder.ins().bitcast(types::F64, mf, pb);
-                (fa, fb)
-            }
-            Self::BothWords(_, pa, _, pb) => {
-                let fa = fl.builder.ins().bitcast(types::F64, mf, pa);
-                let fb = fl.builder.ins().bitcast(types::F64, mf, pb);
-                (fa, fb)
-            }
+            Self::LeftWord(_, pa, fb) => (fl.builder.ins().bitcast(types::F64, mf, pa), fb),
+            Self::RightWord(fa, _, pb) => (fa, fl.builder.ins().bitcast(types::F64, mf, pb)),
+            Self::BothWords(_, pa, _, pb) => (
+                fl.builder.ins().bitcast(types::F64, mf, pa),
+                fl.builder.ins().bitcast(types::F64, mf, pb),
+            ),
         }
     }
+
     fn raw_words_for_slow<M: Module>(
         self,
         fl: &mut FuncLowerCtx<'_, '_, M>,
-        f64_tag: Value,
     ) -> (Value, Value, Value, Value) {
         let mf = MachMemFlags::new();
         match self {
             Self::LeftWord(ta, pa, fb) => {
+                let f64_tag = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
                 let canon = canonicalize_f64_ssa(&mut fl.builder, fb);
                 let pb = fl.builder.ins().bitcast(types::I64, mf, canon);
                 (ta, pa, f64_tag, pb)
             }
             Self::RightWord(fa, tb, pb) => {
+                let f64_tag = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
                 let canon = canonicalize_f64_ssa(&mut fl.builder, fa);
                 let pa = fl.builder.ins().bitcast(types::I64, mf, canon);
                 (f64_tag, pa, tb, pb)
@@ -101,9 +101,9 @@ impl BoxedF64Args {
     }
 }
 
-// Emits an inline `tag::F64` fast path for `Add`, `Sub`, `Mul`, `Div`, `Eq`,
-// `Ne`, `Lt`, `Le`, `Gt`, and `Ge` when at least one operand is a `BoxedWord`,
-// falling back coldly to `zed_jit_prim_binary` on non-`tag::F64` tags.
+/// Emits an inline `tag::F64` fast path for `Add`, `Sub`, `Mul`, `Div`, `Eq`,
+/// `Ne`, `Lt`, `Le`, `Gt`, and `Ge` when at least one operand is a `BoxedWord`,
+/// falling back coldly to `zed_jit_prim_binary` on non-`tag::F64` tags.
 pub(crate) fn try_emit_boxed_f64_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -139,9 +139,8 @@ fn call_prim_binary_slow<M: Module>(
     callee_id: cranelift_module::FuncId,
     opcode: u32,
     args: BoxedF64Args,
-    f64_tag: Value,
 ) -> (Value, Value) {
-    let (at, pa, bt, pb) = args.raw_words_for_slow(fl, f64_tag);
+    let (at, pa, bt, pb) = args.raw_words_for_slow(fl);
     let op_v = fl.builder.ins().iconst(types::I32, i64::from(opcode));
     let atoms_ptr = fl.atoms_ptr_val();
     let callee = fl
@@ -164,7 +163,6 @@ fn emit_boxed_f64_arith<M: Module>(
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
     let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
-    let f64_tag = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
     let tag_ok = args.emit_tag_ok(fl);
     let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();
@@ -178,6 +176,7 @@ fn emit_boxed_f64_arith<M: Module>(
         fl.builder.append_block_param(merge_blk, types::I64);
     }
     fl.builder.ins().brif(tag_ok, fast_blk, &[], slow_blk, &[]);
+
     fl.builder.switch_to_block(fast_blk);
     fl.builder.seal_block(fast_blk);
     let (fa, fb) = args.unbox_fast(fl);
@@ -190,6 +189,7 @@ fn emit_boxed_f64_arith<M: Module>(
     if want_f64 {
         fl.builder.ins().jump(merge_blk, &[BlockArg::Value(res)]);
     } else {
+        let f64_tag = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
         let canon = canonicalize_f64_ssa(&mut fl.builder, res);
         let bits = fl
             .builder
@@ -203,11 +203,12 @@ fn emit_boxed_f64_arith<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (rt, rp) = call_prim_binary_slow(fl, callee, opcode, args, f64_tag);
+    let (rt, rp) = call_prim_binary_slow(fl, callee, opcode, args);
     if want_f64 {
-        if let SsaVal::F64(fval) = unbox_owned_word(fl, ValRepr::UnboxedF64, rt, rp) {
-            fl.builder.ins().jump(merge_blk, &[BlockArg::Value(fval)]);
-        }
+        let SsaVal::F64(fval) = unbox_owned_word(fl, ValRepr::UnboxedF64, rt, rp) else {
+            unreachable!("unbox_owned_word(UnboxedF64) always yields SsaVal::F64");
+        };
+        fl.builder.ins().jump(merge_blk, &[BlockArg::Value(fval)]);
     } else {
         fl.builder
             .ins()
@@ -233,7 +234,6 @@ fn emit_boxed_f64_cmp<M: Module>(
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
     let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
-    let f64_tag = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
     let tag_ok = args.emit_tag_ok(fl);
     let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();
@@ -247,6 +247,7 @@ fn emit_boxed_f64_cmp<M: Module>(
         fl.builder.append_block_param(merge_blk, types::I64);
     }
     fl.builder.ins().brif(tag_ok, fast_blk, &[], slow_blk, &[]);
+
     fl.builder.switch_to_block(fast_blk);
     fl.builder.seal_block(fast_blk);
     let (fa, fb) = args.unbox_fast(fl);
@@ -263,11 +264,12 @@ fn emit_boxed_f64_cmp<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (rt, rp) = call_prim_binary_slow(fl, callee, opcode, args, f64_tag);
+    let (rt, rp) = call_prim_binary_slow(fl, callee, opcode, args);
     if want_bool {
-        if let SsaVal::Bool(bval) = unbox_owned_word(fl, ValRepr::UnboxedBool, rt, rp) {
-            fl.builder.ins().jump(merge_blk, &[BlockArg::Value(bval)]);
-        }
+        let SsaVal::Bool(bval) = unbox_owned_word(fl, ValRepr::UnboxedBool, rt, rp) else {
+            unreachable!("unbox_owned_word(UnboxedBool) always yields SsaVal::Bool");
+        };
+        fl.builder.ins().jump(merge_blk, &[BlockArg::Value(bval)]);
     } else {
         fl.builder
             .ins()

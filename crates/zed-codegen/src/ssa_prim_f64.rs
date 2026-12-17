@@ -1,11 +1,12 @@
 //! Inline `BoxedWord` `tag::F64` arithmetic, comparison, unary, and
-//! `CastToF64` fast paths (`Wave O17`).
+//! `CastToF64` fast paths (`Wave O17` + `§6.1` boundary-only NaN canonicalization
+//! and `Union([F64, Atom])` AD unboxing).
 //!
 //! When one or both operands of an IEEE-754 `f64` `PrimOp` have
-//! `ValRepr::BoxedWord` (e.g. elements loaded from `[f64]` or loop-carried
-//! accumulators), this module emits branch-predicted inline `tag::F64` fast
-//! paths with canonical NaN preservation and cold runtime fallbacks on
-//! non-`tag::F64` tags.
+//! `ValRepr::BoxedWord` (e.g. elements loaded from `[f64]`, `f64 | #notDifferentiable`
+//! AD unions, or loop-carried accumulators), this module emits branch-predicted
+//! inline `tag::F64` fast paths with boundary-only canonical NaN preservation
+//! and cold runtime fallbacks on non-`tag::F64` tags.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +20,21 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word, canonicalize_f64_ssa, convert
 use crate::ssa_coll::unbox_owned_word;
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_prim_boxed::{call_prim_binary_callee, try_emit_boxed_int_fast};
+
+/// Returns `true` when every numeric value of `ty` is `f64` (including
+/// fallible/AD unions such as `f64 | #notDifferentiable` or `f64 | #divByZero`).
+pub(crate) fn zir_type_is_f64_only(ty: &ZirType) -> bool {
+    match ty {
+        ZirType::F64 => true,
+        ZirType::Union(arms) => {
+            arms.iter().any(|a| matches!(a, ZirType::F64))
+                && !arms
+                    .iter()
+                    .any(|a| matches!(a, ZirType::Int | ZirType::F32 | ZirType::Rat))
+        }
+        _ => false,
+    }
+}
 
 #[derive(Clone, Copy)]
 enum BoxedF64Args {
@@ -114,7 +130,7 @@ fn any_input_is_f64<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, inputs: &[ValueId])
         fl.mctx
             .zir
             .edge_fact(v)
-            .is_some_and(|f| f.ty == ZirType::F64)
+            .is_some_and(|f| zir_type_is_f64_only(&f.ty))
     })
 }
 
@@ -140,15 +156,21 @@ fn jump_f64_val<M: Module>(
     merge_blk: Block,
     want_f64: bool,
     fv: Value,
+    canon_on_box: bool,
 ) {
     if want_f64 {
         fl.builder.ins().jump(merge_blk, &[BlockArg::Value(fv)]);
     } else {
+        let out_f = if canon_on_box {
+            canonicalize_f64_ssa(&mut fl.builder, fv)
+        } else {
+            fv
+        };
         let ftag = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
         let bits = fl
             .builder
             .ins()
-            .bitcast(types::I64, MachMemFlags::new(), fv);
+            .bitcast(types::I64, MachMemFlags::new(), out_f);
         fl.builder
             .ins()
             .jump(merge_blk, &[BlockArg::Value(ftag), BlockArg::Value(bits)]);
@@ -254,8 +276,7 @@ fn emit_boxed_f64_arith<M: Module>(
         PrimOp::Mul => fl.builder.ins().fmul(fa, fb),
         _ => fl.builder.ins().fdiv(fa, fb),
     };
-    let canon = canonicalize_f64_ssa(&mut fl.builder, raw);
-    jump_f64_val(fl, merge_blk, want_f64, canon);
+    jump_f64_val(fl, merge_blk, want_f64, raw, true);
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
@@ -328,7 +349,7 @@ fn emit_boxed_f64_cmp<M: Module>(
 }
 
 /// Emits an inline `tag::F64` fast path for unary `Neg` and `Abs` on a
-/// `BoxedWord` operand when the op targets `f64`.
+/// `BoxedWord` operand when the op targets `f64` (including `f64 | #atom` unions).
 pub(crate) fn try_emit_boxed_f64_unary_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -364,8 +385,7 @@ pub(crate) fn try_emit_boxed_f64_unary_fast<M: Module>(
     } else {
         fl.builder.ins().fabs(fa)
     };
-    let canon = canonicalize_f64_ssa(&mut fl.builder, res);
-    jump_f64_val(fl, merge_blk, want_f64, canon);
+    jump_f64_val(fl, merge_blk, want_f64, res, true);
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
@@ -406,7 +426,7 @@ pub(crate) fn emit_word_cast_to_f64<M: Module>(
     fl.builder.switch_to_block(int_blk);
     fl.builder.seal_block(int_blk);
     let f_from_int = fl.builder.ins().fcvt_from_sint(types::F64, pv);
-    jump_f64_val(fl, merge_blk, want_f64, f_from_int);
+    jump_f64_val(fl, merge_blk, want_f64, f_from_int, false);
 
     fl.builder.switch_to_block(chk_f64);
     fl.builder.seal_block(chk_f64);
