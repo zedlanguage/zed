@@ -449,7 +449,7 @@ main() -> int {
 
 - **`CanonFmt(DotAssign)` 0-drift rules (`zedc fmt` / `zedc --format`):**
   - Strictly **2 ASCII spaces** per indent (`CANON_INDENT_WIDTH = 2`, NOT 4), **`<= 110` cols** (`CANON_LINE_WIDTH = 110`), LF endings, single trailing `\n`, `<= 500` LOC/file, `<= 80` LOC/fn.
-  - Flush colons (`x: int = 1;`), tight `^` (`2^32`), tight ranges (`0..<n`), tight `.` on exposed targets (`.x = e;`), canonical punning (`x:` not `x: x`), trailing commas on multi-line lists only (except `(a,)`), one blank line between top-level declarations and `import` statements.
+  - Flush colons (`x: int = 1;`), tight `^` (`2^32`), tight ranges (`0..<n`), tight `.` on exposed targets (`.x = e;`), canonical punning (`x:` not `x: x`), trailing commas on multi-line lists only (except `(a,)`), consecutive top-level `import` declarations packed with no blank line between them, and one blank line between the import block and all other top-level declarations.
 - **`zedc doc --test --document-private --strict-links --dot-assign` hygiene:**
   - Start every module with `//!` module docs and put `///` directly above **every** top-level decl (including `local`).
   - Recognized sections: `## Type Params`, `## Params`, `## Fields`, `## Variants`, `## Returns`, `## Fails`, `## Invariants`, `## Laws`, `## Examples`, `## Notes`. Every `- [name]: ...` bullet in `## Params` / `## Type Params` / `## Fields` **MUST** match an actual param/field name on that declaration.

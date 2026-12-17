@@ -105,7 +105,7 @@ Every canonical printer (formatter, type printer, diagnostic renderer) obeys the
 | Element | Canonical Output | Notes |
 |---|---|---|
 | **Indentation** | 2 ASCII spaces (`"  "`) per block level | Zero tabs in formatted output. |
-| **Top-level separation** | One blank line (`\n\n`) between top-level declarations; trailing `\n` at EOF | Unit annotations print `@name;`; declaration annotations print one per line directly above the declaration. |
+| **Top-level separation** | Consecutive top-level `import` declarations are packed on adjacent lines (`\n`, no blank line between them); one blank line (`\n\n`) separates the import block from following declarations and separates all other top-level declarations; trailing `\n` at EOF | Unit annotations print `@name;`; declaration annotations print one per line directly above the declaration. |
 | **Colons (`:`) & Punning** | Flush to name, one space after: `x: int = 1;`, `Point(x: 1, y: 2)`, `Point(x:, y:)` | Never `x : int` in source text (`:` spaced on both sides is prose typing-judgment notation only). Under `DotAssign`, matching `name: name` canonically puns to `name:` in calls, struct constructors, record displays, and record/struct patterns. |
 | **Dot-Exposed Bindings** | Tight leading dot on exposed targets: `.x = e;`, `.a, b = e;`, `.{ a, b } = e;`, `initial .acc = 0;` | Bare `x = e;` is private block-local; no space between `.` and target identifier/destructuring head. |
 | **Binary operators** | Single space on each side: `a + b`, `a == b`, `a ~f~ b`, `a -> b`, `p <- v` | **Power exception:** `^` is canonically printed tight without spaces (`2^48`, `x^2`, `(x + 1r)^2`) in source, types, and diagnostics (`2 ^ 48` parses identically). |
