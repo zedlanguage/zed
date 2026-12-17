@@ -1,0 +1,348 @@
+//! Stack-resident synthetic-object origin tracking for `UMP-1B` (`ssa_ump_elide`).
+//!
+//! Ensures stack-allocated objects (`STACK_UNIQ_RC`, frame-callable lambdas, fast-loop stack arrays) are
+//! never lowered to `zed_rt_drop_unique` or elided heap CoW checks, even after flowing through `Theta`,
+//! `Gamma`, `ElseHandle`, `RecordMake` -> `RecordGet`, `ArrayPush`/`ArraySet`, or `LoadParam`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_ump_stack.rs
+
+import codegen.ssa_lower_frame.{FrameLowerIndex, frame_lower_is_frame_callable};
+
+import intern.interner.{sym_id};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, id_span_in_bounds};
+
+/// Cycle-safe maximum recursion depth for stack-origin backward provenance walks.
+MAX_STACK_ORIGIN_DEPTH = 8;
+
+/// Named index constants avoiding bare magic literals.
+local C = { #zero -> 0, #one -> 1, #sentinelId -> -1, #tagDirect -> 0, #tagGamma -> 1, #tagElse -> 2 };
+
+/// Maps a child region to the enclosing node and parameter-to-input index mapping.
+///
+/// ## Variants
+/// - [#direct]: `Theta { body }` and `ElseHandle { body }`: param `i` maps to `inputs[i]`.
+/// - [#gamma_branch]: `Gamma { branches }`: param `i` maps to `inputs[i + 1]` (skipping predicate).
+/// - [#else_handler]: `ElseHandle { arms, default_arm }`: param `0` is failure atom; `i >= 1` ->
+///   `inputs[i - 1]`.
+type RegionParamParent = #direct(NodeId) | #gamma_branch(NodeId) | #else_handler(NodeId);
+
+/// Tracks frame-callable and function-local stack-resident values across RVSDG regions.
+
+struct StackOriginTracker {
+  frame_excluded: Set(ValueId),
+  func_stack_excluded: Set(ValueId),
+  region_parents: Map(RegionId, RegionParamParent),
+}
+
+/// Unreachable `#outOfBounds` sentinel values.
+local DEF_SP = IdSpan(start: 0, len: 0);
+
+local DEF_NODE = Node(region: 0, kind: #returnNode, inputs: DEF_SP, outputs: DEF_SP);
+
+local DEF_REG: Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+local DEF_VDEF = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+
+local DEF_ARM = ElseArm(atom: sym_id(0), handler: 0);
+
+/// Returns `inputs[k]` for [nid] directly from `zir.value_pool` (`0 B` allocation), or `#none`.
+local node_input_at(zir: ZirModule, nid: NodeId, k: int) -> #none | #some(ValueId) {
+  if nid < C[#zero] || nid >= zir.nodes.len || k < C[#zero] { #none } else {
+    sp = (zir.nodes[nid] else #outOfBounds -> DEF_NODE).inputs;
+    if k >= sp.len || !id_span_in_bounds(sp, zir.value_pool.len) { #none } else {
+      #some(zir.value_pool[sp.start + k] else #outOfBounds -> C[#sentinelId])
+    }
+  }
+}
+
+/// Returns `params[pi]` for [rid] directly from `zir.regions` (`0 B` allocation), or `#none`.
+local region_param_at(zir: ZirModule, rid: RegionId, pi: int) -> #none | #some(ValueId) {
+  if rid < C[#zero] || rid >= zir.regions.len || pi < C[#zero] { #none } else {
+    reg = zir.regions[rid] else #outOfBounds -> DEF_REG;
+    if pi >= reg.params.len { #none } else { #some(reg.params[pi] else #outOfBounds -> C[#sentinelId]) }
+  }
+}
+
+local insert_node_outputs(zir: ZirModule, nid: NodeId, acc: Set(ValueId)) -> Set(ValueId) {
+  sp = (zir.nodes[nid] else #outOfBounds -> DEF_NODE).outputs;
+  if !id_span_in_bounds(sp, zir.value_pool.len) { acc } else {
+    loop j {
+      initial .s = acc;
+      while j < sp.len;
+      ov = zir.value_pool[sp.start + j] else #outOfBounds -> C[#sentinelId];
+      s' = if ov >= C[#zero] then s.insert(ov) else s;
+    }.s
+  }
+}
+
+local register_gamma_branches(
+  zir: ZirModule,
+  nid: NodeId,
+  branches: IdSpan,
+  rp: Map(RegionId, RegionParamParent),
+) -> Map(RegionId, RegionParamParent) {
+  if !id_span_in_bounds(branches, zir.region_pool.len) { rp } else {
+    loop j {
+      initial .m = rp;
+      while j < branches.len;
+      br = zir.region_pool[branches.start + j] else #outOfBounds -> C[#sentinelId];
+      m' = if br >= C[#zero] then m.set(br, #gamma_branch(nid)) else m;
+    }.m
+  }
+}
+
+local register_else_handle(
+  zir: ZirModule,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: #none | #some(RegionId),
+  rp: Map(RegionId, RegionParamParent),
+) -> Map(RegionId, RegionParamParent) {
+  rp1 = rp.set(body, #direct(nid));
+  rp2 = if !id_span_in_bounds(arms, zir.else_arm_pool.len) { rp1 } else {
+    loop j {
+      initial .m = rp1;
+      while j < arms.len;
+      arm = zir.else_arm_pool[arms.start + j] else #outOfBounds -> DEF_ARM;
+      m' = m.set(arm.handler, #else_handler(nid));
+    }.m
+  };
+  match default_arm { #some(dr) -> rp2.set(dr, #else_handler(nid)), #none -> rp2 }
+}
+
+/// Builds a [StackOriginTracker] over [zir] and [frame_index] in $O(V + E)$ time.
+stack_origin_tracker_build(zir: ZirModule, frame_index: FrameLowerIndex) -> StackOriginTracker {
+  built = loop nid {
+    initial .fe: Set(ValueId) = Set();
+    initial .rp: Map(RegionId, RegionParamParent) = {};
+    while nid < zir.nodes.len;
+    nd = zir.nodes[nid] else #outOfBounds -> DEF_NODE;
+    (fe1, rp1) = match nd.kind {
+      #lambda(_, _, _) -> if frame_lower_is_frame_callable(frame_index, nid) {
+        (insert_node_outputs(zir, nid, fe), rp)
+      } else { (fe, rp) },
+      #theta(body) -> (fe, rp.set(body, #direct(nid))),
+      #gamma(branches) -> (fe, register_gamma_branches(zir, nid, branches, rp)),
+      #elseHandle(body, arms, default_arm) -> (
+        fe,
+        register_else_handle(zir, nid, body, arms, default_arm, rp),
+      ),
+      _ -> (fe, rp),
+    };
+    fe' = fe1;
+    rp' = rp1;
+  };
+  StackOriginTracker(frame_excluded: built.fe, func_stack_excluded: Set(), region_parents: built.rp)
+}
+
+/// Clears function-local stack exclusions when moving to the next function.
+stack_origin_clear_func(tr: StackOriginTracker) -> StackOriginTracker = tr with {
+  func_stack_excluded = Set(),
+};
+
+/// Marks [vid] as function-local stack-resident (`STACK_UNIQ_RC`).
+stack_origin_mark_func_stack_resident(tr: StackOriginTracker, vid: ValueId) -> StackOriginTracker = tr with {
+  func_stack_excluded = tr.func_stack_excluded.insert(vid),
+};
+
+/// Marks [vid] as module-wide frame-excluded (`FrameCallable`).
+stack_origin_mark_frame_excluded(tr: StackOriginTracker, vid: ValueId) -> StackOriginTracker = tr with {
+  frame_excluded = tr.frame_excluded.insert(vid),
+};
+
+/// Maps `(parent_tag, param_idx)` to the enclosing node input index (`-1` when absent, `O(1)` `0 B`).
+region_param_input_index(parent_tag: int, param_idx: int) -> int {
+  if parent_tag == C[#tagDirect] { param_idx } else if parent_tag == C[#tagGamma] {
+    param_idx + C[#one]
+  } else if parent_tag == C[#tagElse] && param_idx >= C[#one] { param_idx - C[#one] } else { C[#sentinelId] }
+}
+
+/// Resolves the enclosing node input `ValueId` feeding parameter [index] of child region [rid].
+local region_param_source(tr: StackOriginTracker, zir: ZirModule, rid: RegionId, index: int) -> #none
+  | #some(ValueId) = match tr.region_parents.get(rid) {
+  #notFound -> #none,
+  parent -> {
+    (n, tag) = match parent {
+      #direct(nid) -> (nid, C[#tagDirect]),
+      #gamma_branch(nid) -> (nid, C[#tagGamma]),
+      #else_handler(nid) -> (nid, C[#tagElse]),
+    };
+    k = region_param_input_index(tag, index);
+    if k < C[#zero] then #none else node_input_at(zir, n, k)
+  },
+};
+
+/// Returns `true` iff result slot [idx] of [rid] may originate on the stack within [depth] steps.
+local region_result_on_stack(
+  tr: StackOriginTracker,
+  zir: ZirModule,
+  ex: Set(ValueId),
+  rid: RegionId,
+  idx: int,
+  depth: int,
+) -> bool {
+  if rid < C[#zero] || rid >= zir.regions.len || idx < C[#zero] { false } else {
+    reg = zir.regions[rid] else #outOfBounds -> DEF_REG;
+    if idx >= reg.results.len { false } else {
+      stack_origin_may_originate(tr, zir, ex, reg.results[idx] else #outOfBounds -> C[#sentinelId], depth)
+    }
+  }
+}
+
+/// Returns `true` iff any `Gamma` branch in [branches] yields a stack-originating value at [idx].
+local gamma_branches_on_stack(
+  tr: StackOriginTracker,
+  zir: ZirModule,
+  ex: Set(ValueId),
+  branches: IdSpan,
+  idx: int,
+  depth: int,
+) -> bool {
+  if !id_span_in_bounds(branches, zir.region_pool.len) { false } else {
+    loop j {
+      initial .hit = false;
+      while j < branches.len && !hit;
+      br = zir.region_pool[branches.start + j] else #outOfBounds -> C[#sentinelId];
+      hit' = region_result_on_stack(tr, zir, ex, br, idx, depth);
+    }.hit
+  }
+}
+
+/// Returns `true` iff any `ElseHandle` arm in [arms] yields a stack-originating value at [idx].
+local else_arms_on_stack(
+  tr: StackOriginTracker,
+  zir: ZirModule,
+  ex: Set(ValueId),
+  arms: IdSpan,
+  idx: int,
+  depth: int,
+) -> bool {
+  if !id_span_in_bounds(arms, zir.else_arm_pool.len) { false } else {
+    loop j {
+      initial .hit = false;
+      while j < arms.len && !hit;
+      arm = zir.else_arm_pool[arms.start + j] else #outOfBounds -> DEF_ARM;
+      hit' = region_result_on_stack(tr, zir, ex, arm.handler, idx, depth);
+    }.hit
+  }
+}
+
+/// Returns `true` iff `RecordGet` input [nid] reads from a `RecordMake` holding a stack value.
+local record_get_on_stack(
+  tr: StackOriginTracker,
+  zir: ZirModule,
+  ex: Set(ValueId),
+  nid: NodeId,
+  depth: int,
+) -> bool = match node_input_at(zir, nid, C[#zero]) {
+  #none -> false,
+  #some(rv) -> if rv < C[#zero] || rv >= zir.values.len { false } else {
+    rdef = zir.values[rv] else #outOfBounds -> DEF_VDEF;
+    match rdef.origin {
+      #nodeOutput(rn, _) -> if rn < C[#zero] || rn >= zir.nodes.len { false } else {
+        rnd = zir.nodes[rn] else #outOfBounds -> DEF_NODE;
+        match rnd.kind {
+          #prim(#recordMake) -> if !id_span_in_bounds(rnd.inputs, zir.value_pool.len) { false } else {
+            loop j {
+              initial .hit = false;
+              while j < rnd.inputs.len && !hit;
+              iv = zir.value_pool[rnd.inputs.start + j] else #outOfBounds -> C[#sentinelId];
+              hit' = stack_origin_may_originate(tr, zir, ex, iv, depth);
+            }.hit
+          },
+          _ -> false,
+        }
+      },
+      _ -> false,
+    }
+  },
+};
+
+/// Returns `true` iff input `0` of [nid] may originate on the stack within [depth] steps.
+local first_input_on_stack(
+  tr: StackOriginTracker,
+  zir: ZirModule,
+  ex: Set(ValueId),
+  nid: NodeId,
+  depth: int,
+) -> bool = match node_input_at(zir, nid, C[#zero]) {
+  #none -> false,
+  #some(av) -> stack_origin_may_originate(tr, zir, ex, av, depth),
+};
+
+/// Traces whether output [idx] of node [nid] may originate on the stack within [depth] steps.
+local node_output_on_stack(
+  tr: StackOriginTracker,
+  zir: ZirModule,
+  ex: Set(ValueId),
+  nid: NodeId,
+  idx: int,
+  depth: int,
+) -> bool {
+  if nid < C[#zero] || nid >= zir.nodes.len { false } else {
+    nd = zir.nodes[nid] else #outOfBounds -> DEF_NODE;
+    match nd.kind {
+      #gamma(branches) -> gamma_branches_on_stack(tr, zir, ex, branches, idx, depth),
+      #theta(body) -> region_result_on_stack(tr, zir, ex, body, idx + C[#one], depth),
+      #elseHandle(body, arms, default_arm) -> region_result_on_stack(tr, zir, ex, body, idx, depth)
+        || else_arms_on_stack(tr, zir, ex, arms, idx, depth)
+        || match default_arm {
+          #some(dr) -> region_result_on_stack(tr, zir, ex, dr, idx, depth),
+          #none -> false,
+        },
+      #loadParam(pi) -> match region_param_at(zir, nd.region, pi) {
+        #none -> false,
+        #some(pv) -> stack_origin_may_originate(tr, zir, ex, pv, depth),
+      },
+      #prim(op) -> match op {
+        #arrayPush -> first_input_on_stack(tr, zir, ex, nid, depth),
+        #arraySet -> first_input_on_stack(tr, zir, ex, nid, depth),
+        #recordGet(_) -> record_get_on_stack(tr, zir, ex, nid, depth),
+        _ -> false,
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` iff [vid] may originate from a stack-resident object within [depth] backward steps.
+stack_origin_may_originate(
+  tr: StackOriginTracker,
+  zir: ZirModule,
+  ex: Set(ValueId),
+  vid: ValueId,
+  depth: int,
+) -> bool {
+  if tr.frame_excluded.contains(vid) || tr.func_stack_excluded.contains(vid) || ex.contains(vid) {
+    true
+  } else if depth <= C[#zero] || vid < C[#zero] || vid >= zir.values.len { false } else {
+    vdef = zir.values[vid] else #outOfBounds -> DEF_VDEF;
+    next_d = depth - C[#one];
+    match vdef.origin {
+      #regionParam(_, index) -> match region_param_source(tr, zir, vdef.region, index) {
+        #none -> false,
+        #some(sv) -> stack_origin_may_originate(tr, zir, ex, sv, next_d),
+      },
+      #nodeOutput(nid, index) -> node_output_on_stack(tr, zir, ex, nid, index, next_d),
+    }
+  }
+}
+
+/// Returns `true` iff [vid] may originate on the stack and must be excluded from heap `drop_unique`/`free`.
+stack_origin_is_excluded(
+  tr: StackOriginTracker,
+  zir: ZirModule,
+  o15b_stack_uniq: Set(ValueId),
+  vid: ValueId,
+) -> bool {
+  has_any = tr.frame_excluded.len > C[#zero]
+    || tr.func_stack_excluded.len > C[#zero]
+    || o15b_stack_uniq.len > C[#zero];
+  has_any && stack_origin_may_originate(tr, zir, o15b_stack_uniq, vid, MAX_STACK_ORIGIN_DEPTH)
+}

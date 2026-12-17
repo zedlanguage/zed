@@ -1,0 +1,337 @@
+//! Pure-Zed unit and negative-control tests for `codegen.ssa_ump_stack`.
+//!
+//! Mirrors `crates/zed-codegen/src/ssa_ump_elide_tests.rs` plus `Theta`, `ArraySet`, `FrameCallable`
+//! `Lambda`, `clear_func`, depth-limit bounds, and non-stack heap negative controls.
+
+import codegen.ssa_lower_frame.{FrameLowerIndex};
+
+import codegen.ssa_ump_stack.{
+  MAX_STACK_ORIGIN_DEPTH,
+  stack_origin_clear_func,
+  stack_origin_is_excluded,
+  stack_origin_mark_frame_excluded,
+  stack_origin_mark_func_stack_resident,
+  stack_origin_may_originate,
+  stack_origin_tracker_build,
+};
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_load_param,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{ElseArm};
+
+/// Named symbol and numeric constants avoiding bare magic literals.
+local C = { #symMain -> 1, #symArr -> 2, #symOob -> 3, #zero -> 0, #one -> 1 };
+
+/// Empty `FrameLowerIndex` with zero frame-callable lambdas.
+local empty_frame_index() -> FrameLowerIndex = FrameLowerIndex(is_frame: [], lowered_count: C[#zero]);
+
+/// Unwraps `builder_set_region_results` keeping [b] on unreachable error.
+local set_res(
+  b: ModuleBuilder,
+  rid: int,
+  vals: [ValueId],
+) -> ModuleBuilder = match builder_set_region_results(b, rid, vals) { #err(_) -> b, ok -> ok };
+
+/// Mirrors `stack_origin_tracks_gamma_load_param_and_depth_limit` from `ssa_ump_elide_tests.rs`.
+local check_gamma_load_param_and_depth_limit() -> bool {
+  sp = span_synthetic();
+  af = edge_fact_typed(#array(#int));
+  bf = edge_fact_typed(#bool);
+  if_t = edge_fact_typed(#int);
+  ev: [ValueId] = [];
+  b0 = builder_new();
+  (b1, _, mr, mps) = match builder_begin_function(b0, sym_id(C[#symMain]), [param_spec_new(af)], true, sp) {
+    #err(_) -> (b0, 0, 0, ev),
+    ok -> ok,
+  };
+  (b2, _, lp) = match builder_emit_load_param(b1, mr, C[#zero], af, sp) { #err(_) -> (b1, 0, 0), ok -> ok };
+  (b3, _, kt) = match builder_emit_const(b2, mr, #bool(true), bf, sp) { #err(_) -> (b2, 0, 0), ok -> ok };
+  (b4, gf, _) = match builder_create_region(b3, #gammaBranch, []) { #err(_) -> (b3, 0, ev), ok -> ok };
+  b5 = set_res(b4, gf, [lp]);
+  (b6, gt, _) = match builder_create_region(b5, #gammaBranch, []) { #err(_) -> (b5, 0, ev), ok -> ok };
+  (b7, _, c0) = match builder_emit_const(b6, gt, #int(C[#zero]), if_t, sp) {
+    #err(_) -> (b6, 0, 0),
+    ok -> ok,
+  };
+  (b8, _, a0) = match builder_emit_prim(b7, gt, #arrayMake, [c0], af, sp) { #err(_) -> (b7, 0, 0), ok -> ok };
+  b9 = set_res(b8, gt, [a0]);
+  (b10, _, gm) = match builder_emit_gamma(b9, mr, kt, [], [gf, gt], [af], sp) {
+    #err(_) -> (b9, 0, ev),
+    ok -> ok,
+  };
+  gm0 = gm[C[#zero]] else #outOfBounds -> 0;
+  m = builder_finish(set_res(b10, mr, [gm0]));
+  tr0 = stack_origin_tracker_build(m, empty_frame_index());
+  ex0: Set(ValueId) = Set();
+  ex = ex0.insert(mps[C[#zero]] else #outOfBounds -> 0);
+  ok1 = stack_origin_is_excluded(tr0, m, ex, gm0);
+  ok2 = !stack_origin_may_originate(tr0, m, ex, gm0, C[#zero]);
+  ok3 = !stack_origin_is_excluded(tr0, m, ex0, gm0);
+  tr1 = stack_origin_mark_frame_excluded(tr0, a0);
+  ok4 = stack_origin_is_excluded(tr1, m, ex0, a0);
+  ok1 && ok2 && ok3 && ok4
+}
+
+/// Intermediate fixture state handed from Gamma/Record/Push setup to ElseHandle verification.
+local struct GammaChainHalf {
+  b: ModuleBuilder,
+  mr: int,
+  a_empty: ValueId,
+  b_empty: ValueId,
+  gfp0: ValueId,
+  gtp1: ValueId,
+  gm0: ValueId,
+  proj: ValueId,
+  pushed: ValueId,
+  set_v: ValueId,
+}
+
+/// Builds the Gamma -> RecordMake -> RecordGet -> ArrayPush -> ArraySet prefix of the chain test.
+local build_gamma_record_push_half() -> GammaChainHalf {
+  sp = span_synthetic();
+  af = edge_fact_typed(#array(#int));
+  bf = edge_fact_typed(#bool);
+  if_t = edge_fact_typed(#int);
+  uf = edge_fact_unknown();
+  ev: [ValueId] = [];
+  b0 = builder_new();
+  (b1, _, mr, mps) = match builder_begin_function(b0, sym_id(C[#symMain]), [param_spec_new(bf)], true, sp) {
+    #err(_) -> (b0, 0, 0, ev),
+    ok -> ok,
+  };
+  (b2, _, a_empty) = match builder_emit_prim(b1, mr, #arrayMake, [], af, sp) {
+    #err(_) -> (b1, 0, 0),
+    ok -> ok,
+  };
+  (b3, _, b_empty) = match builder_emit_prim(b2, mr, #arrayMake, [], af, sp) {
+    #err(_) -> (b2, 0, 0),
+    ok -> ok,
+  };
+  (b4, gf, gfp) = match builder_create_region(b3, #gammaBranch, [param_spec_new(af), param_spec_new(af)]) {
+    #err(_) -> (b3, 0, ev),
+    ok -> ok,
+  };
+  gfp0 = gfp[C[#zero]] else #outOfBounds -> 0;
+  b5 = set_res(b4, gf, [gfp0]);
+  (b6, gt, gtp) = match builder_create_region(b5, #gammaBranch, [param_spec_new(af), param_spec_new(af)]) {
+    #err(_) -> (b5, 0, ev),
+    ok -> ok,
+  };
+  gtp1 = gtp[C[#one]] else #outOfBounds -> 0;
+  b7 = set_res(b6, gt, [gtp1]);
+  pred = mps[C[#zero]] else #outOfBounds -> 0;
+  (b8, _, gm) = match builder_emit_gamma(b7, mr, pred, [a_empty, b_empty], [gf, gt], [af], sp) {
+    #err(_) -> (b7, 0, ev),
+    ok -> ok,
+  };
+  gm0 = gm[C[#zero]] else #outOfBounds -> 0;
+  (b9, _, ka) = match builder_emit_const(b8, mr, #atom(sym_id(C[#symArr])), uf, sp) {
+    #err(_) -> (b8, 0, 0),
+    ok -> ok,
+  };
+  (b10, _, rec) = match builder_emit_prim(b9, mr, #recordMake, [ka, gm0], uf, sp) {
+    #err(_) -> (b9, 0, 0),
+    ok -> ok,
+  };
+  (b11, _, proj) = match builder_emit_prim(b10, mr, #recordGet(sym_id(C[#symArr])), [rec], af, sp) {
+    #err(_) -> (b10, 0, 0),
+    ok -> ok,
+  };
+  (b12, _, c0) = match builder_emit_const(b11, mr, #int(C[#zero]), if_t, sp) {
+    #err(_) -> (b11, 0, 0),
+    ok -> ok,
+  };
+  (b13, _, c1) = match builder_emit_const(b12, mr, #int(C[#one]), if_t, sp) {
+    #err(_) -> (b12, 0, 0),
+    ok -> ok,
+  };
+  (b14, _, pushed) = match builder_emit_prim(b13, mr, #arrayPush, [proj, c1], af, sp) {
+    #err(_) -> (b13, 0, 0),
+    ok -> ok,
+  };
+  (b15, _, set_v) = match builder_emit_prim(b14, mr, #arraySet, [pushed, c0, c1], af, sp) {
+    #err(_) -> (b14, 0, 0),
+    ok -> ok,
+  };
+  GammaChainHalf(b: b15, mr:, a_empty:, b_empty:, gfp0:, gtp1:, gm0:, proj:, pushed:, set_v:)
+}
+
+/// Mirrors `stack_origin_tracks_gamma_branch_else_handle_record_and_push_params` plus `ArraySet`.
+local check_gamma_else_record_push_set() -> bool {
+  sp = span_synthetic();
+  af = edge_fact_typed(#array(#int));
+  uf = edge_fact_unknown();
+  ev: [ValueId] = [];
+  h = build_gamma_record_push_half();
+  b15 = h.b;
+  mr = h.mr;
+  set_v = h.set_v;
+  (b16, eb, ebp) = match builder_create_region(b15, #elseBody, [param_spec_new(af)]) {
+    #err(_) -> (b15, 0, ev),
+    ok -> ok,
+  };
+  ebp0 = ebp[C[#zero]] else #outOfBounds -> 0;
+  b17 = set_res(b16, eb, [ebp0]);
+  (b18, eh, ehp) = match builder_create_region(b17, #elseHandler, [param_spec_new(uf), param_spec_new(af)]) {
+    #err(_) -> (b17, 0, ev),
+    ok -> ok,
+  };
+  ehp0 = ehp[C[#zero]] else #outOfBounds -> 0;
+  ehp1 = ehp[C[#one]] else #outOfBounds -> 0;
+  b19 = set_res(b18, eh, [ehp1]);
+  (b20, ed, edp) = match builder_create_region(b19, #elseHandler, [param_spec_new(uf), param_spec_new(af)]) {
+    #err(_) -> (b19, 0, ev),
+    ok -> ok,
+  };
+  edp1 = edp[C[#one]] else #outOfBounds -> 0;
+  b21 = set_res(b20, ed, [edp1]);
+  arms = [ElseArm(atom: sym_id(C[#symOob]), handler: eh)];
+  (b22, _, eh_out) = match builder_emit_else_handle(b21, mr, eb, arms, #some(ed), [set_v], [af], sp) {
+    #err(_) -> (b21, 0, ev),
+    ok -> ok,
+  };
+  eh_out0 = eh_out[C[#zero]] else #outOfBounds -> 0;
+  m = builder_finish(set_res(b22, mr, [eh_out0]));
+  tr0 = stack_origin_tracker_build(m, empty_frame_index());
+  tr = stack_origin_mark_func_stack_resident(tr0, h.a_empty);
+  empty: Set(ValueId) = Set();
+  stack_origin_is_excluded(tr, m, empty, h.gfp0)
+    && stack_origin_is_excluded(tr, m, empty, h.gm0)
+    && stack_origin_is_excluded(tr, m, empty, h.proj)
+    && stack_origin_is_excluded(tr, m, empty, h.pushed)
+    && stack_origin_is_excluded(tr, m, empty, set_v)
+    && stack_origin_is_excluded(tr, m, empty, ebp0)
+    && stack_origin_is_excluded(tr, m, empty, ehp1)
+    && stack_origin_is_excluded(tr, m, empty, edp1)
+    && stack_origin_is_excluded(tr, m, empty, eh_out0)
+    && !stack_origin_is_excluded(tr, m, empty, h.gtp1)
+    && !stack_origin_is_excluded(tr, m, empty, ehp0)
+    && !stack_origin_is_excluded(tr, m, empty, h.b_empty)
+}
+
+/// Verifies `Theta` loop-carried stack propagation, heap non-exclusion, and `clear_func`.
+local check_theta_and_clear_func() -> bool {
+  sp = span_synthetic();
+  af = edge_fact_typed(#array(#int));
+  bf = edge_fact_typed(#bool);
+  ev: [ValueId] = [];
+  b0 = builder_new();
+  (b1, _, mr, _) = match builder_begin_function(b0, sym_id(C[#symMain]), [], true, sp) {
+    #err(_) -> (b0, 0, 0, ev),
+    ok -> ok,
+  };
+  (b2, _, a_stk) = match builder_emit_prim(b1, mr, #arrayMake, [], af, sp) {
+    #err(_) -> (b1, 0, 0),
+    ok -> ok,
+  };
+  (b3, _, b_heap) = match builder_emit_prim(b2, mr, #arrayMake, [], af, sp) {
+    #err(_) -> (b2, 0, 0),
+    ok -> ok,
+  };
+  (b4, tb, tbp) = match builder_create_region(b3, #thetaBody, [param_spec_new(af), param_spec_new(af)]) {
+    #err(_) -> (b3, 0, ev),
+    ok -> ok,
+  };
+  (b5, _, cont) = match builder_emit_const(b4, tb, #bool(false), bf, sp) { #err(_) -> (b4, 0, 0), ok -> ok };
+  tbp0 = tbp[C[#zero]] else #outOfBounds -> 0;
+  tbp1 = tbp[C[#one]] else #outOfBounds -> 0;
+  b6 = set_res(b5, tb, [cont, tbp0, tbp1]);
+  (b7, _, th_outs) = match builder_emit_theta(b6, mr, tb, [a_stk, b_heap], [af, af], sp) {
+    #err(_) -> (b6, 0, ev),
+    ok -> ok,
+  };
+  th0 = th_outs[C[#zero]] else #outOfBounds -> 0;
+  th1 = th_outs[C[#one]] else #outOfBounds -> 0;
+  m = builder_finish(set_res(b7, mr, [th0]));
+  tr0 = stack_origin_tracker_build(m, empty_frame_index());
+  tr1 = stack_origin_mark_func_stack_resident(tr0, a_stk);
+  empty: Set(ValueId) = Set();
+  ok_stk = stack_origin_is_excluded(tr1, m, empty, tbp0) && stack_origin_is_excluded(tr1, m, empty, th0);
+  ok_heap = !stack_origin_is_excluded(tr1, m, empty, tbp1) && !stack_origin_is_excluded(tr1, m, empty, th1);
+  tr_clr = stack_origin_clear_func(tr1);
+  ok_clr = !stack_origin_is_excluded(tr_clr, m, empty, th0);
+  ok_stk && ok_heap && ok_clr
+}
+
+/// Verifies `FrameLowerIndex` frame-callable `#lambda` outputs are excluded automatically on `build`.
+local check_frame_callable_lambda() -> bool {
+  sp = span_synthetic();
+  uf = edge_fact_unknown();
+  ev: [ValueId] = [];
+  b0 = builder_new();
+  (b1, _, mr, _) = match builder_begin_function(b0, sym_id(C[#symMain]), [], true, sp) {
+    #err(_) -> (b0, 0, 0, ev),
+    ok -> ok,
+  };
+  (b2, lb1, _) = match builder_create_region(b1, #lambda, []) { #err(_) -> (b1, 0, ev), ok -> ok };
+  (b3, _, c0) = match builder_emit_const(b2, lb1, #int(C[#zero]), edge_fact_typed(#int), sp) {
+    #err(_) -> (b2, 0, 0),
+    ok -> ok,
+  };
+  b4 = set_res(b3, lb1, [c0]);
+  (b5, lam_frame_nid, lam_frame_v) = match builder_emit_lambda(b4, mr, lb1, C[#zero], C[#one], [], uf, sp) {
+    #err(_) -> (b4, 0, 0),
+    ok -> ok,
+  };
+  (b6, _, lam_heap_v) = match builder_emit_lambda(b5, mr, lb1, C[#zero], C[#one], [], uf, sp) {
+    #err(_) -> (b5, 0, 0),
+    ok -> ok,
+  };
+  m = builder_finish(set_res(b6, mr, [lam_frame_v]));
+  flags = set_bool(fill_bools(m.nodes.len, false), lam_frame_nid, true);
+  fi = FrameLowerIndex(is_frame: flags, lowered_count: C[#one]);
+  tr = stack_origin_tracker_build(m, fi);
+  empty: Set(ValueId) = Set();
+  stack_origin_is_excluded(tr, m, empty, lam_frame_v)
+    && !stack_origin_is_excluded(tr, m, empty, lam_heap_v)
+    && MAX_STACK_ORIGIN_DEPTH == 8
+}
+
+@test
+test_gamma_load_param_and_depth_limit() -> bool = check_gamma_load_param_and_depth_limit();
+
+@test
+test_gamma_else_record_push_set() -> bool = check_gamma_else_record_push_set();
+
+@test
+test_theta_and_clear_func() -> bool = check_theta_and_clear_func();
+
+@test
+test_frame_callable_lambda() -> bool = check_frame_callable_lambda();
+
+/// Deterministic multi-tier differential parity entry point (returns `0` on full pass).
+main() -> int {
+  ok = check_gamma_load_param_and_depth_limit()
+    && check_gamma_else_record_push_set()
+    && check_theta_and_clear_func()
+    && check_frame_callable_lambda();
+  if ok then 0 else 1
+}

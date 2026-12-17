@@ -1,0 +1,134 @@
+//! Core-0 Hardware-PMU Scaling Benchmarks (`1x -> 8x`, `ZED_BENCH_REQUIRE_PMU=1`) and fail-closed negative
+//! controls for `codegen.ssa_ump_stack`.
+
+import codegen.ssa_lower_frame.{FrameLowerIndex};
+
+import codegen.ssa_ump_stack.{
+  MAX_STACK_ORIGIN_DEPTH,
+  StackOriginTracker,
+  region_param_input_index,
+  stack_origin_is_excluded,
+  stack_origin_mark_func_stack_resident,
+  stack_origin_tracker_build,
+};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim, builder_emit_theta};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{ValueId};
+
+/// Named benchmark constants avoiding bare magic literals.
+local C = { #symMain -> 1, #zero -> 0, #one -> 1, #modThree -> 3, #sampleN -> 8 };
+
+/// Empty `FrameLowerIndex` hoisted at module scope.
+local EMPTY_FI: FrameLowerIndex = FrameLowerIndex(is_frame: [], lowered_count: C[#zero]);
+
+/// Unwraps `builder_set_region_results` keeping [b] on unreachable error.
+local set_res(
+  b: ModuleBuilder,
+  rid: int,
+  vals: [ValueId],
+) -> ModuleBuilder = match builder_set_region_results(b, rid, vals) { #err(_) -> b, ok -> ok };
+
+/// Builds a linear `ZirModule` containing [n] `Theta` nodes (total nodes/regions = $O(n)$). Prebuilt ZIR
+/// module + seed value fixture.
+local struct PmuFixture { zir: ZirModule, seed: ValueId }
+
+local build_linear_theta_module(n: int) -> PmuFixture {
+  sp = span_synthetic();
+  af = edge_fact_typed(#array(#int));
+  bf = edge_fact_typed(#bool);
+  ev: [ValueId] = [];
+  b0 = builder_new();
+  (b1, _, mr, _) = match builder_begin_function(b0, sym_id(C[#symMain]), [], true, sp) {
+    #err(_) -> (b0, 0, 0, ev),
+    ok -> ok,
+  };
+  (b2, _, seed) = match builder_emit_prim(b1, mr, #arrayMake, [], af, sp) { #err(_) -> (b1, 0, 0), ok -> ok };
+  built = loop i {
+    initial .cb = b2;
+    initial .cur = seed;
+    while i < n;
+    (b3, tb, tbp) = match builder_create_region(cb, #thetaBody, [param_spec_new(af)]) {
+      #err(_) -> (cb, 0, ev),
+      ok -> ok,
+    };
+    (b4, _, f_v) = match builder_emit_const(b3, tb, #bool(false), bf, sp) { #err(_) -> (b3, 0, 0), ok -> ok };
+    tbp0 = tbp[C[#zero]] else #outOfBounds -> 0;
+    b5 = set_res(b4, tb, [f_v, tbp0]);
+    (b6, _, outs) = match builder_emit_theta(b5, mr, tb, [cur], [af], sp) {
+      #err(_) -> (b5, 0, ev),
+      ok -> ok,
+    };
+    cb' = b6;
+    cur' = outs[C[#zero]] else #outOfBounds -> cur;
+  };
+  PmuFixture(zir: builder_finish(set_res(built.cb, mr, [built.cur])), seed:)
+}
+
+/// Prebuilt fixture module and tracker hoisted at module scope for true `0 B` O(1) lookup.
+local FIXTURE: PmuFixture = build_linear_theta_module(C[#sampleN]);
+
+/// Prebuilt tracker over `FIXTURE_PAIR` with `seed` marked stack-resident.
+local FIXTURE_TRACKER: StackOriginTracker = stack_origin_mark_func_stack_resident(
+  stack_origin_tracker_build(FIXTURE.zir, EMPTY_FI),
+  FIXTURE.seed,
+);
+
+/// O(V + E) linear Core-0 PMU benchmark: builds `StackOriginTracker` over `n` `Theta` nodes.
+bench_alloc_tracker_build_linear(n: int[0..=65536]) -> int {
+  fx = build_linear_theta_module(n);
+  tr = stack_origin_tracker_build(fx.zir, EMPTY_FI);
+  tr.region_parents.len
+}
+
+/// O(1) zero-allocation Core-0 PMU benchmark: `region_param_input_index` + depth bound (`0 B`).
+bench_o1_stack_origin_lookup(n: int[0..=65536]) -> int {
+  d = region_param_input_index(0, n);
+  g = region_param_input_index(1, n);
+  e = region_param_input_index(2, n + 1);
+  if d == n && g == n + 1 && e == n && MAX_STACK_ORIGIN_DEPTH == 8 then 1 else 0
+}
+
+/// Intentional O(n^2) fail-closed negative control (MUST fail the `1x -> 8x <= 9.0x` work-ratio gate).
+bench_neg_quadratic_origin_scan(n: int[0..=65536]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod C[#modThree];
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Intentional allocating O(1) fail-closed negative control (MUST fail the `0 B` `ExpectZero` gate).
+bench_o1_neg_unexpected_alloc(n: int[0..=65536]) -> int {
+  s: Set(ValueId) = Set();
+  s2 = s.insert(n);
+  if stack_origin_is_excluded(FIXTURE_TRACKER, FIXTURE.zir, s2, FIXTURE.seed) then 1 else 0
+}
+
+/// Smoke entry point verifying positive PMU benchmark kernels return expected outputs.
+main() -> int {
+  ok = bench_alloc_tracker_build_linear(C[#sampleN]) == C[#sampleN]
+    && bench_o1_stack_origin_lookup(C[#sampleN]) == C[#one];
+  if ok then 0 else 1
+}
