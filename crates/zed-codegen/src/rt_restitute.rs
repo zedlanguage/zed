@@ -44,6 +44,11 @@ pub(crate) unsafe fn push_seq_owned(
                 }
             };
         }
+        if tag == ObjTag::Array
+            && let Ok(Some(out)) = c.heap.array_push_owned_in_place(arr, val)
+        {
+            return out;
+        }
         if matches!(tag, ObjTag::PVecRoot | ObjTag::Array) && seq_len_checked(c, arr) == Some(0) {
             match c.heap.flat_singleton(val) {
                 Ok(Some(flat)) => {

@@ -177,6 +177,53 @@ impl RtHeap {
     ) -> Result<Word, RtError> {
         self.alloc_array_with_capacity_inner(kind, requested_cap)
     }
+
+    /// Pushes an owned `val` into a unique (`RC == 1`) preallocated [`crate::ObjTag::Array`]
+    /// in place when `len < cap`, consuming `val` with zero allocation or RC traffic.
+    ///
+    /// Returns `Ok(Some(arr))` on in-place push, or `Ok(None)` when `arr` is not a
+    /// unique `ObjTag::Array` with spare capacity (leaving `arr` and `val` untouched).
+    ///
+    /// # Safety
+    /// `arr` and `val` must be live owned words belonging to `self`.
+    pub unsafe fn array_push_owned_in_place(
+        &mut self,
+        arr: Word,
+        val: Word,
+    ) -> Result<Option<Word>, RtError> {
+        let ptr = Self::ptr_of(arr)?;
+        if Self::header_tag_raw(ptr) != crate::ObjTag::Array || !self.is_unique_ptr(ptr) {
+            return Ok(None);
+        }
+        let len = Self::header_len_raw(ptr);
+        let cap = Self::header_cap_raw(ptr);
+        if len >= cap {
+            return Ok(None);
+        }
+        if !val.is_scalar()
+            && let Ok(vptr) = Self::ptr_of(val)
+            && vptr == ptr
+        {
+            return Ok(None);
+        }
+        #[expect(
+            unsafe_code,
+            reason = "writing owned Word into unique ObjTag::Array spare slot (len < cap)"
+        )]
+        // SAFETY: `ptr` is a unique `ObjTag::Array` with `len < cap`; trailing payload is `[Word; cap]`.
+        unsafe {
+            let slot = ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(crate::heap_raw::HEADER_SIZE)
+                .cast::<Word>()
+                .add(len as usize);
+            slot.write(val);
+            (*ptr.as_ptr()).len = len + 1;
+        }
+        self.bump_reuse_count();
+        Ok(Some(arr))
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +319,67 @@ mod flat_extend_tests {
         );
 
         for w in [b, empty, more, rhs2, rhs3, from_e, f_rhs, cow, grown] {
+            heap.release_live(w);
+        }
+        assert_eq!(heap.live_objects(), 0);
+    }
+
+    #[test]
+    #[expect(unsafe_code, reason = "unit test exercising array_push_owned_in_place")]
+    fn array_push_owned_in_place_unique_full_shared_and_non_array() {
+        let mut heap = RtHeap::new();
+        let arr = heap
+            .alloc_array_with_capacity(crate::ARRAY_PREALLOC_BOXED, 2)
+            .expect("prealloc boxed");
+        // SAFETY: scalar Words are valid live values owned by `heap`.
+        let item0 = unsafe { heap.alloc_tuple(&[Word::int(7)]) }.expect("t0");
+        // SAFETY: scalar Words are valid live values owned by `heap`.
+        let item1 = unsafe { heap.alloc_tuple(&[Word::int(9)]) }.expect("t1");
+        // SAFETY: scalar Words are valid live values owned by `heap`.
+        let item2 = unsafe { heap.alloc_tuple(&[Word::int(11)]) }.expect("t2");
+
+        // Unique with spare capacity: pushes in place and consumes owned value.
+        // SAFETY: `arr` and `item0` are live owned words in `heap`.
+        let r0 = unsafe { heap.array_push_owned_in_place(arr, item0) }.expect("r0");
+        assert_eq!(r0, Some(arr));
+        // SAFETY: `arr` and `item1` are live owned words in `heap`.
+        let r1 = unsafe { heap.array_push_owned_in_place(arr, item1) }.expect("r1");
+        assert_eq!(r1, Some(arr));
+        // Full (len == cap): returns Ok(None) without consuming arr or item2.
+        // SAFETY: `arr` and `item2` are live owned words in `heap`.
+        let r2 = unsafe { heap.array_push_owned_in_place(arr, item2) }.expect("r2");
+        assert_eq!(r2, None);
+
+        // Shared (RC > 1): returns Ok(None) even when len < cap.
+        let shared = heap
+            .alloc_array_with_capacity(crate::ARRAY_PREALLOC_BOXED, 2)
+            .expect("shared");
+        heap.retain_live(shared);
+        // SAFETY: `shared` and `item2` are live owned words in `heap`.
+        let rs = unsafe { heap.array_push_owned_in_place(shared, item2) }.expect("rs");
+        assert_eq!(rs, None);
+        heap.release_live(shared);
+
+        // Non-Array tag (FlatI64): returns Ok(None).
+        let flat = heap
+            .alloc_array_with_capacity(ARRAY_PREALLOC_FLAT_I64, 2)
+            .expect("flat");
+        // SAFETY: `flat` and scalar `Word::int(1)` are live owned words in `heap`.
+        let rf = unsafe { heap.array_push_owned_in_place(flat, Word::int(1)) }.expect("rf");
+        assert_eq!(rf, None);
+
+        // Also exercise public flat_capacity and flat_concat wrappers.
+        // SAFETY: `flat` is a live FlatI64 owned by `heap`.
+        assert_eq!(unsafe { heap.flat_capacity(flat) }.expect("cap"), 2);
+        let flat2 = heap
+            .alloc_array_with_capacity(ARRAY_PREALLOC_FLAT_I64, 2)
+            .expect("flat2");
+        // SAFETY: `flat` and `flat2` are live FlatI64 arrays owned by `heap`.
+        let cat = unsafe { heap.flat_concat(flat, flat2) }
+            .expect("cat")
+            .expect("flat cat");
+
+        for w in [arr, shared, flat, flat2, cat, item2] {
             heap.release_live(w);
         }
         assert_eq!(heap.live_objects(), 0);
