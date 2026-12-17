@@ -163,49 +163,45 @@ step_else_non_atom_pat(
   _ -> err_lower("stage1 `else` handler requires `#atom`, `#a | #b`, identifier, or `_` pattern"),
 };
 
-/// Lowers binary reduction `coll >< reducer_fn` into `s1_arr_reduce(ptr, cw, #none)` returning `ety | #none`.
+/// Shared helper lowering `coll >< reducer_fn` via runtime [rt_nm].
+local step_bin_reduce_rt(
+  ro: LowerRo,
+  m: Machine,
+  vs: [LowerVal],
+  ptr: int,
+  ety: S1Type,
+  rv: LowerVal,
+  rt_nm: Utf8String,
+) -> Machine | CompileErr = match box_val_to_word(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), rv) {
+  #err(e) -> #err(e),
+  (em1, cw) -> {
+    (b1, t_none) = irb_const_i64(em1.b, atom_tag_id("empty"));
+    (em2, tv, pv) = emit_rt_call_word(
+      ro.mod_env.fns.len,
+      Emit(b: b1, exts: em1.exts),
+      rt_nm,
+      [ptr, cw, t_none],
+    );
+    uty = #union([ety, #atom("empty")]);
+    b2 = emit_mark_tagged_ty(ro.mod_env, em2.b, tv, pv, uty);
+    m with { st = m.st with { b = b2, exts = em2.exts }, vals = vs.push(#tagged(tv, pv, uty)) }
+  },
+};
+
+/// Lowers binary reduction `coll >< reducer_fn` into `s1_arr_reduce`/`s1_coll_reduce` returning
+/// `ety | #empty`.
 step_bin_reduce(ro: LowerRo, m: Machine, vs: [LowerVal], lhs_lv: LowerVal, rv: LowerVal) -> Machine
   | CompileErr = match lhs_lv {
-  #arr(ptr, ety, _) -> {
-    em0 = Emit(b: m.st.b, exts: m.st.exts);
-    match box_val_to_word(ro.mod_env.fns.len, em0, rv) {
-      #err(e) -> #err(e),
-      (em1, cw) -> {
-        (b1, t_none) = irb_const_i64(em1.b, atom_tag_id("empty"));
-        (em2, tv, pv) = emit_rt_call_word(
-          ro.mod_env.fns.len,
-          Emit(b: b1, exts: em1.exts),
-          "s1_arr_reduce",
-          [ptr, cw, t_none],
-        );
-        uty = #union([ety, #atom("empty")]);
-        b2 = emit_mark_tagged_ty(ro.mod_env, em2.b, tv, pv, uty);
-        m with { st = m.st with { b = b2, exts = em2.exts }, vals = vs.push(#tagged(tv, pv, uty)) }
-      },
-    }
-  },
+  #arr(ptr, ety, _) -> step_bin_reduce_rt(ro, m, vs, ptr, ety, rv, "s1_arr_reduce"),
   #val(ptr, ty) -> if match ty { #any -> true, #set(_) -> true, #map(_, _) -> true, _ -> false } {
-    (em1, rv) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), "s1_ext_stub1", [ptr]);
-    m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(rv, #any)) }
+    step_bin_reduce_rt(ro, m, vs, ptr, #any, rv, "s1_coll_reduce")
   } else { err_check("reduction `><` requires array receiver in stage1") },
-  #boxed(ptr, _) -> {
-    (em1, rv) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), "s1_ext_stub1", [ptr]);
-    m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(rv, #any)) }
-  },
+  #boxed(ptr, _) -> step_bin_reduce_rt(ro, m, vs, ptr, #any, rv, "s1_coll_reduce"),
   _ -> err_check("reduction `><` requires array receiver in stage1"),
 };
 
 /// Lowers extended full-surface expressions (`#readFacet`, `#annotated`, `#display`, `#range`, `#safeField`,
 /// `#infixCall`, `#opFunc`, `#rat`) delegated from `lower_surface.step_surface_expr`.
-///
-/// ## Params
-/// - [ro]: Read-only [LowerRo].
-/// - [m]: Active [Machine].
-/// - [expr]: Unmatched surface `Expr`.
-/// - [in_tail]: Whether the expression is in tail position.
-///
-/// ## Returns
-/// Updated [Machine] or fail-closed [CompileErr].
 step_surface_expr_ext(ro: LowerRo, m: Machine, expr: Expr, in_tail: bool) -> Machine
   | CompileErr = match expr {
   #readFacet(rf) -> m with { frames = m.frames.push(#field(rf.facet)).push(#eval(rf.receiver, false)) },

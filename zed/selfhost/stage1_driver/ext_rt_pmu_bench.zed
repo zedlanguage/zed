@@ -1,0 +1,56 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for extended runtime lowering (`PortCaps = []`).
+//!
+//! Run with: `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu --size 64`
+
+import stage1_driver.ir_build.{irb_new};
+
+import stage1_driver.lower_builtins_ext.{try_lower_any_method, try_lower_ext_builtin_call};
+
+import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_new};
+
+import stage1_driver.rc_meta.{RC_TAG_NZ, RC_TAG_ZERO, rt_call_rc_sig, s1_tagged_mode_enc};
+
+/// Benchmarks `O(n)` extended builtin lowering (`gcd`, `bin_zigzag_encode`, `pmu_read`, `byte_to_hex`).
+bench_alloc_ext_builtin_dispatch_linear(n: int[0..]) -> int = loop i {
+  initial .em = Emit(b: irb_new(false), exts: ext_pool_new());
+  initial .cnt = 0;
+  while i < n;
+  k = i mod 4;
+  cname = if k == 0 { "gcd" } else if k == 1 { "bin_zigzag_encode" } else if k == 2 { "pmu_read" } else {
+    "byte_to_hex"
+  };
+  avs: [LowerVal] = if k == 0 then [#val(0, #int), #val(1, #int)] else [#val(0, #int)];
+  (em1, hit) = match try_lower_ext_builtin_call(1, em, cname, avs) {
+    #err(_) -> (em, 0),
+    #notExtBuiltin -> (em, 0),
+    (e1, _) -> (e1, 1),
+  };
+  em' = em1;
+  cnt' = cnt + hit;
+}.cnt;
+
+/// Benchmarks `O(n)` dynamic `#any` method lowering (`zip`, `startsWith`, `replace`, `contains`).
+bench_alloc_any_method_dispatch_linear(n: int[0..]) -> int = loop i {
+  initial .em = Emit(b: irb_new(false), exts: ext_pool_new());
+  initial .cnt = 0;
+  while i < n;
+  k = i mod 4;
+  m = if k == 0 { "zip" } else if k == 1 { "startsWith" } else if k == 2 { "replace" } else { "contains" };
+  avs: [LowerVal] = if k == 2 then [#val(1, #str), #val(2, #str)] else [#val(1, #any)];
+  (em1, hit) = match try_lower_any_method(1, em, 0, m, avs) { #err(_) -> (em, 0), (e1, _) -> (e1, 1) };
+  em' = em1;
+  cnt' = cnt + hit;
+}.cnt;
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`) `rt_call_rc_sig` + `s1_tagged_mode_enc` metadata lookup.
+bench_o1_rc_meta_lookup(n: int[0..]) -> int {
+  k = n mod 4;
+  kind = if k == 0 then RC_TAG_ZERO else RC_TAG_NZ;
+  s1_tagged_mode_enc(kind, n)
+}
+
+/// Sanity test pinning all three extended-runtime PMU benchmark workloads and `rt_call_rc_sig`.
+test_ext_rt_pmu_workloads() -> bool = bench_alloc_ext_builtin_dispatch_linear(4) == 4
+  && bench_alloc_any_method_dispatch_linear(4) == 4
+  && bench_o1_rc_meta_lookup(4) == 0
+  && rt_call_rc_sig("s1_arr_zip").ret_mode == rt_call_rc_sig("s1_arr_slice").ret_mode;

@@ -275,7 +275,7 @@ local step_eq_non_scalar(
         ro,
         m with { st = m.st with { b = em2.b, exts = em2.exts } },
         vs,
-        "s1_ext_stub2",
+        "s1_val_eq",
         wl,
         wr,
         is_ne,

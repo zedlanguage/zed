@@ -9,60 +9,20 @@ import syntax.ast.expr_ops.{CallArg};
 
 import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
 
-import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64};
+import stage1_driver.lower_box.{box_val_to_word_env, emit_rt_call, emit_rt_call_f64};
+
+import stage1_driver.lower_builtins_rt.{
+  arg_word_or_zero,
+  lower_ad_or_misc_builtin,
+  lower_any_rt_method,
+  lower_codec_builtin,
+};
 
 import stage1_driver.lower_frames.{LowerRo, Emit, LowerVal};
 
 import stage1_driver.s1_types.{S1Type, s1_type_describe};
 
-import stage1_driver.types.{CompileErr, err_check};
-
-/// Extracts a single word VReg from [avs] at index [idx], defaulting to constant `0`.
-local arg_word_or_zero(fn_cnt: int, em: Emit, avs: [LowerVal], idx: int) -> (Emit, int) | CompileErr {
-  v = avs[idx] else #outOfBounds -> #void;
-  match v {
-    #val(vr, ty) -> match ty { #f64 -> emit_rt_call(fn_cnt, em, "s1_f64_to_bits", [vr]), _ -> (em, vr) },
-    #arr(p, _, _) -> (em, p),
-    #boxed(p, _) -> (em, p),
-    #tagged(_, pl, _) -> (em, pl),
-    _ -> {
-      (b1, z) = irb_const_i64(em.b, 0);
-      (Emit(b: b1, exts: em.exts), z)
-    },
-  }
-}
-
-/// Emits a runtime call to `s1_ext_stub1`/`s1_ext_stub2`/`s1_ext_stub3` preserving argument evaluation.
-local emit_ext_stub(fn_cnt: int, em: Emit, avs: [LowerVal], ret_ty: S1Type) -> (Emit, LowerVal) | CompileErr {
-  if avs.len == 0 {
-    (b1, z) = irb_const_i64(em.b, 0);
-    (Emit(b: b1, exts: em.exts), #val(z, ret_ty))
-  } else {
-    match arg_word_or_zero(fn_cnt, em, avs, 0) {
-      #err(e) -> #err(e),
-      (em1, w0) -> if avs.len == 1 {
-        (em2, r) = emit_rt_call(fn_cnt, em1, "s1_ext_stub1", [w0]);
-        (em2, #val(r, ret_ty))
-      } else {
-        match arg_word_or_zero(fn_cnt, em1, avs, 1) {
-          #err(e) -> #err(e),
-          (em2, w1) -> if avs.len == 2 {
-            (em3, r) = emit_rt_call(fn_cnt, em2, "s1_ext_stub2", [w0, w1]);
-            (em3, #val(r, ret_ty))
-          } else {
-            match arg_word_or_zero(fn_cnt, em2, avs, 2) {
-              #err(e) -> #err(e),
-              (em3, w2) -> {
-                (em4, r) = emit_rt_call(fn_cnt, em3, "s1_ext_stub3", [w0, w1, w2]);
-                (em4, #val(r, ret_ty))
-              },
-            }
-          },
-        }
-      },
-    }
-  }
-}
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
 
 /// Returns `true` if [cname] is a prelude codec or wire-format constructor/helper builtin.
 local is_codec_builtin(cname: Utf8String) -> bool = cname == "codec_apply"
@@ -272,18 +232,17 @@ try_lower_ext_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [Lower
   } else if cname == "Bytes" {
     (em1, bp) = emit_rt_call(fn_cnt, em, "s1_str_empty", []);
     (em1, #val(bp, #bytes))
-  } else if cname == "bin_is_big_endian" { emit_ext_stub(fn_cnt, em, avs, #bool) } else if cname
-    == "pmu_read" { emit_ext_stub(fn_cnt, em, avs, #int) } else if cname == "sanitize"
-    || cname == "sanitize_sql"
-    || cname == "sanitize_html" {
+  } else if cname == "sanitize" || cname == "sanitize_sql" || cname == "sanitize_html" {
     match arg_word_or_zero(fn_cnt, em, avs, 0) { #err(e) -> #err(e), (em1, w0) -> (em1, #val(w0, #str)) }
-  } else if is_codec_builtin(cname) || is_ad_or_misc_builtin(cname) {
-    emit_ext_stub(fn_cnt, em, avs, #any)
-  } else { #notExtBuiltin }
+  } else if is_codec_builtin(cname) {
+    lower_codec_builtin(fn_cnt, em, cname, avs)
+  } else if is_ad_or_misc_builtin(cname) { lower_ad_or_misc_builtin(fn_cnt, em, cname, avs) } else {
+    #notExtBuiltin
+  }
 }
 
-/// Returns `true` if [method] on an `#any` receiver lowers via `emit_ext_stub`.
-local is_any_stub_method(method: Utf8String) -> bool = str_in_pipe_list(
+/// Returns `true` if [method] on an `#any` receiver lowers via `lower_any_rt_method`.
+local is_any_rt_method(method: Utf8String) -> bool = str_in_pipe_list(
   method,
   "|slice|sliceCodePoints|startsWith|endsWith|contains|replace|push|pop|set|foldl|foldr|scan|reduce|"
     ++ "group|sort|sortBy|take|drop|union|diff|intersect|parse|parseText|parseTextRecovering|"
@@ -351,8 +310,8 @@ try_lower_any_method(fn_cnt: int, em: Emit, ptr: int, method: Utf8String, avs: [
         (em2, #arr(ap, #any, -1))
       },
     }
-  } else if method == "to" && avs.len == 1 { (em, #val(ptr, #any)) } else if is_any_stub_method(method) {
-    emit_ext_stub(fn_cnt, em, avs, #any)
+  } else if method == "to" && avs.len == 1 { (em, #val(ptr, #any)) } else if is_any_rt_method(method) {
+    lower_any_rt_method(fn_cnt, em, ptr, method, avs)
   } else { err_check("unknown method `" ++ method ++ "` on dynamic receiver") }
 }
 
@@ -393,24 +352,17 @@ try_lower_any_field(fn_cnt: int, em: Emit, ptr: int, fnm: Utf8String) -> (Emit, 
     (b1, lv) = irb_load_i64(em.b, ptr, 0);
     (Emit(b: b1, exts: em.exts), #val(lv, #int))
   } else if fnm == "abs" {
-    (em1, r) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_val_abs", [ptr]);
     (em1, #val(r, #int))
   } else if fnm == "units" {
-    (em1, r) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_val_units", [ptr]);
     (em1, #val(r, #str))
   } else {
-    (em1, r) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
+    (b1, slot) = irb_const_i64(em.b, 0);
+    (em1, r) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em.exts), "s1_any_field", [ptr, slot]);
     (em1, #val(r, #any))
   }
 }
-
-/// Lowers a dynamic call to a local `#any`-typed callable (local function or AD derivative closure).
-emit_ext_stub_any(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr = emit_ext_stub(
-  fn_cnt,
-  em,
-  avs,
-  #any,
-);
 
 /// Lowers a 2-arg pure bitwise builtin (`bitAnd`, `bitOr`, `bitXor`, `shl`, `shr`).
 emit_pure_bitwise(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr {
@@ -455,7 +407,7 @@ lower_any_index(fn_cnt: int, em: Emit, ptr: int, idx_val: LowerVal) -> (Emit, Lo
   match arg_word_or_zero(fn_cnt, em, [idx_val], 0) {
     #err(e) -> #err(e),
     (em1, iv) -> {
-      (em2, res) = emit_rt_call(fn_cnt, em1, "s1_ext_stub2", [ptr, iv]);
+      (em2, res) = emit_rt_call(fn_cnt, em1, "s1_any_index", [ptr, iv]);
       (em2, #val(res, #any))
     },
   }
@@ -490,3 +442,20 @@ reorder_atom_args(
     }
   },
 };
+
+/// Lowers `.serializeText` or `.serializeBytes` property access on a boxed/struct value [lv0].
+emit_serialize_prop(mod_env: ModuleEnv, em0: Emit, lv0: LowerVal, sname: Utf8String, fnm: Utf8String) -> (
+  Emit,
+  LowerVal,
+)
+  | CompileErr = if fnm == "serializeText" || fnm == "serializeBytes" {
+  match box_val_to_word_env(mod_env, em0, lv0) {
+    #err(e) -> #err(e),
+    (em1, rw) -> {
+      is_bytes = fnm == "serializeBytes";
+      rt_nm = if is_bytes then "s1_serialize_bytes" else "s1_serialize_text";
+      (em2, rv) = emit_rt_call(mod_env.fns.len, em1, rt_nm, [rw]);
+      (em2, #val(rv, if is_bytes then #bytes else #str))
+    },
+  }
+} else { err_check("unknown field or property `" ++ fnm ++ "` on struct `" ++ sname ++ "`") };

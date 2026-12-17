@@ -24,7 +24,7 @@ import stage1_driver.lower_box.{
   val_type_of,
 };
 
-import stage1_driver.lower_builtins_ext.{emit_ext_stub_any};
+import stage1_driver.lower_builtins_rt.{emit_dyn_call_any};
 
 import stage1_driver.lower_call.{finish_call_emit, finish_field_access_full, finish_method_call_full};
 
@@ -52,9 +52,11 @@ import stage1_driver.types.{CompileErr, err_check, err_lower};
 /// Advances one call-argument evaluation step for `#callArgs`.
 local step_call_args_next(ro: LowerRo, m: Machine, cf: CallArgsFrame) -> Machine | CompileErr = if cf.idx
   >= cf.args.len {
-  local_any = !cf.is_atom_ctor && match m.st.env.get(cf.callee_name) { #val(_, #any) -> true, _ -> false };
-  if local_any {
-    match emit_ext_stub_any(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), cf.acc_vals) {
+  callee_any = if !cf.is_atom_ctor {
+    match m.st.env.get(cf.callee_name) { #val(cv, #any) -> cv, _ -> -1 }
+  } else { -1 };
+  if callee_any >= 0 {
+    match emit_dyn_call_any(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), callee_any, cf.acc_vals) {
       #err(e) -> #err(e),
       (em1, rv) -> m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = m.vals.push(rv) },
     }

@@ -25,6 +25,7 @@ import stage1_driver.lower_agg.{emit_atom_ctor, finish_field_or_prop, finish_str
 import stage1_driver.lower_compat.{pad_default_args};
 
 import stage1_driver.lower_builtins_ext.{
+  emit_serialize_prop,
   coerce_f64_vreg,
   emit_pure_bitwise,
   prepend_lower_val,
@@ -369,7 +370,7 @@ local emit_resolved_fn_call(
   }
 };
 
-/// Exported entry point marshaling arguments and calling [sig] from closure function-ref thunks.
+/// Marshals arguments and calls [sig] from closure function-ref thunks.
 call_fn_sig_pub(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [LowerVal]) -> CallRes
   | CompileErr = match marshal_checked_args(mod_env, em, sig, avs) {
   #err(e) -> #err(e),
@@ -394,10 +395,10 @@ finish_field_access_full(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) 
   match finish_field_or_prop(ro, em0, lv0, field_sym) {
     #err(e) -> #err(e),
     #tryPropMethod(sname, fnm) -> match ro.mod_env.methods.get(sname ++ "." ++ fnm) {
-      #notFound -> if fnm == "serializeText" || fnm == "serializeBytes" {
-        (em1, rv) = emit_rt_call(ro.mod_env.fns.len, em0, "s1_ext_stub1", []);
-        EmitValRes(em: em1, val: #val(rv, #str))
-      } else { err_check("unknown field or property `" ++ fnm ++ "` on struct `" ++ sname ++ "`") },
+      #notFound -> match emit_serialize_prop(ro.mod_env, em0, lv0, sname, fnm) {
+        #err(e) -> #err(e),
+        (em1, rv) -> EmitValRes(em: em1, val: rv),
+      },
       fidx -> {
         fs = ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig();
         match call_fn_sig(ro, em0, fs, [lv0], false) {

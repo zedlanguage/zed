@@ -51,16 +51,6 @@ import stage1_driver.types.{CompileErr, err_check, err_lower};
 local SCAN_MAX_ARGS = 3;
 
 /// Lowers full-surface array properties (`last`, `first`, `is_empty`) on `#arr(ptr, ety, _)`.
-///
-/// ## Params
-/// - [fn_cnt]: Total module function count for runtime call IDs.
-/// - [em]: Active [Emit] state.
-/// - [ptr]: Array header SSA vreg.
-/// - [ety]: Element [S1Type].
-/// - [fnm]: Property name.
-///
-/// ## Returns
-/// Lowered `(Emit, LowerVal)`, `#notSurfaceProp`, or [CompileErr].
 try_lower_arr_surface_prop(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, fnm: Utf8String) -> (Emit, LowerVal)
   | #notSurfaceProp
   | CompileErr = if fnm == "is_empty" {
@@ -93,15 +83,6 @@ try_lower_arr_surface_prop(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, fnm: Ut
 } else { try_lower_arr_prop_ext(fn_cnt, em, ptr, ety, fnm) };
 
 /// Lowers surface `Utf8String` properties (`trim`, `lower`, `upper`).
-///
-/// ## Params
-/// - [fn_cnt]: Total module function count for runtime call IDs.
-/// - [em]: Active [Emit] state.
-/// - [ptr]: String pointer SSA vreg.
-/// - [fnm]: Property name.
-///
-/// ## Returns
-/// Lowered `(Emit, LowerVal)`, or `#notSurfaceProp`.
 try_lower_str_surface_prop(fn_cnt: int, em: Emit, ptr: int, fnm: Utf8String) -> (Emit, LowerVal)
   | CompileErr = if fnm == "byte_len" {
   (b1, len_v) = irb_load_i64(em.b, ptr, 0);
@@ -194,6 +175,20 @@ local finish_bool_pred(m: Machine, vs: [LowerVal], em: Emit, hit: int, is_not: b
   m with { st = m.st with { b = b2, exts = em.exts }, vals = vs.push(#val(nv, #bool)) }
 } else { m with { st = m.st with { b = em.b, exts = em.exts }, vals = vs.push(#val(hit, #bool)) } };
 
+/// Emits `s1_coll_contains(cp, kw)` and finishes `in` / `not in`.
+local finish_coll_contains(
+  ro: LowerRo,
+  m: Machine,
+  vs: [LowerVal],
+  em: Emit,
+  cp: int,
+  kw: int,
+  is_not: bool,
+) -> Machine {
+  (em1, hit) = emit_rt_call(ro.mod_env.fns.len, em, "s1_coll_contains", [cp, kw]);
+  finish_bool_pred(m, vs, em1, hit, is_not)
+}
+
 /// Lowers `in` and `not in` membership checks against `Map`, `Set`, and `[T]` arrays.
 ///
 /// ## Params
@@ -254,18 +249,12 @@ step_bin_in(ro: LowerRo, m: Machine, vs: [LowerVal], op: BinOp, lhs_lv: LowerVal
         );
         finish_bool_pred(m, vs, em2, hit, is_not)
       },
-      #boxed(cp, _) -> {
-        (em2, hit) = emit_rt_call(ro.mod_env.fns.len, em1, "s1_ext_stub2", [cp, kw]);
-        finish_bool_pred(m, vs, em2, hit, is_not)
+      #boxed(cp, _) -> finish_coll_contains(ro, m, vs, em1, cp, kw, is_not),
+      #agg(_) -> match box_val_to_word(ro.mod_env.fns.len, em1, rv) {
+        #err(e) -> #err(e),
+        (em2, cp) -> finish_coll_contains(ro, m, vs, em2, cp, kw, is_not),
       },
-      #agg(_) -> {
-        (em2, hit) = emit_rt_call(ro.mod_env.fns.len, em1, "s1_ext_stub1", [kw]);
-        finish_bool_pred(m, vs, em2, hit, is_not)
-      },
-      #val(cp, #int) -> {
-        (em2, hit) = emit_rt_call(ro.mod_env.fns.len, em1, "s1_ext_stub2", [cp, kw]);
-        finish_bool_pred(m, vs, em2, hit, is_not)
-      },
+      #val(cp, #int) -> finish_coll_contains(ro, m, vs, em1, cp, kw, is_not),
       _ -> err_check("`in` rhs must be array, Map, or Set"),
     },
   }
@@ -355,7 +344,7 @@ try_lower_arr_hof_method(
   match box_val_to_word(fn_cnt, em, avs[0] else #outOfBounds -> #void) {
     #err(e) -> #err(e),
     (em1, ow) -> {
-      (em2, np) = emit_rt_call(fn_cnt, em1, "s1_ext_stub2", [ptr, ow]);
+      (em2, np) = emit_rt_call(fn_cnt, em1, "s1_arr_zip", [ptr, ow]);
       (em2, #arr(np, #any, -1))
     },
   }

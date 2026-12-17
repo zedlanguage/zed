@@ -1,0 +1,345 @@
+//! Runtime lowering helpers for extended builtins, dynamic `#any` calls, and dynamic `#any` methods
+//! (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+
+import stage1_driver.ir_build.{irb_const_i64};
+
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_word};
+
+import stage1_driver.lower_frames.{Emit, LowerVal};
+
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+
+import stage1_driver.types.{CompileErr};
+
+/// Float unary operation codes matching `s1_f64_bits_unary` in `rt_shim.c`.
+local F64_UNARY_OPS = {
+  #fabs -> 0,
+  #sin -> 1,
+  #cos -> 2,
+  #tan -> 3,
+  #exp -> 4,
+  #log -> 5,
+  #sqrt -> 6,
+  #floor -> 7,
+  #ceil -> 8,
+  #round -> 9,
+  #expm1 -> 10,
+  #log1p -> 11,
+  #trunc -> 12,
+  #inv -> 13,
+  #f32 -> 14,
+  #round_even -> 15,
+};
+
+/// Float binary operation codes matching `s1_f64_bits_binary` in `rt_shim.c`.
+local F64_BINARY_OPS = { #pow -> 0, #copysign -> 1, #min_ieee -> 2, #max_ieee -> 3 };
+
+/// Extracts a single word VReg from [avs] at index [idx], defaulting to constant `0`.
+arg_word_or_zero(fn_cnt: int, em: Emit, avs: [LowerVal], idx: int) -> (Emit, int) | CompileErr {
+  v = avs[idx] else #outOfBounds -> #void;
+  match v {
+    #val(vr, ty) -> match ty { #f64 -> emit_rt_call(fn_cnt, em, "s1_f64_to_bits", [vr]), _ -> (em, vr) },
+    #arr(p, _, _) -> (em, p),
+    #boxed(p, _) -> (em, p),
+    #tagged(_, pl, _) -> (em, pl),
+    _ -> {
+      (b1, z) = irb_const_i64(em.b, 0);
+      (Emit(b: b1, exts: em.exts), z)
+    },
+  }
+}
+
+/// Emits a 1-arg runtime call after extracting argument `0` from [avs].
+local emit_rt1(fn_cnt: int, em: Emit, rt_nm: Utf8String, avs: [LowerVal], ret_ty: S1Type) -> (Emit, LowerVal)
+  | CompileErr = match arg_word_or_zero(fn_cnt, em, avs, 0) {
+  #err(e) -> #err(e),
+  (em1, w0) -> {
+    (em2, r) = emit_rt_call(fn_cnt, em1, rt_nm, [w0]);
+    (em2, #val(r, ret_ty))
+  },
+};
+
+/// Emits a 2-arg runtime call after extracting arguments `0` and `1` from [avs].
+local emit_rt2(fn_cnt: int, em: Emit, rt_nm: Utf8String, avs: [LowerVal], ret_ty: S1Type) -> (Emit, LowerVal)
+  | CompileErr = match arg_word_or_zero(fn_cnt, em, avs, 0) {
+  #err(e) -> #err(e),
+  (em1, w0) -> match arg_word_or_zero(fn_cnt, em1, avs, 1) {
+    #err(e) -> #err(e),
+    (em2, w1) -> {
+      (em3, r) = emit_rt_call(fn_cnt, em2, rt_nm, [w0, w1]);
+      (em3, #val(r, ret_ty))
+    },
+  },
+};
+
+/// Emits a 3-arg runtime call after extracting arguments `0`, `1`, and `2` from [avs].
+local emit_rt3(fn_cnt: int, em: Emit, rt_nm: Utf8String, avs: [LowerVal], ret_ty: S1Type) -> (Emit, LowerVal)
+  | CompileErr = match arg_word_or_zero(fn_cnt, em, avs, 0) {
+  #err(e) -> #err(e),
+  (em1, w0) -> match arg_word_or_zero(fn_cnt, em1, avs, 1) {
+    #err(e) -> #err(e),
+    (em2, w1) -> match arg_word_or_zero(fn_cnt, em2, avs, 2) {
+      #err(e) -> #err(e),
+      (em3, w2) -> {
+        (em4, r) = emit_rt_call(fn_cnt, em3, rt_nm, [w0, w1, w2]);
+        (em4, #val(r, ret_ty))
+      },
+    },
+  },
+};
+
+/// Emits a dynamic call to a local `#any`-typed closure [callee_vr] with arguments [avs].
+emit_dyn_call_any(fn_cnt: int, em: Emit, callee_vr: int, avs: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr = if avs.len == 0 {
+  (em1, r) = emit_rt_call(fn_cnt, em, "s1_dyn_call0", [callee_vr]);
+  (em1, #val(r, #any))
+} else {
+  match arg_word_or_zero(fn_cnt, em, avs, 0) {
+    #err(e) -> #err(e),
+    (em1, w0) -> if avs.len == 1 {
+      (em2, r) = emit_rt_call(fn_cnt, em1, "s1_dyn_call1", [callee_vr, w0]);
+      (em2, #val(r, #any))
+    } else {
+      match arg_word_or_zero(fn_cnt, em1, avs, 1) {
+        #err(e) -> #err(e),
+        (em2, w1) -> if avs.len == 2 {
+          (em3, r) = emit_rt_call(fn_cnt, em2, "s1_dyn_call2", [callee_vr, w0, w1]);
+          (em3, #val(r, #any))
+        } else {
+          match arg_word_or_zero(fn_cnt, em2, avs, 2) {
+            #err(e) -> #err(e),
+            (em3, w2) -> {
+              (em4, r) = emit_rt_call(fn_cnt, em3, "s1_dyn_call3", [callee_vr, w0, w1, w2]);
+              (em4, #val(r, #any))
+            },
+          }
+        },
+      }
+    },
+  }
+};
+
+/// Lowers prelude wire-format and text codec builtins to real `rt_shim.c` routines.
+lower_codec_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr = if cname == "bin_is_big_endian" {
+  (em1, r) = emit_rt_call(fn_cnt, em, "s1_bin_is_big_endian", []);
+  (em1, #val(r, #bool))
+} else if cname == "bin_zigzag_encode" {
+  emit_rt1(fn_cnt, em, "s1_bin_zigzag_encode", avs, #int)
+} else if cname == "bin_zigzag_decode" {
+  emit_rt1(fn_cnt, em, "s1_bin_zigzag_decode", avs, #int)
+} else if cname == "bin_uleb128_size" { emit_rt1(fn_cnt, em, "s1_bin_uleb128_size", avs, #int) } else if cname
+  == "text_escape_needed" { emit_rt1(fn_cnt, em, "s1_text_escape_needed", avs, #bool) } else if cname
+  == "text_csv_needs_quote" { emit_rt1(fn_cnt, em, "s1_text_csv_needs_quote", avs, #bool) } else if cname
+  == "text_tsv_forbidden_strict" {
+  emit_rt1(fn_cnt, em, "s1_text_tsv_forbidden_strict", avs, #bool)
+} else if cname == "text_tsv_needs_escape" {
+  emit_rt1(fn_cnt, em, "s1_text_tsv_needs_escape", avs, #bool)
+} else if cname == "int_to_dec" { emit_rt1(fn_cnt, em, "s1_int_to_dec", avs, #str) } else if cname
+  == "byte_to_hex" { emit_rt1(fn_cnt, em, "s1_byte_to_hex", avs, #str) } else if cname == "bytes_to_hex" {
+  emit_rt1(fn_cnt, em, "s1_bytes_to_hex", avs, #str)
+} else if cname == "codec_apply" { emit_rt2(fn_cnt, em, "s1_codec_apply", avs, #any) } else if cname
+  == "codec_then_layer" { emit_rt2(fn_cnt, em, "s1_codec_then", avs, #any) } else {
+  match arg_word_or_zero(fn_cnt, em, avs, 0) {
+    #err(e) -> #err(e),
+    (em1, w0) -> {
+      (b1, tag_v) = irb_const_i64(em1.b, atom_tag_id(cname));
+      (em2, r) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_codec_desc", [tag_v, w0]);
+      (em2, #val(r, #any))
+    },
+  }
+};
+
+/// Returns the unary float op code for [cname], or `-1` if [cname] is not a unary float op.
+local f64_unary_op_code(cname: Utf8String) -> int = if cname == "fabs" { F64_UNARY_OPS[#fabs] } else if cname
+  == "sin" { F64_UNARY_OPS[#sin] } else if cname == "cos" { F64_UNARY_OPS[#cos] } else if cname == "tan" {
+  F64_UNARY_OPS[#tan]
+} else if cname == "exp" { F64_UNARY_OPS[#exp] } else if cname == "log" || cname == "clog" {
+  F64_UNARY_OPS[#log]
+} else if cname == "sqrt" || cname == "csqrt" { F64_UNARY_OPS[#sqrt] } else if cname == "floor"
+  || cname == "floor_f64" { F64_UNARY_OPS[#floor] } else if cname == "ceil" || cname == "ceil_f64" {
+  F64_UNARY_OPS[#ceil]
+} else if cname == "round" { F64_UNARY_OPS[#round] } else if cname == "expm1" {
+  F64_UNARY_OPS[#expm1]
+} else if cname == "log1p" { F64_UNARY_OPS[#log1p] } else if cname == "trunc_f64" {
+  F64_UNARY_OPS[#trunc]
+} else if cname == "inv" { F64_UNARY_OPS[#inv] } else if cname == "round_even" {
+  F64_UNARY_OPS[#round_even]
+} else if cname == "f32"
+  || cname == "f16"
+  || cname == "bf16"
+  || cname == "tf32"
+  || cname == "bf8"
+  || cname == "f128" { F64_UNARY_OPS[#f32] } else { -1 };
+
+/// Lowers integer, bitwise, saturating, and IEEE-754 float math builtins.
+local lower_math_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+  | #notMath
+  | CompileErr {
+  uop = f64_unary_op_code(cname);
+  if uop >= 0 {
+    match arg_word_or_zero(fn_cnt, em, avs, 0) {
+      #err(e) -> #err(e),
+      (em1, w0) -> {
+        (b1, op_v) = irb_const_i64(em1.b, uop);
+        (em2, r) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_f64_bits_unary", [op_v, w0]);
+        (em2, #val(r, #any))
+      },
+    }
+  } else if cname == "pow" || cname == "copysign" || cname == "min_ieee" || cname == "max_ieee" {
+    bop = if cname == "pow" { F64_BINARY_OPS[#pow] } else if cname == "copysign" {
+      F64_BINARY_OPS[#copysign]
+    } else if cname == "min_ieee" { F64_BINARY_OPS[#min_ieee] } else { F64_BINARY_OPS[#max_ieee] };
+    match arg_word_or_zero(fn_cnt, em, avs, 0) {
+      #err(e) -> #err(e),
+      (em1, w0) -> match arg_word_or_zero(fn_cnt, em1, avs, 1) {
+        #err(e) -> #err(e),
+        (em2, w1) -> {
+          (b1, op_v) = irb_const_i64(em2.b, bop);
+          (em3, r) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em2.exts), "s1_f64_bits_binary", [op_v, w0, w1]);
+          (em3, #val(r, #any))
+        },
+      },
+    }
+  } else if cname == "gcd" { emit_rt2(fn_cnt, em, "s1_math_gcd", avs, #int) } else if cname == "lcm" {
+    emit_rt2(fn_cnt, em, "s1_math_lcm", avs, #int)
+  } else if cname == "factorial" { emit_rt1(fn_cnt, em, "s1_math_factorial", avs, #int) } else if cname
+    == "isqrt" { emit_rt1(fn_cnt, em, "s1_math_isqrt", avs, #int) } else if cname == "clamp" {
+    emit_rt3(fn_cnt, em, "s1_math_clamp", avs, #int)
+  } else if cname == "sign" { emit_rt1(fn_cnt, em, "s1_math_sign", avs, #int) } else if cname == "abs_diff" {
+    emit_rt2(fn_cnt, em, "s1_math_abs_diff", avs, #int)
+  } else if cname == "is_even" { emit_rt1(fn_cnt, em, "s1_math_is_even", avs, #bool) } else if cname
+    == "is_odd" { emit_rt1(fn_cnt, em, "s1_math_is_odd", avs, #bool) } else if cname == "sat_add" {
+    emit_rt2(fn_cnt, em, "s1_math_sat_add", avs, #int)
+  } else if cname == "sat_sub" { emit_rt2(fn_cnt, em, "s1_math_sat_sub", avs, #int) } else if cname
+    == "sat_mul" { emit_rt2(fn_cnt, em, "s1_math_sat_mul", avs, #int) } else if cname == "bitNot" {
+    emit_rt1(fn_cnt, em, "s1_bit_not", avs, #int)
+  } else if cname == "alg_div" { emit_rt2(fn_cnt, em, "s1_math_alg_div", avs, #int) } else if cname
+    == "midpoint" { emit_rt2(fn_cnt, em, "s1_math_midpoint", avs, #int) } else if cname == "dot" {
+    emit_rt2(fn_cnt, em, "s1_linalg_dot", avs, #any)
+  } else if cname == "norm2" || cname == "frobeniusNorm" {
+    emit_rt1(fn_cnt, em, "s1_linalg_norm2", avs, #any)
+  } else { #notMath }
+}
+
+/// Lowers PMU, heap, I/O, AD, ZSet, Interval, and misc extended builtins to real `rt_shim.c` routines.
+lower_ad_or_misc_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr = match lower_math_builtin(fn_cnt, em, cname, avs) {
+  #err(e) -> #err(e),
+  #notMath -> if cname == "pmu_read" { emit_rt1(fn_cnt, em, "s1_pmu_read", avs, #int) } else if cname
+    == "pmu_open" { emit_rt1(fn_cnt, em, "s1_pmu_open", avs, #int) } else if cname == "pmu_start" {
+    emit_rt1(fn_cnt, em, "s1_pmu_start", avs, #int)
+  } else if cname == "pmu_stop" { emit_rt1(fn_cnt, em, "s1_pmu_stop", avs, #int) } else if cname
+    == "pmu_stop_read" { emit_rt1(fn_cnt, em, "s1_pmu_stop_read", avs, #int) } else if cname == "pmu_close" {
+    emit_rt1(fn_cnt, em, "s1_pmu_close", avs, #int)
+  } else if cname == "pmu_reset" { emit_rt1(fn_cnt, em, "s1_pmu_reset", avs, #int) } else if cname
+    == "pmu_delta" { emit_rt2(fn_cnt, em, "s1_pmu_delta", avs, #int) } else if cname == "now"
+    || cname == "wallTime" {
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_clock_now", []);
+    (em1, #val(r, #int))
+  } else if cname == "heap_live_objects" {
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_heap_live_objects", []);
+    (em1, #val(r, #int))
+  } else if cname == "heap_alloc_bytes" {
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_heap_alloc_bytes", []);
+    (em1, #val(r, #int))
+  } else if cname == "writeStdout" { emit_rt1(fn_cnt, em, "s1_stdout_write", avs, #int) } else if cname
+    == "writeStderr"
+    || cname == "logWrite" { emit_rt1(fn_cnt, em, "s1_stderr_write", avs, #int) } else if cname
+    == "flushStdout" {
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_flush_stdout", []);
+    (em1, #val(r, #int))
+  } else if cname == "readLine" {
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_read_line", []);
+    (em1, #val(r, #str))
+  } else if cname == "readFile" { emit_rt1(fn_cnt, em, "s1_io_read_file", avs, #str) } else if cname
+    == "writeFile" { emit_rt2(fn_cnt, em, "s1_io_write_file", avs, #int) } else if cname == "zset" {
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_map_new", []);
+    (em1, #val(r, #any))
+  } else if cname == "wave_validate_graph" {
+    emit_rt1(fn_cnt, em, "s1_wave_validate_graph", avs, #bool)
+  } else if cname == "Complex" || cname == "complex" || cname == "Dual" || cname == "Interval" {
+    emit_rt2(fn_cnt, em, "s1_rt_pair", avs, #any)
+  } else if cname == "Jet" || cname == "Tensor" || cname == "IntervalSet" {
+    emit_rt3(fn_cnt, em, "s1_rt_triple", avs, #any)
+  } else { emit_rt2(fn_cnt, em, "s1_ad_eval", avs, #any) },
+  res -> res,
+};
+
+/// Lowers dynamic `#any`-receiver methods to real `rt_shim.c` routines.
+lower_any_rt_method(fn_cnt: int, em: Emit, ptr: int, method: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr {
+  r_arg = #val(ptr, #any);
+  full_avs = loop k {
+    initial .out: [LowerVal] = [r_arg];
+    while k < avs.len;
+    out' = out.push(avs[k] else #outOfBounds -> #void);
+  }.out;
+  if method == "slice" { emit_rt3(fn_cnt, em, "s1_any_slice", full_avs, #any) } else if method
+    == "sliceCodePoints" { emit_rt3(fn_cnt, em, "s1_str_slice_cp", full_avs, #str) } else if method
+    == "startsWith" { emit_rt2(fn_cnt, em, "s1_str_starts_with", full_avs, #bool) } else if method
+    == "endsWith" { emit_rt2(fn_cnt, em, "s1_str_ends_with", full_avs, #bool) } else if method == "contains" {
+    emit_rt2(fn_cnt, em, "s1_coll_contains", full_avs, #bool)
+  } else if method == "replace" { emit_rt3(fn_cnt, em, "s1_str_replace", full_avs, #str) } else if method
+    == "push" { emit_rt2(fn_cnt, em, "s1_any_push", full_avs, #any) } else if method == "pop" {
+    emit_rt1(fn_cnt, em, "s1_any_pop", full_avs, #any)
+  } else if method == "set" { emit_rt3(fn_cnt, em, "s1_any_set", full_avs, #any) } else if method == "foldl" {
+    emit_rt3(fn_cnt, em, "s1_arr_foldl", full_avs, #any)
+  } else if method == "foldr" { emit_rt3(fn_cnt, em, "s1_arr_foldr", full_avs, #any) } else if method
+    == "scan" { emit_rt3(fn_cnt, em, "s1_arr_scan", full_avs, #any) } else if method == "reduce" {
+    match arg_word_or_zero(fn_cnt, em, avs, 0) {
+      #err(e) -> #err(e),
+      (em1, cw) -> {
+        (b1, t_empty) = irb_const_i64(em1.b, atom_tag_id("empty"));
+        (em2, tv, pv) = emit_rt_call_word(
+          fn_cnt,
+          Emit(b: b1, exts: em1.exts),
+          "s1_coll_reduce",
+          [ptr, cw, t_empty],
+        );
+        (em2, #tagged(tv, pv, #union([#any, #atom("empty")])))
+      },
+    }
+  } else if method == "group" {
+    match arg_word_or_zero(fn_cnt, em, avs, 0) {
+      #err(e) -> #err(e),
+      (em1, cw) -> {
+        (b1, kk) = irb_const_i64(em1.b, 0);
+        (em2, r) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_arr_group", [ptr, cw, kk]);
+        (em2, #val(r, #any))
+      },
+    }
+  } else if method == "sort" {
+    (b1, kk) = irb_const_i64(em.b, 0);
+    (em1, r) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em.exts), "s1_arr_sort", [ptr, kk]);
+    (em1, #val(r, #any))
+  } else if method == "sortBy" { emit_rt2(fn_cnt, em, "s1_arr_sort_by", full_avs, #any) } else if method
+    == "take" { emit_rt2(fn_cnt, em, "s1_arr_take", full_avs, #any) } else if method == "drop" {
+    emit_rt2(fn_cnt, em, "s1_arr_drop", full_avs, #any)
+  } else if method == "zip" { emit_rt2(fn_cnt, em, "s1_arr_zip", full_avs, #any) } else if method == "union" {
+    emit_rt2(fn_cnt, em, "s1_set_union", full_avs, #any)
+  } else if method == "diff" { emit_rt2(fn_cnt, em, "s1_set_diff", full_avs, #any) } else if method
+    == "intersect" { emit_rt2(fn_cnt, em, "s1_set_intersect", full_avs, #any) } else if method
+    == "serializeText"
+    || method == "format" { emit_rt1(fn_cnt, em, "s1_serialize_text", full_avs, #str) } else if method
+    == "serializeBytes" { emit_rt1(fn_cnt, em, "s1_serialize_bytes", full_avs, #bytes) } else if method
+    == "then" { emit_rt2(fn_cnt, em, "s1_codec_then", full_avs, #any) } else if method == "wave_advance" {
+    emit_rt1(fn_cnt, em, "s1_wave_advance", full_avs, #any)
+  } else if method == "zset_negate" { emit_rt1(fn_cnt, em, "s1_zset_negate", full_avs, #any) } else if method
+    == "zset_add" { emit_rt2(fn_cnt, em, "s1_zset_add", full_avs, #any) } else if method == "zset_insert" {
+    emit_rt3(fn_cnt, em, "s1_zset_insert", full_avs, #any)
+  } else if method == "zset_distinct" {
+    emit_rt1(fn_cnt, em, "s1_zset_distinct", full_avs, #any)
+  } else if method == "zset_count" { emit_rt2(fn_cnt, em, "s1_zset_count", full_avs, #int) } else if method
+    == "zset_join" { emit_rt2(fn_cnt, em, "s1_set_intersect", full_avs, #any) } else if method
+    == "zset_filter" { emit_rt2(fn_cnt, em, "s1_arr_where", full_avs, #any) } else if method == "zset_map" {
+    emit_rt2(fn_cnt, em, "s1_arr_map", full_avs, #any)
+  } else if method == "empty" {
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_arr_empty", []);
+    (em1, #val(r, #any))
+  } else if method == "fromRange" { emit_rt2(fn_cnt, em, "s1_interval_from_range", avs, #any) } else if method
+    == "is_empty" { emit_rt1(fn_cnt, em, "s1_interval_is_empty", full_avs, #bool) } else if method
+    == "interval_count" { emit_rt1(fn_cnt, em, "s1_interval_count", full_avs, #int) } else {
+    emit_rt2(fn_cnt, em, "s1_codec_apply", full_avs, #any)
+  }
+}

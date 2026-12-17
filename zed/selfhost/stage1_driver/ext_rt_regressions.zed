@@ -1,0 +1,188 @@
+//! Regression tests verifying zero legacy placeholder calls remain and every replaced path emits its real
+//! `rt_shim.c` runtime symbol with exact Perceus RC metadata (`PortCaps = []`).
+
+import stage1_driver.ir_build.{irb_new};
+
+import stage1_driver.lower_builtins_ext.{
+  lower_any_index,
+  try_lower_any_field,
+  try_lower_any_method,
+  try_lower_ext_builtin_call,
+};
+
+import stage1_driver.lower_builtins_rt.{emit_dyn_call_any};
+
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
+
+import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_new};
+
+import stage1_driver.mod_graph.{build_workspace_env};
+
+import stage1_driver.rc_meta.{rt_call_rc_sig};
+
+import stage1_driver.rodata.{rodata_pool_new};
+
+import stage1_driver.types.{empty_fn_sig};
+
+/// Returns `true` iff [xs] contains string [target].
+local has_sym(xs: [Utf8String], target: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  if (xs[i] else #outOfBounds -> "") == target {
+    found' = true;
+  };
+}.found;
+
+/// Returns `true` iff [xs] contains none of the retired 1/2/3-arg placeholder runtime symbols.
+local no_ext_stubs(xs: [Utf8String]) -> bool {
+  pfx = "s1_ext_" ++ "stub";
+  !has_sym(xs, pfx ++ "1") && !has_sym(xs, pfx ++ "2") && !has_sym(xs, pfx ++ "3")
+}
+
+/// Lowers `main` in [src] through `stage1_driver` and returns all emitted external runtime symbol names.
+local lower_exts(src: Utf8String) -> [Utf8String] = match build_workspace_env(
+  Map().set("__main", src),
+  "__main",
+) {
+  #err(_) -> [],
+  ws -> {
+    sig = ws.fns[0] else #outOfBounds -> empty_fn_sig();
+    match ws.units[sig.unit_idx] {
+      #outOfBounds -> [],
+      unit -> match lower_fn_to_ir_with_closures(
+        unit.arena,
+        unit.it,
+        unit.scope,
+        sig,
+        ext_pool_new(),
+        rodata_pool_new(),
+      ) {
+        #err(_) -> [],
+        out -> out.exts.names,
+      },
+    }
+  },
+};
+
+/// Extracts external symbol names emitted by `try_lower_ext_builtin_call` for [cname] with [nargs] args.
+local builtin_exts(cname: Utf8String, nargs: int) -> [Utf8String] {
+  em0 = Emit(b: irb_new(false), exts: ext_pool_new());
+  avs = loop k {
+    initial .out: [LowerVal] = [];
+    while k < nargs;
+    out' = out.push(#val(k, #int));
+  }.out;
+  match try_lower_ext_builtin_call(1, em0, cname, avs) {
+    #err(_) -> [],
+    #notExtBuiltin -> [],
+    (em1, _) -> em1.exts.names,
+  }
+}
+
+/// Verifies math, bitwise, saturating, codec, and PMU builtins emit real `s1_*` symbols (zero stubs).
+test_ext_builtins_real_symbols() -> bool {
+  e_be = builtin_exts("bin_is_big_endian", 0);
+  e_pmu = builtin_exts("pmu_read", 1);
+  e_gcd = builtin_exts("gcd", 2);
+  e_lcm = builtin_exts("lcm", 2);
+  e_isqrt = builtin_exts("isqrt", 1);
+  e_fact = builtin_exts("factorial", 1);
+  e_clamp = builtin_exts("clamp", 3);
+  e_zz = builtin_exts("bin_zigzag_encode", 1);
+  e_hex = builtin_exts("byte_to_hex", 1);
+  e_dec = builtin_exts("int_to_dec", 1);
+  e_sin = builtin_exts("sin", 1);
+  e_pow = builtin_exts("pow", 2);
+  has_sym(e_be, "s1_bin_is_big_endian")
+    && has_sym(e_pmu, "s1_pmu_read")
+    && has_sym(e_gcd, "s1_math_gcd")
+    && has_sym(e_lcm, "s1_math_lcm")
+    && has_sym(e_isqrt, "s1_math_isqrt")
+    && has_sym(e_fact, "s1_math_factorial")
+    && has_sym(e_clamp, "s1_math_clamp")
+    && has_sym(e_zz, "s1_bin_zigzag_encode")
+    && has_sym(e_hex, "s1_byte_to_hex")
+    && has_sym(e_dec, "s1_int_to_dec")
+    && has_sym(e_sin, "s1_f64_bits_unary")
+    && has_sym(e_pow, "s1_f64_bits_binary")
+    && no_ext_stubs(e_be)
+    && no_ext_stubs(e_pmu)
+    && no_ext_stubs(e_gcd)
+}
+
+/// Verifies dynamic `#any` fields, indexing, calls, and methods emit real `s1_*` symbols (zero stubs).
+test_any_field_index_call_and_method_symbols() -> bool {
+  em0 = Emit(b: irb_new(false), exts: ext_pool_new());
+  e_abs = match try_lower_any_field(1, em0, 0, "abs") { #err(_) -> [], (e, _) -> e.exts.names };
+  e_units = match try_lower_any_field(1, em0, 0, "units") { #err(_) -> [], (e, _) -> e.exts.names };
+  e_fld = match try_lower_any_field(1, em0, 0, "other") { #err(_) -> [], (e, _) -> e.exts.names };
+  e_idx = match lower_any_index(1, em0, 0, #val(1, #int)) { #err(_) -> [], (e, _) -> e.exts.names };
+  e_c0 = match emit_dyn_call_any(1, em0, 0, []) { #err(_) -> [], (e, _) -> e.exts.names };
+  e_c2 = match emit_dyn_call_any(1, em0, 0, [#val(1, #int), #val(2, #int)]) {
+    #err(_) -> [],
+    (e, _) -> e.exts.names,
+  };
+  e_sw = match try_lower_any_method(1, em0, 0, "startsWith", [#val(1, #str)]) {
+    #err(_) -> [],
+    (e, _) -> e.exts.names,
+  };
+  e_zip = match try_lower_any_method(1, em0, 0, "zip", [#val(1, #any)]) {
+    #err(_) -> [],
+    (e, _) -> e.exts.names,
+  };
+  e_rep = match try_lower_any_method(1, em0, 0, "replace", [#val(1, #str), #val(2, #str)]) {
+    #err(_) -> [],
+    (e, _) -> e.exts.names,
+  };
+  has_sym(e_abs, "s1_val_abs")
+    && has_sym(e_units, "s1_val_units")
+    && has_sym(e_fld, "s1_any_field")
+    && has_sym(e_idx, "s1_any_index")
+    && has_sym(e_c0, "s1_dyn_call0")
+    && has_sym(e_c2, "s1_dyn_call2")
+    && has_sym(e_sw, "s1_str_starts_with")
+    && has_sym(e_zip, "s1_arr_zip")
+    && has_sym(e_rep, "s1_str_replace")
+    && no_ext_stubs(e_abs)
+    && no_ext_stubs(e_idx)
+    && no_ext_stubs(e_c2)
+    && no_ext_stubs(e_rep)
+}
+
+/// Verifies end-to-end stage1 lowering of struct `==`, `zip`, and stream ops emits real symbols (zero stubs).
+test_e2e_lower_eq_zip_and_stream_symbols() -> bool {
+  src_eq = "struct Pt { x: int, y: int }\nmain() -> bool { Pt(x: 1, y: 2) == Pt(x: 1, y: 2) }\n";
+  src_zip = "main() -> int { xs = [1, 2].zip([3, 4]); xs.len }\n";
+  src_st = "main() -> int { a = [1, 2, 3].integrate(); b = a.differentiate(); c = b.delay(); c.len }\n";
+  e_eq = lower_exts(src_eq);
+  e_zip = lower_exts(src_zip);
+  e_st = lower_exts(src_st);
+  has_sym(e_eq, "s1_val_eq")
+    && has_sym(e_zip, "s1_arr_zip")
+    && has_sym(e_st, "s1_arr_integrate")
+    && has_sym(e_st, "s1_arr_differentiate")
+    && has_sym(e_st, "s1_arr_delay")
+    && no_ext_stubs(e_eq)
+    && no_ext_stubs(e_zip)
+    && no_ext_stubs(e_st)
+}
+
+/// Verifies `rc_meta.rt_call_rc_sig` classifies all new RC-returning runtime functions accurately.
+test_rc_meta_new_runtime_symbols() -> bool {
+  ptr_m = rt_call_rc_sig("s1_arr_slice").ret_mode;
+  poly_m = rt_call_rc_sig("s1_arr_reduce").ret_mode;
+  scal_m = rt_call_rc_sig("s1_val_eq").ret_mode;
+  rt_call_rc_sig("s1_arr_zip").ret_mode == ptr_m
+    && rt_call_rc_sig("s1_arr_integrate").ret_mode == ptr_m
+    && rt_call_rc_sig("s1_arr_differentiate").ret_mode == ptr_m
+    && rt_call_rc_sig("s1_arr_delay").ret_mode == ptr_m
+    && rt_call_rc_sig("s1_arr_stream_distinct").ret_mode == ptr_m
+    && rt_call_rc_sig("s1_serialize_text").ret_mode == ptr_m
+    && rt_call_rc_sig("s1_serialize_bytes").ret_mode == ptr_m
+    && rt_call_rc_sig("s1_byte_to_hex").ret_mode == ptr_m
+    && rt_call_rc_sig("s1_bytes_to_hex").ret_mode == ptr_m
+    && rt_call_rc_sig("s1_coll_reduce").ret_mode == poly_m
+    && rt_call_rc_sig("s1_arr_foldr").ret_mode == poly_m
+    && rt_call_rc_sig("s1_math_gcd").ret_mode == scal_m
+    && rt_call_rc_sig("s1_bin_is_big_endian").ret_mode == scal_m
+}
