@@ -1,0 +1,295 @@
+//! Lockstep unit & soundness test suite for `rt_ump_arena`, `ssa_ump_reuse`, and `ssa_ump_arena` pure-Zed
+//! codegen mirrors.
+
+import codegen.abi_map.{ValRepr};
+
+import codegen.rt_ump_arena.{
+  declare_ump_arena_rt_symbols,
+  ump_arena_rt_symbol_count,
+  ump_arena_rt_symbol_names,
+  ump_arena_rt_symbol_specs,
+};
+
+import codegen.ssa_ump_arena.{
+  arena_clear_func,
+  arena_emit_leave_all_active,
+  arena_enter,
+  arena_is_elided,
+  arena_leave,
+  arena_lower_state_build,
+  arena_lower_state_empty,
+  arena_pop_mark,
+  arena_prune_excluded,
+  arena_try_lower,
+};
+
+import codegen.ssa_ump_elide.{
+  restitute_guard_key,
+  ump_elide_ctx_empty,
+  ump_lower_state_build,
+  ump_mark_func_stack_resident,
+};
+
+import codegen.ssa_ump_reuse.{
+  can_elide_dismantle_take,
+  can_elide_drop_residual,
+  can_elide_reuse,
+  collect_unique_dismantled_aggs,
+  emit_drop_residual_ump,
+  emit_record_get_slow_ump,
+  select_atom_wrap_reuse_sym,
+  select_record_make_reuse_sym,
+  select_tuple_reuse_sym,
+  select_tuple_take_sym,
+  ump_reuse_stats_zero,
+};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.memory_plan.{StaticMemoryPlan, StaticMemoryPlanStats, node_elision_plan_empty};
+
+import zir.memory_plan_arena.{ArenaComponent, RegionArenaPlan};
+
+import zir.rc_model.{NodeRcOps, RegionRcPlan, module_rc_plan_empty};
+
+/// Returns an empty zero-initialized `StaticMemoryPlan` for tests.
+local empty_mem_plan() -> StaticMemoryPlan = StaticMemoryPlan(
+  value_card: [],
+  value_placement: [],
+  node_elisions: [],
+  region_elisions: [],
+  func_return_cards: [],
+  func_param_seeds: [],
+  stats: StaticMemoryPlanStats(
+    unique_values: 0,
+    known_shared_values: 0,
+    borrowed_values: 0,
+    stack_local_values: 0,
+    elided_cow_checks: 0,
+    unconditional_reuses: 0,
+    unconditional_dismantles: 0,
+    unique_drops: 0,
+    shared_drops: 0,
+  ),
+);
+
+/// Tests `rt_ump_arena` symbol specs, names, count, and sequential `FuncId` declaration.
+local test_rt_ump_arena() -> bool {
+  specs = ump_arena_rt_symbol_specs();
+  names = ump_arena_rt_symbol_names();
+  syms = declare_ump_arena_rt_symbols(10);
+  s0_ok = match specs[0] { #outOfBounds -> false, s -> s.name == "zed_rt_arena_enter" };
+  s3_ok = match specs[3] { #outOfBounds -> false, s -> s.name == "zed_rt_arena_alloc_tuple" };
+  n1_ok = match names[1] { #outOfBounds -> false, n -> n == "zed_rt_arena_leave" };
+  ump_arena_rt_symbol_count() == 4
+    && specs.len == 4
+    && names.len == 4
+    && s0_ok
+    && s3_ok
+    && n1_ok
+    && syms.enter == 10
+    && syms.leave == 11
+    && syms.alloc_flat_i64 == 12
+    && syms.alloc_tuple == 13
+}
+
+/// Builds a minimal ZIR module + RC plan + StaticMemoryPlan for `ssa_ump_reuse` tests.
+local test_ssa_ump_reuse_paths() -> bool {
+  z = IdSpan(start: 0, len: 0);
+  zir = zir_module_new() with {
+    regions = [Region(kind: #function, params: [], nodes: [0, 1], results: [])],
+    nodes = [
+      Node(region: 0, kind: #prim(#tupleMake), inputs: z, outputs: z),
+      Node(region: 0, kind: #prim(#tupleGet(0)), inputs: z, outputs: z),
+    ],
+    values = [
+      ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+      ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+    ],
+  };
+  el_both = node_elision_plan_empty() with { unconditional_reuse = true, unconditional_dismantle = true };
+  plan = empty_mem_plan() with {
+    value_card = [#unique, #unique],
+    value_placement = [#heap, #heap],
+    node_elisions = [el_both, el_both],
+  };
+  rc_base = module_rc_plan_empty() with {
+    node_ops = [
+      NodeRcOps(pre: [], post: [], input_modes: []),
+      NodeRcOps(pre: [#dismantleTake(0, 0, 1, 1)], post: [#dropResidual(0, 2)], input_modes: []),
+    ],
+    regions = [RegionRcPlan(region: 0, param_modes: [], entry_ops: [], exit_ops: [], node_order: [0, 1])],
+  };
+  uniq0 = collect_unique_dismantled_aggs(rc_base, plan);
+  rc_nd_dup = rc_base with {
+    node_ops = [
+      NodeRcOps(pre: [], post: [#dup(0)], input_modes: []),
+      NodeRcOps(pre: [#dismantleTake(0, 0, 1, 1)], post: [#dropResidual(0, 2)], input_modes: []),
+    ],
+  };
+  rc_rg_dup = rc_base with {
+    regions = [
+      RegionRcPlan(region: 0, param_modes: [], entry_ops: [], exit_ops: [#dup(0)], node_order: [0, 1]),
+    ],
+  };
+  st0 = ump_lower_state_build(zir, #some(plan), Set(), true) with { active_node = #some(1) };
+  ctx = ump_elide_ctx_empty();
+  (s1, a_tr) = select_tuple_reuse_sym(st0, ump_reuse_stats_zero(), zir, ctx, Set(), 0);
+  (s2, a_rr) = select_record_make_reuse_sym(st0, s1, zir, ctx, Set(), 0);
+  (s3, a_ar) = select_atom_wrap_reuse_sym(st0, s2, zir, ctx, Set(), 0);
+  (s4, a_tt) = select_tuple_take_sym(st0, s3, zir, ctx, Set(), #some(0));
+  (s5, a_rg) = emit_record_get_slow_ump(st0, s4, zir, ctx, Set(), #some(0), true, true);
+  (s6, a_dr) = emit_drop_residual_ump(st0, s5, zir, ctx, Set(), uniq0, 0, 0, 2);
+  (_, a_fb) = emit_drop_residual_ump(st0, s6, zir, ctx, Set().insert(0), uniq0, 0, 0, 2);
+  rest_ctx = ctx with {
+    restitute_enabled = true,
+    restitute_guarded = Set().insert(restitute_guard_key(0, 0)),
+  };
+  uniq0.contains(0)
+    && !collect_unique_dismantled_aggs(rc_nd_dup, plan).contains(0)
+    && !collect_unique_dismantled_aggs(rc_rg_dup, plan).contains(0)
+    && match a_tr.sym { #tupleReuseUnique -> a_tr.poison_assert, _ -> false }
+    && match a_rr.sym { #recordMakeReuseUnique -> true, _ -> false }
+    && match a_ar.sym { #atomWrapReuseUnique -> true, _ -> false }
+    && match a_tt.sym { #tupleTakeUnique -> true, _ -> false }
+    && match a_rg.sym { #recordTakeUnique -> true, _ -> false }
+    && match a_dr.sym { #dropResidualUnique -> a_dr.remaining_mask == 2, _ -> false }
+    && match a_fb.sym { #unconditionalDecRc -> !a_fb.poison_assert, _ -> false }
+    && s6.reuse_checks_elided == 3
+    && s6.dismantle_checks_elided == 2
+    && s6.drop_residual_elided == 1
+    && s6.poison_asserts_emitted == 6
+    && !can_elide_reuse(st0, zir, ctx, Set().insert(0), 0)
+    && !can_elide_dismantle_take(st0, zir, ctx, Set().insert(0), #some(0))
+    && !can_elide_drop_residual(st0, zir, ctx, Set().insert(0), uniq0, 0, 0)
+    && !can_elide_reuse(st0, zir, ctx with { ct_vids = Set().insert(0) }, Set(), 0)
+    && !can_elide_reuse(st0, zir, ctx with { atomic_vids = Set().insert(0) }, Set(), 0)
+    && !can_elide_drop_residual(st0, zir, rest_ctx, Set(), uniq0, 0, 0)
+    && !can_elide_reuse(ump_mark_func_stack_resident(st0, 0), zir, ctx, Set(), 0)
+}
+
+/// Builds a non-escaping `FlatI64` `ArrayMake` + `TupleMake` + `TupleGet` fixture module.
+local make_arena_test_zir() -> ZirModule = zir_module_new() with {
+  funcs = [FuncDef(name: SymId(raw: 0), body: 0, exported: true, span: span_synthetic())],
+  consts = [#int(1)],
+  regions = [Region(kind: #function, params: [], nodes: [0, 1, 2, 3, 4], results: [4])],
+  nodes = [
+    Node(region: 0, kind: #constVal(0), inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 1)),
+    Node(
+      region: 0,
+      kind: #prim(#arrayMake),
+      inputs: IdSpan(start: 0, len: 1),
+      outputs: IdSpan(start: 1, len: 1),
+    ),
+    Node(
+      region: 0,
+      kind: #prim(#tupleMake),
+      inputs: IdSpan(start: 1, len: 2),
+      outputs: IdSpan(start: 3, len: 1),
+    ),
+    Node(
+      region: 0,
+      kind: #prim(#tupleGet(0)),
+      inputs: IdSpan(start: 3, len: 1),
+      outputs: IdSpan(start: 4, len: 1),
+    ),
+    Node(
+      region: 0,
+      kind: #prim(#arrayLen),
+      inputs: IdSpan(start: 4, len: 1),
+      outputs: IdSpan(start: 5, len: 1),
+    ),
+  ],
+  values = [
+    ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+    ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+    ValueDef(region: 0, origin: #nodeOutput(2, 0), name: #none),
+    ValueDef(region: 0, origin: #nodeOutput(3, 0), name: #none),
+    ValueDef(region: 0, origin: #nodeOutput(4, 0), name: #none),
+  ],
+  value_pool = [0, 1, 0, 2, 3, 4],
+  edge_facts = [
+    edge_fact_typed(#bool),
+    edge_fact_typed(#array(#int)),
+    edge_fact_typed(#tuple([#array(#int), #int])),
+    edge_fact_typed(#array(#int)),
+    edge_fact_typed(#int),
+  ],
+};
+
+/// Tests `ssa_ump_arena` admission, enter/leave/tail-call marks, lowering, pruning, and fail-closed
+/// rejection.
+local test_ssa_ump_arena_paths() -> int {
+  zir = make_arena_test_zir();
+  mem_plan = empty_mem_plan() with {
+    value_placement = [#register, #regionArena(0), #regionArena(0), #heap, #register],
+  };
+  arena_plan = RegionArenaPlan(
+    components: [ArenaComponent(enclosing_region: 0, values: [1, 2])],
+    promoted_values: 2,
+  );
+  reprs: [ValRepr] = [#unboxedI64, #boxedWord, #boxedWord, #boxedWord, #unboxedI64];
+  st = arena_lower_state_build(zir, module_rc_plan_empty(), mem_plan, arena_plan, reprs, Set(), Set(), Set());
+  (st1, m1, ops_e) = arena_enter(st, 0);
+  (st2, op_arr) = arena_try_lower(st1, 1, [0], [1], false, reprs);
+  (st3, op_tup) = arena_try_lower(st2, 2, [1, 0], [2], false, reprs);
+  (st4, op_get) = arena_try_lower(st3, 3, [2], [3], false, reprs);
+  (_, op_reuse_skip) = arena_try_lower(st4, 1, [0], [1], true, reprs);
+  st_nest = st4 with { active_marks = [10, 20] };
+  lifo_ops = arena_emit_leave_all_active(st_nest);
+  lifo_ok = lifo_ops.len == 2
+    && match lifo_ops[0] { #arenaLeave(20) -> true, _ -> false }
+    && match lifo_ops[1] { #arenaLeave(10) -> true, _ -> false };
+  (st5, ops_l) = arena_leave(st4, m1);
+  st_pruned = arena_prune_excluded(st, Set().insert(2), Set());
+  zir_esc = zir with {
+    regions = [Region(kind: #function, params: [], nodes: [0, 1, 2, 3, 4], results: [1])],
+  };
+  st_esc = arena_lower_state_build(
+    zir_esc,
+    module_rc_plan_empty(),
+    mem_plan,
+    arena_plan,
+    reprs,
+    Set(),
+    Set(),
+    Set(),
+  );
+  if !arena_is_elided(st, 1) { 10 } else if !arena_is_elided(st, 2) { 11 } else if !arena_is_elided(st, 3) {
+    12
+  } else if arena_is_elided(st, 0) { 13 } else if ops_e.len != 1 { 14 } else if !match op_arr {
+    #some(#arenaAllocFlatI64(1, 1)) -> true,
+    _ -> false,
+  } { 15 } else if !match op_tup { #some(#arenaAllocTuple(2, 2)) -> true, _ -> false } {
+    16
+  } else if !match op_get { #some(#arenaTupleGet(3, 0, #boxedWord)) -> true, _ -> false } {
+    17
+  } else if !match op_reuse_skip { #none -> true, _ -> false } { 18 } else if st4.stats.arena_regions_lowered
+    != 1 { 19 } else if st4.stats.arena_allocs_lowered != 2 { 20 } else if !lifo_ok { 21 } else if ops_l.len
+    != 1 { 22 } else if st5.active_marks.len != 0 { 23 } else if arena_pop_mark(
+    st_nest,
+    #some(20),
+  ).active_marks.len
+    != 1 { 24 } else if arena_clear_func(st_nest).active_marks.len != 0 { 25 } else if arena_is_elided(
+    st_pruned,
+    1,
+  ) { 26 } else if st_pruned.comps.len != 0 { 27 } else if st_esc.comps.len != 0 {
+    28
+  } else if arena_lower_state_empty().comps.len != 0 { 29 } else { 0 }
+}
+
+/// Entrypoint returning `0` iff all `rt_ump_arena`, `ssa_ump_reuse`, and `ssa_ump_arena` mirror checks pass.
+main() -> int {
+  c0 = if test_rt_ump_arena() { 0 } else { 1 };
+  c1 = if test_ssa_ump_reuse_paths() { 0 } else { 2 };
+  c2 = test_ssa_ump_arena_paths();
+  c0 + c1 + c2
+}

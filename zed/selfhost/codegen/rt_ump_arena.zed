@@ -1,0 +1,67 @@
+//! Pure-Zed selfhost mirror of `UMP-3B-WIRE` scoped bump `RegionArena` Cranelift symbol declarations and JIT
+//! registrations.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_ump_arena.rs
+
+import codegen.s1_core.clif_ir.{ClifSignature, clif_sig_sysv};
+
+/// Named C-ABI runtime symbol descriptor for `UMP-3B` scoped bump `RegionArena` entrypoints.
+///
+/// ## Fields
+/// - [name]: Exported C-ABI symbol name in `libzed_aot_rt.a` and Cranelift JIT.
+/// - [sig]: System-V C-ABI Cranelift call signature.
+struct UmpArenaRtSymbolSpec { name: Utf8String, sig: ClifSignature }
+
+/// Cranelift module symbol handles for `UMP-3B` scoped bump `RegionArena` C-ABI entrypoints.
+///
+/// ## Fields
+/// - [enter]: `zed_rt_arena_enter(ctx) -> u64`
+/// - [leave]: `zed_rt_arena_leave(ctx, mark)`
+/// - [alloc_flat_i64]: `zed_rt_arena_alloc_flat_i64(ctx, len) -> Word`
+/// - [alloc_tuple]: `zed_rt_arena_alloc_tuple(ctx, ptr, len) -> Word`
+struct UmpArenaRtSymbols { enter: int, leave: int, alloc_flat_i64: int, alloc_tuple: int }
+
+/// Returns the 4 `UMP-3B` scoped bump `RegionArena` C-ABI symbol specifications.
+///
+/// ## Returns
+/// Ordered list matching `ARENA_SYMBOL_SPECS` in `crates/zed-codegen/src/rt_ump_arena.rs`.
+ump_arena_rt_symbol_specs() -> [UmpArenaRtSymbolSpec] {
+  word = [#i64, #i64];
+  [
+    UmpArenaRtSymbolSpec(name: "zed_rt_arena_enter", sig: clif_sig_sysv([#i64], [#i64])),
+    UmpArenaRtSymbolSpec(name: "zed_rt_arena_leave", sig: clif_sig_sysv([#i64, #i64], [])),
+    UmpArenaRtSymbolSpec(name: "zed_rt_arena_alloc_flat_i64", sig: clif_sig_sysv([#i64, #i64], word)),
+    UmpArenaRtSymbolSpec(name: "zed_rt_arena_alloc_tuple", sig: clif_sig_sysv([#i64, #i64, #i64], word)),
+  ]
+}
+
+/// Returns the canonical count of `UMP-3B` `RegionArena` C-ABI runtime symbols (`4`).
+///
+/// ## Returns
+/// `4` (`enter`, `leave`, `alloc_flat_i64`, `alloc_tuple`).
+ump_arena_rt_symbol_count() -> int = 4;
+
+/// Returns the ordered list of JIT-registered `RegionArena` symbol names.
+///
+/// ## Returns
+/// Exact symbol names registered by `register_ump_arena_rt_symbols`.
+ump_arena_rt_symbol_names() -> [Utf8String] = [
+  "zed_rt_arena_enter",
+  "zed_rt_arena_leave",
+  "zed_rt_arena_alloc_flat_i64",
+  "zed_rt_arena_alloc_tuple",
+];
+
+/// Declares sequential Cranelift function IDs for all 4 `RegionArena` symbols starting at [base_id].
+///
+/// ## Params
+/// - [base_id]: First Cranelift `FuncId` slot allocated for the 4 arena runtime imports.
+///
+/// ## Returns
+/// Populated [UmpArenaRtSymbols] handle bundle matching `declare_ump_arena_rt_symbols`.
+declare_ump_arena_rt_symbols(base_id: int) -> UmpArenaRtSymbols = UmpArenaRtSymbols(
+  enter: base_id,
+  leave: base_id + 1,
+  alloc_flat_i64: base_id + 2,
+  alloc_tuple: base_id + 3,
+);

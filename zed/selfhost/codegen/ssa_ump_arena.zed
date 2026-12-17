@@ -1,0 +1,499 @@
+//! Certified scoped bump `RegionArena` Cranelift SSA lowerer mirror (`UMP-3B-WIRE`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_ump_arena.rs
+//!
+//! Fail-closed via `verify_region_arena_placements`; automatically disabled under `@cryptosafe`, atomic
+//! `SharePlan`, and stack-excluded values; brackets active regions with `arena_enter` and `arena_leave`
+//! across normal, `ElseHandle`, and self-tail-call exits.
+
+import codegen.abi_map.{ValRepr};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.memory_plan.{StaticMemoryPlan};
+
+import zir.memory_plan_arena.{ArenaComponent, RegionArenaPlan};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Certified arena allocation lowering kind (`FlatI64` array vs tuple).
+type ArenaAllocKind = #flatI64 | #tuple;
+
+/// Structured lowering action emitted by `ssa_ump_arena` region and node hooks.
+type ArenaEmitOp = #arenaEnter(RegionId, int)
+  | #arenaLeave(int)
+  | #arenaAllocFlatI64(NodeId, int)
+  | #arenaAllocTuple(NodeId, int)
+  | #arenaTupleGet(NodeId, int, ValRepr);
+
+/// Admitted arena allocation node paired with its lowered [ArenaAllocKind].
+struct ArenaAllocEntry { nid: NodeId, kind: ArenaAllocKind }
+
+/// Admitted arena `TupleGet` node paired with its zero-based tuple slot index.
+struct ArenaTupleGetEntry { nid: NodeId, idx: int }
+
+/// One admitted non-escaping `RegionArena` component ready for Cranelift lowering.
+struct AdmittedArenaComp {
+  enclosing_region: RegionId,
+  allocs: [ArenaAllocEntry],
+  tgets: [ArenaTupleGetEntry],
+  elided: [ValueId],
+}
+
+/// Counters tracking lowered `RegionArena` regions, allocations, and elided RC ops.
+struct ArenaLowerStats { arena_regions_lowered: int, arena_allocs_lowered: int, arena_rc_ops_elided: int }
+
+/// Per-module certified `RegionArena` codegen lowering state.
+struct ArenaLowerState {
+  comps: [AdmittedArenaComp],
+  regions: Set(RegionId),
+  allocs: Map(NodeId, ArenaAllocKind),
+  tgets: Map(NodeId, int),
+  elided: Set(ValueId),
+  active_marks: [int],
+  next_mark: int,
+  stats: ArenaLowerStats,
+}
+
+/// Returns zero-initialized [ArenaLowerStats].
+arena_lower_stats_zero() -> ArenaLowerStats = ArenaLowerStats(
+  arena_regions_lowered: 0,
+  arena_allocs_lowered: 0,
+  arena_rc_ops_elided: 0,
+);
+
+/// Returns an empty fail-closed [ArenaLowerState].
+arena_lower_state_empty() -> ArenaLowerState = ArenaLowerState(
+  comps: [],
+  regions: Set(),
+  allocs: {},
+  tgets: {},
+  elided: Set(),
+  active_marks: [],
+  next_mark: 1,
+  stats: arena_lower_stats_zero(),
+);
+
+/// Returns the [ValRepr] of [vid] in [val_reprs], defaulting to `#boxedWord`.
+local repr_of(val_reprs: [ValRepr], vid: ValueId) -> ValRepr = val_reprs[vid] else #outOfBounds -> #boxedWord;
+
+/// Returns `true` iff [r] is `#boxedWord`.
+local is_boxed_word(r: ValRepr) -> bool = match r { #boxedWord -> true, _ -> false };
+
+/// Returns `true` iff [r] is `#unboxedI64`.
+local is_unboxed_i64(r: ValRepr) -> bool = match r { #unboxedI64 -> true, _ -> false };
+
+/// Returns `true` iff [vid] requires RC according to its edge fact in [zir].
+local val_needs_rc(zir: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(zir, vid) {
+  #none -> false,
+  #some(f) -> edge_fact_needs_rc(f),
+};
+
+/// Builds a `ValueId -> [NodeId]` use-list table for [zir] in `O(V + E)` time.
+local build_value_uses(zir: ZirModule) -> [[NodeId]] {
+  init_uses = loop i {
+    initial .acc: [[NodeId]] = [];
+    while i < zir.values.len;
+    acc' = acc.push([]);
+  }.acc;
+  loop nid {
+    initial .uses = init_uses;
+    while nid < zir.nodes.len;
+    ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+    uses' = loop j {
+      initial .u = uses;
+      while j < ins.len;
+      iv = ins[j] else #outOfBounds -> -1;
+      u' = if iv >= 0 && iv < u.len {
+        cur: [NodeId] = u[iv] else #outOfBounds -> [];
+        u.set(iv, cur.push(nid)) else #outOfBounds -> u
+      } else { u };
+    }.u;
+  }.uses
+}
+
+/// Checks whether every use of [ov] is `ArrayLen` or `ArrayGet`.
+local all_uses_array_read(zir: ZirModule, uses: [[NodeId]], ov: ValueId) -> bool {
+  us: [NodeId] = uses[ov] else #outOfBounds -> [];
+  loop i {
+    initial .ok = true;
+    while i < us.len && ok;
+    unid = us[i] else #outOfBounds -> -1;
+    ok' = match zir.nodes[unid] {
+      #outOfBounds -> false,
+      n -> match n.kind { #prim(#arrayLen) -> true, #prim(#arrayGet) -> true, _ -> false },
+    };
+  }.ok
+}
+
+/// Validates all uses of one arena value [vid] of [kind], accumulating tuple-get nodes and elided outputs.
+local check_value_uses(
+  zir: ZirModule,
+  val_reprs: [ValRepr],
+  uses: [[NodeId]],
+  cset: Set(ValueId),
+  vid: ValueId,
+  kind: ArenaAllocKind,
+  tgets_in: [ArenaTupleGetEntry],
+  elided_in: [ValueId],
+) -> #none | #some(([ArenaTupleGetEntry], [ValueId])) {
+  us: [NodeId] = uses[vid] else #outOfBounds -> [];
+  is_tup = match kind { #tuple -> true, #flatI64 -> false };
+  res = loop i {
+    initial .ok = true;
+    initial .tg = tgets_in;
+    initial .el = elided_in;
+    while i < us.len && ok;
+    unid = us[i] else #outOfBounds -> -1;
+    (next_ok, next_tg, next_el) = match zir.nodes[unid] {
+      #outOfBounds -> (false, tg, el),
+      n -> match n.kind {
+        #prim(#arrayLen) -> (!is_tup, tg, el),
+        #prim(#arrayGet) -> (!is_tup, tg, el),
+        #prim(#tupleMake) -> match zir_node_outputs(zir, unid) {
+          #none -> (false, tg, el),
+          #some(outs) -> match outs[0] { #outOfBounds -> (false, tg, el), ov -> (cset.contains(ov), tg, el) },
+        },
+        #prim(#tupleGet(idx)) -> if !is_tup { (false, tg, el) } else {
+          match zir_node_outputs(zir, unid) {
+            #none -> (false, tg, el),
+            #some(outs) -> match outs[0] {
+              #outOfBounds -> (false, tg, el),
+              ov -> if val_needs_rc(zir, ov) {
+                safe = is_boxed_word(repr_of(val_reprs, ov)) && all_uses_array_read(zir, uses, ov);
+                if safe { (true, tg.push(ArenaTupleGetEntry(nid: unid, idx:)), el.push(ov)) } else {
+                  (false, tg, el)
+                }
+              } else { (true, tg.push(ArenaTupleGetEntry(nid: unid, idx:)), el) },
+            },
+          }
+        },
+        _ -> (false, tg, el),
+      },
+    };
+    ok' = next_ok;
+    tg' = next_tg;
+    el' = next_el;
+  };
+  if res.ok { #some((res.tg, res.el)) } else { #none }
+}
+
+/// Checks whether [nid] is an eligible `FlatI64` `ArrayMake` or closed-component `TupleMake`.
+local classify_arena_alloc_node(
+  zir: ZirModule,
+  val_reprs: [ValRepr],
+  cset: Set(ValueId),
+  nid: NodeId,
+) -> #none | #some(ArenaAllocKind) {
+  ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+  match zir.nodes[nid] {
+    #outOfBounds -> #none,
+    n -> match n.kind {
+      #prim(#arrayMake) -> {
+        all_i64 = loop i {
+          initial .ok = true;
+          while i < ins.len && ok;
+          iv = ins[i] else #outOfBounds -> -1;
+          ok' = is_unboxed_i64(repr_of(val_reprs, iv));
+        }.ok;
+        if all_i64 { #some(#flatI64) } else { #none }
+      },
+      #prim(#tupleMake) -> {
+        all_safe = loop i {
+          initial .ok = true;
+          while i < ins.len && ok;
+          iv = ins[i] else #outOfBounds -> -1;
+          ok' = !val_needs_rc(zir, iv) || cset.contains(iv);
+        }.ok;
+        if all_safe { #some(#tuple) } else { #none }
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Attempts to admit one `ArenaComponent` for Cranelift bump-arena lowering.
+local admit_comp(
+  zir: ZirModule,
+  val_reprs: [ValRepr],
+  skipped_allocs: Set(NodeId),
+  reuse_nodes: Set(NodeId),
+  stack_excluded: Set(ValueId),
+  uses: [[NodeId]],
+  comp: ArenaComponent,
+) -> #none | #some(AdmittedArenaComp) {
+  cset = loop i {
+    initial .s: Set(ValueId) = Set();
+    while i < comp.values.len;
+    v = comp.values[i] else #outOfBounds -> -1;
+    s' = s.insert(v);
+  }.s;
+  res = loop i {
+    initial .ok = true;
+    initial .allocs: [ArenaAllocEntry] = [];
+    initial .tgets: [ArenaTupleGetEntry] = [];
+    initial .elided = comp.values;
+    while i < comp.values.len && ok;
+    vid = comp.values[i] else #outOfBounds -> -1;
+    (next_ok, next_allocs, next_tgets, next_elided) = match zir.values[vid] {
+      #outOfBounds -> (false, allocs, tgets, elided),
+      vd -> match vd.origin {
+        #nodeOutput(nid, 0) -> {
+          blocked = !is_boxed_word(repr_of(val_reprs, vid))
+            || stack_excluded.contains(vid)
+            || skipped_allocs.contains(nid)
+            || reuse_nodes.contains(nid);
+          if blocked { (false, allocs, tgets, elided) } else {
+            match classify_arena_alloc_node(zir, val_reprs, cset, nid) {
+              #none -> (false, allocs, tgets, elided),
+              #some(kind) -> match check_value_uses(zir, val_reprs, uses, cset, vid, kind, tgets, elided) {
+                #none -> (false, allocs, tgets, elided),
+                #some((tg2, el2)) -> (true, allocs.push(ArenaAllocEntry(nid:, kind:)), tg2, el2),
+              },
+            }
+          }
+        },
+        _ -> (false, allocs, tgets, elided),
+      },
+    };
+    ok' = next_ok;
+    allocs' = next_allocs;
+    tgets' = next_tgets;
+    elided' = next_elided;
+  };
+  if res.ok {
+    #some(
+      AdmittedArenaComp(
+        enclosing_region: comp.enclosing_region,
+        allocs: res.allocs,
+        tgets: res.tgets,
+        elided: res.elided,
+      ),
+    )
+  } else { #none }
+}
+
+/// Rebuilds the fast lookup tables (`regions`, `allocs`, `tgets`, `elided`) from [comps].
+local rebuild_state(comps: [AdmittedArenaComp], base: ArenaLowerState) -> ArenaLowerState {
+  idx = loop i {
+    initial .regs: Set(RegionId) = Set();
+    initial .al: Map(NodeId, ArenaAllocKind) = {};
+    initial .tg: Map(NodeId, int) = {};
+    initial .el: Set(ValueId) = Set();
+    while i < comps.len;
+    (r2, al2, tg2, el2) = match comps[i] {
+      #outOfBounds -> (regs, al, tg, el),
+      c -> {
+        al_next = loop j {
+          initial .m = al;
+          while j < c.allocs.len;
+          m' = match c.allocs[j] { #outOfBounds -> m, e -> m.set(e.nid, e.kind) };
+        }.m;
+        tg_next = loop j {
+          initial .m = tg;
+          while j < c.tgets.len;
+          m' = match c.tgets[j] { #outOfBounds -> m, e -> m.set(e.nid, e.idx) };
+        }.m;
+        el_next = loop j {
+          initial .s = el;
+          while j < c.elided.len;
+          s' = match c.elided[j] { #outOfBounds -> s, v -> s.insert(v) };
+        }.s;
+        (regs.insert(c.enclosing_region), al_next, tg_next, el_next)
+      },
+    };
+    regs' = r2;
+    al' = al2;
+    tg' = tg2;
+    el' = el2;
+  };
+  base with { comps = comps, regions = idx.regs, allocs = idx.al, tgets = idx.tg, elided = idx.el }
+}
+
+/// Local fail-closed verifier ensuring every component stays inside its enclosing region with matching
+/// `#regionArena` placement and zero escaping region results.
+local arena_verify_plan_fail_closed(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  mem_plan: StaticMemoryPlan,
+  arena_plan: RegionArenaPlan,
+) -> bool {
+  if rc.regions.len > zir.regions.len { false } else {
+    loop ci {
+      initial .ok = true;
+      while ci < arena_plan.components.len && ok;
+      ok' = match arena_plan.components[ci] {
+        #outOfBounds -> false,
+        c -> match zir.regions[c.enclosing_region] {
+          #outOfBounds -> false,
+          reg -> {
+            val_set = loop vi {
+              initial .s: Set(ValueId) = Set();
+              while vi < c.values.len;
+              v = c.values[vi] else #outOfBounds -> -1;
+              s' = s.insert(v);
+            }.s;
+            no_esc = loop ri {
+              initial .ne = true;
+              while ri < reg.results.len && ne;
+              rv = reg.results[ri] else #outOfBounds -> -1;
+              ne' = !val_set.contains(rv);
+            }.ne;
+            no_esc
+              && loop vi {
+                initial .pl_ok = true;
+                while vi < c.values.len && pl_ok;
+                v = c.values[vi] else #outOfBounds -> -1;
+                pl_ok' = match mem_plan.value_placement[v] {
+                  #regionArena(er) -> er == c.enclosing_region,
+                  _ -> false,
+                };
+              }.pl_ok
+          },
+        },
+      };
+    }.ok
+  }
+}
+
+/// Builds a fail-closed [ArenaLowerState] after re-verifying [mem_plan] and [arena_plan].
+arena_lower_state_build(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  mem_plan: StaticMemoryPlan,
+  arena_plan: RegionArenaPlan,
+  val_reprs: [ValRepr],
+  skipped_allocs: Set(NodeId),
+  reuse_nodes: Set(NodeId),
+  stack_excluded: Set(ValueId),
+) -> ArenaLowerState {
+  empty = arena_lower_state_empty();
+  if arena_plan.components.len == 0 || !arena_verify_plan_fail_closed(zir, rc, mem_plan, arena_plan) {
+    empty
+  } else {
+    uses = build_value_uses(zir);
+    comps = loop i {
+      initial .acc: [AdmittedArenaComp] = [];
+      while i < arena_plan.components.len;
+      acc' = match arena_plan.components[i] {
+        #outOfBounds -> acc,
+        c -> match admit_comp(zir, val_reprs, skipped_allocs, reuse_nodes, stack_excluded, uses, c) {
+          #none -> acc,
+          #some(ad) -> acc.push(ad),
+        },
+      };
+    }.acc;
+    rebuild_state(comps, empty)
+  }
+}
+
+/// Drops any admitted arena component containing an atomic (`SharePlan`) or `@cryptosafe` value.
+arena_prune_excluded(
+  st: ArenaLowerState,
+  atomic_vids: Set(ValueId),
+  ct_vids: Set(ValueId),
+) -> ArenaLowerState {
+  kept = loop ci {
+    initial .acc: [AdmittedArenaComp] = [];
+    while ci < st.comps.len;
+    acc' = match st.comps[ci] {
+      #outOfBounds -> acc,
+      c -> {
+        ok = loop i {
+          initial .ok = true;
+          while i < c.elided.len && ok;
+          v = c.elided[i] else #outOfBounds -> -1;
+          ok' = !atomic_vids.contains(v) && !ct_vids.contains(v);
+        }.ok;
+        if ok { acc.push(c) } else { acc }
+      },
+    };
+  }.acc;
+  if kept.len == st.comps.len { st } else { rebuild_state(kept, st) }
+}
+
+/// Clears active arena marks before lowering a new function.
+arena_clear_func(st: ArenaLowerState) -> ArenaLowerState = st with { active_marks = [] };
+
+/// Returns `true` iff [vid] is lowered into a `RegionArena` with elided per-object RC ops.
+arena_is_elided(st: ArenaLowerState, vid: ValueId) -> bool = st.elided.contains(vid);
+
+/// Emits `zed_rt_arena_enter` when [rid] owns an admitted arena component.
+arena_enter(st: ArenaLowerState, rid: RegionId) -> (
+  ArenaLowerState,
+  #none | #some(int),
+  [ArenaEmitOp],
+) = if !st.regions.contains(rid) { (st, #none, []) } else {
+  mark = st.next_mark;
+  next_st = st with {
+    active_marks = st.active_marks.push(mark),
+    next_mark = mark + 1,
+    stats = st.stats with { arena_regions_lowered = st.stats.arena_regions_lowered + 1 },
+  };
+  (next_st, #some(mark), [#arenaEnter(rid, mark)])
+};
+
+/// Pops the top active arena mark when [mark] is `#some(_)` (used on `ElseHandle` early-exit arms).
+arena_pop_mark(st: ArenaLowerState, mark: #none | #some(int)) -> ArenaLowerState = match mark {
+  #none -> st,
+  #some(_) -> if st.active_marks.len == 0 { st } else {
+    st with { active_marks = st.active_marks.slice(0, st.active_marks.len - 1) }
+  },
+};
+
+/// Emits `zed_rt_arena_leave` and pops the top active arena mark when [mark] is `#some(m)`.
+arena_leave(st: ArenaLowerState, mark: #none | #some(int)) -> (ArenaLowerState, [ArenaEmitOp]) = match mark {
+  #none -> (st, []),
+  #some(m) -> (arena_pop_mark(st, #some(m)), [#arenaLeave(m)]),
+};
+
+/// Emits `zed_rt_arena_leave` in LIFO order for all active marks before a self-tail-call jump.
+arena_emit_leave_all_active(st: ArenaLowerState) -> [ArenaEmitOp] = loop i {
+  initial .ops: [ArenaEmitOp] = [];
+  while i < st.active_marks.len;
+  rev_idx = st.active_marks.len - 1 - i;
+  m = st.active_marks[rev_idx] else #outOfBounds -> 0;
+  ops' = ops.push(#arenaLeave(m));
+}.ops;
+
+/// Attempts to lower [nid] as a bump-arena allocation (`FlatI64`/`Tuple`) or zero-`inc_rc` `TupleGet`.
+arena_try_lower(
+  st: ArenaLowerState,
+  nid: NodeId,
+  inputs: [ValueId],
+  outputs: [ValueId],
+  has_reuse: bool,
+  val_reprs: [ValRepr],
+) -> (ArenaLowerState, #none | #some(ArenaEmitOp)) = if !has_reuse {
+  match st.allocs[nid] {
+    #notFound -> match st.tgets[nid] {
+      #notFound -> (st, #none),
+      idx -> {
+        out_r = match outputs[0] { #outOfBounds -> #boxedWord, ov -> repr_of(val_reprs, ov) };
+        (st, #some(#arenaTupleGet(nid, idx, out_r)))
+      },
+    },
+    kind -> {
+      next_st = st with {
+        stats = st.stats with { arena_allocs_lowered = st.stats.arena_allocs_lowered + 1 },
+      };
+      op = match kind {
+        #tuple -> #arenaAllocTuple(nid, inputs.len),
+        #flatI64 -> #arenaAllocFlatI64(nid, inputs.len),
+      };
+      (next_st, #some(op))
+    },
+  }
+} else {
+  match st.tgets[nid] {
+    #notFound -> (st, #none),
+    idx -> {
+      out_r = match outputs[0] { #outOfBounds -> #boxedWord, ov -> repr_of(val_reprs, ov) };
+      (st, #some(#arenaTupleGet(nid, idx, out_r)))
+    },
+  }
+};

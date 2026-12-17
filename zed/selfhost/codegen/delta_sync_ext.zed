@@ -1,4 +1,4 @@
-//! Extended Delta-Sync umbrella importing all 33 Wave O15/O21/Wavefront codegen mirrors.
+//! Extended Delta-Sync umbrella importing all 36 Wave O15/O21/Wavefront/UMP codegen mirrors.
 
 import codegen.jit_entry6.{jit_entry6_arity};
 
@@ -11,6 +11,12 @@ import codegen.proof_niche_pair.{NichedPairEligibility, can_promote_niched_pair}
 import codegen.rt_pair.{NICHED_PAIR_NODE_BYTES, niched_pair_field_offset};
 
 import codegen.rt_pair_shims.{pair_rt_symbol_specs};
+
+import codegen.rt_ump_arena.{
+  declare_ump_arena_rt_symbols,
+  ump_arena_rt_symbol_count,
+  ump_arena_rt_symbol_specs,
+};
 
 import codegen.ssa_coll_pair.{TUPLE_PAIR_FAST_MOD_CAP};
 
@@ -50,7 +56,11 @@ import codegen.ssa_theta_fast_loop.{ThetaFastLoopSpec, can_version_theta_fast_lo
 
 import codegen.ssa_theta_thread.{resolve_sm_thread_target};
 
+import codegen.ssa_ump_arena.{arena_lower_state_empty};
+
 import codegen.ssa_ump_elide.{ump_drop_masks_zero, ump_elision_stats_zero};
+
+import codegen.ssa_ump_reuse.{ump_reuse_stats_zero};
 
 import codegen.wasm.closure.{wasm_closure_env_bytes};
 
@@ -68,10 +78,10 @@ import codegen.wavefront_tiled.family_ir.{WaveFamilyIrLayout, wave_family_ring_b
 
 import codegen.wavefront_tiled.unswitch.{TileBounds2d, tile_is_strictly_interior};
 
-/// Smoke-checks all 33 extended codegen mirrors in one pure call.
+/// Smoke-checks all 36 extended codegen mirrors in one pure call.
 ///
 /// ## Returns
-/// `true` iff all 33 extended codegen mirror invariants hold.
+/// `true` iff all 36 extended codegen mirror invariants hold.
 delta_sync_ext_smoke() -> bool = jit_entry6_arity() == 6
   && LARGE_MODULE_INLINE_CAP == 64
   && RESTITUTE_MASK_BITS == 64
@@ -150,5 +160,13 @@ delta_sync_ext_smoke() -> bool = jit_entry6_arity() == 6
   && wave_body_op_is_assoc_comm(#min)
   && wave_family_ring_bytes(WaveFamilyIrLayout(row_stride: 32, ring_slots: 2, elem_bytes: 8)) == 512
   && tile_is_strictly_interior(TileBounds2d(r0: 1, r1: 16, c0: 1, c1: 16, rows: 32, cols: 32))
-  && ump_drop_masks_zero().unique == 0
-  && ump_elision_stats_zero().cow_checks_elided == 0;
+  && delta_sync_ext_smoke_ump();
+
+/// Smoke-checks UMP elision, reuse, and region-arena codegen mirrors.
+local delta_sync_ext_smoke_ump() -> bool = ump_drop_masks_zero().unique == 0
+  && ump_elision_stats_zero().cow_checks_elided == 0
+  && ump_arena_rt_symbol_count() == 4
+  && ump_arena_rt_symbol_specs().len == 4
+  && declare_ump_arena_rt_symbols(0).alloc_tuple == 3
+  && arena_lower_state_empty().next_mark == 1
+  && ump_reuse_stats_zero().reuse_checks_elided == 0;

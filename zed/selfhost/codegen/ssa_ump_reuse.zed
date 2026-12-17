@@ -1,0 +1,358 @@
+//! Unified Memory Plan (`UMP-1B-WIRE2`) lowering mirror for the 6 unconditional `rc == 1` Perceus C-ABI shims
+//! (`TryReuse`, `DismantleTake`, and `DropResidual`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_ump_reuse.rs
+//!
+//! Strictly fail-closed under `@cryptosafe`, atomic `SharePlan`, restitution guards, stack-excluded values,
+//! and `RegionArena`-elided values; marks `zed_rt_assert_unique` emission when `poison_assert`
+//! (`ZED_RT_ASSERT_UNIQUE=1`) is enabled.
+
+import codegen.ssa_ump_elide.{UmpElideCtx, UmpLowerState, restitute_guard_key, ump_is_stack_excluded};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.memory_plan.{StaticMemoryPlan, node_elision_plan_empty};
+
+import zir.rc_model.{ModuleRcPlan, RcOp};
+
+/// Target runtime symbol selected by `UMP-1B-WIRE2` reuse, take, or drop-residual lowering.
+type UmpReuseSym = #tupleReuseUnique
+  | #tupleReuse
+  | #recordMakeReuseUnique
+  | #recordMakeReuse
+  | #atomWrapReuseUnique
+  | #atomWrapReuse
+  | #tupleTakeUnique
+  | #tupleTake
+  | #recordTakeUnique
+  | #recordGetSlow
+  | #dropResidualUnique
+  | #unconditionalDecRc;
+
+/// Counters tracking elided reuse, dismantle-take, drop-residual checks, and poison asserts.
+///
+/// ## Fields
+/// - [reuse_checks_elided]: Count of `TryReuse` sites dispatched to `*_reuse_unique`.
+/// - [dismantle_checks_elided]: Count of `DismantleTake` sites dispatched to `*_take_unique`.
+/// - [drop_residual_elided]: Count of `DropResidual` sites dispatched to `drop_residual_unique`.
+/// - [poison_asserts_emitted]: Count of `zed_rt_assert_unique` poison audits emitted.
+struct UmpReuseStats {
+  reuse_checks_elided: int,
+  dismantle_checks_elided: int,
+  drop_residual_elided: int,
+  poison_asserts_emitted: int,
+}
+
+/// Structured dispatch decision returned by `ssa_ump_reuse` symbol selectors and emitters.
+///
+/// ## Fields
+/// - [sym]: Selected runtime symbol (`*_unique` fast shim or dynamic fallback).
+/// - [vid]: Target aggregate `ValueId` (`-1` when absent).
+/// - [poison_assert]: `true` iff `zed_rt_assert_unique` is emitted before the call.
+/// - [remaining_mask]: Residual slot bitmask (`0` for non-`DropResidual` actions).
+struct UmpReuseAction { sym: UmpReuseSym, vid: ValueId, poison_assert: bool, remaining_mask: int }
+
+/// Returns zero-initialized [UmpReuseStats].
+///
+/// ## Returns
+/// [UmpReuseStats] with all counters set to `0`.
+ump_reuse_stats_zero() -> UmpReuseStats = UmpReuseStats(
+  reuse_checks_elided: 0,
+  dismantle_checks_elided: 0,
+  drop_residual_elided: 0,
+  poison_asserts_emitted: 0,
+);
+
+/// Inserts every `#dup(v)` target from [ops] into [dst].
+local collect_dups_in_ops(dst: Set(ValueId), ops: [RcOp]) -> Set(ValueId) = loop i {
+  initial .acc = dst;
+  while i < ops.len;
+  acc' = match ops[i] { #outOfBounds -> acc, op -> match op { #dup(v) -> acc.insert(v), _ -> acc } };
+}.acc;
+
+/// Collects all `#dup(v)` targets across all node and region RC plans in [rc].
+local collect_all_dupped_vids(rc: ModuleRcPlan) -> Set(ValueId) {
+  after_nodes = loop i {
+    initial .acc: Set(ValueId) = Set();
+    while i < rc.node_ops.len;
+    acc' = match rc.node_ops[i] {
+      #outOfBounds -> acc,
+      nops -> collect_dups_in_ops(collect_dups_in_ops(acc, nops.pre), nops.post),
+    };
+  }.acc;
+  loop i {
+    initial .acc = after_nodes;
+    while i < rc.regions.len;
+    acc' = match rc.regions[i] {
+      #outOfBounds -> acc,
+      rops -> collect_dups_in_ops(collect_dups_in_ops(acc, rops.entry_ops), rops.exit_ops),
+    };
+  }.acc
+}
+
+/// Inserts unique, non-dupped `#dismantleTake` aggregates from [pre_ops] into [dst].
+local collect_unique_takes_in_pre(
+  dst: Set(ValueId),
+  pre_ops: [RcOp],
+  plan: StaticMemoryPlan,
+  dupped: Set(ValueId),
+) -> Set(ValueId) = loop i {
+  initial .acc = dst;
+  while i < pre_ops.len;
+  acc' = match pre_ops[i] {
+    #outOfBounds -> acc,
+    op -> match op {
+      #dismantleTake(agg, _, _, _) -> {
+        is_uniq = match plan.value_card[agg] {
+          #outOfBounds -> false,
+          c -> match c { #unique -> true, _ -> false },
+        };
+        if is_uniq && !dupped.contains(agg) { acc.insert(agg) } else { acc }
+      },
+      _ -> acc,
+    },
+  };
+}.acc;
+
+/// Precomputes dismantled aggregates provably unique (`rc == 1`, zero `Dup`) for `DropResidual`.
+///
+/// ## Params
+/// - [rc]: Module Perceus RC plan.
+/// - [plan]: Certified `StaticMemoryPlan`.
+///
+/// ## Returns
+/// Set of aggregate `ValueId`s eligible for `zed_jit_drop_residual_unique_owned`.
+collect_unique_dismantled_aggs(rc: ModuleRcPlan, plan: StaticMemoryPlan) -> Set(ValueId) {
+  dupped = collect_all_dupped_vids(rc);
+  loop nid {
+    initial .acc: Set(ValueId) = Set();
+    while nid < rc.node_ops.len;
+    el = plan.node_elisions[nid] else #outOfBounds -> node_elision_plan_empty();
+    acc' = if !el.unconditional_dismantle { acc } else {
+      match rc.node_ops[nid] {
+        #outOfBounds -> acc,
+        nops -> collect_unique_takes_in_pre(acc, nops.pre, plan, dupped),
+      }
+    };
+  }.acc
+}
+
+/// Returns `true` iff [vid] is not stack-excluded, `@cryptosafe`, atomic, arena-elided, or
+/// restitution-guarded in [rid_opt].
+is_ump_value_safe(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  rid_opt: #none | #some(RegionId),
+  vid: ValueId,
+) -> bool {
+  rest_guarded = match rid_opt {
+    #none -> false,
+    #some(r) -> ctx.restitute_enabled && ctx.restitute_guarded.contains(restitute_guard_key(r, vid)),
+  };
+  !ump_is_stack_excluded(st, zir, ctx.o15b_stack_uniq, vid)
+    && !ctx.ct_vids.contains(vid)
+    && !ctx.atomic_vids.contains(vid)
+    && !arena_elided.contains(vid)
+    && !rest_guarded
+}
+
+/// Returns the owning region of [nid] in [zir], or `#none` when out of bounds.
+local node_region_opt(zir: ZirModule, nid: NodeId) -> #none | #some(RegionId) = match zir.nodes[nid] {
+  #outOfBounds -> #none,
+  n -> #some(n.region),
+};
+
+/// Returns `true` iff the active node is certified for unconditional `rc == 1` `TryReuse`.
+can_elide_reuse(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  old_vid: ValueId,
+) -> bool = match (st.active_node, st.plan) {
+  (#some(nid), #some(p)) -> {
+    el = p.node_elisions[nid] else #outOfBounds -> node_elision_plan_empty();
+    el.unconditional_reuse
+      && is_ump_value_safe(st, zir, ctx, arena_elided, node_region_opt(zir, nid), old_vid)
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff the active node is certified for unconditional `rc == 1` `DismantleTake`.
+can_elide_dismantle_take(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  agg_vid_opt: #none | #some(ValueId),
+) -> bool = match (st.active_node, agg_vid_opt, st.plan) {
+  (#some(nid), #some(vid), #some(p)) -> {
+    el = p.node_elisions[nid] else #outOfBounds -> node_elision_plan_empty();
+    el.unconditional_dismantle
+      && is_ump_value_safe(st, zir, ctx, arena_elided, node_region_opt(zir, nid), vid)
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [agg_vid] is certified unique for unconditional `RcOp::DropResidual`.
+can_elide_drop_residual(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  unique_dismantled: Set(ValueId),
+  rid: RegionId,
+  agg_vid: ValueId,
+) -> bool = unique_dismantled.contains(agg_vid)
+  && is_ump_value_safe(st, zir, ctx, arena_elided, #some(rid), agg_vid);
+
+/// Shared selector helper for `tuple_reuse`, `record_make_reuse`, and `atom_wrap_reuse`.
+local select_reuse_sym(
+  st: UmpLowerState,
+  stats: UmpReuseStats,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  old_vid: ValueId,
+  unique_sym: UmpReuseSym,
+  dynamic_sym: UmpReuseSym,
+) -> (UmpReuseStats, UmpReuseAction) = if can_elide_reuse(st, zir, ctx, arena_elided, old_vid) {
+  next_stats = stats with {
+    reuse_checks_elided = stats.reuse_checks_elided + 1,
+    poison_asserts_emitted = stats.poison_asserts_emitted + if st.poison_assert { 1 } else { 0 },
+  };
+  (
+    next_stats,
+    UmpReuseAction(sym: unique_sym, vid: old_vid, poison_assert: st.poison_assert, remaining_mask: 0),
+  )
+} else { (stats, UmpReuseAction(sym: dynamic_sym, vid: old_vid, poison_assert: false, remaining_mask: 0)) };
+
+/// Selects `#tupleReuseUnique` when certified unique, else dynamic `#tupleReuse`.
+select_tuple_reuse_sym(
+  st: UmpLowerState,
+  stats: UmpReuseStats,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  old_vid: ValueId,
+) -> (UmpReuseStats, UmpReuseAction) = select_reuse_sym(
+  st,
+  stats,
+  zir,
+  ctx,
+  arena_elided,
+  old_vid,
+  #tupleReuseUnique,
+  #tupleReuse,
+);
+
+/// Selects `#recordMakeReuseUnique` when certified unique, else dynamic `#recordMakeReuse`.
+select_record_make_reuse_sym(
+  st: UmpLowerState,
+  stats: UmpReuseStats,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  old_vid: ValueId,
+) -> (UmpReuseStats, UmpReuseAction) = select_reuse_sym(
+  st,
+  stats,
+  zir,
+  ctx,
+  arena_elided,
+  old_vid,
+  #recordMakeReuseUnique,
+  #recordMakeReuse,
+);
+
+/// Selects `#atomWrapReuseUnique` when certified unique, else dynamic `#atomWrapReuse`.
+select_atom_wrap_reuse_sym(
+  st: UmpLowerState,
+  stats: UmpReuseStats,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  old_vid: ValueId,
+) -> (UmpReuseStats, UmpReuseAction) = select_reuse_sym(
+  st,
+  stats,
+  zir,
+  ctx,
+  arena_elided,
+  old_vid,
+  #atomWrapReuseUnique,
+  #atomWrapReuse,
+);
+
+/// Selects `#tupleTakeUnique` when certified unique, else dynamic `#tupleTake`.
+select_tuple_take_sym(
+  st: UmpLowerState,
+  stats: UmpReuseStats,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  tup_vid_opt: #none | #some(ValueId),
+) -> (UmpReuseStats, UmpReuseAction) {
+  vid = match tup_vid_opt { #none -> -1, #some(v) -> v };
+  if can_elide_dismantle_take(st, zir, ctx, arena_elided, tup_vid_opt) {
+    next_stats = stats with {
+      dismantle_checks_elided = stats.dismantle_checks_elided + 1,
+      poison_asserts_emitted = stats.poison_asserts_emitted + if st.poison_assert { 1 } else { 0 },
+    };
+    (
+      next_stats,
+      UmpReuseAction(sym: #tupleTakeUnique, vid:, poison_assert: st.poison_assert, remaining_mask: 0),
+    )
+  } else { (stats, UmpReuseAction(sym: #tupleTake, vid:, poison_assert: false, remaining_mask: 0)) }
+}
+
+/// Lowers slow-path `RecordGet` / `DismantleTake`, dispatching to `#recordTakeUnique` when certified.
+emit_record_get_slow_ump(
+  st: UmpLowerState,
+  stats: UmpReuseStats,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  rec_vid_opt: #none | #some(ValueId),
+  dismantle_take: bool,
+  count_ump: bool,
+) -> (UmpReuseStats, UmpReuseAction) {
+  vid = match rec_vid_opt { #none -> -1, #some(v) -> v };
+  if dismantle_take && can_elide_dismantle_take(st, zir, ctx, arena_elided, rec_vid_opt) {
+    do_poison = count_ump && st.poison_assert;
+    next_stats = if count_ump {
+      stats with {
+        dismantle_checks_elided = stats.dismantle_checks_elided + 1,
+        poison_asserts_emitted = stats.poison_asserts_emitted + if st.poison_assert { 1 } else { 0 },
+      }
+    } else { stats };
+    (next_stats, UmpReuseAction(sym: #recordTakeUnique, vid:, poison_assert: do_poison, remaining_mask: 0))
+  } else { (stats, UmpReuseAction(sym: #recordGetSlow, vid:, poison_assert: false, remaining_mask: 0)) }
+}
+
+/// Lowers `RcOp::DropResidual` via `#dropResidualUnique` when certified unique, else `#unconditionalDecRc`.
+emit_drop_residual_ump(
+  st: UmpLowerState,
+  stats: UmpReuseStats,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  unique_dismantled: Set(ValueId),
+  rid: RegionId,
+  agg: ValueId,
+  remaining_mask: int,
+) -> (UmpReuseStats, UmpReuseAction) = if !ctx.non_word_vids.contains(agg)
+  && can_elide_drop_residual(st, zir, ctx, arena_elided, unique_dismantled, rid, agg) {
+  next_stats = stats with {
+    drop_residual_elided = stats.drop_residual_elided + 1,
+    poison_asserts_emitted = stats.poison_asserts_emitted + if st.poison_assert { 1 } else { 0 },
+  };
+  (
+    next_stats,
+    UmpReuseAction(sym: #dropResidualUnique, vid: agg, poison_assert: st.poison_assert, remaining_mask:),
+  )
+} else { (stats, UmpReuseAction(sym: #unconditionalDecRc, vid: agg, poison_assert: false, remaining_mask:)) };

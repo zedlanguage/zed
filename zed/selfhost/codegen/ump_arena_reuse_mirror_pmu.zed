@@ -1,0 +1,83 @@
+//! Core-0 Hardware-PMU Scaling Benchmarks (`1x -> 8x`, `zedc bench --require-pmu`) for
+//! `codegen.rt_ump_arena`, `codegen.ssa_ump_reuse`, and `codegen.ssa_ump_arena`.
+
+import codegen.rt_ump_arena.{declare_ump_arena_rt_symbols, ump_arena_rt_symbol_count};
+
+import codegen.ssa_ump_arena.{arena_emit_leave_all_active, arena_lower_state_empty};
+
+import codegen.ssa_ump_reuse.{collect_unique_dismantled_aggs};
+
+import zir.memory_plan.{StaticCard, StaticMemoryPlan, StaticMemoryPlanStats, node_elision_plan_empty};
+
+import zir.rc_model.{NodeRcOps, module_rc_plan_empty};
+
+/// Returns an empty zero-initialized `StaticMemoryPlan` for tests.
+local empty_mem_plan() -> StaticMemoryPlan = StaticMemoryPlan(
+  value_card: [],
+  value_placement: [],
+  node_elisions: [],
+  region_elisions: [],
+  func_return_cards: [],
+  func_param_seeds: [],
+  stats: StaticMemoryPlanStats(
+    unique_values: 0,
+    known_shared_values: 0,
+    borrowed_values: 0,
+    stack_local_values: 0,
+    elided_cow_checks: 0,
+    unconditional_reuses: 0,
+    unconditional_dismantles: 0,
+    unique_drops: 0,
+    shared_drops: 0,
+  ),
+);
+
+/// Constant number of `O(1)` lookup iterations per call (`256`).
+local O1_LOOKUP_REPS = 256;
+
+/// `O(1)` zero-allocation Core-0 PMU benchmark: `declare_ump_arena_rt_symbols` + `ump_arena_rt_symbol_count`.
+bench_o1_ump_arena_sym_lookup(n: int[0..=65536]) -> int {
+  base = n mod 16;
+  loop i {
+    initial .acc = ump_arena_rt_symbol_count();
+    while i < O1_LOOKUP_REPS;
+    syms = declare_ump_arena_rt_symbols(base + i mod 4);
+    acc' = acc + (syms.alloc_tuple - syms.enter);
+  }.acc
+}
+
+/// `O(n)` Core-0 PMU benchmark: `collect_unique_dismantled_aggs` over `n` unique dismantled nodes.
+bench_alloc_reuse_collect_linear(n: int[0..=65536]) -> int {
+  el = node_elision_plan_empty() with { unconditional_dismantle = true };
+  built = loop i {
+    initial .cards: [StaticCard] = [];
+    initial .els = [];
+    initial .nops: [NodeRcOps] = [];
+    while i < n;
+    cards' = cards.push(#unique);
+    els' = els.push(el);
+    nops' = nops.push(NodeRcOps(pre: [#dismantleTake(i, 0, 1, i)], post: [], input_modes: []));
+  };
+  plan = empty_mem_plan() with { value_card = built.cards, node_elisions = built.els };
+  rc = module_rc_plan_empty() with { node_ops = built.nops };
+  collect_unique_dismantled_aggs(rc, plan).len
+}
+
+/// `O(n)` Core-0 PMU benchmark: LIFO `arena_emit_leave_all_active` over `n` nested arena marks.
+bench_alloc_arena_leave_all_linear(n: int[0..=65536]) -> int {
+  marks = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(i + 1);
+  }.acc;
+  st = arena_lower_state_empty() with { active_marks = marks };
+  arena_emit_leave_all_active(st).len
+}
+
+/// Entrypoint verifying all 3 positive UMP arena/reuse mirror PMU benchmark kernels.
+main() -> int {
+  ok = bench_o1_ump_arena_sym_lookup(7) == 772
+    && bench_alloc_reuse_collect_linear(8) == 8
+    && bench_alloc_arena_leave_all_linear(8) == 8;
+  if ok { 0 } else { 1 }
+}
