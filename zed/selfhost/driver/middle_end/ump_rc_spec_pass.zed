@@ -1,0 +1,211 @@
+//! Release middle-end bridge for UMP-2 polyvariant Perceus ownership specialization (`Grade::Proved`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/ump_rc_spec_pass.rs
+//!
+//! Certified fail-closed by `verify.rc_spec_check` (`#proved`) and `verify.memory_plan_check` (`#proved`),
+//! skipped under `@fuel` (`!allow_rec_transform`) or `@cryptosafe` isolation.
+
+import driver.ddg_emit.{emit_module_ddg_ranks};
+
+import driver.s1_core.error.{DriverError};
+
+import intern.interner.{StringInterner};
+
+import verify.grade.{Grade};
+
+import verify.memory_plan_check.{
+  MemoryPlanCert,
+  MemoryPlanCertError,
+  build_memory_plan_cert,
+  verify_memory_plan_cert_against_truth,
+};
+
+import verify.rc_spec_check.{RcSpecCert, RcSpecCertError, verify_rc_spec_cert_commitments};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{ZirModule};
+
+import zir.memory_plan.{StaticCard, StaticMemoryPlan};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+/// Candidate UMP-2 polyvariant specialization bundle verified fail-closed by [run_ump_rc_spec_pass].
+struct UmpRcSpecCandidate {
+  module: ZirModule,
+  cert: RcSpecCert,
+  functions_specialized: int,
+  proved_seeds: [[StaticCard]],
+  candidate_plan: StaticMemoryPlan,
+  truth_plan: StaticMemoryPlan,
+  cert_grade: Grade,
+  plan_grade: Grade,
+}
+
+/// Output of [run_ump_rc_spec_pass] containing the accepted module, RC plan, and clone count. Rejects any
+/// `Grade` other than `#proved` (fail-closed `UMP-2` / `UMP-1A` certification gate).
+local ensure_proved_grade(grade: Grade) -> #ok | #err(DriverError) = match grade {
+  #proved -> #ok,
+  _ -> #err(#runtime("ump_rc_spec_pass: non-Proved certification grade rejected")),
+};
+
+struct UmpRcSpecPassOutput { module: ZirModule, rc: ModuleRcPlan, clones_emitted: int, changed: bool }
+
+/// Formats a `MemoryPlanCertError` into a concise fail-closed diagnostic string.
+local format_memory_plan_err(err: MemoryPlanCertError) -> Utf8String = match err {
+  #invalidZir(e) -> "invalid ZIR: " ++ zir_error_show(e),
+  #certMismatch(msg) -> "cert mismatch: " ++ msg,
+  #unsoundCardClaim(_, _, _) -> "unsound cardinality claim",
+  #unsoundPlacementClaim(_, _, _) -> "unsound placement claim",
+  #unsoundNodeElision(_, msg) -> "unsound node elision: " ++ msg,
+  #unsoundRegionElision(_, msg) -> "unsound region elision: " ++ msg,
+  #unsoundReturnCard(_, _, _, _) -> "unsound return cardinality claim",
+};
+
+/// Formats an `RcSpecCertError` into a concise fail-closed diagnostic string.
+local format_rc_spec_err(err: RcSpecCertError) -> Utf8String = match err {
+  #invalidZir(e) -> "invalid ZIR: " ++ zir_error_show(e),
+  #certMismatch(msg) -> "cert mismatch: " ++ msg,
+  #invalidCloneMeta(_, msg) -> "invalid clone metadata: " ++ msg,
+  #isolationViolation(_, msg) -> "isolation violation: " ++ msg,
+  #unprovedUniqueParam(_, _, _) -> "unproved unique parameter claim",
+  #cloneBodyMismatch(_, _, msg) -> "clone body mismatch: " ++ msg,
+};
+
+/// Independently verifies [mp_cert] against [candidate], [mem_plan], and [truth_plan], requiring `#proved`.
+verify_ump_memory_plan_cert(
+  candidate: ZirModule,
+  interner: StringInterner,
+  mem_plan: StaticMemoryPlan,
+  truth_plan: StaticMemoryPlan,
+  mp_cert: MemoryPlanCert,
+  cert_grade: Grade,
+) -> #ok | #err(DriverError) = match verify_memory_plan_cert_against_truth(
+  candidate,
+  interner,
+  mem_plan,
+  truth_plan,
+  mp_cert,
+) {
+  #err(e) -> #err(#runtime("ump memory_plan_cert rejected: " ++ format_memory_plan_err(e))),
+  #ok -> ensure_proved_grade(cert_grade),
+};
+
+/// Builds and independently verifies a `MemoryPlanCert` (`#proved`) for [candidate], failing closed on any
+/// commitment, soundness, or grade mismatch.
+certify_ump_memory_plan(
+  candidate: ZirModule,
+  interner: StringInterner,
+  mem_plan: StaticMemoryPlan,
+  truth_plan: StaticMemoryPlan,
+  cert_grade: Grade,
+) -> #ok | #err(DriverError) = match build_memory_plan_cert(candidate, interner, mem_plan) {
+  #err(e) -> #err(#runtime("ump memory_plan failed: " ++ format_memory_plan_err(e))),
+  #ok(mp_cert) -> verify_ump_memory_plan_cert(candidate, interner, mem_plan, truth_plan, mp_cert, cert_grade),
+};
+
+/// Plans Perceus RC ops, applies alias facts, and verifies RC balance (`plan_and_verify_opt_rc`).
+local plan_and_verify_opt_rc(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan))
+  | #err(DriverError) = match plan_module_rc(m) {
+  #err(e) -> #err(#codegen(rc_plan_error_show(e))),
+  #ok(rc) -> {
+    m_aliased = apply_alias_facts(m, rc);
+    match verify_rc_balance(m_aliased, rc) {
+      #err(e) -> #err(#codegen(rc_plan_error_show(e))),
+      #ok -> #ok((m_aliased, rc)),
+    }
+  },
+};
+
+/// Re-emits DDG ranks (when [had_ddg] holds), validates ZIR + Perceus RC, and certifies the resulting
+/// `StaticMemoryPlan` (`#proved`), failing closed on any structural or certificate error.
+finalize_rc_spec_candidate(
+  candidate: ZirModule,
+  interner: StringInterner,
+  had_ddg: bool,
+  mem_plan: StaticMemoryPlan,
+  truth_plan: StaticMemoryPlan,
+  plan_grade: Grade,
+) -> #ok((ZirModule, ModuleRcPlan)) | #err(DriverError) {
+  ddg_res: #ok(ZirModule) | #err(DriverError) = if had_ddg {
+    match emit_module_ddg_ranks(candidate, interner) { #err(e) -> #err(e), #ok(ddg) -> #ok(ddg.module) }
+  } else { #ok(candidate) };
+  match ddg_res {
+    #err(e) -> #err(e),
+    #ok(m_next) -> match validate_module(m_next) {
+      #err(e) -> #err(#opt(zir_error_show(e))),
+      #ok -> match plan_and_verify_opt_rc(m_next) {
+        #err(e) -> #err(e),
+        #ok((m_valid, new_rc)) -> match certify_ump_memory_plan(
+          m_valid,
+          interner,
+          mem_plan,
+          truth_plan,
+          plan_grade,
+        ) {
+          #err(e) -> #err(e),
+          #ok -> #ok((m_valid, new_rc)),
+        },
+      },
+    },
+  }
+}
+
+/// Returns `true` iff UMP-2 specialization is allowed (`allow_rec_transform` and zero `@cryptosafe` funcs).
+ump_rc_spec_can_run(allow_rec_transform: bool, cryptosafe_count: int) -> bool = allow_rec_transform
+  && cryptosafe_count == 0;
+
+/// Runs certified polyvariant Perceus RC ownership specialization (`UMP-2`), skipped under `@fuel`
+/// (`!allow_rec_transform`) or `@cryptosafe` isolation; every tiny-TCB certificate check runs fail-closed.
+run_ump_rc_spec_pass(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  interner: StringInterner,
+  allow_rec_transform: bool,
+  cand: UmpRcSpecCandidate,
+) -> #ok(UmpRcSpecPassOutput) | #err(DriverError) = if !ump_rc_spec_can_run(
+  allow_rec_transform,
+  opt.cryptosafe_funcs.len,
+) {
+  #ok(UmpRcSpecPassOutput(module: opt, rc:, clones_emitted: 0, changed: false))
+} else if cand.functions_specialized == 0 {
+  #ok(UmpRcSpecPassOutput(module: opt, rc:, clones_emitted: 0, changed: false))
+} else {
+  match verify_rc_spec_cert_commitments(opt, cand.module, interner, cand.cert, cand.proved_seeds) {
+    #err(e) -> #err(#runtime("ump rc_spec_cert rejected: " ++ format_rc_spec_err(e))),
+    #ok -> match ensure_proved_grade(cand.cert_grade) {
+      #err(e) -> #err(e),
+      #ok -> {
+        had_ddg = opt.ddg_ranks.len > 0;
+        match finalize_rc_spec_candidate(
+          cand.module,
+          interner,
+          had_ddg,
+          cand.candidate_plan,
+          cand.truth_plan,
+          cand.plan_grade,
+        ) {
+          #err(e) -> #err(e),
+          #ok((m_fin, rc_fin)) -> #ok(
+            UmpRcSpecPassOutput(
+              module: m_fin,
+              rc: rc_fin,
+              clones_emitted: cand.functions_specialized,
+              changed: true,
+            ),
+          ),
+        }
+      },
+    },
+  }
+};

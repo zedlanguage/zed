@@ -1,0 +1,84 @@
+//! Core-0 Hardware-PMU Scaling Benchmarks (`1x -> 8x`, `zedc bench --require-pmu`) for
+//! `codegen.ssa_ump_elide` (`UMP-1B` static Perceus elision lowering).
+
+import codegen.ssa_ump_elide.{
+  UmpDropMasks,
+  emit_rc_ops_ump,
+  restitute_guard_key,
+  ump_elide_ctx_empty,
+  ump_lower_state_build,
+  ump_mask_select_slot,
+};
+
+import zir.ir.{Node, Region, zir_module_new};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_model.{RcOp};
+
+/// Constant mask bit for slot 0 unique drop (`1`).
+local MASK_SLOT0_UNIQUE = 1;
+
+/// Constant mask bit for slot 1 shared drop (`2`).
+local MASK_SLOT1_SHARED = 2;
+
+/// Number of `O(1)` bitmask classification iterations per call (`256`).
+local O1_LOOKUP_REPS = 256;
+
+/// `O(1)` zero-allocation Core-0 PMU benchmark: `ump_mask_select_slot` & `restitute_guard_key`.
+bench_o1_ump_mask_lookup(n: int[0..=65536]) -> int {
+  slot = n mod 2;
+  key_bit = restitute_guard_key(slot, n mod 4) mod 2;
+  loop i {
+    initial .acc = key_bit;
+    while i < O1_LOOKUP_REPS;
+    cls = ump_mask_select_slot(MASK_SLOT0_UNIQUE, MASK_SLOT1_SHARED, (slot + i) mod 2);
+    acc' = acc + cls;
+  }.acc
+}
+
+/// `O(n)` Core-0 PMU benchmark: linear `emit_rc_ops_ump` dispatch over `n` `RcOp::Drop` operations.
+bench_alloc_ump_drop_batch_linear(n: int[0..=65536]) -> int {
+  zir = zir_module_new();
+  st = ump_lower_state_build(zir, #none, Set(), false);
+  ctx = ump_elide_ctx_empty();
+  ops = loop i {
+    initial .acc: [RcOp] = [];
+    while i < n;
+    acc' = acc.push(#drop(i));
+  }.acc;
+  (st1, acts) = emit_rc_ops_ump(
+    st,
+    zir,
+    ctx,
+    0,
+    ops,
+    #none,
+    UmpDropMasks(unique: MASK_SLOT0_UNIQUE, shared: MASK_SLOT1_SHARED),
+  );
+  acts.len + st1.stats.unique_drops_elided + st1.stats.shared_drops_elided
+}
+
+/// `O(n)` Core-0 PMU benchmark: linear `ump_lower_state_build` scan over `n` ZIR nodes.
+bench_alloc_ump_state_build_linear(n: int[0..=65536]) -> int {
+  z = IdSpan(start: 0, len: 0);
+  nodes = loop i {
+    initial .acc: [Node] = [];
+    while i < n;
+    acc' = acc.push(Node(region: 0, kind: #theta(i), inputs: z, outputs: z));
+  }.acc;
+  zir = zir_module_new() with {
+    regions = [Region(kind: #function, params: [], nodes: [], results: [])],
+    nodes = nodes,
+  };
+  st = ump_lower_state_build(zir, #none, Set(), false);
+  st.theta_of_body.len
+}
+
+/// Entry point verifying all 3 positive UMP-1B PMU benchmark kernels return expected outputs.
+main() -> int {
+  ok = bench_o1_ump_mask_lookup(7) == 385
+    && bench_alloc_ump_drop_batch_linear(8) == 10
+    && bench_alloc_ump_state_build_linear(8) == 8;
+  if ok { 0 } else { 1 }
+}

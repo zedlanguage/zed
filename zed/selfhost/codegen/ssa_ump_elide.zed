@@ -1,0 +1,488 @@
+//! Unified Memory Plan (`UMP-1B`) static Perceus elision lowering mirror for Cranelift SSA.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_ump_elide.rs
+//!
+//! Fail-closed under `@cryptosafe`, atomic `SharePlan`, restitution guards, and stack RC slots; under
+//! `ZED_RT_ASSERT_UNIQUE=1`, marks elided sites for `zed_rt_assert_unique` audit emission.
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm};
+
+import zir.memory_plan.{
+  NodeElisionPlan,
+  RegionElisionPlan,
+  StaticMemoryPlan,
+  node_elision_plan_empty,
+  region_elision_plan_empty,
+};
+
+import zir.rc_model.{RcOp};
+
+/// Maximum recursion depth for stack-origin propagation across `Gamma`/`Theta`/`ElseHandle`/`LoadParam`.
+local STACK_ORIGIN_MAX_DEPTH = 8;
+
+/// Maximum signed-int bit index supported in `UmpDropMasks` (`0..62`).
+local DROP_MASK_BITS = 62;
+
+/// Key packing stride for `(RegionId, ValueId)` restitution-guard sets (`2^24`).
+local RESTITUTE_KEY_STRIDE = 16777216;
+
+/// Counters recording statically elided Perceus checks during module lowering.
+struct UmpElisionStats {
+  cow_checks_elided: int,
+  dismantle_checks_elided: int,
+  unique_drops_elided: int,
+  shared_drops_elided: int,
+  reuse_checks_elided: int,
+  drop_residual_elided: int,
+}
+
+/// Paired bitmasks identifying `Unique` and `KnownShared` `RcOp::Drop` slots.
+struct UmpDropMasks { unique: int, shared: int }
+
+/// Per-module UMP-1B static memory plan and synthetic stack-object exclusion state.
+struct UmpLowerState {
+  plan: #none | #some(StaticMemoryPlan),
+  poison_assert: bool,
+  active_node: #none | #some(NodeId),
+  frame_excluded: Set(ValueId),
+  func_stack_excluded: Set(ValueId),
+  theta_of_body: Map(RegionId, NodeId),
+  stats: UmpElisionStats,
+}
+
+/// Per-function exclusion and suppression context passed to UMP-1B lowering queries.
+struct UmpElideCtx {
+  ct_vids: Set(ValueId),
+  atomic_vids: Set(ValueId),
+  o15b_stack_uniq: Set(ValueId),
+  restitute_enabled: bool,
+  restitute_guarded: Set(int),
+  scalar_pair_vids: Set(ValueId),
+  borrowed_tuple_gets: Set(ValueId),
+  suppressed_drops: Set(ValueId),
+  non_word_vids: Set(ValueId),
+}
+
+/// Tag identifying a UMP-1B lowering action emitted by guard or `RcOp` dispatch helpers.
+type UmpEmitKind = #elideCow
+  | #dynamicCow
+  | #elideDismantle
+  | #dynamicDismantle
+  | #dropUnique
+  | #dropSharedBranchless
+  | #guardedDrop
+  | #incRc
+  | #unconditionalDecRc
+  | #noop;
+
+/// Structured lowering action emitted by UMP-1B guard and `RcOp` dispatch helpers.
+struct UmpEmitAction { kind: UmpEmitKind, vid: ValueId, flag: bool, region: RegionId }
+
+/// Helper constructor for [UmpEmitAction].
+local emit_act(
+  kind: UmpEmitKind,
+  vid: ValueId,
+  flag: bool,
+  region: RegionId,
+) -> UmpEmitAction = UmpEmitAction(kind:, vid:, flag:, region:);
+
+/// Zeroed default [UmpElisionStats].
+ump_elision_stats_zero() -> UmpElisionStats = UmpElisionStats(
+  cow_checks_elided: 0,
+  dismantle_checks_elided: 0,
+  unique_drops_elided: 0,
+  shared_drops_elided: 0,
+  reuse_checks_elided: 0,
+  drop_residual_elided: 0,
+);
+
+/// Zeroed default [UmpDropMasks].
+ump_drop_masks_zero() -> UmpDropMasks = UmpDropMasks(unique: 0, shared: 0);
+
+/// Empty default [UmpElideCtx] with all exclusion sets empty and restitution disabled.
+ump_elide_ctx_empty() -> UmpElideCtx = UmpElideCtx(
+  ct_vids: Set(),
+  atomic_vids: Set(),
+  o15b_stack_uniq: Set(),
+  restitute_enabled: false,
+  restitute_guarded: Set(),
+  scalar_pair_vids: Set(),
+  borrowed_tuple_gets: Set(),
+  suppressed_drops: Set(),
+  non_word_vids: Set(),
+);
+
+/// Packs `(rid, vid)` into a deterministic integer key for `UmpElideCtx.restitute_guarded`.
+restitute_guard_key(rid: RegionId, vid: ValueId) -> int = rid * RESTITUTE_KEY_STRIDE + vid;
+
+/// Inserts all value IDs from [outs] into [dst].
+local insert_all_vids(dst: Set(ValueId), outs: [ValueId]) -> Set(ValueId) = loop i {
+  initial .acc = dst;
+  while i < outs.len;
+  v = outs[i] else #outOfBounds -> 0;
+  acc' = acc.insert(v);
+}.acc;
+
+/// Returns a disabled no-op [UmpLowerState] when optimization is turned off.
+ump_lower_state_disabled() -> UmpLowerState = UmpLowerState(
+  plan: #none,
+  poison_assert: false,
+  active_node: #none,
+  frame_excluded: Set(),
+  func_stack_excluded: Set(),
+  theta_of_body: Map(),
+  stats: ump_elision_stats_zero(),
+);
+
+/// Builds a fail-closed [UmpLowerState] for [zir], [plan], and [frame_callable_nodes].
+ump_lower_state_build(
+  zir: ZirModule,
+  plan: #none | #some(StaticMemoryPlan),
+  frame_callable_nodes: Set(NodeId),
+  poison_assert: bool,
+) -> UmpLowerState {
+  scan = loop nid {
+    initial .fex: Set(ValueId) = Set();
+    initial .thetas: Map(RegionId, NodeId) = {};
+    while nid < zir.nodes.len;
+    (next_fex, next_thetas) = match zir.nodes[nid] {
+      #outOfBounds -> (fex, thetas),
+      node -> match node.kind {
+        #lambda(_, _, _) -> if frame_callable_nodes.contains(nid) {
+          outs: [ValueId] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
+          (insert_all_vids(fex, outs), thetas)
+        } else { (fex, thetas) },
+        #theta(body) -> (fex, thetas.set(body, nid)),
+        _ -> (fex, thetas),
+      },
+    };
+    fex' = next_fex;
+    thetas' = next_thetas;
+  };
+  UmpLowerState(
+    plan:,
+    poison_assert:,
+    active_node: #none,
+    frame_excluded: scan.fex,
+    func_stack_excluded: Set(),
+    theta_of_body: scan.thetas,
+    stats: ump_elision_stats_zero(),
+  )
+}
+
+/// Clears active node and per-function stack-resident exclusions before lowering a new function.
+ump_clear_func(st: UmpLowerState) -> UmpLowerState = st with {
+  active_node = #none,
+  func_stack_excluded = Set(),
+};
+
+/// Marks [vid] as backed by a stack slot (`STACK_UNIQ_RC`) within the active function.
+ump_mark_func_stack_resident(st: UmpLowerState, vid: ValueId) -> UmpLowerState = st with {
+  func_stack_excluded = st.func_stack_excluded.insert(vid),
+};
+
+/// Returns `true` iff region [rid] result slot [idx] may originate on the stack.
+local region_result_may_originate_on_stack(
+  st: UmpLowerState,
+  zir: ZirModule,
+  o15b_ex: Set(ValueId),
+  rid: RegionId,
+  idx: int,
+  depth: int,
+) -> bool = match zir.regions[rid] {
+  #outOfBounds -> false,
+  reg -> match reg.results[idx] {
+    #outOfBounds -> false,
+    rv -> may_originate_on_stack(st, zir, o15b_ex, rv, depth),
+  },
+};
+
+/// Returns `true` iff any region in [branches] has result slot [idx] originating on the stack.
+local any_branch_originates_on_stack(
+  st: UmpLowerState,
+  zir: ZirModule,
+  o15b_ex: Set(ValueId),
+  branches: [RegionId],
+  idx: int,
+  depth: int,
+) -> bool = loop i {
+  initial .hit = false;
+  while i < branches.len && !hit;
+  br = branches[i] else #outOfBounds -> -1;
+  hit' = br >= 0 && region_result_may_originate_on_stack(st, zir, o15b_ex, br, idx, depth);
+}.hit;
+
+/// Returns `true` iff any `#elseHandle` arm handler in [arms] has result slot [idx] on the stack.
+local any_else_arm_originates_on_stack(
+  st: UmpLowerState,
+  zir: ZirModule,
+  o15b_ex: Set(ValueId),
+  arms: [ElseArm],
+  idx: int,
+  depth: int,
+) -> bool = loop i {
+  initial .hit = false;
+  while i < arms.len && !hit;
+  hit' = match arms[i] {
+    #outOfBounds -> false,
+    arm -> region_result_may_originate_on_stack(st, zir, o15b_ex, arm.handler, idx, depth),
+  };
+}.hit;
+
+/// Recursively propagates synthetic stack-object exclusions across `Gamma`, `Theta`, `ElseHandle`, and
+/// `LoadParam` up to [depth] hops.
+local may_originate_on_stack(
+  st: UmpLowerState,
+  zir: ZirModule,
+  o15b_ex: Set(ValueId),
+  vid: ValueId,
+  depth: int,
+) -> bool = if st.frame_excluded.contains(vid)
+  || st.func_stack_excluded.contains(vid)
+  || o15b_ex.contains(vid) { true } else if depth <= 0 { false } else {
+  match zir.values[vid] {
+    #outOfBounds -> false,
+    vdef -> match vdef.origin {
+      #regionParam(_, idx) -> match st.theta_of_body[vdef.region] {
+        #notFound -> false,
+        nid -> match zir_node_inputs(zir, nid) {
+          #none -> false,
+          #some(ins) -> match ins[idx] {
+            #outOfBounds -> false,
+            iv -> may_originate_on_stack(st, zir, o15b_ex, iv, depth - 1),
+          },
+        },
+      },
+      #nodeOutput(nid, idx) -> match zir.nodes[nid] {
+        #outOfBounds -> false,
+        node -> match node.kind {
+          #gamma(branches) -> match zir_region_pool_slice(zir, branches) {
+            #none -> false,
+            #some(brs) -> any_branch_originates_on_stack(st, zir, o15b_ex, brs, idx, depth - 1),
+          },
+          #theta(body) -> region_result_may_originate_on_stack(st, zir, o15b_ex, body, idx + 1, depth - 1),
+          #elseHandle(body, arms, default_arm) -> {
+            arm_slice: [ElseArm] = match zir_else_arms(zir, arms) { #none -> [], #some(xs) -> xs };
+            def_hit = match default_arm {
+              #none -> false,
+              #some(dr) -> region_result_may_originate_on_stack(st, zir, o15b_ex, dr, idx, depth - 1),
+            };
+            region_result_may_originate_on_stack(st, zir, o15b_ex, body, idx, depth - 1)
+              || any_else_arm_originates_on_stack(st, zir, o15b_ex, arm_slice, idx, depth - 1)
+              || def_hit
+          },
+          #loadParam(pi) -> match zir.regions[node.region] {
+            #outOfBounds -> false,
+            reg -> match reg.params[pi] {
+              #outOfBounds -> false,
+              pv -> may_originate_on_stack(st, zir, o15b_ex, pv, depth - 1),
+            },
+          },
+          _ -> false,
+        },
+      },
+    },
+  }
+};
+
+/// Returns `true` iff [vid] may originate from a synthetic stack slot (`STACK_UNIQ_RC`).
+ump_is_stack_excluded(
+  st: UmpLowerState,
+  zir: ZirModule,
+  o15b_stack_uniq: Set(ValueId),
+  vid: ValueId,
+) -> bool = (st.frame_excluded.len > 0 || st.func_stack_excluded.len > 0 || o15b_stack_uniq.len > 0)
+  && may_originate_on_stack(st, zir, o15b_stack_uniq, vid, STACK_ORIGIN_MAX_DEPTH);
+
+/// Returns pre-op or post-op [UmpDropMasks] for [nid] in `O(1)` time without heap allocation.
+ump_node_masks(st: UmpLowerState, nid: NodeId, post: bool) -> UmpDropMasks = match st.plan {
+  #none -> ump_drop_masks_zero(),
+  #some(p) -> {
+    el = p.node_elisions[nid] else #outOfBounds -> node_elision_plan_empty();
+    if post { UmpDropMasks(unique: el.unique_post_drop_mask, shared: el.shared_post_drop_mask) } else {
+      UmpDropMasks(unique: el.unique_pre_drop_mask, shared: el.shared_pre_drop_mask)
+    }
+  },
+};
+
+/// Returns entry or exit [UmpDropMasks] for [rid] in `O(1)` time without heap allocation.
+ump_region_masks(st: UmpLowerState, rid: RegionId, exit: bool) -> UmpDropMasks = match st.plan {
+  #none -> ump_drop_masks_zero(),
+  #some(p) -> {
+    el = p.region_elisions[rid] else #outOfBounds -> region_elision_plan_empty();
+    if exit { UmpDropMasks(unique: el.unique_exit_drop_mask, shared: el.shared_exit_drop_mask) } else {
+      UmpDropMasks(unique: el.unique_entry_drop_mask, shared: el.shared_entry_drop_mask)
+    }
+  },
+};
+
+/// Shared eligibility predicate for `elide_cow_check` and `unconditional_dismantle`.
+local can_elide_node_flag(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  nid_opt: #none | #some(NodeId),
+  container_vid_opt: #none | #some(ValueId),
+  is_dismantle: bool,
+) -> bool {
+  eff_nid = match nid_opt { #some(n) -> #some(n), #none -> st.active_node };
+  match (eff_nid, container_vid_opt, st.plan) {
+    (#some(nid), #some(vid), #some(p)) -> {
+      el = p.node_elisions[nid] else #outOfBounds -> node_elision_plan_empty();
+      flag = if is_dismantle then el.unconditional_dismantle else el.elide_cow_check;
+      flag
+        && !ump_is_stack_excluded(st, zir, ctx.o15b_stack_uniq, vid)
+        && !ctx.ct_vids.contains(vid)
+        && !ctx.atomic_vids.contains(vid)
+    },
+    _ -> false,
+  }
+}
+
+/// Returns `true` iff [nid_opt] is certified for static CoW `rc == 1` elision on [container_vid_opt].
+can_elide_cow(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  nid_opt: #none | #some(NodeId),
+  container_vid_opt: #none | #some(ValueId),
+) -> bool = can_elide_node_flag(st, zir, ctx, nid_opt, container_vid_opt, false);
+
+/// Returns `true` iff [nid_opt] is certified for static `DismantleTake` `rc == 1` elision.
+can_elide_dismantle(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  nid_opt: #none | #some(NodeId),
+  container_vid_opt: #none | #some(ValueId),
+) -> bool = can_elide_node_flag(st, zir, ctx, nid_opt, container_vid_opt, true);
+
+/// Lowers an `rc == 1` CoW or `DismantleTake` guard on [vid], updating [UmpElisionStats] on elision.
+lower_cow_guard_ump(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  nid_opt: #none | #some(NodeId),
+  vid: ValueId,
+  is_dismantle: bool,
+) -> (UmpLowerState, UmpEmitAction) {
+  elide = if is_dismantle { can_elide_dismantle(st, zir, ctx, nid_opt, #some(vid)) } else {
+    can_elide_cow(st, zir, ctx, nid_opt, #some(vid))
+  };
+  if elide {
+    if is_dismantle {
+      st1 = st with {
+        stats = st.stats with { dismantle_checks_elided = st.stats.dismantle_checks_elided + 1 },
+      };
+      (st1, emit_act(#elideDismantle, vid, st.poison_assert, 0))
+    } else {
+      st1 = st with { stats = st.stats with { cow_checks_elided = st.stats.cow_checks_elided + 1 } };
+      (st1, emit_act(#elideCow, vid, st.poison_assert, 0))
+    }
+  } else if is_dismantle { (st, emit_act(#dynamicDismantle, vid, false, 0)) } else {
+    (st, emit_act(#dynamicCow, vid, false, 0))
+  }
+}
+
+/// Classifies drop slot [orig_idx] against `(unique_mask, shared_mask)` in `O(1)` with zero heap allocation:
+/// returns `1` for unique drop, `2` for shared branchless drop, or `0` for dynamic/out-of-range.
+ump_mask_select_slot(unique_mask: int, shared_mask: int, orig_idx: int) -> int = if orig_idx < 0
+  || orig_idx >= DROP_MASK_BITS
+  || unique_mask == 0 && shared_mask == 0 { 0 } else {
+  bit = shl(1, orig_idx);
+  if bitAnd(unique_mask, bit) != 0 { 1 } else if bitAnd(shared_mask, bit) != 0 { 2 } else { 0 }
+};
+
+/// Lowers `RcOp::Drop(vid)` at [orig_idx] via UMP-1B fast paths when eligible; fails closed otherwise.
+emit_ump_drop_if_eligible(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  rid: RegionId,
+  vid: ValueId,
+  orig_idx: int,
+  masks: UmpDropMasks,
+) -> (UmpLowerState, bool, UmpEmitAction) {
+  cls = ump_mask_select_slot(masks.unique, masks.shared, orig_idx);
+  if cls == 0 { (st, false, emit_act(#noop, 0, false, 0)) } else if ctx.non_word_vids.contains(vid)
+    || ump_is_stack_excluded(st, zir, ctx.o15b_stack_uniq, vid)
+    || ctx.ct_vids.contains(vid)
+    || ctx.atomic_vids.contains(vid)
+    || ctx.restitute_enabled && ctx.restitute_guarded.contains(restitute_guard_key(rid, vid)) {
+    (st, false, emit_act(#noop, 0, false, 0))
+  } else if cls == 1 {
+    st1 = st with { stats = st.stats with { unique_drops_elided = st.stats.unique_drops_elided + 1 } };
+    (st1, true, emit_act(#dropUnique, vid, false, 0))
+  } else {
+    st1 = st with { stats = st.stats with { shared_drops_elided = st.stats.shared_drops_elided + 1 } };
+    (st1, true, emit_act(#dropSharedBranchless, vid, false, 0))
+  }
+}
+
+/// Returns `true` iff [op] targets a scalar-pair value whose RC operations are elided.
+local is_scalar_pair_rc_op(ctx: UmpElideCtx, op: RcOp) -> bool = match op {
+  #dup(v) -> ctx.scalar_pair_vids.contains(v),
+  #drop(v) -> ctx.scalar_pair_vids.contains(v),
+  #dropResidual(agg, _) -> ctx.scalar_pair_vids.contains(agg),
+  #tryReuse(from, _) -> ctx.scalar_pair_vids.contains(from),
+  #restitute(v, _, _) -> ctx.scalar_pair_vids.contains(v),
+  #dismantleTake(agg, _, _, _) -> ctx.scalar_pair_vids.contains(agg),
+};
+
+/// Dispatches a single `RcOp` at [orig_idx], returning `(next_state, next_actions)`.
+local step_rc_op_ump(
+  cur: UmpLowerState,
+  acts: [UmpEmitAction],
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  rid: RegionId,
+  op: RcOp,
+  orig_idx: int,
+  active_reuse: #none | #some(ValueId),
+  masks: UmpDropMasks,
+) -> (UmpLowerState, [UmpEmitAction]) = if is_scalar_pair_rc_op(ctx, op) { (cur, acts) } else {
+  match op {
+    #dup(v) -> (cur, acts.push(emit_act(#incRc, v, false, 0))),
+    #drop(v) -> if ctx.borrowed_tuple_gets.contains(v) || ctx.suppressed_drops.contains(v) {
+      (cur, acts)
+    } else {
+      (cur1, hit, act) = emit_ump_drop_if_eligible(cur, zir, ctx, rid, v, orig_idx, masks);
+      (cur1, acts.push(if hit then act else emit_act(#guardedDrop, v, false, rid)))
+    },
+    #dropResidual(agg, _) -> (cur, acts.push(emit_act(#unconditionalDecRc, agg, false, 0))),
+    #tryReuse(from, _) -> {
+      skip_reuse = match active_reuse { #some(ar) -> ar == from, #none -> false };
+      (cur, if skip_reuse then acts else acts.push(emit_act(#unconditionalDecRc, from, false, 0)))
+    },
+    #restitute(_, _, _) -> (cur, acts),
+    #dismantleTake(_, _, _, _) -> (cur, acts),
+  }
+};
+
+/// Emits [ops] with ping-pong drop suppression and UMP-1B drop elision, preserving original bit indices.
+emit_rc_ops_ump(
+  st: UmpLowerState,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  rid: RegionId,
+  ops: [RcOp],
+  active_reuse: #none | #some(ValueId),
+  masks: UmpDropMasks,
+) -> (UmpLowerState, [UmpEmitAction]) {
+  res = loop orig_idx {
+    initial .cur = st;
+    initial .acts: [UmpEmitAction] = [];
+    while orig_idx < ops.len;
+    (next_cur, next_acts) = match ops[orig_idx] {
+      #outOfBounds -> (cur, acts),
+      op -> step_rc_op_ump(cur, acts, zir, ctx, rid, op, orig_idx, active_reuse, masks),
+    };
+    cur' = next_cur;
+    acts' = next_acts;
+  };
+  (res.cur, res.acts)
+}

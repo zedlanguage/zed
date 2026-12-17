@@ -1,0 +1,410 @@
+//! Pure-Zed Parity Test Suite for `codegen.ssa_ump_elide` and `driver.middle_end.ump_rc_spec_pass`.
+
+import codegen.ssa_ump_elide.{
+  UmpDropMasks,
+  UmpEmitAction,
+  can_elide_cow,
+  can_elide_dismantle,
+  emit_rc_ops_ump,
+  emit_ump_drop_if_eligible,
+  lower_cow_guard_ump,
+  restitute_guard_key,
+  ump_clear_func,
+  ump_elide_ctx_empty,
+  ump_is_stack_excluded,
+  ump_lower_state_build,
+  ump_mark_func_stack_resident,
+  ump_node_masks,
+  ump_region_masks,
+};
+
+import driver.middle_end.ump_rc_spec_pass.{
+  UmpRcSpecCandidate,
+  certify_ump_memory_plan,
+  run_ump_rc_spec_pass,
+  verify_ump_memory_plan_cert,
+};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import verify.memory_plan_check.{build_memory_plan_cert};
+
+import verify.rc_spec_check.{RcSpecCloneEntry, build_rc_spec_cert};
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+import zir.memory_plan.{
+  NodeElisionPlan,
+  RegionElisionPlan,
+  StaticMemoryPlan,
+  StaticMemoryPlanStats,
+  node_elision_plan_empty,
+  region_elision_plan_empty,
+};
+
+import zir.rc_model.{RcOp, module_rc_plan_empty};
+
+local VID_ZERO = 0;
+
+local VID_ONE = 1;
+
+local VID_TWO = 2;
+
+local VID_THREE = 3;
+
+local VID_FOUR = 4;
+
+local VID_FIVE = 5;
+
+local VID_SIX = 6;
+
+local DEPTH_CAP = 8;
+
+local DEEP_CHAIN_LEN = 11;
+
+local VID_DEEP_END = 10;
+
+/// Zeroed `StaticMemoryPlanStats` fixture.
+local zero_plan_stats() -> StaticMemoryPlanStats = StaticMemoryPlanStats(
+  unique_values: 0,
+  known_shared_values: 0,
+  borrowed_values: 0,
+  stack_local_values: 0,
+  elided_cow_checks: 0,
+  unconditional_reuses: 0,
+  unconditional_dismantles: 0,
+  unique_drops: 0,
+  shared_drops: 0,
+);
+
+/// Builds a 1-node / 1-region `StaticMemoryPlan` fixture.
+local sample_plan(cow: bool, dis: bool, u_mask: int, s_mask: int) -> StaticMemoryPlan = StaticMemoryPlan(
+  value_card: [],
+  value_placement: [],
+  node_elisions: [
+    NodeElisionPlan(
+      elide_cow_check: cow,
+      unconditional_reuse: false,
+      unconditional_dismantle: dis,
+      unique_pre_drop_mask: u_mask,
+      unique_post_drop_mask: u_mask,
+      shared_pre_drop_mask: s_mask,
+      shared_post_drop_mask: s_mask,
+    ),
+  ],
+  region_elisions: [
+    RegionElisionPlan(
+      unique_entry_drop_mask: u_mask,
+      unique_exit_drop_mask: u_mask,
+      shared_entry_drop_mask: s_mask,
+      shared_exit_drop_mask: s_mask,
+    ),
+  ],
+  func_return_cards: [],
+  func_param_seeds: [],
+  stats: zero_plan_stats(),
+);
+
+/// Encodes `act` into a deterministic integer tag `kind_code * 100 + vid`.
+local encode_act(act: UmpEmitAction) -> int {
+  code = match act.kind {
+    #elideCow -> if act.flag then 11 else 10,
+    #dynamicCow -> 20,
+    #elideDismantle -> if act.flag then 31 else 30,
+    #dynamicDismantle -> 40,
+    #dropUnique -> 50,
+    #dropSharedBranchless -> 60,
+    #guardedDrop -> 70,
+    #incRc -> 80,
+    #unconditionalDecRc -> 90,
+    #noop -> 0,
+  };
+  code * 100 + act.vid
+}
+
+/// Encodes `acts[idx]` safely, returning `-1` on `#outOfBounds`.
+local encode_act_at(acts: [UmpEmitAction], idx: int) -> int = match acts[idx] {
+  #outOfBounds -> -1,
+  act -> encode_act(act),
+};
+
+/// Builds a synthetic `ZirModule` exercising stack-origin propagation across all 5 control forms.
+local build_stack_prop_zir() -> ZirModule {
+  r0 = Region(kind: #function, params: [], nodes: [0, 1, 2, 3], results: []);
+  r1 = Region(kind: #thetaBody, params: [1], nodes: [], results: [6, 1]);
+  r2 = Region(kind: #gammaBranch, params: [], nodes: [], results: [2]);
+  r3 = Region(kind: #elseBody, params: [], nodes: [], results: [3]);
+  r4 = Region(kind: #elseHandler, params: [], nodes: [], results: [6]);
+  r5 = Region(kind: #lambda, params: [4], nodes: [4], results: [5]);
+  z = IdSpan(start: 0, len: 0);
+  o1 = IdSpan(start: 0, len: 1);
+  n0 = Node(region: 0, kind: #lambda(0, 0, 1), inputs: z, outputs: o1);
+  n1 = Node(region: 0, kind: #theta(1), inputs: IdSpan(start: 1, len: 1), outputs: IdSpan(start: 2, len: 1));
+  n2 = Node(region: 0, kind: #gamma(o1), inputs: z, outputs: IdSpan(start: 3, len: 1));
+  n3 = Node(region: 0, kind: #elseHandle(3, o1, #none), inputs: z, outputs: IdSpan(start: 4, len: 1));
+  n4 = Node(region: 5, kind: #loadParam(0), inputs: z, outputs: IdSpan(start: 5, len: 1));
+  vals = [
+    ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+    ValueDef(region: 1, origin: #regionParam(1, 0), name: #none),
+    ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+    ValueDef(region: 0, origin: #nodeOutput(2, 0), name: #none),
+    ValueDef(region: 0, origin: #nodeOutput(3, 0), name: #none),
+    ValueDef(region: 5, origin: #nodeOutput(4, 0), name: #none),
+    ValueDef(region: 4, origin: #regionParam(4, 0), name: #none),
+  ];
+  zir_module_new() with {
+    regions = [r0, r1, r2, r3, r4, r5],
+    nodes = [n0, n1, n2, n3, n4],
+    values = vals,
+    value_pool = [0, 0, 2, 3, 4, 5],
+    region_pool = [2],
+    else_arm_pool = [ElseArm(atom: SymId(raw: 0), handler: 4)],
+  }
+}
+
+/// Builds a chain of `DEEP_CHAIN_LEN` nested `LoadParam` hops to verify `STACK_ORIGIN_MAX_DEPTH = 8`.
+local build_deep_load_param_chain() -> ZirModule {
+  z = IdSpan(start: 0, len: 0);
+  regions = loop i {
+    initial .acc: [Region] = [];
+    while i < DEEP_CHAIN_LEN;
+    acc' = acc.push(Region(kind: #function, params: [if i == 0 then 0 else i - 1], nodes: [i], results: []));
+  }.acc;
+  nodes = loop i {
+    initial .acc: [Node] = [];
+    while i < DEEP_CHAIN_LEN;
+    acc' = acc.push(Node(region: i, kind: #loadParam(0), inputs: z, outputs: z));
+  }.acc;
+  values = loop i {
+    initial .acc: [ValueDef] = [];
+    while i < DEEP_CHAIN_LEN;
+    orig = if i == 0 then #regionParam(0, 0) else #nodeOutput(i, 0);
+    acc' = acc.push(ValueDef(region: i, origin: orig, name: #none));
+  }.acc;
+  zir_module_new() with { regions = regions, nodes = nodes, values = values }
+}
+
+/// Tests CoW/dismantle/unique-drop/shared-drop elision, `emit_rc_ops_ump`, and fail-closed exclusions.
+test_ump_elision_and_fail_closed_exclusions() -> bool {
+  zir = zir_module_new();
+  plan = sample_plan(true, true, 1, 2);
+  st0 = ump_lower_state_build(zir, #some(plan), Set(), true);
+  ctx0 = ump_elide_ctx_empty();
+  nm = ump_node_masks(st0, 0, false);
+  rm = ump_region_masks(st0, 0, true);
+  (st1, act_cow) = lower_cow_guard_ump(st0, zir, ctx0, #some(0), VID_ZERO, false);
+  (st2, act_dis) = lower_cow_guard_ump(st1, zir, ctx0, #some(0), VID_ZERO, true);
+  cow_ok = can_elide_cow(st0, zir, ctx0, #some(0), #some(VID_ZERO))
+    && can_elide_dismantle(st0, zir, ctx0, #some(0), #some(VID_ZERO))
+    && encode_act(act_cow) == 1100
+    && encode_act(act_dis) == 3100
+    && st2.stats.cow_checks_elided == 1
+    && st2.stats.dismantle_checks_elided == 1
+    && nm.unique == 1
+    && nm.shared == 2
+    && rm.unique == 1
+    && rm.shared == 2;
+  ctx_ct = ctx0 with { ct_vids = Set().insert(VID_ZERO) };
+  ctx_atom = ctx0 with { atomic_vids = Set().insert(VID_ZERO) };
+  ctx_rest = ctx0 with {
+    restitute_enabled = true,
+    restitute_guarded = Set().insert(restitute_guard_key(0, 0)),
+  };
+  ctx_nw = ctx0 with { non_word_vids = Set().insert(VID_ZERO) };
+  (_, ct_hit, _) = emit_ump_drop_if_eligible(st2, zir, ctx_ct, 0, VID_ZERO, 0, nm);
+  (_, at_hit, _) = emit_ump_drop_if_eligible(st2, zir, ctx_atom, 0, VID_ZERO, 0, nm);
+  (_, rs_hit, _) = emit_ump_drop_if_eligible(st2, zir, ctx_rest, 0, VID_ZERO, 0, nm);
+  (_, nw_hit, _) = emit_ump_drop_if_eligible(st2, zir, ctx_nw, 0, VID_ZERO, 0, nm);
+  excl_ok = !can_elide_cow(st2, zir, ctx_ct, #some(0), #some(VID_ZERO))
+    && !can_elide_dismantle(st2, zir, ctx_atom, #some(0), #some(VID_ZERO))
+    && !ct_hit
+    && !at_hit
+    && !rs_hit
+    && !nw_hit;
+  ops: [RcOp] = [#drop(VID_TWO), #drop(VID_ONE), #drop(VID_THREE), #tryReuse(VID_FOUR, 0), #dup(VID_FIVE)];
+  ctx_ops = ctx0 with { suppressed_drops = Set().insert(VID_TWO) };
+  (st3, acts) = emit_rc_ops_ump(
+    st2,
+    zir,
+    ctx_ops,
+    0,
+    ops,
+    #some(VID_FOUR),
+    UmpDropMasks(unique: 0, shared: 2),
+  );
+  ops_ok = acts.len == 3
+    && encode_act_at(acts, 0) == 6001
+    && encode_act_at(acts, 1) == 7003
+    && encode_act_at(acts, 2) == 8005
+    && st3.stats.shared_drops_elided == 1;
+  cow_ok && excl_ok && ops_ok
+}
+
+/// Tests stack-origin propagation across `Lambda`, `Theta`, `Gamma`, `ElseHandle`, `LoadParam`, and cap.
+test_stack_origin_propagation_and_depth_cap() -> bool {
+  zir = build_stack_prop_zir();
+  st0 = ump_lower_state_build(zir, #none, Set().insert(0), false);
+  prop_ok = ump_is_stack_excluded(st0, zir, Set(), VID_ZERO)
+    && ump_is_stack_excluded(st0, zir, Set(), VID_ONE)
+    && ump_is_stack_excluded(st0, zir, Set(), VID_TWO)
+    && ump_is_stack_excluded(st0, zir, Set(), VID_THREE)
+    && ump_is_stack_excluded(st0, zir, Set(), VID_FOUR)
+    && ump_is_stack_excluded(st0, zir, Set(), VID_FIVE)
+    && !ump_is_stack_excluded(st0, zir, Set(), VID_SIX);
+  st1 = ump_mark_func_stack_resident(st0, VID_SIX);
+  mark_ok = ump_is_stack_excluded(st1, zir, Set(), VID_SIX)
+    && !ump_is_stack_excluded(ump_clear_func(st1), zir, Set(), VID_SIX);
+  deep = build_deep_load_param_chain();
+  st_deep = ump_mark_func_stack_resident(ump_lower_state_build(deep, #none, Set(), false), 0);
+  depth_ok = ump_is_stack_excluded(st_deep, deep, Set(), DEPTH_CAP)
+    && !ump_is_stack_excluded(st_deep, deep, Set(), VID_DEEP_END);
+  prop_ok && mark_ok && depth_ok
+}
+
+/// Builds a minimal valid 1-function `ZirModule` and `StaticMemoryPlan` for `ump_rc_spec_pass` tests.
+local build_valid_ump_fixture() -> (ZirModule, StringInterner, StaticMemoryPlan) {
+  (intr, sym_main) = interner_intern(interner_new(), "main");
+  sp = span_synthetic();
+  r0 = Region(kind: #function, params: [], nodes: [0], results: [0]);
+  n0 = Node(
+    region: 0,
+    kind: #constVal(0),
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 1),
+  );
+  v0 = ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none);
+  f0 = FuncDef(name: sym_main, body: 0, exported: true, span: sp);
+  m = zir_module_new() with {
+    regions = [r0],
+    nodes = [n0],
+    values = [v0],
+    value_pool = [0],
+    consts = [#int(42)],
+    funcs = [f0],
+    entry = #some(0),
+    edge_facts = [edge_fact_typed(#int)],
+    node_spans = [sp],
+  };
+  plan = StaticMemoryPlan(
+    value_card: [#scalar],
+    value_placement: [#register],
+    node_elisions: [node_elision_plan_empty()],
+    region_elisions: [region_elision_plan_empty()],
+    func_return_cards: [[#scalar]],
+    func_param_seeds: [[]],
+    stats: zero_plan_stats(),
+  );
+  (m, intr, plan)
+}
+
+/// Tests `ump_rc_spec_pass` `@fuel`/`@cryptosafe` isolation, valid acceptance, and DDG re-emission.
+test_ump_rc_spec_pass_isolation_and_accept() -> bool {
+  (m0, intr, plan_ok) = build_valid_ump_fixture();
+  rc0 = module_rc_plan_empty();
+  empty_clones: [RcSpecCloneEntry] = [];
+  match build_rc_spec_cert(m0, m0, intr, empty_clones) {
+    #err(_) -> false,
+    #ok(cert_ok) -> {
+      cand = UmpRcSpecCandidate(
+        module: m0,
+        cert: cert_ok,
+        functions_specialized: 1,
+        proved_seeds: [[]],
+        candidate_plan: plan_ok,
+        truth_plan: plan_ok,
+        cert_grade: #proved,
+        plan_grade: #proved,
+      );
+      fuel_skip = match run_ump_rc_spec_pass(m0, rc0, intr, false, cand) {
+        #ok(o) -> !o.changed && o.clones_emitted == 0,
+        #err(_) -> false,
+      };
+      crypto_skip = match run_ump_rc_spec_pass(m0 with { cryptosafe_funcs = [0] }, rc0, intr, true, cand) {
+        #ok(o) -> !o.changed && o.clones_emitted == 0,
+        #err(_) -> false,
+      };
+      ok_accept = match run_ump_rc_spec_pass(m0, rc0, intr, true, cand) {
+        #ok(o) -> o.changed && o.clones_emitted == 1,
+        #err(_) -> false,
+      };
+      m_ddg = m0 with {
+        ddg_ranks = [
+          ValueDdgRank(
+            value: 0,
+            source: #none,
+            edge_rank: #tier1Static,
+            version_rank: VersionRank(epoch: 0, step: 0),
+          ),
+        ],
+      };
+      ddg_ok = match build_rc_spec_cert(m_ddg, m0, intr, empty_clones) {
+        #err(_) -> false,
+        #ok(cert_ddg) -> match run_ump_rc_spec_pass(m_ddg, rc0, intr, true, cand with { cert = cert_ddg }) {
+          #ok(o) -> o.changed && o.module.ddg_ranks.len > 0,
+          #err(_) -> false,
+        },
+      };
+      fuel_skip && crypto_skip && ok_accept && ddg_ok
+    },
+  }
+}
+
+/// Tests fail-closed certificate tamper & non-`#proved` grade rejection in `ump_rc_spec_pass`.
+test_ump_rc_spec_pass_fail_closed_rejects() -> bool {
+  (m0, intr, plan_ok) = build_valid_ump_fixture();
+  rc0 = module_rc_plan_empty();
+  empty_clones: [RcSpecCloneEntry] = [];
+  match build_rc_spec_cert(m0, m0, intr, empty_clones) {
+    #err(_) -> false,
+    #ok(cert_ok) -> {
+      cand = UmpRcSpecCandidate(
+        module: m0,
+        cert: cert_ok,
+        functions_specialized: 1,
+        proved_seeds: [[]],
+        candidate_plan: plan_ok,
+        truth_plan: plan_ok,
+        cert_grade: #proved,
+        plan_grade: #proved,
+      );
+      bad_cert = cert_ok with { cert_digest = Digest(bytes: [0]) };
+      tamper_rej = match run_ump_rc_spec_pass(m0, rc0, intr, true, cand with { cert = bad_cert }) {
+        #err(_) -> true,
+        #ok(_) -> false,
+      };
+      grade_rej = match run_ump_rc_spec_pass(m0, rc0, intr, true, cand with { cert_grade = #checked }) {
+        #err(_) -> true,
+        #ok(_) -> false,
+      };
+      plan_grade_rej = match certify_ump_memory_plan(m0, intr, plan_ok, plan_ok, #assumed) {
+        #err(_) -> true,
+        #ok -> false,
+      };
+      mp_tamper = match build_memory_plan_cert(m0, intr, plan_ok) {
+        #err(_) -> false,
+        #ok(mp) -> match verify_ump_memory_plan_cert(
+          m0,
+          intr,
+          plan_ok,
+          plan_ok,
+          mp with { plan_digest = Digest(bytes: [0]) },
+          #proved,
+        ) {
+          #err(_) -> true,
+          #ok -> false,
+        },
+      };
+      tamper_rej && grade_rej && plan_grade_rej && mp_tamper
+    },
+  }
+}

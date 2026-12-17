@@ -50,6 +50,8 @@ import codegen.ssa_theta_fast_loop.{ThetaFastLoopSpec, can_version_theta_fast_lo
 
 import codegen.ssa_theta_thread.{resolve_sm_thread_target};
 
+import codegen.ssa_ump_elide.{ump_drop_masks_zero, ump_elision_stats_zero};
+
 import codegen.wasm.closure.{wasm_closure_env_bytes};
 
 import codegen.wavefront_affine.{DEFAULT_AFFINE_WAVE_TILE};
@@ -147,4 +149,6 @@ delta_sync_ext_smoke() -> bool = jit_entry6_arity() == 6
   )
   && wave_body_op_is_assoc_comm(#min)
   && wave_family_ring_bytes(WaveFamilyIrLayout(row_stride: 32, ring_slots: 2, elem_bytes: 8)) == 512
-  && tile_is_strictly_interior(TileBounds2d(r0: 1, r1: 16, c0: 1, c1: 16, rows: 32, cols: 32));
+  && tile_is_strictly_interior(TileBounds2d(r0: 1, r1: 16, c0: 1, c1: 16, rows: 32, cols: 32))
+  && ump_drop_masks_zero().unique == 0
+  && ump_elision_stats_zero().cow_checks_elided == 0;
