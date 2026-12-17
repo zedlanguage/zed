@@ -4,29 +4,7 @@
 
 import lower.{lower_zir_module};
 
-import lower_ir.{
-  TY_GC_ARR_I64,
-  TY_GC_PAIR,
-  ZIR_BR_TABLE,
-  ZIR_ELSE,
-  ZIR_END,
-  ZIR_F64_CANON_NAN,
-  ZIR_GC_STRUCT_GET,
-  ZIR_GC_STRUCT_NEW,
-  ZIR_I64_ADD,
-  ZIR_I64_CONST,
-  ZIR_I64_DIV_S,
-  ZIR_IF,
-  ZIR_LOCAL_GET,
-  ZirFunc,
-  ZirModule,
-  zb_finish,
-  zb_new,
-  zb_op,
-  zb_op1,
-  zb_op2,
-  zb_push_code,
-};
+import lower_ir.{TY_GC, ZIR_OP, ZirFunc, ZirModule, zb_finish, zb_new, zb_op, zb_op1, zb_op2, zb_push_code};
 
 import sections.{VAL_F64, VAL_I32, VAL_I64, validate_core_module};
 
@@ -62,16 +40,16 @@ local build_pair_arr_gc_fn() -> ZirFunc {
       ++ "0 58 0 4 4 4 1",
   );
   b = b0
-    .zb_op2(ZIR_GC_STRUCT_GET, 0, 0)
-    .zb_op(ZIR_I64_ADD)
-    .zb_op1(ZIR_LOCAL_GET, 1)
-    .zb_op2(ZIR_GC_STRUCT_GET, 0, 1)
-    .zb_op(ZIR_I64_ADD);
+    .zb_op2(ZIR_OP[#gcStructGet], 0, 0)
+    .zb_op(ZIR_OP[#i64Add])
+    .zb_op1(ZIR_OP[#localGet], 1)
+    .zb_op2(ZIR_OP[#gcStructGet], 0, 1)
+    .zb_op(ZIR_OP[#i64Add]);
   zb_finish(
     "pair_arr_sum",
     [VAL_I64()],
     VAL_I64(),
-    [TY_GC_PAIR, TY_GC_ARR_I64, VAL_I32(), VAL_I64(), VAL_I32()],
+    [TY_GC[#pair], TY_GC[#arrI64], VAL_I32(), VAL_I64(), VAL_I32()],
     b,
   )
 }
@@ -106,7 +84,7 @@ emit_lower_dual_struct_array_module(use_gc: bool) -> [int] {
 /// Lowers a dense `br_table` switch (`switch_dense(k: i32) -> i64`) mapping `0..=3` to `[10, 20, 30, 40]` and
 /// all other keys to `99`.
 emit_lower_br_table_module() -> [int] {
-  b0 = zb_push_code(zb_new(), "54 64 54 64 54 64 54 64 54 64 4 0").zb_op2(ZIR_BR_TABLE, 0, 4);
+  b0 = zb_push_code(zb_new(), "54 64 54 64 54 64 54 64 54 64 4 0").zb_op2(ZIR_OP[#brTable], 0, 4);
   b = zb_push_code(b0, "58 0 2 10 62 0 58 0 2 20 62 0 58 0 2 30 62 0 58 0 2 40 62 0 58 0 2 99");
   f = zb_finish("switch_dense", [VAL_I32()], VAL_I64(), [], b);
   m = ZirModule(
@@ -139,7 +117,7 @@ emit_lower_cryptosafe_select_module() -> [int] {
 emit_lower_f64_module() -> [int] {
   b0 = zb_push_code(zb_new(), "4 0 4 0 45 0 4 1 4 1 45 0 43 0 47 0 52 0");
   f0 = zb_finish("hypot_trunc", [VAL_F64(), VAL_F64()], VAL_I64(), [], b0);
-  f1 = zb_finish("canon_nan", [VAL_F64()], VAL_F64(), [], zb_new().zb_op1(ZIR_F64_CANON_NAN, 0));
+  f1 = zb_finish("canon_nan", [VAL_F64()], VAL_F64(), [], zb_new().zb_op1(ZIR_OP[#f64CanonNan], 0));
   m = ZirModule(
     funcs: [f0, f1],
     use_gc: false,
@@ -211,12 +189,12 @@ lower_self_check() -> int {
   fp = emit_lower_f64_module();
   st = emit_lower_str_text_module();
   bad_if_b = zb_new()
-    .zb_op1(ZIR_LOCAL_GET, 0)
-    .zb_op2(ZIR_IF, VAL_I64(), 1)
-    .zb_op1(ZIR_I64_CONST, 1)
-    .zb_op(ZIR_ELSE)
-    .zb_op1(ZIR_I64_CONST, 2)
-    .zb_op(ZIR_END);
+    .zb_op1(ZIR_OP[#localGet], 0)
+    .zb_op2(ZIR_OP[#if], VAL_I64(), 1)
+    .zb_op1(ZIR_OP[#i64Const], 1)
+    .zb_op(ZIR_OP[#else])
+    .zb_op1(ZIR_OP[#i64Const], 2)
+    .zb_op(ZIR_OP[#end]);
   bad_if = ZirModule(
     funcs: [zb_finish("bad", [VAL_I32()], VAL_I64(), [], bad_if_b)],
     use_gc: false,
@@ -226,7 +204,7 @@ lower_self_check() -> int {
     is_cryptosafe: true,
   );
   rej_if = match lower_zir_module(bad_if) { #cryptosafeViolation -> 1, _ -> 0 };
-  bad_div_b = zb_new().zb_op1(ZIR_LOCAL_GET, 0).zb_op1(ZIR_LOCAL_GET, 1).zb_op(ZIR_I64_DIV_S);
+  bad_div_b = zb_new().zb_op1(ZIR_OP[#localGet], 0).zb_op1(ZIR_OP[#localGet], 1).zb_op(ZIR_OP[#i64DivS]);
   bad_div = ZirModule(
     funcs: [zb_finish("bad", [VAL_I64(), VAL_I64()], VAL_I64(), [], bad_div_b)],
     use_gc: false,
@@ -237,7 +215,7 @@ lower_self_check() -> int {
   );
   rej_div = match lower_zir_module(bad_div) { #cryptosafeViolation -> 1, _ -> 0 };
   bad_gc = ZirModule(
-    funcs: [zb_finish("bad", [], VAL_I64(), [], zb_new().zb_op1(ZIR_GC_STRUCT_NEW, 0))],
+    funcs: [zb_finish("bad", [], VAL_I64(), [], zb_new().zb_op1(ZIR_OP[#gcStructNew], 0))],
     use_gc: false,
     mem_pages: 0,
     data_bytes: [],

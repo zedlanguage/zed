@@ -1,3 +1,5 @@
+import consts.{WASM_HDR};
+
 //! WASI Preview 2 Component Model binary wrapper (`0x00 0x61 0x73 0x6D 0x0D 0x00 0x01 0x00`),
 //! capability-scoped `wasi:cli/stdout`, `wasi:clocks/monotonic-clock`, and `wasi:random/random` interface
 //! imports with Canonical ABI `canon lower` / `canon lift` metadata, plus the standalone browser Zed0
@@ -267,9 +269,9 @@ local build_wasip2_import_prefix() -> [int] {
 emit_wasip2_component(granted_mask: int, is_cryptosafe: bool) -> [int]
   | #permissionDenied
   | #cryptosafeViolation {
-  if is_cryptosafe { #cryptosafeViolation } else if bitAnd(granted_mask, 7) != 7
+  if is_cryptosafe { #cryptosafeViolation } else if bitAnd(granted_mask, WASI_CAP_ALL) != WASI_CAP_ALL
     || granted_mask < 0
-    || granted_mask > 7 { #permissionDenied } else {
+    || granted_mask > WASI_CAP_ALL { #permissionDenied } else {
     prefix = build_wasip2_import_prefix();
     s1 = frame_component_section(1, build_wasip2_probe_core_module());
     ci_ns = append_bytes(
@@ -298,31 +300,24 @@ emit_wasip2_component(granted_mask: int, is_cryptosafe: bool) -> [int]
   }
 }
 
-local CM_SEC_MIN = 0;
+/// Bitmask granting all three WASI Preview 2 capabilities (`clock | random | stdout = 7`).
+local WASI_CAP_ALL = 7;
 
-local CM_SEC_CORE_MOD = 1;
+/// Component Model binary layer version byte (`0x0D = 13`).
+local COMP_LAYER = 0x0d;
 
-local CM_SEC_CANON = 8;
-
-local CM_SEC_MAX = 11;
-
-local CM_ERR_OK = 0;
-
-local CM_ERR_BAD_SEC = 1;
-
-local CM_ERR_TRUNC = 2;
-
-local CM_ERR_BAD_CORE = 3;
+/// Component Model binary section IDs.
+local CM_SEC = { #min -> 0, #coreMod -> 1, #canon -> 8, #max -> 11 };
 
 /// Validates a WebAssembly Component Model binary header, section framing, and embedded core modules.
 validate_component_binary(bytes: [int]) -> ComponentValidation | CompErr {
   n = bytes.len;
   hdr_ok = n >= 8
-    && get_byte(bytes, 0, -1) == 0
-    && get_byte(bytes, 1, -1) == 97
-    && get_byte(bytes, 2, -1) == 115
-    && get_byte(bytes, 3, -1) == 109
-    && get_byte(bytes, 4, -1) == 13
+    && get_byte(bytes, 0, -1) == WASM_HDR[#magic0]
+    && get_byte(bytes, 1, -1) == WASM_HDR[#magic1]
+    && get_byte(bytes, 2, -1) == WASM_HDR[#magic2]
+    && get_byte(bytes, 3, -1) == WASM_HDR[#magic3]
+    && get_byte(bytes, 4, -1) == COMP_LAYER
     && get_byte(bytes, 5, -1) == 0
     && get_byte(bytes, 6, -1) == 1
     && get_byte(bytes, 7, -1) == 0;
@@ -332,22 +327,22 @@ validate_component_binary(bytes: [int]) -> ComponentValidation | CompErr {
       initial .sec_cnt = 0;
       initial .core_cnt = 0;
       initial .canon_cnt = 0;
-      initial .err = CM_ERR_OK;
-      while pos < n && err == CM_ERR_OK;
+      initial .err: #cmBadCoreModule | #cmBadSection | #cmTruncated | #ok = #ok;
+      while pos < n && err == #ok;
       sid = get_byte(bytes, pos, -1);
-      if sid < CM_SEC_MIN || sid > CM_SEC_MAX {
-        err' = CM_ERR_BAD_SEC;
+      if sid < CM_SEC[#min] || sid > CM_SEC[#max] {
+        err' = #cmBadSection;
       } else {
         match decode_uleb32(bytes, pos + 1) {
           #lebDecodeError -> {
-            err' = CM_ERR_TRUNC;
+            err' = #cmTruncated;
           },
           ld -> {
             end_pos = ld.next_pos + ld.value;
             if end_pos > n {
-              err' = CM_ERR_TRUNC;
+              err' = #cmTruncated;
             } else {
-              if sid == CM_SEC_CORE_MOD {
+              if sid == CM_SEC[#coreMod] {
                 core_slice = loop k {
                   initial .sub: [int] = [];
                   while k < ld.value;
@@ -362,11 +357,11 @@ validate_component_binary(bytes: [int]) -> ComponentValidation | CompErr {
                   _ -> true,
                 };
                 if !c_ok {
-                  err' = CM_ERR_BAD_CORE;
+                  err' = #cmBadCoreModule;
                 } else {
                   core_cnt' = core_cnt + 1;
                 };
-              } else if sid == CM_SEC_CANON {
+              } else if sid == CM_SEC[#canon] {
                 canon_cnt' = canon_cnt + 1;
               };
               sec_cnt' = sec_cnt + 1;
@@ -376,9 +371,9 @@ validate_component_binary(bytes: [int]) -> ComponentValidation | CompErr {
         };
       };
     };
-    if st.err == CM_ERR_BAD_SEC { #cmBadSection } else if st.err == CM_ERR_TRUNC {
+    if st.err == #cmBadSection { #cmBadSection } else if st.err == #cmTruncated {
       #cmTruncated
-    } else if st.err == CM_ERR_BAD_CORE { #cmBadCoreModule } else {
+    } else if st.err == #cmBadCoreModule { #cmBadCoreModule } else {
       ComponentValidation(
         section_count: st.sec_cnt,
         core_module_count: st.core_cnt,

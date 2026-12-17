@@ -1,47 +1,8 @@
 //! Round-8 `@cryptosafe` constant-time exploit probe helpers for `zed/backend/wasm_full/` (`PortCaps = []`).
 
-import consts.{
-  WASM_ALIGN_4,
-  WASM_BLOCK_VOID,
-  WASM_MUT_CONST,
-  WASM_MUT_VAR,
-  WASM_OP_BLOCK,
-  WASM_OP_BR_IF,
-  WASM_OP_CALL,
-  WASM_OP_DROP,
-  WASM_OP_ELSE,
-  WASM_OP_END,
-  WASM_OP_F64_ADD,
-  WASM_OP_GLOBAL_GET,
-  WASM_OP_GLOBAL_SET,
-  WASM_OP_I32_CONST,
-  WASM_OP_I32_LOAD,
-  WASM_OP_I64_DIV_U,
-  WASM_OP_I64_REM_S,
-  WASM_OP_IF,
-  WASM_OP_LOCAL_GET,
-  WASM_OP_LOCAL_SET,
-  WASM_OP_LOCAL_TEE,
-  WASM_OP_LOOP,
-  WASM_OP_PREFIX_GC,
-  WASM_OP_PREFIX_MISC,
-  WASM_OP_SELECT,
-  WASM_PACKED_I8,
-  WASM_TY_ARRAY,
-  WASM_TY_FUNC,
-  WASM_TY_STRUCT,
-  WASM_VAL_ANYREF,
-  WASM_VAL_I32,
-};
+import consts.{WASM_ALIGN, WASM_FLAGS, WASM_OP, WASM_TY, WASM_VAL};
 
-import opcodes_ext.{
-  GC_OP_ARRAY_NEW_DEFAULT,
-  GC_OP_REF_CAST,
-  GC_OP_STRUCT_GET,
-  GC_OP_STRUCT_NEW,
-  MISC_OP_MEMORY_COPY,
-  MISC_OP_MEMORY_FILL,
-};
+import opcodes_ext.{GC_OP, MISC_OP};
 
 import leb128.{append_bytes};
 
@@ -85,28 +46,28 @@ local ct_rej(bytes: [int], mask: int) -> bool = match verify_wasm_module_ct(byte
 
 /// Probes 0..=2 of the low `@cryptosafe` bitmask (`if/else`, `if (result)`, `block+br_if`).
 local verify_r8_ct_lo_a() -> int {
-  lg = WASM_OP_LOCAL_GET;
-  ls = WASM_OP_LOCAL_SET;
-  ic = WASM_OP_I32_CONST;
-  ld = WASM_OP_I32_LOAD;
-  al = WASM_ALIGN_4;
-  en = WASM_OP_END;
+  lg = WASM_OP[#localGet];
+  ls = WASM_OP[#localSet];
+  ic = WASM_OP[#i32Const];
+  ld = WASM_OP[#i32Load];
+  al = WASM_ALIGN[#a4];
+  en = WASM_OP[#end];
   m0 = mk_ct_mod(
     [VAL_I32(), VAL_I32()],
     [VAL_I32()],
     [
       1,
       1,
-      WASM_VAL_I32,
+      WASM_VAL[#i32],
       lg,
       1,
-      WASM_OP_IF,
-      WASM_BLOCK_VOID,
+      WASM_OP[#if],
+      WASM_VAL[#blockVoid],
       lg,
       0,
       ls,
       2,
-      WASM_OP_ELSE,
+      WASM_OP[#else],
       ic,
       0,
       ls,
@@ -125,14 +86,32 @@ local verify_r8_ct_lo_a() -> int {
   m1 = mk_ct_mod(
     [VAL_I32(), VAL_I32()],
     [VAL_I32()],
-    [0, lg, 1, WASM_OP_IF, WASM_VAL_I32, lg, 0, WASM_OP_ELSE, ic, 0, en, ld, al, 0, en],
+    [0, lg, 1, WASM_OP[#if], WASM_VAL[#i32], lg, 0, WASM_OP[#else], ic, 0, en, ld, al, 0, en],
     true,
     false,
   );
   m2 = mk_ct_mod(
     [VAL_I32(), VAL_I32()],
     [VAL_I32()],
-    [0, WASM_OP_BLOCK, WASM_VAL_I32, lg, 0, lg, 1, WASM_OP_BR_IF, 0, WASM_OP_DROP, ic, 0, en, ld, al, 0, en],
+    [
+      0,
+      WASM_OP[#block],
+      WASM_VAL[#i32],
+      lg,
+      0,
+      lg,
+      1,
+      WASM_OP[#brIf],
+      0,
+      WASM_OP[#drop],
+      ic,
+      0,
+      en,
+      ld,
+      al,
+      0,
+      en,
+    ],
     true,
     false,
   );
@@ -141,23 +120,23 @@ local verify_r8_ct_lo_a() -> int {
 
 /// Probes 3..=6 of the low `@cryptosafe` bitmask (`local.tee`, `select`, 2-hop loop, `call`+global).
 local verify_r8_ct_lo_b() -> int {
-  lg = WASM_OP_LOCAL_GET;
-  ls = WASM_OP_LOCAL_SET;
-  ic = WASM_OP_I32_CONST;
-  ld = WASM_OP_I32_LOAD;
-  al = WASM_ALIGN_4;
-  en = WASM_OP_END;
+  lg = WASM_OP[#localGet];
+  ls = WASM_OP[#localSet];
+  ic = WASM_OP[#i32Const];
+  ld = WASM_OP[#i32Load];
+  al = WASM_ALIGN[#a4];
+  en = WASM_OP[#end];
   m3 = mk_ct_mod(
     [VAL_I32()],
     [VAL_I32()],
-    [1, 1, WASM_VAL_I32, lg, 0, WASM_OP_LOCAL_TEE, 1, ld, al, 0, en],
+    [1, 1, WASM_VAL[#i32], lg, 0, WASM_OP[#localTee], 1, ld, al, 0, en],
     true,
     false,
   );
   m4 = mk_ct_mod(
     [VAL_I32()],
     [VAL_I32()],
-    [0, ic, 0, ic, 4, lg, 0, WASM_OP_SELECT, ld, al, 0, en],
+    [0, ic, 0, ic, 4, lg, 0, WASM_OP[#select], ld, al, 0, en],
     true,
     false,
   );
@@ -167,15 +146,15 @@ local verify_r8_ct_lo_b() -> int {
     [
       1,
       2,
-      WASM_VAL_I32,
-      WASM_OP_LOOP,
-      WASM_BLOCK_VOID,
+      WASM_VAL[#i32],
+      WASM_OP[#loop],
+      WASM_VAL[#blockVoid],
       lg,
       3,
       ld,
       al,
       0,
-      WASM_OP_DROP,
+      WASM_OP[#drop],
       lg,
       2,
       ls,
@@ -186,7 +165,7 @@ local verify_r8_ct_lo_b() -> int {
       2,
       lg,
       1,
-      WASM_OP_BR_IF,
+      WASM_OP[#brIf],
       0,
       en,
       en,
@@ -198,8 +177,10 @@ local verify_r8_ct_lo_b() -> int {
   c6_fn = emit_function_section([0, 0]);
   c6_me = emit_memory_section(1, 1);
   c6_gl = emit_global_section(1, encode_i32_global(true, 0));
-  c6_b0 = encode_code_body([0, lg, 0, WASM_OP_GLOBAL_SET, 0, ic, 0, en]);
-  c6_b1 = encode_code_body([0, lg, 0, WASM_OP_CALL, 0, WASM_OP_DROP, WASM_OP_GLOBAL_GET, 0, ld, al, 0, en]);
+  c6_b0 = encode_code_body([0, lg, 0, WASM_OP[#globalSet], 0, ic, 0, en]);
+  c6_b1 = encode_code_body(
+    [0, lg, 0, WASM_OP[#call], 0, WASM_OP[#drop], WASM_OP[#globalGet], 0, ld, al, 0, en],
+  );
   m6 = append_bytes(
     append_bytes(append_bytes(append_bytes(append_bytes(wasm_core_header(), c6_ty), c6_fn), c6_me), c6_gl),
     emit_code_section(2, append_bytes(c6_b0, c6_b1)),
@@ -218,20 +199,20 @@ verify_r8_ct_lo() -> int = verify_r8_ct_lo_a() + verify_r8_ct_lo_b();
 
 /// Probes 0..=3 of the high `@cryptosafe` bitmask (cross-fn global, `memory.fill`, `memory.copy`).
 local verify_r8_ct_hi_a() -> int {
-  lg = WASM_OP_LOCAL_GET;
-  ic = WASM_OP_I32_CONST;
-  ld = WASM_OP_I32_LOAD;
-  al = WASM_ALIGN_4;
-  en = WASM_OP_END;
-  mc = WASM_OP_PREFIX_MISC;
-  mf = MISC_OP_MEMORY_FILL;
-  mp = MISC_OP_MEMORY_COPY;
+  lg = WASM_OP[#localGet];
+  ic = WASM_OP[#i32Const];
+  ld = WASM_OP[#i32Load];
+  al = WASM_ALIGN[#a4];
+  en = WASM_OP[#end];
+  mc = WASM_OP[#prefixMisc];
+  mf = MISC_OP[#memoryFill];
+  mp = MISC_OP[#memoryCopy];
   c7_ty = emit_type_section(
     2,
     append_bytes(encode_func_type([VAL_I32()], []), encode_func_type([], [VAL_I32()])),
   );
-  c7_b0 = encode_code_body([0, lg, 0, WASM_OP_GLOBAL_SET, 0, en]);
-  c7_b1 = encode_code_body([0, WASM_OP_GLOBAL_GET, 0, ld, al, 0, en]);
+  c7_b0 = encode_code_body([0, lg, 0, WASM_OP[#globalSet], 0, en]);
+  c7_b1 = encode_code_body([0, WASM_OP[#globalGet], 0, ld, al, 0, en]);
   m7 = append_bytes(
     append_bytes(
       append_bytes(
@@ -258,14 +239,14 @@ local verify_r8_ct_hi_a() -> int {
       mc,
       mf,
       0,
-      WASM_OP_BLOCK,
-      WASM_BLOCK_VOID,
+      WASM_OP[#block],
+      WASM_VAL[#blockVoid],
       ic,
       0,
       ld,
       al,
       0,
-      WASM_OP_BR_IF,
+      WASM_OP[#brIf],
       0,
       en,
       en,
@@ -278,14 +259,17 @@ local verify_r8_ct_hi_a() -> int {
   m10c = mk_ct_mod([VAL_I32()], [], [0, ic, 16, ic, 0, lg, 0, mc, mp, 0, 0, en], true, false);
   pk_ty = emit_type_section(
     2,
-    append_bytes([WASM_TY_STRUCT, 1, WASM_PACKED_I8, WASM_MUT_CONST], encode_func_type([], [VAL_I32()])),
+    append_bytes(
+      [WASM_TY[#struct], 1, WASM_VAL[#packedI8], WASM_FLAGS[#mutConst]],
+      encode_func_type([], [VAL_I32()]),
+    ),
   );
   pk_mod = append_bytes(
     append_bytes(append_bytes(wasm_core_header(), pk_ty), emit_function_section([1])),
     emit_code_section(
       1,
       encode_code_body(
-        [0, ic, 5, WASM_OP_PREFIX_GC, GC_OP_STRUCT_NEW, 0, WASM_OP_PREFIX_GC, GC_OP_STRUCT_GET, 0, 0, en],
+        [0, ic, 5, WASM_OP[#prefixGc], GC_OP[#structNew], 0, WASM_OP[#prefixGc], GC_OP[#structGet], 0, 0, en],
       ),
     ),
   );
@@ -298,43 +282,46 @@ local verify_r8_ct_hi_a() -> int {
 /// Probes 4..=6 of the high `@cryptosafe` bitmask (WasmGC `array.new_default`/`ref.cast`, `f64`/`div`/`rem`,
 /// bulk demo).
 local verify_r8_ct_hi_b(bulk_demo: [int]) -> int {
-  lg = WASM_OP_LOCAL_GET;
-  en = WASM_OP_END;
-  gc = WASM_OP_PREFIX_GC;
+  lg = WASM_OP[#localGet];
+  en = WASM_OP[#end];
+  gc = WASM_OP[#prefixGc];
   g_ty = emit_type_section(
     2,
-    append_bytes([WASM_TY_ARRAY, WASM_VAL_I32, WASM_MUT_VAR], encode_func_type([VAL_I32()], [])),
+    append_bytes([WASM_TY[#array], WASM_VAL[#i32], WASM_FLAGS[#mutVar]], encode_func_type([VAL_I32()], [])),
   );
   m11 = append_bytes(
     append_bytes(append_bytes(wasm_core_header(), g_ty), emit_function_section([1])),
-    emit_code_section(1, encode_code_body([0, lg, 0, gc, GC_OP_ARRAY_NEW_DEFAULT, 0, WASM_OP_DROP, en])),
+    emit_code_section(1, encode_code_body([0, lg, 0, gc, GC_OP[#arrayNewDefault], 0, WASM_OP[#drop], en])),
   );
   g2_ty = emit_type_section(
     2,
-    append_bytes([WASM_TY_STRUCT, 1, WASM_VAL_I32, WASM_MUT_VAR], [WASM_TY_FUNC, 1, WASM_VAL_ANYREF, 0]),
+    append_bytes(
+      [WASM_TY[#struct], 1, WASM_VAL[#i32], WASM_FLAGS[#mutVar]],
+      [WASM_TY[#func], 1, WASM_VAL[#anyref], 0],
+    ),
   );
   m12 = append_bytes(
     append_bytes(append_bytes(wasm_core_header(), g2_ty), emit_function_section([1])),
-    emit_code_section(1, encode_code_body([0, lg, 0, gc, GC_OP_REF_CAST, 0, WASM_OP_DROP, en])),
+    emit_code_section(1, encode_code_body([0, lg, 0, gc, GC_OP[#refCast], 0, WASM_OP[#drop], en])),
   );
   m_f64 = mk_ct_mod(
     [VAL_F64(), VAL_F64()],
     [VAL_F64()],
-    [0, lg, 0, lg, 1, WASM_OP_F64_ADD, en],
+    [0, lg, 0, lg, 1, WASM_OP[#f64Add], en],
     false,
     false,
   );
   m_divu = mk_ct_mod(
     [VAL_I64(), VAL_I64()],
     [VAL_I64()],
-    [0, lg, 0, lg, 1, WASM_OP_I64_DIV_U, en],
+    [0, lg, 0, lg, 1, WASM_OP[#i64DivU], en],
     false,
     false,
   );
   m_rems = mk_ct_mod(
     [VAL_I64(), VAL_I64()],
     [VAL_I64()],
-    [0, lg, 0, lg, 1, WASM_OP_I64_REM_S, en],
+    [0, lg, 0, lg, 1, WASM_OP[#i64RemS], en],
     false,
     false,
   );

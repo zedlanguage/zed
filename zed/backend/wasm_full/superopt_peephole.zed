@@ -8,38 +8,24 @@
 //! - capability-gated SIMD128 emission (`#wasmSimdRequired` when disabled), while strictly preserving
 //!   `@cryptosafe` constant-time and stack-type invariants.
 
-import consts.{WASM_BLOCK_VOID};
+import consts.{WASM_VAL};
 
 import leb128.{get_byte};
 
-import lower_ir.{
-  ZIR_I64_ADD,
-  ZIR_I64_CONST,
-  ZIR_I64_MUL,
-  ZIR_I64_OR,
-  ZIR_I64_ROTL,
-  ZIR_I64_ROTR,
-  ZIR_I64_SHL,
-  ZIR_I64_SHR_S,
-  ZIR_I64_SHR_U,
-  ZIR_I64_SUB,
-  ZIR_I64_XOR,
-  ZIR_LOCAL_GET,
-  ZIR_LOCAL_SET,
-  ZIR_LOCAL_TEE,
-  ZirBuilder,
-  ZirFunc,
-  ZirModule,
-  zb_new,
-  zb_op,
-  zb_op1,
-  zb_op2,
-};
+import lower_ir.{ZIR_OP, ZirBuilder, ZirFunc, ZirModule, zb_new, zb_op, zb_op1, zb_op2};
 
 import simd128.{emit_simd_f64x2_arith_module};
 
 /// Returns `true` iff `(f.ops[i..i+7])` is a 64-bit rotate idiom on a single local, returning
-/// `(matched, is_rotl, local_idx, rot_k)`.
+/// `(matched, is_rotl, local_idx, rot_k)`. Bit width of WebAssembly `i64` values (`64`).
+local I64_BITS = 64;
+
+/// Shift exponents `k` for `(1 << k) + 1` strength-reduced `i64` multiplications.
+local MUL_ADD_SHIFT = { 3 -> 1, 5 -> 2, 9 -> 3, 17 -> 4, 33 -> 5 };
+
+/// Shift exponents `k` for `(1 << k) - 1` strength-reduced `i64` multiplications.
+local MUL_SUB_SHIFT = { 7 -> 3, 15 -> 4, 31 -> 5 };
+
 local match_zir_rotate(f: ZirFunc, i: int) -> (bool, bool, int, int) = if i + 7 > f.ops.len {
   (false, false, 0, 0)
 } else {
@@ -54,43 +40,53 @@ local match_zir_rotate(f: ZirFunc, i: int) -> (bool, bool, int, int) = if i + 7 
   k0 = get_byte(f.arg0, i + 1, 0);
   x1 = get_byte(f.arg0, i + 3, -2);
   k1 = get_byte(f.arg0, i + 4, 0);
-  same_loc = o0 == ZIR_LOCAL_GET && o3 == ZIR_LOCAL_GET && x0 == x1 && x0 >= 0;
-  consts_ok = o1 == ZIR_I64_CONST && o4 == ZIR_I64_CONST && k0 >= 1 && k0 <= 63 && k0 + k1 == 64;
-  if same_loc && consts_ok && o6 == ZIR_I64_OR {
-    if o2 == ZIR_I64_SHL && o5 == ZIR_I64_SHR_U { (true, true, x0, k0) } else if o2 == ZIR_I64_SHR_U
-      && o5 == ZIR_I64_SHL { (true, false, x0, k0) } else { (false, false, 0, 0) }
+  same_loc = o0 == ZIR_OP[#localGet] && o3 == ZIR_OP[#localGet] && x0 == x1 && x0 >= 0;
+  consts_ok = o1 == ZIR_OP[#i64Const]
+    && o4 == ZIR_OP[#i64Const]
+    && k0 >= 1
+    && k0 <= 63
+    && k0 + k1 == I64_BITS;
+  if same_loc && consts_ok && o6 == ZIR_OP[#i64Or] {
+    if o2 == ZIR_OP[#i64Shl] && o5 == ZIR_OP[#i64ShrU] { (true, true, x0, k0) } else if o2 == ZIR_OP[#i64ShrU]
+      && o5 == ZIR_OP[#i64Shl] { (true, false, x0, k0) } else { (false, false, 0, 0) }
   } else { (false, false, 0, 0) }
 };
 
 /// Appends Z3-proved shift-add / shift-sub `local_x * c` onto [b] for
 /// `c in {0, 1, 2, 3, 5, 7, 9, 15, 17, 31, 33}`.
 local emit_mul_const_peephole(b: ZirBuilder, local_x: int, c: int) -> (ZirBuilder, bool) = if c == 0 {
-  (zb_op1(b, ZIR_I64_CONST, 0), true)
-} else if c == 1 { (zb_op1(b, ZIR_LOCAL_GET, local_x), true) } else if c == 2 {
-  (zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, 1), ZIR_I64_SHL), true)
-} else if c == 3 || c == 5 || c == 9 || c == 17 || c == 33 {
-  k = if c == 3 then 1 else if c == 5 then 2 else if c == 9 then 3 else if c == 17 then 4 else 5;
-  b0 = zb_op1(b, ZIR_LOCAL_GET, local_x);
-  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, k), ZIR_I64_SHL);
-  (zb_op(b1, ZIR_I64_ADD), true)
-} else if c == 7 || c == 15 || c == 31 {
-  k = if c == 7 then 3 else if c == 15 then 4 else 5;
-  b0 = zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, k), ZIR_I64_SHL);
-  (zb_op(zb_op1(b0, ZIR_LOCAL_GET, local_x), ZIR_I64_SUB), true)
-} else { (b, false) };
+  (zb_op1(b, ZIR_OP[#i64Const], 0), true)
+} else if c == 1 { (zb_op1(b, ZIR_OP[#localGet], local_x), true) } else if c == 2 {
+  (zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Const], 1), ZIR_OP[#i64Shl]), true)
+} else {
+  match MUL_ADD_SHIFT[c] {
+    #notFound -> match MUL_SUB_SHIFT[c] {
+      #notFound -> (b, false),
+      k -> {
+        b0 = zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Const], k), ZIR_OP[#i64Shl]);
+        (zb_op(zb_op1(b0, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Sub]), true)
+      },
+    },
+    k -> {
+      b0 = zb_op1(b, ZIR_OP[#localGet], local_x);
+      b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Const], k), ZIR_OP[#i64Shl]);
+      (zb_op(b1, ZIR_OP[#i64Add]), true)
+    },
+  }
+};
 
 /// Returns `true` iff `(f.ops[i..i+2])` is a redundant `i64` algebraic identity (`+0`, `-0`, `|0`, `^0`,
 /// `<<0`, `>>s0`, `>>u0`, `*1`).
-local is_noop_const_alu(op0: int, a0: int, op1: int) -> bool = op0 == ZIR_I64_CONST
+local is_noop_const_alu(op0: int, a0: int, op1: int) -> bool = op0 == ZIR_OP[#i64Const]
   && (a0 == 0
-    && (op1 == ZIR_I64_ADD
-      || op1 == ZIR_I64_SUB
-      || op1 == ZIR_I64_OR
-      || op1 == ZIR_I64_XOR
-      || op1 == ZIR_I64_SHL
-      || op1 == ZIR_I64_SHR_S
-      || op1 == ZIR_I64_SHR_U)
-    || a0 == 1 && op1 == ZIR_I64_MUL);
+    && (op1 == ZIR_OP[#i64Add]
+      || op1 == ZIR_OP[#i64Sub]
+      || op1 == ZIR_OP[#i64Or]
+      || op1 == ZIR_OP[#i64Xor]
+      || op1 == ZIR_OP[#i64Shl]
+      || op1 == ZIR_OP[#i64ShrS]
+      || op1 == ZIR_OP[#i64ShrU])
+    || a0 == 1 && op1 == ZIR_OP[#i64Mul]);
 
 /// Runs the deterministic `$O(N)` superopt peephole pass on one validated [ZirFunc].
 ///
@@ -107,8 +103,8 @@ superopt_zir_func(f: ZirFunc) -> ZirFunc {
     while i < n;
     (rot_ok, is_rotl, rloc, rk) = match_zir_rotate(f, i);
     if rot_ok {
-      rop = if is_rotl then ZIR_I64_ROTL else ZIR_I64_ROTR;
-      b' = zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, rloc), ZIR_I64_CONST, rk), rop);
+      rop = if is_rotl then ZIR_OP[#i64Rotl] else ZIR_OP[#i64Rotr];
+      b' = zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], rloc), ZIR_OP[#i64Const], rk), rop);
       i' = i + 7;
     } else {
       o0 = get_byte(f.ops, i, -1);
@@ -117,7 +113,7 @@ superopt_zir_func(f: ZirFunc) -> ZirFunc {
       o1 = if i + 1 < n then get_byte(f.ops, i + 1, -1) else -1;
       a1 = if i + 1 < n then get_byte(f.arg0, i + 1, 0) else 0;
       o2 = if i + 2 < n then get_byte(f.ops, i + 2, -1) else -1;
-      if i + 3 <= n && o0 == ZIR_LOCAL_GET && o1 == ZIR_I64_CONST && o2 == ZIR_I64_MUL {
+      if i + 3 <= n && o0 == ZIR_OP[#localGet] && o1 == ZIR_OP[#i64Const] && o2 == ZIR_OP[#i64Mul] {
         (nb, mok) = emit_mul_const_peephole(b, a0, a1);
         if mok {
           b' = nb;
@@ -128,8 +124,8 @@ superopt_zir_func(f: ZirFunc) -> ZirFunc {
         };
       } else if i + 2 <= n && is_noop_const_alu(o0, a0, o1) {
         i' = i + 2;
-      } else if i + 2 <= n && o0 == ZIR_LOCAL_SET && o1 == ZIR_LOCAL_GET && a0 == a1 {
-        b' = zb_op1(b, ZIR_LOCAL_TEE, a0);
+      } else if i + 2 <= n && o0 == ZIR_OP[#localSet] && o1 == ZIR_OP[#localGet] && a0 == a1 {
+        b' = zb_op1(b, ZIR_OP[#localTee], a0);
         i' = i + 2;
       } else {
         b' = zb_op2(b, o0, a0, b0);
@@ -164,7 +160,7 @@ superopt_zir_module(m: ZirModule) -> ZirModule {
       else #outOfBounds -> ZirFunc(
         export_name: "",
         param_types: [],
-        ret_type: WASM_BLOCK_VOID,
+        ret_type: WASM_VAL[#blockVoid],
         local_types: [],
         ops: [],
         arg0: [],

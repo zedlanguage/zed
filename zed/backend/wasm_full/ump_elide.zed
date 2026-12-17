@@ -10,21 +10,7 @@
 //! - Strictly gated by `!in_crypto` (`@cryptosafe` functions emit zero elisions) with optional
 //!   `ZED_RT_ASSERT_UNIQUE` poison hook (`call $zed_rt_assert_unique`).
 
-import consts.{
-  WASM_OP_CALL,
-  WASM_OP_ELSE,
-  WASM_OP_END,
-  WASM_OP_I32_CONST,
-  WASM_OP_I64_CONST,
-  WASM_OP_I64_LOAD,
-  WASM_OP_I64_STORE,
-  WASM_OP_I64_SUB,
-  WASM_OP_IF,
-  WASM_OP_LOCAL_GET,
-  WASM_OP_LOCAL_SET,
-  WASM_OP_LOCAL_TEE,
-  WASM_VAL_I32,
-};
+import consts.{WASM_OP, WASM_VAL};
 
 import leb128.{get_byte, push_sleb_unchecked, push_uleb_unchecked};
 
@@ -32,32 +18,18 @@ import sections.{BLOCK_VOID};
 
 // --- 1. Imported Function Indices & Opcode Constants ---
 
-/// Imported Wasm function index for `env.zed_rt_drop_unique` (`0`).
-WASM_UMP_FN_DROP_UNIQUE = 0;
+/// Imported Wasm function indices for `env.zed_rt_*` Perceus helpers (`0..=5`).
+WASM_UMP_FN = {
+  #dropUnique -> 0,
+  #dropDynamic -> 1,
+  #cowClone -> 2,
+  #incRc -> 3,
+  #alloc -> 4,
+  #assertUnique -> 5,
+};
 
-/// Imported Wasm function index for `env.zed_rt_drop_dynamic` (`1`).
-WASM_UMP_FN_DROP_DYNAMIC = 1;
-
-/// Imported Wasm function index for `env.zed_rt_cow_clone` (`2`).
-WASM_UMP_FN_COW_CLONE = 2;
-
-/// Imported Wasm function index for `env.zed_rt_inc_rc` (`3`).
-WASM_UMP_FN_INC_RC = 3;
-
-/// Imported Wasm function index for `env.zed_rt_alloc` (`4`).
-WASM_UMP_FN_ALLOC = 4;
-
-/// Imported Wasm function index for `env.zed_rt_assert_unique` (`5`).
-WASM_UMP_FN_ASSERT_UNIQUE = 5;
-
-/// Core Wasm opcode `i64.eqz` (`0x50 = 80`).
-local WASM_OP_I64_EQZ = 80;
-
-/// Core Wasm opcode `i64.eq` (`0x51 = 81`).
-local WASM_OP_I64_EQ = 81;
-
-/// Core Wasm opcode `i64.ne` (`0x52 = 82`).
-local WASM_OP_I64_NE = 82;
+/// Bare `#atom` drop cardinality discriminant (`dynamic`, certified `unique`, or `knownShared`).
+type UmpDropKind = #dynamic | #shared | #unique;
 
 /// Natural alignment exponent (`log2(8) = 3`) for 64-bit `i64.load` / `i64.store`.
 local MEM_ALIGN_I64 = 3;
@@ -73,15 +45,6 @@ local RC_UNIQUE_ONE = 1;
 
 /// Maximum drop-mask slots supported per node/region (`62`).
 local MAX_DROP_MASK_SLOTS = 62;
-
-/// Drop cardinality tag: dynamic (`rc >= 1`, `0`).
-UMP_DROP_DYNAMIC = 0;
-
-/// Drop cardinality tag: certified `Unique` (`rc == 1`, `1`).
-UMP_DROP_UNIQUE = 1;
-
-/// Drop cardinality tag: certified `KnownShared` (`rc >= 2`, `2`).
-UMP_DROP_SHARED = 2;
 
 // --- 2. Certified Plan & Lowering Output Structures ---
 
@@ -148,15 +111,15 @@ local mask_has_bit(mask: int, idx: int) -> bool = idx >= 0
   && idx < MAX_DROP_MASK_SLOTS
   && bitAnd(mask, shl(1, idx)) != 0;
 
-/// Classifies drop slot [idx], failing closed to [UMP_DROP_DYNAMIC] when [in_crypto] is `true`.
+/// Classifies drop slot [idx], failing closed to [#dynamic] when [in_crypto] is `true`.
 local classify_drop_kind(
   unique_mask: int,
   shared_mask: int,
   idx: int,
   in_crypto: bool,
-) -> int = if in_crypto { UMP_DROP_DYNAMIC } else if mask_has_bit(unique_mask, idx) {
-  UMP_DROP_UNIQUE
-} else if mask_has_bit(shared_mask, idx) { UMP_DROP_SHARED } else { UMP_DROP_DYNAMIC };
+) -> UmpDropKind = if in_crypto { #dynamic } else if mask_has_bit(unique_mask, idx) {
+  #unique
+} else if mask_has_bit(shared_mask, idx) { #shared } else { #dynamic };
 
 /// Emits `op uleb(imm)` into [buf].
 local push_op_u(buf: [int], op: int, imm: int) -> [int] = push_uleb_unchecked(buf.push(op), imm);
@@ -168,16 +131,16 @@ local push_mem_i64(buf: [int], op: int, off: int) -> [int] = push_uleb_unchecked
 );
 
 /// Emits `i64.const val` into [buf].
-local push_i64_const(buf: [int], val: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP_I64_CONST), val);
+local push_i64_const(buf: [int], val: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP[#i64Const]), val);
 
 /// Emits `i32.const val` into [buf].
-local push_i32_const(buf: [int], val: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP_I32_CONST), val);
+local push_i32_const(buf: [int], val: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP[#i32Const]), val);
 
 /// Emits optional `ZED_RT_ASSERT_UNIQUE` poison hook (`local.get $ptr; call $zed_rt_assert_unique`).
 emit_wasm_assert_unique(o: UmpWasmOut, ptr_loc: int, poison_assert: bool) -> UmpWasmOut = if !poison_assert {
   o
 } else {
-  b1 = push_op_u(push_op_u(o.buf, WASM_OP_LOCAL_GET, ptr_loc), WASM_OP_CALL, WASM_UMP_FN_ASSERT_UNIQUE);
+  b1 = push_op_u(push_op_u(o.buf, WASM_OP[#localGet], ptr_loc), WASM_OP[#call], WASM_UMP_FN[#assertUnique]);
   o with { buf = b1, assert_unique_calls = o.assert_unique_calls + 1 }
 };
 
@@ -189,32 +152,32 @@ emit_wasm_drop(
   o: UmpWasmOut,
   ptr_loc: int,
   tmp_rc_loc: int,
-  drop_kind: int,
+  drop_kind: UmpDropKind,
   in_crypto: bool,
   poison_assert: bool,
 ) -> UmpWasmOut {
-  eff = if in_crypto then UMP_DROP_DYNAMIC else drop_kind;
-  if eff == UMP_DROP_UNIQUE {
+  eff = if in_crypto then #dynamic else drop_kind;
+  if eff == #unique {
     o0 = emit_wasm_assert_unique(o, ptr_loc, poison_assert);
-    b1 = push_op_u(push_op_u(o0.buf, WASM_OP_LOCAL_GET, ptr_loc), WASM_OP_CALL, WASM_UMP_FN_DROP_UNIQUE);
+    b1 = push_op_u(push_op_u(o0.buf, WASM_OP[#localGet], ptr_loc), WASM_OP[#call], WASM_UMP_FN[#dropUnique]);
     o0 with { buf = b1, unique_elisions = o0.unique_elisions + 1 }
-  } else if eff == UMP_DROP_SHARED {
-    b1 = push_op_u(push_op_u(o.buf, WASM_OP_LOCAL_GET, ptr_loc), WASM_OP_LOCAL_GET, ptr_loc);
-    b2 = push_i64_const(push_mem_i64(b1, WASM_OP_I64_LOAD, UMP_RC_HEADER_OFF), RC_STEP_ONE);
-    b3 = push_mem_i64(b2.push(WASM_OP_I64_SUB), WASM_OP_I64_STORE, UMP_RC_HEADER_OFF);
+  } else if eff == #shared {
+    b1 = push_op_u(push_op_u(o.buf, WASM_OP[#localGet], ptr_loc), WASM_OP[#localGet], ptr_loc);
+    b2 = push_i64_const(push_mem_i64(b1, WASM_OP[#i64Load], UMP_RC_HEADER_OFF), RC_STEP_ONE);
+    b3 = push_mem_i64(b2.push(WASM_OP[#i64Sub]), WASM_OP[#i64Store], UMP_RC_HEADER_OFF);
     o with { buf = b3, shared_elisions = o.shared_elisions + 1 }
   } else {
-    b1 = push_op_u(push_op_u(o.buf, WASM_OP_LOCAL_GET, ptr_loc), WASM_OP_LOCAL_GET, ptr_loc);
-    b2 = push_i64_const(push_mem_i64(b1, WASM_OP_I64_LOAD, UMP_RC_HEADER_OFF), RC_STEP_ONE);
-    b3 = push_op_u(b2.push(WASM_OP_I64_SUB), WASM_OP_LOCAL_TEE, tmp_rc_loc);
-    b4 = push_mem_i64(b3, WASM_OP_I64_STORE, UMP_RC_HEADER_OFF);
-    b5 = push_op_u(b4, WASM_OP_LOCAL_GET, tmp_rc_loc)
-      .push(WASM_OP_I64_EQZ)
-      .push(WASM_OP_IF)
+    b1 = push_op_u(push_op_u(o.buf, WASM_OP[#localGet], ptr_loc), WASM_OP[#localGet], ptr_loc);
+    b2 = push_i64_const(push_mem_i64(b1, WASM_OP[#i64Load], UMP_RC_HEADER_OFF), RC_STEP_ONE);
+    b3 = push_op_u(b2.push(WASM_OP[#i64Sub]), WASM_OP[#localTee], tmp_rc_loc);
+    b4 = push_mem_i64(b3, WASM_OP[#i64Store], UMP_RC_HEADER_OFF);
+    b5 = push_op_u(b4, WASM_OP[#localGet], tmp_rc_loc)
+      .push(WASM_OP[#i64Eqz])
+      .push(WASM_OP[#if])
       .push(BLOCK_VOID());
-    b6 = push_op_u(push_op_u(b5, WASM_OP_LOCAL_GET, ptr_loc), WASM_OP_CALL, WASM_UMP_FN_DROP_DYNAMIC);
+    b6 = push_op_u(push_op_u(b5, WASM_OP[#localGet], ptr_loc), WASM_OP[#call], WASM_UMP_FN[#dropDynamic]);
     o with {
-      buf = b6.push(WASM_OP_END),
+      buf = b6.push(WASM_OP[#end]),
       cmp_rc_count = o.cmp_rc_count + 1,
       branch_count = o.branch_count + 1,
     }
@@ -233,10 +196,10 @@ emit_wasm_cow_guard(
   o0 = emit_wasm_assert_unique(o, ptr_loc, poison_assert);
   o0 with { cow_elisions = o0.cow_elisions + 1 }
 } else {
-  b1 = push_mem_i64(push_op_u(o.buf, WASM_OP_LOCAL_GET, ptr_loc), WASM_OP_I64_LOAD, UMP_RC_HEADER_OFF);
-  b2 = push_i64_const(b1, RC_UNIQUE_ONE).push(WASM_OP_I64_NE).push(WASM_OP_IF).push(BLOCK_VOID());
-  b3 = push_op_u(push_op_u(b2, WASM_OP_LOCAL_GET, ptr_loc), WASM_OP_CALL, WASM_UMP_FN_COW_CLONE);
-  b4 = push_op_u(b3, WASM_OP_LOCAL_SET, ptr_loc).push(WASM_OP_END);
+  b1 = push_mem_i64(push_op_u(o.buf, WASM_OP[#localGet], ptr_loc), WASM_OP[#i64Load], UMP_RC_HEADER_OFF);
+  b2 = push_i64_const(b1, RC_UNIQUE_ONE).push(WASM_OP[#i64Ne]).push(WASM_OP[#if]).push(BLOCK_VOID());
+  b3 = push_op_u(push_op_u(b2, WASM_OP[#localGet], ptr_loc), WASM_OP[#call], WASM_UMP_FN[#cowClone]);
+  b4 = push_op_u(b3, WASM_OP[#localSet], ptr_loc).push(WASM_OP[#end]);
   o with { buf = b4, cmp_rc_count = o.cmp_rc_count + 1, branch_count = o.branch_count + 1 }
 };
 
@@ -252,16 +215,16 @@ emit_wasm_try_reuse(
 ) -> UmpWasmOut = if !in_crypto && plan.unconditional_reuse {
   o0 = emit_wasm_assert_unique(o, src_loc, poison_assert);
   b1 = if dst_loc == src_loc { o0.buf } else {
-    push_op_u(push_op_u(o0.buf, WASM_OP_LOCAL_GET, src_loc), WASM_OP_LOCAL_SET, dst_loc)
+    push_op_u(push_op_u(o0.buf, WASM_OP[#localGet], src_loc), WASM_OP[#localSet], dst_loc)
   };
   o0 with { buf = b1, reuse_elisions = o0.reuse_elisions + 1 }
 } else {
-  b1 = push_mem_i64(push_op_u(o.buf, WASM_OP_LOCAL_GET, src_loc), WASM_OP_I64_LOAD, UMP_RC_HEADER_OFF);
-  b2 = push_i64_const(b1, RC_UNIQUE_ONE).push(WASM_OP_I64_EQ).push(WASM_OP_IF).push(WASM_VAL_I32);
-  b3 = push_op_u(b2, WASM_OP_LOCAL_GET, src_loc).push(WASM_OP_ELSE);
-  b4 = push_op_u(push_op_u(b3, WASM_OP_LOCAL_GET, src_loc), WASM_OP_CALL, WASM_UMP_FN_DROP_DYNAMIC);
-  b5 = push_op_u(push_i32_const(b4, alloc_bytes), WASM_OP_CALL, WASM_UMP_FN_ALLOC).push(WASM_OP_END);
-  b6 = push_op_u(b5, WASM_OP_LOCAL_SET, dst_loc);
+  b1 = push_mem_i64(push_op_u(o.buf, WASM_OP[#localGet], src_loc), WASM_OP[#i64Load], UMP_RC_HEADER_OFF);
+  b2 = push_i64_const(b1, RC_UNIQUE_ONE).push(WASM_OP[#i64Eq]).push(WASM_OP[#if]).push(WASM_VAL[#i32]);
+  b3 = push_op_u(b2, WASM_OP[#localGet], src_loc).push(WASM_OP[#else]);
+  b4 = push_op_u(push_op_u(b3, WASM_OP[#localGet], src_loc), WASM_OP[#call], WASM_UMP_FN[#dropDynamic]);
+  b5 = push_op_u(push_i32_const(b4, alloc_bytes), WASM_OP[#call], WASM_UMP_FN[#alloc]).push(WASM_OP[#end]);
+  b6 = push_op_u(b5, WASM_OP[#localSet], dst_loc);
   o with { buf = b6, cmp_rc_count = o.cmp_rc_count + 1, branch_count = o.branch_count + 1 }
 };
 
@@ -277,21 +240,21 @@ emit_wasm_dismantle_take(
 ) -> UmpWasmOut = if !in_crypto && plan.unconditional_dismantle {
   o0 = emit_wasm_assert_unique(o, agg_loc, poison_assert);
   b1 = push_op_u(
-    push_mem_i64(push_op_u(o0.buf, WASM_OP_LOCAL_GET, agg_loc), WASM_OP_I64_LOAD, field_off),
-    WASM_OP_LOCAL_SET,
+    push_mem_i64(push_op_u(o0.buf, WASM_OP[#localGet], agg_loc), WASM_OP[#i64Load], field_off),
+    WASM_OP[#localSet],
     dst_loc,
   );
   o0 with { buf = b1, dismantle_elisions = o0.dismantle_elisions + 1 }
 } else {
   b1 = push_op_u(
-    push_mem_i64(push_op_u(o.buf, WASM_OP_LOCAL_GET, agg_loc), WASM_OP_I64_LOAD, field_off),
-    WASM_OP_LOCAL_SET,
+    push_mem_i64(push_op_u(o.buf, WASM_OP[#localGet], agg_loc), WASM_OP[#i64Load], field_off),
+    WASM_OP[#localSet],
     dst_loc,
   );
-  b2 = push_mem_i64(push_op_u(b1, WASM_OP_LOCAL_GET, agg_loc), WASM_OP_I64_LOAD, UMP_RC_HEADER_OFF);
-  b3 = push_i64_const(b2, RC_UNIQUE_ONE).push(WASM_OP_I64_NE).push(WASM_OP_IF).push(BLOCK_VOID());
-  b4 = push_op_u(push_op_u(b3, WASM_OP_LOCAL_GET, dst_loc), WASM_OP_CALL, WASM_UMP_FN_INC_RC).push(
-    WASM_OP_END,
+  b2 = push_mem_i64(push_op_u(b1, WASM_OP[#localGet], agg_loc), WASM_OP[#i64Load], UMP_RC_HEADER_OFF);
+  b3 = push_i64_const(b2, RC_UNIQUE_ONE).push(WASM_OP[#i64Ne]).push(WASM_OP[#if]).push(BLOCK_VOID());
+  b4 = push_op_u(push_op_u(b3, WASM_OP[#localGet], dst_loc), WASM_OP[#call], WASM_UMP_FN[#incRc]).push(
+    WASM_OP[#end],
   );
   o with { buf = b4, cmp_rc_count = o.cmp_rc_count + 1, branch_count = o.branch_count + 1 }
 };

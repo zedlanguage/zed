@@ -43,26 +43,9 @@ import leb128.{
 
 import lower.{lower_bench_zir_module, lower_zir_module};
 
-import consts.{WASM_BLOCK_VOID, WASM_SEC_TYPE, WASM_VAL_I32, WASM_VAL_I64};
+import consts.{WASM_SEC, WASM_VAL};
 
-import lower_ir.{
-  ZIR_BLOCK,
-  ZIR_BR,
-  ZIR_BR_TABLE,
-  ZIR_CALL,
-  ZIR_ELSE,
-  ZIR_END,
-  ZIR_GC_ARRAY_GET,
-  ZIR_GC_ARRAY_GET_U,
-  ZIR_GC_STRUCT_GET,
-  ZIR_GC_STRUCT_NEW,
-  ZIR_I32_CONST,
-  ZIR_I64_CONST,
-  ZIR_I64_LOAD,
-  ZIR_LOCAL_GET,
-  ZirFunc,
-  ZirModule,
-};
+import lower_ir.{ZIR_OP, ZirFunc, ZirModule};
 
 import lower_demos.{
   emit_lower_br_table_module,
@@ -275,20 +258,20 @@ local mk_adv_m(
 
 /// Counts rejected WasmGC invalid-index probes (`4` when all fail closed).
 local wf_adv_gc_bad_count() -> int = match lower_zir_module(
-  mk_adv_m([], WASM_BLOCK_VOID, [ZIR_GC_STRUCT_NEW], [1], [0], true, []),
+  mk_adv_m([], WASM_VAL[#blockVoid], [ZIR_OP[#gcStructNew]], [1], [0], true, []),
 ) {
   #wasmInvalidZirOp -> 1,
   _ -> 0,
 }
-  + match lower_zir_module(mk_adv_m([], WASM_BLOCK_VOID, [ZIR_GC_STRUCT_GET], [0], [2], true, [])) {
+  + match lower_zir_module(mk_adv_m([], WASM_VAL[#blockVoid], [ZIR_OP[#gcStructGet]], [0], [2], true, [])) {
     #wasmInvalidZirOp -> 1,
     _ -> 0,
   }
-  + match lower_zir_module(mk_adv_m([], WASM_BLOCK_VOID, [ZIR_GC_ARRAY_GET], [2], [0], true, [])) {
+  + match lower_zir_module(mk_adv_m([], WASM_VAL[#blockVoid], [ZIR_OP[#gcArrayGet]], [2], [0], true, [])) {
     #wasmInvalidZirOp -> 1,
     _ -> 0,
   }
-  + match lower_zir_module(mk_adv_m([], WASM_BLOCK_VOID, [ZIR_GC_ARRAY_GET_U], [1], [0], true, [])) {
+  + match lower_zir_module(mk_adv_m([], WASM_VAL[#blockVoid], [ZIR_OP[#gcArrayGetU]], [1], [0], true, [])) {
     #wasmInvalidZirOp -> 1,
     _ -> 0,
   };
@@ -296,10 +279,10 @@ local wf_adv_gc_bad_count() -> int = match lower_zir_module(
 /// Runs 12 adversarial fail-closed probes across `sections`, `simd128`, and `lower` (`4095` when all pass).
 wf_adversarial_hardening_mask() -> int {
   hdr = wasm_core_header();
-  vd = WASM_BLOCK_VOID;
-  i64 = WASM_VAL_I64;
-  w0 = match validate_core_module(append_bytes(hdr, [WASM_SEC_TYPE, 0])) { #wasmTruncated -> 1, _ -> 0 };
-  w1 = match validate_core_module(append_bytes(hdr, [WASM_SEC_TYPE, 1, 128, 3, 1, 0])) {
+  vd = WASM_VAL[#blockVoid];
+  i64 = WASM_VAL[#i64];
+  w0 = match validate_core_module(append_bytes(hdr, [WASM_SEC[#type], 0])) { #wasmTruncated -> 1, _ -> 0 };
+  w1 = match validate_core_module(append_bytes(hdr, [WASM_SEC[#type], 1, 128, 3, 1, 0])) {
     #wasmTruncated -> 2,
     _ -> 0,
   };
@@ -311,15 +294,17 @@ wf_adversarial_hardening_mask() -> int {
     #simdBadImm -> 8,
     _ -> 0,
   };
-  w4 = match lower_zir_module(mk_adv_m([], i64, [ZIR_ELSE, ZIR_I64_CONST], [0, 0], [0, 0], false, [])) {
+  w4 = match lower_zir_module(
+    mk_adv_m([], i64, [ZIR_OP[#else], ZIR_OP[#i64Const]], [0, 0], [0, 0], false, []),
+  ) {
     #wasmInvalidZirOp -> 16,
     _ -> 0,
   };
-  w5 = match lower_zir_module(mk_adv_m([], vd, [ZIR_BLOCK], [vd], [0], false, [])) {
+  w5 = match lower_zir_module(mk_adv_m([], vd, [ZIR_OP[#block]], [vd], [0], false, [])) {
     #wasmInvalidZirOp -> 32,
     _ -> 0,
   };
-  w6 = match lower_zir_module(mk_adv_m([], vd, [ZIR_BR], [2], [0], false, [])) {
+  w6 = match lower_zir_module(mk_adv_m([], vd, [ZIR_OP[#br]], [2], [0], false, [])) {
     #wasmInvalidZirOp -> 64,
     _ -> 0,
   };
@@ -327,7 +312,7 @@ wf_adversarial_hardening_mask() -> int {
     mk_adv_m(
       [],
       vd,
-      [ZIR_BLOCK, ZIR_I32_CONST, ZIR_BR_TABLE, ZIR_END],
+      [ZIR_OP[#block], ZIR_OP[#i32Const], ZIR_OP[#brTable], ZIR_OP[#end]],
       [vd, 0, 0, 0],
       [0, 0, 0, 0],
       false,
@@ -337,16 +322,16 @@ wf_adversarial_hardening_mask() -> int {
     #wasmInvalidBrTable -> 128,
     _ -> 0,
   };
-  w8 = match lower_zir_module(mk_adv_m([], vd, [ZIR_CALL], [5], [0], false, [])) {
+  w8 = match lower_zir_module(mk_adv_m([], vd, [ZIR_OP[#call]], [5], [0], false, [])) {
     #wasmInvalidZirOp -> 256,
     _ -> 0,
   };
-  w9 = match lower_zir_module(mk_adv_m([], i64, [ZIR_LOCAL_GET], [3], [0], false, [])) {
+  w9 = match lower_zir_module(mk_adv_m([], i64, [ZIR_OP[#localGet]], [3], [0], false, [])) {
     #wasmInvalidZirOp -> 512,
     _ -> 0,
   };
   w10 = match lower_zir_module(
-    mk_adv_m([WASM_VAL_I32], i64, [ZIR_LOCAL_GET, ZIR_I64_LOAD], [0, 0], [0, 0], false, []),
+    mk_adv_m([WASM_VAL[#i32]], i64, [ZIR_OP[#localGet], ZIR_OP[#i64Load]], [0, 0], [0, 0], false, []),
   ) {
     #wasmInvalidZirOp -> 1024,
     _ -> 0,

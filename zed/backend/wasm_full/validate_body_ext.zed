@@ -1,49 +1,11 @@
 //! Wasm 2.0 SIMD128 (`0xFD`), WasmGC (`0xFB`), Bulk-Memory (`0xFC`), and scalar numeric/conversion
 //! instruction type checkers for `validate_body.zed` (`PortCaps = []`).
 
-import consts.{
-  WASM_BLOCK_VOID,
-  WASM_MUT_VAR,
-  WASM_TY_KIND_ARRAY,
-  WASM_TY_KIND_STRUCT,
-  WASM_VAL_ANYREF,
-  WASM_VAL_ARRAYREF,
-  WASM_VAL_F32,
-  WASM_VAL_F64,
-  WASM_VAL_I31REF,
-  WASM_VAL_I32,
-  WASM_VAL_I64,
-  WASM_VAL_V128,
-};
+import consts.{WASM_FLAGS, WASM_TY_KIND, WASM_VAL};
 
 import leb128.{get_byte, set_byte};
 
-import opcodes_ext.{
-  GC_OP_ARRAY_GET,
-  GC_OP_ARRAY_LEN,
-  GC_OP_ARRAY_NEW,
-  GC_OP_ARRAY_NEW_DEFAULT,
-  GC_OP_ARRAY_SET,
-  GC_OP_I31_NEW,
-  GC_OP_REF_CAST,
-  GC_OP_REF_TEST,
-  GC_OP_STRUCT_GET,
-  GC_OP_STRUCT_NEW,
-  GC_OP_STRUCT_NEW_DEFAULT,
-  GC_OP_STRUCT_SET,
-  MISC_OP_MEMORY_COPY,
-  MISC_OP_MEMORY_FILL,
-  SIMD_OP_F64X2_REPLACE,
-  SIMD_OP_F64X2_SPLAT,
-  SIMD_OP_I32X4_EXTRACT,
-  SIMD_OP_I8X16_SHR_U,
-  SIMD_OP_I8X16_SHUFFLE,
-  SIMD_OP_I8X16_SPLAT,
-  SIMD_OP_V128_CONST,
-  SIMD_OP_V128_LOAD,
-  SIMD_OP_V128_STORE,
-  wasm_is_packed_valtype,
-};
+import opcodes_ext.{GC_OP, MISC_OP, SIMD_OP, wasm_is_packed_valtype};
 
 import validate_mod_types.{
   WasmModMeta,
@@ -69,14 +31,14 @@ fail_body(st: BodySt) -> BodySt = st with { ok = false };
 set_pos(st: BodySt, p: int) -> BodySt = st with { pos = p };
 
 /// Pushes non-void value type [ty] onto the validation operand stack.
-push_ty(st: BodySt, ty: int) -> BodySt = if !st.ok || ty == WASM_BLOCK_VOID { st } else {
+push_ty(st: BodySt, ty: int) -> BodySt = if !st.ok || ty == WASM_VAL[#blockVoid] { st } else {
   ns = if st.sp < st.stk.len then set_byte(st.stk, st.sp, ty) else st.stk.push(ty);
   st with { stk = ns, sp = st.sp + 1 }
 };
 
 /// Pops and checks one operand against expected type [exp] (or no-ops on `WASM_BLOCK_VOID`).
 pop_ty(st: BodySt, exp: int, m: WasmModMeta) -> (BodySt, int) = if !st.ok { (st, 0) } else if exp
-  == WASM_BLOCK_VOID { (st, WASM_BLOCK_VOID) } else {
+  == WASM_VAL[#blockVoid] { (st, WASM_VAL[#blockVoid]) } else {
   h = get_byte(st.fh, st.fd, 0);
   if st.sp > h {
     got = get_byte(st.stk, st.sp - 1, 0);
@@ -102,28 +64,30 @@ local step_un(st: BodySt, exp0: int, res: int, m: WasmModMeta) -> BodySt {
 
 /// Type-checks scalar Wasm 2.0 numeric & conversion opcodes (`0x45..=0xC4`).
 step_numeric_op(st: BodySt, op: int, m: WasmModMeta) -> BodySt {
-  (bt, br) = if op is int[70..=79, 106..=120] { (WASM_VAL_I32, WASM_VAL_I32) } else if op is int[81..=90] {
-    (WASM_VAL_I64, WASM_VAL_I32)
-  } else if op is int[91..=96] { (WASM_VAL_F32, WASM_VAL_I32) } else if op is int[97..=102] {
-    (WASM_VAL_F64, WASM_VAL_I32)
-  } else if op is int[124..=138] { (WASM_VAL_I64, WASM_VAL_I64) } else if op is int[146..=152] {
-    (WASM_VAL_F32, WASM_VAL_F32)
-  } else if op is int[160..=166] { (WASM_VAL_F64, WASM_VAL_F64) } else { (0, 0) };
+  (bt, br) = if op is int[70..=79, 106..=120] {
+    (WASM_VAL[#i32], WASM_VAL[#i32])
+  } else if op is int[81..=90] { (WASM_VAL[#i64], WASM_VAL[#i32]) } else if op is int[91..=96] {
+    (WASM_VAL[#f32], WASM_VAL[#i32])
+  } else if op is int[97..=102] { (WASM_VAL[#f64], WASM_VAL[#i32]) } else if op is int[124..=138] {
+    (WASM_VAL[#i64], WASM_VAL[#i64])
+  } else if op is int[146..=152] { (WASM_VAL[#f32], WASM_VAL[#f32]) } else if op is int[160..=166] {
+    (WASM_VAL[#f64], WASM_VAL[#f64])
+  } else { (0, 0) };
   if bt != 0 { step_bin(st, bt, bt, br, m) } else {
     in_t = if op is int[69, 103..=105, 172..=173, 178..=179, 183..=184, 190, 192..=193] {
-      WASM_VAL_I32
+      WASM_VAL[#i32]
     } else if op is int[80, 121..=123, 167, 180..=181, 185..=186, 191, 194..=196] {
-      WASM_VAL_I64
+      WASM_VAL[#i64]
     } else if op is int[139..=145, 168..=169, 174..=175, 187..=188] {
-      WASM_VAL_F32
-    } else if op is int[153..=159, 170..=171, 176..=177, 182, 189] { WASM_VAL_F64 } else { 0 };
+      WASM_VAL[#f32]
+    } else if op is int[153..=159, 170..=171, 176..=177, 182, 189] { WASM_VAL[#f64] } else { 0 };
     out_t = if op is int[69, 80, 103..=105, 167..=171, 188, 192..=193] {
-      WASM_VAL_I32
+      WASM_VAL[#i32]
     } else if op is int[121..=123, 172..=177, 189, 194..=196] {
-      WASM_VAL_I64
+      WASM_VAL[#i64]
     } else if op is int[139..=145, 178..=182, 190] {
-      WASM_VAL_F32
-    } else if op is int[153..=159, 183..=187, 191] { WASM_VAL_F64 } else { 0 };
+      WASM_VAL[#f32]
+    } else if op is int[153..=159, 183..=187, 191] { WASM_VAL[#f64] } else { 0 };
     if in_t == 0 then fail_body(st) else step_un(st, in_t, out_t, m)
   }
 }
@@ -141,17 +105,17 @@ step_simd_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> Bo
   if pk < 0 { fail_body(st) } else {
     sub = pk_val(pk);
     p = pk_pos(pk);
-    (np, a_t, b_t, r_t) = if sub == SIMD_OP_V128_LOAD || sub == SIMD_OP_V128_STORE {
+    (np, a_t, b_t, r_t) = if sub == SIMD_OP[#v128Load] || sub == SIMD_OP[#v128Store] {
       ma = check_memarg(bytes, p, end, 4, m);
-      if sub == SIMD_OP_V128_LOAD then (ma, WASM_VAL_I32, 0, WASM_VAL_V128) else (
+      if sub == SIMD_OP[#v128Load] then (ma, WASM_VAL[#i32], 0, WASM_VAL[#v128]) else (
         ma,
-        WASM_VAL_I32,
-        WASM_VAL_V128,
-        WASM_BLOCK_VOID,
+        WASM_VAL[#i32],
+        WASM_VAL[#v128],
+        WASM_VAL[#blockVoid],
       )
-    } else if sub == SIMD_OP_V128_CONST {
-      (if p + 16 <= end then p + 16 else -1, 0, 0, WASM_VAL_V128)
-    } else if sub == SIMD_OP_I8X16_SHUFFLE {
+    } else if sub == SIMD_OP[#v128Const] {
+      (if p + 16 <= end then p + 16 else -1, 0, 0, WASM_VAL[#v128])
+    } else if sub == SIMD_OP[#i8x16Shuffle] {
       ok_l = p + 16 <= end
         && loop k {
           initial .ok = true;
@@ -160,23 +124,23 @@ step_simd_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> Bo
             ok' = false;
           };
         }.ok;
-      (if ok_l then p + 16 else -1, WASM_VAL_V128, WASM_VAL_V128, WASM_VAL_V128)
+      (if ok_l then p + 16 else -1, WASM_VAL[#v128], WASM_VAL[#v128], WASM_VAL[#v128])
     } else if sub is int[14, 78, 174, 186, 240..=243] {
-      (p, WASM_VAL_V128, WASM_VAL_V128, WASM_VAL_V128)
-    } else if sub == SIMD_OP_I8X16_SPLAT || sub == SIMD_OP_F64X2_SPLAT {
-      (p, if sub == SIMD_OP_I8X16_SPLAT then WASM_VAL_I32 else WASM_VAL_F64, 0, WASM_VAL_V128)
+      (p, WASM_VAL[#v128], WASM_VAL[#v128], WASM_VAL[#v128])
+    } else if sub == SIMD_OP[#i8x16Splat] || sub == SIMD_OP[#f64x2Splat] {
+      (p, if sub == SIMD_OP[#i8x16Splat] then WASM_VAL[#i32] else WASM_VAL[#f64], 0, WASM_VAL[#v128])
     } else if sub is int[27, 33..=34] {
-      lim = if sub == SIMD_OP_I32X4_EXTRACT then 4 else 2;
+      lim = if sub == SIMD_OP[#i32x4Extract] then 4 else 2;
       q = if p < end && get_byte(bytes, p, lim) < lim then p + 1 else -1;
-      if sub == SIMD_OP_F64X2_REPLACE then (q, WASM_VAL_V128, WASM_VAL_F64, WASM_VAL_V128) else (
+      if sub == SIMD_OP[#f64x2Replace] then (q, WASM_VAL[#v128], WASM_VAL[#f64], WASM_VAL[#v128]) else (
         q,
-        WASM_VAL_V128,
+        WASM_VAL[#v128],
         0,
-        if sub == SIMD_OP_I32X4_EXTRACT then WASM_VAL_I32 else WASM_VAL_F64,
+        if sub == SIMD_OP[#i32x4Extract] then WASM_VAL[#i32] else WASM_VAL[#f64],
       )
-    } else if sub == SIMD_OP_I8X16_SHR_U {
-      (p, WASM_VAL_V128, WASM_VAL_I32, WASM_VAL_V128)
-    } else if sub is int[135..=136, 239] { (p, WASM_VAL_V128, 0, WASM_VAL_V128) } else { (-1, 0, 0, 0) };
+    } else if sub == SIMD_OP[#i8x16ShrU] {
+      (p, WASM_VAL[#v128], WASM_VAL[#i32], WASM_VAL[#v128])
+    } else if sub is int[135..=136, 239] { (p, WASM_VAL[#v128], 0, WASM_VAL[#v128]) } else { (-1, 0, 0, 0) };
     if np < 0 { fail_body(st) } else if b_t != 0 { step_bin(set_pos(st, np), a_t, b_t, r_t, m) } else if a_t
       != 0 { step_un(set_pos(st, np), a_t, r_t, m) } else { push_ty(set_pos(st, np), r_t) }
   }
@@ -187,32 +151,32 @@ step_bulk_mem_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -
   pk = read_u32_pk(bytes, pos, end);
   sub = if pk >= 0 then pk_val(pk) else -1;
   p = if pk >= 0 then pk_pos(pk) else -1;
-  nz = if sub == MISC_OP_MEMORY_COPY then 2 else if sub == MISC_OP_MEMORY_FILL then 1 else 0;
+  nz = if sub == MISC_OP[#memoryCopy] then 2 else if sub == MISC_OP[#memoryFill] then 1 else 0;
   ok_m = nz > 0
     && m.mem_cnt > 0
     && p + nz <= end
     && get_byte(bytes, p, -1) == 0
     && (nz == 1 || get_byte(bytes, p + 1, -1) == 0);
   if !ok_m { fail_body(st) } else {
-    s1 = pop_ty(set_pos(st, p + nz), WASM_VAL_I32, m)[0];
-    step_bin(s1, WASM_VAL_I32, WASM_VAL_I32, WASM_BLOCK_VOID, m)
+    s1 = pop_ty(set_pos(st, p + nz), WASM_VAL[#i32], m)[0];
+    step_bin(s1, WASM_VAL[#i32], WASM_VAL[#i32], WASM_VAL[#blockVoid], m)
   }
 }
 
-local gc_storage_to_val(t: int) -> int = if wasm_is_packed_valtype(t) then WASM_VAL_I32 else t;
+local gc_storage_to_val(t: int) -> int = if wasm_is_packed_valtype(t) then WASM_VAL[#i32] else t;
 
 local step_gc_struct(bytes: [int], sub: int, p: int, end: int, st: BodySt, m: WasmModMeta) -> BodySt {
   tpk = read_u32_pk(bytes, p, end);
   ti = if tpk >= 0 then pk_val(tpk) else -1;
-  if tpk < 0 || ti >= ty_count(m) || ty_kind(m, ti) != WASM_TY_KIND_STRUCT { fail_body(st) } else if sub
-    <= GC_OP_STRUCT_NEW_DEFAULT {
+  if tpk < 0 || ti >= ty_count(m) || ty_kind(m, ti) != WASM_TY_KIND[#struct] { fail_body(st) } else if sub
+    <= GC_OP[#structNewDefault] {
     fo = ty_fld(m, ti, 1, 0);
     fc = ty_fld(m, ti, 2, 0);
     s_lp = loop k {
       initial .cur = set_pos(st, pk_pos(tpk));
       while k < fc && cur.ok;
       raw = get_byte(m.ty_pool, fo + (fc - 1 - k) * 2, 0);
-      cur' = if sub == GC_OP_STRUCT_NEW { pop_ty(cur, gc_storage_to_val(raw), m)[0] } else if ref_is_nonnull(
+      cur' = if sub == GC_OP[#structNew] { pop_ty(cur, gc_storage_to_val(raw), m)[0] } else if ref_is_nonnull(
         raw,
       ) { fail_body(cur) } else { cur };
     }.cur;
@@ -227,22 +191,20 @@ local step_gc_struct(bytes: [int], sub: int, p: int, end: int, st: BodySt, m: Wa
       is_pk = wasm_is_packed_valtype(raw_ft);
       ft = gc_storage_to_val(raw_ft);
       fmut = get_byte(m.ty_pool, fo + fi * 2 + 1, 0);
-      if sub < GC_OP_STRUCT_SET {
-        pk_ok = if sub == GC_OP_STRUCT_GET then !is_pk else is_pk;
+      if sub < GC_OP[#structSet] {
+        pk_ok = if sub == GC_OP[#structGet] then !is_pk else is_pk;
         if !pk_ok then fail_body(st) else step_un(
           set_pos(st, pk_pos(fpk)),
           enc_ref_null(ti),
-          if sub == GC_OP_STRUCT_GET then ft else WASM_VAL_I32,
+          if sub == GC_OP[#structGet] then ft else WASM_VAL[#i32],
           m,
         )
-      } else if fmut != WASM_MUT_VAR { fail_body(st) } else {
-        step_bin(set_pos(st, pk_pos(fpk)), enc_ref_null(ti), ft, WASM_BLOCK_VOID, m)
+      } else if fmut != WASM_FLAGS[#mutVar] { fail_body(st) } else {
+        step_bin(set_pos(st, pk_pos(fpk)), enc_ref_null(ti), ft, WASM_VAL[#blockVoid], m)
       }
     }
   }
 }
-
-local GC_OP_ARRAY_NEW_FIXED = 8;
 
 /// Decodes and type-checks one WasmGC (`0xFB`) instruction at [pos] within `[0..end)`.
 step_gc_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> BodySt {
@@ -250,10 +212,10 @@ step_gc_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> Body
   if gpk < 0 { fail_body(st) } else {
     sub = pk_val(gpk);
     p = pk_pos(gpk);
-    if sub is int[0..=5] { step_gc_struct(bytes, sub, p, end, st, m) } else if sub == GC_OP_ARRAY_NEW_FIXED {
+    if sub is int[0..=5] { step_gc_struct(bytes, sub, p, end, st, m) } else if sub == GC_OP[#arrayNewFixed] {
       tpk = read_u32_pk(bytes, p, end);
       ti = if tpk >= 0 then pk_val(tpk) else -1;
-      npk = if tpk >= 0 && ti < ty_count(m) && ty_kind(m, ti) == WASM_TY_KIND_ARRAY then read_u32_pk(
+      npk = if tpk >= 0 && ti < ty_count(m) && ty_kind(m, ti) == WASM_TY_KIND[#array] then read_u32_pk(
         bytes,
         pk_pos(tpk),
         end,
@@ -271,45 +233,45 @@ step_gc_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> Body
     } else if sub is int[6..=7, 11..=14] {
       tpk = read_u32_pk(bytes, p, end);
       ti = if tpk >= 0 then pk_val(tpk) else -1;
-      if tpk < 0 || ti >= ty_count(m) || ty_kind(m, ti) != WASM_TY_KIND_ARRAY { fail_body(st) } else {
+      if tpk < 0 || ti >= ty_count(m) || ty_kind(m, ti) != WASM_TY_KIND[#array] { fail_body(st) } else {
         np = pk_pos(tpk);
         et = ty_fld(m, ti, 3, 0);
         emut = ty_fld(m, ti, 4, 0);
         is_pk = wasm_is_packed_valtype(et);
         vt = gc_storage_to_val(et);
         s0 = set_pos(st, np);
-        if sub == GC_OP_ARRAY_NEW_DEFAULT {
-          if ref_is_nonnull(et) then fail_body(st) else step_un(s0, WASM_VAL_I32, enc_ref_nonnull(ti), m)
-        } else if sub == GC_OP_ARRAY_SET {
-          if emut != WASM_MUT_VAR then fail_body(st) else step_bin(
+        if sub == GC_OP[#arrayNewDefault] {
+          if ref_is_nonnull(et) then fail_body(st) else step_un(s0, WASM_VAL[#i32], enc_ref_nonnull(ti), m)
+        } else if sub == GC_OP[#arraySet] {
+          if emut != WASM_FLAGS[#mutVar] then fail_body(st) else step_bin(
             pop_ty(s0, vt, m)[0],
             enc_ref_null(ti),
-            WASM_VAL_I32,
-            WASM_BLOCK_VOID,
+            WASM_VAL[#i32],
+            WASM_VAL[#blockVoid],
             m,
           )
         } else {
-          pk_ok = sub == GC_OP_ARRAY_NEW || (if sub == GC_OP_ARRAY_GET then !is_pk else is_pk);
-          a_t = if sub == GC_OP_ARRAY_NEW then vt else enc_ref_null(ti);
-          r_t = if sub == GC_OP_ARRAY_NEW then enc_ref_nonnull(ti) else if sub
-            == GC_OP_ARRAY_GET then vt else WASM_VAL_I32;
-          if !pk_ok then fail_body(st) else step_bin(s0, a_t, WASM_VAL_I32, r_t, m)
+          pk_ok = sub == GC_OP[#arrayNew] || (if sub == GC_OP[#arrayGet] then !is_pk else is_pk);
+          a_t = if sub == GC_OP[#arrayNew] then vt else enc_ref_null(ti);
+          r_t = if sub == GC_OP[#arrayNew] then enc_ref_nonnull(ti) else if sub
+            == GC_OP[#arrayGet] then vt else WASM_VAL[#i32];
+          if !pk_ok then fail_body(st) else step_bin(s0, a_t, WASM_VAL[#i32], r_t, m)
         }
       }
     } else if sub is int[15, 28..=30] {
-      in_t = if sub == GC_OP_ARRAY_LEN then WASM_VAL_ARRAYREF else if sub
-        == GC_OP_I31_NEW then WASM_VAL_I32 else WASM_VAL_I31REF;
-      out_t = if sub == GC_OP_I31_NEW then WASM_VAL_I31REF else WASM_VAL_I32;
+      in_t = if sub == GC_OP[#arrayLen] then WASM_VAL[#arrayref] else if sub
+        == GC_OP[#i31New] then WASM_VAL[#i32] else WASM_VAL[#i31ref];
+      out_t = if sub == GC_OP[#i31New] then WASM_VAL[#i31ref] else WASM_VAL[#i32];
       step_un(set_pos(st, p), in_t, out_t, m)
-    } else if sub == GC_OP_REF_TEST || sub == GC_OP_REF_CAST {
+    } else if sub == GC_OP[#refTest] || sub == GC_OP[#refCast] {
       tpk = read_u32_pk(bytes, p, end);
       ti = if tpk >= 0 then pk_val(tpk) else -1;
       tk = if ti >= 0 && ti < ty_count(m) then ty_kind(m, ti) else -1;
-      if tpk < 0 || tk != WASM_TY_KIND_STRUCT && tk != WASM_TY_KIND_ARRAY { fail_body(st) } else {
+      if tpk < 0 || tk != WASM_TY_KIND[#struct] && tk != WASM_TY_KIND[#array] { fail_body(st) } else {
         step_un(
           set_pos(st, pk_pos(tpk)),
-          WASM_VAL_ANYREF,
-          if sub == GC_OP_REF_TEST then WASM_VAL_I32 else enc_ref_nonnull(ti),
+          WASM_VAL[#anyref],
+          if sub == GC_OP[#refTest] then WASM_VAL[#i32] else enc_ref_nonnull(ti),
           m,
         )
       }

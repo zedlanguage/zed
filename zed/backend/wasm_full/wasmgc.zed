@@ -3,47 +3,9 @@
 //! `array.new_default`/`get`/`set`/`len`, `ref.test`/`cast`, `i31.new`/`i31.get_s`) for zero-GC-glue Zed
 //! structs, tuples, and arrays.
 
-import consts.{
-  WASM_MUT_CONST,
-  WASM_MUT_VAR,
-  WASM_OP_END,
-  WASM_OP_I32_CONST,
-  WASM_OP_I64_ADD,
-  WASM_OP_I64_CONST,
-  WASM_OP_I64_EXTEND_I32_S,
-  WASM_OP_I64_EXTEND_I32_U,
-  WASM_OP_LOCAL_GET,
-  WASM_OP_PREFIX_GC,
-  WASM_PACKED_I16,
-  WASM_PACKED_I8,
-  WASM_REF_NONNULL,
-  WASM_REF_NULL,
-  WASM_TY_ARRAY,
-  WASM_TY_REC,
-  WASM_TY_STRUCT,
-  WASM_TY_SUB,
-  WASM_TY_SUB_FINAL,
-  WASM_VAL_ANYREF,
-  WASM_VAL_ARRAYREF,
-  WASM_VAL_EQREF,
-  WASM_VAL_I31REF,
-  WASM_VAL_STRUCTREF,
-};
+import consts.{WASM_FLAGS, WASM_OP, WASM_TY, WASM_VAL};
 
-import opcodes_ext.{
-  GC_OP_ARRAY_GET,
-  GC_OP_ARRAY_GET_U,
-  GC_OP_ARRAY_LEN,
-  GC_OP_ARRAY_NEW_DEFAULT,
-  GC_OP_ARRAY_SET,
-  GC_OP_I31_GET_S,
-  GC_OP_I31_NEW,
-  GC_OP_REF_CAST,
-  GC_OP_REF_TEST,
-  GC_OP_STRUCT_GET,
-  GC_OP_STRUCT_NEW,
-  GC_OP_STRUCT_SET,
-};
+import opcodes_ext.{GC_OP};
 
 import leb128.{append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
 
@@ -63,49 +25,49 @@ import sections.{
 };
 
 /// WasmGC instruction prefix byte (`0xFB`).
-GC_PREFIX() -> int[0..=255] = WASM_OP_PREFIX_GC;
+GC_PREFIX() -> int[0..=255] = WASM_OP[#prefixGc];
 
 /// WasmGC `rec` recursive type-group constructor byte (`0x4E`).
-GC_REC() -> int[0..=255] = WASM_TY_REC;
+GC_REC() -> int[0..=255] = WASM_TY[#rec];
 
 /// WasmGC `sub_final` subtype constructor byte (`0x4F`).
-GC_SUB_FINAL() -> int[0..=255] = WASM_TY_SUB_FINAL;
+GC_SUB_FINAL() -> int[0..=255] = WASM_TY[#subFinal];
 
 /// WasmGC `sub` open subtype constructor byte (`0x50`).
-GC_SUB() -> int[0..=255] = WASM_TY_SUB;
+GC_SUB() -> int[0..=255] = WASM_TY[#sub];
 
 /// WasmGC `struct` composite type byte (`0x5F`).
-GC_STRUCT() -> int[0..=255] = WASM_TY_STRUCT;
+GC_STRUCT() -> int[0..=255] = WASM_TY[#struct];
 
 /// WasmGC `array` composite type byte (`0x5E`).
-GC_ARRAY() -> int[0..=255] = WASM_TY_ARRAY;
+GC_ARRAY() -> int[0..=255] = WASM_TY[#array];
 
 /// WasmGC packed `i8` storage type byte (`0x78`).
-GC_I8_PACKED() -> int[0..=255] = WASM_PACKED_I8;
+GC_I8_PACKED() -> int[0..=255] = WASM_VAL[#packedI8];
 
 /// WasmGC packed `i16` storage type byte (`0x77`).
-GC_I16_PACKED() -> int[0..=255] = WASM_PACKED_I16;
+GC_I16_PACKED() -> int[0..=255] = WASM_VAL[#packedI16];
 
 /// WasmGC `anyref` abstract heap reference type (`0x6E`).
-GC_ANYREF() -> int[0..=255] = WASM_VAL_ANYREF;
+GC_ANYREF() -> int[0..=255] = WASM_VAL[#anyref];
 
 /// WasmGC `eqref` abstract heap reference type (`0x6D`).
-GC_EQREF() -> int[0..=255] = WASM_VAL_EQREF;
+GC_EQREF() -> int[0..=255] = WASM_VAL[#eqref];
 
 /// WasmGC `i31ref` unboxed 31-bit integer reference type (`0x6C`).
-GC_I31REF() -> int[0..=255] = WASM_VAL_I31REF;
+GC_I31REF() -> int[0..=255] = WASM_VAL[#i31ref];
 
 /// WasmGC `structref` abstract heap reference type (`0x6B`).
-GC_STRUCTREF() -> int[0..=255] = WASM_VAL_STRUCTREF;
+GC_STRUCTREF() -> int[0..=255] = WASM_VAL[#structref];
 
 /// WasmGC `arrayref` abstract heap reference type (`0x6A`).
-GC_ARRAYREF() -> int[0..=255] = WASM_VAL_ARRAYREF;
+GC_ARRAYREF() -> int[0..=255] = WASM_VAL[#arrayref];
 
 /// WasmGC nullable concrete reference constructor `(ref null $t)` (`0x63`).
-GC_REF_NULL() -> int[0..=255] = WASM_REF_NULL;
+GC_REF_NULL() -> int[0..=255] = WASM_VAL[#refNull];
 
 /// WasmGC non-nullable concrete reference constructor `(ref $t)` (`0x64`).
-GC_REF() -> int[0..=255] = WASM_REF_NONNULL;
+GC_REF() -> int[0..=255] = WASM_VAL[#refNonnull];
 
 /// Canonical WasmGC type index for Zed pair struct `$ZedPair = struct (mut i64, mut i64)`.
 GC_TY_ZED_PAIR() -> int[0..] = 0;
@@ -133,7 +95,7 @@ emit_gc_struct_type(field_types: [int], field_muts: [int]) -> [int] | #wasmGcMis
       while i < n && !bad;
       ft = get_byte(field_types, i, -1);
       fm = get_byte(field_muts, i, -1);
-      if ft < 0 || ft > 255 || fm != WASM_MUT_CONST && fm != WASM_MUT_VAR {
+      if ft < 0 || ft > 255 || fm != WASM_FLAGS[#mutConst] && fm != WASM_FLAGS[#mutVar] {
         bad' = true;
       } else {
         out' = out.push(ft).push(fm);
@@ -154,7 +116,7 @@ emit_gc_struct_type(field_types: [int], field_muts: [int]) -> [int] | #wasmGcMis
 emit_gc_array_type(elem_type: int[0..=255], is_mut: bool) -> [int] = [
   GC_ARRAY(),
   elem_type,
-  if is_mut then WASM_MUT_VAR else WASM_MUT_CONST,
+  if is_mut then WASM_FLAGS[#mutVar] else WASM_FLAGS[#mutConst],
 ];
 
 /// Encodes a WasmGC `sub` or `sub_final` subtype entry wrapping [comp_bytes].
@@ -209,7 +171,10 @@ emit_zed_std_gc_rec_group() -> [int] {
 ///
 /// ## Returns
 /// Encoded instruction bytes.
-emit_struct_new(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), GC_OP_STRUCT_NEW], type_idx);
+emit_struct_new(type_idx: int[0..]) -> [int] = push_uleb_unchecked(
+  [GC_PREFIX(), GC_OP[#structNew]],
+  type_idx,
+);
 
 /// Emits `struct.new_default $t` (`0xFB 0x01`).
 ///
@@ -229,7 +194,7 @@ emit_struct_new_default(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_P
 /// ## Returns
 /// Encoded instruction bytes.
 emit_struct_get(type_idx: int[0..], field_idx: int[0..]) -> [int] = push_uleb_unchecked(
-  push_uleb_unchecked([GC_PREFIX(), GC_OP_STRUCT_GET], type_idx),
+  push_uleb_unchecked([GC_PREFIX(), GC_OP[#structGet]], type_idx),
   field_idx,
 );
 
@@ -242,7 +207,7 @@ emit_struct_get(type_idx: int[0..], field_idx: int[0..]) -> [int] = push_uleb_un
 /// ## Returns
 /// Encoded instruction bytes.
 emit_struct_set(type_idx: int[0..], field_idx: int[0..]) -> [int] = push_uleb_unchecked(
-  push_uleb_unchecked([GC_PREFIX(), GC_OP_STRUCT_SET], type_idx),
+  push_uleb_unchecked([GC_PREFIX(), GC_OP[#structSet]], type_idx),
   field_idx,
 );
 
@@ -263,7 +228,7 @@ emit_array_new(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 
 /// ## Returns
 /// Encoded instruction bytes.
 emit_array_new_default(type_idx: int[0..]) -> [int] = push_uleb_unchecked(
-  [GC_PREFIX(), GC_OP_ARRAY_NEW_DEFAULT],
+  [GC_PREFIX(), GC_OP[#arrayNewDefault]],
   type_idx,
 );
 
@@ -287,7 +252,7 @@ emit_array_new_fixed(type_idx: int[0..], elem_count: int[0..]) -> [int] = push_u
 ///
 /// ## Returns
 /// Encoded instruction bytes.
-emit_array_get(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), GC_OP_ARRAY_GET], type_idx);
+emit_array_get(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), GC_OP[#arrayGet]], type_idx);
 
 /// Emits `array.get_s $t` (`0xFB 0x0C`) for signed packed `i8`/`i16` arrays.
 ///
@@ -306,7 +271,7 @@ emit_array_get_s(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX()
 /// ## Returns
 /// Encoded instruction bytes.
 emit_array_get_u(type_idx: int[0..]) -> [int] = push_uleb_unchecked(
-  [GC_PREFIX(), GC_OP_ARRAY_GET_U],
+  [GC_PREFIX(), GC_OP[#arrayGetU]],
   type_idx,
 );
 
@@ -317,13 +282,13 @@ emit_array_get_u(type_idx: int[0..]) -> [int] = push_uleb_unchecked(
 ///
 /// ## Returns
 /// Encoded instruction bytes.
-emit_array_set(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), GC_OP_ARRAY_SET], type_idx);
+emit_array_set(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), GC_OP[#arraySet]], type_idx);
 
 /// Emits `array.len` (`0xFB 0x0F`).
 ///
 /// ## Returns
 /// Encoded instruction bytes.
-emit_array_len() -> [int] = [GC_PREFIX(), GC_OP_ARRAY_LEN];
+emit_array_len() -> [int] = [GC_PREFIX(), GC_OP[#arrayLen]];
 
 /// Emits `ref.test (ref $t)` (`0xFB 0x14`).
 ///
@@ -332,7 +297,7 @@ emit_array_len() -> [int] = [GC_PREFIX(), GC_OP_ARRAY_LEN];
 ///
 /// ## Returns
 /// Encoded instruction bytes.
-emit_ref_test(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), GC_OP_REF_TEST], type_idx);
+emit_ref_test(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), GC_OP[#refTest]], type_idx);
 
 /// Emits `ref.cast (ref $t)` (`0xFB 0x16`).
 ///
@@ -341,19 +306,19 @@ emit_ref_test(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), G
 ///
 /// ## Returns
 /// Encoded instruction bytes.
-emit_ref_cast(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), GC_OP_REF_CAST], type_idx);
+emit_ref_cast(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), GC_OP[#refCast]], type_idx);
 
 /// Emits `ref.i31` / `i31.new` (`0xFB 0x1C`).
 ///
 /// ## Returns
 /// Encoded instruction bytes.
-emit_i31_new() -> [int] = [GC_PREFIX(), GC_OP_I31_NEW];
+emit_i31_new() -> [int] = [GC_PREFIX(), GC_OP[#i31New]];
 
 /// Emits `i31.get_s` (`0xFB 0x1D`).
 ///
 /// ## Returns
 /// Encoded instruction bytes.
-emit_i31_get_s() -> [int] = [GC_PREFIX(), GC_OP_I31_GET_S];
+emit_i31_get_s() -> [int] = [GC_PREFIX(), GC_OP[#i31GetS]];
 
 /// Emits `i31.get_u` (`0xFB 0x1E`).
 ///
@@ -389,29 +354,29 @@ emit_wasmgc_full_demo_module() -> [int] {
   b9 = append_bytes(append_bytes(b8, [65, 2]), emit_array_new_default(2));
   b10 = append_bytes(append_bytes(b9, [34, 3, 65, 1, 65, 5]), emit_array_set(2));
   // local 4 = local 1 (upcast to anyref); ref.test 0 -> i64(1)
-  b11 = append_bytes(append_bytes(b10, [32, 1, 34, 4]), emit_ref_test(0)).push(WASM_OP_I64_EXTEND_I32_U);
+  b11 = append_bytes(append_bytes(b10, [32, 1, 34, 4]), emit_ref_test(0)).push(WASM_OP[#i64ExtendI32U]);
   // + struct.get 0 1 (ref.cast 0 local 4) -> n + 15
   b12 = append_bytes(append_bytes(append_bytes(b11, [32, 4]), emit_ref_cast(0)), emit_struct_get(0, 1)).push(
     124,
   );
   // + arr[0] + arr[1] + arr[2] + arr[3] + arr.len
-  b13 = append_bytes(append_bytes(b12, [32, 2, 65, 0]), emit_array_get(1)).push(WASM_OP_I64_ADD);
-  b14 = append_bytes(append_bytes(b13, [32, 2, 65, 1]), emit_array_get(1)).push(WASM_OP_I64_ADD);
-  b15 = append_bytes(append_bytes(b14, [32, 2, 65, 2]), emit_array_get(1)).push(WASM_OP_I64_ADD);
-  b16 = append_bytes(append_bytes(b15, [32, 2, 65, 3]), emit_array_get(1)).push(WASM_OP_I64_ADD);
-  b17 = append_bytes(b16.push(WASM_OP_LOCAL_GET).push(2), emit_array_len())
-    .push(WASM_OP_I64_EXTEND_I32_U)
-    .push(WASM_OP_I64_ADD);
+  b13 = append_bytes(append_bytes(b12, [32, 2, 65, 0]), emit_array_get(1)).push(WASM_OP[#i64Add]);
+  b14 = append_bytes(append_bytes(b13, [32, 2, 65, 1]), emit_array_get(1)).push(WASM_OP[#i64Add]);
+  b15 = append_bytes(append_bytes(b14, [32, 2, 65, 2]), emit_array_get(1)).push(WASM_OP[#i64Add]);
+  b16 = append_bytes(append_bytes(b15, [32, 2, 65, 3]), emit_array_get(1)).push(WASM_OP[#i64Add]);
+  b17 = append_bytes(b16.push(WASM_OP[#localGet]).push(2), emit_array_len())
+    .push(WASM_OP[#i64ExtendI32U])
+    .push(WASM_OP[#i64Add]);
   // + array.get_u 2 (local 3, 1) -> 5
   b18 = append_bytes(append_bytes(b17, [32, 3, 65, 1]), emit_array_get_u(2))
-    .push(WASM_OP_I64_EXTEND_I32_U)
-    .push(WASM_OP_I64_ADD);
+    .push(WASM_OP[#i64ExtendI32U])
+    .push(WASM_OP[#i64Add]);
   // + i31.get_s(ref.i31(-9)) -> -9
-  b19 = append_bytes(push_sleb_unchecked(b18.push(WASM_OP_I32_CONST), -9), emit_i31_new());
+  b19 = append_bytes(push_sleb_unchecked(b18.push(WASM_OP[#i32Const]), -9), emit_i31_new());
   body = append_bytes(b19, emit_i31_get_s())
-    .push(WASM_OP_I64_EXTEND_I32_S)
-    .push(WASM_OP_I64_ADD)
-    .push(WASM_OP_END);
+    .push(WASM_OP[#i64ExtendI32S])
+    .push(WASM_OP[#i64Add])
+    .push(WASM_OP[#end]);
   sec_cd = emit_code_section(1, encode_code_body(body));
   m0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
   append_bytes(append_bytes(m0, sec_ex), sec_cd)
@@ -436,11 +401,11 @@ wasmgc_bench_emit_structs(n: int[0..]) -> [int] {
   body = loop i {
     initial .out = [0, 66, 0];
     while i < n;
-    b0 = push_sleb_unchecked(out.push(WASM_OP_I64_CONST), i mod 17);
-    b1 = push_sleb_unchecked(b0.push(WASM_OP_I64_CONST), i mod 13 + 1);
+    b0 = push_sleb_unchecked(out.push(WASM_OP[#i64Const]), i mod 17);
+    b1 = push_sleb_unchecked(b0.push(WASM_OP[#i64Const]), i mod 13 + 1);
     b2 = append_bytes(append_bytes(b1, s_new), s_get);
-    out' = b2.push(WASM_OP_I64_ADD);
-  }.out.push(WASM_OP_END);
+    out' = b2.push(WASM_OP[#i64Add]);
+  }.out.push(WASM_OP[#end]);
   sec_cd = emit_code_section(1, encode_code_body(body));
   m0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
   append_bytes(append_bytes(m0, sec_ex), sec_cd)

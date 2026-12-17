@@ -4,7 +4,7 @@ import validate_mod_types.{WasmModMeta, valtype_compat};
 
 local empty_meta() -> WasmModMeta = WasmModMeta(
   ok: true,
-  err_code: 0,
+  err_code: #ok,
   sec_cnt: 0,
   sec_type_cnt: 0,
   imp_fn_cnt: 0,

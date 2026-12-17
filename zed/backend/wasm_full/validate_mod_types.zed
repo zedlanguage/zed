@@ -1,40 +1,7 @@
 //! WebAssembly 2.0 + WasmGC value-type, UTF-8 name, limits, const-expr, and Type-section parser
 //! (`PortCaps = []`).
 
-import consts.{
-  WASM_LIMITS_MIN_MAX,
-  WASM_LIMITS_MIN_ONLY,
-  WASM_MOD_ERR_TRUNC,
-  WASM_MUT_CONST,
-  WASM_MUT_VAR,
-  WASM_OP_END,
-  WASM_OP_F32_CONST,
-  WASM_OP_F64_CONST,
-  WASM_OP_GLOBAL_GET,
-  WASM_OP_I32_CONST,
-  WASM_OP_I64_CONST,
-  WASM_OP_REF_FUNC,
-  WASM_OP_REF_NULL,
-  WASM_REF_NONNULL,
-  WASM_REF_NULL,
-  WASM_TY_ARRAY,
-  WASM_TY_FUNC,
-  WASM_TY_KIND_ARRAY,
-  WASM_TY_KIND_FUNC,
-  WASM_TY_KIND_STRUCT,
-  WASM_TY_REC,
-  WASM_TY_STRUCT,
-  WASM_TY_SUB,
-  WASM_TY_SUB_FINAL,
-  WASM_VAL_ANYREF,
-  WASM_VAL_ARRAYREF,
-  WASM_VAL_EQREF,
-  WASM_VAL_F32,
-  WASM_VAL_F64,
-  WASM_VAL_FUNCREF,
-  WASM_VAL_I32,
-  WASM_VAL_I64,
-};
+import consts.{WASM_FLAGS, WASM_OP, WASM_TY, WASM_TY_KIND, WASM_VAL, WasmModErrCode};
 
 import opcodes_ext.{wasm_is_packed_valtype, wasm_is_ref_valtype, wasm_is_single_valtype};
 
@@ -43,10 +10,24 @@ import leb128.{decode_sleb32, decode_sleb64, decode_uleb32, get_byte};
 /// Parsed, validated structural metadata for one core WebAssembly binary module.
 ///
 /// `ty_meta` stores 5 ints per concrete type `[kind+open*4, p_off, p_len, r_off, r_len]`; `globs` stores 2
-/// ints per global `[valtype, mut+imp*2]`; `tbl_tys` stores element ref type per table.
+/// ints per global `[valtype, mut+imp*2]`; `tbl_tys` stores element ref type per table. UTF-8 lead and
+/// continuation byte bounds for strict RFC 3629 validation.
+local UTF8_B = {
+  #contLo -> 0x80,
+  #contHi -> 0xbf,
+  #b3Lo -> 0xe0,
+  #b3Surr -> 0xed,
+  #b3E0Min -> 0xa0,
+  #b3EdMax -> 0x9f,
+  #b4Lo -> 0xf0,
+  #b4Hi -> 0xf4,
+  #b4F0Min -> 0x90,
+  #b4F4Max -> 0x8f,
+};
+
 struct WasmModMeta {
   ok: bool,
-  err_code: int,
+  err_code: WasmModErrCode,
   sec_cnt: int,
   sec_type_cnt: int,
   imp_fn_cnt: int,
@@ -66,10 +47,10 @@ struct WasmModMeta {
 }
 
 /// Marks [m] failed with error code [code].
-fail_meta(m: WasmModMeta, code: int) -> WasmModMeta = m with { ok = false, err_code = code };
+fail_meta(m: WasmModMeta, code: WasmModErrCode) -> WasmModMeta = m with { ok = false, err_code = code };
 
 /// Shared failure pair helper (minimizes AOT tuple codegen size).
-fail_pair(m: WasmModMeta) -> (WasmModMeta, int) = (fail_meta(m, WASM_MOD_ERR_TRUNC), -1);
+fail_pair(m: WasmModMeta) -> (WasmModMeta, int) = (fail_meta(m, #wasmTruncated), -1);
 
 /// Returns total concrete type count in [m].
 ty_count(m: WasmModMeta) -> int = m.ty_meta.len div 5;
@@ -122,12 +103,12 @@ decode_valtype_at(bytes: [int], pos: int, end: int, allow_packed: bool) -> (int,
 } else {
   b = get_byte(bytes, pos, -1);
   if is_single_valtype(b) || allow_packed && wasm_is_packed_valtype(b) { (b, pos + 1) } else if b
-    == WASM_REF_NULL
-    || b == WASM_REF_NONNULL {
+    == WASM_VAL[#refNull]
+    || b == WASM_VAL[#refNonnull] {
     pk = read_u32_pk(bytes, pos + 1, end);
     if pk < 0 { (0, -1) } else {
       ti = pk_val(pk);
-      (if b == WASM_REF_NULL then enc_ref_null(ti) else enc_ref_nonnull(ti), pk_pos(pk))
+      (if b == WASM_VAL[#refNull] then enc_ref_null(ti) else enc_ref_nonnull(ti), pk_pos(pk))
     }
   } else { (0, -1) }
 };
@@ -147,10 +128,20 @@ local utf8_step_in(bytes: [int], pos: int, end: int) -> int {
     b3 = if pos + 3 < end then get_byte(bytes, pos + 3, -1) else -1;
     c2 = b2 is int[128..=191];
     c3 = b3 is int[128..=191];
-    (need, lo, hi) = if b0 is int[194..=223] { (2, 128, 191) } else if b0 is int[224..=239] {
-      (3, if b0 == 224 then 160 else 128, if b0 == 237 then 159 else 191)
+    (need, lo, hi) = if b0 is int[194..=223] {
+      (2, UTF8_B[#contLo], UTF8_B[#contHi])
+    } else if b0 is int[224..=239] {
+      (
+        3,
+        if b0 == UTF8_B[#b3Lo] then UTF8_B[#b3E0Min] else UTF8_B[#contLo],
+        if b0 == UTF8_B[#b3Surr] then UTF8_B[#b3EdMax] else UTF8_B[#contHi],
+      )
     } else if b0 is int[240..=244] {
-      (4, if b0 == 240 then 144 else 128, if b0 == 244 then 143 else 191)
+      (
+        4,
+        if b0 == UTF8_B[#b4Lo] then UTF8_B[#b4F0Min] else UTF8_B[#contLo],
+        if b0 == UTF8_B[#b4Hi] then UTF8_B[#b4F4Max] else UTF8_B[#contHi],
+      )
     } else { (0, 1, 0) };
     if need > 0 && b1 >= lo && b1 <= hi && (need < 3 || c2) && (need < 4 || c3) then need else 0
   }
@@ -183,12 +174,12 @@ read_wasm_name(bytes: [int], pos: int, end: int) -> (int, int, int) {
 /// Parses a WebAssembly `limits` entry (`flags in 0..=1`, `min <= max <= max_cap`), returning `next_pos`.
 read_limits(bytes: [int], pos: int, end: int, max_cap: int) -> int {
   fl = if pos < end then get_byte(bytes, pos, -1) else -1;
-  mn = if fl == WASM_LIMITS_MIN_ONLY || fl == WASM_LIMITS_MIN_MAX then read_u32_pk(
+  mn = if fl == WASM_FLAGS[#limitsMinOnly] || fl == WASM_FLAGS[#limitsMinMax] then read_u32_pk(
     bytes,
     pos + 1,
     end,
   ) else -1;
-  if mn < 0 || pk_val(mn) > max_cap { -1 } else if fl == WASM_LIMITS_MIN_ONLY { pk_pos(mn) } else {
+  if mn < 0 || pk_val(mn) > max_cap { -1 } else if fl == WASM_FLAGS[#limitsMinOnly] { pk_pos(mn) } else {
     mx = read_u32_pk(bytes, pk_pos(mn), end);
     if mx < 0 || pk_val(mx) < pk_val(mn) || pk_val(mx) > max_cap then -1 else pk_pos(mx)
   }
@@ -201,11 +192,11 @@ valtype_compat(got: int, exp: int, m: WasmModMeta) -> bool {
     ti = ref_ty_idx(got);
     tk = if ti >= 0 && ti < ty_count(m) then ty_kind(m, ti) else -1;
     if exp < 0 { ref_ty_idx(exp) == ti && (ref_is_nonnull(got) || !ref_is_nonnull(exp)) } else if tk
-      == WASM_TY_KIND_FUNC { exp == WASM_VAL_FUNCREF } else if tk == WASM_TY_KIND_STRUCT {
+      == WASM_TY_KIND[#func] { exp == WASM_VAL[#funcref] } else if tk == WASM_TY_KIND[#struct] {
       exp is int[107, 109..=110]
-    } else if tk == WASM_TY_KIND_ARRAY { exp is int[106, 109..=110] } else { false }
-  } else if got is int[106..=108] { exp is int[109..=110] } else if got == WASM_VAL_EQREF {
-    exp == WASM_VAL_ANYREF
+    } else if tk == WASM_TY_KIND[#array] { exp is int[106, 109..=110] } else { false }
+  } else if got is int[106..=108] { exp is int[109..=110] } else if got == WASM_VAL[#eqref] {
+    exp == WASM_VAL[#anyref]
   } else { false }
 }
 
@@ -215,39 +206,40 @@ skip_const_expr(bytes: [int], pos: int, end: int, m: WasmModMeta, exp_ty: int) -
 } else {
   op = get_byte(bytes, pos, -1);
   tot_fn = m.imp_fn_cnt + m.def_fn_cnt;
-  (got_ty, nxt) = if op == WASM_OP_I32_CONST {
-    match decode_sleb32(bytes, pos + 1) { #lebDecodeError -> (0, -1), d -> (WASM_VAL_I32, d.next_pos) }
-  } else if op == WASM_OP_I64_CONST {
-    match decode_sleb64(bytes, pos + 1) { #lebDecodeError -> (0, -1), d -> (WASM_VAL_I64, d.next_pos) }
-  } else if op == WASM_OP_F32_CONST || op == WASM_OP_F64_CONST {
+  (got_ty, nxt) = if op == WASM_OP[#i32Const] {
+    match decode_sleb32(bytes, pos + 1) { #lebDecodeError -> (0, -1), d -> (WASM_VAL[#i32], d.next_pos) }
+  } else if op == WASM_OP[#i64Const] {
+    match decode_sleb64(bytes, pos + 1) { #lebDecodeError -> (0, -1), d -> (WASM_VAL[#i64], d.next_pos) }
+  } else if op == WASM_OP[#f32Const] || op == WASM_OP[#f64Const] {
     (
-      if op == WASM_OP_F32_CONST then WASM_VAL_F32 else WASM_VAL_F64,
-      pos + (if op == WASM_OP_F32_CONST then 5 else 9),
+      if op == WASM_OP[#f32Const] then WASM_VAL[#f32] else WASM_VAL[#f64],
+      pos + (if op == WASM_OP[#f32Const] then 5 else 9),
     )
-  } else if op == WASM_OP_GLOBAL_GET {
+  } else if op == WASM_OP[#globalGet] {
     pk = read_u32_pk(bytes, pos + 1, end);
     gi = if pk >= 0 then pk_val(pk) else -1;
     if pk >= 0 && gi < glob_count(m) && get_byte(m.globs, gi * 2 + 1, 0) == 2 then (
       get_byte(m.globs, gi * 2, 0),
       pk_pos(pk),
     ) else (0, -1)
-  } else if op == WASM_OP_REF_NULL {
+  } else if op == WASM_OP[#refNull] {
     hb = if pos + 1 < end then get_byte(bytes, pos + 1, -1) else -1;
-    if hb >= WASM_VAL_ARRAYREF && hb <= WASM_VAL_FUNCREF { (hb, pos + 2) } else {
+    if hb >= WASM_VAL[#arrayref] && hb <= WASM_VAL[#funcref] { (hb, pos + 2) } else {
       match decode_sleb32(bytes, pos + 1) {
         #lebDecodeError -> (0, -1),
         d -> if d.value >= 0 && d.value < ty_count(m) then (enc_ref_null(d.value), d.next_pos) else (0, -1),
       }
     }
-  } else if op == WASM_OP_REF_FUNC {
+  } else if op == WASM_OP[#refFunc] {
     pk = read_u32_pk(bytes, pos + 1, end);
     fi = if pk >= 0 then pk_val(pk) else -1;
     fty = if fi >= 0 && fi < tot_fn then get_byte(m.fn_ty, fi, -1) else -1;
     if fty >= 0 then (enc_ref_nonnull(fty), pk_pos(pk)) else (0, -1)
   } else { (0, -1) };
-  if nxt < 0 || nxt >= end || get_byte(bytes, nxt, -1) != WASM_OP_END || !valtype_compat(got_ty, exp_ty, m) {
-    -1
-  } else { nxt + 1 }
+  if nxt < 0
+    || nxt >= end
+    || get_byte(bytes, nxt, -1) != WASM_OP[#end]
+    || !valtype_compat(got_ty, exp_ty, m) { -1 } else { nxt + 1 }
 };
 
 /// Reads a vector of value types into [pool] starting at [pos], returning `(pool, count, next_pos)`.
@@ -291,23 +283,24 @@ local add_ty(
 local parse_comp_type(bytes: [int], pos: int, end: int, m: WasmModMeta, is_open: int, sup: int) -> (
   WasmModMeta,
   int,
-) = if pos >= end { (fail_meta(m, WASM_MOD_ERR_TRUNC), -1) } else {
+) = if pos >= end { (fail_meta(m, #wasmTruncated), -1) } else {
   tag = get_byte(bytes, pos, -1);
-  ck = if tag == WASM_TY_FUNC then WASM_TY_KIND_FUNC else if tag
-    == WASM_TY_STRUCT then WASM_TY_KIND_STRUCT else if tag == WASM_TY_ARRAY then WASM_TY_KIND_ARRAY else -1;
-  if ck < 0 || sup >= 0 && ty_kind(m, sup) != ck { (fail_meta(m, WASM_MOD_ERR_TRUNC), -1) } else if tag
-    == WASM_TY_FUNC {
+  ck = if tag == WASM_TY[#func] then WASM_TY_KIND[#func] else if tag
+    == WASM_TY[#struct] then WASM_TY_KIND[#struct] else if tag
+    == WASM_TY[#array] then WASM_TY_KIND[#array] else -1;
+  if ck < 0 || sup >= 0 && ty_kind(m, sup) != ck { (fail_meta(m, #wasmTruncated), -1) } else if tag
+    == WASM_TY[#func] {
     p_off = m.ty_pool.len;
     (pl1, pc, p1) = read_valtype_vec(bytes, pos + 1, end, m.ty_pool);
     r_off = pl1.len;
     (pl2, rc, p2) = if p1 >= 0 then read_valtype_vec(bytes, p1, end, pl1) else (pl1, 0, -1);
-    if p2 < 0 then (fail_meta(m, WASM_MOD_ERR_TRUNC), -1) else (
-      add_ty(m, WASM_TY_KIND_FUNC, is_open, p_off, pc, r_off, rc, pl2),
+    if p2 < 0 then (fail_meta(m, #wasmTruncated), -1) else (
+      add_ty(m, WASM_TY_KIND[#func], is_open, p_off, pc, r_off, rc, pl2),
       p2,
     )
-  } else if tag == WASM_TY_STRUCT {
+  } else if tag == WASM_TY[#struct] {
     pk = read_u32_pk(bytes, pos + 1, end);
-    if pk < 0 { (fail_meta(m, WASM_MOD_ERR_TRUNC), -1) } else {
+    if pk < 0 { (fail_meta(m, #wasmTruncated), -1) } else {
       f_off = m.ty_pool.len;
       fc = pk_val(pk);
       fs = loop k {
@@ -317,25 +310,25 @@ local parse_comp_type(bytes: [int], pos: int, end: int, m: WasmModMeta, is_open:
         while k < fc && good;
         (ft, np) = decode_valtype_at(bytes, cur, end, true);
         mu = if np >= 0 && np < end then get_byte(bytes, np, -1) else -1;
-        if np < 0 || mu != WASM_MUT_CONST && mu != WASM_MUT_VAR {
+        if np < 0 || mu != WASM_FLAGS[#mutConst] && mu != WASM_FLAGS[#mutVar] {
           good' = false;
         } else {
           pl' = pl.push(ft).push(mu);
           cur' = np + 1;
         };
       };
-      if !fs.good then (fail_meta(m, WASM_MOD_ERR_TRUNC), -1) else (
-        add_ty(m, WASM_TY_KIND_STRUCT, is_open, f_off, fc, 0, 0, fs.pl),
+      if !fs.good then (fail_meta(m, #wasmTruncated), -1) else (
+        add_ty(m, WASM_TY_KIND[#struct], is_open, f_off, fc, 0, 0, fs.pl),
         fs.cur,
       )
     }
   } else {
     (et, np) = decode_valtype_at(bytes, pos + 1, end, true);
     mu = if np >= 0 && np < end then get_byte(bytes, np, -1) else -1;
-    if np < 0 || mu != WASM_MUT_CONST && mu != WASM_MUT_VAR then (fail_meta(m, WASM_MOD_ERR_TRUNC), -1) else (
-      add_ty(m, WASM_TY_KIND_ARRAY, is_open, 0, 0, et, mu, m.ty_pool.push(et)),
-      np + 1,
-    )
+    if np < 0 || mu != WASM_FLAGS[#mutConst] && mu != WASM_FLAGS[#mutVar] then (
+      fail_meta(m, #wasmTruncated),
+      -1,
+    ) else (add_ty(m, WASM_TY_KIND[#array], is_open, 0, 0, et, mu, m.ty_pool.push(et)), np + 1)
   }
 };
 
@@ -343,8 +336,8 @@ local parse_comp_type(bytes: [int], pos: int, end: int, m: WasmModMeta, is_open:
 local parse_sub_type(bytes: [int], pos: int, end: int, m: WasmModMeta) -> (WasmModMeta, int) {
   tag = if pos < end then get_byte(bytes, pos, -1) else -1;
   cur_ti = ty_count(m);
-  is_sub = tag == WASM_TY_SUB_FINAL || tag == WASM_TY_SUB;
-  is_open = if tag == WASM_TY_SUB then 1 else 0;
+  is_sub = tag == WASM_TY[#subFinal] || tag == WASM_TY[#sub];
+  is_open = if tag == WASM_TY[#sub] then 1 else 0;
   (ok_h, c_pos, sup) = if !is_sub { (true, pos, -1) } else {
     pk = read_u32_pk(bytes, pos + 1, end);
     sc = if pk >= 0 then pk_val(pk) else -1;
@@ -354,14 +347,7 @@ local parse_sub_type(bytes: [int], pos: int, end: int, m: WasmModMeta) -> (WasmM
       if sp < 0 || sv >= cur_ti || ty_fld(m, sv, 0, 0) < 4 then (false, -1, -1) else (true, pk_pos(sp), sv)
     }
   };
-  if !ok_h then (fail_meta(m, WASM_MOD_ERR_TRUNC), -1) else parse_comp_type(
-    bytes,
-    c_pos,
-    end,
-    m,
-    is_open,
-    sup,
-  )
+  if !ok_h then (fail_meta(m, #wasmTruncated), -1) else parse_comp_type(bytes, c_pos, end, m, is_open, sup)
 }
 
 /// Checks every newly added `ty_pool[pool_lo..)` concrete ref (params, results, struct fields, array elem)
@@ -379,17 +365,17 @@ local check_rec_group_refs(m: WasmModMeta, hi: int, pool_lo: int) -> bool = loop
 /// Parses the Type section (`sid == 1`) including WasmGC `rec` groups (`0x4E`) and ref-index bounds checks.
 parse_sec_type(bytes: [int], start: int, end: int, m: WasmModMeta) -> WasmModMeta {
   pk = read_u32_pk(bytes, start, end);
-  if pk < 0 { fail_meta(m, WASM_MOD_ERR_TRUNC) } else {
+  if pk < 0 { fail_meta(m, #wasmTruncated) } else {
     cnt = pk_val(pk);
     st = loop i {
       initial .cur = pk_pos(pk);
       initial .mm = m with { sec_type_cnt = cnt };
       while i < cnt && mm.ok;
       plo = mm.ty_pool.len;
-      is_rec = cur < end && get_byte(bytes, cur, -1) == WASM_TY_REC;
+      is_rec = cur < end && get_byte(bytes, cur, -1) == WASM_TY[#rec];
       rpk = if is_rec then read_u32_pk(bytes, cur + 1, end) else 0;
       if cur >= end || is_rec && rpk < 0 {
-        mm' = fail_meta(mm, WASM_MOD_ERR_TRUNC);
+        mm' = fail_meta(mm, #wasmTruncated);
       } else {
         rc = if is_rec then pk_val(rpk) else 1;
         p0 = if is_rec then pk_pos(rpk) else cur;
@@ -403,11 +389,11 @@ parse_sec_type(bytes: [int], start: int, end: int, m: WasmModMeta) -> WasmModMet
         };
         mm' = if rg.rm.ok && !check_rec_group_refs(rg.rm, ty_count(rg.rm), plo) then fail_meta(
           rg.rm,
-          WASM_MOD_ERR_TRUNC,
+          #wasmTruncated,
         ) else rg.rm;
         cur' = rg.p;
       };
     };
-    if st.mm.ok && st.cur != end then fail_meta(st.mm, WASM_MOD_ERR_TRUNC) else st.mm
+    if st.mm.ok && st.cur != end then fail_meta(st.mm, #wasmTruncated) else st.mm
   }
 }

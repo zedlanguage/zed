@@ -15,7 +15,7 @@ import lower.{lower_zir_module};
 
 import lower_demos.{lower_self_check};
 
-import lower_ir.{ZIR_BR_TABLE, ZirModule, zb_finish, zb_new, zb_op2, zb_push_code};
+import lower_ir.{ZIR_OP, ZirModule, zb_finish, zb_new, zb_op2, zb_push_code};
 
 import sections.{VAL_I32, VAL_I64, is_valid_utf8_bytes, sections_self_check, validate_core_module};
 
@@ -64,7 +64,7 @@ emit_corpus_json_scanner_module() -> [int] {
     zb_new(),
     "4 0 5 2 4 0 4 1 28 0 5 3 54 64 55 64 4 2 4 3 37 0 60 1 4 2 74 0 5 4 4 4 1 128 35 0 "
       ++ "56 64 54 64 54 64 54 64 54 64 4 4",
-  ).zb_op2(ZIR_BR_TABLE, 0, 2);
+  ).zb_op2(ZIR_OP[#brTable], 0, 2);
   // ASCII arms (+2, +6, +1) + RFC-3629 2-byte UTF-8 validator (0xC2..=0xDF).
   b1 = zb_push_code(
     b0,

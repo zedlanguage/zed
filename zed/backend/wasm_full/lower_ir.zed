@@ -5,16 +5,7 @@
 //! `i32`/`i64`/`f64`, structured `Gamma`/`Theta` control flow, `call`/`return_call` tail calls, dense
 //! `br_table` switches, `@cryptosafe` branchless `select`, and WasmGC heap operations.
 
-import consts.{
-  WASM_BLOCK_VOID,
-  WASM_OP_I64_CLZ,
-  WASM_OP_I64_CTZ,
-  WASM_OP_I64_POPCNT,
-  WASM_OP_I64_ROTL,
-  WASM_OP_I64_ROTR,
-  WASM_VAL_I32,
-  WASM_VAL_V128,
-};
+import consts.{WASM_OP, WASM_VAL};
 
 import leb128.{hex_byte_at};
 
@@ -122,21 +113,21 @@ zb_push_code(b: ZirBuilder, s: Utf8String) -> ZirBuilder {
     initial .a0 = b.arg0;
     initial .a1 = b.arg1;
     while pos < n;
-    c = bs[pos] else #outOfBounds -> 32;
-    if c <= 32 {
+    c = bs[pos] else #outOfBounds -> ASCII_CODE[#space];
+    if c <= ASCII_CODE[#space] {
       pos' = pos + 1;
     } else {
-      neg = c == 45;
+      neg = c == ASCII_CODE[#minus];
       p0 = if neg then pos + 1 else pos;
       num = loop {
         initial .p = p0;
         initial .val = 0;
         while p < n;
         d = bs[p] else #outOfBounds -> 0;
-        if d < 48 || d > 57 {
+        if d < ASCII_CODE[#zero] || d > ASCII_CODE[#nine] {
           break;
         };
-        val' = val * 10 + (d - 48);
+        val' = val * 10 + (d - ASCII_CODE[#zero]);
         p' = p + 1;
       };
       v = if neg then -num.val else num.val;
@@ -172,312 +163,165 @@ zb_finish(
   arg1: b.arg1,
 );
 
-/// Negative local/param type code for WasmGC `(ref null $ZedPair)` (`type 0`).
-TY_GC_PAIR = -1;
+/// ASCII byte codes used by `zb_push_code`.
+local ASCII_CODE = { #space -> 32, #minus -> 45, #zero -> 48, #nine -> 57 };
+
+/// Negative local/param type codes for standard Zed WasmGC heap references.
+TY_GC = { #pair -> -1, #arrI64 -> -2, #arrU8 -> -3 };
+
+/// Low-ZIR opcode numbers mapped by canonical opcode atom.
+ZIR_OP = {
+  #i32Const -> 1,
+  #i64Const -> 2,
+  #f64Const -> 3,
+  #localGet -> 4,
+  #localSet -> 5,
+  #localTee -> 6,
+  #drop -> 7,
+  #select -> 8,
+  #ctMaskFromBool -> 9,
+  #i64Add -> 10,
+  #i64Sub -> 11,
+  #i64Mul -> 12,
+  #i64DivS -> 13,
+  #i64RemS -> 14,
+  #i64And -> 15,
+  #i64Or -> 16,
+  #i64Xor -> 17,
+  #i64Shl -> 18,
+  #i64ShrS -> 19,
+  #i64ShrU -> 20,
+  #i64Eqz -> 21,
+  #i64Eq -> 22,
+  #i64Ne -> 23,
+  #i64LtS -> 24,
+  #i64GtS -> 25,
+  #i64LeS -> 26,
+  #i64GeS -> 27,
+  #i32Add -> 28,
+  #i32Sub -> 29,
+  #i32Mul -> 30,
+  #i32And -> 31,
+  #i32Or -> 32,
+  #i32Shl -> 33,
+  #i32ShrU -> 34,
+  #i32LtS -> 35,
+  #i32LtU -> 36,
+  #i32GeS -> 37,
+  #i32Eq -> 38,
+  #i32Eqz -> 39,
+  #i32WrapI64 -> 40,
+  #i64ExtendI32S -> 41,
+  #i64ExtendI32U -> 42,
+  #f64Add -> 43,
+  #f64Sub -> 44,
+  #f64Mul -> 45,
+  #f64Div -> 46,
+  #f64Sqrt -> 47,
+  #f64Lt -> 48,
+  #f64Le -> 49,
+  #f64Gt -> 50,
+  #f64ConvertI64S -> 51,
+  #i64TruncF64S -> 52,
+  #f64CanonNan -> 53,
+  #block -> 54,
+  #loop -> 55,
+  #if -> 56,
+  #else -> 57,
+  #end -> 58,
+  #br -> 59,
+  #brIf -> 60,
+  #brTable -> 61,
+  #return -> 62,
+  #call -> 63,
+  #returnCall -> 64,
+  #callIndirect -> 65,
+  #i64Load -> 70,
+  #i64Store -> 71,
+  #i32Load -> 72,
+  #i32Store -> 73,
+  #i32Load8U -> 74,
+  #i32Store8 -> 75,
+  #f64Load -> 76,
+  #f64Store -> 77,
+  #gcStructNew -> 80,
+  #gcStructGet -> 81,
+  #gcStructSet -> 82,
+  #gcArrayNewDefault -> 83,
+  #gcArrayGet -> 84,
+  #gcArrayGetU -> 85,
+  #gcArraySet -> 86,
+  #gcArrayLen -> 87,
+  #gcI31New -> 88,
+  #gcI31GetS -> 89,
+  #gcRefTest -> 90,
+  #gcRefCast -> 91,
+  #i64Clz -> 92,
+  #i64Ctz -> 93,
+  #i64Popcnt -> 94,
+  #i64Rotl -> 95,
+  #i64Rotr -> 96,
+  #i64Neg -> 97,
+};
+
+// Cross-package compatibility exports referenced by external integration harnesses.
+/// Compatibility alias for `ZIR_OP[#callIndirect]`.
+ZIR_CALL_INDIRECT = ZIR_OP[#callIndirect];
 
-/// Negative local/param type code for WasmGC `(ref null $ZedArrI64)` (`type 1`).
-TY_GC_ARR_I64 = -2;
+/// Compatibility alias for `ZIR_OP[#i64Add]`.
+ZIR_I64_ADD = ZIR_OP[#i64Add];
 
-/// Negative local/param type code for WasmGC `(ref null $ZedArrU8)` (`type 2`).
-TY_GC_ARR_U8 = -3;
+/// Compatibility alias for `ZIR_OP[#i64Const]`.
+ZIR_I64_CONST = ZIR_OP[#i64Const];
 
-/// Low-ZIR opcode: `i32.const a0`.
-ZIR_I32_CONST = 1;
+/// Compatibility alias for `ZIR_OP[#i64Mul]`.
+ZIR_I64_MUL = ZIR_OP[#i64Mul];
 
-/// Low-ZIR opcode: `i64.const a0`.
-ZIR_I64_CONST = 2;
+/// Compatibility alias for `ZIR_OP[#i64Or]`.
+ZIR_I64_OR = ZIR_OP[#i64Or];
 
-/// Low-ZIR opcode: `f64.const (lo32=a0, hi32=a1)`.
-ZIR_F64_CONST = 3;
+/// Compatibility alias for `ZIR_OP[#i64Rotl]`.
+ZIR_I64_ROTL = ZIR_OP[#i64Rotl];
 
-/// Low-ZIR opcode: `local.get a0`.
-ZIR_LOCAL_GET = 4;
+/// Compatibility alias for `ZIR_OP[#i64Shl]`.
+ZIR_I64_SHL = ZIR_OP[#i64Shl];
 
-/// Low-ZIR opcode: `local.set a0`.
-ZIR_LOCAL_SET = 5;
+/// Compatibility alias for `ZIR_OP[#i64ShrU]`.
+ZIR_I64_SHR_U = ZIR_OP[#i64ShrU];
 
-/// Low-ZIR opcode: `local.tee a0`.
-ZIR_LOCAL_TEE = 6;
+/// Compatibility alias for `ZIR_OP[#localGet]`.
+ZIR_LOCAL_GET = ZIR_OP[#localGet];
 
-/// Low-ZIR opcode: `drop`.
-ZIR_DROP = 7;
+/// Compatibility alias for `ZIR_OP[#localSet]`.
+ZIR_LOCAL_SET = ZIR_OP[#localSet];
 
-/// Low-ZIR opcode: branchless `select`.
-ZIR_SELECT = 8;
-
-/// Low-ZIR opcode: branchless `i32` bool to `i64` mask (`0` or `-1`).
-ZIR_CT_MASK_FROM_BOOL = 9;
-
-/// Low-ZIR opcode: `i64.add`.
-ZIR_I64_ADD = 10;
-
-/// Low-ZIR opcode: `i64.sub`.
-ZIR_I64_SUB = 11;
-
-/// Low-ZIR opcode: `i64.mul`.
-ZIR_I64_MUL = 12;
-
-/// Low-ZIR opcode: `i64.div_s` (forbidden in `@cryptosafe`).
-ZIR_I64_DIV_S = 13;
-
-/// Low-ZIR opcode: `i64.rem_s` (forbidden in `@cryptosafe`).
-ZIR_I64_REM_S = 14;
-
-/// Low-ZIR opcode: `i64.and`.
-ZIR_I64_AND = 15;
-
-/// Low-ZIR opcode: `i64.or`.
-ZIR_I64_OR = 16;
-
-/// Low-ZIR opcode: `i64.xor`.
-ZIR_I64_XOR = 17;
-
-/// Low-ZIR opcode: `i64.shl`.
-ZIR_I64_SHL = 18;
-
-/// Low-ZIR opcode: `i64.shr_s`.
-ZIR_I64_SHR_S = 19;
-
-/// Low-ZIR opcode: `i64.shr_u`.
-ZIR_I64_SHR_U = 20;
-
-/// Low-ZIR opcode: `i64.eqz`.
-ZIR_I64_EQZ = 21;
-
-/// Low-ZIR opcode: `i64.eq`.
-ZIR_I64_EQ = 22;
-
-/// Low-ZIR opcode: `i64.ne`.
-ZIR_I64_NE = 23;
-
-/// Low-ZIR opcode: `i64.lt_s`.
-ZIR_I64_LT_S = 24;
-
-/// Low-ZIR opcode: `i64.gt_s`.
-ZIR_I64_GT_S = 25;
-
-/// Low-ZIR opcode: `i64.le_s`.
-ZIR_I64_LE_S = 26;
-
-/// Low-ZIR opcode: `i64.ge_s`.
-ZIR_I64_GE_S = 27;
-
-/// Low-ZIR opcode: `i32.add`.
-ZIR_I32_ADD = 28;
-
-/// Low-ZIR opcode: `i32.sub`.
-ZIR_I32_SUB = 29;
-
-/// Low-ZIR opcode: `i32.mul`.
-ZIR_I32_MUL = 30;
-
-/// Low-ZIR opcode: `i32.and`.
-ZIR_I32_AND = 31;
-
-/// Low-ZIR opcode: `i32.or`.
-ZIR_I32_OR = 32;
-
-/// Low-ZIR opcode: `i32.shl`.
-ZIR_I32_SHL = 33;
-
-/// Low-ZIR opcode: `i32.shr_u`.
-ZIR_I32_SHR_U = 34;
-
-/// Low-ZIR opcode: `i32.lt_s`.
-ZIR_I32_LT_S = 35;
-
-/// Low-ZIR opcode: `i32.lt_u`.
-ZIR_I32_LT_U = 36;
-
-/// Low-ZIR opcode: `i32.ge_s`.
-ZIR_I32_GE_S = 37;
-
-/// Low-ZIR opcode: `i32.eq`.
-ZIR_I32_EQ = 38;
-
-/// Low-ZIR opcode: `i32.eqz`.
-ZIR_I32_EQZ = 39;
-
-/// Low-ZIR opcode: `i32.wrap_i64`.
-ZIR_I32_WRAP_I64 = 40;
-
-/// Low-ZIR opcode: `i64.extend_i32_s`.
-ZIR_I64_EXTEND_I32_S = 41;
-
-/// Low-ZIR opcode: `i64.extend_i32_u`.
-ZIR_I64_EXTEND_I32_U = 42;
-
-/// Low-ZIR opcode: `f64.add` (forbidden in `@cryptosafe`).
-ZIR_F64_ADD = 43;
-
-/// Low-ZIR opcode: `f64.sub` (forbidden in `@cryptosafe`).
-ZIR_F64_SUB = 44;
-
-/// Low-ZIR opcode: `f64.mul` (forbidden in `@cryptosafe`).
-ZIR_F64_MUL = 45;
-
-/// Low-ZIR opcode: `f64.div` (forbidden in `@cryptosafe`).
-ZIR_F64_DIV = 46;
-
-/// Low-ZIR opcode: `f64.sqrt` (forbidden in `@cryptosafe`).
-ZIR_F64_SQRT = 47;
-
-/// Low-ZIR opcode: `f64.lt` (forbidden in `@cryptosafe`).
-ZIR_F64_LT = 48;
-
-/// Low-ZIR opcode: `f64.le` (forbidden in `@cryptosafe`).
-ZIR_F64_LE = 49;
-
-/// Low-ZIR opcode: `f64.gt` (forbidden in `@cryptosafe`).
-ZIR_F64_GT = 50;
-
-/// Low-ZIR opcode: `f64.convert_i64_s` (forbidden in `@cryptosafe`).
-ZIR_F64_CONVERT_I64_S = 51;
-
-/// Low-ZIR opcode: `i64.trunc_f64_s` (forbidden in `@cryptosafe`).
-ZIR_I64_TRUNC_F64_S = 52;
-
-/// Low-ZIR opcode: canonical quiet-NaN normalization on `f64` local `a0`.
-ZIR_F64_CANON_NAN = 53;
-
-/// Low-ZIR opcode: structured `block a0`.
-ZIR_BLOCK = 54;
-
-/// Low-ZIR opcode: structured `loop a0`.
-ZIR_LOOP = 55;
-
-/// Low-ZIR opcode: structured `Gamma` `if a0` (`a1=1` marks secret condition).
-ZIR_IF = 56;
-
-/// Low-ZIR opcode: `else`.
-ZIR_ELSE = 57;
-
-/// Low-ZIR opcode: `end`.
-ZIR_END = 58;
-
-/// Low-ZIR opcode: `br a0`.
-ZIR_BR = 59;
-
-/// Low-ZIR opcode: `br_if a0` (`a1=1` marks secret condition).
-ZIR_BR_IF = 60;
-
-/// Low-ZIR opcode: dense `br_table` referencing `br_tables[a0]` with default `a1`.
-ZIR_BR_TABLE = 61;
-
-/// Low-ZIR opcode: `return`.
-ZIR_RETURN = 62;
-
-/// Low-ZIR opcode: direct function `call a0`.
-ZIR_CALL = 63;
-
-/// Low-ZIR opcode: tail call `return_call a0` (`0x12`).
-ZIR_RETURN_CALL = 64;
-
-/// Low-ZIR opcode: indirect table call `call_indirect type=(ty_offset+a0) table=0` (`0x11`).
-ZIR_CALL_INDIRECT = 65;
-
-/// Low-ZIR opcode: `i64.load offset=a0`.
-ZIR_I64_LOAD = 70;
-
-/// Low-ZIR opcode: `i64.store offset=a0`.
-ZIR_I64_STORE = 71;
-
-/// Low-ZIR opcode: `i32.load offset=a0`.
-ZIR_I32_LOAD = 72;
-
-/// Low-ZIR opcode: `i32.store offset=a0`.
-ZIR_I32_STORE = 73;
-
-/// Low-ZIR opcode: `i32.load8_u offset=a0`.
-ZIR_I32_LOAD8_U = 74;
-
-/// Low-ZIR opcode: `i32.store8 offset=a0`.
-ZIR_I32_STORE8 = 75;
-
-/// Low-ZIR opcode: `f64.load offset=a0`.
-ZIR_F64_LOAD = 76;
-
-/// Low-ZIR opcode: `f64.store offset=a0`.
-ZIR_F64_STORE = 77;
-
-/// Low-ZIR opcode: WasmGC `struct.new a0`.
-ZIR_GC_STRUCT_NEW = 80;
-
-/// Low-ZIR opcode: WasmGC `struct.get a0 a1`.
-ZIR_GC_STRUCT_GET = 81;
-
-/// Low-ZIR opcode: WasmGC `struct.set a0 a1`.
-ZIR_GC_STRUCT_SET = 82;
-
-/// Low-ZIR opcode: WasmGC `array.new_default a0`.
-ZIR_GC_ARRAY_NEW_DEFAULT = 83;
-
-/// Low-ZIR opcode: WasmGC `array.get a0`.
-ZIR_GC_ARRAY_GET = 84;
-
-/// Low-ZIR opcode: WasmGC `array.get_u a0`.
-ZIR_GC_ARRAY_GET_U = 85;
-
-/// Low-ZIR opcode: WasmGC `array.set a0`.
-ZIR_GC_ARRAY_SET = 86;
-
-/// Low-ZIR opcode: WasmGC `array.len`.
-ZIR_GC_ARRAY_LEN = 87;
-
-/// Low-ZIR opcode: WasmGC `i31.new`.
-ZIR_GC_I31_NEW = 88;
-
-/// Low-ZIR opcode: WasmGC `i31.get_s`.
-ZIR_GC_I31_GET_S = 89;
-
-/// Low-ZIR opcode: WasmGC `ref.test a0`.
-ZIR_GC_REF_TEST = 90;
-
-/// Low-ZIR opcode: WasmGC `ref.cast a0`.
-ZIR_GC_REF_CAST = 91;
-
-/// Low-ZIR opcode: `i64.clz` (`0x79`).
-ZIR_I64_CLZ = 92;
-
-/// Low-ZIR opcode: `i64.ctz` (`0x7A`).
-ZIR_I64_CTZ = 93;
-
-/// Low-ZIR opcode: `i64.popcnt` (`0x7B`).
-ZIR_I64_POPCNT = 94;
-
-/// Low-ZIR opcode: `i64.rotl` (`0x89`).
-ZIR_I64_ROTL = 95;
-
-/// Low-ZIR opcode: `i64.rotr` (`0x8A`).
-ZIR_I64_ROTR = 96;
-
-/// Low-ZIR opcode: 64-bit signed negation (`0 - x`, or overflow-checked `S1BigInt` neg when `arg1 == 1`).
-ZIR_I64_NEG = 97;
+/// Compatibility alias for `ZIR_OP[#localTee]`.
+ZIR_LOCAL_TEE = ZIR_OP[#localTee];
 
 /// Secondary operand flag (`arg1 == 1`) enabling exact 64-bit `int` overflow promotion to `S1BigInt`.
 ZIR_INT_CHECKED = 1;
 
 /// Maps zero-operand arithmetic/comparison/bitmanip Low-ZIR opcodes (`10..=52`, `92..=96`) to Wasm bytes.
-map_simple_core_op(op: int) -> int = if op == ZIR_I64_CLZ { WASM_OP_I64_CLZ } else if op == ZIR_I64_CTZ {
-  WASM_OP_I64_CTZ
-} else if op == ZIR_I64_POPCNT { WASM_OP_I64_POPCNT } else if op == ZIR_I64_ROTL {
-  WASM_OP_I64_ROTL
-} else if op == ZIR_I64_ROTR { WASM_OP_I64_ROTR } else if op < ZIR_I64_ADD || op > ZIR_I64_TRUNC_F64_S {
-  -1
-} else {
+map_simple_core_op(op: int) -> int = if op == ZIR_OP[#i64Clz] { WASM_OP[#i64Clz] } else if op
+  == ZIR_OP[#i64Ctz] { WASM_OP[#i64Ctz] } else if op == ZIR_OP[#i64Popcnt] { WASM_OP[#i64Popcnt] } else if op
+  == ZIR_OP[#i64Rotl] { WASM_OP[#i64Rotl] } else if op == ZIR_OP[#i64Rotr] { WASM_OP[#i64Rotr] } else if op
+  < ZIR_OP[#i64Add]
+  || op > ZIR_OP[#i64TruncF64S] { -1 } else {
   hex_byte_at(
     "7c7d7e7f81838485868788505152535557596a6b6c7172747648494e4645a7acada0a1a2a39f636564b9b0",
-    op - ZIR_I64_ADD,
+    op - ZIR_OP[#i64Add],
   )
 };
 
 /// Returns `true` iff [bt] is a valid core WebAssembly block result type (`void`, `v128`, `f64..i32`).
-is_valid_block_type(bt: int) -> bool = bt == WASM_BLOCK_VOID || bt >= WASM_VAL_V128 && bt <= WASM_VAL_I32;
+is_valid_block_type(bt: int) -> bool = bt == WASM_VAL[#blockVoid]
+  || bt >= WASM_VAL[#v128] && bt <= WASM_VAL[#i32];
 
 /// Validates standard Zed WasmGC type/field indices (`0=$ZedPair(2)`, `1=$ZedArrI64`, `2=$ZedArrU8`).
 is_valid_gc_op_args(op: int, a0: int, a1: int) -> bool = if a0 < 0 || a1 < 0 { false } else if op
-  == ZIR_GC_STRUCT_NEW { a0 == 0 } else if op == ZIR_GC_STRUCT_GET || op == ZIR_GC_STRUCT_SET {
+  == ZIR_OP[#gcStructNew] { a0 == 0 } else if op == ZIR_OP[#gcStructGet] || op == ZIR_OP[#gcStructSet] {
   a0 == 0 && a1 <= 1
-} else if op == ZIR_GC_ARRAY_NEW_DEFAULT || op == ZIR_GC_ARRAY_SET { a0 == 1 || a0 == 2 } else if op
-  == ZIR_GC_ARRAY_GET { a0 == 1 } else if op == ZIR_GC_ARRAY_GET_U { a0 == 2 } else if op == ZIR_GC_REF_TEST
-  || op == ZIR_GC_REF_CAST { a0 <= 2 } else { true };
+} else if op == ZIR_OP[#gcArrayNewDefault] || op == ZIR_OP[#gcArraySet] { a0 == 1 || a0 == 2 } else if op
+  == ZIR_OP[#gcArrayGet] { a0 == 1 } else if op == ZIR_OP[#gcArrayGetU] { a0 == 2 } else if op
+  == ZIR_OP[#gcRefTest]
+  || op == ZIR_OP[#gcRefCast] { a0 <= 2 } else { true };

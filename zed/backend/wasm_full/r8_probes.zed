@@ -1,39 +1,9 @@
 //! Round-8 adversarial soundness & `@cryptosafe` exploit probe suite for `zed/backend/wasm_full/`
 //! (`PortCaps = []`).
 
-import consts.{
-  WASM_ALIGN_1,
-  WASM_EXT_FUNC,
-  WASM_MUT_CONST,
-  WASM_MUT_VAR,
-  WASM_OP_DROP,
-  WASM_OP_END,
-  WASM_OP_GLOBAL_GET,
-  WASM_OP_I32_CONST,
-  WASM_OP_I32_LOAD8_U,
-  WASM_OP_I64_CONST,
-  WASM_OP_LOCAL_GET,
-  WASM_OP_PREFIX_GC,
-  WASM_OP_PREFIX_MISC,
-  WASM_OP_REF_FUNC,
-  WASM_OP_REF_NULL,
-  WASM_OP_SELECT,
-  WASM_REF_NONNULL,
-  WASM_REF_NULL,
-  WASM_SEC_CODE,
-  WASM_SEC_DATA,
-  WASM_SEC_GLOBAL,
-  WASM_SEC_TABLE,
-  WASM_TY_FUNC,
-  WASM_TY_STRUCT,
-  WASM_TY_SUB,
-  WASM_VAL_ANYREF,
-  WASM_VAL_FUNCREF,
-  WASM_VAL_I32,
-  WASM_VAL_I64,
-};
+import consts.{WASM_ALIGN, WASM_EXT, WASM_FLAGS, WASM_OP, WASM_SEC, WASM_TY, WASM_VAL};
 
-import opcodes_ext.{GC_OP_STRUCT_NEW_DEFAULT, MISC_OP_MEMORY_COPY, MISC_OP_MEMORY_FILL};
+import opcodes_ext.{GC_OP, MISC_OP};
 
 import leb128.{append_bytes};
 
@@ -54,38 +24,20 @@ import sections.{
   wasm_core_header,
 };
 
-/// Probe ID: global init expression type mismatch (`i64` global initialized with `i32.const`).
-local R8_BAD_GLOBAL_INIT_TY = 0;
-
-/// Probe ID: global init expression reading a mutable local global (`global.get 0`).
-local R8_BAD_GLOBAL_INIT_MUT = 1;
-
-/// Probe ID: `ref.func` referencing out-of-range function index.
-local R8_BAD_REF_FUNC_OOB = 2;
-
-/// Probe ID: `ref.null` with non-heap type (`i32`).
-local R8_BAD_REF_NULL_TY = 3;
-
-/// Probe ID: active data segment offset expression returning `i64` instead of `i32`.
-local R8_BAD_DATA_OFF_TY = 4;
-
-/// Probe ID: table section with non-reference element type (`i32`).
-local R8_BAD_TABLE_ELEM_TY = 5;
-
-/// Probe ID: code section with trailing unconsumed payload bytes.
-local R8_BAD_CODE_TRAILING = 6;
-
-/// Probe ID: struct field referencing invalid type constructor byte.
-local R8_BAD_STRUCT_FIELD_TY = 7;
-
-/// Probe ID: `sub` type entry with invalid supertype self-cycle.
-local R8_BAD_SUB_SELF_CYCLE = 8;
-
-/// Probe ID: WasmGC `select` between incompatible `(ref 0)` and `anyref`.
-local R8_BAD_GC_SELECT_REF = 9;
-
-/// Probe ID: nullable `(ref null 0)` returned where non-nullable `(ref 0)` is expected.
-local R8_BAD_GC_NULLABLE_RET = 10;
+/// R8 invalid-module probe case IDs (`0..=10`).
+local R8_BAD = {
+  #globalInitTy -> 0,
+  #globalInitMut -> 1,
+  #refFuncOob -> 2,
+  #refNullTy -> 3,
+  #dataOffTy -> 4,
+  #tableElemTy -> 5,
+  #codeTrailing -> 6,
+  #structFieldTy -> 7,
+  #subSelfCycle -> 8,
+  #gcSelectRef -> 9,
+  #gcNullableRet -> 10,
+};
 
 /// Total number of Round-8 invalid-Wasm rejection probes (`0..=11`).
 local R8_INVALID_PROBE_COUNT = 12;
@@ -102,22 +54,22 @@ local mod_rej(bytes: [int]) -> bool = match validate_core_module(bytes) {
 /// ## Returns
 /// Valid core WebAssembly binary bytes exercising `memory.fill`, `memory.copy`, and `i32.load8_u`.
 emit_r8_bulk_mem_ct_demo() -> [int] {
-  ic = WASM_OP_I32_CONST;
-  mc = WASM_OP_PREFIX_MISC;
+  ic = WASM_OP[#i32Const];
+  mc = WASM_OP[#prefixMisc];
   s_ty = emit_type_section(1, encode_func_type([VAL_I32()], [VAL_I32()]));
   s_fn = emit_function_section([0]);
   s_me = emit_memory_section(1, 1);
-  s_ex = emit_export_section(1, encode_export_entry("bulk_ct", WASM_EXT_FUNC, 0));
+  s_ex = emit_export_section(1, encode_export_entry("bulk_ct", WASM_EXT[#func], 0));
   body = [
     0,
     ic,
     0,
-    WASM_OP_LOCAL_GET,
+    WASM_OP[#localGet],
     0,
     ic,
     4,
     mc,
-    MISC_OP_MEMORY_FILL,
+    MISC_OP[#memoryFill],
     0,
     ic,
     16,
@@ -126,15 +78,15 @@ emit_r8_bulk_mem_ct_demo() -> [int] {
     ic,
     4,
     mc,
-    MISC_OP_MEMORY_COPY,
+    MISC_OP[#memoryCopy],
     0,
     0,
     ic,
     16,
-    WASM_OP_I32_LOAD8_U,
-    WASM_ALIGN_1,
+    WASM_OP[#i32Load8U],
+    WASM_ALIGN[#a1],
     0,
-    WASM_OP_END,
+    WASM_OP[#end],
   ];
   s_cd = emit_code_section(1, encode_code_body(body));
   m0 = append_bytes(append_bytes(wasm_core_header(), s_ty), s_fn);
@@ -143,35 +95,44 @@ emit_r8_bulk_mem_ct_demo() -> [int] {
 
 /// Emits Round-8 malformed WasmGC probes `9..=11`.
 local emit_r8_invalid_gc(hdr: [int], id: int) -> [int] {
-  gc = WASM_OP_PREFIX_GC;
-  nd = GC_OP_STRUCT_NEW_DEFAULT;
-  en = WASM_OP_END;
-  if id == R8_BAD_GC_SELECT_REF {
+  gc = WASM_OP[#prefixGc];
+  nd = GC_OP[#structNewDefault];
+  en = WASM_OP[#end];
+  if id == R8_BAD[#gcSelectRef] {
     s_ty = emit_type_section(
       2,
-      append_bytes([WASM_TY_STRUCT, 0], [WASM_TY_FUNC, 1, WASM_VAL_ANYREF, 1, WASM_REF_NONNULL, 0]),
+      append_bytes(
+        [WASM_TY[#struct], 0],
+        [WASM_TY[#func], 1, WASM_VAL[#anyref], 1, WASM_VAL[#refNonnull], 0],
+      ),
     );
     s_cd = emit_code_section(
       1,
-      encode_code_body([0, gc, nd, 0, WASM_OP_LOCAL_GET, 0, WASM_OP_I32_CONST, 1, WASM_OP_SELECT, en]),
+      encode_code_body([0, gc, nd, 0, WASM_OP[#localGet], 0, WASM_OP[#i32Const], 1, WASM_OP[#select], en]),
     );
     append_bytes(append_bytes(append_bytes(hdr, s_ty), emit_function_section([1])), s_cd)
-  } else if id == R8_BAD_GC_NULLABLE_RET {
+  } else if id == R8_BAD[#gcNullableRet] {
     s_ty = emit_type_section(
       2,
-      append_bytes([WASM_TY_STRUCT, 0], [WASM_TY_FUNC, 1, WASM_REF_NULL, 0, 1, WASM_REF_NONNULL, 0]),
+      append_bytes(
+        [WASM_TY[#struct], 0],
+        [WASM_TY[#func], 1, WASM_VAL[#refNull], 0, 1, WASM_VAL[#refNonnull], 0],
+      ),
     );
-    s_cd = emit_code_section(1, encode_code_body([0, WASM_OP_LOCAL_GET, 0, en]));
+    s_cd = emit_code_section(1, encode_code_body([0, WASM_OP[#localGet], 0, en]));
     append_bytes(append_bytes(append_bytes(hdr, s_ty), emit_function_section([1])), s_cd)
   } else {
     s_ty = emit_type_section(
       3,
       append_bytes(
-        append_bytes([WASM_TY_STRUCT, 0], [WASM_TY_STRUCT, 1, WASM_REF_NONNULL, 0, WASM_MUT_CONST]),
+        append_bytes(
+          [WASM_TY[#struct], 0],
+          [WASM_TY[#struct], 1, WASM_VAL[#refNonnull], 0, WASM_FLAGS[#mutConst]],
+        ),
         encode_func_type([], []),
       ),
     );
-    s_cd = emit_code_section(1, encode_code_body([0, gc, nd, 1, WASM_OP_DROP, en]));
+    s_cd = emit_code_section(1, encode_code_body([0, gc, nd, 1, WASM_OP[#drop], en]));
     append_bytes(append_bytes(append_bytes(hdr, s_ty), emit_function_section([2])), s_cd)
   }
 }
@@ -185,35 +146,36 @@ local emit_r8_invalid_gc(hdr: [int], id: int) -> [int] {
 /// Intentionally invalid WebAssembly binary bytes expected to be rejected by `validate_core_module`.
 emit_r8_invalid_wasm(id: int) -> [int] {
   hdr = wasm_core_header();
-  en = WASM_OP_END;
-  mc = WASM_MUT_CONST;
-  i32 = WASM_VAL_I32;
-  if id == R8_BAD_GLOBAL_INIT_TY {
-    append_bytes(hdr, mk_sec(WASM_SEC_GLOBAL, [1, WASM_VAL_I64, mc, WASM_OP_I32_CONST, 1, en]))
-  } else if id == R8_BAD_GLOBAL_INIT_MUT {
+  en = WASM_OP[#end];
+  mc = WASM_FLAGS[#mutConst];
+  i32 = WASM_VAL[#i32];
+  if id == R8_BAD[#globalInitTy] {
+    append_bytes(hdr, mk_sec(WASM_SEC[#global], [1, WASM_VAL[#i64], mc, WASM_OP[#i32Const], 1, en]))
+  } else if id == R8_BAD[#globalInitMut] {
     append_bytes(
       hdr,
       mk_sec(
-        WASM_SEC_GLOBAL,
-        [2, i32, WASM_MUT_VAR, WASM_OP_I32_CONST, 0, en, i32, mc, WASM_OP_GLOBAL_GET, 0, en],
+        WASM_SEC[#global],
+        [2, i32, WASM_FLAGS[#mutVar], WASM_OP[#i32Const], 0, en, i32, mc, WASM_OP[#globalGet], 0, en],
       ),
     )
-  } else if id == R8_BAD_REF_FUNC_OOB {
-    append_bytes(hdr, mk_sec(WASM_SEC_GLOBAL, [1, WASM_VAL_FUNCREF, mc, WASM_OP_REF_FUNC, 231, 7, en]))
-  } else if id == R8_BAD_REF_NULL_TY {
-    append_bytes(hdr, mk_sec(WASM_SEC_GLOBAL, [1, i32, mc, WASM_OP_REF_NULL, i32, en]))
-  } else if id == R8_BAD_DATA_OFF_TY {
+  } else if id == R8_BAD[#refFuncOob] {
+    append_bytes(hdr, mk_sec(WASM_SEC[#global], [1, WASM_VAL[#funcref], mc, WASM_OP[#refFunc], 231, 7, en]))
+  } else if id == R8_BAD[#refNullTy] {
+    append_bytes(hdr, mk_sec(WASM_SEC[#global], [1, i32, mc, WASM_OP[#refNull], i32, en]))
+  } else if id == R8_BAD[#dataOffTy] {
     append_bytes(
       append_bytes(hdr, emit_memory_section(1, 1)),
-      mk_sec(WASM_SEC_DATA, [1, 0, WASM_OP_I64_CONST, 0, en, 1, 42]),
+      mk_sec(WASM_SEC[#data], [1, 0, WASM_OP[#i64Const], 0, en, 1, 42]),
     )
-  } else if id == R8_BAD_TABLE_ELEM_TY {
-    append_bytes(hdr, mk_sec(WASM_SEC_TABLE, [1, i32, 0, 1]))
-  } else if id == R8_BAD_CODE_TRAILING { append_bytes(hdr, mk_sec(WASM_SEC_CODE, [0, 1, 2, 3])) } else if id
-    == R8_BAD_STRUCT_FIELD_TY {
-    append_bytes(hdr, emit_type_section(1, [WASM_TY_STRUCT, 1, WASM_REF_NULL, WASM_REF_NULL, 0]))
-  } else if id == R8_BAD_SUB_SELF_CYCLE {
-    append_bytes(hdr, emit_type_section(1, [WASM_TY_SUB, 1, 0, WASM_TY_STRUCT, 0]))
+  } else if id == R8_BAD[#tableElemTy] {
+    append_bytes(hdr, mk_sec(WASM_SEC[#table], [1, i32, 0, 1]))
+  } else if id == R8_BAD[#codeTrailing] {
+    append_bytes(hdr, mk_sec(WASM_SEC[#code], [0, 1, 2, 3]))
+  } else if id == R8_BAD[#structFieldTy] {
+    append_bytes(hdr, emit_type_section(1, [WASM_TY[#struct], 1, WASM_VAL[#refNull], WASM_VAL[#refNull], 0]))
+  } else if id == R8_BAD[#subSelfCycle] {
+    append_bytes(hdr, emit_type_section(1, [WASM_TY[#sub], 1, 0, WASM_TY[#struct], 0]))
   } else { emit_r8_invalid_gc(hdr, id) }
 }
 

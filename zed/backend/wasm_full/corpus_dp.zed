@@ -6,31 +6,7 @@ import leb128.{get_byte, push_u32_le, set_byte};
 
 import lower.{lower_zir_module};
 
-import lower_ir.{
-  TY_GC_ARR_I64,
-  ZIR_BLOCK,
-  ZIR_BR,
-  ZIR_BR_IF,
-  ZIR_END,
-  ZIR_GC_ARRAY_GET,
-  ZIR_GC_ARRAY_SET,
-  ZIR_I32_CONST,
-  ZIR_I32_LT_S,
-  ZIR_I32_SUB,
-  ZIR_I64_ADD,
-  ZIR_I64_CONST,
-  ZIR_I64_LT_S,
-  ZIR_IF,
-  ZIR_LOCAL_GET,
-  ZIR_LOCAL_SET,
-  ZIR_LOOP,
-  ZirModule,
-  zb_finish,
-  zb_new,
-  zb_op,
-  zb_op1,
-  zb_push_code,
-};
+import lower_ir.{TY_GC, ZIR_OP, ZirModule, zb_finish, zb_new, zb_op, zb_op1, zb_push_code};
 
 import sections.{BLOCK_VOID, VAL_I32, VAL_I64, validate_core_module};
 
@@ -206,24 +182,24 @@ emit_corpus_knapsack_wasmgc_module() -> [int] {
     wi = get_byte(ws, it, 1);
     vi = get_byte(vs, it, 0);
     b1 = zb_push_code(b, "4 0 5 2 54 64 55 64 4 2")
-      .zb_op1(ZIR_I32_CONST, wi)
-      .zb_op(ZIR_I32_LT_S)
-      .zb_op1(ZIR_BR_IF, 1)
-      .zb_op1(ZIR_LOCAL_GET, 1)
-      .zb_op1(ZIR_LOCAL_GET, 2)
-      .zb_op1(ZIR_I32_CONST, wi)
-      .zb_op(ZIR_I32_SUB)
-      .zb_op1(ZIR_GC_ARRAY_GET, 1)
-      .zb_op1(ZIR_I64_CONST, vi)
-      .zb_op(ZIR_I64_ADD)
-      .zb_op1(ZIR_LOCAL_SET, 3);
+      .zb_op1(ZIR_OP[#i32Const], wi)
+      .zb_op(ZIR_OP[#i32LtS])
+      .zb_op1(ZIR_OP[#brIf], 1)
+      .zb_op1(ZIR_OP[#localGet], 1)
+      .zb_op1(ZIR_OP[#localGet], 2)
+      .zb_op1(ZIR_OP[#i32Const], wi)
+      .zb_op(ZIR_OP[#i32Sub])
+      .zb_op1(ZIR_OP[#gcArrayGet], 1)
+      .zb_op1(ZIR_OP[#i64Const], vi)
+      .zb_op(ZIR_OP[#i64Add])
+      .zb_op1(ZIR_OP[#localSet], 3);
     b' = zb_push_code(
       b1,
       "4 1 4 2 84 1 4 3 24 0 56 64 4 1 4 2 4 3 86 1 58 0 4 2 1 1 29 0 5 2 59 0 58 0 58 0",
     );
   }.b;
   body = zb_push_code(b_loop, "4 1 4 0 84 1");
-  f = zb_finish("knapsack_gc", [VAL_I32()], VAL_I64(), [TY_GC_ARR_I64, VAL_I32(), VAL_I64()], body);
+  f = zb_finish("knapsack_gc", [VAL_I32()], VAL_I64(), [TY_GC[#arrI64], VAL_I32(), VAL_I64()], body);
   m = ZirModule(funcs: [f], use_gc: true, mem_pages: 0, data_bytes: [], br_tables: [], is_cryptosafe: false);
   lower_zir_module(m)
     else (#cryptosafeViolation | #wasmGcRequired | #wasmInvalidBrTable | #wasmInvalidZirOp) -> []

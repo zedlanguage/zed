@@ -4,43 +4,32 @@
 //! All encoders and decoders are strictly iterative (`O(1)` per value, `O(n)` per stream) and preserve
 //! Perceus `RC=1` in-place mutation invariants on `[int]` byte vectors.
 
-local LEB_BYTE_RADIX = 256;
+/// LEB128 framing, shift, and byte-limit constants.
+local LEB = {
+  #byteRadix -> 256,
+  #contBit -> 128,
+  #low7Mask -> 127,
+  #signBit -> 64,
+  #shiftStep -> 7,
+  #maxBytes32 -> 5,
+  #maxBytes64 -> 10,
+  #lastIdx64 -> 9,
+  #signShift64 -> 63,
+  #encodeFuel -> 12,
+};
 
-local LEB_CONT_BIT = 128;
-
-local LEB_LOW7_MASK = 127;
-
-local LEB_SIGN_BIT = 64;
-
-local LEB_SHIFT_STEP = 7;
-
-local LEB32_MAX_BYTES = 5;
-
-local LEB64_MAX_BYTES = 10;
-
-local LEB64_LAST_IDX = 9;
-
-local LEB64_SIGN_SHIFT = 63;
-
-local LEB_ENCODE_FUEL = 12;
-
-local ASCII_ZERO = 48;
-
-local ASCII_NINE = 57;
-
-local ASCII_UPPER_A = 65;
-
-local ASCII_UPPER_F = 70;
-
-local ASCII_UPPER_OFF = 55;
-
-local ASCII_LOWER_A = 97;
-
-local ASCII_LOWER_F = 102;
-
-local ASCII_LOWER_OFF = 87;
-
-local HEX_RADIX = 16;
+/// ASCII digit and hex character code bounds.
+local ASCII = {
+  #zero -> 48,
+  #nine -> 57,
+  #upperA -> 65,
+  #upperF -> 70,
+  #upperOff -> 55,
+  #lowerA -> 97,
+  #lowerF -> 102,
+  #lowerOff -> 87,
+  #hexRadix -> 16,
+};
 
 /// Decoded LEB128 integer paired with the byte offset immediately following the encoded sequence.
 ///
@@ -84,31 +73,31 @@ append_bytes(dst: [int], src: [int]) -> [int] {
 
 /// Appends a 32-bit unsigned integer [val] in little-endian order (4 bytes).
 push_u32_le(buf: [int], val: int) -> [int] {
-  b0 = val mod LEB_BYTE_RADIX;
-  q1 = val div LEB_BYTE_RADIX;
-  b1 = q1 mod LEB_BYTE_RADIX;
-  q2 = q1 div LEB_BYTE_RADIX;
-  b2 = q2 mod LEB_BYTE_RADIX;
-  b3 = q2 div LEB_BYTE_RADIX mod LEB_BYTE_RADIX;
+  b0 = val mod LEB[#byteRadix];
+  q1 = val div LEB[#byteRadix];
+  b1 = q1 mod LEB[#byteRadix];
+  q2 = q1 div LEB[#byteRadix];
+  b2 = q2 mod LEB[#byteRadix];
+  b3 = q2 div LEB[#byteRadix] mod LEB[#byteRadix];
   buf.push(b0).push(b1).push(b2).push(b3)
 }
 
 /// Appends a 64-bit two's-complement integer [val] in little-endian order (8 bytes).
 push_u64_le(buf: [int], val: int) -> [int] {
-  b0 = val mod LEB_BYTE_RADIX;
-  q1 = val div LEB_BYTE_RADIX;
-  b1 = q1 mod LEB_BYTE_RADIX;
-  q2 = q1 div LEB_BYTE_RADIX;
-  b2 = q2 mod LEB_BYTE_RADIX;
-  q3 = q2 div LEB_BYTE_RADIX;
-  b3 = q3 mod LEB_BYTE_RADIX;
-  q4 = q3 div LEB_BYTE_RADIX;
-  b4 = q4 mod LEB_BYTE_RADIX;
-  q5 = q4 div LEB_BYTE_RADIX;
-  b5 = q5 mod LEB_BYTE_RADIX;
-  q6 = q5 div LEB_BYTE_RADIX;
-  b6 = q6 mod LEB_BYTE_RADIX;
-  b7 = q6 div LEB_BYTE_RADIX mod LEB_BYTE_RADIX;
+  b0 = val mod LEB[#byteRadix];
+  q1 = val div LEB[#byteRadix];
+  b1 = q1 mod LEB[#byteRadix];
+  q2 = q1 div LEB[#byteRadix];
+  b2 = q2 mod LEB[#byteRadix];
+  q3 = q2 div LEB[#byteRadix];
+  b3 = q3 mod LEB[#byteRadix];
+  q4 = q3 div LEB[#byteRadix];
+  b4 = q4 mod LEB[#byteRadix];
+  q5 = q4 div LEB[#byteRadix];
+  b5 = q5 mod LEB[#byteRadix];
+  q6 = q5 div LEB[#byteRadix];
+  b6 = q6 mod LEB[#byteRadix];
+  b7 = q6 div LEB[#byteRadix] mod LEB[#byteRadix];
   buf.push(b0).push(b1).push(b2).push(b3).push(b4).push(b5).push(b6).push(b7)
 }
 
@@ -127,18 +116,18 @@ str_to_bytes(s: Utf8String) -> [int] {
 }
 
 /// Decodes one ASCII hex character byte (`'0'..'9'`, `'a'..'f'`, `'A'..'F'`) to `0..=15`.
-local hex_nibble_val(c: int) -> int = if c >= ASCII_ZERO && c <= ASCII_NINE { c - ASCII_ZERO } else if c
-  >= ASCII_LOWER_A
-  && c <= ASCII_LOWER_F { c - ASCII_LOWER_OFF } else if c >= ASCII_UPPER_A && c <= ASCII_UPPER_F {
-  c - ASCII_UPPER_OFF
+local hex_nibble_val(c: int) -> int = if c >= ASCII[#zero] && c <= ASCII[#nine] { c - ASCII[#zero] } else if c
+  >= ASCII[#lowerA]
+  && c <= ASCII[#lowerF] { c - ASCII[#lowerOff] } else if c >= ASCII[#upperA] && c <= ASCII[#upperF] {
+  c - ASCII[#upperOff]
 } else { 0 };
 
 /// Decodes byte [idx] (`0..s.byte_len/2`) from even-length hex string [s] in `O(1)` time.
 hex_byte_at(s: Utf8String, idx: int) -> int {
   bs = s.bytes();
-  hi = hex_nibble_val(bs[idx * 2] else #outOfBounds -> ASCII_ZERO);
-  lo = hex_nibble_val(bs[idx * 2 + 1] else #outOfBounds -> ASCII_ZERO);
-  hi * HEX_RADIX + lo
+  hi = hex_nibble_val(bs[idx * 2] else #outOfBounds -> ASCII[#zero]);
+  lo = hex_nibble_val(bs[idx * 2 + 1] else #outOfBounds -> ASCII[#zero]);
+  hi * ASCII[#hexRadix] + lo
 }
 
 /// Decodes an even-length hexadecimal string [s] into raw byte values (`O(n)` iterative).
@@ -148,9 +137,9 @@ decode_hex_bytes(s: Utf8String) -> [int] {
   loop i {
     initial .out: [int] = [];
     while i < pairs;
-    hi = hex_nibble_val(bs[i * 2] else #outOfBounds -> ASCII_ZERO);
-    lo = hex_nibble_val(bs[i * 2 + 1] else #outOfBounds -> ASCII_ZERO);
-    out' = out.push(hi * HEX_RADIX + lo);
+    hi = hex_nibble_val(bs[i * 2] else #outOfBounds -> ASCII[#zero]);
+    lo = hex_nibble_val(bs[i * 2 + 1] else #outOfBounds -> ASCII[#zero]);
+    out' = out.push(hi * ASCII[#hexRadix] + lo);
   }.out
 }
 
@@ -160,11 +149,11 @@ push_uleb_unchecked(buf: [int], val: int) -> [int] = if val <= 0 { buf.push(0) }
     initial rem = val;
     initial .out = buf;
     initial done = false;
-    while !done && t < LEB_ENCODE_FUEL;
-    b7 = rem mod LEB_CONT_BIT;
-    nxt = rem div LEB_CONT_BIT;
+    while !done && t < LEB[#encodeFuel];
+    b7 = rem mod LEB[#contBit];
+    nxt = rem div LEB[#contBit];
     rem' = nxt;
-    out' = out.push(if nxt == 0 then b7 else b7 + LEB_CONT_BIT);
+    out' = out.push(if nxt == 0 then b7 else b7 + LEB[#contBit]);
     done' = nxt == 0;
   }.out
 };
@@ -174,13 +163,13 @@ push_sleb_unchecked(buf: [int], val: int) -> [int] = loop t {
   initial rem = val;
   initial .out = buf;
   initial done = false;
-  while !done && t < LEB_ENCODE_FUEL;
-  b7 = rem mod LEB_CONT_BIT;
-  nxt = rem div LEB_CONT_BIT;
-  sign_set = b7 >= LEB_SIGN_BIT;
+  while !done && t < LEB[#encodeFuel];
+  b7 = rem mod LEB[#contBit];
+  nxt = rem div LEB[#contBit];
+  sign_set = b7 >= LEB[#signBit];
   fin = nxt == 0 && !sign_set || nxt == -1 && sign_set;
   rem' = nxt;
-  out' = out.push(if fin then b7 else b7 + LEB_CONT_BIT);
+  out' = out.push(if fin then b7 else b7 + LEB[#contBit]);
   done' = fin;
 }.out;
 
@@ -207,7 +196,7 @@ encode_sleb64(val: int) -> [int] | #lebBoundsError = if val < WASM_MIN_I64() || 
 /// Decodes a `u32` ULEB128 integer starting at [pos] in [buf] (rejects truncated/overlong inputs).
 decode_uleb32(buf: [int], pos: int) -> LebDecoded | #lebDecodeError = match decode_uleb64(buf, pos) {
   #lebDecodeError -> #lebDecodeError,
-  d -> if d.value > WASM_MAX_U32() || d.next_pos - pos > LEB32_MAX_BYTES { #lebDecodeError } else { d },
+  d -> if d.value > WASM_MAX_U32() || d.next_pos - pos > LEB[#maxBytes32] { #lebDecodeError } else { d },
 };
 
 /// Decodes an unsigned LEB128 integer (`0..=2^63 - 1`) starting at [pos] in [buf].
@@ -220,19 +209,19 @@ decode_uleb64(buf: [int], pos: int) -> LebDecoded | #lebDecodeError {
       initial .done = false;
       initial .err = false;
       initial .end_pos = pos;
-      while k < LEB64_MAX_BYTES && !done && !err;
+      while k < LEB[#maxBytes64] && !done && !err;
       if cur >= buf.len {
         err' = true;
       } else {
         b = get_byte(buf, cur, -1);
-        if !(b is int[0..=255]) || k == LEB64_LAST_IDX && b != 0 {
+        if !(b is int[0..=255]) || k == LEB[#lastIdx64] && b != 0 {
           err' = true;
         } else {
-          acc' = if k < LEB64_LAST_IDX then acc + shl(bitAnd(b, LEB_LOW7_MASK), shift) else acc;
-          shift' = shift + LEB_SHIFT_STEP;
+          acc' = if k < LEB[#lastIdx64] then acc + shl(bitAnd(b, LEB[#low7Mask]), shift) else acc;
+          shift' = shift + LEB[#shiftStep];
           cur' = cur + 1;
           end_pos' = cur + 1;
-          if b < LEB_CONT_BIT {
+          if b < LEB[#contBit] {
             done' = true;
           };
         };
@@ -245,7 +234,7 @@ decode_uleb64(buf: [int], pos: int) -> LebDecoded | #lebDecodeError {
 /// Decodes a signed 32-bit SLEB128 integer starting at [pos] in [buf] with strict unused-bit checks.
 decode_sleb32(buf: [int], pos: int) -> LebDecoded | #lebDecodeError = match decode_sleb64(buf, pos) {
   #lebDecodeError -> #lebDecodeError,
-  d -> if d.value < WASM_MIN_I32() || d.value > WASM_MAX_I32() || d.next_pos - pos > LEB32_MAX_BYTES {
+  d -> if d.value < WASM_MIN_I32() || d.value > WASM_MAX_I32() || d.next_pos - pos > LEB[#maxBytes32] {
     #lebDecodeError
   } else { d },
 };
@@ -260,18 +249,18 @@ decode_sleb64(buf: [int], pos: int) -> LebDecoded | #lebDecodeError {
       initial .done = false;
       initial .err = false;
       initial .end_pos = pos;
-      while k < LEB64_MAX_BYTES && !done && !err;
+      while k < LEB[#maxBytes64] && !done && !err;
       if cur >= buf.len {
         err' = true;
       } else {
         b = get_byte(buf, cur, -1);
         if !(b is int[0..=255]) {
           err' = true;
-        } else if k == LEB64_LAST_IDX {
+        } else if k == LEB[#lastIdx64] {
           if b == 0 {
             end_pos' = cur + 1;
             done' = true;
-          } else if b == LEB_LOW7_MASK {
+          } else if b == LEB[#low7Mask] {
             acc' = acc + WASM_MIN_I64();
             end_pos' = cur + 1;
             done' = true;
@@ -279,13 +268,13 @@ decode_sleb64(buf: [int], pos: int) -> LebDecoded | #lebDecodeError {
             err' = true;
           };
         } else {
-          part = acc + shl(bitAnd(b, LEB_LOW7_MASK), shift);
-          next_shift = shift + LEB_SHIFT_STEP;
+          part = acc + shl(bitAnd(b, LEB[#low7Mask]), shift);
+          next_shift = shift + LEB[#shiftStep];
           shift' = next_shift;
           cur' = cur + 1;
           end_pos' = cur + 1;
-          if b < LEB_CONT_BIT {
-            signed_v = if b < LEB_SIGN_BIT { part } else if next_shift == LEB64_SIGN_SHIFT {
+          if b < LEB[#contBit] {
+            signed_v = if b < LEB[#signBit] { part } else if next_shift == LEB[#signShift64] {
               part + WASM_MIN_I64()
             } else { part - shl(1, next_shift) };
             acc' = signed_v;

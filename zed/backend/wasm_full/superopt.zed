@@ -5,43 +5,17 @@
 //! (`div_s`/`rem_s`/`f64`), so it lowers cleanly through `lower_zir_module` with `is_cryptosafe: true` and is
 //! formally proved UNSAT in Z3 across all `2^64` inputs. Pure module (`PortCaps = []`).
 
-import consts.{
-  WASM_MAGIC_0,
-  WASM_MAGIC_1,
-  WASM_MAGIC_2,
-  WASM_MAGIC_3,
-  WASM_VAL_I32,
-  WASM_VAL_I64,
-  WASM_VER_0,
-};
+import consts.{WASM_HDR, WASM_VAL};
 
 import lower.{lower_zir_module};
 
-import lower_ir.{
-  ZIR_I32_AND,
-  ZIR_I32_EQZ,
-  ZIR_I64_ADD,
-  ZIR_I64_AND,
-  ZIR_I64_CONST,
-  ZIR_I64_EQZ,
-  ZIR_I64_GT_S,
-  ZIR_I64_LT_S,
-  ZIR_I64_OR,
-  ZIR_I64_ROTL,
-  ZIR_I64_SHL,
-  ZIR_I64_SHR_S,
-  ZIR_I64_SUB,
-  ZIR_I64_XOR,
-  ZIR_LOCAL_GET,
-  ZIR_LOCAL_TEE,
-  ZIR_SELECT,
-  ZirBuilder,
-  ZirModule,
-  zb_finish,
-  zb_new,
-  zb_op,
-  zb_op1,
-};
+import lower_ir.{ZIR_OP, ZirBuilder, ZirModule, zb_finish, zb_new, zb_op, zb_op1};
+
+/// Shift exponents `k` for `(1 << k) + 1` strength-reduced `i64` multiplications.
+local MUL_ADD_SHIFT = { 3 -> 1, 5 -> 2, 9 -> 3, 17 -> 4, 33 -> 5 };
+
+/// Shift exponents `k` for `(1 << k) - 1` strength-reduced `i64` multiplications.
+local MUL_SUB_SHIFT = { 7 -> 3, 15 -> 4, 31 -> 5 };
 
 /// Emits Z3-proved `@cryptosafe` branchless wrapping `abs(local_x)` (`m = x >>s 63; (x ^ m) - m`).
 ///
@@ -53,10 +27,10 @@ import lower_ir.{
 /// ## Returns
 /// Extended [ZirBuilder] leaving `abs(x)` on top of the Wasm stack.
 wasm_emit_ct_abs_i64(b: ZirBuilder, local_x: int, local_m: int) -> ZirBuilder {
-  b0 = zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, 63);
-  b1 = zb_op1(zb_op(b0, ZIR_I64_SHR_S), ZIR_LOCAL_TEE, local_m);
-  b2 = zb_op(zb_op1(b1, ZIR_LOCAL_GET, local_x), ZIR_I64_XOR);
-  zb_op(zb_op1(b2, ZIR_LOCAL_GET, local_m), ZIR_I64_SUB)
+  b0 = zb_op1(zb_op1(b, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Const], 63);
+  b1 = zb_op1(zb_op(b0, ZIR_OP[#i64ShrS]), ZIR_OP[#localTee], local_m);
+  b2 = zb_op(zb_op1(b1, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Xor]);
+  zb_op(zb_op1(b2, ZIR_OP[#localGet], local_m), ZIR_OP[#i64Sub])
 }
 
 /// Emits Z3-proved `@cryptosafe` branchless signed `min(local_a, local_b)` via Wasm `select`.
@@ -69,9 +43,9 @@ wasm_emit_ct_abs_i64(b: ZirBuilder, local_x: int, local_m: int) -> ZirBuilder {
 /// ## Returns
 /// Extended [ZirBuilder] leaving `min(a, b)` on top of the Wasm stack.
 wasm_emit_ct_min_i64(b: ZirBuilder, local_a: int, local_b: int) -> ZirBuilder {
-  b0 = zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b);
-  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_LT_S);
-  zb_op(b1, ZIR_SELECT)
+  b0 = zb_op1(zb_op1(b, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b);
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64LtS]);
+  zb_op(b1, ZIR_OP[#select])
 }
 
 /// Emits Z3-proved `@cryptosafe` branchless signed `max(local_a, local_b)` via Wasm `select`.
@@ -84,9 +58,9 @@ wasm_emit_ct_min_i64(b: ZirBuilder, local_a: int, local_b: int) -> ZirBuilder {
 /// ## Returns
 /// Extended [ZirBuilder] leaving `max(a, b)` on top of the Wasm stack.
 wasm_emit_ct_max_i64(b: ZirBuilder, local_a: int, local_b: int) -> ZirBuilder {
-  b0 = zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b);
-  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_GT_S);
-  zb_op(b1, ZIR_SELECT)
+  b0 = zb_op1(zb_op1(b, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b);
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64GtS]);
+  zb_op(b1, ZIR_OP[#select])
 }
 
 /// Emits Z3-proved `@cryptosafe` branchless signed `clamp(x, lo, hi)` (`lo <= hi`) via two `select`s.
@@ -107,10 +81,10 @@ wasm_emit_ct_clamp_i64(
   local_hi: int,
   local_t: int,
 ) -> ZirBuilder {
-  b0 = zb_op1(wasm_emit_ct_max_i64(b, local_x, local_lo), ZIR_LOCAL_TEE, local_t);
-  b1 = zb_op1(b0, ZIR_LOCAL_GET, local_hi);
-  b2 = zb_op(zb_op1(zb_op1(b1, ZIR_LOCAL_GET, local_t), ZIR_LOCAL_GET, local_hi), ZIR_I64_LT_S);
-  zb_op(b2, ZIR_SELECT)
+  b0 = zb_op1(wasm_emit_ct_max_i64(b, local_x, local_lo), ZIR_OP[#localTee], local_t);
+  b1 = zb_op1(b0, ZIR_OP[#localGet], local_hi);
+  b2 = zb_op(zb_op1(zb_op1(b1, ZIR_OP[#localGet], local_t), ZIR_OP[#localGet], local_hi), ZIR_OP[#i64LtS]);
+  zb_op(b2, ZIR_OP[#select])
 }
 
 /// Emits Z3-proved `@cryptosafe` bitwise `ct_select(mask, a, b) = b ^ ((a ^ b) & mask)` (`mask in {0, -1}`).
@@ -124,10 +98,10 @@ wasm_emit_ct_clamp_i64(
 /// ## Returns
 /// Extended [ZirBuilder] leaving `ct_select(mask, a, b)` on top of the Wasm stack.
 wasm_emit_ct_masked_select(b: ZirBuilder, local_mask: int, local_a: int, local_b: int) -> ZirBuilder {
-  b0 = zb_op1(b, ZIR_LOCAL_GET, local_b);
-  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_XOR);
-  b2 = zb_op(zb_op1(b1, ZIR_LOCAL_GET, local_mask), ZIR_I64_AND);
-  zb_op(b2, ZIR_I64_XOR)
+  b0 = zb_op1(b, ZIR_OP[#localGet], local_b);
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64Xor]);
+  b2 = zb_op(zb_op1(b1, ZIR_OP[#localGet], local_mask), ZIR_OP[#i64And]);
+  zb_op(b2, ZIR_OP[#i64Xor])
 }
 
 /// Emits strength-reduced `x * c` without `i64.mul` for `c in {3, 5, 7, 9, 15, 17, 31, 33}`.
@@ -140,16 +114,20 @@ wasm_emit_ct_masked_select(b: ZirBuilder, local_mask: int, local_a: int, local_b
 /// ## Returns
 /// Extended [ZirBuilder], or `#noMatch` for unsupported constants.
 wasm_emit_mul_const(b: ZirBuilder, local_x: int, c: int) -> ZirBuilder | #noMatch {
-  if c == 3 || c == 5 || c == 9 || c == 17 || c == 33 {
-    k = if c == 3 then 1 else if c == 5 then 2 else if c == 9 then 3 else if c == 17 then 4 else 5;
-    b0 = zb_op1(b, ZIR_LOCAL_GET, local_x);
-    b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, k), ZIR_I64_SHL);
-    zb_op(b1, ZIR_I64_ADD)
-  } else if c == 7 || c == 15 || c == 31 {
-    k = if c == 7 then 3 else if c == 15 then 4 else 5;
-    b0 = zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, k), ZIR_I64_SHL);
-    zb_op(zb_op1(b0, ZIR_LOCAL_GET, local_x), ZIR_I64_SUB)
-  } else { #noMatch }
+  match MUL_ADD_SHIFT[c] {
+    #notFound -> match MUL_SUB_SHIFT[c] {
+      #notFound -> #noMatch,
+      k -> {
+        b0 = zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Const], k), ZIR_OP[#i64Shl]);
+        zb_op(zb_op1(b0, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Sub])
+      },
+    },
+    k -> {
+      b0 = zb_op1(b, ZIR_OP[#localGet], local_x);
+      b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Const], k), ZIR_OP[#i64Shl]);
+      zb_op(b1, ZIR_OP[#i64Add])
+    },
+  }
 }
 
 /// Emits Z3-proved branchless `is_pow2(x) -> i32` (`(x != 0) & ((x & (x - 1)) == 0)`).
@@ -162,11 +140,11 @@ wasm_emit_mul_const(b: ZirBuilder, local_x: int, c: int) -> ZirBuilder | #noMatc
 /// Extended [ZirBuilder] leaving `1` (`i32`) iff `popcount(x) == 1`, else `0`.
 wasm_emit_is_pow2(b: ZirBuilder, local_x: int) -> ZirBuilder {
   // (x != 0) == i32.eqz(i64.eqz(x))
-  b0 = zb_op(zb_op(zb_op1(b, ZIR_LOCAL_GET, local_x), ZIR_I64_EQZ), ZIR_I32_EQZ);
+  b0 = zb_op(zb_op(zb_op1(b, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Eqz]), ZIR_OP[#i32Eqz]);
   // ((x & (x - 1)) == 0) == i64.eqz(i64.and(x, i64.sub(x, 1)))
-  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, 1), ZIR_I64_SUB);
-  b2 = zb_op(zb_op(zb_op1(b1, ZIR_LOCAL_GET, local_x), ZIR_I64_AND), ZIR_I64_EQZ);
-  zb_op(b2, ZIR_I32_AND)
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Const], 1), ZIR_OP[#i64Sub]);
+  b2 = zb_op(zb_op(zb_op1(b1, ZIR_OP[#localGet], local_x), ZIR_OP[#i64And]), ZIR_OP[#i64Eqz]);
+  zb_op(b2, ZIR_OP[#i32And])
 }
 
 /// Emits Z3-proved `@cryptosafe` 1-instruction 64-bit rotate-left (`i64.rotl(local_x, k)` for
@@ -181,63 +159,63 @@ wasm_emit_is_pow2(b: ZirBuilder, local_x: int) -> ZirBuilder {
 /// Extended [ZirBuilder], or `#noMatch` when `k` is outside `1..=63`.
 wasm_emit_ct_rotl_i64(b: ZirBuilder, local_x: int, k: int) -> #noMatch | ZirBuilder {
   if k < 1 || k > 63 { #noMatch } else {
-    zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, k), ZIR_I64_ROTL)
+    zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Const], k), ZIR_OP[#i64Rotl])
   }
 }
 
 /// Emits Z3-proved `@cryptosafe` pure-ALU `ct_eq_mask(a, b) = ~(((a ^ b) | -(a ^ b)) >>s 63)`.
 wasm_emit_ct_eq_mask_i64(b: ZirBuilder, local_a: int, local_b: int, local_d: int) -> ZirBuilder {
   b0 = zb_op1(
-    zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_XOR),
-    ZIR_LOCAL_TEE,
+    zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64Xor]),
+    ZIR_OP[#localTee],
     local_d,
   );
-  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_I64_CONST, 0), ZIR_LOCAL_GET, local_d), ZIR_I64_SUB);
-  b2 = zb_op(zb_op1(zb_op(b1, ZIR_I64_OR), ZIR_I64_CONST, 63), ZIR_I64_SHR_S);
-  zb_op(zb_op1(b2, ZIR_I64_CONST, -1), ZIR_I64_XOR)
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#i64Const], 0), ZIR_OP[#localGet], local_d), ZIR_OP[#i64Sub]);
+  b2 = zb_op(zb_op1(zb_op(b1, ZIR_OP[#i64Or]), ZIR_OP[#i64Const], 63), ZIR_OP[#i64ShrS]);
+  zb_op(zb_op1(b2, ZIR_OP[#i64Const], -1), ZIR_OP[#i64Xor])
 }
 
 /// Emits Z3-proved `@cryptosafe` overflow-free signed `<` mask
 /// `((a - b) ^ ((a ^ b) & ((a - b) ^ a))) >>s 63`.
 wasm_emit_ct_lt_s_mask_i64(b: ZirBuilder, local_a: int, local_b: int, local_d: int) -> ZirBuilder {
   b0 = zb_op1(
-    zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_SUB),
-    ZIR_LOCAL_TEE,
+    zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64Sub]),
+    ZIR_OP[#localTee],
     local_d,
   );
-  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_XOR);
-  b2 = zb_op(zb_op1(zb_op1(b1, ZIR_LOCAL_GET, local_d), ZIR_LOCAL_GET, local_a), ZIR_I64_XOR);
-  b3 = zb_op(zb_op(b2, ZIR_I64_AND), ZIR_I64_XOR);
-  zb_op(zb_op1(b3, ZIR_I64_CONST, 63), ZIR_I64_SHR_S)
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64Xor]);
+  b2 = zb_op(zb_op1(zb_op1(b1, ZIR_OP[#localGet], local_d), ZIR_OP[#localGet], local_a), ZIR_OP[#i64Xor]);
+  b3 = zb_op(zb_op(b2, ZIR_OP[#i64And]), ZIR_OP[#i64Xor]);
+  zb_op(zb_op1(b3, ZIR_OP[#i64Const], 63), ZIR_OP[#i64ShrS])
 }
 
 /// Emits Z3-proved `@cryptosafe` overflow-free `floor((a + b) / 2) = (a & b) + ((a ^ b) >>s 1)`.
 wasm_emit_ct_avg_floor_i64(b: ZirBuilder, local_a: int, local_b: int) -> ZirBuilder {
-  b0 = zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_AND);
-  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_XOR);
-  zb_op(zb_op(zb_op1(b1, ZIR_I64_CONST, 1), ZIR_I64_SHR_S), ZIR_I64_ADD)
+  b0 = zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64And]);
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64Xor]);
+  zb_op(zb_op(zb_op1(b1, ZIR_OP[#i64Const], 1), ZIR_OP[#i64ShrS]), ZIR_OP[#i64Add])
 }
 
 /// Emits Z3-proved `@cryptosafe` overflow-free `ceil((a + b) / 2) = (a | b) - ((a ^ b) >>s 1)`.
 wasm_emit_ct_avg_ceil_i64(b: ZirBuilder, local_a: int, local_b: int) -> ZirBuilder {
-  b0 = zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_OR);
-  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_XOR);
-  zb_op(zb_op(zb_op1(b1, ZIR_I64_CONST, 1), ZIR_I64_SHR_S), ZIR_I64_SUB)
+  b0 = zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64Or]);
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], local_a), ZIR_OP[#localGet], local_b), ZIR_OP[#i64Xor]);
+  zb_op(zb_op(zb_op1(b1, ZIR_OP[#i64Const], 1), ZIR_OP[#i64ShrS]), ZIR_OP[#i64Sub])
 }
 
 /// Checks that [bytes] starts with the exact Wasm binary magic header `\0asm\x01\0\0\0`.
 local has_wasm_magic(bytes: [int]) -> bool = bytes.len >= 8
-  && (bytes[0] else #outOfBounds -> -1) == WASM_MAGIC_0
-  && (bytes[1] else #outOfBounds -> -1) == WASM_MAGIC_1
-  && (bytes[2] else #outOfBounds -> -1) == WASM_MAGIC_2
-  && (bytes[3] else #outOfBounds -> -1) == WASM_MAGIC_3
-  && (bytes[4] else #outOfBounds -> -1) == WASM_VER_0;
+  && (bytes[0] else #outOfBounds -> -1) == WASM_HDR[#magic0]
+  && (bytes[1] else #outOfBounds -> -1) == WASM_HDR[#magic1]
+  && (bytes[2] else #outOfBounds -> -1) == WASM_HDR[#magic2]
+  && (bytes[3] else #outOfBounds -> -1) == WASM_HDR[#magic3]
+  && (bytes[4] else #outOfBounds -> -1) == WASM_HDR[#ver0];
 
 /// Tests that all 7 Z3-proved Wasm superoptimization idioms lower cleanly under `is_cryptosafe: true` and
 /// that unsupported multipliers fail closed with `#noMatch`.
 test_wasm_cryptosafe_superopt_lowering() -> bool {
-  i64 = WASM_VAL_I64;
-  i32 = WASM_VAL_I32;
+  i64 = WASM_VAL[#i64];
+  i32 = WASM_VAL[#i32];
   f_abs = zb_finish("ct_abs", [i64], i64, [i64], wasm_emit_ct_abs_i64(zb_new(), 0, 1));
   f_min = zb_finish("ct_min", [i64, i64], i64, [], wasm_emit_ct_min_i64(zb_new(), 0, 1));
   f_max = zb_finish("ct_max", [i64, i64], i64, [], wasm_emit_ct_max_i64(zb_new(), 0, 1));
