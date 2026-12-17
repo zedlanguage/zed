@@ -8,8 +8,12 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_hash::FastHashSet;
+use zed_intern::Interner;
 use zed_rt::heap::heap_unique_drop::env_assert_unique_enabled;
 use zed_rt::{ObjTag, tag};
+use zed_verify::{
+    MemoryPlanCert, MemoryPlanCertError, build_memory_plan_cert, verify_memory_plan_cert,
+};
 use zed_zir::{
     ModuleRcPlan, NodeId, RcOp, RegionId, StaticMemoryPlan, ValueId, ZirModule, plan_static_memory,
 };
@@ -80,7 +84,46 @@ impl UmpLowerState {
         Self::default()
     }
 
-    /// Builds a fail-closed [`UmpLowerState`] for `zir` and `rc`.
+    /// Builds a fail-closed [`UmpLowerState`] after independently verifying `plan`
+    /// and `cert` via [`zed_verify::verify_memory_plan_cert`] (`UMP-6` firewall).
+    ///
+    /// Rejects any forged, drifted, or unsound [`StaticMemoryPlan`] before Cranelift
+    /// emits any RC-elided instruction.
+    pub(crate) fn build_certified(
+        zir: &ZirModule,
+        interner: &Interner,
+        rc: &ModuleRcPlan,
+        opt: &crate::proof_opts::ModuleOptPlan,
+        frame_index: &FrameLowerIndex,
+        scalar: &crate::scalar_ret_lower::ScalarRetState,
+        (mut plan, cert): (StaticMemoryPlan, &MemoryPlanCert),
+    ) -> Result<Self, MemoryPlanCertError> {
+        verify_memory_plan_cert(zir, interner, rc, &plan, cert)?;
+        let stack = StackOriginTracker::build(zir, frame_index);
+        let unique_dismantled_aggs =
+            crate::ssa_lower_ext::ssa_ump_reuse::collect_unique_dismantled_aggs(zir, rc, &plan);
+        let empty = FastHashSet::default();
+        let arena = crate::ssa_lower_ext::ssa_ump_arena::ArenaLowerState::build(
+            zir,
+            rc,
+            opt,
+            &mut plan,
+            |v| stack.is_stack_excluded(zir, &empty, v),
+            scalar,
+        );
+        Ok(Self {
+            plan: Some(plan),
+            poison_assert: env_assert_unique_enabled(),
+            active_node: None,
+            stack,
+            unique_dismantled_aggs,
+            arena,
+            stats: UmpElisionStats::default(),
+        })
+    }
+
+    /// Builds a fail-closed [`UmpLowerState`] for `zir` and `rc`, gating every
+    /// static memory plan through [`Self::build_certified`] (`UMP-6` firewall).
     pub(crate) fn build(
         zir: &ZirModule,
         rc: &ModuleRcPlan,
@@ -88,31 +131,16 @@ impl UmpLowerState {
         frame_index: &FrameLowerIndex,
         scalar: &crate::scalar_ret_lower::ScalarRetState,
     ) -> Self {
-        let mut plan = plan_static_memory(zir, rc).ok();
-        let stack = StackOriginTracker::build(zir, frame_index);
-        let unique_dismantled_aggs = plan.as_ref().map_or_default(|p| {
-            crate::ssa_lower_ext::ssa_ump_reuse::collect_unique_dismantled_aggs(zir, rc, p)
+        let interner = Interner::new();
+        let certified = plan_static_memory(zir, rc).ok().and_then(|plan| {
+            let cert = build_memory_plan_cert(zir, &interner, &plan).ok()?;
+            Self::build_certified(zir, &interner, rc, opt, frame_index, scalar, (plan, &cert)).ok()
         });
-        let empty = FastHashSet::default();
-        let arena = plan.as_mut().map_or_else(Default::default, |p| {
-            crate::ssa_lower_ext::ssa_ump_arena::ArenaLowerState::build(
-                zir,
-                rc,
-                opt,
-                p,
-                |v| stack.is_stack_excluded(zir, &empty, v),
-                scalar,
-            )
-        });
-        Self {
-            plan,
+        certified.unwrap_or_else(|| Self {
+            stack: StackOriginTracker::build(zir, frame_index),
             poison_assert: env_assert_unique_enabled(),
-            active_node: None,
-            stack,
-            unique_dismantled_aggs,
-            arena,
-            stats: UmpElisionStats::default(),
-        }
+            ..Self::default()
+        })
     }
 
     pub(crate) fn clear_func(&mut self) {

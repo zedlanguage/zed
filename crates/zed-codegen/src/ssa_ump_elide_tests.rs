@@ -152,3 +152,87 @@ fn stack_origin_tracks_gamma_branch_else_handle_record_and_push_params()
     assert!(!st.is_stack_excluded(&m, &empty, ehp[0]));
     Ok(())
 }
+
+#[test]
+fn ump6_firewall_rejects_forged_or_tampered_static_memory_plan()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sp = Span::synthetic();
+    let mut it = Interner::new();
+    let f_main = it.intern("main");
+    let af = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let ifact = EdgeFact::typed(ZirType::Int);
+    let mut mb = ModuleBuilder::new();
+    let (mf, mr, mps) = mb.begin_function(f_main, &[ParamSpec::new(af.clone())], true, sp)?;
+    mb.set_entry(mf);
+    let (_, c1) = mb.emit_const(mr, ConstVal::Int(Int::from(1)), ifact, sp)?;
+    let (push_nid, pushed) = mb.emit_prim(mr, PrimOp::ArrayPush, &[mps[0], c1], af, sp)?;
+    mb.set_region_results(mr, &[pushed])?;
+    let m = mb.finish();
+    let rc = zed_zir::plan_module_rc(&m)?;
+    let opt = crate::proof_opts::analyze_module_opts(&m, &rc, true);
+    let frame = crate::ssa_lower_frame::FrameLowerIndex::default();
+    let scalar = crate::scalar_ret_lower::ScalarRetState::default();
+
+    let good_plan = zed_zir::plan_static_memory(&m, &rc)?;
+    let good_cert = zed_verify::build_memory_plan_cert(&m, &it, &good_plan)?;
+    let ok_st = UmpLowerState::build_certified(
+        &m,
+        &it,
+        &rc,
+        &opt,
+        &frame,
+        &scalar,
+        (good_plan.clone(), &good_cert),
+    )?;
+    assert!(ok_st.plan.is_some());
+
+    // Negative control 1: forge `elide_cow_check = true` on exported-param ArrayPush (re-signed cert).
+    let mut forged_cow = good_plan.clone();
+    let mut nel = forged_cow.node_elision(push_nid);
+    nel.elide_cow_check = true;
+    forged_cow.node_elisions.insert(push_nid, nel);
+    let forged_cow_cert = zed_verify::build_memory_plan_cert(&m, &it, &forged_cow)?;
+    assert!(
+        UmpLowerState::build_certified(
+            &m,
+            &it,
+            &rc,
+            &opt,
+            &frame,
+            &scalar,
+            (forged_cow, &forged_cow_cert),
+        )
+        .is_err(),
+        "forged elide_cow_check on Dynamic exported param must be rejected fail-closed"
+    );
+
+    // Negative control 2: forge `StaticCard::Unique` on exported entry param (re-signed cert).
+    let mut forged_card = good_plan.clone();
+    forged_card
+        .value_card
+        .insert(mps[0], zed_zir::StaticCard::Unique);
+    let forged_card_cert = zed_verify::build_memory_plan_cert(&m, &it, &forged_card)?;
+    assert!(
+        UmpLowerState::build_certified(
+            &m,
+            &it,
+            &rc,
+            &opt,
+            &frame,
+            &scalar,
+            (forged_card, &forged_card_cert),
+        )
+        .is_err(),
+        "forged StaticCard::Unique on exported param must be rejected fail-closed"
+    );
+
+    // Negative control 3: tamper with certificate commitment digest.
+    let mut bad_cert = good_cert;
+    bad_cert.plan_digest = zed_hash::Digest::from_bytes([0xA5; 32]);
+    assert!(
+        UmpLowerState::build_certified(&m, &it, &rc, &opt, &frame, &scalar, (good_plan, &bad_cert),)
+            .is_err(),
+        "tampered plan_digest certificate must be rejected fail-closed"
+    );
+    Ok(())
+}

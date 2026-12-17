@@ -233,6 +233,30 @@ pub(crate) fn emit_record_get_slow_ump<M: Module>(
     crate::ssa_coll::emit_record_get_slow(fl, rt, rp, field_id, dismantle_take)
 }
 
+/// Translates `RcOp::DropResidual::remaining_mask` (flattened ownership-slot bitspace)
+/// into the direct field-index bitmask expected by `zed_jit_drop_residual_unique_owned`.
+fn direct_field_drop_mask(zir: &ZirModule, agg: ValueId, remaining_mask: u64) -> u64 {
+    if remaining_mask == 0 {
+        return 0;
+    }
+    let Some(layout) = zir
+        .edge_fact(agg)
+        .and_then(|fact| zed_zir::compute_ownership_layout(&fact.ty))
+    else {
+        return u64::MAX;
+    };
+    if layout.is_record || layout.fields.len() > 64 {
+        return u64::MAX;
+    }
+    let mut direct = 0u64;
+    for f in &layout.fields {
+        if f.field_index < 64 && (remaining_mask & f.mask) != 0 {
+            direct |= 1u64 << f.field_index;
+        }
+    }
+    direct
+}
+
 /// Lowers `RcOp::DropResidual { agg, remaining_mask }` via `drop_residual_unique`
 /// when `agg` is certified unique, else falls back to dynamic `emit_unconditional_dec_rc`.
 pub(crate) fn emit_drop_residual_ump<M: Module>(
@@ -257,7 +281,8 @@ pub(crate) fn emit_drop_residual_ump<M: Module>(
         fl.builder.switch_to_block(body_blk);
         fl.builder.seal_block(body_blk);
         emit_ump_assert_unique_if_poison(fl, wt, wp);
-        let mask_v = fl.builder.ins().iconst(types::I64, remaining_mask as i64);
+        let field_mask = direct_field_drop_mask(fl.mctx.zir, agg, remaining_mask);
+        let mask_v = fl.builder.ins().iconst(types::I64, field_mask as i64);
         let callee = fl
             .mctx
             .clif
@@ -338,5 +363,67 @@ mod tests {
             .exit_ops
             .push(RcOp::Dup(t));
         assert!(!collect_unique_dismantled_aggs(&m, &rc_rg, &plan).contains(&t));
+    }
+
+    #[test]
+    fn direct_field_drop_mask_maps_flattened_slots_to_direct_field_indices() {
+        let sp = Span::synthetic();
+        let mut it = Interner::new();
+        let (fa, fb) = (it.intern("a"), it.intern("b"));
+        let mut mb = ModuleBuilder::new();
+        let (mf, mr, _) = mb
+            .begin_function(it.intern("f"), &[], true, sp)
+            .expect("fn");
+        mb.set_entry(mf);
+        let arr_ty = ZirType::Array(Box::new(ZirType::Int));
+        let nested_rec = ZirType::Record(vec![(fa, arr_ty.clone()), (fb, arr_ty.clone())]);
+        let nested_tup = ZirType::Tuple(vec![nested_rec.clone(), arr_ty.clone()]);
+        let lead_scalar_tup = ZirType::Tuple(vec![ZirType::Bool, arr_ty.clone()]);
+        let (_, k) = mb
+            .emit_const(mr, ConstVal::Bool(true), EdgeFact::typed(ZirType::Bool), sp)
+            .expect("k");
+        let (_, v_nested) = mb
+            .emit_prim(
+                mr,
+                PrimOp::TupleMake,
+                &[k, k],
+                EdgeFact::typed(nested_tup),
+                sp,
+            )
+            .expect("vn");
+        let (_, v_scalar) = mb
+            .emit_prim(
+                mr,
+                PrimOp::TupleMake,
+                &[k, k],
+                EdgeFact::typed(lead_scalar_tup),
+                sp,
+            )
+            .expect("vs");
+        let (_, v_rec) = mb
+            .emit_prim(
+                mr,
+                PrimOp::RecordMake,
+                &[k],
+                EdgeFact::typed(nested_rec),
+                sp,
+            )
+            .expect("vr");
+        let (_, v_unk) = mb
+            .emit_prim(mr, PrimOp::TupleMake, &[k], EdgeFact::unknown(), sp)
+            .expect("vu");
+        mb.set_region_results(mr, &[k]).expect("res");
+        let m = mb.finish();
+
+        // Zero flattened mask always maps to 0.
+        assert_eq!(direct_field_drop_mask(&m, v_nested, 0), 0);
+        // Nested record field 0 spans flattened bits 0..2; field 1 is flattened bit 2 (0b100 -> direct bit 1 = 0b10).
+        assert_eq!(direct_field_drop_mask(&m, v_nested, 0b100), 0b10);
+        assert_eq!(direct_field_drop_mask(&m, v_nested, 0b011), 0b01);
+        // Leading scalar field 0 has 0 flattened bits; field 1 is flattened bit 0 (0b1 -> direct bit 1 = 0b10).
+        assert_eq!(direct_field_drop_mask(&m, v_scalar, 0b1), 0b10);
+        // Record & erased/unknown layouts fail closed to u64::MAX (all direct fields checked).
+        assert_eq!(direct_field_drop_mask(&m, v_rec, 0b10), u64::MAX);
+        assert_eq!(direct_field_drop_mask(&m, v_unk, 0b1), u64::MAX);
     }
 }
