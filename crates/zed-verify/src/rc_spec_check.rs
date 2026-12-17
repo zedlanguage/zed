@@ -156,6 +156,9 @@ impl IsolationSets {
         for t in &m.intrinsics {
             special.insert(t.func.index());
         }
+        for c in &m.c_exports {
+            special.insert(c.func.index());
+        }
         Self {
             crypto,
             memo,

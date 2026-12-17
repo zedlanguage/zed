@@ -60,9 +60,9 @@ impl VerifyRegionIndex {
             .collect();
         while let Some(f) = stack.pop() {
             let ri = f.rid.index();
-            if ri >= nr {
+            let Some(reg) = module.regions.get(f.rid) else {
                 continue;
-            }
+            };
             if f.exiting {
                 idx.tout[ri] = timer;
                 continue;
@@ -70,9 +70,6 @@ impl VerifyRegionIndex {
             timer = timer.saturating_add(1);
             idx.tin[ri] = timer;
             idx.depth[ri] = f.depth;
-            let Some(reg) = module.regions.get(f.rid) else {
-                continue;
-            };
             let par = f.par
                 || matches!(
                     reg.kind,
@@ -94,6 +91,7 @@ impl VerifyRegionIndex {
             });
             push_children(
                 module,
+                reg,
                 CheckFrame {
                     depth: f.depth + 1,
                     par,
@@ -117,10 +115,12 @@ impl VerifyRegionIndex {
     }
 }
 
-fn push_children(module: &ZirModule, base: CheckFrame, stack: &mut Vec<CheckFrame>) {
-    let Some(reg) = module.regions.get(base.rid) else {
-        return;
-    };
+fn push_children(
+    module: &ZirModule,
+    reg: &zed_zir::Region,
+    base: CheckFrame,
+    stack: &mut Vec<CheckFrame>,
+) {
     for &nid in reg.nodes.iter().rev() {
         let Some(node) = module.nodes.get(nid) else {
             continue;
