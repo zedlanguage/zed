@@ -237,3 +237,12 @@ emit_bytes_len_fast(f: IrFunc, ctx_reg: int, atoms_reg: int, bytes_sv: SsaVal, o
   (f24, res_r) = ir_append_block_param(f23, merge_blk, #i64);
   convert_repr_ir(f24, #i64Reg(res_r), out_repr)
 }
+
+/// Byte offset of `BytesSliceBody.buf.tag` inside a `BytesSlice` object (`24`).
+BYTES_SLICE_BUF_TAG_OFF = 24;
+
+/// Returns `true` when [tag_lo] identifies a `SmallBytes` word eligible for preheader view hoisting.
+is_hoistable_small_bytes_tag(tag_lo: int) -> bool = bitAnd(tag_lo, BYTE_MASK) == tag_small_bytes();
+
+/// Returns `true` when [obj_tag] identifies a `BytesSlice` heap object eligible for preheader view hoisting.
+is_hoistable_bytes_slice_tag(obj_tag: int) -> bool = obj_tag == obj_tag_bytes_slice();

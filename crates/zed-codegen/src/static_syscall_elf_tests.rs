@@ -87,6 +87,8 @@ fn build_push_module(arity: usize, pushes: &[(u32, ConstVal)], ret: ConstVal) ->
         ConstVal::Unit => ZirType::Unit,
         ConstVal::Bool(_) => ZirType::Bool,
         ConstVal::Int(_) => ZirType::Int,
+        ConstVal::F64(_) => ZirType::F64,
+        ConstVal::Str(_) => ZirType::Str,
         ConstVal::Atom(_) => ZirType::Atom(None),
         _ => ZirType::Str,
     };
@@ -324,7 +326,7 @@ fn fail_closed_negative_controls() {
     let m_prim = b.finish();
     assert_rejected(&m_prim, &atoms, &caps, &limits);
 
-    let m_str_ret = build_push_module(0, &[], ConstVal::Str("raw".to_owned()));
+    let m_str_ret = build_push_module(0, &[], ConstVal::Bytes(vec![1, 2]));
     assert_rejected(&m_str_ret, &atoms, &caps, &limits);
     let m_bool_cli = build_push_module(1, &[], ConstVal::Bool(true));
     assert_rejected(&m_bool_cli, &atoms, &caps, &limits);
@@ -448,4 +450,44 @@ fn emits_valid_static_elf_for_x86_64_and_aarch64_and_executes_on_host() {
         assert_eq!(out.stderr, b"err-line\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn formats_pure_ascii_str_f64_and_bigint_in_tier0_print_mode() {
+    let atoms = test_atoms();
+    let caps = PortCaps::default();
+    let limits = MainLimits::default();
+    let big =
+        zed_num::Int::from(1_000_000_000_000_000_000i128).mul(&zed_num::Int::from(1_000_000i64));
+    let m_big = build_push_module(0, &[], ConstVal::Int(big.clone()));
+    let p_big =
+        detect_minimal_static_plan(&m_big, &atoms, &caps, &limits, AotOutputMode::PrintResult)
+            .expect("bigint print plan");
+    assert_eq!(p_big.writes[0].bytes, format!("int:{big}\n").into_bytes());
+
+    let f = zed_num::CanonF64::new(1.5);
+    let m_f64 = build_push_module(0, &[], ConstVal::F64(f));
+    let p_f64 =
+        detect_minimal_static_plan(&m_f64, &atoms, &caps, &limits, AotOutputMode::PrintResult)
+            .expect("f64 print plan");
+    assert_eq!(
+        p_f64.writes[0].bytes,
+        format!("f64:0x{:016x}\n", f.to_bits()).into_bytes()
+    );
+
+    let esc = "a\\\"\t\r\n\0\x01\x1f\x7fZ".to_owned();
+    let m_str = build_push_module(0, &[], ConstVal::Str(esc));
+    let p_str =
+        detect_minimal_static_plan(&m_str, &atoms, &caps, &limits, AotOutputMode::PrintResult)
+            .expect("ascii str print plan");
+    assert_eq!(
+        p_str.writes[0].bytes,
+        b"str:\"a\\\\\\\"\\t\\r\\n\\0\\u{1}\\u{1f}\\u{7f}Z\"\n"
+    );
+
+    let m_utf8 = build_push_module(0, &[], ConstVal::Str("caf\u{00e9}".to_owned()));
+    assert!(
+        detect_minimal_static_plan(&m_utf8, &atoms, &caps, &limits, AotOutputMode::PrintResult)
+            .is_none()
+    );
 }

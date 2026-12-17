@@ -1,0 +1,57 @@
+//! General-purpose SIMD (`I8X16`, 16 B/iter) and SWAR (`I64`, 8 B/iter) byte-scan and vector-copy lowering
+//! policy for contiguous `Utf8String` and `Bytes` views.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_str_scan.rs
+
+/// SIMD vector lane width in bytes (`I8X16`).
+SIMD_BYTE_SCAN_LANES = 16;
+
+/// SWAR scalar word lane width in bytes (`I64`).
+SWAR_BYTE_SCAN_LANES = 8;
+
+/// Lowest printable ASCII byte (`0x20` = space).
+ASCII_PRINTABLE_MIN = 32;
+
+/// Highest printable ASCII byte (`0x7e` = tilde).
+ASCII_PRINTABLE_MAX = 126;
+
+/// ASCII double-quote (`'"'` = `0x22`).
+JSON_QUOTE_BYTE = 34;
+
+/// ASCII backslash (`'\\'` = `0x5c`).
+JSON_BACKSLASH_BYTE = 92;
+
+/// Byte-class predicate for general-purpose SIMD/SWAR forward byte scanning.
+type ByteScanPred = #jsonPlain | #asciiPrintable | #notByte(int) | #notAny3(int, int, int);
+
+/// Returns `true` when [b] terminates a plain-byte run under [pred].
+is_special_byte(pred: ByteScanPred, b: int) -> bool = match pred {
+  #jsonPlain -> b < ASCII_PRINTABLE_MIN || b == JSON_QUOTE_BYTE || b == JSON_BACKSLASH_BYTE,
+  #asciiPrintable -> b < ASCII_PRINTABLE_MIN || b > ASCII_PRINTABLE_MAX,
+  #notByte(needle) -> b == needle,
+  #notAny3(a, c, d) -> b == a || b == c || b == d,
+};
+
+/// Returns the first index in `start..bytes.len` satisfying `[is_special_byte]`, or `bytes.len`.
+scan_first_special_ref(bytes: [int], start: int, pred: ByteScanPred) -> int {
+  n = bytes.len;
+  s0 = if start < 0 then 0 else if start > n then n else start;
+  loop i {
+    initial .pos = s0;
+    initial .found = false;
+    while i < n - s0 && !found;
+    b = bytes[pos] else #outOfBounds -> 0;
+    if is_special_byte(pred, b) {
+      found' = true;
+    } else {
+      pos' = pos + 1;
+    };
+  }.pos
+}
+
+/// Returns the stride in bytes (`16` for SIMD `I8X16`, `8` for SWAR `I64`, `1` for scalar tail) selected for
+/// a remaining run of [rem_bytes] bytes.
+select_scan_stride(rem_bytes: int, simd_enabled: bool) -> int {
+  if simd_enabled && rem_bytes >= SIMD_BYTE_SCAN_LANES { SIMD_BYTE_SCAN_LANES } else if rem_bytes
+    >= SWAR_BYTE_SCAN_LANES { SWAR_BYTE_SCAN_LANES } else { 1 }
+}

@@ -412,3 +412,33 @@ emit_minimal_static_elf(plan: MinimalStaticPlan, arch: StaticElfArch) -> [int] {
   );
   emit_shdr(s2, ELF_SHDR[#nameShstrtab], ELF_SHDR[#shtStrtab], 0, 0, shstr_off, shstrtab.len, 1)
 }
+
+/// ASCII byte thresholds and escape codes for Tier-0 `PrintResult` canonical string formatting.
+local ASCII_ESC = {
+  #nul -> 0,
+  #tab -> 9,
+  #lf -> 10,
+  #cr -> 13,
+  #space -> 32,
+  #quote -> 34,
+  #backslash -> 92,
+  #tilde -> 126,
+  #asciiLimit -> 128,
+};
+
+/// Returns `true` when every byte in [raw] is 7-bit ASCII (`0..=127`) eligible for Tier-0 canonical
+/// `PrintResult` formatting (`str:"..."\n`).
+is_tier0_canonical_ascii(raw: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < raw.len && ok;
+  b = raw[i] else #outOfBounds -> ASCII_ESC[#asciiLimit];
+  if b < 0 || b >= ASCII_ESC[#asciiLimit] {
+    ok' = false;
+  };
+}.ok;
+
+/// Returns `true` when ASCII byte [b] prints verbatim inside Tier-0 canonical `str:"..."\n` output.
+is_tier0_verbatim_ascii(b: int) -> bool = b >= ASCII_ESC[#space]
+  && b <= ASCII_ESC[#tilde]
+  && b != ASCII_ESC[#quote]
+  && b != ASCII_ESC[#backslash];

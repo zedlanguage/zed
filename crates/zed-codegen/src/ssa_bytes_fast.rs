@@ -11,7 +11,10 @@
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
+use cranelift_codegen::ir::{
+    Block, InstBuilder, MachMemFlags, StackSlotData, StackSlotKind, Value, types,
+};
+use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 use zed_rt::{ObjTag, SMALL_INLINE_CAP, tag};
 use zed_zir::ValueId;
@@ -22,6 +25,7 @@ use crate::ssa_flat_vec::{
     FLAT_DATA_OFF, FLAT_TAG_OFF, classify_index, guard_heap_pre, guard_step, jump_ssa,
 };
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_str_fast::ssa_str_licm::{HoistedStrView, SMALL_STR_DATA_OFF, emit_str_view_load};
 
 const BYTES_SLICE_BUF_TAG_OFF: i32 = FLAT_DATA_OFF;
 const BYTES_SLICE_BUF_PTR_OFF: i32 = FLAT_DATA_OFF + 8;
@@ -175,6 +179,12 @@ fn emit_bytes_get_inline<M: Module>(
 ) {
     if let Some(ok) = idx_ok {
         guard_step(&mut fl.builder, ok, slow_blk);
+    }
+    if let Some(view) = fl.mctx.ext.hoisted_strs.get((ct, cp)) {
+        let byte = emit_str_view_load(&mut fl.builder, view, idx_reg, slow_blk);
+        let fast = wrap_byte_out(fl, byte, out_repr);
+        jump_ssa(&mut fl.builder, merge_blk, fast);
+        return;
     }
     let (small_blk, heap_blk) = (fl.builder.create_block(), fl.builder.create_block());
     let low = fl.builder.ins().band_imm_u(ct, 0xFF);
@@ -385,5 +395,74 @@ pub(crate) fn emit_bytes_len_fast<M: Module>(
         SsaVal::I64(ps[0])
     } else {
         SsaVal::Word(ps[0], ps[1])
+    }
+}
+
+/// Emits the `(data_ptr, byte_len)` contiguous view of a `Bytes` `Word` `(ct, cp)`.
+///
+/// Handles both `SmallBytes` (`<= 14` inline bytes spilled to a 16-byte stack slot)
+/// and `ObjTag::BytesSlice` (`buf_ptr + slice_off + FLAT_DATA_OFF`).
+pub(crate) fn emit_bytes_view(b: &mut FunctionBuilder<'_>, ct: Value, cp: Value) -> HoistedStrView {
+    let done = b.create_block();
+    b.append_block_param(done, types::I64);
+    b.append_block_param(done, types::I64);
+    let none = b.create_block();
+    b.set_cold_block(none);
+    let (small, heap) = (b.create_block(), b.create_block());
+    let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+    let low = b.ins().band_imm_u(ct, 0xFF);
+    let is_small = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, low, tag::SMALL_BYTES as i64);
+    b.ins().brif(is_small, small, &[], heap, &[]);
+
+    b.switch_to_block(small);
+    b.seal_block(small);
+    let sh8 = b.ins().ushr_imm_u(ct, 8);
+    let slen = b.ins().band_imm_u(sh8, 0xFF);
+    let cap_ok = b.ins().icmp_imm_u(
+        IntCC::UnsignedLessThanOrEqual,
+        slen,
+        SMALL_INLINE_CAP as i64,
+    );
+    guard_step(b, cap_ok, none);
+    b.ins().stack_store(types::I64, ct, slot, 0);
+    b.ins().stack_store(types::I64, cp, slot, 8);
+    let sptr = b.ins().stack_addr(types::I64, slot, SMALL_STR_DATA_OFF);
+    b.ins().jump(done, &[sptr.into(), slen.into()]);
+
+    b.switch_to_block(heap);
+    b.seal_block(heap);
+    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
+    guard_step(b, is_heap, none);
+    let mf = MachMemFlags::trusted();
+    let otag = b.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
+    let is_slice = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, otag, ObjTag::BytesSlice as i64);
+    guard_step(b, is_slice, none);
+    let buf_tag = b.ins().load(types::I64, mf, cp, BYTES_SLICE_BUF_TAG_OFF);
+    let buf_heap = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, buf_tag, tag::HEAP_PTR as i64);
+    guard_step(b, buf_heap, none);
+    let buf_ptr = b.ins().load(types::I64, mf, cp, BYTES_SLICE_BUF_PTR_OFF);
+    let slice_off = b.ins().load(types::I64, mf, cp, BYTES_SLICE_OFFSET_OFF);
+    let slice_len = b.ins().load(types::I64, mf, cp, BYTES_SLICE_LEN_OFF);
+    let base = b.ins().iadd(buf_ptr, slice_off);
+    let dptr = b.ins().iadd_imm_s(base, i64::from(FLAT_DATA_OFF));
+    b.ins().jump(done, &[dptr.into(), slice_len.into()]);
+
+    b.switch_to_block(none);
+    b.seal_block(none);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins().jump(done, &[zero.into(), zero.into()]);
+
+    b.switch_to_block(done);
+    b.seal_block(done);
+    let ps = b.block_params(done);
+    HoistedStrView {
+        data_ptr: ps[0],
+        byte_len: ps[1],
     }
 }

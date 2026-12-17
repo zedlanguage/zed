@@ -26,7 +26,7 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 use zed_hash::FastHashMap;
 use zed_rt::{ObjTag, SMALL_INLINE_CAP, tag};
-use zed_zir::{RegionId, ValueId, ZirModule, ZirType};
+use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::ssa_flat_header_licm::{
@@ -38,7 +38,13 @@ use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_str_fast::emit_rope_concat_flatten;
 use crate::tail_lower::append_merge_params;
 
-/// Byte offset of inline `SmallString` data inside the spilled `(tag, payload)` slot.
+/// General-purpose SIMD (`I8X16`) and SWAR (`I64`) byte-scan and copy lowering.
+#[path = "ssa_str_scan.rs"]
+pub(crate) mod ssa_str_scan;
+
+pub(crate) use ssa_str_scan::emit_simd_copy_bytes as emit_copy_bytes;
+
+/// Byte offset of inline `SmallString`/`SmallBytes` data inside the spilled `(tag, payload)` slot.
 pub(crate) const SMALL_STR_DATA_OFF: i32 = 2;
 
 /// Preheader-hoisted contiguous byte view of one `Utf8String`.
@@ -120,12 +126,13 @@ pub(crate) struct StrHoistCandidate {
     pub(crate) carried: Vec<usize>,
 }
 
-/// Collects loop-invariant `Str` values read by `StrByteAt` inside `body`.
-pub(crate) fn collect_str_candidates(
+fn collect_view_candidates(
     zir: &ZirModule,
     body: RegionId,
     body_params: &[ValueId],
     inputs: &[ValueId],
+    reads: &[ValueId],
+    want_bytes: bool,
 ) -> Vec<StrHoistCandidate> {
     let Some(reg) = zir.regions.get(body) else {
         return Vec::new();
@@ -139,17 +146,21 @@ pub(crate) fn collect_str_candidates(
     }
     let scan = scan_theta_body_array_uses(zir, body);
     let mut out: Vec<StrHoistCandidate> = Vec::new();
-    for raw in scan.read_strs {
+    for &raw in reads {
         let root = resolve_alias(&scan.aliases, raw);
         let (pre, k) = match inv.get(&root) {
             Some(&(iv, k)) => (iv, Some(k)),
             None if !scan.local_defs.contains(&root) => (root, None),
             None => continue,
         };
-        if !zir
-            .edge_fact(pre)
-            .is_some_and(|f| matches!(f.ty, ZirType::Str))
-        {
+        let ty_ok = zir.edge_fact(pre).is_some_and(|f| {
+            if want_bytes {
+                matches!(f.ty, ZirType::Bytes)
+            } else {
+                matches!(f.ty, ZirType::Str)
+            }
+        });
+        if !ty_ok {
             continue;
         }
         if let Some(c) = out.iter_mut().find(|c| c.pre_vid == pre) {
@@ -168,52 +179,62 @@ pub(crate) fn collect_str_candidates(
     out
 }
 
-/// Copies `len` bytes from `src` to `dst` using an 8-byte unaligned word loop + byte tail.
-pub(crate) fn emit_copy_bytes(b: &mut FunctionBuilder<'_>, src: Value, dst: Value, len: Value) {
-    let uf = MachMemFlags::new().with_notrap();
-    let (w_hdr, w_body) = (b.create_block(), b.create_block());
-    let (b_hdr, b_body, copy_done) = (b.create_block(), b.create_block(), b.create_block());
-    for blk in [w_hdr, w_body, b_hdr, b_body, copy_done] {
-        b.set_cold_block(blk);
+/// Collects loop-invariant `Str` values read by `StrByteAt` inside `body`.
+pub(crate) fn collect_str_candidates(
+    zir: &ZirModule,
+    body: RegionId,
+    body_params: &[ValueId],
+    inputs: &[ValueId],
+) -> Vec<StrHoistCandidate> {
+    let scan = scan_theta_body_array_uses(zir, body);
+    collect_view_candidates(zir, body, body_params, inputs, &scan.read_strs, false)
+}
+
+fn collect_bytes_reads(zir: &ZirModule, body: RegionId) -> Vec<ValueId> {
+    let mut out = Vec::new();
+    let mut stack = vec![body];
+    while let Some(rid) = stack.pop() {
+        let Some(reg) = zir.regions.get(rid) else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            let Some(node) = zir.nodes.get(nid) else {
+                continue;
+            };
+            let nins = zir.node_inputs(nid).unwrap_or(&[]);
+            match node.kind {
+                NodeKind::Prim(PrimOp::BytesGet) => out.extend(nins.first().copied()),
+                NodeKind::Gamma { branches } => {
+                    stack.extend(zir.gamma_branches(branches).unwrap_or(&[]));
+                }
+                NodeKind::ElseHandle {
+                    body: eb,
+                    arms,
+                    default_arm,
+                } => {
+                    stack.push(eb);
+                    if let Some(da) = default_arm {
+                        stack.push(da);
+                    }
+                    stack.extend(zir.else_arms(arms).unwrap_or(&[]).iter().map(|a| a.handler));
+                }
+                NodeKind::Theta { body: tb } => stack.push(tb),
+                _ => {}
+            }
+        }
     }
-    b.append_block_param(w_hdr, types::I64);
-    b.append_block_param(b_hdr, types::I64);
-    let zero = b.ins().iconst(types::I64, 0);
-    b.ins().jump(w_hdr, &[zero.into()]);
+    out
+}
 
-    b.switch_to_block(w_hdr);
-    let wi = b.block_params(w_hdr)[0];
-    let rem = b.ins().isub(len, wi);
-    let has_word = b
-        .ins()
-        .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, rem, 8);
-    b.ins().brif(has_word, w_body, &[], b_hdr, &[wi.into()]);
-
-    b.switch_to_block(w_body);
-    b.seal_block(w_body);
-    let (ws, wd) = (b.ins().iadd(src, wi), b.ins().iadd(dst, wi));
-    let word = b.ins().load(types::I64, uf, ws, 0);
-    b.ins().store(uf, word, wd, 0);
-    let wi_next = b.ins().iadd_imm_s(wi, 8);
-    b.ins().jump(w_hdr, &[wi_next.into()]);
-    b.seal_block(w_hdr);
-
-    b.switch_to_block(b_hdr);
-    let bi = b.block_params(b_hdr)[0];
-    let has_byte = b.ins().icmp(IntCC::UnsignedLessThan, bi, len);
-    b.ins().brif(has_byte, b_body, &[], copy_done, &[]);
-
-    b.switch_to_block(b_body);
-    b.seal_block(b_body);
-    let (bs, bd) = (b.ins().iadd(src, bi), b.ins().iadd(dst, bi));
-    let byte = b.ins().uload8(types::I64, uf, bs, 0);
-    b.ins().istore8(uf, byte, bd, 0);
-    let bi_next = b.ins().iadd_imm_s(bi, 1);
-    b.ins().jump(b_hdr, &[bi_next.into()]);
-    b.seal_block(b_hdr);
-
-    b.switch_to_block(copy_done);
-    b.seal_block(copy_done);
+/// Collects loop-invariant `Bytes` values read by `BytesGet` inside `body`.
+pub(crate) fn collect_bytes_candidates(
+    zir: &ZirModule,
+    body: RegionId,
+    body_params: &[ValueId],
+    inputs: &[ValueId],
+) -> Vec<StrHoistCandidate> {
+    let reads = collect_bytes_reads(zir, body);
+    collect_view_candidates(zir, body, body_params, inputs, &reads, true)
 }
 
 /// Emits the `(data_ptr, byte_len)` view of the string `Word` `(st, sp)`.
@@ -313,7 +334,39 @@ pub(crate) fn emit_str_view_load(
     b.ins().uload8(types::I64, MachMemFlags::trusted(), addr, 0)
 }
 
-/// Emits preheader views for all loop-invariant strings read inside `Theta` `body`.
+fn hoist_view_list<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    state: &mut ThetaStrLicmState,
+    init_vals: &[SsaVal],
+    cands: Vec<StrHoistCandidate>,
+    is_bytes: bool,
+) {
+    for cand in cands {
+        let pre_val = cand
+            .carried
+            .first()
+            .and_then(|&k| init_vals.get(k).copied())
+            .unwrap_or_else(|| fl.val(cand.pre_vid));
+        let (t, p) = box_to_word(&mut fl.builder, pre_val);
+        let view = if let Some(v) = fl.mctx.ext.hoisted_strs.get((t, p)) {
+            v
+        } else {
+            let v = if is_bytes {
+                crate::ssa_bytes_fast::emit_bytes_view(&mut fl.builder, t, p)
+            } else {
+                emit_str_view(&mut fl.builder, t, p, true)
+            };
+            let prev = fl.mctx.ext.hoisted_strs.insert((t, p), v);
+            state.undo.push(((t, p), prev));
+            v
+        };
+        state
+            .bindings
+            .extend(cand.carried.iter().map(|&k| (k, view)));
+    }
+}
+
+/// Emits preheader views for all loop-invariant `Utf8String` and `Bytes` values in `body`.
 pub(crate) fn hoist_theta_strs<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -325,25 +378,10 @@ pub(crate) fn hoist_theta_strs<M: Module>(
     if !fl.mctx.opt.enabled {
         return state;
     }
-    for cand in collect_str_candidates(fl.mctx.zir, body, body_params, inputs) {
-        let pre_val = cand
-            .carried
-            .first()
-            .and_then(|&k| init_vals.get(k).copied())
-            .unwrap_or_else(|| fl.val(cand.pre_vid));
-        let (st, sp) = box_to_word(&mut fl.builder, pre_val);
-        let view = if let Some(v) = fl.mctx.ext.hoisted_strs.get((st, sp)) {
-            v
-        } else {
-            let v = emit_str_view(&mut fl.builder, st, sp, true);
-            let prev = fl.mctx.ext.hoisted_strs.insert((st, sp), v);
-            state.undo.push(((st, sp), prev));
-            v
-        };
-        state
-            .bindings
-            .extend(cand.carried.iter().map(|&k| (k, view)));
-    }
+    let str_cands = collect_str_candidates(fl.mctx.zir, body, body_params, inputs);
+    hoist_view_list(fl, &mut state, init_vals, str_cands, false);
+    let bytes_cands = collect_bytes_candidates(fl.mctx.zir, body, body_params, inputs);
+    hoist_view_list(fl, &mut state, init_vals, bytes_cands, true);
     state
 }
 

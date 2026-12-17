@@ -253,9 +253,36 @@ fn format_canonical_scalar(ret: &ConstVal) -> Option<String> {
     match ret {
         ConstVal::Unit => Some("unit\n".to_owned()),
         ConstVal::Bool(b) => Some(format!("bool:{b}\n")),
-        ConstVal::Int(n) => n.to_i64().map(|v| format!("int:{v}\n")),
+        ConstVal::Int(n) => Some(format!("int:{n}\n")),
+        ConstVal::F64(f) => Some(format!("f64:0x{:016x}\n", f.to_bits())),
+        ConstVal::Str(s) => format_canonical_ascii_str(s),
         _ => None,
     }
+}
+
+fn format_canonical_ascii_str(s: &str) -> Option<String> {
+    if !s.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len() + 7);
+    out.push_str("str:\"");
+    for &b in s.as_bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            b'\n' => out.push_str("\\n"),
+            b'\0' => out.push_str("\\0"),
+            0x20..=0x7e => out.push(b as char),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{b:x}}}");
+            }
+        }
+    }
+    out.push_str("\"\n");
+    Some(out)
 }
 
 /// Emits a self-contained, stripped, zero-dependency static Linux ELF64 executable

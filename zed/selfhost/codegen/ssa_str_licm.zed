@@ -1,11 +1,11 @@
-//! Loop-invariant `Utf8String` byte-view hoisting (`LICM`) and zero-allocation stack-slot `RopeConcat`
-//! flattening policy.
+//! Loop-invariant `Utf8String` and `Bytes` byte-view hoisting (`LICM`) and zero-allocation stack-slot
+//! `RopeConcat` SIMD flattening policy.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_str_licm.rs
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_str_fast.rs
 
-/// Maximum number of loop-invariant `Utf8String` byte views hoisted per `Theta` loop.
+/// Maximum number of loop-invariant `Utf8String`/`Bytes` byte views hoisted per `Theta` loop.
 MAX_HOISTED_STR_VIEWS = 8;
 
 /// Stack-buffer capacity (bytes) for zero-allocation preheader `RopeConcat` flattening.
@@ -17,26 +17,26 @@ ROPE_DFS_STACK_CAP = 32;
 /// Byte offset of `RopeConcatBody.total_bytes` inside a `RopeConcat` heap object (`24 + 40`).
 ROPE_TOTAL_BYTES_OFF = 64;
 
-/// Heap `ObjTag` discriminants for inline string byte-length fast paths.
+/// Heap `ObjTag` discriminants for inline string and bytes view fast paths.
 OBJ_TAG_ROPE_LEAF = 2;
 
 OBJ_TAG_ROPE_CONCAT = 3;
 
-/// Eligibility descriptor for hoisting a loop-invariant `Utf8String` byte view (`StrLicmCandidate`).
+OBJ_TAG_BYTES_SLICE = 15;
+
+/// SIMD vector copy width (`I8X16`) used during zero-allocation `RopeConcat` stack flattening.
+ROPE_COPY_SIMD_BYTES = 16;
+
+/// Eligibility descriptor for hoisting a loop-invariant `Utf8String` or `Bytes` byte view.
 ///
 /// ## Fields
-/// - [is_loop_invariant]: `true` when the string value is defined outside the `Theta` body.
-/// - [uses_byte_indexing]: `true` when the loop inspects `StrByteAt` or `StrByteLen`.
-/// - [hoisted_count]: Number of string views already hoisted in this loop.
+/// - [is_loop_invariant]: `true` when the value is defined outside the `Theta` body.
+/// - [uses_byte_indexing]: `true` when the loop inspects `StrByteAt`, `StrByteLen`, or `BytesGet`.
+/// - [hoisted_count]: Number of byte views already hoisted in this loop.
 struct StrLicmCandidate { is_loop_invariant: bool, uses_byte_indexing: bool, hoisted_count: int }
 
-/// Returns `true` when [c] can hoist `(ptr, byte_len)` of the `Utf8String` into the `Theta` preheader.
-///
-/// ## Params
-/// - [c]: Candidate [StrLicmCandidate].
-///
-/// ## Returns
-/// `true` iff invariance, byte-indexing usage, and slot budget hold.
+/// Returns `true` when [c] can hoist `(ptr, byte_len)` of a `Utf8String` or `Bytes` into the `Theta`
+/// preheader.
 can_hoist_str_byte_view(c: StrLicmCandidate) -> bool = c.is_loop_invariant
   && c.uses_byte_indexing
   && c.hoisted_count < MAX_HOISTED_STR_VIEWS;
@@ -51,3 +51,8 @@ can_stack_flatten_rope(total_bytes: int, stack_depth: int) -> bool = total_bytes
 /// Returns `true` when heap object tag [obj_tag] has an inline zero-call `StrByteLen` fast path.
 supports_inline_str_byte_len(obj_tag: int) -> bool = obj_tag == OBJ_TAG_ROPE_LEAF
   || obj_tag == OBJ_TAG_ROPE_CONCAT;
+
+/// Returns `true` when heap object tag [obj_tag] supports preheader `(data_ptr, byte_len)` view hoisting.
+supports_hoisted_byte_view(obj_tag: int) -> bool = obj_tag == OBJ_TAG_ROPE_LEAF
+  || obj_tag == OBJ_TAG_ROPE_CONCAT
+  || obj_tag == OBJ_TAG_BYTES_SLICE;
