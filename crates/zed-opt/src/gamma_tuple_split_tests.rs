@@ -1,11 +1,22 @@
+#![forbid(unsafe_code)]
+
 //! Unit tests for `gamma_tuple_split` (`Wave O25`).
 
 use std::error::Error;
 
 use zed_intern::Interner;
+use zed_num::Int;
 use zed_span::Span;
-use zed_zir::{ModuleBuilder, ParamSpec, RegionKind};
+use zed_zir::{
+    DomainSummary, IntInterval, ModuleBuilder, ParamSpec, PrimOp, Purity, RegionKind, ValueRepr,
+};
 
+use crate::int_interval_prop::zir_int_closed_i128;
+
+use super::tree::{
+    BranchPlan, UseIndex, analyze_gamma_tuple, build_slot_fact, elem_int_bounds, repr_conflict,
+    val_repr,
+};
 use super::*;
 
 type Res = Result<(), Box<dyn Error>>;
@@ -367,13 +378,17 @@ fn elem_bounds_cover_consts_params_and_non_prim_nodes() -> Res {
     assert_eq!(elem_int_bounds(&m, c_big), None);
     assert_eq!(elem_int_bounds(&m, blen), None);
     assert_eq!(elem_int_bounds(&m, len), Some((0, 1i128 << 60)));
-    let elems = vec![vec![pv[0]]];
+    let bps = vec![BranchPlan::Make {
+        br: root,
+        make_nid: NodeId(0),
+        elems: vec![pv[0]],
+    }];
     assert_eq!(
-        build_slot_fact(&m, &ZirType::Int, &elems, 0),
+        build_slot_fact(&m, &ZirType::Int, &bps, 0),
         EdgeFact::typed(ZirType::Int)
     );
     assert_eq!(
-        build_slot_fact(&m, &ZirType::Str, &elems, 0),
+        build_slot_fact(&m, &ZirType::Str, &bps, 0),
         EdgeFact::typed(ZirType::Str)
     );
     assert!(repr_conflict(ValueRepr::HeapRc, ValueRepr::UnboxedScalar));
@@ -381,26 +396,33 @@ fn elem_bounds_cover_consts_params_and_non_prim_nodes() -> Res {
     assert!(!repr_conflict(ValueRepr::Mixed, ValueRepr::HeapRc));
     assert_eq!(val_repr(&m, ValueId(99_999)), ValueRepr::Mixed);
     assert_eq!(elem_int_bounds(&m, ValueId(99_999)), None);
-    let crypto_flags = vec![false; m.regions.len()];
-    assert!(collect_tuple_get_consumers(&m, RegionId(99_999), pv[0], 2, &crypto_flags).is_none());
-    assert!(analyze_gamma_tuple(&m, root, NodeId(99_999), &crypto_flags).is_none());
+    let (pre, crypto_flags) = compute_region_preorder_and_crypto(&m);
+    let uses = UseIndex::build(&m, &pre, &crypto_flags);
+    assert!(uses.projs_for(ValueId(99_999), 2).is_none());
+    assert_eq!(uses.use_count(ValueId(99_999)), 0);
+    assert!(analyze_gamma_tuple(&m, root, NodeId(99_999), &crypto_flags, &uses, &[]).is_none());
     Ok(())
 }
 
 #[test]
 fn rejects_crypto_child_consumer_and_non_tuple_make_branch() -> Res {
-    let Built { m, gamma, .. } = build(Var::Happy)?;
+    let Built { m, gamma, br0, .. } = build(Var::Happy)?;
     let tup_out = m.node_outputs(gamma).ok_or("outs")?[0];
     let root = m.nodes.get(gamma).ok_or("g")?.region;
     // Consumer inside a `@cryptosafe` child region must abort splitting.
-    let mut crypto = vec![false; m.regions.len()];
+    let (pre, mut crypto) = compute_region_preorder_and_crypto(&m);
     for (i, flag) in crypto.iter_mut().enumerate() {
         if RegionId(i as u32) != root {
             *flag = true;
         }
     }
-    assert!(collect_tuple_get_consumers(&m, root, tup_out, 4, &crypto).is_none());
-    assert_eq!(count_uses_in_subtree(&m, RegionId(99_999), tup_out), 0);
+    let uses = UseIndex::build(&m, &pre, &crypto);
+    assert!(uses.projs_for(tup_out, 4).is_none());
+    let mut crypto_br = vec![false; m.regions.len()];
+    let no_crypto = vec![false; m.regions.len()];
+    let uses_ok = UseIndex::build(&m, &pre, &no_crypto);
+    crypto_br[br0.index()] = true;
+    assert!(analyze_gamma_tuple(&m, root, gamma, &crypto_br, &uses_ok, &[]).is_none());
     // Out-of-bounds neutralization & Apply node elem_int_bounds -> None.
     let mut m_copy = m;
     let ucid = m_copy.consts.push(ConstVal::Unit);
