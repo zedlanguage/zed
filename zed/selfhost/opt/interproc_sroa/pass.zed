@@ -1,0 +1,95 @@
+//! UMP-3A: Certified Inter-Procedural SROA (Scalar Replacement of Aggregates Across Direct Call Boundaries)
+//! (`zed/selfhost/opt/interproc_sroa/pass.zed`).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/mod.rs
+
+import intern.interner.{StringInterner};
+
+import opt.interproc_sroa.analyze.{analyze_interproc_sroa};
+
+import opt.interproc_sroa.analyze_cands.{InterprocSroaConfig};
+
+import opt.interproc_sroa.rewrite.{apply_interproc_sroa};
+
+import opt.interproc_sroa.rewrite_ops.{InterprocSroaStats, interproc_sroa_stats_zero};
+
+import verify.interproc_sroa_check.{
+  InterprocSroaAuditReport,
+  InterprocSroaCert,
+  InterprocSroaCertError,
+  InterprocSroaEntry,
+  build_interproc_sroa_cert,
+  verify_interproc_sroa_cert,
+};
+
+import zir.ir.{ZirModule};
+
+import zir.error.{ZirError};
+
+import zir.validate.{validate_module};
+
+/// Optional [InterprocSroaCert] attached when certification is enabled.
+type OptInterprocSroaCert = #none | #some(InterprocSroaCert);
+
+/// Optional [InterprocSroaAuditReport] attached when certification is enabled.
+type OptInterprocSroaAudit = #none | #some(InterprocSroaAuditReport);
+
+/// Result of running [sroa_interproc_aggregates].
+struct InterprocSroaResult {
+  module: ZirModule,
+  stats: InterprocSroaStats,
+  cert: OptInterprocSroaCert,
+  audit: OptInterprocSroaAudit,
+}
+
+/// Errors returned by [sroa_interproc_aggregates].
+type InterprocSroaError = #invalidZir(ZirError) | #certFailed(InterprocSroaCertError);
+
+/// Result wrapper for [sroa_interproc_aggregates].
+type InterprocSroaOutcome = #ok(InterprocSroaResult) | #err(InterprocSroaError);
+
+/// Runs certified `O(V + E)` inter-procedural SROA on [m].
+sroa_interproc_aggregates(
+  m: ZirModule,
+  interner: StringInterner,
+  cfg: InterprocSroaConfig,
+) -> InterprocSroaOutcome = if !cfg.enabled {
+  #ok(InterprocSroaResult(module: m, stats: interproc_sroa_stats_zero(), cert: #none, audit: #none))
+} else {
+  match validate_module(m) {
+    #err(ze) -> #err(#invalidZir(ze)),
+    #ok -> {
+      plan = analyze_interproc_sroa(m, cfg);
+      if plan.entries.len == 0 {
+        certify_sroa_outcome(m, m, interner, cfg, plan.entries, interproc_sroa_stats_zero())
+      } else {
+        (m1, stats) = apply_interproc_sroa(m, plan);
+        m2 = m1 with { ddg_ranks = [] };
+        match validate_module(m2) {
+          #err(ze) -> #err(#invalidZir(ze)),
+          #ok -> certify_sroa_outcome(m, m2, interner, cfg, plan.entries, stats),
+        }
+      }
+    },
+  }
+};
+
+/// Emits and independently verifies an [InterprocSroaCert] when `cfg.certify` is `true`.
+local certify_sroa_outcome(
+  before: ZirModule,
+  after: ZirModule,
+  interner: StringInterner,
+  cfg: InterprocSroaConfig,
+  entries: [InterprocSroaEntry],
+  stats: InterprocSroaStats,
+) -> InterprocSroaOutcome = if !cfg.certify {
+  #ok(InterprocSroaResult(module: after, stats:, cert: #none, audit: #none))
+} else {
+  match build_interproc_sroa_cert(before, after, interner, entries) {
+    #err(ce) -> #err(#certFailed(ce)),
+    #ok(cert) -> match verify_interproc_sroa_cert(before, after, interner, cert) {
+      #err(ve) -> #err(#certFailed(ve)),
+      #ok(audit) -> #ok(InterprocSroaResult(module: after, stats:, cert: #some(cert), audit: #some(audit))),
+    },
+  }
+};

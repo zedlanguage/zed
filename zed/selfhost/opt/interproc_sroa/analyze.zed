@@ -1,0 +1,438 @@
+//! Fixpoint chain pruning, multi-callsite fact joining, and plan finalization for UMP-3A inter-procedural
+//! SROA (`zed/selfhost/opt/interproc_sroa/analyze.zed`).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/analyze.rs
+
+import opt.interproc_sroa.analyze_cands.{
+  FuncSlot,
+  InterprocSroaConfig,
+  InterprocSroaPlan,
+  OptParamCand,
+  OptParamPlan,
+  OptReturnCand,
+  OptReturnPlan,
+  ParamCand,
+  ParamPlan,
+  ProjSite,
+  RawProj,
+  ReturnPlan,
+  discover_param_cands,
+  discover_return_cands,
+  fact_or_unknown,
+  node_ins,
+};
+
+import opt.interproc_sroa.scan.{OptEdgeFact, merge_field_fact, repr_conflict, scan_module, val_repr};
+
+import opt.interproc_sroa.shape.{
+  MAX_INTERPROC_SROA_FIELDS,
+  MAX_INTERPROC_SROA_MAP_KEYS,
+  extract_canonical_field_vals,
+  projection_field_index,
+  sroa_shape_eq,
+};
+
+import verify.interproc_sroa_check.{InterprocSroaEntry, SroaAggShape, sroa_shape_field_count};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Fixpoint iteration slack constant.
+local FIXPOINT_SLACK = 2;
+
+/// Returns the minimum of [a] and [b].
+local min_int(a: int, b: int) -> int = if a < b { a } else { b };
+
+/// Reads `table[fid][slot]` for [OptParamCand].
+local get_pcand(table: [[OptParamCand]], fid: FuncId, slot: int) -> OptParamCand {
+  empty_row: [OptParamCand] = [];
+  row = table[fid] else #outOfBounds -> empty_row;
+  row[slot] else #outOfBounds -> #none
+}
+
+/// Sets `table[fid][slot] = val` for [OptParamCand] with detached in-place update.
+local set_pcand(table: [[OptParamCand]], fid: FuncId, slot: int, val: OptParamCand) -> [[OptParamCand]] {
+  empty_row: [OptParamCand] = [];
+  row = table[fid] else #outOfBounds -> empty_row;
+  t0 = table.set(fid, empty_row) else #outOfBounds -> table;
+  r1 = row.set(slot, val) else #outOfBounds -> row;
+  t0.set(fid, r1) else #outOfBounds -> t0
+}
+
+/// Reads `table[fid][slot]` for [OptReturnCand].
+local get_rcand(table: [[OptReturnCand]], fid: FuncId, slot: int) -> OptReturnCand {
+  empty_row: [OptReturnCand] = [];
+  row = table[fid] else #outOfBounds -> empty_row;
+  row[slot] else #outOfBounds -> #none
+}
+
+/// Sets `table[fid][slot] = val` for [OptReturnCand] with detached in-place update.
+local set_rcand(table: [[OptReturnCand]], fid: FuncId, slot: int, val: OptReturnCand) -> [[OptReturnCand]] {
+  empty_row: [OptReturnCand] = [];
+  row = table[fid] else #outOfBounds -> empty_row;
+  t0 = table.set(fid, empty_row) else #outOfBounds -> table;
+  r1 = row.set(slot, val) else #outOfBounds -> row;
+  t0.set(fid, r1) else #outOfBounds -> t0
+}
+
+/// Runs the parameter-side step of Return->Parameter chain resolution.
+local prune_param_chains_step(pcands: [[OptParamCand]], pkeys: [FuncSlot], rcands: [[OptReturnCand]]) -> (
+  bool,
+  [[OptParamCand]],
+  [FuncSlot],
+) {
+  ps = loop i {
+    initial .changed = false;
+    initial .pt = pcands;
+    initial .pk: [FuncSlot] = [];
+    while i < pkeys.len;
+    k = pkeys[i] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+    (chg1, pt1, pk1) = match get_pcand(pt, k.func, k.slot) {
+      #none -> (changed, pt, pk),
+      #some(pc) -> {
+        chk = loop fi {
+          initial .ok = true;
+          initial .sh = pc.shape;
+          while fi < pc.forwarded_from.len && ok;
+          prod = pc.forwarded_from[fi] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+          (ok1, sh1) = match get_rcand(rcands, prod.func, prod.slot) {
+            #none -> (false, sh),
+            #some(rc) -> match sh {
+              #some(prev) -> (sroa_shape_eq(prev, rc.shape), sh),
+              #none -> (true, #some(rc.shape)),
+            },
+          };
+          ok' = ok1;
+          sh' = sh1;
+        };
+        match (chk.ok, chk.sh) {
+          (true, #some(resolved)) -> match pc.shape {
+            #none -> (
+              true,
+              set_pcand(pt, k.func, k.slot, #some(pc with { shape = #some(resolved) })),
+              pk.push(k),
+            ),
+            #some(_) -> (changed, pt, pk.push(k)),
+          },
+          _ -> (true, set_pcand(pt, k.func, k.slot, #none), pk),
+        }
+      },
+    };
+    changed' = chg1;
+    pt' = pt1;
+    pk' = pk1;
+  };
+  (ps.changed, ps.pt, ps.pk)
+}
+
+/// Runs the return-side step of Return->Parameter chain pruning.
+local prune_return_chains_step(
+  pcands: [[OptParamCand]],
+  rcands: [[OptReturnCand]],
+  rkeys: [FuncSlot],
+  changed_in: bool,
+) -> (bool, [[OptReturnCand]], [FuncSlot]) {
+  rs = loop i {
+    initial .changed = changed_in;
+    initial .rt = rcands;
+    initial .rk: [FuncSlot] = [];
+    while i < rkeys.len;
+    k = rkeys[i] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+    (chg1, rt1, rk1) = match get_rcand(rt, k.func, k.slot) {
+      #none -> (changed, rt, rk),
+      #some(rc) -> {
+        all_ok = loop fi {
+          initial .ok = true;
+          while fi < rc.forwarded_to.len && ok;
+          cons = rc.forwarded_to[fi] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+          ok' = match get_pcand(pcands, cons.func, cons.slot) {
+            #some(pc) -> match pc.shape { #some(psh) -> sroa_shape_eq(psh, rc.shape), #none -> false },
+            #none -> false,
+          };
+        }.ok;
+        if all_ok { (changed, rt, rk.push(k)) } else { (true, set_rcand(rt, k.func, k.slot, #none), rk) }
+      },
+    };
+    changed' = chg1;
+    rt' = rt1;
+    rk' = rk1;
+  };
+  (rs.changed, rs.rt, rs.rk)
+}
+
+/// Runs fixpoint chain resolution and pruning until convergence.
+local resolve_and_prune_chains(
+  pcands: [[OptParamCand]],
+  pkeys: [FuncSlot],
+  rcands: [[OptReturnCand]],
+  rkeys: [FuncSlot],
+) -> ([[OptParamCand]], [FuncSlot], [[OptReturnCand]], [FuncSlot]) {
+  bound = pkeys.len + rkeys.len + FIXPOINT_SLACK;
+  st = loop iter {
+    initial .active = true;
+    initial .pt = pcands;
+    initial .pk = pkeys;
+    initial .rt = rcands;
+    initial .rk = rkeys;
+    while active && iter < bound;
+    (chg1, pt1, pk1) = prune_param_chains_step(pt, pk, rt);
+    (chg2, rt1, rk1) = prune_return_chains_step(pt1, rt, rk, chg1);
+    active' = chg2;
+    pt' = pt1;
+    pk' = pk1;
+    rt' = rt1;
+    rk' = rk1;
+  };
+  (st.pt, st.pk, st.rt, st.rk)
+}
+
+/// Joins [incoming] elementwise into [ff_in], returning `(ok, ff_out)`.
+local merge_fact_vec(ff_in: [OptEdgeFact], incoming: [EdgeFact]) -> (bool, [OptEdgeFact]) {
+  st = loop fi {
+    initial .ok = true;
+    initial .ff = ff_in;
+    while fi < incoming.len && ok;
+    rf = incoming[fi] else #outOfBounds -> edge_fact_unknown();
+    cur = ff[fi] else #outOfBounds -> #none;
+    (ok1, ff1) = match merge_field_fact(cur, rf) {
+      #none -> (false, ff),
+      #some(nf1) -> (true, ff.set(fi, #some(nf1)) else #outOfBounds -> ff),
+    };
+    ok' = ok1;
+    ff' = ff1;
+  };
+  (st.ok, st.ff)
+}
+
+/// Joins field [EdgeFact]s across all direct constructors and forwarded producers for [cand].
+local join_param_field_facts(
+  m: ZirModule,
+  cand: ParamCand,
+  shape: SroaAggShape,
+  rcands: [[OptReturnCand]],
+) -> (bool, [EdgeFact]) {
+  nf = sroa_shape_field_count(shape);
+  init_ff = loop i {
+    initial .acc: [OptEdgeFact] = [];
+    while i < nf;
+    acc' = acc.push(#none);
+  }.acc;
+  s1 = loop mi {
+    initial .ok = true;
+    initial .ff = init_ff;
+    while mi < cand.make_nids.len && ok;
+    mnid = cand.make_nids[mi] else #outOfBounds -> INVALID_IDX;
+    vals = extract_canonical_field_vals(m, mnid, shape);
+    facts = loop fi {
+      initial .acc: [EdgeFact] = [];
+      while fi < vals.len;
+      fv = vals[fi] else #outOfBounds -> INVALID_IDX;
+      acc' = acc.push(fact_or_unknown(m, fv));
+    }.acc;
+    (mok, mff) = merge_fact_vec(ff, facts);
+    ok' = mok;
+    ff' = mff;
+  };
+  s2 = loop pi {
+    initial .ok = s1.ok;
+    initial .ff = s1.ff;
+    while pi < cand.forwarded_from.len && ok;
+    prod = cand.forwarded_from[pi] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+    (ok1, ff1) = match get_rcand(rcands, prod.func, prod.slot) {
+      #none -> (ok, ff),
+      #some(rc) -> merge_fact_vec(ff, rc.field_facts),
+    };
+    ok' = ok1;
+    ff' = ff1;
+  };
+  joined = loop i {
+    initial .acc: [EdgeFact] = [];
+    while i < s2.ff.len;
+    of = s2.ff[i] else #outOfBounds -> #none;
+    acc' = acc.push(match of { #none -> edge_fact_unknown(), #some(f) -> f });
+  }.acc;
+  (s2.ok, joined)
+}
+
+/// Builds a finalized [ParamPlan] from a resolved [ParamCand], rejecting representation conflicts.
+local build_param_plan(
+  m: ZirModule,
+  cand: ParamCand,
+  rcands: [[OptReturnCand]],
+) -> OptParamPlan = match cand.shape {
+  #none -> #none,
+  #some(shape) -> {
+    (fok, joined) = join_param_field_facts(m, cand, shape, rcands);
+    if !fok { #none } else {
+      ps = loop i {
+        initial .ok = true;
+        initial .out: [ProjSite] = [];
+        while i < cand.projs.len && ok;
+        rp = cand.projs[i] else #outOfBounds -> RawProj(proj_nid: INVALID_IDX, out_vid: INVALID_IDX);
+        (ok1, out1) = match m.nodes[rp.proj_nid] {
+          #outOfBounds -> (false, out),
+          nd -> {
+            ins = node_ins(m, rp.proj_nid);
+            agg = ins[0] else #outOfBounds -> INVALID_IDX;
+            match projection_field_index(m, nd.kind, ins, agg, shape) {
+              #none -> (false, out),
+              #some(fidx) -> {
+                jf = joined[fidx] else #outOfBounds -> edge_fact_unknown();
+                if repr_conflict(edge_fact_value_repr(jf), val_repr(m, rp.out_vid)) { (false, out) } else {
+                  (true, out.push(ProjSite(proj_nid: rp.proj_nid, out_vid: rp.out_vid, field_idx: fidx)))
+                }
+              },
+            }
+          },
+        };
+        ok' = ok1;
+        out' = out1;
+      };
+      if ps.ok { #some(ParamPlan(shape:, field_facts: joined, projs: ps.out)) } else { #none }
+    }
+  },
+};
+
+/// Materializes finalized [ParamPlan] and [ReturnPlan] tables after fixpoint convergence.
+local materialize_plans(m: ZirModule, pt: [[OptParamCand]], rt: [[OptReturnCand]]) -> (
+  [[OptParamPlan]],
+  [[OptReturnPlan]],
+) {
+  pplans = loop fid {
+    initial .rows: [[OptParamPlan]] = [];
+    while fid < pt.len;
+    empty_c: [OptParamCand] = [];
+    crow = pt[fid] else #outOfBounds -> empty_c;
+    prow = loop slot {
+      initial .acc: [OptParamPlan] = [];
+      while slot < crow.len;
+      oc = crow[slot] else #outOfBounds -> #none;
+      acc' = acc.push(match oc { #none -> #none, #some(pc) -> build_param_plan(m, pc, rt) });
+    }.acc;
+    rows' = rows.push(prow);
+  }.rows;
+  rplans = loop fid {
+    initial .rows: [[OptReturnPlan]] = [];
+    while fid < rt.len;
+    empty_c: [OptReturnCand] = [];
+    crow = rt[fid] else #outOfBounds -> empty_c;
+    rrow = loop slot {
+      initial .acc: [OptReturnPlan] = [];
+      while slot < crow.len;
+      oc = crow[slot] else #outOfBounds -> #none;
+      acc' = acc.push(
+        match oc {
+          #none -> #none,
+          #some(rc) -> #some(
+            ReturnPlan(
+              shape: rc.shape,
+              make_nid: rc.make_nid,
+              field_vals: rc.field_vals,
+              field_facts: rc.field_facts,
+              call_projs: rc.call_projs,
+            ),
+          ),
+        },
+      );
+    }.acc;
+    rows' = rows.push(rrow);
+  }.rows;
+  (pplans, rplans)
+}
+
+/// Finalizes all parameter and return plans, re-pruning chains if any fact join fails.
+local finalize_plans(
+  m: ZirModule,
+  pcands: [[OptParamCand]],
+  pkeys: [FuncSlot],
+  rcands: [[OptReturnCand]],
+  rkeys: [FuncSlot],
+) -> ([[OptParamPlan]], [[OptReturnPlan]]) {
+  bound = pkeys.len + FIXPOINT_SLACK;
+  st = loop iter {
+    initial .done = false;
+    initial .pt = pcands;
+    initial .pk = pkeys;
+    initial .rt = rcands;
+    initial .rk = rkeys;
+    while !done && iter < bound;
+    chk = loop i {
+      initial .removed = false;
+      initial .pt1 = pt;
+      initial .pk1: [FuncSlot] = [];
+      while i < pk.len;
+      k = pk[i] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+      (rem1, pt2, pk2) = match get_pcand(pt1, k.func, k.slot) {
+        #none -> (removed, pt1, pk1),
+        #some(pc) -> match build_param_plan(m, pc, rt) {
+          #some(_) -> (removed, pt1, pk1.push(k)),
+          #none -> (true, set_pcand(pt1, k.func, k.slot, #none), pk1),
+        },
+      };
+      removed' = rem1;
+      pt1' = pt2;
+      pk1' = pk2;
+    };
+    if !chk.removed {
+      done' = true;
+    } else {
+      (pt2, pk2, rt2, rk2) = resolve_and_prune_chains(chk.pt1, chk.pk1, rt, rk);
+      pt' = pt2;
+      pk' = pk2;
+      rt' = rt2;
+      rk' = rk2;
+    }
+  };
+  materialize_plans(m, st.pt, st.rt)
+}
+
+/// Builds canonically sorted [InterprocSroaEntry] list ordered by `(func, dir, slot)`.
+local build_sorted_entries(
+  pplans: [[OptParamPlan]],
+  rplans: [[OptReturnPlan]],
+  n_funcs: int,
+) -> [InterprocSroaEntry] = loop fid {
+  initial .entries: [InterprocSroaEntry] = [];
+  while fid < n_funcs;
+  empty_p: [OptParamPlan] = [];
+  empty_r: [OptReturnPlan] = [];
+  prow = pplans[fid] else #outOfBounds -> empty_p;
+  e1 = loop slot {
+    initial .acc = entries;
+    while slot < prow.len;
+    acc' = match prow[slot] else #outOfBounds -> #none {
+      #none -> acc,
+      #some(pp) -> acc.push(InterprocSroaEntry(func: fid, kind: #paramSroa(slot, pp.shape))),
+    };
+  }.acc;
+  rrow = rplans[fid] else #outOfBounds -> empty_r;
+  entries' = loop slot {
+    initial .acc = e1;
+    while slot < rrow.len;
+    acc' = match rrow[slot] else #outOfBounds -> #none {
+      #none -> acc,
+      #some(rp) -> acc.push(InterprocSroaEntry(func: fid, kind: #returnSroa(slot, rp.shape))),
+    };
+  }.acc;
+}.entries;
+
+/// Runs `O(V + E)` inter-procedural SROA discovery and fixpoint planning on [m].
+analyze_interproc_sroa(m: ZirModule, cfg: InterprocSroaConfig) -> InterprocSroaPlan {
+  scan = scan_module(m);
+  max_fields = min_int(cfg.max_fields, MAX_INTERPROC_SROA_FIELDS);
+  max_map_keys = min_int(cfg.max_map_keys, MAX_INTERPROC_SROA_MAP_KEYS);
+  (rt0, rk0) = discover_return_cands(m, scan, max_fields);
+  (pt0, pk0) = discover_param_cands(m, scan, max_fields, max_map_keys);
+  (pt1, pk1, rt1, rk1) = resolve_and_prune_chains(pt0, pk0, rt0, rk0);
+  (pplans, rplans) = finalize_plans(m, pt1, pk1, rt1, rk1);
+  entries = build_sorted_entries(pplans, rplans, m.funcs.len);
+  InterprocSroaPlan(entries:, param_plans: pplans, return_plans: rplans, calls_to: scan.calls_to)
+}

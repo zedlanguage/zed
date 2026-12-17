@@ -1,0 +1,353 @@
+//! Low-level ZIR mutation, value-remapping, and dead-node neutralization helpers for UMP-3A inter-procedural
+//! SROA (`zed/selfhost/opt/interproc_sroa/rewrite_ops.zed`).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/rewrite.rs
+
+import opt.interproc_sroa.analyze_cands.{
+  InterprocSroaPlan,
+  OptParamPlan,
+  OptReturnPlan,
+  ProjSite,
+  node_ins,
+  node_outs,
+};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ValueDef, ValueOrigin, ZirModule};
+
+import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, id_span_checked_range, id_span_empty, id_span_new};
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Maximum remap chain resolution depth matching Rust `resolve_remap`.
+local REMAP_MAX_HOPS = 8;
+
+/// Summary statistics returned by `sroa_interproc_aggregates`.
+struct InterprocSroaStats {
+  params_scalarized: int,
+  returns_scalarized: int,
+  call_sites_rewritten: int,
+  projections_folded: int,
+  allocations_eliminated: int,
+}
+
+/// Zero-initialized [InterprocSroaStats].
+interproc_sroa_stats_zero() -> InterprocSroaStats = InterprocSroaStats(
+  params_scalarized: 0,
+  returns_scalarized: 0,
+  call_sites_rewritten: 0,
+  projections_folded: 0,
+  allocations_eliminated: 0,
+);
+
+/// Returns `true` iff at least one parameter or return boundary was scalarized.
+interproc_sroa_stats_changed(st: InterprocSroaStats) -> bool = st.params_scalarized > 0
+  || st.returns_scalarized > 0;
+
+/// Appends [vals] onto `m.value_pool` and returns the new [IdSpan].
+push_value_pool(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+  start = m.value_pool.len;
+  pool = loop i {
+    initial .acc = m.value_pool;
+    while i < vals.len;
+    v = vals[i] else #outOfBounds -> INVALID_IDX;
+    acc' = acc.push(v);
+  }.acc;
+  (m with { value_pool = pool }, id_span_new(start, vals.len))
+}
+
+/// Allocates a new SSA [ValueId] in [region] with [origin] and [fact].
+alloc_value(m: ZirModule, region: RegionId, origin: ValueOrigin, fact: EdgeFact) -> (ZirModule, ValueId) {
+  vid = m.values.len;
+  vals = m.values.push(ValueDef(origin:, region:, name: #none));
+  facts = m.edge_facts.push(fact);
+  (m with { values = vals, edge_facts = facts }, vid)
+}
+
+/// Updates the [ValueOrigin] of [vid] in [m].
+set_origin(m: ZirModule, vid: ValueId, origin: ValueOrigin) -> ZirModule = match m.values[vid] {
+  #outOfBounds -> m,
+  vd -> m with { values = m.values.set(vid, vd with { origin = origin }) else #outOfBounds -> m.values },
+};
+
+/// Updates the [EdgeFact] of [vid] in [m].
+set_fact(m: ZirModule, vid: ValueId, fact: EdgeFact) -> ZirModule = if vid >= 0 && vid < m.edge_facts.len {
+  m with { edge_facts = m.edge_facts.set(vid, fact) else #outOfBounds -> m.edge_facts }
+} else { m };
+
+/// Appends projection remaps for one [ProjSite] slice onto `(rm, dp, pf)`.
+local record_proj_sites(
+  projs: [ProjSite],
+  scalars: [ValueId],
+  rm_in: [ValueId],
+  dp_in: [NodeId],
+  pf_in: int,
+) -> ([ValueId], [NodeId], int) {
+  st = loop pi {
+    initial .rr = rm_in;
+    initial .dd = dp_in;
+    initial .cc = pf_in;
+    while pi < projs.len;
+    ps = projs[pi] else #outOfBounds -> ProjSite(proj_nid: INVALID_IDX, out_vid: INVALID_IDX, field_idx: 0);
+    sv = scalars[ps.field_idx] else #outOfBounds -> INVALID_IDX;
+    rr' = rr.set(ps.out_vid, sv) else #outOfBounds -> rr;
+    dd' = dd.push(ps.proj_nid);
+    cc' = cc + 1;
+  };
+  (st.rr, st.dd, st.cc)
+}
+
+/// Collects value remaps and dead projection node IDs for all param and return SROA plans.
+collect_projection_remaps(
+  n_vals: int,
+  plan: InterprocSroaPlan,
+  param_scalars: [[[ValueId]]],
+  expanded_call_res: [[[ValueId]]],
+  stats: InterprocSroaStats,
+) -> ([ValueId], [NodeId], InterprocSroaStats) {
+  empty_v: [ValueId] = [];
+  empty_row: [[ValueId]] = [];
+  init_rm = loop i {
+    initial .acc: [ValueId] = [];
+    while i < n_vals;
+    acc' = acc.push(INVALID_IDX);
+  }.acc;
+  p_st = loop fid {
+    initial .rm = init_rm;
+    initial .dp: [NodeId] = [];
+    initial .pf = stats.projections_folded;
+    while fid < plan.param_plans.len;
+    empty_pp: [OptParamPlan] = [];
+    prow = plan.param_plans[fid] else #outOfBounds -> empty_pp;
+    srow = param_scalars[fid] else #outOfBounds -> empty_row;
+    rs = loop slot {
+      initial .r = rm;
+      initial .d = dp;
+      initial .c = pf;
+      while slot < prow.len;
+      (r1, d1, c1) = match prow[slot] else #outOfBounds -> #none {
+        #none -> (r, d, c),
+        #some(pp) -> {
+          scalars = srow[slot] else #outOfBounds -> empty_v;
+          record_proj_sites(pp.projs, scalars, r, d, c)
+        },
+      };
+      r' = r1;
+      d' = d1;
+      c' = c1;
+    };
+    rm' = rs.r;
+    dp' = rs.d;
+    pf' = rs.c;
+  };
+  (rm2, dp2, pf2) = collect_return_proj_remaps(plan, expanded_call_res, p_st.rm, p_st.dp, p_st.pf);
+  (rm2, dp2, stats with { projections_folded = pf2 })
+}
+
+/// Collects value remaps and dead projections for all finalized Return SROA plans.
+local collect_return_proj_remaps(
+  plan: InterprocSroaPlan,
+  expanded_call_res: [[[ValueId]]],
+  rm_in: [ValueId],
+  dp_in: [NodeId],
+  pf_in: int,
+) -> ([ValueId], [NodeId], int) {
+  empty_v: [ValueId] = [];
+  empty_row: [[ValueId]] = [];
+  empty_p: [ProjSite] = [];
+  empty_n: [NodeId] = [];
+  r_st = loop fid {
+    initial .rm = rm_in;
+    initial .dp = dp_in;
+    initial .pf = pf_in;
+    while fid < plan.return_plans.len;
+    empty_rp: [OptReturnPlan] = [];
+    rrow = plan.return_plans[fid] else #outOfBounds -> empty_rp;
+    calls = plan.calls_to[fid] else #outOfBounds -> empty_n;
+    rs = loop slot {
+      initial .r = rm;
+      initial .d = dp;
+      initial .c = pf;
+      while slot < rrow.len;
+      (r1, d1, c1) = match rrow[slot] else #outOfBounds -> #none {
+        #none -> (r, d, c),
+        #some(rp) -> {
+          ls = loop ci {
+            initial .rr = r;
+            initial .dd = d;
+            initial .cc = c;
+            while ci < calls.len;
+            call_nid = calls[ci] else #outOfBounds -> INVALID_IDX;
+            crow = expanded_call_res[call_nid] else #outOfBounds -> empty_row;
+            scalars = crow[slot] else #outOfBounds -> empty_v;
+            projs = rp.call_projs[ci] else #outOfBounds -> empty_p;
+            (rr1, dd1, cc1) = record_proj_sites(projs, scalars, rr, dd, cc);
+            rr' = rr1;
+            dd' = dd1;
+            cc' = cc1;
+          };
+          (ls.rr, ls.dd, ls.cc)
+        },
+      };
+      r' = r1;
+      d' = d1;
+      c' = c1;
+    };
+    rm' = rs.r;
+    dp' = rs.d;
+    pf' = rs.c;
+  };
+  (r_st.rm, r_st.dp, r_st.pf)
+}
+
+/// Follows [val_remap] up to [REMAP_MAX_HOPS] steps to resolve a remapped [ValueId].
+local resolve_remap(val_remap: [ValueId], v_in: ValueId) -> ValueId = loop hop {
+  initial .v = v_in;
+  initial .go = true;
+  while hop < REMAP_MAX_HOPS && go;
+  nxt = val_remap[v] else #outOfBounds -> INVALID_IDX;
+  if nxt >= 0 && nxt != v {
+    v' = nxt;
+  } else {
+    go' = false;
+  }
+}.v;
+
+/// Neutralizes [nid] into a dead `ConstVal::Unit` node and updates its output edge facts.
+local neutralize_node(m: ZirModule, nid: NodeId, unit_cid: ConstId) -> ZirModule {
+  outs = node_outs(m, nid);
+  m1 = match m.nodes[nid] {
+    #outOfBounds -> m,
+    nd -> m with {
+      nodes = m.nodes.set(nid, nd with { kind = #constVal(unit_cid), inputs = id_span_empty() })
+        else #outOfBounds -> m.nodes,
+    },
+  };
+  loop i {
+    initial .cur = m1;
+    while i < outs.len;
+    vid = outs[i] else #outOfBounds -> INVALID_IDX;
+    cur' = set_fact(cur, vid, edge_fact_typed(#unit));
+  }.cur
+}
+
+/// Computes per-value reference counts across all region results and node inputs in [m].
+local compute_use_counts(m: ZirModule) -> [int] {
+  init = loop i {
+    initial .acc: [int] = [];
+    while i < m.values.len;
+    acc' = acc.push(0);
+  }.acc;
+  loop rid {
+    initial .cnt = init;
+    while rid < m.regions.len;
+    cnt' = match m.regions[rid] {
+      #outOfBounds -> cnt,
+      reg -> {
+        c1 = loop ri {
+          initial .acc = cnt;
+          while ri < reg.results.len;
+          rv = reg.results[ri] else #outOfBounds -> INVALID_IDX;
+          cur = acc[rv] else #outOfBounds -> INVALID_IDX;
+          acc' = if cur >= 0 { acc.set(rv, cur + 1) else #outOfBounds -> acc } else { acc };
+        }.acc;
+        loop ni {
+          initial .acc = c1;
+          while ni < reg.nodes.len;
+          nid = reg.nodes[ni] else #outOfBounds -> INVALID_IDX;
+          ins = node_ins(m, nid);
+          acc' = loop ii {
+            initial .a = acc;
+            while ii < ins.len;
+            iv = ins[ii] else #outOfBounds -> INVALID_IDX;
+            cur = a[iv] else #outOfBounds -> INVALID_IDX;
+            a' = if cur >= 0 { a.set(iv, cur + 1) else #outOfBounds -> a } else { a };
+          }.a;
+        }.acc
+      },
+    };
+  }.cnt
+}
+
+/// Applies [val_remap], neutralizes [dead_projs], and eliminates unreferenced [maybe_dead_makes].
+apply_remaps_and_neutralize(
+  m: ZirModule,
+  val_remap: [ValueId],
+  dead_projs: [NodeId],
+  maybe_dead_makes: [NodeId],
+  stats: InterprocSroaStats,
+) -> (ZirModule, InterprocSroaStats) {
+  unit_cid = m.consts.len;
+  m0 = m with { consts = m.consts.push(#unit) };
+  m1 = loop i {
+    initial .cur = m0;
+    while i < dead_projs.len;
+    pnid = dead_projs[i] else #outOfBounds -> INVALID_IDX;
+    cur' = neutralize_node(cur, pnid, unit_cid);
+  }.cur;
+  regs2 = loop rid {
+    initial .acc = m1.regions;
+    while rid < acc.len;
+    acc' = match acc[rid] {
+      #outOfBounds -> acc,
+      reg -> {
+        res2 = loop ri {
+          initial .out: [ValueId] = [];
+          while ri < reg.results.len;
+          rv = reg.results[ri] else #outOfBounds -> INVALID_IDX;
+          out' = out.push(resolve_remap(val_remap, rv));
+        }.out;
+        acc.set(rid, reg with { results = res2 }) else #outOfBounds -> acc
+      },
+    };
+  }.acc;
+  pool2 = loop nid {
+    initial .pool = m1.value_pool;
+    while nid < m1.nodes.len;
+    pool' = match m1.nodes[nid] {
+      #outOfBounds -> pool,
+      nd -> match id_span_checked_range(nd.inputs, pool.len) {
+        #none -> pool,
+        #some((r_start, r_end)) -> loop idx {
+          initial .p = pool;
+          while idx < r_end - r_start;
+          pos = r_start + idx;
+          ov = p[pos] else #outOfBounds -> INVALID_IDX;
+          nv = resolve_remap(val_remap, ov);
+          p' = if nv != ov { p.set(pos, nv) else #outOfBounds -> p } else { p };
+        }.p,
+      },
+    };
+  }.pool;
+  m2 = m1 with { regions = regs2, value_pool = pool2 };
+  use_counts = compute_use_counts(m2);
+  seen0 = loop i {
+    initial .acc: [bool] = [];
+    while i < m2.nodes.len;
+    acc' = acc.push(false);
+  }.acc;
+  fin = loop i {
+    initial .cur = m2;
+    initial .seen = seen0;
+    initial .elim = 0;
+    while i < maybe_dead_makes.len;
+    mnid = maybe_dead_makes[i] else #outOfBounds -> INVALID_IDX;
+    already = seen[mnid] else #outOfBounds -> true;
+    if !already {
+      seen' = seen.set(mnid, true) else #outOfBounds -> seen;
+      outs = node_outs(cur, mnid);
+      if outs.len == 1 {
+        ov = outs[0] else #outOfBounds -> INVALID_IDX;
+        if (use_counts[ov] else #outOfBounds -> 1) == 0 {
+          cur' = neutralize_node(cur, mnid, unit_cid);
+          elim' = elim + 1;
+        }
+      }
+    }
+  };
+  (fin.cur, stats with { allocations_eliminated = stats.allocations_eliminated + fin.elim })
+}

@@ -1,0 +1,303 @@
+//! Canonical aggregate shape extraction, key ordering, and projection indexing for UMP-3A inter-procedural
+//! SROA (`zed/selfhost/opt/interproc_sroa/shape.zed`).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/scan.rs
+
+import intern.interner.{SymId};
+
+import verify.interproc_sroa_check.{SroaAggShape, SroaMapKey};
+
+import zir.ir.{ZirModule, zir_const_val, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{NodeKind};
+
+/// Maximum number of record fields or tuple elements eligible for inter-procedural SROA.
+MAX_INTERPROC_SROA_FIELDS = 16;
+
+/// Maximum number of constant scalar keys in a small `MapMake` eligible for param SROA.
+MAX_INTERPROC_SROA_MAP_KEYS = 8;
+
+/// Minimum number of fields or elements required for an eligible aggregate shape.
+local MIN_AGG_SLOTS = 1;
+
+/// Pair stride for key/value aggregate constructor input lists.
+local KV_PAIR_STRIDE = 2;
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Ordering result constants (`<`, `==`, `>`).
+local CMP_LT = -1;
+
+/// Ordering result constant for equality.
+local CMP_EQ = 0;
+
+/// Ordering result constant for greater-than.
+local CMP_GT = 1;
+
+/// Rank constants for `SroaMapKey` total ordering (`Int < Bool < Atom < Str`).
+local KEY_RANK_INT = 0;
+
+/// Discriminant rank for `#boolKey`.
+local KEY_RANK_BOOL = 1;
+
+/// Discriminant rank for `#atomKey`.
+local KEY_RANK_ATOM = 2;
+
+/// Discriminant rank for `#strKey`.
+local KEY_RANK_STR = 3;
+
+/// Optional [SroaMapKey] result.
+type OptSroaMapKey = #none | #some(SroaMapKey);
+
+/// Optional [SroaAggShape] result.
+type OptSroaAggShape = #none | #some(SroaAggShape);
+
+/// Optional zero-based field index result.
+type OptFieldIdx = #none | #some(int);
+
+/// Key-value pair used to sort canonical aggregate constructor fields.
+local struct KeyValPair { key: SroaMapKey, val: ValueId }
+
+/// Extracts a constant [SroaMapKey] when [vid] is defined by a constant scalar node.
+extract_const_scalar_key(m: ZirModule, vid: ValueId) -> OptSroaMapKey = match m.values[vid] {
+  #outOfBounds -> #none,
+  vd -> match vd.origin {
+    #nodeOutput(nid, _) -> match m.nodes[nid] {
+      #outOfBounds -> #none,
+      nd -> match nd.kind {
+        #constVal(cid) -> match zir_const_val(m, cid) {
+          #some(#int(n)) -> #some(#intKey(n)),
+          #some(#bool(b)) -> #some(#boolKey(b)),
+          #some(#atom(sym)) -> #some(#atomKey(sym)),
+          #some(#str(s)) -> #some(#strKey(s)),
+          _ -> #none,
+        },
+        _ -> #none,
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Returns discriminant rank for [k] (`Int < Bool < Atom < Str`).
+local map_key_rank(k: SroaMapKey) -> int = match k {
+  #intKey(_) -> KEY_RANK_INT,
+  #boolKey(_) -> KEY_RANK_BOOL,
+  #atomKey(_) -> KEY_RANK_ATOM,
+  #strKey(_) -> KEY_RANK_STR,
+};
+
+/// Compares two [SroaMapKey] values (`-1`, `0`, `1`) matching Rust `Ord for SroaMapKey`.
+sroa_map_key_cmp(a: SroaMapKey, b: SroaMapKey) -> int {
+  ra = map_key_rank(a);
+  rb = map_key_rank(b);
+  if ra < rb { CMP_LT } else if ra > rb { CMP_GT } else {
+    match (a, b) {
+      (#intKey(x), #intKey(y)) -> if x < y { CMP_LT } else if x > y { CMP_GT } else { CMP_EQ },
+      (#boolKey(x), #boolKey(y)) -> if !x && y { CMP_LT } else if x && !y { CMP_GT } else { CMP_EQ },
+      (#atomKey(x), #atomKey(y)) -> if x.raw < y.raw { CMP_LT } else if x.raw > y.raw { CMP_GT } else {
+        CMP_EQ
+      },
+      (#strKey(x), #strKey(y)) -> if x < y { CMP_LT } else if x > y { CMP_GT } else { CMP_EQ },
+      _ -> CMP_EQ,
+    }
+  }
+}
+
+/// Returns `true` iff two [SroaAggShape] values are structurally identical.
+sroa_shape_eq(a: SroaAggShape, b: SroaAggShape) -> bool = match (a, b) {
+  (#tupleShape(x), #tupleShape(y)) -> x == y,
+  (#recordShape(xs), #recordShape(ys)) -> xs.len == ys.len
+    && loop i {
+      initial .ok = true;
+      while i < xs.len && ok;
+      sx = xs[i] else #outOfBounds -> SymId(raw: INVALID_IDX);
+      sy = ys[i] else #outOfBounds -> SymId(raw: INVALID_IDX);
+      ok' = sx.raw == sy.raw;
+    }.ok,
+  (#mapShape(xs), #mapShape(ys)) -> xs.len == ys.len
+    && loop i {
+      initial .ok = true;
+      while i < xs.len && ok;
+      kx = xs[i] else #outOfBounds -> #boolKey(false);
+      ky = ys[i] else #outOfBounds -> #boolKey(false);
+      ok' = sroa_map_key_cmp(kx, ky) == CMP_EQ;
+    }.ok,
+  _ -> false,
+};
+
+/// Swaps indices `pos - 1` and `pos` in [arr] safely.
+local swap_kv(arr: [KeyValPair], pos: int, prev: KeyValPair, cur: KeyValPair) -> [KeyValPair] {
+  a1 = arr.set(pos, prev) else #outOfBounds -> arr;
+  a1.set(pos - 1, cur) else #outOfBounds -> a1
+}
+
+/// Insertion-sorts [pairs] (`len <= 16`) ascending by [sroa_map_key_cmp].
+local sort_kv_pairs(pairs: [KeyValPair]) -> [KeyValPair] = loop i {
+  initial .arr = pairs;
+  while i < arr.len;
+  cur = arr[i] else #outOfBounds -> KeyValPair(key: #boolKey(false), val: INVALID_IDX);
+  arr' = loop j {
+    initial .a: [KeyValPair] = arr;
+    initial .pos = i;
+    while pos > 0 && j <= i;
+    prev = a[pos - 1] else #outOfBounds -> KeyValPair(key: #boolKey(false), val: INVALID_IDX);
+    if sroa_map_key_cmp(prev.key, cur.key) > CMP_EQ {
+      a' = swap_kv(a, pos, prev, cur);
+      pos' = pos - 1;
+    } else {
+      pos' = 0;
+    }
+  }.a;
+}.arr;
+
+/// Collects and sorts constant key-value pairs from [ins]; requires atom keys iff [atoms_only].
+local collect_sorted_kv(m: ZirModule, ins: [ValueId], atoms_only: bool, max_len: int) -> (
+  bool,
+  [KeyValPair],
+) {
+  empty_kv: [KeyValPair] = [];
+  if ins.len == 0 || ins.len mod KV_PAIR_STRIDE != 0 || ins.len / KV_PAIR_STRIDE > max_len {
+    (false, empty_kv)
+  } else {
+    cnt = ins.len / KV_PAIR_STRIDE;
+    st = loop i {
+      initial .ok = true;
+      initial .pairs = empty_kv;
+      while i < cnt && ok;
+      kv = ins[i * KV_PAIR_STRIDE] else #outOfBounds -> INVALID_IDX;
+      vv = ins[i * KV_PAIR_STRIDE + 1] else #outOfBounds -> INVALID_IDX;
+      match extract_const_scalar_key(m, kv) {
+        #some(key) -> match (atoms_only, key) {
+          (true, #atomKey(_)) -> {
+            pairs' = pairs.push(KeyValPair(key:, val: vv));
+          },
+          (false, _) -> {
+            pairs' = pairs.push(KeyValPair(key:, val: vv));
+          },
+          _ -> {
+            ok' = false;
+          },
+        },
+        #none -> {
+          ok' = false;
+        },
+      }
+    };
+    if !st.ok { (false, empty_kv) } else {
+      sorted = sort_kv_pairs(st.pairs);
+      uniq = loop i {
+        initial .ok = true;
+        while i + 1 < sorted.len && ok;
+        a = sorted[i] else #outOfBounds -> KeyValPair(key: #boolKey(false), val: INVALID_IDX);
+        b = sorted[i + 1] else #outOfBounds -> KeyValPair(key: #boolKey(false), val: INVALID_IDX);
+        ok' = sroa_map_key_cmp(a.key, b.key) < CMP_EQ;
+      }.ok;
+      (uniq, sorted)
+    }
+  }
+}
+
+/// Extracts a canonical [SroaAggShape] if [make_nid] is a fresh `RecordMake`, `TupleMake`, or `MapMake`.
+extract_shape_from_make(m: ZirModule, make_nid: NodeId) -> OptSroaAggShape = match m.nodes[make_nid] {
+  #outOfBounds -> #none,
+  nd -> match zir_node_inputs(m, make_nid) {
+    #none -> #none,
+    #some(ins) -> match nd.kind {
+      #prim(#recordMake) -> {
+        (ok, sorted) = collect_sorted_kv(m, ins, true, MAX_INTERPROC_SROA_FIELDS);
+        if !ok { #none } else {
+          fields = loop i {
+            initial .out: [SymId] = [];
+            while i < sorted.len;
+            p = sorted[i] else #outOfBounds -> KeyValPair(key: #boolKey(false), val: INVALID_IDX);
+            out' = match p.key { #atomKey(sym) -> out.push(sym), _ -> out };
+          }.out;
+          #some(#recordShape(fields))
+        }
+      },
+      #prim(#tupleMake) -> if ins.len >= MIN_AGG_SLOTS && ins.len <= MAX_INTERPROC_SROA_FIELDS {
+        #some(#tupleShape(ins.len))
+      } else { #none },
+      #prim(#mapMake) -> {
+        (ok, sorted) = collect_sorted_kv(m, ins, false, MAX_INTERPROC_SROA_MAP_KEYS);
+        if !ok { #none } else {
+          keys = loop i {
+            initial .out: [SroaMapKey] = [];
+            while i < sorted.len;
+            p = sorted[i] else #outOfBounds -> KeyValPair(key: #boolKey(false), val: INVALID_IDX);
+            out' = out.push(p.key);
+          }.out;
+          #some(#mapShape(keys))
+        }
+      },
+      _ -> #none,
+    },
+  },
+};
+
+/// Extracts canonical field value IDs from [make_nid] ordered to match [shape].
+extract_canonical_field_vals(m: ZirModule, make_nid: NodeId, shape: SroaAggShape) -> [ValueId] {
+  ins = match zir_node_inputs(m, make_nid) { #none -> [], #some(vs) -> vs };
+  match shape {
+    #tupleShape(_) -> ins,
+    #recordShape(_) -> {
+      (_, sorted) = collect_sorted_kv(m, ins, true, MAX_INTERPROC_SROA_FIELDS);
+      loop i {
+        initial .out: [ValueId] = [];
+        while i < sorted.len;
+        p = sorted[i] else #outOfBounds -> KeyValPair(key: #boolKey(false), val: INVALID_IDX);
+        out' = out.push(p.val);
+      }.out
+    },
+    #mapShape(_) -> {
+      (_, sorted) = collect_sorted_kv(m, ins, false, MAX_INTERPROC_SROA_MAP_KEYS);
+      loop i {
+        initial .out: [ValueId] = [];
+        while i < sorted.len;
+        p = sorted[i] else #outOfBounds -> KeyValPair(key: #boolKey(false), val: INVALID_IDX);
+        out' = out.push(p.val);
+      }.out
+    },
+  }
+}
+
+/// Resolves a projection node (`RecordGet`/`TupleGet`/`MapGet`) on [agg_vid] to its canonical field index.
+projection_field_index(
+  m: ZirModule,
+  kind: NodeKind,
+  ins: [ValueId],
+  agg_vid: ValueId,
+  shape: SroaAggShape,
+) -> OptFieldIdx = match (kind, shape) {
+  (#prim(#recordGet(sym)), #recordShape(fields)) -> if ins.len == 1
+    && (ins[0] else #outOfBounds -> INVALID_IDX) == agg_vid {
+    loop i {
+      initial .found: OptFieldIdx = #none;
+      while i < fields.len && match found { #none -> true, #some(_) -> false };
+      f = fields[i] else #outOfBounds -> SymId(raw: INVALID_IDX);
+      found' = if f.raw == sym.raw { #some(i) } else { #none };
+    }.found
+  } else { #none },
+  (#prim(#tupleGet(idx)), #tupleShape(arity)) -> if ins.len == 1
+    && (ins[0] else #outOfBounds -> INVALID_IDX) == agg_vid
+    && idx >= 0
+    && idx < arity { #some(idx) } else { #none },
+  (#prim(#mapGet), #mapShape(keys)) -> if ins.len == KV_PAIR_STRIDE
+    && (ins[0] else #outOfBounds -> INVALID_IDX) == agg_vid {
+    kv = ins[1] else #outOfBounds -> INVALID_IDX;
+    match extract_const_scalar_key(m, kv) {
+      #none -> #none,
+      #some(k) -> loop i {
+        initial .found: OptFieldIdx = #none;
+        while i < keys.len && match found { #none -> true, #some(_) -> false };
+        cur = keys[i] else #outOfBounds -> #boolKey(false);
+        found' = if sroa_map_key_cmp(cur, k) == CMP_EQ { #some(i) } else { #none };
+      }.found,
+    }
+  } else { #none },
+  _ -> #none,
+};

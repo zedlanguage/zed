@@ -41,6 +41,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
         "gamma_refine",
         "inline_leaf",
         "interproc_arr_domain",
+        "interproc_sroa",
         "loop_nest_opt",
         "loop_record_sroa",
         "theta_licm",
@@ -66,7 +67,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
 ];
 
 /// Non-hygiene runtime differential test suites whose embedded Zed glues root reachability.
-const RUNTIME_TEST_SUITES: [&str; 24] = [
+const RUNTIME_TEST_SUITES: [&str; 25] = [
     "r8_selfhost_port_opt_core.rs",
     "r8_selfhost_port_opt_symbolic.rs",
     "r8_selfhost_port_opt_egraph.rs",
@@ -91,6 +92,7 @@ const RUNTIME_TEST_SUITES: [&str; 24] = [
     "r10_wave_o17_ml_f64_fastpaths.rs",
     "r10_wave_o24_cross_fn_fusion.rs",
     "r10_const_map_zero_alloc.rs",
+    "r10_ump3a_interproc_sroa_selfhost.rs",
 ];
 
 fn opt_src_dir() -> PathBuf {

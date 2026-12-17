@@ -1,0 +1,428 @@
+//! Single-pass `O(V + E)` batch RVSDG ZIR rewriter for UMP-3A inter-procedural SROA
+//! (`zed/selfhost/opt/interproc_sroa/rewrite.zed`).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/rewrite.rs
+
+import opt.interproc_sroa.analyze_cands.{InterprocSroaPlan, OptParamPlan, OptReturnPlan, node_ins, node_outs};
+
+import opt.interproc_sroa.rewrite_ops.{
+  InterprocSroaStats,
+  alloc_value,
+  apply_remaps_and_neutralize,
+  collect_projection_remaps,
+  interproc_sroa_stats_zero,
+  push_value_pool,
+  set_fact,
+  set_origin,
+};
+
+import opt.interproc_sroa.shape.{extract_canonical_field_vals};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, ValueId};
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Returns `true` iff function [fid] has at least one finalized [ParamPlan].
+local has_param_plan(pplans: [[OptParamPlan]], fid: FuncId) -> bool {
+  empty_row: [OptParamPlan] = [];
+  row = pplans[fid] else #outOfBounds -> empty_row;
+  loop i {
+    initial .found = false;
+    while i < row.len && !found;
+    found' = match row[i] else #outOfBounds -> #none { #some(_) -> true, #none -> false };
+  }.found
+}
+
+/// Returns `true` iff function [fid] has at least one finalized [ReturnPlan].
+local has_return_plan(rplans: [[OptReturnPlan]], fid: FuncId) -> bool {
+  empty_row: [OptReturnPlan] = [];
+  row = rplans[fid] else #outOfBounds -> empty_row;
+  loop i {
+    initial .found = false;
+    while i < row.len && !found;
+    found' = match row[i] else #outOfBounds -> #none { #some(_) -> true, #none -> false };
+  }.found
+}
+
+/// Reads `pplans[fid][slot]`.
+local get_pplan(pplans: [[OptParamPlan]], fid: FuncId, slot: int) -> OptParamPlan {
+  empty_row: [OptParamPlan] = [];
+  row = pplans[fid] else #outOfBounds -> empty_row;
+  row[slot] else #outOfBounds -> #none
+}
+
+/// Reads `rplans[fid][slot]`.
+local get_rplan(rplans: [[OptReturnPlan]], fid: FuncId, slot: int) -> OptReturnPlan {
+  empty_row: [OptReturnPlan] = [];
+  row = rplans[fid] else #outOfBounds -> empty_row;
+  row[slot] else #outOfBounds -> #none
+}
+
+/// Appends every element of [src] onto [dst].
+local extend_vals(dst: [ValueId], src: [ValueId]) -> [ValueId] = loop k {
+  initial .a = dst;
+  while k < src.len;
+  a' = a.push(src[k] else #outOfBounds -> INVALID_IDX);
+}.a;
+
+/// Updates region [body_rid]'s parameter list and remaps all `LoadParam` indices in its body.
+local rewrite_region_params_and_loads(
+  m: ZirModule,
+  body_rid: int,
+  new_p: [ValueId],
+  offs: [int],
+) -> ZirModule = match m.regions[body_rid] {
+  #outOfBounds -> m,
+  reg -> {
+    m_r = m with {
+      regions = m.regions.set(body_rid, reg with { params = new_p }) else #outOfBounds -> m.regions,
+    };
+    loop ni {
+      initial .mm = m_r;
+      while ni < reg.nodes.len;
+      nid = reg.nodes[ni] else #outOfBounds -> INVALID_IDX;
+      mm' = match mm.nodes[nid] {
+        #outOfBounds -> mm,
+        nd -> match nd.kind {
+          #loadParam(idx) -> {
+            noff = offs[idx] else #outOfBounds -> idx;
+            mm with {
+              nodes = mm.nodes.set(nid, nd with { kind = #loadParam(noff) }) else #outOfBounds -> mm.nodes,
+            }
+          },
+          _ -> mm,
+        },
+      };
+    }.mm
+  },
+};
+
+/// Expands scalarized function parameters and updates `LoadParam` indices for all planned functions.
+local expand_func_params(m: ZirModule, plan: InterprocSroaPlan, stats: InterprocSroaStats) -> (
+  ZirModule,
+  [[[ValueId]]],
+  InterprocSroaStats,
+) {
+  empty_slot: [ValueId] = [];
+  empty_row: [[ValueId]] = [];
+  st = loop fid {
+    initial .cur = m;
+    initial .pscalars: [[[ValueId]]] = [];
+    initial .n_ps = stats.params_scalarized;
+    while fid < cur.funcs.len;
+    if !has_param_plan(plan.param_plans, fid) {
+      pscalars' = pscalars.push(empty_row);
+    } else {
+      body_rid = match cur.funcs[fid] { #outOfBounds -> INVALID_IDX, f -> f.body };
+      old_params = match cur.regions[body_rid] { #outOfBounds -> empty_slot, r -> r.params };
+      ep = loop slot {
+        initial .cm = cur;
+        initial .new_p: [ValueId] = [];
+        initial .offs: [int] = [];
+        initial .row: [[ValueId]] = [];
+        initial .cnt = n_ps;
+        while slot < old_params.len;
+        orig_vid = old_params[slot] else #outOfBounds -> INVALID_IDX;
+        offs' = offs.push(new_p.len);
+        (cm1, np1, sc1, cnt1) = match get_pplan(plan.param_plans, fid, slot) {
+          #some(pp) -> {
+            fs = loop k {
+              initial .fm = cm;
+              initial .np = new_p;
+              initial .sc: [ValueId] = [];
+              while k < pp.field_facts.len;
+              fact = pp.field_facts[k] else #outOfBounds -> edge_fact_unknown();
+              origin = #regionParam(body_rid, np.len);
+              (fm1, vid) = if k == 0 {
+                (set_fact(set_origin(fm, orig_vid, origin), orig_vid, fact), orig_vid)
+              } else { alloc_value(fm, body_rid, origin, fact) };
+              fm' = fm1;
+              np' = np.push(vid);
+              sc' = sc.push(vid);
+            };
+            (fs.fm, fs.np, fs.sc, cnt + 1)
+          },
+          #none -> {
+            origin = #regionParam(body_rid, new_p.len);
+            (set_origin(cm, orig_vid, origin), new_p.push(orig_vid), empty_slot, cnt)
+          },
+        };
+        cm' = cm1;
+        new_p' = np1;
+        row' = row.push(sc1);
+        cnt' = cnt1;
+      };
+      m_reg = rewrite_region_params_and_loads(ep.cm, body_rid, ep.new_p, ep.offs);
+      cur' = m_reg;
+      pscalars' = pscalars.push(ep.row);
+      n_ps' = ep.cnt;
+    }
+  };
+  (st.cur, st.pscalars, stats with { params_scalarized = st.n_ps })
+}
+
+/// Expands scalarized function return lists and updates `Return` nodes.
+local expand_func_returns(m: ZirModule, plan: InterprocSroaPlan, stats: InterprocSroaStats) -> (
+  ZirModule,
+  [NodeId],
+  InterprocSroaStats,
+) {
+  empty_v: [ValueId] = [];
+  st = loop fid {
+    initial .cur = m;
+    initial .makes: [NodeId] = [];
+    initial .n_rs = stats.returns_scalarized;
+    while fid < cur.funcs.len;
+    if has_return_plan(plan.return_plans, fid) {
+      body_rid = match cur.funcs[fid] { #outOfBounds -> INVALID_IDX, f -> f.body };
+      old_res = match cur.regions[body_rid] { #outOfBounds -> empty_v, r -> r.results };
+      er = loop slot {
+        initial .new_r: [ValueId] = [];
+        initial .mk = makes;
+        initial .cnt = n_rs;
+        while slot < old_res.len;
+        orig_res = old_res[slot] else #outOfBounds -> INVALID_IDX;
+        (nr1, mk1, cnt1) = match get_rplan(plan.return_plans, fid, slot) {
+          #some(rp) -> (extend_vals(new_r, rp.field_vals), mk.push(rp.make_nid), cnt + 1),
+          #none -> (new_r.push(orig_res), mk, cnt),
+        };
+        new_r' = nr1;
+        mk' = mk1;
+        cnt' = cnt1;
+      };
+      cur' = match cur.regions[body_rid] {
+        #outOfBounds -> cur,
+        reg -> {
+          m_r = cur with {
+            regions = cur.regions.set(body_rid, reg with { results = er.new_r })
+              else #outOfBounds -> cur.regions,
+          };
+          loop ni {
+            initial .mm = m_r;
+            while ni < reg.nodes.len;
+            nid = reg.nodes[ni] else #outOfBounds -> INVALID_IDX;
+            mm' = match mm.nodes[nid] {
+              #outOfBounds -> mm,
+              nd -> match nd.kind {
+                #returnNode -> {
+                  (mm1, sp) = push_value_pool(mm, er.new_r);
+                  mm1 with {
+                    nodes = mm1.nodes.set(nid, nd with { inputs = sp }) else #outOfBounds -> mm1.nodes,
+                  }
+                },
+                _ -> mm,
+              },
+            };
+          }.mm
+        },
+      };
+      makes' = er.mk;
+      n_rs' = er.cnt;
+    }
+  };
+  (st.cur, st.makes, stats with { returns_scalarized = st.n_rs })
+}
+
+/// Expands call-site output lists for all functions with finalized Return SROA plans.
+local expand_return_call_outputs(m: ZirModule, plan: InterprocSroaPlan) -> (ZirModule, [[[ValueId]]]) {
+  empty_v: [ValueId] = [];
+  empty_row: [[ValueId]] = [];
+  init_exp = loop i {
+    initial .acc: [[[ValueId]]] = [];
+    while i < m.nodes.len;
+    acc' = acc.push(empty_row);
+  }.acc;
+  st = loop fid {
+    initial .cur = m;
+    initial .exp = init_exp;
+    while fid < cur.funcs.len;
+    if has_return_plan(plan.return_plans, fid) {
+      empty_n: [NodeId] = [];
+      calls = plan.calls_to[fid] else #outOfBounds -> empty_n;
+      cs = loop ci {
+        initial .cm = cur;
+        initial .ce = exp;
+        while ci < calls.len;
+        call_nid = calls[ci] else #outOfBounds -> INVALID_IDX;
+        call_rid = match cm.nodes[call_nid] { #outOfBounds -> INVALID_IDX, nd -> nd.region };
+        old_outs = node_outs(cm, call_nid);
+        co = loop slot {
+          initial .om = cm;
+          initial .new_o: [ValueId] = [];
+          initial .srow: [[ValueId]] = [];
+          while slot < old_outs.len;
+          orig_out = old_outs[slot] else #outOfBounds -> INVALID_IDX;
+          (om1, no1, sv1) = match get_rplan(plan.return_plans, fid, slot) {
+            #some(rp) -> {
+              fs = loop k {
+                initial .fm = om;
+                initial .no = new_o;
+                initial .vs: [ValueId] = [];
+                while k < rp.field_facts.len;
+                fact = rp.field_facts[k] else #outOfBounds -> edge_fact_unknown();
+                origin = #nodeOutput(call_nid, no.len);
+                (fm1, vid) = if k == 0 {
+                  (set_fact(set_origin(fm, orig_out, origin), orig_out, fact), orig_out)
+                } else { alloc_value(fm, call_rid, origin, fact) };
+                fm' = fm1;
+                no' = no.push(vid);
+                vs' = vs.push(vid);
+              };
+              (fs.fm, fs.no, fs.vs)
+            },
+            #none -> {
+              origin = #nodeOutput(call_nid, new_o.len);
+              (set_origin(om, orig_out, origin), new_o.push(orig_out), empty_v)
+            },
+          };
+          om' = om1;
+          new_o' = no1;
+          srow' = srow.push(sv1);
+        };
+        (cm1, out_sp) = push_value_pool(co.om, co.new_o);
+        cm' = match cm1.nodes[call_nid] {
+          #outOfBounds -> cm1,
+          nd -> cm1 with {
+            nodes = cm1.nodes.set(call_nid, nd with { outputs = out_sp }) else #outOfBounds -> cm1.nodes,
+          },
+        };
+        ce' = ce.set(call_nid, co.srow) else #outOfBounds -> ce;
+      };
+      cur' = cs.cm;
+      exp' = cs.ce;
+    }
+  };
+  (st.cur, st.exp)
+}
+
+/// Rewrites input operands of one direct call site [call_nid] targeting [fid].
+local rewrite_single_call_inputs(
+  m: ZirModule,
+  plan: InterprocSroaPlan,
+  fid: FuncId,
+  call_nid: NodeId,
+  expanded_call_res: [[[ValueId]]],
+  makes_in: [NodeId],
+) -> (ZirModule, [NodeId]) {
+  empty_v: [ValueId] = [];
+  empty_row: [[ValueId]] = [];
+  old_ins = node_ins(m, call_nid);
+  ci_st = loop slot {
+    initial .new_i: [ValueId] = [];
+    initial .mk = makes_in;
+    while slot < old_ins.len;
+    arg_vid = old_ins[slot] else #outOfBounds -> INVALID_IDX;
+    (ni1, mk1) = match get_pplan(plan.param_plans, fid, slot) {
+      #none -> (new_i.push(arg_vid), mk),
+      #some(pp) -> match m.values[arg_vid] {
+        #outOfBounds -> (new_i, mk),
+        vd -> match vd.origin {
+          #nodeOutput(src_nid, out_idx) -> {
+            is_dir = match m.nodes[src_nid] {
+              #outOfBounds -> false,
+              nd -> match nd.kind { #apply(#direct(_)) -> true, _ -> false },
+            };
+            srow = expanded_call_res[src_nid] else #outOfBounds -> empty_row;
+            fwd = srow[out_idx] else #outOfBounds -> empty_v;
+            if is_dir && fwd.len > 0 { (extend_vals(new_i, fwd), mk) } else {
+              fields = extract_canonical_field_vals(m, src_nid, pp.shape);
+              (extend_vals(new_i, fields), mk.push(src_nid))
+            }
+          },
+          _ -> (new_i, mk),
+        },
+      },
+    };
+    new_i' = ni1;
+    mk' = mk1;
+  };
+  (m1, in_sp) = push_value_pool(m, ci_st.new_i);
+  m2 = match m1.nodes[call_nid] {
+    #outOfBounds -> m1,
+    nd -> m1 with {
+      nodes = m1.nodes.set(call_nid, nd with { inputs = in_sp }) else #outOfBounds -> m1.nodes,
+    },
+  };
+  (m2, ci_st.mk)
+}
+
+/// Rewrites call-site input lists for all functions with finalized Parameter SROA plans.
+local rewrite_param_call_inputs(
+  m: ZirModule,
+  plan: InterprocSroaPlan,
+  expanded_call_res: [[[ValueId]]],
+  makes_in: [NodeId],
+  stats: InterprocSroaStats,
+) -> (ZirModule, [NodeId], InterprocSroaStats) {
+  empty_n: [NodeId] = [];
+  t0 = loop i {
+    initial .acc: [bool] = [];
+    while i < m.nodes.len;
+    acc' = acc.push(false);
+  }.acc;
+  t1 = loop fid {
+    initial .tc = t0;
+    while fid < m.funcs.len;
+    tc' = if has_return_plan(plan.return_plans, fid) {
+      calls = plan.calls_to[fid] else #outOfBounds -> empty_n;
+      loop ci {
+        initial .a = tc;
+        while ci < calls.len;
+        cn = calls[ci] else #outOfBounds -> INVALID_IDX;
+        a' = a.set(cn, true) else #outOfBounds -> a;
+      }.a
+    } else { tc };
+  }.tc;
+  st = loop fid {
+    initial .cur = m;
+    initial .tc = t1;
+    initial .makes = makes_in;
+    while fid < cur.funcs.len;
+    if has_param_plan(plan.param_plans, fid) {
+      calls = plan.calls_to[fid] else #outOfBounds -> empty_n;
+      cs = loop ci {
+        initial .cm = cur;
+        initial .ctc = tc;
+        initial .cmk = makes;
+        while ci < calls.len;
+        call_nid = calls[ci] else #outOfBounds -> INVALID_IDX;
+        ctc1 = ctc.set(call_nid, true) else #outOfBounds -> ctc;
+        (cm2, cmk2) = rewrite_single_call_inputs(cm, plan, fid, call_nid, expanded_call_res, cmk);
+        cm' = cm2;
+        ctc' = ctc1;
+        cmk' = cmk2;
+      };
+      cur' = cs.cm;
+      tc' = cs.ctc;
+      makes' = cs.cmk;
+    }
+  };
+  n_rewritten = loop i {
+    initial .cnt = 0;
+    while i < st.tc.len;
+    cnt' = if st.tc[i] else #outOfBounds -> false { cnt + 1 } else { cnt };
+  }.cnt;
+  (st.cur, st.makes, stats with { call_sites_rewritten = n_rewritten })
+}
+
+/// Applies [plan] to [m] in a single `O(V + E)` batch pass and returns `(m_out, stats)`.
+apply_interproc_sroa(m: ZirModule, plan: InterprocSroaPlan) -> (ZirModule, InterprocSroaStats) {
+  s0 = interproc_sroa_stats_zero();
+  (m1, param_scalars, s1) = expand_func_params(m, plan, s0);
+  (m2, makes1, s2) = expand_func_returns(m1, plan, s1);
+  (m3, expanded_call_res) = expand_return_call_outputs(m2, plan);
+  (m4, makes2, s3) = rewrite_param_call_inputs(m3, plan, expanded_call_res, makes1, s2);
+  (val_remap, dead_projs, s4) = collect_projection_remaps(
+    m4.values.len,
+    plan,
+    param_scalars,
+    expanded_call_res,
+    s3,
+  );
+  apply_remaps_and_neutralize(m4, val_remap, dead_projs, makes2, s4)
+}

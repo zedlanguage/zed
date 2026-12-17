@@ -1,0 +1,453 @@
+//! Candidate discovery and planning types for UMP-3A inter-procedural SROA
+//! (`zed/selfhost/opt/interproc_sroa/analyze_cands.zed`).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/analyze.rs
+
+import opt.interproc_sroa.scan.{ModuleScan, ValUse, repr_conflict, val_repr};
+
+import opt.interproc_sroa.shape.{
+  MAX_INTERPROC_SROA_FIELDS,
+  MAX_INTERPROC_SROA_MAP_KEYS,
+  OptSroaAggShape,
+  extract_canonical_field_vals,
+  extract_const_scalar_key,
+  extract_shape_from_make,
+  projection_field_index,
+  sroa_shape_eq,
+};
+
+import verify.interproc_sroa_check.{InterprocSroaEntry, SroaAggShape, sroa_shape_field_count};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{FuncId, NodeId, ValueId};
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Pair stride for `MapGet` inputs (`[map, key]`).
+local MAP_GET_ARITY = 2;
+
+/// Configuration for `sroa_interproc_aggregates`.
+struct InterprocSroaConfig { enabled: bool, max_fields: int, max_map_keys: int, certify: bool }
+
+/// Standard release-mode configuration with independent certification enabled.
+interproc_sroa_config_release() -> InterprocSroaConfig = InterprocSroaConfig(
+  enabled: true,
+  max_fields: MAX_INTERPROC_SROA_FIELDS,
+  max_map_keys: MAX_INTERPROC_SROA_MAP_KEYS,
+  certify: true,
+);
+
+/// Disabled no-op configuration.
+interproc_sroa_config_disabled() -> InterprocSroaConfig = InterprocSroaConfig(
+  enabled: false,
+  max_fields: MAX_INTERPROC_SROA_FIELDS,
+  max_map_keys: MAX_INTERPROC_SROA_MAP_KEYS,
+  certify: false,
+);
+
+/// Function-slot coordinate `(func, slot)`.
+struct FuncSlot { func: FuncId, slot: int }
+
+/// Verified projection site `(proj_nid, out_vid, field_idx)`.
+struct ProjSite { proj_nid: NodeId, out_vid: ValueId, field_idx: int }
+
+/// Unresolved projection site `(proj_nid, out_vid)` prior to shape resolution.
+struct RawProj { proj_nid: NodeId, out_vid: ValueId }
+
+/// Finalized parameter SROA plan for one `(func, param_slot)`.
+struct ParamPlan { shape: SroaAggShape, field_facts: [EdgeFact], projs: [ProjSite] }
+
+/// Optional [ParamPlan].
+type OptParamPlan = #none | #some(ParamPlan);
+
+/// Finalized return SROA plan for one `(func, result_slot)`.
+struct ReturnPlan {
+  shape: SroaAggShape,
+  make_nid: NodeId,
+  field_vals: [ValueId],
+  field_facts: [EdgeFact],
+  call_projs: [[ProjSite]],
+}
+
+/// Optional [ReturnPlan].
+type OptReturnPlan = #none | #some(ReturnPlan);
+
+/// Full analyzed plan for a [ZirModule].
+struct InterprocSroaPlan {
+  entries: [InterprocSroaEntry],
+  param_plans: [[OptParamPlan]],
+  return_plans: [[OptReturnPlan]],
+  calls_to: [[NodeId]],
+}
+
+/// Candidate parameter SROA slot before fixpoint chain pruning.
+struct ParamCand { shape: OptSroaAggShape, forwarded_from: [FuncSlot], make_nids: [NodeId], projs: [RawProj] }
+
+/// Optional [ParamCand].
+type OptParamCand = #none | #some(ParamCand);
+
+/// Candidate return SROA slot before fixpoint chain pruning.
+struct ReturnCand {
+  shape: SroaAggShape,
+  make_nid: NodeId,
+  field_vals: [ValueId],
+  field_facts: [EdgeFact],
+  forwarded_to: [FuncSlot],
+  call_projs: [[ProjSite]],
+}
+
+/// Optional [ReturnCand].
+type OptReturnCand = #none | #some(ReturnCand);
+
+/// Returns typed node inputs for [nid], defaulting to empty.
+node_ins(m: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_inputs(m, nid) {
+  #none -> [],
+  #some(vs) -> vs,
+};
+
+/// Returns typed node outputs for [nid], defaulting to empty.
+node_outs(m: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_outputs(m, nid) {
+  #none -> [],
+  #some(vs) -> vs,
+};
+
+/// Returns the [EdgeFact] for [vid] in [m], defaulting to [edge_fact_unknown].
+fact_or_unknown(m: ZirModule, vid: ValueId) -> EdgeFact = match zir_edge_fact(m, vid) {
+  #none -> edge_fact_unknown(),
+  #some(f) -> f,
+};
+
+/// Returns `true` iff [arr] at [idx] is `true`.
+local bool_at(arr: [bool], idx: int) -> bool = arr[idx] else #outOfBounds -> false;
+
+/// Returns `calls_to[fid]` or empty if out of bounds.
+local calls_for(scan: ModuleScan, fid: FuncId) -> [NodeId] {
+  empty_n: [NodeId] = [];
+  scan.calls_to[fid] else #outOfBounds -> empty_n
+}
+
+/// Analyzes one call-site output [res_vid] of a return SROA candidate.
+local analyze_return_call_uses(
+  m: ZirModule,
+  scan: ModuleScan,
+  res_vid: ValueId,
+  shape: SroaAggShape,
+  field_facts: [EdgeFact],
+  fwd_in: [FuncSlot],
+) -> (bool, [FuncSlot], [ProjSite]) {
+  empty_u: [ValUse] = [];
+  uses = scan.val_uses[res_vid] else #outOfBounds -> empty_u;
+  st = loop ui {
+    initial .ok = true;
+    initial .fwd = fwd_in;
+    initial .projs: [ProjSite] = [];
+    while ui < uses.len && ok;
+    u = uses[ui] else #outOfBounds -> #regionResult;
+    (ok1, fwd1, projs1) = match u {
+      #regionResult -> (false, fwd, projs),
+      #nodeInput(region, nid, input_idx) -> if bool_at(scan.in_crypto, region) { (false, fwd, projs) } else {
+        match m.nodes[nid] {
+          #outOfBounds -> (false, fwd, projs),
+          nd -> match nd.kind {
+            #apply(#direct(callee)) -> (true, fwd.push(FuncSlot(func: callee, slot: input_idx)), projs),
+            kind -> {
+              ins = node_ins(m, nid);
+              match projection_field_index(m, kind, ins, res_vid, shape) {
+                #none -> (false, fwd, projs),
+                #some(fidx) -> {
+                  outs = node_outs(m, nid);
+                  out_vid = outs[0] else #outOfBounds -> INVALID_IDX;
+                  ff = field_facts[fidx] else #outOfBounds -> edge_fact_unknown();
+                  if out_vid < 0 || repr_conflict(edge_fact_value_repr(ff), val_repr(m, out_vid)) {
+                    (false, fwd, projs)
+                  } else { (true, fwd, projs.push(ProjSite(proj_nid: nid, out_vid:, field_idx: fidx))) }
+                },
+              }
+            },
+          },
+        }
+      },
+    };
+    ok' = ok1;
+    fwd' = fwd1;
+    projs' = projs1;
+  };
+  (st.ok, st.fwd, st.projs)
+}
+
+/// Analyzes one return slot [slot] of function [fid] for Return SROA eligibility.
+local analyze_return_slot(
+  m: ZirModule,
+  scan: ModuleScan,
+  fid: FuncId,
+  ret_vid: ValueId,
+  slot: int,
+  max_fields: int,
+) -> OptReturnCand = match m.values[ret_vid] {
+  #outOfBounds -> #none,
+  vd -> match vd.origin {
+    #nodeOutput(make_nid, _) -> match extract_shape_from_make(m, make_nid) {
+      #none -> #none,
+      #some(shape) -> match shape {
+        #mapShape(_) -> #none,
+        _ -> if sroa_shape_field_count(shape) > max_fields { #none } else {
+          field_vals = extract_canonical_field_vals(m, make_nid, shape);
+          field_facts = loop fi {
+            initial .acc: [EdgeFact] = [];
+            while fi < field_vals.len;
+            fv = field_vals[fi] else #outOfBounds -> INVALID_IDX;
+            acc' = acc.push(fact_or_unknown(m, fv));
+          }.acc;
+          calls = calls_for(scan, fid);
+          st = loop ci {
+            initial .ok = true;
+            initial .fwd: [FuncSlot] = [];
+            initial .cprojs: [[ProjSite]] = [];
+            while ci < calls.len && ok;
+            call_nid = calls[ci] else #outOfBounds -> INVALID_IDX;
+            outs = node_outs(m, call_nid);
+            res_vid = outs[slot] else #outOfBounds -> INVALID_IDX;
+            if res_vid < 0 {
+              ok' = false;
+            } else {
+              (cok, fwd1, ps) = analyze_return_call_uses(m, scan, res_vid, shape, field_facts, fwd);
+              ok' = cok;
+              fwd' = fwd1;
+              cprojs' = cprojs.push(ps);
+            }
+          };
+          if st.ok {
+            #some(
+              ReturnCand(
+                shape:,
+                make_nid:,
+                field_vals:,
+                field_facts:,
+                forwarded_to: st.fwd,
+                call_projs: st.cprojs,
+              ),
+            )
+          } else { #none }
+        },
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Discovers all Return SROA candidates across [m] in `O(V + E)` time.
+discover_return_cands(m: ZirModule, scan: ModuleScan, max_fields: int) -> ([[OptReturnCand]], [FuncSlot]) {
+  st = loop fid {
+    initial .table: [[OptReturnCand]] = [];
+    initial .keys: [FuncSlot] = [];
+    while fid < m.funcs.len;
+    calls = calls_for(scan, fid);
+    empty_r: [OptReturnCand] = [];
+    (row, ks) = if bool_at(scan.isolated, fid) || calls.len == 0 { (empty_r, keys) } else {
+      match m.funcs[fid] {
+        #outOfBounds -> (empty_r, keys),
+        func -> match m.regions[func.body] {
+          #outOfBounds -> (empty_r, keys),
+          body -> {
+            rs = loop slot {
+              initial .r: [OptReturnCand] = [];
+              initial .k = keys;
+              while slot < body.results.len;
+              rv = body.results[slot] else #outOfBounds -> INVALID_IDX;
+              cand = analyze_return_slot(m, scan, fid, rv, slot, max_fields);
+              r' = r.push(cand);
+              k' = match cand { #some(_) -> k.push(FuncSlot(func: fid, slot:)), #none -> k };
+            };
+            (rs.r, rs.k)
+          },
+        },
+      }
+    };
+    table' = table.push(row);
+    keys' = ks;
+  };
+  (st.table, st.keys)
+}
+
+/// Checks all call-site arguments for parameter slot [slot] of function [fid].
+local scan_param_call_args(
+  m: ZirModule,
+  scan: ModuleScan,
+  fid: FuncId,
+  slot: int,
+  max_fields: int,
+  max_map_keys: int,
+) -> (bool, OptSroaAggShape, [FuncSlot], [NodeId]) {
+  calls = calls_for(scan, fid);
+  st = loop ci {
+    initial .ok = true;
+    initial .shape: OptSroaAggShape = #none;
+    initial .fwd: [FuncSlot] = [];
+    initial .makes: [NodeId] = [];
+    while ci < calls.len && ok;
+    call_nid = calls[ci] else #outOfBounds -> INVALID_IDX;
+    ins = node_ins(m, call_nid);
+    arg_vid = ins[slot] else #outOfBounds -> INVALID_IDX;
+    (ok1, sh1, fwd1, makes1) = match m.values[arg_vid] {
+      #outOfBounds -> (false, shape, fwd, makes),
+      vd -> match vd.origin {
+        #nodeOutput(src_nid, out_idx) -> match m.nodes[src_nid] {
+          #outOfBounds -> (false, shape, fwd, makes),
+          nd -> match nd.kind {
+            #apply(#direct(producer)) -> (
+              true,
+              shape,
+              fwd.push(FuncSlot(func: producer, slot: out_idx)),
+              makes,
+            ),
+            _ -> match extract_shape_from_make(m, src_nid) {
+              #none -> (false, shape, fwd, makes),
+              #some(s) -> {
+                lim = match s { #mapShape(_) -> max_map_keys, _ -> max_fields };
+                if sroa_shape_field_count(s) > lim { (false, shape, fwd, makes) } else {
+                  match shape {
+                    #some(prev) -> if !sroa_shape_eq(prev, s) { (false, shape, fwd, makes) } else {
+                      (true, shape, fwd, makes.push(src_nid))
+                    },
+                    #none -> (true, #some(s), fwd, makes.push(src_nid)),
+                  }
+                }
+              },
+            },
+          },
+        },
+        _ -> (false, shape, fwd, makes),
+      },
+    };
+    ok' = ok1;
+    shape' = sh1;
+    fwd' = fwd1;
+    makes' = makes1;
+  };
+  (st.ok, st.shape, st.fwd, st.makes)
+}
+
+/// Analyzes one parameter slot [slot] of function [fid] for Parameter SROA eligibility.
+local analyze_param_slot(
+  m: ZirModule,
+  scan: ModuleScan,
+  fid: FuncId,
+  slot: int,
+  param_vid: ValueId,
+  max_fields: int,
+  max_map_keys: int,
+) -> OptParamCand {
+  (aok, shape, fwd, makes) = scan_param_call_args(m, scan, fid, slot, max_fields, max_map_keys);
+  if !aok { #none } else {
+    empty_u: [ValUse] = [];
+    uses = scan.val_uses[param_vid] else #outOfBounds -> empty_u;
+    ps = loop ui {
+      initial .ok = true;
+      initial .projs: [RawProj] = [];
+      while ui < uses.len && ok;
+      u = uses[ui] else #outOfBounds -> #regionResult;
+      (ok1, projs1) = match u {
+        #regionResult -> (false, projs),
+        #nodeInput(region, nid, _) -> if bool_at(scan.in_crypto, region) { (false, projs) } else {
+          match m.nodes[nid] {
+            #outOfBounds -> (false, projs),
+            nd -> {
+              ins = node_ins(m, nid);
+              ok_kind = match nd.kind {
+                #prim(#recordGet(_)) -> ins.len == 1
+                  && (ins[0] else #outOfBounds -> INVALID_IDX) == param_vid,
+                #prim(#tupleGet(_)) -> ins.len == 1 && (ins[0] else #outOfBounds -> INVALID_IDX) == param_vid,
+                #prim(#mapGet) -> ins.len == MAP_GET_ARITY
+                  && (ins[0] else #outOfBounds -> INVALID_IDX) == param_vid
+                  && match extract_const_scalar_key(m, ins[1] else #outOfBounds -> INVALID_IDX) {
+                    #some(_) -> true,
+                    #none -> false,
+                  },
+                _ -> false,
+              };
+              outs = node_outs(m, nid);
+              out_vid = outs[0] else #outOfBounds -> INVALID_IDX;
+              if !ok_kind || out_vid < 0 { (false, projs) } else {
+                (true, projs.push(RawProj(proj_nid: nid, out_vid:)))
+              }
+            },
+          }
+        },
+      };
+      ok' = ok1;
+      projs' = projs1;
+    };
+    if ps.ok { #some(ParamCand(shape:, forwarded_from: fwd, make_nids: makes, projs: ps.projs)) } else {
+      #none
+    }
+  }
+}
+
+/// Computes the per-parameter `LoadParam` mask for region [body_nodes].
+local compute_load_param_mask(m: ZirModule, body_nodes: [NodeId], n_params: int) -> [bool] {
+  init = loop i {
+    initial .mask: [bool] = [];
+    while i < n_params;
+    mask' = mask.push(false);
+  }.mask;
+  loop ni {
+    initial .mask = init;
+    while ni < body_nodes.len;
+    nid = body_nodes[ni] else #outOfBounds -> INVALID_IDX;
+    mask' = match m.nodes[nid] {
+      #outOfBounds -> mask,
+      nd -> match nd.kind {
+        #loadParam(idx) -> if idx >= 0 && idx < n_params {
+          mask.set(idx, true) else #outOfBounds -> mask
+        } else { mask },
+        _ -> mask,
+      },
+    };
+  }.mask
+}
+
+/// Discovers all Parameter SROA candidates across [m] in `O(V + E)` time.
+discover_param_cands(m: ZirModule, scan: ModuleScan, max_fields: int, max_map_keys: int) -> (
+  [[OptParamCand]],
+  [FuncSlot],
+) {
+  st = loop fid {
+    initial .table: [[OptParamCand]] = [];
+    initial .keys: [FuncSlot] = [];
+    while fid < m.funcs.len;
+    calls = calls_for(scan, fid);
+    empty_p: [OptParamCand] = [];
+    (row, ks) = if bool_at(scan.isolated, fid) || calls.len == 0 { (empty_p, keys) } else {
+      match m.funcs[fid] {
+        #outOfBounds -> (empty_p, keys),
+        func -> match m.regions[func.body] {
+          #outOfBounds -> (empty_p, keys),
+          body -> {
+            lp_mask = compute_load_param_mask(m, body.nodes, body.params.len);
+            rs = loop slot {
+              initial .r: [OptParamCand] = [];
+              initial .k = keys;
+              while slot < body.params.len;
+              cand = if bool_at(lp_mask, slot) { #none } else {
+                pv = body.params[slot] else #outOfBounds -> INVALID_IDX;
+                analyze_param_slot(m, scan, fid, slot, pv, max_fields, max_map_keys)
+              };
+              r' = r.push(cand);
+              k' = match cand { #some(_) -> k.push(FuncSlot(func: fid, slot:)), #none -> k };
+            };
+            (rs.r, rs.k)
+          },
+        },
+      }
+    };
+    table' = table.push(row);
+    keys' = ks;
+  };
+  (st.table, st.keys)
+}

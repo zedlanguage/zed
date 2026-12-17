@@ -1,0 +1,280 @@
+//! Single-pass `O(V + E)` module scanner and edge-fact helpers for UMP-3A inter-procedural SROA
+//! (`zed/selfhost/opt/interproc_sroa/scan.zed`).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/scan.rs
+
+import intern.interner.{SymId};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.facts.{EdgeFact, ValueRepr};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.ir.{
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_is_cryptosafe_func,
+  zir_node_inputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Region traversal step multiplier guaranteeing termination on acyclic region trees.
+local REGION_STEP_MULT = 3;
+
+/// Single use of a ZIR `ValueId` discovered by [scan_module].
+type ValUse = #nodeInput(RegionId, NodeId, int) | #regionResult;
+
+/// Optional [EdgeFact] slot used during multi-callsite fact joining.
+type OptEdgeFact = #none | #some(EdgeFact);
+
+/// Worklist item for iterative region traversal with inherited `@cryptosafe` status.
+local struct RegionCryptoItem { rid: RegionId, crypto: bool }
+
+/// Single-pass `O(V + E)` structural scan of a [ZirModule].
+struct ModuleScan { in_crypto: [bool], val_uses: [[ValUse]], calls_to: [[NodeId]], isolated: [bool] }
+
+/// Allocates a length-[n] boolean array initialized to `false`.
+local fill_false(n: int) -> [bool] = loop i {
+  initial .out: [bool] = [];
+  while i < n;
+  out' = out.push(false);
+}.out;
+
+/// Allocates a length-[n] array of empty `[ValUse]` buckets.
+local fill_empty_uses(n: int) -> [[ValUse]] = loop i {
+  initial .out: [[ValUse]] = [];
+  while i < n;
+  empty_u: [ValUse] = [];
+  out' = out.push(empty_u);
+}.out;
+
+/// Allocates a length-[n] array of empty `[NodeId]` buckets.
+local fill_empty_nodes(n: int) -> [[NodeId]] = loop i {
+  initial .out: [[NodeId]] = [];
+  while i < n;
+  empty_n: [NodeId] = [];
+  out' = out.push(empty_n);
+}.out;
+
+/// Appends [u] to `buckets[idx]` in amortized `O(1)` by detaching the bucket before pushing.
+local push_use_bucket(buckets: [[ValUse]], idx: int, u: ValUse) -> [[ValUse]] = if idx >= 0
+  && idx < buckets.len {
+  empty_u: [ValUse] = [];
+  cur = buckets[idx] else #outOfBounds -> empty_u;
+  detached = buckets.set(idx, empty_u) else #outOfBounds -> buckets;
+  detached.set(idx, cur.push(u)) else #outOfBounds -> detached
+} else { buckets };
+
+/// Appends [nid] to `buckets[idx]` in amortized `O(1)` by detaching the bucket before pushing.
+local push_node_bucket(buckets: [[NodeId]], idx: int, nid: NodeId) -> [[NodeId]] = if idx >= 0
+  && idx < buckets.len {
+  empty_n: [NodeId] = [];
+  cur = buckets[idx] else #outOfBounds -> empty_n;
+  detached = buckets.set(idx, empty_n) else #outOfBounds -> buckets;
+  detached.set(idx, cur.push(nid)) else #outOfBounds -> detached
+} else { buckets };
+
+/// Appends every region in `m.region_pool[span]` onto [stack].
+local push_region_span(
+  m: ZirModule,
+  span: IdSpan,
+  crypto: bool,
+  stack: [RegionCryptoItem],
+) -> [RegionCryptoItem] = match zir_region_pool_slice(m, span) {
+  #none -> stack,
+  #some(rids) -> loop i {
+    initial .acc = stack;
+    while i < rids.len;
+    rid = rids[i] else #outOfBounds -> INVALID_IDX;
+    acc' = acc.push(RegionCryptoItem(rid:, crypto:));
+  }.acc,
+};
+
+/// Pushes all child regions owned by [kind] onto [stack] with inherited [crypto] flag.
+local push_child_regions(
+  m: ZirModule,
+  kind: NodeKind,
+  crypto: bool,
+  stack: [RegionCryptoItem],
+) -> [RegionCryptoItem] = match kind {
+  #theta(body) -> stack.push(RegionCryptoItem(rid: body, crypto:)),
+  #lambda(body, _, _) -> stack.push(RegionCryptoItem(rid: body, crypto:)),
+  #gamma(branches) -> push_region_span(m, branches, crypto, stack),
+  #parBool(_, _, branches) -> push_region_span(m, branches, crypto, stack),
+  #parFork(_, _, _, branches) -> push_region_span(m, branches, crypto, stack),
+  #dagSchedule(_, chunks, _) -> push_region_span(m, chunks, crypto, stack),
+  #elseHandle(body, arms, def_arm) -> {
+    s1 = stack.push(RegionCryptoItem(rid: body, crypto:));
+    s2 = match zir_else_arms(m, arms) {
+      #none -> s1,
+      #some(alist) -> loop i {
+        initial .acc = s1;
+        while i < alist.len;
+        arm = alist[i] else #outOfBounds -> ElseArm(atom: SymId(raw: INVALID_IDX), handler: INVALID_IDX);
+        acc' = acc.push(RegionCryptoItem(rid: arm.handler, crypto:));
+      }.acc,
+    };
+    match def_arm { #none -> s2, #some(drid) -> s2.push(RegionCryptoItem(rid: drid, crypto:)) }
+  },
+  _ -> stack,
+};
+
+/// Computes the per-region `@cryptosafe` propagation table in `O(V + E)` time.
+local compute_in_crypto(m: ZirModule) -> [bool] {
+  nr = m.regions.len;
+  seed = loop fid {
+    initial .stk: [RegionCryptoItem] = [];
+    while fid < m.funcs.len;
+    stk' = match m.funcs[fid] {
+      #outOfBounds -> stk,
+      f -> stk.push(RegionCryptoItem(rid: f.body, crypto: zir_is_cryptosafe_func(m, fid))),
+    };
+  }.stk;
+  empty_stk: [RegionCryptoItem] = [];
+  loop step {
+    initial .in_c = fill_false(nr);
+    initial .stk = seed;
+    while stk.len > 0 && step <= nr * REGION_STEP_MULT + 1;
+    (rest, top) = stk.pop() else #empty -> (empty_stk, RegionCryptoItem(rid: INVALID_IDX, crypto: false));
+    in_c' = if top.rid >= 0 && top.rid < nr { in_c.set(top.rid, top.crypto) else #outOfBounds -> in_c } else {
+      in_c
+    };
+    stk' = match m.regions[top.rid] {
+      #outOfBounds -> rest,
+      reg -> loop ni {
+        initial .acc = rest;
+        while ni < reg.nodes.len;
+        nid = reg.nodes[ni] else #outOfBounds -> INVALID_IDX;
+        acc' = match m.nodes[nid] {
+          #outOfBounds -> acc,
+          nd -> push_child_regions(m, nd.kind, top.crypto, acc),
+        };
+      }.acc,
+    };
+  }.in_c
+}
+
+/// Marks every [FuncId] in [fids] as `true` in [mask].
+local mark_func_ids(mask: [bool], fids: [FuncId]) -> [bool] = loop i {
+  initial .cur = mask;
+  while i < fids.len;
+  fid = fids[i] else #outOfBounds -> INVALID_IDX;
+  cur' = if fid >= 0 && fid < cur.len { cur.set(fid, true) else #outOfBounds -> cur } else { cur };
+}.cur;
+
+/// Computes the per-function isolation bitmask in `O(F + T + I + C)` time.
+local compute_isolated(m: ZirModule) -> [bool] {
+  nf = m.funcs.len;
+  m1 = loop fid {
+    initial .mask = fill_false(nf);
+    while fid < nf;
+    is_exp = match m.funcs[fid] { #outOfBounds -> true, f -> f.exported };
+    is_ent = match m.entry { #some(ef) -> ef == fid, #none -> false };
+    mask' = if is_exp || is_ent { mask.set(fid, true) else #outOfBounds -> mask } else { mask };
+  }.mask;
+  m2 = mark_func_ids(mark_func_ids(m1, m.cryptosafe_funcs), m.memoized_funcs);
+  m3 = loop i {
+    initial .mask = m2;
+    while i < m.tier_variants.len;
+    mask' = match m.tier_variants[i] {
+      #outOfBounds -> mask,
+      tv -> {
+        a = mask.set(tv.base_func, true) else #outOfBounds -> mask;
+        a.set(tv.variant_func, true) else #outOfBounds -> a
+      },
+    };
+  }.mask;
+  m4 = loop i {
+    initial .mask = m3;
+    while i < m.intrinsics.len;
+    mask' = match m.intrinsics[i] {
+      #outOfBounds -> mask,
+      t -> mask.set(t.func, true) else #outOfBounds -> mask,
+    };
+  }.mask;
+  loop i {
+    initial .mask = m4;
+    while i < m.c_exports.len;
+    mask' = match m.c_exports[i] {
+      #outOfBounds -> mask,
+      ce -> mask.set(ce.func, true) else #outOfBounds -> mask,
+    };
+  }.mask
+}
+
+/// Scans [m] in a single `O(V + E)` pass to build [ModuleScan].
+scan_module(m: ZirModule) -> ModuleScan {
+  in_crypto = compute_in_crypto(m);
+  isolated = compute_isolated(m);
+  st = loop rid {
+    initial .vu = fill_empty_uses(m.values.len);
+    initial .ct = fill_empty_nodes(m.funcs.len);
+    while rid < m.regions.len;
+    (vu2, ct2) = match m.regions[rid] {
+      #outOfBounds -> (vu, ct),
+      reg -> {
+        vu1 = loop ri {
+          initial .acc = vu;
+          while ri < reg.results.len;
+          rv = reg.results[ri] else #outOfBounds -> INVALID_IDX;
+          acc' = push_use_bucket(acc, rv, #regionResult);
+        }.acc;
+        ns = loop ni {
+          initial .u = vu1;
+          initial .c = ct;
+          while ni < reg.nodes.len;
+          nid = reg.nodes[ni] else #outOfBounds -> INVALID_IDX;
+          u' = match zir_node_inputs(m, nid) {
+            #none -> u,
+            #some(ins) -> loop ii {
+              initial .acc = u;
+              while ii < ins.len;
+              iv = ins[ii] else #outOfBounds -> INVALID_IDX;
+              acc' = push_use_bucket(acc, iv, #nodeInput(rid, nid, ii));
+            }.acc,
+          };
+          c' = match m.nodes[nid] {
+            #outOfBounds -> c,
+            nd -> match nd.kind { #apply(#direct(callee)) -> push_node_bucket(c, callee, nid), _ -> c },
+          };
+        };
+        (ns.u, ns.c)
+      },
+    };
+    vu' = vu2;
+    ct' = ct2;
+  };
+  ModuleScan(in_crypto:, val_uses: st.vu, calls_to: st.ct, isolated:)
+}
+
+/// Returns `true` iff [a] and [b] have conflicting heap-RC vs unboxed-scalar representations.
+repr_conflict(a: ValueRepr, b: ValueRepr) -> bool = match (a, b) {
+  (#heapRc, #unboxedScalar) -> true,
+  (#unboxedScalar, #heapRc) -> true,
+  _ -> false,
+};
+
+/// Returns the [ValueRepr] of [vid] in [m], defaulting to `#mixed`.
+val_repr(m: ZirModule, vid: ValueId) -> ValueRepr = match zir_edge_fact(m, vid) {
+  #none -> #mixed,
+  #some(f) -> edge_fact_value_repr(f),
+};
+
+/// Joins [incoming] into [slot] across multiple call sites, rejecting representation conflicts.
+merge_field_fact(slot: OptEdgeFact, incoming: EdgeFact) -> OptEdgeFact = match slot {
+  #none -> #some(incoming),
+  #some(existing) -> if repr_conflict(edge_fact_value_repr(existing), edge_fact_value_repr(incoming)) {
+    #none
+  } else if !zir_type_eq(existing.ty, incoming.ty) {
+    #some(existing with { ty = #union([existing.ty, incoming.ty]), domain = #none })
+  } else { #some(existing with { domain = #none }) },
+};

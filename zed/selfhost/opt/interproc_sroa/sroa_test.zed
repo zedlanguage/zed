@@ -1,0 +1,273 @@
+//! Pure-Zed verification suite for UMP-3A inter-procedural SROA
+//! (`zed/selfhost/opt/interproc_sroa/sroa_test.zed`).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/mod.rs
+
+import hash.digest.{digest_from_bytes};
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_disabled, interproc_sroa_config_release};
+
+import opt.interproc_sroa.pass.{sroa_interproc_aggregates};
+
+import span.types.{BytePos, FileId, Span, span_new};
+
+import verify.interproc_sroa_check.{InterprocSroaEntry, verify_interproc_sroa_cert};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_record_cryptosafe,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_typed,
+};
+
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_prim};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Shared dummy span for synthetic ZIR test fixtures.
+local dummy_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+
+/// Unwraps a fallible single-output builder call, returning `(b, INVALID_IDX)` on error.
+local unwrap_v(res: (ModuleBuilder, int, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  ValueId,
+) = match res { #err(_) -> (fb, INVALID_IDX), (b1, _, v) -> (b1, v) };
+
+/// Unwraps a fallible `builder_begin_function` call.
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, INVALID_IDX, INVALID_IDX, []), (b1, f, r, ps) -> (b1, f, r, ps) };
+
+/// Unwraps a fallible `builder_emit_apply` call.
+local unwrap_apply(res: (ModuleBuilder, int, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  [ValueId],
+) = match res { #err(_) -> (fb, []), (b1, _, vs) -> (b1, vs) };
+
+/// Builds a 2-function module: `caller` constructs a record `{b: 20, a: 10}` and calls `callee(rec)`.
+local build_param_record_mod(mark_crypto: bool, mark_exported: bool) -> (ZirModule, StringInterner) {
+  sp = dummy_span();
+  (it0, s_callee) = interner_intern(interner_new(), "callee");
+  (it1, s_caller) = interner_intern(it0, "caller");
+  (it2, s_a) = interner_intern(it1, "a");
+  (it3, s_b) = interner_intern(it2, "b");
+  f_int = edge_fact_typed(#int);
+  f_unk = edge_fact_unknown();
+  b0 = builder_new();
+  (b1, f_callee, r_callee, ps_callee) = unwrap_fn(
+    builder_begin_function(b0, s_callee, [param_spec_typed(#none, #unknown)], mark_exported, sp),
+    b0,
+  );
+  p0 = ps_callee[0] else #outOfBounds -> INVALID_IDX;
+  (b2, ga) = unwrap_v(builder_emit_prim(b1, r_callee, #recordGet(s_a), [p0], f_int, sp), b1);
+  (b3, gb) = unwrap_v(builder_emit_prim(b2, r_callee, #recordGet(s_b), [p0], f_int, sp), b2);
+  (b4, sum) = unwrap_v(builder_emit_prim(b3, r_callee, #add, [ga, gb], f_int, sp), b3);
+  b5 = match builder_set_region_results(b4, r_callee, [sum]) { #err(_) -> b4, ok -> ok };
+  b6 = if mark_crypto { builder_record_cryptosafe(b5, f_callee) } else { b5 };
+  (b7, f_caller, r_caller, _) = unwrap_fn(builder_begin_function(b6, s_caller, [], true, sp), b6);
+  (b8, kb) = unwrap_v(builder_emit_const(b7, r_caller, #atom(s_b), f_unk, sp), b7);
+  (b9, vb) = unwrap_v(builder_emit_const(b8, r_caller, #int(20), f_int, sp), b8);
+  (b10, ka) = unwrap_v(builder_emit_const(b9, r_caller, #atom(s_a), f_unk, sp), b9);
+  (b11, va) = unwrap_v(builder_emit_const(b10, r_caller, #int(10), f_int, sp), b10);
+  (b12, rec) = unwrap_v(builder_emit_prim(b11, r_caller, #recordMake, [kb, vb, ka, va], f_unk, sp), b11);
+  (b13, outs) = unwrap_apply(builder_emit_apply(b12, r_caller, #direct(f_callee), [rec], [f_int], sp), b12);
+  res = outs[0] else #outOfBounds -> INVALID_IDX;
+  b14 = match builder_set_region_results(b13, r_caller, [res]) { #err(_) -> b13, ok -> ok };
+  (builder_finish(builder_set_entry(b14, f_caller)), it3)
+}
+
+/// Builds a 2-function module testing Parameter SROA on a small `MapMake` (`#intKey`) or `TupleMake`.
+local build_param_tuple_or_map_mod(use_map: bool) -> (ZirModule, StringInterner) {
+  sp = dummy_span();
+  (it0, s_callee) = interner_intern(interner_new(), "callee_tm");
+  (it1, s_caller) = interner_intern(it0, "caller_tm");
+  f_int = edge_fact_typed(#int);
+  f_unk = edge_fact_unknown();
+  b0 = builder_new();
+  (b1, f_callee, r_callee, ps_callee) = unwrap_fn(
+    builder_begin_function(b0, s_callee, [param_spec_typed(#none, #unknown)], false, sp),
+    b0,
+  );
+  p0 = ps_callee[0] else #outOfBounds -> INVALID_IDX;
+  (b2, v_out) = if use_map {
+    (bm1, k1) = unwrap_v(builder_emit_const(b1, r_callee, #int(1), f_int, sp), b1);
+    unwrap_v(builder_emit_prim(bm1, r_callee, #mapGet, [p0, k1], f_int, sp), bm1)
+  } else { unwrap_v(builder_emit_prim(b1, r_callee, #tupleGet(1), [p0], f_int, sp), b1) };
+  b3 = match builder_set_region_results(b2, r_callee, [v_out]) { #err(_) -> b2, ok -> ok };
+  (b4, f_caller, r_caller, _) = unwrap_fn(builder_begin_function(b3, s_caller, [], true, sp), b3);
+  (b5, c10) = unwrap_v(builder_emit_const(b4, r_caller, #int(10), f_int, sp), b4);
+  (b6, c20) = unwrap_v(builder_emit_const(b5, r_caller, #int(20), f_int, sp), b5);
+  (b7, agg) = if use_map {
+    (bm1, k1) = unwrap_v(builder_emit_const(b6, r_caller, #int(1), f_int, sp), b6);
+    (bm2, k2) = unwrap_v(builder_emit_const(bm1, r_caller, #int(2), f_int, sp), bm1);
+    unwrap_v(builder_emit_prim(bm2, r_caller, #mapMake, [k2, c20, k1, c10], f_unk, sp), bm2)
+  } else { unwrap_v(builder_emit_prim(b6, r_caller, #tupleMake, [c10, c20], f_unk, sp), b6) };
+  (b8, outs) = unwrap_apply(builder_emit_apply(b7, r_caller, #direct(f_callee), [agg], [f_int], sp), b7);
+  res = outs[0] else #outOfBounds -> INVALID_IDX;
+  b9 = match builder_set_region_results(b8, r_caller, [res]) { #err(_) -> b8, ok -> ok };
+  (builder_finish(builder_set_entry(b9, f_caller)), it1)
+}
+
+/// Builds a 3-function Return->Parameter SROA chain: `main -> consumer(producer(x))`.
+build_return_param_chain_mod() -> (ZirModule, StringInterner) {
+  sp = dummy_span();
+  (it0, s_prod) = interner_intern(interner_new(), "producer");
+  (it1, s_cons) = interner_intern(it0, "consumer");
+  (it2, s_main) = interner_intern(it1, "main_chain");
+  f_int = edge_fact_typed(#int);
+  f_unk = edge_fact_unknown();
+  b0 = builder_new();
+  (b1, f_prod, r_prod, ps_prod) = unwrap_fn(
+    builder_begin_function(b0, s_prod, [param_spec_typed(#none, #int)], false, sp),
+    b0,
+  );
+  x0 = ps_prod[0] else #outOfBounds -> INVALID_IDX;
+  (b2, c1) = unwrap_v(builder_emit_const(b1, r_prod, #int(1), f_int, sp), b1);
+  (b3, x1) = unwrap_v(builder_emit_prim(b2, r_prod, #add, [x0, c1], f_int, sp), b2);
+  (b4, tup) = unwrap_v(builder_emit_prim(b3, r_prod, #tupleMake, [x0, x1], f_unk, sp), b3);
+  b5 = match builder_set_region_results(b4, r_prod, [tup]) { #err(_) -> b4, ok -> ok };
+  (b6, f_cons, r_cons, ps_cons) = unwrap_fn(
+    builder_begin_function(b5, s_cons, [param_spec_typed(#none, #unknown)], false, sp),
+    b5,
+  );
+  pc = ps_cons[0] else #outOfBounds -> INVALID_IDX;
+  (b7, g0) = unwrap_v(builder_emit_prim(b6, r_cons, #tupleGet(0), [pc], f_int, sp), b6);
+  (b8, g1) = unwrap_v(builder_emit_prim(b7, r_cons, #tupleGet(1), [pc], f_int, sp), b7);
+  (b9, sm) = unwrap_v(builder_emit_prim(b8, r_cons, #add, [g0, g1], f_int, sp), b8);
+  b10 = match builder_set_region_results(b9, r_cons, [sm]) { #err(_) -> b9, ok -> ok };
+  (b11, f_main, r_main, _) = unwrap_fn(builder_begin_function(b10, s_main, [], true, sp), b10);
+  (b12, c7) = unwrap_v(builder_emit_const(b11, r_main, #int(7), f_int, sp), b11);
+  (b13, p_outs) = unwrap_apply(builder_emit_apply(b12, r_main, #direct(f_prod), [c7], [f_unk], sp), b12);
+  pv = p_outs[0] else #outOfBounds -> INVALID_IDX;
+  (b14, c_outs) = unwrap_apply(builder_emit_apply(b13, r_main, #direct(f_cons), [pv], [f_int], sp), b13);
+  cv = c_outs[0] else #outOfBounds -> INVALID_IDX;
+  b15 = match builder_set_region_results(b14, r_main, [cv]) { #err(_) -> b14, ok -> ok };
+  (builder_finish(builder_set_entry(b15, f_main)), it2)
+}
+
+/// Verifies Parameter SROA on a non-canonical `RecordMake`, certification, and idempotency.
+test_param_sroa_record_and_idempotent() -> bool {
+  (m0, it) = build_param_record_mod(false, false);
+  cfg = interproc_sroa_config_release();
+  match sroa_interproc_aggregates(m0, it, cfg) {
+    #err(_) -> false,
+    #ok(r1) -> {
+      ok1 = r1.stats.params_scalarized == 1
+        && r1.stats.projections_folded == 2
+        && r1.stats.allocations_eliminated == 1
+        && match r1.audit { #some(a) -> a.param_entries_verified == 1, #none -> false };
+      ok2 = match sroa_interproc_aggregates(r1.module, it, cfg) {
+        #err(_) -> false,
+        #ok(r2) -> r2.stats.params_scalarized == 0 && r2.stats.returns_scalarized == 0,
+      };
+      ok3 = match sroa_interproc_aggregates(m0, it, interproc_sroa_config_disabled()) {
+        #err(_) -> false,
+        #ok(r3) -> r3.stats.params_scalarized == 0 && match r3.cert { #none -> true, _ -> false },
+      };
+      ok1 && ok2 && ok3
+    },
+  }
+}
+
+/// Verifies Parameter SROA on both `TupleMake` and small constant-key `MapMake`.
+test_param_sroa_tuple_and_map() -> bool {
+  cfg = interproc_sroa_config_release();
+  (mt, it_t) = build_param_tuple_or_map_mod(false);
+  ok_t = match sroa_interproc_aggregates(mt, it_t, cfg) {
+    #err(_) -> false,
+    #ok(r) -> r.stats.params_scalarized == 1 && r.stats.allocations_eliminated == 1,
+  };
+  (mm, it_m) = build_param_tuple_or_map_mod(true);
+  ok_m = match sroa_interproc_aggregates(mm, it_m, cfg) {
+    #err(_) -> false,
+    #ok(r) -> r.stats.params_scalarized == 1 && r.stats.allocations_eliminated == 1,
+  };
+  ok_t && ok_m
+}
+
+/// Verifies chained Return->Parameter SROA eliminates intermediate tuple allocation with certified audit.
+test_return_param_chain_sroa() -> bool {
+  (m0, it) = build_return_param_chain_mod();
+  match sroa_interproc_aggregates(m0, it, interproc_sroa_config_release()) {
+    #err(_) -> false,
+    #ok(r) -> r.stats.returns_scalarized == 1
+      && r.stats.params_scalarized == 1
+      && r.stats.allocations_eliminated == 1
+      && r.stats.projections_folded == 2
+      && match r.audit {
+        #some(a) -> a.param_entries_verified == 1 && a.return_entries_verified == 1,
+        #none -> false,
+      },
+  }
+}
+
+/// Verifies `@cryptosafe` and `exported` isolation boundaries block SROA fail-closed.
+test_negative_isolation_controls() -> bool {
+  cfg = interproc_sroa_config_release();
+  (mc, itc) = build_param_record_mod(true, false);
+  ok_c = match sroa_interproc_aggregates(mc, itc, cfg) {
+    #err(_) -> false,
+    #ok(r) -> r.stats.params_scalarized == 0 && r.stats.allocations_eliminated == 0,
+  };
+  (me, ite) = build_param_record_mod(false, true);
+  ok_e = match sroa_interproc_aggregates(me, ite, cfg) {
+    #err(_) -> false,
+    #ok(r) -> r.stats.params_scalarized == 0 && r.stats.allocations_eliminated == 0,
+  };
+  ok_c && ok_e
+}
+
+/// Verifies `verify_interproc_sroa_cert` rejects forged digests and isolated-function entries.
+test_cert_forgery_rejection() -> bool {
+  (m0, it) = build_param_record_mod(false, false);
+  cfg = interproc_sroa_config_release();
+  ok_tamper = match sroa_interproc_aggregates(m0, it, cfg) {
+    #err(_) -> false,
+    #ok(r) -> match r.cert {
+      #none -> false,
+      #some(c) -> {
+        zero_b = loop i {
+          initial .bs: [int] = [];
+          while i < 32;
+          bs' = bs.push(0);
+        }.bs;
+        forged = c with { cert_digest = digest_from_bytes(zero_b) };
+        match verify_interproc_sroa_cert(m0, r.module, it, forged) {
+          #err(#certMismatch(_)) -> true,
+          _ -> false,
+        }
+      },
+    },
+  };
+  (mc, itc) = build_param_record_mod(true, false);
+  ok_iso = match sroa_interproc_aggregates(mc, itc, cfg) {
+    #err(_) -> false,
+    #ok(r) -> match r.cert {
+      #none -> false,
+      #some(c) -> {
+        bad_entry = InterprocSroaEntry(func: 0, kind: #paramSroa(0, #tupleShape(2)));
+        forged = c with { entries = [bad_entry] };
+        match verify_interproc_sroa_cert(mc, r.module, itc, forged) { #err(_) -> true, #ok(_) -> false }
+      },
+    },
+  };
+  ok_tamper && ok_iso
+}

@@ -1,0 +1,147 @@
+//! Hardware-PMU `1x -> 8x` algorithmic scaling benchmarks for `opt.interproc_sroa` (`PortCaps = []`).
+//!
+//! Run with:
+//! `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu --size 8 sroa_pmu_bench.zed`
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/mod.rs
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import opt.interproc_sroa.analyze.{analyze_interproc_sroa};
+
+import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_release};
+
+import opt.interproc_sroa.pass.{sroa_interproc_aggregates};
+
+import opt.interproc_sroa.scan.{scan_module};
+
+import span.types.{BytePos, FileId, Span, span_new};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_typed,
+};
+
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_prim};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Sentinel invalid index.
+local INVALID_IDX = -1;
+
+/// Shared dummy span for benchmark ZIR construction.
+local bench_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+
+/// Unwraps a fallible single-output builder call.
+local unwrap_v(res: (ModuleBuilder, int, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  ValueId,
+) = match res { #err(_) -> (fb, INVALID_IDX), (b1, _, v) -> (b1, v) };
+
+/// Unwraps a fallible `builder_begin_function` call.
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, INVALID_IDX, INVALID_IDX, []), (b1, f, r, ps) -> (b1, f, r, ps) };
+
+/// Unwraps a fallible `builder_emit_apply` call.
+local unwrap_apply(res: (ModuleBuilder, int, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  [ValueId],
+) = match res { #err(_) -> (fb, []), (b1, _, vs) -> (b1, vs) };
+
+/// Builds a single [ZirModule] with `n` independent Return->Parameter SROA producer/consumer pairs called
+/// from one `main` entry (`2 * n + 1` functions, `O(n)` nodes/values/edges).
+local build_scaled_chain_mod(n: int[0..]) -> (ZirModule, StringInterner) {
+  sp = bench_span();
+  (it0, s_prod) = interner_intern(interner_new(), "p");
+  (it1, s_cons) = interner_intern(it0, "c");
+  (it2, s_main) = interner_intern(it1, "m");
+  f_int = edge_fact_typed(#int);
+  f_unk = edge_fact_unknown();
+  pairs = loop i {
+    initial .b = builder_new();
+    initial .prods: [FuncId] = [];
+    initial .conss: [FuncId] = [];
+    while i < n;
+    (b1, fp, rp, psp) = unwrap_fn(
+      builder_begin_function(b, s_prod, [param_spec_typed(#none, #int)], false, sp),
+      b,
+    );
+    x0 = psp[0] else #outOfBounds -> INVALID_IDX;
+    (b2, c1) = unwrap_v(builder_emit_const(b1, rp, #int(1), f_int, sp), b1);
+    (b3, x1) = unwrap_v(builder_emit_prim(b2, rp, #add, [x0, c1], f_int, sp), b2);
+    (b4, tup) = unwrap_v(builder_emit_prim(b3, rp, #tupleMake, [x0, x1], f_unk, sp), b3);
+    b5 = match builder_set_region_results(b4, rp, [tup]) { #err(_) -> b4, ok -> ok };
+    (b6, fc, rc, psc) = unwrap_fn(
+      builder_begin_function(b5, s_cons, [param_spec_typed(#none, #unknown)], false, sp),
+      b5,
+    );
+    pc = psc[0] else #outOfBounds -> INVALID_IDX;
+    (b7, g0) = unwrap_v(builder_emit_prim(b6, rc, #tupleGet(0), [pc], f_int, sp), b6);
+    (b8, g1) = unwrap_v(builder_emit_prim(b7, rc, #tupleGet(1), [pc], f_int, sp), b7);
+    (b9, sm) = unwrap_v(builder_emit_prim(b8, rc, #add, [g0, g1], f_int, sp), b8);
+    b10 = match builder_set_region_results(b9, rc, [sm]) { #err(_) -> b9, ok -> ok };
+    b' = b10;
+    prods' = prods.push(fp);
+    conss' = conss.push(fc);
+  };
+  (bm0, f_main, r_main, _) = unwrap_fn(builder_begin_function(pairs.b, s_main, [], true, sp), pairs.b);
+  (bm1, acc0) = unwrap_v(builder_emit_const(bm0, r_main, #int(0), f_int, sp), bm0);
+  main_st = loop i {
+    initial .b = bm1;
+    initial .acc = acc0;
+    while i < n;
+    fp = pairs.prods[i] else #outOfBounds -> 0;
+    fc = pairs.conss[i] else #outOfBounds -> 0;
+    (b1, p_outs) = unwrap_apply(builder_emit_apply(b, r_main, #direct(fp), [acc], [f_unk], sp), b);
+    pv = p_outs[0] else #outOfBounds -> INVALID_IDX;
+    (b2, c_outs) = unwrap_apply(builder_emit_apply(b1, r_main, #direct(fc), [pv], [f_int], sp), b1);
+    cv = c_outs[0] else #outOfBounds -> INVALID_IDX;
+    (b3, acc1) = unwrap_v(builder_emit_prim(b2, r_main, #add, [acc, cv], f_int, sp), b2);
+    b' = b3;
+    acc' = acc1;
+  };
+  bm2 = match builder_set_region_results(main_st.b, r_main, [main_st.acc]) { #err(_) -> main_st.b, ok -> ok };
+  (builder_finish(builder_set_entry(bm2, f_main)), it2)
+}
+
+/// Benchmarks `O(V + E)` scaling of `scan_module` + `analyze_interproc_sroa` on a single growing
+/// `(2*n + 1)`-function ZIR graph.
+bench_alloc_scan_and_analyze_linear(n: int[0..]) -> int {
+  cfg = interproc_sroa_config_release();
+  (m, _) = build_scaled_chain_mod(n);
+  sc = scan_module(m);
+  pl = analyze_interproc_sroa(m, cfg);
+  sc.val_uses.len + pl.entries.len
+}
+
+/// Benchmarks `O(V + E)` scaling of full certified `sroa_interproc_aggregates` (scan + analyze + rewrite +
+/// validate + tiny-TCB certificate verification) on a single growing `(2*n + 1)`-function graph.
+bench_alloc_sroa_certified_linear(n: int[0..]) -> int {
+  cfg = interproc_sroa_config_release();
+  (m, it) = build_scaled_chain_mod(n);
+  match sroa_interproc_aggregates(m, it, cfg) {
+    #err(_) -> 0,
+    #ok(r) -> r.stats.params_scalarized + r.stats.returns_scalarized + r.stats.allocations_eliminated,
+  }
+}
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`) release configuration construction.
+bench_o1_sroa_config(n: int[0..]) -> int {
+  cfg = interproc_sroa_config_release();
+  cfg.max_fields + cfg.max_map_keys + (n - n)
+}
