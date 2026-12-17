@@ -291,14 +291,9 @@ decode_nibble(b: int) -> int {
   } else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F { b - ASCII_UPPER_A + DEC_BASE } else { -1 }
 }
 
-/// Parses an unsigned base-10 integer string bounded by [max_val].
-///
-/// ## Params
-/// - [tok]: Decimal token (optional leading `'+'`, ASCII digits only).
-/// - [max_val]: Inclusive maximum permitted value.
-parse_uint_bounded(tok: Utf8String, max_val: int) -> int | #invalid {
+/// Parses ASCII decimal digits in `tok[start..]` up to [max_val] (no sign).
+local parse_digits_bounded(tok: Utf8String, start: int, max_val: int) -> int | #invalid {
   n = tok.byte_len;
-  start = if n > 0 && (tok.byte_at(0) else #outOfBounds -> 0) == ASCII_PLUS then 1 else 0;
   if start >= n { #invalid } else {
     res = loop {
       initial idx = start;
@@ -322,33 +317,38 @@ parse_uint_bounded(tok: Utf8String, max_val: int) -> int | #invalid {
   }
 }
 
-/// Parses a `u32` decimal atom from [lex].
+/// Parses an unsigned decimal token (optional leading `'+'`, ASCII digits only) up to [max_val].
 ///
 /// ## Params
-/// - [lex]: Text lexer cursor.
-text_lexer_parse_u32(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) {
-  match text_lexer_next_atom(lex) {
-    #err(e) -> #err(e),
-    (l1, tok) -> match parse_uint_bounded(tok, u32_max()) {
-      #invalid -> #err(text_lexer_err(l1, "invalid u32 literal `" ++ tok ++ "`")),
-      v -> (l1, v),
-    },
-  }
+/// - [tok]: Decimal token.
+/// - [max_val]: Inclusive maximum permitted value.
+parse_uint_bounded(tok: Utf8String, max_val: int) -> int | #invalid {
+  n = tok.byte_len;
+  start = if n > 0 && (tok.byte_at(0) else #outOfBounds -> 0) == ASCII_PLUS then 1 else 0;
+  parse_digits_bounded(tok, start, max_val)
 }
 
+/// Parses a `u32` decimal atom from [lex].
+text_lexer_parse_u32(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) = match text_lexer_next_atom(
+  lex,
+) {
+  #err(e) -> #err(e),
+  (l1, tok) -> match parse_uint_bounded(tok, u32_max()) {
+    #invalid -> #err(text_lexer_err(l1, "invalid u32 literal `" ++ tok ++ "`")),
+    v -> (l1, v),
+  },
+};
+
 /// Parses a `u64` decimal atom from [lex].
-///
-/// ## Params
-/// - [lex]: Text lexer cursor.
-text_lexer_parse_u64(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) {
-  match text_lexer_next_atom(lex) {
-    #err(e) -> #err(e),
-    (l1, tok) -> match parse_uint_bounded(tok, U64_MAX) {
-      #invalid -> #err(text_lexer_err(l1, "invalid u64 literal `" ++ tok ++ "`")),
-      v -> (l1, v),
-    },
-  }
-}
+text_lexer_parse_u64(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) = match text_lexer_next_atom(
+  lex,
+) {
+  #err(e) -> #err(e),
+  (l1, tok) -> match parse_uint_bounded(tok, U64_MAX) {
+    #invalid -> #err(text_lexer_err(l1, "invalid u64 literal `" ++ tok ++ "`")),
+    v -> (l1, v),
+  },
+};
 
 /// Parses a signed `i64` decimal atom from [lex].
 ///
@@ -365,8 +365,7 @@ text_lexer_parse_i64(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) {
       };
       if start >= n { #err(text_lexer_err(l1, "invalid i64 literal `" ++ tok ++ "`")) } else {
         lim = if neg then -I64_MIN else I64_MAX;
-        rest = tok.slice(start, tok.len);
-        match parse_uint_bounded(rest, lim) {
+        match parse_digits_bounded(tok, start, lim) {
           #invalid -> #err(text_lexer_err(l1, "invalid i64 literal `" ++ tok ++ "`")),
           mag -> (l1, if neg then -mag else mag),
         }
@@ -488,12 +487,9 @@ parse_int_checked(lex: TextLexer, tok: Utf8String) -> int | #err(CodecError) {
 }
 
 /// Parses an arbitrary-precision integer atom from [lex].
-///
-/// ## Params
-/// - [lex]: Text lexer cursor.
-text_lexer_parse_int(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) {
-  match text_lexer_next_atom(lex) {
-    #err(e) -> #err(e),
-    (l1, tok) -> match parse_int_checked(l1, tok) { #err(e) -> #err(e), v -> (l1, v) },
-  }
-}
+text_lexer_parse_int(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) = match text_lexer_next_atom(
+  lex,
+) {
+  #err(e) -> #err(e),
+  (l1, tok) -> match parse_int_checked(l1, tok) { #err(e) -> #err(e), v -> (l1, v) },
+};

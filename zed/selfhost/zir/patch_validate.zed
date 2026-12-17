@@ -24,19 +24,12 @@ import zir.patch_validate.sim.{simulate_all_key_groups};
 
 import zir.patch_validate.sim_step.{RequiredAtoms};
 
-/// Result of inserting an origin key into a sorted duplicate-detection set.
+/// Result of validating one edit while threading the origin-key duplicate-detection map.
 ///
 /// ## Variants
-/// - [#inserted]: updated sorted origin-key array.
-/// - [#duplicate]: key was already present.
-type OriginInsertRes = #inserted([int]) | #duplicate;
-
-/// Result of validating one edit while threading the sorted origin-key set.
-///
-/// ## Variants
-/// - [#ok]: updated sorted origin-key array.
+/// - [#ok]: updated origin-key map.
 /// - [#err]: first structural [PatchPlanError].
-type OriginStepRes = #ok([int]) | #err(PatchPlanError);
+type OriginStepRes = #ok(int ->? bool) | #err(PatchPlanError);
 
 /// Returns a default [PatchEditSpec] used as the fallback value of unreachable bounds checks.
 ///
@@ -108,41 +101,6 @@ local order_le(a_end: bool, a_key: int, a_rank: int, b_end: bool, b_key: int, b_
   if ae != be { ae < be } else if a_key != b_key { a_key < b_key } else { a_rank <= b_rank }
 }
 
-/// Inserts [k] into sorted ascending array [xs], returning `#duplicate` if present.
-///
-/// ## Params
-/// - [xs]: strictly ascending integer array.
-/// - [k]: candidate origin key.
-///
-/// ## Returns
-/// `#inserted(next_xs)` or `#duplicate`.
-local insert_unique_sorted(xs: [int], k: int) -> OriginInsertRes {
-  // Binary search for lower bound position of `k` in `xs`.
-  pos = loop {
-    initial .lo = 0;
-    initial hi = xs.len;
-    while lo < hi;
-    mid = lo + (hi - lo) div 2;
-    mv = xs[mid] else #outOfBounds -> 0;
-    if mv < k {
-      lo' = mid + 1;
-    } else {
-      hi' = mid;
-    };
-  }.lo;
-  if pos < xs.len && (xs[pos] else #outOfBounds -> k + 1) == k { #duplicate } else {
-    out = loop i {
-      initial .acc: [int] = [];
-      while i < xs.len + 1;
-      v = if i < pos { xs[i] else #outOfBounds -> 0 } else if i == pos { k } else {
-        xs[i - 1] else #outOfBounds -> 0
-      };
-      acc' = acc.push(v);
-    }.acc;
-    #inserted(out)
-  }
-}
-
 /// Validates dense slot numbering, strict ascending order, and shape of every edit in [plan].
 ///
 /// ## Params
@@ -156,7 +114,7 @@ local validate_edit_shapes_and_order(plan: PatchPlan) -> PatchUnitRes {
     initial prev_end = false;
     initial prev_key = 0;
     initial prev_rank = 0;
-    initial seen_origins: [int] = [];
+    initial seen_origins: int ->? bool = Map();
     initial .failed = false;
     initial .err: PatchPlanError = #expectedSpliceOp;
     while idx < plan.edits.len && !failed;
@@ -209,14 +167,14 @@ local edit_payload_valid(edit: PatchEditSpec) -> bool {
 /// ## Params
 /// - [plan]: enclosing [PatchPlan].
 /// - [edit]: edit specification under inspection.
-/// - [seen_origins]: sorted set of previously seen `insert_origin_key` values.
+/// - [seen_origins]: map of previously seen `insert_origin_key` values.
 ///
 /// ## Returns
 /// `#ok(next_seen_origins)` or `#err(PatchPlanError)`.
 local validate_single_edit_shape(
   plan: PatchPlan,
   edit: PatchEditSpec,
-  seen_origins: [int],
+  seen_origins: int ->? bool,
 ) -> OriginStepRes = if !edit_payload_valid(edit) {
   #err(#malformedEditPayload(SlotKindErr(slot: edit.slot, kind: edit.kind)))
 } else if plan.op_kind == #patch
@@ -241,19 +199,22 @@ local validate_single_edit_shape(
 /// ## Params
 /// - [plan]: enclosing [PatchPlan].
 /// - [edit]: edit specification.
-/// - [seen_origins]: sorted array of previously seen `insert_origin_key`s.
+/// - [seen_origins]: map of previously seen `insert_origin_key`s.
 ///
 /// ## Returns
 /// `#ok(next_seen_origins)` or `#err(PatchPlanError)`.
-local validate_origin_key_field(plan: PatchPlan, edit: PatchEditSpec, seen_origins: [int]) -> OriginStepRes {
+local validate_origin_key_field(
+  plan: PatchPlan,
+  edit: PatchEditSpec,
+  seen_origins: int ->? bool,
+) -> OriginStepRes {
   is_seq_splice_insert = plan.op_kind == #splice && plan.target_kind == #seq && edit.kind == #insert;
   if is_seq_splice_insert {
     match edit.insert_origin_key {
       #none -> #err(#missingInsertOriginKey(edit.slot)),
-      #some(origin_key) -> match insert_unique_sorted(seen_origins, origin_key) {
-        #duplicate -> #err(#duplicateInsertOriginKey(SlotKeyErr(slot: edit.slot, key: origin_key))),
-        #inserted(next_seen) -> #ok(next_seen),
-      },
+      #some(origin_key) -> if seen_origins.contains(origin_key) {
+        #err(#duplicateInsertOriginKey(SlotKeyErr(slot: edit.slot, key: origin_key)))
+      } else { #ok(seen_origins.set(origin_key, true)) },
     }
   } else if match edit.insert_origin_key { #none -> false, #some(_) -> true } {
     #err(#unexpectedInsertOriginKey(edit.slot))

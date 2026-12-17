@@ -302,9 +302,12 @@ local intern_layout(idx: RecordWithRefillIndex, layout: AggregateOwnershipLayout
   }
 }
 
+/// Multiplier (`2^32`) packing `(layout_id, node_id)` into a single integer key.
+local NODE_ID_STRIDE = 4294967296;
+
 /// Encodes `(lid, nid)` injectively into a single `int` key for `after_memo`.
 local memo_key(lid: int, nid: NodeId) -> int {
-  lid * 4294967296 + nid
+  lid * NODE_ID_STRIDE + nid
 }
 
 /// Traces and memoizes the suffix refill mask strictly after `RecordWith` node [start_nid].

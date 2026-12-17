@@ -104,13 +104,17 @@ local tour_state_enter(st: TourState, m: ZirModule, rid: RegionId, stack: [TourF
 ) {
   t = tour_tick(st.timer);
   params: [ValueId] = match get_region(m, rid) { #ok(reg) -> reg.params, #err(_) -> [] };
+  empty_i: [int] = [];
+  lf0 = st.live_from;
+  rs0 = st.region_start;
+  st0 = st with { live_from = empty_i, region_start = empty_i };
   lf = loop i {
-    initial .a = st.live_from;
+    initial .a = lf0;
     while i < params.len;
     a' = set_int(a, get_int(params, i, -1), t);
   }.a;
   frame = TourFrame(rid:, cursor: 0, active_node: #none, pending_children: []);
-  (st with { region_start = set_int(st.region_start, rid, t), live_from = lf, timer = t }, stack.push(frame))
+  (st0 with { region_start = set_int(rs0, rid, t), live_from = lf, timer = t }, stack.push(frame))
 }
 
 /// Appends the child regions of a node of kind [kind] to [out] in reverse order, so that popping [out] enters
@@ -238,12 +242,16 @@ local tour_step(m: ZirModule, region_orders: [[NodeId]], st: TourState, rest: [T
 local tour_finish_node(m: ZirModule, st: TourState, nid: NodeId) -> TourState {
   t = tour_tick(st.timer);
   outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  empty_i: [int] = [];
+  lf0 = st.live_from;
+  ne0 = st.node_end;
+  st0 = st with { live_from = empty_i, node_end = empty_i };
   lf = loop i {
-    initial .a = st.live_from;
+    initial .a = lf0;
     while i < outs.len;
     a' = set_int(a, get_int(outs, i, -1), t);
   }.a;
-  st with { node_end = set_int(st.node_end, nid, t), live_from = lf, timer = t }
+  st0 with { node_end = set_int(ne0, nid, t), live_from = lf, timer = t }
 }
 
 /// Checks every node input and region result of every region, then every keypath dependency, mirroring

@@ -113,7 +113,8 @@ local bind_summary_slot(
   #concreteNonState -> solver_mark_concrete_non_state(s, v),
   #poly(k) -> {
     s1 = if get_int(s.poly_rep_stamp, k, 0) == cur_stamp {
-      solver_union(s, get_int(s.poly_rep_val, k, 0), v)
+      rep_val = get_int(s.poly_rep_val, k, 0);
+      solver_union(s, rep_val, v)
     } else {
       s with {
         poly_rep_stamp = set_int(s.poly_rep_stamp, k, cur_stamp),

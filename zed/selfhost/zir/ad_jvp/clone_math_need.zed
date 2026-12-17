@@ -172,13 +172,16 @@ local expand_transitive_math_callees(src: ZirModule, config: JvpConfig, acc0: Se
     initial reg_seen: Map(int, bool) = Map();
     while acc.queue.len > 0;
     empty_s: [int] = [];
-    (q_rest, fid) = acc.queue.pop() else #empty -> (empty_s, -1);
-    a0 = acc with { queue = q_rest };
+    q0 = acc.queue;
+    a_det = acc with { queue = empty_s };
+    (q_rest, fid) = q0.pop() else #empty -> (empty_s, -1);
+    a0 = a_det with { queue = q_rest };
     body = if fid >= 0 && fid < src.funcs.len {
       (src.funcs[fid] else #outOfBounds -> empty_func()).body
     } else { -1 };
-    rs0 = if body >= 0 && !reg_seen.contains(body) then reg_seen.set(body, true) else reg_seen;
-    stk0: [int] = if body >= 0 && !reg_seen.contains(body) then [body] else empty_s;
+    is_new = body >= 0 && !reg_seen.contains(body);
+    rs0 = if is_new then reg_seen.set(body, true) else reg_seen;
+    stk0: [int] = if is_new then [body] else empty_s;
     inner = loop {
       initial .a = a0;
       initial .rs = rs0;

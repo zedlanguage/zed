@@ -448,7 +448,8 @@ local predeclare_one_top(
         #some(g) -> g == orig_fid,
         #none -> match math_op { #none -> true, #some(_) -> false },
       };
-    specs = top_func_specs(st, body, emit_grad, vjp_config_not_diff_atom(st.config));
+    nd_atom = vjp_config_not_diff_atom(st.config);
+    specs = top_func_specs(st, body, emit_grad, nd_atom);
     fo = vb_begin_function(st.builder, fdef.name, specs, fdef.exported, fdef.span);
     st1 = st with {
       builder = fo.b,

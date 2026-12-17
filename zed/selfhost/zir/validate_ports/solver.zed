@@ -133,27 +133,34 @@ solver_union(s: ParametricSolver, a: ValueId, b: ValueId) -> ParametricSolver {
     ra = if swap { rb0 } else { ra0 };
     rb = if swap { ra0 } else { rb0 };
     rank_a = get_int(s2.uf_rank, ra, 0);
-    ranks = if rank_a == get_int(s2.uf_rank, rb, 0) { set_int(s2.uf_rank, ra, rank_a + 1) } else {
-      s2.uf_rank
-    };
-    // OR the class flags into the surviving root.
-    fixed = set_bool(
-      s2.cls_fixed_state,
-      ra,
-      get_bool(s2.cls_fixed_state, ra, false) || get_bool(s2.cls_fixed_state, rb, false),
-    );
-    conc = set_bool(
-      s2.cls_concrete_non_state,
-      ra,
-      get_bool(s2.cls_concrete_non_state, ra, false) || get_bool(s2.cls_concrete_non_state, rb, false),
-    );
-    // The surviving root keeps its own violation, else inherits the absorbed one.
-    viols = if s2.cls_violation.contains(ra) { s2.cls_violation } else {
-      match s2.cls_violation.get(rb) { #notFound -> s2.cls_violation, vb -> s2.cls_violation.set(ra, vb) }
-    };
+    same_rank = rank_a == get_int(s2.uf_rank, rb, 0);
+    fixed_val = get_bool(s2.cls_fixed_state, ra, false) || get_bool(s2.cls_fixed_state, rb, false);
+    conc_val = get_bool(s2.cls_concrete_non_state, ra, false)
+      || get_bool(s2.cls_concrete_non_state, rb, false);
     rb_ty: OptZirType = match s2.cls_state_ty.get(rb) { #notFound -> #none, t -> #some(t) };
-    s3 = s2 with {
-      uf_parent = set_int(s2.uf_parent, rb, ra),
+    empty_i: [int] = [];
+    empty_b: [bool] = [];
+    par0 = s2.uf_parent;
+    rnk0 = s2.uf_rank;
+    fix0 = s2.cls_fixed_state;
+    cnc0 = s2.cls_concrete_non_state;
+    vio0 = s2.cls_violation;
+    s2_det = s2 with {
+      uf_parent = empty_i,
+      uf_rank = empty_i,
+      cls_fixed_state = empty_b,
+      cls_concrete_non_state = empty_b,
+      cls_violation = Map(),
+    };
+    ranks = if same_rank { set_int(rnk0, ra, rank_a + 1) } else { rnk0 };
+    fixed = set_bool(fix0, ra, fixed_val);
+    conc = set_bool(cnc0, ra, conc_val);
+    // The surviving root keeps its own violation, else inherits the absorbed one.
+    viols = if vio0.contains(ra) { vio0 } else {
+      match vio0.get(rb) { #notFound -> vio0, vb -> vio0.set(ra, vb) }
+    };
+    s3 = s2_det with {
+      uf_parent = set_int(par0, rb, ra),
       uf_rank = ranks,
       cls_fixed_state = fixed,
       cls_concrete_non_state = conc,

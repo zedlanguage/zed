@@ -299,11 +299,10 @@ fold_eval_edits_slice(
 ///
 /// ## Returns
 /// Final [EvalFoldSlot].
-fold_eval_edits(
-  init_slot: EvalFoldSlot,
-  edits: [PatchEditSpec],
-  atoms: PatchEvalAtoms,
-) -> EvalFoldSlot = fold_eval_edits_slice(init_slot, edits, 0, edits.len, atoms);
+fold_eval_edits(init_slot: EvalFoldSlot, edits: [PatchEditSpec], atoms: PatchEvalAtoms) -> EvalFoldSlot {
+  n = edits.len;
+  fold_eval_edits_slice(init_slot, edits, 0, n, atoms)
+}
 
 /// Returns a sentinel [EvalMapEntry] for unreachable bounds-check fallbacks.
 ///

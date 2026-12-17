@@ -52,6 +52,7 @@ check_port_sync_consume(
   sync_op = port_sync_op_code(c.m, ins);
   is_cons = match sync_op { #none -> false, #some(op) -> is_store_txn_consumer(op) };
   is_borr = match sync_op { #none -> false, #some(op) -> is_store_txn_borrower(op) };
+  PORT_SYNC_TXN_ARG_IDX = 3;
   loop arg_idx {
     initial consumed = consumed0;
     initial vs = viols0;
@@ -60,13 +61,13 @@ check_port_sync_consume(
     sp = read_ctx_spec_of(c, v);
     if sp >= 0 {
       cv = canon_val(c.m, v);
-      if arg_idx == 3 && is_cons {
+      if arg_idx == PORT_SYNC_TXN_ARG_IDX && is_cons {
         if consumed.contains(cv) {
           vs' = read_ctx_record(c, vs, sp, #doubleConsumed, site, v);
         } else {
           consumed' = consumed.set(cv, true);
         };
-      } else if arg_idx == 3 && is_borr {
+      } else if arg_idx == PORT_SYNC_TXN_ARG_IDX && is_borr {
         if consumed.contains(cv) {
           vs' = read_ctx_record(c, vs, sp, #doubleConsumed, site, v);
         };

@@ -102,9 +102,11 @@ local parse_else_arms(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
   int,
 )
   | #err(CodecError) {
+  ap0 = m.else_arm_pool;
+  m0 = m with { else_arm_pool = [] };
   st = loop {
     initial .cur = lex;
-    initial .pool = m.else_arm_pool;
+    initial .pool = ap0;
     initial .ints = it;
     initial .len = 0;
     initial .done = false;
@@ -130,7 +132,7 @@ local parse_else_arms(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
       };
     };
   };
-  if st.ok { (st.cur, m with { else_arm_pool = st.pool }, st.ints, st.len) } else { #err(st.err_val) }
+  if st.ok { (st.cur, m0 with { else_arm_pool = st.pool }, st.ints, st.len) } else { #err(st.err_val) }
 }
 
 /// Parses `rB (arms (arm "atom" rH) ...) (default none|rD)` after the `else-handle` keyword.

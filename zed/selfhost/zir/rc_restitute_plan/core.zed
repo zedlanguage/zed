@@ -224,14 +224,17 @@ restitution_plan_is_dead_in(
 ///
 /// ## Returns
 /// The updated plan.
-restitution_plan_insert_dead(
-  plan: RestitutionPlan,
-  rid: RegionId,
-  vid: ValueId,
-) -> RestitutionPlan = match plan.region_dead_values.get(rid) {
-  #notFound -> plan,
-  dead -> plan with { region_dead_values = plan.region_dead_values.set(rid, dead.set(vid, true)) },
-};
+restitution_plan_insert_dead(plan: RestitutionPlan, rid: RegionId, vid: ValueId) -> RestitutionPlan {
+  empty_dead: Map(int, bool) = Map();
+  match plan.region_dead_values.get(rid) {
+    #notFound -> plan,
+    dead -> {
+      rdv0 = plan.region_dead_values;
+      rdv1 = rdv0.set(rid, empty_dead);
+      plan with { region_dead_values = rdv1.set(rid, dead.set(vid, true)) }
+    },
+  }
+}
 
 /// Inserts [vid] into the set stored under [key], creating the set if needed (Rust
 /// `entry(key).or_default().insert(vid)`).

@@ -248,8 +248,11 @@ solver_store_scc_summaries(
   root_minted_ports: [SymId],
 ) -> ParametricSolver {
   sp_empty = SlotPair(params: [], results: []);
+  empty_sums: Map(int, CallableSummary) = Map();
+  sums0 = s.summaries;
+  s0 = s with { summaries = empty_sums };
   sums = loop i {
-    initial mp = s.summaries;
+    initial mp = sums0;
     while i < comp.len && i < assign.slots.len;
     cid = get_int(comp, i, -1);
     pair = assign.slots[i] else #outOfBounds -> sp_empty;
@@ -259,7 +262,7 @@ solver_store_scc_summaries(
     );
     mp'
   };
-  s with { scc_poly_violations = s.scc_poly_violations.set(scc_idx, assign.violations), summaries = sums }
+  s0 with { scc_poly_violations = s0.scc_poly_violations.set(scc_idx, assign.violations), summaries = sums }
 }
 
 /// Checks whether any call parameter or result of [cid] carries `State` in either materialized state or edge

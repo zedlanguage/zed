@@ -227,7 +227,11 @@ local mark_region_poly(s: ParametricSolver, rid: RegionId, cur_stamp: int) -> Pa
 local mark_poly_val(s: ParametricSolver, v: ValueId, cur_stamp: int) -> ParametricSolver {
   (s1, r) = solver_find(s, v);
   if get_int(s1.root_poly_stamp, r, 0) == cur_stamp {
-    s1 with { val_poly_slot = set_int(s1.val_poly_slot, v, get_int(s1.root_poly_slot, r, -1)) }
+    slot = get_int(s1.root_poly_slot, r, -1);
+    vps0 = s1.val_poly_slot;
+    empty_i: [int] = [];
+    s2 = s1 with { val_poly_slot = empty_i };
+    s2 with { val_poly_slot = set_int(vps0, v, slot) }
   } else { s1 }
 }
 

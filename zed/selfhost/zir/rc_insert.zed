@@ -312,7 +312,7 @@ local ops_from_map(rows: Map(int, [RcOp]), n: int) -> [[RcOp]] {
 
 /// Exports the moved-outer map as entries sorted by node.
 local moved_outer_entries(moved: Map(int, [ValueId])) -> [MovedOuterEntry] {
-  keys = moved.keys();
+  keys = sort_dedup_ints(moved.keys());
   empty: [ValueId] = [];
   loop i {
     initial .out: [MovedOuterEntry] = [];

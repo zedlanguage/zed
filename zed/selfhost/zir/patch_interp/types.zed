@@ -142,8 +142,14 @@ local vm_map_entry_sentinel() -> VmMapEntry = VmMapEntry(key: 0, val: #intVal(0)
 /// Returns a sentinel [CustomAtomEntry] for unreachable bounds fallbacks.
 local custom_atom_entry_sentinel() -> CustomAtomEntry = CustomAtomEntry(atom_id: 0, sym: sym_id(0));
 
+/// Maximum unsigned 32-bit integer value (`u32::MAX`).
+local U32_MAX = 4294967295;
+
+/// Minimum starting `SymId` for fresh interpreter-interned user atoms (`0x4000_0000`).
+local FRESH_SYM_BASE = 1073741824;
+
 /// Performs saturating `u32` increment matching Rust `u32::saturating_add(1)`.
-local sat_u32_inc(v: int) -> int = if v < 4294967295 then v + 1 else 4294967295;
+local sat_u32_inc(v: int) -> int = if v < U32_MAX then v + 1 else U32_MAX;
 
 /// Finds the lower-bound index for [key] inside sorted `[VmMapEntry]` array [entries].
 ///
@@ -326,8 +332,8 @@ local max_existing_atom_sym(module: ZirModule, lowered: PatchLoweredIr) -> int {
 /// Seeded [InterpAtomMap] with `overflow_sym` interned.
 interp_atom_map_new(module: ZirModule, lowered: PatchLoweredIr, atoms: PatchEvalAtoms) -> InterpAtomMap {
   max_sym = max_existing_atom_sym(module, lowered);
-  // Fresh user-atom symbols start strictly above `max_sym` and at least `0x4000_0000`.
-  fresh0 = max_int(sat_u32_inc(max_sym), 1073741824);
+  // Fresh user-atom symbols start strictly above `max_sym` and at least `FRESH_SYM_BASE`.
+  fresh0 = max_int(sat_u32_inc(max_sym), FRESH_SYM_BASE);
   base = InterpAtomMap(id_to_sym: Map(), sym_to_id: Map(), overflow_sym: 0, next_fresh_sym: fresh0);
   // Seed canonical `#exists`, `#missing`, `#outOfBounds` mappings first.
   s1 = interp_atom_map_seed_pair(base, atoms.exists, lowered.exists_atom.raw);

@@ -350,14 +350,20 @@ local trace_callee_node(
   empty_v: [ValueId] = [];
   empty_r: [RegionId] = [];
   inputs = match zir_node_inputs(m, res_nid) { #some(xs) -> xs, #none -> empty_v };
-  guard_drop = map with { guarded_drops = map.guarded_drops.set((rid, vid), param_idx) };
   match kind {
     #constVal(cid) -> match zir_const_val(m, cid) {
-      #some(#atom(sym)) -> (if sym_set_contains(tags, sym) { guard_drop } else { map }, stack),
+      #some(#atom(sym)) -> (
+        if sym_set_contains(tags, sym) {
+          map with { guarded_drops = map.guarded_drops.set((rid, vid), param_idx) }
+        } else { map },
+        stack,
+      ),
       _ -> (map, stack),
     },
     #prim(#atomWrap(sym)) -> (
-      if sym_set_contains(tags, sym) && !contains_int(inputs, vid) { guard_drop } else { map },
+      if sym_set_contains(tags, sym) && !contains_int(inputs, vid) {
+        map with { guarded_drops = map.guarded_drops.set((rid, vid), param_idx) }
+      } else { map },
       stack,
     ),
     #prim(_) -> (

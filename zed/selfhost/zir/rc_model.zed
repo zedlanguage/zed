@@ -305,16 +305,21 @@ rc_plan_outcomes(plan: ModuleRcPlan) -> ModuleOutcomes {
 rc_plan_moved_outer_values(plan: ModuleRcPlan, node: NodeId) -> [ValueId] {
   empty: [ValueId] = [];
   def_e: MovedOuterEntry = MovedOuterEntry(node: -1, values: empty);
-  loop i {
-    initial .out: [ValueId] = empty;
-    initial .found = false;
-    while i < plan.moved_outer.len && !found;
-    e = plan.moved_outer[i] else #outOfBounds -> def_e;
-    if e.node == node {
-      out' = e.values;
-      found' = true;
+  pos = loop {
+    initial .lo = 0;
+    initial hi = plan.moved_outer.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    if (plan.moved_outer[mid] else #outOfBounds -> def_e).node < node {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
     };
-  }.out
+  }.lo;
+  if pos < plan.moved_outer.len {
+    e = plan.moved_outer[pos] else #outOfBounds -> def_e;
+    if e.node == node then e.values else empty
+  } else { empty }
 }
 
 /// Returns active restitution metadata for call/primitive [node], or `#none`.
@@ -328,18 +333,21 @@ rc_plan_moved_outer_values(plan: ModuleRcPlan, node: NodeId) -> [ValueId] {
 rc_plan_restituted_call(plan: ModuleRcPlan, node: NodeId) -> #none | #some(RestitutedCallSite) {
   def_s = RestitutedCallSite(slot_mask: 0, tags: [], unhandled_drops: []);
   def_e: RestitutedCallEntry = RestitutedCallEntry(node: -1, site: def_s);
-  idx = loop i {
-    initial .hit = -1;
-    while i < plan.restituted_calls.len && hit < 0;
-    e = plan.restituted_calls[i] else #outOfBounds -> def_e;
-    if e.node == node {
-      hit' = i;
+  pos = loop {
+    initial .lo = 0;
+    initial hi = plan.restituted_calls.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    if (plan.restituted_calls[mid] else #outOfBounds -> def_e).node < node {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
     };
-  }.hit;
-  if idx < 0 { #none } else {
-    e = plan.restituted_calls[idx] else #outOfBounds -> def_e;
-    #some(e.site)
-  }
+  }.lo;
+  if pos < plan.restituted_calls.len {
+    e = plan.restituted_calls[pos] else #outOfBounds -> def_e;
+    if e.node == node then #some(e.site) else #none
+  } else { #none }
 }
 
 /// Returns residual-shell refills executed at entry of handler [region].
@@ -353,16 +361,21 @@ rc_plan_restituted_call(plan: ModuleRcPlan, node: NodeId) -> #none | #some(Resti
 rc_plan_region_refills(plan: ModuleRcPlan, region: RegionId) -> [ShellRefill] {
   empty: [ShellRefill] = [];
   def_e: RefillSiteEntry = RefillSiteEntry(region: -1, refills: empty);
-  loop i {
-    initial .out: [ShellRefill] = empty;
-    initial .found = false;
-    while i < plan.refill_sites.len && !found;
-    e = plan.refill_sites[i] else #outOfBounds -> def_e;
-    if e.region == region {
-      out' = e.refills;
-      found' = true;
+  pos = loop {
+    initial .lo = 0;
+    initial hi = plan.refill_sites.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    if (plan.refill_sites[mid] else #outOfBounds -> def_e).region < region {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
     };
-  }.out
+  }.lo;
+  if pos < plan.refill_sites.len {
+    e = plan.refill_sites[pos] else #outOfBounds -> def_e;
+    if e.region == region then e.refills else empty
+  } else { empty }
 }
 
 /// Returns callee guarded-drop and transitive call propagation metadata of [plan].

@@ -125,7 +125,10 @@ local parse_node_entry(lex: TextLexer, m: ZirModule, it: StringInterner, expecte
               #err(e) -> #err(e),
               l6 -> {
                 node = Node(region:, kind:, inputs:, outputs:);
-                (l6, m3 with { nodes = m3.nodes.push(node), node_spans = m3.node_spans.push(span) }, i3)
+                ns0 = m3.nodes;
+                sp0 = m3.node_spans;
+                m4 = m3 with { nodes = [], node_spans = [] };
+                (l6, m4 with { nodes = ns0.push(node), node_spans = sp0.push(span) }, i3)
               },
             },
           },
@@ -192,9 +195,11 @@ local parse_value_list_into_pool(lex: TextLexer, kw: Utf8String, m: ZirModule) -
     l1 -> match checked_u32(m.value_pool.len, "value_pool") {
       #err(e) -> #err(e),
       start -> {
+        vp0 = m.value_pool;
+        m0 = m with { value_pool = [] };
         st = loop {
           initial .cur = l1;
-          initial .pool = m.value_pool;
+          initial .pool = vp0;
           initial .len = 0;
           initial .done = false;
           initial .ok = true;
@@ -221,7 +226,7 @@ local parse_value_list_into_pool(lex: TextLexer, kw: Utf8String, m: ZirModule) -
         if !st.ok { #err(st.err_val) } else {
           match text_lexer_expect_rparen(st.cur) {
             #err(e) -> #err(e),
-            l4 -> (l4, m with { value_pool = st.pool }, id_span_new(start, st.len)),
+            l4 -> (l4, m0 with { value_pool = st.pool }, id_span_new(start, st.len)),
           }
         }
       },

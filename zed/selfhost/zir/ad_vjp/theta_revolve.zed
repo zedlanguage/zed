@@ -53,9 +53,12 @@ struct CkptTypes {
 /// - [r]: maximum forward recomputation sweeps.
 ///
 /// ## Returns
-/// Binomial step capacity $\beta(c, r) \in [1, 10^{12}]$.
+/// Binomial step capacity $\beta(c, r) \in [1, 10^{12}]$. Saturation ceiling $10^{12}$ matching Rust
+/// `REVOLVE_BETA_CAP`.
+local REVOLVE_BETA_CAP = 1000000000000;
+
 revolve_beta(c: int, r: int) -> int = if c <= 0 || r <= 0 { 1 } else {
-  cap = 1000000000000;
+  cap = REVOLVE_BETA_CAP;
   k = if c < r then c else r;
   base = c + r - k;
   loop {
@@ -76,10 +79,10 @@ revolve_beta(c: int, r: int) -> int = if c <= 0 || r <= 0 { 1 } else {
 ///
 /// ## Returns
 /// Minimal repetition count $r \ge 0$.
-revolve_min_reps(n: int, c: int) -> int = if n <= 1 { 0 } else {
+revolve_min_reps(n: int, c: int) -> int = if n <= 1 || c <= 0 { 0 } else {
   loop {
     initial .r = 1;
-    while revolve_beta(c, r) < n;
+    while r < n && revolve_beta(c, r) < n && revolve_beta(c, r) < REVOLVE_BETA_CAP;
     r' = r + 1;
   }.r
 };
@@ -190,7 +193,7 @@ local emit_beta_loop(st: VjpState, parent: int, c: int, r: int, span: Span) -> (
   tp2 = r_tb.params[2] else #outOfBounds -> 0;
   tp3 = r_tb.params[3] else #outOfBounds -> 0;
   t1 = vb_emit_const_ty(r_tb.b, r_tb.rid, #int(1), #int, span);
-  cap = vb_emit_const_ty(t1.b, r_tb.rid, #int(1000000000000), #int, span);
+  cap = vb_emit_const_ty(t1.b, r_tb.rid, #int(REVOLVE_BETA_CAP), #int, span);
   nf = vb_emit_prim_ty(cap.b, r_tb.rid, #add, [tp2, tp0], #int, span);
   prod = vb_emit_prim_ty(nf.b, r_tb.rid, #mul, [tp1, nf.val], #int, span);
   raw = vb_emit_prim_ty(prod.b, r_tb.rid, #div, [prod.val, tp0], #int, span);
@@ -252,7 +255,7 @@ local emit_revolve_min_reps_fn(st: VjpState, beta_fn: int, span: Span) -> (VjpSt
   tp2 = r_tb.params[2] else #outOfBounds -> 0;
   bv = vb_emit_apply(r_tb.b, r_tb.rid, #direct(beta_fn), [tp2, tp0], [edge_fact_typed(#int)], span);
   bvv = bv.vals[0] else #outOfBounds -> 0;
-  cap = vb_emit_const_ty(bv.b, r_tb.rid, #int(1000000000000), #int, span);
+  cap = vb_emit_const_ty(bv.b, r_tb.rid, #int(REVOLVE_BETA_CAP), #int, span);
   lt_n = vb_emit_prim_ty(cap.b, r_tb.rid, #lt, [bvv, tp1], #bool, span);
   lt_cap = vb_emit_prim_ty(lt_n.b, r_tb.rid, #lt, [bvv, cap.val], #bool, span);
   r_lt_n = vb_emit_prim_ty(lt_cap.b, r_tb.rid, #lt, [tp0, tp1], #bool, span);

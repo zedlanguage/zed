@@ -156,8 +156,14 @@ local wire_node(s: ParametricSolver, scc_idx: int, reg: Region, nid: NodeId) -> 
     } else { s },
     #gamma(brs) -> union_branches(s, brs, par_node_fwd_inputs(nd.kind, ins), outs),
     #parBool(_, _, brs) -> union_branches(s, brs, par_node_fwd_inputs(nd.kind, ins), outs),
-    #parFork(_, _, _, _) -> union_io_edges(s, par_or_dag_directed_edges(s.m, nd.kind, ins, outs)),
-    #dagSchedule(_, _, _) -> union_io_edges(s, par_or_dag_directed_edges(s.m, nd.kind, ins, outs)),
+    #parFork(_, _, _, _) -> {
+      edges = par_or_dag_directed_edges(s.m, nd.kind, ins, outs);
+      union_io_edges(s, edges)
+    },
+    #dagSchedule(_, _, _) -> {
+      edges = par_or_dag_directed_edges(s.m, nd.kind, ins, outs);
+      union_io_edges(s, edges)
+    },
     // Loop bodies take the inputs at parameter 0 and skip the continue flag at result 0.
     #theta(body) -> solver_union_child_io(s, body, ins, outs, 0, 1, true),
     #elseHandle(body, arms, default_arm) -> wire_else_handle(s, body, arms, default_arm, ins, outs),

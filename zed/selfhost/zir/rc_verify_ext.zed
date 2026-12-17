@@ -106,7 +106,7 @@ local verify_one_moved_outer(
   m: ZirModule,
   liveness: ModuleLiveness,
   nid: NodeId,
-  seen: [ValueId],
+  seen: Map(int, bool),
   ov: ValueId,
   ext: VerifyExt,
 ) -> ExtResult = match m.nodes[nid] {
@@ -115,7 +115,7 @@ local verify_one_moved_outer(
     empty_v: [ValueId] = [];
     inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
     r = nd.region;
-    if int_list_contains(seen, ov) || ov < 0 || ov >= m.values.len || !value_needs_rc(m, ov) {
+    if seen.contains(ov) || ov < 0 || ov >= m.values.len || !value_needs_rc(m, ov) {
       #err(rest_err(r, #some(nid), ov, "invalid or duplicate value in moved_outer"))
     } else if int_list_contains(inputs, ov) {
       #err(rest_err(r, #some(nid), ov, "moved_outer value cannot also be a direct node input"))
@@ -184,14 +184,13 @@ local verify_moved_outer_table(
         match m.nodes[nid] {
           #outOfBounds -> #err(#missingNodePlan(nid)),
           _ -> loop j {
-            initial acc = res;
+            initial .acc = res;
+            initial seen: Map(int, bool) = Map();
             while j < moved.len && match acc { #ok(_) -> true, #err(_) -> false };
-            acc' = match acc {
-              #ok(x) -> verify_one_moved_outer(m, liveness, nid, moved.slice(0, j), get_int(moved, j, -1), x),
-              e2 -> e2,
-            };
-            acc'
-          },
+            ov = get_int(moved, j, -1);
+            acc' = match acc { #ok(x) -> verify_one_moved_outer(m, liveness, nid, seen, ov, x), e2 -> e2 };
+            seen' = seen.set(ov, true);
+          }.acc,
         }
       },
     };

@@ -430,8 +430,9 @@ collect_and_check_region_slots(c: ReadCtx, rid: RegionId, viols: [ConsumeViolati
     if is_ret {
       ins: [ValueId] = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
       // Pad to the Return's width, then fill only slots that are still untagged.
+      pad_len = max(0, ins.len - merged.len);
       merged' = loop j {
-        initial mg = concat_ints(merged, fill_ints(max(0, ins.len - merged.len), -1));
+        initial mg = concat_ints(merged, fill_ints(pad_len, -1));
         while j < ins.len;
         mg' = if get_int(mg, j, -1) < 0 then set_int(mg, j, read_ctx_spec_of(c, get_int(ins, j, -1))) else mg;
         mg'

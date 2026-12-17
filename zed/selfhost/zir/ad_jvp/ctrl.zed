@@ -97,11 +97,13 @@ local drain_worklist(st: JvpState) -> StateRes {
     initial .failed = false;
     initial .err: JvpError = #impureNode(ImpureNodeErr(node: 0, purity: #impure));
     while cur.worklist.len > 0 && !failed && !jb_has_err(cur.builder);
-    popped = match cur.worklist.pop() {
-      #empty -> (cur.worklist, #verbatim(VerbatimRegionJob(orig_rid: -1, dst_rid: -1))),
+    wl0 = cur.worklist;
+    c_det = cur with { worklist = [] };
+    popped = match wl0.pop() {
+      #empty -> ([], #verbatim(VerbatimRegionJob(orig_rid: -1, dst_rid: -1))),
       pair -> pair,
     };
-    c0 = cur with { worklist = popped[0] };
+    c0 = c_det with { worklist = popped[0] };
     step = match popped[1] {
       #verbatim(job) -> clone_region_verbatim(c0, job.orig_rid, job.dst_rid),
       #dual(job) -> match translate_dual_region(c0, job.orig_rid, job.jvp_rid, job.mode) {

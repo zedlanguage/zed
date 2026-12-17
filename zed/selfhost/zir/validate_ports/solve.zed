@@ -199,12 +199,23 @@ local summarize_scc_regions(s: ParametricSolver, comp: [int], tbl: PolyViolTable
       initial e2: #none | #some(ZirError) = #none;
       while ri < regs.len && match e2 { #none -> true, #some(_) -> false };
       rid = get_int(regs, ri, -1);
-      match summarize_region(c.m, c.idx, c.summaries, rid, c.state, c.val_poly_slot, c.region_sums, v2) {
+      rsums0 = c.region_sums;
+      c_det = c with { region_sums = Map() };
+      match summarize_region(
+        c_det.m,
+        c_det.idx,
+        c_det.summaries,
+        rid,
+        c_det.state,
+        c_det.val_poly_slot,
+        rsums0,
+        v2,
+      ) {
         #err(e) -> {
           e2' = #some(e);
         },
         #ok((sum, sums, pv)) -> {
-          c' = c with { region_sums = sums.set(rid, sum) };
+          c' = c_det with { region_sums = sums.set(rid, sum) };
           v2' = pv;
         },
       };

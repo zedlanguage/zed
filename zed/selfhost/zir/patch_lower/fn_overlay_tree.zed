@@ -165,6 +165,7 @@ local emit_deferred_branch_body(
   em1, g_idx = fe_emit_prim(em, br_def, #mapGet, [pd1, pd0], pure_int_fact(), sp);
   em2, b_pres = fe_emit_prim(em1, br_def, #tupleGet(0), [pd2], pure_bool_fact(), sp);
   em3, b_val = fe_emit_prim(em2, br_def, #tupleGet(1), [pd2], facts.val_f, sp);
+  n_groups = deferred_groups.len;
   folded = emit_deferred_tree(
     em3,
     br_def,
@@ -174,7 +175,7 @@ local emit_deferred_branch_body(
     edits,
     deferred_groups,
     0,
-    deferred_groups.len,
+    n_groups,
     facts.val_f,
     atoms,
     interner,

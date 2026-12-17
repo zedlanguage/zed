@@ -137,9 +137,10 @@ sym_encoder_record(syms: SymEncoder, sym: SymId) -> SymEncoder {
   // Preserve first-seen insertion order identically to Rust `SymEncoder::record`.
   existing = syms.map.get(sym.raw) else #notFound -> -1;
   if existing >= 0 { syms } else {
-    raw_idx = syms.order.len;
+    { map: mp0, order: ord0 } = syms;
+    raw_idx = ord0.len;
     idx = if raw_idx > u32_max() then u32_max() else raw_idx;
-    SymEncoder(map: syms.map.set(sym.raw, idx), order: syms.order.push(sym))
+    SymEncoder(map: mp0.set(sym.raw, idx), order: ord0.push(sym))
   }
 }
 

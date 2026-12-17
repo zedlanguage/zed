@@ -322,32 +322,31 @@ pair_region_reuse(
   t: ReuseTables,
   st: ReuseOps,
 ) -> ReuseOps {
-  pool0 = push_drops(t, rid, st.entry_ops, -1, reuse_pool_clear(st.pool));
+  st_pool = st.pool;
+  st_entry = st.entry_ops;
+  st_pre = st.pre;
+  st_post = st.post;
+  pool0 = push_drops(t, rid, st_entry, -1, reuse_pool_clear(st_pool));
   empty_i: [int] = [];
-  start = PairAcc(pool: pool0, pre: st.pre, removed_entry: empty_i, removed_post: Map());
+  start = PairAcc(pool: pool0, pre: st_pre, removed_entry: empty_i, removed_post: Map());
   fin = loop k {
     initial acc = start;
     while k < node_order.len;
     nid = node_order[k] else #outOfBounds -> -1;
-    acc' = pair_node(m, t, rid, st.post, nid, acc);
+    acc' = pair_node(m, t, rid, st_post, nid, acc);
     acc'
   };
   // Removal happens after the scan, so post-op positions recorded above stay valid.
   srcs = fin.removed_post.keys();
   post2 = loop j {
-    initial post = st.post;
+    initial post = st_post;
     while j < srcs.len;
     src = srcs[j] else #outOfBounds -> -1;
     idxs = fin.removed_post.get(src) else #notFound -> empty_i;
     post' = match post.get(src) { #notFound -> post, ops -> post.set(src, remove_indices(ops, idxs)) };
     post'
   };
-  ReuseOps(
-    pool: fin.pool,
-    entry_ops: remove_indices(st.entry_ops, fin.removed_entry),
-    pre: fin.pre,
-    post: post2,
-  )
+  ReuseOps(pool: fin.pool, entry_ops: remove_indices(st_entry, fin.removed_entry), pre: fin.pre, post: post2)
 }
 
 /// Runs reuse pairing over every planned region in postorder with one shared pool (Rust

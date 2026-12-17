@@ -99,7 +99,10 @@ local read_node(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirMod
             (r5, m3, kind) -> {
               // Node and span tables stay aligned one-to-one.
               node = Node(region:, kind:, inputs:, outputs:);
-              (r5, m3 with { nodes = m3.nodes.push(node), node_spans = m3.node_spans.push(span) })
+              ns0 = m3.nodes;
+              sp0 = m3.node_spans;
+              m4 = m3 with { nodes = [], node_spans = [] };
+              (r5, m4 with { nodes = ns0.push(node), node_spans = sp0.push(span) })
             },
           },
         },
@@ -129,13 +132,15 @@ read_value_span(r: BinReader, m: ZirModule) -> (BinReader, ZirModule, IdSpan) | 
         len -> match read_u32_list_n(r1, count) {
           #err(e) -> #err(e),
           (r2, ids) -> {
-            // Append the decoded handles in order.
+            // Append the decoded handles in order at RC=1.
+            vp0 = m.value_pool;
+            m0 = m with { value_pool = [] };
             pool = loop i {
-              initial .acc = m.value_pool;
+              initial .acc = vp0;
               while i < ids.len;
               acc' = match ids[i] { #outOfBounds -> acc, v -> acc.push(v) };
             }.acc;
-            (r2, m with { value_pool = pool }, id_span_new(start, len))
+            (r2, m0 with { value_pool = pool }, id_span_new(start, len))
           },
         },
       },
@@ -353,13 +358,19 @@ read_else_handle_kind(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, 
             (r3, arms) -> match bin_reader_read_opt_u32(r3) {
               #err(e) -> #err(e),
               (r4, default_arm) -> {
-                // Arms are appended to the pool; the node records their span.
+                // Arms are appended to the pool at RC=1; the node records their span.
+                ap0 = m.else_arm_pool;
+                m0 = m with { else_arm_pool = [] };
                 pool = loop i {
-                  initial .acc = m.else_arm_pool;
+                  initial .acc = ap0;
                   while i < arms.len;
                   acc' = match arms[i] { #outOfBounds -> acc, a -> acc.push(a) };
                 }.acc;
-                (r4, m with { else_arm_pool = pool }, #elseHandle(body, id_span_new(start, len), default_arm))
+                (
+                  r4,
+                  m0 with { else_arm_pool = pool },
+                  #elseHandle(body, id_span_new(start, len), default_arm),
+                )
               },
             },
           },

@@ -106,7 +106,11 @@ solver_materialize_and_check_scc(s: ParametricSolver, scc_idx: int, comp: [int])
     while i < vals.len;
     v = get_int(vals, i, -1);
     (nxt, r) = solver_find(cur, v);
-    cur' = nxt with { state = set_bool(nxt.state, v, get_bool(nxt.cls_fixed_state, r, false)) };
+    is_st = get_bool(nxt.cls_fixed_state, r, false);
+    st0 = nxt.state;
+    empty_b: [bool] = [];
+    nxt0 = nxt with { state = empty_b };
+    cur' = nxt0 with { state = set_bool(st0, v, is_st) };
     cur'
   };
   first_err = loop ci {

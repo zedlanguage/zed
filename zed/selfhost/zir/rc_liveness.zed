@@ -351,32 +351,46 @@ local analyze_single_region(
         };
       };
       if nres.failed { #err(nres.err) } else {
-        // Compute demanded `live_in_params` bitset before clearing `seen` in `O(|touched|)`.
-        live_in_params = loop idx {
-          initial .bs = bitset_with_capacity(reg.params.len);
-          while idx < reg.params.len;
-          pv = reg.params[idx] else #outOfBounds -> -1;
-          if bitset_contains(nres.cur.seen, pv) {
-            (b2, _) = bitset_insert(bs, idx);
-            bs' = b2;
-          };
-        }.bs;
-        cleared_seen = loop ti {
-          initial .s = nres.cur.seen;
-          while ti < nres.cur.touched.len;
-          (s2, _) = bitset_remove(s, nres.cur.touched[ti] else #outOfBounds -> -1);
-          s' = s2;
-        }.s;
-        summary = RegionLiveness(
-          node_order:,
-          live_in_params:,
-          outer_live_in: region_tree_outer_live_in(tree, rid),
-          live_out: rres.live_out,
-        );
-        (summary, UseScanState(last_use: nres.cur.last_use, seen: cleared_seen, touched: []))
+        finish_region_scan(reg, rid, node_order, tree, rres.live_out, nres.cur)
       }
     }
   }
+}
+
+/// Computes `live_in_params` and clears `seen` in `O(|touched|)` at RC=1 after a region scan.
+local finish_region_scan(
+  reg: Region,
+  rid: RegionId,
+  node_order: [NodeId],
+  tree: RegionTreeIndex,
+  live_out: [ValueId],
+  cur0: UseScanState,
+) -> (RegionLiveness, UseScanState) {
+  cur_last_use = cur0.last_use;
+  cur_seen = cur0.seen;
+  cur_touched = cur0.touched;
+  live_in_params = loop idx {
+    initial .bs = bitset_with_capacity(reg.params.len);
+    while idx < reg.params.len;
+    pv = reg.params[idx] else #outOfBounds -> -1;
+    if bitset_contains(cur_seen, pv) {
+      (b2, _) = bitset_insert(bs, idx);
+      bs' = b2;
+    };
+  }.bs;
+  cleared_seen = loop ti {
+    initial .s = cur_seen;
+    while ti < cur_touched.len;
+    (s2, _) = bitset_remove(s, cur_touched[ti] else #outOfBounds -> -1);
+    s' = s2;
+  }.s;
+  summary = RegionLiveness(
+    node_order:,
+    live_in_params:,
+    outer_live_in: region_tree_outer_live_in(tree, rid),
+    live_out:,
+  );
+  (summary, UseScanState(last_use: cur_last_use, seen: cleared_seen, touched: []))
 }
 
 /// Runs iterative $O((V + E) \log D)$ backward liveness and last-use analysis across a validated [ZirModule].

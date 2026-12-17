@@ -220,7 +220,7 @@ local attach_parsed_type(lex: TextLexer, stack: [TypeFrame], ty: ZirType) -> Att
 /// - [ty]: Field type.
 local attach_record_field(stack: [TypeFrame], name: SymId, ty: ZirType) -> [TypeFrame] {
   match stack.pop() {
-    #empty -> stack,
+    #empty -> [],
     (rest, top) -> match top {
       #record(fields) -> rest.push(#record(fields.push(ZirRecordField(field: name, ty:)))),
       other -> rest.push(other),

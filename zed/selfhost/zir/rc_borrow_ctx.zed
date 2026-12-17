@@ -142,14 +142,18 @@ local ctx_wire_siblings(
   siblings: [ValueId],
   outer_input: #none | #some(ValueId),
 ) -> BorrowCtx {
+  empty_v: [ValueId] = [];
+  ef0 = ctx.edge_from;
+  et0 = ctx.edge_to;
+  ctx0 = ctx with { edge_from = empty_v, edge_to = empty_v };
   res = loop i {
     initial .first = -1;
     initial .prev = -1;
-    initial .ef = ctx.edge_from;
-    initial .et = ctx.edge_to;
+    initial .ef = ef0;
+    initial .et = et0;
     while i < siblings.len;
     s = siblings[i] else #outOfBounds -> -1;
-    if !bitset_contains(ctx.fixed_borrowed, s) {
+    if !bitset_contains(ctx0.fixed_borrowed, s) {
       if first < 0 {
         first' = s;
       };
@@ -160,16 +164,13 @@ local ctx_wire_siblings(
       prev' = s;
     };
   };
-  if res.first >= 0 && res.prev >= 0 {
+  (ef_out, et_out) = if res.first >= 0 && res.prev >= 0 {
     (ef1, et1) = if res.first != res.prev { (res.ef.push(res.prev), res.et.push(res.first)) } else {
       (res.ef, res.et)
     };
-    (ef2, et2) = match outer_input {
-      #none -> (ef1, et1),
-      #some(inp) -> (ef1.push(res.first), et1.push(inp)),
-    };
-    ctx with { edge_from = ef2, edge_to = et2 }
-  } else { ctx with { edge_from = res.ef, edge_to = res.et } }
+    match outer_input { #none -> (ef1, et1), #some(inp) -> (ef1.push(res.first), et1.push(inp)) }
+  } else { (res.ef, res.et) };
+  ctx0 with { edge_from = ef_out, edge_to = et_out }
 }
 
 /// Collects direct-call reverse dependency edges `(callee_param -> caller_input)`.
@@ -188,18 +189,22 @@ local ctx_collect_direct_apply(
       def_reg: Region = def_empty_region();
       callee = m.regions[f.body] else #outOfBounds -> def_reg;
       n = if inputs.len < callee.params.len then inputs.len else callee.params.len;
+      empty_v: [ValueId] = [];
+      ef0 = ctx.edge_from;
+      et0 = ctx.edge_to;
+      ctx0 = ctx with { edge_from = empty_v, edge_to = empty_v };
       res = loop i {
-        initial .ef = ctx.edge_from;
-        initial .et = ctx.edge_to;
+        initial .ef = ef0;
+        initial .et = et0;
         while i < n;
         inp = inputs[i] else #outOfBounds -> -1;
         param = callee.params[i] else #outOfBounds -> -1;
-        if !bitset_contains(ctx.fixed_borrowed, param) && is_local_candidate(m, lv, ctx, rid, inp) {
+        if !bitset_contains(ctx0.fixed_borrowed, param) && is_local_candidate(m, lv, ctx0, rid, inp) {
           ef' = ef.push(param);
           et' = et.push(inp);
         };
       };
-      ctx with { edge_from = res.ef, edge_to = res.et }
+      ctx0 with { edge_from = res.ef, edge_to = res.et }
     }
   }
 }
@@ -390,11 +395,16 @@ local ctx_collect_all(m: ZirModule, lv: ModuleLiveness) -> BorrowCtx | #err(ZirE
 ///
 /// Mirrors `BorrowCtx::propagate`.
 local ctx_propagate(m: ZirModule, ctx: BorrowCtx) -> BitSet {
-  dep = local_graph(m.values.len, ctx.edge_from, ctx.edge_to);
+  mo0 = ctx.must_own;
+  stk0 = ctx.stack;
+  fixed_borrowed = ctx.fixed_borrowed;
+  edge_from = ctx.edge_from;
+  edge_to = ctx.edge_to;
+  dep = local_graph(m.values.len, edge_from, edge_to);
   empty_v: [ValueId] = [];
   loop {
-    initial stk = ctx.stack;
-    initial .mo = ctx.must_own;
+    initial stk = stk0;
+    initial .mo = mo0;
     while stk.len > 0;
     (stk1, u) = stk.pop() else #empty -> (empty_v, -1);
     es = dep.offsets[u] else #outOfBounds -> 0;
@@ -405,7 +415,7 @@ local ctx_propagate(m: ZirModule, ctx: BorrowCtx) -> BitSet {
       initial .m_own = mo;
       while ei < ee;
       v = (dep.targets[ei] else #outOfBounds -> node_id(-1)).raw;
-      if !bitset_contains(ctx.fixed_borrowed, v) {
+      if !bitset_contains(fixed_borrowed, v) {
         (mo2, added) = bitset_insert(m_own, v);
         m_own' = mo2;
         if added {

@@ -68,7 +68,7 @@ local demand_list_from_pairs(packed: [int], stride: int) -> DemandList {
     };
     (ts', cs')
   };
-  ctd_min = if ctds.len > 16 then build_rmq_min(ctds) else [ctds];
+  ctd_min = if ctds.len > RMQ_LINEAR_THRESHOLD then build_rmq_min(ctds) else [ctds];
   DemandList(tins:, ctd_min:)
 }
 
@@ -215,10 +215,16 @@ local chain_top_depths(m: ZirModule, liveness: ModuleLiveness) -> [int] {
 /// - [rec]: Packed record.
 ///
 /// ## Returns
-/// The updated map.
+/// The updated map. Maximum demand-list length scanned linearly before building a sparse RMQ table.
+local RMQ_LINEAR_THRESHOLD = 16;
+
 local raw_push(raw: Map(int, [int]), m: ZirModule, v: ValueId, rec: int) -> Map(int, [int]) {
   empty_i: [int] = [];
-  if v >= 0 && v < m.values.len then raw.set(v, (raw.get(v) else #notFound -> empty_i).push(rec)) else raw
+  if v >= 0 && v < m.values.len {
+    cur = raw.get(v) else #notFound -> empty_i;
+    cleared = raw.set(v, empty_i);
+    cleared.set(v, cur.push(rec))
+  } else { raw }
 }
 
 /// Builds the owned-demand index once per module (Rust `OwnedDemandIndex::build`).

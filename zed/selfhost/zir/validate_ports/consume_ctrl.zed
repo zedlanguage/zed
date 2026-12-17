@@ -289,7 +289,8 @@ local add_counts(s: ValSet, uni: ValSet, cnt: Map(int, int)) -> (ValSet, Map(int
     initial cn = cnt;
     while i < ks.len;
     tok = get_int(ks, i, -1);
-    (u', cn') = (u.set(tok, true), cn.set(tok, (cn.get(tok) else #notFound -> 0) + 1));
+    next_cnt = (cn.get(tok) else #notFound -> 0) + 1;
+    (u', cn') = (u.set(tok, true), cn.set(tok, next_cnt));
     (u', cn')
   }
 }

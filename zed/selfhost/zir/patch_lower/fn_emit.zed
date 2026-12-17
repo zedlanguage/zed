@@ -128,8 +128,7 @@ fe_create_region(em: FnEmitter, kind: RegionKind, params: [ParamSpec]) -> (FnEmi
   }
 }
 
-/// Sets the result values of [region]; an out-of-range region is ignored, as in Rust
-/// (`FnEmitter::set_results`).
+/// Sets the result values of [region]; records `#regionOutOfBounds` when [region] is out of range.
 ///
 /// ## Params
 /// - [em]: active emitter.
@@ -139,9 +138,8 @@ fe_create_region(em: FnEmitter, kind: RegionKind, params: [ParamSpec]) -> (FnEmi
 /// ## Returns
 /// Updated [FnEmitter].
 fe_set_results(em: FnEmitter, region: RegionId, results: [ValueId]) -> FnEmitter {
-  if region < 0 || region >= em.module.regions.len {
-    fe_record_err(em, #regionOutOfBounds(region, em.module.regions.len))
-  } else {
+  n_regions = em.module.regions.len;
+  if region < 0 || region >= n_regions { fe_record_err(em, #regionOutOfBounds(region, n_regions)) } else {
     err = em.err;
     match builder_set_region_results(fe_builder(em.module), region, results) {
       #err(e) -> fe_fail(err, e),

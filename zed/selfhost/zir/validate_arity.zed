@@ -274,7 +274,10 @@ local check_return(rid: RegionId, reg: Region, nid: NodeId, inputs: [ValueId], o
 /// `#ok` when the operand count fits the operator and there is exactly one output.
 ///
 /// ## Fails
-/// `#arityMismatch` or `#outputArityMismatch`.
+/// `#arityMismatch` or `#outputArityMismatch`. Maximum permitted input count for `#reindex` primitive
+/// operations.
+local REINDEX_MAX_INPUTS = 3;
+
 local check_prim_arity(rid: RegionId, nid: NodeId, op: PrimOp, inputs: [ValueId], outputs: [ValueId]) -> #ok
   | #err(ZirError) {
   arity = prim_op_arity(op);
@@ -285,9 +288,9 @@ local check_prim_arity(rid: RegionId, nid: NodeId, op: PrimOp, inputs: [ValueId]
   } else if is_map_make && inputs.len mod 2 != 0 {
     // Map construction takes key/value pairs; report the next even count.
     #err(arity_err(rid, nid, inputs.len + 1, inputs.len))
-  } else if is_reindex && inputs.len > 3 { #err(arity_err(rid, nid, 3, inputs.len)) } else {
-    expect_out(rid, nid, 1, outputs.len)
-  }
+  } else if is_reindex && inputs.len > REINDEX_MAX_INPUTS {
+    #err(arity_err(rid, nid, REINDEX_MAX_INPUTS, inputs.len))
+  } else { expect_out(rid, nid, 1, outputs.len) }
 }
 
 /// Checks a `#portCall` node's operand and result counts by operation, then its state types, mirroring

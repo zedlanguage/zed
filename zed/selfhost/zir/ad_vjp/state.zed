@@ -458,4 +458,9 @@ vjp_fresh_helper_sym(st: VjpState) -> (VjpState, SymId) {
 ///
 /// ## Returns
 /// Updated [VjpState].
-vjp_push_job(st: VjpState, job: RegionJob) -> VjpState = st with { worklist = st.worklist.push(job) };
+vjp_push_job(st: VjpState, job: RegionJob) -> VjpState {
+  empty_wl: [RegionJob] = [];
+  wl = st.worklist;
+  st0 = st with { worklist = empty_wl };
+  st0 with { worklist = wl.push(job) }
+}

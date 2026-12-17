@@ -24,6 +24,7 @@ import zir.validate_ports.state_graph_ext.{canon_val, node_get, region_get};
 import zir.validate_ports.tokens.{
   LinearToken,
   RegionStateSummary,
+  U32_MAX_SENTINEL,
   build_token_summary,
   token_set_contains,
   token_set_empty,
@@ -290,20 +291,22 @@ local check_apply_lin(c: LinCtx, st: LinState, target: ApplyTarget, ins: [ValueI
     #ok(st1) -> match callable_index_resolve_apply_callable(c.idx, c.m, target, ins) {
       #none -> #ok(st1),
       #some(cid) -> {
-        err_v = get_int(ins, 0, -1);
+        err_v = get_int(ins, 0, U32_MAX_SENTINEL);
         summ = match c.summaries.get(cid) { #notFound -> empty_callable_summary(), s -> s };
         minted = summ.root_minted_ports;
         // A callee may mint at most one root port; the parent must not mint it again.
         if minted.len > 1 { #err(lin_ctx_err(c, err_v, MSG_ROOT_MULTI)) } else if minted.len == 1 {
+          cf0 = st1.acc.consumed_fixed;
+          st1_det = st1 with { acc = st1.acc with { consumed_fixed = token_set_empty() } };
           match lin_ctx_consume(
             c,
-            st1.acc.consumed_fixed,
+            cf0,
             #rootPort(minted[0] else #outOfBounds -> sym_id(-1)),
             err_v,
             MSG_ROOT_DUP,
           ) {
             #err(e) -> #err(e),
-            #ok(nxt) -> #ok(st1 with { acc = st1.acc with { consumed_fixed = nxt } }),
+            #ok(nxt) -> #ok(st1_det with { acc = st1_det.acc with { consumed_fixed = nxt } }),
           }
         } else { #ok(st1) }
       },
@@ -331,17 +334,23 @@ local consume_apply_args(c: LinCtx, st: LinState, args: [ValueId]) -> #ok(LinSta
     while i < args.len && match err { #none -> true, #some(_) -> false };
     v = get_int(args, i, -1);
     if get_bool(c.state, v, false) {
-      match lin_ctx_consume(c, cur.acc.consumed_fixed, #val(canon_val(c.m, v)), v, MSG_FORK) {
+      cf0 = cur.acc.consumed_fixed;
+      cur_det = cur with { acc = cur.acc with { consumed_fixed = token_set_empty() } };
+      match lin_ctx_consume(c, cf0, #val(canon_val(c.m, v)), v, MSG_FORK) {
         #err(e) -> {
           err' = #some(e);
         },
         #ok(nxt) -> {
-          cur' = cur with { acc = cur.acc with { consumed_fixed = nxt } };
+          cur' = cur_det with { acc = cur_det.acc with { consumed_fixed = nxt } };
         },
       };
     } else if get_int(c.val_poly, v, -1) >= 0 {
-      (nxt, pv) = lin_ctx_consume_poly(c, cur.acc.consumed_poly, cur.pv, v, MSG_FORK);
-      cur' = cur with { acc = cur.acc with { consumed_poly = nxt }, pv = pv };
+      cp0 = cur.acc.consumed_poly;
+      pv0 = cur.pv;
+      empty_pv: Map(int, Utf8String) = Map();
+      cur_det = cur with { acc = cur.acc with { consumed_poly = token_set_empty() }, pv = empty_pv };
+      (nxt, pv) = lin_ctx_consume_poly(c, cp0, pv0, v, MSG_FORK);
+      cur' = cur_det with { acc = cur_det.acc with { consumed_poly = nxt }, pv = pv };
     };
     (cur', err')
   };

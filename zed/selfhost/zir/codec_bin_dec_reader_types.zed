@@ -308,7 +308,8 @@ local push_reserved_frame(
   children: int,
   frm: BinTypeFrame,
 ) -> TypeReadStep | #err(CodecError) {
-  match reserve_type_slots(r, r.pos, pending_slots, children) {
+  off = r.pos;
+  match reserve_type_slots(r, off, pending_slots, children) {
     #err(e) -> #err(e),
     ps1 -> TypeReadStep(reader: r, stack: stk.push(frm), pending_slots: ps1, ready: #none),
   }

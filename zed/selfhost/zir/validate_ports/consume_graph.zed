@@ -388,17 +388,15 @@ local build_tag_adj(e: TagEdges, total: int) -> TagAdj {
     initial c = fill_ints(total + 1, 0);
     while k < e.src.len;
     s = get_int(e.src, k, -1);
-    c' = if edge_in_range(s, get_int(e.dst, k, -1), total) then set_int(
-      c,
-      s + 1,
-      get_int(c, s + 1, 0) + 1,
-    ) else c;
+    next_c = get_int(c, s + 1, 0) + 1;
+    c' = if edge_in_range(s, get_int(e.dst, k, -1), total) then set_int(c, s + 1, next_c) else c;
     c'
   };
   off = loop u {
     initial o = counts;
     while u < total;
-    o' = set_int(o, u + 1, get_int(o, u + 1, 0) + get_int(o, u, 0));
+    sum = get_int(o, u + 1, 0) + get_int(o, u, 0);
+    o' = set_int(o, u + 1, sum);
     o'
   };
   n_ok = get_int(off, total, 0);

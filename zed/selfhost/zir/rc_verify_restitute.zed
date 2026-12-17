@@ -389,13 +389,13 @@ local verify_branch_restitutions(
       #outOfBounds -> res,
       op -> match (op, res) {
         (#restitute(v, src, tag), #ok((x, idxs))) -> {
-          idx0 = match idxs.get(site.parent_rid) {
-            #notFound -> region_use_index_build(m, site.parent_order),
-            ix -> ix,
+          (idx0, idxs1) = match idxs.get(site.parent_rid) {
+            #notFound -> (region_use_index_build(m, site.parent_order), idxs),
+            ix -> (ix, idxs.remove(site.parent_rid)),
           };
           match verify_single_gamma_restitute(m, plan, liveness, outcomes, site, idx0, v, src, tag, x) {
             #err(e) -> #err(e),
-            #ok((x2, idx2)) -> #ok((x2, idxs.set(site.parent_rid, idx2))),
+            #ok((x2, idx2)) -> #ok((x2, idxs1.set(site.parent_rid, idx2))),
           }
         },
         _ -> res,

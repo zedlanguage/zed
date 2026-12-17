@@ -397,9 +397,13 @@ read_values(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule)
   match bin_reader_read_count(r, 15) {
     #err(e) -> #err(e),
     (r1, count) -> {
+      vs0 = m.values;
+      ef0 = m.edge_facts;
+      m0 = m with { values = [], edge_facts = [] };
       res = loop i {
         initial .rd = r1;
-        initial .mm = m;
+        initial .vs = vs0;
+        initial .ef = ef0;
         initial .ok = true;
         initial .err_v: CodecError = #invalidMagic;
         while i < count && ok;
@@ -411,11 +415,12 @@ read_values(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule)
           (r2, def, fact) -> {
             // Value and edge-fact tables stay aligned one-to-one.
             rd' = r2;
-            mm' = mm with { values = mm.values.push(def), edge_facts = mm.edge_facts.push(fact) };
+            vs' = vs.push(def);
+            ef' = ef.push(fact);
           },
         };
       };
-      if res.ok { (res.rd, res.mm) } else { #err(res.err_v) }
+      if res.ok { (res.rd, m0 with { values = res.vs, edge_facts = res.ef }) } else { #err(res.err_v) }
     },
   }
 }

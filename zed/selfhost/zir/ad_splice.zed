@@ -49,10 +49,11 @@ local alloc_spliced_funcs(
 ) -> (ZirModule, SpliceMaps, int) {
   (maps1, seed0) = match mode {
     #extract(_) -> (maps0, 0),
-    #splice(src_root, dst_fid, next_sym) -> (
-      maps0 with { funcs = maps0.funcs.set(src_root, dst_fid) },
-      next_sym,
-    ),
+    #splice(src_root, dst_fid, next_sym) -> {
+      fs0 = maps0.funcs;
+      m_det = maps0 with { funcs = Map() };
+      (m_det with { funcs = fs0.set(src_root, dst_fid) }, next_sym)
+    },
   };
   st = loop i {
     initial .d = dst0;

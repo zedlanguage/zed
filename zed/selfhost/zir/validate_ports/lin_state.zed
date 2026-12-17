@@ -66,10 +66,14 @@ lin_take_sum(st: LinState, rid: RegionId) -> (RegionStateSummary, LinState) {
 /// ## Fails
 /// `#portStateViolation` with [reason] for the first duplicate token.
 lin_fold_fixed(c: LinCtx, st: LinState, toks: TokenSet, reason: Utf8String) -> #ok(LinState)
-  | #err(ZirError) = match lin_ctx_consume_all(c, st.acc.consumed_fixed, toks, reason) {
-  #err(e) -> #err(e),
-  #ok(nxt) -> #ok(st with { acc = st.acc with { consumed_fixed = nxt } }),
-};
+  | #err(ZirError) {
+  cf0 = st.acc.consumed_fixed;
+  st_det = st with { acc = st.acc with { consumed_fixed = token_set_empty() } };
+  match lin_ctx_consume_all(c, cf0, toks, reason) {
+    #err(e) -> #err(e),
+    #ok(nxt) -> #ok(st_det with { acc = st_det.acc with { consumed_fixed = nxt } }),
+  }
+}
 
 /// Consumes every token of [toks] into the region's polymorphic accumulator, mirroring
 /// `c.consume_poly_all(&mut acc.consumed_poly, toks, poly_viols, reason)`.
@@ -83,8 +87,12 @@ lin_fold_fixed(c: LinCtx, st: LinState, toks: TokenSet, reason: Utf8String) -> #
 /// ## Returns
 /// The next [LinState]; duplicates are recorded in its violation table.
 lin_fold_poly(c: LinCtx, st: LinState, toks: TokenSet, reason: Utf8String) -> LinState {
-  (nxt, pv) = lin_ctx_consume_poly_all(c, st.acc.consumed_poly, toks, st.pv, reason);
-  st with { acc = st.acc with { consumed_poly = nxt }, pv = pv }
+  cp0 = st.acc.consumed_poly;
+  pv0 = st.pv;
+  empty_pv: Map(int, Utf8String) = Map();
+  st_det = st with { acc = st.acc with { consumed_poly = token_set_empty() }, pv = empty_pv };
+  (nxt, pv) = lin_ctx_consume_poly_all(c, cp0, toks, pv0, reason);
+  st_det with { acc = st_det.acc with { consumed_poly = nxt }, pv = pv }
 }
 
 /// Takes child region [br]'s summary and projects both its fixed and polymorphic parts onto the parent

@@ -227,17 +227,32 @@ verify_state_clear_step(st: VerifyState) -> VerifyState = st with { step_agg = -
 /// ## Returns
 /// The all-clear state, with the moved stamps kept.
 verify_state_reset(st: VerifyState) -> VerifyState {
+  b0 = st.borrowed;
+  o0 = st.owned;
+  r0 = st.residual;
+  touched = st.touched;
+  moved_stamp = st.moved_stamp;
+  cur_moved = st.cur_moved;
   (b, o, r) = loop i {
-    initial b = st.borrowed;
-    initial o = st.owned;
-    initial r = st.residual;
-    while i < st.touched.len;
-    v = get_int(st.touched, i, -1);
+    initial b = b0;
+    initial o = o0;
+    initial r = r0;
+    while i < touched.len;
+    v = get_int(touched, i, -1);
     b' = set_bool(b, v, false);
     o' = set_int(o, v, 0);
     r' = set_int(r, v, -1);
     (b', o', r')
   };
   empty_v: [ValueId] = [];
-  st with { borrowed = b, owned = o, residual = r, touched = empty_v, step_agg = -1, step_mask = 0 }
+  VerifyState(
+    borrowed: b,
+    owned: o,
+    residual: r,
+    touched: empty_v,
+    step_agg: -1,
+    step_mask: 0,
+    moved_stamp:,
+    cur_moved:,
+  )
 }

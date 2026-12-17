@@ -200,7 +200,7 @@ local normalize_lists(mp: Map(int, [int]), dedup: bool) -> Map(int, [int]) {
     initial out = mp;
     while i < ks.len;
     k = get_int(ks, i, -1);
-    xs = map_list_get(mp, k);
+    xs = map_list_get(out, k);
     out' = out.set(k, if dedup then sort_dedup_ints(xs) else sort_ints(xs));
     out'
   }

@@ -85,9 +85,13 @@ local copy_const(src: ZirModule, constant: int, maps: SpliceMaps, dst: ZirModule
     #err(#constOutOfBounds(constant, src.consts.len))
   } else {
     cv = src.consts[constant] else #outOfBounds -> #unit;
-    cid = dst.consts.len;
-    dst1 = dst with { consts = dst.consts.push(cv) };
-    maps1 = maps with { consts = maps.consts.set(constant, cid) };
+    cs0 = dst.consts;
+    cid = cs0.len;
+    d_det = dst with { consts = [] };
+    dst1 = d_det with { consts = cs0.push(cv) };
+    mc0 = maps.consts;
+    m_det = maps with { consts = Map() };
+    maps1 = m_det with { consts = mc0.set(constant, cid) };
     #ok((cid, maps1, dst1))
   },
   existing -> #ok((existing, maps, dst)),

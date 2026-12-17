@@ -212,7 +212,8 @@ local record_outer_lam_ref(
             lnd = m.nodes[lam_nid] else #outOfBounds -> default_node();
             empty_refs: [OuterLamRef] = [];
             prev: [OuterLamRef] = outer_refs.get(def_cid) else #notFound -> empty_refs;
-            outer_refs.set(def_cid, prev.push(OuterLamRef(lam_reg: lnd.region, lam_nid:, value: v)))
+            cleared = outer_refs.set(def_cid, empty_refs);
+            cleared.set(def_cid, prev.push(OuterLamRef(lam_reg: lnd.region, lam_nid:, value: v)))
           }
         } else { outer_refs }
       },

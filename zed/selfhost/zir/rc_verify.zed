@@ -119,6 +119,7 @@ verify_rc_balance_with_assumptions(
 local verify_all_regions(ctx: VerifyCtx, post: [RegionId]) -> RcCheck {
   // One state and one position table are reused across regions; each region resets the state on success.
   st0: VerifyState = verify_state_new(ctx.m.values.len);
+  empty_pos: [int] = [];
   (bad, _) = loop i {
     initial res: RcCheck = #ok;
     initial cur = (st0, fill_ints(ctx.m.nodes.len, -1));
@@ -126,7 +127,7 @@ local verify_all_regions(ctx: VerifyCtx, post: [RegionId]) -> RcCheck {
     (st, pos) = cur;
     step = verify_region(ctx, get_int(post, i, -1), st, pos);
     res' = match step { #ok(_) -> res, #err(e) -> #err(e) };
-    cur' = match step { #ok(next) -> next, #err(_) -> cur };
+    cur' = match step { #ok(next) -> next, #err(_) -> (verify_state_new(0), empty_pos) };
     (res', cur')
   };
   bad

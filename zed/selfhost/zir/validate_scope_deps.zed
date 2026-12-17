@@ -48,7 +48,8 @@ build_node_keypath_deps(m: ZirModule) -> #ok(([int], [ValueId])) | #err(ZirError
         d = if node >= 0 then collect_keypath_deps(kp) else [];
         owners' = owners.push(node);
         deps' = deps.push(d);
-        counts' = set_int(counts, node, get_int(counts, node, 0) + d.len);
+        next_cnt = get_int(counts, node, 0) + d.len;
+        counts' = set_int(counts, node, next_cnt);
       },
     };
   };

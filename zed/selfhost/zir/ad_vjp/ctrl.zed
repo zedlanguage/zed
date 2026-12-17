@@ -361,10 +361,14 @@ local drain_worklist(st: VjpState) -> VjpStateRes = loop {
   while match res { #ok(cur) -> cur.worklist.len > 0, #err(_) -> false };
   res' = match res {
     #err(e) -> #err(e),
-    #ok(cur) -> match cur.worklist.pop() {
-      // The loop condition guarantees a non-empty worklist here.
-      #empty -> #ok(cur),
-      popped -> dispatch_region_job(cur with { worklist = popped[0] }, popped[1]),
+    #ok(cur) -> {
+      wl0 = cur.worklist;
+      c_det = cur with { worklist = [] };
+      match wl0.pop() {
+        // The loop condition guarantees a non-empty worklist here.
+        #empty -> #ok(c_det),
+        popped -> dispatch_region_job(c_det with { worklist = popped[0] }, popped[1]),
+      }
     },
   };
 }.res;

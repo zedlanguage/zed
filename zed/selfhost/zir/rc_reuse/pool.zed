@@ -208,18 +208,33 @@ reuse_pool_take(pool: ReusePool, target: ReuseLayout, inputs: [ValueId]) -> (
   stamp = p0.cur_stamp;
   ek = reuse_layout_key(target);
   ck = reuse_size_class_key(reuse_size_class(target));
+  empty_i: [int] = [];
   // Exact stack first; it is rewritten even when nothing is chosen, since dead ids are dropped.
   (p1, exact_pick) = if p0.by_exact.contains(ek) {
-    stack = p0.by_exact.get(ek) else #notFound -> [];
-    (rest, taken, pick) = pop_non_input(stack, p0, stamp);
-    (p0 with { by_exact = p0.by_exact.set(ek, rest), taken = taken }, pick)
+    stack = p0.by_exact.get(ek) else #notFound -> empty_i;
+    p_det = p0 with { by_exact = p0.by_exact.set(ek, empty_i) };
+    (rest, found, pick) = pop_non_input(stack, p_det, stamp);
+    t0 = p_det.taken;
+    be0 = p_det.by_exact;
+    empty_b: [bool] = [];
+    empty_m: Map(int, [int]) = Map();
+    p_clr = p_det with { taken = empty_b, by_exact = empty_m };
+    t1 = if found >= 0 then set_bool(t0, found, true) else t0;
+    (p_clr with { taken = t1, by_exact = be0.set(ek, rest) }, pick)
   } else { (p0, #none) };
   match exact_pick {
     #some(c) -> (p1, #some(c)),
     #none -> if p1.by_class.contains(ck) {
-      stack = p1.by_class.get(ck) else #notFound -> [];
-      (rest, taken, pick) = pop_non_input(stack, p1, stamp);
-      (p1 with { by_class = p1.by_class.set(ck, rest), taken = taken }, pick)
+      stack = p1.by_class.get(ck) else #notFound -> empty_i;
+      p_det = p1 with { by_class = p1.by_class.set(ck, empty_i) };
+      (rest, found, pick) = pop_non_input(stack, p_det, stamp);
+      t0 = p_det.taken;
+      bc0 = p_det.by_class;
+      empty_b: [bool] = [];
+      empty_m: Map(int, [int]) = Map();
+      p_clr = p_det with { taken = empty_b, by_class = empty_m };
+      t1 = if found >= 0 then set_bool(t0, found, true) else t0;
+      (p_clr with { taken = t1, by_class = bc0.set(ck, rest) }, pick)
     } else { (p1, #none) },
   }
 }
@@ -233,37 +248,37 @@ reuse_pool_take(pool: ReusePool, target: ReuseLayout, inputs: [ValueId]) -> (
 /// - [stamp]: Stamp of the current take.
 ///
 /// ## Returns
-/// `(stack', taken', pick)` where `pick` is the chosen candidate, if any.
+/// `(stack', found_id, pick)` where `found_id >= 0` iff a candidate was chosen.
 local pop_non_input(stack: [int], pool: ReusePool, stamp: int) -> (
   [int],
-  [bool],
+  int,
   #some(ReuseCandidate) | #none,
 ) {
   dummy = ReuseCandidate(from: -1, layout: #range, source: #entry(-1));
-  (kept, found, popped) = loop k {
+  empty_i: [int] = [];
+  (stk_rem, kept, found) = loop {
+    initial stk = stack;
     initial kept: [int] = [];
     initial found = -1;
-    initial popped = 0;
-    while k < stack.len && found < 0;
-    id = stack[stack.len - 1 - k] else #outOfBounds -> -1;
+    while stk.len > 0 && found < 0;
+    (stk1, id) = stk.pop() else #empty -> (empty_i, -1);
     // A taken or out-of-range id is dropped from the stack.
     live = id >= 0 && id < pool.candidates.len && !get_bool(pool.taken, id, true);
     from = if live then (pool.candidates[id] else #outOfBounds -> dummy).from else -1;
     stamped = live && get_int(pool.input_stamp, from, -1) == stamp;
     kept' = if stamped then kept.push(id) else kept;
     found' = if live && !stamped then id else -1;
-    popped' = k + 1;
-    (kept', found', popped')
+    stk' = stk1;
+    (stk', kept', found')
   };
   // Skipped ids were popped top first; pushing them back in reverse restores their order.
-  base = stack.slice(0, stack.len - popped);
   restored = loop j {
-    initial out = base;
+    initial out = stk_rem;
     while j < kept.len;
     out' = out.push(kept[kept.len - 1 - j] else #outOfBounds -> -1);
     out'
   };
-  if found >= 0 {
-    (restored, set_bool(pool.taken, found, true), #some(pool.candidates[found] else #outOfBounds -> dummy))
-  } else { (restored, pool.taken, #none) }
+  if found >= 0 { (restored, found, #some(pool.candidates[found] else #outOfBounds -> dummy)) } else {
+    (restored, -1, #none)
+  }
 }
