@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "lower_math_prelude.rs"]
+pub(crate) mod lower_math_prelude;
+
 #[cfg(test)]
 use zed_intern::Interner;
 use zed_intern::SymId;
@@ -389,6 +392,9 @@ pub(crate) fn emit_prelude_call(
     ) {
         return Ok(v);
     }
+    if let Some(v) = lower_math_prelude::try_emit_zir_math_round(ctx, text, args, &ret_fact, span) {
+        return Ok(v);
+    }
     if let Some(res) = try_emit_zir_port_prelude(ctx, text, args, ret_fact.clone(), span) {
         return res;
     }
@@ -453,26 +459,21 @@ mod tests {
             assert!(spec.is_some(), "unclassified port builtin {name}");
             assert_eq!(port_prelude_domain(name), spec.map(|s| s.port_name));
         }
-        let mut ast = AstArena::new();
-        let mut interner = Interner::new();
-        let sym = interner.intern("readFile");
-        let other = interner.intern("foo");
-        let e1 = ast.alloc_expr(Expr::Name(sym), Span::synthetic());
-        let e2 = ast.alloc_expr(Expr::Name(other), Span::synthetic());
-        let c1 = ast.alloc_expr(
-            Expr::Call {
-                callee: e1,
-                args: Vec::new(),
-            },
-            Span::synthetic(),
+        let (mut ast, mut interner, sp) = (AstArena::new(), Interner::new(), Span::synthetic());
+        let (e1, e2) = (
+            ast.alloc_expr(Expr::Name(interner.intern("readFile")), sp),
+            ast.alloc_expr(Expr::Name(interner.intern("foo")), sp),
         );
-        let c2 = ast.alloc_expr(
-            Expr::Call {
-                callee: e2,
-                args: Vec::new(),
-            },
-            Span::synthetic(),
-        );
+        let mk = |a: &mut AstArena, callee| {
+            a.alloc_expr(
+                Expr::Call {
+                    callee,
+                    args: vec![],
+                },
+                sp,
+            )
+        };
+        let (c1, c2) = (mk(&mut ast, e1), mk(&mut ast, e2));
         let pair = ast.alloc_expr(Expr::Tuple(vec![c1, c2]), Span::synthetic());
         assert!(is_port_prelude_name("readFile"));
         assert!(!is_port_prelude_name("unknownFn"));
@@ -492,8 +493,7 @@ mod tests {
                 classify_port_builtin(name).map(|s| (s.port_name, s.op, s.arity)),
                 Some(("clock", op, arity))
             );
-            assert!(is_port_prelude_name(name));
-            assert_eq!(port_prelude_domain(name), Some("clock"));
+            assert!(is_port_prelude_name(name) && port_prelude_domain(name) == Some("clock"));
         }
     }
 }

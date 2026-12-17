@@ -1,7 +1,7 @@
-//! Direct unboxed Cranelift SSA lowering for scalar `f64` transcendentals
-//! (`exp`, `sin`, `cos`, `ln`) via bit-identical C-ABI fast calls
-//! (`zed_rt_math_{exp,sin,cos,ln}_f64`), preserving 4-way differential parity
-//! (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`) with zero `libm` drift.
+//! Direct unboxed Cranelift SSA lowering for scalar `f64` math prelude calls:
+//! hardware `sqrt` (`vsqrtsd`/`fsqrt`) and bit-identical C-ABI transcendentals
+//! (`exp`, `sin`, `cos`, `ln` via `zed_rt_math_{exp,sin,cos,ln}_f64`), preserving
+//! 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`).
 
 #![forbid(unsafe_code)]
 
@@ -66,22 +66,24 @@ pub(crate) fn declare_math_fast_rt_symbols<M: Module>(
     })
 }
 
-/// Scalar `f64 -> f64` transcendental fast-call kind.
+/// Scalar `f64 -> f64` prelude fast-math lowering kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FastMathOp {
     Exp,
     Sin,
     Cos,
     Ln,
+    Sqrt,
 }
 
 impl FastMathOp {
-    const fn rt_sym(self, syms: MathFastRtSymbols) -> ClifFuncId {
+    const fn rt_sym(self, syms: MathFastRtSymbols) -> Option<ClifFuncId> {
         match self {
-            Self::Exp => syms.exp_f64,
-            Self::Sin => syms.sin_f64,
-            Self::Cos => syms.cos_f64,
-            Self::Ln => syms.ln_f64,
+            Self::Exp => Some(syms.exp_f64),
+            Self::Sin => Some(syms.sin_f64),
+            Self::Cos => Some(syms.cos_f64),
+            Self::Ln => Some(syms.ln_f64),
+            Self::Sqrt => None,
         }
     }
 }
@@ -240,7 +242,17 @@ pub(crate) fn classify_prelude_math_func(zir: &ZirModule, fid: FuncId) -> Option
     {
         return Some(FastMathOp::Ln);
     }
-    None
+    is_prelude_sqrt(zir, &scan).then_some(FastMathOp::Sqrt)
+}
+
+fn is_prelude_sqrt(zir: &ZirModule, scan: &FuncScan) -> bool {
+    const SQRT_SCALE_CONSTS: [f64; 4] =
+        [16_777_216.0, 1.0 / 16_777_216.0, 4096.0, 0.000_244_140_625];
+    if scan.self_calls != 0 || !has_f64(scan, 0.0) || !has_f64(scan, 1.0) {
+        return false;
+    }
+    (scan.total_callees == 1 && any_callee_has_all(zir, &scan.unique_callees, &SQRT_SCALE_CONSTS))
+        || SQRT_SCALE_CONSTS.iter().all(|&v| has_f64(scan, v))
 }
 
 fn emit_fast_math_call<M: Module>(
@@ -249,12 +261,14 @@ fn emit_fast_math_call<M: Module>(
     x_f64: Value,
     out_repr: ValRepr,
 ) -> SsaVal {
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(op.rt_sym(fl.mctx.rt.math_fast), fl.builder.func);
-    let call = fl.builder.ins().call(callee, &[x_f64]);
-    let res = fl.builder.inst_results(call)[0];
+    let res = match op.rt_sym(fl.mctx.rt.math_fast) {
+        Some(sym) => {
+            let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+            let call = fl.builder.ins().call(callee, &[x_f64]);
+            fl.builder.inst_results(call)[0]
+        }
+        None => fl.builder.ins().sqrt(x_f64),
+    };
     convert_repr(&mut fl.builder, SsaVal::F64(res), out_repr)
 }
 

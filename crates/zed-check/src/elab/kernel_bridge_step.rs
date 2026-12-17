@@ -381,6 +381,11 @@ pub(crate) fn emit_kprelude(
     if let (Some(kind), [x]) = (cast_kind, args) {
         return Ok(emit_kernel_prelude_cast(ctx, kind, *x, span));
     }
+    if let Some(tid) = crate::elab::lower_ports::lower_math_prelude::try_emit_kernel_math_round(
+        ctx, text, args, span,
+    ) {
+        return Ok(tid);
+    }
     if let Some(tid) = emit_kprelude_bit_op(ctx, text, args, span) {
         return Ok(tid);
     }
