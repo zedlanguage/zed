@@ -131,7 +131,7 @@ For distribution, a documented release build links the self-hosted compiler unit
 
 ### Self-Checked Compiler Metatheory and Continuous Lean 4 Audit
 
-Building on the continuous Lean 4 formal audit of `zed-verify` (`lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`: `622` theorems, `622` `#guard_msgs in #print axioms` guards, `699` definitions, zero `sorryAx`; see [Contracts and Proofs §5](../04-type-system-and-verification/06-contracts-and-proofs.md#5-sealed-proof-kernel-zed-verify)), Zed's own verification engine runs over the self-hosted compiler's source code and standard prelude to audit how much of Zed's metatheory the language proves about itself:
+Building on the continuous Lean 4 formal audit of `zed-verify` (`lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`, Lean 4 `v4.36.0`: `813` theorems, `813` `#guard_msgs in #print axioms` guards, `933` definitions, zero `sorryAx`; see [Contracts and Proofs §5](../04-type-system-and-verification/06-contracts-and-proofs.md#5-sealed-proof-kernel-zed-verify)), Zed's own verification engine runs over the self-hosted compiler's source code and standard prelude to audit how much of Zed's metatheory the language proves about itself:
 
 - **Audited theorems:** Keypath uniqueness, progress and preservation, confluence for pure regions, standard law catalog soundness, evaluation-order invariance, canonicalization termination, dependency soundness, domain transfer-rule soundness, and internal `#bug(m)` unreachability.
 - **Checked-in verdict report:** Every theorem and internal invariant receives an explicit machine-verified verdict:

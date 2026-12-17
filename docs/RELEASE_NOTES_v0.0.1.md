@@ -41,7 +41,7 @@ wasm-validate zedc-wasm32-wasi.wasm && wasmtime run zedc-wasm32-wasi.wasm versio
 - **Pinned Rust Genesis Anchor:** Preserved permanently at tag `rust-bootstrap-v0.1` (commit `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660`), with the initial self-hosted seal at `zed0-v0.1`.
 - **Hermetic Three-Stage Fixpoint (`stage1 -> stage2 == stage3`):** Executed under `env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0` across distinct directories, producing bit-for-bit identical relocatable object files (`stage2.o == stage3.o`) and stripped executables (`stage2 == stage3`, verified via both SHA-256 and BLAKE3-256).
 - **Wheeler Diverse Double-Compiling (DDC):** Independent host compiler paths (`stage1_A != stage1_B`) converge to bit-identical self-compiled compilers (`stage2_A == stage2_B`), defeating self-reproducing Trusting-Trust backdoors.
-- **Formal Soundness Audit:** Sealed proof kernel certificate verification is machine-checked in Lean 4 under `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` (`622` theorems, `622` `#print axioms` guards, `699` definitions, zero `sorryAx`).
+- **Formal Soundness Audit:** Sealed proof kernel certificate verification is machine-checked in Lean 4 under `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` (Lean 4 `v4.36.0`: `813` theorems, `813` `#print axioms` guards, `933` definitions, zero `sorryAx`, including Wave 5 (`OutcomeDisjointRestitution`, `SmallBytesRegPack`, `StrictIeeeUnroll4`, `FlatSlabBorrowedRetain`) and Wave 6 (`AdStrictIeeeCse`, `BiMapInvolutionSubtype`, `HwFloorCeilTrunc`, `WaveP2bFlatMutBce`)).
 - See [`docs/BOOTSTRAPPING.md`](BOOTSTRAPPING.md) for complete step-by-step reproduction instructions.
 
 ---
