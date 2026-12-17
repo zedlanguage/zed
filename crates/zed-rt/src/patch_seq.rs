@@ -105,7 +105,7 @@ impl HeapOriginSeq {
         })
     }
 
-    /// Builds a `WB(3, 2)` `HeapOriginSeq`, rejecting duplicate origin keys with [`PatchError::DuplicateOriginKey`].
+    /// Builds a `WB(3, 2)` `HeapOriginSeq`, rejecting duplicates with `DuplicateOriginKey`.
     pub fn from_entries(
         heap: &mut RtHeap,
         items: &[(&OwnedWord, &OwnedWord)],
@@ -129,7 +129,7 @@ impl HeapOriginSeq {
         })
     }
 
-    /// Releases both backing `PamSeq` and `PMap` structures, returning [`SeqReleaseError`] untouched on mismatch.
+    /// Releases both `PamSeq` and `PMap` handles, returning `SeqReleaseError` on mismatch.
     pub fn release(self, heap: &mut RtHeap) -> Result<(), SeqReleaseError> {
         if let Err(error) = heap
             .check_owned(&self.entries)
@@ -221,7 +221,7 @@ impl HeapOriginSeq {
         Ok(out)
     }
 
-    /// Iteratively verifies `WB(3, 2)` balance, strict `order_key` monotonicity, and `origin_index` consistency.
+    /// Verifies `WB(3, 2)` balance, `order_key` monotonicity, and `origin_index` parity.
     pub fn verify_wb_invariants(&self, heap: &RtHeap) -> Result<(), &'static str> {
         let (Ok(entries_w), Ok(index_w)) = (
             heap.check_owned(&self.entries),

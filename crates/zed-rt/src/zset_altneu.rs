@@ -8,7 +8,8 @@
 //!
 //! The incremental join delta telescopes into exactly `k` linear terms instead
 //! of `2^k - 1`:
-//! `Δ(R_0 ⋈ ... ⋈ R_{k-1}) = Σ_i (R_0^{new} ⋈ ... ⋈ R_{i-1}^{new} ⋈ ΔR_i ⋈ R_{i+1}^{old} ⋈ ... ⋈ R_{k-1}^{old})`.
+//! `Δ(R_0 ⋈ ... ⋈ R_{k-1}) = Σ_i (R_0^{new} ⋈ ... ⋈ R_{i-1}^{new} ⋈ ΔR_i`
+//! `⋈ R_{i+1}^{old} ⋈ ... ⋈ R_{k-1}^{old})`.
 
 #![forbid(unsafe_code)]
 

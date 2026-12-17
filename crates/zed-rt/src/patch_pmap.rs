@@ -142,7 +142,7 @@ fn group_heap_pmap_edits<'a, U: Copy>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "iterative heap PMap patch step threads heap, subtree, grouped edits, bounds, atoms, and work stacks"
+    reason = "iterative PMap patch step threads heap, subtree, edits, bounds, atoms, and stacks"
 )]
 fn step_heap_pmap_patch<U: HeapUpdateFn>(
     heap: &mut RtHeap,
@@ -302,5 +302,184 @@ fn cleanup_heap_pmap_tasks(heap: &mut RtHeap, tasks: Vec<HeapPmapTask>, results:
             }
             HeapPmapTask::Join2 => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod cov_tests {
+    use super::*;
+    use crate::heap::RtHeap;
+    use crate::patch::{EditRank, HeapEditOp, HeapKeyedEdit, PatchAtoms, PatchError};
+
+    fn noop_up(_h: &mut RtHeap, o: &OwnedWord) -> Result<OwnedWord, RtError> {
+        Ok(OwnedWord::int(o.as_int().unwrap_or(0) + 1))
+    }
+
+    fn err_up(_h: &mut RtHeap, _o: &OwnedWord) -> Result<OwnedWord, RtError> {
+        Err(RtError::InvalidRange { reason: "boom" })
+    }
+
+    #[test]
+    fn patch_pmap_flatmap_empty_dup_rank_atoms_and_oom_paths() {
+        let mut heap = RtHeap::new();
+        let atoms = PatchAtoms::canonical();
+        let k1 = OwnedWord::int(1);
+        let k2 = OwnedWord::int(2);
+        let k3 = OwnedWord::int(3);
+        let v10 = OwnedWord::int(10);
+        let v20 = OwnedWord::int(20);
+        let flat = heap
+            .alloc_flat_map_owned(&[(&k1, &v10), (&k2, &v20)])
+            .expect("flat_map");
+
+        // Empty edits -> retain_owned
+        let same = patch_pmap_owned::<fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>>(
+            &mut heap,
+            &flat,
+            &[],
+            atoms,
+        )
+        .expect("empty");
+        heap.release(same).expect("rel same");
+
+        // DuplicateEditRank
+        let dup_edits = [
+            HeapKeyedEdit {
+                key: &k1,
+                rank: EditRank(1),
+                op: HeapEditOp::Set(&v20),
+            },
+            HeapKeyedEdit {
+                key: &k1,
+                rank: EditRank(1),
+                op: HeapEditOp::Delete,
+            },
+        ];
+        assert_eq!(
+            patch_pmap_owned::<fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>>(
+                &mut heap, &flat, &dup_edits, atoms,
+            )
+            .unwrap_err(),
+            PatchError::DuplicateEditRank
+        );
+
+        // Patching FlatMap + failure atom on existing key + Delete + absent Failed + absent Absent
+        let edits = [
+            HeapKeyedEdit {
+                key: &k1,
+                rank: EditRank(0),
+                op: HeapEditOp::Insert(&v20),
+            },
+            HeapKeyedEdit {
+                key: &k2,
+                rank: EditRank(0),
+                op: HeapEditOp::Delete,
+            },
+            HeapKeyedEdit {
+                key: &k3,
+                rank: EditRank(0),
+                op: HeapEditOp::Delete,
+            },
+        ];
+        let patched =
+            patch_pmap_owned::<fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>>(
+                &mut heap, &flat, &edits, atoms,
+            )
+            .expect("patched");
+        heap.release(patched).expect("rel patched");
+
+        // Updater error on existing key triggers base_l/base_r cleanup
+        let bad_up = [HeapKeyedEdit {
+            key: &k1,
+            rank: EditRank(0),
+            op: HeapEditOp::Update(
+                err_up as fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>,
+            ),
+        }];
+        assert!(patch_pmap_owned(&mut heap, &flat, &bad_up, atoms).is_err());
+
+        // Empty base -> build_heap_pmap_from_absent with Absent + Present + Failed + error
+        let empty_pm = heap.alloc_pmap_owned(&[]).expect("empty pm");
+        let absent_edits = [
+            HeapKeyedEdit {
+                key: &k1,
+                rank: EditRank(0),
+                op: HeapEditOp::Set(&v10),
+            },
+            HeapKeyedEdit {
+                key: &k1,
+                rank: EditRank(1),
+                op: HeapEditOp::Delete,
+            },
+            HeapKeyedEdit {
+                key: &k2,
+                rank: EditRank(0),
+                op: HeapEditOp::Delete,
+            },
+            HeapKeyedEdit {
+                key: &k3,
+                rank: EditRank(0),
+                op: HeapEditOp::Set(&v20),
+            },
+        ];
+        let built = patch_pmap_owned::<fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>>(
+            &mut heap,
+            &empty_pm,
+            &absent_edits,
+            atoms,
+        )
+        .expect("from absent");
+        heap.release(built).expect("rel built");
+
+        // Tight-budget OOM sweep on existing map and empty map
+        let base_bytes = heap.stats().live_bytes;
+        for cap in (0..=512).step_by(32) {
+            let mut h2 = RtHeap::with_memory_limit(base_bytes + cap);
+            if let Ok(f2) = h2.alloc_flat_map_owned(&[(&k1, &v10), (&k2, &v20)]) {
+                if let Ok(m) = patch_pmap_owned(
+                    &mut h2,
+                    &f2,
+                    &[
+                        HeapKeyedEdit {
+                            key: &k1,
+                            rank: EditRank(0),
+                            op: HeapEditOp::Update(
+                                noop_up
+                                    as fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>,
+                            ),
+                        },
+                        HeapKeyedEdit {
+                            key: &k2,
+                            rank: EditRank(0),
+                            op: HeapEditOp::Delete,
+                        },
+                        HeapKeyedEdit {
+                            key: &k3,
+                            rank: EditRank(0),
+                            op: HeapEditOp::Set(&v20),
+                        },
+                    ],
+                    atoms,
+                ) {
+                    h2.release(m).expect("rel oom");
+                }
+                h2.release(f2).expect("rel f2");
+            }
+            assert_eq!(h2.live_objects(), 0);
+            let mut h3 = RtHeap::with_memory_limit(cap);
+            if let Ok(e3) = h3.alloc_pmap_owned(&[]) {
+                if let Ok(m) = patch_pmap_owned::<
+                    fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>,
+                >(&mut h3, &e3, &absent_edits, atoms)
+                {
+                    h3.release(m).expect("rel oom2");
+                }
+                h3.release(e3).expect("rel e3");
+            }
+            assert_eq!(h3.live_objects(), 0);
+        }
+        heap.release(empty_pm).expect("rel empty_pm");
+        heap.release(flat).expect("rel flat");
+        assert_eq!(heap.live_objects(), 0);
     }
 }

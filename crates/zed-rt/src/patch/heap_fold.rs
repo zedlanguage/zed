@@ -179,4 +179,166 @@ mod tests {
         assert!(!format!("{out_v:?} {out_f:?}").is_empty());
         assert_eq!(heap.live_objects(), 0);
     }
+
+    #[test]
+    fn patch_error_clone_eq_and_fold_slot_exhaustive() {
+        use crate::pam::PamError;
+        use crate::patch::{
+            EditOp, FoldSlot, PatchValue, SplicePosSummary, compute_splice_shifts,
+            fold_ranked_edits,
+        };
+
+        let mut h_other = RtHeap::new();
+        let foreign_w = h_other.alloc_rope_str_owned("foreign").expect("str");
+        let rt_err = RtError::InvalidRange { reason: "test" };
+        let errs = [
+            PatchError::RankLevelInsertDelete,
+            PatchError::SeqPatchInsertRejected,
+            PatchError::DuplicateEditRank,
+            PatchError::DuplicateOriginKey,
+            PatchError::MissingInsertOriginKey,
+            PatchError::Pam(PamError::OutOfMemory { bytes: 8 }),
+            PatchError::Rt(rt_err.clone()),
+        ];
+        for e in &errs {
+            assert_eq!(e.clone(), *e);
+            assert!(e.clone().into_foreign_output().is_err());
+        }
+        assert_ne!(errs[0], errs[1]);
+        let fe1 = PatchError::ForeignOutput {
+            error: rt_err.clone(),
+            rejected: foreign_w,
+        };
+        let fe_clone = fe1.clone();
+        assert_eq!(fe_clone, PatchError::Rt(rt_err.clone()));
+        let foreign_w2 = h_other.alloc_rope_str_owned("foreign2").expect("str2");
+        let fe2 = PatchError::ForeignOutput {
+            error: rt_err,
+            rejected: foreign_w2,
+        };
+        assert_ne!(fe1, fe2);
+        let (_, rej1) = fe1.into_foreign_output().expect("foreign1");
+        let (_, rej2) = fe2.into_foreign_output().expect("foreign2");
+        h_other.release(rej1).expect("rel1");
+        h_other.release(rej2).expect("rel2");
+        assert_eq!(h_other.live_objects(), 0);
+
+        let atoms = PatchAtoms::canonical();
+        assert_eq!(
+            FoldSlot::<i64>::from_existing(Some(PatchValue::Atom(atoms.missing))),
+            FoldSlot::Failed(atoms.missing)
+        );
+        assert_eq!(FoldSlot::<i64>::from_existing(None), FoldSlot::Absent);
+        assert_eq!(
+            FoldSlot::<i64>::Failed(atoms.exists).into_patch_value(),
+            Some(PatchValue::Atom(atoms.exists))
+        );
+        let fail_up = |_v: &i64| PatchValue::Atom(atoms.missing);
+        let ops = [
+            EditOp::Insert(10),
+            EditOp::Insert(20),
+            EditOp::Delete,
+            EditOp::Set(30),
+            EditOp::Delete,
+            EditOp::Delete,
+            EditOp::Set(40),
+            EditOp::Update(fail_up),
+        ];
+        let refs: Vec<&_> = ops.iter().collect();
+        let res = fold_ranked_edits(FoldSlot::Absent, &refs, atoms);
+        assert_eq!(res, FoldSlot::Failed(atoms.missing));
+        let (nlen, _) = compute_splice_shifts(
+            1,
+            &[SplicePosSummary {
+                old_pos: 0,
+                insert_count: 2,
+                deleted: true,
+            }],
+        );
+        assert_eq!(nlen, 2);
+    }
+
+    #[test]
+    fn fold_heap_edits_failure_atoms_and_foreign_output() {
+        let mut heap = RtHeap::new();
+        let mut other = RtHeap::new();
+        let atoms = PatchAtoms::canonical();
+
+        let emit_fail = |_h: &mut RtHeap, _o: &OwnedWord| Ok(OwnedWord::atom(atoms.missing));
+        let v1 = OwnedWord::int(5);
+        let edits = [
+            HeapEditOp::Insert(&v1),
+            HeapEditOp::Insert(&v1),
+            HeapEditOp::Delete,
+            HeapEditOp::Update(emit_fail),
+            HeapEditOp::Set(&v1),
+            HeapEditOp::Update(emit_fail),
+            HeapEditOp::Insert(&v1),
+            HeapEditOp::Delete,
+            HeapEditOp::Update(emit_fail),
+        ];
+        let s1 = fold_heap_edits(&mut heap, Some(Word::atom(atoms.exists)), &edits, atoms)
+            .expect("fold");
+        assert!(matches!(s1, HeapFoldSlot::Failed(id) if id == atoms.missing));
+        let s2 = fold_heap_edits(
+            &mut heap,
+            None,
+            &[HeapEditOp::<fn(&mut RtHeap, &OwnedWord) -> Result<OwnedWord, RtError>>::Delete],
+            atoms,
+        )
+        .expect("del absent");
+        assert!(matches!(s2, HeapFoldSlot::Failed(id) if id == atoms.missing));
+        let s3 = fold_heap_edits(&mut heap, None, &[HeapEditOp::Update(emit_fail)], atoms)
+            .expect("upd absent");
+        assert!(matches!(s3, HeapFoldSlot::Failed(id) if id == atoms.missing));
+
+        let fw = other
+            .alloc_rope_str_owned("cross_heap_allocated_long_string_value_1")
+            .expect("str");
+        let fw_raw = fw.as_raw_word();
+        let fw_hid = other.heap_id();
+        let ret_foreign =
+            move |_h: &mut RtHeap, _o: &OwnedWord| Ok(OwnedWord::heap_word(fw_hid, fw_raw));
+        let err = fold_heap_edits(
+            &mut heap,
+            Some(Word::int(1)),
+            &[HeapEditOp::Update(ret_foreign)],
+            atoms,
+        )
+        .err()
+        .expect("foreign err");
+        let (_, rejected) = err.into_foreign_output().expect("foreign");
+        other.release(rejected).expect("rel");
+
+        struct CustomForeign(u64, Word);
+        impl HeapUpdateFn for CustomForeign {
+            fn apply_heap_update(
+                &self,
+                _heap: &mut RtHeap,
+                _old: &OwnedWord,
+            ) -> Result<OwnedWord, RtError> {
+                Ok(OwnedWord::heap_word(self.0, self.1))
+            }
+            fn on_rejected_output(&self, rejected: OwnedWord) -> Option<OwnedWord> {
+                let _ = rejected.into_raw_word();
+                None
+            }
+        }
+        let fw2 = other
+            .alloc_rope_str_owned("cross_heap_allocated_long_string_value_2")
+            .expect("str2");
+        let cf = CustomForeign(other.heap_id(), fw2.as_raw_word());
+        let err2 = fold_heap_edits(
+            &mut heap,
+            Some(Word::int(1)),
+            &[HeapEditOp::Update(cf)],
+            atoms,
+        )
+        .err()
+        .expect("rt err");
+        assert!(matches!(err2, PatchError::Rt(_)));
+        other.release(fw2).expect("rel2");
+        assert_eq!(heap.live_objects(), 0);
+        assert_eq!(other.live_objects(), 0);
+    }
 }

@@ -228,7 +228,7 @@ pub struct WaveTelemetry {
     pub hot_path_visited: usize,
     /// `MemoCheckpoint` lookups served directly from cache.
     pub memo_hits: usize,
-    /// `MemoCheckpoint` evaluations whose output equaled the prior wave's value, halting downstream propagation.
+    /// `MemoCheckpoint` evaluations whose output matched the prior wave, halting propagation.
     pub early_cutoffs: usize,
     /// Nodes actually re-evaluated by `eval_op` during this wave.
     pub recomputed: usize,
@@ -271,7 +271,8 @@ pub enum ReactiveDagError {
         /// Explanation.
         detail: &'static str,
     },
-    /// Invalid stratum dependency (`Static` referencing non-`Static`/`InputSlot`, or `InitOnce` referencing hot nodes).
+    /// Invalid stratum dependency (`Static` referencing non-`Static`/`InputSlot`,
+    /// or `InitOnce` referencing hot nodes).
     #[error("stratum dependency violation on n{node}: {detail}")]
     StratumViolation {
         /// Offending node ID.

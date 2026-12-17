@@ -280,7 +280,8 @@ mod unit_tests {
         assert!(join_delta(&arrs_big, &prev_l, PlanNode(0), PlanNode(1), proj).is_err());
         assert!(join_delta(&arrs_big, &prev_r, PlanNode(0), PlanNode(1), proj).is_err());
 
-        // Trigger ZBatch::from_unsorted(rows)? overflow in join_delta via two rows projecting to the same (Const(0), Const(0)).
+        // Trigger ZBatch::from_unsorted(rows)? overflow in join_delta via two rows
+        // projecting to the same (Const(0), Const(0)).
         let two_keys =
             ZBatch::from_unsorted([ZEntry::new(1, 1, 1), ZEntry::new(2, 1, 1)]).expect("two keys");
         let two_big =

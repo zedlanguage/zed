@@ -292,15 +292,9 @@ impl SkewSchedule2D {
             return Ok(0);
         }
         let limit = (i64::MAX as u128).min(usize::MAX as u128);
-        let Some(p1) = (self.a as u128).checked_mul((rows - 1) as u128) else {
-            return Err(WavefrontError::InvalidGridDims { rows, cols });
-        };
-        let Some(p2) = (self.b as u128).checked_mul((cols - 1) as u128) else {
-            return Err(WavefrontError::InvalidGridDims { rows, cols });
-        };
-        let Some(w_max) = p1.checked_add(p2) else {
-            return Err(WavefrontError::InvalidGridDims { rows, cols });
-        };
+        let p1 = (self.a as u128).saturating_mul((rows - 1) as u128);
+        let p2 = (self.b as u128).saturating_mul((cols - 1) as u128);
+        let w_max = p1.saturating_add(p2);
         if w_max >= limit {
             return Err(WavefrontError::InvalidGridDims { rows, cols });
         }

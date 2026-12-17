@@ -75,7 +75,8 @@ pub enum ReplayEvent {
     },
     /// Non-capability inner-host port failure recorded for faithful replay.
     PortError {
-        /// Operation tag (`stdin.read_line`, `stdout.write`, `stderr.write`, `fs.read`, `fs.write`, `clock.now`).
+        /// Operation tag (`stdin.read_line`, `stdout.write`, `stderr.write`,
+        /// `fs.read`, `fs.write`, `clock.now`).
         op: String,
         /// Normalized path or empty string for stream/clock ops.
         target: String,

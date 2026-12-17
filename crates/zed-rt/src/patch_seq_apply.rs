@@ -141,7 +141,7 @@ pub(crate) fn apply_rank_actions_to_pam_seq(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "iterative WB(3,2) PamSeq rank-split patch step threads heap, subtree, offset, range, actions, and stacks"
+    reason = "iterative WB(3,2) PamSeq patch step threads heap, subtree, offset, range, actions, stacks"
 )]
 fn step_seq_rank_patch(
     heap: &mut RtHeap,
@@ -380,3 +380,10 @@ fn cleanup_seq_patch(
     }
     release_rank_actions(heap, actions);
 }
+
+#[cfg(test)]
+#[path = "patch_seq/cov_tests.rs"]
+mod cov_tests;
+#[cfg(test)]
+#[path = "patch_seq/cov_tests_ext.rs"]
+mod cov_tests_ext;

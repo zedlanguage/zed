@@ -27,6 +27,8 @@ mod concurrent_grow;
 mod concurrent_table;
 #[cfg(test)]
 mod concurrent_tests;
+#[cfg(test)]
+mod concurrent_tests_ext;
 mod hasher;
 mod scope;
 pub(crate) mod word_hash;

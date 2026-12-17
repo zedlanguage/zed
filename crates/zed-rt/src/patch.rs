@@ -429,13 +429,14 @@ pub fn compute_splice_shifts(
     let total_inserts: u64 = summaries
         .iter()
         .filter(|s| s.old_pos <= old_len)
-        .map(|s| s.insert_count)
-        .sum();
+        .fold(0u64, |acc, s| acc.saturating_add(s.insert_count));
     let total_deletes: u64 = summaries
         .iter()
         .filter(|s| s.deleted && s.old_pos < old_len)
         .count() as u64;
-    let new_len = old_len + total_inserts - total_deletes;
+    let new_len = old_len
+        .saturating_add(total_inserts)
+        .saturating_sub(total_deletes);
     let mut table = Vec::with_capacity(usize::try_from(new_len).unwrap_or(0));
     let mut cum_inserts = 0u64;
     let mut cum_deletes = 0u64;
