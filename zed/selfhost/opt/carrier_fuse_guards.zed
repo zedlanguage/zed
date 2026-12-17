@@ -1,0 +1,453 @@
+//! Shared UMP-8 Law M5/M6 types, `O(V + E)` use-count & escape analysis, and fail-closed soundness guards.
+//!
+//! Pure-Zed (`SyntaxMode::DotAssign`, `PortCaps = []`) selfhost module enforcing:
+//! - `@cryptosafe` rejection (`func_is_cryptosafe`).
+//! - `@fuel`, `#portCall`, `#state`, and `#impure` rejection (`region_has_fuel_or_impure`).
+//! - UTF-8 / `#elseHandle` error-boundary detection (`region_has_error_boundary`).
+//! - Single-use, non-escaping carrier verification (`compute_value_use_counts`, `value_escapes_region`).
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, NodeKind, PrimOp, id_span_empty, id_span_new};
+
+/// Sentinel index for absent nodes, values, or regions.
+NO_IDX = -1;
+
+/// Default maximum fixed-point rounds for carrier deforestation.
+DEFAULT_CARRIER_ROUNDS = 4;
+
+/// Named arity and slot constants.
+UNARY_ARITY = 1;
+
+BINARY_ARITY = 2;
+
+SLICE_ARITY = 3;
+
+SINGLE_USE = 1;
+
+FIRST_SLOT = 0;
+
+SECOND_SLOT = 1;
+
+THIRD_SLOT = 2;
+
+MIN_NON_NEG = 0;
+
+/// Supported sequence/buffer carrier families under UMP-8 Law M5.
+type CarrierKind = #bytes | #str | #array | #seq;
+
+/// Reason a candidate carrier or codec fusion was rejected fail-closed.
+type RejectReason = #none | #cryptosafe | #fuelOrImpure | #escapes | #errorBoundary | #cycle | #unsupported;
+
+/// Configuration knobs for UMP-8 Law M5 carrier deforestation.
+struct CarrierFuseConfig {
+  max_rounds: int,
+  allow_bytes: bool,
+  allow_str: bool,
+  allow_array: bool,
+  allow_seq: bool,
+}
+
+/// Telemetry counters produced by UMP-8 Law M5 carrier deforestation.
+struct CarrierFuseStats {
+  slice_slice_folded: int,
+  len_concat_folded: int,
+  get_slice_folded: int,
+  loops_fused: int,
+  intermediates_eliminated: int,
+  rejected_cryptosafe: int,
+  rejected_fuel: int,
+  rejected_escape: int,
+  rejected_error_boundary: int,
+}
+
+/// Output of `carrier_fuse_module` or a single Law M5 rewrite pass.
+struct CarrierFuseResult {
+  module: ZirModule,
+  stats: CarrierFuseStats,
+  changed: bool,
+  last_reject: RejectReason,
+}
+
+/// Returns the default enabled [CarrierFuseConfig].
+carrier_fuse_default_config() -> CarrierFuseConfig {
+  CarrierFuseConfig(
+    max_rounds: DEFAULT_CARRIER_ROUNDS,
+    allow_bytes: true,
+    allow_str: true,
+    allow_array: true,
+    allow_seq: true,
+  )
+}
+
+/// Returns a zeroed [CarrierFuseStats] record.
+carrier_fuse_empty_stats() -> CarrierFuseStats {
+  CarrierFuseStats(
+    slice_slice_folded: 0,
+    len_concat_folded: 0,
+    get_slice_folded: 0,
+    loops_fused: 0,
+    intermediates_eliminated: 0,
+    rejected_cryptosafe: 0,
+    rejected_fuel: 0,
+    rejected_escape: 0,
+    rejected_error_boundary: 0,
+  )
+}
+
+/// Returns a synthetic fallback [Node] for bounds-safe arena reads.
+default_node() -> Node {
+  Node(region: NO_IDX, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty())
+}
+
+/// Returns a synthetic fallback [Region] for bounds-safe arena reads.
+default_region() -> Region {
+  empty_v: [ValueId] = [];
+  empty_n: [NodeId] = [];
+  Region(kind: #function, params: empty_v, nodes: empty_n, results: empty_v)
+}
+
+/// Returns a synthetic fallback [ValueDef] for bounds-safe arena reads.
+default_value_def() -> ValueDef {
+  ValueDef(region: NO_IDX, origin: #regionParam(NO_IDX, 0), name: #none)
+}
+
+/// Reads [Node] at [nid] from [m], or returns [default_node] if out of bounds.
+get_node_safe(m: ZirModule, nid: NodeId) -> Node {
+  if nid < 0 || nid >= m.nodes.len { default_node() } else {
+    m.nodes[nid] else #outOfBounds -> default_node()
+  }
+}
+
+/// Reads [Region] at [rid] from [m], or returns [default_region] if out of bounds.
+get_region_safe(m: ZirModule, rid: RegionId) -> Region {
+  if rid < 0 || rid >= m.regions.len { default_region() } else {
+    m.regions[rid] else #outOfBounds -> default_region()
+  }
+}
+
+/// Reads [ValueDef] at [vid] from [m], or returns [default_value_def] if out of bounds.
+get_value_safe(m: ZirModule, vid: ValueId) -> ValueDef {
+  if vid < 0 || vid >= m.values.len { default_value_def() } else {
+    m.values[vid] else #outOfBounds -> default_value_def()
+  }
+}
+
+/// Reads [EdgeFact] at [vid] from [m], or returns [edge_fact_unknown] if out of bounds.
+get_fact_safe(m: ZirModule, vid: ValueId) -> EdgeFact {
+  if vid < 0 || vid >= m.edge_facts.len { edge_fact_unknown() } else {
+    m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown()
+  }
+}
+
+/// Returns the input `ValueId` slice of [nid] in `O(arity)`.
+node_input_ids(m: ZirModule, nid: NodeId) -> [ValueId] {
+  sp = get_node_safe(m, nid).inputs;
+  loop i {
+    initial .out: [ValueId] = [];
+    while i < sp.len;
+    out' = out.push(get_int(m.value_pool, sp.start + i, NO_IDX));
+  }.out
+}
+
+/// Returns the output `ValueId` slice of [nid] in `O(arity)`.
+node_output_ids(m: ZirModule, nid: NodeId) -> [ValueId] {
+  sp = get_node_safe(m, nid).outputs;
+  loop i {
+    initial .out: [ValueId] = [];
+    while i < sp.len;
+    out' = out.push(get_int(m.value_pool, sp.start + i, NO_IDX));
+  }.out
+}
+
+/// Returns the producer `NodeId` of [vid], or `NO_IDX` when [vid] is a region parameter.
+value_producer_node(m: ZirModule, vid: ValueId) -> NodeId {
+  match get_value_safe(m, vid).origin { #nodeOutput(nid, _) -> nid, #regionParam(_, _) -> NO_IDX }
+}
+
+/// Returns `#some(k)` when [vid] is defined by `#constVal(#int(k))`, else `#none`.
+int_const_of_value(m: ZirModule, vid: ValueId) -> #none | #some(int) {
+  nid = value_producer_node(m, vid);
+  if nid == NO_IDX { #none } else {
+    match get_node_safe(m, nid).kind {
+      #constVal(cid) -> if cid < 0 || cid >= m.consts.len { #none } else {
+        match m.consts[cid] else #outOfBounds -> #unit { #int(k) -> #some(k), _ -> #none }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns `#some(s)` when [vid] is defined by `#constVal(#str(s))`, else `#none`.
+str_const_of_value(m: ZirModule, vid: ValueId) -> #none | #some(Utf8String) {
+  nid = value_producer_node(m, vid);
+  if nid == NO_IDX { #none } else {
+    match get_node_safe(m, nid).kind {
+      #constVal(cid) -> if cid < 0 || cid >= m.consts.len { #none } else {
+        match m.consts[cid] else #outOfBounds -> #unit { #str(s) -> #some(s), _ -> #none }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Computes `O(V + E)` use counts across all live regions and nodes in [m].
+compute_value_use_counts(m: ZirModule) -> [int] {
+  counts0 = fill_ints(m.values.len, 0);
+  loop ri {
+    initial .counts = counts0;
+    while ri < m.regions.len;
+    reg = get_region_safe(m, ri);
+    c1 = loop ni {
+      initial .c = counts;
+      while ni < reg.nodes.len;
+      sp = get_node_safe(m, get_int(reg.nodes, ni, NO_IDX)).inputs;
+      c' = loop ii {
+        initial .acc = c;
+        while ii < sp.len;
+        vid = get_int(m.value_pool, sp.start + ii, NO_IDX);
+        acc' = if vid >= 0 && vid < acc.len { set_int(acc, vid, get_int(acc, vid, 0) + 1) } else { acc };
+      }.acc;
+    }.c;
+    counts' = loop xi {
+      initial .c = c1;
+      while xi < reg.results.len;
+      vid = get_int(reg.results, xi, NO_IDX);
+      c' = if vid >= 0 && vid < c.len { set_int(c, vid, get_int(c, vid, 0) + 1) } else { c };
+    }.c;
+  }.counts
+}
+
+/// Returns `true` iff function [fid] is marked `@cryptosafe` in [m].
+func_is_cryptosafe(m: ZirModule, fid: FuncId) -> bool {
+  contains_int(m.cryptosafe_funcs, fid)
+}
+
+/// Synthetic fallback `ElseArm` never reached at runtime.
+local arm_zero() -> ElseArm {
+  ElseArm(atom: sym_id(0), handler: NO_IDX)
+}
+
+/// Collects direct child regions owned by node [nd].
+local direct_child_regions(m: ZirModule, nd: Node) -> [RegionId] {
+  empty: [RegionId] = [];
+  match nd.kind {
+    #theta(body) -> [body],
+    #lambda(body, _, _) -> [body],
+    #gamma(sp) -> loop i {
+      initial .out: [RegionId] = [];
+      while i < sp.len;
+      out' = out.push(get_int(m.region_pool, sp.start + i, NO_IDX));
+    }.out,
+    #parBool(_, _, sp) -> loop i {
+      initial .out: [RegionId] = [];
+      while i < sp.len;
+      out' = out.push(get_int(m.region_pool, sp.start + i, NO_IDX));
+    }.out,
+    #parFork(_, _, _, sp) -> loop i {
+      initial .out: [RegionId] = [];
+      while i < sp.len;
+      out' = out.push(get_int(m.region_pool, sp.start + i, NO_IDX));
+    }.out,
+    #dagSchedule(_, sp, _) -> loop i {
+      initial .out: [RegionId] = [];
+      while i < sp.len;
+      out' = out.push(get_int(m.region_pool, sp.start + i, NO_IDX));
+    }.out,
+    #elseHandle(body, arms_sp, def_arm) -> {
+      with_arms = loop i {
+        initial .out = [body];
+        while i < arms_sp.len;
+        idx = arms_sp.start + i;
+        out' = if idx >= 0 && idx < m.else_arm_pool.len {
+          arm = m.else_arm_pool[idx] else #outOfBounds -> arm_zero();
+          out.push(arm.handler)
+        } else { out };
+      }.out;
+      match def_arm { #none -> with_arms, #some(dr) -> with_arms.push(dr) }
+    },
+    _ -> empty,
+  }
+}
+
+/// Iteratively collects all region IDs in the subtree rooted at [root] in `O(R)`.
+collect_region_tree(m: ZirModule, root: RegionId) -> [RegionId] {
+  if root < 0 || root >= m.regions.len { [] } else {
+    loop step {
+      initial .work = [root];
+      initial .idx = 0;
+      while idx < work.len;
+      reg = get_region_safe(m, get_int(work, idx, NO_IDX));
+      work' = loop ni {
+        initial .w = work;
+        while ni < reg.nodes.len;
+        kids = direct_child_regions(m, get_node_safe(m, get_int(reg.nodes, ni, NO_IDX)));
+        w' = loop ki {
+          initial .w2 = w;
+          while ki < kids.len;
+          kr = get_int(kids, ki, NO_IDX);
+          w2' = if kr >= 0 && kr < m.regions.len { w2.push(kr) } else { w2 };
+        }.w2;
+      }.w;
+      idx' = idx + 1;
+    }.work
+  }
+}
+
+/// Returns `true` iff any node in [root]'s subtree is `#portCall`, `#impure`, or `@fuel`-bounded.
+region_has_fuel_or_impure(m: ZirModule, root: RegionId) -> bool {
+  regs = collect_region_tree(m, root);
+  loop ri {
+    initial .bad = false;
+    while ri < regs.len && !bad;
+    reg = get_region_safe(m, get_int(regs, ri, NO_IDX));
+    bad' = loop ni {
+      initial .b = bad;
+      while ni < reg.nodes.len && !b;
+      nid = get_int(reg.nodes, ni, NO_IDX);
+      is_port = match get_node_safe(m, nid).kind { #portCall(_, _) -> true, _ -> false };
+      b' = if is_port { true } else {
+        outs = node_output_ids(m, nid);
+        loop oi {
+          initial .imp = false;
+          while oi < outs.len && !imp;
+          ef = get_fact_safe(m, get_int(outs, oi, NO_IDX));
+          imp' = match ef.purity { #impure -> true, _ -> false }
+            || match ef.cost { #bounded(_, _) -> true, _ -> false }
+            || match ef.ty { #state(_) -> true, _ -> false };
+        }.imp
+      };
+    }.b;
+  }.bad
+}
+
+/// Returns `true` iff any node in [root]'s subtree introduces an `#elseHandle` or `#strFromBytes` boundary.
+region_has_error_boundary(m: ZirModule, root: RegionId) -> bool {
+  regs = collect_region_tree(m, root);
+  loop ri {
+    initial .bad = false;
+    while ri < regs.len && !bad;
+    reg = get_region_safe(m, get_int(regs, ri, NO_IDX));
+    bad' = loop ni {
+      initial .b = bad;
+      while ni < reg.nodes.len && !b;
+      b' = match get_node_safe(m, get_int(reg.nodes, ni, NO_IDX)).kind {
+        #elseHandle(_, _, _) -> true,
+        #prim(#strFromBytes) -> true,
+        _ -> false,
+      };
+    }.b;
+  }.bad
+}
+
+/// Returns `true` iff [vid] escapes [rid] (multi-use, shared alias, region result, or escaping sink).
+value_escapes_region(m: ZirModule, vid: ValueId, rid: RegionId, use_counts: [int]) -> bool {
+  if vid < 0 || vid >= m.values.len { true } else {
+    uc = get_int(use_counts, vid, 0);
+    shared = match get_fact_safe(m, vid).alias { #shared -> true, _ -> false };
+    reg = get_region_safe(m, rid);
+    if uc != SINGLE_USE || shared || contains_int(reg.results, vid) { true } else {
+      loop ni {
+        initial .esc = false;
+        while ni < reg.nodes.len && !esc;
+        nid = get_int(reg.nodes, ni, NO_IDX);
+        if contains_int(node_input_ids(m, nid), vid) {
+          esc' = match get_node_safe(m, nid).kind {
+            #returnNode -> true,
+            #apply(_) -> true,
+            #portCall(_, _) -> true,
+            #lambda(_, _, _) -> true,
+            #prim(#recordMake) -> true,
+            #prim(#tupleMake) -> true,
+            #prim(#arrayMake) -> true,
+            _ -> false,
+          };
+        };
+      }.esc
+    }
+  }
+}
+
+/// Appends one pure single-output `#prim` node to [m] (not yet placed in `region.nodes`).
+append_prim_node(m: ZirModule, rid: RegionId, op: PrimOp, inputs: [ValueId], fact: EdgeFact) -> (
+  ZirModule,
+  NodeId,
+  ValueId,
+) {
+  nid = m.nodes.len;
+  vid = m.values.len;
+  in_start = m.value_pool.len;
+  pool1 = loop i {
+    initial .p = m.value_pool;
+    while i < inputs.len;
+    p' = p.push(get_int(inputs, i, NO_IDX));
+  }.p;
+  out_start = pool1.len;
+  nd = Node(
+    region: rid,
+    kind: #prim(op),
+    inputs: id_span_new(in_start, inputs.len),
+    outputs: id_span_new(out_start, UNARY_ARITY),
+  );
+  vdef = ValueDef(region: rid, origin: #nodeOutput(nid, FIRST_SLOT), name: #none);
+  m2 = m with {
+    nodes = m.nodes.push(nd),
+    node_spans = m.node_spans.push(span_synthetic()),
+    values = m.values.push(vdef),
+    edge_facts = m.edge_facts.push(fact),
+    value_pool = pool1.push(vid),
+  };
+  (m2, nid, vid)
+}
+
+/// Appends one `#constVal(#int(k))` node to [m] (not yet placed in `region.nodes`).
+append_int_const_node(m: ZirModule, rid: RegionId, k: int) -> (ZirModule, NodeId, ValueId) {
+  cid = m.consts.len;
+  nid = m.nodes.len;
+  vid = m.values.len;
+  out_start = m.value_pool.len;
+  nd = Node(
+    region: rid,
+    kind: #constVal(cid),
+    inputs: id_span_new(out_start, 0),
+    outputs: id_span_new(out_start, UNARY_ARITY),
+  );
+  vdef = ValueDef(region: rid, origin: #nodeOutput(nid, FIRST_SLOT), name: #none);
+  m2 = m with {
+    consts = m.consts.push(#int(k)),
+    nodes = m.nodes.push(nd),
+    node_spans = m.node_spans.push(span_synthetic()),
+    values = m.values.push(vdef),
+    edge_facts = m.edge_facts.push(edge_fact_typed(#int)),
+    value_pool = m.value_pool.push(vid),
+  };
+  (m2, nid, vid)
+}
+
+/// Replaces [nid]'s kind and input operand list in-place while preserving its output `ValueId`s.
+rewrite_node_in_place(m: ZirModule, nid: NodeId, new_kind: NodeKind, new_inputs: [ValueId]) -> ZirModule {
+  nd = get_node_safe(m, nid);
+  in_start = m.value_pool.len;
+  pool1 = loop i {
+    initial .p = m.value_pool;
+    while i < new_inputs.len;
+    p' = p.push(get_int(new_inputs, i, NO_IDX));
+  }.p;
+  nd2 = nd with { kind = new_kind, inputs = id_span_new(in_start, new_inputs.len) };
+  nodes2 = if nid >= 0 && nid < m.nodes.len { m.nodes.set(nid, nd2) else #outOfBounds -> [] } else {
+    m.nodes
+  };
+  m with { nodes = nodes2, value_pool = pool1 }
+}

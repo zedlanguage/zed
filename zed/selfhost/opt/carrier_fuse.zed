@@ -1,0 +1,459 @@
+//! UMP-8 Law M5 multi-carrier deforestation pass over RVSDG `ZirModule`.
+//!
+//! Pure-Zed (`SyntaxMode::DotAssign`, `PortCaps = []`) selfhost module implementing:
+//! - Algebraic slice/concat deforestation (`carrier_fuse_rules.apply_algebraic_carrier_laws`).
+//! - Non-escaping producer-consumer hoisting for `Bytes` (`#bytesMake`/`#bytesConcat`), `Utf8String`/Rope
+//!   (`""`/`#add`/`#strFromCodepoint`/`#strSplit`), and `Array`/`Seq` (`#arrayMake`/`#arrayConcat`/
+//!   `#arrayPush`/`#seqMake`/`#seqConcat`) into a single fused `#theta` loop (`0 B` intermediate heap).
+//! - Strictly fail-closed on escaping carriers, `@cryptosafe`, `@fuel`/`#impure`, and UTF-8/bounds error
+//!   boundaries (`#elseHandle`, `#strFromBytes`).
+
+import opt.carrier_fuse_guards.{
+  BINARY_ARITY,
+  CarrierFuseConfig,
+  CarrierFuseResult,
+  CarrierFuseStats,
+  CarrierKind,
+  FIRST_SLOT,
+  NO_IDX,
+  RejectReason,
+  SINGLE_USE,
+  carrier_fuse_default_config,
+  carrier_fuse_empty_stats,
+  compute_value_use_counts,
+  func_is_cryptosafe,
+  get_fact_safe,
+  get_node_safe,
+  get_region_safe,
+  node_input_ids,
+  node_output_ids,
+  region_has_error_boundary,
+  region_has_fuel_or_impure,
+  str_const_of_value,
+  value_escapes_region,
+  value_producer_node,
+};
+
+import opt.carrier_fuse_rules.{
+  apply_algebraic_carrier_laws,
+  carrier_enabled,
+  classify_concat_op,
+  emit_fused_theta_node,
+  replace_value_uses_in_region,
+};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{FuncDef, ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Result slot offset for `#theta` body results (`results[0]` is continue predicate).
+THETA_CARRY_OFFSET = 1;
+
+/// Minimum loop outputs for a valid `#theta` producer or consumer.
+MIN_THETA_OUTS = 1;
+
+/// Matched non-escaping carrier producer (`#theta` builder or `#strSplit` emitter).
+struct CarrierProducer {
+  kind: CarrierKind,
+  prod_nid: NodeId,
+  init_nid: NodeId,
+  body: RegionId,
+  carrier_slot: int,
+  mid_val: ValueId,
+  step_nid: NodeId,
+  is_split: bool,
+}
+
+/// Matched single consumer `#theta` reading a produced carrier without escaping it.
+struct CarrierConsumer { cons_nid: NodeId, body: RegionId, carrier_slot: int, out_val: ValueId }
+
+/// Returns `#some(kind)` when [vid] is an empty carrier initializer (`BytesMake`, `""`, `ArrayMake`,
+/// `SeqMake`).
+local classify_empty_carrier_init(m: ZirModule, vid: ValueId) -> #none | #some(CarrierKind) {
+  nid = value_producer_node(m, vid);
+  if nid == NO_IDX { #none } else {
+    nd = get_node_safe(m, nid);
+    ins = node_input_ids(m, nid);
+    match nd.kind {
+      #prim(#bytesMake) -> if ins.len == 0 then #some(#bytes) else #none,
+      #prim(#arrayMake) -> if ins.len == 0 then #some(#array) else #none,
+      #prim(#seqMake) -> if ins.len == 0 then #some(#seq) else #none,
+      #constVal(_) -> match str_const_of_value(m, vid) {
+        #some(s) -> if s == "" then #some(#str) else #none,
+        #none -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns `true` iff [nid] is a carrier-building step for [kind] taking [carry_param] as operand 0.
+local is_carrier_build_step(m: ZirModule, nid: NodeId, kind: CarrierKind, carry_param: ValueId) -> bool {
+  nd = get_node_safe(m, nid);
+  ins = node_input_ids(m, nid);
+  match nd.kind {
+    #prim(op) -> match kind {
+      #bytes -> match op {
+        #bytesConcat -> ins.len == BINARY_ARITY && get_int(ins, FIRST_SLOT, NO_IDX) == carry_param,
+        _ -> false,
+      },
+      #str -> match op {
+        #strFromCodepoint -> true,
+        _ -> match classify_concat_op(m, nid, op) {
+          #some(#str) -> ins.len == BINARY_ARITY && get_int(ins, FIRST_SLOT, NO_IDX) == carry_param,
+          _ -> false,
+        },
+      },
+      #array -> match op {
+        #arrayConcat -> ins.len == BINARY_ARITY && get_int(ins, FIRST_SLOT, NO_IDX) == carry_param,
+        #arrayPush -> ins.len == BINARY_ARITY && get_int(ins, FIRST_SLOT, NO_IDX) == carry_param,
+        _ -> false,
+      },
+      #seq -> match op {
+        #seqConcat -> ins.len == BINARY_ARITY && get_int(ins, FIRST_SLOT, NO_IDX) == carry_param,
+        _ -> false,
+      },
+    },
+    _ -> false,
+  }
+}
+
+/// Attempts to recognize [nid] as a Law M5 carrier producer (`#theta` accumulator or `#strSplit`).
+local match_carrier_producer(m: ZirModule, nid: NodeId, cfg: CarrierFuseConfig) -> #none
+  | #some(CarrierProducer) {
+  nd = get_node_safe(m, nid);
+  outs = node_output_ids(m, nid);
+  match nd.kind {
+    #prim(#strSplit) -> if cfg.allow_str && outs.len >= MIN_THETA_OUTS {
+      #some(
+        CarrierProducer(
+          kind: #str,
+          prod_nid: nid,
+          init_nid: NO_IDX,
+          body: NO_IDX,
+          carrier_slot: FIRST_SLOT,
+          mid_val: get_int(outs, FIRST_SLOT, NO_IDX),
+          step_nid: nid,
+          is_split: true,
+        ),
+      )
+    } else { #none },
+    #theta(body) -> {
+      t_ins = node_input_ids(m, nid);
+      breg = get_region_safe(m, body);
+      loop slot {
+        initial .found: #none | #some(CarrierProducer) = #none;
+        while slot < t_ins.len && slot < outs.len && found is #none;
+        init_v = get_int(t_ins, slot, NO_IDX);
+        found' = match classify_empty_carrier_init(m, init_v) {
+          #none -> #none,
+          #some(kind) -> if !carrier_enabled(cfg, kind) { #none } else {
+            carry_p = get_int(breg.params, slot, NO_IDX);
+            next_v = get_int(breg.results, slot + THETA_CARRY_OFFSET, NO_IDX);
+            step_nid = value_producer_node(m, next_v);
+            if step_nid != NO_IDX && is_carrier_build_step(m, step_nid, kind, carry_p) {
+              #some(
+                CarrierProducer(
+                  kind:,
+                  prod_nid: nid,
+                  init_nid: value_producer_node(m, init_v),
+                  body:,
+                  carrier_slot: slot,
+                  mid_val: get_int(outs, slot, NO_IDX),
+                  step_nid:,
+                  is_split: false,
+                ),
+              )
+            } else { #none }
+          },
+        };
+      }.found
+    },
+    _ -> #none,
+  }
+}
+
+/// Returns `true` iff [body] reads carrier parameter [param_v] using a valid consumer prim for [kind].
+local body_consumes_carrier(m: ZirModule, body: RegionId, kind: CarrierKind, param_v: ValueId) -> bool {
+  breg = get_region_safe(m, body);
+  loop ni {
+    initial .ok = false;
+    while ni < breg.nodes.len && !ok;
+    nid = get_int(breg.nodes, ni, NO_IDX);
+    ins = node_input_ids(m, nid);
+    if contains_int(ins, param_v) {
+      nd = get_node_safe(m, nid);
+      ok' = match nd.kind {
+        #prim(op) -> match kind {
+          #bytes -> match op { #bytesGet -> true, #bytesLen -> true, #bytesSlice -> true, _ -> false },
+          #str -> match op {
+            #strCharAt -> true,
+            #strByteAt -> true,
+            #strLen -> true,
+            #strByteLen -> true,
+            #strSlice -> true,
+            #arrayGet -> true,
+            #arrayLen -> true,
+            _ -> false,
+          },
+          #array -> match op { #arrayGet -> true, #arrayLen -> true, #arraySlice -> true, _ -> false },
+          #seq -> match op {
+            #seqSlice -> true,
+            #seqRangeSummary -> true,
+            #seqOrderedValues -> true,
+            #arrayGet -> true,
+            _ -> false,
+          },
+        },
+        _ -> false,
+      };
+    };
+  }.ok
+}
+
+/// Finds the unique consumer `#theta` in [rid] reading [prod.mid_val], or `#none`.
+local find_carrier_consumer(m: ZirModule, rid: RegionId, prod: CarrierProducer) -> #none
+  | #some(CarrierConsumer) {
+  reg = get_region_safe(m, rid);
+  loop ni {
+    initial .found: #none | #some(CarrierConsumer) = #none;
+    while ni < reg.nodes.len && found is #none;
+    nid = get_int(reg.nodes, ni, NO_IDX);
+    if nid != prod.prod_nid {
+      nd = get_node_safe(m, nid);
+      found' = match nd.kind {
+        #theta(body) -> {
+          t_ins = node_input_ids(m, nid);
+          outs = node_output_ids(m, nid);
+          breg = get_region_safe(m, body);
+          loop slot {
+            initial .c: #none | #some(CarrierConsumer) = #none;
+            while slot < t_ins.len && c is #none;
+            if get_int(t_ins, slot, NO_IDX) == prod.mid_val {
+              p_v = get_int(breg.params, slot, NO_IDX);
+              if outs.len >= MIN_THETA_OUTS && body_consumes_carrier(m, body, prod.kind, p_v) {
+                out_v = get_int(outs, FIRST_SLOT, NO_IDX);
+                c' = #some(CarrierConsumer(cons_nid: nid, body:, carrier_slot: slot, out_val: out_v));
+              };
+            };
+          }.c
+        },
+        _ -> #none,
+      };
+    };
+  }.found
+}
+
+/// Checks soundness guards on a `(prod, cons)` pair: escape, `@fuel`/`#impure`, and error boundaries.
+local check_pair_soundness(
+  m: ZirModule,
+  rid: RegionId,
+  prod: CarrierProducer,
+  cons: CarrierConsumer,
+  use_counts: [int],
+) -> RejectReason {
+  if value_escapes_region(m, prod.mid_val, rid, use_counts) { #escapes } else if prod.body != NO_IDX
+    && region_has_fuel_or_impure(m, prod.body)
+    || region_has_fuel_or_impure(m, cons.body) { #fuelOrImpure } else if prod.body != NO_IDX
+    && region_has_error_boundary(m, prod.body)
+    || region_has_error_boundary(m, cons.body) { #errorBoundary } else { #none }
+}
+
+/// Filters dead node IDs out of [nodes] while inserting [fused_nid] at the consumer's original position.
+local splice_fused_theta_in_region(
+  nodes: [NodeId],
+  prod_nid: NodeId,
+  init_nid: NodeId,
+  cons_nid: NodeId,
+  fused_nid: NodeId,
+  drop_init: bool,
+) -> [NodeId] {
+  loop i {
+    initial .out: [NodeId] = [];
+    while i < nodes.len;
+    nid = get_int(nodes, i, NO_IDX);
+    out' = if nid == prod_nid { out } else if drop_init && nid == init_nid { out } else if nid == cons_nid {
+      out.push(fused_nid)
+    } else { out.push(nid) };
+  }.out
+}
+
+/// Fuses non-escaping `(prod, cons)` into ONE allocation-less `#theta` loop in [rid] (`0 B` intermediate
+/// heap).
+local fuse_producer_consumer_theta(
+  m: ZirModule,
+  rid: RegionId,
+  prod: CarrierProducer,
+  cons: CarrierConsumer,
+  use_counts: [int],
+) -> ZirModule {
+  p_ins = node_input_ids(m, prod.prod_nid);
+  c_ins = node_input_ids(m, cons.cons_nid);
+  fused_ins = loop i {
+    initial .acc: [ValueId] = [];
+    while i < p_ins.len;
+    acc' = if !prod.is_split && i == prod.carrier_slot { acc } else { acc.push(get_int(p_ins, i, NO_IDX)) };
+  }.acc;
+  fused_ins2 = loop j {
+    initial .acc = fused_ins;
+    while j < c_ins.len;
+    acc' = if j == cons.carrier_slot { acc } else { acc.push(get_int(c_ins, j, NO_IDX)) };
+  }.acc;
+  (m1, fused_nid, out_vid) = emit_fused_theta_node(m, rid, fused_ins2, get_fact_safe(m, cons.out_val));
+  m2 = replace_value_uses_in_region(m1, rid, cons.out_val, out_vid);
+  init_v = if prod.init_nid != NO_IDX {
+    get_int(node_output_ids(m2, prod.init_nid), FIRST_SLOT, NO_IDX)
+  } else { NO_IDX };
+  drop_init = init_v != NO_IDX && get_int(use_counts, init_v, 0) <= SINGLE_USE;
+  reg2 = get_region_safe(m2, rid);
+  new_nodes = splice_fused_theta_in_region(
+    reg2.nodes,
+    prod.prod_nid,
+    prod.init_nid,
+    cons.cons_nid,
+    fused_nid,
+    drop_init,
+  );
+  regs3 = if rid >= 0 && rid < m2.regions.len {
+    m2.regions.set(rid, reg2 with { nodes = new_nodes }) else #outOfBounds -> []
+  } else { m2.regions };
+  m2 with { regions = regs3 }
+}
+
+/// Runs one pass of Law M5 producer-consumer carrier hoisting over region [rid].
+local hoist_carrier_producers_in_region(
+  m: ZirModule,
+  rid: RegionId,
+  cfg: CarrierFuseConfig,
+  stats: CarrierFuseStats,
+) -> CarrierFuseResult {
+  if region_has_fuel_or_impure(m, rid) {
+    CarrierFuseResult(
+      module: m,
+      stats: stats with { rejected_fuel = stats.rejected_fuel + 1 },
+      changed: false,
+      last_reject: #fuelOrImpure,
+    )
+  } else {
+    use_counts = compute_value_use_counts(m);
+    reg = get_region_safe(m, rid);
+    orig_nodes = reg.nodes;
+    res = loop i {
+      initial .cur_m = m;
+      initial .cur_st = stats;
+      initial .did = false;
+      initial .rej: RejectReason = #none;
+      while i < orig_nodes.len && !did;
+      nid = get_int(orig_nodes, i, NO_IDX);
+      (next_m, next_st, next_did, next_rej) = match match_carrier_producer(cur_m, nid, cfg) {
+        #none -> (cur_m, cur_st, did, rej),
+        #some(prod) -> match find_carrier_consumer(cur_m, rid, prod) {
+          #none -> (cur_m, cur_st, did, rej),
+          #some(cons) -> {
+            gate = check_pair_soundness(cur_m, rid, prod, cons, use_counts);
+            if gate == #none {
+              (
+                fuse_producer_consumer_theta(cur_m, rid, prod, cons, use_counts),
+                cur_st with {
+                  loops_fused = cur_st.loops_fused + 1,
+                  intermediates_eliminated = cur_st.intermediates_eliminated + 1,
+                },
+                true,
+                rej,
+              )
+            } else {
+              nxt_st = match gate {
+                #escapes -> cur_st with { rejected_escape = cur_st.rejected_escape + 1 },
+                #fuelOrImpure -> cur_st with { rejected_fuel = cur_st.rejected_fuel + 1 },
+                #errorBoundary -> cur_st with {
+                  rejected_error_boundary = cur_st.rejected_error_boundary + 1,
+                },
+                _ -> cur_st,
+              };
+              (cur_m, nxt_st, did, gate)
+            }
+          },
+        },
+      };
+      cur_m' = next_m;
+      cur_st' = next_st;
+      did' = next_did;
+      rej' = next_rej;
+    };
+    CarrierFuseResult(module: res.cur_m, stats: res.cur_st, changed: res.did, last_reject: res.rej)
+  }
+}
+
+/// Runs Law M5 algebraic deforestation and producer-consumer carrier hoisting on function [fid].
+local carrier_fuse_func(
+  m: ZirModule,
+  fid: FuncId,
+  cfg: CarrierFuseConfig,
+  stats: CarrierFuseStats,
+) -> CarrierFuseResult {
+  if func_is_cryptosafe(m, fid) {
+    CarrierFuseResult(
+      module: m,
+      stats: stats with { rejected_cryptosafe = stats.rejected_cryptosafe + 1 },
+      changed: false,
+      last_reject: #cryptosafe,
+    )
+  } else if fid < 0 || fid >= m.funcs.len {
+    CarrierFuseResult(module: m, stats:, changed: false, last_reject: #unsupported)
+  } else {
+    fdef = m.funcs[fid] else #outOfBounds -> fdef_zero();
+    rid = fdef.body;
+    res = loop round {
+      initial .cur_m = m;
+      initial .cur_st = stats;
+      initial .any_changed = false;
+      initial .keep_going = true;
+      initial .rej: RejectReason = #none;
+      while round < cfg.max_rounds && keep_going;
+      r1 = apply_algebraic_carrier_laws(cur_m, rid, cfg, cur_st);
+      r2 = hoist_carrier_producers_in_region(r1.module, rid, cfg, r1.stats);
+      round_hit = r1.changed || r2.changed;
+      cur_m' = r2.module;
+      cur_st' = r2.stats;
+      any_changed' = any_changed || round_hit;
+      keep_going' = round_hit;
+      rej' = if r2.last_reject != #none { r2.last_reject } else if r1.last_reject != #none {
+        r1.last_reject
+      } else { rej };
+    };
+    CarrierFuseResult(module: res.cur_m, stats: res.cur_st, changed: res.any_changed, last_reject: res.rej)
+  }
+}
+
+/// Synthetic fallback `FuncDef` never reached at runtime.
+local fdef_zero() -> FuncDef {
+  FuncDef(name: sym_id(0), body: NO_IDX, exported: false, span: span_synthetic())
+}
+
+/// Runs UMP-8 Law M5 multi-carrier deforestation across all functions in [m].
+carrier_fuse_module(m: ZirModule, cfg: CarrierFuseConfig) -> CarrierFuseResult {
+  res = loop fi {
+    initial .cur_m = m;
+    initial .cur_st = carrier_fuse_empty_stats();
+    initial .any_changed = false;
+    initial .rej: RejectReason = #none;
+    while fi < cur_m.funcs.len;
+    r = carrier_fuse_func(cur_m, fi, cfg, cur_st);
+    cur_m' = r.module;
+    cur_st' = r.stats;
+    any_changed' = any_changed || r.changed;
+    rej' = if r.last_reject != #none then r.last_reject else rej;
+  };
+  CarrierFuseResult(module: res.cur_m, stats: res.cur_st, changed: res.any_changed, last_reject: res.rej)
+}
+
+/// Runs Law M5 carrier deforestation with default settings (`carrier_fuse_default_config`).
+carrier_fuse_module_default(m: ZirModule) -> CarrierFuseResult {
+  carrier_fuse_module(m, carrier_fuse_default_config())
+}

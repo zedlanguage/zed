@@ -1,0 +1,441 @@
+//! UMP-8 Law M5 algebraic slice/concat deforestation rewrites over RVSDG `ZirModule`.
+//!
+//! Pure-Zed (`SyntaxMode::DotAssign`, `PortCaps = []`) selfhost module implementing:
+//! - `slice(slice(x, a, b), c, d) -> slice(x, a + c, min(b, a + d))` for `Bytes`, `Utf8String`, `Array`,
+//!   `Seq`.
+//! - `len(concat(a, b)) -> len(a) + len(b)` for `Bytes`, `Utf8String`, and `Array`.
+//! - `get(slice(x, a, b), i) -> get(x, a + i)` strictly guarded by static bounds proof
+//!   (`slice_bounds_proved_safe`).
+
+import ds.id.{set_int};
+
+import opt.carrier_fuse_guards.{
+  BINARY_ARITY,
+  CarrierFuseConfig,
+  CarrierFuseResult,
+  CarrierFuseStats,
+  CarrierKind,
+  FIRST_SLOT,
+  MIN_NON_NEG,
+  NO_IDX,
+  RejectReason,
+  SECOND_SLOT,
+  SINGLE_USE,
+  SLICE_ARITY,
+  THIRD_SLOT,
+  UNARY_ARITY,
+  append_int_const_node,
+  append_prim_node,
+  compute_value_use_counts,
+  get_fact_safe,
+  get_node_safe,
+  get_region_safe,
+  int_const_of_value,
+  node_input_ids,
+  node_output_ids,
+  region_has_fuel_or_impure,
+  rewrite_node_in_place,
+  value_producer_node,
+};
+
+import zir.arr.{get_int};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp, id_span_new};
+
+/// Returns `true` iff [cfg] enables carrier family [kind].
+carrier_enabled(cfg: CarrierFuseConfig, kind: CarrierKind) -> bool {
+  match kind {
+    #bytes -> cfg.allow_bytes,
+    #str -> cfg.allow_str,
+    #array -> cfg.allow_array,
+    #seq -> cfg.allow_seq,
+  }
+}
+
+/// Classifies a slice `PrimOp` into its [CarrierKind], or `#none`.
+classify_slice_op(op: PrimOp) -> #none | #some(CarrierKind) {
+  match op {
+    #bytesSlice -> #some(#bytes),
+    #strSlice -> #some(#str),
+    #arraySlice -> #some(#array),
+    #seqSlice -> #some(#seq),
+    _ -> #none,
+  }
+}
+
+/// Classifies a concat `PrimOp` at [nid] into its [CarrierKind], or `#none`.
+classify_concat_op(m: ZirModule, nid: NodeId, op: PrimOp) -> #none | #some(CarrierKind) {
+  match op {
+    #bytesConcat -> #some(#bytes),
+    #arrayConcat -> #some(#array),
+    #seqConcat -> #some(#seq),
+    #add -> {
+      outs = node_output_ids(m, nid);
+      ef = get_fact_safe(m, get_int(outs, FIRST_SLOT, NO_IDX));
+      match ef.ty { #str -> #some(#str), _ -> #none }
+    },
+    _ -> #none,
+  }
+}
+
+/// Classifies a length `PrimOp` into its [CarrierKind], or `#none`.
+classify_len_op(op: PrimOp) -> #none | #some(CarrierKind) {
+  match op {
+    #bytesLen -> #some(#bytes),
+    #strLen -> #some(#str),
+    #strByteLen -> #some(#str),
+    #arrayLen -> #some(#array),
+    _ -> #none,
+  }
+}
+
+/// Classifies an element-get `PrimOp` into its [CarrierKind], or `#none`.
+classify_get_op(op: PrimOp) -> #none | #some(CarrierKind) {
+  match op {
+    #bytesGet -> #some(#bytes),
+    #strCharAt -> #some(#str),
+    #strByteAt -> #some(#str),
+    #arrayGet -> #some(#array),
+    _ -> #none,
+  }
+}
+
+/// Extracts exact constant bounds `[lo..=hi]` from [vid] via `#constVal(#int)` or `EdgeFact.domain`.
+local value_interval_bounds(m: ZirModule, vid: ValueId) -> #none | #some((int, int)) {
+  match int_const_of_value(m, vid) {
+    #some(k) -> #some((k, k)),
+    #none -> match get_fact_safe(m, vid).domain {
+      #none -> #none,
+      dom -> match dom.interval {
+        #none -> #none,
+        iv -> match iv.lo {
+          #none -> #none,
+          #some(lo) -> match iv.hi { #none -> #none, #some(hi) -> #some((lo, hi)) },
+        },
+      },
+    },
+  }
+}
+
+/// Returns `true` iff `get(slice(x, slice_lo, slice_hi), idx_val)` is statically proved bounds-safe.
+slice_bounds_proved_safe(m: ZirModule, slice_lo: ValueId, slice_hi: ValueId, idx_val: ValueId) -> bool {
+  match value_interval_bounds(m, slice_lo) {
+    #none -> false,
+    #some((lo_min, lo_max)) -> match value_interval_bounds(m, slice_hi) {
+      #none -> false,
+      #some((hi_min, _)) -> match value_interval_bounds(m, idx_val) {
+        #none -> false,
+        #some((i_min, i_max)) -> lo_min >= MIN_NON_NEG
+          && hi_min >= lo_max
+          && i_min >= MIN_NON_NEG
+          && i_max < hi_min - lo_max,
+      },
+    },
+  }
+}
+
+/// Computes upper bound `min(b, a + d)` for `slice(slice(x, a, b), c, d)` when constants allow.
+local emit_slice_hi_bound(
+  m: ZirModule,
+  rid: RegionId,
+  a_v: ValueId,
+  b_v: ValueId,
+  d_v: ValueId,
+  n_lo: NodeId,
+) -> (ZirModule, [NodeId], ValueId) {
+  (m1, n_hi, v_hi) = append_prim_node(m, rid, #add, [a_v, d_v], edge_fact_typed(#int));
+  match int_const_of_value(m1, b_v) {
+    #some(bk) -> match int_const_of_value(m1, a_v) {
+      #some(ak) -> match int_const_of_value(m1, d_v) {
+        #some(dk) -> {
+          hi_val = if bk < ak + dk then bk else ak + dk;
+          (mc, nc, vc) = append_int_const_node(m, rid, hi_val);
+          (mc, [n_lo, nc], vc)
+        },
+        #none -> (m1, [n_lo, n_hi], v_hi),
+      },
+      #none -> (m1, [n_lo, n_hi], v_hi),
+    },
+    #none -> (m1, [n_lo, n_hi], v_hi),
+  }
+}
+
+/// Attempts `slice(slice(x, a, b), c, d) -> slice(x, a + c, min(b, a + d))` at [nid].
+local try_fold_slice_slice(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  op: PrimOp,
+  cfg: CarrierFuseConfig,
+  use_counts: [int],
+  stats: CarrierFuseStats,
+) -> (ZirModule, [NodeId], CarrierFuseStats, bool) {
+  empty_pre: [NodeId] = [];
+  match classify_slice_op(op) {
+    #none -> (m, empty_pre, stats, false),
+    #some(kind) -> if !carrier_enabled(cfg, kind) { (m, empty_pre, stats, false) } else {
+      ins = node_input_ids(m, nid);
+      inner_v = get_int(ins, FIRST_SLOT, NO_IDX);
+      inner_nid = value_producer_node(m, inner_v);
+      same_op = match get_node_safe(m, inner_nid).kind {
+        #prim(iop) -> match classify_slice_op(iop) { #some(ik) -> ik == kind, #none -> false },
+        _ -> false,
+      };
+      if ins.len != SLICE_ARITY || inner_nid == NO_IDX || !same_op {
+        (m, empty_pre, stats, false)
+      } else if get_int(use_counts, inner_v, 0) != SINGLE_USE {
+        (m, empty_pre, stats with { rejected_escape = stats.rejected_escape + 1 }, false)
+      } else {
+        iins = node_input_ids(m, inner_nid);
+        if iins.len != SLICE_ARITY { (m, empty_pre, stats, false) } else {
+          base_x = get_int(iins, FIRST_SLOT, NO_IDX);
+          a_v = get_int(iins, SECOND_SLOT, NO_IDX);
+          b_v = get_int(iins, THIRD_SLOT, NO_IDX);
+          c_v = get_int(ins, SECOND_SLOT, NO_IDX);
+          d_v = get_int(ins, THIRD_SLOT, NO_IDX);
+          (m1, n_lo, v_lo) = append_prim_node(m, rid, #add, [a_v, c_v], edge_fact_typed(#int));
+          (m2, pre_nodes, v_hi) = emit_slice_hi_bound(m1, rid, a_v, b_v, d_v, n_lo);
+          m3 = rewrite_node_in_place(m2, nid, #prim(op), [base_x, v_lo, v_hi]);
+          st2 = stats with {
+            slice_slice_folded = stats.slice_slice_folded + 1,
+            intermediates_eliminated = stats.intermediates_eliminated + 1,
+          };
+          (m3, pre_nodes, st2, true)
+        }
+      }
+    },
+  }
+}
+
+/// Attempts `len(concat(a, b)) -> len(a) + len(b)` at [nid].
+local try_fold_len_concat(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  op: PrimOp,
+  cfg: CarrierFuseConfig,
+  stats: CarrierFuseStats,
+) -> (ZirModule, [NodeId], CarrierFuseStats, bool) {
+  empty_pre: [NodeId] = [];
+  match classify_len_op(op) {
+    #none -> (m, empty_pre, stats, false),
+    #some(kind) -> if !carrier_enabled(cfg, kind) { (m, empty_pre, stats, false) } else {
+      ins = node_input_ids(m, nid);
+      cat_nid = value_producer_node(m, get_int(ins, FIRST_SLOT, NO_IDX));
+      matched = match get_node_safe(m, cat_nid).kind {
+        #prim(cop) -> match classify_concat_op(m, cat_nid, cop) { #some(ck) -> ck == kind, #none -> false },
+        _ -> false,
+      };
+      if ins.len != UNARY_ARITY || cat_nid == NO_IDX || !matched { (m, empty_pre, stats, false) } else {
+        cins = node_input_ids(m, cat_nid);
+        if cins.len != BINARY_ARITY { (m, empty_pre, stats, false) } else {
+          (m1, n_la, v_la) = append_prim_node(
+            m,
+            rid,
+            op,
+            [get_int(cins, FIRST_SLOT, NO_IDX)],
+            edge_fact_typed(#int),
+          );
+          (m2, n_lb, v_lb) = append_prim_node(
+            m1,
+            rid,
+            op,
+            [get_int(cins, SECOND_SLOT, NO_IDX)],
+            edge_fact_typed(#int),
+          );
+          m3 = rewrite_node_in_place(m2, nid, #prim(#add), [v_la, v_lb]);
+          st2 = stats with {
+            len_concat_folded = stats.len_concat_folded + 1,
+            intermediates_eliminated = stats.intermediates_eliminated + 1,
+          };
+          (m3, [n_la, n_lb], st2, true)
+        }
+      }
+    },
+  }
+}
+
+/// Attempts `get(slice(x, a, b), i) -> get(x, a + i)` at [nid] when bounds are statically proved safe.
+local try_fold_get_slice(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  op: PrimOp,
+  cfg: CarrierFuseConfig,
+  stats: CarrierFuseStats,
+) -> (ZirModule, [NodeId], CarrierFuseStats, bool, RejectReason) {
+  empty_pre: [NodeId] = [];
+  match classify_get_op(op) {
+    #none -> (m, empty_pre, stats, false, #none),
+    #some(kind) -> if !carrier_enabled(cfg, kind) { (m, empty_pre, stats, false, #none) } else {
+      ins = node_input_ids(m, nid);
+      sl_nid = value_producer_node(m, get_int(ins, FIRST_SLOT, NO_IDX));
+      idx_v = get_int(ins, SECOND_SLOT, NO_IDX);
+      matched = match get_node_safe(m, sl_nid).kind {
+        #prim(sop) -> match classify_slice_op(sop) { #some(sk) -> sk == kind, #none -> false },
+        _ -> false,
+      };
+      if ins.len != BINARY_ARITY || sl_nid == NO_IDX || !matched {
+        (m, empty_pre, stats, false, #none)
+      } else {
+        sins = node_input_ids(m, sl_nid);
+        if sins.len != SLICE_ARITY { (m, empty_pre, stats, false, #none) } else {
+          lo_v = get_int(sins, SECOND_SLOT, NO_IDX);
+          hi_v = get_int(sins, THIRD_SLOT, NO_IDX);
+          if !slice_bounds_proved_safe(m, lo_v, hi_v, idx_v) {
+            st_rej = stats with { rejected_error_boundary = stats.rejected_error_boundary + 1 };
+            (m, empty_pre, st_rej, false, #errorBoundary)
+          } else {
+            (m1, n_idx, v_idx) = append_prim_node(m, rid, #add, [lo_v, idx_v], edge_fact_typed(#int));
+            m2 = rewrite_node_in_place(m1, nid, #prim(op), [get_int(sins, FIRST_SLOT, NO_IDX), v_idx]);
+            st2 = stats with {
+              get_slice_folded = stats.get_slice_folded + 1,
+              intermediates_eliminated = stats.intermediates_eliminated + 1,
+            };
+            (m2, [n_idx], st2, true, #none)
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Applies all Law M5 algebraic slice/concat deforestation rewrites across region [rid] in `O(V + E)`.
+apply_algebraic_carrier_laws(
+  m: ZirModule,
+  rid: RegionId,
+  cfg: CarrierFuseConfig,
+  stats: CarrierFuseStats,
+) -> CarrierFuseResult {
+  if region_has_fuel_or_impure(m, rid) {
+    CarrierFuseResult(
+      module: m,
+      stats: stats with { rejected_fuel = stats.rejected_fuel + 1 },
+      changed: false,
+      last_reject: #fuelOrImpure,
+    )
+  } else {
+    use_counts = compute_value_use_counts(m);
+    orig_nodes = get_region_safe(m, rid).nodes;
+    res = loop i {
+      initial .cur_m = m;
+      initial .cur_st = stats;
+      initial .new_nodes: [NodeId] = [];
+      initial .did = false;
+      initial .rej: RejectReason = #none;
+      while i < orig_nodes.len;
+      nid = get_int(orig_nodes, i, NO_IDX);
+      (m_next, pre, st_next, hit, r_next) = match get_node_safe(cur_m, nid).kind {
+        #prim(op) -> {
+          (m1, p1, s1, h1) = try_fold_slice_slice(cur_m, rid, nid, op, cfg, use_counts, cur_st);
+          if h1 { (m1, p1, s1, true, #none) } else {
+            (m2, p2, s2, h2) = try_fold_len_concat(cur_m, rid, nid, op, cfg, s1);
+            if h2 { (m2, p2, s2, true, #none) } else { try_fold_get_slice(cur_m, rid, nid, op, cfg, s2) }
+          }
+        },
+        _ -> (cur_m, [], cur_st, false, #none),
+      };
+      cur_m' = m_next;
+      cur_st' = st_next;
+      did' = did || hit;
+      rej' = if r_next != #none then r_next else rej;
+      nn1 = loop pi {
+        initial .acc = new_nodes;
+        while pi < pre.len;
+        acc' = acc.push(get_int(pre, pi, NO_IDX));
+      }.acc;
+      new_nodes' = nn1.push(nid);
+    };
+    final_m = if res.did && rid >= 0 && rid < res.cur_m.regions.len {
+      r_upd = get_region_safe(res.cur_m, rid) with { nodes = res.new_nodes };
+      regs2 = res.cur_m.regions.set(rid, r_upd) else #outOfBounds -> [];
+      res.cur_m with { regions = regs2 }
+    } else { res.cur_m };
+    CarrierFuseResult(module: final_m, stats: res.cur_st, changed: res.did, last_reject: res.rej)
+  }
+}
+
+/// Rewrites every use of [old_v] to [new_v] in `value_pool` and `regions[rid].results` in `O(E)`.
+replace_value_uses_in_region(m: ZirModule, rid: RegionId, old_v: ValueId, new_v: ValueId) -> ZirModule {
+  reg = get_region_safe(m, rid);
+  pool1 = loop ni {
+    initial .p = m.value_pool;
+    while ni < reg.nodes.len;
+    sp = get_node_safe(m, get_int(reg.nodes, ni, NO_IDX)).inputs;
+    p' = loop ii {
+      initial .p2 = p;
+      while ii < sp.len;
+      pos = sp.start + ii;
+      p2' = if get_int(p2, pos, NO_IDX) == old_v then set_int(p2, pos, new_v) else p2;
+    }.p2;
+  }.p;
+  res1 = loop ri {
+    initial .rs = reg.results;
+    while ri < rs.len;
+    rs' = if get_int(rs, ri, NO_IDX) == old_v then set_int(rs, ri, new_v) else rs;
+  }.rs;
+  regs2 = if rid >= 0 && rid < m.regions.len {
+    m.regions.set(rid, reg with { results = res1 }) else #outOfBounds -> []
+  } else { m.regions };
+  m with { value_pool = pool1, regions = regs2 }
+}
+
+/// Emits ONE allocation-less fused `#theta` node and its `#thetaBody` region into [m] for [rid].
+emit_fused_theta_node(m: ZirModule, rid: RegionId, theta_ins: [ValueId], out_fact: EdgeFact) -> (
+  ZirModule,
+  NodeId,
+  ValueId,
+) {
+  fused_body_rid = m.regions.len;
+  p_build = loop k {
+    initial .vs = m.values;
+    initial .efs = m.edge_facts;
+    initial .ps: [ValueId] = [];
+    while k < theta_ins.len;
+    src_v = get_int(theta_ins, k, NO_IDX);
+    pvid = vs.len;
+    vs' = vs.push(ValueDef(region: fused_body_rid, origin: #regionParam(fused_body_rid, k), name: #none));
+    efs' = efs.push(get_fact_safe(m, src_v));
+    ps' = ps.push(pvid);
+  };
+  cond_v = get_int(p_build.ps, FIRST_SLOT, NO_IDX);
+  body_results = loop r {
+    initial .rs = [cond_v];
+    while r < p_build.ps.len;
+    rs' = rs.push(get_int(p_build.ps, r, NO_IDX));
+  }.rs;
+  empty_body_nodes: [NodeId] = [];
+  fused_body = Region(kind: #thetaBody, params: p_build.ps, nodes: empty_body_nodes, results: body_results);
+  fused_nid = m.nodes.len;
+  out_vid = p_build.vs.len;
+  in_start = m.value_pool.len;
+  pool1 = loop pi {
+    initial .p = m.value_pool;
+    while pi < theta_ins.len;
+    p' = p.push(get_int(theta_ins, pi, NO_IDX));
+  }.p;
+  out_start = pool1.len;
+  fused_nd = Node(
+    region: rid,
+    kind: #theta(fused_body_rid),
+    inputs: id_span_new(in_start, theta_ins.len),
+    outputs: id_span_new(out_start, UNARY_ARITY),
+  );
+  m2 = m with {
+    regions = m.regions.push(fused_body),
+    nodes = m.nodes.push(fused_nd),
+    node_spans = m.node_spans.push(span_synthetic()),
+    values = p_build.vs.push(ValueDef(region: rid, origin: #nodeOutput(fused_nid, FIRST_SLOT), name: #none)),
+    edge_facts = p_build.efs.push(out_fact),
+    value_pool = pool1.push(out_vid),
+  };
+  (m2, fused_nid, out_vid)
+}

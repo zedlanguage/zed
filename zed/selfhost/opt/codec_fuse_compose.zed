@@ -1,0 +1,391 @@
+//! UMP-8 Law M6 codec stage-graph recognition, DAG/soundness validation, and structured-record SROA analysis.
+//!
+//! Pure-Zed (`SyntaxMode::DotAssign`, `PortCaps = []`) selfhost module implementing:
+//! - `O(V + E)` stage-graph recognition for 1-to-N emitter stages and N-to-1 stateful decoder stages.
+//! - Direct structured-record field extraction (`#recordMake` -> `#recordGet`) for SROA scalarization.
+//! - Strictly fail-closed cycle, escape, `@fuel`/`#impure`, and error-reordering verification.
+
+import ds.id.{fill_ints, set_int};
+
+import opt.carrier_fuse_guards.{
+  FIRST_SLOT,
+  NO_IDX,
+  RejectReason,
+  SECOND_SLOT,
+  THIRD_SLOT,
+  compute_value_use_counts,
+  get_node_safe,
+  get_region_safe,
+  node_input_ids,
+  node_output_ids,
+  region_has_error_boundary,
+  region_has_fuel_or_impure,
+  str_const_of_value,
+  value_escapes_region,
+};
+
+import opt.codec_fuse_types.{
+  CODEC_APPLY_ARITY,
+  CodecChain,
+  CodecEdge,
+  CodecFuseConfig,
+  CodecFuseStats,
+  CodecStageKind,
+  CodecStageNode,
+  MIN_CHAIN_STAGES,
+  ONE_STATE_SLOT,
+  StageGraphScan,
+  classify_codec_tag,
+  codec_stage_arity,
+  codec_stage_emits_record_kind,
+  codec_stage_state_slots,
+  get_stage_safe,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// DFS visit-color constants for `O(S)` cycle detection.
+VISIT_UNSEEN = 0;
+
+VISIT_ACTIVE = 1;
+
+VISIT_DONE = 2;
+
+/// Scans [body] for a `#prim(#recordMake)` node and returns `(record_nid, field_value_ids)`.
+local scan_body_record_emitter(m: ZirModule, body: RegionId) -> (NodeId, [ValueId]) {
+  empty_fs: [ValueId] = [];
+  if body == NO_IDX { (NO_IDX, empty_fs) } else {
+    breg = get_region_safe(m, body);
+    res = loop ni {
+      initial .fnid = NO_IDX;
+      initial .ffs = empty_fs;
+      while ni < breg.nodes.len && fnid == NO_IDX;
+      nid = get_int(breg.nodes, ni, NO_IDX);
+      nd = get_node_safe(m, nid);
+      (next_fnid, next_ffs) = match nd.kind {
+        #prim(#recordMake) -> (nid, node_input_ids(m, nid)),
+        _ -> (fnid, ffs),
+      };
+      fnid' = next_fnid;
+      ffs' = next_ffs;
+    };
+    (res.fnid, res.ffs)
+  }
+}
+
+/// Inspects a `#theta(body)` node for a canonical codec tag string or structural record/fold signature.
+local classify_theta_codec_kind(m: ZirModule, body: RegionId) -> #none | #some(CodecStageKind) {
+  breg = get_region_safe(m, body);
+  // First check explicit `#constVal(#str(tag))` codec stage markers inside `body`.
+  tagged = loop ni {
+    initial .hit: #none | #some(CodecStageKind) = #none;
+    while ni < breg.nodes.len && hit is #none;
+    nid = get_int(breg.nodes, ni, NO_IDX);
+    outs = node_output_ids(m, nid);
+    out0 = get_int(outs, FIRST_SLOT, NO_IDX);
+    hit' = match str_const_of_value(m, out0) { #some(s) -> classify_codec_tag(s), #none -> #none };
+  }.hit;
+  match tagged {
+    #some(k) -> #some(k),
+    #none -> {
+      // Fall back to structural detection of `#recordMake` emitters and `#recordGet` sinks.
+      loop ni {
+        initial .hit: #none | #some(CodecStageKind) = #none;
+        while ni < breg.nodes.len && hit is #none;
+        nd = get_node_safe(m, get_int(breg.nodes, ni, NO_IDX));
+        hit' = match nd.kind {
+          #prim(#recordMake) -> #some(#tlvParse),
+          #prim(#recordGet(_)) -> #some(#recordFoldSink),
+          _ -> #none,
+        };
+      }.hit
+    },
+  }
+}
+
+/// Recognizes a `#prim(#codecApply)` stage node at [nid], or returns `#none`.
+local recognize_codec_apply_stage(
+  m: ZirModule,
+  nid: NodeId,
+  stage_id: int,
+  ins: [ValueId],
+  out0: ValueId,
+) -> #none | #some(CodecStageNode) {
+  empty_fs: [ValueId] = [];
+  if ins.len < CODEC_APPLY_ARITY { #none } else {
+    tag_v = get_int(ins, FIRST_SLOT, NO_IDX);
+    data_v = get_int(ins, SECOND_SLOT, NO_IDX);
+    flags_v = get_int(ins, THIRD_SLOT, NO_IDX);
+    fallible = match str_const_of_value(m, flags_v) { #some(fl) -> fl == "fallible", #none -> false };
+    match str_const_of_value(m, tag_v) {
+      #none -> #none,
+      #some(tag) -> match classify_codec_tag(tag) {
+        #none -> #none,
+        #some(kind) -> #some(
+          CodecStageNode(
+            stage_id:,
+            nid:,
+            body: NO_IDX,
+            kind:,
+            arity: codec_stage_arity(kind),
+            in_val: data_v,
+            out_val: out0,
+            state_slots: codec_stage_state_slots(kind),
+            emits_record: codec_stage_emits_record_kind(kind),
+            record_node: NO_IDX,
+            record_fields: if codec_stage_emits_record_kind(kind) then [data_v, out0] else empty_fs,
+            fallible:,
+          ),
+        ),
+      },
+    }
+  }
+}
+
+/// Recognizes one candidate [CodecStageNode] at [nid], or returns `#none`.
+local recognize_stage_at_node(m: ZirModule, nid: NodeId, stage_id: int) -> #none | #some(CodecStageNode) {
+  nd = get_node_safe(m, nid);
+  ins = node_input_ids(m, nid);
+  outs = node_output_ids(m, nid);
+  empty_fs: [ValueId] = [];
+  if ins.len == 0 || outs.len == 0 { #none } else {
+    in0 = get_int(ins, FIRST_SLOT, NO_IDX);
+    out0 = get_int(outs, FIRST_SLOT, NO_IDX);
+    match nd.kind {
+      #prim(#strSplit) -> #some(
+        CodecStageNode(
+          stage_id:,
+          nid:,
+          body: NO_IDX,
+          kind: #split,
+          arity: #oneToN,
+          in_val: in0,
+          out_val: out0,
+          state_slots: ONE_STATE_SLOT,
+          emits_record: false,
+          record_node: NO_IDX,
+          record_fields: empty_fs,
+          fallible: false,
+        ),
+      ),
+      #prim(#codecApply) -> recognize_codec_apply_stage(m, nid, stage_id, ins, out0),
+      #theta(body) -> match classify_theta_codec_kind(m, body) {
+        #none -> #none,
+        #some(kind) -> {
+          (rec_nid, rec_fs) = scan_body_record_emitter(m, body);
+          emits_rec = rec_nid != NO_IDX || codec_stage_emits_record_kind(kind);
+          #some(
+            CodecStageNode(
+              stage_id:,
+              nid:,
+              body:,
+              kind:,
+              arity: codec_stage_arity(kind),
+              in_val: in0,
+              out_val: out0,
+              state_slots: codec_stage_state_slots(kind),
+              emits_record: emits_rec,
+              record_node: rec_nid,
+              record_fields: rec_fs,
+              fallible: region_has_error_boundary(m, body),
+            ),
+          )
+        },
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Checks whether the stage graph `next_stage` adjacency array has a directed cycle in `O(S)`.
+local stage_graph_has_cycle(next_stage: [int]) -> bool {
+  n = next_stage.len;
+  colors0 = fill_ints(n, VISIT_UNSEEN);
+  loop s {
+    initial .colors = colors0;
+    initial .cyc = false;
+    while s < n && !cyc;
+    if get_int(colors, s, VISIT_UNSEEN) == VISIT_UNSEEN {
+      walk = loop step {
+        initial .cur = s;
+        initial .c = colors;
+        initial .hit = false;
+        initial .path: [int] = [];
+        while cur != NO_IDX && !hit && step <= n;
+        col = get_int(c, cur, VISIT_UNSEEN);
+        if col == VISIT_ACTIVE {
+          hit' = true;
+        } else if col == VISIT_DONE {
+          cur' = NO_IDX;
+        } else {
+          c' = set_int(c, cur, VISIT_ACTIVE);
+          path' = path.push(cur);
+          cur' = get_int(next_stage, cur, NO_IDX);
+        };
+      };
+      cyc' = walk.hit;
+      colors' = loop pi {
+        initial .c = walk.c;
+        while pi < walk.path.len;
+        c' = set_int(c, get_int(walk.path, pi, 0), VISIT_DONE);
+      }.c;
+    };
+  }.cyc
+}
+
+/// Walks a maximal linear chain starting at [start_idx] up to [max_stages] stages.
+local trace_chain_from(
+  stages: [CodecStageNode],
+  next_stage: [int],
+  start_idx: int,
+  max_stages: int,
+) -> CodecChain {
+  res = loop step {
+    initial .cur = start_idx;
+    initial .st_list: [CodecStageNode] = [];
+    initial .ed_list: [CodecEdge] = [];
+    initial .sink = NO_IDX;
+    while cur != NO_IDX && st_list.len < max_stages;
+    st = get_stage_safe(stages, cur);
+    nxt = get_int(next_stage, cur, NO_IDX);
+    st_list' = st_list.push(st);
+    sink' = if st.arity == #sink then st_list.len else sink;
+    ed_list' = if nxt != NO_IDX && st_list.len + 1 < max_stages {
+      ed_list.push(CodecEdge(from_stage: st_list.len, to_stage: st_list.len + 1, carrier_val: st.out_val))
+    } else { ed_list };
+    cur' = nxt;
+  };
+  CodecChain(stages: res.st_list, edges: res.ed_list, sink_idx: res.sink)
+}
+
+/// Validates soundness of a traced [CodecChain]: escape, `@fuel`/`#impure`, and error-reordering barriers.
+local validate_codec_chain(
+  m: ZirModule,
+  rid: RegionId,
+  chain: CodecChain,
+  use_counts: [int],
+) -> RejectReason {
+  if chain.stages.len < MIN_CHAIN_STAGES { #unsupported } else {
+    // Check intermediate carriers do not escape and no stage has `@fuel`/`#impure` or error-reordering.
+    esc_bad = loop ei {
+      initial .bad = false;
+      while ei < chain.edges.len && !bad;
+      ed = chain.edges[ei] else #outOfBounds -> CodecEdge(from_stage: 0, to_stage: 0, carrier_val: NO_IDX);
+      bad' = value_escapes_region(m, ed.carrier_val, rid, use_counts);
+    }.bad;
+    if esc_bad { #escapes } else {
+      loop si {
+        initial .rej: RejectReason = #none;
+        initial .saw_fallible = false;
+        while si < chain.stages.len && rej == #none;
+        st = get_stage_safe(chain.stages, si);
+        has_fuel = st.body != NO_IDX && region_has_fuel_or_impure(m, st.body);
+        if has_fuel {
+          rej' = #fuelOrImpure;
+        } else if st.fallible && saw_fallible {
+          // Two fallible stages in series would reorder failure atoms if fused without a barrier.
+          rej' = #errorBoundary;
+        } else if st.fallible && si > 0 {
+          // Fusing a fallible stage into a prior 1-to-N emitter could suppress/reorder earlier errors.
+          rej' = #errorBoundary;
+        } else {
+          saw_fallible' = saw_fallible || st.fallible;
+        };
+      }.rej
+    }
+  }
+}
+
+/// Collects recognized stages and producer-to-consumer adjacency arrays for region [rid] in `O(V + E)`.
+local collect_stages_and_links(m: ZirModule, rid: RegionId) -> ([CodecStageNode], [int], [int]) {
+  reg = get_region_safe(m, rid);
+  scan = loop ni {
+    initial .stages: [CodecStageNode] = [];
+    initial .val_to_stage = fill_ints(m.values.len, NO_IDX);
+    while ni < reg.nodes.len;
+    (next_stages, next_v2s) = match recognize_stage_at_node(m, get_int(reg.nodes, ni, NO_IDX), stages.len) {
+      #none -> (stages, val_to_stage),
+      #some(st) -> {
+        sid = stages.len;
+        nv = if st.out_val >= 0 && st.out_val < val_to_stage.len {
+          set_int(val_to_stage, st.out_val, sid)
+        } else { val_to_stage };
+        (stages.push(st), nv)
+      },
+    };
+    stages' = next_stages;
+    val_to_stage' = next_v2s;
+  };
+  ns = scan.stages.len;
+  links = loop si {
+    initial .next_st = fill_ints(ns, NO_IDX);
+    initial .has_pred = fill_ints(ns, 0);
+    while si < ns;
+    prod_sid = get_int(scan.val_to_stage, get_stage_safe(scan.stages, si).in_val, NO_IDX);
+    if prod_sid != NO_IDX {
+      next_st' = set_int(next_st, prod_sid, si);
+      has_pred' = set_int(has_pred, si, 1);
+    };
+  };
+  (scan.stages, links.next_st, links.has_pred)
+}
+
+/// Scans region [rid] in `O(V + E)` to extract all verified multi-stage codec chains.
+extract_valid_codec_chains(
+  m: ZirModule,
+  rid: RegionId,
+  cfg: CodecFuseConfig,
+  stats: CodecFuseStats,
+) -> StageGraphScan {
+  empty_chains: [CodecChain] = [];
+  if region_has_fuel_or_impure(m, rid) {
+    StageGraphScan(
+      chains: empty_chains,
+      stats: stats with { rejected_fuel = stats.rejected_fuel + 1 },
+      last_reject: #fuelOrImpure,
+    )
+  } else if region_has_error_boundary(m, rid) {
+    StageGraphScan(
+      chains: empty_chains,
+      stats: stats with { rejected_error_reorder = stats.rejected_error_reorder + 1 },
+      last_reject: #errorBoundary,
+    )
+  } else {
+    use_counts = compute_value_use_counts(m);
+    (stages, next_st, has_pred) = collect_stages_and_links(m, rid);
+    if stage_graph_has_cycle(next_st) {
+      StageGraphScan(
+        chains: empty_chains,
+        stats: stats with { rejected_cycle = stats.rejected_cycle + 1 },
+        last_reject: #cycle,
+      )
+    } else {
+      out = loop si {
+        initial .chains: [CodecChain] = [];
+        initial .cur_st = stats;
+        initial .rej: RejectReason = #none;
+        while si < stages.len;
+        if get_int(has_pred, si, 0) == 0 && get_int(next_st, si, NO_IDX) != NO_IDX {
+          ch = trace_chain_from(stages, next_st, si, cfg.max_stages);
+          gate = validate_codec_chain(m, rid, ch, use_counts);
+          if gate == #none {
+            chains' = chains.push(ch);
+          } else {
+            rej' = gate;
+            cur_st' = match gate {
+              #escapes -> cur_st with { rejected_escape = cur_st.rejected_escape + 1 },
+              #fuelOrImpure -> cur_st with { rejected_fuel = cur_st.rejected_fuel + 1 },
+              #errorBoundary -> cur_st with { rejected_error_reorder = cur_st.rejected_error_reorder + 1 },
+              _ -> cur_st,
+            };
+          };
+        };
+      };
+      StageGraphScan(chains: out.chains, stats: out.cur_st, last_reject: out.rej)
+    }
+  }
+}

@@ -1,0 +1,196 @@
+//! Core data types and stage-classification metadata for UMP-8 Law M6 multi-stage codec fusion.
+//!
+//! Pure-Zed (`SyntaxMode::DotAssign`, `PortCaps = []`) selfhost module defining:
+//! - 1-to-N emitter stages (`#rleDecode`, `#unescape`, `#hexEncode`, `#split`),
+//! - N-to-1 stateful decoder stages (`#hexDecode`, `#varintDecode`, `#tlvParse`, `#csvTokenize`),
+//! - Terminal scalar/record sinks (`#sumSink`, `#hashSink`, `#recordFoldSink`, `#countSink`),
+//! - Configuration, telemetry stats, and verified `CodecChain` records.
+
+import opt.carrier_fuse_guards.{NO_IDX, RejectReason};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Default limits for Law M6 fixed-point codec composition.
+DEFAULT_MAX_CODEC_STAGES = 16;
+
+DEFAULT_CODEC_ROUNDS = 4;
+
+MIN_CHAIN_STAGES = 2;
+
+CODEC_APPLY_ARITY = 3;
+
+NO_STATE_SLOTS = 0;
+
+ONE_STATE_SLOT = 1;
+
+TWO_STATE_SLOTS = 2;
+
+THREE_STATE_SLOTS = 3;
+
+/// Push-automaton arity class of a recognized codec stage.
+type StageArity = #oneToN | #nToOne | #sink;
+
+/// Concrete codec push-automaton stage or terminal sink recognized by Law M6.
+type CodecStageKind = #rleDecode
+  | #unescape
+  | #hexEncode
+  | #split
+  | #hexDecode
+  | #varintDecode
+  | #tlvParse
+  | #csvTokenize
+  | #sumSink
+  | #hashSink
+  | #recordFoldSink
+  | #countSink;
+
+/// Configuration knobs for UMP-8 Law M6 multi-stage codec fusion.
+struct CodecFuseConfig { max_stages: int, max_rounds: int, enable_sroa_record_forward: bool }
+
+/// Telemetry counters produced by UMP-8 Law M6 multi-stage codec fusion.
+struct CodecFuseStats {
+  pipelines_fused: int,
+  stages_fused: int,
+  carriers_eliminated: int,
+  record_allocs_eliminated: int,
+  record_fields_forwarded: int,
+  rejected_cryptosafe: int,
+  rejected_fuel: int,
+  rejected_escape: int,
+  rejected_error_reorder: int,
+  rejected_cycle: int,
+}
+
+/// Result of running UMP-8 Law M6 codec fusion on a `ZirModule`.
+struct CodecFuseResult { module: ZirModule, stats: CodecFuseStats, changed: bool, last_reject: RejectReason }
+
+/// Single recognized codec stage node in a region.
+struct CodecStageNode {
+  stage_id: int,
+  nid: NodeId,
+  body: RegionId,
+  kind: CodecStageKind,
+  arity: StageArity,
+  in_val: ValueId,
+  out_val: ValueId,
+  state_slots: int,
+  emits_record: bool,
+  record_node: NodeId,
+  record_fields: [ValueId],
+  fallible: bool,
+}
+
+/// Directed producer-to-consumer edge between two recognized codec stages.
+struct CodecEdge { from_stage: int, to_stage: int, carrier_val: ValueId }
+
+/// Verified acyclic multi-stage codec pipeline `Stage_1 |> ... |> Stage_k |> Sink`.
+struct CodecChain { stages: [CodecStageNode], edges: [CodecEdge], sink_idx: int }
+
+/// Output of stage-graph extraction on one region.
+struct StageGraphScan { chains: [CodecChain], stats: CodecFuseStats, last_reject: RejectReason }
+
+/// Returns the default enabled [CodecFuseConfig].
+codec_fuse_default_config() -> CodecFuseConfig {
+  CodecFuseConfig(
+    max_stages: DEFAULT_MAX_CODEC_STAGES,
+    max_rounds: DEFAULT_CODEC_ROUNDS,
+    enable_sroa_record_forward: true,
+  )
+}
+
+/// Returns a zeroed [CodecFuseStats] record.
+codec_fuse_empty_stats() -> CodecFuseStats {
+  CodecFuseStats(
+    pipelines_fused: 0,
+    stages_fused: 0,
+    carriers_eliminated: 0,
+    record_allocs_eliminated: 0,
+    record_fields_forwarded: 0,
+    rejected_cryptosafe: 0,
+    rejected_fuel: 0,
+    rejected_escape: 0,
+    rejected_error_reorder: 0,
+    rejected_cycle: 0,
+  )
+}
+
+/// Returns a fallback [CodecStageNode] for bounds-safe indexing.
+default_stage_node() -> CodecStageNode {
+  empty_fs: [ValueId] = [];
+  CodecStageNode(
+    stage_id: NO_IDX,
+    nid: NO_IDX,
+    body: NO_IDX,
+    kind: #countSink,
+    arity: #sink,
+    in_val: NO_IDX,
+    out_val: NO_IDX,
+    state_slots: NO_STATE_SLOTS,
+    emits_record: false,
+    record_node: NO_IDX,
+    record_fields: empty_fs,
+    fallible: false,
+  )
+}
+
+/// Reads [CodecStageNode] at [idx] from [stages] safely.
+get_stage_safe(stages: [CodecStageNode], idx: int) -> CodecStageNode {
+  if idx < 0 || idx >= stages.len { default_stage_node() } else {
+    stages[idx] else #outOfBounds -> default_stage_node()
+  }
+}
+
+/// Returns the [StageArity] of [kind].
+codec_stage_arity(kind: CodecStageKind) -> StageArity {
+  match kind {
+    #rleDecode -> #oneToN,
+    #unescape -> #oneToN,
+    #hexEncode -> #oneToN,
+    #split -> #oneToN,
+    #hexDecode -> #nToOne,
+    #varintDecode -> #nToOne,
+    #tlvParse -> #nToOne,
+    #csvTokenize -> #nToOne,
+    #sumSink -> #sink,
+    #hashSink -> #sink,
+    #recordFoldSink -> #sink,
+    #countSink -> #sink,
+  }
+}
+
+/// Returns the number of scalar push-automaton state slots required by [kind].
+codec_stage_state_slots(kind: CodecStageKind) -> int {
+  match kind {
+    #rleDecode -> TWO_STATE_SLOTS,
+    #unescape -> ONE_STATE_SLOT,
+    #hexEncode -> NO_STATE_SLOTS,
+    #split -> ONE_STATE_SLOT,
+    #hexDecode -> TWO_STATE_SLOTS,
+    #varintDecode -> TWO_STATE_SLOTS,
+    #tlvParse -> THREE_STATE_SLOTS,
+    #csvTokenize -> THREE_STATE_SLOTS,
+    #sumSink -> ONE_STATE_SLOT,
+    #hashSink -> ONE_STATE_SLOT,
+    #recordFoldSink -> TWO_STATE_SLOTS,
+    #countSink -> ONE_STATE_SLOT,
+  }
+}
+
+/// Returns `true` iff [kind] emits structured records eligible for SROA scalar forwarding.
+codec_stage_emits_record_kind(kind: CodecStageKind) -> bool {
+  kind == #tlvParse || kind == #csvTokenize
+}
+
+/// Maps a canonical codec tag string to its [CodecStageKind], or `#none`.
+classify_codec_tag(tag: Utf8String) -> #none | #some(CodecStageKind) {
+  if tag == "rle_decode" { #some(#rleDecode) } else if tag == "unescape" { #some(#unescape) } else if tag
+    == "hex_encode" { #some(#hexEncode) } else if tag == "split" { #some(#split) } else if tag
+    == "hex_decode" { #some(#hexDecode) } else if tag == "varint_decode" { #some(#varintDecode) } else if tag
+    == "tlv_parse" { #some(#tlvParse) } else if tag == "csv_tokenize" { #some(#csvTokenize) } else if tag
+    == "sum_sink" { #some(#sumSink) } else if tag == "hash_sink" { #some(#hashSink) } else if tag
+    == "record_fold_sink" { #some(#recordFoldSink) } else if tag == "count_sink" { #some(#countSink) } else {
+    #none
+  }
+}
