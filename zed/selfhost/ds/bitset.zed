@@ -6,7 +6,7 @@
 
 import ds.bit_ops.{bs_word_ctz, bs_word_mask, bs_word_not, bs_word_popcount};
 
-import ds.id.{set_int};
+import ds.id.{set_int, u32_max};
 
 /// Dense bit set backed by contiguous 60-bit words.
 ///
@@ -98,7 +98,7 @@ bitset_trimmed_len(bs: BitSet) -> int = loop {
 ///
 /// ## Returns
 /// Pair `(next_bs, fresh)` where `fresh` is `true` iff [bit] was previously absent.
-bitset_insert(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false) } else {
+bitset_insert(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 || bit >= u32_max() { (bs, false) } else {
   word_idx = bit div BS_WORD_WIDTH;
   mask = shl(1, bit mod BS_WORD_WIDTH);
   // Grow backing words lazily when inserting past the current upper word.

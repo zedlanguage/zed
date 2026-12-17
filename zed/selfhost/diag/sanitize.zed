@@ -8,6 +8,7 @@ import span.source_file.{bytes_utf8_slice};
 import span.utf8.{ceil_char_boundary, floor_char_boundary};
 
 import diag.text_util.{
+  join_str_chunks,
   int_to_hex_upper,
   is_unicode_control,
   is_unicode_whitespace,
@@ -226,15 +227,16 @@ sanitize_inline(text: Utf8String) -> Utf8String {
     };
   }.ok;
   if clean_ascii { text } else {
-    loop {
+    chunks = loop {
       initial pos = 0;
-      initial .out = "";
+      initial .out: [Utf8String] = [];
       while pos < n;
       dc = utf8_decode_at(text, pos);
       ec = escape_char(dc.cp);
-      out' = out ++ ec.text;
+      out' = out.push(ec.text);
       pos' = pos + dc.width;
-    }.out
+    }.out;
+    join_str_chunks(chunks, "")
   }
 }
 
@@ -338,12 +340,12 @@ local build_source_window_slice(slice: Utf8String, ws: int, we: int, raw_len: in
   };
   elide_left = bounds.ws > 0;
   elide_right = bounds.we < raw_len;
-  init_rendered = if elide_left then ELISION_MARKER else "";
+  init_chunks: [Utf8String] = if elide_left then [ELISION_MARKER] else [];
   init_col = if elide_left then ELISION_MARKER.byte_len else 0;
   // Walk each scalar in the bounded window, recording display column for every byte of the scalar.
   st = loop {
     initial pos = 0;
-    initial .rendered = init_rendered;
+    initial .chunks = init_chunks;
     initial .col = init_col;
     initial .b2c: [int] = [];
     while pos < slice.byte_len;
@@ -355,12 +357,13 @@ local build_source_window_slice(slice: Utf8String, ws: int, we: int, raw_len: in
       arr' = arr.push(col);
     }.arr;
     b2c' = next_b2c;
-    rendered' = rendered ++ ec.text;
+    chunks' = chunks.push(ec.text);
     col' = col + ec.width;
     pos' = pos + dc.width;
   };
   final_b2c = st.b2c.push(st.col);
-  final_rendered = if elide_right then st.rendered ++ ELISION_MARKER else st.rendered;
+  all_chunks = if elide_right then st.chunks.push(ELISION_MARKER) else st.chunks;
+  final_rendered = join_str_chunks(all_chunks, "");
   SanitizedWindow(rendered: final_rendered, win_start: bounds.ws, win_end: bounds.we, byte_to_col: final_b2c)
 }
 

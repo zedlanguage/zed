@@ -6,47 +6,23 @@
 /// Exclusive upper bound of 7-bit ASCII bytes (`128`).
 local TU_ASCII_LIMIT = 128;
 
-/// Exclusive upper bound of 2-byte UTF-8 leading bytes (`224`).
-local TU_UTF8_2BYTE_LIMIT = 224;
-
-/// Exclusive upper bound of 3-byte UTF-8 leading bytes (`240`).
-local TU_UTF8_3BYTE_LIMIT = 240;
-
-/// UTF-8 continuation prefix mask (`0xC0` = `192`).
-local TU_UTF8_CONT_PREFIX_MASK = 192;
-
-/// UTF-8 continuation fallback / tag byte (`0x80` = `128`).
-local TU_UTF8_CONT_TAG = 128;
-
-/// Payload mask for 2-byte UTF-8 leading byte (`31`).
-local TU_UTF8_LEAD2_MASK = 31;
-
-/// Payload mask for 3-byte UTF-8 leading byte (`15`).
-local TU_UTF8_LEAD3_MASK = 15;
-
-/// Payload mask for 4-byte UTF-8 leading byte (`7`).
-local TU_UTF8_LEAD4_MASK = 7;
-
-/// Payload mask for UTF-8 continuation byte (`63`).
-local TU_UTF8_CONT_MASK = 63;
-
-/// Bit shift for 1 UTF-8 continuation byte (`6`).
-local TU_UTF8_SHIFT_1 = 6;
-
-/// Bit shift for 2 UTF-8 continuation bytes (`12`).
-local TU_UTF8_SHIFT_2 = 12;
-
-/// Bit shift for 3 UTF-8 continuation bytes (`18`).
-local TU_UTF8_SHIFT_3 = 18;
-
-/// UTF-8 byte widths (`2`, `3`, `4`).
-local TU_UTF8_WIDTH_2 = 2;
-
-/// UTF-8 3-byte width (`3`).
-local TU_UTF8_WIDTH_3 = 3;
-
-/// UTF-8 4-byte width (`4`).
-local TU_UTF8_WIDTH_4 = 4;
+/// UTF-8 decoding masks, limits, shifts, and byte widths.
+local TU_UTF8 = {
+  .lim2 = 224;
+  .lim3 = 240;
+  .cont_pfx = 192;
+  .cont_tag = 128;
+  .lead2 = 31;
+  .lead3 = 15;
+  .lead4 = 7;
+  .cont = 63;
+  .sh1 = 6;
+  .sh2 = 12;
+  .sh3 = 18;
+  .w2 = 2;
+  .w3 = 3;
+  .w4 = 4;
+};
 
 /// Highest BMP scalar below surrogate gap (`0xD7FF` = `55295`).
 local TU_SURROGATE_LO_MAX = 55295;
@@ -84,77 +60,37 @@ local TU_HEX_UPPER_OFFSET = 55;
 /// Offset mapping `10..15` to lowercase `'a'..'f'` (`87`).
 local TU_HEX_LOWER_OFFSET = 87;
 
-/// ASCII space (`32`).
-local TU_ASCII_SPACE = 32;
+/// ASCII control, quote, escape, and case-conversion byte constants.
+local TU_ASC = {
+  .space = 32;
+  .tab = 9;
+  .cr = 13;
+  .lf = 10;
+  .bs = 8;
+  .ff = 12;
+  .quote = 34;
+  .backslash = 92;
+  .lower_a = 97;
+  .lower_z = 122;
+  .case_delta = 32;
+  .c0_max = 31;
+  .del = 127;
+  .c1_max = 159;
+};
 
-/// ASCII horizontal tab (`9`).
-local TU_ASCII_TAB = 9;
-
-/// ASCII carriage return (`13`).
-local TU_ASCII_CR = 13;
-
-/// ASCII line feed (`10`).
-local TU_ASCII_LF = 10;
-
-/// ASCII backspace (`8`).
-local TU_ASCII_BS = 8;
-
-/// ASCII form feed (`12`).
-local TU_ASCII_FF = 12;
-
-/// ASCII double quote `'"'` (`34`).
-local TU_ASCII_QUOTE = 34;
-
-/// ASCII backslash `'\'` (`92`).
-local TU_ASCII_BACKSLASH = 92;
-
-/// ASCII `'a'` (`97`).
-local TU_ASCII_LOWER_A = 97;
-
-/// ASCII `'z'` (`122`).
-local TU_ASCII_LOWER_Z = 122;
-
-/// ASCII case delta (`32`).
-local TU_ASCII_CASE_DELTA = 32;
-
-/// Highest C0 control codepoint (`31`).
-local TU_C0_MAX = 31;
-
-/// ASCII DEL (`127`).
-local TU_ASCII_DEL = 127;
-
-/// Highest C1 control codepoint (`159`).
-local TU_C1_MAX = 159;
-
-/// Unicode NEXT LINE (`U+0085` = `133`).
-local TU_WS_NEL = 133;
-
-/// Unicode NO-BREAK SPACE (`U+00A0` = `160`).
-local TU_WS_NBSP = 160;
-
-/// Unicode OGHAM SPACE MARK (`U+1680` = `5760`).
-local TU_WS_OGHAM = 5760;
-
-/// Start of Unicode General Punctuation space range (`U+2000` = `8192`).
-local TU_WS_GEN_LO = 8192;
-
-/// End of Unicode General Punctuation space range (`U+200A` = `8202`).
-local TU_WS_GEN_HI = 8202;
-
-/// Unicode LINE SEPARATOR (`U+2028` = `8232`).
-local TU_WS_LSEP = 8232;
-
-/// Unicode PARAGRAPH SEPARATOR (`U+2029` = `8233`).
-local TU_WS_PSEP = 8233;
-
-/// Unicode NARROW NO-BREAK SPACE (`U+202F` = `8239`).
-local TU_WS_NNBSP = 8239;
-
-/// Unicode MEDIUM MATHEMATICAL SPACE (`U+205F` = `8287`).
-local TU_WS_MMSP = 8287;
-
-/// Unicode IDEOGRAPHIC SPACE (`U+3000` = `12288`).
-local TU_WS_IDEO = 12288;
+/// Non-ASCII Unicode `White_Space` code points (`U+0085`..`U+3000`).
+local TU_WS = {
+  .nel = 133;
+  .nbsp = 160;
+  .ogham = 5760;
+  .gen_lo = 8192;
+  .gen_hi = 8202;
+  .lsep = 8232;
+  .psep = 8233;
+  .nnbsp = 8239;
+  .mmsp = 8287;
+  .ideo = 12288;
+};
 
 /// Decoded Unicode scalar value together with its UTF-8 byte width (`1..=4`).
 ///
@@ -173,30 +109,30 @@ struct DecodedChar { cp: int, width: int }
 /// [DecodedChar] with exact Unicode scalar code point and UTF-8 byte width.
 utf8_decode_at(text: Utf8String, pos: int) -> DecodedChar {
   b0 = text.byte_at(pos) else #outOfBounds -> 0;
-  if b0 < TU_ASCII_LIMIT { DecodedChar(cp: b0, width: 1) } else if b0 < TU_UTF8_2BYTE_LIMIT {
-    b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8_CONT_TAG;
-    cp = bitOr(shl(bitAnd(b0, TU_UTF8_LEAD2_MASK), TU_UTF8_SHIFT_1), bitAnd(b1, TU_UTF8_CONT_MASK));
-    DecodedChar(cp:, width: TU_UTF8_WIDTH_2)
-  } else if b0 < TU_UTF8_3BYTE_LIMIT {
-    b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8_CONT_TAG;
-    b2 = text.byte_at(pos + 2) else #outOfBounds -> TU_UTF8_CONT_TAG;
+  if b0 < TU_ASCII_LIMIT { DecodedChar(cp: b0, width: 1) } else if b0 < TU_UTF8.lim2 {
+    b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8.cont_tag;
+    cp = bitOr(shl(bitAnd(b0, TU_UTF8.lead2), TU_UTF8.sh1), bitAnd(b1, TU_UTF8.cont));
+    DecodedChar(cp:, width: TU_UTF8.w2)
+  } else if b0 < TU_UTF8.lim3 {
+    b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8.cont_tag;
+    b2 = text.byte_at(pos + 2) else #outOfBounds -> TU_UTF8.cont_tag;
     cp = bitOr(
-      shl(bitAnd(b0, TU_UTF8_LEAD3_MASK), TU_UTF8_SHIFT_2),
-      bitOr(shl(bitAnd(b1, TU_UTF8_CONT_MASK), TU_UTF8_SHIFT_1), bitAnd(b2, TU_UTF8_CONT_MASK)),
+      shl(bitAnd(b0, TU_UTF8.lead3), TU_UTF8.sh2),
+      bitOr(shl(bitAnd(b1, TU_UTF8.cont), TU_UTF8.sh1), bitAnd(b2, TU_UTF8.cont)),
     );
-    DecodedChar(cp:, width: TU_UTF8_WIDTH_3)
+    DecodedChar(cp:, width: TU_UTF8.w3)
   } else {
-    b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8_CONT_TAG;
-    b2 = text.byte_at(pos + 2) else #outOfBounds -> TU_UTF8_CONT_TAG;
-    b3 = text.byte_at(pos + 3) else #outOfBounds -> TU_UTF8_CONT_TAG;
+    b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8.cont_tag;
+    b2 = text.byte_at(pos + 2) else #outOfBounds -> TU_UTF8.cont_tag;
+    b3 = text.byte_at(pos + 3) else #outOfBounds -> TU_UTF8.cont_tag;
     cp = bitOr(
-      shl(bitAnd(b0, TU_UTF8_LEAD4_MASK), TU_UTF8_SHIFT_3),
+      shl(bitAnd(b0, TU_UTF8.lead4), TU_UTF8.sh3),
       bitOr(
-        shl(bitAnd(b1, TU_UTF8_CONT_MASK), TU_UTF8_SHIFT_2),
-        bitOr(shl(bitAnd(b2, TU_UTF8_CONT_MASK), TU_UTF8_SHIFT_1), bitAnd(b3, TU_UTF8_CONT_MASK)),
+        shl(bitAnd(b1, TU_UTF8.cont), TU_UTF8.sh2),
+        bitOr(shl(bitAnd(b2, TU_UTF8.cont), TU_UTF8.sh1), bitAnd(b3, TU_UTF8.cont)),
       ),
     );
-    DecodedChar(cp:, width: TU_UTF8_WIDTH_4)
+    DecodedChar(cp:, width: TU_UTF8.w4)
   }
 }
 
@@ -321,11 +257,43 @@ int_to_hex_lower_4(n: int) -> Utf8String = hex_nibble_lower(shr(n, TU_HEX_SHIFT_
 ///
 /// ## Returns
 /// Concatenated string of length `unit.byte_len * max(count, 0)`.
-repeat_str(unit: Utf8String, count: int) -> Utf8String = loop i {
-  initial .out = "";
-  while i < count;
-  out' = out ++ unit;
-}.out;
+repeat_str(unit: Utf8String, count: int) -> Utf8String = if count <= 0 || unit.byte_len == 0 { "" } else {
+  loop {
+    initial rem = count;
+    initial chunk = unit;
+    initial .out = "";
+    while rem > 0;
+    if bitAnd(rem, 1) != 0 {
+      out' = out ++ chunk;
+    };
+    rem' = shr(rem, 1);
+    if rem > 1 {
+      chunk' = chunk ++ chunk;
+    };
+  }.out
+};
+
+/// Joins [parts] with [sep] via balanced pairwise reduction in `O(S log n)` bytes (avoiding `O(n^2)` concat).
+join_str_chunks(parts: [Utf8String], sep: Utf8String) -> Utf8String = if parts.len == 0 { "" } else {
+  loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    cur' = loop {
+      initial idx = 0;
+      initial .nxt: [Utf8String] = [];
+      while idx < cur.len;
+      a = cur[idx] else #outOfBounds -> "";
+      if idx + 1 < cur.len {
+        b = cur[idx + 1] else #outOfBounds -> "";
+        nxt' = nxt.push(a ++ sep ++ b);
+      } else {
+        nxt' = nxt.push(a);
+      };
+      idx' = idx + 2;
+    }.nxt;
+  }.cur[0]
+    else #outOfBounds -> ""
+};
 
 /// Right-aligns string [s] to at least [width] characters with leading ASCII spaces.
 ///
@@ -377,17 +345,17 @@ str_cmp_bytes(a: Utf8String, b: Utf8String) -> int {
 ///
 /// ## Returns
 /// `true` iff [cp] has Unicode `White_Space` property.
-is_unicode_whitespace(cp: int) -> bool = cp == TU_ASCII_SPACE
-  || cp >= TU_ASCII_TAB && cp <= TU_ASCII_CR
-  || cp == TU_WS_NEL
-  || cp == TU_WS_NBSP
-  || cp == TU_WS_OGHAM
-  || cp >= TU_WS_GEN_LO && cp <= TU_WS_GEN_HI
-  || cp == TU_WS_LSEP
-  || cp == TU_WS_PSEP
-  || cp == TU_WS_NNBSP
-  || cp == TU_WS_MMSP
-  || cp == TU_WS_IDEO;
+is_unicode_whitespace(cp: int) -> bool = cp == TU_ASC.space
+  || cp >= TU_ASC.tab && cp <= TU_ASC.cr
+  || cp == TU_WS.nel
+  || cp == TU_WS.nbsp
+  || cp == TU_WS.ogham
+  || cp >= TU_WS.gen_lo && cp <= TU_WS.gen_hi
+  || cp == TU_WS.lsep
+  || cp == TU_WS.psep
+  || cp == TU_WS.nnbsp
+  || cp == TU_WS.mmsp
+  || cp == TU_WS.ideo;
 
 /// Returns `true` when [cp] is a Unicode control character (`Cc`: `U+0000..=U+001F`, `U+007F..=U+009F`).
 ///
@@ -396,7 +364,8 @@ is_unicode_whitespace(cp: int) -> bool = cp == TU_ASCII_SPACE
 ///
 /// ## Returns
 /// `true` iff [cp] has General Category `Cc`.
-is_unicode_control(cp: int) -> bool = cp >= 0 && cp <= TU_C0_MAX || cp >= TU_ASCII_DEL && cp <= TU_C1_MAX;
+is_unicode_control(cp: int) -> bool = cp >= 0 && cp <= TU_ASC.c0_max
+  || cp >= TU_ASC.del && cp <= TU_ASC.c1_max;
 
 /// Trims leading and trailing Unicode whitespace from [s] (mirroring Rust `str::trim`).
 ///
@@ -426,8 +395,7 @@ str_trim(s: Utf8String) -> Utf8String {
     while pos > start && !done;
     prev = loop {
       initial .p = pos - 1;
-      while p > start
-        && bitAnd(s.byte_at(p) else #outOfBounds -> 0, TU_UTF8_CONT_PREFIX_MASK) == TU_UTF8_CONT_TAG;
+      while p > start && bitAnd(s.byte_at(p) else #outOfBounds -> 0, TU_UTF8.cont_pfx) == TU_UTF8.cont_tag;
       p' = p - 1;
     }.p;
     dc = utf8_decode_at(s, prev);
@@ -449,16 +417,26 @@ str_trim(s: Utf8String) -> Utf8String {
 /// String with ASCII lowercase letters uppercased and all other bytes preserved.
 str_to_ascii_upper(s: Utf8String) -> Utf8String {
   n = s.byte_len;
-  loop {
-    initial pos = 0;
-    initial .out = "";
-    while pos < n;
-    dc = utf8_decode_at(s, pos);
-    cp = if dc.cp >= TU_ASCII_LOWER_A && dc.cp <= TU_ASCII_LOWER_Z then dc.cp
-      - TU_ASCII_CASE_DELTA else dc.cp;
-    out' = out ++ scalar_to_str(cp);
-    pos' = pos + dc.width;
-  }.out
+  has_lower = loop i {
+    initial .found = false;
+    while i < n && !found;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if b >= TU_ASC.lower_a && b <= TU_ASC.lower_z {
+      found' = true;
+    };
+  }.found;
+  if !has_lower { s } else {
+    chunks = loop {
+      initial pos = 0;
+      initial .out: [Utf8String] = [];
+      while pos < n;
+      dc = utf8_decode_at(s, pos);
+      cp = if dc.cp >= TU_ASC.lower_a && dc.cp <= TU_ASC.lower_z then dc.cp - TU_ASC.case_delta else dc.cp;
+      out' = out.push(scalar_to_str(cp));
+      pos' = pos + dc.width;
+    }.out;
+    join_str_chunks(chunks, "")
+  }
 }
 
 /// Escapes and quotes [text] as a valid RFC 8259 JSON string literal.
@@ -472,18 +450,28 @@ str_to_ascii_upper(s: Utf8String) -> Utf8String {
 /// Quoted and escaped RFC 8259 JSON string literal.
 json_quote_str(text: Utf8String) -> Utf8String {
   n = text.byte_len;
-  body = loop {
-    initial pos = 0;
-    initial .out = "";
-    while pos < n;
-    dc = utf8_decode_at(text, pos);
-    piece = if dc.cp == TU_ASCII_QUOTE { "\\\"" } else if dc.cp == TU_ASCII_BACKSLASH { "\\\\" } else if dc.cp
-      == TU_ASCII_BS { "\\b" } else if dc.cp == TU_ASCII_FF { "\\f" } else if dc.cp == TU_ASCII_LF {
-      "\\n"
-    } else if dc.cp == TU_ASCII_CR { "\\r" } else if dc.cp == TU_ASCII_TAB { "\\t" } else if dc.cp
-      < TU_ASCII_SPACE { "\\u" ++ int_to_hex_lower_4(dc.cp) } else { scalar_to_str(dc.cp) };
-    out' = out ++ piece;
-    pos' = pos + dc.width;
-  }.out;
-  "\"" ++ body ++ "\""
+  clean = loop i {
+    initial .ok = true;
+    while i < n && ok;
+    b = text.byte_at(i) else #outOfBounds -> 0;
+    if b < TU_ASC.space || b == TU_ASC.quote || b == TU_ASC.backslash {
+      ok' = false;
+    };
+  }.ok;
+  if clean { "\"" ++ text ++ "\"" } else {
+    chunks = loop {
+      initial pos = 0;
+      initial .out: [Utf8String] = [];
+      while pos < n;
+      dc = utf8_decode_at(text, pos);
+      piece = if dc.cp == TU_ASC.quote { "\\\"" } else if dc.cp == TU_ASC.backslash { "\\\\" } else if dc.cp
+        == TU_ASC.bs { "\\b" } else if dc.cp == TU_ASC.ff { "\\f" } else if dc.cp == TU_ASC.lf {
+        "\\n"
+      } else if dc.cp == TU_ASC.cr { "\\r" } else if dc.cp == TU_ASC.tab { "\\t" } else if dc.cp
+        < TU_ASC.space { "\\u" ++ int_to_hex_lower_4(dc.cp) } else { scalar_to_str(dc.cp) };
+      out' = out.push(piece);
+      pos' = pos + dc.width;
+    }.out;
+    "\"" ++ join_str_chunks(chunks, "") ++ "\""
+  }
 }

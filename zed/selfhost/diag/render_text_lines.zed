@@ -31,7 +31,7 @@ import span.source_file.{SourceFile, bytes_utf8_slice};
 
 import span.types.{LineCol};
 
-import diag.text_util.{diag_int_dec, pad_left, repeat_str};
+import diag.text_util.{join_str_chunks, diag_int_dec, pad_left, repeat_str};
 
 /// Minimum line-number gutter width in columns (`2`).
 local MIN_GUTTER_WIDTH = 2;
@@ -211,9 +211,9 @@ local render_long_line_windows(
   by_focus = sort_line_spans(spans, resolved, true);
   raw_bytes = raw_line.bytes();
   def = LineSpan(label_idx: 0, b_start: 0, b_end: 0, focus: 0, show_msg: false);
-  loop {
+  chunks = loop {
     initial i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < by_focus.len;
     first = by_focus[i] else #outOfBounds -> def;
     win = build_source_window_bytes(raw_line, raw_bytes, first.focus);
@@ -231,9 +231,12 @@ local render_long_line_windows(
     }.j;
     grp = by_focus.slice(i, group_end);
     ordered_grp = if grp.len > 1 then sort_line_spans(grp, resolved, false) else grp;
-    out' = out ++ render_window_with_underlines(severity, line_no, gutter_w, win, resolved, ordered_grp, p);
+    out' = out.push(
+      render_window_with_underlines(severity, line_no, gutter_w, win, resolved, ordered_grp, p),
+    );
     i' = group_end;
-  }.out
+  }.out;
+  join_str_chunks(chunks, "")
 }
 
 /// Renders one source line and all labels attached to it via short-line or long-line windowing.
@@ -371,11 +374,11 @@ render_file_label_group(severity: Severity, labels: [Label], file: SourceFile, p
   hdr = build_file_group_header(resolved, file, p);
   events = collect_label_events(resolved);
   def_ev = LineEvent(line_no: 0, label_idx: 0);
-  loop {
+  chunks = loop {
     initial i = 0;
     initial has_prev = false;
     initial prev_line = 0;
-    initial .out = hdr.header;
+    initial .out: [Utf8String] = [hdr.header];
     while i < events.len;
     line_no = (events[i] else #outOfBounds -> def_ev).line_no;
     grp_end = loop {
@@ -398,9 +401,10 @@ render_file_label_group(severity: Severity, labels: [Label], file: SourceFile, p
         ++ " omitted)\n"
     } else { "" };
     chunk = render_source_line(severity, file, line_no, hdr.gutter_w, resolved, events.slice(i, grp_end), p);
-    out' = out ++ gap ++ chunk;
+    out' = out.push(gap ++ chunk);
     has_prev' = true;
     prev_line' = line_no;
     i' = grp_end;
-  }.out
+  }.out;
+  join_str_chunks(chunks, "")
 }

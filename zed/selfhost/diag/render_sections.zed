@@ -16,7 +16,7 @@ import span.types.{LineCol, Span};
 
 import diag.target_blocker.{TargetBlocker, target_blocker_stage_as_str};
 
-import diag.text_util.{diag_int_dec};
+import diag.text_util.{join_str_chunks, diag_int_dec};
 
 /// Output styling mode for text diagnostic renderers.
 ///
@@ -196,14 +196,12 @@ render_derivation_section(diag: DiagDoc, sources: SourceMap, p: Palette) -> Utf8
 /// Rendered constraints line, or `""` when empty.
 render_active_constraints_section(constraints: [Utf8String], p: Palette) -> Utf8String {
   if constraints.len == 0 { "" } else {
-    body = loop i {
-      initial .out = "  " ++ p.note ++ "constraints:" ++ p.reset ++ " ";
+    chunks = loop i {
+      initial .out: [Utf8String] = [];
       while i < constraints.len;
-      // Constraints share one line, separated by `; `.
-      sep = if i > 0 then "; " else "";
-      out' = out ++ sep ++ sanitize_inline(constraints[i] else #outOfBounds -> "");
+      out' = out.push(sanitize_inline(constraints[i] else #outOfBounds -> ""));
     }.out;
-    body ++ "\n"
+    "  " ++ p.note ++ "constraints:" ++ p.reset ++ " " ++ join_str_chunks(chunks, "; ") ++ "\n"
   }
 }
 
@@ -245,45 +243,48 @@ render_target_blocker_section(blocker: TargetBlocker | #none, p: Palette) -> Utf
 ///
 /// ## Returns
 /// Rendered repair menu text.
-render_repairs_section(repairs: [RepairOption], sources: SourceMap, p: Palette) -> Utf8String = loop idx {
-  initial .out = "";
-  while idx < repairs.len;
-  piece = match repairs[idx] {
-    #outOfBounds -> "",
-    repair -> {
-      // Number the repairs only when there is more than one.
-      lead = if repairs.len > 1 {
-        "  " ++ p.repair ++ "try [" ++ diag_int_dec(idx + 1) ++ "]:" ++ p.reset ++ " "
-      } else { "  " ++ p.repair ++ "try:" ++ p.reset ++ " " };
-      safety = diag_repair_safety_label(repair);
-      desc_txt = sanitize_inline(repair.description);
-      // No edits: description only. One edit: its replacement inline. Several: a header line, then one line
-      // per edit.
-      if repair.edits.len == 0 { lead ++ desc_txt ++ " [" ++ safety ++ "]\n" } else if repair.edits.len == 1 {
-        only_rep = match repair.edits[0] { #outOfBounds -> "", e -> sanitize_inline(e.replacement) };
-        lead ++ desc_txt ++ " (`" ++ only_rep ++ "`) [" ++ safety ++ "]\n"
-      } else {
-        hdr = lead ++ desc_txt ++ " (" ++ diag_int_dec(repair.edits.len) ++ " edits) [" ++ safety ++ "]\n";
-        loop ei {
-          initial .acc = hdr;
-          while ei < repair.edits.len;
-          eline = match repair.edits[ei] {
-            #outOfBounds -> "",
-            edit -> {
-              prefix = match resolve_span_loc(edit.span, sources) {
-                #none -> "    replace: `",
-                loc -> "    at " ++ sanitize_inline(loc.name) ++ ":" ++ format_line_col(loc.lc) ++ ": `",
-              };
-              prefix ++ sanitize_inline(edit.replacement) ++ "`\n"
-            },
-          };
-          acc' = acc ++ eline;
-        }.acc
-      }
-    },
-  };
-  out' = out ++ piece;
-}.out;
+render_repairs_section(repairs: [RepairOption], sources: SourceMap, p: Palette) -> Utf8String {
+  chunks = loop idx {
+    initial .out: [Utf8String] = [];
+    while idx < repairs.len;
+    piece = match repairs[idx] {
+      #outOfBounds -> "",
+      repair -> {
+        // Number the repairs only when there is more than one.
+        lead = if repairs.len > 1 {
+          "  " ++ p.repair ++ "try [" ++ diag_int_dec(idx + 1) ++ "]:" ++ p.reset ++ " "
+        } else { "  " ++ p.repair ++ "try:" ++ p.reset ++ " " };
+        safety = diag_repair_safety_label(repair);
+        desc_txt = sanitize_inline(repair.description);
+        if repair.edits.len == 0 { lead ++ desc_txt ++ " [" ++ safety ++ "]\n" } else if repair.edits.len
+          == 1 {
+          only_rep = match repair.edits[0] { #outOfBounds -> "", e -> sanitize_inline(e.replacement) };
+          lead ++ desc_txt ++ " (`" ++ only_rep ++ "`) [" ++ safety ++ "]\n"
+        } else {
+          hdr = lead ++ desc_txt ++ " (" ++ diag_int_dec(repair.edits.len) ++ " edits) [" ++ safety ++ "]\n";
+          elines = loop ei {
+            initial .acc: [Utf8String] = [hdr];
+            while ei < repair.edits.len;
+            eline = match repair.edits[ei] {
+              #outOfBounds -> "",
+              edit -> {
+                prefix = match resolve_span_loc(edit.span, sources) {
+                  #none -> "    replace: `",
+                  loc -> "    at " ++ sanitize_inline(loc.name) ++ ":" ++ format_line_col(loc.lc) ++ ": `",
+                };
+                prefix ++ sanitize_inline(edit.replacement) ++ "`\n"
+              },
+            };
+            acc' = acc.push(eline);
+          }.acc;
+          join_str_chunks(elines, "")
+        }
+      },
+    };
+    out' = out.push(piece);
+  }.out;
+  join_str_chunks(chunks, "")
+}
 
 /// Helper returning the kebab-case safety string for [repair] without circular imports.
 ///

@@ -13,7 +13,7 @@ import span.types.{Span};
 
 import diag.target_blocker.{target_blocker_render_json};
 
-import diag.text_util.{diag_int_dec, json_quote_str};
+import diag.text_util.{diag_int_dec, join_str_chunks, json_quote_str};
 
 /// Renders the core JSON fields of [span] resolved against [sources] (without enclosing braces).
 ///
@@ -79,14 +79,13 @@ local render_edit_json(edit: TextEdit, sources: SourceMap) -> Utf8String = "{"
 /// ## Returns
 /// RFC 8259 JSON object string.
 render_repair_json(repair: RepairOption, sources: SourceMap) -> Utf8String {
-  edits_json = loop i {
-    initial .out = "";
+  edit_chunks = loop i {
+    initial .out: [Utf8String] = [];
     while i < repair.edits.len;
-    // Comma-separate the edits; the first has no leading comma.
-    sep = if i > 0 then "," else "";
     piece = match repair.edits[i] { #outOfBounds -> "", e -> render_edit_json(e, sources) };
-    out' = out ++ sep ++ piece;
+    out' = out.push(piece);
   }.out;
+  edits_json = join_str_chunks(edit_chunks, ",");
   "{\"description\":"
     ++ json_quote_str(repair.description)
     ++ ",\"safety\":"
@@ -136,12 +135,14 @@ local render_derivation_json(step: DerivationStep, sources: SourceMap) -> Utf8St
 ///
 /// ## Returns
 /// Comma-separated JSON string elements (without surrounding brackets).
-local render_str_list_json(items: [Utf8String]) -> Utf8String = loop i {
-  initial .out = "";
-  while i < items.len;
-  sep = if i > 0 then "," else "";
-  out' = out ++ sep ++ json_quote_str(items[i] else #outOfBounds -> "");
-}.out;
+local render_str_list_json(items: [Utf8String]) -> Utf8String {
+  chunks = loop i {
+    initial .out: [Utf8String] = [];
+    while i < items.len;
+    out' = out.push(json_quote_str(items[i] else #outOfBounds -> ""));
+  }.out;
+  join_str_chunks(chunks, ",")
+}
 
 /// Renders a single [DiagDoc] as a deterministic RFC 8259 JSON object.
 ///
@@ -155,27 +156,27 @@ local render_str_list_json(items: [Utf8String]) -> Utf8String = loop i {
 /// Deterministic JSON object string.
 render_json(diag: DiagDoc, sources: SourceMap) -> Utf8String {
   // Render each section as a comma-separated JSON array body, in input order.
-  labels_json = loop i {
-    initial .out = "";
+  label_chunks = loop i {
+    initial .out: [Utf8String] = [];
     while i < diag.labels.len;
-    sep = if i > 0 then "," else "";
     piece = match diag.labels[i] { #outOfBounds -> "", l -> render_label_json(l, sources) };
-    out' = out ++ sep ++ piece;
+    out' = out.push(piece);
   }.out;
-  deriv_json = loop i {
-    initial .out = "";
+  labels_json = join_str_chunks(label_chunks, ",");
+  deriv_chunks = loop i {
+    initial .out: [Utf8String] = [];
     while i < diag.derivation.len;
-    sep = if i > 0 then "," else "";
     piece = match diag.derivation[i] { #outOfBounds -> "", s -> render_derivation_json(s, sources) };
-    out' = out ++ sep ++ piece;
+    out' = out.push(piece);
   }.out;
-  repairs_json = loop i {
-    initial .out = "";
+  deriv_json = join_str_chunks(deriv_chunks, ",");
+  repair_chunks = loop i {
+    initial .out: [Utf8String] = [];
     while i < diag.repairs.len;
-    sep = if i > 0 then "," else "";
     piece = match diag.repairs[i] { #outOfBounds -> "", r -> render_repair_json(r, sources) };
-    out' = out ++ sep ++ piece;
+    out' = out.push(piece);
   }.out;
+  repairs_json = join_str_chunks(repair_chunks, ",");
   // Optional keys are emitted only when present, after `repairs`, matching the Rust key order.
   constraints_ext = if diag.active_constraints.len > 0 {
     ",\"active_constraints\":[" ++ render_str_list_json(diag.active_constraints) ++ "]"
@@ -204,30 +205,6 @@ render_json(diag: DiagDoc, sources: SourceMap) -> Utf8String {
     ++ "}"
 }
 
-/// Joins [parts] with [sep] via balanced pairwise reduction in `O(S log n)` bytes.
-local join_json_chunks_balanced(parts: [Utf8String], sep: Utf8String) -> Utf8String = if parts.len == 0 {
-  ""
-} else {
-  loop {
-    initial .cur = parts;
-    while cur.len > 1;
-    cur' = loop {
-      initial idx = 0;
-      initial .nxt: [Utf8String] = [];
-      while idx < cur.len;
-      a = cur[idx] else #outOfBounds -> "";
-      if idx + 1 < cur.len {
-        b = cur[idx + 1] else #outOfBounds -> "";
-        nxt' = nxt.push(a ++ sep ++ b);
-      } else {
-        nxt' = nxt.push(a);
-      };
-      idx' = idx + 2;
-    }.nxt;
-  }.cur[0]
-    else #outOfBounds -> ""
-};
-
 /// Renders a slice of [DiagDoc]s as a deterministic RFC 8259 JSON array.
 ///
 /// ## Params
@@ -243,5 +220,5 @@ render_json_batch(diags: [DiagDoc], sources: SourceMap) -> Utf8String {
     piece = match diags[i] { #outOfBounds -> "", d -> render_json(d, sources) };
     out' = out.push(piece);
   }.out;
-  "[" ++ join_json_chunks_balanced(chunks, ",") ++ "]"
+  "[" ++ join_str_chunks(chunks, ",") ++ "]"
 }

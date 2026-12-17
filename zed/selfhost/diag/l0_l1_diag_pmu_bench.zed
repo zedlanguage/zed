@@ -1,0 +1,113 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for
+//! `zed/selfhost/{ds,hash,intern,span,diag}` (`PortCaps = []`, executed via
+//! `taskset -c 0 zedc bench --dot-assign --require-pmu`).
+//!
+//! Covers:
+//! - `O(n)` `BitSet` bulk insert + popcount (`ds`)
+//! - `O(n)` `FastMap` bulk insert + lookup (`hash`)
+//! - `O(n)` `Interner` bulk interning (`intern`)
+//! - `O(n)` `LineIndex` build + lookup (`span`)
+//! - `O(n)` `repeat_str` binary doubling, `json_quote_str`, and `sanitize_inline` (`diag`)
+//! - `O(1)` zero-allocation `ExpectZero` fast-path classifier (`is_unicode_whitespace`)
+//! - Fail-closed negative controls (`bench_neg_quadratic`, `bench_zero_neg_unexpected_alloc`)
+
+import ds.bitset.{bitset_count_ones, bitset_insert, bitset_new};
+
+import ds.id.{int_to_str};
+
+import hash.fast_map.{fast_map_insert, fast_map_len, fast_map_new};
+
+import intern.interner.{interner_intern, interner_len, interner_new};
+
+import span.line_index.{line_index_new};
+
+import span.types.{BytePos};
+
+import diag.sanitize.{sanitize_inline};
+
+import diag.text_util.{is_unicode_whitespace, json_quote_str, repeat_str};
+
+/// Benchmark constants (zero bare magic literals).
+local BENCH_CONST = {
+  .ascii_space = 32;
+  .ascii_letter_a = 65;
+  .hash_stride = 7;
+  .mod_small = 7;
+  .default_n = 64;
+};
+
+/// Linear `O(n)` benchmark: inserting [n] bits into `BitSet` and counting set bits.
+bench_alloc_ds_bitset_insert(n: int) -> int {
+  bs = loop i {
+    initial .b = bitset_new();
+    while i < n;
+    (b2, _) = bitset_insert(b, i * 2);
+    b' = b2;
+  }.b;
+  bitset_count_ones(bs)
+}
+
+/// Linear `O(n)` benchmark: inserting [n] entries into open-addressed `FastMap`.
+bench_alloc_hash_fast_map(n: int) -> int {
+  fm = loop i {
+    initial .m = fast_map_new();
+    while i < n;
+    m' = fast_map_insert(m, "k_" ++ int_to_str(i * BENCH_CONST.hash_stride + 1), i);
+  }.m;
+  fast_map_len(fm)
+}
+
+/// Linear `O(n)` benchmark: bulk interning [n] distinct identifiers into `Interner`.
+bench_alloc_intern_bulk(n: int) -> int {
+  it = loop i {
+    initial .tbl = interner_new();
+    while i < n;
+    (tbl2, _) = interner_intern(tbl, "sym_" ++ int_to_str(i));
+    tbl' = tbl2;
+  }.tbl;
+  interner_len(it)
+}
+
+/// Linear `O(n)` benchmark: building `LineIndex` over [n] lines and resolving endpoints.
+bench_alloc_span_line_index(n: int) -> int {
+  src = repeat_str("line_payload_abc\n", n);
+  li = line_index_new(src);
+  lc = li.line_col(BytePos(raw: src.byte_len));
+  lc.line
+}
+
+/// Linear `O(n)` benchmark: `repeat_str` binary doubling + `json_quote_str` escaping + `sanitize_inline`.
+bench_alloc_diag_escape_and_json(n: int) -> int {
+  raw = repeat_str("x\t\"y\"\\\n", n);
+  jq = json_quote_str(raw);
+  san = sanitize_inline(raw);
+  jq.byte_len + san.byte_len
+}
+
+/// Constant-time `O(1)` zero-allocation fast-path classifier (`ExpectZero`).
+bench_o1_unicode_ws_classifier(n: int) -> int {
+  cp = if n mod 2 == 0 then BENCH_CONST.ascii_space else BENCH_CONST.ascii_letter_a;
+  if is_unicode_whitespace(cp) then 1 else 0
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+bench_neg_quadratic(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod BENCH_CONST.mod_small;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Fail-closed negative control (`ExpectZero`): intentionally allocates a heap array of size [n].
+bench_zero_neg_unexpected_alloc(n: int) -> int = loop i {
+  initial .xs: [int] = [];
+  while i < n;
+  xs' = xs.push(i);
+}.xs.len;
+
+/// Entry point required by workspace loader.
+main() -> int = bench_o1_unicode_ws_classifier(BENCH_CONST.default_n);

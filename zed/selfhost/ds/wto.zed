@@ -216,44 +216,69 @@ local type WtoDebugStep = #elem(WtoElem) | #text(Utf8String);
 /// - [elem]: WTO element to render.
 ///
 /// ## Returns
-/// Canonical `Debug` string matching Rust `format!("{elem:?}")`.
-wto_debug(elem: WtoElem) -> Utf8String = loop {
-  initial stk: [WtoDebugStep] = [#elem(elem)];
-  initial .out = "";
-  initial done = false;
-  while !done;
-  match stk.pop() {
-    #empty -> {
-      done' = true;
-    },
-    (rest, step) -> match step {
-      #text(s) -> {
-        stk' = rest;
-        out' = out ++ s;
+/// Canonical `Debug` string matching Rust `format!("{elem:?}")`. Joins [parts] via balanced pairwise
+/// reduction in `O(S log n)` bytes.
+local join_wto_chunks(parts: [Utf8String]) -> Utf8String = if parts.len == 0 { "" } else {
+  loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    cur' = loop {
+      initial idx = 0;
+      initial .nxt: [Utf8String] = [];
+      while idx < cur.len;
+      a = cur[idx] else #outOfBounds -> "";
+      if idx + 1 < cur.len {
+        b = cur[idx + 1] else #outOfBounds -> "";
+        nxt' = nxt.push(a ++ b);
+      } else {
+        nxt' = nxt.push(a);
+      };
+      idx' = idx + 2;
+    }.nxt;
+  }.cur[0]
+    else #outOfBounds -> ""
+};
+
+wto_debug(elem: WtoElem) -> Utf8String {
+  chunks = loop {
+    initial stk: [WtoDebugStep] = [#elem(elem)];
+    initial .out: [Utf8String] = [];
+    initial done = false;
+    while !done;
+    match stk.pop() {
+      #empty -> {
+        done' = true;
       },
-      #elem(cur) -> match cur {
-        #vertex(v) -> {
+      (rest, step) -> match step {
+        #text(s) -> {
           stk' = rest;
-          out' = out ++ "Vertex(NodeId(" ++ int_to_str(v.raw) ++ "))";
+          out' = out.push(s);
         },
-        #component(head, body) -> {
-          out' = out ++ "Component { head: NodeId(" ++ int_to_str(head.raw) ++ "), body: [";
-          // Push closing bracket first, then children in reverse with comma separators.
-          s1 = rest.push(#text("] }"));
-          stk' = loop {
-            initial i = body.len - 1;
-            initial .s = s1;
-            while i >= 0;
-            child = body[i] else #outOfBounds -> #vertex(NodeId(raw: 0));
-            s_c = s.push(#elem(child));
-            s' = if i > 0 then s_c.push(#text(", ")) else s_c;
-            i' = i - 1;
-          }.s;
+        #elem(cur) -> match cur {
+          #vertex(v) -> {
+            stk' = rest;
+            out' = out.push("Vertex(NodeId(" ++ int_to_str(v.raw) ++ "))");
+          },
+          #component(head, body) -> {
+            out' = out.push("Component { head: NodeId(" ++ int_to_str(head.raw) ++ "), body: [");
+            // Push closing bracket first, then children in reverse with comma separators.
+            s1 = rest.push(#text("] }"));
+            stk' = loop {
+              initial i = body.len - 1;
+              initial .s = s1;
+              while i >= 0;
+              child = body[i] else #outOfBounds -> #vertex(NodeId(raw: 0));
+              s_c = s.push(#elem(child));
+              s' = if i > 0 then s_c.push(#text(", ")) else s_c;
+              i' = i - 1;
+            }.s;
+          },
         },
       },
-    },
-  };
-}.out;
+    };
+  }.out;
+  join_wto_chunks(chunks)
+}
 
 /// Appends [elem] into `buckets[slot]` linearly at `RC=1`.
 ///

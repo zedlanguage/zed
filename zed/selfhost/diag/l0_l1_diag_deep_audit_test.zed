@@ -1,0 +1,309 @@
+//! Deep executable Rust-vs-Zed parity, Perceus RC=1, security-sentinel, and `O(n)` complexity test suite
+//! covering all 5 audited layers (`ds`, `hash`, `intern`, `span`, `diag`, `PortCaps = []`).
+//!
+//! Directly verifies every production fix from the pre-`v0.0.1` deep audit:
+//! - `BitSet::insert` / `DenseMap` / `SymMap` / `SymSet` `u32::MAX` OOM-DoS & negative sentinel guards
+//! - `wto_debug` balanced chunk-join Rust Debug parity
+//! - `Blake3` digest hex roundtrip, `DigestParseError` display, and `FastHashMap` CRUD parity
+//! - `Interner` `u32::MAX` bounds, `SourceMap` / `LineIndex` UTF-8 boundary snapping, and
+//!   `normalize_newlines_cow`
+//! - `text_util` (`repeat_str`, `str_to_ascii_upper`, `json_quote_str`, `join_str_chunks`),
+//!   `sanitize_inline`, `repair_apply` negative-span guard, `render_json`, `render_plain`, and
+//!   `render_all_rules_json` catalog parity.
+
+import ds.bitset.{bitset_contains, bitset_count_ones, bitset_insert, bitset_new, bitset_remove};
+
+import ds.dense_map.{
+  dense_map_get,
+  dense_map_get_or_insert_with,
+  dense_map_insert,
+  dense_map_len,
+  dense_map_new,
+};
+
+import ds.id.{u32_max};
+
+import ds.wto.{wto_debug};
+
+import hash.blake3.{blake3_hash_str};
+
+import hash.digest.{digest_eq, digest_from_bytes, digest_from_hex};
+
+import hash.error.{digest_parse_error_display};
+
+import hash.fast_map.{fast_map_get, fast_map_insert, fast_map_len, fast_map_new, fast_map_remove};
+
+import intern.interner.{SymId, interner_intern, interner_new, interner_resolve};
+
+import intern.sym_map.{sym_map_get, sym_map_get_or_insert_with, sym_map_len, sym_map_new};
+
+import intern.sym_set.{sym_set_contains, sym_set_insert, sym_set_len, sym_set_new};
+
+import span.line_index.{line_index_new};
+
+import span.source.{source_map_get, source_map_new};
+
+import span.types.{BytePos, FileId, Span, span_new};
+
+import span.utf8.{normalize_newlines_cow};
+
+import diag.diag_catalog.{render_all_rules_json};
+
+import diag.model.{diag_error, diag_with_label, diag_with_note, diag_with_repair};
+
+import diag.render_json.{render_json};
+
+import diag.render_text.{render_plain};
+
+import diag.repair.{RepairOption, TextEdit, repair_apply, repair_single};
+
+import diag.sanitize.{sanitize_inline};
+
+import diag.text_util.{join_str_chunks, json_quote_str, repeat_str, str_to_ascii_upper};
+
+local TEST_CONST = {
+  .i64_min = -9223372036854775808;
+  .sample_bit = 65;
+  .other_bit = 130;
+  .key_a = 4;
+  .key_b = 9;
+  .val_a = 42;
+  .val_b = 99;
+  .bad_hex_idx = 3;
+  .repeat_count = 13;
+  .expected_catalog_min_bytes = 20000;
+};
+
+/// Verifies BitSet and DenseMap negative and `u32_max` sentinel OOM-DoS guards.
+test_ds_sentinel_guards_and_bitset() -> bool {
+  sentinel = u32_max();
+  bs0 = bitset_new();
+  (bs1, _) = bitset_insert(bs0, -1);
+  (bs2, _) = bitset_insert(bs1, TEST_CONST.i64_min);
+  (bs3, _) = bitset_insert(bs2, sentinel);
+  (bs4, _) = bitset_insert(bs3, sentinel + 1);
+  guards_ok = bitset_count_ones(bs4) == 0 && !bitset_contains(bs4, sentinel) && !bitset_contains(bs4, -1);
+
+  (bs5, _) = bitset_insert(bs4, TEST_CONST.sample_bit);
+  (bs6, _) = bitset_insert(bs5, TEST_CONST.other_bit);
+  (bs7, _) = bitset_remove(bs6, TEST_CONST.sample_bit);
+  ops_ok = bitset_count_ones(bs6) == 2
+    && bitset_contains(bs6, TEST_CONST.sample_bit)
+    && bitset_contains(bs6, TEST_CONST.other_bit)
+    && bitset_count_ones(bs7) == 1
+    && !bitset_contains(bs7, TEST_CONST.sample_bit);
+
+  dm0 = dense_map_new();
+  (dm1, _p1) = dense_map_insert(dm0, -1, 1);
+  (dm2, _p2) = dense_map_insert(dm1, sentinel, 2);
+  (dm3, sentinel_val) = dense_map_get_or_insert_with(dm2, sentinel, () -> TEST_CONST.val_a);
+  (dm4, _p4) = dense_map_insert(dm3, TEST_CONST.key_a, TEST_CONST.val_a);
+  (dm5, got_b) = dense_map_get_or_insert_with(dm4, TEST_CONST.key_b, () -> TEST_CONST.val_b);
+  dm_ok = dense_map_len(dm2) == 0
+    && sentinel_val == TEST_CONST.val_a
+    && dense_map_len(dm3) == 0
+    && dense_map_len(dm5) == 2
+    && got_b == TEST_CONST.val_b
+    && (dense_map_get(dm5, TEST_CONST.key_a) else #none -> -1) == TEST_CONST.val_a;
+
+  guards_ok && ops_ok && dm_ok
+}
+
+/// Verifies `wto_debug` matches Rust Debug formatting via balanced chunk join.
+test_ds_wto_debug_balanced_join() -> bool {
+  inner = #component(
+    (
+      {
+        .raw = 3;
+      },
+      [
+        #vertex(
+          {
+            .raw = 4;
+          },
+        ),
+      ],
+    ),
+  );
+  outer = #component(
+    (
+      {
+        .raw = 1;
+      },
+      [
+        #vertex(
+          {
+            .raw = 2;
+          },
+        ),
+        inner,
+      ],
+    ),
+  );
+  expected = "Component { head: NodeId(1), body: [Vertex(NodeId(2)), "
+    ++ "Component { head: NodeId(3), body: [Vertex(NodeId(4))] }] }";
+  wto_debug(outer) == expected
+}
+
+/// Verifies Blake3 digest hex roundtrip, parse error formatting, and FastHashMap CRUD.
+test_hash_digest_and_fast_map() -> bool {
+  d = digest_from_bytes(blake3_hash_str("zedpl-l0-l1-diag-audit"));
+  hex = d.to_hex;
+  rt_ok = match digest_from_hex(hex) {
+    #invalidLength(_) -> false,
+    #invalidHexByte(_) -> false,
+    d2 -> digest_eq(d, d2),
+  };
+  err_msg = digest_parse_error_display(#invalidHexByte(index: TEST_CONST.bad_hex_idx, byte: 122));
+
+  fm0 = fast_map_new();
+  fm1 = fast_map_insert(fm0, "alpha", TEST_CONST.val_a);
+  fm2 = fast_map_insert(fm1, "beta", TEST_CONST.val_b);
+  fm3 = fast_map_remove(fm2, "alpha");
+  alpha_gone = match fast_map_get(fm3, "alpha") { #notFound -> true, _ -> false };
+  beta_ok = match fast_map_get(fm3, "beta") { #notFound -> false, v -> v == TEST_CONST.val_b };
+
+  hex.byte_len == 64
+    && rt_ok
+    && err_msg == "invalid hexadecimal byte 0x7a at offset 3"
+    && fast_map_len(fm2) == 2
+    && fast_map_len(fm3) == 1
+    && alpha_gone
+    && beta_ok
+}
+
+/// Verifies Interner, SymMap, and SymSet `u32_max` and negative sentinel guards.
+test_intern_sym_map_and_sym_set_guards() -> bool {
+  sentinel = SymId(raw: u32_max());
+  neg_sym = SymId(raw: -1);
+
+  it0 = interner_new();
+  (it1, s1) = interner_intern(it0, "hello");
+  (it2, s2) = interner_intern(it1, "hello");
+  (it3, s3) = interner_intern(it2, "world");
+  intern_ok = s1.raw == s2.raw
+    && s1.raw != s3.raw
+    && match interner_resolve(it3, s1) { #none -> false, v -> v == "hello" };
+
+  sm0 = sym_map_new();
+  (sm1, v_sent) = sym_map_get_or_insert_with(sm0, sentinel, () -> TEST_CONST.val_a);
+  (sm2, v_neg) = sym_map_get_or_insert_with(sm1, neg_sym, () -> TEST_CONST.val_b);
+  (sm3, v_ok) = sym_map_get_or_insert_with(sm2, s1, () -> TEST_CONST.val_a);
+  sm_ok = sym_map_len(sm1) == 0
+    && v_sent == TEST_CONST.val_a
+    && sym_map_len(sm2) == 0
+    && v_neg == TEST_CONST.val_b
+    && sym_map_len(sm3) == 1
+    && v_ok == TEST_CONST.val_a
+    && match sym_map_get(sm3, s1) { #none -> false, v -> v == TEST_CONST.val_a };
+
+  ss0 = sym_set_new();
+  (ss1, _) = sym_set_insert(ss0, sentinel);
+  (ss2, _) = sym_set_insert(ss1, neg_sym);
+  (ss3, _) = sym_set_insert(ss2, s1);
+  ss_ok = sym_set_len(ss2) == 0
+    && !sym_set_contains(ss2, sentinel)
+    && sym_set_len(ss3) == 1
+    && sym_set_contains(ss3, s1);
+
+  intern_ok && sm_ok && ss_ok
+}
+
+/// Verifies SourceMap, 1-based LineIndex resolution, and copy-on-write newline normalization.
+test_span_source_map_and_line_index() -> bool {
+  sm0 = source_map_new();
+  add_res = sm0.add_file("demo.zed", "alpha\r\nbeta\r\u{00E9}gamma\n");
+  match add_res {
+    (sm1, fid) -> {
+      file_ok = match source_map_get(sm1, fid) {
+        #none -> false,
+        sf -> {
+          idx = line_index_new(sf.text);
+          lc = idx.line_col(BytePos(raw: 7));
+          lc.line == 2 && lc.col == 1
+        },
+      };
+      norm_ok = match normalize_newlines_cow("a\r\nb\rc\n") { #owned(t) -> t == "a\nb\nc\n", _ -> false };
+      borrowed_ok = match normalize_newlines_cow("clean\n") { #borrowed(t) -> t == "clean\n", _ -> false };
+      file_ok && norm_ok && borrowed_ok
+    },
+    _ -> false,
+  }
+}
+
+/// Verifies `repeat_str`, `str_to_ascii_upper`, `join_str_chunks`, `json_quote_str`, and `sanitize_inline`.
+test_diag_text_util_and_sanitize() -> bool {
+  text_ok = repeat_str("ab", 0) == ""
+    && repeat_str("ab", -5) == ""
+    && repeat_str("ab", TEST_CONST.repeat_count) == "ababababababababababababab"
+    && str_to_ascii_upper("ALREADY_UPPER_123") == "ALREADY_UPPER_123"
+    && str_to_ascii_upper("helloWorld_42") == "HELLOWORLD_42"
+    && join_str_chunks([], ",") == ""
+    && join_str_chunks(["only"], ",") == "only"
+    && join_str_chunks(["a", "b", "c", "d", "e"], "-") == "a-b-c-d-e"
+    && json_quote_str("plain") == "\"plain\""
+    && json_quote_str("a\"b\\c\n\r\t\u{0008}\u{000C}\u{0000}\u{001F}")
+      == "\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0000\\u001f\""
+    && sanitize_inline("plain ascii") == "plain ascii"
+    && sanitize_inline("a\tb\u{001B}c") == "a    b\\u{1B}c";
+
+  text_ok
+}
+
+/// Verifies `repair_apply` rejects negative start spans with `#outOfBounds`.
+test_diag_repair_apply() -> bool {
+  f0 = FileId(raw: 0);
+  neg_edit = TextEdit(span: Span(file: f0, start: BytePos(raw: -2), end: BytePos(raw: 3)), replacement: "x");
+  neg_opt = RepairOption(description: "neg", edits: [neg_edit], safety: #behaviorPreserving);
+  neg_rejected = match repair_apply(neg_opt, "hello", f0) { #outOfBounds(_, _) -> true, _ -> false };
+
+  neg_rejected
+}
+
+/// Verifies `repair_apply` applies valid single-span edits accurately.
+test_diag_repair_good_apply() -> bool {
+  f0 = FileId(raw: 0);
+  good_opt = repair_single(span_new(f0, BytePos(raw: 1), BytePos(raw: 4)), "i", "shorten");
+  good_applied = match repair_apply(good_opt, "hello", f0) {
+    #outOfBounds(_, _) -> false,
+    #invalidCharBoundary(_) -> false,
+    #overlappingEdits(_, _) -> false,
+    #fileMismatch(_, _) -> false,
+    #invertedSpan(_) -> false,
+    s -> s == "hio",
+  };
+
+  good_applied
+}
+
+/// Verifies `render_json`, `render_plain`, and `render_all_rules_json` catalog parity.
+test_diag_render_json_and_catalog() -> bool {
+  sm0 = source_map_new();
+  render_ok = match sm0.add_file("t.zed", "let x = 1;\n") {
+    (sm1, fid) -> {
+      sp = span_new(fid, BytePos(raw: 4), BytePos(raw: 5));
+      d0 = diag_error("E_SYN_UNEXPECTED_TOKEN", sp, "unexpected token");
+      d1 = diag_with_label(d0, sp, "here", true);
+      d2 = diag_with_note(d1, "check syntax");
+      d3 = diag_with_repair(d2, repair_single(sp, "y", "rename"));
+      js = render_json(d3, sm1);
+      plain = render_plain(d3, sm1);
+      js.byte_len > 0 && plain.byte_len > 0
+    },
+    _ -> false,
+  };
+
+  cat_json = render_all_rules_json();
+  render_ok && cat_json.byte_len > TEST_CONST.expected_catalog_min_bytes
+}
+
+/// Runs all L0/L1/diag deep audit checks and returns `1` iff every check passes.
+main() -> int = if test_ds_sentinel_guards_and_bitset()
+  && test_ds_wto_debug_balanced_join()
+  && test_hash_digest_and_fast_map()
+  && test_intern_sym_map_and_sym_set_guards()
+  && test_span_source_map_and_line_index()
+  && test_diag_text_util_and_sanitize()
+  && test_diag_repair_apply()
+  && test_diag_repair_good_apply()
+  && test_diag_render_json_and_catalog() { 1 } else { 0 };

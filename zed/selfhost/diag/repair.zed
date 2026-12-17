@@ -343,7 +343,7 @@ repair_apply(opt: RepairOption, source: Utf8String, file: FileId) -> Utf8String 
         err' = #fileMismatch(file, e.span.file);
       } else if s > end {
         err' = #invertedSpan(e.span);
-      } else if end > source.byte_len {
+      } else if s < 0 || end > source.byte_len {
         err' = #outOfBounds(e.span, source.byte_len);
       } else if !is_char_boundary(source, s) || !is_char_boundary(source, end) {
         err' = #invalidCharBoundary(e.span);

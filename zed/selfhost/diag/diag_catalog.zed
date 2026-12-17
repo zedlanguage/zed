@@ -5,6 +5,8 @@
 //! them in strict ASCII `code` order, exposes an `O(1)` open-addressed ASCII-case-insensitive lookup index
 //! ([RuleCatalog] / `RuleIndex`), and renders deterministic RFC 8259 JSON arrays.
 
+import diag.text_util.{join_str_chunks};
+
 import diag.diag_catalog_index.{RuleIndex, rule_index_from_rules, rule_index_get, rule_index_lookup};
 
 import diag.diag_catalog_part1a.{rules_part1a};
@@ -220,13 +222,11 @@ lookup_rule(code: Utf8String) -> RuleExplain | #none {
 /// Deterministic JSON array string `[...]`.
 render_all_rules_json() -> Utf8String {
   rules = all_rules();
-  inner = loop i {
-    initial .out = "";
+  chunks = loop i {
+    initial .out: [Utf8String] = [];
     while i < rules.len;
-    // Comma-separate the rules, which are already in code order.
-    sep = if i > 0 then "," else "";
     piece = match rules[i] { #outOfBounds -> "", r -> rule_explain_render_json(r) };
-    out' = out ++ sep ++ piece;
+    out' = out.push(piece);
   }.out;
-  "[" ++ inner ++ "]"
+  "[" ++ join_str_chunks(chunks, ",") ++ "]"
 }
