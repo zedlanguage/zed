@@ -115,7 +115,7 @@ pub(super) fn classify_refusal(
 /// parameters and verifies it with [`check_lowered_dag`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "single-expression symbolic Taylor fallback needs AST, resolution, types, owner params, target expr, carrier, and contract"
+    reason = "single-expression symbolic Taylor fallback needs AST, resolution, types, owner params"
 )]
 pub(super) fn verify_expr_direct(
     ast: &AstArena,
@@ -192,7 +192,7 @@ struct LowerCtx<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "iterative DAG lowerer seeds bounded params (offsetting method receivers) and lowers one pure arithmetic subtree"
+    reason = "iterative DAG lowerer seeds bounded params (offsetting method receivers) and lowers one"
 )]
 fn lower_expr_dag(
     ast: &AstArena,

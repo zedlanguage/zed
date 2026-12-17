@@ -129,7 +129,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "top-level expression and push declaration collection registers optional root node and enqueues expressions"
+        reason = "top-level expression and push declaration collection registers optional root node and"
     )]
     fn collect_expr_or_push(
         &mut self,
@@ -224,7 +224,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "callable registration captures AST signature, span, method flag, cryptosafe flag, parent, and annotations"
+        reason = "callable registration captures AST signature, span, method flag, cryptosafe flag"
     )]
     fn register_fn(
         &mut self,

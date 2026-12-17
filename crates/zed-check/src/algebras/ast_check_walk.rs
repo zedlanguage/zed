@@ -387,7 +387,7 @@ fn collect_container_children(expr: &Expr) -> Vec<ExprId> {
     let mut out = Vec::new();
     match expr {
         Expr::Display(DisplayExpr::Set(items)) => out.extend_from_slice(items),
-        Expr::Display(DisplayExpr::Map(entries)) => {
+        Expr::Display(DisplayExpr::Map(entries) | DisplayExpr::BiMap(entries)) => {
             for &(k, v) in entries {
                 out.push(k);
                 out.push(v);

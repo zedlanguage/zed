@@ -323,7 +323,8 @@ pub(super) fn make_param_sink_violation(
         E_TAINT_PARAM_VIOLATION,
         arg_span,
         format!(
-            "call to `{callee_name}` parameter {param_idx} flows into a clean-only sink and expects `taint(#clean)`, but argument carries `taint({actual_str})`"
+            "call to `{callee_name}` parameter {param_idx} flows into a clean-only sink and expects \
+                `taint(#clean)`, but argument carries `taint({actual_str})`"
         ),
     )
     .with_secondary_label(

@@ -41,9 +41,22 @@ pub(crate) fn map_call_args_to_slots(
         slots[0] = Some(SlotArg::Expr(recv));
         next_pos = 1;
     }
+    let param_idx: Option<zed_hash::FastHashMap<SymId, usize>> =
+        (callee.params.len() > 8).then(|| {
+            callee
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.name, i))
+                .collect()
+        });
     for arg in args {
         if let Some(label) = arg.label {
-            if let Some(idx) = callee.params.iter().position(|p| p.name == label) {
+            let found = match &param_idx {
+                Some(map) => map.get(&label).copied(),
+                None => callee.params.iter().position(|p| p.name == label),
+            };
+            if let Some(idx) = found {
                 slots[idx] = Some(match arg.value {
                     Some(e) => SlotArg::Expr(e),
                     None => SlotArg::Punned(label),

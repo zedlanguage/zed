@@ -72,7 +72,7 @@ impl TaintBuilder<'_> {
     /// `rule`'s clean-arg slots (`O-B6` / `sqlQuery()` / `Db().query()`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "omitted sink default check maps supplied slots left-to-right and reports clean-slot violations"
+        reason = "omitted sink default check maps supplied slots left-to-right and reports clean-slot"
     )]
     pub(super) fn check_omitted_sink_defaults(
         &mut self,

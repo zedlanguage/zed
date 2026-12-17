@@ -151,7 +151,8 @@ fn parse_fuel_annot(
         push_invalid_fuel(
             env,
             annot.args[0].span,
-            "`@fuel(n)` argument must be a compile-time constant integer (`n : int[1..]`), not a runtime expression",
+            "`@fuel(n)` argument must be a compile-time constant integer (`n : int[1..]`), not a \
+                runtime expression",
         );
         return;
     };
@@ -177,11 +178,10 @@ fn parse_fuel_annot(
 }
 
 fn push_invalid_fuel(env: &mut TypeEnv, span: Span, msg: impl Into<String>) {
-    env.push_diag(
-        DiagDoc::error(E_INVALID_FUEL, span, msg).with_note(
-            "supply a positive compile-time constant such as `@fuel(1000)` (exhaustion returns `#fuelExhausted`)",
-        ),
-    );
+    env.push_diag(DiagDoc::error(E_INVALID_FUEL, span, msg).with_note(
+        "supply a positive compile-time constant such as `@fuel(1000)` (exhaustion returns \
+                `#fuelExhausted`)",
+    ));
 }
 
 /// Strictly iterative compile-time constant integer evaluator for annotation

@@ -180,7 +180,7 @@ impl TaintBuilder<'_> {
     /// [`super::dispatch_work`].
     #[expect(
         clippy::too_many_arguments,
-        reason = "HOF sink dispatch maps receiver/args onto callee parameter-call sites, joins return taint, and reports violations"
+        reason = "HOF sink dispatch maps receiver/args onto callee parameter-call sites, joins return"
     )]
     pub(super) fn apply_callee_param_fn_calls(
         &mut self,

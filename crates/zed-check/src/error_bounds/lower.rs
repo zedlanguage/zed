@@ -78,7 +78,7 @@ pub fn check_ast_approx_bounds(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "checks one annotated function against AST, interner, ResolvedUnit, TypedUnit, signature types, and annotation"
+    reason = "checks one annotated function against AST, interner, ResolvedUnit, TypedUnit, signature"
 )]
 fn check_single_approx_fn(
     ast: &AstArena,
@@ -124,7 +124,7 @@ struct LowerCtx<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "iterative lowerer converts AST body and typed parameter bounds into a portable LoweredNumericDag"
+    reason = "iterative lowerer converts AST body and typed parameter bounds into a portable"
 )]
 fn lower_fn_body(
     ast: &AstArena,

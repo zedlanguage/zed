@@ -99,6 +99,10 @@ pub(crate) fn collect_canonical_tables(
     interner: &Interner,
     extracted_targets: &[(u32, String)],
 ) -> (CanonicalIdTable, CanonicalIdTable) {
+    let target_map: zed_hash::FastHashMap<u32, &str> = extracted_targets
+        .iter()
+        .map(|(id, k)| (*id, k.as_str()))
+        .collect();
     let mut syms: Vec<(u32, String)> = Vec::new();
     let mut targets: Vec<(u32, String)> = Vec::new();
     let mut stack = vec![witness];
@@ -115,8 +119,8 @@ pub(crate) fn collect_canonical_tables(
                 }
             }
             WitnessDetail::VerifiedCall { target_id, .. } => {
-                if let Some((_, key)) = extracted_targets.iter().find(|(id, _)| id == target_id) {
-                    targets.push((*target_id, key.clone()));
+                if let Some(&key) = target_map.get(target_id) {
+                    targets.push((*target_id, key.to_string()));
                 }
             }
             _ => {}

@@ -30,7 +30,7 @@ impl TaintBuilder<'_> {
     /// parameter-derived branch so return flow is preserved.
     #[expect(
         clippy::too_many_arguments,
-        reason = "callee param-call recorder handles direct, chained, mixed-branch, field-path, and outer calls"
+        reason = "callee param-call recorder handles direct, chained, mixed-branch, field-path, and"
     )]
     pub(super) fn record_callee_param_calls(
         &mut self,

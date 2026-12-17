@@ -87,7 +87,10 @@ pub(super) fn check_unit_equivalents(
                 if let Some(ea) = equiv_annot {
                     refusals.push(CostRefusal::EquivalentInvalid {
                         span: ea.span,
-                        detail: "`@equivalent` must annotate a function or `if s < t { f(x) } else { g(x) }` switch".to_owned(),
+                        detail:
+                            "`@equivalent` must annotate a function or `if s < t { f(x) } else { \
+                            g(x) }` switch"
+                                .to_owned(),
                     });
                 }
             }
@@ -161,7 +164,9 @@ fn validate_equiv_site(
         if require_inputs && !has_inputs {
             refusals.push(CostRefusal::EquivalentInvalid {
                 span: annot.span,
-                detail: "`@equivalent` requires `inputs: <generator>` under `--strict` or `@cost(#required);`".to_owned(),
+                detail: "`@equivalent` requires `inputs: <generator>` under `--strict` or \
+                    `@cost(#required);`"
+                    .to_owned(),
             });
         }
         return;
@@ -169,7 +174,10 @@ fn validate_equiv_site(
     let Some(threshold) = parse_size_threshold(ast, interner, *cond) else {
         refusals.push(CostRefusal::EquivalentInvalid {
             span: ast.expr_span(*cond).unwrap_or(annot.span),
-            detail: "`@equivalent` condition must compare a size expression against a compile-time constant `t >= 1` (`s < t` or `s <= t`)".to_owned(),
+            detail:
+                "`@equivalent` condition must compare a size expression against a compile-time \
+                constant `t >= 1` (`s < t` or `s <= t`)"
+                    .to_owned(),
         });
         return;
     };

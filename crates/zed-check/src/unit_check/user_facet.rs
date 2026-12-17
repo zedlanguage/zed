@@ -168,11 +168,13 @@ impl UserFacetChecker {
                     E_UNIT_USER_FACET_LAW,
                     span,
                     format!(
-                        "`#evidence` facet `{facet_name}` cannot be read via `::{facet_name}` at runtime stage"
+                        "`#evidence` facet `{facet_name}` cannot be read via `::{facet_name}` at \
+                            runtime stage"
                     ),
                 )
                 .with_note(
-                    "evidence facets never enter value equality and their `::` reads are compile-time-stage only (§2.1)",
+                    "evidence facets never enter value equality and their `::` reads are \
+                        compile-time-stage only (§2.1)",
                 ),
             ));
         }

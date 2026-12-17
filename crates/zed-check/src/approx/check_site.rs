@@ -59,7 +59,8 @@ impl Checker<'_> {
                             "`@approx` error budget could not be statically verified",
                         )
                         .with_note(
-                            "narrow input domains, simplify the expression to verifiable pure arithmetic, or remove `@approx`",
+                            "narrow input domains, simplify the expression to verifiable pure \
+                                arithmetic, or remove `@approx`",
                         )
                         .with_repair(RepairOption::single(
                             s.span,
@@ -111,7 +112,8 @@ impl Checker<'_> {
                     "`@approx` value depends on `#secret` data",
                 )
                 .with_note(
-                    "approximate lowerings on secret-dependent paths may leak through timing or result variance",
+                    "approximate lowerings on secret-dependent paths may leak through timing or result \
+                        variance",
                 )
                 .with_repair(remove()),
             );

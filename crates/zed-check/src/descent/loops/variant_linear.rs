@@ -266,7 +266,7 @@ fn parse_step_val_impl(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "iterative step-val parser threads AST, interner, expr id, symbol sets, env, primed flag, and stacks"
+    reason = "iterative step-val parser threads AST, interner, expr id, symbol sets, env, primed flag"
 )]
 fn push_parse_step(
     ast: &AstArena,
@@ -391,7 +391,10 @@ mod tests {
     #[test]
     fn variant_linear_floor_div_block_and_error_edges() {
         let mut i = Interner::new();
-        let src = "f(k: int, d: int, b: bool, r: int, xs: [int]) = (k - 1, (k div 2) + (k div 2), -(k div 2), (k div 2) * 2, k * k, k div d, k div 0, (k div 2) div 2, k > 0, k div 2, g(k) + xs[0] + r.x + !b + \"s\" + #ok + (xs[0] else #outOfBounds -> 0) + true, (k div 2) + 1, 1 + (k div 2), (k div 2) - 1, 1 - (k div 2), 2 * k, k * 2, [1], r.x);";
+        let src = "f(k: int, d: int, b: bool, r: int, xs: [int]) = (k - 1, (k div 2) + (k div 2), -(k div \
+            2), (k div 2) * 2, k * k, k div d, k div 0, (k div 2) div 2, k > 0, k div 2, g(k) + \
+            xs[0] + r.x + !b + \"s\" + #ok + (xs[0] else #outOfBounds -> 0) + true, (k div 2) + 1, \
+            1 + (k div 2), (k div 2) - 1, 1 - (k div 2), 2 * k, k * 2, [1], r.x);";
         let mut p = parse_module(FileId(0), src, &mut i);
         let vs: FastHashSet<SymId> = [i.intern("k"), i.intern("d")].into_iter().collect();
         let bl: FastHashSet<SymId> = FastHashSet::default();

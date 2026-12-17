@@ -365,7 +365,7 @@ pub(super) fn add_call_effect_edges(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "call-edge connector threads graph context, caller, args, offset, hof flag, callees, mask, builder, and buffer"
+    reason = "call-edge connector threads graph context, caller, args, offset, hof flag, callees, mask"
 )]
 fn wire_call_and_callbacks(
     gb: &GraphBuild<'_>,

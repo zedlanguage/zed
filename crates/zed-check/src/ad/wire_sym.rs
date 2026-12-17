@@ -411,7 +411,13 @@ mod tests {
                 .any(|c| *c == E_AD_ARITY_MISMATCH)
         );
         // bool symbolic (nnf/cnf): curried, applied, non-bool, wrong value arity
-        assert!(check("f(a: bool, b: bool) -> bool = a && b; main() -> bool { g = nnf(f); g(true, false) }").is_empty());
+        assert!(
+            check(
+                "f(a: bool, b: bool) -> bool = a && b; main() -> bool { g = nnf(f); g(true, \
+            false) }"
+            )
+            .is_empty()
+        );
         assert!(check("f(a: bool) -> bool = !a; main() -> bool = cnf(f, true);").is_empty());
         assert!(
             check(r#"f(x: Utf8String) -> Utf8String = x; main() -> Utf8String = dnf(f, "a");"#)
@@ -423,13 +429,20 @@ mod tests {
                 .iter()
                 .any(|c| *c == E_AD_ARITY_MISMATCH)
         );
-        // simplify/expand param float check + options (laws, kinks, axis, checkpoints: 0, steps, unknown label)
+        // simplify/expand param float check + options (laws, kinks, axis, checkpoints: 0, steps,
+        // unknown label)
         assert!(
             check("f(p: (f64, int)) -> int = 1; main() -> int { s = simplify(f); s((1.0, 2)) }")
                 .iter()
                 .any(|c| *c == E_SYM_FLOAT_LAWS)
         );
-        assert!(check("f(x: f64) -> f64 = x; main() -> f64 = derivative(f, 1.0, kinks: #zero, axis: 0, steps: 2);").is_empty());
+        assert!(
+            check(
+                "f(x: f64) -> f64 = x; main() -> f64 = derivative(f, 1.0, kinks: #zero, axis: 0, \
+            steps: 2);"
+            )
+            .is_empty()
+        );
         assert!(
             check("f(x: f64) -> f64 = x; main() -> f64 = derivative(f, 1.0, checkpoints: 0);")
                 .iter()

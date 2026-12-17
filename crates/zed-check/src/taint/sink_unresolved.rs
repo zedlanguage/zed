@@ -66,7 +66,7 @@ impl TaintBuilder<'_> {
     /// clean-param wrapper, or lambda alongside tainted arguments.
     #[expect(
         clippy::too_many_arguments,
-        reason = "unresolved HOF check inspects receiver and explicit/punned operands against sinks and wrappers"
+        reason = "unresolved HOF check inspects receiver and explicit/punned operands against sinks and"
     )]
     pub(super) fn check_unresolved_hof_sink_args(
         &mut self,
@@ -291,7 +291,7 @@ impl TaintBuilder<'_> {
             Expr::Array(items) | Expr::Tuple(items) | Expr::Display(DisplayExpr::Set(items)) => {
                 stack.extend(items.iter().copied());
             }
-            Expr::Display(DisplayExpr::Map(pairs)) => {
+            Expr::Display(DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs)) => {
                 for &(k, v) in pairs {
                     stack.push(k);
                     stack.push(v);
@@ -308,7 +308,7 @@ impl TaintBuilder<'_> {
     /// arena [`SlotSetId`] handle and `supplied` flags.
     #[expect(
         clippy::too_many_arguments,
-        reason = "slot builder maps receiver, explicit/punned call args, and omitted defaults onto callee slots"
+        reason = "slot builder maps receiver, explicit/punned call args, and omitted defaults onto"
     )]
     pub(super) fn build_mapped_slots(
         &mut self,

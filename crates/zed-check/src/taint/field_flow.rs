@@ -383,21 +383,19 @@ impl TaintBuilder<'_> {
     /// Fast `O(|matching|)` lookup for `base.f1.f2...fk` where `base` is a
     /// resolved `Expr::Name(def_id)`, avoiding cloning all `N` sibling fields
     /// of large records on every field read (`recfields`, `R6-R9-U4`).
-    pub(super) fn try_direct_def_field_flow(
+    fn resolve_direct_field_chain(
         &self,
         mut cur: ExprId,
         first_field: SymId,
-        cur_owner: Option<u32>,
-        deps: Option<&mut FlowReadDeps>,
-    ) -> Option<ExprFlowVal> {
-        let mut rev_path = vec![first_field];
+    ) -> Option<Option<(DefId, Vec<SymId>)>> {
+        let mut path = vec![first_field];
         loop {
             if self.effects.is_branch_dead(cur) {
-                return Some(ExprFlowVal::default());
+                return Some(None);
             }
             match self.ast.expr(cur)? {
                 Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
-                    rev_path.push(*field);
+                    path.push(*field);
                     cur = *receiver;
                 }
                 Expr::Name(_) => break,
@@ -407,10 +405,23 @@ impl TaintBuilder<'_> {
         let Resolution::Single(def_id) = *self.resolved.expr_resolution(cur)? else {
             return None;
         };
+        path.reverse();
+        Some(Some((def_id, path)))
+    }
+
+    pub(super) fn try_direct_def_field_flow(
+        &self,
+        cur: ExprId,
+        first_field: SymId,
+        cur_owner: Option<u32>,
+        deps: Option<&mut FlowReadDeps>,
+    ) -> Option<ExprFlowVal> {
+        let Some((def_id, rev_path)) = self.resolve_direct_field_chain(cur, first_field)? else {
+            return Some(ExprFlowVal::default());
+        };
         if let Some(d) = deps {
             d.defs.push(def_id);
         }
-        rev_path.reverse();
         let mut out = ExprFlowVal::default();
         let mut had_fields = false;
         let def_collapsed = self.flows.local_flow_collapsed.contains(&def_id);

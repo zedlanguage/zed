@@ -1,28 +1,27 @@
-//! Carrier detection, operation-family scanning, and `prefer:` / `strategy:` /
-//! declared-target compatibility rules for `@approx` sites (`design/04-05 §4.2`,
-//! `§5`, `§6`, `§7`, `§8.4`).
+//! Carrier detection and `prefer:` / `strategy:` compatibility (`design/04-05 §4.2-§8.4`).
 
 #![forbid(unsafe_code)]
 
+use super::spec::{ToleranceValue, classify_tolerance};
+use super::{ApproxAnnotSpec, ApproxPreferHint, ApproxStrategy};
+use crate::{
+    effects::{EffectTable, push_non_block_children, push_stmt_body_exprs},
+    env::TypedUnit,
+    error_bounds::NumericCarrier,
+    inexact::{ApproxBounds, PrecisionLevel},
+    quant::{QuantCarrierType, parse_ast_quant_or_fixed_type},
+};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_num::Rat;
 use zed_syntax::ast::{
     AstArena, BinOp, Decl, DeclId, Expr, ExprId, Type as AstType, TypeId as AstTypeId,
 };
-use zed_types::quant::{FixedSpec, QuantSpec};
-use zed_types::{FloatKind, TypeNode};
+use zed_types::{
+    FloatKind, TypeNode,
+    quant::{FixedSpec, QuantSpec},
+};
 
-use crate::effects::{EffectTable, push_non_block_children, push_stmt_body_exprs};
-use crate::env::TypedUnit;
-use crate::error_bounds::NumericCarrier;
-use crate::inexact::{ApproxBounds, PrecisionLevel};
-use crate::quant::{QuantCarrierType, parse_ast_quant_or_fixed_type};
-
-use super::spec::{ToleranceValue, classify_tolerance};
-use super::{ApproxAnnotSpec, ApproxPreferHint, ApproxStrategy};
-
-/// Resolved top-level `Fixed(m, n)` and `Quant(...)` type aliases.
 #[derive(Default)]
 pub(super) struct TargetAliases {
     fixed: FastHashMap<SymId, FixedSpec>,
@@ -358,7 +357,10 @@ pub(super) fn prefer_unsatisfiable(spec: &ApproxAnnotSpec) -> Option<String> {
     }
     let step = crate::error_bounds::rat_inv_pow2(bits);
     (*rel < step).then(|| {
-        format!("preferred format resolves only 2^-{bits} ({step}) relative steps; relErr {rel} falls back to the strict carrier")
+        format!(
+            "preferred format resolves only 2^-{bits} ({step}) relative steps; \
+            relErr {rel} falls back to the strict carrier"
+        )
     })
 }
 
@@ -389,7 +391,8 @@ pub(super) fn target_conflict(
     let p = prefer?;
     match target {
         DeclaredTarget::Fixed if p.is_float_format() || p.is_quantized() => Some(
-            "a `Fixed(m, n)` result is an exact integer carrier and cannot prefer a float or quantized format",
+            "a `Fixed(m, n)` result is an exact integer carrier and cannot \
+             prefer a float or quantized format",
         ),
         DeclaredTarget::Quant if p == ApproxPreferHint::Fixed => {
             Some("a `Quant(...)` result cannot be auto-integerized with `prefer: #fixed`")
@@ -475,25 +478,22 @@ fn parse_return_upper_bound(
     }
 }
 
-/// Unit roundoff and underflow floor violations for `spec` on `carrier`.
 pub(super) fn below_roundoff(spec: &ApproxAnnotSpec, carrier: NumericCarrier) -> Option<String> {
-    if let Some(rel) = &spec.rel_err {
-        let u = carrier.unit_roundoff();
-        if *rel < u {
-            return Some(format!(
-                "relErr {rel} is below the `{}` unit roundoff {u}",
-                carrier.label()
-            ));
-        }
+    let (lbl, u) = (carrier.label(), carrier.unit_roundoff());
+    if let Some(rel) = &spec.rel_err
+        && *rel < u
+    {
+        return Some(format!(
+            "relErr {rel} is below the `{lbl}` unit roundoff {u}"
+        ));
     }
-    if let Some(abs) = &spec.abs_err {
-        let floor: Rat = carrier.abs_floor();
-        if *abs < floor {
-            return Some(format!(
-                "absErr {abs} is below the `{}` underflow floor {floor}",
-                carrier.label()
-            ));
-        }
+    let floor: Rat = carrier.abs_floor();
+    if let Some(abs) = &spec.abs_err
+        && *abs < floor
+    {
+        return Some(format!(
+            "absErr {abs} is below the `{lbl}` underflow floor {floor}"
+        ));
     }
     None
 }

@@ -81,7 +81,8 @@ pub struct PolyUnitScheme {
     pub name: SymId,
     /// Sorted free kernel unit variables (`UnitSolution::free_vars`).
     pub quantified_vars: Vec<UnitVarId>,
-    /// Quantified variables used inside `*`, `/`, `^`, or `sqrt` (cannot instantiate to point units, `§4.10.3`).
+    /// Quantified variables used inside `*`, `/`, `^`, or `sqrt` (cannot instantiate to point units,
+    /// `§4.10.3`).
     pub product_vars: FastHashSet<UnitVarId>,
     /// Generalized parameter specifications.
     pub params: Vec<PolyParamSpec>,
@@ -253,7 +254,8 @@ pub(crate) fn poly_solver_err_to_diag(
                 E_UNIT_POLYMORPHIC_ERROR,
                 span,
                 format!(
-                    "unsatisfiable polymorphic unit constraints at constraint #{constraint_index} (residual factor `{m_str}`)"
+                    "unsatisfiable polymorphic unit constraints at constraint #{constraint_index} \
+                        (residual factor `{m_str}`)"
                 ),
             )
         }

@@ -225,13 +225,15 @@ pub struct AlgebraFlags {
     pub alternative: bool,
     /// Algebra is power-associative (`x^n` well-defined for all integers; `true` on all four).
     pub power_assoc: bool,
-    /// Two-sided `/` operator is defined (`true` on `Real`/`Complex` over `rat`/float; `false` on `Quat`/`Oct`/`int`).
+    /// Two-sided `/` operator is defined (`true` on `Real`/`Complex` over `rat`/float; `false` on
+    /// `Quat`/`Oct`/`int`).
     pub has_div: bool,
     /// Algebra forms a commutative field over `rat`/float (`Real`, `Complex`).
     pub is_field: bool,
     /// Algebra forms a non-commutative skew field over `rat`/float (`Quat`).
     pub is_skew_field: bool,
-    /// Ring/field laws hold exactly without rounding (`true` on `int`/`rat`; strictly `false` on IEEE floats).
+    /// Ring/field laws hold exactly without rounding (`true` on `int`/`rat`; strictly `false` on
+    /// IEEE floats).
     pub exact_ring_laws: bool,
 }
 

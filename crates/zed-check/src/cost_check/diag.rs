@@ -151,51 +151,102 @@ impl CostRefusal {
     #[must_use]
     pub fn to_diag(&self) -> DiagDoc {
         match self {
-            Self::BareCostExpr { span, rendered, repair_wrapped } => DiagDoc::error(
+            Self::BareCostExpr {
+                span,
+                rendered,
+                repair_wrapped,
+            } => DiagDoc::error(
                 E_COST_BARE_EXPR,
                 *span,
-                format!("`@cost({rendered})` requires an explicit `O(...)`, `o(...)`, or `atMost(...)` wrapper"),
+                format!(
+                    "`@cost({rendered})` requires an explicit `O(...)`, `o(...)`, \
+                    or `atMost(...)` wrapper"
+                ),
             )
-            .with_repair(RepairOption::single(*span, repair_wrapped.clone(), "wrap bound in `O(...)`")),
-            Self::LowerBoundRefused { span, found, repair_big_o } => DiagDoc::error(
+            .with_repair(RepairOption::single(
+                *span,
+                repair_wrapped.clone(),
+                "wrap bound in `O(...)`",
+            )),
+            Self::LowerBoundRefused {
+                span,
+                found,
+                repair_big_o,
+            } => DiagDoc::error(
                 E_COST_LOWER_BOUND,
                 *span,
-                format!("`{found}(...)` lower/tight bounds are refused in `@cost`; declare an upper bound `O(...)`"),
+                format!(
+                    "`{found}(...)` lower/tight bounds are refused in `@cost`; declare an upper \
+                    bound `O(...)`"
+                ),
             )
-            .with_repair(RepairOption::single(*span, repair_big_o.clone(), "replace with `O(...)` upper bound")),
+            .with_repair(RepairOption::single(
+                *span,
+                repair_big_o.clone(),
+                "replace with `O(...)` upper bound",
+            )),
             Self::UnboundedClaim { span } => DiagDoc::error(
                 E_COST_UNBOUNDED_CLAIM,
                 *span,
                 "`@cost(#unbounded)` is refused; prove a finite symbolic bound or add `@fuel(...)`",
             ),
-            Self::TimeUnitInCost { span, unit, repair_timeout } => DiagDoc::error(
+            Self::TimeUnitInCost {
+                span,
+                unit,
+                repair_timeout,
+            } => DiagDoc::error(
                 E_COST_TIME_UNIT,
                 *span,
-                format!("wall-clock time unit `{unit}` is forbidden in `@cost`; use `@timeout(...)` for wall-clock budgets"),
+                format!(
+                    "wall-clock time unit `{unit}` is forbidden in `@cost`; use `@timeout(...)` \
+                    for wall-clock budgets"
+                ),
             )
-            .with_repair(RepairOption::single(*span, repair_timeout.clone(), "replace with `@timeout(...)`")),
+            .with_repair(RepairOption::single(
+                *span,
+                repair_timeout.clone(),
+                "replace with `@timeout(...)`",
+            )),
             Self::RequiredMissing { span, fn_name } => DiagDoc::error(
                 E_COST_REQUIRED_MISSING,
                 *span,
-                format!("function `{fn_name}` is missing a `@cost(...)` declaration under `@cost(#required);`"),
+                format!(
+                    "function `{fn_name}` is missing a `@cost(...)` declaration under \
+                    `@cost(#required);`"
+                ),
             ),
             Self::ReasonRequired { span, fn_name } => DiagDoc::error(
                 E_COST_REASON_REQUIRED,
                 *span,
-                format!("super-linearithmic function `{fn_name}` requires `reason: \"...\"` under `@cost(#required);`"),
+                format!(
+                    "super-linearithmic function `{fn_name}` requires `reason: \"...\"` under \
+                    `@cost(#required);`"
+                ),
             ),
-            Self::ClaimExceeded { span, fn_name, axis } => DiagDoc::error(
+            Self::ClaimExceeded {
+                span,
+                fn_name,
+                axis,
+            } => DiagDoc::error(
                 E_COST_CLAIM_EXCEEDED,
                 *span,
                 format!("derived {axis} of `{fn_name}` exceeds its declared `@cost` bound"),
             ),
-            Self::MemoryContract { span, contract, detail } => DiagDoc::error(
+            Self::MemoryContract {
+                span,
+                contract,
+                detail,
+            } => DiagDoc::error(
                 E_COST_MEMORY_CONTRACT,
                 *span,
                 format!("`@{contract}` contract violated: {detail}"),
             ),
-            Self::InvalidAnnot { span, detail } => DiagDoc::error(E_COST_INVALID_ANNOT, *span, detail.clone()),
-            Self::EquivalentInvalid { span, detail } => DiagDoc::error(E_EQUIV_INVALID, *span, detail.clone()),
+            Self::InvalidAnnot { span, detail } => {
+                DiagDoc::error(E_COST_INVALID_ANNOT, *span, detail.clone())
+            }
+            Self::EquivalentInvalid { span, detail } => {
+                DiagDoc::error(E_EQUIV_INVALID, *span, detail.clone())
+            }
             Self::EquivalentMissingInputsWarning { span } => DiagDoc::warning(
                 W_EQUIV_MISSING_INPUTS,
                 *span,

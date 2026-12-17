@@ -258,7 +258,7 @@ fn analyze_non_fn_decl(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "non-function scope analyzer threads env, inputs, decl, name, span, exprs, annots, non_total map, and queue"
+    reason = "non-function scope analyzer threads env, inputs, decl, name, span, exprs, annots"
 )]
 fn analyze_expr_scope(
     env: &mut TypeEnv,

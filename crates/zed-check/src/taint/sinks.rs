@@ -258,10 +258,12 @@ pub fn check_taint_without_rejected(
             E_TAINT_NOT_REMOVABLE,
             span,
             format!(
-                "`without taint(#{clean})` is forbidden: `taint` is non-removable and can be lowered only by a `@sanitizer` function",
+                "`without taint(#{clean})` is forbidden: `taint` is non-removable and can be lowered \
+                    only by a `@sanitizer` function",
             ),
         )
-        .with_note("pass the value through a `@sanitizer`-annotated boundary instead of `without taint(...)`"),
+        .with_note("pass the value through a `@sanitizer`-annotated boundary instead of `without \
+            taint(...)`"),
     ))
 }
 
@@ -330,11 +332,15 @@ pub(super) fn make_return_violation(
         E_TAINT_RETURN_VIOLATION,
         body_span,
         format!(
-            "function `{fn_name}` declares return `taint({exp_str})`, but live return expression carries `taint({actual_str})`"
+            "function `{fn_name}` declares return `taint({exp_str})`, but live return expression \
+                carries `taint({actual_str})`"
         ),
     )
     .with_secondary_label(decl_span, format!("`{fn_name}` return taint declared here"))
-    .with_note("only a `@sanitizer` function may lower taint; wrap tainted values with `sanitize(...)` or annotate the boundary `@sanitizer`");
+    .with_note(
+        "only a `@sanitizer` function may lower taint; wrap tainted values with `sanitize(...)` \
+        or annotate the boundary `@sanitizer`",
+    );
     TaintViolation {
         kind: TaintViolationKind::Return {
             fn_name: fn_name.to_owned(),
@@ -362,7 +368,8 @@ pub(super) fn make_param_violation(
         E_TAINT_PARAM_VIOLATION,
         arg_span,
         format!(
-            "call to `{callee_name}` parameter {param_idx} expects `taint({exp_str})`, but argument carries `taint({actual_str})`"
+            "call to `{callee_name}` parameter {param_idx} expects `taint({exp_str})`, but argument \
+                carries `taint({actual_str})`"
         ),
     )
     .with_secondary_label(param_span, "parameter taint bound declared here")

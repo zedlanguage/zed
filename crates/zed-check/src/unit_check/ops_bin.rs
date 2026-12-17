@@ -184,11 +184,15 @@ fn lossy_int_point_scale_diag(
         E_UNIT_LOSSY_INT_SCALE,
         span,
         format!(
-            "affine point operation on `int` requires non-integer scale factor `{}` (`{l_diag}` vs `{r_diag}`)",
+            "affine point operation on `int` requires non-integer scale factor `{}` (`{l_diag}` vs \
+                `{r_diag}`)",
             outcome.scale
         ),
     )
-    .with_note("use `rat` or `f64` for exact/floating rescaling, or convert explicitly to the underlying linear unit")
+    .with_note(
+        "use `rat` or `f64` for exact/floating rescaling, or convert explicitly to the \
+        underlying linear unit",
+    )
     .with_repair(
         RepairOption::single(span, "rat(x)", "widen operands to exact `rat`")
             .with_safety(RepairSafety::BehaviorPreserving),

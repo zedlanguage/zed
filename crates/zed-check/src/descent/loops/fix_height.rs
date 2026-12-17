@@ -141,7 +141,8 @@ mod tests {
     #[test]
     fn fix_rhs_is_invariant_join_checks_call_arity_callee_and_self_operand() {
         let mut interner = Interner::new();
-        let src = "f(x: int, c: int) = (x.insert(c), max(x, c), max(c, x), max(c, c), combine(x, c), abs(x), (x + 1), max(x:, c:));";
+        let src = "f(x: int, c: int) = (x.insert(c), max(x, c), max(c, x), max(c, c), combine(x, c), \
+            abs(x), (x + 1), max(x:, c:));";
         let parsed = zed_syntax::parse_module(zed_span::FileId(0), src, &mut interner);
         let x_sym = interner.intern("x");
         let mut variant = FastHashSet::default();

@@ -342,7 +342,8 @@ fn check_poly_kind(
             E_UNIT_POLYMORPHIC_ERROR,
             span,
             format!(
-                "polymorphic compound unit parameter cannot accept kinded unit `{}` (use explicit `.to(...)`)",
+                "polymorphic compound unit parameter cannot accept kinded unit `{}` (use explicit \
+                    `.to(...)`)",
                 env.format_unit_diag(arg_u, interner),
             ),
         )));
@@ -432,7 +433,8 @@ fn poly_call_mismatch_diag(
         if base_exp.base_vec == UnitVec::one() {
             doc = doc
                 .with_note(
-                    "arguments share the same base dimension but differ in scale; unit-variable parameters never implicitly rescale (§4.7)",
+                    "arguments share the same base dimension but differ in scale; unit-variable \
+                        parameters never implicitly rescale (§4.7)",
                 )
                 .with_repair(
                     RepairOption::single(

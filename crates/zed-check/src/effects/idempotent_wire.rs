@@ -119,12 +119,14 @@ fn check_idempotent_write_decls(
                     E_IDEMPOTENT_WRITE_CONTRACT,
                     annot.span,
                     format!(
-                        "`@idempotentWrite` declaration `{name}` performs a non-idempotent external write ({:?})",
+                        "`@idempotentWrite` declaration `{name}` performs a non-idempotent external \
+                            write ({:?})",
                         summary.reason
                     ),
                 )
                 .with_note(
-                    "only pure operations or verified `idempotentWrite == true` writes without RMW/order conflicts are permitted inside `@idempotentWrite`",
+                    "only pure operations or verified `idempotentWrite == true` writes without \
+                        RMW/order conflicts are permitted inside `@idempotentWrite`",
                 ),
             );
         }
@@ -223,7 +225,8 @@ fn check_single_resource_decl(
                     E_RESOURCE_MISSING_CLOSE,
                     annot_span,
                     format!(
-                        "`@resource` struct `{sname}` must declare a `close` field or `{sname}.close()` method"
+                        "`@resource` struct `{sname}` must declare a `close` field or \
+                            `{sname}.close()` method"
                     ),
                 ));
             }
@@ -231,7 +234,10 @@ fn check_single_resource_decl(
         Some(Decl::Interface { name, members, .. }) => {
             resource_types.insert(*name);
             let has_close = members.iter().any(|m| {
-                matches!(m, InterfaceMember::Field { name: fnm, .. } if interner.resolve(*fnm) == Some("close"))
+                let InterfaceMember::Field { name: fnm, .. } = m else {
+                    return false;
+                };
+                interner.resolve(*fnm) == Some("closed")
             });
             if !has_close && !close_methods.contains(name) {
                 let iname = interner.resolve(*name).unwrap_or("_");
@@ -275,7 +281,8 @@ fn check_expr_idemp_and_resilience(
                             E_IDEMPOTENT_WRITE_CONTRACT,
                             a.span,
                             format!(
-                                "`@idempotentWrite` expression performs a non-idempotent external write ({:?})",
+                                "`@idempotentWrite` expression performs a non-idempotent external \
+                                    write ({:?})",
                                 sum.reason
                             ),
                         ));

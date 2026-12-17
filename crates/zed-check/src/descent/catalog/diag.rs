@@ -69,10 +69,12 @@ pub(super) fn check_scc_fuel_consistency(
         let span = m.annots.fuel_span.unwrap_or(m.sig.span);
         let msg = match m.annots.fuel {
             Some(other_limit) => format!(
-                "mutually recursive function `{m_name}` declares `@fuel({other_limit})`, which conflicts with `{anchor_name}`'s `@fuel({anchor_limit})`"
+                "mutually recursive function `{m_name}` declares `@fuel({other_limit})`, which \
+                    conflicts with `{anchor_name}`'s `@fuel({anchor_limit})`"
             ),
             None => format!(
-                "mutually recursive function `{m_name}` is missing `@fuel({anchor_limit})` required by SCC peer `{anchor_name}`"
+                "mutually recursive function `{m_name}` is missing `@fuel({anchor_limit})` required by \
+                    SCC peer `{anchor_name}`"
             ),
         };
         let mut doc = DiagDoc::error(E_FUEL_SCC_MISMATCH, span, msg);
@@ -125,7 +127,8 @@ pub(super) fn emit_verdict_diagnostics(
             doc.labels.push(Label::secondary(cspan, detail.to_owned()));
         }
         doc.notes.push(
-            "supply a verified `@measure(expr)`, bound recursion with `@fuel(n)`, or rewrite recursion into the 6-entry termination catalog"
+            "supply a verified `@measure(expr)`, bound recursion with `@fuel(n)`, or rewrite recursion \
+                into the 6-entry termination catalog"
                 .to_owned(),
         );
         env.push_diag(doc);
@@ -138,11 +141,13 @@ pub(super) fn emit_verdict_diagnostics(
                 E_PREALLOCATED_UNBOUNDED,
                 span,
                 format!(
-                    "`@preallocated` function `{fn_name}` does not have a static constant memory bound ({memory:?})"
+                    "`@preallocated` function `{fn_name}` does not have a static constant memory bound \
+                        ({memory:?})"
                 ),
             )
             .with_note(
-                "rewrite non-tail recursion into tail recursion and avoid heap allocations inside `@preallocated` functions",
+                "rewrite non-tail recursion into tail recursion and avoid heap allocations inside \
+                    `@preallocated` functions",
             ),
         );
     }

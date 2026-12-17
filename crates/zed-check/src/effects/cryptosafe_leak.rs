@@ -59,7 +59,8 @@ pub(in super::super) fn check_cryptosafe_secret_leaks(
     };
     for (code, span, msg) in found {
         env.diags.push(DiagDoc::error(code, span, msg).with_note(
-            "`@cryptosafe` code must not let a secret choose a memory address or a loop trip count (`design/04-04 §7.3`)",
+            "`@cryptosafe` code must not let a secret choose a memory address or a loop trip count \
+                (`design/04-04 §7.3`)",
         ));
     }
 }
@@ -90,7 +91,8 @@ fn collect_leaks(
                 out.push((
                     E_CRYPTOSAFE_SECRET_INDEX,
                     span,
-                    "secret-dependent index inside `@cryptosafe`; replace the lookup with an explicit full scan selecting by `ctselect`",
+                    "secret-dependent index inside `@cryptosafe`; replace the lookup with an explicit \
+                        full scan selecting by `ctselect`",
                 ));
             }
             Some(Expr::Block { stmts, .. }) => {
@@ -103,7 +105,8 @@ fn collect_leaks(
                         out.push((
                             E_CRYPTOSAFE_SECRET_LOOP,
                             span,
-                            "secret-dependent `while` guard inside `@cryptosafe`; use a public `while` bound with a top-level secret `if c { break; };`",
+                            "secret-dependent `while` guard inside `@cryptosafe`; use a public `while` \
+                                bound with a top-level secret `if c { break; };`",
                         ));
                     }
                 }

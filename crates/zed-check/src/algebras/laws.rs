@@ -26,12 +26,16 @@ pub fn embed_same_carrier(
             E_ALG_CARRIER_MISMATCH,
             span,
             format!(
-                "cannot combine `{}` ({lc}) with `{}` ({rc}): upward embedding requires identical scalar carriers",
+                "cannot combine `{}` ({lc}) with `{}` ({rc}): upward embedding requires identical \
+                    scalar carriers",
                 lhs.kind.display_name(),
                 rhs.kind.display_name(),
             ),
         )
-        .with_note("mixed division-algebra operations embed strictly within one carrier `T -> complex(T) -> quat(T) -> oct(T)`");
+        .with_note(
+            "mixed division-algebra operations embed strictly within one carrier `T -> \
+            complex(T) -> quat(T) -> oct(T)`",
+        );
         diag = diag.with_repair(RepairOption::single(
             span,
             format!("{rc}(lhs)"),
@@ -76,7 +80,8 @@ pub fn check_reassociation_allowed(
                             ty.carrier.display_name(),
                         ),
                     )
-                    .with_note("octonions are alternative and power-associative (`x^n`), but `(a * b) * c != a * (b * c)` in general")
+                    .with_note("octonions are alternative and power-associative (`x^n`), but `(a * b) \
+                        * c != a * (b * c)` in general")
                     .with_repair(RepairOption::single(
                         span,
                         "foldl",
@@ -103,7 +108,8 @@ fn float_reassoc_diag(kind: &str, carrier: ScalarCarrier, span: Span) -> Box<Dia
                 carrier.display_name(),
             ),
         )
-        .with_note("over float carriers, `exact_ring_laws` is false and IEEE 754 rounding does not license reassociation")
+        .with_note("over float carriers, `exact_ring_laws` is false and IEEE 754 rounding does not \
+            license reassociation")
         .with_repair(
             RepairOption::single(span, "laws: #reals", "opt in explicitly with `laws: #reals`")
                 .with_safety(RepairSafety::PrecisionOrOrderRelaxing),
@@ -146,7 +152,8 @@ pub fn check_reduction_op(
                             ty.carrier.display_name(),
                         ),
                     )
-                    .with_note("octonion multiplication is neither commutative nor associative; use `foldl` or `foldr` to specify grouping")
+                    .with_note("octonion multiplication is neither commutative nor associative; use \
+                        `foldl` or `foldr` to specify grouping")
                     .with_repair(RepairOption::single(
                         span,
                         "foldl",

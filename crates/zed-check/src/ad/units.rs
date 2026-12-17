@@ -163,7 +163,8 @@ fn check_directional_slot(
                     E_AD_UNIT_MISMATCH,
                     span,
                     format!(
-                        "jvp directional tangent unit mismatch across inputs: slot 0 yields `{}` but slot {idx} yields `{}`",
+                        "jvp directional tangent unit mismatch across inputs: slot 0 yields `{}` but \
+                            slot {idx} yields `{}`",
                         env.format_unit_diag(prev, interner),
                         env.format_unit_diag(&slot_dy, interner),
                     ),
@@ -204,7 +205,8 @@ fn reject_non_linear_tangent(
                     ),
                 )
                 .with_note(format!(
-                    "Tangents represent differential displacements (deltas); use linear unit `{delta_hint}` instead."
+                    "Tangents represent differential displacements (deltas); use linear unit \
+                        `{delta_hint}` instead."
                 )),
             ))
         }
@@ -324,7 +326,10 @@ pub fn check_jvp_shapes(
                         dx_sh.dims, x_sh.dims,
                     ),
                 )
-                .with_note("Forward-mode tangent vectors must have identical rank and axis extents to their primal values."),
+                .with_note(
+                    "Forward-mode tangent vectors must have identical rank and axis extents to \
+                    their primal values.",
+                ),
             ));
         }
     }

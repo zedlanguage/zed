@@ -1,5 +1,4 @@
-//! Enforcement of `idempotentWrite` rejections (`0 != 1`, `design/05-09 §3`),
-//! sound exploitations (`1 == 2`, `design/05-09 §4`), and EOP combinator gating.
+//! `idempotentWrite` rejections, sound exploitations, and EOP gating (`design/05-09`).
 
 #![forbid(unsafe_code)]
 
@@ -23,13 +22,13 @@ use super::{EffectTable, ExternalEffects};
 /// Speculative execution context where `0 -> 1` execution is unsound (`design/05-09 §3.1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SpeculationKind {
-    /// `JoinMode::SpeculativeSelect` branch arm.
+    /// Speculative select (`SpeculativeSelect`).
     SpeculativeSelect,
-    /// Speculative `ParFork` lane.
+    /// Speculative parallel fork (`ParForkSpeculative`).
     ParForkSpeculative,
-    /// Cancellable parallel conjunction (`&&&`).
+    /// Short-circuiting parallel AND (`&&&`).
     ParAnd,
-    /// Cancellable parallel disjunction (`|||`).
+    /// Short-circuiting parallel OR (`|||`).
     ParOr,
 }
 
@@ -58,9 +57,11 @@ pub fn check_speculation_rejects_idempotent_write(
         return Ok(());
     }
     let idemp_note = if summary.idempotent_write {
-        "even though this write is `idempotentWrite == true` (1 == 2), speculative execution can turn 0 executions into 1 (0 != 1)"
+        "even though this write is `idempotentWrite == true` (1 == 2), speculative \
+            execution can turn 0 executions into 1 (0 != 1)"
     } else {
-        "external writes cannot execute speculatively because discarded branches must have zero observable side effects"
+        "external writes cannot execute speculatively because discarded branches must have \
+            zero observable side effects"
     };
     Err(Box::new(
         DiagDoc::error(
@@ -110,13 +111,8 @@ pub enum LoopWritePlan {
     KeepInLoop,
 }
 
-/// Checks loop hoisting & write-coalescing legality (`design/05-09 §§3.3, 4.7`).
-///
-/// - When `request_unguarded_hoist && trip_min == 0` on ANY `writesExternal == true`
-///   operation (even `idempotentWrite == true`), fails closed with
-///   [`E_IDEMPOTENT_ZERO_TRIP_HOIST`] (`0 != 1`).
-/// - When `trip_min >= 1`, `idempotent_write == true`, `invariant_args == true`,
-///   and `!has_intervening_conflict`, returns [`LoopWritePlan::CoalesceToSingleWrite`].
+/// Checks loop hoisting & write-coalescing legality (`design/05-09 §§3.3, 4.7`): rejects
+/// unguarded 0-trip hoist (`E_IDEMPOTENT_ZERO_TRIP_HOIST`), coalesces invariant `t_min >= 1`.
 pub fn check_loop_hoist_eligibility(
     summary: &IdempotentWriteSummary,
     trip_min: u64,
@@ -136,11 +132,13 @@ pub fn check_loop_hoist_eligibility(
                     E_IDEMPOTENT_ZERO_TRIP_HOIST,
                     span,
                     format!(
-                        "cannot hoist external write `{op_name}` out of potentially 0-trip loop (`t_min == 0`)"
+                        "cannot hoist external write `{op_name}` out of potentially 0-trip loop (`t_min == \
+                            0`)"
                     ),
                 )
                 .with_note(
-                    "idempotency proves 1 == 2, not 0 == 1; prove `t_min >= 1` or guard the hoisted write with the loop entry predicate",
+                    "idempotency proves 1 == 2, not 0 == 1; prove `t_min >= 1` or guard the hoisted \
+                        write with the loop entry predicate",
                 ),
             ));
         }
@@ -198,12 +196,14 @@ pub fn check_concurrent_idempotent_writes(
             E_IDEMPOTENT_CONCURRENT_CONFLICT,
             span,
             format!(
-                "concurrent external writes `{}` and `{}` on port#{} may overlap without `#distinctKeys` or commutativity",
+                "concurrent external writes `{}` and `{}` on port#{} may overlap without \
+                    `#distinctKeys` or commutativity",
                 first.op_name, second.op_name, first.port_id
             ),
         )
         .with_note(
-            "idempotency (`f(x); f(x) == f(x)`) does not imply commutativity (`f(x); f(y) == f(y); f(x)`); sequence with `@after(...)` or prove `#distinctKeys`",
+            "idempotency (`f(x); f(x) == f(x)`) does not imply commutativity (`f(x); f(y) == \
+                f(y); f(x)`); sequence with `@after(...)` or prove `#distinctKeys`",
         ),
     ))
 }
@@ -341,7 +341,8 @@ pub fn check_eop_combinator_idempotency(site: &EopCombinatorSite<'_>) -> Result<
         EopCombinatorKind::PurePar if !site.effects.reads_external && !writes => Ok(()),
         EopCombinatorKind::PurePar => {
             let msg = format!(
-                "pure parallel `{}` requires `!readsExternal && !writesExternal`, got `{}` (reads={}, writes={writes})",
+                "pure parallel `{}` requires `!readsExternal && !writesExternal`, got `{}` \
+                    (reads={}, writes={writes})",
                 site.kind.label(),
                 site.op_name,
                 site.effects.reads_external,

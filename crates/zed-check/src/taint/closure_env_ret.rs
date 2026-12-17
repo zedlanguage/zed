@@ -33,7 +33,7 @@ impl TaintBuilder<'_> {
     /// and forwards `fn_ret_param_flows` (`id_fn(wrap(mysink))`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "records returned closure capture env, stored return env, curried callee env, and param-forwarded env"
+        reason = "records returned closure capture env, stored return env, curried callee env, and"
     )]
     pub(super) fn record_returned_closure_env(
         &mut self,
@@ -342,7 +342,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "non-sanitizer callee finisher validates param bounds and joins mapped, captured, and callback outputs"
+        reason = "non-sanitizer callee finisher validates param bounds and joins mapped, captured, and"
     )]
     pub(super) fn finish_non_sanitizer_callee(
         &mut self,

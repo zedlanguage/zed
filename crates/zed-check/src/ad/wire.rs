@@ -76,7 +76,8 @@ pub enum AdSurfaceKind {
 }
 
 impl AdSurfaceKind {
-    /// Returns `true` for symbolic algebra operators (`diff`/`derivative`/`integral`/`simplify`/`expand`/Boolean).
+    /// Returns `true` for symbolic algebra operators
+    /// (`diff`/`derivative`/`integral`/`simplify`/`expand`/Boolean).
     #[must_use]
     pub const fn is_symbolic(self) -> bool {
         !matches!(self, Self::Jvp | Self::Vjp | Self::Grad | Self::Hvp)

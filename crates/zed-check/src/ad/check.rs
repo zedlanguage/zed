@@ -141,7 +141,10 @@ fn check_callee_purity(req: &JvpCheckRequest<'_>) -> Result<(), Box<DiagDoc>> {
             req.span,
             format!("cannot differentiate impure callee carrying `{effect_label}`"),
         )
-        .with_note("Forward-mode jvp requires a structurally pure function with no port reads or external writes."),
+        .with_note(
+            "Forward-mode jvp requires a structurally pure function with no port reads or \
+            external writes.",
+        ),
     ))
 }
 
@@ -203,7 +206,10 @@ fn check_applied_args(
                         format_type(arena, interner, expected_t),
                     ),
                 )
-                .with_note("Tangent arguments must inhabit the tangent vector space of the corresponding primal parameter."),
+                .with_note(
+                    "Tangent arguments must inhabit the tangent vector space of the \
+                    corresponding primal parameter.",
+                ),
             ));
         }
     }

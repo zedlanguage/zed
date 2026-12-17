@@ -53,9 +53,20 @@ pub(super) fn bind_call_args_to_slots(
         slots[0] = Some(BoundArg::Expr(r));
         pos = 1;
     }
+    let param_idx: Option<zed_hash::FastHashMap<SymId, usize>> =
+        (param_names.len() > 8).then(|| {
+            param_names
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (p, i))
+                .collect()
+        });
     for arg in args {
         if let Some(lbl) = arg.label {
-            let slot = param_names.iter().position(|&p| p == lbl)?;
+            let slot = match &param_idx {
+                Some(map) => *map.get(&lbl)?,
+                None => param_names.iter().position(|&p| p == lbl)?,
+            };
             if slots[slot].is_some() {
                 return None;
             }

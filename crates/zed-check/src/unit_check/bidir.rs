@@ -431,7 +431,8 @@ pub(super) fn check_strict_unit_match(
                 E_UNIT_MISMATCH,
                 span,
                 format!(
-                    "strict unit mismatch: expected `{exp_s}`, found `{act_s}` (return values, bindings, and branches never rescale implicitly)"
+                    "strict unit mismatch: expected `{exp_s}`, found `{act_s}` (return values, \
+                        bindings, and branches never rescale implicitly)"
                 ),
             );
             if let Some(eu) = expected {

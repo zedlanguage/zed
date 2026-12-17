@@ -53,11 +53,13 @@ pub fn check_component_units(
                     E_ALG_UNIT_MISMATCH,
                     span,
                     format!(
-                        "`{}` real and imaginary component #{idx} carry differing units: `{re_s}` vs `{im_s}`",
+                        "`{}` real and imaginary component #{idx} carry differing units: `{re_s}` vs \
+                            `{im_s}`",
                         kind.display_name(),
                     ),
                 )
-                .with_note("all components of a normed division algebra must share one unit (`re^2 - im^2` requires `u^2 = w^2 => u = w` in `Q^n`)"),
+                .with_note("all components of a normed division algebra must share one unit (`re^2 - \
+                    im^2` requires `u^2 = w^2 => u = w` in `Q^n`)"),
             ));
         }
     }
@@ -145,7 +147,10 @@ fn check_div_op(
                     carrier.display_name(),
                 ),
             )
-            .with_note("left and right quotients differ (`a * inv(b) != inv(b) * a`); write multiplication by `inv(b)` explicitly")
+            .with_note(
+                "left and right quotients differ (`a * inv(b) != inv(b) * a`); write \
+                multiplication by `inv(b)` explicitly",
+            )
             .with_repair(RepairOption::single(
                 span,
                 "a * inv(b)",

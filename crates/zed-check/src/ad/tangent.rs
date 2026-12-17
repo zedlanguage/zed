@@ -15,7 +15,8 @@ use super::AdCheckError;
 pub enum DiffClass {
     /// Contains at least one continuous differentiable leaf (`f16`/`bf16`/`f32`/`f64`/`rat`).
     Continuous,
-    /// Pure discrete value (`int`, `bool`, `()`, `Utf8String`, `Bytes`, `#atom`, `Range`) whose tangent is `()`.
+    /// Pure discrete value (`int`, `bool`, `()`, `Utf8String`, `Bytes`, `#atom`, `Range`) whose
+    /// tangent is `()`.
     Discrete,
     /// Cannot participate in forward-mode AD (`any`, `Set`, `Morphism`, `Neg`, `Inter`, `Diff`, `Mu`).
     NonDifferentiable,

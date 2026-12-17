@@ -170,7 +170,8 @@ fn require_int_lower(
                 E_ALG_INT_DOMAIN,
                 span,
                 format!(
-                    "`{fn_name}` parameter `{param_name}` requires `{expected_ty}`, but static domain is `{iv}`",
+                    "`{fn_name}` parameter `{param_name}` requires `{expected_ty}`, but static domain \
+                        is `{iv}`",
                 ),
             )
             .with_note("out-of-domain arguments to exact integer roots/logarithms are static type errors"),

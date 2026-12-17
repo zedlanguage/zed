@@ -118,7 +118,7 @@ fn collect_stop_bounds(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "comparison bound extraction threads AST, interner, operator, polarity, until flag, operands, symbol sets, and env"
+    reason = "comparison bound extraction threads AST, interner, operator, polarity, until flag"
 )]
 fn extract_cmp_bound(
     ast: &AstArena,

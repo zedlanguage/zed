@@ -345,12 +345,14 @@ pub fn check_fn_sig_subtype(
                 E_UNIT_MISMATCH,
                 span,
                 format!(
-                    "function parameter #{} unit subtyping mismatch: expected `{exp_desc}`, found `{act_desc}`",
+                    "function parameter #{} unit subtyping mismatch: expected `{exp_desc}`, found \
+                        `{act_desc}`",
                     idx + 1
                 ),
             )
             .with_note(
-                "an `assumedUnits(u)` parameter accepts `units(u)` or `assumedUnits(u)`, whereas a strict `units(u)` parameter accepts only `units(u)`",
+                "an `assumedUnits(u)` parameter accepts `units(u)` or `assumedUnits(u)`, whereas a \
+                    strict `units(u)` parameter accepts only `units(u)`",
             );
             if let Some(eu) = &exp_p.unit
                 && !eu.assumed

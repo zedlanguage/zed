@@ -214,7 +214,7 @@ fn compute_single_expr(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "call evaluator threads graph context, expr, callee mask, solved nodes, table, scratch, dead flag, and output"
+    reason = "call evaluator threads graph context, expr, callee mask, solved nodes, table, scratch"
 )]
 fn eval_call_expr(
     gb: &GraphBuild<'_>,
@@ -360,7 +360,7 @@ fn join_local_decl_eval(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "push statement evaluator threads graph context, stmt id, target, value, table, scratch, dead flag, and output"
+    reason = "push statement evaluator threads graph context, stmt id, target, value, table, scratch"
 )]
 fn record_push_stmt(
     gb: &GraphBuild<'_>,

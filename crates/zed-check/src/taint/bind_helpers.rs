@@ -5,7 +5,7 @@
 
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
-use zed_resolve::DefId;
+use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId, Stmt, StmtId, TypeId};
 
@@ -20,9 +20,23 @@ use super::transfer::{
 };
 
 impl<'a> TaintBuilder<'a> {
+    pub(super) fn join_mut_recv_taint(
+        &self,
+        eid: ExprId,
+        tv: &TaintVal,
+        locals: &mut FastHashMap<DefId, TaintVal>,
+    ) {
+        if let Some(Expr::MutMethodCall { receiver, .. }) = self.ast.expr(eid)
+            && let Some(Resolution::Single(rdef)) = self.resolved.expr_resolution(*receiver)
+        {
+            let slot = locals.entry(*rdef).or_insert(TaintVal::CLEAN);
+            *slot = slot.join(tv);
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "collects top-level and local Bind/IndexedDef declarations with parent and cryptosafe tracking"
+        reason = "collects top-level and local Bind/IndexedDef declarations with parent and cryptosafe"
     )]
     pub(super) fn collect_bind_decl(
         &mut self,
@@ -73,7 +87,7 @@ impl<'a> TaintBuilder<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "top-level bind registration captures AST target, def, span, cryptosafe flag, and annotations"
+        reason = "top-level bind registration captures AST target, def, span, cryptosafe flag, and"
     )]
     pub(super) fn register_top_bind(
         &mut self,
@@ -329,7 +343,7 @@ impl<'a> TaintBuilder<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "decl statement binder updates local taint, param paths, closure environments, and call chains"
+        reason = "decl statement binder updates local taint, param paths, closure environments, and"
     )]
     fn bind_stmt_decl_local(
         &mut self,
@@ -404,7 +418,7 @@ impl<'a> TaintBuilder<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "bind target handler updates local taint, capture flows, param paths, closure envs, and call chains"
+        reason = "bind target handler updates local taint, capture flows, param paths, closure envs"
     )]
     fn bind_target_list(
         &mut self,

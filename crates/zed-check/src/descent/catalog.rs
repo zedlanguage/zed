@@ -161,7 +161,7 @@ fn propagate_intra_scc_unproved(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "member finalization threads env, interner, member data, loop summary, verdict, SCC graphs, static memory bound, and fuel SCC status"
+    reason = "member finalization threads env, interner, member data, loop summary, verdict, SCC"
 )]
 fn finalize_scc_member(
     env: &mut TypeEnv,
@@ -218,7 +218,7 @@ fn callee_static_bytes(table: &crate::descent::TerminationTable, callees: &[DefI
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "verdict decision threads env, resolved unit, member data, SCC metadata, BKN07 ranking, and loop summary"
+    reason = "verdict decision threads env, resolved unit, member data, SCC metadata, BKN07 ranking"
 )]
 fn decide_ending_verdict(
     env: &mut TypeEnv,
@@ -235,8 +235,10 @@ fn decide_ending_verdict(
             emit_invalid_fuel_diag(
                 env,
                 member,
-                "`loop`, `for`, `.patch`, or `.splice` inside a nested closure or local function cannot share an enclosing `@fuel(n)` budget",
-                "hoist the fueled computation into a top-level `@fuel` function or place it directly in the fueled body",
+                "`loop`, `for`, `.patch`, or `.splice` inside a nested closure or local function \
+                    cannot share an enclosing `@fuel(n)` budget",
+                "hoist the fueled computation into a top-level `@fuel` function or place it directly \
+                    in the fueled body",
             );
         }
         if member.analysis.local_rec_cycle.is_some() {
@@ -395,9 +397,11 @@ fn check_explicit_measure(env: &mut TypeEnv, member: &SccMemberData<'_>) -> Opti
             DiagDoc::error(
                 E_INVALID_MEASURE,
                 mspan,
-                "explicit `@measure` could not be proved non-negative and strictly decreasing at every recursive call",
+                "explicit `@measure` could not be proved non-negative and strictly decreasing at every \
+                    recursive call",
             )
-            .with_note("ensure the measure is `>= 0` on entry and strictly smaller at every recursive call site"),
+            .with_note("ensure the measure is `>= 0` on entry and strictly smaller at every recursive \
+                call site"),
         );
         return Some(EndingVerdict::Unproved(CycleWitness {
             cycle_defs: vec![member.def_id],

@@ -317,7 +317,8 @@ fn finish_if(
                 E_UNIT_MISMATCH,
                 span,
                 format!(
-                    "unit mismatch across `if`/`else` branches: `{then_s}` vs `{else_s}` (branches require exact unit agreement and never implicitly adopt or rescale)"
+                    "unit mismatch across `if`/`else` branches: `{then_s}` vs `{else_s}` (branches \
+                        require exact unit agreement and never implicitly adopt or rescale)"
                 ),
             )));
         }

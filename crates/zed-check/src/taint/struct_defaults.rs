@@ -47,7 +47,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "struct decl collection maps canonical DeclId, sibling field defaults, and inherited field origins"
+        reason = "struct decl collection maps canonical DeclId, sibling field defaults, and inherited"
     )]
     pub(super) fn collect_struct_decl(
         &mut self,
@@ -125,7 +125,7 @@ impl TaintBuilder<'_> {
     /// expression in `O(1)` without cloning preceding fields (`R6-R9-U4`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "struct field default node captures canonical DeclId, declared taint, span, and cryptosafe context"
+        reason = "struct field default node captures canonical DeclId, declared taint, span, and"
     )]
     pub(super) fn intern_struct_field_default_node(
         &mut self,
@@ -194,7 +194,7 @@ impl TaintBuilder<'_> {
     /// `R6-R9-U4`) at a struct constructor call `S(args...)`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "struct ctor omitted-default evaluation maps sibling fields, records closure envs, and checks demands"
+        reason = "struct ctor omitted-default evaluation maps sibling fields, records closure envs, and"
     )]
     pub(super) fn eval_struct_ctor_omitted_defaults(
         &mut self,
@@ -265,7 +265,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "single omitted struct default checks sibling param demands, HOF calls, and chained closure captures"
+        reason = "single omitted struct default checks sibling param demands, HOF calls, and chained"
     )]
     fn eval_one_struct_omitted_default(
         &mut self,
@@ -451,15 +451,14 @@ impl TaintBuilder<'_> {
         arg_vals: &[TaintVal],
         closure_envs: &ClosureEnvMap,
     ) -> FastHashMap<SymId, MappedArgSlot> {
+        let labeled: zed_hash::FastHashSet<SymId> = args.iter().filter_map(|a| a.label).collect();
         let mut map = FastHashMap::default();
         let mut next_pos = 0usize;
         for (pos, arg) in args.iter().enumerate() {
             let fname = if let Some(lbl) = arg.label {
                 lbl
             } else {
-                while next_pos < order.len()
-                    && args.iter().any(|a| a.label == Some(order[next_pos]))
-                {
+                while next_pos < order.len() && labeled.contains(&order[next_pos]) {
                     next_pos += 1;
                 }
                 let Some(&f) = order.get(next_pos) else {

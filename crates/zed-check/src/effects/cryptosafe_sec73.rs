@@ -173,104 +173,166 @@ fn scan_sec73_violations(
             continue;
         }
         let span = ctx.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
-        match ctx.ast.expr(eid) {
-            Some(Expr::Binary { op, lhs, rhs }) => {
-                check_binary_sec73(
-                    ctx, scan, *op, *lhs, *rhs, cs_mask, span, &mut memo, &mut out,
-                );
-            }
-            Some(Expr::Call { callee, args }) => {
-                check_call_sec73(
-                    ctx,
-                    scan,
-                    foreign_defs,
-                    *callee,
-                    args,
-                    cs_mask,
-                    span,
-                    &mut memo,
-                    &mut out,
-                );
-            }
-            Some(
-                Expr::MethodCall { method, args, .. } | Expr::MutMethodCall { method, args, .. },
-            ) => {
-                let name = ctx.interner.resolve(*method).unwrap_or("");
-                if PORT_METHOD_NAMES.contains(&name)
-                    && any_arg_secret(ctx, scan, args, cs_mask, &mut memo)
-                {
-                    out.push((
-                        E_CRYPTOSAFE_SECRET_PORT,
-                        span,
-                        "secret argument in port operation inside `@cryptosafe`",
-                    ));
-                } else if ALLOC_KEY_METHODS.contains(&name)
-                    && any_arg_secret(ctx, scan, args, cs_mask, &mut memo)
-                {
-                    out.push((
-                        E_CRYPTOSAFE_SECRET_ALLOC,
-                        span,
-                        "secret-dependent key/index in collection operation inside `@cryptosafe`",
-                    ));
-                }
-            }
-            Some(Expr::For { gens, guard, .. }) => {
-                let gen_sec = gens.iter().any(|g| {
-                    // Fixed-length array literals (`[s1, s2]`) have a public compile-time trip
-                    // count even when their element expressions carry `#secret` taint.
-                    !matches!(ctx.ast.expr(g.iter), Some(Expr::Array(_)))
-                        && expr_depends_on_secret(ctx, scan, g.iter, cs_mask, &mut memo)
-                });
-                let guard_sec =
-                    guard.is_some_and(|g| expr_depends_on_secret(ctx, scan, g, cs_mask, &mut memo));
-                if gen_sec || guard_sec {
-                    out.push((
-                        E_CRYPTOSAFE_SECRET_LOOP,
-                        span,
-                        "secret-dependent `for` bound or filter inside `@cryptosafe`",
-                    ));
-                }
-            }
-            Some(Expr::Display(DisplayExpr::Set(items)))
-                if items
-                    .iter()
-                    .any(|&it| expr_depends_on_secret(ctx, scan, it, cs_mask, &mut memo)) =>
-            {
-                out.push((
-                    E_CRYPTOSAFE_SECRET_ALLOC,
-                    span,
-                    "secret-keyed set display inside `@cryptosafe` leaks key order/hash",
-                ));
-            }
-            Some(Expr::Display(DisplayExpr::Map(entries)))
-                if entries
-                    .iter()
-                    .any(|&(k, _)| expr_depends_on_secret(ctx, scan, k, cs_mask, &mut memo)) =>
-            {
-                out.push((
-                    E_CRYPTOSAFE_SECRET_ALLOC,
-                    span,
-                    "secret-keyed map display inside `@cryptosafe` leaks key order/hash",
-                ));
-            }
-            Some(Expr::Block { stmts, .. }) => {
-                for &sid in stmts {
-                    if let Some(Stmt::Push { value, .. }) = ctx.ast.stmt(sid)
-                        && expr_depends_on_secret(ctx, scan, *value, cs_mask, &mut memo)
-                    {
-                        let sp = ctx.ast.stmt_span(sid).unwrap_or(span);
-                        out.push((
-                            E_CRYPTOSAFE_SECRET_PORT,
-                            sp,
-                            "secret value pushed to port inside `@cryptosafe`",
-                        ));
-                    }
-                }
-            }
-            _ => {}
+        if let Some(expr) = ctx.ast.expr(eid) {
+            check_expr_sec73(
+                ctx,
+                scan,
+                foreign_defs,
+                expr,
+                cs_mask,
+                span,
+                &mut memo,
+                &mut out,
+            );
         }
     }
     out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal AST pass state threaded without extra wrapper allocation"
+)]
+fn check_expr_sec73(
+    ctx: &CryptoCtx<'_>,
+    scan: &CryptoScan,
+    foreign_defs: &FastHashSet<DefId>,
+    expr: &Expr,
+    cs_mask: u64,
+    span: Span,
+    memo: &mut DenseMap<u32, u64>,
+    out: &mut Vec<(&'static str, Span, &'static str)>,
+) {
+    match expr {
+        Expr::Binary { op, lhs, rhs } => {
+            check_binary_sec73(ctx, scan, *op, *lhs, *rhs, cs_mask, span, memo, out);
+        }
+        Expr::Call { callee, args } => {
+            check_call_sec73(
+                ctx,
+                scan,
+                foreign_defs,
+                *callee,
+                args,
+                cs_mask,
+                span,
+                memo,
+                out,
+            );
+        }
+        Expr::MethodCall { method, args, .. } | Expr::MutMethodCall { method, args, .. } => {
+            check_method_sec73(ctx, scan, *method, args, cs_mask, span, memo, out);
+        }
+        Expr::For { gens, guard, .. } => {
+            let gen_sec = gens.iter().any(|g| {
+                !matches!(ctx.ast.expr(g.iter), Some(Expr::Array(_)))
+                    && expr_depends_on_secret(ctx, scan, g.iter, cs_mask, memo)
+            });
+            let guard_sec =
+                guard.is_some_and(|g| expr_depends_on_secret(ctx, scan, g, cs_mask, memo));
+            if gen_sec || guard_sec {
+                out.push((
+                    E_CRYPTOSAFE_SECRET_LOOP,
+                    span,
+                    "secret-dependent `for` bound or filter inside `@cryptosafe`",
+                ));
+            }
+        }
+        Expr::Display(disp) => check_display_sec73(ctx, scan, disp, cs_mask, span, memo, out),
+        Expr::Block { stmts, .. } => {
+            for &sid in stmts {
+                if let Some(Stmt::Push { value, .. }) = ctx.ast.stmt(sid)
+                    && expr_depends_on_secret(ctx, scan, *value, cs_mask, memo)
+                {
+                    let sp = ctx.ast.stmt_span(sid).unwrap_or(span);
+                    out.push((
+                        E_CRYPTOSAFE_SECRET_PORT,
+                        sp,
+                        "secret value pushed to port inside `@cryptosafe`",
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal AST pass state threaded without extra wrapper allocation"
+)]
+fn check_method_sec73(
+    ctx: &CryptoCtx<'_>,
+    scan: &CryptoScan,
+    method: zed_intern::SymId,
+    args: &[zed_syntax::ast::CallArg],
+    cs_mask: u64,
+    span: Span,
+    memo: &mut DenseMap<u32, u64>,
+    out: &mut Vec<(&'static str, Span, &'static str)>,
+) {
+    let name = ctx.interner.resolve(method).unwrap_or("");
+    if PORT_METHOD_NAMES.contains(&name) && any_arg_secret(ctx, scan, args, cs_mask, memo) {
+        out.push((
+            E_CRYPTOSAFE_SECRET_PORT,
+            span,
+            "secret argument in port operation inside `@cryptosafe`",
+        ));
+    } else if ALLOC_KEY_METHODS.contains(&name) && any_arg_secret(ctx, scan, args, cs_mask, memo) {
+        out.push((
+            E_CRYPTOSAFE_SECRET_ALLOC,
+            span,
+            "secret-dependent key/index in collection operation inside `@cryptosafe`",
+        ));
+    }
+}
+
+fn check_display_sec73(
+    ctx: &CryptoCtx<'_>,
+    scan: &CryptoScan,
+    disp: &DisplayExpr,
+    cs_mask: u64,
+    span: Span,
+    memo: &mut DenseMap<u32, u64>,
+    out: &mut Vec<(&'static str, Span, &'static str)>,
+) {
+    match disp {
+        DisplayExpr::Set(items)
+            if items
+                .iter()
+                .any(|&it| expr_depends_on_secret(ctx, scan, it, cs_mask, memo)) =>
+        {
+            out.push((
+                E_CRYPTOSAFE_SECRET_ALLOC,
+                span,
+                "secret-keyed set display inside `@cryptosafe` leaks key order/hash",
+            ));
+        }
+        DisplayExpr::Map(entries)
+            if entries
+                .iter()
+                .any(|&(k, _)| expr_depends_on_secret(ctx, scan, k, cs_mask, memo)) =>
+        {
+            out.push((
+                E_CRYPTOSAFE_SECRET_ALLOC,
+                span,
+                "secret-keyed map display inside `@cryptosafe` leaks key order/hash",
+            ));
+        }
+        DisplayExpr::BiMap(entries)
+            if entries.iter().any(|&(k, v)| {
+                expr_depends_on_secret(ctx, scan, k, cs_mask, memo)
+                    || expr_depends_on_secret(ctx, scan, v, cs_mask, memo)
+            }) =>
+        {
+            out.push((
+                E_CRYPTOSAFE_SECRET_ALLOC,
+                span,
+                "secret-keyed bimap display inside `@cryptosafe` leaks key/value order/hash",
+            ));
+        }
+        _ => {}
+    }
 }
 
 #[expect(

@@ -25,7 +25,7 @@ use super::transfer::{TaintVal, is_domain_taint_method};
 impl TaintBuilder<'_> {
     #[expect(
         clippy::too_many_arguments,
-        reason = "HOF evaluator maps fold/map/where arguments, checks named fn/sink callbacks, and propagates secrets"
+        reason = "HOF evaluator maps fold/map/where arguments, checks named fn/sink callbacks, and"
     )]
     pub(super) fn eval_collection_hof(
         &mut self,
@@ -173,7 +173,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "node callback evaluator records lambda param taint, enforces sanitizer/param contracts, outer calls, and summaries"
+        reason = "node callback evaluator records lambda param taint, enforces sanitizer/param"
     )]
     fn eval_hof_node_cb(
         &mut self,
@@ -276,7 +276,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "non-sanitizer HOF callback finisher checks param bounds and combines value, domain, and closure captures"
+        reason = "non-sanitizer HOF callback finisher checks param bounds and combines value, domain"
     )]
     fn finish_hof_non_sanitizer_cb(
         &mut self,

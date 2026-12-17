@@ -40,6 +40,32 @@ struct CalleeApplyCtx<'a> {
 }
 
 impl TaintBuilder<'_> {
+    fn resolve_or_collect_call_targets(&self, call_eid: ExprId, callee: ExprId) -> Vec<u32> {
+        let mut targets = Vec::new();
+        self.resolve_call_nodes(call_eid, Some(callee), &mut targets);
+        if targets.is_empty() {
+            self.collect_expr_fn_targets(callee, &mut targets);
+        }
+        targets
+    }
+
+    fn resolve_method_targets(
+        &mut self,
+        call_eid: ExprId,
+        method: SymId,
+        recv_val: &TaintVal,
+        args: &[CallArg],
+        arg_vals: &[TaintVal],
+    ) -> Vec<u32> {
+        let mut targets = Vec::new();
+        if self.is_param_ufcs_call(call_eid, method) {
+            self.record_param_ufcs_call(method, recv_val, args, arg_vals);
+        } else {
+            self.resolve_method_nodes(call_eid, method, &mut targets);
+        }
+        targets
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "call evaluator checks sinks, sanitizers, parameter taint bounds, and propagates summaries"
@@ -64,11 +90,7 @@ impl TaintBuilder<'_> {
         let joined_args = arg_vals
             .iter()
             .fold(TaintVal::CLEAN, |acc, av| acc.join(av));
-        let mut targets = Vec::new();
-        self.resolve_call_nodes(call_eid, Some(callee), &mut targets);
-        if targets.is_empty() {
-            self.collect_expr_fn_targets(callee, &mut targets);
-        }
+        let targets = self.resolve_or_collect_call_targets(call_eid, callee);
         let positional = self.is_indirect_call_site(call_eid, callee);
         if targets.is_empty()
             && let Some(val) = self.try_prelude_sanitizer(
@@ -129,7 +151,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "call target dispatcher routes unresolved or resolved callees with summaries and closure environments"
+        reason = "call target dispatcher routes unresolved or resolved callees with summaries and"
     )]
     fn dispatch_call_targets(
         &mut self,
@@ -210,12 +232,7 @@ impl TaintBuilder<'_> {
         let recv_val = self.live_val(receiver, expr_vals);
         let arg_vals = self.collect_arg_vals(call_eid, args, locals, expr_vals);
         let mname = self.interner.resolve(method).unwrap_or("");
-        let mut targets = Vec::new();
-        if self.is_param_ufcs_call(call_eid, method) {
-            self.record_param_ufcs_call(method, &recv_val, args, &arg_vals);
-        } else {
-            self.resolve_method_nodes(call_eid, method, &mut targets);
-        }
+        let targets = self.resolve_method_targets(call_eid, method, &recv_val, args, &arg_vals);
 
         self.check_method_sink_if_needed(
             call_eid,
@@ -229,7 +246,6 @@ impl TaintBuilder<'_> {
             expr_vals,
             violations.as_deref_mut(),
         );
-
         let res = if !targets.is_empty() {
             let mut full_args = Vec::with_capacity(arg_vals.len() + 1);
             full_args.push(recv_val);
@@ -277,7 +293,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "callee application checks param taint contracts, counts sanitizer invocations, and joins outputs"
+        reason = "callee application checks param taint contracts, counts sanitizer invocations, and"
     )]
     pub(super) fn apply_resolved_callees(
         &mut self,

@@ -45,7 +45,8 @@ pub fn check_decl_unit_spec(
                 E_UNIT_DUPLICATE_CONFLICT,
                 decl.span,
                 format!(
-                    "cannot write both `units(\"{u_txt}\")` and `assumedUnits(\"{a_txt}\")` on one declaration"
+                    "cannot write both `units(\"{u_txt}\")` and `assumedUnits(\"{a_txt}\")` on one \
+                        declaration"
                 ),
             )
             .with_note("`assumedUnits(u)` is already a spelling of `units(u)` with the 1-bit assumption flag")
@@ -81,7 +82,8 @@ pub fn check_decl_unit_spec(
                     ),
                 )
                 .with_note(
-                    "`assumedUnits(u)` is legal only on (1) a parameter or struct field, (2) a parenthesized morphism key type, or (3) a result type",
+                    "`assumedUnits(u)` is legal only on (1) a parameter or struct field, (2) a \
+                        parenthesized morphism key type, or (3) a result type",
                 )
                 .with_repair(
                     RepairOption::single(
@@ -130,12 +132,14 @@ pub fn check_with_units(
             E_UNIT_DUPLICATE_CONFLICT,
             span,
             format!(
-                "conflicting `units` fact: value already carries `{ex_diag}`, cannot overwrite with `{tgt_diag}`"
+                "conflicting `units` fact: value already carries `{ex_diag}`, cannot overwrite with \
+                    `{tgt_diag}`"
             ),
         );
         if base.origin == UnitOrigin::Derived {
             doc = doc.with_note(
-                "a derived unit fact (including `1` from cancellation) is checked for equality by `with units(...)` and never overwritten",
+                "a derived unit fact (including `1` from cancellation) is checked for equality by \
+                    `with units(...)` and never overwritten",
             );
         }
         doc = doc.with_repair(

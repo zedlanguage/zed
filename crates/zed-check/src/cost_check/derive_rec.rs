@@ -8,14 +8,12 @@ use zed_num::Int;
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, CallArg, Expr, ExprId};
 
-use crate::lit::eval_const_int;
-
 use super::annot::SizeScope;
 use super::derive_call::{BoundArg, bind_call_args_to_slots};
 use super::derive_size::DerivedCost;
 use super::expr::{CostExpr, CostTerm, SizeVar};
 use super::scc::{body_has_non_recursive_base_case, push_expr_children};
-
+use crate::lit::eval_const_int;
 enum SelfCalls<'a> {
     None,
     Direct(Vec<&'a [CallArg]>),
@@ -51,7 +49,10 @@ fn collect_self_calls<'a>(
         match expr {
             Expr::Call { callee, args } if res_contains_def(resolved, *callee, self_def) => {
                 if in_loop
-                    || !matches!(resolved.expr_resolution(*callee), Some(Resolution::Single(d)) if *d == self_def)
+                    || !matches!(
+                        resolved.expr_resolution(*callee),
+                        Some(Resolution::Single(d)) if *d == self_def
+                    )
                 {
                     return SelfCalls::Unbounded;
                 }
@@ -226,7 +227,11 @@ fn classify_self_args(
                     continue;
                 };
                 if bound_calls[1..].iter().all(|slots| {
-                    matches!(slots[idx], Some(BoundArg::Expr(ei)) if classify_dec_arg(ast, interner, resolved, ei, p_sym) == Some(rk))
+                    if let Some(BoundArg::Expr(ei)) = slots[idx] {
+                        classify_dec_arg(ast, interner, resolved, ei, p_sym).is_some()
+                    } else {
+                        false
+                    }
                 }) {
                     rk
                 } else {

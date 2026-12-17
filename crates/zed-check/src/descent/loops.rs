@@ -181,7 +181,10 @@ fn is_finite_for_loop(env: &TypeEnv, ast: &AstArena, for_eid: ExprId) -> bool {
             Some(Expr::Range { kind, .. }) => {
                 matches!(kind, RangeKind::Below | RangeKind::Through)
             }
-            Some(Expr::Array(_) | Expr::Display(DisplayExpr::Set(_) | DisplayExpr::Map(_))) => true,
+            Some(
+                Expr::Array(_)
+                | Expr::Display(DisplayExpr::Set(_) | DisplayExpr::Map(_) | DisplayExpr::BiMap(_)),
+            ) => true,
             _ => env
                 .expr_types
                 .get(g.iter.0)

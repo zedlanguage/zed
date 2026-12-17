@@ -234,7 +234,7 @@ fn mark_invoked_callees(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "argument forwarder threads graph context, caller id, lambda flag, args, offset, hof flag, callees, graph, and scratch buffer"
+    reason = "argument forwarder threads graph context, caller id, lambda flag, args, offset, hof flag"
 )]
 fn record_forwarded_args(
     gb: &GraphBuild<'_>,
@@ -287,7 +287,7 @@ fn record_forwarded_args(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "forwarding edge connector threads graph context, caller id, gate flag, target vertex, arg, index, hof flag, callees, and graph"
+    reason = "forwarding edge connector threads graph context, caller id, gate flag, target vertex"
 )]
 fn connect_forwarded_vertex(
     gb: &GraphBuild<'_>,

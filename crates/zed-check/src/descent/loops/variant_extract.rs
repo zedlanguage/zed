@@ -116,7 +116,7 @@ pub(super) fn extract_var_updates(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "sequential top-stmt scan threads AST, interner, summary metadata, rolling step env, output map, and if snapshot"
+    reason = "sequential top-stmt scan threads AST, interner, summary metadata, rolling step env"
 )]
 fn step_top_stmt(
     ast: &AstArena,

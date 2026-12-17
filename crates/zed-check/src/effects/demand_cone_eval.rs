@@ -422,7 +422,7 @@ fn collect_unordered_operands(expr: &Expr, out: &mut Vec<ExprId>) {
         Expr::Tuple(xs) | Expr::Array(xs) | Expr::Display(DisplayExpr::Set(xs)) => {
             out.extend(xs.iter().copied());
         }
-        Expr::Display(DisplayExpr::Map(es)) => {
+        Expr::Display(DisplayExpr::Map(es) | DisplayExpr::BiMap(es)) => {
             for &(k, v) in es {
                 out.push(k);
                 out.push(v);

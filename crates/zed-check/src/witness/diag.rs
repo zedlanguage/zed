@@ -110,7 +110,9 @@ pub(crate) fn build_collision_diag_for_key(
         notes: vec![
             "distinct source keypaths may not merge silently under the remap conservation law"
                 .to_string(),
-            "repairs: (1) widen via `.group(...)` to retain source keys, (2) aggregate colliding entries via `><` or `with reducer(op)`, or (3) use an injective key map".to_string(),
+            "repairs: (1) widen via `.group(...)` to retain source keys, (2) aggregate colliding \
+                entries via `><` or `with reducer(op)`, or (3) use an injective key map"
+                .to_string(),
         ],
         active_constraints: Vec::new(),
         target_blocker: None,
@@ -142,7 +144,8 @@ pub(crate) fn build_refusal_diag_for_key(
 ) -> DiagDoc {
     let entry_label = catalog_entry_name(refusal.nearest_entry);
     let headline = format!(
-        "the checker could not prove this key map is injective under {entry_label}, so it is not proved collision-free."
+        "the checker could not prove this key map is injective under {entry_label}, so it is not \
+            proved collision-free."
     );
     let mut derivation = vec![
         DerivationStep::new(Some(span), format!("because {}", refusal.reason)),
@@ -172,7 +175,8 @@ pub(crate) fn build_refusal_diag_for_key(
         derivation,
         notes: vec![
             format!("hint: {}", refusal.repair_hint),
-            "repairs: (1) widen via `.group(...)`, (2) aggregate via `><` or `with reducer(op)`, or (3) attach a proof-grade `@injective` witness".to_string(),
+            "repairs: (1) widen via `.group(...)`, (2) aggregate via `><` or `with reducer(op)`, or \
+                (3) attach a proof-grade `@injective` witness".to_string(),
         ],
         active_constraints: Vec::new(),
         target_blocker: None,
@@ -204,7 +208,8 @@ fn closed_repair_menu(
             span,
             format!("({expr_text}, {key_name})"),
             format!(
-                "widen output key to retain source key `{key_name}` as an inner residue (or use `.group(...)`)"
+                "widen output key to retain source key `{key_name}` as an inner residue (or use \
+                    `.group(...)`)"
             ),
         )
         .with_safety(RepairSafety::LocalControlOrFallback),

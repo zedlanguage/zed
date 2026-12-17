@@ -92,7 +92,8 @@ pub(in super::super) fn check_cryptosafe_int_width(
         env.diags.push(DiagDoc::error(
             E_CRYPTOSAFE_UNBOUNDED_INT,
             span,
-            "secret-dependent `int` operation inside `@cryptosafe` is not statically proved to fit within 64 bits",
+            "secret-dependent `int` operation inside `@cryptosafe` is not statically proved to fit \
+                within 64 bits",
         ));
     }
 }

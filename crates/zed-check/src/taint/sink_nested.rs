@@ -198,19 +198,7 @@ impl TaintBuilder<'_> {
         };
         match expr {
             Expr::Name(sym) => vals.push(self.flow_for_name(eid, *sym, cur_fn_nid, deps)),
-            Expr::This => {
-                let mut v = ExprFlowVal::default();
-                if let Some(owner_nid) = cur_fn_nid {
-                    v.param_refs.push(ParamFlowRef {
-                        owner_nid,
-                        param_idx: 0,
-                        src_path: Vec::new(),
-                        excluded_paths: Vec::new(),
-                        src_wild: false,
-                    });
-                }
-                vals.push(v);
-            }
+            Expr::This => vals.push(Self::this_param_flow(cur_fn_nid)),
             Expr::Lambda { .. } => {
                 let mut v = ExprFlowVal::default();
                 if let Some(&lnid) = self.node_idx.get(&TaintNodeKey::Lambda(eid)) {
@@ -232,10 +220,9 @@ impl TaintBuilder<'_> {
             }
             Expr::Record(fields) => self.schedule_record_flow(eid, fields, work, deps),
             Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
-                if let Some(direct) =
-                    self.try_direct_def_field_flow(*receiver, *field, cur_fn_nid, deps)
+                if let Some(d) = self.try_direct_def_field_flow(*receiver, *field, cur_fn_nid, deps)
                 {
-                    vals.push(direct);
+                    vals.push(d);
                     return;
                 }
                 let allow_fallback = !self.is_structured_value_expr(*receiver);
@@ -246,11 +233,12 @@ impl TaintBuilder<'_> {
                 work.push(FlowWork::Visit(*receiver));
             }
             Expr::With { base, updates } => {
-                let paths: Vec<Vec<SymId>> = updates.iter().map(|u| u.path.clone()).collect();
+                let paths = updates.iter().map(|u| u.path.clone()).collect();
                 work.push(FlowWork::FinishWith { paths });
-                for u in updates.iter().rev() {
-                    work.push(FlowWork::Visit(u.value));
-                }
+                updates
+                    .iter()
+                    .rev()
+                    .for_each(|u| work.push(FlowWork::Visit(u.value)));
                 work.push(FlowWork::Visit(*base));
             }
             _ => {
@@ -259,6 +247,20 @@ impl TaintBuilder<'_> {
                 schedule_merged_kids(kids, work, vals);
             }
         }
+    }
+
+    fn this_param_flow(cur_fn_nid: Option<u32>) -> ExprFlowVal {
+        let mut v = ExprFlowVal::default();
+        if let Some(owner_nid) = cur_fn_nid {
+            v.param_refs.push(ParamFlowRef {
+                owner_nid,
+                param_idx: 0,
+                src_path: Vec::new(),
+                excluded_paths: Vec::new(),
+                src_wild: false,
+            });
+        }
+        v
     }
 
     fn visit_flow_call_expr(
@@ -338,7 +340,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "call argument scheduler queues receiver, value args, and punned def flows with optional dep tracking"
+        reason = "call argument scheduler queues receiver, value args, and punned def flows with"
     )]
     fn schedule_call_arg_visits(
         &self,

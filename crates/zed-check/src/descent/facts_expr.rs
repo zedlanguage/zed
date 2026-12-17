@@ -211,7 +211,7 @@ impl BodyWalker<'_> {
                     }
                 }
             }
-            Expr::Display(DisplayExpr::Map(es)) => {
+            Expr::Display(DisplayExpr::Map(es) | DisplayExpr::BiMap(es)) => {
                 self.out.has_heap_alloc = true;
                 for &(k, v) in es.iter().rev() {
                     push_non_tail(v, stack);

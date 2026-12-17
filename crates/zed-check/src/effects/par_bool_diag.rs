@@ -122,7 +122,9 @@ pub(super) fn emit_concurrent_external_effect(
         ),
     );
     doc = doc.with_note(
-        "Zed evaluates sibling operands and bindings without written-order guarantees; sequence conflicting external effects with `@after(...)`, value flow, or a commuting port facet (`#all`, `#keypath`, `#distinctKeys`)",
+        "Zed evaluates sibling operands and bindings without written-order guarantees; sequence \
+            conflicting external effects with `@after(...)`, value flow, or a commuting port facet \
+            (`#all`, `#keypath`, `#distinctKeys`)",
     );
     if let (Some(first_name), Some(rhs_span)) = (&first.binding_name, second.binding_rhs_span) {
         let msg =
@@ -230,14 +232,16 @@ fn attach_after_repair(
 fn par_bool_headline(is_write: bool, op: ParBoolOp, trace: &OperandEffectTrace) -> String {
     if is_write {
         format!(
-            "`{}` operand {} reaches external write ({}) which short-circuit cancellation could suppress or leave partial",
+            "`{}` operand {} reaches external write ({}) which short-circuit cancellation could \
+                suppress or leave partial",
             op.as_str(),
             trace.operand_index + 1,
             trace.site_label
         )
     } else {
         format!(
-            "`{}` operand {} reaches order-dependent external read ({}) without an enclosing `@after(...)` barrier",
+            "`{}` operand {} reaches order-dependent external read ({}) without an enclosing \
+                `@after(...)` barrier",
             op.as_str(),
             trace.operand_index + 1,
             trace.site_label
@@ -247,9 +251,12 @@ fn par_bool_headline(is_write: bool, op: ParBoolOp, trace: &OperandEffectTrace) 
 
 fn par_bool_note(is_write: bool) -> &'static str {
     if is_write {
-        "cancellable `&&&`/`|||` may terminate any sibling mid-flight; external writes require sequential `&&`/`||` or pre-execution forced prior to the parallel boolean via `@after(...)`"
+        "cancellable `&&&`/`|||` may terminate any sibling mid-flight; external writes require \
+            sequential `&&`/`||` or pre-execution forced prior to the parallel boolean via `@after(...)`"
     } else {
-        "under demand-driven evaluation, hoisting into an unforced earlier binding does not serialize lazy reads; concurrent branches or cancellation can pull from the port in a race-dependent order"
+        "under demand-driven evaluation, hoisting into an unforced earlier binding does \
+            not serialize lazy reads; concurrent branches or cancellation can pull from the \
+            port in a race-dependent order"
     }
 }
 
@@ -265,7 +272,8 @@ pub(super) fn emit_cryptosafe_full_scan_note(env: &mut TypeEnv, span: Span, op: 
             op.as_str()
         ),
     )
-    .with_note("dynamic short-circuiting and cancellation are disabled to prevent secret-dependent timing leaks");
+    .with_note("dynamic short-circuiting and cancellation are disabled to prevent secret-dependent \
+        timing leaks");
     env.diags.push(doc);
 }
 

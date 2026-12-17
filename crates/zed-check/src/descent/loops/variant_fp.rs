@@ -221,7 +221,9 @@ mod tests {
     fn cond_fingerprint_covers_all_expr_and_pat_forms() {
         let src = r#"
 f(x: int, p: P) -> bool =
-  -x < 0 && p?.v > 0 && p::tag && p.m(a: 1) && (x else #ok(v) -> true) && (x else #err(a: _) -> true) && (x else #a | #b -> true) && (x else 0 -> false) && (x else _ -> false) && (x else false);
+  -x < 0 && p?.v > 0 && p::tag && p.m(a: 1)
+            && (x else #ok(v) -> true) && (x else #err(a: _) -> true)
+            && (x else #a | #b -> true) && (x else 0 -> false) && (x else _ -> false) && (x else false);
 "#;
         let mut interner = Interner::new();
         let parsed = parse_module(FileId(0), src, &mut interner);

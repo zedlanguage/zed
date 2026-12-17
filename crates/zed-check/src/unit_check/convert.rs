@@ -51,7 +51,7 @@ pub struct CheckedComparison {
 /// rescaling in Zed) at a parameter, struct field, morphism key, or annotation site.
 #[expect(
     clippy::too_many_arguments,
-    reason = "normative §4.7 check requires env, argument, target unit/numeric/var flags, site, interner, and span"
+    reason = "normative §4.7 check requires env, argument, target unit/numeric/var flags, site"
 )]
 pub fn check_arg_rescale(
     env: &UnitCheckEnv,

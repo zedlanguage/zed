@@ -4,21 +4,23 @@
 
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
-use zed_resolve::{DefId, Resolution};
+use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, DisplayExpr, Expr, ExprId, PatId, StmtId, StringPart};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
-use super::TaintSummary;
-use super::analyze::{TaintBuilder, TaintNodeKey};
-use super::closure_env::ClosureEnvMap;
-use super::outer_calls::CallChainMap;
-use super::param_flow::ParamPathBind;
-use super::sinks::TaintViolation;
-use super::transfer::{
-    TaintVal, apply_read_facet_taint, apply_with_facet_taint, direct_external_source_taint,
-    extract_secret_subset,
+use super::{
+    TaintSummary,
+    analyze::{TaintBuilder, TaintNodeKey},
+    closure_env::ClosureEnvMap,
+    outer_calls::CallChainMap,
+    param_flow::ParamPathBind,
+    sinks::TaintViolation,
+    transfer::{
+        TaintVal, apply_read_facet_taint, apply_with_facet_taint, direct_external_source_taint,
+        extract_secret_subset,
+    },
 };
 
 pub(super) enum EvalWork {
@@ -97,7 +99,7 @@ impl<'a> TaintBuilder<'a> {
                     &mut closure_envs,
                 ),
                 EvalWork::Enter(eid) => {
-                    self.push_enter_children(eid, &mut stack, &mut kids, expr_vals);
+                    self.push_enter_children(eid, &mut stack, &mut kids, expr_vals)
                 }
                 EvalWork::Finish(eid) => {
                     let tv = self.finish_expr(
@@ -111,13 +113,7 @@ impl<'a> TaintBuilder<'a> {
                         &mut call_chains,
                         violations.as_deref_mut(),
                     );
-                    if let Some(Expr::MutMethodCall { receiver, .. }) = self.ast.expr(eid)
-                        && let Some(Resolution::Single(rdef)) =
-                            self.resolved.expr_resolution(*receiver)
-                    {
-                        let slot = locals.entry(*rdef).or_insert(TaintVal::CLEAN);
-                        *slot = slot.join(&tv);
-                    }
+                    self.join_mut_recv_taint(eid, &tv, locals);
                     let _ = expr_vals.insert(eid.0, tv);
                 }
             }
@@ -436,7 +432,7 @@ impl<'a> TaintBuilder<'a> {
             Expr::Tuple(_)
             | Expr::Array(_)
             | Expr::ParBool { .. }
-            | Expr::Display(DisplayExpr::Set(_) | DisplayExpr::Map(_))
+            | Expr::Display(DisplayExpr::Set(_) | DisplayExpr::Map(_) | DisplayExpr::BiMap(_))
             | Expr::StringInterp { .. }
             | Expr::With { .. } => self.eval_container_taint(expr, expr_vals),
             Expr::If { .. }
@@ -459,12 +455,17 @@ impl<'a> TaintBuilder<'a> {
                     acc.join_in_place(&self.live_val(x, expr_vals));
                 }
             }
-            Expr::Display(DisplayExpr::Map(es)) => {
+            Expr::Display(DisplayExpr::Map(es) | DisplayExpr::BiMap(es)) => {
+                let is_bimap = matches!(expr, Expr::Display(DisplayExpr::BiMap(_)));
                 for &(k, v) in es {
                     let kv = self.live_val(k, expr_vals);
+                    let vv = self.live_val(v, expr_vals);
                     acc.domain = acc.domain.join(kv.effective());
+                    if is_bimap {
+                        acc.domain = acc.domain.join(vv.effective());
+                    }
                     acc.join_in_place(&kv);
-                    acc.join_in_place(&self.live_val(v, expr_vals));
+                    acc.join_in_place(&vv);
                 }
             }
             Expr::StringInterp { parts, .. } => {

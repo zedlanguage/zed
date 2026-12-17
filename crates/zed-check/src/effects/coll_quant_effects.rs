@@ -84,36 +84,8 @@ pub(super) fn check_coll_quant_effects(
     interner: &Interner,
     source: Option<&str>,
 ) {
-    let mut seq_annotated: FastHashSet<ExprId> = FastHashSet::default();
-    for i in 0..ast.expr_count() {
-        let eid = ExprId(u32::try_from(i).unwrap_or(u32::MAX));
-        if let Some(Expr::Annotated {
-            annots,
-            expr: inner,
-        }) = ast.expr(eid)
-            && has_sequential_annot(annots, interner)
-        {
-            seq_annotated.insert(*inner);
-            seq_annotated.insert(eid);
-        }
-    }
-
-    let mut ops: Vec<(ExprId, CollectionOp)> = env
-        .coll_ops
-        .iter()
-        .filter(|(_, op)| {
-            matches!(
-                op,
-                CollectionOp::CollQuant { .. }
-                    | CollectionOp::ArrayContains
-                    | CollectionOp::ArrayNotContains
-                    | CollectionOp::BytesContains
-                    | CollectionOp::BytesNotContains
-            )
-        })
-        .map(|(&id, &op)| (id, op))
-        .collect();
-    ops.sort_by_key(|(id, _)| id.0);
+    let seq_annotated = collect_sequential_exprs(ast, interner);
+    let ops = collect_quant_ops(env);
 
     for (eid, op) in ops {
         let par_op = match op {
@@ -170,6 +142,43 @@ pub(super) fn check_coll_quant_effects(
         };
         emit_par_bool_effect_error(env, source, par_span, par_op, &trace);
     }
+}
+
+fn collect_sequential_exprs(ast: &AstArena, interner: &Interner) -> FastHashSet<ExprId> {
+    let mut seq_annotated = FastHashSet::default();
+    for i in 0..ast.expr_count() {
+        let eid = ExprId(u32::try_from(i).unwrap_or(u32::MAX));
+        if let Some(Expr::Annotated {
+            annots,
+            expr: inner,
+        }) = ast.expr(eid)
+            && has_sequential_annot(annots, interner)
+        {
+            seq_annotated.insert(*inner);
+            seq_annotated.insert(eid);
+        }
+    }
+    seq_annotated
+}
+
+fn collect_quant_ops(env: &TypeEnv) -> Vec<(ExprId, CollectionOp)> {
+    let mut ops: Vec<(ExprId, CollectionOp)> = env
+        .coll_ops
+        .iter()
+        .filter(|(_, op)| {
+            matches!(
+                op,
+                CollectionOp::CollQuant { .. }
+                    | CollectionOp::ArrayContains
+                    | CollectionOp::ArrayNotContains
+                    | CollectionOp::BytesContains
+                    | CollectionOp::BytesNotContains
+            )
+        })
+        .map(|(&id, &op)| (id, op))
+        .collect();
+    ops.sort_by_key(|(id, _)| id.0);
+    ops
 }
 
 fn has_sequential_annot(annots: &[Annot], interner: &Interner) -> bool {

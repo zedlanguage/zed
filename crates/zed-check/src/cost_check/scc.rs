@@ -126,102 +126,69 @@ pub(super) fn push_expr_children(ast: &AstArena, expr: &Expr, stack: &mut Vec<Ex
 
 fn push_compound_children(ast: &AstArena, expr: &Expr, stack: &mut Vec<ExprId>) {
     match expr {
-        Expr::Record(fs) => {
-            for f in fs {
-                if let Some(v) = f.value {
-                    stack.push(v);
-                }
+        Expr::Record(fs) => stack.extend(fs.iter().filter_map(|f| f.value)),
+        Expr::Display(DisplayExpr::Set(xs)) | Expr::ParBool { operands: xs, .. } => {
+            stack.extend(xs.iter().copied());
+        }
+        Expr::Display(DisplayExpr::Map(ps) | DisplayExpr::BiMap(ps)) => {
+            for &(k, v) in ps {
+                stack.extend([v, k]);
             }
         }
-        Expr::Display(d) => match d {
-            DisplayExpr::Empty => {}
-            DisplayExpr::Set(xs) => stack.extend(xs.iter().copied()),
-            DisplayExpr::Map(pairs) | DisplayExpr::BiMap(pairs) => {
-                for &(k, v) in pairs {
-                    stack.push(v);
-                    stack.push(k);
-                }
-            }
-        },
         Expr::Block { stmts, tail } => {
-            if let Some(t) = tail {
-                stack.push(*t);
-            }
-            for &sid in stmts {
-                push_stmt_children(ast, sid, stack);
-            }
+            stack.extend(tail.iter().copied());
+            stmts
+                .iter()
+                .for_each(|&sid| push_stmt_children(ast, sid, stack));
         }
-        Expr::Lambda { body, .. } | Expr::Loop { body, .. } => stack.push(*body),
+        Expr::Lambda { body, .. }
+        | Expr::Loop { body, .. }
+        | Expr::Annotated { expr: body, .. } => {
+            stack.push(*body);
+        }
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            if let Some(e) = else_branch {
-                stack.push(*e);
-            }
-            stack.push(*then_branch);
-            stack.push(*cond);
+            stack.extend(else_branch.iter().copied());
+            stack.extend([*then_branch, *cond]);
         }
         Expr::Else { expr: base, arms } => {
-            for a in arms {
-                stack.push(a.body);
-            }
+            stack.extend(arms.iter().map(|a| a.body));
             stack.push(*base);
         }
         Expr::Match { scrutinee, arms } => {
             for a in arms {
-                if let Some(g) = a.guard {
-                    stack.push(g);
-                }
+                stack.extend(a.guard.iter().copied());
                 stack.push(a.body);
             }
             stack.push(*scrutinee);
         }
         Expr::With { base, updates } => {
-            for u in updates {
-                stack.push(u.value);
-            }
+            stack.extend(updates.iter().map(|u| u.value));
             stack.push(*base);
         }
         Expr::WithFacet { base, args, .. } => {
-            for a in args {
-                if let Some(v) = a.value {
-                    stack.push(v);
-                }
-            }
+            stack.extend(args.iter().filter_map(|a| a.value));
             stack.push(*base);
         }
         Expr::Without { base, args, .. } => {
             if let Some(xs) = args {
-                for a in xs {
-                    if let Some(v) = a.value {
-                        stack.push(v);
-                    }
-                }
+                stack.extend(xs.iter().filter_map(|a| a.value));
             }
             stack.push(*base);
         }
-        Expr::ParBool { operands, .. } => stack.extend(operands.iter().copied()),
-        Expr::Annotated { expr, .. } => stack.push(*expr),
-        Expr::Remap(clause) => {
-            if let Some(r) = clause.reducer {
-                stack.push(r);
-            }
-            stack.push(clause.out_val);
-            for k in &clause.out_keys {
-                stack.push(k.expr);
-            }
-            stack.push(clause.source);
+        Expr::Remap(c) => {
+            stack.extend(c.reducer.iter().copied());
+            stack.push(c.out_val);
+            stack.extend(c.out_keys.iter().map(|k| k.expr));
+            stack.push(c.source);
         }
         Expr::For { gens, guard, body } => {
             stack.push(*body);
-            if let Some(g) = guard {
-                stack.push(*g);
-            }
-            for g in gens {
-                stack.push(g.iter);
-            }
+            stack.extend(guard.iter().copied());
+            stack.extend(gens.iter().map(|g| g.iter));
         }
         _ => {}
     }

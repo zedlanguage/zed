@@ -285,7 +285,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "resolves direct, mixed-branch, and outer-captured parameter callback references for HOF args"
+        reason = "resolves direct, mixed-branch, and outer-captured parameter callback references for"
     )]
     fn resolve_arg_param_accesses(
         &self,

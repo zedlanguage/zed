@@ -32,7 +32,7 @@ impl TaintBuilder<'_> {
     /// such a slot (including omitted declared parameter defaults, `O-B6`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "sink call check inspects explicit args and omitted parameter defaults with span and summaries"
+        reason = "sink call check inspects explicit args and omitted parameter defaults with span and"
     )]
     pub(super) fn check_sink_call(
         &mut self,

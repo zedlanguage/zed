@@ -162,7 +162,8 @@ fn check_surface_jvp_site(
             E_AD_ARITY_MISMATCH,
             span,
             format!(
-                "applied jvp(f, x..., dx...) requires an equal number of primal and tangent arguments (found {} trailing arguments)",
+                "applied jvp(f, x..., dx...) requires an equal number of primal and tangent arguments \
+                    (found {} trailing arguments)",
                 rest.len()
             ),
         )))

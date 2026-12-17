@@ -199,7 +199,8 @@ fn validate_real_elem_args(
                 E_ALG_REAL_DOMAIN_NO_COMPLEX,
                 span,
                 format!(
-                    "real elementary function `{}` cannot take `{}` argument and never silently promotes to `complex`",
+                    "real elementary function `{}` cannot take `{}` argument and never silently \
+                        promotes to `complex`",
                     func.name(),
                     arg.kind.display_name(),
                 ),

@@ -125,19 +125,15 @@ fn ad_post_facets_rejects_impure_inline_lambda_and_allows_pure_inline_lambda() {
         Some(impure_src),
         CheckConfig::DOT_ASSIGN,
     );
+    let codes: Vec<_> = typed
+        .diags
+        .as_slice()
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
     assert!(
-        typed
-            .diags
-            .as_slice()
-            .iter()
-            .any(|d| d.code == E_AD_IMPURE_CALLEE),
-        "expected E_AD_IMPURE_CALLEE on impure inline lambda, got: {:?}",
-        typed
-            .diags
-            .as_slice()
-            .iter()
-            .map(|d| d.code)
-            .collect::<Vec<_>>()
+        codes.contains(&E_AD_IMPURE_CALLEE),
+        "expected E_AD_IMPURE_CALLEE on impure inline lambda, got: {codes:?}"
     );
 
     // Negative control: pure inline lambda must NOT emit E_AD_IMPURE_CALLEE.
@@ -155,12 +151,8 @@ fn ad_post_facets_rejects_impure_inline_lambda_and_allows_pure_inline_lambda() {
         CheckConfig::DOT_ASSIGN,
     );
     assert!(
-        !typed2
-            .diags
-            .as_slice()
-            .iter()
-            .any(|d| d.code == E_AD_IMPURE_CALLEE),
-        "unexpected E_AD_IMPURE_CALLEE on pure inline lambda: {:?}",
+        typed2.diags.as_slice().is_empty(),
+        "unexpected diags on pure inline lambda: {:?}",
         typed2.diags
     );
 }
@@ -218,7 +210,8 @@ fn ad_wire_post_and_rt_compile_security_edge_paths() {
     // `rt_compile_wire`: @cryptosafe caller + target, impure target + memLimit, too many args,
     // non-positive workLimit, and #untrusted static arg.
     let t_crypto = run(
-        "@cryptosafe\nhelper(x: int, y: int) -> int = x + y;\n@cryptosafe\nmain() -> int { f = compile(helper, 1); f(2) }\n",
+        "@cryptosafe\nhelper(x: int, y: int) -> int = x + y;\n@cryptosafe\nmain() -> int { f = \
+            compile(helper, 1); f(2) }\n",
     );
     assert!(
         t_crypto
@@ -230,7 +223,8 @@ fn ad_wire_post_and_rt_compile_security_edge_paths() {
             >= 2
     );
     let t_impure = run(
-        "impure(x: int, y: int) -> int { print(\"x\"); x + y }\nmain() -> int { f = compile(impure, 1, memLimit: 100); f(2) }\n",
+        "impure(x: int, y: int) -> int { print(\"x\"); x + y }\nmain() -> int { f = compile(impure, 1, \
+            memLimit: 100); f(2) }\n",
     );
     assert!(
         t_impure
@@ -240,7 +234,9 @@ fn ad_wire_post_and_rt_compile_security_edge_paths() {
             .any(|d| d.code == E_RT_COMPILE_REFUSED)
     );
     let t_limits = run(
-        "pure_fn(x: int) -> int = x;\nmain(raw: int with taint(#untrusted)) -> int { _ = compile(pure_fn, 1, 2); _ = compile(pure_fn, 1, workLimit: 0); _ = compile(pure_fn, raw); 0 }\n",
+        "pure_fn(x: int) -> int = x;\nmain(raw: int with taint(#untrusted)) -> int { _ = \
+            compile(pure_fn, 1, 2); _ = compile(pure_fn, 1, workLimit: 0); _ = compile(pure_fn, raw); \
+            0 }\n",
     );
     assert!(
         t_limits
