@@ -1,5 +1,11 @@
 //! Unit tests for the fused quantized micro-kernel executors and error bounds.
-
+use super::{
+    QuantFuseConfig, QuantOperand, block_error_bound, plan_quant_kernels, quant_gemv_fused,
+    quant_gemv_reference,
+};
+use crate::ml_view::{MlView, child_regions};
+use crate::online_reduce_fuse::{ReduceFuseConfig, plan_reduce_fusion};
+use crate::vmap_batch_lift::{BatchLiftConfig, plan_batch_lifts, plan_scan_checkpoints};
 use zed_intern::SymId;
 use zed_num::{Int, Rat};
 use zed_span::Span;
@@ -8,15 +14,6 @@ use zed_zir::{
     ConstId, ConstVal, EdgeFact, IdSpan, ModuleBuilder, Node, NodeId, NodeKind, ParamSpec, PrimOp,
     Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule, ZirType,
 };
-
-use super::{
-    QuantFuseConfig, QuantOperand, block_error_bound, plan_quant_kernels, quant_gemv_fused,
-    quant_gemv_reference,
-};
-use crate::ml_view::{MlView, child_regions};
-use crate::online_reduce_fuse::{ReduceFuseConfig, plan_reduce_fusion};
-use crate::vmap_batch_lift::{BatchLiftConfig, plan_batch_lifts, plan_scan_checkpoints};
-
 fn plan(format: QuantFormat, order: ReductionOrder) -> QuantKernelPlan {
     QuantKernelPlan {
         theta: NodeId(0),
@@ -115,6 +112,7 @@ fn out_of_range_lut_and_empty_rows_are_total() {
     assert_eq!(quant_gemv_fused(&p, &op, &[1.0; 32], 1), vec![0.0]);
     let empty = QuantOperand { rows: 0, ..op };
     assert!(quant_gemv_fused(&p, &empty, &[], 4).is_empty());
+    assert_eq!(quant_gemv_fused(&p, &op, &[1.0], 1).len(), 1);
     let mut per_tensor = plan(QuantFormat::I8, ReductionOrder::SequentialLeftToRight);
     per_tensor.block = 0;
     let words = [1_i64, 2, 3, 4, 5, 6, 7, 8];
@@ -146,6 +144,9 @@ fn fptaylor_block_bounds_attach_and_compare_to_budget() {
         assert!(ok.within_budget && ok.abs_error.is_positive(), "{format:?}");
         let bad = block_error_bound(&p, &cfg, &tight).expect("tight bound");
         assert!(!bad.within_budget, "{format:?}");
+        let mut zp = p;
+        (zp.block, zp.lanes) = (0, 0);
+        assert!(block_error_bound(&zp, &cfg, &Rat::from_int(Int::from(1))).is_none());
     }
     let mut per_tensor = plan(QuantFormat::I8, ReductionOrder::SequentialLeftToRight);
     per_tensor.block = 0;
@@ -278,7 +279,6 @@ fn ml_view_edge_queries_are_total() {
     assert_eq!(bv.theta_depth(n_prim), 0);
     assert!(!bv.inside(RegionId(99), r_bad));
     assert!(bv.free_uses(r_bad).is_empty());
-
     let mut e = ZirModule::new();
     let empty_sp = IdSpan { start: 0, len: 0 };
     let r_empty = e.regions.push(Region {

@@ -5,6 +5,8 @@
 //! representable decoded code) over sound input enclosures and verifies it
 //! with the tiny-TCB first-order symbolic Taylor analyzer in `zed-verify`.
 
+#![forbid(unsafe_code)]
+
 use zed_num::{Int, Rat};
 use zed_verify::{
     ErrorBudget, FpFormat, FpNode, FpOp, FpTaylorDag, RatInterval, verify_fptaylor_dag,
@@ -52,7 +54,7 @@ fn symmetric(bound: &Rat) -> Option<RatInterval> {
 
 /// Proves the per-block error bound of `plan` and compares it to `budget`.
 ///
-/// Returns `None` when the analysis rejects the enclosure (e.g. overflow).
+/// Returns `None` when the analysis rejects the enclosure (e.g. overflow or zero block length).
 #[must_use]
 pub fn block_error_bound(
     plan: &QuantKernelPlan,
@@ -64,6 +66,9 @@ pub fn block_error_bound(
     } else {
         plan.block
     };
+    if block_len == 0 {
+        return None;
+    }
     let scale_dom = symmetric(&config.scale_bound)?;
     let dec_dom = decode_range(plan)?;
     let act_dom = symmetric(&config.activation_bound)?;

@@ -38,6 +38,10 @@ fn lifted_contraction_is_bit_identical() {
         let bits = |v: &[f64]| v.iter().map(|z| z.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&r), bits(&l));
     }
+    assert_eq!(
+        batched_contract_lifted(&lift(LiftDecision::LiftInward), &[1.0], &[2.0, 3.0], 2, &f).len(),
+        2
+    );
 }
 
 #[test]
@@ -59,11 +63,15 @@ fn checkpointed_vjp_matches_full_tape() {
         .actions
         .insert(0, RevolveAction::Advance { from: 5, to: 6 });
     assert!(scan_vjp_checkpointed(&broken, 0.9, 0.4, 1.0, 0.2, &xs).is_none());
-    let mut bad_turn = plan;
+    let mut bad_turn = plan.clone();
     bad_turn
         .actions
         .insert(0, RevolveAction::YouTurn { step: 9 });
     assert!(scan_vjp_checkpointed(&bad_turn, 0.9, 0.4, 1.0, 0.2, &xs).is_none());
+    assert!(
+        super::kernel::scan_vjp_checkpointed_with_slots(&plan, 0.9, 0.4, 1.0, 0.2, &xs, &mut [])
+            .is_none()
+    );
 }
 
 #[test]

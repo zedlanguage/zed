@@ -72,6 +72,19 @@ pub fn quant_gemv_reference(plan: &QuantKernelPlan, op: &QuantOperand<'_>, x: &[
         .collect()
 }
 
+/// Zero-allocation fused GEMV writing directly into caller-provided `out` (`[rows]`).
+/// Bit-identical to [`quant_gemv_fused`] with `partitions == 1`.
+pub(crate) fn quant_gemv_fused_into(
+    plan: &QuantKernelPlan,
+    op: &QuantOperand<'_>,
+    x: &[f64],
+    out: &mut [f64],
+) {
+    for (r, slot) in out.iter_mut().take(op.rows).enumerate() {
+        *slot = fused_row(plan, op, x, r);
+    }
+}
+
 /// Fused micro-kernel: per row, per scale block, hoists the block scale once,
 /// unpacks `lanes` codes per register tile, and accumulates in the plan's
 /// deterministic order. Rows are split across `partitions` scoped threads;
@@ -86,7 +99,9 @@ pub fn quant_gemv_fused(
     let parts = partitions.clamp(1, op.rows.max(1));
     let chunk = op.rows.div_ceil(parts);
     if parts == 1 {
-        return (0..op.rows).map(|r| fused_row(plan, op, x, r)).collect();
+        let mut out = vec![0.0; op.rows];
+        quant_gemv_fused_into(plan, op, x, &mut out);
+        return out;
     }
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..parts)
@@ -173,10 +188,17 @@ fn block_accumulate(
         for (l, slot) in reg.iter_mut().take(step).enumerate() {
             *slot = op.decode(plan, start + tile + l);
         }
-        for (l, d) in reg.iter().take(step).enumerate() {
-            let s = hoisted.unwrap_or_else(|| op.scale(plan, start + tile + l));
-            let xv = x.get(block_col + tile + l).copied().unwrap_or(0.0);
-            acc += s * d * xv;
+        if let (Some(s), Some(x_tile)) = (hoisted, x.get(block_col + tile..block_col + tile + step))
+        {
+            for (&d, &xv) in reg.iter().take(step).zip(x_tile) {
+                acc += s * d * xv;
+            }
+        } else {
+            for (l, d) in reg.iter().take(step).enumerate() {
+                let s = hoisted.unwrap_or_else(|| op.scale(plan, start + tile + l));
+                let xv = x.get(block_col + tile + l).copied().unwrap_or(0.0);
+                acc += s * d * xv;
+            }
         }
     }
     acc

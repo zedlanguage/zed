@@ -4,6 +4,8 @@
 //! an unfused scalar reference that materializes every intermediate buffer
 //! (the `n x n` score and probability matrices for attention).
 
+#![forbid(unsafe_code)]
+
 use zed_zir::ml_kernel::{ReduceFusionPlan, ReduceSchedule};
 
 /// Row-major attention operands: queries `[nq, d]`, keys/values `[n, d]`.
@@ -74,6 +76,40 @@ pub fn attention_reference(op: &AttnOperands<'_>, exp: &dyn Fn(f64) -> f64) -> V
     out
 }
 
+/// Zero-allocation fused attention writing into caller-provided `out` (`[nq, d]`)
+/// and scratch buffers `acc` (`[d]`) and `row` (`[n]` for `LeveledBuffered`,
+/// empty otherwise). Bit-identical to [`attention_fused`].
+pub(crate) fn attention_fused_into(
+    plan: &ReduceFusionPlan,
+    op: &AttnOperands<'_>,
+    exp: &dyn Fn(f64) -> f64,
+    acc: &mut [f64],
+    row: &mut [f64],
+    out: &mut [f64],
+) {
+    let d = op.d;
+    let acc_len = d.min(acc.len());
+    let (acc_slice, _) = acc.split_at_mut(acc_len);
+    for i in 0..op.nq {
+        acc_slice.fill(0.0);
+        let l = match plan.schedule {
+            ReduceSchedule::LeveledRemat => leveled(op, acc_slice, exp, |j| op.score(i, j)),
+            ReduceSchedule::LeveledBuffered => {
+                for (j, slot) in row.iter_mut().take(op.n).enumerate() {
+                    *slot = op.score(i, j);
+                }
+                leveled(op, acc_slice, exp, |j| row.get(j).copied().unwrap_or(0.0))
+            }
+            ReduceSchedule::OnlineRescale => online(op, i, acc_slice, exp),
+        };
+        if let Some(out_row) = out.get_mut(i * d..(i + 1) * d) {
+            for (o, a) in out_row.iter_mut().zip(acc_slice.iter()) {
+                *o = a / l;
+            }
+        }
+    }
+}
+
 /// Fused attention following `plan.schedule`: leveled remat (max pass, then
 /// one fused sum/weighted pass recomputing scores; bit-identical to
 /// [`attention_reference`]), leveled buffered (one `O(n)` score row), or the
@@ -84,30 +120,14 @@ pub fn attention_fused(
     op: &AttnOperands<'_>,
     exp: &dyn Fn(f64) -> f64,
 ) -> Vec<f64> {
-    let (n, d) = (op.n, op.d);
-    let mut out = vec![0.0; op.nq * d];
-    let mut acc = vec![0.0; d];
+    let mut out = vec![0.0; op.nq * op.d];
+    let mut acc = vec![0.0; op.d];
     let mut row = if plan.schedule == ReduceSchedule::LeveledBuffered {
-        vec![0.0; n]
+        vec![0.0; op.n]
     } else {
         Vec::new()
     };
-    for i in 0..op.nq {
-        acc.iter_mut().for_each(|a| *a = 0.0);
-        let l = match plan.schedule {
-            ReduceSchedule::LeveledRemat => leveled(op, &mut acc, exp, |j| op.score(i, j)),
-            ReduceSchedule::LeveledBuffered => {
-                for (j, slot) in row.iter_mut().enumerate() {
-                    *slot = op.score(i, j);
-                }
-                leveled(op, &mut acc, exp, |j| row.get(j).copied().unwrap_or(0.0))
-            }
-            ReduceSchedule::OnlineRescale => online(op, i, &mut acc, exp),
-        };
-        for (o, a) in out.iter_mut().skip(i * d).take(d).zip(&acc) {
-            *o = a / l;
-        }
-    }
+    attention_fused_into(plan, op, exp, &mut acc, &mut row, &mut out);
     out
 }
 
@@ -182,9 +202,11 @@ impl EpilogueOperands<'_> {
     }
 }
 
-fn normalize(h: &[f64], mean: f64, var: f64, eps: f64) -> Vec<f64> {
+fn normalize_into(h: &[f64], mean: f64, var: f64, eps: f64, out: &mut [f64]) {
     let denom = (var + eps).sqrt();
-    h.iter().map(|&x| (x - mean) / denom).collect()
+    for (o, &x) in out.iter_mut().zip(h) {
+        *o = (x - mean) / denom;
+    }
 }
 
 /// Unfused reference: `z = W x`, `h = act(z + b)`, `mean`, `var`, normalize —
@@ -200,7 +222,33 @@ pub fn epilogue_norm_reference(op: &EpilogueOperands<'_>, act: &dyn Fn(f64) -> f
     let n = op.rows as f64;
     let mean = h.iter().fold(0.0, |a, &x| a + x) / n;
     let var = h.iter().fold(0.0, |a, &x| a + (x - mean) * (x - mean)) / n;
-    normalize(&h, mean, var, op.eps)
+    let mut out = vec![0.0; op.rows];
+    normalize_into(&h, mean, var, op.eps, &mut out);
+    out
+}
+
+/// Zero-allocation fused epilogue writing into caller-provided `h` (`[rows]`)
+/// and `out` (`[rows]`). Bit-identical to [`epilogue_norm_fused`].
+pub(crate) fn epilogue_norm_fused_into(
+    op: &EpilogueOperands<'_>,
+    act: &dyn Fn(f64) -> f64,
+    h: &mut [f64],
+    out: &mut [f64],
+) {
+    let mut sum = 0.0;
+    for (r, slot) in h.iter_mut().take(op.rows).enumerate() {
+        let hr = act(op.dot(r) + op.b.get(r).copied().unwrap_or(0.0));
+        sum += hr;
+        *slot = hr;
+    }
+    let h_slice = h.get(..op.rows).unwrap_or(h);
+    let n = op.rows as f64;
+    let mean = sum / n;
+    let var = h_slice
+        .iter()
+        .fold(0.0, |a, &x| a + (x - mean) * (x - mean))
+        / n;
+    normalize_into(h_slice, mean, var, op.eps, out);
 }
 
 /// Fused epilogue: bias + activation fused into the matmul pass together with
@@ -208,15 +256,8 @@ pub fn epilogue_norm_reference(op: &EpilogueOperands<'_>, act: &dyn Fn(f64) -> f
 /// (bit-identical to [`epilogue_norm_reference`], one intermediate fewer).
 #[must_use]
 pub fn epilogue_norm_fused(op: &EpilogueOperands<'_>, act: &dyn Fn(f64) -> f64) -> Vec<f64> {
-    let mut h = Vec::with_capacity(op.rows);
-    let mut sum = 0.0;
-    for r in 0..op.rows {
-        let hr = act(op.dot(r) + op.b.get(r).copied().unwrap_or(0.0));
-        sum += hr;
-        h.push(hr);
-    }
-    let n = op.rows as f64;
-    let mean = sum / n;
-    let var = h.iter().fold(0.0, |a, &x| a + (x - mean) * (x - mean)) / n;
-    normalize(&h, mean, var, op.eps)
+    let mut h = vec![0.0; op.rows];
+    let mut out = vec![0.0; op.rows];
+    epilogue_norm_fused_into(op, act, &mut h, &mut out);
+    out
 }
