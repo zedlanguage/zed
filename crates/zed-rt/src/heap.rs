@@ -1,6 +1,10 @@
 //! Precise acyclic reference-counted heap with Perceus in-place reuse and
 //! iterative `O(1)`-stack deallocation.
 
+/// Statically-unique (`rc == 1`) Perceus teardown fast path and poisoned-heap oracle (`UMP-1B`).
+#[path = "heap_unique_drop.rs"]
+pub mod heap_unique_drop;
+
 use std::alloc::alloc;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -146,6 +150,8 @@ pub struct RtHeap {
     pub(crate) retire_quantum: usize,
     pub(crate) resources: Option<Box<crate::abi_resource::RtResourceTable>>,
     pub(crate) pair_slab: Option<Box<crate::pair_slab::PairSlab>>,
+    pub(crate) assert_unique_poison: bool,
+    pub(crate) unique_poison_trips: u64,
     _not_send_sync: PhantomData<*mut RcHeader>,
 }
 
@@ -175,6 +181,8 @@ impl RtHeap {
             retire_quantum: 0,
             resources: None,
             pair_slab: None,
+            assert_unique_poison: false,
+            unique_poison_trips: 0,
             _not_send_sync: PhantomData,
         }
     }

@@ -135,6 +135,7 @@ pub use crate::ffi_runtime_dl::{
     ExportInvokeArg, zed_rt_export_invoke, zed_rt_ffi_call_direct, zed_rt_ffi_call_isolated,
     zed_rt_ffi_handle_release,
 };
+pub use crate::heap::heap_unique_drop::*;
 pub use crate::math_fast::{
     zed_rt_fma_f64, zed_rt_math_cos_f64, zed_rt_math_exp_f64, zed_rt_math_ln_f64,
     zed_rt_math_sin_f64,
@@ -223,7 +224,10 @@ pub extern "C" fn zed_rt_ctx_new(stack_limit: u32) -> *mut RtContext {
     } else {
         stack_limit
     };
-    Box::into_raw(Box::new(RtContext::new(limit)))
+    let mut ctx = RtContext::new(limit);
+    ctx.heap
+        .set_assert_unique_poison(crate::heap::heap_unique_drop::env_assert_unique_enabled());
+    Box::into_raw(Box::new(ctx))
 }
 
 /// Frees an [`RtContext`] created by [`zed_rt_ctx_new`] (no-op if null).
