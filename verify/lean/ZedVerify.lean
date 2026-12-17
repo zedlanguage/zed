@@ -11235,3 +11235,424 @@ info: 'ZedVerify.UnifiedMemoryPlanPart2.poison_oracle_rejects_aliased' depends o
 #print axioms ZedVerify.UnifiedMemoryPlanPart2.poison_oracle_rejects_aliased
 
 end ZedVerify.UnifiedMemoryPlanPart2
+
+namespace ZedVerify.MOpCryptosafe
+
+/-!
+## `MOp` Opaque Footprint (`unmodeledStep`) & DOIT/DIT/`Zkt` `@cryptosafe` Whitelist Proofs
+
+Mechanized Lean 4 proofs for `docs/TODO.md §6.2` and `cryptosafe_trace.zed`:
+1. Opaque deterministic footprint (`unmodeledStep`) frame preservation and composition
+2. ISA-generic DOIT (x86-64) / DIT (AArch64) / `Zkt` (RISC-V) constant-time whitelist soundness
+   and single-step + multi-step trace non-interference
+3. 1-bit secret-taint propagation monotonicity and explicit secret-zeroization soundness
+-/
+
+/-! ### 1. Opaque Deterministic Footprint (`unmodeledStep`) -/
+
+abbrev Reg := Nat
+abbrev Addr := Nat
+
+structure MachineState where
+  pc : Nat
+  regs : Reg → Int
+  mem : Addr → Int
+
+/-- Opaque register/memory footprint step abstracting FP/SIMD/hardware instructions
+    strictly by their declared modified-register list, modified-address list, and next PC. -/
+def unmodeledStep (writtenRegs : List Reg) (writtenAddrs : List Addr)
+    (nextPc : Nat) (fn : MachineState → MachineState) (s : MachineState) : MachineState :=
+  let s' := fn s
+  { pc := nextPc
+    regs := fun r => if r ∈ writtenRegs then s'.regs r else s.regs r
+    mem := fun a => if a ∈ writtenAddrs then s'.mem a else s.mem a }
+
+/-- Any register outside `writtenRegs` is unchanged across `unmodeledStep`. -/
+theorem unmodeledStep_preserves_untouched_reg (writtenRegs : List Reg) (writtenAddrs : List Addr)
+    (nextPc : Nat) (fn : MachineState → MachineState) (s : MachineState)
+    (r : Reg) (h : r ∉ writtenRegs) :
+    (unmodeledStep writtenRegs writtenAddrs nextPc fn s).regs r = s.regs r := by
+  simp only [unmodeledStep, h, ↓reduceIte]
+
+/--
+info: 'ZedVerify.MOpCryptosafe.unmodeledStep_preserves_untouched_reg' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpCryptosafe.unmodeledStep_preserves_untouched_reg
+
+/-- Any memory address outside `writtenAddrs` is unchanged across `unmodeledStep`. -/
+theorem unmodeledStep_preserves_untouched_mem (writtenRegs : List Reg) (writtenAddrs : List Addr)
+    (nextPc : Nat) (fn : MachineState → MachineState) (s : MachineState)
+    (a : Addr) (h : a ∉ writtenAddrs) :
+    (unmodeledStep writtenRegs writtenAddrs nextPc fn s).mem a = s.mem a := by
+  simp only [unmodeledStep, h, ↓reduceIte]
+
+/--
+info: 'ZedVerify.MOpCryptosafe.unmodeledStep_preserves_untouched_mem' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpCryptosafe.unmodeledStep_preserves_untouched_mem
+
+/-- Composing two opaque steps preserves all registers and memory addresses outside the
+    union of their footprints (`wr1 ++ wr2`, `wa1 ++ wa2`). -/
+theorem unmodeledStep_seq_footprint_compose
+    (wr1 wr2 : List Reg) (wa1 wa2 : List Addr) (pc1 pc2 : Nat)
+    (fn1 fn2 : MachineState → MachineState) (s : MachineState) :
+    let s1 := unmodeledStep wr1 wa1 pc1 fn1 s
+    let s2 := unmodeledStep wr2 wa2 pc2 fn2 s1
+    (∀ r, r ∉ wr1 ++ wr2 → s2.regs r = s.regs r) ∧
+      (∀ a, a ∉ wa1 ++ wa2 → s2.mem a = s.mem a) := by
+  constructor
+  · intro r hr
+    simp only [List.mem_append, not_or] at hr
+    rw [unmodeledStep_preserves_untouched_reg wr2 wa2 pc2 fn2 _ r hr.2]
+    exact unmodeledStep_preserves_untouched_reg wr1 wa1 pc1 fn1 s r hr.1
+  · intro a ha
+    simp only [List.mem_append, not_or] at ha
+    rw [unmodeledStep_preserves_untouched_mem wr2 wa2 pc2 fn2 _ a ha.2]
+    exact unmodeledStep_preserves_untouched_mem wr1 wa1 pc1 fn1 s a ha.1
+
+/--
+info: 'ZedVerify.MOpCryptosafe.unmodeledStep_seq_footprint_compose' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpCryptosafe.unmodeledStep_seq_footprint_compose
+
+/-! ### 2. ISA-Generic DOIT / DIT / `Zkt` Constant-Time Whitelist & Non-Interference -/
+
+inductive IsaProfile where
+  | x86_64_doit
+  | arm64_dit
+  | riscv64_zkt
+  deriving DecidableEq, Repr
+
+inductive InstrClass where
+  | alu_ct
+  | cmov_ct
+  | simd_ct
+  | div_var_time
+  | branch_on_secret
+  | mem_index_on_secret
+  deriving DecidableEq, Repr
+
+/-- Per-ISA constant-time whitelist (x86-64 DOIT, AArch64 DIT, RISC-V `Zkt`). -/
+def isConstantTimeAllowed (_isa : IsaProfile) : InstrClass → Bool
+  | .alu_ct => true
+  | .cmov_ct => true
+  | .simd_ct => true
+  | .div_var_time => false
+  | .branch_on_secret => false
+  | .mem_index_on_secret => false
+
+/-- For every supported ISA profile, variable-time division, secret-dependent branches,
+    and secret-indexed memory accesses are forbidden by `isConstantTimeAllowed`. -/
+theorem doit_dit_zkt_whitelist_forbids_var_time (isa : IsaProfile) :
+    isConstantTimeAllowed isa .div_var_time = false ∧
+      isConstantTimeAllowed isa .branch_on_secret = false ∧
+      isConstantTimeAllowed isa .mem_index_on_secret = false := by
+  cases isa <;> exact ⟨rfl, rfl, rfl⟩
+
+/--
+info: 'ZedVerify.MOpCryptosafe.doit_dit_zkt_whitelist_forbids_var_time' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpCryptosafe.doit_dit_zkt_whitelist_forbids_var_time
+
+inductive Instr where
+  | aluCt (dst src1 src2 : Reg) (op : Int → Int → Int)
+  | cmovCt (dst cond srcT srcF : Reg)
+  | simdCt (dst src1 src2 : Reg) (op : Int → Int → Int)
+  | zeroize (dst : Reg)
+  | pubBranch (cond : Reg) (targetPc : Nat)
+  | pubLoad (dst addrReg : Reg)
+  | pubStore (addrReg valReg : Reg)
+  | divVarTime (dst num den : Reg)
+  | secretBranch (cond : Reg) (targetPc : Nat)
+  | secretMemIndex (dst base idx : Reg)
+
+def Instr.instrClass : Instr → InstrClass
+  | .aluCt .. => .alu_ct
+  | .cmovCt .. => .cmov_ct
+  | .simdCt .. => .simd_ct
+  | .zeroize .. => .alu_ct
+  | .pubBranch .. => .alu_ct
+  | .pubLoad .. => .alu_ct
+  | .pubStore .. => .alu_ct
+  | .divVarTime .. => .div_var_time
+  | .secretBranch .. => .branch_on_secret
+  | .secretMemIndex .. => .mem_index_on_secret
+
+inductive TraceEvent where
+  | stepPc (pc : Nat)
+  | branch (pc : Nat) (taken : Bool) (target : Nat)
+  | memAccess (pc : Nat) (addr : Nat)
+  | varTimeLeak (pc : Nat) (secretVal : Int)
+  deriving DecidableEq, Repr
+
+def updateReg (regs : Reg → Int) (r : Reg) (v : Int) : Reg → Int :=
+  fun x => if x = r then v else regs x
+
+def updateMem (mem : Addr → Int) (a : Addr) (v : Int) : Addr → Int :=
+  fun x => if x = a then v else mem x
+
+def updateTaint (t : Reg → Bool) (r : Reg) (b : Bool) : Reg → Bool :=
+  fun x => if x = r then b else t x
+
+/-- 1-bit secret-taint propagation across one instruction. -/
+def stepTaint (t : Reg → Bool) : Instr → (Reg → Bool)
+  | .aluCt dst s1 s2 _ => updateTaint t dst (t s1 || t s2)
+  | .cmovCt dst c sT sF => updateTaint t dst (t c || t sT || t sF)
+  | .simdCt dst s1 s2 _ => updateTaint t dst (t s1 || t s2)
+  | .zeroize dst => updateTaint t dst false
+  | .pubBranch _ _ => t
+  | .pubLoad dst _ => updateTaint t dst false
+  | .pubStore _ _ => t
+  | .divVarTime dst n d => updateTaint t dst (t n || t d)
+  | .secretBranch _ _ => t
+  | .secretMemIndex dst b i => updateTaint t dst (t b || t i)
+
+/-- Per-instruction operand taint discipline: branch conditions, memory addresses,
+    and public-memory store payloads must be public (`false`). -/
+def instrTaintOk (t : Reg → Bool) : Instr → Bool
+  | .pubBranch cond _ => !(t cond)
+  | .pubLoad _ addrReg => !(t addrReg)
+  | .pubStore addrReg valReg => !(t addrReg) && !(t valReg)
+  | _ => true
+
+/-- Combined ISA constant-time whitelist and 1-bit taint check for a single instruction. -/
+def isCtSafeInstr (isa : IsaProfile) (t : Reg → Bool) (i : Instr) : Bool :=
+  isConstantTimeAllowed isa i.instrClass && instrTaintOk t i
+
+/-- Small-step operational semantics for `Instr`. -/
+def execInstr (i : Instr) (s : MachineState) : MachineState :=
+  match i with
+  | .aluCt dst s1 s2 op =>
+      { s with pc := s.pc + 1, regs := updateReg s.regs dst (op (s.regs s1) (s.regs s2)) }
+  | .cmovCt dst c sT sF =>
+      let v := if s.regs c != 0 then s.regs sT else s.regs sF
+      { s with pc := s.pc + 1, regs := updateReg s.regs dst v }
+  | .simdCt dst s1 s2 op =>
+      { s with pc := s.pc + 1, regs := updateReg s.regs dst (op (s.regs s1) (s.regs s2)) }
+  | .zeroize dst =>
+      { s with pc := s.pc + 1, regs := updateReg s.regs dst 0 }
+  | .pubBranch cond target =>
+      let nextPc := if s.regs cond != 0 then target else s.pc + 1
+      { s with pc := nextPc }
+  | .pubLoad dst addrReg =>
+      let addr := (s.regs addrReg).toNat
+      { s with pc := s.pc + 1, regs := updateReg s.regs dst (s.mem addr) }
+  | .pubStore addrReg valReg =>
+      let addr := (s.regs addrReg).toNat
+      { s with pc := s.pc + 1, mem := updateMem s.mem addr (s.regs valReg) }
+  | .divVarTime dst n d =>
+      { s with pc := s.pc + 1, regs := updateReg s.regs dst (s.regs n / s.regs d) }
+  | .secretBranch cond target =>
+      let nextPc := if s.regs cond != 0 then target else s.pc + 1
+      { s with pc := nextPc }
+  | .secretMemIndex dst base idx =>
+      let addr := (s.regs base + s.regs idx).toNat
+      { s with pc := s.pc + 1, regs := updateReg s.regs dst (s.mem addr) }
+
+/-- Attacker-visible timing/PC/memory-address observation emitted by one step. -/
+def obsTrace (i : Instr) (s : MachineState) : TraceEvent :=
+  match i with
+  | .aluCt .. => .stepPc s.pc
+  | .cmovCt .. => .stepPc s.pc
+  | .simdCt .. => .stepPc s.pc
+  | .zeroize .. => .stepPc s.pc
+  | .pubBranch cond target => .branch s.pc (s.regs cond != 0) target
+  | .pubLoad _ addrReg => .memAccess s.pc (s.regs addrReg).toNat
+  | .pubStore addrReg _ => .memAccess s.pc (s.regs addrReg).toNat
+  | .divVarTime _ _ den => .varTimeLeak s.pc (s.regs den)
+  | .secretBranch cond target => .branch s.pc (s.regs cond != 0) target
+  | .secretMemIndex _ base idx => .memAccess s.pc (s.regs base + s.regs idx).toNat
+
+/-- Low-equivalence (non-interference): identical PC, all public registers, and public memory. -/
+def publicEq (t : Reg → Bool) (s1 s2 : MachineState) : Prop :=
+  s1.pc = s2.pc ∧ (∀ r, t r = false → s1.regs r = s2.regs r) ∧ (∀ a, s1.mem a = s2.mem a)
+
+/-- Single-step constant-time non-interference: any ISA-whitelisted, taint-disciplined
+    instruction preserves `publicEq` and emits identical attacker observation events. -/
+theorem ct_step_noninterference (isa : IsaProfile) (t : Reg → Bool) (i : Instr)
+    (s1 s2 : MachineState)
+    (hsafe : isCtSafeInstr isa t i = true)
+    (hpub : publicEq t s1 s2) :
+    publicEq (stepTaint t i) (execInstr i s1) (execInstr i s2) ∧
+      obsTrace i s1 = obsTrace i s2 := by
+  rcases hpub with ⟨hpc, hregs, hmem⟩
+  unfold isCtSafeInstr at hsafe
+  cases i with
+  | aluCt dst a b op =>
+      refine ⟨⟨by simp [execInstr, hpc], ?_, hmem⟩, by simp [obsTrace, hpc]⟩
+      intro r hr
+      simp only [stepTaint, updateTaint] at hr
+      simp only [execInstr, updateReg]
+      by_cases hrd : r = dst
+      · subst hrd
+        simp only [↓reduceIte, Bool.or_eq_false_iff] at hr
+        simp only [↓reduceIte]
+        rw [hregs a hr.1, hregs b hr.2]
+      · simp only [hrd, ↓reduceIte] at hr ⊢
+        exact hregs r hr
+  | cmovCt dst c sT sF =>
+      refine ⟨⟨by simp [execInstr, hpc], ?_, hmem⟩, by simp [obsTrace, hpc]⟩
+      intro r hr
+      simp only [stepTaint, updateTaint] at hr
+      simp only [execInstr, updateReg]
+      by_cases hrd : r = dst
+      · subst hrd
+        simp only [↓reduceIte, Bool.or_eq_false_iff] at hr
+        simp only [↓reduceIte]
+        rw [hregs c hr.1.1, hregs sT hr.1.2, hregs sF hr.2]
+      · simp only [hrd, ↓reduceIte] at hr ⊢
+        exact hregs r hr
+  | simdCt dst a b op =>
+      refine ⟨⟨by simp [execInstr, hpc], ?_, hmem⟩, by simp [obsTrace, hpc]⟩
+      intro r hr
+      simp only [stepTaint, updateTaint] at hr
+      simp only [execInstr, updateReg]
+      by_cases hrd : r = dst
+      · subst hrd
+        simp only [↓reduceIte, Bool.or_eq_false_iff] at hr
+        simp only [↓reduceIte]
+        rw [hregs a hr.1, hregs b hr.2]
+      · simp only [hrd, ↓reduceIte] at hr ⊢
+        exact hregs r hr
+  | zeroize dst =>
+      refine ⟨⟨by simp [execInstr, hpc], ?_, hmem⟩, by simp [obsTrace, hpc]⟩
+      intro r hr
+      simp only [stepTaint, updateTaint] at hr
+      simp only [execInstr, updateReg]
+      by_cases hrd : r = dst
+      · subst hrd; simp
+      · simp only [hrd, ↓reduceIte] at hr ⊢
+        exact hregs r hr
+  | pubBranch cond target =>
+      simp only [Instr.instrClass, isConstantTimeAllowed, instrTaintOk, Bool.true_and,
+        Bool.not_eq_true'] at hsafe
+      have hcond : s1.regs cond = s2.regs cond := hregs cond hsafe
+      refine ⟨⟨?_, hregs, hmem⟩, ?_⟩
+      · simp [execInstr, hpc, hcond]
+      · simp [obsTrace, hpc, hcond]
+  | pubLoad dst addrReg =>
+      simp only [Instr.instrClass, isConstantTimeAllowed, instrTaintOk, Bool.true_and,
+        Bool.not_eq_true'] at hsafe
+      have haddr : s1.regs addrReg = s2.regs addrReg := hregs addrReg hsafe
+      refine ⟨⟨by simp [execInstr, hpc], ?_, hmem⟩, by simp [obsTrace, hpc, haddr]⟩
+      intro r hr
+      simp only [stepTaint, updateTaint] at hr
+      simp only [execInstr, updateReg]
+      by_cases hrd : r = dst
+      · subst hrd
+        simp only [↓reduceIte, haddr, hmem]
+      · simp only [hrd, ↓reduceIte] at hr ⊢
+        exact hregs r hr
+  | pubStore addrReg valReg =>
+      simp only [Instr.instrClass, isConstantTimeAllowed, instrTaintOk, Bool.true_and,
+        Bool.and_eq_true, Bool.not_eq_true'] at hsafe
+      have haddr : s1.regs addrReg = s2.regs addrReg := hregs addrReg hsafe.1
+      have hval : s1.regs valReg = s2.regs valReg := hregs valReg hsafe.2
+      refine ⟨⟨by simp [execInstr, hpc], hregs, ?_⟩, by simp [obsTrace, hpc, haddr]⟩
+      intro a
+      simp only [execInstr, updateMem, haddr, hval]
+      by_cases ha : a = (s2.regs addrReg).toNat
+      · simp [ha]
+      · simp [ha, hmem]
+  | divVarTime _ _ _ =>
+      simp [Instr.instrClass, isConstantTimeAllowed] at hsafe
+  | secretBranch _ _ =>
+      simp [Instr.instrClass, isConstantTimeAllowed] at hsafe
+  | secretMemIndex _ _ _ =>
+      simp [Instr.instrClass, isConstantTimeAllowed] at hsafe
+
+/--
+info: 'ZedVerify.MOpCryptosafe.ct_step_noninterference' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpCryptosafe.ct_step_noninterference
+
+/-- Multi-step check that every instruction in `prog` is constant-time safe under
+    threaded 1-bit taint propagation. -/
+def isCtSafeProg (isa : IsaProfile) : (Reg → Bool) → List Instr → Bool
+  | _, [] => true
+  | t, i :: rest => isCtSafeInstr isa t i && isCtSafeProg isa (stepTaint t i) rest
+
+/-- Final taint state after executing `prog`. -/
+def runTaint : (Reg → Bool) → List Instr → (Reg → Bool)
+  | t, [] => t
+  | t, i :: rest => runTaint (stepTaint t i) rest
+
+/-- Execute a finite instruction sequence, returning final state and full observation trace. -/
+def execProg : List Instr → MachineState → MachineState × List TraceEvent
+  | [], s => (s, [])
+  | i :: rest, s =>
+      let ev := obsTrace i s
+      let (sFinal, evs) := execProg rest (execInstr i s)
+      (sFinal, ev :: evs)
+
+/-- Multi-step constant-time trace non-interference: any `isCtSafeProg`-verified instruction
+    sequence preserves `publicEq` and emits bit-for-bit identical timing/address/branch traces. -/
+theorem ct_trace_noninterference (isa : IsaProfile) (prog : List Instr)
+    (t : Reg → Bool) (s1 s2 : MachineState)
+    (hsafe : isCtSafeProg isa t prog = true)
+    (hpub : publicEq t s1 s2) :
+    publicEq (runTaint t prog) (execProg prog s1).1 (execProg prog s2).1 ∧
+      (execProg prog s1).2 = (execProg prog s2).2 := by
+  induction prog generalizing t s1 s2 with
+  | nil =>
+      exact ⟨hpub, rfl⟩
+  | cons i rest ih =>
+      simp only [isCtSafeProg, Bool.and_eq_true] at hsafe
+      have hstep := ct_step_noninterference isa t i s1 s2 hsafe.1 hpub
+      have htail := ih (stepTaint t i) (execInstr i s1) (execInstr i s2) hsafe.2 hstep.1
+      simp only [runTaint, execProg]
+      exact ⟨htail.1, by rw [hstep.2, htail.2]⟩
+
+/--
+info: 'ZedVerify.MOpCryptosafe.ct_trace_noninterference' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpCryptosafe.ct_trace_noninterference
+
+/-! ### 3. 1-Bit Taint Propagation Monotonicity & Secret-Clear Soundness -/
+
+def taintJoin (a b : Bool) : Bool := a || b
+
+/-- 1-bit secret-taint join is monotone in both operands. -/
+theorem taint_join_monotone (a1 a2 b1 b2 : Bool)
+    (ha : a1 = true → a2 = true) (hb : b1 = true → b2 = true) :
+    taintJoin a1 b1 = true → taintJoin a2 b2 = true := by
+  cases a1 <;> cases b1 <;> simp [taintJoin] at *
+  · exact Or.inr hb
+  · exact Or.inl ha
+  · exact Or.inl ha
+
+/--
+info: 'ZedVerify.MOpCryptosafe.taint_join_monotone' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpCryptosafe.taint_join_monotone
+
+/-- Explicit zeroization clears the destination register's secret taint bit, overwrites its
+    value with `0`, and emits identical PC-only observation traces regardless of the prior secret. -/
+theorem taint_zeroize_clears_secret (t : Reg → Bool) (dst : Reg) (s1 s2 : MachineState)
+    (hpub : publicEq t s1 s2) :
+    stepTaint t (.zeroize dst) dst = false ∧
+      (execInstr (.zeroize dst) s1).regs dst = 0 ∧
+      obsTrace (.zeroize dst) s1 = obsTrace (.zeroize dst) s2 := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp [stepTaint, updateTaint]
+  · simp [execInstr, updateReg]
+  · simp [obsTrace, hpub.1]
+
+/--
+info: 'ZedVerify.MOpCryptosafe.taint_zeroize_clears_secret' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpCryptosafe.taint_zeroize_clears_secret
+
+end ZedVerify.MOpCryptosafe
