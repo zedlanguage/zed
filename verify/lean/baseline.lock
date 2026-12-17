@@ -3,10 +3,10 @@
 #   cargo run -p xtask -- update-lean-baseline
 schema_version = 1
 file = "verify/lean/ZedVerify.lean"
-theorem_count = 753
-axiom_guard_count = 753
-definition_count = 883
-theorems_sha256 = "0009716bb26f0df966ff57aa0fab50877395e77d2468f45c5f431f012388336d"
-definitions_sha256 = "15e8535c387837202894566f50c5edd0faaa56c508497572c31775b2f09f5385"
-axiom_guards_sha256 = "e5551b2eb93214cfffa607e8cc492c0273495c20450676dca6a55a331110eba2"
-combined_sha256 = "e444118ce46c4b049cd3708e065daf218f253865711dee822db6ef76e6ff697d"
+theorem_count = 813
+axiom_guard_count = 813
+definition_count = 933
+theorems_sha256 = "8cd8a986e8cc90b8175c33267306ea2b61c1cc0954bee4a461b1dabe86553768"
+definitions_sha256 = "3342a4d28b3b4a26742f60f6da1ec92ff338f36aa6518daafff8010a1a2650bd"
+axiom_guards_sha256 = "0b9dd9f37e107965e6400594d49e82334df0d6a6895d872a2f461f55877a2e1f"
+combined_sha256 = "3c7c2eead732eb0a0b0d836b321aa05073151980f44a7e78468916ea0bce380f"

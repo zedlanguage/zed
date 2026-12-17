@@ -20715,3 +20715,1419 @@ info: 'ZedVerify.FlatSlabBorrowedRetain.neg_ctrl_unretained_borrow_corrupts_free
 #print axioms ZedVerify.FlatSlabBorrowedRetain.neg_ctrl_unretained_borrow_corrupts_freelist
 
 end ZedVerify.FlatSlabBorrowedRetain
+
+/-
+  ZedVerify.WaveP2bFlatMutBce — Machine-checked Lean 4 soundness proofs for
+  Wave P2b general strided/decrementing loop BCE and `Shr` shift-range analysis:
+  * Loop condition lower-bound extraction (`condProvesMinVal`) across `Lt`, `Le`,
+    `Gt`, `Ge`, `Ne`, `Not`, and `And`,
+  * Strided ascending induction variables (`1 <= step <= 1024`) with
+    `emitAffineRangeOk` proving zero OOB array accesses and zero signed i64 overflow,
+  * Decrementing reverse-buffer loops (`1 <= decr <= 16`) with `entry_in_bound`
+    and `condProvesMinVal` proving every index `i - k` (`0 <= k < decr`) and next
+    index `i - decr` stay strictly in `[0, len)` without negative wrap,
+  * Right-shift (`Shr`) halving induction (`1 <= c <= 63`, `i > 0`) proving
+    strict termination (`i' < i`) and bounds preservation (`0 <= i' < len`),
+  * Fail-closed negative controls showing dropping `entry_in_bound` or allowing
+    `c = 0` breaks bounds safety / termination.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.WaveP2bFlatMutBce
+
+/-- Signed 64-bit maximum (`2^63 - 1`). -/
+def i64Max : Int := 9223372036854775807
+
+/-- Comparison operators modeled by loop condition analysis. -/
+inductive CmpOp where
+  | lt
+  | le
+  | gt
+  | ge
+  | ne
+  deriving DecidableEq, Repr
+
+/-- Boolean loop condition expressions over induction variable `i`. -/
+inductive LoopCond where
+  | cmp (op : CmpOp) (rhs : Int)
+  | not (c : LoopCond)
+  | and (a b : LoopCond)
+  deriving DecidableEq, Repr
+
+/-- Concrete evaluation of a loop condition on induction value `i`. -/
+def evalCond (i : Int) : LoopCond → Bool
+  | .cmp .lt rhs => decide (i < rhs)
+  | .cmp .le rhs => decide (i ≤ rhs)
+  | .cmp .gt rhs => decide (i > rhs)
+  | .cmp .ge rhs => decide (i ≥ rhs)
+  | .cmp .ne rhs => decide (i ≠ rhs)
+  | .not c => !(evalCond i c)
+  | .and a b => evalCond i a && evalCond i b
+
+/-- Static lower-bound extractor (`cond_proves_min_val`) assuming `i ≥ 0`. -/
+def condProvesMinVal : LoopCond → Option Int
+  | .cmp .gt rhs => some (rhs + 1)
+  | .cmp .ge rhs => some rhs
+  | .cmp .ne rhs => if rhs == 0 then some 1 else none
+  | .cmp .lt _ => none
+  | .cmp .le _ => none
+  | .not (.cmp .lt rhs) => some rhs
+  | .not (.cmp .le rhs) => some (rhs + 1)
+  | .not (.not c) => condProvesMinVal c
+  | .not _ => none
+  | .and a b =>
+      match condProvesMinVal a, condProvesMinVal b with
+      | some ma, some mb => some (max ma mb)
+      | some ma, none => some ma
+      | none, some mb => some mb
+      | none, none => none
+
+/-- Affine range overflow precondition (`emit_affine_range_ok`) for strided loops. -/
+def emitAffineRangeOk (i0 len step offset : Int) : Prop :=
+  0 ≤ i0 ∧ 1 ≤ step ∧ step ≤ 1024 ∧ 0 ≤ offset ∧ len + step + offset ≤ i64Max
+
+/-- Strided ascending induction value after `t` iterations. -/
+def stridedIter (i0 step : Int) (t : Nat) : Int :=
+  i0 + (t : Int) * step
+
+/-- Decrementing induction value after `t` iterations. -/
+def decrIter (i0 decr : Int) (t : Nat) : Int :=
+  i0 - (t : Int) * decr
+
+/-- Non-negative logical right-shift step `i >> c` modeled as `i / 2^c`. -/
+def shrStep (i : Int) (c : Nat) : Int :=
+  i / ((2 ^ c : Nat) : Int)
+
+/-- Theorem 1: `condProvesMinVal` is sound for all `LoopCond` shapes when `i ≥ 0`. -/
+theorem minVal_sound : (c : LoopCond) → (i m : Int) →
+    0 ≤ i → evalCond i c = true → condProvesMinVal c = some m → m ≤ i
+  | .cmp op rhs, i, m, hi, heval, hmin => by
+    cases op <;> simp [condProvesMinVal, evalCond] at hmin heval <;> omega
+  | .not (.cmp op rhs), i, m, _, heval, hmin => by
+    cases op <;> simp [condProvesMinVal, evalCond] at hmin heval <;> omega
+  | .not (.not inner), i, m, hi, heval, hmin => by
+    simp [condProvesMinVal, evalCond] at hmin heval
+    exact minVal_sound inner i m hi heval hmin
+  | .not (.and _ _), _, _, _, _, hmin => by
+    simp [condProvesMinVal] at hmin
+  | .and a b, i, m, hi, heval, hmin => by
+    simp [evalCond] at heval
+    rcases heval with ⟨ha, hb⟩
+    simp [condProvesMinVal] at hmin
+    cases hca : condProvesMinVal a with
+    | none =>
+      cases hcb : condProvesMinVal b with
+      | none => simp [hca, hcb] at hmin
+      | some mb =>
+        simp [hca, hcb] at hmin
+        subst hmin
+        exact minVal_sound b i mb hi hb hcb
+    | some ma =>
+      cases hcb : condProvesMinVal b with
+      | none =>
+        simp [hca, hcb] at hmin
+        subst hmin
+        exact minVal_sound a i ma hi ha hca
+      | some mb =>
+        simp [hca, hcb] at hmin
+        subst hmin
+        have h1 := minVal_sound a i ma hi ha hca
+        have h2 := minVal_sound b i mb hi hb hcb
+        omega
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.minVal_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.minVal_sound
+
+/-- Theorem 2: Conjunction (`And`) propagates the tighter `max` lower bound. -/
+theorem minVal_and_max (a b : LoopCond) (ma mb : Int)
+    (ha : condProvesMinVal a = some ma) (hb : condProvesMinVal b = some mb) :
+    condProvesMinVal (.and a b) = some (max ma mb) := by
+  simp [condProvesMinVal, ha, hb]
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.minVal_and_max' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.minVal_and_max
+
+/-- Theorem 3: Negated strict less-than (`!(i < rhs)`) proves `i ≥ rhs`. -/
+theorem minVal_not_lt (rhs : Int) :
+    condProvesMinVal (.not (.cmp .lt rhs)) = some rhs := by
+  rfl
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.minVal_not_lt' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.minVal_not_lt
+
+/-- Theorem 4: Strided ascending induction stays non-negative for all iterations `t`. -/
+theorem strided_iter_nonneg (i0 step : Int) (t : Nat) (hi0 : 0 ≤ i0) (hstep : 1 ≤ step) :
+    0 ≤ stridedIter i0 step t := by
+  unfold stridedIter
+  have hmul : 0 ≤ (t : Int) * step := Int.mul_nonneg (Int.natCast_nonneg t) (by omega)
+  omega
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.strided_iter_nonneg' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.strided_iter_nonneg
+
+/-- Theorem 5: Strided ascending loop accesses `i + k` (`0 ≤ k ≤ offset`) are strictly
+    in-bounds (`0 ≤ i + k < len`) and free of signed 64-bit overflow. -/
+theorem strided_bounds (i0 len step offset k : Int) (t : Nat)
+    (hok : emitAffineRangeOk i0 len step offset)
+    (hguard : stridedIter i0 step t + offset < len)
+    (hk0 : 0 ≤ k) (hko : k ≤ offset) :
+    0 ≤ stridedIter i0 step t + k ∧
+    stridedIter i0 step t + k < len ∧
+    stridedIter i0 step t + k ≤ i64Max := by
+  rcases hok with ⟨hi0, hstep, _, _, hmax⟩
+  have hnonneg := strided_iter_nonneg i0 step t hi0 hstep
+  omega
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.strided_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.strided_bounds
+
+/-- Theorem 6: Strided ascending next-iteration induction value `i + step` never
+    overflows signed 64-bit integers when `emitAffineRangeOk` and guard hold. -/
+theorem strided_next_no_i64_overflow (i0 len step offset : Int) (t : Nat)
+    (hok : emitAffineRangeOk i0 len step offset)
+    (hguard : stridedIter i0 step t + offset < len) :
+    stridedIter i0 step (t + 1) ≤ i64Max := by
+  rcases hok with ⟨_, _, _, hoff, hmax⟩
+  unfold stridedIter at hguard ⊢
+  have hstep_eq : ((t + 1 : Nat) : Int) * step = (t : Int) * step + step := by
+    rw [Int.natCast_add, Int.natCast_one, Int.add_mul, Int.one_mul]
+  omega
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.strided_next_no_i64_overflow' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.strided_next_no_i64_overflow
+
+/-- Theorem 7: Decrementing loop induction stays strictly below `len` across all
+    iterations `t` whenever `entry_in_bound` (`0 ≤ i0 < len`) and `decr ≥ 1` hold. -/
+theorem decr_iter_upper_bound (i0 len decr : Int) (t : Nat)
+    (hEntry : 0 ≤ i0 ∧ i0 < len) (hdecr : 1 ≤ decr) :
+    decrIter i0 decr t < len := by
+  unfold decrIter
+  have hmul : 0 ≤ (t : Int) * decr := Int.mul_nonneg (Int.natCast_nonneg t) (by omega)
+  omega
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.decr_iter_upper_bound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.decr_iter_upper_bound
+
+/-- Theorem 8: Reverse-buffer decrementing loop accesses `i - k` (`0 ≤ k < decr`) and
+    next index `i - decr` stay strictly within `[0, len)` with zero negative wrap. -/
+theorem decr_in_bounds (c : LoopCond) (i len decr m k : Int)
+    (hi0 : 0 ≤ i) (hiLen : i < len) (hdecr : 1 ≤ decr ∧ decr ≤ 16)
+    (heval : evalCond i c = true) (hmin : condProvesMinVal c = some m) (hm : decr ≤ m)
+    (hk0 : 0 ≤ k) (hkd : k < decr) :
+    0 ≤ i - k ∧ i - k < len ∧ 0 ≤ i - decr ∧ i - decr < len := by
+  have hmi := minVal_sound c i m hi0 heval hmin
+  omega
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.decr_in_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.decr_in_bounds
+
+/-- Theorem 9: Decrementing induction strictly decreases on every iteration (`i' < i`). -/
+theorem decr_terminates_strictly (i decr : Int) (hdecr : 1 ≤ decr) :
+    i - decr < i := by
+  omega
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.decr_terminates_strictly' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.decr_terminates_strictly
+
+/-- Helper: `2^c ≥ 2` for every shift amount `c ≥ 1`. -/
+theorem two_pow_ge_two (c : Nat) (hc : 1 ≤ c) : 2 ≤ 2 ^ c := by
+  induction c with
+  | zero => omega
+  | succ k ih =>
+    cases k with
+    | zero => decide
+    | succ k' =>
+      have h1 := ih (by omega)
+      have h2 : 2 ^ (k' + 2) = 2 ^ (k' + 1) * 2 := Nat.pow_succ 2 (k' + 1)
+      omega
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.two_pow_ge_two' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.two_pow_ge_two
+
+/-- Theorem 10: `Shr` halving induction (`i' = i >> c`, `1 ≤ c ≤ 63`, `i > 0`) strictly
+    decreases toward zero (`0 ≤ i' < i`), guaranteeing loop termination. -/
+theorem shr_strict_termination (i : Int) (c : Nat) (hi : 0 < i) (hc : 1 ≤ c ∧ c ≤ 63) :
+    0 ≤ shrStep i c ∧ shrStep i c < i := by
+  unfold shrStep
+  have hpow : 2 ≤ 2 ^ c := two_pow_ge_two c hc.1
+  cases i with
+  | negSucc _ => omega
+  | ofNat n =>
+    have hn : 0 < n := by change (0 : Int) < (n : Int) at hi; omega
+    have hlt : n / 2 ^ c < n := Nat.div_lt_self hn (by omega)
+    have hdiv : ((n : Int) / ((2 ^ c : Nat) : Int)) = ((n / 2 ^ c : Nat) : Int) := by rfl
+    change 0 ≤ (n : Int) / ((2 ^ c : Nat) : Int) ∧ (n : Int) / ((2 ^ c : Nat) : Int) < (n : Int)
+    rw [hdiv]
+    exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr hlt⟩
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.shr_strict_termination' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.shr_strict_termination
+
+/-- Theorem 11: `Shr` halving induction preserves array bounds (`0 ≤ i' < len`). -/
+theorem shr_in_bounds (i len : Int) (c : Nat)
+    (hi : 0 < i) (hbound : i < len) (hc : 1 ≤ c ∧ c ≤ 63) :
+    0 ≤ shrStep i c ∧ shrStep i c < len := by
+  have hterm := shr_strict_termination i c hi hc
+  omega
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.shr_in_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.shr_in_bounds
+
+/-- Theorem 12 (Negative Control): Dropping `entry_in_bound` (`i0 = len`) satisfies
+    `condProvesMinVal` (`i ≥ decr`) yet permits an out-of-bounds access `i ≥ len`. -/
+theorem neg_ctrl_drop_entry_in_bound_oob :
+    let len : Int := 8
+    let decr : Int := 2
+    let i0 : Int := 8
+    let cond : LoopCond := .cmp .ge decr
+    evalCond i0 cond = true ∧
+    condProvesMinVal cond = some decr ∧
+    ¬ (i0 < len) := by
+  decide
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.neg_ctrl_drop_entry_in_bound_oob' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.neg_ctrl_drop_entry_in_bound_oob
+
+/-- Theorem 13 (Negative Control): Allowing shift amount `c = 0` in `Shr` yields
+    `shrStep i 0 = i`, breaking strict termination (`¬ (shrStep i 0 < i)`). -/
+theorem neg_ctrl_shr_zero_nonterminating :
+    let i : Int := 16
+    shrStep i 0 = i ∧ ¬ (shrStep i 0 < i) := by
+  decide
+/--
+info: 'ZedVerify.WaveP2bFlatMutBce.neg_ctrl_shr_zero_nonterminating' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.WaveP2bFlatMutBce.neg_ctrl_shr_zero_nonterminating
+
+end ZedVerify.WaveP2bFlatMutBce
+
+/-
+  ZedVerify.HwFloorCeilTrunc — Machine-checked Lean 4 soundness proofs for
+  exact `floor`, `ceil`, and `trunc` lowering via integer truncation plus
+  sign/fractional adjustment (Physika Gap 3):
+  * Exact rational model `Rat` (`num : Int`, `den : Int`, `den > 0`),
+  * Truncation toward zero `truncTowardZero(x) := Int.tdiv x.num x.den`,
+  * Exact compiler ZIR lowering:
+      `floorLower(x) := let t := trunc(x); if x < t then t - 1 else t`
+      `ceilLower(x)  := let t := trunc(x); if x > t then t + 1 else t`
+  * Universal specification & uniqueness theorems for all positive, negative,
+    zero, half-integer, and exact-integer inputs:
+      - `floorLower(x) ≤ x < floorLower(x) + 1` (uniqueness of floor)
+      - `ceilLower(x) - 1 < x ≤ ceilLower(x)` (uniqueness of ceil)
+      - `floorLower(x) ≤ truncTowardZero(x) ≤ ceilLower(x)`
+      - Duality: `floorLower(-x) = -ceilLower(x)` and `ceilLower(-x) = -floorLower(x)`
+      - Integer fixed-point: `floorLower(n) = ceilLower(n) = trunc(n) = n`
+      - Characterization: `floorLower(x) = ceilLower(x) ↔ isInteger(x)`
+      - Monotonicity: `x ≤ y → floorLower(x) ≤ floorLower(y)` and `ceilLower(x) ≤ ceilLower(y)`.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.HwFloorCeilTrunc
+
+/-- Exact rational number `num / den` with strictly positive denominator `den > 0`. -/
+structure Rat where
+  num : Int
+  den : Int
+  den_pos : 0 < den
+
+/-- Embed an integer `n` as the exact rational `n / 1`. -/
+def Rat.ofInt (n : Int) : Rat :=
+  ⟨n, 1, by omega⟩
+
+/-- Exact negation `-x = (-num) / den`. -/
+def Rat.neg (x : Rat) : Rat :=
+  ⟨-x.num, x.den, x.den_pos⟩
+
+/-- Exact rational ordering `x ≤ y` via cross-multiplication (`den > 0`). -/
+def Rat.le (x y : Rat) : Prop :=
+  x.num * y.den ≤ y.num * x.den
+
+/-- Exact rational strict ordering `x < y` via cross-multiplication (`den > 0`). -/
+def Rat.lt (x y : Rat) : Prop :=
+  x.num * y.den < y.num * x.den
+
+/-- Exact integer predicate: `x` represents an integer iff `num = n * den` for some `n`. -/
+def Rat.isInteger (x : Rat) : Prop :=
+  ∃ n : Int, x.num = n * x.den
+
+/-- Truncation toward zero (`CastToInt` on `f64`): `Int.tdiv num den`. -/
+def truncTowardZero (x : Rat) : Int :=
+  Int.tdiv x.num x.den
+
+/-- Exact compiler ZIR lowering for `floor(x)`:
+    `let t = trunc(x); if x < t then t - 1 else t`. -/
+def floorLower (x : Rat) : Int :=
+  let t := truncTowardZero x
+  if x.num < t * x.den then t - 1 else t
+
+/-- Exact compiler ZIR lowering for `ceil(x)`:
+    `let t = trunc(x); if x > t then t + 1 else t`. -/
+def ceilLower (x : Rat) : Int :=
+  let t := truncTowardZero x
+  if x.num > t * x.den then t + 1 else t
+
+/-- Core `tdiv` remainder bounds helper for any `a : Int` and `d > 0`:
+    `a = tdiv a d * d + r` with `-d < r < d`. -/
+theorem tdiv_bounds (a d : Int) (hd : 0 < d) :
+    -d < a - Int.tdiv a d * d ∧ a - Int.tdiv a d * d < d := by
+  cases d with
+  | negSucc _ => omega
+  | ofNat k =>
+    have hk : 0 < k := by change (0 : Int) < (k : Int) at hd; omega
+    cases a with
+    | ofNat n =>
+      change -(k : Int) < (n : Int) - ((n / k : Nat) : Int) * (k : Int) ∧
+        (n : Int) - ((n / k : Nat) : Int) * (k : Int) < (k : Int)
+      have hdiv : n / k * k + n % k = n := by
+        have h := Nat.div_add_mod n k
+        rw [Nat.mul_comm] at h
+        exact h
+      have hmod : n % k < k := Nat.mod_lt n hk
+      have hcast : ((n / k : Nat) : Int) * (k : Int) = ((n / k * k : Nat) : Int) := by
+        rw [Int.natCast_mul]
+      omega
+    | negSucc n =>
+      change -(k : Int) <
+        -((n + 1 : Nat) : Int) - (-(((n + 1) / k : Nat) : Int)) * (k : Int) ∧
+        -((n + 1 : Nat) : Int) - (-(((n + 1) / k : Nat) : Int)) * (k : Int) < (k : Int)
+      have hdiv : (n + 1) / k * k + (n + 1) % k = n + 1 := by
+        have h := Nat.div_add_mod (n + 1) k
+        rw [Nat.mul_comm] at h
+        exact h
+      have hmod : (n + 1) % k < k := Nat.mod_lt (n + 1) hk
+      have hcast : (-(((n + 1) / k : Nat) : Int)) * (k : Int) =
+          -((((n + 1) / k * k : Nat) : Int)) := by
+        rw [Int.neg_mul, Int.natCast_mul]
+      omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.tdiv_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.tdiv_bounds
+
+/-- Theorem 1: Truncation of any exact integer `n` is `n`. -/
+theorem trunc_exact_int (n : Int) : truncTowardZero (Rat.ofInt n) = n := by
+  simp [truncTowardZero, Rat.ofInt]
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.trunc_exact_int' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.trunc_exact_int
+
+/-- Theorem 2: Truncation toward zero is an odd function (`trunc(-x) = -trunc(x)`). -/
+theorem trunc_neg (x : Rat) : truncTowardZero x.neg = -truncTowardZero x := by
+  simp [truncTowardZero, Rat.neg, Int.neg_tdiv]
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.trunc_neg' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.trunc_neg
+
+/-- Theorem 3: Universal floor specification: `floorLower(x) ≤ x < floorLower(x) + 1`. -/
+theorem floorLower_spec (x : Rat) :
+    Rat.le (Rat.ofInt (floorLower x)) x ∧ Rat.lt x (Rat.ofInt (floorLower x + 1)) := by
+  have hd := x.den_pos
+  rcases tdiv_bounds x.num x.den hd with ⟨hgt, hlt⟩
+  dsimp only [floorLower, truncTowardZero, Rat.le, Rat.lt, Rat.ofInt]
+  simp only [Int.mul_one]
+  by_cases hlt_t : x.num < Int.tdiv x.num x.den * x.den
+  · simp only [hlt_t, ↓reduceIte]
+    have h1 : (Int.tdiv x.num x.den - 1) * x.den = Int.tdiv x.num x.den * x.den - x.den := by
+      rw [Int.sub_mul, Int.one_mul]
+    have h2 : (Int.tdiv x.num x.den - 1 + 1) * x.den = Int.tdiv x.num x.den * x.den := by
+      have : Int.tdiv x.num x.den - 1 + 1 = Int.tdiv x.num x.den := by omega
+      rw [this]
+    omega
+  · simp only [hlt_t, ↓reduceIte]
+    have h1 : (Int.tdiv x.num x.den + 1) * x.den = Int.tdiv x.num x.den * x.den + x.den := by
+      rw [Int.add_mul, Int.one_mul]
+    omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.floorLower_spec' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.floorLower_spec
+
+/-- Theorem 4: Uniqueness of `floorLower`: any integer `n` satisfying `n ≤ x < n + 1`
+    must equal `floorLower(x)`. -/
+theorem floor_unique (x : Rat) (n : Int)
+    (hle : Rat.le (Rat.ofInt n) x) (hlt : Rat.lt x (Rat.ofInt (n + 1))) :
+    n = floorLower x := by
+  have hspec := floorLower_spec x
+  have hd := x.den_pos
+  dsimp only [Rat.le, Rat.lt, Rat.ofInt] at hle hlt hspec
+  simp only [Int.mul_one] at hle hlt hspec
+  have h1 : (n + 1) * x.den = n * x.den + x.den := by rw [Int.add_mul, Int.one_mul]
+  have h2 : (floorLower x + 1) * x.den = floorLower x * x.den + x.den := by
+    rw [Int.add_mul, Int.one_mul]
+  have hdiff1 : (n - floorLower x) * x.den = n * x.den - floorLower x * x.den := Int.sub_mul _ _ _
+  have hdiff2 : (floorLower x - n) * x.den = floorLower x * x.den - n * x.den := Int.sub_mul _ _ _
+  have hlt1 : (n - floorLower x) * x.den < 1 * x.den := by omega
+  have hlt2 : (floorLower x - n) * x.den < 1 * x.den := by omega
+  have ha : n - floorLower x < 1 := (Int.mul_lt_mul_right hd).mp hlt1
+  have hb : floorLower x - n < 1 := (Int.mul_lt_mul_right hd).mp hlt2
+  omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.floor_unique' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.floor_unique
+
+/-- Theorem 5: Universal ceil specification: `ceilLower(x) - 1 < x ≤ ceilLower(x)`. -/
+theorem ceilLower_spec (x : Rat) :
+    Rat.lt (Rat.ofInt (ceilLower x - 1)) x ∧ Rat.le x (Rat.ofInt (ceilLower x)) := by
+  have hd := x.den_pos
+  rcases tdiv_bounds x.num x.den hd with ⟨hgt, hlt⟩
+  dsimp only [ceilLower, truncTowardZero, Rat.le, Rat.lt, Rat.ofInt]
+  simp only [Int.mul_one]
+  by_cases hgt_t : x.num > Int.tdiv x.num x.den * x.den
+  · simp only [hgt_t, ↓reduceIte]
+    have h1 : (Int.tdiv x.num x.den + 1 - 1) * x.den = Int.tdiv x.num x.den * x.den := by
+      have : Int.tdiv x.num x.den + 1 - 1 = Int.tdiv x.num x.den := by omega
+      rw [this]
+    have h2 : (Int.tdiv x.num x.den + 1) * x.den = Int.tdiv x.num x.den * x.den + x.den := by
+      rw [Int.add_mul, Int.one_mul]
+    omega
+  · simp only [hgt_t, ↓reduceIte]
+    have h1 : (Int.tdiv x.num x.den - 1) * x.den = Int.tdiv x.num x.den * x.den - x.den := by
+      rw [Int.sub_mul, Int.one_mul]
+    omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.ceilLower_spec' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.ceilLower_spec
+
+/-- Theorem 6: Uniqueness of `ceilLower`: any integer `n` satisfying `n - 1 < x ≤ n`
+    must equal `ceilLower(x)`. -/
+theorem ceilLower_unique (x : Rat) (n : Int)
+    (hlt : Rat.lt (Rat.ofInt (n - 1)) x) (hle : Rat.le x (Rat.ofInt n)) :
+    n = ceilLower x := by
+  have hspec := ceilLower_spec x
+  have hd := x.den_pos
+  dsimp only [Rat.le, Rat.lt, Rat.ofInt] at hle hlt hspec
+  simp only [Int.mul_one] at hle hlt hspec
+  have h1 : (n - 1) * x.den = n * x.den - x.den := by rw [Int.sub_mul, Int.one_mul]
+  have h2 : (ceilLower x - 1) * x.den = ceilLower x * x.den - x.den := by
+    rw [Int.sub_mul, Int.one_mul]
+  have hdiff1 : (n - ceilLower x) * x.den = n * x.den - ceilLower x * x.den := Int.sub_mul _ _ _
+  have hdiff2 : (ceilLower x - n) * x.den = ceilLower x * x.den - n * x.den := Int.sub_mul _ _ _
+  have hlt1 : (n - ceilLower x) * x.den < 1 * x.den := by omega
+  have hlt2 : (ceilLower x - n) * x.den < 1 * x.den := by omega
+  have ha : n - ceilLower x < 1 := (Int.mul_lt_mul_right hd).mp hlt1
+  have hb : ceilLower x - n < 1 := (Int.mul_lt_mul_right hd).mp hlt2
+  omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.ceilLower_unique' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.ceilLower_unique
+
+/-- Theorem 7: Sandwich inequality: `floorLower(x) ≤ truncTowardZero(x) ≤ ceilLower(x)`. -/
+theorem floor_le_trunc_le_ceil (x : Rat) :
+    floorLower x ≤ truncTowardZero x ∧ truncTowardZero x ≤ ceilLower x := by
+  dsimp only [floorLower, ceilLower]
+  constructor <;> split <;> omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.floor_le_trunc_le_ceil' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.floor_le_trunc_le_ceil
+
+/-- Theorem 8: Exact floor-ceil duality: `floorLower(-x) = -ceilLower(x)`. -/
+theorem floorLower_neg_eq_neg_ceil (x : Rat) : floorLower x.neg = -ceilLower x := by
+  dsimp only [floorLower, ceilLower]
+  rw [trunc_neg]
+  simp only [Rat.neg]
+  have hmul : (-truncTowardZero x) * x.den = -(truncTowardZero x * x.den) := Int.neg_mul _ _
+  by_cases h1 : -x.num < -truncTowardZero x * x.den <;>
+    by_cases h2 : x.num > truncTowardZero x * x.den <;>
+    simp only [h1, h2, ↓reduceIte] <;> omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.floorLower_neg_eq_neg_ceil' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.floorLower_neg_eq_neg_ceil
+
+/-- Theorem 9: Exact ceil-floor duality: `ceilLower(-x) = -floorLower(x)`. -/
+theorem ceilLower_neg_eq_neg_floor (x : Rat) : ceilLower x.neg = -floorLower x := by
+  dsimp only [floorLower, ceilLower]
+  rw [trunc_neg]
+  simp only [Rat.neg]
+  have hmul : (-truncTowardZero x) * x.den = -(truncTowardZero x * x.den) := Int.neg_mul _ _
+  by_cases h1 : -x.num > -truncTowardZero x * x.den <;>
+    by_cases h2 : x.num < truncTowardZero x * x.den <;>
+    simp only [h1, h2, ↓reduceIte] <;> omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.ceilLower_neg_eq_neg_floor' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.ceilLower_neg_eq_neg_floor
+
+/-- Theorem 10: Integer fixed-point identity: `floorLower(n) = ceilLower(n) = trunc(n) = n`. -/
+theorem floor_ceil_trunc_ofInt (n : Int) :
+    floorLower (Rat.ofInt n) = n ∧
+    ceilLower (Rat.ofInt n) = n ∧
+    truncTowardZero (Rat.ofInt n) = n := by
+  simp [floorLower, ceilLower, truncTowardZero, Rat.ofInt]
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.floor_ceil_trunc_ofInt' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.floor_ceil_trunc_ofInt
+
+/-- Theorem 11: Exact characterization: `floorLower(x) = ceilLower(x) ↔ x.isInteger`. -/
+theorem floor_eq_ceil (x : Rat) :
+    floorLower x = ceilLower x ↔ x.isInteger := by
+  constructor
+  · intro heq
+    have hf := floorLower_spec x
+    have hc := ceilLower_spec x
+    rw [← heq] at hc
+    dsimp only [Rat.le, Rat.ofInt] at hf hc
+    simp only [Int.mul_one] at hf hc
+    exact ⟨floorLower x, by omega⟩
+  · rintro ⟨n, hn⟩
+    have hf : n = floorLower x := by
+      apply floor_unique
+      · dsimp only [Rat.le, Rat.ofInt]; simp only [Int.mul_one]; omega
+      · dsimp only [Rat.lt, Rat.ofInt]; simp only [Int.mul_one]
+        have h1 : (n + 1) * x.den = n * x.den + x.den := by rw [Int.add_mul, Int.one_mul]
+        have hd := x.den_pos
+        omega
+    have hc : n = ceilLower x := by
+      apply ceilLower_unique
+      · dsimp only [Rat.lt, Rat.ofInt]; simp only [Int.mul_one]
+        have h1 : (n - 1) * x.den = n * x.den - x.den := by rw [Int.sub_mul, Int.one_mul]
+        have hd := x.den_pos
+        omega
+      · dsimp only [Rat.le, Rat.ofInt]; simp only [Int.mul_one]; omega
+    omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.floor_eq_ceil' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.floor_eq_ceil
+
+/-- Theorem 12: Monotonicity of `floorLower`: `x ≤ y → floorLower(x) ≤ floorLower(y)`. -/
+theorem floorLower_mono (x y : Rat) (hxy : Rat.le x y) :
+    floorLower x ≤ floorLower y := by
+  have hx := (floorLower_spec x).1
+  have hy := (floorLower_spec y).2
+  dsimp only [Rat.le, Rat.lt, Rat.ofInt] at hxy hx hy
+  simp only [Int.mul_one] at hx hy
+  have hdx := x.den_pos
+  have hdy := y.den_pos
+  have h1 : floorLower x * x.den * y.den ≤ x.num * y.den :=
+    Int.mul_le_mul_of_nonneg_right hx (by omega)
+  have h2 : y.num * x.den < (floorLower y + 1) * y.den * x.den :=
+    Int.mul_lt_mul_of_pos_right hy hdx
+  have h3 : floorLower x * (x.den * y.den) < (floorLower y + 1) * (x.den * y.den) := by
+    have ha : floorLower x * x.den * y.den = floorLower x * (x.den * y.den) := Int.mul_assoc _ _ _
+    have hb : (floorLower y + 1) * y.den * x.den = (floorLower y + 1) * (x.den * y.den) := by
+      rw [Int.mul_assoc, Int.mul_comm y.den x.den]
+    omega
+  have hpos : 0 < x.den * y.den := Int.mul_pos hdx hdy
+  have hlt : floorLower x < floorLower y + 1 := (Int.mul_lt_mul_right hpos).mp h3
+  omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.floorLower_mono' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.floorLower_mono
+
+/-- Theorem 13: Monotonicity of `ceilLower`: `x ≤ y → ceilLower(x) ≤ ceilLower(y)`. -/
+theorem ceilLower_mono (x y : Rat) (hxy : Rat.le x y) :
+    ceilLower x ≤ ceilLower y := by
+  have hneg : Rat.le y.neg x.neg := by
+    dsimp only [Rat.le, Rat.neg] at hxy ⊢
+    have h1 : (-y.num) * x.den = -(y.num * x.den) := Int.neg_mul _ _
+    have h2 : (-x.num) * y.den = -(x.num * y.den) := Int.neg_mul _ _
+    omega
+  have hm := floorLower_mono y.neg x.neg hneg
+  rw [floorLower_neg_eq_neg_ceil, floorLower_neg_eq_neg_ceil] at hm
+  omega
+/--
+info: 'ZedVerify.HwFloorCeilTrunc.ceilLower_mono' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.HwFloorCeilTrunc.ceilLower_mono
+
+end ZedVerify.HwFloorCeilTrunc
+
+/-
+  ZedVerify.AdStrictIeeeCse — Machine-checked Lean 4 soundness proofs for
+  bit-exact IEEE-754 `ConstKey` dedup, signed-zero/NaN preservation,
+  `StrictIeee` CSE commutativity, and dead gradient component pruning:
+  * Bit-level IEEE-754 value model distinguishing `+0.0`, `-0.0`, finite
+    non-zero values, `±Inf`, and distinct `NaN` payloads,
+  * Injective `ConstKey` bit-pattern identity preserving `+0.0 ≠ -0.0` and
+    distinct `NaN` payloads,
+  * `StrictIeee` commutativity of `a + b` and `a * b` when one operand is a
+    known finite non-zero constant (exact bit equality for all non-NaN inputs,
+    exact modulo NaN payload for all inputs),
+  * Fail-closed negative controls proving `x + 0.0 -> x` FAILS on `-0.0` and
+    `x * 0.0 -> 0.0` FAILS on `-1.0`, `+Inf`, and `NaN`,
+  * Bit-exact dead gradient component pruning (`TupleGet(TupleMake(gx, gy), 0) = gx`).
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.AdStrictIeeeCse
+
+/-- Bit-level IEEE-754 float value model preserving signed zero, infinities,
+    finite non-zero values, and distinct `NaN` payloads. -/
+inductive F64Val where
+  | posZero
+  | negZero
+  | finite (val : Int) (hne : val ≠ 0)
+  | posInf
+  | negInf
+  | nan (payload : Nat)
+  deriving DecidableEq, Repr
+
+/-- Arithmetic precision mode modeled by the AD/CSE pass. -/
+inductive ArithMode where
+  | strictIeee
+  | reals
+  deriving DecidableEq, Repr
+
+/-- Canonical quiet NaN produced by invalid operations (`0 * Inf`, `Inf - Inf`). -/
+def canonNaN : F64Val := F64Val.nan 0
+
+/-- Predicate recognizing `NaN` values with any payload. -/
+def F64Val.isNaN : F64Val → Bool
+  | .nan _ => true
+  | _ => false
+
+/-- Predicate recognizing known finite non-zero constants. -/
+def isKnownFiniteNonZero : F64Val → Prop
+  | .finite _ _ => True
+  | _ => False
+
+/-- Bit-level equality up to NaN payload canonicalization (bit-exact on all non-NaN). -/
+def eqUpToCanonNaN (a b : F64Val) : Prop :=
+  (a.isNaN = true ∧ b.isNaN = true) ∨ a = b
+
+/-- Bijective non-negative integer encoding of `Int` for `ConstKey` bit-pattern model. -/
+def encodeInt (z : Int) : Nat :=
+  match z with
+  | Int.ofNat n => 2 * n
+  | Int.negSucc n => 2 * n + 1
+
+/-- Exact `ConstKey` bit-pattern key for `F64Val` deduplication. -/
+def constKeyBits : F64Val → Nat
+  | .posZero => 0
+  | .negZero => 1
+  | .posInf => 2
+  | .negInf => 3
+  | .finite v _ => 4 + 2 * encodeInt v
+  | .nan p => 5 + 2 * p
+
+/-- Helper: finite integer sum mapped into `F64Val` (zero sum produces `+0.0` in
+    round-to-nearest-even IEEE-754). -/
+def ofSumInt (s : Int) : F64Val :=
+  if h : s = 0 then .posZero else .finite s h
+
+/-- IEEE-754 round-to-nearest-even addition preserving signed zero and NaN payloads. -/
+def ieeeAdd : F64Val → F64Val → F64Val
+  | .nan p, _ => .nan p
+  | _, .nan p => .nan p
+  | .posInf, .negInf => canonNaN
+  | .negInf, .posInf => canonNaN
+  | .posInf, _ => .posInf
+  | _, .posInf => .posInf
+  | .negInf, _ => .negInf
+  | _, .negInf => .negInf
+  | .negZero, .negZero => .negZero
+  | .negZero, .posZero => .posZero
+  | .posZero, .negZero => .posZero
+  | .posZero, .posZero => .posZero
+  | .posZero, .finite v hv => .finite v hv
+  | .negZero, .finite v hv => .finite v hv
+  | .finite v hv, .posZero => .finite v hv
+  | .finite v hv, .negZero => .finite v hv
+  | .finite a _, .finite b _ => ofSumInt (a + b)
+
+/-- Sign bit of a non-NaN `F64Val` (`true` for negative). -/
+def isNegSign : F64Val → Bool
+  | .negZero => true
+  | .negInf => true
+  | .finite v _ => decide (v < 0)
+  | _ => false
+
+/-- Signed zero with sign `neg`. -/
+def signedZero (neg : Bool) : F64Val :=
+  if neg then .negZero else .posZero
+
+/-- Signed infinity with sign `neg`. -/
+def signedInf (neg : Bool) : F64Val :=
+  if neg then .negInf else .posInf
+
+/-- IEEE-754 multiplication preserving signed zero, `0 * Inf = NaN`, and NaN payloads. -/
+def ieeeMul : F64Val → F64Val → F64Val
+  | .nan p, _ => .nan p
+  | _, .nan p => .nan p
+  | .posZero, .posInf => canonNaN
+  | .posZero, .negInf => canonNaN
+  | .negZero, .posInf => canonNaN
+  | .negZero, .negInf => canonNaN
+  | .posInf, .posZero => canonNaN
+  | .negInf, .posZero => canonNaN
+  | .posInf, .negZero => canonNaN
+  | .negInf, .negZero => canonNaN
+  | .posInf, b => signedInf (xor false (isNegSign b))
+  | .negInf, b => signedInf (xor true (isNegSign b))
+  | a, .posInf => signedInf (xor (isNegSign a) false)
+  | a, .negInf => signedInf (xor (isNegSign a) true)
+  | .posZero, b => signedZero (xor false (isNegSign b))
+  | .negZero, b => signedZero (xor true (isNegSign b))
+  | a, .posZero => signedZero (xor (isNegSign a) false)
+  | a, .negZero => signedZero (xor (isNegSign a) true)
+  | .finite a ha, .finite b hb =>
+      .finite (a * b) (Int.mul_ne_zero ha hb)
+
+/-- Pure pair constructor modeling `TupleMake(gx, gy)` in AD reverse mode. -/
+def tupleMake {α : Type} (gx gy : α) : α × α := (gx, gy)
+
+/-- First projection modeling `TupleGet(p, 0)`. -/
+def tupleGet0 {α : Type} (p : α × α) : α := p.1
+
+/-- Second projection modeling `TupleGet(p, 1)`. -/
+def tupleGet1 {α : Type} (p : α × α) : α := p.2
+
+/-- Helper: `encodeInt` is injective. -/
+theorem encodeInt_injective {a b : Int} (h : encodeInt a = encodeInt b) : a = b := by
+  cases a <;> cases b <;> simp [encodeInt] at h ⊢ <;> omega
+/--
+info: 'ZedVerify.AdStrictIeeeCse.encodeInt_injective' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.encodeInt_injective
+
+/-- Theorem 1: `constKeyBits` is injective across all `F64Val` constructors. -/
+theorem constKeyBits_injective {a b : F64Val} (h : constKeyBits a = constKeyBits b) : a = b := by
+  cases a <;> cases b <;> simp [constKeyBits] at h ⊢ <;> try omega
+  exact encodeInt_injective (by omega)
+/--
+info: 'ZedVerify.AdStrictIeeeCse.constKeyBits_injective' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.constKeyBits_injective
+
+/-- Theorem 2: `ConstKey` deduplication strictly distinguishes `+0.0` from `-0.0`. -/
+theorem const_dedup_distinguishes_signed_zero :
+    constKeyBits F64Val.posZero ≠ constKeyBits F64Val.negZero := by
+  decide
+/--
+info: 'ZedVerify.AdStrictIeeeCse.const_dedup_distinguishes_signed_zero' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.const_dedup_distinguishes_signed_zero
+
+/-- Theorem 3: `ConstKey` deduplication strictly distinguishes distinct `NaN` payloads. -/
+theorem const_dedup_nan_distinct (p1 p2 : Nat) (hne : p1 ≠ p2) :
+    constKeyBits (F64Val.nan p1) ≠ constKeyBits (F64Val.nan p2) := by
+  intro h
+  simp [constKeyBits] at h
+  omega
+/--
+info: 'ZedVerify.AdStrictIeeeCse.const_dedup_nan_distinct' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.const_dedup_nan_distinct
+
+/-- Theorem 4: `ConstKey` bit-pattern identity is exact (`constKeyBits a = constKeyBits b ↔ a = b`). -/
+theorem const_dedup_bit_exact (a b : F64Val) :
+    constKeyBits a = constKeyBits b ↔ a = b := by
+  constructor
+  · exact constKeyBits_injective
+  · intro h; subst h; rfl
+/--
+info: 'ZedVerify.AdStrictIeeeCse.const_dedup_bit_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.const_dedup_bit_exact
+
+/-- Theorem 5: In `StrictIeee`, commuting `x + c` for a known finite non-zero constant `c`
+    and any non-NaN `x` is bit-exact. -/
+theorem strictIeee_add_comm_finite_const_non_nan (x c : F64Val)
+    (hc : isKnownFiniteNonZero c) (hx : x.isNaN = false) :
+    ieeeAdd x c = ieeeAdd c x := by
+  cases c with
+  | finite cv hcv =>
+    cases x with
+    | nan _ => simp [F64Val.isNaN] at hx
+    | posZero => rfl
+    | negZero => rfl
+    | posInf => rfl
+    | negInf => rfl
+    | finite xv hxv =>
+      simp only [ieeeAdd, Int.add_comm xv cv]
+  | posZero => cases hc
+  | negZero => cases hc
+  | posInf => cases hc
+  | negInf => cases hc
+  | nan _ => cases hc
+/--
+info: 'ZedVerify.AdStrictIeeeCse.strictIeee_add_comm_finite_const_non_nan' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.strictIeee_add_comm_finite_const_non_nan
+
+/-- Theorem 6: In `StrictIeee`, commuting `x + c` for a known finite non-zero constant `c`
+    holds bit-for-bit across all `x` (including `NaN` payloads, which are identical). -/
+theorem strictIeee_add_comm_finite_const_all (x c : F64Val)
+    (hc : isKnownFiniteNonZero c) :
+    eqUpToCanonNaN (ieeeAdd x c) (ieeeAdd c x) := by
+  cases x with
+  | nan p =>
+    cases c with
+    | finite _ _ =>
+      exact Or.inl ⟨by simp [ieeeAdd, F64Val.isNaN], by simp [ieeeAdd, F64Val.isNaN]⟩
+    | posZero => cases hc
+    | negZero => cases hc
+    | posInf => cases hc
+    | negInf => cases hc
+    | nan _ => cases hc
+  | posZero => exact Or.inr (strictIeee_add_comm_finite_const_non_nan _ c hc rfl)
+  | negZero => exact Or.inr (strictIeee_add_comm_finite_const_non_nan _ c hc rfl)
+  | finite _ _ => exact Or.inr (strictIeee_add_comm_finite_const_non_nan _ c hc rfl)
+  | posInf => exact Or.inr (strictIeee_add_comm_finite_const_non_nan _ c hc rfl)
+  | negInf => exact Or.inr (strictIeee_add_comm_finite_const_non_nan _ c hc rfl)
+/--
+info: 'ZedVerify.AdStrictIeeeCse.strictIeee_add_comm_finite_const_all' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.strictIeee_add_comm_finite_const_all
+
+/-- Theorem 7: In `StrictIeee`, commuting `x * c` for a known finite non-zero constant `c`
+    and any non-NaN `x` is bit-exact. -/
+theorem strictIeee_mul_comm_finite_const_non_nan (x c : F64Val)
+    (hc : isKnownFiniteNonZero c) (hx : x.isNaN = false) :
+    ieeeMul x c = ieeeMul c x := by
+  cases c with
+  | finite cv hcv =>
+    cases x with
+    | nan _ => simp [F64Val.isNaN] at hx
+    | posZero =>
+      simp [ieeeMul, isNegSign, signedZero]
+    | negZero =>
+      simp [ieeeMul, isNegSign, signedZero]
+    | posInf =>
+      simp [ieeeMul, isNegSign, signedInf]
+    | negInf =>
+      simp [ieeeMul, isNegSign, signedInf]
+    | finite xv hxv =>
+      simp only [ieeeMul, Int.mul_comm xv cv]
+  | posZero => cases hc
+  | negZero => cases hc
+  | posInf => cases hc
+  | negInf => cases hc
+  | nan _ => cases hc
+/--
+info: 'ZedVerify.AdStrictIeeeCse.strictIeee_mul_comm_finite_const_non_nan' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.strictIeee_mul_comm_finite_const_non_nan
+
+/-- Theorem 8: In `StrictIeee`, commuting `x * c` for a known finite non-zero constant `c`
+    preserves `eqUpToCanonNaN` across all `x` (including `NaN`). -/
+theorem strictIeee_mul_comm_finite_const_all (x c : F64Val)
+    (hc : isKnownFiniteNonZero c) :
+    eqUpToCanonNaN (ieeeMul x c) (ieeeMul c x) := by
+  cases x with
+  | nan p =>
+    cases c with
+    | finite _ _ =>
+      exact Or.inl ⟨by simp [ieeeMul, F64Val.isNaN], by simp [ieeeMul, F64Val.isNaN]⟩
+    | posZero => cases hc
+    | negZero => cases hc
+    | posInf => cases hc
+    | negInf => cases hc
+    | nan _ => cases hc
+  | posZero => exact Or.inr (strictIeee_mul_comm_finite_const_non_nan _ c hc rfl)
+  | negZero => exact Or.inr (strictIeee_mul_comm_finite_const_non_nan _ c hc rfl)
+  | finite _ _ => exact Or.inr (strictIeee_mul_comm_finite_const_non_nan _ c hc rfl)
+  | posInf => exact Or.inr (strictIeee_mul_comm_finite_const_non_nan _ c hc rfl)
+  | negInf => exact Or.inr (strictIeee_mul_comm_finite_const_non_nan _ c hc rfl)
+/--
+info: 'ZedVerify.AdStrictIeeeCse.strictIeee_mul_comm_finite_const_all' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.strictIeee_mul_comm_finite_const_all
+
+/-- Theorem 9: IEEE-754 addition is bit-exact commutative for all non-NaN operands
+    (including `+0.0 + -0.0 = -0.0 + +0.0 = +0.0`). -/
+theorem strictIeee_add_comm_all_non_nan (a b : F64Val)
+    (ha : a.isNaN = false) (hb : b.isNaN = false) :
+    ieeeAdd a b = ieeeAdd b a := by
+  cases a <;> cases b <;> simp [F64Val.isNaN] at ha hb
+  all_goals try rfl
+  simp only [ieeeAdd, Int.add_comm]
+/--
+info: 'ZedVerify.AdStrictIeeeCse.strictIeee_add_comm_all_non_nan' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.strictIeee_add_comm_all_non_nan
+
+/-- Theorem 10 (Negative Control): Folding `x + 0.0 -> x` in `StrictIeee` FAILS when
+    `x = -0.0` because `-0.0 + +0.0 = +0.0 ≠ -0.0`. -/
+theorem neg_ctrl_add_posZero_fails_on_negZero :
+    ieeeAdd F64Val.negZero F64Val.posZero = F64Val.posZero ∧
+    ieeeAdd F64Val.negZero F64Val.posZero ≠ F64Val.negZero := by
+  decide
+/--
+info: 'ZedVerify.AdStrictIeeeCse.neg_ctrl_add_posZero_fails_on_negZero' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.neg_ctrl_add_posZero_fails_on_negZero
+
+/-- Theorem 11 (Negative Control): Folding `x * 0.0 -> +0.0` in `StrictIeee` FAILS for
+    `x = -1.0` (yields `-0.0`), `x = +Inf` (yields `NaN`), and `x = NaN(42)` (yields `NaN(42)`). -/
+theorem neg_ctrl_mul_posZero_fails_on_neg_and_inf_nan :
+    let negOne : F64Val := F64Val.finite (-1) (by decide)
+    ieeeMul negOne F64Val.posZero = F64Val.negZero ∧
+    ieeeMul negOne F64Val.posZero ≠ F64Val.posZero ∧
+    ieeeMul F64Val.posInf F64Val.posZero = canonNaN ∧
+    ieeeMul F64Val.posInf F64Val.posZero ≠ F64Val.posZero ∧
+    ieeeMul (F64Val.nan 42) F64Val.posZero = F64Val.nan 42 ∧
+    ieeeMul (F64Val.nan 42) F64Val.posZero ≠ F64Val.posZero := by
+  decide
+/--
+info: 'ZedVerify.AdStrictIeeeCse.neg_ctrl_mul_posZero_fails_on_neg_and_inf_nan' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.neg_ctrl_mul_posZero_fails_on_neg_and_inf_nan
+
+/-- Theorem 12: Dead gradient component pruning (`TupleGet(TupleMake(gx, gy), 0) = gx`)
+    is bit-exact for arbitrary `gx, gy`. -/
+theorem dead_grad_prune_fst_bit_exact {α : Type} (gx gy : α) :
+    tupleGet0 (tupleMake gx gy) = gx := by
+  rfl
+/--
+info: 'ZedVerify.AdStrictIeeeCse.dead_grad_prune_fst_bit_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.dead_grad_prune_fst_bit_exact
+
+/-- Theorem 13: Symmetric dead gradient component pruning (`TupleGet(TupleMake(gx, gy), 1) = gy`)
+    is bit-exact for arbitrary `gx, gy`. -/
+theorem dead_grad_prune_snd_bit_exact {α : Type} (gx gy : α) :
+    tupleGet1 (tupleMake gx gy) = gy := by
+  rfl
+/--
+info: 'ZedVerify.AdStrictIeeeCse.dead_grad_prune_snd_bit_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.AdStrictIeeeCse.dead_grad_prune_snd_bit_exact
+
+end ZedVerify.AdStrictIeeeCse
+
+/-
+  ZedVerify.BiMapInvolutionSubtype — Machine-checked Lean 4 soundness proofs for
+  bijective maps (`BiMap K V`, `K <-> V`), involution, total-lookup safety, and
+  `BiMap <: Morphism` subtyping:
+  * Finite `Morphism K V` (distinct keys) and `BiMap K V` (distinct keys AND
+    distinct values),
+  * Exact structural involution `inv (inv m) = m` and `len (inv m) = len m`,
+  * Exact lookup round-trip `lookup m k = some v ↔ lookup (inv m) v = some k`,
+  * Total lookup safety: when `m` is total on `(dom, cod)`, every `k ∈ dom`
+    yields `some v` with `v ∈ cod` (never `#notFound`) and every `v ∈ cod`
+    yields `some k` with `k ∈ dom` under `m.inv` (never `#notFound`),
+  * Subtype embedding `toMorphism : BiMap K V → Morphism K V` preserving
+    `lookup`, `contains`, `len`, plus identity composition `m.inv[m[k]] = k`
+    and `m[m.inv[v]] = v`,
+  * Fail-closed negative control proving duplicate value insertion returns
+    `InsertResult.collision` rather than corrupting bijectivity.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.BiMapInvolutionSubtype
+
+/-- Linear association lookup on key-value entry lists. -/
+def listLookup {K V : Type} [DecidableEq K] : List (K × V) → K → Option V
+  | [], _ => none
+  | (k', v') :: rest, k => if k' = k then some v' else listLookup rest k
+
+/-- Finite functional map (`Morphism K V`) with pairwise distinct keys. -/
+structure Morphism (K V : Type) where
+  entries : List (K × V)
+  keysDistinct : List.Pairwise (· ≠ ·) (entries.map Prod.fst)
+
+/-- Finite bijective map (`BiMap K V`) with pairwise distinct keys AND values. -/
+structure BiMap (K V : Type) where
+  entries : List (K × V)
+  keysDistinct : List.Pairwise (· ≠ ·) (entries.map Prod.fst)
+  valsDistinct : List.Pairwise (· ≠ ·) (entries.map Prod.snd)
+
+/-- Lookup in a `Morphism`. -/
+def Morphism.lookup {K V : Type} [DecidableEq K] (m : Morphism K V) (k : K) : Option V :=
+  listLookup m.entries k
+
+/-- Membership predicate on keys for a `Morphism`. -/
+def Morphism.contains {K V : Type} [DecidableEq K] (m : Morphism K V) (k : K) : Bool :=
+  (m.lookup k).isSome
+
+/-- Cardinality of a `Morphism`. -/
+def Morphism.len {K V : Type} (m : Morphism K V) : Nat :=
+  m.entries.length
+
+/-- Lookup in a `BiMap`. -/
+def BiMap.lookup {K V : Type} [DecidableEq K] (m : BiMap K V) (k : K) : Option V :=
+  listLookup m.entries k
+
+/-- Membership predicate on keys for a `BiMap`. -/
+def BiMap.contains {K V : Type} [DecidableEq K] (m : BiMap K V) (k : K) : Bool :=
+  (m.lookup k).isSome
+
+/-- Cardinality of a `BiMap`. -/
+def BiMap.len {K V : Type} (m : BiMap K V) : Nat :=
+  m.entries.length
+
+/-- Swap a pair `(k, v)` to `(v, k)`. -/
+def swapPair {K V : Type} (p : K × V) : V × K := (p.2, p.1)
+
+/-- Helper: `map fst (map swapPair xs) = map snd xs`. -/
+theorem map_fst_swap {K V : Type} (xs : List (K × V)) :
+    (xs.map swapPair).map Prod.fst = xs.map Prod.snd := by
+  induction xs with
+  | nil => rfl
+  | cons p rest ih => simp [swapPair, ih]
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.map_fst_swap' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.map_fst_swap
+
+/-- Helper: `map snd (map swapPair xs) = map fst xs`. -/
+theorem map_snd_swap {K V : Type} (xs : List (K × V)) :
+    (xs.map swapPair).map Prod.snd = xs.map Prod.fst := by
+  induction xs with
+  | nil => rfl
+  | cons p rest ih => simp [swapPair, ih]
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.map_snd_swap' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.map_snd_swap
+
+/-- Helper: `(xs.map swapPair).map swapPair = xs`. -/
+theorem map_swap_swap {K V : Type} (xs : List (K × V)) :
+    (xs.map swapPair).map swapPair = xs := by
+  induction xs with
+  | nil => rfl
+  | cons p rest ih =>
+    rcases p with ⟨k, v⟩
+    simp [swapPair, ih]
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.map_swap_swap' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.map_swap_swap
+
+/-- Inverse bijection `inv : BiMap K V → BiMap V K`. -/
+def BiMap.inv {K V : Type} (m : BiMap K V) : BiMap V K where
+  entries := m.entries.map swapPair
+  keysDistinct := by rw [map_fst_swap]; exact m.valsDistinct
+  valsDistinct := by rw [map_snd_swap]; exact m.keysDistinct
+
+/-- Subtype coercion `BiMap K V <: Morphism K V`. -/
+def BiMap.toMorphism {K V : Type} (m : BiMap K V) : Morphism K V where
+  entries := m.entries
+  keysDistinct := m.keysDistinct
+
+/-- Totality of a `BiMap` on finite domain `dom` and codomain `cod`. -/
+def BiMap.totalOn {K V : Type} (m : BiMap K V) (dom : List K) (cod : List V) : Prop :=
+  (∀ k ∈ dom, k ∈ m.entries.map Prod.fst) ∧
+  (∀ v ∈ cod, v ∈ m.entries.map Prod.snd) ∧
+  (∀ p ∈ m.entries, p.1 ∈ dom ∧ p.2 ∈ cod)
+
+/-- Fail-closed insertion outcome for `BiMap`. -/
+inductive InsertResult (K V : Type) where
+  | ok (m : BiMap K V)
+  | collision
+
+/-- Fail-closed bijective insert rejecting key or value collisions. -/
+def BiMap.tryInsert {K V : Type} [DecidableEq K] [DecidableEq V]
+    (m : BiMap K V) (k : K) (v : V) : InsertResult K V :=
+  if hk : k ∈ m.entries.map Prod.fst then
+    .collision
+  else if hv : v ∈ m.entries.map Prod.snd then
+    .collision
+  else
+    .ok {
+      entries := (k, v) :: m.entries
+      keysDistinct := by
+        simp only [List.map_cons, List.pairwise_cons]
+        refine ⟨?_, m.keysDistinct⟩
+        intro k' hk' heq
+        subst heq
+        exact hk hk'
+      valsDistinct := by
+        simp only [List.map_cons, List.pairwise_cons]
+        refine ⟨?_, m.valsDistinct⟩
+        intro v' hv' heq
+        subst heq
+        exact hv hv'
+    }
+
+/-- Helper: `listLookup` agrees with membership when keys are pairwise distinct. -/
+theorem listLookup_some_iff_mem {K V : Type} [DecidableEq K]
+    (xs : List (K × V)) (hnd : List.Pairwise (· ≠ ·) (xs.map Prod.fst)) (k : K) (v : V) :
+    listLookup xs k = some v ↔ (k, v) ∈ xs := by
+  induction xs with
+  | nil => simp [listLookup]
+  | cons p rest ih =>
+    rcases p with ⟨k', v'⟩
+    simp only [List.map_cons, List.pairwise_cons] at hnd
+    rcases hnd with ⟨hhead, htail⟩
+    simp only [listLookup, List.mem_cons]
+    by_cases hkk : k' = k
+    · subst hkk
+      simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq, true_and]
+      constructor
+      · intro hv; subst hv; exact Or.inl rfl
+      · rintro (hv | hmem)
+        · exact hv.symm
+        · exfalso
+          have hkIn : k' ∈ rest.map Prod.fst := List.mem_map_of_mem (f := Prod.fst) hmem
+          exact hhead k' hkIn rfl
+    · simp only [hkk, ↓reduceIte]
+      rw [ih htail]
+      constructor
+      · exact Or.inr
+      · rintro (heq | hmem)
+        · cases heq; exact absurd rfl hkk
+        · exact hmem
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.listLookup_some_iff_mem' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.listLookup_some_iff_mem
+
+/-- Helper: `(k, v) ∈ xs ↔ (v, k) ∈ xs.map swapPair`. -/
+theorem mem_swap_iff {K V : Type} (xs : List (K × V)) (k : K) (v : V) :
+    (k, v) ∈ xs ↔ (v, k) ∈ xs.map swapPair := by
+  induction xs with
+  | nil => simp
+  | cons p rest ih =>
+    rcases p with ⟨k', v'⟩
+    simp only [List.map_cons, swapPair, List.mem_cons, Prod.mk.injEq]
+    constructor
+    · rintro (⟨rfl, rfl⟩ | hmem)
+      · exact Or.inl ⟨rfl, rfl⟩
+      · exact Or.inr (ih.mp hmem)
+    · rintro (⟨rfl, rfl⟩ | hmem)
+      · exact Or.inl ⟨rfl, rfl⟩
+      · exact Or.inr (ih.mpr hmem)
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.mem_swap_iff' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.mem_swap_iff
+
+/-- Theorem 1: Exact structural involution: `inv (inv m) = m`. -/
+theorem inv_inv_eq {K V : Type} (m : BiMap K V) : m.inv.inv = m := by
+  cases m with
+  | mk entries hkd hvd =>
+    simp only [BiMap.inv]
+    congr 1
+    exact map_swap_swap entries
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.inv_inv_eq' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.inv_inv_eq
+
+/-- Theorem 2: Inversion preserves cardinality: `len (inv m) = len m`. -/
+theorem inv_len_eq {K V : Type} (m : BiMap K V) : m.inv.len = m.len := by
+  simp [BiMap.inv, BiMap.len]
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.inv_len_eq' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.inv_len_eq
+
+/-- Theorem 3: `BiMap.lookup` agrees exactly with entry membership. -/
+theorem lookup_some_iff_mem {K V : Type} [DecidableEq K] (m : BiMap K V) (k : K) (v : V) :
+    m.lookup k = some v ↔ (k, v) ∈ m.entries :=
+  listLookup_some_iff_mem m.entries m.keysDistinct k v
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.lookup_some_iff_mem' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.lookup_some_iff_mem
+
+/-- Theorem 4: Exact lookup round-trip equivalence:
+    `lookup m k = some v ↔ lookup (inv m) v = some k`. -/
+theorem lookup_inv_iff {K V : Type} [DecidableEq K] [DecidableEq V]
+    (m : BiMap K V) (k : K) (v : V) :
+    m.lookup k = some v ↔ m.inv.lookup v = some k := by
+  rw [lookup_some_iff_mem, lookup_some_iff_mem]
+  exact mem_swap_iff m.entries k v
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.lookup_inv_iff' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.lookup_inv_iff
+
+/-- Theorem 5: Forward lookup round-trip: `m.lookup k = some v → m.inv.lookup v = some k`. -/
+theorem lookup_roundtrip_fwd {K V : Type} [DecidableEq K] [DecidableEq V]
+    (m : BiMap K V) (k : K) (v : V) (h : m.lookup k = some v) :
+    m.inv.lookup v = some k :=
+  (lookup_inv_iff m k v).mp h
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.lookup_roundtrip_fwd' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.lookup_roundtrip_fwd
+
+/-- Theorem 6: Backward lookup round-trip: `m.inv.lookup v = some k → m.lookup k = some v`. -/
+theorem lookup_roundtrip_bwd {K V : Type} [DecidableEq K] [DecidableEq V]
+    (m : BiMap K V) (k : K) (v : V) (h : m.inv.lookup v = some k) :
+    m.lookup k = some v :=
+  (lookup_inv_iff m k v).mpr h
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.lookup_roundtrip_bwd' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.lookup_roundtrip_bwd
+
+/-- Theorem 7: Total domain lookup safety: every `k ∈ dom` yields `some v` with `v ∈ cod`
+    (never `#notFound`). -/
+theorem total_dom_lookup_some {K V : Type} [DecidableEq K]
+    (m : BiMap K V) (dom : List K) (cod : List V)
+    (htot : m.totalOn dom cod) (k : K) (hk : k ∈ dom) :
+    ∃ v : V, v ∈ cod ∧ m.lookup k = some v := by
+  rcases htot with ⟨hdom, _, hrange⟩
+  have hmem := hdom k hk
+  rw [List.mem_map] at hmem
+  rcases hmem with ⟨⟨k', v⟩, hpMem, hkfst⟩
+  simp only at hkfst
+  subst hkfst
+  exact ⟨v, (hrange (k', v) hpMem).2, (lookup_some_iff_mem m k' v).mpr hpMem⟩
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.total_dom_lookup_some' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.total_dom_lookup_some
+
+/-- Theorem 8: Total codomain inverse lookup safety: every `v ∈ cod` yields `some k` with
+    `k ∈ dom` under `m.inv` (never `#notFound`). -/
+theorem total_cod_inv_lookup_some {K V : Type} [DecidableEq V]
+    (m : BiMap K V) (dom : List K) (cod : List V)
+    (htot : m.totalOn dom cod) (v : V) (hv : v ∈ cod) :
+    ∃ k : K, k ∈ dom ∧ m.inv.lookup v = some k := by
+  rcases htot with ⟨_, hcod, hrange⟩
+  have hmem := hcod v hv
+  rw [List.mem_map] at hmem
+  rcases hmem with ⟨⟨k, v'⟩, hpMem, hvsnd⟩
+  simp only at hvsnd
+  subst hvsnd
+  have hswap : (v', k) ∈ m.inv.entries := (mem_swap_iff m.entries k v').mp hpMem
+  exact ⟨k, (hrange (k, v') hpMem).1, (lookup_some_iff_mem m.inv v' k).mpr hswap⟩
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.total_cod_inv_lookup_some' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.total_cod_inv_lookup_some
+
+/-- Theorem 9: Subtype embedding `toMorphism` preserves `lookup` identically. -/
+theorem toMorphism_preserves_lookup {K V : Type} [DecidableEq K] (m : BiMap K V) (k : K) :
+    m.toMorphism.lookup k = m.lookup k := by
+  rfl
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.toMorphism_preserves_lookup' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.toMorphism_preserves_lookup
+
+/-- Theorem 10: Subtype embedding `toMorphism` preserves `contains` and `len`. -/
+theorem toMorphism_preserves_contains_and_len {K V : Type} [DecidableEq K] (m : BiMap K V) (k : K) :
+    m.toMorphism.contains k = m.contains k ∧ m.toMorphism.len = m.len := by
+  exact ⟨rfl, rfl⟩
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.toMorphism_preserves_contains_and_len' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.toMorphism_preserves_contains_and_len
+
+/-- Theorem 11: Composition `m.inv ∘ m` is the identity on every `k ∈ dom`
+    (`m.inv[m[k]] = k`). -/
+theorem total_compose_inv_id_dom {K V : Type} [DecidableEq K] [DecidableEq V]
+    (m : BiMap K V) (dom : List K) (cod : List V)
+    (htot : m.totalOn dom cod) (k : K) (hk : k ∈ dom) :
+    (m.lookup k).bind m.inv.lookup = some k := by
+  rcases total_dom_lookup_some m dom cod htot k hk with ⟨v, _, hlk⟩
+  rw [hlk]
+  exact lookup_roundtrip_fwd m k v hlk
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.total_compose_inv_id_dom' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.total_compose_inv_id_dom
+
+/-- Theorem 12: Composition `m ∘ m.inv` is the identity on every `v ∈ cod`
+    (`m[m.inv[v]] = v`). -/
+theorem total_compose_inv_id_cod {K V : Type} [DecidableEq K] [DecidableEq V]
+    (m : BiMap K V) (dom : List K) (cod : List V)
+    (htot : m.totalOn dom cod) (v : V) (hv : v ∈ cod) :
+    (m.inv.lookup v).bind m.lookup = some v := by
+  rcases total_cod_inv_lookup_some m dom cod htot v hv with ⟨k, _, hlk⟩
+  rw [hlk]
+  exact lookup_roundtrip_bwd m k v hlk
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.total_compose_inv_id_cod' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.total_compose_inv_id_cod
+
+/-- Theorem 13 (Negative Control): Inserting a duplicate value `v` (even with a fresh
+    key `k`) is rejected fail-closed with `InsertResult.collision`. -/
+theorem neg_ctrl_dup_val_collision {K V : Type} [DecidableEq K] [DecidableEq V]
+    (m : BiMap K V) (k : K) (v : V) (hv : v ∈ m.entries.map Prod.snd) :
+    m.tryInsert k v = InsertResult.collision := by
+  unfold BiMap.tryInsert
+  split
+  · rfl
+  · simp
+/--
+info: 'ZedVerify.BiMapInvolutionSubtype.neg_ctrl_dup_val_collision' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BiMapInvolutionSubtype.neg_ctrl_dup_val_collision
+
+end ZedVerify.BiMapInvolutionSubtype
