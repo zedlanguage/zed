@@ -4,247 +4,285 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
-
 use zed_ds::Id;
 use zed_zir::{
     AliasClass, ApplyTarget, ContifyDecision, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan,
-    NodeKind, RegionId, ShareRoots, TreeShakeRoots, TreeShakeStats, ZirModule,
+    NodeId, NodeKind, RegionId, ShareRoots, TreeShakeRoots, TreeShakeStats, ZirModule,
     analyze_contification, apply_alias_facts, compute_reachable_funcs, contify_module_in_place,
     plan_module_rc, tree_shake_module, verify_rc_balance,
 };
 
-use crate::CodegenError;
-use crate::abi_map::ValRepr;
-use crate::intrinsics_emit::{TierVariantIndex, is_pure_native_scalar_intrinsic_apply};
-use crate::proof_fold::domain_i128_bounds;
-use crate::proof_opts::ModuleOptPlan;
-use crate::ssa_lower_fuel::FuelLimits;
-use crate::tail_call::FuncTailPlan;
+use crate::{
+    CodegenError, abi_map::ValRepr, intrinsics_emit::TierVariantIndex,
+    intrinsics_emit::is_pure_native_scalar_intrinsic_apply, proof_fold::domain_i128_bounds,
+    proof_opts::ModuleOptPlan, ssa_lower_fuel::FuelLimits, ssa_vec_backends::BackendKernelBundle,
+    tail_call::FuncTailPlan,
+};
 
-/// Context needed to exempt straight-line native pure scalar `@intrinsic`
-/// applies from stack-guard insertion.
 pub(crate) type NativeIntrinsicCtx<'a> = (
     &'a ModuleOptPlan,
     &'a dyn cranelift_codegen::isa::TargetIsa,
     &'a TierVariantIndex,
     Option<FuncId>,
 );
+const MAX_BOUNDED_ACYCLIC_DEPTH: usize = 16;
+type Ctx<'a> = NativeIntrinsicCtx<'a>;
+type FuncRemap<'a> = &'a [Option<FuncId>];
+type M = ZirModule;
+type Rc = ModuleRcPlan;
+type Tp = FuncTailPlan;
 
-/// Returns `true` when `root` can execute a non-tail call that is not a
-/// straight-line native pure scalar `@intrinsic` instruction.
-pub(crate) fn region_has_non_tail_calls(
-    zir: &ZirModule,
-    ctx: NativeIntrinsicCtx<'_>,
-    root: RegionId,
-    tail_plan: &FuncTailPlan,
-) -> bool {
-    region_has_non_tail_calls_inner(zir, Some(ctx), root, tail_plan, None)
+pub(crate) fn region_has_non_tail_calls(z: &M, c: Ctx<'_>, r: RegionId, tp: &Tp) -> bool {
+    has_ntc(z, Some(c), r, tp, None)
 }
-
 pub(crate) fn region_has_non_tail_calls_with_leaves(
-    zir: &ZirModule,
-    ctx: NativeIntrinsicCtx<'_>,
-    root: RegionId,
-    tail_plan: &FuncTailPlan,
-    leaf_funcs: &[bool],
-) -> bool {
-    region_has_non_tail_calls_inner(zir, Some(ctx), root, tail_plan, Some(leaf_funcs))
-}
-
-/// Computes `(needs_stack_guard, is_true_leaf)` per [`FuncId`] (`O(1)`-frame leaf exemption).
-pub(crate) fn compute_func_stack_guards_and_leaves(
-    zir: &ZirModule,
-    rc_plan: &ModuleRcPlan,
-    tail_borrow: &crate::tail_call::tail_borrow::TailBorrowPlan,
-    region_calls: Option<&[bool]>,
-) -> (Vec<bool>, Vec<bool>) {
-    let rest_funcs = crate::ssa_restitute::collect_needed_restitute_funcs(zir, rc_plan);
-    let n = zir.funcs.len();
-    let mut is_leaf = vec![false; n];
-    let mut tail_plans: Vec<Option<FuncTailPlan>> = Vec::with_capacity(n);
-    for (fid, fdef) in zir.funcs.iter_enumerated() {
-        let has_any =
-            region_calls.is_none_or(|rc| rc.get(fdef.body.index()).copied().unwrap_or(true));
-        if !has_any || rest_funcs.contains(&fid) {
-            is_leaf[fid.index()] = !has_any && !rest_funcs.contains(&fid);
-            tail_plans.push(None);
-            continue;
-        }
-        let tp = crate::tail_call::analyze_func_tail_calls_unopt(
-            zir,
-            rc_plan,
-            tail_borrow,
-            fid,
-            fdef.body,
-        );
-        if !region_has_non_tail_calls_inner(zir, None, fdef.body, &tp, None) {
-            is_leaf[fid.index()] = true;
-            tail_plans.push(None);
-        } else {
-            tail_plans.push(Some(tp));
-        }
-    }
-    let mut guarded = vec![false; n];
-    for (fid, fdef) in zir.funcs.iter_enumerated() {
-        if rest_funcs.contains(&fid) {
-            guarded[fid.index()] =
-                region_calls.is_none_or(|rc| rc.get(fdef.body.index()).copied().unwrap_or(true));
-        } else if let Some(tp) = tail_plans[fid.index()].as_ref() {
-            guarded[fid.index()] =
-                region_has_non_tail_calls_inner(zir, None, fdef.body, tp, Some(&is_leaf));
-        }
-    }
-    (guarded, is_leaf)
-}
-
-#[cfg(test)]
-pub(crate) fn region_has_non_tail_calls_unopt(
-    z: &ZirModule,
+    z: &M,
+    c: Ctx<'_>,
     r: RegionId,
-    tp: &FuncTailPlan,
+    tp: &Tp,
+    lf: &[bool],
 ) -> bool {
-    region_has_non_tail_calls_inner(z, None, r, tp, None)
+    has_ntc(z, Some(c), r, tp, Some(lf))
+}
+#[cfg(test)]
+pub(crate) fn region_has_non_tail_calls_unopt(z: &M, r: RegionId, tp: &Tp) -> bool {
+    has_ntc(z, None, r, tp, None)
 }
 
-fn region_has_non_tail_calls_inner(
-    zir: &ZirModule,
-    ctx: Option<NativeIntrinsicCtx<'_>>,
+fn walk_non_tail_applies(
+    z: &M,
+    ctx: Option<Ctx<'_>>,
     root: RegionId,
-    tail_plan: &FuncTailPlan,
-    leaf_funcs: Option<&[bool]>,
+    tp: &Tp,
+    mut on_call: impl FnMut(NodeId, Option<FuncId>) -> bool,
 ) -> bool {
     let opt = ctx.map(|c| c.0);
-    let (mut stack, mut seen) = (vec![root], zed_hash::FastHashSet::default());
-    while let Some(rid) = stack.pop() {
+    let (mut st, mut seen) = (vec![root], zed_hash::FastHashSet::default());
+    while let Some(rid) = st.pop() {
         if !seen.insert(rid) {
             continue;
         }
-        for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+        for &nid in z.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
             let nopt = opt.map(|o| o.node(nid)).unwrap_or_default();
-            if nopt.is_dead || tail_plan.is_any_tail_apply(nid) {
-                continue;
-            }
-            let Some(node) = zir.nodes.get(nid) else {
+            let Some(node) = (!nopt.is_dead && !tp.is_any_tail_apply(nid))
+                .then(|| z.nodes.get(nid))
+                .flatten()
+            else {
                 continue;
             };
             match node.kind {
-                NodeKind::Apply {
-                    target: ApplyTarget::Direct(callee),
-                } if leaf_funcs
-                    .is_some_and(|lf| lf.get(callee.index()).copied().unwrap_or(false))
-                    || ctx.is_some_and(|(o, isa, ti, cfid)| {
-                        is_pure_native_scalar_intrinsic_apply(zir, o, isa, ti, cfid, nid, callee)
-                    }) => {}
-                NodeKind::Apply { .. } => return true,
-                NodeKind::Gamma { branches } => {
-                    let Some(brs) = zir.gamma_branches(branches) else {
-                        return true;
+                NodeKind::Apply { target } => {
+                    let d = if let ApplyTarget::Direct(c) = target {
+                        Some(c)
+                    } else {
+                        None
                     };
-                    let chosen = nopt.static_gamma_branch.and_then(|c| brs.get(c));
-                    stack.extend_from_slice(chosen.map_or(brs, std::slice::from_ref));
+                    if on_call(nid, d) {
+                        return true;
+                    }
                 }
-                kind => crate::ssa_lower_frame::push_child_regions(zir, kind, &mut stack),
+                NodeKind::Gamma { branches } => match z.gamma_branches(branches) {
+                    Some(brs) => {
+                        let ch = nopt.static_gamma_branch.and_then(|c| brs.get(c));
+                        st.extend_from_slice(ch.map_or(brs, std::slice::from_ref));
+                    }
+                    None if on_call(nid, None) => return true,
+                    None => {}
+                },
+                kind => crate::ssa_lower_frame::push_child_regions(z, kind, &mut st),
             }
         }
     }
     false
 }
 
-/// Contified and RC-verified [`ZirModule`] + [`ModuleRcPlan`] ready for codegen.
+fn has_ntc(z: &M, ctx: Option<Ctx<'_>>, r: RegionId, tp: &Tp, lf: Option<&[bool]>) -> bool {
+    walk_non_tail_applies(z, ctx, r, tp, |nid, direct| {
+        !direct.is_some_and(|c| {
+            lf.is_some_and(|l| l.get(c.index()).copied().unwrap_or(false))
+                || ctx.is_some_and(|(o, isa, ti, cf)| {
+                    is_pure_native_scalar_intrinsic_apply(z, o, isa, ti, cf, nid, c)
+                })
+        })
+    })
+}
+
+/// Iterative `O(V + E)` Tarjan SCC + bounded acyclic call-depth stack-guard analysis.
+pub(crate) fn compute_func_stack_guards_and_leaves(
+    z: &M,
+    rc: &Rc,
+    tb: &crate::tail_call::tail_borrow::TailBorrowPlan,
+    reg_calls: Option<&[bool]>,
+) -> (Vec<bool>, Vec<bool>) {
+    let rest = crate::ssa_restitute::collect_needed_restitute_funcs(z, rc);
+    let n = z.funcs.len();
+    let (mut cg, mut unk) = (vec![Vec::new(); n], vec![false; n]);
+    for (fid, fdef) in z.funcs.iter_enumerated() {
+        let fi = fid.index();
+        if !reg_calls.is_none_or(|m| m.get(fdef.body.index()).copied().unwrap_or(true)) {
+            continue;
+        }
+        if rest.contains(&fid) {
+            unk[fi] = true;
+            continue;
+        }
+        let tp = crate::tail_call::analyze_func_tail_calls_unopt(z, rc, tb, fid, fdef.body);
+        walk_non_tail_applies(z, None, fdef.body, &tp, |_, d| {
+            match d {
+                Some(c) if c.index() < n => cg[fi].push(c.index()),
+                _ => unk[fi] = true,
+            }
+            false
+        });
+        cg[fi].sort_unstable();
+        cg[fi].dedup();
+    }
+    tarjan_scc_stack_guards(&cg, &unk)
+}
+
+fn eval_scc(comp: &[usize], cg: &[Vec<usize>], unk: &[bool], g: &mut [bool], dep: &mut [usize]) {
+    let (mut bad, mut edge, mut mc) = (comp.len() > 1, false, 0usize);
+    for &w in comp {
+        bad |= unk[w] || cg[w].binary_search(&w).is_ok();
+        for &c in &cg[w] {
+            (edge, bad, mc) = (true, bad | g[c], mc.max(dep[c]));
+        }
+    }
+    let d = usize::from(edge) * mc.saturating_add(1);
+    bad |= d > MAX_BOUNDED_ACYCLIC_DEPTH;
+    for &w in comp {
+        (g[w], dep[w]) = (bad, if bad { usize::MAX } else { d });
+    }
+}
+
+fn tarjan_scc_stack_guards(cg: &[Vec<usize>], unk: &[bool]) -> (Vec<bool>, Vec<bool>) {
+    let n = cg.len();
+    let (mut idx, mut low, mut on_st) = (vec![u32::MAX; n], vec![0u32; n], vec![false; n]);
+    let (mut g, mut dep) = (vec![false; n], vec![0usize; n]);
+    let (mut scc_st, mut frames, mut comp, mut next) = (Vec::new(), Vec::new(), Vec::new(), 0u32);
+    for start in 0..n {
+        if idx[start] != u32::MAX {
+            continue;
+        }
+        frames.push((start, 0usize));
+        while let Some((u, ei)) = frames.last_mut() {
+            let u = *u;
+            if *ei == 0 && idx[u] == u32::MAX {
+                (idx[u], low[u], on_st[u], next) = (next, next, true, next.saturating_add(1));
+                scc_st.push(u);
+            }
+            if *ei < cg[u].len() {
+                let v = cg[u][*ei];
+                *ei += 1;
+                if idx[v] == u32::MAX {
+                    frames.push((v, 0));
+                } else if on_st[v] {
+                    low[u] = low[u].min(idx[v]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(p, _)) = frames.last() {
+                low[p] = low[p].min(low[u]);
+            }
+            if low[u] != idx[u] {
+                continue;
+            }
+            comp.clear();
+            while let Some(w) = scc_st.pop() {
+                (on_st[w], _) = (false, comp.push(w));
+                if w == u {
+                    break;
+                }
+            }
+            eval_scc(&comp, cg, unk, &mut g, &mut dep);
+        }
+    }
+    let safe = (0..n)
+        .map(|i| !g[i] && dep[i] < MAX_BOUNDED_ACYCLIC_DEPTH)
+        .collect();
+    (g, safe)
+}
+
 pub(crate) enum PreparedModule<'a> {
-    /// Original module and RC plan borrowed without copying (zero contifiable lambdas).
     Borrowed {
-        zir: &'a ZirModule,
-        rc: &'a ModuleRcPlan,
+        zir: &'a M,
+        rc: &'a Rc,
         contify_stats: ContifyStats,
     },
-    /// Freshly tree-shaken and/or contified module with recomputed, verified Perceus RC plan.
     Owned {
-        owned: Box<(ZirModule, ModuleRcPlan)>,
+        owned: Box<(M, Rc)>,
         contify_stats: ContifyStats,
         per_func_contified: Vec<usize>,
         shake_remap: Option<Vec<Option<FuncId>>>,
     },
 }
-
 impl PreparedModule<'_> {
-    #[inline]
-    pub(crate) fn zir(&self) -> &ZirModule {
+    pub(crate) fn zir(&self) -> &M {
         match self {
             Self::Borrowed { zir, .. } => zir,
             Self::Owned { owned, .. } => &owned.0,
         }
     }
-
-    #[inline]
-    pub(crate) fn rc(&self) -> &ModuleRcPlan {
+    pub(crate) fn rc(&self) -> &Rc {
         match self {
             Self::Borrowed { rc, .. } => rc,
             Self::Owned { owned, .. } => &owned.1,
         }
     }
-
-    #[inline]
     pub(crate) const fn contify_stats(&self) -> ContifyStats {
         match self {
-            Self::Borrowed { contify_stats, .. } | Self::Owned { contify_stats, .. } => {
-                *contify_stats
+            Self::Borrowed {
+                contify_stats: s, ..
             }
+            | Self::Owned {
+                contify_stats: s, ..
+            } => *s,
         }
     }
-
-    #[inline]
-    pub(crate) fn shake_remap(&self) -> Option<&[Option<FuncId>]> {
+    pub(crate) fn shake_remap(&self) -> Option<FuncRemap<'_>> {
         match self {
             Self::Borrowed { .. } => None,
             Self::Owned { shake_remap, .. } => shake_remap.as_deref(),
         }
     }
-
-    #[inline]
     pub(crate) fn contified_for_func(&self, fid: FuncId) -> usize {
         match self {
             Self::Borrowed { .. } => 0,
             Self::Owned {
-                per_func_contified, ..
-            } => per_func_contified.get(fid.0 as usize).copied().unwrap_or(0),
+                per_func_contified: p,
+                ..
+            } => p.get(fid.0 as usize).copied().unwrap_or(0),
         }
     }
 }
 
-pub(crate) fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
-    let mut counts = vec![0usize; zir.funcs.len()];
-    for (fid, fdef) in zir.funcs.iter_enumerated() {
-        let (mut stack, mut seen) = (vec![fdef.body], zed_hash::FastHashSet::default());
-        let mut count = 0usize;
-        while let Some(rid) = stack.pop() {
+pub(crate) fn count_contified_per_func(z: &M, plan: &ContifyPlan) -> Vec<usize> {
+    let mut counts = vec![0usize; z.funcs.len()];
+    for (fid, fdef) in z.funcs.iter_enumerated() {
+        let (mut st, mut seen, mut c) = (vec![fdef.body], zed_hash::FastHashSet::default(), 0usize);
+        while let Some(rid) = st.pop() {
             if !seen.insert(rid) {
                 continue;
             }
-            let Some(reg) = zir.regions.get(rid) else {
-                continue;
-            };
-            for &nid in &reg.nodes {
-                if plan
-                    .decision(nid)
-                    .is_some_and(ContifyDecision::is_contified)
-                {
-                    count += 1;
-                }
-                if let Some(node) = zir.nodes.get(nid) {
-                    crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
-                    if let NodeKind::Lambda { body, .. } = node.kind {
-                        stack.push(body);
+            for &nid in z.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+                c += usize::from(
+                    plan.decision(nid)
+                        .is_some_and(ContifyDecision::is_contified),
+                );
+                if let Some(n) = z.nodes.get(nid) {
+                    crate::ssa_lower_frame::push_child_regions(z, n.kind, &mut st);
+                    if let NodeKind::Lambda { body, .. } = n.kind {
+                        st.push(body);
                     }
                 }
             }
         }
-        counts[fid.0 as usize] = count;
+        counts[fid.0 as usize] = c;
     }
     counts
 }
 
-/// Compiled JIT parameter representation and proved integer domain bounds.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ParamExpectation {
     pub(crate) repr: ValRepr,
@@ -252,25 +290,27 @@ pub(crate) struct ParamExpectation {
     pub(crate) require_heap: bool,
 }
 
-/// Builds per-parameter [`ParamExpectation`]s for a lowered JIT function body.
 #[must_use]
 pub(crate) fn build_param_expectations(
-    zir: &ZirModule,
-    opt_plan: &ModuleOptPlan,
+    z: &M,
+    o: &ModuleOptPlan,
     body: RegionId,
 ) -> Vec<ParamExpectation> {
-    zir.regions
+    z.regions
         .get(body)
         .map_or(&[][..], |r| &r.params)
         .iter()
-        .map(|&pvid| {
-            let repr = opt_plan.repr(pvid);
-            let dom = zir.edge_fact(pvid).and_then(|f| f.domain.as_ref());
+        .map(|&p| {
+            let repr = o.repr(p);
             let bounds = (repr == ValRepr::UnboxedI64)
-                .then(|| dom.and_then(domain_i128_bounds))
+                .then(|| {
+                    z.edge_fact(p)
+                        .and_then(|f| f.domain.as_ref())
+                        .and_then(domain_i128_bounds)
+                })
                 .flatten();
             let require_heap = repr == ValRepr::BoxedWord
-                && crate::ssa_flat_else::is_guaranteed_heap_array(opt_plan, zir, pvid);
+                && crate::ssa_flat_else::is_guaranteed_heap_array(o, z, p);
             ParamExpectation {
                 repr,
                 bounds,
@@ -279,219 +319,180 @@ pub(crate) fn build_param_expectations(
         })
         .collect()
 }
-
-/// Returns `true` when `roots` pins explicit raw `RegionId`/`NodeId`/`ValueId`
-/// handles that cannot be remapped through `FuncId`-only compaction.
 #[must_use]
-pub(crate) fn share_roots_has_raw_ids(roots: &ShareRoots) -> bool {
-    !roots.parallel_regions.is_empty()
-        || !roots.parallel_nodes.is_empty()
-        || !roots.shared_values.is_empty()
+pub(crate) fn share_roots_has_raw_ids(r: &ShareRoots) -> bool {
+    !r.parallel_regions.is_empty() || !r.parallel_nodes.is_empty() || !r.shared_values.is_empty()
 }
-
-/// Remaps [`ShareRoots::parallel_funcs`] through `func_remap` in `O(|funcs|)`.
 #[must_use]
-pub(crate) fn remap_share_roots(roots: &ShareRoots, func_remap: &[Option<FuncId>]) -> ShareRoots {
-    let parallel_funcs: BTreeSet<FuncId> = roots
+pub(crate) fn remap_share_roots(r: &ShareRoots, rm: FuncRemap<'_>) -> ShareRoots {
+    let pf = r
         .parallel_funcs
         .iter()
-        .filter_map(|fid| func_remap.get(fid.index()).copied().flatten())
+        .filter_map(|f| rm.get(f.index()).copied().flatten())
         .collect();
     ShareRoots {
         parallel_regions: BTreeSet::new(),
         parallel_nodes: BTreeSet::new(),
-        parallel_funcs,
+        parallel_funcs: pf,
         shared_values: BTreeSet::new(),
-        exported_may_run_parallel: roots.exported_may_run_parallel,
-        ports_share_values: roots.ports_share_values,
+        exported_may_run_parallel: r.exported_may_run_parallel,
+        ports_share_values: r.ports_share_values,
     }
 }
-
-/// Remaps optional [`FuelLimits`] and [`ShareRoots`] when defensive codegen
-/// tree-shaking compacted `FuncId`s.
 #[must_use]
 pub(crate) fn remap_jit_overrides(
-    shake_remap: Option<&[Option<FuncId>]>,
-    fuel_limits: Option<&FuelLimits>,
-    share_roots: Option<&ShareRoots>,
+    rm: Option<FuncRemap<'_>>,
+    fl: Option<&FuelLimits>,
+    sh: Option<&ShareRoots>,
 ) -> (Option<FuelLimits>, Option<ShareRoots>) {
-    let Some(remap) = shake_remap else {
-        return (None, None);
-    };
-    let remapped_fuel = fuel_limits
-        .filter(|f| !f.is_empty())
-        .map(|f| f.remap(remap));
-    let remapped_share = share_roots.map(|s| remap_share_roots(s, remap));
-    (remapped_fuel, remapped_share)
+    let Some(rm) = rm else { return (None, None) };
+    (
+        fl.filter(|f| !f.is_empty()).map(|f| f.remap(rm)),
+        sh.map(|s| remap_share_roots(s, rm)),
+    )
 }
-
-/// Remaps `BackendKernelBundle::polymorphic_funcs` through `shake_remap` when non-empty.
 #[must_use]
 pub(crate) fn remap_backend_bundle_opt(
-    shake_remap: Option<&[Option<FuncId>]>,
-    backends: Option<&crate::ssa_vec_backends::BackendKernelBundle>,
-) -> Option<crate::ssa_vec_backends::BackendKernelBundle> {
-    let remap = shake_remap?;
-    let bundle = backends?;
-    if bundle.polymorphic_funcs.is_empty() {
+    rm: Option<FuncRemap<'_>>,
+    bs: Option<&BackendKernelBundle>,
+) -> Option<BackendKernelBundle> {
+    let (rm, b) = (rm?, bs?);
+    if b.polymorphic_funcs.is_empty() {
         return None;
     }
-    let mut out = bundle.clone();
-    out.polymorphic_funcs = bundle
+    let mut out = b.clone();
+    out.polymorphic_funcs = b
         .polymorphic_funcs
         .iter()
-        .filter_map(|fid| remap.get(fid.index()).copied().flatten())
+        .filter_map(|f| rm.get(f.index()).copied().flatten())
         .collect();
     Some(out)
 }
 
-/// Prepared module plus optional fuel-widened ZIR and remapped overrides shared
-/// between Cranelift JIT and AOT lowering.
 pub(crate) struct PreparedCodegen<'a> {
     pub(crate) prepared: PreparedModule<'a>,
-    widened_zir: Option<ZirModule>,
-    remapped_fuel: Option<FuelLimits>,
-    remapped_share: Option<ShareRoots>,
+    widened: Option<M>,
+    fuel: Option<FuelLimits>,
+    share: Option<ShareRoots>,
 }
-
 impl<'a> PreparedCodegen<'a> {
-    pub(crate) fn zir(&self) -> &ZirModule {
-        self.widened_zir
-            .as_ref()
-            .unwrap_or_else(|| self.prepared.zir())
+    pub(crate) fn zir(&self) -> &M {
+        self.widened.as_ref().unwrap_or_else(|| self.prepared.zir())
     }
-
-    pub(crate) fn rc(&self) -> &ModuleRcPlan {
+    pub(crate) fn rc(&self) -> &Rc {
         self.prepared.rc()
     }
-
     pub(crate) fn fuel<'b>(&'b self, raw: Option<&'b FuelLimits>) -> Option<&'b FuelLimits> {
-        self.remapped_fuel.as_ref().or(raw)
+        self.fuel.as_ref().or(raw)
     }
-
     pub(crate) fn share<'b>(&'b self, raw: Option<&'b ShareRoots>) -> Option<&'b ShareRoots> {
-        self.remapped_share.as_ref().or(raw)
+        self.share.as_ref().or(raw)
     }
 }
-
-/// Prepares `(zir, rc_plan)` for lowering, remapping overrides and widening ZIR for fuel.
 pub(crate) fn prepare_module_with_overrides<'a>(
-    zir: &'a ZirModule,
-    rc_plan: &'a ModuleRcPlan,
-    share_roots: Option<&ShareRoots>,
-    fuel_limits: Option<&FuelLimits>,
-    fuel_exhausted_atom: u32,
+    z: &'a M,
+    rc: &'a Rc,
+    sh: Option<&ShareRoots>,
+    fl: Option<&FuelLimits>,
+    atom: u32,
 ) -> Result<PreparedCodegen<'a>, CodegenError> {
-    let allow_shake = !share_roots.is_some_and(share_roots_has_raw_ids);
-    let prepared = crate::tail_call::prepare_module_for_codegen_opts(zir, rc_plan, allow_shake)?;
-    let (remapped_fuel, remapped_share) =
-        remap_jit_overrides(prepared.shake_remap(), fuel_limits, share_roots);
-    let eff_fuel = remapped_fuel.as_ref().or(fuel_limits);
-    let widened_zir = eff_fuel
+    let allow = !sh.is_some_and(share_roots_has_raw_ids);
+    let prepared = crate::tail_call::prepare_module_for_codegen_opts(z, rc, allow)?;
+    let (fuel, share) = remap_jit_overrides(prepared.shake_remap(), fl, sh);
+    let widened = fuel
+        .as_ref()
+        .or(fl)
         .filter(|f| !f.is_empty())
-        .map(|f| crate::ssa_lower_fuel::widen_zir_for_fuel(prepared.zir(), f, fuel_exhausted_atom));
+        .map(|f| crate::ssa_lower_fuel::widen_zir_for_fuel(prepared.zir(), f, atom));
     Ok(PreparedCodegen {
         prepared,
-        widened_zir,
-        remapped_fuel,
-        remapped_share,
+        widened,
+        fuel,
+        share,
     })
 }
-
-/// Computes the inverse mapping `new_fid -> orig_fid` from a dense forward
-/// `func_remap` table in `O(|remap|)` time.
 #[must_use]
-pub(crate) fn invert_func_remap(func_remap: &[Option<FuncId>], new_len: usize) -> Vec<FuncId> {
+pub(crate) fn invert_func_remap(rm: FuncRemap<'_>, new_len: usize) -> Vec<FuncId> {
     let mut inv = vec![FuncId(0); new_len];
-    for (orig_idx, slot) in func_remap.iter().enumerate() {
-        if let Some(new_fid) = *slot
-            && new_fid.index() < new_len
+    for (i, slot) in rm.iter().enumerate() {
+        if let Some(nf) = *slot
+            && nf.index() < new_len
         {
-            inv[new_fid.index()] = FuncId(u32::try_from(orig_idx).unwrap_or(u32::MAX));
+            inv[nf.index()] = FuncId(u32::try_from(i).unwrap_or(u32::MAX));
         }
     }
     inv
 }
-
-pub(crate) fn plan_apply_verify_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, CodegenError> {
-    let rc_plan = plan_module_rc(module)?;
-    apply_alias_facts(module, &rc_plan);
-    verify_rc_balance(module, &rc_plan)?;
-    Ok(rc_plan)
+pub(crate) fn plan_apply_verify_rc(m: &mut M) -> Result<Rc, CodegenError> {
+    let rc = plan_module_rc(m)?;
+    apply_alias_facts(m, &rc);
+    verify_rc_balance(m, &rc)?;
+    Ok(rc)
 }
-
-/// Defensively prunes unreachable functions from `zir` under
-/// [`TreeShakeRoots::EntryAndExported`] prior to contification and SSA lowering.
 pub(crate) fn defensive_shake_if_needed(
-    zir: &ZirModule,
-) -> Result<Option<(ZirModule, ModuleRcPlan, TreeShakeStats)>, CodegenError> {
-    let has_roots = zir.entry.is_some() || zir.funcs.iter_enumerated().any(|(_, f)| f.exported);
-    if !has_roots {
+    z: &M,
+) -> Result<Option<(M, Rc, TreeShakeStats)>, CodegenError> {
+    let roots = z.entry.is_some() || z.funcs.iter_enumerated().any(|(_, f)| f.exported);
+    if !roots
+        || compute_reachable_funcs(z, &TreeShakeRoots::EntryAndExported)?
+            .iter()
+            .all(|&l| l)
+    {
         return Ok(None);
     }
-    let reach = compute_reachable_funcs(zir, &TreeShakeRoots::EntryAndExported)?;
-    if reach.iter().all(|&live| live) {
-        return Ok(None);
-    }
-    let (mut shaken, stats) = tree_shake_module(zir, &TreeShakeRoots::EntryAndExported)?;
-    for fact in &mut shaken.edge_facts {
-        fact.alias = AliasClass::Unknown;
-    }
-    let rc_plan = plan_apply_verify_rc(&mut shaken)?;
-    Ok(Some((shaken, rc_plan, stats)))
+    let (mut shaken, stats) = tree_shake_module(z, &TreeShakeRoots::EntryAndExported)?;
+    shaken
+        .edge_facts
+        .iter_mut()
+        .for_each(|f| f.alias = AliasClass::Unknown);
+    let rc = plan_apply_verify_rc(&mut shaken)?;
+    Ok(Some((shaken, rc, stats)))
 }
-
-/// Runs defensive tree-shaking (when `allow_shake`) followed by dominator
-/// tail-lambda contification and Perceus RC verification on `(zir, rc_plan)`.
 pub(crate) fn run_prepare_module<'a>(
-    zir: &'a ZirModule,
-    rc_plan: &'a ModuleRcPlan,
-    allow_shake: bool,
+    z: &'a M,
+    rc: &'a Rc,
+    allow: bool,
 ) -> Result<PreparedModule<'a>, CodegenError> {
-    let shaken = if allow_shake {
-        defensive_shake_if_needed(zir)?
-    } else {
-        None
-    };
-    let (mut active_zir, mut active_rc, shake_remap) = match shaken {
-        Some((sz, src, stats)) => (Some(sz), Some(src), Some(stats.func_remap)),
+    let sh = allow
+        .then(|| defensive_shake_if_needed(z))
+        .transpose()?
+        .flatten();
+    let (mut az, mut arc, shake_remap) = match sh {
+        Some((sz, src, st)) => (Some(sz), Some(src), Some(st.func_remap)),
         None => (None, None, None),
     };
-    crate::leaf_inline::maybe_inline_leaf_calls(allow_shake, zir, &mut active_zir, &mut active_rc)?;
-    let cur_zir = active_zir.as_ref().unwrap_or(zir);
-    let has_lambda = cur_zir
+    crate::leaf_inline::maybe_inline_leaf_calls(allow, z, &mut az, &mut arc)?;
+    let cur = az.as_ref().unwrap_or(z);
+    let plan = cur
         .nodes
         .iter_enumerated()
-        .any(|(_, n)| matches!(n.kind, NodeKind::Lambda { .. }));
-    let plan = has_lambda
-        .then(|| analyze_contification(cur_zir))
+        .any(|(_, n)| matches!(n.kind, NodeKind::Lambda { .. }))
+        .then(|| analyze_contification(cur))
         .transpose()?;
-    if plan.as_ref().map_or(0, ContifyPlan::contifiable_count) == 0 {
-        let contify_stats = plan
-            .as_ref()
-            .map_or_else(ContifyStats::default, ContifyPlan::stats);
-        if let (Some(sz), Some(src)) = (active_zir, active_rc) {
-            return Ok(PreparedModule::Owned {
-                owned: Box::new((sz, src)),
-                contify_stats,
-                per_func_contified: Vec::new(),
-                shake_remap,
-            });
-        }
-        return Ok(PreparedModule::Borrowed {
-            zir,
-            rc: rc_plan,
-            contify_stats,
-        });
-    }
-    let per_func_contified = plan
-        .as_ref()
-        .map_or_else(Vec::new, |p| count_contified_per_func(cur_zir, p));
-    let mut owned = active_zir.unwrap_or_else(|| zir.clone());
-    let contify_stats = contify_module_in_place(&mut owned)?;
-    let new_rc = plan_apply_verify_rc(&mut owned)?;
+    let (owned, contify_stats, per_func_contified) =
+        if plan.as_ref().map_or(0, ContifyPlan::contifiable_count) == 0 {
+            let stats = plan
+                .as_ref()
+                .map_or_else(ContifyStats::default, ContifyPlan::stats);
+            let Some((sz, src)) = az.zip(arc) else {
+                return Ok(PreparedModule::Borrowed {
+                    zir: z,
+                    rc,
+                    contify_stats: stats,
+                });
+            };
+            (Box::new((sz, src)), stats, Vec::new())
+        } else {
+            let pfc = plan
+                .as_ref()
+                .map_or_else(Vec::new, |p| count_contified_per_func(cur, p));
+            let mut owned = az.unwrap_or_else(|| z.clone());
+            let stats = contify_module_in_place(&mut owned)?;
+            let new_rc = plan_apply_verify_rc(&mut owned)?;
+            (Box::new((owned, new_rc)), stats, pfc)
+        };
     Ok(PreparedModule::Owned {
-        owned: Box::new((owned, new_rc)),
+        owned,
         contify_stats,
         per_func_contified,
         shake_remap,
