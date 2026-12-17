@@ -1,9 +1,43 @@
-//! Deep pre-`v0.0.1` regression tests for confirmed `zed/lib/formats/` bug fixes
-//! (`zed/lib/formats/protobuf_wire_audit_test.zed`, `PortCaps = []`).
+//! Deep pre-`v0.0.1` regression tests for confirmed `zed/lib/formats/` bug fixes and `1 B/byte` `Bytes`
+//! wire-codec differential parity (`zed/lib/formats/protobuf_wire_audit_test.zed`, `PortCaps = []`).
 
 import formats.json5.{json5_self_check};
 
-import formats.protobuf_wire.{PbwFieldList, pbw_encode_canonical};
+import formats.protobuf_bytes.{
+  PbwbFieldList,
+  pbwb_bench_decode_linear,
+  pbwb_bench_small_varint_zero_alloc,
+  pbwb_dec_fixed32,
+  pbwb_dec_fixed64,
+  pbwb_dec_varint,
+  pbwb_decode_message,
+  pbwb_enc_varint,
+  pbwb_encode_canonical,
+  pbwb_encode_fixed32_field,
+  pbwb_encode_fixed64_field,
+  pbwb_encode_len_field,
+  pbwb_encode_packed_varints,
+  pbwb_encode_sint_field,
+  pbwb_encode_varint_field,
+  pbwb_field_bytes,
+  pbwb_from_int_buf,
+  pbwb_join_bytes,
+  pbwb_make_tag,
+  pbwb_self_check,
+  pbwb_to_int_buf,
+};
+
+import formats.protobuf_wire.{
+  PbwFieldList,
+  pbw_decode_message,
+  pbw_encode_canonical,
+  pbw_encode_fixed32_field,
+  pbw_encode_fixed64_field,
+  pbw_encode_len_field,
+  pbw_encode_packed_varints,
+  pbw_encode_sint_field,
+  pbw_encode_varint_field,
+};
 
 /// Verifies [pbw_encode_canonical] preserves `#pbwVarintOverflow` separately from `#pbwInvalidTag`.
 test_pbw_encode_canonical_preserves_varint_overflow() -> bool {
@@ -33,6 +67,71 @@ test_pbw_encode_canonical_preserves_varint_overflow() -> bool {
 /// Verifies [json5_self_check] passes after LOC hygiene tightening.
 test_json5_self_check_passes() -> bool = json5_self_check() == 42;
 
+/// Verifies byte-for-byte differential parity between `1 B/byte` `Bytes` (`protobuf_bytes`) and `[int]`
+/// (`protobuf_wire`) across varint, sint, fixed32, fixed64, length-delimited, packed, and canonical paths.
+test_pbwb_matches_pbw_byte_for_byte() -> bool {
+  sub_i = pbw_encode_varint_field([], 1, 150) else _ -> [];
+  i0 = pbw_encode_fixed32_field([], 99, 0x12345678) else _ -> [];
+  i1 = pbw_encode_fixed64_field(i0, 50, 0x1122334455667788) else _ -> i0;
+  i2 = pbw_encode_packed_varints(i1, 3, [3, 270, 86942]) else _ -> i1;
+  i3 = pbw_encode_sint_field(i2, 1, -42) else _ -> i2;
+  i4 = pbw_encode_len_field(i3, 2, sub_i) else _ -> i3;
+  can_i: [int] = pbw_encode_canonical(pbw_decode_message(i4, 16) else _ -> PbwFieldList()) else _ -> [];
+
+  sub_b = pbwb_encode_varint_field(1, 150) else _ -> Bytes();
+  b_raw = pbwb_join_bytes(
+    [
+      pbwb_encode_fixed32_field(99, 0x12345678) else _ -> Bytes(),
+      pbwb_encode_fixed64_field(50, 0x1122334455667788) else _ -> Bytes(),
+      pbwb_encode_packed_varints(3, [3, 270, 86942]) else _ -> Bytes(),
+      pbwb_encode_sint_field(1, -42) else _ -> Bytes(),
+      pbwb_encode_len_field(2, sub_b) else _ -> Bytes(),
+    ],
+  );
+  fl_b = pbwb_decode_message(b_raw, 16) else _ -> PbwbFieldList();
+  can_b = pbwb_encode_canonical(fl_b) else _ -> Bytes();
+  can_b_ints = pbwb_to_int_buf(can_b);
+  round_b = pbwb_from_int_buf(can_i);
+  cfl_b = pbwb_decode_message(can_b, 16) else _ -> PbwbFieldList();
+  sub_slice = pbwb_field_bytes(cfl_b, 1) else _ -> Bytes();
+  eq_len = can_b_ints.len() == can_i.len() && round_b.len == can_b.len;
+  eq_bytes = loop i {
+    initial .ok = eq_len;
+    while i < can_i.len() && ok;
+    a = can_i[i] else #outOfBounds -> -1;
+    b = can_b_ints[i] else #outOfBounds -> -2;
+    c = round_b[i] else #outOfBounds -> -3;
+    ok' = a == b && b == c;
+  }.ok;
+  eq_bytes && cfl_b.count == 5 && sub_slice.len == sub_b.len
+}
+
+/// Verifies all fail-closed error atoms in `protobuf_bytes` (`#pbwTruncated`, `#pbwInvalidTag`,
+/// `#pbwInvalidWireType`, `#pbwVarintOverflow`, `#pbwLimitExceeded`, `#outOfBounds`).
+test_pbwb_fail_closed_errors() -> bool {
+  e_tag0 = match pbwb_make_tag(0, 0) { #pbwInvalidTag -> true, _ -> false };
+  e_tag_res = match pbwb_make_tag(19000, 0) { #pbwInvalidTag -> true, _ -> false };
+  e_wt = match pbwb_make_tag(1, 6) { #pbwInvalidWireType -> true, _ -> false };
+  e_ovf = match pbwb_enc_varint(-1) { #pbwVarintOverflow -> true, _ -> false };
+  e_tr_v = match pbwb_dec_varint(Bytes(0x80), 0) { #pbwTruncated -> true, _ -> false };
+  e_tr_32 = match pbwb_dec_fixed32(Bytes(1, 2, 3), 0) { #pbwTruncated -> true, _ -> false };
+  e_tr_64 = match pbwb_dec_fixed64(Bytes(1, 2, 3, 4), 0) { #pbwTruncated -> true, _ -> false };
+  e_lim = match pbwb_decode_message(pbwb_encode_varint_field(1, 7) else _ -> Bytes(), 0) {
+    #pbwLimitExceeded -> true,
+    _ -> false,
+  };
+  e_oob = match pbwb_field_bytes(PbwbFieldList(), 0) { #outOfBounds -> true, _ -> false };
+  e_tag0 && e_tag_res && e_wt && e_ovf && e_tr_v && e_tr_32 && e_tr_64 && e_lim && e_oob
+}
+
+/// Verifies `protobuf_bytes` self-check and benchmark entrypoints.
+test_pbwb_self_check_and_benches() -> bool = pbwb_self_check() == 42
+  && pbwb_bench_small_varint_zero_alloc(32) > 0
+  && pbwb_bench_decode_linear(32) > 32;
+
 /// Runs all `formats` deep audit regression checks and returns `0` on full pass.
 main() -> int = if test_pbw_encode_canonical_preserves_varint_overflow()
-  && test_json5_self_check_passes() then 0 else 1;
+  && test_json5_self_check_passes()
+  && test_pbwb_matches_pbw_byte_for_byte()
+  && test_pbwb_fail_closed_errors()
+  && test_pbwb_self_check_and_benches() then 0 else 1;

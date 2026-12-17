@@ -1,0 +1,496 @@
+//! Zero-copy `1 B/byte` `Bytes` / `SmallBytes` / `BytesSlice` Protobuf v2/v3 wire codec
+//! (`zed/lib/formats/protobuf_bytes.zed`, `PortCaps = []`): inline `SmallBytes` (`<= 14 B`, `0 B` heap)
+//! varint/fixed32/fixed64 encoders, `O(N)` `Bytes` message decoder, `O(1)` `BytesSlice` field projection, and
+//! `O(F log F)` canonical ascending field-number re-encoding. Pure, zero host I/O.
+
+local PBWB_WT = { #varint -> 0, #fixed64 -> 1, #len -> 2, #sgroup -> 3, #egroup -> 4, #fixed32 -> 5 };
+
+local PBWB_C = { #bMask -> 0xFF, #vMask -> 0x7F, #vCont -> 0x80, #maxFnum -> 536870911, #maxDepth -> 64 };
+
+local type PbErr = #ok | #trunc | #badTag | #badWt | #ovf | #limit;
+
+/// Fail-closed Protobuf wire encoding error union.
+type PbwbEncErr = #pbwInvalidTag | #pbwVarintOverflow;
+
+/// Fail-closed Protobuf wire decoding error union.
+type PbwbDecErr = #pbwTruncated
+  | #pbwInvalidTag
+  | #pbwInvalidWireType
+  | #pbwVarintOverflow
+  | #pbwLimitExceeded;
+
+/// Decoded varint scalar value and next byte offset inside a `Bytes` wire buffer.
+struct PbwbVarint { val: int = 0, next_off: int = 0 }
+
+/// Decoded Protobuf message backed by a compact `1 B/byte` `Bytes` buffer with `O(1)` slice offsets.
+struct PbwbFieldList {
+  count: int = 0,
+  fnums: [int] = [],
+  wtypes: [int] = [],
+  ivals: [int] = [],
+  raw_offs: [int] = [],
+  raw_lens: [int] = [],
+  raw_buf: Bytes = Bytes(),
+}
+
+local struct PbStep { pos: int = 0, fl: PbwbFieldList = PbwbFieldList(), err: PbErr = #ok }
+
+local pb_push(s: PbStep, p: int, f: int, w: int, iv: int, ro: int, rl: int) -> PbStep = s with {
+  pos = p,
+  fl = s.fl with {
+    count = s.fl.count + 1,
+    fnums = s.fl.fnums.push(f),
+    wtypes = s.fl.wtypes.push(w),
+    ivals = s.fl.ivals.push(iv),
+    raw_offs = s.fl.raw_offs.push(ro),
+    raw_lens = s.fl.raw_lens.push(rl),
+  },
+};
+
+local pb_b(buf: Bytes, i: int) -> int = if i < 0 || i >= buf.len then -1 else buf[i] else #outOfBounds -> 0;
+
+local pb_get(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local pb_set(v: [int], i: int, x: int) -> [int] = if i >= 0 && i < v.len() then (v.set(i, x)
+  else #outOfBounds -> []) else v;
+
+local pb_err_of(o: int) -> PbErr = if o == -1 then #trunc else #ovf;
+
+local pb_tag_bad(f: int, ar: bool) -> bool = f <= 0 || f > PBWB_C[#maxFnum] || !ar && f is int[19000..=19999];
+
+/// Joins a list of `Bytes` chunks in `O(total_bytes * log n)` via bottom-up pairwise merging.
+pbwb_join_bytes(chunks: [Bytes]) -> Bytes = if chunks.len() == 0 { Bytes() } else {
+  fin = loop {
+    initial .cur = chunks;
+    while cur.len() > 1;
+    cur' = loop i {
+      initial .nxt: [Bytes] = [];
+      while i * 2 < cur.len();
+      a = cur[i * 2] else #outOfBounds -> Bytes();
+      nxt' = if i * 2 + 1 < cur.len() { nxt.push(a ++ (cur[i * 2 + 1] else #outOfBounds -> Bytes())) } else {
+        nxt.push(a)
+      };
+    }.nxt;
+  }.cur;
+  fin[0] else #outOfBounds -> Bytes()
+};
+
+/// Converts a legacy `8 B/byte` `[int]` byte array into a compact `1 B/byte` `Bytes` buffer.
+pbwb_from_int_buf(buf: [int]) -> Bytes = pbwb_join_bytes(
+  for i in 0..<buf.len() { Bytes(bitAnd(pb_get(buf, i, 0), PBWB_C[#bMask])) },
+);
+
+/// Converts a `1 B/byte` `Bytes` buffer into a legacy `[int]` byte array for differential parity checks.
+pbwb_to_int_buf(raw: Bytes) -> [int] = for i in 0..<raw.len { raw[i] else #outOfBounds -> 0 };
+
+/// ZigZag-encodes signed integer [v] to a non-negative varint integer.
+pbwb_zigzag_encode(v: int) -> int = if v >= 0 then v * 2 else 0 - v * 2 - 1;
+
+/// ZigZag-decodes non-negative varint integer [u] back to a signed integer.
+pbwb_zigzag_decode(u: int) -> int = if u mod 2 == 0 then u div 2 else 0 - (u + 1) div 2;
+
+/// Encodes `(fnum << 3) | wt`; rejects [fnum] outside `1..=536870911` or `19000..=19999` (`#pbwInvalidTag`).
+pbwb_make_tag(fnum: int, wt: int) -> int | #pbwInvalidTag | #pbwInvalidWireType = if pb_tag_bad(fnum, false) {
+  #pbwInvalidTag
+} else if !(wt is int[0..=2, 5]) { #pbwInvalidWireType } else { shl(fnum, 3) + wt };
+
+/// Encodes unsigned 64-bit integer [val] as a `1..=10`-byte `1 B/byte` `Bytes` varint.
+pbwb_enc_varint(val: int) -> Bytes | #pbwVarintOverflow = if val < 0 || val >= shl(1, 64) {
+  #pbwVarintOverflow
+} else if val < 128 { Bytes(bitAnd(val, PBWB_C[#vMask])) } else {
+  loop step {
+    initial cur = val;
+    initial .acc = Bytes();
+    while step < 10 && cur > 0;
+    low = bitAnd(cur, PBWB_C[#vMask]);
+    nxt = shr(cur, 7);
+    acc' = acc ++ Bytes(bitAnd(if nxt > 0 then bitOr(low, PBWB_C[#vCont]) else low, PBWB_C[#bMask]));
+    cur' = nxt;
+  }.acc
+};
+
+/// Decodes an unsigned 64-bit varint directly from `1 B/byte` [buf] at byte offset [off].
+pbwb_dec_varint(buf: Bytes, off: int) -> PbwbVarint | #pbwTruncated | #pbwVarintOverflow {
+  n = buf.len;
+  if off < 0 || off >= n { #pbwTruncated } else {
+    b0 = pb_b(buf, off);
+    if b0 < 128 { PbwbVarint(val: b0, next_off: off + 1) } else {
+      lp = loop step {
+        initial .val = bitAnd(b0, PBWB_C[#vMask]);
+        initial .done = false;
+        initial .err: PbErr = #ok;
+        initial .end_off = off;
+        while !done && err == #ok && step < 9;
+        idx = step + 1;
+        p = off + idx;
+        b = if p < n then pb_b(buf, p) else 0;
+        cont = bitAnd(b, PBWB_C[#vCont]) != 0;
+        ovf = p < n && idx == 9 && (cont || b > 1);
+        err' = if p >= n then #trunc else if ovf then #ovf else #ok;
+        val' = if p < n && !ovf then val + shl(bitAnd(b, PBWB_C[#vMask]), idx * 7) else val;
+        done' = p < n && !ovf && !cont;
+        end_off' = if p < n && !ovf && !cont then p + 1 else end_off;
+      };
+      match lp.err {
+        #trunc -> #pbwTruncated,
+        #ovf -> #pbwVarintOverflow,
+        _ -> if !lp.done then #pbwVarintOverflow else PbwbVarint(val: lp.val, next_off: lp.end_off),
+      }
+    }
+  }
+}
+
+local pb_dv(b: Bytes, o: int) -> PbwbVarint = pbwb_dec_varint(b, o)
+  else #pbwTruncated -> PbwbVarint(val: -1, next_off: -1),
+    #pbwVarintOverflow -> PbwbVarint(val: -2, next_off: -2);
+
+/// Encodes [v] as a 4-byte little-endian `1 B/byte` `Bytes`.
+pbwb_enc_fixed32(v: int) -> Bytes = Bytes(
+  bitAnd(v, PBWB_C[#bMask]),
+  bitAnd(shr(v, 8), PBWB_C[#bMask]),
+  bitAnd(shr(v, 16), PBWB_C[#bMask]),
+  bitAnd(shr(v, 24), PBWB_C[#bMask]),
+);
+
+/// Encodes [v] as an 8-byte little-endian `1 B/byte` `Bytes`.
+pbwb_enc_fixed64(v: int) -> Bytes = pbwb_enc_fixed32(v) ++ pbwb_enc_fixed32(shr(v, 32));
+
+local pb_u32(b: Bytes, o: int) -> int = pb_b(b, o)
+  + shl(pb_b(b, o + 1), 8)
+  + shl(pb_b(b, o + 2), 16)
+  + shl(pb_b(b, o + 3), 24);
+
+/// Decodes a 4-byte little-endian `fixed32` directly from [buf] at [off].
+pbwb_dec_fixed32(buf: Bytes, off: int) -> int | #pbwTruncated = if off < 0 || off + 4 > buf.len {
+  #pbwTruncated
+} else { pb_u32(buf, off) };
+
+/// Decodes an 8-byte little-endian `fixed64` directly from [buf] at [off].
+pbwb_dec_fixed64(buf: Bytes, off: int) -> int | #pbwTruncated = if off < 0 || off + 8 > buf.len {
+  #pbwTruncated
+} else { bitOr(pb_u32(buf, off), shl(pb_u32(buf, off + 4), 32)) };
+
+local pb_tv(f: int, wt: int, v: int) -> Bytes | PbwbEncErr = match pbwb_make_tag(f, wt) {
+  (#pbwInvalidTag | #pbwInvalidWireType) -> #pbwInvalidTag,
+  t -> match pbwb_enc_varint(v) {
+    #pbwVarintOverflow -> #pbwVarintOverflow,
+    vb -> (pbwb_enc_varint(t) else _ -> Bytes()) ++ vb,
+  },
+};
+
+local pb_fix(f: int, wt: int, v: int) -> Bytes | #pbwInvalidTag = match pbwb_make_tag(f, wt) {
+  (#pbwInvalidTag | #pbwInvalidWireType) -> #pbwInvalidTag,
+  t -> (pbwb_enc_varint(t) else _ -> Bytes())
+    ++ (if wt == 5 then pbwb_enc_fixed32(v) else pbwb_enc_fixed64(v)),
+};
+
+/// Encodes a varint field `(fnum, v)` as compact `Bytes` (inline `SmallBytes` when `<= 14 B`).
+pbwb_encode_varint_field(fnum: int, v: int) -> Bytes | PbwbEncErr = pb_tv(fnum, PBWB_WT[#varint], v);
+
+/// Encodes a ZigZag `sint32`/`sint64` field `(fnum, v)` as compact `Bytes`.
+pbwb_encode_sint_field(fnum: int, v: int) -> Bytes | PbwbEncErr = pb_tv(
+  fnum,
+  PBWB_WT[#varint],
+  pbwb_zigzag_encode(v),
+);
+
+/// Encodes a `fixed32` field `(fnum, v)` as inline `SmallBytes` (`<= 9 B`, `0 B` heap).
+pbwb_encode_fixed32_field(fnum: int, v: int) -> Bytes | #pbwInvalidTag = pb_fix(fnum, PBWB_WT[#fixed32], v);
+
+/// Encodes a `fixed64` field `(fnum, v)` as inline `SmallBytes` (`<= 13 B`, `0 B` heap).
+pbwb_encode_fixed64_field(fnum: int, v: int) -> Bytes | #pbwInvalidTag = pb_fix(fnum, PBWB_WT[#fixed64], v);
+
+/// Encodes a length-delimited field `(fnum, payload)` directly over `1 B/byte` `Bytes`.
+pbwb_encode_len_field(fnum: int, payload: Bytes) -> Bytes | PbwbEncErr = match pb_tv(
+  fnum,
+  PBWB_WT[#len],
+  payload.len,
+) {
+  #pbwInvalidTag -> #pbwInvalidTag,
+  #pbwVarintOverflow -> #pbwVarintOverflow,
+  hdr -> hdr ++ payload,
+};
+
+/// Encodes a packed repeated varint field `(fnum, vals)` using pairwise `Bytes` chunk merging.
+pbwb_encode_packed_varints(fnum: int, vals: [int]) -> Bytes | PbwbEncErr {
+  lp = loop i {
+    initial .chunks: [Bytes] = [];
+    initial .err = false;
+    while i < vals.len() && !err;
+    (nxt, bad) = match pbwb_enc_varint(pb_get(vals, i, 0)) {
+      #pbwVarintOverflow -> (chunks, true),
+      b -> (chunks.push(b), false),
+    };
+    chunks' = nxt;
+    err' = bad;
+  };
+  if lp.err { #pbwVarintOverflow } else { pbwb_encode_len_field(fnum, pbwb_join_bytes(lp.chunks)) }
+}
+
+/// Decodes packed varints directly from `1 B/byte` [buf] over `[off, off + len)`.
+pbwb_decode_packed_varints(buf: Bytes, off: int, len: int) -> [int] | #pbwTruncated | #pbwVarintOverflow {
+  if off < 0 || len < 0 || off > buf.len || len > buf.len - off { #pbwTruncated } else {
+    end_pos = off + len;
+    lp = loop {
+      initial p = off;
+      initial .out: [int] = [];
+      initial .err: PbErr = #ok;
+      while p < end_pos && err == #ok;
+      dv = pb_dv(buf, p);
+      ok = dv.next_off >= 0 && dv.next_off <= end_pos;
+      err' = if ok then #ok else if dv.next_off == -2 then #ovf else #trunc;
+      out' = if ok then out.push(dv.val) else out;
+      p' = if ok then dv.next_off else p;
+    };
+    match lp.err { #trunc -> #pbwTruncated, #ovf -> #pbwVarintOverflow, _ -> lp.out }
+  }
+}
+
+local pb_skip_grp(buf: Bytes, sp0: int, ofn: int, n: int, md: int, ar: bool) -> (int, PbErr) {
+  lp = loop step {
+    initial .p = sp0;
+    initial stk: [int] = [ofn];
+    initial .sp = 1;
+    initial .err: PbErr = #ok;
+    while sp > 0 && err == #ok && step <= n + 2;
+    tv = if p < n then pb_dv(buf, p) else PbwbVarint(val: -1, next_off: -1);
+    wt = bitAnd(tv.val, 7);
+    fn = shr(tv.val, 3);
+    (np, nstk, nsp, ne) = if tv.next_off < 0 { (p, stk, sp, pb_err_of(tv.next_off)) } else if pb_tag_bad(
+      fn,
+      ar,
+    ) { (p, stk, sp, #badTag) } else {
+      match wt {
+        3 -> if sp >= md then (p, stk, sp, #limit) else (
+          tv.next_off,
+          if sp < stk.len() then pb_set(stk, sp, fn) else stk.push(fn),
+          sp + 1,
+          #ok,
+        ),
+        4 -> if pb_get(stk, sp - 1, -1) != fn then (p, stk, sp, #badTag) else (tv.next_off, stk, sp - 1, #ok),
+        0 -> {
+          vv = pb_dv(buf, tv.next_off);
+          if vv.next_off < 0 then (p, stk, sp, pb_err_of(vv.next_off)) else (vv.next_off, stk, sp, #ok)
+        },
+        (1 | 5) -> {
+          w = if wt == 1 then 8 else 4;
+          if tv.next_off + w > n then (p, stk, sp, #trunc) else (tv.next_off + w, stk, sp, #ok)
+        },
+        2 -> {
+          lv = pb_dv(buf, tv.next_off);
+          if lv.next_off < 0 then (p, stk, sp, pb_err_of(lv.next_off)) else if lv.val < 0
+            || lv.val > n - lv.next_off then (p, stk, sp, #trunc) else (lv.next_off + lv.val, stk, sp, #ok)
+        },
+        _ -> (p, stk, sp, #badWt),
+      }
+    };
+    p' = np;
+    stk' = nstk;
+    sp' = nsp;
+    err' = ne;
+  };
+  if lp.err != #ok then (lp.p, lp.err) else if lp.sp > 0 then (lp.p, #trunc) else (lp.p, #ok)
+}
+
+local pb_step(buf: Bytes, n: int, mf: int, md: int, ar: bool, s: PbStep) -> PbStep {
+  if s.fl.count >= mf { s with { err = #limit } } else {
+    tv = pb_dv(buf, s.pos);
+    if tv.next_off < 0 { s with { err = pb_err_of(tv.next_off) } } else {
+      wt = bitAnd(tv.val, 7);
+      fn = shr(tv.val, 3);
+      if pb_tag_bad(fn, ar) { s with { err = #badTag } } else {
+        p0 = tv.next_off;
+        match wt {
+          0 -> {
+            vv = pb_dv(buf, p0);
+            if vv.next_off < 0 then s with { err = pb_err_of(vv.next_off) } else pb_push(
+              s,
+              vv.next_off,
+              fn,
+              0,
+              vv.val,
+              0,
+              0,
+            )
+          },
+          1 -> if p0 + 8 > n then s with { err = #trunc } else pb_push(
+            s,
+            p0 + 8,
+            fn,
+            1,
+            bitOr(pb_u32(buf, p0), shl(pb_u32(buf, p0 + 4), 32)),
+            0,
+            0,
+          ),
+          5 -> if p0 + 4 > n then s with { err = #trunc } else pb_push(
+            s,
+            p0 + 4,
+            fn,
+            5,
+            pb_u32(buf, p0),
+            0,
+            0,
+          ),
+          2 -> {
+            lv = pb_dv(buf, p0);
+            if lv.next_off < 0 then s with { err = pb_err_of(lv.next_off) } else if lv.val < 0
+              || lv.val > n - lv.next_off then s with { err = #trunc } else pb_push(
+              s,
+              lv.next_off + lv.val,
+              fn,
+              2,
+              0,
+              lv.next_off,
+              lv.val,
+            )
+          },
+          3 -> {
+            gr = pb_skip_grp(buf, p0, fn, n, md, ar);
+            if gr[1] != #ok then s with { err = gr[1] } else pb_push(s, gr[0], fn, 3, 0, s.pos, gr[0] - s.pos)
+          },
+          4 -> s with { err = #badTag },
+          _ -> s with { err = #badWt },
+        }
+      }
+    }
+  }
+}
+
+/// Decodes a Protobuf wire message directly from `1 B/byte` [buf] in `O(N)` with a [max_fields] cap.
+pbwb_decode_message(buf: Bytes, max_fields: int) -> PbwbFieldList | PbwbDecErr {
+  n = buf.len;
+  lp = loop step {
+    initial .s = PbStep();
+    while s.pos < n && s.err == #ok && step <= n;
+    s' = pb_step(buf, n, max_fields, PBWB_C[#maxDepth], false, s);
+  }.s;
+  match lp.err {
+    #trunc -> #pbwTruncated,
+    #badTag -> #pbwInvalidTag,
+    #badWt -> #pbwInvalidWireType,
+    #ovf -> #pbwVarintOverflow,
+    #limit -> #pbwLimitExceeded,
+    #ok -> lp.fl with { raw_buf = buf },
+  }
+}
+
+/// Extracts the length-delimited or raw group payload of field [idx] in `O(1)` via zero-copy `BytesSlice`.
+pbwb_field_bytes(fl: PbwbFieldList, idx: int) -> Bytes | #outOfBounds = if idx < 0 || idx >= fl.count {
+  #outOfBounds
+} else {
+  ro = pb_get(fl.raw_offs, idx, 0);
+  fl.raw_buf.slice(ro, ro + pb_get(fl.raw_lens, idx, 0))
+};
+
+local pb_merge(fnums: [int], idxs: [int], lo: int, mid: int, hi: int) -> [int] {
+  tmp = loop {
+    initial i = lo;
+    initial j = mid;
+    initial .t: [int] = [];
+    while i < mid || j < hi;
+    tl = i < mid && (j >= hi || pb_get(fnums, pb_get(idxs, i, 0), 0) <= pb_get(fnums, pb_get(idxs, j, 0), 0));
+    t' = t.push(pb_get(idxs, if tl then i else j, 0));
+    i' = if tl then i + 1 else i;
+    j' = if tl then j else j + 1;
+  }.t;
+  loop k {
+    initial .out = idxs;
+    while k < tmp.len();
+    out' = pb_set(out, lo + k, pb_get(tmp, k, 0));
+  }.out
+}
+
+local pb_sort(fnums: [int], n: int) -> [int] = loop {
+  initial width = 1;
+  initial .cur = for i in 0..<n { i };
+  while width < n;
+  cur' = loop {
+    initial lo = 0;
+    initial .arr = cur;
+    while lo < n;
+    mid = if lo + width < n then lo + width else n;
+    hi = if lo + width * 2 < n then lo + width * 2 else n;
+    arr' = if mid < hi then pb_merge(fnums, arr, lo, mid, hi) else arr;
+    lo' = lo + width * 2;
+  }.arr;
+  width' = width * 2;
+}.cur;
+
+/// Re-encodes all fields of [fl] stably sorted in ascending `field_num` order into compact `1 B/byte`
+/// `Bytes`.
+pbwb_encode_canonical(fl: PbwbFieldList) -> Bytes | PbwbEncErr {
+  order = pb_sort(fl.fnums, fl.count);
+  lp = loop k {
+    initial .chunks: [Bytes] = [];
+    initial .err: PbErr = #ok;
+    while k < fl.count && err == #ok;
+    idx = pb_get(order, k, 0);
+    fnum = pb_get(fl.fnums, idx, 0);
+    wt = pb_get(fl.wtypes, idx, 0);
+    iv = pb_get(fl.ivals, idx, 0);
+    ro = pb_get(fl.raw_offs, idx, 0);
+    rl = pb_get(fl.raw_lens, idx, 0);
+    res: Bytes | PbwbEncErr = match wt {
+      0 -> pbwb_encode_varint_field(fnum, iv),
+      1 -> pbwb_encode_fixed64_field(fnum, iv),
+      5 -> pbwb_encode_fixed32_field(fnum, iv),
+      3 -> fl.raw_buf.slice(ro, ro + rl),
+      _ -> pbwb_encode_len_field(fnum, fl.raw_buf.slice(ro, ro + rl)),
+    };
+    (nxt, st_err) = match res {
+      #pbwInvalidTag -> (chunks, #badTag),
+      #pbwVarintOverflow -> (chunks, #ovf),
+      blk -> (chunks.push(blk), #ok),
+    };
+    err' = st_err;
+    chunks' = nxt;
+  };
+  match lp.err { #badTag -> #pbwInvalidTag, #ovf -> #pbwVarintOverflow, _ -> pbwb_join_bytes(lp.chunks) }
+}
+
+/// Strictly `O(N)` zero-alloc (`0 B` heap) tag + ZigZag scalar codec benchmark over [n] fields.
+pbwb_bench_small_varint_zero_alloc(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  tag = pbwb_make_tag(i mod 15 + 1, 0) else _ -> 0;
+  zz = pbwb_zigzag_decode(pbwb_zigzag_encode(i - n div 2));
+  acc' = acc + bitAnd(tag + zz, PBWB_C[#bMask]);
+}.acc;
+
+/// Builds an [n]-field `1 B/byte` `Bytes` wire message and decodes it in `O(N)` with `O(1)` `BytesSlice`.
+pbwb_bench_decode_linear(n: int) -> int {
+  msg = pbwb_join_bytes(
+    loop i {
+      initial .acc: [Bytes] = [];
+      while i < n;
+      acc' = acc.push(pbwb_encode_varint_field(i mod 15 + 1, i mod 256 * 17 + 1) else _ -> Bytes());
+    }.acc,
+  );
+  (pbwb_decode_message(msg, n + 16) else _ -> PbwbFieldList()).count + msg.len
+}
+
+/// Exercises the `1 B/byte` `Bytes` Protobuf wire codec self-check and returns `42` on pass.
+pbwb_self_check() -> int {
+  sub = pbwb_encode_varint_field(1, 150) else _ -> Bytes();
+  m0 = pbwb_encode_fixed32_field(99, 0x12345678) else _ -> Bytes();
+  m1 = pbwb_encode_packed_varints(3, [3, 270, 86942]) else _ -> Bytes();
+  m2 = pbwb_encode_sint_field(1, -42) else _ -> Bytes();
+  m3 = pbwb_encode_len_field(2, sub) else _ -> Bytes();
+  fl0 = pbwb_decode_message(pbwb_join_bytes([m0, m1, m2, m3]), 16) else _ -> PbwbFieldList();
+  cfl = pbwb_decode_message(pbwb_encode_canonical(fl0) else _ -> Bytes(), 16) else _ -> PbwbFieldList();
+  sub_dec = pbwb_decode_message(pbwb_field_bytes(cfl, 1) else _ -> Bytes(), 4) else _ -> PbwbFieldList();
+  vs = pbwb_decode_packed_varints(cfl.raw_buf, pb_get(cfl.raw_offs, 2, 0), pb_get(cfl.raw_lens, 2, 0))
+    else _ -> [];
+  ok = cfl.count == 4 && pb_get(cfl.fnums, 0, 0) == 1 && pb_get(cfl.fnums, 3, 0) == 99;
+  ok2 = pbwb_zigzag_decode(pb_get(cfl.ivals, 0, 0)) == -42
+    && sub_dec.count == 1
+    && pb_get(sub_dec.ivals, 0, 0) == 150;
+  if ok
+    && ok2
+    && vs.len() == 3
+    && pb_get(vs, 2, 0) == 86942
+    && pb_get(cfl.ivals, 3, 0) == 0x12345678 then 42 else 0
+}
+
+/// Runs the standalone `protobuf_bytes` self-check.
+main() -> int = pbwb_self_check();

@@ -147,22 +147,13 @@ chacha20_xor(key32: [int], counter: int, nonce12: [int], input: [int]) -> [int]
     || !aead_valid_octets(input) { #invalidKey } else if counter < 0
     || counter >= AEAD_C[#u32Mod]
     || counter + n_blocks > AEAD_C[#u32Mod] { #counterOverflow } else {
-    lp = loop b {
-      initial .out: [int] = [];
-      while b < n_blocks;
-      ks = chacha20_block(key32, counter + b, nonce12);
-      base = b * 64;
-      rem = n - base;
-      take = if rem < 64 { rem } else { 64 };
-      out' = loop j {
-        initial .acc = out;
-        while j < take;
-        kb = ks[j] else #outOfBounds -> 0;
-        ib = bitAnd(input[base + j] else #outOfBounds -> 0, 255);
-        acc' = acc.push(bitXor(kb, ib));
-      }.acc;
-    };
-    lp.out
+    blocks = for b in 0..<n_blocks { chacha20_block(key32, counter + b, nonce12) };
+    for i in 0..<n {
+      ks: [int] = blocks[i div 64] else #outOfBounds -> [];
+      kb = ks[bitAnd(i, 63)] else #outOfBounds -> 0;
+      ib = bitAnd(input[i] else #outOfBounds -> 0, 255);
+      bitXor(kb, ib)
+    }
   }
 }
 

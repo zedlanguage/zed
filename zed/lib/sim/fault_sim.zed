@@ -128,7 +128,7 @@ fault_sim_new(seed: int, mask: int, ppm: int) -> FaultSim = FaultSim(
   events: [],
 );
 
-/// Runs one deterministic WAL write step on [sim], injecting faults according to [sim.mask]/[sim.ppm].
+/// Runs one deterministic WAL write step on [sim], injecting faults according to `sim.mask`/`sim.ppm`.
 ///
 /// ## Params
 /// - [sim]: Active [FaultSim].
