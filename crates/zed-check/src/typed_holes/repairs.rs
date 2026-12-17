@@ -180,6 +180,77 @@ pub(super) fn span_editable(span: Span, source: Option<&str>) -> bool {
     }
 }
 
+pub(super) fn push_collection_expr_roots(
+    expr: &zed_syntax::ast::Expr,
+    owner: Option<zed_intern::SymId>,
+    expr_stack: &mut Vec<(zed_syntax::ast::ExprId, Option<zed_intern::SymId>)>,
+) {
+    use zed_syntax::ast::{DisplayExpr, Expr, StringPart};
+    match expr {
+        Expr::Without { base, args, .. } => {
+            if let Some(al) = args {
+                for a in al.iter().rev() {
+                    if let Some(v) = a.value {
+                        expr_stack.push((v, owner));
+                    }
+                }
+            }
+            expr_stack.push((*base, owner));
+        }
+        Expr::Tuple(xs)
+        | Expr::Array(xs)
+        | Expr::ParBool { operands: xs, .. }
+        | Expr::Display(DisplayExpr::Set(xs)) => {
+            for &x in xs.iter().rev() {
+                expr_stack.push((x, owner));
+            }
+        }
+        Expr::Record(fs) => {
+            for f in fs.iter().rev() {
+                if let Some(v) = f.value {
+                    expr_stack.push((v, owner));
+                }
+            }
+        }
+        Expr::Display(DisplayExpr::Map(ps)) => {
+            for &(k, v) in ps.iter().rev() {
+                expr_stack.push((v, owner));
+                expr_stack.push((k, owner));
+            }
+        }
+        Expr::With { base, updates } => {
+            for u in updates.iter().rev() {
+                expr_stack.push((u.value, owner));
+            }
+            expr_stack.push((*base, owner));
+        }
+        Expr::StringInterp { parts, .. } => {
+            for p in parts.iter().rev() {
+                if let StringPart::Hole(h) = p {
+                    expr_stack.push((*h, owner));
+                }
+            }
+        }
+        Expr::Remap(r) => {
+            if let Some(red) = r.reducer {
+                expr_stack.push((red, owner));
+            }
+            expr_stack.push((r.out_val, owner));
+            for k in r.out_keys.iter().rev() {
+                expr_stack.push((k.expr, owner));
+            }
+            expr_stack.push((r.source, owner));
+        }
+        Expr::Else { expr: base, arms } => {
+            for a in arms.iter().rev() {
+                expr_stack.push((a.body, owner));
+            }
+            expr_stack.push((*base, owner));
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod cov_tests {
     use crate::CheckInputs;

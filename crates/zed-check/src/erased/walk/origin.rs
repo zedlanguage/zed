@@ -293,22 +293,17 @@ fn step_expr_origin(
 ) -> CallableOrigin {
     match expr {
         Expr::Name(sym) => state.callable_origin_of_name(*sym),
-        Expr::This => {
+        Expr::This
             if state
                 .this_struct
-                .is_some_and(|d| state.index.arrow_struct_decls.contains(&d))
-            {
-                CallableOrigin::UnknownFn
-            } else {
-                CallableOrigin::UnknownParam
-            }
+                .is_some_and(|d| state.index.arrow_struct_decls.contains(&d)) =>
+        {
+            CallableOrigin::UnknownFn
         }
+        Expr::This => CallableOrigin::UnknownParam,
+        Expr::Lambda { .. } if state.index.impure_exprs.contains(&eid) => CallableOrigin::Impure,
         Expr::Lambda { .. } => {
-            if state.index.impure_exprs.contains(&eid) {
-                CallableOrigin::Impure
-            } else {
-                captured_vars_origin(state, state.index.expr_captured_vars.get(&eid))
-            }
+            captured_vars_origin(state, state.index.expr_captured_vars.get(&eid))
         }
         Expr::If { .. } | Expr::Match { .. } | Expr::Else { .. } | Expr::For { .. } => {
             step_branch_origin(state, expr, kids)

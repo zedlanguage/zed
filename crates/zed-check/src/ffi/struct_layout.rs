@@ -118,11 +118,11 @@ impl StructLayoutCursor {
             detail: format!("bit-field offset overflow on {ctx}"),
         };
         let unit_bits = unit_bytes.checked_mul(8).ok_or_else(ovf)?;
-        let align_bits = eff_align.checked_mul(8).ok_or_else(ovf)?;
+        let align_bits = eff_align.max(1).checked_mul(8).ok_or_else(ovf)?;
         let w = u64::from(bit_w);
         let start_bit = if self.pack.is_some() {
             self.cur_bit
-        } else if (self.cur_bit % align_bits) + w > unit_bits {
+        } else if (self.cur_bit % align_bits).checked_add(w).ok_or_else(ovf)? > unit_bits {
             align_up_checked(self.cur_bit, align_bits).ok_or_else(ovf)?
         } else {
             self.cur_bit
@@ -440,7 +440,7 @@ fn compute_field_offset(
                     ),
                 });
             }
-            if req % eff_align != 0 {
+            if eff_align > 1 && req % eff_align != 0 {
                 return Err(FfiViolation::AlignmentMismatch {
                     span: field.span,
                     detail: format!(

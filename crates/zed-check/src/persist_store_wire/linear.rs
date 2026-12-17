@@ -145,145 +145,30 @@ fn dispatch_step(ctx: &LinearCtx<'_>, w: &mut Walker, step: LinStep) {
             sspan,
             single_name,
         } => {
-            if let Some(sp) = w.vals.pop().flatten() {
-                if single_name
-                    && let Some(sym) = sym
-                    && let Some(def_id) = ctx.find_stmt_def(sym, sspan)
-                {
-                    w.state.insert(def_id, TxnState::Live(sp));
-                    if let Some(locals) = w.block_locals.last_mut() {
-                        locals.push(def_id);
-                    }
-                } else {
-                    w.diags.push(unconsumed_diag(
-                        sp,
-                        "linear `StoreTxn` cannot be discarded; call `store_commit` or `store_rollback`",
-                    ));
-                }
-            }
+            step_bind_block(ctx, w, sym, sspan, single_name);
         }
-        LinStep::BindLoopInit { sym, sspan } => {
-            if let Some(sp) = w.vals.pop().flatten()
-                && let Some(sym) = sym
-                && let Some(def_id) = ctx.find_stmt_def(sym, sspan)
-            {
-                w.state.insert(def_id, TxnState::Live(sp));
-                if let Some(lf) = w.loop_frames.last_mut() {
-                    lf.init_txns.push(def_id);
-                }
-            }
-        }
+        LinStep::BindLoopInit { sym, sspan } => step_bind_loop_init(ctx, w, sym, sspan),
         LinStep::BindLoopStmt {
             sym,
             sspan,
             single_name,
             is_primed,
         } => {
-            if let Some(sp) = w.vals.pop().flatten()
-                && !is_primed
-            {
-                if single_name
-                    && let Some(sym) = sym
-                    && let Some(def_id) = ctx.find_stmt_def(sym, sspan)
-                {
-                    w.state.insert(def_id, TxnState::Live(sp));
-                } else {
-                    w.diags.push(unconsumed_diag(
-                        sp,
-                        "linear `StoreTxn` leaked inside loop iteration",
-                    ));
-                }
-            }
+            step_bind_loop_stmt(ctx, w, sym, sspan, single_name, is_primed);
         }
-        LinStep::CloseBlock => {
-            if let Some(locals) = w.block_locals.pop() {
-                for d in locals {
-                    if let Some(TxnState::Live(sp)) = w.state.remove(&d) {
-                        w.diags.push(unconsumed_diag(
-                            sp,
-                            "linear `StoreTxn` leaves scope unconsumed (`mustConsume(by: [commit, rollback])`)",
-                        ));
-                    }
-                }
-            }
-        }
+        LinStep::CloseBlock => step_close_block(w),
         LinStep::IfAfterCond {
             then_br,
             else_br,
             span,
         } => {
-            if let Some(sp) = w.vals.pop().flatten() {
-                w.diags.push(unconsumed_diag(
-                    sp,
-                    "unconsumed `StoreTxn` inside `if` condition",
-                ));
-            }
-            w.branch_frames.push(BranchFrame {
-                orig: w.state.clone(),
-                then_state: None,
-                then_prod: None,
-                else_br,
-                span,
-            });
-            w.work.push(LinStep::IfAfterThen);
-            w.work.push(LinStep::Eval(then_br));
+            step_if_after_cond(w, then_br, else_br, span);
         }
-        LinStep::IfAfterThen => {
-            if let Some(frame) = w.branch_frames.last_mut() {
-                frame.then_prod = w.vals.pop().flatten();
-                frame.then_state = Some(std::mem::replace(&mut w.state, frame.orig.clone()));
-                let else_br = frame.else_br;
-                w.work.push(LinStep::IfFinish);
-                if let Some(eb) = else_br {
-                    w.work.push(LinStep::Eval(eb));
-                } else {
-                    w.work.push(LinStep::PushVal(None));
-                }
-            }
-        }
+        LinStep::IfAfterThen => step_if_after_then(w),
         LinStep::IfFinish => finish_if_branches(w),
-        LinStep::MatchAfterScrutinee { arms, span } => {
-            if let Some(sp) = w.vals.pop().flatten() {
-                w.diags.push(unconsumed_diag(
-                    sp,
-                    "unconsumed `StoreTxn` in `match` scrutinee",
-                ));
-            }
-            if arms.is_empty() {
-                w.vals.push(None);
-                return;
-            }
-            let first = arms[0];
-            let mut remaining: Vec<ExprId> = arms[1..].iter().copied().rev().collect();
-            remaining.shrink_to_fit();
-            w.match_frames.push(MatchFrame {
-                orig: w.state.clone(),
-                arm_states: Vec::with_capacity(arms.len()),
-                produced: None,
-                remaining,
-                span,
-            });
-            w.work.push(LinStep::MatchAfterArm);
-            w.work.push(LinStep::Eval(first));
-        }
+        LinStep::MatchAfterScrutinee { arms, span } => step_match_after_scrutinee(w, arms, span),
         LinStep::MatchAfterArm => finish_match_arm(w),
-        LinStep::ElseAfterInner { arms } => {
-            let produced = w.vals.pop().flatten();
-            if arms.is_empty() {
-                w.vals.push(produced);
-                return;
-            }
-            let first = arms[0];
-            let remaining: Vec<ExprId> = arms[1..].iter().copied().rev().collect();
-            let saved = w.state.clone();
-            w.else_frames.push(ElseFrame {
-                saved,
-                produced,
-                remaining,
-            });
-            w.work.push(LinStep::ElseAfterArm);
-            w.work.push(LinStep::Eval(first));
-        }
+        LinStep::ElseAfterInner { arms } => step_else_after_inner(w, arms),
         LinStep::ElseAfterArm => finish_else_expr(w),
         LinStep::LambdaFinish => {
             let _ = w.vals.pop();
@@ -295,6 +180,159 @@ fn dispatch_step(ctx: &LinearCtx<'_>, w: &mut Walker, step: LinStep) {
         }
         LinStep::LoopFinish => finish_loop_body(w),
     }
+}
+
+fn step_bind_block(
+    ctx: &LinearCtx<'_>,
+    w: &mut Walker,
+    sym: Option<SymId>,
+    sspan: Span,
+    single_name: bool,
+) {
+    let Some(sp) = w.vals.pop().flatten() else {
+        return;
+    };
+    if single_name
+        && let Some(sym) = sym
+        && let Some(def_id) = ctx.find_stmt_def(sym, sspan)
+    {
+        w.state.insert(def_id, TxnState::Live(sp));
+        if let Some(locals) = w.block_locals.last_mut() {
+            locals.push(def_id);
+        }
+    } else {
+        w.diags.push(unconsumed_diag(
+            sp,
+            "linear `StoreTxn` cannot be discarded; call `store_commit` or `store_rollback`",
+        ));
+    }
+}
+
+fn step_bind_loop_init(ctx: &LinearCtx<'_>, w: &mut Walker, sym: Option<SymId>, sspan: Span) {
+    if let Some(sp) = w.vals.pop().flatten()
+        && let Some(sym) = sym
+        && let Some(def_id) = ctx.find_stmt_def(sym, sspan)
+    {
+        w.state.insert(def_id, TxnState::Live(sp));
+        if let Some(lf) = w.loop_frames.last_mut() {
+            lf.init_txns.push(def_id);
+        }
+    }
+}
+
+fn step_bind_loop_stmt(
+    ctx: &LinearCtx<'_>,
+    w: &mut Walker,
+    sym: Option<SymId>,
+    sspan: Span,
+    single_name: bool,
+    is_primed: bool,
+) {
+    let Some(sp) = w.vals.pop().flatten() else {
+        return;
+    };
+    if is_primed {
+        return;
+    }
+    if single_name
+        && let Some(sym) = sym
+        && let Some(def_id) = ctx.find_stmt_def(sym, sspan)
+    {
+        w.state.insert(def_id, TxnState::Live(sp));
+    } else {
+        w.diags.push(unconsumed_diag(
+            sp,
+            "linear `StoreTxn` leaked inside loop iteration",
+        ));
+    }
+}
+
+fn step_close_block(w: &mut Walker) {
+    if let Some(locals) = w.block_locals.pop() {
+        for d in locals {
+            if let Some(TxnState::Live(sp)) = w.state.remove(&d) {
+                w.diags.push(unconsumed_diag(
+                    sp,
+                    "linear `StoreTxn` leaves scope unconsumed (`mustConsume(by: [commit, rollback])`)",
+                ));
+            }
+        }
+    }
+}
+
+fn step_if_after_cond(w: &mut Walker, then_br: ExprId, else_br: Option<ExprId>, span: Span) {
+    if let Some(sp) = w.vals.pop().flatten() {
+        w.diags.push(unconsumed_diag(
+            sp,
+            "unconsumed `StoreTxn` inside `if` condition",
+        ));
+    }
+    w.branch_frames.push(BranchFrame {
+        orig: w.state.clone(),
+        then_state: None,
+        then_prod: None,
+        else_br,
+        span,
+    });
+    w.work.push(LinStep::IfAfterThen);
+    w.work.push(LinStep::Eval(then_br));
+}
+
+fn step_if_after_then(w: &mut Walker) {
+    if let Some(frame) = w.branch_frames.last_mut() {
+        frame.then_prod = w.vals.pop().flatten();
+        frame.then_state = Some(std::mem::replace(&mut w.state, frame.orig.clone()));
+        let else_br = frame.else_br;
+        w.work.push(LinStep::IfFinish);
+        if let Some(eb) = else_br {
+            w.work.push(LinStep::Eval(eb));
+        } else {
+            w.work.push(LinStep::PushVal(None));
+        }
+    }
+}
+
+fn step_match_after_scrutinee(w: &mut Walker, arms: Vec<ExprId>, span: Span) {
+    if let Some(sp) = w.vals.pop().flatten() {
+        w.diags.push(unconsumed_diag(
+            sp,
+            "unconsumed `StoreTxn` in `match` scrutinee",
+        ));
+    }
+    if arms.is_empty() {
+        w.vals.push(None);
+        return;
+    }
+    let first = arms[0];
+    let mut remaining: Vec<ExprId> = arms[1..].iter().copied().rev().collect();
+    remaining.shrink_to_fit();
+    w.match_frames.push(MatchFrame {
+        orig: w.state.clone(),
+        arm_states: Vec::with_capacity(arms.len()),
+        produced: None,
+        remaining,
+        span,
+    });
+    w.work.push(LinStep::MatchAfterArm);
+    w.work.push(LinStep::Eval(first));
+}
+
+fn step_else_after_inner(w: &mut Walker, arms: Vec<ExprId>) {
+    let produced = w.vals.pop().flatten();
+    if arms.is_empty() {
+        w.vals.push(produced);
+        return;
+    }
+    let first = arms[0];
+    let remaining: Vec<ExprId> = arms[1..].iter().copied().rev().collect();
+    let saved = w.state.clone();
+    w.else_frames.push(ElseFrame {
+        saved,
+        produced,
+        remaining,
+    });
+    w.work.push(LinStep::ElseAfterArm);
+    w.work.push(LinStep::Eval(first));
 }
 
 fn eval_expr_step(ctx: &LinearCtx<'_>, w: &mut Walker, eid: ExprId) {

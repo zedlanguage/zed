@@ -264,7 +264,7 @@ fn resolve_ast_normal_offset(
                 });
                 return None;
             }
-            if req % eff_al != 0 {
+            if eff_al > 1 && req % eff_al != 0 {
                 violations.push(FfiViolation::AlignmentMismatch {
                     span: meta.span,
                     detail: format!(

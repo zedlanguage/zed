@@ -151,33 +151,49 @@ fn collect_grammar_unions(
     candidate_unions: &[(DeclId, SymId, Vec<SymId>, Span)],
     out: &mut Vec<RawGrammarDecl>,
 ) {
-    if grammar_names.is_empty() {
+    if grammar_names.is_empty() || candidate_unions.is_empty() {
         return;
     }
-    let mut changed = true;
-    let mut added = vec![false; candidate_unions.len()];
-    while changed {
-        changed = false;
-        for (idx, (decl_id, name, arms, span)) in candidate_unions.iter().enumerate() {
-            if added[idx] || !arms.iter().all(|a| grammar_names.contains(a)) {
-                continue;
+    let mut missing = vec![0usize; candidate_unions.len()];
+    let mut waiters: FastHashMap<SymId, Vec<usize>> = FastHashMap::default();
+    let mut ready = std::collections::VecDeque::new();
+    for (idx, (_, _, arms, _)) in candidate_unions.iter().enumerate() {
+        let mut rem = 0usize;
+        for &arm in arms {
+            if !grammar_names.contains(&arm) {
+                rem += 1;
+                waiters.entry(arm).or_default().push(idx);
             }
-            added[idx] = true;
-            grammar_names.insert(*name);
-            let tname = inputs.interner.resolve(*name).unwrap_or("");
-            let arm_strs: Vec<&str> = arms
-                .iter()
-                .map(|a| inputs.interner.resolve(*a).unwrap_or(""))
-                .collect();
-            let mut line = String::new();
-            let _ = write!(line, "type {tname} = {};", arm_strs.join(" | "));
-            out.push(RawGrammarDecl {
-                name: *name,
-                def_id: inputs.resolved.decl_def(*decl_id),
-                src_line: line,
-                span: *span,
-            });
-            changed = true;
+        }
+        missing[idx] = rem;
+        if rem == 0 {
+            ready.push_back(idx);
+        }
+    }
+    while let Some(idx) = ready.pop_front() {
+        let (decl_id, name, arms, span) = &candidate_unions[idx];
+        let tname = inputs.interner.resolve(*name).unwrap_or("");
+        let arm_strs: Vec<&str> = arms
+            .iter()
+            .map(|a| inputs.interner.resolve(*a).unwrap_or(""))
+            .collect();
+        let mut line = String::new();
+        let _ = write!(line, "type {tname} = {};", arm_strs.join(" | "));
+        out.push(RawGrammarDecl {
+            name: *name,
+            def_id: inputs.resolved.decl_def(*decl_id),
+            src_line: line,
+            span: *span,
+        });
+        if grammar_names.insert(*name)
+            && let Some(deps) = waiters.remove(name)
+        {
+            for dep in deps {
+                missing[dep] = missing[dep].saturating_sub(1);
+                if missing[dep] == 0 {
+                    ready.push_back(dep);
+                }
+            }
         }
     }
 }

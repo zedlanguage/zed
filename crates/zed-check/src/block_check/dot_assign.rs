@@ -292,3 +292,58 @@ pub(super) fn stmt_exposes_for_prepass(
         _ => false,
     }
 }
+
+pub(super) fn scan_indexed_def_decl(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    did: DeclId,
+    local: bool,
+    name: SymId,
+    dspan: Span,
+    scan: &mut super::analyze::BlockScan,
+) {
+    let is_local = if super::dot_assign_active(inputs.ast) {
+        !inputs
+            .ast
+            .decl_dot_meta(did)
+            .is_some_and(|m| m.target_exposed(0))
+    } else {
+        local
+    };
+    if is_local {
+        scan.has_local_bind = true;
+    } else {
+        scan.exposed.push((
+            name,
+            dspan,
+            super::analyze::lookup_local_binding_type(env, name, dspan),
+            true,
+        ));
+    }
+}
+
+pub(super) fn scan_push_decl(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    did: DeclId,
+    target_first: Option<SymId>,
+    dspan: Span,
+    scan: &mut super::analyze::BlockScan,
+) {
+    if super::dot_assign_active(inputs.ast) {
+        match inputs.ast.decl_ack_target(did) {
+            Some((sym, true)) => {
+                scan.exposed.push((
+                    sym,
+                    dspan,
+                    super::analyze::lookup_local_binding_type(env, sym, dspan),
+                    true,
+                ));
+            }
+            Some((_, false)) => scan.has_local_bind = true,
+            None => {}
+        }
+    }
+    scan.has_loop_or_stream_effect |= target_first
+        .is_some_and(|s| zed_syntax::ast::primed_base_name(inputs.interner, s).is_some());
+}

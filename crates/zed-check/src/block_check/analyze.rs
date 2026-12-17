@@ -352,40 +352,17 @@ fn scan_decl_stmt(
             }
         }
         Some(Decl::IndexedDef { local, name, .. }) => {
-            let is_local = if super::dot_assign_active(inputs.ast) {
-                !inputs
-                    .ast
-                    .decl_dot_meta(did)
-                    .is_some_and(|m| m.target_exposed(0))
-            } else {
-                *local
-            };
-            if is_local {
-                scan.has_local_bind = true;
-            } else {
-                let ty = lookup_local_binding_type(env, *name, dspan);
-                scan.exposed.push((*name, dspan, ty, true));
-            }
+            super::dot_assign::scan_indexed_def_decl(env, inputs, did, *local, *name, dspan, scan);
         }
         Some(Decl::Push { target, .. }) => {
-            if super::dot_assign_active(inputs.ast) {
-                match inputs.ast.decl_ack_target(did) {
-                    Some((sym, true)) => {
-                        scan.exposed.push((
-                            sym,
-                            dspan,
-                            lookup_local_binding_type(env, sym, dspan),
-                            true,
-                        ));
-                    }
-                    Some((_, false)) => scan.has_local_bind = true,
-                    None => {}
-                }
-            }
-            scan.has_loop_or_stream_effect |= target
-                .path
-                .first()
-                .is_some_and(|&s| primed_base_name(inputs.interner, s).is_some());
+            super::dot_assign::scan_push_decl(
+                env,
+                inputs,
+                did,
+                target.path.first().copied(),
+                dspan,
+                scan,
+            );
         }
         _ => {}
     }
@@ -444,7 +421,7 @@ fn scan_bind_targets(
     }
 }
 
-fn lookup_local_binding_type(env: &TypeEnv, sym: SymId, span: Span) -> TypeId {
+pub(super) fn lookup_local_binding_type(env: &TypeEnv, sym: SymId, span: Span) -> TypeId {
     let def_id = match env.binder_def(sym, span) {
         Some(d) => Some(d),
         None => env.lookup_scope_sym(sym),
