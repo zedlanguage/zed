@@ -1,5 +1,6 @@
 //! General small leaf-function ZIR inliner (`Wave O15`, `0` `unsafe`).
-//! Inlines tiny leaf helpers into call sites during `prepare_module_for_codegen`.
+//! Inlines leaf helpers during `prepare_module_for_codegen` using a per-caller,
+//! loop-depth-aware hotness budget rather than a flat module-wide cliff.
 
 #![forbid(unsafe_code)]
 
@@ -7,7 +8,7 @@ use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
     AliasClass, ApplyTarget, ElseArm, FuncId, IdSpan, Node, NodeId, NodeKind, PrimOp, Region,
-    RegionId, ValueDef, ValueId, ValueOrigin, ZirModule,
+    RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule,
 };
 
 #[path = "leaf_inline_restitute.rs"]
@@ -17,109 +18,137 @@ use self::leaf_inline_restitute::{
     apply_subst_in_regions, breaks_call_restitution_with_subst, collect_region_gamma_guard_sources,
     resolve_subst,
 };
-const LARGE_MODULE_INLINE_CAP: usize = 64;
-const LARGE_MODULE_NODE_CAP: usize = 2048;
-const LARGE_MODULE_LEAF_NODE_CAP: usize = 10;
-const MAX_INLINE_NODES: usize = 24;
+
+const MAX_HOT_LOOP_LEAF_NODES: usize = 40;
+const MAX_COLD_LEAF_NODES: usize = 24;
+const LARGE_CALLER_NODE_CAP: usize = 256;
+const LARGE_CALLER_COLD_LEAF_CAP: usize = 10;
 const MAX_INLINE_REGIONS: usize = 8;
 const MAX_INLINE_NODES_PER_CALLER: usize = 256;
 const MAX_INLINES_PER_MODULE: usize = 512;
 
-/// Returns `true` when `zir` contains at least one eligible direct call to a
+struct InlineSiteCtx<'a> {
+    caller_fid: FuncId,
+    rid: RegionId,
+    site_cap: usize,
+    eligible: &'a FastHashMap<FuncId, usize>,
+}
+
+/// Returns `true` when `zir` contains at least one eligible direct leaf call
+/// within its call site's loop-depth-aware node cap.
 #[must_use]
 pub(crate) fn has_eligible_leaf_calls(zir: &ZirModule) -> bool {
     let eligible = collect_eligible_leaves(zir);
-    !eligible.is_empty()
-        && zir.nodes.iter_enumerated().any(|(_, n)| {
-            matches!(
-                n.kind,
-                NodeKind::Apply { target: ApplyTarget::Direct(f) } if eligible.contains_key(&f)
-            )
+    if eligible.is_empty() {
+        return false;
+    }
+    zir.funcs.iter_enumerated().any(|(_, fdef)| {
+        let (regs, caller_nodes) = collect_func_regions_with_depth(zir, fdef.body);
+        regs.into_iter().any(|(rid, depth)| {
+            let cap = call_site_node_cap(depth, caller_nodes);
+            zir.regions.get(rid).is_some_and(|reg| {
+                reg.nodes.iter().any(|&nid| {
+                    matches!(
+                        zir.nodes.get(nid).map(|n| n.kind),
+                        Some(NodeKind::Apply { target: ApplyTarget::Direct(f) })
+                            if eligible.get(&f).is_some_and(|&c| c <= cap)
+                    )
+                })
+            })
         })
+    })
 }
 
-/// Inlines eligible small straight-line leaf calls in place across `zir`,
+/// Inlines eligible leaf calls in place across `zir`, prioritizing call sites
+/// nested inside `Theta` loops regardless of cold function count elsewhere.
 pub(crate) fn inline_small_leaf_calls(zir: &mut ZirModule) -> usize {
     let eligible = collect_eligible_leaves(zir);
     if eligible.is_empty() {
         return 0;
     }
-    let func_bodies: Vec<(FuncId, RegionId)> = zir
+    let mut callers: Vec<(FuncId, RegionId, bool)> = zir
         .funcs
         .iter_enumerated()
-        .map(|(fid, fdef)| (fid, fdef.body))
+        .map(|(f, d)| {
+            let has_loop = collect_func_regions_with_depth(zir, d.body)
+                .0
+                .iter()
+                .any(|&(_, l)| l > 0);
+            (f, d.body, has_loop)
+        })
         .collect();
+    callers.sort_by_key(|c| !c.2);
+
     let mut total_inlined = 0usize;
-    for (caller_fid, body_rid) in func_bodies {
-        let mut caller_budget = MAX_INLINE_NODES_PER_CALLER;
-        let mut subst: FastHashMap<ValueId, ValueId> = FastHashMap::default();
-        for rid in collect_func_regions(zir, body_rid) {
-            if total_inlined >= MAX_INLINES_PER_MODULE || caller_budget == 0 {
+    for (caller_fid, body_rid, _) in callers {
+        if total_inlined >= MAX_INLINES_PER_MODULE {
+            break;
+        }
+        let mut budget = MAX_INLINE_NODES_PER_CALLER;
+        let mut subst = FastHashMap::default();
+        let (mut regs, caller_nodes) = collect_func_regions_with_depth(zir, body_rid);
+        regs.sort_by_key(|&(_, d)| std::cmp::Reverse(d));
+        for (rid, depth) in regs {
+            if total_inlined >= MAX_INLINES_PER_MODULE || budget == 0 {
                 break;
             }
-            inline_region_calls(
-                zir,
+            let site = InlineSiteCtx {
                 caller_fid,
                 rid,
-                &eligible,
-                &mut caller_budget,
-                &mut total_inlined,
-                &mut subst,
-            );
+                site_cap: call_site_node_cap(depth, caller_nodes),
+                eligible: &eligible,
+            };
+            inline_region_calls(zir, &site, &mut budget, &mut total_inlined, &mut subst);
         }
         if !subst.is_empty() {
-            let all_regs = collect_func_regions(zir, body_rid);
-            apply_subst_in_regions(zir, &all_regs, &subst);
+            let (all, _) = collect_func_regions_with_depth(zir, body_rid);
+            let rids: Vec<RegionId> = all.into_iter().map(|(r, _)| r).collect();
+            apply_subst_in_regions(zir, &rids, &subst);
         }
     }
     if total_inlined > 0 {
         zir.ddg_ranks.clear();
-        for fact in &mut zir.edge_facts {
-            fact.alias = AliasClass::Unknown;
-        }
+        zir.edge_facts
+            .iter_mut()
+            .for_each(|f| f.alias = AliasClass::Unknown);
     }
     total_inlined
+}
+
+const fn call_site_node_cap(depth: u32, caller_nodes: usize) -> usize {
+    match (depth > 0, caller_nodes > LARGE_CALLER_NODE_CAP) {
+        (true, _) => MAX_HOT_LOOP_LEAF_NODES,
+        (false, true) => LARGE_CALLER_COLD_LEAF_CAP,
+        (false, false) => MAX_COLD_LEAF_NODES,
+    }
 }
 
 fn collect_eligible_leaves(zir: &ZirModule) -> FastHashMap<FuncId, usize> {
     if !zir.keypaths.is_empty() || !zir.remaps.is_empty() {
         return FastHashMap::default();
     }
-    let is_large =
-        zir.funcs.len() > LARGE_MODULE_INLINE_CAP || zir.nodes.len() > LARGE_MODULE_NODE_CAP;
-    let node_cap = if is_large {
-        LARGE_MODULE_LEAF_NODE_CAP
-    } else {
-        MAX_INLINE_NODES
-    };
     let mut blocked: FastHashSet<FuncId> = FastHashSet::default();
-    blocked.extend(zir.memoized_funcs.iter().copied());
-    blocked.extend(zir.cryptosafe_funcs.iter().copied());
+    blocked.extend(
+        zir.memoized_funcs
+            .iter()
+            .chain(&zir.cryptosafe_funcs)
+            .copied(),
+    );
     blocked.extend(zir.intrinsics.iter().map(|t| t.func));
     blocked.extend(zir.foreign_imports.iter().map(|f| f.func));
-    for e in &zir.c_exports {
-        blocked.insert(e.func);
-    }
-    for t in &zir.linalg_tags {
-        blocked.insert(t.func);
-    }
-    for a in &zir.ad_sites {
-        blocked.insert(a.func);
-    }
-    for tv in &zir.tier_variants {
-        blocked.insert(tv.base_func);
-        blocked.insert(tv.variant_func);
-    }
-    let mut out = FastHashMap::default();
-    for (fid, fdef) in zir.funcs.iter_enumerated() {
-        if !blocked.contains(&fid)
-            && let Some(node_count) = measure_leaf_body(zir, fdef.body)
-            && node_count <= node_cap
-        {
-            out.insert(fid, node_count);
-        }
-    }
-    out
+    blocked.extend(zir.c_exports.iter().map(|e| e.func));
+    blocked.extend(zir.linalg_tags.iter().map(|t| t.func));
+    blocked.extend(zir.ad_sites.iter().map(|a| a.func));
+    blocked.extend(
+        zir.tier_variants
+            .iter()
+            .flat_map(|t| [t.base_func, t.variant_func]),
+    );
+    zir.funcs
+        .iter_enumerated()
+        .filter(|(fid, _)| !blocked.contains(fid))
+        .filter_map(|(fid, fdef)| Some((fid, measure_leaf_body(zir, fdef.body)?)))
+        .collect()
 }
 
 fn measure_leaf_body(zir: &ZirModule, root: RegionId) -> Option<usize> {
@@ -127,24 +156,23 @@ fn measure_leaf_body(zir: &ZirModule, root: RegionId) -> Option<usize> {
         return None;
     }
     let mut stack = vec![root];
-    let (mut regions_seen, mut nodes_seen) = (0usize, 0usize);
+    let (mut regs, mut nodes) = (0usize, 0usize);
     while let Some(rid) = stack.pop() {
         let reg = zir.regions.get(rid)?;
-        regions_seen += 1;
-        if regions_seen > MAX_INLINE_REGIONS {
+        regs += 1;
+        if regs > MAX_INLINE_REGIONS {
             return None;
         }
         for &nid in &reg.nodes {
-            let node = zir.nodes.get(nid)?;
-            nodes_seen += 1;
-            if nodes_seen > MAX_INLINE_NODES {
+            nodes += 1;
+            if nodes > MAX_HOT_LOOP_LEAF_NODES {
                 return None;
             }
-            match node.kind {
+            match zir.nodes.get(nid)?.kind {
                 NodeKind::Const(_) => {}
                 NodeKind::Prim(op) if is_inlineable_prim(op) => {}
                 NodeKind::Gamma { branches } => {
-                    stack.extend_from_slice(zir.gamma_branches(branches)?);
+                    stack.extend_from_slice(zir.gamma_branches(branches)?)
                 }
                 NodeKind::ElseHandle {
                     body,
@@ -152,97 +180,95 @@ fn measure_leaf_body(zir: &ZirModule, root: RegionId) -> Option<usize> {
                     default_arm,
                 } => {
                     stack.push(body);
-                    for arm in zir.else_arms(arms)? {
-                        stack.push(arm.handler);
-                    }
-                    if let Some(def_rid) = default_arm {
-                        stack.push(def_rid);
-                    }
+                    stack.extend(zir.else_arms(arms)?.iter().map(|a| a.handler));
+                    stack.extend(default_arm);
                 }
                 _ => return None,
             }
         }
     }
-    Some(nodes_seen)
+    Some(nodes)
 }
 
 const fn is_inlineable_prim(op: PrimOp) -> bool {
+    use PrimOp as P;
     !matches!(
         op,
-        PrimOp::RtCompile
-            | PrimOp::StoreOp
-            | PrimOp::ParFold
-            | PrimOp::DbspApply
-            | PrimOp::BoxAllocZeroed
-            | PrimOp::WriteHoleSlot
-            | PrimOp::GrammarParse
-            | PrimOp::GrammarSerialize
-            | PrimOp::GrammarParseRecover
-            | PrimOp::TupleMake
-            | PrimOp::RecordMake
+        P::RtCompile
+            | P::StoreOp
+            | P::ParFold
+            | P::DbspApply
+            | P::BoxAllocZeroed
+            | P::WriteHoleSlot
+            | P::GrammarParse
+            | P::GrammarSerialize
+            | P::GrammarParseRecover
+            | P::TupleMake
+            | P::RecordMake
     )
 }
 
-fn collect_func_regions(zir: &ZirModule, root: RegionId) -> Vec<RegionId> {
-    let mut stack = vec![root];
+fn collect_func_regions_with_depth(
+    zir: &ZirModule,
+    root: RegionId,
+) -> (Vec<(RegionId, u32)>, usize) {
+    let mut stack = vec![(root, 0u32)];
     let mut visited = vec![false; zir.regions.len()];
-    let mut out = Vec::new();
-    while let Some(rid) = stack.pop() {
+    let (mut out, mut total, mut kids) = (Vec::new(), 0usize, Vec::new());
+    while let Some((rid, depth)) = stack.pop() {
         if visited.get(rid.index()).copied().unwrap_or(true) {
             continue;
         }
         visited[rid.index()] = true;
         if let Some(reg) = zir.regions.get(rid) {
-            out.push(rid);
+            total += reg.nodes.len();
+            out.push((rid, depth));
             for &nid in &reg.nodes {
                 if let Some(node) = zir.nodes.get(nid)
                     && !matches!(node.kind, NodeKind::ParBool { .. })
                 {
-                    crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
+                    let next = depth
+                        .saturating_add(u32::from(matches!(node.kind, NodeKind::Theta { .. })));
+                    kids.clear();
+                    crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut kids);
+                    stack.extend(kids.drain(..).map(|c| (c, next)));
                 }
             }
         }
     }
-    out
+    (out, total)
 }
 
 fn inline_region_calls(
     zir: &mut ZirModule,
-    caller_fid: FuncId,
-    rid: RegionId,
-    eligible: &FastHashMap<FuncId, usize>,
-    caller_budget: &mut usize,
+    site: &InlineSiteCtx<'_>,
+    budget: &mut usize,
     total_inlined: &mut usize,
     subst: &mut FastHashMap<ValueId, ValueId>,
 ) {
-    let old_nodes: Vec<NodeId> = zir
+    let old_nodes = zir
         .regions
-        .get(rid)
+        .get(site.rid)
         .map_or_else(Vec::new, |r| r.nodes.clone());
-    let gamma_sources = collect_region_gamma_guard_sources(zir, rid, &old_nodes);
+    let gamma_srcs = collect_region_gamma_guard_sources(zir, site.rid, &old_nodes);
     let mut new_nodes = Vec::with_capacity(old_nodes.len());
     let mut count = 0usize;
     for nid in old_nodes {
-        let Some(callee_fid) =
-            match_eligible_call(zir, caller_fid, rid, nid, eligible, &gamma_sources, subst)
+        let Some(callee) = match_eligible_call(zir, site, nid, &gamma_srcs, subst)
+            .filter(|c| *total_inlined < MAX_INLINES_PER_MODULE && site.eligible[c] <= *budget)
         else {
             new_nodes.push(nid);
             continue;
         };
-        let cost = eligible[&callee_fid];
-        if *total_inlined >= MAX_INLINES_PER_MODULE || cost > *caller_budget {
-            new_nodes.push(nid);
-            continue;
-        }
-        let spliced = splice_leaf_call(zir, rid, nid, callee_fid, subst);
-        new_nodes.extend(spliced);
+        let cost = site.eligible[&callee];
+        new_nodes.extend(splice_leaf_call(zir, site.rid, nid, callee, subst));
         new_nodes.push(nid);
-        *caller_budget = caller_budget.saturating_sub(cost.max(1));
+        *budget = budget.saturating_sub(cost.max(1));
         *total_inlined += 1;
         count += 1;
     }
     if count > 0
-        && let Some(reg) = zir.regions.get_mut(rid)
+        && let Some(reg) = zir.regions.get_mut(site.rid)
     {
         reg.nodes = new_nodes;
     }
@@ -250,40 +276,41 @@ fn inline_region_calls(
 
 fn match_eligible_call(
     zir: &ZirModule,
-    caller_fid: FuncId,
-    caller_rid: RegionId,
+    site: &InlineSiteCtx<'_>,
     nid: NodeId,
-    eligible: &FastHashMap<FuncId, usize>,
-    gamma_sources: &FastHashSet<NodeId>,
+    gamma_srcs: &FastHashSet<NodeId>,
     subst: &FastHashMap<ValueId, ValueId>,
 ) -> Option<FuncId> {
     let node = zir.nodes.get(nid)?;
     let NodeKind::Apply {
-        target: ApplyTarget::Direct(callee_fid),
+        target: ApplyTarget::Direct(callee),
     } = node.kind
     else {
         return None;
     };
-    if callee_fid == caller_fid || !eligible.contains_key(&callee_fid) {
+    let &cost = site.eligible.get(&callee)?;
+    if callee == site.caller_fid || cost > site.site_cap {
         return None;
     }
-    let callee_body = zir.funcs.get(callee_fid)?.body;
-    let reg = zir.regions.get(callee_body)?;
+    let body = zir.funcs.get(callee)?.body;
+    let reg = zir.regions.get(body)?;
     if reg.params.len() != node.inputs.len()
         || reg.results.len() != 1
         || node.outputs.len() != 1
-        || breaks_call_restitution_with_subst(
-            zir,
-            caller_rid,
-            nid,
-            callee_body,
-            gamma_sources,
-            subst,
-        )
+        || breaks_call_restitution_with_subst(zir, site.rid, nid, body, gamma_srcs, subst)
     {
         return None;
     }
-    Some(callee_fid)
+    Some(callee)
+}
+
+fn empty_region(kind: RegionKind) -> Region {
+    Region {
+        kind,
+        params: vec![],
+        nodes: vec![],
+        results: vec![],
+    }
 }
 
 fn splice_leaf_call(
@@ -293,41 +320,34 @@ fn splice_leaf_call(
     callee_fid: FuncId,
     subst: &mut FastHashMap<ValueId, ValueId>,
 ) -> Vec<NodeId> {
-    let call_inputs: Vec<ValueId> = zir.node_inputs(call_nid).unwrap_or(&[]).to_vec();
-    let call_outputs: Vec<ValueId> = zir.node_outputs(call_nid).unwrap_or(&[]).to_vec();
+    let ins = zir.node_inputs(call_nid).unwrap_or(&[]).to_vec();
+    let outs = zir.node_outputs(call_nid).unwrap_or(&[]).to_vec();
     let callee_rid = zir.funcs.get(callee_fid).map_or(caller_rid, |f| f.body);
-    let callee_reg = zir.regions.get(callee_rid).cloned().unwrap_or(Region {
-        kind: zed_zir::RegionKind::Function,
-        params: Vec::new(),
-        nodes: Vec::new(),
-        results: Vec::new(),
-    });
-    let mut val_map: FastHashMap<ValueId, ValueId> = FastHashMap::default();
-    for (&param_vid, &arg_vid) in callee_reg.params.iter().zip(call_inputs.iter()) {
-        val_map.insert(param_vid, resolve_subst(subst, arg_vid));
-    }
-    let mut spliced = Vec::with_capacity(callee_reg.nodes.len());
-    for old_nid in callee_reg.nodes {
-        spliced.push(clone_node_into(zir, old_nid, caller_rid, &mut val_map));
-    }
-    for (&call_out, &callee_res) in call_outputs.iter().zip(callee_reg.results.iter()) {
-        subst.insert(
-            call_out,
-            val_map.get(&callee_res).copied().unwrap_or(callee_res),
-        );
+    let reg = zir
+        .regions
+        .get(callee_rid)
+        .cloned()
+        .unwrap_or_else(|| empty_region(RegionKind::Function));
+    let mut vmap: FastHashMap<ValueId, ValueId> = reg
+        .params
+        .iter()
+        .zip(&ins)
+        .map(|(&p, &a)| (p, resolve_subst(subst, a)))
+        .collect();
+    let spliced: Vec<NodeId> = reg
+        .nodes
+        .into_iter()
+        .map(|n| clone_node_into(zir, n, caller_rid, &mut vmap))
+        .collect();
+    for (&co, &cr) in outs.iter().zip(&reg.results) {
+        subst.insert(co, vmap.get(&cr).copied().unwrap_or(cr));
     }
     let unit_cid = zir.consts.push(zed_zir::ConstVal::Unit);
     if let Some(n) = zir.nodes.get_mut(call_nid) {
-        n.kind = NodeKind::Const(unit_cid);
-        n.inputs = IdSpan::EMPTY;
+        (n.kind, n.inputs) = (NodeKind::Const(unit_cid), IdSpan::EMPTY);
     }
-    if let Some(fact) = call_outputs
-        .first()
-        .and_then(|v| zir.edge_facts.get_mut(v.index()))
-    {
-        fact.ty = zed_zir::ZirType::Unit;
-        fact.domain = None;
-        fact.alias = AliasClass::Unknown;
+    if let Some(f) = outs.first().and_then(|v| zir.edge_facts.get_mut(v.index())) {
+        (f.ty, f.domain, f.alias) = (zed_zir::ZirType::Unit, None, AliasClass::Unknown);
     }
     spliced
 }
@@ -335,46 +355,35 @@ fn splice_leaf_call(
 fn clone_region(
     zir: &mut ZirModule,
     old_rid: RegionId,
-    val_map: &mut FastHashMap<ValueId, ValueId>,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
 ) -> RegionId {
-    let old_reg = zir.regions.get(old_rid).cloned().unwrap_or(Region {
-        kind: zed_zir::RegionKind::GammaBranch,
-        params: Vec::new(),
-        nodes: Vec::new(),
-        results: Vec::new(),
+    let old = zir.regions.get(old_rid).cloned().unwrap_or_else(|| Region {
+        kind: RegionKind::GammaBranch,
+        params: vec![],
+        nodes: vec![],
+        results: vec![],
     });
-    let new_rid = zir.regions.push(Region {
-        kind: old_reg.kind,
-        params: Vec::with_capacity(old_reg.params.len()),
-        nodes: Vec::with_capacity(old_reg.nodes.len()),
-        results: Vec::with_capacity(old_reg.results.len()),
-    });
-    let mut new_params = Vec::with_capacity(old_reg.params.len());
-    for (idx, old_pvid) in old_reg.params.iter().copied().enumerate() {
-        let origin = ValueOrigin::RegionParam {
+    let new_rid = zir.regions.push(empty_region(old.kind));
+    let mut new_params = Vec::with_capacity(old.params.len());
+    for (i, p) in old.params.into_iter().enumerate() {
+        let orig = ValueOrigin::RegionParam {
             region: new_rid,
-            index: idx as u32,
+            index: i as u32,
         };
-        let new_pvid = clone_value_def(zir, old_pvid, new_rid, origin);
-        val_map.insert(old_pvid, new_pvid);
-        new_params.push(new_pvid);
+        new_params.push(clone_val(zir, vmap, p, new_rid, orig));
     }
-    if let Some(r) = zir.regions.get_mut(new_rid) {
-        r.params = new_params;
-    }
-    let mut new_nodes = Vec::with_capacity(old_reg.nodes.len());
-    for old_nid in old_reg.nodes {
-        new_nodes.push(clone_node_into(zir, old_nid, new_rid, val_map));
-    }
-    let new_results = old_reg
+    let new_nodes = old
+        .nodes
+        .into_iter()
+        .map(|n| clone_node_into(zir, n, new_rid, vmap))
+        .collect();
+    let new_res = old
         .results
-        .iter()
-        .copied()
-        .map(|v| val_map.get(&v).copied().unwrap_or(v))
+        .into_iter()
+        .map(|v| vmap.get(&v).copied().unwrap_or(v))
         .collect();
     if let Some(r) = zir.regions.get_mut(new_rid) {
-        r.nodes = new_nodes;
-        r.results = new_results;
+        (r.params, r.nodes, r.results) = (new_params, new_nodes, new_res);
     }
     new_rid
 }
@@ -382,20 +391,19 @@ fn clone_region(
 fn clone_node_kind(
     zir: &mut ZirModule,
     kind: NodeKind,
-    val_map: &mut FastHashMap<ValueId, ValueId>,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
 ) -> NodeKind {
     match kind {
         NodeKind::Gamma { branches } => {
-            let old_brs: Vec<RegionId> = zir.gamma_branches(branches).unwrap_or(&[]).to_vec();
-            let mut new_brs = Vec::with_capacity(old_brs.len());
-            for br in old_brs {
-                new_brs.push(clone_region(zir, br, val_map));
-            }
-            let start = zir.region_pool.len() as u32;
-            let len = new_brs.len() as u32;
+            let old = zir.gamma_branches(branches).unwrap_or(&[]).to_vec();
+            let new_brs: Vec<RegionId> = old
+                .into_iter()
+                .map(|b| clone_region(zir, b, vmap))
+                .collect();
+            let (s, l) = (zir.region_pool.len() as u32, new_brs.len() as u32);
             zir.region_pool.extend(new_brs);
             NodeKind::Gamma {
-                branches: IdSpan::new(start, len),
+                branches: IdSpan::new(s, l),
             }
         }
         NodeKind::ElseHandle {
@@ -403,23 +411,22 @@ fn clone_node_kind(
             arms,
             default_arm,
         } => {
-            let new_body = clone_region(zir, body, val_map);
-            let old_arms: Vec<ElseArm> = zir.else_arms(arms).unwrap_or(&[]).to_vec();
-            let mut new_arms = Vec::with_capacity(old_arms.len());
-            for arm in old_arms {
-                new_arms.push(ElseArm {
-                    atom: arm.atom,
-                    handler: clone_region(zir, arm.handler, val_map),
-                });
-            }
-            let new_default = default_arm.map(|d| clone_region(zir, d, val_map));
-            let start = zir.else_arm_pool.len() as u32;
-            let len = new_arms.len() as u32;
+            let new_body = clone_region(zir, body, vmap);
+            let old = zir.else_arms(arms).unwrap_or(&[]).to_vec();
+            let new_arms: Vec<ElseArm> = old
+                .into_iter()
+                .map(|a| ElseArm {
+                    atom: a.atom,
+                    handler: clone_region(zir, a.handler, vmap),
+                })
+                .collect();
+            let new_def = default_arm.map(|d| clone_region(zir, d, vmap));
+            let (s, l) = (zir.else_arm_pool.len() as u32, new_arms.len() as u32);
             zir.else_arm_pool.extend(new_arms);
             NodeKind::ElseHandle {
                 body: new_body,
-                arms: IdSpan::new(start, len),
-                default_arm: new_default,
+                arms: IdSpan::new(s, l),
+                default_arm: new_def,
             }
         }
         other => other,
@@ -430,7 +437,7 @@ fn clone_node_into(
     zir: &mut ZirModule,
     old_nid: NodeId,
     target_rid: RegionId,
-    val_map: &mut FastHashMap<ValueId, ValueId>,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
 ) -> NodeId {
     let old_kind = zir
         .nodes
@@ -441,60 +448,52 @@ fn clone_node_into(
         .get(old_nid.index())
         .copied()
         .unwrap_or_else(zed_span::Span::synthetic);
-    let old_inputs: Vec<ValueId> = zir.node_inputs(old_nid).unwrap_or(&[]).to_vec();
-    let old_outputs: Vec<ValueId> = zir.node_outputs(old_nid).unwrap_or(&[]).to_vec();
-    let new_kind = clone_node_kind(zir, old_kind, val_map);
-
-    let in_start = zir.value_pool.len() as u32;
-    let in_len = old_inputs.len() as u32;
-    for v in old_inputs {
-        zir.value_pool.push(val_map.get(&v).copied().unwrap_or(v));
-    }
-    let new_nid = zir.nodes.push(Node {
+    let ins = zir.node_inputs(old_nid).unwrap_or(&[]).to_vec();
+    let outs = zir.node_outputs(old_nid).unwrap_or(&[]).to_vec();
+    let new_kind = clone_node_kind(zir, old_kind, vmap);
+    let (is, il) = (zir.value_pool.len() as u32, ins.len() as u32);
+    zir.value_pool
+        .extend(ins.into_iter().map(|v| vmap.get(&v).copied().unwrap_or(v)));
+    let nid = zir.nodes.push(Node {
         region: target_rid,
         kind: new_kind,
-        inputs: IdSpan::new(in_start, in_len),
+        inputs: IdSpan::new(is, il),
         outputs: IdSpan::EMPTY,
     });
     zir.node_spans.push(old_span);
-
-    let out_start = zir.value_pool.len() as u32;
-    let out_len = old_outputs.len() as u32;
-    for (idx, old_ovid) in old_outputs.iter().copied().enumerate() {
-        let origin = ValueOrigin::NodeOutput {
-            node: new_nid,
-            index: idx as u32,
+    let (os, ol) = (zir.value_pool.len() as u32, outs.len() as u32);
+    for (i, ov) in outs.into_iter().enumerate() {
+        let orig = ValueOrigin::NodeOutput {
+            node: nid,
+            index: i as u32,
         };
-        let new_ovid = clone_value_def(zir, old_ovid, target_rid, origin);
-        val_map.insert(old_ovid, new_ovid);
-        zir.value_pool.push(new_ovid);
+        let nv = clone_val(zir, vmap, ov, target_rid, orig);
+        zir.value_pool.push(nv);
     }
-    if let Some(n) = zir.nodes.get_mut(new_nid) {
-        n.outputs = IdSpan::new(out_start, out_len);
+    if let Some(n) = zir.nodes.get_mut(nid) {
+        n.outputs = IdSpan::new(os, ol);
     }
-    new_nid
+    nid
 }
 
-fn clone_value_def(
+fn clone_val(
     zir: &mut ZirModule,
-    old_vid: ValueId,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
+    old: ValueId,
     region: RegionId,
     origin: ValueOrigin,
 ) -> ValueId {
-    let name = zir.values.get(old_vid).and_then(|d| d.name);
-    let mut fact = zir
-        .edge_facts
-        .get(old_vid.index())
-        .cloned()
-        .unwrap_or_default();
+    let name = zir.values.get(old).and_then(|d| d.name);
+    let mut fact = zir.edge_facts.get(old.index()).cloned().unwrap_or_default();
     fact.alias = AliasClass::Unknown;
-    let new_vid = zir.values.push(ValueDef {
+    let nv = zir.values.push(ValueDef {
         region,
         origin,
         name,
     });
     zir.edge_facts.push(fact);
-    new_vid
+    vmap.insert(old, nv);
+    nv
 }
 
 pub(crate) use crate::ssa_o15b_fast::maybe_inline_leaf_calls;
