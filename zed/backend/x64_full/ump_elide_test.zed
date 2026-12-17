@@ -1,0 +1,179 @@
+//! Unit tests for `zed/backend/x64_full/ump_elide.zed` (Static Perceus UMP-1B x86-64 lowering).
+//!
+//! Verifies byte-count reduction, zero `rc` compare/branch counts on certified `Unique`/`KnownShared` paths,
+//! `ZED_RT_ASSERT_UNIQUE` debug-poison hook, and fail-closed `@cryptosafe` isolation.
+
+import bytes_util.{gi};
+
+import inst.{REG_R12, REG_RBP, REG_RBX, REG_RDI, REG_RSI};
+
+import ump_elide.{
+  RELOC_SYM_ASSERT_UNIQUE,
+  RELOC_SYM_DROP_UNIQUE,
+  UMP_DROP_DYNAMIC,
+  UMP_DROP_SHARED,
+  UMP_DROP_UNIQUE,
+  UmpNodeElision,
+  UmpRegionElision,
+  emit_x64_cow_guard,
+  emit_x64_dismantle_take,
+  emit_x64_drop,
+  emit_x64_try_reuse,
+  lower_x64_node_drops,
+  lower_x64_region_drops,
+  ump_emit_empty,
+  ump_node_dynamic,
+  ump_reloc_sym_name,
+};
+
+/// Sample allocation size in bytes for `TryReuse` tests (`32`).
+local SAMPLE_ALLOC_BYTES = 32;
+
+/// Sample aggregate field byte offset for `DismantleTake` tests (`16`).
+local SAMPLE_FIELD_OFF = 16;
+
+/// Expected byte length of bare `sub qword [rdi], 1` (`REX.W 83 /5 01` = 4 bytes).
+local SUB_MEM_RDI_BYTES = 4;
+
+/// Expected byte length of bare `sub qword [r12], 1` and `sub qword [rbp + 0], 1` (`5` bytes).
+local SUB_MEM_EXT_BYTES = 5;
+
+/// Bitmask selecting slot 0 (`1`).
+local MASK_SLOT0 = 1;
+
+/// Bitmask selecting slot 1 (`2`).
+local MASK_SLOT1 = 2;
+
+/// Bitmask selecting slot 2 (`4`).
+local MASK_SLOT2 = 4;
+
+/// Verifies `Unique` and `KnownShared` drop elision vs `Dynamic` baseline and `REX.W 83 /5 01` encoding.
+test_x64_ump_drop_elision_and_sizes() -> bool {
+  dyn = emit_x64_drop(ump_emit_empty(), REG_RBX, UMP_DROP_DYNAMIC, false, false);
+  uniq = emit_x64_drop(ump_emit_empty(), REG_RBX, UMP_DROP_UNIQUE, false, false);
+  sh_rdi = emit_x64_drop(ump_emit_empty(), REG_RDI, UMP_DROP_SHARED, false, false);
+  sh_r12 = emit_x64_drop(ump_emit_empty(), REG_R12, UMP_DROP_SHARED, false, false);
+  sh_rbp = emit_x64_drop(ump_emit_empty(), REG_RBP, UMP_DROP_SHARED, false, false);
+  dyn.cmp_rc_count == 1
+    && dyn.branch_count == 1
+    && uniq.cmp_rc_count == 0
+    && uniq.branch_count == 0
+    && uniq.unique_elisions == 1
+    && uniq.buf.len < dyn.buf.len
+    && uniq.rel_syms.len == 1
+    && gi(uniq.rel_syms, 0, 0) == RELOC_SYM_DROP_UNIQUE
+    && ump_reloc_sym_name(RELOC_SYM_DROP_UNIQUE) == "zed_rt_drop_unique"
+    && sh_rdi.cmp_rc_count == 0
+    && sh_rdi.branch_count == 0
+    && sh_rdi.shared_elisions == 1
+    && sh_rdi.rel_syms.len == 0
+    && sh_rdi.buf.len == SUB_MEM_RDI_BYTES
+    && sh_rdi.buf.len < dyn.buf.len
+    && sh_r12.buf.len == SUB_MEM_EXT_BYTES
+    && sh_rbp.buf.len == SUB_MEM_EXT_BYTES
+}
+
+/// Verifies CoW guard, `TryReuse`, and `DismantleTake` elision plus `ZED_RT_ASSERT_UNIQUE` hook.
+test_x64_ump_cow_reuse_dismantle_and_poison() -> bool {
+  dyn_p = ump_node_dynamic();
+  el_p = UmpNodeElision(
+    elide_cow_check: true,
+    unconditional_reuse: true,
+    unconditional_dismantle: true,
+    unique_pre_drop_mask: MASK_SLOT0,
+    unique_post_drop_mask: 0,
+    shared_pre_drop_mask: MASK_SLOT1,
+    shared_post_drop_mask: MASK_SLOT0,
+  );
+  cow_dyn = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, dyn_p, false, false);
+  cow_el = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, el_p, false, false);
+  cow_psn = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, el_p, false, true);
+  re_dyn = emit_x64_try_reuse(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_ALLOC_BYTES, dyn_p, false, false);
+  re_el = emit_x64_try_reuse(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_ALLOC_BYTES, el_p, false, false);
+  re_same = emit_x64_try_reuse(ump_emit_empty(), REG_RBX, REG_RBX, SAMPLE_ALLOC_BYTES, el_p, false, false);
+  dm_dyn = emit_x64_dismantle_take(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_FIELD_OFF, dyn_p, false, false);
+  dm_el = emit_x64_dismantle_take(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_FIELD_OFF, el_p, false, false);
+  cow_el.buf.len == 0
+    && cow_el.cmp_rc_count == 0
+    && cow_el.cow_elisions == 1
+    && cow_el.buf.len < cow_dyn.buf.len
+    && cow_psn.assert_unique_calls == 1
+    && gi(cow_psn.rel_syms, 0, 0) == RELOC_SYM_ASSERT_UNIQUE
+    && ump_reloc_sym_name(RELOC_SYM_ASSERT_UNIQUE) == "zed_rt_assert_unique"
+    && re_el.cmp_rc_count == 0
+    && re_el.branch_count == 0
+    && re_el.reuse_elisions == 1
+    && re_el.buf.len < re_dyn.buf.len
+    && re_same.buf.len == 0
+    && dm_el.cmp_rc_count == 0
+    && dm_el.branch_count == 0
+    && dm_el.dismantle_elisions == 1
+    && dm_el.buf.len < dm_dyn.buf.len
+}
+
+/// Verifies fail-closed `@cryptosafe` isolation (`in_crypto == true` -> 0 elisions) and batch lowering.
+test_x64_ump_cryptosafe_negative_control_and_batch() -> bool {
+  el_p = UmpNodeElision(
+    elide_cow_check: true,
+    unconditional_reuse: true,
+    unconditional_dismantle: true,
+    unique_pre_drop_mask: MASK_SLOT0,
+    unique_post_drop_mask: MASK_SLOT1,
+    shared_pre_drop_mask: MASK_SLOT1,
+    shared_post_drop_mask: MASK_SLOT0,
+  );
+  reg_p = UmpRegionElision(
+    unique_entry_drop_mask: MASK_SLOT0,
+    shared_entry_drop_mask: MASK_SLOT1,
+    unique_exit_drop_mask: MASK_SLOT2,
+    shared_exit_drop_mask: MASK_SLOT0,
+  );
+  c_drop = emit_x64_drop(ump_emit_empty(), REG_RBX, UMP_DROP_UNIQUE, true, true);
+  d_drop = emit_x64_drop(ump_emit_empty(), REG_RBX, UMP_DROP_DYNAMIC, false, false);
+  c_cow = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, el_p, true, true);
+  d_cow = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, ump_node_dynamic(), false, false);
+  c_re = emit_x64_try_reuse(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_ALLOC_BYTES, el_p, true, true);
+  c_dm = emit_x64_dismantle_take(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_FIELD_OFF, el_p, true, true);
+  batch_n = lower_x64_node_drops(
+    ump_emit_empty(),
+    [REG_RBX, REG_RSI],
+    [REG_RDI, REG_RBX],
+    el_p,
+    false,
+    false,
+  );
+  batch_nc = lower_x64_node_drops(
+    ump_emit_empty(),
+    [REG_RBX, REG_RSI],
+    [REG_RDI, REG_RBX],
+    el_p,
+    true,
+    false,
+  );
+  batch_r = lower_x64_region_drops(
+    ump_emit_empty(),
+    [REG_RBX, REG_RSI],
+    [REG_RDI, REG_RBX, REG_RSI],
+    reg_p,
+    false,
+    false,
+  );
+  c_drop.buf.len == d_drop.buf.len
+    && c_drop.unique_elisions == 0
+    && c_drop.assert_unique_calls == 0
+    && c_drop.cmp_rc_count == 1
+    && c_cow.buf.len == d_cow.buf.len
+    && c_cow.cow_elisions == 0
+    && c_re.reuse_elisions == 0
+    && c_dm.dismantle_elisions == 0
+    && batch_n.unique_elisions == 2
+    && batch_n.shared_elisions == 2
+    && batch_n.cmp_rc_count == 0
+    && batch_n.buf.len < batch_nc.buf.len
+    && batch_nc.unique_elisions == 0
+    && batch_nc.shared_elisions == 0
+    && batch_nc.cmp_rc_count == 4
+    && batch_r.unique_elisions == 2
+    && batch_r.shared_elisions == 2
+    && batch_r.cmp_rc_count == 1
+}

@@ -1,0 +1,412 @@
+//! Static Perceus partial-evaluation lowering (`UMP-1B`) for `zed/backend/x64_full/` (`PortCaps = []`).
+//!
+//! Mirrors `design/05-compilation-and-runtime/10-unified-memory-plan.md` §4.3. Given certified
+//! [UmpNodeElision] / [UmpRegionElision] flags (strictly gated by `!in_crypto` for `@cryptosafe` isolation),
+//! lowers Perceus operations to x86-64 machine code:
+//! - `Unique` drop -> direct `call zed_rt_drop_unique` (`0` `rc` load, `0` `cmp`, `0` branch).
+//! - `KnownShared` drop -> bare non-branching `sub qword [ptr + 0], 1` (`0` `rc == 0` branch, `0` free).
+//! - `elide_cow_check` -> skips `cmp qword [ptr + 0], 1` + CoW slow branch into in-place mutation.
+//! - `unconditional_reuse` -> direct in-place reuse (`mov dst, src` or 0 bytes if `dst == src`).
+//! - `unconditional_dismantle` -> bare `mov dst, [agg + field_off]` (`0` `rc == 1` check, `0` `inc_rc`).
+//! - Optional `ZED_RT_ASSERT_UNIQUE` debug-poison hook (`call zed_rt_assert_unique`).
+
+import bytes_util.{gi, patch_i32};
+
+import inst.{
+  CC_E,
+  CC_NE,
+  OP_CALL_REL32,
+  OP_CMP_RI,
+  OP_JCC_REL32,
+  OP_JMP_REL32,
+  OP_LOAD_MEM,
+  OP_MOV_RI32,
+  OP_MOV_RR,
+  OP_STORE_MEM,
+  OP_SUB_RI,
+  REG_R10,
+  REG_RAX,
+  REG_RDI,
+  inst_mem,
+  inst_ri,
+  inst_rr,
+  mk_inst,
+};
+
+import par_copy.{emit1};
+
+import x64_abi_consts.{RELOC_PC32_ADDEND};
+
+import x64_enc_consts.{IMM32_BYTES};
+
+// --- 1. ABI, Encoding, and Relocation Constants ---
+
+/// ELF64 `R_X86_64_PLT32` relocation kind (`4`).
+UMP_RELOC_PLT32 = 4;
+
+/// Sentinel relocation symbol ID for `zed_rt_drop_unique` (`-20`).
+RELOC_SYM_DROP_UNIQUE = -20;
+
+/// Sentinel relocation symbol ID for `zed_rt_drop_dynamic` (`-21`).
+RELOC_SYM_DROP_DYNAMIC = -21;
+
+/// Sentinel relocation symbol ID for `zed_rt_cow_clone` (`-22`).
+RELOC_SYM_COW_CLONE = -22;
+
+/// Sentinel relocation symbol ID for `zed_rt_inc_rc` (`-23`).
+RELOC_SYM_INC_RC = -23;
+
+/// Sentinel relocation symbol ID for `zed_rt_alloc` (`-24`).
+RELOC_SYM_ALLOC = -24;
+
+/// Sentinel relocation symbol ID for `zed_rt_assert_unique` (`-25`).
+RELOC_SYM_ASSERT_UNIQUE = -25;
+
+/// Header byte offset of the Perceus reference count word (`0`).
+UMP_RC_HEADER_OFF = 0;
+
+local RC_STEP_ONE = 1;
+
+local RC_UNIQUE_ONE = 1;
+
+local RC_ZERO = 0;
+
+local MAX_DROP_MASK_SLOTS = 62;
+
+local X64_REX_W = 72;
+
+local X64_REX_B = 1;
+
+local X64_OP_ALU_RM64_IMM8 = 131;
+
+local X64_MODRM_EXT_SUB = 40;
+
+local X64_MODRM_MOD_DISP8 = 64;
+
+local X64_SIB_NO_INDEX_RSP = 36;
+
+local REG_LO3_MASK = 7;
+
+local REG_EXT_BASE = 8;
+
+local RM_NEEDS_SIB = 4;
+
+local RM_NEEDS_DISP8 = 5;
+
+local DISP8_ZERO = 0;
+
+/// Drop cardinality tag: dynamic (`rc >= 1`, `0`).
+UMP_DROP_DYNAMIC = 0;
+
+/// Drop cardinality tag: certified `Unique` (`rc == 1`, `1`).
+UMP_DROP_UNIQUE = 1;
+
+/// Drop cardinality tag: certified `KnownShared` (`rc >= 2`, `2`).
+UMP_DROP_SHARED = 2;
+
+// --- 2. Certified Plan & Lowering Output Structures ---
+
+/// Per-node certified Perceus elision flags mirroring `zed_zir::NodeElisionPlan`.
+struct UmpNodeElision {
+  elide_cow_check: bool,
+  unconditional_reuse: bool,
+  unconditional_dismantle: bool,
+  unique_pre_drop_mask: int,
+  unique_post_drop_mask: int,
+  shared_pre_drop_mask: int,
+  shared_post_drop_mask: int,
+}
+
+/// Per-region certified entry/exit `Drop` elision bitmasks mirroring `zed_zir::RegionElisionPlan`.
+struct UmpRegionElision {
+  unique_entry_drop_mask: int,
+  shared_entry_drop_mask: int,
+  unique_exit_drop_mask: int,
+  shared_exit_drop_mask: int,
+}
+
+/// Emitted x86-64 machine-code buffer, relocations, and static elision telemetry.
+struct UmpEmitOut {
+  buf: [int],
+  rel_offs: [int],
+  rel_kinds: [int],
+  rel_syms: [int],
+  rel_adds: [int],
+  cmp_rc_count: int,
+  branch_count: int,
+  unique_elisions: int,
+  shared_elisions: int,
+  cow_elisions: int,
+  reuse_elisions: int,
+  dismantle_elisions: int,
+  assert_unique_calls: int,
+}
+
+// --- 3. Constructors, Symbol Resolution & Bitmask Helpers ---
+
+/// Creates an empty [UmpEmitOut] buffer with zero relocations and zero telemetry counters.
+ump_emit_empty() -> UmpEmitOut = UmpEmitOut(
+  buf: [],
+  rel_offs: [],
+  rel_kinds: [],
+  rel_syms: [],
+  rel_adds: [],
+  cmp_rc_count: 0,
+  branch_count: 0,
+  unique_elisions: 0,
+  shared_elisions: 0,
+  cow_elisions: 0,
+  reuse_elisions: 0,
+  dismantle_elisions: 0,
+  assert_unique_calls: 0,
+);
+
+/// Creates a conservative all-dynamic [UmpNodeElision] (zero elisions enabled).
+ump_node_dynamic() -> UmpNodeElision = UmpNodeElision(
+  elide_cow_check: false,
+  unconditional_reuse: false,
+  unconditional_dismantle: false,
+  unique_pre_drop_mask: 0,
+  unique_post_drop_mask: 0,
+  shared_pre_drop_mask: 0,
+  shared_post_drop_mask: 0,
+);
+
+/// Resolves a UMP runtime relocation sentinel ID (`-20..=-25`) to its C ABI symbol name.
+ump_reloc_sym_name(sym: int) -> Utf8String = if sym == RELOC_SYM_DROP_UNIQUE {
+  "zed_rt_drop_unique"
+} else if sym == RELOC_SYM_DROP_DYNAMIC { "zed_rt_drop_dynamic" } else if sym == RELOC_SYM_COW_CLONE {
+  "zed_rt_cow_clone"
+} else if sym == RELOC_SYM_INC_RC { "zed_rt_inc_rc" } else if sym == RELOC_SYM_ALLOC {
+  "zed_rt_alloc"
+} else if sym == RELOC_SYM_ASSERT_UNIQUE { "zed_rt_assert_unique" } else { "" };
+
+/// Returns `true` iff bit [idx] is set in [mask] (`0 <= idx < 62`).
+local mask_has_bit(mask: int, idx: int) -> bool = idx >= 0
+  && idx < MAX_DROP_MASK_SLOTS
+  && bitAnd(mask, shl(1, idx)) != 0;
+
+/// Classifies drop slot [idx], failing closed to [UMP_DROP_DYNAMIC] whenever [in_crypto] is `true`.
+local classify_drop_kind(
+  unique_mask: int,
+  shared_mask: int,
+  idx: int,
+  in_crypto: bool,
+) -> int = if in_crypto { UMP_DROP_DYNAMIC } else if mask_has_bit(unique_mask, idx) {
+  UMP_DROP_UNIQUE
+} else if mask_has_bit(shared_mask, idx) { UMP_DROP_SHARED } else { UMP_DROP_DYNAMIC };
+
+/// Appends one `R_X86_64_PLT32` call instruction targeting sentinel [sym].
+local emit_plt_call(o: UmpEmitOut, sym: int) -> UmpEmitOut {
+  b1 = emit1(o.buf, mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0));
+  o with {
+    buf = b1,
+    rel_offs = o.rel_offs.push(b1.len - IMM32_BYTES),
+    rel_kinds = o.rel_kinds.push(UMP_RELOC_PLT32),
+    rel_syms = o.rel_syms.push(sym),
+    rel_adds = o.rel_adds.push(RELOC_PC32_ADDEND),
+  }
+}
+
+/// Moves [src_reg] into `rdi` (no-op when already in `rdi`).
+local emit_arg0(buf: [int], src_reg: int) -> [int] = if src_reg == REG_RDI { buf } else {
+  emit1(buf, inst_rr(OP_MOV_RR, REG_RDI, src_reg))
+};
+
+/// Emits optional `ZED_RT_ASSERT_UNIQUE` poison check (`mov rdi, ptr; call zed_rt_assert_unique`).
+emit_x64_assert_unique(o: UmpEmitOut, ptr_reg: int, poison_assert: bool) -> UmpEmitOut = if !poison_assert {
+  o
+} else {
+  o1 = emit_plt_call(o with { buf = emit_arg0(o.buf, ptr_reg) }, RELOC_SYM_ASSERT_UNIQUE);
+  o1 with { assert_unique_calls = o1.assert_unique_calls + 1 }
+};
+
+/// Emits bare non-branching `sub qword [ptr_reg + 0], 1` (`REX.W 83 /5 01`, 4–5 bytes).
+local emit_sub_qword_mem_imm1(buf: [int], ptr_reg: int) -> [int] {
+  rex = if ptr_reg >= REG_EXT_BASE then bitOr(X64_REX_W, X64_REX_B) else X64_REX_W;
+  rm = bitAnd(ptr_reg, REG_LO3_MASK);
+  b1 = buf.push(rex).push(X64_OP_ALU_RM64_IMM8);
+  b2 = if rm == RM_NEEDS_SIB { b1.push(bitOr(X64_MODRM_EXT_SUB, rm)).push(X64_SIB_NO_INDEX_RSP) } else if rm
+    == RM_NEEDS_DISP8 {
+    b1.push(bitOr(bitOr(X64_MODRM_MOD_DISP8, X64_MODRM_EXT_SUB), rm)).push(DISP8_ZERO)
+  } else { b1.push(bitOr(X64_MODRM_EXT_SUB, rm)) };
+  b2.push(RC_STEP_ONE)
+}
+
+// --- 4. Per-Operation Static Perceus Lowering (x86-64) ---
+
+/// Lowers `RcOp::Drop(ptr_reg)` under [drop_kind], forcing full `Dynamic` lowering when [in_crypto] is
+/// `true`.
+emit_x64_drop(
+  o: UmpEmitOut,
+  ptr_reg: int,
+  drop_kind: int,
+  in_crypto: bool,
+  poison_assert: bool,
+) -> UmpEmitOut {
+  eff = if in_crypto then UMP_DROP_DYNAMIC else drop_kind;
+  if eff == UMP_DROP_UNIQUE {
+    o0 = emit_x64_assert_unique(o, ptr_reg, poison_assert);
+    o1 = emit_plt_call(o0 with { buf = emit_arg0(o0.buf, ptr_reg) }, RELOC_SYM_DROP_UNIQUE);
+    o1 with { unique_elisions = o1.unique_elisions + 1 }
+  } else if eff == UMP_DROP_SHARED {
+    o with { buf = emit_sub_qword_mem_imm1(o.buf, ptr_reg), shared_elisions = o.shared_elisions + 1 }
+  } else {
+    b1 = emit1(o.buf, inst_mem(OP_LOAD_MEM, REG_R10, ptr_reg, UMP_RC_HEADER_OFF));
+    b2 = emit1(b1, inst_ri(OP_SUB_RI, REG_R10, RC_STEP_ONE));
+    b3 = emit1(b2, inst_mem(OP_STORE_MEM, ptr_reg, REG_R10, UMP_RC_HEADER_OFF));
+    b4 = emit1(b3, inst_ri(OP_CMP_RI, REG_R10, RC_ZERO));
+    b5 = emit1(b4, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
+    jcc_off = b5.len - IMM32_BYTES;
+    o1 = emit_plt_call(o with { buf = emit_arg0(b5, ptr_reg) }, RELOC_SYM_DROP_DYNAMIC);
+    patched = patch_i32(o1.buf, jcc_off, o1.buf.len - (jcc_off + IMM32_BYTES));
+    o1 with { buf = patched, cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
+  }
+}
+
+/// Lowers a CoW uniqueness guard on [ptr_reg] (`elide_cow_check`), skipping `cmp rc, 1` when `!in_crypto`.
+emit_x64_cow_guard(
+  o: UmpEmitOut,
+  ptr_reg: int,
+  plan: UmpNodeElision,
+  in_crypto: bool,
+  poison_assert: bool,
+) -> UmpEmitOut = if !in_crypto && plan.elide_cow_check {
+  o0 = emit_x64_assert_unique(o, ptr_reg, poison_assert);
+  o0 with { cow_elisions = o0.cow_elisions + 1 }
+} else {
+  b1 = emit1(o.buf, inst_mem(OP_LOAD_MEM, REG_R10, ptr_reg, UMP_RC_HEADER_OFF));
+  b2 = emit1(b1, inst_ri(OP_CMP_RI, REG_R10, RC_UNIQUE_ONE));
+  b3 = emit1(b2, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_E, 0, 0));
+  jcc_off = b3.len - IMM32_BYTES;
+  o1 = emit_plt_call(o with { buf = emit_arg0(b3, ptr_reg) }, RELOC_SYM_COW_CLONE);
+  b_mv = if ptr_reg == REG_RAX then o1.buf else emit1(o1.buf, inst_rr(OP_MOV_RR, ptr_reg, REG_RAX));
+  patched = patch_i32(b_mv, jcc_off, b_mv.len - (jcc_off + IMM32_BYTES));
+  o1 with { buf = patched, cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
+};
+
+/// Lowers `RcOp::TryReuse` from [src_reg] into [dst_reg] with fallback allocation size [alloc_bytes].
+emit_x64_try_reuse(
+  o: UmpEmitOut,
+  dst_reg: int,
+  src_reg: int,
+  alloc_bytes: int,
+  plan: UmpNodeElision,
+  in_crypto: bool,
+  poison_assert: bool,
+) -> UmpEmitOut = if !in_crypto && plan.unconditional_reuse {
+  o0 = emit_x64_assert_unique(o, src_reg, poison_assert);
+  b1 = if dst_reg == src_reg then o0.buf else emit1(o0.buf, inst_rr(OP_MOV_RR, dst_reg, src_reg));
+  o0 with { buf = b1, reuse_elisions = o0.reuse_elisions + 1 }
+} else {
+  b1 = emit1(o.buf, inst_mem(OP_LOAD_MEM, REG_R10, src_reg, UMP_RC_HEADER_OFF));
+  b2 = emit1(b1, inst_ri(OP_CMP_RI, REG_R10, RC_UNIQUE_ONE));
+  b3 = emit1(b2, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_E, 0, 0));
+  je_off = b3.len - IMM32_BYTES;
+  o1 = emit_plt_call(o with { buf = emit_arg0(b3, src_reg) }, RELOC_SYM_DROP_DYNAMIC);
+  b4 = emit1(o1.buf, inst_ri(OP_MOV_RI32, REG_RDI, alloc_bytes));
+  o2 = emit_plt_call(o1 with { buf = b4 }, RELOC_SYM_ALLOC);
+  b5 = if dst_reg == REG_RAX then o2.buf else emit1(o2.buf, inst_rr(OP_MOV_RR, dst_reg, REG_RAX));
+  b6 = emit1(b5, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
+  jmp_off = b6.len - IMM32_BYTES;
+  reuse_off = b6.len;
+  b7 = if dst_reg == src_reg then b6 else emit1(b6, inst_rr(OP_MOV_RR, dst_reg, src_reg));
+  p1 = patch_i32(b7, je_off, reuse_off - (je_off + IMM32_BYTES));
+  p2 = patch_i32(p1, jmp_off, p1.len - (jmp_off + IMM32_BYTES));
+  o2 with { buf = p2, cmp_rc_count = o2.cmp_rc_count + 1, branch_count = o2.branch_count + 2 }
+};
+
+/// Lowers `RcOp::DismantleTake` loading field at [field_off] from [agg_reg] into [dst_reg].
+emit_x64_dismantle_take(
+  o: UmpEmitOut,
+  dst_reg: int,
+  agg_reg: int,
+  field_off: int,
+  plan: UmpNodeElision,
+  in_crypto: bool,
+  poison_assert: bool,
+) -> UmpEmitOut = if !in_crypto && plan.unconditional_dismantle {
+  o0 = emit_x64_assert_unique(o, agg_reg, poison_assert);
+  b1 = emit1(o0.buf, inst_mem(OP_LOAD_MEM, dst_reg, agg_reg, field_off));
+  o0 with { buf = b1, dismantle_elisions = o0.dismantle_elisions + 1 }
+} else {
+  b1 = emit1(o.buf, inst_mem(OP_LOAD_MEM, dst_reg, agg_reg, field_off));
+  b2 = emit1(b1, inst_mem(OP_LOAD_MEM, REG_R10, agg_reg, UMP_RC_HEADER_OFF));
+  b3 = emit1(b2, inst_ri(OP_CMP_RI, REG_R10, RC_UNIQUE_ONE));
+  b4 = emit1(b3, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_E, 0, 0));
+  je_off = b4.len - IMM32_BYTES;
+  o1 = emit_plt_call(o with { buf = emit_arg0(b4, dst_reg) }, RELOC_SYM_INC_RC);
+  patched = patch_i32(o1.buf, je_off, o1.buf.len - (je_off + IMM32_BYTES));
+  o1 with { buf = patched, cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
+};
+
+// --- 5. Batch Node & Region Drop Lowering (`O(k)` Linear) ---
+
+/// Lowers a list of drop pointer registers [regs] using [unique_mask] / [shared_mask] in `O(regs.len)`.
+local lower_x64_drop_list(
+  o: UmpEmitOut,
+  regs: [int],
+  unique_mask: int,
+  shared_mask: int,
+  in_crypto: bool,
+  poison_assert: bool,
+) -> UmpEmitOut = loop k {
+  initial .cur = o;
+  while k < regs.len;
+  kind = classify_drop_kind(unique_mask, shared_mask, k, in_crypto);
+  cur' = emit_x64_drop(cur, gi(regs, k, REG_RDI), kind, in_crypto, poison_assert);
+}.cur;
+
+/// Lowers all certified pre-op and post-op `RcOp::Drop` instructions for one ZIR node.
+lower_x64_node_drops(
+  o: UmpEmitOut,
+  pre_regs: [int],
+  post_regs: [int],
+  plan: UmpNodeElision,
+  in_crypto: bool,
+  poison_assert: bool,
+) -> UmpEmitOut {
+  o1 = lower_x64_drop_list(
+    o,
+    pre_regs,
+    plan.unique_pre_drop_mask,
+    plan.shared_pre_drop_mask,
+    in_crypto,
+    poison_assert,
+  );
+  lower_x64_drop_list(
+    o1,
+    post_regs,
+    plan.unique_post_drop_mask,
+    plan.shared_post_drop_mask,
+    in_crypto,
+    poison_assert,
+  )
+}
+
+/// Lowers all certified entry and exit `RcOp::Drop` instructions for one ZIR region.
+lower_x64_region_drops(
+  o: UmpEmitOut,
+  entry_regs: [int],
+  exit_regs: [int],
+  plan: UmpRegionElision,
+  in_crypto: bool,
+  poison_assert: bool,
+) -> UmpEmitOut {
+  o1 = lower_x64_drop_list(
+    o,
+    entry_regs,
+    plan.unique_entry_drop_mask,
+    plan.shared_entry_drop_mask,
+    in_crypto,
+    poison_assert,
+  );
+  lower_x64_drop_list(
+    o1,
+    exit_regs,
+    plan.unique_exit_drop_mask,
+    plan.shared_exit_drop_mask,
+    in_crypto,
+    poison_assert,
+  )
+}
