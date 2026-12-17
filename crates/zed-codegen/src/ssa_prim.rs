@@ -1,5 +1,7 @@
 //! Constant and scalar primitive operation SSA lowering (`R1-08a` `ssa-lower` + `proof-opts`).
 
+#![forbid(unsafe_code)]
+
 use crate::CodegenError;
 use crate::abi_map::{F32_OP_FLAG, SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::coll_ops::try_emit_r3_coll_prim;
@@ -20,6 +22,8 @@ use crate::ssa_fast_div::{
     emit_fast_i64_arith, resolve_const_i64, resolve_nonneg_i64, try_emit_i64_const_lhs,
     try_emit_i64_const_rhs, try_emit_word_const_fast,
 };
+use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
 use crate::ssa_niche_pair::emit_tuple_make_or_niched;
 use crate::ssa_o15b_fast as o15b;
 use crate::ssa_prim_boxed::try_emit_boxed_int_fast;
@@ -27,11 +31,12 @@ use crate::ssa_prim_boxed_f64 as pf64;
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_prim_f64 as sf64;
-use crate::{
-    ssa_lower::FuncLowerCtx,
-    ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot},
+use crate::ssa_prim_small_int::{
+    try_emit_boxed_unary_fast, try_emit_bv_peephole_binop,
+    try_emit_word_small_int_binop_with_inputs as try_small_int_binop,
 };
-use crate::{ssa_restitute::has_dismantle_take, ssa_rt_compile::try_emit_r7_prim};
+use crate::ssa_restitute::has_dismantle_take;
+use crate::ssa_rt_compile::try_emit_r7_prim;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
@@ -166,8 +171,10 @@ fn emit_bigint_const<M: Module>(
     let (pv, lv) = fl.intern_blob_val(&bytes)?;
     let atoms_ptr = fl.atoms_ptr_val();
     let sv = fl.builder.ins().iconst(types::I8, sign_i8);
-    let rt_fn = fl.mctx.rt.const_bigint;
-    let callee = fl.mctx.clif.declare_func_in_func(rt_fn, fl.builder.func);
+    let callee = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.const_bigint, fl.builder.func);
     let call = fl
         .builder
         .ins()
@@ -217,14 +224,9 @@ pub fn emit_prim<M: Module>(
                 emit_word_seq_alloc(fl, inputs, opt.reuse_from, false)
             }
         }
-        PrimOp::TupleGet(idx) => o15b::emit_tuple_get_borrowed(
-            fl,
-            nid,
-            inputs,
-            idx,
-            out_repr,
-            has_dismantle_take(fl, nid),
-        ),
+        PrimOp::TupleGet(idx) => {
+            o15b::emit_tuple_get_borrowed(fl, nid, inputs, idx, out_repr, has_dismantle_take(fl, nid))
+        }
         PrimOp::ArrayGet => emit_array_get(fl, inputs, out_repr, opt.elide_bounds),
         PrimOp::ArrayLen => emit_array_len(fl, inputs, out_repr),
         PrimOp::ArraySlice => emit_array_slice(fl, inputs, out_repr),
@@ -309,9 +311,7 @@ fn emit_scalar_or_boxed_prim<M: Module>(
     if let Some(fast) = try_emit_unboxed_fast_path(fl, op, inputs, &vals, out_repr, opt, f32_flag) {
         return Ok(convert_repr(&mut fl.builder, fast, out_repr));
     }
-    if let Some(f) = crate::ssa_prim_small_int::try_emit_word_small_int_binop_with_inputs(
-        fl, op, inputs, &vals, out_repr, f32_flag,
-    ) {
+    if let Some(f) = try_small_int_binop(fl, op, inputs, &vals, out_repr, f32_flag) {
         return Ok(f);
     }
     let raw_op = prim_opcode(op)? | f32_flag;
@@ -377,29 +377,22 @@ fn try_emit_unboxed_fast_path<M: Module>(
             PrimOp::BitNot => Some(SsaVal::I64(fl.builder.ins().bnot(*a))),
             _ => None,
         },
-        [SsaVal::F32(a)] => match op {
-            PrimOp::Neg => Some(SsaVal::F32(fl.builder.ins().fneg(*a))),
-            PrimOp::Abs => Some(SsaVal::F32(fl.builder.ins().fabs(*a))),
-            _ => None,
-        },
-        [SsaVal::F64(a)] => match op {
-            PrimOp::Neg => Some(SsaVal::F64(fl.builder.ins().fneg(*a))),
-            PrimOp::Abs => Some(SsaVal::F64(fl.builder.ins().fabs(*a))),
-            _ => None,
-        },
+        [SsaVal::F32(a)] if op == PrimOp::Neg => Some(SsaVal::F32(fl.builder.ins().fneg(*a))),
+        [SsaVal::F32(a)] if op == PrimOp::Abs => Some(SsaVal::F32(fl.builder.ins().fabs(*a))),
+        [SsaVal::F64(a)] if op == PrimOp::Neg => Some(SsaVal::F64(fl.builder.ins().fneg(*a))),
+        [SsaVal::F64(a)] if op == PrimOp::Abs => Some(SsaVal::F64(fl.builder.ins().fabs(*a))),
         [SsaVal::Bool(a)] if op == PrimOp::Not => {
             let one = fl.builder.ins().iconst(types::I8, 1);
             Some(SsaVal::Bool(fl.builder.ins().bxor(*a, one)))
         }
-        [SsaVal::I64(a), SsaVal::I64(b)] => {
-            try_fast_i64_binop(fl, op, inputs, *a, *b, opt).or_else(|| boxed_int(fl))
-        }
-        [SsaVal::Word(_, _)] if f32_flag == 0 => {
-            crate::ssa_prim_small_int::try_emit_boxed_unary_fast(fl, op, vals[0])
-                .or_else(|| sf64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr))
-        }
+        [SsaVal::I64(a), SsaVal::I64(b)] => try_fast_i64_binop(fl, op, inputs, *a, *b, opt)
+            .or_else(|| try_small_int_binop(fl, op, inputs, vals, out_repr, f32_flag))
+            .or_else(|| boxed_int(fl)),
+        [SsaVal::Word(_, _)] if f32_flag == 0 => try_emit_boxed_unary_fast(fl, op, vals[0])
+            .or_else(|| sf64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr)),
         [SsaVal::Word(ta, pa), SsaVal::Word(tb, pb)] => {
             try_emit_small_word_eq(fl, op, *ta, *pa, *tb, *pb)
+                .or_else(|| try_emit_word_const_fast(fl, op, inputs, vals, out_repr, f32_flag))
                 .or_else(|| {
                     (f32_flag == 0)
                         .then(|| pf64::try_emit_word_or_f64_binop(fl, op, inputs, vals, out_repr))
@@ -446,6 +439,9 @@ fn try_fast_i64_binop<M: Module>(
     opt: NodeOptInfo,
 ) -> Option<SsaVal> {
     if let Some(v) = crate::ssa_range_opt::try_emit_i64_superopt(fl, op, inputs, a, b, opt) {
+        return Some(v);
+    }
+    if let Some(v) = try_emit_bv_peephole_binop(fl, op, inputs, a, opt.elide_overflow) {
         return Some(v);
     }
     match op {

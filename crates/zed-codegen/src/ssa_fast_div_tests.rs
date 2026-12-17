@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::compute_euclid_magic;
+use super::{compute_euclid_magic, compute_lemire_fastmod};
 
 fn eval_magic_div(a: i64, m: u64, s: u8) -> i64 {
     let mask = a >> 63;
@@ -470,4 +470,26 @@ fn fast_div_word_const_and_bounded_paths_cover_remaining_branches() {
         ctx.heap.release(v).expect("rel");
     }
     assert_eq!(ctx.heap.live_objects(), 0);
+}
+
+#[test]
+fn lemire_fastmod_exact_and_boundaries() {
+    for (d, hi) in [(2, 100), (8, 100), (5, -1), (3, i128::MAX)] {
+        assert_eq!(compute_lemire_fastmod(d, hi), None);
+    }
+    for (d, hi) in [
+        (3i64, 1_000_000_000i128),
+        (5, 1_000_000_000),
+        (7, 1_000_000_000),
+        (10, 1_000_000_000),
+        (1_000_003, 1_000_000_000),
+        (1_000_000_007, 1_000_000_000),
+    ] {
+        let c = compute_lemire_fastmod(d, hi).expect("lemire");
+        let du = d as u64;
+        for a in [0, 1, du - 1, du, du + 1, (hi - 1) as u64, hi as u64] {
+            let r = (((a.wrapping_mul(c) as u128) * (d as u128)) >> 64) as u64;
+            assert_eq!(r, a % du, "d={d} a={a}");
+        }
+    }
 }
