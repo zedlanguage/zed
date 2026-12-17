@@ -27,11 +27,8 @@ LINUX_CLOCK_MONOTONIC = 1;
 /// Linux `O_CLOEXEC` flag (`0x80000`).
 LINUX_O_CLOEXEC = 524288;
 
-/// ASCII `/` path separator byte.
-local ASCII_SLASH = 47;
-
-/// ASCII `.` path component byte.
-local ASCII_DOT = 46;
+/// ASCII path-separator and dot byte values.
+local ASCII_C = { #slash -> 47, #dot -> 46 };
 
 /// Auto-total map of Linux x86_64 syscall numbers.
 local LINUX_X64_SYS = {
@@ -105,7 +102,7 @@ linux_check_path_confined(path_bytes: [int], has_symlink_hop: bool) -> #ok
   | #pathTraversal
   | #invalidPath {
   n = path_bytes.len;
-  if n == 0 { #invalidPath } else if (path_bytes[0] else #outOfBounds -> 0) == ASCII_SLASH {
+  if n == 0 { #invalidPath } else if (path_bytes[0] else #outOfBounds -> 0) == ASCII_C[#slash] {
     #pathTraversal
   } else if has_symlink_hop { #symlinkEscape } else {
     st = loop i {
@@ -114,12 +111,12 @@ linux_check_path_confined(path_bytes: [int], has_symlink_hop: bool) -> #ok
       while i < n && !bad_nul && !bad_dotdot;
       b = path_bytes[i] else #outOfBounds -> 0;
       bad_nul' = b == 0;
-      prev_sep = i == 0 || (path_bytes[i - 1] else #outOfBounds -> 0) == ASCII_SLASH;
-      next_sep = i + 2 == n || (path_bytes[i + 2] else #outOfBounds -> 0) == ASCII_SLASH;
+      prev_sep = i == 0 || (path_bytes[i - 1] else #outOfBounds -> 0) == ASCII_C[#slash];
+      next_sep = i + 2 == n || (path_bytes[i + 2] else #outOfBounds -> 0) == ASCII_C[#slash];
       is_dd = prev_sep
-        && b == ASCII_DOT
+        && b == ASCII_C[#dot]
         && i + 1 < n
-        && (path_bytes[i + 1] else #outOfBounds -> 0) == ASCII_DOT
+        && (path_bytes[i + 1] else #outOfBounds -> 0) == ASCII_C[#dot]
         && next_sep;
       bad_dotdot' = is_dd;
     };

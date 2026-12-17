@@ -1,0 +1,226 @@
+//! 5-Directory Stdlib 4-Way Differential Parity & Core-0 Hardware-PMU Scaling Audit (`formats`, `crypto`,
+//! `dataframe`, `sim`, `arch`; `PortCaps = []`).
+
+import arch.ffi_bridge.{utf16le_to_utf8_checked, utf8_to_utf16le_checked};
+
+import arch.linux.{linux_check_path_confined};
+
+import arch.wasi.{wasi_check_preopen_path};
+
+import crypto.aead.{
+  aead_bench_seal_bytes,
+  aead_chacha20_poly1305_open,
+  aead_chacha20_poly1305_seal,
+  aead_rotl32,
+  aead_self_check,
+  aead_u32_add,
+};
+
+import crypto.x25519.{x25519_public_key, x25519_self_check};
+
+import dataframe.column.{col_fillna_f, col_kleene_and, col_make_f64, col_mask_valid_count};
+
+import formats.protobuf_wire.{pbw_encode_varint_field};
+
+import formats.yaml_safe.{yaml_parse_safe};
+
+import sim.fault_sim.{fault_bit, fault_mask_all};
+
+import sim.wal_vfs.{WalRecord, wal_recover, wal_vfs_append, wal_vfs_crash, wal_vfs_fsync, wal_vfs_new};
+
+local AUDIT_C = { #mod -> 1000000007, #yamlMaxAlias -> 16, #tornBit -> 4 };
+
+local check_formats() -> int {
+  ok_yaml = match yaml_parse_safe([97, 58, 32, 49, 10, 98, 58, 32, 50, 10], 16, 128) {
+    (#yamlSyntaxError | #yamlAliasBomb | #yamlUnknownAlias) -> false,
+    st -> st.entries == 2,
+  };
+  dos_yaml = match yaml_parse_safe(for _i in 0..<70 { 91 }, 16, 256) {
+    (#yamlSyntaxError | #yamlAliasBomb | #yamlUnknownAlias) -> true,
+    _ -> false,
+  };
+  pb_ok = match pbw_encode_varint_field([], 1, 150) {
+    (#pbwInvalidTag | #pbwVarintOverflow) -> false,
+    bs -> bs == [8, 150, 1],
+  };
+  if ok_yaml && dos_yaml && pb_ok then 1 else 0
+}
+
+local check_crypto() -> int {
+  key = for i in 0..<32 { i };
+  nonce = for i in 0..<12 { i + 1 };
+  aad = [65, 65, 68];
+  pt = [104, 101, 108, 108, 111];
+  rt_ok = match aead_chacha20_poly1305_seal(key, nonce, aad, pt) {
+    (#invalidKey | #counterOverflow) -> false,
+    s -> match aead_chacha20_poly1305_open(key, nonce, aad, s.ciphertext, s.tag) {
+      (#authFailed | #counterOverflow) -> false,
+      dec -> dec == pt,
+    },
+  };
+  bad_key = for i in 0..<32 { if i == 0 then 256 else i };
+  ct_reject = match aead_chacha20_poly1305_seal(bad_key, nonce, aad, pt) { #invalidKey -> true, _ -> false };
+  x_reject = match x25519_public_key(bad_key) { #invalidKey -> true, _ -> false };
+  x_ok = x25519_self_check() == 11 && aead_self_check() == 111;
+  if rt_ok && ct_reject && x_reject && x_ok then 1 else 0
+}
+
+local check_dataframe() -> int {
+  col = col_make_f64([1.5, 0.0, 3.5], [1, 0, 1]);
+  vc0 = col_mask_valid_count(col.mask, col.len);
+  filled = col_fillna_f(col, 2.0);
+  vc1 = col_mask_valid_count(filled.mask, filled.len);
+  if vc0 == 2 && vc1 == 3 then 1 else 0
+}
+
+local check_sim() -> int {
+  bits_sum = fault_bit(#ioTimeout)
+    + fault_bit(#eintr)
+    + fault_bit(#tornWrite)
+    + fault_bit(#fsyncDrop)
+    + fault_bit(#reorderPending)
+    + fault_bit(#permissionDenied)
+    + fault_bit(#diskFull)
+    + fault_bit(#clockSkew)
+    + fault_bit(#crashStop);
+  r1 = WalRecord(
+    seq: 1,
+    tx_id: 7,
+    strength: #transactional,
+    is_commit: true,
+    idem_key: [],
+    payload: [1, 2, 3],
+  );
+  r2 = WalRecord(seq: 2, tx_id: 8, strength: #raw, is_commit: false, idem_key: [], payload: [4, 5, 6, 7]);
+  v0 = wal_vfs_fsync(wal_vfs_append(wal_vfs_new(), r1));
+  v1 = wal_vfs_append(v0, r2);
+  crashed = wal_vfs_crash(v1, 42, AUDIT_C[#tornBit]);
+  rec = wal_recover(crashed.durable);
+  if bits_sum == fault_mask_all() && rec.committed_tx_count == 1 && rec.discarded_tail_bytes > 0 then 1 else 0
+}
+
+local check_arch() -> int {
+  lin_ok = linux_check_path_confined([97, 47, 98], false) == #ok;
+  lin_esc = linux_check_path_confined([46, 46, 47, 97], false) == #pathTraversal;
+  wasi_ok = wasi_check_preopen_path(3, [100, 97, 116, 97], false) == #ok;
+  wasi_sym = wasi_check_preopen_path(3, [100, 97, 116, 97], true) == #symlinkEscape;
+  src = [72, 105, 33];
+  u_rt = match utf8_to_utf16le_checked(src) {
+    (#embeddedNul | #invalidUtf8) -> false,
+    u16 -> match utf16le_to_utf8_checked(u16) {
+      (#embeddedNul | #invalidUtf16) -> false,
+      back -> back == src,
+    },
+  };
+  if lin_ok && lin_esc && wasi_ok && wasi_sym && u_rt then 1 else 0
+}
+
+/// Runs all 5 stdlib directory checks and returns `11111` when all pass.
+run_5dir_parity() -> int {
+  f = check_formats();
+  c = check_crypto();
+  d = check_dataframe();
+  s = check_sim();
+  a = check_arch();
+  f * 10000 + c * 1000 + d * 100 + s * 10 + a
+}
+
+/// 4-way differential parity entry point (`11111` when all 5 stdlib directories pass).
+main() -> int = run_5dir_parity();
+
+/// Formats linear-scaling PMU benchmark (`O(n)`, `MustAllocate`).
+bench_alloc_formats_yaml_linear(n: int) -> int {
+  buf = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(97 + i mod 26).push(58).push(32).push(49).push(10);
+  }.acc;
+  match yaml_parse_safe(buf, AUDIT_C[#yamlMaxAlias], n * 4 + 16) {
+    (#yamlSyntaxError | #yamlAliasBomb | #yamlUnknownAlias) -> 0,
+    st -> st.entries,
+  }
+}
+
+/// Crypto linear-scaling PMU benchmark (`O(n)`, `MustAllocate`).
+bench_alloc_crypto_aead_linear(n: int) -> int = aead_bench_seal_bytes(n * 8);
+
+/// DataFrame linear-scaling PMU benchmark (`O(n)`, `MustAllocate`).
+bench_alloc_dataframe_col_linear(n: int) -> int {
+  vals = for i in 0..<n { if i mod 2 == 0 then 1.5 else 0.0 };
+  flags = for i in 0..<n { if i mod 2 == 0 then 1 else 0 };
+  col = col_make_f64(vals, flags);
+  filled = col_fillna_f(col, 0.5);
+  col_mask_valid_count(filled.mask, filled.len)
+}
+
+/// Sim WAL linear-scaling PMU benchmark (`O(n)`, `MustAllocate`).
+bench_alloc_sim_wal_linear(n: int) -> int {
+  vfs = loop i {
+    initial .v = wal_vfs_new();
+    while i < n;
+    r = WalRecord(seq: i, tx_id: i, strength: #raw, is_commit: false, idem_key: [], payload: [1, 2]);
+    v' = wal_vfs_append(v, r);
+  }.v;
+  wal_recover(wal_vfs_fsync(vfs).durable).raw_count
+}
+
+/// Arch UTF-8 -> UTF-16LE -> UTF-8 linear-scaling PMU benchmark (`O(n)`, `MustAllocate`).
+bench_alloc_arch_utf16_linear(n: int) -> int {
+  src = for i in 0..<n { 65 + i mod 26 };
+  match utf8_to_utf16le_checked(src) {
+    (#embeddedNul | #invalidUtf8) -> 0,
+    u16 -> match utf16le_to_utf8_checked(u16) { (#embeddedNul | #invalidUtf16) -> 0, back -> back.len() },
+  }
+}
+
+/// Zero-allocation scalar crypto + Kleene + fault-bit linear-scaling benchmark (`O(n)`, `ExpectZero`).
+bench_zero_scalar_mix_linear(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    r = aead_rotl32(aead_u32_add(acc, i), 7);
+    k = col_kleene_and(i mod 3, (i + 1) mod 3);
+    b = fault_bit(if i mod 2 == 0 then #tornWrite else #fsyncDrop);
+    acc' = (r + k + b) mod AUDIT_C[#mod];
+  }.acc
+}
+
+/// Constant-time total-map fault bit lookup independent of `n` (`O(1)`, `ExpectZero`).
+bench_o1_fault_bit_total_map(n: int) -> int {
+  k = if n mod 2 == 0 then #tornWrite else #fsyncDrop;
+  fault_bit(k)
+}
+
+/// Negative control: deliberate `O(n^2)` loop (MUST fail PMU scaling gate).
+bench_neg_quadratic_scan(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    inner = loop j {
+      initial .s = 0;
+      while j < n;
+      s' = (s + (i + j) mod 251) mod AUDIT_C[#mod];
+    }.s;
+    acc' = (acc + inner) mod AUDIT_C[#mod];
+  }.acc
+}
+
+/// Negative control: `bench_zero_` prefix with deliberate heap allocation (MUST fail `ExpectZero`).
+bench_zero_neg_alloc_probe(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    enc = pbw_encode_varint_field([], 1, i) else (#pbwInvalidTag | #pbwVarintOverflow) -> [];
+    acc' = (acc + enc.len()) mod AUDIT_C[#mod];
+  }.acc
+}
+
+test_5dir_parity_and_smoke() -> bool {
+  run_5dir_parity() == 11111
+    && bench_alloc_formats_yaml_linear(8) == 8
+    && bench_alloc_dataframe_col_linear(8) == 8
+    && bench_alloc_sim_wal_linear(4) == 4
+    && bench_alloc_arch_utf16_linear(8) == 8
+    && bench_zero_scalar_mix_linear(8) > 0
+    && bench_o1_fault_bit_total_map(8) == 4
+}

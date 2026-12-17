@@ -4,71 +4,35 @@
 //! strict-prefix torn writes, `#transactional` all-or-nothing commit recovery, and `#idempotent` retry
 //! deduplication.
 
-/// 64-bit unsigned mask (`2^64 - 1`).
-local U64_MASK = 18446744073709551615;
+/// SplitMix64 PRNG bitmasks, multipliers, and shift constants.
+local SPLITMIX_C = {
+  #u64Mask -> 18446744073709551615,
+  #gamma -> 11400714819323198485,
+  #mulA -> 13787848793156543929,
+  #mulB -> 10723151780598845931,
+  #shiftA -> 30,
+  #shiftB -> 27,
+  #shiftC -> 31,
+};
 
-/// 32-bit unsigned mask (`2^32 - 1`).
-local U32_MASK = 4294967295;
+/// WAL framing, CRC32, magic, and fault constants.
+local WAL_C = {
+  #u32Mask -> 4294967295,
+  #byteMask -> 255,
+  #bitsPerByte -> 8,
+  #crc32Poly -> 3988292384,
+  #headerBytes -> 30,
+  #crcBytes -> 4,
+  #m0 -> 90,
+  #m1 -> 87,
+  #m2 -> 65,
+  #m3 -> 76,
+  #flagCommit -> 1,
+  #tornWriteBit -> 4,
+};
 
-/// Byte mask (`0xFF`).
-local BYTE_MASK = 255;
-
-/// Bits per byte (`8`).
-local BITS_PER_BYTE = 8;
-
-/// SplitMix64 additive Weyl constant (`0x9E3779B97F4A7C15`).
-local SPLITMIX_GAMMA = 11400714819323198485;
-
-/// SplitMix64 avalanche multiplier A (`0xBF58476D1CE4E5B9`).
-local SPLITMIX_MUL_A = 13787848793156543929;
-
-/// SplitMix64 avalanche multiplier B (`0x94D049BB133111EB`).
-local SPLITMIX_MUL_B = 10723151780598845931;
-
-/// SplitMix64 shift A (`30`).
-local SPLITMIX_SHIFT_A = 30;
-
-/// SplitMix64 shift B (`27`).
-local SPLITMIX_SHIFT_B = 27;
-
-/// SplitMix64 shift C (`31`).
-local SPLITMIX_SHIFT_C = 31;
-
-/// IEEE 802.3 reversed CRC32 polynomial (`0xEDB88320`).
-local CRC32_POLY = 3988292384;
-
-/// WAL frame header size in bytes (`30`).
-local WAL_HEADER_BYTES = 30;
-
-/// WAL CRC32 trailer size in bytes (`4`).
-local WAL_CRC_BYTES = 4;
-
-/// WAL magic byte 0 (`'Z'`).
-local WAL_MAGIC_0 = 90;
-
-/// WAL magic byte 1 (`'W'`).
-local WAL_MAGIC_1 = 87;
-
-/// WAL magic byte 2 (`'A'`).
-local WAL_MAGIC_2 = 65;
-
-/// WAL magic byte 3 (`'L'`).
-local WAL_MAGIC_3 = 76;
-
-/// WAL commit flag bit (`1`).
-local WAL_FLAG_COMMIT = 1;
-
-/// WAL strength tag for `#transactional` (`1`).
-local WAL_STRENGTH_TX = 1;
-
-/// WAL strength tag for `#idempotent` (`2`).
-local WAL_STRENGTH_IDEM = 2;
-
-/// WAL strength tag for `#raw` (`3`).
-local WAL_STRENGTH_RAW = 3;
-
-/// Fault bit for `#tornWrite` (`4`).
-local FAULT_BIT_TORN_WRITE = 4;
+/// Total constant map from [WalStrength] to its wire tag byte (`1..=3`).
+local WAL_STRENGTH_TAG = { #transactional -> 1, #idempotent -> 2, #raw -> 3 };
 
 /// Commit durability strength for WAL records.
 ///
@@ -139,10 +103,10 @@ struct WalVfs { durable: [int], pending: [int], open_handles: int }
 /// ## Returns
 /// Updated [PrngStep].
 splitmix64_next(state: int) -> PrngStep {
-  next_s = bitAnd(state + SPLITMIX_GAMMA, U64_MASK);
-  z1 = bitAnd(bitXor(next_s, shr(next_s, SPLITMIX_SHIFT_A)) * SPLITMIX_MUL_A, U64_MASK);
-  z2 = bitAnd(bitXor(z1, shr(z1, SPLITMIX_SHIFT_B)) * SPLITMIX_MUL_B, U64_MASK);
-  val = bitAnd(bitXor(z2, shr(z2, SPLITMIX_SHIFT_C)), U64_MASK);
+  next_s = bitAnd(state + SPLITMIX_C[#gamma], SPLITMIX_C[#u64Mask]);
+  z1 = bitAnd(bitXor(next_s, shr(next_s, SPLITMIX_C[#shiftA])) * SPLITMIX_C[#mulA], SPLITMIX_C[#u64Mask]);
+  z2 = bitAnd(bitXor(z1, shr(z1, SPLITMIX_C[#shiftB])) * SPLITMIX_C[#mulB], SPLITMIX_C[#u64Mask]);
+  val = bitAnd(bitXor(z2, shr(z2, SPLITMIX_C[#shiftC])), SPLITMIX_C[#u64Mask]);
   PrngStep(state: next_s, value: val)
 }
 
@@ -155,17 +119,17 @@ splitmix64_next(state: int) -> PrngStep {
 /// Unsigned 32-bit CRC32 checksum.
 wal_crc32(data: [int]) -> int {
   lp = loop i {
-    initial .crc = U32_MASK;
+    initial .crc = WAL_C[#u32Mask];
     while i < data.len();
-    b = bitAnd(data[i] else #outOfBounds -> 0, BYTE_MASK);
+    b = bitAnd(data[i] else #outOfBounds -> 0, WAL_C[#byteMask]);
     inner = loop bit {
       initial .c = bitXor(crc, b);
-      while bit < BITS_PER_BYTE;
-      c' = if bitAnd(c, 1) != 0 then bitXor(shr(c, 1), CRC32_POLY) else shr(c, 1);
+      while bit < WAL_C[#bitsPerByte];
+      c' = if bitAnd(c, 1) != 0 then bitXor(shr(c, 1), WAL_C[#crc32Poly]) else shr(c, 1);
     };
     crc' = inner.c;
   };
-  bitAnd(bitXor(lp.crc, U32_MASK), U32_MASK)
+  bitAnd(bitXor(lp.crc, WAL_C[#u32Mask]), WAL_C[#u32Mask])
 }
 
 /// Appends little-endian [count]-byte encoding of [val] to [buf].
@@ -173,7 +137,7 @@ local push_le(buf: [int], val: int, count: int) -> [int] {
   lp = loop i {
     initial .acc = buf;
     while i < count;
-    acc' = acc.push(bitAnd(shr(val, i * BITS_PER_BYTE), BYTE_MASK));
+    acc' = acc.push(bitAnd(shr(val, i * WAL_C[#bitsPerByte]), WAL_C[#byteMask]));
   };
   lp.acc
 }
@@ -183,8 +147,8 @@ local read_le(buf: [int], offset: int, count: int) -> int {
   lp = loop i {
     initial .acc = 0;
     while i < count;
-    b = bitAnd(buf[offset + i] else #outOfBounds -> 0, BYTE_MASK);
-    acc' = acc + shl(b, i * BITS_PER_BYTE);
+    b = bitAnd(buf[offset + i] else #outOfBounds -> 0, WAL_C[#byteMask]);
+    acc' = acc + shl(b, i * WAL_C[#bitsPerByte]);
   };
   lp.acc
 }
@@ -239,13 +203,9 @@ wal_vfs_close(vfs: WalVfs) -> WalVfs = WalVfs(
 /// ## Returns
 /// Encoded byte array.
 wal_encode_record(rec: WalRecord) -> [int] {
-  flag_b = if rec.is_commit then WAL_FLAG_COMMIT else 0;
-  stag = match rec.strength {
-    #transactional -> WAL_STRENGTH_TX,
-    #idempotent -> WAL_STRENGTH_IDEM,
-    #raw -> WAL_STRENGTH_RAW,
-  };
-  b0 = [WAL_MAGIC_0, WAL_MAGIC_1, WAL_MAGIC_2, WAL_MAGIC_3, flag_b, stag];
+  flag_b = if rec.is_commit then WAL_C[#flagCommit] else 0;
+  stag = WAL_STRENGTH_TAG[rec.strength];
+  b0 = [WAL_C[#m0], WAL_C[#m1], WAL_C[#m2], WAL_C[#m3], flag_b, stag];
   b1 = push_le(b0, rec.seq, 8);
   b2 = push_le(b1, rec.tx_id, 8);
   b3 = push_le(b2, rec.idem_key.len(), 4);
@@ -260,7 +220,7 @@ wal_encode_record(rec: WalRecord) -> [int] {
     while j < rec.payload.len();
     acc' = acc.push(rec.payload[j] else #outOfBounds -> 0);
   };
-  push_le(b6.acc, wal_crc32(b6.acc), WAL_CRC_BYTES)
+  push_le(b6.acc, wal_crc32(b6.acc), WAL_C[#crcBytes])
 }
 
 /// Appends one [WalRecord] to [vfs]'s buffered `pending` layer without fsyncing.
@@ -308,7 +268,7 @@ wal_vfs_fsync(vfs: WalVfs) -> WalVfs = WalVfs(
 /// Post-crash [WalVfs].
 wal_vfs_crash(vfs: WalVfs, seed: int, mask: int) -> WalVfs {
   dirty = vfs.pending != vfs.durable;
-  torn_on = bitAnd(mask, FAULT_BIT_TORN_WRITE) != 0;
+  torn_on = bitAnd(mask, WAL_C[#tornWriteBit]) != 0;
   next_dur = if dirty && torn_on && vfs.pending.len() > 1 {
     st = splitmix64_next(seed);
     cut = 1 + (st.value mod (vfs.pending.len() - 1) else #divByZero -> 0);
@@ -333,35 +293,41 @@ wal_recover(bytes: [int]) -> WalRecovery {
     initial .idem_seen = {};
     initial .idem_dups = 0;
     initial .raw_cnt = 0;
-    while !done && off + WAL_HEADER_BYTES + WAL_CRC_BYTES <= bytes.len();
+    while !done && off + WAL_C[#headerBytes] + WAL_C[#crcBytes] <= bytes.len();
     m0 = bytes[off] else #outOfBounds -> 0;
     m1 = bytes[off + 1] else #outOfBounds -> 0;
     m2 = bytes[off + 2] else #outOfBounds -> 0;
     m3 = bytes[off + 3] else #outOfBounds -> 0;
-    valid_magic = m0 == WAL_MAGIC_0 && m1 == WAL_MAGIC_1 && m2 == WAL_MAGIC_2 && m3 == WAL_MAGIC_3;
+    valid_magic = m0 == WAL_C[#m0] && m1 == WAL_C[#m1] && m2 == WAL_C[#m2] && m3 == WAL_C[#m3];
     klen = read_le(bytes, off + 22, 4);
     plen = read_le(bytes, off + 26, 4);
-    body_end = off + WAL_HEADER_BYTES + klen + plen;
-    frame_end = body_end + WAL_CRC_BYTES;
+    body_end = off + WAL_C[#headerBytes] + klen + plen;
+    frame_end = body_end + WAL_C[#crcBytes];
     in_bounds = valid_magic && frame_end <= bytes.len();
     crc_ok = if in_bounds then wal_crc32(wal_slice(bytes, off, body_end))
       == read_le(bytes, body_end, 4) else false;
     stag = bytes[off + 5] else #outOfBounds -> 0;
-    ok = crc_ok && (stag == WAL_STRENGTH_TX || stag == WAL_STRENGTH_IDEM || stag == WAL_STRENGTH_RAW);
-    is_commit = bitAnd(bytes[off + 4] else #outOfBounds -> 0, WAL_FLAG_COMMIT) != 0;
+    ok = crc_ok
+      && (stag == WAL_STRENGTH_TAG[#transactional]
+        || stag == WAL_STRENGTH_TAG[#idempotent]
+        || stag == WAL_STRENGTH_TAG[#raw]);
+    is_commit = bitAnd(bytes[off + 4] else #outOfBounds -> 0, WAL_C[#flagCommit]) != 0;
     tx_id = read_le(bytes, off + 14, 8);
-    key_hash = wal_crc32(wal_slice(bytes, off + WAL_HEADER_BYTES, off + WAL_HEADER_BYTES + klen));
+    key_hash = wal_crc32(wal_slice(bytes, off + WAL_C[#headerBytes], off + WAL_C[#headerBytes] + klen));
     prev_tx = tx_pending[tx_id] else #notFound -> 0;
-    next_tx = if ok && stag == WAL_STRENGTH_TX {
+    next_tx = if ok && stag == WAL_STRENGTH_TAG[#transactional] {
       if is_commit then tx_pending.set(tx_id, 0) else tx_pending.set(tx_id, prev_tx + 1)
     } else { tx_pending };
-    next_comm = if ok && stag == WAL_STRENGTH_TX && is_commit then committed_tx
+    next_comm = if ok && stag == WAL_STRENGTH_TAG[#transactional] && is_commit then committed_tx
       + prev_tx
       + 1 else committed_tx;
     seen = idem_seen[key_hash] else #notFound -> false;
-    next_idem = if ok && stag == WAL_STRENGTH_IDEM then idem_seen.set(key_hash, true) else idem_seen;
-    next_dups = if ok && stag == WAL_STRENGTH_IDEM && seen then idem_dups + 1 else idem_dups;
-    next_raw = if ok && stag == WAL_STRENGTH_RAW then raw_cnt + 1 else raw_cnt;
+    next_idem = if ok && stag == WAL_STRENGTH_TAG[#idempotent] then idem_seen.set(
+      key_hash,
+      true,
+    ) else idem_seen;
+    next_dups = if ok && stag == WAL_STRENGTH_TAG[#idempotent] && seen then idem_dups + 1 else idem_dups;
+    next_raw = if ok && stag == WAL_STRENGTH_TAG[#raw] then raw_cnt + 1 else raw_cnt;
     off' = if ok then frame_end else off;
     done' = !ok;
     tx_pending' = next_tx;

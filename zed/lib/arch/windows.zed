@@ -30,20 +30,11 @@ WIN64_SHADOW_SPACE_BYTES = 32;
 /// Windows `__chkstk` stack-probe page stride in bytes (`4096`).
 WIN_CHKSTK_PAGE_BYTES = 4096;
 
-/// ASCII `/` forward-slash path separator.
-local ASCII_SLASH = 47;
-
-/// ASCII `.` path component code unit.
-local ASCII_DOT = 46;
-
-/// ASCII `:` NTFS alternate data stream delimiter.
-local ASCII_COLON = 58;
-
-/// ASCII `\` backslash path separator.
-local ASCII_BACKSLASH = 92;
+/// ASCII Windows path-separator, dot, and colon code units.
+local ASCII_C = { #slash -> 47, #dot -> 46, #colon -> 58, #backslash -> 92 };
 
 /// Returns `true` when UTF-16 code unit [c] is a Windows path separator (`\` or `/`).
-local is_win_sep(c: int) -> bool = c == ASCII_BACKSLASH || c == ASCII_SLASH;
+local is_win_sep(c: int) -> bool = c == ASCII_C[#backslash] || c == ASCII_C[#slash];
 
 /// Returns the Windows UTF-16 reparse-point-safe capability-confined filesystem policy.
 windows_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
@@ -64,7 +55,7 @@ local win_has_dotdot(p: [int]) -> bool {
     c1 = p[i + 1] else #outOfBounds -> 0;
     prev_sep = i == 0 || is_win_sep(p[i - 1] else #outOfBounds -> 0);
     next_sep = i + 2 >= n || is_win_sep(p[i + 2] else #outOfBounds -> 0);
-    found' = prev_sep && c0 == ASCII_DOT && c1 == ASCII_DOT && next_sep;
+    found' = prev_sep && c0 == ASCII_C[#dot] && c1 == ASCII_C[#dot] && next_sep;
   }.found
 }
 
@@ -85,7 +76,7 @@ windows_check_confined_path(root_u16: [int], resolved_u16: [int], is_reparse_poi
     has_ads = loop i {
       initial .found = false;
       while i < pn && !found;
-      found' = i >= rn && (resolved_u16[i] else #outOfBounds -> 0) == ASCII_COLON;
+      found' = i >= rn && (resolved_u16[i] else #outOfBounds -> 0) == ASCII_C[#colon];
     }.found;
     if has_nul || has_ads { #invalidPath } else if win_has_dotdot(resolved_u16) { #pathTraversal } else {
       pref_ok = loop i {

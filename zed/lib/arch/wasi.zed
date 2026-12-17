@@ -13,14 +13,8 @@ WASI_LOOKUP_NO_SYMLINKS = 0;
 /// First valid preopened directory file descriptor in `wasi_snapshot_preview1` (`3`, after stdio `0..=2`).
 WASI_FIRST_PREOPEN_FD = 3;
 
-/// ASCII `/` path separator byte.
-local ASCII_SLASH = 47;
-
-/// ASCII `.` path component byte.
-local ASCII_DOT = 46;
-
-/// ASCII `\` backslash byte rejected in WASI relative paths.
-local ASCII_BACKSLASH = 92;
+/// ASCII path-separator and dot byte values.
+local ASCII_C = { #slash -> 47, #dot -> 46, #backslash -> 92 };
 
 /// Returns the WASI preopened directory FD `path_open` confinement policy.
 wasi_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
@@ -41,19 +35,19 @@ wasi_check_preopen_path(preopen_fd: int, rel_bytes: [int], has_symlink_hop: bool
   n = rel_bytes.len;
   if preopen_fd < WASI_FIRST_PREOPEN_FD || n == 0 { #invalidPath } else if (rel_bytes[0]
     else #outOfBounds -> 0)
-    == ASCII_SLASH { #pathTraversal } else if has_symlink_hop { #symlinkEscape } else {
+    == ASCII_C[#slash] { #pathTraversal } else if has_symlink_hop { #symlinkEscape } else {
     st = loop i {
       initial .bad_ch = false;
       initial .bad_dd = false;
       while i < n && !bad_ch && !bad_dd;
       b = rel_bytes[i] else #outOfBounds -> 0;
-      bad_ch' = b == 0 || b == ASCII_BACKSLASH;
-      prev_sep = i == 0 || (rel_bytes[i - 1] else #outOfBounds -> 0) == ASCII_SLASH;
-      next_sep = i + 2 == n || (rel_bytes[i + 2] else #outOfBounds -> 0) == ASCII_SLASH;
+      bad_ch' = b == 0 || b == ASCII_C[#backslash];
+      prev_sep = i == 0 || (rel_bytes[i - 1] else #outOfBounds -> 0) == ASCII_C[#slash];
+      next_sep = i + 2 == n || (rel_bytes[i + 2] else #outOfBounds -> 0) == ASCII_C[#slash];
       bad_dd' = prev_sep
-        && b == ASCII_DOT
+        && b == ASCII_C[#dot]
         && i + 1 < n
-        && (rel_bytes[i + 1] else #outOfBounds -> 0) == ASCII_DOT
+        && (rel_bytes[i + 1] else #outOfBounds -> 0) == ASCII_C[#dot]
         && next_sep;
     };
     if st.bad_ch { #invalidPath } else if st.bad_dd { #pathTraversal } else { #ok }

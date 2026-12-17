@@ -22,8 +22,16 @@ struct TcYamlScanStep {
   lerr: int = 0,
 }
 
-/// Maximum nested flow-collection (`[` / `{`) depth allowed per YAML line.
-local YAML_MAX_FLOW_DEPTH = 64;
+/// Safe YAML 1.2 scanner and anchor-table layout constants.
+local YAML_C = {
+  #maxFlowDepth -> 64,
+  #ancStride -> 5,
+  #ancWeight -> 3,
+  #ancOpen -> 4,
+  #actStride -> 4,
+  #actPend -> 3,
+  #initBktCap -> 16,
+};
 
 /// Reads octet [i] from [buf], or `-1` out of range.
 tc_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd(
@@ -143,24 +151,6 @@ local tc_scan_qstr(buf: [int], start: int, end_pos: int, q: int) -> int {
   if st.closed && !st.bad then st.p else -1
 }
 
-/// Anchor record stride (`[off, len, next, weight, open]`).
-local ANC_STRIDE = 5;
-
-/// Anchor field offset for weight.
-local ANC_WEIGHT = 3;
-
-/// Anchor field offset for open-recursion count.
-local ANC_OPEN = 4;
-
-/// Active indentation frame stride (`[id, ind, is_map, pend]`).
-local ACT_STRIDE = 4;
-
-/// Active frame offset for pending subtree node weight.
-local ACT_PEND = 3;
-
-/// Initial power-of-two anchor hash bucket count.
-local INIT_BKT_CAP = 16;
-
 local tc_find_anchor(buf: [int], anc: [int], bkt: [int], s: int, e: int) -> int {
   cap = bkt.len();
   if cap == 0 { -1 } else {
@@ -170,7 +160,7 @@ local tc_find_anchor(buf: [int], anc: [int], bkt: [int], s: int, e: int) -> int 
       initial cur = tc_get(bkt, slot, -1);
       initial .found = -1;
       while cur >= 0 && found < 0;
-      base = cur * ANC_STRIDE;
+      base = cur * YAML_C[#ancStride];
       eq = tc_slice_eq(buf, tc_get(anc, base, 0), tc_get(anc, base + 1, 0), s, len);
       found' = if eq then cur else -1;
       cur' = if eq then -1 else tc_get(anc, base + 2, -1);
@@ -181,12 +171,12 @@ local tc_find_anchor(buf: [int], anc: [int], bkt: [int], s: int, e: int) -> int 
 local tc_set_i(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> [];
 
 local tc_rehash_anchors(buf: [int], anc: [int], new_cap: int) -> ([int], [int]) {
-  cnt = anc.len() div ANC_STRIDE;
+  cnt = anc.len() div YAML_C[#ancStride];
   lp = loop i {
     initial .bkt = for _k in 0..<new_cap { -1 };
     initial .na = anc;
     while i < cnt;
-    base = i * ANC_STRIDE;
+    base = i * YAML_C[#ancStride];
     o = tc_get(na, base, 0);
     l = tc_get(na, base + 1, 0);
     slot = bitAnd(tc_hash_slice(buf, o, o + l), new_cap - 1);
@@ -262,10 +252,10 @@ local tc_scan_yaml_line(
         lerr' = 1;
       } else {
         aidx = tc_find_anchor(buf, anc, bkt, q + 1, ae);
-        base = aidx * ANC_STRIDE;
-        nw = if aidx >= 0 then lw + tc_get(anc, base + ANC_WEIGHT, 1) else lw;
+        base = aidx * YAML_C[#ancStride];
+        nw = if aidx >= 0 then lw + tc_get(anc, base + YAML_C[#ancWeight], 1) else lw;
         na = la + 1;
-        ec = if aidx < 0 { 3 } else if tc_get(anc, base + ANC_OPEN, 0) > 0
+        ec = if aidx < 0 { 3 } else if tc_get(anc, base + YAML_C[#ancOpen], 0) > 0
           || aliases + na > max_alias
           || nodes + nw > max_nodes { 2 } else { 0 };
         q' = if ec == 0 then ae else q;
@@ -278,7 +268,7 @@ local tc_scan_yaml_line(
       q' = if u8 < 0 then q else q + u8;
       lerr' = if u8 < 0 then 1 else 0;
     } else if c is int[91, 123] {
-      too_deep = fstk.len() >= YAML_MAX_FLOW_DEPTH || nodes + lw + 1 > max_nodes;
+      too_deep = fstk.len() >= YAML_C[#maxFlowDepth] || nodes + lw + 1 > max_nodes;
       q' = q + 1;
       fstk' = if too_deep then fstk else fstk.push(if c == 91 then 1 else 2);
       lw' = if too_deep then lw else lw + 1;
@@ -301,7 +291,7 @@ local tc_scan_yaml_line(
 
 local tc_need_pop(act: [int], ind: int, is_dash: bool, pop_all: bool) -> bool {
   n = act.len();
-  n >= ACT_STRIDE
+  n >= YAML_C[#actStride]
     && (pop_all
       || tc_get(act, n - 3, -1) > ind
       || tc_get(act, n - 3, -1) == ind && !(is_dash && tc_get(act, n - 2, 0) == 1))
@@ -316,20 +306,20 @@ local tc_pop_closed(anc: [int], act: [int], ind: int, is_dash: bool, pop_all: bo
       initial .a = anc;
       initial .s = act;
       while tc_need_pop(s, ind, is_dash, pop_all);
-      base = s.len() - ACT_STRIDE;
+      base = s.len() - YAML_C[#actStride];
       id = tc_get(s, base, -1);
-      pw = tc_get(s, base + ACT_PEND, 0);
-      ab = id * ANC_STRIDE;
-      a1 = if id >= 0 && ab + ANC_OPEN < a.len() && pw > 0 {
-        nw = tc_cap_add(tc_get(a, ab + ANC_WEIGHT, 1), pw, max_nodes + 1);
-        tc_set_i(a, ab + ANC_WEIGHT, nw)
+      pw = tc_get(s, base + YAML_C[#actPend], 0);
+      ab = id * YAML_C[#ancStride];
+      a1 = if id >= 0 && ab + YAML_C[#ancOpen] < a.len() && pw > 0 {
+        nw = tc_cap_add(tc_get(a, ab + YAML_C[#ancWeight], 1), pw, max_nodes + 1);
+        tc_set_i(a, ab + YAML_C[#ancWeight], nw)
       } else { a };
-      oc = tc_get(a1, ab + ANC_OPEN, 0) - 1;
-      a' = if id >= 0 && ab + ANC_OPEN < a1.len() {
-        tc_set_i(a1, ab + ANC_OPEN, if oc > 0 then oc else 0)
+      oc = tc_get(a1, ab + YAML_C[#ancOpen], 0) - 1;
+      a' = if id >= 0 && ab + YAML_C[#ancOpen] < a1.len() {
+        tc_set_i(a1, ab + YAML_C[#ancOpen], if oc > 0 then oc else 0)
       } else { a1 };
       s1 = tc_pop_i(tc_pop_i(tc_pop_i(tc_pop_i(s))));
-      s' = if s1.len() >= ACT_STRIDE && pw > 0 {
+      s' = if s1.len() >= YAML_C[#actStride] && pw > 0 {
         pi = s1.len() - 1;
         np = tc_cap_add(tc_get(s1, pi, 0), pw, max_nodes + 1);
         tc_set_i(s1, pi, np)
@@ -362,7 +352,7 @@ local tc_commit_anchor(
   is_dash: bool,
   max_nodes: int,
 ) -> ([int], [int], [int]) {
-  act1 = if p_act.len() >= ACT_STRIDE {
+  act1 = if p_act.len() >= YAML_C[#actStride] {
     pi = p_act.len() - 1;
     np = tc_cap_add(tc_get(p_act, pi, 0), sc.lw, max_nodes + 1);
     tc_set_i(p_act, pi, np)
@@ -371,12 +361,12 @@ local tc_commit_anchor(
   if !has_def { (p_anc, bkt, act1) } else {
     existing = tc_find_anchor(buf, p_anc, bkt, sc.def_s, sc.def_e);
     cap_lw = if sc.lw > max_nodes + 1 then max_nodes + 1 else sc.lw;
-    new_id = if existing >= 0 then existing else p_anc.len() div ANC_STRIDE;
+    new_id = if existing >= 0 then existing else p_anc.len() div YAML_C[#ancStride];
     upd = if existing >= 0 {
-      ab = existing * ANC_STRIDE;
-      a1 = tc_set_i(p_anc, ab + ANC_WEIGHT, cap_lw);
-      oc = tc_get(a1, ab + ANC_OPEN, 0) + 1;
-      a2 = tc_set_i(a1, ab + ANC_OPEN, oc);
+      ab = existing * YAML_C[#ancStride];
+      a1 = tc_set_i(p_anc, ab + YAML_C[#ancWeight], cap_lw);
+      oc = tc_get(a1, ab + YAML_C[#ancOpen], 0) + 1;
+      a2 = tc_set_i(a1, ab + YAML_C[#ancOpen], oc);
       (a2, bkt)
     } else {
       bcap = bkt.len();
@@ -405,7 +395,7 @@ yaml_parse_safe(buf: [int], max_alias: int, max_nodes: int) -> TcfgStats
       initial .nodes = 0;
       initial .aliases = 0;
       initial .anc: [int] = [];
-      initial .bkt = for _i in 0..<INIT_BKT_CAP { -1 };
+      initial .bkt = for _i in 0..<YAML_C[#initBktCap] { -1 };
       initial .act: [int] = [];
       initial .hash = 2166136261;
       initial .err = 0;
@@ -461,7 +451,7 @@ yaml_parse_safe(buf: [int], max_alias: int, max_nodes: int) -> TcfgStats
       _ -> TcfgStats(
         records: lp.docs,
         entries: lp.nodes,
-        sections: lp.anc.len() div ANC_STRIDE,
+        sections: lp.anc.len() div YAML_C[#ancStride],
         alias_expansions: lp.aliases,
         checksum: lp.hash,
       ),
