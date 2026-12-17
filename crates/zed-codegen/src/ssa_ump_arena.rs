@@ -64,10 +64,16 @@ impl ArenaLowerState {
                 }
             }
         }
+        let mut reg_results = FastHashSet::default();
+        for (_, reg) in zir.regions.iter_enumerated() {
+            reg_results.extend(reg.results.iter().copied());
+        }
         let comps = plan
             .components
             .iter()
-            .filter_map(|c| admit_comp(zir, opt, scalar, &is_stack_excluded, &uses, c))
+            .filter_map(|c| {
+                admit_comp(zir, opt, scalar, &is_stack_excluded, &uses, &reg_results, c)
+            })
             .collect();
         let mut st = Self {
             comps,
@@ -121,6 +127,7 @@ fn admit_comp(
     scalar: &ScalarRetState,
     is_stack_excluded: &dyn Fn(ValueId) -> bool,
     uses: &[Vec<NodeId>],
+    reg_results: &FastHashSet<ValueId>,
     comp: &ArenaComponent,
 ) -> Option<AdmittedComp> {
     let cset: FastHashSet<ValueId> = comp.values.iter().copied().collect();
@@ -163,9 +170,14 @@ fn admit_comp(
                 NodeKind::Prim(PrimOp::TupleMake)
                     if cset.contains(zir.node_outputs(unid)?.first()?) => {}
                 NodeKind::Prim(PrimOp::TupleGet(idx)) if kind => {
+                    let _ = i32::try_from(idx)
+                        .ok()
+                        .and_then(|i| i.checked_mul(16))
+                        .and_then(|o| FLAT_DATA_OFF.checked_add(o))?;
                     let ov = *zir.node_outputs(unid)?.first()?;
                     if needs_rc(ov) {
-                        let safe = opt.repr(ov) == ValRepr::BoxedWord
+                        let safe = !reg_results.contains(&ov)
+                            && opt.repr(ov) == ValRepr::BoxedWord
                             && uses_of(ov).iter().all(|&u| {
                                 matches!(
                                     zir.nodes.get(u).map(|n| n.kind),

@@ -32,10 +32,8 @@ use zed_zir::{NodeKind, PrimOp, RegionId, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
-use crate::ssa_ctrl::ssa_lower_par_bool;
 use crate::ssa_flat_vec::FLAT_LEN_OFF;
 use crate::ssa_lower::{FuncLowerCtx, lower_region};
-use crate::ssa_lower_ext::emit_theta_branch_with_fuel;
 use crate::ssa_lower_frame::push_child_regions;
 use crate::ssa_o15b_push::{FastPushGuard, detect_simple_induction, resolve_bound_i64};
 use crate::tail_lower::{append_merge_params, jump_with_results, unpack_block_results};
@@ -93,27 +91,14 @@ pub(crate) fn try_emit_unswitched_fast_theta<M: Module>(
     );
     let pre_ok = emit_preheader_check(fl, &plan);
     let all_fast = ssa_fast_loop_opt::and_shift_alias_guards(fl, pre_ok, &opt_plan);
-    let fast_header = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, fast_header, param_reprs);
-    let base_param_count = fl.builder.block_params(fast_header).len();
-    ssa_fast_loop_opt::append_fast_header_opt_params(fl, fast_header, &opt_plan);
-    let fast_exit = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, fast_exit, out_reprs);
-    let slow_entry = fl.builder.create_block();
-    fl.builder.set_cold_block(slow_entry);
-
-    let fast_entry = fl.builder.create_block();
-    fl.builder
-        .ins()
-        .brif(all_fast, fast_entry, &[], slow_entry, &[]);
-
-    fl.builder.switch_to_block(fast_entry);
-    fl.builder.seal_block(fast_entry);
-    let mut entry_args = ssa_fast_loop_opt::pack_ssa_block_args(fl, init_vals, param_reprs);
-    entry_args.extend(ssa_fast_loop_opt::emit_fast_entry_opt_args(
-        fl, plan.iv0, &opt_plan,
-    ));
-    fl.builder.ins().jump(fast_header, &entry_args);
+    let (fast_header, base_param_count, fast_exit, slow_entry) = emit_fast_entry_blocks(
+        fl,
+        &plan,
+        &opt_plan,
+        init_vals,
+        (param_reprs, out_reprs),
+        all_fast,
+    );
 
     fl.builder.switch_to_block(fast_header);
     let carried = unpack_block_results(&fl.builder, fast_header, param_reprs)?;
@@ -131,47 +116,78 @@ pub(crate) fn try_emit_unswitched_fast_theta<M: Module>(
             return Err(err);
         }
     };
-    let (&cond_val, next_carried) =
-        crate::need(body_res.split_first(), "fast theta missing continue pred")?;
-    let cond_val = ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);
-    if has_extra && let SsaVal::Bool(cond_b) = cond_val {
-        ssa_fast_loop_opt::emit_fast_branch_with_opt(
-            fl,
-            body,
-            cond_b,
-            next_carried,
-            param_reprs,
-            out_reprs,
-            fast_header,
-            fast_exit,
-            opt_scope,
-        );
-    } else {
-        opt_scope.restore(fl);
-        emit_theta_branch_with_fuel(
-            fl,
-            body,
-            cond_val,
-            next_carried,
-            body_params,
-            param_reprs,
-            out_reprs,
-            fast_header,
-            fast_exit,
-        )?;
-    }
-    fl.builder.seal_block(fast_header);
+    crate::ssa_theta_thread::finish_fast_theta_branch(
+        fl,
+        body,
+        &body_res,
+        body_params,
+        param_reprs,
+        out_reprs,
+        fast_header,
+        fast_exit,
+        has_extra,
+        opt_scope,
+    )?;
+    finish_fast_theta_exits(
+        fl,
+        &plan,
+        init_vals,
+        param_reprs,
+        out_reprs,
+        (fast_header, fast_exit, slow_entry, header_blk, exit_blk),
+    )?;
+    Ok(true)
+}
 
+fn emit_fast_entry_blocks<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    plan: &FastLoopPlan,
+    opt_plan: &ssa_fast_loop_opt::FastLoopOptPlan,
+    init_vals: &[SsaVal],
+    (param_reprs, out_reprs): (&[ValRepr], &[ValRepr]),
+    all_fast: Value,
+) -> (Block, usize, Block, Block) {
+    let fast_header = fl.builder.create_block();
+    append_merge_params(&mut fl.builder, fast_header, param_reprs);
+    let base_param_count = fl.builder.block_params(fast_header).len();
+    ssa_fast_loop_opt::append_fast_header_opt_params(fl, fast_header, opt_plan);
+    let fast_exit = fl.builder.create_block();
+    append_merge_params(&mut fl.builder, fast_exit, out_reprs);
+    let slow_entry = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_entry);
+    let fast_entry = fl.builder.create_block();
+    fl.builder
+        .ins()
+        .brif(all_fast, fast_entry, &[], slow_entry, &[]);
+    fl.builder.switch_to_block(fast_entry);
+    fl.builder.seal_block(fast_entry);
+    let mut entry_args = ssa_fast_loop_opt::pack_ssa_block_args(fl, init_vals, param_reprs);
+    entry_args.extend(ssa_fast_loop_opt::emit_fast_entry_opt_args(
+        fl, plan.iv0, opt_plan,
+    ));
+    fl.builder.ins().jump(fast_header, &entry_args);
+    (fast_header, base_param_count, fast_exit, slow_entry)
+}
+
+fn finish_fast_theta_exits<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    plan: &FastLoopPlan,
+    init_vals: &[SsaVal],
+    param_reprs: &[ValRepr],
+    out_reprs: &[ValRepr],
+    blks: (Block, Block, Block, Block, Block),
+) -> Result<(), CodegenError> {
+    let (fast_header, fast_exit, slow_entry, header_blk, exit_blk) = blks;
+    fl.builder.seal_block(fast_header);
     fl.builder.switch_to_block(fast_exit);
     fl.builder.seal_block(fast_exit);
     let exit_vals = unpack_block_results(&fl.builder, fast_exit, out_reprs)?;
-    commit_fast_push_lengths(fl, &plan, &exit_vals);
+    commit_fast_push_lengths(fl, plan, &exit_vals);
     jump_with_results(&mut fl.builder, exit_blk, &exit_vals, out_reprs);
-
     fl.builder.switch_to_block(slow_entry);
     fl.builder.seal_block(slow_entry);
     jump_with_results(&mut fl.builder, header_blk, init_vals, param_reprs);
-    Ok(true)
+    Ok(())
 }
 
 fn lower_fast_theta_body<M: Module>(

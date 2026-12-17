@@ -341,3 +341,51 @@ pub(crate) fn finish_dispatch_blk<M: Module>(
     emit_sm_switch(fl, next_carried[0], &active_next, ctx);
     Ok(())
 }
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fast-theta branch terminator threads body, reprs, blocks, and opt_scope"
+)]
+pub(crate) fn finish_fast_theta_branch<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    body_res: &[SsaVal],
+    body_params: &[ValueId],
+    param_reprs: &[ValRepr],
+    out_reprs: &[ValRepr],
+    fast_header: Block,
+    fast_exit: Block,
+    has_extra: bool,
+    opt_scope: crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_opt::FastHeaderOptScope,
+) -> Result<(), CodegenError> {
+    let (&cond_val, next_carried) =
+        crate::need(body_res.split_first(), "fast theta missing continue pred")?;
+    let cond_val = crate::ssa_ctrl::ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);
+    if has_extra && let SsaVal::Bool(cond_b) = cond_val {
+        crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_opt::emit_fast_branch_with_opt(
+            fl,
+            body,
+            cond_b,
+            next_carried,
+            param_reprs,
+            out_reprs,
+            fast_header,
+            fast_exit,
+            opt_scope,
+        );
+    } else {
+        opt_scope.restore(fl);
+        crate::ssa_lower_ext::emit_theta_branch_with_fuel(
+            fl,
+            body,
+            cond_val,
+            next_carried,
+            body_params,
+            param_reprs,
+            out_reprs,
+            fast_header,
+            fast_exit,
+        )?;
+    }
+    Ok(())
+}

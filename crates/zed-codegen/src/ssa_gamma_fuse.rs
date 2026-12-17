@@ -158,3 +158,48 @@ pub(crate) fn try_emit_fused_same_cond_gammas<M: Module>(
     emit_rc_ops(fl, rid, &post2_owned, None);
     Ok(true)
 }
+
+pub(crate) fn emit_gamma_branches<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    sel_i64: cranelift_codegen::ir::Value,
+    br_ids: &[RegionId],
+    fwd_vals: &[SsaVal],
+    out_reprs: &[ValRepr],
+    in_tail: bool,
+    mut merge_blk: Option<Block>,
+) -> Result<crate::tail_lower::RegionOutcome, CodegenError> {
+    let br_blocks: Vec<Block> = br_ids.iter().map(|_| fl.builder.create_block()).collect();
+    if br_blocks.len() == 2 {
+        let zero = fl
+            .builder
+            .ins()
+            .iconst(cranelift_codegen::ir::types::I64, 0);
+        let is_one = fl.builder.ins().icmp(
+            cranelift_codegen::ir::condcodes::IntCC::NotEqual,
+            sel_i64,
+            zero,
+        );
+        fl.builder
+            .ins()
+            .brif(is_one, br_blocks[1], &[], br_blocks[0], &[]);
+    } else {
+        let default_blk = *crate::need(br_blocks.last(), "empty gamma branches")?;
+        let cases: Vec<(i64, Block)> = br_blocks[..br_blocks.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(idx, &blk)| (idx as i64, blk))
+            .collect();
+        crate::match_gen::emit_switch_dispatch(&mut fl.builder, sel_i64, &cases, default_blk);
+    }
+    for (&br_rid, &blk) in br_ids.iter().zip(br_blocks.iter()) {
+        fl.builder.switch_to_block(blk);
+        fl.builder.seal_block(blk);
+        crate::ssa_ctrl::bind_region_params(fl, br_rid, fwd_vals);
+        if let crate::tail_lower::RegionOutcome::Value(res) =
+            crate::ssa_lower::lower_region_outcome(fl, br_rid, in_tail)?
+        {
+            crate::tail_lower::jump_to_lazy_merge(&mut fl.builder, &mut merge_blk, &res, out_reprs);
+        }
+    }
+    crate::tail_lower::finish_lazy_merge(&mut fl.builder, merge_blk, out_reprs)
+}

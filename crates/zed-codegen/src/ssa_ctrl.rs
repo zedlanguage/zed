@@ -28,8 +28,7 @@ use crate::ssa_restitute::{
     emit_else_unhandled_drops, emit_extra_callee_tag_drops, release_discarded_else_body_results,
 };
 use crate::tail_lower::{
-    RegionOutcome, append_merge_params, finish_lazy_merge, jump_to_lazy_merge, jump_with_results,
-    unpack_block_results,
+    RegionOutcome, append_merge_params, finish_lazy_merge, jump_with_results, unpack_block_results,
 };
 
 pub(crate) fn bind_region_params<M: Module>(
@@ -118,33 +117,9 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
         return finish_lazy_merge(&mut fl.builder, merge_blk, &out_reprs);
     };
 
-    let br_blocks: Vec<Block> = br_ids.iter().map(|_| fl.builder.create_block()).collect();
-    if br_blocks.len() == 2 {
-        let zero = fl.builder.ins().iconst(types::I64, 0);
-        let is_one = fl.builder.ins().icmp(IntCC::NotEqual, sel_i64, zero);
-        fl.builder
-            .ins()
-            .brif(is_one, br_blocks[1], &[], br_blocks[0], &[]);
-    } else {
-        let default_blk = *crate::need(br_blocks.last(), "empty gamma branches")?;
-        let cases: Vec<(i64, Block)> = br_blocks[..br_blocks.len() - 1]
-            .iter()
-            .enumerate()
-            .map(|(idx, &blk)| (idx as i64, blk))
-            .collect();
-        crate::match_gen::emit_switch_dispatch(&mut fl.builder, sel_i64, &cases, default_blk);
-    }
-
-    for (&br_rid, &blk) in br_ids.iter().zip(br_blocks.iter()) {
-        fl.builder.switch_to_block(blk);
-        fl.builder.seal_block(blk);
-        bind_region_params(fl, br_rid, &fwd_vals);
-        if let RegionOutcome::Value(res) = lower_region_outcome(fl, br_rid, in_tail)? {
-            jump_to_lazy_merge(&mut fl.builder, &mut merge_blk, &res, &out_reprs);
-        }
-    }
-
-    finish_lazy_merge(&mut fl.builder, merge_blk, &out_reprs)
+    crate::ssa_gamma_fuse::emit_gamma_branches(
+        fl, sel_i64, &br_ids, &fwd_vals, &out_reprs, in_tail, merge_blk,
+    )
 }
 
 /// Lowers `NodeKind::Theta` using SSA loop-header and exit block parameters.

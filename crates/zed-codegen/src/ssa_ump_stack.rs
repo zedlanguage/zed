@@ -90,7 +90,7 @@ impl StackOriginTracker {
         (!self.frame_excluded.is_empty()
             || !self.func_stack_excluded.is_empty()
             || !o15b_stack_uniq.is_empty())
-            && self.may_originate_on_stack(zir, o15b_stack_uniq, vid, 8)
+            && self.may_originate_on_stack(zir, o15b_stack_uniq, vid, 32)
     }
 
     pub(super) fn may_originate_on_stack(
@@ -106,7 +106,10 @@ impl StackOriginTracker {
         {
             return true;
         }
-        let Some(vdef) = (depth > 0).then(|| zir.values.get(vid)).flatten() else {
+        if depth == 0 {
+            return false;
+        }
+        let Some(vdef) = zir.values.get(vid) else {
             return false;
         };
         let rec = |v: ValueId| self.may_originate_on_stack(zir, o15b_ex, v, depth - 1);
@@ -194,5 +197,84 @@ impl StackOriginTracker {
             RegionParamParent::ElseHandler(n) => (n, index.checked_sub(1)),
         };
         inp_idx.and_then(|k| zir.node_inputs(nid).and_then(|ins| ins.get(k).copied()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_intern::Interner;
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ValueId, ZirType};
+
+    use super::StackOriginTracker;
+    use crate::ssa_lower_frame::FrameLowerIndex;
+
+    #[test]
+    fn stack_origin_covers_default_arm_record_get_param_and_missing_vid() {
+        let sp = Span::synthetic();
+        let mut it = Interner::new();
+        let f_main = it.intern("main");
+        let af = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+        let atom_f = EdgeFact::typed(ZirType::Atom(None));
+        let rec_f = EdgeFact::unknown();
+        let mut mb = ModuleBuilder::new();
+        let (mf, mr, mps) = mb
+            .begin_function(
+                f_main,
+                &[ParamSpec::new(af.clone()), ParamSpec::new(rec_f)],
+                true,
+                sp,
+            )
+            .expect("begin");
+        mb.set_entry(mf);
+
+        let (eb, ebp) = mb
+            .create_region(RegionKind::ElseBody, &[ParamSpec::new(af.clone())])
+            .expect("else body");
+        let (_, empty_arr) = mb
+            .emit_prim(eb, PrimOp::ArrayMake, &[], af.clone(), sp)
+            .expect("arr");
+        mb.set_region_results(eb, &[empty_arr]).expect("eb res");
+
+        let (def_r, def_p) = mb
+            .create_region(
+                RegionKind::ElseHandler,
+                &[ParamSpec::new(atom_f), ParamSpec::new(af.clone())],
+            )
+            .expect("def arm");
+        mb.set_region_results(def_r, &[def_p[1]]).expect("def res");
+
+        let (_, eh_outs) = mb
+            .emit_else_handle(
+                mr,
+                eb,
+                &[],
+                Some(def_r),
+                &[mps[0]],
+                std::slice::from_ref(&af),
+                sp,
+            )
+            .expect("else_handle");
+        let (_, rget_param) = mb
+            .emit_prim(
+                mr,
+                PrimOp::RecordGet(it.intern("f")),
+                &[mps[1]],
+                af.clone(),
+                sp,
+            )
+            .expect("rget");
+        let _ = ebp;
+        mb.set_region_results(mr, &[eh_outs[0]]).expect("mr res");
+        let m = mb.finish();
+
+        let mut tr = StackOriginTracker::build(&m, &FrameLowerIndex::default());
+        tr.mark_func_stack_resident(mps[0]);
+        let empty = zed_hash::FastHashSet::default();
+        assert!(tr.is_stack_excluded(&m, &empty, eh_outs[0]));
+        assert!(!tr.may_originate_on_stack(&m, &empty, ValueId(u32::MAX), 4));
+        assert!(!tr.may_originate_on_stack(&m, &empty, rget_param, 4));
+        tr.clear_func();
+        assert!(!tr.is_stack_excluded(&m, &empty, eh_outs[0]));
     }
 }

@@ -325,7 +325,7 @@ pub(crate) fn emit_theta_cond_branch<M: Module>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Theta error exit threads cond word, atomic flags, result ValueIds, carried vals, reprs, and exit block"
+    reason = "Theta error exit threads cond word, flags, result ids, carried vals, reprs, and exit"
 )]
 fn emit_theta_err_exit<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -423,7 +423,7 @@ fn emit_lambda_fail_cleanup<M: Module>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "validates one unboxed closure argument tag/bounds and cleans up direct args and owned closure on failure"
+    reason = "validates one unboxed closure arg tag/bounds and cleans up direct args on failure"
 )]
 pub(crate) fn emit_lambda_param_tag_guard<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,

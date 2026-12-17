@@ -316,6 +316,63 @@ fn lower_sm_states<M: Module>(
     Ok(())
 }
 
+fn build_sm_lower_ctx<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    active_slots: Vec<usize>,
+    branch_count: usize,
+    body_params: &[ValueId],
+    init_vals: &[SsaVal],
+    param_reprs: &[ValRepr],
+    out_reprs: &[ValRepr],
+) -> (SmLowerCtx, Vec<SsaVal>) {
+    let active_heap_only: Vec<bool> = active_slots
+        .iter()
+        .map(|&k| {
+            param_reprs[k] == ValRepr::BoxedWord
+                && crate::ssa_flat_push::is_guaranteed_heap_array(
+                    fl.mctx.opt,
+                    fl.mctx.zir,
+                    body_params[k],
+                )
+        })
+        .collect();
+    let active_reprs: Vec<ValRepr> = active_slots
+        .iter()
+        .zip(&active_heap_only)
+        .map(|(&k, &h)| {
+            if h {
+                ValRepr::UnboxedI64
+            } else {
+                param_reprs[k]
+            }
+        })
+        .collect();
+    let active_inits: Vec<SsaVal> = active_slots
+        .iter()
+        .map(|&k| init_vals.get(k).copied().unwrap_or(SsaVal::Unit))
+        .collect();
+    let state_blks: Vec<Block> = (0..branch_count)
+        .map(|_| {
+            let b = fl.builder.create_block();
+            append_merge_params(&mut fl.builder, b, &active_reprs);
+            b
+        })
+        .collect();
+    let exit_blk = fl.builder.create_block();
+    append_merge_params(&mut fl.builder, exit_blk, out_reprs);
+    let ctx = SmLowerCtx {
+        state_blks,
+        exit_blk,
+        dispatch_blk: None,
+        active_slots,
+        active_reprs,
+        active_heap_only,
+        out_reprs: out_reprs.to_vec(),
+        param_reprs: param_reprs.to_vec(),
+    };
+    (ctx, active_inits)
+}
+
 /// Attempts to lower a state-machine `Theta` with direct state-to-state jumps,
 /// invariant parameter elision, and exit-only accumulator elision.
 pub(crate) fn try_emit_state_machine_theta<M: Module>(
@@ -353,57 +410,15 @@ pub(crate) fn try_emit_state_machine_theta<M: Module>(
         crate::ssa_flat_mut_licm::hoist_theta_mut_flat_headers(fl, body, &body_params, &init_vals);
     let licm = hoist_theta_flat_headers(fl, body, &body_params, inputs, &init_vals);
 
-    let active_heap_only: Vec<bool> = plan
-        .active_slots
-        .iter()
-        .map(|&k| {
-            param_reprs[k] == ValRepr::BoxedWord
-                && crate::ssa_flat_push::is_guaranteed_heap_array(
-                    fl.mctx.opt,
-                    fl.mctx.zir,
-                    body_params[k],
-                )
-        })
-        .collect();
-    let active_reprs: Vec<ValRepr> = plan
-        .active_slots
-        .iter()
-        .zip(&active_heap_only)
-        .map(|(&k, &h)| {
-            if h {
-                ValRepr::UnboxedI64
-            } else {
-                param_reprs[k]
-            }
-        })
-        .collect();
-    let active_inits: Vec<SsaVal> = plan
-        .active_slots
-        .iter()
-        .map(|&k| init_vals.get(k).copied().unwrap_or(SsaVal::Unit))
-        .collect();
-    let state_blks: Vec<Block> = plan
-        .branches
-        .iter()
-        .map(|_| {
-            let b = fl.builder.create_block();
-            append_merge_params(&mut fl.builder, b, &active_reprs);
-            b
-        })
-        .collect();
-    let exit_blk = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, exit_blk, &out_reprs);
-
-    let mut ctx = SmLowerCtx {
-        state_blks,
-        exit_blk,
-        dispatch_blk: None,
-        active_slots: plan.active_slots,
-        active_reprs,
-        active_heap_only,
-        out_reprs: out_reprs.clone(),
-        param_reprs: param_reprs.clone(),
-    };
+    let (mut ctx, active_inits) = build_sm_lower_ctx(
+        fl,
+        plan.active_slots,
+        plan.branches.len(),
+        &body_params,
+        &init_vals,
+        &param_reprs,
+        &out_reprs,
+    );
     let init_state_vid = *crate::need(inputs.first(), "theta missing state input")?;
     let init_state_val = init_vals.first().copied().unwrap_or(SsaVal::Unit);
     emit_sm_entry_jump(fl, init_state_vid, init_state_val, &active_inits, &ctx);

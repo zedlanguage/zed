@@ -1,7 +1,7 @@
 //! RVSDG [`ZirModule`] region-to-Cranelift SSA CFG translator (`R1-08a` `ssa-lower`).
 
 use cranelift_codegen::ir::Value;
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{DataId, FuncId as ClifFuncId, Module};
 use zed_ds::{DenseMap, Id};
 use zed_hash::FastHashMap;
@@ -14,21 +14,19 @@ use zed_zir::{
 
 use crate::CodegenError;
 use crate::abi_map::{AtomTable, ConstBlobPool, RtSymbols, SsaVal, ValRepr};
-use crate::closure_gen::{
-    LambdaMeta, declare_lambdas, define_lambda_function, emit_indirect_apply,
-};
+use crate::closure_gen::{LambdaMeta, declare_lambdas, emit_indirect_apply};
 use crate::pmu_ops::emit_port_call_with_pmu;
 use crate::proof_opts::{ModuleOptPlan, NodeOptInfo};
 use crate::scalar_ret_lower as sr;
 use crate::ssa_ctrl::ssa_lower_par_bool::{
-    ParBoolLowerState, declare_par_bool_thunks, define_par_bool_thunks, emit_par_bool,
+    ParBoolLowerState, declare_par_bool_thunks, emit_par_bool,
 };
 use crate::ssa_ctrl::{
     emit_direct_apply, emit_else_handle, emit_gamma, emit_gamma_outcome, emit_theta,
 };
 pub use crate::ssa_ctrl_branch::FuncValMap;
+use crate::ssa_entry::declare_top_funcs;
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
-use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper};
 use crate::ssa_lower_ext::ssa_ump_arena as ua;
 use crate::ssa_lower_ext::{
     LowerExtState, enter_lambda_frame_scope, is_compound_node, lower_lambda_node,
@@ -37,11 +35,11 @@ use crate::ssa_lower_frame::drop_frame_scope_slots;
 pub(crate) use crate::ssa_lower_frame::{LowerInnerOut, LowerOpts};
 use crate::ssa_lower_fuel::ledger::FuelRcLedger;
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
-use crate::ssa_restitute::{declare_restitute_funcs, define_restitute_funcs, emit_region_refills};
+use crate::ssa_restitute::{declare_restitute_funcs, emit_region_refills};
 use crate::ssa_share::{ShareLowerIndex, emit_node_promotions, emit_region_exit_promotions};
 use crate::ssa_slp::{ModuleSlpState, lower_region_nodes};
 use crate::ssa_vec_backends::{finalize_vec_backends, prepare_vec_backends};
-use crate::tail_lower::{RegionOutcome, TailLoopState, define_top_function, lower_tail_node};
+use crate::tail_lower::{RegionOutcome, TailLoopState, lower_tail_node};
 use crate::wavefront_tiled::LoweredWavefront2DFamily;
 
 pub use crate::ssa_lower_types::{LoweredModule, UmpElisionStats};
@@ -267,41 +265,15 @@ pub(crate) fn lower_module_inner<M: Module>(
         .ump
         .arena
         .prune_excluded(zir, &mctx.share, &mctx.ct_rc_scopes);
-    let mut fb_ctx = Box::new(FunctionBuilderContext::new());
-    let func_metas: Vec<FuncMeta> = mctx.funcs.iter().map(|(_, &m)| m).collect();
-    for meta in &func_metas {
-        define_top_function(&mut mctx, *meta, &mut fb_ctx)?;
-        define_entry_wrapper(&mut mctx, *meta, &mut fb_ctx)?;
-    }
-    mctx.ext.clear_func();
-    define_restitute_funcs(&mut mctx, &func_metas, &mut fb_ctx)?;
-    for lmeta in lambda_list {
-        mctx.ext.clear_func();
-        define_lambda_function(&mut mctx, lmeta, &mut fb_ctx)?;
-    }
-    define_par_bool_thunks(&mut mctx, &mut fb_ctx)?;
+    crate::ssa_lower_types::define_all_module_funcs(&mut mctx, lambda_list)?;
     let vec_backends =
         finalize_vec_backends(zir, mctx.clif, opts.backends, opts.strict_share, vec_prep)?;
-    let (dump, inspect) = (mctx.clif_dump.unwrap_or_default(), mctx.inspect_capture);
-    let (share_plan, share_stats) = mctx.share.into_plan_and_stats();
-    let lowered = LoweredModule {
-        funcs: mctx.funcs,
-        blobs: mctx.blobs,
-        debug_funcs: mctx.debug_funcs,
-        tail_calls_lowered: mctx.tail_calls_lowered,
-        frame_callables_lowered: mctx.ext.frame_index.lowered_count,
-        loop_gen_thetas_lowered: mctx.loop_gen_thetas_lowered,
-        linalg_kernels_lowered: mctx.linalg_kernels_lowered,
-        scalar_returns_lowered: mctx.ext.scalar.plan.count(),
+    Ok(crate::ssa_lower_types::into_lower_inner_out(
+        *mctx,
         has_lambdas,
         has_indirect_apply,
-        share_plan,
-        share_stats,
         vec_backends,
-        slp_packs_lowered: mctx.slp.packs_lowered,
-        ump_stats: mctx.ext.ump.stats,
-    };
-    Ok((lowered, dump, inspect))
+    ))
 }
 
 /// Lowers one RVSDG region in its verified [`ModuleRcPlan`] topological order,

@@ -334,7 +334,11 @@ fn is_add_one(zir: &ZirModule, p: ValueId, next: ValueId) -> bool {
     val_node(zir, other)
         .and_then(|(cn, _)| zir.nodes.get(cn))
         .is_some_and(|n| {
-            matches!(n.kind, NodeKind::Const(cid) if matches!(zir.const_val(cid), Some(ConstVal::Int(k)) if k.to_i64() == Some(1)))
+            matches!(
+                n.kind,
+                NodeKind::Const(cid)
+                    if matches!(zir.const_val(cid), Some(ConstVal::Int(k)) if k.to_i64() == Some(1))
+            )
         })
 }
 

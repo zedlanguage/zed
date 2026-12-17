@@ -130,7 +130,7 @@ pub(super) fn prev_is_readonly_and_single_dropped<M: Module>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "node alias/drop walker threads region position, step target, alias set, drop counter, and worklist"
+    reason = "alias/drop walker threads position, step target, alias set, drop count, and worklist"
 )]
 fn check_prev_node<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
@@ -152,8 +152,12 @@ fn check_prev_node<M: Module>(
         {
             return false;
         }
-        if allow_post.is_some() && nops.post.contains(&RcOp::Drop(prev_pvid)) {
-            *drop_count += 1;
+        if allow_post.is_some() {
+            *drop_count += nops
+                .post
+                .iter()
+                .filter(|&&op| op == RcOp::Drop(prev_pvid))
+                .count();
         }
     }
     let ins = zir.node_inputs(nid).unwrap_or(&[]);
