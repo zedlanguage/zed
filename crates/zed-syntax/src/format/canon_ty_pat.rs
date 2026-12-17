@@ -102,16 +102,7 @@ impl CanonFmt<'_> {
                 Some(base) => self.expand_ty_interval_list(base, items),
                 None => self.expand_ty_join(items, "| ", TPREC_AND),
             },
-            Type::Diff { base, without } => {
-                let base_prec = if matches!(self.arena.ty(*base), Some(Type::Diff { .. })) {
-                    TPREC_UNION
-                } else {
-                    TPREC_NOT
-                };
-                self.push_ty(*base, base_prec);
-                self.push_static(" \\ ");
-                self.push_ty(*without, TPREC_NOT);
-            }
+            Type::Diff { base, without } => self.expand_ty_diff(*base, *without),
             Type::Arrow {
                 params,
                 partial,
@@ -128,6 +119,17 @@ impl CanonFmt<'_> {
         if parens {
             self.push_char(')');
         }
+    }
+
+    fn expand_ty_diff(&mut self, base: TypeId, without: TypeId) {
+        let base_prec = if matches!(self.arena.ty(base), Some(Type::Diff { .. })) {
+            TPREC_UNION
+        } else {
+            TPREC_NOT
+        };
+        self.push_ty(base, base_prec);
+        self.push_static(" \\ ");
+        self.push_ty(without, TPREC_NOT);
     }
 
     fn expand_ty_where_prefixes(&mut self, id: TypeId) {

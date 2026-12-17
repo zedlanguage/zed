@@ -14,6 +14,20 @@ enum BodyBraceKind {
     BareLambda,
 }
 
+#[derive(Default)]
+struct BodyBraceScan {
+    saw_lambda_arrow: bool,
+    in_remap: bool,
+    in_else: bool,
+    in_for_head: bool,
+    head_ctrl_braces: usize,
+}
+
+enum BodyBraceStep {
+    Continue(usize),
+    Done(BodyBraceKind),
+}
+
 impl Parser<'_> {
     /// Parses a `{ ... }` expression in ordinary expression or `HEAD` position (`design/02-02 §3.1`).
     pub(crate) fn parse_expr_brace(&mut self, in_head: bool) -> ExprId {
@@ -127,86 +141,86 @@ impl Parser<'_> {
         if self.peek_at(1) == TokenKind::RBrace {
             return BodyBraceKind::Block;
         }
-        let mut saw_lambda_arrow = false;
-        let mut in_remap = false;
-        let mut in_else = false;
-        let mut in_for_head = false;
-        let mut head_ctrl_braces: usize = 0;
+        let mut st = BodyBraceScan::default();
         let mut j = self.pos + 1;
         while let Some(tok) = self.tokens.get(j) {
-            match tok.kind {
-                TokenKind::Kw(Keyword::For) => {
-                    head_ctrl_braces = if in_for_head { head_ctrl_braces + 1 } else { 0 };
-                    in_for_head = true;
-                    j += 1;
-                }
-                TokenKind::Kw(Keyword::If | Keyword::Match | Keyword::Loop) => {
-                    if in_for_head {
-                        head_ctrl_braces += 1;
-                    }
-                    j += 1;
-                }
-                TokenKind::Kw(Keyword::As) => {
-                    if !in_for_head {
-                        in_remap = true;
-                    }
-                    j += 1;
-                }
-                TokenKind::Ident(sym) => {
-                    if in_for_head && self.interner.resolve(sym) == Some("then") {
-                        head_ctrl_braces = head_ctrl_braces.saturating_sub(1);
-                    }
-                    j += 1;
-                }
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
-                    let Some(next_j) = self.skip_body_brace_delim(
-                        j,
-                        tok.kind,
-                        &mut in_for_head,
-                        &mut head_ctrl_braces,
-                    ) else {
-                        return BodyBraceKind::Block;
-                    };
-                    j = next_j;
-                }
-                TokenKind::Kw(Keyword::Else) => {
-                    j = self.step_body_brace_else(j, in_for_head, &mut in_else);
-                }
-                TokenKind::Comma => {
-                    if in_for_head {
-                        j += 1;
-                    } else if in_else && let Some(next_j) = self.else_pattern_arrow_end_at(j + 1) {
-                        j = next_j;
-                    } else {
-                        return BodyBraceKind::Display;
-                    }
-                }
-                TokenKind::Arrow => {
-                    if !in_for_head && !in_remap && !saw_lambda_arrow {
-                        if !self.is_body_lambda_head(j) {
-                            return BodyBraceKind::Display;
-                        }
-                        saw_lambda_arrow = true;
-                    }
-                    j += 1;
-                }
-                TokenKind::BiArrow => {
-                    if !in_for_head && !in_remap && !saw_lambda_arrow {
-                        return BodyBraceKind::Display;
-                    }
-                    j += 1;
-                }
-                TokenKind::RBrace | TokenKind::Eof => {
-                    return if saw_lambda_arrow {
-                        BodyBraceKind::BareLambda
-                    } else {
-                        BodyBraceKind::Block
-                    };
-                }
-                _ => j += 1,
+            match self.step_body_brace_token(j, tok.kind, &mut st) {
+                BodyBraceStep::Continue(next_j) => j = next_j,
+                BodyBraceStep::Done(kind) => return kind,
             }
         }
         BodyBraceKind::Block
+    }
+
+    fn step_body_brace_token(
+        &self,
+        j: usize,
+        kind: TokenKind,
+        st: &mut BodyBraceScan,
+    ) -> BodyBraceStep {
+        match kind {
+            TokenKind::Kw(Keyword::For) => {
+                st.head_ctrl_braces = if st.in_for_head {
+                    st.head_ctrl_braces + 1
+                } else {
+                    0
+                };
+                st.in_for_head = true;
+            }
+            TokenKind::Kw(Keyword::If | Keyword::Match | Keyword::Loop) if st.in_for_head => {
+                st.head_ctrl_braces += 1;
+            }
+            TokenKind::Kw(Keyword::As) if !st.in_for_head => st.in_remap = true,
+            TokenKind::Ident(sym)
+                if st.in_for_head && self.interner.resolve(sym) == Some("then") =>
+            {
+                st.head_ctrl_braces = st.head_ctrl_braces.saturating_sub(1);
+            }
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                return match self.skip_body_brace_delim(
+                    j,
+                    kind,
+                    &mut st.in_for_head,
+                    &mut st.head_ctrl_braces,
+                ) {
+                    Some(next_j) => BodyBraceStep::Continue(next_j),
+                    None => BodyBraceStep::Done(BodyBraceKind::Block),
+                };
+            }
+            TokenKind::Kw(Keyword::Else) => {
+                return BodyBraceStep::Continue(self.step_body_brace_else(
+                    j,
+                    st.in_for_head,
+                    &mut st.in_else,
+                ));
+            }
+            TokenKind::Comma if !st.in_for_head => {
+                if st.in_else
+                    && let Some(next_j) = self.else_pattern_arrow_end_at(j + 1)
+                {
+                    return BodyBraceStep::Continue(next_j);
+                }
+                return BodyBraceStep::Done(BodyBraceKind::Display);
+            }
+            TokenKind::Arrow if !st.in_for_head && !st.in_remap && !st.saw_lambda_arrow => {
+                if !self.is_body_lambda_head(j) {
+                    return BodyBraceStep::Done(BodyBraceKind::Display);
+                }
+                st.saw_lambda_arrow = true;
+            }
+            TokenKind::BiArrow if !st.in_for_head && !st.in_remap && !st.saw_lambda_arrow => {
+                return BodyBraceStep::Done(BodyBraceKind::Display);
+            }
+            TokenKind::RBrace | TokenKind::Eof => {
+                return BodyBraceStep::Done(if st.saw_lambda_arrow {
+                    BodyBraceKind::BareLambda
+                } else {
+                    BodyBraceKind::Block
+                });
+            }
+            _ => {}
+        }
+        BodyBraceStep::Continue(j + 1)
     }
 
     fn skip_body_brace_delim(

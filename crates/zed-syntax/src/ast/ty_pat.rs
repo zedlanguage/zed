@@ -5,19 +5,18 @@ use zed_span::Span;
 
 use super::{AstArena, CallArg, ExprId, PatId, RangeKind, TypeId, insert_sorted_kv};
 
-/// Comparison operator permitted inside bracket type refinements
-/// (`f64[> 0.0]`, `int[<= 5]`, `int[x <= 5]`, `Utf8String[len > 0]`).
+/// Comparison operator inside bracket type refinements (`f64[> 0.0]`, `int[<= 5]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RefineCmpOp {
-    /// Strict less-than (`<`).
+    /// `<`.
     Lt,
-    /// Less-or-equal (`<=`).
+    /// `<=`.
     Le,
-    /// Strict greater-than (`>`).
+    /// `>`.
     Gt,
-    /// Greater-or-equal (`>=`).
+    /// `>=`.
     Ge,
-    /// Equality (`==`).
+    /// `==`.
     Eq,
 }
 
@@ -46,9 +45,8 @@ impl FloatClass {
     /// Returns the canonical surface class keyword.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Finite => "finite",
-        }
+        let Self::Finite = self;
+        "finite"
     }
 }
 
@@ -161,8 +159,7 @@ pub enum BracketRefineItem {
     },
 }
 
-/// Predicate refinement attached to a type: `(s: Utf8String where !s.contains("\n"))`
-/// or `T where pred`.
+/// Predicate refinement attached to a type (`(s: T where p)` or `T where p`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypeWhereRefine {
     /// Bound value name (`Some(s)` for parenthesized `(s: T where p)`).
@@ -173,8 +170,7 @@ pub struct TypeWhereRefine {
     pub span: Span,
 }
 
-/// Compact side tables on [`AstArena`] storing semantic bracket and `where`
-/// refinements without disturbing downstream `Type` enum exhaustiveness.
+/// Side tables on [`AstArena`] storing bracket and `where` refinements.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TypeRefineTables {
     bracket_groups: Vec<(TypeId, Vec<Vec<BracketRefineItem>>)>,
@@ -191,8 +187,7 @@ impl TypeRefineTables {
 }
 
 impl AstArena {
-    /// Updates the recorded source span of a [`Type`] node (used when postfix
-    /// or enclosing refinement syntax extends a base type).
+    /// Updates the recorded source span of a [`Type`] node.
     pub fn set_type_span(&mut self, id: TypeId, span: Span) {
         if let Some(slot) = self.type_spans.get_mut(id.0 as usize) {
             *slot = span;

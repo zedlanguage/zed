@@ -5,6 +5,8 @@
 //! and `Copy` `u32` handles: zero `Box<Expr>` recursion, zero `Rc`/`Arc`,
 //! zero global state, and `#![forbid(unsafe_code)]`.
 
+#![forbid(unsafe_code)]
+
 pub mod ast;
 pub mod ast_eq;
 pub mod compat;
