@@ -34,60 +34,15 @@ import pe_coff_tables.{
   pe_unwind_x64,
 };
 
-import pe_consts.{
-  COFF_CHARS_EXE_LARGE,
-  IMAGE_DIR_BASERELOC,
-  IMAGE_DIR_EXCEPTION,
-  IMAGE_DIR_IAT,
-  IMAGE_DIR_IMPORT,
-  IMAGE_FILE_MACHINE_AMD64,
-  IMAGE_FILE_MACHINE_ARM64,
-  IMAGE_SCN_DATA,
-  IMAGE_SCN_RDATA,
-  IMAGE_SCN_RELOC,
-  IMAGE_SCN_TEXT,
-  IMAGE_SUBSYSTEM_WINDOWS_CUI,
-  PE32PLUS_MAGIC,
-  PE_DLL_CHARS_MODERN,
-  PE_EMPTY_VSIZE,
-  PE_LINKER_MAJOR,
-  PE_NUM_DATA_DIRS,
-  PE_NUM_SECTIONS,
-  PE_OFF_DATA_RVA,
-  PE_OFF_DATA_VSIZE,
-  PE_OFF_GOT_IN,
-  PE_OFF_IDT_IN,
-  PE_OFF_PDATA_RVA,
-  PE_OFF_RDATA_RVA,
-  PE_OFF_RO_IN,
-  PE_OFF_THUNKS,
-  PE_OFF_XDATA_IN,
-  PE_OPT_HDR_SIZE,
-  PE_OS_VER_MAJOR,
-  PE_PDATA_SIZE_A64,
-  PE_PDATA_SIZE_X64,
-  PE_RVA_PDATA,
-  PE_RVA_RDATA,
-  PE_RVA_RELOC,
-  PE_SIG0,
-  PE_SIG1,
-  PE_STACK_HEAP_COMMIT,
-  PE_STACK_HEAP_RESERVE,
-  PE_SUBSYS_MINOR_ARM64,
-  PE_THUNK_SIZE_A64,
-  PE_THUNK_SIZE_X64,
-};
+import pe_consts.{PE_DIR, PE_HDR, PE_IDX};
 
 import reloc_apply.{LinkSyms, apply_section_relocs, got_addrs, import_stub, is_abs64, plan_local_got};
 
 import unit_image.{
   GcResult,
   ImportOrder,
-  SEC_BSS,
-  SEC_DATA,
-  SEC_RODATA,
-  SEC_TEXT,
   SectLayout,
+  UI_SEC,
   UnitImage,
   ui_gc_sections,
   ui_import_order,
@@ -96,22 +51,28 @@ import unit_image.{
 };
 
 /// Preferred image base (`0x140000000`).
-PE_BASE = 5368709120;
+PE_LAYOUT = {
+  #base -> 5368709120,
+  #sectAlign -> 4096,
+  #fileAlign -> 512,
+  #headers -> 1024,
+  #checksumOff -> 216,
+};
 
 /// Section alignment (`4 KiB`).
-PE_SECT_ALIGN = 4096;
 
 /// File alignment (`512 B`).
-PE_FILE_ALIGN = 512;
 
 /// `SizeOfHeaders` (DOS + PE headers + 5 section headers, file-aligned).
-PE_HEADERS = 1024;
 
 /// File offset of the `CheckSum` field (`e_lfanew + 4 + 20 + 64`).
-PE_CHECKSUM_OFF = 216;
+
+PE_BASE = PE_LAYOUT[#base];
+
+PE_SECT_ALIGN = PE_LAYOUT[#sectAlign];
 
 /// Section virtual size: exact length, or `PE_EMPTY_VSIZE` for an empty section.
-local vsize(n: int) -> int = if n == 0 then PE_EMPTY_VSIZE else n;
+local vsize(n: int) -> int = if n == 0 then PE_DIR[#emptyVsize] else n;
 
 /// Fully planned PE32+ image.
 struct PeLayout {
@@ -149,10 +110,10 @@ local pe_unwind(img: UnitImage, gc: GcResult, addr: [int], xdata_va: int) -> PeU
         gb(img.unw_frame, u),
         gb(img.unw_fp, u),
       );
-      st = gb(addr, at) - PE_BASE;
+      st = gb(addr, at) - PE_LAYOUT[#base];
       begin' = begin.push(st);
       end' = end.push(st + sz);
-      info' = info.push(xdata_va - PE_BASE + xdata.len);
+      info' = info.push(xdata_va - PE_LAYOUT[#base] + xdata.len);
       xdata' = pad_to(append(xdata, rec), 4);
     };
   };
@@ -178,25 +139,31 @@ struct PeAddrs {
 local pe_addrs(img: UnitImage, gc: GcResult) -> PeAddrs {
   na = img.atom_sect.len;
   io = ui_import_order(img, gc);
-  thunk_sz = if img.isa == #aarch64 then PE_THUNK_SIZE_A64 else PE_THUNK_SIZE_X64;
-  pdata_sz = if img.isa == #aarch64 then PE_PDATA_SIZE_A64 else PE_PDATA_SIZE_X64;
-  tl = ui_layout_section(img, gc, SEC_TEXT, PE_BASE + PE_SECT_ALIGN, fill(na, 0));
+  thunk_sz = if img.isa == #aarch64 then PE_DIR[#thunkSizeA64] else PE_DIR[#thunkSizeX64];
+  pdata_sz = if img.isa == #aarch64 then PE_DIR[#pdataSizeA64] else PE_DIR[#pdataSizeX64];
+  tl = ui_layout_section(img, gc, UI_SEC[#text], PE_LAYOUT[#base] + PE_LAYOUT[#sectAlign], fill(na, 0));
   thunks_off = align_up(tl.size, 16);
-  rdata_rva = align_up(PE_SECT_ALIGN + vsize(thunks_off + io.order.len * thunk_sz), PE_SECT_ALIGN);
+  rdata_rva = align_up(
+    PE_LAYOUT[#sectAlign] + vsize(thunks_off + io.order.len * thunk_sz),
+    PE_LAYOUT[#sectAlign],
+  );
   iat_size = 8 * pe_import_tables(img, io, 0, 0).entries;
   ro_in = align_up(iat_size, 16);
-  ro = ui_layout_section(img, gc, SEC_RODATA, PE_BASE + rdata_rva + ro_in, tl.addr);
+  ro = ui_layout_section(img, gc, UI_SEC[#rodata], PE_LAYOUT[#base] + rdata_rva + ro_in, tl.addr);
   xdata_in = align_up(ro_in + ro.size, 4);
-  uw = pe_unwind(img, gc, tl.addr, PE_BASE + rdata_rva + xdata_in);
+  uw = pe_unwind(img, gc, tl.addr, PE_LAYOUT[#base] + rdata_rva + xdata_in);
   idt_in = align_up(xdata_in + uw.xdata.len, 4);
   it = pe_import_tables(img, io, rdata_rva, rdata_rva + idt_in);
-  pdata_rva = align_up(rdata_rva + vsize(idt_in + it.idt.len + it.ilt.len + it.names.len), PE_SECT_ALIGN);
-  data_rva = align_up(pdata_rva + vsize(uw.begin.len * pdata_sz), PE_SECT_ALIGN);
-  dl = ui_layout_section(img, gc, SEC_DATA, PE_BASE + data_rva, ro.addr);
+  pdata_rva = align_up(
+    rdata_rva + vsize(idt_in + it.idt.len + it.ilt.len + it.names.len),
+    PE_LAYOUT[#sectAlign],
+  );
+  data_rva = align_up(pdata_rva + vsize(uw.begin.len * pdata_sz), PE_LAYOUT[#sectAlign]);
+  dl = ui_layout_section(img, gc, UI_SEC[#data], PE_LAYOUT[#base] + data_rva, ro.addr);
   gp = plan_local_got(img, gc);
   got_in = align_up(dl.size, 8);
-  bss_va = align_up(PE_BASE + data_rva + got_in + 8 * gp.count, 16);
-  bl = ui_layout_section(img, gc, SEC_BSS, bss_va, dl.addr);
+  bss_va = align_up(PE_LAYOUT[#base] + data_rva + got_in + 8 * gp.count, 16);
+  bl = ui_layout_section(img, gc, UI_SEC[#bss], bss_va, dl.addr);
   PeAddrs(
     io:,
     it:,
@@ -214,9 +181,9 @@ local pe_addrs(img: UnitImage, gc: GcResult) -> PeAddrs {
       pdata_rva,
       data_rva,
       got_in,
-      bss_va + bl.size - PE_BASE - data_rva,
+      bss_va + bl.size - PE_LAYOUT[#base] - data_rva,
     ],
-    local_got: got_addrs(gp, PE_BASE + data_rva + got_in),
+    local_got: got_addrs(gp, PE_LAYOUT[#base] + data_rva + got_in),
     got_count: gp.count,
     iat_size:,
   )
@@ -224,14 +191,16 @@ local pe_addrs(img: UnitImage, gc: GcResult) -> PeAddrs {
 
 /// Resolves import thunk / IAT slot addresses.
 local pe_syms(img: UnitImage, a: PeAddrs) -> LinkSyms {
-  thunk_sz = if img.isa == #aarch64 then PE_THUNK_SIZE_A64 else PE_THUNK_SIZE_X64;
+  thunk_sz = if img.isa == #aarch64 then PE_DIR[#thunkSizeA64] else PE_DIR[#thunkSizeX64];
   calls = loop i {
     initial .call: [int] = [];
     initial .slot: [int] = [];
     while i < img.imp_lib.len;
     rk = gb(a.io.rank, i);
-    call' = call.push(PE_BASE + PE_SECT_ALIGN + gb(a.offs, PE_OFF_THUNKS) + thunk_sz * rk);
-    slot' = slot.push(PE_BASE + gb(a.offs, PE_OFF_RDATA_RVA) + 8 * gb(a.it.slot_index, rk));
+    call' = call.push(
+      PE_LAYOUT[#base] + PE_LAYOUT[#sectAlign] + gb(a.offs, PE_IDX[#offThunks]) + thunk_sz * rk,
+    );
+    slot' = slot.push(PE_LAYOUT[#base] + gb(a.offs, PE_IDX[#offRdataRva]) + 8 * gb(a.it.slot_index, rk));
   };
   LinkSyms(
     atom_addr: a.addr,
@@ -245,14 +214,18 @@ local pe_syms(img: UnitImage, a: PeAddrs) -> LinkSyms {
 /// IAT thunks (`.text` tail), local GOT contents, and base-relocation RVAs.
 local pe_aux(img: UnitImage, gc: GcResult, a: PeAddrs) {
   a64 = img.isa == #aarch64;
-  thunk_sz = if a64 then PE_THUNK_SIZE_A64 else PE_THUNK_SIZE_X64;
-  got_base = PE_BASE + gb(a.offs, PE_OFF_DATA_RVA) + gb(a.offs, PE_OFF_GOT_IN);
+  thunk_sz = if a64 then PE_DIR[#thunkSizeA64] else PE_DIR[#thunkSizeX64];
+  got_base = PE_LAYOUT[#base] + gb(a.offs, PE_IDX[#offDataRva]) + gb(a.offs, PE_IDX[#offGotIn]);
   tr = loop k {
     initial .out: [int] = [];
     initial .ok = true;
     while k < a.io.order.len && ok;
-    at = PE_BASE + PE_SECT_ALIGN + gb(a.offs, PE_OFF_THUNKS) + thunk_sz * k;
-    match import_stub(a64, at, PE_BASE + gb(a.offs, PE_OFF_RDATA_RVA) + 8 * gb(a.it.slot_index, k)) {
+    at = PE_LAYOUT[#base] + PE_LAYOUT[#sectAlign] + gb(a.offs, PE_IDX[#offThunks]) + thunk_sz * k;
+    match import_stub(
+      a64,
+      at,
+      PE_LAYOUT[#base] + gb(a.offs, PE_IDX[#offRdataRva]) + 8 * gb(a.it.slot_index, k),
+    ) {
       #relocOverflow -> {
         ok' = false;
       },
@@ -274,13 +247,13 @@ local pe_aux(img: UnitImage, gc: GcResult, a: PeAddrs) {
     while r < img.rel_kind.len;
     at = gb(img.rel_atom, r);
     hit = gb(gc.atom_live, at) == 1 && is_abs64(gb(img.rel_kind, r));
-    out' = if hit then out.push(gb(a.addr, at) + gb(img.rel_off, r) - PE_BASE) else out;
+    out' = if hit then out.push(gb(a.addr, at) + gb(img.rel_off, r) - PE_LAYOUT[#base]) else out;
   }.out;
   .reloc = pe_base_relocs(
     loop i {
       initial .out = abs_rvas;
       while i < a.local_got.len;
-      out' = if gb(a.local_got, i) != 0 then out.push(gb(a.local_got, i) - PE_BASE) else out;
+      out' = if gb(a.local_got, i) != 0 then out.push(gb(a.local_got, i) - PE_LAYOUT[#base]) else out;
     }.out,
   );
 }
@@ -291,45 +264,62 @@ local pe_plan(img: UnitImage, gc: GcResult) -> PeLayout | #linkError {
   syms = pe_syms(img, a);
   aux = pe_aux(img, gc, a);
   o = a.offs;
-  rdata_rva = gb(o, PE_OFF_RDATA_RVA);
-  data_rva = gb(o, PE_OFF_DATA_RVA);
+  rdata_rva = gb(o, PE_IDX[#offRdataRva]);
+  data_rva = gb(o, PE_IDX[#offDataRva]);
   if !aux.thunks_ok || !pe_imports_ok(img, gc) || !pe_unwind_valid(img, gc) { #linkError } else {
-    match apply_section_relocs(img, gc, SEC_TEXT, PE_BASE + PE_SECT_ALIGN, a.text.bytes, syms) {
+    match apply_section_relocs(
+      img,
+      gc,
+      UI_SEC[#text],
+      PE_LAYOUT[#base] + PE_LAYOUT[#sectAlign],
+      a.text.bytes,
+      syms,
+    ) {
       #relocOverflow -> #linkError,
       text -> match apply_section_relocs(
         img,
         gc,
-        SEC_RODATA,
-        PE_BASE + rdata_rva + gb(o, PE_OFF_RO_IN),
+        UI_SEC[#rodata],
+        PE_LAYOUT[#base] + rdata_rva + gb(o, PE_IDX[#offRoIn]),
         a.ro.bytes,
         syms,
       ) {
         #relocOverflow -> #linkError,
-        rodata -> match apply_section_relocs(img, gc, SEC_DATA, PE_BASE + data_rva, a.dl.bytes, syms) {
+        rodata -> match apply_section_relocs(
+          img,
+          gc,
+          UI_SEC[#data],
+          PE_LAYOUT[#base] + data_rva,
+          a.dl.bytes,
+          syms,
+        ) {
           #relocOverflow -> #linkError,
           data -> {
             rd1 = append(
-              pad_len(append(pad_len(a.it.iat, gb(o, PE_OFF_RO_IN)), rodata), gb(o, PE_OFF_XDATA_IN)),
+              pad_len(append(pad_len(a.it.iat, gb(o, PE_IDX[#offRoIn])), rodata), gb(o, PE_IDX[#offXdataIn])),
               a.uw.xdata,
             );
-            rd2 = append(append(append(pad_len(rd1, gb(o, PE_OFF_IDT_IN)), a.it.idt), a.it.ilt), a.it.names);
+            rd2 = append(
+              append(append(pad_len(rd1, gb(o, PE_IDX[#offIdtIn])), a.it.idt), a.it.ilt),
+              a.it.names,
+            );
             PeLayout(
               a64: img.isa == #aarch64,
-              entry_rva: gb(a.addr, img.entry) - PE_BASE,
-              text: append(pad_len(text, gb(o, PE_OFF_THUNKS)), aux.thunks),
+              entry_rva: gb(a.addr, img.entry) - PE_LAYOUT[#base],
+              text: append(pad_len(text, gb(o, PE_IDX[#offThunks])), aux.thunks),
               rdata: rd2,
               pdata: pe_pdata(img.isa == #aarch64, a.uw.begin, a.uw.end, a.uw.info),
-              data: append(pad_len(data, gb(o, PE_OFF_GOT_IN)), aux.got),
+              data: append(pad_len(data, gb(o, PE_IDX[#offGotIn])), aux.got),
               reloc: aux.reloc,
               rvas: [
-                PE_SECT_ALIGN,
+                PE_LAYOUT[#sectAlign],
                 rdata_rva,
-                gb(o, PE_OFF_PDATA_RVA),
+                gb(o, PE_IDX[#offPdataRva]),
                 data_rva,
-                align_up(data_rva + vsize(gb(o, PE_OFF_DATA_VSIZE)), PE_SECT_ALIGN),
+                align_up(data_rva + vsize(gb(o, PE_IDX[#offDataVsize])), PE_LAYOUT[#sectAlign]),
               ],
-              data_vsize: gb(o, PE_OFF_DATA_VSIZE),
-              idt_rva: if a.io.order.len == 0 then 0 else rdata_rva + gb(o, PE_OFF_IDT_IN),
+              data_vsize: gb(o, PE_IDX[#offDataVsize]),
+              idt_rva: if a.io.order.len == 0 then 0 else rdata_rva + gb(o, PE_IDX[#offIdtIn]),
               idt_size: if a.io.order.len == 0 then 0 else a.it.idt.len,
               iat_size: a.iat_size,
             )
@@ -364,16 +354,16 @@ local push_u64s(buf: [int], xs: [int]) -> [int] = loop i {
 /// Appends the 16 PE32+ data-directory `(RVA, Size)` entries onto [opt4].
 local pe_data_dirs(opt4: [int], l: PeLayout) -> [int] = loop d {
   initial .o = opt4;
-  while d < PE_NUM_DATA_DIRS;
-  rva0 = if d == IMAGE_DIR_IMPORT then l.idt_rva else if d == IMAGE_DIR_EXCEPTION then gb(
+  while d < PE_HDR[#numDataDirs];
+  rva0 = if d == PE_DIR[#import] then l.idt_rva else if d == PE_DIR[#exception] then gb(
     l.rvas,
-    PE_RVA_PDATA,
-  ) else if d == IMAGE_DIR_BASERELOC then gb(l.rvas, PE_RVA_RELOC) else if d == IMAGE_DIR_IAT then gb(
+    PE_IDX[#rvaPdata],
+  ) else if d == PE_DIR[#basereloc] then gb(l.rvas, PE_IDX[#rvaReloc]) else if d == PE_DIR[#iat] then gb(
     l.rvas,
-    PE_RVA_RDATA,
+    PE_IDX[#rvaRdata],
   ) else 0;
-  size = if d == IMAGE_DIR_IMPORT then l.idt_size else if d == IMAGE_DIR_EXCEPTION then l.pdata.len else if d
-    == IMAGE_DIR_BASERELOC then l.reloc.len else if d == IMAGE_DIR_IAT then l.iat_size else 0;
+  size = if d == PE_DIR[#import] then l.idt_size else if d == PE_DIR[#exception] then l.pdata.len else if d
+    == PE_DIR[#basereloc] then l.reloc.len else if d == PE_DIR[#iat] then l.iat_size else 0;
   o' = push_u32(push_u32(o, if size == 0 then 0 else rva0), size);
 }.o;
 
@@ -383,51 +373,59 @@ local pe_emit(l: PeLayout) -> [int] {
   raw = loop i {
     initial .offs: [int] = [];
     initial .sizes: [int] = [];
-    initial pos = PE_HEADERS;
-    while i < PE_NUM_SECTIONS;
-    sz = align_up((secs[i] else #outOfBounds -> []).len, PE_FILE_ALIGN);
+    initial pos = PE_LAYOUT[#headers];
+    while i < PE_HDR[#numSections];
+    sz = align_up((secs[i] else #outOfBounds -> []).len, PE_LAYOUT[#fileAlign]);
     offs' = offs.push(if sz == 0 then 0 else pos);
     sizes' = sizes.push(sz);
     pos' = pos + sz;
   };
   vs = [vsize(l.text.len), vsize(l.rdata.len), vsize(l.pdata.len), vsize(l.data_vsize), vsize(l.reloc.len)];
-  image_size = align_up(gb(l.rvas, PE_RVA_RELOC) + gb(vs, PE_RVA_RELOC), PE_SECT_ALIGN);
+  image_size = align_up(gb(l.rvas, PE_IDX[#rvaReloc]) + gb(vs, PE_IDX[#rvaReloc]), PE_LAYOUT[#sectAlign]);
   dos = pe_dos_header();
-  mach = if l.a64 then IMAGE_FILE_MACHINE_ARM64 else IMAGE_FILE_MACHINE_AMD64;
+  mach = if l.a64 then PE_HDR[#machineArm64] else PE_HDR[#machineAmd64];
   coff = push_u16(
-    push_u32s(push_u16s(append(dos, [PE_SIG0, PE_SIG1, 0, 0]), [mach, PE_NUM_SECTIONS]), [0, 0, 0]),
-    PE_OPT_HDR_SIZE,
+    push_u32s(
+      push_u16s(append(dos, [PE_HDR[#sig0], PE_HDR[#sig1], 0, 0]), [mach, PE_HDR[#numSections]]),
+      [0, 0, 0],
+    ),
+    PE_HDR[#optHdrSize],
   );
   opt0 = push_u32s(
-    push_u16s(coff, [COFF_CHARS_EXE_LARGE, PE32PLUS_MAGIC]).push(PE_LINKER_MAJOR).push(0),
+    push_u16s(coff, [PE_HDR[#coffCharsExeLarge], PE_HDR[#pe32PlusMagic]]).push(PE_HDR[#linkerMajor]).push(0),
     [
       gb(raw.sizes, 0),
       gb(raw.sizes, 1) + gb(raw.sizes, 2) + gb(raw.sizes, 3) + gb(raw.sizes, 4),
       0,
       l.entry_rva,
-      PE_SECT_ALIGN,
+      PE_LAYOUT[#sectAlign],
     ],
   );
-  opt1 = push_u32s(push_u64(opt0, PE_BASE), [PE_SECT_ALIGN, PE_FILE_ALIGN]);
-  sub_minor = if l.a64 then PE_SUBSYS_MINOR_ARM64 else 0;
-  opt2 = push_u16s(opt1, [PE_OS_VER_MAJOR, sub_minor, 0, 0, PE_OS_VER_MAJOR, sub_minor]);
+  opt1 = push_u32s(push_u64(opt0, PE_LAYOUT[#base]), [PE_LAYOUT[#sectAlign], PE_LAYOUT[#fileAlign]]);
+  sub_minor = if l.a64 then PE_HDR[#subsysMinorArm64] else 0;
+  opt2 = push_u16s(opt1, [PE_HDR[#osVerMajor], sub_minor, 0, 0, PE_HDR[#osVerMajor], sub_minor]);
   opt3 = push_u16s(
-    push_u32s(opt2, [0, image_size, PE_HEADERS, 0]),
-    [IMAGE_SUBSYSTEM_WINDOWS_CUI, PE_DLL_CHARS_MODERN],
+    push_u32s(opt2, [0, image_size, PE_LAYOUT[#headers], 0]),
+    [PE_HDR[#subsysWindowsCui], PE_HDR[#dllCharsModern]],
   );
   opt4 = push_u32s(
     push_u64s(
       opt3,
-      [PE_STACK_HEAP_RESERVE, PE_STACK_HEAP_COMMIT, PE_STACK_HEAP_RESERVE, PE_STACK_HEAP_COMMIT],
+      [
+        PE_HDR[#stackHeapReserve],
+        PE_HDR[#stackHeapCommit],
+        PE_HDR[#stackHeapReserve],
+        PE_HDR[#stackHeapCommit],
+      ],
     ),
-    [0, PE_NUM_DATA_DIRS],
+    [0, PE_HDR[#numDataDirs]],
   );
   dirs = pe_data_dirs(opt4, l);
   names = [".text", ".rdata", ".pdata", ".data", ".reloc"];
-  flags = [IMAGE_SCN_TEXT, IMAGE_SCN_RDATA, IMAGE_SCN_RDATA, IMAGE_SCN_DATA, IMAGE_SCN_RELOC];
+  flags = [PE_DIR[#scnText], PE_DIR[#scnRdata], PE_DIR[#scnRdata], PE_DIR[#scnData], PE_DIR[#scnReloc]];
   hdrs = loop i {
     initial .o = dirs;
-    while i < PE_NUM_SECTIONS;
+    while i < PE_HDR[#numSections];
     o' = pe_shdr(
       o,
       names[i] else #outOfBounds -> "",
@@ -439,14 +437,14 @@ local pe_emit(l: PeLayout) -> [int] {
     );
   }.o;
   file = loop i {
-    initial .o = pad_len(hdrs, PE_HEADERS);
-    while i < PE_NUM_SECTIONS;
+    initial .o = pad_len(hdrs, PE_LAYOUT[#headers]);
+    while i < PE_HDR[#numSections];
     o' = if gb(raw.sizes, i) == 0 then o else pad_len(
       append(o, secs[i] else #outOfBounds -> []),
       gb(raw.offs, i) + gb(raw.sizes, i),
     );
   }.o;
-  patch_u32(file, PE_CHECKSUM_OFF, pe_checksum(file))
+  patch_u32(file, PE_LAYOUT[#checksumOff], pe_checksum(file))
 }
 
 /// Links a `UnitImage` into a PE32+ console executable importing only standard OS DLLs.

@@ -8,48 +8,35 @@
 
 import link_bytes.{argsort, fill, gb, sb};
 
-import unit_image.{
-  R_A64_ABS64,
-  R_A64_GOTPAGE21,
-  R_A64_GOTPAGEOFF12,
-  R_A64_LDST64_LO12,
-  R_A64_PAGE21,
-  R_A64_PAGEOFF12,
-  R_WASM_ADDR_I32,
-  R_WASM_MEM_ADDR,
-  R_X64_ABS64,
-  R_X64_GOTPCREL,
-  R_X64_PC32,
-  SEC_TEXT,
-  TGT_ATOM,
-  UnitImage,
-};
+import unit_image.{UI_RELOC, UI_SEC, UI_TGT, UnitImage};
 
-import wasm_link_consts.{X64_CALL_REL32_OP, X64_JMP_REL32_OP};
+import wasm_link_consts.{ISA_ENC};
 
 /// 61-bit FNV-1a mask keeping hash values strictly non-negative in signed `i64`.
-local FNV_MASK_61 = 2305843009213693951;
+local ICF_CFG = {
+  #fnvMask61 -> 2305843009213693951,
+  #fnvPrime64 -> 1099511628211,
+  #fnvOffset64 -> 1469598103934665603,
+  #fnvSeed32 -> 2166136261,
+  #csrAtomStride -> 1073741824,
+  #csrOffStride -> 32,
+  #relSelfTgt -> -2,
+  #relExtStride -> 65536,
+};
 
 /// FNV-1a 64-bit prime multiplier.
-local FNV_PRIME_64 = 1099511628211;
 
 /// FNV-1a 64-bit offset basis.
-local FNV_OFFSET_64 = 1469598103934665603;
 
 /// FNV-1a 32-bit initial seed.
-local FNV_SEED_32 = 2166136261;
 
 /// Composite sort-key stride for atom id in `build_reloc_csr` (`2^30`).
-local CSR_ATOM_STRIDE = 1073741824;
 
 /// Composite sort-key stride for relocation offset in `build_reloc_csr` (`2^5`).
-local CSR_OFF_STRIDE = 32;
 
 /// Sentinel target tag indicating a self-recursive relocation inside `norm_rel_tgt`.
-local REL_SELF_TGT = -2;
 
 /// Bit shift stride packing `rel_ext` above `rel_add` during content hashing.
-local REL_EXT_STRIDE = 65536;
 
 /// Result of running Safe Identical Code Folding on a [UnitImage].
 ///
@@ -62,16 +49,16 @@ local REL_EXT_STRIDE = 65536;
 /// - [passes]: Number of fixed-point congruence passes executed.
 struct IcfResult { image: UnitImage, canon_map: [int], folded_count: int, bytes_saved: int, passes: int }
 
-local is_addr_taking_reloc(kind: int) -> bool = kind == R_X64_ABS64
-  || kind == R_X64_GOTPCREL
-  || kind == R_A64_ABS64
-  || kind == R_A64_PAGE21
-  || kind == R_A64_PAGEOFF12
-  || kind == R_A64_GOTPAGE21
-  || kind == R_A64_GOTPAGEOFF12
-  || kind == R_A64_LDST64_LO12
-  || kind == R_WASM_MEM_ADDR
-  || kind == R_WASM_ADDR_I32;
+local is_addr_taking_reloc(kind: int) -> bool = kind == UI_RELOC[#x64Abs64]
+  || kind == UI_RELOC[#x64Gotpcrel]
+  || kind == UI_RELOC[#a64Abs64]
+  || kind == UI_RELOC[#a64Page21]
+  || kind == UI_RELOC[#a64Pageoff12]
+  || kind == UI_RELOC[#a64Gotpage21]
+  || kind == UI_RELOC[#a64Gotpageoff12]
+  || kind == UI_RELOC[#a64Ldst64Lo12]
+  || kind == UI_RELOC[#wasmMemAddr]
+  || kind == UI_RELOC[#wasmAddrI32];
 
 local compute_pinned(img: UnitImage, addr_taken: [int]) -> [int] {
   na = img.atom_sect.len;
@@ -90,16 +77,16 @@ local compute_pinned(img: UnitImage, addr_taken: [int]) -> [int] {
     tgt = gb(img.rel_tgt, r);
     ext = gb(img.rel_ext, r);
     k = gb(img.rel_kind, r);
-    pc32_addr = k == R_X64_PC32
+    pc32_addr = k == UI_RELOC[#x64Pc32]
       && {
         ro = gb(img.rel_off, r);
         op = if ro > 0 then gb(img.bytes, gb(img.atom_start, src) + ro - 1) else -1;
-        op != X64_CALL_REL32_OP && op != X64_JMP_REL32_OP
+        op != ISA_ENC[#x64CallRel32Op] && op != ISA_ENC[#x64JmpRel32Op]
       };
-    pin_tgt = ext == TGT_ATOM
+    pin_tgt = ext == UI_TGT[#atom]
       && tgt >= 0
       && tgt < na
-      && (is_addr_taking_reloc(k) || pc32_addr || gb(img.atom_sect, src) != SEC_TEXT);
+      && (is_addr_taking_reloc(k) || pc32_addr || gb(img.atom_sect, src) != UI_SEC[#text]);
     p' = if pin_tgt then sb(p, tgt, 1) else p;
   }.p
 }
@@ -113,7 +100,7 @@ local build_reloc_csr(img: UnitImage) -> ([int], [int]) {
     a = gb(img.rel_atom, r);
     off = gb(img.rel_off, r);
     k = gb(img.rel_kind, r);
-    ks' = ks.push(a * CSR_ATOM_STRIDE + off * CSR_OFF_STRIDE + k);
+    ks' = ks.push(a * ICF_CFG[#csrAtomStride] + off * ICF_CFG[#csrOffStride] + k);
   }.ks;
   ord = argsort(keys);
   st = loop i {
@@ -131,20 +118,42 @@ local build_reloc_csr(img: UnitImage) -> ([int], [int]) {
 }
 
 local fnv_mix(h: int, v: int) -> int {
-  x = bitXor(h, bitAnd(v, FNV_MASK_61));
-  bitAnd(x * FNV_PRIME_64 + FNV_OFFSET_64, FNV_MASK_61)
+  x = bitXor(h, bitAnd(v, ICF_CFG[#fnvMask61]));
+  bitAnd(x * ICF_CFG[#fnvPrime64] + ICF_CFG[#fnvOffset64], ICF_CFG[#fnvMask61])
 }
 
 local norm_rel_tgt(img: UnitImage, canon: [int], owner: int, r: int) -> int {
   ext = gb(img.rel_ext, r);
   tgt = gb(img.rel_tgt, r);
-  if ext != TGT_ATOM { tgt } else if tgt == owner { REL_SELF_TGT } else { gb(canon, tgt) }
+  if ext != UI_TGT[#atom] { tgt } else if tgt == owner { ICF_CFG[#relSelfTgt] } else { gb(canon, tgt) }
 }
 
-local atom_content_hash(img: UnitImage, ord: [int], pref: [int], canon: [int], a: int) -> int {
+local build_unwind_map(img: UnitImage) -> [int] = loop u {
+  initial .m = fill(img.atom_sect.len, -1);
+  while u < img.unw_atom.len;
+  a = gb(img.unw_atom, u);
+  m' = if a >= 0 && a < m.len && gb(m, a) < 0 then sb(m, a, u) else m;
+}.m;
+
+local atom_content_hash(
+  img: UnitImage,
+  ord: [int],
+  pref: [int],
+  unw_map: [int],
+  canon: [int],
+  a: int,
+) -> int {
   sz = gb(img.atom_size, a);
   st_off = gb(img.atom_start, a);
-  h0 = fnv_mix(fnv_mix(fnv_mix(FNV_SEED_32, sz), gb(img.atom_align, a)), gb(img.atom_wasm_type, a));
+  ua = gb(unw_map, a);
+  h_base = fnv_mix(
+    fnv_mix(fnv_mix(ICF_CFG[#fnvSeed32], sz), gb(img.atom_align, a)),
+    gb(img.atom_wasm_type, a),
+  );
+  h0 = if ua < 0 then fnv_mix(h_base, 0) else fnv_mix(
+    fnv_mix(fnv_mix(fnv_mix(h_base, 1), gb(img.unw_prolog, ua)), gb(img.unw_frame, ua)),
+    gb(img.unw_fp, ua),
+  );
   h1 = loop i {
     initial .h = h0;
     while i < sz;
@@ -160,22 +169,16 @@ local atom_content_hash(img: UnitImage, ord: [int], pref: [int], canon: [int], a
     h' = fnv_mix(
       fnv_mix(
         fnv_mix(fnv_mix(h, gb(img.rel_off, r)), gb(img.rel_kind, r)),
-        gb(img.rel_ext, r) * REL_EXT_STRIDE + gb(img.rel_add, r),
+        gb(img.rel_ext, r) * ICF_CFG[#relExtStride] + gb(img.rel_add, r),
       ),
       norm_rel_tgt(img, canon, a, r),
     );
   }.h
 }
 
-local atom_unwind_idx(img: UnitImage, a: int) -> int = loop u {
-  initial .found = -1;
-  while u < img.unw_atom.len && found < 0;
-  found' = if gb(img.unw_atom, u) == a then u else found;
-}.found;
-
-local atom_unwind_eq(img: UnitImage, a: int, b: int) -> bool {
-  ua = atom_unwind_idx(img, a);
-  ub = atom_unwind_idx(img, b);
+local atom_unwind_eq(img: UnitImage, unw_map: [int], a: int, b: int) -> bool {
+  ua = gb(unw_map, a);
+  ub = gb(unw_map, b);
   if ua < 0 && ub < 0 { true } else if ua < 0 || ub < 0 { false } else {
     gb(img.unw_prolog, ua) == gb(img.unw_prolog, ub)
       && gb(img.unw_frame, ua) == gb(img.unw_frame, ub)
@@ -183,12 +186,20 @@ local atom_unwind_eq(img: UnitImage, a: int, b: int) -> bool {
   }
 }
 
-local atoms_identical(img: UnitImage, ord: [int], pref: [int], canon: [int], a: int, b: int) -> bool {
+local atoms_identical(
+  img: UnitImage,
+  ord: [int],
+  pref: [int],
+  unw_map: [int],
+  canon: [int],
+  a: int,
+  b: int,
+) -> bool {
   sz = gb(img.atom_size, a);
   if sz != gb(img.atom_size, b)
     || gb(img.atom_align, a) != gb(img.atom_align, b)
     || gb(img.atom_wasm_type, a) != gb(img.atom_wasm_type, b)
-    || !atom_unwind_eq(img, a, b) { false } else {
+    || !atom_unwind_eq(img, unw_map, a, b) { false } else {
     ra0 = gb(pref, a);
     ra1 = gb(pref, a + 1);
     rb0 = gb(pref, b);
@@ -218,37 +229,50 @@ local atoms_identical(img: UnitImage, ord: [int], pref: [int], canon: [int], a: 
   }
 }
 
-local icf_one_pass(img: UnitImage, pinned: [int], ord: [int], pref: [int], canon: [int]) -> ([int], bool) {
+local icf_one_pass(img: UnitImage, pinned: [int], ord: [int], pref: [int], unw_map: [int], canon: [int]) -> (
+  [int],
+  bool,
+) {
   na = img.atom_sect.len;
   cands = loop a {
     initial .ids: [int] = [];
     initial .hs: [int] = [];
     while a < na;
-    ok = gb(img.atom_sect, a) == SEC_TEXT && gb(img.atom_size, a) > 0 && gb(pinned, a) == 0;
+    ok = gb(img.atom_sect, a) == UI_SEC[#text] && gb(img.atom_size, a) > 0 && gb(pinned, a) == 0;
     ids' = if ok then ids.push(a) else ids;
-    hs' = if ok then hs.push(atom_content_hash(img, ord, pref, canon, a)) else hs;
+    hs' = if ok then hs.push(atom_content_hash(img, ord, pref, unw_map, canon, a)) else hs;
   };
   nc = cands.ids.len;
   hord = argsort(cands.hs);
   st = loop idx {
     initial .ncan = canon;
     initial .changed = false;
+    initial reps = fill(nc, 0);
+    initial rlen = 0;
+    initial prev_h = -1;
     while idx < nc;
     pos = gb(hord, idx);
     a = gb(cands.ids, pos);
     ha = gb(cands.hs, pos);
-    // Scan backward within the same hash bucket to find the lowest-id identical representative.
-    rep = loop j {
-      initial .best = a;
-      initial .k = idx - 1;
-      while k >= 0 && gb(cands.hs, gb(hord, k)) == ha;
-      b = gb(cands.ids, gb(hord, k));
-      best' = if b < best && atoms_identical(img, ord, pref, canon, b, a) then b else best;
-      k' = k - 1;
-    }.best;
-    cur = gb(ncan, a);
-    ncan' = if rep < cur then sb(ncan, a, rep) else ncan;
-    changed' = changed || rep < cur;
+    // Stable `argsort` preserves ascending atom ids within each hash bucket; first match is minimal.
+    if idx > 0 && ha == prev_h {
+      hit = loop j {
+        initial .found = -1;
+        while j < rlen && found < 0;
+        b = gb(reps, j);
+        found' = if atoms_identical(img, ord, pref, unw_map, canon, b, a) then b else found;
+      }.found;
+      rep = if hit >= 0 then hit else a;
+      cur = gb(ncan, a);
+      ncan' = if rep < cur then sb(ncan, a, rep) else ncan;
+      changed' = changed || rep < cur;
+      reps' = if hit >= 0 then reps else sb(reps, rlen, a);
+      rlen' = if hit >= 0 then rlen else rlen + 1;
+    } else {
+      reps' = sb(reps, 0, a);
+      rlen' = 1;
+    };
+    prev_h' = ha;
   };
   (st.ncan, st.changed)
 }
@@ -259,7 +283,9 @@ local rewrite_image(img: UnitImage, canon: [int]) -> UnitImage {
     initial .out: [int] = [];
     while r < nrel;
     t = gb(img.rel_tgt, r);
-    out' = out.push(if gb(img.rel_ext, r) == TGT_ATOM && t >= 0 && t < canon.len then gb(canon, t) else t);
+    out' = out.push(
+      if gb(img.rel_ext, r) == UI_TGT[#atom] && t >= 0 && t < canon.len then gb(canon, t) else t,
+    );
   }.out;
   n_roots = loop i {
     initial .out: [int] = [];
@@ -316,6 +342,7 @@ ui_safe_icf(img: UnitImage, addr_taken: [int]) -> IcfResult {
   na = img.atom_sect.len;
   pinned = compute_pinned(img, addr_taken);
   (ord, pref) = build_reloc_csr(img);
+  unw_map = build_unwind_map(img);
   init_canon = loop a {
     initial .c: [int] = [];
     while a < na;
@@ -326,7 +353,7 @@ ui_safe_icf(img: UnitImage, addr_taken: [int]) -> IcfResult {
     initial .ps = 0;
     initial .done = false;
     while !done && iter < na + 1;
-    (nc, ch) = icf_one_pass(img, pinned, ord, pref, c);
+    (nc, ch) = icf_one_pass(img, pinned, ord, pref, unw_map, c);
     c' = nc;
     ps' = iter + 1;
     done' = !ch;

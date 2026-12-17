@@ -6,44 +6,7 @@
 //!
 //! Pure module (`PortCaps = []`). Output bytes depend only on the `UnitImage` (deterministic layout).
 
-import elf_consts.{
-  ELF64_EHDR_SIZE,
-  ELF64_PHDR_SIZE,
-  ELF64_SHDR_SIZE,
-  ELFCLASS64,
-  ELFDATA2LSB,
-  ELFOSABI_SYSV,
-  ELF_MAG0,
-  ELF_MAG1,
-  ELF_MAG2,
-  ELF_MAG3,
-  ELF_PAGE_A64,
-  ELF_PAGE_X64,
-  ELF_PHDR_COUNT,
-  ELF_SHDR_COUNT,
-  ELF_SHSTRNDX,
-  ELF_SHSTR_BSS,
-  ELF_SHSTR_DATA,
-  ELF_SHSTR_RODATA,
-  ELF_SHSTR_SHSTRTAB,
-  ELF_SHSTR_TEXT,
-  EM_AARCH64,
-  EM_X86_64,
-  ET_EXEC,
-  EV_CURRENT,
-  PF_R,
-  PF_RW,
-  PF_RX,
-  PT_GNU_STACK,
-  PT_LOAD,
-  SHF_ALLOC,
-  SHF_ALLOC_EXEC,
-  SHF_ALLOC_WRITE,
-  SHT_NOBITS,
-  SHT_NULL,
-  SHT_PROGBITS,
-  SHT_STRTAB,
-};
+import elf_consts.{ELF_HDR, ELF_IDENT, ELF_PAGE, ELF_SH, ELF_SIZE};
 
 import link_bytes.{align_up, append, fill, gb, pad_len, patch_u64, push_cstr, push_u16, push_u32, push_u64};
 
@@ -59,25 +22,15 @@ import reloc_apply.{
   write_veneers,
 };
 
-import unit_image.{
-  SEC_BSS,
-  SEC_DATA,
-  SEC_RODATA,
-  SEC_TEXT,
-  GcResult,
-  UnitImage,
-  ui_gc_sections,
-  ui_layout_section,
-  ui_validate,
-};
+import unit_image.{GcResult, UI_SEC, UnitImage, ui_gc_sections, ui_layout_section, ui_validate};
 
-import wasm_link_consts.{A64_BRANCH26_LIMIT, A64_VENEER_SIZE};
+import wasm_link_consts.{ISA_ENC};
 
 /// Default static image base (`0x400000`).
-ELF_BASE = 0x400000;
+ELF_LAYOUT = { #base -> 0x400000 };
 
 /// Default AArch64 `BL`/`B` reach (`2^27` bytes = `±128 MiB`).
-A64_BRANCH_REACH = A64_BRANCH26_LIMIT;
+A64_BRANCH_REACH = ISA_ENC[#a64Branch26Limit];
 
 /// Fully resolved ELF64 layout ready for byte emission.
 ///
@@ -112,7 +65,7 @@ struct ElfLayout {
 }
 
 /// File offset of `.text` (64-byte header + four 56-byte program headers).
-local ELF_TEXT_OFF = ELF64_EHDR_SIZE + ELF_PHDR_COUNT * ELF64_PHDR_SIZE;
+local ELF_TEXT_OFF = ELF_SIZE[#ehdr] + ELF_PAGE[#phdrCount] * ELF_SIZE[#phdr];
 
 /// Appends one `Elf64_Phdr`.
 ///
@@ -178,7 +131,7 @@ local count_live(live: [int]) -> int = loop i {
 local elf_plan_text(img: UnitImage, gc: GcResult, a64: bool, text_va: int, limit: int) -> TextLayout {
   na = img.atom_sect.len;
   nr = img.rel_kind.len;
-  prov = ui_layout_section(img, gc, SEC_TEXT, text_va, fill(na, 0));
+  prov = ui_layout_section(img, gc, UI_SEC[#text], text_va, fill(na, 0));
   nbr = loop r {
     initial .n = 0;
     while r < nr;
@@ -191,7 +144,7 @@ local elf_plan_text(img: UnitImage, gc: GcResult, a64: bool, text_va: int, limit
     imp_slot: [],
     veneer: fill(nr, 0),
   );
-  need0 = if a64 then plan_veneers(img, gc, zero_syms, limit, A64_VENEER_SIZE * nbr) else fill(nr, 0);
+  need0 = if a64 then plan_veneers(img, gc, zero_syms, limit, ISA_ENC[#a64VeneerSize] * nbr) else fill(nr, 0);
   tl0 = layout_text_islands(img, gc, need0, text_va, fill(na, 0));
   if !a64 { tl0 } else {
     loop step {
@@ -234,19 +187,19 @@ local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
   gc = ui_gc_sections(img);
   a64 = img.isa == #aarch64;
   na = img.atom_sect.len;
-  page = if a64 then ELF_PAGE_A64 else ELF_PAGE_X64;
-  text_va = ELF_BASE + ELF_TEXT_OFF;
+  page = if a64 then ELF_PAGE[#pageA64] else ELF_PAGE[#pageX64];
+  text_va = ELF_LAYOUT[#base] + ELF_TEXT_OFF;
   tl = elf_plan_text(img, gc, a64, text_va, limit);
   ro_off = align_up(ELF_TEXT_OFF + tl.lay.size, 16);
   ro_va = align_up(text_va + tl.lay.size, page) + ro_off mod page;
-  ro = ui_layout_section(img, gc, SEC_RODATA, ro_va, tl.lay.addr);
+  ro = ui_layout_section(img, gc, UI_SEC[#rodata], ro_va, tl.lay.addr);
   d_off = align_up(ro_off + ro.size, 16);
   d_va = align_up(ro_va + ro.size, page) + d_off mod page;
-  dl = ui_layout_section(img, gc, SEC_DATA, d_va, ro.addr);
+  dl = ui_layout_section(img, gc, UI_SEC[#data], d_va, ro.addr);
   gp = plan_local_got(img, gc);
   got_rel = align_up(dl.size, 8);
   bss_va = align_up(d_va + got_rel + 8 * gp.count, 16);
-  bl = ui_layout_section(img, gc, SEC_BSS, bss_va, dl.addr);
+  bl = ui_layout_section(img, gc, UI_SEC[#bss], bss_va, dl.addr);
   syms = LinkSyms(
     atom_addr: bl.addr,
     atom_got: got_addrs(gp, d_va + got_rel),
@@ -262,14 +215,14 @@ local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
   data0 = append(pad_len(dl.bytes, got_rel), got);
   match write_veneers(img, syms, tl.lay.bytes, text_va) {
     #relocOverflow -> #linkError,
-    text0 -> match apply_section_relocs(img, gc, SEC_TEXT, text_va, text0, syms) {
+    text0 -> match apply_section_relocs(img, gc, UI_SEC[#text], text_va, text0, syms) {
       #relocOverflow -> #linkError,
-      text -> match apply_section_relocs(img, gc, SEC_RODATA, ro_va, ro.bytes, syms) {
+      text -> match apply_section_relocs(img, gc, UI_SEC[#rodata], ro_va, ro.bytes, syms) {
         #relocOverflow -> #linkError,
-        rodata -> match apply_section_relocs(img, gc, SEC_DATA, d_va, data0, syms) {
+        rodata -> match apply_section_relocs(img, gc, UI_SEC[#data], d_va, data0, syms) {
           #relocOverflow -> #linkError,
           data -> ElfLayout(
-            machine: if a64 then EM_AARCH64 else EM_X86_64,
+            machine: if a64 then ELF_HDR[#emAarch64] else ELF_HDR[#emX8664],
             page:,
             entry: gb(bl.addr, img.entry),
             text:,
@@ -302,14 +255,14 @@ local elf_emit(l: ElfLayout) -> [int] {
   );
   sh_off = align_up(shstr_off + shstr.len, 8);
   id = [
-    ELF_MAG0,
-    ELF_MAG1,
-    ELF_MAG2,
-    ELF_MAG3,
-    ELFCLASS64,
-    ELFDATA2LSB,
-    EV_CURRENT,
-    ELFOSABI_SYSV,
+    ELF_IDENT[#mag0],
+    ELF_IDENT[#mag1],
+    ELF_IDENT[#mag2],
+    ELF_IDENT[#mag3],
+    ELF_IDENT[#class64],
+    ELF_IDENT[#data2Lsb],
+    ELF_IDENT[#evCurrent],
+    ELF_IDENT[#osabiSysv],
     0,
     0,
     0,
@@ -320,52 +273,92 @@ local elf_emit(l: ElfLayout) -> [int] {
     0,
   ];
   eh0 = push_u64(
-    push_u64(push_u32(push_u16(push_u16(id, ET_EXEC), l.machine), EV_CURRENT), l.entry),
-    ELF64_EHDR_SIZE,
+    push_u64(push_u32(push_u16(push_u16(id, ELF_HDR[#etExec]), l.machine), ELF_IDENT[#evCurrent]), l.entry),
+    ELF_SIZE[#ehdr],
   );
   eh = push_u16(
     push_u16(
       push_u16(
         push_u16(
-          push_u16(push_u16(push_u32(push_u64(eh0, sh_off), 0), ELF64_EHDR_SIZE), ELF64_PHDR_SIZE),
-          ELF_PHDR_COUNT,
+          push_u16(push_u16(push_u32(push_u64(eh0, sh_off), 0), ELF_SIZE[#ehdr]), ELF_SIZE[#phdr]),
+          ELF_PAGE[#phdrCount],
         ),
-        ELF64_SHDR_SIZE,
+        ELF_SIZE[#shdr],
       ),
-      ELF_SHDR_COUNT,
+      ELF_PAGE[#shdrCount],
     ),
-    ELF_SHSTRNDX,
+    ELF_PAGE[#shstrndx],
   );
-  ph1 = elf_phdr(eh, PT_LOAD, PF_RX, 0, ELF_BASE, text_end, text_end, l.page);
-  ph2 = elf_phdr(ph1, PT_LOAD, PF_R, l.ro_off, l.ro_va, l.rodata.len, l.rodata.len, l.page);
+  ph1 = elf_phdr(eh, ELF_HDR[#ptLoad], ELF_HDR[#pfRx], 0, ELF_LAYOUT[#base], text_end, text_end, l.page);
+  ph2 = elf_phdr(ph1, ELF_HDR[#ptLoad], ELF_HDR[#pfR], l.ro_off, l.ro_va, l.rodata.len, l.rodata.len, l.page);
   bss_end = l.bss_va + l.bss_size - l.d_va;
   ph3 = elf_phdr(
     ph2,
-    PT_LOAD,
-    PF_RW,
+    ELF_HDR[#ptLoad],
+    ELF_HDR[#pfRw],
     l.d_off,
     l.d_va,
     l.data.len,
     if bss_end > l.data.len then bss_end else l.data.len,
     l.page,
   );
-  ph4 = elf_phdr(ph3, PT_GNU_STACK, PF_RW, 0, 0, 0, 0, 16);
+  ph4 = elf_phdr(ph3, ELF_HDR[#ptGnuStack], ELF_HDR[#pfRw], 0, 0, 0, 0, 16);
   f1 = append(pad_len(ph4, ELF_TEXT_OFF), l.text);
   f2 = append(pad_len(f1, l.ro_off), l.rodata);
   f3 = append(append(pad_len(f2, l.d_off), l.data), shstr);
-  s0 = elf_shdr(pad_len(f3, sh_off), 0, SHT_NULL, 0, 0, 0, 0, 0);
-  s1 = elf_shdr(s0, ELF_SHSTR_TEXT, SHT_PROGBITS, SHF_ALLOC_EXEC, l.text_va, ELF_TEXT_OFF, l.text.len, 16);
-  s2 = elf_shdr(s1, ELF_SHSTR_RODATA, SHT_PROGBITS, SHF_ALLOC, l.ro_va, l.ro_off, l.rodata.len, 16);
-  s3 = elf_shdr(s2, ELF_SHSTR_DATA, SHT_PROGBITS, SHF_ALLOC_WRITE, l.d_va, l.d_off, l.data.len, 16);
-  s4 = elf_shdr(s3, ELF_SHSTR_BSS, SHT_NOBITS, SHF_ALLOC_WRITE, l.bss_va, shstr_off, l.bss_size, 16);
-  elf_shdr(s4, ELF_SHSTR_SHSTRTAB, SHT_STRTAB, 0, 0, shstr_off, shstr.len, 1)
+  elf_emit_shdrs(pad_len(f3, sh_off), l, shstr_off, shstr.len)
+}
+
+local elf_emit_shdrs(buf: [int], l: ElfLayout, shstr_off: int, shstr_len: int) -> [int] {
+  s0 = elf_shdr(buf, 0, ELF_SH[#shtNull], 0, 0, 0, 0, 0);
+  s1 = elf_shdr(
+    s0,
+    ELF_PAGE[#shstrText],
+    ELF_SH[#shtProgbits],
+    ELF_SH[#shfAllocExec],
+    l.text_va,
+    ELF_TEXT_OFF,
+    l.text.len,
+    16,
+  );
+  s2 = elf_shdr(
+    s1,
+    ELF_PAGE[#shstrRodata],
+    ELF_SH[#shtProgbits],
+    ELF_SH[#shfAlloc],
+    l.ro_va,
+    l.ro_off,
+    l.rodata.len,
+    16,
+  );
+  s3 = elf_shdr(
+    s2,
+    ELF_PAGE[#shstrData],
+    ELF_SH[#shtProgbits],
+    ELF_SH[#shfAllocWrite],
+    l.d_va,
+    l.d_off,
+    l.data.len,
+    16,
+  );
+  s4 = elf_shdr(
+    s3,
+    ELF_PAGE[#shstrBss],
+    ELF_SH[#shtNobits],
+    ELF_SH[#shfAllocWrite],
+    l.bss_va,
+    shstr_off,
+    l.bss_size,
+    16,
+  );
+  elf_shdr(s4, ELF_PAGE[#shstrShstrtab], ELF_SH[#shtStrtab], 0, 0, shstr_off, shstr_len, 1)
 }
 
 /// Links a `UnitImage` into a static ELF64 executable with a configurable AArch64 veneer reach.
 ///
 /// ## Params
 /// - [img]: Native image (`#x86_64` or `#aarch64`) with zero live imports.
-/// - [branch_limit]: AArch64 branch reach for veneer planning ([A64_BRANCH_REACH] by default).
+/// - [branch_limit]: AArch64 branch reach for veneer planning (`A64_BRANCH_REACH` by default).
 ///
 /// ## Fails
 /// `#linkError` on invalid images, Wasm images, live OS imports, or relocation overflow.

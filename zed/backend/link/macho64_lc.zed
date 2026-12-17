@@ -7,65 +7,14 @@
 
 import link_bytes.{align_up, gb, pad_len, push_cstr, push_fixed_str, push_u32, push_u64};
 
-import macho64_fixups.{MACHO_BASE, MACHO_PAGE};
+import macho64_fixups.{MACHO_LAYOUT};
 
-import macho_consts.{
-  CPU_SUBTYPE_ARM64_ALL,
-  CPU_SUBTYPE_X86_64_ALL,
-  CPU_TYPE_ARM64,
-  CPU_TYPE_X86_64,
-  LC_BUILD_VERSION,
-  LC_BUILD_VERSION_SIZE,
-  LC_CODE_SIGNATURE,
-  LC_DYLD_CHAINED_FIXUPS,
-  LC_DYLD_EXPORTS_TRIE,
-  LC_DYLIB_NAME_OFF,
-  LC_DYLIB_TIMESTAMP,
-  LC_DYLINKER_NAME_OFF,
-  LC_DYLINKER_SIZE,
-  LC_DYSYMTAB,
-  LC_DYSYMTAB_SIZE,
-  LC_LINKEDIT_DATA_SIZE,
-  LC_LOAD_DYLIB,
-  LC_LOAD_DYLIB_SIZE,
-  LC_LOAD_DYLINKER,
-  LC_MAIN,
-  LC_MAIN_SIZE,
-  LC_SEGMENT_64,
-  LC_SYMTAB,
-  LC_SYMTAB_SIZE,
-  LC_UUID,
-  LC_UUID_SIZE,
-  LIBSYSTEM_COMPAT_VER,
-  LIBSYSTEM_CUR_VER,
-  MACHO64_HDR_SIZE,
-  MACHO64_NAME_LEN,
-  MACHO64_SECT_SIZE,
-  MACHO64_SEG_CMD_SIZE,
-  MACHO_NCMDS,
-  MACHO_SIZEOFCMDS,
-  MACOS_SDK_12_0,
-  MH_EXECUTE,
-  MH_FLAGS_PIE_TWOLEVEL,
-  MH_MAGIC_64,
-  PLATFORM_MACOS,
-  SG_READ_ONLY,
-  S_ATTR_PURE_INSTRUCTIONS_SOME,
-  S_ATTR_SYMBOL_STUBS_PURE,
-  S_NON_LAZY_SYMBOL_POINTERS,
-  S_REGULAR,
-  S_ZEROFILL,
-  UUID_BYTE6_MASK,
-  UUID_BYTE8_MASK,
-  UUID_HIGH_BIT,
-  VM_PROT_NONE,
-  VM_PROT_READ,
-  VM_PROT_RW,
-  VM_PROT_RX,
-};
+import macho_consts.{MACHO_CS, MACHO_HDR, MACHO_LC, MACHO_VM};
 
 /// End of the header + 15 load commands (`32 + 1152`), where `__text` starts.
-MACHO_HDR_END = MACHO64_HDR_SIZE + MACHO_SIZEOFCMDS;
+local UUID_IDX = { #ver -> 6, #var -> 8 };
+
+MACHO_HDR_END = MACHO_HDR[#hdrSize] + MACHO_LC[#sizeofcmds];
 
 /// Fully planned Mach-O image contents.
 ///
@@ -136,8 +85,8 @@ local seg64(
   nsects: int,
   flags: int,
 ) -> [int] {
-  cmd_sz = MACHO64_SEG_CMD_SIZE + MACHO64_SECT_SIZE * nsects;
-  b0 = push_fixed_str(push_u32(push_u32(buf, LC_SEGMENT_64), cmd_sz), name, MACHO64_NAME_LEN);
+  cmd_sz = MACHO_HDR[#segCmdSize] + MACHO_HDR[#sectSize] * nsects;
+  b0 = push_fixed_str(push_u32(push_u32(buf, MACHO_LC[#segment64]), cmd_sz), name, MACHO_HDR[#nameLen]);
   b1 = push_u64(push_u64(push_u64(push_u64(b0, va), vmsize), off), filesize);
   push_u32(push_u32(push_u32(push_u32(b1, prot), prot), nsects), flags)
 }
@@ -165,7 +114,7 @@ local sect64(
   flags: int,
   r2: int,
 ) -> [int] {
-  b0 = push_fixed_str(push_fixed_str(buf, sect, MACHO64_NAME_LEN), seg, MACHO64_NAME_LEN);
+  b0 = push_fixed_str(push_fixed_str(buf, sect, MACHO_HDR[#nameLen]), seg, MACHO_HDR[#nameLen]);
   b1 = push_u32(push_u32(push_u64(push_u64(b0, addr), size), off), align);
   push_u32(push_u32(push_u32(push_u32(push_u32(push_u32(b1, 0), 0), flags), 0), r2), 0)
 }
@@ -178,7 +127,7 @@ local sect64(
 /// - [off]: `dataoff`.
 /// - [size]: `datasize`.
 local ledata(buf: [int], cmd: int, off: int, size: int) -> [int] = push_u32(
-  push_u32(push_u32(push_u32(buf, cmd), LC_LINKEDIT_DATA_SIZE), off),
+  push_u32(push_u32(push_u32(buf, cmd), MACHO_LC[#linkeditDataSize]), off),
   size,
 );
 
@@ -189,67 +138,91 @@ local ledata(buf: [int], cmd: int, off: int, size: int) -> [int] = push_u32(
 /// - [l]: Planned layout.
 /// - [le_off]: `__LINKEDIT` file offset.
 /// - [le_size]: `__LINKEDIT` file size.
-local macho_segments(buf: [int], l: MachoLayout, le_off: int, le_size: int) -> [int] {
-  dc_off = l.text_seg;
-  d_off = dc_off + l.dc_size;
-  s0 = seg64(buf, "__PAGEZERO", 0, MACHO_BASE, 0, 0, VM_PROT_NONE, 0, 0);
-  s1 = seg64(s0, "__TEXT", MACHO_BASE, l.text_seg, 0, l.text_seg, VM_PROT_RX, 3, 0);
+local macho_text_segment(buf: [int], l: MachoLayout) -> [int] {
+  s0 = seg64(buf, "__PAGEZERO", 0, MACHO_LAYOUT[#base], 0, 0, MACHO_VM[#protNone], 0, 0);
+  s1 = seg64(s0, "__TEXT", MACHO_LAYOUT[#base], l.text_seg, 0, l.text_seg, MACHO_VM[#protRx], 3, 0);
   t1 = sect64(
     s1,
     "__text",
     "__TEXT",
-    MACHO_BASE + MACHO_HDR_END,
+    MACHO_LAYOUT[#base] + MACHO_HDR_END,
     l.text_size,
     MACHO_HDR_END,
     4,
-    S_ATTR_PURE_INSTRUCTIONS_SOME,
+    MACHO_VM[#sAttrPureInstructionsSome],
     0,
   );
   t2 = sect64(
     t1,
     "__stubs",
     "__TEXT",
-    MACHO_BASE + l.stubs_off,
+    MACHO_LAYOUT[#base] + l.stubs_off,
     l.nstubs * l.stub_sz,
     l.stubs_off,
     if l.a64 then 2 else 1,
-    S_ATTR_SYMBOL_STUBS_PURE,
+    MACHO_VM[#sAttrSymbolStubsPure],
     l.stub_sz,
   );
-  t3 = sect64(t2, "__const", "__TEXT", MACHO_BASE + l.const_off, l.const_size, l.const_off, 4, S_REGULAR, 0);
+  sect64(
+    t2,
+    "__const",
+    "__TEXT",
+    MACHO_LAYOUT[#base] + l.const_off,
+    l.const_size,
+    l.const_off,
+    4,
+    MACHO_VM[#sRegular],
+    0,
+  )
+}
+
+local macho_segments(buf: [int], l: MachoLayout, le_off: int, le_size: int) -> [int] {
+  dc_off = l.text_seg;
+  d_off = dc_off + l.dc_size;
+  t3 = macho_text_segment(buf, l);
   s2 = seg64(
     t3,
     "__DATA_CONST",
-    MACHO_BASE + dc_off,
+    MACHO_LAYOUT[#base] + dc_off,
     l.dc_size,
     dc_off,
     l.dc_size,
-    VM_PROT_RW,
+    MACHO_VM[#protRw],
     1,
-    SG_READ_ONLY,
+    MACHO_VM[#sgReadOnly],
   );
   g1 = sect64(
     s2,
     "__got",
     "__DATA_CONST",
-    MACHO_BASE + dc_off,
+    MACHO_LAYOUT[#base] + dc_off,
     l.got.len,
     dc_off,
     3,
-    S_NON_LAZY_SYMBOL_POINTERS,
+    MACHO_VM[#sNonLazySymbolPointers],
     0,
   );
-  s3 = seg64(g1, "__DATA", MACHO_BASE + d_off, l.d_vm, d_off, l.d_file, VM_PROT_RW, 2, 0);
-  d1 = sect64(s3, "__data", "__DATA", MACHO_BASE + d_off, l.data.len, d_off, 3, S_REGULAR, 0);
-  d2 = sect64(d1, "__bss", "__DATA", l.bss_va, l.bss_size, 0, 4, S_ZEROFILL, 0);
+  s3 = seg64(g1, "__DATA", MACHO_LAYOUT[#base] + d_off, l.d_vm, d_off, l.d_file, MACHO_VM[#protRw], 2, 0);
+  d1 = sect64(
+    s3,
+    "__data",
+    "__DATA",
+    MACHO_LAYOUT[#base] + d_off,
+    l.data.len,
+    d_off,
+    3,
+    MACHO_VM[#sRegular],
+    0,
+  );
+  d2 = sect64(d1, "__bss", "__DATA", l.bss_va, l.bss_size, 0, 4, MACHO_VM[#sZerofill], 0);
   seg64(
     d2,
     "__LINKEDIT",
-    MACHO_BASE + d_off + l.d_vm,
-    align_up(le_size, MACHO_PAGE),
+    MACHO_LAYOUT[#base] + d_off + l.d_vm,
+    align_up(le_size, MACHO_LAYOUT[#page]),
     le_off,
     le_size,
-    VM_PROT_READ,
+    MACHO_VM[#protRead],
     0,
     0,
   )
@@ -263,58 +236,78 @@ local macho_segments(buf: [int], l: MachoLayout, le_off: int, le_size: int) -> [
 /// - [sig_off]: Code-signature file offset.
 /// - [sig_size]: Code-signature size.
 macho_load_commands(l: MachoLayout, le_off: int, sig_off: int, sig_size: int) -> [int] {
-  cpu = if l.a64 then CPU_TYPE_ARM64 else CPU_TYPE_X86_64;
-  sub = if l.a64 then CPU_SUBTYPE_ARM64_ALL else CPU_SUBTYPE_X86_64_ALL;
-  h = push_u32(push_u32(push_u32(push_u32(push_u32([], MH_MAGIC_64), cpu), sub), MH_EXECUTE), MACHO_NCMDS);
-  h2 = push_u32(push_u32(push_u32(h, MACHO_SIZEOFCMDS), MH_FLAGS_PIE_TWOLEVEL), 0);
+  cpu = if l.a64 then MACHO_HDR[#cpuTypeArm64] else MACHO_HDR[#cpuTypeX8664];
+  sub = if l.a64 then MACHO_HDR[#cpuSubtypeArm64All] else MACHO_HDR[#cpuSubtypeX8664All];
+  h = push_u32(
+    push_u32(push_u32(push_u32(push_u32([], MACHO_HDR[#magic64]), cpu), sub), MACHO_HDR[#mhExecute]),
+    MACHO_LC[#ncmds],
+  );
+  h2 = push_u32(push_u32(push_u32(h, MACHO_LC[#sizeofcmds]), MACHO_HDR[#mhFlagsPieTwolevel]), 0);
   segs = macho_segments(h2, l, le_off, sig_off + sig_size - le_off);
   trie_off = le_off + l.fixups.len;
-  c1 = ledata(ledata(segs, LC_DYLD_CHAINED_FIXUPS, le_off, l.fixups.len), LC_DYLD_EXPORTS_TRIE, trie_off, 8);
+  c1 = ledata(
+    ledata(segs, MACHO_LC[#dyldChainedFixups], le_off, l.fixups.len),
+    MACHO_LC[#dyldExportsTrie],
+    trie_off,
+    8,
+  );
   c2 = push_u32(
     push_u32(
-      push_u32(push_u32(push_u32(push_u32(c1, LC_SYMTAB), LC_SYMTAB_SIZE), trie_off + 8), 0),
+      push_u32(push_u32(push_u32(push_u32(c1, MACHO_LC[#symtab]), MACHO_LC[#symtabSize]), trie_off + 8), 0),
       trie_off + 8,
     ),
     8,
   );
-  c3 = pad_len(push_u32(push_u32(c2, LC_DYSYMTAB), LC_DYSYMTAB_SIZE), c2.len + LC_DYSYMTAB_SIZE);
+  c3 = pad_len(
+    push_u32(push_u32(c2, MACHO_LC[#dysymtab]), MACHO_LC[#dysymtabSize]),
+    c2.len + MACHO_LC[#dysymtabSize],
+  );
   c4 = pad_len(
     push_cstr(
-      push_u32(push_u32(push_u32(c3, LC_LOAD_DYLINKER), LC_DYLINKER_SIZE), LC_DYLINKER_NAME_OFF),
+      push_u32(
+        push_u32(push_u32(c3, MACHO_LC[#loadDylinker]), MACHO_LC[#dylinkerSize]),
+        MACHO_LC[#dylinkerNameOff],
+      ),
       "/usr/lib/dyld",
     ),
-    c3.len + LC_DYLINKER_SIZE,
+    c3.len + MACHO_LC[#dylinkerSize],
   );
   uuid = loop i {
-    initial .o = push_u32(push_u32(c4, LC_UUID), LC_UUID_SIZE);
+    initial .o = push_u32(push_u32(c4, MACHO_LC[#uuid]), MACHO_LC[#uuidSize]);
     while i < 16;
     b = gb(l.uuid, i);
     o' = o.push(
-      if i == 6 then UUID_HIGH_BIT + bitAnd(b, UUID_BYTE6_MASK) else if i == 8 then UUID_HIGH_BIT
-        + bitAnd(b, UUID_BYTE8_MASK) else b,
+      if i == UUID_IDX[#ver] then MACHO_CS[#uuidHighBit] + bitAnd(b, MACHO_CS[#uuidByte6Mask]) else if i
+        == UUID_IDX[#var] then MACHO_CS[#uuidHighBit] + bitAnd(b, MACHO_CS[#uuidByte8Mask]) else b,
     );
   }.o;
   c5 = push_u32(
     push_u32(
       push_u32(
-        push_u32(push_u32(push_u32(uuid, LC_BUILD_VERSION), LC_BUILD_VERSION_SIZE), PLATFORM_MACOS),
-        MACOS_SDK_12_0,
+        push_u32(
+          push_u32(push_u32(uuid, MACHO_LC[#buildVersion]), MACHO_LC[#buildVersionSize]),
+          MACHO_LC[#platformMacos],
+        ),
+        MACHO_LC[#macosSdk120],
       ),
-      MACOS_SDK_12_0,
+      MACHO_LC[#macosSdk120],
     ),
     0,
   );
-  c6 = push_u64(push_u64(push_u32(push_u32(c5, LC_MAIN), LC_MAIN_SIZE), l.entry_off), 0);
+  c6 = push_u64(push_u64(push_u32(push_u32(c5, MACHO_LC[#main]), MACHO_LC[#mainSize]), l.entry_off), 0);
   dl0 = push_u32(
     push_u32(
       push_u32(
-        push_u32(push_u32(push_u32(c6, LC_LOAD_DYLIB), LC_LOAD_DYLIB_SIZE), LC_DYLIB_NAME_OFF),
-        LC_DYLIB_TIMESTAMP,
+        push_u32(
+          push_u32(push_u32(c6, MACHO_LC[#loadDylib]), MACHO_LC[#loadDylibSize]),
+          MACHO_LC[#dylibNameOff],
+        ),
+        MACHO_LC[#dylibTimestamp],
       ),
-      LIBSYSTEM_CUR_VER,
+      MACHO_LC[#libsystemCurVer],
     ),
-    LIBSYSTEM_COMPAT_VER,
+    MACHO_LC[#libsystemCompatVer],
   );
-  c7 = pad_len(push_cstr(dl0, "/usr/lib/libSystem.B.dylib"), c6.len + LC_LOAD_DYLIB_SIZE);
-  ledata(c7, LC_CODE_SIGNATURE, sig_off, sig_size)
+  c7 = pad_len(push_cstr(dl0, "/usr/lib/libSystem.B.dylib"), c6.len + MACHO_LC[#loadDylibSize]);
+  ledata(c7, MACHO_LC[#codeSignature], sig_off, sig_size)
 }

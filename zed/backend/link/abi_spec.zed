@@ -9,25 +9,29 @@
 import link_bytes.{contains, drop_first};
 
 /// Standard 4 KiB page size and stack-probe guard interval.
-local PAGE_4K = 0x1000;
+local ABI_CFG = {
+  #page4k -> 0x1000,
+  #page16k -> 0x4000,
+  #page64k -> 0x10000,
+  #stackAlign16 -> 16,
+  #win64ShadowBytes -> 32,
+  #sysvRedZoneBytes -> 128,
+  #a64PlatformReg -> 18,
+  #win64VecCalleeSaved -> 10,
+  #win64EffectiveArgGprs -> 3,
+};
 
 /// Apple Silicon / macOS 16 KiB segment page size.
-local PAGE_16K = 0x4000;
 
 /// Linux AArch64 / Wasm32 64 KiB page size.
-local PAGE_64K = 0x10000;
 
 /// Standard 16-byte ABI stack alignment at call boundaries.
-local STACK_ALIGN_16 = 16;
 
 /// Win64 mandatory caller-allocated shadow space (32 bytes).
-local WIN64_SHADOW_BYTES = 32;
 
 /// SysV AMD64 leaf red zone size (128 bytes).
-local SYSV_RED_ZONE_BYTES = 128;
 
 /// AArch64 platform-reserved register (`x18`, reserved on Apple ARM64 and Windows ARM64).
-local A64_PLATFORM_REG = 18;
 
 /// One of the seven release target triples.
 type TargetTriple = #x86_64Linux
@@ -212,15 +216,15 @@ local abi_sysv(macos: bool) -> AbiSpec = AbiSpec(
   shared_arg_slots: false,
   variadic_on_stack: false,
   shadow_space_bytes: 0,
-  stack_align: STACK_ALIGN_16,
-  red_zone_bytes: SYSV_RED_ZONE_BYTES,
-  stack_probe_threshold: PAGE_4K,
+  stack_align: ABI_CFG[#stackAlign16],
+  red_zone_bytes: ABI_CFG[#sysvRedZoneBytes],
+  stack_probe_threshold: ABI_CFG[#page4k],
   symbol_prefix: if macos then "_" else "",
   word_external: #regPair,
   word_internal: #regPair,
   emit_seh_unwind: false,
   syscall_regs: if macos then [] else [0, 7, 6, 2, 10, 8, 9],
-  page_size: if macos then PAGE_16K else PAGE_4K,
+  page_size: if macos then ABI_CFG[#page16k] else ABI_CFG[#page4k],
 );
 
 /// Builds the Microsoft x64 profile for `x86_64-windows`.
@@ -238,16 +242,16 @@ local abi_win64() -> AbiSpec = AbiSpec(
   reserved_regs: [4, 5],
   shared_arg_slots: true,
   variadic_on_stack: false,
-  shadow_space_bytes: WIN64_SHADOW_BYTES,
-  stack_align: STACK_ALIGN_16,
+  shadow_space_bytes: ABI_CFG[#win64ShadowBytes],
+  stack_align: ABI_CFG[#stackAlign16],
   red_zone_bytes: 0,
-  stack_probe_threshold: PAGE_4K,
+  stack_probe_threshold: ABI_CFG[#page4k],
   symbol_prefix: "",
   word_external: #hiddenPtr,
   word_internal: #regPair,
   emit_seh_unwind: true,
   syscall_regs: [],
-  page_size: PAGE_4K,
+  page_size: ABI_CFG[#page4k],
 );
 
 /// Builds one AArch64 profile (`AAPCS64` Linux, Apple ARM64, or Windows ARM64).
@@ -272,15 +276,15 @@ local abi_arm64(os: OsKind) -> AbiSpec {
     shared_arg_slots: false,
     variadic_on_stack: apple,
     shadow_space_bytes: 0,
-    stack_align: STACK_ALIGN_16,
+    stack_align: ABI_CFG[#stackAlign16],
     red_zone_bytes: 0,
-    stack_probe_threshold: PAGE_4K,
+    stack_probe_threshold: ABI_CFG[#page4k],
     symbol_prefix: if apple then "_" else "",
     word_external: #regPair,
     word_internal: #regPair,
     emit_seh_unwind: win,
     syscall_regs: if apple || win then [] else [8, 0, 1, 2, 3, 4, 5],
-    page_size: if apple then PAGE_16K else if win then PAGE_4K else PAGE_64K,
+    page_size: if apple then ABI_CFG[#page16k] else if win then ABI_CFG[#page4k] else ABI_CFG[#page64k],
   )
 }
 
@@ -300,15 +304,15 @@ local abi_wasm() -> AbiSpec = AbiSpec(
   shared_arg_slots: false,
   variadic_on_stack: false,
   shadow_space_bytes: 0,
-  stack_align: STACK_ALIGN_16,
+  stack_align: ABI_CFG[#stackAlign16],
   red_zone_bytes: 0,
-  stack_probe_threshold: PAGE_4K,
+  stack_probe_threshold: ABI_CFG[#page4k],
   symbol_prefix: "",
   word_external: #multiValue,
   word_internal: #multiValue,
   emit_seh_unwind: false,
   syscall_regs: [],
-  page_size: PAGE_64K,
+  page_size: ABI_CFG[#page64k],
 );
 
 /// Selects the declarative [AbiSpec] of a target at stratum `S0`.
@@ -381,16 +385,16 @@ abi_self_check() -> int {
     while i < 7;
     s = abi_spec_for(target_from_index(if i is int[0..=6] then i else 0));
     win64_ok = s.profile != #win64
-      || s.shadow_space_bytes == WIN64_SHADOW_BYTES
-        && s.callee_saved_vec.len == 10
+      || s.shadow_space_bytes == ABI_CFG[#win64ShadowBytes]
+        && s.callee_saved_vec.len == ABI_CFG[#win64VecCalleeSaved]
         && abi_word_passing(s, true) == #hiddenPtr
         && abi_word_passing(s, false) == #regPair
-        && abi_effective_arg_gpr(s, true).len == 3;
+        && abi_effective_arg_gpr(s, true).len == ABI_CFG[#win64EffectiveArgGprs];
     x18_ok = !(s.profile == #appleArm64 || s.profile == #winArm64)
-      || contains(s.reserved_regs, A64_PLATFORM_REG);
+      || contains(s.reserved_regs, ABI_CFG[#a64PlatformReg]);
     pre_ok = (s.os == #macos) == (abi_mangle(s, "main") == "_main");
-    seh_ok = s.emit_seh_unwind == (s.os == #windows) && abi_needs_stack_probe(s, PAGE_4K);
-    frame_ok = abi_frame_bytes(s, 8, true) mod STACK_ALIGN_16 == 0;
+    seh_ok = s.emit_seh_unwind == (s.os == #windows) && abi_needs_stack_probe(s, ABI_CFG[#page4k]);
+    frame_ok = abi_frame_bytes(s, 8, true) mod ABI_CFG[#stackAlign16] == 0;
     ok' = ok + (if win64_ok && x18_ok && pre_ok && seh_ok && frame_ok then 1 else 0);
     acc' = acc + s.arg_gpr.len + s.callee_saved_gpr.len + s.callee_saved_vec.len + s.reserved_regs.len;
   };

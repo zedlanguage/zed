@@ -6,7 +6,7 @@
 //! Pure module (`PortCaps = []`). Every target uses the same format-neutral `UnitImage` input and produces
 //! bit-for-bit identical output regardless of host OS or CPU architecture.
 
-import abi_spec.{TargetTriple, abi_spec_for, target_all, target_from_index};
+import abi_spec.{IsaKind, TargetTriple, abi_spec_for, target_all, target_from_index};
 
 import elf64_link.{elf64_link};
 
@@ -23,29 +23,10 @@ import macho64_link.{macho64_link};
 import pe_coff_link.{pe_coff_link};
 
 import unit_image.{
-  LIB_KERNEL32,
-  LIB_LIBSYSTEM,
-  LIB_WASI,
-  R_A64_ABS64,
-  R_A64_CALL26,
-  R_A64_GOTPAGE21,
-  R_A64_GOTPAGEOFF12,
-  R_A64_LDST64_LO12,
-  R_A64_PAGE21,
-  R_A64_PAGEOFF12,
-  R_WASM_ADDR_I32,
-  R_WASM_FUNC_IDX,
-  R_WASM_MEM_ADDR,
-  R_X64_ABS64,
-  R_X64_GOTPCREL,
-  R_X64_PC32,
-  R_X64_PLT32,
-  SEC_BSS,
-  SEC_DATA,
-  SEC_RODATA,
-  SEC_TEXT,
-  TGT_ATOM,
-  TGT_IMPORT,
+  UI_LIB,
+  UI_RELOC,
+  UI_SEC,
+  UI_TGT,
   UnitImage,
   ui_add_atom,
   ui_add_import,
@@ -59,26 +40,21 @@ import unit_image.{
 
 import wasm32_wasi_link.{demo_wasm32_wasi, wasm32_wasi_link};
 
-import wasm_link_consts.{
-  WASM_OP_CALL,
-  WASM_OP_DROP,
-  WASM_OP_END,
-  WASM_OP_I32_CONST,
-  WASM_SIG_FD_WRITE,
-  WASM_SIG_PROC_EXIT,
-};
+import wasm_link_consts.{WASM_BIN};
 
 /// Win32 `STD_OUTPUT_HANDLE` low byte (`-11` = `0xFFFFFFF5`).
-local WIN_STDOUT_LO = 0xF5;
+local DISP_WIN = {
+  #stdoutLo -> 0xF5,
+  #stderrLo -> 0xF4,
+  #a64MovnW0Stdout -> 0x12800140,
+  #a64MovnW0Stderr -> 0x12800160,
+};
 
 /// Win32 `STD_ERROR_HANDLE` low byte (`-12` = `0xFFFFFFF4`).
-local WIN_STDERR_LO = 0xF4;
 
 /// AArch64 `movn w0, #10` (`w0 = -11 = STD_OUTPUT_HANDLE`).
-local A64_MOVN_W0_STDOUT = 0x12800140;
 
 /// AArch64 `movn w0, #11` (`w0 = -12 = STD_ERROR_HANDLE`).
-local A64_MOVN_W0_STDERR = 0x12800160;
 
 /// Links [img] into a complete, runnable binary image for [target] with zero external linker or SDK.
 link_for_target(target: TargetTriple, img: UnitImage, ident: Utf8String) -> [int] | #linkError {
@@ -156,19 +132,26 @@ local bytes_to_ints(bs: Bytes) -> [int] = loop i {
 }.out;
 
 /// Appends atoms `#1..#4` (`out_msg`, `out_len`, `err_msg`, `err_len`) shared by all native targets.
-local add_prog_streams(img: UnitImage, out_b: [int], err_b: [int]) -> UnitImage {
+local add_prog_streams(
+  isa: IsaKind,
+  entry: Utf8String,
+  code: [int],
+  out_b: [int],
+  err_b: [int],
+) -> UnitImage {
   om = if out_b.len > 0 then out_b else [0];
   em = if err_b.len > 0 then err_b else [0];
-  i1 = ui_add_atom(img, "out_msg", SEC_RODATA, om, 1, 0);
-  i2 = ui_add_atom(i1, "out_len", SEC_DATA, push_u64([], out_b.len), 8, 0);
-  i3 = ui_add_atom(i2, "err_msg", SEC_RODATA, em, 1, 0);
-  ui_add_atom(i3, "err_len", SEC_DATA, push_u64([], err_b.len), 8, 0)
+  img = ui_add_atom(unit_image_new(isa), entry, UI_SEC[#text], code, 16, 0);
+  i1 = ui_add_atom(img, "out_msg", UI_SEC[#rodata], om, 1, 0);
+  i2 = ui_add_atom(i1, "out_len", UI_SEC[#data], push_u64([], out_b.len), 8, 0);
+  i3 = ui_add_atom(i2, "err_msg", UI_SEC[#rodata], em, 1, 0);
+  ui_add_atom(i3, "err_len", UI_SEC[#data], push_u64([], err_b.len), 8, 0)
 }
 
 /// Appends atom `#5` (`ptr_table`, ABS64 -> atom `#1`) so Mach-O fixups and PE `.reloc` stay populated.
 local add_ptr_table(img: UnitImage, abs_kind: int) -> UnitImage {
-  i5 = ui_add_atom(img, "ptr_table", SEC_DATA, push_u64([], 0), 8, 0);
-  ui_add_root(ui_add_reloc(i5, 5, 0, abs_kind, 1, TGT_ATOM, 0), 5)
+  i5 = ui_add_atom(img, "ptr_table", UI_SEC[#data], push_u64([], 0), 8, 0);
+  ui_add_root(ui_add_reloc(i5, 5, 0, abs_kind, 1, UI_TGT[#atom], 0), 5)
 }
 
 /// 29-byte x86-64 Linux `write(fd, msg, *len)` syscall block (`+13`: msg PC32, `+20`: len GOTPCREL).
@@ -185,20 +168,28 @@ local add_x64_msg_relocs(
   msg_a: int,
   len_a: int,
 ) -> UnitImage {
-  r0 = ui_add_reloc(img, atom, off_msg, R_X64_PC32, msg_a, TGT_ATOM, -4);
-  ui_add_reloc(r0, atom, off_len, R_X64_GOTPCREL, len_a, TGT_ATOM, -4)
+  r0 = ui_add_reloc(img, atom, off_msg, UI_RELOC[#x64Pc32], msg_a, UI_TGT[#atom], -4);
+  ui_add_reloc(r0, atom, off_len, UI_RELOC[#x64Gotpcrel], len_a, UI_TGT[#atom], -4)
 }
 
 /// Builds a static `x86_64-linux` program `UnitImage` writing `out_b`/`err_b` and exiting `exit_code`.
 local prog_x64_linux(out_b: [int], err_b: [int], exit_code: int) -> UnitImage {
   start = [232, 0, 0, 0, 0, 137, 199, 184, 231, 0, 0, 0, 15, 5];
-  i0 = add_prog_streams(ui_add_atom(unit_image_new(#x86_64), "_start", SEC_TEXT, start, 16, 0), out_b, err_b);
+  i0 = add_prog_streams(#x86_64, "_start", start, out_b, err_b);
   c0: [int] = [85, 72, 137, 229];
   c1 = if out_b.len > 0 then append(c0, x64_write_linux(1)) else c0;
   err_off = c1.len;
   c2 = if err_b.len > 0 then append(c1, x64_write_linux(2)) else c1;
   main_b = append(c2, [184, exit_code, 0, 0, 0, 93, 195]);
-  i1 = ui_add_reloc(ui_add_atom(i0, "main", SEC_TEXT, main_b, 16, 0), 0, 1, R_X64_PLT32, 5, TGT_ATOM, -4);
+  i1 = ui_add_reloc(
+    ui_add_atom(i0, "main", UI_SEC[#text], main_b, 16, 0),
+    0,
+    1,
+    UI_RELOC[#x64Plt32],
+    5,
+    UI_TGT[#atom],
+    -4,
+  );
   i2 = if out_b.len > 0 then add_x64_msg_relocs(i1, 5, 17, 24, 1, 2) else i1;
   i3 = if err_b.len > 0 then add_x64_msg_relocs(i2, 5, err_off + 13, err_off + 20, 3, 4) else i2;
   ui_set_entry(ui_add_unwind(i3, 5, 4, 0, 1), 0)
@@ -211,26 +202,30 @@ local a64_write_linux(fd: int) -> [int] = words_le(
 
 /// Adds the 4 AArch64 `ADRP`/`ADD` + `GOTPAGE21`/`GOTPAGEOFF12` relocs for one write block at [off].
 local add_a64_msg_relocs(img: UnitImage, atom: int, off: int, msg_a: int, len_a: int) -> UnitImage {
-  r0 = ui_add_reloc(img, atom, off + 4, R_A64_PAGE21, msg_a, TGT_ATOM, 0);
-  r1 = ui_add_reloc(r0, atom, off + 8, R_A64_PAGEOFF12, msg_a, TGT_ATOM, 0);
-  r2 = ui_add_reloc(r1, atom, off + 12, R_A64_GOTPAGE21, len_a, TGT_ATOM, 0);
-  ui_add_reloc(r2, atom, off + 16, R_A64_GOTPAGEOFF12, len_a, TGT_ATOM, 0)
+  r0 = ui_add_reloc(img, atom, off + 4, UI_RELOC[#a64Page21], msg_a, UI_TGT[#atom], 0);
+  r1 = ui_add_reloc(r0, atom, off + 8, UI_RELOC[#a64Pageoff12], msg_a, UI_TGT[#atom], 0);
+  r2 = ui_add_reloc(r1, atom, off + 12, UI_RELOC[#a64Gotpage21], len_a, UI_TGT[#atom], 0);
+  ui_add_reloc(r2, atom, off + 16, UI_RELOC[#a64Gotpageoff12], len_a, UI_TGT[#atom], 0)
 }
 
 /// Builds a static `aarch64-linux` program `UnitImage` writing `out_b`/`err_b` and exiting `exit_code`.
 local prog_a64_linux(out_b: [int], err_b: [int], exit_code: int) -> UnitImage {
   start = words_le([2483027968, 3531606984, 3556769793]);
-  i0 = add_prog_streams(
-    ui_add_atom(unit_image_new(#aarch64), "_start", SEC_TEXT, start, 16, 0),
-    out_b,
-    err_b,
-  );
+  i0 = add_prog_streams(#aarch64, "_start", start, out_b, err_b);
   c0 = words_le([2847898621, 2432697341]);
   c1 = if out_b.len > 0 then append(c0, a64_write_linux(1)) else c0;
   err_off = c1.len;
   c2 = if err_b.len > 0 then append(c1, a64_write_linux(2)) else c1;
   main_b = append(c2, words_le([3531603968 + exit_code * 32, 2831252477, 3596551104]));
-  i1 = ui_add_reloc(ui_add_atom(i0, "main", SEC_TEXT, main_b, 16, 0), 0, 0, R_A64_CALL26, 5, TGT_ATOM, 0);
+  i1 = ui_add_reloc(
+    ui_add_atom(i0, "main", UI_SEC[#text], main_b, 16, 0),
+    0,
+    0,
+    UI_RELOC[#a64Call26],
+    5,
+    UI_TGT[#atom],
+    0,
+  );
   i2 = if out_b.len > 0 then add_a64_msg_relocs(i1, 5, 8, 1, 2) else i1;
   i3 = if err_b.len > 0 then add_a64_msg_relocs(i2, 5, err_off, 3, 4) else i2;
   ui_set_entry(ui_add_unwind(i3, 5, 8, 16, 1), 0)
@@ -245,7 +240,7 @@ local x64_write_macos(fd: int) -> [int] = append(
 /// Adds the 3 x86-64 macOS relocs for one `_write` block at [off].
 local add_x64_mac_relocs(img: UnitImage, off: int, msg_a: int, len_a: int) -> UnitImage {
   r0 = add_x64_msg_relocs(img, 0, off + 8, off + 15, msg_a, len_a);
-  ui_add_reloc(r0, 0, off + 23, R_X64_PLT32, 0, TGT_IMPORT, -4)
+  ui_add_reloc(r0, 0, off + 23, UI_RELOC[#x64Plt32], 0, UI_TGT[#import], -4)
 }
 
 /// Builds an `x86_64-macos` program `UnitImage` calling `libSystem.B.dylib::_write`.
@@ -255,11 +250,8 @@ local prog_x64_macos(out_b: [int], err_b: [int], exit_code: int) -> UnitImage {
   err_off = c1.len;
   c2 = if err_b.len > 0 then append(c1, x64_write_macos(2)) else c1;
   main_b = append(c2, [184, exit_code, 0, 0, 0, 93, 195]);
-  i0 = add_ptr_table(
-    add_prog_streams(ui_add_atom(unit_image_new(#x86_64), "main", SEC_TEXT, main_b, 16, 0), out_b, err_b),
-    R_X64_ABS64,
-  );
-  i1 = ui_add_import(i0, LIB_LIBSYSTEM, "write", 0);
+  i0 = add_ptr_table(add_prog_streams(#x86_64, "main", main_b, out_b, err_b), UI_RELOC[#x64Abs64]);
+  i1 = ui_add_import(i0, UI_LIB[#libsystem], "write", 0);
   i2 = if out_b.len > 0 then add_x64_mac_relocs(i1, 4, 1, 2) else i1;
   i3 = if err_b.len > 0 then add_x64_mac_relocs(i2, err_off, 3, 4) else i2;
   ui_set_entry(ui_add_unwind(i3, 0, 4, 0, 1), 0)
@@ -277,16 +269,21 @@ local prog_a64_macos(out_b: [int], err_b: [int], exit_code: int) -> UnitImage {
   err_off = c1.len;
   c2 = if err_b.len > 0 then append(c1, a64_write_macos(2)) else c1;
   main_b = append(c2, words_le([3531603968 + exit_code * 32, 2831252477, 3596551104]));
-  i0 = add_ptr_table(
-    add_prog_streams(ui_add_atom(unit_image_new(#aarch64), "main", SEC_TEXT, main_b, 16, 0), out_b, err_b),
-    R_A64_ABS64,
-  );
-  i1 = ui_add_import(i0, LIB_LIBSYSTEM, "write", 0);
+  i0 = add_ptr_table(add_prog_streams(#aarch64, "main", main_b, out_b, err_b), UI_RELOC[#a64Abs64]);
+  i1 = ui_add_import(i0, UI_LIB[#libsystem], "write", 0);
   i2 = if out_b.len > 0 {
-    ui_add_reloc(add_a64_msg_relocs(i1, 0, 8, 1, 2), 0, 32, R_A64_CALL26, 0, TGT_IMPORT, 0)
+    ui_add_reloc(add_a64_msg_relocs(i1, 0, 8, 1, 2), 0, 32, UI_RELOC[#a64Call26], 0, UI_TGT[#import], 0)
   } else { i1 };
   i3 = if err_b.len > 0 {
-    ui_add_reloc(add_a64_msg_relocs(i2, 0, err_off, 3, 4), 0, err_off + 24, R_A64_CALL26, 0, TGT_IMPORT, 0)
+    ui_add_reloc(
+      add_a64_msg_relocs(i2, 0, err_off, 3, 4),
+      0,
+      err_off + 24,
+      UI_RELOC[#a64Call26],
+      0,
+      UI_TGT[#import],
+      0,
+    )
   } else { i2 };
   ui_set_entry(ui_add_unwind(i3, 0, 8, 16, 1), 0)
 }
@@ -314,15 +311,15 @@ local x64_write_win(hdl_lo: int) -> [int] = append(
 
 /// Adds the 4 relocs for one Win64 `x64_write_win` block at [off].
 local add_x64_win_relocs(img: UnitImage, off: int, msg_a: int, len_a: int) -> UnitImage {
-  r0 = ui_add_reloc(img, 0, off + 7, R_X64_PC32, 0, TGT_IMPORT, -4);
+  r0 = ui_add_reloc(img, 0, off + 7, UI_RELOC[#x64Pc32], 0, UI_TGT[#import], -4);
   r1 = add_x64_msg_relocs(r0, 0, off + 17, off + 24, msg_a, len_a);
-  ui_add_reloc(r1, 0, off + 47, R_X64_PC32, 1, TGT_IMPORT, -4)
+  ui_add_reloc(r1, 0, off + 47, UI_RELOC[#x64Pc32], 1, UI_TGT[#import], -4)
 }
 
 /// Adds `kernel32.dll` imports (`GetStdHandle`, `WriteFile`, `ExitProcess`) onto [img].
 local add_k32_imports(img: UnitImage) -> UnitImage = ui_add_import(
-  ui_add_import(ui_add_import(img, LIB_KERNEL32, "GetStdHandle", 0), LIB_KERNEL32, "WriteFile", 0),
-  LIB_KERNEL32,
+  ui_add_import(ui_add_import(img, UI_LIB[#kernel32], "GetStdHandle", 0), UI_LIB[#kernel32], "WriteFile", 0),
+  UI_LIB[#kernel32],
   "ExitProcess",
   0,
 );
@@ -330,20 +327,17 @@ local add_k32_imports(img: UnitImage) -> UnitImage = ui_add_import(
 /// Builds an `x86_64-windows` PE32+ program `UnitImage` importing `kernel32.dll` with SEH + `.reloc`.
 local prog_x64_windows(out_b: [int], err_b: [int], exit_code: int) -> UnitImage {
   c0: [int] = [85, 72, 137, 229, 72, 131, 236, 48];
-  c1 = if out_b.len > 0 then append(c0, x64_write_win(WIN_STDOUT_LO)) else c0;
+  c1 = if out_b.len > 0 then append(c0, x64_write_win(DISP_WIN[#stdoutLo])) else c0;
   err_off = c1.len;
-  c2 = if err_b.len > 0 then append(c1, x64_write_win(WIN_STDERR_LO)) else c1;
+  c2 = if err_b.len > 0 then append(c1, x64_write_win(DISP_WIN[#stderrLo])) else c1;
   exit_off = c2.len;
   main_b = append(c2, [185, exit_code, 0, 0, 0, 232, 0, 0, 0, 0, 204]);
   i0 = add_k32_imports(
-    add_ptr_table(
-      add_prog_streams(ui_add_atom(unit_image_new(#x86_64), "main", SEC_TEXT, main_b, 16, 0), out_b, err_b),
-      R_X64_ABS64,
-    ),
+    add_ptr_table(add_prog_streams(#x86_64, "main", main_b, out_b, err_b), UI_RELOC[#x64Abs64]),
   );
   i1 = if out_b.len > 0 then add_x64_win_relocs(i0, 8, 1, 2) else i0;
   i2 = if err_b.len > 0 then add_x64_win_relocs(i1, err_off, 3, 4) else i1;
-  i3 = ui_add_reloc(i2, 0, exit_off + 6, R_X64_PLT32, 2, TGT_IMPORT, -4);
+  i3 = ui_add_reloc(i2, 0, exit_off + 6, UI_RELOC[#x64Plt32], 2, UI_TGT[#import], -4);
   ui_set_entry(ui_add_unwind(i3, 0, 8, 48, 1), 0)
 }
 
@@ -367,48 +361,45 @@ local a64_write_win(movn_w0: int) -> [int] = words_le(
 
 /// Adds the 7 relocs for one WinARM64 `a64_write_win` block at [off].
 local add_a64_win_relocs(img: UnitImage, off: int, msg_a: int, len_a: int) -> UnitImage {
-  r0 = ui_add_reloc(img, 0, off + 4, R_A64_PAGE21, 0, TGT_IMPORT, 0);
-  r1 = ui_add_reloc(r0, 0, off + 8, R_A64_LDST64_LO12, 0, TGT_IMPORT, 0);
+  r0 = ui_add_reloc(img, 0, off + 4, UI_RELOC[#a64Page21], 0, UI_TGT[#import], 0);
+  r1 = ui_add_reloc(r0, 0, off + 8, UI_RELOC[#a64Ldst64Lo12], 0, UI_TGT[#import], 0);
   r2 = add_a64_msg_relocs(r1, 0, off + 12, msg_a, len_a);
-  ui_add_reloc(r2, 0, off + 44, R_A64_CALL26, 1, TGT_IMPORT, 0)
+  ui_add_reloc(r2, 0, off + 44, UI_RELOC[#a64Call26], 1, UI_TGT[#import], 0)
 }
 
 /// Builds an `aarch64-windows` PE32+ ARM64 program `UnitImage` importing `kernel32.dll` with SEH + `.reloc`.
 local prog_a64_windows(out_b: [int], err_b: [int], exit_code: int) -> UnitImage {
   c0 = words_le([2847898621, 2432697341, 3506471935]);
-  c1 = if out_b.len > 0 then append(c0, a64_write_win(A64_MOVN_W0_STDOUT)) else c0;
+  c1 = if out_b.len > 0 then append(c0, a64_write_win(DISP_WIN[#a64MovnW0Stdout])) else c0;
   err_off = c1.len;
-  c2 = if err_b.len > 0 then append(c1, a64_write_win(A64_MOVN_W0_STDERR)) else c1;
+  c2 = if err_b.len > 0 then append(c1, a64_write_win(DISP_WIN[#a64MovnW0Stderr])) else c1;
   exit_off = c2.len;
   main_b = append(
     c2,
     words_le([3531603968 + exit_code * 32, 2483027968, 2432697279, 2831252477, 3596551104]),
   );
   i0 = add_k32_imports(
-    add_ptr_table(
-      add_prog_streams(ui_add_atom(unit_image_new(#aarch64), "main", SEC_TEXT, main_b, 16, 0), out_b, err_b),
-      R_A64_ABS64,
-    ),
+    add_ptr_table(add_prog_streams(#aarch64, "main", main_b, out_b, err_b), UI_RELOC[#a64Abs64]),
   );
   i1 = if out_b.len > 0 then add_a64_win_relocs(i0, 12, 1, 2) else i0;
   i2 = if err_b.len > 0 then add_a64_win_relocs(i1, err_off, 3, 4) else i1;
-  i3 = ui_add_reloc(i2, 0, exit_off + 4, R_A64_CALL26, 2, TGT_IMPORT, 0);
+  i3 = ui_add_reloc(i2, 0, exit_off + 4, UI_RELOC[#a64Call26], 2, UI_TGT[#import], 0);
   ui_set_entry(ui_add_unwind(i3, 0, 12, 48, 1), 0)
 }
 
 /// 23-byte Wasm32 WASI `fd_write(fd, iov, 1, nwritten); drop` block (`+3` iov, `+11` nwritten, `+17`
 /// fd_write).
 local wasm_write_wasi(fd: int) -> [int] = append(
-  words_le([4259905 + fd * 256, 0, 4260161, 0, WASM_OP_CALL]),
-  [0, 0, WASM_OP_DROP],
+  words_le([4259905 + fd * 256, 0, 4260161, 0, WASM_BIN[#opCall]]),
+  [0, 0, WASM_BIN[#opDrop]],
 );
 
 /// Adds the 4 Wasm relocs (`iov` ptr + `fd_write` call + data pointer) for one stream block at [off].
 local add_wasm_stream_relocs(img: UnitImage, off: int, msg_a: int, iov_a: int) -> UnitImage {
-  r0 = ui_add_reloc(img, 0, off + 3, R_WASM_MEM_ADDR, iov_a, TGT_ATOM, 0);
-  r1 = ui_add_reloc(r0, 0, off + 11, R_WASM_MEM_ADDR, 5, TGT_ATOM, 0);
-  r2 = ui_add_reloc(r1, 0, off + 17, R_WASM_FUNC_IDX, 0, TGT_IMPORT, 0);
-  ui_add_reloc(r2, iov_a, 0, R_WASM_ADDR_I32, msg_a, TGT_ATOM, 0)
+  r0 = ui_add_reloc(img, 0, off + 3, UI_RELOC[#wasmMemAddr], iov_a, UI_TGT[#atom], 0);
+  r1 = ui_add_reloc(r0, 0, off + 11, UI_RELOC[#wasmMemAddr], 5, UI_TGT[#atom], 0);
+  r2 = ui_add_reloc(r1, 0, off + 17, UI_RELOC[#wasmFuncIdx], 0, UI_TGT[#import], 0);
+  ui_add_reloc(r2, iov_a, 0, UI_RELOC[#wasmAddrI32], msg_a, UI_TGT[#atom], 0)
 }
 
 /// Builds a `wasm32-wasi` WASI Preview 1 program `UnitImage` emitting `out_b`/`err_b` and `proc_exit(code)`.
@@ -417,38 +408,38 @@ local prog_wasm32_wasi(out_b: [int], err_b: [int], exit_code: int) -> UnitImage 
   b1 = if out_b.len > 0 then append(b0, wasm_write_wasi(1)) else b0;
   err_off = b1.len;
   b2 = if err_b.len > 0 then append(b1, wasm_write_wasi(2)) else b1;
-  b3 = push_sleb(b2.push(WASM_OP_I32_CONST), exit_code);
+  b3 = push_sleb(b2.push(WASM_BIN[#opI32Const]), exit_code);
   exit_call_off = b3.len + 1;
-  start = append(b3, [WASM_OP_CALL, 0, 0, 0, 0, 0, WASM_OP_END]);
+  start = append(b3, [WASM_BIN[#opCall], 0, 0, 0, 0, 0, WASM_BIN[#opEnd]]);
   om = if out_b.len > 0 then out_b else [0];
   em = if err_b.len > 0 then err_b else [0];
-  i0 = ui_add_atom(unit_image_new(#wasm32), "_start", SEC_TEXT, start, 1, 0);
+  i0 = ui_add_atom(unit_image_new(#wasm32), "_start", UI_SEC[#text], start, 1, 0);
   i1 = ui_add_atom(
-    ui_add_atom(i0, "out_msg", SEC_RODATA, om, 1, 0),
+    ui_add_atom(i0, "out_msg", UI_SEC[#rodata], om, 1, 0),
     "out_iov",
-    SEC_DATA,
+    UI_SEC[#data],
     push_u32(push_u32([], 0), out_b.len),
     4,
     0,
   );
   i2 = ui_add_atom(
-    ui_add_atom(i1, "err_msg", SEC_RODATA, em, 1, 0),
+    ui_add_atom(i1, "err_msg", UI_SEC[#rodata], em, 1, 0),
     "err_iov",
-    SEC_DATA,
+    UI_SEC[#data],
     push_u32(push_u32([], 0), err_b.len),
     4,
     0,
   );
-  i3 = ui_add_atom(i2, "nwritten", SEC_BSS, [0, 0, 0, 0], 4, 0);
+  i3 = ui_add_atom(i2, "nwritten", UI_SEC[#bss], [0, 0, 0, 0], 4, 0);
   im = ui_add_import(
-    ui_add_import(i3, LIB_WASI, "fd_write", WASM_SIG_FD_WRITE),
-    LIB_WASI,
+    ui_add_import(i3, UI_LIB[#wasi], "fd_write", WASM_BIN[#sigFdWrite]),
+    UI_LIB[#wasi],
     "proc_exit",
-    WASM_SIG_PROC_EXIT,
+    WASM_BIN[#sigProcExit],
   );
   r1 = if out_b.len > 0 then add_wasm_stream_relocs(im, 1, 1, 2) else im;
   r2 = if err_b.len > 0 then add_wasm_stream_relocs(r1, err_off, 3, 4) else r1;
-  ui_set_entry(ui_add_reloc(r2, 0, exit_call_off, R_WASM_FUNC_IDX, 1, TGT_IMPORT, 0), 0)
+  ui_set_entry(ui_add_reloc(r2, 0, exit_call_off, UI_RELOC[#wasmFuncIdx], 1, UI_TGT[#import], 0), 0)
 }
 
 /// Builds a format-neutral program `UnitImage` for [target] emitting [stdout_bytes], [stderr_bytes], and

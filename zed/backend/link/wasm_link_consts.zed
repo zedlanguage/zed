@@ -4,163 +4,169 @@
 //! `link_bytes.zed`, `icf.zed`, `dispatch.zed`, `link_demos.zed`, and `sha256.zed`.
 
 /// Wasm magic byte 0 (`'\0'`).
-WASM_MAG0 = 0x00;
+WASM_BIN = {
+  #mag0 -> 0x00,
+  #mag1 -> 0x61,
+  #mag2 -> 0x73,
+  #mag3 -> 0x6D,
+  #version1 -> 1,
+  #secType -> 1,
+  #secImport -> 2,
+  #secFunc -> 3,
+  #secMemory -> 5,
+  #secGlobal -> 6,
+  #secExport -> 7,
+  #secCode -> 10,
+  #secData -> 11,
+  #typeFunc -> 0x60,
+  #valI32 -> 0x7F,
+  #valI64 -> 0x7E,
+  #extFunc -> 0x00,
+  #extMemory -> 0x02,
+  #limitMinOnly -> 0x00,
+  #globalMut -> 0x01,
+  #dataActiveMem0 -> 0x00,
+  #opEnd -> 0x0B,
+  #opCall -> 0x10,
+  #opDrop -> 0x1A,
+  #opI32Const -> 0x41,
+  #maxPages -> 65536,
+  #minPages -> 2,
+  #sigFdWrite -> 17,
+  #sigProcExit -> 4,
+  #sigClockTimeGet -> 100,
+};
 
 /// Wasm magic byte 1 (`'a'`).
-WASM_MAG1 = 0x61;
 
 /// Wasm magic byte 2 (`'s'`).
-WASM_MAG2 = 0x73;
 
 /// Wasm magic byte 3 (`'m'`).
-WASM_MAG3 = 0x6D;
 
 /// Wasm binary format version 1.
-WASM_VERSION_1 = 1;
 
 /// Wasm section ID: Type section (`1`).
-WASM_SEC_TYPE = 1;
 
 /// Wasm section ID: Import section (`2`).
-WASM_SEC_IMPORT = 2;
 
 /// Wasm section ID: Function section (`3`).
-WASM_SEC_FUNC = 3;
 
 /// Wasm section ID: Memory section (`5`).
-WASM_SEC_MEMORY = 5;
 
 /// Wasm section ID: Global section (`6`).
-WASM_SEC_GLOBAL = 6;
 
 /// Wasm section ID: Export section (`7`).
-WASM_SEC_EXPORT = 7;
 
 /// Wasm section ID: Code section (`10`).
-WASM_SEC_CODE = 10;
 
 /// Wasm section ID: Data section (`11`).
-WASM_SEC_DATA = 11;
 
 /// Wasm function type constructor (`0x60`).
-WASM_TYPE_FUNC = 0x60;
 
 /// Wasm `i32` value type (`0x7F`).
-WASM_VAL_I32 = 0x7F;
 
 /// Wasm value type: `i64` (`0x7E`).
-WASM_VAL_I64 = 0x7E;
 
 /// Wasm import/export external kind: function (`0x00`).
-WASM_EXT_FUNC = 0x00;
 
 /// Wasm import/export external kind: memory (`0x02`).
-WASM_EXT_MEMORY = 0x02;
 
 /// Wasm limits flag: minimum only (`0x00`).
-WASM_LIMIT_MIN_ONLY = 0x00;
 
 /// Wasm global mutability: mutable (`0x01`).
-WASM_GLOBAL_MUT = 0x01;
 
 /// Wasm data segment mode: active, memory 0 (`0x00`).
-WASM_DATA_ACTIVE_MEM0 = 0x00;
 
 /// Wasm opcode: `end` (`0x0B`).
-WASM_OP_END = 0x0B;
 
 /// Wasm opcode: `call` (`0x10`).
-WASM_OP_CALL = 0x10;
 
 /// Wasm opcode: `drop` (`0x1A`).
-WASM_OP_DROP = 0x1A;
 
 /// Wasm opcode: `i32.const` (`0x41`).
-WASM_OP_I32_CONST = 0x41;
 
 /// Maximum 32-bit Wasm linear memory page count (`2^16 = 65536` pages = 4 GiB).
-WASM_MAX_PAGES = 65536;
 
 /// Minimum linear memory pages reserved (null guard + stack + static data).
-WASM_MIN_PAGES = 2;
 
 /// Wasm signature key for WASI `fd_write(i32, i32, i32, i32) -> i32` (`4 * 4 + 1`).
-WASM_SIG_FD_WRITE = 17;
 
 /// Wasm signature key for WASI `proc_exit(i32) -> ()` (`1 * 4 + 0`).
-WASM_SIG_PROC_EXIT = 4;
 
 /// Wasm signature key for WASI `clock_time_get(i32, i64, i32) -> i32` (dedicated key).
-WASM_SIG_CLOCK_TIME_GET = 100;
 
 /// Unsigned 8-bit mask (`0xFF`).
-MASK_U8 = 0xFF;
+LINK_BITS = {
+  #maskU8 -> 0xFF,
+  #maskU16 -> 0xFFFF,
+  #maskU32 -> 0xFFFFFFFF,
+  #i32Min -> -2147483648,
+  #i32Max -> 2147483647,
+  #i32SignBit -> 2147483648,
+  #u32Modulus -> 4294967296,
+  #lebLow7Mask -> 0x7F,
+  #lebContBit -> 0x80,
+  #lebSignBit -> 0x40,
+  #leb5Width -> 5,
+  #asciiMask -> 0x7F,
+  #asciiLf -> 10,
+  #page4kMask -> 0xFFF,
+};
 
 /// Unsigned 16-bit mask (`0xFFFF`).
-MASK_U16 = 0xFFFF;
 
 /// Unsigned 32-bit mask (`0xFFFFFFFF`).
-MASK_U32 = 0xFFFFFFFF;
 
 /// Signed 32-bit minimum (`-2^31`).
-I32_MIN = -2147483648;
 
 /// Signed 32-bit maximum (`2^31 - 1`).
-I32_MAX = 2147483647;
 
 /// Signed 32-bit sign threshold (`2^31`).
-I32_SIGN_BIT = 2147483648;
 
 /// Unsigned 32-bit wrap modulus (`2^32`).
-U32_MODULUS = 4294967296;
 
 /// LEB128 7-bit payload mask (`0x7F`).
-LEB_LOW7_MASK = 0x7F;
 
 /// LEB128 continuation flag (`0x80`).
-LEB_CONT_BIT = 0x80;
 
 /// LEB128 signed 7-bit sign bit (`0x40`).
-LEB_SIGN_BIT = 0x40;
 
 /// Padded 5-byte LEB128 relocation slot width.
-LEB5_WIDTH = 5;
 
 /// 7-bit ASCII byte mask (`0x7F`).
-ASCII_MASK = 0x7F;
 
 /// ASCII newline `'\n'` (`10`).
-ASCII_LF = 10;
 
 /// 4 KiB page offset mask (`0xFFF`).
-PAGE_4K_MASK = 0xFFF;
 
 /// AArch64 `BL`/`B` signed byte reach (`2^27` = `±128 MiB`).
-A64_BRANCH26_LIMIT = 134217728;
+ISA_ENC = {
+  #a64Branch26Limit -> 134217728,
+  #a64Branch26Keep -> 0xFC000000,
+  #a64Branch26Mask -> 0x03FFFFFF,
+  #a64AdrpImmLimit -> 1048576,
+  #a64AdrpKeep -> 0x9F00001F,
+  #a64AdrpImmhiMask -> 0x7FFFF,
+  #a64Imm12Keep -> 0xFFC003FF,
+  #a64VeneerSize -> 16,
+  #x64CallRel32Op -> 0xE8,
+  #x64JmpRel32Op -> 0xE9,
+};
 
 /// AArch64 `BL`/`B` opcode preservation mask (`0xFC000000`).
-A64_BRANCH26_KEEP = 0xFC000000;
 
 /// AArch64 `BL`/`B` 26-bit immediate mask (`0x03FFFFFF`).
-A64_BRANCH26_MASK = 0x03FFFFFF;
 
 /// AArch64 `ADRP` signed 21-bit page-delta limit (`2^20`).
-A64_ADRP_IMM_LIMIT = 1048576;
 
 /// AArch64 `ADRP` opcode/rd preservation mask (`0x9F00001F`).
-A64_ADRP_KEEP = 0x9F00001F;
 
 /// AArch64 `ADRP` 19-bit `immhi` mask (`0x7FFFF`).
-A64_ADRP_IMMHI_MASK = 0x7FFFF;
 
 /// AArch64 `ADD`/`LDR`/`STR` 12-bit immediate field preservation mask (`0xFFC003FF`).
-A64_IMM12_KEEP = 0xFFC003FF;
 
 /// Byte length of one AArch64 branch veneer (`adrp; add; br; nop`).
-A64_VENEER_SIZE = 16;
 
 /// x86-64 `call rel32` opcode (`0xE8`).
-X64_CALL_REL32_OP = 0xE8;
 
 /// x86-64 `jmp rel32` opcode (`0xE9`).
-X64_JMP_REL32_OP = 0xE9;

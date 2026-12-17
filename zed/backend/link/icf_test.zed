@@ -16,14 +16,9 @@ import link_demos.{words_le};
 import reloc_apply.{reloc_patch};
 
 import unit_image.{
-  R_A64_ABS64,
-  R_A64_CALL26,
-  R_WASM_FUNC_IDX,
-  R_X64_ABS64,
-  R_X64_PC32,
-  SEC_RODATA,
-  SEC_TEXT,
-  TGT_ATOM,
+  UI_RELOC,
+  UI_SEC,
+  UI_TGT,
   UnitImage,
   ui_add_atom,
   ui_add_reloc,
@@ -35,6 +30,18 @@ import unit_image.{
 
 import wasm32_wasi_link.{wasm32_wasi_link};
 
+local ICF_EXPECT = {
+  #foldedCount -> 3,
+  #savedElfPe -> 46,
+  #savedMacho -> 40,
+  #minPasses -> 2,
+  #atomA -> 1,
+  #atomB -> 2,
+  #atomC -> 3,
+  #atomD -> 4,
+  #atomE -> 5,
+};
+
 local x64_dup_image() -> UnitImage {
   // _start (#0): call w1 (#1); call w2 (#2); call h3 (#5); ret
   entry_bs = [232, 0, 0, 0, 0, 232, 0, 0, 0, 0, 232, 0, 0, 0, 0, 195];
@@ -42,17 +49,17 @@ local x64_dup_image() -> UnitImage {
   wrap_bs = [72, 131, 236, 8, 232, 0, 0, 0, 0, 72, 131, 196, 8, 195];
   // h1 (#3), h2 (#4), h3 (#5): 3 byte-for-byte identical 16-byte leaf helpers (mov eax, 42; nops; ret).
   leaf_bs = [184, 42, 0, 0, 0, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 195];
-  i0 = ui_add_atom(unit_image_new(#x86_64), "_start", SEC_TEXT, entry_bs, 16, 0);
-  i1 = ui_add_atom(i0, "wrap_a", SEC_TEXT, wrap_bs, 16, 0);
-  i2 = ui_add_atom(i1, "wrap_b", SEC_TEXT, wrap_bs, 16, 0);
-  i3 = ui_add_atom(i2, "leaf_1", SEC_TEXT, leaf_bs, 16, 0);
-  i4 = ui_add_atom(i3, "leaf_2", SEC_TEXT, leaf_bs, 16, 0);
-  i5 = ui_add_atom(i4, "leaf_3", SEC_TEXT, leaf_bs, 16, 0);
-  i6 = ui_add_reloc(i5, 0, 1, R_X64_PC32, 1, TGT_ATOM, -4);
-  i7 = ui_add_reloc(i6, 0, 6, R_X64_PC32, 2, TGT_ATOM, -4);
-  i8 = ui_add_reloc(i7, 0, 11, R_X64_PC32, 5, TGT_ATOM, -4);
-  i9 = ui_add_reloc(i8, 1, 5, R_X64_PC32, 3, TGT_ATOM, -4);
-  i10 = ui_add_reloc(i9, 2, 5, R_X64_PC32, 4, TGT_ATOM, -4);
+  i0 = ui_add_atom(unit_image_new(#x86_64), "_start", UI_SEC[#text], entry_bs, 16, 0);
+  i1 = ui_add_atom(i0, "wrap_a", UI_SEC[#text], wrap_bs, 16, 0);
+  i2 = ui_add_atom(i1, "wrap_b", UI_SEC[#text], wrap_bs, 16, 0);
+  i3 = ui_add_atom(i2, "leaf_1", UI_SEC[#text], leaf_bs, 16, 0);
+  i4 = ui_add_atom(i3, "leaf_2", UI_SEC[#text], leaf_bs, 16, 0);
+  i5 = ui_add_atom(i4, "leaf_3", UI_SEC[#text], leaf_bs, 16, 0);
+  i6 = ui_add_reloc(i5, 0, 1, UI_RELOC[#x64Pc32], 1, UI_TGT[#atom], -4);
+  i7 = ui_add_reloc(i6, 0, 6, UI_RELOC[#x64Pc32], 2, UI_TGT[#atom], -4);
+  i8 = ui_add_reloc(i7, 0, 11, UI_RELOC[#x64Pc32], 5, UI_TGT[#atom], -4);
+  i9 = ui_add_reloc(i8, 1, 5, UI_RELOC[#x64Pc32], 3, UI_TGT[#atom], -4);
+  i10 = ui_add_reloc(i9, 2, 5, UI_RELOC[#x64Pc32], 4, UI_TGT[#atom], -4);
   ui_set_entry(i10, 0)
 }
 
@@ -63,23 +70,23 @@ local a64_dup_image() -> UnitImage {
   wrap_bs = words_le([2483027968, 3596551104]);
   // h1 (#3), h2 (#4), h3 (#5): 3 identical 16-byte leaf helpers (mov x0, #42; nop; nop; ret)
   leaf_bs = words_le([3531604544, 3573751839, 3573751839, 3596551104]);
-  i0 = ui_add_atom(unit_image_new(#aarch64), "_start", SEC_TEXT, entry_bs, 16, 0);
-  i1 = ui_add_atom(i0, "wrap_a", SEC_TEXT, wrap_bs, 16, 0);
-  i2 = ui_add_atom(i1, "wrap_b", SEC_TEXT, wrap_bs, 16, 0);
-  i3 = ui_add_atom(i2, "leaf_1", SEC_TEXT, leaf_bs, 16, 0);
-  i4 = ui_add_atom(i3, "leaf_2", SEC_TEXT, leaf_bs, 16, 0);
-  i5 = ui_add_atom(i4, "leaf_3", SEC_TEXT, leaf_bs, 16, 0);
-  i6 = ui_add_reloc(i5, 0, 0, R_A64_CALL26, 1, TGT_ATOM, 0);
-  i7 = ui_add_reloc(i6, 0, 4, R_A64_CALL26, 2, TGT_ATOM, 0);
-  i8 = ui_add_reloc(i7, 0, 8, R_A64_CALL26, 5, TGT_ATOM, 0);
-  i9 = ui_add_reloc(i8, 1, 0, R_A64_CALL26, 3, TGT_ATOM, 0);
-  i10 = ui_add_reloc(i9, 2, 0, R_A64_CALL26, 4, TGT_ATOM, 0);
+  i0 = ui_add_atom(unit_image_new(#aarch64), "_start", UI_SEC[#text], entry_bs, 16, 0);
+  i1 = ui_add_atom(i0, "wrap_a", UI_SEC[#text], wrap_bs, 16, 0);
+  i2 = ui_add_atom(i1, "wrap_b", UI_SEC[#text], wrap_bs, 16, 0);
+  i3 = ui_add_atom(i2, "leaf_1", UI_SEC[#text], leaf_bs, 16, 0);
+  i4 = ui_add_atom(i3, "leaf_2", UI_SEC[#text], leaf_bs, 16, 0);
+  i5 = ui_add_atom(i4, "leaf_3", UI_SEC[#text], leaf_bs, 16, 0);
+  i6 = ui_add_reloc(i5, 0, 0, UI_RELOC[#a64Call26], 1, UI_TGT[#atom], 0);
+  i7 = ui_add_reloc(i6, 0, 4, UI_RELOC[#a64Call26], 2, UI_TGT[#atom], 0);
+  i8 = ui_add_reloc(i7, 0, 8, UI_RELOC[#a64Call26], 5, UI_TGT[#atom], 0);
+  i9 = ui_add_reloc(i8, 1, 0, UI_RELOC[#a64Call26], 3, UI_TGT[#atom], 0);
+  i10 = ui_add_reloc(i9, 2, 0, UI_RELOC[#a64Call26], 4, UI_TGT[#atom], 0);
   ui_set_entry(i10, 0)
 }
 
 local text_size(img: UnitImage) -> int {
   gc = ui_gc_sections(img);
-  ui_layout_section(img, gc, SEC_TEXT, 4096, fill(img.atom_sect.len, 0)).size
+  ui_layout_section(img, gc, UI_SEC[#text], 4096, fill(img.atom_sect.len, 0)).size
 }
 
 /// Verifies Safe ICF folds chained identical functions and shrinks `.text` across ELF64, Mach-O 64, and
@@ -97,22 +104,28 @@ test_icf_folds_identical_functions_elf_macho_pe() -> bool {
         x_after = text_size(r.image);
         raw_elf.len > 0
           && icf_elf.len > 0
-          && r.folded_count == 3
-          && r.bytes_saved == 46
-          && r.passes >= 2
+          && r.folded_count == ICF_EXPECT[#foldedCount]
+          && r.bytes_saved == ICF_EXPECT[#savedElfPe]
+          && r.passes >= ICF_EXPECT[#minPasses]
           && x_after < x_before
       },
     },
   };
   pe_ok = match link_for_target_icf(#x86_64Windows, ximg, [], "") {
     #linkError -> false,
-    (icf_pe, r) -> icf_pe.len > 0 && r.folded_count == 3 && r.bytes_saved == 46,
+    (icf_pe, r) -> icf_pe.len > 0
+      && r.folded_count == ICF_EXPECT[#foldedCount]
+      && r.bytes_saved == ICF_EXPECT[#savedElfPe],
   };
   macho_ok = match link_for_target_icf(#aarch64Macos, aimg, [], "org.zedpl.icf") {
     #linkError -> false,
     (icf_mo, r) -> {
       a_after = text_size(r.image);
-      icf_mo.len > 0 && r.folded_count == 3 && r.bytes_saved == 40 && r.passes >= 2 && a_after < a_before
+      icf_mo.len > 0
+        && r.folded_count == ICF_EXPECT[#foldedCount]
+        && r.bytes_saved == ICF_EXPECT[#savedMacho]
+        && r.passes >= ICF_EXPECT[#minPasses]
+        && a_after < a_before
     },
   };
   elf_ok && pe_ok && macho_ok
@@ -126,25 +139,33 @@ test_icf_preserves_addr_taken_distinct_addresses() -> bool {
   ximg = x64_dup_image();
   r_exp = ui_safe_icf(ximg, [3, 4, 5]);
   gc_exp = ui_gc_sections(r_exp.image);
-  lay_exp = ui_layout_section(r_exp.image, gc_exp, SEC_TEXT, 4096, fill(ximg.atom_sect.len, 0));
+  lay_exp = ui_layout_section(r_exp.image, gc_exp, UI_SEC[#text], 4096, fill(ximg.atom_sect.len, 0));
   exp_ok = r_exp.folded_count == 0
-    && gb(r_exp.canon_map, 3) == 3
-    && gb(r_exp.canon_map, 4) == 4
-    && gb(r_exp.canon_map, 5) == 5
+    && gb(r_exp.canon_map, ICF_EXPECT[#atomC]) == ICF_EXPECT[#atomC]
+    && gb(r_exp.canon_map, ICF_EXPECT[#atomD]) == ICF_EXPECT[#atomD]
+    && gb(r_exp.canon_map, ICF_EXPECT[#atomE]) == ICF_EXPECT[#atomE]
     && gb(lay_exp.addr, 3) != gb(lay_exp.addr, 4)
     && gb(lay_exp.addr, 4) != gb(lay_exp.addr, 5);
   // 2) Implicit addr_taken via .rodata vtable with R_A64_ABS64 targeting leaf_1 (#3) and leaf_2 (#4).
   a0 = a64_dup_image();
   vt = push_u64(push_u64([], 0), 0);
-  a1 = ui_add_atom(a0, "vtable", SEC_RODATA, vt, 8, 0);
-  a2 = ui_add_reloc(ui_add_reloc(a1, 6, 0, R_A64_ABS64, 3, TGT_ATOM, 0), 6, 8, R_A64_ABS64, 4, TGT_ATOM, 0);
+  a1 = ui_add_atom(a0, "vtable", UI_SEC[#rodata], vt, 8, 0);
+  a2 = ui_add_reloc(
+    ui_add_reloc(a1, 6, 0, UI_RELOC[#a64Abs64], 3, UI_TGT[#atom], 0),
+    6,
+    8,
+    UI_RELOC[#a64Abs64],
+    4,
+    UI_TGT[#atom],
+    0,
+  );
   r_imp = ui_safe_icf(a2, []);
   // #3 and #4 are pinned by R_A64_ABS64 in .rodata; #5 is unpinned and has no other unpinned match -> 0
   // folded!
   imp_ok = r_imp.folded_count == 0
-    && gb(r_imp.canon_map, 3) == 3
-    && gb(r_imp.canon_map, 4) == 4
-    && gb(r_imp.canon_map, 5) == 5;
+    && gb(r_imp.canon_map, ICF_EXPECT[#atomC]) == ICF_EXPECT[#atomC]
+    && gb(r_imp.canon_map, ICF_EXPECT[#atomD]) == ICF_EXPECT[#atomD]
+    && gb(r_imp.canon_map, ICF_EXPECT[#atomE]) == ICF_EXPECT[#atomE];
   // 3) Reloc-target divergence: identical bytes calling distinct leaves (different bytes) MUST NOT fold.
   f_bs = [232, 0, 0, 0, 0, 195];
   g1_bs = [184, 1, 0, 0, 0, 195];
@@ -152,46 +173,64 @@ test_icf_preserves_addr_taken_distinct_addresses() -> bool {
   d0 = ui_add_atom(
     unit_image_new(#x86_64),
     "_start",
-    SEC_TEXT,
+    UI_SEC[#text],
     [232, 0, 0, 0, 0, 232, 0, 0, 0, 0, 195],
     16,
     0,
   );
-  d1 = ui_add_atom(d0, "caller_a", SEC_TEXT, f_bs, 16, 0);
-  d2 = ui_add_atom(d1, "caller_b", SEC_TEXT, f_bs, 16, 0);
-  d3 = ui_add_atom(d2, "ret_1", SEC_TEXT, g1_bs, 16, 0);
-  d4 = ui_add_atom(d3, "ret_2", SEC_TEXT, g2_bs, 16, 0);
-  d5 = ui_add_reloc(ui_add_reloc(d4, 0, 1, R_X64_PC32, 1, TGT_ATOM, -4), 0, 6, R_X64_PC32, 2, TGT_ATOM, -4);
-  d6 = ui_add_reloc(ui_add_reloc(d5, 1, 1, R_X64_PC32, 3, TGT_ATOM, -4), 2, 1, R_X64_PC32, 4, TGT_ATOM, -4);
+  d1 = ui_add_atom(d0, "caller_a", UI_SEC[#text], f_bs, 16, 0);
+  d2 = ui_add_atom(d1, "caller_b", UI_SEC[#text], f_bs, 16, 0);
+  d3 = ui_add_atom(d2, "ret_1", UI_SEC[#text], g1_bs, 16, 0);
+  d4 = ui_add_atom(d3, "ret_2", UI_SEC[#text], g2_bs, 16, 0);
+  d5 = ui_add_reloc(
+    ui_add_reloc(d4, 0, 1, UI_RELOC[#x64Pc32], 1, UI_TGT[#atom], -4),
+    0,
+    6,
+    UI_RELOC[#x64Pc32],
+    2,
+    UI_TGT[#atom],
+    -4,
+  );
+  d6 = ui_add_reloc(
+    ui_add_reloc(d5, 1, 1, UI_RELOC[#x64Pc32], 3, UI_TGT[#atom], -4),
+    2,
+    1,
+    UI_RELOC[#x64Pc32],
+    4,
+    UI_TGT[#atom],
+    -4,
+  );
   r_div = ui_safe_icf(ui_set_entry(d6, 0), []);
-  div_ok = r_div.folded_count == 0 && gb(r_div.canon_map, 1) == 1 && gb(r_div.canon_map, 2) == 2;
+  div_ok = r_div.folded_count == 0
+    && gb(r_div.canon_map, ICF_EXPECT[#atomA]) == ICF_EXPECT[#atomA]
+    && gb(r_div.canon_map, ICF_EXPECT[#atomB]) == ICF_EXPECT[#atomB];
   exp_ok && imp_ok && div_ok
 }
 
 /// Negative controls: `reloc_patch` rejects negative/straddling/OOB offsets and `wasm32_wasi_link` rejects
 /// negative code relocation offsets fail-closed.
 test_reloc_bounds_and_wasm_neg_off(_k: int) -> (bool, bool, bool, bool) {
-  neg_pc32 = match reloc_patch([0, 0, 0, 0], -1, 4096, R_X64_PC32, 4100, 0) {
+  neg_pc32 = match reloc_patch([0, 0, 0, 0], -1, 4096, UI_RELOC[#x64Pc32], 4100, 0) {
     #relocOverflow -> true,
     _b -> false,
   };
-  straddle_u32 = match reloc_patch([0, 0, 0, 0], 1, 4096, R_X64_PC32, 4100, 0) {
+  straddle_u32 = match reloc_patch([0, 0, 0, 0], 1, 4096, UI_RELOC[#x64Pc32], 4100, 0) {
     #relocOverflow -> true,
     _b -> false,
   };
-  straddle_u64 = match reloc_patch([0, 0, 0, 0, 0, 0, 0], 0, 4096, R_X64_ABS64, 4100, 0) {
+  straddle_u64 = match reloc_patch([0, 0, 0, 0, 0, 0, 0], 0, 4096, UI_RELOC[#x64Abs64], 4100, 0) {
     #relocOverflow -> true,
     _b -> false,
   };
   w0 = ui_add_atom(
     unit_image_new(#wasm32),
     "_start",
-    SEC_TEXT,
+    UI_SEC[#text],
     [0x10, 0x80, 0x80, 0x80, 0x80, 0x00, 0x0B],
     1,
     0,
   );
-  w1 = ui_set_entry(ui_add_reloc(w0, 0, -2, R_WASM_FUNC_IDX, 0, TGT_ATOM, 0), 0);
+  w1 = ui_set_entry(ui_add_reloc(w0, 0, -2, UI_RELOC[#wasmFuncIdx], 0, UI_TGT[#atom], 0), 0);
   wasm_neg = match wasm32_wasi_link(w1) { #linkError -> true, _b -> false };
   (neg_pc32, straddle_u32, straddle_u64, wasm_neg)
 } test { 0 -> (true, true, true, true) }

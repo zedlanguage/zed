@@ -10,94 +10,124 @@ import abi_spec.{IsaKind};
 import link_bytes.{align_up, append, append_range, argsort, fill, gb, sb};
 
 /// Section class: executable code.
-SEC_TEXT = 0;
+UI_SEC = { #text -> 0, #rodata -> 1, #data -> 2, #bss -> 3 };
 
 /// Section class: read-only constants.
-SEC_RODATA = 1;
 
 /// Section class: initialized writable data.
-SEC_DATA = 2;
 
 /// Section class: zero-initialized writable data (no file bytes).
-SEC_BSS = 3;
 
 /// Relocation target namespace: another atom of the image.
-TGT_ATOM = 0;
+UI_TGT = { #atom -> 0, #import -> 1 };
 
 /// Relocation target namespace: an external OS import.
-TGT_IMPORT = 1;
 
 /// `R_X86_64_PC32`: 32-bit `S + A - P` (imports resolve to their GOT/IAT slot for `call [rip + slot]`).
-R_X64_PC32 = 1;
+UI_RELOC = {
+  #x64Pc32 -> 1,
+  #x64Plt32 -> 2,
+  #x64Abs64 -> 3,
+  #x64Gotpcrel -> 4,
+  #a64Call26 -> 5,
+  #a64Jump26 -> 6,
+  #a64Page21 -> 7,
+  #a64Pageoff12 -> 8,
+  #a64Gotpage21 -> 9,
+  #a64Gotpageoff12 -> 10,
+  #a64Abs64 -> 11,
+  #a64Ldst64Lo12 -> 12,
+  #wasmFuncIdx -> 13,
+  #wasmMemAddr -> 14,
+  #wasmAddrI32 -> 15,
+};
 
 /// `R_X86_64_PLT32`: 32-bit `S + A - P` branch (imports resolve to a synthesized stub/thunk).
-R_X64_PLT32 = 2;
 
 /// `R_X86_64_64`: absolute 64-bit `S + A` (emits ASLR base relocations / chained rebases).
-R_X64_ABS64 = 3;
 
 /// `R_X86_64_GOTPCREL`: 32-bit `G + A - P` through a synthesized GOT slot.
-R_X64_GOTPCREL = 4;
 
 /// `R_AARCH64_CALL26`: `BL` imm26 (veneer when beyond `±128 MiB`).
-R_A64_CALL26 = 5;
 
 /// `R_AARCH64_JUMP26`: `B` imm26 (veneer when beyond `±128 MiB`).
-R_A64_JUMP26 = 6;
 
 /// `R_AARCH64_ADR_PREL_PG_HI21` / `ARM64_RELOC_PAGE21`: `ADRP` page delta.
-R_A64_PAGE21 = 7;
 
 /// `R_AARCH64_ADD_ABS_LO12_NC` / `ARM64_RELOC_PAGEOFF12`: `ADD` low 12 bits.
-R_A64_PAGEOFF12 = 8;
 
 /// `ARM64_RELOC_GOT_LOAD_PAGE21`: `ADRP` page delta of a GOT slot.
-R_A64_GOTPAGE21 = 9;
 
 /// `ARM64_RELOC_GOT_LOAD_PAGEOFF12`: scaled `LDR x` low 12 bits of a GOT slot.
-R_A64_GOTPAGEOFF12 = 10;
 
 /// `R_AARCH64_ABS64`: absolute 64-bit `S + A`.
-R_A64_ABS64 = 11;
 
 /// `R_AARCH64_LDST64_ABS_LO12_NC`: scaled `LDR`/`STR x` low 12 bits.
-R_A64_LDST64_LO12 = 12;
 
 /// `R_WASM_FUNCTION_INDEX_LEB`: 5-byte padded ULEB function index.
-R_WASM_FUNC_IDX = 13;
 
 /// `R_WASM_MEMORY_ADDR_SLEB`: 5-byte padded SLEB linear-memory address.
-R_WASM_MEM_ADDR = 14;
 
 /// `R_WASM_MEMORY_ADDR_I32`: 4-byte little-endian linear-memory address inside data.
-R_WASM_ADDR_I32 = 15;
 
 /// Import library: `kernel32.dll`.
-LIB_KERNEL32 = 0;
+UI_LIB = { #kernel32 -> 0, #ws2_32 -> 1, #bcrypt -> 2, #ntdll -> 3, #libsystem -> 4, #wasi -> 5 };
 
 /// Import library: `ws2_32.dll`.
-LIB_WS2_32 = 1;
 
 /// Import library: `bcrypt.dll`.
-LIB_BCRYPT = 2;
 
 /// Import library: `ntdll.dll`.
-LIB_NTDLL = 3;
 
 /// Import library: `/usr/lib/libSystem.B.dylib`.
-LIB_LIBSYSTEM = 4;
 
 /// Import module: `wasi_snapshot_preview1`.
-LIB_WASI = 5;
 
 /// Composite sort-key stride separating library id from import id in `ui_import_order`.
-local IMPORT_KEY_STRIDE = 1048576;
+local UI_CFG = { #importKeyStride -> 1048576 };
+
+LIB_KERNEL32 = UI_LIB[#kernel32];
+
+LIB_LIBSYSTEM = UI_LIB[#libsystem];
+
+LIB_WASI = UI_LIB[#wasi];
+
+R_A64_ABS64 = UI_RELOC[#a64Abs64];
+
+R_A64_CALL26 = UI_RELOC[#a64Call26];
+
+R_A64_GOTPAGEOFF12 = UI_RELOC[#a64Gotpageoff12];
+
+R_WASM_ADDR_I32 = UI_RELOC[#wasmAddrI32];
+
+R_WASM_FUNC_IDX = UI_RELOC[#wasmFuncIdx];
+
+R_WASM_MEM_ADDR = UI_RELOC[#wasmMemAddr];
+
+R_X64_ABS64 = UI_RELOC[#x64Abs64];
+
+R_X64_PC32 = UI_RELOC[#x64Pc32];
+
+R_X64_PLT32 = UI_RELOC[#x64Plt32];
+
+SEC_BSS = UI_SEC[#bss];
+
+SEC_DATA = UI_SEC[#data];
+
+SEC_RODATA = UI_SEC[#rodata];
+
+SEC_TEXT = UI_SEC[#text];
+
+TGT_ATOM = UI_TGT[#atom];
+
+TGT_IMPORT = UI_TGT[#import];
 
 /// Canonical name of an import library id (`LIB_*`).
-lib_name(lib: int) -> Utf8String = if lib == LIB_KERNEL32 { "kernel32.dll" } else if lib == LIB_WS2_32 {
-  "ws2_32.dll"
-} else if lib == LIB_BCRYPT { "bcrypt.dll" } else if lib == LIB_NTDLL { "ntdll.dll" } else if lib
-  == LIB_LIBSYSTEM { "/usr/lib/libSystem.B.dylib" } else { "wasi_snapshot_preview1" };
+lib_name(lib: int) -> Utf8String = if lib == UI_LIB[#kernel32] { "kernel32.dll" } else if lib
+  == UI_LIB[#ws2_32] { "ws2_32.dll" } else if lib == UI_LIB[#bcrypt] { "bcrypt.dll" } else if lib
+  == UI_LIB[#ntdll] { "ntdll.dll" } else if lib == UI_LIB[#libsystem] { "/usr/lib/libSystem.B.dylib" } else {
+  "wasi_snapshot_preview1"
+};
 
 /// Relocatable, format-neutral compilation unit image.
 struct UnitImage {
@@ -168,7 +198,7 @@ ui_add_atom(
   align: int,
   wasm_type: int,
 ) -> UnitImage {
-  bss = sect == SEC_BSS;
+  bss = sect == UI_SEC[#bss];
   img with {
     atom_name = img.atom_name.push(name),
     atom_sect = img.atom_sect.push(sect),
@@ -247,16 +277,16 @@ ui_validate(img: UnitImage) -> #ok | #invalidImage {
       && na > 0
       && img.entry >= 0
       && img.entry < na
-      && gb(img.atom_sect, img.entry) == SEC_TEXT;
+      && gb(img.atom_sect, img.entry) == UI_SEC[#text];
     while i < na && ok;
     s = gb(img.atom_sect, i);
     st = gb(img.atom_start, i);
     sz = gb(img.atom_size, i);
-    ok' = s >= SEC_TEXT
-      && s <= SEC_BSS
+    ok' = s >= UI_SEC[#text]
+      && s <= UI_SEC[#bss]
       && sz >= 0
       && gb(img.atom_align, i) >= 1
-      && (s == SEC_BSS || st >= 0 && st + sz <= img.bytes.len);
+      && (s == UI_SEC[#bss] || st >= 0 && st + sz <= img.bytes.len);
   }.ok;
   rels_ok = loop r {
     initial .ok = atoms_ok;
@@ -265,27 +295,27 @@ ui_validate(img: UnitImage) -> #ok | #invalidImage {
     o = gb(img.rel_off, r);
     t = gb(img.rel_tgt, r);
     ext = gb(img.rel_ext, r);
-    lim = if ext == TGT_IMPORT then ni else na;
+    lim = if ext == UI_TGT[#import] then ni else na;
     k = gb(img.rel_kind, r);
-    w = if k == R_X64_ABS64 || k == R_A64_ABS64 then 8 else if k == R_WASM_FUNC_IDX
-      || k == R_WASM_MEM_ADDR then 5 else 4;
+    w = if k == UI_RELOC[#x64Abs64] || k == UI_RELOC[#a64Abs64] then 8 else if k == UI_RELOC[#wasmFuncIdx]
+      || k == UI_RELOC[#wasmMemAddr] then 5 else 4;
     ok' = a >= 0
       && a < na
-      && gb(img.atom_sect, a) != SEC_BSS
-      && (ext == TGT_ATOM || ext == TGT_IMPORT)
+      && gb(img.atom_sect, a) != UI_SEC[#bss]
+      && (ext == UI_TGT[#atom] || ext == UI_TGT[#import])
       && o >= 0
       && o + w <= gb(img.atom_size, a)
       && t >= 0
       && t < lim
-      && k >= R_X64_PC32
-      && k <= R_WASM_ADDR_I32;
+      && k >= UI_RELOC[#x64Pc32]
+      && k <= UI_RELOC[#wasmAddrI32];
   }.ok;
   unw_ok = loop u {
     initial .ok = rels_ok;
     while u < nu && ok;
     a = gb(img.unw_atom, u);
     p = gb(img.unw_prolog, u);
-    ok' = a >= 0 && a < na && gb(img.atom_sect, a) == SEC_TEXT && p >= 0 && p <= gb(img.atom_size, a);
+    ok' = a >= 0 && a < na && gb(img.atom_sect, a) == UI_SEC[#text] && p >= 0 && p <= gb(img.atom_size, a);
   }.ok;
   roots_ok = loop k {
     initial .ok = unw_ok;
@@ -339,7 +369,7 @@ ui_gc_sections(img: UnitImage) -> GcResult {
       while lo + e < hi;
       r = gb(csr.edges, lo + e);
       t = gb(img.rel_tgt, r);
-      ext = gb(img.rel_ext, r) == TGT_IMPORT;
+      ext = gb(img.rel_ext, r) == UI_TGT[#import];
       if ext {
         im' = sb(im, t, 1);
       } else {
@@ -370,10 +400,10 @@ ui_layout_section(img: UnitImage, gc: GcResult, sect: int, base: int, addr_in: [
     while i < img.atom_sect.len;
     take = gb(gc.atom_live, i) == 1 && gb(img.atom_sect, i) == sect;
     at = align_up(base + size, gb(img.atom_align, i)) - base;
-    padded = if take && sect != SEC_BSS then append(bytes, fill(at - size, 0)) else bytes;
+    padded = if take && sect != UI_SEC[#bss] then append(bytes, fill(at - size, 0)) else bytes;
     st = gb(img.atom_start, i);
     sz = gb(img.atom_size, i);
-    copied = if take && sect != SEC_BSS then append_range(padded, img.bytes, st, sz) else padded;
+    copied = if take && sect != UI_SEC[#bss] then append_range(padded, img.bytes, st, sz) else padded;
     if take {
       order' = order.push(i);
       addr' = sb(addr, i, base + at);
@@ -404,7 +434,7 @@ ui_import_order(img: UnitImage, gc: GcResult) -> ImportOrder {
   keys = loop i {
     initial .out: [int] = [];
     while i < ids.len;
-    out' = out.push(gb(img.imp_lib, gb(ids, i)) * IMPORT_KEY_STRIDE + gb(ids, i));
+    out' = out.push(gb(img.imp_lib, gb(ids, i)) * UI_CFG[#importKeyStride] + gb(ids, i));
   }.out;
   perm = argsort(keys);
   r = loop k {

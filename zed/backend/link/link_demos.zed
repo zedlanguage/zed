@@ -8,24 +8,10 @@
 import link_bytes.{push_str, push_u32, push_u64};
 
 import unit_image.{
-  LIB_LIBSYSTEM,
-  R_A64_ABS64,
-  R_A64_CALL26,
-  R_A64_GOTPAGE21,
-  R_A64_GOTPAGEOFF12,
-  R_A64_LDST64_LO12,
-  R_A64_PAGE21,
-  R_A64_PAGEOFF12,
-  R_X64_ABS64,
-  R_X64_GOTPCREL,
-  R_X64_PC32,
-  R_X64_PLT32,
-  SEC_BSS,
-  SEC_DATA,
-  SEC_RODATA,
-  SEC_TEXT,
-  TGT_ATOM,
-  TGT_IMPORT,
+  UI_LIB,
+  UI_RELOC,
+  UI_SEC,
+  UI_TGT,
   UnitImage,
   ui_add_atom,
   ui_add_import,
@@ -35,7 +21,7 @@ import unit_image.{
   unit_image_new,
 };
 
-import wasm_link_consts.{ASCII_LF};
+import wasm_link_consts.{LINK_BITS};
 
 /// Little-endian bytes of 32-bit AArch64 instruction words.
 ///
@@ -51,7 +37,7 @@ words_le(ws: [int]) -> [int] = loop i {
 ///
 /// ## Params
 /// - [target]: Target spelling.
-banner(target: Utf8String) -> [int] = push_str(push_str([], "zed "), target).push(ASCII_LF);
+banner(target: Utf8String) -> [int] = push_str(push_str([], "zed "), target).push(LINK_BITS[#asciiLf]);
 
 /// Shared data atoms: banner (`#1` rodata), banner length (`#2` data), pointer table (`#3`), scratch (`#4`).
 ///
@@ -61,11 +47,11 @@ banner(target: Utf8String) -> [int] = push_str(push_str([], "zed "), target).pus
 /// - [abs_kind]: ABS64 relocation kind of the ISA.
 add_common_data(img: UnitImage, target: Utf8String, abs_kind: int) -> UnitImage {
   msg = banner(target);
-  i1 = ui_add_atom(img, "msg", SEC_RODATA, msg, 1, 0);
-  i2 = ui_add_atom(i1, "msg_len", SEC_DATA, push_u64([], msg.len), 8, 0);
-  i3 = ui_add_atom(i2, "ptr_table", SEC_DATA, push_u64(push_u64([], 0), 0), 8, 0);
-  i4 = ui_add_atom(i3, "scratch", SEC_BSS, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 16, 0);
-  ui_add_reloc(ui_add_reloc(i4, 3, 0, abs_kind, 1, TGT_ATOM, 0), 3, 8, abs_kind, 4, TGT_ATOM, 0)
+  i1 = ui_add_atom(img, "msg", UI_SEC[#rodata], msg, 1, 0);
+  i2 = ui_add_atom(i1, "msg_len", UI_SEC[#data], push_u64([], msg.len), 8, 0);
+  i3 = ui_add_atom(i2, "ptr_table", UI_SEC[#data], push_u64(push_u64([], 0), 0), 8, 0);
+  i4 = ui_add_atom(i3, "scratch", UI_SEC[#bss], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 16, 0);
+  ui_add_reloc(ui_add_reloc(i4, 3, 0, abs_kind, 1, UI_TGT[#atom], 0), 3, 8, abs_kind, 4, UI_TGT[#atom], 0)
 }
 
 /// Encoded `x86_64-linux` `main` body (`write` banner via syscall, verify GOT/ABS64/PC32, return `42`).
@@ -141,21 +127,29 @@ local x64_linux_main_bytes() -> [int] = [
 demo_x64_linux() -> UnitImage {
   // _start: call main; mov edi, eax; mov eax, 231 (exit_group); syscall
   start = [232, 0, 0, 0, 0, 137, 199, 184, 231, 0, 0, 0, 15, 5];
-  i0 = ui_add_atom(unit_image_new(#x86_64), "_start", SEC_TEXT, start, 16, 0);
-  i1 = add_common_data(i0, "x86_64-linux", R_X64_ABS64);
-  i2 = ui_add_atom(i1, "main", SEC_TEXT, x64_linux_main_bytes(), 16, 0);
-  i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, [204, 204, 204, 195], 16, 0);
-  r0 = ui_add_reloc(i3, 0, 1, R_X64_PLT32, 5, TGT_ATOM, -4);
+  i0 = ui_add_atom(unit_image_new(#x86_64), "_start", UI_SEC[#text], start, 16, 0);
+  i1 = add_common_data(i0, "x86_64-linux", UI_RELOC[#x64Abs64]);
+  i2 = ui_add_atom(i1, "main", UI_SEC[#text], x64_linux_main_bytes(), 16, 0);
+  i3 = ui_add_atom(i2, "unused_fn", UI_SEC[#text], [204, 204, 204, 195], 16, 0);
+  r0 = ui_add_reloc(i3, 0, 1, UI_RELOC[#x64Plt32], 5, UI_TGT[#atom], -4);
   r1 = ui_add_reloc(
-    ui_add_reloc(r0, 5, 17, R_X64_PC32, 1, TGT_ATOM, -4),
+    ui_add_reloc(r0, 5, 17, UI_RELOC[#x64Pc32], 1, UI_TGT[#atom], -4),
     5,
     24,
-    R_X64_GOTPCREL,
+    UI_RELOC[#x64Gotpcrel],
     2,
-    TGT_ATOM,
+    UI_TGT[#atom],
     -4,
   );
-  r2 = ui_add_reloc(ui_add_reloc(r1, 5, 36, R_X64_PC32, 3, TGT_ATOM, -4), 5, 43, R_X64_PC32, 1, TGT_ATOM, -4);
+  r2 = ui_add_reloc(
+    ui_add_reloc(r1, 5, 36, UI_RELOC[#x64Pc32], 3, UI_TGT[#atom], -4),
+    5,
+    43,
+    UI_RELOC[#x64Pc32],
+    1,
+    UI_TGT[#atom],
+    -4,
+  );
   ui_set_entry(ui_add_unwind(r2, 5, 4, 0, 1), 0)
 }
 
@@ -198,54 +192,61 @@ local a64_linux_code() -> ([int], [int]) {
 demo_a64_linux() -> UnitImage {
   // _start: bl main; movz x8, #94 (exit_group); svc #0
   start = words_le([2483027968, 3531606984, 3556769793]);
-  i0 = ui_add_atom(unit_image_new(#aarch64), "_start", SEC_TEXT, start, 16, 0);
-  i1 = add_common_data(i0, "aarch64-linux", R_A64_ABS64);
+  i0 = ui_add_atom(unit_image_new(#aarch64), "_start", UI_SEC[#text], start, 16, 0);
+  i1 = add_common_data(i0, "aarch64-linux", UI_RELOC[#a64Abs64]);
   (main, helper) = a64_linux_code();
-  i2 = ui_add_atom(ui_add_atom(i1, "main", SEC_TEXT, main, 16, 0), "helper", SEC_TEXT, helper, 16, 0);
-  i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, words_le([3596551104]), 16, 0);
+  i2 = ui_add_atom(
+    ui_add_atom(i1, "main", UI_SEC[#text], main, 16, 0),
+    "helper",
+    UI_SEC[#text],
+    helper,
+    16,
+    0,
+  );
+  i3 = ui_add_atom(i2, "unused_fn", UI_SEC[#text], words_le([3596551104]), 16, 0);
   r0 = ui_add_reloc(
-    ui_add_reloc(i3, 0, 0, R_A64_CALL26, 5, TGT_ATOM, 0),
+    ui_add_reloc(i3, 0, 0, UI_RELOC[#a64Call26], 5, UI_TGT[#atom], 0),
     5,
     12,
-    R_A64_PAGE21,
+    UI_RELOC[#a64Page21],
     1,
-    TGT_ATOM,
+    UI_TGT[#atom],
     0,
   );
   r1 = ui_add_reloc(
-    ui_add_reloc(r0, 5, 16, R_A64_PAGEOFF12, 1, TGT_ATOM, 0),
+    ui_add_reloc(r0, 5, 16, UI_RELOC[#a64Pageoff12], 1, UI_TGT[#atom], 0),
     5,
     20,
-    R_A64_GOTPAGE21,
+    UI_RELOC[#a64Gotpage21],
     2,
-    TGT_ATOM,
+    UI_TGT[#atom],
     0,
   );
   r2 = ui_add_reloc(
-    ui_add_reloc(r1, 5, 24, R_A64_GOTPAGEOFF12, 2, TGT_ATOM, 0),
+    ui_add_reloc(r1, 5, 24, UI_RELOC[#a64Gotpageoff12], 2, UI_TGT[#atom], 0),
     5,
     40,
-    R_A64_CALL26,
+    UI_RELOC[#a64Call26],
     6,
-    TGT_ATOM,
+    UI_TGT[#atom],
     0,
   );
   r3 = ui_add_reloc(
-    ui_add_reloc(r2, 6, 0, R_A64_PAGE21, 3, TGT_ATOM, 0),
+    ui_add_reloc(r2, 6, 0, UI_RELOC[#a64Page21], 3, UI_TGT[#atom], 0),
     6,
     4,
-    R_A64_LDST64_LO12,
+    UI_RELOC[#a64Ldst64Lo12],
     3,
-    TGT_ATOM,
+    UI_TGT[#atom],
     0,
   );
   r4 = ui_add_reloc(
-    ui_add_reloc(r3, 6, 8, R_A64_PAGE21, 1, TGT_ATOM, 0),
+    ui_add_reloc(r3, 6, 8, UI_RELOC[#a64Page21], 1, UI_TGT[#atom], 0),
     6,
     12,
-    R_A64_PAGEOFF12,
+    UI_RELOC[#a64Pageoff12],
     1,
-    TGT_ATOM,
+    UI_TGT[#atom],
     0,
   );
   ui_set_entry(ui_add_unwind(r4, 5, 8, 16, 1), 0)
@@ -320,36 +321,36 @@ local x64_macos_main_bytes() -> [int] = [
 
 /// `x86_64-macos` program: `_main` calls `_write` through `__stubs` + chained-bind `__got` and returns `42`.
 demo_x64_macos() -> UnitImage {
-  i0 = ui_add_atom(unit_image_new(#x86_64), "main", SEC_TEXT, x64_macos_main_bytes(), 16, 0);
-  i1 = add_common_data(i0, "x86_64-macos", R_X64_ABS64);
-  i2 = ui_add_import(ui_add_import(i1, LIB_LIBSYSTEM, "write", 0), LIB_LIBSYSTEM, "abort", 0);
+  i0 = ui_add_atom(unit_image_new(#x86_64), "main", UI_SEC[#text], x64_macos_main_bytes(), 16, 0);
+  i1 = add_common_data(i0, "x86_64-macos", UI_RELOC[#x64Abs64]);
+  i2 = ui_add_import(ui_add_import(i1, UI_LIB[#libsystem], "write", 0), UI_LIB[#libsystem], "abort", 0);
   // Dead `unused_fn` (call _abort) is swept by `--gc-sections`, so `_abort` never reaches the import table.
-  i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, [232, 0, 0, 0, 0, 195], 16, 0);
+  i3 = ui_add_atom(i2, "unused_fn", UI_SEC[#text], [232, 0, 0, 0, 0, 195], 16, 0);
   r0 = ui_add_reloc(
-    ui_add_reloc(i3, 0, 12, R_X64_PC32, 1, TGT_ATOM, -4),
+    ui_add_reloc(i3, 0, 12, UI_RELOC[#x64Pc32], 1, UI_TGT[#atom], -4),
     0,
     19,
-    R_X64_GOTPCREL,
+    UI_RELOC[#x64Gotpcrel],
     2,
-    TGT_ATOM,
+    UI_TGT[#atom],
     -4,
   );
   r1 = ui_add_reloc(
-    ui_add_reloc(r0, 0, 27, R_X64_PLT32, 0, TGT_IMPORT, -4),
+    ui_add_reloc(r0, 0, 27, UI_RELOC[#x64Plt32], 0, UI_TGT[#import], -4),
     0,
     34,
-    R_X64_PC32,
+    UI_RELOC[#x64Pc32],
     3,
-    TGT_ATOM,
+    UI_TGT[#atom],
     -4,
   );
   r2 = ui_add_reloc(
-    ui_add_reloc(r1, 0, 41, R_X64_PC32, 1, TGT_ATOM, -4),
+    ui_add_reloc(r1, 0, 41, UI_RELOC[#x64Pc32], 1, UI_TGT[#atom], -4),
     5,
     1,
-    R_X64_PLT32,
+    UI_RELOC[#x64Plt32],
     1,
-    TGT_IMPORT,
+    UI_TGT[#import],
     -4,
   );
   ui_set_entry(ui_add_unwind(r2, 0, 4, 0, 1), 0)
@@ -383,53 +384,53 @@ demo_a64_macos() -> UnitImage {
       3596551104,
     ],
   );
-  i0 = ui_add_atom(unit_image_new(#aarch64), "main", SEC_TEXT, main, 16, 0);
-  i1 = add_common_data(i0, "aarch64-macos", R_A64_ABS64);
-  i2 = ui_add_import(ui_add_import(i1, LIB_LIBSYSTEM, "write", 0), LIB_LIBSYSTEM, "abort", 0);
-  i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, words_le([2483027968, 3596551104]), 16, 0);
+  i0 = ui_add_atom(unit_image_new(#aarch64), "main", UI_SEC[#text], main, 16, 0);
+  i1 = add_common_data(i0, "aarch64-macos", UI_RELOC[#a64Abs64]);
+  i2 = ui_add_import(ui_add_import(i1, UI_LIB[#libsystem], "write", 0), UI_LIB[#libsystem], "abort", 0);
+  i3 = ui_add_atom(i2, "unused_fn", UI_SEC[#text], words_le([2483027968, 3596551104]), 16, 0);
   r0 = ui_add_reloc(
-    ui_add_reloc(i3, 0, 12, R_A64_PAGE21, 1, TGT_ATOM, 0),
+    ui_add_reloc(i3, 0, 12, UI_RELOC[#a64Page21], 1, UI_TGT[#atom], 0),
     0,
     16,
-    R_A64_PAGEOFF12,
+    UI_RELOC[#a64Pageoff12],
     1,
-    TGT_ATOM,
+    UI_TGT[#atom],
     0,
   );
   r1 = ui_add_reloc(
-    ui_add_reloc(r0, 0, 20, R_A64_GOTPAGE21, 2, TGT_ATOM, 0),
+    ui_add_reloc(r0, 0, 20, UI_RELOC[#a64Gotpage21], 2, UI_TGT[#atom], 0),
     0,
     24,
-    R_A64_GOTPAGEOFF12,
+    UI_RELOC[#a64Gotpageoff12],
     2,
-    TGT_ATOM,
+    UI_TGT[#atom],
     0,
   );
   r2 = ui_add_reloc(
-    ui_add_reloc(r1, 0, 32, R_A64_CALL26, 0, TGT_IMPORT, 0),
+    ui_add_reloc(r1, 0, 32, UI_RELOC[#a64Call26], 0, UI_TGT[#import], 0),
     0,
     36,
-    R_A64_PAGE21,
+    UI_RELOC[#a64Page21],
     3,
-    TGT_ATOM,
+    UI_TGT[#atom],
     0,
   );
   r3 = ui_add_reloc(
-    ui_add_reloc(r2, 0, 40, R_A64_LDST64_LO12, 3, TGT_ATOM, 0),
+    ui_add_reloc(r2, 0, 40, UI_RELOC[#a64Ldst64Lo12], 3, UI_TGT[#atom], 0),
     0,
     44,
-    R_A64_PAGE21,
+    UI_RELOC[#a64Page21],
     1,
-    TGT_ATOM,
+    UI_TGT[#atom],
     0,
   );
   r4 = ui_add_reloc(
-    ui_add_reloc(r3, 0, 48, R_A64_PAGEOFF12, 1, TGT_ATOM, 0),
+    ui_add_reloc(r3, 0, 48, UI_RELOC[#a64Pageoff12], 1, UI_TGT[#atom], 0),
     5,
     0,
-    R_A64_CALL26,
+    UI_RELOC[#a64Call26],
     1,
-    TGT_IMPORT,
+    UI_TGT[#import],
     0,
   );
   ui_set_entry(ui_add_unwind(r4, 0, 8, 16, 1), 0)

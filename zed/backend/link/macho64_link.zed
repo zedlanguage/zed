@@ -11,17 +11,11 @@ import link_bytes.{align_up, append, argsort, fill, gb, pad_len};
 
 import macho64_codesign.{codesign_blob, codesign_size};
 
-import macho64_fixups.{ChainedFixups, MACHO_BASE, MACHO_PAGE, chained_fixups_blob, encode_segment_chains};
+import macho64_fixups.{ChainedFixups, MACHO_LAYOUT, chained_fixups_blob, encode_segment_chains};
 
 import macho64_lc.{MACHO_HDR_END, MachoLayout, macho_load_commands};
 
-import macho_consts.{
-  ASCII_SPACE,
-  ASCII_UNDERSCORE,
-  DYLD_CHAINED_REBASE_LIMIT,
-  MACHO_STUB_SIZE_A64,
-  MACHO_STUB_SIZE_X64,
-};
+import macho_consts.{MACHO_CS, MACHO_DYLD};
 
 import reloc_apply.{
   LinkSyms,
@@ -36,13 +30,11 @@ import reloc_apply.{
 import sha256.{sha256_bytes};
 
 import unit_image.{
+  SectLayout,
   GcResult,
-  LIB_LIBSYSTEM,
-  SEC_BSS,
-  SEC_DATA,
-  SEC_RODATA,
-  SEC_TEXT,
-  TGT_IMPORT,
+  UI_LIB,
+  UI_SEC,
+  UI_TGT,
   UnitImage,
   ui_gc_sections,
   ui_import_order,
@@ -50,7 +42,7 @@ import unit_image.{
   ui_validate,
 };
 
-import wasm_link_consts.{MASK_U8};
+import wasm_link_consts.{LINK_BITS};
 
 /// Whether any live relocation would need a text relocation (ABS64 outside `__data`).
 ///
@@ -61,7 +53,7 @@ local has_text_abs(img: UnitImage, gc: GcResult) -> bool = loop r {
   initial .bad = false;
   while r < img.rel_kind.len && !bad;
   a = gb(img.rel_atom, r);
-  bad' = gb(gc.atom_live, a) == 1 && is_abs64(gb(img.rel_kind, r)) && gb(img.atom_sect, a) != SEC_DATA;
+  bad' = gb(gc.atom_live, a) == 1 && is_abs64(gb(img.rel_kind, r)) && gb(img.atom_sect, a) != UI_SEC[#data];
 }.bad;
 
 /// Collects GOT binds / rebases and `__data` ABS64 rebases / binds, sorted by address.
@@ -102,7 +94,7 @@ local collect_fixups(
     if g != 0 {
       a' = a.push(g);
       b' = b.push(0);
-      v' = v.push(gb(syms.atom_addr, i) - MACHO_BASE);
+      v' = v.push(gb(syms.atom_addr, i) - MACHO_LAYOUT[#base]);
       d' = d.push(0);
     };
   };
@@ -114,13 +106,13 @@ local collect_fixups(
     while r < img.rel_kind.len;
     at = gb(img.rel_atom, r);
     if gb(gc.atom_live, at) == 1 && is_abs64(gb(img.rel_kind, r)) {
-      ext = gb(img.rel_ext, r) == TGT_IMPORT;
+      ext = gb(img.rel_ext, r) == UI_TGT[#import];
       a' = a.push(gb(syms.atom_addr, at) + gb(img.rel_off, r));
       b' = b.push(if ext then 1 else 0);
       v' = v.push(
         if ext then (gb(syms.imp_slot, gb(img.rel_tgt, r)) - got_va) div 8 else reloc_symbol(img, syms, r)
           + gb(img.rel_add, r)
-          - MACHO_BASE,
+          - MACHO_LAYOUT[#base],
       );
       d' = d.push(if ext then gb(img.rel_add, r) else 0);
     };
@@ -149,12 +141,12 @@ local fixups_valid(fx: ChainedFixups, d_va: int, d_end: int) -> bool = loop j {
   ad = gb(fx.addend, j);
   v = gb(fx.value, j);
   b = gb(fx.bind, j);
-  ad_ok = b == 0 && v >= 0 && v < DYLD_CHAINED_REBASE_LIMIT || b != 0 && ad >= 0 && ad <= MASK_U8;
+  ad_ok = b == 0 && v >= 0 && v < MACHO_DYLD[#rebaseLimit] || b != 0 && ad >= 0 && ad <= LINK_BITS[#maskU8];
   in_d = a >= d_va && a < d_end;
   d_ok = !in_d
     || bitAnd(a - d_va, 3) == 0
       && a + 8 <= d_end
-      && (a - d_va) mod MACHO_PAGE <= MACHO_PAGE - 8
+      && (a - d_va) mod MACHO_LAYOUT[#page] <= MACHO_LAYOUT[#page] - 8
       && (j + 1 >= fx.addr.len || gb(fx.addr, j + 1) - a >= 8);
   ok' = ad_ok && d_ok;
 }.ok;
@@ -165,7 +157,7 @@ local build_stubs(a64: bool, nimp: int, stubs_off: int, stub_sz: int, got_va: in
     initial .out: [int] = [];
     initial .ok = true;
     while k < nimp && ok;
-    match import_stub(a64, MACHO_BASE + stubs_off + stub_sz * k, got_va + 8 * k) {
+    match import_stub(a64, MACHO_LAYOUT[#base] + stubs_off + stub_sz * k, got_va + 8 * k) {
       #relocOverflow -> {
         ok' = false;
       },
@@ -190,7 +182,7 @@ local macho_build_syms(
   imp_call = loop i {
     initial .out: [int] = [];
     while i < img.imp_lib.len;
-    out' = out.push(MACHO_BASE + stubs_off + stub_sz * gb(rank, i));
+    out' = out.push(MACHO_LAYOUT[#base] + stubs_off + stub_sz * gb(rank, i));
   }.out;
   imp_slot = loop i {
     initial .out: [int] = [];
@@ -206,7 +198,8 @@ local macho_import_names(img: UnitImage, order: [int]) -> [Utf8String] = loop k 
   while k < order.len;
   raw_nm = img.imp_name[gb(order, k)] else #outOfBounds -> "";
   out' = out.push(
-    if (raw_nm.byte_at(0) else #outOfBounds -> 0) == ASCII_UNDERSCORE then raw_nm else "_" ++ raw_nm,
+    if (raw_nm.byte_at(0) else #outOfBounds -> 0) == MACHO_CS[#asciiUnderscore] then raw_nm else "_"
+      ++ raw_nm,
   );
 }.out;
 
@@ -221,21 +214,24 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
   na = img.atom_sect.len;
   io = ui_import_order(img, gc);
   nimp = io.order.len;
-  stub_sz = if a64 then MACHO_STUB_SIZE_A64 else MACHO_STUB_SIZE_X64;
-  tl = ui_layout_section(img, gc, SEC_TEXT, MACHO_BASE + MACHO_HDR_END, fill(na, 0));
+  stub_sz = if a64 then MACHO_DYLD[#stubSizeA64] else MACHO_DYLD[#stubSizeX64];
+  tl = ui_layout_section(img, gc, UI_SEC[#text], MACHO_LAYOUT[#base] + MACHO_HDR_END, fill(na, 0));
   stubs_off = align_up(MACHO_HDR_END + tl.size, 4);
   const_off = align_up(stubs_off + nimp * stub_sz, 16);
-  ro = ui_layout_section(img, gc, SEC_RODATA, MACHO_BASE + const_off, tl.addr);
-  text_seg = align_up(const_off + ro.size, MACHO_PAGE);
-  got_va = MACHO_BASE + text_seg;
+  ro = ui_layout_section(img, gc, UI_SEC[#rodata], MACHO_LAYOUT[#base] + const_off, tl.addr);
+  text_seg = align_up(const_off + ro.size, MACHO_LAYOUT[#page]);
+  got_va = MACHO_LAYOUT[#base] + text_seg;
   gp = plan_local_got(img, gc);
-  dc_size = if nimp + gp.count == 0 then MACHO_PAGE else align_up(8 * (nimp + gp.count), MACHO_PAGE);
+  dc_size = if nimp + gp.count == 0 then MACHO_LAYOUT[#page] else align_up(
+    8 * (nimp + gp.count),
+    MACHO_LAYOUT[#page],
+  );
   d_va = got_va + dc_size;
-  dl = ui_layout_section(img, gc, SEC_DATA, d_va, ro.addr);
+  dl = ui_layout_section(img, gc, UI_SEC[#data], d_va, ro.addr);
   bss_va = align_up(d_va + dl.size, 16);
-  bl = ui_layout_section(img, gc, SEC_BSS, bss_va, dl.addr);
-  d_file = if dl.size == 0 then MACHO_PAGE else align_up(dl.size, MACHO_PAGE);
-  d_vm_raw = align_up(bss_va + bl.size - d_va, MACHO_PAGE);
+  bl = ui_layout_section(img, gc, UI_SEC[#bss], bss_va, dl.addr);
+  d_file = if dl.size == 0 then MACHO_LAYOUT[#page] else align_up(dl.size, MACHO_LAYOUT[#page]);
+  d_vm_raw = align_up(bss_va + bl.size - d_va, MACHO_LAYOUT[#page]);
   d_vm = if d_vm_raw < d_file then d_file else d_vm_raw;
   local_got = got_addrs(gp, got_va + 8 * nimp);
   syms = macho_build_syms(img, io.rank, bl.addr, local_got, stubs_off, stub_sz, got_va);
@@ -245,52 +241,111 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
   got = encode_segment_chains(fx, fill(8 * (nimp + gp.count), 0), got_va);
   blob = chained_fixups_blob(
     fx,
-    [0, MACHO_BASE, got_va, d_va, d_va + d_vm],
-    [MACHO_BASE, text_seg, dc_size, d_vm, 0],
+    [0, MACHO_LAYOUT[#base], got_va, d_va, d_va + d_vm],
+    [MACHO_LAYOUT[#base], text_seg, dc_size, d_vm, 0],
     names,
   );
   if has_text_abs(img, gc) || !fixups_valid(fx, d_va, d_va + dl.size) { #linkError } else {
     match stubs_res {
       #linkError -> #linkError,
-      stubs -> match apply_section_relocs(img, gc, SEC_TEXT, MACHO_BASE + MACHO_HDR_END, tl.bytes, syms) {
+      stubs -> macho_relocate_layout(
+        img,
+        gc,
+        syms,
+        stubs,
+        tl,
+        ro,
+        dl,
+        bl,
+        fx,
+        blob,
+        got,
+        a64,
+        stubs_off,
+        stub_sz,
+        nimp,
+        const_off,
+        text_seg,
+        dc_size,
+        d_va,
+        d_file,
+        d_vm,
+        bss_va,
+        ident,
+      ),
+    }
+  }
+}
+
+local macho_relocate_layout(
+  img: UnitImage,
+  gc: GcResult,
+  syms: LinkSyms,
+  stubs: [int],
+  tl: SectLayout,
+  ro: SectLayout,
+  dl: SectLayout,
+  bl: SectLayout,
+  fx: ChainedFixups,
+  blob: [int],
+  got: [int],
+  a64: bool,
+  stubs_off: int,
+  stub_sz: int,
+  nimp: int,
+  const_off: int,
+  text_seg: int,
+  dc_size: int,
+  d_va: int,
+  d_file: int,
+  d_vm: int,
+  bss_va: int,
+  ident: Utf8String,
+) -> MachoLayout | #linkError {
+  match apply_section_relocs(img, gc, UI_SEC[#text], MACHO_LAYOUT[#base] + MACHO_HDR_END, tl.bytes, syms) {
+    #relocOverflow -> #linkError,
+    text -> match apply_section_relocs(
+      img,
+      gc,
+      UI_SEC[#rodata],
+      MACHO_LAYOUT[#base] + const_off,
+      ro.bytes,
+      syms,
+    ) {
+      #relocOverflow -> #linkError,
+      rodata -> match apply_section_relocs(img, gc, UI_SEC[#data], d_va, dl.bytes, syms) {
         #relocOverflow -> #linkError,
-        text -> match apply_section_relocs(img, gc, SEC_RODATA, MACHO_BASE + const_off, ro.bytes, syms) {
-          #relocOverflow -> #linkError,
-          rodata -> match apply_section_relocs(img, gc, SEC_DATA, d_va, dl.bytes, syms) {
-            #relocOverflow -> #linkError,
-            data0 -> {
-              data = encode_segment_chains(fx, data0, d_va);
-              blob_text = append(
-                pad_len(append(pad_len(text, stubs_off - MACHO_HDR_END), stubs), const_off - MACHO_HDR_END),
-                rodata,
-              );
-              MachoLayout(
-                a64:,
-                entry_off: gb(bl.addr, img.entry) - MACHO_BASE,
-                text_size: tl.size,
-                stubs_off:,
-                stub_sz:,
-                nstubs: nimp,
-                const_off:,
-                const_size: ro.size,
-                text_seg:,
-                text_blob: blob_text,
-                dc_size:,
-                got:,
-                d_file:,
-                d_vm:,
-                data:,
-                bss_va:,
-                bss_size: bl.size,
-                fixups: blob,
-                uuid: sha256_bytes(append(append(blob_text, got), data)),
-                ident:,
-              )
-            },
-          },
+        data0 -> {
+          data = encode_segment_chains(fx, data0, d_va);
+          blob_text = append(
+            pad_len(append(pad_len(text, stubs_off - MACHO_HDR_END), stubs), const_off - MACHO_HDR_END),
+            rodata,
+          );
+          MachoLayout(
+            a64:,
+            entry_off: gb(bl.addr, img.entry) - MACHO_LAYOUT[#base],
+            text_size: tl.size,
+            stubs_off:,
+            stub_sz:,
+            nstubs: nimp,
+            const_off:,
+            const_size: ro.size,
+            text_seg:,
+            text_blob: blob_text,
+            dc_size:,
+            got:,
+            d_file:,
+            d_vm:,
+            data:,
+            bss_va:,
+            bss_size: bl.size,
+            fixups: blob,
+            uuid: sha256_bytes(append(append(blob_text, got), data)),
+            ident:,
+          )
         },
       },
-    }
+    },
   }
 }
 
@@ -311,7 +366,10 @@ local macho_emit(l: MachoLayout) -> [int] {
   f2 = append(pad_len(append(pad_len(f1, dc_off), l.got), d_off), l.data);
   // `__LINKEDIT`: chained fixups, empty exports trie (`terminal = 0, children = 0`), " \0" string table.
   f3 = append(pad_len(f2, le_off), l.fixups);
-  f4 = pad_len(append(append(f3, [0, 0, 0, 0, 0, 0, 0, 0]), [ASCII_SPACE, 0, 0, 0, 0, 0, 0, 0]), sig_off);
+  f4 = pad_len(
+    append(append(f3, [0, 0, 0, 0, 0, 0, 0, 0]), [MACHO_CS[#asciiSpace], 0, 0, 0, 0, 0, 0, 0]),
+    sig_off,
+  );
   pad_len(append(f4, codesign_blob(f4, sig_off, l.ident, 0, l.text_seg)), sig_off + sig_size)
 }
 
@@ -321,7 +379,7 @@ local macho_imports_ok(img: UnitImage, gc: GcResult) -> bool = loop i {
   while i < img.imp_lib.len && ok;
   if gb(gc.imp_live, i) == 1 {
     nm = img.imp_name[i] else #outOfBounds -> "";
-    ok' = gb(img.imp_lib, i) == LIB_LIBSYSTEM && nm.byte_len > 0;
+    ok' = gb(img.imp_lib, i) == UI_LIB[#libsystem] && nm.byte_len > 0;
   };
 }.ok;
 

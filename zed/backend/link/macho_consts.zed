@@ -4,283 +4,307 @@
 //! `macho64_codesign.zed`, `macho64_link.zed`, and `ctor_audit.zed`.
 
 /// 64-bit Mach-O magic (`MH_MAGIC_64 = 0xFEEDFACF`).
-MH_MAGIC_64 = 0xFEEDFACF;
+MACHO_HDR = {
+  #magic64 -> 0xFEEDFACF,
+  #mag64Le0 -> 0xCF,
+  #mag64Le1 -> 0xFA,
+  #mag64Le2 -> 0xED,
+  #mag64Le3 -> 0xFE,
+  #hdrSize -> 32,
+  #hdrNcmdsOff -> 16,
+  #lcHdrSize -> 8,
+  #lcCmdsizeOff -> 4,
+  #routinesMinSize -> 16,
+  #segCmdSize -> 72,
+  #segNsectsOff -> 64,
+  #sectSize -> 80,
+  #sectSegnameOff -> 16,
+  #sectSizeOff -> 40,
+  #sectFlagsOff -> 64,
+  #nameLen -> 16,
+  #cpuTypeX8664 -> 0x01000007,
+  #cpuTypeArm64 -> 0x0100000C,
+  #cpuSubtypeX8664All -> 3,
+  #cpuSubtypeArm64All -> 0,
+  #mhExecute -> 2,
+  #mhFlagsPieTwolevel -> 0x00200085,
+};
 
 /// Little-endian `MH_MAGIC_64` byte 0 (`0xCF`).
-MH_MAG64_LE0 = 0xCF;
 
 /// Little-endian `MH_MAGIC_64` byte 1 (`0xFA`).
-MH_MAG64_LE1 = 0xFA;
 
 /// Little-endian `MH_MAGIC_64` byte 2 (`0xED`).
-MH_MAG64_LE2 = 0xED;
 
 /// Little-endian `MH_MAGIC_64` byte 3 (`0xFE`).
-MH_MAG64_LE3 = 0xFE;
 
 /// Size of `mach_header_64` in bytes.
-MACHO64_HDR_SIZE = 32;
 
 /// Byte offset of `ncmds` inside `mach_header_64`.
-MACHO64_HDR_NCMDS_OFF = 16;
 
 /// Size of the 2-word `load_command` header (`cmd`, `cmdsize`).
-MACHO64_LC_HDR_SIZE = 8;
 
 /// Byte offset of `cmdsize` inside `load_command`.
-MACHO64_LC_CMDSIZE_OFF = 4;
 
 /// Minimum byte size of `routines_command_64` header + `init_address` field (`8 + 8`).
-MACHO64_ROUTINES_MIN_SIZE = 16;
 
 /// Size of `segment_command_64` header (without `section_64` records).
-MACHO64_SEG_CMD_SIZE = 72;
 
 /// Byte offset of `nsects` inside `segment_command_64`.
-MACHO64_SEG_NSECTS_OFF = 64;
 
 /// Size of `section_64` in bytes.
-MACHO64_SECT_SIZE = 80;
 
 /// Byte offset of `segname` inside `section_64`.
-MACHO64_SECT_SEGNAME_OFF = 16;
 
 /// Byte offset of `size` inside `section_64`.
-MACHO64_SECT_SIZE_OFF = 40;
 
 /// Byte offset of `flags` inside `section_64`.
-MACHO64_SECT_FLAGS_OFF = 64;
 
 /// Fixed byte width of Mach-O segment and section names (`segname` / `sectname`).
-MACHO64_NAME_LEN = 16;
 
 /// `CPU_TYPE_X86_64` (`CPU_ARCH_ABI64 | CPU_TYPE_X86`).
-CPU_TYPE_X86_64 = 0x01000007;
 
 /// `CPU_TYPE_ARM64` (`CPU_ARCH_ABI64 | CPU_TYPE_ARM`).
-CPU_TYPE_ARM64 = 0x0100000C;
 
 /// `CPU_SUBTYPE_X86_64_ALL`.
-CPU_SUBTYPE_X86_64_ALL = 3;
 
 /// `CPU_SUBTYPE_ARM64_ALL`.
-CPU_SUBTYPE_ARM64_ALL = 0;
 
 /// Demand-paged executable file type (`MH_EXECUTE`).
-MH_EXECUTE = 2;
 
 /// `MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE` (`0x00200085`).
-MH_FLAGS_PIE_TWOLEVEL = 0x00200085;
 
 /// Symbol table load command (`LC_SYMTAB`).
-LC_SYMTAB = 0x02;
+MACHO_LC = {
+  #symtab -> 0x02,
+  #dysymtab -> 0x0B,
+  #loadDylib -> 0x0C,
+  #loadDylinker -> 0x0E,
+  #segment64 -> 0x19,
+  #routines64 -> 0x1A,
+  #routines64Size -> 72,
+  #uuid -> 0x1B,
+  #codeSignature -> 0x1D,
+  #buildVersion -> 0x32,
+  #main -> 0x80000028,
+  #dyldExportsTrie -> 0x80000033,
+  #dyldChainedFixups -> 0x80000034,
+  #ncmds -> 15,
+  #sizeofcmds -> 1152,
+  #linkeditDataSize -> 16,
+  #symtabSize -> 24,
+  #dysymtabSize -> 80,
+  #dylinkerSize -> 32,
+  #dylinkerNameOff -> 12,
+  #uuidSize -> 24,
+  #buildVersionSize -> 24,
+  #mainSize -> 24,
+  #loadDylibSize -> 56,
+  #dylibNameOff -> 24,
+  #dylibTimestamp -> 2,
+  #libsystemCurVer -> 0x050C6705,
+  #libsystemCompatVer -> 0x00010000,
+  #platformMacos -> 1,
+  #macosSdk120 -> 0x000C0000,
+};
 
 /// Dynamic symbol table load command (`LC_DYSYMTAB`).
-LC_DYSYMTAB = 0x0B;
 
 /// Shared library load command (`LC_LOAD_DYLIB`).
-LC_LOAD_DYLIB = 0x0C;
 
 /// Dynamic linker path load command (`LC_LOAD_DYLINKER`).
-LC_LOAD_DYLINKER = 0x0E;
 
 /// 64-bit segment load command (`LC_SEGMENT_64`).
-LC_SEGMENT_64 = 0x19;
 
 /// 64-bit module initialization routine load command (`LC_ROUTINES_64`).
-LC_ROUTINES_64 = 0x1A;
 
 /// Byte size of `routines_command_64`.
-LC_ROUTINES_64_SIZE = 72;
 
 /// UUID load command (`LC_UUID`).
-LC_UUID = 0x1B;
 
 /// Code-signature linkedit data command (`LC_CODE_SIGNATURE`).
-LC_CODE_SIGNATURE = 0x1D;
 
 /// Platform / SDK version load command (`LC_BUILD_VERSION`).
-LC_BUILD_VERSION = 0x32;
 
 /// Entry-point offset load command (`LC_MAIN = 0x80000028`).
-LC_MAIN = 0x80000028;
 
 /// Exports trie linkedit data command (`LC_DYLD_EXPORTS_TRIE = 0x80000033`).
-LC_DYLD_EXPORTS_TRIE = 0x80000033;
 
 /// Chained fixups linkedit data command (`LC_DYLD_CHAINED_FIXUPS = 0x80000034`).
-LC_DYLD_CHAINED_FIXUPS = 0x80000034;
 
 /// Number of load commands emitted by `macho_load_commands`.
-MACHO_NCMDS = 15;
 
 /// Total byte size of the 15 load commands emitted by `macho_load_commands`.
-MACHO_SIZEOFCMDS = 1152;
 
 /// Byte size of `linkedit_data_command`.
-LC_LINKEDIT_DATA_SIZE = 16;
 
 /// Byte size of `symtab_command`.
-LC_SYMTAB_SIZE = 24;
 
 /// Byte size of `dysymtab_command`.
-LC_DYSYMTAB_SIZE = 80;
 
 /// Byte size of `dylinker_command` for `"/usr/lib/dyld"`.
-LC_DYLINKER_SIZE = 32;
 
 /// String offset field inside `dylinker_command`.
-LC_DYLINKER_NAME_OFF = 12;
 
 /// Byte size of `uuid_command`.
-LC_UUID_SIZE = 24;
 
 /// Byte size of `build_version_command` with `ntools = 0`.
-LC_BUILD_VERSION_SIZE = 24;
 
 /// Byte size of `entry_point_command` (`LC_MAIN`).
-LC_MAIN_SIZE = 24;
 
 /// Byte size of `dylib_command` for `"/usr/lib/libSystem.B.dylib"`.
-LC_LOAD_DYLIB_SIZE = 56;
 
 /// String offset field inside `dylib_command`.
-LC_DYLIB_NAME_OFF = 24;
 
 /// Timestamp field for `LC_LOAD_DYLIB`.
-LC_DYLIB_TIMESTAMP = 2;
 
 /// `libSystem.B.dylib` current version (`1292.100.5` = `0x050C6705`).
-LIBSYSTEM_CUR_VER = 0x050C6705;
 
 /// `libSystem.B.dylib` compatibility version (`1.0.0` = `0x00010000`).
-LIBSYSTEM_COMPAT_VER = 0x00010000;
 
 /// `PLATFORM_MACOS` build-version platform tag.
-PLATFORM_MACOS = 1;
 
 /// macOS 12.0.0 encoded version (`12 << 16` = `0x000C0000`).
-MACOS_SDK_12_0 = 0x000C0000;
 
 /// `VM_PROT_NONE`.
-VM_PROT_NONE = 0;
+MACHO_VM = {
+  #protNone -> 0,
+  #protRead -> 1,
+  #protRw -> 3,
+  #protRx -> 5,
+  #sgReadOnly -> 0x10,
+  #sectTypeMask -> 0xFF,
+  #sRegular -> 0x00,
+  #sZerofill -> 0x01,
+  #sNonLazySymbolPointers -> 0x06,
+  #sModInitFuncPointers -> 0x09,
+  #sModTermFuncPointers -> 0x0A,
+  #sInitFuncOffsets -> 0x16,
+  #sTermFuncOffsets -> 0x17,
+  #sAttrPureInstructionsSome -> 0x80000400,
+  #sAttrSymbolStubsPure -> 0x80000408,
+};
 
 /// `VM_PROT_READ`.
-VM_PROT_READ = 1;
 
 /// `VM_PROT_READ | VM_PROT_WRITE`.
-VM_PROT_RW = 3;
 
 /// `VM_PROT_READ | VM_PROT_EXECUTE`.
-VM_PROT_RX = 5;
 
 /// Segment flag: read-only after dyld fixups (`SG_READ_ONLY = 0x10`).
-SG_READ_ONLY = 0x10;
 
 /// Mask isolating the low-byte section type in `section_64.flags`.
-SECT_TYPE_MASK = 0xFF;
 
 /// Regular section type (`S_REGULAR`).
-S_REGULAR = 0x00;
 
 /// Zero-filled section type (`S_ZEROFILL`).
-S_ZEROFILL = 0x01;
 
 /// Non-lazy symbol pointers section type (`S_NON_LAZY_SYMBOL_POINTERS`).
-S_NON_LAZY_SYMBOL_POINTERS = 0x06;
 
 /// Module initializer pointers section type (`S_MOD_INIT_FUNC_POINTERS`).
-S_MOD_INIT_FUNC_POINTERS = 0x09;
 
 /// Module terminator pointers section type (`S_MOD_TERM_FUNC_POINTERS`).
-S_MOD_TERM_FUNC_POINTERS = 0x0A;
 
 /// Relative initializer offsets section type (`S_INIT_FUNC_OFFSETS`).
-S_INIT_FUNC_OFFSETS = 0x16;
 
 /// Relative terminator offsets section type (`S_TERM_FUNC_OFFSETS`).
-S_TERM_FUNC_OFFSETS = 0x17;
 
 /// `S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS` (`0x80000400`).
-S_ATTR_PURE_INSTRUCTIONS_SOME = 0x80000400;
 
 /// `S_SYMBOL_STUBS | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS` (`0x80000408`).
-S_ATTR_SYMBOL_STUBS_PURE = 0x80000408;
 
 /// `DYLD_CHAINED_PTR_64_OFFSET` pointer format.
-DYLD_CHAINED_PTR_64_OFFSET = 6;
+MACHO_DYLD = {
+  #ptr64Offset -> 6,
+  #ptrStartNone -> 0xFFFF,
+  #import -> 1,
+  #fixupsHdrSize -> 32,
+  #segHdrSize -> 22,
+  #bindBitHi -> 0x80000000,
+  #nextShiftHi -> 19,
+  #ordinalMask -> 0xFFFFFF,
+  #rebaseHiMask -> 0x0F,
+  #rebaseLimit -> 68719476736,
+  #impNameShift -> 9,
+  #libsystemOrdinal -> 1,
+  #stubSizeA64 -> 12,
+  #stubSizeX64 -> 6,
+};
 
 /// `DYLD_CHAINED_PTR_START_NONE` sentinel page offset (`0xFFFF`).
-DYLD_CHAINED_PTR_START_NONE = 0xFFFF;
 
 /// `DYLD_CHAINED_IMPORT` import table format.
-DYLD_CHAINED_IMPORT = 1;
 
 /// Size of `dyld_chained_fixups_header` in bytes.
-DYLD_CHAINED_FIXUPS_HDR_SIZE = 32;
 
 /// Fixed prefix size of `dyld_chained_starts_in_segment` before `page_start[]`.
-DYLD_CHAINED_SEG_HDR_SIZE = 22;
 
 /// High-word bind bit (`bit 63` in 64-bit chained pointer = `0x80000000` in high 32-bit word).
-DYLD_CHAINED_BIND_BIT_HI = 0x80000000;
 
 /// Bit shift of the 12-bit `next` stride inside the high 32-bit word (`51 - 32 = 19`).
-DYLD_CHAINED_NEXT_SHIFT_HI = 19;
 
 /// 24-bit import ordinal mask in `DYLD_CHAINED_PTR_64_BIND`.
-DYLD_CHAINED_ORDINAL_MASK = 0xFFFFFF;
 
 /// 4-bit upper target mask in `DYLD_CHAINED_PTR_64_REBASE` (bits `32..35`).
-DYLD_CHAINED_REBASE_HI_MASK = 0x0F;
 
 /// Exclusive 36-bit rebase target offset limit (`2^36`).
-DYLD_CHAINED_REBASE_LIMIT = 68719476736;
 
 /// Bit shift of `name_offset` inside `dyld_chained_import`.
-DYLD_CHAINED_IMP_NAME_SHIFT = 9;
 
 /// First dylib ordinal (`libSystem.B.dylib`).
-DYLD_LIBSYSTEM_ORDINAL = 1;
 
 /// Byte length of an AArch64 Mach-O import stub (`adrp; ldr; br`).
-MACHO_STUB_SIZE_A64 = 12;
 
 /// Byte length of an x86-64 Mach-O import stub (`jmp [rip + disp32]`).
-MACHO_STUB_SIZE_X64 = 6;
 
 /// ASCII `'_'` byte used for Mach-O C symbol prefixing.
-ASCII_UNDERSCORE = 95;
+MACHO_CS = {
+  #asciiUnderscore -> 95,
+  #asciiSpace -> 32,
+  #uuidHighBit -> 0x80,
+  #uuidByte6Mask -> 0x0F,
+  #uuidByte8Mask -> 0x3F,
+  #superblobHdrSize -> 20,
+  #sha256Len -> 32,
+  #hashtypeSha256 -> 2,
+  #pageShift -> 12,
+  #execsegMainBinary -> 1,
+  #slotCodedirectory -> 0,
+  #align -> 16,
+};
 
 /// ASCII `' '` byte used for the minimal Mach-O string table `" \0"`.
-ASCII_SPACE = 32;
 
 /// RFC 4122 UUID version/variant high-bit prefix (`0x80`).
-UUID_HIGH_BIT = 0x80;
 
 /// Low-nibble mask for UUID byte 6.
-UUID_BYTE6_MASK = 0x0F;
 
 /// Low-6-bit mask for UUID byte 8.
-UUID_BYTE8_MASK = 0x3F;
 
 /// Byte length of the 1-slot `CS_SuperBlob` header (`12 + 8`).
-CS_SUPERBLOB_HDR_SIZE = 20;
 
 /// SHA-256 digest length in bytes.
-CS_SHA256_LEN = 32;
 
 /// `CS_HASHTYPE_SHA256`.
-CS_HASHTYPE_SHA256 = 2;
 
 /// Log2 of the 4 KiB code-signature page size (`12`).
-CS_PAGE_SHIFT = 12;
 
 /// `CS_EXECSEG_MAIN_BINARY`.
-CS_EXECSEG_MAIN_BINARY = 1;
 
 /// `CSSLOT_CODEDIRECTORY`.
-CS_SLOT_CODEDIRECTORY = 0;
 
 /// 16-byte code-signature alignment.
-CS_ALIGN = 16;
+
+LC_ROUTINES_64 = MACHO_LC[#routines64];
+
+LC_SEGMENT_64 = MACHO_LC[#segment64];
+
+LC_UUID = MACHO_LC[#uuid];
+
+MH_MAG64_LE0 = MACHO_HDR[#mag64Le0];
+
+MH_MAG64_LE1 = MACHO_HDR[#mag64Le1];
+
+MH_MAG64_LE2 = MACHO_HDR[#mag64Le2];
+
+MH_MAG64_LE3 = MACHO_HDR[#mag64Le3];

@@ -22,89 +22,55 @@ import link_bytes.{
   read_u16,
 };
 
-import pe_consts.{
-  DOS_LFANEW_OFF,
-  DOS_MAGIC_M,
-  DOS_MAGIC_Z,
-  IMAGE_REL_BASED_DIR64_HI,
-  PE_IDT_ENTRY_SIZE,
-  PE_LFANEW,
-  PE_RELOC_PAGE_SIZE,
-  PE_SHDR_NAME_LEN,
-  UWOP_ALLOC_LARGE,
-  UWOP_ALLOC_LARGE_32,
-  UWOP_ALLOC_SMALL,
-  UWOP_PUSH_RBP,
-  UW_A64_ALLOC_L,
-  UW_A64_ALLOC_M_BASE,
-  UW_A64_ALLOC_M_MAX,
-  UW_A64_ALLOC_S_MAX,
-  UW_A64_CODE_WORDS_SHIFT,
-  UW_A64_END,
-  UW_A64_EPILOG_IDX_SHIFT,
-  UW_A64_EXTRA_MAX,
-  UW_A64_FN_LEN_MAX,
-  UW_A64_NOP,
-  UW_A64_SAVE_FPLR_X1,
-  UW_A64_SET_FP,
-  UW_A64_SINGLE_EPILOG_SHIFT,
-  UW_X64_ALLOC_LARGE16_MAX,
-  UW_X64_ALLOC_SMALL_MAX,
-  UW_X64_FRAME_MAX,
-  UW_X64_VERSION,
-};
+import pe_consts.{PE_DIR, PE_HDR, PE_UW};
 
-import unit_image.{GcResult, ImportOrder, LIB_KERNEL32, LIB_NTDLL, UnitImage, lib_name};
+import unit_image.{GcResult, ImportOrder, UI_LIB, UnitImage, lib_name};
 
-import wasm_link_consts.{MASK_U16, MASK_U32, MASK_U8};
+import wasm_link_consts.{LINK_BITS};
 
 /// DOS header fields (`e_cblp`, `e_cp`, `e_cparhdr`) and PE table strides/shifts.
-local DOS_LAST_PAGE_BYTES = 144;
-
-local DOS_PAGES = 3;
-
-local DOS_HEADER_PARAS = 4;
-
-local PE_THUNK_BYTES = 8;
-
-local PE_NAME_ALIGN = 2;
-
-local PE_UW_SLOT_BYTES = 8;
-
-local PE_UW_OP_SHIFT = 16;
-
-local PE_UW_ENTRY_BYTES = 2;
-
-local PE_UW_ALIGN = 4;
-
-local PE_A64_PAIR_BYTES = 16;
-
-local PE_A64_INSN_BYTES = 4;
-
-local PE_RELOC_HDR_BYTES = 8;
-
-local PE_RELOC_ENTRY_BYTES = 2;
-
-local BYTE_SHIFT = 8;
-
-local U16_SHIFT = 16;
+local PE_TBL = {
+  #dosLastPageBytes -> 144,
+  #dosPages -> 3,
+  #dosHeaderParas -> 4,
+  #peThunkBytes -> 8,
+  #peNameAlign -> 2,
+  #peUwSlotBytes -> 8,
+  #peUwOpShift -> 16,
+  #peUwEntryBytes -> 2,
+  #peUwAlign -> 4,
+  #peA64PairBytes -> 16,
+  #peA64InsnBytes -> 4,
+  #peRelocHdrBytes -> 8,
+  #peRelocEntryBytes -> 2,
+  #byteShift -> 8,
+  #u16Shift -> 16,
+  #chkCarryExpect -> 5,
+  #chkOddExpect -> 6,
+};
 
 /// Emits the 128-byte DOS header (`MZ`, `e_lfanew = 0x80`) and classic real-mode stub.
 pe_dos_header() -> [int] {
   dos0 = pad_len(
     push_u16(
       push_u16(
-        push_u16(push_u16(push_u16([DOS_MAGIC_M, DOS_MAGIC_Z], DOS_LAST_PAGE_BYTES), DOS_PAGES), 0),
-        DOS_HEADER_PARAS,
+        push_u16(
+          push_u16(
+            push_u16([PE_HDR[#dosMagicM], PE_HDR[#dosMagicZ]], PE_TBL[#dosLastPageBytes]),
+            PE_TBL[#dosPages],
+          ),
+          0,
+        ),
+        PE_TBL[#dosHeaderParas],
       ),
       0,
     ),
-    DOS_LFANEW_OFF,
+    PE_HDR[#dosLfanewOff],
   );
   stub = [0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21];
   pad_len(
-    push_str(append(push_u32(dos0, PE_LFANEW), stub), "This program cannot be run in DOS mode.\r\r\n$"),
-    PE_LFANEW,
+    push_str(append(push_u32(dos0, PE_HDR[#lfanew]), stub), "This program cannot be run in DOS mode.\r\r\n$"),
+    PE_HDR[#lfanew],
   )
 }
 
@@ -128,7 +94,7 @@ pe_shdr(
   flags: int,
 ) -> [int] {
   b0 = push_u32(
-    push_u32(push_u32(push_u32(push_fixed_str(buf, name, PE_SHDR_NAME_LEN), vsize), rva), raw_size),
+    push_u32(push_u32(push_u32(push_fixed_str(buf, name, PE_HDR[#shdrNameLen]), vsize), rva), raw_size),
     raw_off,
   );
   push_u32(push_u32(push_u32(push_u32(b0, 0), 0), 0), flags)
@@ -174,9 +140,9 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
     while k < n;
     s' = s.push(k + gb(groups, k));
   }.s;
-  idt_pad = align_up(idt_rva + PE_IDT_ENTRY_SIZE * (ng + 1), PE_THUNK_BYTES) - idt_rva;
+  idt_pad = align_up(idt_rva + PE_DIR[#idtEntrySize] * (ng + 1), PE_TBL[#peThunkBytes]) - idt_rva;
   ilt_rva = idt_rva + idt_pad;
-  hn_rva = ilt_rva + PE_THUNK_BYTES * entries;
+  hn_rva = ilt_rva + PE_TBL[#peThunkBytes] * entries;
   hn = loop k {
     initial .bytes: [int] = [];
     initial .offs: [int] = [];
@@ -184,7 +150,7 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
     offs' = offs.push(bytes.len);
     bytes' = pad_to(
       push_cstr(push_u16(bytes, 0), img.imp_name[gb(io.order, k)] else #outOfBounds -> ""),
-      PE_NAME_ALIGN,
+      PE_TBL[#peNameAlign],
     );
   };
   dll = loop k {
@@ -194,7 +160,7 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
     first = k == 0 || gb(groups, k) != gb(groups, k - 1);
     if first {
       offs' = offs.push(bytes.len);
-      bytes' = pad_to(push_cstr(bytes, lib_name(gb(img.imp_lib, gb(io.order, k)))), PE_NAME_ALIGN);
+      bytes' = pad_to(push_cstr(bytes, lib_name(gb(img.imp_lib, gb(io.order, k)))), PE_TBL[#peNameAlign]);
     };
   };
   thunks = loop e {
@@ -208,21 +174,23 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
   }.t;
   idt = loop g {
     initial .d: [int] = [];
+    initial cur = 0;
     while g < ng + 1;
-    // First import rank of group `g` locates its ILT / IAT run.
+    // First import rank of group `g` locates its ILT / IAT run (`O(n + ng)` monotone cursor).
     first = loop q {
-      initial .f = 0;
-      while q < n && gb(groups, f) < g;
-      f' = q + 1;
+      initial .f = cur;
+      while f < n && gb(groups, f) < g;
+      f' = f + 1;
     }.f;
     slot = gb(slot_index, first);
-    d' = if g == ng then append(d, fill(PE_IDT_ENTRY_SIZE, 0)) else push_u32(
+    d' = if g == ng then append(d, fill(PE_DIR[#idtEntrySize], 0)) else push_u32(
       push_u32(
-        push_u32(push_u32(push_u32(d, ilt_rva + PE_THUNK_BYTES * slot), 0), 0),
+        push_u32(push_u32(push_u32(d, ilt_rva + PE_TBL[#peThunkBytes] * slot), 0), 0),
         hn_rva + gb(dll.offs, g),
       ),
-      iat_rva + PE_THUNK_BYTES * slot,
+      iat_rva + PE_TBL[#peThunkBytes] * slot,
     );
+    cur' = first;
   }.d;
   ImportTables(slot_index:, entries:, idt: pad_len(idt, idt_pad), ilt: thunks, iat: thunks, names: dll.bytes)
 }
@@ -234,16 +202,16 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
 /// - [frame]: Stack allocation after the optional `push rbp`.
 /// - [fp]: `1` when the prologue begins with `push rbp`.
 pe_unwind_x64(prolog: int, frame: int, fp: int) -> [int] {
-  alloc = if frame <= 0 then [] else if frame <= UW_X64_ALLOC_SMALL_MAX then [
+  alloc = if frame <= 0 then [] else if frame <= PE_UW[#x64AllocSmallMax] then [
     prolog,
-    UWOP_ALLOC_SMALL + PE_UW_OP_SHIFT * ((frame - PE_UW_SLOT_BYTES) div PE_UW_SLOT_BYTES),
-  ] else if frame <= UW_X64_ALLOC_LARGE16_MAX then push_u16(
-    [prolog, UWOP_ALLOC_LARGE],
-    frame div PE_UW_SLOT_BYTES,
-  ) else push_u32([prolog, UWOP_ALLOC_LARGE_32], frame);
-  codes = append(alloc, if fp == 1 then [1, UWOP_PUSH_RBP] else []);
-  ncodes = codes.len div PE_UW_ENTRY_BYTES;
-  pad_to(append([UW_X64_VERSION, prolog, ncodes, 0], codes), PE_UW_ALIGN)
+    PE_UW[#allocSmall] + PE_TBL[#peUwOpShift] * ((frame - PE_TBL[#peUwSlotBytes]) div PE_TBL[#peUwSlotBytes]),
+  ] else if frame <= PE_UW[#x64AllocLarge16Max] then push_u16(
+    [prolog, PE_UW[#allocLarge]],
+    frame div PE_TBL[#peUwSlotBytes],
+  ) else push_u32([prolog, PE_UW[#allocLarge32]], frame);
+  codes = append(alloc, if fp == 1 then [1, PE_UW[#pushRbp]] else []);
+  ncodes = codes.len div PE_TBL[#peUwEntryBytes];
+  pad_to(append([PE_UW[#x64Version], prolog, ncodes, 0], codes), PE_TBL[#peUwAlign])
 }
 
 /// ARM64 `.xdata` record (`E = 1` single epilogue reusing the prologue codes from index `1`).
@@ -253,25 +221,28 @@ pe_unwind_x64(prolog: int, frame: int, fp: int) -> [int] {
 /// - [frame]: Total frame size including the `x29`/`x30` pair.
 /// - [fp]: `1` when the prologue is `stp x29, x30, [sp, #-16]!; mov x29, sp`.
 pe_unwind_arm64(fn_len: int, frame: int, fp: int) -> [int] {
-  extra = frame - (if fp == 1 then PE_A64_PAIR_BYTES else 0);
-  q = extra div PE_A64_PAIR_BYTES;
-  c0 = if extra <= 0 then [] else if q < UW_A64_ALLOC_S_MAX then [q] else if q < UW_A64_ALLOC_M_MAX then [
-    UW_A64_ALLOC_M_BASE + shr(q, BYTE_SHIFT),
-    bitAnd(q, MASK_U8),
+  extra = frame - (if fp == 1 then PE_TBL[#peA64PairBytes] else 0);
+  q = extra div PE_TBL[#peA64PairBytes];
+  c0 = if extra <= 0 then [] else if q < PE_UW[#a64AllocSMax] then [q] else if q < PE_UW[#a64AllocMMax] then [
+    PE_UW[#a64AllocMBase] + shr(q, PE_TBL[#byteShift]),
+    bitAnd(q, LINK_BITS[#maskU8]),
   ] else [
-    UW_A64_ALLOC_L,
-    bitAnd(shr(q, U16_SHIFT), MASK_U8),
-    bitAnd(shr(q, BYTE_SHIFT), MASK_U8),
-    bitAnd(q, MASK_U8),
+    PE_UW[#a64AllocL],
+    bitAnd(shr(q, PE_TBL[#u16Shift]), LINK_BITS[#maskU8]),
+    bitAnd(shr(q, PE_TBL[#byteShift]), LINK_BITS[#maskU8]),
+    bitAnd(q, LINK_BITS[#maskU8]),
   ];
-  raw = append(c0, if fp == 1 then [UW_A64_SET_FP, UW_A64_SAVE_FPLR_X1, UW_A64_END] else [UW_A64_END]);
-  rem = raw.len mod PE_A64_INSN_BYTES;
-  codes = if rem == 0 then raw else append(raw, fill(PE_A64_INSN_BYTES - rem, UW_A64_NOP));
+  raw = append(
+    c0,
+    if fp == 1 then [PE_UW[#a64SetFp], PE_UW[#a64SaveFplrX1], PE_UW[#a64End]] else [PE_UW[#a64End]],
+  );
+  rem = raw.len mod PE_TBL[#peA64InsnBytes];
+  codes = if rem == 0 then raw else append(raw, fill(PE_TBL[#peA64InsnBytes] - rem, PE_UW[#a64Nop]));
   ep_idx = if fp == 1 then c0.len else 0;
-  hdr = fn_len div PE_A64_INSN_BYTES
-    + shl(1, UW_A64_SINGLE_EPILOG_SHIFT)
-    + shl(ep_idx, UW_A64_EPILOG_IDX_SHIFT)
-    + shl(codes.len div PE_A64_INSN_BYTES, UW_A64_CODE_WORDS_SHIFT);
+  hdr = fn_len div PE_TBL[#peA64InsnBytes]
+    + shl(1, PE_UW[#a64SingleEpilogShift])
+    + shl(ep_idx, PE_UW[#a64EpilogIdxShift])
+    + shl(codes.len div PE_TBL[#peA64InsnBytes], PE_UW[#a64CodeWordsShift]);
   append(push_u32([], hdr), codes)
 }
 
@@ -303,18 +274,21 @@ pe_base_relocs(rvas: [int]) -> [int] {
     initial .out: [int] = [];
     initial pos = 0;
     while pos < perm.len && step < perm.len;
-    page = gb(rvas, gb(perm, pos)) div PE_RELOC_PAGE_SIZE * PE_RELOC_PAGE_SIZE;
+    page = gb(rvas, gb(perm, pos)) div PE_DIR[#relocPageSize] * PE_DIR[#relocPageSize];
     cnt = loop j {
       initial .c = 0;
       while pos + j < perm.len
-        && gb(rvas, gb(perm, pos + j)) div PE_RELOC_PAGE_SIZE * PE_RELOC_PAGE_SIZE == page;
+        && gb(rvas, gb(perm, pos + j)) div PE_DIR[#relocPageSize] * PE_DIR[#relocPageSize] == page;
       c' = c + 1;
     }.c;
-    padded = cnt + cnt mod PE_RELOC_ENTRY_BYTES;
+    padded = cnt + cnt mod PE_TBL[#peRelocEntryBytes];
     out' = loop j {
-      initial .b = push_u32(push_u32(out, page), PE_RELOC_HDR_BYTES + PE_RELOC_ENTRY_BYTES * padded);
+      initial .b = push_u32(
+        push_u32(out, page),
+        PE_TBL[#peRelocHdrBytes] + PE_TBL[#peRelocEntryBytes] * padded,
+      );
       while j < padded;
-      b' = push_u16(b, if j < cnt then IMAGE_REL_BASED_DIR64_HI + gb(rvas, gb(perm, pos + j)) - page else 0);
+      b' = push_u16(b, if j < cnt then PE_DIR[#relBasedDir64Hi] + gb(rvas, gb(perm, pos + j)) - page else 0);
     }.b;
     pos' = pos + cnt;
   }.out
@@ -327,12 +301,12 @@ pe_base_relocs(rvas: [int]) -> [int] {
 pe_checksum(file: [int]) -> int {
   folded = loop i {
     initial .s = 0;
-    while i * PE_RELOC_ENTRY_BYTES < file.len;
-    t = s + read_u16(file, i * PE_RELOC_ENTRY_BYTES);
-    s' = bitAnd(t, MASK_U16) + shr(t, U16_SHIFT);
+    while i * PE_TBL[#peRelocEntryBytes] < file.len;
+    t = s + read_u16(file, i * PE_TBL[#peRelocEntryBytes]);
+    s' = bitAnd(t, LINK_BITS[#maskU16]) + shr(t, PE_TBL[#u16Shift]);
   }.s;
-  folded2 = bitAnd(folded, MASK_U16) + shr(folded, U16_SHIFT);
-  bitAnd(folded2 + file.len, MASK_U32)
+  folded2 = bitAnd(folded, LINK_BITS[#maskU16]) + shr(folded, PE_TBL[#u16Shift]);
+  bitAnd(folded2 + file.len, LINK_BITS[#maskU32])
 }
 
 /// Verifies every live import targets a standard Windows OS DLL (`kernel32`..`ntdll`) with a non-empty name.
@@ -346,7 +320,7 @@ pe_imports_ok(img: UnitImage, gc: GcResult) -> bool = loop i {
   if gb(gc.imp_live, i) == 1 {
     lib = gb(img.imp_lib, i);
     nm = img.imp_name[i] else #outOfBounds -> "";
-    ok' = lib >= LIB_KERNEL32 && lib <= LIB_NTDLL && nm.byte_len > 0;
+    ok' = lib >= UI_LIB[#kernel32] && lib <= UI_LIB[#ntdll] && nm.byte_len > 0;
   };
 }.ok;
 
@@ -368,18 +342,18 @@ pe_unwind_valid(img: UnitImage, gc: GcResult) -> bool = loop u {
       min_f = if fp == 1 then 16 else 0;
       ok' = (fp == 0 || fp == 1)
         && sz > 0
-        && sz <= UW_A64_FN_LEN_MAX
+        && sz <= PE_UW[#a64FnLenMax]
         && bitAnd(sz, 3) == 0
         && frame >= min_f
-        && frame - min_f < UW_A64_EXTRA_MAX
+        && frame - min_f < PE_UW[#a64ExtraMax]
         && bitAnd(frame, 15) == 0;
     } else {
       ok' = (fp == 0 || fp == 1)
         && prolog >= 0
-        && prolog <= MASK_U8
+        && prolog <= LINK_BITS[#maskU8]
         && (fp == 0 && frame == 0 || prolog >= 1)
         && frame >= 0
-        && frame <= UW_X64_FRAME_MAX
+        && frame <= PE_UW[#x64FrameMax]
         && (frame == 0 || frame >= 8 && bitAnd(frame, 7) == 0);
     };
   };
@@ -392,5 +366,5 @@ test_pe_checksum_carry_and_odd_pad() -> bool {
   // Odd 3-byte buffer `[0x01, 0x00, 0x02]` -> `0x0001 + 0x0002 = 3` + len `3` = `6`.
   c_odd = pe_checksum([0x01, 0x00, 0x02]);
   c_empty = pe_checksum([]);
-  c_carry == 5 && c_odd == 6 && c_empty == 0
+  c_carry == PE_TBL[#chkCarryExpect] && c_odd == PE_TBL[#chkOddExpect] && c_empty == 0
 }

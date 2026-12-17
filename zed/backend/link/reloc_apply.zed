@@ -6,40 +6,9 @@
 
 import link_bytes.{align_up, append, fill, gb, patch_u32, patch_u64, read_u32, sb};
 
-import unit_image.{
-  GcResult,
-  R_A64_ABS64,
-  R_A64_CALL26,
-  R_A64_GOTPAGE21,
-  R_A64_GOTPAGEOFF12,
-  R_A64_JUMP26,
-  R_A64_LDST64_LO12,
-  R_A64_PAGE21,
-  R_A64_PAGEOFF12,
-  R_X64_ABS64,
-  R_X64_GOTPCREL,
-  R_X64_PC32,
-  R_X64_PLT32,
-  SEC_TEXT,
-  SectLayout,
-  TGT_IMPORT,
-  UnitImage,
-};
+import unit_image.{GcResult, SectLayout, UI_RELOC, UI_SEC, UI_TGT, UnitImage};
 
-import wasm_link_consts.{
-  A64_ADRP_IMMHI_MASK,
-  A64_ADRP_IMM_LIMIT,
-  A64_ADRP_KEEP,
-  A64_BRANCH26_KEEP,
-  A64_BRANCH26_LIMIT,
-  A64_BRANCH26_MASK,
-  A64_IMM12_KEEP,
-  A64_VENEER_SIZE,
-  I32_MAX,
-  I32_MIN,
-  MASK_U32,
-  PAGE_4K_MASK,
-};
+import wasm_link_consts.{ISA_ENC, LINK_BITS};
 
 /// Resolved addresses every relocation may reference.
 ///
@@ -55,19 +24,21 @@ struct LinkSyms { atom_addr: [int], atom_got: [int], imp_call: [int], imp_slot: 
 ///
 /// ## Params
 /// - [k]: Relocation kind.
-is_branch26(k: int) -> bool = k == R_A64_CALL26 || k == R_A64_JUMP26;
+is_branch26(k: int) -> bool = k == UI_RELOC[#a64Call26] || k == UI_RELOC[#a64Jump26];
 
 /// Whether a relocation kind addresses a GOT / IAT slot rather than the symbol itself.
 ///
 /// ## Params
 /// - [k]: Relocation kind.
-is_got_kind(k: int) -> bool = k == R_X64_GOTPCREL || k == R_A64_GOTPAGE21 || k == R_A64_GOTPAGEOFF12;
+is_got_kind(k: int) -> bool = k == UI_RELOC[#x64Gotpcrel]
+  || k == UI_RELOC[#a64Gotpage21]
+  || k == UI_RELOC[#a64Gotpageoff12];
 
 /// Whether a relocation kind writes an absolute 64-bit pointer.
 ///
 /// ## Params
 /// - [k]: Relocation kind.
-is_abs64(k: int) -> bool = k == R_X64_ABS64 || k == R_A64_ABS64;
+is_abs64(k: int) -> bool = k == UI_RELOC[#x64Abs64] || k == UI_RELOC[#a64Abs64];
 
 /// Symbol value `S` of relocation [r] under the slot / stub / veneer rules of §7.5.
 ///
@@ -79,8 +50,11 @@ reloc_symbol(img: UnitImage, syms: LinkSyms, r: int) -> int {
   k = gb(img.rel_kind, r);
   t = gb(img.rel_tgt, r);
   ven = gb(syms.veneer, r);
-  if ven != 0 { ven } else if gb(img.rel_ext, r) == TGT_IMPORT {
-    if k == R_X64_PLT32 || is_branch26(k) || is_abs64(k) then gb(syms.imp_call, t) else gb(syms.imp_slot, t)
+  if ven != 0 { ven } else if gb(img.rel_ext, r) == UI_TGT[#import] {
+    if k == UI_RELOC[#x64Plt32] || is_branch26(k) || is_abs64(k) then gb(syms.imp_call, t) else gb(
+      syms.imp_slot,
+      t,
+    )
   } else if is_got_kind(k) { gb(syms.atom_got, t) } else { gb(syms.atom_addr, t) }
 }
 
@@ -88,7 +62,7 @@ reloc_symbol(img: UnitImage, syms: LinkSyms, r: int) -> int {
 ///
 /// ## Params
 /// - [x]: Address.
-local page_of(x: int) -> int = x - bitAnd(x, PAGE_4K_MASK);
+local page_of(x: int) -> int = x - bitAnd(x, LINK_BITS[#page4kMask]);
 
 /// Rewrites the immediate of an AArch64 instruction word under a mask.
 ///
@@ -130,37 +104,24 @@ local A64_IMP_STUB_TEMPLATE = [0x10, 0x00, 0x00, 0x90, 0x10, 0x02, 0x40, 0xF9, 0
 local X64_IMP_STUB_TEMPLATE = [0xFF, 0x25, 0x00, 0x00, 0x00, 0x00];
 
 /// Relocation patch widths, instruction alignments, and AArch64 immediate bit-field shifts/masks.
-local REL_WIDTH_ABS64 = 8;
-
-local REL_WIDTH_32 = 4;
-
-local GOT_SLOT_BYTES = 8;
-
-local A64_INSN_BYTES = 4;
-
-local A64_INSN_ALIGN_MASK = 3;
-
-local A64_BRANCH26_SHIFT = 2;
-
-local A64_PAGE_SHIFT = 12;
-
-local A64_ADRP_IMMLO_MASK = 3;
-
-local A64_ADRP_IMMLO_SHIFT = 29;
-
-local A64_ADRP_IMMHI_SHIFT = 2;
-
-local A64_ADRP_IMMHI_POS = 5;
-
-local A64_IMM12_SHIFT = 10;
-
-local A64_LDST64_ALIGN_MASK = 7;
-
-local A64_LDST64_SHIFT = 3;
-
-local X64_IMP_DISP_OFF = 2;
-
-local X64_IMP_PC_BIAS = -4;
+local REL_ENC = {
+  #widthAbs64 -> 8,
+  #width32 -> 4,
+  #gotSlotBytes -> 8,
+  #a64InsnBytes -> 4,
+  #a64InsnAlignMask -> 3,
+  #a64Branch26Shift -> 2,
+  #a64PageShift -> 12,
+  #a64AdrpImmloMask -> 3,
+  #a64AdrpImmloShift -> 29,
+  #a64AdrpImmhiShift -> 2,
+  #a64AdrpImmhiPos -> 5,
+  #a64Imm12Shift -> 10,
+  #a64Ldst64AlignMask -> 7,
+  #a64Ldst64Shift -> 3,
+  #x64ImpDispOff -> 2,
+  #x64ImpPcBias -> -4,
+};
 
 /// Patches one relocation site `buf[pos..]` with place address [p], symbol [s], and addend [a].
 ///
@@ -172,40 +133,59 @@ local X64_IMP_PC_BIAS = -4;
 /// - [s]: Symbol value.
 /// - [a]: Addend.
 reloc_patch(buf: [int], pos: int, p: int, kind: int, s: int, a: int) -> [int] | #relocOverflow {
-  width = if is_abs64(kind) then REL_WIDTH_ABS64 else REL_WIDTH_32;
+  width = if is_abs64(kind) then REL_ENC[#widthAbs64] else REL_ENC[#width32];
   v = s + a - p;
   sa = s + a;
-  if pos < 0 || pos + width > buf.len { #relocOverflow } else if kind == R_X64_PC32
-    || kind == R_X64_PLT32
-    || kind == R_X64_GOTPCREL {
-    if v < I32_MIN || v > I32_MAX then #relocOverflow else patch_u32(buf, pos, bitAnd(v, MASK_U32))
+  if pos < 0 || pos + width > buf.len { #relocOverflow } else if kind == UI_RELOC[#x64Pc32]
+    || kind == UI_RELOC[#x64Plt32]
+    || kind == UI_RELOC[#x64Gotpcrel] {
+    if v < LINK_BITS[#i32Min] || v > LINK_BITS[#i32Max] then #relocOverflow else patch_u32(
+      buf,
+      pos,
+      bitAnd(v, LINK_BITS[#maskU32]),
+    )
   } else if is_abs64(kind) { patch_u64(buf, pos, sa) } else if is_branch26(kind) {
-    if bitAnd(v, A64_INSN_ALIGN_MASK) != 0 || v < 0 - A64_BRANCH26_LIMIT || v >= A64_BRANCH26_LIMIT {
-      #relocOverflow
-    } else { a64_rewrite(buf, pos, A64_BRANCH26_KEEP, bitAnd(shr(v, A64_BRANCH26_SHIFT), A64_BRANCH26_MASK)) }
-  } else if kind == R_A64_PAGE21 || kind == R_A64_GOTPAGE21 {
-    if kind == R_A64_GOTPAGE21 && a != 0 { #relocOverflow } else {
+    if bitAnd(v, REL_ENC[#a64InsnAlignMask]) != 0
+      || v < 0 - ISA_ENC[#a64Branch26Limit]
+      || v >= ISA_ENC[#a64Branch26Limit] { #relocOverflow } else {
+      a64_rewrite(
+        buf,
+        pos,
+        ISA_ENC[#a64Branch26Keep],
+        bitAnd(shr(v, REL_ENC[#a64Branch26Shift]), ISA_ENC[#a64Branch26Mask]),
+      )
+    }
+  } else if kind == UI_RELOC[#a64Page21] || kind == UI_RELOC[#a64Gotpage21] {
+    if kind == UI_RELOC[#a64Gotpage21] && a != 0 { #relocOverflow } else {
       pd = page_of(sa) - page_of(p);
-      imm = shr(pd, A64_PAGE_SHIFT);
-      if imm < 0 - A64_ADRP_IMM_LIMIT || imm >= A64_ADRP_IMM_LIMIT { #relocOverflow } else {
+      imm = shr(pd, REL_ENC[#a64PageShift]);
+      if imm < 0 - ISA_ENC[#a64AdrpImmLimit] || imm >= ISA_ENC[#a64AdrpImmLimit] { #relocOverflow } else {
         a64_rewrite(
           buf,
           pos,
-          A64_ADRP_KEEP,
-          shl(bitAnd(imm, A64_ADRP_IMMLO_MASK), A64_ADRP_IMMLO_SHIFT)
-            + shl(bitAnd(shr(imm, A64_ADRP_IMMHI_SHIFT), A64_ADRP_IMMHI_MASK), A64_ADRP_IMMHI_POS),
+          ISA_ENC[#a64AdrpKeep],
+          shl(bitAnd(imm, REL_ENC[#a64AdrpImmloMask]), REL_ENC[#a64AdrpImmloShift])
+            + shl(
+              bitAnd(shr(imm, REL_ENC[#a64AdrpImmhiShift]), ISA_ENC[#a64AdrpImmhiMask]),
+              REL_ENC[#a64AdrpImmhiPos],
+            ),
         )
       }
     }
-  } else if kind == R_A64_PAGEOFF12 {
-    a64_rewrite(buf, pos, A64_IMM12_KEEP, shl(bitAnd(sa, PAGE_4K_MASK), A64_IMM12_SHIFT))
-  } else if kind == R_A64_LDST64_LO12 || kind == R_A64_GOTPAGEOFF12 {
-    if kind == R_A64_GOTPAGEOFF12 && a != 0
-      || bitAnd(sa, A64_LDST64_ALIGN_MASK) != 0 then #relocOverflow else a64_rewrite(
+  } else if kind == UI_RELOC[#a64Pageoff12] {
+    a64_rewrite(
       buf,
       pos,
-      A64_IMM12_KEEP,
-      shl(shr(bitAnd(sa, PAGE_4K_MASK), A64_LDST64_SHIFT), A64_IMM12_SHIFT),
+      ISA_ENC[#a64Imm12Keep],
+      shl(bitAnd(sa, LINK_BITS[#page4kMask]), REL_ENC[#a64Imm12Shift]),
+    )
+  } else if kind == UI_RELOC[#a64Ldst64Lo12] || kind == UI_RELOC[#a64Gotpageoff12] {
+    if kind == UI_RELOC[#a64Gotpageoff12] && a != 0
+      || bitAnd(sa, REL_ENC[#a64Ldst64AlignMask]) != 0 then #relocOverflow else a64_rewrite(
+      buf,
+      pos,
+      ISA_ENC[#a64Imm12Keep],
+      shl(shr(bitAnd(sa, LINK_BITS[#page4kMask]), REL_ENC[#a64Ldst64Shift]), REL_ENC[#a64Imm12Shift]),
     )
   } else { #relocOverflow }
 }
@@ -269,9 +249,16 @@ plan_veneers(img: UnitImage, gc: GcResult, syms: LinkSyms, limit: int, slack: in
 /// - [at]: Veneer virtual address.
 /// - [target]: Final branch destination.
 veneer_bytes(at: int, target: int) -> [int] | #relocOverflow {
-  match reloc_patch(A64_VENEER_TEMPLATE, 0, at, R_A64_PAGE21, target, 0) {
+  match reloc_patch(A64_VENEER_TEMPLATE, 0, at, UI_RELOC[#a64Page21], target, 0) {
     #relocOverflow -> #relocOverflow,
-    p1 -> reloc_patch(p1, A64_INSN_BYTES, at + A64_INSN_BYTES, R_A64_PAGEOFF12, target, 0),
+    p1 -> reloc_patch(
+      p1,
+      REL_ENC[#a64InsnBytes],
+      at + REL_ENC[#a64InsnBytes],
+      UI_RELOC[#a64Pageoff12],
+      target,
+      0,
+    ),
   }
 }
 
@@ -309,7 +296,7 @@ layout_text_islands(img: UnitImage, gc: GcResult, need: [int], base: int, addr_i
     initial .island = fill(na, 0);
     initial .bytes: [int] = [];
     while i < na;
-    take = gb(gc.atom_live, i) == 1 && gb(img.atom_sect, i) == SEC_TEXT;
+    take = gb(gc.atom_live, i) == 1 && gb(img.atom_sect, i) == UI_SEC[#text];
     if take {
       at = align_up(base + bytes.len, gb(img.atom_align, i)) - base;
       st = gb(img.atom_start, i);
@@ -318,18 +305,20 @@ layout_text_islands(img: UnitImage, gc: GcResult, need: [int], base: int, addr_i
         while k < gb(img.atom_size, i);
         b' = b.push(gb(img.bytes, st + k));
       }.b;
-      isl = align_up(body.len, A64_INSN_BYTES);
+      isl = align_up(body.len, REL_ENC[#a64InsnBytes]);
       order' = order.push(i);
       addr' = sb(addr, i, base + at);
       island' = sb(island, i, base + isl);
-      bytes' = append(body, fill(isl - body.len + A64_VENEER_SIZE * gb(ranks.cnt, i), 0));
+      bytes' = append(body, fill(isl - body.len + ISA_ENC[#a64VeneerSize] * gb(ranks.cnt, i), 0));
     };
   };
   ven = loop r {
     initial .v: [int] = [];
     while r < img.rel_kind.len;
     a = gb(img.rel_atom, r);
-    v' = v.push(if gb(need, r) == 1 then gb(placed.island, a) + A64_VENEER_SIZE * gb(ranks.rank, r) else 0);
+    v' = v.push(
+      if gb(need, r) == 1 then gb(placed.island, a) + ISA_ENC[#a64VeneerSize] * gb(ranks.rank, r) else 0,
+    );
   }.v;
   TextLayout(
     lay: SectLayout(order: placed.order, addr: placed.addr, bytes: placed.bytes, size: placed.bytes.len),
@@ -357,7 +346,7 @@ write_veneers(img: UnitImage, syms: LinkSyms, text: [int], base: int) -> [int] |
           #relocOverflow -> #relocOverflow,
           vb -> loop k {
             initial .o = cur;
-            while k < A64_VENEER_SIZE;
+            while k < ISA_ENC[#a64VeneerSize];
             o' = sb(o, at - base + k, gb(vb, k));
           }.o,
         },
@@ -388,7 +377,7 @@ plan_local_got(img: UnitImage, gc: GcResult) -> GotPlan {
     t = gb(img.rel_tgt, i);
     fresh = gb(gc.atom_live, gb(img.rel_atom, i)) == 1
       && is_got_kind(gb(img.rel_kind, i))
-      && gb(img.rel_ext, i) != TGT_IMPORT
+      && gb(img.rel_ext, i) != UI_TGT[#import]
       && gb(has_slot, t) == 0;
     if fresh {
       slot_of' = sb(slot_of, t, count);
@@ -407,7 +396,9 @@ plan_local_got(img: UnitImage, gc: GcResult) -> GotPlan {
 got_addrs(plan: GotPlan, got_base: int) -> [int] = loop i {
   initial .out: [int] = [];
   while i < plan.has_slot.len;
-  out' = out.push(if gb(plan.has_slot, i) == 1 then got_base + GOT_SLOT_BYTES * gb(plan.slot_of, i) else 0);
+  out' = out.push(
+    if gb(plan.has_slot, i) == 1 then got_base + REL_ENC[#gotSlotBytes] * gb(plan.slot_of, i) else 0,
+  );
 }.out;
 
 /// Encodes one import stub / thunk (`jmp [rip + slot]` or `adrp x16; ldr x16, [x16, lo12]; br x16`) at [at].
@@ -417,17 +408,24 @@ got_addrs(plan: GotPlan, got_base: int) -> [int] = loop i {
 /// - [at]: Stub virtual address.
 /// - [slot]: GOT / IAT slot address.
 import_stub(a64: bool, at: int, slot: int) -> [int] | #relocOverflow = if a64 {
-  match reloc_patch(A64_IMP_STUB_TEMPLATE, 0, at, R_A64_PAGE21, slot, 0) {
+  match reloc_patch(A64_IMP_STUB_TEMPLATE, 0, at, UI_RELOC[#a64Page21], slot, 0) {
     #relocOverflow -> #relocOverflow,
-    p1 -> reloc_patch(p1, A64_INSN_BYTES, at + A64_INSN_BYTES, R_A64_LDST64_LO12, slot, 0),
+    p1 -> reloc_patch(
+      p1,
+      REL_ENC[#a64InsnBytes],
+      at + REL_ENC[#a64InsnBytes],
+      UI_RELOC[#a64Ldst64Lo12],
+      slot,
+      0,
+    ),
   }
 } else {
   reloc_patch(
     X64_IMP_STUB_TEMPLATE,
-    X64_IMP_DISP_OFF,
-    at + X64_IMP_DISP_OFF,
-    R_X64_PC32,
+    REL_ENC[#x64ImpDispOff],
+    at + REL_ENC[#x64ImpDispOff],
+    UI_RELOC[#x64Pc32],
     slot,
-    X64_IMP_PC_BIAS,
+    REL_ENC[#x64ImpPcBias],
   )
 };

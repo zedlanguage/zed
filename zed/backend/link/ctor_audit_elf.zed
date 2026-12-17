@@ -1,44 +1,10 @@
 //! ELF64 static constructor/destructor binary scanner for `ctor_audit.zed`.
 
-import elf_consts.{
-  DT_FINI,
-  DT_FINI_ARRAY,
-  DT_INIT,
-  DT_INIT_ARRAY,
-  DT_NULL,
-  DT_PREINIT_ARRAY,
-  EI_CLASS,
-  EI_DATA,
-  ELF64_DYN_SIZE,
-  ELF64_DYN_VAL_OFF,
-  ELF64_EHDR_PHENTSIZE_OFF,
-  ELF64_EHDR_PHNUM_OFF,
-  ELF64_EHDR_PHOFF_OFF,
-  ELF64_EHDR_SHENTSIZE_OFF,
-  ELF64_EHDR_SHNUM_OFF,
-  ELF64_EHDR_SHOFF_OFF,
-  ELF64_EHDR_SHSTRNDX_OFF,
-  ELF64_EHDR_SIZE,
-  ELF64_PHDR_FILESZ_OFF,
-  ELF64_PHDR_OFFSET_OFF,
-  ELF64_PHDR_SIZE,
-  ELF64_SHDR_OFFSET_OFF,
-  ELF64_SHDR_SIZE,
-  ELF64_SHDR_SIZE_OFF,
-  ELF64_SHDR_TYPE_OFF,
-  ELFCLASS64,
-  ELFDATA2LSB,
-  ELFDATA2MSB,
-  PT_DYNAMIC,
-  SHT_DYNAMIC,
-  SHT_FINI_ARRAY,
-  SHT_INIT_ARRAY,
-  SHT_PREINIT_ARRAY,
-};
+import elf_consts.{ELF_DT, ELF_HDR, ELF_IDENT, ELF_OFF, ELF_SH, ELF_SIZE};
 
 import link_bytes.{gb};
 
-import wasm_link_consts.{ASCII_MASK};
+import wasm_link_consts.{LINK_BITS};
 
 local rd_u16(bs: [int], off: int, le: bool) -> int = if le {
   bitOr(gb(bs, off), shl(gb(bs, off + 1), 8))
@@ -69,7 +35,7 @@ local rd_cstr(bs: [int], off: int, max_len: int) -> Utf8String {
     if b == 0 {
       done' = true;
     } else {
-      out' = out ++ from_codepoint(bitAnd(b, ASCII_MASK));
+      out' = out ++ from_codepoint(bitAnd(b, LINK_BITS[#asciiMask]));
     };
   }.out
 }
@@ -94,30 +60,30 @@ local scan_elf64_dyn(bs: [int], off: int, sz: int, le: bool, acc: [Utf8String]) 
     initial cur = off;
     initial .out = acc;
     initial .done = false;
-    while !done && cur + ELF64_DYN_SIZE <= end && cur + ELF64_DYN_SIZE <= bs.len;
+    while !done && cur + ELF_SIZE[#dyn] <= end && cur + ELF_SIZE[#dyn] <= bs.len;
     tag = rd_u64(bs, cur, le);
-    val = rd_u64(bs, cur + ELF64_DYN_VAL_OFF, le);
-    if tag == DT_NULL {
+    val = rd_u64(bs, cur + ELF_OFF[#dynVal], le);
+    if tag == ELF_DT[#dtNull] {
       done' = true;
     } else {
-      is_h = tag == DT_INIT
-        || tag == DT_FINI
-        || tag == DT_INIT_ARRAY
-        || tag == DT_FINI_ARRAY
-        || tag == DT_PREINIT_ARRAY;
+      is_h = tag == ELF_DT[#dtInit]
+        || tag == ELF_DT[#dtFini]
+        || tag == ELF_DT[#dtInitArray]
+        || tag == ELF_DT[#dtFiniArray]
+        || tag == ELF_DT[#dtPreinitArray];
       if is_h && val != 0 {
         out' = out.push("DT_CTOR_OR_DTOR");
       };
-      cur' = cur + ELF64_DYN_SIZE;
+      cur' = cur + ELF_SIZE[#dyn];
     };
   }.out
 }
 
 local scan_elf64_phdrs(bs: [int], le: bool) -> [Utf8String] | #malformed(Utf8String) {
-  phoff = rd_u64(bs, ELF64_EHDR_PHOFF_OFF, le);
-  phent = rd_u16(bs, ELF64_EHDR_PHENTSIZE_OFF, le);
-  phnum = rd_u16(bs, ELF64_EHDR_PHNUM_OFF, le);
-  if phoff == 0 || phnum == 0 { [] } else if phent < ELF64_PHDR_SIZE || phoff + phnum * phent > bs.len {
+  phoff = rd_u64(bs, ELF_OFF[#ehdrPhoff], le);
+  phent = rd_u16(bs, ELF_OFF[#ehdrPhentsize], le);
+  phnum = rd_u16(bs, ELF_OFF[#ehdrPhnum], le);
+  if phoff == 0 || phnum == 0 { [] } else if phent < ELF_SIZE[#phdr] || phoff + phnum * phent > bs.len {
     #malformed("truncated ELF64 program headers")
   } else {
     st = loop i {
@@ -125,9 +91,9 @@ local scan_elf64_phdrs(bs: [int], le: bool) -> [Utf8String] | #malformed(Utf8Str
       initial .ok = true;
       while i < phnum && ok;
       ph = phoff + i * phent;
-      if rd_u32(bs, ph, le) == PT_DYNAMIC {
-        po = rd_u64(bs, ph + ELF64_PHDR_OFFSET_OFF, le);
-        ps = rd_u64(bs, ph + ELF64_PHDR_FILESZ_OFF, le);
+      if rd_u32(bs, ph, le) == ELF_HDR[#ptDynamic] {
+        po = rd_u64(bs, ph + ELF_OFF[#phdrOffset], le);
+        ps = rd_u64(bs, ph + ELF_OFF[#phdrFilesz], le);
         if po + ps > bs.len {
           ok' = false;
         } else if ps > 0 {
@@ -141,28 +107,29 @@ local scan_elf64_phdrs(bs: [int], le: bool) -> [Utf8String] | #malformed(Utf8Str
 
 /// Scans an ELF64 binary for non-empty static constructor/destructor sections and dynamic tags.
 scan_elf64(bs: [int]) -> [Utf8String] | #malformed(Utf8String) {
-  if bs.len < ELF64_EHDR_SIZE
-    || gb(bs, EI_CLASS) != ELFCLASS64
-    || gb(bs, EI_DATA) != ELFDATA2LSB && gb(bs, EI_DATA) != ELFDATA2MSB {
+  if bs.len < ELF_SIZE[#ehdr]
+    || gb(bs, ELF_IDENT[#eiClass]) != ELF_IDENT[#class64]
+    || gb(bs, ELF_IDENT[#eiData]) != ELF_IDENT[#data2Lsb]
+      && gb(bs, ELF_IDENT[#eiData]) != ELF_IDENT[#data2Msb] {
     #malformed("expected valid ELF64 header")
   } else {
-    le = gb(bs, EI_DATA) == ELFDATA2LSB;
+    le = gb(bs, ELF_IDENT[#eiData]) == ELF_IDENT[#data2Lsb];
     match scan_elf64_phdrs(bs, le) {
       #malformed(msg) -> #malformed(msg),
       ph_hits -> {
-        e_shoff = rd_u64(bs, ELF64_EHDR_SHOFF_OFF, le);
-        e_shentsize = rd_u16(bs, ELF64_EHDR_SHENTSIZE_OFF, le);
-        e_shnum = rd_u16(bs, ELF64_EHDR_SHNUM_OFF, le);
-        e_shstrndx = rd_u16(bs, ELF64_EHDR_SHSTRNDX_OFF, le);
-        if e_shoff == 0 || e_shnum == 0 { ph_hits } else if e_shentsize < ELF64_SHDR_SIZE
+        e_shoff = rd_u64(bs, ELF_OFF[#ehdrShoff], le);
+        e_shentsize = rd_u16(bs, ELF_OFF[#ehdrShentsize], le);
+        e_shnum = rd_u16(bs, ELF_OFF[#ehdrShnum], le);
+        e_shstrndx = rd_u16(bs, ELF_OFF[#ehdrShstrndx], le);
+        if e_shoff == 0 || e_shnum == 0 { ph_hits } else if e_shentsize < ELF_SIZE[#shdr]
           || e_shoff + e_shnum * e_shentsize > bs.len {
           #malformed("invalid or truncated ELF64 section headers")
         } else {
           str_off = if e_shstrndx < e_shnum {
-            rd_u64(bs, e_shoff + e_shstrndx * e_shentsize + ELF64_SHDR_OFFSET_OFF, le)
+            rd_u64(bs, e_shoff + e_shstrndx * e_shentsize + ELF_OFF[#shdrOffset], le)
           } else { 0 };
           str_sz = if e_shstrndx < e_shnum {
-            rd_u64(bs, e_shoff + e_shstrndx * e_shentsize + ELF64_SHDR_SIZE_OFF, le)
+            rd_u64(bs, e_shoff + e_shstrndx * e_shentsize + ELF_OFF[#shdrSize], le)
           } else { 0 };
           if str_off + str_sz > bs.len { #malformed("truncated ELF64 shstrtab") } else {
             st = loop i {
@@ -171,18 +138,20 @@ scan_elf64(bs: [int]) -> [Utf8String] | #malformed(Utf8String) {
               while i < e_shnum && ok;
               sh = e_shoff + i * e_shentsize;
               sh_name = rd_u32(bs, sh, le);
-              sh_type = rd_u32(bs, sh + ELF64_SHDR_TYPE_OFF, le);
-              sh_off = rd_u64(bs, sh + ELF64_SHDR_OFFSET_OFF, le);
-              sh_sz = rd_u64(bs, sh + ELF64_SHDR_SIZE_OFF, le);
+              sh_type = rd_u32(bs, sh + ELF_OFF[#shdrType], le);
+              sh_off = rd_u64(bs, sh + ELF_OFF[#shdrOffset], le);
+              sh_sz = rd_u64(bs, sh + ELF_OFF[#shdrSize], le);
               name = if str_sz > sh_name then rd_cstr(bs, str_off + sh_name, str_sz - sh_name) else "";
-              is_ct = sh_type == SHT_INIT_ARRAY || sh_type == SHT_FINI_ARRAY || sh_type == SHT_PREINIT_ARRAY;
+              is_ct = sh_type == ELF_SH[#shtInitArray]
+                || sh_type == ELF_SH[#shtFiniArray]
+                || sh_type == ELF_SH[#shtPreinitArray];
               h1 = if sh_sz > 0 && (is_ct || is_elf_ctor_name(name)) {
                 hits.push(if name != "" then name else "SHT_INIT_OR_FINI")
               } else { hits };
-              if sh_type == SHT_DYNAMIC && sh_sz > 0 && sh_off + sh_sz > bs.len {
+              if sh_type == ELF_SH[#shtDynamic] && sh_sz > 0 && sh_off + sh_sz > bs.len {
                 ok' = false;
               } else {
-                hits' = if sh_type == SHT_DYNAMIC && sh_sz > 0 {
+                hits' = if sh_type == ELF_SH[#shtDynamic] && sh_sz > 0 {
                   scan_elf64_dyn(bs, sh_off, sh_sz, le, h1)
                 } else { h1 };
               };
