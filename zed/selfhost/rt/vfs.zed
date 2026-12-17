@@ -51,7 +51,7 @@ vfs_budget_new(max_bytes: int, max_depth: int) -> VfsBudget = VfsBudget(
 /// ## Returns
 /// Updated [VfsBudget] or `#budgetExceeded`.
 vfs_budget_charge(budget: VfsBudget, nbytes: int) -> VfsBudget | VfsError = if nbytes < 0
-  || budget.used_bytes + nbytes > budget.max_bytes { #budgetExceeded } else {
+  || nbytes > budget.max_bytes - budget.used_bytes { #budgetExceeded } else {
   budget with { used_bytes = budget.used_bytes + nbytes }
 };
 

@@ -125,10 +125,10 @@ heap_interval_set_from_range(heap: RtHeap, range_word: Word) -> (RtHeap, Word)
 
 /// Pushes children in reverse so popping the explicit work stack visits inputs left to right.
 local push_interval_children(stack: [Word], items: [Word]) -> [Word] = loop i {
-  initial .todo = stack;
+  initial .work = stack;
   while i < items.len;
-  todo' = todo.push(items[items.len - 1 - i] else #outOfBounds -> word_unit());
-}.todo;
+  work' = work.push(items[items.len - 1 - i] else #outOfBounds -> word_unit());
+}.work;
 
 /// Checks top-level ownership before inspecting the first operand, as in the safe Rust API.
 heap_interval_set_from_words_owned(heap: RtHeap, items: [OwnedWord]) -> (RtHeap, OwnedWord)

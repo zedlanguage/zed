@@ -85,13 +85,13 @@ local scalar_text(cp: int) -> Utf8String = if cp >= 0 && cp <= UNICODE_PRE_SURRO
   from_codepoint(cp)
 } else { scalar_supplement(cp) };
 
-/// Encodes a buffer of Unicode scalar codepoints [buf] (`0..<limit`) into a `Utf8String`.
+/// Encodes a buffer of Unicode scalar codepoints [buf] (`0..<limit`) into a `Utf8String` in `O(limit)`.
 local scalars_to_utf8(buf: [int], limit: int) -> Utf8String = loop i {
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   while i < limit;
   cp = buf[i] else #outOfBounds -> 0;
-  out' = out ++ scalar_text(cp);
-}.out;
+  parts' = parts.push(scalar_text(cp));
+}.parts.concat("");
 
 /// Returns the Canonical Combining Class (`0..=255`) for Unicode scalar [cp].
 canonical_combining_class(cp: int) -> int = lookup_ccc(ccc_table(), cp);

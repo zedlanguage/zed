@@ -111,10 +111,39 @@ flat_slab_try_recycle(heap: RtHeap, slab: FlatSlab, addr: int, tag: int, layout_
 }
 
 /// Releases one pooled dead slot [addr] back to `heap.free_list` without double-decrementing live stats.
-local release_pooled_slot(heap: RtHeap, addr: int) -> RtHeap {
-  h1 = heap_slot_set(heap, addr, heap_empty_slot());
-  h1 with { free_list = h1.free_list.push(addr) }
-}
+local release_pooled_slot(heap: RtHeap, addr: int) -> RtHeap = match heap_slot_set(
+  heap,
+  addr,
+  heap_empty_slot(),
+) {
+  RtHeap(
+    heap_id:,
+    next_heap_id:,
+    slots:,
+    free_list:,
+    stats:,
+    has_max_live_bytes:,
+    max_live_bytes:,
+    atomic_freed_objects:,
+    atomic_freed_bytes:,
+    retire_head:,
+    retire_len:,
+    retire_quantum:,
+  ) -> RtHeap(
+    heap_id:,
+    next_heap_id:,
+    slots:,
+    free_list: free_list.push(addr),
+    stats:,
+    has_max_live_bytes:,
+    max_live_bytes:,
+    atomic_freed_objects:,
+    atomic_freed_bytes:,
+    retire_head:,
+    retire_len:,
+    retire_quantum:,
+  ),
+};
 
 /// Drains every dead slot linked in [q], returning `(updated_heap, empty_queue)`.
 local drain_queue_slots(heap: RtHeap, q: IntrusiveDropQueue) -> (RtHeap, IntrusiveDropQueue) {

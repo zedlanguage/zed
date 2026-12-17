@@ -1,0 +1,73 @@
+//! Mirrors: crates/zed-rt/src/lib.rs
+//!
+//! Pure-Zed linear `O(N)` scaling driver for `zed/selfhost/rt/**` audit benchmarks.
+
+import rt.port_cap.{normalize_port_path};
+
+import rt.rope_case.{rope_lower_text};
+
+import rt.rope_utf8.{utf8_bytes_to_string};
+
+import rt.wavefront_tile.{TileSpec, edit_distance_tiled_pure};
+
+/// Runs `O(N)` Unicode lowercase over an adversarial Greek sigma + ignorable string of length `4 * n`.
+bench_rope_lower_sigma_n(n: int) -> int {
+  text = loop i {
+    initial .parts: [Utf8String] = [];
+    while i < n;
+    parts' = parts.push("ΑΣ'Α");
+  }.parts.concat("");
+  rope_lower_text(text).byte_len
+}
+
+/// Runs `O(N)` UTF-8 byte decoding over `n` ASCII bytes.
+bench_utf8_bytes_to_string_n(n: int) -> int {
+  bs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(65 + i mod 26);
+  }.out;
+  utf8_bytes_to_string(bs).byte_len
+}
+
+/// Runs `O(N)` capability path normalization over `n` path segments.
+bench_port_cap_join_n(n: int) -> int {
+  raw = "/"
+    ++ loop i {
+      initial .parts: [Utf8String] = [];
+      while i < n;
+      parts' = parts.push("seg");
+    }.parts.concat("/");
+  match normalize_port_path(raw) {
+    #invalidPath(_) -> -1,
+    #permissionDenied(_, _) -> -1,
+    #notFound(_) -> -1,
+    #io(_, _) -> -1,
+    #replayMismatch(_, _) -> -1,
+    #corruptReplayLog(_, _) -> -1,
+    #budgetExceeded(_, _) -> -1,
+    norm -> norm.byte_len,
+  }
+}
+
+/// Runs `RC=1` tiled Levenshtein wavefront over a `16 x n` strip (`O(n)` tiles).
+bench_wavefront_strip_n(n: int) -> int {
+  a = loop i {
+    initial .out: [int] = [];
+    while i < 16;
+    out' = out.push(65 + i);
+  }.out;
+  b = loop j {
+    initial .out: [int] = [];
+    while j < n;
+    out' = out.push(65 + j mod 16);
+  }.out;
+  match edit_distance_tiled_pure(a, b, TileSpec(tile_r: 4, tile_c: 4)) { #ok(d) -> d, #err(_) -> -1 }
+}
+
+/// Verifies linear scaling workload outputs match expected exact invariants.
+@test
+test_audit_rt_pmu_bench_smoke() -> bool = bench_rope_lower_sigma_n(32) > 0
+  && bench_utf8_bytes_to_string_n(64) == 64
+  && bench_port_cap_join_n(32) == 128
+  && bench_wavefront_strip_n(32) == 16;

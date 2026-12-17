@@ -276,6 +276,63 @@ heap_retain_live(heap: RtHeap, w: Word) -> RtHeap = heap_inc_rc(heap, w) else #r
 /// Updated [RtHeap].
 heap_release_live(heap: RtHeap, w: Word) -> RtHeap = heap_dec_rc(heap, w) else #rtErr(_) -> heap;
 
+/// Installs [slot] into [h1] by popping `free_list` or pushing onto `slots` at `RC = 1`.
+local heap_install_slot(h1: RtHeap, slot: HeapSlot, new_addr: int) -> (RtHeap, int) = match h1 {
+  RtHeap(
+    heap_id:,
+    next_heap_id:,
+    slots:,
+    free_list:,
+    stats:,
+    has_max_live_bytes:,
+    max_live_bytes:,
+    atomic_freed_objects:,
+    atomic_freed_bytes:,
+    retire_head:,
+    retire_len:,
+    retire_quantum:,
+  ) -> match free_list.pop() {
+    #empty -> (
+      RtHeap(
+        heap_id:,
+        next_heap_id:,
+        slots: slots.push(slot),
+        free_list: [],
+        stats:,
+        has_max_live_bytes:,
+        max_live_bytes:,
+        atomic_freed_objects:,
+        atomic_freed_bytes:,
+        retire_head:,
+        retire_len:,
+        retire_quantum:,
+      ),
+      new_addr,
+    ),
+    (rest_free, reused_addr) -> (
+      heap_slot_set(
+        RtHeap(
+          heap_id:,
+          next_heap_id:,
+          slots:,
+          free_list: rest_free,
+          stats:,
+          has_max_live_bytes:,
+          max_live_bytes:,
+          atomic_freed_objects:,
+          atomic_freed_bytes:,
+          retire_head:,
+          retire_len:,
+          retire_quantum:,
+        ),
+        reused_addr,
+        slot,
+      ),
+      reused_addr,
+    ),
+  },
+};
+
 /// Allocates a fresh slot with header [hdr] and initial payloads `(words, bytes, ints)`.
 ///
 /// ## Params
@@ -307,16 +364,7 @@ heap_alloc_raw(heap: RtHeap, hdr: RcHeader, words: [Word], bytes: [int], ints: [
           bytes:,
           ints:,
         );
-        (h2, addr) = match h1.free_list.pop() {
-          #empty -> {
-            next_slots = h1.slots.push(slot);
-            (h1 with { slots = next_slots }, new_addr)
-          },
-          (rest_free, reused_addr) -> (
-            heap_slot_set(h1 with { free_list = rest_free }, reused_addr, slot),
-            reused_addr,
-          ),
-        };
+        (h2, addr) = heap_install_slot(h1, slot, new_addr);
         st = h2.stats;
         new_live = cur_live + size;
         peak = if new_live > st.peak_live_bytes then new_live else st.peak_live_bytes;

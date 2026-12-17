@@ -111,10 +111,21 @@ mock_signal_unsubscribe(
 ) -> MockSignalPort = mock_signal_set_subscribed(port, kind, false);
 
 /// Enqueues one deterministic signal event at [monotonic_ns].
-mock_signal_queue(port: MockSignalPort, kind: SignalKind, monotonic_ns: int) -> MockSignalPort {
-  ev = SignalEvent(kind:, seq: port.next_seq, monotonic_ns:);
-  port with { queue = port.queue.push(ev), next_seq = port.next_seq + 1 }
-}
+mock_signal_queue(port: MockSignalPort, kind: SignalKind, monotonic_ns: int) -> MockSignalPort = match port {
+  MockSignalPort(sub_int:, sub_term:, sub_hup:, sub_usr1:, sub_pipe:, queue:, delivered:, next_seq:) -> {
+    ev = SignalEvent(kind:, seq: next_seq, monotonic_ns:);
+    MockSignalPort(
+      sub_int:,
+      sub_term:,
+      sub_hup:,
+      sub_usr1:,
+      sub_pipe:,
+      queue: queue.push(ev),
+      delivered:,
+      next_seq: next_seq + 1,
+    )
+  },
+};
 
 /// Polls the next queued subscribed signal, skipping any unsubscribed queued events.
 mock_signal_poll(port: MockSignalPort) -> SignalPollResult {
@@ -134,10 +145,30 @@ mock_signal_poll(port: MockSignalPort) -> SignalPollResult {
   };
   match st.found {
     #none -> SignalPollResult(port: port with { queue = [] }, event: #none),
-    #some(ev) -> SignalPollResult(
-      port: port with { queue = st.rest, delivered = port.delivered.push(ev) },
-      event: #some(ev),
-    ),
+    #some(ev) -> match port {
+      MockSignalPort(
+        sub_int:,
+        sub_term:,
+        sub_hup:,
+        sub_usr1:,
+        sub_pipe:,
+        queue: _q,
+        delivered:,
+        next_seq:,
+      ) -> SignalPollResult(
+        port: MockSignalPort(
+          sub_int:,
+          sub_term:,
+          sub_hup:,
+          sub_usr1:,
+          sub_pipe:,
+          queue: st.rest,
+          delivered: delivered.push(ev),
+          next_seq:,
+        ),
+        event: #some(ev),
+      ),
+    },
   }
 }
 

@@ -126,17 +126,14 @@ local has_illegal_path_byte(raw: Utf8String) -> bool = loop i {
 /// - [absolute]: Whether to prepend a leading `/`.
 ///
 /// ## Returns
-/// Canonical joined path string.
+/// Canonical joined path string. ASCII forward slash (`/`).
+local ASCII_SLASH = 47;
+
 local join_path_parts(parts: [Utf8String], absolute: bool) -> Utf8String = if parts.len == 0 {
   if absolute then "/" else "."
 } else {
   prefix = if absolute then "/" else "";
-  loop i {
-    initial .out = prefix;
-    while i < parts.len;
-    seg = parts[i] else #outOfBounds -> "";
-    out' = if i == 0 then out ++ seg else out ++ "/" ++ seg;
-  }.out
+  prefix ++ parts.concat("/")
 };
 
 /// Normalizes a capability or file path and rejects empty, NUL, backslash, or `..` traversal paths
@@ -149,7 +146,7 @@ local join_path_parts(parts: [Utf8String], absolute: bool) -> Utf8String = if pa
 /// Canonical normalized path, or `#invalidPath(raw)`.
 normalize_port_path(raw: Utf8String) -> Utf8String | PortError = if raw.byte_len == 0
   || has_illegal_path_byte(raw) { #invalidPath(raw) } else {
-  absolute = (raw.byte_at(0) else #outOfBounds -> 0) == 47;
+  absolute = (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_SLASH;
   segs = raw.split("/");
   st = loop i {
     initial .parts: [Utf8String] = [];
@@ -175,11 +172,11 @@ normalize_port_path(raw: Utf8String) -> Utf8String | PortError = if raw.byte_len
 /// ## Returns
 /// `true` when [target] is permitted by [grant].
 path_matches_grant(target: Utf8String, grant: Utf8String) -> bool = if grant == "/" {
-  (target.byte_at(0) else #outOfBounds -> 0) == 47
-} else if grant == "." { (target.byte_at(0) else #outOfBounds -> 0) != 47 } else if target == grant {
+  (target.byte_at(0) else #outOfBounds -> 0) == ASCII_SLASH
+} else if grant == "." { (target.byte_at(0) else #outOfBounds -> 0) != ASCII_SLASH } else if target == grant {
   true
 } else if target.byte_len <= grant.byte_len { false } else {
-  slash_ok = (target.byte_at(grant.byte_len) else #outOfBounds -> 0) == 47;
+  slash_ok = (target.byte_at(grant.byte_len) else #outOfBounds -> 0) == ASCII_SLASH;
   if !slash_ok { false } else {
     loop i {
       initial .eq = true;

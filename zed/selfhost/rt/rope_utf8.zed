@@ -291,7 +291,7 @@ utf8_string_to_bytes(text: Utf8String) -> [int] = utf8_bytes(text);
 /// Exact `Utf8String` whose UTF-8 bytes equal [bytes].
 utf8_bytes_to_string(bytes: [int]) -> Utf8String = loop {
   initial pos = 0;
-  initial .acc = "";
+  initial .parts: [Utf8String] = [];
   while pos < bytes.len;
   w = valid_utf8_seq_width(bytes, pos);
   if w == 0 {
@@ -302,10 +302,10 @@ utf8_bytes_to_string(bytes: [int]) -> Utf8String = loop {
     piece = if cp >= 0 && cp <= UNICODE_PRE_SURROGATE_MAX { from_codepoint(cp) } else if cp
       >= UNICODE_POST_SURROGATE_MIN
       && cp <= UNICODE_MAX_SCALAR { from_codepoint(cp) } else { "" };
-    acc' = acc ++ piece;
+    parts' = parts.push(piece);
     pos' = pos + w;
   };
-}.acc;
+}.parts.concat("");
 
 /// Reads validated `O(1)` [RopeMeta] from any live `RopeLeaf` or `RopeConcat` word.
 ///

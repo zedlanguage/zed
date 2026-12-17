@@ -1,0 +1,193 @@
+//! Mirrors: crates/zed-rt/src/lib.rs
+//!
+//! Pure-Zed unit and parity regression tests for the `zed/selfhost/rt/**` pre-v0.0.1 audit.
+
+import rt.abi_str_unicode_norm.{normalize_str};
+
+import rt.dbsp_plan.{plan_builder_build, plan_builder_input, plan_builder_new, plan_builder_output};
+
+import rt.dbsp_window.{tumbling_window_finish, tumbling_window_new, tumbling_window_push};
+
+import rt.heap.{heap_alloc_raw, heap_live_objects, heap_new};
+
+import rt.heap_raw.{rc_header_new};
+
+import rt.heap_tags.{obj_tag_bytes_buf};
+
+import rt.port_cap.{normalize_port_path};
+
+import rt.port_signal.{mock_signal_poll, mock_signal_port_new, mock_signal_queue, mock_signal_subscribe};
+
+import rt.replay_merkle.{
+  ReplayLog,
+  replay_merkle_build,
+  replay_merkle_decode,
+  replay_merkle_encode,
+  replay_merkle_magic_v3,
+};
+
+import rt.rope_case.{rope_lower_text, rope_upper_text};
+
+import rt.rope_utf8.{utf8_bytes_to_string, utf8_string_to_bytes};
+
+import rt.vfs.{vfs_budget_charge, vfs_budget_new};
+
+import rt.wavefront_tile.{TileSpec, edit_distance_tiled_pure};
+
+import rt.word_atoms.{i64_max, i64_min};
+
+/// Verifies `O(N)` Unicode lowercase/uppercase including contextual final sigma and expansions.
+@test
+test_rope_case_linear_and_final_sigma() -> bool = rope_lower_text("ΟΔΥΣΣΕΥΣ") == "οδυσσευς"
+  && rope_lower_text("ΑΣ'") == "ας'"
+  && rope_lower_text("ΑΣ'Β") == "ασ'β"
+  && rope_upper_text("straße") == "STRASSE";
+
+/// Verifies `O(N)` UTF-8 byte-to-string decoding and NFC/NFD normalization round-trip.
+@test
+test_utf8_and_unicode_norm_linear() -> bool {
+  sample = "café αβγ 日本語 🚀";
+  bs = utf8_string_to_bytes(sample);
+  nfd = normalize_str("é", #nfd);
+  utf8_bytes_to_string(bs) == sample && normalize_str(nfd, #nfc) == "é"
+}
+
+/// Verifies `O(N)` `port_cap` multi-segment path joining and traversal rejection.
+@test
+test_port_cap_join_and_traversal() -> bool {
+  ok1 = match normalize_port_path("/a/b/./c//d") {
+    #invalidPath(_) -> false,
+    #permissionDenied(_, _) -> false,
+    #notFound(_) -> false,
+    #io(_, _) -> false,
+    #replayMismatch(_, _) -> false,
+    #corruptReplayLog(_, _) -> false,
+    #budgetExceeded(_, _) -> false,
+    s -> s == "/a/b/c/d",
+  };
+  ok2 = match normalize_port_path("a/b/c") {
+    #invalidPath(_) -> false,
+    #permissionDenied(_, _) -> false,
+    #notFound(_) -> false,
+    #io(_, _) -> false,
+    #replayMismatch(_, _) -> false,
+    #corruptReplayLog(_, _) -> false,
+    #budgetExceeded(_, _) -> false,
+    s -> s == "a/b/c",
+  };
+  bad = match normalize_port_path("/a/../etc/passwd") { #invalidPath(_) -> true, _other -> false };
+  ok1 && ok2 && bad
+}
+
+/// Verifies `RC=1` in-place `wavefront_tile` Levenshtein distance parity across tile sizes.
+@test
+test_wavefront_tile_rc1_parity() -> bool {
+  a = utf8_string_to_bytes("kitten_wavefront_audit");
+  b = utf8_string_to_bytes("sitting_wavefront_check");
+  d2 = match edit_distance_tiled_pure(a, b, TileSpec(tile_r: 2, tile_c: 2)) { #ok(v) -> v, #err(_) -> -1 };
+  d4 = match edit_distance_tiled_pure(a, b, TileSpec(tile_r: 4, tile_c: 4)) { #ok(v) -> v, #err(_) -> -2 };
+  d8 = match edit_distance_tiled_pure(a, b, TileSpec(tile_r: 8, tile_c: 8)) { #ok(v) -> v, #err(_) -> -3 };
+  d2 > 0 && d2 == d4 && d4 == d8
+}
+
+/// Verifies `replay_merkle_decode` rejects crafted overflowing `event_count` without DoS.
+@test
+test_replay_merkle_overflow_reject_and_roundtrip() -> bool {
+  log = ReplayLog(has_initial_mono: true, initial_monotonic_ns: 7, events: [#stdoutWrite([1, 2, 3])]);
+  chain = replay_merkle_build(log, []);
+  wire = replay_merkle_encode(chain);
+  ok = match replay_merkle_decode(wire) {
+    #invalidMagic -> false,
+    #wireCorrupt(_) -> false,
+    #eventCountMismatch -> false,
+    #logLengthMismatch -> false,
+    #genesisMismatch -> false,
+    #sequenceMismatch(_) -> false,
+    #chainLinkBreak(_) -> false,
+    #stepHashMismatch(_) -> false,
+    #chainTipMismatch -> false,
+    #merkleRootMismatch -> false,
+    dec -> dec.event_count == 1,
+  };
+  // Craft a 112-byte header with magic + huge event_count = 0xFFFFFFFFFFFFFFFF (all 0xFF bytes).
+  bad_hdr = loop i {
+    initial .bs = replay_merkle_magic_v3();
+    while i < 104;
+    bs' = bs.push(if i < 8 then 255 else 0);
+  }.bs;
+  rejected = match replay_merkle_decode(bad_hdr) { #wireCorrupt(_) -> true, _other -> false };
+  ok && rejected
+}
+
+/// Verifies `dbsp_window` saturates extreme `i64` timestamps like Rust `dbsp_window.rs`.
+@test
+test_dbsp_window_i64_saturating_bounds() -> bool {
+  ok_max = match tumbling_window_new(10, 5, #lateDrop) {
+    #invalidWindowConfig -> false,
+    #lateRejected -> false,
+    #weightOverflow -> false,
+    w0 -> match tumbling_window_push(w0, i64_max() - 3, 1, 10, 1) {
+      #invalidWindowConfig -> false,
+      #lateRejected -> false,
+      #weightOverflow -> false,
+      (w1, _out) -> {
+        (_w2, closed) = tumbling_window_finish(w1);
+        c0_end = match closed[0] { #outOfBounds -> -1, c -> c.end };
+        closed.len == 1 && c0_end == i64_max()
+      },
+    },
+  };
+  ok_min = match tumbling_window_new(10, 100, #lateDrop) {
+    #invalidWindowConfig -> false,
+    #lateRejected -> false,
+    #weightOverflow -> false,
+    w0 -> match tumbling_window_push(w0, i64_min() + 10, 2, 20, 1) {
+      #invalidWindowConfig -> false,
+      #lateRejected -> false,
+      #weightOverflow -> false,
+      (w1, _out) -> w1.watermark == i64_min(),
+    },
+  };
+  ok_max && ok_min
+}
+
+/// Verifies `vfs_budget_charge` rejects huge byte deltas without overflow, and `RC=1` heap/signal/plan paths.
+@test
+test_vfs_budget_heap_signal_and_plan() -> bool {
+  b0 = vfs_budget_new(100, 4);
+  b1 = match vfs_budget_charge(b0, 40) {
+    #budgetExceeded -> b0,
+    #unsafeVfsPath -> b0,
+    #depthExceeded -> b0,
+    b -> b,
+  };
+  ovf = match vfs_budget_charge(b1, i64_max()) { #budgetExceeded -> true, _other -> false };
+  h0 = heap_new();
+  hdr = rc_header_new(obj_tag_bytes_buf(), 0, 0, 4, 4, 0);
+  h1 = match heap_alloc_raw(h0, hdr, [], [1, 2, 3, 4], []) { #rtErr(_) -> h0, (hn, _a) -> hn };
+  p0 = mock_signal_queue(mock_signal_subscribe(mock_signal_port_new(), #sigInt), #sigInt, 100);
+  res = mock_signal_poll(p0);
+  pb = match plan_builder_input(plan_builder_new(), "in0") {
+    (pb1, n0) -> match plan_builder_output(pb1, "out0", n0) {
+      #invalidPlan -> false,
+      #weightOverflow -> false,
+      #invalidDelayDepth -> false,
+      #invalidWaveOrder -> false,
+      #fixFuelExhausted -> false,
+      #planPhase -> false,
+      #stepAborted(_) -> false,
+      pb2 -> match plan_builder_build(pb2) {
+        #invalidPlan -> false,
+        #weightOverflow -> false,
+        #invalidDelayDepth -> false,
+        #invalidWaveOrder -> false,
+        #fixFuelExhausted -> false,
+        #planPhase -> false,
+        #stepAborted(_) -> false,
+        _plan -> true,
+      },
+    },
+    _err -> false,
+  };
+  b1.used_bytes == 40 && ovf && heap_live_objects(h1) == 1 && res.port.delivered.len == 1 && pb
+}

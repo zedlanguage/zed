@@ -169,7 +169,27 @@ plan_handle_stage_port(h: DbspPlanHandle, port: int, delta: ZBatch) -> DbspPlanH
   | DbspError = if h.prepared { #planPhase } else if port < 0 || port >= h.pending.len { #invalidPlan } else {
   match zbatch_add(h.pending[port] else #outOfBounds -> zbatch_empty(), delta) {
     #zsetErr(_) -> #weightOverflow,
-    sum -> h with { pending = h.pending.set(port, sum) else #outOfBounds -> [] },
+    sum -> match h {
+      DbspPlanHandle(
+        plan:,
+        nodes:,
+        arrangements:,
+        integrals:,
+        deltas:,
+        pending:,
+        prepared:,
+        epoch:,
+      ) -> DbspPlanHandle(
+        plan:,
+        nodes:,
+        arrangements:,
+        integrals:,
+        deltas:,
+        pending: pending.set(port, sum) else #outOfBounds -> [],
+        prepared:,
+        epoch:,
+      ),
+    },
   }
 };
 
@@ -290,15 +310,32 @@ local eval_node(h: DbspPlanHandle, i: int) -> DbspPlanHandle | DbspError = if cn
         #planPhase -> #planPhase,
         #stepAborted(n) -> #stepAborted(n),
         arr -> {
-          port = match h.plan.ops[i] else #outOfBounds -> #negate(0) { #input(p) -> p, _o -> -1 };
-          pending = if port >= 0 && port < h.pending.len {
-            h.pending.set(port, zbatch_empty()) else #outOfBounds -> []
-          } else { h.pending };
-          h with {
-            nodes = h.nodes.set(i, ns) else #outOfBounds -> [],
-            arrangements = h.arrangements.set(i, arr) else #outOfBounds -> [],
-            deltas = h.deltas.set(i, out) else #outOfBounds -> [],
-            pending = pending,
+          match h {
+            DbspPlanHandle(
+              plan:,
+              nodes:,
+              arrangements:,
+              integrals:,
+              deltas:,
+              pending:,
+              prepared:,
+              epoch:,
+            ) -> {
+              port = match plan.ops[i] else #outOfBounds -> #negate(0) { #input(p) -> p, _o -> -1 };
+              next_pending = if port >= 0 && port < pending.len {
+                pending.set(port, zbatch_empty()) else #outOfBounds -> []
+              } else { pending };
+              DbspPlanHandle(
+                plan:,
+                nodes: nodes.set(i, ns) else #outOfBounds -> [],
+                arrangements: arrangements.set(i, arr) else #outOfBounds -> [],
+                integrals:,
+                deltas: deltas.set(i, out) else #outOfBounds -> [],
+                pending: next_pending,
+                prepared:,
+                epoch:,
+              )
+            },
           }
         },
       }

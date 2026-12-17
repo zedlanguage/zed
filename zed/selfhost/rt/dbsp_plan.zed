@@ -186,8 +186,12 @@ local op_ok(b: DbspPlanBuilder, op: PlanOp) -> bool = match op {
 /// ## Returns
 /// `(next_builder, node)` or `#invalidPlan`.
 plan_builder_push(b: DbspPlanBuilder, op: PlanOp) -> (DbspPlanBuilder, int) | DbspError = if op_ok(b, op) {
-  node = b.ops.len;
-  (b with { ops = b.ops.push(op) }, node)
+  match b {
+    DbspPlanBuilder(ops:, input_names:, input_nodes:, output_names:, output_nodes:) -> {
+      node = ops.len;
+      (DbspPlanBuilder(ops: ops.push(op), input_names:, input_nodes:, output_names:, output_nodes:), node)
+    },
+  }
 } else { #invalidPlan };
 
 /// Declares a uniquely named input port.
@@ -202,13 +206,22 @@ plan_builder_input(b: DbspPlanBuilder, name: Utf8String) -> (DbspPlanBuilder, in
   b.input_names,
   name,
 ) { #invalidPlan } else {
-  node = b.ops.len;
-  next = b with {
-    ops = b.ops.push(#input(b.input_nodes.len)),
-    input_names = b.input_names.push(name),
-    input_nodes = b.input_nodes.push(node),
-  };
-  (next, node)
+  match b {
+    DbspPlanBuilder(ops:, input_names:, input_nodes:, output_names:, output_nodes:) -> {
+      node = ops.len;
+      port = input_nodes.len;
+      (
+        DbspPlanBuilder(
+          ops: ops.push(#input(port)),
+          input_names: input_names.push(name),
+          input_nodes: input_nodes.push(node),
+          output_names:,
+          output_nodes:,
+        ),
+        node,
+      )
+    },
+  }
 };
 
 /// Declares a uniquely named output port tapping [src].
@@ -222,7 +235,15 @@ plan_builder_input(b: DbspPlanBuilder, name: Utf8String) -> (DbspPlanBuilder, in
 /// Next builder or `#invalidPlan`.
 plan_builder_output(b: DbspPlanBuilder, name: Utf8String, src: int) -> DbspPlanBuilder
   | DbspError = if !src_ok(b, src) || has_name(b.output_names, name) { #invalidPlan } else {
-  b with { output_names = b.output_names.push(name), output_nodes = b.output_nodes.push(src) }
+  match b {
+    DbspPlanBuilder(ops:, input_names:, input_nodes:, output_names:, output_nodes:) -> DbspPlanBuilder(
+      ops:,
+      input_names:,
+      input_nodes:,
+      output_names: output_names.push(name),
+      output_nodes: output_nodes.push(src),
+    ),
+  }
 };
 
 /// Marks index [i] of [xs] as `true` (`RC = 1` in-place update).

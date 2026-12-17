@@ -2,6 +2,8 @@
 
 import rt.word.{Word, word_int};
 
+import rt.word_atoms.{i64_max, i64_min};
+
 import rt.zset.{zbatch_from_unsorted_by};
 
 import rt.zset_order.{word_cmp_default};
@@ -86,6 +88,18 @@ local div_euclid_pos(a: int, b: int) -> int {
   q = a div b else #divByZero -> 0;
   r = a - q * b;
   if r < 0 then q - 1 else q
+}
+
+/// Saturating `i64` addition matching Rust `i64::saturating_add`.
+local sat_add_i64(a: int, b: int) -> int {
+  s = a + b;
+  if s > i64_max() { i64_max() } else if s < i64_min() { i64_min() } else { s }
+}
+
+/// Saturating `i64` subtraction matching Rust `i64::saturating_sub`.
+local sat_sub_i64(a: int, b: int) -> int {
+  d = a - b;
+  if d > i64_max() { i64_max() } else if d < i64_min() { i64_min() } else { d }
 }
 
 /// Empty [WindowEventOutcome].
@@ -229,7 +243,7 @@ local drain_closed(open: [OpenBucket], width: int, wm: int) -> ([OpenBucket], [C
     initial .closed: [ClosedWindow] = [];
     while i < open.len;
     bk = open[i] else #outOfBounds -> empty_bk;
-    w_end = bk.start + width;
+    w_end = sat_add_i64(bk.start, width);
     if w_end <= wm {
       closed' = closed.push(ClosedWindow(start: bk.start, end: w_end, entries: bk.batch));
     } else {
@@ -256,7 +270,7 @@ tumbling_window_push(win: TumblingWindow, event_time: int, key: int, val: int, w
 )
   | DbspWindowError {
   w_start = div_euclid_pos(event_time, win.width) * win.width;
-  w_end = w_start + win.width;
+  w_end = sat_add_i64(w_start, win.width);
   if win.has_watermark && w_end <= win.watermark {
     match win.late_policy {
       #lateDrop -> (win, empty_outcome() with { dropped_late = 1 }),
@@ -271,7 +285,7 @@ tumbling_window_push(win: TumblingWindow, event_time: int, key: int, val: int, w
     next_max = if win.has_watermark && win.max_event_time > event_time { win.max_event_time } else {
       event_time
     };
-    cand_wm = next_max - win.allowed_lateness;
+    cand_wm = sat_sub_i64(next_max, win.allowed_lateness);
     next_wm = if win.has_watermark && win.watermark > cand_wm { win.watermark } else { cand_wm };
     next_open_res: [OpenBucket] | DbspWindowError = if weight == 0 { win.open } else {
       upsert_open_bucket(win.open, w_start, key, val, weight)
@@ -322,7 +336,7 @@ tumbling_window_finish(win: TumblingWindow) -> (TumblingWindow, [ClosedWindow]) 
     initial .out: [ClosedWindow] = [];
     while i < win.open.len;
     bk = win.open[i] else #outOfBounds -> empty_bk;
-    out' = out.push(ClosedWindow(start: bk.start, end: bk.start + win.width, entries: bk.batch));
+    out' = out.push(ClosedWindow(start: bk.start, end: sat_add_i64(bk.start, win.width), entries: bk.batch));
   }.out;
   (win with { open = [] }, closed)
 }

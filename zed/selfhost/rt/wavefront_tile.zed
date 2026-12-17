@@ -277,12 +277,12 @@ local step_tiled_diagonal(
     r1 = min(r0 + lay.tile_r, lay.m);
     c0 = tj * lay.tile_c;
     c1 = min(c0 + lay.tile_c, lay.n);
-    tl = if tj == 0 { r0 } else { corners[tj] else #outOfBounds -> 0 };
-    seed = [tl].concat(hb.slice(c0 + 1, c1 + 1));
-    l_in = vb.slice(r0 + 1, r1 + 1);
+    tl = if tj == 0 { r0 } else { c_next[tj] else #outOfBounds -> 0 };
+    seed = [tl].concat(hb_next.slice(c0 + 1, c1 + 1));
+    l_in = vb_next.slice(r0 + 1, r1 + 1);
     (h_out, v_out) = run_edit_tile_pure(a, b, r0, r1, c0, c1, seed, l_in);
     c_next' = if tj + 1 < lay.tj_count {
-      old_c = hb[c1] else #outOfBounds -> 0;
+      old_c = hb_next[c1] else #outOfBounds -> 0;
       c_next.set(tj + 1, old_c) else #outOfBounds -> []
     } else { c_next };
     hb_next' = copy_range(hb_next, c0 + 1, h_out);

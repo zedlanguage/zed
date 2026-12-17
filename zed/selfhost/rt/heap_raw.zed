@@ -276,9 +276,39 @@ heap_slot_get(heap: RtHeap, addr: int) -> HeapSlot | RtError = if addr <= 0 || a
 /// Updated [RtHeap].
 heap_slot_set(heap: RtHeap, addr: int, slot: HeapSlot) -> RtHeap {
   idx = addr - 1;
-  if idx < 0 || idx >= heap.slots.len { heap } else {
-    next_slots = heap.slots.set(idx, slot) else #outOfBounds -> [];
-    heap with { slots = next_slots }
+  match heap {
+    RtHeap(
+      heap_id:,
+      next_heap_id:,
+      slots:,
+      free_list:,
+      stats:,
+      has_max_live_bytes:,
+      max_live_bytes:,
+      atomic_freed_objects:,
+      atomic_freed_bytes:,
+      retire_head:,
+      retire_len:,
+      retire_quantum:,
+    ) -> {
+      next_slots = if idx < 0 || idx >= slots.len { slots } else {
+        slots.set(idx, slot) else #outOfBounds -> []
+      };
+      RtHeap(
+        heap_id:,
+        next_heap_id:,
+        slots: next_slots,
+        free_list:,
+        stats:,
+        has_max_live_bytes:,
+        max_live_bytes:,
+        atomic_freed_objects:,
+        atomic_freed_bytes:,
+        retire_head:,
+        retire_len:,
+        retire_quantum:,
+      )
+    },
   }
 }
 

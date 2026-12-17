@@ -6,6 +6,33 @@ import intern.unicode_case_table.{unicode_lower_runs};
 
 import rt.rope_case_tables.{case_classes, upper_expansions, upper_runs};
 
+/// Maximum Unicode scalar value before the surrogate gap (`U+D7FF`).
+local UNICODE_PRE_SURROGATE_MAX = 55295;
+
+/// Minimum Unicode scalar value after the surrogate gap (`U+E000`).
+local UNICODE_POST_SURROGATE_MIN = 57344;
+
+/// Maximum valid Unicode scalar value (`U+10FFFF`).
+local UNICODE_MAX_SCALAR = 1114111;
+
+/// Unicode scalar for Latin capital letter I with dot above (`U+0130`).
+local CP_LATIN_I_DOT_ABOVE = 304;
+
+/// Unicode scalar for combining dot above (`U+0307`).
+local CP_COMBINING_DOT_ABOVE = 775;
+
+/// Unicode scalar for Greek capital letter sigma (`U+03A3`).
+local CP_GREEK_CAP_SIGMA = 931;
+
+/// Unicode scalar for Greek small letter final sigma (`U+03C2`).
+local CP_GREEK_FINAL_SIGMA = 962;
+
+/// Final_Sigma lookaround class: cased character (`1`).
+local SIGMA_KIND_CASED = 1;
+
+/// Final_Sigma lookaround class: case-ignorable character (`2`).
+local SIGMA_KIND_IGNORABLE = 2;
+
 /// Returns the last table row whose first scalar is at most the query, with an empty-range guard.
 local case_row(rows: [(int, int, int, int)], cp: int) -> (int, int, int, int) {
   i = loop {
@@ -24,14 +51,13 @@ local case_row(rows: [(int, int, int, int)], cp: int) -> (int, int, int, int) {
 }
 
 /// Converts a valid scalar supplied by the Unicode tables into one codepoint string.
-local scalar_text(cp: int) -> Utf8String = if cp >= 0 && cp <= 55295 { from_codepoint(cp) } else {
-  scalar_supplement(cp)
-};
+local scalar_text(cp: int) -> Utf8String = if cp >= 0 && cp <= UNICODE_PRE_SURROGATE_MAX {
+  from_codepoint(cp)
+} else { scalar_supplement(cp) };
 
 /// Converts the disjoint Unicode scalar interval above the surrogate range.
-local scalar_supplement(cp: int) -> Utf8String = if cp >= 57344 && cp <= 1114111 then from_codepoint(
-  cp,
-) else "";
+local scalar_supplement(cp: int) -> Utf8String = if cp >= UNICODE_POST_SURROGATE_MIN
+  && cp <= UNICODE_MAX_SCALAR then from_codepoint(cp) else "";
 
 /// Classifies a scalar according to Rust's Final_Sigma lookaround (uncased, cased, or ignorable).
 local sigma_kind(rows: [(int, int, int, int)], cp: int) -> int {
@@ -39,54 +65,68 @@ local sigma_kind(rows: [(int, int, int, int)], cp: int) -> int {
   if cp <= last then kind else 0
 }
 
-/// Tests for a cased scalar after optional case-ignorable characters following a capital sigma.
-local followed_by_cased(xs: [int], pos: int, classes: [(int, int, int, int)]) -> bool {
-  st = loop i {
-    initial .kind = 2;
-    while pos + i < xs.len && kind == 2;
-    kind' = sigma_kind(classes, xs[pos + i] else #outOfBounds -> 0);
-  };
-  st.kind == 1
-}
-
-/// Applies Unicode lowercase, including multi-scalar dotted I and contextual final sigma.
-rope_lower_text(text: Utf8String) -> Utf8String {
-  xs = utf8_decode_scalars(text);
-  runs = unicode_lower_runs();
-  classes = case_classes();
-  loop i {
-    initial .out = "";
-    initial prior = false;
-    while i < xs.len;
-    cp = xs[i] else #outOfBounds -> 0;
-    piece = if cp == 304 { "i" ++ scalar_text(775) } else if cp == 931
-      && prior
-      && !followed_by_cased(xs, i + 1, classes) { scalar_text(962) } else {
-      scalar_text(lowercase_with(runs, cp))
-    };
-    out' = out ++ piece;
-    kind = sigma_kind(classes, cp);
-    if kind != 2 {
-      prior' = kind == 1;
+/// Precomputes in `O(N)` for each index (stored in reverse) whether a cased scalar follows after optional
+/// case-ignorable characters.
+local precompute_after_cased_rev(kinds: [int]) -> [bool] {
+  n = kinds.len;
+  loop rev {
+    initial .out: [bool] = [];
+    initial seen_cased = false;
+    while rev < n;
+    out' = out.push(seen_cased);
+    k = kinds[n - 1 - rev] else #outOfBounds -> 0;
+    if k != SIGMA_KIND_IGNORABLE {
+      seen_cased' = k == SIGMA_KIND_CASED;
     };
   }.out
 }
 
-/// Applies full Unicode uppercase, preserving two- and three-scalar expansions.
+/// Applies Unicode lowercase in `O(N)`, including multi-scalar dotted I and contextual final sigma.
+rope_lower_text(text: Utf8String) -> Utf8String {
+  xs = utf8_decode_scalars(text);
+  runs = unicode_lower_runs();
+  classes = case_classes();
+  kinds = loop i {
+    initial .ks: [int] = [];
+    while i < xs.len;
+    ks' = ks.push(sigma_kind(classes, xs[i] else #outOfBounds -> 0));
+  }.ks;
+  after_rev = precompute_after_cased_rev(kinds);
+  n = xs.len;
+  loop i {
+    initial .parts: [Utf8String] = [];
+    initial prior = false;
+    while i < n;
+    cp = xs[i] else #outOfBounds -> 0;
+    followed = after_rev[n - 1 - i] else #outOfBounds -> false;
+    piece = if cp == CP_LATIN_I_DOT_ABOVE { "i" ++ scalar_text(CP_COMBINING_DOT_ABOVE) } else if cp
+      == CP_GREEK_CAP_SIGMA
+      && prior
+      && !followed { scalar_text(CP_GREEK_FINAL_SIGMA) } else { scalar_text(lowercase_with(runs, cp)) };
+    parts' = parts.push(piece);
+    kind = kinds[i] else #outOfBounds -> 0;
+    if kind != SIGMA_KIND_IGNORABLE {
+      prior' = kind == SIGMA_KIND_CASED;
+    };
+  }.parts.concat("")
+}
+
+/// Applies full Unicode uppercase in `O(N)`, preserving two- and three-scalar expansions.
 rope_upper_text(text: Utf8String) -> Utf8String {
   xs = utf8_decode_scalars(text);
   runs = upper_runs();
   expansions = upper_expansions();
   loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < xs.len;
     cp = xs[i] else #outOfBounds -> 0;
     (exact, a, b, c) = case_row(expansions, cp);
-    out' = if exact == cp {
-      out ++ scalar_text(a) ++ scalar_text(b) ++ (if c == 0 then "" else scalar_text(c))
+    parts' = if exact == cp {
+      p2 = parts.push(scalar_text(a)).push(scalar_text(b));
+      if c == 0 then p2 else p2.push(scalar_text(c))
     } else {
       (first, last, delta, stride) = case_row(runs, cp);
-      out ++ scalar_text(if cp <= last && (cp - first) mod stride == 0 then cp + delta else cp)
+      parts.push(scalar_text(if cp <= last && (cp - first) mod stride == 0 then cp + delta else cp))
     };
-  }.out
+  }.parts.concat("")
 }
