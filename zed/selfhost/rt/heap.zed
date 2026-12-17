@@ -19,6 +19,8 @@ import rt.heap_tags.{RtError, rc_count_mask, rc_frame_immortal, rt_err_out_of_me
 
 import rt.iter_drop.{heap_iter_drop_word_mut};
 
+import rt.rc_fast.{try_dec_rc_fast, try_inc_rc_fast};
+
 import rt.iter_drop_raw.{rc_count_of, rc_is_atomic};
 
 import rt.word.{Word, word_is_scalar};
@@ -221,17 +223,19 @@ heap_bump_reuse_count(heap: RtHeap) -> RtHeap = heap with {
 heap_inc_rc(heap: RtHeap, w: Word) -> RtHeap | RtError = if word_is_scalar(w) { heap } else {
   match heap_ptr_of(w) {
     #rtErr(e) -> #rtErr(e),
-    addr -> match heap_slot_get(heap, addr) {
+    addr -> match try_inc_rc_fast(heap, addr) {
       #rtErr(e) -> #rtErr(e),
-      slot -> {
-        raw = slot.hdr.refcount;
-        if raw == rc_frame_immortal() { heap } else if rc_is_atomic(raw) {
-          heap_inc_rc_atomic_ptr(heap, addr)
-        } else if rc_count_of(raw) == 0 {
-          rt_err_ref_count("incremented object with zero refcount")
-        } else if raw >= rc_count_mask() - 1 {
-          rt_err_ref_count("reference count overflowed u64::MAX")
-        } else { heap_slot_set(heap, addr, slot with { hdr = slot.hdr with { refcount = raw + 1 } }) }
+      #done(h2) -> h2,
+      #arena -> rt_err_ref_count("poisoned-heap guard: RC retain called on RegionArena object"),
+      #slow(raw) -> if raw == rc_frame_immortal() { heap } else if rc_is_atomic(raw) {
+        heap_inc_rc_atomic_ptr(heap, addr)
+      } else if rc_count_of(raw) == 0 {
+        rt_err_ref_count("incremented object with zero refcount")
+      } else if raw >= rc_count_mask() - 1 { rt_err_ref_count("reference count overflowed u64::MAX") } else {
+        match heap_slot_get(heap, addr) {
+          #rtErr(e) -> #rtErr(e),
+          slot -> heap_slot_set(heap, addr, slot with { hdr = slot.hdr with { refcount = raw + 1 } }),
+        }
       },
     },
   }
@@ -245,13 +249,33 @@ heap_inc_rc(heap: RtHeap, w: Word) -> RtHeap | RtError = if word_is_scalar(w) { 
 ///
 /// ## Returns
 /// Updated [RtHeap], or [#rtErr].
-heap_dec_rc(heap: RtHeap, w: Word) -> RtHeap | RtError = match heap_iter_drop_word_mut(
-  heap,
-  w,
-  drop_telemetry_zero(),
-) {
-  #rtErr(e) -> #rtErr(e),
-  (h2, _tel) -> h2,
+heap_dec_rc(heap: RtHeap, w: Word) -> RtHeap | RtError = if word_is_scalar(w) { heap } else {
+  match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> if heap.retire_quantum == 0 {
+      match try_dec_rc_fast(heap, addr) {
+        #rtErr(e) -> #rtErr(e),
+        #done(h2) -> h2,
+        #freedLeaf(h2, _bytes) -> h2,
+        #arena -> rt_err_ref_count("poisoned-heap guard: RC release called on RegionArena object"),
+        #slow -> match heap_iter_drop_word_mut(heap, w, drop_telemetry_zero()) {
+          #rtErr(e) -> #rtErr(e),
+          (h2, _tel) -> h2,
+        },
+      }
+    } else {
+      match heap_iter_drop_word_mut(heap, w, drop_telemetry_zero()) {
+        #rtErr(e) -> #rtErr(e),
+        (h2, _tel) -> h2,
+      }
+    },
+  }
+};
+
+/// Records a batch of atomically freed objects and bytes in [heap] counters.
+heap_record_atomic_free_batch(heap: RtHeap, objects: int, bytes: int) -> RtHeap = heap with {
+  atomic_freed_objects = heap.atomic_freed_objects + objects,
+  atomic_freed_bytes = heap.atomic_freed_bytes + bytes,
 };
 
 /// As in `heap.rs:325`, the validated convenience path discards the inner RC error. Best-effort retain helper

@@ -1,0 +1,196 @@
+//! Inline SSA fast paths for `PrimOp::Len` and single-tail `PVecRoot` `ArrayGet` (`Wave O32c`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_pvec_fast.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  box_to_word_ir,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import rt.heap_tags.{
+  obj_tag_array,
+  obj_tag_bytes_buf,
+  obj_tag_bytes_slice,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  obj_tag_pvec_root,
+  obj_tag_record,
+  obj_tag_tuple,
+};
+
+import rt.word_atoms.{tag_heap_ptr, tag_int};
+
+/// Byte offset of `RcHeader::tag` (`u8`).
+local HDR_TAG_OFF = 8;
+
+/// Byte offset of `RcHeader::len` (`u32`).
+local HDR_LEN_OFF = 12;
+
+/// Byte offset of `PVecRootBody::len` (`u64`).
+local PVEC_LEN_OFF = 24;
+
+/// Byte offset of `PVecRootBody::shift` (`u32`).
+local PVEC_SHIFT_OFF = 32;
+
+/// Byte offset of `PVecRootBody::tail.payload` (`u64`).
+local PVEC_TAIL_PAY_OFF = 64;
+
+/// Byte offset of `BytesSliceBody::len` (`u64`).
+local BYTES_SLICE_LEN_OFF = 48;
+
+/// Byte offset of inline trailing `Word` payload (`HEADER_SIZE`).
+local HEADER_PAYLOAD_OFF = 24;
+
+/// Maximum `ObjTag` bit index tested by `len_at_hdr_mask`.
+local LEN_TAG_MAX_BIT = 21;
+
+/// Maximum length of a single-tail `PVecRoot` (`RADIX = 32`).
+local PVEC_SINGLE_TAIL_MAX_LEN = 32;
+
+/// Shift amount for `Word` stride (`size_of::<Word>() == 16 == 1 << 4`).
+local WORD_STRIDE_SHIFT = 4;
+
+/// Byte offset of `Word::payload` inside a 16-byte `Word`.
+local WORD_PAYLOAD_OFF = 8;
+
+/// Bitmask of `ObjTag`s whose `PrimOp::Len` equals `RcHeader::len` at `+12`.
+len_at_hdr_mask() -> int = bitOr(
+  bitOr(
+    bitOr(shl(1, bitAnd(obj_tag_tuple(), 31)), shl(1, bitAnd(obj_tag_array(), 31))),
+    bitOr(shl(1, bitAnd(obj_tag_record(), 31)), shl(1, bitAnd(obj_tag_bytes_buf(), 31))),
+  ),
+  bitOr(shl(1, bitAnd(obj_tag_flat_i64(), 31)), shl(1, bitAnd(obj_tag_flat_f64(), 31))),
+);
+
+/// Emits inline `PrimOp::Len` dispatch for header-len containers, `PVecRoot`, and `BytesSlice`.
+emit_inline_len_dispatch(f: IrFunc, col_sv: SsaVal, out_repr: ValRepr, ctx_val: int, atoms_ptr: int) -> (
+  IrFunc,
+  SsaVal,
+) {
+  (f1, cw) = box_to_word_ir(f, col_sv);
+  (ct, cp) = cw;
+  (f2, is_heap) = ir_emit1(f1, "icmp_imm", #i8, [ct], tag_heap_ptr(), "eq");
+  (f3, check_blk) = ir_create_block(f2);
+  (f4, pvec_blk) = ir_create_block(f3);
+  (f5, slice_blk) = ir_create_block(f4);
+  (f6, slow_blk) = ir_create_block(f5);
+  (f7, merge_blk) = ir_create_block(f6);
+  (f8, res_len) = ir_append_block_param(f7, merge_blk, #i64);
+  f9 = ir_emit0(f8, "brif", #i64, [is_heap, check_blk, slow_blk], 0, "");
+  f10 = ir_switch_to_block(f9, check_blk);
+  f11 = ir_seal_block(f10, check_blk);
+  (f12, obj_tag) = ir_emit1(f11, "uload8", #i64, [cp], HDR_TAG_OFF, "");
+  (f13, in_mask) = ir_emit1(f12, "icmp_imm", #i8, [obj_tag], LEN_TAG_MAX_BIT, "ule");
+  (f14, one) = ir_iconst(f13, #i64, 1);
+  (f15, tag_bit) = ir_emit1(f14, "ishl", #i64, [one, obj_tag], 0, "");
+  (f16, masked) = ir_emit1(f15, "band_imm", #i64, [tag_bit], len_at_hdr_mask(), "");
+  (f17, mask_hit) = ir_emit1(f16, "icmp_imm", #i8, [masked], 0, "ne");
+  (f18, is_hdr_len) = ir_emit1(f17, "band", #i8, [in_mask, mask_hit], 0, "");
+  (f19, hdr_blk) = ir_create_block(f18);
+  f20 = ir_emit0(f19, "brif", #i64, [is_hdr_len, hdr_blk, pvec_blk], 0, "");
+  f21 = ir_switch_to_block(f20, hdr_blk);
+  f22 = ir_seal_block(f21, hdr_blk);
+  (f23, hlen) = ir_emit1(f22, "uload32", #i64, [cp], HDR_LEN_OFF, "");
+  f24 = ir_emit0(f23, "jump", #i64, [merge_blk, hlen], 0, "");
+  f25 = ir_switch_to_block(f24, pvec_blk);
+  f26 = ir_seal_block(f25, pvec_blk);
+  (f27, is_pvec) = ir_emit1(f26, "icmp_imm", #i8, [obj_tag], obj_tag_pvec_root(), "eq");
+  (f28, pvec_hit) = ir_create_block(f27);
+  f29 = ir_emit0(f28, "brif", #i64, [is_pvec, pvec_hit, slice_blk], 0, "");
+  f30 = ir_switch_to_block(f29, pvec_hit);
+  f31 = ir_seal_block(f30, pvec_hit);
+  (f32, plen) = ir_emit1(f31, "load", #i64, [cp], PVEC_LEN_OFF, "");
+  f33 = ir_emit0(f32, "jump", #i64, [merge_blk, plen], 0, "");
+  f34 = ir_switch_to_block(f33, slice_blk);
+  f35 = ir_seal_block(f34, slice_blk);
+  (f36, is_slice) = ir_emit1(f35, "icmp_imm", #i8, [obj_tag], obj_tag_bytes_slice(), "eq");
+  (f37, slice_hit) = ir_create_block(f36);
+  f38 = ir_emit0(f37, "brif", #i64, [is_slice, slice_hit, slow_blk], 0, "");
+  f39 = ir_switch_to_block(f38, slice_hit);
+  f40 = ir_seal_block(f39, slice_hit);
+  (f41, slen) = ir_emit1(f40, "load", #i64, [cp], BYTES_SLICE_LEN_OFF, "");
+  f42 = ir_emit0(f41, "jump", #i64, [merge_blk, slen], 0, "");
+  f43 = ir_switch_to_block(f42, slow_blk);
+  f44 = ir_seal_block(f43, slow_blk);
+  (f45, slow_res) = ir_emit1(f44, "call", #i64, [ctx_val, atoms_ptr, ct, cp], 0, "zed_jit_len");
+  f46 = ir_emit0(f45, "jump", #i64, [merge_blk, slow_res], 0, "");
+  f47 = ir_switch_to_block(f46, merge_blk);
+  f48 = ir_seal_block(f47, merge_blk);
+  match out_repr {
+    #unboxedI64 -> (f48, #i64Reg(res_len)),
+    _ -> {
+      (f49, itag) = ir_iconst(f48, #i64, tag_int());
+      (f49, #wordReg(itag, res_len))
+    },
+  }
+}
+
+/// Emits inline `PVecRoot` single-tail (`shift == 0 && pad == 0 && len <= 32`) `ArrayGet`.
+try_emit_pvec_single_tail_get(
+  f: IrFunc,
+  arr_sv: SsaVal,
+  idx_sv: SsaVal,
+  out_repr: ValRepr,
+  ctx_val: int,
+  atoms_ptr: int,
+) -> (IrFunc, SsaVal) {
+  (f1, aw) = box_to_word_ir(f, arr_sv);
+  (at, ap) = aw;
+  (f2, iw) = box_to_word_ir(f1, idx_sv);
+  (it, ip) = iw;
+  (f3, is_heap) = ir_emit1(f2, "icmp_imm", #i8, [at], tag_heap_ptr(), "eq");
+  (f4, idx_int) = ir_emit1(f3, "icmp_imm", #i8, [it], tag_int(), "eq");
+  (f5, pre_ok) = ir_emit1(f4, "band", #i8, [is_heap, idx_int], 0, "");
+  (f6, hdr_blk) = ir_create_block(f5);
+  (f7, fast_blk) = ir_create_block(f6);
+  (f8, slow_blk) = ir_create_block(f7);
+  (f9, merge_blk) = ir_create_block(f8);
+  (f10, mt) = ir_append_block_param(f9, merge_blk, #i64);
+  (f11, mp) = ir_append_block_param(f10, merge_blk, #i64);
+  f12 = ir_emit0(f11, "brif", #i64, [pre_ok, hdr_blk, slow_blk], 0, "");
+  f13 = ir_switch_to_block(f12, hdr_blk);
+  f14 = ir_seal_block(f13, hdr_blk);
+  (f15, obj_tag) = ir_emit1(f14, "uload8", #i64, [ap], HDR_TAG_OFF, "");
+  (f16, is_pvec) = ir_emit1(f15, "icmp_imm", #i8, [obj_tag], obj_tag_pvec_root(), "eq");
+  (f17, shift_pad) = ir_emit1(f16, "load", #i64, [ap], PVEC_SHIFT_OFF, "");
+  (f18, is_plain) = ir_emit1(f17, "icmp_imm", #i8, [shift_pad], 0, "eq");
+  (f19, len) = ir_emit1(f18, "load", #i64, [ap], PVEC_LEN_OFF, "");
+  (f20, small_len) = ir_emit1(f19, "icmp_imm", #i8, [len], PVEC_SINGLE_TAIL_MAX_LEN, "ule");
+  (f21, in_bounds) = ir_emit1(f20, "icmp", #i8, [ip, len], 0, "ult");
+  (f22, c0) = ir_emit1(f21, "band", #i8, [is_pvec, is_plain], 0, "");
+  (f23, c1) = ir_emit1(f22, "band", #i8, [small_len, in_bounds], 0, "");
+  (f24, fast_ok) = ir_emit1(f23, "band", #i8, [c0, c1], 0, "");
+  f25 = ir_emit0(f24, "brif", #i64, [fast_ok, fast_blk, slow_blk], 0, "");
+  f26 = ir_switch_to_block(f25, fast_blk);
+  f27 = ir_seal_block(f26, fast_blk);
+  (f28, tail_ptr) = ir_emit1(f27, "load", #i64, [ap], PVEC_TAIL_PAY_OFF, "");
+  (f29, byte_off) = ir_emit1(f28, "ishl_imm", #i64, [ip], WORD_STRIDE_SHIFT, "");
+  (f30, elem_ptr) = ir_emit1(f29, "iadd", #i64, [tail_ptr, byte_off], 0, "");
+  (f31, et) = ir_emit1(f30, "load", #i64, [elem_ptr], HEADER_PAYLOAD_OFF, "");
+  (f32, ep) = ir_emit1(f31, "load", #i64, [elem_ptr], HEADER_PAYLOAD_OFF + WORD_PAYLOAD_OFF, "");
+  f33 = ir_emit0(f32, "jump", #i64, [merge_blk, et, ep], 0, "");
+  f34 = ir_switch_to_block(f33, slow_blk);
+  f35 = ir_seal_block(f34, slow_blk);
+  (f36, slow_t) = ir_emit1(
+    f35,
+    "call",
+    #i64,
+    [ctx_val, atoms_ptr, at, ap, it, ip],
+    0,
+    "zed_jit_array_get_owned",
+  );
+  f37 = ir_emit0(f36, "jump", #i64, [merge_blk, slow_t, slow_t], 0, "");
+  f38 = ir_switch_to_block(f37, merge_blk);
+  f39 = ir_seal_block(f38, merge_blk);
+  unbox_from_word_ir(f39, mt, mp, out_repr)
+}

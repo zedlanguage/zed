@@ -1,6 +1,4 @@
 //! Persistent radix-32 balanced vector (`ObjTag::PVecRoot` + `ObjTag::PVecNode`).
-//!
-//! `O(1)` length/tail indexing, `O(log_32 N)` lookup/update, Perceus `rc == 1` reuse.
 
 pub(crate) mod chunk_inplace;
 pub(crate) mod chunk_ops;
@@ -13,8 +11,7 @@ use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::PVecRootBody;
-use crate::pvec::chunk_tree::PVEC_MODE_CHUNK_TREE;
-use crate::pvec::lazy_flat::PVEC_MODE_LAZY_FLAT;
+use crate::pvec::{chunk_tree::PVEC_MODE_CHUNK_TREE, lazy_flat::PVEC_MODE_LAZY_FLAT};
 use crate::word::Word;
 
 pub(crate) const PVEC_BITS: u32 = 5;
@@ -46,13 +43,22 @@ pub(crate) const fn pvec_tail_offset(len: u64) -> u64 {
     }
 }
 
+#[inline]
+const fn err_pvec_tag(actual: ObjTag) -> RtError {
+    RtError::TagMismatch {
+        expected: ObjTag::PVecRoot,
+        actual,
+    }
+}
+
 impl RtHeap {
     /// Allocates an empty persistent vector (`len = 0`).
     pub fn alloc_pvec_empty(&mut self) -> Result<Word, RtError> {
+        let z = Word::unit();
         self.alloc_pvec_root_raw(PVecRootBody {
             len: 0,
-            root: Word::unit(),
-            tail: Word::unit(),
+            root: z,
+            tail: z,
             shift: 0,
             pad: 0,
         })
@@ -105,19 +111,18 @@ impl RtHeap {
         &self,
         word: Word,
     ) -> Result<(NonNull<RcHeader>, PVecRootBody), RtError> {
-        let ptr = Self::ptr_of(word)?;
-        let hdr = self.header_inner(word)?;
+        let (ptr, hdr) = self.live_ptr_and_header(word)?;
         if hdr.tag != ObjTag::PVecRoot {
-            return Err(RtError::TagMismatch {
-                expected: ObjTag::PVecRoot,
-                actual: hdr.tag,
-            });
+            return Err(err_pvec_tag(hdr.tag));
         }
         Ok((ptr, *self.pvec_root_ref(ptr)))
     }
 
     /// Reads element `idx < body.len` directly from an already-validated [`PVecRootBody`].
     pub(crate) fn pvec_get_from_body(&self, body: PVecRootBody, idx: u64) -> Word {
+        if body.pad == 0 && body.len <= PVEC_BRANCH as u64 {
+            return self.pvec_node_words_opt(body.tail)[idx as usize];
+        }
         match body.pad {
             PVEC_MODE_CHUNK_TREE => return self.chunk_tree_get(body.root, idx),
             PVEC_MODE_LAZY_FLAT => return self.pvec_get_lazy_flat(body, idx),
@@ -142,22 +147,26 @@ impl RtHeap {
 
     /// Returns the logical element count of a persistent vector (or flat array) in `O(1)`.
     pub(crate) fn pvec_len_inner(&self, word: Word) -> Result<u64, RtError> {
-        if let Ok(v) = self.flat_view(word) {
-            return Ok(v.len as u64);
+        let (ptr, hdr) = self.live_ptr_and_header(word)?;
+        match hdr.tag {
+            ObjTag::PVecRoot => Ok(self.pvec_root_ref(ptr).len),
+            ObjTag::FlatI64 | ObjTag::FlatF64 => Ok(u64::from(hdr.len)),
+            actual => Err(err_pvec_tag(actual)),
         }
-        Ok(self.pvec_root_body(word)?.1.len)
     }
 
-    /// Reads element `idx` of a persistent vector (or flat array).
+    /// Reads element `idx` of a persistent vector (or flat array) with a single header check.
     pub(crate) fn pvec_get_inner(&self, word: Word, idx: u64) -> Result<Word, RtError> {
-        if self.flat_view(word).is_ok() {
-            return self.flat_get_inner(word, idx);
-        }
-        let (_, body) = self.pvec_root_body(word)?;
+        let (ptr, hdr) = self.live_ptr_and_header(word)?;
+        let body = match hdr.tag {
+            ObjTag::PVecRoot => *self.pvec_root_ref(ptr),
+            ObjTag::FlatI64 | ObjTag::FlatF64 => return self.flat_get_inner(word, idx),
+            actual => return Err(err_pvec_tag(actual)),
+        };
         if idx >= body.len {
             return Err(RtError::OutOfBounds {
-                index: usize::try_from(idx).unwrap_or(usize::MAX),
-                len: usize::try_from(body.len).unwrap_or(usize::MAX),
+                index: idx as usize,
+                len: body.len as usize,
             });
         }
         Ok(self.pvec_get_from_body(body, idx))
@@ -473,17 +482,14 @@ impl RtHeap {
         }
         if end - start > (2 * PVEC_BRANCH) as u64 {
             let tree = self.pvec_to_chunk_tree_root(body)?;
-            let res = self.pvec_slice_chunk_tree(
-                PVecRootBody {
-                    len: body.len,
-                    root: tree,
-                    tail: Word::unit(),
-                    shift: 0,
-                    pad: PVEC_MODE_CHUNK_TREE,
-                },
-                start,
-                end,
-            );
+            let rb = PVecRootBody {
+                len: body.len,
+                root: tree,
+                tail: Word::unit(),
+                shift: 0,
+                pad: PVEC_MODE_CHUNK_TREE,
+            };
+            let res = self.pvec_slice_chunk_tree(rb, start, end);
             self.release_live(tree);
             return res;
         }

@@ -17,6 +17,8 @@ import rt.iter_drop_raw.{
   read_indexed_child_word,
 };
 
+import rt.rc_fast.{try_dec_rc_atomic_fast};
+
 import rt.word.{Word, word_is_scalar, word_unit};
 
 /// Frees a dead strictly acyclic leaf slot directly and updates [DropTelemetry].
@@ -246,3 +248,19 @@ heap_iter_drop_word_mut(heap: RtHeap, w: Word, tel: DropTelemetry) -> (RtHeap, D
     }
   }
 }
+
+/// Atomically decrements slot [addr], taking the single-header non-atomic fast path when possible.
+heap_iter_drop_ptr_atomic(heap: RtHeap, addr: int, tel: DropTelemetry) -> (RtHeap, DropTelemetry)
+  | RtError = match try_dec_rc_atomic_fast(heap, addr) {
+  #rtErr(e) -> #rtErr(e),
+  (true, h1) -> (h1, tel),
+  (false, _) -> match dec_header_atomic_raw(heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, out) -> if !out.died { (h1, tel) } else if !layout_on_cycle(out.tag) {
+      free_acyclic_leaf(h1, addr, out.layout_bytes, true, tel)
+    } else {
+      (h2, q1) = intrusive_queue_push_dead(h1, intrusive_queue_new(), addr);
+      drain_intrusive_queue(h2, q1, true, tel)
+    },
+  },
+};

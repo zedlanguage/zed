@@ -434,16 +434,6 @@ impl RtHeap {
         }
         Ok(())
     }
-
-    #[inline]
-    pub(crate) fn reject_arena_rc_word(&mut self, word: Word) -> Result<(), RtError> {
-        if !word.is_scalar()
-            && let Ok(ptr) = Self::ptr_of(word)
-        {
-            self.reject_arena_rc_ptr(ptr)?;
-        }
-        Ok(())
-    }
 }
 
 #[path = "region_arena_abi.rs"]

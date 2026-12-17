@@ -1,5 +1,4 @@
-//! Thin C-ABI runtime shims for tuples, arrays, slicing, and length queries
-//! over [`zed_rt::RtContext`].
+//! Thin C-ABI runtime shims for tuples, arrays, slicing, and length queries.
 
 use zed_rt::{ObjTag, RtContext, RtError, Word, builtin_atom};
 
@@ -10,10 +9,7 @@ use crate::abi_map::{
 use crate::rt_coll::{alloc_seq_best, clamp_slice_words, or_rt_err, propagate_borrowed_atoms};
 
 pub(crate) fn or_atom(res: Result<Word, RtError>, fallback: u32) -> Word {
-    match res {
-        Ok(w) => w,
-        Err(_) => Word::atom(fallback),
-    }
+    res.unwrap_or_else(|_| Word::atom(fallback))
 }
 
 #[expect(
@@ -122,6 +118,10 @@ pub unsafe fn user_atom_id_of(ctx: &RtContext, word: Word) -> Option<u32> {
         return None;
     }
     // SAFETY: Caller guarantees `word` is a live heap word in `ctx.heap`.
+    if !unsafe { ctx.heap.header(word) }.is_ok_and(|h| h.tag == ObjTag::AtomPayload) {
+        return None;
+    }
+    // SAFETY: Verified live `AtomPayload` header above.
     if let Ok((id, _)) = unsafe { ctx.heap.atom_payload_parts(word) }
         && id != INTERNAL_RAT_TAG
         && id != INTERNAL_BYTES_TAG
@@ -393,16 +393,18 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_owned(
         let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
-        if let Some(merged) = propagate_borrowed_atoms(c, at, &[coll, index]) {
-            return merged;
+        let fast_idx = index.as_int().and_then(|n| usize::try_from(n).ok());
+        if (fast_idx.is_none() || user_atom_id_of(c, coll).is_some())
+            && let Some(m) = propagate_borrowed_atoms(c, at, &[coll, index])
+        {
+            return m;
         }
-        let Some(idx) = index.as_int().and_then(|n| usize::try_from(n).ok()) else {
+        let Some(w) = fast_idx.and_then(|idx| array_get_elem_raw(&c.heap, coll, idx)) else {
             return Word::atom(at.out_of_bounds);
         };
-        let Some(w) = array_get_elem_raw(&c.heap, coll, idx) else {
-            return Word::atom(at.out_of_bounds);
-        };
-        let _ = c.heap.inc_rc(w);
+        if !w.is_scalar() {
+            let _ = c.heap.inc_rc(w);
+        }
         w
     }
 }
@@ -431,7 +433,9 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_unchecked_owned(
         else {
             return Word::atom(builtin_atom::OUT_OF_BOUNDS);
         };
-        let _ = c.heap.inc_rc(w);
+        if !w.is_scalar() {
+            let _ = c.heap.inc_rc(w);
+        }
         w
     }
 }

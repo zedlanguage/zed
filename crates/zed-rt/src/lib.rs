@@ -200,6 +200,7 @@ pub mod pvec;
 mod pvec_pop;
 mod pvec_push;
 pub mod range;
+mod rc_fast;
 pub mod reactive_dag;
 pub mod record;
 pub mod replay;

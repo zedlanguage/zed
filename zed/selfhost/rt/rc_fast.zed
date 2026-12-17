@@ -1,0 +1,100 @@
+//! Single-header non-atomic and atomic RC fast paths (`Wave O32c`).
+//!
+//! Mirrors: crates/zed-rt/src/rc_fast.rs
+
+import rt.heap_raw.{RtHeap, heap_slot_get, heap_slot_set, object_layout};
+
+import rt.heap_tags.{
+  RtError,
+  obj_tag_bytes_buf,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  obj_tag_rope_leaf,
+  rc_count_mask,
+  rc_frame_immortal,
+};
+
+import rt.iter_drop_raw.{dealloc_dead_node, rc_is_atomic};
+
+/// Region-arena header flag bit (`RcHeader.flags`).
+local REGION_ARENA_FLAG = 2;
+
+/// Region-arena sentinel refcount word (`u64::MAX - 1`).
+local RC_REGION_ARENA_DELTA = 1;
+
+/// Upper margin below `RC_COUNT_MASK` for fast non-atomic increment.
+local FAST_INC_OVERFLOW_MARGIN = 2;
+
+/// Minimum non-atomic refcount for a fast decrement without teardown.
+local FAST_DEC_MIN_LIVE = 1;
+
+/// Outcome of `try_inc_rc_fast`.
+type FastInc = #done(RtHeap) | #arena | #slow(int);
+
+/// Outcome of `try_dec_rc_fast`.
+type FastDec = #done(RtHeap) | #freedLeaf(RtHeap, int) | #arena | #slow;
+
+/// Returns `true` iff [tag] is a scalar-only leaf recyclable without child traversal.
+is_scalar_leaf_tag(tag: int) -> bool = tag == obj_tag_flat_i64()
+  || tag == obj_tag_flat_f64()
+  || tag == obj_tag_bytes_buf()
+  || tag == obj_tag_rope_leaf();
+
+/// Returns `true` iff header flags or refcount mark a `RegionArena` object.
+local is_arena_header(flags: int, raw: int) -> bool {
+  arena_rc = rc_frame_immortal() - RC_REGION_ARENA_DELTA;
+  bitAnd(flags, REGION_ARENA_FLAG) != 0 || raw == arena_rc
+}
+
+/// Single-header non-atomic RC increment fast path on slot [addr].
+try_inc_rc_fast(heap: RtHeap, addr: int) -> FastInc | RtError = match heap_slot_get(heap, addr) {
+  #rtErr(e) -> #rtErr(e),
+  slot -> {
+    raw = slot.hdr.refcount;
+    if is_arena_header(slot.hdr.flags, raw) { #arena } else if raw >= FAST_DEC_MIN_LIVE
+      && raw < rc_count_mask() - FAST_INC_OVERFLOW_MARGIN {
+      nhdr = slot.hdr with { refcount = raw + 1 };
+      #done(heap_slot_set(heap, addr, slot with { hdr = nhdr }))
+    } else { #slow(raw) }
+  },
+};
+
+/// Single-header non-atomic RC decrement and scalar-leaf direct reclaim fast path.
+try_dec_rc_fast(heap: RtHeap, addr: int) -> FastDec | RtError = match heap_slot_get(heap, addr) {
+  #rtErr(e) -> #rtErr(e),
+  slot -> {
+    raw = slot.hdr.refcount;
+    if is_arena_header(slot.hdr.flags, raw) { #arena } else if raw > FAST_DEC_MIN_LIVE
+      && raw < rc_count_mask() {
+      nhdr = slot.hdr with { refcount = raw - 1 };
+      #done(heap_slot_set(heap, addr, slot with { hdr = nhdr }))
+    } else if raw == FAST_DEC_MIN_LIVE && is_scalar_leaf_tag(slot.hdr.tag) {
+      match object_layout(slot.hdr.tag, slot.hdr.cap) {
+        #rtErr(e) -> #rtErr(e),
+        bytes -> {
+          nhdr = slot.hdr with { refcount = 0 };
+          h1 = heap_slot_set(heap, addr, slot with { hdr = nhdr });
+          h2 = dealloc_dead_node(h1, addr, bytes, false);
+          #freedLeaf(h2, bytes)
+        },
+      }
+    } else { #slow }
+  },
+};
+
+/// Fast-path decrement for `dec_rc_atomic`: handles immortal and live shared non-atomic headers.
+try_dec_rc_atomic_fast(heap: RtHeap, addr: int) -> (bool, RtHeap) | RtError = match heap_slot_get(
+  heap,
+  addr,
+) {
+  #rtErr(e) -> #rtErr(e),
+  slot -> {
+    raw = slot.hdr.refcount;
+    if raw == rc_frame_immortal() { (true, heap) } else if !rc_is_atomic(raw)
+      && raw > FAST_DEC_MIN_LIVE
+      && !is_arena_header(slot.hdr.flags, raw) {
+      nhdr = slot.hdr with { refcount = raw - 1 };
+      (true, heap_slot_set(heap, addr, slot with { hdr = nhdr }))
+    } else { (false, heap) }
+  },
+};

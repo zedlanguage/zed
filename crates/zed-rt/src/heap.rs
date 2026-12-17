@@ -20,7 +20,7 @@ pub(crate) mod budget;
 use self::budget::SharedMemBudget;
 
 pub use crate::heap_atomic::RC_FRAME_IMMORTAL;
-use crate::heap_atomic::{RC_COUNT_MASK, check_rc_live, rc_count_of, rc_is_atomic};
+use crate::heap_atomic::{check_rc_live, rc_count_of, rc_is_atomic};
 pub use crate::heap_raw::RtError;
 use crate::heap_raw::object_layout;
 use crate::iter_drop::{DropTelemetry, IntrusiveDropQueue, RetireQueue};
@@ -237,8 +237,10 @@ impl RtHeap {
         self.stats.total_alloc_bytes
     }
 
-    pub(crate) fn record_atomic_free(&self, bytes: u64) {
-        self.atomic_freed_objects.fetch_add(1, Ordering::Release);
+    #[inline]
+    pub(crate) fn record_atomic_free_batch(&self, objects: u64, bytes: u64) {
+        self.atomic_freed_objects
+            .fetch_add(objects, Ordering::Release);
         self.atomic_freed_bytes.fetch_add(bytes, Ordering::Release);
         if let Some(sb) = &self.shared_budget {
             sb.credit(bytes);
@@ -334,39 +336,40 @@ impl RtHeap {
     }
 
     pub(crate) fn inc_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
-        self.reject_arena_rc_word(word)?;
         if word.is_scalar() {
             return Ok(());
         }
         let ptr = Self::ptr_of(word)?;
-        let raw = Self::rc_load_raw(ptr);
-        if raw == RC_FRAME_IMMORTAL {
-            return Ok(());
+        match crate::rc_fast::try_inc_rc_fast(ptr) {
+            crate::rc_fast::FastInc::Done => Ok(()),
+            crate::rc_fast::FastInc::Arena => self.reject_arena_rc_ptr(ptr),
+            crate::rc_fast::FastInc::Slow(raw) if raw == RC_FRAME_IMMORTAL => Ok(()),
+            crate::rc_fast::FastInc::Slow(raw) if rc_is_atomic(raw) => self.inc_rc_atomic_ptr(ptr),
+            crate::rc_fast::FastInc::Slow(raw) => {
+                check_rc_live(raw, "incremented object with zero refcount")?;
+                Err(RtError::RefCount {
+                    reason: "reference count overflowed u64::MAX",
+                })
+            }
         }
-        if rc_is_atomic(raw) {
-            return self.inc_rc_atomic_ptr(ptr);
-        }
-        #[expect(
-            unsafe_code,
-            reason = "updating non-atomic refcount field of a live RtHeap object under &mut self"
-        )]
-        // SAFETY: `&mut self` grants exclusive access and `raw` is not in atomic mode.
-        let hdr = unsafe { ptr.as_ref() };
-        let rc = hdr.refcount.load(Ordering::Relaxed);
-        check_rc_live(rc, "incremented object with zero refcount")?;
-        if rc >= RC_COUNT_MASK - 1 {
-            return Err(RtError::RefCount {
-                reason: "reference count overflowed u64::MAX",
-            });
-        }
-        hdr.refcount.store(rc + 1, Ordering::Relaxed);
-        Ok(())
     }
 
     pub(crate) fn dec_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
-        self.reject_arena_rc_word(word)?;
-        let mut telemetry = DropTelemetry::default();
-        self.iter_drop_word_mut(word, &mut telemetry)
+        if word.is_scalar() {
+            return Ok(());
+        }
+        let ptr = Self::ptr_of(word)?;
+        match crate::rc_fast::try_dec_rc_fast(&mut self.flat_slab, ptr)? {
+            crate::rc_fast::FastDec::Done => Ok(()),
+            crate::rc_fast::FastDec::FreedLeaf(bytes) => {
+                self.record_direct_free(bytes);
+                Ok(())
+            }
+            crate::rc_fast::FastDec::Arena => self.reject_arena_rc_ptr(ptr),
+            crate::rc_fast::FastDec::Slow => {
+                self.iter_drop_word_mut(word, &mut DropTelemetry::default())
+            }
+        }
     }
 
     /// Allocates a raw header + trailing payload buffer with `refcount = 1`.

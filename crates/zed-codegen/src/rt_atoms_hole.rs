@@ -290,21 +290,27 @@ pub(crate) unsafe extern "C" fn zed_jit_len(
         let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
-        if user_atom_id_of(c, word).is_some() {
-            let _ = c.heap.inc_rc(word);
-            return word;
-        }
-        if word.is_small_str() {
-            let n = c.heap.rope_char_len(word).unwrap_or(0);
-            return Word::int(n as i64);
-        }
         if word.is_small_bytes() {
             return Word::int(word.small_len() as i64);
+        }
+        if word.is_small_str() {
+            return Word::int(c.heap.rope_char_len(word).unwrap_or(0) as i64);
+        }
+        if !word.is_heap_ptr() {
+            return match word.as_atom() {
+                Some(id) if id != zed_rt::abi::PAR_BOOL_CANCELLED_ATOM => word,
+                _ => Word::atom(at.type_mismatch),
+            };
         }
         let Ok(hdr) = c.heap.header(word) else {
             return Word::atom(at.type_mismatch);
         };
+        if hdr.tag == ObjTag::AtomPayload && user_atom_id_of(c, word).is_some() {
+            let _ = c.heap.inc_rc(word);
+            return word;
+        }
         match crate::rt_coll::word_len_u128(c, hdr.tag, hdr.len, word) {
+            Some(n) if n <= i64::MAX as u128 => Word::int(n as i64),
             Some(n) => int_to_word_with_atom(c, &Int::from(n), at.alloc_failed),
             None => Word::atom(at.type_mismatch),
         }

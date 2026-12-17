@@ -1,20 +1,9 @@
-//! Zero-allocation iterative teardown, amortized heartbeat retire queue, and
-//! `EXIT-nofree` / DAG-postorder resource finalization (`design/05-01 §2.9`).
-//! # Architecture
-//! - [`layout_on_cycle`] classifies strictly acyclic leaf tags (`BigInt`, `RopeLeaf`,
-//!   `BytesBuf`, `Range`) so they bypass the intrusive queue completely with zero overhead.
-//! - [`IntrusiveDropQueue`] repurposes the dead `rc == 0` header word of exclusively
-//!   owned cyclic/container heap objects as an intrusive singly-linked next pointer,
-//!   performing **zero heap allocation** during teardown (100% OOM-safe).
-//! - Heterogeneous mutual recursion uses a stack-allocated `DropQueueFrame` chain
-//!   (`outer`) whose depth is strictly bounded by [`CYCLIC_TAG_COUNT`] (`14`), never
-//!   by object nesting depth.
-//! - [`RetireQueue`] defers large roots on the same zero-allocation intrusive chain for
-//!   bounded-quantum (`drain_quantum`) and budget-backpressure (`drain_until_under_budget`)
-//!   reclamation.
-//! - [`ExitReclaimPolicy`] and [`ResourceFinalizerRegistry`] provide deterministic
-//!   DAG-postorder explicit-resource finalization paired with either `O(1)` `EXIT-nofree`
-//!   or leak-verifying full teardown (`live_objects == 0 && live_bytes == 0`).
+//! Zero-allocation iterative teardown, amortized retire queue, and `EXIT-nofree` /
+//! DAG-postorder resource finalization (`design/05-01 §2.9`).
+//! - [`layout_on_cycle`] bypasses the intrusive queue for strictly acyclic leaf tags.
+//! - [`IntrusiveDropQueue`] links dead `rc == 0` headers in place (zero heap allocation).
+//! - Stack-allocated `DropQueueFrame` chains cap depth at [`CYCLIC_TAG_COUNT`].
+//! - [`RetireQueue`] and [`ExitReclaimPolicy`] handle bounded-quantum and exit teardown.
 
 use std::alloc::Layout;
 use std::ptr::NonNull;
@@ -144,9 +133,7 @@ impl DropBackend for AtomicDropBackend<'_> {
     }
 
     #[inline]
-    fn record_free(&mut self, bytes: u64) {
-        self.0.record_atomic_free(bytes);
-    }
+    fn record_free(&mut self, _bytes: u64) {}
 
     #[inline]
     fn on_resource_dead(&self, ptr: NonNull<RcHeader>) {
@@ -397,8 +384,17 @@ impl RtHeap {
         ptr: NonNull<RcHeader>,
         telemetry: &mut DropTelemetry,
     ) -> Result<(), RtError> {
+        if crate::rc_fast::try_dec_rc_atomic_fast(ptr) {
+            return Ok(());
+        }
+        let (o0, b0) = (telemetry.freed_objects, telemetry.freed_bytes);
         let mut backend = AtomicDropBackend(self);
-        drop_root_ptr(&mut backend, ptr, telemetry)
+        let res = drop_root_ptr(&mut backend, ptr, telemetry);
+        let delta = telemetry.freed_objects - o0;
+        if delta > 0 {
+            self.record_atomic_free_batch(delta, telemetry.freed_bytes - b0);
+        }
+        res
     }
 
     /// Decrements all child pointers of a uniquely owned object about to be overwritten

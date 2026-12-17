@@ -243,6 +243,19 @@ pub(crate) fn emit_array_get_fast<M: Module>(
     {
         return v;
     }
+    if hoisted.is_none()
+        && hoisted_arr.is_none()
+        && out_repr == ValRepr::BoxedWord
+        && let Some(v) = crate::ssa_pvec_fast::try_emit_pvec_single_tail_get(
+            fl,
+            inputs,
+            (ct, cp),
+            idx_v,
+            elide_bounds,
+        )
+    {
+        return v;
+    }
     let supports = matches!(
         out_repr,
         ValRepr::UnboxedI64 | ValRepr::UnboxedF64 | ValRepr::BoxedWord
@@ -325,16 +338,20 @@ pub(crate) fn emit_array_len_fast<M: Module>(
         || fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF),
         |h| h.obj_tag,
     );
-    let delta = fl
-        .builder
-        .ins()
-        .iadd_imm_s(obj_tag, -(ObjTag::FlatI64 as i64));
-    let is_flat = fl
-        .builder
-        .ins()
-        .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, delta, 1);
-    guard_step(&mut fl.builder, is_flat, slow_blk);
-    let len = hoisted.map_or_else(|| fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF), |h| h.len);
+    let len = if let Some(h) = hoisted {
+        let delta = fl
+            .builder
+            .ins()
+            .iadd_imm_s(obj_tag, -(ObjTag::FlatI64 as i64));
+        let is_flat = fl
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, delta, 1);
+        guard_step(&mut fl.builder, is_flat, slow_blk);
+        h.len
+    } else {
+        crate::ssa_pvec_fast::emit_inline_len_dispatch(fl, mf, cp, obj_tag, slow_blk)
+    };
     let fast_val = if out_repr == ValRepr::UnboxedI64 {
         SsaVal::I64(len)
     } else {

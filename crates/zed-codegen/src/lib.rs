@@ -1,5 +1,4 @@
 //! SSA Cranelift JIT and AOT ELF code generator for [`ZirGraph`] and [`zed_zir::ZirModule`].
-//! Values remain in native Cranelift SSA registers across uses.
 pub mod abi_dual;
 pub mod abi_map;
 pub mod approx_math;
@@ -194,6 +193,7 @@ mod ssa_prim_domain;
 mod ssa_prim_euclid;
 mod ssa_prim_f64;
 mod ssa_prim_small_int;
+mod ssa_pvec_fast;
 pub mod ssa_range_opt;
 #[cfg(test)]
 mod ssa_range_opt_p4_tests;
