@@ -1,0 +1,70 @@
+//! `O(V + E)` forward static ownership-cardinality, placement, and Perceus-elision analyzer for the Unified
+//! Memory Plan (`UMP-1A-SELFHOST`).
+//!
+//! Mirrors: crates/zed-zir/src/memory_plan_eval.rs
+//!
+//! Provides `plan_static_memory`, `plan_static_memory_with_seeds`, and `verify_param_seeds_inductive` over
+//! `zir.memory_plan.StaticMemoryPlan` with exact bit-for-bit BLAKE3-256 `static_memory_plan_digest` parity
+//! against Rust `zed_zir::plan_static_memory`.
+
+import zir.ir.{ZirModule};
+
+import zir.memory_plan.{StaticCard, StaticMemoryPlan};
+
+import zir.memory_plan_run.{SeedVerifyRes, analyze_static_memory, verify_param_seeds_inductive_run};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError};
+
+import zir.rc_verify.{verify_rc_balance};
+
+/// Result of [plan_static_memory] and [plan_static_memory_with_seeds].
+type MemoryPlanRes = #ok(StaticMemoryPlan) | #err(RcPlanError);
+
+/// Computes the `O(V + E)` static ownership, placement, and Perceus-elision plan for [m].
+///
+/// Validates [rc] via `verify_rc_balance` first so downstream consumers can never observe elisions derived
+/// from an unbalanced RC plan.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [rc]: Perceus [ModuleRcPlan].
+///
+/// ## Returns
+/// `#ok(StaticMemoryPlan)` on success, or `#err(RcPlanError)` if RC balance fails.
+plan_static_memory(m: ZirModule, rc: ModuleRcPlan) -> MemoryPlanRes {
+  empty_seeds: [[StaticCard]] = [];
+  plan_static_memory_with_seeds(m, rc, empty_seeds)
+}
+
+/// Computes the `O(V + E)` static memory plan with optional per-function entry parameter seeds.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [rc]: Perceus [ModuleRcPlan].
+/// - [param_seeds]: Optional per-function entry [StaticCard] seeds indexed by `FuncId`.
+///
+/// ## Returns
+/// `#ok(StaticMemoryPlan)` on success, or `#err(RcPlanError)` if RC balance fails.
+plan_static_memory_with_seeds(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  param_seeds: [[StaticCard]],
+) -> MemoryPlanRes = match verify_rc_balance(m, rc) {
+  #err(e) -> #err(e),
+  #ok -> #ok(analyze_static_memory(m, rc, param_seeds)),
+};
+
+/// Independently verifies that every claimed non-default entry seed in [param_seeds] is inductively sound.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [rc]: Perceus [ModuleRcPlan].
+/// - [param_seeds]: Claimed per-function entry seeds indexed by `FuncId`.
+///
+/// ## Returns
+/// `#ok(StaticMemoryPlan)` when all claimed seeds are sound, or `#err(MemoryPlanSeedViolation)`.
+verify_param_seeds_inductive(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  param_seeds: [[StaticCard]],
+) -> SeedVerifyRes = verify_param_seeds_inductive_run(m, rc, param_seeds);

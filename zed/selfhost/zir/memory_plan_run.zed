@@ -1,0 +1,120 @@
+//! Inter-procedural monotone fixed-point driver (`analyze_static_memory` and `verify_param_seeds_inductive`)
+//! backing `zir.memory_plan_eval` without pulling in `zir.rc_verify`.
+//!
+//! Mirrors: crates/zed-zir/src/memory_plan_eval.rs
+
+import zir.arr.{get_bool};
+
+import zir.ir.{ZirModule};
+
+import zir.memory_plan.{MemoryPlanSeedViolation, StaticCard, StaticMemoryPlan, static_card_is_unique};
+
+import zir.memory_plan_ctrl.{
+  analyzer_new,
+  finalize_placements_and_build,
+  refine_seeds_after_pass,
+  reset_pass_state,
+};
+
+import zir.memory_plan_eval_region.{eval_region};
+
+import zir.memory_plan_rc.{Analyzer};
+
+import zir.memory_plan_seeds.{validate_observed_seeds};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Maximum inter-procedural fixed-point passes in `analyze_static_memory` (`3`).
+local MAX_FIXED_POINT_PASSES = 3;
+
+/// Number of verification passes in `verify_param_seeds_inductive` (`2`).
+local SEED_VERIFY_PASSES = 2;
+
+/// Result of [verify_param_seeds_inductive_run].
+type SeedVerifyRes = #ok(StaticMemoryPlan) | #err(MemoryPlanSeedViolation);
+
+/// Independently verifies that every claimed non-default entry seed in [param_seeds] is inductively sound.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [rc]: Perceus [ModuleRcPlan].
+/// - [param_seeds]: Claimed per-function entry seeds indexed by `FuncId`.
+///
+/// ## Returns
+/// `#ok(StaticMemoryPlan)` when all claimed seeds are sound, or `#err(MemoryPlanSeedViolation)`.
+verify_param_seeds_inductive_run(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  param_seeds: [[StaticCard]],
+) -> SeedVerifyRes {
+  a0 = analyzer_new(m, rc, param_seeds, true);
+  a1 = loop p {
+    initial .cur = a0;
+    while p < SEED_VERIFY_PASSES;
+    cur' = run_single_pass(m, rc, cur);
+  }.cur;
+  match validate_observed_seeds(m, rc, a1.external_root_mask, param_seeds, a1.observed_call_cards) {
+    #err(v) -> #err(v),
+    #ok -> #ok(finalize_placements_and_build(m, a1)),
+  }
+}
+
+/// Runs the inter-procedural monotone fixed-point analysis and finalizes the [StaticMemoryPlan].
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [rc]: Perceus [ModuleRcPlan].
+/// - [param_seeds]: Optional per-function entry [StaticCard] seeds indexed by `FuncId`.
+///
+/// ## Returns
+/// Finalized [StaticMemoryPlan].
+analyze_static_memory(m: ZirModule, rc: ModuleRcPlan, param_seeds: [[StaticCard]]) -> StaticMemoryPlan {
+  a0 = analyzer_new(m, rc, param_seeds, false);
+  has_explicit = param_seeds.len > 0;
+  a1 = loop pass {
+    initial .cur = a0;
+    initial .done = false;
+    while pass < MAX_FIXED_POINT_PASSES && !done;
+    a_run = run_single_pass(m, rc, cur);
+    if pass == 0 {
+      (a_ref, _) = refine_seeds_after_pass(a_run, !has_explicit);
+      cur' = a_ref;
+      done' = false;
+    } else {
+      (a_ref, changed) = refine_seeds_after_pass(a_run, false);
+      cur' = a_ref;
+      done' = !changed;
+    }
+  }.cur;
+  (a2, demoted) = refine_seeds_after_pass(a1, false);
+  a3 = if demoted then run_single_pass(m, rc, a2) else a2;
+  finalize_placements_and_build(m, a3)
+}
+
+/// Executes one full forward pass over every function in [m].
+local run_single_pass(m: ZirModule, rc: ModuleRcPlan, a: Analyzer) -> Analyzer {
+  a0 = reset_pass_state(m, a);
+  empty_c: [StaticCard] = [];
+  loop fi {
+    initial .cur = a0;
+    while fi < m.funcs.len;
+    body = match m.funcs[fi] { #outOfBounds -> -1, fd -> fd.body };
+    in_crypto = get_bool(cur.cryptosafe_mask, fi, false);
+    seeds = cur.func_param_seeds[fi] else #outOfBounds -> empty_c;
+    (a1, ret_cards) = eval_region(m, rc, cur, body, seeds, false, in_crypto, false);
+    is_memo = get_bool(a1.memoized_mask, fi, false);
+    stored = if is_memo {
+      loop ri {
+        initial .out: [StaticCard] = [];
+        while ri < ret_cards.len;
+        c = ret_cards[ri] else #outOfBounds -> #dynamic;
+        out' = out.push(if static_card_is_unique(c) then #knownShared else c);
+      }.out
+    } else { ret_cards };
+    rets = a1.func_return_cards;
+    empty_r: [[StaticCard]] = [];
+    a2 = a1 with { func_return_cards = empty_r };
+    rets1 = rets.set(fi, stored) else #outOfBounds -> [];
+    cur' = a2 with { func_return_cards = rets1 };
+  }.cur
+}

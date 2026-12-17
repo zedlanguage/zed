@@ -128,6 +128,15 @@ struct StaticMemoryPlanStats {
   shared_drops: int,
 }
 
+/// Fail-closed violation reported when a claimed [FuncId] parameter seed fails inductive verification.
+///
+/// ## Fields
+/// - [func]: Function whose parameter seed failed verification.
+/// - [param_index]: Zero-based parameter slot.
+/// - [claimed]: Unsound claimed [StaticCard].
+/// - [reason]: Human-readable rejection reason.
+struct MemoryPlanSeedViolation { func: FuncId, param_index: int, claimed: StaticCard, reason: Utf8String }
+
 /// Complete certified-ready static memory plan for a ZIR module.
 ///
 /// ## Fields
@@ -178,7 +187,25 @@ static_card_is_unique(card: StaticCard) -> bool = match card {
   #dynamic -> false,
 };
 
+/// Returns `true` iff [card] is `#knownShared`.
+///
+/// ## Params
+/// - [card]: Static cardinality element.
+///
+/// ## Returns
+/// Boolean known-shared predicate.
+static_card_is_known_shared(card: StaticCard) -> bool = match card {
+  #knownShared -> true,
+  #scalar -> false,
+  #borrowed -> false,
+  #unique -> false,
+  #dynamic -> false,
+};
+
 /// Computes the least upper bound (join) of [a] and [b] in the cardinality lattice.
+///
+/// Matches Rust `StaticCard::join`: `#scalar` is the bottom identity element, identical heap cards stay
+/// equal, and mixed heap cards join to `#dynamic`.
 ///
 /// ## Params
 /// - [a]: Left cardinality element.
@@ -186,9 +213,10 @@ static_card_is_unique(card: StaticCard) -> bool = match card {
 ///
 /// ## Returns
 /// Joined [StaticCard].
-static_card_join(a: StaticCard, b: StaticCard) -> StaticCard = if static_card_tag(a) == static_card_tag(b) {
-  a
-} else { #dynamic };
+static_card_join(a: StaticCard, b: StaticCard) -> StaticCard = match a {
+  #scalar -> b,
+  _ -> match b { #scalar -> a, _ -> if static_card_tag(a) == static_card_tag(b) { a } else { #dynamic } },
+};
 
 /// Clamps an optional parameter seed [seed] against [needs_rc] and Perceus [mode].
 ///

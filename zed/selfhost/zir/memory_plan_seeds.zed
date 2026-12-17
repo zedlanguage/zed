@@ -1,0 +1,242 @@
+//! External-root masking, per-function entry seed tables, call-site cardinality recording, and inductive seed
+//! soundness verification backing `zir.memory_plan_eval`.
+//!
+//! Mirrors: crates/zed-zir/src/memory_plan_ops.rs
+
+import ds.id.{fill_bools};
+
+import zir.arr.{get_bool};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import zir.memory_plan.{
+  MemoryPlanSeedViolation,
+  StaticCard,
+  clamp_param_seed,
+  static_card_join,
+  static_card_tag,
+};
+
+import zir.memory_plan_ops.{OptCallCards, fill_cards, set_bool_rc1};
+
+import zir.rc_borrow_init.{borrow_value_needs_rc};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
+
+import zir.rc_plan.{OwnershipMode};
+
+/// Seed validation result mirroring `Result<(), MemoryPlanSeedViolation>`.
+type SeedCheck = #ok | #err(MemoryPlanSeedViolation);
+
+/// Marks all external/entry/exported/memoized/tier/intrinsic roots in [m].
+build_external_root_mask(m: ZirModule) -> [bool] {
+  nf = m.funcs.len;
+  m0 = fill_bools(nf, false);
+  m1 = match m.entry { #some(e) -> set_bool_rc1(m0, e, true), #none -> m0 };
+  m2 = loop fi {
+    initial .acc = m1;
+    while fi < nf;
+    is_exp = match m.funcs[fi] { #outOfBounds -> false, fd -> fd.exported };
+    acc' = if is_exp then set_bool_rc1(acc, fi, true) else acc;
+  }.acc;
+  m3 = loop i {
+    initial .acc = m2;
+    while i < m.memoized_funcs.len;
+    fid = m.memoized_funcs[i] else #outOfBounds -> -1;
+    acc' = set_bool_rc1(acc, fid, true);
+  }.acc;
+  m4 = loop i {
+    initial .acc = m3;
+    while i < m.tier_variants.len;
+    acc' = match m.tier_variants[i] {
+      #outOfBounds -> acc,
+      tv -> set_bool_rc1(set_bool_rc1(acc, tv.base_func, true), tv.variant_func, true),
+    };
+  }.acc;
+  loop i {
+    initial .acc = m4;
+    while i < m.intrinsics.len;
+    acc' = match m.intrinsics[i] { #outOfBounds -> acc, tag -> set_bool_rc1(acc, tag.func, true) };
+  }.acc
+}
+
+/// Builds clamped per-function parameter seed and initial dynamic return-card tables.
+build_func_seed_tables(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  param_seeds: [[StaticCard]],
+  external_roots: [bool],
+  strict_seeds: bool,
+) -> ([[StaticCard]], [[StaticCard]]) {
+  nf = m.funcs.len;
+  empty_c: [StaticCard] = [];
+  empty_v: [ValueId] = [];
+  res = loop fi {
+    initial .seeds_out: [[StaticCard]] = [];
+    initial .rets_out: [[StaticCard]] = [];
+    while fi < nf;
+    body = match m.funcs[fi] { #outOfBounds -> -1, fd -> fd.body };
+    pmodes = rc_plan_func_params(rc, fi);
+    params = if body >= 0 && body < m.regions.len {
+      match m.regions[body] { #outOfBounds -> empty_v, r -> r.params }
+    } else { empty_v };
+    rcount = if body >= 0 && body < m.regions.len {
+      match m.regions[body] { #outOfBounds -> 0, r -> r.results.len }
+    } else { 0 };
+    req = if fi < param_seeds.len { param_seeds[fi] else #outOfBounds -> empty_c } else { empty_c };
+    is_ext = get_bool(external_roots, fi, false);
+    clamped = loop idx {
+      initial .row: [StaticCard] = [];
+      while idx < params.len;
+      vid = params[idx] else #outOfBounds -> -1;
+      needs_rc = vid >= 0 && borrow_value_needs_rc(m, vid);
+      mode = pmodes[idx] else #outOfBounds -> #owned;
+      seed_req: #none | #some(StaticCard) = if !strict_seeds && is_ext { #none } else if idx < req.len {
+        #some(req[idx] else #outOfBounds -> #dynamic)
+      } else { #none };
+      row' = row.push(clamp_param_seed(needs_rc, mode, seed_req));
+    }.row;
+    seeds_out' = seeds_out.push(clamped);
+    rets_out' = rets_out.push(fill_cards(rcount, #dynamic));
+  };
+  (res.seeds_out, res.rets_out)
+}
+
+/// Computes effective call-site argument card under [in_par].
+local eff_call_card(c: StaticCard, in_par: bool) -> StaticCard = if !in_par { c } else {
+  match c { #scalar -> #scalar, #borrowed -> #borrowed, _ -> #dynamic }
+};
+
+/// Joins call-site [in_cards] into [observed] at [fid], preserving `RC=1` in-place mutation.
+record_call_site_cards(
+  observed: [OptCallCards],
+  fid: FuncId,
+  in_cards: [StaticCard],
+  in_par: bool,
+) -> [OptCallCards] = if fid < 0 || fid >= observed.len { observed } else {
+  slot = observed[fid] else #outOfBounds -> #none;
+  cleared: [OptCallCards] = observed.set(fid, #none) else #outOfBounds -> [];
+  next_row = match slot {
+    #none -> loop i {
+      initial .acc: [StaticCard] = [];
+      while i < in_cards.len;
+      c = in_cards[i] else #outOfBounds -> #dynamic;
+      acc' = acc.push(eff_call_card(c, in_par));
+    }.acc,
+    #some(prev) -> {
+      n = if prev.len > in_cards.len then prev.len else in_cards.len;
+      loop i {
+        initial .acc = prev;
+        while i < n;
+        acc' = if i < acc.len {
+          if i < in_cards.len {
+            p = acc[i] else #outOfBounds -> #dynamic;
+            c = in_cards[i] else #outOfBounds -> #dynamic;
+            acc.set(i, static_card_join(p, eff_call_card(c, in_par))) else #outOfBounds -> []
+          } else { acc }
+        } else {
+          c = in_cards[i] else #outOfBounds -> #dynamic;
+          acc.push(static_card_join(#dynamic, eff_call_card(c, in_par)))
+        };
+      }.acc
+    },
+  };
+  cleared.set(fid, #some(next_row)) else #outOfBounds -> []
+};
+
+/// Validates a single claimed parameter seed against observed call sites.
+local validate_one_seed(
+  m: ZirModule,
+  fid: FuncId,
+  pi: int,
+  seed: StaticCard,
+  params: [ValueId],
+  pmodes: [OwnershipMode],
+  is_ext: bool,
+  obs: OptCallCards,
+) -> SeedCheck {
+  is_claimed = match seed { #unique -> true, #knownShared -> true, _ -> false };
+  if !is_claimed { #ok } else {
+    vid = params[pi] else #outOfBounds -> -1;
+    needs_rc = vid >= 0 && borrow_value_needs_rc(m, vid);
+    is_bor = match pmodes[pi] else #outOfBounds -> #owned { #borrowed -> true, #owned -> false };
+    if !needs_rc || is_bor {
+      #err(
+        MemoryPlanSeedViolation(
+          func: fid,
+          param_index: pi,
+          claimed: seed,
+          reason: "scalar or Borrowed parameter cannot claim Unique or KnownShared seed",
+        ),
+      )
+    } else if is_ext {
+      #err(
+        MemoryPlanSeedViolation(
+          func: fid,
+          param_index: pi,
+          claimed: seed,
+          reason: "external/exported/entry/memoized/tier function "
+            ++ "cannot claim Unique or KnownShared param seed",
+        ),
+      )
+    } else {
+      match obs {
+        #none -> #err(
+          MemoryPlanSeedViolation(
+            func: fid,
+            param_index: pi,
+            claimed: seed,
+            reason: "function has zero direct call sites to justify non-default param seed",
+          ),
+        ),
+        #some(obs_args) -> {
+          obs_c = obs_args[pi] else #outOfBounds -> #dynamic;
+          if static_card_tag(obs_c) != static_card_tag(seed) {
+            #err(
+              MemoryPlanSeedViolation(
+                func: fid,
+                param_index: pi,
+                claimed: seed,
+                reason: "direct call-site argument cardinality does not satisfy claimed param seed",
+              ),
+            )
+          } else { #ok }
+        },
+      }
+    }
+  }
+}
+
+/// Validates all claimed non-default seeds in [raw_claimed] against [observed].
+validate_observed_seeds(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  external_roots: [bool],
+  raw_claimed: [[StaticCard]],
+  observed: [OptCallCards],
+) -> SeedCheck {
+  empty_v: [ValueId] = [];
+  empty_c: [StaticCard] = [];
+  loop fi {
+    initial .res: SeedCheck = #ok;
+    while fi < m.funcs.len && match res { #ok -> true, #err(_) -> false };
+    res' = if fi >= raw_claimed.len { #ok } else {
+      seeds = raw_claimed[fi] else #outOfBounds -> empty_c;
+      body = match m.funcs[fi] { #outOfBounds -> -1, fd -> fd.body };
+      params = if body >= 0 && body < m.regions.len {
+        match m.regions[body] { #outOfBounds -> empty_v, r -> r.params }
+      } else { empty_v };
+      pmodes = rc_plan_func_params(rc, fi);
+      is_ext = get_bool(external_roots, fi, false);
+      obs = observed[fi] else #outOfBounds -> #none;
+      loop pi {
+        initial .inner: SeedCheck = #ok;
+        while pi < seeds.len && match inner { #ok -> true, #err(_) -> false };
+        seed = seeds[pi] else #outOfBounds -> #dynamic;
+        inner' = validate_one_seed(m, fi, pi, seed, params, pmodes, is_ext, obs);
+      }.inner
+    };
+  }.res
+}

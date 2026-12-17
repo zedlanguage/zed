@@ -1,0 +1,488 @@
+//! Mutually recursive RVSDG region, node, and structured control-flow (`Gamma`, `Theta`, `ElseHandle`,
+//! `Lambda`, `ParFork`) evaluator backing `zir.memory_plan_eval`.
+//!
+//! Mirrors: crates/zed-zir/src/memory_plan_eval.rs Mirrors: crates/zed-zir/src/memory_plan_ctrl.rs
+
+import zir.ir.{Region, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.memory_plan.{
+  NodeElisionPlan,
+  RegionElisionPlan,
+  StaticCard,
+  clamp_param_seed,
+  region_elision_plan_empty,
+  static_card_is_unique,
+  static_card_join,
+};
+
+import zir.memory_plan_ctrl.{
+  collect_region_result_cards,
+  consume_owned_inputs,
+  demote_touched_outer,
+  eval_apply_outputs,
+  eval_const_outputs,
+  eval_load_param_outputs,
+  eval_prim_outputs,
+  set_outputs_dynamic,
+};
+
+import zir.memory_plan_ops.{
+  check_pre_reuse_dismantle,
+  fill_cards,
+  is_linear_cow_mutator,
+  is_outer_in_theta,
+  live_is_provably_unique,
+  live_state_dynamic,
+  live_state_scalar,
+  live_state_unique,
+  snapshot_input_cards,
+  state_from_joined_card,
+  state_from_param_card,
+};
+
+import zir.memory_plan_rc.{Analyzer, apply_rc_ops, define_val, mark_stack_disqualified, rollback};
+
+import zir.rc_borrow_init.{borrow_value_needs_rc};
+
+import zir.rc_model.{ModuleRcPlan, node_rc_ops_empty, rc_plan_node, rc_plan_region};
+
+/// Returns `true` iff [v0] appears in `ins[1..]`.
+local has_dup_tail(ins: [ValueId], v0: ValueId) -> bool = loop i {
+  initial .found = false;
+  while i + 1 < ins.len && !found;
+  v = ins[i + 1] else #outOfBounds -> -1;
+  found' = v == v0;
+}.found;
+
+/// Returns `cards[1..]` for forwarding non-predicate inputs into `Gamma` branches.
+local slice_cards_from_1(cards: [StaticCard]) -> [StaticCard] = loop i {
+  initial .out: [StaticCard] = [];
+  while i + 1 < cards.len;
+  c = cards[i + 1] else #outOfBounds -> #dynamic;
+  out' = out.push(c);
+}.out;
+
+/// Joins [arm_cards] pointwise into [joined] with `RC=1` in-place mutation.
+local join_card_vec(joined: [StaticCard], arm_cards: [StaticCard]) -> [StaticCard] = loop oi {
+  initial .acc = joined;
+  while oi < acc.len;
+  slot = acc[oi] else #outOfBounds -> #dynamic;
+  c = arm_cards[oi] else #outOfBounds -> #dynamic;
+  acc' = acc.set(oi, static_card_join(slot, c)) else #outOfBounds -> [];
+}.acc;
+
+/// Defines all outputs of a branch/else join node from [joined] cards.
+local define_joined_outputs(
+  m: ZirModule,
+  a: Analyzer,
+  outs: [ValueId],
+  joined: [StaticCard],
+  in_par: bool,
+) -> Analyzer = loop oi {
+  initial .cur = a;
+  while oi < outs.len;
+  ov = outs[oi] else #outOfBounds -> -1;
+  cur' = if !borrow_value_needs_rc(m, ov) { define_val(cur, ov, live_state_scalar()) } else {
+    c = joined[oi] else #outOfBounds -> #dynamic;
+    a_def = define_val(cur, ov, state_from_joined_card(c, in_par));
+    mark_stack_disqualified(a_def, ov)
+  };
+}.cur;
+
+/// Evaluates a single RVSDG region [rid] under [param_cards], returning `(analyzer, result_cards)`.
+eval_region(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  a: Analyzer,
+  rid: RegionId,
+  param_cards: [StaticCard],
+  in_par: bool,
+  in_crypto: bool,
+  in_theta: bool,
+) -> (Analyzer, [StaticCard]) {
+  empty_c: [StaticCard] = [];
+  if rid < 0 || rid >= m.regions.len { (a, empty_c) } else {
+    match m.regions[rid] {
+      #outOfBounds -> (a, empty_c),
+      region -> eval_region_body(m, rc, a, rid, region, param_cards, in_par, in_crypto, in_theta),
+    }
+  }
+}
+
+/// Evaluates a resolved [Region] body with entry/node/exit RC ops and result collection.
+local eval_region_body(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  a: Analyzer,
+  rid: RegionId,
+  region: Region,
+  param_cards: [StaticCard],
+  in_par: bool,
+  in_crypto: bool,
+  in_theta: bool,
+) -> (Analyzer, [StaticCard]) = match rc_plan_region(rc, rid) {
+  #none -> (a, fill_cards(region.results.len, #dynamic)),
+  #some(rplan) -> {
+    a1 = loop idx {
+      initial .cur = a;
+      while idx < region.params.len;
+      pvid = region.params[idx] else #outOfBounds -> -1;
+      needs_rc = borrow_value_needs_rc(m, pvid);
+      mode = rplan.param_modes[idx] else #outOfBounds -> #owned;
+      seed_opt: #none | #some(StaticCard) = if idx < param_cards.len {
+        #some(param_cards[idx] else #outOfBounds -> #dynamic)
+      } else { #none };
+      card = clamp_param_seed(needs_rc, mode, seed_opt);
+      a_def = define_val(cur, pvid, state_from_param_card(card, in_par));
+      cur' = if needs_rc then mark_stack_disqualified(a_def, pvid) else a_def;
+    }.cur;
+    en = apply_rc_ops(m, a1, rid, rplan.entry_ops, 0, 0, in_par, in_theta);
+    a2 = loop ni {
+      initial .cur = en.a;
+      while ni < rplan.node_order.len;
+      nid = rplan.node_order[ni] else #outOfBounds -> -1;
+      cur' = eval_node(m, rc, cur, rid, nid, in_par, in_crypto, in_theta);
+    }.cur;
+    ex = apply_rc_ops(m, a2, rid, rplan.exit_ops, 0, 0, in_par, in_theta);
+    re = region_elision_plan_empty() with {
+      unique_entry_drop_mask = en.uniq_mask,
+      shared_entry_drop_mask = en.shared_mask,
+      unique_exit_drop_mask = ex.uniq_mask,
+      shared_exit_drop_mask = ex.shared_mask,
+    };
+    a3 = if rid < ex.a.region_elisions.len {
+      rel = ex.a.region_elisions;
+      empty_re: [RegionElisionPlan] = [];
+      a_tmp = ex.a with { region_elisions = empty_re };
+      a_tmp with { region_elisions = rel.set(rid, re) else #outOfBounds -> [] }
+    } else { ex.a };
+    collect_region_result_cards(m, a3, rid, region.results, in_par, in_theta)
+  },
+};
+
+/// Evaluates a single RVSDG node [nid] inside [rid].
+local eval_node(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  a: Analyzer,
+  rid: RegionId,
+  nid: NodeId,
+  in_par: bool,
+  in_crypto: bool,
+  in_theta: bool,
+) -> Analyzer = if nid < 0 || nid >= m.nodes.len { a } else {
+  match m.nodes[nid] {
+    #outOfBounds -> a,
+    node -> {
+      nops = match rc_plan_node(rc, nid) { #some(np) -> np, #none -> node_rc_ops_empty() };
+      empty_v: [ValueId] = [];
+      ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+      outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+      el0 = check_pre_reuse_dismantle(m, a.live, rid, nid, nops.pre, in_par, in_theta);
+      pre_res = apply_rc_ops(m, a, rid, nops.pre, 0, 0, in_par, in_theta);
+      is_cow = match node.kind { #prim(op) -> is_linear_cow_mutator(op), _ -> false };
+      cow_slot0_unique = !in_par
+        && is_cow
+        && ins.len > 0
+        && {
+          v0 = ins[0] else #outOfBounds -> -1;
+          m0_owned = match nops.input_modes[0] else #outOfBounds -> #borrowed {
+            #owned -> true,
+            #borrowed -> false,
+          };
+          st0 = pre_res.a.live[v0] else #outOfBounds -> live_state_dynamic();
+          !is_outer_in_theta(m, v0, rid, in_theta)
+            && m0_owned
+            && live_is_provably_unique(st0)
+            && !has_dup_tail(ins, v0)
+        };
+      in_cards = snapshot_input_cards(m, pre_res.a.live, rid, ins, nops.input_modes, in_par, in_theta);
+      a1 = consume_owned_inputs(m, pre_res.a, node.kind, ins, nops.input_modes);
+      a2 = eval_node_outputs(
+        m,
+        rc,
+        a1,
+        rid,
+        node.kind,
+        ins,
+        outs,
+        in_cards,
+        cow_slot0_unique,
+        in_par,
+        in_crypto,
+        in_theta,
+      );
+      post_res = apply_rc_ops(m, a2, rid, nops.post, 0, 0, in_par, in_theta);
+      el1 = el0 with {
+        elide_cow_check = cow_slot0_unique,
+        unique_pre_drop_mask = pre_res.uniq_mask,
+        shared_pre_drop_mask = pre_res.shared_mask,
+        unique_post_drop_mask = post_res.uniq_mask,
+        shared_post_drop_mask = post_res.shared_mask,
+      };
+      if nid < post_res.a.node_elisions.len {
+        nel = post_res.a.node_elisions;
+        empty_ne: [NodeElisionPlan] = [];
+        a_tmp = post_res.a with { node_elisions = empty_ne };
+        a_tmp with { node_elisions = nel.set(nid, el1) else #outOfBounds -> [] }
+      } else { post_res.a }
+    },
+  }
+};
+
+/// Dispatches output evaluation by [kind].
+local eval_node_outputs(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  a: Analyzer,
+  rid: RegionId,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+  in_cards: [StaticCard],
+  cow_slot0_unique: bool,
+  in_par: bool,
+  in_crypto: bool,
+  in_theta: bool,
+) -> Analyzer = match kind {
+  #constVal(_) -> eval_const_outputs(m, a, outs),
+  #prim(op) -> eval_prim_outputs(m, a, rid, op, outs, cow_slot0_unique, in_par, in_crypto),
+  #lambda(body, _, _) -> eval_lambda_outputs(m, rc, a, rid, body, outs, in_par, in_crypto),
+  #apply(target) -> eval_apply_outputs(m, a, target, in_cards, outs, in_par),
+  #gamma(branches) -> eval_gamma_outputs(
+    m,
+    rc,
+    a,
+    branches,
+    slice_cards_from_1(in_cards),
+    outs,
+    in_par,
+    in_crypto,
+    in_theta,
+  ),
+  #theta(body) -> eval_theta_outputs(m, rc, a, rid, body, ins, in_cards, outs, in_par, in_crypto),
+  #elseHandle(body, arms, default_arm) -> eval_else_outputs(
+    m,
+    rc,
+    a,
+    body,
+    arms,
+    default_arm,
+    in_cards,
+    outs,
+    in_par,
+    in_crypto,
+    in_theta,
+  ),
+  #parBool(_, _, branches) -> eval_par_outputs(m, rc, a, branches, outs, in_crypto),
+  #parFork(_, _, _, branches) -> eval_par_outputs(m, rc, a, branches, outs, in_crypto),
+  #dagSchedule(_, branches, _) -> eval_par_outputs(m, rc, a, branches, outs, in_crypto),
+  #portCall(_, _) -> set_outputs_dynamic(m, a, outs),
+  #returnNode -> set_outputs_dynamic(m, a, outs),
+  #loadParam(index) -> eval_load_param_outputs(m, a, rid, index, outs),
+};
+
+/// Evaluates a `#lambda` body with dynamic parameter seeds and undo-log rollback.
+local eval_lambda_outputs(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  a: Analyzer,
+  rid: RegionId,
+  body: RegionId,
+  outs: [ValueId],
+  in_par: bool,
+  in_crypto: bool,
+) -> Analyzer {
+  mark = a.undo.len;
+  pcount = if body >= 0 && body < m.regions.len {
+    match m.regions[body] { #outOfBounds -> 0, r -> r.params.len }
+  } else { 0 };
+  (a1, _) = eval_region(m, rc, a, body, fill_cards(pcount, #dynamic), in_par, in_crypto, false);
+  empty_t: [int] = [];
+  (a2, _) = rollback(m, a1, mark, empty_t, body);
+  loop i {
+    initial .cur = a2;
+    while i < outs.len;
+    ov = outs[i] else #outOfBounds -> -1;
+    cur' = if borrow_value_needs_rc(m, ov) {
+      st = if in_par then live_state_dynamic() else live_state_unique(#some(rid), !in_crypto);
+      define_val(cur, ov, st)
+    } else { cur };
+  }.cur
+}
+
+/// Evaluates parallel branches (`ParBool` / `ParFork` / `DagSchedule`) under `in_par = true`.
+local eval_par_outputs(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  a: Analyzer,
+  branches: IdSpan,
+  outs: [ValueId],
+  in_crypto: bool,
+) -> Analyzer {
+  empty_c: [StaticCard] = [];
+  a1 = match zir_region_pool_slice(m, branches) {
+    #none -> a,
+    #some(brs) -> {
+      res = loop i {
+        initial .cur = a;
+        initial .touched: [int] = [];
+        while i < brs.len;
+        br = brs[i] else #outOfBounds -> -1;
+        mark = cur.undo.len;
+        (a_ev, _) = eval_region(m, rc, cur, br, empty_c, true, in_crypto, false);
+        (a_rb, to1) = rollback(m, a_ev, mark, touched, br);
+        cur' = a_rb;
+        touched' = to1;
+      };
+      demote_touched_outer(res.cur, res.touched)
+    },
+  };
+  set_outputs_dynamic(m, a1, outs)
+}
+
+/// Evaluates `Gamma` branches with `O(touched)` undo-log rollback and lattice join.
+local eval_gamma_outputs(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  a: Analyzer,
+  branches: IdSpan,
+  fwd: [StaticCard],
+  outs: [ValueId],
+  in_par: bool,
+  in_crypto: bool,
+  in_theta: bool,
+) -> Analyzer = match zir_region_pool_slice(m, branches) {
+  #none -> set_outputs_dynamic(m, a, outs),
+  #some(brs) -> {
+    res = loop bi {
+      initial .cur = a;
+      initial .joined = fill_cards(outs.len, #scalar);
+      initial .touched: [int] = [];
+      while bi < brs.len;
+      br = brs[bi] else #outOfBounds -> -1;
+      mark = cur.undo.len;
+      (a_ev, bres) = eval_region(m, rc, cur, br, fwd, in_par, in_crypto, in_theta);
+      (a_rb, to1) = rollback(m, a_ev, mark, touched, br);
+      j1 = loop oi {
+        initial .acc = joined;
+        while oi < acc.len;
+        c = bres[oi] else #outOfBounds -> #dynamic;
+        slot = acc[oi] else #outOfBounds -> #dynamic;
+        next_c = if bi == 0 then c else static_card_join(slot, c);
+        acc' = acc.set(oi, next_c) else #outOfBounds -> [];
+      }.acc;
+      cur' = a_rb;
+      joined' = j1;
+      touched' = to1;
+    };
+    a1 = demote_touched_outer(res.cur, res.touched);
+    define_joined_outputs(m, a1, outs, res.joined, in_par)
+  },
+};
+
+/// Evaluates `Theta` via a 2-pass monotone fixed point preserving loop-carried `#unique` accumulators.
+local eval_theta_outputs(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  a: Analyzer,
+  rid: RegionId,
+  body: RegionId,
+  ins: [ValueId],
+  in_cards: [StaticCard],
+  outs: [ValueId],
+  in_par: bool,
+  in_crypto: bool,
+) -> Analyzer {
+  empty_t: [int] = [];
+  mark1 = a.undo.len;
+  (a1, pass1) = eval_region(m, rc, a, body, in_cards, in_par, in_crypto, true);
+  (a2, to1) = rollback(m, a1, mark1, empty_t, body);
+  converged = loop i {
+    initial .acc: [StaticCard] = [];
+    while i < in_cards.len;
+    ic = in_cards[i] else #outOfBounds -> #dynamic;
+    p1 = pass1[1 + i] else #outOfBounds -> #dynamic;
+    acc' = acc.push(static_card_join(ic, p1));
+  }.acc;
+  mark2 = a2.undo.len;
+  (a3, pass2) = eval_region(m, rc, a2, body, converged, in_par, in_crypto, true);
+  (a4, to2) = rollback(m, a3, mark2, to1, body);
+  a5 = demote_touched_outer(a4, to2);
+  def_s = live_state_scalar();
+  loop i {
+    initial .cur = a5;
+    while i < outs.len;
+    ov = outs[i] else #outOfBounds -> -1;
+    cur' = if !borrow_value_needs_rc(m, ov) { define_val(cur, ov, def_s) } else {
+      c0 = converged[i] else #outOfBounds -> #dynamic;
+      p2 = pass2[1 + i] else #outOfBounds -> #dynamic;
+      final_c = static_card_join(c0, p2);
+      init_fresh = i < ins.len
+        && {
+          iv = ins[i] else #outOfBounds -> -1;
+          ist = cur.live[iv] else #outOfBounds -> def_s;
+          ist.fresh_alloc && match ist.origin_region { #some(orid) -> orid == rid, #none -> false }
+        };
+      st = if static_card_is_unique(final_c) && !in_par {
+        live_state_unique(#some(rid), init_fresh && !in_crypto)
+      } else { state_from_joined_card(final_c, in_par) };
+      define_val(cur, ov, st)
+    };
+  }.cur
+}
+
+/// Evaluates `ElseHandle` body, failure arms, and optional default arm with undo-log rollback.
+local eval_else_outputs(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  a: Analyzer,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: #none | #some(RegionId),
+  in_cards: [StaticCard],
+  outs: [ValueId],
+  in_par: bool,
+  in_crypto: bool,
+  in_theta: bool,
+) -> Analyzer {
+  empty_t: [int] = [];
+  empty_c: [StaticCard] = [];
+  mark_b = a.undo.len;
+  (a1, j0) = eval_region(m, rc, a, body, in_cards, in_par, in_crypto, in_theta);
+  (a2, to1) = rollback(m, a1, mark_b, empty_t, body);
+  (a3, j1, to2) = match zir_else_arms(m, arms) {
+    #none -> (a2, j0, to1),
+    #some(earms) -> {
+      r = loop i {
+        initial .cur = a2;
+        initial .j = j0;
+        initial .to = to1;
+        while i < earms.len;
+        hrid = match earms[i] { #outOfBounds -> -1, arm -> arm.handler };
+        mark_h = cur.undo.len;
+        (a_ev, hres) = eval_region(m, rc, cur, hrid, empty_c, in_par, in_crypto, in_theta);
+        (a_rb, to_next) = rollback(m, a_ev, mark_h, to, hrid);
+        cur' = a_rb;
+        j' = join_card_vec(j, hres);
+        to' = to_next;
+      };
+      (r.cur, r.j, r.to)
+    },
+  };
+  (a4, j2, to3) = match default_arm {
+    #none -> (a3, j1, to2),
+    #some(drid) -> {
+      mark_d = a3.undo.len;
+      (a_ev, dres) = eval_region(m, rc, a3, drid, empty_c, in_par, in_crypto, in_theta);
+      (a_rb, to_next) = rollback(m, a_ev, mark_d, to2, drid);
+      (a_rb, join_card_vec(j1, dres), to_next)
+    },
+  };
+  a5 = demote_touched_outer(a4, to3);
+  define_joined_outputs(m, a5, outs, j2, in_par)
+}

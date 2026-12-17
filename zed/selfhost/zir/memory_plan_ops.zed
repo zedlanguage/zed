@@ -1,0 +1,297 @@
+//! Internal live-state lattice, primitive mutator/allocator classifiers, and pre-node elision checks backing
+//! `zir.memory_plan_eval`.
+//!
+//! Mirrors: crates/zed-zir/src/memory_plan_ops.rs
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.memory_plan.{NodeElisionPlan, StaticCard, node_elision_plan_empty, static_card_is_known_shared};
+
+import zir.rc_borrow_init.{borrow_value_needs_rc};
+
+import zir.rc_model.{RcOp};
+
+import zir.rc_plan.{OwnershipMode};
+
+/// Number of bits in a 64-bit Perceus drop elision mask (`64`).
+local DROP_MASK_BITS = 64;
+
+/// Minimum refcount for a statically known-shared heap object (`2`).
+local MIN_SHARED_RC = 2;
+
+/// Internal live per-value refcount abstraction along a region's linear schedule.
+///
+/// ## Fields
+/// - [local_handles]: Number of local owned handles held inside the current region.
+/// - [exact_rc]: Exact runtime refcount when `!escaped` (`0` = unknown).
+/// - [escaped]: `true` once any copy escaped into a container, closure, call, or external alias.
+/// - [card]: Static cardinality summary.
+/// - [fresh_alloc]: `true` if created as a fresh non-escaping candidate in [origin_region].
+/// - [origin_region]: Enclosing function/loop region where a fresh allocation was created.
+/// - [linearly_consumed_locally]: `true` if explicitly consumed via unique drop or unconditional reuse.
+struct LiveState {
+  local_handles: int,
+  exact_rc: int,
+  escaped: bool,
+  card: StaticCard,
+  fresh_alloc: bool,
+  origin_region: #none | #some(RegionId),
+  linearly_consumed_locally: bool,
+}
+
+/// Optional per-function observed call-site argument cardinalities.
+type OptCallCards = #none | #some([StaticCard]);
+
+/// Returns a [LiveState] for an unboxed scalar value.
+live_state_scalar() -> LiveState = LiveState(
+  local_handles: 0,
+  exact_rc: 0,
+  escaped: false,
+  card: #scalar,
+  fresh_alloc: false,
+  origin_region: #none,
+  linearly_consumed_locally: false,
+);
+
+/// Returns a [LiveState] for a borrowed non-owning heap handle.
+live_state_borrowed() -> LiveState = LiveState(
+  local_handles: 0,
+  exact_rc: 0,
+  escaped: true,
+  card: #borrowed,
+  fresh_alloc: false,
+  origin_region: #none,
+  linearly_consumed_locally: false,
+);
+
+/// Returns a [LiveState] for a statically unique (`rc == 1`) heap handle.
+live_state_unique(origin_region: #none | #some(RegionId), fresh_alloc: bool) -> LiveState = LiveState(
+  local_handles: 1,
+  exact_rc: 1,
+  escaped: false,
+  card: #unique,
+  fresh_alloc:,
+  origin_region:,
+  linearly_consumed_locally: false,
+);
+
+/// Returns a [LiveState] for a runtime-polymorphic (`rc >= 1`) heap handle.
+live_state_dynamic() -> LiveState = LiveState(
+  local_handles: 1,
+  exact_rc: 0,
+  escaped: true,
+  card: #dynamic,
+  fresh_alloc: false,
+  origin_region: #none,
+  linearly_consumed_locally: false,
+);
+
+/// Returns a [LiveState] for a statically known-shared (`rc >= 2`) heap handle.
+live_state_known_shared() -> LiveState = LiveState(
+  local_handles: 1,
+  exact_rc: 0,
+  escaped: true,
+  card: #knownShared,
+  fresh_alloc: false,
+  origin_region: #none,
+  linearly_consumed_locally: false,
+);
+
+/// Returns `true` iff [st] is provably single-owner (`!escaped && exact_rc == 1 && local_handles == 1`).
+live_is_provably_unique(st: LiveState) -> bool = !st.escaped && st.exact_rc == 1 && st.local_handles == 1;
+
+/// Returns `true` iff [st] is provably shared (`exact_rc >= 2` or `#knownShared`).
+live_is_provably_shared(st: LiveState) -> bool = st.exact_rc >= MIN_SHARED_RC
+  || static_card_is_known_shared(st.card);
+
+/// Returns `true` iff [st] is a locally tracked, non-escaped, non-immortal shared object (`rc >= 2`).
+live_is_provably_non_immortal_shared(st: LiveState) -> bool = !st.escaped && st.exact_rc >= MIN_SHARED_RC;
+
+/// Returns `true` iff [op] always allocates a fresh heap container/aggregate with `rc == 1`.
+is_fresh_alloc_prim(op: PrimOp) -> bool = match op {
+  #tupleMake -> true,
+  #arrayMake -> true,
+  #recordMake -> true,
+  #mapMake -> true,
+  #setMake -> true,
+  #bytesMake -> true,
+  #seqMake -> true,
+  #arrayConcat -> true,
+  #bytesConcat -> true,
+  #seqConcat -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #setDiff -> true,
+  #mapKeys -> true,
+  #mapValues -> true,
+  #mapImage -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [op] mutates slot 0 in-place when `rc == 1` and returns a fresh `rc == 1` container.
+is_linear_cow_mutator(op: PrimOp) -> bool = match op {
+  #arrayPush -> true,
+  #arraySet -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  #recordWith(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [kind] stores owned element inputs into an escaping aggregate, closure, or call.
+escapes_container_elements(kind: NodeKind) -> bool = match kind {
+  #prim(op) -> match op {
+    #tupleMake -> true,
+    #arrayMake -> true,
+    #recordMake -> true,
+    #mapMake -> true,
+    #setMake -> true,
+    #seqMake -> true,
+    #arrayPush -> true,
+    #arraySet -> true,
+    #mapSet -> true,
+    #setInsert -> true,
+    #recordWith(_) -> true,
+    _ -> false,
+  },
+  #lambda(_, _, _) -> true,
+  #apply(_) -> true,
+  #portCall(_, _) -> true,
+  _ -> false,
+};
+
+/// Converts a region parameter [card] into its entry [LiveState].
+state_from_param_card(card: StaticCard, in_par: bool) -> LiveState = match card {
+  #scalar -> live_state_scalar(),
+  #borrowed -> live_state_borrowed(),
+  #unique -> if !in_par then live_state_unique(#none, false) else live_state_dynamic(),
+  #knownShared -> live_state_known_shared(),
+  #dynamic -> live_state_dynamic(),
+};
+
+/// Converts a joined branch/loop output [card] into a [LiveState].
+state_from_joined_card(card: StaticCard, in_par: bool) -> LiveState = match card {
+  #scalar -> live_state_scalar(),
+  #unique -> if !in_par then live_state_unique(#none, false) else live_state_dynamic(),
+  #knownShared -> live_state_known_shared(),
+  #borrowed -> live_state_dynamic(),
+  #dynamic -> live_state_dynamic(),
+};
+
+/// Returns `true` iff [ops] contains a `#dup(target)` operation.
+has_dup_for(ops: [RcOp], target: ValueId) -> bool = loop i {
+  initial .found = false;
+  while i < ops.len && !found;
+  op = ops[i] else #outOfBounds -> #drop(-1);
+  found' = match op { #dup(v) -> v == target, _ -> false };
+}.found;
+
+/// Returns `true` iff [target] appears in [ins] at any slot other than [slot].
+dup_slot_in(ins: [ValueId], slot: int, target: ValueId) -> bool = loop i {
+  initial .found = false;
+  while i < ins.len && !found;
+  v = ins[i] else #outOfBounds -> -1;
+  found' = i != slot && v == target;
+}.found;
+
+/// Returns `true` iff [vid] is defined outside [rid] while evaluating inside a `Theta` body.
+is_outer_in_theta(m: ZirModule, vid: ValueId, rid: RegionId, in_theta: bool) -> bool = if !in_theta
+  || vid < 0
+  || vid >= m.values.len { false } else {
+  match m.values[vid] { #outOfBounds -> false, vd -> vd.region != rid }
+};
+
+/// Writes [val] at [idx] in [xs] preserving `RC=1` in-place mutation.
+set_bool_rc1(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Creates a length-[n] `[StaticCard]` filled with [v].
+fill_cards(n: int, v: StaticCard) -> [StaticCard] = loop i {
+  initial .out: [StaticCard] = [];
+  while i < n;
+  out' = out.push(v);
+}.out;
+
+/// Counts set bits in a 64-bit integer drop mask [mask].
+bit_popcount(mask: int) -> int = loop i {
+  initial .cnt = 0;
+  while i < DROP_MASK_BITS;
+  cnt' = if bitAnd(mask, shl(1, i)) != 0 then cnt + 1 else cnt;
+}.cnt;
+
+/// Checks `pre` RC ops for unconditional `TryReuse` and `DismantleTake` elisions.
+check_pre_reuse_dismantle(
+  m: ZirModule,
+  live: [LiveState],
+  rid: RegionId,
+  nid: NodeId,
+  pre: [RcOp],
+  in_par: bool,
+  in_theta: bool,
+) -> NodeElisionPlan {
+  el0 = node_elision_plan_empty();
+  if in_par { el0 } else {
+    def_dyn = live_state_dynamic();
+    loop i {
+      initial .el = el0;
+      while i < pre.len;
+      op = pre[i] else #outOfBounds -> #drop(-1);
+      el' = match op {
+        #tryReuse(from, target_node) -> if target_node == nid {
+          st = live[from] else #outOfBounds -> def_dyn;
+          if live_is_provably_unique(st)
+            && !is_outer_in_theta(m, from, rid, in_theta)
+            && !has_dup_for(pre, from) { el with { unconditional_reuse = true } } else { el }
+        } else { el },
+        #dismantleTake(agg, _, _, _) -> {
+          st = live[agg] else #outOfBounds -> def_dyn;
+          if live_is_provably_unique(st)
+            && !is_outer_in_theta(m, agg, rid, in_theta)
+            && !has_dup_for(pre, agg) { el with { unconditional_dismantle = true } } else { el }
+        },
+        _ -> el,
+      };
+    }.el
+  }
+}
+
+/// Snapshots per-slot input [StaticCard] values immediately prior to node execution.
+snapshot_input_cards(
+  m: ZirModule,
+  live: [LiveState],
+  rid: RegionId,
+  ins: [ValueId],
+  modes: [OwnershipMode],
+  in_par: bool,
+  in_theta: bool,
+) -> [StaticCard] {
+  def_dyn = live_state_dynamic();
+  loop idx {
+    initial .out: [StaticCard] = [];
+    while idx < ins.len;
+    v = ins[idx] else #outOfBounds -> -1;
+    mode = modes[idx] else #outOfBounds -> #owned;
+    c: StaticCard = if !borrow_value_needs_rc(m, v) { #scalar } else {
+      match mode {
+        #borrowed -> #borrowed,
+        #owned -> {
+          st = live[v] else #outOfBounds -> def_dyn;
+          if live_is_provably_unique(st)
+            && !in_par
+            && !is_outer_in_theta(m, v, rid, in_theta)
+            && !dup_slot_in(ins, idx, v) { #unique } else if live_is_provably_shared(st) {
+            #knownShared
+          } else { #dynamic }
+        },
+      }
+    };
+    out' = out.push(c);
+  }.out
+}
