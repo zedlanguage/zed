@@ -34,24 +34,9 @@ fn arr2_ty() -> ZirType {
 }
 
 #[test]
-fn empty_and_invalid_modules_are_noops() {
-    let mut empty = ZirModule::default();
-    let rep = propagate_interproc_arr_domains(&mut empty);
-    assert!(!rep.changed());
-
-    let mut invalid = ZirModule {
-        entry: Some(FuncId(77)),
-        ..ZirModule::default()
-    };
-    let rep2 = propagate_interproc_arr_domains_validated(&mut invalid);
-    assert!(!rep2.changed());
-}
-
-#[test]
 fn interproc_depth1_and_depth2_array_ops_refine_domains() -> Res {
     let mut interner = Interner::new();
     let mut b = ModuleBuilder::new();
-
     // Closed-world local helper: takes `[[int]]`, indexes outer + inner via ElseHandle + Gamma.
     let (helper_fid, hroot, hpv) = b.begin_function(
         interner.intern("read_mat"),
@@ -153,7 +138,6 @@ fn interproc_depth1_and_depth2_array_ops_refine_domains() -> Res {
         sp(),
     )?;
     b.set_region_results(hroot, &[e_out[0]])?;
-
     // Local producer returning bounded `[[int]]` built with ArrayMake/Push/Set/Concat + Theta.
     let (prod_fid, proot, ppv) = b.begin_function(
         interner.intern("make_mat"),
@@ -255,7 +239,6 @@ fn interproc_depth1_and_depth2_array_ops_refine_domains() -> Res {
         sp(),
     )?;
     b.set_region_results(proot, &[t_outs[0]])?;
-
     // Entry function calling `make_mat` and `read_mat`.
     let (main_fid, mroot, mpv) = b.begin_function(
         interner.intern("main"),
@@ -279,7 +262,6 @@ fn interproc_depth1_and_depth2_array_ops_refine_domains() -> Res {
         sp(),
     )?;
     b.set_region_results(mroot, &[res[0]])?;
-
     let mut m = b.finish();
     let rep = propagate_interproc_arr_domains_validated(&mut m);
     assert!(rep.changed());
@@ -294,7 +276,6 @@ fn interproc_depth1_and_depth2_array_ops_refine_domains() -> Res {
 fn cryptosafe_and_unbounded_and_overflow_are_not_refined() -> Res {
     let mut interner = Interner::new();
     let mut b = ModuleBuilder::new();
-
     // 1. Cryptosafe function with nested Gamma, Theta, ElseHandle must be completely skipped.
     let (cfid, croot, cpv) = b.begin_function(
         interner.intern("secret"),
@@ -377,7 +358,6 @@ fn cryptosafe_and_unbounded_and_overflow_are_not_refined() -> Res {
         sp(),
     )?;
     b.set_region_results(croot, &[ce_out[0]])?;
-
     // 2. Entry function with: (a) i128 overflow element, (b) already-bounded get, (c) impure get,
     //    (d) unknown-backedge theta widening, (e) multi-call-site local fn with one unknown arg.
     let (lfid, lroot, lpv) = b.begin_function(
@@ -395,7 +375,6 @@ fn cryptosafe_and_unbounded_and_overflow_are_not_refined() -> Res {
         sp(),
     )?;
     b.set_region_results(lroot, &[lget])?;
-
     let (mfid, mroot, mpv) = b.begin_function(
         interner.intern("main"),
         &[
@@ -494,7 +473,6 @@ fn cryptosafe_and_unbounded_and_overflow_are_not_refined() -> Res {
         sp(),
     )?;
     b.set_region_results(mroot, &[sum])?;
-
     let mut m = b.finish();
     let rep = propagate_interproc_arr_domains_validated(&mut m);
     assert!(!rep.changed());
@@ -505,309 +483,5 @@ fn cryptosafe_and_unbounded_and_overflow_are_not_refined() -> Res {
             .and_then(|f| f.domain.as_ref())
             .is_none()
     );
-    Ok(())
-}
-
-#[test]
-fn load_param_direct_arr2_get_and_non_int_array_ops_covered() -> Res {
-    let mut interner = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let str_arr_ty = ZirType::Array(Box::new(ZirType::Str));
-
-    // Local helper using explicit LoadParam, direct arr1 ArrayGet on [[int]], and Str-array ops.
-    let (hfid, hroot, _hpv) = b.begin_function(
-        interner.intern("load_helper"),
-        &[
-            p(EdgeFact::typed(arr2_ty())),
-            p(EdgeFact::typed(str_arr_ty.clone())),
-        ],
-        false,
-        sp(),
-    )?;
-    let (_, lp_mat) = b.emit_load_param(hroot, 0, EdgeFact::typed(arr2_ty()), sp())?;
-    let (_, lp_sarr) = b.emit_load_param(hroot, 1, EdgeFact::typed(str_arr_ty.clone()), sp())?;
-    let (_, z0) = b.emit_const(hroot, ConstVal::Int(Int::from(0)), iv(0, 0), sp())?;
-    // Direct (non-Union) ArrayGet on [[int]] -> [int].
-    let (_, row_direct) = b.emit_prim(
-        hroot,
-        PrimOp::ArrayGet,
-        &[lp_mat, z0],
-        EdgeFact::typed(arr1_ty()),
-        sp(),
-    )?;
-    // ArraySet on [[int]].
-    let (_, mat_set) = b.emit_prim(
-        hroot,
-        PrimOp::ArraySet,
-        &[lp_mat, z0, row_direct],
-        EdgeFact::typed(arr2_ty()),
-        sp(),
-    )?;
-    let (_, row2) = b.emit_prim(
-        hroot,
-        PrimOp::ArrayGet,
-        &[mat_set, z0],
-        EdgeFact::typed(arr1_ty()),
-        sp(),
-    )?;
-    let (_, elem) = b.emit_prim(
-        hroot,
-        PrimOp::ArrayGet,
-        &[row2, z0],
-        EdgeFact::typed(ZirType::Int),
-        sp(),
-    )?;
-    // Non-int Str array ops (ArrayGet, ArrayPush, ArrayConcat) exercise non-int branches cleanly.
-    let (_, s_el) = b.emit_prim(
-        hroot,
-        PrimOp::ArrayGet,
-        &[lp_sarr, z0],
-        EdgeFact::typed(ZirType::Str),
-        sp(),
-    )?;
-    let (_, s_push) = b.emit_prim(
-        hroot,
-        PrimOp::ArrayPush,
-        &[lp_sarr, s_el],
-        EdgeFact::typed(str_arr_ty.clone()),
-        sp(),
-    )?;
-    let (_, _s_cat) = b.emit_prim(
-        hroot,
-        PrimOp::ArrayConcat,
-        &[lp_sarr, s_push],
-        EdgeFact::typed(str_arr_ty.clone()),
-        sp(),
-    )?;
-    b.set_region_results(hroot, &[elem])?;
-
-    let (mfid, mroot, mpv) = b.begin_function(
-        interner.intern("main"),
-        &[p(EdgeFact::typed(str_arr_ty))],
-        true,
-        sp(),
-    )?;
-    b.set_entry(mfid);
-    let (_, c42) = b.emit_const(mroot, ConstVal::Int(Int::from(42)), iv(42, 42), sp())?;
-    let (_, row) = b.emit_prim(
-        mroot,
-        PrimOp::ArrayMake,
-        &[c42],
-        EdgeFact::typed(arr1_ty()),
-        sp(),
-    )?;
-    let (_, mat) = b.emit_prim(
-        mroot,
-        PrimOp::ArrayMake,
-        &[row],
-        EdgeFact::typed(arr2_ty()),
-        sp(),
-    )?;
-    let (_, res) = b.emit_apply(
-        mroot,
-        ApplyTarget::Direct(hfid),
-        &[mat, mpv[0]],
-        &[EdgeFact::typed(ZirType::Int)],
-        sp(),
-    )?;
-    b.set_region_results(mroot, &[res[0]])?;
-
-    let mut m = b.finish();
-    let rep = propagate_interproc_arr_domains_validated(&mut m);
-    assert!(rep.changed());
-    assert!(
-        m.edge_fact(elem)
-            .and_then(|f| f.domain.as_ref())
-            .is_some_and(domain_fits_i64)
-    );
-    Ok(())
-}
-
-#[test]
-fn theta_widening_clears_stale_array_get_domain() -> Res {
-    let mut interner = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let (fid, root, pv) = b.begin_function(
-        interner.intern("widen_body_get"),
-        &[
-            p(EdgeFact::typed(ZirType::Int)),
-            p(EdgeFact::typed(ZirType::Bool)),
-        ],
-        true,
-        sp(),
-    )?;
-    b.set_entry(fid);
-    let (_, c0) = b.emit_const(root, ConstVal::Int(Int::from(0)), iv(0, 0), sp())?;
-    let (_, init_a) = b.emit_prim(
-        root,
-        PrimOp::ArrayMake,
-        &[c0],
-        EdgeFact::typed(arr1_ty()),
-        sp(),
-    )?;
-    let (tb, tbp) = b.create_region(
-        RegionKind::ThetaBody,
-        &[
-            p(EdgeFact::typed(arr1_ty())),
-            p(EdgeFact::typed(ZirType::Int)),
-            p(EdgeFact::typed(ZirType::Bool)),
-        ],
-    )?;
-    let (_, body_get) = b.emit_prim(
-        tb,
-        PrimOp::ArrayGet,
-        &[tbp[0], c0],
-        EdgeFact::typed(ZirType::Int),
-        sp(),
-    )?;
-    let (_, next_v) = b.emit_prim(
-        tb,
-        PrimOp::Add,
-        &[body_get, tbp[1]],
-        EdgeFact::typed(ZirType::Int),
-        sp(),
-    )?;
-    let (_, next_a) = b.emit_prim(
-        tb,
-        PrimOp::ArraySet,
-        &[tbp[0], c0, next_v],
-        EdgeFact::typed(arr1_ty()),
-        sp(),
-    )?;
-    b.set_region_results(tb, &[tbp[2], next_a, tbp[1], tbp[2]])?;
-    let (_, touts) = b.emit_theta(
-        root,
-        tb,
-        &[init_a, pv[0], pv[1]],
-        &[
-            EdgeFact::typed(arr1_ty()),
-            EdgeFact::typed(ZirType::Int),
-            EdgeFact::typed(ZirType::Bool),
-        ],
-        sp(),
-    )?;
-    let (_, out_get) = b.emit_prim(
-        root,
-        PrimOp::ArrayGet,
-        &[touts[0], c0],
-        EdgeFact::typed(ZirType::Int),
-        sp(),
-    )?;
-    b.set_region_results(root, &[out_get])?;
-    let mut m = b.finish();
-    let rep = propagate_interproc_arr_domains_validated(&mut m);
-    assert!(!rep.changed());
-    assert!(
-        m.edge_fact(body_get)
-            .and_then(|f| f.domain.as_ref())
-            .is_none()
-    );
-    assert!(
-        m.edge_fact(out_get)
-            .and_then(|f| f.domain.as_ref())
-            .is_none()
-    );
-    Ok(())
-}
-
-#[test]
-fn theta_non_convergent_widens_to_top() -> Res {
-    let mut interner = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let (fid, root, pv) = b.begin_function(
-        interner.intern("rot6"),
-        &[p(EdgeFact::typed(ZirType::Bool))],
-        true,
-        sp(),
-    )?;
-    b.set_entry(fid);
-    let mut arrs = Vec::new();
-    for i in 0..6i64 {
-        let (_, ci) = b.emit_const(root, ConstVal::Int(Int::from(i)), iv(i, i), sp())?;
-        let (_, ai) = b.emit_prim(
-            root,
-            PrimOp::ArrayMake,
-            &[ci],
-            EdgeFact::typed(arr1_ty()),
-            sp(),
-        )?;
-        arrs.push(ai);
-    }
-    let mut tps = vec![p(EdgeFact::typed(arr1_ty())); 6];
-    tps.push(p(EdgeFact::typed(ZirType::Bool)));
-    let (tb, tbp) = b.create_region(RegionKind::ThetaBody, &tps)?;
-    // Rotate 6 slots: takes 5 iterations to propagate slot 5 -> slot 0, exceeding MAX_THETA_ITERS=4.
-    b.set_region_results(
-        tb,
-        &[
-            tbp[6], tbp[1], tbp[2], tbp[3], tbp[4], tbp[5], tbp[0], tbp[6],
-        ],
-    )?;
-    let mut tins = arrs;
-    tins.push(pv[0]);
-    let mut tout_f = vec![EdgeFact::typed(arr1_ty()); 6];
-    tout_f.push(EdgeFact::typed(ZirType::Bool));
-    let (_, touts) = b.emit_theta(root, tb, &tins, &tout_f, sp())?;
-    let (_, c0) = b.emit_const(root, ConstVal::Int(Int::from(0)), iv(0, 0), sp())?;
-    let (_, g0) = b.emit_prim(
-        root,
-        PrimOp::ArrayGet,
-        &[touts[0], c0],
-        EdgeFact::typed(ZirType::Int),
-        sp(),
-    )?;
-    b.set_region_results(root, &[g0])?;
-    let mut m = b.finish();
-    let rep = propagate_interproc_arr_domains_validated(&mut m);
-    assert!(!rep.changed());
-    assert!(m.edge_fact(g0).and_then(|f| f.domain.as_ref()).is_none());
-    Ok(())
-}
-
-#[test]
-fn malformed_ir_defensive_paths_are_safe() -> Res {
-    let mut interner = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let (fid, root, pv) = b.begin_function(
-        interner.intern("def"),
-        &[p(EdgeFact::typed(ZirType::Bool))],
-        true,
-        sp(),
-    )?;
-    b.set_entry(fid);
-    let (_, c0) = b.emit_const(root, ConstVal::Int(Int::from(0)), iv(0, 0), sp())?;
-    let (p_nid, _) = b.emit_prim(
-        root,
-        PrimOp::ArrayGet,
-        &[c0],
-        EdgeFact::typed(ZirType::Int),
-        sp(),
-    )?;
-    let (g_nid, _) = b.emit_gamma(root, pv[0], &[], &[], &[], sp())?;
-    let (tb, _tbp) =
-        b.create_region(RegionKind::ThetaBody, &[p(EdgeFact::typed(ZirType::Bool))])?;
-    b.set_region_results(tb, &[])?;
-    let (t_nid, _) = b.emit_theta(root, tb, &[pv[0]], &[EdgeFact::typed(ZirType::Bool)], sp())?;
-    let (t_bad, _) = b.emit_theta(root, tb, &[pv[0]], &[EdgeFact::typed(ZirType::Bool)], sp())?;
-    b.set_region_results(root, &[c0])?;
-    let mut m = b.finish();
-    // Corrupt spans/IDs to exercise defensive early-returns without panicking.
-    m.nodes.get_mut(p_nid).expect("p").outputs = zed_zir::IdSpan::new(0, 0);
-    m.nodes.get_mut(t_bad).expect("t").kind = zed_zir::NodeKind::Theta {
-        body: zed_zir::RegionId(999),
-    };
-    let _ = g_nid;
-    let _ = t_nid;
-    m.regions
-        .get_mut(root)
-        .expect("root")
-        .nodes
-        .push(zed_zir::NodeId(999));
-    // Also add a second function with dangling body region.
-    let mut bad_fn = *m.funcs.get(fid).expect("fn");
-    bad_fn.body = zed_zir::RegionId(998);
-    m.funcs.push(bad_fn);
-    let rep = propagate_interproc_arr_domains(&mut m);
-    assert!(!rep.changed());
     Ok(())
 }

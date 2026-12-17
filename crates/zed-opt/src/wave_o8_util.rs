@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
 use zed_zir::{
     DomainSummary, EdgeFact, IdSpan, NodeKind, PrimOp, RegionId, ValueDef, ValueId, ValueOrigin,
@@ -79,6 +80,63 @@ pub(crate) fn push_child_regions(
         | NodeKind::PortCall { .. }
         | NodeKind::LoadParam { .. }
         | NodeKind::Return => {}
+    }
+}
+
+/// Collects all [`ValueId`]s used as a node input or region result in `root`'s subtree (`O(N)`).
+pub(crate) fn collect_used_values_in_region_tree(
+    module: &ZirModule,
+    root: RegionId,
+) -> FastHashSet<ValueId> {
+    let mut used = FastHashSet::default();
+    let mut stack = vec![(root, false)];
+    while let Some((rid, _)) = stack.pop() {
+        for reg in module.regions.get(rid).as_slice() {
+            used.extend(reg.results.iter().copied());
+            for &nid in &reg.nodes {
+                used.extend(module.node_inputs(nid).unwrap_or(&[]).iter().copied());
+                for node in module.nodes.get(nid).as_slice() {
+                    push_child_regions(module, node.kind, false, &mut stack);
+                }
+            }
+        }
+    }
+    used
+}
+
+/// Rewrites every use of keys in `repl` to their mapped values in `root`'s subtree (`O(N)`).
+pub(crate) fn rewrite_uses_map_in_region_tree(
+    module: &mut ZirModule,
+    root: RegionId,
+    repl: &FastHashMap<ValueId, ValueId>,
+) {
+    let mut stack = vec![(root, false)];
+    while let Some((rid, _)) = stack.pop() {
+        let mut nodes = Vec::new();
+        for r in module.regions.get_mut(rid).as_mut_slice() {
+            for rv in &mut r.results {
+                if let Some(&to) = repl.get(rv) {
+                    *rv = to;
+                }
+            }
+            nodes = r.nodes.clone();
+        }
+        for nid in nodes {
+            for &node in module.nodes.get(nid).as_slice() {
+                for range in node
+                    .inputs
+                    .checked_range(module.value_pool.len())
+                    .as_slice()
+                {
+                    for slot in &mut module.value_pool[range.clone()] {
+                        if let Some(&to) = repl.get(slot) {
+                            *slot = to;
+                        }
+                    }
+                }
+                push_child_regions(module, node.kind, false, &mut stack);
+            }
+        }
     }
 }
 

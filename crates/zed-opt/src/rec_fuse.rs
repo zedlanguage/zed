@@ -4,11 +4,11 @@
 //! `design/05-03 §4.3 & §7`).
 
 #[path = "rec_fuse_analyze.rs"]
-mod analyze;
+pub(crate) mod analyze;
 #[path = "rec_fuse_analyze_effects.rs"]
-mod analyze_effects;
+pub(crate) mod analyze_effects;
 #[path = "rec_fuse_analyze_rec.rs"]
-mod analyze_rec;
+pub(crate) mod analyze_rec;
 #[path = "rec_fuse_analyze_reindex.rs"]
 mod analyze_reindex;
 #[path = "rec_fuse_analyze_stream.rs"]

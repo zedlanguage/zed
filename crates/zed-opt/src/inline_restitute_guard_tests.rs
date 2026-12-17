@@ -450,3 +450,50 @@ fn shape1_shape2_and_all_four_criteria_positive_and_negative_branches() -> TRes 
     validate_module(&m_leaf)?;
     Ok(())
 }
+
+#[test]
+fn rec_fuse_analyze_rec_trmc_pure_and_stage2_rejects() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::rec_fuse::analyze::AnalyzeIdx;
+    use crate::rec_fuse::analyze_rec::{detect_trmc_list, detect_trmc_stage2};
+    use zed_intern::SymId;
+    use zed_span::Span;
+    use zed_zir::{
+        ApplyTarget as AT, ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind as RK,
+        ZirType,
+    };
+    let (fi, fb, fa, s) = (
+        EdgeFact::typed(ZirType::Int),
+        EdgeFact::typed(ZirType::Bool),
+        EdgeFact::typed(ZirType::Atom(Some(SymId(9)))),
+        Span::synthetic(),
+    );
+    let ps = || ParamSpec::new(fi.clone());
+    for extra in [false, true] {
+        let mut b = ModuleBuilder::new();
+        let (f, r, p) = b.begin_function(SymId(21), &[ps(), ps()], true, s)?;
+        let (_, nc) = b.emit_const(r, ConstVal::Atom(SymId(9)), fa.clone(), s)?;
+        let (_, eq) = b.emit_prim(r, PrimOp::Eq, &[p[0], nc], fb.clone(), s)?;
+        let rp = if extra { vec![ps()] } else { vec![] };
+        let (eb, _) = b.create_region(RK::GammaBranch, &rp)?;
+        let (_, bc) = b.emit_const(eb, ConstVal::Atom(SymId(9)), fa.clone(), s)?;
+        b.set_region_results(eb, &[bc])?;
+        let (rb, _) = b.create_region(RK::GammaBranch, &rp)?;
+        let (_, rc) = b.emit_apply(
+            rb,
+            AT::Direct(f),
+            &[p[0], p[1]],
+            std::slice::from_ref(&fi),
+            s,
+        )?;
+        let (_, tm) = b.emit_prim(rb, PrimOp::TupleMake, &[p[0], rc[0]], fi.clone(), s)?;
+        b.set_region_results(rb, &[tm])?;
+        let fwds = if extra { vec![p[1]] } else { vec![] };
+        let (_, g) = b.emit_gamma(r, eq, &fwds, &[rb, eb], std::slice::from_ref(&fi), s)?;
+        b.set_region_results(r, &[g[0]])?;
+        let m = b.finish();
+        let idx = AnalyzeIdx::build(&m)?;
+        let trmc = detect_trmc_list(&m, &idx, f).expect("pure trmc detected");
+        assert!(detect_trmc_stage2(&m, &idx, trmc).is_none());
+    }
+    Ok(())
+}

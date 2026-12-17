@@ -1,18 +1,13 @@
 //! General loop-result and branch-result `RecordMake` / `RecordGet` Scalar
 //! Replacement of Aggregates (SROA) pass (`O(V + E)` per bounded pass).
 //!
-//! Performs two 100% general, semantics-preserving ZIR rewrites (skipping
-//! `@cryptosafe` regions):
-//! 1. **Direct `RecordMake` SROA**: folds `RecordGet(k, RecordMake(..))`
-//!    directly to the field value and neutralizes dead `RecordMake` nodes.
-//! 2. **`Gamma`-result `RecordMake` scalarization**: rewrites pure 1-output
-//!    `Gamma` joins returning fresh single-use `RecordMake`s consumed only by
-//!    `RecordGet` into `k`-output `Gamma` joins (`1..=MAX_RECORD_SROA_FIELDS`).
+//! Performs direct `RecordMake`/`RecordGet` SROA and `Gamma`-result record
+//! scalarization (`1..=MAX_RECORD_SROA_FIELDS`), skipping `@cryptosafe` regions.
 
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_zir::{
@@ -25,7 +20,7 @@ use crate::int_interval_prop::{prim_int_bounds, zir_int_closed_i128};
 use crate::theta_unpack_state::extract_const_atom;
 use crate::wave_o8_util::{
     alloc_value, compute_region_preorder_and_crypto, push_child_regions, push_value_pool,
-    rewrite_uses_in_region_tree,
+    rewrite_uses_in_region_tree, rewrite_uses_map_in_region_tree,
 };
 
 /// Maximum number of live projected record fields scalarized across a `Gamma`.
@@ -88,30 +83,17 @@ pub fn sroa_loop_records_validated(module: &mut ZirModule) -> LoopRecordSroaRepo
             if in_crypto[rid.index()] {
                 continue;
             }
+            sroa_direct_record_makes_in_region(module, rid, &in_crypto, &mut unit_cid, &mut report);
             let nodes = module
                 .regions
                 .get(rid)
                 .map_or_else(Vec::new, |r| r.nodes.clone());
             for nid in nodes {
-                match module.nodes.get(nid).map(|n| n.kind) {
-                    Some(NodeKind::Prim(PrimOp::RecordMake)) => try_sroa_direct_record_make(
-                        module,
-                        rid,
-                        nid,
-                        &in_crypto,
-                        &mut unit_cid,
-                        &mut report,
-                    ),
-                    Some(NodeKind::Gamma { branches }) => {
-                        if let Some(plan) =
-                            analyze_gamma_record(module, rid, nid, branches, &in_crypto)
-                        {
-                            let cid =
-                                *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
-                            apply_gamma_record_sroa(module, rid, plan, cid, &mut report);
-                        }
-                    }
-                    _ => {}
+                if let Some(NodeKind::Gamma { branches }) = module.nodes.get(nid).map(|n| n.kind)
+                    && let Some(plan) = analyze_gamma_record(module, rid, nid, branches, &in_crypto)
+                {
+                    let cid = *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
+                    apply_gamma_record_sroa(module, rid, plan, cid, &mut report);
                 }
             }
         }
@@ -141,7 +123,7 @@ fn val_repr(module: &ZirModule, vid: ValueId) -> ValueRepr {
 
 fn parse_record_make_fields(module: &ZirModule, make_nid: NodeId) -> Option<Vec<(SymId, ValueId)>> {
     let ins = module.node_inputs(make_nid)?;
-    if ins.len() % 2 != 0 {
+    if !ins.len().is_multiple_of(2) {
         return None;
     }
     let mut fields = Vec::with_capacity(ins.len() / 2);
@@ -160,64 +142,110 @@ fn lookup_field(fields: &[(SymId, ValueId)], sym: SymId) -> Option<ValueId> {
     fields.iter().find(|&&(k, _)| k == sym).map(|&(_, v)| v)
 }
 
-fn try_sroa_direct_record_make(
-    module: &mut ZirModule,
+type DirectMakeMap = FastHashMap<ValueId, (NodeId, Vec<(SymId, ValueId)>)>;
+
+fn scan_direct_record_uses(
+    module: &ZirModule,
     parent_rid: RegionId,
-    make_nid: NodeId,
     in_crypto: &[bool],
-    unit_cid: &mut Option<ConstId>,
-    report: &mut LoopRecordSroaReport,
-) {
-    let (Some(&[rec_val]), Some(fields)) = (
-        module.node_outputs(make_nid),
-        parse_record_make_fields(module, make_nid),
-    ) else {
-        return;
-    };
-    let (mut foldable, mut has_other_use) = (Vec::new(), false);
+    makes: &DirectMakeMap,
+) -> (Vec<(NodeId, ValueId, ValueId)>, FastHashSet<ValueId>) {
+    let mut foldable = Vec::new();
+    let mut escaping = FastHashSet::default();
     let mut stack = vec![(parent_rid, false)];
     while let Some((rid, _)) = stack.pop() {
         let Some(reg) = module.regions.get(rid) else {
             continue;
         };
-        has_other_use |= reg.results.contains(&rec_val);
+        for &rv in &reg.results {
+            if makes.contains_key(&rv) {
+                escaping.insert(rv);
+            }
+        }
         for &nid in &reg.nodes {
             let Some(node) = module.nodes.get(nid) else {
                 continue;
             };
             let ins = module.node_inputs(nid).unwrap_or(&[]);
-            if ins.contains(&rec_val) {
-                if !in_crypto[rid.index()]
-                    && ins == [rec_val]
-                    && let NodeKind::Prim(PrimOp::RecordGet(sym)) = node.kind
-                    && let Some(&[out_vid]) = module.node_outputs(nid)
-                    && let Some(field_val) = lookup_field(&fields, sym)
-                    && !repr_conflict(val_repr(module, field_val), val_repr(module, out_vid))
-                {
-                    foldable.push((rid, nid, out_vid, field_val));
-                } else {
-                    has_other_use = true;
+            if !in_crypto[rid.index()]
+                && let &[rec_val] = ins
+                && let Some((_, fields)) = makes.get(&rec_val)
+                && let NodeKind::Prim(PrimOp::RecordGet(sym)) = node.kind
+                && let Some(&[out_vid]) = module.node_outputs(nid)
+                && let Some(field_val) = lookup_field(fields, sym)
+                && !repr_conflict(val_repr(module, field_val), val_repr(module, out_vid))
+            {
+                foldable.push((nid, out_vid, field_val));
+            } else {
+                for &v in ins {
+                    if makes.contains_key(&v) {
+                        escaping.insert(v);
+                    }
                 }
             }
             push_child_regions(module, node.kind, false, &mut stack);
         }
     }
-    if foldable.is_empty() && has_other_use {
-        return;
+    (foldable, escaping)
+}
+
+fn sroa_direct_record_makes_in_region(
+    module: &mut ZirModule,
+    parent_rid: RegionId,
+    in_crypto: &[bool],
+    unit_cid: &mut Option<ConstId>,
+    report: &mut LoopRecordSroaReport,
+) {
+    let mut makes: DirectMakeMap = FastHashMap::default();
+    let mut make_order = Vec::new();
+    let nodes = module
+        .regions
+        .get(parent_rid)
+        .map_or_else(Vec::new, |r| r.nodes.clone());
+    for nid in nodes {
+        if module.nodes.get(nid).map(|n| n.kind) == Some(NodeKind::Prim(PrimOp::RecordMake))
+            && let Some(&[rec_val]) = module.node_outputs(nid)
+            && let Some(fields) = parse_record_make_fields(module, nid)
+        {
+            makes.insert(rec_val, (nid, fields));
+            make_order.push((nid, rec_val));
+        }
     }
-    let cid = *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
-    for (rid, nid, out_vid, field_val) in foldable {
+    let (foldable, escaping) = if makes.is_empty() {
+        return;
+    } else {
+        scan_direct_record_uses(module, parent_rid, in_crypto, &makes)
+    };
+    let mut repl: FastHashMap<ValueId, ValueId> = FastHashMap::default();
+    for (nid, out_vid, field_val) in foldable {
+        let cid = *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
         neutralize_dead_node(module, nid, cid);
-        rewrite_uses_in_region_tree(module, rid, out_vid, field_val);
+        repl.insert(out_vid, field_val);
         report.record_gets_folded += 1;
     }
-    if !has_other_use {
-        neutralize_dead_node(module, make_nid, cid);
-        report.record_makes_eliminated += 1;
+    if !repl.is_empty() {
+        let flat: FastHashMap<ValueId, ValueId> = repl
+            .keys()
+            .map(|&k| {
+                let mut c = k;
+                while let Some(&nv) = repl.get(&c) {
+                    c = nv;
+                }
+                (k, c)
+            })
+            .collect();
+        rewrite_uses_map_in_region_tree(module, parent_rid, &flat);
+    }
+    for (make_nid, rec_val) in make_order {
+        if !escaping.contains(&rec_val) {
+            let cid = *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
+            neutralize_dead_node(module, make_nid, cid);
+            report.record_makes_eliminated += 1;
+        }
     }
 }
 
-fn count_uses_in_subtree(module: &ZirModule, root: RegionId, needle: ValueId) -> usize {
+pub(crate) fn count_uses_in_subtree(module: &ZirModule, root: RegionId, needle: ValueId) -> usize {
     let (mut count, mut stack) = (0usize, vec![(root, false)]);
     while let Some((rid, _)) = stack.pop() {
         if let Some(reg) = module.regions.get(rid) {

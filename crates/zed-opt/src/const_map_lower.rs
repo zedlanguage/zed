@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
+use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_zir::{
@@ -172,13 +173,18 @@ pub(crate) fn extract_map_make_entries(module: &ZirModule, nid: NodeId) -> Optio
     if !inputs.len().is_multiple_of(2) {
         return None;
     }
-    let mut entries: ConstMapEntries = Vec::with_capacity(inputs.len() / 2);
+    let cap = inputs.len() / 2;
+    let mut entries: ConstMapEntries = Vec::with_capacity(cap);
+    let mut seen: FastHashMap<ConstKey, usize> =
+        FastHashMap::with_capacity_and_hasher(cap, Default::default());
     for pair in inputs.as_chunks::<2>().0 {
         let key = value_const_key(module, pair[0])?;
         let val_cid = value_const_id(module, pair[1])?;
-        if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
-            *existing = val_cid;
+        if let Some(&idx) = seen.get(&key) {
+            entries[idx].1 = val_cid;
         } else {
+            let idx = entries.len();
+            seen.insert(key.clone(), idx);
             entries.push((key, val_cid));
         }
     }

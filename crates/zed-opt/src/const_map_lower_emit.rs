@@ -15,9 +15,9 @@ use zed_zir::{
 use crate::const_map_lower::{
     ConstMapLowerReport, extract_map_make_entries, replace_node_with_const,
 };
-use crate::wave_o8_util::{alloc_value, push_value_pool, value_used_in_region_tree};
+use crate::wave_o8_util::{alloc_value, collect_used_values_in_region_tree, push_value_pool};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ConstKey {
     Int(Int),
     Bool(bool),
@@ -225,39 +225,21 @@ pub(crate) fn lower_to_gamma_chain(
         let (pred_nids, cond_vid) = emit_key_pred(module, cur_rid, cur_key_vid, key, span);
         let fwd_fact = (!is_last).then_some(&key_fact);
         let then_rid = make_const_branch_region(module, fwd_fact, *val_cid, out_fact, span);
-
-        let (else_rid, next_key_vid) = if is_last {
-            let er = make_const_branch_region(module, None, default_cid, out_fact, span);
-            (er, cur_key_vid)
-        } else {
-            let er = module.regions.push(Region {
-                kind: RegionKind::GammaBranch,
-                params: Vec::new(),
-                nodes: Vec::new(),
-                results: Vec::new(),
-            });
-            let nk = alloc_value(
-                module,
-                er,
-                ValueOrigin::RegionParam {
-                    region: er,
-                    index: 0,
-                },
-                key_fact.clone(),
-            );
-            if let Some(reg) = module.regions.get_mut(er) {
-                reg.params.push(nk);
-            }
-            (er, nk)
-        };
-
+        let (else_rid, next_key_vid) = make_else_branch_region(
+            module,
+            is_last,
+            default_cid,
+            &key_fact,
+            out_fact,
+            cur_key_vid,
+            span,
+        );
         let branches = push_region_pool(module, &[else_rid, then_rid]);
         let g_inputs = if is_last {
             push_value_pool(module, &[cond_vid])
         } else {
             push_value_pool(module, &[cond_vid, cur_key_vid])
         };
-
         if idx == 0 {
             root_prefix_nodes.extend(pred_nids);
             if let Some(node) = module.nodes.get_mut(root_nid) {
@@ -265,36 +247,83 @@ pub(crate) fn lower_to_gamma_chain(
                 node.inputs = g_inputs;
             }
         } else {
-            let g_nid_est = NodeId(u32::try_from(module.nodes.len()).unwrap_or(u32::MAX));
-            let g_out = alloc_value(
-                module,
-                cur_rid,
-                ValueOrigin::NodeOutput {
-                    node: g_nid_est,
-                    index: 0,
-                },
-                out_fact.clone(),
+            emit_nested_gamma(
+                module, cur_rid, pred_nids, branches, g_inputs, out_fact, span,
             );
-            let g_outputs = push_value_pool(module, &[g_out]);
-            let g_nid = push_node_with_span(
-                module,
-                Node {
-                    region: cur_rid,
-                    kind: NodeKind::Gamma { branches },
-                    inputs: g_inputs,
-                    outputs: g_outputs,
-                },
-                span,
-            );
-            if let Some(reg) = module.regions.get_mut(cur_rid) {
-                reg.nodes.extend(pred_nids);
-                reg.nodes.push(g_nid);
-                reg.results.push(g_out);
-            }
         }
-
         cur_rid = else_rid;
         cur_key_vid = next_key_vid;
+    }
+}
+
+fn make_else_branch_region(
+    module: &mut ZirModule,
+    is_last: bool,
+    default_cid: ConstId,
+    key_fact: &EdgeFact,
+    out_fact: &EdgeFact,
+    cur_key_vid: ValueId,
+    span: Span,
+) -> (RegionId, ValueId) {
+    if is_last {
+        let er = make_const_branch_region(module, None, default_cid, out_fact, span);
+        return (er, cur_key_vid);
+    }
+    let er = module.regions.push(Region {
+        kind: RegionKind::GammaBranch,
+        params: Vec::new(),
+        nodes: Vec::new(),
+        results: Vec::new(),
+    });
+    let nk = alloc_value(
+        module,
+        er,
+        ValueOrigin::RegionParam {
+            region: er,
+            index: 0,
+        },
+        key_fact.clone(),
+    );
+    if let Some(reg) = module.regions.get_mut(er) {
+        reg.params.push(nk);
+    }
+    (er, nk)
+}
+
+fn emit_nested_gamma(
+    module: &mut ZirModule,
+    cur_rid: RegionId,
+    pred_nids: Vec<NodeId>,
+    branches: IdSpan,
+    g_inputs: IdSpan,
+    out_fact: &EdgeFact,
+    span: Span,
+) {
+    let g_nid_est = NodeId(u32::try_from(module.nodes.len()).unwrap_or(u32::MAX));
+    let g_out = alloc_value(
+        module,
+        cur_rid,
+        ValueOrigin::NodeOutput {
+            node: g_nid_est,
+            index: 0,
+        },
+        out_fact.clone(),
+    );
+    let g_outputs = push_value_pool(module, &[g_out]);
+    let g_nid = push_node_with_span(
+        module,
+        Node {
+            region: cur_rid,
+            kind: NodeKind::Gamma { branches },
+            inputs: g_inputs,
+            outputs: g_outputs,
+        },
+        span,
+    );
+    if let Some(reg) = module.regions.get_mut(cur_rid) {
+        reg.nodes.extend(pred_nids);
+        reg.nodes.push(g_nid);
+        reg.results.push(g_out);
     }
 }
 
@@ -328,13 +357,14 @@ pub(crate) fn eliminate_dead_const_maps_in_region(
         .get(rid)
         .map(|r| r.nodes.clone())
         .unwrap_or_default();
+    let used = collect_used_values_in_region_tree(module, rid);
     let mut unit_cid: Option<ConstId> = None;
     for nid in orig_nodes {
         let dead_out = if is_const_map_producer(module, nid, const_map_funcs) {
             module
                 .node_outputs(nid)
                 .and_then(|outs| outs.first().copied())
-                .filter(|&m_vid| !value_used_in_region_tree(module, rid, m_vid))
+                .filter(|m_vid| !used.contains(m_vid))
         } else {
             None
         };

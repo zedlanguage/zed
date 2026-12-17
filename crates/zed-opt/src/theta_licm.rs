@@ -24,8 +24,8 @@ use zed_zir::{
 };
 
 use crate::wave_o8_util::{
-    alloc_value, compute_region_preorder_and_crypto, domain_i128_bounds_of, push_value_pool,
-    rewrite_uses_in_region_tree, value_used_in_region_tree,
+    alloc_value, collect_used_values_in_region_tree, compute_region_preorder_and_crypto,
+    domain_i128_bounds_of, push_value_pool, rewrite_uses_map_in_region_tree,
 };
 
 /// Summary metrics returned by [`hoist_pure_theta_invariants`].
@@ -224,10 +224,11 @@ fn wire_hoisted_theta_slots(
     hoisted_outputs: &[ValueId],
     report: &mut ThetaLicmReport,
 ) {
+    let used_in_body = collect_used_values_in_region_tree(module, body_rid);
     let needed: Vec<ValueId> = hoisted_outputs
         .iter()
         .copied()
-        .filter(|&v| value_used_in_region_tree(module, body_rid, v))
+        .filter(|v| used_in_body.contains(v))
         .collect();
     if needed.is_empty() {
         return;
@@ -235,7 +236,8 @@ fn wire_hoisted_theta_slots(
 
     let mut theta_ins = module.node_inputs(theta_nid).unwrap_or(&[]).to_vec();
     let mut theta_outs = module.node_outputs(theta_nid).unwrap_or(&[]).to_vec();
-    let mut rewrite_pairs: Vec<(ValueId, ValueId)> = Vec::with_capacity(needed.len());
+    let mut rewrite_map: FastHashMap<ValueId, ValueId> =
+        FastHashMap::with_capacity_and_hasher(needed.len(), Default::default());
 
     for out_v in needed {
         for fact in module.edge_fact(out_v).cloned().as_slice() {
@@ -264,7 +266,7 @@ fn wire_hoisted_theta_slots(
                 breg.params.push(body_param_v);
                 breg.results.push(body_param_v);
             }
-            rewrite_pairs.push((out_v, body_param_v));
+            rewrite_map.insert(out_v, body_param_v);
             report.invariant_slots_added += 1;
         }
     }
@@ -276,9 +278,7 @@ fn wire_hoisted_theta_slots(
         tnode.outputs = out_span;
     }
     sync_return_node_inputs(module, body_rid);
-    for (from, to) in rewrite_pairs {
-        rewrite_uses_in_region_tree(module, body_rid, from, to);
-    }
+    rewrite_uses_map_in_region_tree(module, body_rid, &rewrite_map);
 }
 
 fn sync_return_node_inputs(module: &mut ZirModule, rid: RegionId) {

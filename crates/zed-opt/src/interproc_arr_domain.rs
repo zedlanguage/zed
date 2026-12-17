@@ -312,7 +312,7 @@ fn mark_region_vals(module: &ZirModule, rid: RegionId, out: &mut [bool]) {
     }
 }
 
-fn domain_fits_i64(dom: &DomainSummary) -> bool {
+pub(crate) fn domain_fits_i64(dom: &DomainSummary) -> bool {
     dom.interval.as_ref().is_some_and(|iv| {
         iv.lo
             .as_ref()

@@ -465,3 +465,36 @@ fn wave_o8_run_passes_integrates_iv_gamma_and_licm() -> Res {
     validate_module(&m)?;
     Ok(())
 }
+
+#[test]
+fn rec_fuse_analyze_rec_trmc_missing_fwd_param() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::rec_fuse::{analyze::AnalyzeIdx, analyze_rec::detect_trmc_list};
+    use zed_intern::SymId;
+    use zed_zir::{
+        ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType,
+    };
+    let (fi, fb, fa, sp) = (
+        EdgeFact::typed(ZirType::Int),
+        EdgeFact::typed(ZirType::Bool),
+        EdgeFact::typed(ZirType::Atom(Some(SymId(9)))),
+        zed_span::Span::synthetic(),
+    );
+    let mut b = ModuleBuilder::new();
+    let (f0, r0, p0) = b.begin_function(SymId(20), &[ParamSpec::new(fi.clone())], true, sp)?;
+    let (_, n0) = b.emit_const(r0, ConstVal::Atom(SymId(9)), fa.clone(), sp)?;
+    let (_, eq0) = b.emit_prim(r0, PrimOp::Eq, &[p0[0], n0], fb, sp)?;
+    let (_, d0) = b.emit_const(r0, ConstVal::Int(zed_num::Int::from(7)), fi.clone(), sp)?;
+    let (b0, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(fi.clone())])?;
+    let (_, b0n) = b.emit_const(b0, ConstVal::Atom(SymId(9)), fa, sp)?;
+    b.set_region_results(b0, &[b0n])?;
+    let (b1, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(fi.clone())])?;
+    let fs = std::slice::from_ref(&fi);
+    let (_, rc0) = b.emit_apply(b1, ApplyTarget::Direct(f0), &[p0[0]], fs, sp)?;
+    let (_, t0) = b.emit_prim(b1, PrimOp::TupleMake, &[p0[0], rc0[0]], fi.clone(), sp)?;
+    b.set_region_results(b1, &[t0])?;
+    let (_, g0) = b.emit_gamma(r0, eq0, &[d0], &[b1, b0], &[fi], sp)?;
+    b.set_region_results(r0, &[g0[0]])?;
+    let m = b.finish();
+    assert!(detect_trmc_list(&m, &AnalyzeIdx::build(&m)?, f0).is_some());
+    Ok(())
+}

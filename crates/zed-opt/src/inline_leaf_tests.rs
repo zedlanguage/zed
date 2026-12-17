@@ -428,3 +428,56 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
     let _ = mf_sp;
     Ok(())
 }
+
+#[test]
+fn cov_intrinsic_vec_all_arches_and_tiers() -> Result<(), Box<dyn std::error::Error>> {
+    use zed_zir::{CpuTierSpec, TargetArch as A, ZirModule, cpu_feat as f};
+    let mk = |a, m, w, c| CpuTierSpec {
+        name: "t".into(),
+        arch: a,
+        req_mask: m,
+        vector_width_bits: w,
+        ct_dit_active: c,
+    };
+    let ts = [
+        mk(A::X86_64, 0, 128, false),
+        mk(A::X86_64, f::AVX2 | f::FMA, 256, false),
+        mk(A::X86_64, f::X86_V4_PLUS | f::AES | f::PCLMULQDQ, 512, true),
+        mk(A::Aarch64, f::NEON, 128, true),
+        mk(A::Aarch64, f::ARM_SVE2, 256, true),
+        mk(A::ArmSoftfp, 0, 64, false),
+        mk(A::ArmSoftfp, f::NEON, 128, false),
+        mk(A::Wasm32, 0, 64, false),
+        mk(A::Wasm32, f::WASM_SIMD128, 128, false),
+        mk(A::Riscv64, 0, 64, false),
+    ];
+    for t in &ts {
+        let _ = crate::simd_target_for_tier(t);
+        let _ = crate::tier_wrapper_tile_and_unroll(t);
+    }
+    assert_eq!(crate::tier_wrapper_tile_and_unroll(&ts[2]), (64, 8));
+    assert_eq!(crate::tier_wrapper_tile_and_unroll(&ts[1]), (32, 4));
+    assert_eq!(crate::tier_wrapper_tile_and_unroll(&ts[5]), (8, 1));
+    let mut m = ZirModule::new();
+    let e = crate::SimdElemKind::I64;
+    assert_eq!(
+        crate::plan_multi_tier_vectorization(&m, None, e, false)?.len(),
+        1
+    );
+    assert!(
+        crate::plan_tier_vectorization(&m, &ts[0], None, e, true)?
+            .loop_plan
+            .is_none()
+    );
+    assert!(
+        crate::plan_tier_vectorization(&m, &ts[2], None, e, true)?
+            .loop_plan
+            .is_some()
+    );
+    m.cpu_tiers = ts.to_vec();
+    assert_eq!(
+        crate::plan_multi_tier_vectorization(&m, None, e, false)?.len(),
+        ts.len()
+    );
+    Ok(())
+}

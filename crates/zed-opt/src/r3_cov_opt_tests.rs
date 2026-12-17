@@ -404,3 +404,69 @@ fn cov_opt_guards_fuse_nonzero_and_acc_escape() -> Res {
     );
     Ok(())
 }
+
+mod o3_stream_eval_tests {
+    use crate::{StreamPlanExecutor, StreamRow};
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    use zed_zir::{
+        OrderTag, StreamEffect, StreamPlan, StreamStage, StreamStageId, StreamStageKind,
+        WaveScopeDepth,
+    };
+
+    #[test]
+    fn cov_stream_fuse_eval_nested_fix_feedback() -> Result<(), Box<dyn Error>> {
+        let mk = |id, d, kind| StreamStage {
+            id: StreamStageId(id),
+            region_id: 0,
+            scope: WaveScopeDepth(d),
+            order: OrderTag::Lex,
+            effect: StreamEffect::Pure,
+            kind,
+        };
+        let plan = StreamPlan {
+            stages: vec![
+                mk(
+                    0,
+                    0,
+                    StreamStageKind::Source {
+                        source_id: 0,
+                        initially_distinct: false,
+                    },
+                ),
+                mk(
+                    1,
+                    1,
+                    StreamStageKind::EnterScope {
+                        input: StreamStageId(0),
+                        inner_scope: 1,
+                    },
+                ),
+                mk(
+                    2,
+                    1,
+                    StreamStageKind::NestedFixFeedback {
+                        input: StreamStageId(3),
+                        step_inc: 2,
+                    },
+                ),
+                mk(
+                    3,
+                    1,
+                    StreamStageKind::NestedFixFeedback {
+                        input: StreamStageId(1),
+                        step_inc: 1,
+                    },
+                ),
+            ],
+            outputs: vec![StreamStageId(2), StreamStageId(3)],
+        };
+        let mut exec = StreamPlanExecutor::new(plan)?;
+        let w1 = BTreeMap::from([(0_u32, vec![StreamRow::new(10, 1, 1)])]);
+        let w2 = BTreeMap::from([(0_u32, vec![StreamRow::new(20, 2, 1)])]);
+        let _ = exec.step_wave(&w1)?;
+        let _ = exec.step_wave(&w2)?;
+        assert_eq!(exec.step_wave(&w1)?.len(), 2);
+        Ok(())
+    }
+}

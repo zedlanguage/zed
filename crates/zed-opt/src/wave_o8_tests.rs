@@ -372,3 +372,115 @@ fn wave_o8_error_and_boundary_paths() -> Res {
     assert_eq!(rep.facts_refined, 0);
     Ok(())
 }
+
+#[test]
+fn o3_cov_theta_licm_gamma_refine_and_ml_view() -> Res {
+    use crate::ml_view::MlView;
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let f_f64 = EdgeFact::typed(ZirType::F64);
+    let f_arr = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (h_fid, h_root, h_pv) =
+        b.begin_function(interner.intern("hlp"), &[p(f_int())], true, sp())?;
+    b.set_region_results(h_root, &[h_pv[0]])?;
+
+    // Main fn with: (a) Theta hoisting CastToF64 + non-hoistable ArrayNew, (b) Theta with direct Apply,
+    // (c) Theta with empty hoisted set, (d) Gamma with Ne(i128::MAX/MIN) + bottom domain + non-prim cond.
+    let mut bot = f_int();
+    bot.domain = Some(DomainSummary::bottom());
+    let iv_max = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(Int::from(i128::MAX), Int::from(i128::MAX)),
+    ));
+    let iv_min = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(Int::from(i128::MIN), Int::from(i128::MIN)),
+    ));
+    let (fid, root, pv) = b.begin_function(
+        interner.intern("o3_main"),
+        &[
+            p(f_int()),
+            p(f_bool()),
+            p(iv_max),
+            p(iv_min),
+            p(bot),
+            p(f_arr.clone()),
+        ],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    // (a) Theta hoisting CastToF64
+    let (tb1, tp1) = b.create_region(RegionKind::ThetaBody, &[p(f_int()), p(f_f64.clone())])?;
+    let (c_f64_nid, c_f64) = b.emit_prim(tb1, PrimOp::CastToF64, &[tp1[0]], f_f64.clone(), sp())?;
+    let (_, _arr_n) = b.emit_prim(tb1, PrimOp::ArrayMake, &[], f_arr, sp())?;
+    let (_, z1) = b.emit_const(tb1, ConstVal::Bool(false), f_bool(), sp())?;
+    b.set_region_results(tb1, &[z1, tp1[0], c_f64])?;
+    let (_, f0) = b.emit_const(
+        root,
+        ConstVal::F64(zed_num::CanonF64::new(0.0)),
+        f_f64.clone(),
+        sp(),
+    )?;
+    let (_, t1_out) = b.emit_theta(root, tb1, &[pv[0], f0], &[f_int(), f_f64], sp())?;
+    // (b) Theta with direct Apply (skipped by theta_contains_direct_apply)
+    let (tb2, tp2) = b.create_region(RegionKind::ThetaBody, &[p(f_int())])?;
+    let (_, app_out) = b.emit_apply(
+        tb2,
+        zed_zir::ApplyTarget::Direct(h_fid),
+        &[tp2[0]],
+        &[f_int()],
+        sp(),
+    )?;
+    let (_, z2) = b.emit_const(tb2, ConstVal::Bool(false), f_bool(), sp())?;
+    b.set_region_results(tb2, &[z2, app_out[0]])?;
+    let (_, _) = b.emit_theta(root, tb2, &[t1_out[0]], &[f_int()], sp())?;
+    // (c) Theta with zero hoistable prims (only const)
+    let (tb3, tp3) = b.create_region(RegionKind::ThetaBody, &[p(f_int())])?;
+    let (_, z3) = b.emit_const(tb3, ConstVal::Bool(false), f_bool(), sp())?;
+    b.set_region_results(tb3, &[z3, tp3[0]])?;
+    let (_, _) = b.emit_theta(root, tb3, &[pv[0]], &[f_int()], sp())?;
+    // (d) Gammas for gamma_refine: non-prim cond (pv[1]), Ne(i128::MAX), Ne(i128::MIN), bottom domain
+    let (_, cmax) = b.emit_const(root, ConstVal::Int(Int::from(i128::MAX)), f_int(), sp())?;
+    let (_, cmin) = b.emit_const(root, ConstVal::Int(Int::from(i128::MIN)), f_int(), sp())?;
+    let (_, c0) = b.emit_const(root, ConstVal::Int(Int::from(0)), f_int(), sp())?;
+    let (_, ne_max) = b.emit_prim(root, PrimOp::Ne, &[pv[2], cmax], f_bool(), sp())?;
+    let (_, ne_min) = b.emit_prim(root, PrimOp::Ne, &[pv[3], cmin], f_bool(), sp())?;
+    let (_, eq_bot) = b.emit_prim(root, PrimOp::Eq, &[pv[4], c0], f_bool(), sp())?;
+    let (_, alen) = b.emit_prim(root, PrimOp::ArrayLen, &[pv[5]], f_int(), sp())?;
+    for (cond, target) in [
+        (pv[1], pv[0]),
+        (ne_max, pv[2]),
+        (ne_min, pv[3]),
+        (eq_bot, pv[4]),
+    ] {
+        let (b0, p0) = b.create_region(RegionKind::GammaBranch, &[p(f_int())])?;
+        b.set_region_results(b0, &[p0[0]])?;
+        let (b1, p1) = b.create_region(RegionKind::GammaBranch, &[p(f_int())])?;
+        b.set_region_results(b1, &[p1[0]])?;
+        let _ = b.emit_gamma(root, cond, &[target], &[b0, b1], &[f_int()], sp())?;
+    }
+    let (_, res) = b.emit_prim(root, PrimOp::Add, &[t1_out[0], alen], f_int(), sp())?;
+    b.set_region_results(root, &[res])?;
+
+    // Cryptosafe fn with a Theta to cover theta_licm cryptosafe_skipped + MlView::in_cryptosafe
+    let (cs_fid, cs_root, cs_pv) =
+        b.begin_function(interner.intern("cs_fn"), &[p(f_int())], true, sp())?;
+    let (cs_tb, cs_tp) = b.create_region(RegionKind::ThetaBody, &[p(f_int())])?;
+    let (_, cs_z) = b.emit_const(cs_tb, ConstVal::Bool(false), f_bool(), sp())?;
+    b.set_region_results(cs_tb, &[cs_z, cs_tp[0]])?;
+    let (_, cs_out) = b.emit_theta(cs_root, cs_tb, &[cs_pv[0]], &[f_int()], sp())?;
+    b.set_region_results(cs_root, &[cs_out[0]])?;
+
+    let mut m = b.finish();
+    m.cryptosafe_funcs.push(cs_fid);
+    validate_module(&m)?;
+    let mv = MlView::new(&m);
+    assert!(mv.in_cryptosafe(cs_tb));
+    assert!(!mv.in_cryptosafe(tb1));
+    assert_eq!(mv.theta_depth(c_f64_nid), 1);
+    assert_eq!(mv.producer(pv[0]), None);
+    let gr = refine_gamma_predicates(&mut m)?;
+    assert!(gr.facts_refined > 0);
+    let tl = hoist_pure_theta_invariants(&mut m)?;
+    assert!(tl.nodes_hoisted >= 1 && tl.cryptosafe_skipped >= 1);
+    Ok(())
+}

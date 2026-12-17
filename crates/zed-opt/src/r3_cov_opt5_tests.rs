@@ -371,3 +371,125 @@ fn cov_opt_fuse_guards_scan_and_laws_d1_d2_d3_edge_branches() -> Res {
     }
     Ok(())
 }
+
+#[test]
+fn o3_cov_rec_fuse_effects_and_rec_branches() -> Res {
+    use crate::rec_fuse::analyze::OptEffect;
+    use crate::rec_fuse::analyze_effects::{
+        backward_slice_is_total_pure, compute_func_impure_mask, node_effect,
+    };
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let fi = EdgeFact::typed(ZirType::Int);
+    let fb = EdgeFact::typed(ZirType::Bool);
+    let fs = EdgeFact::typed(ZirType::Str);
+    let fu = EdgeFact::typed(ZirType::Unit);
+    let fa = EdgeFact::typed(ZirType::Atom(None));
+    let fm_s = EdgeFact::typed(ZirType::Map(Box::new(ZirType::Str), Box::new(ZirType::Int)));
+    let fm_u = EdgeFact::typed(ZirType::Map(
+        Box::new(ZirType::Unit),
+        Box::new(ZirType::Int),
+    ));
+    let fset = EdgeFact::typed(ZirType::Set(Box::new(ZirType::Bool)));
+    let (fid, rid, pv) = b.begin_function(
+        interner.intern("eff_cov"),
+        &[
+            ParamSpec::new(fi.clone()),
+            ParamSpec::new(fb.clone()),
+            ParamSpec::new(fs.clone()),
+            ParamSpec::new(fu.clone()),
+            ParamSpec::new(fa),
+            ParamSpec::new(fm_s),
+            ParamSpec::new(fm_u),
+            ParamSpec::new(fset.clone()),
+        ],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let (n_div_non_int, _) = b.emit_prim(rid, PrimOp::Div, &[pv[1], pv[0]], fi.clone(), sp())?;
+    let (n_div_param, _) = b.emit_prim(rid, PrimOp::Div, &[pv[0], pv[0]], fi.clone(), sp())?;
+    let (_, add_d) = b.emit_prim(rid, PrimOp::Add, &[pv[0], pv[0]], fi.clone(), sp())?;
+    let (n_div_non_c, _) = b.emit_prim(rid, PrimOp::Div, &[pv[0], add_d], fi.clone(), sp())?;
+    let (n_set_b, _) = b.emit_prim(rid, PrimOp::SetMake, &[pv[1], pv[1]], fset.clone(), sp())?;
+    let (n_set_s, _) = b.emit_prim(rid, PrimOp::SetMake, &[pv[2], pv[2]], fset.clone(), sp())?;
+    let (n_set_u, _) = b.emit_prim(rid, PrimOp::SetMake, &[pv[3]], fset, sp())?;
+    let (n_neg, _) = b.emit_prim(rid, PrimOp::Neg, &[pv[0]], fi.clone(), sp())?;
+    let (n_eq_ii, _) = b.emit_prim(rid, PrimOp::Eq, &[pv[0], add_d], fb.clone(), sp())?;
+    let (n_not, _) = b.emit_prim(rid, PrimOp::Not, &[pv[1]], fb.clone(), sp())?;
+    let (n_bnot, _) = b.emit_prim(rid, PrimOp::BitNot, &[pv[0]], fi.clone(), sp())?;
+    let (n_atag, _) = b.emit_prim(rid, PrimOp::AtomTag, &[pv[4]], fs, sp())?;
+    let (n_mc_ok, _) = b.emit_prim(rid, PrimOp::MapContains, &[pv[5], pv[2]], fb.clone(), sp())?;
+    let (n_mc_no, _) = b.emit_prim(rid, PrimOp::MapContains, &[pv[6], pv[3]], fb.clone(), sp())?;
+    let (n_slen, _) = b.emit_prim(rid, PrimOp::SetLen, &[pv[7]], fi.clone(), sp())?;
+    // Nested Gamma branch referencing outer `pv[0]` to hit `def.region != region` in backward_slice
+    let (gb0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, g_add) = b.emit_prim(gb0, PrimOp::Add, &[pv[0], pv[0]], fi.clone(), sp())?;
+    b.set_region_results(gb0, &[g_add])?;
+    let (gb1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(gb1, &[pv[0]])?;
+    let (_, g_out) = b.emit_gamma(rid, pv[1], &[], &[gb0, gb1], &[fi], sp())?;
+    b.set_region_results(rid, &[g_out[0]])?;
+    let m = b.finish();
+    let imp = compute_func_impure_mask(&m);
+    for n in [n_div_non_int, n_div_param, n_div_non_c, n_set_u, n_mc_no] {
+        assert_eq!(node_effect(&m, &imp, n, None, &[]), OptEffect::MayFailPure);
+    }
+    for n in [
+        n_set_b, n_set_s, n_neg, n_eq_ii, n_not, n_bnot, n_atag, n_mc_ok, n_slen,
+    ] {
+        assert_eq!(node_effect(&m, &imp, n, None, &[]), OptEffect::TotalPure);
+    }
+    assert!(backward_slice_is_total_pure(
+        &m,
+        &imp,
+        gb0,
+        &[g_add],
+        None,
+        &[]
+    ));
+    Ok(())
+}
+
+#[test]
+fn rec_fuse_analyze_rec_edge_branches() -> Res {
+    use crate::rec_fuse::analyze::AnalyzeIdx;
+    use crate::rec_fuse::analyze_rec::detect_trmc_list;
+    use zed_intern::SymId;
+    use zed_zir::ApplyTarget;
+    let (fi, fb, fa) = (
+        f_int(),
+        EdgeFact::typed(ZirType::Bool),
+        EdgeFact::typed(ZirType::Atom(Some(SymId(9)))),
+    );
+    let bp = || [ParamSpec::new(fb.clone())];
+    let mut b = ModuleBuilder::new();
+    let (r0, pv0) = b.create_region(RegionKind::Function, &bp())?;
+    let f0 = b.add_function(SymId(10), r0, true, sp())?;
+    let (b0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, nil0) = b.emit_const(b0, ConstVal::Atom(SymId(9)), fa.clone(), sp())?;
+    b.set_region_results(b0, &[nil0])?;
+    let (b1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let fs = std::slice::from_ref(&fi);
+    let (_, rc0) = b.emit_apply(b1, ApplyTarget::Direct(f0), &[pv0[0]], fs, sp())?;
+    let (_, t0) = b.emit_prim(b1, PrimOp::TupleMake, &[pv0[0], rc0[0]], fi.clone(), sp())?;
+    b.set_region_results(b1, &[t0])?;
+    let (_, g0) = b.emit_gamma(r0, pv0[0], &[], &[b0, b1], std::slice::from_ref(&fi), sp())?;
+    b.set_region_results(r0, &[g0[0]])?;
+    let (r1, pv1) = b.create_region(RegionKind::Function, &bp())?;
+    let f1 = b.add_function(SymId(11), r1, true, sp())?;
+    let (_, onil) = b.emit_const(r1, ConstVal::Atom(SymId(9)), fa, sp())?;
+    let (c0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.emit_const(c0, ConstVal::Int(Int::from(1)), fi.clone(), sp())?;
+    b.set_region_results(c0, &[onil])?;
+    let (c1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, rc1) = b.emit_apply(c1, ApplyTarget::Direct(f1), &[pv1[0]], fs, sp())?;
+    let (_, t1) = b.emit_prim(c1, PrimOp::TupleMake, &[pv1[0], rc1[0]], fi.clone(), sp())?;
+    b.set_region_results(c1, &[t1])?;
+    let (_, g1) = b.emit_gamma(r1, pv1[0], &[], &[c0, c1], &[fi], sp())?;
+    b.set_region_results(r1, &[g1[0]])?;
+    let m = b.finish();
+    let idx = AnalyzeIdx::build(&m)?;
+    assert!(detect_trmc_list(&m, &idx, f0).is_some() && detect_trmc_list(&m, &idx, f1).is_none());
+    Ok(())
+}
