@@ -33,7 +33,7 @@ mod unique_alias;
 
 pub use self::error::FuseCheckError;
 pub(crate) use self::unique_alias::downgrade_shared_container_aliases;
-pub use self::unique_alias::find_multi_use_unique_values;
+pub use self::unique_alias::{find_multi_use_unique_values, find_multi_use_unique_values_with_rc};
 
 use zed_ds::DenseMap;
 use zed_hash::Digest;

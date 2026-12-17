@@ -344,3 +344,71 @@ fn rejects_forged_cow_and_all_mismatched_table_lengths_and_counts_stack_local() 
     ));
     Ok(())
 }
+
+#[test]
+fn borrowed_direct_calls_accept_unique_while_owned_multi_call_rejects() -> TestRes {
+    let sp = Span::synthetic();
+    // 1. Two direct calls that BORROW a fresh Unique array -> apply_alias_facts stamps Unique,
+    //    and verify_memory_plan_cert accepts because both direct-call slots are OwnershipMode::Borrowed.
+    let mut it = Interner::new();
+    let f_len = it.intern("borrow_len");
+    let f_main = it.intern("main_borrow");
+    let mut mb = ModuleBuilder::new();
+    let (lfid, lr, lps) = mb.begin_function(f_len, &[ParamSpec::new(arr_fact())], false, sp)?;
+    let (_, ln) = mb.emit_prim(lr, PrimOp::ArrayLen, &[lps[0]], i64_fact(), sp)?;
+    mb.set_region_results(lr, &[ln])?;
+    let (mfid, mr, _) = mb.begin_function(f_main, &[], true, sp)?;
+    mb.set_entry(mfid);
+    let (_, c1) = mb.emit_const(mr, ConstVal::Int(Int::from(1)), i64_fact(), sp)?;
+    let (_, a) = mb.emit_prim(mr, PrimOp::ArrayMake, &[c1], arr_fact(), sp)?;
+    let (_, r1) = mb.emit_apply(mr, ApplyTarget::Direct(lfid), &[a], &[i64_fact()], sp)?;
+    let (_, r2) = mb.emit_apply(mr, ApplyTarget::Direct(lfid), &[a], &[i64_fact()], sp)?;
+    let (_, sum) = mb.emit_prim(mr, PrimOp::Add, &[r1[0], r2[0]], i64_fact(), sp)?;
+    mb.set_region_results(mr, &[sum])?;
+    let mut m_ok = mb.finish();
+    let rc_ok = plan_module_rc(&m_ok)?;
+    zed_zir::apply_alias_facts(&mut m_ok, &rc_ok);
+    assert_eq!(m_ok.edge_fact(a).map(|f| f.alias), Some(AliasClass::Unique));
+    let plan_ok = plan_static_memory(&m_ok, &rc_ok)?;
+    let cert_ok = build_memory_plan_cert(&m_ok, &it, &plan_ok)?;
+    verify_memory_plan_cert(&m_ok, &it, &rc_ok, &plan_ok, &cert_ok)?;
+
+    // 2. Two direct calls that CONSUME (Owned) a forged AliasClass::Unique array -> MUST reject!
+    let mut it2 = Interner::new();
+    let f_push = it2.intern("own_push");
+    let f_main2 = it2.intern("main_own");
+    let mut mb2 = ModuleBuilder::new();
+    let (pfid, pr, pps) = mb2.begin_function(
+        f_push,
+        &[ParamSpec::new(arr_fact()), ParamSpec::new(i64_fact())],
+        false,
+        sp,
+    )?;
+    let (_, pushed) = mb2.emit_prim(pr, PrimOp::ArrayPush, &[pps[0], pps[1]], arr_fact(), sp)?;
+    mb2.set_region_results(pr, &[pushed])?;
+    let (m2fid, m2r, _) = mb2.begin_function(f_main2, &[], true, sp)?;
+    mb2.set_entry(m2fid);
+    let (_, k1) = mb2.emit_const(m2r, ConstVal::Int(Int::from(1)), i64_fact(), sp)?;
+    let (_, a2) = mb2.emit_prim(
+        m2r,
+        PrimOp::ArrayMake,
+        &[k1],
+        arr_fact().with_alias(AliasClass::Unique),
+        sp,
+    )?;
+    let (_, o1) = mb2.emit_apply(m2r, ApplyTarget::Direct(pfid), &[a2, k1], &[arr_fact()], sp)?;
+    let (_, o2) = mb2.emit_apply(m2r, ApplyTarget::Direct(pfid), &[a2, k1], &[arr_fact()], sp)?;
+    let (_, l1) = mb2.emit_prim(m2r, PrimOp::ArrayLen, &[o1[0]], i64_fact(), sp)?;
+    let (_, l2) = mb2.emit_prim(m2r, PrimOp::ArrayLen, &[o2[0]], i64_fact(), sp)?;
+    let (_, tot) = mb2.emit_prim(m2r, PrimOp::Add, &[l1, l2], i64_fact(), sp)?;
+    mb2.set_region_results(m2r, &[tot])?;
+    let m_bad = mb2.finish();
+    let rc_bad = plan_module_rc(&m_bad)?;
+    let plan_bad = plan_static_memory(&m_bad, &rc_bad)?;
+    let cert_bad = build_memory_plan_cert(&m_bad, &it2, &plan_bad)?;
+    assert!(matches!(
+        verify_memory_plan_cert(&m_bad, &it2, &rc_bad, &plan_bad, &cert_bad),
+        Err(MemoryPlanCertError::MultiUseUniqueConflict { value }) if value == a2
+    ));
+    Ok(())
+}

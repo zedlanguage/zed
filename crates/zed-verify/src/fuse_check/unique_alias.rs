@@ -5,8 +5,8 @@ use zed_ds::Id;
 use zed_hash::FxHashMap;
 use zed_zir::reuse_loop::prim_is_non_retaining_read;
 use zed_zir::{
-    AliasClass, ApplyTarget, ConstVal, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId,
-    ValueOrigin, ZirModule, ZirType,
+    AliasClass, ApplyTarget, ConstVal, ModuleRcPlan, NodeId, NodeKind, OwnershipMode, PrimOp,
+    RegionId, RegionKind, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 use super::index::{collect_child_regions, node_ins};
@@ -49,6 +49,17 @@ pub(crate) fn downgrade_shared_container_aliases(module: &mut ZirModule) {
 /// strictly in `O(V + E)` time.
 #[must_use]
 pub fn find_multi_use_unique_values(module: &ZirModule) -> Vec<ValueId> {
+    find_multi_use_unique_values_with_rc(module, None)
+}
+
+/// Like [`find_multi_use_unique_values`], additionally honoring verified
+/// `OwnershipMode::Borrowed` parameter modes on `ApplyTarget::Direct` calls
+/// when a `verify_rc_balance`-checked [`ModuleRcPlan`] is supplied.
+#[must_use]
+pub fn find_multi_use_unique_values_with_rc(
+    module: &ZirModule,
+    rc_plan: Option<&ModuleRcPlan>,
+) -> Vec<ValueId> {
     let owners = build_region_owners(module);
     let mut sites: FxHashMap<ValueId, Vec<UseSite>> = FxHashMap::default();
     for (vid, _) in module.values.iter_enumerated() {
@@ -62,7 +73,7 @@ pub fn find_multi_use_unique_values(module: &ZirModule) -> Vec<ValueId> {
     if sites.is_empty() {
         return Vec::new();
     }
-    collect_use_sites(module, &mut sites);
+    collect_use_sites(module, rc_plan, &mut sites);
     let mut multi = Vec::new();
     for (vid, use_sites) in sites {
         if unique_use_sites_conflict(module, vid, &use_sites, &owners) {
@@ -72,7 +83,11 @@ pub fn find_multi_use_unique_values(module: &ZirModule) -> Vec<ValueId> {
     multi
 }
 
-fn collect_use_sites(module: &ZirModule, sites: &mut FxHashMap<ValueId, Vec<UseSite>>) {
+fn collect_use_sites(
+    module: &ZirModule,
+    rc_plan: Option<&ModuleRcPlan>,
+    sites: &mut FxHashMap<ValueId, Vec<UseSite>>,
+) {
     for (rid, reg) in module.regions.iter_enumerated() {
         for (pos, &nid) in reg.nodes.iter().enumerate() {
             let kind = module.nodes.get(nid).map(|n| n.kind);
@@ -88,7 +103,7 @@ fn collect_use_sites(module: &ZirModule, sites: &mut FxHashMap<ValueId, Vec<UseS
             let ins = node_ins(module, nid);
             for (slot, &iv) in ins.iter().enumerate() {
                 if let Some(list) = sites.get_mut(&iv) {
-                    let site = if is_borrowed_read_slot(module, ins, iv, kind, slot) {
+                    let site = if is_borrowed_read_slot(module, rc_plan, ins, iv, kind, slot) {
                         UseSite::Borrowed(rid, pos)
                     } else {
                         UseSite::Consuming(Some(rid), pos)
@@ -246,6 +261,7 @@ fn value_is_numeric_non_atom(module: &ZirModule, vid: ValueId) -> bool {
 
 fn is_borrowed_read_slot(
     module: &ZirModule,
+    rc_plan: Option<&ModuleRcPlan>,
     ins: &[ValueId],
     vid: ValueId,
     kind: Option<NodeKind>,
@@ -259,6 +275,15 @@ fn is_borrowed_read_slot(
             prim_is_non_retaining_read(op, slot)
                 && (is_atom_inspection_op(op) || !value_may_be_atom(module, vid))
         }
+        Some(NodeKind::Apply {
+            target: ApplyTarget::Direct(fid),
+        }) => rc_plan.is_some_and(|rc| {
+            rc.func_param_modes
+                .get(fid)
+                .and_then(|modes| modes.get(slot))
+                .copied()
+                == Some(OwnershipMode::Borrowed)
+        }),
         Some(NodeKind::Apply {
             target: ApplyTarget::Indirect,
         }) => slot == 0,

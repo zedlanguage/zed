@@ -20,7 +20,7 @@ use zed_zir::{
 };
 
 use crate::Grade;
-use crate::fuse_check::find_multi_use_unique_values;
+use crate::fuse_check::find_multi_use_unique_values_with_rc;
 
 /// Domain-separation version tag for [`MemoryPlanCert`] BLAKE3 commitments.
 pub const MEMORY_PLAN_CERT_HASH_TAG: &str = "zed.verify.memory_plan_cert.v1";
@@ -177,7 +177,7 @@ pub fn build_memory_plan_cert(
 /// A candidate plan is accepted if and only if:
 /// 1. `module` validates structurally and `rc_plan` passes [`verify_rc_balance`],
 /// 2. `cert` matches `alpha_hash_module(module)` and `plan.digest()`,
-/// 3. `find_multi_use_unique_values(module)` reports zero conflicts, and
+/// 3. `find_multi_use_unique_values_with_rc(module, Some(rc_plan))` reports zero conflicts, and
 /// 4. Every cardinality, placement, and node/region elision claim in `plan` is equal to
 ///    or strictly more conservative than the independently re-derived authoritative plan.
 ///
@@ -212,7 +212,7 @@ pub fn verify_memory_plan_cert(
         });
     }
 
-    let conflicts = find_multi_use_unique_values(module);
+    let conflicts = find_multi_use_unique_values_with_rc(module, Some(rc_plan));
     if let Some(&vid) = conflicts.first() {
         return Err(MemoryPlanCertError::MultiUseUniqueConflict { value: vid });
     }
