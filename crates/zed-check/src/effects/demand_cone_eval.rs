@@ -208,6 +208,7 @@ impl RegionChecker<'_> {
         let mut acc_idx: usize = 0;
         let mut acc_via: Option<u32> = None;
         let mut dk_checker = DistinctKeyChecker::default();
+        let mut dk_spans = Vec::with_capacity(operands.len());
         let mut emitted_dk = false;
 
         for (i, (&op_eid, &c)) in operands.iter().zip(cones).enumerate() {
@@ -226,7 +227,7 @@ impl RegionChecker<'_> {
                     );
                     emitted_dk = true;
                 }
-                out.dk_span = self.state.merge_dk_spans(out.dk_span, c.dk_span);
+                dk_spans.push(c.dk_span);
             }
             self.merge_unordered_chain(
                 parent_span,
@@ -239,6 +240,7 @@ impl RegionChecker<'_> {
                 &mut acc_via,
             );
         }
+        out.dk_span = self.state.merge_dk_spans_many(&dk_spans);
         out
     }
 
@@ -320,10 +322,13 @@ impl RegionChecker<'_> {
         let start = vals.len().saturating_sub(count);
         let items: Vec<ExprCone> = vals.drain(start..).collect();
         let mut out = ExprCone::EMPTY;
+        let mut dk_spans = Vec::with_capacity(items.len());
         for c in items {
             out.par_write = out.par_write.or(c.par_write);
             out.par_order_dep_read = out.par_order_dep_read.or(c.par_order_dep_read);
-            out.dk_span = self.state.merge_dk_spans(out.dk_span, c.dk_span);
+            if !c.dk_span.is_empty() {
+                dk_spans.push(c.dk_span);
+            }
             match (out.chain, c.chain) {
                 (ChainState::Empty, s) => {
                     out.chain = s;
@@ -352,6 +357,7 @@ impl RegionChecker<'_> {
                 }
             }
         }
+        out.dk_span = self.state.merge_dk_spans_many(&dk_spans);
         vals.push(out);
     }
 }

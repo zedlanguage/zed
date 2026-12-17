@@ -249,38 +249,63 @@ impl RegionState {
         self.dk_hits.get(start..end).unwrap_or(&[])
     }
 
-    /// Merges two `#distinctKeys` spans while preserving all distinct keys and
-    /// causally maximal hits per `(port, is_write, const_key)`.
+    /// Merges a batch of `#distinctKeys` spans in linear time per unique key,
+    /// preserving all distinct keys and causally maximal hits per
+    /// `(port, is_write, const_key)`.
+    /// Merges two `#distinctKeys` spans via [`Self::merge_dk_spans_many`].
     pub(super) fn merge_dk_spans(&mut self, a: DkSpan, b: DkSpan) -> DkSpan {
-        if a.is_empty() {
-            return b;
+        self.merge_dk_spans_many(&[a, b])
+    }
+
+    pub(super) fn merge_dk_spans_many(&mut self, spans: &[DkSpan]) -> DkSpan {
+        let mut non_empty: Option<DkSpan> = None;
+        let mut count_non_empty = 0usize;
+        for &sp in spans {
+            if !sp.is_empty() {
+                if non_empty != Some(sp) {
+                    count_non_empty += 1;
+                }
+                non_empty = Some(sp);
+            }
         }
-        if b.is_empty() || a == b {
-            return a;
+        if count_non_empty == 0 {
+            return DkSpan::EMPTY;
         }
-        let mut merged: Vec<DistinctKeyHit> = self.dk_slice(a).to_vec();
-        let b_hits: Vec<DistinctKeyHit> = self.dk_slice(b).to_vec();
-        for hit in b_hits {
-            let dominated = merged.iter().any(|m| {
-                m.port_def == hit.port_def
-                    && m.is_write == hit.is_write
-                    && m.const_key == hit.const_key
-                    && self.is_ancestor(hit.site, m.site)
-            });
-            if dominated {
+        if count_non_empty == 1 {
+            return non_empty.unwrap_or(DkSpan::EMPTY);
+        }
+        let mut by_key: FastHashMap<(DefId, bool, Option<SymId>), Vec<DistinctKeyHit>> =
+            FastHashMap::default();
+        let mut keys_order: Vec<(DefId, bool, Option<SymId>)> = Vec::new();
+        for &sp in spans {
+            if sp.is_empty() {
                 continue;
             }
-            merged.retain(|m| {
-                !(m.port_def == hit.port_def
-                    && m.is_write == hit.is_write
-                    && m.const_key == hit.const_key
-                    && self.is_ancestor(m.site, hit.site))
-            });
-            merged.push(hit);
+            let s = sp.start as usize;
+            let e = s.saturating_add(sp.len as usize).min(self.dk_hits.len());
+            for idx in s..e {
+                let hit = self.dk_hits[idx];
+                let k = (hit.port_def, hit.is_write, hit.const_key);
+                let bucket = by_key.entry(k).or_insert_with(|| {
+                    keys_order.push(k);
+                    Vec::new()
+                });
+                if bucket.iter().any(|m| self.is_ancestor(hit.site, m.site)) {
+                    continue;
+                }
+                bucket.retain(|m| !self.is_ancestor(m.site, hit.site));
+                bucket.push(hit);
+            }
         }
         let start = u32::try_from(self.dk_hits.len()).unwrap_or(u32::MAX);
-        let len = u32::try_from(merged.len()).unwrap_or(u32::MAX);
-        self.dk_hits.extend(merged);
+        let mut total = 0usize;
+        for k in keys_order {
+            if let Some(bucket) = by_key.remove(&k) {
+                total += bucket.len();
+                self.dk_hits.extend(bucket);
+            }
+        }
+        let len = u32::try_from(total).unwrap_or(u32::MAX);
         DkSpan { start, len }
     }
 

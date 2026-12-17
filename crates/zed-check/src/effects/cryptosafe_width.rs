@@ -108,7 +108,10 @@ fn collect_offender_spans(
     let mut spans = Vec::new();
     let mut kids = Vec::new();
     for &eid in ordered {
-        if !is_checked_int_op(ctx.ast, ctx.interner, eid) || !expr_is_int_carrier(ctx.env, eid) {
+        if ctx.env.effects.dead_branches.is_branch_dead(eid)
+            || !is_checked_int_op(ctx.ast, ctx.interner, eid)
+            || !expr_is_int_carrier(ctx.env, eid)
+        {
             continue;
         }
         let cs_mask = scan.cryptosafe_exprs.get(&eid).copied().unwrap_or(0);
@@ -229,7 +232,11 @@ impl WidthEval<'_> {
                     get(*expr).join(join_bounds(arms.iter().map(|a| a.body), &self.memo))
                 }
             }
-            Some(Expr::Annotated { expr, .. } | Expr::WithFacet { base: expr, .. }) => get(*expr),
+            Some(
+                Expr::Annotated { expr, .. }
+                | Expr::WithFacet { base: expr, .. }
+                | Expr::Without { base: expr, .. },
+            ) => get(*expr),
             _ => IntBound::Top,
         };
         if raw == IntBound::Top && is_checked_int_op(self.ctx.ast, self.ctx.interner, eid) {
@@ -261,7 +268,8 @@ fn push_bound_children(ast: &AstArena, eid: ExprId, out: &mut Vec<ExprId>) {
         Some(
             Expr::Unary { operand, .. }
             | Expr::Annotated { expr: operand, .. }
-            | Expr::WithFacet { base: operand, .. },
+            | Expr::WithFacet { base: operand, .. }
+            | Expr::Without { base: operand, .. },
         ) => out.push(*operand),
         Some(Expr::Binary { lhs, rhs, .. }) => {
             out.push(*lhs);

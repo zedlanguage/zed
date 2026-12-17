@@ -96,9 +96,10 @@ fn strip_dots_repair(
     safety: RepairSafety,
 ) -> Option<RepairOption> {
     let src = source?;
+    let mut seen = zed_hash::FastHashSet::default();
     let edits: Vec<TextEdit> = spans
         .iter()
-        .filter(|s| !s.is_synthetic())
+        .filter(|s| !s.is_synthetic() && seen.insert(**s))
         .flat_map(|&s| strip_dot_edits(src, s))
         .collect();
     (!edits.is_empty()).then(|| RepairOption::multi(desc, edits).with_safety(safety))
@@ -147,8 +148,12 @@ pub(super) fn emit_bare_with_exposed(
         &mut diag,
         "dot-exposed binding is not allowed in a block with a bare return expression",
     );
+    let mut seen_lbl = zed_hash::FastHashSet::default();
+    seen_lbl.insert(first.stmt_span);
     for extra in &exposed[1..] {
-        diag = diag.with_secondary_label(extra.stmt_span, "also dot-exposed in this block");
+        if seen_lbl.insert(extra.stmt_span) {
+            diag = diag.with_secondary_label(extra.stmt_span, "also dot-exposed in this block");
+        }
     }
     let spans: Vec<Span> = exposed.iter().map(|u| u.stmt_span).collect();
     if let Some(opt) = strip_dots_repair(

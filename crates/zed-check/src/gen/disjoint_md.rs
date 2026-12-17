@@ -132,10 +132,10 @@ fn check_multi_dim_pairwise(pieces: &[Vec<PiecewiseDomain>]) -> DisjointnessProo
                 }
             }
             if !any_disjoint {
-                if let Some(c) = first_col {
-                    collisions.push(c);
-                } else if let Some(ob) = first_ob {
+                if let Some(ob) = first_ob {
                     obligations.push(ob);
+                } else if let Some(c) = first_col {
+                    collisions.push(c);
                 }
             }
         }

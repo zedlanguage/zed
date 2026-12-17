@@ -90,6 +90,7 @@ fn collect_non_cs_foreign_defs(
     interner: &Interner,
 ) -> FastHashSet<DefId> {
     let mut out = FastHashSet::default();
+    let mut cs_defs = FastHashSet::default();
     for raw in 0..ast.decl_count() {
         let mut did = DeclId(raw as u32);
         let (mut is_foreign, mut is_cs) = (false, false);
@@ -102,13 +103,15 @@ fn collect_non_cs_foreign_defs(
             }
             did = *decl;
         }
-        if is_foreign
-            && !is_cs
-            && let Some(def_id) = resolved.decl_def(did)
-        {
-            out.insert(def_id);
+        if let Some(def_id) = resolved.decl_def(did) {
+            if is_cs {
+                cs_defs.insert(def_id);
+            } else if is_foreign {
+                out.insert(def_id);
+            }
         }
     }
+    out.retain(|d| !cs_defs.contains(d));
     out
 }
 
@@ -189,7 +192,9 @@ fn scan_sec73_violations(
                     &mut out,
                 );
             }
-            Some(Expr::MethodCall { method, args, .. }) => {
+            Some(
+                Expr::MethodCall { method, args, .. } | Expr::MutMethodCall { method, args, .. },
+            ) => {
                 let name = ctx.interner.resolve(*method).unwrap_or("");
                 if PORT_METHOD_NAMES.contains(&name)
                     && any_arg_secret(ctx, scan, args, cs_mask, &mut memo)

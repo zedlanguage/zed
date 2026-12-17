@@ -75,17 +75,19 @@ fn handle_primed_push(
     depth: u32,
 ) {
     let rhs_node = ctx.graph.alloc_node(depth);
+    let writes_ext = ctx.env.effects.expr_writes_external(value);
     let target_owner = ctx
         .inputs
         .interner
         .get(base_str)
         .and_then(|bs| ctx.lookup_loop_var(bs))
         .map_or(owner, |(base_def, base_node)| {
-            ctx.graph.record_loop_update(base_def, stmt_span, true);
+            ctx.graph
+                .record_loop_update(base_def, stmt_span, !writes_ext);
             base_node
         });
     ctx.graph.add_edge(target_owner, rhs_node);
-    if ctx.env.effects.expr_writes_external(value) {
+    if writes_ext {
         ctx.graph.add_edge(ROOT_NODE, rhs_node);
     }
     ctx.push_expr(value, rhs_node, depth + 1);

@@ -211,6 +211,7 @@ fn push_simple_children(ctx: &mut CollectCtx<'_>, expr: &Expr, owner: u32, depth
                 }
             }
         }
+        Expr::Remap(r) => r.for_each_child_expr_rev(|c| ctx.push_expr(c, owner, depth)),
         _ => {}
     }
 }

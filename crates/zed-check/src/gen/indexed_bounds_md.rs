@@ -244,7 +244,8 @@ fn collect_prior_md_pieces(env: &TypeEnv, family: SymId, dims: usize) -> Vec<Sym
     let mut out = Vec::new();
     if let Some(pieces) = env.gen_plans.family_pieces.get(&(scope, family)) {
         for p in pieces {
-            if p.axes.len() == dims
+            if p.exact_cover
+                && p.axes.len() == dims
                 && let Some(axes) = p
                     .axes
                     .iter()

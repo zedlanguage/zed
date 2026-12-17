@@ -360,12 +360,7 @@ fn subtract_box(piece: &[(i64, i64)], cut: &[(i64, i64)], out: &mut Vec<Vec<(i64
             right[d] = (c_hi.saturating_add(1), p_hi);
             out.push(right);
         }
-        let mid_lo = p_lo.max(c_lo);
-        let mid_hi = p_hi.min(c_hi);
-        if mid_lo > mid_hi {
-            return;
-        }
-        rem[d] = (mid_lo, mid_hi);
+        rem[d] = (p_lo.max(c_lo), p_hi.min(c_hi));
     }
 }
 

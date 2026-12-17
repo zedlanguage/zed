@@ -25,10 +25,15 @@ pub(super) fn record_family_piece(
     inputs: &CheckInputs<'_>,
     state: &IndexedDefState,
 ) -> DisjointnessProof {
+    let mut exact_cover = true;
     let axes: Vec<PiecewiseDomain> = state
         .keys
         .iter()
-        .map(|&k| extract_piecewise_domain_with_env(env, inputs, k))
+        .map(|&k| {
+            let (dom, exact) = extract_piecewise_domain_with_env(env, inputs, k);
+            exact_cover &= exact;
+            dom
+        })
         .collect();
     let has_reducer = matches!(
         inputs.ast.expr(state.value),
@@ -44,6 +49,7 @@ pub(super) fn record_family_piece(
         def_key: state.key,
         axes,
         has_reducer,
+        exact_cover,
     });
     if pushed_scope {
         env.gen_plans
@@ -262,15 +268,15 @@ fn extract_piecewise_domain_with_env(
     env: &TypeEnv,
     inputs: &CheckInputs<'_>,
     key: IndexKey,
-) -> PiecewiseDomain {
+) -> (PiecewiseDomain, bool) {
     let raw = extract_piecewise_domain(inputs.ast, inputs.interner, key, None);
     if !matches!(raw, PiecewiseDomain::Arbitrary { .. }) {
-        return raw;
+        return (raw, true);
     }
     let span = key.span();
-    let expr_id = match key {
-        IndexKey::Expr { expr, .. } => expr,
-        IndexKey::Bound { iter, .. } => iter,
+    let (expr_id, is_point_expr) = match key {
+        IndexKey::Expr { expr, .. } => (expr, true),
+        IndexKey::Bound { iter, .. } => (iter, false),
     };
     if let Some(&t) = env.expr_types.get(expr_id.0)
         && let Some(TypeNode::Int(dom)) = env.arena.get(t)
@@ -280,12 +286,16 @@ fn extract_piecewise_domain_with_env(
         && let (Some(lo64), Some(hi64)) = (lo.to_i64(), hi.to_i64())
         && lo64 <= hi64
     {
-        return PiecewiseDomain::Interval {
-            lo: lo64,
-            hi: hi64,
-            span,
-            arm: None,
-        };
+        let exact = !is_point_expr || lo64 == hi64;
+        return (
+            PiecewiseDomain::Interval {
+                lo: lo64,
+                hi: hi64,
+                span,
+                arm: None,
+            },
+            exact,
+        );
     }
-    raw
+    (raw, true)
 }

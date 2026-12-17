@@ -238,7 +238,7 @@ fn build_consumer_lists(
         for &lsym in &stmt_reads_local[s_idx] {
             if let Some(&def_s) = local_def_stmt.get(&lsym)
                 && def_s != s_idx
-                && !consumers_of_stmt[def_s].contains(&s_idx)
+                && consumers_of_stmt[def_s].last() != Some(&s_idx)
             {
                 consumers_of_stmt[def_s].push(s_idx);
             }

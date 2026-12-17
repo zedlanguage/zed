@@ -411,6 +411,9 @@ fn expr_is_step_dependent(
         Some(
             Expr::Call { args, .. } | Expr::MethodCall { args, .. } | Expr::WithFacet { args, .. },
         ) => has_step_pun_arg(args, names),
+        Some(Expr::Without {
+            args: Some(args), ..
+        }) => has_step_pun_arg(args, names),
         Some(Expr::Record(fields)) => fields
             .iter()
             .any(|rf| rf.value.is_none() && names.contains(&rf.name)),
@@ -447,11 +450,7 @@ fn block_has_step_taint(
                 }
                 Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
                     fn_roots.insert(*body);
-                    for p in params {
-                        if let Some(d) = p.default {
-                            fn_roots.insert(d);
-                        }
-                    }
+                    fn_roots.extend(params.iter().filter_map(|p| p.default));
                 }
                 _ => {}
             },

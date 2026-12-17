@@ -231,7 +231,7 @@ pub(super) fn handle_bind(
             handle_primed_bind_target(
                 ctx,
                 (sym, base_str),
-                (targets.len() == 1, exposed, stmt_span),
+                (targets.len() == 1 && !writes_external, exposed, stmt_span),
                 (owner, depth, rhs_node),
             );
             continue;
@@ -449,7 +449,18 @@ pub(super) fn handle_indexed_def(
     (owner, depth, has_bare): (u32, u32, bool),
 ) {
     let rhs_node = ctx.graph.alloc_node(depth);
-    let writes_external = ctx.env.effects.expr_writes_external(value);
+    let writes_external = ctx.env.effects.expr_writes_external(value)
+        || keys.iter().any(|k| match k {
+            IndexKey::Expr { expr, .. } => ctx.env.effects.expr_writes_external(*expr),
+            IndexKey::Bound { iter, .. } => ctx.env.effects.expr_writes_external(*iter),
+        })
+        || boundaries.iter().any(|b| {
+            ctx.env.effects.expr_writes_external(b.value)
+                || b.keys.iter().any(|k| match k {
+                    IndexKey::Expr { expr, .. } => ctx.env.effects.expr_writes_external(*expr),
+                    IndexKey::Bound { iter, .. } => ctx.env.effects.expr_writes_external(*iter),
+                })
+        });
     if writes_external {
         ctx.graph.add_edge(ROOT_NODE, rhs_node);
     }

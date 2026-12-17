@@ -254,6 +254,9 @@ fn collect_prior_1d_pieces(env: &TypeEnv, family: SymId) -> (Vec<Boundary1D>, Ve
         return (const_p, sym_p);
     };
     for piece in pieces {
+        if !piece.exact_cover {
+            continue;
+        }
         let [first] = piece.axes.as_slice() else {
             continue;
         };

@@ -1,5 +1,4 @@
-//! Iterative AST constant-integer, range-interval, and relative-offset
-//! classifiers backing [`super::boundary`] and generation checkers.
+//! Iterative AST constant-integer, range-interval, and relative-offset classifiers.
 
 use zed_domains::Bound;
 use zed_intern::{Interner, SymId};
@@ -40,8 +39,7 @@ pub enum RelativeOffset {
     Unrelated,
 }
 
-/// Extracts a compile-time constant `i64` from an integer literal, unary
-/// negation, or constant `+`/`-` expression iteratively with zero recursion.
+/// Extracts a compile-time constant `i64` iteratively with zero recursion.
 #[must_use]
 pub fn extract_const_i64(arena: &AstArena, interner: &Interner, root: ExprId) -> Option<i64> {
     enum EvalOp {
@@ -179,8 +177,10 @@ fn classify_add_offset(
         extract_const_i64(arena, interner, rhs)
     } else if matches!(arena.expr(rhs), Some(Expr::Name(s)) if *s == iv) {
         extract_const_i64(arena, interner, lhs)
-    } else {
+    } else if expr_mentions_sym(arena, lhs, iv) || expr_mentions_sym(arena, rhs, iv) {
         return RelativeOffset::UnboundedLookback;
+    } else {
+        return RelativeOffset::Unrelated;
     };
     match offset {
         Some(k) if k > 0 => RelativeOffset::ForwardRead(k),

@@ -333,22 +333,38 @@ fn expr_idempotency_summary(
     resolved: &ResolvedUnit,
 ) -> IdempotentWriteSummary {
     loop {
-        if !env.effects.expr_effects(eid).writes_external {
-            return IdempotentWriteSummary::pure();
-        }
         match ast.expr(eid) {
-            Some(Expr::Call { callee, .. }) => {
-                if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(*callee) {
-                    return env.effects.def_idempotency_summary(*def_id).clone();
-                }
-                return IdempotentWriteSummary::unknown_non_idempotent();
-            }
+            Some(Expr::Annotated { expr, .. }) => eid = *expr,
             Some(Expr::Lambda { body, .. }) => eid = *body,
             Some(Expr::Block { stmts, tail }) if stmts.is_empty() => match tail {
                 Some(t) => eid = *t,
                 None => return IdempotentWriteSummary::pure(),
             },
-            _ => return IdempotentWriteSummary::unknown_non_idempotent(),
+            Some(Expr::Name(_)) => {
+                if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(eid) {
+                    return env.effects.def_idempotency_summary(*def_id).clone();
+                }
+                return IdempotentWriteSummary::pure();
+            }
+            _ => {
+                if !env.effects.expr_effects(eid).writes_external {
+                    return IdempotentWriteSummary::pure();
+                }
+                if let Some(Expr::Call { callee, args }) = ast.expr(eid) {
+                    let arg_impure = args.iter().any(|a| {
+                        a.value.is_some_and(|v| {
+                            let eff = env.effects.expr_effects(v);
+                            eff.reads_external || eff.writes_external
+                        })
+                    });
+                    if !arg_impure
+                        && let Some(Resolution::Single(def_id)) = resolved.expr_resolution(*callee)
+                    {
+                        return env.effects.def_idempotency_summary(*def_id).clone();
+                    }
+                }
+                return IdempotentWriteSummary::unknown_non_idempotent();
+            }
         }
     }
 }

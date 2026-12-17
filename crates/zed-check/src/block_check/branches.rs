@@ -78,14 +78,17 @@ pub(crate) fn check_if_uniform_branches(
                 emit_one_armed_if_shape_mismatch(env, if_span, then_span, then_form.branch_shape());
             }
         }
+        if else_unreachable && env.blocks.diverging_exprs.contains(&then_inner) {
+            env.blocks.diverging_exprs.insert(id);
+        }
         env.blocks.block_forms.insert(id, BlockForm::Empty);
         return;
     };
-    if let Some(chk) = env.blocks.deferred_empty_blocks.get_mut(&eb) {
-        chk.is_else_branch_with_if_end = Some(then_span);
-    }
     let then_inner = super::dot_assign::unwrap_annotated(inputs.ast, then_br);
     let else_inner = super::dot_assign::unwrap_annotated(inputs.ast, eb);
+    if let Some(chk) = env.blocks.deferred_empty_blocks.get_mut(&else_inner) {
+        chk.is_else_branch_with_if_end = Some(then_span);
+    }
     let mut reachable = Vec::with_capacity(2);
     if !then_unreachable && !env.blocks.diverging_exprs.contains(&then_inner) {
         reachable.push(then_br);
@@ -356,6 +359,15 @@ fn collect_loop_exposed_bindings(
     let initial_spans = index_initial_stmt_spans(ast, &summary.initials);
     let dot_exp = super::dot_assign_active(ast)
         .then(|| crate::gen_check::dot_loop::collect_loop_gen_exposure(ast, summary));
+    let mut update_spans: FastHashMap<SymId, Span> = FastHashMap::default();
+    if dot_exp
+        .as_ref()
+        .is_some_and(|e| !e.primed_exposed.is_empty())
+    {
+        for u in &summary.gen_updates {
+            update_spans.entry(u.sym).or_insert(u.span);
+        }
+    }
     let mut exposed = Vec::new();
     for &gv in &summary.gen_vars {
         let sp = initial_spans.get(&gv).copied().unwrap_or(loop_span);
@@ -368,11 +380,7 @@ fn collect_loop_exposed_bindings(
                 });
             }
             if let Some(&psym) = exp.primed_exposed.get(&gv) {
-                let psp = summary
-                    .gen_updates
-                    .iter()
-                    .find(|u| u.sym == psym)
-                    .map_or(sp, |u| u.span);
+                let psp = update_spans.get(&psym).copied().unwrap_or(sp);
                 exposed.push(UnmaskedBindingInfo {
                     name: psym,
                     stmt_span: psp,

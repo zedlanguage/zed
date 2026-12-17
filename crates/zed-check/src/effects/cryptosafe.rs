@@ -257,15 +257,16 @@ fn scan_decl_crypto(
     scan: &mut CryptoScan,
     expr_work: &mut Vec<ExprWorkItem>,
 ) {
+    let mut sm_acc = 0u64;
     while let Some(Decl::Annotated { annots, decl }) = ctx.ast.decl(did) {
         cs_mask |= annots_cryptosafe_mask(ctx.ast, annots, ctx.interner, scan);
-        let sm = annots_secret_mask(ctx.ast, annots, ctx.interner, scan);
-        if sm != 0
-            && let Some(def_id) = ctx.resolved.decl_def(*decl)
-        {
-            or_secret_def(scan, def_id, sm);
-        }
+        sm_acc |= annots_secret_mask(ctx.ast, annots, ctx.interner, scan);
         did = *decl;
+    }
+    if sm_acc != 0
+        && let Some(def_id) = ctx.resolved.decl_def(did)
+    {
+        or_secret_def(scan, def_id, sm_acc);
     }
     let Some(decl) = ctx.ast.decl(did) else {
         return;

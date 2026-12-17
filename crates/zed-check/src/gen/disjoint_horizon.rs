@@ -468,9 +468,6 @@ pub(super) fn crt_witness_in_range(
     }
     let m2_red = m2w / g;
     let lcm = m1w.saturating_mul(m2_red);
-    if lcm <= 0 {
-        return Some(None);
-    }
     let k = ((diff / g) * s).rem_euclid(m2_red);
     let x0 = (r1w + m1w * k).rem_euclid(lcm);
     let lo_w = i128::from(lo);

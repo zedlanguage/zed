@@ -173,6 +173,7 @@ pub(crate) struct FamilyPieceEntry {
     pub(crate) def_key: IndexedDefKey,
     pub(crate) axes: Vec<PiecewiseDomain>,
     pub(crate) has_reducer: bool,
+    pub(crate) exact_cover: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -332,6 +333,7 @@ mod tests {
             def_key: IndexedDefKey::Decl(zed_syntax::ast::DeclId(0)),
             axes: Vec::new(),
             has_reducer: false,
+            exact_cover: true,
         };
         table
             .family_pieces

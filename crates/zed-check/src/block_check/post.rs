@@ -1,5 +1,4 @@
-//! Post-effect Form 0 validation enforcing `E_DEAD_EFFECTLESS_BLOCK`,
-//! `E_EMPTY_BLOCK_VALUE`, and the `main()` exit-0 rule (`design/03-02 §2.1`).
+//! Post-effect Form 0 validation (`E_DEAD_EFFECTLESS_BLOCK`, `E_EMPTY_BLOCK_VALUE`, `main()` exit-0).
 
 #![forbid(unsafe_code)]
 
@@ -8,11 +7,9 @@ use zed_resolve::{Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Param, Stmt, StmtId};
 
+use super::diags::{emit_dead_effectless_block, emit_empty_block_value};
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 use crate::env::TypeEnv;
-
-use super::diags::{emit_dead_effectless_block, emit_empty_block_value};
-
 mod indexed;
 use self::indexed::{check_indexed_def_slots, push_indexed_def_exprs};
 
@@ -84,15 +81,18 @@ fn mark_decl_empty_def(
                 name, params, body, ..
             },
         ) => {
-            if let Some(def_id) = ctx.resolved.decl_def(did)
-                && env.blocks.is_empty_form(*body)
-            {
-                env.blocks.empty_defs.insert(def_id);
+            let inner_body = super::dot_assign::unwrap_annotated(ctx.ast, *body);
+            if let Some(def_id) = ctx.resolved.decl_def(did) {
+                if env.blocks.is_empty_form(inner_body) {
+                    env.blocks.empty_defs.insert(def_id);
+                } else if env.blocks.block_form(inner_body).is_some() {
+                    env.blocks.empty_defs.remove(&def_id);
+                }
             }
             if is_top
                 && matches!(ctx.ast.decl(did), Some(Decl::Function { .. }))
                 && ctx.interner.resolve(*name) == Some("main")
-                && let Some(chk) = env.blocks.deferred_empty_blocks.get_mut(body)
+                && let Some(chk) = env.blocks.deferred_empty_blocks.get_mut(&inner_body)
             {
                 chk.is_main_body = true;
             }
@@ -292,7 +292,7 @@ fn check_expr_value_positions(
         Expr::If { .. } | Expr::Match { .. } | Expr::For { .. } => {
             check_control_value_positions(env, ctx, expr, esp, expr_work);
         }
-        Expr::Loop { body, .. } => expr_work.push(*body),
+        Expr::Loop { body, .. } | Expr::Annotated { expr: body, .. } => expr_work.push(*body),
         _ => {
             kids.clear();
             push_non_block_children(expr, kids);
@@ -434,15 +434,16 @@ fn check_value_slot(
     site_label: &str,
     bind_stmt_span: Option<Span>,
 ) {
-    let is_empty_val = env.blocks.is_empty_form(val_expr)
-        || is_call_to_empty_def(env, ctx, val_expr)
-        || (!env.blocks.block_forms.contains_key(&val_expr)
+    let inner_val = super::dot_assign::unwrap_annotated(ctx.ast, val_expr);
+    let is_empty_val = env.blocks.is_empty_form(inner_val)
+        || is_call_to_empty_def(env, ctx, inner_val)
+        || (!env.blocks.block_forms.contains_key(&inner_val)
             && super::prepass::is_unclassified_empty_expr(
                 env,
                 ctx.ast,
                 ctx.resolved,
                 ctx.interner,
-                val_expr,
+                inner_val,
             ));
     if !is_empty_val {
         return;

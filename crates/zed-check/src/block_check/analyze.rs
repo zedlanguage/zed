@@ -138,10 +138,11 @@ fn classify_bare_or_collapsed_block(
 ) -> TypeId {
     let (bare_eid, _, bare_ty) = scan.bare_exprs[0];
     let ret_ty = if diverges { env.arena.never } else { bare_ty };
-    if let Some(sub_id) = bare_eid.map(|e| super::dot_assign::unwrap_annotated(inputs.ast, e))
+    if !diverges
+        && let Some(sub_id) = bare_eid.map(|e| super::dot_assign::unwrap_annotated(inputs.ast, e))
         && matches!(
             inputs.ast.expr(sub_id),
-            Some(Expr::If { .. } | Expr::Match { .. } | Expr::Block { .. })
+            Some(Expr::If { .. } | Expr::Match { .. } | Expr::Block { .. } | Expr::Loop { .. })
         )
         && let Some(BlockForm::ExposedRecord(fields)) = env.blocks.block_forms.get(&sub_id).cloned()
     {
@@ -277,11 +278,19 @@ fn scan_stmt(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sid: StmtId, scan: &mu
         }
         Stmt::Expr(e) => scan_expr_stmt(env, inputs, *e, sspan, scan),
         Stmt::Push { target, .. } => {
-            if super::dot_assign_active(inputs.ast)
-                && let Some((sym, true)) = inputs.ast.stmt_ack_target(sid)
-            {
-                scan.exposed
-                    .push((sym, sspan, lookup_local_binding_type(env, sym, sspan), true));
+            if super::dot_assign_active(inputs.ast) {
+                match inputs.ast.stmt_ack_target(sid) {
+                    Some((sym, true)) => {
+                        scan.exposed.push((
+                            sym,
+                            sspan,
+                            lookup_local_binding_type(env, sym, sspan),
+                            true,
+                        ));
+                    }
+                    Some((_, false)) => scan.has_local_bind = true,
+                    None => {}
+                }
             }
             scan.has_loop_or_stream_effect |= target
                 .path
@@ -359,11 +368,19 @@ fn scan_decl_stmt(
             }
         }
         Some(Decl::Push { target, .. }) => {
-            if super::dot_assign_active(inputs.ast)
-                && let Some((sym, true)) = inputs.ast.decl_ack_target(did)
-            {
-                scan.exposed
-                    .push((sym, dspan, lookup_local_binding_type(env, sym, dspan), true));
+            if super::dot_assign_active(inputs.ast) {
+                match inputs.ast.decl_ack_target(did) {
+                    Some((sym, true)) => {
+                        scan.exposed.push((
+                            sym,
+                            dspan,
+                            lookup_local_binding_type(env, sym, dspan),
+                            true,
+                        ));
+                    }
+                    Some((_, false)) => scan.has_local_bind = true,
+                    None => {}
+                }
             }
             scan.has_loop_or_stream_effect |= target
                 .path
