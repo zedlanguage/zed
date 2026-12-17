@@ -16964,3 +16964,1219 @@ info: 'ZedVerify.FusedElse.guarded_fused_else_and_buf_witness' depends on axioms
 #print axioms ZedVerify.FusedElse.guarded_fused_else_and_buf_witness
 
 end ZedVerify.FusedElse
+
+/-
+  ZedVerify.ClosureDefunc — Machine-checked Lean 4 soundness proofs for
+  Whole-Module RVSDG Closure Defunctionalization & Tagged-Switch
+  Devirtualization (`crates/zed-opt/src/closure_defunc/`):
+  * Known-closure direct devirtualization (`direct_devirt_preserves_denotation`),
+  * Closed-set (`2..=4` tags) tagged-switch `Gamma` devirtualization
+    (`tagged_switch_devirt_preserves_denotation`),
+  * Unboxed scalar capture SSA parameter passing & arity exactness
+    (`unboxed_captures_exact`),
+  * Dead pure factory & dead `NodeKind::Lambda` pruning soundness
+    (`dead_factory_prune_sound`),
+  * `@cryptosafe` isolation & fail-closed certificate verification
+    (strictly decreasing indirect-call count, digest & target integrity,
+    tag bounds, arity & non-export invariants),
+  * Concrete positive witnesses and fail-closed tamper negative controls.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.ClosureDefunc
+
+/-- Maximum tagged variants allowed in a certified defunctionalization switch. -/
+def MAX_CERT_SWITCH_TAGS : Nat := 4
+
+/-- Default maximum scalar captures unboxed per specialized lambda. -/
+def DEFAULT_MAX_CAPTURES : Nat := 16
+
+/-- Devirtualization mode mirroring `zed_opt::closure_defunc::DevirtMode`. -/
+inductive DevirtMode where
+  | direct
+  | switch (k : Nat)
+  deriving Repr, DecidableEq
+
+/-- A closure value pairing an unboxed capture vector with its lambda body. -/
+structure ClosureVal (k : Nat) where
+  captures : Fin k → Int
+  body : (Fin k → Int) → Int → Int
+
+/-- Indirect application of a boxed closure value to an argument. -/
+def evalIndirectApply {k : Nat} (cl : ClosureVal k) (arg : Int) : Int :=
+  cl.body cl.captures arg
+
+/-- Direct application of a specialized unboxed function receiving scalar
+    captures directly as SSA parameters alongside `arg`. -/
+def evalDirectSpec {k : Nat}
+    (specBody : (Fin k → Int) → Int → Int) (caps : Fin k → Int) (arg : Int) : Int :=
+  specBody caps arg
+
+/-- Direct devirtualization preserves exact denotation for every capture vector
+    and call argument whenever the specialized function clones the lambda body. -/
+theorem direct_devirt_preserves_denotation {k : Nat}
+    (cl : ClosureVal k) (specBody : (Fin k → Int) → Int → Int)
+    (hclone : ∀ caps arg, specBody caps arg = cl.body caps arg) (arg : Int) :
+    evalDirectSpec specBody cl.captures arg = evalIndirectApply cl arg := by
+  unfold evalDirectSpec evalIndirectApply
+  exact hclone cl.captures arg
+/--
+info: 'ZedVerify.ClosureDefunc.direct_devirt_preserves_denotation' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.direct_devirt_preserves_denotation
+
+/-- A closed-set tagged closure table with `n` variants (`2 ≤ n ≤ 4`). -/
+structure TaggedClosureTable (n k : Nat) where
+  arm : Fin n → ClosureVal k
+
+/-- Original `Gamma`-joined indirect call over a closed set of `n` closures. -/
+def evalGammaIndirect {n k : Nat}
+    (tbl : TaggedClosureTable n k) (tag : Fin n) (arg : Int) : Int :=
+  evalIndirectApply (tbl.arm tag) arg
+
+/-- Rewritten tagged-switch `Gamma` dispatching directly to specialized unboxed
+    functions indexed by `tag`. -/
+def evalTaggedSwitch {n k : Nat}
+    (specs : Fin n → (Fin k → Int) → Int → Int)
+    (capsOf : Fin n → Fin k → Int) (tag : Fin n) (arg : Int) : Int :=
+  evalDirectSpec (specs tag) (capsOf tag) arg
+
+/-- Tagged-switch devirtualization preserves exact denotation for every tag in
+    a closed `Gamma` join when each arm matches its specialized unboxed callee. -/
+theorem tagged_switch_devirt_preserves_denotation {n k : Nat}
+    (tbl : TaggedClosureTable n k)
+    (specs : Fin n → (Fin k → Int) → Int → Int)
+    (capsOf : Fin n → Fin k → Int)
+    (hbody : ∀ t caps arg, specs t caps arg = (tbl.arm t).body caps arg)
+    (hcaps : ∀ t, capsOf t = (tbl.arm t).captures)
+    (tag : Fin n) (arg : Int) :
+    evalTaggedSwitch specs capsOf tag arg = evalGammaIndirect tbl tag arg := by
+  unfold evalTaggedSwitch evalGammaIndirect evalDirectSpec evalIndirectApply
+  rw [hcaps tag, hbody tag]
+/--
+info: 'ZedVerify.ClosureDefunc.tagged_switch_devirt_preserves_denotation' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.tagged_switch_devirt_preserves_denotation
+
+/-- Unboxing a boxed closure environment into scalar SSA parameters appended to
+    explicit parameters preserves every capture slot and exact arity `p + k`. -/
+def unboxParamVec (params caps : List Int) : List Int :=
+  params ++ caps
+
+def readCaptureSlot (params caps : List Int) (i : Nat) : Option Int :=
+  (unboxParamVec params caps)[params.length + i]?
+
+theorem unboxed_captures_exact (params caps : List Int) (i : Nat) :
+    (unboxParamVec params caps).length = params.length + caps.length ∧
+    readCaptureSlot params caps i = caps[i]? := by
+  refine ⟨List.length_append, ?_⟩
+  unfold readCaptureSlot unboxParamVec
+  rw [List.getElem?_append_right (by omega)]
+  have hsub : params.length + i - params.length = i := by omega
+  rw [hsub]
+/--
+info: 'ZedVerify.ClosureDefunc.unboxed_captures_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.unboxed_captures_exact
+
+/-- Pure closure-factory or `NodeKind::Lambda` allocation node in a region. -/
+structure AllocNode where
+  isPure : Bool
+  useCount : Nat
+  allocResult : Int
+  deriving Repr, DecidableEq
+
+/-- Region evaluation where an unused pure allocation does not affect output. -/
+def evalWithAlloc (n : AllocNode) (cont : Option Int → Int) : Int :=
+  if n.useCount == 0 then cont none else cont (some n.allocResult)
+
+/-- Pruned region evaluation after eliminating a dead pure factory or lambda. -/
+def evalPrunedAlloc (n : AllocNode) (cont : Option Int → Int) : Int :=
+  if n.isPure && n.useCount == 0 then cont none else evalWithAlloc n cont
+
+/-- Pruning a dead pure factory call or dead `NodeKind::Lambda` (`useCount = 0`)
+    preserves exact region denotation. -/
+theorem dead_factory_prune_sound (n : AllocNode) (cont : Option Int → Int) :
+    evalPrunedAlloc n cont = evalWithAlloc n cont := by
+  unfold evalPrunedAlloc evalWithAlloc
+  cases hp : n.isPure <;> cases hu : (n.useCount == 0) <;> rfl
+/--
+info: 'ZedVerify.ClosureDefunc.dead_factory_prune_sound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.dead_factory_prune_sound
+
+/-- Composing a sequence of devirtualized calls preserves end-to-end denotation. -/
+def evalCallSeq {k : Nat} : List (ClosureVal k × Int) → Int
+  | [] => 0
+  | (cl, arg) :: rest => evalIndirectApply cl arg + evalCallSeq rest
+
+def evalSpecSeq {k : Nat}
+    (specs : List (((Fin k → Int) → Int → Int) × (Fin k → Int) × Int)) : Int :=
+  match specs with
+  | [] => 0
+  | (fn, caps, arg) :: rest => evalDirectSpec fn caps arg + evalSpecSeq rest
+
+theorem defunc_composition_preserves_denotation {k : Nat}
+    (orig : List (ClosureVal k × Int))
+    (rewritten : List (((Fin k → Int) → Int → Int) × (Fin k → Int) × Int))
+    (hlen : orig.length = rewritten.length)
+    (hmatch : ∀ (i : Nat) (h1 : i < orig.length) (h2 : i < rewritten.length),
+      let (cl, arg) := orig[i]
+      let (fn, caps, rarg) := rewritten[i]
+      fn caps rarg = cl.body cl.captures arg) :
+    evalSpecSeq rewritten = evalCallSeq orig := by
+  induction orig generalizing rewritten with
+  | nil =>
+      cases rewritten with
+      | nil => rfl
+      | cons _ _ => cases hlen
+  | cons hd tl ih =>
+      cases rewritten with
+      | nil => cases hlen
+      | cons rhd rtl =>
+          have h0 := hmatch 0 (by simp) (by simp)
+          simp only [List.getElem_cons_zero] at h0
+          have htail : evalSpecSeq rtl = evalCallSeq tl := by
+            apply ih rtl (by simpa using hlen)
+            intro i h1 h2
+            have hi := hmatch (i + 1) (Nat.succ_lt_succ h1) (Nat.succ_lt_succ h2)
+            simpa using hi
+          simp only [evalSpecSeq, evalCallSeq, evalDirectSpec, evalIndirectApply, h0, htail]
+/--
+info: 'ZedVerify.ClosureDefunc.defunc_composition_preserves_denotation' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.defunc_composition_preserves_denotation
+
+/-! ### Fail-Closed Certificate Verification & `@cryptosafe` Isolation -/
+
+/-- Entry in a framed closure defunctionalization certificate. -/
+structure CertEntry where
+  applyInCryptosafe : Bool
+  mode : DevirtMode
+  lambdaCount : Nat
+  specCount : Nat
+  capCountsLen : Nat
+  anyLambdaInCryptosafe : Bool
+  allCapsMatch : Bool
+  anySpecExported : Bool
+  allAritiesMatch : Bool
+  deriving Repr, DecidableEq
+
+/-- Abstract framed `ClosureDefuncCert` mirroring `closure_defunc/verify.rs`. -/
+structure DefuncCert where
+  beforeHash : Nat
+  afterHash : Nat
+  entries : List CertEntry
+  certDigest : Nat
+  deriving Repr, DecidableEq
+
+/-- Observable module snapshot checked independently by the verifier. -/
+structure ModulePairAudit where
+  actualBeforeHash : Nat
+  actualAfterHash : Nat
+  cryptosafePreserved : Bool
+  indirectBefore : Nat
+  indirectAfter : Nat
+  deriving Repr, DecidableEq
+
+/-- Deterministic digest binding hashes and entry count (abstracting BLAKE3). -/
+def computeDigest (beforeHash afterHash entryCount : Nat) : Nat :=
+  beforeHash * 131 + afterHash * 37 + entryCount * 17 + 1
+
+/-- Expected vector length for a `DevirtMode`, returning `none` outside `2..=4`. -/
+def expectedModeLen : DevirtMode → Option Nat
+  | .direct => some 1
+  | .switch k => if 2 ≤ k && k ≤ MAX_CERT_SWITCH_TAGS then some k else none
+
+/-- Verifies one `CertEntry` fail-closed. -/
+def verifyEntry (e : CertEntry) : Bool :=
+  if e.applyInCryptosafe || e.anyLambdaInCryptosafe || e.anySpecExported then
+    false
+  else
+    match expectedModeLen e.mode with
+    | none => false
+    | some expected =>
+        (e.lambdaCount == expected) &&
+        (e.specCount == expected) &&
+        (e.capCountsLen == expected) &&
+        e.allCapsMatch &&
+        e.allAritiesMatch
+
+/-- Verifies all entries in a certificate fail-closed. -/
+def verifyEntries : List CertEntry → Bool
+  | [] => true
+  | e :: rest => verifyEntry e && verifyEntries rest
+
+/-- Independent fail-closed verifier mirroring `verify_closure_defunc_cert`. -/
+def verifyCert (audit : ModulePairAudit) (cert : DefuncCert) : Bool :=
+  (audit.actualBeforeHash == cert.beforeHash) &&
+  (audit.actualAfterHash == cert.afterHash) &&
+  (computeDigest cert.beforeHash cert.afterHash cert.entries.length == cert.certDigest) &&
+  audit.cryptosafePreserved &&
+  verifyEntries cert.entries &&
+  (cert.entries.isEmpty || decide (audit.indirectAfter < audit.indirectBefore))
+
+/-- `@cryptosafe` isolation: any violation of `cryptosafePreserved` or any entry
+    targeting a `@cryptosafe` call-site or lambda is rejected fail-closed. -/
+theorem closure_defunc_cryptosafe_isolation (audit : ModulePairAudit) (cert : DefuncCert)
+    (e : CertEntry) :
+    (audit.cryptosafePreserved = false → verifyCert audit cert = false) ∧
+    (e.applyInCryptosafe = true → verifyEntry e = false) ∧
+    (e.anyLambdaInCryptosafe = true → verifyEntry e = false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [verifyCert, h]
+  · intro h; simp [verifyEntry, h]
+  · intro h; simp [verifyEntry, h]
+/--
+info: 'ZedVerify.ClosureDefunc.closure_defunc_cryptosafe_isolation' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.closure_defunc_cryptosafe_isolation
+
+/-- Any accepted non-empty certificate guarantees strictly fewer indirect calls. -/
+theorem cert_requires_strict_indirect_reduction (audit : ModulePairAudit) (cert : DefuncCert)
+    (hne : cert.entries.isEmpty = false) (hok : verifyCert audit cert = true) :
+    audit.indirectAfter < audit.indirectBefore := by
+  simp only [verifyCert, hne, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact hok.2
+/--
+info: 'ZedVerify.ClosureDefunc.cert_requires_strict_indirect_reduction' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.cert_requires_strict_indirect_reduction
+
+/-- Negative control: unreduced indirect-call count fails closed when entries
+    are non-empty. -/
+theorem cert_rejects_unreduced_indirect_count (audit : ModulePairAudit) (cert : DefuncCert)
+    (hne : cert.entries.isEmpty = false)
+    (hge : audit.indirectBefore ≤ audit.indirectAfter) :
+    verifyCert audit cert = false := by
+  have hnotlt : ¬ (audit.indirectAfter < audit.indirectBefore) := by omega
+  simp [verifyCert, hne, hnotlt]
+/--
+info: 'ZedVerify.ClosureDefunc.cert_rejects_unreduced_indirect_count' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.cert_rejects_unreduced_indirect_count
+
+/-- Negative control: tampering `beforeHash`, `afterHash`, or `certDigest` fails
+    closed. -/
+theorem cert_rejects_digest_tamper (audit : ModulePairAudit) (cert : DefuncCert)
+    (htamper : audit.actualBeforeHash ≠ cert.beforeHash ∨
+               audit.actualAfterHash ≠ cert.afterHash ∨
+               computeDigest cert.beforeHash cert.afterHash cert.entries.length ≠ cert.certDigest) :
+    verifyCert audit cert = false := by
+  have hne : ∀ a b : Nat, a ≠ b → (a == b) = false := by
+    intro a b h
+    cases heq : (a == b) with
+    | false => rfl
+    | true => exact False.elim (h (Nat.eq_of_beq_eq_true heq))
+  rcases htamper with h1 | h2 | h3
+  · simp [verifyCert, hne _ _ h1]
+  · simp [verifyCert, hne _ _ h2]
+  · simp [verifyCert, hne _ _ h3]
+/--
+info: 'ZedVerify.ClosureDefunc.cert_rejects_digest_tamper' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.cert_rejects_digest_tamper
+
+/-- Negative control: tagged-switch modes outside `2..=4` tags are rejected. -/
+theorem cert_rejects_switch_tag_overflow (e : CertEntry) (k : Nat)
+    (hmode : e.mode = .switch k) (hbad : k < 2 ∨ MAX_CERT_SWITCH_TAGS < k) :
+    verifyEntry e = false := by
+  have hnone : expectedModeLen (.switch k) = none := by
+    unfold expectedModeLen MAX_CERT_SWITCH_TAGS at *
+    have hcond : (decide (2 ≤ k) && decide (k ≤ 4)) = false := by
+      rcases hbad with h1 | h2
+      · have : decide (2 ≤ k) = false := decide_eq_false (by omega)
+        simp [this]
+      · have : decide (k ≤ 4) = false := decide_eq_false (by omega)
+        simp [this]
+    simp [hcond]
+  unfold verifyEntry
+  rw [hmode, hnone]
+  cases e.applyInCryptosafe <;> cases e.anyLambdaInCryptosafe <;> cases e.anySpecExported <;> rfl
+/--
+info: 'ZedVerify.ClosureDefunc.cert_rejects_switch_tag_overflow' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.cert_rejects_switch_tag_overflow
+
+/-- Negative control: exported specialized functions or arity mismatches are
+    rejected fail-closed. -/
+theorem cert_rejects_exported_or_arity_mismatch (e : CertEntry)
+    (hbad : e.anySpecExported = true ∨ e.allAritiesMatch = false ∨ e.allCapsMatch = false) :
+    verifyEntry e = false := by
+  rcases hbad with h1 | h2 | h3
+  · simp [verifyEntry, h1]
+  · unfold verifyEntry
+    cases e.applyInCryptosafe <;> cases e.anyLambdaInCryptosafe <;> cases e.anySpecExported <;>
+      cases expectedModeLen e.mode <;> simp [h2]
+  · unfold verifyEntry
+    cases e.applyInCryptosafe <;> cases e.anyLambdaInCryptosafe <;> cases e.anySpecExported <;>
+      cases expectedModeLen e.mode <;> simp [h3]
+/--
+info: 'ZedVerify.ClosureDefunc.cert_rejects_exported_or_arity_mismatch' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.cert_rejects_exported_or_arity_mismatch
+
+/-- Concrete positive witnesses and tamper negative controls. -/
+def sampleDirectEntry : CertEntry :=
+  ⟨false, .direct, 1, 1, 1, false, true, false, true⟩
+
+def sampleSwitch3Entry : CertEntry :=
+  ⟨false, .switch 3, 3, 3, 3, false, true, false, true⟩
+
+def sampleBadSwitch5 : CertEntry :=
+  ⟨false, .switch 5, 5, 5, 5, false, true, false, true⟩
+
+def sampleAudit : ModulePairAudit :=
+  ⟨101, 202, true, 4, 2⟩
+
+def sampleValidCert : DefuncCert :=
+  ⟨101, 202, [sampleDirectEntry, sampleSwitch3Entry], computeDigest 101 202 2⟩
+
+def sampleTamperedCert : DefuncCert :=
+  { sampleValidCert with certDigest := sampleValidCert.certDigest + 1 }
+
+theorem cert_accepts_valid_direct_and_switch_witness :
+    verifyCert sampleAudit sampleValidCert = true ∧
+    verifyCert sampleAudit sampleTamperedCert = false ∧
+    verifyEntry sampleBadSwitch5 = false ∧
+    verifyCert { sampleAudit with indirectAfter := 4 } sampleValidCert = false := by
+  refine ⟨by decide, by decide, by decide, by decide⟩
+/--
+info: 'ZedVerify.ClosureDefunc.cert_accepts_valid_direct_and_switch_witness' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ClosureDefunc.cert_accepts_valid_direct_and_switch_witness
+
+end ZedVerify.ClosureDefunc
+
+/-
+  ZedVerify.UnmodeledFp — Machine-checked Lean 4 soundness proofs for
+  `docs/TODO.md` §6.2 Opaque Deterministic FP/SIMD `unmodeledStep` Abstraction
+  over ISA-Generic `MOp` States:
+  * Exact disjoint-memory frame preservation (`unmodeled_step_preserves_disjoint_mem`),
+  * Exact PC advancement (`unmodeled_step_advances_pc_exact`),
+  * Register-only full memory preservation (`reg_only_unmodeled_preserves_all_mem`),
+  * Disjoint register & flag frame preservation,
+  * Single-step and multi-step concrete semantics refinement
+    (`unmodeled_step_refines_concrete`, `unmodeled_trace_refines_concrete`),
+  * DOIT / DIT / `Zkt` `@cryptosafe` trace-obliviousness across `unmodeledStep`,
+  * Fail-closed rejection of secret-indexed memory footprints and secret
+    variable-latency FP operations.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.UnmodeledFp
+
+/-- Decidable membership test for `Nat` IDs (registers, flags, addresses). -/
+def memNat (x : Nat) : List Nat → Bool
+  | [] => false
+  | y :: ys => if x == y then true else memNat x ys
+
+theorem memNat_append (x : Nat) (a b : List Nat) :
+    memNat x (a ++ b) = (memNat x a || memNat x b) := by
+  induction a with
+  | nil => rfl
+  | cons y ys ih =>
+      simp only [List.cons_append, memNat]
+      cases (x == y) with
+      | true => rfl
+      | false => exact ih
+/--
+info: 'ZedVerify.UnmodeledFp.memNat_append' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.memNat_append
+
+/-- ISA-generic `MOp` machine state (`pc`, register file, flags, memory). -/
+structure MOpState where
+  pc : Nat
+  regs : Nat → Nat
+  flags : Nat → Bool
+  mem : Nat → Nat
+
+/-- Memory footprint classification of an unmodeled FP/SIMD instruction. -/
+inductive MemFootprint where
+  | regOnly
+  | memWrite (addrs : List Nat)
+  deriving Repr, DecidableEq
+
+/-- Written memory addresses extracted from a `MemFootprint`. -/
+def MemFootprint.writtenAddrs : MemFootprint → List Nat
+  | .regOnly => []
+  | .memWrite addrs => addrs
+
+/-- Deterministic footprint descriptor for an unmodeled FP/SIMD step. -/
+structure UnmodeledFp where
+  writtenRegs : List Nat
+  writtenFlags : List Nat
+  memFootprint : MemFootprint
+  pcDelta : Nat
+  readRegs : List Nat
+  addrRegs : List Nat
+  deriving Repr, DecidableEq
+
+/-- Opaque deterministic `unmodeledStep` abstraction over `MOpState`: applies
+    `sem` strictly within `fp`'s declared register, flag, and memory write
+    footprints and advances `pc` by `fp.pcDelta`. -/
+def unmodeledStep (fp : UnmodeledFp) (sem : MOpState → MOpState) (s : MOpState) : MOpState :=
+  let s' := sem s
+  { pc := s.pc + fp.pcDelta
+    regs := fun r => if memNat r fp.writtenRegs then s'.regs r else s.regs r
+    flags := fun f => if memNat f fp.writtenFlags then s'.flags f else s.flags f
+    mem := match fp.memFootprint with
+      | .regOnly => s.mem
+      | .memWrite addrs => fun a => if memNat a addrs then s'.mem a else s.mem a }
+
+/-- Any address outside `fp.memFootprint.writtenAddrs` is bit-identically
+    preserved across `unmodeledStep`. -/
+theorem unmodeled_step_preserves_disjoint_mem (fp : UnmodeledFp)
+    (sem : MOpState → MOpState) (s : MOpState) (a : Nat)
+    (hdisj : memNat a fp.memFootprint.writtenAddrs = false) :
+    (unmodeledStep fp sem s).mem a = s.mem a := by
+  unfold unmodeledStep
+  cases hfp : fp.memFootprint with
+  | regOnly => rfl
+  | memWrite addrs =>
+      simp only [MemFootprint.writtenAddrs, hfp] at hdisj
+      simp [hdisj]
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_step_preserves_disjoint_mem' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_step_preserves_disjoint_mem
+
+/-- `unmodeledStep` advances `pc` by exactly `fp.pcDelta`. -/
+theorem unmodeled_step_advances_pc_exact (fp : UnmodeledFp)
+    (sem : MOpState → MOpState) (s : MOpState) :
+    (unmodeledStep fp sem s).pc = s.pc + fp.pcDelta := rfl
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_step_advances_pc_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_step_advances_pc_exact
+
+/-- Register-only unmodeled FP/SIMD instructions preserve the entire memory map
+    bit-identically. -/
+theorem reg_only_unmodeled_preserves_all_mem (fp : UnmodeledFp)
+    (sem : MOpState → MOpState) (s : MOpState)
+    (hreg : fp.memFootprint = .regOnly) :
+    (unmodeledStep fp sem s).mem = s.mem := by
+  simp [unmodeledStep, hreg]
+/--
+info: 'ZedVerify.UnmodeledFp.reg_only_unmodeled_preserves_all_mem' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.reg_only_unmodeled_preserves_all_mem
+
+/-- Disjoint registers and flags are preserved bit-identically across
+    `unmodeledStep`. -/
+theorem unmodeled_step_preserves_disjoint_regs_flags (fp : UnmodeledFp)
+    (sem : MOpState → MOpState) (s : MOpState) (r f : Nat)
+    (hr : memNat r fp.writtenRegs = false) (hf : memNat f fp.writtenFlags = false) :
+    (unmodeledStep fp sem s).regs r = s.regs r ∧
+    (unmodeledStep fp sem s).flags f = s.flags f := by
+  simp [unmodeledStep, hr, hf]
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_step_preserves_disjoint_regs_flags' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_step_preserves_disjoint_regs_flags
+
+/-- Concrete instruction refinement contract: `sem` respects `fp`'s declared
+    PC delta, register/flag write sets, and memory write footprint. -/
+def ConcreteRefines (fp : UnmodeledFp) (sem : MOpState → MOpState) : Prop :=
+  ∀ s : MOpState,
+    (sem s).pc = s.pc + fp.pcDelta ∧
+    (∀ r, memNat r fp.writtenRegs = false → (sem s).regs r = s.regs r) ∧
+    (∀ f, memNat f fp.writtenFlags = false → (sem s).flags f = s.flags f) ∧
+    (∀ a, memNat a fp.memFootprint.writtenAddrs = false → (sem s).mem a = s.mem a)
+
+/-- Single-step refinement: whenever a concrete instruction obeys `ConcreteRefines`,
+    `unmodeledStep fp sem` is extensionally identical to `sem`. -/
+theorem unmodeled_step_refines_concrete (fp : UnmodeledFp)
+    (sem : MOpState → MOpState) (href : ConcreteRefines fp sem) (s : MOpState) :
+    unmodeledStep fp sem s = sem s := by
+  have ⟨hpc, hregs, hflags, hmem⟩ := href s
+  cases hsem : sem s with
+  | mk pc' regs' flags' mem' =>
+      simp only [hsem] at hpc hregs hflags hmem
+      unfold unmodeledStep
+      simp only [hsem]
+      congr 1
+      · exact hpc.symm
+      · funext r
+        cases hr : memNat r fp.writtenRegs with
+        | true => rfl
+        | false => exact (hregs r hr).symm
+      · funext f
+        cases hf : memNat f fp.writtenFlags with
+        | true => rfl
+        | false => exact (hflags f hf).symm
+      · cases hfp : fp.memFootprint with
+        | regOnly =>
+            funext a
+            exact (hmem a (by simp [MemFootprint.writtenAddrs, hfp, memNat])).symm
+        | memWrite addrs =>
+            funext a
+            dsimp only
+            cases ha : memNat a addrs with
+            | true => rfl
+            | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte]
+                exact (hmem a (by simp [MemFootprint.writtenAddrs, hfp, ha])).symm
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_step_refines_concrete' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_step_refines_concrete
+
+/-- One step in an unmodeled FP/SIMD trace pairing footprint and semantics. -/
+structure UnmodeledStepItem where
+  fp : UnmodeledFp
+  sem : MOpState → MOpState
+
+/-- Executes a trace under the `unmodeledStep` abstraction. -/
+def execUnmodeledTrace : List UnmodeledStepItem → MOpState → MOpState
+  | [], s => s
+  | it :: rest, s => execUnmodeledTrace rest (unmodeledStep it.fp it.sem s)
+
+/-- Executes the same trace directly under concrete semantics. -/
+def execConcreteTrace : List UnmodeledStepItem → MOpState → MOpState
+  | [], s => s
+  | it :: rest, s => execConcreteTrace rest (it.sem s)
+
+/-- Union of all written memory addresses across an unmodeled trace. -/
+def traceWrittenMem : List UnmodeledStepItem → List Nat
+  | [] => []
+  | it :: rest => it.fp.memFootprint.writtenAddrs ++ traceWrittenMem rest
+
+/-- Multi-step refinement: if every item in `trace` obeys `ConcreteRefines`,
+    `execUnmodeledTrace` agrees exactly with `execConcreteTrace`. -/
+theorem unmodeled_trace_refines_concrete (trace : List UnmodeledStepItem) (s : MOpState)
+    (hall : ∀ it ∈ trace, ConcreteRefines it.fp it.sem) :
+    execUnmodeledTrace trace s = execConcreteTrace trace s := by
+  induction trace generalizing s with
+  | nil => rfl
+  | cons it rest ih =>
+      have hhd : ConcreteRefines it.fp it.sem := hall it (List.mem_cons_self ..)
+      have htl : ∀ x ∈ rest, ConcreteRefines x.fp x.sem :=
+        fun x hx => hall x (List.mem_cons_of_mem it hx)
+      simp only [execUnmodeledTrace, execConcreteTrace]
+      rw [unmodeled_step_refines_concrete it.fp it.sem hhd s]
+      exact ih (it.sem s) htl
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_trace_refines_concrete' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_trace_refines_concrete
+
+/-- Multi-step disjoint memory preservation across an entire unmodeled trace. -/
+theorem unmodeled_trace_preserves_disjoint_mem (trace : List UnmodeledStepItem)
+    (s : MOpState) (a : Nat) (hdisj : memNat a (traceWrittenMem trace) = false) :
+    (execUnmodeledTrace trace s).mem a = s.mem a := by
+  induction trace generalizing s with
+  | nil => rfl
+  | cons it rest ih =>
+      simp only [traceWrittenMem, memNat_append, Bool.or_eq_false_iff] at hdisj
+      simp only [execUnmodeledTrace]
+      rw [ih (unmodeledStep it.fp it.sem s) hdisj.2]
+      exact unmodeled_step_preserves_disjoint_mem it.fp it.sem s a hdisj.1
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_trace_preserves_disjoint_mem' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_trace_preserves_disjoint_mem
+
+/-! ### DOIT / DIT / `Zkt` `@cryptosafe` Trace-Obliviousness over `unmodeledStep` -/
+
+/-- Constant-time hardware ISA profiles supported by `@cryptosafe`. -/
+inductive IsaProfile where
+  | x86Doit
+  | armDit
+  | riscvZkt
+  deriving Repr, DecidableEq
+
+/-- FP/SIMD operation classes for `unmodeledStep` `@cryptosafe` checking. -/
+inductive FpSimdClass where
+  | ctSimdAdd
+  | ctSimdXor
+  | ctAesRound
+  | ctClmul
+  | varFpDiv
+  | varFpSqrt
+  deriving Repr, DecidableEq
+
+/-- Constant-time hardware whitelist across x86-64 DOIT, AArch64 DIT, and
+    RISC-V `Zkt`. -/
+def isaFpSimdAllowed : IsaProfile → FpSimdClass → Bool
+  | _, .varFpDiv => false
+  | _, .varFpSqrt => false
+  | _, _ => true
+
+/-- Latency model: whitelisted classes have data-independent cycles; variable
+    FP div/sqrt depend on operand values. -/
+def fpSimdLatency (cls : FpSimdClass) (opVals : List Nat) : Nat :=
+  match cls with
+  | .ctSimdAdd | .ctSimdXor => 1
+  | .ctAesRound | .ctClmul => 4
+  | .varFpDiv => match opVals with | 0 :: _ => 4 | _ => 18
+  | .varFpSqrt => match opVals with | 0 :: _ => 3 | _ => 22
+
+theorem isa_whitelists_reject_var_fp_ops (isa : IsaProfile) :
+    isaFpSimdAllowed isa .varFpDiv = false ∧
+    isaFpSimdAllowed isa .varFpSqrt = false ∧
+    isaFpSimdAllowed isa .ctSimdXor = true ∧
+    isaFpSimdAllowed isa .ctAesRound = true := by
+  cases isa <;> exact ⟨rfl, rfl, rfl, rfl⟩
+/--
+info: 'ZedVerify.UnmodeledFp.isa_whitelists_reject_var_fp_ops' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.isa_whitelists_reject_var_fp_ops
+
+/-- Register taint map (`true` = secret, `false` = public). -/
+abbrev TaintMap := Nat → Bool
+
+def anyTainted (tm : TaintMap) : List Nat → Bool
+  | [] => false
+  | r :: rs => tm r || anyTainted tm rs
+
+def propagateFpTaint (tm : TaintMap) (fp : UnmodeledFp) : TaintMap :=
+  let sec := anyTainted tm fp.readRegs
+  fun r => if memNat r fp.writtenRegs then sec else tm r
+
+/-- An annotated unmodeled FP/SIMD operation for `@cryptosafe` trace analysis. -/
+structure CryptosafeFpOp where
+  cls : FpSimdClass
+  fp : UnmodeledFp
+  sem : List Nat → Nat → Nat
+
+/-- Observable microarchitectural event: `(pc, addrOperands, cycles)`. -/
+structure ObsEvent where
+  pc : Nat
+  addrVals : List Nat
+  cycles : Nat
+  deriving Repr, DecidableEq
+
+/-- Decidable `@cryptosafe` check for an unmodeled FP/SIMD op:
+    1. All memory address registers must be public (fail-closed on secret-indexed
+       memory footprints).
+    2. If any read operand is secret, `cls` must be ISA-whitelisted. -/
+def verifyCryptosafeFpOp (isa : IsaProfile) (tm : TaintMap) (op : CryptosafeFpOp) : Bool :=
+  !(anyTainted tm op.fp.addrRegs) &&
+  (if anyTainted tm op.fp.readRegs then isaFpSimdAllowed isa op.cls else true)
+
+def verifyCryptosafeFpProg (isa : IsaProfile) : TaintMap → List CryptosafeFpOp → Bool
+  | _, [] => true
+  | tm, op :: rest =>
+      verifyCryptosafeFpOp isa tm op &&
+      verifyCryptosafeFpProg isa (propagateFpTaint tm op.fp) rest
+
+def execFpOp (op : CryptosafeFpOp) (s : MOpState) : MOpState × ObsEvent :=
+  let rdVals := op.fp.readRegs.map s.regs
+  let addrVals := op.fp.addrRegs.map s.regs
+  let outRegs := op.sem rdVals
+  let s' := { s with
+    pc := s.pc + op.fp.pcDelta
+    regs := fun r => if memNat r op.fp.writtenRegs then outRegs r else s.regs r }
+  (s', { pc := s.pc, addrVals := addrVals, cycles := fpSimdLatency op.cls rdVals })
+
+def execFpProg : List CryptosafeFpOp → MOpState → MOpState × List ObsEvent
+  | [], s => (s, [])
+  | op :: rest, s =>
+      let (s1, ev) := execFpOp op s
+      let (s2, tr) := execFpProg rest s1
+      (s2, ev :: tr)
+
+def LowEquiv (tm : TaintMap) (s1 s2 : MOpState) : Prop :=
+  s1.pc = s2.pc ∧ ∀ r, tm r = false → s1.regs r = s2.regs r
+
+theorem unmodeled_cryptosafe_preserves_low_equiv (isa : IsaProfile) (tm : TaintMap)
+    (op : CryptosafeFpOp) (s1 s2 : MOpState)
+    (_hchk : verifyCryptosafeFpOp isa tm op = true) (heq : LowEquiv tm s1 s2) :
+    LowEquiv (propagateFpTaint tm op.fp) (execFpOp op s1).1 (execFpOp op s2).1 := by
+  have hmap : ∀ rs, anyTainted tm rs = false → rs.map s1.regs = rs.map s2.regs := by
+    intro rs hrs
+    induction rs with
+    | nil => rfl
+    | cons x xs ih =>
+        simp only [anyTainted, Bool.or_eq_false_iff] at hrs
+        simp only [List.map_cons, heq.2 x hrs.1, ih hrs.2]
+  refine ⟨by simp [execFpOp, heq.1], ?_⟩
+  intro r hr
+  simp only [propagateFpTaint] at hr
+  simp only [execFpOp]
+  cases hw : memNat r op.fp.writtenRegs with
+  | true =>
+      rw [hw] at hr
+      simp only [↓reduceIte] at hr ⊢
+      rw [hmap op.fp.readRegs hr]
+  | false =>
+      rw [hw] at hr
+      simp only [Bool.false_eq_true, ↓reduceIte] at hr ⊢
+      exact heq.2 r hr
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_cryptosafe_preserves_low_equiv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_cryptosafe_preserves_low_equiv
+
+/-- Multi-step `@cryptosafe` trace-obliviousness across `unmodeledStep` FP/SIMD
+    programs on x86-64 DOIT, AArch64 DIT, and RISC-V `Zkt`. -/
+theorem unmodeled_cryptosafe_trace_oblivious (isa : IsaProfile)
+    (prog : List CryptosafeFpOp) (tm : TaintMap) (s1 s2 : MOpState)
+    (hchk : verifyCryptosafeFpProg isa tm prog = true) (heq : LowEquiv tm s1 s2) :
+    (execFpProg prog s1).2 = (execFpProg prog s2).2 := by
+  have hmap : ∀ (t : TaintMap) (a b : MOpState), LowEquiv t a b →
+      ∀ rs, anyTainted t rs = false → rs.map a.regs = rs.map b.regs := by
+    intro t a b hle rs hrs
+    induction rs with
+    | nil => rfl
+    | cons x xs ih =>
+        simp only [anyTainted, Bool.or_eq_false_iff] at hrs
+        simp only [List.map_cons, hle.2 x hrs.1, ih hrs.2]
+  have hwl : ∀ cls v1 v2, isaFpSimdAllowed isa cls = true →
+      fpSimdLatency cls v1 = fpSimdLatency cls v2 := by
+    intro cls v1 v2 hw
+    cases isa <;> cases cls <;> first | rfl | cases hw
+  induction prog generalizing tm s1 s2 with
+  | nil => rfl
+  | cons op rest ih =>
+      simp only [verifyCryptosafeFpProg, Bool.and_eq_true] at hchk
+      have hstep := hchk.1
+      simp only [verifyCryptosafeFpOp, Bool.and_eq_true, Bool.not_eq_true'] at hstep
+      have haddr : op.fp.addrRegs.map s1.regs = op.fp.addrRegs.map s2.regs :=
+        hmap tm s1 s2 heq op.fp.addrRegs hstep.1
+      have hcyc : fpSimdLatency op.cls (op.fp.readRegs.map s1.regs) =
+          fpSimdLatency op.cls (op.fp.readRegs.map s2.regs) := by
+        cases hrd : anyTainted tm op.fp.readRegs with
+        | true =>
+            have hallow : isaFpSimdAllowed isa op.cls = true := by simpa [hrd] using hstep.2
+            exact hwl op.cls _ _ hallow
+        | false =>
+            rw [hmap tm s1 s2 heq op.fp.readRegs hrd]
+      have hev : (execFpOp op s1).2 = (execFpOp op s2).2 := by
+        simp only [execFpOp, heq.1, haddr, hcyc]
+      have hnext := unmodeled_cryptosafe_preserves_low_equiv isa tm op s1 s2 hchk.1 heq
+      have hrest := ih (propagateFpTaint tm op.fp) (execFpOp op s1).1 (execFpOp op s2).1 hchk.2 hnext
+      simp only [execFpProg, hev, hrest]
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_cryptosafe_trace_oblivious' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_cryptosafe_trace_oblivious
+
+/-- Fail-closed rejection of secret-indexed memory footprints. -/
+theorem unmodeled_cryptosafe_rejects_secret_mem_footprint (isa : IsaProfile)
+    (tm : TaintMap) (op : CryptosafeFpOp)
+    (hsec : anyTainted tm op.fp.addrRegs = true) :
+    verifyCryptosafeFpOp isa tm op = false := by
+  simp [verifyCryptosafeFpOp, hsec]
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_cryptosafe_rejects_secret_mem_footprint' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_cryptosafe_rejects_secret_mem_footprint
+
+/-- Fail-closed rejection of variable-latency FP ops on secret operands. -/
+theorem unmodeled_cryptosafe_rejects_secret_var_fp (isa : IsaProfile)
+    (tm : TaintMap) (op : CryptosafeFpOp)
+    (hsec : anyTainted tm op.fp.readRegs = true)
+    (hvar : op.cls = .varFpDiv ∨ op.cls = .varFpSqrt) :
+    verifyCryptosafeFpOp isa tm op = false := by
+  rcases hvar with h1 | h2
+  · cases isa <;> simp [verifyCryptosafeFpOp, hsec, h1, isaFpSimdAllowed]
+  · cases isa <;> simp [verifyCryptosafeFpOp, hsec, h2, isaFpSimdAllowed]
+/--
+info: 'ZedVerify.UnmodeledFp.unmodeled_cryptosafe_rejects_secret_var_fp' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnmodeledFp.unmodeled_cryptosafe_rejects_secret_var_fp
+
+end ZedVerify.UnmodeledFp
+
+/-
+  ZedVerify.PackedInt — Machine-checked Lean 4 soundness proofs for
+  Sub-Byte Integer & Balanced-Ternary `t1_58` Packed Codecs
+  (`crates/zed-num/src/packed_int/codecs.rs` &
+  `zed/selfhost/num/packed_int_codecs.zed`):
+  * Exact byte-ceiling formula (`packed_bytes_ceil_exact`),
+  * Unsigned `u4` (2 nibbles/byte) and `u2` (4 lanes/byte) pack/unpack
+    exactness (`pack_unpack_u4_exact`, `pack_unpack_u2_exact`),
+  * Signed two's-complement `i4` (`-8..=7`) and `i2` (`-2..=1`) pack/unpack
+    exactness (`pack_unpack_i4_exact`, `pack_unpack_i2_exact`),
+  * Bipolar `i1` (`{-1, +1}`) round-trip (`bipolar_i1_roundtrip`) and exact
+    XNOR-popcount dot-product identity (`bipolar_xnor_dot_equiv`),
+  * Balanced-ternary `t1_58` 2-bit codec round-trip, reserved `0b11` rejection,
+    and multiplier-free dot-product equivalence (`t158_2bit_roundtrip`,
+    `t158_2bit_dot_equiv`),
+  * Balanced-ternary `t1_58` base-3 (5 trits/byte) range bound `< 243`,
+    exact 5-trit round-trip, and fail-closed `≥ 243` rejection
+    (`t158_base3_range_bound`, `t158_base3_roundtrip`),
+  * Concrete positive and negative codec witnesses.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.PackedInt
+
+/-- Dense packed byte count `(count * width + 7) / 8` mirroring `div_ceil(8)`. -/
+def packedBytesCeil (count width : Nat) : Nat :=
+  (count * width + 7) / 8
+
+/-- `packedBytesCeil` is the exact tight ceiling in bytes for `count * width`
+    bits: `8 * bytes` covers all bits with `< 8` padding bits. -/
+theorem packed_bytes_ceil_exact (count width : Nat) :
+    count * width ≤ 8 * packedBytesCeil count width ∧
+    8 * packedBytesCeil count width < count * width + 8 := by
+  unfold packedBytesCeil
+  omega
+/--
+info: 'ZedVerify.PackedInt.packed_bytes_ceil_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.packed_bytes_ceil_exact
+
+/-! ### 1. Unsigned Sub-Byte Codecs (`u4` & `u2`) -/
+
+/-- Packs two `u4` nibbles `(lo, hi)` into one byte (low nibble first). -/
+def packU4Pair (lo hi : Nat) : Nat := lo + 16 * hi
+
+/-- Unpacks low and high `u4` nibbles from one byte. -/
+def unpackU4Lo (b : Nat) : Nat := b % 16
+def unpackU4Hi (b : Nat) : Nat := (b / 16) % 16
+
+theorem pack_unpack_u4_exact (lo hi : Nat) (hlo : lo < 16) (hhi : hi < 16) :
+    packU4Pair lo hi < 256 ∧
+    unpackU4Lo (packU4Pair lo hi) = lo ∧
+    unpackU4Hi (packU4Pair lo hi) = hi := by
+  unfold packU4Pair unpackU4Lo unpackU4Hi
+  omega
+/--
+info: 'ZedVerify.PackedInt.pack_unpack_u4_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.pack_unpack_u4_exact
+
+/-- Packs four `u2` lanes `(x0, x1, x2, x3)` into one byte (LSB-first). -/
+def packU2Quad (x0 x1 x2 x3 : Nat) : Nat :=
+  x0 + 4 * x1 + 16 * x2 + 64 * x3
+
+/-- Unpacks lane `k ∈ {0, 1, 2, 3}` of a `u2`-packed byte. -/
+def unpackU2Lane (b k : Nat) : Nat :=
+  (b / (4 ^ k)) % 4
+
+theorem pack_unpack_u2_exact (x0 x1 x2 x3 : Nat)
+    (h0 : x0 < 4) (h1 : x1 < 4) (h2 : x2 < 4) (h3 : x3 < 4) :
+    packU2Quad x0 x1 x2 x3 < 256 ∧
+    unpackU2Lane (packU2Quad x0 x1 x2 x3) 0 = x0 ∧
+    unpackU2Lane (packU2Quad x0 x1 x2 x3) 1 = x1 ∧
+    unpackU2Lane (packU2Quad x0 x1 x2 x3) 2 = x2 ∧
+    unpackU2Lane (packU2Quad x0 x1 x2 x3) 3 = x3 := by
+  unfold packU2Quad unpackU2Lane
+  omega
+/--
+info: 'ZedVerify.PackedInt.pack_unpack_u2_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.pack_unpack_u2_exact
+
+/-! ### 2. Signed Sub-Byte Two's-Complement Codecs (`i4` & `i2`) -/
+
+/-- Encodes signed `i4` (`-8..=7`) to its 4-bit two's-complement nibble. -/
+def encI4 (v : Int) : Nat :=
+  if v < 0 then (v + 16).toNat else v.toNat
+
+/-- Decodes a 4-bit nibble (`0..15`) to signed `i4` (`-8..=7`). -/
+def decI4 (nib : Nat) : Int :=
+  if nib ≥ 8 then (nib : Int) - 16 else (nib : Int)
+
+/-- Packs and unpacks two `i4` values in one byte (low nibble first). -/
+def packI4Pair (v0 v1 : Int) : Nat := packU4Pair (encI4 v0) (encI4 v1)
+def unpackI4Lo (b : Nat) : Int := decI4 (unpackU4Lo b)
+def unpackI4Hi (b : Nat) : Int := decI4 (unpackU4Hi b)
+
+theorem pack_unpack_i4_exact (v0 v1 : Int)
+    (h0 : -8 ≤ v0 ∧ v0 ≤ 7) (h1 : -8 ≤ v1 ∧ v1 ≤ 7) :
+    packI4Pair v0 v1 < 256 ∧
+    unpackI4Lo (packI4Pair v0 v1) = v0 ∧
+    unpackI4Hi (packI4Pair v0 v1) = v1 := by
+  have henc : ∀ v : Int, -8 ≤ v ∧ v ≤ 7 → encI4 v < 16 ∧ decI4 (encI4 v) = v := by
+    intro v hv
+    unfold encI4 decI4
+    split <;> omega
+  have ⟨b0, d0⟩ := henc v0 h0
+  have ⟨b1, d1⟩ := henc v1 h1
+  have ⟨hpack, hlo, hhi⟩ := pack_unpack_u4_exact (encI4 v0) (encI4 v1) b0 b1
+  unfold packI4Pair unpackI4Lo unpackI4Hi
+  rw [hlo, hhi, d0, d1]
+  exact ⟨hpack, rfl, rfl⟩
+/--
+info: 'ZedVerify.PackedInt.pack_unpack_i4_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.pack_unpack_i4_exact
+
+/-- Encodes signed `i2` (`-2..=1`) to its 2-bit two's-complement code (`0..3`). -/
+def encI2 (v : Int) : Nat :=
+  if v < 0 then (v + 4).toNat else v.toNat
+
+/-- Decodes a 2-bit code (`0..3`) to signed `i2` (`-2..=1`). -/
+def decI2 (c : Nat) : Int :=
+  if c ≥ 2 then (c : Int) - 4 else (c : Int)
+
+theorem pack_unpack_i2_exact (v0 v1 v2 v3 : Int)
+    (h0 : -2 ≤ v0 ∧ v0 ≤ 1) (h1 : -2 ≤ v1 ∧ v1 ≤ 1)
+    (h2 : -2 ≤ v2 ∧ v2 ≤ 1) (h3 : -2 ≤ v3 ∧ v3 ≤ 1) :
+    let b := packU2Quad (encI2 v0) (encI2 v1) (encI2 v2) (encI2 v3)
+    b < 256 ∧
+    decI2 (unpackU2Lane b 0) = v0 ∧
+    decI2 (unpackU2Lane b 1) = v1 ∧
+    decI2 (unpackU2Lane b 2) = v2 ∧
+    decI2 (unpackU2Lane b 3) = v3 := by
+  have henc : ∀ v : Int, -2 ≤ v ∧ v ≤ 1 → encI2 v < 4 ∧ decI2 (encI2 v) = v := by
+    intro v hv
+    unfold encI2 decI2
+    split <;> omega
+  have ⟨b0, d0⟩ := henc v0 h0; have ⟨b1, d1⟩ := henc v1 h1
+  have ⟨b2, d2⟩ := henc v2 h2; have ⟨b3, d3⟩ := henc v3 h3
+  have ⟨hpack, l0, l1, l2, l3⟩ :=
+    pack_unpack_u2_exact (encI2 v0) (encI2 v1) (encI2 v2) (encI2 v3) b0 b1 b2 b3
+  dsimp only
+  rw [l0, l1, l2, l3, d0, d1, d2, d3]
+  exact ⟨hpack, rfl, rfl, rfl, rfl⟩
+/--
+info: 'ZedVerify.PackedInt.pack_unpack_i2_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.pack_unpack_i2_exact
+
+/-! ### 3. Bipolar `i1` Codec & Exact XNOR-Popcount Dot Product -/
+
+/-- Encodes bipolar `i1` (`-1 => false`, `+1 => true`). -/
+def encBipolar (v : Int) : Bool := decide (v == 1)
+
+/-- Decodes bipolar bit (`false => -1`, `true => +1`). -/
+def decBipolar (b : Bool) : Int := if b then 1 else -1
+
+theorem bipolar_i1_roundtrip (v : Int) (b : Bool) (hv : v = -1 ∨ v = 1) :
+    decBipolar (encBipolar v) = v ∧ encBipolar (decBipolar b) = b := by
+  constructor
+  · rcases hv with rfl | rfl <;> rfl
+  · cases b <;> rfl
+/--
+info: 'ZedVerify.PackedInt.bipolar_i1_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.bipolar_i1_roundtrip
+
+/-- Exact bipolar dot product `∑ decBipolar(a_i) * decBipolar(b_i)`. -/
+def bipolarDot : List Bool → List Bool → Int
+  | [], _ => 0
+  | _, [] => 0
+  | a :: as, b :: bs => decBipolar a * decBipolar b + bipolarDot as bs
+
+/-- XNOR agreement count `popcnt(XNOR(a, b))`. -/
+def xnorAgree : List Bool → List Bool → Nat
+  | [], _ => 0
+  | _, [] => 0
+  | a :: as, b :: bs => (if a == b then 1 else 0) + xnorAgree as bs
+
+/-- Exact XNOR-popcount identity mirroring `xnor_popcount_dot_i1`:
+    `sum_{i=0..n} a_i * b_i = 2 * popcnt(XNOR(a, b)) - n`. -/
+theorem bipolar_xnor_dot_equiv (a b : List Bool) (hlen : a.length = b.length) :
+    bipolarDot a b = 2 * (xnorAgree a b : Int) - (a.length : Int) := by
+  induction a generalizing b with
+  | nil =>
+      cases b with
+      | nil => rfl
+      | cons _ _ => cases hlen
+  | cons x xs ih =>
+      cases b with
+      | nil => cases hlen
+      | cons y ys =>
+          have hsub := ih ys (by simpa using hlen)
+          simp only [bipolarDot, xnorAgree, List.length_cons, hsub]
+          cases x <;> cases y <;> simp [decBipolar] <;> omega
+/--
+info: 'ZedVerify.PackedInt.bipolar_xnor_dot_equiv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.bipolar_xnor_dot_equiv
+
+/-! ### 4. Balanced-Ternary `t1_58` 2-Bit & Base-3 Codecs -/
+
+/-- Valid balanced-ternary trit predicate (`t ∈ {-1, 0, +1}`). -/
+def IsTrit (t : Int) : Prop := t = -1 ∨ t = 0 ∨ t = 1
+
+/-- 2-bit ternary encoding (`0 => 0, +1 => 1, -1 => 2`). -/
+def encT158_2b (t : Int) : Nat :=
+  if t == 0 then 0 else if t == 1 then 1 else 2
+
+/-- 2-bit ternary decoding rejecting reserved `0b11` (`3`) fail-closed. -/
+def decT158_2b : Nat → Option Int
+  | 0 => some 0
+  | 1 => some 1
+  | 2 => some (-1)
+  | _ => none
+
+theorem t158_2bit_roundtrip (t : Int) (ht : IsTrit t) :
+    encT158_2b t < 3 ∧
+    decT158_2b (encT158_2b t) = some t ∧
+    decT158_2b 3 = none := by
+  rcases ht with rfl | rfl | rfl <;> exact ⟨by decide, rfl, rfl⟩
+/--
+info: 'ZedVerify.PackedInt.t158_2bit_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.t158_2bit_roundtrip
+
+/-- Multiplier-free `t1_58` accumulation step mirroring `dot_t1_58_2bit`. -/
+def mulFreeStep (code : Nat) (x : Int) : Int :=
+  match code with
+  | 1 => x
+  | 2 => -x
+  | _ => 0
+
+def mulFreeDot : List Int → List Int → Int
+  | [], _ => 0
+  | _, [] => 0
+  | t :: ts, x :: xs => mulFreeStep (encT158_2b t) x + mulFreeDot ts xs
+
+def exactDot : List Int → List Int → Int
+  | [], _ => 0
+  | _, [] => 0
+  | t :: ts, x :: xs => t * x + exactDot ts xs
+
+theorem t158_2bit_dot_equiv (trits acts : List Int)
+    (htrits : ∀ t ∈ trits, IsTrit t) :
+    mulFreeDot trits acts = exactDot trits acts := by
+  induction trits generalizing acts with
+  | nil => rfl
+  | cons t ts ih =>
+      cases acts with
+      | nil => rfl
+      | cons x xs =>
+          have ht : IsTrit t := htrits t (List.mem_cons_self ..)
+          have hrest : mulFreeDot ts xs = exactDot ts xs :=
+            ih xs (fun u hu => htrits u (List.mem_cons_of_mem t hu))
+          have hstep : mulFreeStep (encT158_2b t) x = t * x := by
+            rcases ht with rfl | rfl | rfl <;> simp [encT158_2b, mulFreeStep]
+          simp only [mulFreeDot, exactDot, hstep, hrest]
+/--
+info: 'ZedVerify.PackedInt.t158_2bit_dot_equiv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.t158_2bit_dot_equiv
+
+/-- Base-3 digit encoding (`-1 => 0, 0 => 1, +1 => 2`). -/
+def tritToBase3Digit (t : Int) : Nat := (t + 1).toNat
+
+/-- Packs 5 balanced-ternary trits into one base-3 byte (`0..242`). -/
+def packT158Base3 (t0 t1 t2 t3 t4 : Int) : Nat :=
+  tritToBase3Digit t0 +
+  3 * tritToBase3Digit t1 +
+  9 * tritToBase3Digit t2 +
+  27 * tritToBase3Digit t3 +
+  81 * tritToBase3Digit t4
+
+/-- Unpacks 5 balanced-ternary trits from a base-3 byte, rejecting `raw ≥ 243`. -/
+def unpackT158Base3 (raw : Nat) : Option (Int × Int × Int × Int × Int) :=
+  if raw ≥ 243 then none
+  else
+    let d0 := raw % 3
+    let d1 := (raw / 3) % 3
+    let d2 := (raw / 9) % 3
+    let d3 := (raw / 27) % 3
+    let d4 := (raw / 81) % 3
+    some ((d0 : Int) - 1, (d1 : Int) - 1, (d2 : Int) - 1, (d3 : Int) - 1, (d4 : Int) - 1)
+
+/-- Every 5-trit base-3 packed byte lies strictly below `243 = 3^5`. -/
+theorem t158_base3_range_bound (t0 t1 t2 t3 t4 : Int)
+    (h0 : IsTrit t0) (h1 : IsTrit t1) (h2 : IsTrit t2) (h3 : IsTrit t3) (h4 : IsTrit t4) :
+    packT158Base3 t0 t1 t2 t3 t4 < 243 := by
+  have hd : ∀ t, IsTrit t → tritToBase3Digit t < 3 := by
+    intro t ht; rcases ht with rfl | rfl | rfl <;> decide
+  have b0 := hd t0 h0; have b1 := hd t1 h1; have b2 := hd t2 h2
+  have b3 := hd t3 h3; have b4 := hd t4 h4
+  unfold packT158Base3
+  omega
+/--
+info: 'ZedVerify.PackedInt.t158_base3_range_bound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.t158_base3_range_bound
+
+/-- Exact 5-trit base-3 round-trip and fail-closed rejection of `raw ≥ 243`. -/
+theorem t158_base3_roundtrip (t0 t1 t2 t3 t4 : Int)
+    (h0 : IsTrit t0) (h1 : IsTrit t1) (h2 : IsTrit t2) (h3 : IsTrit t3) (h4 : IsTrit t4) :
+    unpackT158Base3 (packT158Base3 t0 t1 t2 t3 t4) = some (t0, t1, t2, t3, t4) ∧
+    (∀ raw, 243 ≤ raw → unpackT158Base3 raw = none) := by
+  constructor
+  · have hlt := t158_base3_range_bound t0 t1 t2 t3 t4 h0 h1 h2 h3 h4
+    have hdig : ∀ t, IsTrit t → tritToBase3Digit t < 3 ∧ ((tritToBase3Digit t : Int) - 1 = t) := by
+      intro t ht; rcases ht with rfl | rfl | rfl <;> exact ⟨by decide, by decide⟩
+    have ⟨b0, e0⟩ := hdig t0 h0; have ⟨b1, e1⟩ := hdig t1 h1
+    have ⟨b2, e2⟩ := hdig t2 h2; have ⟨b3, e3⟩ := hdig t3 h3
+    have ⟨b4, e4⟩ := hdig t4 h4
+    unfold unpackT158Base3
+    have hnotge : ¬ (packT158Base3 t0 t1 t2 t3 t4 ≥ 243) := by omega
+    simp only [hnotge, ↓reduceIte]
+    unfold packT158Base3
+    have m0 : (tritToBase3Digit t0 + 3 * tritToBase3Digit t1 + 9 * tritToBase3Digit t2 +
+        27 * tritToBase3Digit t3 + 81 * tritToBase3Digit t4) % 3 = tritToBase3Digit t0 := by omega
+    have m1 : ((tritToBase3Digit t0 + 3 * tritToBase3Digit t1 + 9 * tritToBase3Digit t2 +
+        27 * tritToBase3Digit t3 + 81 * tritToBase3Digit t4) / 3) % 3 =
+        tritToBase3Digit t1 := by omega
+    have m2 : ((tritToBase3Digit t0 + 3 * tritToBase3Digit t1 + 9 * tritToBase3Digit t2 +
+        27 * tritToBase3Digit t3 + 81 * tritToBase3Digit t4) / 9) % 3 =
+        tritToBase3Digit t2 := by omega
+    have m3 : ((tritToBase3Digit t0 + 3 * tritToBase3Digit t1 + 9 * tritToBase3Digit t2 +
+        27 * tritToBase3Digit t3 + 81 * tritToBase3Digit t4) / 27) % 3 =
+        tritToBase3Digit t3 := by omega
+    have m4 : ((tritToBase3Digit t0 + 3 * tritToBase3Digit t1 + 9 * tritToBase3Digit t2 +
+        27 * tritToBase3Digit t3 + 81 * tritToBase3Digit t4) / 81) % 3 =
+        tritToBase3Digit t4 := by omega
+    rw [m0, m1, m2, m3, m4, e0, e1, e2, e3, e4]
+  · intro raw hge
+    unfold unpackT158Base3
+    simp [hge]
+/--
+info: 'ZedVerify.PackedInt.t158_base3_roundtrip' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.t158_base3_roundtrip
+
+/-- Concrete positive and negative codec witnesses across all sub-byte formats. -/
+theorem packed_int_codec_witness :
+    packU4Pair 13 6 = 109 ∧
+    unpackI4Lo (packI4Pair (-8) 7) = -8 ∧
+    unpackI4Hi (packI4Pair (-8) 7) = 7 ∧
+    bipolarDot [true, false, true, true] [true, true, false, true] = 0 ∧
+    packT158Base3 (-1) 0 1 (-1) 1 = 183 ∧
+    unpackT158Base3 183 = some (-1, 0, 1, -1, 1) ∧
+    unpackT158Base3 243 = none ∧
+    decT158_2b 3 = none ∧
+    packedBytesCeil 5 6 = 4 := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide,
+          by decide, by decide, by decide, by decide⟩
+/--
+info: 'ZedVerify.PackedInt.packed_int_codec_witness' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.PackedInt.packed_int_codec_witness
+
+end ZedVerify.PackedInt
