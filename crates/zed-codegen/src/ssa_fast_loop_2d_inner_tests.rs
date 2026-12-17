@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use crate::proof_opts::analyze_module_opts;
 use zed_intern::Interner;
@@ -144,4 +146,149 @@ fn scan_outer_and_inner_reads_bailouts_and_aliases() {
     assert!(scan_inner_reads(sc, big_r, big_p[0], ps[1], ObjTag::FlatI64).is_none());
     assert!(scan_inner_reads(sc, r, ps[2], ps[1], ObjTag::FlatI64).is_none());
     assert!(collect_row_aliases(&m, r, ps[0]).len() >= 2);
+}
+
+#[test]
+fn skew_step_used_only_by_index_or_cond_nested_gamma_and_iv_guards() {
+    use super::super::ssa_fast_loop_2d_skew::step::{
+        inner_iv_only_used_for_indexing_and_step, used_only_by_index_or_cond,
+    };
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let int_f = || EdgeFact::typed(ZirType::Int);
+    let bool_f = || EdgeFact::typed(ZirType::Bool);
+    let arr_f = || EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (fid, rid, ps) = b
+        .begin_function(
+            zed_intern::SymId(1),
+            &[
+                ParamSpec::new(bool_f()),
+                ParamSpec::new(int_f()),
+                ParamSpec::new(arr_f()),
+            ],
+            true,
+            sp,
+        )
+        .expect("begin fn");
+    let (f_br, f_ps) = b
+        .create_region(RegionKind::GammaBranch, &[ParamSpec::new(int_f())])
+        .expect("f_br");
+    b.set_region_results(f_br, &[f_ps[0]]).expect("f_br res");
+    let (t_br, t_ps) = b
+        .create_region(RegionKind::GammaBranch, &[ParamSpec::new(int_f())])
+        .expect("t_br");
+    let (_, bad_use) = b
+        .emit_prim(t_br, PrimOp::Mul, &[t_ps[0], ps[1]], int_f(), sp)
+        .expect("mul");
+    b.set_region_results(t_br, &[bad_use]).expect("t_br res");
+    let (_, g_outs) = b
+        .emit_gamma(rid, ps[0], &[ps[1]], &[f_br, t_br], &[int_f()], sp)
+        .expect("gamma");
+    let (_, lt_v) = b
+        .emit_prim(rid, PrimOp::Lt, &[ps[1], ps[1]], bool_f(), sp)
+        .expect("lt");
+    let (_, get_v) = b
+        .emit_prim(rid, PrimOp::ArrayGet, &[ps[2], ps[1]], int_f(), sp)
+        .expect("get");
+    let (_, push_v) = b
+        .emit_prim(rid, PrimOp::ArrayPush, &[ps[2], ps[1]], arr_f(), sp)
+        .expect("push");
+    b.set_region_results(rid, &[g_outs[0]]).expect("rid res");
+    b.set_entry(fid);
+    let m = b.finish();
+    assert!(!used_only_by_index_or_cond(
+        &m,
+        zed_zir::RegionId(999),
+        ps[1]
+    ));
+    assert!(!used_only_by_index_or_cond(&m, rid, ps[1]));
+    assert!(used_only_by_index_or_cond(&m, rid, lt_v));
+    assert!(used_only_by_index_or_cond(&m, rid, get_v));
+    assert!(used_only_by_index_or_cond(&m, rid, push_v));
+    assert!(!inner_iv_only_used_for_indexing_and_step(
+        &m, rid, ps[1], ps[2]
+    ));
+    assert!(!inner_iv_only_used_for_indexing_and_step(
+        &m, rid, ps[0], ps[2]
+    ));
+}
+
+#[test]
+fn skew_step_iv_guard_rejections() {
+    use super::super::ssa_fast_loop_2d_skew::step::inner_iv_only_used_for_indexing_and_step;
+    let sp = Span::synthetic();
+    let int_f = || EdgeFact::typed(ZirType::Int);
+    let arr_f = || EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let mut b2 = ModuleBuilder::new();
+    let (f2, r_get, p2) = b2
+        .begin_function(
+            zed_intern::SymId(2),
+            &[ParamSpec::new(int_f()), ParamSpec::new(arr_f())],
+            true,
+            sp,
+        )
+        .expect("f2");
+    let (_, g2) = b2
+        .emit_prim(r_get, PrimOp::ArrayGet, &[p2[1], p2[0]], int_f(), sp)
+        .expect("g2");
+    b2.set_region_results(r_get, &[g2]).expect("r_get res");
+    let (r_push, pp) = b2
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(int_f()), ParamSpec::new(arr_f())],
+        )
+        .expect("r_push");
+    let (_, pu2) = b2
+        .emit_prim(r_push, PrimOp::ArrayPush, &[pp[1], pp[0]], arr_f(), sp)
+        .expect("pu2");
+    b2.set_region_results(r_push, &[pu2]).expect("r_push res");
+    let (r_add, pa) = b2
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(int_f()), ParamSpec::new(arr_f())],
+        )
+        .expect("r_add");
+    let (_, av) = b2
+        .emit_prim(r_add, PrimOp::Add, &[pa[0], pa[0]], int_f(), sp)
+        .expect("av");
+    let (_, mv) = b2
+        .emit_prim(r_add, PrimOp::Mul, &[av, av], int_f(), sp)
+        .expect("mv");
+    b2.set_region_results(r_add, &[mv]).expect("r_add res");
+    b2.set_entry(f2);
+    let m2 = b2.finish();
+    assert!(!inner_iv_only_used_for_indexing_and_step(
+        &m2, r_get, p2[0], p2[1]
+    ));
+    assert!(!inner_iv_only_used_for_indexing_and_step(
+        &m2, r_push, pp[0], pp[1]
+    ));
+    assert!(!inner_iv_only_used_for_indexing_and_step(
+        &m2, r_add, pa[0], pa[1]
+    ));
+}
+
+#[test]
+fn skew_step_unpack_slice_covers_all_reprs() {
+    use super::super::ssa_fast_loop_2d_skew::step::unpack_slice;
+    use crate::abi_map::ValRepr;
+    use cranelift_codegen::ir::Value;
+    let ps = [
+        Value::from_u32(0),
+        Value::from_u32(1),
+        Value::from_u32(2),
+        Value::from_u32(3),
+        Value::from_u32(4),
+        Value::from_u32(5),
+    ];
+    let reprs = [
+        ValRepr::UnboxedI64,
+        ValRepr::UnboxedF64,
+        ValRepr::UnboxedBool,
+        ValRepr::BoxedWord,
+        ValRepr::NichedPtr(1),
+        ValRepr::UnboxedUnit,
+    ];
+    let (out, cur) = unpack_slice(&ps, 0, &reprs);
+    assert_eq!((out.len(), cur), (6, 6));
 }

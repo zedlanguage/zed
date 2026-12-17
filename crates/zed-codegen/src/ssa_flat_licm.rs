@@ -8,6 +8,8 @@
 //! closed to `slow_blk` whenever `eff_len == 0` or `idx` is out of bounds)
 //! followed by an inline 8-byte element load.
 
+#![forbid(unsafe_code)]
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;

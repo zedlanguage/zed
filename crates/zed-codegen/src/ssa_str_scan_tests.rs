@@ -1,5 +1,18 @@
 //! Unit tests for SIMD (`I8X16`) and SWAR (`I64`) byte-scan and vector-copy lowering.
 
+#![forbid(unsafe_code)]
+
+#[expect(
+    clippy::panic,
+    reason = "test helper unwraps setup Result without per-call ? branches"
+)]
+fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("unexpected test error: {e}"),
+    }
+}
+
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, types};
 use cranelift_codegen::settings::{self, Configurable};
@@ -154,8 +167,7 @@ fn scan_first_special_ref_handles_all_predicates_and_boundaries() {
 }
 
 #[test]
-fn hoisted_bytes_view_covers_small_bytes_slice_and_oob_fallback()
--> Result<(), Box<dyn std::error::Error>> {
+fn hoisted_bytes_view_covers_small_bytes_slice_and_oob_fallback() {
     use zed_intern::Interner;
     use zed_num::Int;
     use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
@@ -180,32 +192,37 @@ fn hoisted_bytes_view_covers_small_bytes_slice_and_oob_fallback()
     );
     let ps = |f: &EdgeFact| ParamSpec::new(f.clone());
     let name = it.intern("bytes_loop");
-    let (fid, rid, fp) = b.begin_function(name, &[ps(&bytes_f), ps(&k_f)], true, sp)?;
+    let (fid, rid, fp) = ok(b.begin_function(name, &[ps(&bytes_f), ps(&k_f)], true, sp));
     b.set_entry(fid);
     let (bs, k) = (fp[0], fp[1]);
-    let (_, z0) = b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f(0), sp)?;
-    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ps(&bytes_f), ps(&k_f), ps(&acc_f)])?;
-    let (_, bv) = b.emit_prim(
+    let (_, z0) = ok(b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f(0), sp));
+    let (tb, tp) =
+        ok(b.create_region(RegionKind::ThetaBody, &[ps(&bytes_f), ps(&k_f), ps(&acc_f)]));
+    let (_, bv) = ok(b.emit_prim(
         tb,
         PrimOp::BytesGet,
         &[tp[0], tp[1]],
         EdgeFact::typed(ZirType::Int),
         sp,
-    )?;
-    let (_, acc1) = b.emit_prim(tb, PrimOp::Add, &[tp[2], bv], acc_f.clone(), sp)?;
-    let (_, one) = b.emit_const(tb, ConstVal::Int(Int::from(1)), int_f(1), sp)?;
-    let (_, i1) = b.emit_prim(tb, PrimOp::Add, &[tp[1], one], k_f.clone(), sp)?;
-    let (_, go) = b.emit_prim(tb, PrimOp::Lt, &[i1, k], bool_f, sp)?;
-    b.set_region_results(tb, &[go, tp[0], i1, acc1])?;
-    let (_, outs) = b.emit_theta(rid, tb, &[bs, z0, z0], &[bytes_f, k_f, acc_f], sp)?;
-    b.set_region_results(rid, &[outs[2]])?;
+    ));
+    let (_, acc1) = ok(b.emit_prim(tb, PrimOp::Add, &[tp[2], bv], acc_f.clone(), sp));
+    let (_, one) = ok(b.emit_const(tb, ConstVal::Int(Int::from(1)), int_f(1), sp));
+    let (_, i1) = ok(b.emit_prim(tb, PrimOp::Add, &[tp[1], one], k_f.clone(), sp));
+    let (_, go) = ok(b.emit_prim(tb, PrimOp::Lt, &[i1, k], bool_f, sp));
+    ok(b.set_region_results(tb, &[go, tp[0], i1, acc1]));
+    let (_, outs) = ok(b.emit_theta(rid, tb, &[bs, z0, z0], &[bytes_f, k_f, acc_f], sp));
+    ok(b.set_region_results(rid, &[outs[2]]));
     let m = b.finish();
-    let rc = plan_module_rc(&m)?;
-    let jit = crate::JitModule::compile(&m, &rc, crate::JitConfig::default())?;
+    let rc = ok(plan_module_rc(&m));
+    let jit = ok(crate::JitModule::compile(
+        &m,
+        &rc,
+        crate::JitConfig::default(),
+    ));
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let small = ctx.heap.alloc_bytes_owned(b"hello")?;
+    let small = ok(ctx.heap.alloc_bytes_owned(b"hello"));
     let k5 = OwnedWord::int(5);
-    let r_small = jit.call_by_name_owned(name, &mut ctx, &[&small, &k5])?;
+    let r_small = ok(jit.call_by_name_owned(name, &mut ctx, &[&small, &k5]));
     assert_eq!(
         r_small.as_int(),
         Some(b"hello".iter().map(|&c| i64::from(c)).sum())
@@ -214,16 +231,15 @@ fn hoisted_bytes_view_covers_small_bytes_slice_and_oob_fallback()
         let _ = ctx.heap.release(w);
     }
     let big_data: Vec<u8> = (1..=64).collect();
-    let big = ctx.heap.alloc_bytes_owned(&big_data)?;
+    let big = ok(ctx.heap.alloc_bytes_owned(&big_data));
     let k64 = OwnedWord::int(64);
-    let r_big = jit.call_by_name_owned(name, &mut ctx, &[&big, &k64])?;
+    let r_big = ok(jit.call_by_name_owned(name, &mut ctx, &[&big, &k64]));
     assert_eq!(r_big.as_int(), Some((1..=64).sum()));
     let k65 = OwnedWord::int(65);
-    let r_oob = jit.call_by_name_owned(name, &mut ctx, &[&big, &k65])?;
+    let r_oob = ok(jit.call_by_name_owned(name, &mut ctx, &[&big, &k65]));
     assert!(r_oob.as_int().is_none());
     for w in [r_big, r_oob, big, k64, k65] {
         let _ = ctx.heap.release(w);
     }
     assert_eq!(ctx.heap.live_objects(), 0);
-    Ok(())
 }

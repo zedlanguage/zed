@@ -6,7 +6,7 @@
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_rt::ObjTag;
-use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId};
+use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 #[path = "ssa_fast_loop_2d_match.rs"]
 pub(in crate::ssa_ctrl::ssa_theta_fast_loop) mod matcher;
@@ -69,73 +69,26 @@ pub(crate) struct Fast2dPlan {
     pub(crate) outer_next_iv_vid: ValueId,
 }
 
-/// Attempts to emit a preheader-versioned, zero-call, stack-pingpong 2D fast
-/// `Theta` loop nest. Returns `Ok(true)` if emitted (including the fallthrough
-/// branch to `header_blk`).
-pub(super) fn analyze_fast_2d_theta<M: Module>(
-    fl: &FuncLowerCtx<'_, '_, M>,
-    nid: NodeId,
-    body: RegionId,
-    body_params: &[ValueId],
-    init_vals: &[SsaVal],
-) -> Option<Fast2dPlan> {
-    let zir = fl.mctx.zir;
-    if !fl.mctx.opt.enabled
-        || fl.mctx.ext.active_fuel.is_some()
-        || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body)
-        || body_params.len() < 2
-    {
-        return None;
-    }
-    let reg = zir.regions.get(body).filter(|r| {
-        r.nodes.len() <= MAX_2D_OUTER_NODES
-            && r.results
-                .first()
-                .is_some_and(|&c| fl.mctx.opt.repr(c) == ValRepr::UnboxedBool)
-    })?;
-    let outer_cond_vid = reg.results[0];
-    let (outer_iv_idx, outer_bound_vid, outer_inclusive, outer_next) =
-        detect_simple_induction(zir, body, body_params)?;
-    let SsaVal::I64(outer_iv0) = init_vals.get(outer_iv_idx).copied()? else {
-        return None;
-    };
-    let outer_bound = resolve_2d_bound(
-        fl,
-        body,
-        body_params,
-        &outer_next,
-        init_vals,
-        outer_bound_vid,
-    )?;
-    let outer_iv_pvid = body_params[outer_iv_idx];
-    let outer_next_iv_vid = outer_next[outer_iv_idx];
-    let mut mut_slots: Vec<usize> = Vec::new();
-    for (k, (&bp, &nv)) in body_params.iter().zip(outer_next.iter()).enumerate() {
-        if k != outer_iv_idx && nv != bp && !matches!(init_vals.get(k), Some(SsaVal::Unit)) {
-            mut_slots.push(k);
-        }
-    }
-    if mut_slots.len() != 1 {
-        return None;
-    }
-    let row_slot = mut_slots[0];
-    let row_pvid = body_params[row_slot];
-    let SsaVal::Word(row_init_tag, row_init_ptr) = init_vals.get(row_slot).copied()? else {
-        return None;
-    };
-    let row_next_vid = outer_next[row_slot];
+type InnerFound = (
+    usize,
+    Option<Value>,
+    NodeId,
+    RegionId,
+    Vec<ValueId>,
+    Vec<ValueId>,
+);
 
-    // Locate the single inner Theta (direct or guarded by Gamma([[], [Theta]])).
-    type InnerFound = (
-        usize,
-        Option<Value>,
-        NodeId,
-        RegionId,
-        Vec<ValueId>,
-        Vec<ValueId>,
-    );
+fn find_single_inner_theta<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    nodes: &[NodeId],
+    body_params: &[ValueId],
+    outer_next: &[ValueId],
+    init_vals: &[SsaVal],
+) -> Option<InnerFound> {
+    let zir = fl.mctx.zir;
     let mut inner_found: Option<InnerFound> = None;
-    for (idx, &nid) in reg.nodes.iter().enumerate() {
+    for (idx, &nid) in nodes.iter().enumerate() {
         match zir.nodes.get(nid).map(|n| n.kind) {
             Some(NodeKind::Theta { body: tb }) => {
                 if inner_found.is_some() {
@@ -150,7 +103,7 @@ pub(super) fn analyze_fast_2d_theta<M: Module>(
                     fl,
                     body,
                     body_params,
-                    &outer_next,
+                    outer_next,
                     init_vals,
                     nid,
                     branches,
@@ -170,24 +123,19 @@ pub(super) fn analyze_fast_2d_theta<M: Module>(
             _ => {}
         }
     }
-    let (inner_pos, inner_guard, inner_nid, inner_body, inner_inputs, inner_outputs) = inner_found?;
-    let inner_reg = zir.regions.get(inner_body).filter(|r| {
-        r.nodes.len() <= MAX_2D_INNER_NODES
-            && r.results
-                .first()
-                .is_some_and(|&c| fl.mctx.opt.repr(c) == ValRepr::UnboxedBool)
-    })?;
+    inner_found
+}
 
-    // Verify `row_next_vid` comes directly from `inner_outputs[push_slot]` or `RecordGet(RecordMake(inner_outputs))`.
-    let inner_push_slot = match_row_next_slot(zir, row_next_vid, &inner_outputs)?;
-    let seed_arr_vid = inner_inputs[inner_push_slot];
-    let (seed_make_nid, seed_elems) = match_small_array_make(zir, seed_arr_vid, body)?;
-    let want_tag = match fl.mctx.opt.repr(seed_elems[0]) {
+fn validate_seed_tag<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    seed_elems: &[ValueId],
+) -> Option<ObjTag> {
+    let want_tag = match fl.mctx.opt.repr(*seed_elems.first()?) {
         ValRepr::UnboxedI64 => ObjTag::FlatI64,
         ValRepr::UnboxedF64 => ObjTag::FlatF64,
         _ => return None,
     };
-    for &ev in &seed_elems {
+    for &ev in seed_elems {
         let ok = matches!(
             (want_tag, fl.mctx.opt.repr(ev)),
             (ObjTag::FlatI64, ValRepr::UnboxedI64) | (ObjTag::FlatF64, ValRepr::UnboxedF64)
@@ -196,12 +144,26 @@ pub(super) fn analyze_fast_2d_theta<M: Module>(
             return None;
         }
     }
+    Some(want_tag)
+}
 
-    // Verify inner simple induction `j = 0; j' = j + 1; while j < n` (n outer-invariant).
+fn validate_inner_theta<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    (outer_body, inner_body): (RegionId, RegionId),
+    (outer_params, outer_next, init_vals): (&[ValueId], &[ValueId], &[SsaVal]),
+    outer_iv_pvid: ValueId,
+    (inner_inputs, inner_push_slot, want_tag): (&[ValueId], usize, ObjTag),
+) -> Option<(usize, ValueId, BoundVal, bool)> {
+    let zir = fl.mctx.zir;
+    let inner_reg = zir.regions.get(inner_body).filter(|r| {
+        r.nodes.len() <= MAX_2D_INNER_NODES
+            && r.results
+                .first()
+                .is_some_and(|&c| fl.mctx.opt.repr(c) == ValRepr::UnboxedBool)
+    })?;
     let (inner_iv_idx, inner_bound_vid, inner_inclusive, inner_next) =
         detect_simple_induction(zir, inner_body, &inner_reg.params)?;
-    let inner_iv0_vid = inner_inputs[inner_iv_idx];
-    if const_i64_pub(zir, inner_iv0_vid) != Some(0) {
+    if const_i64_pub(zir, inner_inputs[inner_iv_idx]) != Some(0) {
         return None;
     }
     if inner_bound_vid == outer_iv_pvid
@@ -215,23 +177,28 @@ pub(super) fn analyze_fast_2d_theta<M: Module>(
     }
     let inner_bound = resolve_2d_bound(
         fl,
-        body,
-        body_params,
-        &outer_next,
+        outer_body,
+        outer_params,
+        outer_next,
         init_vals,
         inner_bound_vid,
     )?;
-
-    // Verify inner push slot is updated by a single ArrayPush(push_pvid, elem) of matching tag.
     let inner_push_pvid = inner_reg.params[inner_push_slot];
     let inner_push_next = inner_next[inner_push_slot];
     if !is_single_flat_push(zir, fl, inner_push_pvid, inner_push_next, want_tag) {
         return None;
     }
+    Some((
+        inner_iv_idx,
+        inner_reg.params[inner_iv_idx],
+        inner_bound,
+        inner_inclusive,
+    ))
+}
 
-    // Verify post-inner nodes only consist of outer IV update / cond / RecordMake / RecordGet.
-    for &nid in &reg.nodes[(inner_pos + 1)..] {
-        if !matches!(
+fn post_inner_nodes_ok(zir: &ZirModule, nodes: &[NodeId]) -> bool {
+    nodes.iter().all(|&nid| {
+        matches!(
             zir.nodes.get(nid).map(|n| n.kind),
             Some(
                 NodeKind::Const(_)
@@ -248,25 +215,153 @@ pub(super) fn analyze_fast_2d_theta<M: Module>(
                             | PrimOp::RecordGet(_)
                     )
             )
-        ) {
-            return None;
-        }
-    }
+        )
+    })
+}
 
-    // Scan outer pre-nodes for hoisted array reads at `outer_iv_pvid + c`.
+/// Attempts to emit a preheader-versioned, zero-call, stack-pingpong 2D fast
+/// `Theta` loop nest. Returns `Ok(true)` if emitted (including the fallthrough
+/// branch to `header_blk`).
+struct Outer2dHeader {
+    outer_cond_vid: ValueId,
+    outer_iv_idx: usize,
+    outer_iv0: Value,
+    outer_bound: BoundVal,
+    outer_inclusive: bool,
+    outer_next: Vec<ValueId>,
+    row_slot: usize,
+    row_init_tag: Value,
+    row_init_ptr: Value,
+}
+
+fn match_outer_2d_header<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    body_params: &[ValueId],
+    init_vals: &[SsaVal],
+) -> Option<Outer2dHeader> {
+    let zir = fl.mctx.zir;
+    if !fl.mctx.opt.enabled
+        || fl.mctx.ext.active_fuel.is_some()
+        || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body)
+        || body_params.len() < 2
+    {
+        return None;
+    }
+    let reg = zir.regions.get(body).filter(|r| {
+        r.nodes.len() <= MAX_2D_OUTER_NODES
+            && r.results
+                .first()
+                .is_some_and(|&c| fl.mctx.opt.repr(c) == ValRepr::UnboxedBool)
+    })?;
+    let (outer_iv_idx, outer_bound_vid, outer_inclusive, outer_next) =
+        detect_simple_induction(zir, body, body_params)?;
+    let SsaVal::I64(outer_iv0) = init_vals.get(outer_iv_idx).copied()? else {
+        return None;
+    };
+    let outer_bound = resolve_2d_bound(
+        fl,
+        body,
+        body_params,
+        &outer_next,
+        init_vals,
+        outer_bound_vid,
+    )?;
+    let mut mut_slots = body_params
+        .iter()
+        .zip(outer_next.iter())
+        .enumerate()
+        .filter_map(|(k, (&bp, &nv))| {
+            (k != outer_iv_idx && nv != bp && !matches!(init_vals.get(k), Some(SsaVal::Unit)))
+                .then_some(k)
+        });
+    let (Some(row_slot), None) = (mut_slots.next(), mut_slots.next()) else {
+        return None;
+    };
+    let SsaVal::Word(row_init_tag, row_init_ptr) = init_vals.get(row_slot).copied()? else {
+        return None;
+    };
+    Some(Outer2dHeader {
+        outer_cond_vid: reg.results[0],
+        outer_iv_idx,
+        outer_iv0,
+        outer_bound,
+        outer_inclusive,
+        outer_next,
+        row_slot,
+        row_init_tag,
+        row_init_ptr,
+    })
+}
+
+fn is_row_stack_uniq<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    row_slot: usize,
+) -> bool {
+    fl.mctx
+        .zir
+        .node_inputs(nid)
+        .and_then(|ins| ins.get(row_slot))
+        .is_some_and(|&iv| {
+            crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_stack::is_stack_uniq_source(
+                fl.mctx.zir,
+                &fl.mctx.ext.o15b.stack_uniq_vids,
+                iv,
+            )
+        })
+}
+
+pub(super) fn analyze_fast_2d_theta<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    body: RegionId,
+    body_params: &[ValueId],
+    init_vals: &[SsaVal],
+) -> Option<Fast2dPlan> {
+    let zir = fl.mctx.zir;
+    let hdr = match_outer_2d_header(fl, body, body_params, init_vals)?;
+    let reg = zir.regions.get(body)?;
+    let Outer2dHeader {
+        outer_cond_vid,
+        outer_iv_idx,
+        outer_iv0,
+        outer_bound,
+        outer_inclusive,
+        outer_next,
+        row_slot,
+        row_init_tag,
+        row_init_ptr,
+    } = hdr;
+    let (outer_iv_pvid, outer_next_iv_vid, row_pvid) = (
+        body_params[outer_iv_idx],
+        outer_next[outer_iv_idx],
+        body_params[row_slot],
+    );
+    let (inner_pos, inner_guard, inner_nid, inner_body, inner_inputs, inner_outputs) =
+        find_single_inner_theta(fl, body, &reg.nodes, body_params, &outer_next, init_vals)?;
+    // Verify `row_next_vid` comes from `inner_outputs[push_slot]` or `RecordGet(RecordMake(...))`.
+    let inner_push_slot = match_row_next_slot(zir, outer_next[row_slot], &inner_outputs)?;
+    let (seed_make_nid, seed_elems) =
+        match_small_array_make(zir, inner_inputs[inner_push_slot], body)?;
+    let want_tag = validate_seed_tag(fl, &seed_elems)?;
+    let (inner_iv_idx, inner_iv_pvid, inner_bound, inner_inclusive) = validate_inner_theta(
+        fl,
+        (body, inner_body),
+        (body_params, &outer_next, init_vals),
+        outer_iv_pvid,
+        (&inner_inputs, inner_push_slot, want_tag),
+    )?;
+    post_inner_nodes_ok(zir, &reg.nodes[(inner_pos + 1)..]).then_some(())?;
     let pre_nodes: Vec<NodeId> = reg.nodes[..inner_pos]
         .iter()
         .copied()
-        .filter(|&nid| nid != seed_make_nid)
+        .filter(|&n| n != seed_make_nid)
         .collect();
     let sc = ScanCtx::from_fl(fl);
     let outer_reads = scan_outer_reads(sc, &pre_nodes, outer_iv_pvid, row_pvid)?;
-
-    // Scan inner body for `row[j + c]` and outer-invariant hoisted arrays `b[j + c]`.
-    let inner_iv_pvid = inner_reg.params[inner_iv_idx];
     let (inner_row_max_off, inner_ext_reads) =
         scan_inner_reads(sc, inner_body, inner_iv_pvid, row_pvid, want_tag)?;
-
     Some(Fast2dPlan {
         outer_iv_idx,
         outer_iv0,
@@ -276,16 +371,7 @@ pub(super) fn analyze_fast_2d_theta<M: Module>(
         row_pvid,
         row_init_tag,
         row_init_ptr,
-        row_init_stack_uniq: zir
-            .node_inputs(nid)
-            .and_then(|ins| ins.get(row_slot))
-            .is_some_and(|&iv| {
-                crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_stack::is_stack_uniq_source(
-                    zir,
-                    &fl.mctx.ext.o15b.stack_uniq_vids,
-                    iv,
-                )
-            }),
+        row_init_stack_uniq: is_row_stack_uniq(fl, nid, row_slot),
         want_tag,
         seed_make_nid,
         seed_elems,
@@ -306,6 +392,7 @@ pub(super) fn analyze_fast_2d_theta<M: Module>(
         outer_next_iv_vid,
     })
 }
+
 type InnerGammaMatch = (Value, NodeId, RegionId, Vec<ValueId>, Vec<ValueId>);
 
 fn match_guarded_inner_theta<M: Module>(
@@ -337,7 +424,6 @@ fn match_guarded_inner_theta<M: Module>(
     if !fb.nodes.is_empty() || tb_reg.results.len() != gouts.len() {
         return None;
     }
-    // Predicate must be an outer-invariant Bool.
     let guard_v = if let Some(pos) = outer_params.iter().position(|&p| p == pred_vid) {
         if outer_next.get(pos).copied() != Some(pred_vid) {
             return None;
@@ -358,7 +444,6 @@ fn match_guarded_inner_theta<M: Module>(
             _ => return None,
         }
     };
-    // Map Theta inputs through true_br.params -> gamma fwd inputs.
     let tins = zir.node_inputs(tnid).unwrap_or(&[]);
     let mut mapped_ins = Vec::with_capacity(tins.len());
     for &tv in tins {
@@ -371,7 +456,6 @@ fn match_guarded_inner_theta<M: Module>(
                 .unwrap_or(tv),
         );
     }
-    // Map Gamma outputs: true_br.results must directly return Theta outputs in order.
     let touts = zir.node_outputs(tnid).unwrap_or(&[]);
     let mut mapped_outs = vec![ValueId(u32::MAX); touts.len()];
     for (&res_v, &gout_v) in tb_reg.results.iter().zip(gouts.iter()) {

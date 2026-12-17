@@ -1,6 +1,6 @@
 //! Unit tests for preheader `Utf8String` byte-view `LICM` (`ssa_str_licm.rs`).
 
-use std::error::Error;
+#![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::Value;
 use zed_intern::Interner;
@@ -15,7 +15,16 @@ use zed_zir::{
 use super::{HoistedStrTable, HoistedStrView, StrHoistCandidate, collect_str_candidates};
 use crate::{JitConfig, JitModule};
 
-type TestRes = Result<(), Box<dyn Error>>;
+#[expect(
+    clippy::panic,
+    reason = "test helper unwraps setup Result without per-call ? branches"
+)]
+fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("unexpected test error: {e}"),
+    }
+}
 
 fn sp() -> Span {
     Span::synthetic()
@@ -60,25 +69,25 @@ fn hoisted_str_table_insert_get_and_restore_undo_in_reverse() {
 }
 
 #[test]
-fn collect_str_candidates_dedupes_carried_captured_and_skips_local_or_non_str() -> TestRes {
+fn collect_str_candidates_dedupes_carried_captured_and_skips_local_or_non_str() {
     let mut it = Interner::new();
     let mut b = ModuleBuilder::new();
     let (s_f, i_f) = (str_f(), int_f(100));
     let fparams = [ps(&s_f), ps(&s_f), ps(&s_f), ps(&i_f)];
-    let (_, rid, fp) = b.begin_function(it.intern("cands"), &fparams, true, sp())?;
+    let (_, rid, fp) = ok(b.begin_function(it.intern("cands"), &fparams, true, sp()));
     let (s, t, u, n) = (fp[0], fp[1], fp[2], fp[3]);
     let tparams = [ps(&s_f), ps(&i_f), ps(&s_f), ps(&s_f)];
-    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &tparams)?;
-    let (_, lp) = b.emit_load_param(tb, 0, s_f.clone(), sp())?;
+    let (tb, tp) = ok(b.create_region(RegionKind::ThetaBody, &tparams));
+    let (_, lp) = ok(b.emit_load_param(tb, 0, s_f.clone(), sp()));
     for src in [lp, tp[0], tp[3], u, u, tp[2], n] {
-        b.emit_prim(tb, PrimOp::StrByteAt, &[src, tp[1]], mixed_f(), sp())?;
+        ok(b.emit_prim(tb, PrimOp::StrByteAt, &[src, tp[1]], mixed_f(), sp()));
     }
-    let (_, stop) = b.emit_const(tb, ConstVal::Bool(false), bool_f(), sp())?;
-    b.set_region_results(tb, &[stop, tp[0], tp[1], t, tp[3]])?;
+    let (_, stop) = ok(b.emit_const(tb, ConstVal::Bool(false), bool_f(), sp()));
+    ok(b.set_region_results(tb, &[stop, tp[0], tp[1], t, tp[3]]));
     let ins = [s, n, t, s];
     let facts = [s_f.clone(), i_f, s_f.clone(), s_f];
-    let (_, outs) = b.emit_theta(rid, tb, &ins, &facts, sp())?;
-    b.set_region_results(rid, &[outs[1]])?;
+    let (_, outs) = ok(b.emit_theta(rid, tb, &ins, &facts, sp()));
+    ok(b.set_region_results(rid, &[outs[1]]));
     let m = b.finish();
     let cands = collect_str_candidates(&m, tb, &tp, &ins);
     let want = vec![
@@ -93,7 +102,6 @@ fn collect_str_candidates_dedupes_carried_captured_and_skips_local_or_non_str() 
     ];
     assert_eq!(cands, want);
     assert!(collect_str_candidates(&m, RegionId(9_999), &tp, &ins).is_empty());
-    Ok(())
 }
 
 /// `ElseHandle(StrByteAt(body_param, idx)) else _ -> 0` inside `region`.
@@ -105,28 +113,29 @@ fn else_byte_at(
     idx: ValueId,
     idx_f: &EdgeFact,
     out_f: &EdgeFact,
-) -> Result<ValueId, Box<dyn Error>> {
-    let (eb, ebp) = b.create_region(RegionKind::ElseBody, &[ps(&str_f()), ps(idx_f)])?;
-    let (_, byte) = b.emit_prim(eb, PrimOp::StrByteAt, &[ebp[0], ebp[1]], mixed_f(), sp())?;
-    b.set_region_results(eb, &[byte])?;
+) -> ValueId {
+    let (eb, ebp) = ok(b.create_region(RegionKind::ElseBody, &[ps(&str_f()), ps(idx_f)]));
+    let (_, byte) = ok(b.emit_prim(eb, PrimOp::StrByteAt, &[ebp[0], ebp[1]], mixed_f(), sp()));
+    ok(b.set_region_results(eb, &[byte]));
     let atom_f = EdgeFact::typed(ZirType::Atom(None));
-    let mut handler = || -> Result<RegionId, Box<dyn Error>> {
-        let (h, _) = b.create_region(
+    let mut handler = || -> RegionId {
+        let (h, _) = ok(b.create_region(
             RegionKind::ElseHandler,
             &[ps(&atom_f), ps(&str_f()), ps(idx_f)],
-        )?;
-        let (_, z) = b.emit_const(h, ConstVal::Int(Int::from(0)), int_f(0), sp())?;
-        b.set_region_results(h, &[z])?;
-        Ok(h)
+        ));
+        let (_, z) = ok(b.emit_const(h, ConstVal::Int(Int::from(0)), int_f(0), sp()));
+        ok(b.set_region_results(h, &[z]));
+        h
     };
-    let (ea, ed) = (handler()?, handler()?);
+    let (ea, ed) = (handler(), handler());
     let arm = ElseArm {
         atom: it.intern("outOfBounds"),
         handler: ea,
     };
     let out_facts = std::slice::from_ref(out_f);
-    let (_, outs) = b.emit_else_handle(region, eb, &[arm], Some(ed), &[s, idx], out_facts, sp())?;
-    Ok(outs[0])
+    let (_, outs) =
+        ok(b.emit_else_handle(region, eb, &[arm], Some(ed), &[s, idx], out_facts, sp()));
+    outs[0]
 }
 
 /// Theta body: `acc += s[i] + t[i] (else 0) + s[0] + inner(t[0])`, `i += 1`, `i < k`.
@@ -136,47 +145,46 @@ fn build_loop_body(
     t: ValueId,
     k: ValueId,
     z0: ValueId,
-) -> Result<RegionId, Box<dyn Error>> {
+) -> RegionId {
     let (byte_f, i_f, acc_f) = (int_f(255), int_f(100), int_f(1_000_000));
-    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ps(&str_f()), ps(&i_f), ps(&acc_f)])?;
-    let e1 = else_byte_at(b, it, tb, tp[0], tp[1], &i_f, &byte_f)?;
-    let e2 = else_byte_at(b, it, tb, t, tp[1], &mixed_f(), &mixed_f())?;
-    let (_, plain) = b.emit_prim(tb, PrimOp::StrByteAt, &[tp[0], z0], byte_f.clone(), sp())?;
-    let (inner, inp) = b.create_region(RegionKind::ThetaBody, &[ps(&acc_f)])?;
-    let (_, tb0) = b.emit_prim(inner, PrimOp::StrByteAt, &[t, z0], byte_f, sp())?;
-    let (_, isum) = b.emit_prim(inner, PrimOp::Add, &[inp[0], tb0], acc_f.clone(), sp())?;
-    let (_, istop) = b.emit_const(inner, ConstVal::Bool(false), bool_f(), sp())?;
-    b.set_region_results(inner, &[istop, isum])?;
+    let (tb, tp) =
+        ok(b.create_region(RegionKind::ThetaBody, &[ps(&str_f()), ps(&i_f), ps(&acc_f)]));
+    let e1 = else_byte_at(b, it, tb, tp[0], tp[1], &i_f, &byte_f);
+    let e2 = else_byte_at(b, it, tb, t, tp[1], &mixed_f(), &mixed_f());
+    let (_, plain) = ok(b.emit_prim(tb, PrimOp::StrByteAt, &[tp[0], z0], byte_f.clone(), sp()));
+    let (inner, inp) = ok(b.create_region(RegionKind::ThetaBody, &[ps(&acc_f)]));
+    let (_, tb0) = ok(b.emit_prim(inner, PrimOp::StrByteAt, &[t, z0], byte_f, sp()));
+    let (_, isum) = ok(b.emit_prim(inner, PrimOp::Add, &[inp[0], tb0], acc_f.clone(), sp()));
+    let (_, istop) = ok(b.emit_const(inner, ConstVal::Bool(false), bool_f(), sp()));
+    ok(b.set_region_results(inner, &[istop, isum]));
     let acc_fs = std::slice::from_ref(&acc_f);
-    let (_, iouts) = b.emit_theta(tb, inner, &[z0], acc_fs, sp())?;
+    let (_, iouts) = ok(b.emit_theta(tb, inner, &[z0], acc_fs, sp()));
     let mut acc = tp[2];
     for v in [e1, e2, plain, iouts[0]] {
-        acc = b
-            .emit_prim(tb, PrimOp::Add, &[acc, v], acc_f.clone(), sp())?
-            .1;
+        acc = ok(b.emit_prim(tb, PrimOp::Add, &[acc, v], acc_f.clone(), sp())).1;
     }
-    let (_, one) = b.emit_const(tb, ConstVal::Int(Int::from(1)), int_f(1), sp())?;
-    let (_, i1) = b.emit_prim(tb, PrimOp::Add, &[tp[1], one], i_f, sp())?;
-    let (_, go) = b.emit_prim(tb, PrimOp::Lt, &[i1, k], bool_f(), sp())?;
-    b.set_region_results(tb, &[go, tp[0], i1, acc])?;
-    Ok(tb)
+    let (_, one) = ok(b.emit_const(tb, ConstVal::Int(Int::from(1)), int_f(1), sp()));
+    let (_, i1) = ok(b.emit_prim(tb, PrimOp::Add, &[tp[1], one], i_f, sp()));
+    let (_, go) = ok(b.emit_prim(tb, PrimOp::Lt, &[i1, k], bool_f(), sp()));
+    ok(b.set_region_results(tb, &[go, tp[0], i1, acc]));
+    tb
 }
 
-fn build_str_loop_module(it: &mut Interner) -> Result<ZirModule, Box<dyn Error>> {
+fn build_str_loop_module(it: &mut Interner) -> ZirModule {
     let mut b = ModuleBuilder::new();
     let (s_f, k_f, acc_f) = (str_f(), int_f(100), int_f(1_000_000));
     let fparams = [ps(&s_f), ps(&s_f), ps(&k_f)];
-    let (fid, rid, fp) = b.begin_function(it.intern("str_loop"), &fparams, true, sp())?;
+    let (fid, rid, fp) = ok(b.begin_function(it.intern("str_loop"), &fparams, true, sp()));
     b.set_entry(fid);
     let (s, t, k) = (fp[0], fp[1], fp[2]);
-    let (_, z0) = b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f(0), sp())?;
-    let tb = build_loop_body(&mut b, it, t, k, z0)?;
+    let (_, z0) = ok(b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f(0), sp()));
+    let tb = build_loop_body(&mut b, it, t, k, z0);
     let facts = [s_f, k_f.clone(), acc_f.clone()];
-    let (_, outs) = b.emit_theta(rid, tb, &[s, z0, z0], &facts, sp())?;
-    let tail = else_byte_at(&mut b, it, rid, s, k, &k_f, &int_f(255))?;
-    let (_, res) = b.emit_prim(rid, PrimOp::Add, &[outs[2], tail], acc_f, sp())?;
-    b.set_region_results(rid, &[res])?;
-    Ok(b.finish())
+    let (_, outs) = ok(b.emit_theta(rid, tb, &[s, z0, z0], &facts, sp()));
+    let tail = else_byte_at(&mut b, it, rid, s, k, &k_f, &int_f(255));
+    let (_, res) = ok(b.emit_prim(rid, PrimOp::Add, &[outs[2], tail], acc_f, sp()));
+    ok(b.set_region_results(rid, &[res]));
+    b.finish()
 }
 
 fn expected(s: &[u8], t: &[u8], k: usize) -> i64 {
@@ -186,10 +194,10 @@ fn expected(s: &[u8], t: &[u8], k: usize) -> i64 {
 }
 
 #[test]
-fn hoisted_str_views_match_reference_for_small_leaf_and_concat_strings() -> TestRes {
+fn hoisted_str_views_match_reference_for_small_leaf_and_concat_strings() {
     let mut it = Interner::new();
-    let m = build_str_loop_module(&mut it)?;
-    let rc = plan_module_rc(&m)?;
+    let m = build_str_loop_module(&mut it);
+    let rc = ok(plan_module_rc(&m));
     let long = "q".repeat(1_500);
     let cases: [(&str, &str, i64); 5] = [
         ("kitten", "sitting-on-a-long-heap-leaf", 9),
@@ -203,14 +211,14 @@ fn hoisted_str_views_match_reference_for_small_leaf_and_concat_strings() -> Test
             enable_proof_opts,
             ..JitConfig::default()
         };
-        let jit = JitModule::compile(&m, &rc, cfg)?;
+        let jit = ok(JitModule::compile(&m, &rc, cfg));
         for (s, t, k) in cases {
             let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-            let sw = ctx.heap.alloc_rope_str_owned(s)?;
-            let tw = ctx.heap.alloc_rope_str_owned(t)?;
+            let sw = ok(ctx.heap.alloc_rope_str_owned(s));
+            let tw = ok(ctx.heap.alloc_rope_str_owned(t));
             let kw = zed_rt::OwnedWord::int(k);
-            let out = jit.call_by_name_owned(it.intern("str_loop"), &mut ctx, &[&sw, &tw, &kw])?;
-            let k_us = usize::try_from(k)?;
+            let out = ok(jit.call_by_name_owned(it.intern("str_loop"), &mut ctx, &[&sw, &tw, &kw]));
+            let k_us = ok(usize::try_from(k));
             let want = expected(s.as_bytes(), t.as_bytes(), k_us);
             assert_eq!(out.as_int(), Some(want), "s={s:.16} t={t:.16} k={k}");
             for w in [out, sw, tw, kw] {
@@ -219,37 +227,36 @@ fn hoisted_str_views_match_reference_for_small_leaf_and_concat_strings() -> Test
             assert_eq!(ctx.heap.live_objects(), 0);
         }
     }
-    Ok(())
 }
 
 #[test]
-fn hoisted_rope_concat_flattens_nested_ropes_and_falls_back_when_oversized() -> TestRes {
+fn hoisted_rope_concat_flattens_nested_ropes_and_falls_back_when_oversized() {
     let mut it = Interner::new();
     let mut b = ModuleBuilder::new();
     let (s_f, k_f, acc_f) = (str_f(), int_f(100), int_f(1_000_000));
     let fparams = [ps(&s_f), ps(&s_f), ps(&s_f), ps(&k_f)];
-    let (fid, rid, fp) = b.begin_function(it.intern("concat_loop"), &fparams, true, sp())?;
+    let (fid, rid, fp) = ok(b.begin_function(it.intern("concat_loop"), &fparams, true, sp()));
     b.set_entry(fid);
-    let (_, z0) = b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f(0), sp())?;
-    let (_, c12) = b.emit_prim(rid, PrimOp::Add, &[fp[0], fp[1]], s_f.clone(), sp())?;
-    let (_, c123) = b.emit_prim(rid, PrimOp::Add, &[c12, fp[2]], s_f.clone(), sp())?;
-    let (_, clen) = b.emit_prim(rid, PrimOp::StrByteLen, &[c123], int_f(10_000), sp())?;
-    let tb = build_loop_body(&mut b, &mut it, c12, fp[3], z0)?;
+    let (_, z0) = ok(b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f(0), sp()));
+    let (_, c12) = ok(b.emit_prim(rid, PrimOp::Add, &[fp[0], fp[1]], s_f.clone(), sp()));
+    let (_, c123) = ok(b.emit_prim(rid, PrimOp::Add, &[c12, fp[2]], s_f.clone(), sp()));
+    let (_, clen) = ok(b.emit_prim(rid, PrimOp::StrByteLen, &[c123], int_f(10_000), sp()));
+    let tb = build_loop_body(&mut b, &mut it, c12, fp[3], z0);
     let facts = [s_f, k_f, acc_f.clone()];
-    let (_, outs) = b.emit_theta(rid, tb, &[c123, z0, z0], &facts, sp())?;
-    let (_, res) = b.emit_prim(rid, PrimOp::Add, &[outs[2], clen], acc_f, sp())?;
-    b.set_region_results(rid, &[res])?;
+    let (_, outs) = ok(b.emit_theta(rid, tb, &[c123, z0, z0], &facts, sp()));
+    let (_, res) = ok(b.emit_prim(rid, PrimOp::Add, &[outs[2], clen], acc_f, sp()));
+    ok(b.set_region_results(rid, &[res]));
     let m = b.finish();
-    let rc = plan_module_rc(&m)?;
-    let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+    let rc = ok(plan_module_rc(&m));
+    let jit = ok(JitModule::compile(&m, &rc, JitConfig::default()));
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let p1 = ctx.heap.alloc_rope_str_owned("alpha-")?;
-    let p2 = ctx
+    let p1 = ok(ctx.heap.alloc_rope_str_owned("alpha-"));
+    let p2 = ok(ctx
         .heap
-        .alloc_rope_str_owned("beta-long-heap-leaf-segment-")?;
-    let p3 = ctx.heap.alloc_rope_str_owned("gamma")?;
+        .alloc_rope_str_owned("beta-long-heap-leaf-segment-"));
+    let p3 = ok(ctx.heap.alloc_rope_str_owned("gamma"));
     let kw = zed_rt::OwnedWord::int(40);
-    let out = jit.call_by_name_owned(it.intern("concat_loop"), &mut ctx, &[&p1, &p2, &p3, &kw])?;
+    let out = ok(jit.call_by_name_owned(it.intern("concat_loop"), &mut ctx, &[&p1, &p2, &p3, &kw]));
     let s12 = "alpha-beta-long-heap-leaf-segment-";
     let s123 = "alpha-beta-long-heap-leaf-segment-gamma";
     let at = |x: &[u8], i: usize| x.get(i).map_or(0, |&c| i64::from(c));
@@ -266,7 +273,6 @@ fn hoisted_rope_concat_flattens_nested_ropes_and_falls_back_when_oversized() -> 
         let _ = ctx.heap.release(w);
     }
     assert_eq!(ctx.heap.live_objects(), 0);
-    Ok(())
 }
 
 #[test]

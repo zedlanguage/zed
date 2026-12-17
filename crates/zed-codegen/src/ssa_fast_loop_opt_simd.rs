@@ -331,6 +331,9 @@ pub(super) fn fold_f64x2_dual_escape(func: &mut Function) {
     let preds = build_predecessors(func);
     let blocks: Vec<Block> = func.layout.blocks().collect();
     for block in blocks {
+        if !func.layout.is_block_inserted(block) {
+            continue;
+        }
         let Some(m) = match_dual_escape(func, block, &preds) else {
             continue;
         };
@@ -368,22 +371,28 @@ pub(super) fn fold_f64x2_dual_escape(func: &mut Function) {
     }
 }
 
+fn for_each_inst_use(func: &Function, inst: Inst, mut f: impl FnMut(Value)) {
+    for &v in func.dfg.inst_args(inst) {
+        f(func.dfg.resolve_aliases(v));
+    }
+    for bc in
+        func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+    {
+        for arg in bc.args(&func.dfg.value_lists) {
+            if let Some(v) = arg.as_value() {
+                f(func.dfg.resolve_aliases(v));
+            }
+        }
+    }
+}
+
 pub(super) fn collect_used_values(func: &Function) -> FastHashSet<Value> {
     let mut used = FastHashSet::default();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
-            for &v in func.dfg.inst_args(inst) {
-                used.insert(func.dfg.resolve_aliases(v));
-            }
-            for bc in func.dfg.insts[inst]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            {
-                for arg in bc.args(&func.dfg.value_lists) {
-                    if let Some(v) = arg.as_value() {
-                        used.insert(func.dfg.resolve_aliases(v));
-                    }
-                }
-            }
+            for_each_inst_use(func, inst, |v| {
+                used.insert(v);
+            });
         }
     }
     used
@@ -409,25 +418,48 @@ fn is_pure_removable_op(op: Opcode) -> bool {
 }
 
 pub(super) fn sweep_dead_pure_insts(func: &mut Function) {
-    loop {
-        let used = collect_used_values(func);
-        let mut removed = false;
-        let blocks: Vec<Block> = func.layout.blocks().collect();
-        for block in blocks {
-            let insts: Vec<Inst> = func.layout.block_insts(block).collect();
-            for inst in insts.into_iter().rev() {
-                if !is_pure_removable_op(func.dfg.insts[inst].opcode()) {
-                    continue;
-                }
-                let results = func.dfg.inst_results(inst);
-                if results.len() == 1 && !used.contains(&results[0]) {
-                    func.layout.remove_inst(inst);
-                    removed = true;
+    let mut use_counts: FastHashMap<Value, usize> = FastHashMap::default();
+    let mut worklist: Vec<Inst> = Vec::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            for_each_inst_use(func, inst, |v| *use_counts.entry(v).or_insert(0) += 1);
+        }
+    }
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            if is_pure_removable_op(func.dfg.insts[inst].opcode()) {
+                let res = func.dfg.inst_results(inst);
+                if res.len() == 1 && use_counts.get(&res[0]).copied().unwrap_or(0) == 0 {
+                    worklist.push(inst);
                 }
             }
         }
-        if !removed {
-            break;
+    }
+    while let Some(inst) = worklist.pop() {
+        if func.layout.inst_block(inst).is_none() {
+            continue;
+        }
+        let args: Vec<Value> = func
+            .dfg
+            .inst_args(inst)
+            .iter()
+            .map(|&v| func.dfg.resolve_aliases(v))
+            .collect();
+        func.layout.remove_inst(inst);
+        for v in args {
+            if let Some(cnt) = use_counts.get_mut(&v)
+                && *cnt > 0
+            {
+                *cnt -= 1;
+                if *cnt == 0
+                    && let ValueDef::Result(def_inst, 0) = func.dfg.value_def(v)
+                    && func.layout.inst_block(def_inst).is_some()
+                    && is_pure_removable_op(func.dfg.insts[def_inst].opcode())
+                    && func.dfg.inst_results(def_inst).len() == 1
+                {
+                    worklist.push(def_inst);
+                }
+            }
         }
     }
 }
@@ -436,24 +468,9 @@ pub(super) fn sink_single_block_extractlanes(func: &mut Function) {
     let mut use_blocks: FastHashMap<Value, FastHashSet<Block>> = FastHashMap::default();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
-            for &v in func.dfg.inst_args(inst) {
-                use_blocks
-                    .entry(func.dfg.resolve_aliases(v))
-                    .or_default()
-                    .insert(block);
-            }
-            for bc in func.dfg.insts[inst]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            {
-                for arg in bc.args(&func.dfg.value_lists) {
-                    if let Some(v) = arg.as_value() {
-                        use_blocks
-                            .entry(func.dfg.resolve_aliases(v))
-                            .or_default()
-                            .insert(block);
-                    }
-                }
-            }
+            for_each_inst_use(func, inst, |v| {
+                use_blocks.entry(v).or_default().insert(block);
+            });
         }
     }
     let blocks: Vec<Block> = func.layout.blocks().collect();

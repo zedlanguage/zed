@@ -1,5 +1,18 @@
 //! Unit tests sealing `>= 95.0%` R/F/L coverage on `ssa_flat_licm.rs`.
 
+#![forbid(unsafe_code)]
+
+#[expect(
+    clippy::panic,
+    reason = "test helper unwraps setup Result without per-call ? branches"
+)]
+fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("unexpected test error: {e}"),
+    }
+}
+
 use cranelift_codegen::ir::Value;
 use zed_intern::Interner;
 use zed_num::Int;
@@ -241,8 +254,7 @@ fn hoisted_table_restore_and_candidate_scan_cover_aliases_mutations_and_nested_r
 }
 
 #[test]
-fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
--> Result<(), Box<dyn std::error::Error>> {
+fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt() {
     use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
     use zed_zir::plan_module_rc;
 
@@ -253,7 +265,7 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
     let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
-    let (fid, rid, fps) = b.begin_function(
+    let (fid, rid, fps) = ok(b.begin_function(
         it.intern("nested_cap_licm"),
         &[
             ParamSpec {
@@ -267,10 +279,10 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
         ],
         true,
         sp(),
-    )?;
+    ));
     b.set_entry(fid);
-    let (_, z0) = b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f.clone(), sp())?;
-    let (outer_tb, outer_tps) = b.create_region(
+    let (_, z0) = ok(b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f.clone(), sp()));
+    let (outer_tb, outer_tps) = ok(b.create_region(
         RegionKind::ThetaBody,
         &[
             ParamSpec {
@@ -286,87 +298,88 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
                 fact: arr_f.clone(),
             },
         ],
-    )?;
+    ));
     // Direct capture read of outer `fps[0]` + invariant carried param `outer_tps[2]` (covers bind_carried!)
-    let (_, len_cap) = b.emit_prim(outer_tb, PrimOp::ArrayLen, &[fps[0]], int_f.clone(), sp())?;
-    let (_, len_car) = b.emit_prim(
+    let (_, len_cap) = ok(b.emit_prim(outer_tb, PrimOp::ArrayLen, &[fps[0]], int_f.clone(), sp()));
+    let (_, len_car) = ok(b.emit_prim(
         outer_tb,
         PrimOp::ArrayLen,
         &[outer_tps[2]],
         int_f.clone(),
         sp(),
-    )?;
+    ));
     // Locally built array read inside Theta (local_defs contains root -> skipped!)
-    let (_, loc_arr) = b.emit_prim(outer_tb, PrimOp::ArrayMake, &[z0], arr_f.clone(), sp())?;
-    let (_, len_loc) = b.emit_prim(outer_tb, PrimOp::ArrayLen, &[loc_arr], int_f.clone(), sp())?;
+    let (_, loc_arr) = ok(b.emit_prim(outer_tb, PrimOp::ArrayMake, &[z0], arr_f.clone(), sp()));
+    let (_, len_loc) = ok(b.emit_prim(outer_tb, PrimOp::ArrayLen, &[loc_arr], int_f.clone(), sp()));
     // Invariant carried param outer_tps[0] whose outer init_v fps[1] is directly mutated -> skipped!
-    let (_, len_mut) = b.emit_prim(
+    let (_, len_mut) = ok(b.emit_prim(
         outer_tb,
         PrimOp::ArrayLen,
         &[outer_tps[0]],
         int_f.clone(),
         sp(),
-    )?;
-    let (_, _) = b.emit_prim(
+    ));
+    let (_, _) = ok(b.emit_prim(
         outer_tb,
         PrimOp::ArrayPush,
         &[fps[1], z0],
         arr_f.clone(),
         sp(),
-    )?;
+    ));
     // Inner Theta reading the SAME captured `fps[0]` -> hits `hoisted_flat_vecs.get(cp)` cache!
-    let (inner_tb, inner_tps) = b.create_region(
+    let (inner_tb, inner_tps) = ok(b.create_region(
         RegionKind::ThetaBody,
         &[ParamSpec {
             name: None,
             fact: int_f.clone(),
         }],
-    )?;
-    let (_, inner_len) = b.emit_prim(inner_tb, PrimOp::ArrayLen, &[fps[0]], int_f.clone(), sp())?;
-    let (_, inner_sum) = b.emit_prim(
+    ));
+    let (_, inner_len) =
+        ok(b.emit_prim(inner_tb, PrimOp::ArrayLen, &[fps[0]], int_f.clone(), sp()));
+    let (_, inner_sum) = ok(b.emit_prim(
         inner_tb,
         PrimOp::Add,
         &[inner_tps[0], inner_len],
         int_f.clone(),
         sp(),
-    )?;
-    let (_, stop_i) = b.emit_const(inner_tb, ConstVal::Bool(false), bool_f.clone(), sp())?;
-    b.set_region_results(inner_tb, &[stop_i, inner_sum])?;
-    let (_, inner_outs) = b.emit_theta(
+    ));
+    let (_, stop_i) = ok(b.emit_const(inner_tb, ConstVal::Bool(false), bool_f.clone(), sp()));
+    ok(b.set_region_results(inner_tb, &[stop_i, inner_sum]));
+    let (_, inner_outs) = ok(b.emit_theta(
         outer_tb,
         inner_tb,
         &[z0],
         std::slice::from_ref(&int_f),
         sp(),
-    )?;
-    let (_, s1) = b.emit_prim(
+    ));
+    let (_, s1) = ok(b.emit_prim(
         outer_tb,
         PrimOp::Add,
         &[len_cap, len_loc],
         int_f.clone(),
         sp(),
-    )?;
-    let (_, s2) = b.emit_prim(outer_tb, PrimOp::Add, &[s1, len_mut], int_f.clone(), sp())?;
-    let (_, s3) = b.emit_prim(
+    ));
+    let (_, s2) = ok(b.emit_prim(outer_tb, PrimOp::Add, &[s1, len_mut], int_f.clone(), sp()));
+    let (_, s3) = ok(b.emit_prim(
         outer_tb,
         PrimOp::Add,
         &[s2, inner_outs[0]],
         int_f.clone(),
         sp(),
-    )?;
-    let (_, s4) = b.emit_prim(outer_tb, PrimOp::Add, &[s3, len_car], int_f.clone(), sp())?;
-    let (_, stop_o) = b.emit_const(outer_tb, ConstVal::Bool(false), bool_f, sp())?;
-    b.set_region_results(outer_tb, &[stop_o, outer_tps[0], s4, outer_tps[2]])?;
-    let (_, th_outs) = b.emit_theta(
+    ));
+    let (_, s4) = ok(b.emit_prim(outer_tb, PrimOp::Add, &[s3, len_car], int_f.clone(), sp()));
+    let (_, stop_o) = ok(b.emit_const(outer_tb, ConstVal::Bool(false), bool_f, sp()));
+    ok(b.set_region_results(outer_tb, &[stop_o, outer_tps[0], s4, outer_tps[2]]));
+    let (_, th_outs) = ok(b.emit_theta(
         rid,
         outer_tb,
         &[fps[1], z0, fps[0]],
         &[arr_f.clone(), int_f.clone(), arr_f],
         sp(),
-    )?;
-    b.set_region_results(rid, &[th_outs[1]])?;
+    ));
+    ok(b.set_region_results(rid, &[th_outs[1]]));
     let m = b.finish();
-    let rc = plan_module_rc(&m)?;
+    let rc = ok(plan_module_rc(&m));
 
     // Run both proof_opts enabled AND disabled (covers `!fl.mctx.opt.enabled` early return!)
     for enable_proof_opts in [true, false] {
@@ -374,16 +387,16 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
             enable_proof_opts,
             ..JitConfig::default()
         };
-        let jit = JitModule::compile(&m, &rc, cfg)?;
+        let jit = ok(JitModule::compile(&m, &rc, cfg));
         let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
         let i10 = OwnedWord::int(10);
         let i20 = OwnedWord::int(20);
         let i30 = OwnedWord::int(30);
         let i40 = OwnedWord::int(40);
         let i50 = OwnedWord::int(50);
-        let a1 = ctx.heap.alloc_array_owned(&[&i10, &i20, &i30])?;
-        let a2 = ctx.heap.alloc_array_owned(&[&i40, &i50])?;
-        let out = jit.call_by_name_owned(it.intern("nested_cap_licm"), &mut ctx, &[&a1, &a2])?;
+        let a1 = ok(ctx.heap.alloc_array_owned(&[&i10, &i20, &i30]));
+        let a2 = ok(ctx.heap.alloc_array_owned(&[&i40, &i50]));
+        let out = ok(jit.call_by_name_owned(it.intern("nested_cap_licm"), &mut ctx, &[&a1, &a2]));
         // len_cap(3) + len_loc(1) + len_mut(2) + inner_len(3) + len_car(3) = 12
         assert_eq!(out.as_int(), Some(12));
         let _ = ctx.heap.release(out);
@@ -391,5 +404,4 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
         let _ = ctx.heap.release(a2);
         assert_eq!(ctx.heap.live_objects(), 0);
     }
-    Ok(())
 }

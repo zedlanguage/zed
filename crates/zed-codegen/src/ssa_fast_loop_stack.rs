@@ -22,7 +22,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_module::Module;
 use zed_rt::{ObjTag, tag};
-use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin};
+use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use super::ssa_fast_loop_2d::BoundVal;
 use crate::CodegenError;
@@ -168,6 +168,44 @@ pub(crate) fn try_emit_stack_1d_flat_theta<M: Module>(
     )?))
 }
 
+fn stack_1d_body_is_pure(
+    zir: &ZirModule,
+    nodes: &[zed_zir::NodeId],
+    push_nid: zed_zir::NodeId,
+    arr_out_vid: ValueId,
+) -> bool {
+    for &bnid in nodes {
+        let k = zir.nodes.get(bnid).map(|n| n.kind);
+        let forbidden = matches!(
+            k,
+            Some(
+                NodeKind::Apply { .. }
+                    | NodeKind::PortCall { .. }
+                    | NodeKind::Theta { .. }
+                    | NodeKind::Gamma { .. }
+                    | NodeKind::ElseHandle { .. }
+                    | NodeKind::Lambda { .. }
+                    | NodeKind::ParBool { .. }
+                    | NodeKind::ParFork { .. }
+                    | NodeKind::DagSchedule { .. }
+                    | NodeKind::Return
+                    | NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArraySet | PrimOp::ArrayPop)
+            )
+        );
+        if forbidden || (matches!(k, Some(NodeKind::Prim(PrimOp::ArrayPush))) && bnid != push_nid) {
+            return false;
+        }
+    }
+    let Some(ValueOrigin::NodeOutput { node: th_nid, .. }) =
+        zir.values.get(arr_out_vid).map(|v| v.origin)
+    else {
+        return false;
+    };
+    zir.nodes
+        .get(th_nid)
+        .is_some_and(|n| is_non_escaping_array(zir, n.region, arr_out_vid))
+}
+
 fn analyze_stack_1d_theta<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -196,49 +234,39 @@ fn analyze_stack_1d_theta<M: Module>(
     let SsaVal::I64(iv0) = init_vals.get(iv_idx).copied()? else {
         return None;
     };
-    let bound = if let Some(k) = super::ssa_fast_loop_2d::const_i64_pub(zir, bound_vid) {
-        BoundVal::Const(k)
-    } else {
-        BoundVal::Dyn(resolve_bound_i64(
-            fl,
-            body,
-            body_params,
-            &next_vids,
-            init_vals,
-            bound_vid,
-        )?)
-    };
-    let mut mut_slots = Vec::new();
-    for (k, (&bp, &nv)) in body_params.iter().zip(next_vids.iter()).enumerate() {
-        if k != iv_idx && nv != bp && !matches!(init_vals.get(k), Some(SsaVal::Unit)) {
-            mut_slots.push(k);
-        }
-    }
-    if mut_slots.len() != 1 {
+    let bound = super::ssa_fast_loop_2d::const_i64_pub(zir, bound_vid).map_or_else(
+        || {
+            resolve_bound_i64(fl, body, body_params, &next_vids, init_vals, bound_vid)
+                .map(BoundVal::Dyn)
+        },
+        |k| Some(BoundVal::Const(k)),
+    )?;
+    let mut mut_slots = body_params
+        .iter()
+        .zip(next_vids.iter())
+        .enumerate()
+        .filter_map(|(k, (&bp, &nv))| {
+            (k != iv_idx && nv != bp && !matches!(init_vals.get(k), Some(SsaVal::Unit)))
+                .then_some(k)
+        });
+    let (Some(arr_slot), None) = (mut_slots.next(), mut_slots.next()) else {
         return None;
-    }
-    let arr_slot = mut_slots[0];
-    let arr_pvid = body_params[arr_slot];
-    let arr_init_vid = inputs[arr_slot];
+    };
+    let (arr_pvid, arr_init_vid) = (body_params[arr_slot], inputs[arr_slot]);
     if !is_empty_array_origin(zir, arr_init_vid) {
         return None;
     }
-    let next_arr = next_vids[arr_slot];
-    let Some(ValueOrigin::NodeOutput { node: push_nid, .. }) =
-        zir.values.get(next_arr).map(|v| v.origin)
+    let ValueOrigin::NodeOutput { node: push_nid, .. } =
+        zir.values.get(next_vids[arr_slot])?.origin
     else {
         return None;
     };
-    if !matches!(
-        zir.nodes.get(push_nid).map(|n| n.kind),
-        Some(NodeKind::Prim(PrimOp::ArrayPush))
-    ) {
-        return None;
-    }
     let &[pa, elem_v] = zir.node_inputs(push_nid).unwrap_or(&[]) else {
         return None;
     };
-    if pa != arr_pvid {
+    if zir.nodes.get(push_nid).map(|n| n.kind) != Some(NodeKind::Prim(PrimOp::ArrayPush))
+        || pa != arr_pvid
+    {
         return None;
     }
     let want_tag = match fl.mctx.opt.repr(elem_v) {
@@ -246,41 +274,7 @@ fn analyze_stack_1d_theta<M: Module>(
         ValRepr::UnboxedF64 => ObjTag::FlatF64,
         _ => return None,
     };
-    for &bnid in &reg.nodes {
-        let k = zir.nodes.get(bnid).map(|n| n.kind);
-        if matches!(
-            k,
-            Some(
-                NodeKind::Apply { .. }
-                    | NodeKind::PortCall { .. }
-                    | NodeKind::Theta { .. }
-                    | NodeKind::Gamma { .. }
-                    | NodeKind::ElseHandle { .. }
-                    | NodeKind::Lambda { .. }
-                    | NodeKind::ParBool { .. }
-                    | NodeKind::ParFork { .. }
-                    | NodeKind::DagSchedule { .. }
-                    | NodeKind::Return
-                    | NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArraySet | PrimOp::ArrayPop)
-            )
-        ) {
-            return None;
-        }
-        if matches!(k, Some(NodeKind::Prim(PrimOp::ArrayPush))) && bnid != push_nid {
-            return None;
-        }
-    }
-    let arr_out_vid = outputs[arr_slot];
-    let Some(ValueOrigin::NodeOutput { node: th_nid, .. }) =
-        zir.values.get(arr_out_vid).map(|v| v.origin)
-    else {
-        return None;
-    };
-    let parent_region = zir.nodes.get(th_nid)?.region;
-    if !is_non_escaping_array(zir, parent_region, arr_out_vid) {
-        return None;
-    }
-    Some(Stack1dPlan {
+    stack_1d_body_is_pure(zir, &reg.nodes, push_nid, outputs[arr_slot]).then_some(Stack1dPlan {
         iv_idx,
         iv0,
         bound,
@@ -288,6 +282,61 @@ fn analyze_stack_1d_theta<M: Module>(
         arr_slot,
         want_tag,
     })
+}
+
+fn lower_stack_1d_region<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    arr_pvid: ValueId,
+    guard: FastPushGuard,
+    data_ptr: Value,
+) -> Result<Vec<SsaVal>, CodegenError> {
+    let o15b = &mut fl.mctx.ext.o15b;
+    let prev_pushes = std::mem::take(&mut o15b.fast_loop_pushes);
+    let prev_guard = o15b.fast_push_guards.insert(arr_pvid, guard);
+    let prev_base = o15b
+        .fast_loop_opt
+        .pinned_push_bases
+        .insert(arr_pvid, data_ptr);
+    o15b.fast_loop_pushes.insert(arr_pvid);
+    fl.mctx.ext.theta_depth += 1;
+    let body_res = lower_region(fl, body);
+    crate::ssa_lower_frame::drop_frame_scope_slots(fl, body);
+    fl.mctx.ext.theta_depth -= 1;
+    let o15b = &mut fl.mctx.ext.o15b;
+    o15b.fast_loop_pushes = prev_pushes;
+    restore_opt_entry(&mut o15b.fast_push_guards, arr_pvid, prev_guard);
+    restore_opt_entry(
+        &mut o15b.fast_loop_opt.pinned_push_bases,
+        arr_pvid,
+        prev_base,
+    );
+    body_res
+}
+
+fn init_stack_1d_header<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    want_tag: ObjTag,
+    bound_excl: Value,
+) -> (Value, Value) {
+    let slot_bytes = (FLAT_DATA_OFF as u32) + (MAX_STACK_1D_ELEMS as u32) * 8;
+    let ss = fl.builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        slot_bytes,
+        3,
+    ));
+    let stack_ptr = fl.builder.ins().stack_addr(types::I64, ss, 0);
+    let mf = MachMemFlags::trusted();
+    let rc64 = fl.builder.ins().iconst(types::I64, STACK_UNIQ_RC);
+    let tag8 = fl.builder.ins().iconst(types::I8, want_tag as i64);
+    let len32 = fl.builder.ins().ireduce(types::I32, bound_excl);
+    let cap32 = fl.builder.ins().iconst(types::I32, MAX_STACK_1D_ELEMS);
+    fl.builder.ins().store(mf, rc64, stack_ptr, FLAT_RC_OFF);
+    fl.builder.ins().store(mf, tag8, stack_ptr, FLAT_TAG_OFF);
+    fl.builder.ins().store(mf, len32, stack_ptr, FLAT_LEN_OFF);
+    fl.builder.ins().store(mf, cap32, stack_ptr, FLAT_CAP_OFF);
+    let heap_tag = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
+    (heap_tag, stack_ptr)
 }
 
 #[expect(
@@ -309,23 +358,7 @@ fn emit_stack_1d_body<M: Module>(
     if let Some(&arr_init_vid) = inputs.get(plan.arr_slot) {
         crate::ssa_restitute::emit_unconditional_dec_rc(fl, arr_init_vid);
     }
-    let slot_bytes = (FLAT_DATA_OFF as u32) + (MAX_STACK_1D_ELEMS as u32) * 8;
-    let ss = fl.builder.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        slot_bytes,
-        3,
-    ));
-    let stack_ptr = fl.builder.ins().stack_addr(types::I64, ss, 0);
-    let mf = MachMemFlags::trusted();
-    let rc64 = fl.builder.ins().iconst(types::I64, STACK_UNIQ_RC);
-    let tag8 = fl.builder.ins().iconst(types::I8, plan.want_tag as i64);
-    let len32 = fl.builder.ins().ireduce(types::I32, bound_excl);
-    let cap32 = fl.builder.ins().iconst(types::I32, MAX_STACK_1D_ELEMS);
-    fl.builder.ins().store(mf, rc64, stack_ptr, FLAT_RC_OFF);
-    fl.builder.ins().store(mf, tag8, stack_ptr, FLAT_TAG_OFF);
-    fl.builder.ins().store(mf, len32, stack_ptr, FLAT_LEN_OFF);
-    fl.builder.ins().store(mf, cap32, stack_ptr, FLAT_CAP_OFF);
-    let heap_tag = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
+    let (heap_tag, stack_ptr) = init_stack_1d_header(fl, plan.want_tag, bound_excl);
 
     if let Some(&arr_out_vid) = outputs.get(plan.arr_slot) {
         fl.mctx.ext.o15b.stack_uniq_vids.insert(arr_out_vid);
@@ -361,28 +394,7 @@ fn emit_stack_1d_body<M: Module>(
     let j_val = fl.builder.block_params(hdr)[0];
     fl.set_val(iv_pvid, SsaVal::I64(j_val));
 
-    let prev_pushes = std::mem::take(&mut fl.mctx.ext.o15b.fast_loop_pushes);
-    let prev_guard = fl.mctx.ext.o15b.fast_push_guards.insert(arr_pvid, guard);
-    let prev_base = fl
-        .mctx
-        .ext
-        .o15b
-        .fast_loop_opt
-        .pinned_push_bases
-        .insert(arr_pvid, data_ptr);
-    fl.mctx.ext.o15b.fast_loop_pushes.insert(arr_pvid);
-    fl.mctx.ext.theta_depth += 1;
-    let body_res = lower_region(fl, body);
-    crate::ssa_lower_frame::drop_frame_scope_slots(fl, body);
-    fl.mctx.ext.theta_depth -= 1;
-    fl.mctx.ext.o15b.fast_loop_pushes = prev_pushes;
-    restore_opt_entry(&mut fl.mctx.ext.o15b.fast_push_guards, arr_pvid, prev_guard);
-    restore_opt_entry(
-        &mut fl.mctx.ext.o15b.fast_loop_opt.pinned_push_bases,
-        arr_pvid,
-        prev_base,
-    );
-    let body_res = body_res?;
+    let body_res = lower_stack_1d_region(fl, body, arr_pvid, guard, data_ptr)?;
     let (&cond_val, _) = crate::need(body_res.split_first(), "stack 1d missing cond")?;
     let cond_b = expect_bool_cond(cond_val, "stack 1d cond not bool")?;
     let j_next = fl.builder.ins().iadd_imm_s(j_val, 1);

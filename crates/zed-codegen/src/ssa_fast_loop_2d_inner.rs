@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_codegen::ir::{Block, InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_rt::ObjTag;
@@ -42,6 +42,16 @@ impl<'a> ScanCtx<'a> {
     }
 }
 
+fn collect_outer_reads(m: FastHashMap<Value, (Value, i64)>) -> Vec<OuterArrayRead> {
+    m.into_iter()
+        .map(|(ptr, (eff_len, max_off))| OuterArrayRead {
+            ptr,
+            eff_len,
+            max_off,
+        })
+        .collect()
+}
+
 pub(super) fn scan_outer_reads(
     sc: ScanCtx<'_>,
     pre_nodes: &[NodeId],
@@ -49,10 +59,8 @@ pub(super) fn scan_outer_reads(
     row_pvid: ValueId,
 ) -> Option<Vec<OuterArrayRead>> {
     let zir = sc.zir;
-    let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
-    let mut by_ptr: FastHashMap<Value, (Value, i64)> = FastHashMap::default();
-    let mut stack: Vec<RegionId> = Vec::new();
-    let mut pending: Vec<NodeId> = pre_nodes.to_vec();
+    let (mut aliases, mut by_ptr) = (FastHashMap::default(), FastHashMap::default());
+    let (mut stack, mut pending) = (Vec::new(), pre_nodes.to_vec());
     loop {
         for nid in pending.drain(..) {
             match zir.nodes.get(nid).map(|n| n.kind) {
@@ -84,16 +92,7 @@ pub(super) fn scan_outer_reads(
         };
         pending.extend_from_slice(zir.regions.get(rid).map_or(&[][..], |r| &r.nodes));
     }
-    Some(
-        by_ptr
-            .into_iter()
-            .map(|(ptr, (eff_len, max_off))| OuterArrayRead {
-                ptr,
-                eff_len,
-                max_off,
-            })
-            .collect(),
-    )
+    Some(collect_outer_reads(by_ptr))
 }
 
 pub(crate) fn parse_array_get(
@@ -102,14 +101,18 @@ pub(crate) fn parse_array_get(
     iv_pvid: ValueId,
     aliases: &FastHashMap<ValueId, ValueId>,
 ) -> Option<(ValueId, ValueId, ValueId, i64)> {
-    let (&[arr_v, idx_v], &[out_v]) = (
+    let (&[a, i], &[o]) = (
         zir.node_inputs(nid).unwrap_or(&[]),
         zir.node_outputs(nid).unwrap_or(&[]),
     ) else {
         return None;
     };
-    let off = match_iv_plus_const(zir, idx_v, iv_pvid, aliases)?;
-    Some((arr_v, resolve_alias_2d(arr_v, aliases), out_v, off))
+    Some((
+        a,
+        resolve_alias_2d(a, aliases),
+        o,
+        match_iv_plus_const(zir, i, iv_pvid, aliases)?,
+    ))
 }
 
 fn record_ext_licm_read(
@@ -147,6 +150,76 @@ fn record_2d_read(
     record_ext_licm_read(sc, arr_v, root_arr, out_v, off, by_ptr)
 }
 
+#[expect(clippy::too_many_arguments, reason = "inner node scan state")]
+fn scan_inner_node(
+    sc: ScanCtx<'_>,
+    nid: NodeId,
+    inner_iv_pvid: ValueId,
+    row_pvid: ValueId,
+    want_tag: ObjTag,
+    aliases: &mut FastHashMap<ValueId, ValueId>,
+    stack: &mut Vec<RegionId>,
+    row_max_off: &mut Option<i64>,
+    ext_by_ptr: &mut FastHashMap<Value, (Value, i64)>,
+) -> Option<()> {
+    let zir = sc.zir;
+    match zir.nodes.get(nid).map(|n| n.kind) {
+        Some(
+            NodeKind::Theta { .. }
+            | NodeKind::Apply { .. }
+            | NodeKind::PortCall { .. }
+            | NodeKind::ParBool { .. }
+            | NodeKind::Prim(PrimOp::ArraySet),
+        ) => return None,
+        Some(kind @ NodeKind::Gamma { branches }) => {
+            let ins = zir.node_inputs(nid).unwrap_or(&[]);
+            let fwd = ins.get(1..).unwrap_or(&[]);
+            for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
+                record_param_aliases(zir, br, fwd, aliases);
+            }
+            push_child_regions(zir, kind, stack);
+        }
+        Some(
+            kind @ NodeKind::ElseHandle {
+                body: eb,
+                arms,
+                default_arm,
+            },
+        ) => {
+            let ins = zir.node_inputs(nid).unwrap_or(&[]);
+            record_param_aliases(zir, eb, ins, aliases);
+            for hr in zir
+                .else_arms(arms)
+                .unwrap_or(&[])
+                .iter()
+                .map(|a| a.handler)
+                .chain(default_arm)
+            {
+                record_param_aliases(zir, hr, ins, aliases);
+            }
+            push_child_regions(zir, kind, stack);
+        }
+        Some(NodeKind::Prim(PrimOp::ArrayGet)) => {
+            let (arr_v, root, out_v, off) = parse_array_get(zir, nid, inner_iv_pvid, aliases)?;
+            if root == row_pvid {
+                let out_ok = matches!(
+                    (want_tag, sc.opt.repr(out_v)),
+                    (ObjTag::FlatI64, ValRepr::UnboxedI64 | ValRepr::BoxedWord)
+                        | (ObjTag::FlatF64, ValRepr::UnboxedF64 | ValRepr::BoxedWord)
+                );
+                if !out_ok {
+                    return None;
+                }
+                *row_max_off = Some(row_max_off.map_or(off, |m| m.max(off)));
+            } else {
+                record_ext_licm_read(sc, arr_v, root, out_v, off, ext_by_ptr)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
 pub(super) fn scan_inner_reads(
     sc: ScanCtx<'_>,
     inner_body: RegionId,
@@ -154,85 +227,29 @@ pub(super) fn scan_inner_reads(
     row_pvid: ValueId,
     want_tag: ObjTag,
 ) -> Option<(i64, Vec<OuterArrayRead>)> {
-    let zir = sc.zir;
-    let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
-    let mut row_max_off: Option<i64> = None;
-    let mut ext_by_ptr: FastHashMap<Value, (Value, i64)> = FastHashMap::default();
-    let mut stack = vec![inner_body];
-    let mut count = 0usize;
+    let (mut aliases, mut ext_by_ptr) = (FastHashMap::default(), FastHashMap::default());
+    let (mut row_max_off, mut stack, mut count) = (None, vec![inner_body], 0usize);
     while let Some(rid) = stack.pop() {
-        for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+        for &nid in sc.zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
             count += 1;
             if count > MAX_2D_INNER_NODES {
                 return None;
             }
-            match zir.nodes.get(nid).map(|n| n.kind) {
-                Some(
-                    NodeKind::Theta { .. }
-                    | NodeKind::Apply { .. }
-                    | NodeKind::PortCall { .. }
-                    | NodeKind::ParBool { .. }
-                    | NodeKind::Prim(PrimOp::ArraySet),
-                ) => return None,
-                Some(kind @ NodeKind::Gamma { branches }) => {
-                    let ins = zir.node_inputs(nid).unwrap_or(&[]);
-                    let fwd = ins.get(1..).unwrap_or(&[]);
-                    for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
-                        record_param_aliases(zir, br, fwd, &mut aliases);
-                    }
-                    push_child_regions(zir, kind, &mut stack);
-                }
-                Some(
-                    kind @ NodeKind::ElseHandle {
-                        body: eb,
-                        arms,
-                        default_arm,
-                    },
-                ) => {
-                    let ins = zir.node_inputs(nid).unwrap_or(&[]);
-                    record_param_aliases(zir, eb, ins, &mut aliases);
-                    for hr in zir
-                        .else_arms(arms)
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|a| a.handler)
-                        .chain(default_arm)
-                    {
-                        record_param_aliases(zir, hr, ins, &mut aliases);
-                    }
-                    push_child_regions(zir, kind, &mut stack);
-                }
-                Some(NodeKind::Prim(PrimOp::ArrayGet)) => {
-                    let (arr_v, root, out_v, off) =
-                        parse_array_get(zir, nid, inner_iv_pvid, &aliases)?;
-                    if root == row_pvid {
-                        let out_ok = matches!(
-                            (want_tag, sc.opt.repr(out_v)),
-                            (ObjTag::FlatI64, ValRepr::UnboxedI64 | ValRepr::BoxedWord)
-                                | (ObjTag::FlatF64, ValRepr::UnboxedF64 | ValRepr::BoxedWord)
-                        );
-                        if !out_ok {
-                            return None;
-                        }
-                        row_max_off = Some(row_max_off.map_or(off, |m| m.max(off)));
-                    } else {
-                        record_ext_licm_read(sc, arr_v, root, out_v, off, &mut ext_by_ptr)?;
-                    }
-                }
-                _ => {}
-            }
+            scan_inner_node(
+                sc,
+                nid,
+                inner_iv_pvid,
+                row_pvid,
+                want_tag,
+                &mut aliases,
+                &mut stack,
+                &mut row_max_off,
+                &mut ext_by_ptr,
+            )?;
         }
     }
     let rmax = row_max_off?;
-    let ext = ext_by_ptr
-        .into_iter()
-        .map(|(ptr, (eff_len, max_off))| OuterArrayRead {
-            ptr,
-            eff_len,
-            max_off,
-        })
-        .collect();
-    Some((rmax, ext))
+    Some((rmax, collect_outer_reads(ext_by_ptr)))
 }
 
 pub(crate) fn resolve_alias_2d(mut v: ValueId, aliases: &FastHashMap<ValueId, ValueId>) -> ValueId {
@@ -245,131 +262,59 @@ pub(crate) fn resolve_alias_2d(mut v: ValueId, aliases: &FastHashMap<ValueId, Va
     v
 }
 
-pub(super) fn emit_2d_inner_fast_loop<M: Module>(
+fn install_inner_row_licm<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     plan: &Fast2dPlan,
     row_ptr: Value,
-    out_ptr: Value,
-    heap_tag: Value,
     need_cap: Value,
-) -> Result<(), CodegenError> {
-    let inner_params = fl
-        .mctx
-        .zir
-        .regions
-        .get(plan.inner_body)
-        .map_or_else(Vec::new, |r| r.params.clone());
-    let inner_preprs: Vec<ValRepr> = inner_params.iter().map(|&p| fl.mctx.opt.repr(p)).collect();
-    let inner_oreprs: Vec<ValRepr> = plan
-        .inner_outputs
-        .iter()
-        .map(|&v| fl.mctx.opt.repr(v))
-        .collect();
-    let mut inner_inits = fl.vals(&plan.inner_inputs);
-    inner_inits[plan.inner_push_slot] = SsaVal::Word(heap_tag, out_ptr);
-    let iv0 = fl.builder.ins().iconst(types::I64, 0);
-    inner_inits[plan.inner_iv_idx] = SsaVal::I64(iv0);
-    let inner_iv_pvid = inner_params[plan.inner_iv_idx];
-    let push_pvid = inner_params[plan.inner_push_slot];
-
-    // Register `row_pvid` (and its inner aliases) in `flat_licm` with `row_ptr`.
+) -> Vec<(ValueId, Option<HoistedFlatArray>)> {
     let row_entry = HoistedFlatArray {
         ptr: row_ptr,
         eff_len: need_cap,
         want_tag: plan.want_tag,
     };
-    let mut licm_saved = Vec::new();
-    for vid in collect_row_aliases(fl.mctx.zir, plan.inner_body, plan.row_pvid) {
-        let prev = fl
-            .mctx
-            .ext
-            .active_frame_slots
-            .flat_licm
-            .insert_entry(vid, row_entry);
-        licm_saved.push((vid, prev));
-    }
-
-    let seed_len_v = fl
-        .builder
-        .ins()
-        .iconst(types::I64, plan.seed_elems.len() as i64);
-    let one8 = fl.builder.ins().iconst(types::I8, 1);
-    let guard = FastPushGuard {
-        fast_ok: one8,
-        base_off: seed_len_v,
-        iv_pvid: inner_iv_pvid,
-        want_tag: plan.want_tag,
-    };
-    let pushes = vec![(plan.inner_push_slot, push_pvid, guard)];
-    let mut arrays: Vec<(Value, Value, i64)> = plan
-        .inner_ext_reads
-        .iter()
-        .map(|r| (r.ptr, r.eff_len, r.max_off))
-        .collect();
-    arrays.push((row_ptr, need_cap, plan.inner_row_max_off));
-
-    let mut opt_plan: FastLoopOptPlan = plan_fast_loop_opt(
-        fl,
-        plan.inner_body,
-        &inner_params,
-        &inner_inits,
-        inner_iv_pvid,
-        &pushes,
-        &arrays,
-    );
-    // `row_ptr` and `out_ptr` are already live in registers from `outer_hdr`;
-    // avoid duplicating them as extra inner-header block params so `b_ptr` stays in a register.
-    opt_plan.pinned_arr_ptrs.retain(|&p| p != row_ptr);
-    opt_plan.pinned_pushes.retain(|&(pv, _, _)| pv != push_pvid);
-
-    let inner_next_vids: Vec<ValueId> = fl
-        .mctx
-        .zir
-        .regions
-        .get(plan.inner_body)
-        .and_then(|r| r.results.get(1..))
-        .unwrap_or(&[])
-        .to_vec();
-    let carried_slots: Vec<usize> = (0..inner_params.len())
-        .filter(|&k| {
-            k != plan.inner_push_slot
-                && !matches!(inner_inits[k], SsaVal::Unit)
-                && inner_next_vids.get(k).copied() != Some(inner_params[k])
+    collect_row_aliases(fl.mctx.zir, plan.inner_body, plan.row_pvid)
+        .into_iter()
+        .map(|vid| {
+            (
+                vid,
+                fl.mctx
+                    .ext
+                    .active_frame_slots
+                    .flat_licm
+                    .insert_entry(vid, row_entry),
+            )
         })
-        .collect();
-    let carried_preprs: Vec<ValRepr> = carried_slots.iter().map(|&k| inner_preprs[k]).collect();
-    let carried_inits: Vec<SsaVal> = carried_slots.iter().map(|&k| inner_inits[k]).collect();
+        .collect()
+}
 
-    let inner_hdr = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, inner_hdr, &carried_preprs);
-    let base_count = fl.builder.block_params(inner_hdr).len();
-    append_fast_header_opt_params(fl, inner_hdr, &opt_plan);
-    let inner_exit = fl.builder.create_block();
-
-    for (k, (&pvid, &iv)) in inner_params.iter().zip(inner_inits.iter()).enumerate() {
-        if !carried_slots.contains(&k) {
-            fl.set_val(pvid, iv);
-        }
-    }
-    let mut entry_args = pack_ssa_block_args(fl, &carried_inits, &carried_preprs);
-    entry_args.extend(emit_fast_entry_opt_args(fl, iv0, &opt_plan));
-    fl.builder.ins().jump(inner_hdr, &entry_args);
-
+#[expect(clippy::too_many_arguments, reason = "2D inner loop body lowering")]
+fn run_2d_inner_body<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    plan: &Fast2dPlan,
+    (inner_hdr, inner_exit): (Block, Block),
+    base_count: usize,
+    opt_plan: &FastLoopOptPlan,
+    (inner_params, carried_slots, carried_preprs): (&[ValueId], &[usize], &[ValRepr]),
+    arrays: &[(Value, Value, i64)],
+    (push_pvid, guard): (ValueId, FastPushGuard),
+    licm_saved: Vec<(ValueId, Option<HoistedFlatArray>)>,
+) -> Result<(), CodegenError> {
     fl.builder.switch_to_block(inner_hdr);
-    let carried = unpack_block_results(&fl.builder, inner_hdr, &carried_preprs)?;
+    let carried = unpack_block_results(&fl.builder, inner_hdr, carried_preprs)?;
     for (&slot, val) in carried_slots.iter().zip(carried) {
         fl.set_val(inner_params[slot], val);
     }
-    let opt_scope = enter_fast_header_opt(fl, inner_hdr, base_count, &opt_plan);
-    let prev_arrs = std::mem::take(&mut fl.mctx.ext.o15b.fast_loop_arrs);
-    let prev_pushes = std::mem::take(&mut fl.mctx.ext.o15b.fast_loop_pushes);
-    let prev_guard = fl.mctx.ext.o15b.fast_push_guards.insert(push_pvid, guard);
-    fl.mctx
-        .ext
-        .o15b
-        .fast_loop_arrs
+    let opt_scope = enter_fast_header_opt(fl, inner_hdr, base_count, opt_plan);
+    let o15b = &mut fl.mctx.ext.o15b;
+    let (prev_arrs, prev_pushes) = (
+        std::mem::take(&mut o15b.fast_loop_arrs),
+        std::mem::take(&mut o15b.fast_loop_pushes),
+    );
+    let prev_guard = o15b.fast_push_guards.insert(push_pvid, guard);
+    o15b.fast_loop_arrs
         .extend(arrays.iter().map(|&(p, _, _)| p));
-    fl.mctx.ext.o15b.fast_loop_pushes.insert(push_pvid);
+    o15b.fast_loop_pushes.insert(push_pvid);
     fl.mctx.ext.theta_depth += 1;
     let body_res = lower_region(fl, plan.inner_body);
     fl.mctx.ext.theta_depth -= 1;
@@ -390,7 +335,7 @@ pub(super) fn emit_2d_inner_fast_loop<M: Module>(
         )?;
         let next_carried_sub: Vec<SsaVal> =
             carried_slots.iter().map(|&k| next_carried[k]).collect();
-        let mut back_args = pack_ssa_block_args(fl, &next_carried_sub, &carried_preprs);
+        let mut back_args = pack_ssa_block_args(fl, &next_carried_sub, carried_preprs);
         opt_scope.append_backedge_args(fl, &mut back_args);
         fl.builder
             .ins()
@@ -398,18 +343,119 @@ pub(super) fn emit_2d_inner_fast_loop<M: Module>(
         Ok(())
     })();
     opt_scope.restore(fl);
-    fl.mctx
-        .ext
-        .active_frame_slots
-        .flat_licm
-        .restore(crate::ssa_flat_licm::FlatLicmScope::from_saved(licm_saved));
+    let scope = crate::ssa_flat_licm::FlatLicmScope::from_saved(licm_saved);
+    fl.mctx.ext.active_frame_slots.flat_licm.restore(scope);
     finish_res?;
     fl.builder.seal_block(inner_hdr);
-
     fl.builder.switch_to_block(inner_exit);
     fl.builder.seal_block(inner_exit);
-    let _ = (plan.inner_nid, inner_oreprs);
     Ok(())
+}
+
+fn emit_2d_inner_entry<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    iv0: Value,
+    opt_plan: &FastLoopOptPlan,
+    (inner_params, inner_inits): (&[ValueId], &[SsaVal]),
+    (carried_slots, carried_preprs, carried_inits): (&[usize], &[ValRepr], &[SsaVal]),
+) -> (Block, Block, usize) {
+    let (inner_hdr, inner_exit) = (fl.builder.create_block(), fl.builder.create_block());
+    append_merge_params(&mut fl.builder, inner_hdr, carried_preprs);
+    let base_count = fl.builder.block_params(inner_hdr).len();
+    append_fast_header_opt_params(fl, inner_hdr, opt_plan);
+    for (k, (&pvid, &iv)) in inner_params.iter().zip(inner_inits.iter()).enumerate() {
+        if !carried_slots.contains(&k) {
+            fl.set_val(pvid, iv);
+        }
+    }
+    let mut args = pack_ssa_block_args(fl, carried_inits, carried_preprs);
+    args.extend(emit_fast_entry_opt_args(fl, iv0, opt_plan));
+    fl.builder.ins().jump(inner_hdr, &args);
+    (inner_hdr, inner_exit, base_count)
+}
+
+pub(super) fn emit_2d_inner_fast_loop<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    plan: &Fast2dPlan,
+    row_ptr: Value,
+    out_ptr: Value,
+    heap_tag: Value,
+    need_cap: Value,
+) -> Result<(), CodegenError> {
+    let (inner_params, inner_next_vids) = fl.mctx.zir.regions.get(plan.inner_body).map_or_else(
+        || (Vec::new(), Vec::new()),
+        |r| (r.params.clone(), r.results.get(1..).unwrap_or(&[]).to_vec()),
+    );
+    let inner_preprs: Vec<ValRepr> = inner_params.iter().map(|&p| fl.mctx.opt.repr(p)).collect();
+    let mut inner_inits = fl.vals(&plan.inner_inputs);
+    let iv0 = fl.builder.ins().iconst(types::I64, 0);
+    inner_inits[plan.inner_push_slot] = SsaVal::Word(heap_tag, out_ptr);
+    inner_inits[plan.inner_iv_idx] = SsaVal::I64(iv0);
+    let (inner_iv_pvid, push_pvid) = (
+        inner_params[plan.inner_iv_idx],
+        inner_params[plan.inner_push_slot],
+    );
+    let licm_saved = install_inner_row_licm(fl, plan, row_ptr, need_cap);
+    let fast_ok = fl.builder.ins().iconst(types::I8, 1);
+    let base_off = fl
+        .builder
+        .ins()
+        .iconst(types::I64, plan.seed_elems.len() as i64);
+    let guard = FastPushGuard {
+        fast_ok,
+        base_off,
+        iv_pvid: inner_iv_pvid,
+        want_tag: plan.want_tag,
+    };
+    let pushes = vec![(plan.inner_push_slot, push_pvid, guard)];
+    let mut arrays: Vec<_> = plan
+        .inner_ext_reads
+        .iter()
+        .map(|r| (r.ptr, r.eff_len, r.max_off))
+        .collect();
+    arrays.push((row_ptr, need_cap, plan.inner_row_max_off));
+    let mut opt_plan = plan_fast_loop_opt(
+        fl,
+        plan.inner_body,
+        &inner_params,
+        &inner_inits,
+        inner_iv_pvid,
+        &pushes,
+        &arrays,
+    );
+    opt_plan.pinned_arr_ptrs.retain(|&p| p != row_ptr);
+    opt_plan.pinned_pushes.retain(|&(pv, _, _)| pv != push_pvid);
+    let carried_slots: Vec<usize> = (0..inner_params.len())
+        .filter(|&k| {
+            k != plan.inner_push_slot
+                && !matches!(inner_inits[k], SsaVal::Unit)
+                && inner_next_vids.get(k).copied() != Some(inner_params[k])
+        })
+        .collect();
+    let (carried_preprs, carried_inits): (Vec<_>, Vec<_>) = carried_slots
+        .iter()
+        .map(|&k| (inner_preprs[k], inner_inits[k]))
+        .unzip();
+    let (inner_hdr, inner_exit, base_count) = emit_2d_inner_entry(
+        fl,
+        iv0,
+        &opt_plan,
+        (&inner_params, &inner_inits),
+        (&carried_slots, &carried_preprs, &carried_inits),
+    );
+    let _ = (plan.inner_nid, &plan.inner_outputs);
+    let slices = (&inner_params[..], &carried_slots[..], &carried_preprs[..]);
+    run_2d_inner_body(
+        fl,
+        plan,
+        (inner_hdr, inner_exit),
+        base_count,
+        &opt_plan,
+        slices,
+        &arrays,
+        (push_pvid, guard),
+        licm_saved,
+    )
 }
 
 pub(crate) fn collect_row_aliases(
@@ -417,11 +463,9 @@ pub(crate) fn collect_row_aliases(
     inner_body: RegionId,
     row_pvid: ValueId,
 ) -> Vec<ValueId> {
-    let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
-    let mut out = vec![row_pvid];
-    let mut seen: FastHashSet<ValueId> = FastHashSet::default();
+    let (mut aliases, mut seen) = (FastHashMap::default(), FastHashSet::default());
     seen.insert(row_pvid);
-    let mut stack = vec![inner_body];
+    let (mut out, mut stack) = (vec![row_pvid], vec![inner_body]);
     while let Some(rid) = stack.pop() {
         for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
             match zir.nodes.get(nid).map(|n| n.kind) {
@@ -442,11 +486,9 @@ pub(crate) fn collect_row_aliases(
             }
         }
     }
-    for (&k, &v) in &aliases {
-        if resolve_alias_2d(v, &aliases) == row_pvid && seen.insert(k) {
-            out.push(k);
-        }
-    }
+    out.extend(aliases.iter().filter_map(|(&k, &v)| {
+        (resolve_alias_2d(v, &aliases) == row_pvid && seen.insert(k)).then_some(k)
+    }));
     out
 }
 

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 fn track(v: ValueId, tracked: &mut FastHashSet<ValueId>, queue: &mut Vec<ValueId>) {
@@ -37,41 +37,73 @@ pub(crate) fn is_non_escaping_array(
 
     let mut all_regions = Vec::new();
     collect_descendant_regions(zir, fn_region, &mut all_regions);
-
+    let mut use_nodes: FastHashMap<ValueId, Vec<NodeId>> = FastHashMap::default();
+    let mut res_regs: FastHashMap<ValueId, Vec<RegionId>> = FastHashMap::default();
+    for &rid in &all_regions {
+        if let Some(reg) = zir.regions.get(rid) {
+            for &nid in &reg.nodes {
+                for &iv in zir.node_inputs(nid).unwrap_or(&[]) {
+                    use_nodes.entry(iv).or_default().push(nid);
+                }
+            }
+            if rid != fn_region {
+                for &rv in &reg.results {
+                    res_regs.entry(rv).or_default().push(rid);
+                }
+            }
+        }
+    }
+    let fn_results = zir.regions.get(fn_region).map_or(&[][..], |r| &r.results);
     while let Some(v) = queue.pop() {
-        if zir
-            .regions
-            .get(fn_region)
-            .is_some_and(|freg| freg.results.contains(&v))
-        {
+        if fn_results.contains(&v) {
             return false;
         }
-        for &rid in &all_regions {
-            for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+        if let Some(nids) = use_nodes.get(&v) {
+            for &nid in nids {
                 let ins = zir.node_inputs(nid).unwrap_or(&[]);
-                if !ins.contains(&v) {
-                    continue;
-                }
-                let kind = zir.nodes.get(nid).map(|n| n.kind);
                 let outs = zir.node_outputs(nid).unwrap_or(&[]);
-                if !kind.is_some_and(|k| {
-                    check_node_use(zir, &all_regions, k, ins, outs, v, &mut tracked, &mut queue)
-                }) {
+                let ok = zir.nodes.get(nid).is_some_and(|n| {
+                    check_node_use(
+                        zir,
+                        &all_regions,
+                        n.kind,
+                        ins,
+                        outs,
+                        v,
+                        &mut tracked,
+                        &mut queue,
+                    )
+                });
+                if !ok {
                     return false;
                 }
             }
-            if rid != fn_region
-                && zir
-                    .regions
-                    .get(rid)
-                    .is_some_and(|reg| reg.results.contains(&v))
-                && !track_region_exit_users(zir, &all_regions, rid, v, &mut tracked, &mut queue)
-            {
-                return false;
+        }
+        if let Some(rids) = res_regs.get(&v) {
+            for &rid in rids {
+                if !track_region_exit_users(zir, &all_regions, rid, v, &mut tracked, &mut queue) {
+                    return false;
+                }
             }
         }
     }
     true
+}
+
+fn track_region_param_fwd(
+    zir: &ZirModule,
+    rid: RegionId,
+    fwd: &[ValueId],
+    v: ValueId,
+    tracked: &mut FastHashSet<ValueId>,
+    queue: &mut Vec<ValueId>,
+) {
+    let params = zir.regions.get(rid).map_or(&[][..], |r| &r.params);
+    for (idx, &inp) in fwd.iter().enumerate() {
+        if inp == v {
+            track_opt(params.get(idx), tracked, queue);
+        }
+    }
 }
 
 #[expect(
@@ -121,16 +153,9 @@ fn check_node_use(
             }
             let fwd = ins.get(1..).unwrap_or(&[]);
             for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
-                let bparams = zir.regions.get(br).map_or(&[][..], |r| &r.params);
-                for (idx, &inp) in fwd.iter().enumerate() {
-                    if inp == v {
-                        track_opt(bparams.get(idx), tracked, queue);
-                    }
-                }
+                track_region_param_fwd(zir, br, fwd, v, tracked, queue);
             }
-            for &ov in outs {
-                track(ov, tracked, queue);
-            }
+            outs.iter().for_each(|&ov| track(ov, tracked, queue));
             true
         }
         NodeKind::ElseHandle {
@@ -138,22 +163,14 @@ fn check_node_use(
             arms,
             default_arm,
         } => {
-            let mut child_regs = vec![eb];
+            track_region_param_fwd(zir, eb, ins, v, tracked, queue);
             for a in zir.else_arms(arms).unwrap_or(&[]) {
-                child_regs.push(a.handler);
+                track_region_param_fwd(zir, a.handler, ins, v, tracked, queue);
             }
-            child_regs.extend(default_arm);
-            for cr in child_regs {
-                let cparams = zir.regions.get(cr).map_or(&[][..], |r| &r.params);
-                for (idx, &inp) in ins.iter().enumerate() {
-                    if inp == v {
-                        track_opt(cparams.get(idx), tracked, queue);
-                    }
-                }
+            if let Some(da) = default_arm {
+                track_region_param_fwd(zir, da, ins, v, tracked, queue);
             }
-            for &ov in outs {
-                track(ov, tracked, queue);
-            }
+            outs.iter().for_each(|&ov| track(ov, tracked, queue));
             true
         }
         _ => false,
@@ -349,14 +366,22 @@ fn is_stack_uniq_rec(
         ValueOrigin::NodeOutput { node, index } => {
             zir.nodes.get(node).is_some_and(|n| match n.kind {
                 NodeKind::Gamma { branches } => zir.gamma_branches(branches).is_some_and(|bs| {
-                    bs.iter().any(|&br| {
-                        zir.regions
-                            .get(br)
-                            .and_then(|r| r.results.get(index as usize))
-                            .is_some_and(|&rv| {
-                                is_stack_uniq_rec(zir, stack_uniq_vids, rv, depth - 1)
-                            })
-                    })
+                    let mut saw_stack = false;
+                    !bs.is_empty()
+                        && bs.iter().all(|&br| {
+                            zir.regions
+                                .get(br)
+                                .and_then(|r| r.results.get(index as usize))
+                                .is_some_and(|&rv| {
+                                    if is_stack_uniq_rec(zir, stack_uniq_vids, rv, depth - 1) {
+                                        saw_stack = true;
+                                        true
+                                    } else {
+                                        is_empty_array_origin(zir, rv)
+                                    }
+                                })
+                        })
+                        && saw_stack
                 }),
                 NodeKind::ElseHandle { body, .. } => zir
                     .regions
@@ -399,20 +424,24 @@ fn record_field_is_stack_uniq(
                         if matches!(
                             zir.nodes.get(kn).map(|n| n.kind),
                             Some(NodeKind::Const(cid))
-                                if matches!(zir.const_val(cid), Some(zed_zir::ConstVal::Atom(sym)) if *sym == field)
+                                if matches!(
+                                    zir.const_val(cid),
+                                    Some(zed_zir::ConstVal::Atom(sym)) if *sym == field
+                                )
                         )
                 ) && is_stack_uniq_rec(zir, stack_uniq_vids, pair[1], depth - 1)
             })
         }),
         NodeKind::Gamma { branches } => zir.gamma_branches(branches).is_some_and(|bs| {
-            bs.iter().any(|&br| {
-                zir.regions
-                    .get(br)
-                    .and_then(|r| r.results.get(index as usize))
-                    .is_some_and(|&rv| {
-                        record_field_is_stack_uniq(zir, stack_uniq_vids, rv, field, depth - 1)
-                    })
-            })
+            !bs.is_empty()
+                && bs.iter().all(|&br| {
+                    zir.regions
+                        .get(br)
+                        .and_then(|r| r.results.get(index as usize))
+                        .is_some_and(|&rv| {
+                            record_field_is_stack_uniq(zir, stack_uniq_vids, rv, field, depth - 1)
+                        })
+                })
         }),
         _ => false,
     })

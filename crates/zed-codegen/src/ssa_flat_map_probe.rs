@@ -89,16 +89,18 @@ pub(super) fn emit_probe_flat_map_loop(
     let slots_end = b.ins().iadd(slots_base, cap_bytes);
     let start_ptr = b.ins().iadd(slots_base, slot_off);
 
-    let loop_blk = b.create_block();
-    b.append_block_param(loop_blk, types::I64);
-    let check_blk = b.create_block();
-    let key_eq_blk = b.create_block();
-    let collision_blk = b.create_block();
-    let step_blk = b.create_block();
-    let hit_blk = b.create_block();
-    b.append_block_param(hit_blk, types::I64);
-    let empty_blk = b.create_block();
-    b.append_block_param(empty_blk, types::I64);
+    let [
+        loop_blk,
+        check_blk,
+        key_eq_blk,
+        collision_blk,
+        step_blk,
+        hit_blk,
+        empty_blk,
+    ] = std::array::from_fn(|_| b.create_block());
+    for blk in [loop_blk, hit_blk, empty_blk] {
+        b.append_block_param(blk, types::I64);
+    }
 
     b.ins().jump(loop_blk, &[BlockArg::Value(start_ptr)]);
 
@@ -126,13 +128,8 @@ pub(super) fn emit_probe_flat_map_loop(
     let kt_eq = b.ins().icmp(IntCC::Equal, s_kt, kt);
     let kp_eq = b.ins().icmp(IntCC::Equal, s_kp, kp);
     let both_eq = b.ins().band(kt_eq, kp_eq);
-    b.ins().brif(
-        both_eq,
-        hit_blk,
-        &[BlockArg::Value(slot_ptr)],
-        collision_blk,
-        &[],
-    );
+    let hit_arg = [BlockArg::Value(slot_ptr)];
+    b.ins().brif(both_eq, hit_blk, &hit_arg, collision_blk, &[]);
 
     b.switch_to_block(collision_blk);
     b.seal_block(collision_blk);
@@ -231,11 +228,14 @@ fn emit_set_empty_home_insert(
     hash: Value,
     (kt, kp): (Value, Value),
     (vt, vp): (Value, Value),
-    slot_ptr: Value,
+    empty_blk: Block,
     start_ptr: Value,
     slow_blk: Block,
     merge_blk: Block,
 ) {
+    b.switch_to_block(empty_blk);
+    b.seal_block(empty_blk);
+    let slot_ptr = b.block_params(empty_blk)[0];
     let is_home = b.ins().icmp(IntCC::Equal, slot_ptr, start_ptr);
     let len = b.ins().uload32(mf, mp, FLAT_LEN_OFF);
     let next_len = b.ins().iadd_imm_s(len, 1);
@@ -255,6 +255,29 @@ fn emit_set_empty_home_insert(
         .jump(merge_blk, &[BlockArg::Value(mt), BlockArg::Value(mp)]);
 }
 
+fn emit_set_hit_update(
+    b: &mut FunctionBuilder<'_>,
+    mf: MachMemFlags,
+    hit_blk: Block,
+    (mt, mp): (Value, Value),
+    (vt, vp): (Value, Value),
+    slow_blk: Block,
+    merge_blk: Block,
+) {
+    b.switch_to_block(hit_blk);
+    b.seal_block(hit_blk);
+    let hit_ptr = b.block_params(hit_blk)[0];
+    let old_vt = b.ins().load(types::I64, mf, hit_ptr, SLOT_VAL_TAG_OFF);
+    let old_scalar = b
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, old_vt, tag::HEAP_PTR as i64);
+    guard_step(b, old_scalar, slow_blk);
+    b.ins().store(mf, vt, hit_ptr, SLOT_VAL_TAG_OFF);
+    b.ins().store(mf, vp, hit_ptr, SLOT_VAL_PAY_OFF);
+    b.ins()
+        .jump(merge_blk, &[BlockArg::Value(mt), BlockArg::Value(mp)]);
+}
+
 /// Inline `MapSet` in-place update and empty-home insert fast path for uniquely-owned
 /// (`rc == 1`) [`ObjTag::FlatMap`] with `Int`/`SmallString` key and scalar values.
 ///
@@ -267,9 +290,8 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
     slow_sym: ClifFuncId,
     out_repr: ValRepr,
 ) -> SsaVal {
-    let map_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
-    let key_val = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
-    let val_val = inputs.get(2).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let [map_val, key_val, val_val] =
+        [0, 1, 2].map(|i| inputs.get(i).map_or(SsaVal::Unit, |&v| fl.val(v)));
     let (mt, mp) = box_to_word(&mut fl.builder, map_val);
     let (kt, kp) = box_to_word(&mut fl.builder, key_val);
     let (vt, vp) = box_to_word(&mut fl.builder, val_val);
@@ -279,11 +301,11 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
     }
 
     let b = &mut fl.builder;
-    let slow_blk = b.create_block();
-    let merge_blk = b.create_block();
+    let (slow_blk, merge_blk) = (b.create_block(), b.create_block());
     b.set_cold_block(slow_blk);
-    b.append_block_param(merge_blk, types::I64);
-    b.append_block_param(merge_blk, types::I64);
+    for _ in 0..2 {
+        b.append_block_param(merge_blk, types::I64);
+    }
     let mf = MachMemFlags::trusted();
 
     let val_scalar = b
@@ -305,22 +327,16 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
     let hash = emit_key_hash(b, key_val, kt, kp, slow_blk);
     let probe = emit_probe_flat_map_loop(b, mf, mp, cap, hash, (kt, kp), slow_blk);
 
-    b.switch_to_block(probe.hit_blk);
-    b.seal_block(probe.hit_blk);
-    let hit_ptr = b.block_params(probe.hit_blk)[0];
-    let old_vt = b.ins().load(types::I64, mf, hit_ptr, SLOT_VAL_TAG_OFF);
-    let old_scalar = b
-        .ins()
-        .icmp_imm_s(IntCC::NotEqual, old_vt, tag::HEAP_PTR as i64);
-    guard_step(b, old_scalar, slow_blk);
-    b.ins().store(mf, vt, hit_ptr, SLOT_VAL_TAG_OFF);
-    b.ins().store(mf, vp, hit_ptr, SLOT_VAL_PAY_OFF);
-    b.ins()
-        .jump(merge_blk, &[BlockArg::Value(mt), BlockArg::Value(mp)]);
+    emit_set_hit_update(
+        b,
+        mf,
+        probe.hit_blk,
+        (mt, mp),
+        (vt, vp),
+        slow_blk,
+        merge_blk,
+    );
 
-    b.switch_to_block(probe.empty_blk);
-    b.seal_block(probe.empty_blk);
-    let empty_ptr = b.block_params(probe.empty_blk)[0];
     emit_set_empty_home_insert(
         b,
         mf,
@@ -329,7 +345,7 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
         hash,
         (kt, kp),
         (vt, vp),
-        empty_ptr,
+        probe.empty_blk,
         probe.start_ptr,
         slow_blk,
         merge_blk,
@@ -344,9 +360,7 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
 
     fl.builder.switch_to_block(merge_blk);
     fl.builder.seal_block(merge_blk);
-    let (p0, p1) = {
-        let ps = fl.builder.block_params(merge_blk);
-        (ps[0], ps[1])
-    };
+    let ps = fl.builder.block_params(merge_blk);
+    let (p0, p1) = (ps[0], ps[1]);
     unbox_from_word(&mut fl.builder, out_repr, p0, p1)
 }

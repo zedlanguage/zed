@@ -34,3 +34,40 @@ pub(crate) fn invoke_simd_jit_6(
         entry(in0, in1, out0, out1, arg0, arg1)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[track_caller]
+    fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    use crate::OptLevel;
+    use crate::simd::{
+        SimdElem, SimdKernelOp, SimdKernelPlan, SimdTailMode, compile_simd_kernel_jit,
+    };
+    use crate::strategy::TargetKind;
+
+    #[test]
+    fn compiled_simd_kernel_impls_jit_entry6_and_executes() {
+        let plan = ok(SimdKernelPlan::new(
+            "jit_entry6_affine_f64",
+            TargetKind::host(),
+            SimdKernelOp::MapAffine {
+                elem: SimdElem::F64,
+                scale_bits: 2.0f64.to_bits(),
+                bias_bits: 1.0f64.to_bits(),
+                tail: SimdTailMode::ScalarEpilogue,
+            },
+            false,
+            true,
+        ));
+        let k = ok(compile_simd_kernel_jit(&plan, OptLevel::Speed));
+        let a = [1.0f64, 2.0, 3.0, 4.0];
+        let mut out = [0.0f64; 4];
+        ok(k.exec_unary_f64(&a, &mut out));
+        assert_eq!(out, [3.0, 5.0, 7.0, 9.0]);
+    }
+}

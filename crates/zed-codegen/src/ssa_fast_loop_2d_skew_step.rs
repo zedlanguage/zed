@@ -294,7 +294,7 @@ pub(crate) fn can_skew_2x(zir: &ZirModule, plan: &Fast2dPlan) -> bool {
     inner_iv_only_used_for_indexing_and_step(zir, plan.inner_body, inner_iv_pvid, push_pvid)
 }
 
-fn inner_iv_only_used_for_indexing_and_step(
+pub(crate) fn inner_iv_only_used_for_indexing_and_step(
     zir: &ZirModule,
     inner_body: RegionId,
     iv_pvid: ValueId,
@@ -373,19 +373,24 @@ fn propagate_iv_aliases(
 }
 
 pub(crate) fn used_only_by_index_or_cond(zir: &ZirModule, rid: RegionId, vid: ValueId) -> bool {
-    let Some(reg) = zir.regions.get(rid) else {
+    if zir.regions.get(rid).is_none() {
         return false;
-    };
-    for &nid in &reg.nodes {
-        let ins = zir.node_inputs(nid).unwrap_or(&[]);
-        if !ins.contains(&vid) {
-            continue;
-        }
-        if !matches!(
-            zir.nodes.get(nid).map(|n| n.kind),
-            Some(NodeKind::Prim(PrimOp::ArrayGet | PrimOp::Lt | PrimOp::Le))
-        ) {
-            return false;
+    }
+    let mut stack = vec![rid];
+    while let Some(cur) = stack.pop() {
+        for &nid in zir.regions.get(cur).map_or(&[][..], |r| &r.nodes) {
+            if let Some(kind) = zir.nodes.get(nid).map(|n| n.kind) {
+                let ins = zir.node_inputs(nid).unwrap_or(&[]);
+                if ins.contains(&vid)
+                    && !matches!(
+                        kind,
+                        NodeKind::Prim(PrimOp::ArrayGet | PrimOp::Lt | PrimOp::Le)
+                    )
+                {
+                    return false;
+                }
+                crate::ssa_lower_frame::push_child_regions(zir, kind, &mut stack);
+            }
         }
     }
     true

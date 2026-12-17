@@ -1,8 +1,5 @@
 //! Wave O10 loop optimizations:
 //! 1. Static trip-count loop-builder capacity preallocation (`FlatI64`, `FlatF64`,
-//!    and boxed `Array`) on `NodeKind::Theta` entry with `O(1)` budget-clamped safety.
-//! 2. Sound `Theta` induction-variable bounds-check elision (`0 <= i < seq.len`) for
-//!    `ArrayGet`, `ArraySet`, and `BytesGet`.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +7,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_ds::DenseMap;
+use zed_hash::FastHashMap;
 use zed_rt::{ARRAY_PREALLOC_BOXED, ARRAY_PREALLOC_FLAT_F64, ARRAY_PREALLOC_FLAT_I64, tag};
 use zed_zir::{
     ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
@@ -27,35 +25,61 @@ pub(crate) struct InductionInfo {
     pub(crate) checks_next: bool,
 }
 
-fn unwrap_gamma_param(zir: &ZirModule, mut vid: ValueId) -> ValueId {
+type GammaParentMap = FastHashMap<RegionId, (NodeId, usize)>;
+
+fn build_gamma_parent_map(zir: &ZirModule) -> GammaParentMap {
+    let mut map = GammaParentMap::default();
+    for (gnid, gnode) in zir.nodes.iter_enumerated() {
+        if let NodeKind::Gamma { branches } = gnode.kind {
+            for (bidx, &br) in zir
+                .gamma_branches(branches)
+                .unwrap_or(&[])
+                .iter()
+                .enumerate()
+            {
+                map.entry(br).or_insert((gnid, bidx));
+            }
+        }
+    }
+    map
+}
+
+fn unwrap_gamma_param_with(
+    zir: &ZirModule,
+    gmap: Option<&GammaParentMap>,
+    mut vid: ValueId,
+) -> ValueId {
     for _ in 0..4 {
         let Some(ValueOrigin::RegionParam { region, index }) =
             zir.values.get(vid).map(|v| v.origin)
         else {
             break;
         };
-        let mut found = None;
-        for (gnid, gnode) in zir.nodes.iter_enumerated() {
-            if let NodeKind::Gamma { branches } = gnode.kind
-                && zir
-                    .gamma_branches(branches)
+        let gnid = match gmap {
+            Some(m) => m.get(&region).map(|&(n, _)| n),
+            None => zir.nodes.iter_enumerated().find_map(|(n, node)| {
+                let NodeKind::Gamma { branches } = node.kind else {
+                    return None;
+                };
+                zir.gamma_branches(branches)
                     .is_some_and(|b| b.contains(&region))
-            {
-                found = zir
-                    .node_inputs(gnid)
-                    .and_then(|ins| ins.get(1 + index as usize))
-                    .copied();
-                break;
-            }
-        }
-        let Some(outer) = found else { break };
+                    .then_some(n)
+            }),
+        };
+        let Some(outer) = gnid
+            .and_then(|n| zir.node_inputs(n))
+            .and_then(|ins| ins.get(1 + index as usize))
+            .copied()
+        else {
+            break;
+        };
         vid = outer;
     }
     vid
 }
 
 fn origin_node(zir: &ZirModule, vid: ValueId) -> Option<NodeId> {
-    let v = unwrap_gamma_param(zir, vid);
+    let v = unwrap_gamma_param_with(zir, None, vid);
     match zir.values.get(v).map(|val| val.origin) {
         Some(ValueOrigin::NodeOutput { node, .. }) => Some(node),
         _ => None,
@@ -63,8 +87,7 @@ fn origin_node(zir: &ZirModule, vid: ValueId) -> Option<NodeId> {
 }
 
 fn const_i64_of(zir: &ZirModule, vid: ValueId) -> Option<i64> {
-    let nid = origin_node(zir, vid)?;
-    let Some(NodeKind::Const(cid)) = zir.nodes.get(nid).map(|n| n.kind) else {
+    let NodeKind::Const(cid) = zir.nodes.get(origin_node(zir, vid)?)?.kind else {
         return None;
     };
     match zir.const_val(cid) {
@@ -196,8 +219,7 @@ fn release_replaced_empty_array<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, old
         .builder
         .ins()
         .icmp_imm_s(IntCC::Equal, ot, tag::HEAP_PTR as i64);
-    let drop_blk = fl.builder.create_block();
-    let cont_blk = fl.builder.create_block();
+    let (drop_blk, cont_blk) = (fl.builder.create_block(), fl.builder.create_block());
     fl.builder.ins().brif(is_heap, drop_blk, &[], cont_blk, &[]);
     fl.builder.switch_to_block(drop_blk);
     fl.builder.seal_block(drop_blk);
@@ -209,6 +231,39 @@ fn release_replaced_empty_array<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, old
     fl.builder.ins().jump(cont_blk, &[]);
     fl.builder.switch_to_block(cont_blk);
     fl.builder.seal_block(cont_blk);
+}
+
+fn collect_prealloc_targets(
+    zir: &ZirModule,
+    opt: &crate::proof_opts::ModuleOptPlan,
+    inputs: &[ValueId],
+    body_params: &[ValueId],
+    next_vids: &[ValueId],
+) -> Vec<(usize, u8)> {
+    let mut targets = Vec::new();
+    for (idx, (&inp, (&pvid, &nvid))) in inputs
+        .iter()
+        .zip(body_params.iter().zip(next_vids.iter()))
+        .enumerate()
+    {
+        if !is_empty_array_origin(zir, inp) {
+            continue;
+        }
+        let Some(push_nid) = origin_node(zir, nvid) else {
+            continue;
+        };
+        if !matches!(
+            zir.nodes.get(push_nid).map(|n| n.kind),
+            Some(NodeKind::Prim(PrimOp::ArrayPush))
+        ) {
+            continue;
+        }
+        let pins = zir.node_inputs(push_nid).unwrap_or(&[]);
+        if pins.len() == 2 && pins[0] == pvid {
+            targets.push((idx, classify_prealloc_kind(zir, opt, pvid, pins[1])));
+        }
+    }
+    targets
 }
 
 /// Rewrites loop-entry empty array initializers in `init_vals` to budget-clamped
@@ -235,30 +290,7 @@ pub(crate) fn prealloc_theta_builders<M: Module>(
     else {
         return;
     };
-    let mut targets: Vec<(usize, u8)> = Vec::new();
-    for (idx, (&inp, (&pvid, &nvid))) in inputs
-        .iter()
-        .zip(body_params.iter().zip(next_vids.iter()))
-        .enumerate()
-    {
-        if !is_empty_array_origin(zir, inp) {
-            continue;
-        }
-        let Some(push_nid) = origin_node(zir, nvid) else {
-            continue;
-        };
-        if !matches!(
-            zir.nodes.get(push_nid).map(|n| n.kind),
-            Some(NodeKind::Prim(PrimOp::ArrayPush))
-        ) {
-            continue;
-        }
-        let pins = zir.node_inputs(push_nid).unwrap_or(&[]);
-        if pins.len() == 2 && pins[0] == pvid {
-            let kind = classify_prealloc_kind(zir, fl.mctx.opt, pvid, pins[1]);
-            targets.push((idx, kind));
-        }
-    }
+    let targets = collect_prealloc_targets(zir, fl.mctx.opt, inputs, body_params, next_vids);
     if targets.is_empty() {
         return;
     }
@@ -287,10 +319,8 @@ pub(crate) fn prealloc_theta_builders<M: Module>(
             .builder
             .ins()
             .call(callee, &[fl.ctx_val, atoms_ptr, kind_v, cap_v]);
-        let (pt, pp) = {
-            let r = fl.builder.inst_results(call);
-            (r[0], r[1])
-        };
+        let r = fl.builder.inst_results(call);
+        let (pt, pp) = (r[0], r[1]);
         release_replaced_empty_array(fl, init_vals[slot_idx]);
         init_vals[slot_idx] = SsaVal::Word(pt, pp);
     }
@@ -308,44 +338,44 @@ fn len_owner_seq(zir: &ZirModule, len_vid: ValueId) -> Option<ValueId> {
 
 fn theta_guarded_by_entry_lt(
     zir: &ZirModule,
+    gmap: &GammaParentMap,
     parent_rid: RegionId,
     init_iv: ValueId,
     outer_bound: ValueId,
     seq_root: ValueId,
 ) -> bool {
-    zir.nodes.iter_enumerated().any(|(gnid, gnode)| {
-        let NodeKind::Gamma { branches } = gnode.kind else {
-            return false;
-        };
-        if zir.gamma_branches(branches).and_then(|b| b.get(1).copied()) != Some(parent_rid) {
-            return false;
-        }
-        let Some(snid) = zir
-            .node_inputs(gnid)
-            .and_then(|s| s.first().copied())
-            .and_then(|sel| origin_node(zir, sel))
-        else {
-            return false;
-        };
-        if !matches!(
-            zir.nodes.get(snid).map(|n| n.kind),
-            Some(NodeKind::Prim(PrimOp::Lt))
-        ) {
-            return false;
-        }
-        let Some(&[s0, s1]) = zir.node_inputs(snid).and_then(|s| s.first_chunk::<2>()) else {
-            return false;
-        };
-        let rhs_ok = unwrap_gamma_param(zir, s1) == unwrap_gamma_param(zir, outer_bound)
-            || len_owner_seq(zir, s1).map(|v| unwrap_gamma_param(zir, v)) == Some(seq_root);
-        let lhs_ok = unwrap_gamma_param(zir, s0) == unwrap_gamma_param(zir, init_iv)
-            || (const_i64_of(zir, s0) == Some(0) && const_i64_of(zir, init_iv) == Some(0));
-        rhs_ok && lhs_ok
-    })
+    let Some(&(gnid, 1)) = gmap.get(&parent_rid) else {
+        return false;
+    };
+    let Some(snid) = zir
+        .node_inputs(gnid)
+        .and_then(|s| s.first().copied())
+        .and_then(|sel| origin_node(zir, sel))
+    else {
+        return false;
+    };
+    if !matches!(
+        zir.nodes.get(snid).map(|n| n.kind),
+        Some(NodeKind::Prim(PrimOp::Lt))
+    ) {
+        return false;
+    }
+    let Some(&[s0, s1]) = zir.node_inputs(snid).and_then(|s| s.first_chunk::<2>()) else {
+        return false;
+    };
+    let rhs_ok = unwrap_gamma_param_with(zir, Some(gmap), s1)
+        == unwrap_gamma_param_with(zir, Some(gmap), outer_bound)
+        || len_owner_seq(zir, s1).map(|v| unwrap_gamma_param_with(zir, Some(gmap), v))
+            == Some(seq_root);
+    let lhs_ok = unwrap_gamma_param_with(zir, Some(gmap), s0)
+        == unwrap_gamma_param_with(zir, Some(gmap), init_iv)
+        || (const_i64_of(zir, s0) == Some(0) && const_i64_of(zir, init_iv) == Some(0));
+    rhs_ok && lhs_ok
 }
 
 fn find_guarded_theta_seq(
     zir: &ZirModule,
+    gmap: &GammaParentMap,
     parent_rid: RegionId,
     body: RegionId,
     inputs: &[ValueId],
@@ -364,79 +394,71 @@ fn find_guarded_theta_seq(
         .flatten()
         .is_some_and(|(lo, _)| lo >= 0)
         || const_i64_of(zir, init_iv).is_some_and(|k| k >= 0);
-    if !init_nonneg {
-        return None;
-    }
-    let outer_bound = if let Some(bpos) = reg.params.iter().position(|&p| p == ind.bound_vid) {
-        if reg.results.get(1 + bpos).copied() != Some(ind.bound_vid) {
-            return None;
-        }
-        *inputs.get(bpos)?
-    } else {
-        ind.bound_vid
-    };
+    let outer_bound = init_nonneg.then(|| {
+        reg.params
+            .iter()
+            .position(|&p| p == ind.bound_vid)
+            .map_or(Some(ind.bound_vid), |bpos| {
+                (reg.results.get(1 + bpos).copied() == Some(ind.bound_vid))
+                    .then(|| inputs.get(bpos).copied())
+                    .flatten()
+            })
+    })??;
     let raw_seq = len_owner_seq(zir, outer_bound)?;
-    let (seq_outer, seq_inner) = if let Some(spos) = reg.params.iter().position(|&p| p == raw_seq) {
-        if reg.results.get(1 + spos).copied() != Some(raw_seq) {
-            return None;
+    let (seq_outer, seq_inner) = match reg.params.iter().position(|&p| p == raw_seq) {
+        Some(spos) if reg.results.get(1 + spos).copied() == Some(raw_seq) => {
+            (*inputs.get(spos)?, Some(raw_seq))
         }
-        (*inputs.get(spos)?, Some(raw_seq))
-    } else {
-        let inner = inputs.iter().position(|&v| v == raw_seq).and_then(|pos| {
-            (reg.results.get(1 + pos).copied() == reg.params.get(pos).copied())
-                .then(|| reg.params[pos])
-        });
-        (raw_seq, inner)
+        Some(_) => return None,
+        None => (
+            raw_seq,
+            inputs.iter().position(|&v| v == raw_seq).and_then(|pos| {
+                (reg.results.get(1 + pos).copied() == reg.params.get(pos).copied())
+                    .then(|| reg.params[pos])
+            }),
+        ),
     };
-    let seq_root = unwrap_gamma_param(zir, seq_outer);
-    theta_guarded_by_entry_lt(zir, parent_rid, init_iv, outer_bound, seq_root)
+    let seq_root = unwrap_gamma_param_with(zir, Some(gmap), seq_outer);
+    theta_guarded_by_entry_lt(zir, gmap, parent_rid, init_iv, outer_bound, seq_root)
         .then_some((seq_root, seq_inner, iv_param))
 }
 
-/// Propagates sound `0 <= iv < seq.len` bounds-check elision into `Theta` loop
-/// bodies (and direct `ElseHandle` wrappers inside them) for `ArrayGet`, `ArraySet`,
-/// and `BytesGet`.
+/// Propagates `0 <= iv < seq.len` bounds-check elision into `Theta` bodies.
 pub(crate) fn propagate_theta_loop_bounds(
     zir: &ZirModule,
     known_bounds: &DenseMap<ValueId, Option<(i128, i128)>>,
     node_opts: &mut DenseMap<NodeId, NodeOptInfo>,
     stats: &mut OptStats,
 ) {
+    let gmap = build_gamma_parent_map(zir);
     for (tnid, tnode) in zir.nodes.iter_enumerated() {
         let NodeKind::Theta { body } = tnode.kind else {
             continue;
         };
-        let inputs = zir.node_inputs(tnid).unwrap_or(&[]);
-        if let Some((seq_root, seq_inner, iv_param)) =
-            find_guarded_theta_seq(zir, tnode.region, body, inputs, known_bounds)
+        let ins = zir.node_inputs(tnid).unwrap_or(&[]);
+        if let Some(seq) = find_guarded_theta_seq(zir, &gmap, tnode.region, body, ins, known_bounds)
         {
-            mark_region_seq_gets(zir, body, seq_root, seq_inner, iv_param, node_opts, stats);
+            mark_region_seq_gets(zir, &gmap, body, seq, node_opts, stats);
         }
     }
 }
 
 fn mark_region_seq_gets(
     zir: &ZirModule,
+    gmap: &GammaParentMap,
     rid: RegionId,
-    seq_outer: ValueId,
-    seq_inner: Option<ValueId>,
-    iv_param: ValueId,
+    (seq_outer, seq_inner, iv_param): (ValueId, Option<ValueId>, ValueId),
     node_opts: &mut DenseMap<NodeId, NodeOptInfo>,
     stats: &mut OptStats,
 ) {
-    let Some(reg) = zir.regions.get(rid) else {
-        return;
-    };
-    for &nid in &reg.nodes {
-        let Some(kind) = zir.nodes.get(nid).map(|n| n.kind) else {
-            continue;
-        };
-        match kind {
-            NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArraySet | PrimOp::BytesGet) => {
+    for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+        match zir.nodes.get(nid).map(|n| n.kind) {
+            Some(NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArraySet | PrimOp::BytesGet)) => {
                 if let Some(&[seq_v, idx_v]) =
                     zir.node_inputs(nid).and_then(|s| s.first_chunk::<2>())
                     && idx_v == iv_param
-                    && (unwrap_gamma_param(zir, seq_v) == seq_outer || seq_inner == Some(seq_v))
+                    && (unwrap_gamma_param_with(zir, Some(gmap), seq_v) == seq_outer
+                        || seq_inner == Some(seq_v))
                 {
                     let mut info = node_opts.get(nid).copied().unwrap_or_default();
                     if !info.elide_bounds {
@@ -446,26 +468,25 @@ fn mark_region_seq_gets(
                     }
                 }
             }
-            NodeKind::ElseHandle { body, .. } => {
+            Some(NodeKind::ElseHandle { body, .. }) => {
                 let eh_ins = zir.node_inputs(nid).unwrap_or(&[]);
                 if let Some(ereg) = zir.regions.get(body) {
-                    let mapped_iv = eh_ins
-                        .iter()
-                        .position(|&v| v == iv_param)
-                        .and_then(|p| ereg.params.get(p).copied())
-                        .unwrap_or(iv_param);
-                    let mapped_seq = eh_ins
-                        .iter()
-                        .position(|&v| {
-                            unwrap_gamma_param(zir, v) == seq_outer || seq_inner == Some(v)
-                        })
-                        .and_then(|p| ereg.params.get(p).copied());
+                    let param_of = |pred: &dyn Fn(ValueId) -> bool| {
+                        eh_ins
+                            .iter()
+                            .position(|&v| pred(v))
+                            .and_then(|p| ereg.params.get(p).copied())
+                    };
+                    let mapped_iv = param_of(&|v| v == iv_param).unwrap_or(iv_param);
+                    let mapped_seq = param_of(&|v| {
+                        unwrap_gamma_param_with(zir, Some(gmap), v) == seq_outer
+                            || seq_inner == Some(v)
+                    });
                     mark_region_seq_gets(
                         zir,
+                        gmap,
                         body,
-                        seq_outer,
-                        mapped_seq.or(seq_inner),
-                        mapped_iv,
+                        (seq_outer, mapped_seq.or(seq_inner), mapped_iv),
                         node_opts,
                         stats,
                     );

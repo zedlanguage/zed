@@ -216,6 +216,46 @@ struct BodyOptScan {
     has_array_set: bool,
 }
 
+fn push_opt_child_regions(
+    zir: &ZirModule,
+    kind: NodeKind,
+    ins: &[ValueId],
+    is_uncond: bool,
+    aliases: &mut FastHashMap<ValueId, ValueId>,
+    stack: &mut Vec<(RegionId, bool)>,
+) {
+    match kind {
+        NodeKind::Gamma { branches } => {
+            let fwd = ins.get(1..).unwrap_or(&[]);
+            for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
+                record_param_aliases(zir, br, fwd, aliases);
+                stack.push((br, false));
+            }
+        }
+        NodeKind::ElseHandle {
+            body: eb,
+            arms,
+            default_arm,
+        } => {
+            record_param_aliases(zir, eb, ins, aliases);
+            stack.push((eb, is_uncond));
+            for a in zir.else_arms(arms).unwrap_or(&[]) {
+                record_param_aliases(zir, a.handler, ins, aliases);
+                stack.push((a.handler, false));
+            }
+            if let Some(da) = default_arm {
+                record_param_aliases(zir, da, ins, aliases);
+                stack.push((da, false));
+            }
+        }
+        k => {
+            let mut kids = Vec::new();
+            push_child_regions(zir, k, &mut kids);
+            kids.into_iter().for_each(|r| stack.push((r, false)));
+        }
+    }
+}
+
 fn scan_body_opt_facts<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -268,36 +308,7 @@ fn scan_body_opt_facts<M: Module>(
                         &mut uncond_reads,
                     );
                 }
-                Some(NodeKind::Gamma { branches }) => {
-                    let fwd = ins.get(1..).unwrap_or(&[]);
-                    for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
-                        record_param_aliases(zir, br, fwd, &mut aliases);
-                        stack.push((br, false));
-                    }
-                }
-                Some(NodeKind::ElseHandle {
-                    body: eb,
-                    arms,
-                    default_arm,
-                }) => {
-                    record_param_aliases(zir, eb, ins, &mut aliases);
-                    stack.push((eb, is_uncond));
-                    for a in zir.else_arms(arms).unwrap_or(&[]) {
-                        record_param_aliases(zir, a.handler, ins, &mut aliases);
-                        stack.push((a.handler, false));
-                    }
-                    if let Some(da) = default_arm {
-                        record_param_aliases(zir, da, ins, &mut aliases);
-                        stack.push((da, false));
-                    }
-                }
-                Some(k) => {
-                    let mut kids = Vec::new();
-                    push_child_regions(zir, k, &mut kids);
-                    for k in kids {
-                        stack.push((k, false));
-                    }
-                }
+                Some(k) => push_opt_child_regions(zir, k, ins, is_uncond, &mut aliases, &mut stack),
                 None => {}
             }
         }

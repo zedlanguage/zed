@@ -114,6 +114,7 @@ pub(crate) fn resolve_alias(aliases: &FastHashMap<ValueId, ValueId>, mut v: Valu
     v
 }
 
+#[derive(Default)]
 pub(crate) struct BodyArrayScan {
     pub(crate) local_defs: FastHashSet<ValueId>,
     pub(crate) aliases: FastHashMap<ValueId, ValueId>,
@@ -123,15 +124,72 @@ pub(crate) struct BodyArrayScan {
     pub(crate) read_strs: Vec<ValueId>,
 }
 
+fn scan_theta_body_node(
+    zir: &ZirModule,
+    reg_params: &[ValueId],
+    kind: NodeKind,
+    (nins, nouts): (&[ValueId], &[ValueId]),
+    scan: &mut BodyArrayScan,
+    stack: &mut Vec<RegionId>,
+) {
+    match kind {
+        NodeKind::LoadParam { index } => {
+            if let (Some(&pvid), Some(&out)) = (reg_params.get(index as usize), nouts.first()) {
+                scan.aliases.insert(out, resolve_alias(&scan.aliases, pvid));
+            }
+        }
+        NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArrayLen) => {
+            if let Some(&arr) = nins.first() {
+                scan.read_arrs.push(arr);
+                if matches!(kind, NodeKind::Prim(PrimOp::ArrayLen)) {
+                    scan.len_arrs.insert(arr);
+                    scan.len_arrs.insert(resolve_alias(&scan.aliases, arr));
+                }
+            }
+        }
+        NodeKind::Prim(PrimOp::StrByteAt) => scan.read_strs.extend(nins.first().copied()),
+        NodeKind::Prim(PrimOp::ArraySet | PrimOp::ArrayPush | PrimOp::ArrayPop) => {
+            if let Some(&arr) = nins.first() {
+                scan.mut_arrs.insert(arr);
+                scan.mut_arrs.insert(resolve_alias(&scan.aliases, arr));
+            }
+        }
+        NodeKind::Gamma { branches } => {
+            let fwd = nins.get(1..).unwrap_or(&[]);
+            for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
+                alias_params(zir, br, fwd, &mut scan.aliases);
+                stack.push(br);
+            }
+        }
+        NodeKind::ElseHandle {
+            body: eb,
+            arms,
+            default_arm,
+        } => {
+            alias_params(zir, eb, nins, &mut scan.aliases);
+            stack.push(eb);
+            for arm in zir.else_arms(arms).unwrap_or(&[]) {
+                stack.push(arm.handler);
+            }
+            stack.extend(default_arm);
+        }
+        NodeKind::Theta { body: tb } => {
+            if let Some(treg) = zir.regions.get(tb) {
+                let tnext = treg.results.get(1..).unwrap_or(&[]);
+                for ((&tp, &iv), &tn) in treg.params.iter().zip(nins).zip(tnext) {
+                    if tn == tp {
+                        scan.aliases.insert(tp, resolve_alias(&scan.aliases, iv));
+                    }
+                }
+            }
+            stack.push(tb);
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn scan_theta_body_array_uses(zir: &ZirModule, body: RegionId) -> BodyArrayScan {
-    let mut scan = BodyArrayScan {
-        local_defs: FastHashSet::default(),
-        aliases: FastHashMap::default(),
-        read_arrs: Vec::new(),
-        len_arrs: FastHashSet::default(),
-        mut_arrs: FastHashSet::default(),
-        read_strs: Vec::new(),
-    };
+    let mut scan = BodyArrayScan::default();
     let mut stack = vec![body];
     while let Some(rid) = stack.pop() {
         let Some(reg) = zir.regions.get(rid) else {
@@ -145,64 +203,14 @@ pub(crate) fn scan_theta_body_array_uses(zir: &ZirModule, body: RegionId) -> Bod
             let nins = zir.node_inputs(nid).unwrap_or(&[]);
             let nouts = zir.node_outputs(nid).unwrap_or(&[]);
             scan.local_defs.extend(nouts.iter().copied());
-            match node.kind {
-                NodeKind::LoadParam { index } => {
-                    if let (Some(&pvid), Some(&out)) =
-                        (reg.params.get(index as usize), nouts.first())
-                    {
-                        scan.aliases.insert(out, resolve_alias(&scan.aliases, pvid));
-                    }
-                }
-                NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArrayLen) => {
-                    if let Some(&arr) = nins.first() {
-                        scan.read_arrs.push(arr);
-                        if matches!(node.kind, NodeKind::Prim(PrimOp::ArrayLen)) {
-                            scan.len_arrs.insert(arr);
-                            scan.len_arrs.insert(resolve_alias(&scan.aliases, arr));
-                        }
-                    }
-                }
-                NodeKind::Prim(PrimOp::StrByteAt) => scan.read_strs.extend(nins.first().copied()),
-                NodeKind::Prim(PrimOp::ArraySet | PrimOp::ArrayPush | PrimOp::ArrayPop) => {
-                    if let Some(&arr) = nins.first() {
-                        scan.mut_arrs.insert(arr);
-                        scan.mut_arrs.insert(resolve_alias(&scan.aliases, arr));
-                    }
-                }
-                NodeKind::Gamma { branches } => {
-                    let fwd = nins.get(1..).unwrap_or(&[]);
-                    for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
-                        alias_params(zir, br, fwd, &mut scan.aliases);
-                        stack.push(br);
-                    }
-                }
-                NodeKind::ElseHandle {
-                    body: eb,
-                    arms,
-                    default_arm,
-                } => {
-                    alias_params(zir, eb, nins, &mut scan.aliases);
-                    stack.push(eb);
-                    for arm in zir.else_arms(arms).unwrap_or(&[]) {
-                        stack.push(arm.handler);
-                    }
-                    if let Some(dr) = default_arm {
-                        stack.push(dr);
-                    }
-                }
-                NodeKind::Theta { body: tb } => {
-                    if let Some(treg) = zir.regions.get(tb) {
-                        let tnext = treg.results.get(1..).unwrap_or(&[]);
-                        for ((&tp, &iv), &tn) in treg.params.iter().zip(nins).zip(tnext) {
-                            if tn == tp {
-                                scan.aliases.insert(tp, resolve_alias(&scan.aliases, iv));
-                            }
-                        }
-                    }
-                    stack.push(tb);
-                }
-                _ => {}
-            }
+            scan_theta_body_node(
+                zir,
+                &reg.params,
+                node.kind,
+                (nins, nouts),
+                &mut scan,
+                &mut stack,
+            );
         }
     }
     scan
@@ -311,10 +319,13 @@ fn collect_theta_hoist_candidates(
         } else {
             continue;
         };
-        if !zir
-            .edge_fact(pre_vid)
-            .is_some_and(|f| matches!(&f.ty, ZirType::Array(_)) || matches!(&f.ty, ZirType::Union(arms) if arms.iter().any(|a| matches!(a, ZirType::Array(_)))))
-        {
+        if !zir.edge_fact(pre_vid).is_some_and(|f| {
+            matches!(&f.ty, ZirType::Array(_))
+                || matches!(
+                    &f.ty,
+                    ZirType::Union(arms) if arms.iter().any(|a| matches!(a, ZirType::Array(_)))
+                )
+        }) {
             continue;
         }
         let needs_len =
