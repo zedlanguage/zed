@@ -1,0 +1,347 @@
+//! Direct-to-SSA lowering for constant `ZUG1` `StructBinary` `GrammarParse`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_user_grammar/bin_parse.rs
+//!
+//! Verifies exact byte length and any `BytesLit` guards, decodes fixed-width scalars in registers with
+//! endianness/signedness/NaN canonicalization, emits the sorted `Record` via `zed_jit_record_make_owned`, and
+//! falls back cleanly to `zed_rt_user_grammar_parse` on mismatch.
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  ir_alloc_slot,
+  ir_empty_block,
+  IrType,
+  IrBlock,
+  FuncValMap,
+  IrFunc,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_user_grammar.plan.{
+  BinStep,
+  BinaryStructPlan,
+  RtEndian,
+  RtGrammarProgram,
+  RtScalarType,
+  plan_binary_struct,
+};
+
+import rt.word_atoms.{tag_bool, tag_f64, tag_int};
+
+import zir.ir_ids.{ValueId};
+
+/// Total constant map for binary scalar decoding constants.
+local BIN_PARSE_CONST = {
+  #canonNanF64 -> 9221120237041090560,
+  #signBitI64 -> -9223372036854775808,
+  #expectedArity -> 3,
+  #wordResults -> 2,
+};
+
+/// Emits a guard branch that jumps to [slow_blk] when [cond] is false, continuing in a fresh block.
+local guard_or_slow(f: IrFunc, cond: int, slow_blk: int) -> IrFunc {
+  (f1, next_blk) = ir_create_block(f);
+  f2 = emit0_clean(f1, "brif", #i8, [cond], next_blk, "cold_slow");
+  seal_block_clean(ir_switch_to_block(f2, next_blk), next_blk)
+}
+
+/// Emits byte-by-byte literal verification at [offset] from [data_ptr].
+local emit_bytes_lit_check(
+  f: IrFunc,
+  data_ptr: int,
+  offset: int,
+  expected: [int],
+  slow_blk: int,
+) -> IrFunc = loop i {
+  initial .cur = f;
+  while i < expected.len;
+  want = expected[i] else #outOfBounds -> 0;
+  (f1, b) = ir_emit1(cur, "uload8", #i64, [data_ptr], offset + i, "");
+  (f2, eq) = ir_emit1(f1, "icmp_imm", #i8, [b], want, "eq");
+  cur' = guard_or_slow(f2, eq, slow_blk);
+}.cur;
+
+/// Materializes a constant `Bytes` word slice at `(data_ptr + offset, len)` via `zed_jit_const_bytes`.
+local emit_const_bytes_slice(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  data_ptr: int,
+  offset: int,
+  len: int,
+) -> (IrFunc, (int, int)) {
+  (f1, ptr) = if offset == 0 { (f, data_ptr) } else { ir_emit1(f, "iadd_imm", #i64, [data_ptr], offset, "") };
+  (f2, len_v) = ir_iconst(f1, #i64, len);
+  (f3, rs) = ir_emit_inst(
+    f2,
+    "call",
+    #i64,
+    [ctx_reg, atoms_reg, ptr, len_v],
+    0,
+    "zed_jit_const_bytes",
+    BIN_PARSE_CONST[#wordResults],
+  );
+  (f3, (rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0))
+}
+
+/// Decodes one fixed-width binary scalar at `(data_ptr + offset)` into a boxed `(tag, payload)` pair.
+local emit_decode_scalar(
+  f: IrFunc,
+  data_ptr: int,
+  offset: int,
+  scalar: RtScalarType,
+  endian: RtEndian,
+  slow_blk: int,
+) -> (IrFunc, (int, int)) {
+  swap = endian == #big;
+  match scalar {
+    #u8 -> {
+      (f1, v) = ir_emit1(f, "uload8", #i64, [data_ptr], offset, "");
+      (f2, t) = ir_iconst(f1, #i64, tag_int());
+      (f2, (t, v))
+    },
+    #i8 -> {
+      (f1, v) = ir_emit1(f, "sload8", #i64, [data_ptr], offset, "");
+      (f2, t) = ir_iconst(f1, #i64, tag_int());
+      (f2, (t, v))
+    },
+    #bool -> {
+      (f1, v) = ir_emit1(f, "uload8", #i64, [data_ptr], offset, "");
+      (f2, ok) = ir_emit1(f1, "icmp_imm", #i8, [v], 1, "ule");
+      f3 = guard_or_slow(f2, ok, slow_blk);
+      (f4, t) = ir_iconst(f3, #i64, tag_bool());
+      (f4, (t, v))
+    },
+    (#u16 | #i16) -> {
+      (f1, raw) = ir_emit1(f, "uload16", #i32, [data_ptr], offset, "");
+      (f2, ord) = if swap { ir_emit1(f1, "bswap", #i32, [raw], 0, "") } else { (f1, raw) };
+      (f3, ext) = ir_emit1(f2, if scalar == #i16 { "sextend" } else { "uextend" }, #i64, [ord], 0, "");
+      (f4, t) = ir_iconst(f3, #i64, tag_int());
+      (f4, (t, ext))
+    },
+    (#u32 | #i32) -> {
+      (f1, raw) = ir_emit1(f, "uload32", #i32, [data_ptr], offset, "");
+      (f2, ord) = if swap { ir_emit1(f1, "bswap", #i32, [raw], 0, "") } else { (f1, raw) };
+      (f3, ext) = ir_emit1(f2, if scalar == #i32 { "sextend" } else { "uextend" }, #i64, [ord], 0, "");
+      (f4, t) = ir_iconst(f3, #i64, tag_int());
+      (f4, (t, ext))
+    },
+    (#int | #i64 | #u64) -> {
+      (f1, raw) = ir_emit1(f, "load", #i64, [data_ptr], offset, "");
+      (f2, ord) = if swap { ir_emit1(f1, "bswap", #i64, [raw], 0, "") } else { (f1, raw) };
+      f3 = if scalar == #u64 {
+        (fa, fits) = ir_emit1(f2, "icmp_imm", #i8, [ord], 0, "sge");
+        guard_or_slow(fa, fits, slow_blk)
+      } else { f2 };
+      (f4, t) = ir_iconst(f3, #i64, tag_int());
+      (f4, (t, ord))
+    },
+    (#f32 | #f64) -> {
+      (f1, raw) = if scalar == #f32 {
+        (fa, r32) = ir_emit1(f, "uload32", #i32, [data_ptr], offset, "");
+        (fb, o32) = if swap { ir_emit1(fa, "bswap", #i32, [r32], 0, "") } else { (fa, r32) };
+        (fc, fv32) = ir_emit1(fb, "bitcast", #f32, [o32], 0, "");
+        ir_emit1(fc, "fpromote", #f64, [fv32], 0, "")
+      } else {
+        (fa, r64) = ir_emit1(f, "load", #i64, [data_ptr], offset, "");
+        (fb, o64) = if swap { ir_emit1(fa, "bswap", #i64, [r64], 0, "") } else { (fa, r64) };
+        ir_emit1(fb, "bitcast", #f64, [o64], 0, "")
+      };
+      (f2, bits) = ir_emit1(f1, "bitcast", #i64, [raw], 0, "");
+      (f3, is_nan) = ir_emit1(f2, "fcmp", #i8, [raw, raw], 0, "ne");
+      (f4, nan_c) = ir_iconst(f3, #i64, BIN_PARSE_CONST[#canonNanF64]);
+      (f5, pay) = ir_emit1(f4, "select", #i64, [is_nan, nan_c, bits], 0, "");
+      (f6, t) = ir_iconst(f5, #i64, tag_f64());
+      (f6, (t, pay))
+    },
+  }
+}
+
+/// Emits specialized inline SSA for constant binary `GrammarParse`, returning `#none` if the rule is not a
+/// fixed-width `StructBinary` or arity differs from 3.
+try_emit_binary_parse(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  atoms_reg: int,
+  prog: RtGrammarProgram,
+  rule_idx: int,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = if inputs.len != BIN_PARSE_CONST[#expectedArity] { #none } else {
+  match plan_binary_struct(prog, rule_idx) {
+    #none -> #none,
+    #some(plan) -> #some(emit_binary_parse_plan(f, vmap, at, ctx_reg, atoms_reg, plan, inputs, out_repr)),
+  }
+};
+
+/// Emits the validated [BinaryStructPlan] parse IR with cold fallback to `zed_rt_user_grammar_parse`.
+local emit_binary_parse_plan(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  atoms_reg: int,
+  plan: BinaryStructPlan,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  in_sv = match func_val_map_get(vmap, inputs[2] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+  f0, cw = box_to_word_ir(f, in_sv);
+  ct, cp = cw;
+  (f1, slow_blk) = ir_create_block(f0);
+  (f2, merge_blk) = ir_create_block(f1);
+  (f3, m_tag) = ir_append_block_param(f2, merge_blk, #i64);
+  (f4, m_pay) = ir_append_block_param(f3, merge_blk, #i64);
+  (f5, view_rs) = ir_emit_inst(f4, "bytes_view", #i64, [ct, cp], 0, "", 2);
+  data_ptr = view_rs[0] else #outOfBounds -> 0;
+  byte_len = view_rs[1] else #outOfBounds -> 0;
+  (f6, has_ptr) = ir_emit1(f5, "icmp_imm", #i8, [data_ptr], 0, "ne");
+  f7 = guard_or_slow(f6, has_ptr, slow_blk);
+  (f8, len_ok) = ir_emit1(f7, "icmp_imm", #i8, [byte_len], plan.total_bytes, "eq");
+  f9 = guard_or_slow(f8, len_ok, slow_blk);
+  dec = loop i {
+    initial .cur = f9;
+    initial .vals: [#none | #some((int, int))] = [];
+    while i < plan.steps.len;
+    step = plan.steps[i] else #outOfBounds -> #bytesLit(0, [], #none);
+    match step {
+      #bytesLit(off, bs, cap) -> {
+        fa = emit_bytes_lit_check(cur, data_ptr, off, bs, slow_blk);
+        match cap {
+          #some(_) -> {
+            (fb, w) = emit_const_bytes_slice(fa, ctx_reg, atoms_reg, data_ptr, off, bs.len);
+            cur' = fb;
+            vals' = vals.push(#some(w));
+          },
+          #none -> {
+            cur' = fa;
+            vals' = vals.push(#none);
+          },
+        }
+      },
+      #scalar(off, sc, endian, cap) -> {
+        (fa, w) = emit_decode_scalar(cur, data_ptr, off, sc, endian, slow_blk);
+        cur' = fa;
+        vals' = match cap { #some(_) -> vals.push(#some(w)), #none -> vals.push(#none) };
+      },
+    }
+  };
+  f10, rw = emit_sorted_record(dec.cur, ctx_reg, atoms_reg, plan.sorted_fields, dec.vals);
+  rt, rp = rw;
+  f11 = emit0_clean(f10, "jump", #i64, [rt, rp], merge_blk, "");
+  f12 = seal_block_clean(ir_switch_to_block(f11, slow_blk), slow_blk);
+  f13, sw = emit_slow_parse_call(f12, vmap, at, ctx_reg, inputs);
+  st, sp = sw;
+  f14 = emit0_clean(f13, "jump", #i64, [st, sp], merge_blk, "");
+  f15 = seal_block_clean(ir_switch_to_block(f14, merge_blk), merge_blk);
+  unbox_from_word_ir(f15, m_tag, m_pay, out_repr)
+}
+
+/// Emits a single `zed_jit_record_make_owned` call from decoded sorted field words.
+local emit_sorted_record(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  sorted_fields: [(int, int)],
+  decoded: [#none | #some((int, int))],
+) -> (IrFunc, (int, int)) {
+  packed = loop i {
+    initial .cur = f;
+    initial .ws: [SsaVal] = [];
+    while i < sorted_fields.len;
+    (sym, sidx) = sorted_fields[i] else #outOfBounds -> (0, 0);
+    (fa, kr) = ir_iconst(cur, #i64, sym);
+    (wt, wp) = match decoded[sidx] else #outOfBounds -> #none { #some(pair) -> pair, #none -> (0, 0) };
+    cur' = fa;
+    ws' = ws.push(#i64Reg(kr)).push(#wordReg(wt, wp));
+  };
+  f1, pl = pack_words_clean(packed.cur, packed.ws);
+  ptr, len = pl;
+  (f2, rs) = ir_emit_inst(
+    f1,
+    "call",
+    #i64,
+    [ctx_reg, atoms_reg, ptr, len],
+    0,
+    "zed_jit_record_make_owned",
+    BIN_PARSE_CONST[#wordResults],
+  );
+  (f2, (rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0))
+}
+
+/// Emits the cold `zed_rt_user_grammar_parse` fallback call for mismatch/error paths.
+local emit_slow_parse_call(f: IrFunc, vmap: FuncValMap, at: AtomTable, ctx_reg: int, inputs: [ValueId]) -> (
+  IrFunc,
+  (int, int),
+) {
+  arg_vals = loop i {
+    initial .acc: [SsaVal] = [];
+    while i < inputs.len;
+    sv = match func_val_map_get(vmap, inputs[i] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    acc' = acc.push(sv);
+  }.acc;
+  f1, pl = pack_words_clean(f, arg_vals);
+  args_ptr, args_len = pl;
+  (f2, inv) = ir_iconst(f1, #i32, at.invalid);
+  (f3, alc) = ir_iconst(f2, #i32, at.alloc_failed);
+  (f4, r) = ir_emit_inst(
+    f3,
+    "call",
+    #i64,
+    [ctx_reg, inv, alc, args_ptr, args_len],
+    0,
+    "zed_rt_user_grammar_parse",
+    BIN_PARSE_CONST[#wordResults],
+  );
+  (f4, (r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0))
+}
+
+/// RC-clean zero-result instruction emitter (uses `rs.len` so the empty result array is dropped).
+emit0_clean(f: IrFunc, op: Utf8String, ty: IrType, args: [int], imm: int, sym: Utf8String) -> IrFunc {
+  (f2, rs) = ir_emit_inst(f, op, ty, args, imm, sym, 0);
+  if rs.len >= 0 { f2 } else { f2 }
+}
+
+/// RC-clean block sealer avoiding inline struct-update argument leaks.
+seal_block_clean(f: IrFunc, blk_id: int) -> IrFunc = if blk_id >= 0 && blk_id < f.blocks.len {
+  new_blks = loop i {
+    initial .acc: [IrBlock] = [];
+    while i < f.blocks.len;
+    b = f.blocks[i] else #outOfBounds -> ir_empty_block();
+    b2 = if i == blk_id { b with { sealed = true } } else { b };
+    acc' = acc.push(b2);
+  }.acc;
+  f with { blocks = new_blks }
+} else { f };
+
+/// RC-clean stack-slot word packer mirroring `pack_words_to_slot_ir`.
+pack_words_clean(f: IrFunc, vals: [SsaVal]) -> (IrFunc, (int, int)) = if vals.len == 0 {
+  (f1, z1) = ir_iconst(f, #i64, 0);
+  (f2, z2) = ir_iconst(f1, #i64, 0);
+  (f2, (z1, z2))
+} else {
+  (f1, slot) = ir_alloc_slot(f, vals.len * 16, 3);
+  f2 = loop i {
+    initial .cur = f1;
+    while i < vals.len;
+    sv = vals[i] else #outOfBounds -> #unit;
+    (fa, wp) = box_to_word_ir(cur, sv);
+    (wt, wp_r) = wp;
+    fb = emit0_clean(fa, "stack_store", #i64, [wt], slot, "tag");
+    cur' = emit0_clean(fb, "stack_store", #i64, [wp_r], slot, "pay");
+  }.cur;
+  (f3, ptr) = ir_emit1(f2, "stack_addr", #i64, [], slot, "");
+  (f4, len_r) = ir_iconst(f3, #i64, vals.len);
+  (f4, (ptr, len_r))
+};

@@ -1,6 +1,11 @@
 //! Native SSA lowering and C-ABI symbol wiring for embedded PEG user grammars (`R7-03b/user-grammar`).
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_user_grammar.rs
+//!
+//! When `inputs[0]` is a compile-time constant `ZUG1` `ConstVal::#bytes` blob and `inputs[1]` is a constant
+//! rule index (resolved up to 8 `RegionParam` hops through `Theta`, `Gamma`, and `ElseHandle` boundaries),
+//! deterministic binary (`#structBinary`) and linear-scan text (`#structPhrase` / `#token`) rules are lowered
+//! directly to inline SSA with cold C-ABI fallback.
 
 import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
 
@@ -16,11 +21,24 @@ import codegen.s3_core.clif_ir.{
   unbox_from_word_ir,
 };
 
-import codegen.ssa_coll.{pack_words_to_slot_ir};
+import codegen.ssa_user_grammar.bin_parse.{pack_words_clean, try_emit_binary_parse};
 
-import zir.ir_ids.{ValueId};
+import codegen.ssa_user_grammar.bin_ser.{try_emit_binary_serialize};
 
-import zir.ir_ops.{PrimOp};
+import codegen.ssa_user_grammar.plan.{RtGrammarProgram, decode_zug1_header_program};
+
+import codegen.ssa_user_grammar.text_parse.{try_emit_text_parse};
+
+import codegen.ssa_user_grammar.text_ser.{try_emit_text_serialize};
+
+import zir.ir.{ZirModule, zir_const_val, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Total constant map for `ZUG1` constant-resolution hop limits and arity.
+local ZUG1_DISPATCH_CONST = { #maxRegionHops -> 8, #minInputs -> 2, #wordResults -> 2 };
 
 /// Declared `IrModule` handles for embedded user-grammar C-ABI shims.
 struct UserGrammarRtSymbols { parse: int, serialize: int, parse_recover: int }
@@ -50,15 +68,162 @@ local emit_grammar_call(
     sv = match func_val_map_get(vmap, inputs[i] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
     acc' = acc.push(sv);
   }.acc;
-  f1, pl = pack_words_to_slot_ir(f, arg_vals);
+  f1, pl = pack_words_clean(f, arg_vals);
   args_ptr, args_len = pl;
   f2, inv = ir_iconst(f1, #i32, at.invalid);
   f3, alc = ir_iconst(f2, #i32, at.alloc_failed);
-  f4, r = ir_emit_inst(f3, "call", #i64, [ctx_reg, inv, alc, args_ptr, args_len], 0, sym_name, 2);
+  f4, r = ir_emit_inst(
+    f3,
+    "call",
+    #i64,
+    [ctx_reg, inv, alc, args_ptr, args_len],
+    0,
+    sym_name,
+    ZUG1_DISPATCH_CONST[#wordResults],
+  );
   unbox_from_word_ir(f4, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, out_repr)
 }
 
-/// Lowers `GrammarParse`, `GrammarSerialize`, or `GrammarParseRecover` into SSA IR.
+/// Resolves an outer region input for [target_region] parameter [param_idx] across `#theta`, `#gamma` (offset
+/// `+1` past the scrutinee), and `#elseHandle` nodes.
+resolve_outer_region_input(zir: ZirModule, target_region: RegionId, param_idx: int) -> #none
+  | #some(ValueId) = loop i {
+  initial .found: #none | #some(ValueId) = #none;
+  while i < zir.nodes.len && found is #none;
+  found' = match zir.nodes[i] {
+    #outOfBounds -> found,
+    node -> match zir_node_inputs(zir, i) {
+      #none -> found,
+      #some(ins) -> match node.kind {
+        #theta(body) -> if body == target_region {
+          match ins[param_idx] { #outOfBounds -> found, v -> #some(v) }
+        } else { found },
+        #gamma(branches) -> match zir_region_pool_slice(zir, branches) {
+          #none -> found,
+          #some(bs) -> if bs.where(r -> r == target_region).len > 0 {
+            match ins[param_idx + 1] { #outOfBounds -> found, v -> #some(v) }
+          } else { found },
+        },
+        #elseHandle(body, _, _) -> if body == target_region {
+          match ins[param_idx] { #outOfBounds -> found, v -> #some(v) }
+        } else { found },
+        _ -> found,
+      },
+    },
+  };
+}.found;
+
+/// Resolves [vid] to a compile-time `ConstVal` across up to 8 `RegionParam` hops.
+resolve_const_val(zir: ZirModule, vid: ValueId) -> #none | #some(ConstVal) = loop hop {
+  initial .cur = vid;
+  initial .res: #none | #some(ConstVal) = #none;
+  initial .done = false;
+  while hop < ZUG1_DISPATCH_CONST[#maxRegionHops] && !done;
+  match zir.values[cur] {
+    #outOfBounds -> {
+      done' = true;
+    },
+    vdef -> match vdef.origin {
+      #nodeOutput(node_id, _) -> {
+        done' = true;
+        res' = match zir.nodes[node_id] {
+          #outOfBounds -> res,
+          n -> match n.kind { #constVal(cid) -> zir_const_val(zir, cid), _ -> res },
+        };
+      },
+      #regionParam(region, index) -> match resolve_outer_region_input(zir, region, index) {
+        #none -> {
+          done' = true;
+        },
+        #some(outer) -> {
+          cur' = outer;
+        },
+      },
+    },
+  }
+}.res;
+
+/// Extracts a compile-time `(blob, rule_idx)` pair from `[inputs[0], inputs[1]]` in [zir].
+extract_const_zug1_raw(zir: ZirModule, inputs: [ValueId]) -> #none | #some(([int], int)) = if inputs.len
+  < ZUG1_DISPATCH_CONST[#minInputs] { #none } else {
+  b_vid = inputs[0] else #outOfBounds -> -1;
+  r_vid = inputs[1] else #outOfBounds -> -1;
+  match (resolve_const_val(zir, b_vid), resolve_const_val(zir, r_vid)) {
+    (#some(#bytes(blob)), #some(#int(rule_idx))) -> if rule_idx < 0 { #none } else {
+      #some((blob, rule_idx))
+    },
+    _ -> #none,
+  }
+};
+
+/// Extracts and validates a compile-time `(RtGrammarProgram, rule_idx)` header from [zir] and [inputs].
+extract_const_zug1(zir: ZirModule, inputs: [ValueId]) -> #none
+  | #some((RtGrammarProgram, int)) = match extract_const_zug1_raw(zir, inputs) {
+  #none -> #none,
+  #some((blob, rule_idx)) -> match decode_zug1_header_program(blob) {
+    #none -> #none,
+    #some(prog) -> #some((prog, rule_idx)),
+  },
+};
+
+/// Lowers `GrammarParse`, `GrammarSerialize`, or `GrammarParseRecover` into specialized inline SSA when a
+/// decoded compile-time `(prog, rule_idx)` is provided, falling back to C-ABI shims otherwise.
+try_emit_user_grammar_prim_specialized(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  atoms_reg: int,
+  op: PrimOp,
+  const_prog: #none | #some((RtGrammarProgram, int)),
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+  #grammarParse -> {
+    spec = match const_prog {
+      #none -> #none,
+      #some((prog, rule_idx)) -> match prog.mode {
+        #binary -> try_emit_binary_parse(f, vmap, at, ctx_reg, atoms_reg, prog, rule_idx, inputs, out_repr),
+        #text -> try_emit_text_parse(f, vmap, at, ctx_reg, atoms_reg, prog, rule_idx, inputs, out_repr),
+      },
+    };
+    match spec {
+      #some(res) -> #some(res),
+      #none -> #some(emit_grammar_call(f, vmap, at, ctx_reg, "zed_rt_user_grammar_parse", inputs, out_repr)),
+    }
+  },
+  #grammarSerialize -> {
+    spec = match const_prog {
+      #none -> #none,
+      #some((prog, rule_idx)) -> match prog.mode {
+        #binary -> try_emit_binary_serialize(
+          f,
+          vmap,
+          at,
+          ctx_reg,
+          atoms_reg,
+          prog,
+          rule_idx,
+          inputs,
+          out_repr,
+        ),
+        #text -> try_emit_text_serialize(f, vmap, at, ctx_reg, atoms_reg, prog, rule_idx, inputs, out_repr),
+      },
+    };
+    match spec {
+      #some(res) -> #some(res),
+      #none -> #some(
+        emit_grammar_call(f, vmap, at, ctx_reg, "zed_rt_user_grammar_serialize", inputs, out_repr),
+      ),
+    }
+  },
+  #grammarParseRecover -> #some(
+    emit_grammar_call(f, vmap, at, ctx_reg, "zed_rt_user_grammar_parse_recover", inputs, out_repr),
+  ),
+  _ -> #none,
+};
+
+/// Lowers `GrammarParse`, `GrammarSerialize`, or `GrammarParseRecover` into SSA IR (compat entry).
 try_emit_user_grammar_prim(
   f: IrFunc,
   vmap: FuncValMap,
@@ -67,15 +232,14 @@ try_emit_user_grammar_prim(
   op: PrimOp,
   inputs: [ValueId],
   out_repr: ValRepr,
-) -> #none | #some((IrFunc, SsaVal)) = match op {
-  #grammarParse -> #some(
-    emit_grammar_call(f, vmap, at, ctx_reg, "zed_rt_user_grammar_parse", inputs, out_repr),
-  ),
-  #grammarSerialize -> #some(
-    emit_grammar_call(f, vmap, at, ctx_reg, "zed_rt_user_grammar_serialize", inputs, out_repr),
-  ),
-  #grammarParseRecover -> #some(
-    emit_grammar_call(f, vmap, at, ctx_reg, "zed_rt_user_grammar_parse_recover", inputs, out_repr),
-  ),
-  _ -> #none,
-};
+) -> #none | #some((IrFunc, SsaVal)) = try_emit_user_grammar_prim_specialized(
+  f,
+  vmap,
+  at,
+  ctx_reg,
+  0,
+  op,
+  #none,
+  inputs,
+  out_repr,
+);

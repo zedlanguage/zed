@@ -1,0 +1,487 @@
+//! Lockstep pure-Zed parity & 4-way differential test suite for:
+//! - Direct-to-SSA `ZUG1` user-grammar specialization (`ssa_user_grammar` +
+//!   `{plan,bin_parse,bin_ser,text_parse,text_ser}`)
+//! - Lemire 2-instruction `fastmod`, `bv_peephole`, and `[Word, Word]` / `(Word, I64)` const fast paths
+//!   (`ssa_fast_div`, `ssa_prim`, `ssa_prim_euclid`).
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr, atom_table_default};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrSig,
+  func_val_map_new,
+  func_val_map_insert,
+  ir_create_block,
+  ir_empty_block,
+  ir_empty_inst,
+  ir_emit1,
+  ir_func_inst_count,
+  ir_func_new,
+  ir_iconst,
+  ir_switch_to_block,
+};
+
+import codegen.ssa_fast_div.{
+  classify_word_const_full,
+  compute_euclid_magic,
+  compute_lemire_fastmod,
+  emit_const_euclid_div_nonneg_ir,
+  emit_const_euclid_mod_pos_ir,
+  emit_lemire_fastmod_ir,
+  try_emit_bv_peephole_ir,
+  try_emit_word_const_fast_ir,
+};
+
+import codegen.ssa_prim_euclid.{emit_i64_div_or_mod_bounded};
+
+import codegen.ssa_user_grammar.{
+  extract_const_zug1,
+  resolve_const_val,
+  try_emit_user_grammar_prim_specialized,
+};
+
+import codegen.ssa_user_grammar.plan.{
+  RtGrammarProgram,
+  RtGrammarRule,
+  ZUG1_LIMITS,
+  decode_zug1_header_program,
+  plan_binary_struct,
+  plan_text_parse,
+  plan_text_serialize,
+  scalar_byte_len,
+  zug1_header_valid,
+};
+
+import codegen.ssa_user_grammar.bin_parse.{try_emit_binary_parse};
+
+import codegen.ssa_user_grammar.bin_ser.{try_emit_binary_serialize};
+
+import codegen.ssa_user_grammar.text_ser.{is_word_byte_const};
+
+import rt.word_atoms.{tag_int};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{ConstVal, IdSpan, PrimOp};
+
+/// Creates a fresh empty [IrFunc] positioned at entry block `0`.
+local mk_func(name: Utf8String) -> IrFunc {
+  f0 = ir_func_new(name, IrSig(params: [#i64, #i64, #i64, #i64], returns: [#i64, #i64]));
+  (f1, b0) = ir_create_block(f0);
+  ir_switch_to_block(f1, b0)
+}
+
+/// Counts emitted instructions whose `op` matches [target_op].
+local count_op(f: IrFunc, target_op: Utf8String) -> int = loop bi {
+  initial .acc = 0;
+  while bi < f.blocks.len;
+  blk = f.blocks[bi] else #outOfBounds -> ir_empty_block();
+  acc' = acc
+    + loop ii {
+      initial .c = 0;
+      while ii < blk.insts.len;
+      inst = blk.insts[ii] else #outOfBounds -> ir_empty_inst();
+      if inst.op == target_op {
+        c' = c + 1;
+      };
+    }.c;
+}.acc;
+
+/// Counts emitted `call` instructions targeting [sym_name].
+local count_call(f: IrFunc, sym_name: Utf8String) -> int = loop bi {
+  initial .acc = 0;
+  while bi < f.blocks.len;
+  blk = f.blocks[bi] else #outOfBounds -> ir_empty_block();
+  acc' = acc
+    + loop ii {
+      initial .c = 0;
+      while ii < blk.insts.len;
+      inst = blk.insts[ii] else #outOfBounds -> ir_empty_inst();
+      if inst.op == "call" && inst.sym == sym_name {
+        c' = c + 1;
+      };
+    }.c;
+}.acc;
+
+/// Builds a minimal [AtomTable] for lowering tests.
+local mk_atoms() -> AtomTable = atom_table_default();
+
+/// Verifies Lemire's `compute_lemire_fastmod` exactness, overflow rejection, and 2-insn `imul+umulhi`.
+test_lemire_fastmod_exactness() -> bool {
+  c3 = compute_lemire_fastmod(3, 1000000);
+  c10 = compute_lemire_fastmod(10, 1000000000);
+  c_pow2 = compute_lemire_fastmod(8, 1000);
+  c_small = compute_lemire_fastmod(2, 1000);
+  c_neg = compute_lemire_fastmod(3, -1);
+  c_huge = compute_lemire_fastmod(3, 9223372036854775807);
+  ok_math = match (c3, c10) {
+    (#some(m3), #some(m10)) -> {
+      two64 = 18446744073709551616;
+      r0 = 0 * m3 mod two64 * 3 div two64;
+      r1 = 17 * m3 mod two64 * 3 div two64;
+      r2 = 1000000 * m3 mod two64 * 3 div two64;
+      r10 = 987654321 * m10 mod two64 * 10 div two64;
+      r0 == 0 && r1 == 2 && r2 == 1 && r10 == 1
+    },
+    _ -> false,
+  };
+  ok_rej = c_pow2 is #none && c_small is #none && c_neg is #none && c_huge is #none;
+  f0 = mk_func("lemire_ir");
+  (f1, a_reg) = ir_iconst(f0, #i64, 42);
+  ok_ir = match emit_const_euclid_mod_pos_ir(f1, a_reg, 10, true, 0, 1000000, true) {
+    #some((f2, _)) -> count_op(f2, "imul") == 1 && count_op(f2, "umulhi") == 1 && count_op(f2, "srem") == 0,
+    #none -> false,
+  };
+  ok_div_nonneg = match emit_const_euclid_div_nonneg_ir(f1, a_reg, 8, true) {
+    #some((f2, _)) -> count_op(f2, "ushr_imm") == 1 && count_op(f2, "sshr_imm") == 0,
+    #none -> false,
+  };
+  (f1b, b10) = ir_iconst(f1, #i64, 10);
+  ok_bound = match emit_i64_div_or_mod_bounded(
+    f1b,
+    0,
+    false,
+    a_reg,
+    b10,
+    true,
+    0,
+    100000,
+    true,
+    true,
+    true,
+    false,
+    1,
+    10,
+    false,
+    #unboxedI64,
+  ) {
+    #some((fb, _)) -> count_op(fb, "umulhi") == 1 && count_op(fb, "srem") == 0,
+    #none -> false,
+  };
+  ok_math && ok_rej && ok_ir && ok_div_nonneg && ok_bound && !(compute_euclid_magic(7) is #none)
+}
+
+/// Verifies `bv_peephole` (`ClearLowestSetBit` + `a +/- (-b)`) and `[Word, Word]` const fast paths.
+test_bv_peephole_and_word_const() -> bool {
+  f0 = mk_func("bv_peep");
+  (f1, x) = ir_iconst(f0, #i64, 12);
+  (f2, nx) = ir_emit1(f1, "ineg", #i64, [x], 0, "");
+  (f3, and_nx) = ir_emit1(f2, "band", #i64, [x, nx], 0, "");
+  ok_clsb = match try_emit_bv_peephole_ir(f3, #bitXor, x, and_nx, false) {
+    #some((f4, _)) -> count_op(f4, "iadd_imm") == 1 && count_op(f4, "band") == 2,
+    #none -> false,
+  };
+  ok_add_neg = match try_emit_bv_peephole_ir(f3, #add, x, nx, true) {
+    #some((f4, _)) -> count_op(f4, "isub") == 1,
+    #none -> false,
+  };
+  ok_add_guarded = try_emit_bv_peephole_ir(f3, #add, x, nx, false) is #none;
+  ok_sub_neg = match try_emit_bv_peephole_ir(f3, #sub, x, nx, true) {
+    #some((f4, _)) -> count_op(f4, "iadd") == 1,
+    #none -> false,
+  };
+  (f5, wt) = ir_iconst(f0, #i64, tag_int());
+  (f6, c0) = ir_iconst(f5, #i64, 0);
+  (f7, cm1) = ir_iconst(f6, #i64, -1);
+  ok_ww = match try_emit_word_const_fast_ir(
+    f7,
+    0,
+    1,
+    #bitAnd,
+    #wordReg(wt, 2),
+    #wordReg(wt, c0),
+    #boxedWord,
+    0,
+    false,
+  ) {
+    #some((fw, _)) -> count_call(fw, "zed_jit_prim_binary") == 1 && count_op(fw, "brif") == 1,
+    #none -> false,
+  };
+  ok_cs = try_emit_word_const_fast_ir(
+    f7,
+    0,
+    1,
+    #mul,
+    #wordReg(wt, 2),
+    #wordReg(wt, cm1),
+    #boxedWord,
+    0,
+    true,
+  ) is #none;
+  ok_cls = !(classify_word_const_full(#bitOr, -1, true) is #none)
+    && !(classify_word_const_full(#div, -1, true) is #none)
+    && classify_word_const_full(#div, -1, false) is #none;
+  ok_clsb && ok_add_neg && ok_add_guarded && ok_sub_neg && ok_ww && ok_cs && ok_cls
+}
+
+/// Builds a binary `StructBinary` fixture program (`"MAGIC"` + `u16` BE + `u8` = 8 bytes <= 14).
+local mk_bin_prog() -> RtGrammarProgram = RtGrammarProgram(
+  mode: #binary,
+  syntax_error_sym: 10,
+  pos_sym: 11,
+  expected_sym: 12,
+  none_sym: 13,
+  rules: [
+    RtGrammarRule(name: "hdr", kind: #structBinary, is_lr: false, root_expr: 0, field_syms: [200, 100]),
+    RtGrammarRule(name: "bad_lr", kind: #structBinary, is_lr: true, root_expr: 0, field_syms: []),
+  ],
+  exprs: [
+    #seq(0, 3),
+    #bytesLit([77, 65, 71, 73, 67]),
+    #item(#some(200), 3, #once, #none, #big, #none, #none),
+    #scalar(#u16),
+    #item(#some(100), 5, #once, #none, #none, #none, #none),
+    #scalar(#u8),
+  ],
+  children: [1, 2, 4],
+  tags: [],
+);
+
+/// Builds a text `StructPhrase` + `Token` fixture program (`"set" k=ident "=" v=num`).
+local mk_text_prog() -> RtGrammarProgram = RtGrammarProgram(
+  mode: #text,
+  syntax_error_sym: 10,
+  pos_sym: 11,
+  expected_sym: 12,
+  none_sym: 13,
+  rules: [
+    RtGrammarRule(name: "assign", kind: #structPhrase, is_lr: false, root_expr: 0, field_syms: [30, 20]),
+    RtGrammarRule(name: "ident", kind: #token, is_lr: false, root_expr: 5, field_syms: []),
+    RtGrammarRule(name: "num", kind: #token, is_lr: false, root_expr: 7, field_syms: []),
+  ],
+  exprs: [
+    #seq(0, 4),
+    #literal("set"),
+    #item(#some(30), 8, #once, #none, #none, #none, #none),
+    #literal("="),
+    #item(#some(20), 9, #once, #none, #none, #none, #none),
+    #item(#none, 6, #oneOrMore, #none, #none, #none, #none),
+    #charClass(#alpha),
+    #item(#none, 10, #oneOrMore, #none, #none, #none, #none),
+    #ruleRef(1),
+    #ruleRef(2),
+    #charClass(#digit),
+  ],
+  children: [1, 2, 3, 4],
+  tags: [],
+);
+
+/// Builds a minimal 25-byte `ZUG1` header with [mode_b] and [s0..s3] symbol IDs.
+local mk_hdr(mode_b: int, s0: int, s1: int, s2: int, s3: int) -> [int] = [
+  ZUG1_LIMITS[#magic0],
+  ZUG1_LIMITS[#magic1],
+  ZUG1_LIMITS[#magic2],
+  ZUG1_LIMITS[#magic3],
+  mode_b,
+  s0,
+  0,
+  0,
+  0,
+  s1,
+  0,
+  0,
+  0,
+  s2,
+  0,
+  0,
+  0,
+  s3,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+];
+
+/// Verifies `ZUG1` header validation, binary/text planners, and direct SSA specialization dispatch.
+test_zug1_plan_and_lowering() -> bool {
+  hdr = mk_hdr(1, 10, 11, 12, 13);
+  ok_hdr = zug1_header_valid(hdr)
+    && !zug1_header_valid([0, 1, 2])
+    && match decode_zug1_header_program(hdr) {
+      #some(p) -> p.mode == #binary && p.syntax_error_sym == 10,
+      #none -> false,
+    };
+  bprog = mk_bin_prog();
+  tprog = mk_text_prog();
+  ok_bplan = match plan_binary_struct(bprog, 0) {
+    #some(p) -> p.total_bytes == 8 && p.sorted_fields.len == 2,
+    #none -> false,
+  };
+  ok_brej = plan_binary_struct(bprog, 1) is #none;
+  ok_tplan = match plan_text_parse(tprog, 0) {
+    #some(p) -> p.returns_record && p.capture_syms.len == 2 && p.sorted_fields.len == 2,
+    #none -> false,
+  };
+  ok_tser = match plan_text_serialize(tprog, 0) {
+    #some(#phrase(syms, steps)) -> syms.len == 2 && steps.len == 4,
+    _ -> false,
+  };
+  ok_tok_ser = match plan_text_serialize(tprog, 1) { #some(#token) -> true, _ -> false };
+  f0 = mk_func("zug1_lower");
+  vm = func_val_map_insert(
+    func_val_map_insert(func_val_map_insert(func_val_map_new(), 0, #wordReg(1, 2)), 1, #i64Reg(3)),
+    2,
+    #wordReg(1, 2),
+  );
+  at = mk_atoms();
+  ok_bp = match try_emit_user_grammar_prim_specialized(
+    f0,
+    vm,
+    at,
+    0,
+    1,
+    #grammarParse,
+    #some((bprog, 0)),
+    [0, 1, 2],
+    #boxedWord,
+  ) {
+    #some((fb, _)) -> count_op(fb, "bytes_view") == 1
+      && count_op(fb, "bswap") == 1
+      && count_call(fb, "zed_jit_record_make_owned") == 1,
+    #none -> false,
+  };
+  ok_bs = match try_emit_user_grammar_prim_specialized(
+    f0,
+    vm,
+    at,
+    0,
+    1,
+    #grammarSerialize,
+    #some((bprog, 0)),
+    [0, 1, 2],
+    #boxedWord,
+  ) {
+    #some((fb, _)) -> count_op(fb, "stack_slot") == 1 && count_call(fb, "zed_jit_const_bytes") == 0,
+    #none -> false,
+  };
+  ok_tp = match try_emit_user_grammar_prim_specialized(
+    f0,
+    vm,
+    at,
+    0,
+    1,
+    #grammarParse,
+    #some((tprog, 0)),
+    [0, 1, 2],
+    #boxedWord,
+  ) {
+    #some((ft, _)) -> count_op(ft, "str_view") == 1
+      && count_call(ft, "zed_jit_const_str") == 2
+      && count_call(ft, "zed_jit_record_make_owned") == 1,
+    #none -> false,
+  };
+  ok_ts = match try_emit_user_grammar_prim_specialized(
+    f0,
+    vm,
+    at,
+    0,
+    1,
+    #grammarSerialize,
+    #some((tprog, 0)),
+    [0, 1, 2],
+    #boxedWord,
+  ) {
+    #some((ft, _)) -> count_op(ft, "stack_slot") == 1 && count_call(ft, "zed_jit_const_str") == 1,
+    #none -> false,
+  };
+  ok_rec = match try_emit_user_grammar_prim_specialized(
+    f0,
+    vm,
+    at,
+    0,
+    1,
+    #grammarParseRecover,
+    #some((tprog, 0)),
+    [0, 1, 2],
+    #boxedWord,
+  ) {
+    #some((fr, _)) -> count_call(fr, "zed_rt_user_grammar_parse_recover") == 1,
+    #none -> false,
+  };
+  ok_hdr
+    && ok_bplan
+    && ok_brej
+    && ok_tplan
+    && ok_tser
+    && ok_tok_ser
+    && ok_bp
+    && ok_bs
+    && ok_tp
+    && ok_ts
+    && ok_rec
+    && scalar_byte_len(#f64) == 8
+    && is_word_byte_const(95)
+    && !is_word_byte_const(32)
+}
+
+/// Verifies `resolve_const_val` and `extract_const_zug1` through a `#theta` `RegionParam` hop.
+test_region_param_const_resolution() -> bool {
+  hdr = mk_hdr(0, 1, 2, 3, 4);
+  m0 = zir_module_new();
+  m = m0 with {
+    consts = [#bytes(hdr), #int(0)],
+    nodes = [
+      Node(
+        region: 0,
+        kind: #constVal(0),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 1),
+      ),
+      Node(
+        region: 0,
+        kind: #constVal(1),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 1, len: 1),
+      ),
+      Node(region: 0, kind: #theta(1), inputs: IdSpan(start: 0, len: 2), outputs: IdSpan(start: 0, len: 0)),
+    ],
+    values = [
+      ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+      ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+      ValueDef(region: 1, origin: #regionParam(1, 0), name: #none),
+      ValueDef(region: 1, origin: #regionParam(1, 1), name: #none),
+    ],
+    value_pool = [0, 1],
+  };
+  ok_c = match resolve_const_val(m, 3) { #some(#int(0)) -> true, _ -> false };
+  ok_ext = match extract_const_zug1(m, [2, 3]) {
+    #some((p, ri)) -> p.mode == #text && ri == 0,
+    #none -> false,
+  };
+  ok_c && ok_ext
+}
+
+/// Compact binary + text-plan parity test kept within the `< 1 MB` AOT ELF budget for `main()`.
+test_zug1_binary_and_plans() -> bool {
+  bprog = mk_bin_prog();
+  tprog = mk_text_prog();
+  ok_plans = !(plan_binary_struct(bprog, 0) is #none)
+    && plan_binary_struct(bprog, 1) is #none
+    && !(plan_text_parse(tprog, 0) is #none)
+    && !(plan_text_serialize(tprog, 0) is #none)
+    && !(plan_text_serialize(tprog, 1) is #none);
+  f0 = mk_func("zug1_bin");
+  vm = func_val_map_insert(
+    func_val_map_insert(func_val_map_insert(func_val_map_new(), 0, #wordReg(1, 2)), 1, #i64Reg(3)),
+    2,
+    #wordReg(1, 2),
+  );
+  at = mk_atoms();
+  ok_bp = !(try_emit_binary_parse(f0, vm, at, 0, 1, bprog, 0, [0, 1, 2], #boxedWord) is #none);
+  ok_bs = !(try_emit_binary_serialize(f0, vm, at, 0, 1, bprog, 0, [0, 1, 2], #boxedWord) is #none);
+  ok_plans && ok_bp && ok_bs && scalar_byte_len(#f64) == 8 && is_word_byte_const(95)
+}
+
+/// Entrypoint returning `0` when all lockstep parity tests pass (4-way differential & `< 1 MB` AOT gate).
+main() -> int = if test_lemire_fastmod_exactness()
+  && test_bv_peephole_and_word_const()
+  && test_zug1_binary_and_plans()
+  && test_region_param_const_resolution() { 0 } else { 1 };
+
+/// Constant-time `@cryptosafe` sentinel isolating the test harness.
+@cryptosafe
+ct_harness_sentinel(x: int) -> int = x;

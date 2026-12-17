@@ -1,0 +1,169 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for pure-Zed `ZUG1` user-grammar specialization and
+//! Lemire 2-instruction `fastmod` + `bv_peephole` mirrors.
+//!
+//! Run with: `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu` on this file.
+//!
+//! Verifies:
+//! - `bench_o1_zug1_scalar_and_word_byte`: `O(1)` zero-allocation (`0 -> 0 B`, `<= 1.5x`) `ZUG1` scalar
+//!   byte-width and ASCII word-byte classification.
+//! - `bench_alloc_zug1_bin_text_lower`: `O(n)` linear scaling (`1x -> 8x <= 9.0x`) for direct-to-SSA binary +
+//!   text `ZUG1` grammar planning and lowering.
+//! - `bench_alloc_lemire_bv_lower`: `O(n)` linear scaling (`1x -> 8x <= 9.0x`) for Lemire `fastmod`,
+//!   `bv_peephole`, and `[Word, Word]` const fast-path SSA emission.
+
+import codegen.s3_core.abi.{AtomTable, ValRepr, atom_table_default};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrSig,
+  func_val_map_new,
+  func_val_map_insert,
+  ir_create_block,
+  ir_emit1,
+  ir_func_inst_count,
+  ir_func_new,
+  ir_iconst,
+  ir_switch_to_block,
+};
+
+import codegen.ssa_fast_div.{
+  emit_const_euclid_mod_pos_ir,
+  try_emit_bv_peephole_ir,
+  try_emit_word_const_fast_ir,
+};
+
+import codegen.ssa_user_grammar.{try_emit_user_grammar_prim_specialized};
+
+import codegen.ssa_user_grammar.plan.{RtGrammarProgram, RtGrammarRule, RtScalarType, scalar_byte_len};
+
+import codegen.ssa_user_grammar.text_ser.{is_word_byte_const};
+
+import rt.word_atoms.{tag_int};
+
+/// Creates a fresh empty [IrFunc] positioned at entry block `0`.
+local mk_bench_func(name: Utf8String) -> IrFunc {
+  f0 = ir_func_new(name, IrSig(params: [#i64, #i64, #i64, #i64], returns: [#i64, #i64]));
+  (f1, b0) = ir_create_block(f0);
+  ir_switch_to_block(f1, b0)
+}
+
+/// Minimal [AtomTable] for PMU lowering rounds.
+local mk_atoms() -> AtomTable = atom_table_default();
+
+/// Minimal binary `StructBinary` program (`"MG"` + `u16` BE = 4 bytes) for PMU lowering rounds.
+local mk_bin_prog() -> RtGrammarProgram = RtGrammarProgram(
+  mode: #binary,
+  syntax_error_sym: 10,
+  pos_sym: 11,
+  expected_sym: 12,
+  none_sym: 13,
+  rules: [RtGrammarRule(name: "pkt", kind: #structBinary, is_lr: false, root_expr: 0, field_syms: [100])],
+  exprs: [
+    #seq(0, 2),
+    #bytesLit([77, 71]),
+    #item(#some(100), 3, #once, #none, #big, #none, #none),
+    #scalar(#u16),
+  ],
+  children: [1, 2],
+  tags: [],
+);
+
+/// Executes one combined `ZUG1` binary parse + serialize SSA emission round.
+local run_zug1_step() -> int {
+  f0 = mk_bench_func("pmu_zug1");
+  vm = func_val_map_insert(
+    func_val_map_insert(func_val_map_insert(func_val_map_new(), 0, #wordReg(1, 2)), 1, #i64Reg(3)),
+    2,
+    #wordReg(1, 2),
+  );
+  at = mk_atoms();
+  prog = mk_bin_prog();
+  c1 = match try_emit_user_grammar_prim_specialized(
+    f0,
+    vm,
+    at,
+    0,
+    1,
+    #grammarParse,
+    #some((prog, 0)),
+    [0, 1, 2],
+    #boxedWord,
+  ) {
+    #some((f1, _)) -> ir_func_inst_count(f1),
+    #none -> 0,
+  };
+  c2 = match try_emit_user_grammar_prim_specialized(
+    f0,
+    vm,
+    at,
+    0,
+    1,
+    #grammarSerialize,
+    #some((prog, 0)),
+    [0, 1, 2],
+    #boxedWord,
+  ) {
+    #some((f2, _)) -> ir_func_inst_count(f2),
+    #none -> 0,
+  };
+  c1 + c2
+}
+
+/// Executes one combined Lemire `fastmod` + `bv_peephole` + `[Word, Word]` const fast-path round.
+local run_lemire_bv_step() -> int {
+  f0 = mk_bench_func("pmu_lemire_bv");
+  (f1, x) = ir_iconst(f0, #i64, 42);
+  (f2, nx) = ir_emit1(f1, "ineg", #i64, [x], 0, "");
+  (f3, and_nx) = ir_emit1(f2, "band", #i64, [x, nx], 0, "");
+  f4 = match emit_const_euclid_mod_pos_ir(f3, x, 10, true, 0, 1000000, true) {
+    #some((fa, _)) -> fa,
+    #none -> f3,
+  };
+  f5 = match try_emit_bv_peephole_ir(f4, #bitXor, x, and_nx, false) { #some((fb, _)) -> fb, #none -> f4 };
+  (f6, wt) = ir_iconst(f5, #i64, tag_int());
+  (f7, c0) = ir_iconst(f6, #i64, 0);
+  f8 = match try_emit_word_const_fast_ir(
+    f7,
+    0,
+    1,
+    #bitAnd,
+    #wordReg(wt, 2),
+    #wordReg(wt, c0),
+    #boxedWord,
+    0,
+    false,
+  ) {
+    #some((fc, _)) -> fc,
+    #none -> f7,
+  };
+  ir_func_inst_count(f8)
+}
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`) Lemire multiplier and word-const classification. Benchmarks
+/// `O(1)` zero-allocation `ZUG1` scalar width and ASCII word-byte classification.
+bench_o1_zug1_scalar_and_word_byte(n: int[0..]) -> int {
+  sc: RtScalarType = if n mod 4 == 0 { #u8 } else if n mod 4 == 1 { #u16 } else if n mod 4 == 2 {
+    #u32
+  } else { #f64 };
+  b = 48 + n mod 80;
+  w = if is_word_byte_const(b) { 1 } else { 0 };
+  scalar_byte_len(sc) + w
+}
+
+/// Benchmarks `O(n)` linear scaling (`1x -> 8x`) of `ZUG1` binary parse + serialize SSA emission.
+bench_alloc_zug1_bin_text_lower(n: int[0..]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  acc' = acc + run_zug1_step();
+}.acc;
+
+/// Benchmarks `O(n)` linear scaling (`1x -> 8x`) of Lemire `fastmod` + `bv_peephole` SSA emission.
+bench_alloc_lemire_bv_lower(n: int[0..]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  acc' = acc + run_lemire_bv_step();
+}.acc;
+
+/// Constant-time `@cryptosafe` sentinel isolating the benchmark harness.
+@cryptosafe
+ct_harness_sentinel(x: int) -> int = x;

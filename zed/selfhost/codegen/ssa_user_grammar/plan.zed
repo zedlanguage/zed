@@ -1,0 +1,496 @@
+//! Compile-time specialization planner and `ZUG1` bytecode decoder for constant user-grammar tables.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_user_grammar/plan.rs
+//!
+//! Validates that a `(RtGrammarProgram, rule_idx)` target is a deterministic, non-cyclic, linear-scan binary
+//! or text rule suitable for direct SSA lowering, returning `#none` for any unsupported/dynamic/backtracking
+//! construct so lowering falls back cleanly to the C-ABI runtime.
+
+import rt.text_ws.{utf8_bytes};
+
+/// Total constant map for `ZUG1` specialization bounds and magic bytes.
+ZUG1_LIMITS = {
+  #maxBinStructBytes -> 4096,
+  #maxTextDepth -> 16,
+  #maxTextSteps -> 128,
+  #magic0 -> 90,
+  #magic1 -> 85,
+  #magic2 -> 71,
+  #magic3 -> 49,
+};
+
+/// Top-level grammar mode encoded in a `ZUG1` header.
+type RtGrammarMode = #text | #binary;
+
+/// Grammar rule classification encoded in a `ZUG1` rule entry.
+type RtRuleKind = #structPhrase | #structBinary | #token | #union;
+
+/// ASCII character classes supported by linear-scan text specialization.
+type RtCharClass = #alpha | #digit | #alnum | #space | #any;
+
+/// Fixed-width binary scalar wire types.
+type RtScalarType = #u8 | #i8 | #bool | #u16 | #i16 | #u32 | #i32 | #f32 | #int | #u64 | #i64 | #f64;
+
+/// Byte-order annotation on a binary grammar item.
+type RtEndian = #none | #little | #big;
+
+/// Repetition modifier on a grammar item.
+type RtRepeatKind = #once | #optional | #zeroOrMore | #oneOrMore;
+
+/// Decoded `ZUG1` expression node.
+type RtGExpr = #literal(Utf8String)
+  | #bytesLit([int])
+  | #charClass(RtCharClass)
+  | #scalar(RtScalarType)
+  | #ruleRef(int)
+  | #seq(int, int)
+  | #choice(int, int)
+  | #item(
+    #none | #some(int),
+    int,
+    RtRepeatKind,
+    #none | #some(int),
+    RtEndian,
+    #none | #some(int),
+    #none | #some(int),
+  )
+  | #bitfield
+  | #other;
+
+/// One rule descriptor inside a decoded [RtGrammarProgram].
+struct RtGrammarRule { name: Utf8String, kind: RtRuleKind, is_lr: bool, root_expr: int, field_syms: [int] }
+
+/// Decoded `ZUG1` user-grammar program table.
+struct RtGrammarProgram {
+  mode: RtGrammarMode,
+  syntax_error_sym: int,
+  pos_sym: int,
+  expected_sym: int,
+  none_sym: int,
+  rules: [RtGrammarRule],
+  exprs: [RtGExpr],
+  children: [int],
+  tags: [int],
+}
+
+/// Single fixed-offset step inside a specialized `StructBinary` plan.
+type BinStep = #bytesLit(int, [int], #none | #some(int))
+  | #scalar(int, RtScalarType, RtEndian, #none | #some(int));
+
+/// Validated fixed-size plan for a `StructBinary` rule.
+struct BinaryStructPlan { total_bytes: int, steps: [BinStep], sorted_fields: [(int, int)] }
+
+/// Repetition kind supported in a linear-scan `Token` sub-expression.
+type TextRepeat = #once | #zeroOrMore | #oneOrMore;
+
+/// Single linear-scan step inside a specialized text parse plan.
+type TextStep = #skipWs
+  | #literal([int])
+  | #charClass(RtCharClass, TextRepeat)
+  | #captureStart(int)
+  | #captureEnd(int);
+
+/// Validated linear-scan plan for a deterministic text `StructPhrase` or `Token` rule.
+struct TextParsePlan {
+  returns_record: bool,
+  steps: [TextStep],
+  capture_syms: [int],
+  sorted_fields: [(int, int)],
+}
+
+/// Single step inside a deterministic text serialization plan.
+type TextSerStep = #lit([int]) | #field(int);
+
+/// Validated plan for deterministic `GrammarSerialize` in `#text` mode.
+type TextSerPlan = #token | #phrase([int], [TextSerStep]);
+
+/// Returns the fixed byte width of a binary scalar wire type [sc].
+scalar_byte_len(sc: RtScalarType) -> int = match sc {
+  (#u8 | #i8 | #bool) -> 1,
+  (#u16 | #i16) -> 2,
+  (#u32 | #i32 | #f32) -> 4,
+  (#int | #u64 | #i64 | #f64) -> 8,
+};
+
+/// Reads an unsigned little-endian `u32` at [pos] in [bs].
+local read_u32_le(bs: [int], pos: int) -> int {
+  b0 = bs[pos] else #outOfBounds -> 0;
+  b1 = bs[pos + 1] else #outOfBounds -> 0;
+  b2 = bs[pos + 2] else #outOfBounds -> 0;
+  b3 = bs[pos + 3] else #outOfBounds -> 0;
+  b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+/// Returns `true` iff [blob] begins with `"ZUG1"` (`[90, 85, 71, 49]`) and a valid mode byte (`0 | 1`).
+zug1_header_valid(blob: [int]) -> bool = blob.len >= 25
+  && (blob[0] else #outOfBounds -> 0) == ZUG1_LIMITS[#magic0]
+  && (blob[1] else #outOfBounds -> 0) == ZUG1_LIMITS[#magic1]
+  && (blob[2] else #outOfBounds -> 0) == ZUG1_LIMITS[#magic2]
+  && (blob[3] else #outOfBounds -> 0) == ZUG1_LIMITS[#magic3]
+  && ((blob[4] else #outOfBounds -> 255) == 0 || (blob[4] else #outOfBounds -> 255) == 1);
+
+/// Decodes a compact `ZUG1` header into an empty-table [RtGrammarProgram] shell when valid.
+decode_zug1_header_program(blob: [int]) -> #none | #some(RtGrammarProgram) = if !zug1_header_valid(blob) {
+  #none
+} else {
+  mode = if (blob[4] else #outOfBounds -> 0) == 0 { #text } else { #binary };
+  #some(
+    RtGrammarProgram(
+      mode:,
+      syntax_error_sym: read_u32_le(blob, 5),
+      pos_sym: read_u32_le(blob, 9),
+      expected_sym: read_u32_le(blob, 13),
+      none_sym: read_u32_le(blob, 17),
+      rules: [],
+      exprs: [],
+      children: [],
+      tags: [],
+    ),
+  )
+};
+
+/// Appends [src] onto [dst] for `(int, int)` pairs.
+local append_pairs(dst: [(int, int)], src: [(int, int)]) -> [(int, int)] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = match src[i] { #outOfBounds -> acc, x -> acc.push(x) };
+}.acc;
+
+/// Insertion-sorts `(sym, idx)` pairs strictly ascending by `sym`, returning `#none` on duplicates.
+local sort_unique_pairs(pairs: [(int, int)]) -> #none | #some([(int, int)]) {
+  sorted = loop i {
+    initial .acc: [(int, int)] = [];
+    while i < pairs.len;
+    item = pairs[i] else #outOfBounds -> (0, 0);
+    (k, _) = item;
+    pos = loop j {
+      initial .p = 0;
+      while j < acc.len;
+      (ak, _) = acc[j] else #outOfBounds -> (0, 0);
+      if ak < k {
+        p' = j + 1;
+      };
+    }.p;
+    acc' = append_pairs(acc.slice(0, pos).push(item), acc.slice(pos, acc.len));
+  }.acc;
+  has_dup = loop i {
+    initial .dup = false;
+    while i + 1 < sorted.len && !dup;
+    (k0, _) = sorted[i] else #outOfBounds -> (-1, 0);
+    (k1, _) = sorted[i + 1] else #outOfBounds -> (-2, 0);
+    if k0 == k1 {
+      dup' = true;
+    };
+  }.dup;
+  if has_dup { #none } else { #some(sorted) }
+}
+
+/// Unwraps nested `#item` wrappers around a fixed-width binary `#scalar` or `#bytesLit` leaf.
+local unwrap_binary_item(prog: RtGrammarProgram, start_eid: int) -> #none
+  | #some((#none | #some(int), int, RtEndian)) {
+  res = loop step {
+    initial .eid = start_eid;
+    initial .cap: #none | #some(int) = #none;
+    initial .endian: RtEndian = #none;
+    initial .done = false;
+    initial .ok = false;
+    while step <= prog.exprs.len && !done;
+    match prog.exprs[eid] {
+      #outOfBounds -> {
+        done' = true;
+      },
+      #item(csym, primary, rep, sep, ie, len_f, tag_f) -> if rep != #once
+        || !(sep is #none)
+        || !(len_f is #none)
+        || !(tag_f is #none) {
+        done' = true;
+      } else if !(cap is #none) && !(csym is #none) {
+        done' = true;
+      } else {
+        if cap is #none {
+          cap' = csym;
+        };
+        if ie != #none {
+          endian' = ie;
+        };
+        eid' = primary;
+      },
+      (#scalar(_) | #bytesLit(_)) -> {
+        done' = true;
+        ok' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    }
+  };
+  if res.ok { #some((res.cap, res.eid, res.endian)) } else { #none }
+}
+
+/// Attempts to build a specialized fixed-width [BinaryStructPlan] for `(prog, rule_idx)`.
+plan_binary_struct(prog: RtGrammarProgram, rule_idx: int) -> #none
+  | #some(BinaryStructPlan) = match prog.rules[rule_idx] {
+  #outOfBounds -> #none,
+  rule -> if rule.kind != #structBinary || rule.is_lr { #none } else {
+    child_ids: [int] = match prog.exprs[rule.root_expr] {
+      #seq(start, len) -> prog.children.slice(start, start + len),
+      #outOfBounds -> [],
+      _ -> [rule.root_expr],
+    };
+    if child_ids.len == 0 { #none } else {
+      built = loop i {
+        initial .off = 0;
+        initial .steps: [BinStep] = [];
+        initial .fields: [(int, int)] = [];
+        initial .ok = true;
+        while i < child_ids.len && ok;
+        eid = child_ids[i] else #outOfBounds -> -1;
+        match unwrap_binary_item(prog, eid) {
+          #none -> {
+            ok' = false;
+          },
+          #some((cap, leaf, endian)) -> {
+            sidx = steps.len;
+            match prog.exprs[leaf] {
+              #scalar(sc) -> {
+                next = off + scalar_byte_len(sc);
+                if next > ZUG1_LIMITS[#maxBinStructBytes] {
+                  ok' = false;
+                } else {
+                  steps' = steps.push(#scalar(off, sc, endian, cap));
+                  off' = next;
+                  fields' = match cap { #some(sym) -> fields.push((sym, sidx)), #none -> fields };
+                }
+              },
+              #bytesLit(bs) -> {
+                next = off + bs.len;
+                if next > ZUG1_LIMITS[#maxBinStructBytes] {
+                  ok' = false;
+                } else {
+                  steps' = steps.push(#bytesLit(off, bs, cap));
+                  off' = next;
+                  fields' = match cap { #some(sym) -> fields.push((sym, sidx)), #none -> fields };
+                }
+              },
+              _ -> {
+                ok' = false;
+              },
+            }
+          },
+        }
+      };
+      if !built.ok { #none } else {
+        match sort_unique_pairs(built.fields) {
+          #none -> #none,
+          #some(sf) -> #some(BinaryStructPlan(total_bytes: built.off, steps: built.steps, sorted_fields: sf)),
+        }
+      }
+    }
+  },
+};
+
+/// Recursively flattens a deterministic text expression into linear scan [TextStep]s.
+local flatten_text_expr(
+  prog: RtGrammarProgram,
+  expr_idx: int,
+  phrase: bool,
+  depth: int,
+  steps: [TextStep],
+  caps: [int],
+) -> #none | #some(([TextStep], [int])) = if depth > ZUG1_LIMITS[#maxTextDepth]
+  || steps.len >= ZUG1_LIMITS[#maxTextSteps] { #none } else {
+  match prog.exprs[expr_idx] {
+    #outOfBounds -> #none,
+    #literal(s) -> {
+      s1 = if phrase { steps.push(#skipWs) } else { steps };
+      bs = utf8_bytes(s);
+      #some((if bs.len > 0 { s1.push(#literal(bs)) } else { s1 }, caps))
+    },
+    #charClass(cc) -> if cc == #any { #none } else { #some((steps.push(#charClass(cc, #once)), caps)) },
+    #ruleRef(ri) -> match prog.rules[ri] {
+      #outOfBounds -> #none,
+      sub -> if sub.is_lr || sub.kind != #token { #none } else {
+        flatten_text_expr(prog, sub.root_expr, false, depth + 1, steps, caps)
+      },
+    },
+    #seq(start, len) -> {
+      res = loop i {
+        initial .st = steps;
+        initial .cp = caps;
+        initial .ok = true;
+        while i < len && ok;
+        ch = prog.children[start + i] else #outOfBounds -> -1;
+        match flatten_text_expr(prog, ch, phrase, depth + 1, st, cp) {
+          #none -> {
+            ok' = false;
+          },
+          #some((s2, c2)) -> {
+            st' = s2;
+            cp' = c2;
+          },
+        }
+      };
+      if res.ok { #some((res.st, res.cp)) } else { #none }
+    },
+    #item(csym, primary, rep, sep, _, _, _) -> if !(sep is #none) { #none } else {
+      s1 = if phrase { steps.push(#skipWs) } else { steps };
+      match rep {
+        #once -> match csym {
+          #some(sym) -> {
+            slot = caps.len;
+            match flatten_text_expr(
+              prog,
+              primary,
+              phrase,
+              depth + 1,
+              s1.push(#captureStart(slot)),
+              caps.push(sym),
+            ) {
+              #none -> #none,
+              #some((s2, c2)) -> #some((s2.push(#captureEnd(slot)), c2)),
+            }
+          },
+          #none -> flatten_text_expr(prog, primary, phrase, depth + 1, s1, caps),
+        },
+        (#oneOrMore | #zeroOrMore) -> if phrase || !(csym is #none) { #none } else {
+          match prog.exprs[primary] {
+            #charClass(cc) -> if cc == #any { #none } else {
+              #some((s1.push(#charClass(cc, if rep == #oneOrMore { #oneOrMore } else { #zeroOrMore })), caps))
+            },
+            _ -> #none,
+          }
+        },
+        _ -> #none,
+      }
+    },
+    _ -> #none,
+  }
+};
+
+/// Attempts to build a deterministic linear-scan [TextParsePlan] for `(prog, rule_idx)`.
+plan_text_parse(prog: RtGrammarProgram, rule_idx: int) -> #none
+  | #some(TextParsePlan) = match prog.rules[rule_idx] {
+  #outOfBounds -> #none,
+  rule -> if rule.is_lr || rule.kind != #structPhrase && rule.kind != #token { #none } else {
+    is_phrase = rule.kind == #structPhrase;
+    init_steps: [TextStep] = if is_phrase { [#skipWs] } else { [] };
+    match flatten_text_expr(prog, rule.root_expr, is_phrase, 0, init_steps, []) {
+      #none -> #none,
+      #some((st1, caps)) -> {
+        st2 = if is_phrase { st1.push(#skipWs) } else { st1 };
+        raw_pairs = loop i {
+          initial .acc: [(int, int)] = [];
+          while i < caps.len;
+          acc' = acc.push((caps[i] else #outOfBounds -> 0, i));
+        }.acc;
+        match sort_unique_pairs(raw_pairs) {
+          #none -> #none,
+          #some(sf) -> #some(
+            TextParsePlan(returns_record: is_phrase, steps: st2, capture_syms: caps, sorted_fields: sf),
+          ),
+        }
+      },
+    }
+  },
+};
+
+/// Collects raw literal and captured-symbol steps for text `StructPhrase` serialization.
+local collect_text_ser_expr(
+  prog: RtGrammarProgram,
+  expr_idx: int,
+  depth: int,
+  out: [#lit([int]) | #sym(int)],
+  syms: [int],
+) -> #none | #some(([#lit([int]) | #sym(int)], [int])) = if depth > ZUG1_LIMITS[#maxTextDepth]
+  || out.len >= ZUG1_LIMITS[#maxTextSteps] { #none } else {
+  match prog.exprs[expr_idx] {
+    #outOfBounds -> #none,
+    #literal(s) -> {
+      bs = utf8_bytes(s);
+      #some((if bs.len > 0 { out.push(#lit(bs)) } else { out }, syms))
+    },
+    #seq(start, len) -> {
+      res = loop i {
+        initial .o = out;
+        initial .sy = syms;
+        initial .ok = true;
+        while i < len && ok;
+        ch = prog.children[start + i] else #outOfBounds -> -1;
+        match collect_text_ser_expr(prog, ch, depth + 1, o, sy) {
+          #none -> {
+            ok' = false;
+          },
+          #some((o2, s2)) -> {
+            o' = o2;
+            sy' = s2;
+          },
+        }
+      };
+      if res.ok { #some((res.o, res.sy)) } else { #none }
+    },
+    #item(csym, primary, rep, sep, _, _, _) -> if rep != #once || !(sep is #none) { #none } else {
+      match csym {
+        #some(sym) -> {
+          prim_ok = match prog.exprs[primary] {
+            #ruleRef(ri) -> match prog.rules[ri] { #outOfBounds -> false, r -> r.kind == #token },
+            #charClass(_) -> true,
+            _ -> false,
+          };
+          if prim_ok { #some((out.push(#sym(sym)), syms.push(sym))) } else { #none }
+        },
+        #none -> collect_text_ser_expr(prog, primary, depth + 1, out, syms),
+      }
+    },
+    _ -> #none,
+  }
+};
+
+/// Attempts to build a deterministic [TextSerPlan] for `GrammarSerialize` in `#text` mode.
+plan_text_serialize(prog: RtGrammarProgram, rule_idx: int) -> #none
+  | #some(TextSerPlan) = match prog.rules[rule_idx] {
+  #outOfBounds -> #none,
+  rule -> if rule.is_lr { #none } else if rule.kind == #token { #some(#token) } else if rule.kind
+    != #structPhrase { #none } else {
+    match collect_text_ser_expr(prog, rule.root_expr, 0, [], []) {
+      #none -> #none,
+      #some((raw_steps, syms)) -> {
+        pairs = loop i {
+          initial .acc: [(int, int)] = [];
+          while i < syms.len;
+          acc' = acc.push((syms[i] else #outOfBounds -> 0, i));
+        }.acc;
+        match sort_unique_pairs(pairs) {
+          #none -> #none,
+          #some(sorted) -> {
+            sorted_syms = loop i {
+              initial .acc: [int] = [];
+              while i < sorted.len;
+              (s, _) = sorted[i] else #outOfBounds -> (0, 0);
+              acc' = acc.push(s);
+            }.acc;
+            steps = loop i {
+              initial .acc: [TextSerStep] = [];
+              while i < raw_steps.len;
+              item = raw_steps[i] else #outOfBounds -> #lit([]);
+              acc' = match item {
+                #lit(bs) -> acc.push(#lit(bs)),
+                #sym(sym) -> acc.push(
+                  #field(
+                    loop j {
+                      initial .found = 0;
+                      while j < sorted_syms.len;
+                      if (sorted_syms[j] else #outOfBounds -> -1) == sym {
+                        found' = j;
+                      };
+                    }.found,
+                  ),
+                ),
+              };
+            }.acc;
+            #some(#phrase(sorted_syms, steps))
+          },
+        }
+      },
+    }
+  },
+};

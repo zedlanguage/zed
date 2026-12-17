@@ -1,29 +1,48 @@
-//! Constant-divisor Euclidean `FastDiv` (`div`/`mod`) and verified scalar `i64` `bv_peephole` SSA lowering
-//! (`Wave O1-A`).
+//! Constant-divisor Euclidean `FastDiv` (`div`/`mod`), Lemire direct `fastmod`, `RemBoundedId`, and verified
+//! scalar/boxed `i64` `bv_peephole` SSA lowering.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_div.rs
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_prim_euclid.rs
 
-import codegen.s3_core.clif_ir.{IrBlock, IrFunc, IrInst, IrType, ir_emit1, ir_iconst};
+import codegen.s3_core.abi.{SsaVal, ValRepr};
 
-/// 64-bit unsigned modulus (`2^64`) and signed `i64` boundary constants.
-local U64_MOD = 18446744073709551616;
+import codegen.s3_core.clif_ir.{
+  ir_empty_block,
+  IrBlock,
+  IrFunc,
+  IrInst,
+  IrType,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
 
-/// Signed `i64` sign-bit magnitude (`2^63`).
-local I64_SIGN_BIT = 9223372036854775808;
+import rt.word_atoms.{i64_min, tag_int};
 
-/// Maximum signed `i64` value (`2^63 - 1`).
-local I64_MAX = 9223372036854775807;
+import zir.ir_ops.{PrimOp};
 
-/// Minimum signed `i64` value (`-2^63`).
-local I64_MIN = -9223372036854775808;
+/// Total constant map for 64-bit unsigned/signed boundary values.
+local I64_BOUNDS = {
+  #u64Mod -> 18446744073709551616,
+  #signBit -> 9223372036854775808,
+  #max -> 9223372036854775807,
+  #min -> -9223372036854775808,
+  #maxPow2 -> 4611686018427387904,
+};
 
-/// Largest positive power of two representable in signed `i64` (`2^62`).
-local I64_MAX_POW2 = 4611686018427387904;
+/// Fast-path classification for overflow-free `(Word, const)` / `(Word, Word)` ops.
+type WordConstFast = #identity | #constVal(int) | #negChecked | #constDiv(int) | #constMod(int);
+
+/// Converts an unsigned 64-bit integer [u] into its signed two's-complement `i64` bit pattern.
+u64_to_i64_bits(u: int) -> int = if u >= I64_BOUNDS[#signBit] { u - I64_BOUNDS[#u64Mod] } else { u };
 
 /// Returns `#some(k)` iff `d == 2^k` for `1 <= k <= 62`.
-local pow2_exp(d: int) -> #none | #some(int) = if d < 2 || d > I64_MAX_POW2 || bitAnd(d, d - 1) != 0 {
+local pow2_exp(d: int) -> #none | #some(int) = if d < 2 || d > I64_BOUNDS[#maxPow2] || bitAnd(d, d - 1) != 0 {
   #none
 } else {
   #some(
@@ -37,35 +56,38 @@ local pow2_exp(d: int) -> #none | #some(int) = if d < 2 || d > I64_MAX_POW2 || b
   )
 };
 
-/// Finds an `i64` `iconst` immediate defining SSA register [reg] in [f], if present.
-find_ir_const_i64(f: IrFunc, reg: int) -> #none | #some(int) {
+/// Finds the defining [IrInst] for SSA register [reg] in [f], if present.
+local find_ir_def(f: IrFunc, reg: int) -> #none | #some(IrInst) {
   empty_p: [(int, IrType)] = [];
   empty_i: [IrInst] = [];
   empty_a: [int] = [];
   def_blk = IrBlock(id: -1, params: empty_p, insts: empty_i, sealed: false);
   def_inst = IrInst(op: "", ty: #i64, args: empty_a, imm: 0, sym: "", results: empty_a);
   loop bi {
-    initial .found: #none | #some(int) = #none;
+    initial .found: #none | #some(IrInst) = #none;
     while bi < f.blocks.len && found is #none;
     blk = f.blocks[bi] else #outOfBounds -> def_blk;
     found' = loop ii {
-      initial .res: #none | #some(int) = #none;
+      initial .res: #none | #some(IrInst) = #none;
       while ii < blk.insts.len && res is #none;
       inst = blk.insts[ii] else #outOfBounds -> def_inst;
-      if inst.op == "iconst"
-        && inst.ty == #i64
-        && inst.results.len == 1
-        && (inst.results[0] else #outOfBounds -> -1) == reg {
-        res' = #some(inst.imm);
+      if inst.results.len == 1 && (inst.results[0] else #outOfBounds -> -1) == reg {
+        res' = #some(inst);
       };
     }.res;
   }.found
 }
 
+/// Finds an `i64` `iconst` immediate defining SSA register [reg] in [f], if present.
+find_ir_const_i64(f: IrFunc, reg: int) -> #none | #some(int) = match find_ir_def(f, reg) {
+  #none -> #none,
+  #some(inst) -> if inst.op == "iconst" && inst.ty == #i64 { #some(inst.imm) } else { #none },
+};
+
 /// Computes exact `(signed_magic_i64, shift)` for branchless Euclidean division by non-power-of-two `d >= 3`.
-compute_euclid_magic(d: int) -> #none | #some((int, int)) = if d < 3 || d > I64_MAX || bitAnd(d, d - 1) == 0 {
-  #none
-} else {
+compute_euclid_magic(d: int) -> #none | #some((int, int)) = if d < 3
+  || d > I64_BOUNDS[#max]
+  || bitAnd(d, d - 1) == 0 { #none } else {
   shift = loop {
     initial v = d;
     initial .s = 0;
@@ -73,9 +95,8 @@ compute_euclid_magic(d: int) -> #none | #some((int, int)) = if d < 3 || d > I64_
     v' = v div 2;
     s' = s + 1;
   }.s;
-  // Arbitrary-precision `Int` computes `ceil(2^(64 + shift) / d)` exactly, then wraps to signed `i64`.
   num = loop {
-    initial .acc = U64_MOD;
+    initial .acc = I64_BOUNDS[#u64Mod];
     initial k = 0;
     while k < shift;
     acc' = acc * 2;
@@ -83,9 +104,20 @@ compute_euclid_magic(d: int) -> #none | #some((int, int)) = if d < 3 || d > I64_
   }.acc
     + d
     - 1;
-  m_u = num div d;
-  m_s = if m_u >= I64_SIGN_BIT then m_u - U64_MOD else m_u;
-  #some((m_s, shift))
+  #some((u64_to_i64_bits(num div d), shift))
+};
+
+/// Computes Lemire's 2-instruction direct remainder multiplier `c = ceil(2^64 / d)` when `0 <= a <= a_hi` and
+/// non-power-of-two `d >= 3` satisfy exact overflow-free bounds (`a_hi * e < 2^64` and
+/// `(floor(a_hi / d) + 1) * e < c`, where `e = c * d - 2^64`).
+compute_lemire_fastmod(d: int, a_hi: int) -> #none | #some(int) = if d < 3
+  || a_hi < 0
+  || d > I64_BOUNDS[#max]
+  || bitAnd(d, d - 1) == 0 { #none } else {
+  two64 = I64_BOUNDS[#u64Mod];
+  c = (two64 + d - 1) div d;
+  e = c * d - two64;
+  if a_hi * e < two64 && (a_hi div d + 1) * e < c { #some(c) } else { #none }
 };
 
 /// Emits strength-reduced wrapping `i64` multiplication `x * c` (mirrors `emit_i64_mul_const`).
@@ -108,7 +140,7 @@ emit_i64_mul_const_ir(f: IrFunc, x: int, c: int) -> (IrFunc, int) = if c == 0 {
       },
     },
   }
-} else if c > I64_MIN {
+} else if c > I64_BOUNDS[#min] {
   ac = -c;
   match pow2_exp(ac) {
     #some(k) -> {
@@ -132,61 +164,87 @@ emit_i64_mul_const_ir(f: IrFunc, x: int, c: int) -> (IrFunc, int) = if c == 0 {
   }
 } else { ir_emit1(f, "imul_imm", #i64, [x], c, "") };
 
-/// Emits division-free Euclidean `a div d` for compile-time constant `d` (`d > 0`, `d <= -2` including
-/// `i64::MIN`, or `d == -1` when `i64::MIN / -1` is already guarded or elided).
-emit_const_euclid_div_ir(f: IrFunc, a: int, d: int) -> #none | #some((IrFunc, int)) = if d == 1 {
-  #some((f, a))
-} else if d == -1 { #some(ir_emit1(f, "ineg", #i64, [a], 0, "")) } else if d == -9223372036854775807 - 1 {
-  #some(ir_emit1(f, "ushr_imm", #i64, [a], 63, ""))
-} else if d <= -2 {
-  match emit_const_euclid_div_ir(f, a, -d) {
+/// Emits division-free Euclidean `a div d` for compile-time constant `d`, using unsigned `ushr_imm` for
+/// non-negative power-of-two divisors and eliding sign masks when [a_nonneg] is `true`.
+emit_const_euclid_div_nonneg_ir(f: IrFunc, a: int, d: int, a_nonneg: bool) -> #none
+  | #some((IrFunc, int)) = if d == 1 { #some((f, a)) } else if d == -1 {
+  #some(ir_emit1(f, "ineg", #i64, [a], 0, ""))
+} else if d == I64_BOUNDS[#min] { #some(ir_emit1(f, "ushr_imm", #i64, [a], 63, "")) } else if d <= -2 {
+  match emit_const_euclid_div_nonneg_ir(f, a, -d, a_nonneg) {
     #none -> #none,
     #some((f1, q_pos)) -> #some(ir_emit1(f1, "ineg", #i64, [q_pos], 0, "")),
   }
 } else if d < 2 { #none } else {
   match pow2_exp(d) {
-    #some(k) -> #some(ir_emit1(f, "sshr_imm", #i64, [a], k, "")),
+    #some(k) -> #some(ir_emit1(f, if a_nonneg { "ushr_imm" } else { "sshr_imm" }, #i64, [a], k, "")),
     #none -> match compute_euclid_magic(d) {
       #none -> #none,
       #some((m_s, shift)) -> {
         (f1, m_r) = ir_iconst(f, #i64, m_s);
-        (f2, mask) = ir_emit1(f1, "sshr_imm", #i64, [a], 63, "");
-        (f3, u) = ir_emit1(f2, "bxor", #i64, [a, mask], 0, "");
-        (f4, hi) = ir_emit1(f3, "umulhi", #i64, [u, m_r], 0, "");
-        (f5, uq) = ir_emit1(f4, "ushr_imm", #i64, [hi], shift, "");
-        #some(ir_emit1(f5, "bxor", #i64, [uq, mask], 0, ""))
+        if a_nonneg {
+          (f2, hi) = ir_emit1(f1, "umulhi", #i64, [a, m_r], 0, "");
+          #some(ir_emit1(f2, "ushr_imm", #i64, [hi], shift, ""))
+        } else {
+          (f2, mask) = ir_emit1(f1, "sshr_imm", #i64, [a], 63, "");
+          (f3, u) = ir_emit1(f2, "bxor", #i64, [a, mask], 0, "");
+          (f4, hi) = ir_emit1(f3, "umulhi", #i64, [u, m_r], 0, "");
+          (f5, uq) = ir_emit1(f4, "ushr_imm", #i64, [hi], shift, "");
+          #some(ir_emit1(f5, "bxor", #i64, [uq, mask], 0, ""))
+        }
       },
     },
   }
 };
 
-/// Emits division-free positive Euclidean `a mod d` for compile-time constant `d > 0`.
-emit_const_euclid_mod_ir(f: IrFunc, a: int, d: int) -> #none | #some((IrFunc, int)) = if d == 1 {
-  #some(ir_iconst(f, #i64, 0))
-} else if d < 2 { #none } else {
+/// Emits division-free Euclidean `a div d` for compile-time constant `d` (general signed dividend).
+emit_const_euclid_div_ir(f: IrFunc, a: int, d: int) -> #none
+  | #some((IrFunc, int)) = emit_const_euclid_div_nonneg_ir(f, a, d, false);
+
+/// Emits Lemire's 2-instruction `imul + umulhi` remainder `umulhi(a * c, d)` when bounds permit.
+emit_lemire_fastmod_ir(f: IrFunc, a: int, d: int, a_hi: int) -> #none
+  | #some((IrFunc, int)) = match compute_lemire_fastmod(d, a_hi) {
+  #none -> #none,
+  #some(c) -> {
+    (f1, c_r) = ir_iconst(f, #i64, u64_to_i64_bits(c));
+    (f2, d_r) = ir_iconst(f1, #i64, d);
+    (f3, lowbits) = ir_emit1(f2, "imul", #i64, [a, c_r], 0, "");
+    #some(ir_emit1(f3, "umulhi", #i64, [lowbits, d_r], 0, ""))
+  },
+};
+
+/// Emits division-free positive Euclidean `a mod d` for compile-time constant `d > 0`, using Lemire's
+/// 2-instruction `umulhi(a * c, d)` whenever domain bounds `[a_lo, a_hi]` allow.
+emit_const_euclid_mod_pos_ir(
+  f: IrFunc,
+  a: int,
+  d: int,
+  a_nonneg: bool,
+  a_lo: int,
+  a_hi: int,
+  has_bounds: bool,
+) -> #none | #some((IrFunc, int)) = if d == 1 { #some(ir_iconst(f, #i64, 0)) } else if d < 2 { #none } else {
   match pow2_exp(d) {
     #some(_) -> #some(ir_emit1(f, "band_imm", #i64, [a], d - 1, "")),
-    #none -> match emit_const_euclid_div_ir(f, a, d) {
-      #none -> #none,
-      #some((f1, q)) -> {
-        (f2, qd) = emit_i64_mul_const_ir(f1, q, d);
-        #some(ir_emit1(f2, "isub", #i64, [a, qd], 0, ""))
+    #none -> match if a_nonneg && has_bounds && a_lo >= 0 { emit_lemire_fastmod_ir(f, a, d, a_hi) } else {
+      #none
+    } {
+      #some(pair) -> #some(pair),
+      #none -> match emit_const_euclid_div_nonneg_ir(f, a, d, a_nonneg) {
+        #none -> #none,
+        #some((f1, q)) -> {
+          (f2, qd) = emit_i64_mul_const_ir(f1, q, d);
+          #some(ir_emit1(f2, "isub", #i64, [a, qd], 0, ""))
+        },
       },
     },
   }
 };
 
+/// Emits division-free positive Euclidean `a mod d` for compile-time constant `d > 0` (unbounded).
+emit_const_euclid_mod_ir(f: IrFunc, a: int, d: int) -> #none
+  | #some((IrFunc, int)) = emit_const_euclid_mod_pos_ir(f, a, d, false, 0, 0, false);
+
 /// Emits branchless inline Euclidean `i64` division (`sdiv` + shift-mask Euclidean adjustment).
-///
-/// Mirrors `crates/zed-codegen/src/ssa_prim_euclid.rs::emit_inline_euclid_div` 1-to-1.
-///
-/// ## Params
-/// - [f]: Function builder.
-/// - [a_reg]: Dividend `i64` register.
-/// - [b_reg]: Proven non-zero, non-overflowing divisor `i64` register.
-///
-/// ## Returns
-/// Pair `(updated_func, quotient_reg)`.
 emit_inline_euclid_div_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, int) {
   (f1, q) = ir_emit1(f, "sdiv", #i64, [a_reg, b_reg], 0, "");
   (f1b, qb) = ir_emit1(f1, "imul", #i64, [q, b_reg], 0, "");
@@ -199,16 +257,6 @@ emit_inline_euclid_div_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, int) {
 }
 
 /// Emits branchless inline positive Euclidean `i64` modulo (`srem` + shift-mask positive adjustment).
-///
-/// Mirrors `crates/zed-codegen/src/ssa_prim_euclid.rs::emit_inline_euclid_mod_pos` 1-to-1.
-///
-/// ## Params
-/// - [f]: Function builder.
-/// - [a_reg]: Dividend `i64` register.
-/// - [b_reg]: Proven positive divisor `i64` register (`b >= 1`).
-///
-/// ## Returns
-/// Pair `(updated_func, remainder_reg)`.
 emit_inline_euclid_mod_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, int) {
   (f1, r) = ir_emit1(f, "srem", #i64, [a_reg, b_reg], 0, "");
   (f2, r_mask) = ir_emit1(f1, "sshr_imm", #i64, [r], 63, "");
@@ -222,17 +270,227 @@ try_emit_bounded_const_div_mod_ir(f: IrFunc, op: #div | #mod, a: int, lo: int, h
   match op { #div -> #some(ir_iconst(f, #i64, 0)), #mod -> #some((f, a)) }
 };
 
-/// Classifies overflow-free `(Word, const i64)` / `(const i64, Word)` fast paths.
+/// Returns the negated source register if [reg] is defined by `ineg(s)` or `isub(0, s)`.
+local find_neg_operand(f: IrFunc, reg: int) -> #none | #some(int) = match find_ir_def(f, reg) {
+  #none -> #none,
+  #some(inst) -> if inst.op == "ineg" && inst.args.len == 1 {
+    #some(inst.args[0] else #outOfBounds -> -1)
+  } else if inst.op == "isub" && inst.args.len == 2 {
+    z = inst.args[0] else #outOfBounds -> -1;
+    s = inst.args[1] else #outOfBounds -> -1;
+    if find_ir_const_i64(f, z) == #some(0) { #some(s) } else { #none }
+  } else { #none },
+};
+
+/// Matches `av == band(xv, -xv)` or `av == band(-xv, xv)` for `ClearLowestSetBit`.
+local matches_and_neg(f: IrFunc, xv: int, av: int) -> bool = match find_ir_def(f, av) {
+  #none -> false,
+  #some(inst) -> if inst.op == "band" && inst.args.len == 2 {
+    b0 = inst.args[0] else #outOfBounds -> -1;
+    b1 = inst.args[1] else #outOfBounds -> -1;
+    b0 == xv && find_neg_operand(f, b1) == #some(xv) || b1 == xv && find_neg_operand(f, b0) == #some(xv)
+  } else { false },
+};
+
+/// Applies branch-free `bv_peephole` binary identities on unboxed `i64`: `x ^ (x & -x) -> x & (x - 1)`
+/// (`ClearLowestSetBit`), and `a +/- (-b) -> a -/+ b` (`elide_overflow`).
+try_emit_bv_peephole_ir(f: IrFunc, op: PrimOp, lhs_reg: int, rhs_reg: int, elide_overflow: bool) -> #none
+  | #some((IrFunc, int)) = match op {
+  #bitXor -> if matches_and_neg(f, lhs_reg, rhs_reg) {
+    (f1, xm1) = ir_emit1(f, "iadd_imm", #i64, [lhs_reg], -1, "");
+    #some(ir_emit1(f1, "band", #i64, [lhs_reg, xm1], 0, ""))
+  } else if matches_and_neg(f, rhs_reg, lhs_reg) {
+    (f1, xm1) = ir_emit1(f, "iadd_imm", #i64, [rhs_reg], -1, "");
+    #some(ir_emit1(f1, "band", #i64, [rhs_reg, xm1], 0, ""))
+  } else { #none },
+  #add -> if !elide_overflow { #none } else {
+    match find_neg_operand(f, rhs_reg) {
+      #none -> #none,
+      #some(b_src) -> #some(ir_emit1(f, "isub", #i64, [lhs_reg, b_src], 0, "")),
+    }
+  },
+  #sub -> if !elide_overflow { #none } else {
+    match find_neg_operand(f, rhs_reg) {
+      #none -> #none,
+      #some(b_src) -> #some(ir_emit1(f, "iadd", #i64, [lhs_reg, b_src], 0, "")),
+    }
+  },
+  _ -> #none,
+};
+
+/// Classifies overflow-free `(Word, const i64)` / `(const i64, Word)` fast paths (legacy subset).
 classify_word_const_op(op: #add | #sub | #mul | #div | #mod, c: int, word_is_lhs: bool) -> #none
   | #identity
   | #zero
   | #constDiv(int)
   | #constMod(int) = match op {
-  #add -> if c == 0 then #identity else #none,
-  #sub -> if c == 0 && word_is_lhs then #identity else #none,
+  #add -> if c == 0 { #identity } else { #none },
+  #sub -> if c == 0 && word_is_lhs { #identity } else { #none },
   #mul -> if c == 1 { #identity } else if c == 0 { #zero } else { #none },
   #div -> if !word_is_lhs { #none } else if c == 1 { #identity } else if c >= 2 || c <= -2 {
     #constDiv(c)
   } else { #none },
   #mod -> if !word_is_lhs { #none } else if c == 1 { #zero } else if c >= 2 { #constMod(c) } else { #none },
 };
+
+/// Full 15-case classification matching Rust `ssa_fast_div::classify_word_const`.
+classify_word_const_full(op: PrimOp, c: int, word_is_lhs: bool) -> #none
+  | #some((WordConstFast, int)) = match op {
+  #add -> if c == 0 { #some((#identity, 1)) } else { #none },
+  #sub -> if c == 0 && word_is_lhs { #some((#identity, 2)) } else { #none },
+  #mul -> if c == 1 { #some((#identity, 3)) } else if c == 0 { #some((#constVal(0), 3)) } else if c == -1 {
+    #some((#negChecked, 3))
+  } else { #none },
+  #div -> if !word_is_lhs { #none } else if c == 1 { #some((#identity, 4)) } else if c == -1 {
+    #some((#negChecked, 4))
+  } else if c >= 2 || c <= -2 { #some((#constDiv(c), 4)) } else { #none },
+  #mod -> if !word_is_lhs { #none } else if c == 1 { #some((#constVal(0), 5)) } else if c >= 2 {
+    #some((#constMod(c), 5))
+  } else { #none },
+  #bitAnd -> if c == 0 { #some((#constVal(0), 19)) } else if c == -1 { #some((#identity, 19)) } else {
+    #none
+  },
+  #bitOr -> if c == 0 { #some((#identity, 20)) } else if c == -1 { #some((#constVal(-1), 20)) } else {
+    #none
+  },
+  #bitXor -> if c == 0 { #some((#identity, 21)) } else { #none },
+  _ -> #none,
+};
+
+/// Overflow-free `tag::INT` fast path for `(Word, I64)`, `(I64, Word)`, and `(Word, Word)` with a constant
+/// operand, gated by `@cryptosafe` and `f32_flag == 0`, with cold `BigInt` fallback.
+try_emit_word_const_fast_ir(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  op: PrimOp,
+  sv0: SsaVal,
+  sv1: SsaVal,
+  out_repr: ValRepr,
+  f32_flag: int,
+  is_cryptosafe: bool,
+) -> #none | #some((IrFunc, SsaVal)) = if f32_flag != 0 || is_cryptosafe { #none } else {
+  matched = match (sv0, sv1) {
+    (#wordReg(wt, wp), #i64Reg(b)) -> match find_ir_const_i64(f, b) {
+      #none -> #none,
+      #some(c) -> #some((true, wt, wp, #none, b, c)),
+    },
+    (#i64Reg(a), #wordReg(wt, wp)) -> match find_ir_const_i64(f, a) {
+      #none -> #none,
+      #some(c) -> #some((false, wt, wp, #none, a, c)),
+    },
+    (#wordReg(wt, wp), #wordReg(tb, pb)) -> match find_ir_const_i64(f, pb) {
+      #some(c) -> #some((true, wt, wp, #some(tb), pb, c)),
+      #none -> match find_ir_const_i64(f, wp) {
+        #some(c) -> #some((false, tb, pb, #some(wt), wp, c)),
+        #none -> #none,
+      },
+    },
+    _ -> #none,
+  };
+  match matched {
+    #none -> #none,
+    #some((wl, wt, wp, ot, op_reg, c)) -> match classify_word_const_full(op, c, wl) {
+      #none -> #none,
+      #some((kind, opcode)) -> emit_word_const_body(
+        f,
+        ctx_reg,
+        atoms_reg,
+        wl,
+        wt,
+        wp,
+        ot,
+        op_reg,
+        kind,
+        opcode,
+        out_repr,
+      ),
+    },
+  }
+};
+
+/// Emits the fast/cold-slow diamond for [try_emit_word_const_fast_ir].
+local emit_word_const_body(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  word_is_lhs: bool,
+  wt: int,
+  wp: int,
+  other_t: #none | #some(int),
+  other_p: int,
+  kind: WordConstFast,
+  opcode: int,
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) {
+  (f1, fast_blk) = ir_create_block(f);
+  (f2, slow_blk) = ir_create_block(f1);
+  (f3, merge_blk) = ir_create_block(f2);
+  (f4, m_tag) = ir_append_block_param(f3, merge_blk, #i64);
+  (f5, m_pay) = ir_append_block_param(f4, merge_blk, #i64);
+  (f6, is_int) = ir_emit1(f5, "icmp_imm", #i8, [wt], tag_int(), "eq");
+  (f7, guard) = match kind {
+    #negChecked -> {
+      (fa, not_min) = ir_emit1(f6, "icmp_imm", #i8, [wp], i64_min(), "ne");
+      ir_emit1(fa, "band", #i8, [is_int, not_min], 0, "")
+    },
+    _ -> (f6, is_int),
+  };
+  f8 = emit0_clean(f7, "brif", #i8, [guard], fast_blk, "cold_slow");
+  f9 = seal_block_clean(ir_switch_to_block(f8, fast_blk), fast_blk);
+  fast_res = match kind {
+    #identity -> #some((f9, wp)),
+    #constVal(k) -> #some(ir_iconst(f9, #i64, k)),
+    #negChecked -> #some(ir_emit1(f9, "ineg", #i64, [wp], 0, "")),
+    #constDiv(d) -> emit_const_euclid_div_ir(f9, wp, d),
+    #constMod(d) -> emit_const_euclid_mod_ir(f9, wp, d),
+  };
+  match fast_res {
+    #none -> #none,
+    #some((f10, fast_p)) -> {
+      (f11, int_t) = ir_iconst(f10, #i64, tag_int());
+      f12 = emit0_clean(f11, "jump", #i64, [int_t, fast_p], merge_blk, "");
+      f13 = seal_block_clean(ir_switch_to_block(f12, slow_blk), slow_blk);
+      (f14, ot) = match other_t { #some(t) -> (f13, t), #none -> ir_iconst(f13, #i64, tag_int()) };
+      (at, ap, bt, bp) = if word_is_lhs { (wt, wp, ot, other_p) } else { (ot, other_p, wt, wp) };
+      (f15, op_r) = ir_iconst(f14, #i32, opcode);
+      (f16, rs) = ir_emit_inst(
+        f15,
+        "call",
+        #i64,
+        [ctx_reg, op_r, atoms_reg, at, ap, bt, bp],
+        0,
+        "zed_jit_prim_binary",
+        2,
+      );
+      f17 = emit0_clean(
+        f16,
+        "jump",
+        #i64,
+        [rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0],
+        merge_blk,
+        "",
+      );
+      f18 = seal_block_clean(ir_switch_to_block(f17, merge_blk), merge_blk);
+      #some(unbox_from_word_ir(f18, m_tag, m_pay, out_repr))
+    },
+  }
+}
+
+/// RC-clean zero-result instruction emitter (uses `rs.len` so the empty result array is dropped).
+local emit0_clean(f: IrFunc, op: Utf8String, ty: IrType, args: [int], imm: int, sym: Utf8String) -> IrFunc {
+  (f2, rs) = ir_emit_inst(f, op, ty, args, imm, sym, 0);
+  if rs.len >= 0 { f2 } else { f2 }
+}
+
+/// RC-clean block sealer avoiding inline struct-update argument leaks.
+local seal_block_clean(f: IrFunc, blk_id: int) -> IrFunc = if blk_id >= 0 && blk_id < f.blocks.len {
+  new_blks = loop i {
+    initial .acc: [IrBlock] = [];
+    while i < f.blocks.len;
+    b = f.blocks[i] else #outOfBounds -> ir_empty_block();
+    b2 = if i == blk_id { b with { sealed = true } } else { b };
+    acc' = acc.push(b2);
+  }.acc;
+  f with { blocks = new_blks }
+} else { f };

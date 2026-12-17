@@ -1,0 +1,378 @@
+//! Direct-to-SSA lowering for constant `ZUG1` text `GrammarSerialize`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_user_grammar/text_ser.rs
+//!
+//! Specializes `Token` rules (zero-alloc `SmallString` / `RopeLeaf` passthrough) and deterministic
+//! `StructPhrase` rules (literals + string field captures formatted into a 256-byte stack buffer with
+//! canonical word-boundary spacing, then materialized via `zed_jit_const_str`), falling back cleanly to
+//! `zed_rt_user_grammar_serialize` for `RopeConcat`, oversized outputs, or invalid shapes.
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_user_grammar.bin_parse.{emit0_clean, pack_words_clean, seal_block_clean};
+
+import codegen.ssa_user_grammar.plan.{RtGrammarProgram, TextSerPlan, TextSerStep, plan_text_serialize};
+
+import codegen.ssa_user_grammar.text_parse.{emit_retain_input_str};
+
+import rt.heap_tags.{obj_tag_record};
+
+import rt.word_atoms.{tag_heap_ptr};
+
+import zir.ir_ids.{ValueId};
+
+/// Total constant map for text serialization buffer capacity, record offsets, and ASCII bounds.
+local TEXT_SER_CONST = {
+  #bufCap -> 256,
+  #flatTagOff -> 8,
+  #flatLenOff -> 12,
+  #recKeyBase -> 24,
+  #recValTagBase -> 32,
+  #recValPayBase -> 40,
+  #recFieldStride -> 24,
+  #expectedArity -> 3,
+  #wordResults -> 2,
+  #asciiZero -> 48,
+  #asciiLowerA -> 97,
+  #asciiUnderscore -> 95,
+  #asciiSpace -> 32,
+  #asciiLowerMask -> 32,
+  #digitCount -> 10,
+  #alphaCount -> 26,
+};
+
+/// Emits a guard branch that jumps to [slow_blk] when [cond] is false.
+local guard_or_slow(f: IrFunc, cond: int, slow_blk: int) -> IrFunc {
+  (f1, next_blk) = ir_create_block(f);
+  f2 = emit0_clean(f1, "brif", #i8, [cond], next_blk, "cold_slow");
+  seal_block_clean(ir_switch_to_block(f2, next_blk), next_blk)
+}
+
+/// Emits specialized inline SSA for constant text `GrammarSerialize`, returning `#none` if the rule is not a
+/// deterministic `Token` or `StructPhrase` or arity differs from 3.
+try_emit_text_serialize(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  atoms_reg: int,
+  prog: RtGrammarProgram,
+  rule_idx: int,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = if inputs.len != TEXT_SER_CONST[#expectedArity] { #none } else {
+  match plan_text_serialize(prog, rule_idx) {
+    #none -> #none,
+    #some(#token) -> #some(emit_token_serialize(f, vmap, at, ctx_reg, inputs, out_repr)),
+    #some(#phrase(sorted_syms, steps)) -> #some(
+      emit_phrase_serialize(f, vmap, at, ctx_reg, atoms_reg, sorted_syms, steps, inputs, out_repr),
+    ),
+  }
+};
+
+/// Emits zero-alloc `Token` passthrough serialization with cold runtime fallback.
+local emit_token_serialize(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  in_sv = match func_val_map_get(vmap, inputs[2] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+  f0, sw0 = box_to_word_ir(f, in_sv);
+  st, sp = sw0;
+  (f1, view_rs) = ir_emit_inst(f0, "str_view", #i64, [st, sp], 0, "", 2);
+  data_ptr = view_rs[0] else #outOfBounds -> 0;
+  (f2, slow_blk) = ir_create_block(f1);
+  (f3, merge_blk) = ir_create_block(f2);
+  (f4, m_tag) = ir_append_block_param(f3, merge_blk, #i64);
+  (f5, m_pay) = ir_append_block_param(f4, merge_blk, #i64);
+  (f6, ok) = ir_emit1(f5, "icmp_imm", #i8, [data_ptr], 0, "ne");
+  f7 = guard_or_slow(f6, ok, slow_blk);
+  f8, rw0 = emit_retain_input_str(f7, ctx_reg, st, sp);
+  rt, rp = rw0;
+  f9 = emit0_clean(f8, "jump", #i64, [rt, rp], merge_blk, "");
+  finish_ser_merge(f9, vmap, at, ctx_reg, slow_blk, merge_blk, m_tag, m_pay, inputs, out_repr)
+}
+
+/// Emits deterministic `StructPhrase` serialization into a 256-byte stack buffer.
+local emit_phrase_serialize(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  atoms_reg: int,
+  sorted_syms: [int],
+  steps: [TextSerStep],
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  in_sv = match func_val_map_get(vmap, inputs[2] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+  f0, rw0 = box_to_word_ir(f, in_sv);
+  rt, rp = rw0;
+  (f1, slow_blk) = ir_create_block(f0);
+  (f2, merge_blk) = ir_create_block(f1);
+  (f3, m_tag) = ir_append_block_param(f2, merge_blk, #i64);
+  (f4, m_pay) = ir_append_block_param(f3, merge_blk, #i64);
+  (f5, fields) = emit_load_str_record_fields(f4, rt, rp, sorted_syms, slow_blk);
+  (f6, dst_base) = ir_emit1(f5, "stack_slot", #i64, [], TEXT_SER_CONST[#bufCap], "");
+  (f7, len0) = ir_iconst(f6, #i64, 0);
+  (f8, word0) = ir_iconst(f7, #i8, 0);
+  built = loop i {
+    initial .cur = f8;
+    initial .olen = len0;
+    initial .lw = word0;
+    while i < steps.len;
+    step = steps[i] else #outOfBounds -> #lit([]);
+    match step {
+      #lit(lit) -> {
+        (fa, nl, nlw) = emit_append_const_bytes(cur, dst_base, olen, lw, lit, slow_blk);
+        cur' = fa;
+        olen' = nl;
+        lw' = nlw;
+      },
+      #field(idx) -> {
+        (fptr, flen) = fields[idx] else #outOfBounds -> (0, 0);
+        (fa, nl, nlw) = emit_append_dyn_bytes(cur, dst_base, olen, lw, fptr, flen, slow_blk);
+        cur' = fa;
+        olen' = nl;
+        lw' = nlw;
+      },
+    }
+  };
+  (f9, rs) = ir_emit_inst(
+    built.cur,
+    "call",
+    #i64,
+    [ctx_reg, atoms_reg, dst_base, built.olen],
+    0,
+    "zed_jit_const_str",
+    TEXT_SER_CONST[#wordResults],
+  );
+  f10 = emit0_clean(
+    f9,
+    "jump",
+    #i64,
+    [rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0],
+    merge_blk,
+    "",
+  );
+  finish_ser_merge(f10, vmap, at, ctx_reg, slow_blk, merge_blk, m_tag, m_pay, inputs, out_repr)
+}
+
+/// Validates a `Record` against [sorted_syms] and extracts contiguous `(ptr, len)` string views.
+local emit_load_str_record_fields(f: IrFunc, rt: int, rp: int, sorted_syms: [int], slow_blk: int) -> (
+  IrFunc,
+  [(int, int)],
+) {
+  (f1, is_heap) = ir_emit1(f, "icmp_imm", #i8, [rt], tag_heap_ptr(), "eq");
+  f2 = guard_or_slow(f1, is_heap, slow_blk);
+  (f3, non_null) = ir_emit1(f2, "icmp_imm", #i8, [rp], 0, "ne");
+  f4 = guard_or_slow(f3, non_null, slow_blk);
+  (f5, otag) = ir_emit1(f4, "uload8", #i64, [rp], TEXT_SER_CONST[#flatTagOff], "");
+  (f6, is_rec) = ir_emit1(f5, "icmp_imm", #i8, [otag], obj_tag_record(), "eq");
+  f7 = guard_or_slow(f6, is_rec, slow_blk);
+  (f8, rlen) = ir_emit1(f7, "uload32", #i64, [rp], TEXT_SER_CONST[#flatLenOff], "");
+  (f9, len_ok) = ir_emit1(f8, "icmp_imm", #i8, [rlen], sorted_syms.len, "eq");
+  f10 = guard_or_slow(f9, len_ok, slow_blk);
+  res = loop i {
+    initial .cur = f10;
+    initial .out: [(int, int)] = [];
+    while i < sorted_syms.len;
+    sym = sorted_syms[i] else #outOfBounds -> 0;
+    stride = i * TEXT_SER_CONST[#recFieldStride];
+    (fa, k) = ir_emit1(cur, "uload32", #i64, [rp], TEXT_SER_CONST[#recKeyBase] + stride, "");
+    (fb, k_ok) = ir_emit1(fa, "icmp_imm", #i8, [k], sym, "eq");
+    fc = guard_or_slow(fb, k_ok, slow_blk);
+    (fd, vt) = ir_emit1(fc, "load", #i64, [rp], TEXT_SER_CONST[#recValTagBase] + stride, "");
+    (fe, vp) = ir_emit1(fd, "load", #i64, [rp], TEXT_SER_CONST[#recValPayBase] + stride, "");
+    (ff, vrs) = ir_emit_inst(fe, "str_view", #i64, [vt, vp], 0, "", 2);
+    dptr = vrs[0] else #outOfBounds -> 0;
+    dlen = vrs[1] else #outOfBounds -> 0;
+    (fg, ok) = ir_emit1(ff, "icmp_imm", #i8, [dptr], 0, "ne");
+    cur' = guard_or_slow(fg, ok, slow_blk);
+    out' = out.push((dptr, dlen));
+  };
+  (res.cur, res.out)
+}
+
+/// Returns `true` iff ASCII byte [b] is an alphanumeric or underscore word-boundary character.
+is_word_byte_const(b: int) -> bool = b >= 48 && b <= 57
+  || b >= 65 && b <= 90
+  || b >= 97 && b <= 122
+  || b == TEXT_SER_CONST[#asciiUnderscore];
+
+/// Emits branchless SSA predicate checking whether byte register [b] is a word byte.
+local emit_is_word_byte(f: IrFunc, b: int) -> (IrFunc, int) {
+  (f1, d0) = ir_emit1(f, "iadd_imm", #i64, [b], 0 - TEXT_SER_CONST[#asciiZero], "");
+  (f2, is_d) = ir_emit1(f1, "icmp_imm", #i8, [d0], TEXT_SER_CONST[#digitCount], "ult");
+  (f3, lower) = ir_emit1(f2, "bor_imm", #i64, [b], TEXT_SER_CONST[#asciiLowerMask], "");
+  (f4, a0) = ir_emit1(f3, "iadd_imm", #i64, [lower], 0 - TEXT_SER_CONST[#asciiLowerA], "");
+  (f5, is_a) = ir_emit1(f4, "icmp_imm", #i8, [a0], TEXT_SER_CONST[#alphaCount], "ult");
+  (f6, is_u) = ir_emit1(f5, "icmp_imm", #i8, [b], TEXT_SER_CONST[#asciiUnderscore], "eq");
+  (f7, da) = ir_emit1(f6, "bor", #i8, [is_d, is_a], 0, "");
+  ir_emit1(f7, "bor", #i8, [da, is_u], 0, "")
+}
+
+/// Appends constant literal [lit] into [dst_base] with canonical word-boundary spacing.
+local emit_append_const_bytes(
+  f: IrFunc,
+  dst_base: int,
+  out_len: int,
+  last_is_word: int,
+  lit: [int],
+  slow_blk: int,
+) -> (IrFunc, int, int) = if lit.len == 0 { (f, out_len, last_is_word) } else {
+  first_b = lit[0] else #outOfBounds -> 0;
+  (f1, ol1) = if is_word_byte_const(first_b) {
+    emit_maybe_space(f, dst_base, out_len, last_is_word, slow_blk)
+  } else { (f, out_len) };
+  (f2, next_len) = ir_emit1(f1, "iadd_imm", #i64, [ol1], lit.len, "");
+  (f3, fits) = ir_emit1(f2, "icmp_imm", #i8, [next_len], TEXT_SER_CONST[#bufCap], "ule");
+  f4 = guard_or_slow(f3, fits, slow_blk);
+  (f5, dst) = ir_emit1(f4, "iadd", #i64, [dst_base, ol1], 0, "");
+  f6 = loop i {
+    initial .cur = f5;
+    while i < lit.len;
+    (fa, bv) = ir_iconst(cur, #i8, lit[i] else #outOfBounds -> 0);
+    cur' = emit0_clean(fa, "store", #i8, [bv, dst], i, "");
+  }.cur;
+  last_b = lit[lit.len - 1] else #outOfBounds -> 0;
+  (f7, end_w) = ir_iconst(f6, #i8, if is_word_byte_const(last_b) { 1 } else { 0 });
+  (f7, next_len, end_w)
+};
+
+/// Appends dynamic string field `(src_ptr, src_len)` into [dst_base] with word-boundary spacing.
+local emit_append_dyn_bytes(
+  f: IrFunc,
+  dst_base: int,
+  out_len: int,
+  last_is_word: int,
+  src_ptr: int,
+  src_len: int,
+  slow_blk: int,
+) -> (IrFunc, int, int) {
+  (f1, nonempty) = ir_create_block(f);
+  (f2, done) = ir_create_block(f1);
+  (f3, d_len) = ir_append_block_param(f2, done, #i64);
+  (f4, d_word) = ir_append_block_param(f3, done, #i8);
+  (f5, is_empty) = ir_emit1(f4, "icmp_imm", #i8, [src_len], 0, "eq");
+  f6 = emit0_clean(f5, "brif", #i8, [is_empty, out_len, last_is_word], done, "nonempty");
+  f7 = seal_block_clean(ir_switch_to_block(f6, nonempty), nonempty);
+  (f8, first_b) = ir_emit1(f7, "uload8", #i64, [src_ptr], 0, "");
+  (f9, first_w) = emit_is_word_byte(f8, first_b);
+  (f10, need_sp) = ir_emit1(f9, "band", #i8, [last_is_word, first_w], 0, "");
+  (f11, len_sp) = emit_maybe_space(f10, dst_base, out_len, need_sp, slow_blk);
+  (f12, next_len) = ir_emit1(f11, "iadd", #i64, [len_sp, src_len], 0, "");
+  (f13, fits) = ir_emit1(f12, "icmp_imm", #i8, [next_len], TEXT_SER_CONST[#bufCap], "ule");
+  f14 = guard_or_slow(f13, fits, slow_blk);
+  f15 = emit_byte_copy_loop(f14, dst_base, len_sp, src_ptr, src_len);
+  (f16, last_idx) = ir_emit1(f15, "iadd_imm", #i64, [src_len], -1, "");
+  (f17, last_ptr) = ir_emit1(f16, "iadd", #i64, [src_ptr, last_idx], 0, "");
+  (f18, last_b) = ir_emit1(f17, "uload8", #i64, [last_ptr], 0, "");
+  (f19, end_w) = emit_is_word_byte(f18, last_b);
+  f20 = emit0_clean(f19, "jump", #i64, [next_len, end_w], done, "");
+  f21 = seal_block_clean(ir_switch_to_block(f20, done), done);
+  (f21, d_len, d_word)
+}
+
+/// Conditionally appends a single ASCII space byte when [cond] is non-zero.
+local emit_maybe_space(f: IrFunc, dst_base: int, out_len: int, cond: int, slow_blk: int) -> (IrFunc, int) {
+  (f1, put_sp) = ir_create_block(f);
+  (f2, done) = ir_create_block(f1);
+  (f3, d_len) = ir_append_block_param(f2, done, #i64);
+  f4 = emit0_clean(f3, "brif", #i8, [cond, out_len], put_sp, "skip_space");
+  f5 = seal_block_clean(ir_switch_to_block(f4, put_sp), put_sp);
+  (f6, next) = ir_emit1(f5, "iadd_imm", #i64, [out_len], 1, "");
+  (f7, fits) = ir_emit1(f6, "icmp_imm", #i8, [next], TEXT_SER_CONST[#bufCap], "ule");
+  f8 = guard_or_slow(f7, fits, slow_blk);
+  (f9, p) = ir_emit1(f8, "iadd", #i64, [dst_base, out_len], 0, "");
+  (f10, sp_b) = ir_iconst(f9, #i8, TEXT_SER_CONST[#asciiSpace]);
+  f11 = emit0_clean(f10, "store", #i8, [sp_b, p], 0, "");
+  f12 = emit0_clean(f11, "jump", #i64, [next], done, "");
+  f13 = seal_block_clean(ir_switch_to_block(f12, done), done);
+  (f13, d_len)
+}
+
+/// Emits a tight byte-copy loop copying [len] bytes from [src_ptr] to `dst_base + dst_off`.
+local emit_byte_copy_loop(f: IrFunc, dst_base: int, dst_off: int, src_ptr: int, len: int) -> IrFunc {
+  (f1, dst) = ir_emit1(f, "iadd", #i64, [dst_base, dst_off], 0, "");
+  (f2, zero) = ir_iconst(f1, #i64, 0);
+  (f3, hdr) = ir_create_block(f2);
+  (f4, idx) = ir_append_block_param(f3, hdr, #i64);
+  (f5, body) = ir_create_block(f4);
+  (f6, done) = ir_create_block(f5);
+  f7 = emit0_clean(f6, "jump", #i64, [zero], hdr, "");
+  f8 = ir_switch_to_block(f7, hdr);
+  (f9, has) = ir_emit1(f8, "icmp", #i8, [idx, len], 0, "ult");
+  f10 = emit0_clean(f9, "brif", #i8, [has], body, "copy_done");
+  f11 = seal_block_clean(ir_switch_to_block(f10, body), body);
+  (f12, sp) = ir_emit1(f11, "iadd", #i64, [src_ptr, idx], 0, "");
+  (f13, dp) = ir_emit1(f12, "iadd", #i64, [dst, idx], 0, "");
+  (f14, b) = ir_emit1(f13, "load", #i8, [sp], 0, "");
+  f15 = emit0_clean(f14, "store", #i8, [b, dp], 0, "");
+  (f16, next) = ir_emit1(f15, "iadd_imm", #i64, [idx], 1, "");
+  f17 = emit0_clean(f16, "jump", #i64, [next], hdr, "");
+  f18 = seal_block_clean(f17, hdr);
+  seal_block_clean(ir_switch_to_block(f18, done), done)
+}
+
+/// Completes the cold `zed_rt_user_grammar_serialize` fallback and unboxes at [merge_blk].
+local finish_ser_merge(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  slow_blk: int,
+  merge_blk: int,
+  m_tag: int,
+  m_pay: int,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  f1 = seal_block_clean(ir_switch_to_block(f, slow_blk), slow_blk);
+  arg_vals = loop i {
+    initial .acc: [SsaVal] = [];
+    while i < inputs.len;
+    sv = match func_val_map_get(vmap, inputs[i] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    acc' = acc.push(sv);
+  }.acc;
+  f2, pl = pack_words_clean(f1, arg_vals);
+  args_ptr, args_len = pl;
+  (f3, inv) = ir_iconst(f2, #i32, at.invalid);
+  (f4, alc) = ir_iconst(f3, #i32, at.alloc_failed);
+  (f5, r) = ir_emit_inst(
+    f4,
+    "call",
+    #i64,
+    [ctx_reg, inv, alc, args_ptr, args_len],
+    0,
+    "zed_rt_user_grammar_serialize",
+    TEXT_SER_CONST[#wordResults],
+  );
+  f6 = emit0_clean(
+    f5,
+    "jump",
+    #i64,
+    [r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0],
+    merge_blk,
+    "",
+  );
+  f7 = seal_block_clean(ir_switch_to_block(f6, merge_blk), merge_blk);
+  unbox_from_word_ir(f7, m_tag, m_pay, out_repr)
+}
