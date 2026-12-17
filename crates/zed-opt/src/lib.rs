@@ -71,12 +71,13 @@ mod inline_small_clone;
 mod inline_small_else;
 #[cfg(test)]
 mod inline_small_tests;
+mod inline_small_theta;
 /// Forward `O(V + E)` integer-interval `EdgeFact` tightening (`Wave O21`).
 pub mod int_interval_prop;
 pub mod sm_fuse;
 pub use inline_small::{
-    DEFAULT_MAX_GAMMA_PER_CALLEE, DEFAULT_MAX_INLINE_NODES, InlineSmallConfig, InlineSmallStats,
-    inline_small_helpers,
+    DEFAULT_MAX_GAMMA_PER_CALLEE, DEFAULT_MAX_INLINE_NODES, DEFAULT_MAX_THETA_PER_CALLEE,
+    InlineSmallConfig, InlineSmallStats, inline_small_helpers,
 };
 /// Tier-aware auto-vectorization and wrapper unroll/tiling planner over per-tier RVSDGs (`R9-04b`).
 pub mod intrinsic_vec;

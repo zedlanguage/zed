@@ -73,7 +73,7 @@ fn clone_single_node(
             let brs: Vec<RegionId> = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
             let new_brs: Vec<RegionId> = brs
                 .into_iter()
-                .map(|r| clone_sub_region(module, r, val_map))
+                .map(|r| clone_sub_region_pub(module, r, val_map))
                 .collect::<Option<_>>()?;
             let start = module.region_pool.len() as u32;
             module.region_pool.extend_from_slice(&new_brs);
@@ -86,6 +86,9 @@ fn clone_single_node(
             arms,
             default_arm,
         } => crate::inline_small_else::clone_else_handle(module, body, arms, default_arm, val_map)?,
+        NodeKind::Theta { body } => {
+            crate::inline_small_theta::clone_theta_node(module, body, val_map)?
+        }
         other => other,
     };
 
@@ -161,7 +164,7 @@ pub(crate) fn clone_region_nodes(
     Some((created, mapped_results))
 }
 
-fn clone_sub_region(
+pub(crate) fn clone_sub_region_pub(
     module: &mut ZirModule,
     src_br: RegionId,
     outer_map: &FastHashMap<ValueId, ValueId>,
@@ -462,7 +465,7 @@ mod tests {
         );
         assert_eq!(ks, vec![body, br]);
         assert!(clone_single_node(&mut m, NodeId(999), dst, &mut vm).is_none());
-        assert!(clone_sub_region(&mut m, r9, &vm).is_none());
+        assert!(clone_sub_region_pub(&mut m, r9, &vm).is_none());
         apply_subst_in_region_tree(&mut m, r9, &cyc);
         assert_eq!(collect_all_regions(&m, r9), vec![r9]);
         prune_dead_tuple_record_nodes(

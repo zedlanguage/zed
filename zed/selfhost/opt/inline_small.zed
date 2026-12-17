@@ -6,6 +6,8 @@
 //!
 //! Mirrors: crates/zed-opt/src/inline_small_else.rs
 //!
+//! Mirrors: crates/zed-opt/src/inline_small_theta.rs
+//!
 //! Mirrors: crates/zed-opt/src/inline_small_tests.rs
 //!
 //! Mirrors: crates/zed-opt/src/inline_restitute_guard.rs
@@ -14,6 +16,7 @@
 struct InlineSmallConfig {
   max_callee_nodes: int,
   max_gamma_nodes: int,
+  max_theta_nodes: int,
   max_module_growth: int,
   max_caller_growth: int,
   fold_projections: bool,
@@ -38,6 +41,8 @@ struct InlineFuncSummary {
   func_id: int,
   node_count: int,
   gamma_count: int,
+  theta_count: int,
+  has_nested_theta: bool,
   has_ports_or_loop: bool,
   is_special: bool,
   is_cryptosafe: bool,
@@ -50,12 +55,14 @@ struct InlineCallSite { caller_id: int, callee_id: int, in_theta: bool, tuple_ge
 /// Callee eligibility classification.
 type CalleeEligibility = #eligible(int) | #recursive | #impureOrSpecial | #tooLarge;
 
-/// Default configuration (`max_callee_nodes = 24`, `max_gamma_nodes = 1`, `max_caller_growth = 128`).
+/// Default configuration (`max_callee_nodes = 48`, `max_gamma_nodes = 4`, `max_theta_nodes = 1`,
+/// `max_caller_growth = 2048`).
 inline_small_default_config() -> InlineSmallConfig = InlineSmallConfig(
-  max_callee_nodes: 24,
-  max_gamma_nodes: 1,
+  max_callee_nodes: 48,
+  max_gamma_nodes: 4,
+  max_theta_nodes: 1,
   max_module_growth: 0,
-  max_caller_growth: 128,
+  max_caller_growth: 2048,
   fold_projections: true,
 );
 
@@ -77,40 +84,32 @@ local empty_func_summary(id: int) -> InlineFuncSummary = InlineFuncSummary(
   func_id: id,
   node_count: 0,
   gamma_count: 0,
+  theta_count: 0,
+  has_nested_theta: false,
   has_ports_or_loop: false,
   is_special: false,
   is_cryptosafe: false,
   callees: [],
 );
 
-local add_skip(st: InlineSmallStats, kind: int) -> InlineSmallStats = InlineSmallStats(
-  inlined_calls: st.inlined_calls,
-  inlined_in_theta: st.inlined_in_theta,
-  folded_tuple_gets: st.folded_tuple_gets,
-  folded_record_gets: st.folded_record_gets,
-  dce_removed: st.dce_removed,
-  skipped_recursive: st.skipped_recursive + (if kind == 0 then 1 else 0),
-  skipped_cryptosafe: st.skipped_cryptosafe + (if kind == 1 then 1 else 0),
-  skipped_impure_or_ports: st.skipped_impure_or_ports + (if kind == 2 then 1 else 0),
-  skipped_too_large: st.skipped_too_large + (if kind == 3 then 1 else 0),
-  skipped_budget: st.skipped_budget + (if kind == 4 then 1 else 0),
-);
+local add_skip(st: InlineSmallStats, kind: int) -> InlineSmallStats = st with {
+  skipped_recursive = st.skipped_recursive + (if kind == 0 then 1 else 0),
+  skipped_cryptosafe = st.skipped_cryptosafe + (if kind == 1 then 1 else 0),
+  skipped_impure_or_ports = st.skipped_impure_or_ports + (if kind == 2 then 1 else 0),
+  skipped_too_large = st.skipped_too_large + (if kind == 3 then 1 else 0),
+  skipped_budget = st.skipped_budget + (if kind == 4 then 1 else 0),
+};
 
 local add_inlined(st: InlineSmallStats, site: InlineCallSite, fold: bool) -> InlineSmallStats {
   fg_t = if fold then site.tuple_gets else 0;
   fg_r = if fold then site.record_gets else 0;
-  InlineSmallStats(
-    inlined_calls: st.inlined_calls + 1,
-    inlined_in_theta: st.inlined_in_theta + (if site.in_theta then 1 else 0),
-    folded_tuple_gets: st.folded_tuple_gets + fg_t,
-    folded_record_gets: st.folded_record_gets + fg_r,
-    dce_removed: st.dce_removed + fg_t + fg_r,
-    skipped_recursive: st.skipped_recursive,
-    skipped_cryptosafe: st.skipped_cryptosafe,
-    skipped_impure_or_ports: st.skipped_impure_or_ports,
-    skipped_too_large: st.skipped_too_large,
-    skipped_budget: st.skipped_budget,
-  )
+  st with {
+    inlined_calls = st.inlined_calls + 1,
+    inlined_in_theta = st.inlined_in_theta + (if site.in_theta then 1 else 0),
+    folded_tuple_gets = st.folded_tuple_gets + fg_t,
+    folded_record_gets = st.folded_record_gets + fg_r,
+    dce_removed = st.dce_removed + fg_t + fg_r,
+  }
 }
 
 /// Checks whether `target` is reachable from `start` in the directed call graph (detecting cycles).
@@ -167,7 +166,10 @@ inline_classify_callee(
   cfg: InlineSmallConfig,
 ) -> CalleeEligibility {
   if is_recursive then #recursive else if f.is_special
-    || f.has_ports_or_loop then #impureOrSpecial else if f.node_count > cfg.max_callee_nodes
+    || f.has_ports_or_loop
+    || f.has_nested_theta then #impureOrSpecial else if f.theta_count
+    > cfg.max_theta_nodes then if cfg.max_theta_nodes
+    == 0 then #impureOrSpecial else #tooLarge else if f.node_count > cfg.max_callee_nodes
     || f.gamma_count > cfg.max_gamma_nodes then #tooLarge else #eligible(f.node_count)
 }
 
@@ -301,15 +303,7 @@ local apply_foreign_check_fixture(funcs: [InlineFuncSummary], sites: [InlineCall
   [InlineFuncSummary],
   [InlineCallSite],
 ) {
-  f4 = InlineFuncSummary(
-    func_id: 4,
-    node_count: 1,
-    gamma_count: 0,
-    has_ports_or_loop: false,
-    is_special: false,
-    is_cryptosafe: false,
-    callees: [],
-  );
+  f4 = empty_func_summary(4) with { node_count = 1 };
   e_ids: [int] = [];
   e_pairs: [(int, int)] = [];
   mask = inline_build_special_func_mask(
@@ -441,42 +435,10 @@ local check_restitute_guard_branches(funcs: [InlineFuncSummary], cfg: InlineSmal
 inline_small_self_check() -> int {
   cfg = inline_small_default_config();
   funcs = [
-    InlineFuncSummary(
-      func_id: 0,
-      node_count: 6,
-      gamma_count: 0,
-      has_ports_or_loop: false,
-      is_special: false,
-      is_cryptosafe: false,
-      callees: [],
-    ),
-    InlineFuncSummary(
-      func_id: 1,
-      node_count: 10,
-      gamma_count: 0,
-      has_ports_or_loop: true,
-      is_special: false,
-      is_cryptosafe: false,
-      callees: [0, 2, 3],
-    ),
-    InlineFuncSummary(
-      func_id: 2,
-      node_count: 5,
-      gamma_count: 0,
-      has_ports_or_loop: false,
-      is_special: false,
-      is_cryptosafe: true,
-      callees: [],
-    ),
-    InlineFuncSummary(
-      func_id: 3,
-      node_count: 4,
-      gamma_count: 0,
-      has_ports_or_loop: false,
-      is_special: false,
-      is_cryptosafe: false,
-      callees: [3],
-    ),
+    empty_func_summary(0) with { node_count = 6, theta_count = 1 },
+    empty_func_summary(1) with { node_count = 10, has_ports_or_loop = true, callees = [0, 2, 3] },
+    empty_func_summary(2) with { node_count = 5, is_cryptosafe = true },
+    empty_func_summary(3) with { node_count = 4, callees = [3] },
   ];
   sites = [
     InlineCallSite(caller_id: 1, callee_id: 0, in_theta: true, tuple_gets: 2, record_gets: 0),
@@ -495,5 +457,25 @@ inline_small_self_check() -> int {
     && st.skipped_impure_or_ports == 1
     && else_some.len == 3
     && else_none.len == 2
-    && check_restitute_guard_branches(masked_funcs, cfg) then 0 else 1
+    && check_restitute_guard_branches(masked_funcs, cfg)
+    && inline_classify_callee(
+      empty_func_summary(0) with { node_count = 8, theta_count = 1 },
+      false,
+      cfg,
+    ) is #eligible
+    && inline_classify_callee(
+      empty_func_summary(0) with { node_count = 8, theta_count = 1 },
+      false,
+      cfg with { max_theta_nodes = 0 },
+    ) is #impureOrSpecial
+    && inline_classify_callee(
+      empty_func_summary(0) with { node_count = 8, theta_count = 2 },
+      false,
+      cfg,
+    ) is #tooLarge
+    && inline_classify_callee(
+      empty_func_summary(0) with { node_count = 8, theta_count = 1, has_nested_theta = true },
+      false,
+      cfg,
+    ) is #impureOrSpecial then 0 else 1
 }

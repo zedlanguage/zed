@@ -16,10 +16,13 @@ use crate::inline_small_clone::{
 };
 
 /// Default maximum total ZIR node count for an inlinable small pure helper.
-pub const DEFAULT_MAX_INLINE_NODES: usize = 24;
+pub const DEFAULT_MAX_INLINE_NODES: usize = 48;
 
 /// Default maximum `Gamma` branch nodes permitted inside an inlinable helper.
-pub const DEFAULT_MAX_GAMMA_PER_CALLEE: usize = 1;
+pub const DEFAULT_MAX_GAMMA_PER_CALLEE: usize = 4;
+
+/// Default maximum non-nested `Theta` loop nodes permitted inside an inlinable helper.
+pub const DEFAULT_MAX_THETA_PER_CALLEE: usize = 1;
 
 /// Configuration bounds for [`inline_small_helpers`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +31,8 @@ pub struct InlineSmallConfig {
     pub max_callee_nodes: usize,
     /// Maximum `Gamma` nodes allowed in a single inlinable callee.
     pub max_gamma_nodes: usize,
+    /// Maximum non-nested (`depth <= 1`) `Theta` loop nodes allowed in an inlinable callee.
+    pub max_theta_nodes: usize,
     /// Maximum net added nodes across the entire module (`0` = auto `max(256, 2 * V)`).
     pub max_module_growth: usize,
     /// Maximum net added nodes for any single caller function.
@@ -41,8 +46,9 @@ impl Default for InlineSmallConfig {
         Self {
             max_callee_nodes: DEFAULT_MAX_INLINE_NODES,
             max_gamma_nodes: DEFAULT_MAX_GAMMA_PER_CALLEE,
+            max_theta_nodes: DEFAULT_MAX_THETA_PER_CALLEE,
             max_module_growth: 0,
-            max_caller_growth: 512,
+            max_caller_growth: 2048,
             fold_projections: true,
         }
     }
@@ -74,7 +80,7 @@ pub struct InlineSmallStats {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CalleeEligibility {
+pub(crate) enum CalleeEligibility {
     Eligible(usize, bool),
     Recursive,
     ImpureOrSpecial,
@@ -90,7 +96,7 @@ struct InlineEnv<'a> {
     module_growth: usize,
 }
 
-pub(crate) fn compute_recursive_funcs(module: &ZirModule) -> Vec<bool> {
+fn build_call_graph(module: &ZirModule) -> (Vec<Vec<usize>>, Vec<bool>) {
     let n = module.funcs.len();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut has_self = vec![false; n];
@@ -119,6 +125,11 @@ pub(crate) fn compute_recursive_funcs(module: &ZirModule) -> Vec<bool> {
             }
         }
     }
+    (adj, has_self)
+}
+
+pub(crate) fn compute_recursive_funcs(module: &ZirModule) -> Vec<bool> {
+    let (adj, has_self) = build_call_graph(module);
     tarjan_recursive_mask(&adj, &has_self)
 }
 
@@ -182,74 +193,6 @@ fn tarjan_recursive_mask(adj: &[Vec<usize>], has_self: &[bool]) -> Vec<bool> {
         }
     }
     recursive
-}
-
-fn classify_callee(
-    module: &ZirModule,
-    fid: FuncId,
-    is_recursive: bool,
-    is_special: bool,
-    cfg: &InlineSmallConfig,
-) -> CalleeEligibility {
-    if is_recursive {
-        return CalleeEligibility::Recursive;
-    }
-    if is_special {
-        return CalleeEligibility::ImpureOrSpecial;
-    }
-    let Some(fdef) = module.funcs.get(fid) else {
-        return CalleeEligibility::ImpureOrSpecial;
-    };
-    let mut work = vec![fdef.body];
-    let (mut node_count, mut gamma_count, mut has_direct_calls) = (0usize, 0usize, false);
-    while let Some(rid) = work.pop() {
-        if let Some(reg) = module.regions.get(rid) {
-            for &nid in &reg.nodes {
-                let Some(node) = module.nodes.get(nid) else {
-                    continue;
-                };
-                node_count += 1;
-                match node.kind {
-                    NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. } => {}
-                    NodeKind::Apply {
-                        target: ApplyTarget::Direct(_),
-                    } => has_direct_calls = true,
-                    NodeKind::Gamma { .. } => {
-                        gamma_count += 1;
-                        push_child_regions(module, node.kind, &mut work);
-                    }
-                    NodeKind::ElseHandle {
-                        body,
-                        arms,
-                        default_arm,
-                    } => {
-                        gamma_count += 1;
-                        crate::inline_small_else::push_else_handle_regions(
-                            module,
-                            body,
-                            arms,
-                            default_arm,
-                            &mut work,
-                        );
-                    }
-                    NodeKind::Lambda { .. }
-                    | NodeKind::Apply {
-                        target: ApplyTarget::Indirect,
-                    }
-                    | NodeKind::ParBool { .. }
-                    | NodeKind::ParFork { .. }
-                    | NodeKind::DagSchedule { .. }
-                    | NodeKind::Theta { .. }
-                    | NodeKind::PortCall { .. }
-                    | NodeKind::Return => return CalleeEligibility::ImpureOrSpecial,
-                }
-            }
-        }
-    }
-    if node_count > cfg.max_callee_nodes || gamma_count > cfg.max_gamma_nodes {
-        return CalleeEligibility::TooLarge;
-    }
-    CalleeEligibility::Eligible(node_count, has_direct_calls)
 }
 
 fn collect_func_regions_with_theta(module: &ZirModule, body: RegionId) -> Vec<(RegionId, bool)> {
@@ -422,7 +365,9 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
     if func_count == 0 {
         return stats;
     }
-    let recursive = compute_recursive_funcs(module);
+    let (adj, has_self) = build_call_graph(module);
+    let recursive = tarjan_recursive_mask(&adj, &has_self);
+    let bottom_up = crate::inline_small_theta::compute_bottom_up_order(&adj);
     let special = crate::inline_small_else::build_special_func_mask(module);
     let mut cryptosafe = vec![false; func_count];
     for &fid in &module.cryptosafe_funcs {
@@ -431,7 +376,15 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
         }
     }
     let eligibility = (0..func_count)
-        .map(|i| classify_callee(module, FuncId(i as u32), recursive[i], special[i], cfg))
+        .map(|i| {
+            crate::inline_small_theta::classify_callee_theta_aware(
+                module,
+                FuncId(i as u32),
+                recursive[i],
+                special[i],
+                cfg,
+            )
+        })
         .collect();
     let module_budget = match cfg.max_module_growth {
         0 => module.nodes.len().saturating_mul(2).max(256),
@@ -445,37 +398,49 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
         module_budget,
         module_growth: 0,
     };
+    let mut caller_growths = vec![0usize; func_count];
 
-    for caller_idx in 0..func_count {
-        let fid = FuncId(caller_idx as u32);
-        let Some(caller_body) = module.funcs.get(fid).map(|f| f.body) else {
-            continue;
-        };
-        let (mut caller_growth, mut caller_changed) = (0usize, false);
-        for (rid, in_theta) in collect_func_regions_with_theta(module, caller_body) {
-            caller_changed |= inline_calls_in_region(
-                module,
-                caller_idx,
-                rid,
-                in_theta,
-                &mut env,
-                &mut caller_growth,
-                &mut stats,
-            );
-        }
-        if caller_changed {
-            if cfg.fold_projections {
-                fold_projections_and_dce_in_func(module, caller_body, &mut stats);
-            }
-            let (rec, sp) = (env.recursive[caller_idx], special[caller_idx]);
-            let prev_c = matches!(
-                env.eligibility[caller_idx],
-                CalleeEligibility::Eligible(_, true)
-            );
-            env.eligibility[caller_idx] = match classify_callee(module, fid, rec, sp, cfg) {
-                CalleeEligibility::Eligible(n, c) => CalleeEligibility::Eligible(n, c || prev_c),
-                other => other,
+    for _pass in 0..2 {
+        let before_inlined = stats.inlined_calls;
+        for &caller_idx in &bottom_up {
+            let fid = FuncId(caller_idx as u32);
+            let Some(caller_body) = module.funcs.get(fid).map(|f| f.body) else {
+                continue;
             };
+            let mut caller_changed = false;
+            for (rid, in_theta) in collect_func_regions_with_theta(module, caller_body) {
+                caller_changed |= inline_calls_in_region(
+                    module,
+                    caller_idx,
+                    rid,
+                    in_theta,
+                    &mut env,
+                    &mut caller_growths[caller_idx],
+                    &mut stats,
+                );
+            }
+            if caller_changed {
+                if cfg.fold_projections {
+                    fold_projections_and_dce_in_func(module, caller_body, &mut stats);
+                }
+                let (rec, sp) = (env.recursive[caller_idx], special[caller_idx]);
+                let prev_c = matches!(
+                    env.eligibility[caller_idx],
+                    CalleeEligibility::Eligible(_, true)
+                );
+                env.eligibility[caller_idx] =
+                    match crate::inline_small_theta::classify_callee_theta_aware(
+                        module, fid, rec, sp, cfg,
+                    ) {
+                        CalleeEligibility::Eligible(n, c) => {
+                            CalleeEligibility::Eligible(n, c || prev_c)
+                        }
+                        other => other,
+                    };
+            }
+        }
+        if stats.inlined_calls == before_inlined || env.module_growth >= env.module_budget {
+            break;
         }
     }
     if stats.inlined_calls > 0 || stats.dce_removed > 0 {

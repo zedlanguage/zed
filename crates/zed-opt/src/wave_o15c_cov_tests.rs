@@ -316,6 +316,7 @@ fn inline_small_guards_special_recursive_crypto_and_budgets() -> Res {
     let mut m_mod_cap = m.clone();
 
     let cfg_caller = InlineSmallConfig {
+        max_gamma_nodes: 1,
         max_module_growth: 6,
         max_caller_growth: 2,
         fold_projections: false,

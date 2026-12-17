@@ -439,7 +439,10 @@ fn inline_small_and_leaf_inline_passthrough_wrapper_and_preserve_restitution()
     b.set_entry(f_c2);
 
     let mut zir = b.finish();
-    let cfg = InlineSmallConfig::default();
+    let cfg = InlineSmallConfig {
+        max_gamma_nodes: 1,
+        ..InlineSmallConfig::default()
+    };
     assert_eq!(inline_small_helpers(&mut zir, &cfg).inlined_calls, 2);
     assert_eq!(inline_small_leaf_calls(&mut zir).calls_inlined, 1);
     validate_module(&zir)?;
