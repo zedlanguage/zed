@@ -219,7 +219,7 @@ pub fn discover_zed_files(root: &Path) -> Result<Vec<PathBuf>, DriverError> {
 /// a directory tree with per-file failure isolation, fail-closed AST equality
 /// verification, and atomic sibling temp-file replacement.
 pub fn format_path(path: &Path, check: bool) -> Result<FormatTreeReport, DriverError> {
-    format_path_inner(path, check, format_source_verified, false)
+    format_path_inner(path, check, &format_source_verified, false)
 }
 
 /// Like [`format_path`], using a caller-supplied formatting closure while still
@@ -232,18 +232,15 @@ pub fn format_path_with<F>(
 where
     F: Fn(&str, &str) -> Result<FormatOutput, DriverError>,
 {
-    format_path_inner(path, check, formatter, true)
+    format_path_inner(path, check, &formatter, true)
 }
 
-fn format_path_inner<F>(
+fn format_path_inner(
     path: &Path,
     check: bool,
-    formatter: F,
+    formatter: &dyn Fn(&str, &str) -> Result<FormatOutput, DriverError>,
     enforce_post_ast_check: bool,
-) -> Result<FormatTreeReport, DriverError>
-where
-    F: Fn(&str, &str) -> Result<FormatOutput, DriverError>,
-{
+) -> Result<FormatTreeReport, DriverError> {
     let targets = discover_zed_files(path)?;
     let mut report = FormatTreeReport {
         files: Vec::with_capacity(targets.len()),
@@ -251,7 +248,7 @@ where
     };
 
     for file in targets {
-        let status = format_one_file(&file, check, &formatter, enforce_post_ast_check);
+        let status = format_one_file(&file, check, formatter, enforce_post_ast_check);
         match &status {
             FormatFileStatus::Formatted => report.formatted += 1,
             FormatFileStatus::Unchanged => report.unchanged += 1,
@@ -263,15 +260,12 @@ where
     Ok(report)
 }
 
-fn format_one_file<F>(
+fn format_one_file(
     file: &Path,
     check: bool,
-    formatter: &F,
+    formatter: &dyn Fn(&str, &str) -> Result<FormatOutput, DriverError>,
     enforce_post_ast_check: bool,
-) -> FormatFileStatus
-where
-    F: Fn(&str, &str) -> Result<FormatOutput, DriverError>,
-{
+) -> FormatFileStatus {
     let source = match crate::workspace_fs::read_to_string_nofollow(file) {
         Ok(text) => text,
         Err(err) => return FormatFileStatus::Failed(format!("failed to read file: {err}")),

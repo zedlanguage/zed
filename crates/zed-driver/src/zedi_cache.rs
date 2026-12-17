@@ -140,13 +140,10 @@ pub struct ZediCacheStats {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LruSlot {
-    bytes: u64,
-    tick: u64,
-}
+struct LruSlot(u64, u64);
 
 /// Pure deterministic bounded-LRU index shared in lockstep with `zed/selfhost/driver/zedi_cache.zed`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ZediLruIndex {
     max_bytes: u64,
     max_entries: usize,
@@ -162,10 +159,7 @@ impl ZediLruIndex {
         Self {
             max_bytes,
             max_entries,
-            tick: 0,
-            total_bytes: 0,
-            slots: FxHashMap::default(),
-            order: BTreeSet::new(),
+            ..Self::default()
         }
     }
 
@@ -179,12 +173,12 @@ impl ZediLruIndex {
         let Some(slot) = self.slots.get_mut(&key) else {
             return false;
         };
-        if slot.tick == self.tick {
+        if slot.1 == self.tick {
             return true;
         }
-        let old_tick = slot.tick;
+        let old_tick = slot.1;
         self.tick = self.tick.saturating_add(1);
-        slot.tick = self.tick;
+        slot.1 = self.tick;
         self.order.remove(&(old_tick, key));
         self.order.insert((self.tick, key));
         true
@@ -193,9 +187,9 @@ impl ZediLruIndex {
     /// Removes `key` from the index, returning its byte size if present.
     pub fn remove(&mut self, key: &Digest) -> Option<u64> {
         let s = self.slots.remove(key)?;
-        self.order.remove(&(s.tick, *key));
-        self.total_bytes = self.total_bytes.saturating_sub(s.bytes);
-        Some(s.bytes)
+        self.order.remove(&(s.1, *key));
+        self.total_bytes = self.total_bytes.saturating_sub(s.0);
+        Some(s.0)
     }
 
     /// Inserts/updates `key` with `bytes`, evicting LRU entries to enforce caps.
@@ -205,13 +199,7 @@ impl ZediLruIndex {
             return vec![(key, bytes)];
         }
         self.tick = self.tick.saturating_add(1);
-        self.slots.insert(
-            key,
-            LruSlot {
-                bytes,
-                tick: self.tick,
-            },
-        );
+        self.slots.insert(key, LruSlot(bytes, self.tick));
         self.order.insert((self.tick, key));
         self.total_bytes = self.total_bytes.saturating_add(bytes);
 
@@ -222,8 +210,8 @@ impl ZediLruIndex {
             };
             self.order.remove(&(oldest_tick, oldest_key));
             if let Some(slot) = self.slots.remove(&oldest_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(slot.bytes);
-                evicted.push((oldest_key, slot.bytes));
+                self.total_bytes = self.total_bytes.saturating_sub(slot.0);
+                evicted.push((oldest_key, slot.0));
             }
         }
         evicted
@@ -234,8 +222,7 @@ impl ZediLruIndex {
         ZediCacheStats {
             entry_count: self.slots.len(),
             total_bytes: self.total_bytes,
-            evicted_entries: 0,
-            evicted_bytes: 0,
+            ..ZediCacheStats::default()
         }
     }
 }
@@ -255,7 +242,7 @@ impl ZediDiskCache {
         let mut index = ZediLruIndex::new(config.max_bytes, config.max_entries);
         if !config.no_cache {
             fs::create_dir_all(&store_dir)?;
-            let mut existing: Vec<(Digest, u64)> = Vec::new();
+            let mut existing = Vec::new();
             for entry in fs::read_dir(&store_dir)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -271,9 +258,10 @@ impl ZediDiskCache {
             }
             existing.sort_by_key(|a| a.0);
             for (key, len) in existing {
-                for (evicted_key, _) in index.insert_and_evict(key, len) {
-                    let _ = fs::remove_file(entry_path(&store_dir, evicted_key));
-                }
+                index
+                    .insert_and_evict(key, len)
+                    .into_iter()
+                    .for_each(|(ek, _)| _ = fs::remove_file(entry_path(&store_dir, ek)));
             }
         }
         Ok(Self {
@@ -287,7 +275,6 @@ impl ZediDiskCache {
     pub fn config(&self) -> &ZediCacheConfig {
         &self.config
     }
-
     /// Returns current cache occupancy statistics.
     pub fn stats(&self) -> ZediCacheStats {
         self.index.stats()
@@ -433,15 +420,33 @@ impl ZediWorkspaceCutoff {
         Self::default()
     }
 
-    /// Registers a compiled unit summary and records reverse dependency edges.
-    pub fn register_unit(&mut self, summary: ZediSummary) {
-        let unit = summary.unit_path.clone();
-        for dep in &summary.deps {
+    fn sync_reverse_deps(
+        &mut self,
+        unit: &str,
+        prev: Option<&ZediSummary>,
+        deps: &[ZediDepDigest],
+    ) {
+        for dep in prev.into_iter().flat_map(|old| &old.deps) {
+            if let Some(revs) = self.dependents.get_mut(&dep.unit) {
+                revs.remove(unit);
+                if revs.is_empty() {
+                    self.dependents.remove(&dep.unit);
+                }
+            }
+        }
+        for dep in deps {
             self.dependents
                 .entry(dep.unit.clone())
                 .or_default()
-                .insert(unit.clone());
+                .insert(unit.to_owned());
         }
+    }
+
+    /// Registers a compiled unit summary and synchronizes reverse dependency edges.
+    pub fn register_unit(&mut self, summary: ZediSummary) {
+        let unit = summary.unit_path.clone();
+        let prev = self.summaries.get(&unit).cloned();
+        self.sync_reverse_deps(&unit, prev.as_ref(), &summary.deps);
         self.summaries.insert(unit, summary);
     }
 
@@ -452,11 +457,27 @@ impl ZediWorkspaceCutoff {
 
     /// Applies updated unit inputs and computes the minimal incremental rebuild cone.
     pub fn apply_edits(&mut self, edits: &[ZediUnitInput]) -> ZediRebuildPlan {
-        let (mut plan, mut frontier, mut visited) = (
+        let (mut plan, mut frontier, mut visited, mut changed) = (
             ZediRebuildPlan::default(),
             VecDeque::new(),
             FxHashSet::default(),
+            Vec::new(),
         );
+        for input in edits {
+            let next = build_zedi_summary(input);
+            let prev = self.summaries.insert(input.unit_path.clone(), next.clone());
+            self.sync_reverse_deps(&input.unit_path, prev.as_ref(), &next.deps);
+            plan.recompiled_units.push(input.unit_path.clone());
+            visited.insert(input.unit_path.clone());
+            if prev
+                .as_ref()
+                .is_some_and(|p| interface_cutoff_unchanged(p, &next))
+            {
+                plan.cutoff_units.push(input.unit_path.clone());
+            } else {
+                changed.push(input.unit_path.clone());
+            }
+        }
         let push_revs = |u: &str, vis: &mut FxHashSet<String>, q: &mut VecDeque<String>| {
             for d in self.dependents.get(u).into_iter().flatten() {
                 if vis.insert(d.clone()) {
@@ -464,21 +485,8 @@ impl ZediWorkspaceCutoff {
                 }
             }
         };
-
-        for input in edits {
-            let next = build_zedi_summary(input);
-            let unchanged = self
-                .summaries
-                .get(&input.unit_path)
-                .is_some_and(|prev| interface_cutoff_unchanged(prev, &next));
-            plan.recompiled_units.push(input.unit_path.clone());
-            visited.insert(input.unit_path.clone());
-            if unchanged {
-                plan.cutoff_units.push(input.unit_path.clone());
-            } else {
-                push_revs(&input.unit_path, &mut visited, &mut frontier);
-            }
-            self.summaries.insert(input.unit_path.clone(), next);
+        for u in &changed {
+            push_revs(u, &mut visited, &mut frontier);
         }
         while let Some(unit) = frontier.pop_front() {
             plan.invalidated_dependents.push(unit.clone());

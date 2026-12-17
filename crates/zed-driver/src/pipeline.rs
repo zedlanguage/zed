@@ -411,15 +411,14 @@ mod opt_default_tests {
     use crate::MiddleEndLevel;
 
     #[test]
-    fn run_and_compile_configs_default_to_max_opt_and_honor_opt_off()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn run_and_compile_configs_default_to_max_opt_and_honor_opt_off() {
         let comp = CompileConfig::default();
         assert_eq!(comp.middle_end, MiddleEndLevel::Release);
         let run = RunConfig::default();
         assert_eq!(run.opt_level, OptLevel::Speed);
         assert!(run.enable_proof_opts);
-        let unit = compile_source("ump8_def", "main() -> int = 1 + 2;", comp)?;
-        let out_max = run_jit(&unit, &run, None)?;
+        let unit = compile_source("ump8_def", "main() -> int = 1 + 2;", comp).expect("compile");
+        let out_max = run_jit(&unit, &run, None).expect("run max");
         assert_eq!(out_max.canonical, "int:3");
         let off_comp = CompileConfig {
             middle_end: MiddleEndLevel::Off,
@@ -430,9 +429,9 @@ mod opt_default_tests {
             enable_proof_opts: false,
             ..RunConfig::default()
         };
-        let unit_off = compile_source("ump8_off", "main() -> int = 1 + 2;", off_comp)?;
-        let out_off = run_jit(&unit_off, &off_run, None)?;
+        let unit_off =
+            compile_source("ump8_off", "main() -> int = 1 + 2;", off_comp).expect("compile off");
+        let out_off = run_jit(&unit_off, &off_run, None).expect("run off");
         assert_eq!(out_off.canonical, out_max.canonical);
-        Ok(())
     }
 }

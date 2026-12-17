@@ -180,3 +180,149 @@ fn public_tier_api_paths() {
         assert!(rep.is_ok());
     }
 }
+
+#[test]
+fn slice_d_cov_final_closure_batch_d() -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = std::env::temp_dir().join(format!("zed_slice_d_d_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+
+    // 1. pin_workflow: non-existent path exercises canonicalize unwrap_or_else closure.
+    let missing_entry = tmp.join("no_such_dir/main.zed");
+    assert!(crate::pin_workflow::pin_workspace(&missing_entry, false, false).is_err());
+
+    // 2. agent_edit: parse_param_spec + write + atomic_write_file failure in ro dir.
+    let (pn, pt) = crate::agent_edit::parse_param_spec("y: int")?;
+    assert_eq!((pn.as_str(), pt.as_str()), ("y", "int"));
+    let ro_dir = tmp.join("ro_edit");
+    fs::create_dir_all(&ro_dir)?;
+    let real_f = ro_dir.join("real.zed");
+    let real_src = "f(x: int) -> int = x;\nmain() -> int = f(1);\n";
+    fs::write(&real_f, real_src)?;
+    let opts = crate::agent_edit::EditOptions {
+        expect_hash: crate::agent_json::hash_source_hex(real_src),
+        op: crate::agent_edit::EditOp::AddParam {
+            func: "f".into(),
+            param_name: "y".into(),
+            param_type: "int".into(),
+            default_expr: "0".into(),
+        },
+        dry_run: false,
+        force: false,
+    };
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555))?;
+    assert!(crate::agent_edit::edit_file(&real_f, &opts).is_err());
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755))?;
+    let _ = crate::agent_edit::edit_file(&real_f, &opts)?;
+
+    // 3. format_tree: non-regular dir, invalid UTF-8, nonexistent path, unreadable dir.
+    assert!(crate::format_tree::read_to_string_nofollow(&tmp).is_err());
+    let bad_utf8 = tmp.join("bad_utf8.zed");
+    fs::write(&bad_utf8, [0xffu8, 0xfe])?;
+    assert!(crate::format_tree::read_to_string_nofollow(&bad_utf8).is_err());
+    assert!(crate::format_tree::format_path(&tmp.join("does_not_exist"), true).is_err());
+    let ft_dir = tmp.join("ft_cases");
+    fs::create_dir_all(&ft_dir)?;
+    let ft_clean = ft_dir.join("clean.zed");
+    fs::write(&ft_clean, "f(x: int) -> int = x + 1;\n")?;
+    let ft_messy = ft_dir.join("messy.zed");
+    fs::write(&ft_messy, "f(x:int)->int=x+1;\n")?;
+    let _ = crate::format_tree::format_path(&ft_clean, true)?;
+    let _ = crate::format_tree::format_path(&ft_clean, false)?;
+    let _ = crate::format_tree::format_path(&ft_messy, true)?;
+    fs::set_permissions(&ft_dir, fs::Permissions::from_mode(0o555))?;
+    let _ = crate::format_tree::format_path(&ft_messy, false)?;
+    fs::set_permissions(&ft_dir, fs::Permissions::from_mode(0o755))?;
+    let ft_unrd = ft_dir.join("unrd.zed");
+    fs::write(&ft_unrd, "f(x: int) -> int = x;\n")?;
+    fs::set_permissions(&ft_unrd, fs::Permissions::from_mode(0o000))?;
+    let _ = crate::format_tree::format_path(&ft_unrd, true)?;
+    fs::set_permissions(&ft_unrd, fs::Permissions::from_mode(0o644))?;
+    let no_read = tmp.join("no_read_dir");
+    fs::create_dir_all(&no_read)?;
+    fs::set_permissions(&no_read, fs::Permissions::from_mode(0o000))?;
+    assert!(crate::format_tree::discover_zed_files(&no_read).is_err());
+    fs::set_permissions(&no_read, fs::Permissions::from_mode(0o755))?;
+
+    // 4. workspace_atomic: ENOTDIR parent, unreadable dest in batch, rename onto dir.
+    let reg_f = tmp.join("reg_file");
+    fs::write(&reg_f, b"x")?;
+    assert!(crate::workspace_atomic::atomic_write_file(&reg_f.join("sub/f.txt"), b"hi").is_err());
+    let unrd = tmp.join("unrd.txt");
+    let dst2 = tmp.join("dst2.txt");
+    fs::write(&unrd, b"orig")?;
+    fs::set_permissions(&unrd, fs::Permissions::from_mode(0o000))?;
+    assert!(crate::workspace_atomic::atomic_write_batch(&[(&unrd, b"a"), (&dst2, b"b")]).is_err());
+    fs::set_permissions(&unrd, fs::Permissions::from_mode(0o644))?;
+    let ro_wa = tmp.join("ro_wa");
+    fs::create_dir_all(&ro_wa)?;
+    let ro_f = ro_wa.join("f.txt");
+    fs::write(&ro_f, b"old")?;
+    fs::set_permissions(&ro_wa, fs::Permissions::from_mode(0o555))?;
+    assert!(
+        crate::workspace_atomic::atomic_write_batch(&[(&ro_f, b"new"), (&dst2, b"b")]).is_err()
+    );
+    fs::set_permissions(&ro_wa, fs::Permissions::from_mode(0o755))?;
+    assert!(crate::workspace_atomic::atomic_write_file(&tmp, b"dir_rename_err").is_err());
+
+    // 5. zedi_cache: put keys then replace with directory (IoError) & oversized file (FrameTooLarge).
+    let zdir = tmp.join("zcache");
+    let cfg = crate::zedi_cache::ZediCacheConfig {
+        root: zdir,
+        no_cache: false,
+        max_bytes: 1024 * 1024,
+        max_entries: 64,
+    };
+    let mut cache = crate::zedi_cache::ZediDiskCache::open(cfg.clone())?;
+    let summary = crate::zedi_codec::ZediSummary {
+        unit_path: "u".into(),
+        abi_tag: "v1".into(),
+        interface_hash: zed_hash::Digest::from_bytes([3u8; 32]),
+        body_hash: zed_hash::Digest::from_bytes([4u8; 32]),
+        deps: vec![],
+        s0_payload: b"ok".to_vec(),
+        integrity_tag: zed_hash::Digest::ZERO,
+    };
+    let k_dir = zed_hash::Digest::from_bytes([1u8; 32]);
+    let k_big = zed_hash::Digest::from_bytes([2u8; 32]);
+    cache.put(k_dir, &summary)?;
+    cache.put(k_big, &summary)?;
+    let p_dir = cache.path_for(k_dir);
+    fs::remove_file(&p_dir)?;
+    fs::create_dir_all(&p_dir)?;
+    assert!(matches!(
+        cache.get(k_dir),
+        crate::zedi_cache::ZediCacheLookup::Miss(_)
+    ));
+    let p_big = cache.path_for(k_big);
+    let big_f = fs::OpenOptions::new().write(true).open(&p_big)?;
+    big_f.set_len(crate::zedi_codec::ZEDI_MAX_FRAME_BYTES as u64 + 1)?;
+    drop(big_f);
+    assert!(matches!(
+        cache.get(k_big),
+        crate::zedi_cache::ZediCacheLookup::Miss(_)
+    ));
+    let k_ren = zed_hash::Digest::from_bytes([9u8; 32]);
+    let p_ren = cache.path_for(k_ren);
+    fs::create_dir_all(&p_ren)?;
+    assert!(cache.put(k_ren, &summary).is_err());
+    let _ = fs::remove_dir_all(&p_ren);
+    let store_d = p_dir.parent().unwrap().to_path_buf();
+    fs::set_permissions(&store_d, fs::Permissions::from_mode(0o555))?;
+    assert!(cache.put(k_ren, &summary).is_err());
+    fs::set_permissions(&store_d, fs::Permissions::from_mode(0o000))?;
+    assert!(crate::zedi_cache::ZediDiskCache::open(cfg.clone()).is_err());
+    fs::set_permissions(&store_d, fs::Permissions::from_mode(0o755))?;
+    assert!(
+        crate::zedi_cache::ZediDiskCache::open(crate::zedi_cache::ZediCacheConfig {
+            root: reg_f.join("sub"),
+            ..cfg
+        })
+        .is_err()
+    );
+    let _ = fs::remove_dir_all(&p_dir);
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

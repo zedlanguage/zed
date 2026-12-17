@@ -494,5 +494,6 @@ mod tests {
         assert_eq!(preserved_baks.len(), 1, "baks={preserved_baks:?}");
         assert_eq!(fs::read_to_string(&preserved_baks[0]).unwrap(), "final_a\n");
         fs::remove_file(&preserved_baks[0]).unwrap();
+        assert_eq!(temp_parent_dir(Path::new("/")), Path::new("."));
     }
 }

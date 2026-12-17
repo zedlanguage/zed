@@ -140,15 +140,14 @@ pub fn alpha_normalize_signature(sig: &str) -> String {
     let Some(open) = compact.find('(') else {
         return compact;
     };
-    let Some(rel_close) = compact[open + 1..].find(')') else {
+    let Some(close) = find_matching_paren(&compact, open) else {
         return compact;
     };
-    let close = open + 1 + rel_close;
     let params = &compact[open + 1..close];
     let mut out = String::with_capacity(compact.len());
     out.push_str(&compact[..=open]);
     if !params.is_empty() {
-        for (idx, raw) in params.split(',').enumerate() {
+        for (idx, raw) in split_top_level_params(params).into_iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
@@ -165,6 +164,41 @@ pub fn alpha_normalize_signature(sig: &str) -> String {
     }
     out.push_str(&compact[close..]);
     out
+}
+
+fn find_matching_paren(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s[open..].char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (ch == ')').then_some(open + idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_params(params: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (idx, ch) in params.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&params[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&params[start..]);
+    parts
 }
 
 /// Computes the canonical α-normalized public `interface_hash` for a unit.

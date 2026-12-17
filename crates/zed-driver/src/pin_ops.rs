@@ -176,7 +176,7 @@ pub(crate) fn find_hash_literal_span(
     import_slice: &str,
     base_offset: usize,
 ) -> Option<(usize, usize)> {
-    let at_pos = import_slice.rfind('@')?;
+    let at_pos = import_slice.rfind("@hash")?;
     let tail = &import_slice[at_pos..];
     let q1_rel = tail.find('"')?;
     let after_q1 = &tail[q1_rel + 1..];

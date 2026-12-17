@@ -303,3 +303,107 @@ main() -> f64 {
     ad_unit.staged.elaborated = None;
     assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner, None).is_ok());
 }
+
+#[test]
+fn ad_lower_symbolic_variants_and_valid_revolve() {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+
+    // Valid Revolve schedule passes simulation invariant.
+    let mut ok_rev = make_site(FuncId(0), FuncId(0), ZirAdKind::Vjp);
+    ok_rev.checkpoints = Some(3);
+    ok_rev.steps = Some(5);
+    assert!(verify_revolve_schedules(&[ok_rev]).is_ok());
+
+    // Build a simple polynomial primal `f(x) = x + x` and target stub `dst(x) = x`.
+    let build_mod = |interner: &mut Interner| {
+        let mut b = ModuleBuilder::new();
+        let f64_ty = EdgeFact::typed(ZirType::F64);
+        let (primal_fid, p_rid, ps) = b
+            .begin_function(
+                interner.intern("poly"),
+                &[ParamSpec::new(f64_ty.clone())],
+                false,
+                sp,
+            )
+            .expect("primal");
+        let (_, sum) = b
+            .emit_prim(p_rid, PrimOp::Add, &[ps[0], ps[0]], f64_ty.clone(), sp)
+            .expect("add");
+        b.set_region_results(p_rid, &[sum]).expect("res");
+        let (dst_fid, d_rid, dps) = b
+            .begin_function(interner.intern("dst"), &[ParamSpec::new(f64_ty)], false, sp)
+            .expect("dst");
+        b.set_region_results(d_rid, &[dps[0]]).expect("dst res");
+        (b.finish(), primal_fid, dst_fid)
+    };
+
+    for (ad_kind, sym_kind) in [
+        (ZirAdKind::SymIntegral, SymSiteKind::Integral),
+        (ZirAdKind::SymNnf, SymSiteKind::Nnf),
+        (ZirAdKind::SymAnf, SymSiteKind::Anf),
+        (ZirAdKind::SymDnf, SymSiteKind::Dnf),
+        (ZirAdKind::SymCnf, SymSiteKind::Cnf),
+        (ZirAdKind::SymCollect, SymSiteKind::Collect),
+    ] {
+        let (mut m, primal_fid, dst_fid) = build_mod(&mut interner);
+        let math = JvpMathCatalog::from_module(&m, &interner);
+        let mut helper_sym = 2000u32;
+        let _ = lower_symbolic_site(
+            &mut m,
+            make_site(dst_fid, primal_fid, ad_kind),
+            sym_kind,
+            &math,
+            None,
+            &mut helper_sym,
+        );
+    }
+}
+
+#[test]
+fn ad_lower_symbolic_bool_and_poly_success_paths() {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let build_bool_mod = |interner: &mut Interner| {
+        let mut b = ModuleBuilder::new();
+        let bty = EdgeFact::typed(ZirType::Bool);
+        let (primal_fid, p_rid, ps) = b
+            .begin_function(
+                interner.intern("bfn"),
+                &[ParamSpec::new(bty.clone())],
+                false,
+                sp,
+            )
+            .expect("primal");
+        let (_, not_x) = b
+            .emit_prim(p_rid, PrimOp::Not, &[ps[0]], bty.clone(), sp)
+            .expect("not");
+        b.set_region_results(p_rid, &[not_x]).expect("res");
+        let (dst_fid, d_rid, dps) = b
+            .begin_function(interner.intern("bdst"), &[ParamSpec::new(bty)], false, sp)
+            .expect("dst");
+        b.set_region_results(d_rid, &[dps[0]]).expect("dst res");
+        (b.finish(), primal_fid, dst_fid)
+    };
+    for (ad_kind, sym_kind) in [
+        (ZirAdKind::SymNnf, SymSiteKind::Nnf),
+        (ZirAdKind::SymAnf, SymSiteKind::Anf),
+        (ZirAdKind::SymDnf, SymSiteKind::Dnf),
+        (ZirAdKind::SymCnf, SymSiteKind::Cnf),
+    ] {
+        let (mut m, primal_fid, dst_fid) = build_bool_mod(&mut interner);
+        let math = JvpMathCatalog::from_module(&m, &interner);
+        let mut helper_sym = 3000u32;
+        assert!(
+            lower_symbolic_site(
+                &mut m,
+                make_site(dst_fid, primal_fid, ad_kind),
+                sym_kind,
+                &math,
+                None,
+                &mut helper_sym,
+            )
+            .is_ok()
+        );
+    }
+}
