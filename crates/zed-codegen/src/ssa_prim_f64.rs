@@ -248,7 +248,9 @@ pub(crate) fn try_emit_boxed_f64_fast<M: Module>(
     let callee =
         crate::rt_symbols_slim::select_binary_prim_callee(&fl.mctx.rt, fl.mctx.zir, op, inputs);
     if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Div) {
-        return emit_boxed_f64_arith(fl, op, callee, args, out_repr);
+        let needs_canon =
+            crate::ssa_prim_boxed_f64::f64_prim_needs_canonical_nan(fl.mctx.zir, op, inputs);
+        return emit_boxed_f64_arith(fl, op, callee, args, out_repr, needs_canon);
     }
     let cc = float_cmp_cc(op)?;
     emit_boxed_f64_cmp(fl, op, callee, cc, args, out_repr)
@@ -260,6 +262,7 @@ fn emit_boxed_f64_arith<M: Module>(
     callee: cranelift_module::FuncId,
     args: BoxedF64Args,
     out_repr: ValRepr,
+    needs_canon: bool,
 ) -> Option<SsaVal> {
     let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
     let tag_ok = args.emit_tag_ok(fl);
@@ -276,7 +279,7 @@ fn emit_boxed_f64_arith<M: Module>(
         PrimOp::Mul => fl.builder.ins().fmul(fa, fb),
         _ => fl.builder.ins().fdiv(fa, fb),
     };
-    jump_f64_val(fl, merge_blk, want_f64, raw, true);
+    jump_f64_val(fl, merge_blk, want_f64, raw, needs_canon);
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
@@ -385,7 +388,9 @@ pub(crate) fn try_emit_boxed_f64_unary_fast<M: Module>(
     } else {
         fl.builder.ins().fabs(fa)
     };
-    jump_f64_val(fl, merge_blk, want_f64, res, true);
+    let needs_canon =
+        crate::ssa_prim_boxed_f64::f64_prim_needs_canonical_nan(fl.mctx.zir, op, inputs);
+    jump_f64_val(fl, merge_blk, want_f64, res, needs_canon);
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);

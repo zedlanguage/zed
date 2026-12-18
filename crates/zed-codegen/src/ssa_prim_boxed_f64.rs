@@ -16,7 +16,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_rt::tag;
-use zed_zir::{PrimOp, ValueId};
+use zed_zir::{ApplyTarget, IntrinsicId, NodeKind, PrimOp, Region, ValueId, ZirModule};
 
 #[derive(Clone, Copy)]
 enum BoxedF64Args {
@@ -116,7 +116,8 @@ pub(crate) fn try_emit_boxed_f64_fast<M: Module>(
     let callee =
         crate::rt_symbols_slim::select_binary_prim_callee(&fl.mctx.rt, fl.mctx.zir, op, inputs);
     if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Div) {
-        return emit_boxed_f64_arith(fl, op, callee, args, out_repr);
+        let needs_canon = f64_prim_needs_canonical_nan(fl.mctx.zir, op, inputs);
+        return emit_boxed_f64_arith(fl, op, callee, args, out_repr, needs_canon);
     }
     let cc = f64_cmp_cc(op)?;
     emit_boxed_f64_cmp(fl, op, callee, cc, args, out_repr)
@@ -161,6 +162,7 @@ fn emit_boxed_f64_arith<M: Module>(
     callee: cranelift_module::FuncId,
     args: BoxedF64Args,
     out_repr: ValRepr,
+    needs_canon: bool,
 ) -> Option<SsaVal> {
     let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
     let tag_ok = args.emit_tag_ok(fl);
@@ -190,11 +192,15 @@ fn emit_boxed_f64_arith<M: Module>(
         fl.builder.ins().jump(merge_blk, &[BlockArg::Value(res)]);
     } else {
         let f64_tag = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
-        let canon = canonicalize_f64_ssa(&mut fl.builder, res);
+        let out_f = if needs_canon {
+            canonicalize_f64_ssa(&mut fl.builder, res)
+        } else {
+            res
+        };
         let bits = fl
             .builder
             .ins()
-            .bitcast(types::I64, MachMemFlags::new(), canon);
+            .bitcast(types::I64, MachMemFlags::new(), out_f);
         fl.builder.ins().jump(
             merge_blk,
             &[BlockArg::Value(f64_tag), BlockArg::Value(bits)],
@@ -335,4 +341,144 @@ pub(crate) fn try_fast_bool_binop<M: Module>(
         _ => return None,
     };
     Some(SsaVal::Bool(bdr.ins().icmp(cc, a, b)))
+}
+
+/// Returns `true` when the `BoxedWord` `tag::F64` output of `Prim(op, inputs)`
+/// may reach a NaN-payload-observing boundary (region exit, return, call, container
+/// store, `toBits`, `copysign`, or unknown consumer) and therefore requires
+/// [`canonicalize_f64_ssa`]. Returns `false` when every consumer is strictly
+/// IEEE-754 NaN-payload-invariant (`Add`/`Sub`/`Mul`/`Div`/`Neg`/`Abs`/comparisons
+/// and pure IEEE-754 math intrinsics).
+pub(crate) fn f64_prim_needs_canonical_nan(
+    zir: &ZirModule,
+    op: PrimOp,
+    inputs: &[ValueId],
+) -> bool {
+    let Some(rid) = inputs
+        .first()
+        .and_then(|&v| zir.values.get(v))
+        .map(|d| d.region)
+    else {
+        return true;
+    };
+    let Some(region) = zir.regions.get(rid) else {
+        return true;
+    };
+    let mut matched = false;
+    for &nid in &region.nodes {
+        let Some(node) = zir.nodes.get(nid) else {
+            continue;
+        };
+        if node.kind != NodeKind::Prim(op) || zir.node_inputs(nid) != Some(inputs) {
+            continue;
+        }
+        matched = true;
+        let Some(&out_vid) = zir.node_outputs(nid).and_then(|o| o.first()) else {
+            return true;
+        };
+        if f64_val_needs_canonical_nan(zir, region, out_vid, 0) {
+            return true;
+        }
+    }
+    !matched
+}
+
+fn is_nan_payload_invariant_prim(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::Add
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Div
+            | PrimOp::Neg
+            | PrimOp::Abs
+            | PrimOp::Eq
+            | PrimOp::Ne
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+    )
+}
+
+fn is_nan_payload_invariant_intrinsic(id: IntrinsicId) -> bool {
+    matches!(
+        id,
+        IntrinsicId::MathSqrt
+            | IntrinsicId::MathFma
+            | IntrinsicId::MathAbs
+            | IntrinsicId::MathFloor
+            | IntrinsicId::MathCeil
+            | IntrinsicId::MathTrunc
+            | IntrinsicId::MathRoundEven
+            | IntrinsicId::MathMinIeee
+            | IntrinsicId::MathMaxIeee
+    )
+}
+
+fn f64_val_needs_canonical_nan(zir: &ZirModule, region: &Region, vid: ValueId, depth: u8) -> bool {
+    if depth >= 4 || region.results.contains(&vid) {
+        return true;
+    }
+    for &nid in &region.nodes {
+        let Some(n_in) = zir.node_inputs(nid) else {
+            continue;
+        };
+        if !n_in.contains(&vid) {
+            continue;
+        }
+        let Some(node) = zir.nodes.get(nid) else {
+            return true;
+        };
+        match node.kind {
+            NodeKind::Prim(cop) if is_nan_payload_invariant_prim(cop) => {}
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(fid),
+            } if zir
+                .intrinsic_of(fid)
+                .is_some_and(is_nan_payload_invariant_intrinsic) => {}
+            NodeKind::Gamma { branches } => {
+                let Some(brs) = zir.gamma_branches(branches) else {
+                    return true;
+                };
+                for (pos, &in_v) in n_in.iter().enumerate() {
+                    if in_v != vid {
+                        continue;
+                    }
+                    if pos == 0 {
+                        return true;
+                    }
+                    for &br_id in brs {
+                        let Some(br) = zir.regions.get(br_id) else {
+                            return true;
+                        };
+                        let Some(&p_vid) = br.params.get(pos - 1) else {
+                            return true;
+                        };
+                        if f64_val_needs_canonical_nan(zir, br, p_vid, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            NodeKind::Theta { body } => {
+                let Some(br) = zir.regions.get(body) else {
+                    return true;
+                };
+                for (pos, &in_v) in n_in.iter().enumerate() {
+                    if in_v != vid {
+                        continue;
+                    }
+                    let Some(&p_vid) = br.params.get(pos) else {
+                        return true;
+                    };
+                    if f64_val_needs_canonical_nan(zir, br, p_vid, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
 }

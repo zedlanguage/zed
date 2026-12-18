@@ -3,7 +3,8 @@
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, InstBuilder, MachMemFlags, Signature, Type, Value, types,
+    AbiParam, Block, BlockArg, DataFlowGraph, InstBuilder, InstructionData, MachMemFlags, Opcode,
+    Signature, Type, Value, ValueDef, types,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
@@ -209,9 +210,66 @@ pub fn box_to_word(builder: &mut FunctionBuilder<'_>, val: SsaVal) -> (Value, Va
     }
 }
 
+fn is_float_known_canonical(dfg: &DataFlowGraph, v: Value, is_f64: bool, depth: u8) -> bool {
+    let ValueDef::Result(inst, 0) = dfg.value_def(v) else {
+        return false;
+    };
+    if depth >= 4 {
+        return false;
+    }
+    match dfg.insts[inst] {
+        InstructionData::UnaryIeee64 {
+            opcode: Opcode::F64const,
+            imm,
+        } if is_f64 => !f64::from_bits(imm.bits()).is_nan() || imm.bits() == CANON_NAN_BITS,
+        InstructionData::UnaryIeee32 {
+            opcode: Opcode::F32const,
+            imm,
+        } if !is_f64 => !f32::from_bits(imm.bits()).is_nan() || imm.bits() == CANON_F32_NAN_BITS,
+        InstructionData::Unary {
+            opcode: Opcode::FcvtFromSint | Opcode::FcvtFromUint,
+            ..
+        } => true,
+        InstructionData::Ternary {
+            opcode: Opcode::Select,
+            args: [c, t, f],
+        } => {
+            let idemp = if let (ValueDef::Result(ti, 0), ValueDef::Result(ci, 0)) =
+                (dfg.value_def(t), dfg.value_def(c))
+            {
+                let ck = match dfg.insts[ti] {
+                    InstructionData::UnaryIeee64 {
+                        opcode: Opcode::F64const,
+                        imm,
+                    } => is_f64 && imm.bits() == CANON_NAN_BITS,
+                    InstructionData::UnaryIeee32 {
+                        opcode: Opcode::F32const,
+                        imm,
+                    } => !is_f64 && imm.bits() == CANON_F32_NAN_BITS,
+                    _ => false,
+                };
+                ck && matches!(
+                    dfg.insts[ci],
+                    InstructionData::FloatCompare { opcode: Opcode::Fcmp, cond: FloatCC::Unordered, args: [x, y] }
+                        if x == f && y == f
+                )
+            } else {
+                false
+            };
+            idemp
+                || (is_float_known_canonical(dfg, t, is_f64, depth + 1)
+                    && is_float_known_canonical(dfg, f, is_f64, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// Canonicalizes an `F32` SSA register so any NaN bit pattern becomes [`CANON_F32_NAN_BITS`].
 #[must_use]
 pub fn canonicalize_f32_ssa(builder: &mut FunctionBuilder<'_>, f: Value) -> Value {
+    if is_float_known_canonical(&builder.func.dfg, f, false, 0) {
+        return f;
+    }
     let is_nan = builder.ins().fcmp(FloatCC::Unordered, f, f);
     let canon = builder.ins().f32const(f32::from_bits(CANON_F32_NAN_BITS));
     builder.ins().select(is_nan, canon, f)
@@ -220,6 +278,9 @@ pub fn canonicalize_f32_ssa(builder: &mut FunctionBuilder<'_>, f: Value) -> Valu
 /// Canonicalizes an `F64` SSA register so any NaN bit pattern becomes [`CANON_NAN_BITS`].
 #[must_use]
 pub fn canonicalize_f64_ssa(builder: &mut FunctionBuilder<'_>, f: Value) -> Value {
+    if is_float_known_canonical(&builder.func.dfg, f, true, 0) {
+        return f;
+    }
     let is_nan = builder.ins().fcmp(FloatCC::Unordered, f, f);
     let canon = builder.ins().f64const(f64::from_bits(CANON_NAN_BITS));
     builder.ins().select(is_nan, canon, f)
