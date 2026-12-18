@@ -533,12 +533,13 @@ into four invertibility tiers:
   and lowering to zero-allocation constant-map lookups. Pointwise one-shot map
   inversion `.inverse()` (`Prim::MapInverse`, surfacing `#collision` on
   duplicate values) is likewise implemented.
-- **First-class bijective maps (`K <-> V`, `K <->? V`, `.inv` — planned; not yet
-  in `zed/grammar/syntax.peg` or `crates/zed-check` at `HEAD`):** Two-way maps
-  will carry first-class bijective types — `K <-> V` (total bijection) and
+- **First-class bijective maps (`K <-> V`, `K <->? V`, `.inv` — implemented, `#143`):**
+  Two-way maps carry first-class bijective types — `K <-> V` (total bijection) and
   `K <->? V` (partial bijection) — supporting forward lookup `m[k]` and cached
   co-indexed inverse lookup `m.inv[v]` in `O(1)` without rebuilding a reverse
-  table on demand:
+  table on demand. Field projection `.inv` resolves **before UFCS shadowing** so
+  `m.inv` always projects the inverse bijection even when an `inv` function is in
+  scope, and constant `S0` bijective maps constant-fold directly during elaboration:
   - **Injectivity, domain+codomain overwrite, and collision safety:** Static
     `S0` construction verifies value uniqueness at compile time. On dynamic
     bijective maps, `.set(k2, v2)` enforces symmetric domain+codomain overwrite
@@ -555,6 +556,12 @@ into four invertibility tiers:
     read by any reachable consumer, the compiler emits a warning suggesting a
     downgrade to a one-way map (`K ->? V`) so no reverse index is maintained
     unnecessarily.
+- **Direct-array fast paths (`#138`, `#144`):** On direct dense arrays `[T]`,
+  `zed-check` skips intermediate `SeqOrderedValues` materialization so `.first`
+  and `.last` lower in `O(1)` (`0 B` heap), `.fold` / `.foldl` execute with `0 B`
+  intermediate heap allocation, `[Utf8String].concat(sep)` lowers via fused
+  `StrJoin`, and pure `.flatMap` lowers via `O(N)` `ArrayPush` rather than
+  repeated `SeqConcat`.
 
 ---
 

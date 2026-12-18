@@ -217,7 +217,7 @@ Graphs, ASTs, parent-pointer trees, and cyclic state machines are represented as
 | **Unique Single-Pass / Flat Rebuild** | Contiguous flat array / dense slab | `O(1)` in-place point write or `O(n + k)` flat bulk pass | `O(1)` or `O(log n)` | Value is uniquely owned (`rc == 1`) or update density `q / n` exceeds the rebuild crossover. |
 | **Persistent Count-Annotated Join-Tree (PAM / FingerTree)** | Weight-balanced / AVL join-tree augmented with subtree counts and monoidal summaries | `O(k + q log(n / q + 1))` for a batch of `q` edits totaling `k` inserted elements | `O(log n · log q + r)` (where `r` is max single-splice span) | Shared value (`rc > 1`) with sparse/batched `splice` waves (`q << n`), or incremental stream deltas requiring structural sharing. |
 
-Unchanged subtrees are shared at zero copy cost, and the compiler chooses between flat and tree representations automatically using the cost model in [05-runtime-and-parallelism.md](./05-runtime-and-parallelism.md).
+Unchanged subtrees are shared at zero copy cost, and the compiler chooses between flat and tree representations automatically using the cost model in [05-runtime-and-parallelism.md](./05-runtime-and-parallelism.md). Across `FlatMap`, `PMap`, `PVec`, and `PAM`, `zed-rt` dispatches unique-owner (`RC == 1`) in-place mutation fast paths (`#142`), while `zed-check` lowers direct-array `.first`/`.last` (`O(1)`, `0 B`), `.fold` (`0 B`), `StrJoin`, and pure `.flatMap` (`O(N)` `ArrayPush`, `#138`/`#144`) without intermediate sequence materialization.
 
 ### 2.9 Iterative Deallocation, Heartbeat Retire Queue, and `EXIT-nofree`
 
