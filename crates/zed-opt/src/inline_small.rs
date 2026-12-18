@@ -15,6 +15,11 @@ use crate::inline_small_clone::{
     fold_projections_and_dce_in_func, push_child_regions, resolve_subst,
 };
 
+#[path = "inline_budget.rs"]
+pub(crate) mod inline_budget;
+
+use inline_budget::{DEFAULT_MAX_CALLER_GROWTH, InlineBudgetState, RegionVisit};
+
 /// Default maximum total ZIR node count for an inlinable small pure helper.
 pub const DEFAULT_MAX_INLINE_NODES: usize = 48;
 
@@ -33,7 +38,7 @@ pub struct InlineSmallConfig {
     pub max_gamma_nodes: usize,
     /// Maximum non-nested (`depth <= 1`) `Theta` loop nodes allowed in an inlinable callee.
     pub max_theta_nodes: usize,
-    /// Maximum net added nodes across the entire module (`0` = auto `max(256, 2 * V)`).
+    /// Maximum net added nodes across the entire module (`0` = auto `max(256, V)`).
     pub max_module_growth: usize,
     /// Maximum net added nodes for any single caller function.
     pub max_caller_growth: usize,
@@ -48,7 +53,7 @@ impl Default for InlineSmallConfig {
             max_gamma_nodes: DEFAULT_MAX_GAMMA_PER_CALLEE,
             max_theta_nodes: DEFAULT_MAX_THETA_PER_CALLEE,
             max_module_growth: 0,
-            max_caller_growth: 2048,
+            max_caller_growth: DEFAULT_MAX_CALLER_GROWTH,
             fold_projections: true,
         }
     }
@@ -92,10 +97,7 @@ struct InlineEnv<'a> {
     recursive: Vec<bool>,
     cryptosafe: Vec<bool>,
     eligibility: Vec<CalleeEligibility>,
-    module_budget: usize,
-    module_growth: usize,
-    hot_module_budget: usize,
-    hot_module_growth: usize,
+    budget: InlineBudgetState,
 }
 
 fn build_call_graph(module: &ZirModule) -> (Vec<Vec<usize>>, Vec<bool>) {
@@ -202,7 +204,7 @@ fn check_call_eligible(
     caller_idx: usize,
     callee_idx: usize,
     caller_growth: usize,
-    loop_depth: usize,
+    visit: RegionVisit,
     stats: &mut InlineSmallStats,
 ) -> Option<usize> {
     if callee_idx >= env.eligibility.len() || callee_idx == caller_idx {
@@ -234,12 +236,14 @@ fn check_call_eligible(
             return None;
         }
     };
-    let mod_over = if loop_depth > 0 {
-        env.hot_module_growth + node_count > env.hot_module_budget
-    } else {
-        env.module_growth + node_count > env.module_budget
-    };
-    if mod_over || caller_growth + node_count > env.cfg.max_caller_growth {
+    if !env.budget.can_inline_small(
+        caller_idx,
+        callee_idx,
+        node_count,
+        visit,
+        caller_growth,
+        env.cfg.max_caller_growth,
+    ) {
         stats.skipped_budget += 1;
         return None;
     }
@@ -277,12 +281,12 @@ fn try_clone_direct_call(
 fn inline_calls_in_region(
     module: &mut ZirModule,
     caller_idx: usize,
-    rid: RegionId,
-    loop_depth: usize,
+    visit: RegionVisit,
     env: &mut InlineEnv<'_>,
     caller_growth: &mut usize,
     stats: &mut InlineSmallStats,
 ) -> bool {
+    let rid = visit.rid;
     let orig_nodes = module
         .regions
         .get(rid)
@@ -306,7 +310,7 @@ fn inline_calls_in_region(
             caller_idx,
             callee_fid.index(),
             *caller_growth,
-            loop_depth,
+            visit,
             stats,
         ) else {
             new_nodes.push(nid);
@@ -327,14 +331,10 @@ fn inline_calls_in_region(
             subst.insert(old_o, new_r);
         }
         new_nodes.extend(cloned);
-        if loop_depth > 0 {
-            env.hot_module_growth += node_count;
-        } else {
-            env.module_growth += node_count;
-        }
+        env.budget.record_inline(caller_idx, node_count);
         *caller_growth += node_count;
         stats.inlined_calls += 1;
-        stats.inlined_in_theta += usize::from(loop_depth > 0);
+        stats.inlined_in_theta += usize::from(visit.loop_depth > 0 && !visit.is_cold_else);
         changed = true;
     }
 
@@ -362,17 +362,15 @@ fn run_inline_phase(
             continue;
         };
         let mut caller_changed = false;
-        for (rid, depth) in
-            crate::inline_small_theta::collect_func_regions_by_depth(module, caller_body)
-        {
-            if (depth > 0) != hot_only {
+        for visit in crate::inline_small_theta::collect_func_regions_by_depth(module, caller_body) {
+            let is_hot = visit.loop_depth > 0 && !visit.is_cold_else;
+            if is_hot != hot_only {
                 continue;
             }
             caller_changed |= inline_calls_in_region(
                 module,
                 caller_idx,
-                rid,
-                depth,
+                visit,
                 env,
                 &mut caller_growths[caller_idx],
                 stats,
@@ -430,31 +428,19 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
             )
         })
         .collect();
-    let module_budget = match cfg.max_module_growth {
-        0 => module.nodes.len().saturating_mul(2).max(256),
-        b => b,
-    };
     let mut env = InlineEnv {
         cfg,
         recursive,
         cryptosafe,
         eligibility,
-        module_budget,
-        module_growth: 0,
-        hot_module_budget: module_budget,
-        hot_module_growth: 0,
+        budget: InlineBudgetState::new(module, cfg.max_module_growth),
     };
     let mut caller_growths = vec![0usize; func_count];
 
     for _pass in 0..3 {
         let before_inlined = stats.inlined_calls;
         for hot_only in [true, false] {
-            let has_budget = if hot_only {
-                env.hot_module_growth < env.hot_module_budget
-            } else {
-                env.module_growth < env.module_budget
-            };
-            if has_budget {
+            if env.budget.has_module_budget(hot_only) {
                 run_inline_phase(
                     module,
                     &bottom_up,

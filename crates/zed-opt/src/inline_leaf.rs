@@ -26,11 +26,11 @@ pub(crate) mod inline_restitute_guard;
 /// leaf callee to qualify for direct-call inlining.
 pub const MAX_LEAF_INLINE_NODES: usize = 24;
 
-/// Maximum total cloned nodes added to any single caller function per round (cold sites).
-pub const MAX_INLINED_NODES_PER_FUNC: usize = 512;
+/// Maximum total cloned nodes added to any single caller function across rounds (cold sites).
+pub const MAX_INLINED_NODES_PER_FUNC: usize = 256;
 
-/// Dedicated hot-loop (`Theta` depth > 0) per-caller cloned node budget per round.
-pub const MAX_HOT_INLINED_NODES_PER_FUNC: usize = 1024;
+/// Dedicated hot-loop (`Theta` depth > 0) per-caller cloned node budget across rounds.
+pub const MAX_HOT_INLINED_NODES_PER_FUNC: usize = 512;
 
 /// Maximum number of bottom-up inlining rounds (handles 2-level wrappers such
 /// as `f -> g -> leaf` while remaining strictly bounded and terminating).
@@ -134,50 +134,12 @@ pub(crate) fn leaf_inline_cost(module: &ZirModule, fid: FuncId) -> Option<usize>
     Some(total_nodes)
 }
 
+#[cfg(test)]
 fn collect_func_regions(module: &ZirModule, root: RegionId) -> Vec<(RegionId, usize)> {
-    let mut out = Vec::new();
-    let mut stack = vec![(root, 0usize)];
-    while let Some((rid, depth)) = stack.pop() {
-        out.push((rid, depth));
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        let base_depth = depth + usize::from(reg.kind == zed_zir::RegionKind::ThetaBody);
-        for &nid in &reg.nodes {
-            if let Some(node) = module.nodes.get(nid) {
-                match node.kind {
-                    NodeKind::Theta { body } => stack.push((body, base_depth + 1)),
-                    NodeKind::Lambda { body, .. } => stack.push((body, base_depth)),
-                    NodeKind::Gamma { branches }
-                    | NodeKind::ParBool { branches, .. }
-                    | NodeKind::ParFork { branches, .. }
-                    | NodeKind::DagSchedule {
-                        chunks: branches, ..
-                    } => {
-                        for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                            stack.push((br, base_depth));
-                        }
-                    }
-                    NodeKind::ElseHandle {
-                        body,
-                        arms,
-                        default_arm,
-                    } => {
-                        stack.push((body, base_depth));
-                        for arm in module.else_arms(arms).unwrap_or(&[]) {
-                            stack.push((arm.handler, base_depth));
-                        }
-                        if let Some(def) = default_arm {
-                            stack.push((def, base_depth));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    out.sort_by_key(|&(_, d)| std::cmp::Reverse(d));
-    out
+    crate::inline_small::inline_budget::collect_func_regions_classified(module, root)
+        .into_iter()
+        .map(|v| (v.rid, v.loop_depth))
+        .collect()
 }
 
 struct InlineSite {
@@ -195,7 +157,7 @@ fn try_build_inline_site(
     nid: NodeId,
     leaf_costs: &[Option<usize>],
     gamma_sources: &zed_hash::FastHashSet<NodeId>,
-) -> Option<(InlineSite, usize)> {
+) -> Option<(InlineSite, FuncId, usize)> {
     let NodeKind::Apply {
         target: ApplyTarget::Direct(callee_fid),
     } = module.nodes.get(nid)?.kind
@@ -232,41 +194,67 @@ fn try_build_inline_site(
             inputs,
             outputs,
         },
+        callee_fid,
         cost,
     ))
 }
 
+#[cfg(test)]
 fn collect_inline_sites(
     module: &ZirModule,
     leaf_costs: &[Option<usize>],
 ) -> (Vec<InlineSite>, usize) {
+    let mut cumulative = vec![0usize; module.funcs.len()];
+    collect_inline_sites_bounded(module, leaf_costs, &mut cumulative)
+}
+
+fn collect_inline_sites_bounded(
+    module: &ZirModule,
+    leaf_costs: &[Option<usize>],
+    cumulative_added: &mut [usize],
+) -> (Vec<InlineSite>, usize) {
+    use crate::inline_small::inline_budget::{InlineBudgetState, collect_func_regions_classified};
+    let mut budget = InlineBudgetState::new(module, 0);
     let (mut sites, mut callers_updated) = (Vec::new(), 0usize);
     for (caller_fid, fdef) in module.funcs.iter_enumerated() {
         if module.is_cryptosafe_func(caller_fid) {
             continue;
         }
-        let (mut cold_added, mut hot_added, mut touched) = (0usize, 0usize, false);
-        for (rid, loop_depth) in collect_func_regions(module, fdef.body) {
-            let Some(reg) = module.regions.get(rid) else {
+        let (cidx, mut touched) = (caller_fid.index(), false);
+        for visit in collect_func_regions_classified(module, fdef.body) {
+            let Some(reg) = module.regions.get(visit.rid) else {
                 continue;
             };
-            let gamma_sources =
-                inline_restitute_guard::collect_region_gamma_guard_sources(module, rid, &reg.nodes);
+            let gamma_sources = inline_restitute_guard::collect_region_gamma_guard_sources(
+                module, visit.rid, &reg.nodes,
+            );
             for &nid in &reg.nodes {
-                let Some((site, cost)) =
-                    try_build_inline_site(module, caller_fid, rid, nid, leaf_costs, &gamma_sources)
-                else {
+                let Some((site, callee_fid, cost)) = try_build_inline_site(
+                    module,
+                    caller_fid,
+                    visit.rid,
+                    nid,
+                    leaf_costs,
+                    &gamma_sources,
+                ) else {
                     continue;
                 };
-                let (used, cap) = if loop_depth > 0 {
-                    (&mut hot_added, MAX_HOT_INLINED_NODES_PER_FUNC)
-                } else {
-                    (&mut cold_added, MAX_INLINED_NODES_PER_FUNC)
-                };
-                if *used + cost > cap {
+                let cum = cumulative_added.get(cidx).copied().unwrap_or(0);
+                if !budget.can_inline_leaf(
+                    cidx,
+                    callee_fid.index(),
+                    cost,
+                    visit,
+                    cum,
+                    MAX_INLINED_NODES_PER_FUNC,
+                    MAX_HOT_INLINED_NODES_PER_FUNC,
+                ) {
                     continue;
                 }
-                *used += cost;
+                if let Some(slot) = cumulative_added.get_mut(cidx) {
+                    *slot += cost;
+                }
+                budget.record_inline(cidx, cost);
                 touched = true;
                 sites.push(site);
             }
@@ -276,13 +264,14 @@ fn collect_inline_sites(
     (sites, callers_updated)
 }
 
-fn run_one_round(module: &mut ZirModule) -> (usize, usize) {
+fn run_one_round(module: &mut ZirModule, cumulative_added: &mut [usize]) -> (usize, usize) {
     let leaf_costs: Vec<Option<usize>> = module
         .funcs
         .iter_enumerated()
         .map(|(fid, _)| leaf_inline_cost(module, fid))
         .collect();
-    let (sites, callers_updated) = collect_inline_sites(module, &leaf_costs);
+    let (sites, callers_updated) =
+        collect_inline_sites_bounded(module, &leaf_costs, cumulative_added);
     if sites.is_empty() {
         return (0, 0);
     }
@@ -332,8 +321,9 @@ pub fn inline_small_leaf_calls(module: &mut ZirModule) -> InlineLeafReport {
         return InlineLeafReport::default();
     }
     let mut report = InlineLeafReport::default();
+    let mut cumulative_added = vec![0usize; module.funcs.len()];
     for _ in 0..MAX_INLINE_ROUNDS {
-        let (calls, callers) = run_one_round(module);
+        let (calls, callers) = run_one_round(module, &mut cumulative_added);
         if calls == 0 {
             break;
         }

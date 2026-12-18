@@ -169,32 +169,12 @@ pub(crate) fn compute_bottom_up_order(adj: &[Vec<usize>]) -> Vec<usize> {
     order
 }
 
-/// Collects regions in `body` with `Theta` depth, sorted deepest-first.
+/// Collects regions in `body` with `Theta` depth and cold `ElseHandle` status.
 pub(crate) fn collect_func_regions_by_depth(
     module: &ZirModule,
     body: RegionId,
-) -> Vec<(RegionId, usize)> {
-    let mut out = Vec::new();
-    let mut work = vec![(body, 0usize)];
-    while let Some((rid, depth)) = work.pop() {
-        out.push((rid, depth));
-        if let Some(reg) = module.regions.get(rid) {
-            let base_depth = depth + usize::from(reg.kind == zed_zir::RegionKind::ThetaBody);
-            for &nid in &reg.nodes {
-                if let Some(node) = module.nodes.get(nid) {
-                    let mut kids = Vec::new();
-                    push_child_regions(module, node.kind, &mut kids);
-                    let next_depth =
-                        base_depth + usize::from(matches!(node.kind, NodeKind::Theta { .. }));
-                    for k in kids {
-                        work.push((k, next_depth));
-                    }
-                }
-            }
-        }
-    }
-    out.sort_by_key(|&(_, depth)| std::cmp::Reverse(depth));
-    out
+) -> Vec<crate::inline_small::inline_budget::RegionVisit> {
+    crate::inline_small::inline_budget::collect_func_regions_classified(module, body)
 }
 
 struct ThetaSlotPlan {
