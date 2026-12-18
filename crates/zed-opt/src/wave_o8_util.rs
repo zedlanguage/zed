@@ -358,5 +358,7 @@ pub fn run_wave_o8_passes(
     gr.facts_refined += iv.facts_refined;
     gr.facts_refined += crate::int_interval_prop::propagate_int_intervals_validated(module);
     let tl = crate::theta_licm::hoist_pure_theta_invariants_validated(module);
+    let be = crate::bounds_elim::eliminate_bounds_checks_validated(module);
+    gr.facts_refined += be.elided_else_handles;
     (gr, tl)
 }

@@ -15,6 +15,8 @@
 pub mod ad_opt;
 /// Checked-in `BilinearCert`-verified exact-ring lowering and `@approx` + `FPTaylor` float Strassen (`R7-02b/approx-math`).
 pub mod bilinear_lower;
+/// Loop-range `0 <= i < arr.len` bounds-check and `#outOfBounds` `ElseHandle` elimination.
+pub mod bounds_elim;
 /// Verified `i64` machine-word peephole / superoptimizer rewrite catalog backed by
 /// kernel-checked `verify/lean/ZedVerify.lean` `BitVec 64` theorems (`Step 9C`).
 pub mod bv_peephole;
@@ -185,6 +187,7 @@ pub use bilinear_lower::{
     verify_and_lower_bilinear, verify_custom_bilinear_cert, verify_float_strassen_fptaylor,
     verify_float_strassen_fptaylor_for_size,
 };
+pub use bounds_elim::{BoundsElimReport, eliminate_bounds_checks};
 pub use const_map_lower::{ConstMapLowerReport, lower_const_maps, lower_const_maps_validated};
 pub use contify_scc::{
     ContifySccConfig, ContifySccError, ContifySccResult, ContifySccStats, DEFAULT_MAX_SCC_NODES,
