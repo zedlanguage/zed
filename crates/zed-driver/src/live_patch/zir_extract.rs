@@ -370,3 +370,24 @@ fn hash_value_type_list(
         }
     }
 }
+
+pub(super) fn port_caps_from_names<'a>(
+    ports: impl IntoIterator<Item = &'a String>,
+) -> Result<zed_rt::PortCaps, LivePatchError> {
+    let mut required_caps = zed_rt::PortCaps::deny_all();
+    for port in ports {
+        match port.as_str() {
+            "stdin" => required_caps.stdin = true,
+            "stdout" => required_caps.stdout = true,
+            "stderr" => required_caps.stderr = true,
+            "clock" => required_caps.clock = true,
+            "log" => required_caps.log = true,
+            other => {
+                return Err(LivePatchError::CapabilityDenied {
+                    reason: format!("unmapped port `{other}`"),
+                });
+            }
+        }
+    }
+    Ok(required_caps)
+}

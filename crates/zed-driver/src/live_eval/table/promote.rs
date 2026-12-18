@@ -133,14 +133,10 @@ impl LiveCodeTable {
         let opt = self.config.opt_level;
         let proof = self.config.enable_proof_opts;
         let stack_lim = self.config.stack_limit;
-        match WxCodePage::compile_from_artifact(
-            pid,
-            &self.slots[idx].zir_handle,
-            opt,
-            proof,
-            stack_lim,
-            epoch,
-        ) {
+        let Some(zir) = self.slot_artifact_ref(&self.slots[idx]) else {
+            return false;
+        };
+        match WxCodePage::compile_from_artifact(pid, zir, opt, proof, stack_lim, epoch) {
             Ok(page) => {
                 self.slots[idx].code_page = Some(Box::new(page));
                 self.slots[idx].tier = ExecutionTier::NativeCodePage;
@@ -176,10 +172,11 @@ impl LiveCodeTable {
 
     /// Borrows the verified ZIR artifact of a live (non-removed, unrevoked) slot.
     pub(crate) fn slot_artifact(&self, slot: FnSlotId) -> Option<&VerifiedZirArtifact> {
-        self.slots
+        let entry = self
+            .slots
             .get(slot.0 as usize)
-            .filter(|s| !s.removed && s.revoked_by_grant.is_none())
-            .map(|s| s.zir_handle.as_ref())
+            .filter(|s| !s.removed && s.revoked_by_grant.is_none())?;
+        self.slot_artifact_ref(entry)
     }
 
     /// Returns a fresh [`LiveFnHandle`] for a live `NativeCodePage` slot.
@@ -188,11 +185,11 @@ impl LiveCodeTable {
             .slots
             .get(slot.0 as usize)
             .filter(|s| !s.removed && s.revoked_by_grant.is_none())?;
-        let page = entry.code_page.as_ref()?;
+        let page_id = Self::slot_page_id_of(entry)?;
         Some(LiveFnHandle {
             slot,
             version: entry.version,
-            page_id: page.page_id(),
+            page_id,
             sig_hash: entry.sig_hash,
             alpha_hash: entry.alpha_hash,
             tier: entry.tier,
@@ -206,7 +203,7 @@ impl LiveCodeTable {
         slot: FnSlotId,
         args: &[Value],
     ) -> Result<Value, LiveEvalError> {
-        self.require_native_page(slot)?.invoke_values(args)
+        self.invoke_slot_native_values(slot, args)
     }
 
     /// Executes a resident `NativeCodePage` slot directly on live Perceus [`OwnedWord`]s.
@@ -216,7 +213,7 @@ impl LiveCodeTable {
         rt: &mut RtContext,
         args: &[&OwnedWord],
     ) -> Result<OwnedWord, LiveEvalError> {
-        self.require_native_page(slot)?.invoke_owned_words(rt, args)
+        self.invoke_slot_native_owned(slot, rt, args)
     }
 
     fn resolve_pinned_page(&self, page_id: WxPageId) -> Result<&WxCodePage, LiveEvalError> {
@@ -278,10 +275,17 @@ impl LiveCodeTable {
     pub(crate) fn rollback_last_add(&mut self, slot: FnSlotId) {
         if self.slots.len() == slot.0 as usize + 1
             && let Some(entry) = self.slots.pop()
-            && let Some(page) = entry.code_page
         {
-            self.resident_pages.remove(&page.page_id());
-            drop(page);
+            if let Some(page) = entry.code_page {
+                self.resident_pages.remove(&page.page_id());
+                drop(page);
+            }
+            if let Some(b) = entry.shared {
+                if let Some(pid) = b.page_id {
+                    self.resident_pages.remove(&pid);
+                }
+                self.release_shared_ref(b.unit_idx);
+            }
         }
     }
 
@@ -309,7 +313,7 @@ impl LiveCodeTable {
                 entry.sig_hash = old_zir.sig_hash;
                 entry.alpha_hash = old_zir.alpha_hash;
                 entry.topo = compute_module_topo_orders(&old_zir.module);
-                entry.zir_handle = old_zir;
+                entry.zir_handle = Some(old_zir);
             }
             entry.tier = if entry.code_page.is_some() {
                 ExecutionTier::NativeCodePage

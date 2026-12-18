@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use zed_hash::{Digest, FastHashSet};
 use zed_kernel::Value;
-use zed_rt::{OwnedWord, RtContext};
 use zed_stage::StageLimits;
 use zed_zir::NodeId;
 
@@ -19,6 +18,10 @@ use crate::live_eval::verify::reverify_artifact_for_cap;
 use crate::live_eval::wx_page::{LiveFnHandle, WxCodePage};
 
 mod promote;
+mod shared_batch;
+
+pub(crate) use self::shared_batch::SharedUnitRegSpec;
+use self::shared_batch::{SharedSlotBinding, SharedUnitEntry};
 
 use self::promote::{min_stage_limits, resolve_effective_tier, revoked_grant_err};
 
@@ -27,8 +30,9 @@ struct LiveFnSlot {
     sig_hash: Digest,
     alpha_hash: Digest,
     tier: ExecutionTier,
-    zir_handle: Box<VerifiedZirArtifact>,
+    zir_handle: Option<Box<VerifiedZirArtifact>>,
     topo: Vec<Vec<NodeId>>,
+    shared: Option<SharedSlotBinding>,
     limits: StageLimits,
     code_page: Option<Box<WxCodePage>>,
     epoch: u64,
@@ -57,6 +61,7 @@ struct RetiredCodePage {
 /// `InterpretedZir -> NativeCodePage` tier promotion (`design/05-08 §2.1`).
 pub struct LiveCodeTable {
     slots: Vec<LiveFnSlot>,
+    shared_units: Vec<SharedUnitEntry>,
     next_page_id: u64,
     resident_pages: FastHashSet<WxPageId>,
     revoked_grants: BTreeSet<u64>,
@@ -78,6 +83,7 @@ impl LiveCodeTable {
     pub fn new(config: LiveTableConfig) -> Self {
         Self {
             slots: Vec::new(),
+            shared_units: Vec::new(),
             next_page_id: 1,
             resident_pages: FastHashSet::default(),
             revoked_grants: BTreeSet::new(),
@@ -205,8 +211,9 @@ impl LiveCodeTable {
             sig_hash,
             alpha_hash,
             tier: effective_tier,
-            zir_handle: Box::new(artifact),
+            zir_handle: Some(Box::new(artifact)),
             topo,
+            shared: None,
             limits,
             code_page: page,
             epoch,
@@ -269,7 +276,8 @@ impl LiveCodeTable {
         let old_limits = entry.limits;
         let old_revoked = entry.revoked_by_grant;
         let old_page = std::mem::replace(&mut entry.code_page, next_page);
-        let old_zir = std::mem::replace(&mut entry.zir_handle, next_zir);
+        let old_zir = entry.zir_handle.replace(next_zir);
+        let old_shared = entry.shared.take();
         entry.version = entry.version.saturating_add(1);
         entry.sig_hash = next_sig;
         entry.alpha_hash = next_alpha;
@@ -290,13 +298,19 @@ impl LiveCodeTable {
         self.retired_pages.push_back(RetiredCodePage {
             retire_epoch: next_epoch,
             page: old_page,
-            _zir: Some(old_zir),
+            _zir: old_zir,
             patch_grant_id: old_patch_gid,
             eval_grant_id: old_eval_gid,
             prev_allow_native: old_allow_native,
             prev_limits: old_limits,
             revoked_by_grant: old_revoked,
         });
+        if let Some(b) = old_shared {
+            if let Some(pid) = b.page_id {
+                self.resident_pages.remove(&pid);
+            }
+            self.release_shared_ref(b.unit_idx);
+        }
         Ok(new_ver)
     }
 
@@ -325,7 +339,14 @@ impl LiveCodeTable {
         entry.removed = true;
         entry.epoch = next_epoch;
         let old_page = entry.code_page.take();
+        let old_shared = entry.shared.take();
         self.current_epoch = next_epoch;
+        if let Some(b) = old_shared {
+            if let Some(pid) = b.page_id {
+                self.resident_pages.remove(&pid);
+            }
+            self.release_shared_ref(b.unit_idx);
+        }
         if old_page.is_some() {
             self.retired_page_count = self.retired_page_count.saturating_add(1);
             self.retired_pages.push_back(RetiredCodePage {
@@ -358,9 +379,14 @@ impl LiveCodeTable {
             if let Some(gid) = entry.revoked_by_grant {
                 return Err(revoked_grant_err(gid));
             }
-            if args.len() != entry.zir_handle.param_count {
+            let expected = if let Some(b) = &entry.shared {
+                b.param_count
+            } else {
+                entry.zir_handle.as_ref().map_or(0, |z| z.param_count)
+            };
+            if args.len() != expected {
                 return Err(LiveEvalError::ArityMismatch {
-                    expected: entry.zir_handle.param_count,
+                    expected,
                     got: args.len(),
                 });
             }
@@ -373,43 +399,26 @@ impl LiveCodeTable {
             let _ = self.try_promote_slot(idx);
         }
         let entry = &self.slots[idx];
-        match (&entry.code_page, entry.tier) {
-            (Some(page), ExecutionTier::NativeCodePage) => page.invoke_values(args),
-            _ => {
-                if entry.zir_handle.uses_secret_or_cryptosafe {
-                    return Err(LiveEvalError::CapDenied {
-                        reason: "constant-time: interpreted tier forbidden for #secret/@cryptosafe"
-                            .to_owned(),
-                    });
-                }
-                eval_zir_artifact_with_topo(
-                    &entry.zir_handle,
-                    &entry.topo,
-                    args,
-                    entry.limits,
-                    self.config.stack_limit,
-                )
-            }
+        if entry.tier == ExecutionTier::NativeCodePage
+            && (entry.code_page.is_some()
+                || entry.shared.as_ref().is_some_and(|b| b.page_id.is_some()))
+        {
+            return self.invoke_slot_native_values(slot, args);
         }
-    }
-
-    fn require_native_page(&self, slot: FnSlotId) -> Result<&WxCodePage, LiveEvalError> {
-        let entry = self
-            .slots
-            .get(slot.0 as usize)
-            .ok_or(LiveEvalError::SlotNotFound { slot })?;
-        if entry.removed {
-            return Err(LiveEvalError::FnRemoved { slot });
-        }
-        if let Some(gid) = entry.revoked_by_grant {
-            return Err(revoked_grant_err(gid));
-        }
-        let Some(page) = entry.code_page.as_deref() else {
-            return Err(runtime_err(format!(
-                "{slot} is not compiled to NativeCodePage"
-            )));
+        let Some(zir) = self.slot_artifact_ref(entry) else {
+            return Err(runtime_err(format!("{slot} missing ZIR artifact")));
         };
-        Ok(page)
+        if zir.uses_secret_or_cryptosafe {
+            return Err(LiveEvalError::CapDenied {
+                reason: "constant-time: interpreted tier forbidden for #secret/@cryptosafe"
+                    .to_owned(),
+            });
+        }
+        let topo = match &entry.shared {
+            Some(b) => &self.shared_units[b.unit_idx].topo,
+            None => &entry.topo,
+        };
+        eval_zir_artifact_with_topo(zir, topo, args, entry.limits, self.config.stack_limit)
     }
 
     fn require_handle_page(&self, handle: &LiveFnHandle) -> Result<&WxCodePage, LiveEvalError> {
@@ -437,38 +446,6 @@ impl LiveCodeTable {
             )));
         };
         Ok(page)
-    }
-
-    /// Invokes a previously returned [`LiveFnHandle`] directly against its active
-    /// sealed W^X code page in `O(1)` time, rejecting stale version/signature handles.
-    pub fn invoke_handle(
-        &self,
-        handle: &LiveFnHandle,
-        args: &[Value],
-    ) -> Result<Value, LiveEvalError> {
-        self.require_handle_page(handle)?.invoke_values(args)
-    }
-
-    pub(crate) fn invoke_handle_i64_zero_alloc(
-        &self,
-        handle: &LiveFnHandle,
-        rt: &mut RtContext,
-        arg: &OwnedWord,
-    ) -> Result<i64, LiveEvalError> {
-        self.require_handle_page(handle)?
-            .invoke_i64_zero_alloc(rt, arg)
-    }
-
-    /// Strictly `O(1)`, zero-allocation scalar `i64 -> i64` invocation on a
-    /// resident `NativeCodePage` slot (for pinned PMU `ExpectZero` scaling).
-    pub fn live_invoke_i64_zero_alloc(
-        &self,
-        slot: FnSlotId,
-        rt: &mut RtContext,
-        arg: &OwnedWord,
-    ) -> Result<i64, LiveEvalError> {
-        self.require_native_page(slot)?
-            .invoke_i64_zero_alloc(rt, arg)
     }
 }
 

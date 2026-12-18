@@ -22,6 +22,7 @@ use crate::ddg_emit::emit_module_ddg_ranks;
 use crate::diag_bridge::DiagFormat;
 use crate::live_eval::cap::EvalCap;
 use crate::live_eval::sig_hash::compute_entry_sig_hash;
+pub(crate) use crate::live_eval::table::SharedUnitRegSpec;
 use crate::live_eval::types::{
     LiveEvalError, VerifiedZirArtifact, invalid_zir_err, map_invalid_zir_err as map_invalid_zir,
     unwrap_live_binary_envelope,

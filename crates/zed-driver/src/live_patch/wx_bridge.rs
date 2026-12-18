@@ -19,6 +19,8 @@ use crate::live_patch::code_table::{
 use crate::live_patch::diff::ReactiveDiffPlan;
 use crate::live_patch::txn::{PatchUndo, verify_patch_authority};
 use crate::live_patch::types::{CodeTier, Epoch, FnSlotId, LivePatchCap, LivePatchError};
+#[cfg(test)]
+pub(super) use crate::live_patch::zir_extract::port_caps_from_names;
 
 /// Recorded mutation on the embedded `live_eval::LiveCodeTable` for LIFO rollback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +92,7 @@ pub(crate) fn map_eval_err(name: &str, err: LiveEvalError) -> LivePatchError {
     }
 }
 
-fn check_secret_slot_policy(
+pub(super) fn check_secret_slot_policy(
     cap: &LivePatchCap,
     name: &str,
     uses_secret: bool,
@@ -312,7 +314,7 @@ impl LiveCodeTable {
         let artifact =
             compile_verified_artifact_with_mode(eval_cap.eval_cap(), src, Some(entry_name), mode)
                 .map_err(|e| map_eval_err(entry_name, e))?;
-        let required_caps = port_caps_from_names(artifact.used_ports())?;
+        let required_caps = super::zir_extract::port_caps_from_names(artifact.used_ports())?;
         let (reads_external, writes_external) =
             super::zir_extract::classify_module_port_effects(artifact.module());
         let spec = FnPatchSpec {
@@ -468,25 +470,4 @@ impl LiveCodeTable {
         }
         Ok(())
     }
-}
-
-pub(super) fn port_caps_from_names<'a>(
-    ports: impl IntoIterator<Item = &'a String>,
-) -> Result<zed_rt::PortCaps, LivePatchError> {
-    let mut required_caps = zed_rt::PortCaps::deny_all();
-    for port in ports {
-        match port.as_str() {
-            "stdin" => required_caps.stdin = true,
-            "stdout" => required_caps.stdout = true,
-            "stderr" => required_caps.stderr = true,
-            "clock" => required_caps.clock = true,
-            "log" => required_caps.log = true,
-            other => {
-                return Err(LivePatchError::CapabilityDenied {
-                    reason: format!("unmapped port `{other}`"),
-                });
-            }
-        }
-    }
-    Ok(required_caps)
 }

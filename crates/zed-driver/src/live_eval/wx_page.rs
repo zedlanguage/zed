@@ -50,23 +50,7 @@ impl WxCodePage {
             },
         )
         .map_err(codegen_err)?;
-        let param_types = artifact
-            .module
-            .funcs
-            .get(artifact.entry_func)
-            .and_then(|f| artifact.module.regions.get(f.body))
-            .map(|r| {
-                r.params
-                    .iter()
-                    .map(|&v| {
-                        artifact
-                            .module
-                            .edge_fact(v)
-                            .map_or(ZirType::Unknown, |e| e.ty.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let param_types = extract_param_types(artifact, artifact.entry_func);
         Ok(Self {
             page_id,
             jit,
@@ -111,13 +95,23 @@ impl WxCodePage {
     /// Invokes this sealed W^X page with [`Value`] arguments while guaranteeing
     /// exact Perceus teardown (`live_objects() == 0`) on both success and error.
     pub fn invoke_values(&self, args: &[Value]) -> Result<Value, LiveEvalError> {
-        if args.len() != self.param_count {
+        self.invoke_values_entry(self.entry_func, self.param_count, &self.param_types, args)
+    }
+
+    pub(crate) fn invoke_values_entry(
+        &self,
+        entry_func: FuncId,
+        param_count: usize,
+        param_types: &[ZirType],
+        args: &[Value],
+    ) -> Result<Value, LiveEvalError> {
+        if args.len() != param_count {
             return Err(LiveEvalError::ArityMismatch {
-                expected: self.param_count,
+                expected: param_count,
                 got: args.len(),
             });
         }
-        for (idx, (arg, expected)) in args.iter().zip(self.param_types.iter()).enumerate() {
+        for (idx, (arg, expected)) in args.iter().zip(param_types.iter()).enumerate() {
             if !value_matches_zir_type(arg, expected) {
                 return Err(LiveEvalError::RuntimeError {
                     reason: format!(
@@ -144,7 +138,7 @@ impl WxCodePage {
             Err(err)
         } else {
             let refs: Vec<&OwnedWord> = owned_args.iter().collect();
-            match self.jit.call_func_owned(self.entry_func, &mut rt, &refs) {
+            match self.jit.call_func_owned(entry_func, &mut rt, &refs) {
                 Ok(word) => {
                     let out = decode_owned_word(&rt, &word);
                     owned_args.push(word);
@@ -166,16 +160,26 @@ impl WxCodePage {
         rt: &mut RtContext,
         arg: &OwnedWord,
     ) -> Result<i64, LiveEvalError> {
-        if self.param_count != 1 {
+        self.invoke_i64_zero_alloc_entry(self.entry_func, self.param_count, rt, arg)
+    }
+
+    pub(crate) fn invoke_i64_zero_alloc_entry(
+        &self,
+        entry_func: FuncId,
+        param_count: usize,
+        rt: &mut RtContext,
+        arg: &OwnedWord,
+    ) -> Result<i64, LiveEvalError> {
+        if param_count != 1 {
             return Err(LiveEvalError::ArityMismatch {
-                expected: self.param_count,
+                expected: param_count,
                 got: 1,
             });
         }
         let live_before = rt.heap.live_objects();
         let out = self
             .jit
-            .call_func_owned(self.entry_func, rt, &[arg])
+            .call_func_owned(entry_func, rt, &[arg])
             .map_err(codegen_err)?;
         let val = out.as_int();
         rt.heap.release(out).map_err(runtime_err)?;
@@ -199,14 +203,24 @@ impl WxCodePage {
         rt: &mut RtContext,
         args: &[&OwnedWord],
     ) -> Result<OwnedWord, LiveEvalError> {
-        if args.len() != self.param_count {
+        self.invoke_owned_words_entry(self.entry_func, self.param_count, rt, args)
+    }
+
+    pub(crate) fn invoke_owned_words_entry(
+        &self,
+        entry_func: FuncId,
+        param_count: usize,
+        rt: &mut RtContext,
+        args: &[&OwnedWord],
+    ) -> Result<OwnedWord, LiveEvalError> {
+        if args.len() != param_count {
             return Err(LiveEvalError::ArityMismatch {
-                expected: self.param_count,
+                expected: param_count,
                 got: args.len(),
             });
         }
         self.jit
-            .call_func_owned(self.entry_func, rt, args)
+            .call_func_owned(entry_func, rt, args)
             .map_err(codegen_err)
     }
 }
@@ -355,4 +369,27 @@ impl LiveFnHandle {
     pub const fn epoch(&self) -> u64 {
         self.epoch
     }
+}
+
+pub(crate) fn extract_param_types(
+    artifact: &VerifiedZirArtifact,
+    entry_func: FuncId,
+) -> Vec<ZirType> {
+    artifact
+        .module
+        .funcs
+        .get(entry_func)
+        .and_then(|f| artifact.module.regions.get(f.body))
+        .map(|r| {
+            r.params
+                .iter()
+                .map(|&v| {
+                    artifact
+                        .module
+                        .edge_fact(v)
+                        .map_or(ZirType::Unknown, |e| e.ty.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }

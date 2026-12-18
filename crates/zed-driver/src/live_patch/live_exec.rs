@@ -7,14 +7,22 @@ use zed_kernel::Value;
 use zed_rt::{OwnedWord, RtContext, RtHeap};
 use zed_syntax::SyntaxMode;
 
+use crate::live_eval::VerifiedZirArtifact;
 use crate::live_eval::WxPageId;
+use crate::live_eval::verify::SharedUnitRegSpec;
+use crate::live_patch::code_table::{LiveCodeTable, LiveFnSlot, WxCodePage};
 use crate::live_patch::diff::{ReactiveDiffPlan, rollback_code_only};
 use crate::live_patch::engine::LivePatchEngine;
 use crate::live_patch::reconcile::release_word;
 use crate::live_patch::stack_osr::LiveStackSnapshot;
 use crate::live_patch::txn::PatchUndo;
+use crate::live_patch::txn::verify_patch_authority;
+use crate::live_patch::types::Epoch;
 use crate::live_patch::types::{FnSlotId, LivePatchCap, LivePatchError};
-use crate::live_patch::zir_extract::ExtractedSourceModule;
+use crate::live_patch::wx_bridge::{
+    EvalUndoOp, check_secret_slot_policy, map_eval_err, to_eval_tier,
+};
+use crate::live_patch::zir_extract::{ExtractedFnEntry, ExtractedSourceModule};
 
 /// Cooperative execution frame handle binding a live function slot and wave counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,36 +46,26 @@ impl LivePatchEngine {
         mode: SyntaxMode,
     ) -> Result<Vec<FnSlotId>, LivePatchError> {
         let extracted = ExtractedSourceModule::extract_with_mode(cap, unit_name, source, mode)?;
+        let Some(first) = extracted.entries.first() else {
+            return Ok(Vec::new());
+        };
+        let first_artifact =
+            extracted.build_verified_artifact(cap, first.func_id, &first.spec.name)?;
         let mut undo = PatchUndo::new(&self.code);
-        let mut slots = Vec::with_capacity(extracted.entries.len());
-        let mut pending_callees = Vec::with_capacity(extracted.entries.len());
-        for entry in &extracted.entries {
-            let artifact =
-                match extracted.build_verified_artifact(cap, entry.func_id, &entry.spec.name) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        rollback_code_only(&mut self.code, undo);
-                        return Err(e);
-                    }
-                };
-            match self.code.live_add_verified_fn_with_undo(
-                cap,
-                entry.spec.clone(),
-                artifact,
-                Some(&mut undo),
-            ) {
-                Ok(slot) => {
-                    slots.push(slot);
-                    pending_callees.push((slot, entry.callee_names.clone()));
-                }
-                Err(e) => {
-                    rollback_code_only(&mut self.code, undo);
-                    return Err(e);
-                }
+        let slots = match self.code.live_add_shared_unit_with_undo(
+            cap,
+            &extracted.entries,
+            first_artifact,
+            Some(&mut undo),
+        ) {
+            Ok(slots) => slots,
+            Err(e) => {
+                rollback_code_only(&mut self.code, undo);
+                return Err(e);
             }
-        }
-        for (slot, cnames) in pending_callees {
-            let resolved = self.resolve_callee_slots(&cnames);
+        };
+        for (&slot, entry) in slots.iter().zip(extracted.entries.iter()) {
+            let resolved = self.resolve_callee_slots(&entry.callee_names);
             self.code.set_slot_callees(slot, resolved);
         }
         self.unit_slots
@@ -360,4 +358,83 @@ fn build_record_word(
     }
     out.push(built?);
     Ok(())
+}
+
+impl LiveCodeTable {
+    /// Registers all `entries` from one compiled unit using a single shared
+    /// verified ZIR module and single compiled W^X `JitModule` (`O(N)` total).
+    pub(crate) fn live_add_shared_unit_with_undo(
+        &mut self,
+        cap: &LivePatchCap,
+        entries: &[ExtractedFnEntry],
+        first_artifact: VerifiedZirArtifact,
+        mut undo: Option<&mut PatchUndo>,
+    ) -> Result<Vec<FnSlotId>, LivePatchError> {
+        let uses_secret = first_artifact.uses_secret_or_cryptosafe();
+        let mut reg_specs = Vec::with_capacity(entries.len());
+        for entry in entries {
+            verify_patch_authority(cap, &entry.spec)?;
+            if self.by_name.contains_key(&entry.spec.name) {
+                return Err(LivePatchError::DuplicateSlot {
+                    name: entry.spec.name.clone(),
+                });
+            }
+            check_secret_slot_policy(cap, &entry.spec.name, uses_secret, entry.spec.tier)?;
+            reg_specs.push(SharedUnitRegSpec {
+                func_id: entry.func_id,
+                sig_hash: entry.spec.sig_hash,
+                tier: to_eval_tier(entry.spec.tier),
+            });
+        }
+        let eval_cap = cap.to_eval_patch_cap();
+        let unit_name = entries.first().map_or("unit", |e| e.spec.name.as_str());
+        let added = self
+            .eval_table
+            .live_add_shared_unit(&eval_cap, first_artifact, &reg_specs)
+            .map_err(|e| map_eval_err(unit_name, e))?;
+        let mut slots = Vec::with_capacity(entries.len());
+        for (entry, (eval_slot, maybe_h)) in entries.iter().zip(added) {
+            let slot = FnSlotId(self.next_slot_id);
+            let next_patch_epoch = Epoch(self.current_epoch + 1);
+            let code_page = maybe_h.map(|h| {
+                WxCodePage::from_live_handle(slot, 1, next_patch_epoch, h, entry.spec.code_bytes)
+            });
+            let eval_epoch =
+                maybe_h.map_or_else(|| self.eval_table.stats().current_epoch, |h| h.epoch());
+            if let Some(u) = undo.as_deref_mut() {
+                u.eval_ops.push(EvalUndoOp::AddedSlot { eval_slot });
+                u.added_epoch_mappings.push(next_patch_epoch);
+                u.record_added_slot(slot, entry.spec.name.clone());
+            }
+            self.next_slot_id += 1;
+            self.current_epoch = next_patch_epoch.0;
+            self.patch_epoch_to_eval_epoch
+                .insert(next_patch_epoch, eval_epoch);
+            let slot_rec = LiveFnSlot {
+                slot,
+                name: entry.spec.name.clone(),
+                version: 1,
+                sig_hash: entry.spec.sig_hash,
+                alpha_hash: entry.spec.alpha_hash,
+                tier: entry.spec.tier,
+                zir_digest: entry.spec.verified_zir_digest,
+                code_page,
+                epoch: next_patch_epoch,
+                tombstoned: false,
+                required_caps: entry.spec.required_caps.clone(),
+                reads_external: entry.spec.reads_external,
+                writes_external: entry.spec.writes_external,
+                callees: entry.spec.callees.clone(),
+                callers: std::collections::BTreeSet::new(),
+                dependent_specializations: std::collections::BTreeSet::new(),
+                dependent_retained_ports: std::collections::BTreeSet::new(),
+                eval_slot: Some(eval_slot),
+                uses_secret_or_cryptosafe: uses_secret,
+            };
+            self.by_name.insert(entry.spec.name.clone(), slot);
+            self.slots.insert(slot, slot_rec);
+            slots.push(slot);
+        }
+        Ok(slots)
+    }
 }
