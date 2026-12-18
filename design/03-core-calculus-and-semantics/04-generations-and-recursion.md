@@ -108,6 +108,112 @@ generation `t` from committed earlier generations.
      (identity witness) or `grid[2 * i + 1]*.relax()` (affine witness) writes
      provably distinct entries `grid'[idx(i)]` and updates `grid` on every path.
 
+### Reading Mutated Loop State Out (Standard Notation, `.` Exposure, and Both Readout Forms)
+
+**Normative.** Every loop state variable is updated with standard primed
+generation notation (`x' = ...`, `x' <- ...`, or `x*.m(...)`), and its
+visibility outside the loop is controlled by whether it carries a leading `.`:
+
+| Notation | Meaning | How to Read Outside the Loop |
+|---|---|---|
+| `initial x = e0; ... x' = next;` *(no leading `.`)* | **Private** loop-carried generation variable; hidden from frames and loop result unless returned in a Form 3 tail. | Return via a Form 3 bare trailing expression (`x'` for final `s_N`; bare `x` yields penultimate `s_{N-1}`). |
+| `initial .x = e0; ... x' = next;` *(leading `.` on `initial`)* | **Dot-exposed** generation variable; exported on the Form 2 final-frame record and `w::frames[t]`, including when `x'` is updated inside `if`/`match` branches. | Read as `res.x` on the loop result record (`res = loop { ... }; res.x` or inline `loop { ... }.x`). |
+| `initial x = e0; ... .x' = next;` *(leading `.` on top-level update)* | **Dot-exposed post-update** field on the Form 2 final-frame record (top-level only; nested `.x' = ...` inside `if`/`match` is rejected with `E_DOT_ON_STATE_UPDATE`). | Read as `res.x'` on the loop result record (`res = loop { ... }; res.x'` or inline `loop { ... }.x'`). |
+
+There are therefore **two** ways to read mutated state out of a `loop` (and
+they cannot be mixed in the same loop, `E_BLOCK_BARE_WITH_EXPOSED`):
+
+1. **Form 3 — Bare trailing expression (single value directly):** Place a
+   single bare expression at the end of the loop body (`acc'` for the final
+   computed state `s_N`, or `s_0` if 0 steps ran; bare `acc` reads the
+   pre-update value `s_{N-1}` from step `t - 1`).
+2. **Form 2 — Dot-exposed final-frame record (one or more named fields):**
+   Omit any bare trailing expression and expose fields with leading `.` on
+   `initial .x = ...;`, top-level `.x' = ...;`, or top-level step locals
+   `.y = ...;`. The `loop` evaluates to the final frame record, whose fields
+   are accessed with `.x` / `.x'` / `.y`.
+
+<pre><code><i>// 1. Form 3 readout: unexposed `initial acc`, final value via trailing `acc'`</i>
+sum_to(n: <b>int</b>) -&gt; <b>int</b> = <b>loop</b> i {
+  <b>initial</b> acc = 0;
+  <b>while</b> i &lt; n;
+  acc' = acc + i;
+  acc'  <i>// final state s_N (bare `acc` would return penultimate s_{N-1})</i>
+};
+
+<i>// 2. Form 2 readout: dot-exposed final-frame record via `initial .x` &amp; `.y'`</i>
+stats(n: <b>int</b>) -&gt; <b>int</b> {
+  r = <b>loop</b> i {
+    <b>initial</b> .total = 0;  <i>// exposed as r.total (works across if/match arms)</i>
+    <b>initial</b> last = 0;  <i>// private initial; exposed below as r.last'</i>
+    <b>while</b> i &lt; n;
+    <b>if</b> i <b>mod</b> 2 == 0 {
+      total' = total + i;
+    };
+    .last' = i;  <i>// top-level dot-exposed post-update field</i>
+  };
+  r.total + r.last'
+}</code></pre>
+
+### Mutating Method Calls (`inst*.method(...)`) and Pure-Method Desugaring
+
+**Normative.** Zed has **no `mut` keyword and no in-place mutation inside
+methods**. A method invoked via `inst*.method(args...)` is an ordinary pure
+method on the receiver type `S` that reads immutable `this` and returns the
+updated value (typically via functional update `this with { field = ... }`, or
+by constructing `S(...)`).
+
+Two return signatures are supported for `inst*.method(args...)`:
+
+1. **State-only (`-> S`):** Returns the updated receiver value. At the call
+   site, `inst*.m(a);` desugars identically to `inst' = inst.m(a);`.
+2. **State + return value (`-> (S, R)`):** When a method on carrier `S`
+   returns a 2-tuple `(S', R)` whose first element matches `S` (and `S` itself
+   is not that 2-tuple), `val = inst*.m(a);` desugars identically to
+   `(inst', val) = inst.m(a);` — committing `result.0` as the next generation
+   `inst'` and yielding `result.1` as the expression value.
+
+<pre><code><b>struct</b> Counter { n: <b>int</b>, step: <b>int</b> }
+
+<i>// Pure methods: NO `mut` keyword — return the updated struct (or (S, R) pair).</i>
+Counter.bump(d: <b>int</b>) -&gt; Counter = <b>this with</b> { n = <b>this</b>.n + d };
+
+Counter.take(d: <b>int</b>) -&gt; (Counter, <b>int</b>) = (<b>this with</b> { n = <b>this</b>.n + d }, <b>this</b>.n);
+
+run_counters(k: <b>int</b>) -&gt; <b>int</b> {
+  <i>// Form 3 readout with state-only `c*.bump(...)`:</i>
+  final_c = <b>loop</b> i {
+    <b>initial</b> c = Counter(n: 0, step: 2);
+    <b>while</b> i &lt; k;
+    c*.bump(c.step);  <i>// desugars to: c' = c.bump(c.step);</i>
+    c'
+  };
+  <i>// Form 2 final-frame readout with value-returning `c*.take(...)`:</i>
+  frame = <b>loop</b> i {
+    <b>initial</b> .c = Counter(n: 0, step: 2);
+    <b>initial</b> prev_sum = 0;
+    <b>while</b> i &lt; k;
+    old = c*.take(c.step);  <i>// desugars to: (c', old) = c.take(c.step);</i>
+    .prev_sum' = prev_sum + old;
+  };
+  final_c.n + frame.c.n + frame.prev_sum'
+}</code></pre>
+
+- **Nested place paths (`outer.sub.c*.m(a)`, `grid[j]*.m(a)`, `mp[k]*.m(a)`):**
+  The compiler peels field and index projections once (`RecordGet` /
+  `ArrayGet` / `MapGet`), invokes `m` once on the leaf, and functionally
+  rebuilds the path back to the root generation variable (`RecordWith` /
+  `ArraySet` / `MapSet` into `outer'` / `grid'` / `mp'`), enforcing the same
+  single-write-per-branch rule (`<= 1` write per reachable path) and algebraic
+  injectivity witnesses inside `for` waves.
+- **Zero-allocation in-place execution:** Even though `method()` is pure,
+  loop `Theta` scalar replacement (`SROA`) + hot inlining lowers loop-carried
+  struct fields directly into CPU registers (`0 B` heap allocation). When a
+  struct remains heap-resident (e.g., stored in a collection or across a
+  non-inlined call), Perceus `RC == 1` in-place reuse observes that the
+  previous generation `inst` is uniquely owned and dead once consumed, reusing
+  its memory slot and overwriting only the changed field(s) in place.
+
 ---
 
 ## 4.2 Static Boundary Coverage, Dynamic Lookbacks, and Wavefront Acyclicity

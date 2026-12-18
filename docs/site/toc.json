@@ -387,7 +387,7 @@
           "bfsLevel": 1,
           "summary": "Model your data with immutable structs, make updated copies with `with { ... }`, and handle every case of a union safely with `match` — the compiler checks nothing is forgotten.",
           "highlights": [
-            "Structs never change: `p with { x = 10 }` returns an updated copy, and when nobody else uses the old one Zed reuses its memory in place.",
+            "Structs never change: `p with { x = 10 }` returns an updated copy, and pure methods returning `this with { ... }` (or `(S, R)`) also power zero-alloc `inst*.method()` updates inside loops.",
             "Unions like `#east | #north | #diag` list every possible case right in the type.",
             "`match` must cover every case — add a new one and the compiler points to every place that needs updating."
           ],
@@ -822,9 +822,9 @@
           "bfsLevel": 3,
           "summary": "Many simulations and streams only ever look back a few steps (like the last two Fibonacci numbers). Zed keeps just that small window, so memory use stays constant no matter how long it runs.",
           "highlights": [
-            "Loops that only need the last few states run in constant memory — no ever-growing history arrays.",
-            "Primed updates (`prev' = curr; curr' = prev + curr;`) describe the next step without overwriting anything mid-step.",
-            "Step through the ring-buffer visualizer below to see a fixed set of slots being reused."
+            "Primed updates (`x' = ...`) define step `t` from step `t - 1` (`x`) without clobbering mid-step; read results out via a trailing `x'` (Form 3) or dot-exposed final frame (`initial .x` / top-level `.x' =`, Form 2).",
+            "Struct mutation via `inst*.method()` calls an ordinary pure method (no `mut` keyword) returning `S` (`this with { ... }`) or `(S, R)`, compiled in place via loop SROA and Perceus `RC == 1` reuse.",
+            "Loops that only need the last few states run in constant memory — step through the ring-buffer visualizer below to see fixed slots being reused."
           ],
           "example": {
             "code": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nsteps = 10;\nfib(n: steps)",

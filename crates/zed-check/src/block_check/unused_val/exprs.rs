@@ -8,7 +8,9 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, CallArg, DisplayExpr, Expr, ExprId, StmtId, StringPart};
+use zed_syntax::ast::{
+    AstArena, CallArg, DisplayExpr, Expr, ExprId, StmtId, StringPart, primed_base_name,
+};
 
 use super::collect::{CollectCtx, LoopFrame, Work};
 use super::stmts::{block_has_bare_return, prebind_block_local_fns, prebind_loop_initials};
@@ -28,9 +30,16 @@ pub(super) fn step_expr(
         return;
     };
     match expr {
-        Expr::Name(_) => {
+        Expr::Name(sym) => {
             if let Some(res) = ctx.inputs.resolved.expr_resolution(id) {
                 ctx.record_resolution(owner, res);
+            }
+            if !ctx.loops.is_empty()
+                && let Some(base_str) = primed_base_name(ctx.inputs.interner, *sym)
+                && let Some(base_sym) = ctx.inputs.interner.get(base_str)
+                && let Some((_, base_node)) = ctx.lookup_loop_var(base_sym)
+            {
+                ctx.graph.add_edge(owner, base_node);
             }
         }
         Expr::Block { stmts, tail } => step_block(ctx, id, stmts, *tail, owner, depth),
@@ -359,5 +368,67 @@ fn record_frames_field_read(
             }
             _ => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_diag::W_UNUSED_VALUE;
+    use zed_intern::Interner;
+    use zed_resolve::resolve_unit;
+    use zed_span::FileId;
+    use zed_syntax::parse_module;
+
+    use crate::{CheckConfig, check_unit_with_config, standard_prelude_with_collections};
+
+    fn unused_warnings(src: &str) -> Vec<String> {
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(0), src, &mut interner);
+        assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
+        let prelude = standard_prelude_with_collections(&mut interner);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+        let typed = check_unit_with_config(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &mut interner,
+            Some(src),
+            CheckConfig::DOT_ASSIGN,
+        );
+        typed
+            .diags
+            .as_slice()
+            .iter()
+            .filter(|d| d.code == W_UNUSED_VALUE)
+            .map(|d| d.headline.clone())
+            .collect()
+    }
+
+    #[test]
+    fn mut_method_primed_tail_marks_initial_live_and_dead_still_warns() {
+        let live_src = "struct Counter { n: int, step: int }\n\
+            Counter.bump(d: int) -> Counter = this with { n = this.n + d };\n\
+            f(k: int) -> int = {\n\
+              res = loop i {\n\
+                initial c = Counter(n: 0, step: 2);\n\
+                while i < k;\n\
+                c*.bump(c.step);\n\
+                c'\n\
+              };\n\
+              res.n\n\
+            };\n";
+        assert!(unused_warnings(live_src).is_empty());
+
+        let dead_src = "struct Counter { n: int, step: int }\n\
+            Counter.bump(d: int) -> Counter = this with { n = this.n + d };\n\
+            f(k: int) -> int = loop i {\n\
+              initial dead = Counter(n: 0, step: 2);\n\
+              while i < k;\n\
+              dead*.bump(dead.step);\n\
+              i\n\
+            };\n";
+        let warns = unused_warnings(dead_src);
+        assert_eq!(warns.len(), 1, "expected 1 warning, got {warns:?}");
+        assert!(warns[0].contains("dead"), "got {warns:?}");
     }
 }

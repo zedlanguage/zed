@@ -182,9 +182,7 @@ Declaration order NEVER ranks overloads (within a unit or across units):
 Three import forms are legal in any block or unit top level (no wildcard imports):
 
 <pre><code><b>import</b> geometry.shapes;  <i>// qualified: shapes.area(...)</i>
-
 <b>import</b> geometry.shapes <b>as</b> g;  <i>// aliased:   g.area(...)</i>
-
 <b>import</b> geometry.shapes.{area, Rect};  <i>// selective: area(...), Rect(...)</i></code></pre>
 
 1. **Four-tier resolution order:** (1) enclosing block scopes (innermost outward, including block-scoped imports), (2) unit top level (including `local`), (3) top-level selective imports, (4) manifest `prelude` unit.

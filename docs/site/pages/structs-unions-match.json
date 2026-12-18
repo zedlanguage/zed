@@ -7,7 +7,7 @@
   "title": "Structs, `with` Updates & Exhaustive `match`",
   "summary": "Model your data with immutable structs, make updated copies with `with { ... }`, and handle every case of a union safely with `match` — the compiler checks nothing is forgotten.",
   "highlights": [
-    "Structs never change: `p with { x = 10 }` returns an updated copy, and when nobody else uses the old one Zed reuses its memory in place.",
+    "Structs never change: `p with { x = 10 }` returns an updated copy, and pure methods returning `this with { ... }` (or `(S, R)`) also power zero-alloc `inst*.method()` updates inside loops.",
     "Unions like `#east | #north | #diag` list every possible case right in the type.",
     "`match` must cover every case — add a new one and the compiler points to every place that needs updating."
   ],
@@ -17,12 +17,13 @@
   ],
   "seeAlso": [
     "failure-as-data",
+    "frames-dbsp",
     "perceus-persistent"
   ],
   "sections": [
     {
       "heading": "Immutable Updates Without Boilerplate",
-      "body": "When updating one field of a struct, `with { ... }` copies only what changed — and under the hood, Zed reuses the memory in place whenever nobody else holds a reference to the old value. Combining structs with `match` makes state transitions concise and impossible to leave half-handled.",
+      "body": "When updating one field of a struct, `with { ... }` copies only what changed — and under the hood, Zed reuses the memory in place whenever nobody else holds a reference to the old value. In loops, calling `inst*.method()` invokes these exact same pure `this with { ... }` methods (returning `S` or `(S, R)`) with no `mut` keyword, compiling directly to register SROA or Perceus `RC == 1` in-place updates (see Sliding Windows & Incremental Streams). Combining structs with `match` makes state transitions concise and impossible to leave half-handled.",
       "keyPoints": [
         "Use the radio control below to move the robot north, east, or sprint diagonally and watch its Manhattan distance from the origin update.",
         "Try adding a new direction atom like `#west` to the union — Zed will tell you right away if you forget to handle it in `match`!"

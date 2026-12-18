@@ -38,6 +38,42 @@ safe_div(a: int, b: int) -> int =
 main() -> int = classify(-5) + safe_div(10, 0) + safe_div(-7, 2);
 ```
 
+## Loops, State Mutation, and Reading Results Out
+
+Inside `loop i { ... }`, bare `x` reads the previous step (`t - 1`) and `x'`
+defines the next step (`t`). There are two ways to read mutated state out:
+
+1. **Trailing expression (Form 3, no leading `.`):** Declare private
+   `initial acc = 0;`, write `acc' = next;`, and end with `acc'` for the final
+   value (bare `acc` returns the penultimate value).
+2. **Dot-exposed final frame (Form 2, leading `.`):** Expose fields with
+   `initial .total = 0;` (read as `r.total`, works inside branches) or a
+   top-level `.last' = next;` (read as `r.last'`).
+
+```zed
+sum_tail(n: int) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  acc' = acc + i;
+  acc'
+};
+
+sum_frame(n: int) -> int {
+  r = loop i {
+    initial .total = 0;
+    initial last = 0;
+    while i < n;
+    if i mod 2 == 0 {
+      total' = total + i;
+    };
+    .last' = i;
+  };
+  r.total + r.last'
+}
+
+main() -> int = sum_tail(5) + sum_frame(5);
+```
+
 ## Inline Test Tables
 
 Attach `test { input -> expected, ... }` directly to any function declaration

@@ -289,11 +289,17 @@ bad_else(a: int, b: int) -> int = a div b else 0;              // ✗ E_SYN_BARE
 bad_hole(x: int) -> int = ?;                                   // ✗ E_TYPED_HOLE
 ```
 
-## 5. Loops, Generations, Carry-Forward, & `::frames` Lookback ([`03-04 §4.1–§4.6`](./03-core-calculus-and-semantics/04-generations-and-recursion.md#41-mutable-state-as-gen---t), [`03-05b §3`](./03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md#3-path-sensitive-single-mutation-per-loop-iteration-enforcement))
+## 5. Loops, Generations, Mutating Methods (`*.`), & `::frames` Lookback ([`03-04 §4.1–§4.6`](./03-core-calculus-and-semantics/04-generations-and-recursion.md#41-mutable-state-as-gen---t), [`03-05b §3`](./03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md#3-path-sensitive-single-mutation-per-loop-iteration-enforcement))
 
-- **Generations:** `loop [t] { initial [.]acc = 0; while c; | until c; [if stop { break; };] [.]acc' = next; [tail] }` (Form 3 returns bare `tail` — write `acc'` for the final value since bare `acc` always holds the pre-update value of step `t` and returns the penultimate value; Form 2 exposes `.x` via `initial .x` or `.x'` via top-level `.x' = ...;`, commonly extracted inline via `loop i { initial .out: [int] = []; while i < n; out' = out.push(i); }.out` or `loop i { initial acc = 0; ... .acc' = acc + v; }.acc'`). Any statement or expression inside the loop body (except pre-step `while` guards, which emit `E_GEN_PRIMED_READ`) may read `acc'`, DAG-scheduled strictly after `acc' = ...` computes (cycles fail closed with `E_GEN_BREAK_CHECKPOINT_CYCLE`). `for x in xs { ... }` also supports `while`/`until`/`break;` stops.
-- **Carry-forward & single-write:** Unwritten state carries forward automatically — **never** write `x' = x;` (`W_REDUNDANT_SELF_NEXT_ASSIGN`; shadowed local `x = f(); x' = x;` is clean). Writing `x'` twice on one path fails (`E_DUPLICATE_NEXT_STATE_ASSIGN`), as does nested/non-loop `.x' = ...;` (`E_DOT_ON_STATE_UPDATE`).
-- **Lookback, retention, & disjoint mutation:** Inside a named loop `w = loop t { ... }`, read earlier steps with proved lag `k >= 1` via `w::frames[t - k].x` and seed negative sentinels via `initial w::frames[-2].p = -1;`. Outside the loop, bound retained history with `w::frames with bound(k)` (`O(k)` ring; zero history allocated unless `::frames` is demanded in runtime code). `break;` checkpoints tag skipped step fields with `#skippedByBreak`. Disjoint in-place mutation uses `xs*.push(v)` / `g[j]*.relax(d)` with static injectivity proofs.
+- **Standard mutation notation (with vs. without leading `.`) & the two ways to read results out:** Inside `loop [t] { ... }`, bare `x` always reads step `t - 1` (pre-update) and `x'` defines step `t` (`x' = next;`, `x' <- e;`, or `x*.m(...)`). Any statement/expression in the loop except pre-step `while` guards (`E_GEN_PRIMED_READ`) may read `x'`, DAG-scheduled after `x'` computes (cycles fail with `E_GEN_BREAK_CHECKPOINT_CYCLE`). Never mix Form 2 dot-exposure and Form 3 bare tail (`E_BLOCK_BARE_WITH_EXPOSED`):
+  1. **Form 3 — Bare trailing expression (no leading `.`):** Declare private `initial acc = 0;`, update `acc' = next;`, and end with a single bare tail **`acc'`** to return the **final** post-step value `s_N` (or `s_0` on `0` steps). **Trap:** ending with bare `acc` returns the **penultimate** value `s_{N-1}`!
+  2. **Form 2 — Dot-exposed final-frame record (leading `.`):** Omit any bare tail and dot-expose state either on `initial .x = e0;` (read as `r.x` — works even when `x'` is updated inside `if`/`match` branches) or on a top-level update `.x' = next;` (read as `r.x'`; nested `.x' = ...;` inside `if`/`match` fails with `E_DOT_ON_STATE_UPDATE`), commonly extracted inline via `loop i { initial .out: [int] = []; ... out' = out.push(i); }.out` or `loop i { initial acc = 0; ... .acc' = acc + v; }.acc'`.
+- **Mutating method calls (`inst*.method(...)`) — pure methods, zero `mut`:** Inside `method()` itself there is **no in-place mutation and no `mut` keyword** — write an ordinary pure method reading `this` and returning the updated value (`this with { ... }` or `S(...)`):
+  - **State-only (`-> S`):** `c*.bump(d);` desugars to `c' = c.bump(d);`.
+  - **State + return value (`-> (S, R)`):** `old = c*.take(d);` desugars to `(c', old) = c.take(d);` (commits `result.0` as `c'`, yields `result.1`).
+  - **Nested paths & zero-alloc execution:** `outer.sub.c*.m(a)` / `g[j]*.m(a)` peels fields/indices, calls `m` once on the leaf, and rebuilds back to `outer'` / `g'`. Loop `Theta` SROA + hot inlining keeps fields in CPU registers (`0 B` heap), and heap-resident structs reuse dead `RC == 1` slots in place via Perceus.
+- **Carry-forward & single-write:** Unwritten state carries forward automatically — **never** write `x' = x;` (`W_REDUNDANT_SELF_NEXT_ASSIGN`; shadowed local `x = f(); x' = x;` is clean). Writing `x'` twice on one path fails (`E_DUPLICATE_NEXT_STATE_ASSIGN`), as does nested/non-loop `.x' = ...;` (`E_DOT_ON_STATE_UPDATE`). `for x in xs { ... }` also supports `while`/`until`/`break;` stops.
+- **Lookback, retention, & injective `for` waves:** Inside a named loop `w = loop t { ... }`, read earlier steps with proved lag `k >= 1` via `w::frames[t - k].x` and seed negative sentinels via `initial w::frames[-2].p = -1;`. Outside the loop, bound retained history with `w::frames with bound(k)` (`O(k)` ring; zero history allocated unless `::frames` is demanded in runtime code). `break;` checkpoints tag skipped step fields with `#skippedByBreak`. Disjoint batch mutation uses `xs*.push(v)` / `g[j]*.relax(d)` with static injectivity proofs.
 
 ```zed
 // Transition helper returning `(prev_doubled, next_cur)` for multi-target loop update.
@@ -325,6 +331,40 @@ main() -> int {
   r = sum_record(6);
   sum_evens(6) + r.total
 }
+```
+
+```zed
+struct Counter { n: int, step: int }
+
+// Pure methods (no `mut`): return `Counter` (`-> S`) or `(Counter, int)` (`-> (S, R)`).
+Counter.bump(d: int) -> Counter = this with { n = this.n + d };
+
+Counter.take(d: int) -> (Counter, int) = (this with { n = this.n + d }, this.n);
+
+// Readout 1 (Form 3): private `initial c`, bare trailing `c'` returns final state.
+count_tail(k: int) -> int {
+  final_c = loop i {
+    initial c = Counter(n: 0, step: 2);
+    while i < k;
+    c*.bump(c.step);
+    c'
+  };
+  final_c.n
+}
+
+// Readout 2 (Form 2): dot-exposed final frame (`initial .c` -> `r.c`, `.seen'`).
+count_frame(k: int) -> int {
+  r = loop i {
+    initial .c = Counter(n: 0, step: 2);
+    initial seen = 0;
+    while i < k;
+    old = c*.take(c.step);
+    .seen' = seen + old;
+  };
+  r.c.n + r.seen'
+}
+
+main() -> int = count_tail(4) + count_frame(4);
 ```
 
 ```zed

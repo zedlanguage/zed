@@ -25,23 +25,46 @@ main() -> int = match find_code(4) {
 };
 ```
 
-## Structs and Functional Updates (`with`)
+## Structs, Functional Updates (`with`), and `inst*.method()`
 
 Structs are immutable value aggregates. Construct them with named fields and
 derive updated copies with `base with { field = value }`.
 
+In a `loop`, `inst*.method(args)` calls an ordinary **pure** method (no `mut`
+keyword) that returns either the updated struct `S` (`c*.bump(d);` desugars to
+`c' = c.bump(d);`) or a 2-tuple `(S, R)` (`old = c*.take(d);` desugars to
+`(c', old) = c.take(d);`). Loop `Theta` SROA and Perceus `RC == 1` reuse
+compile these updates to zero-allocation in-place mutation.
+
 ```zed
 struct Point {
-    x: int,
-    y: int,
+  x: int,
+  y: int,
 }
 
 shift_x(p: Point, dx: int) -> Point = p with { x = p.x + dx };
 
+Point.bump(dx: int) -> Point = this with { x = this.x + dx };
+
+Point.take_x(dx: int) -> (Point, int) = (this with { x = this.x + dx }, this.x);
+
 main() -> int = {
-    p0 = Point(x: 3, y: 4);
-    p1 = shift_x(p0, 7);
-    p1.x + p1.y
+  p0 = Point(x: 3, y: 4);
+  p1 = shift_x(p0, 7);
+  r = loop i {
+    initial .p = p1;
+    initial prev = 0;
+    while i < 3;
+    old = p*.take_x(2);
+    .prev' = prev + old;
+  };
+  p2 = loop i {
+    initial p = r.p;
+    while i < 2;
+    p*.bump(1);
+    p'
+  };
+  p2.x + p2.y + r.prev'
 };
 ```
 

@@ -7,9 +7,9 @@
   "title": "Sliding Windows & Incremental Streams",
   "summary": "Many simulations and streams only ever look back a few steps (like the last two Fibonacci numbers). Zed keeps just that small window, so memory use stays constant no matter how long it runs.",
   "highlights": [
-    "Loops that only need the last few states run in constant memory — no ever-growing history arrays.",
-    "Primed updates (`prev' = curr; curr' = prev + curr;`) describe the next step without overwriting anything mid-step.",
-    "Step through the ring-buffer visualizer below to see a fixed set of slots being reused."
+    "Primed updates (`x' = ...`) define step `t` from step `t - 1` (`x`) without clobbering mid-step; read results out via a trailing `x'` (Form 3) or dot-exposed final frame (`initial .x` / top-level `.x' =`, Form 2).",
+    "Struct mutation via `inst*.method()` calls an ordinary pure method (no `mut` keyword) returning `S` (`this with { ... }`) or `(S, R)`, compiled in place via loop SROA and Perceus `RC == 1` reuse.",
+    "Loops that only need the last few states run in constant memory — step through the ring-buffer visualizer below to see fixed slots being reused."
   ],
   "prerequisites": [
     "ddg-parallelism",
@@ -27,6 +27,15 @@
         "Slide `steps` up to 20 to watch Fibonacci grow while only two numbers are ever stored.",
         "Swap the two update lines in the editor — you get exactly the same answer.",
         "The same idea powers Zed streams: each new input only updates what changed instead of recomputing everything."
+      ]
+    },
+    {
+      "heading": "Reading Loop State Out and Mutating Structs With `inst*.method()`",
+      "body": "Inside a `loop`, bare `x` always reads step `t - 1` and `x'` defines step `t`. There are two ways to read mutated state out: (1) keep `initial acc = 0;` private (no leading `.`) and end the loop with a bare trailing expression `acc'` for the final state (`acc` alone returns the penultimate state), or (2) mark state with a leading `.` (`initial .c = ...;` read as `r.c`, or top-level `.seen' = ...;` read as `r.seen'`) so the loop returns the final frame as a record. For structs, `c*.bump(d)` and `old = c*.take(d)` do not mutate inside the method — `bump` and `take` are ordinary pure methods returning `this with { ... }` (or `(newState, returnVal)`), and `*.` desugars to `c' = c.bump(d)` / `(c', old) = c.take(d)` while loop SROA and Perceus `RC == 1` reuse eliminate all allocations.",
+      "keyPoints": [
+        "No leading `.` (`initial acc = 0; ... acc' = ...; acc'`) returns one value directly via the trailing expression (`acc'` = final step).",
+        "Leading `.` (`initial .c = ...;` or top-level `.seen' = ...;`) exports fields on the loop's final-frame record (`r.c`, `r.seen'`).",
+        "Inside `Counter.bump` and `Counter.take`, there is no `mut` keyword — pure `this with { ... }` compiles to zero-allocation in-place updates."
       ]
     }
   ],
@@ -54,6 +63,18 @@
       "expectedTypes": [
         "result: { band: int, scaled: int, total: int }"
       ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "frames-struct-mut-method",
+      "title": "Loop mutation, both readout forms, and `inst*.method()`",
+      "description": "Compares Form 3 trailing `acc'` readout, Form 2 dot-exposed final-frame readout (`initial .c` and top-level `.seen'`), and pure `this with { ... }` methods invoked via `c*.bump()` and `old = c*.take()`.",
+      "code": "//@control steps slider min=1 max=10 step=1 label=\"Loop steps\"\n//@control delta slider min=1 max=5 step=1 label=\"Step delta\"\n//@output tailVal number label=\"Form 3 tail (acc')\"\n//@output bumpedVal number label=\"c*.bump() via .c\"\n//@output takenSum number label=\"c*.take() via .seen'\"\nstruct Counter { n: int, step: int }\n\n// Pure methods (no mut keyword): return new state S or (S, R) pair\nCounter.bump(d: int) -> Counter = this with { n = this.n + d };\nCounter.take(d: int) -> (Counter, int) = (this with { n = this.n + d }, this.n);\n\nsteps = 4;\ndelta = 3;\n\n// 1. Standard mutation without leading \".\" -> read out via trailing acc'\n.tailVal = loop i {\n  initial acc = 0;\n  while i < steps;\n  acc' = acc + delta;\n  acc'\n};\n\n// 2. State-only c*.bump() with dot-exposed initial .c -> read out via .c.n\n.bumpedVal = loop i {\n  initial .c = Counter(n: 0, step: delta);\n  while i < steps;\n  c*.bump(c.step);\n}.c.n;\n\n// 3. Value-returning c*.take() + top-level .seen' -> read out via .seen'\nframe = loop i {\n  initial .c = Counter(n: 0, step: delta);\n  initial seen = 0;\n  while i < steps;\n  old = c*.take(c.step);\n  .seen' = seen + old;\n};\n.takenSum = frame.seen';",
+      "expectedOutput": "record:{tailVal=int:12,bumpedVal=int:12,takenSum=int:18}",
+      "expectedTypes": [
+        "result: {| bumpedVal: int, tailVal: int, takenSum: int |}"
+      ]
     }
   ],
   "experiments": [
@@ -65,6 +86,15 @@
       "mode": "executable",
       "tryCode": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nsteps = 15;\nfib(n: steps)",
       "expectedOutput": "int:610"
+    },
+    {
+      "id": "frames-struct-mut-method-try",
+      "title": "Run `c*.bump()` and `c*.take()` for 6 steps of +2",
+      "prompt": "Set `steps` to 6 and `delta` to 2 to see `tailVal = 12`, `bumpedVal = 12`, and `takenSum = 0+2+4+6+8+10 = 30`.",
+      "hint": "Notice `c*.bump(c.step)` updates `c'` while `old = c*.take(c.step)` updates `c'` AND returns the previous `c.n`.",
+      "mode": "executable",
+      "tryCode": "//@control steps slider min=1 max=10 step=1 label=\"Loop steps\"\n//@control delta slider min=1 max=5 step=1 label=\"Step delta\"\n//@output tailVal number label=\"Form 3 tail (acc')\"\n//@output bumpedVal number label=\"c*.bump() via .c\"\n//@output takenSum number label=\"c*.take() via .seen'\"\nstruct Counter { n: int, step: int }\n\n// Pure methods (no mut keyword): return new state S or (S, R) pair\nCounter.bump(d: int) -> Counter = this with { n = this.n + d };\nCounter.take(d: int) -> (Counter, int) = (this with { n = this.n + d }, this.n);\n\nsteps = 6;\ndelta = 2;\n\n// 1. Standard mutation without leading \".\" -> read out via trailing acc'\n.tailVal = loop i {\n  initial acc = 0;\n  while i < steps;\n  acc' = acc + delta;\n  acc'\n};\n\n// 2. State-only c*.bump() with dot-exposed initial .c -> read out via .c.n\n.bumpedVal = loop i {\n  initial .c = Counter(n: 0, step: delta);\n  while i < steps;\n  c*.bump(c.step);\n}.c.n;\n\n// 3. Value-returning c*.take() + top-level .seen' -> read out via .seen'\nframe = loop i {\n  initial .c = Counter(n: 0, step: delta);\n  initial seen = 0;\n  while i < steps;\n  old = c*.take(c.step);\n  .seen' = seen + old;\n};\n.takenSum = frame.seen';",
+      "expectedOutput": "record:{tailVal=int:12,bumpedVal=int:12,takenSum=int:30}"
     }
   ],
   "visualizer": {

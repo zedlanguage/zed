@@ -20,11 +20,12 @@ import check.block_check.unused_val.stmts.{
   prebind_loop_initials,
 };
 import check.s3_core.env.{rv_expr_resolution};
-import intern.interner.{SymId, interner_resolve};
+import intern.interner.{SymId, interner_get, interner_resolve};
 import resolve.model.{DefId};
 import syntax.ast.{arena_expr};
 import syntax.ast.expr.{Expr};
 import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.gen.{primed_base_name};
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Records selected call target or fallback AST expression resolution onto [owner].
@@ -381,9 +382,23 @@ step_expr(
   if ctx.eff.dead_branches.contains(id) { ctx } else {
     match arena_expr(ctx.inputs.ast, id) {
       #none -> ctx,
-      #name(_) -> match rv_expr_resolution(ctx.inputs.resolved, id) {
-        #none -> ctx,
-        res -> ctx_record_resolution(ctx, owner, res),
+      #name(sym) -> {
+        c1 = match rv_expr_resolution(ctx.inputs.resolved, id) {
+          #none -> ctx,
+          res -> ctx_record_resolution(ctx, owner, res),
+        };
+        if c1.loops.len > 0 {
+          match primed_base_name(c1.inputs.interner, sym) {
+            #none -> c1,
+            base_str -> match interner_get(c1.inputs.interner, base_str) {
+              #none -> c1,
+              base_sym -> match ctx_lookup_loop_var(c1, base_sym) {
+                #none -> c1,
+                (_, base_node) -> c1 with { graph = ug_add_edge(c1.graph, owner, base_node) },
+              },
+            },
+          }
+        } else { c1 }
       },
       #block(b) -> step_block(ctx, id, b.stmts, b.tail, owner, depth),
       #loop(lp) -> step_loop_expr(ctx, lp.body, owner, depth, loop_bind),
