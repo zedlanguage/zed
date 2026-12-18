@@ -1,0 +1,68 @@
+//! Pure 4-way differential parity and Core-0 PMU entrypoint for `agent_review`.
+//!
+//! Exercises linear `O(n)` RFC-8259 JSON serialization (`codec`), BLAKE3 keyed/unkeyed digest hex formatting
+//! (`b3_compress`), and zero-allocation polynomial string hashing.
+
+import b3_compress.{b3_digest_hex, b3_hash_bytes};
+import codec.{json_int_array, json_str_array, poly_str_hash};
+
+/// Builds a deterministic integer array `[0, 1, ..., n - 1]`.
+///
+/// ## Params
+/// - [n]: Element count (`>= 0`).
+///
+/// ## Returns
+/// Array of `n` sequential integers.
+local build_seq_ints(n: int) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push(i);
+}.acc;
+
+/// Builds a deterministic array of fixed-width 4-digit integers for uniform `1x -> 8x` scaling.
+///
+/// ## Params
+/// - [n]: Element count (`>= 0`).
+///
+/// ## Returns
+/// Array of `n` integers in `1000..=9999`.
+local build_fixed_ints(n: int) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push(1000 + i mod 9000);
+}.acc;
+
+/// Runs a fixed-size deterministic `agent_review` parity workload for 4-way oracle checks.
+///
+/// ## Returns
+/// Combined byte-length checksum across JSON array encoding and BLAKE3 hex digest (`118`).
+main() -> int {
+  js_ints = json_int_array(build_seq_ints(12));
+  js_strs = json_str_array(["alpha", "beta\"q", "gamma"]);
+  dig = b3_digest_hex(b3_hash_bytes([122, 101, 100, 99]));
+  js_ints.byte_len + js_strs.byte_len + dig.byte_len
+}
+
+/// Linear `1x -> 8x` allocating benchmark for `O(n)` JSON integer array serialization.
+///
+/// ## Params
+/// - [n]: Number of fixed-width integers to encode (`>= 1`).
+///
+/// ## Returns
+/// Byte length of the serialized JSON array.
+bench_agent_codec_json_linear(n: int) -> int = json_int_array(build_fixed_ints(n)).byte_len;
+
+/// Linear `1x -> 8x` zero-allocation polynomial hash benchmark over [reps] iterations.
+///
+/// ## Params
+/// - [payload]: Pre-allocated UTF-8 string passed from outside the measured closure.
+/// - [reps]: Number of hash evaluations (`>= 0`).
+///
+/// ## Returns
+/// Accumulated masked hash checksum.
+bench_agent_poly_hash_zero(payload: Utf8String, reps: int) -> int = loop i {
+  initial .acc = 0;
+  while i < reps;
+  h = poly_str_hash(payload);
+  acc' = bitXor(acc, h + i);
+}.acc;

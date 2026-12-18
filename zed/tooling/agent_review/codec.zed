@@ -115,15 +115,15 @@ local json_needs_escape(s: Utf8String) -> bool {
 json_str(s: Utf8String) -> Utf8String = if !json_needs_escape(s) { "\"" ++ s ++ "\"" } else {
   clen = s.len;
   inner = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < clen;
     ch = s.char_at(i) else #outOfBounds -> "";
     piece = if ch.byte_len == 1 {
       b = ch.byte_at(0) else #outOfBounds -> 32;
       if b is int[0..=127] then json_escape_ascii(b) else ch
     } else { ch };
-    acc' = acc ++ piece;
-  }.acc;
+    acc' = acc.push(piece);
+  }.acc.concat("");
   "\"" ++ inner ++ "\""
 };
 
@@ -176,11 +176,11 @@ json_field_raw(key: Utf8String, raw: Utf8String) -> Utf8String = json_str(key) +
 /// JSON array literal `[...]`.
 json_str_array(xs: [Utf8String]) -> Utf8String {
   body = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < xs.len;
     item = json_str(xs[i] else #outOfBounds -> "");
-    acc' = if i == 0 then item else acc ++ "," ++ item;
-  }.acc;
+    acc' = acc.push(item);
+  }.acc.concat(",");
   "[" ++ body ++ "]"
 }
 
@@ -193,11 +193,11 @@ json_str_array(xs: [Utf8String]) -> Utf8String {
 /// JSON array literal `[...]`.
 json_int_array(xs: [int]) -> Utf8String {
   body = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < xs.len;
     item = int_to_dec(xs[i] else #outOfBounds -> 0);
-    acc' = if i == 0 then item else acc ++ "," ++ item;
-  }.acc;
+    acc' = acc.push(item);
+  }.acc.concat(",");
   "[" ++ body ++ "]"
 }
 
@@ -208,15 +208,7 @@ json_int_array(xs: [int]) -> Utf8String {
 ///
 /// ## Returns
 /// JSON array literal `[...]`.
-json_raw_array(xs: [Utf8String]) -> Utf8String {
-  body = loop i {
-    initial .acc = "";
-    while i < xs.len;
-    item = xs[i] else #outOfBounds -> "null";
-    acc' = if i == 0 then item else acc ++ "," ++ item;
-  }.acc;
-  "[" ++ body ++ "]"
-}
+json_raw_array(xs: [Utf8String]) -> Utf8String = "[" ++ xs.concat(",") ++ "]";
 
 /// Encodes an array of pre-formatted `"key":value` JSON members as an RFC-8259 JSON object literal.
 ///
@@ -225,15 +217,7 @@ json_raw_array(xs: [Utf8String]) -> Utf8String {
 ///
 /// ## Returns
 /// JSON object literal `{...}`.
-json_obj(fields: [Utf8String]) -> Utf8String {
-  body = loop i {
-    initial .acc = "";
-    while i < fields.len;
-    item = fields[i] else #outOfBounds -> "";
-    acc' = if i == 0 then item else acc ++ "," ++ item;
-  }.acc;
-  "{" ++ body ++ "}"
-}
+json_obj(fields: [Utf8String]) -> Utf8String = "{" ++ fields.concat(",") ++ "}";
 
 /// Tail-recursive zero-allocation step for [poly_str_hash], lowered by Cranelift TCO to a register loop.
 ///

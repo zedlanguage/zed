@@ -391,7 +391,7 @@ nb_serialize_znb(st: NbState) -> Utf8String = if !st.ok {
 } else {
   cells = loop i {
     while i < st.graph.n;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     a = nb_get(st.graph.dep_a, i, -1);
     b = nb_get(st.graph.dep_b, i, -1);
     deps = if a >= 0 && b >= 0 && b != a { "[" ++ nb_int_str(a) ++ "," ++ nb_int_str(b) ++ "]" } else if a
@@ -399,8 +399,8 @@ nb_serialize_znb(st: NbState) -> Utf8String = if !st.ok {
     p1 = "{\"id\":" ++ nb_int_str(i) ++ nb_jf("op", nb_get(st.graph.ops, i, 0));
     p2 = ",\"stratum\":\"" ++ nb_stratum_name(nb_get(st.eff_strata, i, 0)) ++ "\"";
     p3 = nb_jf("val", nb_get(st.out_vals, i, 0)) ++ nb_jf("digest", nb_get(st.out_digests, i, 0));
-    out' = out ++ if i == 0 { "" } else { "," } ++ p1 ++ p2 ++ p3 ++ ",\"deps\":" ++ deps ++ "}";
-  }.out;
+    out' = out.push(p1 ++ p2 ++ p3 ++ ",\"deps\":" ++ deps ++ "}");
+  }.out.concat(",");
   hdr = "{\"schema_version\":1,\"format\":\"znb\",\"ok\":true" ++ nb_jf("cell_count", st.graph.n);
   cnts = nb_jf("notebook_digest", st.total_digest) ++ nb_jf("eval_count", st.eval_count);
   hdr ++ cnts ++ nb_jf("cutoff_count", st.cutoff_count) ++ ",\"cells\":[" ++ cells ++ "]}"

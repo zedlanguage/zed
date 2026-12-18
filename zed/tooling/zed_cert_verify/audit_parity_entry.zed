@@ -1,0 +1,36 @@
+//! Pure 4-way differential parity and Core-0 PMU entrypoint for `zed_cert_verify`.
+//!
+//! Exercises cutting-plane Presburger verification, `MOp` structural verification, and 1-bit `@cryptosafe`
+//! DOIT/DIT/`Zkt` trace verification with zero host ports.
+
+import cert_verify_pmu.{
+  bench_cryptosafe_trace_linear,
+  bench_mop_structural_linear,
+  bench_presburger_edge_linear,
+};
+
+/// Runs a fixed-size deterministic `zed_cert_verify` parity workload for 4-way oracle checks.
+///
+/// ## Returns
+/// Sum of verified Presburger (`16`), `MOp` (`8`), and `@cryptosafe` (`8`) counts (`32`).
+main() -> int = bench_presburger_edge_linear(8)
+  + bench_mop_structural_linear(8)
+  + bench_cryptosafe_trace_linear(8);
+
+/// Linear `1x -> 8x` allocating benchmark exercising full `@cryptosafe` trace verification.
+///
+/// ## Params
+/// - [n]: Number of micro-ops in the verified trace (`>= 1`).
+///
+/// ## Returns
+/// [n] when all `@cryptosafe` checks pass, else `0`.
+bench_cert_cryptosafe_linear(n: int) -> int = bench_cryptosafe_trace_linear(n);
+
+/// Linear `1x -> 8x` zero-allocation `MOp` structural verification benchmark.
+///
+/// ## Params
+/// - [n]: Number of micro-ops to verify (`>= 1`).
+///
+/// ## Returns
+/// [n] when all `MOp` checks pass.
+bench_cert_mop_linear(n: int) -> int = bench_mop_structural_linear(n);

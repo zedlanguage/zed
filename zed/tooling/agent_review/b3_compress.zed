@@ -440,8 +440,8 @@ b3_keyed_hash_bytes(key32: [int], data: [int]) -> [int] {
 /// ## Returns
 /// Lowercase hexadecimal digest string.
 b3_digest_hex(digest: [int]) -> Utf8String = loop i {
-  initial .acc = "";
+  initial .acc: [Utf8String] = [];
   while i < digest.len;
   b = bitAnd(digest[i] else #outOfBounds -> 0, 0xFF);
-  acc' = acc ++ byte_hex(b);
-}.acc;
+  acc' = acc.push(byte_hex(b));
+}.acc.concat("");

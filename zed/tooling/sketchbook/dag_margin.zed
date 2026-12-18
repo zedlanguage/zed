@@ -403,16 +403,15 @@ dagm_can_drag_line(inp: DagMarginInput, src_line: int, dst_line: int) -> DagDrag
 dagm_render_ascii(lay: DagMarginLayout) -> Utf8String = if !lay.ok { "ERR:" ++ dagm_int_str(lay.err) } else {
   lp = loop i {
     while i < lay.num_lines;
-    initial .out = "";
-    sep = if i == 0 then "" else "\n";
+    initial .out: [Utf8String] = [];
     lane = dagm_get_i(lay.line_primary_lane, i, 0);
     kind = dagm_get_i(lay.line_primary_kind, i, 0);
     mark = if dagm_get_b(lay.line_cutoff, i, false) { "=" } else if dagm_get_b(lay.line_dirty, i, false) {
       "*"
     } else if kind == dagm_edge_back() { "^" } else { "|" };
-    out' = out ++ sep ++ "L" ++ dagm_int_str(i) ++ ":T" ++ dagm_int_str(lane) ++ ":" ++ mark;
+    out' = out.push("L" ++ dagm_int_str(i) ++ ":T" ++ dagm_int_str(lane) ++ ":" ++ mark);
   };
-  lp.out
+  lp.out.concat("\n")
 };
 
 /// Serializes a `DagMarginLayout` to an SVG-ready RFC-8259 JSON summary object.
@@ -421,8 +420,7 @@ dagm_render_json(lay: DagMarginLayout) -> Utf8String = if !lay.ok {
 } else {
   lines_lp = loop i {
     while i < lay.num_lines;
-    initial .out = "";
-    sep = if i == 0 then "" else ",";
+    initial .out: [Utf8String] = [];
     row = "{\"line\":"
       ++ dagm_int_str(i)
       ++ ",\"lane_id\":"
@@ -436,7 +434,7 @@ dagm_render_json(lay: DagMarginLayout) -> Utf8String = if !lay.ok {
       ++ ",\"early_cutoff\":"
       ++ if dagm_get_b(lay.line_cutoff, i, false) { "true" } else { "false" }
       ++ "}";
-    out' = out ++ sep ++ row;
+    out' = out.push(row);
   };
   "{\"ok\":true,\"num_lines\":"
     ++ dagm_int_str(lay.num_lines)
@@ -449,7 +447,7 @@ dagm_render_json(lay: DagMarginLayout) -> Utf8String = if !lay.ok {
     ++ ",\"cutoff_count\":"
     ++ dagm_int_str(lay.cutoff_count)
     ++ ",\"lines\":["
-    ++ lines_lp.out
+    ++ lines_lp.out.concat(",")
     ++ "]}"
 };
 

@@ -98,14 +98,7 @@ local effective_node_tokens(node: ContextNode) -> int[1..] {
 ///
 /// ## Returns
 /// Comma-separated text, or `"none"` when [xs] is empty.
-local join_csv_or_none(xs: [Utf8String]) -> Utf8String = if xs.len == 0 { "none" } else {
-  loop i {
-    initial .acc = "";
-    while i < xs.len;
-    item = xs[i] else #outOfBounds -> "";
-    acc' = if i == 0 then item else acc ++ ", " ++ item;
-  }.acc
-};
+local join_csv_or_none(xs: [Utf8String]) -> Utf8String = if xs.len == 0 { "none" } else { xs.concat(", ") };
 
 /// Formats one admitted [ContextNode] at BFS [depth] as an RFC-8259 JSON object.
 ///
@@ -330,7 +323,7 @@ pack_context(graph: ContextGraph, entry: int, max_tokens: int) -> ContextPackRes
       initial .inc_ids: [int] = [];
       initial .omit_ids: [int] = [];
       initial .items_js: [Utf8String] = [];
-      initial .md_acc = "";
+      initial .md_acc: [Utf8String] = [];
       initial .used: int[0..] = 0;
       initial .trunc = false;
       while head < q_ids.len;
@@ -352,7 +345,7 @@ pack_context(graph: ContextGraph, entry: int, max_tokens: int) -> ContextPackRes
             used' = used + cost;
             inc_ids' = inc_ids.push(node.id);
             items_js' = items_js.push(render_context_item_json(node, d, cost));
-            md_acc' = md_acc ++ render_context_item_md(node, d, cost);
+            md_acc' = md_acc.push(render_context_item_md(node, d, cost));
             enq = enqueue_bfs_neighbors(vis, q_ids, q_depths, node.imports, d, n);
             vis' = enq.vis;
             q_ids' = enq.q_ids;
@@ -361,7 +354,16 @@ pack_context(graph: ContextGraph, entry: int, max_tokens: int) -> ContextPackRes
         },
       };
     };
-    build_pack_result(entry, budget, bfs.used, bfs.trunc, bfs.inc_ids, bfs.omit_ids, bfs.items_js, bfs.md_acc)
+    build_pack_result(
+      entry,
+      budget,
+      bfs.used,
+      bfs.trunc,
+      bfs.inc_ids,
+      bfs.omit_ids,
+      bfs.items_js,
+      bfs.md_acc.concat(""),
+    )
   }
 }
 

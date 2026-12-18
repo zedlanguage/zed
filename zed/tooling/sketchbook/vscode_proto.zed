@@ -138,7 +138,7 @@ local vsp_utf8_at(bs: Bytes, i: int) -> (int, int) {
 vsp_escape_json_bytes(bs: Bytes) -> Utf8String {
   lp = loop {
     initial .i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < bs.len;
     dec = vsp_utf8_at(bs, i);
     cp = dec[0];
@@ -152,10 +152,10 @@ vsp_escape_json_bytes(bs: Bytes) -> Utf8String {
       9 -> "\\t",
       _ -> if cp < 32 || cp >= 127 then vsp_escape_cp(cp) else vsp_ascii_byte(cp),
     };
-    out' = out ++ seg;
+    out' = out.push(seg);
     i' = i + dec[1];
   };
-  "\"" ++ lp.out ++ "\""
+  "\"" ++ lp.out.concat("") ++ "\""
 }
 
 vsp_error_json(err_code: int) -> Utf8String {

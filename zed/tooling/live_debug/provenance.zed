@@ -188,12 +188,12 @@ local prov_json_escape_cp(cp: int) -> Utf8String = if cp is int[32..=126] { prov
 
 local prov_bytes_escaped(bs: [int]) -> Utf8String = loop {
   initial .i = 0;
-  initial .out = "";
+  initial .out: [Utf8String] = [];
   while i < bs.len;
   d = prov_utf8_at(bs, i);
-  out' = out ++ prov_json_escape_cp(shr(d, 3));
+  out' = out.push(prov_json_escape_cp(shr(d, 3)));
   i' = i + bitAnd(d, 7);
-}.out;
+}.out.concat("");
 
 // --- KeyStep, KeyPath, and FactAddr Canonical Formatting ---
 
@@ -213,12 +213,12 @@ local prov_format_keypath(steps: [ProvStep]) -> Utf8String {
   dflt_st = ProvStep(kind: -1, int_arg: 0, aux_arg: 0, label_bytes: empty_b);
   inner = loop {
     initial .i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < steps.len;
     s = steps[i] else #outOfBounds -> dflt_st;
-    out' = out ++ if i == 0 { "" } else { ", " } ++ prov_format_step(s);
+    out' = out.push(prov_format_step(s));
     i' = i + 1;
-  }.out;
+  }.out.concat(", ");
   "[" ++ inner ++ "]"
 }
 
@@ -359,11 +359,11 @@ prov_trace_backward(g: ProvGraph, target_id: int) -> ProvTrace {
 local prov_int_array_json(xs: [int]) -> Utf8String {
   inner = loop {
     initial .i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < xs.len;
-    out' = out ++ if i == 0 { "" } else { "," } ++ prov_int_to_str(prov_get(xs, i, 0));
+    out' = out.push(prov_int_to_str(prov_get(xs, i, 0)));
     i' = i + 1;
-  }.out;
+  }.out.concat(",");
   "[" ++ inner ++ "]"
 }
 
@@ -387,7 +387,7 @@ prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String = if !tr.ok {
   dflt_node = prov_dflt_node(0);
   tgt = g.nodes[tr.target_id] else #outOfBounds -> dflt_node;
   nodes_js = loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < tr.ordered_nodes.len;
     nd = g.nodes[prov_get(tr.ordered_nodes, i, 0)] else #outOfBounds -> dflt_node;
     row = "{\"id\":"
@@ -407,10 +407,10 @@ prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String = if !tr.ok {
       ++ ",\"value\":\""
       ++ prov_bytes_escaped(nd.value_bytes)
       ++ "\"}";
-    out' = out ++ if i == 0 { "" } else { "," } ++ row;
-  }.out;
+    out' = out.push(row);
+  }.out.concat(",");
   edges_js = loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < tr.edge_dst.len;
     row = "{\"dst\":"
       ++ prov_int_to_str(prov_get(tr.edge_dst, i, 0))
@@ -421,8 +421,8 @@ prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String = if !tr.ok {
       ++ "\",\"witness_id\":"
       ++ prov_int_to_str(prov_get(tr.edge_witness, i, 0))
       ++ "}";
-    out' = out ++ if i == 0 { "" } else { "," } ++ row;
-  }.out;
+    out' = out.push(row);
+  }.out.concat(",");
   "{\"schema\":\"zed.provenance.v1\",\"ok\":true,\"acyclic\":true,\"target_id\":"
     ++ prov_int_to_str(tr.target_id)
     ++ ",\"target_fact_addr\":\""

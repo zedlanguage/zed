@@ -226,10 +226,9 @@ ldoc_export_snapshot_json(doc: LiveDoc, live_digests: [int], require_fresh: bool
     zdig = ldoc_compiled_zir_digest(doc);
     lp = loop i {
       while i < doc.block_kinds.len;
-      initial .out = "";
+      initial .out: [Utf8String] = [];
       initial .prose_n = 0;
       initial .code_n = 0;
-      sep = if i == 0 then "" else ",";
       k = ldoc_get(doc.block_kinds, i, 0);
       cid = ldoc_get(doc.cell_refs, i, -1);
       val = ldoc_get(doc.cached_vals, i, 0);
@@ -245,7 +244,7 @@ ldoc_export_snapshot_json(doc: LiveDoc, live_digests: [int], require_fresh: bool
         ++ ",\"digest\":"
         ++ ldoc_int_str(ch)
         ++ "}";
-      out' = out ++ sep ++ row;
+      out' = out.push(row);
       if k == ldoc_kind_prose() {
         prose_n' = prose_n + 1;
       } else if k == ldoc_kind_code() {
@@ -265,7 +264,7 @@ ldoc_export_snapshot_json(doc: LiveDoc, live_digests: [int], require_fresh: bool
       ++ ",\"stale_count\":"
       ++ ldoc_int_str(rep.stale_count)
       ++ ",\"blocks\":["
-      ++ lp.out
+      ++ lp.out.concat(",")
       ++ "]}";
     LiveDocExport(ok: true, err: ldoc_ok(), zir_digest: zdig, stale_count: rep.stale_count, snapshot_json: js)
   }

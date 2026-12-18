@@ -439,7 +439,7 @@ local nan_utf8_at(bs: [int], i: int) -> int {
 // Lossless RFC-8259 UTF-8 escaping for arbitrary label bytes.
 local nan_escape_label_bytes(bs: [int]) -> Utf8String = loop {
   initial .i = 0;
-  initial .out = "";
+  initial .out: [Utf8String] = [];
   while i < bs.len;
   d = nan_utf8_at(bs, i);
   cp = shr(d, 3);
@@ -449,9 +449,9 @@ local nan_escape_label_bytes(bs: [int]) -> Utf8String = loop {
     u = cp - 65536;
     nan_hex4(55296 + shr(u, 10)) ++ nan_hex4(56320 + bitAnd(u, 1023))
   };
-  out' = out ++ ch;
+  out' = out.push(ch);
   i' = i + bitAnd(d, 7);
-}.out;
+}.out.concat("");
 
 local nan_record_json(r: NanOriginRecord) -> Utf8String = if !r.recorded { "null" } else {
   "{\"event_class\":\""

@@ -175,7 +175,7 @@ local rpc_utf8_at(bs: Bytes, i: int) -> (int, int) {
 rpc_escape_json_bytes(bs: Bytes) -> Utf8String {
   lp = loop {
     initial .i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < bs.len;
     dec = rpc_utf8_at(bs, i);
     cp = dec[0];
@@ -189,10 +189,10 @@ rpc_escape_json_bytes(bs: Bytes) -> Utf8String {
       9 -> "\\t",
       _ -> if cp < 32 || cp >= 127 then rpc_escape_cp(cp) else rpc_ascii_byte(cp),
     };
-    out' = out ++ seg;
+    out' = out.push(seg);
     i' = i + dec[1];
   };
-  "\"" ++ lp.out ++ "\""
+  "\"" ++ lp.out.concat("") ++ "\""
 }
 
 diag_code_str(code_id: int) -> Utf8String = match code_id {
@@ -225,11 +225,10 @@ constraint_tag_str(cid: int) -> Utf8String = match cid {
 emit_constraints_json(cs: [int]) -> Utf8String {
   lp = loop i {
     while i < cs.len;
-    initial .out = "";
-    sep = if i == 0 then "" else ",";
-    out' = out ++ sep ++ "\"" ++ constraint_tag_str(rpc_get_i(cs, i, 0)) ++ "\"";
+    initial .out: [Utf8String] = [];
+    out' = out.push("\"" ++ constraint_tag_str(rpc_get_i(cs, i, 0)) ++ "\"");
   };
-  "[" ++ lp.out ++ "]"
+  "[" ++ lp.out.concat(",") ++ "]"
 }
 
 emit_repair_entry_json(r: RepairMenuEntry) -> Utf8String = "{\"id\":"
@@ -249,8 +248,7 @@ emit_repair_entry_json(r: RepairMenuEntry) -> Utf8String = "{\"id\":"
 emit_repairs_json(rs: [RepairMenuEntry]) -> Utf8String {
   lp = loop i {
     while i < rs.len;
-    initial .out = "";
-    sep = if i == 0 then "" else ",";
+    initial .out: [Utf8String] = [];
     r = rs[i]
       else #outOfBounds -> RepairMenuEntry(
         repair_id: 0,
@@ -260,9 +258,9 @@ emit_repairs_json(rs: [RepairMenuEntry]) -> Utf8String {
         edit_start: 0,
         edit_end: 0,
       );
-    out' = out ++ sep ++ emit_repair_entry_json(r);
+    out' = out.push(emit_repair_entry_json(r));
   };
-  "[" ++ lp.out ++ "]"
+  "[" ++ lp.out.concat(",") ++ "]"
 }
 
 /// Serializes an `AgentDiagDoc` (code, severity, span, active constraints, repairs) to JSON.
