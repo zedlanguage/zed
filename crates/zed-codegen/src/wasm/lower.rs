@@ -71,6 +71,7 @@ pub(super) fn emit_func(
     }
     f.region(root)?;
     f.gets(&reg.results);
+    head.reserve(f.locals.len() + f.code.len() + 48);
     head.push_str(&f.locals);
     if f.tail.has_self_tail() {
         head.push_str("\nloop $tail\n");
@@ -96,8 +97,8 @@ impl<'a> Function<'a> {
         Self {
             zir,
             plan,
-            code: String::new(),
-            locals: String::new(),
+            code: String::with_capacity(256),
+            locals: String::with_capacity(64),
             data,
             atoms,
             root,

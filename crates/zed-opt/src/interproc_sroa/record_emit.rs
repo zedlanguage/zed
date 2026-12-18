@@ -13,6 +13,8 @@ use zed_zir::{
 };
 
 use super::InterprocSroaStats;
+use super::record_util::MAX_EXPR_DEPTH;
+use super::scan::{ModuleScan, ValUse};
 
 pub(crate) fn alloc_region_param_scalars(
     module: &mut ZirModule,
@@ -267,11 +269,7 @@ fn sweep_dead_record_nodes(
                 .is_some_and(|outs| outs.len() == 1 && use_counts[outs[0].index()] == 0)
         })
         .collect();
-    let mut killed: FastHashSet<NodeId> = FastHashSet::default();
     while let Some(nid) = worklist.pop() {
-        if !killed.insert(nid) {
-            continue;
-        }
         let ins: Vec<ValueId> = module
             .node_inputs(nid)
             .map_or_else(Vec::new, <[ValueId]>::to_vec);
@@ -291,7 +289,7 @@ fn sweep_dead_record_nodes(
 }
 
 fn resolve(val_remap: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
-    for _ in 0..8 {
+    for _ in 0..64 {
         if let Some(&next) = val_remap.get(&v)
             && next != v
         {
@@ -314,4 +312,107 @@ fn neutralize(module: &mut ZirModule, nid: NodeId, unit_cid: ConstId) {
     for vid in outs {
         module.edge_facts[vid.index()] = EdgeFact::typed(ZirType::Unit);
     }
+}
+
+/// Symbolic value of one field in a `RecordWith` tree rooted at a scalarized record param.
+#[derive(Clone, Copy)]
+pub(crate) enum FieldSource {
+    /// Original field `fidx` of the scalarized record parameter.
+    ParamField(usize),
+    /// Concrete scalar `ValueId` written by an intervening `RecordWith`.
+    Value(ValueId),
+}
+
+/// Verified closure of all `RecordGet` and `RecordWith` uses rooted at one record param.
+pub(crate) struct ParamRecordClosure {
+    pub(crate) projs: Vec<(NodeId, ValueId, FieldSource)>,
+    pub(crate) with_nodes: Vec<NodeId>,
+    pub(crate) result_slots: Vec<(RegionId, usize)>,
+}
+
+/// Traverses the transitive `RecordWith` tree rooted at `param_vid` across `rid`
+/// (or any region in `allowed_regions` when provided).
+///
+/// Fails closed (`None`) if `param_vid` or any derived `RecordWith` escapes to any use
+/// other than allowed-region `RecordGet`, allowed-region `RecordWith` base (`input_idx == 0`),
+/// or region results (returned in `result_slots` for slot-ownership checks).
+pub(crate) fn collect_param_record_closure(
+    module: &ZirModule,
+    scan: &ModuleScan,
+    rid: RegionId,
+    allowed_regions: Option<&FastHashSet<RegionId>>,
+    param_vid: ValueId,
+    fields: &[SymId],
+) -> Option<ParamRecordClosure> {
+    let init_state: Vec<FieldSource> = (0..fields.len()).map(FieldSource::ParamField).collect();
+    let mut stack = vec![(param_vid, init_state, 0usize)];
+    let mut projs = Vec::new();
+    let mut with_nodes = Vec::new();
+    let mut result_slots = Vec::new();
+
+    while let Some((cur_vid, state, depth)) = stack.pop() {
+        for use_site in &scan.val_uses[cur_vid.index()] {
+            match *use_site {
+                ValUse::RegionResult { region, result_idx } => {
+                    result_slots.push((region, result_idx));
+                }
+                ValUse::NodeInput {
+                    region,
+                    node,
+                    input_idx,
+                } => {
+                    let region_ok = allowed_regions.map_or(region == rid, |s| s.contains(&region));
+                    if !region_ok || input_idx != 0 {
+                        return None;
+                    }
+                    match module.nodes.as_slice()[node.index()].kind {
+                        NodeKind::Prim(PrimOp::RecordGet(sym)) => {
+                            let fidx = fields.binary_search(&sym).ok()?;
+                            let out_vid = module.node_outputs(node)?[0];
+                            projs.push((node, out_vid, state[fidx]));
+                        }
+                        NodeKind::Prim(PrimOp::RecordWith(sym)) => {
+                            if depth >= MAX_EXPR_DEPTH {
+                                return None;
+                            }
+                            let fidx = fields.binary_search(&sym).ok()?;
+                            let ins = module.node_inputs(node)?;
+                            let out_vid = module.node_outputs(node)?[0];
+                            let mut next_state = state.clone();
+                            next_state[fidx] = FieldSource::Value(ins[1]);
+                            with_nodes.push(node);
+                            stack.push((out_vid, next_state, depth + 1));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+    }
+    Some(ParamRecordClosure {
+        projs,
+        with_nodes,
+        result_slots,
+    })
+}
+
+/// Applies all folded projections and dead `RecordWith` candidates from a [`ParamRecordClosure`].
+pub(crate) fn apply_param_closure(
+    closure: &ParamRecordClosure,
+    param_scalars: &[ValueId],
+    val_remap: &mut FastHashMap<ValueId, ValueId>,
+    dead_projs: &mut Vec<NodeId>,
+    maybe_dead: &mut Vec<NodeId>,
+    stats: &mut InterprocSroaStats,
+) {
+    for &(proj_nid, out_vid, src) in &closure.projs {
+        let target = match src {
+            FieldSource::ParamField(fidx) => param_scalars[fidx],
+            FieldSource::Value(vid) => vid,
+        };
+        val_remap.insert(out_vid, target);
+        dead_projs.push(proj_nid);
+        stats.projections_folded += 1;
+    }
+    maybe_dead.extend_from_slice(&closure.with_nodes);
 }

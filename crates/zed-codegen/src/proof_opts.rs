@@ -168,9 +168,7 @@ pub fn analyze_module_opts(
             stats: &mut stats,
         };
         seed_value_facts(&mut state, &aliases);
-        for &rid in &order {
-            analyze_region(&mut state, rid);
-        }
+        order.iter().for_each(|&r| analyze_region(&mut state, r));
         propagate_theta_loop_bounds(module, &state.known_bounds, state.node_opts, state.stats);
         cascade_pure_dce(
             module,
@@ -184,6 +182,21 @@ pub fn analyze_module_opts(
     let (strategy_plan_digest, niche_unboxed) = analyze_host_strategy_and_niches(module, enabled);
     stats.niche_unboxed =
         niche_unboxed + promote_niched_pair_components(module, rc_plan, enabled, &mut val_reprs);
+    // Invalidate cross-repr TryReuse so ssa_ump_elide emits dec_rc(from).
+    for (nid, _) in module.nodes.iter_enumerated() {
+        if let Some(info) = node_opts.get_mut(nid)
+            && let Some(from) = info.reuse_from
+        {
+            let fr = val_reprs.get(from).copied().unwrap_or(ValRepr::BoxedWord);
+            let out_r = module
+                .node_outputs(nid)
+                .and_then(|o| val_reprs.get(*o.first()?).copied());
+            if !matches!(fr, ValRepr::BoxedWord | ValRepr::NichedPtr(_)) || out_r != Some(fr) {
+                info.reuse_from = None;
+                stats.reuse_sites = stats.reuse_sites.saturating_sub(1);
+            }
+        }
+    }
     ModuleOptPlan {
         enabled,
         val_reprs,
@@ -265,28 +278,22 @@ fn cascade_pure_dce(
     node_opts: &mut DenseMap<NodeId, NodeOptInfo>,
     stats: &mut OptStats,
 ) {
-    for &rid in order.iter().rev() {
-        let Some(rplan) = rc_plan.region(rid) else {
-            continue;
-        };
+    for rplan in order.iter().rev().filter_map(|&rid| rc_plan.region(rid)) {
         for &nid in rplan.node_order.iter().rev() {
-            let Some(node) = module.nodes.get(nid) else {
-                continue;
-            };
-            let inputs = module.node_inputs(nid).unwrap_or(&[]);
-            let outputs = module.node_outputs(nid).unwrap_or(&[]);
-            if is_rc_free_node(module, rc_plan.node(nid), outputs)
-                && is_pure_dce_eligible(module, node.kind, outputs, use_counts)
-            {
-                let mut updated = node_opts.get(nid).copied().unwrap_or_default();
-                updated.is_dead = true;
-                node_opts.insert(nid, updated);
-                stats.dce_eliminated += 1;
-                if let Some(prev) = updated.cse_alias {
-                    dec_use(use_counts, prev);
-                } else if updated.const_fold.is_none() {
-                    for &inp in inputs {
-                        dec_use(use_counts, inp);
+            if let Some(node) = module.nodes.get(nid) {
+                let inputs = module.node_inputs(nid).unwrap_or(&[]);
+                let outputs = module.node_outputs(nid).unwrap_or(&[]);
+                if is_rc_free_node(module, rc_plan.node(nid), outputs)
+                    && is_pure_dce_eligible(module, node.kind, outputs, use_counts)
+                {
+                    let mut updated = node_opts.get(nid).copied().unwrap_or_default();
+                    updated.is_dead = true;
+                    node_opts.insert(nid, updated);
+                    stats.dce_eliminated += 1;
+                    if let Some(prev) = updated.cse_alias {
+                        dec_use(use_counts, prev);
+                    } else if updated.const_fold.is_none() {
+                        inputs.iter().for_each(|&v| dec_use(use_counts, v));
                     }
                 }
             }
@@ -345,14 +352,12 @@ fn analyze_region(st: &mut RegionOptState<'_>, rid: RegionId) {
         let outputs = st.module.node_outputs(nid).unwrap_or(&[]);
         let nops = st.rc_plan.node(nid);
         let mut info = NodeOptInfo::default();
-        if let Some(ops) = nops {
-            for &op in &ops.pre {
-                if let RcOp::TryReuse { from, target_node } = op
-                    && target_node == nid
-                {
-                    info.reuse_from = Some(from);
-                    st.stats.reuse_sites += 1;
-                }
+        for &op in nops.map_or(&[][..], |o| o.pre.as_slice()) {
+            if let RcOp::TryReuse { from, target_node } = op
+                && target_node == nid
+            {
+                info.reuse_from = Some(from);
+                st.stats.reuse_sites += 1;
             }
         }
         let rc_free = is_rc_free_node(st.module, nops, outputs);
@@ -423,9 +428,7 @@ fn analyze_prim_node(
     lvn: &mut FastHashMap<(PrimOp, ValueId, Option<ValueId>), ValueId>,
     info: &mut NodeOptInfo,
 ) {
-    let Some(&out) = outputs.first() else {
-        return;
-    };
+    let Some(&out) = outputs.first() else { return };
     if matches!(
         op,
         PrimOp::RtCompile

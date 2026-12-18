@@ -379,11 +379,12 @@ analyze_module_opts(m: ZirModule, rc: ModuleRcPlan, enabled: bool) -> ModuleOptP
       cur' = analyze_region(m, rc, vr_st.vr, forced, rid, cur);
     }.cur;
     st2 = cascade_pure_dce(m, rc, order, st1);
+    (nopts_clean, stats_clean) = invalidate_cross_repr_reuse(m, vr_st.vr, st2.node_opts, st2.stats);
     ModuleOptPlan(
       enabled:,
       val_reprs: vr_st.vr,
-      node_opts: st2.node_opts,
-      stats: st2.stats,
+      node_opts: nopts_clean,
+      stats: stats_clean,
       region_calls: reg_calls,
     )
   }
@@ -424,4 +425,36 @@ local seed_domain_facts(m: ZirModule, forced: [bool]) -> (int ->? ConstScalar, i
     };
   };
   (st.kc, st.kb)
+}
+
+/// Invalidates cross-representation `TryReuse` annotations where `from` and target output differ.
+local invalidate_cross_repr_reuse(m: ZirModule, vr: [ValRepr], nopts0: [NodeOptInfo], stats0: OptStats) -> (
+  [NodeOptInfo],
+  OptStats,
+) {
+  def_info = node_opt_info_default();
+  res = loop nid {
+    initial .nopts = nopts0;
+    initial .st = stats0;
+    while nid < nopts.len;
+    info = nopts[nid] else #outOfBounds -> def_info;
+    (n2, s2) = match info.reuse_from {
+      #none -> (nopts, st),
+      #some(from) -> {
+        from_r = vr[from] else #outOfBounds -> #boxedWord;
+        outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+        valid = if from_r == #boxedWord && outs.len > 0 {
+          out0 = outs[0] else #outOfBounds -> -1;
+          (vr[out0] else #outOfBounds -> #boxedWord) == #boxedWord
+        } else { false };
+        if !valid {
+          next_sites = if st.reuse_sites > 0 then st.reuse_sites - 1 else 0;
+          (set_node_opt(nopts, nid, info with { reuse_from = #none }), st with { reuse_sites = next_sites })
+        } else { (nopts, st) }
+      },
+    };
+    nopts' = n2;
+    st' = s2;
+  };
+  (res.nopts, res.st)
 }

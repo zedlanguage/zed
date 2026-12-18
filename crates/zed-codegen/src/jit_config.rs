@@ -103,13 +103,6 @@ pub(crate) unsafe fn validate_arg_word(
 
 #[cfg(test)]
 mod tests {
-    #[track_caller]
-    fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
-        match r {
-            Ok(v) => v,
-            Err(e) => panic!("{e}"),
-        }
-    }
     use super::*;
 
     #[test]
@@ -148,13 +141,20 @@ mod tests {
             // SAFETY: Every `w` above is a scalar Word (no heap pointer).
             assert!(unsafe { validate_arg_word(&ctx, w, spec) }.is_err());
         }
-        let ok_int = ParamExpectation {
-            repr: ValRepr::UnboxedI64,
-            bounds: Some((0, 10)),
-            require_heap: false,
-        };
-        // SAFETY: Scalar int word.
-        assert!(unsafe { validate_arg_word(&ctx, Word::int(5), ok_int) }.is_ok());
+        for (repr, bounds, w) in [
+            (ValRepr::UnboxedI64, Some((0, 10)), Word::int(5)),
+            (ValRepr::UnboxedI64, None, Word::int(5)),
+            (ValRepr::UnboxedUnit, None, Word::unit()),
+            (ValRepr::BoxedWord, None, Word::int(7)),
+        ] {
+            let spec = ParamExpectation {
+                repr,
+                bounds,
+                require_heap: false,
+            };
+            // SAFETY: Scalar words require no heap validation.
+            assert!(unsafe { validate_arg_word(&ctx, w, spec) }.is_ok());
+        }
         let ok_heap = ParamExpectation {
             repr: ValRepr::BoxedWord,
             bounds: None,
@@ -162,45 +162,58 @@ mod tests {
         };
         let mut ctx2 = RtContext::default();
         // SAFETY: Scalar elements require no heap retention.
-        let arr = ok(unsafe { ctx2.heap.alloc_array(&[Word::int(1)]) });
-        // SAFETY: `arr` is a live heap pointer in `ctx2.heap`.
-        assert!(unsafe { validate_arg_word(&ctx2, arr, ok_heap) }.is_ok());
+        let heap_ok = unsafe { ctx2.heap.alloc_array(&[Word::int(1)]) }.and_then(|arr| {
+            // SAFETY: `arr` is a live heap pointer in `ctx2.heap`.
+            assert!(unsafe { validate_arg_word(&ctx2, arr, ok_heap) }.is_ok());
+            // SAFETY: `arr` has an owned refcount of 1 in `ctx2.heap`.
+            let owned = unsafe { zed_rt::OwnedWord::from_raw_word(&ctx2.heap, arr) }?;
+            let _ = ctx2.heap.release(owned);
+            Ok(())
+        });
+        assert!(heap_ok.is_ok());
         // SAFETY: Null heap pointer is safely rejected by `RtHeap::header`.
         let null_heap = unsafe { Word::from_raw_parts(tag::HEAP_PTR, 0) };
         // SAFETY: `RtHeap::header` rejects null heap pointers without dereferencing.
         assert!(unsafe { validate_arg_word(&ctx, null_heap, ok_heap) }.is_err());
-        // SAFETY: `arr` has an owned refcount of 1 in `ctx2.heap`.
-        let owned = ok(unsafe { zed_rt::OwnedWord::from_raw_word(&ctx2.heap, arr) });
-        let _ = ctx2.heap.release(owned);
     }
 
     #[test]
     fn compile_for_target_executes_with_empty_and_nonempty_fuel() {
         let mut b = zed_zir::ModuleBuilder::new();
         let sp = zed_span::Span::synthetic();
-        let (fid, entry, _) = ok(b.begin_function(zed_intern::SymId(1), &[], true, sp));
-        let (_, c) = ok(b.emit_const(
-            entry,
-            zed_zir::ConstVal::Int(zed_num::Int::from(42)),
-            zed_zir::EdgeFact::typed(zed_zir::ZirType::Int),
-            sp,
-        ));
-        ok(b.set_region_results(entry, &[c]));
-        b.set_entry(fid);
-        let m = b.finish();
-        let rc = ok(zed_zir::plan_module_rc(&m));
-        let spec = TargetSpec::default();
-        let empty_fuel = FuelLimits::default();
-        let jit = ok(JitModule::compile_for_target(
-            &m,
-            &rc,
-            JitConfig::default(),
-            Some(&empty_fuel),
-            &spec,
-        ));
-        let mut ctx = RtContext::default();
-        let out = ok(jit.call_func_owned(fid, &mut ctx, &[]));
-        assert_eq!(out.as_raw_word().as_int(), Some(42));
-        let _ = ctx.heap.release(out);
+        let res = b
+            .begin_function(zed_intern::SymId(1), &[], true, sp)
+            .and_then(|(fid, entry, _)| {
+                let (_, c) = b.emit_const(
+                    entry,
+                    zed_zir::ConstVal::Int(zed_num::Int::from(42)),
+                    zed_zir::EdgeFact::typed(zed_zir::ZirType::Int),
+                    sp,
+                )?;
+                b.set_region_results(entry, &[c])?;
+                b.set_entry(fid);
+                Ok(fid)
+            })
+            .ok()
+            .and_then(|fid| {
+                let m = b.finish();
+                let rc = zed_zir::plan_module_rc(&m).ok()?;
+                let spec = TargetSpec::default();
+                let empty_fuel = FuelLimits::default();
+                let jit = JitModule::compile_for_target(
+                    &m,
+                    &rc,
+                    JitConfig::default(),
+                    Some(&empty_fuel),
+                    &spec,
+                )
+                .ok()?;
+                let mut ctx = RtContext::default();
+                let out = jit.call_func_owned(fid, &mut ctx, &[]).ok()?;
+                let val = out.as_raw_word().as_int();
+                let _ = ctx.heap.release(out);
+                val
+            });
+        assert_eq!(res, Some(42));
     }
 }

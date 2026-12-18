@@ -255,7 +255,7 @@ pub(crate) fn guard_and_chain_set<M: Module>(
                 .proves_idx(inputs.get(1).copied(), mh);
         guard_mut_flat_set(fl, ap, mh, idx_ok, idx_reg, elem, el, slow_blk);
         if chain_ok && let Some(ovid) = out_vid {
-            fl.mctx.ext.hoisted_mut_flat_vecs.insert(ovid, mh);
+            fl.mctx.ext.hoisted_mut_flat_vecs.insert_scoped(ovid, mh);
         }
         return mh.pre_ptr;
     }
@@ -273,7 +273,7 @@ pub(crate) fn guard_and_chain_set<M: Module>(
                 .icmp(IntCC::UnsignedLessThan, idx_reg, mh.len);
             guard_step(&mut fl.builder, in_b, slow_blk);
         }
-        fl.mctx.ext.hoisted_mut_flat_vecs.insert(ovid, mh);
+        fl.mctx.ext.hoisted_mut_flat_vecs.insert_scoped(ovid, mh);
         return mh.pre_ptr;
     }
     guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);
@@ -340,7 +340,7 @@ pub(crate) fn pre_chain_fused_set_input<M: Module>(
     };
     let (at, ap) = box_to_word(&mut fl.builder, arr_sv);
     let (mh, _) = emit_chain_header_guard(&mut fl.builder, at, ap, exp);
-    fl.mctx.ext.hoisted_mut_flat_vecs.insert(arr_vid, mh);
+    fl.mctx.ext.hoisted_mut_flat_vecs.insert_scoped(arr_vid, mh);
 }
 
 #[cfg(test)]
@@ -445,5 +445,31 @@ mod tests {
         np.post.push(RcOp::Dup(v_c));
         rc.node_ops.insert(n_c, np);
         assert!(region_has_dup(&rc, r_call, &[n_c], Some(v_c)));
+    }
+
+    #[test]
+    fn hoisted_mut_flat_table_scoped_restore_prevents_branch_leak() {
+        use crate::ssa_flat_mut_licm::HoistedMutFlatTable;
+        let mk = |n: u32| HoistedMutFlat {
+            pre_ptr: Value::from_u32(n),
+            obj_tag: Value::from_u32(n + 1),
+            len: Value::from_u32(n + 2),
+            known_tag: Some(ObjTag::FlatI64),
+            invariant_ok: None,
+        };
+        let (v0, v1) = (ValueId(0), ValueId(1));
+        let (h_outer, h_b0, h_b1) = (mk(10), mk(20), mk(30));
+        let mut tbl = HoistedMutFlatTable::default();
+        tbl.insert_scoped(v0, h_outer);
+        let mark = tbl.save_scope();
+        tbl.insert_scoped(v0, h_b0);
+        tbl.insert_scoped(v1, h_b1);
+        assert_eq!(tbl.get(v0).map(|h| h.pre_ptr), Some(h_b0.pre_ptr));
+        assert_eq!(tbl.get(v1).map(|h| h.pre_ptr), Some(h_b1.pre_ptr));
+        tbl.restore_scope(mark);
+        assert_eq!(tbl.get(v0).map(|h| h.pre_ptr), Some(h_outer.pre_ptr));
+        assert!(tbl.get(v1).is_none());
+        tbl.clear();
+        assert!(tbl.get(v0).is_none());
     }
 }

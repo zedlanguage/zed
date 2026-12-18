@@ -37,13 +37,7 @@ pub(crate) fn invoke_simd_jit_6(
 
 #[cfg(test)]
 mod tests {
-    #[track_caller]
-    fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
-        match r {
-            Ok(v) => v,
-            Err(e) => panic!("{e}"),
-        }
-    }
+    use super::JitEntry6;
     use crate::OptLevel;
     use crate::simd::{
         SimdElem, SimdKernelOp, SimdKernelPlan, SimdTailMode, compile_simd_kernel_jit,
@@ -52,7 +46,7 @@ mod tests {
 
     #[test]
     fn compiled_simd_kernel_impls_jit_entry6_and_executes() {
-        let plan = ok(SimdKernelPlan::new(
+        let out = SimdKernelPlan::new(
             "jit_entry6_affine_f64",
             TargetKind::host(),
             SimdKernelOp::MapAffine {
@@ -63,11 +57,14 @@ mod tests {
             },
             false,
             true,
-        ));
-        let k = ok(compile_simd_kernel_jit(&plan, OptLevel::Speed));
-        let a = [1.0f64, 2.0, 3.0, 4.0];
-        let mut out = [0.0f64; 4];
-        ok(k.exec_unary_f64(&a, &mut out));
-        assert_eq!(out, [3.0, 5.0, 7.0, 9.0]);
+        )
+        .and_then(|plan| compile_simd_kernel_jit(&plan, OptLevel::Speed))
+        .and_then(|k| {
+            assert!(!JitEntry6::entry_ptr(&k).is_null());
+            let mut buf = [0.0f64; 4];
+            k.exec_unary_f64(&[1.0, 2.0, 3.0, 4.0], &mut buf)
+                .map(|()| buf)
+        });
+        assert_eq!(out.ok(), Some([3.0, 5.0, 7.0, 9.0]));
     }
 }

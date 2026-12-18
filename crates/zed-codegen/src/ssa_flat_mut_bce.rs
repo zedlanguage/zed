@@ -32,6 +32,7 @@ const MAX_THETA_STRIDE: i64 = 1024;
 pub(crate) struct HoistedMutFlatTable {
     entries: FastHashMap<ValueId, HoistedMutFlat>,
     bce: FastHashSet<(ValueId, Value)>,
+    scope_undo: Vec<(ValueId, Option<HoistedMutFlat>)>,
     unswitched: bool,
 }
 
@@ -45,6 +46,28 @@ impl HoistedMutFlatTable {
         self.entries.insert(vid, hdr)
     }
 
+    pub(crate) fn insert_scoped(&mut self, vid: ValueId, hdr: HoistedMutFlat) {
+        let prev = self.entries.insert(vid, hdr);
+        self.scope_undo.push((vid, prev));
+    }
+
+    #[must_use]
+    pub(crate) fn save_scope(&self) -> usize {
+        self.scope_undo.len()
+    }
+
+    pub(crate) fn restore_scope(&mut self, mark: usize) {
+        while self.scope_undo.len() > mark {
+            if let Some((vid, prev)) = self.scope_undo.pop() {
+                if let Some(h) = prev {
+                    self.entries.insert(vid, h);
+                } else {
+                    self.entries.remove(&vid);
+                }
+            }
+        }
+    }
+
     pub(super) fn insert_bce(&mut self, idx: ValueId, pre_ptr: Value) {
         self.bce.insert((idx, pre_ptr));
     }
@@ -52,6 +75,7 @@ impl HoistedMutFlatTable {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.bce.clear();
+        self.scope_undo.clear();
         self.unswitched = false;
     }
 

@@ -237,7 +237,14 @@ fn symbolic_bce_covers_loop_2d_base_plus_i_slot_bytes_neg_guards_and_cryptosafe(
     b.set_region_results(t_in, &[th_out[1]])?;
     let (t_out, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(t_out, &[p2[0]])?;
-    let (_, g2_out) = b.emit_gamma(r2, n_le, &[], &[t_out, t_in], &[arr_f.clone()], sp())?;
+    let (_, g2_out) = b.emit_gamma(
+        r2,
+        n_le,
+        &[],
+        &[t_out, t_in],
+        std::slice::from_ref(&arr_f),
+        sp(),
+    )?;
     b.set_region_results(r2, &[g2_out[0]])?;
 
     // 3. @cryptosafe function MUST NOT apply symbolic BCE.

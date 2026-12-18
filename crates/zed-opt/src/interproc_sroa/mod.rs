@@ -218,6 +218,8 @@ fn run_loop_record_sroa(
 #[cfg(test)]
 mod loop_sroa_cov_b_tests;
 #[cfg(test)]
+mod loop_sroa_cov_c_tests;
+#[cfg(test)]
 mod loop_sroa_cov_tests;
 #[cfg(test)]
 mod loop_sroa_tests;

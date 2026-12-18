@@ -1,6 +1,6 @@
-//! P0 memory-leak bisect, structural diagnostic probe, 4-way `< 1 MB` stripped ELF parity,
-//! and Core-0 hardware-PMU `1x -> 8x` scaling test for `make_pair_tree(6)` in
-//! `zed/tests/part19_wave_opts_and_runtime_parity_test.zed`.
+//! P0 soundness regression, 4-way `< 1 MB` stripped ELF parity, and Core-0 hardware-PMU
+//! `1x -> 8x` scaling tests for cross-representation `RcOp::TryReuse` (`NichedPtr <-> BoxedWord`
+//! and mismatched niche sentinels) in `zed-codegen`.
 
 #![forbid(unsafe_code)]
 
@@ -20,10 +20,6 @@ use zed_driver::{
     compile_source_with_mode, run_jit, run_tests_file_with_mode, verify_differential_with_mode,
 };
 use zed_rt::{OwnedWord, RtContext};
-use zed_zir::{
-    CanonicalNicheContext, CanonicalNicheKind, NodeKind, PrimOp, RcOp, ZirType,
-    classify_canonical_niche,
-};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -53,7 +49,7 @@ local check_pair_tree(t: PairTree) -> int = match t {
 main() -> int = check_pair_tree(make_pair_tree(6));
 "#;
 
-const MINIMAL_CROSS_REPR_REPRO: &str = r#"
+const MINIMAL_REPRO_D6: &str = r#"
 type PairTree = #leaf | (PairTree, PairTree);
 local make_pair_tree(d: int[0..=10]) -> PairTree = if d == 0 { #leaf } else {
   (make_pair_tree(d - 1), make_pair_tree(d - 1))
@@ -75,9 +71,8 @@ main() -> bool {
 }
 "#;
 
-const TREE_PLUS_RECORD_SOURCE: &str = r#"
+const MINIMAL_REPRO_D1: &str = r#"
 type PairTree = #leaf | (PairTree, PairTree);
-type PairRec = { a: int, b: int };
 local make_pair_tree(d: int[0..=10]) -> PairTree = if d == 0 { #leaf } else {
   (make_pair_tree(d - 1), make_pair_tree(d - 1))
 };
@@ -85,13 +80,85 @@ local check_pair_tree(t: PairTree) -> int = match t {
   #leaf -> 1,
   (l, r) -> 1 + check_pair_tree(l) + check_pair_tree(r),
 };
-local record_pair_loop(n: int) -> int = loop i {
-  initial r: PairRec = { a: 1, b: 2 };
+local escaping_pair_loop(n: int) -> (int, int) = loop i {
+  initial acc: (int, int) = (1, 2);
   while i < n;
-  r' = { a: r.b, b: r.a + r.b };
-  r'.b
+  acc' = (acc[1], acc[0] + acc[1]);
+  acc'
 };
-main() -> bool = check_pair_tree(make_pair_tree(6)) == 127 && record_pair_loop(6) == 34;
+main() -> bool {
+  a = check_pair_tree(make_pair_tree(1)) == 3;
+  esc = escaping_pair_loop(6);
+  a && esc[0] == 21 && esc[1] == 34
+}
+"#;
+
+const REVERSE_MISMATCH_SOURCE: &str = r#"
+type PairTree = #leaf | (PairTree, PairTree);
+local make_pair_tree(d: int[0..=10]) -> PairTree = if d == 0 { #leaf } else {
+  (make_pair_tree(d - 1), make_pair_tree(d - 1))
+};
+local check_pair_tree(t: PairTree) -> int = match t {
+  #leaf -> 1,
+  (l, r) -> 1 + check_pair_tree(l) + check_pair_tree(r),
+};
+local make_boxed_pair(x: int) -> (int, int) = (x, x + 1);
+local sum_boxed_pair(p: (int, int)) -> int = p[0] + p[1];
+main() -> bool {
+  s = sum_boxed_pair(make_boxed_pair(10));
+  t = check_pair_tree(make_pair_tree(4));
+  s == 21 && t == 31
+}
+"#;
+
+const MISMATCHED_SENTINEL_SOURCE: &str = r#"
+type PairTreeA = #leafA | (PairTreeA, PairTreeA);
+type PairTreeB = #leafB | (PairTreeB, PairTreeB);
+local make_a(d: int[0..=10]) -> PairTreeA = if d == 0 { #leafA } else {
+  (make_a(d - 1), make_a(d - 1))
+};
+local check_a(t: PairTreeA) -> int = match t {
+  #leafA -> 1,
+  (l, r) -> 1 + check_a(l) + check_a(r),
+};
+local make_b(d: int[0..=10]) -> PairTreeB = if d == 0 { #leafB } else {
+  (make_b(d - 1), make_b(d - 1))
+};
+local check_b(t: PairTreeB) -> int = match t {
+  #leafB -> 1,
+  (l, r) -> 1 + check_b(l) + check_b(r),
+};
+main() -> bool {
+  a = check_a(make_a(4)) == 31;
+  b = check_b(make_b(4)) == 31;
+  a && b
+}
+"#;
+
+const NICHED_REUSE_AND_ATOM_SOURCE: &str = r#"
+type MultiTree = #leaf | #alt | (MultiTree, MultiTree);
+local make_multi(d: int[0..=6], alt: bool) -> MultiTree = if d == 0 {
+  if alt { #alt } else { #leaf }
+} else {
+  (make_multi(d - 1, alt), make_multi(d - 1, !alt))
+};
+local swap_multi(t: MultiTree) -> MultiTree = match t {
+  #leaf -> #leaf,
+  #alt -> #alt,
+  (l, r) -> (swap_multi(r), swap_multi(l)),
+};
+local count_multi(t: MultiTree) -> int = match t {
+  #leaf -> 1,
+  #alt -> 2,
+  (l, r) -> count_multi(l) + count_multi(r),
+};
+local check_atom(t: MultiTree) -> bool = t is #_;
+main() -> bool {
+  t = swap_multi(make_multi(3, false));
+  a = check_atom(#alt);
+  b = !check_atom(t);
+  a && b && count_multi(t) == 12
+}
 "#;
 
 const PAIR_TREE_PMU_SOURCE: &str = r#"
@@ -129,186 +196,103 @@ fn repo_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn is_niched_pair_union(ty: &ZirType) -> bool {
-    let info = classify_canonical_niche(ty, None, CanonicalNicheContext::default());
-    matches!(
-        info.kind,
-        CanonicalNicheKind::NichedPtr { bare_atom_count: 1 }
-    )
-}
-
-fn is_niched_pair_component_type(ty: &ZirType) -> bool {
-    if is_niched_pair_union(ty) {
-        return true;
+fn assert_all_modes_zero_leak(name: &str, src: &str, expected: &str) -> TestRes {
+    let unit = compile_source_with_mode(name, src, CompileConfig::default(), DotAssign)?;
+    for cfg in [
+        run_cfg(false, OptLevel::Fast, false),
+        run_cfg(true, OptLevel::Fast, true),
+        run_cfg(false, OptLevel::Speed, true),
+        run_cfg(true, OptLevel::Speed, true),
+    ] {
+        let out = run_jit(&unit, &cfg, None)?;
+        assert_eq!(out.canonical, expected, "{name} cfg={cfg:?}");
+        assert_eq!(out.live_objects, 0, "{name} leak cfg={cfg:?}");
     }
-    matches!(
-        ty,
-        ZirType::Tuple(elems)
-            if elems.len() == 2 && elems.iter().all(is_niched_pair_union)
-    )
+    Ok(())
 }
 
 #[test]
-fn pair_tree_standalone_and_disjoint_loops_zero_leaks() -> TestRes {
-    for (depth, expected) in [
-        (0, "int:1"),
-        (1, "int:3"),
-        (2, "int:7"),
-        (3, "int:15"),
-        (6, "int:127"),
-    ] {
+fn cross_repr_try_reuse_d1_sigsegv_d6_leak_reverse_and_sentinel_regressions() -> TestRes {
+    for (depth, expected) in [(0, "int:1"), (1, "int:3"), (3, "int:15"), (6, "int:127")] {
         let src = format!(
             "{PAIR_TREE_HEADER}\nmain() -> int = check_pair_tree(make_pair_tree({depth}));"
         );
-        let unit = compile_source_with_mode(
-            &format!("pair_tree_d{depth}"),
-            &src,
-            CompileConfig::default(),
-            DotAssign,
-        )?;
-        for cfg in [
-            run_cfg(false, OptLevel::Fast, false),
-            run_cfg(true, OptLevel::Fast, false),
-            run_cfg(false, OptLevel::Speed, true),
-            run_cfg(true, OptLevel::Speed, true),
-        ] {
-            let out = run_jit(&unit, &cfg, None)?;
-            assert_eq!(out.canonical, expected);
-            assert_eq!(out.live_objects, 0, "depth={depth} cfg={cfg:?}");
-        }
+        assert_all_modes_zero_leak(&format!("standalone_d{depth}"), &src, expected)?;
     }
-
-    let rec_unit = compile_source_with_mode(
-        "tree_plus_rec",
-        TREE_PLUS_RECORD_SOURCE,
-        CompileConfig::default(),
-        DotAssign,
+    assert_all_modes_zero_leak("repro_d1_was_sigsegv", MINIMAL_REPRO_D1, "bool:true")?;
+    assert_all_modes_zero_leak("repro_d6_was_63_leak", MINIMAL_REPRO_D6, "bool:true")?;
+    assert_all_modes_zero_leak(
+        "reverse_boxed_to_niched",
+        REVERSE_MISMATCH_SOURCE,
+        "bool:true",
     )?;
-    let rec_out = run_jit(&rec_unit, &run_cfg(true, OptLevel::Speed, true), None)?;
-    assert_eq!(rec_out.canonical, "bool:true");
-    assert_eq!(rec_out.live_objects, 0);
-
-    let repro_unit = compile_source_with_mode(
-        "tree_plus_esc_noproof",
-        MINIMAL_CROSS_REPR_REPRO,
-        CompileConfig::default(),
-        DotAssign,
+    assert_all_modes_zero_leak(
+        "mismatched_niche_sentinels",
+        MISMATCHED_SENTINEL_SOURCE,
+        "bool:true",
     )?;
-    for cfg in [
-        run_cfg(false, OptLevel::Fast, false),
-        run_cfg(true, OptLevel::Fast, false),
-        run_cfg(true, OptLevel::Speed, false),
-    ] {
-        let out = run_jit(&repro_unit, &cfg, None)?;
-        assert_eq!(out.canonical, "bool:true");
-        assert_eq!(out.live_objects, 0, "repro noproof cfg={cfg:?}");
-    }
+    assert_all_modes_zero_leak(
+        "niched_reuse_and_atom",
+        NICHED_REUSE_AND_ATOM_SOURCE,
+        "bool:true",
+    )?;
+    Ok(())
+}
 
+#[test]
+fn part19_wave_opts_full_suite_proof_opts_zero_leaks() -> TestRes {
     let part19 = repo_root().join("zed/tests/part19_wave_opts_and_runtime_parity_test.zed");
     for cfg in [
-        run_cfg(false, OptLevel::Fast, false),
-        run_cfg(true, OptLevel::Fast, false),
-        run_cfg(true, OptLevel::Speed, false),
+        run_cfg(false, OptLevel::Fast, true),
+        run_cfg(true, OptLevel::Fast, true),
+        run_cfg(false, OptLevel::Speed, true),
+        run_cfg(true, OptLevel::Speed, true),
     ] {
         let sum = run_tests_file_with_mode(&part19, &cfg, DotAssign)?;
-        assert_eq!(sum.failed, 0, "part19 noproof failures: {:?}", sum.cases);
-        assert!(sum.passed >= 7);
+        assert_eq!(sum.failed, 0, "part19 cfg={cfg:?} cases={:?}", sum.cases);
+        assert_eq!(sum.passed, 7, "part19 expected 7/7 pass for cfg={cfg:?}");
     }
     Ok(())
 }
 
 #[test]
-fn cross_repr_try_reuse_structural_diagnostic_probe() -> TestRes {
-    let unit = compile_source_with_mode(
-        "cross_repr_probe",
-        MINIMAL_CROSS_REPR_REPRO,
-        CompileConfig::default(),
-        DotAssign,
-    )?;
-    let res = unit.staged.residual.as_ref().ok_or("missing residual")?;
-    let module = &res.residual_module;
-    let rc_plan = &res.residual_rc_plan;
+fn pair_tree_and_repro_4way_differential_and_stripped_elf_under_1mb() -> TestRes {
+    for (name, src, expected) in [
+        ("pair_tree_4way", STANDALONE_PAIR_TREE_D6, "int:127"),
+        ("repro_d6_4way", MINIMAL_REPRO_D6, "bool:true"),
+    ] {
+        let diff = verify_differential_with_mode(name, src, &OracleConfig::default(), DotAssign)?;
+        assert_eq!(
+            [
+                diff.kernel_canonical.as_str(),
+                diff.jit_pre_pe_canonical.as_str(),
+                diff.jit_post_pe_canonical.as_str(),
+                diff.aot_canonical.as_str(),
+            ],
+            [expected; 4]
+        );
+        assert!(diff.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
 
-    let mut cross_repr_sites = 0usize;
-    for (nid, node) in module.nodes.iter_enumerated() {
-        if !matches!(node.kind, NodeKind::Prim(PrimOp::TupleMake)) {
-            continue;
-        }
-        let Some(nplan) = rc_plan.node(nid) else {
-            continue;
-        };
-        let Some(&out_vid) = module.node_outputs(nid).and_then(|outs| outs.first()) else {
-            continue;
-        };
-        let Some(out_fact) = module.edge_fact(out_vid) else {
-            continue;
-        };
-        for &op in &nplan.pre {
-            if let RcOp::TryReuse { from, target_node } = op
-                && target_node == nid
-                && let Some(from_fact) = module.edge_fact(from)
-                && is_niched_pair_component_type(&from_fact.ty)
-                && !is_niched_pair_component_type(&out_fact.ty)
-            {
-                cross_repr_sites += 1;
-                eprintln!(
-                    "[bug63_probe] cross-repr TryReuse confirmed: from={from:?} ({:?}) -> \
-                     target_node={nid:?} out={out_vid:?} ({:?})",
-                    from_fact.ty, out_fact.ty
-                );
-            }
-        }
+        let unit = compile_source_with_mode(name, src, CompileConfig::default(), DotAssign)?;
+        let elf_p = std::env::temp_dir().join(format!("zed_{name}_{}.bin", std::process::id()));
+        let _ = fs::remove_file(&elf_p);
+        let mut bcfg = BuildConfig::new(elf_p.clone());
+        bcfg.strip = true;
+        let _ = build_aot(&unit, &bcfg)?;
+        let bytes = fs::read(&elf_p)?;
+        let _ = fs::remove_file(&elf_p);
+        let audit = check_standalone_elf(
+            &bytes,
+            COMPILER_SYMBOL_DENYLIST,
+            Some(MAX_STANDALONE_AOT_BYTES),
+        )?;
+        assert!(audit.total_bytes < MAX_STANDALONE_AOT_BYTES && audit.debug_bytes == 0);
+        assert!(extract_elf_rpaths(&bytes)?.is_empty());
+        eprintln!(
+            "[p0_4way] {name} canonical={} stripped_elf={} B debug_bytes={} live_objects=0",
+            diff.aot_canonical, audit.total_bytes, audit.debug_bytes
+        );
     }
-    assert!(
-        cross_repr_sites >= 1,
-        "expected cross-representation RcOp::TryReuse from NichedPtr PairTree to non-niched TupleMake"
-    );
-    Ok(())
-}
-
-#[test]
-fn pair_tree_4way_differential_and_stripped_elf_under_1mb() -> TestRes {
-    let diff = verify_differential_with_mode(
-        "pair_tree_4way",
-        STANDALONE_PAIR_TREE_D6,
-        &OracleConfig::default(),
-        DotAssign,
-    )?;
-    assert_eq!(
-        [
-            diff.kernel_canonical.as_str(),
-            diff.jit_pre_pe_canonical.as_str(),
-            diff.jit_post_pe_canonical.as_str(),
-            diff.aot_canonical.as_str(),
-        ],
-        ["int:127"; 4]
-    );
-    assert!(diff.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-
-    let unit = compile_source_with_mode(
-        "pair_tree_elf",
-        STANDALONE_PAIR_TREE_D6,
-        CompileConfig::default(),
-        DotAssign,
-    )?;
-    let elf_p = std::env::temp_dir().join(format!("zed_pair_tree_elf_{}.bin", std::process::id()));
-    let _ = fs::remove_file(&elf_p);
-    let mut bcfg = BuildConfig::new(elf_p.clone());
-    bcfg.strip = true;
-    let _ = build_aot(&unit, &bcfg)?;
-    let bytes = fs::read(&elf_p)?;
-    let _ = fs::remove_file(&elf_p);
-    let audit = check_standalone_elf(
-        &bytes,
-        COMPILER_SYMBOL_DENYLIST,
-        Some(MAX_STANDALONE_AOT_BYTES),
-    )?;
-    assert!(audit.total_bytes < MAX_STANDALONE_AOT_BYTES && audit.debug_bytes == 0);
-    assert!(extract_elf_rpaths(&bytes)?.is_empty());
-    eprintln!(
-        "[bug63_4way] canonical={} stripped_elf={} B debug_bytes={} live_objects=0",
-        diff.aot_canonical, audit.total_bytes, audit.debug_bytes
-    );
     Ok(())
 }
 
@@ -353,7 +337,7 @@ fn pair_tree_core0_pmu_1x_to_8x_scaling_and_negative_controls() -> TestRes {
     )?;
     assert_eq!(ctx.heap.live_objects(), 0);
     eprintln!(
-        "[bug63_pmu] {} {:?} {:.2}x ({}->{}) b={:?}",
+        "[p0_pmu] {} {:?} {:.2}x ({}->{}) b={:?}",
         rep.name, rep.metric, rep.work_ratio, rep.work_small, rep.work_large, rep.bytes_ratio
     );
     rep.assert_bytes(BytesExpectation::ExpectZero)?;
@@ -366,7 +350,7 @@ fn pair_tree_core0_pmu_1x_to_8x_scaling_and_negative_controls() -> TestRes {
     );
 
     let quad = check_scaling(
-        "bug63_neg_quad",
+        "p0_neg_quad",
         64,
         512,
         |n| n,
@@ -382,7 +366,7 @@ fn pair_tree_core0_pmu_1x_to_8x_scaling_and_negative_controls() -> TestRes {
     );
     assert!(matches!(quad, Err(BenchError::WorkLimitExceeded { .. })));
     let alloc_rep = check_scaling(
-        "bug63_neg_alloc",
+        "p0_neg_alloc",
         64,
         512,
         |n| n,

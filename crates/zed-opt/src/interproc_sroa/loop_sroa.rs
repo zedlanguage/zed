@@ -10,19 +10,20 @@ use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_zir::{EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{EdgeFact, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use super::InterprocSroaStats;
 use super::record_emit::{
-    alloc_node_out_scalars, alloc_region_param_scalars, emit_record_gets, emit_record_make_into,
-    finalize_record_sroa, push_pool, splice_around_node,
+    ParamRecordClosure, alloc_node_out_scalars, alloc_region_param_scalars, apply_param_closure,
+    collect_param_record_closure, emit_record_gets, emit_record_make_into, finalize_record_sroa,
+    push_pool, splice_around_node,
 };
 use super::record_util::{
     RecordExpr, collect_expr_uses, collect_only_record_gets, ctrl_child_regions,
     decompose_record_chain_only, decompose_record_expr, extract_record_shape,
     materialize_record_expr, merge_expr_facts,
 };
-use super::scan::{ModuleScan, ValUse};
+use super::scan::ModuleScan;
 
 struct ThetaSlotPlan {
     slot: usize,
@@ -30,7 +31,7 @@ struct ThetaSlotPlan {
     field_facts: Vec<EdgeFact>,
     init_expr: Option<RecordExpr>,
     next_expr: RecordExpr,
-    projs: Vec<(NodeId, ValueId, usize)>,
+    closure: ParamRecordClosure,
     post_projs: Option<Vec<(NodeId, ValueId, usize)>>,
 }
 
@@ -164,22 +165,25 @@ fn analyze_single_theta_slot(
         used_ctrls,
         &mut local_ctrls,
     )?;
-    let mut branch_slots = FastHashSet::default();
-    let mut with_nodes = FastHashSet::default();
-    if !collect_expr_uses(module, scan, &next_expr, &mut branch_slots, &mut with_nodes) {
-        return None;
-    }
-    let projs = collect_theta_param_uses(
+    let closure = collect_param_record_closure(
         module,
         scan,
         body_rid,
-        slot,
+        Some(allowed_regions),
         param_vid,
         &fields,
-        allowed_regions,
-        &branch_slots,
-        &with_nodes,
     )?;
+    let closure_withs: FastHashSet<NodeId> = closure.with_nodes.iter().copied().collect();
+    let mut branch_slots = FastHashSet::default();
+    if !collect_expr_uses(module, scan, &next_expr, &closure_withs, &mut branch_slots) {
+        return None;
+    }
+    for &(region, result_idx) in &closure.result_slots {
+        let is_self_next = region == body_rid && result_idx == slot + 1;
+        if !is_self_next && !branch_slots.contains(&(region, result_idx)) {
+            return None;
+        }
+    }
     let init_expr = decompose_record_chain_only(module, parent_rid, init_vid, &fields, None, 0);
     let mut fact_slots: Vec<Option<EdgeFact>> = base_facts.into_iter().map(Some).collect();
     if let Some(ie) = init_expr.as_ref() {
@@ -198,7 +202,7 @@ fn analyze_single_theta_slot(
         field_facts,
         init_expr,
         next_expr,
-        projs,
+        closure,
         post_projs,
     })
 }
@@ -221,58 +225,6 @@ fn collect_branch_descendants(
         }
     }
     allowed
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "fail-closed Theta param verifier checks dominance, branch slots, and withs"
-)]
-fn collect_theta_param_uses(
-    module: &ZirModule,
-    scan: &ModuleScan,
-    body_rid: RegionId,
-    slot: usize,
-    param_vid: ValueId,
-    fields: &[SymId],
-    allowed_regions: &FastHashSet<RegionId>,
-    branch_slots: &FastHashSet<(RegionId, usize)>,
-    with_nodes: &FastHashSet<NodeId>,
-) -> Option<Vec<(NodeId, ValueId, usize)>> {
-    let mut projs = Vec::new();
-    for use_site in &scan.val_uses[param_vid.index()] {
-        match *use_site {
-            ValUse::RegionResult { region, result_idx } => {
-                let is_self_next = region == body_rid && result_idx == slot + 1;
-                if !is_self_next && !branch_slots.contains(&(region, result_idx)) {
-                    return None;
-                }
-            }
-            ValUse::NodeInput {
-                region,
-                node,
-                input_idx,
-            } => {
-                if !allowed_regions.contains(&region) {
-                    return None;
-                }
-                match module.nodes.as_slice()[node.index()].kind {
-                    NodeKind::Prim(PrimOp::RecordGet(sym)) if input_idx == 0 => {
-                        let fidx = fields.binary_search(&sym).ok()?;
-                        let out_vid = module.node_outputs(node)?[0];
-                        projs.push((node, out_vid, fidx));
-                    }
-                    NodeKind::Prim(PrimOp::RecordWith(sym)) if input_idx == 0 => {
-                        fields.binary_search(&sym).ok()?;
-                        if !with_nodes.contains(&node) {
-                            return None;
-                        }
-                    }
-                    _ => return None,
-                }
-            }
-        }
-    }
-    Some(projs)
 }
 
 fn rewrite_theta_slots(
@@ -393,11 +345,14 @@ fn rewrite_expanded_theta_slot(
         &plan.field_facts,
     );
     new_params.extend_from_slice(&param_scalars);
-    for &(proj_nid, out_vid, fidx) in &plan.projs {
-        ctx.val_remap.insert(out_vid, param_scalars[fidx]);
-        ctx.dead_projs.push(proj_nid);
-        ctx.stats.projections_folded += 1;
-    }
+    apply_param_closure(
+        &plan.closure,
+        &param_scalars,
+        ctx.val_remap,
+        ctx.dead_projs,
+        ctx.maybe_dead,
+        ctx.stats,
+    );
     let next_scalars = materialize_record_expr(
         module,
         &plan.next_expr,

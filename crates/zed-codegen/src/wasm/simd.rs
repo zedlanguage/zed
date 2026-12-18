@@ -37,7 +37,14 @@ pub(super) fn dispatch(
     }
     let _ = writeln!(
         code,
-        "local.get ${a} call $len i32.const 16 i32.eq\nlocal.get ${b} call $len i32.const 16 i32.eq i32.and\nif local.get ${a} local.get ${b} call {kernel} return end"
+        concat!(
+            "local.get ${a} call $len i32.const 16 i32.eq\n",
+            "local.get ${b} call $len i32.const 16 i32.eq i32.and\n",
+            "if local.get ${a} local.get ${b} call {kernel} return end"
+        ),
+        a = a,
+        b = b,
+        kernel = kernel,
     );
     Ok(())
 }

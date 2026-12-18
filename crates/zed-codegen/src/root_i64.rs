@@ -157,7 +157,13 @@ mod c3_cov_final {
                 .begin_function(intr.intern("m"), &[ParamSpec::new(f64_f.clone())], true, sp)
                 .unwrap();
             let (anid, aout) = b
-                .emit_apply(rm, ApplyTarget::Direct(fi), &[mps[0]], &[f64_f.clone()], sp)
+                .emit_apply(
+                    rm,
+                    ApplyTarget::Direct(fi),
+                    &[mps[0]],
+                    std::slice::from_ref(&f64_f),
+                    sp,
+                )
                 .unwrap();
             b.set_region_results(rm, &[aout[0]]).unwrap();
             b.set_entry(fm);
@@ -252,7 +258,7 @@ mod c3_cov_final {
                     rm,
                     ApplyTarget::Direct(f_dup),
                     &[mps[0], mps[1]],
-                    &[any_f.clone()],
+                    std::slice::from_ref(&any_f),
                     sp,
                 )
                 .unwrap();
@@ -261,7 +267,7 @@ mod c3_cov_final {
                     rm,
                     ApplyTarget::Direct(f_esc),
                     &[mps[0], mps[1]],
-                    &[any_f.clone()],
+                    std::slice::from_ref(&any_f),
                     sp,
                 )
                 .unwrap();
@@ -434,7 +440,7 @@ mod c3_cov_final {
             assert!(value_i128_bounds_shallow(&z, &forced, &aliases, ps[0], 0).is_none());
         }
 
-        // 5. loop_gen_body_extract: fail-atom Gamma with allow_fail_atoms=false, Bool/BigInt const, bitwise/cmp ops
+        // 5. loop_gen_body_extract: fail-atom Gamma with allow_fail_atoms=false
         {
             use crate::loop_gen_body_extract::BodyExtractor;
             let mut b = ModuleBuilder::new();
@@ -460,7 +466,7 @@ mod c3_cov_final {
             let (gb, _) = b.create_region(RegionKind::GammaBranch, &[]).unwrap();
             b.set_region_results(gb, &[tps[0]]).unwrap();
             let (_, gv) = b
-                .emit_gamma(tb, cb, &[], &[ga, gb], &[int_f.clone()], sp)
+                .emit_gamma(tb, cb, &[], &[ga, gb], std::slice::from_ref(&int_f), sp)
                 .unwrap();
             b.set_region_results(tb, &[gv[0]]).unwrap();
             b.set_region_results(r0, &[rps[0]]).unwrap();

@@ -72,7 +72,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_eh,
             ApplyTarget::Direct(f_leaf),
             &[ehp[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -90,13 +90,20 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             &[arm],
             Some(r_ed),
             &[g0p[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
     mb.set_region_results(r_g0, &[eh_out[0]]).unwrap();
     let (_, g_out) = mb
-        .emit_gamma(r_mid, p_mid[0], &[p_mid[0]], &[r_g0], &[unk.clone()], sp)
+        .emit_gamma(
+            r_mid,
+            p_mid[0],
+            &[p_mid[0]],
+            &[r_g0],
+            std::slice::from_ref(&unk),
+            sp,
+        )
         .unwrap();
     mb.set_region_results(r_mid, &[g_out[0]]).unwrap();
 
@@ -106,7 +113,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_ca,
             ApplyTarget::Direct(f_cyc_b),
             &[p_ca[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -115,7 +122,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_ca,
             ApplyTarget::Direct(f_cyc_b),
             &[ca_out0[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -125,7 +132,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_cb2,
             ApplyTarget::Direct(f_cyc_callee),
             &[p_cb2[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -134,7 +141,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_cb2,
             ApplyTarget::Direct(f_cyc_callee),
             &[cc_out0[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -143,7 +150,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_cb2,
             ApplyTarget::Direct(f_cyc_a),
             &[cc_out1[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -153,7 +160,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_self,
             ApplyTarget::Direct(f_self),
             &[p_self[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -180,7 +187,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_lam,
             ApplyTarget::Direct(f_cb),
             &[lp[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -191,7 +198,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_theta,
             ApplyTarget::Direct(f_mid),
             &[tp[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -200,7 +207,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_theta,
             ApplyTarget::Direct(f_mid),
             &[m_res0[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -209,7 +216,7 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
             r_theta,
             ApplyTarget::Direct(f_giant),
             &[m_res[0]],
-            &[unk.clone()],
+            std::slice::from_ref(&unk),
             sp,
         )
         .unwrap();
@@ -218,7 +225,13 @@ fn transitive_theta_lambda_else_gamma_mutual_cycles_and_cap() {
         .unwrap();
     mb.set_region_results(r_theta, &[cond, g_res[0]]).unwrap();
     let (_, t_out) = mb
-        .emit_theta(r_entry, r_theta, &[p_entry[0]], &[unk.clone()], sp)
+        .emit_theta(
+            r_entry,
+            r_theta,
+            &[p_entry[0]],
+            std::slice::from_ref(&unk),
+            sp,
+        )
         .unwrap();
     mb.set_region_results(r_entry, &[t_out[0]]).unwrap();
 

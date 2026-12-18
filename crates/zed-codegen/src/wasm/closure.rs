@@ -164,6 +164,7 @@ pub(super) fn emit_lambda(
     f.region(entry.body)?;
     f.check_err()?;
     f.gets(&reg.results);
+    head.reserve(f.locals_str().len() + f.code.len() + 8);
     head.push_str(f.locals_str());
     head.push('\n');
     head.push_str(&f.code);

@@ -11,24 +11,25 @@
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
-use zed_zir::{EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{EdgeFact, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use super::InterprocSroaStats;
 use super::record_emit::{
-    alloc_node_out_scalars, alloc_region_param_scalars, finalize_record_sroa, push_pool,
+    ParamRecordClosure, alloc_node_out_scalars, alloc_region_param_scalars, apply_param_closure,
+    collect_param_record_closure, finalize_record_sroa, push_pool,
 };
 use super::record_util::{
     RecordExpr, collect_only_record_gets, decompose_record_chain_only, extract_record_shape,
     materialize_record_expr, merge_expr_facts,
 };
-use super::scan::{ModuleScan, ValUse};
+use super::scan::ModuleScan;
 
 struct GammaCapPlan {
     cap_idx: usize,
     fields: Vec<SymId>,
     field_facts: Vec<EdgeFact>,
     init_expr: RecordExpr,
-    branch_projs: Vec<Vec<(NodeId, ValueId, usize)>>,
+    branch_closures: Vec<ParamRecordClosure>,
 }
 
 type GammaOutBranches = (Vec<(Option<usize>, RecordExpr)>, Vec<EdgeFact>);
@@ -170,7 +171,7 @@ fn collect_candidate_caps(
             .into_iter()
             .map(Option::unwrap_or_default)
             .collect();
-        if let Some((branch_projs, dep_outs)) =
+        if let Some((branch_closures, dep_outs)) =
             check_gamma_cap_uses(module, scan, brs, cap_idx, &fields)
         {
             candidate_caps.insert(
@@ -180,7 +181,7 @@ fn collect_candidate_caps(
                     fields,
                     field_facts,
                     init_expr,
-                    branch_projs,
+                    branch_closures,
                 },
             );
             cap_out_deps.insert(cap_idx, dep_outs);
@@ -222,55 +223,29 @@ fn collect_gamma_outs(
     (out_plans, expanded_outs)
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "returns per-branch projection lists alongside output-slot dependencies"
-)]
 fn check_gamma_cap_uses(
     module: &ZirModule,
     scan: &ModuleScan,
     brs: &[RegionId],
     cap_idx: usize,
     fields: &[SymId],
-) -> Option<(Vec<Vec<(NodeId, ValueId, usize)>>, Vec<usize>)> {
-    let mut branch_projs = Vec::with_capacity(brs.len());
+) -> Option<(Vec<ParamRecordClosure>, Vec<usize>)> {
+    let mut branch_closures = Vec::with_capacity(brs.len());
     let mut dep_outs = Vec::new();
     for &br in brs {
-        let reg = &module.regions.as_slice()[br.index()];
-        let pv = reg.params[cap_idx];
-        let mut projs = Vec::new();
-        for use_site in &scan.val_uses[pv.index()] {
-            match *use_site {
-                ValUse::RegionResult { region, result_idx } => {
-                    if region == br && !dep_outs.contains(&result_idx) {
-                        dep_outs.push(result_idx);
-                    }
-                }
-                ValUse::NodeInput {
-                    region,
-                    node,
-                    input_idx,
-                } => {
-                    if region != br {
-                        return None;
-                    }
-                    match module.nodes.as_slice()[node.index()].kind {
-                        NodeKind::Prim(PrimOp::RecordGet(sym)) if input_idx == 0 => {
-                            let fidx = fields.binary_search(&sym).ok()?;
-                            let out_vid = module.node_outputs(node)?[0];
-                            projs.push((node, out_vid, fidx));
-                        }
-                        NodeKind::Prim(PrimOp::RecordWith(sym)) if input_idx == 0 => {
-                            fields.binary_search(&sym).ok()?;
-                        }
-                        _ => return None,
-                    }
-                }
+        let pv = module.regions.as_slice()[br.index()].params[cap_idx];
+        let closure = collect_param_record_closure(module, scan, br, None, pv, fields)?;
+        for &(region, ridx) in &closure.result_slots {
+            if region != br {
+                return None;
+            }
+            if !dep_outs.contains(&ridx) {
+                dep_outs.push(ridx);
             }
         }
-        branch_projs.push(projs);
+        branch_closures.push(closure);
     }
-    Some((branch_projs, dep_outs))
+    Some((branch_closures, dep_outs))
 }
 
 fn analyze_gamma_out_branches(
@@ -362,11 +337,14 @@ fn rewrite_gamma_caps(
             if let Some(&cp) = cap_map.get(&cap_idx) {
                 let pscalars =
                     alloc_region_param_scalars(module, br, pv, new_params.len(), &cp.field_facts);
-                for &(pnid, out_vid, fidx) in &cp.branch_projs[bidx] {
-                    val_remap.insert(out_vid, pscalars[fidx]);
-                    dead_projs.push(pnid);
-                    stats.projections_folded += 1;
-                }
+                apply_param_closure(
+                    &cp.branch_closures[bidx],
+                    &pscalars,
+                    val_remap,
+                    dead_projs,
+                    maybe_dead,
+                    stats,
+                );
                 new_params.extend_from_slice(&pscalars);
                 br_cap_scalars[bidx].insert(cap_idx, pscalars);
             } else {

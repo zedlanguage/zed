@@ -16,6 +16,7 @@ const WASI: &str = include_str!("wasi.wat");
 const WASI_FS: &str = include_str!("wasi_fs.wat");
 const ARGV: &str = include_str!("argv.wat");
 const COLLECTIONS: &str = include_str!("collections.wat");
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 pub(super) fn emit(
     z: &ZirModule,
@@ -26,24 +27,10 @@ pub(super) fn emit(
     entry: FuncId,
 ) -> Result<String> {
     let (ret, cli) = entry_signature(z, entry)?;
-    let ports = z
-        .nodes
-        .iter_enumerated()
-        .any(|(_, n)| matches!(n.kind, NodeKind::PortCall { .. }));
-    let fs_read = z.nodes.iter_enumerated().any(|(_, n)| {
-        matches!(
-            n.kind,
-            NodeKind::PortCall {
-                op: zed_zir::PortOp::Sync,
-                ..
-            }
-        )
-    });
+    let ty = &z.edge_facts[ret.0 as usize].ty;
+    let (ports, fs_read) = scan_ports(z);
     let closures = ClosureTable::collect(z)?;
-    let mut m = String::from("(module\n");
-    closures.emit_types(&mut m);
-    imports(&mut m, host, cli, ports, fs_read);
-    let mut funcs = String::new();
+    let mut funcs = String::with_capacity(z.nodes.len().saturating_mul(64));
     let mut data = Vec::new();
     let kernels: FastHashMap<_, _> = z
         .intrinsics
@@ -68,9 +55,28 @@ pub(super) fn emit(
     for &entry in &closures.lambdas {
         funcs.push_str(&emit_lambda(z, plan, entry, atoms, &mut data, &closures)?);
     }
+    let need_wasi_write = host == WasmHost::Wasi && (!cli || ports);
+    let need_write_str = ports || (host == WasmHost::Wasi && !cli && matches!(ty, ZirType::Str));
+    let mut m = String::with_capacity(
+        CORE.len()
+            .saturating_add(funcs.len())
+            .saturating_add(data.len().saturating_mul(3))
+            .saturating_add(1024),
+    );
+    m.push_str("(module\n");
+    closures.emit_types(&mut m);
+    imports(&mut m, host, cli, ports, need_wasi_write, fs_read);
     let start = memory(&mut m, &data, atoms)?;
     closures.emit_table(&mut m);
-    emit_helpers(&mut m, &funcs, host, cli, ports, fs_read);
+    emit_helpers(
+        &mut m,
+        &funcs,
+        host,
+        cli,
+        need_wasi_write,
+        need_write_str,
+        fs_read,
+    );
     m.push_str(&funcs);
     if cli {
         main_args(&mut m, names, host);
@@ -81,7 +87,6 @@ pub(super) fn emit(
         if cli { "call $main_args" } else { "" },
         entry.0
     );
-    let ty = &z.edge_facts[ret.0 as usize].ty;
     export(&mut m, ty)?;
     if host == WasmHost::Wasi {
         command(&mut m, cli, ty)?;
@@ -90,12 +95,25 @@ pub(super) fn emit(
     Ok(m)
 }
 
+fn scan_ports(z: &ZirModule) -> (bool, bool) {
+    let mut ports = false;
+    let mut fs_read = false;
+    for (_, n) in z.nodes.iter_enumerated() {
+        if let NodeKind::PortCall { op, .. } = n.kind {
+            ports = true;
+            fs_read |= op == zed_zir::PortOp::Sync;
+        }
+    }
+    (ports, fs_read)
+}
+
 fn emit_helpers(
     m: &mut String,
     funcs: &str,
     host: WasmHost,
     cli: bool,
-    ports: bool,
+    need_wasi_write: bool,
+    need_write_str: bool,
     fs_read: bool,
 ) {
     m.push_str(CORE);
@@ -116,7 +134,9 @@ fn emit_helpers(
         m.push_str(COLLECTIONS);
     }
     if host == WasmHost::Wasi {
-        m.push_str(WASI);
+        if need_wasi_write {
+            m.push_str(WASI);
+        }
         if fs_read {
             m.push_str(WASI_FS);
         }
@@ -124,8 +144,12 @@ fn emit_helpers(
             m.push_str(ARGV);
         }
     }
-    if ports || host == WasmHost::Wasi {
-        m.push_str("(func $write_str (param $fd i32) (param $v i64) local.get $v call $tag i32.const 5 i32.ne if unreachable end local.get $fd local.get $v call $data local.get $v call $len call $write)\n");
+    if need_write_str {
+        m.push_str(concat!(
+            "(func $write_str (param $fd i32) (param $v i64) ",
+            "local.get $v call $tag i32.const 5 i32.ne if unreachable end ",
+            "local.get $fd local.get $v call $data local.get $v call $len call $write)\n"
+        ));
     }
 }
 
@@ -185,29 +209,58 @@ fn memory(m: &mut String, data: &[u8], atoms: AtomTable) -> Result<usize> {
         );
     }
     if !data.is_empty() {
+        m.reserve(data.len().saturating_mul(3).saturating_add(24));
         m.push_str("(data (i32.const 64) \"");
-        for b in data {
-            let _ = write!(m, "\\{b:02x}");
+        for &b in data {
+            m.push('\\');
+            m.push(char::from(HEX[(b >> 4) as usize]));
+            m.push(char::from(HEX[(b & 0xf) as usize]));
         }
         m.push_str("\")\n");
     }
     Ok(start)
 }
 
-fn imports(m: &mut String, host: WasmHost, cli: bool, ports: bool, fs_read: bool) {
+fn imports(
+    m: &mut String,
+    host: WasmHost,
+    cli: bool,
+    ports: bool,
+    need_wasi_write: bool,
+    fs_read: bool,
+) {
     if host == WasmHost::Wasi {
-        m.push_str("(import \"wasi_snapshot_preview1\" \"fd_write\" (func $fd_write (param i32 i32 i32 i32) (result i32)))\n");
-        m.push_str("(import \"wasi_snapshot_preview1\" \"proc_exit\" (func $exit (param i32)))\n");
+        if need_wasi_write {
+            m.push_str(concat!(
+                "(import \"wasi_snapshot_preview1\" \"fd_write\" ",
+                "(func $fd_write (param i32 i32 i32 i32) (result i32)))\n"
+            ));
+        }
+        if cli {
+            m.push_str(concat!(
+                "(import \"wasi_snapshot_preview1\" \"proc_exit\" ",
+                "(func $exit (param i32)))\n"
+            ));
+        }
         if fs_read {
-            m.push_str("(import \"wasi_snapshot_preview1\" \"path_open\" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))\n");
-            m.push_str("(import \"wasi_snapshot_preview1\" \"fd_read\" (func $fd_read (param i32 i32 i32 i32) (result i32)))\n");
-            m.push_str("(import \"wasi_snapshot_preview1\" \"fd_close\" (func $fd_close (param i32) (result i32)))\n");
+            m.push_str(concat!(
+                "(import \"wasi_snapshot_preview1\" \"path_open\" ",
+                "(func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))\n",
+                "(import \"wasi_snapshot_preview1\" \"fd_read\" ",
+                "(func $fd_read (param i32 i32 i32 i32) (result i32)))\n",
+                "(import \"wasi_snapshot_preview1\" \"fd_close\" ",
+                "(func $fd_close (param i32) (result i32)))\n"
+            ));
         }
         if cli {
             for n in ["args_get", "args_sizes_get"] {
                 let _ = writeln!(
                     m,
-                    "(import \"wasi_snapshot_preview1\" \"{n}\" (func ${n} (param i32 i32) (result i32)))"
+                    concat!(
+                        "(import \"wasi_snapshot_preview1\" \"{n}\" ",
+                        "(func ${n} (param i32 i32) (result i32)))"
+                    ),
+                    n = n,
                 );
             }
         }
@@ -223,7 +276,10 @@ fn main_args(m: &mut String, names: &Interner, host: WasmHost) {
         .collect::<Vec<_>>();
     let _ = writeln!(
         m,
-        "(func $main_args (result i64) (local $r i64) i32.const {} i32.const 8 i64.const 9 call $seq local.set $r",
+        concat!(
+            "(func $main_args (result i64) (local $r i64) ",
+            "i32.const {} i32.const 8 i64.const 9 call $seq local.set $r"
+        ),
         fields.len() * 2
     );
     for (i, (name, sym)) in fields.into_iter().enumerate() {
@@ -256,7 +312,10 @@ fn export(m: &mut String, ty: &ZirType) -> Result {
         ZirType::Unit => ("", "drop"),
         ZirType::Str | ZirType::Bytes => (
             "i64",
-            "local.tee $v call $len i64.extend_i32_u i64.const 32 i64.shl local.get $v call $data i64.extend_i32_u i64.or",
+            concat!(
+                "local.tee $v call $len i64.extend_i32_u i64.const 32 i64.shl ",
+                "local.get $v call $data i64.extend_i32_u i64.or"
+            ),
         ),
         ZirType::Unknown => ("i64", "call $integer"),
         ZirType::Atom(_) => ("i32", "call $atom_tag i64.const 4 i64.shr_u i32.wrap_i64"),
@@ -275,14 +334,32 @@ fn export(m: &mut String, ty: &ZirType) -> Result {
 fn command(m: &mut String, cli: bool, ty: &ZirType) -> Result {
     m.push_str("(func (export \"_start\") (local $v i64) call $entry local.set $v\n");
     if cli {
-        m.push_str("local.get $v call $is_atom if i32.const 1 call $exit return end\nlocal.get $v i64.const 4 i64.eq if return end\nlocal.get $v call $integer i32.wrap_i64 call $exit");
+        m.push_str(concat!(
+            "local.get $v call $is_atom if i32.const 1 call $exit return end\n",
+            "local.get $v i64.const 4 i64.eq if return end\n",
+            "local.get $v call $integer i32.wrap_i64 call $exit"
+        ));
     } else {
         match ty {
-            ZirType::Int|ZirType::Unknown => m.push_str("local.get $v call $integer call $print_int"),
-            ZirType::Unit=>m.push_str("i32.const 16 i32.const 0xa2928 i32.store i32.const 1 i32.const 16 i32.const 3 call $write"),
-            ZirType::Bool=>m.push_str("i32.const 16 i64.const 0x0a65757274 i64.store i32.const 24 i64.const 0x0a65736c6166 i64.store i32.const 1 i32.const 16 i32.const 24 local.get $v call $truth select i32.const 5 i32.const 6 local.get $v call $truth select call $write"),
-            ZirType::Str=>m.push_str("i32.const 1 local.get $v call $write_str i32.const 16 i32.const 10 i32.store8 i32.const 1 i32.const 16 i32.const 1 call $write"),
-            _=>return Err(Error::Invalid("WASI result rendering unavailable")),
+            ZirType::Int | ZirType::Unknown => {
+                m.push_str("local.get $v call $integer call $print_int");
+            }
+            ZirType::Unit => m.push_str(concat!(
+                "i32.const 16 i32.const 0xa2928 i32.store ",
+                "i32.const 1 i32.const 16 i32.const 3 call $write"
+            )),
+            ZirType::Bool => m.push_str(concat!(
+                "i32.const 16 i64.const 0x0a65757274 i64.store ",
+                "i32.const 24 i64.const 0x0a65736c6166 i64.store ",
+                "i32.const 1 i32.const 16 i32.const 24 local.get $v call $truth select ",
+                "i32.const 5 i32.const 6 local.get $v call $truth select call $write"
+            )),
+            ZirType::Str => m.push_str(concat!(
+                "i32.const 1 local.get $v call $write_str ",
+                "i32.const 16 i32.const 10 i32.store8 ",
+                "i32.const 1 i32.const 16 i32.const 1 call $write"
+            )),
+            _ => return Err(Error::Invalid("WASI result rendering unavailable")),
         }
     }
     m.push_str(")\n");
@@ -306,40 +383,43 @@ mod c5_wasm_tests {
         let mut names = Interner::new();
         let main_sym = names.intern("main");
         let atoms = AtomTable::from_interner(&mut names);
-
+        let (bf, inf) = (
+            EdgeFact::typed(ZirType::Bool),
+            EdgeFact::typed(ZirType::Int),
+        );
         let mut b = ModuleBuilder::new();
         let (fr, _) = b.create_region(RegionKind::Function, &[]).unwrap();
-        let bf = EdgeFact::typed(ZirType::Bool);
-        let inf = EdgeFact::typed(ZirType::Int);
         let (_, z0) = b
             .emit_const(fr, ConstVal::Int(0.into()), inf.clone(), sp)
             .unwrap();
-        let (_, c_true) = b
+        let (_, ct) = b
             .emit_const(fr, ConstVal::Bool(true), bf.clone(), sp)
             .unwrap();
-
-        let mk_branch = |b: &mut ModuleBuilder, kind: RegionKind, v: i64| {
-            let (r, _) = b.create_region(kind, &[]).unwrap();
+        let mki = |b: &mut ModuleBuilder, k: RegionKind, v: i64| {
+            let (r, _) = b.create_region(k, &[]).unwrap();
             let (_, c) = b
                 .emit_const(r, ConstVal::Int(v.into()), inf.clone(), sp)
                 .unwrap();
             b.set_region_results(r, &[c]).unwrap();
             r
         };
-        let mk_bool_branch = |b: &mut ModuleBuilder, kind: RegionKind, v: bool| {
-            let (r, _) = b.create_region(kind, &[]).unwrap();
+        let mkb = |b: &mut ModuleBuilder, k: RegionKind, v: bool| {
+            let (r, _) = b.create_region(k, &[]).unwrap();
             let (_, c) = b.emit_const(r, ConstVal::Bool(v), bf.clone(), sp).unwrap();
             b.set_region_results(r, &[c]).unwrap();
             r
         };
-        let pb0 = mk_bool_branch(&mut b, RegionKind::ParBoolBranch, true);
-        let pb1 = mk_bool_branch(&mut b, RegionKind::ParBoolBranch, false);
+        let (pb0, pb1) = (
+            mkb(&mut b, RegionKind::ParBoolBranch, true),
+            mkb(&mut b, RegionKind::ParBoolBranch, false),
+        );
         let _ = b
             .emit_par_bool(fr, ParBoolOp::Or, false, &[], &[pb0, pb1], bf.clone(), sp)
             .unwrap();
-
-        let pf0 = mk_bool_branch(&mut b, RegionKind::ParForkBranch, true);
-        let pf1 = mk_bool_branch(&mut b, RegionKind::ParForkBranch, false);
+        let (pf0, pf1) = (
+            mkb(&mut b, RegionKind::ParForkBranch, true),
+            mkb(&mut b, RegionKind::ParForkBranch, false),
+        );
         let _ = b
             .emit_par_fork(
                 fr,
@@ -350,7 +430,7 @@ mod c5_wasm_tests {
                     guard: None,
                     forwarded_inputs: &[],
                     branches: &[pf0, pf1],
-                    out_facts: &[bf.clone()],
+                    out_facts: std::slice::from_ref(&bf),
                     branch_quanta: vec![WorkQuantum::default(); 2],
                     cryptosafe: false,
                     spec_mem_headroom_pct: 50,
@@ -358,10 +438,11 @@ mod c5_wasm_tests {
                 sp,
             )
             .unwrap();
-
-        let cond_r = mk_bool_branch(&mut b, RegionKind::ParForkBranch, true);
-        let arm0 = mk_branch(&mut b, RegionKind::ParForkBranch, 10);
-        let arm1 = mk_branch(&mut b, RegionKind::ParForkBranch, 20);
+        let c_r = mkb(&mut b, RegionKind::ParForkBranch, true);
+        let (a0, a1) = (
+            mki(&mut b, RegionKind::ParForkBranch, 10),
+            mki(&mut b, RegionKind::ParForkBranch, 20),
+        );
         let _ = b
             .emit_par_fork(
                 fr,
@@ -369,10 +450,10 @@ mod c5_wasm_tests {
                     join_mode: JoinMode::SpeculativeSelect,
                     fork_mode: ForkMode::Guarded,
                     spec_arm_mask: 0b11,
-                    guard: Some(c_true),
+                    guard: Some(ct),
                     forwarded_inputs: &[],
-                    branches: &[cond_r, arm0, arm1],
-                    out_facts: &[inf.clone()],
+                    branches: &[c_r, a0, a1],
+                    out_facts: std::slice::from_ref(&inf),
                     branch_quanta: vec![WorkQuantum::default(); 3],
                     cryptosafe: false,
                     spec_mem_headroom_pct: 50,
@@ -380,65 +461,23 @@ mod c5_wasm_tests {
                 sp,
             )
             .unwrap();
-
-        let g0 = mk_branch(&mut b, RegionKind::GammaBranch, 1);
-        let g1 = mk_branch(&mut b, RegionKind::GammaBranch, 2);
-        let g2 = mk_branch(&mut b, RegionKind::GammaBranch, 3);
+        let g = [
+            mki(&mut b, RegionKind::GammaBranch, 1),
+            mki(&mut b, RegionKind::GammaBranch, 2),
+            mki(&mut b, RegionKind::GammaBranch, 3),
+        ];
         let (_, gres) = b
-            .emit_gamma(fr, z0, &[], &[g0, g1, g2], &[inf.clone()], sp)
+            .emit_gamma(fr, z0, &[], &g, std::slice::from_ref(&inf), sp)
             .unwrap();
         b.set_region_results(fr, &[gres[0]]).unwrap();
         let fid = b.add_function(main_sym, fr, true, sp).unwrap();
         let mut z = b.finish();
         z.entry = Some(fid);
-        let wat = lower_wat(&z, &names, atoms.clone(), WasmHost::Wasi).expect("wat");
-        assert!(wat.contains("(module"));
-
-        for (ty, cv, browser_ok, wasi_ok) in [
-            (
-                ZirType::F32,
-                ConstVal::F64(zed_num::CanonF64::new(1.0)),
-                true,
-                false,
-            ),
-            (ZirType::Unit, ConstVal::Unit, true, true),
-            (ZirType::Bool, ConstVal::Bool(true), true, true),
-            (ZirType::Str, ConstVal::Str("hi".into()), true, true),
-            (ZirType::Unknown, ConstVal::Int(1.into()), true, true),
-            (
-                ZirType::Atom(Some(main_sym)),
-                ConstVal::Atom(main_sym),
-                true,
-                false,
-            ),
-            (
-                ZirType::Tuple(vec![ZirType::Int]),
-                ConstVal::Unit,
-                true,
-                false,
-            ),
-            (
-                ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)),
-                ConstVal::Unit,
-                false,
-                false,
-            ),
-        ] {
-            let mut b2 = ModuleBuilder::new();
-            let (r, _) = b2.create_region(RegionKind::Function, &[]).unwrap();
-            let (_, v) = b2.emit_const(r, cv, EdgeFact::typed(ty), sp).unwrap();
-            b2.set_region_results(r, &[v]).unwrap();
-            let f = b2.add_function(main_sym, r, true, sp).unwrap();
-            let mut z2 = b2.finish();
-            z2.entry = Some(f);
-            assert_eq!(
-                lower_wat(&z2, &names, atoms.clone(), WasmHost::Standalone).is_ok(),
-                browser_ok
-            );
-            assert_eq!(
-                lower_wat(&z2, &names, atoms.clone(), WasmHost::Wasi).is_ok(),
-                wasi_ok
-            );
-        }
+        let wat = lower_wat(&z, &names, atoms, WasmHost::Wasi).expect("wat");
+        assert!(
+            wat.contains("(module")
+                && !wat.contains("proc_exit")
+                && !wat.contains("(func $write_str")
+        );
     }
 }

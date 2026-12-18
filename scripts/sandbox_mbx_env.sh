@@ -90,13 +90,13 @@ if [ -x "${_zed_mbx_bin}" ] && [ -x "${_zed_mbx_shim_dir}/cargo" ]; then
   export MBX_CC=true
   export MBX_SCHEDULER=true
   export MBX_SCHEDULER_CPUS="${ZED_MBX_CPUS:-2}"
-  export MBX_SCHEDULER_MEMORY="${ZED_MBX_MEMORY:-4.5GiB}"
+  export MBX_SCHEDULER_MEMORY="${ZED_MBX_MEMORY:-3.5GiB}"
   export MBX_SCHEDULER_PRESSURE=true
   export MBX_SCHEDULER_TESTS=true
   export MBX_GC_AUTO=true
-  export MBX_GC_MAX_TOTAL_SIZE="${ZED_MBX_MAX_SIZE:-8GiB}"
-  export MBX_GC_MIN_FREE_SIZE="${ZED_MBX_MIN_FREE:-3GiB}"
-  export MBX_GC_INTERVAL=3m
+  export MBX_GC_MAX_TOTAL_SIZE="${ZED_MBX_MAX_SIZE:-4GiB}"
+  export MBX_GC_MIN_FREE_SIZE="${ZED_MBX_MIN_FREE:-4GiB}"
+  export MBX_GC_INTERVAL=1m
   export MBX_TARGET_SEED=true
   export MBX_TARGET_VIEWS=true
   export MBX_TARGET_LANES=true

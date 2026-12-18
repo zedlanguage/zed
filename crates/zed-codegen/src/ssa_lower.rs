@@ -311,6 +311,7 @@ pub(crate) fn lower_region_outcome<M: Module>(
     let is_lambda_root = enter_lambda_frame_scope(fl, rid);
     fl.rc_ledger.enter_region(fl.mctx.zir, fl.mctx.rc, rid);
     let arena_mark = ua::enter(fl, rid);
+    let mut_flat_mark = fl.mctx.ext.hoisted_mut_flat_vecs.save_scope();
     let entry_masks = fl.mctx.ext.ump.region_masks(rid, false);
     crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(fl, rid, &entry_ops, None, entry_masks);
     emit_region_refills(fl, rid);
@@ -335,12 +336,20 @@ pub(crate) fn lower_region_outcome<M: Module>(
     });
     match tail_jumped {
         Ok(true) => {
+            fl.mctx
+                .ext
+                .hoisted_mut_flat_vecs
+                .restore_scope(mut_flat_mark);
             ua::pop_mark(fl, arena_mark);
             fl.rc_ledger.pop_scope();
             return Ok(RegionOutcome::TailJumped);
         }
         Ok(false) => {}
         Err(err) => {
+            fl.mctx
+                .ext
+                .hoisted_mut_flat_vecs
+                .restore_scope(mut_flat_mark);
             ua::pop_mark(fl, arena_mark);
             fl.rc_ledger.pop_scope();
             return Err(err);
@@ -349,6 +358,10 @@ pub(crate) fn lower_region_outcome<M: Module>(
     emit_region_exit_promotions(fl, rid);
     let exit_masks = fl.mctx.ext.ump.region_masks(rid, true);
     crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(fl, rid, &exit_ops, None, exit_masks);
+    fl.mctx
+        .ext
+        .hoisted_mut_flat_vecs
+        .restore_scope(mut_flat_mark);
     ua::leave(fl, arena_mark);
     fl.rc_ledger.pop_scope();
     if is_lambda_root {

@@ -438,8 +438,9 @@ fn for_each_tainted_dag_result_walks_nested_unions() {
         .expect("dag");
     b.set_region_results(reg, &outs).expect("rres");
     let zir = b.finish();
-    let NodeKind::DagSchedule { chunks, .. } = zir.nodes.get(ds_nid).expect("node").kind else {
-        panic!("expected DagSchedule");
+    let chunks = match zir.nodes.get(ds_nid).expect("node").kind {
+        NodeKind::DagSchedule { chunks, .. } => chunks,
+        other => unreachable!("expected DagSchedule, got {other:?}"),
     };
     let mut found = Vec::new();
     crate::par_fork::for_each_tainted_dag_result(&zir, chunks, |v| found.push(v));

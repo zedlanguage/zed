@@ -46,3 +46,22 @@ niched_rc_fast_inc_eligible(rc: int) -> bool = rc >= 1 && rc < RC_NICHE_SATURATE
 /// ## Returns
 /// `true` iff `2 <= rc < RC_NICHE_SATURATE_LIMIT`.
 niched_rc_fast_dec_eligible(rc: int) -> bool = rc >= 2 && rc < RC_NICHE_SATURATE_LIMIT;
+
+/// Returns `true` iff a `TryReuse` source and target share a compatible slot representation.
+///
+/// ## Params
+/// - [from_niched]: `true` when the dying source value uses `ValRepr::NichedPtr`.
+/// - [from_sentinel]: Sentinel atom ID of the dying source (ignored when not niched).
+/// - [out_niched]: `true` when the target `TupleMake` uses `ValRepr::NichedPtr`.
+/// - [out_sentinel]: Sentinel atom ID of the target (ignored when not niched).
+///
+/// ## Returns
+/// `true` iff both sides are `BoxedWord` or both are `NichedPtr` with the same sentinel.
+niched_reuse_repr_compatible(
+  from_niched: bool,
+  from_sentinel: int,
+  out_niched: bool,
+  out_sentinel: int,
+) -> bool = if from_niched && out_niched { from_sentinel == out_sentinel } else {
+  !from_niched && !out_niched
+};

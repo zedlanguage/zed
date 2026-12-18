@@ -414,23 +414,21 @@ pub(crate) fn collect_expr_uses(
     module: &ZirModule,
     scan: &ModuleScan,
     expr: &RecordExpr,
+    closure_withs: &FastHashSet<NodeId>,
     branch_slots: &mut FastHashSet<(RegionId, usize)>,
-    with_nodes: &mut FastHashSet<NodeId>,
 ) -> bool {
     match expr {
         RecordExpr::KnownParam | RecordExpr::Make { .. } => true,
         RecordExpr::With { with_nid, base, .. } => {
-            let uses_param = expr_uses_known_param(base);
-            if uses_param {
+            if expr_uses_known_param(base) && !closure_withs.contains(with_nid) {
                 let Some(outs) = module.node_outputs(*with_nid) else {
                     return false;
                 };
                 if outs.is_empty() || scan.val_uses[outs[0].index()].len() != 1 {
                     return false;
                 }
-                with_nodes.insert(*with_nid);
             }
-            collect_expr_uses(module, scan, base, branch_slots, with_nodes)
+            collect_expr_uses(module, scan, base, closure_withs, branch_slots)
         }
         RecordExpr::MultiBranch {
             out_idx, branches, ..
@@ -438,7 +436,7 @@ pub(crate) fn collect_expr_uses(
             let slot = *out_idx as usize;
             for (child_rid, child_expr) in branches {
                 branch_slots.insert((*child_rid, slot));
-                if !collect_expr_uses(module, scan, child_expr, branch_slots, with_nodes) {
+                if !collect_expr_uses(module, scan, child_expr, closure_withs, branch_slots) {
                     return false;
                 }
             }

@@ -388,12 +388,23 @@ pub(crate) fn emit_tuple_make_or_niched<M: Module>(
             (fl.val(inputs[0]), fl.val(inputs[1]))
     {
         let reuse_raw = reuse_from.and_then(|rv| match fl.val(rv) {
-            SsaVal::NichedPtr(raw, _) => Some(raw),
-            _ => None,
+            SsaVal::NichedPtr(raw, s) if s == sentinel => Some(raw),
+            _ => {
+                crate::ssa_restitute::emit_unconditional_dec_rc(fl, rv);
+                None
+            }
         });
         return emit_niched_pair_alloc(fl, l, r, reuse_raw, sentinel);
     }
-    crate::ssa_coll::emit_word_seq_alloc(fl, inputs, reuse_from, true)
+    let boxed_reuse = match reuse_from {
+        Some(rv) if matches!(fl.val(rv), SsaVal::Word(..)) => Some(rv),
+        Some(rv) => {
+            crate::ssa_restitute::emit_unconditional_dec_rc(fl, rv);
+            None
+        }
+        None => None,
+    };
+    crate::ssa_coll::emit_word_seq_alloc(fl, inputs, boxed_reuse, true)
 }
 
 /// Lowers `PrimOp::TupleGet`, reading directly from `NichedPairNode` when the subject is `NichedPtr`.
