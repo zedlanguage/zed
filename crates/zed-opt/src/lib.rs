@@ -27,6 +27,7 @@ pub mod closure_defunc;
 /// UMP-8B multi-stage allocation-less push-automaton codec fusion (`Law M6`).
 pub mod codec_fuse;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
+mod const_fold_graph;
 mod const_map_key;
 /// Zero-allocation constant-map lowering (`MapMake` / 0-arg helper maps).
 pub mod const_map_lower;
@@ -49,8 +50,12 @@ pub mod converge;
 pub mod cross_fn_fuse;
 /// Dominator-scoped redundant-load CSE and `Theta` hoisting for immutable projections (`docs/TODO.md` §6.1).
 pub mod cse_record_len;
+/// Interprocedural dead-argument and unused-return-slot elimination across private calls.
+pub mod dead_arg_elim;
 /// Flat-arena e-graph congruence closure core with sorted AC multisets, framed BLAKE3 hashing, and `@cryptosafe` guards (`R7-02a/egraph-core`).
 pub mod egraph;
+/// Granlund-Montgomery constant-divisor division and modulo strength reduction (`fast_div_const`).
+pub mod fast_div_const;
 /// Canonical fold plans, combiner classification, policy selection, and digests.
 pub mod fold_plan;
 mod fold_plan_exact;
@@ -64,6 +69,8 @@ pub mod fold_plan_zir;
 mod fold_plan_zir_map;
 /// Weld builder loop and map-filter-fold fusion engine with `FusionCert` emission.
 pub mod fuse;
+/// Dominator-scoped path-sensitive constant/tag propagation and dead `Gamma` arm folding.
+pub mod gamma_const_fold;
 /// `Gamma` branch-predicate `EdgeFact` domain refinement (`Wave O8`).
 pub mod gamma_refine;
 /// Tuple-returning `Gamma` scalarization into multi-output `Gamma` joins (`Wave O25`).
@@ -109,6 +116,10 @@ pub mod laws;
 pub mod loop_nest_opt;
 pub use certify_inline_sroa::{inline_small_helpers_certified, sroa_loop_records_certified};
 pub mod loop_record_sroa;
+/// Profitability-guided counted `Theta` loop unrolling (`2x`/`4x` with exact remainder epilogue).
+pub mod loop_unroll;
+/// UMP algebraic Map/Set query fusion and intermediate materialization elision.
+pub mod map_query_fuse;
 mod ml_view;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
 pub mod newton_fix;
@@ -120,6 +131,10 @@ pub mod online_reduce_fuse;
 pub mod par_fork_plan;
 /// Strictly iterative `O(V + E)` `DdgEdgeRank`/`TraceOrderCert` antichain-guided multicore CPU & GPU placement solver (`R7-02b/place-solver`).
 pub mod placement;
+/// Phase-1 §9.2 `O(|V| + |E|)` canonical algebraic `PrimOp` simplification pass.
+pub mod primop_canon;
+/// §9.2 Phase 2 derived `PrimOp` desugaring and canonical comparison CSE pass.
+pub mod primop_desugar_p2;
 /// Proof-trivialized optimization catalog, safe niche unboxing classifier, and `DdgEdgeRank`/`TraceOrderCert` unlock analyzer (`R7-00/zed-trivial-proofs`).
 pub mod proof_catalog;
 /// Pass 1: fused dequantize-in-register blocked GEMV/GEMM lowering with `FPTaylor` error bounds (`docs/TODO.md` §6.1).
@@ -152,6 +167,8 @@ pub mod strategy;
 /// `O(V + E)` DBSP push-pull stream fusion, shared indexed `Arrangement` CSE, and parity evaluator (`R5-02a/stream-fuse`).
 pub mod stream_bridge;
 pub mod stream_fuse;
+/// Zero-alloc `Theta` string/bytes builder and multi-way concat-chain fusion.
+pub mod string_builder_fuse;
 /// Canonical symbolic expression algebra, graded-lex polynomial normalization, differentiation, and Boolean normal forms (`R6-02b/sym-expr`).
 pub mod symbolic;
 /// General pure `Theta` Loop-Invariant Code Motion (`Wave O8`).
@@ -165,6 +182,10 @@ mod theta_unpack_rewrite;
 pub mod theta_unpack_state;
 #[cfg(test)]
 mod theta_unpack_state_tests;
+/// Pure-Zed `Theta` SIMD loop recognition and 256-bit `SimdKernelPlan` bridge.
+pub mod theta_vec_detect;
+/// Scalar replacement of 2-variant scalar+atom unions across `Theta`/`Gamma` loops.
+pub mod union_tag_sroa;
 /// Loop & SLP auto-vectorization, EVL predicated tails, 3-region boundary-unswitched tiling, `FastDiv`, single-branch unsigned bounds, and affine register tiling (`R7-02b/simd-vec`).
 pub mod vectorize;
 /// Pass 3: `vmap`-style batch lifting and Revolve scan checkpointing with physical-unit checks (`docs/TODO.md` §6.1).
@@ -191,6 +212,9 @@ pub use bilinear_lower::{
     verify_float_strassen_fptaylor_for_size,
 };
 pub use bounds_elim::{BoundsElimReport, eliminate_bounds_checks};
+pub use const_fold_graph::{
+    OptError, RewriteCertificate, RewriteRule, RewriteStep, fold_constants,
+};
 pub use const_map_lower::{ConstMapLowerReport, lower_const_maps, lower_const_maps_validated};
 pub use contify_scc::{
     ContifySccConfig, ContifySccError, ContifySccResult, ContifySccStats, DEFAULT_MAX_SCC_NODES,
@@ -207,6 +231,7 @@ pub use cross_fn_fuse::{
     fuse_cross_function_collections,
 };
 pub use cse_record_len::{CseRecordLenReport, cse_record_len, cse_record_len_validated};
+pub use dead_arg_elim::{DeadArgElimReport, eliminate_dead_args, eliminate_dead_args_validated};
 pub use egraph::{
     AcyclicityReport, BackoffScheduler, CanonicalDigests, ConstLattice, ConstPat, CostModel,
     DEFAULT_MAX_PAT_NODES, DefaultCostModel, EAcOp, EBinOp, EClassId, EGRAPH_HASH_DOMAIN, EGraph,
@@ -218,6 +243,10 @@ pub use egraph::{
     SaturationStopReason, SchedulerConfig, SecretViolationKind, check_weak_term_acyclicity,
     compute_canonical_digests, distributive_rule, extract_acyclic, extract_dag_aware, run_ematch,
     run_ematch_indexed, standard_algebraic_rules, verify_extracted_dag_acyclic,
+};
+pub use fast_div_const::{
+    FastDivConstPlan, FastDivConstReport, compute_fast_div_const_plan, fast_div_const,
+    fast_div_const_validated,
 };
 pub use fold_plan::{
     AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,
@@ -238,6 +267,9 @@ pub use fold_plan_zir::{
 pub use fuse::{
     FuseConfig, FusePassResult, FusePlan, FuseStats, FusionDirection, PipelineOptConfig,
     PipelineOptResult, fuse_module, optimize_module,
+};
+pub use gamma_const_fold::{
+    GammaConstFoldReport, fold_gamma_constants, fold_gamma_constants_validated,
 };
 pub use gamma_refine::{GammaRefineReport, refine_gamma_predicates};
 pub use gamma_tuple_split::{
@@ -262,6 +294,10 @@ pub use loop_nest_opt::{
 pub use loop_record_sroa::{
     LoopRecordSroaReport, MAX_RECORD_SROA_FIELDS, sroa_loop_records, sroa_loop_records_validated,
 };
+pub use loop_unroll::{
+    LoopUnrollConfig, LoopUnrollReport, unroll_counted_loops, unroll_counted_loops_validated,
+};
+pub use map_query_fuse::{MapQueryFuseReport, fuse_map_queries, fuse_map_queries_validated};
 pub use newton_fix::{
     BitsetSemiring, BoolSemiring, IdempotentSemiring, MinMaxBottleneck, NewtonConfig, NewtonError,
     NewtonReport, PolyExpr, PolySystem, PolyTerm, PolyVar, SelectiveSuperiorSemiring, TropicalI64,
@@ -274,6 +310,10 @@ pub use par_fork_plan::{
     MIN_TAU_FORK_US, ParBoolFilterPlan, ParForkDecision, SpecAdmitDecision, SpecAdmitReject,
     SpecArmReject, admit_speculative_select, classify_fork_mode, coarsen_and_schedule_dag,
     estimate_module_region_quanta, filter_par_bool_cheap_first, plan_module_par_forks,
+};
+pub use primop_canon::{PrimopCanonReport, canon_primops, canon_primops_validated};
+pub use primop_desugar_p2::{
+    PrimopDesugarP2Report, primop_desugar_p2, primop_desugar_p2_validated,
 };
 pub use proof_catalog::{
     ALL_OPTIMIZATION_UNLOCKS, BoundedLookbackUnlock, CANON_F64_NAN_BITS, DDG_UNLOCK_DIGEST_DOMAIN,
@@ -330,6 +370,9 @@ pub use stream_fuse::{
     StreamParityReport, StreamPlanExecutor, StreamRow, StreamValue, canonicalize_rows,
     eval_fused_push_pull_fold_zero_alloc, optimize_stream_plan, verify_stream_fuse_parity,
 };
+pub use string_builder_fuse::{
+    StringBuilderFuseReport, fuse_string_builders, fuse_string_builders_validated,
+};
 pub use symbolic::{
     AlgebraLaws, BinderAssumptions, BinderSpec, MAX_EXACT_POW_BITS, Monomial, Poly, SemanticChange,
     SymArena, SymCarrier, SymId, SymNode, SymRefusal, SymRewriteRule, SymRewriteStep,
@@ -343,6 +386,7 @@ pub use theta_unpack_state::{
     MAX_UNPACK_ARITY, ThetaUnpackReport, unpack_theta_aggregate_state,
     unpack_theta_aggregate_state_validated,
 };
+pub use union_tag_sroa::{UnionTagSroaReport, sroa_union_tags, sroa_union_tags_validated};
 pub use vectorize::{
     BoundsCheckPlan, FastDivPlan, LoopVecPlan, LoopVecRejectReason, REGISTER_TILE_DOMAIN,
     RegisterTilePlan, RejectedLoopEntry, SLP_PLAN_DOMAIN, SimdElemKind, SimdIsaKind,
@@ -352,126 +396,6 @@ pub use vectorize::{
     plan_register_tile, tile_middle_unswitch_boundaries,
 };
 pub use wave_o8_util::run_wave_o8_passes;
-
-use thiserror::Error;
-use zed_hash::ContentAddress;
-use zed_zir::{NodeId, ZirGraph, ZirNode, ZirOp, ZirRegion};
-
-/// Named algebraic rewrite rule recorded in certificates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RewriteRule {
-    /// Constant integer folding (`ConstI64 op ConstI64 -> ConstI64`).
-    ConstFoldI64,
-}
-
-/// One atomic verified rewrite step connecting two ZIR content addresses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RewriteStep {
-    /// Rule applied in this step.
-    pub rule: RewriteRule,
-    /// Graph content address prior to the step.
-    pub before: ContentAddress,
-    /// Graph content address after the step.
-    pub after: ContentAddress,
-}
-
-/// Chain of rewrite steps emitted by an optimization pipeline.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RewriteCertificate {
-    /// Initial unoptimized graph content address.
-    pub initial: ContentAddress,
-    /// Final optimized graph content address.
-    pub final_addr: ContentAddress,
-    /// Ordered rewrite steps linking `initial` to `final_addr`.
-    pub steps: Vec<RewriteStep>,
-}
-
-/// Errors returned by optimization passes.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum OptError {
-    /// Input ZIR graph failed structural validation.
-    #[error("cannot optimize invalid ZIR: {0}")]
-    InvalidZir(#[from] zed_zir::ZirError),
-    /// Emitted rewrite certificate failed structural validation.
-    #[error("invalid rewrite certificate: {0}")]
-    InvalidCert(#[from] zed_verify::CertError),
-    /// A `ParFold` or reduction plan violated algebraic or determinism rules.
-    #[error("invalid fold plan: {0}")]
-    InvalidFoldPlan(#[from] FoldPlanError),
-    /// A compiler-pushdown ML kernel plan violated a structural or unit invariant.
-    #[error("invalid ML kernel plan: {0}")]
-    MlKernel(#[from] zed_zir::ml_kernel::MlKernelError),
-}
-
-/// Folds pure 64-bit integer constant arithmetic nodes (when no overflow occurs)
-/// and emits a [`RewriteCertificate`].
-pub fn fold_constants(graph: &ZirGraph) -> Result<(ZirGraph, RewriteCertificate), OptError> {
-    graph.validate()?;
-    let before = graph.content_address();
-    let mut regions = Vec::with_capacity(graph.regions.len());
-    let mut changed = false;
-
-    for root in &graph.regions {
-        let mut consts: Vec<Option<i64>> = Vec::with_capacity(root.nodes.len());
-        let mut new_nodes: Vec<ZirNode> = Vec::with_capacity(root.nodes.len());
-        for node in &root.nodes {
-            let folded = eval_const_i64_node(node, &consts);
-            consts.push(folded);
-            if let Some(val) = folded
-                && !matches!(node.op, ZirOp::ConstI64(_))
-            {
-                changed = true;
-                new_nodes.push(ZirNode {
-                    op: ZirOp::ConstI64(val),
-                    inputs: Vec::new(),
-                });
-            } else {
-                new_nodes.push(node.clone());
-            }
-        }
-        regions.push(ZirRegion {
-            nodes: new_nodes,
-            result: root.result.map(|r| NodeId(r.0)),
-        });
-    }
-
-    let out = ZirGraph { regions };
-    let after = out.content_address();
-    let steps = if changed {
-        vec![RewriteStep {
-            rule: RewriteRule::ConstFoldI64,
-            before,
-            after,
-        }]
-    } else {
-        Vec::new()
-    };
-    Ok((
-        out,
-        RewriteCertificate {
-            initial: before,
-            final_addr: after,
-            steps,
-        },
-    ))
-}
-
-fn eval_const_i64_node(node: &ZirNode, consts: &[Option<i64>]) -> Option<i64> {
-    let pair = |a: NodeId, b: NodeId| {
-        consts
-            .get(a.0 as usize)
-            .copied()
-            .flatten()
-            .zip(consts.get(b.0 as usize).copied().flatten())
-    };
-    match (node.op, node.inputs.as_slice()) {
-        (ZirOp::ConstI64(v), []) => Some(v),
-        (ZirOp::AddI64, [a, b]) => pair(*a, *b).and_then(|(x, y)| x.checked_add(y)),
-        (ZirOp::SubI64, [a, b]) => pair(*a, *b).and_then(|(x, y)| x.checked_sub(y)),
-        (ZirOp::MulI64, [a, b]) => pair(*a, *b).and_then(|(x, y)| x.checked_mul(y)),
-        _ => None,
-    }
-}
 
 #[cfg(test)]
 mod lib_const_fold_tests;

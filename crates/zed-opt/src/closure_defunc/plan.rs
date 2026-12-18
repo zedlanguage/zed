@@ -21,6 +21,8 @@ pub(crate) enum CapRef {
         /// Zero-based index into `gamma_extras[gamma_nid]`.
         extra_idx: usize,
     },
+    /// Appended scalar capture parameter on a monomorphic higher-order helper.
+    HelperParam(FuncId, usize),
 }
 
 /// Pure closure-returning factory summary (`f(args...) -> Lambda(L, captures)`).
@@ -60,8 +62,8 @@ pub(crate) struct SwitchVariant {
     pub(crate) lambda_nid: NodeId,
     /// Owner function name for specialization.
     pub(crate) owner_name: SymId,
-    /// Indices into the `Gamma`'s extra output list for this variant's captures.
-    pub(crate) capture_extra_indices: Vec<usize>,
+    /// Capture values in the current region's scope for this variant.
+    pub(crate) captures: Vec<CapRef>,
 }
 
 /// Extra outputs to append to a `Gamma` node for unboxed closure joins.
@@ -70,9 +72,9 @@ pub(crate) struct GammaExtraPlan {
     /// Per-branch values to append to each branch's `results`.
     /// Outer index = branch index; inner index = extra output index.
     pub(crate) branch_values: Vec<Vec<Option<CapRef>>>,
-    /// If `Some(tag_per_branch)`, extra slot 0 is the integer tag `0..K-1`.
-    pub(crate) tag_per_branch: Option<Vec<i64>>,
-    /// Starting extra-output offset for each `Gamma` closure output slot.
+    /// Mapping from extra output index to per-branch integer tag `0..K-1`.
+    pub(crate) tag_slots: BTreeMap<usize, Vec<i64>>,
+    /// Edge facts for every appended extra output slot.
     pub(crate) extra_facts: Vec<zed_zir::EdgeFact>,
 }
 
@@ -81,8 +83,7 @@ pub(crate) struct GammaExtraPlan {
 pub(crate) enum ClosureVal {
     Single(ClosureTarget),
     Switch {
-        gamma_nid: NodeId,
-        tag_extra_idx: usize,
+        tag: CapRef,
         param_count: u32,
         result_count: u32,
         variants: Vec<SwitchVariant>,
@@ -100,8 +101,7 @@ pub(crate) enum DevirtKind {
     },
     /// Tagged switch `Gamma` dispatching across `2..=max_switch_tags` specialized functions.
     Switch {
-        gamma_nid: NodeId,
-        tag_extra_idx: usize,
+        tag: CapRef,
         variants: Vec<SwitchVariant>,
     },
 }
@@ -109,7 +109,6 @@ pub(crate) enum DevirtKind {
 /// One planned `ApplyTarget::Indirect` site to devirtualize.
 #[derive(Clone, Debug)]
 pub(crate) struct DevirtSite {
-    pub(crate) region: RegionId,
     pub(crate) apply_nid: NodeId,
     pub(crate) kind: DevirtKind,
 }
@@ -129,11 +128,33 @@ pub(crate) struct ForwardPlan {
     pub(crate) is_theta: bool,
 }
 
+/// One direct call site to a monomorphic higher-order helper.
+#[derive(Clone, Debug)]
+pub(crate) struct HelperCallSite {
+    /// `ApplyTarget::Direct(helper_fid)` node ID.
+    pub(crate) apply_nid: NodeId,
+    /// Scalar capture refs to append to this call site's argument list.
+    pub(crate) caps: Vec<CapRef>,
+}
+
+/// Planned capture-parameter specialization for a private higher-order helper.
+#[derive(Clone, Debug)]
+pub(crate) struct HelperSpecPlan {
+    /// Body region of `helper_fid`.
+    pub(crate) body_rid: RegionId,
+    /// Edge facts for appended scalar capture parameters.
+    pub(crate) cap_facts: Vec<zed_zir::EdgeFact>,
+    /// Every direct call site to `helper_fid` with its appended capture refs.
+    pub(crate) call_sites: Vec<HelperCallSite>,
+}
+
 /// Complete deterministic devirtualization plan for a [`ZirModule`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DefuncPlan {
     /// Pure closure-returning factories discovered in the module.
     pub(crate) factories: BTreeMap<FuncId, FactoryInfo>,
+    /// Private higher-order helpers specialized with unboxed scalar captures.
+    pub(crate) helper_specs: BTreeMap<FuncId, HelperSpecPlan>,
     /// Regions visited in strict outer-to-inner preorder.
     pub(crate) region_preorder: Vec<RegionId>,
     /// Region-entering nodes that forward scalar captures into child regions.

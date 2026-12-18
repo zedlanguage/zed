@@ -1,5 +1,5 @@
-//! Dead closure capture pruning and dead `Lambda`/factory elimination for
-//! [`crate::closure_defunc`].
+//! Dead closure capture pruning, dead specialized-helper closure-parameter
+//! pruning, and dead `Lambda`/factory elimination for [`crate::closure_defunc`].
 
 #![forbid(unsafe_code)]
 
@@ -10,19 +10,22 @@ use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ValueOri
 
 use crate::closure_defunc::ClosureDefuncStats;
 use crate::closure_defunc::clone::{push_child_regions, push_value_pool};
-use crate::closure_defunc::plan::FactoryInfo;
+use crate::closure_defunc::plan::{FactoryInfo, HelperSpecPlan};
+use crate::closure_defunc::prune_helpers::prune_helper_unused_fn_params;
 
-/// Iteratively prunes unused closure captures, unused `Gamma`/`Theta` slots,
-/// dead `NodeKind::Lambda` allocations, and dead pure factory calls.
+/// Iteratively prunes unused closure captures, unused specialized-helper
+/// closure params, unused `Gamma`/`Theta` slots, dead `NodeKind::Lambda`
+/// allocations, and dead pure factory calls.
 pub(crate) fn prune_dead_closures(
     module: &mut ZirModule,
     factories: &BTreeMap<FuncId, FactoryInfo>,
+    helper_specs: &BTreeMap<FuncId, HelperSpecPlan>,
     in_crypto: &[bool],
     stats: &mut ClosureDefuncStats,
 ) {
-    for _ in 0..6 {
+    for _ in 0..8 {
         let uses = count_value_uses(module);
-        let mut changed = false;
+        let mut changed = prune_helper_unused_fn_params(module, helper_specs, &uses);
         let region_count = module.regions.len();
         for r_idx in 0..region_count {
             let rid = RegionId(r_idx as u32);
@@ -146,7 +149,7 @@ fn single_output_uses(module: &ZirModule, nid: NodeId, uses: &[u32]) -> u32 {
         .unwrap_or(1)
 }
 
-fn reindex_region_params(module: &mut ZirModule, rid: RegionId) {
+pub(crate) fn reindex_region_params(module: &mut ZirModule, rid: RegionId) {
     let params = module
         .regions
         .get(rid)

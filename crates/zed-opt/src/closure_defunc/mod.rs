@@ -3,15 +3,17 @@
 //!
 //! Tracks `NodeKind::Lambda` closures intraprocedurally, across small pure
 //! closure-returning factories (such as `make_affine(a, b) -> x -> ...`),
-//! across nested region boundaries (`Lambda`, loop-invariant `Theta`, `Gamma`,
-//! `ElseHandle`), and across small closed-set `Gamma` joins (`<= 4` tags).
+//! across monomorphic private higher-order helpers, across nested region
+//! boundaries (`Lambda`, loop-invariant `Theta`, `Gamma`, `ElseHandle`), and
+//! across small closed-set `Gamma` joins (`<= 4` tags).
 //!
 //! Every resolved `ApplyTarget::Indirect` is rewritten into either a direct
 //! call (`ApplyTarget::Direct`) to a specialized unboxed `FuncDef` taking
 //! captures as scalar SSA parameters or a tagged-switch `Gamma` (`2..=4` tags).
-//! Dead closure captures, dead `NodeKind::Lambda` heap allocations, and dead
-//! pure factory calls are pruned so downstream fusion (`inline_small`,
-//! `carrier_fuse`, `stream_fuse`) collapses pipelines to `0 B` heap.
+//! Dead closure captures, dead `NodeKind::Lambda` heap allocations, dead
+//! helper closure parameters, and dead pure factory calls are pruned so
+//! downstream fusion (`inline_small`, `carrier_fuse`, `stream_fuse`) collapses
+//! pipelines to `0 B` heap.
 //!
 //! `@cryptosafe` functions are strictly skipped, exact `@fuel` and failure-atom
 //! semantics are preserved, and every rewrite is committed in a framed
@@ -21,11 +23,19 @@
 
 mod analyze;
 mod analyze_ctrl;
+mod analyze_helpers;
 mod clone;
 mod plan;
 mod prune;
+mod prune_helpers;
 mod rewrite;
+mod rewrite_apply;
 pub mod verify;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_switch;
 
 use thiserror::Error;
 use zed_intern::Interner;

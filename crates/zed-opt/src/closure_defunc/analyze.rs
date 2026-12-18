@@ -2,8 +2,9 @@
 //! [`crate::closure_defunc`].
 //!
 //! Discovers pure closure-returning factories, intraprocedural `NodeKind::Lambda`
-//! values, nested region capture forwarding (`Lambda`, invariant `Theta`,
-//! `Gamma`, `ElseHandle`), and small closed-set `Gamma` joins (`<= 4` tags).
+//! values, monomorphic private higher-order helpers, nested region capture
+//! forwarding (`Lambda`, invariant `Theta`, `Gamma`, `ElseHandle`), and small
+//! closed-set `Gamma` joins (`<= 4` tags).
 
 #![forbid(unsafe_code)]
 
@@ -15,12 +16,17 @@ use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ValueOri
 
 use crate::closure_defunc::ClosureDefuncConfig;
 use crate::closure_defunc::analyze_ctrl::{
-    analyze_else_node, analyze_gamma_node, analyze_theta_node,
+    analyze_else_node, analyze_gamma_node, analyze_theta_node, push_closure_forward_caps,
+    rebind_forwarded_closure,
 };
+use crate::closure_defunc::analyze_helpers::specialize_monomorphic_helpers;
 use crate::closure_defunc::clone::push_child_regions;
 use crate::closure_defunc::plan::{
     CapRef, ClosureTarget, ClosureVal, DefuncPlan, DevirtKind, DevirtSite, FactoryInfo, ForwardPlan,
 };
+
+/// Log of direct call sites and their argument closure provenance per callee.
+pub(crate) type DirectCallLog = BTreeMap<FuncId, Vec<(NodeId, Vec<Option<ClosureVal>>)>>;
 
 /// Computes which regions belong to `@cryptosafe` functions.
 pub(crate) fn compute_cryptosafe_regions(module: &ZirModule) -> Vec<bool> {
@@ -59,6 +65,7 @@ pub(crate) fn analyze_closure_defunc(module: &ZirModule, cfg: &ClosureDefuncConf
         factories,
         ..DefuncPlan::default()
     };
+    let mut calls = DirectCallLog::new();
 
     for (fid, fdef) in module.funcs.iter_enumerated() {
         if module.is_cryptosafe_func(fid) {
@@ -66,9 +73,11 @@ pub(crate) fn analyze_closure_defunc(module: &ZirModule, cfg: &ClosureDefuncConf
         }
         let mut known = BTreeMap::new();
         analyze_region(
-            module, cfg, &in_crypto, fdef.name, fdef.body, &mut known, &mut plan,
+            module, cfg, &in_crypto, fdef.name, fdef.body, &mut known, &mut plan, &mut calls,
         );
     }
+
+    specialize_monomorphic_helpers(module, cfg, &in_crypto, &calls, &mut plan);
     plan
 }
 
@@ -87,6 +96,21 @@ fn discover_factories(
         }
     }
     out
+}
+
+fn resolve_factory_param_index(
+    module: &ZirModule,
+    body_rid: RegionId,
+    cap_vid: ValueId,
+) -> Option<usize> {
+    match module.values.get(cap_vid)?.origin {
+        ValueOrigin::RegionParam { region, index } if region == body_rid => Some(index as usize),
+        ValueOrigin::NodeOutput { node, .. } => match module.nodes.get(node)?.kind {
+            NodeKind::LoadParam { index } => Some(index as usize),
+            _ => None,
+        },
+        ValueOrigin::RegionParam { .. } => None,
+    }
 }
 
 fn match_factory(
@@ -135,14 +159,8 @@ fn match_factory(
     }
     let mut capture_param_indices = Vec::with_capacity(caps.len());
     for &cap_vid in caps {
-        let Some(ValueOrigin::RegionParam { index, .. }) =
-            module.values.get(cap_vid).map(|d| d.origin).filter(
-                |o| matches!(o, ValueOrigin::RegionParam { region, .. } if *region == body_rid),
-            )
-        else {
-            return None;
-        };
-        capture_param_indices.push(index as usize);
+        let index = resolve_factory_param_index(module, body_rid, cap_vid)?;
+        capture_param_indices.push(index);
     }
     Some(FactoryInfo {
         owner_name,
@@ -153,6 +171,10 @@ fn match_factory(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "region analyzer threads module, config, crypto mask, owner, env, plan, and call log"
+)]
 pub(crate) fn analyze_region(
     module: &ZirModule,
     cfg: &ClosureDefuncConfig,
@@ -161,6 +183,7 @@ pub(crate) fn analyze_region(
     rid: RegionId,
     known: &mut BTreeMap<ValueId, ClosureVal>,
     plan: &mut DefuncPlan,
+    calls: &mut DirectCallLog,
 ) {
     if *in_crypto.get(rid.index()).unwrap_or(&true) {
         return;
@@ -192,11 +215,13 @@ pub(crate) fn analyze_region(
                     result_count,
                     known,
                     plan,
+                    calls,
                 );
             }
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
             } => {
+                record_direct_call(module, nid, fid, known, calls);
                 record_factory_call(module, nid, fid, known, plan);
             }
             NodeKind::Apply {
@@ -206,12 +231,12 @@ pub(crate) fn analyze_region(
             }
             NodeKind::Gamma { branches } => {
                 analyze_gamma_node(
-                    module, cfg, in_crypto, owner_name, rid, nid, branches, known, plan,
+                    module, cfg, in_crypto, owner_name, rid, nid, branches, known, plan, calls,
                 );
             }
             NodeKind::Theta { body } => {
                 analyze_theta_node(
-                    module, cfg, in_crypto, owner_name, rid, nid, body, known, plan,
+                    module, cfg, in_crypto, owner_name, rid, nid, body, known, plan, calls,
                 );
             }
             NodeKind::ElseHandle {
@@ -231,6 +256,7 @@ pub(crate) fn analyze_region(
                     default_arm,
                     known,
                     plan,
+                    calls,
                 );
             }
             _ => {
@@ -246,11 +272,24 @@ pub(crate) fn analyze_region(
                         child_rid,
                         &mut child_known,
                         plan,
+                        calls,
                     );
                 }
             }
         }
     }
+}
+
+fn record_direct_call(
+    module: &ZirModule,
+    nid: NodeId,
+    fid: FuncId,
+    known: &BTreeMap<ValueId, ClosureVal>,
+    calls: &mut DirectCallLog,
+) {
+    let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    let arg_closures = inputs.iter().map(|v| known.get(v).cloned()).collect();
+    calls.entry(fid).or_default().push((nid, arg_closures));
 }
 
 #[expect(
@@ -269,30 +308,18 @@ fn analyze_lambda_node(
     result_count: u32,
     known: &mut BTreeMap<ValueId, ClosureVal>,
     plan: &mut DefuncPlan,
+    calls: &mut DirectCallLog,
 ) {
     let inputs = module.node_inputs(nid).unwrap_or(&[]);
     let mut fwd_caps = Vec::new();
     let mut child_known = BTreeMap::new();
     if let Some(body_reg) = module.regions.get(body) {
         for (i, &cap_vid) in inputs.iter().enumerate() {
-            if let Some(ClosureVal::Single(target)) = known.get(&cap_vid)
+            if let Some(cval) = known.get(&cap_vid)
                 && let Some(&inner_p) = body_reg.params.get(param_count as usize + i)
             {
-                let start = fwd_caps.len();
-                fwd_caps.extend_from_slice(&target.captures);
-                let inner_caps = (start..fwd_caps.len())
-                    .map(|idx| CapRef::Forwarded(body, idx))
-                    .collect();
-                child_known.insert(
-                    inner_p,
-                    ClosureVal::Single(ClosureTarget {
-                        lambda_nid: target.lambda_nid,
-                        owner_name: target.owner_name,
-                        param_count: target.param_count,
-                        result_count: target.result_count,
-                        captures: inner_caps,
-                    }),
-                );
+                let start = push_closure_forward_caps(cval, &mut fwd_caps);
+                child_known.insert(inner_p, rebind_forwarded_closure(cval, body, start));
             }
         }
     }
@@ -316,6 +343,7 @@ fn analyze_lambda_node(
         body,
         &mut child_known,
         plan,
+        calls,
     );
 
     if inputs.len() <= cfg.max_captures
@@ -369,7 +397,7 @@ fn record_factory_call(
 
 fn record_indirect_apply(
     module: &ZirModule,
-    rid: RegionId,
+    _rid: RegionId,
     nid: NodeId,
     known: &BTreeMap<ValueId, ClosureVal>,
     plan: &mut DefuncPlan,
@@ -386,7 +414,6 @@ fn record_indirect_apply(
                 && outputs.len() == target.result_count as usize =>
         {
             plan.sites.push(DevirtSite {
-                region: rid,
                 apply_nid: nid,
                 kind: DevirtKind::Direct {
                     lambda_nid: target.lambda_nid,
@@ -396,18 +423,15 @@ fn record_indirect_apply(
             });
         }
         Some(ClosureVal::Switch {
-            gamma_nid,
-            tag_extra_idx,
+            tag,
             param_count,
             result_count,
             variants,
         }) if arg_count == *param_count as usize && outputs.len() == *result_count as usize => {
             plan.sites.push(DevirtSite {
-                region: rid,
                 apply_nid: nid,
                 kind: DevirtKind::Switch {
-                    gamma_nid: *gamma_nid,
-                    tag_extra_idx: *tag_extra_idx,
+                    tag: *tag,
                     variants: variants.clone(),
                 },
             });

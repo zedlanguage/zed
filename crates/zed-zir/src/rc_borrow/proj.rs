@@ -218,7 +218,7 @@ fn compute_node_input_modes(
             }
             match kind {
                 NodeKind::Prim(op) => mode_of(prim_consumes_slot(op, slot)),
-                NodeKind::Lambda { .. } => OwnershipMode::Owned,
+                NodeKind::Lambda { .. } | NodeKind::Theta { .. } => OwnershipMode::Owned,
                 NodeKind::Apply {
                     target: ApplyTarget::Direct(fid),
                 } => module
@@ -242,7 +242,6 @@ fn compute_node_input_modes(
                             .any(|&br| reg_mode(br, slot - 1) == Some(OwnershipMode::Owned));
                     mode_of(any_owned)
                 }
-                NodeKind::Theta { body } => reg_mode(body, slot).unwrap_or(OwnershipMode::Owned),
                 NodeKind::Const(_)
                 | NodeKind::ParBool { .. }
                 | NodeKind::ParFork { .. }

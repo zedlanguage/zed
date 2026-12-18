@@ -440,3 +440,35 @@ fn lambda_indirect_port_parfork_and_nested_tuple_direct_call() -> TestRes {
     assert_eq!(plan.region_params(r_pf), &[OwnershipMode::Borrowed]);
     Ok(())
 }
+
+#[test]
+fn theta_mixed_input_with_refined_scalar_body_param_stays_owned_and_balanced() -> TestRes {
+    let mut interner = Interner::new();
+    let f_sym = interner.intern("theta_mixed_scalar");
+    let none_sym = interner.intern("none");
+    let syn = Span::synthetic();
+    let p = |fact| ParamSpec { name: None, fact };
+    let mut b = ModuleBuilder::new();
+    let (_, r_fn, params) = b.begin_function(f_sym, &[p(EdgeFact::unknown())], true, syn)?;
+    let scalar_union = EdgeFact::typed(ZirType::Union(vec![
+        ZirType::F64,
+        ZirType::Atom(Some(none_sym)),
+    ]));
+    let (r_body, bp) = b.create_region(RegionKind::ThetaBody, &[p(scalar_union.clone())])?;
+    let (_, cond) = b.emit_const(
+        r_body,
+        ConstVal::Bool(false),
+        EdgeFact::typed(ZirType::Bool),
+        syn,
+    )?;
+    b.set_region_results(r_body, &[cond, bp[0]])?;
+    let (n_th, outs) = b.emit_theta(r_fn, r_body, &[params[0]], &[scalar_union], syn)?;
+    b.set_region_results(r_fn, &[outs[0]])?;
+    let m = b.finish();
+    let borrow = infer_borrows(&m)?;
+    assert_eq!(borrow.node_inputs(n_th), &[OwnershipMode::Owned]);
+    assert_eq!(borrow.region_params(r_body), &[OwnershipMode::Borrowed]);
+    let plan = crate::plan_module_rc(&m)?;
+    crate::verify_rc_balance(&m, &plan)?;
+    Ok(())
+}

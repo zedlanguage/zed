@@ -23,6 +23,37 @@ struct SynExpMod {
     h_reg: RegionId,
 }
 
+fn c_f64(
+    b: &mut ModuleBuilder,
+    r: RegionId,
+    v: f64,
+    f: &EdgeFact,
+    sp: Span,
+) -> Result<ValueId, Box<dyn std::error::Error>> {
+    Ok(
+        b.emit_const(r, ConstVal::F64(CanonF64::new(v)), f.clone(), sp)?
+            .1,
+    )
+}
+
+fn ap1(
+    b: &mut ModuleBuilder,
+    r: RegionId,
+    fid: FuncId,
+    args: &[ValueId],
+    f: &EdgeFact,
+    sp: Span,
+) -> Result<ValueId, Box<dyn std::error::Error>> {
+    Ok(b.emit_apply(
+        r,
+        ApplyTarget::Direct(fid),
+        args,
+        std::slice::from_ref(f),
+        sp,
+    )?
+    .1[0])
+}
+
 fn add_syn_exp_callees(
     b: &mut ModuleBuilder,
     intern: &mut Interner,
@@ -32,41 +63,26 @@ fn add_syn_exp_callees(
 ) -> Result<(FuncId, FuncId, RegionId), Box<dyn std::error::Error>> {
     let (h_fid, h_reg, h_p) = b.begin_function(
         intern.intern("exp_helper"),
-        &[ParamSpec::new(f64_f.clone())],
+        &[ParamSpec::new(f32_f.clone())],
         true,
         sp,
     )?;
     for c in [11.090_354_888_959_125, 0.346_573_590_279_972_64] {
-        let _ = b.emit_const(h_reg, ConstVal::F64(CanonF64::new(c)), f64_f.clone(), sp)?;
+        let _ = c_f64(b, h_reg, c, f64_f, sp)?;
     }
     b.set_region_results(h_reg, &[h_p[0]])?;
 
-    let (e_fid, e_reg, _) = b.begin_function(
+    let (e_fid, e_reg, e_p) = b.begin_function(
         intern.intern("syn_exp"),
         &[ParamSpec::new(f32_f.clone())],
         true,
         sp,
     )?;
-    let (_, c0) = b.emit_const(
-        e_reg,
-        ConstVal::F64(CanonF64::new(709.782_712_893_384)),
-        f64_f.clone(),
-        sp,
-    )?;
-    let _ = b.emit_const(
-        e_reg,
-        ConstVal::F64(CanonF64::new(-745.133_219_101_941_2)),
-        f64_f.clone(),
-        sp,
-    )?;
-    let (_, call_h) = b.emit_apply(
-        e_reg,
-        ApplyTarget::Direct(h_fid),
-        &[c0],
-        std::slice::from_ref(f64_f),
-        sp,
-    )?;
-    b.set_region_results(e_reg, &[call_h[0]])?;
+    for c in [709.782_712_893_384, -745.133_219_101_941_2] {
+        let _ = c_f64(b, e_reg, c, f64_f, sp)?;
+    }
+    let call_h = ap1(b, e_reg, h_fid, &[e_p[0]], f64_f, sp)?;
+    b.set_region_results(e_reg, &[call_h])?;
     Ok((h_fid, e_fid, h_reg))
 }
 
@@ -101,35 +117,11 @@ fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
         sp,
     )?;
     let (_, f32_c) = b.emit_const(c_reg, ConstVal::F32(CanonF32::new(1.5)), f32_f.clone(), sp)?;
-    let (_, r_f32) = b.emit_apply(
-        c_reg,
-        ApplyTarget::Direct(e_fid),
-        &[f32_c],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    let _ = b.emit_apply(
-        c_reg,
-        ApplyTarget::Direct(e_fid),
-        &[c_p[1]],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    let _ = b.emit_apply(
-        c_reg,
-        ApplyTarget::Direct(e_fid),
-        &[c_p[2]],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    let _ = b.emit_apply(
-        c_reg,
-        ApplyTarget::Direct(e_fid),
-        &[c_p[3]],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    b.set_region_results(c_reg, &[r_f32[0]])?;
+    let r_f32 = ap1(&mut b, c_reg, e_fid, &[f32_c], &f64_f, sp)?;
+    for arg in [c_p[1], c_p[2], c_p[3]] {
+        let _ = ap1(&mut b, c_reg, e_fid, &[arg], &f64_f, sp)?;
+    }
+    b.set_region_results(c_reg, &[r_f32])?;
 
     let (cs_fid, cs_reg, cs_p) = b.begin_function(
         intern.intern("cs_caller"),
@@ -137,21 +129,16 @@ fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
         true,
         sp,
     )?;
-    let (_, cs_r) = b.emit_apply(
+    let cs_r = ap1(&mut b, cs_reg, e_fid, &[cs_p[0]], &f64_f, sp)?;
+    let _ = ap1(
+        &mut b,
         cs_reg,
-        ApplyTarget::Direct(e_fid),
-        &[cs_p[0]],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    let _ = b.emit_apply(
-        cs_reg,
-        ApplyTarget::Direct(c_fid),
+        c_fid,
         &[cs_p[0], cs_p[0], cs_p[0], cs_p[0]],
-        std::slice::from_ref(&f64_f),
+        &f64_f,
         sp,
     )?;
-    b.set_region_results(cs_reg, &[cs_r[0]])?;
+    b.set_region_results(cs_reg, &[cs_r])?;
 
     let mut zir = b.finish();
     zir.cryptosafe_funcs.push(cs_fid);
@@ -291,7 +278,7 @@ fn math_fast_classifies_trig_by_self_call_count_and_rejects_pe_ln_spec()
         core::f64::consts::FRAC_1_SQRT_2,
         core::f64::consts::LN_2,
     ] {
-        let _ = b.emit_const(ln_h_reg, ConstVal::F64(CanonF64::new(c)), f64_f.clone(), sp)?;
+        let _ = c_f64(&mut b, ln_h_reg, c, &f64_f, sp)?;
     }
     b.set_region_results(ln_h_reg, &[ln_h_p[0]])?;
 
@@ -302,15 +289,9 @@ fn math_fast_classifies_trig_by_self_call_count_and_rejects_pe_ln_spec()
         true,
         sp,
     )?;
-    let _ = b.emit_const(ln_reg, ConstVal::F64(CanonF64::new(0.0)), f64_f.clone(), sp)?;
-    let (_, lr) = b.emit_apply(
-        ln_reg,
-        ApplyTarget::Direct(ln_h),
-        &[ln_p[0]],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    b.set_region_results(ln_reg, &[lr[0]])?;
+    let _ = c_f64(&mut b, ln_reg, 0.0, &f64_f, sp)?;
+    let lr = ap1(&mut b, ln_reg, ln_h, &[ln_p[0]], &f64_f, sp)?;
+    b.set_region_results(ln_reg, &[lr])?;
 
     // PE-specialized `alg_ln_r(2.0, acc)`: contains LN_2, must NOT be hijacked as FastMathOp::Ln.
     let (pe_fid, pe_reg, pe_p) = b.begin_function(
@@ -319,21 +300,23 @@ fn math_fast_classifies_trig_by_self_call_count_and_rejects_pe_ln_spec()
         true,
         sp,
     )?;
-    let _ = b.emit_const(pe_reg, ConstVal::F64(CanonF64::new(0.0)), f64_f.clone(), sp)?;
-    let _ = b.emit_const(
-        pe_reg,
-        ConstVal::F64(CanonF64::new(core::f64::consts::LN_2)),
-        f64_f.clone(),
+    let _ = c_f64(&mut b, pe_reg, 0.0, &f64_f, sp)?;
+    let _ = c_f64(&mut b, pe_reg, core::f64::consts::LN_2, &f64_f, sp)?;
+    let pr = ap1(&mut b, pe_reg, ln_h, &[pe_p[0]], &f64_f, sp)?;
+    b.set_region_results(pe_reg, &[pr])?;
+
+    // User wrapper `log10_safe(x) = log(x) / ln(10)` must NOT be hijacked as FastMathOp::Ln!
+    let (l10_fid, l10_reg, l10_p) = b.begin_function(
+        intern.intern("log10_safe"),
+        &[ParamSpec::new(f64_f.clone())],
+        true,
         sp,
     )?;
-    let (_, pr) = b.emit_apply(
-        pe_reg,
-        ApplyTarget::Direct(ln_h),
-        &[pe_p[0]],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    b.set_region_results(pe_reg, &[pr[0]])?;
+    let _ = c_f64(&mut b, l10_reg, 0.0, &f64_f, sp)?;
+    let c_ln10 = c_f64(&mut b, l10_reg, core::f64::consts::LN_10, &f64_f, sp)?;
+    let l10_raw = ap1(&mut b, l10_reg, ln_h, &[l10_p[0]], &f64_f, sp)?;
+    let (_, l10_div) = b.emit_prim(l10_reg, zed_zir::PrimOp::Div, &[l10_raw, c_ln10], f64_f, sp)?;
+    b.set_region_results(l10_reg, &[l10_div])?;
 
     let zir = b.finish();
     assert_eq!(
@@ -350,6 +333,7 @@ fn math_fast_classifies_trig_by_self_call_count_and_rejects_pe_ln_spec()
         Some(FastMathOp::Ln)
     );
     assert_eq!(classify_prelude_math_func(&zir, pe_fid), None);
+    assert_eq!(classify_prelude_math_func(&zir, l10_fid), None);
     Ok(())
 }
 
@@ -440,41 +424,12 @@ fn math_fast_classifies_cody_waite_trig_and_lowers_all_arg_reprs()
         sp,
     )?;
     let (_, f32_c) = b.emit_const(caller_reg, ConstVal::F32(CanonF32::new(1.5)), f32_f, sp)?;
-    let (_, z2) = b.emit_const(
-        caller_reg,
-        ConstVal::F64(CanonF64::new(2.0)),
-        f64_f.clone(),
-        sp,
-    )?;
-    let (_, r1) = b.emit_apply(
-        caller_reg,
-        ApplyTarget::Direct(sin_fid),
-        &[caller_p[0]],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    let (_, r2) = b.emit_apply(
-        caller_reg,
-        ApplyTarget::Direct(cos_fid),
-        &[f32_c],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    let (_, r3) = b.emit_apply(
-        caller_reg,
-        ApplyTarget::Direct(sin_fid),
-        &[caller_p[2]],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    let (_, r4) = b.emit_apply(
-        caller_reg,
-        ApplyTarget::Direct(cos_fid),
-        &[caller_p[3]],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    b.set_region_results(caller_reg, &[r1[0], r2[0], r3[0], r4[0]])?;
+    let z2 = c_f64(&mut b, caller_reg, 2.0, &f64_f, sp)?;
+    let r1 = ap1(&mut b, caller_reg, sin_fid, &[caller_p[0]], &f64_f, sp)?;
+    let r2 = ap1(&mut b, caller_reg, cos_fid, &[f32_c], &f64_f, sp)?;
+    let r3 = ap1(&mut b, caller_reg, sin_fid, &[caller_p[2]], &f64_f, sp)?;
+    let r4 = ap1(&mut b, caller_reg, cos_fid, &[caller_p[3]], &f64_f, sp)?;
+    b.set_region_results(caller_reg, &[r1, r2, r3, r4])?;
 
     let zir = b.finish();
     assert_eq!(
@@ -496,7 +451,7 @@ fn math_fast_classifies_cody_waite_trig_and_lowers_all_arg_reprs()
     );
     assert_eq!(classify_prelude_trig_cw_call(&zir, cw_h, f32_c), None);
     assert_eq!(classify_prelude_trig_cw_call(&zir, cw_h, caller_p[0]), None);
-    assert_eq!(classify_prelude_trig_cw_call(&zir, cw_h, r1[0]), None);
+    assert_eq!(classify_prelude_trig_cw_call(&zir, cw_h, r1), None);
     assert_eq!(classify_prelude_trig_cw_call(&zir, cw_h, z2), None);
     assert_eq!(classify_prelude_trig_cw_call(&zir, sin_fid, z0), None);
     assert_eq!(classify_prelude_trig_cw_call(&zir, FuncId(999), z0), None);

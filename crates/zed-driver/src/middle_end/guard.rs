@@ -181,21 +181,44 @@ pub(super) fn run_wave_o8_pre_fusion_passes(
     opt: &mut ZirModule,
     report: &mut MiddleEndReport,
 ) -> Result<bool, DriverError> {
+    let pc = zed_opt::canon_primops_validated(opt);
+    let p2 = zed_opt::primop_desugar_p2_validated(opt);
+    let gcf = zed_opt::fold_gamma_constants_validated(opt);
+    let uts = zed_opt::sroa_union_tags_validated(opt);
     let rs = zed_opt::sroa_loop_records_validated(opt);
     let gs = zed_opt::split_gamma_tuples_validated(opt);
     report.gamma_tuples_split = gs.gammas_split;
     let before_o8 = opt.clone();
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
     let cse = zed_opt::cse_record_len_validated(opt);
+    let fdc = zed_opt::fast_div_const_validated(opt);
+    let mqf = zed_opt::fuse_map_queries_validated(opt);
+    let sb = zed_opt::fuse_string_builders_validated(opt);
+    let dae = zed_opt::eliminate_dead_args_validated(opt);
     let ad = zed_opt::propagate_interproc_arr_domains_validated(opt);
     report.gamma_facts_refined = gr.facts_refined;
     report.theta_licm_hoisted = tl.nodes_hoisted + cse.loads_hoisted;
-    let o8_changes = gr.facts_refined + tl.nodes_hoisted + cse.total_rewrites();
+    let o8_changes = gr.facts_refined
+        + tl.nodes_hoisted
+        + cse.total_rewrites()
+        + p2.total_rewrites()
+        + uts.total_rewrites()
+        + fdc.total_rewrites()
+        + mqf.total_rewrites()
+        + sb.total_rewrites()
+        + dae.total_rewrites();
     if o8_changes > 0 {
         certify_and_verify_middle_end_pass(MiddleEndPassKind::WaveO8, &before_o8, opt, o8_changes)?;
         report.cert_steps += 1;
     }
-    Ok(rs.changed() | ad.changed() | (gs.gammas_split > 0) | (o8_changes > 0))
+    Ok(pc.changed()
+        | gcf.changed()
+        | rs.changed()
+        | ad.changed()
+        | fdc.changed()
+        | sb.changed()
+        | (gs.gammas_split > 0)
+        | (o8_changes > 0))
 }
 
 pub(super) fn run_loop_nest_passes(
@@ -220,7 +243,8 @@ pub(super) fn run_loop_nest_passes(
         report.cert_steps += 1;
         *opt = ln.module;
     }
-    Ok(ln.report.changed)
+    let lu = zed_opt::unroll_counted_loops_validated(opt);
+    Ok(ln.report.changed | lu.changed())
 }
 
 pub(super) fn run_wave_o8_fusion_and_loop_nests(

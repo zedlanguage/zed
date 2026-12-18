@@ -13,8 +13,8 @@ use zed_zir::{
 
 use crate::contify_scc_analyze::{SccPlan, find_strict_tail_node};
 use crate::contify_scc_clone::{
-    bind_slice, clone_node_normal, emit_state_const, get_node, get_region, map_inputs,
-    region_param_specs,
+    bind_slice, clone_node_normal, emit_state_const, gamma_has_scc_tail, get_node, get_region,
+    map_inputs, region_param_specs,
 };
 use crate::contify_scc_lower::inline_straight_line_body;
 
@@ -162,7 +162,9 @@ fn classify_tail(
         NodeKind::Apply {
             target: ApplyTarget::Direct(c),
         } if ctx.plan.members.contains(&c) => Some((nid, TailDispatch::Apply(c))),
-        NodeKind::Gamma { branches } => Some((nid, TailDispatch::Gamma(branches))),
+        NodeKind::Gamma { branches } if gamma_has_scc_tail(module, branches, &ctx.plan.members) => {
+            Some((nid, TailDispatch::Gamma(branches)))
+        }
         NodeKind::ElseHandle {
             body,
             arms,
@@ -470,3 +472,7 @@ fn emit_tail_jump(
         b.set_region_results(dst_rid, &res)
     }
 }
+
+#[cfg(test)]
+#[path = "contify_scc_sm_tests.rs"]
+mod sm_tests;

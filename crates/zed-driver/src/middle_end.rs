@@ -7,6 +7,9 @@ mod egraph_newton;
 pub mod egraph_pass;
 mod egraph_subdag;
 mod guard;
+/// Certified closure defunctionalization and devirtualization middle-end pass.
+#[path = "middle_end_defunc.rs"]
+pub mod middle_end_defunc;
 pub mod pass_cert;
 pub mod reactive_pass;
 pub mod reactive_remarks;
@@ -180,8 +183,7 @@ pub struct MiddleEndReport {
     pub rec_dp_wavefronts: usize,
     /// Invariant inner `Theta` reductions hoisted out of outer `Theta` loops (`Wave O23`).
     pub nested_reductions_hoisted: usize,
-    /// Unit-stride induction `PrimOp::Mod` sites strength-reduced to wraparound `rem`
-    /// counters (`Wave O23`).
+    /// Unit-stride induction `PrimOp::Mod` sites strength-reduced (`Wave O23`).
     pub iv_mod_strength_reduced: usize,
     /// Step 9B ML planner counts (`quant_gemm_fuse`, `online_reduce_fuse`, `vmap_batch_lift`).
     pub ml: crate::ml_pass::MlPlanCounts,
@@ -195,6 +197,10 @@ pub struct MiddleEndReport {
     pub ump_sroa_funcs_rewritten: usize,
     /// Aggregate allocations eliminated by `UMP-3A` (`interproc_sroa`).
     pub ump_sroa_aggregates_eliminated: usize,
+    /// Indirect closure calls devirtualized by `zed_opt::closure_defunc`.
+    pub closures_devirtualized: usize,
+    /// Dead closure allocations eliminated by `zed_opt::closure_defunc`.
+    pub closure_allocs_eliminated: usize,
 }
 
 impl MiddleEndReport {
@@ -243,9 +249,7 @@ pub fn run_middle_end(
     run_middle_end_with_certs(staged, interner, level).map(|(rep, _)| rep)
 }
 
-/// Runs the middle end (when `diagnostics` has no errors), attaches compiled
-/// DDG / `TraceOrderCert` tables, and enriches the middle-end report with
-/// module-bound DDG proof unlocks in one call.
+/// Runs the middle end, attaches compiled DDG certs, and enriches DDG proof unlocks.
 pub(crate) fn run_middle_end_and_ddg(
     staged: &mut StagedUnit,
     diagnostics: &zed_diag::DiagBag,
@@ -276,8 +280,7 @@ pub(crate) fn run_middle_end_and_ddg(
     })
 }
 
-/// Runs the middle end at `level` over `staged`'s residual module in place and
-/// returns both the [`MiddleEndReport`] and verified per-function [`EGraphCertEntry`]s.
+/// Runs the middle end over `staged` in place, returning report and verified e-graph certs.
 ///
 /// # Errors
 /// See [`optimize_residual_with_certs`].
@@ -316,9 +319,7 @@ pub fn run_middle_end_with_certs(
     Ok((out.report, out.egraph_certs))
 }
 
-/// Optimizes `module` at `level` and checks the result; returns the new
-/// module and refcount plan, or `None` when the level or module tables
-/// require leaving `module` unchanged.
+/// Optimizes `module` at `level` and checks the result, returning `None` when skipped.
 ///
 /// # Errors
 /// Returns [`DriverError`] when strategy validation fails, the module is
@@ -333,8 +334,7 @@ pub fn optimize_residual(
     optimize_residual_with_certs(module, interner, level).map(|out| (out.optimized, out.report))
 }
 
-/// Like [`optimize_residual`], additionally returning every verified
-/// per-function [`EGraphCertEntry`] emitted during e-graph saturation.
+/// Like [`optimize_residual`], also returning verified per-function [`EGraphCertEntry`]s.
 pub fn optimize_residual_with_certs(
     module: &ZirModule,
     interner: &Interner,
@@ -343,8 +343,7 @@ pub fn optimize_residual_with_certs(
     optimize_residual_with(module, interner, level, optimize_module)
 }
 
-/// [`optimize_residual_with_certs`] with an explicit `optimizer`; every check
-/// after the optimizer runs unchanged, so a faulty optimizer fails closed.
+/// [`optimize_residual_with_certs`] with an explicit `optimizer` (all checks fail closed).
 pub(crate) fn optimize_residual_with(
     module: &ZirModule,
     interner: &Interner,
@@ -440,12 +439,8 @@ fn run_egraph_and_fusion_passes(
     let mut needs_rc =
         cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow, report)?;
     needs_rc |= sm_fuse_pass::run_sm_fuse_pass(opt, rc, interner, allow)?;
-    if allow {
-        let inl = zed_opt::inline_small_helpers(opt, &zed_opt::InlineSmallConfig::default());
-        report.inlined_small_helpers += inl.inlined_calls;
-        report.folded_small_projections += inl.folded_tuple_gets + inl.folded_record_gets;
-        needs_rc |= inl.inlined_calls > 0;
-    }
+    needs_rc |=
+        middle_end_defunc::run_closure_defunc_and_inline_phase(opt, interner, allow, report)?;
     needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
     let fp = run_rec_dp_pass(opt, rc, interner, allow, report)
         .and_then(|()| run_contify_scc_pass(opt, rc, interner, allow, report))

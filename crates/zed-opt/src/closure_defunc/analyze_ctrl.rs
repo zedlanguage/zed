@@ -9,10 +9,76 @@ use zed_intern::SymId;
 use zed_zir::{NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
 use crate::closure_defunc::ClosureDefuncConfig;
-use crate::closure_defunc::analyze::analyze_region;
+use crate::closure_defunc::analyze::{DirectCallLog, analyze_region};
 use crate::closure_defunc::plan::{
     CapRef, ClosureTarget, ClosureVal, DefuncPlan, ForwardPlan, GammaExtraPlan, SwitchVariant,
 };
+
+/// Appends all `CapRef`s needed by `cval` onto `fwd_caps` and returns the starting offset.
+pub(crate) fn push_closure_forward_caps(cval: &ClosureVal, fwd_caps: &mut Vec<CapRef>) -> usize {
+    let start = fwd_caps.len();
+    match cval {
+        ClosureVal::Single(target) => {
+            fwd_caps.extend_from_slice(&target.captures);
+        }
+        ClosureVal::Switch { tag, variants, .. } => {
+            fwd_caps.push(*tag);
+            for v in variants {
+                fwd_caps.extend_from_slice(&v.captures);
+            }
+        }
+    }
+    start
+}
+
+/// Rebinds a forwarded `ClosureVal` to `CapRef::Forwarded(child_rid, start..)` inside `child_rid`.
+pub(crate) fn rebind_forwarded_closure(
+    cval: &ClosureVal,
+    child_rid: RegionId,
+    start: usize,
+) -> ClosureVal {
+    match cval {
+        ClosureVal::Single(target) => {
+            let end = start + target.captures.len();
+            ClosureVal::Single(ClosureTarget {
+                lambda_nid: target.lambda_nid,
+                owner_name: target.owner_name,
+                param_count: target.param_count,
+                result_count: target.result_count,
+                captures: (start..end)
+                    .map(|idx| CapRef::Forwarded(child_rid, idx))
+                    .collect(),
+            })
+        }
+        ClosureVal::Switch {
+            param_count,
+            result_count,
+            variants,
+            ..
+        } => {
+            let tag = CapRef::Forwarded(child_rid, start);
+            let mut cursor = start + 1;
+            let mut rebound = Vec::with_capacity(variants.len());
+            for v in variants {
+                let end = cursor + v.captures.len();
+                rebound.push(SwitchVariant {
+                    lambda_nid: v.lambda_nid,
+                    owner_name: v.owner_name,
+                    captures: (cursor..end)
+                        .map(|idx| CapRef::Forwarded(child_rid, idx))
+                        .collect(),
+                });
+                cursor = end;
+            }
+            ClosureVal::Switch {
+                tag,
+                param_count: *param_count,
+                result_count: *result_count,
+                variants: rebound,
+            }
+        }
+    }
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -28,18 +94,18 @@ pub(crate) fn analyze_gamma_node(
     branches: zed_zir::IdSpan,
     known: &mut BTreeMap<ValueId, ClosureVal>,
     plan: &mut DefuncPlan,
+    calls: &mut DirectCallLog,
 ) {
     let br_ids = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
     let inputs = module.node_inputs(nid).unwrap_or(&[]);
     let fwd_in = inputs.get(1..).unwrap_or(&[]);
 
     let mut fwd_caps = Vec::new();
-    let mut forwarded_slots: Vec<(usize, ClosureTarget, usize)> = Vec::new();
+    let mut forwarded_slots: Vec<(usize, ClosureVal, usize)> = Vec::new();
     for (i, &in_vid) in fwd_in.iter().enumerate() {
-        if let Some(ClosureVal::Single(target)) = known.get(&in_vid) {
-            let start = fwd_caps.len();
-            fwd_caps.extend_from_slice(&target.captures);
-            forwarded_slots.push((i, target.clone(), start));
+        if let Some(cval) = known.get(&in_vid) {
+            let start = push_closure_forward_caps(cval, &mut fwd_caps);
+            forwarded_slots.push((i, cval.clone(), start));
         }
     }
     if !fwd_caps.is_empty() {
@@ -59,21 +125,9 @@ pub(crate) fn analyze_gamma_node(
     for &br_rid in &br_ids {
         let mut br_known = known.clone();
         if let Some(br_reg) = module.regions.get(br_rid) {
-            for (slot_i, target, start) in &forwarded_slots {
+            for (slot_i, cval, start) in &forwarded_slots {
                 if let Some(&br_p) = br_reg.params.get(*slot_i) {
-                    let end = *start + target.captures.len();
-                    br_known.insert(
-                        br_p,
-                        ClosureVal::Single(ClosureTarget {
-                            lambda_nid: target.lambda_nid,
-                            owner_name: target.owner_name,
-                            param_count: target.param_count,
-                            result_count: target.result_count,
-                            captures: (*start..end)
-                                .map(|idx| CapRef::Forwarded(br_rid, idx))
-                                .collect(),
-                        }),
-                    );
+                    br_known.insert(br_p, rebind_forwarded_closure(cval, br_rid, *start));
                 }
             }
         }
@@ -85,6 +139,7 @@ pub(crate) fn analyze_gamma_node(
             br_rid,
             &mut br_known,
             plan,
+            calls,
         );
         branch_envs.push(br_known);
     }
@@ -186,7 +241,7 @@ fn build_gamma_extra_for_output(
         .entry(gamma_nid)
         .or_insert_with(|| GammaExtraPlan {
             branch_values: vec![Vec::new(); per_branch.len()],
-            tag_per_branch: None,
+            tag_slots: BTreeMap::new(),
             extra_facts: Vec::new(),
         });
 
@@ -220,27 +275,27 @@ fn build_gamma_extra_for_output(
     }
 
     // Multiple distinct lambdas (2..=max_switch_tags): emit integer tag + per-variant captures.
-    if entry.tag_per_branch.is_some() {
-        return;
-    }
     let tag_extra_idx = entry.extra_facts.len();
     entry
         .extra_facts
         .push(zed_zir::EdgeFact::typed(zed_zir::ZirType::Int));
-    entry.tag_per_branch = Some(branch_tags.to_vec());
+    entry.tag_slots.insert(tag_extra_idx, branch_tags.to_vec());
     for row in entry.branch_values.iter_mut().take(per_branch.len()) {
         row.push(None);
     }
 
     let mut variants = Vec::with_capacity(distinct.len());
     for (v_idx, &(lam_nid, owner_name, cap_len)) in distinct.iter().enumerate() {
-        let mut cap_indices = Vec::with_capacity(cap_len);
+        let mut captures = Vec::with_capacity(cap_len);
         for c_idx in 0..cap_len {
             let extra_idx = entry.extra_facts.len();
             entry
                 .extra_facts
                 .push(lambda_capture_fact(module, lam_nid, c_idx));
-            cap_indices.push(extra_idx);
+            captures.push(CapRef::GammaExtra {
+                gamma_nid,
+                extra_idx,
+            });
             for (b_idx, t) in per_branch.iter().enumerate() {
                 let val = if branch_tags[b_idx] as usize == v_idx {
                     Some(t.captures[c_idx])
@@ -253,15 +308,17 @@ fn build_gamma_extra_for_output(
         variants.push(SwitchVariant {
             lambda_nid: lam_nid,
             owner_name,
-            capture_extra_indices: cap_indices,
+            captures,
         });
     }
 
     known.insert(
         out_vid,
         ClosureVal::Switch {
-            gamma_nid,
-            tag_extra_idx,
+            tag: CapRef::GammaExtra {
+                gamma_nid,
+                extra_idx: tag_extra_idx,
+            },
             param_count,
             result_count,
             variants,
@@ -269,7 +326,11 @@ fn build_gamma_extra_for_output(
     );
 }
 
-fn lambda_capture_fact(module: &ZirModule, lam_nid: NodeId, cap_idx: usize) -> zed_zir::EdgeFact {
+pub(crate) fn lambda_capture_fact(
+    module: &ZirModule,
+    lam_nid: NodeId,
+    cap_idx: usize,
+) -> zed_zir::EdgeFact {
     if let Some(NodeKind::Lambda {
         body, param_count, ..
     }) = module.nodes.get(lam_nid).map(|n| n.kind)
@@ -286,7 +347,7 @@ fn lambda_capture_fact(module: &ZirModule, lam_nid: NodeId, cap_idx: usize) -> z
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "theta analyzer forwards loop-invariant closure captures into loop body"
+    reason = "theta analyzer forwards loop-invariant closure captures into loop body and outputs"
 )]
 pub(crate) fn analyze_theta_node(
     module: &ZirModule,
@@ -296,35 +357,28 @@ pub(crate) fn analyze_theta_node(
     rid: RegionId,
     nid: NodeId,
     body: RegionId,
-    known: &BTreeMap<ValueId, ClosureVal>,
+    known: &mut BTreeMap<ValueId, ClosureVal>,
     plan: &mut DefuncPlan,
+    calls: &mut DirectCallLog,
 ) {
     let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
     let mut fwd_caps = Vec::new();
     let mut child_known = known.clone();
+    let mut propagated_outs: Vec<(ValueId, ClosureVal)> = Vec::new();
     if let Some(body_reg) = module.regions.get(body) {
         for (i, &in_vid) in inputs.iter().enumerate() {
             let is_invariant = body_reg.params.get(i).is_some()
                 && body_reg.results.get(i + 1) == body_reg.params.get(i);
             if is_invariant
-                && let Some(ClosureVal::Single(target)) = known.get(&in_vid)
+                && let Some(cval) = known.get(&in_vid)
                 && let Some(&inner_p) = body_reg.params.get(i)
             {
-                let start = fwd_caps.len();
-                fwd_caps.extend_from_slice(&target.captures);
-                let inner_caps = (start..fwd_caps.len())
-                    .map(|idx| CapRef::Forwarded(body, idx))
-                    .collect();
-                child_known.insert(
-                    inner_p,
-                    ClosureVal::Single(ClosureTarget {
-                        lambda_nid: target.lambda_nid,
-                        owner_name: target.owner_name,
-                        param_count: target.param_count,
-                        result_count: target.result_count,
-                        captures: inner_caps,
-                    }),
-                );
+                let start = push_closure_forward_caps(cval, &mut fwd_caps);
+                child_known.insert(inner_p, rebind_forwarded_closure(cval, body, start));
+                if let Some(&out_vid) = outputs.get(i) {
+                    propagated_outs.push((out_vid, cval.clone()));
+                }
             }
         }
     }
@@ -348,7 +402,11 @@ pub(crate) fn analyze_theta_node(
         body,
         &mut child_known,
         plan,
+        calls,
     );
+    for (out_vid, cval) in propagated_outs {
+        known.insert(out_vid, cval);
+    }
 }
 
 #[expect(
@@ -367,6 +425,7 @@ pub(crate) fn analyze_else_node(
     default_arm: Option<RegionId>,
     known: &BTreeMap<ValueId, ClosureVal>,
     plan: &mut DefuncPlan,
+    calls: &mut DirectCallLog,
 ) {
     let mut child_regions = vec![body];
     for arm in module.else_arms(arms).unwrap_or(&[]) {
@@ -377,12 +436,11 @@ pub(crate) fn analyze_else_node(
     }
     let inputs = module.node_inputs(nid).unwrap_or(&[]);
     let mut fwd_caps = Vec::new();
-    let mut forwarded_slots: Vec<(usize, ClosureTarget, usize)> = Vec::new();
+    let mut forwarded_slots: Vec<(usize, ClosureVal, usize)> = Vec::new();
     for (i, &in_vid) in inputs.iter().enumerate() {
-        if let Some(ClosureVal::Single(target)) = known.get(&in_vid) {
-            let start = fwd_caps.len();
-            fwd_caps.extend_from_slice(&target.captures);
-            forwarded_slots.push((i, target.clone(), start));
+        if let Some(cval) = known.get(&in_vid) {
+            let start = push_closure_forward_caps(cval, &mut fwd_caps);
+            forwarded_slots.push((i, cval.clone(), start));
         }
     }
     if !fwd_caps.is_empty() {
@@ -401,21 +459,9 @@ pub(crate) fn analyze_else_node(
         let mut child_known = known.clone();
         let param_offset = usize::from(crid != body);
         if let Some(creg) = module.regions.get(crid) {
-            for (slot_i, target, start) in &forwarded_slots {
+            for (slot_i, cval, start) in &forwarded_slots {
                 if let Some(&cp) = creg.params.get(param_offset + *slot_i) {
-                    let end = *start + target.captures.len();
-                    child_known.insert(
-                        cp,
-                        ClosureVal::Single(ClosureTarget {
-                            lambda_nid: target.lambda_nid,
-                            owner_name: target.owner_name,
-                            param_count: target.param_count,
-                            result_count: target.result_count,
-                            captures: (*start..end)
-                                .map(|idx| CapRef::Forwarded(crid, idx))
-                                .collect(),
-                        }),
-                    );
+                    child_known.insert(cp, rebind_forwarded_closure(cval, crid, *start));
                 }
             }
         }
@@ -427,6 +473,7 @@ pub(crate) fn analyze_else_node(
             crid,
             &mut child_known,
             plan,
+            calls,
         );
     }
 }

@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use zed_zir::{NodeId, ZirGraph, ZirNode, ZirOp, ZirRegion};
+
 use super::*;
 
 #[test]

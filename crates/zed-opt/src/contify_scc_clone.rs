@@ -433,3 +433,39 @@ pub(crate) fn bind_slice(vmap: &mut DenseMap<ValueId, ValueId>, src: &[ValueId],
         vmap.insert(s, d);
     }
 }
+
+/// Returns `true` iff `branches` (iteratively traversing nested tail `Gamma`/`ElseHandle`s)
+/// contains at least one tail-position `Apply(Direct(c))` targeting a member of `members`.
+pub(crate) fn gamma_has_scc_tail(
+    module: &ZirModule,
+    branches: zed_zir::IdSpan,
+    members: &[zed_zir::FuncId],
+) -> bool {
+    let mut stack: Vec<RegionId> = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
+    while let Some(rid) = stack.pop() {
+        let Some(tail_nid) = crate::contify_scc_analyze::find_strict_tail_node(module, rid) else {
+            continue;
+        };
+        match module.nodes.get(tail_nid).map(|n| n.kind) {
+            Some(NodeKind::Apply {
+                target: zed_zir::ApplyTarget::Direct(callee),
+            }) if members.contains(&callee) => return true,
+            Some(NodeKind::Gamma { branches: inner }) => {
+                stack.extend_from_slice(module.gamma_branches(inner).unwrap_or(&[]));
+            }
+            Some(NodeKind::ElseHandle {
+                body,
+                arms,
+                default_arm,
+            }) => {
+                stack.push(body);
+                for arm in module.else_arms(arms).unwrap_or(&[]) {
+                    stack.push(arm.handler);
+                }
+                stack.extend(default_arm);
+            }
+            _ => {}
+        }
+    }
+    false
+}
