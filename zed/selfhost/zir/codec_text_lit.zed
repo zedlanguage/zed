@@ -166,40 +166,40 @@ local push_spaced_types(stk: [TypeEmitItem], items: [ZirType]) -> [TypeEmitItem]
   }.acc
 }
 
-/// Emits one [ZirType] step onto [out] and pushes child worklist items onto [stk].
+/// Emits one [ZirType] step onto [parts] and pushes child worklist items onto [stk].
 ///
 /// ## Params
-/// - [out]: Accumulated S-expression output string.
+/// - [parts]: Accumulated S-expression output fragments (joined in O(n) via `.concat("")`).
 /// - [stk]: Remaining formatting worklist stack.
 /// - [ty]: Current type node.
 /// - [it]: String interner.
-local push_type_emit(out: Utf8String, stk: [TypeEmitItem], ty: ZirType, it: StringInterner) -> (
-  Utf8String,
+local push_type_emit(parts: [Utf8String], stk: [TypeEmitItem], ty: ZirType, it: StringInterner) -> (
+  [Utf8String],
   [TypeEmitItem],
 ) {
   def_fld: ZirRecordField = ZirRecordField(field: sym_id(0), ty: #unknown);
   match ty {
-    #unknown -> (out ++ "unknown", stk),
-    #unit -> (out ++ "unit", stk),
-    #bool -> (out ++ "bool", stk),
-    #int -> (out ++ "int", stk),
-    #rat -> (out ++ "rat", stk),
-    #f64 -> (out ++ "f64", stk),
-    #f32 -> (out ++ "f32", stk),
-    #str -> (out ++ "str", stk),
-    #bytes -> (out ++ "bytes", stk),
-    #atomAny -> (out ++ "(atom any)", stk),
-    #atomSym(s) -> (out ++ "(atom " ++ format_escaped_str(interner_resolve_or_empty(it, s)) ++ ")", stk),
-    #state(s) -> (out ++ "(state " ++ format_escaped_str(interner_resolve_or_empty(it, s)) ++ ")", stk),
-    #tuple(xs) -> (out ++ "(tuple", push_spaced_types(stk.push(#raw(")")), xs)),
-    #union(xs) -> (out ++ "(union", push_spaced_types(stk.push(#raw(")")), xs)),
-    #array(e) -> (out ++ "(array ", stk.push(#raw(")")).push(#ty(e))),
-    #set(e) -> (out ++ "(set ", stk.push(#raw(")")).push(#ty(e))),
-    #range(e) -> (out ++ "(range ", stk.push(#raw(")")).push(#ty(e))),
-    #map(k, v) -> (out ++ "(map ", stk.push(#raw(")")).push(#ty(v)).push(#raw(" ")).push(#ty(k))),
+    #unknown -> (parts.push("unknown"), stk),
+    #unit -> (parts.push("unit"), stk),
+    #bool -> (parts.push("bool"), stk),
+    #int -> (parts.push("int"), stk),
+    #rat -> (parts.push("rat"), stk),
+    #f64 -> (parts.push("f64"), stk),
+    #f32 -> (parts.push("f32"), stk),
+    #str -> (parts.push("str"), stk),
+    #bytes -> (parts.push("bytes"), stk),
+    #atomAny -> (parts.push("(atom any)"), stk),
+    #atomSym(s) -> (parts.push("(atom " ++ format_escaped_str(interner_resolve_or_empty(it, s)) ++ ")"), stk),
+    #state(s) -> (parts.push("(state " ++ format_escaped_str(interner_resolve_or_empty(it, s)) ++ ")"), stk),
+    #tuple(xs) -> (parts.push("(tuple"), push_spaced_types(stk.push(#raw(")")), xs)),
+    #union(xs) -> (parts.push("(union"), push_spaced_types(stk.push(#raw(")")), xs)),
+    #array(e) -> (parts.push("(array "), stk.push(#raw(")")).push(#ty(e))),
+    #set(e) -> (parts.push("(set "), stk.push(#raw(")")).push(#ty(e))),
+    #range(e) -> (parts.push("(range "), stk.push(#raw(")")).push(#ty(e))),
+    #map(k, v) -> (parts.push("(map "), stk.push(#raw(")")).push(#ty(v)).push(#raw(" ")).push(#ty(k))),
     #func(ps, rs) -> {
       s1 = push_spaced_types(stk.push(#raw("))")), rs);
-      (out ++ "(fn (params", push_spaced_types(s1.push(#raw(") (results")), ps))
+      (parts.push("(fn (params"), push_spaced_types(s1.push(#raw(") (results")), ps))
     },
     #record(flds) -> {
       n = flds.len;
@@ -209,7 +209,7 @@ local push_type_emit(out: Utf8String, stk: [TypeEmitItem], ty: ZirType, it: Stri
         fld = flds[n - 1 - i] else #outOfBounds -> def_fld;
         acc' = acc.push(#raw(")")).push(#ty(fld.ty)).push(#fieldName(fld.field));
       }.acc;
-      (out ++ "(record", stk1)
+      (parts.push("(record"), stk1)
     },
   }
 }
@@ -222,27 +222,28 @@ local push_type_emit(out: Utf8String, stk: [TypeEmitItem], ty: ZirType, it: Stri
 /// - [it]: String interner for atom, state, and record field names.
 format_zir_type(root: ZirType, it: StringInterner) -> Utf8String {
   empty_stk: [TypeEmitItem] = [];
-  loop {
+  parts = loop {
     initial stk: [TypeEmitItem] = [#ty(root)];
-    initial .out = "";
+    initial .acc: [Utf8String] = [];
     while stk.len > 0;
     (rest, item) = stk.pop() else #empty -> (empty_stk, #raw(""));
     match item {
       #raw(s) -> {
-        out' = out ++ s;
+        acc' = acc.push(s);
         stk' = rest;
       },
       #fieldName(sym) -> {
-        out' = out ++ " (" ++ format_escaped_str(interner_resolve_or_empty(it, sym)) ++ " ";
+        acc' = acc.push(" (" ++ format_escaped_str(interner_resolve_or_empty(it, sym)) ++ " ");
         stk' = rest;
       },
       #ty(ty) -> {
-        (o1, s1) = push_type_emit(out, rest, ty, it);
-        out' = o1;
+        (p1, s1) = push_type_emit(acc, rest, ty, it);
+        acc' = p1;
         stk' = s1;
       },
     };
-  }.out
+  }.acc;
+  parts.concat("")
 }
 
 /// Appends the text of [val] to [out]; the Rust-named form of [format_int_text].

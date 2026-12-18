@@ -104,14 +104,13 @@ write_else_handle_text(
       #validation(#poolRangeOutOfBounds("else_arm_pool", arms.start, arms.len, m.else_arm_pool.len)),
     ),
     #some(arm_slice) -> {
-      // Emit each `(arm "<atom>" r<handler>)` entry in pool order.
-      arms_s = loop i {
-        initial .s = "(else-handle r" ++ int_dec_str(body) ++ " (arms";
-        while i < arm_slice.len;
+      // Emit each `(arm "<atom>" r<handler>)` entry in pool order via single-pass `PrimOp::StrJoin`.
+      arm_parts = for i in 0..<arm_slice.len {
         arm: ElseArm = arm_slice[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
         atom_s = format_escaped_str(interner_resolve_or_empty(it, arm.atom));
-        s' = s ++ " (arm " ++ atom_s ++ " r" ++ int_dec_str(arm.handler) ++ ")";
-      }.s;
+        " (arm " ++ atom_s ++ " r" ++ int_dec_str(arm.handler) ++ ")"
+      };
+      arms_s = "(else-handle r" ++ int_dec_str(body) ++ " (arms" ++ arm_parts.concat("");
       // Close the arm list and emit the optional default handler.
       match default_arm {
         #some(def) -> arms_s ++ ") (default r" ++ int_dec_str(def) ++ "))",

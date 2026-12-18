@@ -399,12 +399,11 @@ keypath_static_digest(kp: KeyPath, interner: StringInterner) -> Digest | #none {
 /// Human-readable slash-separated keypath string.
 keypath_show(kp: KeyPath, interner: StringInterner) -> Utf8String {
   if kp.steps.len == 0 { "/" } else {
-    loop i {
-      initial .out = "";
-      while i < kp.steps.len;
+    parts = for i in 0..<kp.steps.len {
       st = kp.steps[i] else #outOfBounds -> #rank(0);
-      out' = out ++ "/" ++ key_step_show(st, interner);
-    }.out
+      "/" ++ key_step_show(st, interner)
+    };
+    parts.concat("")
   }
 }
 
