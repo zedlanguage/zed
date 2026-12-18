@@ -1,14 +1,12 @@
 //! General nested-`Theta` loop-invariant exact-integer reduction hoisting (`Wave O23`,
 //! strictly `O(|V| + |E|)`).
 //!
-//! Recognizes inner `Theta` reductions (`Shape A` direct `Theta`, `Shape B` pre-guarded
-//! `Gamma(enter_pred, [br_zero, br_run { Theta }])`, and `Shape C` outer-trip guarded
-//! `Gamma(i < n, [br_exit, br_step { Theta }])`) computing `acc' = acc + step` whose bounds
-//! and `step` do not depend on any non-invariant outer `Theta` variable. Splits
-//! `init_i + sum_j step(j)` (exact `int` or `@approx` float; refuses IEEE floats otherwise)
-//! and guards possibly-trapping inner loops against 0-trip outer execution.
+//! Recognizes inner `Theta` reductions (`Shape A/B/C`) and inner-loop invariants.
 
 #![forbid(unsafe_code)]
+
+pub mod inner;
+pub use inner::hoist_inner_loop_invariants;
 
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet, FxHashMap};

@@ -2,15 +2,19 @@
 //! (`Wave O23`, building on [`crate::vectorize::loop_plan`], strictly `O(|V| + |E|)`).
 //!
 //! Classifies `Theta` loops across a [`ZirModule`] into [`LoopParVecPlan::DataParallel`]
-//! (`D = empty`, rejecting cross-iteration `a[i - 1]` reads), [`LoopParVecPlan::SimdReduction`]
-//! (exact integer or `@approx` float, including wraparound `rem` counters), or
-//! [`LoopParVecPlan::Rejected`], respecting `@cryptosafe`, IEEE floats, and `no_threads` S0 PE.
+//! (`D = empty`, supporting both 1D `a[i]` and 2D/3D row-major `c[row_base + j]` updates
+//! while rejecting cross-iteration `a[i - 1]` reads), [`LoopParVecPlan::SimdReduction`]
+//! (exact integer or `@approx` float, including wraparound `rem` and affine IV counters),
+//! or [`LoopParVecPlan::Rejected`], respecting `@cryptosafe`, IEEE floats, and `no_threads`.
 
 #![forbid(unsafe_code)]
 
+mod affine;
+use affine::{is_affine_iv_slot, match_disjoint_update, reads_are_local};
+
 use zed_ds::Id;
 use zed_hash::FastHashSet;
-use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 use crate::vectorize::SimdElemKind;
 use crate::wave_o8_util::compute_region_preorder_and_crypto;
@@ -18,7 +22,6 @@ use crate::wave_o8_util::compute_region_preorder_and_crypto;
 use super::signs::{
     array_elem_type, elem_kind_of_type, is_exact_int_carrier, is_float_carrier,
     is_int_or_atom_carrier, is_trivial_slot, is_unit_increment_of, peel_load_param,
-    propagate_aliases,
 };
 use super::util::{
     is_additive_acc, is_wrap_rem_slot, push_owned_child_regions, region_subtree_is_pure,
@@ -150,9 +153,15 @@ fn classify_theta(
             ParVecRejectReason::ImpureOrUnsupportedControl,
         );
     };
-    let (mut iv_params, mut mutated_slots) = (FastHashSet::default(), Vec::new());
+    let mut inv_params = FastHashSet::default();
     for (&bp, &next_v) in breg.params.iter().zip(breg.results.iter().skip(1)) {
         if peel_load_param(module, next_v) == bp {
+            inv_params.insert(bp);
+        }
+    }
+    let (mut iv_params, mut mutated_slots) = (FastHashSet::default(), Vec::new());
+    for (&bp, &next_v) in breg.params.iter().zip(breg.results.iter().skip(1)) {
+        if inv_params.contains(&bp) {
             continue;
         }
         if module
@@ -161,6 +170,8 @@ fn classify_theta(
             && is_unit_increment_of(module, body_rid, bp, next_v)
         {
             iv_params.insert(bp);
+        } else if is_affine_iv_slot(module, body_rid, &inv_params, bp, next_v) {
+            continue;
         } else if !is_trivial_slot(module, bp, next_v) {
             mutated_slots.push((bp, next_v));
         }
@@ -175,7 +186,13 @@ fn classify_theta(
         );
     }
     if let &[(arr_p, arr_next)] = mutated_slots.as_slice()
-        && let Some(res) = try_data_parallel(module, body_rid, &iv_params, (arr_p, arr_next), cfg)
+        && let Some(res) = try_data_parallel(
+            module,
+            body_rid,
+            (&inv_params, &iv_params),
+            (arr_p, arr_next),
+            cfg,
+        )
     {
         return res;
     }
@@ -185,12 +202,13 @@ fn classify_theta(
 fn try_data_parallel(
     module: &ZirModule,
     body_rid: RegionId,
-    iv_params: &FastHashSet<ValueId>,
+    (inv_params, iv_params): (&FastHashSet<ValueId>, &FastHashSet<ValueId>),
     (arr_p, arr_next): (ValueId, ValueId),
     cfg: &LoopNestOptConfig,
 ) -> Option<(SimdElemKind, LoopParVecPlan)> {
     let elem = elem_kind_of_type(array_elem_type(&module.edge_fact(arr_p)?.ty)?);
-    let Some(upd) = match_disjoint_update(module, body_rid, arr_p, arr_next, iv_params) else {
+    let Some(upd) = match_disjoint_update(module, body_rid, arr_p, arr_next, inv_params, iv_params)
+    else {
         return Some(rej(elem, ParVecRejectReason::CrossIterationDependence));
     };
     if !reads_are_local(module, body_rid, arr_p, upd) {
@@ -208,122 +226,6 @@ fn try_data_parallel(
             min_work_quantum: cfg.min_work_quantum.max(1),
         },
     ))
-}
-
-fn match_disjoint_update(
-    module: &ZirModule,
-    body_rid: RegionId,
-    arr_param: ValueId,
-    arr_next: ValueId,
-    iv_params: &FastHashSet<ValueId>,
-) -> Option<(NodeId, bool, ValueId)> {
-    let ValueOrigin::NodeOutput { node, .. } = module.values.get(arr_next)?.origin else {
-        return None;
-    };
-    let nd = module.nodes.get(node)?;
-    if nd.region != body_rid {
-        return None;
-    }
-    match nd.kind {
-        NodeKind::Prim(PrimOp::ArraySet) => {
-            let &[a, idx, _] = module.node_inputs(node)? else {
-                return None;
-            };
-            let iv = peel_load_param(module, idx);
-            (peel_load_param(module, a) == arr_param && iv_params.contains(&iv))
-                .then_some((node, false, iv))
-        }
-        NodeKind::Prim(PrimOp::ArrayPush) => {
-            let &[a, _] = module.node_inputs(node)? else {
-                return None;
-            };
-            let iv = *iv_params.iter().next()?;
-            (peel_load_param(module, a) == arr_param).then_some((node, true, iv))
-        }
-        NodeKind::ElseHandle { body: eh_body, .. } => {
-            let (eh_ins, eh_reg) = (module.node_inputs(node)?, module.regions.get(eh_body)?);
-            let ValueOrigin::NodeOutput { node: set_nid, .. } =
-                module.values.get(*eh_reg.results.first()?)?.origin
-            else {
-                return None;
-            };
-            if module.nodes.get(set_nid)?.kind != NodeKind::Prim(PrimOp::ArraySet) {
-                return None;
-            }
-            let &[a, idx, _] = module.node_inputs(set_nid)? else {
-                return None;
-            };
-            let map_eh = |v: ValueId| {
-                let pv = peel_load_param(module, v);
-                eh_reg
-                    .params
-                    .iter()
-                    .position(|&p| p == pv)
-                    .and_then(|i| eh_ins.get(i).copied())
-                    .map_or(pv, |ov| peel_load_param(module, ov))
-            };
-            let iv = map_eh(idx);
-            (map_eh(a) == arr_param && iv_params.contains(&iv)).then_some((set_nid, false, iv))
-        }
-        _ => None,
-    }
-}
-
-fn reads_are_local(
-    module: &ZirModule,
-    body_rid: RegionId,
-    arr_param: ValueId,
-    (write_nid, is_push, iv_param): (NodeId, bool, ValueId),
-) -> bool {
-    let (mut arr_set, mut iv_set) = (FastHashSet::default(), FastHashSet::default());
-    arr_set.insert(arr_param);
-    iv_set.insert(iv_param);
-    let mut stack = vec![body_rid];
-    while let Some(rid) = stack.pop() {
-        for reg in module.regions.get(rid).as_slice() {
-            for &nid in &reg.nodes {
-                for node in module.nodes.get(nid).as_slice() {
-                    if let NodeKind::LoadParam { index } = node.kind {
-                        if let (Some(&p), Some(&out)) = (
-                            reg.params.get(index as usize),
-                            module.node_outputs(nid).and_then(|o| o.first()),
-                        ) {
-                            if arr_set.contains(&p) {
-                                arr_set.insert(out);
-                            }
-                            if iv_set.contains(&p) {
-                                iv_set.insert(out);
-                            }
-                        }
-                        continue;
-                    }
-                    propagate_aliases(module, nid, node.kind, &mut arr_set, &mut iv_set);
-                    push_owned_child_regions(module, node.kind, &mut stack);
-                    if nid == write_nid || node.kind == NodeKind::Return {
-                        continue;
-                    }
-                    let ins = module.node_inputs(nid).unwrap_or(&[]);
-                    if !ins.iter().any(|v| arr_set.contains(v)) {
-                        continue;
-                    }
-                    match node.kind {
-                        NodeKind::ElseHandle { .. } | NodeKind::Gamma { .. } => {}
-                        NodeKind::Prim(PrimOp::ArrayLen) if !is_push => {}
-                        NodeKind::Prim(PrimOp::ArrayGet) if !is_push => {
-                            let Some(&[a, idx]) = module.node_inputs(nid) else {
-                                return false;
-                            };
-                            if !arr_set.contains(&a) || !iv_set.contains(&idx) {
-                                return false;
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-        }
-    }
-    true
 }
 
 fn classify_simd_reduction(

@@ -1,22 +1,23 @@
 //! Strictly iterative `O(V + E)` bottom-up Superword-Level Parallelism (SLP)
-//! isomorphic scalar-op pack planner (`R7-02b/simd-vec`, `design/05-03 §6.4`).
+//! isomorphic scalar-op and contiguous memory-op pack planner (`R7-02b/simd-vec`).
 //!
 //! Packs straight-line isomorphic pure scalar operations (`f64`/`f32`/`i64`/`i32`)
-//! into `2`/`4`/`8`-lane SIMD packs by grouping nodes sharing identical
-//! `(region, topo_depth, SlpPackOp)` in ascending [`NodeId`] order — guaranteeing
-//! zero intra-pack data dependencies, strictly `O(V + E)` complexity, and
-//! deterministic canonical tie-breaking.
+//! and contiguous unit-stride `f64`/`i64` array loads/stores into `2`/`4`/`8`-lane
+//! SIMD packs with zero intra-pack data dependencies, strictly `O(V + E)`
+//! complexity, and deterministic canonical tie-breaking.
 
 #![forbid(unsafe_code)]
 
+mod mem;
+
 use zed_hash::{FastHashMap, FastHashSet, Hasher};
-use zed_num::Int;
 use zed_zir::{
-    DomainSummary, EdgeFact, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin,
-    ZirModule, ZirType, validate_module,
+    EdgeFact, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
+    validate_module,
 };
 
 use super::types::{SLP_PLAN_DOMAIN, SimdElemKind, SimdTargetSpec, VecError};
+use mem::{classify_mem_slp, emit_contiguous_mem_packs, inputs_match_elem_type};
 
 /// Isomorphic scalar primitive operation eligible for SLP lane packing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,6 +46,14 @@ pub enum SlpPackOp {
     BitOrI64,
     /// Bitwise `i64` XOR.
     BitXorI64,
+    /// Contiguous unit-stride `f64` array load.
+    LoadF64,
+    /// Contiguous unit-stride `i64` array load.
+    LoadI64,
+    /// Contiguous unit-stride `f64` array store.
+    StoreF64,
+    /// Contiguous unit-stride `i64` array store.
+    StoreI64,
 }
 
 impl SlpPackOp {
@@ -53,14 +62,18 @@ impl SlpPackOp {
     #[must_use]
     pub const fn elem(self) -> SimdElemKind {
         match self {
-            Self::AddF64 | Self::SubF64 | Self::MulF64 => SimdElemKind::F64,
+            Self::AddF64 | Self::SubF64 | Self::MulF64 | Self::LoadF64 | Self::StoreF64 => {
+                SimdElemKind::F64
+            }
             Self::AddF32 | Self::SubF32 | Self::MulF32 => SimdElemKind::F32,
             Self::AddI64
             | Self::SubI64
             | Self::MulI64
             | Self::BitAndI64
             | Self::BitOrI64
-            | Self::BitXorI64 => SimdElemKind::I64,
+            | Self::BitXorI64
+            | Self::LoadI64
+            | Self::StoreI64 => SimdElemKind::I64,
         }
     }
 
@@ -81,6 +94,10 @@ impl SlpPackOp {
             Self::BitAndI64 => 10,
             Self::BitOrI64 => 11,
             Self::BitXorI64 => 12,
+            Self::LoadF64 => 13,
+            Self::LoadI64 => 14,
+            Self::StoreF64 => 15,
+            Self::StoreI64 => 16,
         }
     }
 }
@@ -138,13 +155,13 @@ fn classify_slp_op(op: PrimOp, ty: &ZirType) -> Option<SlpPackOp> {
 }
 
 #[derive(Default)]
-struct SlpAcc {
+pub(super) struct SlpAcc {
     packs: Vec<SlpPack>,
     packed_nodes: usize,
     skipped_nodes: usize,
 }
 
-fn emit_packs_for_bucket(
+pub(super) fn emit_packs_for_bucket(
     rid: RegionId,
     depth: u32,
     op: SlpPackOp,
@@ -233,106 +250,60 @@ fn compute_region_topo_depths(module: &ZirModule, rid: RegionId, nodes: &[NodeId
     depths
 }
 
-fn exact_i64_bounds(dom: &DomainSummary) -> Option<(Int, Int)> {
-    if dom.is_bottom {
-        return None;
-    }
-    let i64_lo = Int::from(i64::MIN);
-    let i64_hi = Int::from(i64::MAX);
-    if let Some(iv) = &dom.interval
-        && let (Some(lo), Some(hi)) = (&iv.lo, &iv.hi)
-        && lo <= hi
-        && *lo >= i64_lo
-        && *hi <= i64_hi
-    {
-        return Some((lo.clone(), hi.clone()));
-    }
-    if let Some(cong) = &dom.congruence
-        && cong.modulus.is_zero()
-        && cong.rem >= i64_lo
-        && cong.rem <= i64_hi
-    {
-        return Some((cong.rem.clone(), cong.rem.clone()));
-    }
-    if let Some(vals) = &dom.finite_set
-        && let (Some(lo), Some(hi)) = (vals.iter().min(), vals.iter().max())
-        && *lo >= i64_lo
-        && *hi <= i64_hi
-    {
-        return Some((lo.clone(), hi.clone()));
-    }
-    None
+fn slp_elem_blocked(
+    nid: NodeId,
+    fact: &EdgeFact,
+    elem: SimdElemKind,
+    target: SimdTargetSpec,
+    is_cryptosafe: bool,
+    non_affine_nodes: &FastHashSet<NodeId>,
+) -> bool {
+    non_affine_nodes.contains(&nid)
+        || fact.purity == Purity::Impure
+        || ((is_cryptosafe || target.is_cryptosafe_target) && elem.is_float())
+        || (elem == SimdElemKind::F64 && !target.supports_f64)
+        || target.lanes_for(elem) < 2
 }
 
-fn int_op_proved_no_i64_overflow(
-    module: &ZirModule,
-    nid: NodeId,
-    op: PrimOp,
-    out_fact: &EdgeFact,
-) -> bool {
-    if out_fact
-        .domain
-        .as_ref()
-        .and_then(exact_i64_bounds)
-        .is_none()
-    {
-        return false;
-    }
-    let Some([a, b]) = module.node_inputs(nid) else {
-        return false;
-    };
-    let Some((a_lo, a_hi)) = module
-        .edge_fact(*a)
-        .and_then(|f| f.domain.as_ref())
-        .and_then(exact_i64_bounds)
-    else {
-        return false;
-    };
-    let Some((b_lo, b_hi)) = module
-        .edge_fact(*b)
-        .and_then(|f| f.domain.as_ref())
-        .and_then(exact_i64_bounds)
-    else {
-        return false;
-    };
-    let i64_lo = Int::from(i64::MIN);
-    let i64_hi = Int::from(i64::MAX);
-    match op {
-        PrimOp::Add => a_lo.add(&b_lo) >= i64_lo && a_hi.add(&b_hi) <= i64_hi,
-        PrimOp::Sub => a_lo.sub(&b_hi) >= i64_lo && a_hi.sub(&b_lo) <= i64_hi,
-        PrimOp::Mul => {
-            let corners = [
-                a_lo.mul(&b_lo),
-                a_lo.mul(&b_hi),
-                a_hi.mul(&b_lo),
-                a_hi.mul(&b_hi),
-            ];
-            corners.iter().all(|c| *c >= i64_lo && *c <= i64_hi)
+type ArithBuckets = FastHashMap<(u32, SlpPackOp), Vec<(NodeId, ValueId)>>;
+type MemKey = (u32, SlpPackOp, ValueId, Option<ValueId>);
+type MemBuckets = FastHashMap<MemKey, Vec<(i64, NodeId, ValueId)>>;
+
+fn flush_region_buckets(
+    rid: RegionId,
+    target: SimdTargetSpec,
+    mut bucket_keys: Vec<(u32, SlpPackOp)>,
+    mut buckets: ArithBuckets,
+    mut mem_keys: Vec<MemKey>,
+    mut mem_buckets: MemBuckets,
+    acc: &mut SlpAcc,
+) {
+    bucket_keys.sort_unstable();
+    for key in bucket_keys {
+        if let Some(items) = buckets.get_mut(&key) {
+            items.sort_unstable_by_key(|&(nid, _)| nid);
+            emit_packs_for_bucket(
+                rid,
+                key.0,
+                key.1,
+                target.lanes_for(key.1.elem()),
+                items,
+                acc,
+            );
         }
-        PrimOp::BitAnd | PrimOp::BitOr | PrimOp::BitXor => true,
-        _ => false,
     }
-}
-
-fn inputs_match_elem_type(
-    module: &ZirModule,
-    nid: NodeId,
-    op: PrimOp,
-    out_fact: &EdgeFact,
-) -> bool {
-    let ty_ok = module.node_inputs(nid).is_some_and(|ins| {
-        ins.len() == 2
-            && ins
-                .iter()
-                .all(|&iv| module.edge_fact(iv).is_some_and(|f| f.ty == out_fact.ty))
-    });
-    if !ty_ok {
-        return false;
-    }
-    if out_fact.ty == ZirType::Int {
-        int_op_proved_no_i64_overflow(module, nid, op, out_fact)
-    } else {
-        true
+    mem_keys.sort_unstable();
+    for key in mem_keys {
+        if let Some(items) = mem_buckets.get_mut(&key) {
+            emit_contiguous_mem_packs(
+                rid,
+                key.0,
+                key.1,
+                target.lanes_for(key.1.elem()),
+                items,
+                acc,
+            );
+        }
     }
 }
 
@@ -348,45 +319,76 @@ fn pack_single_region(
         return;
     };
     let depths = compute_region_topo_depths(module, rid, &reg.nodes);
-    let mut buckets: FastHashMap<(u32, SlpPackOp), Vec<(NodeId, ValueId)>> = FastHashMap::default();
+    let mut buckets: ArithBuckets = FastHashMap::default();
     let mut bucket_keys: Vec<(u32, SlpPackOp)> = Vec::new();
+    let mut mem_buckets: MemBuckets = FastHashMap::default();
+    let mut mem_keys: Vec<MemKey> = Vec::new();
 
     for (idx, &nid) in reg.nodes.iter().enumerate() {
-        let depth = depths[idx];
-        if let Some(node) = module.nodes.get(nid)
-            && let NodeKind::Prim(prim) = node.kind
-            && let Some(&[out_vid]) = module.node_outputs(nid)
-            && let Some(fact) = module.edge_fact(out_vid)
-            && let Some(slp_op) = classify_slp_op(prim, &fact.ty)
+        let Some(NodeKind::Prim(prim)) = module.nodes.get(nid).map(|n| n.kind) else {
+            continue;
+        };
+        let Some(&[out_vid]) = module.node_outputs(nid) else {
+            continue;
+        };
+        let Some(fact) = module.edge_fact(out_vid) else {
+            continue;
+        };
+        if let Some(op) = classify_slp_op(prim, &fact.ty)
             && inputs_match_elem_type(module, nid, prim, fact)
         {
-            let elem = slp_op.elem();
-            if non_affine_nodes.contains(&nid)
-                || fact.purity == Purity::Impure
-                || ((is_cryptosafe || target.is_cryptosafe_target) && elem.is_float())
-                || (elem == SimdElemKind::F64 && !target.supports_f64)
-                || target.lanes_for(elem) < 2
-            {
+            if slp_elem_blocked(
+                nid,
+                fact,
+                op.elem(),
+                target,
+                is_cryptosafe,
+                non_affine_nodes,
+            ) {
                 acc.skipped_nodes += 1;
             } else {
-                let key = (depth, slp_op);
-                let entry = buckets.entry(key).or_insert_with(|| {
-                    bucket_keys.push(key);
-                    Vec::new()
-                });
-                entry.push((nid, out_vid));
+                let key = (depths[idx], op);
+                buckets
+                    .entry(key)
+                    .or_insert_with(|| {
+                        bucket_keys.push(key);
+                        Vec::new()
+                    })
+                    .push((nid, out_vid));
+            }
+        } else if let Some((md, op, arr, base, off)) =
+            classify_mem_slp(module, rid, nid, prim, depths[idx], fact)
+        {
+            if slp_elem_blocked(
+                nid,
+                fact,
+                op.elem(),
+                target,
+                is_cryptosafe,
+                non_affine_nodes,
+            ) {
+                acc.skipped_nodes += 1;
+            } else {
+                let key = (md, op, arr, base);
+                mem_buckets
+                    .entry(key)
+                    .or_insert_with(|| {
+                        mem_keys.push(key);
+                        Vec::new()
+                    })
+                    .push((off, nid, out_vid));
             }
         }
     }
-
-    bucket_keys.sort_unstable();
-    for key in bucket_keys {
-        if let Some(items) = buckets.get_mut(&key) {
-            items.sort_unstable_by_key(|&(nid, _)| nid);
-            let max_lanes = target.lanes_for(key.1.elem());
-            emit_packs_for_bucket(rid, key.0, key.1, max_lanes, items, acc);
-        }
-    }
+    flush_region_buckets(
+        rid,
+        target,
+        bucket_keys,
+        buckets,
+        mem_keys,
+        mem_buckets,
+        acc,
+    );
 }
 
 /// Strictly iterative `O(V + E)` bottom-up SLP pack planner across every region

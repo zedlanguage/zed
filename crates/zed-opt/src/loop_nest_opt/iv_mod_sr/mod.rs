@@ -1,12 +1,11 @@
 //! General unit-stride induction modulo strength reduction (`Wave O23`, `O(|V| + |E|)`).
 //!
-//! Replaces `PrimOp::Mod(j, u)` and `PrimOp::Mod(base + j, u)` inside any non-`@cryptosafe`
-//! `Theta` loop carrying unit-stride `j' = j + 1` (`j_0 >= 0`, `base >= 0`, loop-invariant
-//! `u`) with pre-header `rem_0 = (base + j_0) mod u` and carried wraparound `rem`
-//! (`next_r = rem + 1; rem' = if next_r == u { 0 } else { next_r }`), unswitching under
-//! `if u > 0` whenever `u >= 1` is not statically proven so `#divByZero` is preserved.
+//! Replaces unit-stride `Mod` with wraparound `rem` and affine `k * s [+ b]` with `aff + s`.
 
 #![forbid(unsafe_code)]
+
+pub mod affine;
+pub use affine::strength_reduce_affine_ivs;
 
 use zed_ds::Id;
 use zed_hash::FastHashMap;
@@ -246,7 +245,7 @@ fn match_dividend(
     None
 }
 
-fn resolve_to_outer(
+pub(super) fn resolve_to_outer(
     module: &mut ZirModule,
     (parent_rid, theta_nid, body_rid): (RegionId, NodeId, RegionId),
     vid: ValueId,

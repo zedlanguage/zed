@@ -414,9 +414,24 @@ pub struct LoopVecPlan {
     pub plan_digest: [u8; 32],
 }
 
-pub(super) fn is_guarded_scalar_load_else(
+pub(crate) fn is_guarded_scalar_load_else(
     module: &zed_zir::ZirModule,
     nid: zed_zir::NodeId,
+) -> bool {
+    is_guarded_access_else(module, nid, false)
+}
+
+pub(super) fn is_guarded_array_access_else(
+    module: &zed_zir::ZirModule,
+    nid: zed_zir::NodeId,
+) -> bool {
+    is_guarded_access_else(module, nid, true)
+}
+
+fn is_guarded_access_else(
+    module: &zed_zir::ZirModule,
+    nid: zed_zir::NodeId,
+    allow_store: bool,
 ) -> bool {
     let Some(zed_zir::NodeKind::ElseHandle {
         body,
@@ -438,6 +453,9 @@ pub(super) fn is_guarded_scalar_load_else(
             Some(zed_zir::NodeKind::Prim(
                 zed_zir::PrimOp::ArrayGet | zed_zir::PrimOp::BytesGet | zed_zir::PrimOp::StrByteAt,
             )) => has_load = true,
+            Some(zed_zir::NodeKind::Prim(zed_zir::PrimOp::ArraySet)) if allow_store => {
+                has_load = true;
+            }
             Some(zed_zir::NodeKind::Prim(
                 zed_zir::PrimOp::Add | zed_zir::PrimOp::Sub | zed_zir::PrimOp::Mul,
             )) => {}

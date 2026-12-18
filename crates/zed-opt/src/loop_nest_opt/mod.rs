@@ -27,6 +27,10 @@ mod tests_cov_a;
 #[cfg(test)]
 mod tests_cov_b;
 #[cfg(test)]
+mod tests_cov_c;
+#[cfg(test)]
+mod tests_cov_d;
+#[cfg(test)]
 mod unroll_tile_tests;
 
 use zed_num::Int;
@@ -42,8 +46,8 @@ use crate::laws::index::RewriteBatch;
 use crate::vectorize::SimdTargetSpec;
 use crate::wave_o8_util::{alloc_value, push_value_pool};
 
-pub use self::iv_mod_sr::strength_reduce_unit_stride_mods;
-pub use self::nested_licm::hoist_nested_invariant_reductions;
+pub use self::iv_mod_sr::{strength_reduce_affine_ivs, strength_reduce_unit_stride_mods};
+pub use self::nested_licm::{hoist_inner_loop_invariants, hoist_nested_invariant_reductions};
 pub use self::par_vec_plan::{
     LoopParVecPlan, ParVecRejectReason, ThetaLoopPlanEntry, plan_loop_nest_par_vec,
 };
@@ -111,6 +115,10 @@ pub struct LoopNestOptReport {
     pub cryptosafe_skipped: usize,
     /// Unit-stride `PrimOp::Mod` sites strength-reduced to wraparound `rem` counters.
     pub iv_mod_strength_reduced: usize,
+    /// Affine IV `k * stride [+ base]` sites strength-reduced to `aff' = aff + stride`.
+    pub iv_affine_strength_reduced: usize,
+    /// Inner-`Theta` and `ElseHandle`-interior invariant prims and guarded loads hoisted.
+    pub inner_invariants_hoisted: usize,
     /// `Theta` loops unswitched under a runtime `u > 0` `#divByZero` guard.
     pub iv_mod_guarded_unswitched: usize,
     /// Invariant inner `Theta` reductions hoisted out of outer `Theta` bodies.
@@ -161,30 +169,31 @@ pub fn optimize_loop_nests_with_config(
         };
     }
     let mut work = module.clone();
-    let before_licm = work.clone();
-    nested_licm::hoist_nested_in_place(&mut work, cfg, &mut report);
-    if !commit_or_rollback(&mut work, before_licm, report.nested_reductions_hoisted > 0) {
-        (
-            report.nested_reductions_hoisted,
-            report.nested_zero_trip_guarded,
-        ) = (0, 0);
-    }
-    let before_sr = work.clone();
-    iv_mod_sr::strength_reduce_in_place(&mut work, &mut report);
-    if !commit_or_rollback(&mut work, before_sr, report.iv_mod_strength_reduced > 0) {
-        (
-            report.iv_mod_strength_reduced,
-            report.iv_mod_guarded_unswitched,
-        ) = (0, 0);
-    }
+    run_checked(&mut work, &mut report, |w, r| {
+        nested_licm::inner::hoist_inner_invariants_in_place(w, r);
+        r.inner_invariants_hoisted > 0
+    });
+    run_checked(&mut work, &mut report, |w, r| {
+        nested_licm::hoist_nested_in_place(w, cfg, r);
+        r.nested_reductions_hoisted > 0
+    });
+    run_checked(&mut work, &mut report, |w, r| {
+        iv_mod_sr::strength_reduce_in_place(w, r);
+        r.iv_mod_strength_reduced > 0
+    });
+    run_checked(&mut work, &mut report, |w, r| {
+        iv_mod_sr::affine::strength_reduce_affine_in_place(w, r);
+        r.iv_affine_strength_reduced > 0
+    });
     let plans = par_vec_plan::plan_in_place(&work, cfg, &mut report);
-    let before_unroll = work.clone();
-    unroll_tile::unroll_inner_in_place(&mut work, &mut report);
-    if !commit_or_rollback(&mut work, before_unroll, report.inner_loops_unrolled > 0) {
-        report.inner_loops_unrolled = 0;
-    }
-    report.changed = report.nested_reductions_hoisted > 0
+    run_checked(&mut work, &mut report, |w, r| {
+        unroll_tile::unroll_inner_in_place(w, r);
+        r.inner_loops_unrolled > 0
+    });
+    report.changed = report.inner_invariants_hoisted > 0
+        || report.nested_reductions_hoisted > 0
         || report.iv_mod_strength_reduced > 0
+        || report.iv_affine_strength_reduced > 0
         || report.inner_loops_unrolled > 0;
     LoopNestOptResult {
         module: work,
@@ -193,8 +202,27 @@ pub fn optimize_loop_nests_with_config(
     }
 }
 
+fn run_checked(
+    work: &mut ZirModule,
+    report: &mut LoopNestOptReport,
+    f: impl FnOnce(&mut ZirModule, &mut LoopNestOptReport) -> bool,
+) {
+    let before = work.clone();
+    let prev = *report;
+    let changed = f(work, report);
+    if !commit_or_rollback(work, before, changed) {
+        *report = prev;
+    }
+}
+
 pub(super) fn commit_or_rollback(work: &mut ZirModule, before: ZirModule, changed: bool) -> bool {
-    if changed && validate_module(work).is_err() {
+    if !changed {
+        return true;
+    }
+    let rc_ok = zed_zir::plan_module_rc(work)
+        .and_then(|plan| zed_zir::verify_rc_balance(work, &plan))
+        .is_ok();
+    if validate_module(work).is_err() || !rc_ok {
         *work = before;
         return false;
     }
