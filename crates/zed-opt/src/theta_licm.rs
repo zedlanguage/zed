@@ -10,9 +10,12 @@
 //! Strict soundness guards:
 //! - Never hoists inside `@cryptosafe` functions or regions.
 //! - Never hoists `PortCall`, `Apply`, `Lambda`, control nodes, or allocating ops.
-//! - Never hoists `Div`/`Mod` unless `EdgeFact.domain` statically proves non-zero
-//!   divisor and no signed overflow.
-//! - Never hoists `ArrayGet` or any other fallible operation.
+//! - Never hoists `Div`/`Mod`/`Shl`/`Shr` unless `EdgeFact.domain` statically proves
+//!   non-trapping operands (non-zero divisor, no signed overflow, shift in `0..=63`).
+//! - Never hoists `TupleGet`/`RecordGet` unless the aggregate type statically proves
+//!   the index/field exists.
+//! - Never hoists `ArrayGet` or any other fallible operation, preserving `@fuel`
+//!   accounting and exact trap order.
 
 #![forbid(unsafe_code)]
 
@@ -392,16 +395,29 @@ fn is_safe_licm_prim(module: &ZirModule, kind: NodeKind, inputs: &[ValueId]) -> 
                     ZirType::Int | ZirType::F32 | ZirType::F64 | ZirType::Rat
                 )
             }),
-        P::TupleGet(_) => inputs
+        P::CastToInt => inputs
             .first()
             .and_then(|&v| module.edge_fact(v))
-            .is_some_and(|f| matches!(f.ty, ZirType::Tuple(_))),
-        P::RecordGet(_) => inputs
+            .is_some_and(|f| matches!(f.ty, ZirType::Int | ZirType::Bool)),
+        P::RangeContains => matches!(
+            inputs,
+            [r, k]
+                if module.edge_fact(*r).is_some_and(|f| matches!(f.ty, ZirType::Range(_)))
+                    && module.edge_fact(*k).is_some_and(|f| matches!(f.ty, ZirType::Int))
+        ),
+        P::TupleGet(idx) => inputs
             .first()
             .and_then(|&v| module.edge_fact(v))
-            .is_some_and(|f| matches!(f.ty, ZirType::Record(_))),
+            .is_some_and(|f| matches!(&f.ty, ZirType::Tuple(tys) if (idx as usize) < tys.len())),
+        P::RecordGet(sym) => inputs
+            .first()
+            .and_then(|&v| module.edge_fact(v))
+            .is_some_and(
+                |f| matches!(&f.ty, ZirType::Record(fs) if fs.iter().any(|(k, _)| *k == sym)),
+            ),
         P::Div => div_is_proved_safe(module, inputs),
         P::Mod => mod_is_proved_safe(module, inputs),
+        P::Shl | P::Shr => shift_is_proved_safe(module, inputs),
         _ => false,
     }
 }
@@ -418,6 +434,13 @@ fn div_is_proved_safe(module: &ZirModule, inputs: &[ValueId]) -> bool {
 
 fn mod_is_proved_safe(module: &ZirModule, inputs: &[ValueId]) -> bool {
     matches!(inputs, [_, b] if domain_i128_bounds_of(module, *b).is_some_and(|(blo, _)| blo >= 1))
+}
+
+fn shift_is_proved_safe(module: &ZirModule, inputs: &[ValueId]) -> bool {
+    matches!(
+        inputs,
+        [_, b] if domain_i128_bounds_of(module, *b).is_some_and(|(blo, bhi)| blo >= 0 && bhi <= 63)
+    )
 }
 
 fn outputs_are_pure_non_state(module: &ZirModule, outputs: &[ValueId]) -> bool {

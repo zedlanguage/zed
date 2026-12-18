@@ -1,22 +1,23 @@
 //! Multi-state `Theta` aggregate-state unpacking pass (`O(V + E)`).
 //!
 //! When a `NodeKind::Theta` loop carries a packed `Tuple` or `Record` state
-//! (`PrimOp::TupleMake` / `PrimOp::RecordMake`) whose loop parameter is only
-//! accessed via pure projections (`PrimOp::TupleGet` / `PrimOp::RecordGet`)
-//! inside the loop body, holding the enclosing aggregate alive across multiple
-//! projections keeps each element's reference count at `RC >= 2`, forcing
-//! `O(n)` copy-on-write cloning on every `.push()` / `.set()`.
+//! (`PrimOp::TupleMake` / `PrimOp::RecordMake` / `PrimOp::RecordWith` chains)
+//! whose loop parameter is only accessed via pure projections
+//! (`PrimOp::TupleGet` / `PrimOp::RecordGet`, plus optional `RecordWith`
+//! updates) inside the loop body, keeping the aggregate packed forces
+//! per-iteration allocation and keeps nested collection reference counts at
+//! `RC >= 2` (triggering `O(n)` copy-on-write cloning on `.push()` / `.set()`).
 //!
-//! This pass unpacks each qualifying aggregate `Theta` parameter into separate
-//! direct `Theta` parameters (projected once before the loop and reconstructed
-//! once after exit), eliminating per-iteration aggregate allocation and
-//! preserving `RC == 1` in-place mutation under Perceus while remaining
-//! 100% semantics- and aliasing-preserving.
+//! This pass unpacks each qualifying aggregate `Theta` parameter (both
+//! collection-bearing and pure-scalar tuples/records/generation frames) into
+//! separate direct `Theta` parameters, folding entry/exit projections when the
+//! aggregate does not escape so pure-scalar loops execute with `0 B` heap while
+//! remaining 100% semantics- and aliasing-preserving.
 
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_zir::{
     ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirError,
@@ -29,8 +30,8 @@ use crate::wave_o8_util::{compute_region_preorder_and_crypto, push_child_regions
 /// Maximum aggregate arity unpacked per `Theta` carried state slot.
 pub const MAX_UNPACK_ARITY: usize = 16;
 
-/// Maximum bounded unpack passes to unwrap nested packed aggregates.
-const MAX_UNPACK_PASSES: usize = 2;
+/// Maximum bounded unpack passes to unwrap nested packed aggregates/frames.
+const MAX_UNPACK_PASSES: usize = 3;
 
 /// Summary metrics returned by [`unpack_theta_aggregate_state`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,9 +42,9 @@ pub struct ThetaUnpackReport {
     pub slots_unpacked: usize,
     /// Total unpacked scalar/collection `Theta` parameters introduced.
     pub fields_unpacked: usize,
-    /// Number of `TupleGet`/`RecordGet` projection nodes folded inside `Theta` bodies.
+    /// Number of `TupleGet`/`RecordGet` projection nodes folded inside/around `Theta` loops.
     pub projections_folded: usize,
-    /// Number of dead per-iteration `TupleMake`/`RecordMake` nodes eliminated from `Theta` bodies.
+    /// Number of dead per-iteration `TupleMake`/`RecordMake`/`RecordWith` nodes eliminated.
     pub aggregates_eliminated: usize,
 }
 
@@ -53,19 +54,33 @@ pub(crate) enum AggregateShape {
     Record { keys: Vec<SymId> },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NextFieldSource {
+    Value(ValueId),
+    SelfParam(usize),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct UnpackPlan {
     pub(crate) slot: usize,
     pub(crate) shape: AggregateShape,
-    pub(crate) make_nid: NodeId,
-    pub(crate) next_fields: Vec<ValueId>,
+    pub(crate) make_nids: Vec<(NodeId, ValueId)>,
+    pub(crate) next_fields: Vec<NextFieldSource>,
     pub(crate) field_facts: Vec<EdgeFact>,
     pub(crate) proj_nodes: Vec<(RegionId, NodeId, ValueId, usize)>,
 }
 
+type ClassifiedMake = (
+    Vec<(NodeId, ValueId)>,
+    AggregateShape,
+    Vec<NextFieldSource>,
+    Option<NodeId>,
+);
+
 /// Unpacks loop-carried `Tuple` and `Record` state slots in `NodeKind::Theta`
-/// loops into separate direct `Theta` parameters so Perceus keeps each carried
-/// collection uniquely owned (`RC == 1`) at `.push()` / `.set()` sites.
+/// loops into separate direct `Theta` parameters so scalar generation frames
+/// live in flat registers and Perceus keeps carried collections uniquely owned
+/// (`RC == 1`) at `.push()` / `.set()` sites.
 ///
 /// # Errors
 /// Returns [`ZirError`] if the input module fails structural validation.
@@ -148,11 +163,158 @@ pub(crate) fn extract_const_atom(module: &ZirModule, vid: ValueId) -> Option<Sym
     })
 }
 
+fn extract_record_make_fields(
+    module: &ZirModule,
+    ins: &[ValueId],
+) -> Option<(Vec<SymId>, Vec<ValueId>)> {
+    if ins.len() < 2 || ins.len() % 2 != 0 || ins.len() / 2 > MAX_UNPACK_ARITY {
+        return None;
+    }
+    let k = ins.len() / 2;
+    let (mut keys, mut vals, mut seen) = (
+        Vec::with_capacity(k),
+        Vec::with_capacity(k),
+        FastHashSet::default(),
+    );
+    for j in 0..k {
+        let sym = extract_const_atom(module, ins[2 * j])?;
+        if !seen.insert(sym) {
+            return None;
+        }
+        keys.push(sym);
+        vals.push(ins[2 * j + 1]);
+    }
+    Some((keys, vals))
+}
+
+struct RecordWithChain {
+    base: ValueId,
+    makes: Vec<(NodeId, ValueId)>,
+    updates: FastHashMap<SymId, ValueId>,
+    last_nid: Option<NodeId>,
+}
+
+fn walk_record_with_chain(
+    module: &ZirModule,
+    body_rid: RegionId,
+    start: ValueId,
+) -> Option<RecordWithChain> {
+    let mut chain_makes = Vec::new();
+    let mut updates: FastHashMap<SymId, ValueId> = FastHashMap::default();
+    let mut cur = start;
+    let mut last_with_nid = None;
+    for _ in 0..=(MAX_UNPACK_ARITY * 2) {
+        let def = module.values.get(cur)?;
+        if def.region != body_rid {
+            break;
+        }
+        let ValueOrigin::NodeOutput { node: nid, .. } = def.origin else {
+            break;
+        };
+        let Some(NodeKind::Prim(PrimOp::RecordWith(sym))) = module.nodes.get(nid).map(|n| n.kind)
+        else {
+            break;
+        };
+        let ins = module.node_inputs(nid).unwrap_or(&[]);
+        if ins.len() != 2 {
+            return None;
+        }
+        updates.entry(sym).or_insert(ins[1]);
+        chain_makes.push((nid, cur));
+        last_with_nid = Some(nid);
+        cur = ins[0];
+    }
+    (!chain_makes.is_empty()).then_some(RecordWithChain {
+        base: cur,
+        makes: chain_makes,
+        updates,
+        last_nid: last_with_nid,
+    })
+}
+
+fn classify_record_with_chain(
+    module: &ZirModule,
+    body_rid: RegionId,
+    param_val: ValueId,
+    init_val: ValueId,
+    next_val: ValueId,
+) -> Option<ClassifiedMake> {
+    let RecordWithChain {
+        base: cur,
+        makes: mut chain_makes,
+        updates,
+        last_nid: last_with_nid,
+    } = walk_record_with_chain(module, body_rid, next_val)?;
+    if cur == param_val {
+        let ZirType::Record(fields) = &module.edge_fact(init_val)?.ty else {
+            return None;
+        };
+        if fields.is_empty() || fields.len() > MAX_UNPACK_ARITY {
+            return None;
+        }
+        let (mut keys, mut seen) = (Vec::with_capacity(fields.len()), FastHashSet::default());
+        for (k, _) in fields {
+            if !seen.insert(*k) {
+                return None;
+            }
+            keys.push(*k);
+        }
+        if !updates.keys().all(|k| seen.contains(k)) {
+            return None;
+        }
+        let next_fields = keys
+            .iter()
+            .enumerate()
+            .map(|(idx, k)| match updates.get(k) {
+                Some(&v) => NextFieldSource::Value(v),
+                None => NextFieldSource::SelfParam(idx),
+            })
+            .collect();
+        return Some((
+            chain_makes,
+            AggregateShape::Record { keys },
+            next_fields,
+            last_with_nid,
+        ));
+    }
+    let def = module.values.get(cur)?;
+    if def.region != body_rid {
+        return None;
+    }
+    let ValueOrigin::NodeOutput { node: base_nid, .. } = def.origin else {
+        return None;
+    };
+    if !matches!(
+        module.nodes.get(base_nid).map(|n| n.kind),
+        Some(NodeKind::Prim(PrimOp::RecordMake))
+    ) {
+        return None;
+    }
+    let (keys, vals) = extract_record_make_fields(module, module.node_inputs(base_nid)?)?;
+    if !updates.keys().all(|k| keys.contains(k)) {
+        return None;
+    }
+    let next_fields = keys
+        .iter()
+        .zip(vals)
+        .map(|(k, base_v)| NextFieldSource::Value(updates.get(k).copied().unwrap_or(base_v)))
+        .collect();
+    chain_makes.push((base_nid, cur));
+    Some((
+        chain_makes,
+        AggregateShape::Record { keys },
+        next_fields,
+        None,
+    ))
+}
+
 fn classify_make_node(
     module: &ZirModule,
     body_rid: RegionId,
+    param_val: ValueId,
+    init_val: ValueId,
     next_val: ValueId,
-) -> Option<(NodeId, AggregateShape, Vec<ValueId>)> {
+) -> Option<ClassifiedMake> {
     let nid = module.values.get(next_val).and_then(|def| {
         if def.region != body_rid {
             return None;
@@ -167,45 +329,26 @@ fn classify_make_node(
     match kind {
         NodeKind::Prim(PrimOp::TupleMake) if !ins.is_empty() && ins.len() <= MAX_UNPACK_ARITY => {
             Some((
-                nid,
+                vec![(nid, next_val)],
                 AggregateShape::Tuple { arity: ins.len() },
-                ins.to_vec(),
+                ins.iter().copied().map(NextFieldSource::Value).collect(),
+                None,
             ))
         }
-        NodeKind::Prim(PrimOp::RecordMake)
-            if ins.len() >= 2 && ins.len() % 2 == 0 && ins.len() / 2 <= MAX_UNPACK_ARITY =>
-        {
-            let k = ins.len() / 2;
-            let (mut keys, mut vals, mut seen) = (
-                Vec::with_capacity(k),
-                Vec::with_capacity(k),
-                FastHashSet::default(),
-            );
-            for j in 0..k {
-                let sym = extract_const_atom(module, ins[2 * j])?;
-                if !seen.insert(sym) {
-                    return None;
-                }
-                keys.push(sym);
-                vals.push(ins[2 * j + 1]);
-            }
-            Some((nid, AggregateShape::Record { keys }, vals))
+        NodeKind::Prim(PrimOp::RecordMake) => {
+            let (keys, vals) = extract_record_make_fields(module, ins)?;
+            Some((
+                vec![(nid, next_val)],
+                AggregateShape::Record { keys },
+                vals.into_iter().map(NextFieldSource::Value).collect(),
+                None,
+            ))
+        }
+        NodeKind::Prim(PrimOp::RecordWith(_)) => {
+            classify_record_with_chain(module, body_rid, param_val, init_val, next_val)
         }
         _ => None,
     }
-}
-
-fn is_immediate_scalar(ty: &ZirType) -> bool {
-    matches!(
-        ty,
-        ZirType::Unit
-            | ZirType::Bool
-            | ZirType::Int
-            | ZirType::F64
-            | ZirType::F32
-            | ZirType::Atom(_)
-            | ZirType::State(_)
-    )
 }
 
 fn field_facts_for_init(
@@ -233,23 +376,33 @@ fn field_facts_for_init(
         })
 }
 
-fn collect_param_projections(
+pub(crate) fn collect_aggregate_projections(
     module: &ZirModule,
-    body_rid: RegionId,
-    param_val: ValueId,
+    root_rid: RegionId,
+    target_val: ValueId,
     shape: &AggregateShape,
+    allowed_with_root: Option<NodeId>,
+    require_non_empty: bool,
 ) -> Option<Vec<(RegionId, NodeId, ValueId, usize)>> {
     let mut projs = Vec::new();
-    let mut stack = vec![(body_rid, false)];
+    let mut stack = vec![(root_rid, false)];
     while let Some((rid, _)) = stack.pop() {
         for reg in module.regions.get(rid).as_slice() {
-            if reg.results.contains(&param_val) {
+            if reg.results.contains(&target_val) {
                 return None;
             }
             for &nid in &reg.nodes {
                 for node in module.nodes.get(nid).as_slice() {
                     let ins = module.node_inputs(nid).unwrap_or(&[]);
-                    if ins.contains(&param_val) {
+                    if ins.contains(&target_val) {
+                        if allowed_with_root == Some(nid)
+                            && ins.len() == 2
+                            && ins[0] == target_val
+                            && ins[1] != target_val
+                        {
+                            push_child_regions(module, node.kind, false, &mut stack);
+                            continue;
+                        }
                         if ins.len() != 1 {
                             return None;
                         }
@@ -273,7 +426,7 @@ fn collect_param_projections(
             }
         }
     }
-    (!projs.is_empty()).then_some(projs)
+    (!require_non_empty || !projs.is_empty() || allowed_with_root.is_some()).then_some(projs)
 }
 
 pub(crate) fn detect_theta_plans(
@@ -293,25 +446,34 @@ pub(crate) fn detect_theta_plans(
                 body_reg.params[slot],
                 body_reg.results[slot + 1],
             );
-            let Some((make_nid, shape, next_fields)) =
-                classify_make_node(module, body_rid, next_val)
+            let Some((make_nids, shape, next_fields, allowed_with_root)) =
+                classify_make_node(module, body_rid, param_val, init_val, next_val)
             else {
                 continue;
             };
             let Some(field_facts) = field_facts_for_init(module, init_val, &shape) else {
                 continue;
             };
-            if field_facts.iter().all(|f| is_immediate_scalar(&f.ty)) {
+            if field_facts
+                .iter()
+                .any(|f| matches!(f.ty, ZirType::State(_)))
+            {
                 continue;
             }
-            let Some(proj_nodes) = collect_param_projections(module, body_rid, param_val, &shape)
-            else {
+            let Some(proj_nodes) = collect_aggregate_projections(
+                module,
+                body_rid,
+                param_val,
+                &shape,
+                allowed_with_root,
+                true,
+            ) else {
                 continue;
             };
             plans.push(UnpackPlan {
                 slot,
                 shape,
-                make_nid,
+                make_nids,
                 next_fields,
                 field_facts,
                 proj_nodes,
