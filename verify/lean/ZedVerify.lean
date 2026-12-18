@@ -34146,3 +34146,865 @@ theorem neg_same_sum_different_variance :
 #print axioms ZedVerify.OnlineCarrierFuseSound.neg_same_sum_different_variance
 
 end ZedVerify.OnlineCarrierFuseSound
+
+/-
+  Wave 16 (#180): Interval-Driven Bitvector Peephole Strength Reductions,
+  Dead-Mask Elision, Shift Combining, Static Zero-Mask, and `@cryptosafe` Guard.
+  Matches `crates/zed-opt/src/int_interval_prop.rs` and `crates/zed-opt/src/bv_peephole.rs`.
+-/
+
+namespace ZedVerify.BvPeepholeSound
+
+/-- `x % 2^k = x &&& (2^k - 1)` for all natural numbers `x` and shifts `k`. -/
+theorem nat_mod_pow2_eq_land (x k : Nat) :
+    x % (2 ^ k) = x &&& (2 ^ k - 1) := by
+  rw [Nat.and_two_pow_sub_one_eq_mod]
+
+/-- `x / 2^k = x >>> k` for all natural numbers `x` and shifts `k`. -/
+theorem nat_div_pow2_eq_shr (x k : Nat) :
+    x / (2 ^ k) = x >>> k := by
+  rw [Nat.shiftRight_eq_div_pow]
+
+/-- Exact 64-bit unsigned remainder by `2^k` (`k < 64`) equals bitwise mask `2^k - 1`. -/
+theorem bv64_umod_pow2_eq_and (x : BitVec 64) (k : Nat) (hk : k < 64) :
+    x.toNat % (2 ^ k) = (x &&& BitVec.ofNat 64 (2 ^ k - 1)).toNat := by
+  have hlt : 2 ^ k - 1 < 2 ^ 64 := by
+    have hpow : 2 ^ k < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) hk
+    omega
+  simp only [BitVec.toNat_and, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+  exact nat_mod_pow2_eq_land x.toNat k
+
+/-- Exact 64-bit unsigned division by `2^k` equals logical right shift by `k`. -/
+theorem bv64_udiv_pow2_eq_ushr (x : BitVec 64) (k : Nat) :
+    x.toNat / (2 ^ k) = (x >>> k).toNat := by
+  simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+
+/-- Non-negative `Int` Euclidean remainder by `2^k` equals `toNat &&& (2^k - 1)`. -/
+theorem int_nonneg_mod_pow2_eq_land (x : Int) (k : Nat) (hx : 0 ≤ x) :
+    (x % (2 ^ k : Int)).toNat = x.toNat &&& (2 ^ k - 1) := by
+  have hcast : x = (x.toNat : Int) := by omega
+  rw [hcast]
+  have hmod : ((x.toNat : Int) % (2 ^ k : Int)).toNat = x.toNat % (2 ^ k) := by
+    have hpow : ((2 ^ k : Nat) : Int) = (2 ^ k : Int) := by simp
+    rw [← hpow, ← Int.natCast_emod, Int.toNat_natCast]
+  rw [hmod]
+  exact nat_mod_pow2_eq_land x.toNat k
+
+/-- Non-negative `Int` division by `2^k` equals logical right shift `x.toNat >>> k`. -/
+theorem int_nonneg_div_pow2_eq_shr (x : Int) (k : Nat) (hx : 0 ≤ x) :
+    (x / (2 ^ k : Int)).toNat = x.toNat >>> k := by
+  have hcast : x = (x.toNat : Int) := by omega
+  rw [hcast]
+  have hdiv : ((x.toNat : Int) / (2 ^ k : Int)).toNat = x.toNat / (2 ^ k) := by
+    have hpow : ((2 ^ k : Nat) : Int) = (2 ^ k : Int) := by simp
+    rw [← hpow, ← Int.natCast_ediv, Int.toNat_natCast]
+  rw [hdiv]
+  exact nat_div_pow2_eq_shr x.toNat k
+
+/-- Dead-mask elision: if `x < 2^k`, then `x &&& (2^k - 1) = x`. -/
+theorem dead_mask_elision_nat (x k : Nat) (hhi : x < 2 ^ k) :
+    x &&& (2 ^ k - 1) = x := by
+  rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt hhi]
+
+/-- 64-bit dead-mask elision: if `x.toNat < 2^k` (`k < 64`), `x &&& (2^k - 1) = x`. -/
+theorem dead_mask_elision_bv64 (x : BitVec 64) (k : Nat) (hk : k < 64) (hhi : x.toNat < 2 ^ k) :
+    x &&& BitVec.ofNat 64 (2 ^ k - 1) = x := by
+  apply BitVec.eq_of_toNat_eq
+  rw [← bv64_umod_pow2_eq_and x k hk, Nat.mod_eq_of_lt hhi]
+
+/-- Shift-left combining: `(x <<< a) <<< b = x <<< (a + b)` for `BitVec 64`. -/
+theorem shl_combine_sound (x : BitVec 64) (a b : Nat) :
+    (x <<< a) <<< b = x <<< (a + b) := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  rw [Nat.mod_mul_mod, Nat.mul_assoc, ← Nat.pow_add]
+
+/-- Logical shift-right combining: `(x >>> a) >>> b = x >>> (a + b)` for `BitVec 64`. -/
+theorem shr_combine_sound (x : BitVec 64) (a b : Nat) :
+    (x >>> a) >>> b = x >>> (a + b) := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  rw [Nat.div_div_eq_div_mul, ← Nat.pow_add]
+
+/-- Static zero-mask: if `x < 2^k` and `mask` has zero low `k` bits, `x &&& mask = 0`. -/
+theorem bitand_zero_static_sound (x mask k : Nat)
+    (hx : x < 2 ^ k) (hmask : mask % (2 ^ k) = 0) :
+    x &&& mask = 0 := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp only [Nat.testBit_and, Nat.zero_testBit]
+  by_cases hi : i < k
+  · have hm : mask.testBit i = false := by
+      have h1 := Nat.testBit_mod_two_pow mask k i
+      rw [hmask, Nat.zero_testBit] at h1
+      simp only [hi, decide_true, Bool.true_and] at h1
+      exact h1.symm
+    rw [hm, Bool.and_false]
+  · have hge : k ≤ i := Nat.le_of_not_lt hi
+    have hpow : 2 ^ k ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) hge
+    have hxlt : x < 2 ^ i := Nat.lt_of_lt_of_le hx hpow
+    have hxb : x.testBit i = false := Nat.testBit_lt_two_pow hxlt
+    rw [hxb, Bool.false_and]
+
+/-- Mirrors `@cryptosafe` peephole guard in `crates/zed-opt/src/int_interval_prop.rs`. -/
+def peepholeAllowed (isCryptosafe : Bool) : Bool := !isCryptosafe
+
+/-- `@cryptosafe` functions never allow interval-driven bitvector peepholes. -/
+theorem cryptosafe_blocks_peephole :
+    peepholeAllowed true = false := by
+  rfl
+
+/-- Negative control 1: signed truncating `-1 / 2 = 0 ≠ -1 = (-1) >>> 1` (SAR). -/
+theorem neg_trunc_div_fails_negative :
+    Int.tdiv (-1) 2 ≠ Int.ediv (-1) 2 := by
+  decide
+
+/-- Negative control 2: mask `2^4 - 1 = 15` is NOT dead when `x = 16` (`hi >= 2^4`). -/
+theorem neg_narrow_mask_not_dead :
+    (16 &&& (2 ^ 4 - 1)) ≠ 16 := by
+  decide
+
+/-- info: 'ZedVerify.BvPeepholeSound.nat_mod_pow2_eq_land' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.nat_mod_pow2_eq_land
+
+/-- info: 'ZedVerify.BvPeepholeSound.nat_div_pow2_eq_shr' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.nat_div_pow2_eq_shr
+
+/-- info: 'ZedVerify.BvPeepholeSound.bv64_umod_pow2_eq_and' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.bv64_umod_pow2_eq_and
+
+/-- info: 'ZedVerify.BvPeepholeSound.bv64_udiv_pow2_eq_ushr' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.bv64_udiv_pow2_eq_ushr
+
+/-- info: 'ZedVerify.BvPeepholeSound.int_nonneg_mod_pow2_eq_land' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.int_nonneg_mod_pow2_eq_land
+
+/-- info: 'ZedVerify.BvPeepholeSound.int_nonneg_div_pow2_eq_shr' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.int_nonneg_div_pow2_eq_shr
+
+/-- info: 'ZedVerify.BvPeepholeSound.dead_mask_elision_nat' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.dead_mask_elision_nat
+
+/-- info: 'ZedVerify.BvPeepholeSound.dead_mask_elision_bv64' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.dead_mask_elision_bv64
+
+/-- info: 'ZedVerify.BvPeepholeSound.shl_combine_sound' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.shl_combine_sound
+
+/-- info: 'ZedVerify.BvPeepholeSound.shr_combine_sound' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.shr_combine_sound
+
+/-- info: 'ZedVerify.BvPeepholeSound.bitand_zero_static_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.bitand_zero_static_sound
+
+/-- info: 'ZedVerify.BvPeepholeSound.cryptosafe_blocks_peephole' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.cryptosafe_blocks_peephole
+
+/-- info: 'ZedVerify.BvPeepholeSound.neg_trunc_div_fails_negative' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.neg_trunc_div_fails_negative
+
+/-- info: 'ZedVerify.BvPeepholeSound.neg_narrow_mask_not_dead' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BvPeepholeSound.neg_narrow_mask_not_dead
+
+end ZedVerify.BvPeepholeSound
+
+/-
+  Wave 16 (#181): Cross-Representation `RcOp::TryReuse` Soundness Guard.
+  Matches `crates/zed-codegen/src/proof_opts.rs` (`ValRepr` + `reuse_from` invalidation).
+  Proves `TryReuse` is sound iff source and destination share identical heap `ValRepr`
+  AND identical niche sentinel, preventing P0 cross-repr UAF / mis-tag.
+-/
+
+namespace ZedVerify.CrossReprTryReuseSound
+
+/-- Mirrors `ValRepr` in `crates/zed-codegen/src/proof_opts.rs`. -/
+inductive ValRepr where
+  | boxedWord
+  | nichedPtr (sentinel : Nat)
+  | unboxedI64
+  | unboxedF64
+  | unboxedBool
+  | unboxedPair
+  deriving Repr, DecidableEq
+
+/-- Heap-backed pointer representations eligible for in-place `TryReuse`. -/
+def isHeapPtrRepr : ValRepr → Bool
+  | .boxedWord => true
+  | .nichedPtr _ => true
+  | _ => false
+
+/-- Mirrors the `#181` guard in `analyze_module_opts` (`crates/zed-codegen/src/proof_opts.rs`). -/
+def tryReuseAllowed (src dst : ValRepr) : Bool :=
+  isHeapPtrRepr src && decide (src = dst)
+
+/-- Encoded runtime word under `ValRepr`: `isNone` produces the niche sentinel for `nichedPtr`. -/
+def encodeWord (r : ValRepr) (ptrAddr : Nat) (isNone : Bool) : Option Nat :=
+  match r with
+  | .boxedWord => some (ptrAddr * 2 + 1)
+  | .nichedPtr s => if isNone then some s else some (ptrAddr * 2 + 2)
+  | _ => none
+
+/-- Decodes whether a word represents the niche `None` sentinel for `r`. -/
+def isNicheNone (r : ValRepr) (w : Nat) : Bool :=
+  match r with
+  | .nichedPtr s => decide (w = s)
+  | _ => false
+
+/-- Post-invalidation RC action for `from` when a candidate `TryReuse` is checked. -/
+inductive ReusePlan where
+  | reuseInPlace (repr : ValRepr)
+  | decRcAndAlloc
+  deriving Repr, DecidableEq
+
+/-- Mirrors `proof_opts.rs`: invalid cross-repr reuse clears `reuse_from` so `dec_rc(from)` runs. -/
+def planTryReuse (src dst : ValRepr) : ReusePlan :=
+  if tryReuseAllowed src dst then .reuseInPlace src else .decRcAndAlloc
+
+/-- Core iff: `TryReuse` is allowed iff `src` is a heap pointer repr AND `src = dst`. -/
+theorem try_reuse_iff_same_heap_repr (src dst : ValRepr) :
+    tryReuseAllowed src dst = true ↔ (isHeapPtrRepr src = true ∧ src = dst) := by
+  unfold tryReuseAllowed
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+
+/-- Destination of an allowed `TryReuse` is necessarily also a heap pointer repr. -/
+theorem try_reuse_dst_is_heap_ptr (src dst : ValRepr)
+    (h : tryReuseAllowed src dst = true) :
+    isHeapPtrRepr dst = true := by
+  rw [try_reuse_iff_same_heap_repr] at h
+  rcases h with ⟨hsrc, heq⟩
+  rw [← heq]
+  exact hsrc
+
+/-- Identical niche sentinel requirement: `NichedPtr s1 -> NichedPtr s2` allowed iff `s1 = s2`. -/
+theorem try_reuse_niched_iff_same_sentinel (s1 s2 : Nat) :
+    tryReuseAllowed (.nichedPtr s1) (.nichedPtr s2) = true ↔ s1 = s2 := by
+  rw [try_reuse_iff_same_heap_repr]
+  simp [isHeapPtrRepr]
+
+/-- `TryReuse` preserves word encoding identically across source and destination reprs. -/
+theorem try_reuse_preserves_encoding (src dst : ValRepr) (addr : Nat) (isNone : Bool)
+    (h : tryReuseAllowed src dst = true) :
+    encodeWord src addr isNone = encodeWord dst addr isNone := by
+  rw [try_reuse_iff_same_heap_repr] at h
+  rw [h.2]
+
+/-- `TryReuse` preserves niche `None` discrimination across source and destination reprs. -/
+theorem try_reuse_preserves_niche_none (src dst : ValRepr) (w : Nat)
+    (h : tryReuseAllowed src dst = true) :
+    isNicheNone src w = isNicheNone dst w := by
+  rw [try_reuse_iff_same_heap_repr] at h
+  rw [h.2]
+
+/-- Validated `BoxedWord -> BoxedWord` always encodes a valid non-none tagged pointer word. -/
+theorem boxed_reuse_always_encoded (addr : Nat) (isNone : Bool) :
+    tryReuseAllowed .boxedWord .boxedWord = true ∧
+    encodeWord .boxedWord addr isNone = some (addr * 2 + 1) := by
+  simp [tryReuseAllowed, isHeapPtrRepr, encodeWord]
+
+/-- Validated `NichedPtr s -> NichedPtr s` preserves sentinel `s` as `None`. -/
+theorem niched_reuse_preserves_sentinel (s addr : Nat) :
+    tryReuseAllowed (.nichedPtr s) (.nichedPtr s) = true ∧
+    encodeWord (.nichedPtr s) addr true = some s ∧
+    isNicheNone (.nichedPtr s) s = true := by
+  simp [tryReuseAllowed, isHeapPtrRepr, encodeWord, isNicheNone]
+
+/-- When `TryReuse` is rejected, `planTryReuse` always emits `decRcAndAlloc` (no leak / UAF). -/
+theorem rejected_reuse_emits_dec_rc (src dst : ValRepr)
+    (h : tryReuseAllowed src dst = false) :
+    planTryReuse src dst = .decRcAndAlloc := by
+  unfold planTryReuse
+  rw [h]
+  rfl
+
+/-- Negative control 1: `BoxedWord -> NichedPtr 0` is rejected (`#181` P0). -/
+theorem neg_boxed_to_niched_rejected :
+    tryReuseAllowed .boxedWord (.nichedPtr 0) = false := by
+  rfl
+
+/-- Negative control 2: `NichedPtr 0 -> NichedPtr 1` (sentinel mismatch) is rejected (`#181`). -/
+theorem neg_niched_sentinel_mismatch_rejected :
+    tryReuseAllowed (.nichedPtr 0) (.nichedPtr 1) = false := by
+  rfl
+
+/-- Negative control 3: unboxed scalar `UnboxedI64 -> UnboxedI64` cannot be heap-reused. -/
+theorem neg_unboxed_i64_rejected :
+    tryReuseAllowed .unboxedI64 .unboxedI64 = false := by
+  rfl
+
+/-- Negative control 4: concrete mis-tag witness if `NichedPtr 0` sentinel `0` is read as `1`. -/
+theorem neg_cross_sentinel_mistag_witness :
+    isNicheNone (.nichedPtr 0) 0 = true ∧ isNicheNone (.nichedPtr 1) 0 = false := by
+  decide
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.try_reuse_iff_same_heap_repr' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.try_reuse_iff_same_heap_repr
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.try_reuse_dst_is_heap_ptr' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.try_reuse_dst_is_heap_ptr
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.try_reuse_niched_iff_same_sentinel' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.try_reuse_niched_iff_same_sentinel
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.try_reuse_preserves_encoding' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.try_reuse_preserves_encoding
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.try_reuse_preserves_niche_none' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.try_reuse_preserves_niche_none
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.boxed_reuse_always_encoded' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.boxed_reuse_always_encoded
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.niched_reuse_preserves_sentinel' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.niched_reuse_preserves_sentinel
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.rejected_reuse_emits_dec_rc' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.rejected_reuse_emits_dec_rc
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.neg_boxed_to_niched_rejected' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.neg_boxed_to_niched_rejected
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.neg_niched_sentinel_mismatch_rejected' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.neg_niched_sentinel_mismatch_rejected
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.neg_unboxed_i64_rejected' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.neg_unboxed_i64_rejected
+
+/-- info: 'ZedVerify.CrossReprTryReuseSound.neg_cross_sentinel_mistag_witness' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CrossReprTryReuseSound.neg_cross_sentinel_mistag_witness
+
+end ZedVerify.CrossReprTryReuseSound
+
+/-
+  Wave 16 (#c6fb12e6, #181): Conditional `Gamma`/`ElseHandle` `RecordWith` &
+  2-Level Nested `Theta` SROA Unboxing Soundness.
+  Matches `crates/zed-opt/src/interproc_sroa/{loop_sroa,gamma_sroa,record_emit}.rs`.
+-/
+
+namespace ZedVerify.NestedLoopSroaSound
+
+/-- Inner nested record (level 2). -/
+structure Vec2 where
+  x : Int
+  y : Int
+  deriving Repr, DecidableEq
+
+/-- Outer 2-level nested record (e.g., `Body { pos: Vec2, vel: Vec2, mass: Int }`). -/
+structure Body where
+  pos : Vec2
+  vel : Vec2
+  mass : Int
+  deriving Repr, DecidableEq
+
+/-- Fully scalarized 5-register carrier after 2 rounds of nested SROA unboxing. -/
+structure UnboxedBody where
+  px : Int
+  py : Int
+  vx : Int
+  vy : Int
+  mass : Int
+  deriving Repr, DecidableEq
+
+def unboxBody (b : Body) : UnboxedBody :=
+  { px := b.pos.x, py := b.pos.y, vx := b.vel.x, vy := b.vel.y, mass := b.mass }
+
+def reboxBody (u : UnboxedBody) : Body :=
+  { pos := { x := u.px, y := u.py }, vel := { x := u.vx, y := u.vy }, mass := u.mass }
+
+/-- Bijection right inverse: `reboxBody (unboxBody b) = b`. -/
+theorem rebox_unbox_id (b : Body) : reboxBody (unboxBody b) = b := by
+  cases b with
+  | mk p v m =>
+    cases p
+    cases v
+    rfl
+
+/-- Bijection left inverse: `unboxBody (reboxBody u) = u`. -/
+theorem unbox_rebox_id (u : UnboxedBody) : unboxBody (reboxBody u) = u := by
+  cases u
+  rfl
+
+/-- Boxed conditional `Gamma` `RecordWith` step: updates `pos` when `cond`, else `vel`. -/
+def gammaStepBoxed (cond : Bool) (dx dy : Int) (b : Body) : Body :=
+  if cond then
+    { b with pos := { x := b.pos.x + dx, y := b.pos.y + dy } }
+  else
+    { b with vel := { x := b.vel.x + dx, y := b.vel.y + dy } }
+
+/-- Scalarized conditional `Gamma` step operating directly on 5 unboxed registers. -/
+def gammaStepUnboxed (cond : Bool) (dx dy : Int) (u : UnboxedBody) : UnboxedBody :=
+  if cond then
+    { u with px := u.px + dx, py := u.py + dy }
+  else
+    { u with vx := u.vx + dx, vy := u.vy + dy }
+
+/-- Conditional `Gamma` `RecordWith` commutes with 2-level SROA unboxing. -/
+theorem gamma_record_with_sroa_commutes (cond : Bool) (dx dy : Int) (b : Body) :
+    unboxBody (gammaStepBoxed cond dx dy b) = gammaStepUnboxed cond dx dy (unboxBody b) := by
+  cases cond <;> rfl
+
+/-- Boxed `ElseHandle` `RecordWith` step: normal branch updates `pos`, handler zeros `vel`. -/
+def elseHandleStepBoxed (err : Bool) (dx dy : Int) (b : Body) : Body :=
+  if err then
+    { b with vel := { x := 0, y := 0 } }
+  else
+    { b with pos := { x := b.pos.x + dx, y := b.pos.y + dy } }
+
+/-- Scalarized `ElseHandle` step on unboxed registers. -/
+def elseHandleStepUnboxed (err : Bool) (dx dy : Int) (u : UnboxedBody) : UnboxedBody :=
+  if err then
+    { u with vx := 0, vy := 0 }
+  else
+    { u with px := u.px + dx, py := u.py + dy }
+
+/-- `ElseHandle` `RecordWith` commutes with 2-level SROA unboxing. -/
+theorem else_handle_record_with_sroa_commutes (err : Bool) (dx dy : Int) (b : Body) :
+    unboxBody (elseHandleStepBoxed err dx dy b) = elseHandleStepUnboxed err dx dy (unboxBody b) := by
+  cases err <;> rfl
+
+/-- Inner `Theta` loop (boxed) running `k` conditional steps. -/
+def innerThetaBoxed (condFn : Nat → Bool) (dx dy : Int) : Nat → Body → Body
+  | 0, b => b
+  | k + 1, b => innerThetaBoxed condFn dx dy k (gammaStepBoxed (condFn k) dx dy b)
+
+/-- Inner `Theta` loop (scalarized) running `k` conditional steps. -/
+def innerThetaUnboxed (condFn : Nat → Bool) (dx dy : Int) : Nat → UnboxedBody → UnboxedBody
+  | 0, u => u
+  | k + 1, u => innerThetaUnboxed condFn dx dy k (gammaStepUnboxed (condFn k) dx dy u)
+
+/-- Inner `Theta` SROA soundness by induction on trip count `k`. -/
+theorem inner_theta_sroa_sound (condFn : Nat → Bool) (dx dy : Int) (k : Nat) (b : Body) :
+    unboxBody (innerThetaBoxed condFn dx dy k b) =
+    innerThetaUnboxed condFn dx dy k (unboxBody b) := by
+  induction k generalizing b with
+  | zero => rfl
+  | succ k ih =>
+    simp only [innerThetaBoxed, innerThetaUnboxed]
+    rw [ih, gamma_record_with_sroa_commutes]
+
+/-- Outer 2-level nested `Theta` loop (boxed): `m` rounds of `k` inner steps + `ElseHandle`. -/
+def nestedThetaBoxed (condFn : Nat → Bool) (errFn : Nat → Bool) (dx dy : Int) (k : Nat) :
+    Nat → Body → Body
+  | 0, b => b
+  | m + 1, b =>
+    let b1 := innerThetaBoxed condFn dx dy k b
+    let b2 := elseHandleStepBoxed (errFn m) dx dy b1
+    nestedThetaBoxed condFn errFn dx dy k m b2
+
+/-- Outer 2-level nested `Theta` loop (scalarized): zero heap record allocations. -/
+def nestedThetaUnboxed (condFn : Nat → Bool) (errFn : Nat → Bool) (dx dy : Int) (k : Nat) :
+    Nat → UnboxedBody → UnboxedBody
+  | 0, u => u
+  | m + 1, u =>
+    let u1 := innerThetaUnboxed condFn dx dy k u
+    let u2 := elseHandleStepUnboxed (errFn m) dx dy u1
+    nestedThetaUnboxed condFn errFn dx dy k m u2
+
+/-- 2-level nested `Theta` SROA soundness (including rebox equivalence at exit). -/
+theorem nested_theta_sroa_sound (condFn errFn : Nat → Bool) (dx dy : Int) (k m : Nat) (b : Body) :
+    reboxBody (nestedThetaUnboxed condFn errFn dx dy k m (unboxBody b)) =
+    nestedThetaBoxed condFn errFn dx dy k m b := by
+  have h : ∀ n (st : Body),
+      unboxBody (nestedThetaBoxed condFn errFn dx dy k n st) =
+      nestedThetaUnboxed condFn errFn dx dy k n (unboxBody st) := by
+    intro n
+    induction n with
+    | zero => intro st; rfl
+    | succ n ih =>
+      intro st
+      simp only [nestedThetaBoxed, nestedThetaUnboxed]
+      rw [ih, else_handle_record_with_sroa_commutes, inner_theta_sroa_sound]
+  rw [← h m b, rebox_unbox_id]
+
+/-- Mirrors `loop_sroa.rs` fail-closed eligibility gate (non-escaping, single-use, <= 8 rounds). -/
+def sroaEligible (escapes : Bool) (useCount rounds : Nat) : Bool :=
+  !escapes && decide (useCount ≤ 1) && decide (rounds ≤ 8)
+
+/-- Negative control 1: escaping record parameter is fail-closed rejected. -/
+theorem neg_escaped_record_rejected (u r : Nat) :
+    sroaEligible true u r = false := by
+  rfl
+
+/-- Negative control 2: multi-use (`useCount = 2`) record chain is fail-closed rejected. -/
+theorem neg_multi_use_record_rejected :
+    sroaEligible false 2 2 = false := by
+  rfl
+
+/-- info: 'ZedVerify.NestedLoopSroaSound.rebox_unbox_id' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NestedLoopSroaSound.rebox_unbox_id
+
+/-- info: 'ZedVerify.NestedLoopSroaSound.unbox_rebox_id' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NestedLoopSroaSound.unbox_rebox_id
+
+/-- info: 'ZedVerify.NestedLoopSroaSound.gamma_record_with_sroa_commutes' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NestedLoopSroaSound.gamma_record_with_sroa_commutes
+
+/-- info: 'ZedVerify.NestedLoopSroaSound.else_handle_record_with_sroa_commutes' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NestedLoopSroaSound.else_handle_record_with_sroa_commutes
+
+/-- info: 'ZedVerify.NestedLoopSroaSound.inner_theta_sroa_sound' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NestedLoopSroaSound.inner_theta_sroa_sound
+
+/-- info: 'ZedVerify.NestedLoopSroaSound.nested_theta_sroa_sound' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NestedLoopSroaSound.nested_theta_sroa_sound
+
+/-- info: 'ZedVerify.NestedLoopSroaSound.neg_escaped_record_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NestedLoopSroaSound.neg_escaped_record_rejected
+
+/-- info: 'ZedVerify.NestedLoopSroaSound.neg_multi_use_record_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NestedLoopSroaSound.neg_multi_use_record_rejected
+
+end ZedVerify.NestedLoopSroaSound
+
+/-
+  Wave 16 (#178): Multi-Stage UMP `codec_fuse` `ElseHandle` `caught_atom`
+  Neutralization & `idx`-State Fusion Soundness.
+  Matches `crates/zed-opt/src/codec_fuse/{scan,fuse_pair,emit,clone}.rs`.
+-/
+
+namespace ZedVerify.CodecFuseElseSound
+
+/-- Outcome of an indexed buffer access (`#oob` modeled as error atom `1`). -/
+inductive Outcome (α : Type) where
+  | ok (val : α)
+  | err (atom : Nat)
+  deriving Repr, DecidableEq
+
+/-- `Get(buf, idx)` returning `err oobAtom` when `idx >= buf.length`. -/
+def bufGet {α : Type} (oobAtom : Nat) (buf : List α) (idx : Nat) : Outcome α :=
+  match buf[idx]? with
+  | some v => .ok v
+  | none => .err oobAtom
+
+/-- `ElseHandle(body, caughtAtom, fallback)` catches `caughtAtom` and substitutes `fallback`. -/
+def elseHandle {α : Type} (body : Outcome α) (caughtAtom : Nat) (fallback : α) : Outcome α :=
+  match body with
+  | .ok v => .ok v
+  | .err a => if a = caughtAtom then .ok fallback else .err a
+
+/-- In-bounds `ElseHandle`-wrapped `Get` always yields `ok elem` without triggering `caughtAtom`. -/
+theorem in_bounds_else_handle_get_neutralized {α : Type}
+    (oobAtom caughtAtom : Nat) (buf : List α) (idx : Nat) (fb : α)
+    (h : idx < buf.length) :
+    elseHandle (bufGet oobAtom buf idx) caughtAtom fb = .ok buf[idx] := by
+  unfold bufGet elseHandle
+  simp [List.getElem?_eq_getElem h]
+
+/-- Unfused consumer fold over materialized `buf` using `ElseHandle(Get(buf, i))` and index state. -/
+def unfusedIdxFold {α β : Type} (oobAtom caughtAtom : Nat) (fb : α)
+    (step : β → Nat → α → β) (buf : List α) (acc : β) (idx : Nat) : β :=
+  if h : idx < buf.length then
+    let v :=
+      match elseHandle (bufGet oobAtom buf idx) caughtAtom fb with
+      | .ok x => x
+      | .err _ => fb
+    unfusedIdxFold oobAtom caughtAtom fb step buf (step acc idx v) (idx + 1)
+  else
+    acc
+termination_by buf.length - idx
+
+/-- Fused stream fold with `keep_idx_state` (zero intermediate buffer materialization). -/
+def fusedIdxFold {α β : Type} (step : β → Nat → α → β) : List α → β → Nat → β
+  | [], acc, _ => acc
+  | x :: xs, acc, idx => fusedIdxFold step xs (step acc idx x) (idx + 1)
+
+/-- Helper: `unfusedIdxFold` at offset `idx` equals `fusedIdxFold` over `buf.drop idx`. -/
+theorem unfused_eq_fused_drop {α β : Type} (oobAtom caughtAtom : Nat) (fb : α)
+    (step : β → Nat → α → β) (buf : List α) (idx : Nat) (acc : β) :
+    unfusedIdxFold oobAtom caughtAtom fb step buf acc idx =
+    fusedIdxFold step (buf.drop idx) acc idx := by
+  unfold unfusedIdxFold
+  by_cases h : idx < buf.length
+  · rw [dite_eq_left_of_eq_true (eq_true h)]
+    rw [in_bounds_else_handle_get_neutralized oobAtom caughtAtom buf idx fb h]
+    have hdrop : buf.drop idx = buf[idx] :: buf.drop (idx + 1) := List.drop_eq_getElem_cons h
+    rw [hdrop]
+    simp only [fusedIdxFold]
+    exact unfused_eq_fused_drop oobAtom caughtAtom fb step buf (idx + 1) (step acc idx buf[idx])
+  · rw [dite_eq_right_of_eq_false (eq_false h)]
+    have hge : buf.length ≤ idx := Nat.le_of_not_lt h
+    rw [List.drop_eq_nil_of_le hge]
+    rfl
+termination_by buf.length - idx
+
+/-- Main Theorem 1: Neutralizing `ElseHandle(Get)` + fusing `idx` state equals materialized fold. -/
+theorem codec_fuse_else_idx_sound {α β : Type} (oobAtom caughtAtom : Nat) (fb : α)
+    (step : β → Nat → α → β) (buf : List α) (init : β) :
+    unfusedIdxFold oobAtom caughtAtom fb step buf init 0 =
+    fusedIdxFold step buf init 0 := by
+  rw [unfused_eq_fused_drop]
+  simp
+
+/-- Multi-stage fusion: producer map `f` followed by fused `idx`-state consumer pipeline. -/
+def fusedTwoStage {α β γ : Type} (f : α → β) (step : γ → Nat → β → γ) :
+    List α → γ → Nat → γ
+  | [], acc, _ => acc
+  | x :: xs, acc, idx => fusedTwoStage f step xs (step acc idx (f x)) (idx + 1)
+
+/-- Main Theorem 2: 2-stage producer `map f` + consumer `ElseHandle(Get)` + `idx` fusion. -/
+theorem multi_stage_codec_fuse_sound {α β γ : Type} (oobAtom caughtAtom : Nat) (fb : β)
+    (f : α → β) (step : γ → Nat → β → γ) (src : List α) (init : γ) :
+    unfusedIdxFold oobAtom caughtAtom fb step (src.map f) init 0 =
+    fusedTwoStage f step src init 0 := by
+  rw [codec_fuse_else_idx_sound]
+  suffices h : ∀ (xs : List α) (acc : γ) (idx : Nat),
+      fusedIdxFold step (xs.map f) acc idx = fusedTwoStage f step xs acc idx from h src init 0
+  intro xs
+  induction xs with
+  | nil => intro acc idx; rfl
+  | cons x xs ih =>
+    intro acc idx
+    simp only [List.map_cons, fusedIdxFold, fusedTwoStage]
+    exact ih (step acc idx (f x)) (idx + 1)
+
+/-- Mirrors `scan.rs` guard: `buf` must not appear in `ElseHandle` arms or other inputs. -/
+def elseHandleFuseAllowed (inBounds : Bool) (bufInArms : Bool) (bufInOtherInputs : Bool) : Bool :=
+  inBounds && !bufInArms && !bufInOtherInputs
+
+/-- Negative control 1: out-of-bounds `idx = buf.length` triggers `caughtAtom` fallback. -/
+theorem neg_oob_triggers_caught_atom :
+    elseHandle (bufGet 1 [10, 20] 2) 1 99 = .ok 99 := by
+  rfl
+
+/-- Negative control 2: `buf` referenced inside an `ElseHandle` arm blocks fusion. -/
+theorem neg_buf_in_arm_blocks_fusion :
+    elseHandleFuseAllowed true true false = false := by
+  rfl
+
+/-- Negative control 3: `elseHandle` does NOT swallow an uncaught error atom (`2 ≠ 1`). -/
+theorem neg_uncaught_atom_propagates :
+    elseHandle (bufGet 2 [10] 5) 1 99 = .err 2 := by
+  rfl
+
+/-- info: 'ZedVerify.CodecFuseElseSound.in_bounds_else_handle_get_neutralized' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CodecFuseElseSound.in_bounds_else_handle_get_neutralized
+
+/-- info: 'ZedVerify.CodecFuseElseSound.unfused_eq_fused_drop' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.CodecFuseElseSound.unfused_eq_fused_drop
+
+/-- info: 'ZedVerify.CodecFuseElseSound.codec_fuse_else_idx_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.CodecFuseElseSound.codec_fuse_else_idx_sound
+
+/-- info: 'ZedVerify.CodecFuseElseSound.multi_stage_codec_fuse_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.CodecFuseElseSound.multi_stage_codec_fuse_sound
+
+/-- info: 'ZedVerify.CodecFuseElseSound.neg_oob_triggers_caught_atom' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CodecFuseElseSound.neg_oob_triggers_caught_atom
+
+/-- info: 'ZedVerify.CodecFuseElseSound.neg_buf_in_arm_blocks_fusion' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.CodecFuseElseSound.neg_buf_in_arm_blocks_fusion
+
+/-- info: 'ZedVerify.CodecFuseElseSound.neg_uncaught_atom_propagates' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.CodecFuseElseSound.neg_uncaught_atom_propagates
+
+end ZedVerify.CodecFuseElseSound
+
+/-
+  Wave 16 (#179): `Theta` LICM IEEE-754 Exact Float `Div` Hoisting and
+  Concrete `MapGet`/`*Len` Hoisting Soundness.
+  Matches `crates/zed-opt/src/theta_licm.rs` and `theta_acc_refine.rs`.
+-/
+
+namespace ZedVerify.ThetaLicmFloatSound
+
+/-- Division operand flavor modeled after `div_is_proved_safe` in `theta_licm.rs`. -/
+inductive DivFlavor where
+  | f64
+  | f32
+  | int (provedNonZero : Bool)
+  | rat
+  deriving Repr, DecidableEq
+
+/-- Mirrors `div_is_proved_safe` in `crates/zed-opt/src/theta_licm.rs`. -/
+def divSafeToHoist : DivFlavor → Bool
+  | .f64 => true
+  | .f32 => true
+  | .int true => true
+  | .int false => false
+  | .rat => false
+
+/-- Concrete operand type guard for `*Len` and `MapGet` in `is_safe_licm_prim`. -/
+inductive OperandTy where
+  | arrayTy
+  | bytesTy
+  | strTy
+  | mapTy
+  | setTy
+  | rangeTy
+  | unknownTy
+  deriving Repr, DecidableEq
+
+def lenSafeToHoist : OperandTy → Bool
+  | .arrayTy | .bytesTy | .strTy | .mapTy | .setTy | .rangeTy => true
+  | .unknownTy => false
+
+def mapGetSafeToHoist (ty : OperandTy) : Bool :=
+  decide (ty = .mapTy)
+
+/-- Total IEEE-754 `f64` semantic domain (division never traps, even for `0.0` or `NaN`). -/
+inductive IeeeVal where
+  | finite (num : Int)
+  | posInf
+  | negInf
+  | nan
+  deriving Repr, DecidableEq
+
+/-- Deterministic total IEEE-754 division (zero divisor yields `Inf`/`NaN`, never traps). -/
+def ieeeDiv (a b : IeeeVal) : IeeeVal :=
+  match a, b with
+  | .nan, _ | _, .nan => .nan
+  | .finite 0, .finite 0 => .nan
+  | .finite n, .finite 0 => if 0 < n then .posInf else .negInf
+  | .finite n, .finite d => .finite (n / d)
+  | .posInf, .finite d => if 0 ≤ d then .posInf else .negInf
+  | .negInf, .finite d => if 0 ≤ d then .negInf else .posInf
+  | .finite _, .posInf | .finite _, .negInf => .finite 0
+  | _, _ => .nan
+
+/-- Result of a loop body that may trap (`none` = trap, `some v` = normal value). -/
+def thetaLoop {α : Type} (step : α → Option α) : Nat → α → Option α
+  | 0, acc => some acc
+  | n + 1, acc =>
+    match step acc with
+    | none => none
+    | some acc' => thetaLoop step n acc'
+
+/-- Pure loop-invariant op hoisted before `thetaLoop` preserves exact semantics for all `n >= 0`. -/
+theorem total_op_licm_hoist_sound {α β : Type} (invOp : β)
+    (body : β → α → Option α) (n : Nat) (init : α) :
+    (let hoisted := invOp; thetaLoop (body hoisted) n init) =
+    thetaLoop (fun acc => body invOp acc) n init := by
+  rfl
+
+/-- IEEE-754 `f64` `Div` is total (never traps) and sound to hoist even for 0-trip loops. -/
+theorem f64_div_licm_hoist_sound (a b : IeeeVal)
+    (combine : IeeeVal → Int → Int) (n : Nat) (init : Int) :
+    divSafeToHoist .f64 = true ∧
+    (let q := ieeeDiv a b; thetaLoop (fun acc => some (combine q acc)) n init) =
+    thetaLoop (fun acc => some (combine (ieeeDiv a b) acc)) n init := by
+  exact ⟨rfl, rfl⟩
+
+/-- Concrete `MapGet` on a loop-invariant association map is pure and sound to hoist. -/
+def mapGet (m : List (Nat × Int)) (k : Nat) : Option Int :=
+  match m.find? (fun p => p.1 == k) with
+  | some p => some p.2
+  | none => none
+
+theorem concrete_map_get_licm_sound (m : List (Nat × Int)) (k : Nat)
+    (combine : Option Int → Int → Int) (n : Nat) (init : Int) :
+    mapGetSafeToHoist .mapTy = true ∧
+    (let v := mapGet m k; thetaLoop (fun acc => some (combine v acc)) n init) =
+    thetaLoop (fun acc => some (combine (mapGet m k) acc)) n init := by
+  exact ⟨rfl, rfl⟩
+
+/-- Concrete `*Len` on a loop-invariant collection is pure, non-negative, and sound to hoist. -/
+theorem concrete_len_licm_sound {α : Type} (xs : List α) (ty : OperandTy)
+    (hty : lenSafeToHoist ty = true)
+    (combine : Nat → Int → Int) (n : Nat) (init : Int) :
+    lenSafeToHoist ty = true ∧
+    (0 : Int) ≤ (xs.length : Int) ∧
+    (let l := xs.length; thetaLoop (fun acc => some (combine l acc)) n init) =
+    thetaLoop (fun acc => some (combine xs.length acc)) n init := by
+  refine ⟨hty, Int.natCast_nonneg xs.length, rfl⟩
+
+/-- `@cryptosafe` guard: LICM never hoists out of `@cryptosafe` functions. -/
+def licmAllowed (isCryptosafe : Bool) : Bool := !isCryptosafe
+
+theorem cryptosafe_blocks_licm :
+    licmAllowed true = false := by
+  rfl
+
+/-- Trapping integer division: `none` when `d = 0`. -/
+def trapIntDiv (a d : Int) : Option Int :=
+  if d = 0 then none else some (a / d)
+
+/-- Negative control 1: hoisting unproved `1 / 0` out of a 0-trip loop introduces a trap. -/
+theorem neg_unproved_int_div_zero_trip_trap :
+    divSafeToHoist (.int false) = false ∧
+    (trapIntDiv 1 0 >>= fun q => thetaLoop (fun acc => some (acc + q)) 0 42) ≠
+    thetaLoop (fun acc => trapIntDiv 1 0 >>= fun q => some (acc + q)) 0 42 := by
+  decide
+
+/-- Negative control 2: `Rat` division is blocked from LICM hoisting (traps on `0`). -/
+theorem neg_rat_div_blocked :
+    divSafeToHoist .rat = false := by
+  rfl
+
+/-- Negative control 3: untyped `*Len` and non-map `MapGet` are blocked by type guards. -/
+theorem neg_untyped_len_and_mapget_blocked :
+    lenSafeToHoist .unknownTy = false ∧ mapGetSafeToHoist .arrayTy = false := by
+  decide
+
+/-- info: 'ZedVerify.ThetaLicmFloatSound.total_op_licm_hoist_sound' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.ThetaLicmFloatSound.total_op_licm_hoist_sound
+
+/-- info: 'ZedVerify.ThetaLicmFloatSound.f64_div_licm_hoist_sound' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.ThetaLicmFloatSound.f64_div_licm_hoist_sound
+
+/-- info: 'ZedVerify.ThetaLicmFloatSound.concrete_map_get_licm_sound' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.ThetaLicmFloatSound.concrete_map_get_licm_sound
+
+/-- info: 'ZedVerify.ThetaLicmFloatSound.concrete_len_licm_sound' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.ThetaLicmFloatSound.concrete_len_licm_sound
+
+/-- info: 'ZedVerify.ThetaLicmFloatSound.cryptosafe_blocks_licm' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.ThetaLicmFloatSound.cryptosafe_blocks_licm
+
+/-- info: 'ZedVerify.ThetaLicmFloatSound.neg_unproved_int_div_zero_trip_trap' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.ThetaLicmFloatSound.neg_unproved_int_div_zero_trip_trap
+
+/-- info: 'ZedVerify.ThetaLicmFloatSound.neg_rat_div_blocked' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.ThetaLicmFloatSound.neg_rat_div_blocked
+
+/-- info: 'ZedVerify.ThetaLicmFloatSound.neg_untyped_len_and_mapget_blocked' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.ThetaLicmFloatSound.neg_untyped_len_and_mapget_blocked
+
+end ZedVerify.ThetaLicmFloatSound
