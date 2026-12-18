@@ -32,7 +32,8 @@ pub struct HoistDirective {
     pub kind: HoistKind,
 }
 
-/// Self-contained hoisting plan and safety side-tables consumed by [`crate::hoist::hoist_invariant_subgraphs`].
+/// Self-contained hoisting plan and safety side-tables consumed by
+/// [`crate::hoist::hoist_invariant_subgraphs`].
 #[derive(Clone, Debug, Default)]
 pub struct HoistPlan {
     /// Ordered list of candidate nodes to hoist (duplicates fail closed on the second entry).
@@ -68,7 +69,8 @@ pub enum HoistRefusalReason {
     FallibleInZeroTripLoop,
     /// At least one input depends on a loop-varying parameter or unhoisted inner value.
     LoopVariantDependency,
-    /// Structural control/meta node (`Theta`, `Gamma`, `Return`, `LoadParam`, `Lambda`, `Apply`) cannot be hoisted.
+    /// Structural control/meta node (`Theta`, `Gamma`, `Return`, `LoadParam`, `Lambda`, `Apply`)
+    /// cannot be hoisted.
     UnsupportedNodeKind,
 }
 

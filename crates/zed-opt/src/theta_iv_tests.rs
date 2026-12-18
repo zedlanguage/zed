@@ -9,236 +9,217 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, DomainSummary, EdgeFact, ElseArm, FuncId, IdSpan, IntInterval, ModuleBuilder, Node,
-    NodeId, NodeKind, ParBoolOp, ParamSpec, PrimOp, Purity, RegionKind, ValueId, ValueOrigin,
-    ZirModule, ZirType, validate_module,
+    ConstVal, DomainSummary, EdgeFact, ElseArm, FuncId, IntInterval, ModuleBuilder, ParamSpec,
+    PrimOp as P, Purity, RegionId, RegionKind,
+    RegionKind::{GammaBranch as GB, ThetaBody as TB},
+    ValueId, ZirModule, ZirType, validate_module,
 };
 
 use crate::theta_iv_eval::{
-    I64_MAX_128, I64_MIN_128, eval_prim_interval, extract_asc_step, find_upper_bound, fits_i64,
-    is_nonneg_shrinking, update_bound,
+    I64_MAX_128, I64_MIN_128, MAX_CONTIG_COLL_LEN, MAX_RUNTIME_COLL_LEN, eval_cmp_bool,
+    eval_prim_interval, eval_static_bool_with, extract_asc_step, extract_desc_step,
+    find_upper_bound, fits_i64, is_nonneg_shrinking, update_bound,
 };
 use crate::theta_iv_refine::refine_theta_iv_domains;
-use crate::wave_o8_util::{
-    alloc_value, compute_region_preorder_and_crypto, push_value_pool, rewrite_uses_in_region_tree,
-    value_used_in_region_tree,
-};
+use crate::wave_o8_util::domain_i128_bounds_of as bd;
 
-type Res = Result<(), Box<dyn Error>>;
-
+type Res<T = ()> = Result<T, Box<dyn Error>>;
+fn bc(b: &mut ModuleBuilder, r: RegionId, v: bool) -> Res<ValueId> {
+    Ok(b.emit_const(r, ConstVal::Bool(v), fb(), sp())?.1)
+}
 fn sp() -> Span {
     Span::synthetic()
 }
-fn f_int() -> EdgeFact {
+fn fi() -> EdgeFact {
     EdgeFact::typed(ZirType::Int)
 }
-fn f_bool() -> EdgeFact {
+fn fb() -> EdgeFact {
     EdgeFact::typed(ZirType::Bool)
 }
 fn p(fact: EdgeFact) -> ParamSpec {
     ParamSpec { name: None, fact }
 }
 fn dom_iv(lo: i128, hi: i128) -> EdgeFact {
-    let mut f = f_int();
-    f.domain = Some(DomainSummary::from_interval(IntInterval::closed(
+    fi().with_domain(DomainSummary::from_interval(IntInterval::closed(
         Int::from(lo),
         Int::from(hi),
-    )));
-    f
+    )))
+}
+fn reg(b: &mut ModuleBuilder, k: RegionKind, fs: &[EdgeFact]) -> Res<(RegionId, Vec<ValueId>)> {
+    let ps: Vec<_> = fs.iter().cloned().map(p).collect();
+    Ok(b.create_region(k, &ps)?)
+}
+fn ic(b: &mut ModuleBuilder, r: RegionId, k: i64) -> Res<ValueId> {
+    Ok(b.emit_const(r, ConstVal::Int(Int::from(k)), fi(), sp())?.1)
+}
+fn op(b: &mut ModuleBuilder, r: RegionId, o: P, ins: &[ValueId], f: EdgeFact) -> Res<ValueId> {
+    Ok(b.emit_prim(r, o, ins, f, sp())?.1)
 }
 
 #[test]
-fn theta_iv_eval_bounds_and_unary_mask_intervals() {
-    let mut b: Vec<Option<(i128, i128)>> = vec![
+fn theta_iv_eval_intervals_and_cmp_bool_exhaustive() {
+    let mut b = vec![
         Some((0, 10)),
         Some((2, 5)),
         Some((-5, -2)),
         Some((-3, 4)),
         Some((I64_MIN_128, 0)),
         None,
-    ];
-    let v = ValueId;
-
-    assert!(fits_i64(I64_MIN_128, I64_MAX_128));
-    assert!(!fits_i64(5, 3));
-    assert!(!fits_i64(I64_MIN_128 - 1, 0));
-    assert!(!fits_i64(0, I64_MAX_128 + 1));
-
-    assert!(!update_bound(&mut b, v(5), (0, I64_MAX_128 + 1)));
-    assert!(update_bound(&mut b, v(5), (0, 20)));
-    assert!(!update_bound(&mut b, v(5), (0, 20)));
-    assert!(!update_bound(&mut b, v(5), (25, 30)));
-    assert!(update_bound(&mut b, v(5), (2, 15)));
-    assert_eq!(b[5], Some((2, 15)));
-
-    for op in [
-        PrimOp::ArrayLen,
-        PrimOp::BytesLen,
-        PrimOp::StrLen,
-        PrimOp::StrByteLen,
-        PrimOp::MapLen,
-        PrimOp::SetLen,
-        PrimOp::RangeLen,
-    ] {
-        assert_eq!(eval_prim_interval(op, &[v(0)], &b), Some((0, I64_MAX_128)));
-    }
-    assert_eq!(
-        eval_prim_interval(PrimOp::BitAnd, &[v(0), v(1)], &b),
-        Some((0, 5))
-    );
-    assert_eq!(
-        eval_prim_interval(PrimOp::BitAnd, &[v(0), v(2)], &b),
-        Some((0, 10))
-    );
-    assert_eq!(
-        eval_prim_interval(PrimOp::BitAnd, &[v(2), v(1)], &b),
-        Some((0, 5))
-    );
-    assert_eq!(eval_prim_interval(PrimOp::BitAnd, &[v(2), v(3)], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::BitAnd, &[v(0)], &b), None);
-
-    assert_eq!(
-        eval_prim_interval(PrimOp::Mod, &[v(0), v(1)], &b),
-        Some((0, 4))
-    );
-    assert_eq!(eval_prim_interval(PrimOp::Mod, &[v(0), v(0)], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::Mod, &[v(0)], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::Neg, &[v(1)], &b), Some((-5, -2)));
-    assert_eq!(eval_prim_interval(PrimOp::Neg, &[v(4)], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::Neg, &[], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::Abs, &[v(1)], &b), Some((2, 5)));
-    assert_eq!(eval_prim_interval(PrimOp::Abs, &[v(2)], &b), Some((2, 5)));
-    assert_eq!(eval_prim_interval(PrimOp::Abs, &[v(3)], &b), Some((0, 4)));
-    assert_eq!(eval_prim_interval(PrimOp::Abs, &[v(4)], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::Abs, &[], &b), None);
-}
-
-#[test]
-fn theta_iv_eval_binary_intervals_exhaustive() {
-    let b: Vec<Option<(i128, i128)>> = vec![
-        Some((0, 10)),
-        Some((2, 5)),
-        Some((-5, -2)),
-        Some((-3, 4)),
         Some((0, 0)),
         Some((0, I64_MAX_128)),
         Some((I64_MAX_128 - 2, I64_MAX_128)),
-        None,
         Some((0, 63)),
     ];
     let v = ValueId;
-    assert_eq!(
-        eval_prim_interval(PrimOp::Add, &[v(0), v(1)], &b),
-        Some((2, 15))
-    );
-    assert_eq!(eval_prim_interval(PrimOp::Add, &[v(6), v(1)], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::Add, &[v(0), v(7)], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::Add, &[v(0)], &b), None);
-    assert_eq!(
-        eval_prim_interval(PrimOp::Sub, &[v(0), v(1)], &b),
-        Some((-5, 8))
-    );
-    assert_eq!(
-        eval_prim_interval(PrimOp::Mul, &[v(3), v(2)], &b),
-        Some((-20, 15))
-    );
-    assert_eq!(
-        eval_prim_interval(PrimOp::Div, &[v(0), v(1)], &b),
-        Some((0, 5))
-    );
-    assert_eq!(eval_prim_interval(PrimOp::Div, &[v(2), v(1)], &b), None);
-    assert_eq!(
-        eval_prim_interval(PrimOp::Shr, &[v(3), v(1)], &b),
-        Some((-1, 1))
-    );
-    assert_eq!(eval_prim_interval(PrimOp::Shr, &[v(3), v(8)], &b), None);
-    assert_eq!(
-        eval_prim_interval(PrimOp::Shl, &[v(0), v(1)], &b),
-        Some((0, 320))
-    );
-    assert_eq!(eval_prim_interval(PrimOp::Shl, &[v(2), v(1)], &b), None);
-    assert_eq!(
-        eval_prim_interval(PrimOp::BitOr, &[v(4), v(4)], &b),
-        Some((0, 0))
-    );
-    assert_eq!(
-        eval_prim_interval(PrimOp::BitXor, &[v(0), v(1)], &b),
-        Some((0, 15))
-    );
-    assert_eq!(eval_prim_interval(PrimOp::BitOr, &[v(5), v(1)], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::BitXor, &[v(2), v(1)], &b), None);
-    assert_eq!(eval_prim_interval(PrimOp::Pow, &[v(0), v(1)], &b), None);
+    assert!(fits_i64(I64_MIN_128, I64_MAX_128) && !fits_i64(5, 3));
+    assert!(!fits_i64(I64_MIN_128 - 1, 0) && !fits_i64(0, I64_MAX_128 + 1));
+    assert!(!update_bound(&mut b, v(5), (0, I64_MAX_128 + 1)));
+    assert!(update_bound(&mut b, v(5), (0, 20)) && !update_bound(&mut b, v(5), (0, 20)));
+    assert!(!update_bound(&mut b, v(5), (25, 30)) && update_bound(&mut b, v(5), (2, 15)));
+    assert_eq!(b[5], Some((2, 15)));
+    b[5] = None;
+    let chk = |o, args: &[ValueId], exp| assert_eq!(eval_prim_interval(o, args, &b), exp);
+    for o in [P::BytesLen, P::MapLen, P::SetLen] {
+        chk(o, &[v(0)], Some((0, MAX_CONTIG_COLL_LEN)));
+    }
+    for o in [P::ArrayLen, P::StrLen, P::StrByteLen] {
+        chk(o, &[v(0)], Some((0, MAX_RUNTIME_COLL_LEN)));
+    }
+    chk(P::RangeLen, &[v(0)], Some((0, I64_MAX_128)));
+    for o in [P::BytesGet, P::StrByteAt] {
+        chk(o, &[v(0), v(0)], Some((0, 255)));
+    }
+    for (o, a, e) in [
+        (P::BitAnd, &[v(0), v(1)][..], Some((0, 5))),
+        (P::BitAnd, &[v(0), v(2)], Some((0, 10))),
+        (P::BitAnd, &[v(2), v(1)], Some((0, 5))),
+        (P::BitAnd, &[v(2), v(3)], None),
+        (P::Mod, &[v(0), v(1)], Some((0, 4))),
+        (P::Mod, &[v(2), v(1)], Some((0, 4))),
+        (P::Mod, &[v(0), v(0)], None),
+        (P::Neg, &[v(1)], Some((-5, -2))),
+        (P::Neg, &[v(4)], None),
+        (P::Abs, &[v(1)], Some((2, 5))),
+        (P::Abs, &[v(2)], Some((2, 5))),
+        (P::Abs, &[v(3)], Some((0, 4))),
+        (P::Abs, &[v(4)], None),
+        (P::Add, &[v(0), v(1)], Some((2, 15))),
+        (P::Add, &[v(8), v(1)], None),
+        (P::Add, &[v(0), v(5)], None),
+    ] {
+        chk(o, a, e);
+    }
+    chk(P::Sub, &[v(0), v(1)], Some((-5, 8)));
+    chk(P::Mul, &[v(3), v(2)], Some((-20, 15)));
+    chk(P::Div, &[v(0), v(1)], Some((0, 5)));
+    chk(P::Div, &[v(2), v(1)], Some((-3, -1)));
+    chk(P::Shr, &[v(3), v(1)], Some((-1, 1)));
+    chk(P::Shr, &[v(3), v(9)], None);
+    chk(P::Shl, &[v(0), v(1)], Some((0, 320)));
+    chk(P::Shl, &[v(2), v(1)], None);
+    chk(P::BitOr, &[v(6), v(6)], Some((0, 0)));
+    chk(P::BitXor, &[v(0), v(1)], Some((0, 15)));
+    chk(P::BitOr, &[v(7), v(1)], None);
+    chk(P::BitXor, &[v(2), v(1)], None);
+    chk(P::Pow, &[v(0), v(1)], None);
+    assert_eq!(eval_cmp_bool(P::Lt, (0, 2), (3, 5)), Some(true));
+    assert_eq!(eval_cmp_bool(P::Lt, (5, 7), (2, 5)), Some(false));
+    assert_eq!(eval_cmp_bool(P::Lt, (0, 5), (3, 7)), None);
+    assert_eq!(eval_cmp_bool(P::Le, (0, 3), (3, 5)), Some(true));
+    assert_eq!(eval_cmp_bool(P::Gt, (6, 9), (2, 5)), Some(true));
+    assert_eq!(eval_cmp_bool(P::Ge, (5, 9), (2, 5)), Some(true));
+    assert_eq!(eval_cmp_bool(P::Eq, (4, 4), (4, 4)), Some(true));
+    assert_eq!(eval_cmp_bool(P::Eq, (0, 2), (3, 5)), Some(false));
+    assert_eq!(eval_cmp_bool(P::Ne, (0, 2), (3, 5)), Some(true));
+    assert_eq!(eval_cmp_bool(P::Ne, (4, 4), (4, 4)), Some(false));
+    assert_eq!(eval_cmp_bool(P::Add, (1, 1), (1, 1)), None);
 }
 
 #[test]
 fn theta_iv_eval_step_upper_bound_and_shrinking_matchers() -> Res {
-    let mut it = Interner::new();
-    let mut mb = ModuleBuilder::new();
-    let (_, r, ps) = mb.begin_function(
-        it.intern("matchers"),
-        &[p(f_int()), p(f_int()), p(f_bool())],
-        true,
-        sp(),
-    )?;
+    let (mut it, mut b) = (Interner::new(), ModuleBuilder::new());
+    let (_, r, ps) = b.begin_function(it.intern("m"), &[p(fi()), p(fi()), p(fb())], true, sp())?;
     let (pv, other, bparam) = (ps[0], ps[1], ps[2]);
-    let (_, c1) = mb.emit_const(r, ConstVal::Int(Int::from(1)), f_int(), sp())?;
-    let (_, c10) = mb.emit_const(r, ConstVal::Int(Int::from(10)), f_int(), sp())?;
-    let (_, c0) = mb.emit_const(r, ConstVal::Int(Int::from(0)), f_int(), sp())?;
-    let (_, cneg) = mb.emit_const(r, ConstVal::Int(Int::from(-1)), f_int(), sp())?;
-    let (_, ctrue) = mb.emit_const(r, ConstVal::Bool(true), f_bool(), sp())?;
-
-    let (_, add_lr) = mb.emit_prim(r, PrimOp::Add, &[pv, c1], f_int(), sp())?;
-    let (_, add_rl) = mb.emit_prim(r, PrimOp::Add, &[c1, pv], f_int(), sp())?;
-    let (_, add_no) = mb.emit_prim(r, PrimOp::Add, &[other, other], f_int(), sp())?;
-    let (_, mul_v) = mb.emit_prim(r, PrimOp::Mul, &[pv, c1], f_int(), sp())?;
-
-    let (_, c_lt_n) = mb.emit_prim(r, PrimOp::Lt, &[add_lr, c10], f_bool(), sp())?;
-    let (_, c_le_p) = mb.emit_prim(r, PrimOp::Le, &[pv, c10], f_bool(), sp())?;
-    let (_, c_gt_n) = mb.emit_prim(r, PrimOp::Gt, &[c10, add_lr], f_bool(), sp())?;
-    let (_, c_ge_p) = mb.emit_prim(r, PrimOp::Ge, &[c10, pv], f_bool(), sp())?;
-    let (_, c_eq) = mb.emit_prim(r, PrimOp::Eq, &[add_lr, c10], f_bool(), sp())?;
-    let (_, c_not) = mb.emit_prim(r, PrimOp::Not, &[c_eq], f_bool(), sp())?;
-    let (_, c_unk) = mb.emit_prim(r, PrimOp::Lt, &[other, other], f_bool(), sp())?;
-    let (_, a1) = mb.emit_prim(r, PrimOp::And, &[c_lt_n, c_le_p], f_bool(), sp())?;
-    let (_, a2) = mb.emit_prim(r, PrimOp::And, &[a1, bparam], f_bool(), sp())?;
-    let (_, a3) = mb.emit_prim(r, PrimOp::And, &[a2, ctrue], f_bool(), sp())?;
+    let (c1, c10, c0, cneg) = (
+        ic(&mut b, r, 1)?,
+        ic(&mut b, r, 10)?,
+        ic(&mut b, r, 0)?,
+        ic(&mut b, r, -1)?,
+    );
+    let (_, ctrue) = b.emit_const(r, ConstVal::Bool(true), fb(), sp())?;
+    let (_, cfalse) = b.emit_const(r, ConstVal::Bool(false), fb(), sp())?;
+    let (_, lp_pv) = b.emit_load_param(r, 0, fi(), sp())?;
+    let add_lr = op(&mut b, r, P::Add, &[lp_pv, c1], fi())?;
+    let add_rl = op(&mut b, r, P::Add, &[c1, pv], fi())?;
+    let add_sub = op(&mut b, r, P::Sub, &[add_lr, cneg], fi())?;
+    let add_no = op(&mut b, r, P::Add, &[other, other], fi())?;
+    let mul_v = op(&mut b, r, P::Mul, &[pv, c1], fi())?;
+    let c_lt_n = op(&mut b, r, P::Lt, &[add_lr, c10], fb())?;
+    let c_le_p = op(&mut b, r, P::Le, &[pv, c10], fb())?;
+    let c_gt_n = op(&mut b, r, P::Gt, &[c10, add_lr], fb())?;
+    let c_ge_p = op(&mut b, r, P::Ge, &[c10, pv], fb())?;
+    let c_eq = op(&mut b, r, P::Eq, &[add_lr, c10], fb())?;
+    let c_not = op(&mut b, r, P::Not, &[c_eq], fb())?;
+    let c_ge_brk = op(&mut b, r, P::Ge, &[add_lr, c10], fb())?;
+    let c_or_brk = op(&mut b, r, P::Or, &[c_ge_brk, bparam], fb())?;
+    let c_dm = op(&mut b, r, P::Not, &[c_or_brk], fb())?;
+    let c_unk = op(&mut b, r, P::Lt, &[other, other], fb())?;
+    let a1 = op(&mut b, r, P::And, &[c_lt_n, c_le_p], fb())?;
+    let a2 = op(&mut b, r, P::And, &[a1, bparam], fb())?;
+    let a3 = op(&mut b, r, P::And, &[a2, ctrue], fb())?;
+    let (gf, _) = reg(&mut b, GB, &[])?;
+    b.set_region_results(gf, &[cfalse])?;
+    let (gt, _) = reg(&mut b, GB, &[])?;
+    b.set_region_results(gt, &[c_le_p])?;
+    let (_, g_and) = b.emit_gamma(r, c_lt_n, &[], &[gf, gt], &[fb()], sp())?;
     let mut deep = c_eq;
     for _ in 0..35 {
-        deep = mb
-            .emit_prim(r, PrimOp::And, &[deep, ctrue], f_bool(), sp())?
-            .1;
+        deep = op(&mut b, r, P::And, &[deep, ctrue], fb())?;
     }
-
-    let (_, n_shr) = mb.emit_prim(r, PrimOp::Shr, &[pv, c1], f_int(), sp())?;
-    let (_, n_div) = mb.emit_prim(r, PrimOp::Div, &[pv, c10], f_int(), sp())?;
-    let (_, n_sub) = mb.emit_prim(r, PrimOp::Sub, &[pv, c1], f_int(), sp())?;
-    let (_, n_sub_bad) = mb.emit_prim(r, PrimOp::Sub, &[other, c1], f_int(), sp())?;
-    let (_, n_neg) = mb.emit_prim(r, PrimOp::Neg, &[pv], f_int(), sp())?;
-    let (_, g_gt) = mb.emit_prim(r, PrimOp::Gt, &[n_sub, c0], f_bool(), sp())?;
-    let (_, g_ge_neg) = mb.emit_prim(r, PrimOp::Ge, &[n_sub, cneg], f_bool(), sp())?;
-    let (_, g_lt) = mb.emit_prim(r, PrimOp::Lt, &[c0, n_sub], f_bool(), sp())?;
-    let (_, g_le) = mb.emit_prim(r, PrimOp::Le, &[c0, n_sub], f_bool(), sp())?;
-    let (_, g_eq) = mb.emit_prim(r, PrimOp::Eq, &[n_sub, c0], f_bool(), sp())?;
-    mb.set_region_results(r, &[add_lr])?;
-
-    let m = mb.finish();
+    let n_shr = op(&mut b, r, P::Shr, &[pv, c1], fi())?;
+    let n_div = op(&mut b, r, P::Div, &[pv, c10], fi())?;
+    let n_sub = op(&mut b, r, P::Sub, &[pv, c1], fi())?;
+    let n_sub_bad = op(&mut b, r, P::Sub, &[other, c1], fi())?;
+    let n_neg = op(&mut b, r, P::Neg, &[pv], fi())?;
+    let g_gt = op(&mut b, r, P::Gt, &[n_sub, c0], fb())?;
+    let g_ge_neg = op(&mut b, r, P::Ge, &[n_sub, cneg], fb())?;
+    let g_lt = op(&mut b, r, P::Lt, &[c0, n_sub], fb())?;
+    let g_le = op(&mut b, r, P::Le, &[c0, n_sub], fb())?;
+    let g_eq = op(&mut b, r, P::Eq, &[n_sub, c0], fb())?;
+    let s_lt = op(&mut b, r, P::Lt, &[c1, c10], fb())?;
+    let s_not = op(&mut b, r, P::Not, &[s_lt], fb())?;
+    let s_or = op(&mut b, r, P::Or, &[s_lt, bparam], fb())?;
+    let s_and = op(&mut b, r, P::And, &[s_not, bparam], fb())?;
+    b.set_region_results(r, &[add_lr])?;
+    let m = b.finish();
     let mut bds = vec![None; m.values.len()];
     for (vid, val) in [(c1, 1), (c10, 10), (c0, 0), (cneg, -1)] {
         bds[vid.0 as usize] = Some((val, val));
     }
     assert_eq!(extract_asc_step(&m, pv, add_lr, &bds), Some((1, 1)));
     assert_eq!(extract_asc_step(&m, pv, add_rl, &bds), Some((1, 1)));
+    assert_eq!(extract_asc_step(&m, pv, add_sub, &bds), Some((2, 2)));
+    assert_eq!(extract_desc_step(&m, pv, n_sub, &bds), Some((1, 1)));
     for bad in [add_no, mul_v, pv] {
         assert_eq!(extract_asc_step(&m, pv, bad, &bds), None);
     }
-    assert_eq!(find_upper_bound(&m, a3, pv, add_lr, 1, &bds), Some(9));
-    assert_eq!(find_upper_bound(&m, c_gt_n, pv, add_lr, 1, &bds), Some(9));
+    for cond_ok in [a3, c_gt_n, c_dm, g_and[0]] {
+        assert_eq!(find_upper_bound(&m, cond_ok, pv, add_lr, 1, &bds), Some(9));
+    }
     assert_eq!(find_upper_bound(&m, c_ge_p, pv, add_lr, 1, &bds), Some(11));
     for none_c in [c_not, c_unk, deep] {
         assert_eq!(find_upper_bound(&m, none_c, pv, add_lr, 1, &bds), None);
     }
-    assert!(is_nonneg_shrinking(&m, pv, n_shr, None, &bds));
-    assert!(is_nonneg_shrinking(&m, pv, n_div, None, &bds));
+    for (v, e) in [(ctrue, true), (s_or, true), (s_and, false)] {
+        assert_eq!(
+            eval_static_bool_with(&m, v, &|u| bds[u.index()], 0),
+            Some(e)
+        );
+    }
+    assert!(
+        is_nonneg_shrinking(&m, pv, n_shr, None, &bds)
+            && is_nonneg_shrinking(&m, pv, n_div, None, &bds)
+    );
     for c in [g_gt, g_lt, g_le] {
         assert!(is_nonneg_shrinking(&m, pv, n_sub, Some(c), &bds));
     }
@@ -251,92 +232,101 @@ fn theta_iv_eval_step_upper_bound_and_shrinking_matchers() -> Res {
     Ok(())
 }
 
-fn add_crypto_skip_fn(b: &mut ModuleBuilder, it: &mut Interner) -> Result<ValueId, Box<dyn Error>> {
-    let (cfid, croot, cpv) =
-        b.begin_function(it.intern("crypto_skip"), &[p(dom_iv(0, 5))], false, sp())?;
-    b.record_cryptosafe(cfid);
-    let (ctb, ctp) = b.create_region(RegionKind::ThetaBody, &[p(f_int())])?;
-    let (_, cf) = b.emit_const(ctb, ConstVal::Bool(false), f_bool(), sp())?;
-    b.set_region_results(ctb, &[cf, ctp[0]])?;
-    let (_, cto) = b.emit_theta(croot, ctb, &[cpv[0]], &[f_int()], sp())?;
-    b.set_region_results(croot, &[cto[0]])?;
-    Ok(ctp[0])
-}
-
 #[test]
-fn theta_iv_refine_gamma_else_handle_and_crypto_guard() -> Res {
+fn theta_iv_refine_gamma_guard_narrowing_else_handle_and_crypto() -> Res {
     let mut bad = ZirModule::new();
     bad.entry = Some(FuncId(9));
     assert!(refine_theta_iv_domains(&mut bad).is_err());
-
-    let mut it = Interner::new();
+    let (mut it, mut b) = (Interner::new(), ModuleBuilder::new());
     let atom_err = it.intern("err");
-    let mut b = ModuleBuilder::new();
-    let mut fset_fact = f_int();
-    fset_fact.domain = Some(DomainSummary {
+    let fset = fi().with_domain(DomainSummary {
         finite_set: Some(vec![Int::from(4)]),
         ..Default::default()
     });
-    let (fid, root, pv) = b.begin_function(
-        it.intern("iv_ctrl"),
-        &[p(f_bool()), p(f_int()), p(fset_fact), p(dom_iv(0, 8))],
-        true,
-        sp(),
-    )?;
+    let half_nn = fi().with_domain(DomainSummary::from_interval(IntInterval {
+        lo: Some(Int::from(0)),
+        hi: None,
+    }));
+    let f_bs = EdgeFact::typed(ZirType::Bytes);
+    let ps = [
+        p(fb()),
+        p(fi()),
+        p(fset),
+        p(dom_iv(0, 8)),
+        p(half_nn),
+        p(f_bs.clone()),
+    ];
+    let (fid, root, pv) = b.begin_function(it.intern("iv_ctrl"), &ps, true, sp())?;
     b.set_entry(fid);
-    let (_, c0) = b.emit_const(root, ConstVal::Int(Int::from(0)), f_int(), sp())?;
-    let (_, c1) = b.emit_const(root, ConstVal::Int(Int::from(1)), f_int(), sp())?;
-    let (_, c10) = b.emit_const(root, ConstVal::Int(Int::from(10)), f_int(), sp())?;
+    let (c0, c1, c10, c50) = (
+        ic(&mut b, root, 0)?,
+        ic(&mut b, root, 1)?,
+        ic(&mut b, root, 10)?,
+        ic(&mut b, root, 50)?,
+    );
     let _ = b.emit_const(root, ConstVal::Int(Int::from(3)), EdgeFact::unknown(), sp())?;
-    let mut tight = dom_iv(4, 4);
-    tight.purity = Purity::Pure;
-    let _ = b.emit_prim(root, PrimOp::Add, &[pv[2], c0], tight, sp())?;
-
-    let (g0, gp0) = b.create_region(RegionKind::GammaBranch, &[p(f_int()), p(f_int())])?;
-    let (_, g0_v) = b.emit_prim(g0, PrimOp::Add, &[gp0[0], c1], f_int(), sp())?;
-    b.set_region_results(g0, &[g0_v, gp0[1], pv[0]])?;
-    let (g1, gp1) = b.create_region(RegionKind::GammaBranch, &[p(f_int()), p(f_int())])?;
-    let (_, g1_v) = b.emit_prim(g1, PrimOp::Add, &[gp1[0], c10], f_int(), sp())?;
-    b.set_region_results(g1, &[g1_v, c1, pv[0]])?;
-    let (_, go) = b.emit_gamma(
+    let _ = op(
+        &mut b,
         root,
-        pv[0],
-        &[pv[3], pv[1]],
-        &[g0, g1],
-        &[f_int(), f_int(), f_bool()],
-        sp(),
+        P::Add,
+        &[pv[2], c0],
+        dom_iv(4, 4).with_purity(Purity::Pure),
     )?;
-
-    let (eb, ebp) = b.create_region(RegionKind::ElseBody, &[p(f_int())])?;
-    b.set_region_results(eb, &[ebp[0]])?;
-    let h_ps = [p(EdgeFact::unknown()), p(f_int())];
-    let (ea, _) = b.create_region(RegionKind::ElseHandler, &h_ps)?;
-    b.set_region_results(ea, &[c1])?;
-    let (ed, _) = b.create_region(RegionKind::ElseHandler, &h_ps)?;
-    b.set_region_results(ed, &[c10])?;
-    let (_, eo) = b.emit_else_handle(
-        root,
-        eb,
-        &[ElseArm {
-            atom: atom_err,
-            handler: ea,
-        }],
-        Some(ed),
-        &[pv[3]],
-        &[f_int()],
-        sp(),
-    )?;
-    let (_, sum) = b.emit_prim(root, PrimOp::Add, &[go[0], eo[0]], f_int(), sp())?;
+    let (_, lp_half) = b.emit_load_param(root, 4, fi(), sp())?;
+    let rlen = op(&mut b, root, P::RangeLen, &[pv[1]], fi())?;
+    let g_lt50 = op(&mut b, root, P::Lt, &[lp_half, c50], fb())?;
+    let (gf0, _) = reg(&mut b, GB, &[fi()])?;
+    b.set_region_results(gf0, &[c0])?;
+    let (gt0, gtp0) = reg(&mut b, GB, &[fi()])?;
+    let n_add = op(&mut b, gt0, P::Add, &[gtp0[0], c1], fi())?;
+    b.set_region_results(gt0, &[n_add])?;
+    let (_, g_narrow) = b.emit_gamma(root, g_lt50, &[lp_half], &[gf0, gt0], &[fi()], sp())?;
+    let s_true = op(&mut b, root, P::Lt, &[c1, c10], fb())?;
+    let (sf, _) = reg(&mut b, GB, &[])?;
+    b.set_region_results(sf, &[pv[1]])?;
+    let (st_br, _) = reg(&mut b, GB, &[])?;
+    b.set_region_results(st_br, &[c10])?;
+    let (_, g_static) = b.emit_gamma(root, s_true, &[], &[sf, st_br], &[fi()], sp())?;
+    let (eb, ebp) = reg(&mut b, RegionKind::ElseBody, &[f_bs.clone(), fi()])?;
+    let b_u = EdgeFact::typed(ZirType::Union(vec![
+        ZirType::Int,
+        ZirType::Atom(Some(atom_err)),
+    ]))
+    .with_purity(Purity::Impure);
+    let bg = op(&mut b, eb, P::BytesGet, &[ebp[0], ebp[1]], b_u)?;
+    b.set_region_results(eb, &[bg])?;
+    let h_fs = [EdgeFact::unknown(), f_bs, fi()];
+    let (ea, _) = reg(&mut b, RegionKind::ElseHandler, &h_fs)?;
+    b.set_region_results(ea, &[c0])?;
+    let (ed, _) = reg(&mut b, RegionKind::ElseHandler, &h_fs)?;
+    b.set_region_results(ed, &[c1])?;
+    let arms = [ElseArm {
+        atom: atom_err,
+        handler: ea,
+    }];
+    let (_, eo) = b.emit_else_handle(root, eb, &arms, Some(ed), &[pv[5], pv[3]], &[fi()], sp())?;
+    let s1 = op(&mut b, root, P::Add, &[g_narrow[0], g_static[0]], fi())?;
+    let sum = op(&mut b, root, P::Add, &[s1, eo[0]], fi())?;
     b.set_region_results(root, &[sum])?;
-    let crypto_p = add_crypto_skip_fn(&mut b, &mut it)?;
-
+    let (cfid, croot, cpv) =
+        b.begin_function(it.intern("crypto"), &[p(dom_iv(0, 5))], false, sp())?;
+    b.record_cryptosafe(cfid);
+    let (ctb, ctp) = reg(&mut b, TB, &[fi()])?;
+    let (_, cf) = b.emit_const(ctb, ConstVal::Bool(false), fb(), sp())?;
+    b.set_region_results(ctb, &[cf, ctp[0]])?;
+    let (_, cto) = b.emit_theta(croot, ctb, &[cpv[0]], &[fi()], sp())?;
+    b.set_region_results(croot, &[cto[0]])?;
     let mut m = b.finish();
     validate_module(&m)?;
     let rep = refine_theta_iv_domains(&mut m)?;
-    assert!(rep.facts_refined >= 5, "got {rep:?}");
+    assert!(rep.facts_refined >= 6, "got {rep:?}");
+    assert!(bd(&m, rlen).is_some_and(|(_, h)| h >= 5_000_000_000));
+    assert_eq!(bd(&m, g_narrow[0]), Some((0, 50)));
+    assert_eq!(bd(&m, g_static[0]), Some((10, 10)));
+    assert_eq!(bd(&m, eo[0]), Some((0, 255)));
     assert_eq!(refine_theta_iv_domains(&mut m)?.facts_refined, 0);
     assert!(
-        m.edge_fact(crypto_p)
+        m.edge_fact(ctp[0])
             .and_then(|f| f.domain.as_ref())
             .is_none()
     );
@@ -344,39 +334,41 @@ fn theta_iv_refine_gamma_else_handle_and_crypto_guard() -> Res {
 }
 
 #[test]
-fn theta_iv_refine_theta_ascending_shrinking_and_overflow() -> Res {
-    let mut it = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let wide_fact = dom_iv(0, I64_MAX_128 + 10);
-    let (fid, root, pv) = b.begin_function(
-        it.intern("iv_thetas"),
-        &[p(f_bool()), p(f_int()), p(wide_fact)],
-        true,
-        sp(),
-    )?;
-    b.set_entry(fid);
-    let (_, c0) = b.emit_const(root, ConstVal::Int(Int::from(0)), f_int(), sp())?;
-    let (_, c1) = b.emit_const(root, ConstVal::Int(Int::from(1)), f_int(), sp())?;
-    let (_, c10) = b.emit_const(root, ConstVal::Int(Int::from(10)), f_int(), sp())?;
-    let (_, c_max) = b.emit_const(root, ConstVal::Int(Int::from(i64::MAX)), f_int(), sp())?;
-
-    let t_facts = [
-        f_int(),
-        f_int(),
-        f_int(),
-        f_int(),
-        dom_iv(0, I64_MAX_128 + 10),
-        f_int(),
-        f_bool(),
+fn theta_iv_refine_ascending_barrier_break_countdown_and_overflow() -> Res {
+    let (mut it, mut b) = (Interner::new(), ModuleBuilder::new());
+    let ps = [
+        p(fb()),
+        p(fi()),
+        p(dom_iv(0, I64_MAX_128 + 10)),
+        p(EdgeFact::typed(ZirType::Bytes)),
     ];
-    let t_ps: Vec<ParamSpec> = t_facts.iter().cloned().map(p).collect();
-    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &t_ps)?;
-    let (_, next_i) = b.emit_prim(tb, PrimOp::Add, &[tp[0], c1], f_int(), sp())?;
-    let (_, next_shr) = b.emit_prim(tb, PrimOp::Shr, &[tp[2], c1], f_int(), sp())?;
-    let (_, next_ovf) = b.emit_prim(tb, PrimOp::Add, &[tp[3], c1], f_int(), sp())?;
-    let (_, cond_lt) = b.emit_prim(tb, PrimOp::Lt, &[next_i, c10], f_bool(), sp())?;
-    let (_, cond_ovf) = b.emit_prim(tb, PrimOp::Le, &[next_ovf, c_max], f_bool(), sp())?;
-    let (_, cond_all) = b.emit_prim(tb, PrimOp::And, &[cond_lt, cond_ovf], f_bool(), sp())?;
+    let (fid, root, pv) = b.begin_function(it.intern("iv_thetas"), &ps, true, sp())?;
+    b.set_entry(fid);
+    let (c0, c1, c10, c_max) = (
+        ic(&mut b, root, 0)?,
+        ic(&mut b, root, 1)?,
+        ic(&mut b, root, 10)?,
+        ic(&mut b, root, i64::MAX)?,
+    );
+    let ct_t = bc(&mut b, root, true)?;
+    let ct_f = bc(&mut b, root, false)?;
+    let blen = op(&mut b, root, P::BytesLen, &[pv[3]], fi())?;
+    let t_fs = [
+        fi(),
+        fi(),
+        fi(),
+        fi(),
+        dom_iv(0, I64_MAX_128 + 10),
+        fi(),
+        fb(),
+    ];
+    let (tb, tp) = reg(&mut b, TB, &t_fs)?;
+    let next_i = op(&mut b, tb, P::Add, &[tp[0], c1], fi())?;
+    let next_shr = op(&mut b, tb, P::Shr, &[tp[2], c1], fi())?;
+    let next_ovf = op(&mut b, tb, P::Add, &[tp[3], c1], fi())?;
+    let cond_lt = op(&mut b, tb, P::Lt, &[next_i, c10], fb())?;
+    let cond_ovf = op(&mut b, tb, P::Le, &[next_ovf, c_max], fb())?;
+    let cond_all = op(&mut b, tb, P::And, &[cond_lt, cond_ovf], fb())?;
     b.set_region_results(
         tb,
         &[
@@ -387,111 +379,119 @@ fn theta_iv_refine_theta_ascending_shrinking_and_overflow() -> Res {
         root,
         tb,
         &[c0, c10, c10, c_max, pv[2], pv[1], pv[0]],
-        &t_facts,
+        &t_fs,
         sp(),
     )?;
-
-    let (tb2, tp2) = b.create_region(RegionKind::ThetaBody, &[p(f_int())])?;
-    let (_, ns2) = b.emit_prim(tb2, PrimOp::Sub, &[tp2[0], c1], f_int(), sp())?;
-    let (_, cnd2) = b.emit_prim(tb2, PrimOp::Ge, &[ns2, c0], f_bool(), sp())?;
-    b.set_region_results(tb2, &[cnd2, ns2])?;
-    let (_, to2) = b.emit_theta(root, tb2, &[c10], &[f_int()], sp())?;
-
-    let (_, fin) = b.emit_prim(root, PrimOp::Add, &[to[0], to2[0]], f_int(), sp())?;
+    let (tb_brk, btp) = reg(&mut b, TB, &[fi(), fi()])?;
+    let is_end = op(&mut b, tb_brk, P::Ge, &[btp[0], blen], fb())?;
+    let (cont_r, crp) = reg(&mut b, GB, &[fi(), fi()])?;
+    let ci_nx = op(&mut b, cont_r, P::Add, &[crp[0], c1], fi())?;
+    let c_byte = op(&mut b, cont_r, P::Mod, &[crp[0], c10], fi())?;
+    let cacc_nx = op(&mut b, cont_r, P::Add, &[crp[1], c_byte], fi())?;
+    b.set_region_results(cont_r, &[ct_t, ci_nx, cacc_nx])?;
+    let (brk_r, brp) = reg(&mut b, GB, &[fi(), fi()])?;
+    b.set_region_results(brk_r, &[ct_f, brp[0], brp[1]])?;
+    let (_, bg) = b.emit_gamma(
+        tb_brk,
+        is_end,
+        &[btp[0], btp[1]],
+        &[cont_r, brk_r],
+        &[fb(), fi(), fi()],
+        sp(),
+    )?;
+    b.set_region_results(tb_brk, &[bg[0], bg[1], bg[2]])?;
+    let (_, to_brk) = b.emit_theta(root, tb_brk, &[c0, c0], &[fi(), fi()], sp())?;
+    let (tb2, tp2) = reg(&mut b, TB, &[fi(), fi()])?;
+    let ns2 = op(&mut b, tb2, P::Sub, &[tp2[0], c1], fi())?;
+    let acc2 = op(&mut b, tb2, P::Add, &[tp2[1], c10], fi())?;
+    let cnd2 = op(&mut b, tb2, P::Ge, &[ns2, c0], fb())?;
+    b.set_region_results(tb2, &[cnd2, ns2, acc2])?;
+    let (_, to2) = b.emit_theta(root, tb2, &[c10, c0], &[fi(), fi()], sp())?;
+    let s1 = op(&mut b, root, P::Add, &[to[0], to_brk[1]], fi())?;
+    let fin = op(&mut b, root, P::Add, &[s1, to2[1]], fi())?;
     b.set_region_results(root, &[fin])?;
-
     let mut m = b.finish();
     validate_module(&m)?;
     let rep = refine_theta_iv_domains(&mut m)?;
-    assert_eq!(rep.thetas_inspected, 2);
-    assert!(rep.ivs_refined >= 3, "got {rep:?}");
-    assert!(rep.facts_refined >= 6, "got {rep:?}");
+    assert_eq!(rep.thetas_inspected, 3);
+    assert!(rep.ivs_refined >= 6, "got {rep:?}");
+    assert_eq!(bd(&m, btp[0]), Some((0, MAX_CONTIG_COLL_LEN)));
+    assert!(bd(&m, to_brk[1]).is_some());
+    assert_eq!(bd(&m, to2[1]), Some((0, 110)));
     Ok(())
 }
 
 #[test]
-fn wave_o8_preorder_parbool_and_region_tree_rewrite() -> Res {
-    let mut it = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let (fid, root, pv) = b.begin_function(
-        it.intern("par_tree"),
-        &[p(f_int()), p(f_bool())],
-        true,
-        sp(),
-    )?;
+fn theta_eval_acc_and_guard_edge_coverage() -> Res {
+    use crate::theta_iv_eval as eval;
+    let (mut it, mut b) = (Interner::new(), ModuleBuilder::new());
+    let (fid, root, _) = b.begin_function(it.intern("edges"), &[], true, sp())?;
     b.set_entry(fid);
-    let (g0, gp0) = b.create_region(RegionKind::GammaBranch, &[p(f_int())])?;
-    b.set_region_results(g0, &[gp0[0]])?;
-    let (g1, gp1) = b.create_region(RegionKind::GammaBranch, &[p(f_int())])?;
-    b.set_region_results(g1, &[gp1[0]])?;
-    let (_, go) = b.emit_gamma(root, pv[1], &[pv[0]], &[g0, g1], &[f_int()], sp())?;
-    b.set_region_results(root, &go)?;
-    let mut m = b.finish();
-
-    let org = ValueOrigin::RegionParam {
-        region: root,
-        index: 9,
-    };
-    let fresh = alloc_value(&mut m, root, org, EdgeFact::default());
-    let repl = alloc_value(&mut m, root, org, f_int());
-    assert!(!value_used_in_region_tree(&m, root, fresh));
-    assert!(value_used_in_region_tree(&m, g0, gp0[0]));
-    let br_start = m.region_pool.len() as u32;
-    m.region_pool.extend_from_slice(&[g0, g1]);
-    let in_span = push_value_pool(&mut m, &[pv[0], fresh]);
-    let n_par = m.nodes.push(Node {
-        region: root,
-        kind: NodeKind::ParBool {
-            op: ParBoolOp::Or,
-            full_scan: true,
-            branches: IdSpan::new(br_start, 2),
-        },
-        inputs: in_span,
-        outputs: IdSpan::EMPTY,
-    });
-    let n_oob = m.nodes.push(Node {
-        region: root,
-        kind: NodeKind::Return,
-        inputs: IdSpan::new(9999, 1),
-        outputs: IdSpan::EMPTY,
-    });
-    let reg = m.regions.get_mut(root).ok_or("root")?;
-    reg.nodes.extend([n_par, n_oob, NodeId(9999)]);
-    reg.results.push(fresh);
-    m.cryptosafe_funcs.push(fid);
-    let (pre2, cry2) = compute_region_preorder_and_crypto(&m);
-    assert!(!pre2.is_empty() && cry2[g0.index()]);
-    assert!(value_used_in_region_tree(&m, root, fresh));
-    rewrite_uses_in_region_tree(&mut m, root, fresh, repl);
-    assert!(!value_used_in_region_tree(&m, root, fresh));
-    assert!(value_used_in_region_tree(&m, root, repl));
-    Ok(())
-}
-
-#[test]
-fn theta_iv_range_len_allows_values_above_u32_max() -> Res {
-    let mut interner = Interner::new();
-    let mut mb = ModuleBuilder::new();
-    let (body, ps) = mb.create_region(RegionKind::Function, &[p(f_int())])?;
-    let (_, rlen) = mb.emit_prim(body, PrimOp::RangeLen, &[ps[0]], f_int(), sp())?;
-    mb.set_region_results(body, &[rlen])?;
-    let name = interner.intern("large_range_len");
-    let fid = mb.add_function(name, body, false, sp())?;
-    mb.set_entry(fid);
-    let mut module = mb.finish();
-    validate_module(&module)?;
-    refine_theta_iv_domains(&mut module)?;
-    let iv = module
-        .edge_fact(rlen)
-        .and_then(|f| f.domain.as_ref())
-        .and_then(|d| d.interval.as_ref())
-        .ok_or("expected refined interval on RangeLen")?;
-    let five_billion = Int::from(5_000_000_000_i64);
-    assert!(
-        iv.lo.as_ref().is_none_or(|lo| lo <= &five_billion)
-            && iv.hi.as_ref().is_none_or(|hi| hi >= &five_billion),
-        "RangeLen interval {:?} must contain 5_000_000_000",
-        iv
+    let (c0, c1, c2) = (
+        ic(&mut b, root, 0)?,
+        ic(&mut b, root, 1)?,
+        ic(&mut b, root, 2)?,
     );
+    let (c5, c8) = (ic(&mut b, root, 5)?, ic(&mut b, root, 8)?);
+    let ct_f = bc(&mut b, root, false)?;
+    let ct_t = bc(&mut b, root, true)?;
+    let and_tt = op(&mut b, root, P::And, &[ct_t, ct_t], fb())?;
+    let or_ff = op(&mut b, root, P::Or, &[ct_f, ct_f], fb())?;
+    let fs = [fi(), fi(), fi(), fi()];
+    let (tb, tp) = reg(&mut b, TB, &fs)?;
+    let nx_i = op(&mut b, tb, P::Add, &[tp[0], c1], fi())?;
+    let off = op(&mut b, tb, P::Sub, &[nx_i, c1], fi())?;
+    let cnd = op(&mut b, tb, P::Lt, &[off, c5], fb())?;
+    let a_com = op(&mut b, tb, P::Add, &[c1, tp[1]], fi())?;
+    let a_sub = op(&mut b, tb, P::Sub, &[tp[2], c2], fi())?;
+    let m1 = op(&mut b, tb, P::Add, &[tp[3], c2], fi())?;
+    let m2 = op(&mut b, tb, P::Add, &[tp[3], c5], fi())?;
+    let mlt = op(&mut b, tb, P::Lt, &[m1, m2], fb())?;
+    let ((g0, gp0), (g1, gp1)) = (
+        reg(&mut b, GB, &[fi(), fi()])?,
+        reg(&mut b, GB, &[fi(), fi()])?,
+    );
+    b.set_region_results(g0, &[gp0[1]])?;
+    b.set_region_results(g1, &[gp1[0]])?;
+    let (_, gm) = b.emit_gamma(tb, mlt, &[m1, m2], &[g0, g1], &[fi()], sp())?;
+    b.set_region_results(tb, &[cnd, nx_i, a_com, a_sub, gm[0]])?;
+    let (_, to) = b.emit_theta(root, tb, &[c0, c0, c8, c0], &fs, sp())?;
+    let (tb2, tp2) = reg(&mut b, TB, &[fi()])?;
+    let ok2 = op(&mut b, tb2, P::Lt, &[tp2[0], c5], fb())?;
+    let ((r0, p0), (r1, p1)) = (reg(&mut b, GB, &[fi()])?, reg(&mut b, GB, &[fi()])?);
+    b.set_region_results(r0, &[ct_f, p0[0]])?;
+    let n2 = op(&mut b, r1, P::Add, &[p1[0], c1], fi())?;
+    b.set_region_results(r1, &[ct_t, n2])?;
+    let (_, bg) = b.emit_gamma(tb2, ok2, &[tp2[0]], &[r0, r1], &[fb(), fi()], sp())?;
+    b.set_region_results(tb2, &[bg[0], bg[1]])?;
+    let (_, to2) = b.emit_theta(root, tb2, &[c8], &[fi()], sp())?;
+    let (tb3, tp3) = reg(&mut b, TB, &[fi()])?;
+    let n3 = op(&mut b, tb3, P::Sub, &[tp3[0], c1], fi())?;
+    let off3 = op(&mut b, tb3, P::Add, &[n3, c1], fi())?;
+    let c3 = op(&mut b, tb3, P::Ge, &[off3, c0], fb())?;
+    b.set_region_results(tb3, &[c3, n3])?;
+    let (_, to3) = b.emit_theta(root, tb3, &[c5], &[fi()], sp())?;
+    let ((g3a, g3ap), (g3b, _)) = (reg(&mut b, GB, &[fi()])?, reg(&mut b, GB, &[fi()])?);
+    b.set_region_results(g3a, &[g3ap[0], c0])?;
+    b.set_region_results(g3b, &[ct_f, c0])?;
+    let (_, g3) = b.emit_gamma(root, ct_t, &[c0], &[g3a, g3b], &[fi(), fi()], sp())?;
+    let res = op(&mut b, root, P::Add, &[to[3], to2[0]], fi())?;
+    let res2 = op(&mut b, root, P::Add, &[res, to3[0]], fi())?;
+    b.set_region_results(root, &[res2])?;
+    let mut m = b.finish();
+    let rep = refine_theta_iv_domains(&mut m)?;
+    assert!(rep.ivs_refined >= 5 && bd(&m, to[3]) == Some((0, 12)));
+    let nb = |_: ValueId| None;
+    for (v, ex) in [
+        (and_tt, Some(true)),
+        (or_ff, Some(false)),
+        (c0, None),
+        (to3[0], None),
+    ] {
+        assert_eq!(eval::eval_static_bool_with(&m, v, &nb, 0), ex);
+    }
+    for (a, x) in [(tp3[0], n3), (g3[0], tp3[0]), (g3[0], g3[1])] {
+        assert!(eval::resolve_barrier_slot(&m, a, tp3[0], x).is_none());
+    }
     Ok(())
 }

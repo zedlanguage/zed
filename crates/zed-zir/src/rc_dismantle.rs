@@ -64,6 +64,7 @@ pub(crate) struct AggScan {
     pub(crate) last_slot_read: BTreeMap<u32, usize>,
     pub(crate) has_dup: bool,
     pub(crate) escaped: bool,
+    pub(crate) min_take_pos: usize,
     pub(crate) with_node: Option<(usize, NodeId, SymId)>,
     pub(crate) else_node: Option<ElseNodeRef>,
     pub(crate) drop_site: Option<DropLoc>,
@@ -107,20 +108,30 @@ fn plan_region_dismantle(ctx: &mut DismantleCtx<'_>, rid: RegionId) {
         if scan.has_dup || scan.escaped {
             continue;
         }
-        if let Some(eh_ref) = scan.else_node {
-            try_apply_else_shell_dismantle(
+        let barrier = if let Some(eh) = scan.else_node {
+            let m = try_apply_else_shell_dismantle(
                 ctx,
                 rid,
                 agg,
                 layout,
                 &scan,
-                eh_ref,
+                eh,
                 &node_order,
                 &mut rw_index,
-            );
-            continue;
-        }
-        apply_direct_dismantle(ctx, rid, agg, layout, &scan, &node_order, &mut rw_index);
+            )
+            .unwrap_or(0);
+            (scan.min_take_pos.max(eh.pos + 1), m)
+        } else {
+            (scan.min_take_pos, 0)
+        };
+        apply_direct_dismantle(
+            ctx,
+            rid,
+            (agg, layout, &scan),
+            &node_order,
+            &mut rw_index,
+            barrier,
+        );
     }
 }
 
@@ -314,8 +325,9 @@ fn scan_node_agg_use(
             scans,
             child_buf,
         ),
-        _ => mark_inputs_and_children_escaped(
+        _ => mark_inputs_and_children_barrier(
             ctx,
+            pos,
             node.kind,
             inputs,
             moved_child_uses,
@@ -358,32 +370,33 @@ fn scan_else_node_agg(
     {
         for ov in touched {
             if let Some(sc) = scans.get_mut(&ov) {
-                if sc.else_node.is_some() {
-                    sc.escaped = true;
-                } else {
-                    sc.else_node = Some(ElseNodeRef {
-                        pos,
-                        body,
-                        arms,
-                        default_arm,
-                    });
+                if let Some(prev) = sc.else_node {
+                    sc.min_take_pos = sc.min_take_pos.max(prev.pos + 1);
                 }
+                sc.else_node = Some(ElseNodeRef {
+                    pos,
+                    body,
+                    arms,
+                    default_arm,
+                });
             }
         }
     }
 }
 
-fn mark_inputs_and_children_escaped(
+fn mark_inputs_and_children_barrier(
     ctx: &DismantleCtx<'_>,
+    pos: usize,
     kind: NodeKind,
     inputs: &[ValueId],
     moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     scans: &mut BTreeMap<ValueId, AggScan>,
     child_buf: &mut Vec<RegionId>,
 ) {
+    let barrier_pos = pos + 1;
     for &inp in inputs {
         if let Some(sc) = scans.get_mut(&inp) {
-            sc.escaped = true;
+            sc.min_take_pos = sc.min_take_pos.max(barrier_pos);
         }
     }
     child_buf.clear();
@@ -392,7 +405,7 @@ fn mark_inputs_and_children_escaped(
         let extra = moved_child_uses.get(&child).map_or(&[][..], Vec::as_slice);
         for &ov in ctx.liveness.top_captures(child).iter().chain(extra) {
             if let Some(sc) = scans.get_mut(&ov) {
-                sc.escaped = true;
+                sc.min_take_pos = sc.min_take_pos.max(barrier_pos);
             }
         }
     }
@@ -401,12 +414,13 @@ fn mark_inputs_and_children_escaped(
 fn apply_direct_dismantle(
     ctx: &mut DismantleCtx<'_>,
     rid: RegionId,
-    agg: ValueId,
-    layout: &AggregateOwnershipLayout,
-    scan: &AggScan,
+    target: (ValueId, &AggregateOwnershipLayout, &AggScan),
     node_order: &[NodeId],
     rw_index: &mut Option<RecordWithRefillIndex>,
+    barrier: (usize, SlotMask),
 ) {
+    let (agg, layout, scan) = target;
+    let (min_pos, pre_taken_mask) = barrier;
     if scan.takes.is_empty() {
         return;
     }
@@ -425,9 +439,10 @@ fn apply_direct_dismantle(
     };
 
     let mut chosen: Vec<FieldTakeCand> = Vec::new();
-    let mut taken_mask: SlotMask = 0;
+    let mut taken_mask: SlotMask = pre_taken_mask;
     for &cand in &scan.takes {
-        if limit_pos.is_some_and(|lp| cand.pos >= lp)
+        if cand.pos < min_pos
+            || limit_pos.is_some_and(|lp| cand.pos >= lp)
             || scan.last_slot_read.get(&cand.info.field_index).copied() != Some(cand.pos)
             || refilled_mask.is_some_and(|rf| (rf & cand.info.mask) != cand.info.mask)
             || (taken_mask & cand.info.mask) != 0
@@ -464,7 +479,10 @@ pub(crate) fn replace_drop_with_residual(
 ) {
     let (nid, idx) = loc;
     if let Some(post) = ctx.post_map.get_mut(nid)
-        && post.get(idx) == Some(&RcOp::Drop(agg))
+        && matches!(
+            post.get(idx),
+            Some(RcOp::Drop(v) | RcOp::DropResidual { agg: v, .. }) if *v == agg
+        )
     {
         post[idx] = RcOp::DropResidual {
             agg,

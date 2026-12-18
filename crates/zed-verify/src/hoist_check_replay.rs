@@ -5,11 +5,11 @@
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    AliasClass, IdSpan, NodeId, NodeKind, Purity, RegionId, RegionKind, ValueId, ZirModule,
+    AliasClass, IdSpan, NodeId, NodeKind, Purity, RegionId, RegionKind, ValueId, ZirModule, ZirType,
 };
 
 use super::hoist_check::{
-    HoistCert, HoistCheckError, HoistStepCert, HoistStepKind, is_fallible_kind, type_admits_atom,
+    HoistCert, HoistCheckError, HoistStepCert, HoistStepKind, is_node_fallible, type_admits_atom,
 };
 
 struct VerifyRegionTree {
@@ -178,11 +178,10 @@ fn check_step_safety(
     if tree.in_crypto[from_region.index()] {
         return Err(HoistCheckError::CryptosafeNode(nid));
     }
-    let out_impure = out
-        .node_outputs(nid)
-        .unwrap_or(&[])
-        .iter()
-        .any(|&v| out.edge_fact(v).is_some_and(|f| f.purity != Purity::Pure));
+    let out_impure = out.node_outputs(nid).unwrap_or(&[]).iter().any(|&v| {
+        out.edge_fact(v)
+            .is_some_and(|f| f.purity != Purity::Pure || matches!(f.ty, ZirType::State(_)))
+    });
     if matches!(kind, NodeKind::PortCall { .. }) || out_impure {
         return Err(HoistCheckError::ImpureNode(nid));
     }
@@ -208,7 +207,8 @@ fn check_step_trap_safety(
         .unwrap_or(&[])
         .iter()
         .any(|&v| out.edge_fact(v).is_some_and(|f| type_admits_atom(&f.ty)));
-    let fallible = (is_fallible_kind(kind) || out_admits_atom) && !discharged.contains(&nid);
+    let fallible =
+        (is_node_fallible(out, nid, kind) || out_admits_atom) && !discharged.contains(&nid);
     if fallible && crossed_thetas.iter().any(|t| !non_zero_loops.contains(t)) {
         return Err(HoistCheckError::FallibleInZeroTripLoop(nid));
     }
@@ -344,25 +344,34 @@ fn push_children(
     crypto: bool,
     stack: &mut Vec<WalkFrame>,
 ) {
-    let mut push = |rid| {
+    let mut push = |rid, c_crypto| {
         stack.push(WalkFrame {
             rid,
             parent: Some(parent),
             owner: Some(nid),
             depth,
-            crypto,
+            crypto: c_crypto,
         });
     };
     match kind {
-        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => push(body),
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => push(body, crypto),
         NodeKind::Gamma { branches }
-        | NodeKind::ParBool { branches, .. }
         | NodeKind::ParFork { branches, .. }
         | NodeKind::DagSchedule {
             chunks: branches, ..
         } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                push(br);
+                push(br, crypto);
+            }
+        }
+        NodeKind::ParBool {
+            full_scan,
+            branches,
+            ..
+        } => {
+            let c_crypto = crypto || full_scan;
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                push(br, c_crypto);
             }
         }
         NodeKind::ElseHandle {
@@ -370,12 +379,12 @@ fn push_children(
             arms,
             default_arm,
         } => {
-            push(body);
+            push(body, crypto);
             for arm in module.else_arms(arms).unwrap_or(&[]) {
-                push(arm.handler);
+                push(arm.handler, crypto);
             }
             if let Some(def_r) = default_arm {
-                push(def_r);
+                push(def_r, crypto);
             }
         }
         _ => {}

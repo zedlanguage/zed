@@ -413,3 +413,80 @@ fn coll_may_be_array_or_bytes_covers_unions_unknown_and_large_module_non_loop() 
         assert_eq!(ctx.heap.live_objects(), 0);
     }
 }
+
+#[test]
+fn guarded_field_unbox_and_const_scalar_cover_all_reprs() {
+    use cranelift_codegen::ir::{InstBuilder, types};
+    use cranelift_frontend::FunctionBuilder;
+
+    use crate::abi_map::{SsaVal, ValRepr};
+    use crate::proof_opts::ConstScalar;
+    use crate::ssa_flat_else::ssa_flat_else_prefix::ssa_flat_else_field::{
+        emit_guarded_field_unbox, guarded_const_scalar_val,
+    };
+
+    let mut func = cranelift_codegen::ir::Function::new();
+    let mut fb_ctx = cranelift_frontend::FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut fb_ctx);
+    let entry = b.create_block();
+    let slow = b.create_block();
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let vt = b.ins().iconst(types::I64, 1);
+    let vp = b.ins().iconst(types::I64, 42);
+    assert!(matches!(
+        emit_guarded_field_unbox(&mut b, vt, vp, ValRepr::UnboxedI64, slow),
+        SsaVal::I64(_)
+    ));
+    assert!(matches!(
+        emit_guarded_field_unbox(&mut b, vt, vp, ValRepr::UnboxedF64, slow),
+        SsaVal::F64(_)
+    ));
+    assert!(matches!(
+        emit_guarded_field_unbox(&mut b, vt, vp, ValRepr::UnboxedBool, slow),
+        SsaVal::Bool(_)
+    ));
+    assert!(matches!(
+        emit_guarded_field_unbox(&mut b, vt, vp, ValRepr::BoxedWord, slow),
+        SsaVal::Word(_, _)
+    ));
+    assert!(matches!(
+        guarded_const_scalar_val(&mut b, ConstScalar::Int(5)),
+        Some(SsaVal::I64(_))
+    ));
+    assert!(matches!(
+        guarded_const_scalar_val(&mut b, ConstScalar::F64Bits(1.5_f64.to_bits())),
+        Some(SsaVal::F64(_))
+    ));
+    assert!(matches!(
+        guarded_const_scalar_val(&mut b, ConstScalar::F32Bits(1.5_f32.to_bits())),
+        Some(SsaVal::F32(_))
+    ));
+    assert!(matches!(
+        guarded_const_scalar_val(&mut b, ConstScalar::Bool(true)),
+        Some(SsaVal::Bool(_))
+    ));
+    assert!(guarded_const_scalar_val(&mut b, ConstScalar::Unit).is_none());
+    b.ins().jump(slow, &[]);
+    b.switch_to_block(slow);
+    b.seal_block(slow);
+    b.ins().return_(&[]);
+}
+
+#[test]
+fn prefix_nonheap_rejects_unknown_prim_node() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::proof_opts::analyze_module_opts;
+    use crate::ssa_flat_else::ssa_flat_else_prefix::prefix_node_is_nonheap_on_fast_path;
+    let (sp, mut it, unk) = (Span::synthetic(), Interner::new(), EdgeFact::default());
+    let mut mb = ModuleBuilder::new();
+    let (fid, r0, ps) =
+        mb.begin_function(it.intern("f"), &[ParamSpec::new(unk.clone())], true, sp)?;
+    mb.set_entry(fid);
+    let (nid, out) = mb.emit_prim(r0, PrimOp::StrLen, &[ps[0]], unk, sp)?;
+    mb.set_region_results(r0, &[out])?;
+    let m = mb.finish();
+    let rc = plan_module_rc(&m)?;
+    let opt = analyze_module_opts(&m, &rc, true);
+    assert!(!prefix_node_is_nonheap_on_fast_path(&m, &opt, nid));
+    Ok(())
+}

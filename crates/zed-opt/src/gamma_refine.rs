@@ -68,7 +68,7 @@ pub fn refine_gamma_predicates(module: &mut ZirModule) -> Result<GammaRefineRepo
 
 pub(crate) fn refine_gamma_predicates_validated(module: &mut ZirModule) -> GammaRefineReport {
     let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
-    let (const_ints, array_lens) = collect_scalar_facts(module, &preorder);
+    let (mut const_ints, array_lens) = collect_scalar_facts(module, &preorder);
     let mut report = GammaRefineReport::default();
 
     for &rid in &preorder {
@@ -83,13 +83,16 @@ pub(crate) fn refine_gamma_predicates_validated(module: &mut ZirModule) -> Gamma
             };
             if in_crypto[rid.index()] {
                 report.cryptosafe_skipped += 1;
-                continue;
+            } else {
+                refine_single_gamma(
+                    module,
+                    nid,
+                    branches,
+                    &mut const_ints,
+                    &array_lens,
+                    &mut report,
+                );
             }
-            let tables = ScalarTables {
-                const_ints: &const_ints,
-                array_lens: &array_lens,
-            };
-            refine_single_gamma(module, nid, branches, &tables, &mut report);
         }
     }
     report
@@ -142,7 +145,8 @@ fn refine_single_gamma(
     module: &mut ZirModule,
     gamma_nid: NodeId,
     branches: IdSpan,
-    tables: &ScalarTables<'_>,
+    const_ints: &mut Vec<Option<i128>>,
+    array_lens: &[Option<i128>],
     report: &mut GammaRefineReport,
 ) {
     let br_ids = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
@@ -161,11 +165,31 @@ fn refine_single_gamma(
 
         let mut true_preds = Vec::new();
         let mut false_preds = Vec::new();
-        extract_branch_preds(module, sel, tables, &mut true_preds, &mut false_preds);
+        let tables = ScalarTables {
+            const_ints,
+            array_lens,
+        };
+        extract_branch_preds(module, sel, &tables, &mut true_preds, &mut false_preds);
 
         // Branch 1 = true arm, Branch 0 = false arm (matching `static_gamma_choice`).
-        apply_arm_preds(module, gamma_nid, &br_ids, 1, &true_preds, report);
-        apply_arm_preds(module, gamma_nid, &br_ids, 0, &false_preds, report);
+        apply_arm_preds(
+            module,
+            gamma_nid,
+            &br_ids,
+            1,
+            &true_preds,
+            const_ints,
+            report,
+        );
+        apply_arm_preds(
+            module,
+            gamma_nid,
+            &br_ids,
+            0,
+            &false_preds,
+            const_ints,
+            report,
+        );
     }
 }
 
@@ -231,22 +255,24 @@ fn extract_cmp_preds(
     let r_const = tables.const_ints.get(rhs.index()).copied().flatten();
     if let Some(k) = r_const
         && is_pure_int(module, lhs)
-        && let Some(constraint) = eff.to_const_constraint(k)
     {
-        out.push(ValuePred {
-            target: lhs,
-            constraint,
-        });
+        if let Some(c) = eff.to_const_constraint(k) {
+            out.push(ValuePred {
+                target: lhs,
+                constraint: c,
+            });
+        }
         return;
     }
     if let Some(k) = l_const
         && is_pure_int(module, rhs)
-        && let Some(constraint) = eff.flip().to_const_constraint(k)
     {
-        out.push(ValuePred {
-            target: rhs,
-            constraint,
-        });
+        if let Some(c) = eff.flip().to_const_constraint(k) {
+            out.push(ValuePred {
+                target: rhs,
+                constraint: c,
+            });
+        }
         return;
     }
     let l_iv = value_i128_interval(module, lhs, tables.array_lens);
@@ -292,6 +318,7 @@ fn apply_arm_preds(
     br_ids: &[RegionId],
     arm_idx: usize,
     preds: &[ValuePred],
+    const_ints: &mut Vec<Option<i128>>,
     report: &mut GammaRefineReport,
 ) {
     if preds.is_empty() {
@@ -319,6 +346,10 @@ fn apply_arm_preds(
             ) else {
                 continue;
             };
+            if is_exact && let Some(k) = domain_singleton(&refined_dom) {
+                const_ints.resize(const_ints.len().max(arm_val.index() + 1), None);
+                const_ints[arm_val.index()] = Some(k);
+            }
             for fact in module.edge_facts.get_mut(arm_val.index()).as_mut_slice() {
                 fact.domain = Some(refined_dom.clone());
                 report.facts_refined += 1;
@@ -374,42 +405,39 @@ fn ensure_arm_param(
     arm_param
 }
 
-fn apply_pred_constraint(
-    c: PredConstraint,
-    lo: &mut Option<i128>,
-    hi: &mut Option<i128>,
-    cong: &mut Option<Congruence>,
-    fset: &mut Option<Vec<Int>>,
-    non_zero: &mut bool,
-    empty_domain: &mut bool,
-) {
+struct DomAcc {
+    lo: Option<i128>,
+    hi: Option<i128>,
+    cong: Option<Congruence>,
+    fset: Option<Vec<Int>>,
+    nz: bool,
+    empty: bool,
+}
+
+fn apply_pred_constraint(c: PredConstraint, a: &mut DomAcc) {
     match c {
         PredConstraint::Eq(k) => {
-            *lo = Some(lo.map_or(k, |cur| cur.max(k)));
-            *hi = Some(hi.map_or(k, |cur| cur.min(k)));
-            *cong = Congruence::new(Int::from(k), Int::zero());
-            *non_zero |= k != 0;
+            a.lo = Some(a.lo.map_or(k, |cur| cur.max(k)));
+            a.hi = Some(a.hi.map_or(k, |cur| cur.min(k)));
+            a.cong = Congruence::new(Int::from(k), Int::zero());
+            a.nz |= k != 0;
         }
-        PredConstraint::Ge(k) => *lo = Some(lo.map_or(k, |cur| cur.max(k))),
-        PredConstraint::Le(k) => *hi = Some(hi.map_or(k, |cur| cur.min(k))),
+        PredConstraint::Ge(k) => a.lo = Some(a.lo.map_or(k, |cur| cur.max(k))),
+        PredConstraint::Le(k) => a.hi = Some(a.hi.map_or(k, |cur| cur.min(k))),
         PredConstraint::Ne(k) => {
-            if *lo == Some(k) {
-                match k.checked_add(1) {
-                    Some(n) => *lo = Some(n),
-                    None => *empty_domain = true,
-                }
+            if a.lo == Some(k) {
+                a.lo = k.checked_add(1);
+                a.empty |= a.lo.is_none();
             }
-            if *hi == Some(k) {
-                match k.checked_sub(1) {
-                    Some(n) => *hi = Some(n),
-                    None => *empty_domain = true,
-                }
+            if a.hi == Some(k) {
+                a.hi = k.checked_sub(1);
+                a.empty |= a.hi.is_none();
             }
-            if let Some(vals) = fset {
+            if let Some(vals) = &mut a.fset {
                 let target = Int::from(k);
                 vals.retain(|v| v != &target);
             }
-            *non_zero |= k == 0;
+            a.nz |= k == 0;
         }
     }
 }
@@ -421,58 +449,46 @@ fn refine_domain(
     if existing.is_some_and(|d| d.is_bottom) {
         return None;
     }
-    let mut lo = existing
-        .and_then(|d| d.interval.as_ref())
-        .and_then(|iv| iv.lo.as_ref())
-        .and_then(Int::to_i128);
-    let mut hi = existing
-        .and_then(|d| d.interval.as_ref())
-        .and_then(|iv| iv.hi.as_ref())
-        .and_then(Int::to_i128);
-    let mut cong = existing.and_then(|d| d.congruence.clone());
-    let mut fset = existing.and_then(|d| d.finite_set.clone());
-    let mut non_zero = false;
-    let mut empty_domain = false;
-
+    let iv = existing.and_then(|d| d.interval.as_ref());
+    let mut a = DomAcc {
+        lo: iv.and_then(|i| i.lo.as_ref()).and_then(Int::to_i128),
+        hi: iv.and_then(|i| i.hi.as_ref()).and_then(Int::to_i128),
+        cong: existing.and_then(|d| d.congruence.clone()),
+        fset: existing.and_then(|d| d.finite_set.clone()),
+        nz: false,
+        empty: false,
+    };
     for &c in constraints {
-        apply_pred_constraint(
-            c,
-            &mut lo,
-            &mut hi,
-            &mut cong,
-            &mut fset,
-            &mut non_zero,
-            &mut empty_domain,
-        );
+        apply_pred_constraint(c, &mut a);
     }
-    if let Some(vals) = &mut fset {
+    if let Some(vals) = &mut a.fset {
         vals.retain(|v| {
             v.to_i128()
-                .is_none_or(|n| lo.is_none_or(|l| n >= l) && hi.is_none_or(|h| n <= h))
+                .is_none_or(|n| a.lo.is_none_or(|l| n >= l) && a.hi.is_none_or(|h| n <= h))
         });
-        empty_domain |= vals.is_empty();
+        a.empty |= vals.is_empty();
     }
-    if empty_domain || lo.zip(hi).is_some_and(|(l, h)| l > h) {
+    if a.empty || a.lo.zip(a.hi).is_some_and(|(l, h)| l > h) {
         return Some((DomainSummary::bottom(), false, false));
     }
-    let is_exact = lo.is_some() && lo == hi;
-    if is_exact && let Some(k) = lo {
-        cong = Congruence::new(Int::from(k), Int::zero());
+    let is_exact = a.lo.is_some() && a.lo == a.hi;
+    if is_exact && let Some(k) = a.lo {
+        a.cong = Congruence::new(Int::from(k), Int::zero());
     }
-    non_zero |= lo.is_some_and(|l| l > 0) || hi.is_some_and(|h| h < 0);
-    let interval = (lo.is_some() || hi.is_some()).then(|| IntInterval {
-        lo: lo.map(Int::from),
-        hi: hi.map(Int::from),
+    a.nz |= a.lo.is_some_and(|l| l > 0) || a.hi.is_some_and(|h| h < 0);
+    let interval = (a.lo.is_some() || a.hi.is_some()).then(|| IntInterval {
+        lo: a.lo.map(Int::from),
+        hi: a.hi.map(Int::from),
     });
     let next = DomainSummary {
         interval,
-        congruence: cong,
-        finite_set: fset,
+        congruence: a.cong,
+        finite_set: a.fset,
         is_bottom: false,
     };
     let unchanged = existing.is_some_and(|e| e == &next);
     let empty = next.interval.is_none() && next.congruence.is_none() && next.finite_set.is_none();
-    (!unchanged && !empty).then_some((next, is_exact, non_zero))
+    (!unchanged && !empty).then_some((next, is_exact, a.nz))
 }
 
 fn is_pure_int(module: &ZirModule, vid: ValueId) -> bool {

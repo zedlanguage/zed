@@ -10,7 +10,9 @@ use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin};
 use crate::rc_dismantle::{
     AggScan, DismantleCtx, DropLoc, ElseNodeRef, replace_drop_with_residual,
 };
-use crate::rc_dismantle_layout::{AggregateOwnershipLayout, FieldSlotInfo, RecordWithRefillIndex};
+use crate::rc_dismantle_layout::{
+    AggregateOwnershipLayout, FieldSlotInfo, RecordWithRefillIndex, SlotMask,
+};
 use crate::rc_liveness::LastUseSite;
 use crate::rc_outcomes::{RestitutedCallSite, ShellRefill};
 use crate::rc_restitute_plan::node_children_mention;
@@ -41,24 +43,25 @@ pub(crate) fn try_apply_else_shell_dismantle(
     eh_ref: ElseNodeRef,
     node_order: &[NodeId],
     rw_index: &mut Option<RecordWithRefillIndex>,
-) {
+) -> Option<SlotMask> {
     let ElseNodeRef {
         pos: eh_pos,
         body,
         arms,
         default_arm,
     } = eh_ref;
-    let Some(body_take) = find_else_body_dismantle_call(ctx, body, agg, layout) else {
-        return;
-    };
+    if scan.min_take_pos > eh_pos {
+        return None;
+    }
+    let body_take = find_else_body_dismantle_call(ctx, body, agg, layout)?;
     if scan
         .last_slot_read
         .get(&body_take.info.field_index)
         .is_some_and(|&p| p >= eh_pos)
     {
-        return;
+        return None;
     }
-    let Some(drop_ending) = verify_parent_shell_ending(
+    let drop_ending = verify_parent_shell_ending(
         ctx,
         rid,
         layout,
@@ -67,9 +70,7 @@ pub(crate) fn try_apply_else_shell_dismantle(
         body_take.info.mask,
         node_order,
         rw_index,
-    ) else {
-        return;
-    };
+    )?;
 
     let arm_list: Vec<(SymId, RegionId)> = ctx
         .module
@@ -78,11 +79,8 @@ pub(crate) fn try_apply_else_shell_dismantle(
         .iter()
         .map(|a| (a.atom, a.handler))
         .collect();
-    let Some(handlers) =
-        collect_verified_handler_actions(ctx, agg, layout, &body_take, &arm_list, default_arm)
-    else {
-        return;
-    };
+    let handlers =
+        collect_verified_handler_actions(ctx, agg, layout, &body_take, &arm_list, default_arm)?;
 
     commit_else_shell_dismantle(
         ctx,
@@ -94,6 +92,7 @@ pub(crate) fn try_apply_else_shell_dismantle(
         handlers,
         drop_ending,
     );
+    Some(body_take.info.mask)
 }
 
 /// Returns `Some(None)` for valid `RecordWith` refill ending, `Some(Some(loc))` for valid
@@ -174,7 +173,7 @@ fn collect_verified_handler_actions(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "commits DismantleTake, Restitute, ShellRefill, and DropResidual consistently across ElseHandle regions"
+    reason = "commits DismantleTake, Restitute, ShellRefill, and DropResidual across ElseHandle regions"
 )]
 fn commit_else_shell_dismantle(
     ctx: &mut DismantleCtx<'_>,

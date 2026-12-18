@@ -6,6 +6,7 @@
 //! live-in/live-out demand summaries, direct outer-region captures, and exact
 //! [`LastUseSite`] positions for every [`ValueId`] in a [`ZirModule`].
 
+mod schedule;
 mod tree;
 
 use std::collections::BTreeMap;
@@ -16,6 +17,7 @@ use crate::error::ZirError;
 use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::validate::for_each_child_region;
 
+use self::schedule::tighten_region_order;
 use self::tree::RegionTreeIndex;
 
 /// Final reference point of a [`ValueId`] within its defining region.
@@ -306,7 +308,7 @@ fn compute_region_order(
     for &nid in &region.nodes {
         local_pos[nid.index()] = u32::MAX;
     }
-    Ok(order)
+    tighten_region_order(module, rid, region, order, tree, local_pos, child_buf)
 }
 
 fn for_each_local_producer_tree(

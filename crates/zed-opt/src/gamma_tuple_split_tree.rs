@@ -1,12 +1,14 @@
-//! Nested `Gamma` tree analysis and `O(V + E)` use indexing for `gamma_tuple_split`.
+//! Nested `Gamma` tree analysis, constant/identical-arm `Gamma` collapse, and
+//! `O(V + E)` use indexing for `gamma_tuple_split` (tuples & records).
 
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
+use zed_intern::SymId;
 use zed_num::Int;
 use zed_zir::{
-    DomainSummary, EdgeFact, IdSpan, IntInterval, NodeId, NodeKind, PrimOp, Purity, RegionId,
-    ValueId, ValueOrigin, ValueRepr, ZirModule, ZirType,
+    ConstVal, DomainSummary, EdgeFact, IdSpan, IntInterval, NodeId, NodeKind, PrimOp, Purity,
+    RegionId, ValueId, ValueOrigin, ValueRepr, ZirModule, ZirType,
 };
 
 use crate::int_interval_prop::{prim_int_bounds, zir_int_closed_i128};
@@ -21,6 +23,28 @@ pub(super) struct TupleProjSite {
     pub(super) nid: NodeId,
     pub(super) out_vid: ValueId,
     pub(super) slot: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum AggShape {
+    Tuple(Vec<ZirType>),
+    Record(Vec<(SymId, ZirType)>),
+}
+
+impl AggShape {
+    fn arity(&self) -> usize {
+        match self {
+            Self::Tuple(ts) => ts.len(),
+            Self::Record(fs) => fs.len(),
+        }
+    }
+
+    fn slot_ty(&self, k: usize) -> &ZirType {
+        match self {
+            Self::Tuple(ts) => &ts[k],
+            Self::Record(fs) => &fs[k].1,
+        }
+    }
 }
 
 pub(super) enum BranchPlan {
@@ -48,7 +72,7 @@ pub(super) struct SplitPlan {
     pub(super) projs: Vec<TupleProjSite>,
 }
 
-/// Precomputed `O(V + E)` value use counts and tuple-projection consumer sites.
+/// Precomputed `O(V + E)` value use counts and tuple/record projection sites.
 pub(super) struct UseIndex {
     use_counts: Vec<usize>,
     tuples: Vec<(bool, Vec<TupleProjSite>)>,
@@ -59,12 +83,12 @@ impl UseIndex {
         let vlen = module.values.len();
         let mut use_counts = vec![0usize; vlen];
         let mut tuples: Vec<(bool, Vec<TupleProjSite>)> = vec![(false, Vec::new()); vlen];
-        let is_tuple: Vec<bool> = (0..vlen)
+        let is_agg: Vec<bool> = (0..vlen)
             .map(|i| {
                 module
                     .edge_facts
                     .get(i)
-                    .is_some_and(|ef| matches!(ef.ty, ZirType::Tuple(_)))
+                    .is_some_and(|ef| matches!(ef.ty, ZirType::Tuple(_) | ZirType::Record(_)))
             })
             .collect();
 
@@ -83,24 +107,10 @@ impl UseIndex {
                         for c in use_counts.get_mut(v.index()).as_mut_slice() {
                             **c += 1;
                         }
-                        if !is_tuple.get(v.index()).copied().unwrap_or(false) {
+                        if !is_agg.get(v.index()).copied().unwrap_or(false) {
                             continue;
                         }
-                        let kind = module.nodes.get(nid).map(|n| n.kind);
-                        let outs = module.node_outputs(nid).unwrap_or(&[]);
-                        if !crypto
-                            && ins.len() == 1
-                            && let (Some(NodeKind::Prim(PrimOp::TupleGet(idx))), &[out_vid]) =
-                                (kind, outs)
-                        {
-                            tuples[v.index()].1.push(TupleProjSite {
-                                nid,
-                                out_vid,
-                                slot: idx as usize,
-                            });
-                        } else {
-                            tuples[v.index()].0 = true;
-                        }
+                        record_agg_use(module, crypto, nid, ins, v, &mut tuples[v.index()]);
                     }
                 }
             }
@@ -120,6 +130,40 @@ impl UseIndex {
             return None;
         }
         Some(projs)
+    }
+}
+
+fn record_agg_use(
+    module: &ZirModule,
+    crypto: bool,
+    nid: NodeId,
+    ins: &[ValueId],
+    v: ValueId,
+    entry: &mut (bool, Vec<TupleProjSite>),
+) {
+    let kind = module.nodes.get(nid).map(|n| n.kind);
+    let outs = module.node_outputs(nid).unwrap_or(&[]);
+    if crypto || ins.len() != 1 {
+        entry.0 = true;
+        return;
+    }
+    let &[out_vid] = outs else {
+        entry.0 = true;
+        return;
+    };
+    let slot = match (kind, module.edge_fact(v).map(|f| &f.ty)) {
+        (Some(NodeKind::Prim(PrimOp::TupleGet(idx))), Some(ZirType::Tuple(_))) => {
+            Some(idx as usize)
+        }
+        (Some(NodeKind::Prim(PrimOp::RecordGet(sym))), Some(ZirType::Record(fs))) => {
+            fs.iter().position(|(k, _)| *k == sym)
+        }
+        _ => None,
+    };
+    if let Some(slot) = slot {
+        entry.1.push(TupleProjSite { nid, out_vid, slot });
+    } else {
+        entry.0 = true;
     }
 }
 
@@ -217,30 +261,71 @@ pub(super) fn build_slot_fact(
     }
 }
 
-fn pure_tuple_gamma_out(module: &ZirModule, gamma_nid: NodeId) -> Option<(ValueId, &[ZirType])> {
-    let Some(&[tup_out]) = module.node_outputs(gamma_nid) else {
+fn pure_agg_gamma_out(module: &ZirModule, gamma_nid: NodeId) -> Option<(ValueId, AggShape)> {
+    let &[tup_out] = module.node_outputs(gamma_nid)? else {
         return None;
     };
-    let Some(ZirType::Tuple(elem_tys)) = module
+    let fact = module
         .edge_fact(tup_out)
-        .filter(|f| f.purity == Purity::Pure)
-        .map(|f| &f.ty)
-    else {
-        return None;
-    };
-    Some((tup_out, elem_tys))
+        .filter(|f| f.purity == Purity::Pure)?;
+    match &fact.ty {
+        ZirType::Tuple(ts) => Some((tup_out, AggShape::Tuple(ts.clone()))),
+        ZirType::Record(fs) => Some((tup_out, AggShape::Record(fs.clone()))),
+        _ => None,
+    }
+}
+
+fn key_atom_sym(module: &ZirModule, vid: ValueId) -> Option<SymId> {
+    if let Some(ValueOrigin::NodeOutput { node, index: 0 }) =
+        module.values.get(vid).map(|v| v.origin)
+        && let Some(NodeKind::Const(cid)) = module.nodes.get(node).map(|n| n.kind)
+        && let Some(ConstVal::Atom(sym)) = module.const_val(cid)
+    {
+        return Some(*sym);
+    }
+    match module.edge_fact(vid).map(|f| &f.ty) {
+        Some(ZirType::Atom(Some(sym))) => Some(*sym),
+        _ => None,
+    }
+}
+
+fn extract_make_elems(
+    module: &ZirModule,
+    def_nid: NodeId,
+    expected: &AggShape,
+    subst: &[Option<ValueId>],
+) -> Option<Vec<ValueId>> {
+    let kind = module.nodes.get(def_nid).map(|n| n.kind)?;
+    let ins = module.node_inputs(def_nid)?;
+    match (kind, expected) {
+        (NodeKind::Prim(PrimOp::TupleMake), AggShape::Tuple(ts)) if ins.len() == ts.len() => {
+            Some(ins.iter().map(|&v| resolve_subst(subst, v)).collect())
+        }
+        (NodeKind::Prim(PrimOp::RecordMake), AggShape::Record(fs)) if ins.len() == fs.len() * 2 => {
+            let mut slots: Vec<Option<ValueId>> = vec![None; fs.len()];
+            for pair in ins.as_chunks::<2>().0 {
+                let sym = key_atom_sym(module, pair[0])?;
+                let pos = fs.iter().position(|(k, _)| *k == sym)?;
+                if slots[pos].is_some() {
+                    return None;
+                }
+                slots[pos] = Some(resolve_subst(subst, pair[1]));
+            }
+            slots.into_iter().collect()
+        }
+        _ => None,
+    }
 }
 
 fn collect_branch_plans(
     module: &ZirModule,
     brs: &[RegionId],
-    expected_tys: &[ZirType],
+    expected: &AggShape,
     depth: usize,
     in_crypto: &[bool],
     uses: &UseIndex,
     subst: &[Option<ValueId>],
 ) -> Option<Vec<BranchPlan>> {
-    let arity = expected_tys.len();
     let mut plans = Vec::with_capacity(brs.len());
     for &br in brs {
         if in_crypto.get(br.index()).copied().unwrap_or(true) {
@@ -260,36 +345,33 @@ fn collect_branch_plans(
         else {
             return None;
         };
-        match module.nodes.get(def_nid).map(|n| n.kind) {
-            Some(NodeKind::Prim(PrimOp::TupleMake)) => {
-                let ins = module.node_inputs(def_nid).filter(|i| i.len() == arity)?;
-                let elems = ins.iter().map(|&v| resolve_subst(subst, v)).collect();
-                plans.push(BranchPlan::Make {
-                    br,
-                    make_nid: def_nid,
-                    elems,
-                });
+        if let Some(elems) = extract_make_elems(module, def_nid, expected, subst) {
+            plans.push(BranchPlan::Make {
+                br,
+                make_nid: def_nid,
+                elems,
+            });
+        } else if let Some(NodeKind::Gamma { branches }) = module.nodes.get(def_nid).map(|n| n.kind)
+        {
+            let (child_out, child_shape) = pure_agg_gamma_out(module, def_nid)?;
+            if child_shape != *expected {
+                return None;
             }
-            Some(NodeKind::Gamma { branches }) => {
-                let (child_out, child_tys) = pure_tuple_gamma_out(module, def_nid)?;
-                if child_tys != expected_tys {
-                    return None;
-                }
-                let child = analyze_gamma_node(
-                    module,
-                    br,
-                    def_nid,
-                    branches,
-                    child_out,
-                    expected_tys,
-                    depth + 1,
-                    in_crypto,
-                    uses,
-                    subst,
-                )?;
-                plans.push(BranchPlan::Nested { br, child });
-            }
-            _ => return None,
+            let child = analyze_gamma_node(
+                module,
+                br,
+                def_nid,
+                branches,
+                child_out,
+                expected,
+                depth + 1,
+                in_crypto,
+                uses,
+                subst,
+            )?;
+            plans.push(BranchPlan::Nested { br, child });
+        } else {
+            return None;
         }
     }
     Some(plans)
@@ -305,7 +387,7 @@ fn analyze_gamma_node(
     gamma_nid: NodeId,
     branches: IdSpan,
     tup_out: ValueId,
-    expected_tys: &[ZirType],
+    expected: &AggShape,
     depth: usize,
     in_crypto: &[bool],
     uses: &UseIndex,
@@ -318,10 +400,9 @@ fn analyze_gamma_node(
         .gamma_branches(branches)
         .filter(|b| !b.is_empty())?
         .to_vec();
-    let branch_plans =
-        collect_branch_plans(module, &brs, expected_tys, depth, in_crypto, uses, subst)?;
-    let elem_facts: Vec<EdgeFact> = (0..expected_tys.len())
-        .map(|k| build_slot_fact(module, &expected_tys[k], &branch_plans, k))
+    let branch_plans = collect_branch_plans(module, &brs, expected, depth, in_crypto, uses, subst)?;
+    let elem_facts: Vec<EdgeFact> = (0..expected.arity())
+        .map(|k| build_slot_fact(module, expected.slot_ty(k), &branch_plans, k))
         .collect();
     for (k, ef) in elem_facts.iter().enumerate() {
         let out_r = ef.value_repr();
@@ -352,24 +433,14 @@ pub(super) fn analyze_gamma_tuple(
     let Some(NodeKind::Gamma { branches }) = module.nodes.get(gamma_nid).map(|n| n.kind) else {
         return None;
     };
-    let (tup_out, elem_tys) = pure_tuple_gamma_out(module, gamma_nid)?;
-    let arity = elem_tys.len();
+    let (tup_out, expected) = pure_agg_gamma_out(module, gamma_nid)?;
+    let arity = expected.arity();
     if arity == 0 || arity > MAX_GAMMA_TUPLE_SPLIT_ARITY {
         return None;
     }
     let projs = uses.projs_for(tup_out, arity)?.to_vec();
-    let expected_tys = elem_tys.to_vec();
     let root = analyze_gamma_node(
-        module,
-        parent_rid,
-        gamma_nid,
-        branches,
-        tup_out,
-        &expected_tys,
-        0,
-        in_crypto,
-        uses,
-        subst,
+        module, parent_rid, gamma_nid, branches, tup_out, &expected, 0, in_crypto, uses, subst,
     )?;
     if projs.iter().any(|p| {
         repr_conflict(

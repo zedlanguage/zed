@@ -5,7 +5,9 @@
 
 use zed_ds::{DiGraphBuilder, Id, NodeId as DsNodeId, topo_sort};
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
-use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{
+    NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin, ZirModule, ZirType,
+};
 
 use super::model::{DOM_HOIST_REPORT_V1, HoistRefusal, HoistWitness};
 
@@ -332,6 +334,37 @@ pub(crate) const fn is_fallible_kind(kind: NodeKind) -> bool {
         NodeKind::Const(_) => false,
         NodeKind::Prim(op) => !(is_total_scalar_or_agg_prim(op) || is_total_coll_or_str_prim(op)),
         _ => true,
+    }
+}
+
+/// Context-aware totality check: returns `false` for `Const`, unconditionally
+/// total pure primitives, and statically proven `TupleGet`/`RecordGet`
+/// projections whose input `EdgeFact` guarantees the index or field exists.
+pub(super) fn is_node_fallible(module: &ZirModule, nid: NodeId, kind: NodeKind) -> bool {
+    match kind {
+        NodeKind::Const(_) => false,
+        NodeKind::Prim(PrimOp::TupleGet(idx)) => {
+            let inputs = module.node_inputs(nid).unwrap_or(&[]);
+            !matches!(
+                inputs,
+                [v] if module.edge_fact(*v).is_some_and(|f| {
+                    matches!(&f.ty, ZirType::Tuple(elems) if (idx as usize) < elems.len())
+                })
+            )
+        }
+        NodeKind::Prim(PrimOp::RecordGet(field)) => {
+            let inputs = module.node_inputs(nid).unwrap_or(&[]);
+            !matches!(
+                inputs,
+                [v] if module.edge_fact(*v).is_some_and(|f| {
+                    matches!(
+                        &f.ty,
+                        ZirType::Record(fields) if fields.iter().any(|(sym, _)| *sym == field)
+                    )
+                })
+            )
+        }
+        _ => is_fallible_kind(kind),
     }
 }
 

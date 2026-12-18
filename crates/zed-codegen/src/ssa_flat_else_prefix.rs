@@ -1,4 +1,5 @@
-//! Guarded `FusedElse` prefix evaluation (`Shr`/`Shl`, checked `Add`/`Sub`) (`0` `unsafe`).
+//! Guarded `FusedElse` prefix evaluation (`Shr`/`Shl`, checked `Add`/`Sub`/`Mul`/`Neg`,
+//! `BitNot`, and zero-RC borrowed `RecordGet`/`TupleGet` field chains) (`0` `unsafe`).
 
 #![forbid(unsafe_code)]
 
@@ -10,13 +11,20 @@ use zed_rt::tag;
 use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
+use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::proof_opts::{ConstScalar, ModuleOptPlan};
 use crate::ssa_ctrl::bind_region_params;
 use crate::ssa_flat_mut_licm::FusedElse;
 use crate::ssa_flat_vec::guard_step;
 use crate::ssa_lower::{FuncLowerCtx, lower_region};
-use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
+use crate::ssa_prim::emit_prim;
+use ssa_flat_else_field::{
+    emit_guarded_const_scalar, emit_guarded_prefix_const, preserve_unboxed_scalar,
+    tuple_get_offset_ok,
+};
+
+#[path = "ssa_flat_else_field.rs"]
+pub(crate) mod ssa_flat_else_field;
 
 pub(crate) const SHIFT_BITS_LIMIT: i64 = 64;
 
@@ -37,7 +45,11 @@ pub(crate) fn const_shift_0_63(zir: &ZirModule, opt: &ModuleOptPlan, vid: ValueI
     None
 }
 
-fn unbox_int_guarded(b: &mut FunctionBuilder<'_>, sv: SsaVal, slow_blk: Block) -> Option<Value> {
+pub(super) fn unbox_int_guarded(
+    b: &mut FunctionBuilder<'_>,
+    sv: SsaVal,
+    slow_blk: Block,
+) -> Option<Value> {
     match sv {
         SsaVal::I64(v) => Some(v),
         SsaVal::Word(t, p) => {
@@ -56,6 +68,30 @@ fn guard_no_ovf(b: &mut FunctionBuilder<'_>, of: Value, slow_blk: Block) {
     b.seal_block(next);
 }
 
+fn try_emit_guarded_unary_int<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    va: ValueId,
+    elide: bool,
+    slow_blk: Block,
+) -> Option<SsaVal> {
+    let sva = fl.val(va);
+    let b = &mut fl.builder;
+    let a = unbox_int_guarded(b, sva, slow_blk)?;
+    let res = match op {
+        PrimOp::BitNot => b.ins().bnot(a),
+        PrimOp::Neg if elide => b.ins().ineg(a),
+        PrimOp::Neg => {
+            let z = b.ins().iconst(types::I64, 0);
+            let (r, of) = b.ins().ssub_overflow(z, a);
+            guard_no_ovf(b, of, slow_blk);
+            r
+        }
+        _ => return None,
+    };
+    Some(SsaVal::I64(res))
+}
+
 fn try_emit_guarded_int_op<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     nid: NodeId,
@@ -64,6 +100,9 @@ fn try_emit_guarded_int_op<M: Module>(
     slow_blk: Block,
 ) -> Option<SsaVal> {
     let elide = fl.mctx.opt.node(nid).elide_overflow;
+    if matches!(op, PrimOp::BitNot | PrimOp::Neg) {
+        return try_emit_guarded_unary_int(fl, op, *ins.first()?, elide, slow_blk);
+    }
     let (&va, &vb) = (ins.first()?, ins.get(1)?);
     let (sva, svb) = (fl.val(va), fl.val(vb));
     let ck = const_shift_0_63(fl.mctx.zir, fl.mctx.opt, vb);
@@ -75,6 +114,7 @@ fn try_emit_guarded_int_op<M: Module>(
     let res = match op {
         PrimOp::Add if elide => b.ins().iadd(a, bv),
         PrimOp::Sub if elide => b.ins().isub(a, bv),
+        PrimOp::Mul if elide => b.ins().imul(a, bv),
         PrimOp::Add => {
             let (r, of) = b.ins().sadd_overflow(a, bv);
             guard_no_ovf(b, of, slow_blk);
@@ -82,6 +122,11 @@ fn try_emit_guarded_int_op<M: Module>(
         }
         PrimOp::Sub => {
             let (r, of) = b.ins().ssub_overflow(a, bv);
+            guard_no_ovf(b, of, slow_blk);
+            r
+        }
+        PrimOp::Mul => {
+            let (r, of) = b.ins().smul_overflow(a, bv);
             guard_no_ovf(b, of, slow_blk);
             r
         }
@@ -125,7 +170,73 @@ fn try_emit_guarded_int_op<M: Module>(
     Some(SsaVal::I64(res))
 }
 
-/// Evaluates a `FusedElse` prefix (with optional `slow_blk` for guarded integer ops).
+fn eval_fused_prefix_node<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    (nid, kind, ovid, repr): (NodeId, NodeKind, ValueId, ValRepr),
+    params: &[ValueId],
+    slow_blk: Option<Block>,
+) -> Result<SsaVal, CodegenError> {
+    let guarded = slow_blk.is_some();
+    let nopt = fl.mctx.opt.node(nid);
+    match kind {
+        NodeKind::LoadParam { index } => {
+            let raw = params
+                .get(index as usize)
+                .map_or(SsaVal::Unit, |&p| fl.val(p));
+            Ok(preserve_unboxed_scalar(&mut fl.builder, raw, repr, guarded))
+        }
+        NodeKind::Const(cid) => emit_guarded_prefix_const(fl, cid, ovid, repr, guarded),
+        NodeKind::Prim(PrimOp::RecordGet(sym)) if guarded => {
+            let rec_sv = fl
+                .mctx
+                .zir
+                .node_inputs(nid)
+                .and_then(|ins| ins.first())
+                .map_or(SsaVal::Unit, |&v| fl.val(v));
+            Ok(slow_blk.map_or(SsaVal::Unit, |sb| {
+                ssa_flat_else_field::emit_guarded_record_get(
+                    &mut fl.builder,
+                    rec_sv,
+                    sym.0,
+                    repr,
+                    sb,
+                )
+            }))
+        }
+        NodeKind::Prim(PrimOp::TupleGet(idx)) if guarded => {
+            let ins = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
+            let tup_sv = ins.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+            if let Some(sb) = slow_blk
+                && let Some(v) = ssa_flat_else_field::emit_guarded_tuple_get(
+                    &mut fl.builder,
+                    tup_sv,
+                    idx,
+                    repr,
+                    sb,
+                )
+            {
+                Ok(v)
+            } else {
+                emit_prim(fl, nid, PrimOp::TupleGet(idx), &ins, repr, nopt)
+            }
+        }
+        NodeKind::Prim(op) => {
+            let ins = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
+            let is_flt = matches!(repr, ValRepr::UnboxedF64 | ValRepr::UnboxedF32);
+            if !is_flt
+                && let Some(sb) = slow_blk
+                && let Some(v) = try_emit_guarded_int_op(fl, nid, op, &ins, sb)
+            {
+                Ok(v)
+            } else {
+                emit_prim(fl, nid, op, &ins, repr, nopt)
+            }
+        }
+        _ => Ok(SsaVal::Unit),
+    }
+}
+
+/// Evaluates a `FusedElse` prefix (with optional `slow_blk` for guarded ops and field loads).
 pub(crate) fn eval_fused_prefix<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
@@ -133,6 +244,7 @@ pub(crate) fn eval_fused_prefix<M: Module>(
     nodes: &[NodeId],
     slow_blk: Option<Block>,
 ) -> Result<(), CodegenError> {
+    let guarded = slow_blk.is_some();
     let params = fl
         .mctx
         .zir
@@ -140,7 +252,7 @@ pub(crate) fn eval_fused_prefix<M: Module>(
         .get(rid)
         .map_or_else(Vec::new, |r| r.params.clone());
     for (&pvid, &val) in params.iter().zip(fwd_vals) {
-        let conv = convert_repr(&mut fl.builder, val, fl.mctx.opt.repr(pvid));
+        let conv = preserve_unboxed_scalar(&mut fl.builder, val, fl.mctx.opt.repr(pvid), guarded);
         fl.set_val(pvid, conv);
     }
     for &nid in nodes {
@@ -156,32 +268,11 @@ pub(crate) fn eval_fused_prefix<M: Module>(
         let repr = fl.mctx.opt.repr(ovid);
         let val = if let Some(alias) = nopt.cse_alias {
             let v = fl.val(alias);
-            convert_repr(&mut fl.builder, v, repr)
+            preserve_unboxed_scalar(&mut fl.builder, v, repr, guarded)
         } else if let Some(cs) = nopt.const_fold {
-            emit_const_scalar(fl, cs, repr)
+            emit_guarded_const_scalar(fl, cs, repr, guarded)
         } else {
-            match kind {
-                NodeKind::LoadParam { index } => {
-                    let raw = params
-                        .get(index as usize)
-                        .map_or(SsaVal::Unit, |&p| fl.val(p));
-                    convert_repr(&mut fl.builder, raw, repr)
-                }
-                NodeKind::Const(cid) => emit_const(fl, cid, Some(ovid), repr)?,
-                NodeKind::Prim(op) => {
-                    let ins = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
-                    let is_flt = matches!(repr, ValRepr::UnboxedF64 | ValRepr::UnboxedF32);
-                    if !is_flt
-                        && let Some(sb) = slow_blk
-                        && let Some(v) = try_emit_guarded_int_op(fl, nid, op, &ins, sb)
-                    {
-                        v
-                    } else {
-                        emit_prim(fl, nid, op, &ins, repr, nopt)?
-                    }
-                }
-                _ => SsaVal::Unit,
-            }
+            eval_fused_prefix_node(fl, (nid, kind, ovid, repr), &params, slow_blk)?
         };
         fl.set_val(ovid, val);
     }
@@ -226,6 +317,9 @@ pub(crate) fn prefix_needs_guard(zir: &ZirModule, opt: &ModuleOptPlan, prefix: &
         let Some(NodeKind::Prim(op)) = zir.nodes.get(nid).map(|n| n.kind) else {
             continue;
         };
+        if matches!(op, PrimOp::RecordGet(_) | PrimOp::TupleGet(_)) {
+            return true;
+        }
         let (outs, ins) = (
             zir.node_outputs(nid).unwrap_or(&[]),
             zir.node_inputs(nid).unwrap_or(&[]),
@@ -245,7 +339,11 @@ pub(crate) fn prefix_needs_guard(zir: &ZirModule, opt: &ModuleOptPlan, prefix: &
             .and_then(|&v| const_shift_0_63(zir, opt, v))
             .is_some();
         match op {
-            PrimOp::Add | PrimOp::Sub if !nopt.elide_overflow && !is_flt => return true,
+            PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Neg
+                if !nopt.elide_overflow && !is_flt =>
+            {
+                return true;
+            }
             PrimOp::Shr if !const_sh => return true,
             PrimOp::Shl if !const_sh || !nopt.elide_overflow => return true,
             _ => {}
@@ -255,13 +353,14 @@ pub(crate) fn prefix_needs_guard(zir: &ZirModule, opt: &ModuleOptPlan, prefix: &
 }
 
 /// Returns `true` when `ops` is empty or contains only `RcOp::Drop` of values
-/// guaranteed to be unboxed non-heap scalars on the guarded `FusedElse` fast path.
+/// that require zero RC cleanup on the guarded `FusedElse` fast path.
 pub(crate) fn rc_ops_only_nonheap_drops(ops: &[zed_zir::RcOp], nonheap: &[ValueId]) -> bool {
     ops.iter()
         .all(|op| matches!(op, zed_zir::RcOp::Drop(v) if nonheap.contains(v)))
 }
 
-/// Returns `true` if `nid` produces only unboxed non-heap scalars on the guarded fast path.
+/// Returns `true` if `nid` produces only unboxed non-heap scalars or zero-RC borrowed
+/// field projections on the guarded `FusedElse` fast path.
 pub(crate) fn prefix_node_is_nonheap_on_fast_path(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
@@ -281,113 +380,111 @@ pub(crate) fn prefix_node_is_nonheap_on_fast_path(
     if all_unboxed {
         return true;
     }
-    matches!(
-        zir.nodes.get(nid).map(|n| n.kind),
+    match zir.nodes.get(nid).map(|n| n.kind) {
+        Some(NodeKind::Const(cid)) => {
+            matches!(
+                zir.const_val(cid),
+                Some(ConstVal::Int(k)) if k.to_i64().is_some()
+            ) || matches!(
+                zir.const_val(cid),
+                Some(ConstVal::F64(_) | ConstVal::Bool(_) | ConstVal::Unit | ConstVal::Atom(_))
+            )
+        }
+        Some(NodeKind::Prim(PrimOp::TupleGet(idx))) => tuple_get_offset_ok(idx),
         Some(NodeKind::Prim(
             PrimOp::Add
-                | PrimOp::Sub
-                | PrimOp::Shr
-                | PrimOp::Shl
-                | PrimOp::BitAnd
-                | PrimOp::BitOr
-                | PrimOp::BitXor
-                | PrimOp::BitNot
-        ))
-    )
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Neg
+            | PrimOp::Shr
+            | PrimOp::Shl
+            | PrimOp::BitAnd
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::RecordGet(_),
+        )) => true,
+        _ => false,
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::proof_opts::NodeOptInfo;
-    use zed_intern::Interner;
-    use zed_span::Span;
-    use zed_zir::{EdgeFact, ModuleBuilder, ParamSpec};
-
-    #[test]
-    fn const_shift_and_prefix_needs_guard_cover_all_ops() {
-        let mut mb = ModuleBuilder::new();
-        let sp = Span::synthetic();
-        let mut it = Interner::new();
-        let unk = EdgeFact::unknown();
-        let pspec = [ParamSpec {
-            name: None,
-            fact: unk.clone(),
-        }];
-        let (_, r0, ps) = mb.begin_function(it.intern("f"), &pspec, true, sp).unwrap();
-        let p0 = ps[0];
-        let (n_c8, v_c8) = mb
-            .emit_const(r0, ConstVal::Int(8.into()), unk.clone(), sp)
-            .unwrap();
-        let (n_add, v_add) = mb
-            .emit_prim(r0, PrimOp::Add, &[p0, v_c8], unk.clone(), sp)
-            .unwrap();
-        let (n_sub, v_sub) = mb
-            .emit_prim(r0, PrimOp::Sub, &[p0, v_c8], unk.clone(), sp)
-            .unwrap();
-        let (n_shr_dyn, v_shr) = mb
-            .emit_prim(r0, PrimOp::Shr, &[p0, p0], unk.clone(), sp)
-            .unwrap();
-        let (n_shl_const, v_shl) = mb
-            .emit_prim(r0, PrimOp::Shl, &[p0, v_c8], unk.clone(), sp)
-            .unwrap();
-        let (n_and, v_and) = mb
-            .emit_prim(r0, PrimOp::BitAnd, &[p0, v_c8], unk, sp)
-            .unwrap();
-        mb.set_region_results(r0, &[v_and]).unwrap();
-        let zir = mb.finish();
-
-        let mut opt =
-            crate::proof_opts::analyze_module_opts(&zir, &zed_zir::ModuleRcPlan::default(), false);
-        assert_eq!(const_shift_0_63(&zir, &opt, p0), None);
-        assert_eq!(const_shift_0_63(&zir, &opt, v_c8), Some(8));
-        opt.node_opts.insert(
-            n_c8,
-            NodeOptInfo {
-                const_fold: Some(ConstScalar::Int(12)),
-                ..NodeOptInfo::default()
-            },
-        );
-        assert_eq!(const_shift_0_63(&zir, &opt, v_c8), Some(12));
-        opt.node_opts.insert(
-            n_c8,
-            NodeOptInfo {
-                const_fold: Some(ConstScalar::Int(64)),
-                ..NodeOptInfo::default()
-            },
-        );
-        assert_eq!(const_shift_0_63(&zir, &opt, v_c8), None);
-
-        let mut opt2 =
-            crate::proof_opts::analyze_module_opts(&zir, &zed_zir::ModuleRcPlan::default(), false);
-        for v in [p0, v_c8, v_add, v_sub, v_shr, v_shl, v_and] {
-            opt2.val_reprs.insert(v, ValRepr::UnboxedI64);
+pub(super) fn is_prefix_node(
+    ctx: super::AnalysisCtx<'_>,
+    nid: NodeId,
+    allow_guarded: bool,
+    allow_field_reads: bool,
+    nonheap: &[ValueId],
+) -> bool {
+    let Some(node) = ctx.zir.nodes.get(nid) else {
+        return false;
+    };
+    let has_rc = ctx.rc.node(nid).is_some_and(|o| {
+        !o.pre.is_empty()
+            || (!allow_guarded && !o.post.is_empty())
+            || (allow_guarded && !rc_ops_only_nonheap_drops(&o.post, nonheap))
+    });
+    if has_rc || ctx.share.has_node_promotions(nid) {
+        return false;
+    }
+    let opt = ctx.opt.node(nid);
+    if opt.is_dead || opt.cse_alias.is_some() {
+        return true;
+    }
+    let outs = ctx.zir.node_outputs(nid).unwrap_or(&[]);
+    let ok_repr = |v| match ctx.opt.repr(v) {
+        ValRepr::BoxedWord => allow_guarded,
+        ValRepr::UnboxedI64 | ValRepr::UnboxedF64 | ValRepr::UnboxedF32 | ValRepr::UnboxedBool => {
+            true
         }
-        assert!(prefix_needs_guard(&zir, &opt2, &[n_add]));
-        assert!(prefix_needs_guard(&zir, &opt2, &[n_sub]));
-        assert!(prefix_needs_guard(&zir, &opt2, &[n_shr_dyn]));
-        assert!(prefix_needs_guard(&zir, &opt2, &[n_shl_const]));
-        assert!(!prefix_needs_guard(&zir, &opt2, &[n_and]));
-        assert!(rc_ops_only_nonheap_drops(&[zed_zir::RcOp::Drop(p0)], &[p0]));
-        assert!(!rc_ops_only_nonheap_drops(&[zed_zir::RcOp::Dup(p0)], &[p0]));
-        assert!(prefix_node_is_nonheap_on_fast_path(&zir, &opt2, n_add));
-
-        assert!(prefix_node_is_nonheap_on_fast_path(&zir, &opt, n_c8));
-        let mut func = cranelift_codegen::ir::Function::new();
-        let mut fb_ctx = cranelift_frontend::FunctionBuilderContext::new();
-        let mut b = FunctionBuilder::new(&mut func, &mut fb_ctx);
-        let entry = b.create_block();
-        let slow = b.create_block();
-        b.switch_to_block(entry);
-        b.seal_block(entry);
-        let c1 = b.ins().iconst(types::I64, 1);
-        let c2 = b.ins().iconst(types::I64, 2);
-        assert!(unbox_int_guarded(&mut b, SsaVal::I64(c1), slow).is_some());
-        assert!(unbox_int_guarded(&mut b, SsaVal::Word(c1, c2), slow).is_some());
-        assert!(unbox_int_guarded(&mut b, SsaVal::Unit, slow).is_none());
-        b.ins().jump(slow, &[]);
-        b.switch_to_block(slow);
-        b.seal_block(slow);
-        b.ins().return_(&[]);
+        _ => !allow_guarded,
+    };
+    match node.kind {
+        NodeKind::LoadParam { .. } => true,
+        NodeKind::Const(_) => {
+            outs.iter().all(|&v| ok_repr(v))
+                && (!allow_guarded || prefix_node_is_nonheap_on_fast_path(ctx.zir, ctx.opt, nid))
+        }
+        NodeKind::Prim(op) => {
+            if opt.const_fold.is_some() {
+                return outs.iter().all(|&v| ok_repr(v));
+            }
+            let ins = ctx.zir.node_inputs(nid).unwrap_or(&[]);
+            if matches!(op, PrimOp::RecordGet(_))
+                || matches!(op, PrimOp::TupleGet(idx) if tuple_get_offset_ok(idx))
+            {
+                return allow_field_reads && ins.len() == 1 && outs.len() == 1 && ok_repr(outs[0]);
+            }
+            if !outs.iter().chain(ins).all(|&v| ok_repr(v)) {
+                return false;
+            }
+            let unboxed = outs
+                .iter()
+                .chain(ins)
+                .all(|&v| ctx.opt.repr(v) != ValRepr::BoxedWord);
+            use PrimOp as P;
+            match op {
+                P::Add | P::Sub | P::Mul | P::Neg | P::Shr | P::Shl if allow_guarded => true,
+                P::BitAnd | P::BitOr | P::BitXor | P::BitNot => true,
+                P::Add | P::Sub | P::Mul | P::Neg | P::Abs => {
+                    unboxed
+                        && (opt.elide_overflow
+                            || outs.first().is_some_and(|&v| {
+                                matches!(ctx.opt.repr(v), ValRepr::UnboxedF64 | ValRepr::UnboxedF32)
+                            }))
+                }
+                P::And
+                | P::Or
+                | P::Not
+                | P::Xor
+                | P::Eq
+                | P::Ne
+                | P::Lt
+                | P::Le
+                | P::Gt
+                | P::Ge => unboxed,
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }

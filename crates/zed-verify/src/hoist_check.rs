@@ -325,6 +325,7 @@ const fn is_total_scalar_or_agg_prim(op: PrimOp) -> bool {
             | P::AtomIs(_)
             | P::IsAnyAtom
             | P::RecordMake
+            | P::RecordWith(_)
             | P::CastToF64
             | P::CastToF32
             | P::CastFloatFormat
@@ -358,6 +359,7 @@ const fn is_total_coll_or_str_prim(op: PrimOp) -> bool {
             | P::SetUnion
             | P::SetInter
             | P::SetDiff
+            | P::BytesMake
             | P::BytesLen
             | P::BytesConcat
             | P::RangeMakeOpen
@@ -385,7 +387,47 @@ const fn is_total_coll_or_str_prim(op: PrimOp) -> bool {
 
 pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
     match kind {
+        NodeKind::Const(_) => false,
         NodeKind::Prim(op) => !(is_total_scalar_or_agg_prim(op) || is_total_coll_or_str_prim(op)),
-        _ => false,
+        _ => true,
+    }
+}
+
+pub(super) fn is_node_fallible(module: &ZirModule, nid: NodeId, kind: NodeKind) -> bool {
+    match kind {
+        NodeKind::Const(_) => false,
+        NodeKind::Prim(PrimOp::TupleGet(idx)) => {
+            let inputs = module.node_inputs(nid).unwrap_or(&[]);
+            !matches!(
+                inputs,
+                [v] if module.edge_fact(*v).is_some_and(|f| {
+                    matches!(&f.ty, ZirType::Tuple(elems) if (idx as usize) < elems.len())
+                })
+            )
+        }
+        NodeKind::Prim(PrimOp::RecordGet(field)) => {
+            let inputs = module.node_inputs(nid).unwrap_or(&[]);
+            !matches!(
+                inputs,
+                [v] if module.edge_fact(*v).is_some_and(|f| {
+                    matches!(
+                        &f.ty,
+                        ZirType::Record(fields) if fields.iter().any(|(sym, _)| *sym == field)
+                    )
+                })
+            )
+        }
+        _ => is_fallible_kind(kind),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_fallible_kind_is_fail_closed() {
+        assert!(!is_fallible_kind(NodeKind::Const(zed_zir::ConstId(0))));
+        assert!(is_fallible_kind(NodeKind::Return));
     }
 }

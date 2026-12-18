@@ -9,7 +9,8 @@ use cranelift_module::Module;
 use zed_ds::Id;
 use zed_rt::{ObjTag, tag};
 use zed_zir::{
-    IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RcOp, RegionId, ValueId, ValueOrigin, ZirModule,
+    IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RcOp, RegionId, ValueId, ValueOrigin,
+    ZirModule, ZirType,
 };
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
@@ -158,7 +159,8 @@ pub(crate) fn can_chain_flat_out<M: Module>(
     value_has_no_dup(fl, ovid)
 }
 
-/// Emits a dominance-preserving `HEAP_PTR && ptr != 0 && rc == 1 && obj_tag == expected` check.
+/// Emits a dominance-preserving `HEAP_PTR && ptr != 0 && rc == 1 && obj_tag == expected` check
+/// using sequential short-circuit branches (no `setcc` + `and` + `testb` materialization).
 pub(crate) fn emit_chain_header_guard(
     b: &mut FunctionBuilder<'_>,
     at: Value,
@@ -166,25 +168,31 @@ pub(crate) fn emit_chain_header_guard(
     expected_tag: ObjTag,
 ) -> (HoistedMutFlat, Value) {
     let mf = MachMemFlags::trusted();
-    let (hdr_blk, ok_blk) = (b.create_block(), b.create_block());
-    let (fail_blk, join_blk) = (b.create_block(), b.create_block());
+    let (nn_blk, hdr_blk, tag_blk) = (b.create_block(), b.create_block(), b.create_block());
+    let (ok_blk, fail_blk, join_blk) = (b.create_block(), b.create_block(), b.create_block());
     b.set_cold_block(fail_blk);
     for ty in [types::I64, types::I64, types::I64, types::I8] {
         b.append_block_param(join_blk, ty);
     }
     let is_heap = b.ins().icmp_imm_s(IntCC::Equal, at, tag::HEAP_PTR as i64);
+    b.ins().brif(is_heap, nn_blk, &[], fail_blk, &[]);
+
+    b.switch_to_block(nn_blk);
+    b.seal_block(nn_blk);
     let non_null = b.ins().icmp_imm_s(IntCC::NotEqual, ap, 0);
-    let ptr_ok = b.ins().band(is_heap, non_null);
-    b.ins().brif(ptr_ok, hdr_blk, &[], fail_blk, &[]);
+    b.ins().brif(non_null, hdr_blk, &[], fail_blk, &[]);
 
     b.switch_to_block(hdr_blk);
     b.seal_block(hdr_blk);
     let rc = b.ins().load(types::I64, mf, ap, FLAT_RC_OFF);
     let is_uniq = b.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+    b.ins().brif(is_uniq, tag_blk, &[], fail_blk, &[]);
+
+    b.switch_to_block(tag_blk);
+    b.seal_block(tag_blk);
     let otag = b.ins().uload8(types::I64, mf, ap, FLAT_TAG_OFF);
     let tag_ok = b.ins().icmp_imm_s(IntCC::Equal, otag, expected_tag as i64);
-    let both_ok = b.ins().band(is_uniq, tag_ok);
-    b.ins().brif(both_ok, ok_blk, &[], fail_blk, &[]);
+    b.ins().brif(tag_ok, ok_blk, &[], fail_blk, &[]);
 
     b.switch_to_block(ok_blk);
     b.seal_block(ok_blk);
@@ -264,8 +272,10 @@ pub(crate) fn guard_and_chain_set<M: Module>(
         && let (Some(exp_tag), Some(ovid)) = (expected, out_vid)
     {
         let (mh, hdr_ok) = emit_chain_header_guard(&mut fl.builder, at, ap, exp_tag);
-        let pre_ok = idx_ok.map_or(hdr_ok, |iok| fl.builder.ins().band(hdr_ok, iok));
-        guard_step(&mut fl.builder, pre_ok, slow_blk);
+        guard_step(&mut fl.builder, hdr_ok, slow_blk);
+        if let Some(iok) = idx_ok {
+            guard_step(&mut fl.builder, iok, slow_blk);
+        }
         if !elide {
             let in_b = fl
                 .builder
@@ -333,7 +343,13 @@ pub(crate) fn pre_chain_fused_set_input<M: Module>(
     if matches!(arr_sv, SsaVal::Unit) {
         return;
     }
-    let exp = if fl.mctx.opt.repr(val_vid) == ValRepr::UnboxedF64 {
+    let is_f64 = fl.mctx.opt.repr(val_vid) == ValRepr::UnboxedF64
+        || fl
+            .mctx
+            .zir
+            .edge_fact(val_vid)
+            .is_some_and(|f| matches!(f.ty, ZirType::F64));
+    let exp = if is_f64 {
         ObjTag::FlatF64
     } else {
         ObjTag::FlatI64

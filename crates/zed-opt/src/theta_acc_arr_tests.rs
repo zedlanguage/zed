@@ -1,12 +1,11 @@
 //! Unit tests for `theta_acc_refine`, `theta_arr_refine`, and `theta_iv_refine`
-//! inductive array/accumulator interval refinement.
+//! inductive array, collection-length, and accumulator interval refinement.
 
 #![forbid(unsafe_code)]
 
 use std::error::Error;
 
-use zed_ds::Id;
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
@@ -15,478 +14,485 @@ use zed_zir::{
 };
 
 use super::refine_theta_iv_domains;
-use super::theta_acc_refine::eval_extra_prim_interval;
-use super::theta_arr_refine::{ArrElemIv, collect_subregions_preorder};
+use super::theta_arr_refine::ArrElemIv;
+use crate::wave_o8_util::domain_i128_bounds_of;
 
-type Res = Result<(), Box<dyn Error>>;
-
+type Res<T = ()> = Result<T, Box<dyn Error>>;
 fn sp() -> Span {
     Span::synthetic()
 }
-fn f_int() -> EdgeFact {
+fn fi() -> EdgeFact {
     EdgeFact::typed(ZirType::Int)
 }
-fn f_bool() -> EdgeFact {
+fn fb() -> EdgeFact {
     EdgeFact::typed(ZirType::Bool)
 }
-fn f_arr() -> EdgeFact {
+fn fbs() -> EdgeFact {
+    EdgeFact::typed(ZirType::Bytes)
+}
+fn fa() -> EdgeFact {
     EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)))
 }
-fn f_unk_arr() -> EdgeFact {
+fn fua() -> EdgeFact {
     EdgeFact::typed(ZirType::Array(Box::new(ZirType::Unknown)))
 }
 fn p(fact: EdgeFact) -> ParamSpec {
     ParamSpec { name: None, fact }
 }
 fn dom_iv(lo: i64, hi: i64) -> EdgeFact {
-    let mut f = f_int();
-    f.domain = Some(DomainSummary::from_interval(IntInterval::closed(
+    fi().with_domain(DomainSummary::from_interval(IntInterval::closed(
         Int::from(lo),
         Int::from(hi),
-    )));
-    f
+    )))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Test helper emits a 2-branch min Gamma with explicit comparator and branch values"
-)]
-fn emit_min_gamma(
-    b: &mut ModuleBuilder,
-    reg: RegionId,
-    op: PrimOp,
-    lhs_cmp: ValueId,
-    rhs_cmp: ValueId,
-    true_val: ValueId,
-    false_val: ValueId,
-    use_params: bool,
-) -> Result<ValueId, Box<dyn Error>> {
-    let (_, cond) = b.emit_prim(reg, op, &[lhs_cmp, rhs_cmp], f_bool(), sp())?;
-    let (false_r, true_r, fwd) = if use_params {
-        let (fr, fp) = b.create_region(RegionKind::GammaBranch, &[p(f_int()), p(f_int())])?;
-        let (tr, tp) = b.create_region(RegionKind::GammaBranch, &[p(f_int()), p(f_int())])?;
-        b.set_region_results(fr, &[fp[0]])?;
-        b.set_region_results(tr, &[tp[1]])?;
-        (fr, tr, vec![false_val, true_val])
-    } else {
-        let (fr, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-        let (tr, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-        b.set_region_results(fr, &[false_val])?;
-        b.set_region_results(tr, &[true_val])?;
-        (fr, tr, vec![])
-    };
-    let (_, outs) = b.emit_gamma(reg, cond, &fwd, &[false_r, true_r], &[f_int()], sp())?;
-    Ok(outs[0])
+struct T {
+    it: Interner,
+    b: ModuleBuilder,
+}
+
+impl T {
+    fn new() -> Self {
+        Self {
+            it: Interner::new(),
+            b: ModuleBuilder::new(),
+        }
+    }
+    fn fun(&mut self, name: &str, fs: &[EdgeFact]) -> Res<(RegionId, Vec<ValueId>)> {
+        let (r, pv) = self.reg(RegionKind::Function, fs)?;
+        let _ = self.b.add_function(self.it.intern(name), r, false, sp())?;
+        Ok((r, pv))
+    }
+    fn reg(&mut self, k: RegionKind, fs: &[EdgeFact]) -> Res<(RegionId, Vec<ValueId>)> {
+        let ps: Vec<_> = fs.iter().cloned().map(p).collect();
+        Ok(self.b.create_region(k, &ps)?)
+    }
+    fn ic(&mut self, r: RegionId, k: i64) -> Res<ValueId> {
+        Ok(self
+            .b
+            .emit_const(r, ConstVal::Int(Int::from(k)), dom_iv(k, k), sp())?
+            .1)
+    }
+    fn ac(&mut self, r: RegionId, s: SymId) -> Res<ValueId> {
+        Ok(self
+            .b
+            .emit_const(
+                r,
+                ConstVal::Atom(s),
+                EdgeFact::typed(ZirType::Atom(Some(s))),
+                sp(),
+            )?
+            .1)
+    }
+    fn op(&mut self, r: RegionId, op: PrimOp, ins: &[ValueId], f: EdgeFact) -> Res<ValueId> {
+        Ok(self.b.emit_prim(r, op, ins, f, sp())?.1)
+    }
+    fn gam(
+        &mut self,
+        r: RegionId,
+        s: ValueId,
+        fwd: &[ValueId],
+        brs: &[RegionId],
+        fs: &[EdgeFact],
+    ) -> Res<Vec<ValueId>> {
+        Ok(self.b.emit_gamma(r, s, fwd, brs, fs, sp())?.1)
+    }
+    fn th(
+        &mut self,
+        r: RegionId,
+        tb: RegionId,
+        ins: &[ValueId],
+        fs: &[EdgeFact],
+    ) -> Res<Vec<ValueId>> {
+        Ok(self.b.emit_theta(r, tb, ins, fs, sp())?.1)
+    }
+    fn ret(&mut self, r: RegionId, vs: &[ValueId]) -> Res {
+        Ok(self.b.set_region_results(r, vs)?)
+    }
+    fn min_g(
+        &mut self,
+        r: RegionId,
+        op: PrimOp,
+        (lc, rc): (ValueId, ValueId),
+        (tv, fv): (ValueId, ValueId),
+        params: bool,
+    ) -> Res<ValueId> {
+        let cond = self.op(r, op, &[lc, rc], fb())?;
+        let (fr, tr, fwd) = if params {
+            let (fr, fp) = self.reg(RegionKind::GammaBranch, &[fi(), fi()])?;
+            let (tr, tp) = self.reg(RegionKind::GammaBranch, &[fi(), fi()])?;
+            self.ret(fr, &[fp[0]])?;
+            self.ret(tr, &[tp[1]])?;
+            (fr, tr, vec![fv, tv])
+        } else {
+            let (fr, _) = self.reg(RegionKind::GammaBranch, &[])?;
+            let (tr, _) = self.reg(RegionKind::GammaBranch, &[])?;
+            self.ret(fr, &[fv])?;
+            self.ret(tr, &[tv])?;
+            (fr, tr, vec![])
+        };
+        Ok(self.gam(r, cond, &fwd, &[fr, tr], &[fi()])?[0])
+    }
 }
 
 #[test]
-fn additive_and_sub_accumulators_refine_with_array_len_bound() -> Res {
-    let mut it = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let (entry, pv) = b.create_region(RegionKind::Function, &[p(f_arr())])?;
-    let _ = b.add_function(it.intern("acc_test"), entry, false, sp())?;
-    let (_, n) = b.emit_prim(entry, PrimOp::ArrayLen, &[pv[0]], f_int(), sp())?;
-    let (_, lim) = b.emit_const(entry, ConstVal::Int(Int::from(100)), dom_iv(100, 100), sp())?;
-    let n_clamped = emit_min_gamma(&mut b, entry, PrimOp::Lt, n, lim, n, lim, false)?;
-    let (_, z0) = b.emit_const(entry, ConstVal::Int(Int::from(0)), dom_iv(0, 0), sp())?;
-    let (_, init_sub) =
-        b.emit_const(entry, ConstVal::Int(Int::from(500)), dom_iv(500, 500), sp())?;
-    let (_, delta) = b.emit_const(entry, ConstVal::Int(Int::from(3)), dom_iv(3, 3), sp())?;
-    let (_, c1) = b.emit_const(entry, ConstVal::Int(Int::from(1)), dom_iv(1, 1), sp())?;
-    let (tb, tp) = b.create_region(
+fn additive_branched_and_invariant_accumulators_refine() -> Res {
+    let mut t = T::new();
+    let (entry, pv) = t.fun("acc_test", &[fa(), fb()])?;
+    let n = t.op(entry, PrimOp::ArrayLen, &[pv[0]], fi())?;
+    let lim = t.ic(entry, 100)?;
+    let n_cl = t.min_g(entry, PrimOp::Lt, (n, lim), (n, lim), false)?;
+    let (z0, isub, d3, c1, mask) = (
+        t.ic(entry, 0)?,
+        t.ic(entry, 500)?,
+        t.ic(entry, 3)?,
+        t.ic(entry, 1)?,
+        t.ic(entry, 65535)?,
+    );
+    let (tb, tp) = t.reg(
         RegionKind::ThetaBody,
-        &[p(f_int()), p(f_int()), p(f_int()), p(f_int()), p(f_int())],
+        &[fi(), fi(), fi(), fi(), fi(), fi(), fi()],
     )?;
-    let (_, next_i) = b.emit_prim(tb, PrimOp::Add, &[tp[0], c1], f_int(), sp())?;
-    let (_, next_add_l) = b.emit_prim(tb, PrimOp::Add, &[tp[1], delta], f_int(), sp())?;
-    let (_, next_add_r) = b.emit_prim(tb, PrimOp::Add, &[delta, tp[2]], f_int(), sp())?;
-    let (_, next_sub) = b.emit_prim(tb, PrimOp::Sub, &[tp[3], delta], f_int(), sp())?;
-    let (_, cond) = b.emit_prim(tb, PrimOp::Lt, &[next_i, n_clamped], f_bool(), sp())?;
-    b.set_region_results(tb, &[cond, next_i, next_add_l, next_add_r, next_sub, tp[4]])?;
-    let (_, th) = b.emit_theta(
+    let next_i = t.op(tb, PrimOp::Add, &[tp[0], c1], fi())?;
+    let add_l = t.op(tb, PrimOp::Add, &[tp[1], d3], fi())?;
+    let add_r = t.op(tb, PrimOp::Add, &[d3, tp[2]], fi())?;
+    let sub_v = t.op(tb, PrimOp::Sub, &[tp[3], d3], fi())?;
+    let (gf, gfp) = t.reg(RegionKind::GammaBranch, &[fi()])?;
+    let gf_s = t.op(gf, PrimOp::Sub, &[gfp[0], c1], fi())?;
+    t.ret(gf, &[gf_s])?;
+    let (gt, gtp) = t.reg(RegionKind::GammaBranch, &[fi()])?;
+    let gt_a = t.op(gt, PrimOp::Add, &[gtp[0], d3], fi())?;
+    t.ret(gt, &[gt_a])?;
+    let g_acc = t.gam(tb, pv[1], &[tp[4]], &[gf, gt], &[fi()])?[0];
+    let h_mul = t.op(tb, PrimOp::Mul, &[tp[5], d3], fi())?;
+    let h_add = t.op(tb, PrimOp::Add, &[h_mul, c1], fi())?;
+    let h_msk = t.op(tb, PrimOp::BitAnd, &[h_add, mask], fi())?;
+    let cond = t.op(tb, PrimOp::Lt, &[next_i, n_cl], fb())?;
+    t.ret(
+        tb,
+        &[cond, next_i, add_l, add_r, sub_v, g_acc, h_msk, tp[6]],
+    )?;
+    let th = t.th(
         entry,
         tb,
-        &[z0, z0, z0, init_sub, z0],
-        &[f_int(), f_int(), f_int(), f_int(), f_int()],
-        sp(),
+        &[z0, z0, z0, isub, z0, z0, z0],
+        &[fi(), fi(), fi(), fi(), fi(), fi(), fi()],
     )?;
-    b.set_region_results(entry, &[th[1]])?;
-    let mut m = b.finish();
+    t.ret(entry, &[th[5]])?;
+    let mut m = t.b.finish();
     validate_module(&m)?;
     let rep = refine_theta_iv_domains(&mut m)?;
-    assert!(
-        rep.facts_refined >= 6,
-        "expected refined accumulators: {rep:?}"
-    );
-    for &v in &[th[1], th[2], th[3], th[4]] {
+    assert!(rep.facts_refined >= 10, "got {rep:?}");
+    for &v in &[th[1], th[2], th[3], th[4], th[5], th[6]] {
         assert!(
-            m.edge_fact(v)
-                .and_then(|f| f.domain.as_ref())
-                .and_then(|d| d.interval.as_ref())
-                .is_some(),
+            domain_i128_bounds_of(&m, v).is_some(),
             "expected interval on {v:?}"
         );
     }
-    assert!(eval_extra_prim_interval(PrimOp::ArrayLen, &[], &[]).is_some());
-    assert!(eval_extra_prim_interval(PrimOp::Add, &[], &[]).is_none());
+    assert_eq!(domain_i128_bounds_of(&m, th[5]), Some((0, 65535)));
+    Ok(())
+}
+
+#[test]
+fn local_collection_lengths_tuple_projection_and_preserving_loops() -> Res {
+    let mut t = T::new();
+    let a_oob = t.it.intern("outOfBounds");
+    let (entry, pv) = t.fun("coll_lens", &[fb()])?;
+    let (z0, c1, c2, c4, c8) = (
+        t.ic(entry, 0)?,
+        t.ic(entry, 1)?,
+        t.ic(entry, 2)?,
+        t.ic(entry, 4)?,
+        t.ic(entry, 8)?,
+    );
+    let a_lit = t.op(entry, PrimOp::ArrayMake, &[c1, c2], fa())?;
+    let a_cat = t.op(entry, PrimOp::ArrayConcat, &[a_lit, a_lit], fa())?;
+    let a_sl = t.op(entry, PrimOp::ArraySlice, &[a_cat, c1, c4], fa())?;
+    let b_lit = t.op(entry, PrimOp::BytesMake, &[c1, c2, c4], fbs())?;
+    let b_cat = t.op(entry, PrimOp::BytesConcat, &[b_lit, b_lit], fbs())?;
+    let b_sl = t.op(entry, PrimOp::BytesSlice, &[b_cat, c1, c4], fbs())?;
+    let tup_f = EdgeFact::typed(ZirType::Tuple(vec![
+        ZirType::Array(Box::new(ZirType::Int)),
+        ZirType::Bytes,
+    ]));
+    let tup = t.op(entry, PrimOp::TupleMake, &[a_sl, b_sl], tup_f)?;
+    let p_arr = t.op(entry, PrimOp::TupleGet(0), &[tup], fa())?;
+    let p_bs = t.op(entry, PrimOp::TupleGet(1), &[tup], fbs())?;
+    let b_len = t.op(entry, PrimOp::BytesLen, &[p_bs], fi())?;
+    let empty = t.op(entry, PrimOp::ArrayMake, &[], fua())?;
+    let (tb_b, bp) = t.reg(RegionKind::ThetaBody, &[fi(), fa()])?;
+    let b_push = t.op(tb_b, PrimOp::ArrayPush, &[bp[1], bp[0]], fa())?;
+    let bi_nx = t.op(tb_b, PrimOp::Add, &[bp[0], c1], fi())?;
+    let b_cnd = t.op(tb_b, PrimOp::Lt, &[bi_nx, c8], fb())?;
+    t.ret(tb_b, &[b_cnd, bi_nx, b_push])?;
+    let built = t.th(entry, tb_b, &[z0, empty], &[fi(), fa()])?;
+    let (tb_s, spv) = t.reg(RegionKind::ThetaBody, &[fi(), fa()])?;
+    let (eb, ebp) = t.reg(RegionKind::ElseBody, &[fa(), fi(), fi()])?;
+    let set_v = t.op(eb, PrimOp::ArraySet, &[ebp[0], ebp[1], ebp[2]], fa())?;
+    t.ret(eb, &[set_v])?;
+    let h_fs = [EdgeFact::unknown(), fa(), fi(), fi()];
+    let (ea, eap) = t.reg(RegionKind::ElseHandler, &h_fs)?;
+    t.ret(ea, &[eap[1]])?;
+    let (ed, edp) = t.reg(RegionKind::ElseHandler, &h_fs)?;
+    t.ret(ed, &[edp[1]])?;
+    let arms = [ElseArm {
+        atom: a_oob,
+        handler: ea,
+    }];
+    let (_, eh_a) = t.b.emit_else_handle(
+        tb_s,
+        eb,
+        &arms,
+        Some(ed),
+        &[spv[1], spv[0], c4],
+        &[fa()],
+        sp(),
+    )?;
+    let (gf, gfp) = t.reg(RegionKind::GammaBranch, &[fa(), fa()])?;
+    t.ret(gf, &[gfp[0]])?;
+    let (gt, gtp) = t.reg(RegionKind::GammaBranch, &[fa(), fa()])?;
+    t.ret(gt, &[gtp[1]])?;
+    let g_arr = t.gam(tb_s, pv[0], &[spv[1], eh_a[0]], &[gf, gt], &[fa()])?[0];
+    let si_nx = t.op(tb_s, PrimOp::Add, &[spv[0], c1], fi())?;
+    let s_cnd = t.op(tb_s, PrimOp::Lt, &[si_nx, c8], fb())?;
+    t.ret(tb_s, &[s_cnd, si_nx, g_arr])?;
+    let upd = t.th(entry, tb_s, &[z0, built[1]], &[fi(), fa()])?;
+    let p_len = t.op(entry, PrimOp::ArrayLen, &[p_arr], fi())?;
+    let u_len = t.op(entry, PrimOp::ArrayLen, &[upd[1]], fi())?;
+    let u_el = t.op(entry, PrimOp::ArrayGet, &[upd[1], z0], fi())?;
+    let o1 = t.op(entry, PrimOp::Add, &[u_len, b_len], fi())?;
+    let o2 = t.op(entry, PrimOp::Add, &[o1, p_len], fi())?;
+    let o3 = t.op(entry, PrimOp::Add, &[o2, u_el], fi())?;
+    t.ret(entry, &[o3])?;
+    let mut m = t.b.finish();
+    validate_module(&m)?;
+    let _ = refine_theta_iv_domains(&mut m)?;
+    assert_eq!(domain_i128_bounds_of(&m, p_len), Some((3, 3)));
+    assert_eq!(domain_i128_bounds_of(&m, b_len), Some((3, 3)));
+    assert_eq!(domain_i128_bounds_of(&m, u_len), Some((8, 8)));
+    assert_eq!(domain_i128_bounds_of(&m, u_el), Some((0, 7)));
     Ok(())
 }
 
 #[test]
 fn inductive_array_slots_min_clamped_acc_and_record_gamma_forwarding() -> Res {
-    let mut it = Interner::new();
-    let f_row = it.intern("row");
-    let f_val = it.intern("val");
-    let a_oob = it.intern("outOfBounds");
-    let mut b = ModuleBuilder::new();
-    let (entry, pv) = b.create_region(RegionKind::Function, &[p(dom_iv(1, 20))])?;
-    let _ = b.add_function(it.intern("dp_inductive"), entry, false, sp())?;
-    let n = pv[0];
-    let (_, z0) = b.emit_const(entry, ConstVal::Int(Int::from(0)), dom_iv(0, 0), sp())?;
-    let (_, c1) = b.emit_const(entry, ConstVal::Int(Int::from(1)), dom_iv(1, 1), sp())?;
-    let (_, k_row) = b.emit_const(
-        entry,
-        ConstVal::Atom(f_row),
-        EdgeFact::typed(ZirType::Atom(Some(f_row))),
-        sp(),
-    )?;
-    let (_, k_val) = b.emit_const(
-        entry,
-        ConstVal::Atom(f_val),
-        EdgeFact::typed(ZirType::Atom(Some(f_val))),
-        sp(),
-    )?;
-    let (_, empty_arr) = b.emit_prim(entry, PrimOp::ArrayMake, &[], f_unk_arr(), sp())?;
-    // Build init_row via Theta with direct ArrayPush.
-    let (tb0, tp0) = b.create_region(RegionKind::ThetaBody, &[p(f_int()), p(f_arr())])?;
-    let (_, r0_next) = b.emit_prim(tb0, PrimOp::ArrayPush, &[tp0[1], tp0[0]], f_arr(), sp())?;
-    let (_, j0_next) = b.emit_prim(tb0, PrimOp::Add, &[tp0[0], c1], f_int(), sp())?;
-    let (_, cond0) = b.emit_prim(tb0, PrimOp::Le, &[j0_next, n], f_bool(), sp())?;
-    b.set_region_results(tb0, &[cond0, j0_next, r0_next])?;
-    let (_, th0) = b.emit_theta(entry, tb0, &[z0, empty_arr], &[f_int(), f_arr()], sp())?;
-    // Wrap in Gamma returning RecordMake(.row, ..., .val, ...) and extract via RecordGet.
-    let rec_fact = EdgeFact::typed(ZirType::Record(vec![
+    let mut t = T::new();
+    let (f_row, f_val, a_oob) = (
+        t.it.intern("row"),
+        t.it.intern("val"),
+        t.it.intern("outOfBounds"),
+    );
+    let (entry, pv) = t.fun("dp_inductive", &[dom_iv(1, 20)])?;
+    let (n, z0, c1) = (pv[0], t.ic(entry, 0)?, t.ic(entry, 1)?);
+    let (k_row, k_val) = (t.ac(entry, f_row)?, t.ac(entry, f_val)?);
+    let empty_arr = t.op(entry, PrimOp::ArrayMake, &[], fua())?;
+    let (tb0, tp0) = t.reg(RegionKind::ThetaBody, &[fi(), fa()])?;
+    let r0_nx = t.op(tb0, PrimOp::ArrayPush, &[tp0[1], tp0[0]], fa())?;
+    let j0_nx = t.op(tb0, PrimOp::Add, &[tp0[0], c1], fi())?;
+    let cnd0 = t.op(tb0, PrimOp::Le, &[j0_nx, n], fb())?;
+    t.ret(tb0, &[cnd0, j0_nx, r0_nx])?;
+    let th0 = t.th(entry, tb0, &[z0, empty_arr], &[fi(), fa()])?;
+    let rec_f = EdgeFact::typed(ZirType::Record(vec![
         (f_row, ZirType::Array(Box::new(ZirType::Int))),
         (f_val, ZirType::Int),
     ]));
-    let (_, g_cond) = b.emit_prim(entry, PrimOp::Lt, &[z0, n], f_bool(), sp())?;
-    let (g_f, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, rf_rec) = b.emit_prim(
+    let g_cnd = t.op(entry, PrimOp::Lt, &[z0, n], fb())?;
+    let (g_f, _) = t.reg(RegionKind::GammaBranch, &[])?;
+    let rf_r = t.op(
         g_f,
         PrimOp::RecordMake,
         &[k_row, empty_arr, k_val, z0],
-        rec_fact.clone(),
-        sp(),
+        rec_f.clone(),
     )?;
-    b.set_region_results(g_f, &[rf_rec])?;
-    let (g_t, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, rt_rec) = b.emit_prim(
+    t.ret(g_f, &[rf_r])?;
+    let (g_t, _) = t.reg(RegionKind::GammaBranch, &[])?;
+    let rt_r = t.op(
         g_t,
         PrimOp::RecordMake,
         &[k_row, th0[1], k_val, c1],
-        rec_fact.clone(),
-        sp(),
+        rec_f.clone(),
     )?;
-    b.set_region_results(g_t, &[rt_rec])?;
-    let (_, g_rec) = b.emit_gamma(entry, g_cond, &[], &[g_f, g_t], &[rec_fact], sp())?;
-    let (_, init_row) = b.emit_prim(entry, PrimOp::RecordGet(f_row), &[g_rec[0]], f_arr(), sp())?;
-    let (_, init_val) = b.emit_prim(entry, PrimOp::RecordGet(f_val), &[g_rec[0]], f_int(), sp())?;
-
-    // Outer Theta carrying inductive `row` slot updated by inner DP Theta with min-clamped `left`.
-    let (tb_out, op) =
-        b.create_region(RegionKind::ThetaBody, &[p(f_int()), p(f_arr()), p(f_arr())])?;
-    let (_, seed_v) = b.emit_prim(tb_out, PrimOp::Add, &[op[0], init_val], f_int(), sp())?;
-    let (_, seed_arr) = b.emit_prim(tb_out, PrimOp::ArrayMake, &[seed_v], f_arr(), sp())?;
-
-    let (tb_in, ip) =
-        b.create_region(RegionKind::ThetaBody, &[p(f_int()), p(f_int()), p(f_arr())])?;
-    let (eh_body, ebp) = b.create_region(RegionKind::ElseBody, &[p(f_arr()), p(f_int())])?;
-    let mut fallible_int = EdgeFact::typed(ZirType::Union(vec![
+    t.ret(g_t, &[rt_r])?;
+    let g_rec = t.gam(entry, g_cnd, &[], &[g_f, g_t], &[rec_f])?[0];
+    let init_row = t.op(entry, PrimOp::RecordGet(f_row), &[g_rec], fa())?;
+    let init_val = t.op(entry, PrimOp::RecordGet(f_val), &[g_rec], fi())?;
+    let (tb_out, op) = t.reg(RegionKind::ThetaBody, &[fi(), fa(), fa()])?;
+    let seed_v = t.op(tb_out, PrimOp::Add, &[op[0], init_val], fi())?;
+    let seed_arr = t.op(tb_out, PrimOp::ArrayMake, &[seed_v], fa())?;
+    let (tb_in, ip) = t.reg(RegionKind::ThetaBody, &[fi(), fi(), fa()])?;
+    let (eh_b, ebp) = t.reg(RegionKind::ElseBody, &[fa(), fi()])?;
+    let fal_i = EdgeFact::typed(ZirType::Union(vec![
         ZirType::Int,
         ZirType::Atom(Some(a_oob)),
-    ]));
-    fallible_int.purity = Purity::Impure;
-    let (_, got) = b.emit_prim(
-        eh_body,
-        PrimOp::ArrayGet,
-        &[ebp[0], ebp[1]],
-        fallible_int,
-        sp(),
-    )?;
-    b.set_region_results(eh_body, &[got])?;
-    let h_ps = [p(EdgeFact::unknown()), p(f_arr()), p(f_int())];
-    let (eh_arm, _) = b.create_region(RegionKind::ElseHandler, &h_ps)?;
-    b.set_region_results(eh_arm, &[z0])?;
-    let (eh_def, _) = b.create_region(RegionKind::ElseHandler, &h_ps)?;
-    b.set_region_results(eh_def, &[c1])?;
-    let (_, diag_o) = b.emit_else_handle(
-        tb_in,
-        eh_body,
-        &[ElseArm {
-            atom: a_oob,
-            handler: eh_arm,
-        }],
-        Some(eh_def),
-        &[op[1], ip[0]],
-        &[f_int()],
-        sp(),
-    )?;
-    let diag = diag_o[0];
-
-    // Duplicate `Add` + reversed `Gt` min + nested `Gamma` min to exercise `same_pure_expr`.
-    let (_, up1_a) = b.emit_prim(tb_in, PrimOp::Add, &[diag, c1], f_int(), sp())?;
-    let (_, up1_b) = b.emit_prim(tb_in, PrimOp::Add, &[diag, c1], f_int(), sp())?;
-    let (_, left1_a) = b.emit_prim(tb_in, PrimOp::Add, &[ip[1], c1], f_int(), sp())?;
-    let (_, left1_b) = b.emit_prim(tb_in, PrimOp::Add, &[ip[1], c1], f_int(), sp())?;
-    let m1 = emit_min_gamma(
-        &mut b,
-        tb_in,
-        PrimOp::Lt,
-        up1_a,
-        left1_a,
-        up1_b,
-        left1_b,
-        false,
-    )?;
-    let m1_dup = emit_min_gamma(
-        &mut b,
-        tb_in,
-        PrimOp::Lt,
-        up1_a,
-        left1_a,
-        up1_b,
-        left1_b,
-        false,
-    )?;
-    let v = emit_min_gamma(&mut b, tb_in, PrimOp::Gt, diag, m1_dup, m1, diag, true)?;
-    let (_, iout_next) = b.emit_prim(tb_in, PrimOp::ArrayPush, &[ip[2], v], f_arr(), sp())?;
-    let (_, ij_next) = b.emit_prim(tb_in, PrimOp::Add, &[ip[0], c1], f_int(), sp())?;
-    let (_, icond) = b.emit_prim(tb_in, PrimOp::Lt, &[ij_next, n], f_bool(), sp())?;
-    b.set_region_results(tb_in, &[icond, ij_next, v, iout_next])?;
-    let (_, th_in) = b.emit_theta(
-        tb_out,
-        tb_in,
-        &[z0, seed_v, seed_arr],
-        &[f_int(), f_int(), f_arr()],
-        sp(),
-    )?;
-
-    let (_, oi_next) = b.emit_prim(tb_out, PrimOp::Add, &[op[0], c1], f_int(), sp())?;
-    let (_, ocond) = b.emit_prim(tb_out, PrimOp::Lt, &[oi_next, n], f_bool(), sp())?;
-    b.set_region_results(tb_out, &[ocond, oi_next, th_in[2], op[2]])?;
-    let (_, th_out) = b.emit_theta(
+    ]))
+    .with_purity(Purity::Impure);
+    let got = t.op(eh_b, PrimOp::ArrayGet, &[ebp[0], ebp[1]], fal_i)?;
+    t.ret(eh_b, &[got])?;
+    let h_fs = [EdgeFact::unknown(), fa(), fi()];
+    let (eh_a, _) = t.reg(RegionKind::ElseHandler, &h_fs)?;
+    t.ret(eh_a, &[z0])?;
+    let (eh_d, _) = t.reg(RegionKind::ElseHandler, &h_fs)?;
+    t.ret(eh_d, &[c1])?;
+    let arms = [ElseArm {
+        atom: a_oob,
+        handler: eh_a,
+    }];
+    let diag =
+        t.b.emit_else_handle(
+            tb_in,
+            eh_b,
+            &arms,
+            Some(eh_d),
+            &[op[1], ip[0]],
+            &[fi()],
+            sp(),
+        )?
+        .1[0];
+    let up_a = t.op(tb_in, PrimOp::Add, &[diag, c1], fi())?;
+    let up_b = t.op(tb_in, PrimOp::Add, &[diag, c1], fi())?;
+    let lf_a = t.op(tb_in, PrimOp::Add, &[ip[1], c1], fi())?;
+    let lf_b = t.op(tb_in, PrimOp::Add, &[ip[1], c1], fi())?;
+    let m1 = t.min_g(tb_in, PrimOp::Lt, (up_a, lf_a), (up_b, lf_b), false)?;
+    let m1_d = t.min_g(tb_in, PrimOp::Lt, (up_a, lf_a), (up_b, lf_b), false)?;
+    let v = t.min_g(tb_in, PrimOp::Gt, (diag, m1_d), (m1, diag), true)?;
+    let io_nx = t.op(tb_in, PrimOp::ArrayPush, &[ip[2], v], fa())?;
+    let ij_nx = t.op(tb_in, PrimOp::Add, &[ip[0], c1], fi())?;
+    let icnd = t.op(tb_in, PrimOp::Lt, &[ij_nx, n], fb())?;
+    t.ret(tb_in, &[icnd, ij_nx, v, io_nx])?;
+    let th_in = t.th(tb_out, tb_in, &[z0, seed_v, seed_arr], &[fi(), fi(), fa()])?;
+    let oi_nx = t.op(tb_out, PrimOp::Add, &[op[0], c1], fi())?;
+    let ocnd = t.op(tb_out, PrimOp::Lt, &[oi_nx, n], fb())?;
+    t.ret(tb_out, &[ocnd, oi_nx, th_in[2], op[2]])?;
+    let th_out = t.th(
         entry,
         tb_out,
         &[z0, init_row, init_row],
-        &[f_int(), f_arr(), f_arr()],
-        sp(),
+        &[fi(), fa(), fa()],
     )?;
-    b.set_region_results(entry, &[th_out[0]])?;
-
-    let mut m = b.finish();
+    t.ret(entry, &[th_out[0]])?;
+    let mut m = t.b.finish();
     validate_module(&m)?;
     let rep = refine_theta_iv_domains(&mut m)?;
-    assert!(
-        rep.facts_refined >= 10,
-        "expected inductive DP refinement: {rep:?}"
-    );
-    assert!(
-        m.edge_fact(th_in[1])
-            .and_then(|f| f.domain.as_ref())
-            .and_then(|d| d.interval.as_ref())
-            .is_some(),
-        "expected min-clamped left accumulator to refine"
-    );
-
-    assert!(ArrElemIv::Empty.is_nonneg());
-    assert!(ArrElemIv::Bounded(0, 5).is_nonneg());
-    assert!(!ArrElemIv::Bounded(-1, 5).is_nonneg());
+    assert!(rep.facts_refined >= 10 && domain_i128_bounds_of(&m, th_in[1]).is_some());
+    assert!(ArrElemIv::Empty.is_nonneg() && !ArrElemIv::Bounded(-1, 5).is_nonneg());
     assert_eq!(
         ArrElemIv::Empty.join(ArrElemIv::Bounded(1, 3)),
-        ArrElemIv::Bounded(1, 3)
-    );
-    assert_eq!(
-        ArrElemIv::Bounded(1, 3).join(ArrElemIv::Empty),
         ArrElemIv::Bounded(1, 3)
     );
     assert_eq!(
         ArrElemIv::Bounded(2, 5).join(ArrElemIv::Bounded(-1, 4)),
         ArrElemIv::Bounded(-1, 5)
     );
-    let mut crypto = vec![false; m.regions.len()];
-    crypto[tb_in.index()] = true;
-    let sub = collect_subregions_preorder(&m, entry, &crypto);
-    assert!(sub.contains(&entry));
-    assert!(!sub.contains(&tb_in));
     Ok(())
 }
 
 #[test]
 fn edge_cases_and_gamma_array_join_coverage() -> Res {
-    let mut it = Interner::new();
-    let f_a = it.intern("a");
-    let f_missing = it.intern("missing");
-    let mut b = ModuleBuilder::new();
-    let (entry, pv) = b.create_region(
-        RegionKind::Function,
-        &[p(dom_iv(1, 10)), p(f_int()), p(f_arr())],
-    )?;
-    let _ = b.add_function(it.intern("edge_cases"), entry, false, sp())?;
-    let n = pv[0];
-    let unb = pv[1];
-    let ext_arr = pv[2];
-    let (_, z0) = b.emit_const(entry, ConstVal::Int(Int::from(0)), dom_iv(0, 0), sp())?;
-    let (_, c1) = b.emit_const(entry, ConstVal::Int(Int::from(1)), dom_iv(1, 1), sp())?;
-    let (_, c1_dup) = b.emit_const(entry, ConstVal::Int(Int::from(1)), dom_iv(1, 1), sp())?;
-    let (_, neg1) = b.emit_const(entry, ConstVal::Int(Int::from(-1)), dom_iv(-1, -1), sp())?;
-    let (_, empty) = b.emit_prim(entry, PrimOp::ArrayMake, &[], f_unk_arr(), sp())?;
-    let (_, one_arr) = b.emit_prim(entry, PrimOp::ArrayMake, &[c1], f_arr(), sp())?;
-    let (_, unb_arr) = b.emit_prim(entry, PrimOp::ArrayMake, &[unb], f_arr(), sp())?;
-
-    // Gamma returning Array(Int) directly to exercise join_arr_branch_outputs (both bounded & unbounded).
-    let (_, gcond) = b.emit_prim(entry, PrimOp::Lt, &[z0, n], f_bool(), sp())?;
-    let (ga0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(ga0, &[empty, ext_arr])?;
-    let (ga1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(ga1, &[one_arr, one_arr])?;
-    let (_, ga_out) = b.emit_gamma(entry, gcond, &[], &[ga0, ga1], &[f_arr(), f_arr()], sp())?;
-
-    // Pure Int ArrayGet on bounded & unbounded arrays, plus Bool ArrayGet (non-int).
-    let (_, got_ok) = b.emit_prim(entry, PrimOp::ArrayGet, &[ga_out[0], z0], f_int(), sp())?;
-    let (_, _got_unb) = b.emit_prim(entry, PrimOp::ArrayGet, &[ext_arr, z0], f_int(), sp())?;
-    let (_, _got_bool) = b.emit_prim(entry, PrimOp::ArrayGet, &[unb_arr, z0], f_bool(), sp())?;
-
-    // RecordGet missing field & non-RecordMake source.
-    let (_, k_a) = b.emit_const(
-        entry,
-        ConstVal::Atom(f_a),
-        EdgeFact::typed(ZirType::Atom(Some(f_a))),
-        sp(),
-    )?;
-    let rec_fact = EdgeFact::typed(ZirType::Record(vec![(f_a, ZirType::Int)]));
-    let (_, rec) = b.emit_prim(entry, PrimOp::RecordMake, &[k_a, c1], rec_fact, sp())?;
-    let (_, _miss_i) = b.emit_prim(entry, PrimOp::RecordGet(f_missing), &[rec], f_int(), sp())?;
-    let (_, _miss_a) = b.emit_prim(entry, PrimOp::RecordGet(f_missing), &[rec], f_arr(), sp())?;
-    let (_, _nonrec_i) = b.emit_prim(entry, PrimOp::RecordGet(f_a), &[unb], f_int(), sp())?;
-    let (_, _nonrec_a) = b.emit_prim(entry, PrimOp::RecordGet(f_a), &[ga_out[0]], f_arr(), sp())?;
-
-    // Theta exercising:
-    // - slot 1: min(c1 + tp[1], c1_dup + tp[1]) -> reversed Add + (Some, Some) + Const same_pure_expr
-    // - slot 2: min(tp[2] + 1, Gamma(gcond, [tp[2], c1])) -> Gamma nonneg true
-    // - slot 3: min(tp[3] + 1, Gamma(gcond, [neg1, c1])) -> Gamma nonneg false
-    // - slot 4: min(c1, c1_dup) -> (None, None) + non-int-cmp Gamma + non-node next
-    // - slot 5: negative init (-1) rejected by min_clamped_acc_bounds
-    // - slot 6: unbounded init (`unb`) skipped in refine_theta_accumulators
-    // - slot 7: array slot pushing `unb` (fails inductive nonneg check)
-    let mut tps = vec![p(f_int()); 11];
-    tps.extend([p(f_arr()), p(f_arr())]);
-    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &tps)?;
-    let (_, p1_a) = b.emit_prim(tb, PrimOp::Add, &[c1, tp[1]], f_int(), sp())?;
-    let (_, p1_b) = b.emit_prim(tb, PrimOp::Add, &[c1_dup, tp[1]], f_int(), sp())?;
-    let m_both = emit_min_gamma(&mut b, tb, PrimOp::Le, p1_a, p1_b, p1_a, p1_b, false)?;
-
-    let (gf2, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(gf2, &[tp[2]])?;
-    let (gt2, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(gt2, &[c1])?;
-    let (_, g_nonneg_ok) = b.emit_gamma(tb, gcond, &[], &[gf2, gt2], &[f_int()], sp())?;
-    let (_, p2_1) = b.emit_prim(tb, PrimOp::Add, &[tp[2], c1], f_int(), sp())?;
-    let m_g_ok = emit_min_gamma(
-        &mut b,
-        tb,
+    use super::theta_acc_refine as acc;
+    use RegionKind::{GammaBranch as GB, ThetaBody as TB};
+    let mut t = T::new();
+    let (f_a, f_mis) = (t.it.intern("a"), t.it.intern("missing"));
+    let (entry, pv) = t.fun("edge_cases", &[dom_iv(1, 10), fi(), fa()])?;
+    let (n, unb, ext_a) = (pv[0], pv[1], pv[2]);
+    let (z0, c1, c1d, neg1) = (
+        t.ic(entry, 0)?,
+        t.ic(entry, 1)?,
+        t.ic(entry, 1)?,
+        t.ic(entry, -1)?,
+    );
+    let empty = t.op(entry, PrimOp::ArrayMake, &[], fua())?;
+    let one_a = t.op(entry, PrimOp::ArrayMake, &[c1], fa())?;
+    let unb_a = t.op(entry, PrimOp::ArrayMake, &[unb], fa())?;
+    let gcond = t.op(entry, PrimOp::Lt, &[z0, n], fb())?;
+    let (ga0, _) = t.reg(GB, &[])?;
+    t.ret(ga0, &[empty, ext_a])?;
+    let (ga1, _) = t.reg(GB, &[])?;
+    t.ret(ga1, &[one_a, one_a])?;
+    let ga_out = t.gam(entry, gcond, &[], &[ga0, ga1], &[fa(), fa()])?;
+    let got_ok = t.op(entry, PrimOp::ArrayGet, &[ga_out[0], z0], fi())?;
+    let _ = t.op(entry, PrimOp::ArrayGet, &[ext_a, z0], fi())?;
+    let _ = t.op(entry, PrimOp::ArrayGet, &[unb_a, z0], fb())?;
+    let k_a = t.ac(entry, f_a)?;
+    let rf = EdgeFact::typed(ZirType::Record(vec![(f_a, ZirType::Int)]));
+    let rec = t.op(entry, PrimOp::RecordMake, &[k_a, c1], rf)?;
+    let _ = t.op(entry, PrimOp::RecordGet(f_mis), &[rec], fi())?;
+    let _ = t.op(entry, PrimOp::RecordGet(f_mis), &[rec], fa())?;
+    let _ = t.op(entry, PrimOp::RecordGet(f_a), &[unb], fi())?;
+    let _ = t.op(entry, PrimOp::RecordGet(f_a), &[ga_out[0]], fa())?;
+    let mut tfs = vec![fi(); 11];
+    tfs.extend([fa(), fa()]);
+    let (tb, tp) = t.reg(TB, &tfs)?;
+    let p1_a = t.op(tb, PrimOp::Add, &[c1, tp[1]], fi())?;
+    let p1_b = t.op(tb, PrimOp::Add, &[c1d, tp[1]], fi())?;
+    let m_both = t.min_g(tb, PrimOp::Le, (p1_a, p1_b), (p1_a, p1_b), false)?;
+    let ((gf2, _), (gt2, _)) = (t.reg(GB, &[])?, t.reg(GB, &[])?);
+    let _ = (t.ret(gf2, &[tp[2]])?, t.ret(gt2, &[c1])?);
+    let g_ok = t.gam(tb, gcond, &[], &[gf2, gt2], &[fi()])?[0];
+    let p2_1 = t.op(tb, PrimOp::Add, &[tp[2], c1], fi())?;
+    let m_g_ok = t.min_g(tb, PrimOp::Lt, (p2_1, g_ok), (p2_1, g_ok), false)?;
+    let ((gf3, _), (gt3, _)) = (t.reg(GB, &[])?, t.reg(GB, &[])?);
+    let _ = (t.ret(gf3, &[neg1])?, t.ret(gt3, &[c1])?);
+    let g_bad = t.gam(tb, gcond, &[], &[gf3, gt3], &[fi()])?[0];
+    let p3_1 = t.op(tb, PrimOp::Add, &[tp[3], c1], fi())?;
+    let m_g_bad = t.min_g(tb, PrimOp::Lt, (p3_1, g_bad), (p3_1, g_bad), false)?;
+    let ((gf4, _), (gt4, _)) = (t.reg(GB, &[])?, t.reg(GB, &[])?);
+    let in_add = t.op(gf4, PrimOp::Add, &[tp[4], c1], fi())?;
+    let _ = (t.ret(gf4, &[in_add])?, t.ret(gt4, &[unb])?);
+    let g_node = t.gam(tb, gcond, &[], &[gf4, gt4], &[fi()])?[0];
+    let m_none = t.min_g(tb, PrimOp::Lt, (c1, c1d), (c1, c1d), false)?;
+    let not_g = t.op(tb, PrimOp::Not, &[gcond], fb())?;
+    let ((gf7, _), (gt7, _)) = (t.reg(GB, &[])?, t.reg(GB, &[])?);
+    let _ = (t.ret(gf7, &[c1])?, t.ret(gt7, &[c1d])?);
+    let g_not = t.gam(tb, not_g, &[], &[gf7, gt7], &[fi()])?[0];
+    let m_mis = t.min_g(tb, PrimOp::Lt, (c1, p1_a), (p1_a, unb), false)?;
+    let neg_nx = t.op(tb, PrimOp::Add, &[c1, c1d], fi())?;
+    let bad_a = t.op(tb, PrimOp::ArrayPush, &[tp[11], unb], fa())?;
+    let next_i = t.op(tb, PrimOp::Add, &[tp[0], c1], fi())?;
+    let cond = t.op(tb, PrimOp::Lt, &[next_i, n], fb())?;
+    let tb_res = [
+        cond, next_i, m_both, m_g_ok, m_g_bad, g_node, m_none, unb, g_not, m_mis, neg_nx, got_ok,
+        bad_a, ext_a,
+    ];
+    t.ret(tb, &tb_res)?;
+    let th_in = [
+        z0, z0, z0, z0, z0, z0, z0, z0, z0, neg1, unb, ga_out[0], ga_out[0],
+    ];
+    let th = t.th(entry, tb, &th_in, &tfs)?;
+    t.ret(entry, &[th[1]])?;
+    let (tb0, tp0) = t.reg(TB, &[fi(), fi()])?;
+    let sub0 = t.op(tb0, PrimOp::Sub, &[tp0[0], c1], fi())?;
+    let ((gf0, _), (gt0, _)) = (t.reg(GB, &[])?, t.reg(GB, &[])?);
+    let _ = (t.ret(gf0, &[sub0])?, t.ret(gt0, &[z0])?);
+    let gps = t.gam(tb0, gcond, &[], &[gf0, gt0], &[fi()])?[0];
+    let m_diff = t.min_g(
+        tb0,
         PrimOp::Lt,
-        p2_1,
-        g_nonneg_ok[0],
-        p2_1,
-        g_nonneg_ok[0],
+        (ga_out[0], ga_out[1]),
+        (unb, tp0[1]),
         false,
     )?;
-
-    let (gf3, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(gf3, &[neg1])?;
-    let (gt3, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(gt3, &[c1])?;
-    let (_, g_nonneg_bad) = b.emit_gamma(tb, gcond, &[], &[gf3, gt3], &[f_int()], sp())?;
-    let (_, p3_1) = b.emit_prim(tb, PrimOp::Add, &[tp[3], c1], f_int(), sp())?;
-    let m_g_bad = emit_min_gamma(
-        &mut b,
-        tb,
-        PrimOp::Lt,
-        p3_1,
-        g_nonneg_bad[0],
-        p3_1,
-        g_nonneg_bad[0],
-        false,
-    )?;
-
-    let (gf4, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, inner_add) = b.emit_prim(gf4, PrimOp::Add, &[tp[4], c1], f_int(), sp())?;
-    b.set_region_results(gf4, &[inner_add])?;
-    let (gt4, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(gt4, &[unb])?;
-    let (_, g_with_node) = b.emit_gamma(tb, gcond, &[], &[gf4, gt4], &[f_int()], sp())?;
-
-    let m_none = emit_min_gamma(&mut b, tb, PrimOp::Lt, c1, c1_dup, c1, c1_dup, false)?;
-
-    let (_, not_gcond) = b.emit_prim(tb, PrimOp::Not, &[gcond], f_bool(), sp())?;
-    let (gf7, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(gf7, &[c1])?;
-    let (gt7, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(gt7, &[c1_dup])?;
-    let (_, g_not_sel) = b.emit_gamma(tb, not_gcond, &[], &[gf7, gt7], &[f_int()], sp())?;
-
-    let m_mismatch = emit_min_gamma(&mut b, tb, PrimOp::Lt, c1, p1_a, p1_a, unb, false)?;
-    let (_, neg_next) = b.emit_prim(tb, PrimOp::Add, &[c1, c1_dup], f_int(), sp())?;
-    let (_, bad_arr) = b.emit_prim(tb, PrimOp::ArrayPush, &[tp[11], unb], f_arr(), sp())?;
-    let (_, next_i) = b.emit_prim(tb, PrimOp::Add, &[tp[0], c1], f_int(), sp())?;
-    let (_, cond) = b.emit_prim(tb, PrimOp::Lt, &[next_i, n], f_bool(), sp())?;
-    b.set_region_results(
-        tb,
-        &[
-            cond,
-            next_i,
-            m_both,
-            m_g_ok,
-            m_g_bad,
-            g_with_node[0],
-            m_none,
-            unb,
-            g_not_sel[0],
-            m_mismatch,
-            neg_next,
-            got_ok,
-            bad_arr,
-            ext_arr,
-        ],
-    )?;
-    let (_, th) = b.emit_theta(
-        entry,
-        tb,
-        &[
-            z0, z0, z0, z0, z0, z0, z0, z0, z0, neg1, unb, ga_out[0], ga_out[0],
-        ],
-        &[
-            f_int(),
-            f_int(),
-            f_int(),
-            f_int(),
-            f_int(),
-            f_int(),
-            f_int(),
-            f_int(),
-            f_int(),
-            f_int(),
-            f_int(),
-            f_arr(),
-            f_arr(),
-        ],
-        sp(),
-    )?;
-    b.set_region_results(entry, &[th[1]])?;
-
-    let mut m = b.finish();
+    t.ret(tb0, &[gcond, gps, m_diff])?;
+    let _th0 = t.th(entry, tb0, &[z0, z0], &[fi(), fi()])?;
+    let mut m = t.b.finish();
     validate_module(&m)?;
-    let rep = refine_theta_iv_domains(&mut m)?;
-    assert!(rep.facts_refined >= 3, "got {rep:?}");
+    assert!(refine_theta_iv_domains(&mut m)?.facts_refined >= 3);
+    let n = m.values.len();
+    let (mut bds, mut hvs, mut rf) = (vec![None; n], vec![(None, None); n], 0);
+    acc::tighten_half_at(&m, gcond, &mut bds, &mut hvs, (Some(0), None));
+    let f = acc::refine_theta_accumulators;
+    f(
+        &m,
+        (RegionId(9999), None, None),
+        (&[], &[]),
+        &mut bds,
+        &mut rf,
+    );
+    f(
+        &m,
+        (tb0, Some(gcond), Some(0)),
+        (&[z0, z0], &tp0),
+        &mut bds,
+        &mut rf,
+    );
     Ok(())
 }

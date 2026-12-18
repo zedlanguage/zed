@@ -1,13 +1,10 @@
-//! Whole-module interprocedural `Array(Int)` / `Array(Array(Int))` element-interval
-//! propagation (`#![forbid(unsafe_code)]`, `O(V + E)` per bounded round).
+//! Whole-module interprocedural array-length, array-element, and closed-world scalar
+//! interval domain propagation (`#![forbid(unsafe_code)]`, `O(V + E)` per bounded round).
 //!
-//! Tracks provable `i128` element intervals for depth-1 `[int]` and depth-2 `[[int]]`
-//! arrays across `ArrayMake`, `ArrayPush`, `ArraySet`, `ArrayConcat`, `ArraySlice`,
-//! `ArrayGet`, `Gamma`, `ElseHandle`, `Theta`, and direct `Apply` calls to closed-world
-//! `local` functions (`!exported && entry != Some(fid)`). Refines pure `ZirType::Int`
-//! `EdgeFact` domains derived from bounded array loads when proven to fit in signed
-//! `i64`, unlocking unboxed `i64` lowering without altering semantics or `@cryptosafe`
-//! functions.
+//! Tracks provable `i128` length intervals (`len1`, `len2`), element intervals (`arr1`,
+//! `arr2`), and scalar intervals (`int_iv`) across `Array*`/`Bytes*`, `RecordGet`/`TupleGet`,
+//! `Gamma`, `ElseHandle`, `Theta`, and direct `Apply` calls to closed-world `local`
+//! functions (`!exported && entry != Some(fid)`), failing closed on `@cryptosafe`.
 
 #![forbid(unsafe_code)]
 
@@ -17,15 +14,16 @@ mod eval;
 use zed_ds::Id;
 use zed_num::Int;
 use zed_zir::{
-    ApplyTarget, ConstVal, DomainSummary, FuncId, IntInterval, NodeKind, Purity, RegionId, ValueId,
-    ZirModule, ZirType, validate_module,
+    ApplyTarget, ConstVal, DomainSummary, FuncId, IntInterval, NodeKind, PrimOp, Purity, RegionId,
+    ValueId, ValueOrigin, ZirModule, ZirType, validate_module,
 };
 
-use crate::wave_o8_util::domain_i128_bounds_of;
+use crate::theta_iv_eval::{fits_i64, peel_load_param};
+use crate::wave_o8_util::{compute_region_preorder_and_crypto, domain_i128_bounds_of};
 
 const MAX_ROUNDS: usize = 4;
 
-/// Summary of interprocedural array-element domain refinement.
+/// Summary of interprocedural array-length, array-element, and scalar domain refinement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InterprocArrDomainReport {
     /// Number of pure `ZirType::Int` values whose `EdgeFact.domain` was narrowed to `i64`.
@@ -33,10 +31,31 @@ pub struct InterprocArrDomainReport {
 }
 
 impl InterprocArrDomainReport {
-    /// Returns `true` when at least one `EdgeFact.domain` was refined.
+    /// Returns `true` when at least one `EdgeFact` domain was tightened.
     #[must_use]
     pub const fn changed(self) -> bool {
         self.domains_refined > 0
+    }
+}
+
+pub(crate) fn seed_existing_bounds(
+    m: &ZirModule,
+    bounds: &mut [Option<(i128, i128)>],
+    halves: &mut [(Option<i128>, Option<i128>)],
+) {
+    for (vid, _) in m.values.iter_enumerated() {
+        let i = vid.index();
+        if let Some((lo, hi)) = domain_i128_bounds_of(m, vid) {
+            (bounds[i], halves[i]) = (Some((lo, hi)), (Some(lo), Some(hi)));
+        } else if let Some(iv) = m
+            .edge_fact(vid)
+            .and_then(|f| f.domain.as_ref()?.interval.as_ref())
+        {
+            halves[i] = (
+                iv.lo.as_ref().and_then(Int::to_i128),
+                iv.hi.as_ref().and_then(Int::to_i128),
+            );
+        }
     }
 }
 
@@ -60,8 +79,47 @@ pub(super) fn join_iv(a: Option<(i128, i128)>, b: Option<(i128, i128)>) -> Optio
         .map(|((a0, a1), (b0, b1))| (a0.min(b0), a1.max(b1)))
 }
 
+pub(super) fn intersect_iv(
+    a: Option<(i128, i128)>,
+    b: Option<(i128, i128)>,
+) -> Option<(i128, i128)> {
+    match (a, b) {
+        (Some((a0, a1)), Some((b0, b1))) => {
+            let (lo, hi) = (a0.max(b0), a1.min(b1));
+            (lo <= hi).then_some((lo, hi))
+        }
+        (x, y) => x.or(y),
+    }
+}
+
+pub(super) fn is_tighter_i64(old: Option<(i128, i128)>, (lo, hi): (i128, i128)) -> bool {
+    fits_i64(lo, hi) && old.is_none_or(|(olo, ohi)| !fits_i64(olo, ohi) || lo > olo || hi < ohi)
+}
+
 pub(super) fn join_arr(a: Option<ArrIv>, b: Option<ArrIv>) -> Option<ArrIv> {
     a.zip(b).map(|(x, y)| x.join(y))
+}
+
+pub(crate) fn slice_len_interval(
+    (l_lo, l_hi): (i128, i128),
+    start: Option<(i128, i128)>,
+    end: Option<(i128, i128)>,
+) -> (i128, i128) {
+    let diff = |len: i128, s: i128, e: i128| {
+        let lo = s.max(0).min(len);
+        e.max(0).min(len).max(lo) - lo
+    };
+    let min_l = start
+        .zip(end)
+        .map_or(0, |((_, sh), (el, _))| diff(l_lo.max(0), sh, el));
+    let hl = l_hi.max(0);
+    let max_l = match (start, end) {
+        (Some((sl, _)), Some((_, eh))) => diff(hl, sl, eh),
+        (None, Some((_, eh))) => eh.max(0).min(hl),
+        (Some((sl, _)), None) => hl - sl.max(0).min(hl),
+        (None, None) => hl,
+    };
+    (min_l, max_l.max(min_l))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,7 +127,9 @@ pub(super) struct ValFacts {
     pub(super) int_iv: Option<(i128, i128)>,
     pub(super) arr1: Option<ArrIv>,
     pub(super) arr2: Option<ArrIv>,
-    pub(super) from_arr: bool,
+    pub(super) len1: Option<(i128, i128)>,
+    pub(super) len2: Option<ArrIv>,
+    pub(super) refine_int: bool,
 }
 
 impl ValFacts {
@@ -79,7 +139,9 @@ impl ValFacts {
             int_iv,
             arr1: join_arr(self.arr1, other.arr1),
             arr2: join_arr(self.arr2, other.arr2),
-            from_arr: int_iv.is_some() && (self.from_arr || other.from_arr),
+            len1: join_iv(self.len1, other.len1),
+            len2: join_arr(self.len2, other.len2),
+            refine_int: int_iv.is_some() && (self.refine_int || other.refine_int),
         }
     }
 }
@@ -89,12 +151,12 @@ pub(super) struct PropState<'a> {
     pub(super) seed_int: Vec<Option<(i128, i128)>>,
     pub(super) vals: Vec<ValFacts>,
     pub(super) fn_ret: Vec<ValFacts>,
-    pub(super) calls: Vec<Vec<Vec<ValueId>>>,
-    pub(super) closed: Vec<bool>,
-    pub(super) crypto: Vec<bool>,
+    pub(super) calls: &'a [Vec<Vec<ValueId>>],
+    pub(super) closed: &'a [bool],
+    pub(super) crypto: &'a [bool],
 }
 
-/// Propagates provable `Array(Int)` / `Array(Array(Int))` element bounds across
+/// Propagates provable array-length, array-element, and closed-world scalar bounds across
 /// `local` function boundaries and narrows pure `ZirType::Int` `EdgeFact` domains.
 pub fn propagate_interproc_arr_domains(module: &mut ZirModule) -> InterprocArrDomainReport {
     let (n_vals, n_funcs) = (module.values.len(), module.funcs.len());
@@ -107,11 +169,7 @@ pub fn propagate_interproc_arr_domains(module: &mut ZirModule) -> InterprocArrDo
             crypto[fid.index()] = true;
         }
     }
-    let closed: Vec<bool> = module
-        .funcs
-        .iter_enumerated()
-        .map(|(fid, f)| !f.exported && module.entry != Some(fid) && !crypto[fid.index()])
-        .collect();
+    let closed = compute_closed_funcs(module, &crypto);
     let mut calls = vec![Vec::new(); n_funcs];
     for (nid, node) in module.nodes.iter_enumerated() {
         if let NodeKind::Apply {
@@ -122,6 +180,58 @@ pub fn propagate_interproc_arr_domains(module: &mut ZirModule) -> InterprocArrDo
             calls[c.index()].push(module.node_inputs(nid).unwrap_or(&[]).to_vec());
         }
     }
+    let mut total = InterprocArrDomainReport::default();
+    for _ in 0..2 {
+        let rep = run_interproc_round(module, &calls, &closed, &crypto);
+        if !rep.changed() {
+            break;
+        }
+        total.domains_refined += rep.domains_refined;
+        let iv_rep = crate::theta_iv_refine::refine_theta_iv_domains_validated(module);
+        total.domains_refined += iv_rep.facts_refined;
+        if iv_rep.facts_refined == 0 {
+            break;
+        }
+    }
+    total
+}
+
+fn compute_closed_funcs(m: &ZirModule, crypto: &[bool]) -> Vec<bool> {
+    if !m.patch_plans.is_empty() || !m.splice_plans.is_empty() {
+        return vec![false; m.funcs.len()];
+    }
+    let mut closed: Vec<bool> = m
+        .funcs
+        .iter_enumerated()
+        .map(|(fid, f)| {
+            !f.exported
+                && m.entry != Some(fid)
+                && !crypto[fid.index()]
+                && m.c_export_of(fid).is_none()
+                && !m.is_foreign_import(fid)
+        })
+        .collect();
+    for tv in &m.tier_variants {
+        if let Some(s) = closed.get_mut(tv.variant_func.index()) {
+            *s = false;
+        }
+    }
+    for ad in &m.ad_sites {
+        for f in [ad.func, ad.primal_func] {
+            if let Some(s) = closed.get_mut(f.index()) {
+                *s = false;
+            }
+        }
+    }
+    closed
+}
+
+fn run_interproc_round(
+    module: &mut ZirModule,
+    calls: &[Vec<Vec<ValueId>>],
+    closed: &[bool],
+    crypto: &[bool],
+) -> InterprocArrDomainReport {
     let seed_int = seed_initial_ints(module);
     let vals = seed_int
         .iter()
@@ -134,18 +244,17 @@ pub fn propagate_interproc_arr_domains(module: &mut ZirModule) -> InterprocArrDo
         m: module,
         seed_int,
         vals,
-        fn_ret: vec![ValFacts::default(); n_funcs],
+        fn_ret: vec![ValFacts::default(); module.funcs.len()],
         calls,
         closed,
         crypto,
     };
     run_fixed_point(&mut st);
-    let (final_vals, crypto_flags) = (st.vals, st.crypto);
-    write_back_domains(module, &final_vals, &crypto_flags)
+    let final_vals = st.vals;
+    write_back_domains(module, &final_vals)
 }
 
-/// Validated wrapper: runs [`propagate_interproc_arr_domains`] and restores on any
-/// structural validation failure.
+/// Validated wrapper: runs [`propagate_interproc_arr_domains`] and restores on validation error.
 pub fn propagate_interproc_arr_domains_validated(
     module: &mut ZirModule,
 ) -> InterprocArrDomainReport {
@@ -170,13 +279,11 @@ fn run_fixed_point(st: &mut PropState<'_>) {
             }
             eval::eval_region(st, fdef.body);
             if let Some(reg) = st.m.regions.get(fdef.body)
-                && reg.results.len() == 1
+                && let [rv] = reg.results.as_slice()
+                && st.fn_ret[fid.index()] != st.vals[rv.index()]
             {
-                let ret = st.vals[reg.results[0].index()];
-                if st.fn_ret[fid.index()] != ret {
-                    st.fn_ret[fid.index()] = ret;
-                    changed = true;
-                }
+                st.fn_ret[fid.index()] = st.vals[rv.index()];
+                changed = true;
             }
         }
         for (fid, fdef) in st.m.funcs.iter_enumerated() {
@@ -190,17 +297,17 @@ fn run_fixed_point(st: &mut PropState<'_>) {
     }
 }
 
-fn seed_initial_ints(module: &ZirModule) -> Vec<Option<(i128, i128)>> {
-    let mut out: Vec<_> = module
+fn seed_initial_ints(m: &ZirModule) -> Vec<Option<(i128, i128)>> {
+    let mut out: Vec<_> = m
         .values
         .iter_enumerated()
-        .map(|(vid, _)| domain_i128_bounds_of(module, vid))
+        .map(|(v, _)| domain_i128_bounds_of(m, v))
         .collect();
-    for (nid, node) in module.nodes.iter_enumerated() {
+    for (nid, node) in m.nodes.iter_enumerated() {
         if let NodeKind::Const(cid) = node.kind
-            && let Some(ConstVal::Int(n)) = module.consts.get(cid)
+            && let Some(ConstVal::Int(n)) = m.consts.get(cid)
             && let Some(v) = n.to_i128()
-            && let Some(&ov) = module.node_outputs(nid).and_then(|o| o.first())
+            && let Some(&ov) = m.node_outputs(nid).and_then(|o| o.first())
         {
             out[ov.index()] = Some((v, v));
         }
@@ -218,16 +325,17 @@ fn seed_closed_params(st: &mut PropState<'_>, fid: FuncId, body: RegionId) -> bo
         let joined = sites
             .iter()
             .try_fold(None::<ValFacts>, |acc, site| {
-                let f = st.vals[site.get(k)?.index()];
+                let f = st.vals.get(site.get(k)?.index()).copied()?;
                 Some(Some(acc.map_or(f, |prev| prev.join(f))))
             })
             .flatten()
             .unwrap_or_default();
+        let base = st.seed_int[pvid.index()];
+        let int_iv = intersect_iv(base, joined.int_iv);
         let next = ValFacts {
-            int_iv: st.seed_int[pvid.index()],
-            arr1: joined.arr1,
-            arr2: joined.arr2,
-            from_arr: false,
+            int_iv,
+            refine_int: int_iv.is_some_and(|niv| is_tighter_i64(base, niv)),
+            ..joined
         };
         if st.vals[pvid.index()] != next {
             st.vals[pvid.index()] = next;
@@ -237,81 +345,110 @@ fn seed_closed_params(st: &mut PropState<'_>, fid: FuncId, body: RegionId) -> bo
     changed
 }
 
-fn write_back_domains(
-    module: &mut ZirModule,
-    vals: &[ValFacts],
-    crypto: &[bool],
-) -> InterprocArrDomainReport {
-    let mut crypto_vals = vec![false; module.values.len()];
-    for (fid, fdef) in module.funcs.iter_enumerated() {
-        if crypto[fid.index()] {
-            mark_region_vals(module, fdef.body, &mut crypto_vals);
-        }
-    }
+fn write_back_domains(module: &mut ZirModule, vals: &[ValFacts]) -> InterprocArrDomainReport {
+    let (_, in_crypto) = compute_region_preorder_and_crypto(module);
     let mut report = InterprocArrDomainReport::default();
     for (vid, fact) in module.edge_facts.iter_mut().enumerate() {
-        if crypto_vals[vid]
-            || !vals[vid].from_arr
+        let in_c = module
+            .values
+            .get(ValueId(vid as u32))
+            .is_none_or(|v| in_crypto.get(v.region.index()).copied().unwrap_or(true));
+        if in_c
+            || !vals.get(vid).is_some_and(|v| v.refine_int)
             || fact.ty != ZirType::Int
             || fact.purity != Purity::Pure
-            || fact.domain.as_ref().is_some_and(domain_fits_i64)
         {
             continue;
         }
-        if let Some((lo, hi)) = vals[vid].int_iv
-            && let (Ok(lo64), Ok(hi64)) = (i64::try_from(lo), i64::try_from(hi))
+        let old_b = fact
+            .domain
+            .as_ref()
+            .and_then(|d| d.interval.as_ref())
+            .and_then(|iv| iv.lo.as_ref()?.to_i128().zip(iv.hi.as_ref()?.to_i128()));
+        if let Some((mlo, mhi)) = intersect_iv(old_b, vals[vid].int_iv)
+            && is_tighter_i64(old_b, (mlo, mhi))
+            && let (Ok(lo64), Ok(hi64)) = (i64::try_from(mlo), i64::try_from(mhi))
         {
-            let dom = fact.domain.get_or_insert_with(DomainSummary::default);
-            dom.interval = Some(IntInterval::closed(Int::from(lo64), Int::from(hi64)));
+            fact.domain
+                .get_or_insert_with(DomainSummary::default)
+                .interval = Some(IntInterval::closed(Int::from(lo64), Int::from(hi64)));
             report.domains_refined += 1;
         }
     }
     report
 }
 
-fn mark_region_vals(module: &ZirModule, rid: RegionId, out: &mut [bool]) {
-    let Some(reg) = module.regions.get(rid) else {
-        return;
+pub(super) fn infer_theta_trips(
+    st: &PropState<'_>,
+    reg: &zed_zir::Region,
+    ins: &[ValueId],
+    n: usize,
+) -> Option<(i128, i128)> {
+    let cv = peel_load_param(st.m, *reg.results.first()?);
+    let (NodeKind::Prim(cmp @ (PrimOp::Lt | PrimOp::Le)), [lhs, rhs]) = prim_node_of(st.m, cv)?
+    else {
+        return None;
     };
-    for &pv in &reg.params {
-        out[pv.index()] = true;
-    }
-    for &nid in &reg.nodes {
-        for &ov in module.node_outputs(nid).unwrap_or(&[]) {
-            out[ov.index()] = true;
-        }
-        let Some(node) = module.nodes.get(nid) else {
-            continue;
-        };
-        match node.kind {
-            NodeKind::Gamma { branches }
-            | NodeKind::ParBool { branches, .. }
-            | NodeKind::ParFork { branches, .. } => {
-                for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                    mark_region_vals(module, br, out);
-                }
-            }
-            NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
-                mark_region_vals(module, body, out);
-            }
-            NodeKind::ElseHandle {
-                body,
-                arms,
-                default_arm,
-            } => {
-                mark_region_vals(module, body, out);
-                for arm in module.else_arms(arms).unwrap_or(&[]) {
-                    mark_region_vals(module, arm.handler, out);
-                }
-                if let Some(dr) = default_arm {
-                    mark_region_vals(module, dr, out);
-                }
-            }
-            _ => {}
+    let (r_lo, r_hi) = st.vals[rhs.index()].int_iv?;
+    let adj = i128::from(cmp == PrimOp::Lt);
+    let (lim_lo, lim_hi) = (r_lo - adj, r_hi - adj);
+    for (k, (&pv, &bk)) in reg
+        .params
+        .iter()
+        .zip(reg.results.iter().skip(1))
+        .take(n)
+        .enumerate()
+    {
+        if peel_load_param(st.m, *lhs) == peel_load_param(st.m, bk)
+            && is_unit_add(st, pv, bk)
+            && let Some((ilo, ihi)) = st.vals[ins[k].index()].int_iv
+        {
+            let (t1, t0) = ((lim_hi - ilo + 1).max(1), (lim_lo - ihi + 1).max(1));
+            return Some((t0.min(t1), t1));
         }
     }
+    None
 }
 
+pub(super) fn prim_node_of(m: &ZirModule, v: ValueId) -> Option<(NodeKind, &[ValueId])> {
+    let ValueOrigin::NodeOutput { node, .. } = m.values.get(v).map(|d| d.origin)? else {
+        return None;
+    };
+    Some((m.nodes.get(node)?.kind, m.node_inputs(node)?))
+}
+
+fn is_unit_add(st: &PropState<'_>, pv: ValueId, bk: ValueId) -> bool {
+    matches!(
+        prim_node_of(st.m, peel_load_param(st.m, bk)),
+        Some((NodeKind::Prim(PrimOp::Add), [a, b]))
+            if (peel_load_param(st.m, *a) == pv && st.vals[b.index()].int_iv == Some((1, 1)))
+                || (peel_load_param(st.m, *b) == pv && st.vals[a.index()].int_iv == Some((1, 1)))
+    )
+}
+
+pub(super) fn is_bytes(m: &ZirModule, v: ValueId) -> bool {
+    m.edge_fact(v).is_some_and(|f| f.ty == ZirType::Bytes)
+}
+pub(super) fn is_any_arr(m: &ZirModule, v: ValueId) -> bool {
+    m.edge_fact(v)
+        .is_some_and(|f| matches!(f.ty, ZirType::Array(_)))
+}
+pub(super) fn is_nested_coll_arr(m: &ZirModule, v: ValueId) -> bool {
+    m.edge_fact(v).is_some_and(|f| {
+        matches!(&f.ty, ZirType::Array(i) if matches!(i.as_ref(), ZirType::Array(_) | ZirType::Bytes))
+    })
+}
+pub(super) fn is_arr1(m: &ZirModule, v: ValueId) -> bool {
+    m.edge_fact(v)
+        .is_some_and(|f| matches!(&f.ty, ZirType::Array(i) if **i == ZirType::Int))
+}
+pub(super) fn is_arr2(m: &ZirModule, v: ValueId) -> bool {
+    m.edge_fact(v).is_some_and(|f| {
+        matches!(&f.ty, ZirType::Array(i) if matches!(i.as_ref(), ZirType::Array(e) if **e == ZirType::Int))
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn domain_fits_i64(dom: &DomainSummary) -> bool {
     dom.interval.as_ref().is_some_and(|iv| {
         iv.lo

@@ -1,5 +1,6 @@
-//! Cranelift SSA emission for zero-relocation `.rodata` constant lookup tables
-//! (`Scalar8`, `BoxedWord16`, and packed deduplicated `Utf8Str`).
+//! Cranelift SSA emission for branchless `select` CMOV chains (`1..=4` arms)
+//! and zero-relocation `.rodata` constant lookup tables (`Scalar8`,
+//! `BoxedWord16`, and packed deduplicated `Utf8Str`).
 
 #![forbid(unsafe_code)]
 
@@ -30,6 +31,60 @@ fn define_rodata<M: Module>(
     fl.mctx.clif.define_data(did, &desc)?;
     let gv = fl.mctx.clif.declare_data_in_func(did, fl.builder.func);
     Ok(fl.builder.ins().symbol_value(types::I64, gv))
+}
+
+fn emit_select_scalar<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    key_i64: Value,
+    valid_opt: Option<Value>,
+    kind: ScalarLutKind,
+    cases: &[(i64, u64)],
+    default_bits: u64,
+    out_repr: ValRepr,
+) -> SsaVal {
+    let def_v = fl.builder.ins().iconst(types::I64, default_bits as i64);
+    let mut acc = def_v;
+    for &(k, bits) in cases {
+        let kv = fl.builder.ins().iconst(types::I64, k);
+        let eq = fl.builder.ins().icmp(IntCC::Equal, key_i64, kv);
+        let cv = fl.builder.ins().iconst(types::I64, bits as i64);
+        acc = fl.builder.ins().select(eq, cv, acc);
+    }
+    if let Some(valid) = valid_opt {
+        acc = fl.builder.ins().select(valid, acc, def_v);
+    }
+    decode_scalar_lut_val(fl, kind, acc, out_repr)
+}
+
+fn emit_select_word<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    key_i64: Value,
+    valid_opt: Option<Value>,
+    cases: &[(i64, u64, u64)],
+    default_tag: u64,
+    default_payload: u64,
+) -> SsaVal {
+    let uniform_tag = cases.iter().all(|&(_, t, _)| t == default_tag);
+    let def_t = fl.builder.ins().iconst(types::I64, default_tag as i64);
+    let def_p = fl.builder.ins().iconst(types::I64, default_payload as i64);
+    let (mut acc_t, mut acc_p) = (def_t, def_p);
+    for &(k, t, p) in cases {
+        let kv = fl.builder.ins().iconst(types::I64, k);
+        let eq = fl.builder.ins().icmp(IntCC::Equal, key_i64, kv);
+        if !uniform_tag {
+            let tv = fl.builder.ins().iconst(types::I64, t as i64);
+            acc_t = fl.builder.ins().select(eq, tv, acc_t);
+        }
+        let pv = fl.builder.ins().iconst(types::I64, p as i64);
+        acc_p = fl.builder.ins().select(eq, pv, acc_p);
+    }
+    if let Some(valid) = valid_opt {
+        if !uniform_tag {
+            acc_t = fl.builder.ins().select(valid, acc_t, def_t);
+        }
+        acc_p = fl.builder.ins().select(valid, acc_p, def_p);
+    }
+    SsaVal::Word(acc_t, acc_p)
 }
 
 fn emit_rodata_lut_load<M: Module>(
@@ -151,23 +206,20 @@ fn apply_shared_rc<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, rid: RegionId, o
     }
 }
 
-/// Lowers a validated [`PreparedLut`] into bounded `.rodata` load IR preserving
-/// shared outer Perceus RC operations.
-pub(super) fn emit_prepared_lut<M: Module>(
+fn emit_rodata_range_check<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    plan: &SwitchPlan,
-    prep: PreparedLut,
-    out_repr: ValRepr,
-) -> Result<RegionOutcome, CodegenError> {
-    let (key_i64, valid_opt) = extract_switch_key_guarded(fl, plan.scrut, plan.kind);
-    apply_shared_rc(fl, plan.default_rid, &prep.pre_rc);
-    let delta = if prep.lo == 0 {
+    key_i64: Value,
+    valid_opt: Option<Value>,
+    lo: i64,
+    span: usize,
+) -> (Value, Value) {
+    let delta = if lo == 0 {
         key_i64
     } else {
-        let base = fl.builder.ins().iconst(types::I64, prep.lo);
+        let base = fl.builder.ins().iconst(types::I64, lo);
         fl.builder.ins().isub(key_i64, base)
     };
-    let span_v = fl.builder.ins().iconst(types::I64, prep.span as i64);
+    let span_v = fl.builder.ins().iconst(types::I64, span as i64);
     let in_bounds = fl
         .builder
         .ins()
@@ -176,12 +228,37 @@ pub(super) fn emit_prepared_lut<M: Module>(
         Some(v) => fl.builder.ins().band(v, in_bounds),
         None => in_bounds,
     };
+    (delta, in_range)
+}
+
+/// Lowers a validated [`PreparedLut`] into branchless `select` CMOV IR or
+/// bounded `.rodata` load IR while preserving shared outer Perceus RC ops.
+pub(super) fn emit_prepared_lut<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    plan: &SwitchPlan,
+    prep: PreparedLut,
+    out_repr: ValRepr,
+) -> Result<RegionOutcome, CodegenError> {
+    let (key_i64, valid_opt) = extract_switch_key_guarded(fl, plan.scrut, plan.kind);
+    apply_shared_rc(fl, plan.default_rid, &prep.pre_rc);
     let res = match prep.table {
+        LutTable::SelectScalar {
+            kind,
+            cases,
+            default_bits,
+        } => emit_select_scalar(fl, key_i64, valid_opt, kind, &cases, default_bits, out_repr),
+        LutTable::SelectWord {
+            cases,
+            default_tag,
+            default_payload,
+        } => emit_select_word(fl, key_i64, valid_opt, &cases, default_tag, default_payload),
         LutTable::Scalar8 {
             kind,
             table,
             default_bits,
         } => {
+            let (delta, in_range) =
+                emit_rodata_range_check(fl, key_i64, valid_opt, prep.lo, prep.span);
             let (raw, _) = emit_rodata_lut_load(fl, delta, in_range, table, default_bits, None)?;
             decode_scalar_lut_val(fl, kind, raw, out_repr)
         }
@@ -190,6 +267,8 @@ pub(super) fn emit_prepared_lut<M: Module>(
             default_tag,
             default_payload,
         } => {
+            let (delta, in_range) =
+                emit_rodata_range_check(fl, key_i64, valid_opt, prep.lo, prep.span);
             let (t, p_opt) = emit_rodata_lut_load(
                 fl,
                 delta,
@@ -204,7 +283,11 @@ pub(super) fn emit_prepared_lut<M: Module>(
             table,
             blob,
             default_desc,
-        } => emit_utf8_str_lut(fl, delta, in_range, table, blob, default_desc)?,
+        } => {
+            let (delta, in_range) =
+                emit_rodata_range_check(fl, key_i64, valid_opt, prep.lo, prep.span);
+            emit_utf8_str_lut(fl, delta, in_range, table, blob, default_desc)?
+        }
     };
     apply_shared_rc(fl, plan.default_rid, &prep.post_rc);
     Ok(RegionOutcome::Value(vec![res]))

@@ -7,7 +7,8 @@ use std::collections::hash_map::Entry;
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    IdSpan, NodeId, NodeKind, Purity, RegionId, RegionKind, ValueId, ZirModule, validate_module,
+    IdSpan, NodeId, NodeKind, Purity, RegionId, RegionKind, ValueId, ZirModule, ZirType,
+    validate_module,
 };
 
 use super::model::{
@@ -16,7 +17,7 @@ use super::model::{
 };
 use super::region::{
     RegionTree, build_region_tree, build_theta_invariant_param_map, compute_hoist_digest,
-    compute_region_topo_orders, is_fallible_kind, region_dominates,
+    compute_region_topo_orders, is_node_fallible, region_dominates,
 };
 
 /// Runs strictly iterative `O(V + E)` soft-reactive hoisting over `module` according
@@ -222,7 +223,7 @@ fn check_trap_safety(
         out.edge_fact(v)
             .is_some_and(|f| crate::laws::guards::type_admits_atom(&f.ty))
     });
-    let fallible = (is_fallible_kind(kind) || out_admits_atom)
+    let fallible = (is_node_fallible(out, nid, kind) || out_admits_atom)
         && !plan.discharged_fallible_nodes.contains(&nid);
     if !fallible {
         return None;
@@ -253,11 +254,10 @@ fn check_node_safety(
     if plan.secret_nodes.contains(&nid) || tree.in_crypto[from_region.index()] {
         return Some(HoistRefusalReason::SecretOrCryptosafe);
     }
-    let out_impure = out
-        .node_outputs(nid)
-        .unwrap_or(&[])
-        .iter()
-        .any(|&v| out.edge_fact(v).is_some_and(|f| f.purity != Purity::Pure));
+    let out_impure = out.node_outputs(nid).unwrap_or(&[]).iter().any(|&v| {
+        out.edge_fact(v)
+            .is_some_and(|f| f.purity != Purity::Pure || matches!(f.ty, ZirType::State(_)))
+    });
     if matches!(kind, NodeKind::PortCall { .. }) || out_impure || plan.impure_nodes.contains(&nid) {
         return Some(HoistRefusalReason::ImpureNode);
     }
@@ -467,7 +467,7 @@ pub fn discover_pure_hoist_plan(module: &ZirModule) -> HoistPlan {
         for &nid in &orders[rid.index()] {
             let ok = module.nodes.get(nid).is_some_and(|n| {
                 matches!(n.kind, NodeKind::Const(_) | NodeKind::Prim(_))
-                    && !is_fallible_kind(n.kind)
+                    && !is_node_fallible(module, nid, n.kind)
             }) && module.node_outputs(nid).unwrap_or(&[]).iter().all(|&v| {
                 module.edge_fact(v).is_none_or(|f| {
                     f.purity == Purity::Pure && !crate::laws::guards::type_admits_atom(&f.ty)

@@ -24,7 +24,7 @@ use crate::wave_o8_util::compute_region_preorder_and_crypto;
 
 use super::super::signs::{
     ValueSignFacts, const_int_i64, int_interval_fact, is_exact_int_carrier, is_unit_increment_of,
-    peel_load_param, prove_value_signs,
+    peel_load_param, prove_value_signs, value_bounds_i128,
 };
 use super::super::{LoopEmit, LoopNestOptReport, append_theta_slot, set_node_io};
 use super::resolve_to_outer;
@@ -356,11 +356,7 @@ fn rewrite_affine_sites(
         let aff_p = if let Some(&existing) = dedup.get(&key) {
             existing
         } else {
-            let aff_f = if site.non_neg {
-                int_interval_fact(0, None)
-            } else {
-                EdgeFact::typed(ZirType::Int)
-            };
+            let (aff_f, next_f) = affine_slot_facts(module, site);
             let aff_0 = emit_affine_init(module, batch, parent_rid, theta_nid, site, &aff_f, sp);
             let s_in_body = ensure_stride_in_body(
                 module,
@@ -378,7 +374,7 @@ fn rewrite_affine_sites(
                 anc,
                 PrimOp::Add,
                 &[p, s_in_body],
-                aff_f,
+                next_f,
             );
             if let Some(breg) = module.regions.get_mut(body_rid) {
                 breg.results.push(next_v);
@@ -392,6 +388,26 @@ fn rewrite_affine_sites(
     set_node_io(module, theta_nid, &t_ins, &t_outs);
 }
 
+fn affine_slot_facts(module: &ZirModule, site: AffineSite) -> (EdgeFact, EdgeFact) {
+    let fallback = if site.non_neg {
+        int_interval_fact(0, None)
+    } else {
+        EdgeFact::typed(ZirType::Int)
+    };
+    let Some((lo, hi)) = value_bounds_i128(module, site.target_out) else {
+        return (fallback.clone(), fallback);
+    };
+    let (Ok(l64), Ok(h64)) = (i64::try_from(lo), i64::try_from(hi)) else {
+        return (fallback.clone(), fallback);
+    };
+    let aff_f = int_interval_fact(l64, Some(h64));
+    let next_f = value_bounds_i128(module, site.stride_outer)
+        .and_then(|(sl, sh)| lo.checked_add(sl).zip(hi.checked_add(sh)))
+        .and_then(|(nl, nh)| i64::try_from(nl).ok().zip(i64::try_from(nh).ok()))
+        .map_or(fallback, |(nl, nh)| int_interval_fact(nl, Some(nh)));
+    (aff_f, next_f)
+}
+
 fn emit_affine_init(
     module: &mut ZirModule,
     batch: &mut RewriteBatch,
@@ -401,6 +417,28 @@ fn emit_affine_init(
     aff_f: &EdgeFact,
     sp: Span,
 ) -> ValueId {
+    let prod_f = value_bounds_i128(module, site.iv_init)
+        .zip(value_bounds_i128(module, site.stride_outer))
+        .and_then(|((al, ah), (bl, bh))| {
+            let cs = [
+                al.checked_mul(bl)?,
+                al.checked_mul(bh)?,
+                ah.checked_mul(bl)?,
+                ah.checked_mul(bh)?,
+            ];
+            let (pl, ph) = (*cs.iter().min()?, *cs.iter().max()?);
+            i64::try_from(pl).ok().zip(i64::try_from(ph).ok())
+        })
+        .map_or_else(
+            || {
+                if site.non_neg {
+                    int_interval_fact(0, None)
+                } else {
+                    EdgeFact::typed(ZirType::Int)
+                }
+            },
+            |(pl, ph)| int_interval_fact(pl, Some(ph)),
+        );
     let mut em = LoopEmit::new(module, batch, sp);
     if const_int_i64(em.m, site.iv_init) == Some(0) {
         return match site.base_outer {
@@ -413,7 +451,7 @@ fn emit_affine_init(
         Some(theta_nid),
         PrimOp::Mul,
         &[site.iv_init, site.stride_outer],
-        aff_f.clone(),
+        prod_f,
     );
     match site.base_outer {
         Some(b) => em.prim(

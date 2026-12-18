@@ -1,10 +1,14 @@
-//! Cranelift SSA `.rodata` constant lookup-table (`LUT`), dense `br_table`
-//! jump-table, and iterative balanced binary-split switch lowering plus CLIF
-//! IR dump helper (`R2-02` `switch-gen` + `R9-04b` `match-switch-lut`).
+//! Cranelift SSA `.rodata` constant lookup-table (`LUT`), branchless `select`
+//! CMOV, dense `br_table` jump-table, and iterative balanced binary-split
+//! switch lowering plus CLIF IR dump helper (`R2-02` `switch-gen` + `R9-04b`).
 
+mod atom_key;
 pub(crate) mod interval_set;
 mod lut;
 mod lut_emit;
+mod lut_pack;
+#[cfg(test)]
+mod lut_tests;
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -14,7 +18,6 @@ use cranelift_codegen::ir::{Block, BlockCall, InstBuilder, JumpTableData, Value,
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use zed_rt::tag;
 use zed_zir::{ModuleRcPlan, RegionId, ValueId, ZirModule};
 
 use crate::abi_map::{AtomTable, SsaVal, ValRepr, convert_repr};
@@ -96,7 +99,7 @@ fn should_use_br_table(slice: &[(i64, Block)]) -> Option<(i64, usize)> {
         return None;
     }
     let span = u128::try_from(i128::from(hi) - i128::from(lo) + 1).ok()?;
-    if span <= MAX_BR_TABLE_SPAN && (slice.len() * 4 >= span as usize || span <= 16) {
+    if span <= MAX_BR_TABLE_SPAN && (slice.len() * 6 >= span as usize || span <= 32) {
         Some((lo, span as usize))
     } else {
         None
@@ -148,7 +151,8 @@ fn emit_br_table(
 }
 
 /// Attempts to collapse a right-nested 2-way `Gamma` decision chain into a
-/// single multi-way `br_table` / balanced binary-split switch preserving RC.
+/// branchless `select` CMOV, `.rodata` LUT, or `br_table` / binary-split switch
+/// while preserving RC semantics.
 #[expect(
     clippy::too_many_arguments,
     reason = "lowers collapsed Gamma switch chains with forwarded region parameters and tail context"
@@ -315,52 +319,7 @@ pub(super) fn extract_switch_key_guarded<M: Module>(
             Some(base),
         ),
     };
-    decode_switch_key_val(fl, kind, val, release_src)
-}
-
-fn decode_switch_key_val<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    kind: SwitchKind,
-    val: SsaVal,
-    release_src: Option<ValueId>,
-) -> (Value, Option<Value>) {
-    match (kind, val) {
-        (SwitchKind::Int, SsaVal::I64(v)) | (SwitchKind::Atom, SsaVal::Atom(v)) => (v, None),
-        (SwitchKind::Atom, SsaVal::Word(wt, wp)) => {
-            let callee = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
-            let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
-            let id = fl.builder.inst_results(call)[0];
-            if let Some(base) = release_src {
-                let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, base);
-                let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-                fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
-            }
-            let zero = fl.builder.ins().iconst(types::I64, 0);
-            let valid = fl
-                .builder
-                .ins()
-                .icmp(IntCC::SignedGreaterThanOrEqual, id, zero);
-            (id, Some(valid))
-        }
-        (SwitchKind::Int, SsaVal::Word(wt, wp)) => {
-            if let Some(base) = release_src {
-                let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, base);
-                let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-                fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
-            }
-            let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            let is_int = fl.builder.ins().icmp(IntCC::Equal, wt, int_tag);
-            (wp, Some(is_int))
-        }
-        _ => {
-            let zero = fl.builder.ins().iconst(types::I64, 0);
-            let fls = fl.builder.ins().iconst(types::I8, 0);
-            (zero, Some(fls))
-        }
-    }
+    atom_key::decode_switch_key_val(fl, kind, val, release_src)
 }
 
 /// Summary of one recognized RVSDG `Gamma` switch decision chain (`match_plan`).
@@ -468,4 +427,23 @@ fn dump_module_clif_inner(
     let (_, dump) =
         lower_module_with_clif_dump(p_zir, p_rc, &opt_plan, &mut obj, rt, atoms, share_roots)?;
     Ok(dump)
+}
+
+#[cfg(test)]
+mod tests {
+    use cranelift_codegen::ir::Block;
+
+    use super::should_use_br_table;
+
+    #[test]
+    fn should_use_br_table_density_and_bounds() {
+        let b = Block::from_u32(0);
+        assert_eq!(should_use_br_table(&[(0, b), (1, b)]), None);
+        assert_eq!(should_use_br_table(&[(5, b), (4, b), (3, b)]), None);
+        assert_eq!(
+            should_use_br_table(&[(0, b), (10, b), (31, b)]),
+            Some((0, 32))
+        );
+        assert_eq!(should_use_br_table(&[(0, b), (50, b), (100, b)]), None);
+    }
 }

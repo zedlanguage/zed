@@ -12,10 +12,11 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_bytes_fast::emit_fused_bytes_get;
 use crate::ssa_coll::emit_array_get_slow;
+use crate::ssa_flat_field_load::{coll_may_be_array_or_bytes, emit_fused_flat_or_bytes_get};
 use crate::ssa_flat_header_licm::{flat_len_val, flat_tag_val};
 use crate::ssa_flat_mut_licm::{FusedElse, try_unswitched_get, try_unswitched_set};
 #[path = "ssa_flat_else_prefix.rs"]
-mod ssa_flat_else_prefix;
+pub(crate) mod ssa_flat_else_prefix;
 
 use crate::ssa_flat_vec::ssa_flat_chain;
 use crate::ssa_flat_vec::{
@@ -44,83 +45,20 @@ struct AnalysisCtx<'a> {
     share: &'a ShareLowerIndex,
 }
 
-fn is_prefix_node(
-    ctx: AnalysisCtx<'_>,
-    nid: NodeId,
-    allow_guarded: bool,
-    nonheap: &[ValueId],
-) -> bool {
-    let Some(node) = ctx.zir.nodes.get(nid) else {
-        return false;
-    };
-    let has_rc = ctx.rc.node(nid).is_some_and(|o| {
-        !o.pre.is_empty()
-            || (!allow_guarded && !o.post.is_empty())
-            || (allow_guarded && !ssa_flat_else_prefix::rc_ops_only_nonheap_drops(&o.post, nonheap))
-    });
-    if has_rc || ctx.share.has_node_promotions(nid) {
-        return false;
-    }
-    let opt = ctx.opt.node(nid);
-    if opt.is_dead || opt.cse_alias.is_some() {
-        return true;
-    }
-    let outs = ctx.zir.node_outputs(nid).unwrap_or(&[]);
-    let ok_repr = |v| {
-        use ValRepr as R;
-        match ctx.opt.repr(v) {
-            R::BoxedWord => allow_guarded,
-            R::UnboxedI64 | R::UnboxedF64 | R::UnboxedF32 | R::UnboxedBool => true,
-            _ => !allow_guarded,
+impl<'a> AnalysisCtx<'a> {
+    fn from_fl<M: Module>(fl: &'a FuncLowerCtx<'_, '_, M>) -> Self {
+        Self {
+            zir: fl.mctx.zir,
+            rc: fl.mctx.rc,
+            opt: fl.mctx.opt,
+            share: &fl.mctx.share,
         }
-    };
-    match node.kind {
-        NodeKind::LoadParam { .. } => true,
-        NodeKind::Const(_) => outs.iter().all(|&v| ok_repr(v)),
-        NodeKind::Prim(op) => {
-            if opt.const_fold.is_some() {
-                return outs.iter().all(|&v| ok_repr(v));
-            }
-            let ins = ctx.zir.node_inputs(nid).unwrap_or(&[]);
-            if !outs.iter().chain(ins).all(|&v| ok_repr(v)) {
-                return false;
-            }
-            let unboxed = outs
-                .iter()
-                .chain(ins)
-                .all(|&v| ctx.opt.repr(v) != ValRepr::BoxedWord);
-            use PrimOp as P;
-            match op {
-                P::Add | P::Sub if allow_guarded => true,
-                P::Shr | P::Shl if allow_guarded => true,
-                P::BitAnd | P::BitOr | P::BitXor | P::BitNot => true,
-                P::Add | P::Sub | P::Mul | P::Neg | P::Abs => {
-                    unboxed
-                        && (opt.elide_overflow
-                            || outs.first().is_some_and(|&v| {
-                                matches!(ctx.opt.repr(v), ValRepr::UnboxedF64 | ValRepr::UnboxedF32)
-                            }))
-                }
-                P::And
-                | P::Or
-                | P::Not
-                | P::Xor
-                | P::Eq
-                | P::Ne
-                | P::Lt
-                | P::Le
-                | P::Gt
-                | P::Ge => unboxed,
-                _ => false,
-            }
-        }
-        _ => false,
     }
 }
 
 #[cfg(test)]
 fn is_pure_unboxed_prefix_node(ctx: AnalysisCtx<'_>, nid: NodeId) -> bool {
-    is_prefix_node(ctx, nid, false, &[])
+    ssa_flat_else_prefix::is_prefix_node(ctx, nid, false, false, &[])
 }
 
 fn eval_pure_prefix_nodes<M: Module>(
@@ -170,9 +108,10 @@ fn find_flat_body_tail_node(
         });
     let opt = ctx.opt.node(last_nid);
     let nouts = ctx.zir.node_outputs(last_nid).unwrap_or(&[]);
+    let allow_fields = !matches!(kind, FusedKind::Set);
     let mut nonheap = Vec::new();
     for &pn in prefix {
-        if !is_prefix_node(ctx, pn, true, &nonheap) {
+        if !ssa_flat_else_prefix::is_prefix_node(ctx, pn, true, allow_fields, &nonheap) {
             return None;
         }
         if ssa_flat_else_prefix::prefix_node_is_nonheap_on_fast_path(ctx.zir, ctx.opt, pn)
@@ -193,15 +132,29 @@ fn find_flat_body_tail_node(
         || opt.const_fold.is_some()
         || nouts.len() != 1
         || nouts[0] != reg.results[0];
-    if bad {
-        return None;
-    }
-    Some((prefix.to_vec(), last_nid, kind))
+    (!bad).then(|| (prefix.to_vec(), last_nid, kind))
 }
 
-/// Attempts to fuse an `ElseHandle` whose body ends in `ArrayGet` or `ArraySet`
-/// (with optional pure scalar prefix ops like `j - 1`) so the inline `FlatI64`/`FlatF64`
-/// fast path jumps directly to `merge_blk` with zero atom-dispatch checks.
+fn fused_out_repr_ok(kind: FusedKind, out_repr: ValRepr) -> bool {
+    match kind {
+        FusedKind::Get => matches!(
+            out_repr,
+            ValRepr::UnboxedI64 | ValRepr::UnboxedF64 | ValRepr::UnboxedF32 | ValRepr::BoxedWord
+        ),
+        FusedKind::BytesGet => {
+            matches!(
+                out_repr,
+                ValRepr::UnboxedI64 | ValRepr::UnboxedF64 | ValRepr::BoxedWord
+            )
+        }
+        FusedKind::StrByteAt => matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord),
+        FusedKind::Set => true,
+    }
+}
+
+/// Attempts to fuse an `ElseHandle` whose body ends in `ArrayGet`/`ArraySet`/`BytesGet`/`StrByteAt`
+/// (with optional guarded scalar or borrowed record/tuple field prefix ops) so the inline fast path
+/// jumps directly to `merge_blk` with zero atom-dispatch checks.
 pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -212,29 +165,14 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
     if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
         return Ok(None);
     }
-    let actx = AnalysisCtx {
-        zir: fl.mctx.zir,
-        rc: fl.mctx.rc,
-        opt: fl.mctx.opt,
-        share: &fl.mctx.share,
-    };
+    let actx = AnalysisCtx::from_fl(fl);
     let (Some((prefix, nid, kind)), Some(&out_repr)) = (
         find_flat_body_tail_node(actx, body, outputs),
         out_reprs.first(),
     ) else {
         return Ok(None);
     };
-    if matches!(kind, FusedKind::Get | FusedKind::BytesGet)
-        && !matches!(
-            out_repr,
-            ValRepr::UnboxedI64 | ValRepr::UnboxedF64 | ValRepr::BoxedWord
-        )
-    {
-        return Ok(None);
-    }
-    if matches!(kind, FusedKind::StrByteAt)
-        && !matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord)
-    {
+    if !fused_out_repr_ok(kind, out_repr) {
         return Ok(None);
     }
     let out_vid = outputs.first().copied();
@@ -263,10 +201,13 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
             let cfg = (out_vid, p_slow.is_none(), out_repr, elide_bounds);
             emit_fused_set(fl, nid, &inputs, cfg, out_reprs)
         }
-        FusedKind::BytesGet => {
-            let r = emit_fused_bytes_get(fl, &inputs, out_repr, out_reprs, elide_bounds);
-            FusedElse::guarded(r)
-        }
+        FusedKind::BytesGet => FusedElse::guarded(emit_fused_bytes_get(
+            fl,
+            &inputs,
+            out_repr,
+            out_reprs,
+            elide_bounds,
+        )),
         FusedKind::StrByteAt => {
             FusedElse::guarded(emit_fused_str_byte_at(fl, &inputs, out_repr, out_reprs))
         }
@@ -277,6 +218,45 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
         )),
         (_, f) => Ok(Some(f)),
     }
+}
+
+fn emit_fused_get_unhoisted<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    (ct, cp): (Value, Value),
+    (idx_ok, idx_reg, elide): (Option<Value>, Value, bool),
+    (may_arr, want_bytes): (bool, bool),
+    out_repr: ValRepr,
+    (slow_blk, merge_blk): (cranelift_codegen::ir::Block, cranelift_codegen::ir::Block),
+) {
+    let hoisted = (out_repr != ValRepr::UnboxedF32)
+        .then(|| fl.mctx.ext.hoisted_flat_vecs.get(cp))
+        .flatten();
+    if hoisted.is_none() && (out_repr == ValRepr::UnboxedF32 || want_bytes) {
+        emit_fused_flat_or_bytes_get(
+            fl,
+            (ct, cp),
+            (idx_ok, idx_reg, elide),
+            (may_arr, want_bytes),
+            out_repr,
+            (slow_blk, merge_blk),
+        );
+        return;
+    }
+    if hoisted.is_none() {
+        guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
+    } else if let Some(ok) = idx_ok {
+        guard_step(&mut fl.builder, ok, slow_blk);
+    }
+    let obj_tag = flat_tag_val(fl, cp, hoisted);
+    let tag_ok = emit_flat_get_tag_ok(&mut fl.builder, obj_tag, out_repr);
+    guard_step(&mut fl.builder, tag_ok, slow_blk);
+    if !elide {
+        let len = flat_len_val(fl, cp, hoisted);
+        let in_b = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx_reg, len);
+        guard_step(&mut fl.builder, in_b, slow_blk);
+    }
+    let v = emit_flat_get_load(&mut fl.builder, cp, idx_reg, obj_tag, out_repr);
+    jump_ssa(&mut fl.builder, merge_blk, v);
 }
 
 fn emit_fused_get<M: Module>(
@@ -291,6 +271,7 @@ fn emit_fused_get<M: Module>(
     let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (idx_ok, idx_reg, elide) = extract_fused_index(&mut fl.builder, idx_v, elide_bounds);
     if allow_unswitch
+        && out_repr != ValRepr::UnboxedF32
         && let Some(v) = try_unswitched_get(fl, inputs, idx_ok, idx_reg, out_repr, elide)
     {
         return FusedElse::Direct(v);
@@ -304,36 +285,40 @@ fn emit_fused_get<M: Module>(
     let hoisted_arr = inputs
         .first()
         .and_then(|&v| fl.mctx.ext.active_frame_slots.flat_licm.lookup(v, out_repr));
-    let fast_val = if let Some(h) = hoisted_arr {
-        crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)
+    let (may_arr, may_bytes) = inputs
+        .first()
+        .and_then(|&v| fl.mctx.zir.edge_fact(v))
+        .map_or((true, true), |f| coll_may_be_array_or_bytes(&f.ty));
+    let want_bytes = may_bytes && matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord);
+    if let Some(h) = hoisted_arr {
+        let v =
+            crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk);
+        jump_ssa(&mut fl.builder, merge_blk, v);
     } else if let Some(mh) = inputs
         .first()
         .and_then(|&v| fl.mctx.ext.hoisted_mut_flat_vecs.get(v))
     {
-        let tbl = &fl.mctx.ext.hoisted_mut_flat_vecs;
-        let el = elide || tbl.proves_idx(inputs.get(1).copied(), mh);
+        let el = elide
+            || fl
+                .mctx
+                .ext
+                .hoisted_mut_flat_vecs
+                .proves_idx(inputs.get(1).copied(), mh);
         crate::ssa_flat_mut_licm::guard_mut_flat_get(
             fl, cp, mh, idx_ok, idx_reg, out_repr, el, slow_blk,
         );
-        emit_flat_get_load(&mut fl.builder, cp, idx_reg, mh.obj_tag, out_repr)
+        let v = emit_flat_get_load(&mut fl.builder, cp, idx_reg, mh.obj_tag, out_repr);
+        jump_ssa(&mut fl.builder, merge_blk, v);
     } else {
-        let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
-        if hoisted.is_none() {
-            guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
-        } else if let Some(ok) = idx_ok {
-            guard_step(&mut fl.builder, ok, slow_blk);
-        }
-        let obj_tag = flat_tag_val(fl, cp, hoisted);
-        let tag_ok = emit_flat_get_tag_ok(&mut fl.builder, obj_tag, out_repr);
-        guard_step(&mut fl.builder, tag_ok, slow_blk);
-        if !elide {
-            let len = flat_len_val(fl, cp, hoisted);
-            let in_b = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx_reg, len);
-            guard_step(&mut fl.builder, in_b, slow_blk);
-        }
-        emit_flat_get_load(&mut fl.builder, cp, idx_reg, obj_tag, out_repr)
-    };
-    jump_ssa(&mut fl.builder, merge_blk, fast_val);
+        emit_fused_get_unhoisted(
+            fl,
+            (ct, cp),
+            (idx_ok, idx_reg, elide),
+            (may_arr, want_bytes),
+            out_repr,
+            (slow_blk, merge_blk),
+        );
+    }
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
@@ -402,7 +387,7 @@ fn trivial_select_branch_result(ctx: AnalysisCtx<'_>, rid: RegionId) -> Option<V
     }
     let mut non_load = 0usize;
     for &nid in &rplan.node_order {
-        if !is_prefix_node(ctx, nid, false, &[]) {
+        if !ssa_flat_else_prefix::is_prefix_node(ctx, nid, false, false, &[]) {
             return None;
         }
         non_load += usize::from(!matches!(
@@ -461,13 +446,7 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
     if out_repr == ValRepr::UnboxedUnit {
         return Ok(None);
     }
-    let (m, bf, bt) = (&fl.mctx, *br_false, *br_true);
-    let actx = AnalysisCtx {
-        zir: m.zir,
-        rc: m.rc,
-        opt: m.opt,
-        share: &m.share,
-    };
+    let (actx, bf, bt) = (AnalysisCtx::from_fl(fl), *br_false, *br_true);
     let (Some(res_f), Some(res_t)) = (
         trivial_select_branch_result(actx, bf),
         trivial_select_branch_result(actx, bt),

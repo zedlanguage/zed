@@ -1,5 +1,6 @@
-//! Constant-arm analysis and zero-relocation `.rodata` lookup-table (`LUT`)
-//! packing for dense pure-constant switches (`Scalar8`, `BoxedWord16`, `Utf8Str`).
+//! Constant-arm analysis, branchless `select` (CMOV) lowering for small
+//! `1..=4`-arm switches, and zero-relocation `.rodata` lookup-table (`LUT`)
+//! preparation for dense pure-constant switches.
 
 #![forbid(unsafe_code)]
 
@@ -7,7 +8,6 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use cranelift_module::Module;
-use zed_hash::FastHashMap;
 use zed_num::CANON_F32_NAN_BITS;
 use zed_rt::{CANON_NAN_BITS, tag};
 use zed_zir::{ConstVal, NodeKind, RcOp, RegionId, ValueId, ValueOrigin};
@@ -17,10 +17,13 @@ use crate::match_plan::SwitchPlan;
 use crate::proof_opts::ConstScalar;
 use crate::ssa_lower::FuncLowerCtx;
 
+use super::lut_pack::{build_lut_table, build_select_table};
 use super::{MAX_BR_TABLE_SPAN, MIN_BR_TABLE_CASES};
 
+const MAX_SELECT_CASES: usize = 4;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum LutConst {
+pub(super) enum LutConst {
     Unit,
     Bool(bool),
     Int(i64),
@@ -31,7 +34,7 @@ enum LutConst {
 }
 
 impl LutConst {
-    fn as_str(&self) -> Option<&str> {
+    pub(super) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
@@ -49,6 +52,16 @@ pub(super) enum ScalarLutKind {
 }
 
 pub(super) enum LutTable {
+    SelectScalar {
+        kind: ScalarLutKind,
+        cases: Vec<(i64, u64)>,
+        default_bits: u64,
+    },
+    SelectWord {
+        cases: Vec<(i64, u64, u64)>,
+        default_tag: u64,
+        default_payload: u64,
+    },
     Scalar8 {
         kind: ScalarLutKind,
         table: Vec<u8>,
@@ -108,11 +121,12 @@ const fn const_scalar_to_lut(cs: ConstScalar) -> Option<LutConst> {
         ConstScalar::Bool(b) => Some(LutConst::Bool(b)),
         ConstScalar::Int(k) => Some(LutConst::Int(k)),
         ConstScalar::F32Bits(b) => Some(LutConst::F32Bits(canon_f32(f32::from_bits(b)))),
-        ConstScalar::Unit | ConstScalar::F64Bits(_) => None,
+        ConstScalar::F64Bits(b) => Some(LutConst::F64Bits(canon_f64(f64::from_bits(b)))),
+        ConstScalar::Unit => None,
     }
 }
 
-fn lut_const_to_word(c: &LutConst) -> Option<(u64, u64)> {
+pub(super) fn lut_const_to_word(c: &LutConst) -> Option<(u64, u64)> {
     match *c {
         LutConst::Unit => Some((tag::UNIT, 0)),
         LutConst::Bool(b) => Some((tag::BOOL, u64::from(b))),
@@ -124,7 +138,7 @@ fn lut_const_to_word(c: &LutConst) -> Option<(u64, u64)> {
     }
 }
 
-fn scalar_kind_and_bits(c: &LutConst) -> Option<(ScalarLutKind, u64)> {
+pub(super) fn scalar_kind_and_bits(c: &LutConst) -> Option<(ScalarLutKind, u64)> {
     match *c {
         LutConst::Int(k) => Some((ScalarLutKind::Int, k as u64)),
         LutConst::Bool(b) => Some((ScalarLutKind::Bool, u64::from(b))),
@@ -142,9 +156,54 @@ fn remap_env_vid(env_aliases: &[(ValueId, ValueId)], v: ValueId) -> ValueId {
         .unwrap_or(v)
 }
 
+fn remap_arm_vid(
+    reg_params: &[ValueId],
+    fwd_vids: &[ValueId],
+    env_aliases: &[(ValueId, ValueId)],
+    v: ValueId,
+) -> Option<ValueId> {
+    if let Some(pos) = reg_params.iter().position(|&p| p == v) {
+        return fwd_vids.get(pos).map(|&fv| remap_env_vid(env_aliases, fv));
+    }
+    Some(remap_env_vid(env_aliases, v))
+}
+
+fn collect_outer_rc_ops(
+    zir: &zed_zir::ZirModule,
+    scope: (RegionId, ValueId),
+    remap: (&[ValueId], &[ValueId], &[(ValueId, ValueId)]),
+    ops: &[RcOp],
+    dst: &mut Vec<RcOp>,
+) -> bool {
+    let (rid, res_vid) = scope;
+    let (reg_params, fwd_vids, env_aliases) = remap;
+    ops.iter().all(|&op| {
+        let (is_dup, v) = match op {
+            RcOp::Dup(v) => (true, v),
+            RcOp::Drop(v) => (false, v),
+            _ => return false,
+        };
+        let is_outer = v != res_vid
+            && (zir.values.get(v).is_some_and(|vd| vd.region != rid) || reg_params.contains(&v));
+        let Some(mapped) = is_outer
+            .then(|| remap_arm_vid(reg_params, fwd_vids, env_aliases, v))
+            .flatten()
+        else {
+            return false;
+        };
+        dst.push(if is_dup {
+            RcOp::Dup(mapped)
+        } else {
+            RcOp::Drop(mapped)
+        });
+        true
+    })
+}
+
 fn extract_region_const<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
+    fwd_vids: &[ValueId],
     env_aliases: &[(ValueId, ValueId)],
     arm_pre: &[RcOp],
     arm_post: &[RcOp],
@@ -152,7 +211,9 @@ fn extract_region_const<M: Module>(
     let (zir, rc) = (fl.mctx.zir, fl.mctx.rc);
     let (reg, rplan) = zir.regions.get(rid).zip(rc.region(rid))?;
     let res_vid = reg.results.first().copied().filter(|_| {
-        reg.params.is_empty() && reg.results.len() == 1 && rc.region_refills(rid).is_empty()
+        reg.params.len() == fwd_vids.len()
+            && reg.results.len() == 1
+            && rc.region_refills(rid).is_empty()
     })?;
     let res_def = zir.values.get(res_vid)?;
     let ValueOrigin::NodeOutput {
@@ -163,27 +224,12 @@ fn extract_region_const<M: Module>(
         return None;
     };
     let (mut pre, mut post) = (Vec::new(), Vec::new());
-    let push_outer = |ops: &[RcOp], dst: &mut Vec<RcOp>| -> bool {
-        ops.iter().all(|&op| match op {
-            RcOp::Dup(v)
-                if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid) =>
-            {
-                dst.push(RcOp::Dup(remap_env_vid(env_aliases, v)));
-                true
-            }
-            RcOp::Drop(v)
-                if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid) =>
-            {
-                dst.push(RcOp::Drop(remap_env_vid(env_aliases, v)));
-                true
-            }
-            _ => false,
-        })
-    };
-    if !push_outer(arm_pre, &mut pre)
-        || !push_outer(&rplan.entry_ops, &mut pre)
-        || !push_outer(&rplan.exit_ops, &mut post)
-        || !push_outer(arm_post, &mut post)
+    let scope = (rid, res_vid);
+    let remap = (reg.params.as_slice(), fwd_vids, env_aliases);
+    if !collect_outer_rc_ops(zir, scope, remap, arm_pre, &mut pre)
+        || !collect_outer_rc_ops(zir, scope, remap, &rplan.entry_ops, &mut pre)
+        || !collect_outer_rc_ops(zir, scope, remap, &rplan.exit_ops, &mut post)
+        || !collect_outer_rc_ops(zir, scope, remap, arm_post, &mut post)
     {
         return None;
     }
@@ -191,7 +237,13 @@ fn extract_region_const<M: Module>(
         let empty = rc
             .node(nid)
             .is_none_or(|o| o.pre.is_empty() && o.post.is_empty());
-        if !empty || (nid != res_nid && !fl.mctx.opt.node(nid).is_dead) {
+        let ok_node = nid == res_nid
+            || fl.mctx.opt.node(nid).is_dead
+            || matches!(
+                zir.nodes.get(nid).map(|n| n.kind),
+                Some(NodeKind::LoadParam { .. })
+            );
+        if !empty || !ok_node {
             return None;
         }
     }
@@ -208,139 +260,9 @@ fn extract_region_const<M: Module>(
     (!(res_def.region != rid && matches!(lconst, LutConst::Str(_)))).then_some((lconst, pre, post))
 }
 
-fn intern_str_entry<'a>(
-    s: &'a str,
-    blob: &mut Vec<u8>,
-    dedup: &mut FastHashMap<&'a str, u64>,
-) -> Option<u64> {
-    if let Some(&d) = dedup.get(s) {
-        return Some(d);
-    }
-    let _ = blob
-        .len()
-        .checked_add(s.len())
-        .and_then(|end| u32::try_from(end).ok())?;
-    let desc = ((blob.len() as u64) << 32) | (s.len() as u64);
-    blob.extend_from_slice(s.as_bytes());
-    dedup.insert(s, desc);
-    Some(desc)
-}
-
-fn fill_u64_table(
-    span: usize,
-    lo: i64,
-    default_bits: u64,
-    cases: &[(i64, usize)],
-    arm_bits: &[u64],
-) -> Vec<u8> {
-    let mut table = Vec::with_capacity(span * 8);
-    for _ in 0..span {
-        table.extend_from_slice(&default_bits.to_le_bytes());
-    }
-    for &(k, idx) in cases {
-        let off = ((i128::from(k) - i128::from(lo)) as usize) * 8;
-        table[off..off + 8].copy_from_slice(&arm_bits[idx].to_le_bytes());
-    }
-    table
-}
-
-fn build_boxed_word16_table(
-    cases: &[(i64, usize)],
-    lo: i64,
-    span: usize,
-    arm_consts: &[Option<LutConst>],
-    default_const: &LutConst,
-    out_repr: ValRepr,
-) -> Option<LutTable> {
-    let (default_tag, default_payload) = (out_repr == ValRepr::BoxedWord)
-        .then(|| lut_const_to_word(default_const))
-        .flatten()?;
-    let arm_words: Vec<(u64, u64)> = arm_consts
-        .iter()
-        .map(|c| {
-            c.as_ref()
-                .map_or(Some((default_tag, default_payload)), lut_const_to_word)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let mut table = Vec::with_capacity(span * 16);
-    for _ in 0..span {
-        table.extend_from_slice(&default_tag.to_le_bytes());
-        table.extend_from_slice(&default_payload.to_le_bytes());
-    }
-    for &(k, idx) in cases {
-        let (t, p) = arm_words[idx];
-        let off = ((i128::from(k) - i128::from(lo)) as usize) * 16;
-        table[off..off + 8].copy_from_slice(&t.to_le_bytes());
-        table[off + 8..off + 16].copy_from_slice(&p.to_le_bytes());
-    }
-    Some(LutTable::BoxedWord16 {
-        table,
-        default_tag,
-        default_payload,
-    })
-}
-
-fn build_lut_table(
-    cases: &[(i64, usize)],
-    lo: i64,
-    span: usize,
-    arm_consts: &[Option<LutConst>],
-    default_const: &LutConst,
-    out_repr: ValRepr,
-) -> Option<LutTable> {
-    if out_repr == ValRepr::BoxedWord
-        && let LutConst::Str(def_s) = default_const
-        && cases
-            .iter()
-            .all(|&(_, i)| arm_consts[i].as_ref().and_then(LutConst::as_str).is_some())
-    {
-        let (mut blob, mut dedup) = (Vec::new(), FastHashMap::default());
-        let default_desc = intern_str_entry(def_s, &mut blob, &mut dedup)?;
-        let arm_descs: Vec<u64> = arm_consts
-            .iter()
-            .map(|c| {
-                c.as_ref()
-                    .and_then(LutConst::as_str)
-                    .map_or(Some(default_desc), |s| {
-                        intern_str_entry(s, &mut blob, &mut dedup)
-                    })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let table = fill_u64_table(span, lo, default_desc, cases, &arm_descs);
-        return Some(LutTable::Utf8Str {
-            table,
-            blob,
-            default_desc,
-        });
-    }
-    if let Some((def_kind, def_bits)) = scalar_kind_and_bits(default_const)
-        && cases.iter().all(|&(_, i)| {
-            arm_consts[i]
-                .as_ref()
-                .and_then(scalar_kind_and_bits)
-                .is_some_and(|(k, _)| k == def_kind)
-        })
-    {
-        let arm_bits: Vec<u64> = arm_consts
-            .iter()
-            .map(|c| {
-                c.as_ref()
-                    .and_then(scalar_kind_and_bits)
-                    .map_or(def_bits, |(_, b)| b)
-            })
-            .collect();
-        let table = fill_u64_table(span, lo, def_bits, cases, &arm_bits);
-        return Some(LutTable::Scalar8 {
-            kind: def_kind,
-            table,
-            default_bits: def_bits,
-        });
-    }
-    build_boxed_word16_table(cases, lo, span, arm_consts, default_const, out_repr)
-}
-
-/// Inspects `plan` and builds a packed zero-relocation `.rodata` [`PreparedLut`]
-/// when the dense-span, pure-constant-arm, and uniform-RC conditions hold.
+/// Inspects `plan` and builds a branchless `select` CMOV table (`1..=4` arms)
+/// or a packed zero-relocation `.rodata` [`PreparedLut`] when pure-constant-arm
+/// and uniform-RC conditions hold.
 pub(super) fn prepare_lut<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     plan: &SwitchPlan,
@@ -358,17 +280,22 @@ pub(super) fn prepare_lut<M: Module>(
         }
     }
     let cases: Vec<(i64, usize)> = key_map.into_iter().collect();
-    if cases.len() < MIN_BR_TABLE_CASES {
+    if cases.is_empty() {
         return None;
     }
     let (lo, hi) = (cases[0].0, cases[cases.len() - 1].0);
     let span = (i128::from(hi) - i128::from(lo) + 1) as u128;
-    if span > MAX_BR_TABLE_SPAN || !(cases.len() * 4 >= span as usize || span <= 16) {
+    let use_select = cases.len() <= MAX_SELECT_CASES;
+    let dense_rodata = cases.len() >= MIN_BR_TABLE_CASES
+        && span <= MAX_BR_TABLE_SPAN
+        && (cases.len() * 8 >= span as usize || span <= 64);
+    if !use_select && !dense_rodata {
         return None;
     }
     let (def_c, def_pre, def_post) = extract_region_const(
         fl,
         plan.default_rid,
+        &plan.default_fwd_vids,
         &plan.default_env_aliases,
         &plan.default_prefix_rc,
         &plan.default_suffix_rc,
@@ -385,6 +312,7 @@ pub(super) fn prepare_lut<M: Module>(
         let (c, pre, post) = extract_region_const(
             fl,
             arm.then_rid,
+            &arm.fwd_vids,
             &arm.env_aliases,
             &arm.prefix_rc,
             &arm.suffix_rc,
@@ -394,7 +322,15 @@ pub(super) fn prepare_lut<M: Module>(
         }
         arm_consts[idx] = Some(c);
     }
-    let table = build_lut_table(&cases, lo, span as usize, &arm_consts, &def_c, out_repr)?;
+    let table = if use_select {
+        build_select_table(&cases, &arm_consts, &def_c, out_repr).or_else(|| {
+            dense_rodata
+                .then(|| build_lut_table(&cases, lo, span as usize, &arm_consts, &def_c, out_repr))
+                .flatten()
+        })?
+    } else {
+        build_lut_table(&cases, lo, span as usize, &arm_consts, &def_c, out_repr)?
+    };
     Some(PreparedLut {
         lo,
         span: span as usize,
@@ -418,12 +354,13 @@ pub(super) fn try_emit_rodata_lut<M: Module>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ConstScalar, LutConst, ScalarLutKind, ValueId, const_scalar_to_lut, lut_const_to_word,
-        remap_env_vid, scalar_kind_and_bits,
+        ConstScalar, LutConst, LutTable, ScalarLutKind, ValRepr, ValueId, build_select_table,
+        collect_outer_rc_ops, const_scalar_to_lut, lut_const_to_word, remap_arm_vid, remap_env_vid,
+        scalar_kind_and_bits,
     };
 
     #[test]
-    fn lut_scalar_and_word_conversions_cover_all_variants() {
+    fn lut_scalar_word_and_select_conversions_cover_all_variants() {
         assert_eq!(
             remap_env_vid(&[(ValueId(3), ValueId(9))], ValueId(3)),
             ValueId(9)
@@ -432,8 +369,20 @@ mod tests {
             remap_env_vid(&[(ValueId(3), ValueId(9))], ValueId(4)),
             ValueId(4)
         );
+        assert_eq!(
+            remap_arm_vid(
+                &[ValueId(1)],
+                &[ValueId(2)],
+                &[(ValueId(2), ValueId(8))],
+                ValueId(1)
+            ),
+            Some(ValueId(8))
+        );
         assert_eq!(const_scalar_to_lut(ConstScalar::Unit), None);
-        assert_eq!(const_scalar_to_lut(ConstScalar::F64Bits(0)), None);
+        assert_eq!(
+            const_scalar_to_lut(ConstScalar::F64Bits(0)),
+            Some(LutConst::F64Bits(0))
+        );
         assert_eq!(
             const_scalar_to_lut(ConstScalar::Bool(true)),
             Some(LutConst::Bool(true))
@@ -443,6 +392,8 @@ mod tests {
             Some(LutConst::Int(7))
         );
         assert!(const_scalar_to_lut(ConstScalar::F32Bits(1.5f32.to_bits())).is_some());
+        assert_eq!(LutConst::Unit.as_str(), None);
+        assert_eq!(LutConst::Str("ok".to_owned()).as_str(), Some("ok"));
         assert!(lut_const_to_word(&LutConst::Unit).is_some());
         assert!(lut_const_to_word(&LutConst::Str("ok".to_owned())).is_none());
         assert_eq!(scalar_kind_and_bits(&LutConst::Unit), None);
@@ -451,16 +402,49 @@ mod tests {
             scalar_kind_and_bits(&LutConst::Int(9)),
             Some((ScalarLutKind::Int, 9))
         );
-    }
-}
-
-#[cfg(test)]
-mod c5_lut_tests {
-    use super::*;
-
-    #[test]
-    fn c5_lut_scalar_none() {
-        assert!(const_scalar_to_lut(ConstScalar::Unit).is_none());
-        assert!(const_scalar_to_lut(ConstScalar::F64Bits(0)).is_none());
+        let sel = build_select_table(
+            &[(10, 0), (500, 1)],
+            &[Some(LutConst::Int(1)), Some(LutConst::Int(-1))],
+            &LutConst::Int(0),
+            ValRepr::UnboxedI64,
+        );
+        assert!(matches!(sel, Some(LutTable::SelectScalar { .. })));
+        let word_sel = build_select_table(
+            &[(10, 0)],
+            &[Some(LutConst::Int(1))],
+            &LutConst::Unit,
+            ValRepr::BoxedWord,
+        );
+        assert!(matches!(word_sel, Some(LutTable::SelectWord { .. })));
+        let empty = zed_zir::ZirModule::new();
+        let mut dst = Vec::new();
+        assert!(collect_outer_rc_ops(
+            &empty,
+            (zed_zir::RegionId(1), ValueId(9)),
+            (&[ValueId(1)], &[ValueId(2)], &[(ValueId(2), ValueId(8))]),
+            &[super::RcOp::Dup(ValueId(1)), super::RcOp::Drop(ValueId(1))],
+            &mut dst,
+        ));
+        assert_eq!(
+            dst,
+            vec![super::RcOp::Dup(ValueId(8)), super::RcOp::Drop(ValueId(8))]
+        );
+        assert!(!collect_outer_rc_ops(
+            &empty,
+            (zed_zir::RegionId(1), ValueId(9)),
+            (&[], &[], &[]),
+            &[super::RcOp::TryReuse {
+                from: ValueId(1),
+                target_node: zed_zir::NodeId(0)
+            }],
+            &mut dst,
+        ));
+        assert!(!collect_outer_rc_ops(
+            &empty,
+            (zed_zir::RegionId(1), ValueId(9)),
+            (&[], &[], &[]),
+            &[super::RcOp::Drop(ValueId(9))],
+            &mut dst,
+        ));
     }
 }
