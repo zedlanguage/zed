@@ -28,7 +28,7 @@ import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
 import zir.rc_model.{ModuleRcPlan, RcOp, RegionRcPlan, rc_plan_alias, region_rc_plan_empty};
 import zir.rc_plan.{OwnershipMode};
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
-import zir.ir_ids.{RegionId, ValueId};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
 import intern.interner.{sym_id};
 
 /// Returns `true` iff [a] is `#unknown`.
@@ -97,14 +97,14 @@ apply_alias_facts(m: ZirModule, plan: ModuleRcPlan) -> ZirModule {
   m with { edge_facts = updated }
 }
 
-/// Returns `true` iff `m.regions[rid].results[out_idx]` is currently marked `#unique`.
+/// Returns `true` iff `m.regions[rid].results[out_idx]` is non-RC or currently marked `#unique`.
 local region_result_unique(m: ZirModule, rid: RegionId, out_idx: int, aliases: [AliasClass]) -> bool {
   if rid < 0 || rid >= m.regions.len || out_idx < 0 { false } else {
     def_reg: Region = def_empty_region();
     reg = m.regions[rid] else #outOfBounds -> def_reg;
     if out_idx >= reg.results.len { false } else {
       v = reg.results[out_idx] else #outOfBounds -> -1;
-      alias_is_unique(get_alias(aliases, v))
+      !value_needs_rc(m, v) || alias_is_unique(get_alias(aliases, v))
     }
   }
 }
@@ -297,10 +297,50 @@ local propagate_unique_to_children(
               };
             }.cur
           },
+          #theta(body) -> propagate_theta_param_aliases(m, nid, body, was_duped, al),
           _ -> al,
         };
       };
     }.al
+  }
+}
+
+/// Propagates `#shared` and loop-invariant `#unique` alias classes from `Theta` init inputs into the loop
+/// body's parameter slots.
+///
+/// Mirrors `crates/zed-zir/src/rc_alias.rs::propagate_theta_param_aliases`.
+local propagate_theta_param_aliases(
+  m: ZirModule,
+  nid: NodeId,
+  body: RegionId,
+  was_duped: BitSet,
+  aliases: [AliasClass],
+) -> [AliasClass] {
+  if body < 0 || body >= m.regions.len { aliases } else {
+    empty_v: [ValueId] = [];
+    def_reg: Region = def_empty_region();
+    ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(vs) -> vs };
+    breg = m.regions[body] else #outOfBounds -> def_reg;
+    loop slot {
+      initial .cur = aliases;
+      while slot < ins.len;
+      if slot < breg.params.len {
+        init = ins[slot] else #outOfBounds -> -1;
+        param = breg.params[slot] else #outOfBounds -> -1;
+        if value_needs_rc(m, param) && !bitset_contains(was_duped, param) {
+          init_al = get_alias(cur, init);
+          if bitset_contains(was_duped, init) || alias_is_shared(init_al) {
+            cur' = set_alias(cur, param, #shared);
+          } else if alias_is_unique(init_al) && slot + 1 < breg.results.len {
+            next = breg.results[slot + 1] else #outOfBounds -> -1;
+            keeps = next == param || !value_needs_rc(m, next) || alias_is_unique(get_alias(cur, next));
+            if keeps {
+              cur' = set_alias(cur, param, #unique);
+            };
+          };
+        };
+      };
+    }.cur
   }
 }
 

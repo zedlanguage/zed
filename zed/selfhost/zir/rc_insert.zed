@@ -36,7 +36,9 @@ import zir.rc_outcomes_map.{compute_callee_restitute_map_with_calls};
 import zir.rc_outcomes_types.{ModuleOutcomes, RestitutedCallSite, ShellRefill};
 import zir.rc_restitute_plan.{plan_restitutions};
 import zir.rc_reuse.{ReuseTables, run_module_reuse_pairing};
+import zir.rc_reuse.layout.{ReuseLayout};
 import zir.rc_reuse.layout_infer.{infer_value_layouts};
+import zir.rc_reuse.promote.{promote_reuse_owned_params};
 import zir.rc_verify_ops.{check_no_uncaptured_lambda_refs};
 import zir.validate.{validate_module};
 import zir.arr.{get_int, sort_dedup_ints};
@@ -87,7 +89,9 @@ local plan_with_analyses(
   borrows0: BorrowPlan,
   outcomes: ModuleOutcomes,
 ) -> #ok(ModuleRcPlan) | #err(RcPlanError) {
-  (rest, borrows) = plan_restitutions(m, liveness, borrows0, outcomes);
+  (rest0, borrows1) = plan_restitutions(m, liveness, borrows0, outcomes);
+  layouts = infer_value_layouts(m, liveness);
+  (borrows, rest) = promote_reuse_owned_params(m, liveness, outcomes, layouts, borrows1, rest0);
   ctx = RegionPlanCtx(module: m, liveness:, borrows:, rest:);
   (pre0, post0, aliases0) = init_module_buffers(m);
   rn = m.regions.len;
@@ -104,7 +108,10 @@ local plan_with_analyses(
     res' = match res { #err(e) -> #err(e), #ok(st) -> plan_region_into(ctx, get_int(post, k, -1), st) };
     res'
   };
-  match planned { #err(e) -> #err(e), #ok(st) -> #ok(finish_module_plan(ctx, outcomes, aliases0, st)) }
+  match planned {
+    #err(e) -> #err(e),
+    #ok(st) -> #ok(finish_module_plan(ctx, outcomes, layouts, aliases0, st)),
+  }
 }
 
 /// Tests whether [r] is `#ok`.
@@ -187,6 +194,7 @@ assemble_node_ops(m: ZirModule, borrows: BorrowPlan, pre: [[RcOp]], post: [[RcOp
 local finish_module_plan(
   ctx: RegionPlanCtx,
   outcomes: ModuleOutcomes,
+  layouts: Map(int, ReuseLayout),
   aliases0: [AliasClass],
   st: RegionsState,
 ) -> ModuleRcPlan {
@@ -217,11 +225,7 @@ local finish_module_plan(
     ),
   );
   refill_sites = dismantle_export_refill_sites(dctx);
-  t = ReuseTables(
-    layouts: infer_value_layouts(m, ctx.liveness),
-    aliases: alias_map(dctx.aliases),
-    callee_restitute: dctx.callee_restitute,
-  );
+  t = ReuseTables(layouts:, aliases: alias_map(dctx.aliases), callee_restitute: dctx.callee_restitute);
   (reg_map, pre_map, post_map) = run_module_reuse_pairing(
     m,
     ctx.liveness,

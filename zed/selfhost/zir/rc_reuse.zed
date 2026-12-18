@@ -30,8 +30,9 @@ import zir.rc_reuse.pool.{
   ReusePool,
   reuse_pool_clear,
   reuse_pool_evict_child_holders,
+  reuse_pool_evict_for_infallible_call,
   reuse_pool_new,
-  reuse_pool_push_flagged,
+  reuse_pool_push_with_shell,
   reuse_pool_take,
 };
 import zir.arr.{get_int, sort_ints};
@@ -77,6 +78,10 @@ local is_reuse_barrier(kind: NodeKind) -> bool = match kind {
   #portCall(_, _) -> true,
   _ -> false,
 };
+
+/// Returns `true` when [kind] is a direct call (`#apply(#direct(_))`) across which zero-mask dismantled
+/// shells survive.
+local is_direct_apply(kind: NodeKind) -> bool = match kind { #apply(#direct(_)) -> true, _ -> false };
 
 /// Returns `true` when [kind] is a CoW mutator primitive whose target benefits from immediate child drops.
 ///
@@ -127,6 +132,7 @@ local push_candidate(
   v: ValueId,
   source: DropSource,
   holds_children: bool,
+  zero_residual: bool,
   pool: ReusePool,
 ) -> ReusePool {
   alias = t.aliases.get(v) else #notFound -> #unknown;
@@ -135,7 +141,12 @@ local push_candidate(
   if shared { pool } else {
     match t.layouts.get(v) {
       #notFound -> pool,
-      layout -> reuse_pool_push_flagged(pool, ReuseCandidate(from: v, layout:, source:), holds_children),
+      layout -> reuse_pool_push_with_shell(
+        pool,
+        ReuseCandidate(from: v, layout:, source:),
+        holds_children,
+        zero_residual,
+      ),
     }
   }
 }
@@ -160,12 +171,14 @@ local push_drops(
 ) -> ReusePool = loop idx {
   initial p = pool;
   while idx < ops.len;
-  info = drop_candidate_info(ops[idx] else #outOfBounds -> #dup(-1), t.aliases);
+  op = ops[idx] else #outOfBounds -> #dup(-1);
+  info = drop_candidate_info(op, t.aliases);
   (v, holds_children) = info;
+  zero_residual = match op { #dropResidual(_, mask) -> mask == 0, _ -> false };
   // Values a callee may restitute on failure must keep their drop.
   eligible = v >= 0 && !callee_restitute_is_restitutable_value(t.callee_restitute, rid, v);
   src = if nid < 0 then #entry(idx) else #post(nid, idx);
-  p' = if eligible then push_candidate(t, v, src, holds_children, p) else p;
+  p' = if eligible then push_candidate(t, v, src, holds_children, zero_residual, p) else p;
   p'
 };
 
@@ -250,7 +263,9 @@ local pair_node(
       #none -> acc with { pool = pool1 },
       #some(cand) -> record_pick(acc with { pool = pool1 }, nid, cand),
     };
-    pool2 = if is_reuse_barrier(nd.kind) { reuse_pool_clear(a1.pool) } else if is_cow_mutator_node(nd.kind) {
+    pool2 = if is_direct_apply(nd.kind) {
+      reuse_pool_evict_for_infallible_call(a1.pool)
+    } else if is_reuse_barrier(nd.kind) { reuse_pool_clear(a1.pool) } else if is_cow_mutator_node(nd.kind) {
       reuse_pool_evict_child_holders(a1.pool)
     } else { a1.pool };
     empty_o: [RcOp] = [];

@@ -40,6 +40,7 @@ struct ReuseCandidate { from: ValueId, layout: ReuseLayout, source: DropSource }
 /// - [candidates]: All candidates pushed since the last clear, indexed by id.
 /// - [taken]: `true` for ids already used or evicted (Rust `None` slots).
 /// - [child_holder_ids]: Candidate ids whose pending drop still holds live child refcounts.
+/// - [non_zero_residual_ids]: Candidate ids other than zero-mask dismantled shells.
 /// - [by_exact]: Map from [reuse_layout_key](layout.zed) to the stack of candidate ids.
 /// - [by_class]: Map from [reuse_size_class_key](layout.zed) to the stack of candidate ids.
 /// - [input_stamp]: Per-value stamp of the most recent take whose inputs included it.
@@ -48,6 +49,7 @@ struct ReusePool {
   candidates: [ReuseCandidate],
   taken: [bool],
   child_holder_ids: [int],
+  non_zero_residual_ids: [int],
   by_exact: Map(int, [int]),
   by_class: Map(int, [int]),
   input_stamp: [int],
@@ -65,10 +67,12 @@ reuse_pool_new(value_count: int) -> ReusePool {
   cands: [ReuseCandidate] = [];
   taken: [bool] = [];
   holders: [int] = [];
+  non_zero: [int] = [];
   ReusePool(
     candidates: cands,
     taken:,
     child_holder_ids: holders,
+    non_zero_residual_ids: non_zero,
     by_exact: Map(),
     by_class: Map(),
     input_stamp: fill_ints(value_count, 0),
@@ -87,10 +91,12 @@ reuse_pool_clear(pool: ReusePool) -> ReusePool {
   cands: [ReuseCandidate] = [];
   taken: [bool] = [];
   holders: [int] = [];
+  non_zero: [int] = [];
   pool with {
     candidates = cands,
     taken = taken,
     child_holder_ids = holders,
+    non_zero_residual_ids = non_zero,
     by_exact = Map(),
     by_class = Map(),
   }
@@ -117,16 +123,44 @@ reuse_pool_evict_child_holders(pool: ReusePool) -> ReusePool {
   pool with { taken = taken2, child_holder_ids = empty_h }
 }
 
-/// Appends [cand] with explicit [holds_children] tracking (Rust `ReusePool::push`).
+/// Evicts every candidate except zero-mask dismantled shells (`#dropResidual(_, 0)`), which safely survive
+/// infallible direct calls (`#apply(#direct(_))`, Rust `ReusePool::evict_for_infallible_call`).
+///
+/// ## Params
+/// - [pool]: Pool to update before a direct call.
+///
+/// ## Returns
+/// [pool] with all non-zero-residual candidates marked taken and `non_zero_residual_ids` cleared.
+reuse_pool_evict_for_infallible_call(pool: ReusePool) -> ReusePool {
+  nz = pool.non_zero_residual_ids;
+  taken2 = loop i {
+    initial t = pool.taken;
+    while i < nz.len;
+    cid = get_int(nz, i, -1);
+    t' = if cid >= 0 && cid < t.len then set_bool(t, cid, true) else t;
+    t'
+  };
+  empty_nz: [int] = [];
+  pool with { taken = taken2, non_zero_residual_ids = empty_nz }
+}
+
+/// Appends [cand] with explicit [holds_children] and [zero_residual] tracking (Rust
+/// `ReusePool::push_with_shell`).
 ///
 /// ## Params
 /// - [pool]: Target pool.
 /// - [cand]: New candidate.
 /// - [holds_children]: `true` when the pending drop still owns live heap children.
+/// - [zero_residual]: `true` when the drop is `#dropResidual(_, 0)`.
 ///
 /// ## Returns
 /// [pool] with [cand] added; unchanged once the id range of `u32` is exhausted, as in Rust.
-reuse_pool_push_flagged(pool: ReusePool, cand: ReuseCandidate, holds_children: bool) -> ReusePool {
+reuse_pool_push_with_shell(
+  pool: ReusePool,
+  cand: ReuseCandidate,
+  holds_children: bool,
+  zero_residual: bool,
+) -> ReusePool {
   id = pool.candidates.len;
   empty: [int] = [];
   ek = reuse_layout_key(cand.layout);
@@ -138,15 +172,32 @@ reuse_pool_push_flagged(pool: ReusePool, cand: ReuseCandidate, holds_children: b
     ex0 = pool.by_exact.set(ek, empty);
     cl0 = pool.by_class.set(ck, empty);
     holders2 = if holds_children then pool.child_holder_ids.push(id) else pool.child_holder_ids;
+    nz2 = if !zero_residual then pool.non_zero_residual_ids.push(id) else pool.non_zero_residual_ids;
     pool with {
       candidates = pool.candidates.push(cand),
       taken = pool.taken.push(false),
       child_holder_ids = holders2,
+      non_zero_residual_ids = nz2,
       by_exact = ex0.set(ek, exact.push(id)),
       by_class = cl0.set(ck, class.push(id)),
     }
   }
 }
+
+/// Appends [cand] with explicit [holds_children] tracking (Rust `ReusePool::push`).
+///
+/// ## Params
+/// - [pool]: Target pool.
+/// - [cand]: New candidate.
+/// - [holds_children]: `true` when the pending drop still owns live heap children.
+///
+/// ## Returns
+/// [pool] with [cand] added; unchanged once the id range of `u32` is exhausted, as in Rust.
+reuse_pool_push_flagged(
+  pool: ReusePool,
+  cand: ReuseCandidate,
+  holds_children: bool,
+) -> ReusePool = reuse_pool_push_with_shell(pool, cand, holds_children, !holds_children);
 
 /// Appends [cand] (marking it child-holding) onto its exact-layout and size-class stacks.
 ///

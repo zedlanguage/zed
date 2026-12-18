@@ -1,0 +1,329 @@
+//! Reuse-driven parameter ownership promotion (Perceus §2.4): promotes borrowed RC function parameters to
+//! `#owned` when an infallible callee dismantles and rebuilds the parameter into a layout-compatible
+//! allocation.
+//!
+//! Mirrors: crates/zed-zir/src/rc_reuse_pool.rs (`promote_reuse_owned_params`, `index_direct_calls`,
+//! `find_param_reuse_site`, `region_dismantles_and_rebuilds`, `apply_param_owned_promotion`).
+
+import zir.ir.{Node, Region, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+import zir.rc_borrow.{BorrowPlan, borrow_plan_func_params, value_needs_rc};
+import zir.rc_dismantle_layout.{value_ownership_layout};
+import zir.rc_liveness.{LastUseSite, ModuleLiveness, liveness_region_subtree_uses};
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+import zir.rc_outcomes_types.{
+  ModuleOutcomes,
+  func_outcome_untouched_tags_for_param,
+  module_outcomes_func_summary,
+};
+import zir.rc_plan.{OwnershipMode};
+import zir.rc_restitute_plan.core.{RestitutionPlan, restitution_plan_push_owned_outer};
+import zir.rc_restitute_plan.last_use.{compute_local_outer_last_use, is_live_after_in};
+import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_is_compatible};
+import zir.rc_reuse.layout_infer.{alloc_layout};
+import zir.arr.{get_int};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Site where a promoted parameter is dismantled and rebuilt.
+///
+/// ## Variants
+/// - [#directBody]: Dismantled and rebuilt directly inside the function body region.
+/// - [#gammaOuter]: Dismantled and rebuilt inside an arm of a `Gamma` node consuming the outer parameter.
+type ParamReuseSite = #directBody | #gammaOuter(NodeId);
+
+/// Optional [ParamReuseSite].
+type OptReuseSite = #none | #some(ParamReuseSite);
+
+/// Returns `true` iff [xs] contains integer [target].
+local contains_int(xs: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  if get_int(xs, i, -1) == target {
+    found' = true;
+  };
+}.found;
+
+/// Updates slot [slot] of row [row_idx] in a 2D [OwnershipMode] table to [mode] when in bounds.
+local set_mode_cell(
+  rows: [[OwnershipMode]],
+  row_idx: int,
+  slot: int,
+  mode: OwnershipMode,
+) -> [[OwnershipMode]] {
+  empty_row: [OwnershipMode] = [];
+  empty_rows: [[OwnershipMode]] = [];
+  if row_idx < 0 || row_idx >= rows.len || slot < 0 { rows } else {
+    row = rows[row_idx] else #outOfBounds -> empty_row;
+    if slot >= row.len { rows } else {
+      cleared = rows.set(row_idx, empty_row) else #outOfBounds -> empty_rows;
+      row2 = row.set(slot, mode) else #outOfBounds -> empty_row;
+      cleared.set(row_idx, row2) else #outOfBounds -> empty_rows
+    }
+  }
+}
+
+/// Indexes every direct call (`#apply(#direct(fid))`) in [m] by target `FuncId`.
+local index_direct_calls(m: ZirModule) -> [[NodeId]] {
+  empty_n: [NodeId] = [];
+  empty_rows: [[NodeId]] = [];
+  init = loop i {
+    initial .out: [[NodeId]] = [];
+    while i < m.funcs.len;
+    out' = out.push(empty_n);
+  }.out;
+  loop nid {
+    initial .calls = init;
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    calls' = match nd.kind {
+      #apply(#direct(fid)) -> if fid < 0 || fid >= calls.len { calls } else {
+        row = calls[fid] else #outOfBounds -> empty_n;
+        cleared = calls.set(fid, empty_n) else #outOfBounds -> empty_rows;
+        cleared.set(fid, row.push(nid)) else #outOfBounds -> empty_rows
+      },
+      _ -> calls,
+    };
+  }.calls
+}
+
+/// Returns `true` iff region [rid] both projects an RC child out of [param] and allocates a layout compatible
+/// with [p_layout].
+local region_dismantles_and_rebuilds(
+  m: ZirModule,
+  rid: RegionId,
+  param: ValueId,
+  p_layout: ReuseLayout,
+) -> bool {
+  if rid < 0 || rid >= m.regions.len { false } else {
+    def_reg: Region = def_empty_region();
+    empty_v: [ValueId] = [];
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    res = loop i {
+      initial .has_rc_proj = false;
+      initial .has_compat_alloc = false;
+      while i < reg.nodes.len && !(has_rc_proj && has_compat_alloc);
+      nid = get_int(reg.nodes, i, -1);
+      if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid] else #outOfBounds -> def_empty_node();
+        ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+        outs = match zir_node_outputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+        out0_rc = outs.len > 0 && value_needs_rc(m, get_int(outs, 0, -1));
+        is_proj = match nd.kind { #prim(#tupleGet(_)) -> true, #prim(#recordGet(_)) -> true, _ -> false };
+        if is_proj && ins.len > 0 && get_int(ins, 0, -1) == param && out0_rc {
+          has_rc_proj' = true;
+        };
+        compat = match alloc_layout(m, nid) {
+          #none -> false,
+          tl -> reuse_layout_is_compatible(p_layout, tl),
+        };
+        if compat && out0_rc {
+          has_compat_alloc' = true;
+        };
+      };
+    };
+    res.has_rc_proj && res.has_compat_alloc
+  }
+}
+
+/// Locates a direct or outer-`Gamma` reuse site for [param] inside function [body].
+local find_param_reuse_site(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  body: RegionId,
+  outer_last: Map(int, LastUseSite),
+  param: ValueId,
+  p_layout: ReuseLayout,
+) -> OptReuseSite {
+  if region_dismantles_and_rebuilds(m, body, param, p_layout) { #some(#directBody) } else if body < 0
+    || body >= m.regions.len { #none } else {
+    def_reg: Region = def_empty_region();
+    empty_v: [ValueId] = [];
+    breg = m.regions[body] else #outOfBounds -> def_reg;
+    loop pos {
+      initial .found: OptReuseSite = #none;
+      while pos < breg.nodes.len && match found { #none -> true, #some(_) -> false };
+      nid = get_int(breg.nodes, pos, -1);
+      if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid] else #outOfBounds -> def_empty_node();
+        found' = match nd.kind {
+          #gamma(branches) -> {
+            ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+            if !contains_int(ins, param) && !is_live_after_in(m, body, liveness, outer_last, param, pos) {
+              brs = match zir_region_pool_slice(m, branches) { #none -> empty_v, #some(bs) -> bs };
+              hit = loop bi {
+                initial .ok = false;
+                while bi < brs.len && !ok;
+                br = get_int(brs, bi, -1);
+                if liveness_region_subtree_uses(liveness, br, param)
+                  && region_dismantles_and_rebuilds(m, br, param, p_layout) {
+                  ok' = true;
+                };
+              }.ok;
+              if hit { #some(#gammaOuter(nid)) } else { found }
+            } else { found }
+          },
+          _ -> found,
+        };
+      };
+    }.found
+  }
+}
+
+/// Applies consistent `#owned` promotion across function param modes, body param modes, direct call-site
+/// input modes, and `Gamma` moved-outer / owned-outer tables.
+local apply_param_owned_promotion(
+  m: ZirModule,
+  fid: FuncId,
+  body: RegionId,
+  slot: int,
+  param: ValueId,
+  site: ParamReuseSite,
+  direct_calls: [[NodeId]],
+  borrows: BorrowPlan,
+  rest: RestitutionPlan,
+) -> (BorrowPlan, RestitutionPlan) {
+  fp2 = set_mode_cell(borrows.func_param_modes, fid, slot, #owned);
+  rp2 = set_mode_cell(borrows.region_param_modes, body, slot, #owned);
+  empty_n: [NodeId] = [];
+  empty_v: [ValueId] = [];
+  calls = if fid >= 0 && fid < direct_calls.len { direct_calls[fid] else #outOfBounds -> empty_n } else {
+    empty_n
+  };
+  nim2 = loop ci {
+    initial .nim = borrows.node_input_modes;
+    while ci < calls.len;
+    call_nid = get_int(calls, ci, -1);
+    ins = match zir_node_inputs(m, call_nid) { #none -> empty_v, #some(xs) -> xs };
+    if slot < ins.len && value_needs_rc(m, get_int(ins, slot, -1)) {
+      nim' = set_mode_cell(nim, call_nid, slot, #owned);
+    };
+  }.nim;
+  borrows2 = BorrowPlan(func_param_modes: fp2, region_param_modes: rp2, node_input_modes: nim2);
+  rest2 = match site {
+    #directBody -> rest,
+    #gammaOuter(gamma_nid) -> if gamma_nid < 0 || gamma_nid >= m.nodes.len { rest } else {
+      gnd = m.nodes[gamma_nid] else #outOfBounds -> def_empty_node();
+      match gnd.kind {
+        #gamma(branches) -> {
+          cur = rest.moved_outer.get(gamma_nid) else #notFound -> empty_v;
+          if contains_int(cur, param) { rest } else {
+            mo0 = rest.moved_outer.set(gamma_nid, empty_v);
+            r1 = rest with { moved_outer = mo0.set(gamma_nid, cur.push(param)) };
+            brs = match zir_region_pool_slice(m, branches) { #none -> empty_v, #some(bs) -> bs };
+            loop bi {
+              initial .rp = r1;
+              while bi < brs.len;
+              rp' = restitution_plan_push_owned_outer(rp, get_int(brs, bi, -1), param);
+            }.rp
+          }
+        },
+        _ -> rest,
+      }
+    },
+  };
+  (borrows2, rest2)
+}
+
+/// Promotes eligible borrowed parameters of one function [fid] whose body region is [body].
+local promote_func_params(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  layouts: Map(int, ReuseLayout),
+  direct_calls: [[NodeId]],
+  fid: FuncId,
+  body: RegionId,
+  borrows: BorrowPlan,
+  rest: RestitutionPlan,
+) -> (BorrowPlan, RestitutionPlan) {
+  if body < 0 || body >= m.regions.len { (borrows, rest) } else {
+    def_reg: Region = def_empty_region();
+    breg = m.regions[body] else #outOfBounds -> def_reg;
+    empty_moved: Map(int, [ValueId]) = Map();
+    def_mode: OwnershipMode = #owned;
+    st = loop slot {
+      initial .bp = borrows;
+      initial .rp = rest;
+      initial .outer_computed = false;
+      initial .outer_last: Map(int, LastUseSite) = Map();
+      while slot < breg.params.len;
+      param = get_int(breg.params, slot, -1);
+      fmodes = borrow_plan_func_params(bp, fid);
+      is_borrowed = slot < fmodes.len && (fmodes[slot] else #outOfBounds -> def_mode) == #borrowed;
+      has_untouched = match module_outcomes_func_summary(outcomes, fid) {
+        #none -> false,
+        #some(s) -> func_outcome_untouched_tags_for_param(s, slot).len > 0,
+      };
+      (bp2, rp2, oc2, ol2) = if value_needs_rc(m, param) && is_borrowed && !has_untouched {
+        match layouts.get(param) {
+          #notFound -> (bp, rp, outer_computed, outer_last),
+          p_layout -> match value_ownership_layout(m, param) {
+            #none -> (bp, rp, outer_computed, outer_last),
+            #some(_) -> {
+              ol = if outer_computed { outer_last } else {
+                compute_local_outer_last_use(m, body, liveness, breg.params, empty_moved)
+              };
+              match find_param_reuse_site(m, liveness, body, ol, param, p_layout) {
+                #none -> (bp, rp, true, ol),
+                #some(site) -> {
+                  (bp_next, rp_next) = apply_param_owned_promotion(
+                    m,
+                    fid,
+                    body,
+                    slot,
+                    param,
+                    site,
+                    direct_calls,
+                    bp,
+                    rp,
+                  );
+                  (bp_next, rp_next, true, ol)
+                },
+              }
+            },
+          },
+        }
+      } else { (bp, rp, outer_computed, outer_last) };
+      bp' = bp2;
+      rp' = rp2;
+      outer_computed' = oc2;
+      outer_last' = ol2;
+    };
+    (st.bp, st.rp)
+  }
+}
+
+/// Promotes borrowed RC function parameters to `#owned` when an infallible callee dismantles and rebuilds the
+/// parameter into a layout-compatible allocation (Rust `promote_reuse_owned_params`).
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [outcomes]: Precomputed [ModuleOutcomes].
+/// - [layouts]: Value layout map from `infer_value_layouts`.
+/// - [borrows]: Borrow plan to update.
+/// - [rest]: Restitution plan to update.
+///
+/// ## Returns
+/// Updated `(BorrowPlan, RestitutionPlan)` pair.
+promote_reuse_owned_params(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  layouts: Map(int, ReuseLayout),
+  borrows: BorrowPlan,
+  rest: RestitutionPlan,
+) -> (BorrowPlan, RestitutionPlan) {
+  direct_calls = index_direct_calls(m);
+  res = loop fid {
+    initial .bp = borrows;
+    initial .rp = rest;
+    while fid < m.funcs.len;
+    (bp2, rp2) = match m.funcs[fid] {
+      #outOfBounds -> (bp, rp),
+      fdef -> promote_func_params(m, liveness, outcomes, layouts, direct_calls, fid, fdef.body, bp, rp),
+    };
+    bp' = bp2;
+    rp' = rp2;
+  };
+  (res.bp, res.rp)
+}

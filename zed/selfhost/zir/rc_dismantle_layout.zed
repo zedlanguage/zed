@@ -297,8 +297,68 @@ local build_layout_from_entries(
   }
 }
 
-/// Computes the flattened [AggregateOwnershipLayout] for `#record` or `#tuple` iteratively (zero native
-/// recursion).
+/// Extracts the unique RC-tracked aggregate arm (`#record` or `#tuple`) from [ty], allowing unions whose
+/// other arms are all non-RC scalars or bare atoms (e.g. `#leaf | (int, T, T)`).
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle_layout.rs::single_rc_aggregate_arm`.
+///
+/// ## Params
+/// - [ty]: Static [ZirType] to inspect.
+///
+/// ## Returns
+/// `#some(agg)` when [ty] is a `#record`, `#tuple`, or single-aggregate union, else `#none`.
+local single_rc_aggregate_arm(ty: ZirType) -> #none | #some(ZirType) {
+  match ty {
+    #record(_) -> #some(ty),
+    #tuple(_) -> #some(ty),
+    #union(arms) -> {
+      empty_stk: [ZirType] = [];
+      res = loop {
+        initial stk: [ZirType] = push_tuple_types(empty_stk, arms);
+        initial .found: #none | #some(ZirType) = #none;
+        initial .ambiguous = false;
+        while stk.len > 0 && !ambiguous;
+        (rest, cur) = stk.pop() else #empty -> (empty_stk, #unknown);
+        match cur {
+          #union(inner) -> {
+            stk' = push_tuple_types(rest, inner);
+          },
+          _ -> if !edge_fact_needs_rc(edge_fact_typed(cur)) {
+            stk' = rest;
+          } else {
+            stk' = rest;
+            match cur {
+              #record(_) -> match found {
+                #none -> {
+                  found' = #some(cur);
+                },
+                #some(_) -> {
+                  ambiguous' = true;
+                },
+              },
+              #tuple(_) -> match found {
+                #none -> {
+                  found' = #some(cur);
+                },
+                #some(_) -> {
+                  ambiguous' = true;
+                },
+              },
+              _ -> {
+                ambiguous' = true;
+              },
+            };
+          },
+        };
+      };
+      if res.ambiguous { #none } else { res.found }
+    },
+    _ -> #none,
+  }
+}
+
+/// Computes the flattened [AggregateOwnershipLayout] for `#record` or `#tuple` (including single-aggregate
+/// unions whose other arms are non-RC scalars or bare atoms) iteratively (zero native recursion).
 ///
 /// Returns `#none` for non-aggregates or aggregates whose flattened refcounted ownership slots exceed `64`.
 ///
@@ -306,32 +366,36 @@ local build_layout_from_entries(
 /// - [ty]: Static [ZirType] to analyze.
 ///
 /// ## Returns
-/// `#some(layout)` when [ty] is a `#record` or `#tuple` with `<= 64` RC slots, else `#none`.
+/// `#some(layout)` when [ty] is a `#record`, `#tuple`, or single-aggregate union with `<= 64` RC slots, else
+/// `#none`.
 compute_ownership_layout(ty: ZirType) -> OptAggregateLayout {
-  match ty {
-    #record(fs) -> {
-      def_rf = ZirRecordField(field: sym_id(0), ty: #unknown);
-      extracted = loop i {
-        initial .names: [OptFieldName] = [];
-        initial .tys: [ZirType] = [];
-        while i < fs.len;
-        rf = fs[i] else #outOfBounds -> def_rf;
-        nm: OptFieldName = #some(rf.field);
-        names' = names.push(nm);
-        tys' = tys.push(rf.ty);
-      };
-      build_layout_from_entries(true, extracted.names, extracted.tys)
+  match single_rc_aggregate_arm(ty) {
+    #none -> #none,
+    #some(agg) -> match agg {
+      #record(fs) -> {
+        def_rf = ZirRecordField(field: sym_id(0), ty: #unknown);
+        extracted = loop i {
+          initial .names: [OptFieldName] = [];
+          initial .tys: [ZirType] = [];
+          while i < fs.len;
+          rf = fs[i] else #outOfBounds -> def_rf;
+          nm: OptFieldName = #some(rf.field);
+          names' = names.push(nm);
+          tys' = tys.push(rf.ty);
+        };
+        build_layout_from_entries(true, extracted.names, extracted.tys)
+      },
+      #tuple(es) -> {
+        names = loop i {
+          initial .acc: [OptFieldName] = [];
+          while i < es.len;
+          nm: OptFieldName = #none;
+          acc' = acc.push(nm);
+        }.acc;
+        build_layout_from_entries(false, names, es)
+      },
+      _ -> #none,
     },
-    #tuple(es) -> {
-      names = loop i {
-        initial .acc: [OptFieldName] = [];
-        while i < es.len;
-        nm: OptFieldName = #none;
-        acc' = acc.push(nm);
-      }.acc;
-      build_layout_from_entries(false, names, es)
-    },
-    _ -> #none,
   }
 }
 

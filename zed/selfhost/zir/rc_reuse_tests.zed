@@ -3,10 +3,21 @@
 //!
 //! Mirrors: crates/zed-zir/src/rc_reuse_tests.rs
 
+import intern.interner.{sym_id};
+import zir.facts.{AliasClass, ZirType, edge_fact_typed};
+import zir.rc_dismantle_layout.{compute_ownership_layout};
 import zir.rc_model.{RcOp};
-import zir.facts.{AliasClass};
 import zir.rc_reuse.{drop_candidate_info, remove_indices};
-import zir.rc_reuse.pool.{ReuseCandidate, reuse_pool_new, reuse_pool_push, reuse_pool_take};
+import zir.rc_reuse.layout_infer.{union_single_tuple_layout};
+import zir.rc_reuse.pool.{
+  ReuseCandidate,
+  reuse_pool_evict_for_infallible_call,
+  reuse_pool_new,
+  reuse_pool_push,
+  reuse_pool_push_with_shell,
+  reuse_pool_take,
+};
+import zir.rc_verify.indep_alloc.{edge_fact_allows_layout, edge_fact_layout};
 
 /// Extracts the source value from a successful selection.
 ///
@@ -74,4 +85,49 @@ zero_mask_residual_is_childless_only_for_a_statically_unique_shell() -> bool {
     ok'
   };
   v0 == 0 && !h0 && others
+}
+
+/// Checks that `reuse_pool_evict_for_infallible_call` keeps zero-mask dismantled shells while evicting full
+/// drops and non-zero residuals.
+///
+/// ## Returns
+/// True when only the zero-mask shell survives an infallible direct call.
+evict_for_infallible_call_preserves_zero_residual_shell() -> bool {
+  c_zero = ReuseCandidate(from: 0, layout: #tuple(3), source: #entry(0));
+  c_full = ReuseCandidate(from: 1, layout: #tuple(3), source: #entry(1));
+  p1 = reuse_pool_push_with_shell(reuse_pool_new(4), c_zero, true, true);
+  p2 = reuse_pool_push_with_shell(p1, c_full, true, false);
+  p3 = reuse_pool_evict_for_infallible_call(p2);
+  (_p4, pick1) = reuse_pool_take(p3, #tuple(3), []);
+  (_p5, pick2) = reuse_pool_take(_p4, #tuple(3), []);
+  picked_value(pick1) == 0 && picked_value(pick2) == -1
+}
+
+/// Checks single-tuple algebraic union layout resolution in dismantle, reuse inference, and the independent
+/// verifier, plus fail-closed rejection of ambiguous multi-tuple unions and mismatched layouts.
+///
+/// ## Returns
+/// True when single-tuple algebraic unions resolve to `#tuple(3)` and mismatches are rejected.
+single_tuple_algebraic_union_layout_and_mismatch_rejection() -> bool {
+  tree_arms: [ZirType] = [#atomSym(sym_id(1)), #tuple([#int, #unknown, #unknown])];
+  tree_ty: ZirType = #union(tree_arms);
+  tree_fact = edge_fact_typed(tree_ty);
+  dismantle_ok = match compute_ownership_layout(tree_ty) {
+    #some(lay) -> !lay.is_record && lay.ownership_slots == 3 && lay.full_mask == 7,
+    #none -> false,
+  };
+  infer_ok = match union_single_tuple_layout(tree_arms) { #tuple(3) -> true, _ -> false };
+  indep_ok = match edge_fact_layout(tree_fact) { #some(#tuple(3)) -> true, _ -> false };
+  allows_ok = edge_fact_allows_layout(tree_fact, #tuple(3)) && !edge_fact_allows_layout(tree_fact, #tuple(2));
+  ambig_arms: [ZirType] = [#tuple([#int, #unknown]), #tuple([#int, #unknown, #unknown])];
+  ambig_ty: ZirType = #union(ambig_arms);
+  ambig_rejected = match (
+    compute_ownership_layout(ambig_ty),
+    union_single_tuple_layout(ambig_arms),
+    edge_fact_layout(edge_fact_typed(ambig_ty)),
+  ) {
+    (#none, #none, #none) -> true,
+    _ -> false,
+  };
+  dismantle_ok && infer_ok && indep_ok && allows_ok && ambig_rejected
 }

@@ -8,7 +8,7 @@
 //! None of these call the planner's `alloc_layout` or `prim_meta` helpers, so the verifier's view of a layout
 //! is derived separately from the planner's.
 
-import zir.facts.{EdgeFact, ZirType};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
 import zir.facts_repr.{edge_fact_needs_rc};
 import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
 import zir.rc_reuse.layout.{ReuseLayout};
@@ -187,10 +187,53 @@ indep_alloc_layout(m: ZirModule, nid: NodeId) -> #some(ReuseLayout) | #none = ma
 /// - [fact]: Edge fact.
 ///
 /// ## Returns
-/// `#tuple(n)` for an `n`-tuple, `#range` for a range type, else `#none`.
+/// `#tuple(n)` for an `n`-tuple, `#range` for a range type, else `#none`. Extracts a unique `#tuple(n)`
+/// layout from union [arms] whose other arms are all non-RC (Rust `indep_union_single_tuple_layout`).
+///
+/// ## Params
+/// - [arms]: Union member types.
+///
+/// ## Returns
+/// `#some(#tuple(n))` when exactly one RC arm exists and it is an `n`-tuple, else `#none`.
+local indep_union_single_tuple_layout(arms: [ZirType]) -> #some(ReuseLayout) | #none {
+  empty_t: [ZirType] = [];
+  res = loop _step {
+    initial stack: [ZirType] = push_types(empty_t, arms);
+    initial .found: #some(ReuseLayout) | #none = #none;
+    initial .failed = false;
+    while !failed && stack.len > 0;
+    (rest, cur) = stack.pop() else #empty -> (empty_t, #unit);
+    match cur {
+      #union(inner) -> {
+        stack' = push_types(rest, inner);
+      },
+      _ -> if !edge_fact_needs_rc(edge_fact_typed(cur)) {
+        stack' = rest;
+      } else {
+        stack' = rest;
+        match cur {
+          #tuple(elems) -> match found {
+            #none -> {
+              found' = #some(#tuple(elems.len));
+            },
+            #some(_) -> {
+              failed' = true;
+            },
+          },
+          _ -> {
+            failed' = true;
+          },
+        };
+      },
+    };
+  };
+  if res.failed { #none } else { res.found }
+}
+
 edge_fact_layout(fact: EdgeFact) -> #some(ReuseLayout) | #none = match fact.ty {
   #tuple(elems) -> #some(#tuple(elems.len)),
   #range(_) -> #some(#range),
+  #union(arms) -> indep_union_single_tuple_layout(arms),
   _ -> #none,
 };
 

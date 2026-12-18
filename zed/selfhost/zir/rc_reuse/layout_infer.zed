@@ -10,6 +10,8 @@
 //! Rust dense map `ValueId -> Option<ReuseLayout>` becomes a `Map(int, ReuseLayout)` in which an absent key
 //! means "no known layout".
 
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.facts_repr.{edge_fact_needs_rc};
 import zir.ir.{
   Region,
   ValueDef,
@@ -78,6 +80,7 @@ local direct_value_layout(m: ZirModule, vid: ValueId, origin: ValueOrigin) -> Re
       #some(fact) -> match fact.ty {
         #tuple(elems) -> #tuple(elems.len),
         #range(_) -> range_fact_layout(m, origin),
+        #union(arms) -> union_single_tuple_layout(arms),
         _ -> #none,
       },
     },
@@ -267,4 +270,54 @@ local fill_if_unknown(m: ZirModule, layouts: Map(int, ReuseLayout), vid: ValueId
   atom_range = match layout { #range -> value_may_be_atom(m, vid), _ -> false };
   known = layouts.contains(vid);
   if !known && !atom_range { layouts.set(vid, layout) } else { layouts }
+}
+
+/// Appends all types in [src] onto [dst] in-place.
+local push_union_arms(dst: [ZirType], src: [ZirType]) -> [ZirType] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(src[i] else #outOfBounds -> #unit);
+}.acc;
+
+/// Extracts a unique `#tuple(n)` layout from union [arms] whose other arms are all non-RC (Rust
+/// `union_single_tuple_layout`).
+///
+/// ## Params
+/// - [arms]: Union member types.
+///
+/// ## Returns
+/// `#tuple(n)` when exactly one RC arm exists and it is an `n`-tuple, else `#none`.
+union_single_tuple_layout(arms: [ZirType]) -> ReuseLayout | #none {
+  empty_t: [ZirType] = [];
+  res = loop _step {
+    initial stack: [ZirType] = push_union_arms(empty_t, arms);
+    initial .found: ReuseLayout | #none = #none;
+    initial .failed = false;
+    while !failed && stack.len > 0;
+    (rest, cur) = stack.pop() else #empty -> (empty_t, #unit);
+    match cur {
+      #union(inner) -> {
+        stack' = push_union_arms(rest, inner);
+      },
+      _ -> if !edge_fact_needs_rc(edge_fact_typed(cur)) {
+        stack' = rest;
+      } else {
+        stack' = rest;
+        match cur {
+          #tuple(elems) -> match found {
+            #none -> {
+              found' = #tuple(elems.len);
+            },
+            _ -> {
+              failed' = true;
+            },
+          },
+          _ -> {
+            failed' = true;
+          },
+        };
+      },
+    };
+  };
+  if res.failed { #none } else { res.found }
 }
