@@ -356,10 +356,13 @@ main() -> int = ov(3) + (safe_div(10, 2) else #divByZero -> 0);
         zed_driver::live_patch::LivePatchCap::new(zed_rt::PortCaps::deny_all(), true),
         zed_driver::LivePatchCap::new(1, "audit-lsp"),
     );
-    let _ = lsp.live_patch_function("file:///audit_lsp.zed", "safe_div");
-    let inlays2 = lsp.inlay_facts("file:///audit_lsp.zed");
+    let live_src = "safe_div(a: int, b: int) -> int | #divByZero = a div b;
+";
+    lsp.apply_unit_edit("file:///audit_live.zed", live_src)?;
+    let _ = lsp.live_patch_function("file:///audit_live.zed", "safe_div")?;
+    let inlays2 = lsp.inlay_facts("file:///audit_live.zed");
     assert!(inlays2.iter().any(|h| h.kind.as_str() == "live_slot"));
-    let _ = lsp.hover("file:///audit_lsp.zed", hover_line, 1);
+    let _ = lsp.hover("file:///audit_live.zed", 0, 1);
 
     // 4. Nested `Theta` inside `ParFork` inside outer `Theta` exercises `ddg_emit_tier3::region_contains_theta`.
     let mut i_t = Interner::new();

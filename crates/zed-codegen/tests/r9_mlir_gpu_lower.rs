@@ -68,6 +68,21 @@ fn fork(mode: ForkMode, first: i64) -> Res<(ZirModule, Interner, AtomTable)> {
     b.set_region_results(r, &[v])?;
     Ok((b.finish(), names, atoms))
 }
+fn has_tool(bin: &str) -> bool {
+    Command::new(bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+fn has_mlir_toolchain() -> bool {
+    has_tool("mlir-opt") && has_tool("mlir-translate") && has_tool("clang")
+}
+fn has_gpu_toolchain(target: GpuTarget) -> bool {
+    match target {
+        GpuTarget::Spirv => has_tool("glslc") && has_tool("spirv-val"),
+        GpuTarget::Cuda => has_tool("nvcc") && has_mlir_toolchain(),
+    }
+}
 fn scheme() -> Result<Vec<u8>, String> {
     Ok(include_bytes!("../src/gpu/ozaki2.cert").to_vec())
 }
@@ -79,19 +94,34 @@ fn forks_execute_and_perturbation_breaks_parity() -> Res {
                 let (z, n, a) = fork(mode, first)?;
                 let mlir = lower_mlir(&z, true)?;
                 assert!(mlir.contains("func.call @fork"));
+                for t in [GpuTarget::Cuda, GpuTarget::Spirv] {
+                    let gpu_ir = lower_gpu(&z, &n, a, t, true, scheme)?;
+                    assert!(!gpu_ir.is_empty());
+                }
                 for target in [None, Some(GpuTarget::Cuda), Some(GpuTarget::Spirv)] {
                     if let Some(t) = target {
+                        if !has_gpu_toolchain(t) {
+                            continue;
+                        }
                         compile_gpu(&z, &n, a, t, true, output, scheme)?;
                     } else {
+                        if !has_mlir_toolchain() {
+                            continue;
+                        }
                         compile_mlir(&z, &n, a, true, output)?;
-                        let symbols = Command::new("llvm-readelf")
-                            .args(["--dyn-syms", "--wide"])
-                            .arg(output)
-                            .output()?;
-                        assert!(symbols.status.success());
-                        let symbols = String::from_utf8(symbols.stdout)?;
-                        assert_eq!(symbols.contains("pthread_create"), mode != ForkMode::Inline);
-                        assert_eq!(symbols.contains("pthread_join"), mode != ForkMode::Inline);
+                        if has_tool("llvm-readelf") {
+                            let symbols = Command::new("llvm-readelf")
+                                .args(["--dyn-syms", "--wide"])
+                                .arg(output)
+                                .output()?;
+                            assert!(symbols.status.success());
+                            let symbols = String::from_utf8(symbols.stdout)?;
+                            assert_eq!(
+                                symbols.contains("pthread_create"),
+                                mode != ForkMode::Inline
+                            );
+                            assert_eq!(symbols.contains("pthread_join"), mode != ForkMode::Inline);
+                        }
                     }
                     if target == Some(GpuTarget::Spirv) {
                         assert!(fs::read(output)?.starts_with(&[3, 2, 35, 7]));
@@ -255,11 +285,23 @@ fn carrier_operations_and_sqrt_provenance() -> Res {
         .1;
     b.set_region_results(body, &[out])?;
     let z = b.finish();
+    let mlir = lower_mlir(&z, true)?;
+    assert!(!mlir.is_empty());
+    for t in [GpuTarget::Spirv, GpuTarget::Cuda] {
+        let gpu_ir = lower_gpu(&z, &names, atoms, t, true, scheme)?;
+        assert!(!gpu_ir.is_empty());
+    }
     with_temporary_artifact(|path| {
         for target in [Some(GpuTarget::Spirv), Some(GpuTarget::Cuda), None] {
             if let Some(target) = target {
+                if !has_gpu_toolchain(target) {
+                    continue;
+                }
                 compile_gpu(&z, &names, atoms, target, true, path, scheme)?;
             } else {
+                if !has_mlir_toolchain() {
+                    continue;
+                }
                 compile_mlir(&z, &names, atoms, true, path)?;
             }
             if target != Some(GpuTarget::Spirv) {
@@ -430,11 +472,23 @@ fn handlers_and_scalar_operations_execute_on_both_targets() -> Res {
         .1;
     b.set_region_results(root, &[tuple])?;
     let z = b.finish();
+    let mlir = lower_mlir(&z, true)?;
+    assert!(!mlir.is_empty());
+    for t in [GpuTarget::Cuda, GpuTarget::Spirv] {
+        let gpu_ir = lower_gpu(&z, &names, atoms, t, true, scheme)?;
+        assert!(!gpu_ir.is_empty());
+    }
     with_temporary_artifact(|path| {
         for target in [None, Some(GpuTarget::Cuda), Some(GpuTarget::Spirv)] {
             if let Some(t) = target {
+                if !has_gpu_toolchain(t) {
+                    continue;
+                }
                 compile_gpu(&z, &names, atoms, t, true, path, scheme)?;
             } else {
+                if !has_mlir_toolchain() {
+                    continue;
+                }
                 compile_mlir(&z, &names, atoms, true, path)?;
             }
             if target != Some(GpuTarget::Spirv) {
@@ -823,6 +877,11 @@ fn utf8_strings_bytes_ranges_and_cli_ports_execute_in_mlir() -> Res {
     b.set_region_results(root, &[u0])?;
 
     let z = b.finish();
+    let mlir = lower_mlir(&z, false)?;
+    assert!(!mlir.is_empty());
+    if !has_mlir_toolchain() {
+        return Ok(());
+    }
     with_temporary_artifact(|path| {
         compile_mlir(&z, &names, atoms, false, path)?;
         let res = Command::new(path).arg("OK").output()?;

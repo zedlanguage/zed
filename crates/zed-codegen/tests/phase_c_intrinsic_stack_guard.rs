@@ -442,14 +442,18 @@ fn tier0_and_boxed_word_intrinsic_wrappers_preserve_stack_guard() -> TestRes {
     let lam_rc = plan_module_rc(&lam_zir)?;
     let _ = zed_codegen::inspect_module_codegen(&lam_zir, &lam_rc, atoms, Some(&interner), cfg)?;
 
-    // Case C: tier dispatcher with unknown tier_idx 99 + baseline tier 0 succeeds; missing variant region fails closed (`tail_lower.rs:407?`).
+    // Case C: out-of-bounds `tier_idx: 99` fails closed in ZIR attached-plan validation;
+    // missing variant `FuncId(99)` also fails closed (`tail_lower.rs`).
     let mut bad_tier = zir.clone();
     bad_tier.tier_variants.push(TierVariantEntry {
         base_func: base_fid,
         tier_idx: 99,
         variant_func: tier0_fid,
     });
-    let _ = zed_codegen::inspect_module_codegen(&bad_tier, &rc, atoms, Some(&interner), cfg)?;
+    assert!(
+        zed_codegen::inspect_module_codegen(&bad_tier, &rc, atoms, Some(&interner), cfg).is_err(),
+        "out-of-bounds tier_idx must fail closed"
+    );
     let mut missing_var_tier = zir.clone();
     missing_var_tier.tier_variants.push(TierVariantEntry {
         base_func: base_fid,
