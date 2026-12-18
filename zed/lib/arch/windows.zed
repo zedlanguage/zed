@@ -15,20 +15,14 @@ import arch.target.{
   RuntimeProfile,
 };
 
-/// Win32 `CreateFileW` flag `FILE_FLAG_OPEN_REPARSE_POINT` (`0x00200000 = 2097152`).
-WIN_FILE_FLAG_OPEN_REPARSE_POINT = 2097152;
-
-/// Win32 `GetFinalPathNameByHandleW` flag `VOLUME_NAME_DOS` (`0`).
-WIN_VOLUME_NAME_DOS = 0;
-
-/// Win32 UTF-8 console code page (`CP_UTF8 = 65001`).
-WIN_CP_UTF8 = 65001;
-
-/// Win64 x64 mandatory caller shadow space in bytes (`32`).
-WIN64_SHADOW_SPACE_BYTES = 32;
-
-/// Windows `__chkstk` stack-probe page stride in bytes (`4096`).
-WIN_CHKSTK_PAGE_BYTES = 4096;
+/// Auto-total constant map of Win32/Win64 reparse, volume, UTF-8 code-page, and ABI stack constants.
+WIN_ABI = {
+  #fileFlagOpenReparsePoint -> 2097152,
+  #volumeNameDos -> 0,
+  #cpUtf8 -> 65001,
+  #shadowSpaceBytes -> 32,
+  #chkstkPageBytes -> 4096,
+};
 
 /// ASCII Windows path-separator, dot, and colon code units.
 local ASCII_C = { #slash -> 47, #dot -> 46, #colon -> 58, #backslash -> 92 };
@@ -39,8 +33,8 @@ local is_win_sep(c: int) -> bool = c == ASCII_C[#backslash] || c == ASCII_C[#sla
 /// Returns the Windows UTF-16 reparse-point-safe capability-confined filesystem policy.
 windows_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
   mode: "CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)+GetFinalPathNameByHandleW",
-  open_flags: WIN_FILE_FLAG_OPEN_REPARSE_POINT,
-  resolve_flags: WIN_VOLUME_NAME_DOS,
+  open_flags: WIN_ABI[#fileFlagOpenReparsePoint],
+  resolve_flags: WIN_ABI[#volumeNameDos],
   verify_handle_path: true,
   reject_symlinks: true,
   reject_nul: true,

@@ -15,20 +15,14 @@ import sim.wal_vfs.{
   wal_vfs_open,
 };
 
-/// Test seed A (`42`).
-local SEED_A = 42;
-
-/// Test seed B (`1337`).
-local SEED_B = 1337;
-
-/// Fault injection probability (`450_000` PPM = 45%).
-local TEST_PPM = 450000;
-
-/// Maximum `ddmin` shrinker iterations (`128`).
-local MAX_SHRINK_ITERS = 128;
-
-/// Fault bit for `#tornWrite` (`4`).
-local BIT_TORN_WRITE = 4;
+/// Auto-total map of deterministic simulation test seeds, fault PPM, shrink budget, and fault bit.
+local SIM_TEST_C = {
+  #seedA -> 42,
+  #seedB -> 1337,
+  #testPpm -> 450000,
+  #maxShrinkIters -> 128,
+  #bitTornWrite -> 4,
+};
 
 /// Compares two integer byte arrays for exact element-by-element equality.
 ///
@@ -96,9 +90,9 @@ check_determinism(seed: int) -> bool {
     idem_key: [65, 66],
     payload: [40, 50],
   );
-  a1 = fault_sim_write(fault_sim_new(seed, fault_mask_all(), TEST_PPM), r1, true);
+  a1 = fault_sim_write(fault_sim_new(seed, fault_mask_all(), SIM_TEST_C[#testPpm]), r1, true);
   a2 = fault_sim_write(a1, r2, true);
-  b1 = fault_sim_write(fault_sim_new(seed, fault_mask_all(), TEST_PPM), r1, true);
+  b1 = fault_sim_write(fault_sim_new(seed, fault_mask_all(), SIM_TEST_C[#testPpm]), r1, true);
   b2 = fault_sim_write(b1, r2, true);
   a2.prng == b2.prng
     && events_equal(a2.events, b2.events)
@@ -175,7 +169,7 @@ check_wal_torn_and_durability(_u: int) -> bool {
     v1,
     WalRecord(seq: 6, tx_id: 30, strength: #raw, is_commit: false, idem_key: [], payload: [5, 6, 7]),
   );
-  crashed = wal_vfs_crash(v_dirty, SEED_B, BIT_TORN_WRITE);
+  crashed = wal_vfs_crash(v_dirty, SIM_TEST_C[#seedB], SIM_TEST_C[#bitTornWrite]);
   handles_ok = crashed.open_handles == 0 && wal_vfs_close(v0).open_handles == 0;
   full_ok && torn_ok && handles_ok
 } test { 0 -> true }
@@ -205,7 +199,7 @@ check_ddmin_one_minimal(_u: int) -> bool {
     has_b = cand.where(e -> e.step == 7 && e.kind == #crashStop).len() > 0;
     has_a && has_b
   };
-  res = ddmin_shrink(sched, MAX_SHRINK_ITERS, oracle);
+  res = ddmin_shrink(sched, SIM_TEST_C[#maxShrinkIters], oracle);
   res.minimal.len() == 2 && res.is_one_minimal && oracle(res.minimal)
 } test { 0 -> true }
 
@@ -214,13 +208,13 @@ check_ddmin_one_minimal(_u: int) -> bool {
 /// ## Returns
 /// Checksum `1111` when determinism, WAL torn-write recovery, `ddmin` shrink, and crash recovery all pass.
 main() -> int {
-  ok1 = if check_determinism(SEED_A) then 1000 else 0;
+  ok1 = if check_determinism(SIM_TEST_C[#seedA]) then 1000 else 0;
   ok2 = if check_wal_torn_and_durability(0) then 100 else 0;
   ok3 = if check_ddmin_one_minimal(0) then 10 else 0;
-  sim0 = fault_sim_new(SEED_A, fault_mask_all(), 0);
+  sim0 = fault_sim_new(SIM_TEST_C[#seedA], fault_mask_all(), 0);
   r = WalRecord(seq: 1, tx_id: 1, strength: #transactional, is_commit: true, idem_key: [], payload: [42]);
   sim1 = fault_sim_write(sim0, r, true);
-  rec = fault_sim_crash_recover(sim1, SEED_B);
+  rec = fault_sim_crash_recover(sim1, SIM_TEST_C[#seedB]);
   ok4 = if rec.committed_tx_count == 1 && wal_encode_record(r).len() > 0 then 1 else 0;
   ok1 + ok2 + ok3 + ok4
 }

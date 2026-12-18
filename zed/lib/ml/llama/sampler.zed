@@ -20,7 +20,8 @@ local SM64_C = {
   #top53Shift -> 11,
 };
 
-local F64_TOP53_SCALE = 9007199254740992.0;
+/// Auto-total map of SplitMix64 float normalization constants (`2^53`).
+local SM64_F = { #top53Scale -> 9007199254740992.0 };
 
 /// Explicit deterministic PRNG state (SplitMix64, zero global mutable state).
 struct SamplerRng { state: int }
@@ -38,7 +39,7 @@ rng_next_u64(rng: SamplerRng) -> (int, SamplerRng) {
 rng_next_f64(rng: SamplerRng) -> (f64, SamplerRng) {
   (u, nxt) = rng_next_u64(rng);
   top53 = shr(u, SM64_C[#top53Shift]);
-  (f64(top53) / F64_TOP53_SCALE, nxt)
+  (f64(top53) / SM64_F[#top53Scale], nxt)
 }
 
 // --- 2. Deterministic Argmax (Greedy) Sampler ---

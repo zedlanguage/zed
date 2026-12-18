@@ -21,9 +21,7 @@ import arch.linux.{
   linux_syscall_nr,
 };
 import arch.macos.{
-  MACOS_F_GETPATH,
-  MACOS_MAP_JIT,
-  MACOS_O_NOFOLLOW,
+  MACOS_ABI,
   macos_check_confined_path,
   macos_doit_desc,
   macos_fs_confinement,
@@ -38,8 +36,7 @@ import arch.target.{
 };
 import arch.wasi.{wasi_check_preopen_path, wasi_fs_confinement, wasi_pmu_query, wasi_require_op};
 import arch.windows.{
-  WIN_CP_UTF8,
-  WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+  WIN_ABI,
   windows_check_confined_path,
   windows_doit_desc,
   windows_fs_confinement,
@@ -102,8 +99,8 @@ test_arch_seven_targets_and_abi_lowering() -> bool {
     && linux_syscall_nr(#aarch64, "mmap") == 222
     && linux_syscall_nr(#aarch64, "epoll_pwait") == 22
     && linux_syscall_nr(#aarch64, "epoll_wait") == -1
-    && MACOS_MAP_JIT == 2048
-    && WIN_CP_UTF8 == 65001
+    && MACOS_ABI[#mapJit] == 2048
+    && WIN_ABI[#cpUtf8] == 65001
     && linux_doit_desc(#aarch64).enable_mnemonic == "msr DIT, #1"
     && macos_doit_desc(#aarch64).enable_mnemonic == "msr DIT, #1"
     && windows_doit_desc(#x86_64).red_zone_disabled
@@ -126,8 +123,8 @@ test_arch_fs_confinement_and_symlink_rejection() -> bool {
     && linux_check_path_confined(bad_nul, false) == #invalidPath;
   // macOS: root "/app" ([47,97,112,112]), child "/app/x", sibling escape "/app2/x"
   mac_root = [47, 97, 112, 112];
-  mac_ok = macos_fs_confinement().open_flags == MACOS_O_NOFOLLOW
-    && macos_fs_confinement().resolve_flags == MACOS_F_GETPATH
+  mac_ok = macos_fs_confinement().open_flags == MACOS_ABI[#oNofollow]
+    && macos_fs_confinement().resolve_flags == MACOS_ABI[#fGetpath]
     && macos_check_confined_path(mac_root, [47, 97, 112, 112, 47, 120], false) == #ok
     && macos_check_confined_path(mac_root, [47, 97, 112, 112, 47, 120], true) == #symlinkEscape
     && macos_check_confined_path(mac_root, [47, 97, 112, 112, 50, 47, 120], false) == #pathTraversal
@@ -135,7 +132,7 @@ test_arch_fs_confinement_and_symlink_rejection() -> bool {
     && macos_check_confined_path(mac_root, [47, 97, 112, 112, 47, 97, 46, 46, 98], false) == #ok;
   // Windows UTF-16: root "C:\app" ([67,58,92,97,112,112])
   win_root = [67, 58, 92, 97, 112, 112];
-  win_ok = windows_fs_confinement().open_flags == WIN_FILE_FLAG_OPEN_REPARSE_POINT
+  win_ok = windows_fs_confinement().open_flags == WIN_ABI[#fileFlagOpenReparsePoint]
     && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 92, 120], false) == #ok
     && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 92, 120], true) == #symlinkEscape
     && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 50, 92, 120], false) == #pathTraversal

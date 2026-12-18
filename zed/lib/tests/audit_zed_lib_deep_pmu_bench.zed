@@ -5,8 +5,8 @@ import codec_wire.{json_bench_linear};
 import net.http_types.{http_hex_val, http_lower_byte};
 import net.router.{deflate_compress_stream, deflate_decompress_stream, gzip_compress, gzip_decompress};
 
-/// Number of inner repetitions for `O(1)` zero-allocation ASCII/hex normalization.
-local O1_REPS = 1024;
+/// Auto-total map of PMU benchmark loop-count constants.
+local BENCH_C = { #o1Reps -> 1024 };
 
 /// `O(n)` DEFLATE compress + octet-validated `deflate_decompress_stream` round-trip (`MustAllocate`).
 bench_alloc_deflate_roundtrip(n: int) -> int {
@@ -30,7 +30,7 @@ bench_o1_http_ascii_norm(n: int) -> int {
   seed = bitAnd(n, 0);
   loop i {
     initial .acc = seed;
-    while i < O1_REPS;
+    while i < BENCH_C[#o1Reps];
     c = http_lower_byte(65 + bitAnd(i, 15));
     acc' = acc + http_hex_val(c);
   }.acc

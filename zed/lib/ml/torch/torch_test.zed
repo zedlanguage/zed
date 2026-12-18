@@ -8,6 +8,7 @@
 import autograd.{
   LinearGrad,
   SdpaGrad,
+  cross_entropy_vjp,
   fd_grad_vec,
   fd_jacobian,
   fd_jvp,
@@ -16,7 +17,6 @@ import autograd.{
   linear_vjp,
   sdpa_vjp,
   silu_vjp,
-  cross_entropy_vjp,
   vec_max_abs_diff,
   vjp_transpose_error,
 };

@@ -13,17 +13,8 @@ import arch.target.{
   RuntimeProfile,
 };
 
-/// macOS `mmap` `MAP_JIT` flag (`0x0800 = 2048`).
-MACOS_MAP_JIT = 2048;
-
-/// macOS `openat` `O_NOFOLLOW` flag (`0x0100 = 256`).
-MACOS_O_NOFOLLOW = 256;
-
-/// macOS `fcntl` command `F_GETPATH` (`50`).
-MACOS_F_GETPATH = 50;
-
-/// macOS `RUSAGE_INFO_V4` selector (`4`, populates `ri_instructions` on Apple Silicon).
-MACOS_RUSAGE_INFO_V4 = 4;
+/// Auto-total constant map of macOS `MAP_JIT`, `O_NOFOLLOW`, `F_GETPATH`, and `RUSAGE_INFO_V4` ABI flags.
+MACOS_ABI = { #mapJit -> 2048, #oNofollow -> 256, #fGetpath -> 50, #rusageInfoV4 -> 4 };
 
 /// ASCII path-separator and dot byte values.
 local ASCII_C = { #slash -> 47, #dot -> 46 };
@@ -35,8 +26,8 @@ macos_mangle_symbol(name: Utf8String) -> Utf8String = "_" ++ name;
 /// `fcntl(F_GETPATH)`).
 macos_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
   mode: "openat(O_NOFOLLOW)+fcntl(F_GETPATH)",
-  open_flags: MACOS_O_NOFOLLOW,
-  resolve_flags: MACOS_F_GETPATH,
+  open_flags: MACOS_ABI[#oNofollow],
+  resolve_flags: MACOS_ABI[#fGetpath],
   verify_handle_path: true,
   reject_symlinks: true,
   reject_nul: true,

@@ -2,8 +2,8 @@
 
 import sim.fault_sim.{FaultEvent};
 
-/// Minimum partition count for Zeller's `ddmin` algorithm (`2`).
-local DDMIN_MIN_GRAN = 2;
+/// Auto-total map of `ddmin` delta-debugging partition constants.
+local DDMIN_C = { #minGran -> 2 };
 
 /// Outcome of 1-minimal delta-debugging trace shrinking.
 ///
@@ -39,9 +39,9 @@ ddmin_shrink(schedule: [FaultEvent], max_iters: int, fails: [FaultEvent] -> bool
   lp = loop round {
     initial .cur = schedule;
     initial .iters = 0;
-    initial .gran = DDMIN_MIN_GRAN;
+    initial .gran = DDMIN_C[#minGran];
     initial .done = false;
-    while !done && cur.len() >= DDMIN_MIN_GRAN && iters < max_iters;
+    while !done && cur.len() >= DDMIN_C[#minGran] && iters < max_iters;
     n = if gran < cur.len() then gran else cur.len();
     chunk = (cur.len() + n - 1) div n else #divByZero -> 1;
     scan = loop idx {
@@ -58,7 +58,7 @@ ddmin_shrink(schedule: [FaultEvent], max_iters: int, fails: [FaultEvent] -> bool
       found' = still_fails;
       next_cur' = if still_fails then comp else next_cur;
     };
-    next_gran = if scan.found { if n - 1 > DDMIN_MIN_GRAN then n - 1 else DDMIN_MIN_GRAN } else {
+    next_gran = if scan.found { if n - 1 > DDMIN_C[#minGran] then n - 1 else DDMIN_C[#minGran] } else {
       if n * 2 < cur.len() then n * 2 else cur.len()
     };
     cur' = scan.next_cur;

@@ -12,20 +12,14 @@ import arch.target.{
   RuntimeProfile,
 };
 
-/// Linux `openat2` `resolve` flag: forbid all symlink resolution (`RESOLVE_NO_SYMLINKS = 0x04`).
-LINUX_RESOLVE_NO_SYMLINKS = 4;
-
-/// Linux `openat2` `resolve` flag: confine resolution beneath `dirfd` (`RESOLVE_BENEATH = 0x08`).
-LINUX_RESOLVE_BENEATH = 8;
-
-/// Linux `openat2` `resolve` flag: treat `dirfd` as root (`RESOLVE_IN_ROOT = 0x10`).
-LINUX_RESOLVE_IN_ROOT = 16;
-
-/// Linux `clock_gettime` clock id `CLOCK_MONOTONIC = 1`.
-LINUX_CLOCK_MONOTONIC = 1;
-
-/// Linux `O_CLOEXEC` flag (`0x80000`).
-LINUX_O_CLOEXEC = 524288;
+/// Auto-total constant map of Linux `openat2`, `CLOCK_MONOTONIC`, and `O_CLOEXEC` ABI flags.
+LINUX_ABI = {
+  #resolveNoSymlinks -> 4,
+  #resolveBeneath -> 8,
+  #resolveInRoot -> 16,
+  #clockMonotonic -> 1,
+  #oCloexec -> 524288,
+};
 
 /// ASCII path-separator and dot byte values.
 local ASCII_C = { #slash -> 47, #dot -> 46 };
@@ -89,8 +83,8 @@ linux_syscall_nr(isa: IsaKind, op: Utf8String) -> int = match isa {
 /// Returns the Linux `openat2` capability-confined filesystem policy.
 linux_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
   mode: "openat2(RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH)",
-  open_flags: LINUX_O_CLOEXEC,
-  resolve_flags: LINUX_RESOLVE_NO_SYMLINKS + LINUX_RESOLVE_BENEATH,
+  open_flags: LINUX_ABI[#oCloexec],
+  resolve_flags: LINUX_ABI[#resolveNoSymlinks] + LINUX_ABI[#resolveBeneath],
   verify_handle_path: false,
   reject_symlinks: true,
   reject_nul: true,

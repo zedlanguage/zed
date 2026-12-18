@@ -195,34 +195,35 @@ local unpack_f32_tensor(data: Bytes, off: int, count: int) -> [f64] | #ggufTrunc
   }.out
 };
 
-/// Appends one F32 tensor [vals] named [name] with [dims] into `(tensors, data)` aligned to [align].
+/// Appends one F32 tensor [vals] named [name] into `(tensors, chunks, cur_len)` aligned to [align].
 local append_f32_tensor(
-  tensors: [GgufTensorInfo],
-  data: Bytes,
+  st: ([GgufTensorInfo], [Bytes], int[0..]),
   name: Utf8String,
   dims: [int],
   vals: [f64],
   align: int[1..],
-) -> ([GgufTensorInfo], Bytes) {
-  off = gguf_align_up(data.len, align);
-  padded = data ++ gguf_zero_pad(off - data.len);
-  ti = GgufTensorInfo(name:, dims:, ggml_type: #f32, offset: off);
-  (tensors.push(ti), padded ++ pack_f32_tensor(vals))
+) -> ([GgufTensorInfo], [Bytes], int[0..]) {
+  (tensors, chunks, cur_len) = st;
+  off = gguf_align_up(cur_len, align);
+  c1 = if off > cur_len then chunks.push(gguf_zero_pad(off - cur_len)) else chunks;
+  raw = pack_f32_tensor(vals);
+  (tensors.push(GgufTensorInfo(name:, dims:, ggml_type: #f32, offset: off)), c1.push(raw), off + raw.len)
 }
 
-/// Formats a layer-scoped GGUF tensor name `"blk.<idx>.<suffix>"` for any non-negative layer index [idx].
+/// Formats a layer-scoped GGUF tensor name `"blk.<idx>.<suffix>"` in `O(digits)` via `.concat("")`.
 local blk_name(idx: int, suffix: Utf8String) -> Utf8String {
   n0 = if idx < 0 then 0 else idx;
   digits = if n0 == 0 { "0" } else {
-    loop {
+    rev = loop {
       initial .cur = n0;
-      initial .acc = "";
+      initial .ds: [Utf8String] = [];
       while cur > 0;
-      acc' = from_codepoint(48 + cur mod 10) ++ acc;
+      ds' = ds.push(from_codepoint(48 + cur mod 10));
       cur' = cur div 10;
-    }.acc
+    }.ds;
+    for i in 0..<rev.len { rev[rev.len - 1 - i] else #outOfBounds -> "" }.concat("")
   };
-  "blk." ++ digits ++ "." ++ suffix
+  ["blk.", digits, ".", suffix].concat("")
 }
 
 /// Serializes [model] (hyperparameters + all F32 weights) into a canonical GGUF v3 `Bytes` buffer.
@@ -242,9 +243,9 @@ llama_model_to_gguf(model: LlamaModel) -> Bytes | GgufError {
     GgufKv(key: "llama.rope.freq_base", vtype: #float32, float_val: c.rope_theta),
     GgufKv(key: "llama.attention.layer_norm_rms_epsilon", vtype: #float32, float_val: c.rms_eps),
   ];
-  (t0, d0) = append_f32_tensor([], Bytes(), "token_embd.weight", [c.vocab_size, c.dim], model.tok_emb, al);
-  (t1, d1) = append_f32_tensor(t0, d0, "output_norm.weight", [c.dim], model.final_norm, al);
-  (t2, d2) = append_f32_tensor(t1, d1, "output.weight", [c.vocab_size, c.dim], model.lm_head, al);
+  s0 = append_f32_tensor(([], [], 0), "token_embd.weight", [c.vocab_size, c.dim], model.tok_emb, al);
+  s1 = append_f32_tensor(s0, "output_norm.weight", [c.dim], model.final_norm, al);
+  s2 = append_f32_tensor(s1, "output.weight", [c.vocab_size, c.dim], model.lm_head, al);
   kv_dim = c.n_kv_heads * (c.dim div c.n_heads);
   empty_lw = LlamaLayerWeights(
     attn_norm: [],
@@ -258,37 +259,21 @@ llama_model_to_gguf(model: LlamaModel) -> Bytes | GgufError {
     w_down: [],
   );
   lp = loop l {
-    initial .ts = t2;
-    initial .bs = d2;
+    initial .st = s2;
     while l < c.n_layers;
     lw = model.layers[l] else #outOfBounds -> empty_lw;
-    (a1, b1) = append_f32_tensor(ts, bs, blk_name(l, "attn_norm.weight"), [c.dim], lw.attn_norm, al);
-    (a2, b2) = append_f32_tensor(a1, b1, blk_name(l, "attn_q.weight"), [c.dim, c.dim], lw.wq, al);
-    (a3, b3) = append_f32_tensor(a2, b2, blk_name(l, "attn_k.weight"), [kv_dim, c.dim], lw.wk, al);
-    (a4, b4) = append_f32_tensor(a3, b3, blk_name(l, "attn_v.weight"), [kv_dim, c.dim], lw.wv, al);
-    (a5, b5) = append_f32_tensor(a4, b4, blk_name(l, "attn_output.weight"), [c.dim, c.dim], lw.wo, al);
-    (a6, b6) = append_f32_tensor(a5, b5, blk_name(l, "ffn_norm.weight"), [c.dim], lw.ffn_norm, al);
-    (a7, b7) = append_f32_tensor(
-      a6,
-      b6,
-      blk_name(l, "ffn_gate.weight"),
-      [c.hidden_dim, c.dim],
-      lw.w_gate,
-      al,
-    );
-    (a8, b8) = append_f32_tensor(a7, b7, blk_name(l, "ffn_up.weight"), [c.hidden_dim, c.dim], lw.w_up, al);
-    (a9, b9) = append_f32_tensor(
-      a8,
-      b8,
-      blk_name(l, "ffn_down.weight"),
-      [c.dim, c.hidden_dim],
-      lw.w_down,
-      al,
-    );
-    ts' = a9;
-    bs' = b9;
+    p1 = append_f32_tensor(st, blk_name(l, "attn_norm.weight"), [c.dim], lw.attn_norm, al);
+    p2 = append_f32_tensor(p1, blk_name(l, "attn_q.weight"), [c.dim, c.dim], lw.wq, al);
+    p3 = append_f32_tensor(p2, blk_name(l, "attn_k.weight"), [kv_dim, c.dim], lw.wk, al);
+    p4 = append_f32_tensor(p3, blk_name(l, "attn_v.weight"), [kv_dim, c.dim], lw.wv, al);
+    p5 = append_f32_tensor(p4, blk_name(l, "attn_output.weight"), [c.dim, c.dim], lw.wo, al);
+    p6 = append_f32_tensor(p5, blk_name(l, "ffn_norm.weight"), [c.dim], lw.ffn_norm, al);
+    p7 = append_f32_tensor(p6, blk_name(l, "ffn_gate.weight"), [c.hidden_dim, c.dim], lw.w_gate, al);
+    p8 = append_f32_tensor(p7, blk_name(l, "ffn_up.weight"), [c.hidden_dim, c.dim], lw.w_up, al);
+    st' = append_f32_tensor(p8, blk_name(l, "ffn_down.weight"), [c.dim, c.hidden_dim], lw.w_down, al);
   };
-  gguf_serialize(kvs, lp.ts, lp.bs, al)
+  (all_ts, all_cs, _) = lp.st;
+  gguf_serialize(kvs, all_ts, gguf_join_bytes(all_cs), al)
 }
 
 /// Reads an integer KV or returns [fallback].

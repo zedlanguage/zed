@@ -23,6 +23,7 @@ import gguf_wire.{
   GgufTensorInfo,
   ggml_type_from_tag,
   ggml_type_to_tag,
+  gguf_join_bytes,
   gguf_le_bytes,
   gguf_value_type_from_tag,
 };
@@ -156,11 +157,7 @@ test_gguf_v3_roundtrip_and_checksum() -> bool {
       arr_strs: ["<bos>", "hello", "zed"],
     ),
   ];
-  payload = loop i {
-    initial .out = Bytes();
-    while i < 128;
-    out' = out ++ gguf_le_bytes(bitAnd(i * 7 + 3, 255), 1);
-  }.out;
+  payload = gguf_join_bytes(for i in 0..<128 { gguf_le_bytes(bitAnd(i * 7 + 3, 255), 1) });
   tensors = [
     GgufTensorInfo(name: "blk.0.attn_q.weight", dims: [32, 32], ggml_type: #q8_0, offset: 0),
     GgufTensorInfo(name: "blk.0.attn_k.weight", dims: [32, 32], ggml_type: #q8_0, offset: 64),

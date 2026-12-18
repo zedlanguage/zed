@@ -23,46 +23,32 @@ type GgufValueType = #uint8
   | #int64
   | #float64;
 
-/// Total singleton-key constant map from [GgufValueType] atoms to GGUF v3 binary wire tags (`0..=12`).
+/// Bijective constant map (`BiMap`) between [GgufValueType] atoms and GGUF v3 binary wire tags (`0..=12`).
 GGUF_VALUE_TAG = {
-  #uint8 -> 0,
-  #int8 -> 1,
-  #uint16 -> 2,
-  #int16 -> 3,
-  #uint32 -> 4,
-  #int32 -> 5,
-  #float32 -> 6,
-  #bool -> 7,
-  #string -> 8,
-  #array -> 9,
-  #uint64 -> 10,
-  #int64 -> 11,
-  #float64 -> 12,
+  #uint8 <-> 0,
+  #int8 <-> 1,
+  #uint16 <-> 2,
+  #int16 <-> 3,
+  #uint32 <-> 4,
+  #int32 <-> 5,
+  #float32 <-> 6,
+  #bool <-> 7,
+  #string <-> 8,
+  #array <-> 9,
+  #uint64 <-> 10,
+  #int64 <-> 11,
+  #float64 <-> 12,
 };
 
-/// Decodes a raw GGUF v3 binary value-type tag (`0..=12`) into its [GgufValueType] atom.
-gguf_value_type_from_tag(tag: int) -> GgufValueType | #ggufBadValueType = match tag {
-  0 -> #uint8,
-  1 -> #int8,
-  2 -> #uint16,
-  3 -> #int16,
-  4 -> #uint32,
-  5 -> #int32,
-  6 -> #float32,
-  7 -> #bool,
-  8 -> #string,
-  9 -> #array,
-  10 -> #uint64,
-  11 -> #int64,
-  12 -> #float64,
-  _ -> #ggufBadValueType,
-};
+/// Decodes a raw GGUF v3 binary value-type tag (`0..=12`) into its [GgufValueType] atom via `BiMap.inv`.
+gguf_value_type_from_tag(tag: int) -> GgufValueType | #ggufBadValueType = GGUF_VALUE_TAG.inv[tag]
+  else #outOfBounds -> #ggufBadValueType;
 
 /// Closed union of GGML tensor numeric/quantization types (`#other(tag)` preserves unknown `0..=63` tags).
 type GgmlType = #f32 | #f16 | #q4_0 | #q8_0 | #q4_k | #mxfp4 | #other(int[0..=63]);
 
-/// Total singleton-key constant map from known GGML tensor type atoms to binary wire tags.
-GGML_TYPE_TAG = { #f32 -> 0, #f16 -> 1, #q4_0 -> 2, #q8_0 -> 8, #q4_k -> 12, #mxfp4 -> 39 };
+/// Bijective constant map (`BiMap`) between known GGML tensor type atoms and binary wire tags.
+GGML_TYPE_TAG = { #f32 <-> 0, #f16 <-> 1, #q4_0 <-> 2, #q8_0 <-> 8, #q4_k <-> 12, #mxfp4 <-> 39 };
 
 /// Encodes a [GgmlType] discriminant to its GGUF v3 binary wire tag (`0..=63`).
 ggml_type_to_tag(t: GgmlType) -> int[0..=63] = match t {
@@ -75,12 +61,10 @@ ggml_type_to_tag(t: GgmlType) -> int[0..=63] = match t {
   #other(tag) -> tag,
 };
 
-/// Decodes a raw GGUF v3 binary tensor-type tag (`0..=63`) into a [GgmlType].
+/// Decodes a raw GGUF v3 binary tensor-type tag (`0..=63`) into a [GgmlType] via `BiMap.inv`.
 ggml_type_from_tag(tag: int) -> GgmlType | #ggufBadValueType = if tag < 0 || tag > 63 {
   #ggufBadValueType
-} else {
-  match tag { 0 -> #f32, 1 -> #f16, 2 -> #q4_0, 8 -> #q8_0, 12 -> #q4_k, 39 -> #mxfp4, _ -> #other(tag) }
-};
+} else { GGML_TYPE_TAG.inv[tag] else #notFound -> #other(tag) };
 
 /// Closed union of fail-closed GGUF v3 codec errors.
 type GgufError = #ggufBadMagic
@@ -366,15 +350,17 @@ gguf_parse_kv(raw: Bytes, pos: int) -> (GgufKv, int) | GgufError = match read_st
   },
 };
 
-/// Serializes one GGUF tensor index entry [t].
+/// Serializes one GGUF tensor index entry [t] in `O(nd log nd)` via chunked `gguf_join_bytes`.
 gguf_encode_tensor_info(t: GgufTensorInfo) -> Bytes {
   nd = t.dims.len;
-  with_dims = loop i {
-    initial .out = encode_str(t.name) ++ gguf_le_bytes(nd, 4);
+  parts = loop i {
+    initial .acc: [Bytes] = [encode_str(t.name), gguf_le_bytes(nd, 4)];
     while i < nd;
-    out' = out ++ gguf_le_bytes(get_int(t.dims, i, 0), 8);
-  }.out;
-  with_dims ++ gguf_le_bytes(ggml_type_to_tag(t.ggml_type), 4) ++ gguf_le_bytes(t.offset, 8)
+    acc' = acc.push(gguf_le_bytes(get_int(t.dims, i, 0), 8));
+  }.acc;
+  gguf_join_bytes(
+    parts.push(gguf_le_bytes(ggml_type_to_tag(t.ggml_type), 4)).push(gguf_le_bytes(t.offset, 8)),
+  )
 }
 
 /// Parses one GGUF tensor index entry starting at [pos] in [raw].

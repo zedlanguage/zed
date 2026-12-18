@@ -4,14 +4,8 @@
 
 import arch.target.{ForeignIntrinsicDesc, PathConfinementPolicy, PmuBackendDesc, RuntimeProfile};
 
-/// WASI linear-memory page size in bytes (`65536`).
-WASI_PAGE_SIZE = 65536;
-
-/// WASI `lookupflags` (`0` = do NOT follow symlinks, omitting `LOOKUPFLAGS_SYMLINK_FOLLOW = 1`).
-WASI_LOOKUP_NO_SYMLINKS = 0;
-
-/// First valid preopened directory file descriptor in `wasi_snapshot_preview1` (`3`, after stdio `0..=2`).
-WASI_FIRST_PREOPEN_FD = 3;
+/// Auto-total constant map of WASI linear-memory page size, `lookupflags`, and first preopened FD.
+WASI_ABI = { #pageSize -> 65536, #lookupNoSymlinks -> 0, #firstPreopenFd -> 3 };
 
 /// ASCII path-separator and dot byte values.
 local ASCII_C = { #slash -> 47, #dot -> 46, #backslash -> 92 };
@@ -20,7 +14,7 @@ local ASCII_C = { #slash -> 47, #dot -> 46, #backslash -> 92 };
 wasi_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
   mode: "wasi::path_open(preopen_fd,LOOKUP_NO_SYMLINKS)",
   open_flags: 0,
-  resolve_flags: WASI_LOOKUP_NO_SYMLINKS,
+  resolve_flags: WASI_ABI[#lookupNoSymlinks],
   verify_handle_path: false,
   reject_symlinks: true,
   reject_nul: true,
@@ -33,7 +27,7 @@ wasi_check_preopen_path(preopen_fd: int, rel_bytes: [int], has_symlink_hop: bool
   | #pathTraversal
   | #invalidPath {
   n = rel_bytes.len;
-  if preopen_fd < WASI_FIRST_PREOPEN_FD || n == 0 { #invalidPath } else if (rel_bytes[0]
+  if preopen_fd < WASI_ABI[#firstPreopenFd] || n == 0 { #invalidPath } else if (rel_bytes[0]
     else #outOfBounds -> 0)
     == ASCII_C[#slash] { #pathTraversal } else if has_symlink_hop { #symlinkEscape } else {
     st = loop i {
