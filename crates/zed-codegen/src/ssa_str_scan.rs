@@ -1,8 +1,10 @@
 //! General-purpose SIMD (`I8X16`, 16 B/iter) and SWAR (`I64`, 8 B/iter) byte-scan
-//! and vector-copy lowering for contiguous `Utf8String` and `Bytes` views (`Wave O26b`).
+//! and vector-copy lowering for contiguous `Utf8String` and `Bytes` views (`Wave O26b` +
+//! `Wave P4B` 8-byte SWAR / 16-byte SIMD UTF-8 ASCII fast-path scanning).
 //!
 //! Emits portable Cranelift IR (`I8X16` `load`/`splat`/`icmp`/`bor`/`vhigh_bits` + `ctz`,
 //! or scalar `I64` Mycroft SWAR masks + `ctz >> 3`, plus a scalar byte tail) for:
+//! - UTF-8 ASCII-only fast validation (`(word & 0x8080_8080_8080_8080) == 0` / `vhigh_bits`),
 //! - JSON unescaped-string fast scanning (`b >= 0x20 && b != '"' && b != '\\'`),
 //! - ASCII printable scanning (`0x20..=0x7e`),
 //! - single-byte sentinel scanning (`NotByte(needle)`), and
@@ -28,6 +30,8 @@ mod kernels {
     /// Byte-class predicate for general-purpose SIMD/SWAR forward byte scanning.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum ByteScanPred {
+        /// Stops on any non-ASCII byte (`>= 0x80`), enabling 1-op SWAR/SIMD UTF-8 ASCII runs.
+        AsciiOnly,
         /// Stops on any JSON string-special byte (`< 0x20`, `'"'`, or `'\\'`).
         JsonPlain,
         /// Stops on any non-printable-ASCII byte (`< 0x20` or `> 0x7e`).
@@ -43,6 +47,7 @@ mod kernels {
         #[must_use]
         pub(crate) const fn is_special(self, b: u8) -> bool {
             match self {
+                Self::AsciiOnly => b >= 0x80,
                 Self::JsonPlain => b < 0x20 || b == b'"' || b == b'\\',
                 Self::AsciiPrintable => b < 0x20 || b > 0x7e,
                 Self::NotByte(needle) => b == needle,
@@ -72,6 +77,10 @@ mod kernels {
 
     fn emit_simd_pred_mask(b: &mut FunctionBuilder<'_>, vec: Value, pred: ByteScanPred) -> Value {
         let hit = match pred {
+            ByteScanPred::AsciiOnly => {
+                let mask16 = b.ins().vhigh_bits(types::I16, vec);
+                return b.ins().uextend(types::I64, mask16);
+            }
             ByteScanPred::JsonPlain => {
                 let v20 = splat_i8x16(b, 0x20);
                 let vq = splat_i8x16(b, b'"');
@@ -135,6 +144,10 @@ mod kernels {
 
     fn emit_swar_pred_mask(b: &mut FunctionBuilder<'_>, w: Value, pred: ByteScanPred) -> Value {
         match pred {
+            ByteScanPred::AsciiOnly => {
+                let hi = b.ins().iconst(types::I64, SWAR_HI_BITS);
+                b.ins().band(w, hi)
+            }
             ByteScanPred::JsonPlain => {
                 let lt = swar_has_lt_20(b, w);
                 let eq_q = swar_has_eq(b, w, b'"');
@@ -170,6 +183,10 @@ mod kernels {
         pred: ByteScanPred,
     ) -> Value {
         match pred {
+            ByteScanPred::AsciiOnly => {
+                b.ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, byte, 0x80)
+            }
             ByteScanPred::JsonPlain => {
                 let lt = b.ins().icmp_imm_u(IntCC::UnsignedLessThan, byte, 0x20);
                 let eq_q = b.ins().icmp_imm_s(IntCC::Equal, byte, i64::from(b'"'));

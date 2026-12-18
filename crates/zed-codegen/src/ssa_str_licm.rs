@@ -1,20 +1,18 @@
-//! Loop-invariant `Utf8String` byte-view hoisting (`LICM`) out of `Theta` loops
-//! (`Wave O25` + `Wave O26` zero-allocation stack-slot `RopeConcat` flattening).
+//! Loop-invariant `Utf8String` and `Bytes` byte-view hoisting (`LICM`) out of `Theta`
+//! loops (`Wave O25` + `Wave O26` zero-allocation stack-slot `RopeConcat` flattening +
+//! `Wave P4B` hoisted length reads, zero-spill fused `StrByteAt`, and `@cryptosafe` guard).
 //!
-//! When an immutable string is read via `StrByteAt` inside a `Theta` body (either
-//! through an invariant carried `body_params[k]` or a directly captured outer
-//! `ValueId`), its `(data_ptr, byte_len)` view is computed once in the preheader:
+//! When an immutable string or byte slice is read via `StrByteAt`/`StrByteLen` or
+//! `BytesGet`/`BytesLen` inside a `Theta` body, its `(data_ptr, byte_len)` view is
+//! computed once in the preheader (disabled inside `@cryptosafe` scopes):
 //!
-//! * `SmallString` (`0..=14` inline bytes): both `Word` registers are spilled to a
-//!   16-byte stack slot so the inline bytes become contiguous at `slot + 2`.
+//! * `SmallString`/`SmallBytes` (`0..=14` inline bytes): spilled once in the preheader
+//!   to a 16-byte stack slot so inline bytes become contiguous at `slot + 2`.
 //! * `HEAP_PTR -> ObjTag::RopeLeaf`: direct `sp + FLAT_DATA_OFF` with the `u32` length.
-//! * `HEAP_PTR -> ObjTag::RopeConcat` (when `flatten_rope` is enabled in a `Theta`
-//!   preheader and `total_bytes <= ROPE_FLAT_STACK_CAP`): iteratively DFS-flattened
-//!   into a stack-allocated buffer with zero heap allocation and zero RC traffic.
-//! * Anything else (oversized/deep `RopeConcat`, non-string): `(0, 0)`, so every
-//!   `idx < byte_len` check fails and the runtime slow path handles it unchanged.
-//!
-//! Inside the loop each `StrByteAt` becomes `icmp ult` + `iadd` + `uload8`.
+//! * `HEAP_PTR -> ObjTag::RopeConcat` (when `flatten_rope` is enabled and
+//!   `total_bytes <= ROPE_FLAT_STACK_CAP`): iteratively DFS-flattened into a stack buffer.
+//! * Anything else: `(0, 0)`, so every `idx < byte_len` or `data_ptr != 0` check fails
+//!   and the runtime slow path handles it unchanged.
 
 #![forbid(unsafe_code)]
 
@@ -35,7 +33,10 @@ use crate::ssa_flat_header_licm::{
 use crate::ssa_flat_push::extract_fused_index;
 use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, guard_step, jump_ssa};
 use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_str_fast::emit_rope_concat_flatten;
+use crate::ssa_prim_domain::is_cryptosafe_func;
+use crate::ssa_str_fast::{
+    emit_leaf_str_byte_val, emit_rope_concat_flatten, emit_small_str_byte_val,
+};
 use crate::tail_lower::append_merge_params;
 
 /// General-purpose SIMD (`I8X16`) and SWAR (`I64`) byte-scan and copy lowering.
@@ -47,16 +48,16 @@ pub(crate) use ssa_str_scan::emit_simd_copy_bytes as emit_copy_bytes;
 /// Byte offset of inline `SmallString`/`SmallBytes` data inside the spilled `(tag, payload)` slot.
 pub(crate) const SMALL_STR_DATA_OFF: i32 = 2;
 
-/// Preheader-hoisted contiguous byte view of one `Utf8String`.
+/// Preheader-hoisted contiguous byte view of one `Utf8String` or `Bytes`.
 ///
-/// `data_ptr == 0 && byte_len == 0` marks a non-flat string (slow path only).
+/// `data_ptr == 0 && byte_len == 0` marks a non-flat value (slow path only).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HoistedStrView {
     pub(crate) data_ptr: Value,
     pub(crate) byte_len: Value,
 }
 
-/// Active per-loop table keyed by the string `Word` registers `(tag, payload)`.
+/// Active per-loop table keyed by the string/bytes `Word` registers `(tag, payload)`.
 #[derive(Default)]
 pub(crate) struct HoistedStrTable {
     entries: FastHashMap<(Value, Value), HoistedStrView>,
@@ -155,9 +156,9 @@ fn collect_view_candidates(
         };
         let ty_ok = zir.edge_fact(pre).is_some_and(|f| {
             if want_bytes {
-                matches!(f.ty, ZirType::Bytes)
+                matches!(f.ty, ZirType::Bytes | ZirType::Unknown)
             } else {
-                matches!(f.ty, ZirType::Str)
+                matches!(f.ty, ZirType::Str | ZirType::Unknown)
             }
         });
         if !ty_ok {
@@ -179,18 +180,7 @@ fn collect_view_candidates(
     out
 }
 
-/// Collects loop-invariant `Str` values read by `StrByteAt` inside `body`.
-pub(crate) fn collect_str_candidates(
-    zir: &ZirModule,
-    body: RegionId,
-    body_params: &[ValueId],
-    inputs: &[ValueId],
-) -> Vec<StrHoistCandidate> {
-    let scan = scan_theta_body_array_uses(zir, body);
-    collect_view_candidates(zir, body, body_params, inputs, &scan.read_strs, false)
-}
-
-fn collect_bytes_reads(zir: &ZirModule, body: RegionId) -> Vec<ValueId> {
+fn collect_prim_view_reads(zir: &ZirModule, body: RegionId, want_bytes: bool) -> Vec<ValueId> {
     let mut out = Vec::new();
     let mut stack = vec![body];
     while let Some(rid) = stack.pop() {
@@ -203,7 +193,12 @@ fn collect_bytes_reads(zir: &ZirModule, body: RegionId) -> Vec<ValueId> {
             };
             let nins = zir.node_inputs(nid).unwrap_or(&[]);
             match node.kind {
-                NodeKind::Prim(PrimOp::BytesGet) => out.extend(nins.first().copied()),
+                NodeKind::Prim(PrimOp::BytesGet | PrimOp::BytesLen) if want_bytes => {
+                    out.extend(nins.first().copied());
+                }
+                NodeKind::Prim(PrimOp::StrByteAt | PrimOp::StrByteLen) if !want_bytes => {
+                    out.extend(nins.first().copied());
+                }
                 NodeKind::Gamma { branches } => {
                     stack.extend(zir.gamma_branches(branches).unwrap_or(&[]));
                 }
@@ -226,14 +221,25 @@ fn collect_bytes_reads(zir: &ZirModule, body: RegionId) -> Vec<ValueId> {
     out
 }
 
-/// Collects loop-invariant `Bytes` values read by `BytesGet` inside `body`.
+/// Collects loop-invariant `Str` values read by `StrByteAt` or `StrByteLen` inside `body`.
+pub(crate) fn collect_str_candidates(
+    zir: &ZirModule,
+    body: RegionId,
+    body_params: &[ValueId],
+    inputs: &[ValueId],
+) -> Vec<StrHoistCandidate> {
+    let reads = collect_prim_view_reads(zir, body, false);
+    collect_view_candidates(zir, body, body_params, inputs, &reads, false)
+}
+
+/// Collects loop-invariant `Bytes` values read by `BytesGet` or `BytesLen` inside `body`.
 pub(crate) fn collect_bytes_candidates(
     zir: &ZirModule,
     body: RegionId,
     body_params: &[ValueId],
     inputs: &[ValueId],
 ) -> Vec<StrHoistCandidate> {
-    let reads = collect_bytes_reads(zir, body);
+    let reads = collect_prim_view_reads(zir, body, true);
     collect_view_candidates(zir, body, body_params, inputs, &reads, true)
 }
 
@@ -366,7 +372,8 @@ fn hoist_view_list<M: Module>(
     }
 }
 
-/// Emits preheader views for all loop-invariant `Utf8String` and `Bytes` values in `body`.
+/// Emits preheader views for all loop-invariant `Utf8String` and `Bytes` values in `body`
+/// (fail-closed inside `@cryptosafe` functions or switches).
 pub(crate) fn hoist_theta_strs<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -375,7 +382,10 @@ pub(crate) fn hoist_theta_strs<M: Module>(
     init_vals: &[SsaVal],
 ) -> ThetaStrLicmState {
     let mut state = ThetaStrLicmState::default();
-    if !fl.mctx.opt.enabled {
+    if !fl.mctx.opt.enabled
+        || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body)
+        || is_cryptosafe_func(fl)
+    {
         return state;
     }
     let str_cands = collect_str_candidates(fl.mctx.zir, body, body_params, inputs);
@@ -406,9 +416,8 @@ pub(crate) fn call_str_byte_at_rt<M: Module>(
     (r[0], r[1])
 }
 
-/// Emits fused `ElseHandle(StrByteAt)`: the in-bounds byte jumps straight to
-/// `merge_blk` (typed `out_reprs`); the cold runtime result word is returned for
-/// the caller's `#outOfBounds` arm dispatch.
+/// Emits fused `ElseHandle(StrByteAt)`: uses hoisted view when available, or
+/// zero-spill `SmallString` register shift / `RopeLeaf` `uload8` otherwise.
 pub(crate) fn emit_fused_str_byte_at<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
@@ -424,16 +433,42 @@ pub(crate) fn emit_fused_str_byte_at<M: Module>(
     append_merge_params(&mut fl.builder, merge_blk, out_reprs);
     let slow_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
-    if let Some(ok) = idx_ok {
-        guard_step(&mut fl.builder, ok, slow_blk);
+
+    if is_cryptosafe_func(fl) {
+        fl.builder.ins().jump(slow_blk, &[]);
+    } else {
+        if let Some(ok) = idx_ok {
+            guard_step(&mut fl.builder, ok, slow_blk);
+        }
+        if let Some(view) = fl.mctx.ext.hoisted_strs.get((st, sp)) {
+            let byte = emit_str_view_load(&mut fl.builder, view, idx_reg, slow_blk);
+            let fast = convert_repr(&mut fl.builder, SsaVal::I64(byte), out_repr);
+            jump_ssa(&mut fl.builder, merge_blk, fast);
+        } else {
+            let (small_blk, leaf_blk) = (fl.builder.create_block(), fl.builder.create_block());
+            let low = fl.builder.ins().band_imm_u(st, 0xFF);
+            let is_small = fl
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, low, tag::SMALL_STR as i64);
+            fl.builder
+                .ins()
+                .brif(is_small, small_blk, &[], leaf_blk, &[]);
+
+            fl.builder.switch_to_block(small_blk);
+            fl.builder.seal_block(small_blk);
+            let sbyte = emit_small_str_byte_val(&mut fl.builder, st, sp, idx_reg, slow_blk);
+            let sm_fast = convert_repr(&mut fl.builder, SsaVal::I64(sbyte), out_repr);
+            jump_ssa(&mut fl.builder, merge_blk, sm_fast);
+
+            fl.builder.switch_to_block(leaf_blk);
+            fl.builder.seal_block(leaf_blk);
+            let rbyte = emit_leaf_str_byte_val(&mut fl.builder, st, sp, idx_reg, slow_blk);
+            let lf_fast = convert_repr(&mut fl.builder, SsaVal::I64(rbyte), out_repr);
+            jump_ssa(&mut fl.builder, merge_blk, lf_fast);
+        }
     }
-    let view = match fl.mctx.ext.hoisted_strs.get((st, sp)) {
-        Some(v) => v,
-        None => emit_str_view(&mut fl.builder, st, sp, false),
-    };
-    let byte = emit_str_view_load(&mut fl.builder, view, idx_reg, slow_blk);
-    let fast = convert_repr(&mut fl.builder, SsaVal::I64(byte), out_repr);
-    jump_ssa(&mut fl.builder, merge_blk, fast);
+
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let (rt, rp) = call_str_byte_at_rt(fl, st, sp, it, ip);
