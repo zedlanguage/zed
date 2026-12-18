@@ -130,13 +130,15 @@ heap_pop(heap: [HeapEntry]) -> #some((HeapEntry, [HeapEntry])) | #none = if heap
 ///
 /// ## Returns
 /// Canonical delimiter-framed key string (`"var:coeff,..."`).
-terms_map_key(terms: [LinearTerm]) -> Utf8String = loop i {
-  initial acc = "";
-  while i < terms.len;
-  t = terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
-  acc' = acc ++ int_to_str(t.var) ++ ":" ++ int_to_str(t.coeff) ++ ",";
-  acc'
-};
+terms_map_key(terms: [LinearTerm]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < terms.len;
+    t = terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    acc' = acc.push(int_to_str(t.var) ++ ":" ++ int_to_str(t.coeff) ++ ",");
+  }.acc;
+  parts.concat("")
+}
 
 /// Negates an integer inequality `a·x <= b` to `-a·x <= -b - 1` (`a·x >= b + 1`).
 ///

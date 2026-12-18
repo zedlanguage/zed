@@ -65,7 +65,7 @@ encode_proof_artifact_text(artifact: ZedProofArtifact) -> Utf8String {
     ++ uint_to_str(artifact.witnesses.len)
     ++ "\n";
   with_w = loop i {
-    initial out = hdr;
+    initial .parts: [Utf8String] = [hdr];
     while i < artifact.witnesses.len;
     w = artifact.witnesses[i] else #outOfBounds -> empty_witness_block();
     line = "witness "
@@ -75,11 +75,10 @@ encode_proof_artifact_text(artifact: ZedProofArtifact) -> Utf8String {
       ++ " "
       ++ encode_lower_hex(w.payload)
       ++ "\n";
-    out' = out ++ line;
-    out'
-  };
-  loop i {
-    initial out = with_w;
+    parts' = parts.push(line);
+  }.parts;
+  all_parts = loop i {
+    initial .parts = with_w;
     while i < artifact.subjects.len;
     s = artifact.subjects[i] else #outOfBounds -> empty_subject_binding();
     line = "subject "
@@ -95,9 +94,9 @@ encode_proof_artifact_text(artifact: ZedProofArtifact) -> Utf8String {
       ++ "] -> "
       ++ s.witness_digest.to_hex
       ++ "\n";
-    out' = out ++ line;
-    out'
-  }
+    parts' = parts.push(line);
+  }.parts;
+  all_parts.concat("")
 }
 
 /// Parses a `<key><uint>` token enforcing `<= max_val`.

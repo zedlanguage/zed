@@ -32,16 +32,22 @@ local CONSTS = {
 /// Decimal string representation of [n].
 uint_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
   digits = "0123456789";
-  loop {
+  rev = loop {
     initial cur = n;
-    initial out = "";
+    initial .parts: [Utf8String] = [];
     while cur > 0;
     d = cur mod CONSTS[#pruDecRadix];
     ch = digits.char_at(d) else #outOfBounds -> "0";
-    out' = ch ++ out;
+    parts' = parts.push(ch);
     cur' = cur div CONSTS[#pruDecRadix];
-    out'
-  }
+  }.parts;
+  ordered = loop i {
+    initial .out: [Utf8String] = [];
+    while i < rev.len;
+    ch = rev[rev.len - 1 - i] else #outOfBounds -> "0";
+    out' = out.push(ch);
+  }.out;
+  ordered.concat("")
 };
 
 /// Parses a non-negative ASCII decimal string strictly (no leading signs or whitespace).
@@ -75,16 +81,16 @@ parse_uint_str(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none
 /// Lowercase hex string of length `2 * bytes.len`.
 encode_lower_hex(bytes: [int]) -> Utf8String {
   hex = "0123456789abcdef";
-  loop i {
-    initial out = "";
+  parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < bytes.len;
     b = get_int(bytes, i, 0);
     hi = hex.char_at(bitAnd(shr(b, CONSTS[#pruNibbleShift]), CONSTS[#pruNibbleMask]))
       else #outOfBounds -> "0";
     lo = hex.char_at(bitAnd(b, CONSTS[#pruNibbleMask])) else #outOfBounds -> "0";
-    out' = out ++ hi ++ lo;
-    out'
-  }
+    out' = out.push(hi).push(lo);
+  }.out;
+  parts.concat("")
 }
 
 /// Parses one strictly lowercase hex ASCII byte (`0-9` or `a-f`), returning `-1` otherwise.
@@ -161,14 +167,15 @@ parse_lower_digest(s: Utf8String) -> #some(Digest) | #none = if s.byte_len != CO
 ///
 /// ## Returns
 /// Comma-separated lowercase hex string.
-join_digests(ds: [Digest]) -> Utf8String = loop i {
-  initial out = "";
-  while i < ds.len;
-  d = ds[i] else #outOfBounds -> digest_zero();
-  sep = if i > 0 then "," else "";
-  out' = out ++ sep ++ d.to_hex;
-  out'
-};
+join_digests(ds: [Digest]) -> Utf8String {
+  parts = loop i {
+    initial .out: [Utf8String] = [];
+    while i < ds.len;
+    d = ds[i] else #outOfBounds -> digest_zero();
+    out' = out.push(d.to_hex);
+  }.out;
+  parts.concat(",")
+}
 
 /// Splits [s] on single ASCII separator byte [sep] (preserving empty tokens).
 ///

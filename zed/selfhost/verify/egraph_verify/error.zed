@@ -89,15 +89,21 @@ local fmt_val_dbg(id: int) -> Utf8String = "ValueId(" ++ trace_int_dec(id) ++ ")
 /// Formats a non-negative integer as lowercase `"0x<hex>"` matching Rust `{:#x}`.
 local fmt_hex_prefixed(n: int) -> Utf8String {
   if n <= 0 { "0x0" } else {
-    digits = loop {
+    rev = loop {
       initial cur = n;
-      initial .acc = "";
+      initial .parts: [Utf8String] = [];
       while cur > 0;
       d = HEX_DIGITS[cur mod HEX_BASE];
-      acc' = d ++ acc;
+      parts' = parts.push(d);
       cur' = cur / HEX_BASE;
-    }.acc;
-    "0x" ++ digits
+    }.parts;
+    ordered = loop i {
+      initial .out: [Utf8String] = [];
+      while i < rev.len;
+      ch = rev[rev.len - 1 - i] else #outOfBounds -> "0";
+      out' = out.push(ch);
+    }.out;
+    "0x" ++ ordered.concat("")
   }
 }
 

@@ -465,7 +465,12 @@ local region_has_non_affine_op(module: ZirModule, root: int) -> bool {
         nid = get_int(reg.nodes, k, -1);
         nd = if nid >= 0 then (module.nodes[nid] else #outOfBounds -> node_empty()) else node_empty();
         hit' = match nd.kind { #prim(op) -> op is #bitXor, #apply(_) -> true, _ -> false };
-        st' = st ++ collect_child_regions(module, nid);
+        kids = collect_child_regions(module, nid);
+        st' = loop j {
+          initial .acc = st;
+          while j < kids.len;
+          acc' = acc.push(get_int(kids, j, -1));
+        }.acc;
         (st', hit')
       };
       (st, hit) = scan;

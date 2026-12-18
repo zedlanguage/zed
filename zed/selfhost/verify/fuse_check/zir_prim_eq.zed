@@ -73,9 +73,9 @@ type PrimOpHi = #mapValues
   | #strNfkc
   | #strNfkd;
 
-/// Encodes `(tag, payload)` for all 122 `PrimOp` variants for `O(1)` equality testing.
+/// Encodes `(tag, payload)` for all 123 `PrimOp` variants for `O(1)` equality testing.
 ///
-/// Tags `0..=48` and `108..=121` are assigned here; the remaining variants narrow to [PrimOpHi] and are keyed
+/// Tags `0..=48` and `108..=122` are assigned here; the remaining variants narrow to [PrimOpHi] and are keyed
 /// by `prim_op_key_hi`.
 ///
 /// ## Params
@@ -147,6 +147,7 @@ local prim_op_key(op: PrimOp) -> (int, int) = match op {
   #grammarSerialize -> (119, 0),
   #grammarParseRecover -> (120, 0),
   #storeOp -> (121, 0),
+  #collPartWin -> (122, 0),
   // Every remaining variant narrows to `PrimOpHi`.
   hi -> prim_op_key_hi(hi),
 };

@@ -71,7 +71,12 @@ check_val_bits(val: ProofVal) -> #ok | #err(ProofError) {
           stack' = rest;
         },
         #tuple(elems) -> {
-          stack' = rest ++ elems;
+          stack' = loop j {
+            initial .acc = rest;
+            while j < elems.len;
+            el = elems[j] else #outOfBounds -> #bool(false);
+            acc' = acc.push(el);
+          }.acc;
         },
         _ -> {
           stack' = rest;

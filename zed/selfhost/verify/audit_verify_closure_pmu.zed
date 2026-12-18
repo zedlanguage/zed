@@ -1,0 +1,83 @@
+//! Pure-Zed parity, fail-closed certificate soundness, and Core-0 PMU scaling harness for
+//! `zed/selfhost/verify/**`.
+
+import hash.digest.{digest_zero};
+import verify.map_fuse_check.{MapFuseCert, hash_map_fuse_cert, verify_map_fuse_cert};
+import verify.proof_replay.text_util.{
+  decode_lower_hex,
+  encode_lower_hex,
+  join_digests,
+  lower_nibble,
+  uint_to_str,
+};
+
+/// Constructs a `MapFuseCert` with the given [cert_hash] and [is_cryptosafe] flag.
+local mk_map_fuse_cert(cert_hash: int, is_cryptosafe: bool) -> MapFuseCert = {
+  before_digest: 101,
+  after_digest: 202,
+  caller_func_id: 7,
+  fuse_law: #m2aInjectiveStream,
+  injectivity: #affineInt,
+  red_op: #none,
+  is_value_stream: true,
+  has_remove_op: false,
+  max_inserts_per_iter: 1,
+  is_cryptosafe: is_cryptosafe,
+  is_memoized: false,
+  escapes_region: false,
+  before_allocs: 2,
+  after_allocs: 0,
+  cert_hash: cert_hash,
+};
+
+/// Checks positive valid `MapFuseCert` verification and fail-closed tampered/cryptosafe rejection.
+local check_cert_parity_score() -> int {
+  h = hash_map_fuse_cert(mk_map_fuse_cert(0, false));
+  valid_ok = match verify_map_fuse_cert(mk_map_fuse_cert(h, false), 101, 202) { #ok -> true, _ -> false };
+  tamper_rejected = match verify_map_fuse_cert(mk_map_fuse_cert(h + 1, false), 101, 202) {
+    #badHash -> true,
+    _ -> false,
+  };
+  crypto_rejected = match verify_map_fuse_cert(mk_map_fuse_cert(h, true), 101, 202) {
+    #cryptosafe -> true,
+    _ -> false,
+  };
+  s1 = if valid_ok then 1000 else 0;
+  s2 = if tamper_rejected then 200 else 0;
+  s3 = if crypto_rejected then 30 else 0;
+  s1 + s2 + s3
+}
+
+/// Checks upgraded `O(n)` string builders (`encode_lower_hex`, `join_digests`, `uint_to_str`).
+local check_linear_string_builders_score() -> int {
+  raw = [0, 15, 16, 171, 255];
+  hex = encode_lower_hex(raw);
+  hex_ok = hex == "000f10abff"
+    && match decode_lower_hex(hex, 16) { #none -> false, #some(dec) -> dec.len == 5 };
+  digs = join_digests([digest_zero(), digest_zero()]);
+  dig_ok = digs.byte_len == 129 && uint_to_str(123456) == "123456";
+  s1 = if hex_ok then 4 else 0;
+  s2 = if dig_ok then 1 else 0;
+  s1 + s2
+}
+
+/// Builds a deterministic [n]-byte input buffer outside the PMU measurement closure.
+make_byte_buf(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push((i * 37 + 11) mod 256);
+}.out;
+
+/// Linear `MustAllocate` PMU kernel exercising upgraded `O(n)` `encode_lower_hex`.
+bench_encode_lower_hex_linear(buf: [int]) -> int = encode_lower_hex(buf).byte_len;
+
+/// Zero-allocation `ExpectZero` PMU kernel exercising `lower_nibble` across [n] ASCII hex bytes.
+bench_lower_nibble_zero_alloc(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  b = if i mod 2 == 0 then 48 + i mod 10 else 97 + i mod 6;
+  acc' = acc + lower_nibble(b);
+}.acc;
+
+/// Entrypoint for 4-way differential parity and stripped AOT ELF verification (returns `1235`).
+main() -> int = check_cert_parity_score() + check_linear_string_builders_score();

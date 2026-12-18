@@ -221,18 +221,18 @@ local step_utf8_4(bytes: [int], pos: int, b0: int) -> Utf8Step {
 local decode_utf8_bytes(bytes: [int]) -> DecodeUtf8Res {
   st = loop {
     initial pos = 0;
-    initial .out: Utf8String = "";
+    initial .parts: [Utf8String] = [];
     initial .ok = true;
     while pos < bytes.len && ok;
     b0 = get_int(bytes, pos, -1);
     if b0 >= 0 && b0 <= CONSTS[#tuAsciiMax] {
       // Single-byte ASCII scalar `U+0000..=U+007F`.
-      out' = out ++ cp_to_str(b0);
+      parts' = parts.push(cp_to_str(b0));
       pos' = pos + 1;
     } else if b0 >= CONSTS[#tu2bMin] && b0 <= CONSTS[#tu2bMax] {
       s = step_utf8_2(bytes, pos, b0);
       if s.ok {
-        out' = out ++ cp_to_str(s.cp);
+        parts' = parts.push(cp_to_str(s.cp));
         pos' = s.next_pos;
       } else {
         ok' = false;
@@ -240,7 +240,7 @@ local decode_utf8_bytes(bytes: [int]) -> DecodeUtf8Res {
     } else if b0 >= CONSTS[#tu3bMin] && b0 <= CONSTS[#tu3bMax] {
       s = step_utf8_3(bytes, pos, b0);
       if s.ok {
-        out' = out ++ cp_to_str(s.cp);
+        parts' = parts.push(cp_to_str(s.cp));
         pos' = s.next_pos;
       } else {
         ok' = false;
@@ -248,7 +248,7 @@ local decode_utf8_bytes(bytes: [int]) -> DecodeUtf8Res {
     } else if b0 >= CONSTS[#tu4bMin] && b0 <= CONSTS[#tu4bMax] {
       s = step_utf8_4(bytes, pos, b0);
       if s.ok {
-        out' = out ++ cp_to_str(s.cp);
+        parts' = parts.push(cp_to_str(s.cp));
         pos' = s.next_pos;
       } else {
         ok' = false;
@@ -258,7 +258,7 @@ local decode_utf8_bytes(bytes: [int]) -> DecodeUtf8Res {
       ok' = false;
     };
   };
-  if st.ok then #ok(st.out) else #invalid
+  if st.ok then #ok(st.parts.concat("")) else #invalid
 }
 
 /// Reads a canonical boolean byte (`0` or `1`) from [r], rejecting any other tag.

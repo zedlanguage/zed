@@ -327,6 +327,7 @@ local classify_prim_purity(op: PrimOp) -> PrimPurityClass = match op {
   #grammarSerialize -> #impureFailable,
   #grammarParseRecover -> #impureFailable,
   #storeOp -> #impureFailable,
+  #collPartWin -> #impureFailable,
   hi -> classify_prim_upper(hi),
 };
 

@@ -262,12 +262,12 @@ local lower_module_pair(before_module: ZirModule, after_module: ZirModule) -> #o
 
 /// Encodes `(param_sorts, root_sort, is_cs)` as a canonical collision-free string key for `bound_cache`.
 local bound_cache_key(param_sorts: [CertSort], root_sort: CertSort, is_cs: bool) -> Utf8String {
-  prefix = loop i {
-    initial .acc = "";
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
     while i < param_sorts.len;
-    acc' = acc ++ int_dec_str(cert_sort_tag(get_sort(param_sorts, i))) ++ ",";
+    acc' = acc.push(int_dec_str(cert_sort_tag(get_sort(param_sorts, i))) ++ ",");
   }.acc;
-  prefix ++ "|" ++ int_dec_str(cert_sort_tag(root_sort)) ++ "|" ++ (if is_cs then "1" else "0")
+  parts.concat("") ++ "|" ++ int_dec_str(cert_sort_tag(root_sort)) ++ "|" ++ (if is_cs then "1" else "0")
 }
 
 /// Validates direct-call op signatures and refined edge-fact provenance across [lowered].
