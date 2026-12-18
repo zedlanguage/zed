@@ -16,16 +16,9 @@ import syntax.lexer.scanner.{Scanner, make_span, make_tok};
 import syntax.lexer.scan.{scanner_run};
 import syntax.lexer.nfc.{find_non_nfc_spans};
 
-local UTF8_BOM_B0 = 0xEF;
-
-local UTF8_BOM_B1 = 0xBB;
-
-local UTF8_BOM_B2 = 0xBF;
-
-/// Maximum supported source size in bytes (`u32::MAX - 1`, matching `span.utf8.max_source_len()`).
-///
-/// Mirrors `lexer::MAX_SOURCE_BYTES`.
-local MAX_SOURCE_BYTES = 0xFFFFFFFE;
+/// UTF-8 BOM prefix bytes and maximum supported source size (`u32::MAX - 1`, matching
+/// `lexer::LEX_CFG[#maxSourceBytes]`).
+local LEX_CFG = { #bomB0 -> 0xEF, #bomB1 -> 0xBB, #bomB2 -> 0xBF, #maxSourceBytes -> 0xFFFFFFFE };
 
 /// Output of [lex_recovering]: all tokens plus all lexical errors.
 ///
@@ -67,7 +60,7 @@ lex(file: FileId, source: Utf8String, it: StringInterner) -> (StringInterner, [T
 lex_recovering(file: FileId, source: Utf8String, it: StringInterner) -> (
   StringInterner,
   Lexed,
-) = lex_recovering_bounded(file, source, it, MAX_SOURCE_BYTES);
+) = lex_recovering_bounded(file, source, it, LEX_CFG[#maxSourceBytes]);
 
 /// Lexes [source] with an explicit size limit.
 ///
@@ -95,9 +88,9 @@ lex_recovering_bounded(file: FileId, source: Utf8String, it: StringInterner, max
   } else {
     // U+FEFF is encoded as `EF BB BF`.
     has_bom = n >= 3
-      && (bs[0] else #outOfBounds -> 0) == UTF8_BOM_B0
-      && (bs[1] else #outOfBounds -> 0) == UTF8_BOM_B1
-      && (bs[2] else #outOfBounds -> 0) == UTF8_BOM_B2;
+      && (bs[0] else #outOfBounds -> 0) == LEX_CFG[#bomB0]
+      && (bs[1] else #outOfBounds -> 0) == LEX_CFG[#bomB1]
+      && (bs[2] else #outOfBounds -> 0) == LEX_CFG[#bomB2];
     pos = if has_bom then 3 else 0;
     bom_errs: [SyntaxError] = if has_bom then [
       #forbiddenBom(SyntaxErrorForbiddenBom(span: make_span(file, 0, 3))),

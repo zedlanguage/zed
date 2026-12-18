@@ -17,13 +17,8 @@ struct ProofWireHeader {
   bytes_consumed: int,
 }
 
-local PR_KIND_PROOF_ARTIFACT = 11;
-
-local PR_DIGEST_LEN = 32;
-
-local PR_MAX_ITEMS = 65536;
-
-local PR_MAX_DEPS = 4096;
+/// Proof-replay wire and schema limits.
+local PR_CFG = { #kindProofArtifact -> 11, #digestLen -> 32, #maxItems -> 65536, #maxDeps -> 4096 };
 
 /// Proof-replay self-verifier error codes.
 local PR_ERR = {
@@ -121,7 +116,7 @@ local pr_bytes_eq32(raw: Vec(int), a: int, b: int) -> bool = loop k {
 local pr_skip_digest_list(raw: Vec(int), pos: int, max_items: int) -> int {
   cnt = pr_read_uvarint(raw, pos);
   if cnt.next_pos < 0 || cnt.val < 0 || cnt.val > max_items { -1 } else {
-    span = cnt.val * PR_DIGEST_LEN;
+    span = cnt.val * PR_CFG[#digestLen];
     if !pr_bytes_ok(raw, cnt.next_pos, span) then -1 else cnt.next_pos + span
   }
 }
@@ -134,7 +129,7 @@ local pr_skip_subjects(raw: Vec(int), start: int, count: int, exp_kv: int) {
     while i < count && err == 0;
     if !pr_bytes_ok(raw, p, 64) {
       err' = PR_ERR[#body];
-    } else if !pr_bytes_eq32(raw, p, p + PR_DIGEST_LEN) {
+    } else if !pr_bytes_eq32(raw, p, p + PR_CFG[#digestLen]) {
       err' = PR_ERR[#cacheKey];
     } else {
       skv = pr_read_uvarint(raw, p + 64);
@@ -143,12 +138,12 @@ local pr_skip_subjects(raw: Vec(int), start: int, count: int, exp_kv: int) {
       } else if skv.val != exp_kv {
         err' = PR_ERR[#kernelVer];
       } else {
-        p1 = pr_skip_digest_list(raw, skv.next_pos, PR_MAX_DEPS);
-        p2 = if p1 < 0 then -1 else pr_skip_digest_list(raw, p1, PR_MAX_DEPS);
-        if p2 < 0 || !pr_bytes_ok(raw, p2, PR_DIGEST_LEN) {
+        p1 = pr_skip_digest_list(raw, skv.next_pos, PR_CFG[#maxDeps]);
+        p2 = if p1 < 0 then -1 else pr_skip_digest_list(raw, p1, PR_CFG[#maxDeps]);
+        if p2 < 0 || !pr_bytes_ok(raw, p2, PR_CFG[#digestLen]) {
           err' = PR_ERR[#body];
         } else {
-          p' = p2 + PR_DIGEST_LEN;
+          p' = p2 + PR_CFG[#digestLen];
         };
       };
     };
@@ -163,14 +158,14 @@ local pr_skip_witnesses(raw: Vec(int), start: int, count: int) {
     initial .p = start;
     initial .err = 0;
     while i < count && err == 0;
-    if !pr_bytes_ok(raw, p, PR_DIGEST_LEN + 1) {
+    if !pr_bytes_ok(raw, p, PR_CFG[#digestLen] + 1) {
       err' = PR_ERR[#body];
     } else {
-      ktag = pr_get(raw, p + PR_DIGEST_LEN, 0);
+      ktag = pr_get(raw, p + PR_CFG[#digestLen], 0);
       if !(ktag is int[1..=8]) {
         err' = PR_ERR[#witKind];
       } else {
-        plen = pr_read_uvarint(raw, p + PR_DIGEST_LEN + 1);
+        plen = pr_read_uvarint(raw, p + PR_CFG[#digestLen] + 1);
         if plen.next_pos < 0 || !pr_bytes_ok(raw, plen.next_pos, plen.val) {
           err' = PR_ERR[#body];
         } else {
@@ -216,17 +211,17 @@ pr_decode_proof_wire(raw: Vec(int)) -> ProofWireHeader {
     || pr_get(raw, 7, 0) != 84;
   if bad_magic { pr_wire_hdr(PR_ERR[#malformed], 0, 0, 0, 0) } else if pr_get(raw, 8, 0) != 1
     || pr_get(raw, 9, 0) != 0 { pr_wire_hdr(PR_ERR[#version], 0, 0, 0, 0) } else if pr_get(raw, 10, 0)
-    != PR_KIND_PROOF_ARTIFACT { pr_wire_hdr(PR_ERR[#kind], 0, 0, 0, 0) } else {
+    != PR_CFG[#kindProofArtifact] { pr_wire_hdr(PR_ERR[#kind], 0, 0, 0, 0) } else {
     kv = pr_read_uvarint(raw, 11);
     if kv.next_pos < 0 || kv.val != 1 { pr_wire_hdr(PR_ERR[#kernelVer], kv.val, 0, 0, 0) } else {
       sc = pr_read_uvarint(raw, kv.next_pos);
-      if sc.next_pos < 0 || sc.val < 0 || sc.val > PR_MAX_ITEMS || sc.val * 99 > n - sc.next_pos {
+      if sc.next_pos < 0 || sc.val < 0 || sc.val > PR_CFG[#maxItems] || sc.val * 99 > n - sc.next_pos {
         pr_wire_hdr(PR_ERR[#body], kv.val, 0, 0, 0)
       } else {
         sp = pr_skip_subjects(raw, sc.next_pos, sc.val, kv.val);
         if sp.err != 0 { pr_wire_hdr(sp.err, kv.val, sc.val, 0, sp.p) } else {
           wc = pr_read_uvarint(raw, sp.p);
-          if wc.next_pos < 0 || wc.val < 0 || wc.val > PR_MAX_ITEMS || wc.val * 34 > n - wc.next_pos {
+          if wc.next_pos < 0 || wc.val < 0 || wc.val > PR_CFG[#maxItems] || wc.val * 34 > n - wc.next_pos {
             pr_wire_hdr(PR_ERR[#body], kv.val, sc.val, 0, sp.p)
           } else {
             wp = pr_skip_witnesses(raw, wc.next_pos, wc.val);

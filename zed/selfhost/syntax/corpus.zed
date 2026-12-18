@@ -442,7 +442,14 @@ corpus_smoke_lex_all(m: CorpusManifest, fs: CorpusFs) -> CorpusLexSummary | Corp
     while i < m.entries.len;
     acc' = match m.entries[i] else #outOfBounds -> #none {
       #none -> acc,
-      e -> acc ++ program_layout_all_source_files(e.layout),
+      e -> {
+        files = program_layout_all_source_files(e.layout);
+        loop j {
+          initial .cur = acc;
+          while j < files.len;
+          cur' = cur.push(files[j] else #outOfBounds -> "");
+        }.cur
+      },
     };
   }.acc;
   st = loop k {

@@ -168,11 +168,17 @@ local digit_char(d: int) -> Utf8String = if d >= 0 && d <= DEC_MAX_DIGIT then "0
 ///
 /// ## Returns
 /// String of [n] `'0'` characters.
-local repeat_zeros(n: int) -> Utf8String = loop i {
-  initial .out = "";
-  while i < n;
-  out' = out ++ "0";
-}.out;
+local repeat_zeros(n: int) -> Utf8String = if n <= 0 { "" } else {
+  loop {
+    initial rem = n;
+    initial chunk = "0";
+    initial .acc = "";
+    while rem > 0;
+    acc' = if bitAnd(rem, 1) == 1 then acc ++ chunk else acc;
+    chunk' = if rem > 1 then chunk ++ chunk else chunk;
+    rem' = shr(rem, 1);
+  }.acc
+};
 
 /// Formats an IEEE-754 `f64` bit pattern canonically per Zed rules.
 ///

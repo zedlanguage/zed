@@ -28,17 +28,17 @@ local SP_ERR = {
   #oracle -> -107,
 };
 
-local SP_PILLAR_COUNT = 7;
-
+/// Upper bound for 32-bit unsigned digest words (compile-time range bound).
 local SP_U32_MAX = 4294967295;
 
-local SP_HASH_SEED = 2199023255579;
-
-local SP_HASH_MASK = 4398046511103;
-
-local SP_HASH_PRIME = 1000003;
-
-local SP_HASH_OFFSET = 1469598103;
+/// Self-proof coordinator configuration constants.
+local SP_CFG = {
+  #pillarCount -> 7,
+  #hashSeed -> 2199023255579,
+  #hashMask -> 4398046511103,
+  #hashPrime -> 1000003,
+  #hashOffset -> 1469598103,
+};
 
 /// Reads `v[idx]`, returning [def] on [#outOfBounds].
 local sp_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
@@ -77,7 +77,7 @@ sp_attest_all_pillars(
 } else {
   SelfProofAttestation(
     status: 0,
-    pillars_passed: SP_PILLAR_COUNT,
+    pillars_passed: SP_CFG[#pillarCount],
     obligations_verified: scc_status + rc_status + cryptosafe_status + proof_replay_status,
     release_digest_w0:,
     oracle_digest_w0:,
@@ -107,10 +107,10 @@ sp_attest_to_atom(status: int) -> int
 
 /// Computes a deterministic 42-bit unboxed commitment hash over [verdicts].
 sp_commit_verdicts(verdicts: Vec(int)) -> int = loop i {
-  initial .h = SP_HASH_SEED;
+  initial .h = SP_CFG[#hashSeed];
   while i < verdicts.len;
-  v = bitAnd(sp_get(verdicts, i, 0), SP_HASH_MASK);
-  h' = bitAnd(bitXor(h, v) * SP_HASH_PRIME + SP_HASH_OFFSET, SP_HASH_MASK);
+  v = bitAnd(sp_get(verdicts, i, 0), SP_CFG[#hashMask]);
+  h' = bitAnd(bitXor(h, v) * SP_CFG[#hashPrime] + SP_CFG[#hashOffset], SP_CFG[#hashMask]);
 }.h;
 
 /// Standalone self-check exercising fail-closed attestation across all 7 pillars; returns `756` on pass.

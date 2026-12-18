@@ -10,17 +10,15 @@ import ds.id.{fill_ints, set_int, u32_max};
 import syntax.user_grammar.compile_types.{UserRuleId};
 import syntax.user_grammar.value.{ParsedValueId};
 
-local MEMO_MASK_31 = 0x7FFF_FFFF;
-
-local MEMO_HASH_MUL = 0x045D_9F3B;
-
-local MEMO_MIN_CAP = 32;
-
-local VER_INIT_CAP = 16;
-
-local LOAD_NUM = 7;
-
-local LOAD_DEN = 10;
+/// User-grammar memo-table hashing and capacity constants.
+local UG_MEMO_CFG = {
+  #mask31 -> 0x7FFF_FFFF,
+  #hashMul -> 0x045D_9F3B,
+  #memoMinCap -> 32,
+  #verInitCap -> 16,
+  #loadNum -> 7,
+  #loadDen -> 10,
+};
 
 /// Sentinel `match_len` indicating an empty / unset memo slot.
 ///
@@ -145,7 +143,7 @@ local fill_entries(n: int) -> [UserMemoEntry] = loop i {
 /// ## Returns
 /// Fresh [UserSparseMemo].
 user_memo_with_input_hint(input_len: int) -> UserSparseMemo {
-  cap = next_pow2(max(input_len * 2, MEMO_MIN_CAP));
+  cap = next_pow2(max(input_len * 2, UG_MEMO_CFG[#memoMinCap]));
   UserSparseMemo(
     keys: fill_ints(cap, -1),
     entries: fill_entries(cap),
@@ -187,7 +185,7 @@ user_memo_get(m: UserSparseMemo, pos: int, rule: UserRuleId) -> UserMemoEntry | 
 /// ## Returns
 /// `(updated_memo, slot_index)`.
 user_memo_entry_mut(m: UserSparseMemo, pos: int, rule: UserRuleId) -> (UserSparseMemo, int) {
-  m1 = if (m.len + 1) * LOAD_DEN >= m.keys.len * LOAD_NUM then grow_slots(m) else m;
+  m1 = if (m.len + 1) * UG_MEMO_CFG[#loadDen] >= m.keys.len * UG_MEMO_CFG[#loadNum] then grow_slots(m) else m;
   key = pack_key(pos, rule);
   idx = probe_keys(m1.keys, key);
   if (m1.keys[idx] else #outOfBounds -> key) == key { (m1, idx) } else {
@@ -253,7 +251,10 @@ user_memo_version(m: UserSparseMemo, pos: int) -> int = if m.versions_len == 0 {
 /// `(updated_memo, new_version)`.
 user_memo_bump_version(m: UserSparseMemo, pos: int) -> (UserSparseMemo, int) {
   m1 = if m.ver_keys.len == 0 {
-    m with { ver_keys = fill_ints(VER_INIT_CAP, -1), ver_vals = fill_ints(VER_INIT_CAP, 0) }
+    m with {
+      ver_keys = fill_ints(UG_MEMO_CFG[#verInitCap], -1),
+      ver_vals = fill_ints(UG_MEMO_CFG[#verInitCap], 0),
+    }
   } else if (m.versions_len + 1) * 10 >= m.ver_keys.len * 7 { grow_versions(m) } else { m };
   idx = probe_keys(m1.ver_keys, pos);
   cur_k = m1.ver_keys[idx] else #outOfBounds -> -1;
@@ -354,7 +355,10 @@ local probe_keys(keys: [int], key: int) -> int {
 ///
 /// ## Returns
 /// Packed non-negative integer key.
-local pack_key(pos: int, rule: UserRuleId) -> int = bitOr(shl(max(0, pos), 31), bitAnd(rule, MEMO_MASK_31));
+local pack_key(pos: int, rule: UserRuleId) -> int = bitOr(
+  shl(max(0, pos), 31),
+  bitAnd(rule, UG_MEMO_CFG[#mask31]),
+);
 
 /// Inline 31-bit Murmur3-style key mixer avoiding `BigInt` promotion (`max product < 2^60`).
 ///
@@ -364,8 +368,8 @@ local pack_key(pos: int, rule: UserRuleId) -> int = bitOr(shl(max(0, pos), 31), 
 /// ## Returns
 /// Mixed non-negative hash index.
 local mix_key(k: int) -> int {
-  h0 = bitAnd(bitXor(k, shr(k, 31)), MEMO_MASK_31);
-  h1 = bitAnd(bitXor(h0, shr(h0, 16)) * MEMO_HASH_MUL, MEMO_MASK_31);
-  h2 = bitAnd(bitXor(h1, shr(h1, 16)) * MEMO_HASH_MUL, MEMO_MASK_31);
+  h0 = bitAnd(bitXor(k, shr(k, 31)), UG_MEMO_CFG[#mask31]);
+  h1 = bitAnd(bitXor(h0, shr(h0, 16)) * UG_MEMO_CFG[#hashMul], UG_MEMO_CFG[#mask31]);
+  h2 = bitAnd(bitXor(h1, shr(h1, 16)) * UG_MEMO_CFG[#hashMul], UG_MEMO_CFG[#mask31]);
   bitXor(h2, shr(h2, 16))
 }

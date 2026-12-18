@@ -38,19 +38,16 @@ import syntax.token.{Token, TokenKind};
 import syntax.error.{SyntaxError};
 import syntax.error_payload.{SyntaxErrorForbiddenBidiChar, SyntaxErrorUnterminatedBlockComment};
 
-local BIDI_ALM = 0x061C;
-
-local BIDI_LRM = 0x200E;
-
-local BIDI_RLM = 0x200F;
-
-local BIDI_EMBED_START = 0x202A;
-
-local BIDI_EMBED_END = 0x202E;
-
-local BIDI_ISOLATE_START = 0x2066;
-
-local BIDI_ISOLATE_END = 0x2069;
+/// Forbidden Unicode bidirectional control code points (CVE-2021-42574).
+local BIDI_CP = {
+  #alm -> 0x061C,
+  #lrm -> 0x200E,
+  #rlm -> 0x200F,
+  #embedStart -> 0x202A,
+  #embedEnd -> 0x202E,
+  #isolateStart -> 0x2066,
+  #isolateEnd -> 0x2069,
+};
 
 /// Single-pass lexer state over one source slice.
 ///
@@ -363,11 +360,11 @@ is_ascii_hex(b: int) -> bool = b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9
 ///
 /// ## Returns
 /// `true` iff [ch] is a forbidden bidi control.
-is_bidi_control(ch: int) -> bool = ch == BIDI_ALM
-  || ch == BIDI_LRM
-  || ch == BIDI_RLM
-  || ch >= BIDI_EMBED_START && ch <= BIDI_EMBED_END
-  || ch >= BIDI_ISOLATE_START && ch <= BIDI_ISOLATE_END;
+is_bidi_control(ch: int) -> bool = ch == BIDI_CP[#alm]
+  || ch == BIDI_CP[#lrm]
+  || ch == BIDI_CP[#rlm]
+  || ch >= BIDI_CP[#embedStart] && ch <= BIDI_CP[#embedEnd]
+  || ch >= BIDI_CP[#isolateStart] && ch <= BIDI_CP[#isolateEnd];
 
 /// Builds a span, clamping each offset to `u32::MAX`.
 ///
