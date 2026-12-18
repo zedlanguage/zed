@@ -20,58 +20,60 @@ import codegen.s3_core.clif_ir.{
 import rt.heap_tags.{obj_tag_rope_concat, obj_tag_rope_leaf};
 import rt.word_atoms.{tag_heap_ptr, tag_int, tag_small_str};
 
+/// Consolidated constant table for `ssa_str_fast`.
+local STR_FAST_CFG = {
+  #ropeFlatStackCap -> 512,
+  #ropeDfsStackCap -> 32,
+  #ropeDfsStackBytes -> 512,
+  #ropeDfsEntryBytes -> 16,
+  #wordPtrOff -> 8,
+  #stackAlignShift -> 3,
+  #flatTagOff -> 8,
+  #flatLenOff -> 12,
+  #flatDataOff -> 24,
+  #ropeLeftTagOff -> 24,
+  #ropeLeftPtrOff -> 32,
+  #ropeRightTagOff -> 40,
+  #ropeRightPtrOff -> 48,
+  #ropeTotalBytesOff -> 64,
+  #smallInlineCap -> 14,
+  #smallTagSlots -> 6,
+  #smallTagDataOff -> 2,
+  #tagLenShift -> 8,
+  #byteMask -> 255,
+  #bitsPerByteShift -> 3,
+  #zeroVal -> 0,
+  #oneVal -> 1,
+  #twoResults -> 2,
+};
+
 /// Maximum flat byte buffer size (`512` B) for inline `RopeConcat` DFS flattening.
-ROPE_FLAT_STACK_CAP = 512;
+ROPE_FLAT_STACK_CAP = STR_FAST_CFG[#ropeFlatStackCap];
 
 /// Maximum explicit DFS stack depth (`32` `Word` entries, `512` B) for `RopeConcat` flattening.
-ROPE_DFS_STACK_CAP = 32;
-
-ROPE_DFS_STACK_BYTES = 512;
-
-/// Stride of one `(tag, payload)` `Word` entry on the DFS stack (`16` B) and payload offset (`8`).
-ROPE_DFS_ENTRY_BYTES = 16;
-
-WORD_PTR_OFF = 8;
-
-/// Alignment shift (`3`, i.e. 8-byte aligned) for stack slots.
-STACK_ALIGN_SHIFT = 3;
+ROPE_DFS_STACK_CAP = STR_FAST_CFG[#ropeDfsStackCap];
 
 /// Byte offsets inside `RcHeader` / `RopeLeaf` / `RopeConcat`.
-FLAT_TAG_OFF = 8;
+FLAT_TAG_OFF = STR_FAST_CFG[#flatTagOff];
 
-FLAT_LEN_OFF = 12;
+FLAT_LEN_OFF = STR_FAST_CFG[#flatLenOff];
 
-FLAT_DATA_OFF = 24;
+FLAT_DATA_OFF = STR_FAST_CFG[#flatDataOff];
 
-ROPE_LEFT_TAG_OFF = 24;
+ROPE_TOTAL_BYTES_OFF = STR_FAST_CFG[#ropeTotalBytesOff];
 
-ROPE_LEFT_PTR_OFF = 32;
+TAG_LEN_SHIFT = STR_FAST_CFG[#tagLenShift];
 
-ROPE_RIGHT_TAG_OFF = 40;
+BYTE_MASK = STR_FAST_CFG[#byteMask];
 
-ROPE_RIGHT_PTR_OFF = 48;
-
-ROPE_TOTAL_BYTES_OFF = 64;
-
-/// `SmallString` layout constants (`<= 14` bytes inline, `6` in `Word.tag[2..8]`, `8` in payload).
-SMALL_INLINE_CAP = 14;
-
-SMALL_TAG_SLOTS = 6;
-
-SMALL_TAG_DATA_OFF = 2;
-
-TAG_LEN_SHIFT = 8;
-
-BYTE_MASK = 255;
-
-BITS_PER_BYTE_SHIFT = 3;
+BITS_PER_BYTE_SHIFT = STR_FAST_CFG[#bitsPerByteShift];
 
 /// Common integer immediates for IR emission.
-ZERO_VAL = 0;
+ZERO_VAL = STR_FAST_CFG[#zeroVal];
 
-ONE_VAL = 1;
+ONE_VAL = STR_FAST_CFG[#oneVal];
 
-TWO_RESULTS = 2;
+TWO_RESULTS = STR_FAST_CFG[#twoResults];
 
 /// Returns maximum flat buffer capacity (`512` B) for inline `RopeConcat` flattening.
 rope_flat_stack_cap() -> int = ROPE_FLAT_STACK_CAP;
@@ -212,7 +214,7 @@ local emit_small_str_byte_at(
 ) -> IrFunc {
   (f1, sh8) = ir_emit1(f, "ushr_imm", #i64, [st], TAG_LEN_SHIFT, "");
   (f2, slen) = ir_emit1(f1, "band_imm", #i64, [sh8], BYTE_MASK, "");
-  (f3, cap_ok) = ir_emit1(f2, "icmp_imm", #i8, [slen], SMALL_INLINE_CAP, "ule");
+  (f3, cap_ok) = ir_emit1(f2, "icmp_imm", #i8, [slen], STR_FAST_CFG[#smallInlineCap], "ule");
   (f4, ok) = if elide_bounds { (f3, cap_ok) } else {
     (fa, in_b) = ir_emit1(f3, "icmp", #i8, [idx_reg, slen], ZERO_VAL, "ult");
     ir_emit1(fa, "band", #i8, [cap_ok, in_b], ZERO_VAL, "")
@@ -220,10 +222,10 @@ local emit_small_str_byte_at(
   (f5, ext_blk) = ir_create_block(f4);
   f6 = ir_emit0(f5, "brif", #i8, [ok], ext_blk, "slow");
   f7 = ir_seal_block(ir_switch_to_block(f6, ext_blk), ext_blk);
-  (f8, in_tag) = ir_emit1(f7, "icmp_imm", #i8, [idx_reg], SMALL_TAG_SLOTS, "ult");
+  (f8, in_tag) = ir_emit1(f7, "icmp_imm", #i8, [idx_reg], STR_FAST_CFG[#smallTagSlots], "ult");
   (f9, word_v) = ir_emit1(f8, "select", #i64, [in_tag, st, sp], ZERO_VAL, "");
-  (f10, hi_off) = ir_emit1(f9, "iadd_imm", #i64, [idx_reg], SMALL_TAG_DATA_OFF, "");
-  (f11, lo_off) = ir_emit1(f10, "iadd_imm", #i64, [idx_reg], -SMALL_TAG_SLOTS, "");
+  (f10, hi_off) = ir_emit1(f9, "iadd_imm", #i64, [idx_reg], STR_FAST_CFG[#smallTagDataOff], "");
+  (f11, lo_off) = ir_emit1(f10, "iadd_imm", #i64, [idx_reg], -STR_FAST_CFG[#smallTagSlots], "");
   (f12, bpos) = ir_emit1(f11, "select", #i64, [in_tag, hi_off, lo_off], ZERO_VAL, "");
   (f13, bsh) = ir_emit1(f12, "ishl_imm", #i64, [bpos], BITS_PER_BYTE_SHIFT, "");
   (f14, shv) = ir_emit1(f13, "ushr", #i64, [word_v, bsh], ZERO_VAL, "");
@@ -355,12 +357,12 @@ emit_rope_concat_flatten(f: IrFunc, root_t: int, root_p: int, done_blk: int, non
   (f3, init_blk) = ir_create_block(f2);
   f4 = ir_emit0(f3, "brif", #i8, [cap_ok], init_blk, "none");
   f5 = ir_seal_block(ir_switch_to_block(f4, init_blk), init_blk);
-  (f6, buf_slot) = ir_alloc_slot(f5, ROPE_FLAT_STACK_CAP, STACK_ALIGN_SHIFT);
-  (f7, dfs_slot) = ir_alloc_slot(f6, ROPE_DFS_STACK_BYTES, STACK_ALIGN_SHIFT);
+  (f6, buf_slot) = ir_alloc_slot(f5, ROPE_FLAT_STACK_CAP, STR_FAST_CFG[#stackAlignShift]);
+  (f7, dfs_slot) = ir_alloc_slot(f6, STR_FAST_CFG[#ropeDfsStackBytes], STR_FAST_CFG[#stackAlignShift]);
   (f8, buf_base) = ir_emit1(f7, "stack_addr", #i64, [], buf_slot, "");
   (f9, dfs_base) = ir_emit1(f8, "stack_addr", #i64, [], dfs_slot, "");
   f10 = ir_emit0(f9, "store", #i64, [root_t, dfs_base], ZERO_VAL, "");
-  f11 = ir_emit0(f10, "store", #i64, [root_p, dfs_base], WORD_PTR_OFF, "");
+  f11 = ir_emit0(f10, "store", #i64, [root_p, dfs_base], STR_FAST_CFG[#wordPtrOff], "");
   (f12, loop_hdr) = ir_create_block(f11);
   (f13, sp_reg) = ir_append_block_param(f12, loop_hdr, #i64);
   (f14, dst_reg) = ir_append_block_param(f13, loop_hdr, #i64);
@@ -373,10 +375,10 @@ emit_rope_concat_flatten(f: IrFunc, root_t: int, root_p: int, done_blk: int, non
   f21 = ir_emit0(f20, "brif", #i8, [is_empty], done_blk, "pop");
   f22 = ir_seal_block(ir_switch_to_block(f21, pop_blk), pop_blk);
   (f23, sp_pop) = ir_emit1(f22, "iadd_imm", #i64, [sp_reg], -ONE_VAL, "");
-  (f24, off_pop) = ir_emit1(f23, "imul_imm", #i64, [sp_pop], ROPE_DFS_ENTRY_BYTES, "");
+  (f24, off_pop) = ir_emit1(f23, "imul_imm", #i64, [sp_pop], STR_FAST_CFG[#ropeDfsEntryBytes], "");
   (f25, entry_p) = ir_emit1(f24, "iadd", #i64, [dfs_base, off_pop], ZERO_VAL, "");
   (f26, nt) = ir_emit1(f25, "load", #i64, [entry_p], ZERO_VAL, "");
-  (f27, np) = ir_emit1(f26, "load", #i64, [entry_p], WORD_PTR_OFF, "");
+  (f27, np) = ir_emit1(f26, "load", #i64, [entry_p], STR_FAST_CFG[#wordPtrOff], "");
   (f28, lo_nt) = ir_emit1(f27, "band_imm", #i64, [nt], BYTE_MASK, "");
   (f29, is_sm) = ir_emit1(f28, "icmp_imm", #i8, [lo_nt], tag_small_str(), "eq");
   (f30, sm_copy) = ir_create_block(f29);
@@ -406,14 +408,21 @@ emit_rope_concat_flatten(f: IrFunc, root_t: int, root_p: int, done_blk: int, non
   (f54, push_ok) = ir_create_block(f53);
   f55 = ir_emit0(f54, "brif", #i8, [depth_ok], push_ok, "none");
   f56 = ir_seal_block(ir_switch_to_block(f55, push_ok), push_ok);
-  (f57, rt_v) = ir_emit1(f56, "load", #i64, [np], ROPE_RIGHT_TAG_OFF, "");
-  (f58, rp_v) = ir_emit1(f57, "load", #i64, [np], ROPE_RIGHT_PTR_OFF, "");
-  (f59, lt_v) = ir_emit1(f58, "load", #i64, [np], ROPE_LEFT_TAG_OFF, "");
-  (f60, lp_v) = ir_emit1(f59, "load", #i64, [np], ROPE_LEFT_PTR_OFF, "");
+  (f57, rt_v) = ir_emit1(f56, "load", #i64, [np], STR_FAST_CFG[#ropeRightTagOff], "");
+  (f58, rp_v) = ir_emit1(f57, "load", #i64, [np], STR_FAST_CFG[#ropeRightPtrOff], "");
+  (f59, lt_v) = ir_emit1(f58, "load", #i64, [np], STR_FAST_CFG[#ropeLeftTagOff], "");
+  (f60, lp_v) = ir_emit1(f59, "load", #i64, [np], STR_FAST_CFG[#ropeLeftPtrOff], "");
   f61 = ir_emit0(f60, "store", #i64, [rt_v, entry_p], ZERO_VAL, "");
-  f62 = ir_emit0(f61, "store", #i64, [rp_v, entry_p], WORD_PTR_OFF, "");
-  f63 = ir_emit0(f62, "store", #i64, [lt_v, entry_p], ROPE_DFS_ENTRY_BYTES, "");
-  f64 = ir_emit0(f63, "store", #i64, [lp_v, entry_p], ROPE_DFS_ENTRY_BYTES + WORD_PTR_OFF, "");
+  f62 = ir_emit0(f61, "store", #i64, [rp_v, entry_p], STR_FAST_CFG[#wordPtrOff], "");
+  f63 = ir_emit0(f62, "store", #i64, [lt_v, entry_p], STR_FAST_CFG[#ropeDfsEntryBytes], "");
+  f64 = ir_emit0(
+    f63,
+    "store",
+    #i64,
+    [lp_v, entry_p],
+    STR_FAST_CFG[#ropeDfsEntryBytes] + STR_FAST_CFG[#wordPtrOff],
+    "",
+  );
   f65 = ir_emit0(f64, "jump", #i64, [next_sp, dst_reg], loop_hdr, "");
   f66 = ir_seal_block(f65, loop_hdr);
   f67 = ir_seal_block(ir_switch_to_block(f66, done_blk), done_blk);

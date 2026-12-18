@@ -2,11 +2,17 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_opt.rs
 
+/// Fast-loop optimization caps matching `ssa_fast_loop_opt.rs`.
+local FAST_OPT_CFG = { #maxShiftOffsetCompat -> 2, #maxShiftOffset -> 8, #maxPinnedExtraParams -> 8 };
+
 /// Maximum constant offset supported for scalar shift-register forwarding.
-FAST_LOOP_MAX_SHIFT_OFFSET = 2;
+FAST_LOOP_MAX_SHIFT_OFFSET = FAST_OPT_CFG[#maxShiftOffsetCompat];
 
 /// Descriptor for a single hoisted array shift-register candidate inside a fast loop.
 struct FastShiftRegPlan { arr_ptr_id: int, min_off: int, max_off: int, is_flat_i64: bool }
+
+/// Action taken for an array read at `(arr_ptr_id, offset)` during fast-loop lowering.
+type ShiftReadAction = #useCarried(int) | #loadAndForward(int) | #directLoad;
 
 /// Returns `true` when [plan] spans a contiguous window `[0, 1]` eligible for scalar shift forwarding.
 ///
@@ -18,3 +24,63 @@ struct FastShiftRegPlan { arr_ptr_id: int, min_off: int, max_off: int, is_flat_i
 can_plan_shift_reg(plan: FastShiftRegPlan) -> bool = plan.min_off == 0
   && plan.max_off == 1
   && plan.max_off <= FAST_LOOP_MAX_SHIFT_OFFSET;
+
+/// Classifies an array read at constant IV offset [off] against active [plan].
+///
+/// ## Params
+/// - [plan]: Active [FastShiftRegPlan].
+/// - [off]: Constant offset added to the induction variable.
+///
+/// ## Returns
+/// `#useCarried(0)` for `off == min_off`, `#loadAndForward(off)` for `off == max_off`, else `#directLoad`.
+classify_shift_read_action(plan: FastShiftRegPlan, off: int) -> ShiftReadAction {
+  if !can_plan_shift_reg(plan) || !plan.is_flat_i64 { #directLoad } else if off == plan.min_off {
+    #useCarried(0)
+  } else if off == plan.max_off { #loadAndForward(off) } else { #directLoad }
+}
+
+/// Resolves a `ValueId` alias chain `aliases[v]` with cycle guard up to `aliases.len`.
+///
+/// ## Params
+/// - [vid]: Starting `ValueId`.
+/// - [aliases]: Alias map `ValueId -> ValueId`.
+///
+/// ## Returns
+/// Canonical root `ValueId`.
+resolve_fast_loop_alias(vid: int, aliases: Map(int, int)) -> int {
+  loop step {
+    initial .cur = vid;
+    initial active = true;
+    while active && step < 32;
+    match aliases.get(cur) {
+      #notFound -> {
+        active' = false;
+      },
+      nxt -> if nxt == cur {
+        active' = false;
+      } else {
+        cur' = nxt;
+      },
+    };
+  }.cur
+}
+
+/// Filters candidate shift plans to those eligible for scalar shift forwarding, capped at
+/// `MAX_PINNED_EXTRA_PARAMS`.
+///
+/// ## Params
+/// - [cands]: Candidate [FastShiftRegPlan] list.
+///
+/// ## Returns
+/// Eligible [FastShiftRegPlan] list.
+select_shift_reg_plans(cands: [FastShiftRegPlan]) -> [FastShiftRegPlan] {
+  def_p = FastShiftRegPlan(arr_ptr_id: 0, min_off: 0, max_off: 0, is_flat_i64: false);
+  loop i {
+    initial .out: [FastShiftRegPlan] = [];
+    while i < cands.len && out.len < FAST_OPT_CFG[#maxPinnedExtraParams];
+    p = cands[i] else #outOfBounds -> def_p;
+    if can_plan_shift_reg(p) && p.is_flat_i64 {
+      out' = out.push(p);
+    };
+  }.out
+}

@@ -2,12 +2,34 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_stack.rs
 
+/// Stack-allocated 1D flat-push loop limits and header layout constants.
+local STACK_1D_CFG = {
+  #uniqRcSentinel -> 1073741824,
+  #maxElems -> 64,
+  #maxNodes -> 32,
+  #flatHdrBytes -> 24,
+  #elemBytes -> 8,
+};
+
 /// Sentinel reference count (`1 << 30`) stamped on stack-allocated arrays so `dec_rc` never frees stack
 /// memory.
-STACK_UNIQ_RC_SENTINEL = 1073741824;
+STACK_UNIQ_RC_SENTINEL = STACK_1D_CFG[#uniqRcSentinel];
 
 /// Maximum element count for stack-allocated 1D flat-push `Theta` loops.
-MAX_STACK_1D_ELEM_CAP = 64;
+MAX_STACK_1D_ELEM_CAP = STACK_1D_CFG[#maxElems];
+
+/// Analysis summary for a candidate escape-free 1D stack-allocated flat-push `Theta` loop.
+///
+/// ## Fields
+/// - [iv0]: Initial induction variable value.
+/// - [bound_excl]: Exclusive loop trip count.
+/// - [body_nodes]: ZIR node count inside the `Theta` body.
+/// - [escapes]: `true` when the accumulated array escapes the enclosing function or aliases.
+/// - [is_flat_i64]: `true` when elements are unboxed 64-bit `int` or `f64`.
+struct Stack1dLoopSpec { iv0: int, bound_excl: int, body_nodes: int, escapes: bool, is_flat_i64: bool }
+
+/// Allocation decision returned by `plan_stack_1d_flat_theta`.
+type Stack1dAllocPlan = #stackSlot(int) | #heapFallback;
 
 /// Returns `true` when a 1D flat-push loop with initial IV [iv0] and exclusive bound [bound_excl] fits on
 /// stack.
@@ -21,3 +43,38 @@ MAX_STACK_1D_ELEM_CAP = 64;
 fits_stack_1d_flat_theta(iv0: int, bound_excl: int) -> bool = iv0 == 0
   && bound_excl > 0
   && bound_excl <= MAX_STACK_1D_ELEM_CAP;
+
+/// Returns `true` iff [rc] is at or above `STACK_UNIQ_RC_SENTINEL` (stack-resident, never freed).
+///
+/// ## Params
+/// - [rc]: Reference count word.
+///
+/// ## Returns
+/// `true` when [rc] denotes a stack-allocated sentinel.
+is_stack_uniq_rc(rc: int) -> bool = rc >= STACK_UNIQ_RC_SENTINEL;
+
+/// Computes the total stack-slot byte size (`24 + bound_excl * 8`) for [bound_excl] flat 64-bit elements.
+///
+/// ## Params
+/// - [bound_excl]: Positive element count.
+///
+/// ## Returns
+/// Byte size of the flat array header plus element payload.
+stack_1d_slot_bytes(bound_excl: int) -> int = STACK_1D_CFG[#flatHdrBytes]
+  + max(bound_excl, 0) * STACK_1D_CFG[#elemBytes];
+
+/// Plans stack vs. heap allocation for [spec], mirroring `analyze_stack_1d_theta`.
+///
+/// ## Params
+/// - [spec]: Candidate [Stack1dLoopSpec].
+///
+/// ## Returns
+/// `#stackSlot(slot_bytes)` when eligible, otherwise `#heapFallback`.
+plan_stack_1d_flat_theta(spec: Stack1dLoopSpec) -> Stack1dAllocPlan {
+  eligible = fits_stack_1d_flat_theta(spec.iv0, spec.bound_excl)
+    && !spec.escapes
+    && spec.is_flat_i64
+    && spec.body_nodes > 0
+    && spec.body_nodes <= STACK_1D_CFG[#maxNodes];
+  if eligible then #stackSlot(stack_1d_slot_bytes(spec.bound_excl)) else #heapFallback
+}

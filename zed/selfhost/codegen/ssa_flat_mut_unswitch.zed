@@ -3,23 +3,15 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_flat_mut_unswitch.rs
 
-/// Byte stride of each packed 64-bit element inside a flat numeric vector.
-FLAT_ELEM_BYTE_STRIDE = 8;
-
-/// Minimum number of hoisted `invariant_ok` guards required to emit an unswitched fast loop.
-MIN_INVARIANT_OK_GUARDS = 1;
-
-/// Object tag discriminant for unboxed 64-bit integer flat vectors (`ObjTag::FlatI64`).
-TAG_FLAT_I64 = 1;
-
-/// Object tag discriminant for unboxed 64-bit float flat vectors (`ObjTag::FlatF64`).
-TAG_FLAT_F64 = 2;
-
-/// SSA representation discriminant for unboxed 64-bit integers (`ValRepr::UnboxedI64`).
-REPR_UNBOXED_I64 = 1;
-
-/// SSA representation discriminant for unboxed 64-bit floats (`ValRepr::UnboxedF64`).
-REPR_UNBOXED_F64 = 2;
+/// Consolidated constant table for `ssa_flat_mut_unswitch`.
+local FLAT_MUT_CFG = {
+  #flatElemByteStride -> 8,
+  #minInvariantOkGuards -> 1,
+  #tagFlatI64 -> 1,
+  #tagFlatF64 -> 2,
+  #reprUnboxedI64 -> 1,
+  #reprUnboxedF64 -> 2,
+};
 
 /// Preheader eligibility descriptor for dual-branch self-tail loop unswitching (`UnswitchPlanSpec`).
 ///
@@ -57,7 +49,7 @@ struct UnswitchAccessSpec {
 ///
 /// ## Returns
 /// `true` iff at least one `invariant_ok` guard exists, the loop is self-tail, and fuel is inactive.
-can_unswitch_self_tail(s: UnswitchPlanSpec) -> bool = s.inv_ok_count >= MIN_INVARIANT_OK_GUARDS
+can_unswitch_self_tail(s: UnswitchPlanSpec) -> bool = s.inv_ok_count >= FLAT_MUT_CFG[#minInvariantOkGuards]
   && s.has_self_tail
   && !s.has_active_fuel;
 
@@ -69,9 +61,9 @@ can_unswitch_self_tail(s: UnswitchPlanSpec) -> bool = s.inv_ok_count >= MIN_INVA
 ///
 /// ## Returns
 /// `true` iff `(known_tag, target_repr)` is a matching unboxed numeric pair.
-unswitched_tag_matches_repr(known_tag: int, target_repr: int) -> bool = known_tag == TAG_FLAT_I64
-  && target_repr == REPR_UNBOXED_I64
-  || known_tag == TAG_FLAT_F64 && target_repr == REPR_UNBOXED_F64;
+unswitched_tag_matches_repr(known_tag: int, target_repr: int) -> bool = known_tag == FLAT_MUT_CFG[#tagFlatI64]
+  && target_repr == FLAT_MUT_CFG[#reprUnboxedI64]
+  || known_tag == FLAT_MUT_CFG[#tagFlatF64] && target_repr == FLAT_MUT_CFG[#reprUnboxedF64];
 
 /// Returns `true` when [s] can lower an `ElseHandle`-wrapped `ArrayGet` to a zero-guard direct load.
 ///
@@ -96,7 +88,7 @@ can_emit_unswitched_get(s: UnswitchAccessSpec) -> bool = s.is_unswitched
 /// `true` iff unswitching is active, [want_tag] matches the hoisted array tag, and bounds are proven.
 can_emit_unswitched_set(s: UnswitchAccessSpec, want_tag: int) -> bool = s.is_unswitched
   && !s.has_idx_ok
-  && (want_tag == TAG_FLAT_I64 || want_tag == TAG_FLAT_F64)
+  && (want_tag == FLAT_MUT_CFG[#tagFlatI64] || want_tag == FLAT_MUT_CFG[#tagFlatF64])
   && s.has_invariant_ok
   && s.known_tag == want_tag
   && (s.elide_bounds || s.proves_idx);
@@ -108,4 +100,4 @@ can_emit_unswitched_set(s: UnswitchAccessSpec, want_tag: int) -> bool = s.is_uns
 ///
 /// ## Returns
 /// Byte offset `idx * FLAT_ELEM_BYTE_STRIDE`.
-flat_elem_byte_offset(idx: int) -> int = idx * FLAT_ELEM_BYTE_STRIDE;
+flat_elem_byte_offset(idx: int) -> int = idx * FLAT_MUT_CFG[#flatElemByteStride];

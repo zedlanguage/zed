@@ -4,17 +4,13 @@
 
 import hash.hasher.{Hasher};
 
-/// Calibrated minimum parallel fork-quantum threshold in microseconds (`>= 30`).
-SPEC_MIN_TAU_FORK_US = 30;
-
-/// Default speculative heap headroom cap as a percentage of remaining `MainLimits` budget.
-DEFAULT_SPEC_MEM_HEADROOM_PCT = 25;
-
-/// Hard maximum speculative heap headroom percentage (`1..=50`).
-MAX_SPEC_MEM_HEADROOM_PCT = 50;
-
-/// Default maximum speculative branch arm count (`if` / bounded 2-arm `match`).
-DEFAULT_MAX_SPEC_ARMS = 2;
+/// Consolidated constant table for `spec_policy`.
+local SPEC_POLICY_CFG = {
+  #specMinTauForkUs -> 30,
+  #defaultSpecMemHeadroomPct -> 25,
+  #maxSpecMemHeadroomPct -> 50,
+  #defaultMaxSpecArms -> 2,
+};
 
 /// Target-specific speculative `if` / `match` admission thresholds (`design/05-05 §3.5(3)`).
 ///
@@ -37,10 +33,10 @@ struct SpeculationPolicy {
 /// ## Returns
 /// Enabled [SpeculationPolicy].
 spec_multicore_cpu() -> SpeculationPolicy = SpeculationPolicy(
-  tau_spec_cond_us: SPEC_MIN_TAU_FORK_US,
-  tau_spec_arm_us: SPEC_MIN_TAU_FORK_US,
-  spec_mem_headroom_pct: DEFAULT_SPEC_MEM_HEADROOM_PCT,
-  max_spec_arms: DEFAULT_MAX_SPEC_ARMS,
+  tau_spec_cond_us: SPEC_POLICY_CFG[#specMinTauForkUs],
+  tau_spec_arm_us: SPEC_POLICY_CFG[#specMinTauForkUs],
+  spec_mem_headroom_pct: SPEC_POLICY_CFG[#defaultSpecMemHeadroomPct],
+  max_spec_arms: SPEC_POLICY_CFG[#defaultMaxSpecArms],
   speculation_supported: true,
 );
 
@@ -110,14 +106,16 @@ type SpeculativeRejectReason = #disabledOrUnsupportedTarget
 validate_speculation_fields(s: SpeculationPolicy, is_heartbeat: bool, tau_fork_us: int) -> #ok
   | #err(Utf8String) {
   if s.speculation_supported {
-    min_tau = if tau_fork_us < SPEC_MIN_TAU_FORK_US then SPEC_MIN_TAU_FORK_US else tau_fork_us;
+    min_tau = if tau_fork_us
+      < SPEC_POLICY_CFG[#specMinTauForkUs] then SPEC_POLICY_CFG[#specMinTauForkUs] else tau_fork_us;
     if !is_heartbeat {
       #err("speculation requires HeartbeatWorkStealing scheduler")
     } else if s.tau_spec_cond_us < min_tau {
       #err("tau_spec_cond_us must be >= tau_fork_us and >= 30 us")
     } else if s.tau_spec_arm_us < min_tau {
       #err("tau_spec_arm_us must be >= tau_fork_us and >= 30 us")
-    } else if s.spec_mem_headroom_pct == 0 || s.spec_mem_headroom_pct > MAX_SPEC_MEM_HEADROOM_PCT {
+    } else if s.spec_mem_headroom_pct == 0
+      || s.spec_mem_headroom_pct > SPEC_POLICY_CFG[#maxSpecMemHeadroomPct] {
       #err("spec_mem_headroom_pct must lie in 1..=50 when speculation is enabled")
     } else if s.max_spec_arms < 2 { #err("max_spec_arms must be >= 2 when speculation is enabled") } else {
       #ok

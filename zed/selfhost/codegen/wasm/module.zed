@@ -32,23 +32,15 @@ import zir.ir.{ZirModule};
 import zir.ir_ids.{FuncId, ValueId};
 import zir.rc_model.{ModuleRcPlan};
 
-/// Decimal digit cutoff for hex nibble encoding.
-local HEX_DEC_LIMIT = 10;
-
-/// ASCII codepoint for `'0'`.
-local ASCII_ZERO = 48;
-
-/// Offset mapping hex nibble `10..=15` to lowercase ASCII `'a'..'f'`.
-local ASCII_HEX_LOWER_BASE = 87;
-
-/// Bitmask extracting the low 8 bits of a byte.
-local BYTE_MASK = 255;
-
-/// Bit shift isolating the high nibble of a byte.
-local NIBBLE_SHIFT = 4;
-
-/// Bitmask extracting a 4-bit nibble.
-local NIBBLE_MASK = 15;
+/// Consolidated constant table for `module`.
+local WASM_HEX_CFG = {
+  #hexDecLimit -> 10,
+  #asciiZero -> 48,
+  #asciiHexLowerBase -> 87,
+  #byteMask -> 255,
+  #nibbleShift -> 4,
+  #nibbleMask -> 15,
+};
 
 /// Formats one bounded hex nibble (`0..=15`) as lowercase ASCII (`"0".."f"`).
 ///
@@ -58,7 +50,8 @@ local NIBBLE_MASK = 15;
 /// ## Returns
 /// Single-character lowercase hex string.
 local hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(
-  if n < HEX_DEC_LIMIT then ASCII_ZERO + n else ASCII_HEX_LOWER_BASE + n,
+  if n < WASM_HEX_CFG[#hexDecLimit] then WASM_HEX_CFG[#asciiZero] + n else WASM_HEX_CFG[#asciiHexLowerBase]
+    + n,
 );
 
 /// Formats one byte (`0..=255`) as a 2-digit lowercase hex escape `"\\xx"`.
@@ -69,10 +62,10 @@ local hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(
 /// ## Returns
 /// Three-character WAT data escape `"\\xx"`.
 local wat_escape_byte(b: int) -> Utf8String {
-  clamped = bitAnd(b, BYTE_MASK);
-  hi = bitAnd(shr(clamped, NIBBLE_SHIFT), NIBBLE_MASK);
-  lo = bitAnd(clamped, NIBBLE_MASK);
-  if hi >= 0 && hi <= NIBBLE_MASK && lo >= 0 && lo <= NIBBLE_MASK {
+  clamped = bitAnd(b, WASM_HEX_CFG[#byteMask]);
+  hi = bitAnd(shr(clamped, WASM_HEX_CFG[#nibbleShift]), WASM_HEX_CFG[#nibbleMask]);
+  lo = bitAnd(clamped, WASM_HEX_CFG[#nibbleMask]);
+  if hi >= 0 && hi <= WASM_HEX_CFG[#nibbleMask] && lo >= 0 && lo <= WASM_HEX_CFG[#nibbleMask] {
     "\\" ++ hex_nib(hi) ++ hex_nib(lo)
   } else { "\\00" }
 }

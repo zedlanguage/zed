@@ -2,6 +2,16 @@
 //!
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/dispatch.rs
 
+/// Bit flags packed by `build_wavefront_2d_flags` matching `wavefront_tiled/dispatch.rs::build_flags`.
+local WF_DISPATCH_FLAGS = {
+  #initZeroOrigin -> 1,
+  #hasRowSeed -> 2,
+  #hasColSeed -> 4,
+  #isF64 -> 8,
+  #hasOuterAux -> 16,
+  #hasInnerAux -> 32,
+};
+
 /// Dispatch descriptor for a 2D tiled `Ring2` wavefront kernel (`TiledWaveDispatchSpec`).
 ///
 /// ## Fields
@@ -10,6 +20,16 @@
 /// - [tile_rows]: Tile height along the row dimension.
 /// - [tile_cols]: Tile width along the column dimension.
 struct TiledWaveDispatchSpec { rows: int, cols: int, tile_rows: int, tile_cols: int }
+
+/// Feature flags describing an extracted 2D wavefront recurrence family.
+struct Wavefront2dFlagsSpec {
+  init_zero_origin: bool,
+  has_row_seed: bool,
+  has_col_seed: bool,
+  is_f64: bool,
+  has_outer_aux: bool,
+  has_inner_aux: bool,
+}
 
 /// Returns `true` when [s] is large enough to benefit from tiled 2D wavefront dispatch.
 ///
@@ -39,3 +59,35 @@ can_init_row0_inline(m: int, n: int, rc: int, row_len: int) -> bool = m > 0
   && n >= 0
   && rc == 1
   && row_len > n;
+
+/// Packs [spec] into a deterministic bitmask matching `wavefront_tiled/dispatch.rs::build_flags`.
+///
+/// ## Params
+/// - [spec]: [Wavefront2dFlagsSpec] feature flags.
+///
+/// ## Returns
+/// Packed non-negative integer flag bitmask.
+build_wavefront_2d_flags(spec: Wavefront2dFlagsSpec) -> int {
+  f0 = if spec.init_zero_origin then WF_DISPATCH_FLAGS[#initZeroOrigin] else 0;
+  f1 = if spec.has_row_seed then WF_DISPATCH_FLAGS[#hasRowSeed] else 0;
+  f2 = if spec.has_col_seed then WF_DISPATCH_FLAGS[#hasColSeed] else 0;
+  f3 = if spec.is_f64 then WF_DISPATCH_FLAGS[#isF64] else 0;
+  f4 = if spec.has_outer_aux then WF_DISPATCH_FLAGS[#hasOuterAux] else 0;
+  f5 = if spec.has_inner_aux then WF_DISPATCH_FLAGS[#hasInnerAux] else 0;
+  f0 + f1 + f2 + f3 + f4 + f5
+}
+
+/// Computes `(tile_row_count, tile_col_count)` ceiling grid dimensions for [s], or `(0, 0)` if ineligible.
+///
+/// ## Params
+/// - [s]: Candidate [TiledWaveDispatchSpec].
+///
+/// ## Returns
+/// `(num_tile_rows, num_tile_cols)`.
+tiled_wave2d_tile_grid(s: TiledWaveDispatchSpec) -> (int, int) {
+  if !should_dispatch_tiled_wave2d(s) { (0, 0) } else {
+    tr = (s.rows + s.tile_rows - 1) div s.tile_rows else #divByZero -> 0;
+    tc = (s.cols + s.tile_cols - 1) div s.tile_cols else #divByZero -> 0;
+    (tr, tc)
+  }
+}

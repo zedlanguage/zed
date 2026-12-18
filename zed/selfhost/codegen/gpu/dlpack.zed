@@ -4,41 +4,36 @@
 
 import codegen.s1_core.str_util.{fmt_int};
 
+/// Consolidated constant table for `dlpack`.
+local DLPACK_ABI = {
+  #dlpackMajorVersion -> 1,
+  #dlpackMinorVersion -> 0,
+  #dlpackMaxNdim -> 32,
+  #dlpackFlagReadOnly -> 1,
+  #dlpackFlagIsCopied -> 2,
+  #dlDevCpu -> 1,
+  #dlDevCuda -> 2,
+  #dlDevCudaHost -> 3,
+  #dlDevVulkan -> 7,
+  #dlDevMetal -> 8,
+  #dlDevRocm -> 10,
+  #dlDevCudaManaged -> 13,
+};
+
 /// Canonical DLPack v1.0 major version (`1`).
-DLPACK_MAJOR_VERSION = 1;
+DLPACK_MAJOR_VERSION = DLPACK_ABI[#dlpackMajorVersion];
 
 /// Canonical DLPack v1.0 minor version (`0`).
-DLPACK_MINOR_VERSION = 0;
+DLPACK_MINOR_VERSION = DLPACK_ABI[#dlpackMinorVersion];
 
 /// Maximum tensor rank accepted by the validator (`32`).
-DLPACK_MAX_NDIM = 32;
+DLPACK_MAX_NDIM = DLPACK_ABI[#dlpackMaxNdim];
 
 /// DLPack flag bit indicating read-only backing storage (`1 << 0`).
-DLPACK_FLAG_READ_ONLY = 1;
+DLPACK_FLAG_READ_ONLY = DLPACK_ABI[#dlpackFlagReadOnly];
 
 /// DLPack flag bit indicating the tensor was copied rather than shared zero-copy (`1 << 1`).
-DLPACK_FLAG_IS_COPIED = 2;
-
-/// DLPack v1.0 `DLDeviceType` wire codes (zero-alloc scalar constants for `ExpectZero` fast paths).
-local DL_DEV_CPU = 1;
-
-/// Constant `DL_DEV_CUDA` (`2`).
-local DL_DEV_CUDA = 2;
-
-/// Constant `DL_DEV_CUDA_HOST` (`3`).
-local DL_DEV_CUDA_HOST = 3;
-
-/// Constant `DL_DEV_VULKAN` (`7`).
-local DL_DEV_VULKAN = 7;
-
-/// Constant `DL_DEV_METAL` (`8`).
-local DL_DEV_METAL = 8;
-
-/// Constant `DL_DEV_ROCM` (`10`).
-local DL_DEV_ROCM = 10;
-
-/// Constant `DL_DEV_CUDA_MANAGED` (`13`).
-local DL_DEV_CUDA_MANAGED = 13;
+DLPACK_FLAG_IS_COPIED = DLPACK_ABI[#dlpackFlagIsCopied];
 
 /// DLPack v1.0 `DLDataTypeCode` wire discriminants (`0..=15`).
 local DL_DTYPE_CODE = {
@@ -163,24 +158,23 @@ type DlPackError = #invalidDevice(int)
 
 /// Returns the numeric DLPack `DLDeviceType` wire discriminant for [d].
 dl_device_type_code(d: DlDeviceType) -> int = match d {
-  #cpu -> DL_DEV_CPU,
-  #cuda -> DL_DEV_CUDA,
-  #cudaHost -> DL_DEV_CUDA_HOST,
-  #vulkan -> DL_DEV_VULKAN,
-  #metal -> DL_DEV_METAL,
-  #rocm -> DL_DEV_ROCM,
-  #cudaManaged -> DL_DEV_CUDA_MANAGED,
+  #cpu -> DLPACK_ABI[#dlDevCpu],
+  #cuda -> DLPACK_ABI[#dlDevCuda],
+  #cudaHost -> DLPACK_ABI[#dlDevCudaHost],
+  #vulkan -> DLPACK_ABI[#dlDevVulkan],
+  #metal -> DLPACK_ABI[#dlDevMetal],
+  #rocm -> DLPACK_ABI[#dlDevRocm],
+  #cudaManaged -> DLPACK_ABI[#dlDevCudaManaged],
 };
 
 /// Decodes a numeric DLPack `device_type` wire code into [DlDeviceType].
-dl_device_type_from_code(code: int) -> #ok(DlDeviceType) | #err(DlPackError) = if code == DL_DEV_CPU then #ok(
-  #cpu,
-) else if code == DL_DEV_CUDA then #ok(#cuda) else if code == DL_DEV_CUDA_HOST then #ok(
-  #cudaHost,
-) else if code == DL_DEV_VULKAN then #ok(#vulkan) else if code == DL_DEV_METAL then #ok(#metal) else if code
-  == DL_DEV_ROCM then #ok(#rocm) else if code == DL_DEV_CUDA_MANAGED then #ok(#cudaManaged) else #err(
-  #invalidDevice(code),
-);
+dl_device_type_from_code(code: int) -> #ok(DlDeviceType) | #err(DlPackError) = if code
+  == DLPACK_ABI[#dlDevCpu] then #ok(#cpu) else if code == DLPACK_ABI[#dlDevCuda] then #ok(#cuda) else if code
+  == DLPACK_ABI[#dlDevCudaHost] then #ok(#cudaHost) else if code == DLPACK_ABI[#dlDevVulkan] then #ok(
+  #vulkan,
+) else if code == DLPACK_ABI[#dlDevMetal] then #ok(#metal) else if code == DLPACK_ABI[#dlDevRocm] then #ok(
+  #rocm,
+) else if code == DLPACK_ABI[#dlDevCudaManaged] then #ok(#cudaManaged) else #err(#invalidDevice(code));
 
 /// Returns the numeric DLPack `DLDataTypeCode` discriminant (`0..=15`) for [c].
 dl_dtype_code(c: DlDataTypeCode) -> int = DL_DTYPE_CODE[c];

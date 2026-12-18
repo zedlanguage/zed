@@ -20,38 +20,42 @@ import codegen.ssa_flat_mut.{in_hot_loop_or_small_module};
 import rt.heap_tags.{obj_tag_array, obj_tag_flat_f64, obj_tag_flat_i64};
 import rt.word_atoms.{tag_heap_ptr};
 
+/// Consolidated constant table for `ssa_flat_push`.
+local FLAT_PUSH_CFG = {
+  #flatRcOff -> 0,
+  #flatTagOff -> 8,
+  #flatLenOff -> 12,
+  #flatCapOff -> 16,
+  #flatDataOff -> 24,
+  #flatElemStride -> 8,
+  #wordElemStride -> 16,
+  #wordPayloadOff -> 8,
+  #uniqueRc -> 1,
+  #zeroVal -> 0,
+  #oneVal -> 1,
+  #twoResults -> 2,
+};
+
 /// Byte offset of `RcHeader.rc` (`u64`) inside a flat array header (`0`).
-FLAT_RC_OFF = 0;
+FLAT_RC_OFF = FLAT_PUSH_CFG[#flatRcOff];
 
 /// Byte offset of `RcHeader.tag` (`u8`) inside a flat array header (`8`).
-FLAT_TAG_OFF = 8;
+FLAT_TAG_OFF = FLAT_PUSH_CFG[#flatTagOff];
 
 /// Byte offset of `RcHeader.len` (`u32`) inside a flat array header (`12`).
-FLAT_LEN_OFF = 12;
-
-/// Byte offset of `RcHeader.cap` (`u32`) inside a flat array header (`16`).
-FLAT_CAP_OFF = 16;
+FLAT_LEN_OFF = FLAT_PUSH_CFG[#flatLenOff];
 
 /// Byte offset of element `0` inside a flat array header (`24`).
-FLAT_DATA_OFF = 24;
+FLAT_DATA_OFF = FLAT_PUSH_CFG[#flatDataOff];
 
-/// Stride in bytes of one unboxed `i64`/`f64` element (`8`).
-FLAT_ELEM_STRIDE = 8;
-
-/// Stride in bytes of one boxed `Word` element (`16`) and payload offset (`8`).
-WORD_ELEM_STRIDE = 16;
-
-WORD_PAYLOAD_OFF = 8;
-
-/// Unique reference count (`1`) required for in-place `ArrayPush` mutation.
-UNIQUE_RC = 1;
+WORD_PAYLOAD_OFF = FLAT_PUSH_CFG[#wordPayloadOff];
 
 /// Common integer immediates for IR emission.
-ZERO_VAL = 0;
+ZERO_VAL = FLAT_PUSH_CFG[#zeroVal];
 
-ONE_VAL = 1;
+ONE_VAL = FLAT_PUSH_CFG[#oneVal];
 
-TWO_RESULTS = 2;
+TWO_RESULTS = FLAT_PUSH_CFG[#twoResults];
 
 /// Element representation classification for inline flat `ArrayPush`.
 ///
@@ -81,9 +85,9 @@ classify_push_elem(sv: SsaVal, is_non_tainted_int: bool) -> #none | #some(FlatEl
 
 /// Returns the expected `ObjTag` and element byte stride for [elem].
 flat_elem_tag_and_stride(elem: FlatElemSsa) -> (int, int) = match elem {
-  #i64(_) -> (obj_tag_flat_i64(), FLAT_ELEM_STRIDE),
-  #f64(_) -> (obj_tag_flat_f64(), FLAT_ELEM_STRIDE),
-  #word(_, _) -> (obj_tag_array(), WORD_ELEM_STRIDE),
+  #i64(_) -> (obj_tag_flat_i64(), FLAT_PUSH_CFG[#flatElemStride]),
+  #f64(_) -> (obj_tag_flat_f64(), FLAT_PUSH_CFG[#flatElemStride]),
+  #word(_, _) -> (obj_tag_array(), FLAT_PUSH_CFG[#wordElemStride]),
 };
 
 /// Emits the raw element store at [elem_ptr] for [elem].
@@ -158,11 +162,11 @@ emit_array_push_fast(
         };
         f8 = ir_seal_block(ir_switch_to_block(f7, chk_blk), chk_blk);
         (f9, rc) = ir_emit1(f8, "load", #i64, [ap], FLAT_RC_OFF, "");
-        (f10, is_uniq) = ir_emit1(f9, "icmp_imm", #i8, [rc], UNIQUE_RC, "eq");
+        (f10, is_uniq) = ir_emit1(f9, "icmp_imm", #i8, [rc], FLAT_PUSH_CFG[#uniqueRc], "eq");
         (f11, otag) = ir_emit1(f10, "uload8", #i64, [ap], FLAT_TAG_OFF, "");
         (f12, tag_ok) = ir_emit1(f11, "icmp_imm", #i8, [otag], expected_tag, "eq");
         (f13, len_v) = ir_emit1(f12, "uload32", #i64, [ap], FLAT_LEN_OFF, "");
-        (f14, cap_v) = ir_emit1(f13, "uload32", #i64, [ap], FLAT_CAP_OFF, "");
+        (f14, cap_v) = ir_emit1(f13, "uload32", #i64, [ap], FLAT_PUSH_CFG[#flatCapOff], "");
         (f15, has_cap) = ir_emit1(f14, "icmp", #i8, [len_v, cap_v], ZERO_VAL, "ult");
         (f16, ut_ok) = ir_emit1(f15, "band", #i8, [is_uniq, tag_ok], ZERO_VAL, "");
         (f17, all_ok) = ir_emit1(f16, "band", #i8, [ut_ok, has_cap], ZERO_VAL, "");

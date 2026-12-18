@@ -9,29 +9,32 @@ import zir.ir.{zir_else_arms, zir_region_pool_slice, ZirModule, zir_const_val, z
 import zir.ir_ids.{RegionId, ValueId};
 import zir.ir_ops.{NodeKind, PrimOp};
 
-/// Maximum number of loop-invariant scalar extra parameters captured in a 2D wavefront kernel.
-MAX_WAVE_EXTRA_SCALARS = 16;
-
-/// Parameter slot for `ca = a[i - 1]` in a 2D wavefront cell body.
-PARAM_CA = 0;
-
-/// Parameter slot for `cb = b[j - 1]` in a 2D wavefront cell body.
-PARAM_CB = 1;
+/// Consolidated constant table for `extract_body_ops`.
+local WF_PARAM_SLOTS = {
+  #maxWaveExtraScalars -> 16,
+  #paramCa -> 0,
+  #paramCb -> 1,
+  #paramUp -> 2,
+  #paramLeft -> 3,
+  #paramDiag -> 4,
+  #paramRow -> 5,
+  #paramCol -> 6,
+};
 
 /// Parameter slot for `up = prev_row[j]` in a 2D wavefront cell body.
-PARAM_UP = 2;
+PARAM_UP = WF_PARAM_SLOTS[#paramUp];
 
 /// Parameter slot for `left = cur_row[j - 1]` in a 2D wavefront cell body.
-PARAM_LEFT = 3;
+PARAM_LEFT = WF_PARAM_SLOTS[#paramLeft];
 
 /// Parameter slot for `diag = prev_row[j - 1]` in a 2D wavefront cell body.
-PARAM_DIAG = 4;
+PARAM_DIAG = WF_PARAM_SLOTS[#paramDiag];
 
 /// Parameter slot for row coordinate `i` in a 2D wavefront cell body.
-PARAM_ROW = 5;
+PARAM_ROW = WF_PARAM_SLOTS[#paramRow];
 
 /// Parameter slot for column coordinate `j` in a 2D wavefront cell body.
-PARAM_COL = 6;
+PARAM_COL = WF_PARAM_SLOTS[#paramCol];
 
 /// Extracted read-only 1D sequence binding (`a[i - 1]` or `b[j - 1]`).
 struct SeqInputBinding { value: ValueId, kind: SeqElemKind, default_val: #none | #some(int) }
@@ -199,7 +202,7 @@ wf_bind_extra(zir: ZirModule, st: BodyLowerState, vid: ValueId) -> #none | #some
         if found >= 0 {
           (slot, st1) = wf_push_inst(st, #param(st.base_params + found), false);
           #some((slot, wf_with_memo(st1, vid, slot)))
-        } else if st.extra_vals.len >= MAX_WAVE_EXTRA_SCALARS { #none } else {
+        } else if st.extra_vals.len >= WF_PARAM_SLOTS[#maxWaveExtraScalars] { #none } else {
           pos = st.extra_vals.len;
           st0 = BodyLowerState(
             obody_regs: st.obody_regs,
@@ -265,7 +268,7 @@ wf_match_seq_get(
               has_non_additive_dp_op: st.has_non_additive_dp_op,
               dp_tainted: st.dp_tainted,
             );
-            #some(wf_push_inst(st0, #param(PARAM_CA), false))
+            #some(wf_push_inst(st0, #param(WF_PARAM_SLOTS[#paramCa]), false))
           }
         } else {
           match st.j_val {
@@ -289,7 +292,7 @@ wf_match_seq_get(
                   has_non_additive_dp_op: st.has_non_additive_dp_op,
                   dp_tainted: st.dp_tainted,
                 );
-                #some(wf_push_inst(st0, #param(PARAM_CB), false))
+                #some(wf_push_inst(st0, #param(WF_PARAM_SLOTS[#paramCb]), false))
               }
             } else { #none },
             #none -> #none,

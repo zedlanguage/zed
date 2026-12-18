@@ -6,35 +6,36 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_str_fast.rs
 
+/// Consolidated constant table for `ssa_byte_fast`.
+local BYTE_FAST_CFG = {
+  #smallIntNonloopMaxFuncs -> 32,
+  #smallStrInlineCap -> 14,
+  #objTagRopeLeaf -> 2,
+  #objTagRecord -> 8,
+  #recordSlotBytes -> 24,
+  #recordValTagOff -> 8,
+  #recordValPayOff -> 16,
+  #bitsPerByte -> 8,
+  #smallStrTagBytes -> 6,
+};
+
 /// Maximum function count for non-loop boxed small-int / 2-slot record inline fast paths.
-SMALL_INT_NONLOOP_MAX_FUNCS = 32;
+SMALL_INT_NONLOOP_MAX_FUNCS = BYTE_FAST_CFG[#smallIntNonloopMaxFuncs];
 
 /// Maximum inline byte capacity of `SmallString` (`tag::SMALL_STR = 6`) in a 16-byte `Word`.
-SMALL_STR_INLINE_CAP = 14;
+SMALL_STR_INLINE_CAP = BYTE_FAST_CFG[#smallStrInlineCap];
 
 /// `ObjTag::RopeLeaf` discriminant in `RcHeader::tag` (`+8`).
-OBJ_TAG_ROPE_LEAF = 2;
+OBJ_TAG_ROPE_LEAF = BYTE_FAST_CFG[#objTagRopeLeaf];
 
 /// `ObjTag::Record` discriminant in `RcHeader::tag` (`+8`).
-OBJ_TAG_RECORD = 8;
+OBJ_TAG_RECORD = BYTE_FAST_CFG[#objTagRecord];
 
 /// Byte stride of one `RecordField` entry (`key: u32, pad: u32, value: Word`).
-RECORD_SLOT_BYTES = 24;
-
-/// Byte offset of `RecordField::value.tag` within a `RecordField` entry.
-RECORD_VAL_TAG_OFF = 8;
-
-/// Byte offset of `RecordField::value.payload` within a `RecordField` entry.
-RECORD_VAL_PAY_OFF = 16;
+RECORD_SLOT_BYTES = BYTE_FAST_CFG[#recordSlotBytes];
 
 /// `SmallString` inline `Word` tag and low-byte mask constants.
 local SMALL_STR_WORD = { #byteMask -> 255, #tagSmallStr -> 6, #tagHeaderBytes -> 2 };
-
-/// Bits per byte (`8`; exact singleton for shift-bound verification).
-local BITS_PER_BYTE = 8;
-
-/// Number of inline bytes packed into `Word::tag` (`6`; exact singleton for shift-bound narrowing).
-local SMALL_STR_TAG_BYTES = 6;
 
 /// Canonical primitive opcodes eligible for inline boxed `Word` `tag::INT` fast-path lowering.
 ///
@@ -88,10 +89,18 @@ record_get_fast_eligible(in_loop: bool, func_count: int, dismantle_take: bool) -
 /// Extracted unsigned byte (`0..=255`), or `-1` when not a valid `SmallString` or out of bounds.
 small_str_byte_at_inline(word_tag: int, word_payload: int, idx: int) -> int {
   low = bitAnd(word_tag, SMALL_STR_WORD[#byteMask]);
-  slen = bitAnd(shr(word_tag, BITS_PER_BYTE), SMALL_STR_WORD[#byteMask]);
+  slen = bitAnd(shr(word_tag, BYTE_FAST_CFG[#bitsPerByte]), SMALL_STR_WORD[#byteMask]);
   if low != SMALL_STR_WORD[#tagSmallStr] || slen > SMALL_STR_INLINE_CAP || idx < 0 || idx >= slen {
     -1
-  } else if idx < SMALL_STR_TAG_BYTES {
-    bitAnd(shr(word_tag, (idx + SMALL_STR_WORD[#tagHeaderBytes]) * BITS_PER_BYTE), SMALL_STR_WORD[#byteMask])
-  } else { bitAnd(shr(word_payload, (idx - SMALL_STR_TAG_BYTES) * BITS_PER_BYTE), SMALL_STR_WORD[#byteMask]) }
+  } else if idx < BYTE_FAST_CFG[#smallStrTagBytes] {
+    bitAnd(
+      shr(word_tag, (idx + SMALL_STR_WORD[#tagHeaderBytes]) * BYTE_FAST_CFG[#bitsPerByte]),
+      SMALL_STR_WORD[#byteMask],
+    )
+  } else {
+    bitAnd(
+      shr(word_payload, max(idx - BYTE_FAST_CFG[#smallStrTagBytes], 0) * BYTE_FAST_CFG[#bitsPerByte]),
+      SMALL_STR_WORD[#byteMask],
+    )
+  }
 }

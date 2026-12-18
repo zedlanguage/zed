@@ -2,6 +2,14 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_opt_emit.rs
 
+import codegen.s3_core.clif_ir.{IrFunc, ir_emit1};
+
+/// Flat 64-bit array header layout constants for strength-reduced loads.
+local FLAT_LOAD_CFG = { #dataOff -> 24, #elemBytes -> 8, #shiftBits -> 3 };
+
+/// Summary of extra header parameters appended to a fast-loop block.
+struct FastHeaderOptLayout { base_params: int, pinned_count: int, shift_count: int, total_params: int }
+
 /// Computes the byte displacement `FLAT_DATA_OFF + off * 8` for a flat 64-bit element load.
 ///
 /// ## Params
@@ -9,7 +17,7 @@
 ///
 /// ## Returns
 /// Byte offset from the flat array header base.
-flat_shift_load_disp(elem_off: int) -> int = 24 + elem_off * 8;
+flat_shift_load_disp(elem_off: int) -> int = FLAT_LOAD_CFG[#dataOff] + elem_off * FLAT_LOAD_CFG[#elemBytes];
 
 /// Returns `true` when a fast-loop branch should append extra pinned-pointer and shift-register args.
 ///
@@ -20,3 +28,39 @@ flat_shift_load_disp(elem_off: int) -> int = 24 + elem_off * 8;
 /// ## Returns
 /// `true` when at least one extra fast-header parameter is active.
 has_fast_header_opt_args(pinned_count: int, shift_count: int) -> bool = pinned_count > 0 || shift_count > 0;
+
+/// Computes the [FastHeaderOptLayout] for a fast loop with [base_params], [pinned_count], and [shift_count].
+///
+/// ## Params
+/// - [base_params]: Original `Theta` header parameter count.
+/// - [pinned_count]: Number of pinned base-pointer parameters.
+/// - [shift_count]: Number of scalar shift-register parameters.
+///
+/// ## Returns
+/// Computed [FastHeaderOptLayout].
+compute_fast_header_layout(base_params: int, pinned_count: int, shift_count: int) -> FastHeaderOptLayout {
+  p = max(pinned_count, 0);
+  s = max(shift_count, 0);
+  FastHeaderOptLayout(
+    base_params: max(base_params, 0),
+    pinned_count: p,
+    shift_count: s,
+    total_params: max(base_params, 0) + p + s,
+  )
+}
+
+/// Emits a strength-reduced flat 64-bit element load `*(base_ptr + iv * 8 + disp)` into [f].
+///
+/// ## Params
+/// - [f]: Active [IrFunc].
+/// - [base_ptr_reg]: Flat array base pointer register (`i64`).
+/// - [iv_reg]: Induction variable register (`i64`).
+/// - [elem_off]: Non-negative constant element offset.
+///
+/// ## Returns
+/// `(updated_func, loaded_val_reg)`.
+emit_flat_shift_load_ir(f: IrFunc, base_ptr_reg: int, iv_reg: int, elem_off: int) -> (IrFunc, int) {
+  (f1, byte_idx) = ir_emit1(f, "ishl_imm", #i64, [iv_reg], FLAT_LOAD_CFG[#shiftBits], "");
+  (f2, addr) = ir_emit1(f1, "iadd", #i64, [base_ptr_reg, byte_idx], 0, "");
+  ir_emit1(f2, "load", #i64, [addr], flat_shift_load_disp(elem_off), "")
+}

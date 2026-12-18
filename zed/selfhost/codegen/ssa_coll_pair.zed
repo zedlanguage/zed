@@ -2,8 +2,20 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_coll_pair.rs
 
+import codegen.s3_core.clif_ir.{IrFunc, ir_emit1};
+
+/// Heap header offsets and inline 2-tuple fast-path caps matching `ssa_coll_pair.rs`.
+local PAIR_COLL_CFG = {
+  #fastModCap -> 32,
+  #hdrTagOffset -> 8,
+  #hdrLenOffset -> 12,
+  #hdrWordsOffset -> 24,
+  #wordBytes -> 16,
+  #tagAtom -> 3,
+};
+
 /// Maximum module function count for emitting the ultra-compact 2-tuple fast path (`32`).
-TUPLE_PAIR_FAST_MOD_CAP = 32;
+TUPLE_PAIR_FAST_MOD_CAP = PAIR_COLL_CFG[#fastModCap];
 
 /// Descriptor for an inline 2-tuple `TupleGet` lowering site (`TuplePairGetPlan`).
 ///
@@ -14,6 +26,9 @@ TUPLE_PAIR_FAST_MOD_CAP = 32;
 /// - [module_funcs]: Function count of the enclosing module.
 struct TuplePairGetPlan { idx: int, borrowed: bool, dismantle_take: bool, module_funcs: int }
 
+/// Lowering strategy for inline `AtomIs` tag/payload checks.
+type AtomIsFastMode = #constTrue | #constFalse | #inlineWordCheck | #slowRuntimeCall;
+
 /// Returns `true` when [p] should emit the inline 2-tuple fast load path.
 ///
 /// ## Params
@@ -23,3 +38,51 @@ struct TuplePairGetPlan { idx: int, borrowed: bool, dismantle_take: bool, module
 /// `true` iff `!dismantle_take` and either borrowed or within the small-module cap.
 use_tuple_pair_inline_fast(p: TuplePairGetPlan) -> bool = !p.dismantle_take
   && (p.borrowed || p.module_funcs <= TUPLE_PAIR_FAST_MOD_CAP);
+
+/// Computes the byte offset `(tag_off, payload_off)` of element [idx] inside a boxed tuple object.
+///
+/// ## Params
+/// - [idx]: Non-negative tuple element index.
+///
+/// ## Returns
+/// `(tag_byte_offset, payload_byte_offset)` from the tuple object base pointer.
+tuple_elem_word_offsets(idx: int) -> (int, int) {
+  base = PAIR_COLL_CFG[#hdrWordsOffset] + idx * PAIR_COLL_CFG[#wordBytes];
+  (base, base + 8)
+}
+
+/// Classifies `AtomIs(val, expected_atom_id)` lowering mode matching `emit_atom_is_fast`.
+///
+/// ## Params
+/// - [known_const_atom]: `#some(id)` when operand is a compile-time constant atom, else `#none`.
+/// - [is_boxed_word]: `true` when operand is represented as a `BoxedWord`.
+/// - [expected_atom_id]: Target atom ID being matched.
+///
+/// ## Returns
+/// Selected [AtomIsFastMode].
+plan_atom_is_fast(
+  known_const_atom: #none | #some(int),
+  is_boxed_word: bool,
+  expected_atom_id: int,
+) -> AtomIsFastMode {
+  match known_const_atom {
+    #some(actual) -> if actual == expected_atom_id then #constTrue else #constFalse,
+    #none -> if is_boxed_word then #inlineWordCheck else #slowRuntimeCall,
+  }
+}
+
+/// Emits inline `TupleGet` `(tag, payload)` loads for element [idx] from [ptr_reg] into [f].
+///
+/// ## Params
+/// - [f]: Active [IrFunc].
+/// - [ptr_reg]: Heap pointer register of the tuple object.
+/// - [idx]: Tuple element index.
+///
+/// ## Returns
+/// `(updated_func, tag_reg, payload_reg)`.
+emit_tuple_pair_load_ir(f: IrFunc, ptr_reg: int, idx: int) -> (IrFunc, int, int) {
+  (tag_off, pay_off) = tuple_elem_word_offsets(idx);
+  (f1, tag_reg) = ir_emit1(f, "load", #i64, [ptr_reg], tag_off, "");
+  (f2, pay_reg) = ir_emit1(f1, "load", #i64, [ptr_reg], pay_off, "");
+  (f2, tag_reg, pay_reg)
+}

@@ -37,8 +37,18 @@ word_to_rat_sim(h: SimHeap, w: Word) -> #none | #some(Rat) {
   match sim_get_slot(h, w) { #some(sl) -> match sl.obj { #rat(r) -> #some(r), _ -> #none }, #none -> #none }
 }
 
+/// Internal float-equality mode for iterative structural equality.
+local type EqMode = #surface | #canonKey | #setElem;
+
+/// Stable short tag string for [mode] in shared-DAG memoization keys.
+local eq_mode_tag(mode: EqMode) -> Utf8String = match mode {
+  #surface -> "s",
+  #canonKey -> "k",
+  #setElem -> "e",
+};
+
 /// Builds a memoization key for visited shared-DAG pair `(a, b, mode)`.
-local pair_key(a: Word, b: Word, mode: int) -> Utf8String {
+local pair_key(a: Word, b: Word, mode: EqMode) -> Utf8String {
   int_str(a.tag)
     ++ ":"
     ++ int_str(a.payload)
@@ -47,7 +57,7 @@ local pair_key(a: Word, b: Word, mode: int) -> Utf8String {
     ++ ":"
     ++ int_str(b.payload)
     ++ ":"
-    ++ int_str(mode)
+    ++ eq_mode_tag(mode)
 }
 
 /// Returns `true` when [w] is a shared heap object (`rc > 1`).
@@ -60,21 +70,24 @@ local is_shared_heap(h: SimHeap, w: Word) -> bool {
 /// Iterative structural equality matching `zed_kernel::surface_eq` with shared-DAG memoization.
 word_surface_eq(h: SimHeap, lhs: Word, rhs: Word) -> bool {
   def_w = Word(tag: 0, payload: 0);
-  empty_s: [(Word, Word, int)] = [];
+  empty_s: [(Word, Word, EqMode)] = [];
   loop {
-    initial stk: [(Word, Word, int)] = [(lhs, rhs, 0)];
+    initial stk: [(Word, Word, EqMode)] = [(lhs, rhs, #surface)];
     initial seen: Utf8String ->? bool = Map();
     initial .eq = true;
     while stk.len > 0 && eq;
-    (rest, item) = stk.pop() else #empty -> (empty_s, (def_w, def_w, 0));
+    (rest, item) = stk.pop() else #empty -> (empty_s, (def_w, def_w, #surface));
     (a, b, mode) = item;
     if a.tag == tag_f64() && b.tag == tag_f64() {
       fa = f64_from_bits(a.payload);
       fb = f64_from_bits(b.payload);
       ca = canon_f64_from_bits(a.payload);
       cb = canon_f64_from_bits(b.payload);
-      ok = if mode == 1 then ca.bits == cb.bits else if mode == 2 then fa == fb && ca.bits == cb.bits else fa
-        == fb;
+      ok = match mode {
+        #canonKey -> ca.bits == cb.bits,
+        #setElem -> fa == fb && ca.bits == cb.bits,
+        #surface -> fa == fb,
+      };
       if !ok {
         eq' = false;
       };
@@ -103,9 +116,9 @@ word_surface_eq(h: SimHeap, lhs: Word, rhs: Word) -> bool {
 }
 
 /// Pushes child equality tasks for matching heap objects `(a, b)`.
-local compound_eq_step(h: SimHeap, a: Word, b: Word, mode: int, stk: [(Word, Word, int)]) -> (
+local compound_eq_step(h: SimHeap, a: Word, b: Word, mode: EqMode, stk: [(Word, Word, EqMode)]) -> (
   bool,
-  [(Word, Word, int)],
+  [(Word, Word, EqMode)],
 ) {
   match word_to_int_sim(h, a) {
     #some(ia) -> match word_to_int_sim(h, b) {
@@ -123,9 +136,9 @@ local compound_eq_step(h: SimHeap, a: Word, b: Word, mode: int, stk: [(Word, Wor
 }
 
 /// Compares non-numeric heap container objects `(a, b)`.
-local compound_obj_eq_step(h: SimHeap, a: Word, b: Word, mode: int, stk: [(Word, Word, int)]) -> (
+local compound_obj_eq_step(h: SimHeap, a: Word, b: Word, mode: EqMode, stk: [(Word, Word, EqMode)]) -> (
   bool,
-  [(Word, Word, int)],
+  [(Word, Word, EqMode)],
 ) {
   match sim_get_slot(h, a) {
     #none -> (false, stk),
@@ -146,7 +159,7 @@ local compound_obj_eq_step(h: SimHeap, a: Word, b: Word, mode: int, stk: [(Word,
           _ -> (false, stk),
         },
         #pset(xa) -> match sb.obj {
-          #pset(xb) -> push_word_pairs(xa, xb, if mode == 1 then 1 else 2, stk),
+          #pset(xb) -> push_word_pairs(xa, xb, match mode { #canonKey -> #canonKey, _ -> #setElem }, stk),
           _ -> (false, stk),
         },
         #record(fa) -> match sb.obj { #record(fb) -> push_field_pairs(fa, fb, mode, stk), _ -> (false, stk) },
@@ -199,9 +212,9 @@ local iv_slice_eq(a: [SimInterval], b: [SimInterval]) -> bool {
 }
 
 /// Pushes pointwise word pairs onto [stk] if lengths match.
-local push_word_pairs(a: [Word], b: [Word], mode: int, stk: [(Word, Word, int)]) -> (
+local push_word_pairs(a: [Word], b: [Word], mode: EqMode, stk: [(Word, Word, EqMode)]) -> (
   bool,
-  [(Word, Word, int)],
+  [(Word, Word, EqMode)],
 ) {
   def_w = Word(tag: 0, payload: 0);
   if a.len != b.len { (false, stk) } else {
@@ -215,9 +228,9 @@ local push_word_pairs(a: [Word], b: [Word], mode: int, stk: [(Word, Word, int)])
 }
 
 /// Checks matching sorted field keys and pushes field value pairs onto [stk].
-local push_field_pairs(a: [SimField], b: [SimField], mode: int, stk: [(Word, Word, int)]) -> (
+local push_field_pairs(a: [SimField], b: [SimField], mode: EqMode, stk: [(Word, Word, EqMode)]) -> (
   bool,
-  [(Word, Word, int)],
+  [(Word, Word, EqMode)],
 ) {
   def_f = SimField(key: 0, value: Word(tag: 0, payload: 0));
   if a.len != b.len { (false, stk) } else {
@@ -237,10 +250,10 @@ local push_field_pairs(a: [SimField], b: [SimField], mode: int, stk: [(Word, Wor
   }
 }
 
-/// Pushes `(key, key, 1)` and `(val, val, mode)` pairs for map entries.
-local push_entry_pairs(a: [SimEntry], b: [SimEntry], mode: int, stk: [(Word, Word, int)]) -> (
+/// Pushes `(key, key, #canonKey)` and `(val, val, mode)` pairs for map entries.
+local push_entry_pairs(a: [SimEntry], b: [SimEntry], mode: EqMode, stk: [(Word, Word, EqMode)]) -> (
   bool,
-  [(Word, Word, int)],
+  [(Word, Word, EqMode)],
 ) {
   def_e = SimEntry(key: Word(tag: 0, payload: 0), value: Word(tag: 0, payload: 0));
   if a.len != b.len { (false, stk) } else {
@@ -249,7 +262,7 @@ local push_entry_pairs(a: [SimEntry], b: [SimEntry], mode: int, stk: [(Word, Wor
       while i < a.len;
       ea = a[i] else #outOfBounds -> def_e;
       eb = b[i] else #outOfBounds -> def_e;
-      s' = s.push((ea.value, eb.value, mode)).push((ea.key, eb.key, 1));
+      s' = s.push((ea.value, eb.value, mode)).push((ea.key, eb.key, #canonKey));
     }.s;
     (true, next)
   }

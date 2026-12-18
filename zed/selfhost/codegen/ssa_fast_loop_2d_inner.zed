@@ -2,6 +2,12 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_inner.rs
 
+/// Single inner-loop array read site discovered by `scan_inner_2d_reads`.
+struct Inner2dReadSite { arr_vid: int, const_off: int, is_row_alias: bool }
+
+/// Summary of inner-loop read bounds computed across all read sites.
+struct Inner2dReadSummary { max_off: int, min_off: int, required_len: int, all_non_negative: bool }
+
 /// Computes the minimum required length for a hoisted 2D read array given exclusive bound and max offset.
 ///
 /// ## Params
@@ -13,3 +19,63 @@
 required_2d_read_len(bound_excl: int, max_off: int) -> int = if max_off > 0 { bound_excl + max_off } else {
   bound_excl
 };
+
+/// Resolves a 2D inner-loop value alias chain in `aliases` with bounded traversal.
+///
+/// ## Params
+/// - [vid]: Starting `ValueId`.
+/// - [aliases]: Alias map `ValueId -> ValueId`.
+///
+/// ## Returns
+/// Canonical `ValueId`.
+resolve_alias_2d(vid: int, aliases: Map(int, int)) -> int {
+  loop step {
+    initial .cur = vid;
+    initial active = true;
+    while active && step < 32;
+    match aliases.get(cur) {
+      #notFound -> {
+        active' = false;
+      },
+      nxt -> if nxt == cur {
+        active' = false;
+      } else {
+        cur' = nxt;
+      },
+    };
+  }.cur
+}
+
+/// Aggregates [sites] for an inner loop with exclusive trip count [bound_excl] into an [Inner2dReadSummary].
+///
+/// ## Params
+/// - [sites]: Discovered [Inner2dReadSite] list.
+/// - [bound_excl]: Exclusive inner loop trip count.
+///
+/// ## Returns
+/// Computed [Inner2dReadSummary].
+summarize_2d_inner_reads(sites: [Inner2dReadSite], bound_excl: int) -> Inner2dReadSummary {
+  def_s = Inner2dReadSite(arr_vid: 0, const_off: 0, is_row_alias: false);
+  r = loop i {
+    initial .hi = 0;
+    initial .lo = 0;
+    initial .non_neg = true;
+    while i < sites.len;
+    s = sites[i] else #outOfBounds -> def_s;
+    if s.const_off < 0 {
+      non_neg' = false;
+    };
+    if s.const_off > hi {
+      hi' = s.const_off;
+    };
+    if i == 0 || s.const_off < lo {
+      lo' = s.const_off;
+    };
+  };
+  Inner2dReadSummary(
+    max_off: r.hi,
+    min_off: r.lo,
+    required_len: required_2d_read_len(bound_excl, r.hi),
+    all_non_negative: r.non_neg,
+  )
+}

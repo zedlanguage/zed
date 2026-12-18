@@ -14,59 +14,60 @@ import codegen.s3_core.clif_ir.{
 };
 import rt.word_atoms.{tag_heap_ptr, tag_unit};
 
-/// Byte offset of `StackGuard.depth` (`u32`) inside `JitContext` (`0`).
-STACK_DEPTH_OFF = 0;
-
-/// Byte offset of `StackGuard.fast_limit` (`u32`) inside `JitContext` (`4`).
-STACK_FAST_LIMIT_OFF = 4;
-
-/// Byte offset of `StackGuard.peak` (`u32`) inside `JitContext` (`12`).
-STACK_PEAK_OFF = 12;
+/// Consolidated constant table for `ssa_stack_fast`.
+local STACK_FAST_CFG = {
+  #stackDepthOff -> 0,
+  #stackFastLimitOff -> 4,
+  #stackPeakOff -> 12,
+  #flatRcOff -> 0,
+  #rcInlineMaxMinusOne -> 9223372036854775806,
+  #zeroVal -> 0,
+  #oneVal -> 1,
+  #negOne -> -1,
+  #twoResults -> 2,
+};
 
 /// Byte offset of `RcHeader.rc` (`u64`) inside a heap object (`0`).
-FLAT_RC_OFF = 0;
-
-/// Upper bound `(RC_COUNT_MASK - 1)` for inline non-atomic RC increment (`(1 << 63) - 2`).
-RC_INLINE_MAX_MINUS_ONE = 9223372036854775806;
+FLAT_RC_OFF = STACK_FAST_CFG[#flatRcOff];
 
 /// Common integer immediates for IR emission.
-ZERO_VAL = 0;
+ZERO_VAL = STACK_FAST_CFG[#zeroVal];
 
-ONE_VAL = 1;
+ONE_VAL = STACK_FAST_CFG[#oneVal];
 
-NEG_ONE = -1;
+NEG_ONE = STACK_FAST_CFG[#negOne];
 
-TWO_RESULTS = 2;
+TWO_RESULTS = STACK_FAST_CFG[#twoResults];
 
 /// Returns byte offset of `StackGuard.depth` (`0`).
-stack_depth_off() -> int = STACK_DEPTH_OFF;
+stack_depth_off() -> int = STACK_FAST_CFG[#stackDepthOff];
 
 /// Returns byte offset of `StackGuard.fast_limit` (`4`).
-stack_fast_limit_off() -> int = STACK_FAST_LIMIT_OFF;
+stack_fast_limit_off() -> int = STACK_FAST_CFG[#stackFastLimitOff];
 
 /// Returns byte offset of `StackGuard.peak` (`12`).
-stack_peak_off() -> int = STACK_PEAK_OFF;
+stack_peak_off() -> int = STACK_FAST_CFG[#stackPeakOff];
 
 /// Returns upper bound `(RC_COUNT_MASK - 1)` for inline non-atomic `inc_rc`.
-rc_inline_max_minus_one() -> int = RC_INLINE_MAX_MINUS_ONE;
+rc_inline_max_minus_one() -> int = STACK_FAST_CFG[#rcInlineMaxMinusOne];
 
 /// Emits an inline `StackGuard::enter` fast path (`depth <u fast_limit` -> increment `depth`, branchlessly
 /// update `peak`, jump to [body_blk]); falls back to `zed_rt_stack_enter` on limit or active frame-budget
 /// overflow and branches to [ovf_blk] with `(st, sp)`.
 emit_stack_enter_fast(f: IrFunc, ctx_reg: int, body_blk: int, ovf_blk: int) -> IrFunc {
-  (f1, depth) = ir_emit1(f, "load", #i32, [ctx_reg], STACK_DEPTH_OFF, "");
-  (f2, limit) = ir_emit1(f1, "load", #i32, [ctx_reg], STACK_FAST_LIMIT_OFF, "");
+  (f1, depth) = ir_emit1(f, "load", #i32, [ctx_reg], STACK_FAST_CFG[#stackDepthOff], "");
+  (f2, limit) = ir_emit1(f1, "load", #i32, [ctx_reg], STACK_FAST_CFG[#stackFastLimitOff], "");
   (f3, can_fast) = ir_emit1(f2, "icmp", #i8, [depth, limit], ZERO_VAL, "ult");
   (f4, fast_blk) = ir_create_block(f3);
   (f5, slow_blk) = ir_create_block(f4);
   f6 = ir_emit0(f5, "brif", #i8, [can_fast], fast_blk, "slow");
   f7 = ir_seal_block(ir_switch_to_block(f6, fast_blk), fast_blk);
   (f8, next_d) = ir_emit1(f7, "iadd_imm", #i32, [depth], ONE_VAL, "");
-  f9 = ir_emit0(f8, "store", #i32, [next_d, ctx_reg], STACK_DEPTH_OFF, "");
-  (f10, peak) = ir_emit1(f9, "load", #i32, [ctx_reg], STACK_PEAK_OFF, "");
+  f9 = ir_emit0(f8, "store", #i32, [next_d, ctx_reg], STACK_FAST_CFG[#stackDepthOff], "");
+  (f10, peak) = ir_emit1(f9, "load", #i32, [ctx_reg], STACK_FAST_CFG[#stackPeakOff], "");
   (f11, gt_peak) = ir_emit1(f10, "icmp", #i8, [next_d, peak], ZERO_VAL, "ugt");
   (f12, new_peak) = ir_emit1(f11, "select", #i32, [gt_peak, next_d, peak], ZERO_VAL, "");
-  f13 = ir_emit0(f12, "store", #i32, [new_peak, ctx_reg], STACK_PEAK_OFF, "");
+  f13 = ir_emit0(f12, "store", #i32, [new_peak, ctx_reg], STACK_FAST_CFG[#stackPeakOff], "");
   f14 = ir_emit0(f13, "jump", #i64, [], body_blk, "");
   f15 = ir_seal_block(ir_switch_to_block(f14, slow_blk), slow_blk);
   (f16, rs) = ir_emit_inst(f15, "call", #i64, [ctx_reg], ZERO_VAL, "zed_rt_stack_enter", TWO_RESULTS);
@@ -79,11 +80,11 @@ emit_stack_enter_fast(f: IrFunc, ctx_reg: int, body_blk: int, ovf_blk: int) -> I
 
 /// Emits branchless saturating `StackGuard::leave` (`depth = (depth != 0) ? depth - 1 : depth`).
 emit_stack_leave_inline(f: IrFunc, ctx_reg: int) -> IrFunc {
-  (f1, depth) = ir_emit1(f, "load", #i32, [ctx_reg], STACK_DEPTH_OFF, "");
+  (f1, depth) = ir_emit1(f, "load", #i32, [ctx_reg], STACK_FAST_CFG[#stackDepthOff], "");
   (f2, nz) = ir_emit1(f1, "icmp_imm", #i8, [depth], ZERO_VAL, "ne");
   (f3, dec) = ir_emit1(f2, "iadd_imm", #i32, [depth], NEG_ONE, "");
   (f4, next_d) = ir_emit1(f3, "select", #i32, [nz, dec, depth], ZERO_VAL, "");
-  ir_emit0(f4, "store", #i32, [next_d, ctx_reg], STACK_DEPTH_OFF, "")
+  ir_emit0(f4, "store", #i32, [next_d, ctx_reg], STACK_FAST_CFG[#stackDepthOff], "")
 }
 
 /// Emits inline non-atomic `inc_rc` for a tuple element `(et, ep)` when `et == tag::HEAP_PTR` and
@@ -101,7 +102,7 @@ emit_tuple_elem_inc_rc(f: IrFunc, ctx_reg: int, et: int, ep: int) -> (IrFunc, (i
   f9 = ir_seal_block(ir_switch_to_block(f8, chk_blk), chk_blk);
   (f10, rc) = ir_emit1(f9, "load", #i64, [ep], FLAT_RC_OFF, "");
   (f11, rc_m1) = ir_emit1(f10, "iadd_imm", #i64, [rc], NEG_ONE, "");
-  (f12, can_fast) = ir_emit1(f11, "icmp_imm", #i8, [rc_m1], RC_INLINE_MAX_MINUS_ONE, "ult");
+  (f12, can_fast) = ir_emit1(f11, "icmp_imm", #i8, [rc_m1], STACK_FAST_CFG[#rcInlineMaxMinusOne], "ult");
   f13 = ir_emit0(f12, "brif", #i8, [can_fast], fast_blk, "slow");
   f14 = ir_seal_block(ir_switch_to_block(f13, fast_blk), fast_blk);
   (f15, rc_inc) = ir_emit1(f14, "iadd_imm", #i64, [rc], ONE_VAL, "");

@@ -5,27 +5,32 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_str_fast.rs
 
+/// Consolidated constant table for `ssa_str_licm`.
+local STR_LICM_CFG = {
+  #maxHoistedStrViews -> 8,
+  #ropeFlatStackCap -> 512,
+  #ropeDfsStackCap -> 32,
+  #ropeTotalBytesOff -> 64,
+  #objTagRopeLeaf -> 2,
+  #objTagRopeConcat -> 3,
+  #objTagBytesSlice -> 15,
+  #ropeCopySimdBytes -> 16,
+};
+
 /// Maximum number of loop-invariant `Utf8String`/`Bytes` byte views hoisted per `Theta` loop.
-MAX_HOISTED_STR_VIEWS = 8;
+MAX_HOISTED_STR_VIEWS = STR_LICM_CFG[#maxHoistedStrViews];
 
 /// Stack-buffer capacity (bytes) for zero-allocation preheader `RopeConcat` flattening.
-ROPE_FLAT_STACK_CAP = 512;
+ROPE_FLAT_STACK_CAP = STR_LICM_CFG[#ropeFlatStackCap];
 
 /// Maximum explicit DFS stack depth (in `Word` entries) during `RopeConcat` flattening.
-ROPE_DFS_STACK_CAP = 32;
+ROPE_DFS_STACK_CAP = STR_LICM_CFG[#ropeDfsStackCap];
 
 /// Byte offset of `RopeConcatBody.total_bytes` inside a `RopeConcat` heap object (`24 + 40`).
-ROPE_TOTAL_BYTES_OFF = 64;
+ROPE_TOTAL_BYTES_OFF = STR_LICM_CFG[#ropeTotalBytesOff];
 
 /// Heap `ObjTag` discriminants for inline string and bytes view fast paths.
-OBJ_TAG_ROPE_LEAF = 2;
-
-OBJ_TAG_ROPE_CONCAT = 3;
-
-OBJ_TAG_BYTES_SLICE = 15;
-
-/// SIMD vector copy width (`I8X16`) used during zero-allocation `RopeConcat` stack flattening.
-ROPE_COPY_SIMD_BYTES = 16;
+OBJ_TAG_ROPE_LEAF = STR_LICM_CFG[#objTagRopeLeaf];
 
 /// Eligibility descriptor for hoisting a loop-invariant `Utf8String` or `Bytes` byte view.
 ///
@@ -50,9 +55,9 @@ can_stack_flatten_rope(total_bytes: int, stack_depth: int) -> bool = total_bytes
 
 /// Returns `true` when heap object tag [obj_tag] has an inline zero-call `StrByteLen` fast path.
 supports_inline_str_byte_len(obj_tag: int) -> bool = obj_tag == OBJ_TAG_ROPE_LEAF
-  || obj_tag == OBJ_TAG_ROPE_CONCAT;
+  || obj_tag == STR_LICM_CFG[#objTagRopeConcat];
 
 /// Returns `true` when heap object tag [obj_tag] supports preheader `(data_ptr, byte_len)` view hoisting.
 supports_hoisted_byte_view(obj_tag: int) -> bool = obj_tag == OBJ_TAG_ROPE_LEAF
-  || obj_tag == OBJ_TAG_ROPE_CONCAT
-  || obj_tag == OBJ_TAG_BYTES_SLICE;
+  || obj_tag == STR_LICM_CFG[#objTagRopeConcat]
+  || obj_tag == STR_LICM_CFG[#objTagBytesSlice];

@@ -22,71 +22,70 @@ import rt.word.{Word, word_atom};
 import rt.word_atoms.{tag_f64};
 import rt.word_f64.{f64_to_bits};
 
+/// Consolidated constant table for `rt_linalg`.
+local LINALG_OP_CODES = {
+  #opLinalgDynGemm -> 1,
+  #opLinalgDynBatchedGemm -> 2,
+  #opLinalgDynGemv -> 3,
+  #opLinalgDynDot -> 4,
+  #opLinalgDynOuter -> 5,
+  #opLinalgDynStructMatmulDiag -> 6,
+  #opLinalgDynStructMatmulMat -> 7,
+  #opLinalgDynStructMatvecDiag -> 8,
+  #opLinalgDynStructMatvecMat -> 9,
+  #opLinalgCross3 -> 10,
+  #opLinalgCross7 -> 11,
+  #opLinalgDynSolve -> 12,
+  #opLinalgDynInv -> 13,
+  #opLinalgMlQ4Q8Gemv -> 20,
+  #opLinalgMlLinearFwd -> 21,
+  #opLinalgMlLinearDw -> 22,
+  #opLinalgMlLinearDx -> 23,
+  #opLinalgMlLinearDb -> 24,
+  #opLinalgMlRmsNorm -> 25,
+  #opLinalgMlAdamw -> 26,
+  #opLinalgMlElemMap -> 27,
+  #opLinalgMlMhaAttn -> 28,
+};
+
 /// Operation tag: dynamic dense `f64` GEMM (`1`).
-OP_LINALG_DYN_GEMM = 1;
+OP_LINALG_DYN_GEMM = LINALG_OP_CODES[#opLinalgDynGemm];
 
 /// Operation tag: dynamic batched 3D `f64` GEMM (`2`).
-OP_LINALG_DYN_BATCHED_GEMM = 2;
+OP_LINALG_DYN_BATCHED_GEMM = LINALG_OP_CODES[#opLinalgDynBatchedGemm];
 
 /// Operation tag: dynamic dense `f64` GEMV (`3`).
-OP_LINALG_DYN_GEMV = 3;
+OP_LINALG_DYN_GEMV = LINALG_OP_CODES[#opLinalgDynGemv];
 
 /// Operation tag: dynamic `f64` dot product (`4`).
-OP_LINALG_DYN_DOT = 4;
+OP_LINALG_DYN_DOT = LINALG_OP_CODES[#opLinalgDynDot];
 
 /// Operation tag: dynamic `f64` outer product (`5`).
-OP_LINALG_DYN_OUTER = 5;
+OP_LINALG_DYN_OUTER = LINALG_OP_CODES[#opLinalgDynOuter];
 
 /// Operation tag: dynamic diagonal structured matmul (`6`).
-OP_LINALG_DYN_STRUCT_MATMUL_DIAG = 6;
+OP_LINALG_DYN_STRUCT_MATMUL_DIAG = LINALG_OP_CODES[#opLinalgDynStructMatmulDiag];
 
 /// Operation tag: dynamic full-matrix structured matmul (`7`).
-OP_LINALG_DYN_STRUCT_MATMUL_MAT = 7;
+OP_LINALG_DYN_STRUCT_MATMUL_MAT = LINALG_OP_CODES[#opLinalgDynStructMatmulMat];
 
 /// Operation tag: dynamic diagonal structured matvec (`8`).
-OP_LINALG_DYN_STRUCT_MATVEC_DIAG = 8;
+OP_LINALG_DYN_STRUCT_MATVEC_DIAG = LINALG_OP_CODES[#opLinalgDynStructMatvecDiag];
 
 /// Operation tag: dynamic full-matrix structured matvec (`9`).
-OP_LINALG_DYN_STRUCT_MATVEC_MAT = 9;
+OP_LINALG_DYN_STRUCT_MATVEC_MAT = LINALG_OP_CODES[#opLinalgDynStructMatvecMat];
 
 /// Operation tag: 3D cross product (`10`).
-OP_LINALG_CROSS3 = 10;
+OP_LINALG_CROSS3 = LINALG_OP_CODES[#opLinalgCross3];
 
 /// Operation tag: 7D octonionic cross product (`11`).
-OP_LINALG_CROSS7 = 11;
+OP_LINALG_CROSS7 = LINALG_OP_CODES[#opLinalgCross7];
 
 /// Operation tag: partial-pivoting Gaussian solve (`12`).
-OP_LINALG_DYN_SOLVE = 12;
+OP_LINALG_DYN_SOLVE = LINALG_OP_CODES[#opLinalgDynSolve];
 
 /// Operation tag: dense matrix inverse (`13`).
-OP_LINALG_DYN_INV = 13;
-
-/// Operation tag: Q4_0 x Q8_0 quantized GEMV (`20`).
-OP_LINALG_ML_Q4_Q8_GEMV = 20;
-
-/// Operation tag: dense flat linear forward (`21`).
-OP_LINALG_ML_LINEAR_FWD = 21;
-
-/// Operation tag: dense flat linear weight gradient (`22`).
-OP_LINALG_ML_LINEAR_DW = 22;
-
-/// Operation tag: dense flat linear input gradient (`23`).
-OP_LINALG_ML_LINEAR_DX = 23;
-
-/// Operation tag: dense flat linear bias gradient (`24`).
-OP_LINALG_ML_LINEAR_DB = 24;
-
-/// Operation tag: two-pass RMSNorm (`25`).
-OP_LINALG_ML_RMS_NORM = 25;
-
-/// Operation tag: fused 3-output AdamW (`26`).
-OP_LINALG_ML_ADAMW = 26;
-
-/// Operation tag: elementwise `f64` vector map (`27`).
-OP_LINALG_ML_ELEM_MAP = 27;
-
-/// Operation tag: multi-head causal attention (`28`).
-OP_LINALG_ML_MHA_ATTN = 28;
+OP_LINALG_DYN_INV = LINALG_OP_CODES[#opLinalgDynInv];
 
 /// Evaluates strict left-to-right IEEE-754 dense `f64` GEMM `(m, k) * (k, n) -> (m, n)`.
 eval_dyn_gemm_f64(a: [f64], b: [f64], m: int, k: int, n: int) -> [f64] = loop r {

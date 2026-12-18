@@ -19,38 +19,25 @@
 //!
 //! Mirrors: crates/zed-codegen/src/linalg/ml_view_cg.rs
 
-/// Operation tag: Q4_0 x Q8_0 quantized GEMV (`20`).
-OP_ML_Q4_Q8_GEMV = 20;
-
-/// Operation tag: dense flat linear forward pass (`21`).
-OP_ML_LINEAR_FWD = 21;
-
-/// Operation tag: dense flat linear weight gradient (`22`).
-OP_ML_LINEAR_DW = 22;
-
-/// Operation tag: dense flat linear input gradient (`23`).
-OP_ML_LINEAR_DX = 23;
-
-/// Operation tag: dense flat linear bias gradient (`24`).
-OP_ML_LINEAR_DB = 24;
-
-/// Operation tag: two-pass RMSNorm (`25`).
-OP_ML_RMS_NORM = 25;
-
-/// Operation tag: fused 3-output AdamW step (`26`).
-OP_ML_ADAMW = 26;
-
-/// Operation tag: pure elementwise `f64` vector map (`27`).
-OP_ML_ELEM_MAP = 27;
-
-/// Operation tag: multi-head scaled dot-product causal attention (`28`).
-OP_ML_MHA_ATTN = 28;
+/// Consolidated constant table for `ml_pushdown`.
+local ML_PUSHDOWN_CFG = {
+  #opMlQ4Q8Gemv -> 20,
+  #opMlLinearFwd -> 21,
+  #opMlLinearDw -> 22,
+  #opMlLinearDx -> 23,
+  #opMlLinearDb -> 24,
+  #opMlRmsNorm -> 25,
+  #opMlAdamw -> 26,
+  #opMlElemMap -> 27,
+  #opMlMhaAttn -> 28,
+};
 
 /// Encodes a static constant dimension (`>= 0`) or dynamic parameter index (`-(idx + 1)`).
 encode_ml_dim(is_param: bool, val: int) -> int = if is_param then 0 - val - 1 else val;
 
 /// Returns `true` when `op` belongs to the Wave O27 ML pushdown dispatch range (`20..=28`).
-is_ml_pushdown_op(op: int) -> bool = op >= OP_ML_Q4_Q8_GEMV && op <= OP_ML_MHA_ATTN;
+is_ml_pushdown_op(op: int) -> bool = op >= ML_PUSHDOWN_CFG[#opMlQ4Q8Gemv]
+  && op <= ML_PUSHDOWN_CFG[#opMlMhaAttn];
 
 /// Strict left-to-right IEEE-754 RMSNorm reference evaluator matching `emit_rms_norm_kernel`.
 eval_ml_rms_norm_ref(x: [f64], w: [f64], eps: f64) -> [f64] {
@@ -76,8 +63,8 @@ eval_ml_rms_norm_ref(x: [f64], w: [f64], eps: f64) -> [f64] {
 /// Smoke-checks Wave O27 ML pushdown op-tag range and reference RMSNorm parity.
 ml_pushdown_smoke() -> bool {
   y = eval_ml_rms_norm_ref([1.0, 2.0], [1.0, 1.0], 0.00001);
-  is_ml_pushdown_op(OP_ML_Q4_Q8_GEMV)
-    && is_ml_pushdown_op(OP_ML_MHA_ATTN)
+  is_ml_pushdown_op(ML_PUSHDOWN_CFG[#opMlQ4Q8Gemv])
+    && is_ml_pushdown_op(ML_PUSHDOWN_CFG[#opMlMhaAttn])
     && encode_ml_dim(true, 3) == -4
     && y.len == 2
 }

@@ -2,8 +2,30 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d.rs
 
+/// 2D row-swapping `Theta` versioning budget constants matching `ssa_fast_loop_2d.rs`.
+local FAST_2D_CFG = {
+  #maxOuterNodes -> 32,
+  #maxInnerNodes -> 64,
+  #maxSeedElems -> 4,
+  #maxStackScratchElems -> 64,
+  #flatHdrBytes -> 24,
+  #elemBytes -> 8,
+};
+
 /// Maximum number of 64-bit elements eligible for stack-resident 2D ping-pong scratch storage.
-MAX_2D_STACK_SCRATCH_ELEMS = 64;
+MAX_2D_STACK_SCRATCH_ELEMS = FAST_2D_CFG[#maxStackScratchElems];
+
+/// Ping-pong scratch storage strategy selected for a 2D row-swapping `Theta` nest.
+type Scratch2dAllocMode = #stackScratch(int) | #heapScratch(int) | #ineligible;
+
+/// Descriptor of a candidate 2D row-swapping `Theta` nest (`Fast2dNestSpec`).
+struct Fast2dNestSpec {
+  outer_nodes: int,
+  inner_nodes: int,
+  inner_excl: int,
+  seed_len: int,
+  is_flat_i64: bool,
+}
 
 /// Returns `true` when a 2D row-swapping loop nest can place its ping-pong scratch buffer on the stack.
 ///
@@ -15,3 +37,40 @@ MAX_2D_STACK_SCRATCH_ELEMS = 64;
 /// `true` when `inner_excl > 0` and `inner_excl + seed_len <= MAX_2D_STACK_SCRATCH_ELEMS`.
 can_use_2d_stack_scratch(inner_excl: int, seed_len: int) -> bool = inner_excl > 0
   && inner_excl + seed_len <= MAX_2D_STACK_SCRATCH_ELEMS;
+
+/// Computes the byte size of one 2D ping-pong row buffer (`24 + (inner_excl + seed_len) * 8`).
+///
+/// ## Params
+/// - [inner_excl]: Exclusive inner loop trip count.
+/// - [seed_len]: Number of seed elements prepended to each row.
+///
+/// ## Returns
+/// Byte size of one flat row scratch buffer.
+fast_2d_row_scratch_bytes(inner_excl: int, seed_len: int) -> int {
+  elems = max(inner_excl, 0) + max(seed_len, 0);
+  FAST_2D_CFG[#flatHdrBytes] + elems * FAST_2D_CFG[#elemBytes]
+}
+
+/// Selects [Scratch2dAllocMode] for candidate [spec] matching `try_emit_fast_2d_theta`.
+///
+/// ## Params
+/// - [spec]: Candidate [Fast2dNestSpec].
+///
+/// ## Returns
+/// `#stackScratch(bytes)`, `#heapScratch(bytes)`, or `#ineligible`.
+plan_fast_2d_scratch(spec: Fast2dNestSpec) -> Scratch2dAllocMode {
+  valid = spec.is_flat_i64
+    && spec.inner_excl > 0
+    && spec.seed_len >= 0
+    && spec.seed_len <= FAST_2D_CFG[#maxSeedElems]
+    && spec.outer_nodes > 0
+    && spec.outer_nodes <= FAST_2D_CFG[#maxOuterNodes]
+    && spec.inner_nodes > 0
+    && spec.inner_nodes <= FAST_2D_CFG[#maxInnerNodes];
+  if !valid { #ineligible } else {
+    bytes = fast_2d_row_scratch_bytes(spec.inner_excl, spec.seed_len);
+    if can_use_2d_stack_scratch(spec.inner_excl, spec.seed_len) { #stackScratch(bytes) } else {
+      #heapScratch(bytes)
+    }
+  }
+}

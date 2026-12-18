@@ -12,26 +12,43 @@ import zir.ir.{Region, ZirModule, node_id_show, value_id_show, zir_edge_fact};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 import zir.ir_ops.{ConstVal, NodeKind, PortOp};
 
+/// Consolidated constant table for `simd`.
+local WASM_SIMD_ABI = {
+  #wasmWordBytes -> 8,
+  #wasmAlignBytes -> 16,
+  #wasmStaticDataBase -> 64,
+  #wasmPageBytes -> 65536,
+  #wasmMaxMem32Pages -> 65535,
+  #wasmTagShift -> 4,
+  #wasmF32Shift -> 32,
+  #wasmSwizzleLanes -> 16,
+  #wasmI8Min -> -128,
+  #wasmI8Max -> 127,
+};
+
 /// Wasm32 word size in bytes (`i64`).
-WASM_WORD_BYTES = 8;
+WASM_WORD_BYTES = WASM_SIMD_ABI[#wasmWordBytes];
 
 /// Linear-memory alignment granularity in bytes.
-WASM_ALIGN_BYTES = 16;
+WASM_ALIGN_BYTES = WASM_SIMD_ABI[#wasmAlignBytes];
 
 /// Base linear-memory offset for static data segments.
-WASM_STATIC_DATA_BASE = 64;
+WASM_STATIC_DATA_BASE = WASM_SIMD_ABI[#wasmStaticDataBase];
 
 /// WebAssembly linear-memory page size in bytes (64 KiB).
-WASM_PAGE_BYTES = 65536;
+WASM_PAGE_BYTES = WASM_SIMD_ABI[#wasmPageBytes];
 
 /// Maximum 32-bit WebAssembly linear-memory page count (`65535`).
-WASM_MAX_MEM32_PAGES = 65535;
+WASM_MAX_MEM32_PAGES = WASM_SIMD_ABI[#wasmMaxMem32Pages];
 
-/// Bit shift for tagged atom IDs in a 64-bit Wasm word.
-local WASM_TAG_SHIFT = 4;
+/// Lane count of a `v128` byte-vector `i8x16.swizzle` table.
+WASM_SWIZZLE_LANES = WASM_SIMD_ABI[#wasmSwizzleLanes];
 
-/// Bit shift for `f32` payload bits in a tagged Wasm word.
-local WASM_F32_SHIFT = 32;
+/// Minimum signed 8-bit lane value (`-128`).
+WASM_I8_MIN = WASM_SIMD_ABI[#wasmI8Min];
+
+/// Maximum signed 8-bit lane value (`127`).
+WASM_I8_MAX = WASM_SIMD_ABI[#wasmI8Max];
 
 /// Tagged Wasm word encoding for `bool` (`false` = 2, `true` = 18).
 WASM_BOOL_WORD = { #false -> 2, #true -> 18 };
@@ -47,15 +64,6 @@ WASM_TAG = {
   #record -> 9,
   #f32 -> 11,
 };
-
-/// Lane count of a `v128` byte-vector `i8x16.swizzle` table.
-WASM_SWIZZLE_LANES = 16;
-
-/// Minimum signed 8-bit lane value (`-128`).
-WASM_I8_MIN = -128;
-
-/// Maximum signed 8-bit lane value (`127`).
-WASM_I8_MAX = 127;
 
 /// Host interface of a generated WebAssembly module.
 ///
@@ -214,7 +222,7 @@ wf_word(st: WasmFuncState, n: int) -> WasmFuncState = wf_ins(st, "i64.const " ++
 ///
 /// ## Returns
 /// Tagged 64-bit Wasm immediate.
-wf_atom_word(id: int) -> int = bitOr(shl(id, WASM_TAG_SHIFT), WASM_TAG[#atom]);
+wf_atom_word(id: int) -> int = bitOr(shl(id, WASM_SIMD_ABI[#wasmTagShift]), WASM_TAG[#atom]);
 
 /// Appends a 16-byte-aligned static string or byte literal to `st.data` and pushes its tagged handle.
 ///
@@ -265,7 +273,7 @@ wf_constant(st: WasmFuncState, val: ConstVal) -> #ok(WasmFuncState) | #err(WasmL
   #bool(b) -> #ok(wf_word(st, if b then WASM_BOOL_WORD[#true] else WASM_BOOL_WORD[#false])),
   #unit -> #ok(wf_word(st, WASM_TAG[#unit])),
   #f64(cf) -> #ok(wf_ins(wf_word(st, cf.bits), "i64.const 10 call $scalar")),
-  #f32(cf) -> #ok(wf_word(st, bitOr(shl(cf.bits, WASM_F32_SHIFT), WASM_TAG[#f32]))),
+  #f32(cf) -> #ok(wf_word(st, bitOr(shl(cf.bits, WASM_SIMD_ABI[#wasmF32Shift]), WASM_TAG[#f32]))),
   #str(s) -> #ok(wf_literal(st, str_to_byte_list(s), WASM_TAG[#str])),
   #bytes(bs) -> #ok(wf_literal(st, bs, WASM_TAG[#bytes])),
   #rat(_) -> #err(#invalid("exact rational carrier unavailable")),

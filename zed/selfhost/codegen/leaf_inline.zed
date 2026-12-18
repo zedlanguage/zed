@@ -11,29 +11,20 @@ import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 import zir.ir_ops.{ElseArm, PrimOp};
 
-/// Maximum node count in a leaf callee eligible for automatic ZIR inlining.
-LEAF_INLINE_MAX_NODES = 24;
+/// Consolidated constant table for `leaf_inline`.
+local LEAF_INLINE_CFG = {
+  #leafInlineMaxNodes -> 24,
+  #largeModuleInlineCap -> 64,
+  #largeModuleNodeCap -> 2048,
+  #largeModuleLeafNodeCap -> 10,
+  #maxInlineRegions -> 8,
+  #maxInlineNodesPerCaller -> 256,
+  #maxInlinesPerModule -> 512,
+  #leafInlineMaxParams -> 63,
+};
 
 /// Maximum module function count before the large-module inline cap throttles inlining.
-LARGE_MODULE_INLINE_CAP = 64;
-
-/// Maximum module node count before the large-module inline cap throttles inlining.
-LARGE_MODULE_NODE_CAP = 2048;
-
-/// Tighter leaf-callee node cap applied when a module exceeds large-module caps (`Wave O32b`).
-LARGE_MODULE_LEAF_NODE_CAP = 10;
-
-/// Maximum nested region count in an inlineable leaf callee.
-MAX_INLINE_REGIONS = 8;
-
-/// Maximum inlined node budget per caller function.
-MAX_INLINE_NODES_PER_CALLER = 256;
-
-/// Maximum total inlined calls per module.
-MAX_INLINES_PER_MODULE = 512;
-
-/// Maximum parameter count supported by leaf-function ZIR inlining.
-LEAF_INLINE_MAX_PARAMS = 63;
+LARGE_MODULE_INLINE_CAP = LEAF_INLINE_CFG[#largeModuleInlineCap];
 
 /// Summary of a candidate leaf callee evaluated for ZIR inlining (`LeafInlineCandidate`).
 ///
@@ -55,14 +46,14 @@ struct LeafInlineCandidate {
 
 /// Returns `true` when [cand] satisfies all size, purity, and restitution guards for leaf inlining.
 can_inline_leaf_callee(cand: LeafInlineCandidate) -> bool {
-  node_cap = if cand.module_funcs <= LARGE_MODULE_INLINE_CAP { LEAF_INLINE_MAX_NODES } else {
-    LARGE_MODULE_LEAF_NODE_CAP
+  node_cap = if cand.module_funcs <= LARGE_MODULE_INLINE_CAP { LEAF_INLINE_CFG[#leafInlineMaxNodes] } else {
+    LEAF_INLINE_CFG[#largeModuleLeafNodeCap]
   };
   cand.is_leaf
     && !cand.is_cryptosafe
     && !cand.has_restitution_conflict
     && cand.callee_nodes <= node_cap
-    && cand.param_count <= LEAF_INLINE_MAX_PARAMS
+    && cand.param_count <= LEAF_INLINE_CFG[#leafInlineMaxParams]
 }
 
 /// Returns `true` iff [op] is permitted inside an inlineable leaf callee body.
@@ -92,7 +83,7 @@ measure_leaf_body(zir: ZirModule, root: RegionId) -> #none | #some(int) {
         initial .regions_seen = 0;
         initial .nodes_seen = 0;
         initial stack: [RegionId] = [root];
-        while stack.len > 0 && ok && step < MAX_INLINE_REGIONS * 4 + 4;
+        while stack.len > 0 && ok && step < LEAF_INLINE_CFG[#maxInlineRegions] * 4 + 4;
         (raw_rest, rid) = stack.pop() else #empty -> ([], -1);
         rest: [RegionId] = raw_rest;
         match zir.regions[rid] {
@@ -102,7 +93,7 @@ measure_leaf_body(zir: ZirModule, root: RegionId) -> #none | #some(int) {
           },
           reg -> {
             nr = regions_seen + 1;
-            if nr > MAX_INLINE_REGIONS {
+            if nr > LEAF_INLINE_CFG[#maxInlineRegions] {
               ok' = false;
               stack' = rest;
             } else {
@@ -138,7 +129,7 @@ local scan_leaf_region_nodes(zir: ZirModule, nodes: [NodeId], nodes_seen0: int, 
       },
       nd -> {
         n1 = ns + 1;
-        if n1 > LEAF_INLINE_MAX_NODES {
+        if n1 > LEAF_INLINE_CFG[#leafInlineMaxNodes] {
           ok' = false;
         } else {
           ns' = n1;
@@ -240,8 +231,11 @@ local insert_all_ints(set0: Set(int), xs: [int]) -> Set(int) {
 /// Collects all eligible small leaf functions in [zir] mapped to their measured node cost.
 collect_eligible_leaves(zir: ZirModule) -> int ->? int {
   if zir.keypaths.len > 0 || zir.remaps.len > 0 { Map() } else {
-    is_large = zir.funcs.len > LARGE_MODULE_INLINE_CAP || zir.nodes.len > LARGE_MODULE_NODE_CAP;
-    node_cap = if is_large { LARGE_MODULE_LEAF_NODE_CAP } else { LEAF_INLINE_MAX_NODES };
+    is_large = zir.funcs.len > LARGE_MODULE_INLINE_CAP
+      || zir.nodes.len > LEAF_INLINE_CFG[#largeModuleNodeCap];
+    node_cap = if is_large { LEAF_INLINE_CFG[#largeModuleLeafNodeCap] } else {
+      LEAF_INLINE_CFG[#leafInlineMaxNodes]
+    };
     blocked = collect_blocked_funcs(zir);
     loop fid {
       initial .out: int ->? int = Map();
@@ -291,7 +285,7 @@ plan_leaf_inlines(zir: ZirModule) -> [PlannedLeafInline] {
   loop fid {
     initial .plans: [PlannedLeafInline] = [];
     initial .total = 0;
-    while fid < zir.funcs.len && total < MAX_INLINES_PER_MODULE;
+    while fid < zir.funcs.len && total < LEAF_INLINE_CFG[#maxInlinesPerModule];
     (np, nt) = match zir.funcs[fid] {
       #outOfBounds -> (plans, total),
       fdef -> plan_func_leaf_inlines(zir, fid, fdef.body, eligible, total, plans),
@@ -317,8 +311,8 @@ local plan_func_leaf_inlines(
       fin = loop i {
         initial .plans = plans0;
         initial .total = total0;
-        initial .budget = MAX_INLINE_NODES_PER_CALLER;
-        while i < reg.nodes.len && total < MAX_INLINES_PER_MODULE && budget > 0;
+        initial .budget = LEAF_INLINE_CFG[#maxInlineNodesPerCaller];
+        while i < reg.nodes.len && total < LEAF_INLINE_CFG[#maxInlinesPerModule] && budget > 0;
         nid = reg.nodes[i] else #outOfBounds -> -1;
         (np, nt, nb) = match zir.nodes[nid] {
           #outOfBounds -> (plans, total, budget),

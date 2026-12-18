@@ -2,6 +2,11 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_select_boxed.rs
 
+import codegen.s3_core.clif_ir.{IrFunc, ir_emit1};
+
+/// Speculative branchless `select` budget constants.
+local SELECT_BOXED_CFG = { #maxArmNodes -> 2, #tagInt -> 0 };
+
 /// Candidate two-arm boxed-`int` `Gamma` tested for speculative branchless `select` (`SelectBoxedSpec`).
 ///
 /// ## Fields
@@ -16,6 +21,12 @@ struct SelectBoxedSpec {
   has_rc_ops: bool,
 }
 
+/// Representation of a single branch arm result in `try_emit_boxed_int_select`.
+type SelectArmRepr = #unboxedInt | #boxedWord | #ineligible;
+
+/// Lowering strategy selected for a two-arm boxed-`int` `Gamma`.
+type SelectLoweringMode = #branchlessIntPayload | #branchlessTaggedWord | #branchyFallback;
+
 /// Returns `true` when [s] can lower to branchless `select` over boxed integer payloads.
 ///
 /// ## Params
@@ -26,4 +37,50 @@ struct SelectBoxedSpec {
 can_lower_select_boxed_int(s: SelectBoxedSpec) -> bool = s.both_arms_pure
   && s.both_arms_i64_word
   && !s.has_rc_ops
-  && s.max_arm_nodes <= 2;
+  && s.max_arm_nodes <= SELECT_BOXED_CFG[#maxArmNodes];
+
+/// Chooses [SelectLoweringMode] given [spec] and the two arm representations [false_arm] / [true_arm].
+///
+/// ## Params
+/// - [spec]: Eligibility [SelectBoxedSpec].
+/// - [false_arm]: [SelectArmRepr] for the `false` branch.
+/// - [true_arm]: [SelectArmRepr] for the `true` branch.
+///
+/// ## Returns
+/// Concrete [SelectLoweringMode].
+choose_select_boxed_mode(
+  spec: SelectBoxedSpec,
+  false_arm: SelectArmRepr,
+  true_arm: SelectArmRepr,
+) -> SelectLoweringMode {
+  if !can_lower_select_boxed_int(spec) { #branchyFallback } else {
+    match false_arm {
+      #unboxedInt -> match true_arm {
+        #unboxedInt -> #branchlessIntPayload,
+        #boxedWord -> #branchlessTaggedWord,
+        #ineligible -> #branchyFallback,
+      },
+      #boxedWord -> match true_arm {
+        #unboxedInt -> #branchlessTaggedWord,
+        #boxedWord -> #branchlessTaggedWord,
+        #ineligible -> #branchyFallback,
+      },
+      #ineligible -> #branchyFallback,
+    }
+  }
+}
+
+/// Emits branchless `select` over `(cond_reg, true_payload, false_payload)` into [f].
+///
+/// ## Params
+/// - [f]: Active [IrFunc].
+/// - [cond_reg]: Boolean condition register (`i8`).
+/// - [true_payload]: Payload register for `true` arm (`i64`).
+/// - [false_payload]: Payload register for `false` arm (`i64`).
+///
+/// ## Returns
+/// `(updated_func, selected_payload_reg)`.
+emit_select_boxed_payload_ir(f: IrFunc, cond_reg: int, true_payload: int, false_payload: int) -> (
+  IrFunc,
+  int,
+) = ir_emit1(f, "select", #i64, [cond_reg, true_payload, false_payload], 0, "");

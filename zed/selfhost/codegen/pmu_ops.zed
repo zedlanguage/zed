@@ -27,23 +27,21 @@ import zir.ir_ids.{ValueId};
 import zir.ir_ops.{PortOp};
 import zir.port_ops.{port_sync_op_code};
 
+/// Consolidated constant table for `pmu_ops`.
+local PMU_OP_CODES = {
+  #opPmuOpen -> 90,
+  #opPmuStart -> 91,
+  #opPmuStopRead -> 92,
+  #opPmuClose -> 93,
+  #opHeapAllocBytes -> 94,
+  #opHeapLiveObjects -> 95,
+};
+
 /// `PortOp::Sync` sub-op code for `pmu_open()` (`90`).
-OP_PMU_OPEN = 90;
-
-/// `PortOp::Sync` sub-op code for `pmu_start(h)` (`91`).
-OP_PMU_START = 91;
-
-/// `PortOp::Sync` sub-op code for `pmu_stop_read(h)` (`92`).
-OP_PMU_STOP_READ = 92;
-
-/// `PortOp::Sync` sub-op code for `pmu_close(h)` (`93`).
-OP_PMU_CLOSE = 93;
+OP_PMU_OPEN = PMU_OP_CODES[#opPmuOpen];
 
 /// `PortOp::Sync` sub-op code for `heap_alloc_bytes()` (`94`).
-OP_HEAP_ALLOC_BYTES = 94;
-
-/// `PortOp::Sync` sub-op code for `heap_live_objects()` (`95`).
-OP_HEAP_LIVE_OBJECTS = 95;
+OP_HEAP_ALLOC_BYTES = PMU_OP_CODES[#opHeapAllocBytes];
 
 /// Declared `IrModule` handles for all six `zed_rt_pmu_*` / `zed_rt_heap_*` C-ABI symbols.
 struct PmuRtSymbols {
@@ -97,11 +95,11 @@ declare_pmu_rt_symbols(m: IrModule) -> (IrModule, PmuRtSymbols) {
 /// Resolves PMU `PortOp::Sync` sub-op [op] into `(symbol_name, expected_arg_count)` or `#none`.
 resolve_pmu_sync_spec(op: int) -> #none | #some((Utf8String, int)) = if op == OP_PMU_OPEN {
   #some(("zed_rt_pmu_open", 0))
-} else if op == OP_PMU_START { #some(("zed_rt_pmu_start", 1)) } else if op == OP_PMU_STOP_READ {
-  #some(("zed_rt_pmu_stop_read", 1))
-} else if op == OP_PMU_CLOSE { #some(("zed_rt_pmu_close", 1)) } else if op == OP_HEAP_ALLOC_BYTES {
+} else if op == PMU_OP_CODES[#opPmuStart] { #some(("zed_rt_pmu_start", 1)) } else if op
+  == PMU_OP_CODES[#opPmuStopRead] { #some(("zed_rt_pmu_stop_read", 1)) } else if op
+  == PMU_OP_CODES[#opPmuClose] { #some(("zed_rt_pmu_close", 1)) } else if op == OP_HEAP_ALLOC_BYTES {
   #some(("zed_rt_heap_alloc_bytes", 0))
-} else if op == OP_HEAP_LIVE_OBJECTS { #some(("zed_rt_heap_live_objects", 0)) } else { #none };
+} else if op == PMU_OP_CODES[#opHeapLiveObjects] { #some(("zed_rt_heap_live_objects", 0)) } else { #none };
 
 /// Emits one PMU/heap sync C-ABI call with argument RC release and builtin-atom translation.
 local emit_pmu_sync_call(

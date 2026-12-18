@@ -2,14 +2,29 @@
 //!
 //! Mirrors: crates/zed-codegen/src/rt_pair.rs
 
+/// Compact 24-byte `NichedPairNode` ABI layout constants.
+local PAIR_LAYOUT = {
+  #nodeBytes -> 24,
+  #rcOff -> 0,
+  #leftOff -> 8,
+  #rightOff -> 16,
+  #atomicBit -> 4611686018427387904,
+};
+
 /// Byte size of a compact heap-allocated `NichedPairNode` (`24` bytes: header + 2 fields).
-NICHED_PAIR_NODE_BYTES = 24;
+NICHED_PAIR_NODE_BYTES = PAIR_LAYOUT[#nodeBytes];
 
 /// Byte offset of the left child pointer inside `NichedPairNode`.
-NICHED_PAIR_LEFT_OFF = 8;
+NICHED_PAIR_LEFT_OFF = PAIR_LAYOUT[#leftOff];
 
 /// Byte offset of the right child pointer inside `NichedPairNode`.
-NICHED_PAIR_RIGHT_OFF = 16;
+NICHED_PAIR_RIGHT_OFF = PAIR_LAYOUT[#rightOff];
+
+/// Pure-Zed simulation of a 24-byte `NichedPairNode` (reference count + two boxed payload slots).
+struct NichedPairNode { rc: int, left: int, right: int }
+
+/// Outcome of releasing a [NichedPairNode] reference.
+type PairReleaseResult = #freed(int, int) | #alive(NichedPairNode);
 
 /// Returns the byte offset for child slot [idx] (`0` or `1`) in a 24-byte `NichedPairNode`, or `-1`.
 ///
@@ -23,3 +38,60 @@ niched_pair_field_offset(idx: int) -> int = match idx {
   1 -> NICHED_PAIR_RIGHT_OFF,
   _ -> -1,
 };
+
+/// Allocates a unique (`rc == 1`) [NichedPairNode] holding `(left, right)`.
+///
+/// ## Params
+/// - [left]: Left child payload word.
+/// - [right]: Right child payload word.
+///
+/// ## Returns
+/// Newly allocated [NichedPairNode] with `rc = 1`.
+niched_pair_new(left: int, right: int) -> NichedPairNode = NichedPairNode(rc: 1, left:, right:);
+
+/// Returns `true` iff [node] is uniquely owned (`rc == 1`) and eligible for in-place reuse.
+///
+/// ## Params
+/// - [node]: Candidate [NichedPairNode].
+///
+/// ## Returns
+/// `true` iff `node.rc == 1`.
+niched_pair_is_unique(node: NichedPairNode) -> bool = node.rc == 1;
+
+/// Reads child slot [idx] (`0` for left, `1` for right) from [node], or `#none` if out of range.
+///
+/// ## Params
+/// - [node]: Target [NichedPairNode].
+/// - [idx]: Child index (`0` or `1`).
+///
+/// ## Returns
+/// `#some(payload)` or `#none`.
+niched_pair_get(node: NichedPairNode, idx: int) -> #none | #some(int) = match idx {
+  0 -> #some(node.left),
+  1 -> #some(node.right),
+  _ -> #none,
+};
+
+/// Increments the reference count of [node] unless saturated.
+///
+/// ## Params
+/// - [node]: Target [NichedPairNode].
+///
+/// ## Returns
+/// Retained [NichedPairNode].
+niched_pair_retain(node: NichedPairNode) -> NichedPairNode = if node.rc >= PAIR_LAYOUT[#atomicBit] {
+  node
+} else { node with { rc = node.rc + 1 } };
+
+/// Releases one reference to [node], returning `#freed(left, right)` when `rc` reaches `0`.
+///
+/// ## Params
+/// - [node]: Target [NichedPairNode].
+///
+/// ## Returns
+/// [PairReleaseResult].
+niched_pair_release(node: NichedPairNode) -> PairReleaseResult {
+  if node.rc >= PAIR_LAYOUT[#atomicBit] { #alive(node) } else if node.rc <= 1 {
+    #freed(node.left, node.right)
+  } else { #alive(node with { rc = node.rc - 1 }) }
+}

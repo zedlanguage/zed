@@ -2,8 +2,26 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_prim_boxed_f64.rs
 
+import codegen.s3_core.clif_ir.{IrFunc, ir_emit1};
+
 /// Supported inline boxed-`f64` binary operations (`BoxedF64BinOp`).
 type BoxedF64BinOp = #add | #sub | #mul | #div | #lt | #le | #gt | #ge | #eq | #ne;
+
+/// Representation of a pair of operands entering inline boxed-`f64` lowering (`BoxedF64Args`).
+type BoxedF64ArgRepr = #bothWord | #lhsF64RhsWord | #lhsWordRhsF64 | #bothF64 | #ineligible;
+
+/// Cranelift `FloatCC` predicate atom for `f64` comparisons.
+type FloatCmpCc = #lessThan | #lessThanOrEqual | #greaterThan | #greaterThanOrEqual | #equal | #notEqual;
+
+/// Lowering plan produced by `plan_boxed_f64_fast`.
+struct BoxedF64FastPlan {
+  op: BoxedF64BinOp,
+  arg_repr: BoxedF64ArgRepr,
+  returns_bool: bool,
+  needs_tag_guard: bool,
+  needs_nan_canon: bool,
+  clif_op: Utf8String,
+}
 
 /// Returns `true` when [op] produces a boxed `bool` word rather than a canonicalized `f64` word.
 ///
@@ -19,3 +37,105 @@ boxed_f64_op_returns_bool(op: BoxedF64BinOp) -> bool = match op {
   #div -> false,
   _ -> true,
 };
+
+/// Maps comparison [op] to its IEEE-754 `FloatCmpCc` predicate, or `#none` for arithmetic ops.
+///
+/// ## Params
+/// - [op]: [BoxedF64BinOp].
+///
+/// ## Returns
+/// `#some(FloatCmpCc)` for comparisons, `#none` for arithmetic.
+boxed_f64_cmp_cc(op: BoxedF64BinOp) -> #none | #some(FloatCmpCc) = match op {
+  #lt -> #some(#lessThan),
+  #le -> #some(#lessThanOrEqual),
+  #gt -> #some(#greaterThan),
+  #ge -> #some(#greaterThanOrEqual),
+  #eq -> #some(#equal),
+  #ne -> #some(#notEqual),
+  _ -> #none,
+};
+
+/// Returns the Cranelift mnemonic for arithmetic or comparison [op].
+///
+/// ## Params
+/// - [op]: [BoxedF64BinOp].
+///
+/// ## Returns
+/// CLIF instruction mnemonic (`"fadd"`, `"fsub"`, `"fmul"`, `"fdiv"`, or `"fcmp"`).
+boxed_f64_clif_mnemonic(op: BoxedF64BinOp) -> Utf8String = match op {
+  #add -> "fadd",
+  #sub -> "fsub",
+  #mul -> "fmul",
+  #div -> "fdiv",
+  _ -> "fcmp",
+};
+
+/// Classifies operand representations `(lhs_is_f64, lhs_is_word, rhs_is_f64, rhs_is_word)` for inline
+/// boxed-`f64` fast-path emission, mirroring `BoxedF64Args::from_ssa`.
+///
+/// ## Params
+/// - [lhs_f64]: `true` when LHS is unboxed `f64`.
+/// - [lhs_word]: `true` when LHS is a `BoxedWord`.
+/// - [rhs_f64]: `true` when RHS is unboxed `f64`.
+/// - [rhs_word]: `true` when RHS is a `BoxedWord`.
+/// - [prefer_f64]: `true` when type facts indicate `f64` operands even when both are boxed words.
+///
+/// ## Returns
+/// Classified [BoxedF64ArgRepr].
+classify_boxed_f64_args(
+  lhs_f64: bool,
+  lhs_word: bool,
+  rhs_f64: bool,
+  rhs_word: bool,
+  prefer_f64: bool,
+) -> BoxedF64ArgRepr {
+  if lhs_f64 && rhs_f64 { #bothF64 } else if lhs_f64 && rhs_word { #lhsF64RhsWord } else if lhs_word
+    && rhs_f64 { #lhsWordRhsF64 } else if lhs_word && rhs_word && prefer_f64 { #bothWord } else {
+    #ineligible
+  }
+}
+
+/// Builds a [BoxedF64FastPlan] determining whether tag guards and NaN canonicalization are required.
+///
+/// ## Params
+/// - [op]: [BoxedF64BinOp].
+/// - [arg_repr]: Classified [BoxedF64ArgRepr].
+///
+/// ## Returns
+/// `#some(BoxedF64FastPlan)` when eligible, or `#none` for `#ineligible`.
+plan_boxed_f64_fast(op: BoxedF64BinOp, arg_repr: BoxedF64ArgRepr) -> #none | #some(BoxedF64FastPlan) {
+  match arg_repr {
+    #ineligible -> #none,
+    _ -> {
+      ret_bool = boxed_f64_op_returns_bool(op);
+      needs_guard = match arg_repr { #bothF64 -> false, _ -> true };
+      #some(
+        BoxedF64FastPlan(
+          op:,
+          arg_repr:,
+          returns_bool: ret_bool,
+          needs_tag_guard: needs_guard,
+          needs_nan_canon: !ret_bool,
+          clif_op: boxed_f64_clif_mnemonic(op),
+        ),
+      )
+    },
+  }
+}
+
+/// Emits the core CLIF arithmetic or comparison instruction for [plan] into [f].
+///
+/// ## Params
+/// - [f]: Active [IrFunc].
+/// - [plan]: Validated [BoxedF64FastPlan].
+/// - [lhs_reg]: Unboxed `f64` LHS SSA register.
+/// - [rhs_reg]: Unboxed `f64` RHS SSA register.
+///
+/// ## Returns
+/// `(updated_func, result_reg)`.
+emit_boxed_f64_fast_ir(f: IrFunc, plan: BoxedF64FastPlan, lhs_reg: int, rhs_reg: int) -> (IrFunc, int) {
+  if plan.returns_bool {
+    cc_sym = match plan.op { #lt -> "lt", #le -> "le", #gt -> "gt", #ge -> "ge", #eq -> "eq", _ -> "ne" };
+    ir_emit1(f, "fcmp", #i8, [lhs_reg, rhs_reg], 0, cc_sym)
+  } else { ir_emit1(f, plan.clif_op, #f64, [lhs_reg, rhs_reg], 0, "") }
+}

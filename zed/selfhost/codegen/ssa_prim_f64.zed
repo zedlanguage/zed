@@ -2,9 +2,23 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_prim_f64.rs
 
+import codegen.s3_core.clif_ir.{IrFunc, canonicalize_f64_ir, ir_emit1};
+
+/// IEEE-754 binary64 bit-layout constants for pure-Zed NaN detection and canonicalization.
+local F64_IEEE = {
+  #canonQnanBits -> 9221120237041090560,
+  #mantissaScale -> 4503599627370496,
+  #expMask -> 2048,
+  #expAllOnes -> 2047,
+  #signBitMask -> 9223372036854775807,
+};
+
 /// Canonical quiet-NaN IEEE-754 bit pattern enforced across all Zed `f64` arithmetic
 /// (`0x7ff8_0000_0000_0000`).
-CANON_F64_QNAN_BITS = 9221120237041090560;
+CANON_F64_QNAN_BITS = F64_IEEE[#canonQnanBits];
+
+/// Supported inline boxed-`f64` unary operations mirroring `try_emit_boxed_f64_unary_fast`.
+type BoxedF64UnaryOp = #neg | #abs | #sqrt | #floor | #ceil | #trunc;
 
 /// Returns `true` when an IEEE-754 `f64` bit pattern [bits] represents any NaN (exponent all-ones, non-zero
 /// mantissa).
@@ -15,11 +29,25 @@ CANON_F64_QNAN_BITS = 9221120237041090560;
 /// ## Returns
 /// `true` iff [bits] is a signaling or quiet NaN.
 f64_bits_is_nan(bits: int) -> bool {
-  abs_bits = if bits < 0 { -bits } else { bits };
-  q = abs_bits div 4503599627370496;
-  mant = abs_bits - q * 4503599627370496;
-  exp = q - q div 2048 * 2048;
-  exp == 2047 && mant != 0
+  mag = bitAnd(bits, F64_IEEE[#signBitMask]);
+  q = mag div F64_IEEE[#mantissaScale];
+  mant = mag - q * F64_IEEE[#mantissaScale];
+  exp = q - q div F64_IEEE[#expMask] * F64_IEEE[#expMask];
+  exp == F64_IEEE[#expAllOnes] && mant != 0
+}
+
+/// Returns `true` when an IEEE-754 `f64` bit pattern [bits] is finite (neither NaN nor `+-Inf`).
+///
+/// ## Params
+/// - [bits]: Raw 64-bit IEEE-754 bit pattern.
+///
+/// ## Returns
+/// `true` iff exponent bits are strictly less than `2047`.
+f64_bits_is_finite(bits: int) -> bool {
+  mag = bitAnd(bits, F64_IEEE[#signBitMask]);
+  q = mag div F64_IEEE[#mantissaScale];
+  exp = q - q div F64_IEEE[#expMask] * F64_IEEE[#expMask];
+  exp < F64_IEEE[#expAllOnes]
 }
 
 /// Canonicalizes any NaN bit pattern to `CANON_F64_QNAN_BITS`, preserving non-NaN bit patterns verbatim.
@@ -30,3 +58,57 @@ f64_bits_is_nan(bits: int) -> bool {
 /// ## Returns
 /// Canonicalized 64-bit IEEE-754 bit pattern.
 canonicalize_f64_bits(bits: int) -> int = if f64_bits_is_nan(bits) { CANON_F64_QNAN_BITS } else { bits };
+
+/// Clears the IEEE-754 sign bit of [bits] and canonicalizes NaN payloads (`abs`).
+///
+/// ## Params
+/// - [bits]: Raw 64-bit IEEE-754 bit pattern.
+///
+/// ## Returns
+/// Canonicalized `abs(bits)` bit pattern.
+f64_bits_abs_canon(bits: int) -> int = canonicalize_f64_bits(bitAnd(bits, F64_IEEE[#signBitMask]));
+
+/// Returns the CLIF mnemonic for unary [op].
+///
+/// ## Params
+/// - [op]: [BoxedF64UnaryOp].
+///
+/// ## Returns
+/// CLIF instruction mnemonic (`"fneg"`, `"fabs"`, `"sqrt"`, `"floor"`, `"ceil"`, `"trunc"`).
+boxed_f64_unary_clif_op(op: BoxedF64UnaryOp) -> Utf8String = match op {
+  #neg -> "fneg",
+  #abs -> "fabs",
+  #sqrt -> "sqrt",
+  #floor -> "floor",
+  #ceil -> "ceil",
+  #trunc -> "trunc",
+};
+
+/// Returns `true` when unary [op] requires post-op NaN canonicalization (e.g. `sqrt(-1.0)`).
+///
+/// ## Params
+/// - [op]: [BoxedF64UnaryOp].
+///
+/// ## Returns
+/// `true` iff [op] can produce a fresh non-canonical NaN.
+boxed_f64_unary_needs_nan_canon(op: BoxedF64UnaryOp) -> bool = match op {
+  #sqrt -> true,
+  #floor -> true,
+  #ceil -> true,
+  #trunc -> true,
+  _ -> false,
+};
+
+/// Emits unary `f64` CLIF instruction and optional canonical NaN select into [f].
+///
+/// ## Params
+/// - [f]: Active [IrFunc].
+/// - [op]: [BoxedF64UnaryOp].
+/// - [arg_reg]: Unboxed `f64` input register.
+///
+/// ## Returns
+/// `(updated_func, result_reg)`.
+emit_boxed_f64_unary_ir(f: IrFunc, op: BoxedF64UnaryOp, arg_reg: int) -> (IrFunc, int) {
+  (f1, raw_reg) = ir_emit1(f, boxed_f64_unary_clif_op(op), #f64, [arg_reg], 0, "");
+  if boxed_f64_unary_needs_nan_canon(op) { canonicalize_f64_ir(f1, raw_reg) } else { (f1, raw_reg) }
+}

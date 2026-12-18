@@ -21,26 +21,27 @@ import codegen.ssa_prim.{prim_opcode};
 import rt.word_atoms.{i64_min, tag_bool, tag_int};
 import zir.ir_ops.{PrimOp};
 
+/// Consolidated constant table for `ssa_prim_small_int`.
+local SMALL_INT_CFG = {
+  #smallIntNonloopMaxFuncs -> 32,
+  #shiftWidthI64 -> 64,
+  #boolFlipMask -> 1,
+  #opcodeNeg -> 6,
+  #opcodeNot -> 17,
+  #zeroVal -> 0,
+  #oneVal -> 1,
+  #twoResults -> 2,
+};
+
 /// Maximum module function count eligible for non-loop small-int inline fast paths (`32`).
-SMALL_INT_NONLOOP_MAX_FUNCS = 32;
-
-/// Unsigned shift-count bound for 64-bit integer shifts (`64`).
-SHIFT_WIDTH_I64 = 64;
-
-/// Boolean bit-flip mask (`1`).
-BOOL_FLIP_MASK = 1;
-
-/// C-ABI `zed_jit_prim_unary` opcodes for `Neg` (`6`) and `Not` (`17`).
-OPCODE_NEG = 6;
-
-OPCODE_NOT = 17;
+SMALL_INT_NONLOOP_MAX_FUNCS = SMALL_INT_CFG[#smallIntNonloopMaxFuncs];
 
 /// Common integer immediates for IR emission.
-ZERO_VAL = 0;
+ZERO_VAL = SMALL_INT_CFG[#zeroVal];
 
-ONE_VAL = 1;
+ONE_VAL = SMALL_INT_CFG[#oneVal];
 
-TWO_RESULTS = 2;
+TWO_RESULTS = SMALL_INT_CFG[#twoResults];
 
 /// Returns the non-loop small-int function-count cap (`32`).
 small_int_nonloop_max_funcs() -> int = SMALL_INT_NONLOOP_MAX_FUNCS;
@@ -167,7 +168,7 @@ local emit_small_int_fast_body(
       ir_emit0(f2, "jump", #i64, [int_t, res], merge_blk, "")
     },
     #shl -> {
-      (f1, in_range) = ir_emit1(f, "icmp_imm", #i8, [bp], SHIFT_WIDTH_I64, "ult");
+      (f1, in_range) = ir_emit1(f, "icmp_imm", #i8, [bp], SMALL_INT_CFG[#shiftWidthI64], "ult");
       (f2, sh_blk) = ir_create_block(f1);
       f3 = ir_emit0(f2, "brif", #i8, [in_range], sh_blk, "slow");
       f4 = ir_seal_block(ir_switch_to_block(f3, sh_blk), sh_blk);
@@ -181,7 +182,7 @@ local emit_small_int_fast_body(
       ir_emit0(f11, "jump", #i64, [int_t, res], merge_blk, "")
     },
     #shr -> {
-      (f1, in_range) = ir_emit1(f, "icmp_imm", #i8, [bp], SHIFT_WIDTH_I64, "ult");
+      (f1, in_range) = ir_emit1(f, "icmp_imm", #i8, [bp], SMALL_INT_CFG[#shiftWidthI64], "ult");
       (f2, ok_blk) = ir_create_block(f1);
       f3 = ir_emit0(f2, "brif", #i8, [in_range], ok_blk, "slow");
       f4 = ir_seal_block(ir_switch_to_block(f3, ok_blk), ok_blk);
@@ -298,7 +299,7 @@ try_emit_boxed_unary_fast(
       f7 = ir_emit0(f6, "brif", #i8, [fast_ok], fast_blk, "slow");
       f8 = ir_seal_block(ir_switch_to_block(f7, fast_blk), fast_blk);
       (f9, fast_t, fast_p) = if is_not {
-        (fa, res) = ir_emit1(f8, "bxor_imm", #i64, [pa], BOOL_FLIP_MASK, "");
+        (fa, res) = ir_emit1(f8, "bxor_imm", #i64, [pa], SMALL_INT_CFG[#boolFlipMask], "");
         (fb, bt) = ir_iconst(fa, #i64, tag_bool());
         (fb, bt, res)
       } else {
@@ -308,7 +309,11 @@ try_emit_boxed_unary_fast(
       };
       f10 = ir_emit0(f9, "jump", #i64, [fast_t, fast_p], merge_blk, "");
       f11 = ir_seal_block(ir_switch_to_block(f10, slow_blk), slow_blk);
-      (f12, op_c) = ir_iconst(f11, #i32, if is_not { OPCODE_NOT } else { OPCODE_NEG });
+      (f12, op_c) = ir_iconst(
+        f11,
+        #i32,
+        if is_not { SMALL_INT_CFG[#opcodeNot] } else { SMALL_INT_CFG[#opcodeNeg] },
+      );
       (f13, rs) = ir_emit_inst(
         f12,
         "call",
