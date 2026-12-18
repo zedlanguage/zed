@@ -1,11 +1,8 @@
 //! Lightweight immutable Scope Graph query view persisted on [`crate::ResolvedUnit`]
 //! (`R9-02c/scope-graph-resolver`, `design/02-02 §2.5`).
 //!
-//! Encodes Zed's four normative scope-graph edge labels (`P` parent, `I` import,
-//! `W` wildcard/prelude, `D` declaration) with exact specificity `D < P < I < W`:
-//! - `O(log S)` zero-allocation [`ScopeGraphView::scope_at_offset`];
-//! - `O(depth + |visible|)` [`ScopeGraphView::visible_defs_in_scope`];
-//! - `O(depth + log R)` zero-allocation [`ScopeGraphView::would_capture_rename`].
+//! Encodes `P`/`I`/`W`/`D` scope-graph edges (`D < P < I < W`): `O(log S)` offset lookup,
+//! `O(depth + |visible|)` visibility walk, and `O(depth + log R)` rename-capture checks.
 
 #![forbid(unsafe_code)]
 
@@ -213,6 +210,7 @@ pub struct ScopeGraph {
     pub(crate) refs_by_sym: FastHashMap<(Namespace, SymId), Vec<SymRefEntry>>,
     pub(crate) foreign_nodes: Vec<ForeignScopeNode>,
     pub(crate) foreign_by_def: FastHashMap<DefId, u32>,
+    pub(crate) foreign_symbol_order: Vec<u32>,
 }
 
 /// Borrowed read-only query view over a [`crate::ResolvedUnit`]'s immutable [`ScopeGraph`].
@@ -239,15 +237,30 @@ impl ScopeGraph {
         }
     }
 
-    /// Attaches read-only external `@foreign` scope nodes indexed by [`DefId`].
+    /// Attaches read-only external `@foreign` scope nodes indexed by [`DefId`]
+    /// and sorted `(library, symbol)` order for `O(log F)` zero-allocation lookup.
     pub(crate) fn attach_foreign_nodes(&mut self, nodes: Vec<ForeignScopeNode>) {
         self.foreign_by_def.clear();
+        self.foreign_symbol_order.clear();
+        self.foreign_by_def.reserve(nodes.len());
+        self.foreign_symbol_order.reserve(nodes.len());
         for (idx, node) in nodes.iter().enumerate() {
             if let Ok(slot) = u32::try_from(idx) {
                 self.foreign_by_def.insert(node.def_id, slot);
+                self.foreign_symbol_order.push(slot);
             }
         }
         self.foreign_nodes = nodes;
+        let foreign_nodes = &self.foreign_nodes;
+        self.foreign_symbol_order.sort_by(|&a, &b| {
+            let na = &foreign_nodes[a as usize].sig;
+            let nb = &foreign_nodes[b as usize].sig;
+            (na.library.as_str(), na.symbol.as_str(), a).cmp(&(
+                nb.library.as_str(),
+                nb.symbol.as_str(),
+                b,
+            ))
+        });
     }
 }
 
@@ -285,17 +298,22 @@ impl<'a> ScopeGraphView<'a> {
         &self.graph.foreign_nodes
     }
 
-    /// Looks up a read-only external `@foreign` scope node by `(library, symbol)`.
+    /// Looks up a `@foreign` scope node by `(library, symbol)` in `O(log F)` zero-alloc time.
     #[must_use]
     pub fn foreign_node_by_symbol(
         &self,
         library: &str,
         symbol: &str,
     ) -> Option<&'a ForeignScopeNode> {
-        self.graph
-            .foreign_nodes
-            .iter()
-            .find(|n| n.sig.library == library && n.sig.symbol == symbol)
+        let order = &self.graph.foreign_symbol_order;
+        let nodes = &self.graph.foreign_nodes;
+        let pos = order.partition_point(|&slot| {
+            let sig = &nodes[slot as usize].sig;
+            (sig.library.as_str(), sig.symbol.as_str()) < (library, symbol)
+        });
+        let &slot = order.get(pos)?;
+        let node = nodes.get(slot as usize)?;
+        (node.sig.library == library && node.sig.symbol == symbol).then_some(node)
     }
 
     /// Returns the lexical parent (`P` edge) of `scope`, if any.
@@ -380,6 +398,7 @@ impl<'a> ScopeGraphView<'a> {
         let mut out = Vec::new();
         let mut shadowed: FastHashSet<SymId> = FastHashSet::default();
         let mut seen_defs: FastHashSet<DefId> = FastHashSet::default();
+        let mut tier_shadow: Vec<SymId> = Vec::new();
         let mut cur = Some(scope_id);
         let mut dist = 0u32;
 
@@ -398,7 +417,7 @@ impl<'a> ScopeGraphView<'a> {
                 self.scope_kind(sid),
                 Some(ScopeKind::Unit | ScopeKind::Prelude)
             );
-            let mut tier_shadow: Vec<SymId> = Vec::new();
+            tier_shadow.clear();
             let mut prev_rank: Option<u8> = None;
             for e in &self.graph.scope_edges[start as usize..end as usize] {
                 let rank = e.edge.specificity_rank();
@@ -427,7 +446,7 @@ impl<'a> ScopeGraphView<'a> {
                     tier_shadow.push(e.name);
                 }
             }
-            shadowed.extend(tier_shadow);
+            shadowed.extend(tier_shadow.drain(..));
             cur = self.parent(sid);
             dist = dist.saturating_add(1);
         }

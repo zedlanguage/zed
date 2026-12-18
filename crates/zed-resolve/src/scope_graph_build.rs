@@ -123,7 +123,8 @@ fn populate_edges_and_indices(
     graph.unit_alias_offsets = ua_off;
     graph.unit_aliases = ua_flat.into_iter().map(|e| (e.alias, e.unit)).collect();
 
-    let mut per_scope_edges: Vec<Vec<ScopeDeclEdge>> = vec![Vec::new(); s_len];
+    graph.scope_edge_offsets = Vec::with_capacity(s_len + 1);
+    graph.scope_edges = Vec::with_capacity(defs.len().saturating_add(imp_flat.len()));
     for (sid, sc) in scopes.iter_enumerated() {
         let s_idx = sid.index();
         let direct_edge = if sc.kind == ScopeKind::Prelude {
@@ -131,7 +132,10 @@ fn populate_edges_and_indices(
         } else {
             ScopeEdgeKind::Decl
         };
-        let bucket = &mut per_scope_edges[s_idx];
+        let edge_start = graph.scope_edges.len();
+        graph
+            .scope_edge_offsets
+            .push(u32::try_from(edge_start).unwrap_or(u32::MAX));
         for &def_id in &sc.defs {
             let Some(info) = defs.get(def_id) else {
                 continue;
@@ -142,7 +146,7 @@ fn populate_edges_and_indices(
                     .insert((owner, info.name), (def_id, info.span));
                 continue;
             }
-            bucket.push(ScopeDeclEdge {
+            graph.scope_edges.push(ScopeDeclEdge {
                 name: info.name,
                 namespace: def_namespace(info.kind),
                 edge: direct_edge,
@@ -152,85 +156,85 @@ fn populate_edges_and_indices(
         let istart = imp_off[s_idx] as usize;
         let iend = imp_off[s_idx + 1] as usize;
         for imp in &imp_flat[istart..iend] {
-            bucket.push(ScopeDeclEdge {
+            graph.scope_edges.push(ScopeDeclEdge {
                 name: imp.name,
                 namespace: imp.namespace,
                 edge: imp.edge,
                 def_id: imp.def_id,
             });
         }
-    }
-
-    build_csr_and_binding_maps(graph, defs, dfs_order, per_scope_edges);
-    populate_ref_indices(graph, defs, dfs_order, ref_records);
-}
-
-fn build_csr_and_binding_maps(
-    graph: &mut ScopeGraph,
-    defs: &Arena<DefId, DefInfo>,
-    dfs_order: &[ScopeId],
-    per_scope_edges: Vec<Vec<ScopeDeclEdge>>,
-) {
-    let s_len = per_scope_edges.len();
-    graph.scope_edge_offsets = Vec::with_capacity(s_len + 1);
-    let total: usize = per_scope_edges.iter().map(Vec::len).sum();
-    graph.scope_edges = Vec::with_capacity(total);
-    for mut edges in per_scope_edges {
-        edges.sort_by_key(|e| e.edge.specificity_rank());
-        graph
-            .scope_edge_offsets
-            .push(u32::try_from(graph.scope_edges.len()).unwrap_or(u32::MAX));
-        graph.scope_edges.extend_from_slice(&edges);
+        if istart < iend {
+            let slice = &mut graph.scope_edges[edge_start..];
+            if !slice.is_sorted_by_key(|e| e.edge.specificity_rank()) {
+                slice.sort_by_key(|e| e.edge.specificity_rank());
+            }
+        }
     }
     graph
         .scope_edge_offsets
         .push(u32::try_from(graph.scope_edges.len()).unwrap_or(u32::MAX));
 
-    let mut grouped: FastHashMap<(Namespace, SymId), (ScopeEdgeKind, Vec<DefId>)> =
-        FastHashMap::default();
+    build_binding_maps(graph, defs, dfs_order);
+    populate_ref_indices(graph, defs, dfs_order, ref_records);
+}
+
+type BindingGroup = (ScopeEdgeKind, DefId, Option<Vec<DefId>>);
+
+fn build_binding_maps(graph: &mut ScopeGraph, defs: &Arena<DefId, DefInfo>, dfs_order: &[ScopeId]) {
+    let total_edges = graph.scope_edges.len();
+    graph.binding_defs.reserve(total_edges);
+    graph.scope_bindings.reserve(total_edges);
+    let mut grouped: FastHashMap<(Namespace, SymId), BindingGroup> = FastHashMap::default();
     let mut group_order: Vec<(Namespace, SymId)> = Vec::new();
     let mut seen_defs: FastHashSet<(Namespace, SymId, DefId)> = FastHashSet::default();
     for &sid in dfs_order {
         let s_idx = sid.index();
         let s_tin = graph.tin[s_idx];
+        let start = graph.scope_edge_offsets[s_idx] as usize;
+        let end = graph.scope_edge_offsets[s_idx + 1] as usize;
+        if start == end {
+            continue;
+        }
         grouped.clear();
         group_order.clear();
         seen_defs.clear();
-        let start = graph.scope_edge_offsets[s_idx] as usize;
-        let end = graph.scope_edge_offsets[s_idx + 1] as usize;
         for e in &graph.scope_edges[start..end] {
             let key = (e.namespace, e.name);
-            let entry = grouped.entry(key).or_insert_with(|| {
+            if let Some(entry) = grouped.get_mut(&key) {
+                let overloadable = defs
+                    .get(e.def_id)
+                    .is_some_and(|info| info.kind.is_overloadable());
+                if e.edge.specificity_rank() > entry.0.specificity_rank() && !overloadable {
+                    continue;
+                }
+                if seen_defs.insert((e.namespace, e.name, e.def_id)) {
+                    entry.2.get_or_insert_with(Vec::new).push(e.def_id);
+                }
+            } else {
                 group_order.push(key);
-                (e.edge, Vec::new())
-            });
-            let overloadable = defs
-                .get(e.def_id)
-                .is_some_and(|info| info.kind.is_overloadable());
-            if e.edge.specificity_rank() > entry.0.specificity_rank() && !overloadable {
-                continue;
-            }
-            if seen_defs.insert((e.namespace, e.name, e.def_id)) {
-                entry.1.push(e.def_id);
+                seen_defs.insert((e.namespace, e.name, e.def_id));
+                grouped.insert(key, (e.edge, e.def_id, None));
             }
         }
         for key in group_order.drain(..) {
-            let Some((edge, def_list)) = grouped.remove(&key) else {
+            let Some((edge, first_def, extra)) = grouped.remove(&key) else {
                 continue;
             };
             let (ns, name) = key;
             let defs_start = u32::try_from(graph.binding_defs.len()).unwrap_or(u32::MAX);
-            let defs_len = u32::try_from(def_list.len()).unwrap_or(u32::MAX);
-            if let Some(&first_def) = def_list.first()
-                && defs.get(first_def).is_some()
-            {
+            let extra_len = extra.as_ref().map_or(0, Vec::len);
+            let defs_len = u32::try_from(1usize.saturating_add(extra_len)).unwrap_or(u32::MAX);
+            if defs.get(first_def).is_some() {
                 graph
                     .bindings_by_sym
                     .entry((ns, name))
                     .or_default()
                     .push((s_tin, sid, first_def));
             }
-            graph.binding_defs.extend(def_list);
+            graph.binding_defs.push(first_def);
+            if let Some(rest) = extra {
+                graph.binding_defs.extend(rest);
+            }
             graph.scope_bindings.insert(
                 (sid, ns, name),
                 ScopeBindingSlot {

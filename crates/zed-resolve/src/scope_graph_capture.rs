@@ -439,7 +439,7 @@ mod tests {
         assert!(view.would_capture_rename(root, d_a, SymId(2)).is_none());
         assert!(view.would_capture_rename(root, d_a, SymId(3)).is_none());
         assert!(view.would_capture_rename(root, d_b, SymId(1)).is_none());
-        // Sibling scope `s2` checking `d_loc` in `s1` hits non-descendant break & `inner_tin > def_tout` break.
+        // Sibling scope `s2` checking `d_loc` in `s1` hits non-descendant & `inner_tin > def_tout`.
         assert!(view.would_capture_rename(s2, d_loc, SymId(3)).is_none());
         assert!(view.would_capture_rename(s1, d_loc, SymId(4)).is_none());
         assert!(view.would_capture_rename(s1, d_loc, SymId(99)).is_none());

@@ -45,7 +45,8 @@ pub enum CapabilityParseError {
     },
     /// Token did not match a valid Zed identifier or parameterized capability form.
     #[error(
-        "invalid capability `{0}`; expected `stdio`, `fs`, `clock`, or `foreign(lib)` / `store(backend)` / `port(Kind)`"
+        "invalid capability `{0}`; expected `stdio`, `fs`, `clock`, or \
+         `foreign(lib)` / `store(backend)` / `port(Kind)`"
     )]
     Invalid(String),
 }

@@ -15,10 +15,19 @@ use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{AstArena, Decl, DeclId};
 
-use crate::export_hash::{ExportSummary, collect_unit_hash_context, compute_export_summaries};
+use crate::export_hash::{
+    ExportSummary, UnitHashContext, collect_unit_hash_context, compute_export_summaries_with_ctx,
+};
 use crate::export_hash_local::{decl_bound_syms, strip_annots};
-use crate::export_hash_refs::{RefCollectEnv, collect_decl_referenced_syms};
+use crate::export_hash_refs::{RefCollectEnv, RefWork, collect_decl_referenced_syms};
+use crate::export_hash_ty::AlphaScope;
 use crate::model::Namespace;
+
+/// Precomputed BLAKE3 digest of `Domain::Module` + tag `0xF0` + `"zed.export.absent.v1"`.
+const ABSENT_FINGERPRINT_DIGEST: Digest = Digest::from_bytes([
+    54, 179, 119, 109, 205, 131, 118, 92, 61, 170, 59, 155, 53, 75, 39, 51, 208, 103, 59, 12, 200,
+    129, 169, 225, 37, 110, 17, 53, 102, 47, 95, 39,
+]);
 
 /// Alpha-normalized BLAKE3 fingerprint for one `(symbol_name, Namespace)` export
 /// slot in a compilation unit (capturing presence, absence, and full overload set).
@@ -27,15 +36,14 @@ pub struct DefFingerprint(pub Digest);
 
 impl DefFingerprint {
     /// Canonical domain-separated sentinel denoting an absent (or `local`-only) export.
+    #[inline]
     #[must_use]
-    pub fn absent() -> Self {
-        let mut h = Hasher::new(Domain::Module);
-        h.write_tag(0xF0);
-        h.write_str("zed.export.absent.v1");
-        Self(h.finish())
+    pub const fn absent() -> Self {
+        Self(ABSENT_FINGERPRINT_DIGEST)
     }
 
     /// Returns `true` when this fingerprint equals [`Self::absent`].
+    #[inline]
     #[must_use]
     pub fn is_absent(self) -> bool {
         self == Self::absent()
@@ -107,6 +115,13 @@ impl UnitExportFingerprints {
         }
         let mut out = Self::default();
         out.sorted_keys.reserve(grouped.len());
+        let mut ns_counts = [0usize; 3];
+        for &(_, ns) in grouped.keys() {
+            ns_counts[ns_index(ns)] += 1;
+        }
+        for (slot, count) in out.by_ns.iter_mut().zip(ns_counts) {
+            slot.reserve(count);
+        }
         for ((name, ns), mut parts) in grouped {
             parts.sort_unstable();
             let fp = hash_export_slot(ns, &parts);
@@ -320,10 +335,12 @@ pub fn compute_closed_export_summaries(
     top_decls: &[DeclId],
     interner: &StringInterner,
 ) -> Vec<ExportSummary> {
-    let mut summaries = compute_export_summaries(arena, top_decls, interner);
-    let (node_of, names, graph) = unit_ref_graph(arena, top_decls, interner);
+    let uctx = collect_unit_hash_context(arena, top_decls);
+    let mut summaries = compute_export_summaries_with_ctx(arena, top_decls, interner, &uctx);
+    let (node_of, names, graph) = unit_ref_graph(arena, top_decls, interner, &uctx);
     let scc = tarjan_scc(&graph);
-    let mut own: BTreeMap<&str, Vec<(&'static str, Digest)>> = BTreeMap::new();
+    let mut own: FastHashMap<&str, Vec<(&'static str, Digest)>> = FastHashMap::default();
+    own.reserve(summaries.len());
     for item in &summaries {
         own.entry(item.name.as_str())
             .or_default()
@@ -331,9 +348,11 @@ pub fn compute_closed_export_summaries(
     }
     // Components come callee-first, so every successor digest is already known.
     let mut comp_digest: Vec<Digest> = Vec::with_capacity(scc.components.len());
+    let mut members: Vec<(&str, &'static str, Digest)> = Vec::new();
+    let mut succs: Vec<Digest> = Vec::new();
     for (ci, comp) in scc.components.iter().enumerate() {
-        let mut members = Vec::new();
-        let mut succs = Vec::new();
+        members.clear();
+        succs.clear();
         for &u in comp {
             let name = names
                 .get(u.index())
@@ -345,7 +364,7 @@ pub fn compute_closed_export_summaries(
             succs.extend(
                 comps
                     .filter(|&cv| cv != ci)
-                    .filter_map(|cv| comp_digest.get(cv)),
+                    .filter_map(|cv| comp_digest.get(cv).copied()),
             );
         }
         members.sort_unstable();
@@ -354,14 +373,14 @@ pub fn compute_closed_export_summaries(
         let mut h = Hasher::new(Domain::Module);
         h.write_tag(0xF4);
         h.write_u64(u64::try_from(members.len()).unwrap_or(u64::MAX));
-        for (name, kind, digest) in members {
+        for &(name, kind, digest) in &members {
             h.write_str(name);
             h.write_str(kind);
             h.write_digest(digest);
         }
         h.write_tag(0xF5);
         h.write_u64(u64::try_from(succs.len()).unwrap_or(u64::MAX));
-        for &digest in succs {
+        for &digest in &succs {
             h.write_digest(digest);
         }
         comp_digest.push(h.finish());
@@ -387,10 +406,11 @@ fn unit_ref_graph(
     arena: &AstArena,
     top_decls: &[DeclId],
     interner: &StringInterner,
+    uctx: &UnitHashContext,
 ) -> (FastHashMap<SymId, usize>, Vec<SymId>, DiGraph) {
-    let uctx = collect_unit_hash_context(arena, top_decls);
     let mut node_of: FastHashMap<SymId, usize> = FastHashMap::default();
-    let mut names = Vec::new();
+    node_of.reserve(top_decls.len());
+    let mut names = Vec::with_capacity(top_decls.len());
     for &raw in top_decls {
         for (sym, _) in decl_bound_syms(arena, strip_annots(arena, raw)) {
             node_of.entry(sym).or_insert_with(|| {
@@ -408,9 +428,11 @@ fn unit_ref_graph(
     let node = |i: usize| NodeId(u32::try_from(i).unwrap_or(u32::MAX));
     let mut builder = DiGraphBuilder::with_nodes(names.len());
     let mut refs = Vec::new();
+    let mut ref_alpha = AlphaScope::new();
+    let mut ref_work: Vec<RefWork> = Vec::new();
     for &raw in top_decls {
         refs.clear();
-        collect_decl_referenced_syms(arena, raw, &env, &mut refs);
+        collect_decl_referenced_syms(arena, raw, &env, &mut ref_alpha, &mut ref_work, &mut refs);
         for (sym, _) in decl_bound_syms(arena, strip_annots(arena, raw)) {
             let Some(&u) = node_of.get(&sym) else {
                 continue;

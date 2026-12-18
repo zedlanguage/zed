@@ -1,15 +1,36 @@
 //! Unit import context and canonical symbol/path hashing for [`crate::export_hash`].
 
-use std::collections::BTreeMap;
-
-use zed_hash::{FastHashSet, Hasher};
+use zed_hash::{FastHashMap, FastHashSet, Hasher};
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{AstArena, Decl, DeclId, ImportKind};
 
-use crate::export_hash::{LocalHashEnv, UnitHashContext};
+use crate::export_hash::{HashWork, LocalHashEnv, UnitHashContext};
 use crate::export_hash_expr::has_local_binding;
 use crate::export_hash_local::{decl_bound_syms, is_local_decl, strip_annots};
 use crate::export_hash_ty::AlphaScope;
+
+/// Reusable scratch buffers for [`crate::export_hash::hash_decl_alpha_with_scratch`].
+pub(crate) struct AlphaHashScratch {
+    pub(crate) alpha: AlphaScope,
+    pub(crate) ty_alpha: AlphaScope,
+    pub(crate) work: Vec<HashWork>,
+}
+
+impl AlphaHashScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            alpha: AlphaScope::new(),
+            ty_alpha: AlphaScope::new(),
+            work: Vec::new(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.alpha.reset();
+        self.ty_alpha.reset();
+        self.work.clear();
+    }
+}
 
 pub(crate) fn hash_sym_slice(syms: &[SymId], interner: &StringInterner, h: &mut Hasher) {
     h.write_u64(u64::try_from(syms.len()).unwrap_or(u64::MAX));
@@ -20,7 +41,8 @@ pub(crate) fn hash_sym_slice(syms: &[SymId], interner: &StringInterner, h: &mut 
 
 /// Collects unit aliases, selective imports, and non-local top-level bindings.
 pub(crate) fn collect_unit_hash_context(arena: &AstArena, top_decls: &[DeclId]) -> UnitHashContext {
-    let (mut unit_aliases, mut selective_imports) = (BTreeMap::new(), BTreeMap::new());
+    let mut unit_aliases = FastHashMap::default();
+    let mut selective_imports = FastHashMap::default();
     let mut top_non_local = FastHashSet::default();
     for &raw_id in top_decls {
         let inner = strip_annots(arena, raw_id);
@@ -108,12 +130,15 @@ pub(crate) fn hash_type_path(
             })
             .and_then(|hd| local_env.unit_aliases.get(hd));
         if let Some(up) = expanded {
-            let full: Vec<_> = up
-                .iter()
-                .copied()
-                .chain(path[1..].iter().copied())
-                .collect();
-            hash_sym_slice(&full, interner, h);
+            let rest = &path[1..];
+            let total = up.len().saturating_add(rest.len());
+            h.write_u64(u64::try_from(total).unwrap_or(u64::MAX));
+            for &s in up {
+                h.write_str(interner.resolve_or_empty(s));
+            }
+            for &s in rest {
+                h.write_str(interner.resolve_or_empty(s));
+            }
         } else {
             hash_sym_slice(path, interner, h);
         }

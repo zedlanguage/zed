@@ -1,7 +1,5 @@
 //! Scope-aware iterative AST symbol reference collector for local-helper SCCs.
 
-use std::collections::BTreeMap;
-
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_syntax::ast::{
@@ -18,7 +16,7 @@ use crate::export_hash_ty::AlphaScope;
 /// Read-only unit context used to distinguish unshadowed unit qualifiers from
 /// shadowed local/parameter/top-level receivers during reference collection.
 pub(crate) struct RefCollectEnv<'a> {
-    pub(crate) unit_aliases: &'a BTreeMap<SymId, Vec<SymId>>,
+    pub(crate) unit_aliases: &'a FastHashMap<SymId, Vec<SymId>>,
     pub(crate) top_non_local: &'a FastHashSet<SymId>,
     pub(crate) local_syms: &'a FastHashMap<SymId, usize>,
     pub(crate) utf8_string_sym: Option<SymId>,
@@ -41,10 +39,13 @@ pub(crate) fn collect_decl_referenced_syms(
     arena: &AstArena,
     root: DeclId,
     env: &RefCollectEnv<'_>,
+    alpha: &mut AlphaScope,
+    work: &mut Vec<RefWork>,
     out: &mut Vec<SymId>,
 ) {
-    let mut alpha = AlphaScope::new();
-    let mut work = vec![RefWork::Decl(root)];
+    alpha.reset();
+    work.clear();
+    work.push(RefWork::Decl(root));
     let mut is_root = true;
 
     while let Some(item) = work.pop() {
@@ -58,23 +59,23 @@ pub(crate) fn collect_decl_referenced_syms(
                 if !is_annot {
                     is_root = false;
                 }
-                step_ref_decl(arena, id, bind_nested, &mut alpha, out, &mut work);
+                step_ref_decl(arena, id, bind_nested, alpha, out, work);
             }
-            RefWork::Stmt(id) => step_ref_stmt(arena, id, &alpha, out, &mut work),
+            RefWork::Stmt(id) => step_ref_stmt(arena, id, alpha, out, work),
             RefWork::Expr(id) => {
                 if let Some(e) = arena.expr(id) {
-                    push_ref_expr(arena, e, &alpha, env, out, &mut work);
+                    push_ref_expr(arena, e, alpha, env, out, work);
                 }
             }
             RefWork::Type(id) => {
                 if let Some(t) = arena.ty(id) {
-                    push_ref_type_side_tables(arena, id, &alpha, out, &mut work);
-                    push_ref_type(t, out, &mut work);
+                    push_ref_type_side_tables(arena, id, alpha, out, work);
+                    push_ref_type(t, out, work);
                 }
             }
             RefWork::Pat(id) => {
                 if let Some(p) = arena.pat(id) {
-                    push_ref_pat(p, &mut alpha, out, &mut work);
+                    push_ref_pat(p, alpha, out, work);
                 }
             }
         }

@@ -65,6 +65,16 @@ impl AlphaScope {
             .get(&sym)
             .and_then(|stack| stack.last().copied())
     }
+
+    pub(crate) fn reset(&mut self) {
+        while let Some(sym) = self.trail.pop() {
+            if let Some(stack) = self.bindings.get_mut(&sym) {
+                let _ = stack.pop();
+            }
+        }
+        self.scope_marks.truncate(1);
+        self.next_slot = 0;
+    }
 }
 
 pub(crate) fn hash_annots(

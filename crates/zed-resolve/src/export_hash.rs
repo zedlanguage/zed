@@ -6,14 +6,12 @@
 //! multi-parameter positional parameter names leave the digest invariant while
 //! any interface or semantic body change produces a distinct digest.
 
-use std::collections::BTreeMap;
-
-use zed_hash::{Digest, Domain, FastHashSet, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, Param, PatId, StmtId, TypeId};
 
 pub(crate) use crate::export_hash_ctx::{
-    collect_unit_hash_context, hash_local_ref, hash_sym_slice, hash_type_path,
+    AlphaHashScratch, collect_unit_hash_context, hash_local_ref, hash_sym_slice, hash_type_path,
 };
 pub use crate::export_hash_symbol::diff_export_summaries;
 
@@ -43,18 +41,18 @@ pub struct ExportSummary {
 
 /// Top-level import and binding context for canonical export hashing.
 pub(crate) struct UnitHashContext {
-    pub(crate) unit_aliases: BTreeMap<SymId, Vec<SymId>>,
-    pub(crate) selective_imports: BTreeMap<SymId, Vec<SymId>>,
+    pub(crate) unit_aliases: FastHashMap<SymId, Vec<SymId>>,
+    pub(crate) selective_imports: FastHashMap<SymId, Vec<SymId>>,
     pub(crate) top_non_local: FastHashSet<SymId>,
 }
 
 /// Resolution table for local top-level helpers, unit qualifiers, and active SCC slots.
 pub(crate) struct LocalHashEnv<'a> {
-    pub(crate) resolved: &'a BTreeMap<SymId, Digest>,
+    pub(crate) resolved: &'a FastHashMap<SymId, Digest>,
     pub(crate) self_sym: Option<SymId>,
-    pub(crate) scc_slots: &'a BTreeMap<SymId, u32>,
-    pub(crate) unit_aliases: &'a BTreeMap<SymId, Vec<SymId>>,
-    pub(crate) selective_imports: &'a BTreeMap<SymId, Vec<SymId>>,
+    pub(crate) scc_slots: &'a FastHashMap<SymId, u32>,
+    pub(crate) unit_aliases: &'a FastHashMap<SymId, Vec<SymId>>,
+    pub(crate) selective_imports: &'a FastHashMap<SymId, Vec<SymId>>,
     pub(crate) top_non_local: &'a FastHashSet<SymId>,
 }
 
@@ -86,8 +84,18 @@ pub fn compute_export_summaries(
     interner: &StringInterner,
 ) -> Vec<ExportSummary> {
     let uctx = collect_unit_hash_context(arena, top_decls);
-    let local_hashes = compute_local_helper_hashes(arena, top_decls, interner, &uctx);
-    let empty_scc = BTreeMap::new();
+    compute_export_summaries_with_ctx(arena, top_decls, interner, &uctx)
+}
+
+pub(crate) fn compute_export_summaries_with_ctx(
+    arena: &AstArena,
+    top_decls: &[DeclId],
+    interner: &StringInterner,
+    uctx: &UnitHashContext,
+) -> Vec<ExportSummary> {
+    let mut scratch = AlphaHashScratch::new();
+    let local_hashes = compute_local_helper_hashes(arena, top_decls, interner, uctx, &mut scratch);
+    let empty_scc = FastHashMap::default();
     let env = LocalHashEnv {
         resolved: &local_hashes,
         self_sym: None,
@@ -97,7 +105,7 @@ pub fn compute_export_summaries(
         top_non_local: &uctx.top_non_local,
     };
 
-    let mut summaries = Vec::new();
+    let mut summaries = Vec::with_capacity(top_decls.len());
     for &raw_id in top_decls {
         let inner = strip_annots(arena, raw_id);
         if is_local_decl(arena, inner) || is_non_export_decl(arena, inner) {
@@ -110,7 +118,8 @@ pub fn compute_export_summaries(
         if bound.is_empty() {
             continue;
         }
-        let base_digest = hash_decl_alpha(arena, raw_id, interner, &env, true);
+        let base_digest =
+            hash_decl_alpha_with_scratch(arena, raw_id, interner, &env, true, &mut scratch);
         let multi = bound.len() > 1;
         for (sym, target_idx) in bound {
             let digest = if multi {
@@ -147,17 +156,20 @@ pub(crate) enum HashWork {
     PopTypeScope,
 }
 
-pub(crate) fn hash_decl_alpha(
+pub(crate) fn hash_decl_alpha_with_scratch(
     arena: &AstArena,
     root: DeclId,
     interner: &StringInterner,
     local_env: &LocalHashEnv<'_>,
     include_decl_name: bool,
+    scratch: &mut AlphaHashScratch,
 ) -> Digest {
+    scratch.reset();
+    let alpha = &mut scratch.alpha;
+    let ty_alpha = &mut scratch.ty_alpha;
+    let work = &mut scratch.work;
+    work.push(HashWork::Decl(root));
     let mut h = Hasher::new(Domain::Ast);
-    let mut alpha = AlphaScope::new();
-    let mut ty_alpha = AlphaScope::new();
-    let mut work = vec![HashWork::Decl(root)];
     let mut is_root = true;
 
     while let Some(item) = work.pop() {
@@ -177,7 +189,7 @@ pub(crate) fn hash_decl_alpha(
                     h.write_u32(slot);
                 }
             }
-            HashWork::NameRef(sym) => hash_ident_ref(sym, interner, local_env, &alpha, &mut h),
+            HashWork::NameRef(sym) => hash_ident_ref(sym, interner, local_env, alpha, &mut h),
             HashWork::PushScope => alpha.push_scope(),
             HashWork::PopScope => alpha.pop_scope(),
             HashWork::PopTypeScope => ty_alpha.pop_scope(),
@@ -188,30 +200,21 @@ pub(crate) fn hash_decl_alpha(
                     is_root = false;
                 }
                 hash_step_decl(
-                    arena,
-                    id,
-                    interner,
-                    local_env,
-                    keep,
-                    bind,
-                    &mut h,
-                    &mut alpha,
-                    &mut ty_alpha,
-                    &mut work,
+                    arena, id, interner, local_env, keep, bind, &mut h, alpha, ty_alpha, work,
                 );
             }
             HashWork::Stmt(id) => {
-                hash_step_stmt(arena, id, interner, local_env, &mut h, &alpha, &mut work);
+                hash_step_stmt(arena, id, interner, local_env, &mut h, alpha, work);
             }
             HashWork::Expr(id) => {
-                hash_step_expr(arena, id, interner, local_env, &mut h, &alpha, &mut work);
+                hash_step_expr(arena, id, interner, local_env, &mut h, alpha, work);
             }
             HashWork::Type(id) => {
-                hash_step_type(arena, id, interner, local_env, &ty_alpha, &mut h, &mut work);
+                hash_step_type(arena, id, interner, local_env, ty_alpha, &mut h, work);
             }
             HashWork::Pat(id) => {
                 hash_step_pat(
-                    arena, id, interner, local_env, &ty_alpha, &mut h, &mut alpha, &mut work,
+                    arena, id, interner, local_env, ty_alpha, &mut h, alpha, work,
                 );
             }
         }

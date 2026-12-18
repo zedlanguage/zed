@@ -1,11 +1,10 @@
-//! Outgoing `(target_unit, symbol_name, Namespace) -> DefFingerprint` query
-//! extraction from [`crate::ResolvedUnit`] and [`AstArena`] (`R9-02c/scope-graph-resolver`).
+//! Outgoing `(target_unit, symbol_name, Namespace) -> DefFingerprint` query extraction.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{
     AstArena, Decl, DeclId, Expr, ExprId, InterfaceMember, Pat, PatId, Stmt, StmtId, StructField,
@@ -20,6 +19,8 @@ use crate::lookup::ResolvedUnit;
 use crate::model::{DefId, DefKind, Namespace, Resolution, UnitId};
 use crate::units::ImportTarget;
 
+type BorrowedKey<'a> = (&'a str, &'a str, Namespace);
+
 struct QueryCtx<'a> {
     arena: &'a AstArena,
     resolved: &'a ResolvedUnit,
@@ -29,8 +30,8 @@ struct QueryCtx<'a> {
     wildcard_units: &'a [String],
 }
 
-/// Extracts exact resolved outgoing `(target_unit, symbol_name, Namespace) -> DefFingerprint`
-/// queries from a resolved unit in strictly `O((E + T + P + Q) log Q)` time.
+/// Extracts outgoing `(target_unit, symbol_name, Namespace) -> DefFingerprint` queries in
+/// `O(E + T + P + Q log Q)` time without per-occurrence `String` allocation.
 #[must_use]
 pub fn extract_unit_symbol_queries<'a>(
     arena: &AstArena,
@@ -41,18 +42,24 @@ pub fn extract_unit_symbol_queries<'a>(
     wildcard_units: &[String],
     lookup_unit: impl Fn(&str) -> Option<&'a UnitExportFingerprints>,
 ) -> UnitSymbolQueries {
-    let mut keys: BTreeSet<SymbolQueryKey> = BTreeSet::new();
-    let mut alias_to_unit: FastHashMap<SymId, Vec<String>> = FastHashMap::default();
-    let mut whole_unit_targets: BTreeSet<String> = BTreeSet::new();
-
+    let (mut owned_units, mut selective_pairs) = (Vec::new(), Vec::new());
+    let (mut alias_to_unit, mut whole_unit_targets) = (FastHashMap::default(), BTreeSet::new());
     collect_import_queries(
         arena,
         top_decls,
         interner,
         &mut alias_to_unit,
         &mut whole_unit_targets,
-        &mut keys,
+        &mut owned_units,
+        &mut selective_pairs,
     );
+    let mut keys: FastHashSet<BorrowedKey<'_>> = FastHashSet::default();
+    for &(unit_idx, orig) in &selective_pairs {
+        let dotted = owned_units[unit_idx].as_str();
+        let sym_str = interner.resolve_or_empty(orig);
+        push_key(&mut keys, dotted, sym_str, Namespace::Value);
+        push_key(&mut keys, dotted, sym_str, Namespace::Type);
+    }
     collect_resolved_def_queries(resolved, interner, unit_names, &mut keys);
     let qctx = QueryCtx {
         arena,
@@ -66,12 +73,17 @@ pub fn extract_unit_symbol_queries<'a>(
     collect_type_pat_stmt_queries(&qctx, &mut keys);
 
     let absent = DefFingerprint::absent();
-    let entries = keys
+    let mut sorted_keys: Vec<BorrowedKey<'_>> = keys.into_iter().collect();
+    sorted_keys.sort_unstable();
+    let entries = sorted_keys
         .into_iter()
-        .map(|key| {
-            let fingerprint = lookup_unit(&key.target_unit)
-                .map_or(absent, |fp| fp.fingerprint(&key.symbol_name, key.namespace));
-            SymbolQueryEntry { key, fingerprint }
+        .map(|(u, sym, namespace)| SymbolQueryEntry {
+            fingerprint: lookup_unit(u).map_or(absent, |fp| fp.fingerprint(sym, namespace)),
+            key: SymbolQueryKey {
+                target_unit: u.to_owned(),
+                symbol_name: sym.to_owned(),
+                namespace,
+            },
         })
         .collect();
     UnitSymbolQueries::from_entries(entries)
@@ -83,7 +95,8 @@ fn collect_import_queries(
     interner: &StringInterner,
     alias_to_unit: &mut FastHashMap<SymId, Vec<String>>,
     whole_unit_targets: &mut BTreeSet<String>,
-    keys: &mut BTreeSet<SymbolQueryKey>,
+    owned_units: &mut Vec<String>,
+    selective_pairs: &mut Vec<(usize, SymId)>,
 ) {
     for spec in extract_all_imports_from_ast(arena, top_decls) {
         let dotted = format_dotted(interner, &spec.path);
@@ -98,21 +111,21 @@ fn collect_import_queries(
                 }
             }
             ImportTarget::Selective(items) => {
+                let unit_idx = owned_units.len();
+                owned_units.push(dotted);
                 for item in items {
-                    let sym_str = interner.resolve_or_empty(item.original).to_owned();
-                    push_key(keys, &dotted, &sym_str, Namespace::Value);
-                    push_key(keys, &dotted, &sym_str, Namespace::Type);
+                    selective_pairs.push((unit_idx, item.original));
                 }
             }
         }
     }
 }
 
-fn collect_resolved_def_queries(
+fn collect_resolved_def_queries<'a>(
     resolved: &ResolvedUnit,
-    interner: &StringInterner,
-    unit_names: &FastHashMap<UnitId, String>,
-    keys: &mut BTreeSet<SymbolQueryKey>,
+    interner: &'a StringInterner,
+    unit_names: &'a FastHashMap<UnitId, String>,
+    keys: &mut FastHashSet<BorrowedKey<'a>>,
 ) {
     let mut record_def = |def_id: DefId, fallback_ns: Namespace| {
         let Some(info) = resolved.def(def_id) else {
@@ -155,10 +168,10 @@ fn collect_resolved_def_queries(
     }
 }
 
-fn collect_ast_expr_queries(
-    q: &QueryCtx<'_>,
-    whole_unit_targets: &BTreeSet<String>,
-    keys: &mut BTreeSet<SymbolQueryKey>,
+fn collect_ast_expr_queries<'a>(
+    q: &QueryCtx<'a>,
+    whole_unit_targets: &'a BTreeSet<String>,
+    keys: &mut FastHashSet<BorrowedKey<'a>>,
 ) {
     let mut ufcs_targets: Vec<&str> = whole_unit_targets.iter().map(String::as_str).collect();
     for w in q.wildcard_units {
@@ -222,12 +235,12 @@ fn collect_ast_expr_queries(
     }
 }
 
-fn record_member_access_query(
-    q: &QueryCtx<'_>,
-    ufcs_targets: &[&str],
+fn record_member_access_query<'a>(
+    q: &QueryCtx<'a>,
+    ufcs_targets: &[&'a str],
     receiver: ExprId,
     field: SymId,
-    keys: &mut BTreeSet<SymbolQueryKey>,
+    keys: &mut FastHashSet<BorrowedKey<'a>>,
 ) {
     let member = q.interner.resolve_or_empty(field);
     if let Some(Resolution::UnitQual(uid)) = q.resolved.expr_resolution(receiver) {
@@ -245,11 +258,11 @@ fn record_member_access_query(
     }
 }
 
-fn record_punned_call_args(
-    q: &QueryCtx<'_>,
+fn record_punned_call_args<'a>(
+    q: &QueryCtx<'a>,
     eid: ExprId,
     args: &[zed_syntax::ast::CallArg],
-    keys: &mut BTreeSet<SymbolQueryKey>,
+    keys: &mut FastHashSet<BorrowedKey<'a>>,
 ) {
     if q.wildcard_units.is_empty() {
         return;
@@ -268,7 +281,7 @@ fn record_punned_call_args(
     }
 }
 
-fn collect_type_pat_stmt_queries(q: &QueryCtx<'_>, keys: &mut BTreeSet<SymbolQueryKey>) {
+fn collect_type_pat_stmt_queries<'a>(q: &QueryCtx<'a>, keys: &mut FastHashSet<BorrowedKey<'a>>) {
     for raw in 0..q.arena.type_count() {
         let tid = TypeId(u32::try_from(raw).unwrap_or(u32::MAX));
         if let Some(Type::Name(path) | Type::Apply { path, .. }) = q.arena.ty(tid) {
@@ -297,7 +310,7 @@ fn collect_type_pat_stmt_queries(q: &QueryCtx<'_>, keys: &mut BTreeSet<SymbolQue
     collect_decl_queries(q, keys);
 }
 
-fn collect_decl_queries(q: &QueryCtx<'_>, keys: &mut BTreeSet<SymbolQueryKey>) {
+fn collect_decl_queries<'a>(q: &QueryCtx<'a>, keys: &mut FastHashSet<BorrowedKey<'a>>) {
     for raw in 0..q.arena.decl_count() {
         let did = DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
         match q.arena.decl(did) {
@@ -326,7 +339,11 @@ fn collect_decl_queries(q: &QueryCtx<'_>, keys: &mut BTreeSet<SymbolQueryKey>) {
     }
 }
 
-fn record_push_target_query(q: &QueryCtx<'_>, path: &[SymId], keys: &mut BTreeSet<SymbolQueryKey>) {
+fn record_push_target_query<'a>(
+    q: &QueryCtx<'a>,
+    path: &[SymId],
+    keys: &mut FastHashSet<BorrowedKey<'a>>,
+) {
     if let [alias, member] = path
         && let Some(targets) = q.alias_to_unit.get(alias)
     {
@@ -341,10 +358,10 @@ fn record_push_target_query(q: &QueryCtx<'_>, path: &[SymId], keys: &mut BTreeSe
     }
 }
 
-fn push_wildcard_keys(
-    keys: &mut BTreeSet<SymbolQueryKey>,
-    wildcard_units: &[String],
-    sym: &str,
+fn push_wildcard_keys<'a>(
+    keys: &mut FastHashSet<BorrowedKey<'a>>,
+    wildcard_units: &'a [String],
+    sym: &'a str,
     ns: Namespace,
 ) {
     for w in wildcard_units {
@@ -352,11 +369,11 @@ fn push_wildcard_keys(
     }
 }
 
-fn record_path_type_query(
-    q: &QueryCtx<'_>,
+fn record_path_type_query<'a>(
+    q: &QueryCtx<'a>,
     path: &[SymId],
     res: Option<&Resolution>,
-    keys: &mut BTreeSet<SymbolQueryKey>,
+    keys: &mut FastHashSet<BorrowedKey<'a>>,
 ) {
     match path {
         [alias, member] => {
@@ -381,12 +398,14 @@ fn record_path_type_query(
     }
 }
 
-fn push_key(keys: &mut BTreeSet<SymbolQueryKey>, unit: &str, sym: &str, ns: Namespace) {
-    keys.insert(SymbolQueryKey {
-        target_unit: unit.to_owned(),
-        symbol_name: sym.to_owned(),
-        namespace: ns,
-    });
+#[inline]
+fn push_key<'a>(
+    keys: &mut FastHashSet<BorrowedKey<'a>>,
+    unit: &'a str,
+    sym: &'a str,
+    ns: Namespace,
+) {
+    keys.insert((unit, sym, ns));
 }
 
 fn qualified_receiver_units<'a>(
