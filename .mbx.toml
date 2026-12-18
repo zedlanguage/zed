@@ -1,0 +1,4 @@
+# Shared content-addressed Rust/Cargo build caching across worktrees & sibling checkouts.
+share_workspace_root = true
+share_out_dir = true
+build_script_execution = true
