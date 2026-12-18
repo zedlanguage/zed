@@ -24,7 +24,7 @@ local SAMPLE_SRC = "main() -> int {\n"
   ++ "  a.byte_len + b.byte_len + abs(-c)\n"
   ++ "}\n";
 
-/// Benchmarks `O(n)` stage1 lex + parse + type-check across [n] compilations of [SAMPLE_SRC].
+/// Benchmarks `O(n)` stage1 lex + parse + type-check across [n] compilations of `SAMPLE_SRC`.
 bench_alloc_check_linear(n: int[0..]) -> int = loop i {
   initial .ok = 0;
   while i < n;

@@ -101,7 +101,7 @@ local extract_top_tests(src: Utf8String) -> ExtractedSuite | #err(Utf8String) {
       initial i = 0;
       initial depth = 0;
       initial .last_cut = 0;
-      initial .out_src = "";
+      initial .out_parts: [Utf8String] = [];
       initial .tests: [TestBlock] = [];
       initial .err = "";
       while i < toks.len && err == "";
@@ -118,7 +118,7 @@ local extract_top_tests(src: Utf8String) -> ExtractedSuite | #err(Utf8String) {
               triple -> {
                 (next_i, end_byte, tb) = triple;
                 pre = utf8_byte_slice(src, last_cut, tok.span.start.raw) else #none -> "";
-                out_src' = out_src ++ pre ++ "\n";
+                out_parts' = out_parts.push(pre).push("\n");
                 last_cut' = end_byte;
                 tests' = tests.push(tb);
                 i' = next_i;
@@ -143,7 +143,8 @@ local extract_top_tests(src: Utf8String) -> ExtractedSuite | #err(Utf8String) {
     };
     if st.err != "" { #err(st.err) } else {
       tail = utf8_byte_slice(src, st.last_cut, src.byte_len) else #none -> "";
-      ExtractedSuite(stripped: st.out_src ++ tail, tests: st.tests)
+      stripped = st.out_parts.push(tail) >< (++) else #empty -> "";
+      ExtractedSuite(stripped:, tests: st.tests)
     }
   }
 }

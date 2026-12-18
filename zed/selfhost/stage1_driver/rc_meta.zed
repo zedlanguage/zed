@@ -282,99 +282,104 @@ s1_types_rc_flags(mod_env: ModuleEnv, tys: [S1Type]) -> [bool] = loop k {
   out' = out.push(s1_type_word_is_rc(mod_env, tys[k] else #outOfBounds -> #any));
 }.out;
 
+/// Set of `rt_shim.c` symbols that return an owned `RC_PTR` directly in `rax`.
+local RT_RC_PTR_SYMS: Set(Utf8String) = {
+  "s1_box_alloc",
+  "s1_box_alloc_big",
+  "zed_s1_alloc",
+  "s1_heap_alloc",
+  "s1_box_set",
+  "s1_box_clone",
+  "s1_box_pair",
+  "s1_box_pair_rc",
+  "s1_box_pair_taglist",
+  "s1_bytes_empty",
+  "s1_bytes_single",
+  "s1_bytes_slice",
+  "s1_bytes_from_words",
+  "s1_str_empty",
+  "s1_str_concat",
+  "s1_str_char_at_unchecked",
+  "s1_str_slice",
+  "s1_str_slice_cp",
+  "s1_str_trim",
+  "s1_str_lower",
+  "s1_str_upper",
+  "s1_str_from_codepoint",
+  "s1_from_codepoint",
+  "s1_str_split",
+  "s1_str_join",
+  "s1_str_codepoints",
+  "s1_int_to_str",
+  "s1_f64_to_str",
+  "s1_arr_empty",
+  "s1_arr_push_rc",
+  "zed_s1_arr_push",
+  "s1_arr_from_words_rc",
+  "s1_arr_from_words",
+  "s1_arr_slice",
+  "s1_arr_concat",
+  "s1_arr_map_rc",
+  "s1_arr_map",
+  "s1_arr_where",
+  "s1_arr_scan_rc",
+  "s1_arr_scan",
+  "s1_arr_scan1",
+  "s1_arr_sort",
+  "s1_arr_sort_by",
+  "s1_arr_sort_by_rc",
+  "s1_arr_group",
+  "s1_arr_take",
+  "s1_arr_drop",
+  "s1_arr_domain",
+  "s1_map_set_rc",
+  "s1_map_set",
+  "s1_map_remove",
+  "s1_map_map_vals_rc",
+  "s1_map_map_vals",
+  "s1_map_to_vals_arr",
+  "s1_argv_get",
+  "s1_stdin_lines",
+  "s1_op_closure",
+  "s1_arr_zip",
+  "s1_arr_integrate",
+  "s1_arr_differentiate",
+  "s1_arr_delay",
+  "s1_arr_stream_distinct",
+  "s1_arr_stream_join",
+  "s1_arr_window",
+  "s1_arr_sliding_window",
+  "s1_wave_advance",
+  "s1_str_replace",
+  "s1_val_units",
+  "s1_serialize_text",
+  "s1_serialize_bytes",
+  "s1_any_slice",
+  "s1_any_push",
+  "s1_any_pop",
+  "s1_any_set",
+  "s1_set_union",
+  "s1_set_diff",
+  "s1_set_intersect",
+  "s1_zset_insert",
+  "s1_zset_negate",
+  "s1_zset_add",
+  "s1_zset_distinct",
+  "s1_interval_from_range",
+  "s1_int_to_dec",
+  "s1_byte_to_hex",
+  "s1_bytes_to_hex",
+  "s1_codec_desc",
+  "s1_codec_then",
+  "s1_codec_apply",
+  "s1_rt_pair",
+  "s1_rt_triple",
+  "s1_read_line",
+  "s1_io_read_file",
+};
+
 /// Returns `true` iff `rt_shim.c` symbol [nm] returns an owned `RC_PTR` directly in `rax`.
-local rt_returns_rc_ptr(nm: Utf8String) -> bool = nm == "s1_box_alloc"
-  || nm == "s1_box_alloc_big"
-  || nm == "zed_s1_alloc"
-  || nm == "s1_heap_alloc"
-  || nm == "s1_box_set"
-  || nm == "s1_box_clone"
-  || nm == "s1_box_pair"
-  || nm == "s1_box_pair_rc"
-  || nm == "s1_box_pair_taglist"
-  || nm == "s1_bytes_empty"
-  || nm == "s1_bytes_single"
-  || nm == "s1_bytes_slice"
-  || nm == "s1_bytes_from_words"
-  || nm == "s1_str_empty"
-  || nm == "s1_str_concat"
-  || nm == "s1_str_char_at_unchecked"
-  || nm == "s1_str_slice"
-  || nm == "s1_str_slice_cp"
-  || nm == "s1_str_trim"
-  || nm == "s1_str_lower"
-  || nm == "s1_str_upper"
-  || nm == "s1_str_from_codepoint"
-  || nm == "s1_from_codepoint"
-  || nm == "s1_str_split"
-  || nm == "s1_str_join"
-  || nm == "s1_str_codepoints"
-  || nm == "s1_int_to_str"
-  || nm == "s1_f64_to_str"
-  || nm == "s1_arr_empty"
-  || nm == "s1_arr_push_rc"
-  || nm == "zed_s1_arr_push"
-  || nm == "s1_arr_from_words_rc"
-  || nm == "s1_arr_from_words"
-  || nm == "s1_arr_slice"
-  || nm == "s1_arr_concat"
-  || nm == "s1_arr_map_rc"
-  || nm == "s1_arr_map"
-  || nm == "s1_arr_where"
-  || nm == "s1_arr_scan_rc"
-  || nm == "s1_arr_scan"
-  || nm == "s1_arr_scan1"
-  || nm == "s1_arr_sort"
-  || nm == "s1_arr_sort_by"
-  || nm == "s1_arr_sort_by_rc"
-  || nm == "s1_arr_group"
-  || nm == "s1_arr_take"
-  || nm == "s1_arr_drop"
-  || nm == "s1_arr_domain"
-  || nm == "s1_map_set_rc"
-  || nm == "s1_map_set"
-  || nm == "s1_map_remove"
-  || nm == "s1_map_map_vals_rc"
-  || nm == "s1_map_map_vals"
-  || nm == "s1_map_to_vals_arr"
-  || nm == "s1_argv_get"
-  || nm == "s1_stdin_lines"
-  || nm == "s1_op_closure"
-  || nm == "s1_arr_zip"
-  || nm == "s1_arr_integrate"
-  || nm == "s1_arr_differentiate"
-  || nm == "s1_arr_delay"
-  || nm == "s1_arr_stream_distinct"
-  || nm == "s1_arr_stream_join"
-  || nm == "s1_arr_window"
-  || nm == "s1_arr_sliding_window"
-  || nm == "s1_wave_advance"
-  || nm == "s1_str_replace"
-  || nm == "s1_val_units"
-  || nm == "s1_serialize_text"
-  || nm == "s1_serialize_bytes"
-  || nm == "s1_any_slice"
-  || nm == "s1_any_push"
-  || nm == "s1_any_pop"
-  || nm == "s1_any_set"
-  || nm == "s1_set_union"
-  || nm == "s1_set_diff"
-  || nm == "s1_set_intersect"
-  || nm == "s1_zset_insert"
-  || nm == "s1_zset_negate"
-  || nm == "s1_zset_add"
-  || nm == "s1_zset_distinct"
-  || nm == "s1_interval_from_range"
-  || nm == "s1_int_to_dec"
-  || nm == "s1_byte_to_hex"
-  || nm == "s1_bytes_to_hex"
-  || nm == "s1_codec_desc"
-  || nm == "s1_codec_then"
-  || nm == "s1_codec_apply"
-  || nm == "s1_rt_pair"
-  || nm == "s1_rt_triple"
-  || nm == "s1_read_line"
-  || nm == "s1_io_read_file";
+local rt_returns_rc_ptr(nm: Utf8String) -> bool = RT_RC_PTR_SYMS.contains(nm);
 
 /// Returns the exact [RtRcSig] (return RC mode + owned-argument bitmask) for `rt_shim.c` symbol [nm].
 ///

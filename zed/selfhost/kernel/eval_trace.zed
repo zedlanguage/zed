@@ -40,7 +40,7 @@ local ZERO_RAW = 0;
 /// - [value]: Evaluated runtime [ValId] at [step].
 struct StageValue { step: int, value: ValId }
 
-/// Accumulated evaluation history for one kernel [SymId].
+/// Accumulated evaluation history for one kernel `SymId`.
 ///
 /// ## Fields
 /// - [stages]: Early stage snapshots capped at `max_stages`.
@@ -121,7 +121,7 @@ eval_value_trace_new(max_stages: int) -> EvalValueTrace {
   EvalValueTrace(max_stages: cap, vars: {})
 }
 
-/// Creates an empty [EvalValueTrace] using [DEFAULT_MAX_TRACE_STAGES].
+/// Creates an empty [EvalValueTrace] using `DEFAULT_MAX_TRACE_STAGES`.
 ///
 /// ## Returns
 /// Default [EvalValueTrace].
@@ -149,7 +149,7 @@ eval_value_trace_vars(tr: EvalValueTrace) -> Map(int, VarValueTrace) = tr.vars;
 ///
 /// ## Params
 /// - [tr]: [EvalValueTrace].
-/// - [sym]: Traced variable [SymId].
+/// - [sym]: Traced variable `SymId`.
 ///
 /// ## Returns
 /// [OptVarValueTrace] indicating presence and recorded history.
@@ -164,7 +164,7 @@ eval_value_trace_get(tr: EvalValueTrace, sym: SymId) -> OptVarValueTrace = match
 /// ## Params
 /// - [tr]: Existing [EvalValueTrace].
 /// - [va]: Value arena used to inspect [value] for pending sentinels.
-/// - [sym]: Variable [SymId].
+/// - [sym]: Variable `SymId`.
 /// - [value]: Bound runtime [ValId].
 ///
 /// ## Returns
@@ -207,7 +207,7 @@ with_value_trace(max_stages: int) -> OptEvalValueTrace = OptEvalValueTrace(
 /// ## Params
 /// - [opt]: Active or disabled [OptEvalValueTrace].
 /// - [va]: Value arena for pending-sentinel inspection.
-/// - [sym]: Variable [SymId].
+/// - [sym]: Variable `SymId`.
 /// - [val]: Bound runtime [ValId].
 ///
 /// ## Returns
@@ -314,7 +314,7 @@ local materialize_var_trace(
   (s_final, vt with { stages = st_loop.out, last_value = last_final })
 }
 
-/// Extracts and materializes the recorded [EvalValueTrace] using [mat_fn] under [TRACE_MATERIALIZE_FUEL],
+/// Extracts and materializes the recorded [EvalValueTrace] using [mat_fn] under `TRACE_MATERIALIZE_FUEL`,
 /// restoring the session's original fuel budget afterwards.
 ///
 /// ## Params
@@ -352,7 +352,7 @@ take_value_trace_with(
   (s_restored, OptEvalValueTrace(active: true, trace: opt.trace with { vars = res.vars }))
 };
 
-/// Extracts and materializes the recorded [EvalValueTrace] via [EvalHooks] under [TRACE_MATERIALIZE_FUEL],
+/// Extracts and materializes the recorded [EvalValueTrace] via [EvalHooks] under `TRACE_MATERIALIZE_FUEL`,
 /// restoring the session's original fuel budget afterwards (`take_value_trace`).
 ///
 /// ## Params

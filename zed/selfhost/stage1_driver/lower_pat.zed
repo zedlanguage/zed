@@ -86,8 +86,10 @@ local MIN_INT_LIT_ARMS = 3;
 /// Word stride in bytes (`8`) for tuple slot loads.
 local SLOT_STRIDE_BYTES = 8;
 
+/// Returns `true` iff coverage bitmask [f] has bit [b] set.
 local cov_has(f: int, b: int) -> bool = f div b mod 2 != 0;
 
+/// Returns coverage bitmask [f] with bit [b] set.
 local cov_set(f: int, b: int) -> int = if cov_has(f, b) then f else f + b;
 
 /// Verifies that every union member of [scrut_ty] is covered by match coverage summary

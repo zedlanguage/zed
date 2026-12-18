@@ -64,11 +64,8 @@ import stage1_driver.types.{
   err_lower,
 };
 
-/// Bit shift count for sign-extending 32-bit C `int` FFI returns to 64-bit.
-local I32_SIGN_EXT_SHIFT = 32;
-
-/// Maximum register-passed integer arguments in the System V AMD64 / AAPCS64 C ABI.
-local C_ABI_MAX_GPR_ARGS = 6;
+/// C ABI constants: 32-bit `int` sign-extension shift and SysV/AAPCS64 GPR argument limit.
+local C_ABI = { #i32SignShift -> 32, #maxGprArgs -> 6 };
 
 /// Emits scalarized or boxed struct return ABI for `#struct(sname)`.
 local emit_struct_return_em(ro: LowerRo, em: Emit, sname: Utf8String, val: LowerVal) -> Emit | CompileErr {
@@ -179,6 +176,7 @@ local struct MarshalRes { em: Emit, flat: [int] }
 /// Lowered function-call emission result keeping [Emit], result [LowerVal], and termination bit separated.
 struct CallRes { em: Emit, val: LowerVal, termed: bool }
 
+/// Marshals checked call arguments into flat IR virtual registers.
 local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [LowerVal]) -> MarshalRes
   | CompileErr = if avs.len != sig.arity { err_check("wrong arity calling `" ++ sig.name ++ "`") } else {
   fn_cnt = mod_env.fns.len;
@@ -254,6 +252,7 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
   match res.err { #none -> MarshalRes(em: res.cur, flat: res.flat), e -> e }
 };
 
+/// Emits an external/foreign runtime call according to [sig].
 local emit_foreign_fn_call(mod_env: ModuleEnv, em: Emit, sig: FnSig, flat_args: [int]) -> CallRes {
   is_f64 = match sig.ret_type { #f64 -> true, _ -> false };
   (em1, raw_r) = if is_f64 then emit_rt_call_f64(
@@ -263,7 +262,7 @@ local emit_foreign_fn_call(mod_env: ModuleEnv, em: Emit, sig: FnSig, flat_args: 
     flat_args,
   ) else emit_rt_call(mod_env.fns.len, em, sig.foreign_c_name, flat_args);
   (b2, res_v) = if sig.foreign_ret_i32 {
-    (ba, s32) = irb_const_i64(em1.b, I32_SIGN_EXT_SHIFT);
+    (ba, s32) = irb_const_i64(em1.b, C_ABI[#i32SignShift]);
     (bb, hi) = irb_emit(ba, IR_SHL, TY_I64, raw_r, s32, 0, 0, 0);
     irb_emit(bb, IR_SAR, TY_I64, hi, s32, 0, 0, 0)
   } else { (em1.b, raw_r) };
@@ -273,14 +272,14 @@ local emit_foreign_fn_call(mod_env: ModuleEnv, em: Emit, sig: FnSig, flat_args: 
   } else { CallRes(em: Emit(b: b2, exts: em1.exts), val: #val(res_v, sig.ret_type), termed: false) }
 }
 
-local struct CallVreg { em: Emit, v: int }
-
-local emit_direct_call(em: Emit, sym_idx: int, flat_args: [int], ret_ir_ty: int) -> CallVreg {
+/// Emits a direct internal function call to [sym_idx] with [flat_args].
+local emit_direct_call(em: Emit, sym_idx: int, flat_args: [int], ret_ir_ty: int) -> (Emit, int) {
   (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
   (b2, cid) = irb_emit(b1, IR_CALL, ret_ir_ty, sym_idx, astart, alen, 0, 0);
-  CallVreg(em: Emit(b: b2, exts: em.exts), v: cid)
+  (Emit(b: b2, exts: em.exts), cid)
 }
 
+/// Emits a call to a resolved module function or foreign runtime symbol.
 local emit_resolved_fn_call(
   mod_env: ModuleEnv,
   is_cs: bool,
@@ -304,26 +303,26 @@ local emit_resolved_fn_call(
           (b1, lo, hi) = irb_emit_call_word(em.b, sig.sym_idx, flat_args);
           CallRes(em: Emit(b: b1, exts: em.exts), val: #agg(make_struct_agg(sl, [lo, hi])), termed: false)
         } else {
-          cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
-          CallRes(em: cv.em, val: #agg(make_struct_agg(sl, if n == 0 then [] else [cv.v])), termed: false)
+          (em1, cid) = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+          CallRes(em: em1, val: #agg(make_struct_agg(sl, if n == 0 then [] else [cid])), termed: false)
         }
       } else {
-        cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
-        CallRes(em: cv.em, val: #boxed(cv.v, sig.ret_type), termed: false)
+        (em1, cid) = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+        CallRes(em: em1, val: #boxed(cid, sig.ret_type), termed: false)
       }
     },
     #tuple(ts) -> {
-      cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
-      val = if ts.len == 0 then #val(cv.v, #unit) else #boxed(cv.v, sig.ret_type);
-      CallRes(em: cv.em, val:, termed: false)
+      (em1, cid) = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+      val = if ts.len == 0 then #val(cid, #unit) else #boxed(cid, sig.ret_type);
+      CallRes(em: em1, val:, termed: false)
     },
     #record(_) -> {
-      cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
-      CallRes(em: cv.em, val: #boxed(cv.v, sig.ret_type), termed: false)
+      (em1, cid) = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+      CallRes(em: em1, val: #boxed(cid, sig.ret_type), termed: false)
     },
     #array(ety) -> {
-      cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
-      CallRes(em: cv.em, val: #arr(cv.v, ety, -1), termed: false)
+      (em1, cid) = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+      CallRes(em: em1, val: #arr(cid, ety, -1), termed: false)
     },
     _ -> {
       is_f64_ret = match sig.ret_type { #f64 -> true, _ -> false };
@@ -331,7 +330,7 @@ local emit_resolved_fn_call(
       can_tail = in_tail
         && !is_cs
         && !is_f64_ret
-        && flat_args.len <= C_ABI_MAX_GPR_ARGS
+        && flat_args.len <= C_ABI[#maxGprArgs]
         && s1_assignable_env(mod_env.aliases, sig.ret_type, caller_ret)
         && !s1_type_is_tagged(caller_ret)
         && match caller_ret {
@@ -346,8 +345,8 @@ local emit_resolved_fn_call(
         (b2, _tid) = irb_emit(b1, IR_TAIL_CALL, TY_I64, sig.sym_idx, astart, alen, 0, 0);
         CallRes(em: Emit(b: irb_close_block(b2), exts: em.exts), val: #term, termed: true)
       } else {
-        cv = emit_direct_call(em, sig.sym_idx, flat_args, ret_ir_ty);
-        CallRes(em: cv.em, val: #val(cv.v, sig.ret_type), termed: false)
+        (em1, cid) = emit_direct_call(em, sig.sym_idx, flat_args, ret_ir_ty);
+        CallRes(em: em1, val: #val(cid, sig.ret_type), termed: false)
       }
     },
   }
@@ -442,6 +441,7 @@ finish_method_call_full(
   }
 }
 
+/// Wraps a lowered call result pair or error into a [CallRes].
 local wrap_call(r: (Emit, LowerVal) | CompileErr) -> CallRes | CompileErr = match r {
   #err(e) -> #err(e),
   (em1, rv) -> CallRes(em: em1, val: rv, termed: false),

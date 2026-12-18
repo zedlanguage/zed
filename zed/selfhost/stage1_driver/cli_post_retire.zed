@@ -140,6 +140,7 @@ local is_pos_int_str(s: Utf8String) -> bool = if s.byte_len <= 0 { false } else 
   st.ok && st.nz
 };
 
+/// Returns `true` iff [t] is a recognized optimization tier name.
 local is_valid_opt_tier(t: Utf8String) -> bool = if t == "off" || t == "debug" then true else t == "fast"
   || t == "speed"
   || t == "release";

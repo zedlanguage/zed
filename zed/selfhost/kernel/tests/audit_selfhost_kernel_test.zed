@@ -7,18 +7,7 @@ import kernel.coll_part_win_eval.{eval_coll_part_win_non_cb};
 import kernel.coll_part_win_prims.{
   chunks_exact_shape,
   classify_coll_part_win_mode,
-  cpw_chunks,
-  cpw_chunks_exact,
-  cpw_contains_subseq,
-  cpw_dedup,
-  cpw_distinct,
-  cpw_ends_with,
-  cpw_frequencies,
-  cpw_index_of_subseq,
-  cpw_is_sorted,
-  cpw_pairs,
-  cpw_starts_with,
-  cpw_windows,
+  CPW_MODE,
   dedup_ints,
   is_sorted_ints,
   kmp_index_of,
@@ -156,8 +145,8 @@ test_disjoint_union_maps_rc1() -> bool {
 /// Verifies `#collPartWin` metadata, mode classification, KMP helpers, and shape helpers.
 test_coll_part_win_prim_and_dispatch() -> bool {
   name_ok = prim_debug_name(#collPartWin) == "CollPartWin" && prim_is_r3_prim(#collPartWin);
-  disp_ok = match classify_coll_part_win_mode(cpw_starts_with()) { #seq_subseq -> true, _ -> false }
-    && match classify_coll_part_win_mode(cpw_distinct()) { #dedup_freq -> true, _ -> false }
+  disp_ok = match classify_coll_part_win_mode(CPW_MODE[#startsWith]) { #seq_subseq -> true, _ -> false }
+    && match classify_coll_part_win_mode(CPW_MODE[#distinct]) { #dedup_freq -> true, _ -> false }
     && match classify_coll_part_win_mode(1) { #higher_order -> true, _ -> false }
     && match classify_coll_part_win_mode(0) { #unknown -> true, _ -> false }
     && match classify_coll_part_win_mode(36) { #unknown -> true, _ -> false };
@@ -182,24 +171,24 @@ test_coll_part_win_eval_subseq_and_sorted() -> bool {
   (st4, mid) = mk_int_pvec(st3, [20, 30, 40]);
   (st5, miss) = mk_int_pvec(st4, [30, 50]);
   (st6, unsort) = mk_int_pvec(st5, [10, 50, 20]);
-  ok1 = res_is_bool(run_cpw(st6, cpw_starts_with(), hay, true, pre, atoms, it), true)
-    && res_is_bool(run_cpw(st6, cpw_starts_with(), hay, true, suf, atoms, it), false)
-    && res_is_bool(run_cpw(st6, cpw_ends_with(), hay, true, suf, atoms, it), true)
-    && res_is_bool(run_cpw(st6, cpw_contains_subseq(), hay, true, mid, atoms, it), true)
-    && res_is_bool(run_cpw(st6, cpw_contains_subseq(), hay, true, miss, atoms, it), false)
-    && res_as_int(run_cpw(st6, cpw_index_of_subseq(), hay, true, mid, atoms, it)) == 1;
-  none_ok = match run_cpw(st6, cpw_index_of_subseq(), hay, true, miss, atoms, it) {
+  ok1 = res_is_bool(run_cpw(st6, CPW_MODE[#startsWith], hay, true, pre, atoms, it), true)
+    && res_is_bool(run_cpw(st6, CPW_MODE[#startsWith], hay, true, suf, atoms, it), false)
+    && res_is_bool(run_cpw(st6, CPW_MODE[#endsWith], hay, true, suf, atoms, it), true)
+    && res_is_bool(run_cpw(st6, CPW_MODE[#containsSubseq], hay, true, mid, atoms, it), true)
+    && res_is_bool(run_cpw(st6, CPW_MODE[#containsSubseq], hay, true, miss, atoms, it), false)
+    && res_as_int(run_cpw(st6, CPW_MODE[#indexOfSubseq], hay, true, mid, atoms, it)) == 1;
+  none_ok = match run_cpw(st6, CPW_MODE[#indexOfSubseq], hay, true, miss, atoms, it) {
     #ok(st_n, v_n) -> match val_get(st_n.vals, v_n) {
       #atom(sym, _) -> sym.raw == atoms.none.raw,
       _ -> false,
     },
     #err(_) -> false,
   };
-  sort_ok = res_is_bool(run_cpw(st6, cpw_is_sorted(), hay, false, hay, atoms, it), true)
-    && res_is_bool(run_cpw(st6, cpw_is_sorted(), unsort, false, unsort, atoms, it), false);
+  sort_ok = res_is_bool(run_cpw(st6, CPW_MODE[#isSorted], hay, false, hay, atoms, it), true)
+    && res_is_bool(run_cpw(st6, CPW_MODE[#isSorted], unsort, false, unsort, atoms, it), false);
   (va_a, atom_v) = val_atom(st6.vals, atoms.none);
   st7 = CollStore(vals: va_a, pmaps: st6.pmaps, pvecs: st6.pvecs, pbytes: st6.pbytes, handles: st6.handles);
-  atom_ok = match run_cpw(st7, cpw_is_sorted(), atom_v, false, atom_v, atoms, it) {
+  atom_ok = match run_cpw(st7, CPW_MODE[#isSorted], atom_v, false, atom_v, atoms, it) {
     #ok(_, rv) -> rv.raw == atom_v.raw,
     #err(_) -> false,
   };
@@ -215,15 +204,15 @@ test_coll_part_win_eval_win_chunks_dedup_freq() -> bool {
   (va2, k2) = val_int(st1.vals, int_from_zed(2));
   (va3, k0) = val_int(va2, int_from_zed(0));
   st2 = CollStore(vals: va3, pmaps: st1.pmaps, pvecs: st1.pvecs, pbytes: st1.pbytes, handles: st1.handles);
-  win_ok = match run_cpw(st2, cpw_windows(), xs, true, k2, atoms, it) {
+  win_ok = match run_cpw(st2, CPW_MODE[#windows], xs, true, k2, atoms, it) {
     #ok(st, v) -> coll_store_resolve_pvec(st, v).items.len == 4,
     #err(_) -> false,
   };
-  ch_ok = match run_cpw(st2, cpw_chunks(), xs, true, k2, atoms, it) {
+  ch_ok = match run_cpw(st2, CPW_MODE[#chunks], xs, true, k2, atoms, it) {
     #ok(st, v) -> coll_store_resolve_pvec(st, v).items.len == 3,
     #err(_) -> false,
   };
-  ce_ok = match run_cpw(st2, cpw_chunks_exact(), xs, true, k2, atoms, it) {
+  ce_ok = match run_cpw(st2, CPW_MODE[#chunksExact], xs, true, k2, atoms, it) {
     #ok(st, v) -> match val_get(st.vals, v) {
       #tuple(ts) -> ts.len == 2
         && coll_store_resolve_pvec(st, ts[0] else #outOfBounds -> ValId(raw: 0)).items.len == 2
@@ -232,23 +221,23 @@ test_coll_part_win_eval_win_chunks_dedup_freq() -> bool {
     },
     #err(_) -> false,
   };
-  pairs_ok = match run_cpw(st2, cpw_pairs(), xs, false, xs, atoms, it) {
+  pairs_ok = match run_cpw(st2, CPW_MODE[#pairs], xs, false, xs, atoms, it) {
     #ok(st, v) -> coll_store_resolve_pvec(st, v).items.len == 4,
     #err(_) -> false,
   };
-  dist_ok = match run_cpw(st2, cpw_distinct(), xs, false, xs, atoms, it) {
+  dist_ok = match run_cpw(st2, CPW_MODE[#distinct], xs, false, xs, atoms, it) {
     #ok(st, v) -> coll_store_resolve_pvec(st, v).items.len == 3,
     #err(_) -> false,
   };
-  ded_ok = match run_cpw(st2, cpw_dedup(), xs, false, xs, atoms, it) {
+  ded_ok = match run_cpw(st2, CPW_MODE[#dedup], xs, false, xs, atoms, it) {
     #ok(st, v) -> coll_store_resolve_pvec(st, v).items.len == 4,
     #err(_) -> false,
   };
-  freq_ok = match run_cpw(st2, cpw_frequencies(), xs, false, xs, atoms, it) {
+  freq_ok = match run_cpw(st2, CPW_MODE[#frequencies], xs, false, xs, atoms, it) {
     #ok(st, v) -> match val_get(st.vals, v) { #family(es) -> es.len == 3, _ -> false },
     #err(_) -> false,
   };
-  bad_k_ok = match run_cpw(st2, cpw_windows(), xs, true, k0, atoms, it) {
+  bad_k_ok = match run_cpw(st2, CPW_MODE[#windows], xs, true, k0, atoms, it) {
     #err(#typeMismatch(#collPartWin)) -> true,
     _ -> false,
   };

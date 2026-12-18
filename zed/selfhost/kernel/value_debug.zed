@@ -14,37 +14,31 @@ import num.float.display.{canon_f64_to_string};
 import num.int.{Int, int_to_string};
 import num.rat.{Rat, rat_den, rat_num};
 
-/// Returns `levels * 4` ASCII space characters for pretty-debug indentation.
-///
-/// ## Params
-/// - [levels]: `int`.
-///
-/// ## Returns
-/// `Utf8String` result.
-indent_spaces(levels: int) -> Utf8String = loop i {
-  initial .out = "";
-  while i < levels;
-  out' = out ++ "    ";
-}.out;
+/// Joins string chunks in single-pass `O(n)` time via `StrJoin`.
+local join_s(ps: [Utf8String]) -> Utf8String = ps >< (++) else #empty -> "";
 
-/// Formats a Rust-style quoted string literal escaping control bytes, backslash, and quotes.
-///
-/// ## Params
-/// - [s]: `Utf8String`.
-///
-/// ## Returns
-/// `Utf8String` result.
+/// Returns `[levels] * 4` ASCII space characters for pretty-debug indentation.
+indent_spaces(levels: int) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < levels;
+    acc' = acc.push("    ");
+  }.acc;
+  join_s(parts)
+}
+
+/// Formats [s] as a Rust-style quoted string literal escaping control bytes, backslash, and quotes.
 debug_escape_str(s: Utf8String) -> Utf8String {
   n = s.len;
-  body = loop i {
-    initial .out = "";
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
     while i < n;
     ch = s.char_at(i) else #outOfBounds -> "";
     esc = if ch == "\\" { "\\\\" } else if ch == "\"" { "\\\"" } else if ch == "\n" { "\\n" } else if ch
       == "\r" { "\\r" } else if ch == "\t" { "\\t" } else { ch };
-    out' = out ++ esc;
-  }.out;
-  "\"" ++ body ++ "\""
+    acc' = acc.push(esc);
+  }.acc;
+  "\"" ++ join_s(parts) ++ "\""
 }
 
 /// Formats an `Int` in compact or alternate Rust `Debug` style (`Int(Small(n))` / `Int(Big(...))`).
@@ -119,23 +113,27 @@ debug_f64_leaf(x: CanonF64, alt: bool, indent: int) -> Utf8String {
 /// `Utf8String` result.
 debug_bytes_leaf(bs: [int], alt: bool, indent: int) -> Utf8String {
   if bs.len == 0 { "[]" } else if !alt {
-    inner = loop i {
-      initial .out = "";
-      while i < bs.len;
-      b = bs[i] else #outOfBounds -> 0;
-      sep = if i > 0 then ", " else "";
-      out' = out ++ sep ++ int_dec_str(b);
-    }.out;
+    inner = join_s(
+      loop i {
+        initial .acc: [Utf8String] = [];
+        while i < bs.len;
+        b = bs[i] else #outOfBounds -> 0;
+        sep = if i > 0 then ", " else "";
+        acc' = acc.push(sep ++ int_dec_str(b));
+      }.acc,
+    );
     "[" ++ inner ++ "]"
   } else {
     i1 = indent_spaces(indent + 1);
     i0 = indent_spaces(indent);
-    inner = loop i {
-      initial .out = "";
-      while i < bs.len;
-      b = bs[i] else #outOfBounds -> 0;
-      out' = out ++ i1 ++ int_dec_str(b) ++ ",\n";
-    }.out;
+    inner = join_s(
+      loop i {
+        initial .acc: [Utf8String] = [];
+        while i < bs.len;
+        b = bs[i] else #outOfBounds -> 0;
+        acc' = acc.push(i1 ++ int_dec_str(b) ++ ",\n");
+      }.acc,
+    );
     "[\n" ++ inner ++ i0 ++ "]"
   }
 }
@@ -199,34 +197,38 @@ debug_range_leaf(r: IntRange, alt: bool, indent: int) -> Utf8String {
 debug_ivs_leaf(ivs: [ClosedI64], alt: bool, indent: int) -> Utf8String {
   d = ClosedI64(lo: 0, hi: 0);
   if ivs.len == 0 { "[]" } else if !alt {
-    inner = loop i {
-      initial .out = "";
-      while i < ivs.len;
-      iv = ivs[i] else #outOfBounds -> d;
-      sep = if i > 0 then ", " else "";
-      out' = out ++ sep ++ "(" ++ int_dec_str(iv.lo) ++ ", " ++ int_dec_str(iv.hi) ++ ")";
-    }.out;
+    inner = join_s(
+      loop i {
+        initial .acc: [Utf8String] = [];
+        while i < ivs.len;
+        iv = ivs[i] else #outOfBounds -> d;
+        sep = if i > 0 then ", " else "";
+        acc' = acc.push(sep ++ "(" ++ int_dec_str(iv.lo) ++ ", " ++ int_dec_str(iv.hi) ++ ")");
+      }.acc,
+    );
     "[" ++ inner ++ "]"
   } else {
     i1 = indent_spaces(indent + 1);
     i2 = indent_spaces(indent + 2);
     i0 = indent_spaces(indent);
-    inner = loop i {
-      initial .out = "";
-      while i < ivs.len;
-      iv = ivs[i] else #outOfBounds -> d;
-      out' = out
-        ++ i1
-        ++ "(\n"
-        ++ i2
-        ++ int_dec_str(iv.lo)
-        ++ ",\n"
-        ++ i2
-        ++ int_dec_str(iv.hi)
-        ++ ",\n"
-        ++ i1
-        ++ "),\n";
-    }.out;
+    inner = join_s(
+      loop i {
+        initial .acc: [Utf8String] = [];
+        while i < ivs.len;
+        iv = ivs[i] else #outOfBounds -> d;
+        chunk = i1
+          ++ "(\n"
+          ++ i2
+          ++ int_dec_str(iv.lo)
+          ++ ",\n"
+          ++ i2
+          ++ int_dec_str(iv.hi)
+          ++ ",\n"
+          ++ i1
+          ++ "),\n";
+        acc' = acc.push(chunk);
+      }.acc,
+    );
     "[\n" ++ inner ++ i0 ++ "]"
   }
 }
@@ -243,23 +245,27 @@ debug_id_leaf(name: Utf8String, raw: int, alt: bool, indent: int) -> Utf8String 
 /// Formats a ``SymId`` list for `Closure.params`.
 debug_syms_leaf(syms: [SymId], alt: bool, indent: int) -> Utf8String {
   if syms.len == 0 { "[]" } else if !alt {
-    inner = loop i {
-      initial .out = "";
-      while i < syms.len;
-      s = syms[i] else #outOfBounds -> SymId(raw: 0);
-      sep = if i > 0 then ", " else "";
-      out' = out ++ sep ++ "SymId(" ++ int_dec_str(s.raw) ++ ")";
-    }.out;
+    inner = join_s(
+      loop i {
+        initial .acc: [Utf8String] = [];
+        while i < syms.len;
+        s = syms[i] else #outOfBounds -> SymId(raw: 0);
+        sep = if i > 0 then ", " else "";
+        acc' = acc.push(sep ++ "SymId(" ++ int_dec_str(s.raw) ++ ")");
+      }.acc,
+    );
     "[" ++ inner ++ "]"
   } else {
     i1 = indent_spaces(indent + 1);
     i0 = indent_spaces(indent);
-    inner = loop i {
-      initial .out = "";
-      while i < syms.len;
-      s = syms[i] else #outOfBounds -> SymId(raw: 0);
-      out' = out ++ i1 ++ debug_id_leaf("SymId", s.raw, true, indent + 1) ++ ",\n";
-    }.out;
+    inner = join_s(
+      loop i {
+        initial .acc: [Utf8String] = [];
+        while i < syms.len;
+        s = syms[i] else #outOfBounds -> SymId(raw: 0);
+        acc' = acc.push(i1 ++ debug_id_leaf("SymId", s.raw, true, indent + 1) ++ ",\n");
+      }.acc,
+    );
     "[\n" ++ inner ++ i0 ++ "]"
   }
 }

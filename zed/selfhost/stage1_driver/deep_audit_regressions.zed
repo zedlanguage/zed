@@ -16,6 +16,7 @@ import stage1_driver.rc_meta.{rt_call_rc_sig};
 import stage1_driver.rodata.{decode_str_lit, rodata_pool_new};
 import stage1_driver.types.{empty_fn_sig};
 
+/// Returns all external runtime symbol names referenced by lowering `main` in [src].
 local lower_main_ext_names(src: Utf8String) -> [Utf8String] = match build_workspace_env(
   Map().set("__main", src),
   "__main",
@@ -40,6 +41,7 @@ local lower_main_ext_names(src: Utf8String) -> [Utf8String] = match build_worksp
   },
 };
 
+/// Returns `true` iff [xs] contains [target].
 local has_str(xs: [Utf8String], target: Utf8String) -> bool = loop i {
   initial .found = false;
   while i < xs.len && !found;
@@ -48,6 +50,7 @@ local has_str(xs: [Utf8String], target: Utf8String) -> bool = loop i {
   };
 }.found;
 
+/// Counts IR instructions in `main` matching both [target_op] and immediate [target_imm].
 local count_op_with_imm(src: Utf8String, target_op: int, target_imm: int) -> int = match build_workspace_env(
   Map().set("__main", src),
   "__main",

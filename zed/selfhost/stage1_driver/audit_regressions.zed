@@ -8,13 +8,16 @@ import stage1_driver.mod_graph.{build_workspace_env};
 import stage1_driver.rodata.{rodata_pool_new};
 import stage1_driver.types.{empty_fn_sig};
 
+/// Returns `true` iff checking [src] reports at least one error.
 local is_check_err(src: Utf8String) -> bool = match check_source(src) {
   #err(e) -> match e.kind { #check -> true, _ -> false },
   _ -> false,
 };
 
+/// Returns `true` iff checking [src] succeeds with zero errors.
 local is_check_ok(src: Utf8String) -> bool = match check_source(src) { #err(_) -> false, _ -> true };
 
+/// Counts occurrences of IR opcode [target_op] in the lowered `main` function of [src].
 local count_op_in_main(src: Utf8String, target_op: int) -> int = match build_workspace_env(
   Map().set("__main", src),
   "__main",

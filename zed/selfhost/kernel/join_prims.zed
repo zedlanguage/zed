@@ -350,6 +350,18 @@ run_join3_merge(
   )
 }
 
+/// Collects any failure-atom operands among [lhs], [rhs], and active [handlers].
+local collect_join3_failure_atoms(va: ValArena, lhs: ValId, rhs: ValId, handlers: Join3Handlers) -> [ValId] {
+  f0: [ValId] = [];
+  f1 = if val_is_atom(va, lhs) then f0.push(lhs) else f0;
+  f2 = if val_is_atom(va, rhs) then f1.push(rhs) else f1;
+  if !handlers.active { f2 } else {
+    f3 = if val_is_atom(va, handlers.on_left) then f2.push(handlers.on_left) else f2;
+    f4 = if val_is_atom(va, handlers.on_both) then f3.push(handlers.on_both) else f3;
+    if val_is_atom(va, handlers.on_right) then f4.push(handlers.on_right) else f4
+  }
+}
+
 /// Evaluates `Prim::Join3(left, right, flags [, onL, onB, onR])` (`join_prims.rs::eval_join3`).
 eval_join3_with(
   store: CollStore,
@@ -385,18 +397,7 @@ eval_join3_with(
               on_right: ValId(raw: 0),
             )
           };
-          f0: [ValId] = [];
-          f1: [ValId] = if val_is_atom(store.vals, lhs) then f0.push(lhs) else f0;
-          f2: [ValId] = if val_is_atom(store.vals, rhs) then f1.push(rhs) else f1;
-          f3: [ValId] = if handlers.active && val_is_atom(store.vals, handlers.on_left) then f2.push(
-            handlers.on_left,
-          ) else f2;
-          f4: [ValId] = if handlers.active && val_is_atom(store.vals, handlers.on_both) then f3.push(
-            handlers.on_both,
-          ) else f3;
-          f5: [ValId] = if handlers.active && val_is_atom(store.vals, handlers.on_right) then f4.push(
-            handlers.on_right,
-          ) else f4;
+          f5 = collect_join3_failure_atoms(store.vals, lhs, rhs, handlers);
           if f5.len > 0 {
             (va1, av) = merge_failure_atoms(store.vals, f5, atoms);
             coll_from_val_res(store, #ok(va1, av))

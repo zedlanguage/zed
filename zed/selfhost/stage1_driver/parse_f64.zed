@@ -444,6 +444,7 @@ local strip_float_suffix(raw: Utf8String) -> Utf8String {
   if cut < n { raw.slice(0, cut) } else { raw }
 }
 
+/// Parses a decimal/exponent float literal [raw] into its IEEE-754 binary64 bit pattern.
 parse_f64_lit_bits(raw: Utf8String) -> int | #badFloat {
   dp = scan_dec_parts(strip_float_suffix(raw));
   if !dp.ok { #badFloat } else {

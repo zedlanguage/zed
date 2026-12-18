@@ -5,21 +5,7 @@
 //! `windows`, `chunks`, `chunksExact`, `pairs`, `distinct` (`O(n log n)`), `dedup` (`O(n)`), and
 //! `frequencies` (`O(n log n)`).
 
-import kernel.coll_part_win_prims.{
-  cpw_chunks,
-  cpw_chunks_exact,
-  cpw_contains_subseq,
-  cpw_dedup,
-  cpw_distinct,
-  cpw_ends_with,
-  cpw_frequencies,
-  cpw_index_of_subseq,
-  cpw_is_sorted,
-  cpw_pairs,
-  cpw_starts_with,
-  cpw_windows,
-  window_count,
-};
+import kernel.coll_part_win_prims.{CPW_MODE, window_count};
 import kernel.coll_store.{CollRes, CollStore};
 import kernel.error.{BuiltinAtoms, OptInterner};
 import kernel.prim_str_ext.{store_pvec_vals};
@@ -132,7 +118,7 @@ local eval_cpw_subseq_vals(
 ) -> CollRes {
   va = store.vals;
   z = zero_vid();
-  if mode == cpw_starts_with() {
+  if mode == CPW_MODE[#startsWith] {
     ok = h.len >= p.len
       && loop i {
         initial .eq = true;
@@ -143,7 +129,7 @@ local eval_cpw_subseq_vals(
       }.eq;
     (va1, rv) = val_bool(va, ok);
     #ok(with_va(store, va1), rv)
-  } else if mode == cpw_ends_with() {
+  } else if mode == CPW_MODE[#endsWith] {
     off = h.len - p.len;
     ok = h.len >= p.len
       && loop i {
@@ -157,7 +143,7 @@ local eval_cpw_subseq_vals(
     #ok(with_va(store, va1), rv)
   } else {
     idx = kmp_find_vals(va, h, p, interner);
-    (va1, rv) = if mode == cpw_contains_subseq() { val_bool(va, idx >= 0) } else if idx >= 0 {
+    (va1, rv) = if mode == CPW_MODE[#containsSubseq] { val_bool(va, idx >= 0) } else if idx >= 0 {
       val_int(va, int_from_zed(idx))
     } else { val_atom(va, atoms.none) };
     #ok(with_va(store, va1), rv)
@@ -167,7 +153,7 @@ local eval_cpw_subseq_vals(
 /// Evaluates `windows`, `chunks`, `chunksExact`, or `pairs` on materialized values.
 local eval_cpw_win_chunks_vals(store: CollStore, mode: int, elems: [ValId], k: int) -> CollRes {
   z = zero_vid();
-  if mode == cpw_pairs() {
+  if mode == CPW_MODE[#pairs] {
     st = loop i {
       initial .va = store.vals;
       initial .ps: [ValId] = [];
@@ -180,7 +166,7 @@ local eval_cpw_win_chunks_vals(store: CollStore, mode: int, elems: [ValId], k: i
     };
     (st2, rv) = store_pvec_vals(with_va(store, st.va), st.ps);
     #ok(st2, rv)
-  } else if k <= 0 { #err(#typeMismatch(#collPartWin)) } else if mode == cpw_windows() {
+  } else if k <= 0 { #err(#typeMismatch(#collPartWin)) } else if mode == CPW_MODE[#windows] {
     cnt = window_count(elems.len, k);
     st = loop i {
       initial .cur = store;
@@ -199,7 +185,7 @@ local eval_cpw_win_chunks_vals(store: CollStore, mode: int, elems: [ValId], k: i
     #ok(st2, rv)
   } else {
     full = elems.len / k * k;
-    limit = if mode == cpw_chunks_exact() { full } else { elems.len };
+    limit = if mode == CPW_MODE[#chunksExact] { full } else { elems.len };
     st = loop step {
       initial .cur = store;
       initial .pos = 0;
@@ -217,7 +203,7 @@ local eval_cpw_win_chunks_vals(store: CollStore, mode: int, elems: [ValId], k: i
       cs' = cs.push(cv);
     };
     (st1, cv_all) = store_pvec_vals(st.cur, st.cs);
-    if mode == cpw_chunks() { #ok(st1, cv_all) } else {
+    if mode == CPW_MODE[#chunks] { #ok(st1, cv_all) } else {
       rem = loop j {
         initial .r: [ValId] = [];
         while full + j < elems.len;
@@ -323,7 +309,7 @@ local eval_cpw_dedup_freq_vals(
   interner: OptInterner,
 ) -> CollRes {
   z = zero_vid();
-  if mode == cpw_dedup() {
+  if mode == CPW_MODE[#dedup] {
     out = if elems.len == 0 { [] } else {
       first = elems[0] else #outOfBounds -> z;
       loop i {
@@ -340,7 +326,7 @@ local eval_cpw_dedup_freq_vals(
     };
     (st1, rv) = store_pvec_vals(store, out);
     #ok(st1, rv)
-  } else if mode == cpw_distinct() { eval_cpw_distinct_vals(store, elems, interner) } else {
+  } else if mode == CPW_MODE[#distinct] { eval_cpw_distinct_vals(store, elems, interner) } else {
     eval_cpw_frequencies_vals(store, elems, interner)
   }
 }
@@ -366,10 +352,10 @@ eval_coll_part_win_non_cb(
           #ok(va1, entries) -> {
             st1 = with_va(store, va1);
             elems = entries_to_vals(entries);
-            if mode == cpw_starts_with()
-              || mode == cpw_ends_with()
-              || mode == cpw_contains_subseq()
-              || mode == cpw_index_of_subseq() {
+            if mode == CPW_MODE[#startsWith]
+              || mode == CPW_MODE[#endsWith]
+              || mode == CPW_MODE[#containsSubseq]
+              || mode == CPW_MODE[#indexOfSubseq] {
               if args.len < 3 { #err(#typeMismatch(#collPartWin)) } else {
                 sub = args[2] else #outOfBounds -> z;
                 match materialize_coll_entries(st1, #collPartWin, "collPartWin", sub) {
@@ -384,7 +370,7 @@ eval_coll_part_win_non_cb(
                   ),
                 }
               }
-            } else if mode == cpw_is_sorted() {
+            } else if mode == CPW_MODE[#isSorted] {
               ok = loop i {
                 initial .sorted = true;
                 while i + 1 < elems.len && sorted;
@@ -394,7 +380,9 @@ eval_coll_part_win_non_cb(
               }.sorted;
               (va2, rv) = val_bool(st1.vals, ok);
               #ok(with_va(st1, va2), rv)
-            } else if mode == cpw_windows() || mode == cpw_chunks() || mode == cpw_chunks_exact() {
+            } else if mode == CPW_MODE[#windows]
+              || mode == CPW_MODE[#chunks]
+              || mode == CPW_MODE[#chunksExact] {
               if args.len < 3 { #err(#typeMismatch(#collPartWin)) } else {
                 kv = args[2] else #outOfBounds -> z;
                 match expect_i64(st1.vals, kv, #collPartWin) {
@@ -402,12 +390,12 @@ eval_coll_part_win_non_cb(
                   #ok(k) -> eval_cpw_win_chunks_vals(st1, mode, elems, k),
                 }
               }
-            } else if mode == cpw_pairs() { eval_cpw_win_chunks_vals(st1, mode, elems, 2) } else if mode
-              == cpw_distinct()
-              || mode == cpw_dedup()
-              || mode == cpw_frequencies() { eval_cpw_dedup_freq_vals(st1, mode, elems, interner) } else {
-              #err(#typeMismatch(#collPartWin))
-            }
+            } else if mode == CPW_MODE[#pairs] { eval_cpw_win_chunks_vals(st1, mode, elems, 2) } else if mode
+              == CPW_MODE[#distinct]
+              || mode == CPW_MODE[#dedup]
+              || mode == CPW_MODE[#frequencies] {
+              eval_cpw_dedup_freq_vals(st1, mode, elems, interner)
+            } else { #err(#typeMismatch(#collPartWin)) }
           },
         }
       },
