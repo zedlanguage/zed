@@ -169,7 +169,7 @@ fn resolve_archive_dirs(config: &RuntimeArchiveConfig) -> (PathBuf, PathBuf) {
     };
     let cache_root = match &config.cache_dir {
         Some(p) => p.clone(),
-        None => ws_root.join("build/cargo/zed-aot-rt"),
+        None => crate::rt_archive_src::env_archive_cache_dir(&ws_root),
     };
     (ws_root, cache_root)
 }
@@ -459,18 +459,21 @@ fn build_archive_into(
     let cargo_bin = resolve_toolchain_bin("CARGO", "cargo");
     let rustc_bin = resolve_toolchain_bin("RUSTC", "rustc");
     let encoded_flags = archive_encoded_rustflags(rustc_ver);
-    let out = Command::new(&cargo_bin)
-        .args(["build", "--offline", "--release", "--lib"])
+    let mut cmd = Command::new(&cargo_bin);
+    cmd.args(["build", "--offline", "--release", "--lib"])
         .current_dir(&stage)
         .env("CARGO_TARGET_DIR", &target_dir)
         .env("RUSTC", &rustc_bin)
         .env("CARGO_ENCODED_RUSTFLAGS", &encoded_flags)
+        .env("CARGO_INCREMENTAL", "0")
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("RUSTFLAGS")
         .env_remove("LLVM_PROFILE_FILE")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .output()
-        .map_err(link_err)?;
+        .env_remove("RUSTC_WORKSPACE_WRAPPER");
+    if crate::rt_archive_src::low_mem_archive_mode() {
+        cmd.env("CARGO_BUILD_JOBS", "1");
+    }
+    let out = cmd.output().map_err(link_err)?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

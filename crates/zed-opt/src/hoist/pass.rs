@@ -444,3 +444,52 @@ pub fn build_hoist_cert(
         cert_digest,
     })
 }
+
+/// Discovers all pure, unconditionally total, non-`@cryptosafe` loop-invariant
+/// `Const` and `Prim` nodes (including pure invariant `RecordMake`/`RecordWith`/
+/// `TupleMake`/`ArrayMake`/`AtomWrap`/`BytesMake` allocations) in `O(V + E)` time.
+#[must_use]
+pub fn discover_pure_hoist_plan(module: &ZirModule) -> HoistPlan {
+    let (tree, orders) = (
+        build_region_tree(module),
+        compute_region_topo_orders(module),
+    );
+    let mut directives = Vec::new();
+    for &rid in &tree.preorder {
+        let d = tree.loop_depth[rid.index()];
+        if d == 0 || tree.in_cond[rid.index()] || tree.in_crypto[rid.index()] {
+            continue;
+        }
+        let kind = HoistKind::LoopInvariant {
+            target_depth: d - 1,
+            lazy_guarded: false,
+        };
+        for &nid in &orders[rid.index()] {
+            let ok = module.nodes.get(nid).is_some_and(|n| {
+                matches!(n.kind, NodeKind::Const(_) | NodeKind::Prim(_))
+                    && !is_fallible_kind(n.kind)
+            }) && module.node_outputs(nid).unwrap_or(&[]).iter().all(|&v| {
+                module.edge_fact(v).is_none_or(|f| {
+                    f.purity == Purity::Pure && !crate::laws::guards::type_admits_atom(&f.ty)
+                })
+            });
+            if ok {
+                directives.push(HoistDirective { node: nid, kind });
+            }
+        }
+    }
+    HoistPlan {
+        directives,
+        ..HoistPlan::default()
+    }
+}
+
+/// Automatically discovers and hoists pure, total, loop-invariant allocations and
+/// constants out of `Theta` loops while preserving Perceus RC linearity and `@cryptosafe`.
+///
+/// # Errors
+/// Returns [`HoistError`] if input or post-hoist ZIR validation fails.
+pub fn hoist_pure_invariants(module: &ZirModule) -> Result<HoistOutcome, HoistError> {
+    let plan = discover_pure_hoist_plan(module);
+    hoist_invariant_subgraphs(module, &plan)
+}

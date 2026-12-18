@@ -1,13 +1,22 @@
-//! Verified reference-vs-optimized parity helpers for [`super::optimize_reuse`]
-//! and Value-Hole TRMC + unique reuse + `REFCOUNT_FRAME` workloads.
+//! Verified reference-vs-optimized parity helpers and pure-`Gamma`-bridged
+//! Perceus reuse-token pairing for [`super::optimize_reuse`].
 
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use zed_ds::{DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_intern::Interner;
 use zed_zir::{
-    ValueHoleEvalResult, ValueHoleEvalStats, ValueHoleNode, ValueHoleProgram, ZirModule,
-    eval_trmc_reference, eval_trmc_value_hole,
+    AliasClass, ApplyTarget, ClosureAllocMode, FuncId, IdSpan, ModuleRcPlan, NodeId, NodeKind,
+    PrimOp, RcOp, RegionId, RegionKind, ReuseDispatchKind, ReuseLayout, ReuseLoopPlan, ReuseScope,
+    ReuseSitePlan, ValueHoleEvalResult, ValueHoleEvalStats, ValueHoleNode, ValueHoleProgram,
+    ValueId, ZirModule, ZirType, alloc_layout, analyze_liveness, eval_trmc_reference,
+    eval_trmc_value_hole, infer_value_layouts,
 };
 
 use super::{ReuseOptConfig, ReuseOptError, ReuseOptResult, optimize_reuse, verify_reuse_opt_cert};
+use crate::hoist::is_fallible_kind;
 
 /// Structured before-vs-after execution and memory parity report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,13 +32,7 @@ pub struct ReuseParityReport {
 }
 
 /// Runs reference unoptimized evaluation against optimized Value-Hole TRMC +
-/// Perceus unique reuse + `REFCOUNT_FRAME` evaluation, proving:
-/// 1. Bit-identical outputs (both normal completion and early failure atoms),
-/// 2. `O(1)` stack depth (`opt.max_stack_depth == 1`) regardless of input depth,
-/// 3. Zero leaks (`live_objects == 0`) including mid-chain early abort,
-/// 4. Strictly non-increasing heap allocations (`0` steady-state allocations on
-///    unique reuse loops, `0` closure heap allocs on `FrameCallable` callbacks),
-/// 5. Exact `REFCOUNT_FRAME` sentinel semantics (`Dup`/`Drop` no-op, `TryReuse` false).
+/// Perceus unique reuse + `REFCOUNT_FRAME` evaluation.
 pub fn verify_value_hole_parity(
     input: &[i64],
     prog: ValueHoleProgram,
@@ -41,46 +44,33 @@ pub fn verify_value_hole_parity(
     check_value_hole_outcomes(input.len(), prog, &ref_res, &opt_res)
 }
 
-fn check_value_hole_outcomes(
+pub(super) fn check_value_hole_outcomes(
     input_len: usize,
     prog: ValueHoleProgram,
     ref_res: &ValueHoleEvalResult,
     opt_res: &ValueHoleEvalResult,
 ) -> Result<ReuseParityReport, ReuseOptError> {
+    let fail = |reason| Err(ReuseOptError::ParityMismatch { reason });
     if ref_res.outcome != opt_res.outcome {
-        return Err(ReuseOptError::ParityMismatch {
-            reason: "reference and Value-Hole TRMC outputs diverged",
-        });
+        return fail("reference and Value-Hole TRMC outputs diverged");
     }
     if opt_res.stats.max_stack_depth != 1 {
-        return Err(ReuseOptError::ParityMismatch {
-            reason: "Value-Hole TRMC did not execute in O(1) stack depth",
-        });
+        return fail("Value-Hole TRMC did not execute in O(1) stack depth");
     }
     if ref_res.stats.live_objects != 0 || opt_res.stats.live_objects != 0 {
-        return Err(ReuseOptError::ParityMismatch {
-            reason: "non-zero live_objects after teardown (memory leak)",
-        });
+        return fail("non-zero live_objects after teardown (memory leak)");
     }
     if !opt_res.stats.frame_sentinel_verified {
-        return Err(ReuseOptError::ParityMismatch {
-            reason: "REFCOUNT_FRAME sentinel invariant check failed",
-        });
+        return fail("REFCOUNT_FRAME sentinel invariant check failed");
     }
     if prog.input_unique && opt_res.stats.heap_cell_allocs != 0 {
-        return Err(ReuseOptError::ParityMismatch {
-            reason: "unique input reuse loop performed unexpected steady-state heap allocations",
-        });
+        return fail("unique input reuse loop performed unexpected steady-state heap allocations");
     }
     if prog.frame_callable_step && opt_res.stats.closure_heap_allocs != 0 {
-        return Err(ReuseOptError::ParityMismatch {
-            reason: "FrameCallable step closure performed unexpected heap allocation",
-        });
+        return fail("FrameCallable step closure performed unexpected heap allocation");
     }
     if opt_res.stats.heap_cell_allocs > ref_res.stats.heap_cell_allocs && ref_res.outcome.is_ok() {
-        return Err(ReuseOptError::ParityMismatch {
-            reason: "optimized path allocated more heap cells than reference path",
-        });
+        return fail("optimized path allocated more heap cells than reference path");
     }
     Ok(ReuseParityReport {
         ref_stats: ref_res.stats,
@@ -90,8 +80,7 @@ fn check_value_hole_outcomes(
     })
 }
 
-/// Runs [`optimize_reuse`] and independently verifies the emitted
-/// [`super::ReuseOptCert`], returning the verified [`ReuseOptResult`].
+/// Runs [`optimize_reuse`] and independently verifies the emitted [`super::ReuseOptCert`].
 pub fn verify_reuse_module_invariants(
     module: &ZirModule,
     interner: &Interner,
@@ -122,98 +111,369 @@ fn build_input_chain(input: &[i64], rc: isize) -> Vec<ValueHoleNode> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use zed_zir::{ValueHoleEvalResult, ValueHoleEvalStats, ValueHoleOp, ValueHoleProgram};
+#[derive(Clone, Copy)]
+enum DropLoc {
+    Entry(usize),
+    Post(NodeId, usize),
+}
 
-    use super::{ReuseOptError, check_value_hole_outcomes};
-
-    fn sample_outcomes() -> (ValueHoleProgram, ValueHoleEvalResult, ValueHoleEvalResult) {
-        let prog = ValueHoleProgram {
-            op: ValueHoleOp::MapAffine { scale: 2, bias: 1 },
-            input_unique: true,
-            frame_callable_step: true,
-        };
-        let ok_ref = ValueHoleEvalResult {
-            outcome: Ok(vec![3]),
-            stats: ValueHoleEvalStats {
-                heap_cell_allocs: 1,
-                closure_heap_allocs: 1,
-                in_place_reuses: 0,
-                max_stack_depth: 2,
-                live_objects: 0,
-                frame_sentinel_verified: true,
-            },
-        };
-        let ok_opt = ValueHoleEvalResult {
-            outcome: Ok(vec![3]),
-            stats: ValueHoleEvalStats {
-                heap_cell_allocs: 0,
-                closure_heap_allocs: 0,
-                in_place_reuses: 1,
-                max_stack_depth: 1,
-                live_objects: 0,
-                frame_sentinel_verified: true,
-            },
-        };
-        (prog, ok_ref, ok_opt)
+/// `O(V + E)` second-stage Perceus reuse-token pairing pass recovering same-size /
+/// same-layout allocations across pure, total `Gamma` nodes in `Theta`/`Gamma`/func regions.
+pub(super) fn strengthen_pure_gamma_reuses(
+    module: &ZirModule,
+    rc_plan: &mut ModuleRcPlan,
+    plan: &mut ReuseLoopPlan,
+) -> Result<bool, ReuseOptError> {
+    let liveness = analyze_liveness(module)?;
+    let layouts = infer_value_layouts(module, &liveness);
+    let scopes = compute_scopes(module);
+    let mut frame_vals = vec![false; module.values.len()];
+    for cs in &plan.closure_sites {
+        if cs.alloc_mode == ClosureAllocMode::FrameCallable
+            && let Some(s) = frame_vals.get_mut(cs.lambda_value.index())
+        {
+            *s = true;
+        }
     }
-
-    #[test]
-    fn parity_outcome_guard_rejects_outcome_stack_leak_and_sentinel() {
-        let (prog, ok_ref, ok_opt) = sample_outcomes();
-        assert!(check_value_hole_outcomes(1, prog, &ok_ref, &ok_opt).is_ok());
-        let mut bad = ok_opt.clone();
-        bad.outcome = Ok(vec![9]);
-        assert!(matches!(
-            check_value_hole_outcomes(1, prog, &ok_ref, &bad),
-            Err(ReuseOptError::ParityMismatch { .. })
-        ));
-        let mut bad_depth = ok_opt.clone();
-        bad_depth.stats.max_stack_depth = 2;
-        assert!(matches!(
-            check_value_hole_outcomes(1, prog, &ok_ref, &bad_depth),
-            Err(ReuseOptError::ParityMismatch { .. })
-        ));
-        let mut bad_leak = ok_opt.clone();
-        bad_leak.stats.live_objects = 1;
-        assert!(matches!(
-            check_value_hole_outcomes(1, prog, &ok_ref, &bad_leak),
-            Err(ReuseOptError::ParityMismatch { .. })
-        ));
-        let mut bad_sent = ok_opt;
-        bad_sent.stats.frame_sentinel_verified = false;
-        assert!(matches!(
-            check_value_hole_outcomes(1, prog, &ok_ref, &bad_sent),
-            Err(ReuseOptError::ParityMismatch { .. })
-        ));
+    let mut added = false;
+    for &rid in &liveness.region_postorder {
+        if region_has_restitution(rc_plan, rid) {
+            continue;
+        }
+        let scope = scopes
+            .get(rid.index())
+            .copied()
+            .unwrap_or(ReuseScope::AcyclicRegion);
+        added |= pair_region(module, rid, scope, &layouts, &frame_vals, rc_plan, plan);
     }
+    Ok(added)
+}
 
-    #[test]
-    fn parity_outcome_guard_rejects_alloc_regressions() {
-        let (prog, ok_ref, ok_opt) = sample_outcomes();
-        let mut bad_uniq = ok_opt.clone();
-        bad_uniq.stats.heap_cell_allocs = 1;
-        assert!(matches!(
-            check_value_hole_outcomes(1, prog, &ok_ref, &bad_uniq),
-            Err(ReuseOptError::ParityMismatch { .. })
-        ));
-        let mut bad_cls = ok_opt.clone();
-        bad_cls.stats.closure_heap_allocs = 1;
-        assert!(matches!(
-            check_value_hole_outcomes(1, prog, &ok_ref, &bad_cls),
-            Err(ReuseOptError::ParityMismatch { .. })
-        ));
-        let shared_prog = ValueHoleProgram {
-            input_unique: false,
-            frame_callable_step: false,
-            ..prog
+fn pair_region(
+    module: &ZirModule,
+    rid: RegionId,
+    scope: ReuseScope,
+    layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
+    frame_vals: &[bool],
+    rc_plan: &mut ModuleRcPlan,
+    plan: &mut ReuseLoopPlan,
+) -> bool {
+    let Some(order) = rc_plan.regions.get(rid).map(|r| r.node_order.clone()) else {
+        return false;
+    };
+    let mut pool: Vec<(ValueId, ReuseLayout, DropLoc)> = Vec::new();
+    let entry_ops = rc_plan
+        .regions
+        .get(rid)
+        .map_or(&[][..], |r| r.entry_ops.as_slice());
+    for (idx, &op) in entry_ops.iter().enumerate() {
+        push_cand(
+            op,
+            DropLoc::Entry(idx),
+            rid,
+            layouts,
+            frame_vals,
+            rc_plan,
+            &mut pool,
+        );
+    }
+    let (mut rem_entry, mut rem_post, mut added) =
+        (Vec::new(), BTreeMap::<NodeId, Vec<usize>>::new(), false);
+    for &nid in &order {
+        let Some(node) = module.nodes.get(nid) else {
+            continue;
         };
-        let mut bad_more = ok_opt;
-        bad_more.stats.heap_cell_allocs = 2;
-        assert!(matches!(
-            check_value_hole_outcomes(1, shared_prog, &ok_ref, &bad_more),
-            Err(ReuseOptError::ParityMismatch { .. })
-        ));
+        let ins = module.node_inputs(nid).unwrap_or(&[]);
+        if let Some(t_lay) = alloc_layout(module, nid)
+            && !rc_plan
+                .node(nid)
+                .is_some_and(|n| n.pre.iter().any(|op| matches!(op, RcOp::TryReuse { .. })))
+            && out_needs_rc(module, nid)
+            && let Some(pos) = pool
+                .iter()
+                .rposition(|(v, lay, _)| lay.is_compatible(t_lay) && !ins.contains(v))
+        {
+            let (from, from_layout, loc) = pool.swap_remove(pos);
+            if let Some(nops) = rc_plan.node_ops.get_mut(nid) {
+                nops.pre.push(RcOp::TryReuse {
+                    from,
+                    target_node: nid,
+                });
+            }
+            match loc {
+                DropLoc::Entry(i) => rem_entry.push(i),
+                DropLoc::Post(sn, i) => rem_post.entry(sn).or_default().push(i),
+            }
+            record_site(plan, rid, from, nid, from_layout, t_lay, scope);
+            added = true;
+        }
+        update_pool(module, node.kind, ins, &mut pool);
+        if let Some(nops) = rc_plan.node(nid) {
+            for (idx, &op) in nops.post.iter().enumerate() {
+                push_cand(
+                    op,
+                    DropLoc::Post(nid, idx),
+                    rid,
+                    layouts,
+                    frame_vals,
+                    rc_plan,
+                    &mut pool,
+                );
+            }
+        }
+    }
+    if added {
+        compact_removed_drops(rc_plan, rid, &mut rem_entry, rem_post);
+    }
+    added
+}
+
+fn compact_removed_drops(
+    rc_plan: &mut ModuleRcPlan,
+    rid: RegionId,
+    rem_entry: &mut [usize],
+    rem_post: BTreeMap<NodeId, Vec<usize>>,
+) {
+    if let Some(rp) = rc_plan.regions.get_mut(rid) {
+        remove_sorted(&mut rp.entry_ops, rem_entry);
+    }
+    for (sn, mut idxs) in rem_post {
+        if let Some(nops) = rc_plan.node_ops.get_mut(sn) {
+            remove_sorted(&mut nops.post, &mut idxs);
+        }
+    }
+}
+
+fn push_cand(
+    op: RcOp,
+    loc: DropLoc,
+    rid: RegionId,
+    layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
+    frame_vals: &[bool],
+    rc_plan: &ModuleRcPlan,
+    pool: &mut Vec<(ValueId, ReuseLayout, DropLoc)>,
+) {
+    let RcOp::Drop(v) = op else { return };
+    if matches!(rc_plan.alias(v), AliasClass::Shared | AliasClass::Borrowed)
+        || frame_vals.get(v.index()).copied().unwrap_or(false)
+        || rc_plan.callee_restitute.is_restitutable_value(rid, v)
+    {
+        return;
+    }
+    if let Some(lay) = layouts.get(v).copied().flatten() {
+        pool.push((v, lay, loc));
+    }
+}
+
+fn update_pool(
+    module: &ZirModule,
+    kind: NodeKind,
+    ins: &[ValueId],
+    pool: &mut Vec<(ValueId, ReuseLayout, DropLoc)>,
+) {
+    match kind {
+        NodeKind::Gamma { branches } if is_pure_total_gamma(module, branches) => {
+            pool.retain(|(v, _, _)| !ins.contains(v));
+        }
+        NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return => {}
+        NodeKind::Prim(op)
+            if !matches!(
+                op,
+                PrimOp::ArrayPush
+                    | PrimOp::ArrayPop
+                    | PrimOp::ArraySet
+                    | PrimOp::ArrayConcat
+                    | PrimOp::MapSet
+                    | PrimOp::MapRemove
+                    | PrimOp::SetInsert
+                    | PrimOp::SetRemove
+                    | PrimOp::RecordWith
+                    | PrimOp::SeqConcat
+                    | PrimOp::BytesConcat
+                    | PrimOp::StoreOp
+            ) => {}
+        _ => pool.clear(),
+    }
+}
+
+fn is_pure_total_gamma(module: &ZirModule, branches: IdSpan) -> bool {
+    module.gamma_branches(branches).is_some_and(|brs| {
+        brs.iter().all(|&rid| {
+            module.regions.get(rid).is_some_and(|reg| {
+                reg.nodes.iter().all(|&nid| {
+                    module.nodes.get(nid).is_some_and(|n| {
+                        matches!(
+                            n.kind,
+                            NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return
+                        ) || (matches!(n.kind, NodeKind::Prim(_)) && !is_fallible_kind(n.kind))
+                    })
+                })
+            })
+        })
+    })
+}
+
+fn region_has_restitution(rc_plan: &ModuleRcPlan, rid: RegionId) -> bool {
+    rc_plan.regions.get(rid).is_some_and(|rp| {
+        rp.node_order.iter().any(|&nid| {
+            rc_plan.restituted_calls.contains_key(&nid)
+                || rc_plan
+                    .node(nid)
+                    .is_some_and(|n| n.post.iter().any(|op| matches!(op, RcOp::Restitute { .. })))
+        })
+    })
+}
+
+fn out_needs_rc(module: &ZirModule, nid: NodeId) -> bool {
+    module
+        .node_outputs(nid)
+        .and_then(|o| o.first().copied())
+        .is_some_and(|out| {
+            module.edge_fact(out).is_none_or(|f| {
+                !matches!(
+                    f.ty,
+                    ZirType::Bool | ZirType::F64 | ZirType::F32 | ZirType::Unit | ZirType::Never
+                )
+            })
+        })
+}
+
+fn record_site(
+    plan: &mut ReuseLoopPlan,
+    region: RegionId,
+    from: ValueId,
+    target_node: NodeId,
+    from_layout: ReuseLayout,
+    target_layout: ReuseLayout,
+    scope: ReuseScope,
+) {
+    plan.reuse_sites.push(ReuseSitePlan {
+        region,
+        from,
+        target_node,
+        from_layout,
+        target_layout,
+        size_class: from_layout.size_class(),
+        scope,
+        dispatch: ReuseDispatchKind::DynamicCheckRcOne,
+        composes_with_dismantle: false,
+        respects_restitution: false,
+    });
+    plan.stats.total_reuse_sites += 1;
+    plan.stats.dynamic_rc_reuses += 1;
+    match scope {
+        ReuseScope::ThetaLoop => plan.stats.theta_loop_reuses += 1,
+        ReuseScope::RecursiveFunc => plan.stats.recursive_func_reuses += 1,
+        ReuseScope::AcyclicRegion => {}
+    }
+}
+
+fn remove_sorted(ops: &mut Vec<RcOp>, idxs: &mut [usize]) {
+    if idxs.is_empty() {
+        return;
+    }
+    idxs.sort_unstable();
+    let (mut rem, mut cur) = (0usize, 0usize);
+    ops.retain(|_| {
+        while rem < idxs.len() && idxs[rem] < cur {
+            rem += 1;
+        }
+        let drop_it = rem < idxs.len() && idxs[rem] == cur;
+        cur += 1;
+        !drop_it
+    });
+}
+
+fn compute_scopes(module: &ZirModule) -> Vec<ReuseScope> {
+    let (r_len, f_len) = (module.regions.len(), module.funcs.len());
+    let (mut owner, mut in_theta, mut stack) = (vec![None; r_len], vec![false; r_len], Vec::new());
+    for (fid, func) in module.funcs.iter_enumerated() {
+        stack.push((func.body, fid, false));
+    }
+    while let Some((rid, fid, th)) = stack.pop() {
+        if rid.index() >= r_len || owner[rid.index()].is_some() {
+            continue;
+        }
+        owner[rid.index()] = Some(fid);
+        let is_th = th
+            || module
+                .regions
+                .get(rid)
+                .is_some_and(|r| r.kind == RegionKind::ThetaBody);
+        in_theta[rid.index()] = is_th;
+        if let Some(reg) = module.regions.get(rid) {
+            for &nid in &reg.nodes {
+                if let Some(n) = module.nodes.get(nid) {
+                    push_children(module, n.kind, fid, is_th, &mut stack);
+                }
+            }
+        }
+    }
+    let mut gb = DiGraphBuilder::with_nodes(f_len);
+    for (_, n) in module.nodes.iter_enumerated() {
+        if let NodeKind::Apply {
+            target: ApplyTarget::Direct(c),
+        } = n.kind
+            && let Some(caller) = owner.get(n.region.index()).copied().flatten()
+            && c.index() < f_len
+        {
+            gb.add_edge(DsNodeId(caller.0), DsNodeId(c.0));
+        }
+    }
+    let cg = gb.build();
+    let mut rec = vec![false; f_len];
+    for comp in &tarjan_scc(&cg).components {
+        if comp.len() > 1 || comp.first().is_some_and(|&u| cg.successors(u).contains(&u)) {
+            for &u in comp {
+                rec[u.index()] = true;
+            }
+        }
+    }
+    (0..r_len)
+        .map(|i| {
+            if in_theta[i] {
+                ReuseScope::ThetaLoop
+            } else if owner[i].is_some_and(|f| rec[f.index()]) {
+                ReuseScope::RecursiveFunc
+            } else {
+                ReuseScope::AcyclicRegion
+            }
+        })
+        .collect()
+}
+
+fn push_children(
+    module: &ZirModule,
+    kind: NodeKind,
+    fid: FuncId,
+    th: bool,
+    stack: &mut Vec<(RegionId, FuncId, bool)>,
+) {
+    match kind {
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => stack.push((body, fid, th)),
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                stack.push((br, fid, th));
+            }
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            stack.push((body, fid, th));
+            for arm in module.else_arms(arms).unwrap_or(&[]) {
+                stack.push((arm.handler, fid, th));
+            }
+            if let Some(d) = default_arm {
+                stack.push((d, fid, th));
+            }
+        }
+        _ => {}
     }
 }

@@ -3,7 +3,53 @@
 
 use crate::rt_archive_abi::ARCHIVE_ABI_PREFIX;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Minimum host total RAM (KiB) required for monolithic `lto = "fat"` archive builds.
+const FAT_LTO_MIN_TOTAL_KIB: u64 = 12 * 1024 * 1024;
+/// Minimum host available RAM (KiB) required for monolithic `lto = "fat"` archive builds.
+const FAT_LTO_MIN_AVAIL_KIB: u64 = 3 * 1024 * 1024;
+
+/// Returns `true` when `ZED_AOT_RT_LOW_MEM` is enabled or host RAM is constrained
+/// (`< 12 GiB` total or `< 3 GiB` available on Linux `/proc/meminfo`), switching
+/// `libzed_aot_rt.a` from monolithic `lto = "fat"` / `cgu = 1` to `lto = "thin"` /
+/// `cgu = 4` so nested archive builds fit comfortably inside 8 GiB / 0-swap VMs.
+pub(crate) fn low_mem_archive_mode() -> bool {
+    if let Ok(val) = std::env::var("ZED_AOT_RT_LOW_MEM") {
+        let v = val.trim();
+        if v == "1" || v.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if v == "0" || v.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return false;
+    };
+    let mut total_kib: Option<u64> = None;
+    let mut avail_kib: Option<u64> = None;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+    }
+    total_kib.is_some_and(|t| t < FAT_LTO_MIN_TOTAL_KIB)
+        || avail_kib.is_some_and(|a| a < FAT_LTO_MIN_AVAIL_KIB)
+}
+
+/// Resolves the default `libzed_aot_rt.a` cache directory, honoring `ZED_AOT_RT_CACHE_DIR`
+/// so multiple sibling workers on one VM can share a single cached archive.
+pub(crate) fn env_archive_cache_dir(ws_root: &Path) -> PathBuf {
+    if let Some(val) = std::env::var_os("ZED_AOT_RT_CACHE_DIR")
+        && !val.is_empty()
+    {
+        return PathBuf::from(val);
+    }
+    ws_root.join("build/cargo/zed-aot-rt")
+}
 
 /// Canonical list of `zed-codegen` runtime shim modules embedded into
 /// `libzed_aot_rt.a` and hashed into its content-addressed cache key.
@@ -52,6 +98,11 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
 pub(crate) fn render_archive_cargo_toml(ws_root: &Path) -> String {
     let rt_dir = ws_root.join("crates/zed-rt");
     let num_dir = ws_root.join("crates/zed-num");
+    let (lto_mode, cgu) = if low_mem_archive_mode() {
+        ("thin", 4u32)
+    } else {
+        ("fat", 1u32)
+    };
     format!(
         r#"[workspace]
 
@@ -71,8 +122,9 @@ zed-rt = {{ path = {:?} }}
 
 [profile.release]
 opt-level = "z"
-lto = "fat"
-codegen-units = 1
+lto = "{lto_mode}"
+codegen-units = {cgu}
+strip = "debuginfo"
 panic = "abort"
 
 [lints.rust]

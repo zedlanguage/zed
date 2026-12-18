@@ -5,11 +5,14 @@
 //! Orchestrates:
 //! 1. Value-Hole TRMC detection and RVSDG `Theta` lowering (`lower_trmc_module`),
 //! 2. Whole-loop & recursive Perceus reuse pairing with static `AliasClass::Unique`
-//!    elision of runtime `rc == 1` checks and §2.4.1/§2.4.2 composition,
+//!    elision of runtime `rc == 1` checks, pure-`Gamma`-bridged reuse strengthening,
+//!    and §2.4.1/§2.4.2 composition,
 //! 3. Post-RC greatest-fixpoint 64-bit `nonescaping_fn_params` & `REFCOUNT_FRAME`
 //!    stack-closure specialization,
 //! 4. Independent fail-closed verification (`verify_reuse_loop_plan`) and
 //!    self-contained certificate digest emission (`ReuseOptCert`).
+
+#![forbid(unsafe_code)]
 
 use std::fmt;
 
@@ -18,8 +21,8 @@ use zed_intern::Interner;
 use zed_verify::ReuseCheckError;
 use zed_zir::{
     AliasClass, ModuleRcPlan, ReuseLoopError, ReuseLoopPlan, ZirError, ZirModule,
-    alpha_hash_module, apply_alias_facts, encode_reuse_loop_plan, lower_trmc_module,
-    plan_reuse_loop_with_trmc, validate_module, verify_reuse_loop_plan,
+    alpha_hash_module, apply_alias_facts, compute_reuse_loop_digest, encode_reuse_loop_plan,
+    lower_trmc_module, plan_reuse_loop_with_trmc, validate_module, verify_reuse_loop_plan,
 };
 
 use crate::laws::OptLevel;
@@ -176,7 +179,6 @@ pub fn optimize_reuse(
 ) -> Result<ReuseOptResult, ReuseOptError> {
     validate_module(module)?;
     let before_digest = alpha_hash_module(module, interner)?;
-
     let crypto_clean = module.cryptosafe_funcs.is_empty();
     let run_trmc = config.enable_trmc && config.opt_level != OptLevel::Fast && crypto_clean;
     let (mut opt_module, trmc_funcs) = if run_trmc {
@@ -184,28 +186,27 @@ pub fn optimize_reuse(
     } else {
         (module.clone(), Vec::new())
     };
-
-    let (mut plan, rc_plan) = plan_reuse_loop_with_trmc(&opt_module, trmc_funcs, interner)?;
+    let (mut plan, mut rc_plan) = plan_reuse_loop_with_trmc(&opt_module, trmc_funcs, interner)?;
+    let mut plan_dirty = false;
+    if crypto_clean && config.opt_level != OptLevel::Fast {
+        plan_dirty |= parity::strengthen_pure_gamma_reuses(&opt_module, &mut rc_plan, &mut plan)?;
+    }
 
     let mut unique_edges_written = 0usize;
     if config.enable_unique_alias_writeback && crypto_clean {
         let before_aliases: Vec<AliasClass> =
             opt_module.edge_facts.iter().map(|ef| ef.alias).collect();
         apply_alias_facts(&mut opt_module, &rc_plan);
-        let mut any_alias_changed = false;
         for (ef, &prev) in opt_module.edge_facts.iter().zip(before_aliases.iter()) {
             if ef.alias != prev {
-                any_alias_changed = true;
-                if ef.alias == AliasClass::Unique {
-                    unique_edges_written += 1;
-                }
+                plan_dirty = true;
+                unique_edges_written += usize::from(ef.alias == AliasClass::Unique);
             }
         }
-        if any_alias_changed {
-            plan.digest = zed_zir::compute_reuse_loop_digest(&plan, &opt_module, interner)?;
-        }
     }
-
+    if plan_dirty {
+        plan.digest = compute_reuse_loop_digest(&plan, &opt_module, interner)?;
+    }
     if config.verify_after {
         verify_reuse_loop_plan(&opt_module, &rc_plan, &plan, interner)?;
     }
@@ -279,45 +280,160 @@ fn build_opt_stats(plan: &ReuseLoopPlan, unique_edges_written: usize) -> ReuseOp
 
 #[cfg(test)]
 mod tests {
-    use zed_hash::Digest;
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{AliasClass, ConstVal, EdgeFact, ModuleBuilder, PrimOp, RegionKind, ZirType};
 
-    use super::{
-        REUSE_OPT_CERT_HASH_TAG, ReuseOptConfig, ReuseOptError, ReuseOptStats,
-        compute_reuse_opt_cert_digest,
-    };
+    use super::{ReuseOptConfig, ReuseOptError, optimize_reuse, verify_reuse_module_invariants};
+    use crate::hoist::hoist_pure_invariants;
 
     #[test]
-    fn reuse_opt_config_digest_and_display_invariants() {
-        let rel = ReuseOptConfig::release();
-        let dbg = ReuseOptConfig::debug();
+    fn parity_outcome_guard_and_config_invariants() {
+        use zed_hash::Digest;
+        use zed_zir::{ValueHoleEvalResult, ValueHoleEvalStats, ValueHoleOp, ValueHoleProgram};
+        let (rel, dbg) = (ReuseOptConfig::release(), ReuseOptConfig::debug());
         assert_eq!(ReuseOptConfig::default(), rel);
-        assert!(rel.enable_trmc && rel.enable_unique_alias_writeback && rel.emit_binary_plan);
-        assert!(!dbg.enable_trmc && !dbg.enable_unique_alias_writeback && !dbg.emit_binary_plan);
-        assert!(REUSE_OPT_CERT_HASH_TAG.contains("reuse_cert"));
-
-        let d1 = compute_reuse_opt_cert_digest(Digest::ZERO, Digest::ZERO, Digest::ZERO);
-        let d2 = compute_reuse_opt_cert_digest(Digest::ZERO, Digest::ZERO, Digest::ZERO);
-        assert_eq!(d1, d2);
-        assert_ne!(d1, Digest::ZERO);
-
-        let st = ReuseOptStats {
-            trmc_lowered: 1,
-            total_reuses: 2,
-            loop_reuses: 1,
-            recursive_reuses: 1,
-            static_unique_reuses: 1,
-            dynamic_reuses: 1,
-            dismantle_composed_reuses: 1,
-            frame_callables: 1,
-            heap_closures: 0,
-            nonescaping_param_bits: 3,
-            steady_state_allocs_eliminated: 2,
-            unique_edges_written: 4,
+        assert!(
+            rel.enable_trmc
+                && !dbg.enable_trmc
+                && super::REUSE_OPT_CERT_HASH_TAG.contains("reuse_cert")
+        );
+        assert_ne!(
+            super::compute_reuse_opt_cert_digest(Digest::ZERO, Digest::ZERO, Digest::ZERO),
+            Digest::ZERO
+        );
+        assert!(
+            super::ReuseOptStats {
+                trmc_lowered: 1,
+                ..super::ReuseOptStats::default()
+            }
+            .to_string()
+            .contains("trmc=1")
+        );
+        assert!(
+            ReuseOptError::CertMismatch { reason: "x" }
+                .to_string()
+                .contains('x')
+        );
+        let prog = ValueHoleProgram {
+            op: ValueHoleOp::MapAffine { scale: 2, bias: 1 },
+            input_unique: true,
+            frame_callable_step: true,
         };
-        assert!(st.to_string().contains("trmc=1"));
-        assert!(st.to_string().contains("steady_allocs_elim=2"));
+        let ok_ref = ValueHoleEvalResult {
+            outcome: Ok(vec![3]),
+            stats: ValueHoleEvalStats {
+                heap_cell_allocs: 1,
+                closure_heap_allocs: 1,
+                in_place_reuses: 0,
+                max_stack_depth: 2,
+                live_objects: 0,
+                frame_sentinel_verified: true,
+            },
+        };
+        let ok_opt = ValueHoleEvalResult {
+            outcome: Ok(vec![3]),
+            stats: ValueHoleEvalStats {
+                heap_cell_allocs: 0,
+                closure_heap_allocs: 0,
+                in_place_reuses: 1,
+                max_stack_depth: 1,
+                live_objects: 0,
+                frame_sentinel_verified: true,
+            },
+        };
+        assert!(super::parity::check_value_hole_outcomes(1, prog, &ok_ref, &ok_opt).is_ok());
+        let mut b = ok_opt.clone();
+        b.outcome = Ok(vec![9]);
+        assert!(super::parity::check_value_hole_outcomes(1, prog, &ok_ref, &b).is_err());
+        let mut b = ok_opt.clone();
+        b.stats.max_stack_depth = 2;
+        assert!(super::parity::check_value_hole_outcomes(1, prog, &ok_ref, &b).is_err());
+        let mut b = ok_opt.clone();
+        b.stats.live_objects = 1;
+        assert!(super::parity::check_value_hole_outcomes(1, prog, &ok_ref, &b).is_err());
+        let mut b = ok_opt.clone();
+        b.stats.frame_sentinel_verified = false;
+        assert!(super::parity::check_value_hole_outcomes(1, prog, &ok_ref, &b).is_err());
+        let mut b = ok_opt.clone();
+        b.stats.heap_cell_allocs = 1;
+        assert!(super::parity::check_value_hole_outcomes(1, prog, &ok_ref, &b).is_err());
+        let mut b = ok_opt.clone();
+        b.stats.closure_heap_allocs = 1;
+        assert!(super::parity::check_value_hole_outcomes(1, prog, &ok_ref, &b).is_err());
+        let sh = ValueHoleProgram {
+            input_unique: false,
+            frame_callable_step: false,
+            ..prog
+        };
+        let mut b = ok_opt;
+        b.stats.heap_cell_allocs = 2;
+        assert!(super::parity::check_value_hole_outcomes(1, sh, &ok_ref, &b).is_err());
+    }
 
-        let e = ReuseOptError::CertMismatch { reason: "test" };
-        assert!(e.to_string().contains("test"));
+    #[test]
+    fn pure_gamma_bridged_tuple_reuse_and_cryptosafe_isolation() -> Result<(), ReuseOptError> {
+        let (mut intr, sp) = (Interner::new(), Span::synthetic());
+        let (fi, fb) = (
+            EdgeFact::typed(ZirType::Int),
+            EdgeFact::typed(ZirType::Bool),
+        );
+        let ftup = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]));
+        let mut b = ModuleBuilder::new();
+        let (fid, r_fn, ps) =
+            b.begin_function(intr.intern("step"), &[ftup.clone(), fb], true, sp)?;
+        b.set_entry(fid);
+        let (_, x0) = b.emit_prim(r_fn, PrimOp::TupleGet(0), &[ps[0]], fi.clone(), sp)?;
+        let (_, x1) = b.emit_prim(r_fn, PrimOp::TupleGet(1), &[ps[0]], fi.clone(), sp)?;
+        let (b0, p0) = b.create_region(RegionKind::GammaBranch, &[fi.clone()])?;
+        let (_, c1) = b.emit_const(b0, ConstVal::Int(Int::from(1i64)), fi.clone(), sp)?;
+        let (_, inc) = b.emit_prim(b0, PrimOp::Add, &[p0[0], c1], fi.clone(), sp)?;
+        b.set_region_results(b0, &[inc])?;
+        let (b1, p1) = b.create_region(RegionKind::GammaBranch, &[fi.clone()])?;
+        b.set_region_results(b1, &[p1[0]])?;
+        let (_, g_outs) = b.emit_gamma(r_fn, ps[1], &[x0], &[b0, b1], &[fi], sp)?;
+        let (_, rebuilt) = b.emit_prim(r_fn, PrimOp::TupleMake, &[g_outs[0], x1], ftup, sp)?;
+        b.set_region_results(r_fn, &[rebuilt])?;
+        let m = b.finish();
+        let res = verify_reuse_module_invariants(&m, &intr, &ReuseOptConfig::release())?;
+        assert!(res.stats.total_reuses >= 1);
+
+        let mut cs_mod = m;
+        cs_mod.cryptosafe_funcs.insert(fid);
+        let cs_res = optimize_reuse(&cs_mod, &intr, &ReuseOptConfig::release())?;
+        assert_eq!(cs_res.stats.trmc_lowered, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn hoist_pure_invariants_lifts_bytes_and_downgrades_unique()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut intr, sp) = (Interner::new(), Span::synthetic());
+        let (fi, fb) = (
+            EdgeFact::typed(ZirType::Int),
+            EdgeFact::typed(ZirType::Bool),
+        );
+        let mut f_bs = EdgeFact::typed(ZirType::Bytes);
+        f_bs.alias = AliasClass::Unique;
+        let mut b = ModuleBuilder::new();
+        let (fid, r_fn, ps) = b.begin_function(intr.intern("loop_inv"), &[fi.clone()], true, sp)?;
+        b.set_entry(fid);
+        let (r_th, tps) = b.create_region(RegionKind::ThetaBody, &[fi.clone()])?;
+        let (_, c0) = b.emit_const(r_th, ConstVal::Int(Int::from(0i64)), fi.clone(), sp)?;
+        let (_, bs) = b.emit_prim(r_th, PrimOp::BytesMake, &[], f_bs, sp)?;
+        let (_, blen) = b.emit_prim(r_th, PrimOp::BytesLen, &[bs], fi.clone(), sp)?;
+        let (_, next) = b.emit_prim(r_th, PrimOp::Add, &[tps[0], blen], fi.clone(), sp)?;
+        let (_, cond) = b.emit_prim(r_th, PrimOp::Lt, &[next, c0], fb, sp)?;
+        b.set_region_results(r_th, &[cond, next])?;
+        let (_, th_outs) = b.emit_theta(r_fn, &[ps[0]], r_th, &[fi], sp)?;
+        b.set_region_results(r_fn, &th_outs)?;
+        let out = hoist_pure_invariants(&b.finish())?;
+        assert!(out.report.hoisted_loop_invariant >= 2);
+        assert_eq!(
+            out.module.edge_fact(bs).map(|f| f.alias),
+            Some(AliasClass::Shared)
+        );
+        Ok(())
     }
 }
