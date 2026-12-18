@@ -29,23 +29,26 @@ import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_new};
 
+/// Total singleton-key map of benchmark constants.
+BENCH_K = { #zero -> 0, #one -> 1, #two -> 2, #four -> 4, #modFour -> 4 };
+
 /// Named benchmark constants.
-BENCH_ZERO = 0;
+BENCH_ZERO = BENCH_K[#zero];
 
 /// Benchmark constant `1`.
-BENCH_ONE = 1;
+BENCH_ONE = BENCH_K[#one];
 
 /// Benchmark constant `2`.
-BENCH_TWO = 2;
+BENCH_TWO = BENCH_K[#two];
 
 /// Benchmark constant `4`.
-BENCH_FOUR = 4;
+BENCH_FOUR = BENCH_K[#four];
 
 /// File-local numeric constants.
 local K = { #benchTen -> 10, #benchStageCount -> 4 };
 
 /// Benchmark modulus `4`.
-BENCH_MOD_FOUR = 4;
+BENCH_MOD_FOUR = BENCH_K[#modFour];
 
 /// Appends one single-output node into region [rid].
 local emit_n(m: ZirModule, rid: RegionId, kind: NodeKind, inputs: [ValueId], ty: ZirType) -> (

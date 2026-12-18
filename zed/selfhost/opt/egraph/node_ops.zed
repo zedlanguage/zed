@@ -25,17 +25,8 @@ import opt.egraph.node_limits.{
 };
 import zir.arr.{get_int, sort_ints};
 
-/// 30-bit inline hash mask (`2^30 - 1`).
-local HASH_MASK_30 = 1073741823;
-
-/// 30-bit LCG hash multiplier keeping products below `2^60`.
-local HASH_LCG_MUL_30 = 506952113;
-
-/// Numerical Recipes 32-bit LCG increment (`1013904223`).
-local HASH_LCG_INC_30 = 1013904223;
-
-/// Initial 30-bit structural hash seed for `ENode` hashconsing.
-local HASH_SEED_30 = 81196261;
+/// Total singleton-key map for 30-bit LCG structural hashconsing parameters.
+local HASH30 = { #mask -> 1073741823, #lcgMul -> 506952113, #lcgInc -> 1013904223, #seed -> 81196261 };
 
 /// Compares two integers, returning `-1`, `0`, or `1`.
 ///
@@ -122,10 +113,10 @@ enode_cmp(a: ENode, b: ENode) -> int {
 /// ## Returns
 /// Updated 30-bit unsigned hash accumulator (`< 2^30`).
 local mix64(h: int, v: int) -> int {
-  mask = HASH_MASK_30;
+  mask = HASH30[#mask];
   // Keep every intermediate product strictly below 2^60 so Zed stays in inline small-int arithmetic.
   x = bitAnd(bitXor(h, bitAnd(v, mask)), mask);
-  y = bitAnd(x * HASH_LCG_MUL_30 + HASH_LCG_INC_30, mask);
+  y = bitAnd(x * HASH30[#lcgMul] + HASH30[#lcgInc], mask);
   bitAnd(bitXor(y, shr(y, 13)), mask)
 }
 
@@ -137,7 +128,7 @@ local mix64(h: int, v: int) -> int {
 /// ## Returns
 /// Non-negative hash integer suitable for open-addressed hashcons probing.
 enode_hash_key(n: ENode) -> int {
-  h0 = mix64(mix64(HASH_SEED_30, n.tag), n.op);
+  h0 = mix64(mix64(HASH30[#seed], n.tag), n.op);
   // Fold variant-specific literal payload into `h1`.
   h1 = if n.tag == ENODE_TAG[#constInt] || n.tag == ENODE_TAG[#constF64] || n.tag == ENODE_TAG[#constF32] {
     mix64(mix64(h0, n.i_val), shr(n.i_val, 30))

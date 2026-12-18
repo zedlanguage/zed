@@ -468,7 +468,7 @@ analyze_contify_sccs(m: ZirModule, cfg: ContifySccConfig) -> [SccCandidate] = if
   }.out
 };
 
-/// Runs certified Mutual Tail-Call SCC Contification analysis and emits a verifiable [ContifySccCert].
+/// Runs certified Mutual Tail-Call SCC Contification analysis and emits a verifiable `ContifySccCert`.
 contify_scc_module(m: ZirModule, interner: StringInterner, cfg: ContifySccConfig) -> #ok(ContifySccResult)
   | #err(ContifySccError) = match validate_module(m) {
   #err(e) -> #err(#invalidZir(e)),

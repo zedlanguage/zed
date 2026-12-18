@@ -12,20 +12,28 @@
 //! - Mirrors: crates/zed-opt/src/sm_fuse/product.rs
 //! - Mirrors: crates/zed-opt/src/sm_fuse/emit_helpers.rs
 
+/// Total singleton-key map of Law M4 state-machine fusion bounds.
+SM_FUSE_LIMITS = {
+  #maxCalleeNodes -> 256,
+  #maxProductStateVars -> 16,
+  #maxEmissionSites -> 4,
+  #minGrowthBaseline -> 128,
+};
+
 /// Default maximum ZIR node count for a producer or consumer callee to inline.
-DEFAULT_SM_FUSE_MAX_CALLEE_NODES = 256;
+DEFAULT_SM_FUSE_MAX_CALLEE_NODES = SM_FUSE_LIMITS[#maxCalleeNodes];
 
 /// Default maximum combined loop-carried state variables in a fused product.
-DEFAULT_MAX_PRODUCT_STATE_VARS = 16;
+DEFAULT_MAX_PRODUCT_STATE_VARS = SM_FUSE_LIMITS[#maxProductStateVars];
 
 /// Default maximum emission (`ArrayPush`) sites per producer step.
-DEFAULT_MAX_EMISSION_SITES_PER_STEP = 4;
+DEFAULT_MAX_EMISSION_SITES_PER_STEP = SM_FUSE_LIMITS[#maxEmissionSites];
 
 /// File-local numeric constants.
 local K = { #defaultMaxModuleGrowthPct -> 150, #percentBase -> 100, #maxPassItersPerFunc -> 8 };
 
 /// Minimum baseline node count floor for module growth checks.
-MIN_GROWTH_BASELINE_NODES = 128;
+MIN_GROWTH_BASELINE_NODES = SM_FUSE_LIMITS[#minGrowthBaseline];
 
 /// Configuration bounds for Law M4 state-machine product co-specialization.
 struct SmFuseConfig {

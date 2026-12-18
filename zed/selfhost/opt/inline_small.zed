@@ -94,12 +94,15 @@ local empty_func_summary(id: int) -> InlineFuncSummary = InlineFuncSummary(
 );
 
 /// Increments the skip counter in [st] for skip category [kind].
-local add_skip(st: InlineSmallStats, kind: int) -> InlineSmallStats = st with {
-  skipped_recursive = st.skipped_recursive + (if kind == 0 then 1 else 0),
-  skipped_cryptosafe = st.skipped_cryptosafe + (if kind == 1 then 1 else 0),
-  skipped_impure_or_ports = st.skipped_impure_or_ports + (if kind == 2 then 1 else 0),
-  skipped_too_large = st.skipped_too_large + (if kind == 3 then 1 else 0),
-  skipped_budget = st.skipped_budget + (if kind == 4 then 1 else 0),
+local add_skip(
+  st: InlineSmallStats,
+  kind: #recursive | #cryptosafe | #impureOrPorts | #tooLarge | #budget,
+) -> InlineSmallStats = st with {
+  skipped_recursive = st.skipped_recursive + (if kind == #recursive then 1 else 0),
+  skipped_cryptosafe = st.skipped_cryptosafe + (if kind == #cryptosafe then 1 else 0),
+  skipped_impure_or_ports = st.skipped_impure_or_ports + (if kind == #impureOrPorts then 1 else 0),
+  skipped_too_large = st.skipped_too_large + (if kind == #tooLarge then 1 else 0),
+  skipped_budget = st.skipped_budget + (if kind == #budget then 1 else 0),
 };
 
 /// Records an inlined call [site] in [st], counting constant folds when [fold] holds.
@@ -211,21 +214,21 @@ inline_plan_sweep(
       );
     if site.caller_id >= 0 && site.caller_id < n && site.callee_id >= 0 && site.callee_id < n {
       if site.caller_id == site.callee_id {
-        st' = add_skip(st, 0);
+        st' = add_skip(st, #recursive);
       } else {
         caller = funcs[site.caller_id] else #outOfBounds -> empty_func_summary(0);
         callee = funcs[site.callee_id] else #outOfBounds -> empty_func_summary(0);
         if caller.is_cryptosafe != callee.is_cryptosafe {
-          st' = add_skip(st, 1);
+          st' = add_skip(st, #cryptosafe);
         } else {
           caller_rec = rec_mask[site.caller_id] else #outOfBounds -> false;
           is_rec = rec_mask[site.callee_id] else #outOfBounds -> true;
           cur_cg = cg[site.caller_id] else #outOfBounds -> 0;
           match inline_classify_callee(callee, is_rec, cfg) {
             #eligible(nc) -> if caller_rec && callee.callees.len > 0 {
-              st' = add_skip(st, 0);
+              st' = add_skip(st, #recursive);
             } else if mg + nc > mod_budget || cur_cg + nc > cfg.max_caller_growth {
-              st' = add_skip(st, 4);
+              st' = add_skip(st, #budget);
             } else {
               st' = add_inlined(st, site, cfg.fold_projections);
               mg' = mg + nc;
@@ -234,13 +237,13 @@ inline_plan_sweep(
               } else { cg };
             },
             #recursive -> {
-              st' = add_skip(st, 0);
+              st' = add_skip(st, #recursive);
             },
             #impureOrSpecial -> {
-              st' = add_skip(st, 2);
+              st' = add_skip(st, #impureOrPorts);
             },
             #tooLarge -> {
-              st' = add_skip(st, 3);
+              st' = add_skip(st, #tooLarge);
             },
           }
         }

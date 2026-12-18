@@ -1,4 +1,4 @@
-//! Closure Defunctionalization & Known-Closure Devirtualization Pass (`docs/TODO.md` §6.1).
+//! Closure Defunctionalization & Known-Closure Devirtualization Pass (§6.1).
 //!
 //! Mirrors: crates/zed-opt/src/closure_defunc/mod.rs Mirrors: crates/zed-opt/src/closure_defunc/plan.rs
 //! Mirrors: crates/zed-opt/src/closure_defunc/analyze.rs Mirrors:
@@ -6,17 +6,25 @@
 //! Mirrors: crates/zed-opt/src/closure_defunc/rewrite.rs Mirrors: crates/zed-opt/src/closure_defunc/prune.rs
 //! Mirrors: crates/zed-opt/src/closure_defunc/verify.rs
 
+/// Total singleton-key map of closure defunctionalization bounds.
+CLOSURE_DEFUNC_LIMITS = {
+  #maxSwitchTags -> 4,
+  #maxFactoryNodes -> 16,
+  #maxCaptures -> 8,
+  #maxCertSwitchTags -> 4,
+};
+
 /// Default maximum distinct lambda tags lowered to a tagged-switch `Gamma`.
-DEFAULT_MAX_SWITCH_TAGS = 4;
+DEFAULT_MAX_SWITCH_TAGS = CLOSURE_DEFUNC_LIMITS[#maxSwitchTags];
 
 /// Default maximum ZIR node count in a pure closure-returning factory body.
-DEFAULT_MAX_FACTORY_NODES = 16;
+DEFAULT_MAX_FACTORY_NODES = CLOSURE_DEFUNC_LIMITS[#maxFactoryNodes];
 
 /// Default maximum unboxed capture count per specialized closure.
-DEFAULT_MAX_CAPTURES = 8;
+DEFAULT_MAX_CAPTURES = CLOSURE_DEFUNC_LIMITS[#maxCaptures];
 
 /// Hard upper bound on tagged-switch variants accepted by the tiny-TCB certificate verifier.
-MAX_CERT_SWITCH_TAGS = 4;
+MAX_CERT_SWITCH_TAGS = CLOSURE_DEFUNC_LIMITS[#maxCertSwitchTags];
 
 /// Configuration bounds for closure defunctionalization and devirtualization.
 struct ClosureDefuncConfig {

@@ -21,14 +21,17 @@ local K = {
   #threeStateSlots -> 3,
 };
 
+/// Total singleton-key map of Law M6 codec-fusion structural limits.
+CODEC_FUSE_LIMITS = { #minChainStages -> 2, #codecApplyArity -> 3, #oneStateSlot -> 1 };
+
 /// Minimum number of stages required to fuse a codec chain.
-MIN_CHAIN_STAGES = 2;
+MIN_CHAIN_STAGES = CODEC_FUSE_LIMITS[#minChainStages];
 
 /// Codec stage application arity.
-CODEC_APPLY_ARITY = 3;
+CODEC_APPLY_ARITY = CODEC_FUSE_LIMITS[#codecApplyArity];
 
 /// Single state slot count.
-ONE_STATE_SLOT = 1;
+ONE_STATE_SLOT = CODEC_FUSE_LIMITS[#oneStateSlot];
 
 /// Push-automaton arity class of a recognized codec stage.
 type StageArity = #oneToN | #nToOne | #sink;

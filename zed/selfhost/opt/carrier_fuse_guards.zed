@@ -17,35 +17,49 @@ import zir.ir.{Node, Region, ValueDef, ZirModule};
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 import zir.ir_ops.{ElseArm, NodeKind, PrimOp, id_span_empty, id_span_new};
 
+/// Total singleton-key map of Law M5 carrier-fusion structural limits and slot indices.
+CARRIER_FUSE_LIMITS = {
+  #noIdx -> -1,
+  #defaultRounds -> 4,
+  #unaryArity -> 1,
+  #binaryArity -> 2,
+  #sliceArity -> 3,
+  #singleUse -> 1,
+  #firstSlot -> 0,
+  #secondSlot -> 1,
+  #thirdSlot -> 2,
+  #minNonNeg -> 0,
+};
+
 /// Sentinel index for absent nodes, values, or regions.
-NO_IDX = -1;
+NO_IDX = CARRIER_FUSE_LIMITS[#noIdx];
 
 /// Default maximum fixed-point rounds for carrier deforestation.
-DEFAULT_CARRIER_ROUNDS = 4;
+DEFAULT_CARRIER_ROUNDS = CARRIER_FUSE_LIMITS[#defaultRounds];
 
 /// Named arity and slot constants.
-UNARY_ARITY = 1;
+UNARY_ARITY = CARRIER_FUSE_LIMITS[#unaryArity];
 
 /// Binary primitive arity (2 operands).
-BINARY_ARITY = 2;
+BINARY_ARITY = CARRIER_FUSE_LIMITS[#binaryArity];
 
 /// Slice primitive arity (3 operands).
-SLICE_ARITY = 3;
+SLICE_ARITY = CARRIER_FUSE_LIMITS[#sliceArity];
 
 /// Single-use threshold for deforestation eligibility.
-SINGLE_USE = 1;
+SINGLE_USE = CARRIER_FUSE_LIMITS[#singleUse];
 
 /// First argument/output slot index.
-FIRST_SLOT = 0;
+FIRST_SLOT = CARRIER_FUSE_LIMITS[#firstSlot];
 
 /// Second argument/output slot index.
-SECOND_SLOT = 1;
+SECOND_SLOT = CARRIER_FUSE_LIMITS[#secondSlot];
 
 /// Third argument/output slot index.
-THIRD_SLOT = 2;
+THIRD_SLOT = CARRIER_FUSE_LIMITS[#thirdSlot];
 
 /// Minimum non-negative integer bound.
-MIN_NON_NEG = 0;
+MIN_NON_NEG = CARRIER_FUSE_LIMITS[#minNonNeg];
 
 /// Supported sequence/buffer carrier families under UMP-8 Law M5.
 type CarrierKind = #bytes | #str | #array | #seq;

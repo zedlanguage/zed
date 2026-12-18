@@ -29,17 +29,22 @@ import zir.ir.{
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 import zir.ir_ops.{IdSpan, PrimOp, id_span_empty, id_span_new};
 
-/// Maximum guard-chain walk depth when checking call restitution.
-local MAX_GUARD_WALK_STEPS = 16;
+/// Total singleton-key map of Wave O17 leaf-inliner limits.
+INLINE_LEAF_LIMITS = {
+  #maxGuardWalkSteps -> 16,
+  #maxLeafNodes -> 24,
+  #maxInlinedPerFunc -> 512,
+  #maxInlineRounds -> 2,
+};
 
 /// Maximum total ZIR nodes for a leaf callee to qualify for direct-call inlining.
-MAX_LEAF_INLINE_NODES = 24;
+MAX_LEAF_INLINE_NODES = INLINE_LEAF_LIMITS[#maxLeafNodes];
 
 /// Maximum total cloned nodes added to any single caller function per round.
-MAX_INLINED_NODES_PER_FUNC = 512;
+MAX_INLINED_NODES_PER_FUNC = INLINE_LEAF_LIMITS[#maxInlinedPerFunc];
 
 /// Maximum number of bottom-up inlining rounds.
-MAX_INLINE_ROUNDS = 2;
+MAX_INLINE_ROUNDS = INLINE_LEAF_LIMITS[#maxInlineRounds];
 
 /// Summary counters returned by the Wave O17 small leaf inliner.
 type InlineLeafReport = { calls_inlined: int, callers_updated: int };
@@ -149,7 +154,7 @@ local first_node_input(m: ZirModule, nid: NodeId) -> ValueId = match zir_node_in
 local unwrap_bool_not(m: ZirModule, vid: ValueId) -> ValueId = loop step {
   initial .cur = vid;
   initial .go = true;
-  while step < MAX_GUARD_WALK_STEPS && go;
+  while step < INLINE_LEAF_LIMITS[#maxGuardWalkSteps] && go;
   nid = output0_node(m, cur);
   nd = m.nodes[nid] else #outOfBounds -> def_node();
   is_not = nid >= 0 && nid < m.nodes.len && match nd.kind { #prim(#not) -> true, _ -> false };

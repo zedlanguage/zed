@@ -28,17 +28,8 @@ import opt.egraph.rules.{EGraphRewriteRule, rule_empty};
 import ds.id.{set_int};
 import zir.arr.{get_int, sort_dedup_ints};
 
-/// Unsigned 32-bit radix (`2^32`).
-local U32_BASE = 4294967296;
-
-/// Unsigned 32-bit bitmask (`2^32 - 1`).
-local U32_MASK = 4294967295;
-
-/// Unsigned 16-bit radix (`2^16`).
-local U16_BASE = 65536;
-
-/// Unsigned 16-bit bitmask (`2^16 - 1`).
-local U16_MASK = 65535;
+/// Total singleton-key map for packed bitmask radices (`2^32`, `2^32 - 1`, `2^16`, `2^16 - 1`).
+local PACK_MASK = { #u32Base -> 4294967296, #u32Mask -> 4294967295, #u16Base -> 65536, #u16Mask -> 65535 };
 
 /// Total singleton-key discriminant map for `OpSym` constructor tags (`0=none`, `1..=5`).
 local OP_SYM_TAG = { #none -> 0, #unary -> 1, #binary -> 2, #acMulti -> 3, #ctSelect -> 4, #op -> 5 };
@@ -61,10 +52,10 @@ struct OpSym { tag: int, aux: int }
 op_sym_none() -> OpSym = OpSym(tag: OP_SYM_TAG[#none], aux: 0);
 
 /// Packs [op] injectively into a non-negative integer key for sorting and deduplication.
-local op_sym_to_int(op: OpSym) -> int = op.tag * U32_BASE + bitAnd(op.aux, U32_MASK);
+local op_sym_to_int(op: OpSym) -> int = op.tag * PACK_MASK[#u32Base] + bitAnd(op.aux, PACK_MASK[#u32Mask]);
 
 /// Unpacks an integer key produced by [op_sym_to_int] back to [OpSym].
-local op_sym_from_int(k: int) -> OpSym = OpSym(tag: shr(k, 32), aux: bitAnd(k, U32_MASK));
+local op_sym_from_int(k: int) -> OpSym = OpSym(tag: shr(k, 32), aux: bitAnd(k, PACK_MASK[#u32Mask]));
 
 /// Constructor argument position `(op, pos)` in the dependency graph.
 ///
@@ -82,7 +73,8 @@ local pos_key_eq(a: PositionKey, b: PositionKey) -> bool = a.op.tag == b.op.tag
   && a.pos == b.pos;
 
 /// Packs [k] injectively into an integer key for $O(1)$ map lookup.
-local pos_key_to_int(k: PositionKey) -> int = op_sym_to_int(k.op) * U16_BASE + bitAnd(k.pos, U16_MASK);
+local pos_key_to_int(k: PositionKey) -> int = op_sym_to_int(k.op) * PACK_MASK[#u16Base]
+  + bitAnd(k.pos, PACK_MASK[#u16Mask]);
 
 /// Summary returned when a rule set passes [check_weak_term_acyclicity].
 ///

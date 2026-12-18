@@ -15,47 +15,65 @@ import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 import zir.ir_ops.{IdSpan, id_span_empty};
 import intern.interner.{sym_id};
 
+/// Total singleton-key map of cross-function fusion limits and ZIR branch/slot indices.
+CROSS_FN_LIMITS = {
+  #noIdx -> -1,
+  #minGrowthBudget -> 1024,
+  #growthMult -> 4,
+  #maxHoistRounds -> 8,
+  #maxSimplifyRounds -> 6,
+  #gammaFalseBranch -> 0,
+  #gammaTrueBranch -> 1,
+  #gammaBoolBranches -> 2,
+  #gammaFwdStart -> 1,
+  #thetaCondResult -> 0,
+  #thetaResultOffset -> 1,
+  #minHorizontalConsumers -> 2,
+  #binopArity -> 2,
+  #unopArity -> 1,
+};
+
 /// Sentinel index indicating an absent function, node, region, value, or parameter slot.
-NO_IDX = -1;
+NO_IDX = CROSS_FN_LIMITS[#noIdx];
 
 /// Minimum module-wide node growth budget when `max_module_growth <= 0`.
-MIN_MODULE_GROWTH_BUDGET = 1024;
+MIN_MODULE_GROWTH_BUDGET = CROSS_FN_LIMITS[#minGrowthBudget];
 
 /// Multiplier applied to module node count for the default module-wide growth budget (`4 * |V|`).
-MODULE_GROWTH_MULT = 4;
+MODULE_GROWTH_MULT = CROSS_FN_LIMITS[#growthMult];
 
 /// Maximum iterative hoisting rounds per inlined fusion cluster (supports deep 3+ stage chains).
-MAX_HOIST_ROUNDS = 8;
+MAX_HOIST_ROUNDS = CROSS_FN_LIMITS[#maxHoistRounds];
 
 /// Maximum iterative simplification passes per region tree.
-MAX_SIMPLIFY_ROUNDS = 6;
+MAX_SIMPLIFY_ROUNDS = CROSS_FN_LIMITS[#maxSimplifyRounds];
 
 /// Branch index for the `false` arm of a 2-way boolean `#gamma` node.
-GAMMA_FALSE_BRANCH = 0;
+GAMMA_FALSE_BRANCH = CROSS_FN_LIMITS[#gammaFalseBranch];
 
 /// Branch index for the `true` arm of a 2-way boolean `#gamma` node.
-GAMMA_TRUE_BRANCH = 1;
+GAMMA_TRUE_BRANCH = CROSS_FN_LIMITS[#gammaTrueBranch];
 
 /// Required branch count for a boolean `#gamma` node.
-GAMMA_BOOL_BRANCHES = 2;
+GAMMA_BOOL_BRANCHES = CROSS_FN_LIMITS[#gammaBoolBranches];
 
 /// First forwarded-operand index on a `#gamma` node (`inputs[0]` is the selector).
-GAMMA_FWD_START = 1;
+GAMMA_FWD_START = CROSS_FN_LIMITS[#gammaFwdStart];
 
 /// Index of the continuation boolean in a `#theta` body's `results` array.
-THETA_COND_RESULT = 0;
+THETA_COND_RESULT = CROSS_FN_LIMITS[#thetaCondResult];
 
 /// Offset from a `#theta` carried slot `k` to its next-value index in `body.results` (`k + 1`).
-THETA_RESULT_OFFSET = 1;
+THETA_RESULT_OFFSET = CROSS_FN_LIMITS[#thetaResultOffset];
 
 /// Minimum consumer count that classifies a fusion cluster as a horizontal multi-consumer fan-out.
-MIN_HORIZONTAL_CONSUMERS = 2;
+MIN_HORIZONTAL_CONSUMERS = CROSS_FN_LIMITS[#minHorizontalConsumers];
 
 /// Number of inputs expected by binary primitive ops (`#add`, `#lt`, `#arrayGet`, `#arrayPush`, etc.).
-BINOP_ARITY = 2;
+BINOP_ARITY = CROSS_FN_LIMITS[#binopArity];
 
 /// Number of inputs expected by unary primitive ops (`#arrayLen`, `#not`, `#neg`, etc.).
-UNOP_ARITY = 1;
+UNOP_ARITY = CROSS_FN_LIMITS[#unopArity];
 
 /// Precomputed inter-procedural analysis bundle over a `ZirModule`.
 struct FuncAnalysis {

@@ -457,8 +457,7 @@ local populate_snapshot(
 /// - [model]: active `DefaultCostModel`.
 /// - [config]: validated `ExtractConfig`.
 ///
-/// ## Returns
-/// [SnapshotResult] with `err.tag == 0` on success.
+/// Returns [SnapshotResult] with `err.tag == 0` on success.
 build_snapshot(eg: EGraph, root: int, model: DefaultCostModel, config: ExtractConfig) -> SnapshotResult {
   cerr = extract_config_validate(config);
   if !ex_err_is_ok(cerr) { SnapshotResult(snap: extract_snapshot_empty(), err: cerr) } else if !eg.clean {
@@ -472,7 +471,6 @@ build_snapshot(eg: EGraph, root: int, model: DefaultCostModel, config: ExtractCo
       SnapshotResult(snap: extract_snapshot_empty(), err: ex_err_empty_class(canon_root))
     } else {
       taint = taint_build(eg);
-      // Map every live canonical e-class root to a dense index `0..num_live`.
       dense_map = loop raw {
         initial .live: [int] = [];
         initial .c2d = fill_ints(eg.classes.len, -1);

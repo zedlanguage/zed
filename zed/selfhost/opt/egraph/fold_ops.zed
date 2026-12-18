@@ -24,23 +24,15 @@ import ds.id.{fill_bools, set_bool};
 import ds.union_find.{uf_find_immutable};
 import zir.arr.{get_int};
 
-/// Default saturation iteration cap matching Rust `SchedulerConfig::default()`.
-local DEFAULT_MAX_ITERATIONS = 30;
-
-/// Default total merge cap across a saturation run.
-local DEFAULT_MAX_TOTAL_MERGES = 100000;
-
-/// Default per-rule match budget before exponential backoff kicks in.
-local DEFAULT_MATCH_LIMIT = 1000;
-
-/// Default initial ban length in iterations for a rule hitting its match budget.
-local DEFAULT_BAN_LENGTH = 5;
-
-/// Default upper bound on rule ban duration in iterations.
-local DEFAULT_MAX_BAN_LENGTH = 64;
-
-/// Default e-matching VM step cap per saturation pass.
-local DEFAULT_MAX_VM_STEPS = 200000;
+/// Total singleton-key map for default saturation scheduler caps matching Rust `SchedulerConfig::default()`.
+local SCHED_DEFAULT = {
+  #maxIterations -> 30,
+  #maxTotalMerges -> 100000,
+  #matchLimit -> 1000,
+  #banLength -> 5,
+  #maxBanLength -> 64,
+  #maxVmSteps -> 200000,
+};
 
 // --- Scheduler Configuration (`SchedulerConfig`) ---
 
@@ -72,12 +64,12 @@ struct SchedulerConfig {
 
 /// Returns the default [SchedulerConfig] matching Rust `SchedulerConfig::default()`.
 scheduler_config_default() -> SchedulerConfig = SchedulerConfig(
-  max_iterations: DEFAULT_MAX_ITERATIONS,
-  max_total_merges: DEFAULT_MAX_TOTAL_MERGES,
-  default_match_limit: DEFAULT_MATCH_LIMIT,
-  default_ban_length: DEFAULT_BAN_LENGTH,
-  max_ban_length: DEFAULT_MAX_BAN_LENGTH,
-  max_vm_steps: DEFAULT_MAX_VM_STEPS,
+  max_iterations: SCHED_DEFAULT[#maxIterations],
+  max_total_merges: SCHED_DEFAULT[#maxTotalMerges],
+  default_match_limit: SCHED_DEFAULT[#matchLimit],
+  default_ban_length: SCHED_DEFAULT[#banLength],
+  max_ban_length: SCHED_DEFAULT[#maxBanLength],
+  max_vm_steps: SCHED_DEFAULT[#maxVmSteps],
   active_flags: pls_exact_default(),
   enable_const_fold: true,
   enable_ac_reduce: true,
