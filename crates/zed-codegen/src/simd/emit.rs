@@ -15,6 +15,9 @@ use crate::{CodegenError, OptLevel, backend_err, host_isa, host_isa_pic};
 use super::ir_fastdiv_bounds::{
     build_fastdiv_loop_ir, build_slp_packed_ir, build_unsigned_bounds_read_ir,
 };
+use super::ir_reduce_evl::fast::{
+    build_dot_product_ir, build_reduce_sum_fast_ir, build_reduce_xor_int_ir,
+};
 use super::ir_reduce_evl::{build_canonical_tree_reduce_ir, build_masked_evl_ir};
 use super::ir_vec::{build_axpy_ir, build_map_affine_ir, build_stencil_1d_ir, init_simd_sig};
 use super::plan::{SimdCodegenInspection, SimdKernelPlan};
@@ -55,6 +58,11 @@ fn build_simd_op_ir(func: &mut Function, target_cfg: TargetFrontendConfig, op: S
         SimdKernelOp::FastDivLoop { params } => build_fastdiv_loop_ir(func, target_cfg, params),
         SimdKernelOp::UnsignedBoundsRead { elem_is_i64 } => {
             build_unsigned_bounds_read_ir(func, target_cfg, elem_is_i64);
+        }
+        SimdKernelOp::DotProduct { elem } => build_dot_product_ir(func, target_cfg, elem),
+        SimdKernelOp::ReduceSumFast { elem } => build_reduce_sum_fast_ir(func, target_cfg, elem),
+        SimdKernelOp::ReduceXorInt { elem_is_i64 } => {
+            build_reduce_xor_int_ir(func, target_cfg, elem_is_i64);
         }
     }
 }

@@ -87,9 +87,14 @@ fn exec_reduce_slice<T>(
     expected: SimdElem,
     src: &[T],
 ) -> Result<i64, SimdLowerError> {
-    if kernel.plan().op != (SimdKernelOp::CanonicalTreeReduceSum { elem: expected }) {
+    let ok = matches!(
+        kernel.plan().op,
+        SimdKernelOp::CanonicalTreeReduceSum { elem } | SimdKernelOp::ReduceSumFast { elem }
+            if elem == expected
+    );
+    if !ok {
         return Err(SimdLowerError::ExecutionMismatch {
-            reason: "kernel op/element does not match CanonicalTreeReduceSum executor",
+            reason: "kernel op/element does not match sum reduction executor",
         });
     }
     let len = check_len_i64(src.len())?;
@@ -137,6 +142,51 @@ fn exec_slp_slice<T>(
         0,
     );
     Ok(())
+}
+
+fn exec_dot_slice<T>(
+    kernel: &CompiledSimdKernel,
+    expected: SimdElem,
+    x: &[T],
+    y: &[T],
+) -> Result<i64, SimdLowerError> {
+    if kernel.plan().op != (SimdKernelOp::DotProduct { elem: expected }) {
+        return Err(SimdLowerError::ExecutionMismatch {
+            reason: "kernel op/element does not match DotProduct executor",
+        });
+    }
+    let len = check_eq_len(x.len(), y.len(), "x/y length mismatch")?;
+    Ok(invoke_simd_jit_6(
+        kernel,
+        x.as_ptr().cast::<u8>(),
+        y.as_ptr().cast::<u8>(),
+        ptr::null_mut(),
+        ptr::null_mut(),
+        len,
+        0,
+    ))
+}
+
+fn exec_xor_slice<T>(
+    kernel: &CompiledSimdKernel,
+    elem_is_i64: bool,
+    src: &[T],
+) -> Result<i64, SimdLowerError> {
+    if kernel.plan().op != (SimdKernelOp::ReduceXorInt { elem_is_i64 }) {
+        return Err(SimdLowerError::ExecutionMismatch {
+            reason: "kernel op/element does not match ReduceXorInt executor",
+        });
+    }
+    let len = check_len_i64(src.len())?;
+    Ok(invoke_simd_jit_6(
+        kernel,
+        src.as_ptr().cast::<u8>(),
+        ptr::null(),
+        ptr::null_mut(),
+        ptr::null_mut(),
+        len,
+        0,
+    ))
 }
 
 impl CompiledSimdKernel {
@@ -357,5 +407,39 @@ impl CompiledSimdKernel {
             });
         }
         Ok(val as i32)
+    }
+
+    /// Executes a compiled `DotProduct` `f64` kernel (`sum_i (x[i] * y[i])`).
+    pub fn exec_dot_f64(&self, x: &[f64], y: &[f64]) -> Result<f64, SimdLowerError> {
+        Ok(f64::from_bits(
+            exec_dot_slice(self, SimdElem::F64, x, y)? as u64
+        ))
+    }
+
+    /// Executes a compiled `DotProduct` `f32` kernel (`sum_i (x[i] * y[i])`).
+    pub fn exec_dot_f32(&self, x: &[f32], y: &[f32]) -> Result<f32, SimdLowerError> {
+        Ok(f32::from_bits(
+            exec_dot_slice(self, SimdElem::F32, x, y)? as u32
+        ))
+    }
+
+    /// Executes a compiled `DotProduct` `i64` kernel (`sum_i (x[i] * y[i])`).
+    pub fn exec_dot_i64(&self, x: &[i64], y: &[i64]) -> Result<i64, SimdLowerError> {
+        exec_dot_slice(self, SimdElem::I64, x, y)
+    }
+
+    /// Executes a compiled `DotProduct` `i32` kernel (`sum_i (x[i] * y[i])`).
+    pub fn exec_dot_i32(&self, x: &[i32], y: &[i32]) -> Result<i32, SimdLowerError> {
+        Ok(exec_dot_slice(self, SimdElem::I32, x, y)? as i32)
+    }
+
+    /// Executes a compiled `ReduceXorInt` `i64` kernel.
+    pub fn exec_reduce_xor_i64(&self, src: &[i64]) -> Result<i64, SimdLowerError> {
+        exec_xor_slice(self, true, src)
+    }
+
+    /// Executes a compiled `ReduceXorInt` `i32` kernel.
+    pub fn exec_reduce_xor_i32(&self, src: &[i32]) -> Result<i32, SimdLowerError> {
+        Ok(exec_xor_slice(self, false, src)? as i32)
     }
 }

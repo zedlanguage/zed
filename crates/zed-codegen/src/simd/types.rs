@@ -290,6 +290,22 @@ pub enum SimdKernelOp {
         /// `true` for 64-bit `i64` elements, `false` for 32-bit `i32` elements.
         elem_is_i64: bool,
     },
+    /// 256-bit dual-128b SIMD contiguous dot product `sum_i (x[i] * y[i])` with
+    /// single final NaN canonicalization.
+    DotProduct {
+        /// Scalar element carrier.
+        elem: SimdElem,
+    },
+    /// 256-bit dual-128b SIMD contiguous horizontal sum with single final NaN canonicalization.
+    ReduceSumFast {
+        /// Scalar element carrier.
+        elem: SimdElem,
+    },
+    /// 256-bit dual-128b SIMD contiguous horizontal bitwise XOR reduction on `[i64]` or `[i32]`.
+    ReduceXorInt {
+        /// `true` for 64-bit `i64` elements, `false` for 32-bit `i32` elements.
+        elem_is_i64: bool,
+    },
 }
 
 impl SimdKernelOp {
@@ -301,8 +317,15 @@ impl SimdKernelOp {
             | Self::Axpy { elem, .. }
             | Self::Stencil1D3Pt { elem, .. }
             | Self::CanonicalTreeReduceSum { elem }
+            | Self::DotProduct { elem }
+            | Self::ReduceSumFast { elem }
             | Self::SlpPackedBinOp { elem, .. }
             | Self::MaskedEvlCopyScale { elem, .. } => Some(elem),
+            Self::ReduceXorInt { elem_is_i64 } => Some(if elem_is_i64 {
+                SimdElem::I64
+            } else {
+                SimdElem::I32
+            }),
             Self::FastDivLoop { .. } | Self::UnsignedBoundsRead { .. } => None,
         }
     }
@@ -316,6 +339,9 @@ impl SimdKernelOp {
             | Self::Stencil1D3Pt { tail, .. } => Some(tail),
             Self::MaskedEvlCopyScale { .. } => Some(SimdTailMode::MaskedLoop),
             Self::CanonicalTreeReduceSum { .. }
+            | Self::DotProduct { .. }
+            | Self::ReduceSumFast { .. }
+            | Self::ReduceXorInt { .. }
             | Self::SlpPackedBinOp { .. }
             | Self::FastDivLoop { .. }
             | Self::UnsignedBoundsRead { .. } => None,

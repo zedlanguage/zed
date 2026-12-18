@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub(super) mod fast;
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     Block, Function, InstBuilder, MachMemFlags, StackSlot, StackSlotData, StackSlotKind, Value,
@@ -17,11 +19,11 @@ use super::ir_vec::{
 };
 use super::types::SimdElem;
 
-fn zero_scalar(b: &mut FunctionBuilder<'_>, elem: SimdElem) -> Value {
+pub(super) fn zero_scalar(b: &mut FunctionBuilder<'_>, elem: SimdElem) -> Value {
     const_scalar_from_bits(b, elem, 0)
 }
 
-fn encode_scalar_ret(b: &mut FunctionBuilder<'_>, elem: SimdElem, val: Value) -> Value {
+pub(super) fn encode_scalar_ret(b: &mut FunctionBuilder<'_>, elem: SimdElem, val: Value) -> Value {
     match elem {
         SimdElem::F64 => {
             let canon = crate::abi_map::canonicalize_f64_ssa(b, val);
@@ -97,18 +99,12 @@ fn emit_simd_chunk4_sum(
     match elem {
         SimdElem::F64 | SimdElem::I64 => {
             let p0 = ptr_at(b, src, idx, elem);
-            let idx2 = b.ins().iadd_imm_s(idx, 2);
-            let p1 = ptr_at(b, src, idx2, elem);
             let v0 = b.ins().load(v_ty, simd_unaligned_mem(), p0, 0);
-            let v1 = b.ins().load(v_ty, simd_unaligned_mem(), p1, 0);
-            let a0 = b.ins().extractlane(v0, 0);
+            let v1 = b.ins().load(v_ty, simd_unaligned_mem(), p0, 16);
             let a1 = b.ins().extractlane(v0, 1);
             let a2 = b.ins().extractlane(v1, 0);
-            let a3 = b.ins().extractlane(v1, 1);
-            let v_even = b.ins().splat(v_ty, a0);
-            let v_even = b.ins().insertlane(v_even, a2, 1);
-            let v_odd = b.ins().splat(v_ty, a1);
-            let v_odd = b.ins().insertlane(v_odd, a3, 1);
+            let v_even = b.ins().insertlane(v0, a2, 1);
+            let v_odd = b.ins().insertlane(v1, a1, 0);
             let v_pairs = emit_add(b, elem, v_even, v_odd);
             let p01 = b.ins().extractlane(v_pairs, 0);
             let p23 = b.ins().extractlane(v_pairs, 1);
@@ -206,6 +202,10 @@ pub(crate) fn build_canonical_tree_reduce_ir(
     target_cfg: TargetFrontendConfig,
     elem: SimdElem,
 ) {
+    if !elem.is_float() {
+        fast::build_reduce_sum_fast_ir(func, target_cfg, elem);
+        return;
+    }
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(func, &mut fb_ctx);
     let entry = b.create_block();

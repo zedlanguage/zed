@@ -139,6 +139,7 @@ pub(crate) fn build_unsigned_bounds_read_ir(
 
     let in_bounds_blk = b.create_block();
     let oob_blk = b.create_block();
+    b.set_cold_block(oob_blk);
 
     let ok = b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
     b.ins().brif(ok, in_bounds_blk, &[], oob_blk, &[]);

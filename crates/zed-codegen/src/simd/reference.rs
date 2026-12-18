@@ -203,3 +203,71 @@ pub fn eval_slp_ref_i32(op: SimdVecBinOp, lhs: &[i32], rhs: &[i32], out: &mut [i
         };
     }
 }
+
+fn eval_dual2_f64<F: Fn(usize) -> f64>(n: usize, term: F) -> f64 {
+    let (mut a0, mut a1, mut b0, mut b1) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        a0 += term(i);
+        a1 += term(i + 1);
+        b0 += term(i + 2);
+        b1 += term(i + 3);
+        i += 4;
+    }
+    let (mut m0, mut m1) = (a0 + b0, a1 + b1);
+    if i + 2 <= n {
+        m0 += term(i);
+        m1 += term(i + 1);
+        i += 2;
+    }
+    let mut acc = m0 + m1;
+    while i < n {
+        acc += term(i);
+        i += 1;
+    }
+    if acc.is_nan() {
+        f64::from_bits(0x7ff8_0000_0000_0000)
+    } else {
+        acc
+    }
+}
+
+/// Bit-exact reference oracle for `DotProduct` on `f64` (matches dual-128b SIMD + single NaN canon).
+#[must_use]
+pub fn eval_dot_ref_f64(x: &[f64], y: &[f64]) -> f64 {
+    eval_dual2_f64(x.len().min(y.len()), |i| x[i] * y[i])
+}
+
+/// Bit-exact reference oracle for `DotProduct` on wrapping `i64`.
+#[must_use]
+pub fn eval_dot_ref_i64(x: &[i64], y: &[i64]) -> i64 {
+    x.iter()
+        .zip(y.iter())
+        .fold(0_i64, |acc, (&a, &b)| acc.wrapping_add(a.wrapping_mul(b)))
+}
+
+/// Bit-exact reference oracle for `DotProduct` on wrapping `i32`.
+#[must_use]
+pub fn eval_dot_ref_i32(x: &[i32], y: &[i32]) -> i32 {
+    x.iter()
+        .zip(y.iter())
+        .fold(0_i32, |acc, (&a, &b)| acc.wrapping_add(a.wrapping_mul(b)))
+}
+
+/// Bit-exact reference oracle for `ReduceSumFast` on `f64` (matches dual-128b SIMD + single NaN canon).
+#[must_use]
+pub fn eval_reduce_sum_fast_ref_f64(src: &[f64]) -> f64 {
+    eval_dual2_f64(src.len(), |i| src[i])
+}
+
+/// Bit-exact reference oracle for `ReduceXorInt` on `i64`.
+#[must_use]
+pub fn eval_reduce_xor_ref_i64(src: &[i64]) -> i64 {
+    src.iter().copied().fold(0_i64, |a, b| a ^ b)
+}
+
+/// Bit-exact reference oracle for `ReduceXorInt` on `i32`.
+#[must_use]
+pub fn eval_reduce_xor_ref_i32(src: &[i32]) -> i32 {
+    src.iter().copied().fold(0_i32, |a, b| a ^ b)
+}

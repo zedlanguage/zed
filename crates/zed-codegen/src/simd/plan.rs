@@ -99,6 +99,15 @@ fn hash_simd_op(h: &mut Hasher, op: SimdKernelOp) {
         SimdKernelOp::UnsignedBoundsRead { elem_is_i64 } => {
             h.write_bytes(&[8, u8::from(elem_is_i64)]);
         }
+        SimdKernelOp::DotProduct { elem } => {
+            h.write_bytes(&[9, elem.tag()]);
+        }
+        SimdKernelOp::ReduceSumFast { elem } => {
+            h.write_bytes(&[10, elem.tag()]);
+        }
+        SimdKernelOp::ReduceXorInt { elem_is_i64 } => {
+            h.write_bytes(&[11, u8::from(elem_is_i64)]);
+        }
     }
 }
 
@@ -194,6 +203,9 @@ impl SimdKernelPlan {
             | SimdKernelOp::Axpy { .. }
             | SimdKernelOp::Stencil1D3Pt { .. }
             | SimdKernelOp::CanonicalTreeReduceSum { .. }
+            | SimdKernelOp::DotProduct { .. }
+            | SimdKernelOp::ReduceSumFast { .. }
+            | SimdKernelOp::ReduceXorInt { .. }
             | SimdKernelOp::MaskedEvlCopyScale { .. }
             | SimdKernelOp::UnsignedBoundsRead { .. } => {}
         }
