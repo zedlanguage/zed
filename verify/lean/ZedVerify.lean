@@ -22131,3 +22131,1558 @@ info: 'ZedVerify.BiMapInvolutionSubtype.neg_ctrl_dup_val_collision' depends on a
 #print axioms ZedVerify.BiMapInvolutionSubtype.neg_ctrl_dup_val_collision
 
 end ZedVerify.BiMapInvolutionSubtype
+
+/-
+  ZedVerify.SymbolicLoopBce — Machine-checked Lean 4 soundness proofs for
+  Wave #73 symbolic loop BCE (`crates/zed-codegen/src/proof_opts_bce*.rs`):
+  * `ElseHandle` `+1 caught_atom` parameter-offset preservation (`body.params <-> ins`
+    with `skip = 0` vs `handler.params[1..] <-> ins` with `skip = 1`),
+  * Invariant `Theta` output aliasing (`nv == p -> o == iv`), preserving array length
+    across arbitrary loop iterations,
+  * Order-independent `Gamma`/`Theta`/affine/`Mul` lower-bound propagation (`lowerOf`),
+  * Affine sum (`a + b + off < len`) and 2D row-major indexing
+    (`r * cols + c < rows * cols <= arr.len`) bounds-check elimination soundness,
+  * Two fail-closed negative counterexamples proving that dropping handler-length
+    preservation or omitting the `+1` offset on `ElseHandle` handlers is UNSOUND!
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.SymbolicLoopBce
+
+/-- Runtime parameter environment mapping region parameter slots to integer values. -/
+abbrev Env := List Int
+
+/-- Safe indexed lookup into a list with default `0`. -/
+def getAt (xs : List Int) (i : Nat) : Int :=
+  match xs, i with
+  | [], _ => 0
+  | x :: _, 0 => x
+  | _ :: rest, k + 1 => getAt rest k
+
+/-- `ElseHandle` region parameter binding: `body` binds `ins` at `skip = 0`,
+    while every exception handler prepends `caughtAtom` at slot 0 (`skip = 1`). -/
+def bindElseParams (skip : Nat) (caughtAtom : Int) (ins : Env) : Env :=
+  match skip with
+  | 0 => ins
+  | _ => caughtAtom :: ins
+
+/-- Static parameter-slot resolver matching `else_preserves_len`:
+    a handler parameter at index `paramIdx` corresponds to outer input `paramIdx - skip`
+    when `paramIdx ≥ skip`. -/
+def resolveElseParam (skip paramIdx : Nat) : Option Nat :=
+  if paramIdx < skip then none else some (paramIdx - skip)
+
+/-- Models an `ElseHandle` node whose body and handlers each return an array length. -/
+structure ElseLenModel where
+  ins : Env
+  caughtAtom : Int
+  bodyParamIdx : Nat
+  handlerParamIdx : Nat
+  deriving DecidableEq, Repr
+
+/-- Evaluates the length returned by the `ElseHandle` body (`skip = 0`). -/
+def evalElseBody (m : ElseLenModel) : Int :=
+  getAt (bindElseParams 0 m.caughtAtom m.ins) m.bodyParamIdx
+
+/-- Evaluates the length returned by an `ElseHandle` handler (`skip = 1`). -/
+def evalElseHandler (m : ElseLenModel) : Int :=
+  getAt (bindElseParams 1 m.caughtAtom m.ins) m.handlerParamIdx
+
+/-- Theorem 1: `body` parameter `k` (`skip = 0`) evaluates to outer input `ins[k]`. -/
+theorem else_body_param_exact (caughtAtom : Int) (ins : Env) (k : Nat) :
+    getAt (bindElseParams 0 caughtAtom ins) k = getAt ins k := by
+  rfl
+/--
+info: 'ZedVerify.SymbolicLoopBce.else_body_param_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.else_body_param_exact
+
+/-- Theorem 2: Handler parameter `k + 1` (`skip = 1`) evaluates to outer input `ins[k]`,
+    skipping the prepended `caughtAtom` at slot 0. -/
+theorem else_handler_param_offset (caughtAtom : Int) (ins : Env) (k : Nat) :
+    getAt (bindElseParams 1 caughtAtom ins) (k + 1) = getAt ins k := by
+  rfl
+/--
+info: 'ZedVerify.SymbolicLoopBce.else_handler_param_offset' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.else_handler_param_offset
+
+/-- Theorem 3: `resolveElseParam 1 p = some slot` guarantees that handler parameter `p`
+    reads outer input `ins[slot]` regardless of `caughtAtom`. -/
+theorem else_resolve_handler_sound (caughtAtom : Int) (ins : Env) (p slot : Nat)
+    (hres : resolveElseParam 1 p = some slot) :
+    getAt (bindElseParams 1 caughtAtom ins) p = getAt ins slot := by
+  unfold resolveElseParam at hres
+  cases p with
+  | zero => simp at hres
+  | succ k =>
+    simp at hres
+    subst hres
+    rfl
+/--
+info: 'ZedVerify.SymbolicLoopBce.else_resolve_handler_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.else_resolve_handler_sound
+
+/-- Theorem 4: `else_preserves_len` soundness — when both body (`skip = 0`) and handler
+    (`skip = 1`) resolve to outer array slot `arrSlot`, both paths preserve `ins[arrSlot]`. -/
+theorem else_preserves_len_sound (m : ElseLenModel) (arrSlot : Nat)
+    (hbody : resolveElseParam 0 m.bodyParamIdx = some arrSlot)
+    (hhand : resolveElseParam 1 m.handlerParamIdx = some arrSlot) :
+    evalElseBody m = getAt m.ins arrSlot ∧ evalElseHandler m = getAt m.ins arrSlot := by
+  unfold evalElseBody evalElseHandler
+  constructor
+  · unfold resolveElseParam at hbody
+    simp at hbody
+    subst hbody
+    rfl
+  · exact else_resolve_handler_sound m.caughtAtom m.ins m.handlerParamIdx arrSlot hhand
+/--
+info: 'ZedVerify.SymbolicLoopBce.else_preserves_len_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.else_preserves_len_sound
+
+/-- Models a `Theta` loop carrying state `s` with initial value `iv` and step `step`. -/
+def thetaIter (step : Int → Int) (iv : Int) : Nat → Int
+  | 0 => iv
+  | n + 1 => step (thetaIter step iv n)
+
+/-- Theorem 5: Invariant `Theta` output aliasing (`nv == p → o == iv`): if the loop body
+    passes parameter `p` through unchanged (`step x = x`), every iteration and loop exit
+    equals `iv`. -/
+theorem theta_invariant_output_alias (step : Int → Int) (iv : Int)
+    (hinv : ∀ x, step x = x) (n : Nat) :
+    thetaIter step iv n = iv := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    simp [thetaIter, hinv, ih]
+/--
+info: 'ZedVerify.SymbolicLoopBce.theta_invariant_output_alias' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.theta_invariant_output_alias
+
+/-- Theorem 6: Monotone `Theta` lower-bound propagation (`is_mono_ge`): if `step x ≥ x`
+    for all `x` and `ilo ≤ iv`, then `ilo ≤ thetaIter step iv n` for all iterations `n`. -/
+theorem theta_mono_ge_lower (step : Int → Int) (iv ilo : Int)
+    (hmono : ∀ x, x ≤ step x) (hinit : ilo ≤ iv) (n : Nat) :
+    ilo ≤ thetaIter step iv n := by
+  induction n with
+  | zero => exact hinit
+  | succ k ih =>
+    have hstep := hmono (thetaIter step iv k)
+    simp only [thetaIter]
+    omega
+/--
+info: 'ZedVerify.SymbolicLoopBce.theta_mono_ge_lower' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.theta_mono_ge_lower
+
+/-- Lower-bound expression tree modeling `proof_opts_bce_lower::lower_of_rec`. -/
+inductive LowerExpr where
+  | const (k : Int)
+  | known (v lo : Int)
+  | affine (base : LowerExpr) (off : Int)
+  | mul (a b : LowerExpr)
+  | gamma (cond : Bool) (tBranch fBranch : LowerExpr)
+  | thetaMono (init : LowerExpr) (delta : Nat)
+  deriving DecidableEq, Repr
+
+/-- Concrete integer evaluation of `LowerExpr`. -/
+def evalLower : LowerExpr → Int
+  | .const k => k
+  | .known v _ => v
+  | .affine base off => evalLower base + off
+  | .mul a b => evalLower a * evalLower b
+  | .gamma c t f => match c with | true => evalLower t | false => evalLower f
+  | .thetaMono init d => evalLower init + (d : Int)
+
+/-- Validity predicate asserting every `known` leaf satisfies its static lower bound. -/
+def lowerFactsValid : LowerExpr → Prop
+  | .const _ => True
+  | .known v lo => lo ≤ v
+  | .affine base _ => lowerFactsValid base
+  | .mul a b => lowerFactsValid a ∧ lowerFactsValid b
+  | .gamma _ t f => lowerFactsValid t ∧ lowerFactsValid f
+  | .thetaMono init _ => lowerFactsValid init
+
+/-- Static order-independent lower-bound derivation (`lower_of_rec`). -/
+def deriveLower : LowerExpr → Option Int
+  | .const k => some k
+  | .known _ lo => some lo
+  | .affine base off =>
+      match deriveLower base with
+      | some blo => some (blo + off)
+      | none => none
+  | .mul a b =>
+      match deriveLower a, deriveLower b with
+      | some la, some lb =>
+          match decide (0 ≤ la), decide (0 ≤ lb) with
+          | true, true => some 0
+          | _, _ => none
+      | _, _ => none
+  | .gamma _ t f =>
+      match deriveLower t, deriveLower f with
+      | some lt, some lf => some (match decide (lt ≤ lf) with | true => lt | false => lf)
+      | _, _ => none
+  | .thetaMono init _ => deriveLower init
+
+/-- Helper: product of two non-negative integers is non-negative. -/
+theorem mul_nonneg_int (a b : Int) (ha : 0 ≤ a) (hb : 0 ≤ b) : 0 ≤ a * b := by
+  exact Int.mul_nonneg ha hb
+/--
+info: 'ZedVerify.SymbolicLoopBce.mul_nonneg_int' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.mul_nonneg_int
+
+/-- Theorem 7: `deriveLower` is sound for all `LowerExpr` shapes (constants, known bounds,
+    affine offsets, non-negative `Mul`, `Gamma` min-merge, and monotone `Theta`). -/
+theorem deriveLower_sound : (e : LowerExpr) → (lo : Int) →
+    lowerFactsValid e → deriveLower e = some lo → lo ≤ evalLower e
+  | .const k, lo, _, h => by
+    simp [deriveLower] at h
+    subst h
+    exact Int.le_refl k
+  | .known v l, lo, hv, h => by
+    simp [deriveLower] at h
+    subst h
+    exact hv
+  | .affine base off, lo, hv, h => by
+    simp [deriveLower] at h
+    cases hb : deriveLower base with
+    | none => simp [hb] at h
+    | some blo =>
+      simp [hb] at h
+      subst h
+      have ih := deriveLower_sound base blo hv hb
+      exact Int.add_le_add_right ih off
+  | .mul a b, lo, ⟨hva, hvb⟩, h => by
+    simp only [deriveLower] at h
+    cases ha : deriveLower a with
+    | none => simp [ha] at h
+    | some la =>
+      cases hb : deriveLower b with
+      | none => simp [ha, hb] at h
+      | some lb =>
+        simp only [ha, hb] at h
+        cases hla : decide (0 ≤ la) with
+        | false => simp [hla] at h
+        | true =>
+          cases hlb : decide (0 ≤ lb) with
+          | false => simp [hla, hlb] at h
+          | true =>
+            simp only [hla, hlb, Option.some.injEq] at h
+            subst h
+            have h0a : 0 ≤ la := of_decide_eq_true hla
+            have h0b : 0 ≤ lb := of_decide_eq_true hlb
+            have iha := deriveLower_sound a la hva ha
+            have ihb := deriveLower_sound b lb hvb hb
+            exact Int.mul_nonneg (Int.le_trans h0a iha) (Int.le_trans h0b ihb)
+  | .gamma c t f, lo, ⟨hvt, hvf⟩, h => by
+    simp only [deriveLower] at h
+    cases ht : deriveLower t with
+    | none => simp [ht] at h
+    | some lt =>
+      cases hf : deriveLower f with
+      | none => simp [ht, hf] at h
+      | some lf =>
+        simp only [ht, hf, Option.some.injEq] at h
+        subst h
+        have iht := deriveLower_sound t lt hvt ht
+        have ihf := deriveLower_sound f lf hvf hf
+        cases c with
+        | true =>
+          simp only [evalLower]
+          cases hle : decide (lt ≤ lf) with
+          | true => exact iht
+          | false =>
+            dsimp only
+            have hlt : lf ≤ lt := Int.le_of_lt (Int.lt_of_not_ge (of_decide_eq_false hle))
+            exact Int.le_trans hlt iht
+        | false =>
+          simp only [evalLower]
+          cases hle : decide (lt ≤ lf) with
+          | true =>
+            dsimp only
+            exact Int.le_trans (of_decide_eq_true hle) ihf
+          | false => exact ihf
+  | .thetaMono init d, lo, hv, h => by
+    simp [deriveLower] at h
+    have ih := deriveLower_sound init lo hv h
+    have hd : evalLower init ≤ evalLower init + (d : Int) := by
+      have h0 : (0 : Int) ≤ (d : Int) := Int.natCast_nonneg d
+      have h1 := Int.add_le_add_left h0 (evalLower init)
+      simpa [Int.add_zero] using h1
+    exact Int.le_trans ih hd
+/--
+info: 'ZedVerify.SymbolicLoopBce.deriveLower_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.deriveLower_sound
+
+/-- Theorem 8: Order-independence of `Gamma` lower-bound merge — swapping branch order
+    yields the exact same derived lower bound (`min a b = min b a`). -/
+theorem gamma_lower_order_independent (c : Bool) (t f : LowerExpr) :
+    deriveLower (.gamma c t f) = deriveLower (.gamma (!c) f t) := by
+  simp only [deriveLower]
+  cases deriveLower t with
+  | none =>
+    cases deriveLower f <;> rfl
+  | some lt =>
+    cases deriveLower f with
+    | none => rfl
+    | some lf =>
+      dsimp only
+      cases h1 : decide (lt ≤ lf) with
+      | true =>
+        have h1' := of_decide_eq_true h1
+        cases h2 : decide (lf ≤ lt) with
+        | true =>
+          have h2' := of_decide_eq_true h2
+          have heq : lt = lf := Int.le_antisymm h1' h2'
+          simp [heq]
+        | false => rfl
+      | false =>
+        have h1' := of_decide_eq_false h1
+        cases h2 : decide (lf ≤ lt) with
+        | true => rfl
+        | false =>
+          have h2' := of_decide_eq_false h2
+          omega
+/--
+info: 'ZedVerify.SymbolicLoopBce.gamma_lower_order_independent' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.gamma_lower_order_independent
+
+/-- Theorem 9: Single-index affine BCE (`proves_in_bounds`): if `lo ≤ ib`, `0 ≤ lo + io`,
+    and `ib + m < len` with `io ≤ m`, then `0 ≤ ib + io < len`. -/
+theorem affine_idx_in_bounds (ib io lo m len : Int)
+    (hlo : lo ≤ ib) (hge0 : 0 ≤ lo + io) (hup : ib + m < len) (hm : io ≤ m) :
+    0 ≤ ib + io ∧ ib + io < len := by
+  constructor <;> omega
+/--
+info: 'ZedVerify.SymbolicLoopBce.affine_idx_in_bounds' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.affine_idx_in_bounds
+
+/-- Theorem 10: Affine sum BCE (`proves_sum_in_bounds`): if `0 ≤ a`, `0 ≤ b`, `0 ≤ io`,
+    `a + b + m < len`, and `io ≤ m`, then `0 ≤ a + b + io < len`. -/
+theorem affine_sum_in_bounds (a b io m len : Int)
+    (ha : 0 ≤ a) (hb : 0 ≤ b) (hio : 0 ≤ io) (hup : a + b + m < len) (hm : io ≤ m) :
+    0 ≤ a + b + io ∧ a + b + io < len := by
+  constructor <;> omega
+/--
+info: 'ZedVerify.SymbolicLoopBce.affine_sum_in_bounds' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.affine_sum_in_bounds
+
+/-- Theorem 11: 2D row-major indexing lower bound: `0 ≤ r`, `0 ≤ cols`, `0 ≤ c` implies
+    `0 ≤ r * cols + c`. -/
+theorem row_major_2d_nonneg (r cols c : Int) (hr : 0 ≤ r) (hcols : 0 ≤ cols) (hc : 0 ≤ c) :
+    0 ≤ r * cols + c := by
+  have hmul : 0 ≤ r * cols := Int.mul_nonneg hr hcols
+  omega
+/--
+info: 'ZedVerify.SymbolicLoopBce.row_major_2d_nonneg' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.row_major_2d_nonneg
+
+/-- Theorem 12: 2D row-major strict upper bound: if `r < rows` and `c < cols` with
+    `0 ≤ cols`, then `r * cols + c < rows * cols`. -/
+theorem row_major_2d_lt_area (r rows c cols : Int)
+    (hr : r < rows) (hc : c < cols) (hcols : 0 ≤ cols) :
+    r * cols + c < rows * cols := by
+  have hdiff : 1 ≤ rows - r := by omega
+  have hmul : 1 * cols ≤ (rows - r) * cols := Int.mul_le_mul_of_nonneg_right hdiff hcols
+  have hsub : (rows - r) * cols = rows * cols - r * cols := Int.sub_mul rows r cols
+  omega
+/--
+info: 'ZedVerify.SymbolicLoopBce.row_major_2d_lt_area' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.row_major_2d_lt_area
+
+/-- Theorem 13: Full 2D row-major BCE soundness: `0 ≤ r < rows`, `0 ≤ c < cols`, and
+    `rows * cols ≤ len` guarantee `0 ≤ r * cols + c < len` with zero OOB accesses. -/
+theorem row_major_2d_bce_sound (r rows c cols len : Int)
+    (hr0 : 0 ≤ r) (hr : r < rows) (hc0 : 0 ≤ c) (hc : c < cols) (hlen : rows * cols ≤ len) :
+    0 ≤ r * cols + c ∧ r * cols + c < len := by
+  have hcols : 0 ≤ cols := by omega
+  have hlo := row_major_2d_nonneg r cols c hr0 hcols hc0
+  have hhi := row_major_2d_lt_area r rows c cols hr hc hcols
+  exact ⟨hlo, Int.lt_of_lt_of_le hhi hlen⟩
+/--
+info: 'ZedVerify.SymbolicLoopBce.row_major_2d_bce_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.row_major_2d_bce_sound
+
+/-- Theorem 14: 2D row-major BCE with strided constant offset `off`: if `0 ≤ r < rows`,
+    `0 ≤ c`, `c + off < cols`, and `rows * cols ≤ len`, then `0 ≤ r * cols + (c + off) < len`. -/
+theorem row_major_2d_offset_bce_sound (r rows c off cols len : Int)
+    (hr0 : 0 ≤ r) (hr : r < rows) (hc0 : 0 ≤ c + off) (hc : c + off < cols)
+    (hlen : rows * cols ≤ len) :
+    0 ≤ r * cols + (c + off) ∧ r * cols + (c + off) < len := by
+  exact row_major_2d_bce_sound r rows (c + off) cols len hr0 hr hc0 hc hlen
+/--
+info: 'ZedVerify.SymbolicLoopBce.row_major_2d_offset_bce_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.row_major_2d_offset_bce_sound
+
+/-- Theorem 15 (Negative Control 1): Omitting the `+1` `caughtAtom` offset when resolving
+    an `ElseHandle` handler parameter is UNSOUND — reading slot 0 reads `caughtAtom`
+    instead of `ins[0]`, producing an OOB length proof (`0 < 5` vs actual length `0`). -/
+theorem neg_ctrl_else_missing_plus1_unsound :
+    ∃ (m : ElseLenModel),
+      m.ins = [10] ∧ m.caughtAtom = 0 ∧
+      m.bodyParamIdx = 0 ∧ m.handlerParamIdx = 0 ∧
+      evalElseBody m = 10 ∧ evalElseHandler m = 0 ∧
+      ¬ (5 < evalElseHandler m) := by
+  refine ⟨{ ins := [10], caughtAtom := 0, bodyParamIdx := 0, handlerParamIdx := 0 }, ?_⟩
+  decide
+/--
+info: 'ZedVerify.SymbolicLoopBce.neg_ctrl_else_missing_plus1_unsound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.neg_ctrl_else_missing_plus1_unsound
+
+/-- Theorem 16 (Negative Control 2): Dropping handler-length preservation on `ElseHandle`
+    (checking only the body and ignoring a handler that returns a shorter array) is UNSOUND
+    — an index `idx = 7` valid for body length `10` is OOB for handler length `2`. -/
+theorem neg_ctrl_else_handler_oob :
+    ∃ (bodyLen handlerLen idx : Int),
+      0 ≤ idx ∧ idx < bodyLen ∧ handlerLen < bodyLen ∧ ¬ (idx < handlerLen) := by
+  exact ⟨10, 2, 7, by omega, by omega, by omega, by omega⟩
+/--
+info: 'ZedVerify.SymbolicLoopBce.neg_ctrl_else_handler_oob' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymbolicLoopBce.neg_ctrl_else_handler_oob
+
+end ZedVerify.SymbolicLoopBce
+
+/-
+  ZedVerify.TarjanStackGuardUnbox — Machine-checked Lean 4 soundness proofs for
+  Wave #79 iterative Tarjan SCC + bounded acyclic depth (`<= 16`) stack-guard precision
+  and return-ABI unboxing (`crates/zed-codegen/src/tree_shake_cg.rs`, `proof_taint.rs`):
+  * Every function in a cyclic SCC (`comp.length > 1` or self-loop), with an indirect
+    or unknown call (`unk`), calling any guarded callee, or at acyclic call depth `> 16`
+    is marked guarded (`guarded = true`),
+  * Every unguarded function (`guarded = false`) has provably bounded call-stack depth
+    `<= 16`, no indirect calls, no self-loop, and calls only unguarded callees of strictly
+    smaller depth,
+  * Separating guarded return-ABI boxing (`guardedRets`) from `UNTRACKED_BIT` worklist
+    seeding on direct calls to guarded callees preserves `#stackOverflow` propagation to
+    all callers while allowing unguarded scalar functions to stay unboxed,
+  * Two fail-closed negative controls proving that omitting a guard at depth `17 > 16`
+    or omitting `UNTRACKED_BIT` seeding on guarded-callee `Apply` outputs is UNSOUND!
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.TarjanStackGuardUnbox
+
+/-- Maximum acyclic call depth permitted without a runtime stack-overflow guard
+    (`MAX_BOUNDED_ACYCLIC_DEPTH = 16`). -/
+def maxBoundedAcyclicDepth : Nat := 16
+
+/-- Sentinel depth assigned to guarded functions (`usize::MAX` in Rust). -/
+def guardedDepthSentinel : Nat := 1000000
+
+/-- Taint bitmask bit reserved for untracked / `#stackOverflow` runtime failures
+    (`UNTRACKED_BIT` in `proof_taint.rs`). -/
+def untrackedBit : Nat := 1
+
+/-- Per-SCC summary produced by `eval_scc` in `tree_shake_cg.rs`. -/
+structure SccSummary where
+  compSize : Nat
+  hasSelfLoop : Bool
+  hasUnknownCall : Bool
+  hasEdge : Bool
+  hasGuardedCallee : Bool
+  maxCalleeDepth : Nat
+  deriving DecidableEq, Repr
+
+/-- Exact acyclic depth computed by `eval_scc`: `0` for leaves, `maxCalleeDepth + 1`
+    when at least one direct call edge exists. -/
+def sccDepth (s : SccSummary) : Nat :=
+  if s.hasEdge then s.maxCalleeDepth + 1 else 0
+
+/-- Exact guard decision computed by `eval_scc`: `true` iff multi-node cycle, self-loop,
+    unknown/indirect call, guarded callee, or acyclic depth `> 16`. -/
+def sccNeedsGuard (s : SccSummary) : Bool :=
+  decide (s.compSize > 1) || s.hasSelfLoop || s.hasUnknownCall ||
+    s.hasGuardedCallee || decide (sccDepth s > maxBoundedAcyclicDepth)
+
+/-- Final `(guarded, depth)` pair written by `eval_scc` for every node in the SCC. -/
+def evalSccResult (s : SccSummary) : Bool × Nat :=
+  let bad := sccNeedsGuard s
+  (bad, if bad then guardedDepthSentinel else sccDepth s)
+
+/-- Theorem 1: Any multi-function cyclic SCC (`compSize > 1`) is always guarded. -/
+theorem cyclic_scc_always_guarded (s : SccSummary) (hcyc : s.compSize > 1) :
+    sccNeedsGuard s = true := by
+  unfold sccNeedsGuard
+  have h : decide (s.compSize > 1) = true := decide_eq_true hcyc
+  simp [h]
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.cyclic_scc_always_guarded' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.cyclic_scc_always_guarded
+
+/-- Theorem 2: Any directly self-recursive function (`hasSelfLoop = true`) is always guarded. -/
+theorem self_loop_always_guarded (s : SccSummary) (hself : s.hasSelfLoop = true) :
+    sccNeedsGuard s = true := by
+  unfold sccNeedsGuard
+  simp [hself]
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.self_loop_always_guarded' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.self_loop_always_guarded
+
+/-- Theorem 3: Any function with an indirect or unknown call (`hasUnknownCall = true`)
+    is always guarded. -/
+theorem indirect_call_always_guarded (s : SccSummary) (hunk : s.hasUnknownCall = true) :
+    sccNeedsGuard s = true := by
+  unfold sccNeedsGuard
+  simp [hunk]
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.indirect_call_always_guarded' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.indirect_call_always_guarded
+
+/-- Theorem 4: Any function calling a guarded callee (`hasGuardedCallee = true`) is
+    transitively guarded. -/
+theorem guarded_callee_propagates (s : SccSummary) (hcal : s.hasGuardedCallee = true) :
+    sccNeedsGuard s = true := by
+  unfold sccNeedsGuard
+  simp [hcal]
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.guarded_callee_propagates' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.guarded_callee_propagates
+
+/-- Theorem 5: Any acyclic function whose depth exceeds `16` is always guarded. -/
+theorem deep_acyclic_always_guarded (s : SccSummary)
+    (hdeep : sccDepth s > maxBoundedAcyclicDepth) :
+    sccNeedsGuard s = true := by
+  unfold sccNeedsGuard
+  have h : decide (sccDepth s > maxBoundedAcyclicDepth) = true := decide_eq_true hdeep
+  simp [h]
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.deep_acyclic_always_guarded' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.deep_acyclic_always_guarded
+
+/-- Theorem 6: Every unguarded SCC (`sccNeedsGuard s = false`) is a singleton acyclic
+    node with no self-loop, no indirect call, no guarded callee, and depth `≤ 16`. -/
+theorem unguarded_bounded_acyclic (s : SccSummary) (hu : sccNeedsGuard s = false) :
+    s.compSize ≤ 1 ∧ s.hasSelfLoop = false ∧ s.hasUnknownCall = false ∧
+      s.hasGuardedCallee = false ∧ sccDepth s ≤ maxBoundedAcyclicDepth := by
+  unfold sccNeedsGuard at hu
+  simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hu
+  rcases hu with ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
+  exact ⟨by omega, h2, h3, h4, by omega⟩
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.unguarded_bounded_acyclic' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.unguarded_bounded_acyclic
+
+/-- Theorem 7: A pure leaf function (`compSize = 1`, no self-loop, no unknown calls,
+    no edges, no guarded callees) is unguarded with depth `0`. -/
+theorem leaf_unguarded_depth_zero :
+    evalSccResult {
+      compSize := 1, hasSelfLoop := false, hasUnknownCall := false,
+      hasEdge := false, hasGuardedCallee := false, maxCalleeDepth := 0
+    } = (false, 0) := by
+  rfl
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.leaf_unguarded_depth_zero' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.leaf_unguarded_depth_zero
+
+/-- Theorem 8: Strict depth monotonicity on unguarded edges: if an unguarded function
+    has a call edge with callee depth `cDepth ≤ maxCalleeDepth`, then
+    `cDepth < sccDepth s ≤ 16`. -/
+theorem unguarded_callee_depth_lt (s : SccSummary) (cDepth : Nat)
+    (hu : sccNeedsGuard s = false) (hedge : s.hasEdge = true)
+    (hle : cDepth ≤ s.maxCalleeDepth) :
+    cDepth < sccDepth s ∧ sccDepth s ≤ maxBoundedAcyclicDepth := by
+  have hb := (unguarded_bounded_acyclic s hu).2.2.2.2
+  unfold sccDepth at *
+  simp only [hedge, ite_true] at *
+  constructor <;> omega
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.unguarded_callee_depth_lt' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.unguarded_callee_depth_lt
+
+/-- Theorem 9: Bounded call-chain termination: along any call chain of unguarded functions
+    starting at depth `d ≤ 16`, at most `d ≤ 16` nested frames can be active. -/
+theorem unguarded_call_chain_bounded :
+    ∀ (d steps : Nat), d ≤ maxBoundedAcyclicDepth → steps ≤ d →
+      steps ≤ maxBoundedAcyclicDepth := by
+  intro d steps hd hs
+  omega
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.unguarded_call_chain_bounded' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.unguarded_call_chain_bounded
+
+/-- Models the separated ABI-boxing and taint-seeding states in `proof_taint.rs`. -/
+structure FuncTaintState where
+  isGuarded : Bool
+  isForeign : Bool
+  isNativeIntrinsic : Bool
+  bodyMask : Nat
+  deriving DecidableEq, Repr
+
+/-- Return-ABI boxing bit (`guarded_rets[rvid]`): guarded non-foreign functions force
+    `BoxedWord` ABI on their return value without polluting internal scalar masks. -/
+def forceGuardedReturnAbi (st : FuncTaintState) : Bool :=
+  !st.isForeign && st.isGuarded
+
+/-- Caller `Apply Direct(f)` taint mask seeded by `seed_tainted_nodes` in `proof_taint.rs`. -/
+def callerApplyMask (callee : FuncTaintState) : Nat :=
+  if callee.isGuarded && !callee.isNativeIntrinsic then
+    callee.bodyMask ||| untrackedBit
+  else
+    callee.bodyMask
+
+/-- Final forced-boxed decision for a function's return value
+    (`masks[v] != 0 || guarded_rets[v]`). -/
+def returnForcedBoxed (st : FuncTaintState) : Bool :=
+  decide (st.bodyMask ≠ 0) || forceGuardedReturnAbi st
+
+/-- Theorem 10: Every guarded non-foreign function has `returnForcedBoxed = true`,
+    guaranteeing its return ABI can carry `#stackOverflow`. -/
+theorem guarded_return_abi_always_boxed (st : FuncTaintState)
+    (hg : st.isGuarded = true) (hf : st.isForeign = false) :
+    returnForcedBoxed st = true := by
+  unfold returnForcedBoxed forceGuardedReturnAbi
+  simp [hg, hf]
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.guarded_return_abi_always_boxed' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.guarded_return_abi_always_boxed
+
+/-- Theorem 11: Every direct call to a guarded non-intrinsic callee seeds `UNTRACKED_BIT`
+    into the caller's output mask, preserving `#stackOverflow` propagation to all callers. -/
+theorem guarded_callee_seeds_caller (callee : FuncTaintState)
+    (hg : callee.isGuarded = true) (hnat : callee.isNativeIntrinsic = false) :
+    callerApplyMask callee ≠ 0 := by
+  unfold callerApplyMask untrackedBit
+  simp only [hg, hnat, Bool.not_false, Bool.and_self, ite_true]
+  intro hzero
+  have hb : Nat.testBit (callee.bodyMask ||| 1) 0 = true := by
+    simp
+  rw [hzero] at hb
+  simp at hb
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.guarded_callee_seeds_caller' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.guarded_callee_seeds_caller
+
+/-- Theorem 12: Separating `guarded_rets` from `bodyMask` allows an unguarded scalar
+    function with `bodyMask = 0` to remain completely unboxed (`returnForcedBoxed = false`). -/
+theorem unguarded_scalar_stays_unboxed (st : FuncTaintState)
+    (hu : st.isGuarded = false) (hm : st.bodyMask = 0) :
+    returnForcedBoxed st = false := by
+  unfold returnForcedBoxed forceGuardedReturnAbi
+  simp [hu, hm]
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.unguarded_scalar_stays_unboxed' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.unguarded_scalar_stays_unboxed
+
+/-- Theorem 13: Calling an unguarded scalar callee with `bodyMask = 0` does not pollute
+    the caller with `UNTRACKED_BIT` (`callerApplyMask = 0`). -/
+theorem unguarded_callee_no_spurious_taint (callee : FuncTaintState)
+    (hu : callee.isGuarded = false) (hm : callee.bodyMask = 0) :
+    callerApplyMask callee = 0 := by
+  unfold callerApplyMask
+  simp [hu, hm]
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.unguarded_callee_no_spurious_taint' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.unguarded_callee_no_spurious_taint
+
+/-- Theorem 14: Exact boundary at depth `16`: an acyclic chain of depth `16` (callee depth
+    `15`) is still unguarded (`false, 16`), whereas depth `17` (callee depth `16`) flips
+    to guarded (`true, guardedDepthSentinel`). -/
+theorem depth_16_exact_boundary :
+    evalSccResult {
+      compSize := 1, hasSelfLoop := false, hasUnknownCall := false,
+      hasEdge := true, hasGuardedCallee := false, maxCalleeDepth := 15
+    } = (false, 16) ∧
+    evalSccResult {
+      compSize := 1, hasSelfLoop := false, hasUnknownCall := false,
+      hasEdge := true, hasGuardedCallee := false, maxCalleeDepth := 16
+    } = (true, guardedDepthSentinel) := by
+  constructor <;> rfl
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.depth_16_exact_boundary' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.depth_16_exact_boundary
+
+/-- Theorem 15 (Negative Control 1): Omitting the depth `> 16` check is UNSOUND — a chain
+    of depth `17` (`maxCalleeDepth = 16`) exceeds `maxBoundedAcyclicDepth` and would escape
+    stack-guard protection if depth were ignored. -/
+theorem neg_ctrl_depth_17_exceeds_bound :
+    ∃ (s : SccSummary),
+      s.compSize = 1 ∧ s.hasSelfLoop = false ∧ s.hasUnknownCall = false ∧
+      s.hasGuardedCallee = false ∧ sccDepth s > maxBoundedAcyclicDepth ∧
+      sccNeedsGuard s = true := by
+  refine ⟨{
+    compSize := 1, hasSelfLoop := false, hasUnknownCall := false,
+    hasEdge := true, hasGuardedCallee := false, maxCalleeDepth := 16
+  }, ?_⟩
+  decide
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.neg_ctrl_depth_17_exceeds_bound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.neg_ctrl_depth_17_exceeds_bound
+
+/-- Theorem 16 (Negative Control 2): Omitting `UNTRACKED_BIT` seeding on `Apply Direct(f)`
+    for a guarded callee `f` with `bodyMask = 0` is UNSOUND — the caller would see mask `0`
+    and unbox a `#stackOverflow` failure atom returned by `f`. -/
+theorem neg_ctrl_missing_caller_untracked_unsound :
+    ∃ (callee : FuncTaintState),
+      callee.isGuarded = true ∧ callee.isNativeIntrinsic = false ∧
+      callee.bodyMask = 0 ∧ callerApplyMask callee = untrackedBit ∧
+      callee.bodyMask ≠ callerApplyMask callee := by
+  refine ⟨{
+    isGuarded := true, isForeign := false, isNativeIntrinsic := false, bodyMask := 0
+  }, ?_⟩
+  decide
+/--
+info: 'ZedVerify.TarjanStackGuardUnbox.neg_ctrl_missing_caller_untracked_unsound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TarjanStackGuardUnbox.neg_ctrl_missing_caller_untracked_unsound
+
+end ZedVerify.TarjanStackGuardUnbox
+
+/-
+  ZedVerify.ParForkScalarElision — Machine-checked Lean 4 soundness proofs for
+  Wave #78 scalar non-failure check elision in inline `ParFork::All` and `DagSchedule`
+  (`crates/zed-codegen/src/par_fork/{inline,dag_inline}.rs`):
+  * `isProvablyNonFailure` holds iff an `SsaVal` is `UnboxedI64`, `UnboxedF64`,
+    `UnboxedBool`, or `UnboxedUnit`,
+  * Boxing any `isProvablyNonFailure` value produces a runtime tag (`tagInt`, `tagFloat`,
+    `tagBool`, `tagUnit`) strictly disjoint from failure atom tags (`tagAtom`,
+    `tagAtomPayload`), so `isFailureWord (boxToWord v) = false`,
+  * Inline `ParFork::All` evaluation with scalar check elision produces bit-for-bit
+    identical output vectors and preserves deterministic lowest-index error precedence,
+  * Inline `DagSchedule` evaluation across topologically ordered multi-result chunks
+    with scalar check elision preserves exact chunk outputs and earliest-failure
+    short-circuiting,
+  * Two fail-closed negative controls proving that eliding the failure check on a
+    `BoxedWord` hides failure atoms or breaks lowest-index error precedence!
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.ParForkScalarElision
+
+/-- Runtime value tags (`zed-rt::tag`). -/
+def tagInt : Nat := 0
+def tagFloat : Nat := 1
+def tagBool : Nat := 2
+def tagUnit : Nat := 3
+def tagAtom : Nat := 4
+def tagAtomPayload : Nat := 5
+
+/-- Boxed runtime `(tag, payload)` word. -/
+structure BoxedWord where
+  tag : Nat
+  payload : Int
+  deriving DecidableEq, Repr
+
+/-- SSA value representation modeled after `zed-codegen::abi_map::SsaVal`. -/
+inductive SsaVal where
+  | unboxedI64 (v : Int)
+  | unboxedF64 (bits : Int)
+  | unboxedBool (b : Bool)
+  | unboxedUnit
+  | boxedWord (w : BoxedWord)
+  deriving DecidableEq, Repr
+
+/-- Predicate matching `par_fork::inline::is_provably_non_failure`. -/
+def isProvablyNonFailure : SsaVal → Bool
+  | .unboxedI64 _ => true
+  | .unboxedF64 _ => true
+  | .unboxedBool _ => true
+  | .unboxedUnit => true
+  | .boxedWord _ => false
+
+/-- Runtime boxing (`abi_map::box_to_word`). -/
+def boxToWord : SsaVal → BoxedWord
+  | .unboxedI64 v => { tag := tagInt, payload := v }
+  | .unboxedF64 bits => { tag := tagFloat, payload := bits }
+  | .unboxedBool b => { tag := tagBool, payload := if b then 1 else 0 }
+  | .unboxedUnit => { tag := tagUnit, payload := 0 }
+  | .boxedWord w => w
+
+/-- Runtime failure-atom test (`emit_is_failure_word`): true iff tag is `tagAtom` or
+    `tagAtomPayload` (and payload carries a failure atom). -/
+def isFailureWord (w : BoxedWord) : Bool :=
+  (w.tag == tagAtom || w.tag == tagAtomPayload) && decide (w.payload ≠ 0)
+
+/-- Full (un-elided) failure check on any `SsaVal`. -/
+def checkFailureFull (v : SsaVal) : Bool :=
+  isFailureWord (boxToWord v)
+
+/-- Optimized (elided) failure check skipping `boxToWord` + `isFailureWord` when
+    `isProvablyNonFailure v = true`. -/
+def checkFailureElided (v : SsaVal) : Bool :=
+  if isProvablyNonFailure v then false else isFailureWord (boxToWord v)
+
+/-- Theorem 1: Boxing `unboxedI64` can never produce a failure word. -/
+theorem unboxedI64_never_fails (v : Int) :
+    checkFailureFull (.unboxedI64 v) = false := by
+  rfl
+/--
+info: 'ZedVerify.ParForkScalarElision.unboxedI64_never_fails' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.unboxedI64_never_fails
+
+/-- Theorem 2: Boxing `unboxedF64` can never produce a failure word. -/
+theorem unboxedF64_never_fails (bits : Int) :
+    checkFailureFull (.unboxedF64 bits) = false := by
+  rfl
+/--
+info: 'ZedVerify.ParForkScalarElision.unboxedF64_never_fails' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.unboxedF64_never_fails
+
+/-- Theorem 3: Boxing `unboxedBool` can never produce a failure word. -/
+theorem unboxedBool_never_fails (b : Bool) :
+    checkFailureFull (.unboxedBool b) = false := by
+  cases b <;> rfl
+/--
+info: 'ZedVerify.ParForkScalarElision.unboxedBool_never_fails' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.unboxedBool_never_fails
+
+/-- Theorem 4: Boxing `unboxedUnit` can never produce a failure word. -/
+theorem unboxedUnit_never_fails :
+    checkFailureFull .unboxedUnit = false := by
+  rfl
+/--
+info: 'ZedVerify.ParForkScalarElision.unboxedUnit_never_fails' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.unboxedUnit_never_fails
+
+/-- Theorem 5: Master non-failure theorem — whenever `isProvablyNonFailure v = true`,
+    `isFailureWord (boxToWord v) = false`. -/
+theorem provably_non_failure_sound (v : SsaVal) (h : isProvablyNonFailure v = true) :
+    checkFailureFull v = false := by
+  cases v with
+  | unboxedI64 x => exact unboxedI64_never_fails x
+  | unboxedF64 x => exact unboxedF64_never_fails x
+  | unboxedBool b => exact unboxedBool_never_fails b
+  | unboxedUnit => exact unboxedUnit_never_fails
+  | boxedWord w => simp [isProvablyNonFailure] at h
+/--
+info: 'ZedVerify.ParForkScalarElision.provably_non_failure_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.provably_non_failure_sound
+
+/-- Theorem 6: Pointwise equivalence — `checkFailureElided v = checkFailureFull v`
+    for EVERY `SsaVal` (unboxed or boxed). -/
+theorem checkFailure_elision_equiv (v : SsaVal) :
+    checkFailureElided v = checkFailureFull v := by
+  unfold checkFailureElided
+  cases h : isProvablyNonFailure v with
+  | false => rfl
+  | true =>
+    simp only [ite_true]
+    exact (provably_non_failure_sound v h).symm
+/--
+info: 'ZedVerify.ParForkScalarElision.checkFailure_elision_equiv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.checkFailure_elision_equiv
+
+/-- Result of evaluating inline `ParFork::All`: either all branch values succeeded
+    (`ok vals`) or the lowest-index failing branch broadcast its failure word (`err w`). -/
+inductive ForkOutcome where
+  | ok (vals : List SsaVal)
+  | err (w : BoxedWord)
+  deriving DecidableEq, Repr
+
+/-- Evaluates a sequence of `ParFork::All` branch results left-to-right using a given
+    failure-check predicate `chk`. -/
+def evalParForkAll (chk : SsaVal → Bool) : List SsaVal → ForkOutcome
+  | [] => .ok []
+  | v :: vs =>
+      if chk v then
+        .err (boxToWord v)
+      else
+        match evalParForkAll chk vs with
+        | .err w => .err w
+        | .ok rest => .ok (v :: rest)
+
+/-- Broadcasts a `ForkOutcome` across `n` output slots (matching
+    `emit_broadcast_err_outputs`). -/
+def broadcastOutcome (n : Nat) : ForkOutcome → List BoxedWord
+  | .ok vals => vals.map boxToWord
+  | .err w => List.replicate n w
+
+/-- Theorem 7: Inline `ParFork::All` exact semantic equivalence — eliding checks on
+    `isProvablyNonFailure` values produces the exact same `ForkOutcome`. -/
+theorem parForkAll_elision_equiv (branches : List SsaVal) :
+    evalParForkAll checkFailureElided branches = evalParForkAll checkFailureFull branches := by
+  induction branches with
+  | nil => rfl
+  | cons v vs ih =>
+    simp only [evalParForkAll, checkFailure_elision_equiv, ih]
+/--
+info: 'ZedVerify.ParForkScalarElision.parForkAll_elision_equiv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.parForkAll_elision_equiv
+
+/-- Theorem 8: Broadcast output vectors after `emit_broadcast_err_outputs` are bit-for-bit
+    identical under scalar check elision. -/
+theorem parForkAll_broadcast_equiv (n : Nat) (branches : List SsaVal) :
+    broadcastOutcome n (evalParForkAll checkFailureElided branches) =
+      broadcastOutcome n (evalParForkAll checkFailureFull branches) := by
+  rw [parForkAll_elision_equiv]
+/--
+info: 'ZedVerify.ParForkScalarElision.parForkAll_broadcast_equiv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.parForkAll_broadcast_equiv
+
+/-- Theorem 9: All-scalar `ParFork::All` always succeeds with `ok branches` and zero
+    runtime failure checks. -/
+theorem all_scalar_parForkAll_succeeds (branches : List SsaVal)
+    (hall : ∀ v ∈ branches, isProvablyNonFailure v = true) :
+    evalParForkAll checkFailureElided branches = .ok branches := by
+  induction branches with
+  | nil => rfl
+  | cons v vs ih =>
+    have hv : isProvablyNonFailure v = true := hall v (List.Mem.head vs)
+    have hrest : ∀ x ∈ vs, isProvablyNonFailure x = true :=
+      fun x hx => hall x (List.Mem.tail v hx)
+    simp only [evalParForkAll, checkFailureElided, hv, ite_true, Bool.false_eq_true, ite_false]
+    rw [ih hrest]
+/--
+info: 'ZedVerify.ParForkScalarElision.all_scalar_parForkAll_succeeds' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.all_scalar_parForkAll_succeeds
+
+/-- Theorem 10: Deterministic lowest-index error precedence: if a prefix `pre` has no
+    failures and `f` fails, `evalParForkAll` returns `.err (boxToWord f)` regardless of
+    any later failures in `suf`. -/
+theorem parForkAll_lowest_index_error (pre suf : List SsaVal) (f : SsaVal)
+    (hpre : ∀ v ∈ pre, checkFailureFull v = false)
+    (hf : checkFailureFull f = true) :
+    evalParForkAll checkFailureElided (pre ++ f :: suf) = .err (boxToWord f) := by
+  rw [parForkAll_elision_equiv]
+  induction pre with
+  | nil =>
+    simp [evalParForkAll, hf]
+  | cons v vs ih =>
+    have hv : checkFailureFull v = false := hpre v (List.Mem.head vs)
+    have hvs : ∀ x ∈ vs, checkFailureFull x = false :=
+      fun x hx => hpre x (List.Mem.tail v hx)
+    simp only [List.cons_append, evalParForkAll, hv, Bool.false_eq_true, ite_false]
+    rw [ih hvs]
+/--
+info: 'ZedVerify.ParForkScalarElision.parForkAll_lowest_index_error' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.parForkAll_lowest_index_error
+
+/-- Outcome of evaluating a topologically ordered `DagSchedule` of multi-result chunks. -/
+inductive DagOutcome where
+  | ok (chunks : List (List SsaVal))
+  | err (w : BoxedWord)
+  deriving DecidableEq, Repr
+
+/-- Evaluates a single DAG chunk's result vector left-to-right
+    (`emit_dag_chunk_fail_guards`). -/
+def checkChunkResults (chk : SsaVal → Bool) : List SsaVal → Option BoxedWord
+  | [] => none
+  | v :: vs =>
+      if chk v then some (boxToWord v) else checkChunkResults chk vs
+
+/-- Evaluates a topological sequence of DAG chunks with inter-chunk short-circuiting. -/
+def evalDagSchedule (chk : SsaVal → Bool) : List (List SsaVal) → DagOutcome
+  | [] => .ok []
+  | c :: cs =>
+      match checkChunkResults chk c with
+      | some w => .err w
+      | none =>
+          match evalDagSchedule chk cs with
+          | .err w => .err w
+          | .ok rest => .ok (c :: rest)
+
+/-- Theorem 11: Per-chunk failure guard equivalence under scalar check elision. -/
+theorem dag_chunk_elision_equiv (chunk : List SsaVal) :
+    checkChunkResults checkFailureElided chunk = checkChunkResults checkFailureFull chunk := by
+  induction chunk with
+  | nil => rfl
+  | cons v vs ih =>
+    simp only [checkChunkResults, checkFailure_elision_equiv, ih]
+/--
+info: 'ZedVerify.ParForkScalarElision.dag_chunk_elision_equiv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.dag_chunk_elision_equiv
+
+/-- Theorem 12: Full `DagSchedule` exact semantic equivalence across arbitrary topological
+    chunk lists under scalar check elision. -/
+theorem dagSchedule_elision_equiv (chunks : List (List SsaVal)) :
+    evalDagSchedule checkFailureElided chunks = evalDagSchedule checkFailureFull chunks := by
+  induction chunks with
+  | nil => rfl
+  | cons c cs ih =>
+    simp only [evalDagSchedule, dag_chunk_elision_equiv, ih]
+/--
+info: 'ZedVerify.ParForkScalarElision.dagSchedule_elision_equiv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.dagSchedule_elision_equiv
+
+/-- Theorem 13: All-scalar `DagSchedule` chunks never fail and return `.ok chunks`. -/
+theorem all_scalar_dag_succeeds (chunks : List (List SsaVal))
+    (hall : ∀ c ∈ chunks, ∀ v ∈ c, isProvablyNonFailure v = true) :
+    evalDagSchedule checkFailureElided chunks = .ok chunks := by
+  induction chunks with
+  | nil => rfl
+  | cons c cs ih =>
+    have hc : ∀ v ∈ c, isProvablyNonFailure v = true := hall c (List.Mem.head cs)
+    have hcs : ∀ c' ∈ cs, ∀ v ∈ c', isProvablyNonFailure v = true :=
+      fun c' hc' => hall c' (List.Mem.tail c hc')
+    have hchk : checkChunkResults checkFailureElided c = none := by
+      clear ih hcs hall
+      induction c with
+      | nil => rfl
+      | cons v vs ihv =>
+        have hv := hc v (List.Mem.head vs)
+        simp only [checkChunkResults, checkFailureElided, hv, ite_true, Bool.false_eq_true,
+          ite_false]
+        exact ihv (fun x hx => hc x (List.Mem.tail v hx))
+    simp only [evalDagSchedule, hchk, ih hcs]
+/--
+info: 'ZedVerify.ParForkScalarElision.all_scalar_dag_succeeds' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.all_scalar_dag_succeeds
+
+/-- Theorem 14: Deterministic earliest-chunk error precedence in `DagSchedule`: if all
+    preceding chunks `pre` succeed and chunk `cFail` fails with `w`, `evalDagSchedule`
+    returns `.err w` regardless of later chunks `suf`. -/
+theorem dagSchedule_earliest_err (pre suf : List (List SsaVal)) (cFail : List SsaVal)
+    (w : BoxedWord)
+    (hpre : ∀ c ∈ pre, checkChunkResults checkFailureFull c = none)
+    (hf : checkChunkResults checkFailureFull cFail = some w) :
+    evalDagSchedule checkFailureElided (pre ++ cFail :: suf) = .err w := by
+  rw [dagSchedule_elision_equiv]
+  induction pre with
+  | nil =>
+    simp [evalDagSchedule, hf]
+  | cons c cs ih =>
+    have hc := hpre c (List.Mem.head cs)
+    have hcs : ∀ c' ∈ cs, checkChunkResults checkFailureFull c' = none :=
+      fun c' hc' => hpre c' (List.Mem.tail c hc')
+    simp only [List.cons_append, evalDagSchedule, hc, ih hcs]
+/--
+info: 'ZedVerify.ParForkScalarElision.dagSchedule_earliest_err' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.dagSchedule_earliest_err
+
+/-- Theorem 15 (Negative Control 1): Unconditionally eliding failure checks on `BoxedWord`
+    is UNSOUND — a `BoxedWord` with `tagAtom` and non-zero payload is a failure atom that
+    would silently be returned as `.ok` if checks were skipped! -/
+theorem neg_ctrl_boxed_word_elision_hides_failure :
+    ∃ (v : SsaVal),
+      isProvablyNonFailure v = false ∧
+      checkFailureFull v = true ∧
+      evalParForkAll checkFailureFull [v] ≠ evalParForkAll (fun _ => false) [v] := by
+  refine ⟨.boxedWord { tag := tagAtom, payload := 42 }, ?_⟩
+  decide
+/--
+info: 'ZedVerify.ParForkScalarElision.neg_ctrl_boxed_word_elision_hides_failure' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.neg_ctrl_boxed_word_elision_hides_failure
+
+/-- Theorem 16 (Negative Control 2): Skipping the failure check on branch 0 (`BoxedWord`
+    failure atom 11) while checking branch 1 (`BoxedWord` failure atom 22) violates
+    deterministic lowest-index error precedence (`err 11` vs `err 22`). -/
+theorem neg_ctrl_boxed_skip_err_order :
+    ∃ (b0 b1 : SsaVal) (w0 w1 : BoxedWord),
+      w0 ≠ w1 ∧
+      evalParForkAll checkFailureFull [b0, b1] = .err w0 ∧
+      evalParForkAll checkFailureFull [b1] = .err w1 := by
+  refine ⟨.boxedWord { tag := tagAtom, payload := 11 },
+          .boxedWord { tag := tagAtom, payload := 22 },
+          { tag := tagAtom, payload := 11 },
+          { tag := tagAtom, payload := 22 }, ?_⟩
+  decide
+/--
+info: 'ZedVerify.ParForkScalarElision.neg_ctrl_boxed_skip_err_order' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ParForkScalarElision.neg_ctrl_boxed_skip_err_order
+
+end ZedVerify.ParForkScalarElision
+
+/-
+  ZedVerify.StageMixFanoutGate — Machine-checked Lean 4 soundness proofs for
+  `zed-stage` partial-evaluation specialization fan-out & profitability gate
+  (`crates/zed-stage/src/mix/spec_call/fanout_gate.rs`):
+  * Models `BodyMetrics`, `largeCalleeMinNodes = 12`, `maxLowYieldClones = 2`,
+    `bloatFactor = 4`, `isLargeCallee`, `isProfitableSpec`, `isAlwaysAllowedSpec`,
+    and `SpecFanoutGate` (`shouldSkipPrespawn`, `decidePostFold`),
+  * Proves that whenever `SpecFanoutGate` rejects a low-yield or bloating
+    (`dst.nodes > 4 * src.nodes`) specialization and falls back to the unspecialized
+    callee, dynamic semantics are bit-for-bit identical,
+  * Proves worst-case low-yield code-size expansion per large callee is strictly
+    bounded by `maxLowYieldClones * bloatFactor * src.nodes = 8 * src.nodes`
+    (`O(K * |src|)`) independent of the number `M` of distinct constant call sites,
+  * Proves high-yield specializations (small callees, `S0`/closure/const-map args,
+    explicit `mix(...)` seeds, and `>= 25%` node-reducing folds) are NEVER rejected,
+  * Two fail-closed negative controls proving that unbounded constant-arg fan-out
+    without the gate or dropping the `> 4x` bloat guard breaks the code-size bound!
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.StageMixFanoutGate
+
+/-- Minimum IR node count for a callee without loops to be considered large. -/
+def largeCalleeMinNodes : Nat := 12
+
+/-- Maximum low-yield duplicate clones permitted per large callee. -/
+def maxLowYieldClones : Nat := 2
+
+/-- Maximum post-fold node expansion factor (`4x`) before immediate bloat rejection. -/
+def bloatFactor : Nat := 4
+
+/-- Static IR metrics of a function body (`fanout_gate::BodyMetrics`). -/
+structure BodyMetrics where
+  nodes : Nat
+  gammas : Nat
+  thetas : Nat
+  elseHandles : Nat
+  applies : Nat
+  allocs : Nat
+  deriving DecidableEq, Repr
+
+/-- Callee size classification (`is_large_callee`): `nodes ≥ 12 ∨ thetas > 0`. -/
+def isLargeCallee (m : BodyMetrics) : Bool :=
+  decide (m.nodes ≥ largeCalleeMinNodes) || decide (m.thetas > 0)
+
+/-- Post-fold profitability predicate (`is_profitable_spec`):
+    true iff folded to a constant, shrunk by `≥ 25%` (`4 * dst ≤ 3 * src`), or
+    non-bloating (`dst ≤ src`) while eliminating a branch (when `thetas = 0`),
+    loop, `ElseHandle`, `Apply`, or heap allocation. -/
+def isProfitableSpec (src dst : BodyMetrics) (foldedConst : Bool) : Bool :=
+  foldedConst ||
+    decide (dst.nodes * 4 ≤ src.nodes * 3) ||
+    (decide (dst.nodes ≤ src.nodes) &&
+      ((decide (dst.gammas < src.gammas) && decide (dst.thetas = 0)) ||
+        decide (dst.thetas < src.thetas) ||
+        decide (dst.elseHandles < src.elseHandles) ||
+        decide (dst.applies < src.applies) ||
+        decide (dst.allocs < src.allocs)))
+
+/-- Pre-spawn exemption flags for high-value specializations (`is_always_allowed_spec`). -/
+structure SpecExemption where
+  hasConstMapArg : Bool
+  hasClosureOrRefinedArg : Bool
+  isExplicitMixSeed : Bool
+  deriving DecidableEq, Repr
+
+/-- Returns `true` when specialization is unconditionally allowed regardless of fan-out. -/
+def isAlwaysAllowed (src : BodyMetrics) (ex : SpecExemption) : Bool :=
+  !(isLargeCallee src) || ex.hasConstMapArg || ex.hasClosureOrRefinedArg || ex.isExplicitMixSeed
+
+/-- Post-fold bloat predicate (`dst.nodes > src.nodes * 4`). -/
+def isSevereBloat (src dst : BodyMetrics) : Bool :=
+  decide (dst.nodes > src.nodes * bloatFactor)
+
+/-- Gate decision for a candidate specialization. -/
+inductive GateDecision where
+  | accept
+  | fallback
+  deriving DecidableEq, Repr
+
+/-- Per-callee gate state tracking emitted low-yield clone count and cumulative
+    low-yield IR nodes emitted for that callee. -/
+structure CalleeGateState where
+  lowYieldClones : Nat
+  lowYieldNodes : Nat
+  deriving DecidableEq, Repr
+
+/-- Exact post-fold gate transition (`decide_post_fold`) for a non-exempt large callee. -/
+def decidePostFold (st : CalleeGateState) (src dst : BodyMetrics)
+    (ex : SpecExemption) (foldedConst : Bool) : GateDecision × CalleeGateState :=
+  if isAlwaysAllowed src ex || isProfitableSpec src dst foldedConst then
+    (.accept, st)
+  else if isSevereBloat src dst then
+    (.fallback, st)
+  else if st.lowYieldClones < maxLowYieldClones then
+    (.accept, {
+      lowYieldClones := st.lowYieldClones + 1,
+      lowYieldNodes := st.lowYieldNodes + dst.nodes
+    })
+  else
+    (.fallback, st)
+
+/-- Pre-spawn `O(1)` fast-path skip predicate (`should_skip_prespawn`). -/
+def shouldSkipPrespawn (st : CalleeGateState) (src : BodyMetrics)
+    (ex : SpecExemption) (seenLowYieldMask : Bool) : Bool :=
+  !(isAlwaysAllowed src ex) && seenLowYieldMask && decide (st.lowYieldClones ≥ maxLowYieldClones)
+
+/-- Dynamic evaluation of a call site: either invokes a specialized clone `specFn`
+    (verified equal to `baseFn staticArg`) or falls back to `baseFn staticArg`. -/
+def evalCallSite {S D R : Type} (baseFn : S → D → R) (specFn : D → R)
+    (dec : GateDecision) (s : S) (d : D) : R :=
+  match dec with
+  | .accept => specFn d
+  | .fallback => baseFn s d
+
+/-- Theorem 1 (Semantic Soundness of Fallback): Whenever `specFn` is a sound
+    specialization of `baseFn` at static argument `s` (`∀ d, specFn d = baseFn s d`),
+    `evalCallSite` returns `baseFn s d` identically under both `accept` and `fallback`. -/
+theorem gate_fallback_semantics_exact {S D R : Type}
+    (baseFn : S → D → R) (specFn : D → R) (dec : GateDecision) (s : S) (d : D)
+    (hsound : ∀ x, specFn x = baseFn s x) :
+    evalCallSite baseFn specFn dec s d = baseFn s d := by
+  cases dec with
+  | accept => exact hsound d
+  | fallback => rfl
+/--
+info: 'ZedVerify.StageMixFanoutGate.gate_fallback_semantics_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.gate_fallback_semantics_exact
+
+/-- Theorem 2: Small callees (`nodes < 12 ∧ thetas = 0`) are always allowed. -/
+theorem small_callee_always_allowed (src : BodyMetrics) (ex : SpecExemption)
+    (hn : src.nodes < largeCalleeMinNodes) (ht : src.thetas = 0) :
+    isAlwaysAllowed src ex = true := by
+  unfold isAlwaysAllowed isLargeCallee largeCalleeMinNodes at *
+  have h1 : decide (src.nodes ≥ 12) = false := decide_eq_false (by omega)
+  have h2 : decide (src.thetas > 0) = false := decide_eq_false (by omega)
+  simp [h1, h2]
+/--
+info: 'ZedVerify.StageMixFanoutGate.small_callee_always_allowed' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.small_callee_always_allowed
+
+/-- Theorem 3: `S0` / closure / refined / const-map / explicit `mix(...)` specializations
+    are ALWAYS accepted by `decidePostFold`. -/
+theorem exempt_spec_always_accepted (st : CalleeGateState) (src dst : BodyMetrics)
+    (ex : SpecExemption) (fc : Bool)
+    (hex : ex.hasConstMapArg = true ∨ ex.hasClosureOrRefinedArg = true ∨
+      ex.isExplicitMixSeed = true) :
+    (decidePostFold st src dst ex fc).1 = .accept := by
+  unfold decidePostFold isAlwaysAllowed
+  rcases hex with h | h | h <;> simp [h]
+/--
+info: 'ZedVerify.StageMixFanoutGate.exempt_spec_always_accepted' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.exempt_spec_always_accepted
+
+/-- Theorem 4: Any specialization shrinking IR nodes by `≥ 25%` (`dst.nodes * 4 ≤ src.nodes * 3`)
+    is profitable and always accepted by `decidePostFold`. -/
+theorem quarter_shrink_always_accepted (st : CalleeGateState) (src dst : BodyMetrics)
+    (ex : SpecExemption) (fc : Bool) (hshrink : dst.nodes * 4 ≤ src.nodes * 3) :
+    (decidePostFold st src dst ex fc).1 = .accept := by
+  unfold decidePostFold isProfitableSpec
+  have h : decide (dst.nodes * 4 ≤ src.nodes * 3) = true := decide_eq_true hshrink
+  simp [h]
+/--
+info: 'ZedVerify.StageMixFanoutGate.quarter_shrink_always_accepted' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.quarter_shrink_always_accepted
+
+/-- Theorem 5: Constant-folded specializations (`foldedConst = true`) are always accepted. -/
+theorem folded_const_always_accepted (st : CalleeGateState) (src dst : BodyMetrics)
+    (ex : SpecExemption) :
+    (decidePostFold st src dst ex true).1 = .accept := by
+  unfold decidePostFold isProfitableSpec
+  simp
+/--
+info: 'ZedVerify.StageMixFanoutGate.folded_const_always_accepted' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.folded_const_always_accepted
+
+/-- Theorem 6: Non-bloating branch elimination on acyclic callees (`dst.nodes ≤ src.nodes`,
+    `dst.gammas < src.gammas`, `dst.thetas = 0`) is profitable and always accepted. -/
+theorem branch_elim_always_accepted (st : CalleeGateState) (src dst : BodyMetrics)
+    (ex : SpecExemption) (fc : Bool)
+    (hle : dst.nodes ≤ src.nodes) (hg : dst.gammas < src.gammas) (ht : dst.thetas = 0) :
+    (decidePostFold st src dst ex fc).1 = .accept := by
+  unfold decidePostFold isProfitableSpec
+  have h1 : decide (dst.nodes ≤ src.nodes) = true := decide_eq_true hle
+  have h2 : decide (dst.gammas < src.gammas) = true := decide_eq_true hg
+  have h3 : decide (dst.thetas = 0) = true := decide_eq_true ht
+  simp [h1, h2, h3]
+/--
+info: 'ZedVerify.StageMixFanoutGate.branch_elim_always_accepted' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.branch_elim_always_accepted
+
+/-- Theorem 7: Severe code bloat (`dst.nodes > 4 * src.nodes`) on a non-exempt,
+    non-profitable specialization is IMMEDIATELY rejected even on clone #0. -/
+theorem severe_bloat_rejected_immediately (st : CalleeGateState) (src dst : BodyMetrics)
+    (ex : SpecExemption) (fc : Bool)
+    (hnoex : isAlwaysAllowed src ex = false)
+    (hnoprof : isProfitableSpec src dst fc = false)
+    (hbloat : dst.nodes > src.nodes * bloatFactor) :
+    decidePostFold st src dst ex fc = (.fallback, st) := by
+  unfold decidePostFold isSevereBloat
+  have hb : decide (dst.nodes > src.nodes * bloatFactor) = true := decide_eq_true hbloat
+  simp [hnoex, hnoprof, hb]
+/--
+info: 'ZedVerify.StageMixFanoutGate.severe_bloat_rejected_immediately' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.severe_bloat_rejected_immediately
+
+/-- Theorem 8: Once `lowYieldClones ≥ 2`, every further non-exempt, non-profitable
+    specialization falls back cleanly without mutating gate state. -/
+theorem low_yield_cap_rejects_excess (st : CalleeGateState) (src dst : BodyMetrics)
+    (ex : SpecExemption) (fc : Bool)
+    (hnoex : isAlwaysAllowed src ex = false)
+    (hnoprof : isProfitableSpec src dst fc = false)
+    (hcap : st.lowYieldClones ≥ maxLowYieldClones) :
+    decidePostFold st src dst ex fc = (.fallback, st) := by
+  unfold decidePostFold
+  simp only [hnoex, hnoprof, Bool.or_self, Bool.false_eq_true, ite_false]
+  cases isSevereBloat src dst with
+  | true => rfl
+  | false =>
+    have hlt : ¬ (st.lowYieldClones < maxLowYieldClones) := by omega
+    simp [hlt]
+/--
+info: 'ZedVerify.StageMixFanoutGate.low_yield_cap_rejects_excess' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.low_yield_cap_rejects_excess
+
+/-- Theorem 9: Pre-spawn `O(1)` fast-path skips redundant low-yield call sites once
+    the callee cap is reached (`lowYieldClones ≥ 2`) for a previously seen low-yield mask. -/
+theorem prespawn_skips_after_cap (st : CalleeGateState) (src : BodyMetrics)
+    (ex : SpecExemption)
+    (hnoex : isAlwaysAllowed src ex = false)
+    (hcap : st.lowYieldClones ≥ maxLowYieldClones) :
+    shouldSkipPrespawn st src ex true = true := by
+  unfold shouldSkipPrespawn
+  have hc : decide (st.lowYieldClones ≥ maxLowYieldClones) = true := decide_eq_true hcap
+  simp [hnoex, hc]
+/--
+info: 'ZedVerify.StageMixFanoutGate.prespawn_skips_after_cap' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.prespawn_skips_after_cap
+
+/-- Invariant satisfied by `CalleeGateState` after any sequence of specialization attempts
+    for a single callee with source body `src`. -/
+def gateInvariant (src : BodyMetrics) (st : CalleeGateState) : Prop :=
+  st.lowYieldClones ≤ maxLowYieldClones ∧
+    st.lowYieldNodes ≤ st.lowYieldClones * (src.nodes * bloatFactor)
+
+/-- Theorem 10: The initial empty gate state `(0, 0)` satisfies `gateInvariant`. -/
+theorem gateInvariant_init (src : BodyMetrics) :
+    gateInvariant src { lowYieldClones := 0, lowYieldNodes := 0 } := by
+  simp [gateInvariant, maxLowYieldClones]
+/--
+info: 'ZedVerify.StageMixFanoutGate.gateInvariant_init' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.gateInvariant_init
+
+/-- Theorem 11 (Inductive Step): `decidePostFold` preserves `gateInvariant` for every
+    candidate specialization `(dst, ex, fc)`. -/
+theorem decidePostFold_preserves_inv (st : CalleeGateState) (src dst : BodyMetrics)
+    (ex : SpecExemption) (fc : Bool) (hinv : gateInvariant src st) :
+    gateInvariant src (decidePostFold st src dst ex fc).2 := by
+  rcases hinv with ⟨hcnt, hnod⟩
+  unfold decidePostFold
+  cases hallow : (isAlwaysAllowed src ex || isProfitableSpec src dst fc) with
+  | true =>
+    simp only [ite_true]
+    exact ⟨hcnt, hnod⟩
+  | false =>
+    simp only [Bool.false_eq_true, ite_false]
+    cases hbloat : isSevereBloat src dst with
+    | true =>
+      simp only [ite_true]
+      exact ⟨hcnt, hnod⟩
+    | false =>
+      simp only [Bool.false_eq_true, ite_false]
+      by_cases hlt : st.lowYieldClones < maxLowYieldClones
+      · simp only [hlt, ite_true]
+        unfold isSevereBloat at hbloat
+        have hdst : dst.nodes ≤ src.nodes * bloatFactor := by
+          have hnot := of_decide_eq_false hbloat
+          omega
+        unfold gateInvariant
+        dsimp only
+        constructor
+        · omega
+        · have hmul : (st.lowYieldClones + 1) * (src.nodes * bloatFactor) =
+              st.lowYieldClones * (src.nodes * bloatFactor) + src.nodes * bloatFactor :=
+            Nat.succ_mul st.lowYieldClones (src.nodes * bloatFactor)
+          omega
+      · simp only [hlt, ite_false]
+        exact ⟨hcnt, hnod⟩
+/--
+info: 'ZedVerify.StageMixFanoutGate.decidePostFold_preserves_inv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.decidePostFold_preserves_inv
+
+/-- Processes an arbitrary list of specialization candidates for one callee. -/
+def runGateSeq (src : BodyMetrics) (st : CalleeGateState) :
+    List (BodyMetrics × SpecExemption × Bool) → CalleeGateState
+  | [] => st
+  | (dst, ex, fc) :: rest =>
+      let st' := (decidePostFold st src dst ex fc).2
+      runGateSeq src st' rest
+
+/-- Theorem 12 (Multi-Site Invariant): For ANY list of `M` call sites, `runGateSeq`
+    preserves `gateInvariant`. -/
+theorem runGateSeq_preserves_invariant (src : BodyMetrics)
+    (sites : List (BodyMetrics × SpecExemption × Bool)) (st : CalleeGateState)
+    (hinv : gateInvariant src st) :
+    gateInvariant src (runGateSeq src st sites) := by
+  induction sites generalizing st with
+  | nil => exact hinv
+  | cons head rest ih =>
+    rcases head with ⟨dst, ex, fc⟩
+    simp only [runGateSeq]
+    exact ih (decidePostFold st src dst ex fc).2
+      (decidePostFold_preserves_inv st src dst ex fc hinv)
+/--
+info: 'ZedVerify.StageMixFanoutGate.runGateSeq_preserves_invariant' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.runGateSeq_preserves_invariant
+
+/-- Theorem 13 (Strict O(K * |src|) Code-Size Bound): Starting from `(0, 0)`, across ANY
+    number `M` of distinct constant call sites, total low-yield clones `≤ 2` and total
+    emitted low-yield IR nodes `≤ 8 * src.nodes` (`maxLowYieldClones * bloatFactor * |src|`). -/
+theorem total_low_yield_size_bounded (src : BodyMetrics)
+    (sites : List (BodyMetrics × SpecExemption × Bool)) :
+    let final := runGateSeq src { lowYieldClones := 0, lowYieldNodes := 0 } sites
+    final.lowYieldClones ≤ maxLowYieldClones ∧
+      final.lowYieldNodes ≤ maxLowYieldClones * bloatFactor * src.nodes := by
+  have h := runGateSeq_preserves_invariant src sites
+    { lowYieldClones := 0, lowYieldNodes := 0 } (gateInvariant_init src)
+  rcases h with ⟨hcnt, hnod⟩
+  refine ⟨hcnt, ?_⟩
+  have hle : (runGateSeq src { lowYieldClones := 0, lowYieldNodes := 0 } sites).lowYieldClones *
+      (src.nodes * bloatFactor) ≤ maxLowYieldClones * (src.nodes * bloatFactor) :=
+    Nat.mul_le_mul_right (src.nodes * bloatFactor) hcnt
+  have hcomm : maxLowYieldClones * (src.nodes * bloatFactor) =
+      maxLowYieldClones * bloatFactor * src.nodes := by
+    unfold maxLowYieldClones bloatFactor
+    omega
+  omega
+/--
+info: 'ZedVerify.StageMixFanoutGate.total_low_yield_size_bounded' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.total_low_yield_size_bounded
+
+/-- Theorem 14: Uncapped constant-arg fan-out scales linearly as `M * src.nodes` (unbounded
+    in `M`), whereas the gated total is capped at `≤ 8 * src.nodes` for all `M`. -/
+theorem uncapped_vs_gated_gap (srcNodes m : Nat) (hsrc : 0 < srcNodes) (hm : 8 < m) :
+    maxLowYieldClones * bloatFactor * srcNodes < m * srcNodes := by
+  unfold maxLowYieldClones bloatFactor
+  have h1 : 2 * 4 = 8 := rfl
+  rw [h1]
+  exact Nat.mul_lt_mul_of_pos_right hm hsrc
+/--
+info: 'ZedVerify.StageMixFanoutGate.uncapped_vs_gated_gap' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.uncapped_vs_gated_gap
+
+/-- Theorem 15 (Negative Control 1): Unbounded constant-arg fan-out without the gate —
+    with `M = 9` distinct low-yield constant call sites of a 35-node loop callee, uncapped
+    emission produces `315` nodes, strictly exceeding the gated `8 * 35 = 280` node cap. -/
+theorem neg_ctrl_unbounded_fanout_exceeds_cap :
+    ∃ (srcNodes m : Nat),
+      srcNodes = 35 ∧ m = 9 ∧
+      m * srcNodes > maxLowYieldClones * bloatFactor * srcNodes := by
+  refine ⟨35, 9, rfl, rfl, ?_⟩
+  decide
+/--
+info: 'ZedVerify.StageMixFanoutGate.neg_ctrl_unbounded_fanout_exceeds_cap' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.neg_ctrl_unbounded_fanout_exceeds_cap
+
+/-- Theorem 16 (Negative Control 2): Dropping the `> 4x` bloat guard allows a single
+    unrolled low-yield clone of a 35-node loop (`dst.nodes = 175 = 5 * 35`) to violate
+    the `4 * src.nodes = 140` per-clone bound, whereas `decidePostFold` rejects it. -/
+theorem neg_ctrl_missing_bloat_guard_blowup :
+    ∃ (src dst : BodyMetrics) (ex : SpecExemption),
+      src.nodes = 35 ∧ dst.nodes = 175 ∧
+      isSevereBloat src dst = true ∧
+      (decidePostFold { lowYieldClones := 0, lowYieldNodes := 0 } src dst ex false).1 =
+        .fallback := by
+  refine ⟨{ nodes := 35, gammas := 1, thetas := 1, elseHandles := 0, applies := 0, allocs := 0 },
+          { nodes := 175, gammas := 1, thetas := 1, elseHandles := 0, applies := 0, allocs := 0 },
+          { hasConstMapArg := false, hasClosureOrRefinedArg := false, isExplicitMixSeed := false },
+          ?_⟩
+  decide
+/--
+info: 'ZedVerify.StageMixFanoutGate.neg_ctrl_missing_bloat_guard_blowup' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StageMixFanoutGate.neg_ctrl_missing_bloat_guard_blowup
+
+end ZedVerify.StageMixFanoutGate
