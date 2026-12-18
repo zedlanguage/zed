@@ -438,9 +438,11 @@ main() -> int = bench_parse_f64(8);\n",
         3,
         |n| n,
         |&n| {
-            let mut s = 0u64;
+            let mut s = 1u64;
             for i in 0..n {
-                s = s.wrapping_add(i as u64);
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add((i as u64) | 1);
             }
             keep(&s);
         },
