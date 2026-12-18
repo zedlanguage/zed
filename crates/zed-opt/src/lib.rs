@@ -46,6 +46,8 @@ mod contify_scc_slots;
 pub mod converge;
 /// Inter-procedural producer-consumer collection deforestation and stream consumer hoisting (`Wave O24`).
 pub mod cross_fn_fuse;
+/// Dominator-scoped redundant-load CSE and `Theta` hoisting for immutable projections (`docs/TODO.md` §6.1).
+pub mod cse_record_len;
 /// Flat-arena e-graph congruence closure core with sorted AC multisets, framed BLAKE3 hashing, and `@cryptosafe` guards (`R7-02a/egraph-core`).
 pub mod egraph;
 /// Canonical fold plans, combiner classification, policy selection, and digests.
@@ -203,6 +205,7 @@ pub use cross_fn_fuse::{
     DEFAULT_MAX_CALLEE_NODES, DEFAULT_MAX_CALLER_GROWTH, classify_module_collection_roles,
     fuse_cross_function_collections,
 };
+pub use cse_record_len::{CseRecordLenReport, cse_record_len, cse_record_len_validated};
 pub use egraph::{
     AcyclicityReport, BackoffScheduler, CanonicalDigests, ConstLattice, ConstPat, CostModel,
     DEFAULT_MAX_PAT_NODES, DefaultCostModel, EAcOp, EBinOp, EClassId, EGRAPH_HASH_DOMAIN, EGraph,

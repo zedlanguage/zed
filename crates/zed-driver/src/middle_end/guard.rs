@@ -186,10 +186,11 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
     report.gamma_tuples_split = gs.gammas_split;
     let before_o8 = opt.clone();
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
+    let cse = zed_opt::cse_record_len_validated(opt);
     let ad = zed_opt::propagate_interproc_arr_domains_validated(opt);
     report.gamma_facts_refined = gr.facts_refined;
-    report.theta_licm_hoisted = tl.nodes_hoisted;
-    let o8_changes = gr.facts_refined + tl.nodes_hoisted;
+    report.theta_licm_hoisted = tl.nodes_hoisted + cse.loads_hoisted;
+    let o8_changes = gr.facts_refined + tl.nodes_hoisted + cse.total_rewrites();
     if o8_changes > 0 {
         certify_and_verify_middle_end_pass(MiddleEndPassKind::WaveO8, &before_o8, opt, o8_changes)?;
         report.cert_steps += 1;
