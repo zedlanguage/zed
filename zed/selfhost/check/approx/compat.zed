@@ -133,7 +133,7 @@ prefer_unsatisfiable(spec: ApproxAnnotSpec) -> Utf8String | #none = match (
 /// - [aliases]: Collected `Fixed`/`Quant` aliases.
 ///
 /// ## Returns
-/// [DeclaredTarget].
+/// `DeclaredTarget`.
 declared_target(
   ast: AstArena,
   interner: StringInterner,

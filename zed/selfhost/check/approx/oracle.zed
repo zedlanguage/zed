@@ -10,80 +10,34 @@ import check.shared_s1.rat_fmt.{nrat_or_zero};
 import num.int.{Int, int_add, int_from_zed, int_mul, int_neg, int_one, int_zero};
 import num.rat.{Rat, rat_abs, rat_cmp, rat_from_int, rat_is_zero, rat_neg, rat_new, rat_sub, rat_zero};
 
-/// IEEE-754 binary64 bit layout masks, shifts, and exponent biases.
-local BITS_64 = 64;
-
-/// Constant `F64_SIGN_SHIFT` (`63`): f64 sign shift.
-local F64_SIGN_SHIFT = 63;
-
-/// Constant `F64_MANT_BITS` (`52`): f64 mant bits.
-local F64_MANT_BITS = 52;
-
-/// Constant `F64_EXP_MASK` (`2047`): f64 exp mask.
-local F64_EXP_MASK = 2047;
-
-/// Constant `F64_FRAC_MASK` (`4503599627370495`): f64 frac mask.
-local F64_FRAC_MASK = 4503599627370495;
-
-/// Constant `F64_IMPLICIT_BIT` (`4503599627370496`): f64 implicit bit.
-local F64_IMPLICIT_BIT = 4503599627370496;
-
-/// Constant `F64_SUBNORMAL_SHIFT` (`-1074`): f64 subnormal shift.
-local F64_SUBNORMAL_SHIFT = -1074;
-
-/// Constant `F64_NORMAL_BIAS` (`1075`): f64 normal bias.
-local F64_NORMAL_BIAS = 1075;
-
-/// IEEE-754 binary32 bit layout masks, shifts, and exponent biases.
-local BITS_32 = 32;
-
-/// Constant `F32_SIGN_SHIFT` (`31`): f32 sign shift.
-local F32_SIGN_SHIFT = 31;
-
-/// Constant `F32_MANT_BITS` (`23`): f32 mant bits.
-local F32_MANT_BITS = 23;
-
-/// Constant `F32_EXP_MASK` (`255`): f32 exp mask.
-local F32_EXP_MASK = 255;
-
-/// Constant `F32_FRAC_MASK` (`8388607`): f32 frac mask.
-local F32_FRAC_MASK = 8388607;
-
-/// Constant `F32_IMPLICIT_BIT` (`8388608`): f32 implicit bit.
-local F32_IMPLICIT_BIT = 8388608;
-
-/// Constant `F32_SUBNORMAL_SHIFT` (`-149`): f32 subnormal shift.
-local F32_SUBNORMAL_SHIFT = -149;
-
-/// Constant `F32_NORMAL_BIAS` (`150`): f32 normal bias.
-local F32_NORMAL_BIAS = 150;
-
-/// Oracle literal parsing constants (hex/decimal radices, ASCII offsets, prefix lengths).
-local HEX_U64_MAX_DIGITS = 16;
-
-/// Constant `RADIX_HEX` (`16`): radix hex.
-local RADIX_HEX = 16;
-
-/// Constant `RADIX_DEC` (`10`): radix dec.
-local RADIX_DEC = 10;
-
-/// Constant `ASCII_MINUS` (`45`): ascii minus.
-local ASCII_MINUS = 45;
-
-/// Constant `ASCII_ZERO` (`48`): ascii zero.
-local ASCII_ZERO = 48;
-
-/// Constant `ASCII_UPPER_HEX_OFFSET` (`55`): ascii upper hex offset.
-local ASCII_UPPER_HEX_OFFSET = 55;
-
-/// Constant `ASCII_LOWER_HEX_OFFSET` (`87`): ascii lower hex offset.
-local ASCII_LOWER_HEX_OFFSET = 87;
-
-/// Constant `FLOAT_HEX_PREFIX_LEN` (`6`): float hex prefix len.
-local FLOAT_HEX_PREFIX_LEN = 6;
-
-/// Constant `INT_PREFIX_LEN` (`4`): int prefix len.
-local INT_PREFIX_LEN = 4;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #bits_64 -> 64,
+  #f64_sign_shift -> 63,
+  #f64_mant_bits -> 52,
+  #f64_exp_mask -> 2047,
+  #f64_frac_mask -> 4503599627370495,
+  #f64_implicit_bit -> 4503599627370496,
+  #f64_subnormal_shift -> -1074,
+  #f64_normal_bias -> 1075,
+  #bits_32 -> 32,
+  #f32_sign_shift -> 31,
+  #f32_mant_bits -> 23,
+  #f32_exp_mask -> 255,
+  #f32_frac_mask -> 8388607,
+  #f32_implicit_bit -> 8388608,
+  #f32_subnormal_shift -> -149,
+  #f32_normal_bias -> 150,
+  #hex_u64_max_digits -> 16,
+  #radix_hex -> 16,
+  #radix_dec -> 10,
+  #ascii_minus -> 45,
+  #ascii_zero -> 48,
+  #ascii_upper_hex_offset -> 55,
+  #ascii_lower_hex_offset -> 87,
+  #float_hex_prefix_len -> 6,
+  #int_prefix_len -> 4,
+};
 
 /// Exact classification of a numeric value for oracle comparison.
 ///
@@ -205,10 +159,10 @@ check_approx_oracle(
 /// ## Returns
 /// Monotone signed 64-bit `totalOrder` key.
 total_order_key_f64(bits: int) -> int {
-  sign_bit = shl(1, F64_SIGN_SHIFT);
+  sign_bit = shl(1, K[#f64_sign_shift]);
   mag_mask = sign_bit - 1;
   if bitAnd(bits, sign_bit) != 0 {
-    signed = bits - shl(1, BITS_64);
+    signed = bits - shl(1, K[#bits_64]);
     bitXor(signed, mag_mask)
   } else { bits }
 }
@@ -221,10 +175,10 @@ total_order_key_f64(bits: int) -> int {
 /// ## Returns
 /// Monotone signed 32-bit `totalOrder` key.
 total_order_key_f32(bits: int) -> int {
-  sign_bit = shl(1, F32_SIGN_SHIFT);
+  sign_bit = shl(1, K[#f32_sign_shift]);
   mag_mask = sign_bit - 1;
   if bitAnd(bits, sign_bit) != 0 {
-    signed = bits - shl(1, BITS_32);
+    signed = bits - shl(1, K[#bits_32]);
     bitXor(signed, mag_mask)
   } else { bits }
 }
@@ -237,14 +191,14 @@ total_order_key_f32(bits: int) -> int {
 /// ## Returns
 /// Exact [OracleValue].
 oracle_value_from_f64_bits(bits: int) -> OracleValue {
-  neg = bitAnd(shr(bits, F64_SIGN_SHIFT), 1) != 0;
-  exp = bitAnd(shr(bits, F64_MANT_BITS), F64_EXP_MASK);
-  frac = bitAnd(bits, F64_FRAC_MASK);
-  if exp == F64_EXP_MASK { if frac != 0 then #nan else #infinity(neg) } else if exp == 0 && frac == 0 {
+  neg = bitAnd(shr(bits, K[#f64_sign_shift]), 1) != 0;
+  exp = bitAnd(shr(bits, K[#f64_mant_bits]), K[#f64_exp_mask]);
+  frac = bitAnd(bits, K[#f64_frac_mask]);
+  if exp == K[#f64_exp_mask] { if frac != 0 then #nan else #infinity(neg) } else if exp == 0 && frac == 0 {
     #zero(neg)
   } else {
-    (sig, shift) = if exp == 0 { (frac, F64_SUBNORMAL_SHIFT) } else {
-      (frac + F64_IMPLICIT_BIT, exp - F64_NORMAL_BIAS)
+    (sig, shift) = if exp == 0 { (frac, K[#f64_subnormal_shift]) } else {
+      (frac + K[#f64_implicit_bit], exp - K[#f64_normal_bias])
     };
     r_pos = if shift >= 0 { rat_from_int(int_mul(int_from_zed(sig), pow2_int(shift))) } else {
       nrat_or_zero(rat_new(int_from_zed(sig), pow2_int(0 - shift)))
@@ -261,14 +215,14 @@ oracle_value_from_f64_bits(bits: int) -> OracleValue {
 /// ## Returns
 /// Exact [OracleValue].
 oracle_value_from_f32_bits(bits: int) -> OracleValue {
-  neg = bitAnd(shr(bits, F32_SIGN_SHIFT), 1) != 0;
-  exp = bitAnd(shr(bits, F32_MANT_BITS), F32_EXP_MASK);
-  frac = bitAnd(bits, F32_FRAC_MASK);
-  if exp == F32_EXP_MASK { if frac != 0 then #nan else #infinity(neg) } else if exp == 0 && frac == 0 {
+  neg = bitAnd(shr(bits, K[#f32_sign_shift]), 1) != 0;
+  exp = bitAnd(shr(bits, K[#f32_mant_bits]), K[#f32_exp_mask]);
+  frac = bitAnd(bits, K[#f32_frac_mask]);
+  if exp == K[#f32_exp_mask] { if frac != 0 then #nan else #infinity(neg) } else if exp == 0 && frac == 0 {
     #zero(neg)
   } else {
-    (sig, shift) = if exp == 0 { (frac, F32_SUBNORMAL_SHIFT) } else {
-      (frac + F32_IMPLICIT_BIT, exp - F32_NORMAL_BIAS)
+    (sig, shift) = if exp == 0 { (frac, K[#f32_subnormal_shift]) } else {
+      (frac + K[#f32_implicit_bit], exp - K[#f32_normal_bias])
     };
     r_pos = if shift >= 0 { rat_from_int(int_mul(int_from_zed(sig), pow2_int(shift))) } else {
       nrat_or_zero(rat_new(int_from_zed(sig), pow2_int(0 - shift)))
@@ -285,19 +239,19 @@ oracle_value_from_f32_bits(bits: int) -> OracleValue {
 /// ## Returns
 /// Non-negative integer or `#none`.
 local parse_hex_u64(hex: Utf8String) -> int | #none = if hex.byte_len == 0
-  || hex.byte_len > HEX_U64_MAX_DIGITS { #none } else {
+  || hex.byte_len > K[#hex_u64_max_digits] { #none } else {
   scan = loop i {
     initial .acc = 0;
     initial .ok = true;
     while i < hex.byte_len && ok;
     b = hex.byte_at(i) else #outOfBounds -> 0;
-    d = if b is int[48..=57] { b - ASCII_ZERO } else if b is int[97..=102] {
-      b - ASCII_LOWER_HEX_OFFSET
-    } else if b is int[65..=70] { b - ASCII_UPPER_HEX_OFFSET } else { -1 };
+    d = if b is int[48..=57] { b - K[#ascii_zero] } else if b is int[97..=102] {
+      b - K[#ascii_lower_hex_offset]
+    } else if b is int[65..=70] { b - K[#ascii_upper_hex_offset] } else { -1 };
     if d < 0 {
       ok' = false;
     } else {
-      acc' = acc * RADIX_HEX + d;
+      acc' = acc * K[#radix_hex] + d;
     };
   };
   if scan.ok then scan.acc else #none
@@ -313,23 +267,23 @@ local parse_hex_u64(hex: Utf8String) -> int | #none = if hex.byte_len == 0
 parse_canonical_float_token(token: Utf8String) -> OracleValue | #none {
   t = token.trim;
   n = t.byte_len;
-  if n > FLOAT_HEX_PREFIX_LEN && t.slice(0, FLOAT_HEX_PREFIX_LEN) == "f64:0x" {
-    match parse_hex_u64(t.slice(FLOAT_HEX_PREFIX_LEN, n)) {
+  if n > K[#float_hex_prefix_len] && t.slice(0, K[#float_hex_prefix_len]) == "f64:0x" {
+    match parse_hex_u64(t.slice(K[#float_hex_prefix_len], n)) {
       #none -> #none,
       b -> oracle_value_from_f64_bits(b),
     }
-  } else if n > FLOAT_HEX_PREFIX_LEN && t.slice(0, FLOAT_HEX_PREFIX_LEN) == "f32:0x" {
-    match parse_hex_u64(t.slice(FLOAT_HEX_PREFIX_LEN, n)) {
+  } else if n > K[#float_hex_prefix_len] && t.slice(0, K[#float_hex_prefix_len]) == "f32:0x" {
+    match parse_hex_u64(t.slice(K[#float_hex_prefix_len], n)) {
       #none -> #none,
       b -> oracle_value_from_f32_bits(b),
     }
-  } else if n > INT_PREFIX_LEN && t.slice(0, INT_PREFIX_LEN) == "int:" {
-    raw = t.slice(INT_PREFIX_LEN, n);
-    (neg, start) = if raw.byte_len > 0 && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_MINUS {
+  } else if n > K[#int_prefix_len] && t.slice(0, K[#int_prefix_len]) == "int:" {
+    raw = t.slice(K[#int_prefix_len], n);
+    (neg, start) = if raw.byte_len > 0 && (raw.byte_at(0) else #outOfBounds -> 0) == K[#ascii_minus] {
       (true, 1)
     } else { (false, 0) };
     if start >= raw.byte_len { #none } else {
-      ten = int_from_zed(RADIX_DEC);
+      ten = int_from_zed(K[#radix_dec]);
       scan = loop i {
         initial idx = start;
         initial .acc = int_zero();
@@ -337,7 +291,7 @@ parse_canonical_float_token(token: Utf8String) -> OracleValue | #none {
         while idx < raw.byte_len && ok;
         b = raw.byte_at(idx) else #outOfBounds -> 0;
         if b is int[48..=57] {
-          acc' = int_add(int_mul(acc, ten), int_from_zed(b - ASCII_ZERO));
+          acc' = int_add(int_mul(acc, ten), int_from_zed(b - K[#ascii_zero]));
           idx' = idx + 1;
         } else {
           ok' = false;

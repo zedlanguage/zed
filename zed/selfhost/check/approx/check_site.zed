@@ -337,7 +337,7 @@ local bridge_site_budget(
 /// - [had_dup]: `true` when duplicate `@approx` annotation was already diagnosed.
 ///
 /// ## Returns
-/// Updated [ApproxChecker].
+/// Updated `ApproxChecker`.
 process_approx_site(
   c: ApproxChecker,
   kind: ApproxSiteKind,

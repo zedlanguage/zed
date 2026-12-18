@@ -23,65 +23,31 @@ local splitmix_mul1() -> int = 13787848793156543929;
 /// Helper `splitmix_mul2()` returning `10723151780598845931` (splitmix mul2).
 local splitmix_mul2() -> int = 10723151780598845931;
 
-/// SplitMix64 right-shift amounts.
-local SPLITMIX_SHIFT_1 = 30;
-
-/// Constant `SPLITMIX_SHIFT_2` (`27`): splitmix shift 2.
-local SPLITMIX_SHIFT_2 = 27;
-
-/// Constant `SPLITMIX_SHIFT_3` (`31`): splitmix shift 3.
-local SPLITMIX_SHIFT_3 = 31;
-
-/// Store backend domain hash seeds.
-local TAG_STORE_POSTGRES = 88267281629185;
-
-/// Constant `TAG_STORE_FILE` (`77280625360898`): tag store file.
-local TAG_STORE_FILE = 77280625360898;
-
-/// Constant `TAG_STORE_KV` (`82834001428483`): tag store kv.
-local TAG_STORE_KV = 82834001428483;
-
-/// Constant `TAG_STORE_SQLITE` (`82834001428484`): tag store sqlite.
-local TAG_STORE_SQLITE = 82834001428484;
-
-/// Constant `TAG_STORE_CUSTOM` (`82834001428485`): tag store custom.
-local TAG_STORE_CUSTOM = 82834001428485;
-
-/// Signed 32-bit and 64-bit integer bounds.
-local I32_MIN = -2147483648;
-
-/// Constant `I32_MAX` (`2147483647`): i32 max.
-local I32_MAX = 2147483647;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #splitmix_shift_1 -> 30,
+  #splitmix_shift_2 -> 27,
+  #splitmix_shift_3 -> 31,
+  #tag_store_postgres -> 88267281629185,
+  #tag_store_file -> 77280625360898,
+  #tag_store_kv -> 82834001428483,
+  #tag_store_sqlite -> 82834001428484,
+  #tag_store_custom -> 82834001428485,
+  #i32_min -> -2147483648,
+  #i32_max -> 2147483647,
+  #i64_max -> 9223372036854775807,
+  #tag_high_shift -> 32,
+  #sf_tag_int32 -> 3,
+  #sf_tag_int64 -> 4,
+  #sf_tag_f64 -> 5,
+  #sf_tag_utf8_string -> 6,
+  #sf_tag_bytes -> 7,
+  #sf_tag_timestamp -> 8,
+  #sf_tag_semantic -> 9,
+};
 
 /// Constant `I64_MIN` (`-9223372036854775807 - 1`): i64 min.
 local I64_MIN = -9223372036854775807 - 1;
-
-/// Constant `I64_MAX` (`9223372036854775807`): i64 max.
-local I64_MAX = 9223372036854775807;
-
-/// Bit shift for packing schema field discriminant tags into the upper 32 bits.
-local TAG_HIGH_SHIFT = 32;
-
-/// Store schema field type discriminant tags.
-local SF_TAG_INT32 = 3;
-
-/// Constant `SF_TAG_INT64` (`4`): sf tag int64.
-local SF_TAG_INT64 = 4;
-
-/// Constant `SF_TAG_F64` (`5`): sf tag f64.
-local SF_TAG_F64 = 5;
-
-/// Constant `SF_TAG_UTF8_STRING` (`6`): sf tag utf8 string.
-local SF_TAG_UTF8_STRING = 6;
-
-/// Constant `SF_TAG_BYTES` (`7`): sf tag bytes.
-local SF_TAG_BYTES = 7;
-
-/// Constant `SF_TAG_TIMESTAMP` (`8`): sf tag timestamp.
-local SF_TAG_TIMESTAMP = 8;
-
-/// Constant `SF_TAG_SEMANTIC` (`9`): sf tag semantic.
-local SF_TAG_SEMANTIC = 9;
 
 /// Diagnostic code for invalid compile-time pinned store schema definitions.
 e_store_schema_invalid() -> Utf8String = "E_STORE_SCHEMA_INVALID";
@@ -282,18 +248,18 @@ sym_name(it: StringInterner, sym: SymId) -> Utf8String = interner_resolve_or_emp
 splitmix64(x: int) -> int {
   mask = u64_max();
   z0 = bitAnd(x + splitmix_gamma(), mask);
-  z1 = bitAnd(bitXor(z0, shr(z0, SPLITMIX_SHIFT_1)) * splitmix_mul1(), mask);
-  z2 = bitAnd(bitXor(z1, shr(z1, SPLITMIX_SHIFT_2)) * splitmix_mul2(), mask);
-  bitAnd(bitXor(z2, shr(z2, SPLITMIX_SHIFT_3)), mask)
+  z1 = bitAnd(bitXor(z0, shr(z0, K[#splitmix_shift_1])) * splitmix_mul1(), mask);
+  z2 = bitAnd(bitXor(z1, shr(z1, K[#splitmix_shift_2])) * splitmix_mul2(), mask);
+  bitAnd(bitXor(z2, shr(z2, K[#splitmix_shift_3])), mask)
 }
 
 /// Returns the deterministic fingerprint seed for [kind].
 store_backend_seed(kind: StoreBackendKind) -> int = match kind {
-  #storePostgres -> TAG_STORE_POSTGRES,
-  #storeFile -> TAG_STORE_FILE,
-  #storeKv -> TAG_STORE_KV,
-  #storeSqlite -> TAG_STORE_SQLITE,
-  #storeCustom(_) -> TAG_STORE_CUSTOM,
+  #storePostgres -> K[#tag_store_postgres],
+  #storeFile -> K[#tag_store_file],
+  #storeKv -> K[#tag_store_kv],
+  #storeSqlite -> K[#tag_store_sqlite],
+  #storeCustom(_) -> K[#tag_store_custom],
 };
 
 /// Returns `true` iff every value of [src] is a valid value of [target] (`src <: target`).
@@ -330,8 +296,8 @@ store_field_lower_type(ft: StoreFieldType, arena: TypeArena) -> ArenaId = match 
   #sfBool -> ArenaId(arena:, id: arena.bool_ty),
   #sfInt -> ArenaId(arena:, id: arena.int_ty),
   #sfTimestamp -> ArenaId(arena:, id: arena.int_ty),
-  #sfInt32 -> arena_int_interval(arena, iv_closed(#finite(v: I32_MIN), #finite(v: I32_MAX))),
-  #sfInt64 -> arena_int_interval(arena, iv_closed(#finite(v: I64_MIN), #finite(v: I64_MAX))),
+  #sfInt32 -> arena_int_interval(arena, iv_closed(#finite(v: K[#i32_min]), #finite(v: K[#i32_max]))),
+  #sfInt64 -> arena_int_interval(arena, iv_closed(#finite(v: I64_MIN), #finite(v: K[#i64_max]))),
   #sfF64 -> ArenaId(arena:, id: arena.f64_ty),
   #sfUtf8String(_) -> ArenaId(arena:, id: arena.str_ty),
   #sfBytes(_) -> ArenaId(arena:, id: arena.bytes_ty),
@@ -342,14 +308,17 @@ store_field_lower_type(ft: StoreFieldType, arena: TypeArena) -> ArenaId = match 
 store_field_discriminant(ft: StoreFieldType) -> int = match ft {
   #sfBool -> 1,
   #sfInt -> 2,
-  #sfInt32 -> SF_TAG_INT32,
-  #sfInt64 -> SF_TAG_INT64,
-  #sfF64 -> SF_TAG_F64,
+  #sfInt32 -> K[#sf_tag_int32],
+  #sfInt64 -> K[#sf_tag_int64],
+  #sfF64 -> K[#sf_tag_f64],
   #sfUtf8String(ml) -> match ml {
-    #none -> SF_TAG_UTF8_STRING,
-    n -> bitOr(shl(SF_TAG_UTF8_STRING, TAG_HIGH_SHIFT), n),
+    #none -> K[#sf_tag_utf8_string],
+    n -> bitOr(shl(K[#sf_tag_utf8_string], K[#tag_high_shift]), n),
   },
-  #sfBytes(ml) -> match ml { #none -> SF_TAG_BYTES, n -> bitOr(shl(SF_TAG_BYTES, TAG_HIGH_SHIFT), n) },
-  #sfTimestamp -> SF_TAG_TIMESTAMP,
-  #sfSemantic(id) -> bitOr(shl(SF_TAG_SEMANTIC, TAG_HIGH_SHIFT), id.raw),
+  #sfBytes(ml) -> match ml {
+    #none -> K[#sf_tag_bytes],
+    n -> bitOr(shl(K[#sf_tag_bytes], K[#tag_high_shift]), n),
+  },
+  #sfTimestamp -> K[#sf_tag_timestamp],
+  #sfSemantic(id) -> bitOr(shl(K[#sf_tag_semantic], K[#tag_high_shift]), id.raw),
 };

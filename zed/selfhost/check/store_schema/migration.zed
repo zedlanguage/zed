@@ -26,56 +26,26 @@ import intern.interner.{StringInterner, SymId};
 import span.types.{Span, span_synthetic};
 import types.arena_node.{TypeArena};
 
-/// ASCII codepoint for `'0'`.
-local ASCII_ZERO = 48;
-
-/// Decimal radix for integer formatting.
-local DEC_RADIX = 10;
-
-/// Minimum schema count required for a migration chain.
-local MIN_CHAIN_SCHEMAS = 2;
-
-/// Commit-strength ordering ranks (`Raw < Idempotent < Transactional`).
-local COMMIT_RANK_RAW = 0;
-
-/// Commit-strength rank for idempotent stores.
-local COMMIT_RANK_IDEMPOTENT = 1;
-
-/// Commit-strength rank for transactional stores.
-local COMMIT_RANK_TRANSACTIONAL = 2;
-
-/// Canonical ordering ranks for [MigrationChangeKind] variants.
-local KIND_RANK_ADDED_SAFE = 0;
-
-/// Rank for `#mcColumnAddedBackfilled`.
-local KIND_RANK_ADDED_BACKFILLED = 1;
-
-/// Rank for `#mcColumnRenamed`.
-local KIND_RANK_RENAMED = 2;
-
-/// Rank for `#mcColumnWidened`.
-local KIND_RANK_WIDENED = 3;
-
-/// Rank for `#mcColumnConverted`.
-local KIND_RANK_CONVERTED = 4;
-
-/// Rank for `#mcColumnNullsCoalesced`.
-local KIND_RANK_COALESCED = 5;
-
-/// Rank for `#mcColumnNullabilityWidened`.
-local KIND_RANK_NULL_WIDENED = 6;
-
-/// Rank for `#mcColumnDroppedWithTransform`.
-local KIND_RANK_DROPPED = 7;
-
-/// Rank for `#mcUniqueConstraintAdded`.
-local KIND_RANK_UNIQUE_ADDED = 8;
-
-/// Rank for `#mcUniqueConstraintDropped`.
-local KIND_RANK_UNIQUE_DROPPED = 9;
-
-/// Rank for `#mcPrimaryKeyRebuilt`.
-local KIND_RANK_PK_REBUILT = 10;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #ascii_zero -> 48,
+  #dec_radix -> 10,
+  #min_chain_schemas -> 2,
+  #commit_rank_raw -> 0,
+  #commit_rank_idempotent -> 1,
+  #commit_rank_transactional -> 2,
+  #kind_rank_added_safe -> 0,
+  #kind_rank_added_backfilled -> 1,
+  #kind_rank_renamed -> 2,
+  #kind_rank_widened -> 3,
+  #kind_rank_converted -> 4,
+  #kind_rank_coalesced -> 5,
+  #kind_rank_null_widened -> 6,
+  #kind_rank_dropped -> 7,
+  #kind_rank_unique_added -> 8,
+  #kind_rank_unique_dropped -> 9,
+  #kind_rank_pk_rebuilt -> 10,
+};
 
 /// Result of [check_validated_migration], [check_store_migration], or [check_schema_migration].
 type CheckMigrationRes = #ok(MigrationReport) | #err([DiagDoc]);
@@ -100,19 +70,19 @@ local fmt_int(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial x = mag;
     initial .acc = "";
     while x > 0;
-    d = x mod DEC_RADIX;
-    ch = if d >= 0 && d < DEC_RADIX then from_codepoint(ASCII_ZERO + d) else "0";
+    d = x mod K[#dec_radix];
+    ch = if d >= 0 && d < K[#dec_radix] then from_codepoint(K[#ascii_zero] + d) else "0";
     acc' = ch ++ acc;
-    x' = x div DEC_RADIX;
+    x' = x div K[#dec_radix];
   }.acc;
   if neg then "-" ++ digits else digits
 };
 
 /// Returns the monotonic commit-strength rank of [c].
 local commit_rank(c: PortCommitStrength) -> int = match c {
-  #pcRaw -> COMMIT_RANK_RAW,
-  #pcIdempotent -> COMMIT_RANK_IDEMPOTENT,
-  #pcTransactional -> COMMIT_RANK_TRANSACTIONAL,
+  #pcRaw -> K[#commit_rank_raw],
+  #pcIdempotent -> K[#commit_rank_idempotent],
+  #pcTransactional -> K[#commit_rank_transactional],
 };
 
 /// Returns the display name of [c] matching Rust's `Debug` formatting.
@@ -143,17 +113,17 @@ local store_backend_eq(a: StoreBackendKind, b: StoreBackendKind) -> bool = match
 
 /// Returns the canonical discriminant rank of [k] for deterministic change sorting.
 local change_kind_rank(k: MigrationChangeKind) -> int = match k {
-  #mcColumnAddedSafe -> KIND_RANK_ADDED_SAFE,
-  #mcColumnAddedBackfilled -> KIND_RANK_ADDED_BACKFILLED,
-  #mcColumnRenamed -> KIND_RANK_RENAMED,
-  #mcColumnWidened -> KIND_RANK_WIDENED,
-  #mcColumnConverted -> KIND_RANK_CONVERTED,
-  #mcColumnNullsCoalesced -> KIND_RANK_COALESCED,
-  #mcColumnNullabilityWidened -> KIND_RANK_NULL_WIDENED,
-  #mcColumnDroppedWithTransform -> KIND_RANK_DROPPED,
-  #mcUniqueConstraintAdded -> KIND_RANK_UNIQUE_ADDED,
-  #mcUniqueConstraintDropped -> KIND_RANK_UNIQUE_DROPPED,
-  #mcPrimaryKeyRebuilt -> KIND_RANK_PK_REBUILT,
+  #mcColumnAddedSafe -> K[#kind_rank_added_safe],
+  #mcColumnAddedBackfilled -> K[#kind_rank_added_backfilled],
+  #mcColumnRenamed -> K[#kind_rank_renamed],
+  #mcColumnWidened -> K[#kind_rank_widened],
+  #mcColumnConverted -> K[#kind_rank_converted],
+  #mcColumnNullsCoalesced -> K[#kind_rank_coalesced],
+  #mcColumnNullabilityWidened -> K[#kind_rank_null_widened],
+  #mcColumnDroppedWithTransform -> K[#kind_rank_dropped],
+  #mcUniqueConstraintAdded -> K[#kind_rank_unique_added],
+  #mcUniqueConstraintDropped -> K[#kind_rank_unique_dropped],
+  #mcPrimaryKeyRebuilt -> K[#kind_rank_pk_rebuilt],
 };
 
 /// Lexicographical byte comparison on two UTF-8 strings (`-1`, `0`, `1`).
@@ -389,7 +359,7 @@ check_migration_chain(
   arena: TypeArena,
   it: StringInterner,
 ) -> CheckMigrationChainRes {
-  if schemas.len < MIN_CHAIN_SCHEMAS {
+  if schemas.len < K[#min_chain_schemas] {
     #err(
       [
         diag_error(

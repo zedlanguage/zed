@@ -81,7 +81,7 @@ erased_report_is_field_erased(rep: ErasedUnitReport, struct_name: SymId, field_n
   rep.field_lookup.contains(erased_field_key(struct_name, field_name))
 }
 
-/// Finds the [ErasedLayoutPlan] for [struct_name], if declared in this unit.
+/// Finds the `ErasedLayoutPlan` for [struct_name], if declared in this unit.
 erased_report_layout_for(rep: ErasedUnitReport, struct_name: SymId) -> ErasedLayoutPlan | #none = loop i {
   initial .found: ErasedLayoutPlan | #none = #none;
   while i < rep.layouts.len && found is #none;

@@ -209,7 +209,7 @@ zir_view_reachable(view: ZirView, region: RegionId) -> [NodeId] {
   }
 }
 
-/// Compares two [ZirRef] values canonically by `(unit_name, decl_name, written_pos)`.
+/// Compares two `ZirRef` values canonically by `(unit_name, decl_name, written_pos)`.
 zir_ref_cmp(a: ZirRef, b: ZirRef) -> int {
   c1 = str_cmp_bytes(a.unit_name, b.unit_name);
   if c1 != 0 { c1 } else {

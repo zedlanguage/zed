@@ -80,7 +80,7 @@ local propagate_union_order(
   _ -> #unknown,
 };
 
-/// Propagates [SeqOrderFact] across a binary three-region join.
+/// Propagates `SeqOrderFact` across a binary three-region join.
 ///
 /// ## Params
 /// - [policy]: Binary join policy triple.
@@ -90,7 +90,7 @@ local propagate_union_order(
 /// - [keyed_unique]: `true` when keyed morphism entries have unique keys.
 ///
 /// ## Returns
-/// Propagated output [SeqOrderFact].
+/// Propagated output `SeqOrderFact`.
 propagate_binary_join_order(
   policy: Join3Policy,
   order_a: SeqOrderFact,
@@ -115,7 +115,7 @@ propagate_binary_join_order(
   }
 }
 
-/// Propagates [SeqOrderFact] across an n-way relational join.
+/// Propagates `SeqOrderFact` across an n-way relational join.
 ///
 /// ## Params
 /// - [kind]: N-way join semantics.
@@ -124,7 +124,7 @@ propagate_binary_join_order(
 /// - [keyed_unique]: `true` when keyed morphism entries have unique keys.
 ///
 /// ## Returns
-/// Propagated output [SeqOrderFact].
+/// Propagated output `SeqOrderFact`.
 propagate_nway_join_order(
   kind: NWayJoinKind,
   orders: [SeqOrderFact],
@@ -151,7 +151,7 @@ propagate_nway_join_order(
   }
 }
 
-/// Propagates [SeqOrderFact] across a structural `diff` operation.
+/// Propagates `SeqOrderFact` across a structural `diff` operation.
 ///
 /// ## Params
 /// - [mode]: Diff direction/filter mode.
@@ -161,7 +161,7 @@ propagate_nway_join_order(
 /// - [keyed_unique]: `true` when keyed morphism entries have unique keys.
 ///
 /// ## Returns
-/// Propagated output [SeqOrderFact].
+/// Propagated output `SeqOrderFact`.
 propagate_diff_order(
   mode: DiffMode,
   order_old: SeqOrderFact,
@@ -180,7 +180,7 @@ propagate_diff_order(
   }
 }
 
-/// Propagates [SeqOrderFact] across an interval overlap join.
+/// Propagates `SeqOrderFact` across an interval overlap join.
 ///
 /// ## Params
 /// - [order_a]: Left interval order fact.
@@ -188,7 +188,7 @@ propagate_diff_order(
 /// - [output_trivial]: `true` when overlap output is provably empty or singleton.
 ///
 /// ## Returns
-/// Propagated output [SeqOrderFact].
+/// Propagated output `SeqOrderFact`.
 propagate_interval_join_order(
   order_a: SeqOrderFact,
   order_b: SeqOrderFact,

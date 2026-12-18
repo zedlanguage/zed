@@ -21,7 +21,7 @@ import syntax.ast.{AstArena, arena_expr};
 import syntax.ast.ids.{ExprId};
 import types.arena_node.{TypeArena, TypeId};
 
-/// Creates a fresh default [FnBodyAnalysis].
+/// Creates a fresh default `FnBodyAnalysis`.
 fn_body_analysis_new(has_measure: bool) -> FnBodyAnalysis = FnBodyAnalysis(
   intra_scc_calls: [],
   external_callees: [],

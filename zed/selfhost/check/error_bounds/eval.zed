@@ -129,7 +129,7 @@ iv_at(vals: [BoundInterval], k: int) -> BoundInterval = vals[k] else #outOfBound
 /// Looks up error [k] in [errs].
 err_at(errs: [Rat], k: int) -> Rat = errs[k] else #outOfBounds -> rat_zero();
 
-/// Forward interval evaluation of one [LoweredOp].
+/// Forward interval evaluation of one `LoweredOp`.
 eval_iv(op: LoweredOp, vals: [BoundInterval], span: Span) -> #ok(BoundInterval)
   | #err(ErrorBoundRefusal) = match op {
   #input(inp) -> #ok(inp.domain),
@@ -222,7 +222,7 @@ local eval_pert_elem(op: LoweredOp, vals: [BoundInterval], errs: [Rat], iv: Boun
   _ -> #ok((rat_zero(), rat_zero())),
 };
 
-/// Forward perturbation `(delta_g, nonlinear_remainder)` for one [LoweredOp].
+/// Forward perturbation `(delta_g, nonlinear_remainder)` for one `LoweredOp`.
 eval_pert(op: LoweredOp, vals: [BoundInterval], errs: [Rat], iv: BoundInterval, span: Span) -> #ok((Rat, Rat))
   | #err(ErrorBoundRefusal) = match op {
   #input(_) -> #ok((rat_zero(), rat_zero())),

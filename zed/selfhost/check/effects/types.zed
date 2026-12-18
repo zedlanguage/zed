@@ -66,7 +66,7 @@ eff_join(a: ExternalEffects, b: ExternalEffects) -> ExternalEffects = ExternalEf
 /// `true` when pure.
 eff_is_pure(e: ExternalEffects) -> bool = !e.reads_external && !e.writes_external;
 
-/// Maps a [PortDirection] interaction into [ExternalEffects].
+/// Maps a `PortDirection` interaction into [ExternalEffects].
 ///
 /// ## Params
 /// - [direction]: Port direction.

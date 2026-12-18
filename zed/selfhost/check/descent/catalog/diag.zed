@@ -141,7 +141,7 @@ check_scc_fuel_consistency(it: StringInterner, members: [SccMemberData]) -> (boo
   }
 };
 
-/// Human-readable reason description for a [CycleWitness].
+/// Human-readable reason description for a `CycleWitness`.
 describe_witness_reason(witness: CycleWitness) -> Utf8String = match witness.reason {
   #noLexicographicRank -> "no polynomial BKN07 lexicographic ranking tuple decreases "
     ++ "across all cycle call sites",
@@ -155,7 +155,7 @@ describe_witness_reason(witness: CycleWitness) -> Utf8String = match witness.rea
   #indirectCall(_, _) -> "body invokes an unproved function value or indirect callback",
 };
 
-/// Formats the proved parameter edges of a [SizeChangeGraph].
+/// Formats the proved parameter edges of a `SizeChangeGraph`.
 format_graph_edges(g: SizeChangeGraph) -> Utf8String = if g.edges.len == 0 {
   "no parameter descent edges"
 } else {

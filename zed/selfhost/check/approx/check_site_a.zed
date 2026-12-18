@@ -91,13 +91,13 @@ type CtrlCond = #condExpr(ExprId) | #parSibling(ExprId, int);
 /// - [resolved]: Resolved unit context.
 /// - [typed]: Typed unit context.
 /// - [interner]: String interner.
-/// - [config]: Active [ApproxConfig].
+/// - [config]: Active `ApproxConfig`.
 /// - [aliases]: Pre-collected `Fixed`/`Quant` type aliases.
 /// - [owners]: Accumulated enclosing owners.
-/// - [taint]: Lazily computed unit [TaintTable].
+/// - [taint]: Lazily computed unit `TaintTable`.
 /// - [ctrl_conds]: Stack of enclosing branch conditions.
 /// - [par_secret_cache]: Cache `(count, lone_idx)` for `Expr::ParBool` secret counts.
-/// - [report]: Accumulated [ApproxReport].
+/// - [report]: Accumulated `ApproxReport`.
 struct ApproxChecker {
   ast: AstArena,
   top_decls: [DeclId],
@@ -126,7 +126,7 @@ approx_checker_error(c: ApproxChecker, doc: DiagDoc) -> (ApproxChecker, int) = (
   1,
 );
 
-/// Appends one checked [ApproxSite] to `c.report`.
+/// Appends one checked `ApproxSite` to `c.report`.
 ///
 /// ## Params
 /// - [c]: Approx checker.

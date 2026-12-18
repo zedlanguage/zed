@@ -36,12 +36,11 @@ local poly_zero() -> IntPoly = IntPoly(terms: Map());
 
 /// Encodes canonical ascending-sorted `(sym_raw, exp)` factors into an injective string key.
 local monomial_key(factors: [(int, int)]) -> Utf8String = loop i {
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   while i < factors.len;
   pr = factors[i] else #outOfBounds -> (0, 0);
-  seg = diag_int_dec(pr[0]) ++ "^" ++ diag_int_dec(pr[1]);
-  out' = if i == 0 then seg else out ++ "*" ++ seg;
-}.out;
+  parts' = parts.push(diag_int_dec(pr[0]) ++ "^" ++ diag_int_dec(pr[1]));
+}.parts.concat("*");
 
 /// Multiplies two canonical sorted factor lists in `$O(a + b)` time by merging sorted symbol IDs.
 local mul_monomials(a: [(int, int)], b: [(int, int)]) -> [(int, int)] = loop {
@@ -254,13 +253,12 @@ local find_poly_counterexample(diff: IntPoly, binders: [SymId], interner: String
     }.m;
     if eval_poly_at(diff, env) != 0 {
       wit' = loop j {
-        initial .s = "";
+        initial .parts: [Utf8String] = [];
         while j < n;
         b = binders[j] else #outOfBounds -> SymId(raw: -1);
         nm = match interner_resolve(interner, b) { #none -> "_", r -> r };
-        seg = nm ++ "=" ++ diag_int_dec(env.get(b.raw) else #notFound -> 0);
-        s' = if j == 0 then seg else s ++ ", " ++ seg;
-      }.s;
+        parts' = parts.push(nm ++ "=" ++ diag_int_dec(env.get(b.raw) else #notFound -> 0));
+      }.parts.concat(", ");
     };
   }.wit;
   match found { #none -> "non-zero polynomial residual", w -> w }
@@ -367,14 +365,13 @@ local eval_bool_law(
       },
       b -> if !b {
         wit = loop i {
-          initial .s = "";
+          initial .parts: [Utf8String] = [];
           while i < binders.len;
           sym = binders[i] else #outOfBounds -> SymId(raw: -1);
           nm = match interner_resolve(interner, sym) { #none -> "_", r -> r };
           bv = if bitAnd(shr(mask, i), 1) == 1 then "true" else "false";
-          seg = nm ++ "=" ++ bv;
-          s' = if i == 0 then seg else s ++ ", " ++ seg;
-        }.s;
+          parts' = parts.push(nm ++ "=" ++ bv);
+        }.parts.concat(", ");
         verdict' = #refuted(wit);
       },
     };

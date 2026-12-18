@@ -322,7 +322,7 @@ local populate_dead_subtrees(ast: AstArena, top_decls: [DeclId], dead: DeadBranc
 /// - [dead]: Mutable-by-value `DeadBranchTable`.
 ///
 /// ## Returns
-/// [UnpruneCryptoOut] with finalized `DeadBranchTable` and `full_scan_par_bools`.
+/// `UnpruneCryptoOut` with finalized `DeadBranchTable` and `full_scan_par_bools`.
 finalize_dead_branches(
   env: CheckEnv,
   ast: AstArena,

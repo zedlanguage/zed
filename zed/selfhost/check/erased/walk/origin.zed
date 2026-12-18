@@ -12,7 +12,7 @@ import syntax.ast.{AstArena, arena_expr};
 import syntax.ast.expr_ops.{Param};
 import syntax.ast.ids.{ExprId};
 
-/// Joins two [CallableOrigin] values, taking the more conservative impurity class.
+/// Joins two `CallableOrigin` values, taking the more conservative impurity class.
 origin_join(a: CallableOrigin, b: CallableOrigin) -> CallableOrigin = match a {
   #knownImpure -> #knownImpure,
   #opaque -> if b is #knownImpure then #knownImpure else #opaque,
@@ -20,7 +20,7 @@ origin_join(a: CallableOrigin, b: CallableOrigin) -> CallableOrigin = match a {
   #knownPure -> b,
 };
 
-/// Resolves the [CallableOrigin] of symbol [sym] in the current lexical scope [st].
+/// Resolves the `CallableOrigin` of symbol [sym] in the current lexical scope [st].
 local name_origin(
   interner: StringInterner,
   idx: ErasedIndex,
@@ -31,7 +31,7 @@ local name_origin(
   orig -> orig,
 };
 
-/// Determines the default [CallableOrigin] of parameter [p] in [type_scope].
+/// Determines the default `CallableOrigin` of parameter [p] in [type_scope].
 param_origin(
   ast: AstArena,
   idx: ErasedIndex,
@@ -42,7 +42,7 @@ param_origin(
   tid -> if type_contains_arrow(ast, idx, #some(type_scope), tid) then #opaque else #knownPure,
 };
 
-/// Classifies the [CallableOrigin] of field projection `(receiver, field)`.
+/// Classifies the `CallableOrigin` of field projection `(receiver, field)`.
 local field_origin(
   ast: AstArena,
   idx: ErasedIndex,
@@ -146,7 +146,7 @@ local step_origin_node(
   _ -> (#knownPure, rest),
 };
 
-/// Iteratively classifies the [CallableOrigin] of expression [root] in `O(V + E)` time.
+/// Iteratively classifies the `CallableOrigin` of expression [root] in `O(V + E)` time.
 expr_callable_origin(
   ast: AstArena,
   interner: StringInterner,

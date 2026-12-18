@@ -279,7 +279,7 @@ local compute_nway_finite(
 /// ## Params
 /// - [arena]: Active `TypeArena`.
 /// - [interner]: Shared `StringInterner`.
-/// - [syms]: Pre-interned [JoinAtomSyms].
+/// - [syms]: Pre-interned `JoinAtomSyms`.
 /// - [inputs]: Join operands (`len >= 2`).
 /// - [kind]: N-way join kind.
 /// - [shape]: Tuple layout shape.

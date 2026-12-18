@@ -56,12 +56,12 @@ array_alloc_bytes(len: CostExpr) -> CostExpr = cost_add(
   cost_mul(len, cost_constant(SLOT_BYTES)),
 );
 
-/// Pops the top [DerivedCost] from [vals], returning `(rest, top_or_unit)`.
+/// Pops the top `DerivedCost` from [vals], returning `(rest, top_or_unit)`.
 ///
 /// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::pop_val`.
 pop_val(vals: [DerivedCost]) -> ([DerivedCost], DerivedCost) = vals.pop() else #empty -> ([], dc_const_one());
 
-/// Combines binary operator operands `(l, r)` into one [DerivedCost] using sequential short-circuit cost for
+/// Combines binary operator operands `(l, r)` into one `DerivedCost` using sequential short-circuit cost for
 /// `&&`/`||` and parallel fork-join depth for strict binary operators.
 ///
 /// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::combine_binop`.

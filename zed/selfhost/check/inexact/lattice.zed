@@ -39,47 +39,23 @@ import types.facet.facet_set.{facet_set_new};
 import types.facet.registry.{FacetRegistry, facet_registry_get_by_name};
 import types.float_domain.{FloatKind};
 
-/// IEEE-754 significand precisions (including the implicit leading bit).
-local F64_MANT_BITS = 53;
-
-/// Constant `F32_MANT_BITS` (`24`): f32 mant bits.
-local F32_MANT_BITS = 24;
-
-/// Constant `F16_MANT_BITS` (`11`): f16 mant bits.
-local F16_MANT_BITS = 11;
-
-/// Constant `BF16_MANT_BITS` (`8`): bf16 mant bits.
-local BF16_MANT_BITS = 8;
-
-/// Maximum exponent magnitude for exact power-of-two lattice scaling.
-local MAX_EXP_BITS = 2048;
-
-/// Normal minimum exponents and maximum finite significand/shift parameters per float format.
-local F16_MIN_EXP = 14;
-
-/// Constant `F16_MAX_FINITE` (`65504`): f16 max finite.
-local F16_MAX_FINITE = 65504;
-
-/// Constant `BF16_MIN_EXP` (`126`): bf16 min exp.
-local BF16_MIN_EXP = 126;
-
-/// Constant `BF16_MAX_SIG` (`255`): bf16 max sig.
-local BF16_MAX_SIG = 255;
-
-/// Constant `BF16_MAX_SHIFT` (`120`): bf16 max shift.
-local BF16_MAX_SHIFT = 120;
-
-/// Constant `F32_MIN_EXP` (`126`): f32 min exp.
-local F32_MIN_EXP = 126;
-
-/// Constant `F32_MAX_SHIFT` (`104`): f32 max shift.
-local F32_MAX_SHIFT = 104;
-
-/// Constant `F64_MIN_EXP` (`1022`): f64 min exp.
-local F64_MIN_EXP = 1022;
-
-/// Constant `F64_MAX_SHIFT` (`971`): f64 max shift.
-local F64_MAX_SHIFT = 971;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #f64_mant_bits -> 53,
+  #f32_mant_bits -> 24,
+  #f16_mant_bits -> 11,
+  #bf16_mant_bits -> 8,
+  #max_exp_bits -> 2048,
+  #f16_min_exp -> 14,
+  #f16_max_finite -> 65504,
+  #bf16_min_exp -> 126,
+  #bf16_max_sig -> 255,
+  #bf16_max_shift -> 120,
+  #f32_min_exp -> 126,
+  #f32_max_shift -> 104,
+  #f64_min_exp -> 1022,
+  #f64_max_shift -> 971,
+};
 
 /// Quiescent per-function precision summary propagated across live call-graph SCCs.
 ///
@@ -189,10 +165,10 @@ float_kind_to_carrier(kind: FloatKind) -> NumericCarrier = match kind {
 /// ## Returns
 /// Exact `Int` equal to $2^p$.
 exact_int_limit(kind: FloatKind) -> Int = match kind {
-  #f64 -> pow2_int(F64_MANT_BITS),
-  #f32 -> pow2_int(F32_MANT_BITS),
-  #f16 -> pow2_int(F16_MANT_BITS),
-  #bf16 -> pow2_int(BF16_MANT_BITS),
+  #f64 -> pow2_int(K[#f64_mant_bits]),
+  #f32 -> pow2_int(K[#f32_mant_bits]),
+  #f16 -> pow2_int(K[#f16_mant_bits]),
+  #bf16 -> pow2_int(K[#bf16_mant_bits]),
 };
 
 /// Proves whether converting integer interval [iv] to float [kind] is exact (`iv <= [-2^p, +2^p]`).
@@ -253,13 +229,13 @@ is_exact_pow2_rat(r: Rat) -> int | #none = if rat_is_zero(r) { #none } else {
   an = int_abs(r.num);
   if int_eq(r.den, int_one()) {
     bits = int_bit_len(an);
-    if bits == 0 || bits > MAX_EXP_BITS { #none } else {
+    if bits == 0 || bits > K[#max_exp_bits] { #none } else {
       k = bits - 1;
       if int_eq(an, pow2_int(k)) then k else #none
     }
   } else if int_eq(an, int_one()) {
     bits = int_bit_len(r.den);
-    if bits == 0 || bits > MAX_EXP_BITS { #none } else {
+    if bits == 0 || bits > K[#max_exp_bits] { #none } else {
       k = bits - 1;
       if int_eq(r.den, pow2_int(k)) then 0 - k else #none
     }
@@ -275,20 +251,20 @@ is_exact_pow2_rat(r: Rat) -> int | #none = if rat_is_zero(r) { #none } else {
 /// Pair `(min_normal, max_finite)`.
 local carrier_normal_bounds(kind: FloatKind) -> (Rat, Rat) = match kind {
   #f16 -> (
-    nrat_or_zero(rat_new(int_one(), pow2_int(F16_MIN_EXP))),
-    rat_from_int(int_from_zed(F16_MAX_FINITE)),
+    nrat_or_zero(rat_new(int_one(), pow2_int(K[#f16_min_exp]))),
+    rat_from_int(int_from_zed(K[#f16_max_finite])),
   ),
   #bf16 -> (
-    nrat_or_zero(rat_new(int_one(), pow2_int(BF16_MIN_EXP))),
-    rat_from_int(int_mul(int_from_zed(BF16_MAX_SIG), pow2_int(BF16_MAX_SHIFT))),
+    nrat_or_zero(rat_new(int_one(), pow2_int(K[#bf16_min_exp]))),
+    rat_from_int(int_mul(int_from_zed(K[#bf16_max_sig]), pow2_int(K[#bf16_max_shift]))),
   ),
   #f32 -> (
-    nrat_or_zero(rat_new(int_one(), pow2_int(F32_MIN_EXP))),
-    rat_from_int(int_mul(int_sub(pow2_int(F32_MANT_BITS), int_one()), pow2_int(F32_MAX_SHIFT))),
+    nrat_or_zero(rat_new(int_one(), pow2_int(K[#f32_min_exp]))),
+    rat_from_int(int_mul(int_sub(pow2_int(K[#f32_mant_bits]), int_one()), pow2_int(K[#f32_max_shift]))),
   ),
   #f64 -> (
-    nrat_or_zero(rat_new(int_one(), pow2_int(F64_MIN_EXP))),
-    rat_from_int(int_mul(int_sub(pow2_int(F64_MANT_BITS), int_one()), pow2_int(F64_MAX_SHIFT))),
+    nrat_or_zero(rat_new(int_one(), pow2_int(K[#f64_min_exp]))),
+    rat_from_int(int_mul(int_sub(pow2_int(K[#f64_mant_bits]), int_one()), pow2_int(K[#f64_max_shift]))),
   ),
 };
 
@@ -314,7 +290,7 @@ is_pow2_scale_proved_exact(
   false
 } else {
   eff = if is_div then 0 - scale_exp else scale_exp;
-  if abs(eff) > MAX_EXP_BITS { false } else {
+  if abs(eff) > K[#max_exp_bits] { false } else {
     factor = if eff >= 0 { rat_from_int(pow2_int(eff)) } else {
       nrat_or_zero(rat_new(int_one(), pow2_int(0 - eff)))
     };

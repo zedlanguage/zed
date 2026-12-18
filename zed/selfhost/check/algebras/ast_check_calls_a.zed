@@ -76,13 +76,13 @@ is_recognized_algebra_fn(name: Utf8String) -> bool {
   }
 }
 
-/// Classifies a float literal suffix into its [ScalarCarrier].
+/// Classifies a float literal suffix into its `ScalarCarrier`.
 ///
 /// ## Params
 /// - [raw]: Float literal lexeme.
 ///
 /// ## Returns
-/// Matching float [ScalarCarrier].
+/// Matching float `ScalarCarrier`.
 classify_float_literal(raw: Utf8String) -> ScalarCarrier = if str_ends_with(raw, "f32") {
   #f32
 } else if str_ends_with(raw, "bf16") { #bf16 } else if str_ends_with(raw, "f16") { #f16 } else { #f64 };

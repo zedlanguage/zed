@@ -78,7 +78,7 @@ expr_is_int(
   ty -> ty.raw != arena.never.raw && arena_is_subtype(arena, ty.raw, arena.int_ty.raw),
 };
 
-/// Conditional update branch: conjunction of `(cond_key, polarity)` paired with [StepVal].
+/// Conditional update branch: conjunction of `(cond_key, polarity)` paired with `StepVal`.
 struct GuardedVal { conds: [(Utf8String, bool)], val: StepVal }
 
 /// Collects generation variables declared with `carry_forward` in [meta].
@@ -305,5 +305,5 @@ extract_var_updates(
   }.out
 }
 
-/// Builds a carry-forward identity [StepVal] for generation variable [var].
+/// Builds a carry-forward identity `StepVal` for generation variable [var].
 carry_identity_step_val(var: SymId) -> StepVal = #linear(lin_var(lin_sym_key(var)));

@@ -176,7 +176,7 @@ local check_plan_units_and_shapes(
 ///
 /// ## Params
 /// - [effects]: Unit `EffectTable`.
-/// - [plan]: Checked [AdCallPlan].
+/// - [plan]: Checked `AdCallPlan`.
 /// - [ds]: Accumulating `DiagDoc` array.
 ///
 /// ## Returns
@@ -205,10 +205,10 @@ local check_ad_target_eff(effects: EffectTable, plan: AdCallPlan, ds: [DiagDoc])
 }
 
 /// Runs post-effect (`E_AD_IMPURE_CALLEE`), physical-unit & affine-delta (`E_AD_UNIT_MISMATCH`), and
-/// tensor-shape (`E_AD_SHAPE_MISMATCH`) checks over every recorded [AdCallPlan].
+/// tensor-shape (`E_AD_SHAPE_MISMATCH`) checks over every recorded `AdCallPlan`.
 ///
 /// ## Params
-/// - [linalg_ad]: Unit [LinalgAdUnitData].
+/// - [linalg_ad]: Unit `LinalgAdUnitData`.
 /// - [effects]: Unit `EffectTable`.
 /// - [diags]: Accumulating `DiagBag`.
 /// - [ast]: Parsed `AstArena`.

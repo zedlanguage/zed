@@ -158,7 +158,7 @@ diag_incompatible_keys(
 /// - [arena]: Owning `TypeArena`.
 /// - [interner]: Shared `StringInterner`.
 /// - [op_name]: Join operation name.
-/// - [region]: Violated Venn [JoinRegion].
+/// - [region]: Violated Venn `JoinRegion`.
 /// - [witness_domain]: Guaranteed non-empty witness domain type.
 /// - [call_span]: Join call span.
 ///

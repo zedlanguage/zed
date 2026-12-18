@@ -20,41 +20,21 @@ import types.arena_node.{TypeArena, TypeId, arena_get};
 import types.arena_ops_union.{arena_union};
 import types.atoms.{extract_atoms, without_atoms};
 
-/// `join3` call arities (policy-only, method form, and full handler form).
-local JOIN3_MIN_ARITY = 5;
-
-/// Constant `JOIN3_METHOD_ARITY` (`7`): join3 method arity.
-local JOIN3_METHOD_ARITY = 7;
-
-/// Constant `JOIN3_FULL_ARITY` (`8`): join3 full arity.
-local JOIN3_FULL_ARITY = 8;
-
-/// Argument indices for `join3` region policies and handlers.
-local ARG_IDX_POLICY_BOTH = 3;
-
-/// Constant `ARG_IDX_POLICY_RIGHT` (`4`): arg idx policy right.
-local ARG_IDX_POLICY_RIGHT = 4;
-
-/// Constant `ARG_IDX_HANDLER_LEFT` (`5`): arg idx handler left.
-local ARG_IDX_HANDLER_LEFT = 5;
-
-/// Constant `ARG_IDX_HANDLER_BOTH` (`6`): arg idx handler both.
-local ARG_IDX_HANDLER_BOTH = 6;
-
-/// Constant `ARG_IDX_HANDLER_RIGHT` (`7`): arg idx handler right.
-local ARG_IDX_HANDLER_RIGHT = 7;
-
-/// Custom join handler argument offsets relative to the receiver offset.
-local CUSTOM_JOIN_HANDLER_BASE = 4;
-
-/// Constant `CUSTOM_JOIN_BOTH_OFFSET` (`5`): custom join both offset.
-local CUSTOM_JOIN_BOTH_OFFSET = 5;
-
-/// Constant `CUSTOM_JOIN_RIGHT_OFFSET` (`6`): custom join right offset.
-local CUSTOM_JOIN_RIGHT_OFFSET = 6;
-
-/// Arity of a `#both` handler that also receives the permission parameter.
-local BOTH_HANDLER_PERM_ARITY = 3;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #join3_min_arity -> 5,
+  #join3_method_arity -> 7,
+  #join3_full_arity -> 8,
+  #arg_idx_policy_both -> 3,
+  #arg_idx_policy_right -> 4,
+  #arg_idx_handler_left -> 5,
+  #arg_idx_handler_both -> 6,
+  #arg_idx_handler_right -> 7,
+  #custom_join_handler_base -> 4,
+  #custom_join_both_offset -> 5,
+  #custom_join_right_offset -> 6,
+  #both_handler_perm_arity -> 3,
+};
 
 /// Output of checking a custom 5- or 8-argument `join3` call.
 ///
@@ -198,9 +178,9 @@ local finish_custom_join3_handlers(
         ty: rsb.arena.never,
       ),
       sb -> {
-        h0 = args[ARG_IDX_HANDLER_LEFT] else #outOfBounds -> def_arg;
-        h1 = args[ARG_IDX_HANDLER_BOTH] else #outOfBounds -> def_arg;
-        h2 = args[ARG_IDX_HANDLER_RIGHT] else #outOfBounds -> def_arg;
+        h0 = args[K[#arg_idx_handler_left]] else #outOfBounds -> def_arg;
+        h1 = args[K[#arg_idx_handler_both]] else #outOfBounds -> def_arg;
+        h2 = args[K[#arg_idx_handler_right]] else #outOfBounds -> def_arg;
         (e4, val_ty, h_atoms) = check_join3_handlers(
           e3 with { arena = rsb.arena },
           interner,
@@ -254,18 +234,22 @@ check_custom_join3_call(
   args: [ResolvedCallArg],
 ) -> CustomJoin3Out {
   if !(args.len is int[5, 8]) {
-    e1 = check_env_push_diag(env, expect_arity_diag("join3", JOIN3_MIN_ARITY, args.len, site.span));
+    e1 = check_env_push_diag(env, expect_arity_diag("join3", K[#join3_min_arity], args.len, site.span));
     CustomJoin3Out(env: e1, plan: #none, has_handlers: false, ty: e1.arena.never)
   } else {
     def_arg = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
     a0 = args[0] else #outOfBounds -> def_arg;
     a1 = args[1] else #outOfBounds -> def_arg;
     (e1, p_l) = parse_region_policy_arg(env, interner, args[2] else #outOfBounds -> def_arg);
-    (e2, p_b) = parse_region_policy_arg(e1, interner, args[ARG_IDX_POLICY_BOTH] else #outOfBounds -> def_arg);
+    (e2, p_b) = parse_region_policy_arg(
+      e1,
+      interner,
+      args[K[#arg_idx_policy_both]] else #outOfBounds -> def_arg,
+    );
     (e3, p_r) = parse_region_policy_arg(
       e2,
       interner,
-      args[ARG_IDX_POLICY_RIGHT] else #outOfBounds -> def_arg,
+      args[K[#arg_idx_policy_right]] else #outOfBounds -> def_arg,
     );
     pol = join3_policy_new(p_l, p_b, p_r);
     (ar1, al, pl) = split_arg_atoms(e3.arena, a0.ty);
@@ -277,7 +261,7 @@ check_custom_join3_call(
         e4 = check_env_push_diag(e3 with { arena = ar3 }, d);
         CustomJoin3Out(env: e4, plan: #none, has_handlers: false, ty: e4.arena.never)
       },
-      #checked(ar3, plan) -> if args.len == JOIN3_MIN_ARITY {
+      #checked(ar3, plan) -> if args.len == K[#join3_min_arity] {
         ra = arena_union(ar3, [al, ar_at]);
         rw = wrap_atoms(ra.arena, plan.bounds.result_ty, ra.id);
         e4 = e3 with {
@@ -326,8 +310,8 @@ expected_join_method_param_types(
 ) -> (CheckEnv, [TypeId] | #none) {
   if method_name != "join3" { (env, #none) } else {
     off: int | #none = match recv_ty {
-      #none -> if args.len == JOIN3_FULL_ARITY then 1 else #none,
-      _ -> if args.len == JOIN3_METHOD_ARITY then 0 else #none,
+      #none -> if args.len == K[#join3_full_arity] then 1 else #none,
+      _ -> if args.len == K[#join3_method_arity] then 0 else #none,
     };
     match off {
       #none -> (env, #none),
@@ -341,19 +325,19 @@ expected_join_method_param_types(
             sa -> {
               ar0 = cs.arena;
               any = ar0.any;
-              l_a = arg_lambda_arity_or(inputs, args, o + CUSTOM_JOIN_HANDLER_BASE, 1);
-              b_a = arg_lambda_arity_or(inputs, args, o + CUSTOM_JOIN_BOTH_OFFSET, 2);
-              r_a = arg_lambda_arity_or(inputs, args, o + CUSTOM_JOIN_RIGHT_OFFSET, 1);
+              l_a = arg_lambda_arity_or(inputs, args, o + K[#custom_join_handler_base], 1);
+              b_a = arg_lambda_arity_or(inputs, args, o + K[#custom_join_both_offset], 2);
+              r_a = arg_lambda_arity_or(inputs, args, o + K[#custom_join_right_offset], 1);
               r_on_l = arena_func(ar0, if l_a == 2 then [sa.permission, sa.val] else [sa.val], any);
               r_on_b = arena_func(
                 r_on_l.arena,
-                if b_a == BOTH_HANDLER_PERM_ARITY then [sa.permission, sa.val, any] else [sa.val, any],
+                if b_a == K[#both_handler_perm_arity] then [sa.permission, sa.val, any] else [sa.val, any],
                 any,
               );
               r_on_r = arena_func(r_on_b.arena, if r_a == 2 then [any, any] else [any], any);
               prefix = loop i {
                 initial .out: [TypeId] = [];
-                while i < o + CUSTOM_JOIN_HANDLER_BASE;
+                while i < o + K[#custom_join_handler_base];
                 out' = out.push(any);
               }.out;
               out = prefix.push(r_on_l.id).push(r_on_b.id).push(r_on_r.id);

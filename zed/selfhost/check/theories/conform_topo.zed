@@ -122,13 +122,13 @@ local format_cycle_path(
   }.found;
   s1 = loop {
     initial i = pos;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < path.len;
     k = path[i] else #outOfBounds -> 0;
     nm = match decls[k] { #outOfBounds -> "_", pair -> sym_str(interner, pair[0].name) };
-    out' = if i == pos then nm else out ++ " -> " ++ nm;
+    parts' = parts.push(nm);
     i' = i + 1;
-  }.out;
+  }.parts.concat(" -> ");
   tnm = match decls[target_idx] { #outOfBounds -> "_", pair -> sym_str(interner, pair[0].name) };
   s1 ++ " -> " ++ tnm
 }

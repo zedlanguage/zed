@@ -53,10 +53,10 @@ monotone_info_empty() -> MonotoneInfo = MonotoneInfo(monotone_syms: Map(), diags
 /// Returns `true` iff [name] is a built-in monotone lattice operation (`max`, `min`, `bitOr`, `bitAnd`).
 is_prelude_monotone_builtin(name: Utf8String) -> bool = monotone_is_prelude_builtin(name);
 
-/// Forwarding wrapper for [fold_monotone_operands].
+/// Forwarding wrapper for `fold_monotone_operands`.
 monotone_fold_operands(init: MonPol, args: [MonPol]) -> MonPol = fold_monotone_operands(init, args);
 
-/// Forwarding wrapper for [eval_method_pol].
+/// Forwarding wrapper for `eval_method_pol`.
 monotone_eval_method_pol(
   it: StringInterner,
   method: SymId,
@@ -67,7 +67,7 @@ monotone_eval_method_pol(
   is_local_selected: bool,
 ) -> MonPol = eval_method_pol(it, method, recv, args, is_monotone_def, is_user_selected, is_local_selected);
 
-/// Forwarding wrapper for [eval_call_pol].
+/// Forwarding wrapper for `eval_call_pol`.
 monotone_eval_call_pol(
   it: StringInterner,
   callee: SymId,
@@ -77,14 +77,14 @@ monotone_eval_call_pol(
   is_non_capturing_static: bool,
 ) -> MonPol = eval_call_pol(it, callee, args, is_monotone_def, is_prelude_builtin, is_non_capturing_static);
 
-/// Forwarding wrapper for [flip_cmp].
+/// Forwarding wrapper for `flip_cmp`.
 monotone_flip_cmp(op: BinOp) -> BinOp | #none = flip_cmp(op);
 
-/// Forwarding wrapper for [extract_var_plus_const].
+/// Forwarding wrapper for `extract_var_plus_const`.
 monotone_extract_var_plus_const(ast: AstArena, it: StringInterner, eid: ExprId, var: SymId) -> int
   | #none = extract_var_plus_const(ast, it, eid, var);
 
-/// Forwarding wrapper for [eval_clamped_if_pol].
+/// Forwarding wrapper for `eval_clamped_if_pol`.
 monotone_eval_clamped_if_pol(
   ast: AstArena,
   it: StringInterner,

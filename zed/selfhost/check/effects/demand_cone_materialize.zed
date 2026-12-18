@@ -92,7 +92,7 @@ rc_chain_pred_with_cone(rc: RegionChecker, pred: ChainState, cone: ExprCone) -> 
   rc_chain_pred_with_dk(rc, p, cone.dk_span)
 }
 
-/// Materializes an [OwnEffectSpec] into causal site allocations and updated [ExprCone].
+/// Materializes an `OwnEffectSpec` into causal site allocations and updated `ExprCone`.
 ///
 /// ## Params
 /// - [rc]: Active `RegionChecker`.

@@ -21,56 +21,26 @@ import zir.ir.{
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan};
 
-/// ZIR constant value discriminant tags for structural view hashing.
-local CONST_TAG_INT = 3;
-
-/// Constant `CONST_TAG_STR` (`4`): const tag str.
-local CONST_TAG_STR = 4;
-
-/// Constant `CONST_TAG_BYTES` (`5`): const tag bytes.
-local CONST_TAG_BYTES = 5;
-
-/// Constant `CONST_TAG_ATOM` (`6`): const tag atom.
-local CONST_TAG_ATOM = 6;
-
-/// Constant `CONST_TAG_OTHER` (`7`): const tag other.
-local CONST_TAG_OTHER = 7;
-
-/// ZIR IR node discriminant tags for structural view hashing.
-local NODE_TAG_LAMBDA = 3;
-
-/// Constant `NODE_TAG_CALL_DIRECT` (`4`): node tag call direct.
-local NODE_TAG_CALL_DIRECT = 4;
-
-/// Constant `NODE_TAG_CALL_INDIRECT` (`5`): node tag call indirect.
-local NODE_TAG_CALL_INDIRECT = 5;
-
-/// Constant `NODE_TAG_GAMMA` (`6`): node tag gamma.
-local NODE_TAG_GAMMA = 6;
-
-/// Constant `NODE_TAG_THETA` (`7`): node tag theta.
-local NODE_TAG_THETA = 7;
-
-/// Constant `NODE_TAG_ELSE_HANDLE` (`8`): node tag else handle.
-local NODE_TAG_ELSE_HANDLE = 8;
-
-/// Constant `NODE_TAG_PAR_BOOL` (`9`): node tag par bool.
-local NODE_TAG_PAR_BOOL = 9;
-
-/// Constant `NODE_TAG_PAR_FORK` (`10`): node tag par fork.
-local NODE_TAG_PAR_FORK = 10;
-
-/// Constant `NODE_TAG_DAG_SCHEDULE` (`11`): node tag dag schedule.
-local NODE_TAG_DAG_SCHEDULE = 11;
-
-/// Constant `NODE_TAG_PORT_CALL` (`12`): node tag port call.
-local NODE_TAG_PORT_CALL = 12;
-
-/// Constant `NODE_TAG_LOAD_PARAM` (`13`): node tag load param.
-local NODE_TAG_LOAD_PARAM = 13;
-
-/// Constant `NODE_TAG_RETURN` (`14`): node tag return.
-local NODE_TAG_RETURN = 14;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #const_tag_int -> 3,
+  #const_tag_str -> 4,
+  #const_tag_bytes -> 5,
+  #const_tag_atom -> 6,
+  #const_tag_other -> 7,
+  #node_tag_lambda -> 3,
+  #node_tag_call_direct -> 4,
+  #node_tag_call_indirect -> 5,
+  #node_tag_gamma -> 6,
+  #node_tag_theta -> 7,
+  #node_tag_else_handle -> 8,
+  #node_tag_par_bool -> 9,
+  #node_tag_par_fork -> 10,
+  #node_tag_dag_schedule -> 11,
+  #node_tag_port_call -> 12,
+  #node_tag_load_param -> 13,
+  #node_tag_return -> 14,
+};
 
 /// Reason a referenced declaration's ZIR body is `#notReadable` (`design/04-06 §8.2`).
 type NotReadableReason = #nrForeignLocal | #nrBodylessForeign;
@@ -169,11 +139,11 @@ local push_hash_deps(m: ZirModule, nid: NodeId, node: Node, visited: [bool], sta
 local hash_const(h: Hasher, cv: ConstVal, it: StringInterner) -> Hasher = match cv {
   #unit -> h.write_tag(1),
   #bool(b) -> h.write_tag(2).write_bool(b),
-  #int(n) -> h.write_tag(CONST_TAG_INT).write_u64(n),
-  #str(s) -> h.write_tag(CONST_TAG_STR).write_str(s),
-  #bytes(bs) -> h.write_tag(CONST_TAG_BYTES).write_bytes(bs),
-  #atom(sym) -> h.write_tag(CONST_TAG_ATOM).write_str(interner_resolve_or_empty(it, sym)),
-  _ -> h.write_tag(CONST_TAG_OTHER),
+  #int(n) -> h.write_tag(K[#const_tag_int]).write_u64(n),
+  #str(s) -> h.write_tag(K[#const_tag_str]).write_str(s),
+  #bytes(bs) -> h.write_tag(K[#const_tag_bytes]).write_bytes(bs),
+  #atom(sym) -> h.write_tag(K[#const_tag_atom]).write_str(interner_resolve_or_empty(it, sym)),
+  _ -> h.write_tag(K[#const_tag_other]),
 };
 
 /// Hashes a single ZIR [node] from its kind, operands, and referenced declarations into a BLAKE3 `Digest`.
@@ -192,27 +162,27 @@ local hash_single_node(
       #some(cv) -> hash_const(h0.write_tag(1), cv, it),
     },
     #prim(_) -> h0.write_tag(2),
-    #lambda(_, _, _) -> h0.write_tag(NODE_TAG_LAMBDA),
+    #lambda(_, _, _) -> h0.write_tag(K[#node_tag_lambda]),
     #apply(tgt) -> match tgt {
       #direct(fid) -> match decls.get(fid) {
-        #notFound -> h0.write_tag(NODE_TAG_CALL_DIRECT).write_u32(fid),
+        #notFound -> h0.write_tag(K[#node_tag_call_direct]).write_u32(fid),
         dref -> h0
-          .write_tag(NODE_TAG_CALL_DIRECT)
+          .write_tag(K[#node_tag_call_direct])
           .write_str(dref.unit_name)
           .write_str(dref.decl_name)
           .write_u32(dref.written_pos),
       },
-      #indirect -> h0.write_tag(NODE_TAG_CALL_INDIRECT),
+      #indirect -> h0.write_tag(K[#node_tag_call_indirect]),
     },
-    #gamma(_) -> h0.write_tag(NODE_TAG_GAMMA),
-    #theta(_) -> h0.write_tag(NODE_TAG_THETA),
-    #elseHandle(_, _, _) -> h0.write_tag(NODE_TAG_ELSE_HANDLE),
-    #parBool(_, _, _) -> h0.write_tag(NODE_TAG_PAR_BOOL),
-    #parFork(_, _, _, _) -> h0.write_tag(NODE_TAG_PAR_FORK),
-    #dagSchedule(_, _, _) -> h0.write_tag(NODE_TAG_DAG_SCHEDULE),
-    #portCall(_, _) -> h0.write_tag(NODE_TAG_PORT_CALL),
-    #loadParam(slot) -> h0.write_tag(NODE_TAG_LOAD_PARAM).write_u32(slot),
-    #returnNode -> h0.write_tag(NODE_TAG_RETURN),
+    #gamma(_) -> h0.write_tag(K[#node_tag_gamma]),
+    #theta(_) -> h0.write_tag(K[#node_tag_theta]),
+    #elseHandle(_, _, _) -> h0.write_tag(K[#node_tag_else_handle]),
+    #parBool(_, _, _) -> h0.write_tag(K[#node_tag_par_bool]),
+    #parFork(_, _, _, _) -> h0.write_tag(K[#node_tag_par_fork]),
+    #dagSchedule(_, _, _) -> h0.write_tag(K[#node_tag_dag_schedule]),
+    #portCall(_, _) -> h0.write_tag(K[#node_tag_port_call]),
+    #loadParam(slot) -> h0.write_tag(K[#node_tag_load_param]).write_u32(slot),
+    #returnNode -> h0.write_tag(K[#node_tag_return]),
   };
   ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> [], #some(vs) -> vs };
   h2 = loop i {

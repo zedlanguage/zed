@@ -98,7 +98,7 @@ type FlowStep = #eval(ExprId)
 /// - [this_val]: Optional `this` receiver precision value.
 /// - [return_stack]: Stack of accumulated `return` join slots per enclosing callable.
 /// - [stack]: Pending [FlowStep] worklist stack.
-/// - [vals]: Operand [ValInfo] stack.
+/// - [vals]: Operand `ValInfo` stack.
 struct EvalState {
   locals: Map(int, ValInfo),
   undo: [(int, ValInfo | #none)],

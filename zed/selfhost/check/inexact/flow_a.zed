@@ -32,7 +32,7 @@ local push_fa_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
   acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
 }.acc;
 
-/// Unwraps leading `@annot` wrappers on [raw_did] and builds a [DeclItem] when applicable.
+/// Unwraps leading `@annot` wrappers on [raw_did] and builds a `DeclItem` when applicable.
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
@@ -126,7 +126,7 @@ local unwrap_and_build_item(
 /// - [interner]: AST interner.
 ///
 /// ## Returns
-/// Ordered `[DeclItem]` array.
+/// Ordered ``DeclItem`` array.
 collect_all_decls(
   ast: AstArena,
   top_decls: [DeclId],
@@ -250,10 +250,10 @@ local seed_fn_summary(
   )
 }
 
-/// Returns an empty sentinel [DeclItem] for out-of-bounds fallback slots.
+/// Returns an empty sentinel `DeclItem` for out-of-bounds fallback slots.
 ///
 /// ## Returns
-/// Empty sentinel [DeclItem].
+/// Empty sentinel `DeclItem`.
 sentinel_decl_item() -> DeclItem = DeclItem(
   def_id: DefId(raw: 0),
   sym: #none,
@@ -313,7 +313,7 @@ local build_scc_rev_adj(graph: DiGraph, comp: [NodeId]) -> Map(int, [int]) {
 /// - [table]: Precision table.
 ///
 /// ## Returns
-/// Updated `PrecisionTable`. Sentinel [DeclItem] for unreachable `#outOfBounds` fallbacks.
+/// Updated `PrecisionTable`. Sentinel `DeclItem` for unreachable `#outOfBounds` fallbacks.
 solve_cyclic_scc(
   ctx: TransferCtx,
   dead: DeadBranchTable,

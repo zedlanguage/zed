@@ -124,8 +124,8 @@ check_key_carrier_compat(
 /// - [arena]: Active `TypeArena`.
 /// - [interner]: Shared `StringInterner`.
 /// - [op_name]: Join operation name.
-/// - [left]: Left [JoinInput].
-/// - [right]: Right [JoinInput].
+/// - [left]: Left `JoinInput`.
+/// - [right]: Right `JoinInput`.
 /// - [call_span]: Enclosing call span.
 ///
 /// ## Returns

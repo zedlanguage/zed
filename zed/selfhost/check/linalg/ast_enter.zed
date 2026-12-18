@@ -34,7 +34,7 @@ local type AstInterner = ast_it_m.StringInterner;
 /// - [expr]: Control-flow expression node.
 ///
 /// ## Returns
-/// Updated [LinalgEvalCtx].
+/// Updated `LinalgEvalCtx`.
 local enter_ctrl_expr(
   ctx: LinalgEvalCtx,
   ast: AstArena,
@@ -102,7 +102,7 @@ local enter_ctrl_expr(
 /// - [eid]: Expression handle.
 ///
 /// ## Returns
-/// Updated [LinalgEvalCtx].
+/// Updated `LinalgEvalCtx`.
 enter_expr(ctx: LinalgEvalCtx, ast: AstArena, ast_it: AstInterner, eid: ExprId) -> LinalgEvalCtx {
   sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
   match arena_expr(ast, eid) {

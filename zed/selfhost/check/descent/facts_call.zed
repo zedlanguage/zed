@@ -71,7 +71,7 @@ affine_mentions_any(a: AffineExpr, syms: [SymId]) -> bool = if syms.len == 0 { f
   }
 };
 
-/// Strictly iterative field-chain provenance lookup returning [SubtermFact] for [eid].
+/// Strictly iterative field-chain provenance lookup returning `SubtermFact` for [eid].
 expr_subterm_fact(
   ast: AstArena,
   arena: TypeArena,

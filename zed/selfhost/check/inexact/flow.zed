@@ -31,7 +31,7 @@ import syntax.ast.ids.{DeclId};
 /// - [dead]: Dead branch table.
 ///
 /// ## Returns
-/// Complete [PrecisionTable]. Seeds initial precision summaries and lookup maps from collected `items`.
+/// Complete `PrecisionTable`. Seeds initial precision summaries and lookup maps from collected `items`.
 analyze_unit_precision_with_dead(
   ast: AstArena,
   top_decls: [DeclId],
@@ -109,7 +109,7 @@ analyze_unit_precision_with_dead(
 /// - [interner]: AST interner.
 ///
 /// ## Returns
-/// Complete [PrecisionTable].
+/// Complete `PrecisionTable`.
 analyze_unit_precision(
   ast: AstArena,
   top_decls: [DeclId],

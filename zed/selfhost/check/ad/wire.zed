@@ -294,7 +294,7 @@ local dispatch_ad_surface_check(
   }
 }
 
-/// Checks a resolved callable target `(target, callee_ty)` and records its [AdCallPlan].
+/// Checks a resolved callable target `(target, callee_ty)` and records its `AdCallPlan`.
 local check_resolved_ad_callee(
   arena: TypeArena,
   diags: DiagBag,
@@ -372,7 +372,7 @@ local check_resolved_ad_callee(
 };
 
 /// Attempts surface AD (`jvp`/`vjp`/`grad`/`gradient`/`hvp`) or symbolic (`diff`/`derivative`/`simplify`/
-/// `expand`) call checking, recording a checked [AdCallPlan] on [linalg_ad].
+/// `expand`) call checking, recording a checked `AdCallPlan` on [linalg_ad].
 try_check_ad_or_sym_callee(
   arena: TypeArena,
   diags: DiagBag,

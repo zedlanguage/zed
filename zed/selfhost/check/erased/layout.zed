@@ -21,7 +21,7 @@ import syntax.ast.{AstArena, arena_ty};
 /// Input field row for [build_erased_layout_plan].
 struct ErasedLayoutInput { name: SymId, is_erased: bool, is_local: bool, runtime_bytes: int }
 
-/// Builds a post-erasure [ErasedLayoutPlan] guaranteeing `0` bytes for every `@erased` field.
+/// Builds a post-erasure `ErasedLayoutPlan` guaranteeing `0` bytes for every `@erased` field.
 build_erased_layout_plan(
   struct_name: SymId,
   fields: [ErasedLayoutInput],
@@ -257,9 +257,16 @@ render_type_brief(ast: AstArena, ty_id: int, interner: StringInterner) -> Utf8St
     #tuple(elems) -> "tuple(" ++ diag_int_dec(elems.len) ++ ")",
     _ -> "type",
   };
-  loop i {
-    initial .s = base;
-    while i < unw.depth;
-    s' = "[" ++ s ++ "]";
-  }.s
+  if unw.depth == 0 { base } else {
+    with_open = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < unw.depth;
+      acc' = acc.push("[");
+    }.acc.push(base);
+    loop i {
+      initial .acc = with_open;
+      while i < unw.depth;
+      acc' = acc.push("]");
+    }.acc.concat("")
+  }
 }

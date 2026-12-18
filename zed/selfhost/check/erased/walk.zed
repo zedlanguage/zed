@@ -59,7 +59,7 @@ walk_state_bind_type_alias(st: WalkState, sym: SymId, decl_id: DeclId) -> WalkSt
   type_scope = scoped_ty_bind_alias(st.type_scope, sym, decl_id),
 };
 
-/// Updates the enclosing function [SpecContext], return struct, and return type in [st].
+/// Updates the enclosing function `SpecContext`, return struct, and return type in [st].
 walk_state_set_fn_ctx(
   st: WalkState,
   fn_ctx: SpecContext,
@@ -67,7 +67,7 @@ walk_state_set_fn_ctx(
   fn_ret_ty: int | #none,
 ) -> WalkState = st with { fn_ctx = fn_ctx, fn_ret_struct = fn_ret_struct, fn_ret_ty = fn_ret_ty };
 
-/// Resolves the [CallableOrigin] of symbol [sym] in the current lexical scope [st] or top-level [idx].
+/// Resolves the `CallableOrigin` of symbol [sym] in the current lexical scope [st] or top-level [idx].
 walk_state_callable_origin_of_name(
   st: WalkState,
   idx: ErasedIndex,
@@ -229,7 +229,7 @@ step_remap_expr(
   (st1, s7)
 }
 
-/// Runs the explicit-stack [WalkTask] loop to completion in strictly `O(V + E)` time.
+/// Runs the explicit-stack `WalkTask` loop to completion in strictly `O(V + E)` time.
 drain_walk_tasks(
   ast: AstArena,
   interner: StringInterner,
@@ -281,7 +281,7 @@ drain_walk_tasks(
   };
 }.cur;
 
-/// Runs a pre-populated explicit-stack [WalkTask] worklist [stack] to completion.
+/// Runs a pre-populated explicit-stack `WalkTask` worklist [stack] to completion.
 walk_tasks(
   ast: AstArena,
   interner: StringInterner,

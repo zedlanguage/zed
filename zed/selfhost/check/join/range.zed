@@ -75,7 +75,7 @@ struct IntervalOverlapPlan {
 /// - [#rejected]: Diagnostic failure `(arena, DiagDoc)`.
 type IntervalOverlapOutcome = #checked(TypeArena, IntervalOverlapPlan) | #rejected(TypeArena, DiagDoc);
 
-/// Range-algebra join result enriching a [Join3Plan] with exact disjoint integer interval decompositions.
+/// Range-algebra join result enriching a `Join3Plan` with exact disjoint integer interval decompositions.
 ///
 /// ## Fields
 /// - [join_plan]: Underlying unified 3-region binary join plan.
@@ -319,8 +319,8 @@ extract_int_intervals(arena: TypeArena, ty: TypeId) -> [Interval] | #none {
 /// ## Params
 /// - [arena]: Active `TypeArena`.
 /// - [interner]: Active `StringInterner`.
-/// - [left]: Left [JoinInput].
-/// - [right]: Right [JoinInput].
+/// - [left]: Left `JoinInput`.
+/// - [right]: Right `JoinInput`.
 /// - [policy]: Three-region policy triple.
 /// - [call_span]: Call source span.
 ///

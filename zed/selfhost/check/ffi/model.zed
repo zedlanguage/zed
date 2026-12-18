@@ -6,17 +6,8 @@ import intern.interner.{SymId};
 import span.types.{Span};
 import types.arena_node.{TypeId};
 
-/// Pointer and C `long` byte widths on 32-bit and 64-bit targets.
-local PTR_SIZE_32 = 4;
-
-/// Constant `PTR_SIZE_64` (`8`): ptr size 64.
-local PTR_SIZE_64 = 8;
-
-/// Target maximum fundamental alignment in bytes.
-local MAX_ALIGN_CORTEX_M = 8;
-
-/// Constant `MAX_ALIGN_DEFAULT` (`16`): max align default.
-local MAX_ALIGN_DEFAULT = 16;
+/// Module-local numeric and discriminant constants.
+local K = { #ptr_size_32 -> 4, #ptr_size_64 -> 8, #max_align_cortex_m -> 8, #max_align_default -> 16 };
 
 /// Target ABI discriminant tags (`1..=6`) for BLAKE3 digests.
 local ABI_TAG = {
@@ -39,12 +30,12 @@ type FfiTargetAbi = #sysVAmd64 | #aarch64Aapcs64 | #win64 | #wasm32 | #rv32Im | 
 
 /// Pointer width in bytes (`4` or `8`).
 ffi_target_ptr_size(t: FfiTargetAbi) -> int = match t {
-  #sysVAmd64 -> PTR_SIZE_64,
-  #aarch64Aapcs64 -> PTR_SIZE_64,
-  #win64 -> PTR_SIZE_64,
-  #wasm32 -> PTR_SIZE_32,
-  #rv32Im -> PTR_SIZE_32,
-  #cortexM -> PTR_SIZE_32,
+  #sysVAmd64 -> K[#ptr_size_64],
+  #aarch64Aapcs64 -> K[#ptr_size_64],
+  #win64 -> K[#ptr_size_64],
+  #wasm32 -> K[#ptr_size_32],
+  #rv32Im -> K[#ptr_size_32],
+  #cortexM -> K[#ptr_size_32],
 };
 
 /// Natural pointer alignment in bytes (`4` or `8`).
@@ -52,15 +43,15 @@ ffi_target_ptr_align(t: FfiTargetAbi) -> int = ffi_target_ptr_size(t);
 
 /// Platform `sizeof(long)` in bytes (`8` on LP64, `4` on Win64/ILP32).
 ffi_target_c_long_size(t: FfiTargetAbi) -> int = match t {
-  #sysVAmd64 -> PTR_SIZE_64,
-  #aarch64Aapcs64 -> PTR_SIZE_64,
-  _ -> PTR_SIZE_32,
+  #sysVAmd64 -> K[#ptr_size_64],
+  #aarch64Aapcs64 -> K[#ptr_size_64],
+  _ -> K[#ptr_size_32],
 };
 
 /// Maximum scalar alignment on [t] (`8` on Cortex-M, `16` elsewhere).
 ffi_target_max_align(
   t: FfiTargetAbi,
-) -> int = if t is #cortexM then MAX_ALIGN_CORTEX_M else MAX_ALIGN_DEFAULT;
+) -> int = if t is #cortexM then K[#max_align_cortex_m] else K[#max_align_default];
 
 /// Returns `true` iff [t] uses MSVC/Win64 bit-field allocation rules.
 ffi_target_msvc_bitfields(t: FfiTargetAbi) -> bool = t is #win64;

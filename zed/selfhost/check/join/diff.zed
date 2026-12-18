@@ -189,9 +189,9 @@ local compute_diff_bounds(
 /// ## Params
 /// - [arena]: Active `TypeArena`.
 /// - [interner]: Shared `StringInterner`.
-/// - [syms]: Pre-interned [JoinAtomSyms].
-/// - [old]: Previous collection [JoinInput].
-/// - [new_in]: Updated collection [JoinInput].
+/// - [syms]: Pre-interned `JoinAtomSyms`.
+/// - [old]: Previous collection `JoinInput`.
+/// - [new_in]: Updated collection `JoinInput`.
 /// - [mode]: Diff direction/filter mode.
 /// - [call_span]: Call source span.
 ///
@@ -238,8 +238,8 @@ check_diff_with_syms(
 /// ## Params
 /// - [arena]: Active `TypeArena`.
 /// - [interner]: Active `StringInterner`.
-/// - [old]: Previous collection [JoinInput].
-/// - [new_in]: Updated collection [JoinInput].
+/// - [old]: Previous collection `JoinInput`.
+/// - [new_in]: Updated collection `JoinInput`.
 /// - [mode]: Diff mode.
 /// - [call_span]: Call source span.
 ///

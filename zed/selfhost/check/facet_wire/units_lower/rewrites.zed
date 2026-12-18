@@ -271,7 +271,7 @@ local translate_rescales(
   }.out
 }
 
-/// Synthesizes a [HoFnUnits] descriptor for inline lambda [lam_eid], preserving outer captured bindings and
+/// Synthesizes a `HoFnUnits` descriptor for inline lambda [lam_eid], preserving outer captured bindings and
 /// parameter shadowing via unique `DefId`s (`R3-A2`).
 extract_lambda_ho_units(sh: UnitWalkShared, st0: HoState, lam_eid: ExprId) -> (
   HoState,

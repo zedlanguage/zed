@@ -295,7 +295,7 @@ eval_finite_bool_params(
       },
       res -> if !res {
         wit = loop i {
-          initial .s = "";
+          initial .parts: [Utf8String] = [];
           while i < params.len;
           match params[i] {
             #outOfBounds -> {
@@ -304,10 +304,10 @@ eval_finite_bool_params(
             p -> {
               pn = match interner_resolve(it, p.name) { #none -> "_", nm -> nm };
               bv = if bitAnd(shr(mask, i), 1) == 1 then "true" else "false";
-              s' = if i == 0 then pn ++ "=" ++ bv else s ++ ", " ++ pn ++ "=" ++ bv;
+              parts' = parts.push(pn ++ "=" ++ bv);
             },
           };
-        }.s;
+        }.parts.concat(", ");
         out' = #refuted(witness: wit);
         done' = true;
       },

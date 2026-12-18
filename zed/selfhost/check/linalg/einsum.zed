@@ -28,7 +28,7 @@ import span.types.{Span};
 /// ## Params
 /// - [unifier]: Shape unifier.
 /// - [env]: Unit checking environment.
-/// - [spec]: Parsed [EinsumSpec].
+/// - [spec]: Parsed `EinsumSpec`.
 /// - [operands]: Input operand tensor types.
 /// - [interner]: Domains interner.
 /// - [span]: Diagnostic span.

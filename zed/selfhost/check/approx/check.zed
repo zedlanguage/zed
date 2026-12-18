@@ -220,10 +220,10 @@ local visit_expr(c: ApproxChecker, eid: ExprId, ctx: ApproxCtx, stack: [ApproxWo
 /// - [resolved]: Resolved unit context.
 /// - [typed]: Checked typed unit context.
 /// - [interner]: String interner.
-/// - [config]: Active [ApproxConfig].
+/// - [config]: Active `ApproxConfig`.
 ///
 /// ## Returns
-/// Populated [ApproxReport].
+/// Populated `ApproxReport`.
 check_unit_approx_with_config(
   ast: AstArena,
   top_decls: [DeclId],
@@ -285,7 +285,7 @@ check_unit_approx_with_config(
   run.c.report
 }
 
-/// Checks every live `@approx` site in a unit with default [ApproxConfig].
+/// Checks every live `@approx` site in a unit with default `ApproxConfig`.
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
@@ -295,7 +295,7 @@ check_unit_approx_with_config(
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Populated [ApproxReport].
+/// Populated `ApproxReport`.
 check_unit_approx(
   ast: AstArena,
   top_decls: [DeclId],

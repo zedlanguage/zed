@@ -107,14 +107,14 @@ struct OpFamilies { matmul: bool, transcendental: bool, div_sqrt: bool }
 /// - [#noneTarget], [#fixedTarget], [#quantTarget].
 type DeclaredTarget = #noneTarget | #fixedTarget | #quantTarget;
 
-/// Extracts the scalar or element [NumericCarrier] of semantic type [start_tid].
+/// Extracts the scalar or element `NumericCarrier` of semantic type [start_tid].
 ///
 /// ## Params
 /// - [typed]: Typed unit context.
 /// - [start_tid]: Semantic type handle.
 ///
 /// ## Returns
-/// [NumericCarrier] or `#none`.
+/// `NumericCarrier` or `#none`.
 local carrier_of_type(typed: TypedUnitCtx, start_tid: SemTypeId) -> NumericCarrier | #none = loop step {
   initial tid = start_tid;
   initial .found: NumericCarrier | #none = #none;
@@ -176,7 +176,7 @@ local carrier_of_type(typed: TypedUnitCtx, start_tid: SemTypeId) -> NumericCarri
 /// - [eid]: Expression handle.
 ///
 /// ## Returns
-/// [NumericCarrier] or `#none`.
+/// `NumericCarrier` or `#none`.
 site_carrier(typed: TypedUnitCtx, eid: ExprId) -> NumericCarrier | #none = match typed_expr_ty(typed, eid) {
   #none -> #none,
   tid -> carrier_of_type(typed, tid),
@@ -189,7 +189,7 @@ site_carrier(typed: TypedUnitCtx, eid: ExprId) -> NumericCarrier | #none = match
 /// - [def]: Definition handle.
 ///
 /// ## Returns
-/// [NumericCarrier] or `#none`.
+/// `NumericCarrier` or `#none`.
 def_ret_carrier(typed: TypedUnitCtx, def: DefId) -> NumericCarrier | #none = match typed_def_ty(typed, def) {
   #none -> #none,
   tid -> match arena_get(typed.arena, tid) { #fnTy(_, ret) -> carrier_of_type(typed, ret), _ -> #none },

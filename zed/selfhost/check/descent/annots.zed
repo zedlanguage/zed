@@ -10,26 +10,16 @@ import syntax.ast.{AstArena, arena_decl, arena_expr};
 import syntax.ast.decl_annot.{Annot};
 import syntax.ast.ids.{DeclId, ExprId};
 
-/// ASCII `'0'` byte code.
-local ASCII_DIGIT_0 = 48;
-
-/// ASCII `'_'` separator byte code.
-local ASCII_UNDERSCORE = 95;
-
-/// Uppercase hex offset (`'A' - 10 = 55`).
-local HEX_UPPER_OFFSET = 55;
-
-/// Lowercase hex offset (`'a' - 10 = 87`).
-local HEX_LOWER_OFFSET = 87;
-
-/// Octal radix (`8`).
-local RADIX_OCT = 8;
-
-/// Decimal radix (`10`).
-local RADIX_DEC = 10;
-
-/// Hexadecimal radix (`16`).
-local RADIX_HEX = 16;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #ascii_digit_0 -> 48,
+  #ascii_underscore -> 95,
+  #hex_upper_offset -> 55,
+  #hex_lower_offset -> 87,
+  #radix_oct -> 8,
+  #radix_dec -> 10,
+  #radix_hex -> 16,
+};
 
 /// Stable diagnostic code: invalid `@fuel(n)` bound (non-constant or `<= 0`).
 E_INVALID_FUEL = "E_INVALID_FUEL";
@@ -93,9 +83,9 @@ collect_unit_term_flags(
 
 /// Parses one hex/dec/oct/bin digit byte in base [radix], returning `-1` if invalid.
 local digit_val(b: int, radix: int) -> int {
-  d = if b is int[48..=57] { b - ASCII_DIGIT_0 } else if b is int[97..=102] {
-    b - HEX_LOWER_OFFSET
-  } else if b is int[65..=70] { b - HEX_UPPER_OFFSET } else { -1 };
+  d = if b is int[48..=57] { b - K[#ascii_digit_0] } else if b is int[97..=102] {
+    b - K[#hex_lower_offset]
+  } else if b is int[65..=70] { b - K[#hex_upper_offset] } else { -1 };
   if d >= 0 && d < radix then d else -1
 }
 
@@ -105,12 +95,12 @@ parse_int_lexeme(text: Utf8String) -> int | #none {
   if n == 0 { #none } else {
     b0 = text.byte_at(0) else #outOfBounds -> 0;
     b1 = text.byte_at(1) else #outOfBounds -> 0;
-    cfg = if b0 == ASCII_DIGIT_0 && n >= 2 && b1 is int[88, 120] { (RADIX_HEX, 2) } else if b0
-      == ASCII_DIGIT_0
+    cfg = if b0 == K[#ascii_digit_0] && n >= 2 && b1 is int[88, 120] { (K[#radix_hex], 2) } else if b0
+      == K[#ascii_digit_0]
       && n >= 2
-      && b1 is int[66, 98] { (2, 2) } else if b0 == ASCII_DIGIT_0 && n >= 2 && b1 is int[79, 111] {
-      (RADIX_OCT, 2)
-    } else { (RADIX_DEC, 0) };
+      && b1 is int[66, 98] { (2, 2) } else if b0 == K[#ascii_digit_0] && n >= 2 && b1 is int[79, 111] {
+      (K[#radix_oct], 2)
+    } else { (K[#radix_dec], 0) };
     radix = cfg[0];
     start = cfg[1];
     res = loop {
@@ -120,7 +110,7 @@ parse_int_lexeme(text: Utf8String) -> int | #none {
       initial .ok = true;
       while i < n && ok;
       ch = text.byte_at(i) else #outOfBounds -> 0;
-      if ch != ASCII_UNDERSCORE {
+      if ch != K[#ascii_underscore] {
         d = digit_val(ch, radix);
         if d < 0 {
           ok' = false;

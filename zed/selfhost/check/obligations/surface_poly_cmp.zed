@@ -115,7 +115,7 @@ sample_poly_ne_zero(ast: AstArena, diff: Poly, params: [Param], it: StringIntern
     }.e;
     if eval_poly_at(diff, env) != 0 {
       wit' = loop pi {
-        initial .s = "";
+        initial .parts: [Utf8String] = [];
         while pi < params.len;
         match params[pi] {
           #outOfBounds -> {
@@ -123,11 +123,10 @@ sample_poly_ne_zero(ast: AstArena, diff: Poly, params: [Param], it: StringIntern
           },
           p -> {
             pn = match interner_resolve(it, p.name) { #none -> "_", nm -> nm };
-            part = pn ++ "=" ++ poly_fmt_int(base + pi);
-            s' = if pi == 0 then part else s ++ ", " ++ part;
+            parts' = parts.push(pn ++ "=" ++ poly_fmt_int(base + pi));
           },
         };
-      }.s;
+      }.parts.concat(", ");
     };
   }.wit
 }

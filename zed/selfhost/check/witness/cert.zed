@@ -17,86 +17,36 @@ import hash.digest.{ContentAddress, Digest};
 import hash.hasher.{Hasher, hasher_new};
 import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
 
-/// Byte-packing masks, base, index, and little-endian shift amounts.
-local BYTE_MASK = 255;
-
-/// Constant `BYTE_BASE` (`256`): byte base.
-local BYTE_BASE = 256;
-
-/// Constant `BYTE_IDX_3` (`3`): byte idx 3.
-local BYTE_IDX_3 = 3;
-
-/// Constant `SHIFT_BYTE_1` (`8`): shift byte 1.
-local SHIFT_BYTE_1 = 8;
-
-/// Constant `SHIFT_BYTE_2` (`16`): shift byte 2.
-local SHIFT_BYTE_2 = 16;
-
-/// Constant `SHIFT_BYTE_3` (`24`): shift byte 3.
-local SHIFT_BYTE_3 = 24;
-
-/// Invertibility kind and proof-grade discriminant tags.
-local INV_TAG_FINITELY_INVERTIBLE = 3;
-
-/// Constant `INV_TAG_BACKLINKED` (`4`): inv tag backlinked.
-local INV_TAG_BACKLINKED = 4;
-
-/// Constant `GRADE_TAG_PROVED` (`3`): grade tag proved.
-local GRADE_TAG_PROVED = 3;
-
-/// Constant `GRADE_TAG_BOUNDED` (`4`): grade tag bounded.
-local GRADE_TAG_BOUNDED = 4;
-
-/// Constant `GRADE_TAG_OBLIGATED` (`5`): grade tag obligated.
-local GRADE_TAG_OBLIGATED = 5;
-
-/// Constant `GRADE_TAG_ASSUMED` (`6`): grade tag assumed.
-local GRADE_TAG_ASSUMED = 6;
-
-/// Constant `GRADE_TAG_UNKNOWN` (`7`): grade tag unknown.
-local GRADE_TAG_UNKNOWN = 7;
-
-/// Witness certificate derivation variant tags.
-local CERT_TAG_ORDER = 3;
-
-/// Constant `CERT_TAG_COMPONENT_PRODUCT` (`4`): cert tag component product.
-local CERT_TAG_COMPONENT_PRODUCT = 4;
-
-/// Constant `CERT_TAG_RESIDUE` (`5`): cert tag residue.
-local CERT_TAG_RESIDUE = 5;
-
-/// Constant `CERT_TAG_MONOTONE_INT_AFFINE` (`6`): cert tag monotone int affine.
-local CERT_TAG_MONOTONE_INT_AFFINE = 6;
-
-/// Constant `CERT_TAG_MONOTONE_RAT_AFFINE` (`7`): cert tag monotone rat affine.
-local CERT_TAG_MONOTONE_RAT_AFFINE = 7;
-
-/// Constant `CERT_TAG_MONOTONE_POWER` (`8`): cert tag monotone power.
-local CERT_TAG_MONOTONE_POWER = 8;
-
-/// Constant `CERT_TAG_PIECEWISE_MONOTONE` (`9`): cert tag piecewise monotone.
-local CERT_TAG_PIECEWISE_MONOTONE = 9;
-
-/// Constant `CERT_TAG_CONTIGUOUS_MOD` (`10`): cert tag contiguous mod.
-local CERT_TAG_CONTIGUOUS_MOD = 10;
-
-/// Constant `CERT_TAG_EUCLIDEAN_STRIDE` (`11`): cert tag euclidean stride.
-local CERT_TAG_EUCLIDEAN_STRIDE = 11;
-
-/// Constant `CERT_TAG_EUCLIDEAN_UNPACK` (`12`): cert tag euclidean unpack.
-local CERT_TAG_EUCLIDEAN_UNPACK = 12;
-
-/// Constant `CERT_TAG_AFFINE_RANK` (`13`): cert tag affine rank.
-local CERT_TAG_AFFINE_RANK = 13;
-
-/// Constant `CERT_TAG_BACKLINK` (`14`): cert tag backlink.
-local CERT_TAG_BACKLINK = 14;
-
-/// Constant `CERT_TAG_UNIQUE_FIELD` (`15`): cert tag unique field.
-local CERT_TAG_UNIQUE_FIELD = 15;
-
-/// Constant `CERT_TAG_BIT_SWIZZLE` (`17`): cert tag bit swizzle.
-local CERT_TAG_BIT_SWIZZLE = 17;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #byte_mask -> 255,
+  #byte_base -> 256,
+  #byte_idx_3 -> 3,
+  #shift_byte_1 -> 8,
+  #shift_byte_2 -> 16,
+  #shift_byte_3 -> 24,
+  #inv_tag_finitely_invertible -> 3,
+  #inv_tag_backlinked -> 4,
+  #grade_tag_proved -> 3,
+  #grade_tag_bounded -> 4,
+  #grade_tag_obligated -> 5,
+  #grade_tag_assumed -> 6,
+  #grade_tag_unknown -> 7,
+  #cert_tag_order -> 3,
+  #cert_tag_component_product -> 4,
+  #cert_tag_residue -> 5,
+  #cert_tag_monotone_int_affine -> 6,
+  #cert_tag_monotone_rat_affine -> 7,
+  #cert_tag_monotone_power -> 8,
+  #cert_tag_piecewise_monotone -> 9,
+  #cert_tag_contiguous_mod -> 10,
+  #cert_tag_euclidean_stride -> 11,
+  #cert_tag_euclidean_unpack -> 12,
+  #cert_tag_affine_rank -> 13,
+  #cert_tag_backlink -> 14,
+  #cert_tag_unique_field -> 15,
+  #cert_tag_bit_swizzle -> 17,
+};
 
 /// Sorted `(id, canonical_text)` table stored on certificates.
 type CanonicalIdTable = [(int, Utf8String)];
@@ -108,19 +58,19 @@ local type SymLookup = #slInterner(StringInterner) | #slTable(CanonicalIdTable);
 local invertibility_tag(inv: EdgeInvertibility) -> int = match inv {
   #bijective -> 1,
   #injective -> 2,
-  #finitelyInvertible -> INV_TAG_FINITELY_INVERTIBLE,
-  #backlinked -> INV_TAG_BACKLINKED,
+  #finitelyInvertible -> K[#inv_tag_finitely_invertible],
+  #backlinked -> K[#inv_tag_backlinked],
 };
 
 /// Encodes `FacetProofGrade` into its stable discriminant tag `1..=7`.
 local grade_tag(g: FacetProofGrade) -> int = match g {
   #axiom -> 1,
   #checkedExhaustive -> 2,
-  #proved -> GRADE_TAG_PROVED,
-  #bounded -> GRADE_TAG_BOUNDED,
-  #obligated -> GRADE_TAG_OBLIGATED,
-  #assumed -> GRADE_TAG_ASSUMED,
-  #unknown -> GRADE_TAG_UNKNOWN,
+  #proved -> K[#grade_tag_proved],
+  #bounded -> K[#grade_tag_bounded],
+  #obligated -> K[#grade_tag_obligated],
+  #assumed -> K[#grade_tag_assumed],
+  #unknown -> K[#grade_tag_unknown],
 };
 
 /// Binary searches sorted [CanonicalIdTable] for exact [raw_id].
@@ -165,8 +115,8 @@ stable_verified_call_id(info: InjectiveFnInfo, it: StringInterner) -> int {
   b0 = d.bytes[0] else #outOfBounds -> 0;
   b1 = d.bytes[1] else #outOfBounds -> 0;
   b2 = d.bytes[2] else #outOfBounds -> 0;
-  b3 = d.bytes[BYTE_IDX_3] else #outOfBounds -> 0;
-  bitOr(bitOr(b0, shl(b1, SHIFT_BYTE_1)), bitOr(shl(b2, SHIFT_BYTE_2), shl(b3, SHIFT_BYTE_3)))
+  b3 = d.bytes[K[#byte_idx_3]] else #outOfBounds -> 0;
+  bitOr(bitOr(b0, shl(b1, K[#shift_byte_1])), bitOr(shl(b2, K[#shift_byte_2]), shl(b3, K[#shift_byte_3])))
 }
 
 /// Sorts and deduplicates `(id, text)` entries by ascending `id` in flat `$O(n \log n)$` (`RC=1`).
@@ -271,8 +221,8 @@ local hash_int(h: Hasher, n: int) -> Hasher {
       initial cur = mag;
       initial .out: [int] = [];
       while cur > 0;
-      out' = out.push(bitAnd(cur, BYTE_MASK));
-      cur' = cur div BYTE_BASE;
+      out' = out.push(bitAnd(cur, K[#byte_mask]));
+      cur' = cur div K[#byte_base];
     }.out;
     h.write_tag(sign_tag).write_bytes(bs)
   }
@@ -303,42 +253,45 @@ local hash_detail(
   #dIdentity -> h.write_tag(1),
   #dTagged(tag_id) -> hash_sym_or_id(h.write_tag(2), tag_id, syms),
   #dPermutation(order) -> loop i {
-    initial .cur = h.write_tag(CERT_TAG_ORDER).write_u64(order.len);
+    initial .cur = h.write_tag(K[#cert_tag_order]).write_u64(order.len);
     while i < order.len;
     cur' = cur.write_u32(order[i] else #outOfBounds -> 0);
   }.cur,
-  #dComponentProduct(groups) -> h.write_tag(CERT_TAG_COMPONENT_PRODUCT).write_u64(groups),
-  #dResidue(out_arity) -> h.write_tag(CERT_TAG_RESIDUE).write_u64(out_arity),
+  #dComponentProduct(groups) -> h.write_tag(K[#cert_tag_component_product]).write_u64(groups),
+  #dResidue(out_arity) -> h.write_tag(K[#cert_tag_residue]).write_u64(out_arity),
   #dMonotoneIntAffine(slope, offset) -> hash_int(
-    hash_int(h.write_tag(CERT_TAG_MONOTONE_INT_AFFINE), slope),
+    hash_int(h.write_tag(K[#cert_tag_monotone_int_affine]), slope),
     offset,
   ),
   #dMonotoneRatAffine(slope, offset) -> hash_rat(
-    hash_rat(h.write_tag(CERT_TAG_MONOTONE_RAT_AFFINE), slope),
+    hash_rat(h.write_tag(K[#cert_tag_monotone_rat_affine]), slope),
     offset,
   ),
-  #dMonotonePower(exp) -> h.write_tag(CERT_TAG_MONOTONE_POWER).write_u32(exp),
-  #dPiecewiseMonotone(bc) -> h.write_tag(CERT_TAG_PIECEWISE_MONOTONE).write_u64(bc),
-  #dContiguousMod(modulus) -> hash_int(h.write_tag(CERT_TAG_CONTIGUOUS_MOD), modulus),
-  #dEuclideanStride(stride) -> hash_int(h.write_tag(CERT_TAG_EUCLIDEAN_STRIDE), stride),
-  #dEuclideanUnpack(divisor) -> hash_int(h.write_tag(CERT_TAG_EUCLIDEAN_UNPACK), divisor),
-  #dAffineRank(rank, rows) -> h.write_tag(CERT_TAG_AFFINE_RANK).write_u64(rank).write_u64(rows),
+  #dMonotonePower(exp) -> h.write_tag(K[#cert_tag_monotone_power]).write_u32(exp),
+  #dPiecewiseMonotone(bc) -> h.write_tag(K[#cert_tag_piecewise_monotone]).write_u64(bc),
+  #dContiguousMod(modulus) -> hash_int(h.write_tag(K[#cert_tag_contiguous_mod]), modulus),
+  #dEuclideanStride(stride) -> hash_int(h.write_tag(K[#cert_tag_euclidean_stride]), stride),
+  #dEuclideanUnpack(divisor) -> hash_int(h.write_tag(K[#cert_tag_euclidean_unpack]), divisor),
+  #dAffineRank(rank, rows) -> h.write_tag(K[#cert_tag_affine_rank]).write_u64(rank).write_u64(rows),
   #dVerifiedCall(target_id, grade) -> {
     h1 = match table_lookup(targets, target_id) {
-      #none -> h.write_tag(CERT_TAG_BACKLINK).write_tag(0).write_u32(target_id),
-      tkey -> h.write_tag(CERT_TAG_BACKLINK).write_tag(1).write_str(tkey),
+      #none -> h.write_tag(K[#cert_tag_backlink]).write_tag(0).write_u32(target_id),
+      tkey -> h.write_tag(K[#cert_tag_backlink]).write_tag(1).write_str(tkey),
     };
     h1.write_tag(grade_tag(grade))
   },
   #dUniqueField(field_id, grade, transactional) -> hash_sym_or_id(
-    h.write_tag(CERT_TAG_UNIQUE_FIELD),
+    h.write_tag(K[#cert_tag_unique_field]),
     field_id,
     syms,
   )
     .write_tag(grade_tag(grade))
     .write_bool(transactional),
   #dBitSwizzle(wbits, bmasks, imasks, outer) -> {
-    h1 = hash_u64_slice(hash_u64_slice(h.write_tag(CERT_TAG_BIT_SWIZZLE).write_tag(wbits), bmasks), imasks);
+    h1 = hash_u64_slice(
+      hash_u64_slice(h.write_tag(K[#cert_tag_bit_swizzle]).write_tag(wbits), bmasks),
+      imasks,
+    );
     if outer.has { hash_int(hash_int(h1.write_tag(1), outer.stride), outer.offset) } else { h1.write_tag(0) }
   },
 };

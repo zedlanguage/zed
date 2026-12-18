@@ -46,7 +46,7 @@ local type AstInterner = ast_it_m.StringInterner;
 /// Local alias for AST `TypeId`.
 local type AstTypeId = ast_ids.TypeId;
 
-/// Lowers a surface AST type handle [tid] into an optional [AstBindingType].
+/// Lowers a surface AST type handle [tid] into an optional `AstBindingType`.
 ///
 /// ## Params
 /// - [env]: Unit checking environment.
@@ -273,7 +273,7 @@ local leaf_binding_eq(a: AstLeafBinding | #none, b: AstLeafBinding | #none) -> b
   },
 };
 
-/// Structural equality for two optional [AstBindingType] values.
+/// Structural equality for two optional `AstBindingType` values.
 ///
 /// ## Params
 /// - [a]: Left optional binding type.
@@ -342,7 +342,7 @@ local check_alg_ann_pair(
 /// - [report]: Current report.
 ///
 /// ## Returns
-/// Updated [AstAlgebraCheckReport].
+/// Updated `AstAlgebraCheckReport`.
 check_binding_annotation(
   env: UnitCheckEnv,
   unit_it: UnitInterner,
@@ -375,7 +375,7 @@ check_binding_annotation(
   _ -> report,
 };
 
-/// Widens an optional [AstLeafBinding] into an optional [AstBindingType].
+/// Widens an optional [AstLeafBinding] into an optional `AstBindingType`.
 local widen_leaf(b: AstLeafBinding | #none) -> AstBindingType | #none = match b {
   #none -> #none,
   #algebra(t, iv) -> #algebra(t, iv),

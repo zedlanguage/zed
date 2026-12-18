@@ -76,7 +76,7 @@ u64_mul_checked(a: int, b: int) -> int | #none {
   if a < 0 || b < 0 || a * b > FFI_U64_MAX then #none else a * b
 }
 
-/// Builds an `#unrepresentableType` [FfiViolation].
+/// Builds an `#unrepresentableType` `FfiViolation`.
 ffi_unrep(
   span: Span,
   context: Utf8String,

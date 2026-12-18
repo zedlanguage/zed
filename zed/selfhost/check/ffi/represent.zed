@@ -29,35 +29,22 @@ import types.arena.{ty_arena_get};
 import types.arena_node.{TypeArena, TypeId, TypeNode};
 import types.float_domain.{FloatKind};
 
-/// Unsigned 8-bit integer upper bound.
-local U8_MAX = 255;
-
-/// Signed 8-bit integer bounds.
-local I8_MIN = -128;
-
-/// Constant `I8_MAX` (`127`): i8 max.
-local I8_MAX = 127;
-
-/// Unsigned 16-bit integer upper bound.
-local U16_MAX = 65535;
-
-/// Signed 16-bit integer bounds.
-local I16_MIN = -32768;
-
-/// Constant `I16_MAX` (`32767`): i16 max.
-local I16_MAX = 32767;
-
-/// Unsigned 32-bit integer upper bound.
-local U32_MAX = 4294967295;
-
-/// Signed 32-bit integer bounds.
-local I32_MIN = -2147483648;
-
-/// Constant `I32_MAX` (`2147483647`): i32 max.
-local I32_MAX = 2147483647;
-
-/// Signed 64-bit integer upper bound.
-local I64_MAX = 9223372036854775807;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #u8_max -> 255,
+  #i8_min -> -128,
+  #i8_max -> 127,
+  #u16_max -> 65535,
+  #i16_min -> -32768,
+  #i16_max -> 32767,
+  #u32_max -> 4294967295,
+  #i32_min -> -2147483648,
+  #i32_max -> 2147483647,
+  #i64_max -> 9223372036854775807,
+  #size_32 -> 4,
+  #size_64 -> 8,
+  #size_c_enum -> 4,
+};
 
 /// Unsigned 64-bit integer upper bound (`2^64 - 1`).
 local u64_max() -> int = 18446744073709551615;
@@ -65,29 +52,19 @@ local u64_max() -> int = 18446744073709551615;
 /// Signed 64-bit integer lower bound (`-2^63`).
 local i64_min() -> int = -9223372036854775808;
 
-/// Standard 32-bit, 64-bit, and C11 `enum` byte sizes / alignments.
-local SIZE_32 = 4;
-
-/// Constant `SIZE_64` (`8`): size 64.
-local SIZE_64 = 8;
-
-/// Constant `SIZE_C_ENUM` (`4`): size c enum.
-local SIZE_C_ENUM = 4;
-
 /// Classifies a refined `IntDomain` into its smallest C11 fixed-width integer `(bytes, signed)`.
 classify_int_domain(dom: IntDomain) -> (int, bool) | #none = match dom.interval {
   #empty -> #none,
   #range(lo, hi) -> match lo {
     #finite(lo_v) -> match hi {
-      #finite(hi_v) -> if lo_v >= 0 && hi_v <= U8_MAX { (1, false) } else if lo_v >= I8_MIN
-        && hi_v <= I8_MAX { (1, true) } else if lo_v >= 0 && hi_v <= U16_MAX { (2, false) } else if lo_v
-        >= I16_MIN
-        && hi_v <= I16_MAX { (2, true) } else if lo_v >= 0 && hi_v <= U32_MAX {
-        (SIZE_32, false)
-      } else if lo_v >= I32_MIN && hi_v <= I32_MAX { (SIZE_32, true) } else if lo_v >= 0
-        && hi_v <= u64_max() { (SIZE_64, false) } else if lo_v >= i64_min() && hi_v <= I64_MAX {
-        (SIZE_64, true)
-      } else { #none },
+      #finite(hi_v) -> if lo_v >= 0 && hi_v <= K[#u8_max] { (1, false) } else if lo_v >= K[#i8_min]
+        && hi_v <= K[#i8_max] { (1, true) } else if lo_v >= 0 && hi_v <= K[#u16_max] {
+        (2, false)
+      } else if lo_v >= K[#i16_min] && hi_v <= K[#i16_max] { (2, true) } else if lo_v >= 0
+        && hi_v <= K[#u32_max] { (K[#size_32], false) } else if lo_v >= K[#i32_min] && hi_v <= K[#i32_max] {
+        (K[#size_32], true)
+      } else if lo_v >= 0 && hi_v <= u64_max() { (K[#size_64], false) } else if lo_v >= i64_min()
+        && hi_v <= K[#i64_max] { (K[#size_64], true) } else { #none },
       _ -> #none,
     },
     _ -> #none,
@@ -204,8 +181,8 @@ local eval_type_repr(ctx: ReprCtx, tid: TypeId, memo: Map(int, CReprSummary)) ->
     },
   },
   #float(fd) -> match fd.kind {
-    #f32 -> #ok(CReprSummary(kind: #f32, size: SIZE_32, align: SIZE_32)),
-    #f64 -> #ok(CReprSummary(kind: #f64, size: SIZE_64, align: SIZE_64)),
+    #f32 -> #ok(CReprSummary(kind: #f32, size: K[#size_32], align: K[#size_32])),
+    #f64 -> #ok(CReprSummary(kind: #f64, size: K[#size_64], align: K[#size_64])),
     _ -> {
       r1 = "`f16`/`bf16` is not a standard portable C11 ABI scalar; ";
       ffi_unrep_err(
@@ -241,7 +218,7 @@ local eval_type_repr(ctx: ReprCtx, tid: TypeId, memo: Map(int, CReprSummary)) ->
   } else { #err(reject_non_c_node(ctx, #morphism(tid, tid, tid, false))) },
   #record(rec) -> eval_record_repr(ctx, rec, memo),
   #tuple(elems) -> eval_seq_fields_repr(ctx, elems, "tuple", memo),
-  #atom(_) -> #ok(CReprSummary(kind: #cEnum, size: SIZE_C_ENUM, align: SIZE_C_ENUM)),
+  #atom(_) -> #ok(CReprSummary(kind: #cEnum, size: K[#size_c_enum], align: K[#size_c_enum])),
   #atomPayload(_, payload) -> {
     ps = memo.get(payload.raw) else #notFound -> CReprSummary(kind: #void, size: 0, align: 1);
     eval_tagged_payload(ctx, ps)

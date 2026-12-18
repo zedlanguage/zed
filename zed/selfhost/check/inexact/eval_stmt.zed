@@ -167,7 +167,7 @@ local sched_stmt(ctx: TransferCtx, stack: [FlowStep], sid: StmtId, fallback: Spa
 /// - [span]: Block span.
 ///
 /// ## Returns
-/// Updated [EvalState].
+/// Updated `EvalState`.
 eval_block_sched(
   ctx: TransferCtx,
   st: EvalState,

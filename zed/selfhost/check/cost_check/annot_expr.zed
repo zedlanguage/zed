@@ -12,7 +12,7 @@ import span.types.{Span, span_synthetic};
 import syntax.ast.{AstArena, arena_expr, arena_expr_span};
 import syntax.ast.ids.{ExprId};
 
-/// Maps parameter symbols and derived field paths into deterministic [SizeVar] slots.
+/// Maps parameter symbols and derived field paths into deterministic `SizeVar` slots.
 struct SizeScope {
   param_names: [SymId],
   param_idx: Map(int, int),

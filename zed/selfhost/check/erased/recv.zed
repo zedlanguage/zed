@@ -17,7 +17,7 @@ import syntax.ast.{AstArena, arena_expr, arena_pat};
 import syntax.ast.ids.{DeclId, ExprId, PatId};
 import syntax.ast.ty_pat.{PatField};
 
-/// Combines explicit annotation [RecvKind] with inferred RHS [RecvKind].
+/// Combines explicit annotation `RecvKind` with inferred RHS `RecvKind`.
 merge_bind_recv_kind(explicit: RecvKind | #none, inferred: RecvKind | #none) -> RecvKind
   | #none = match explicit {
   #anonRecord -> match inferred { #none -> #anonRecord, inf -> inf },
@@ -25,7 +25,7 @@ merge_bind_recv_kind(explicit: RecvKind | #none, inferred: RecvKind | #none) -> 
   other -> other,
 };
 
-/// Resolves field, function-return, and method-return [RecvKind] entries in [idx].
+/// Resolves field, function-return, and method-return `RecvKind` entries in [idx].
 resolve_index_kinds(
   ast: AstArena,
   idx: ErasedIndex,
@@ -80,7 +80,7 @@ resolve_index_kinds(
   idx with { field_kinds = fk, fn_return_kinds = fr, method_return_kinds = mr }
 }
 
-/// Infers the [RecvKind] of expression [eid] strictly iteratively.
+/// Infers the `RecvKind` of expression [eid] strictly iteratively.
 infer_receiver_kind(ast: AstArena, idx: ErasedIndex, st: WalkState, eid: ExprId) -> RecvKind | #none {
   unw = loop {
     initial .cur = eid;

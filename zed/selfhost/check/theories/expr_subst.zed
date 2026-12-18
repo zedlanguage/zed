@@ -25,41 +25,21 @@ import hash.hasher.{Hasher, hasher_new};
 import intern.interner.{StringInterner, SymId, interner_resolve};
 import span.types.{Span};
 
-/// Two's-complement byte encoding constants.
-local BYTE_MASK = 255;
-
-/// Constant `BYTE_BASE` (`256`): byte base.
-local BYTE_BASE = 256;
-
-/// Constant `SIGN_BIT_8` (`128`): sign bit 8.
-local SIGN_BIT_8 = 128;
-
-/// Domain hash tags for theory values and expressions.
-local TAG_VAL_TUPLE = 3;
-
-/// Constant `TAG_EXPR_VAL` (`10`): tag expr val.
-local TAG_EXPR_VAL = 10;
-
-/// Constant `TAG_EXPR_VAR` (`11`): tag expr var.
-local TAG_EXPR_VAR = 11;
-
-/// Constant `TAG_EXPR_UNARY` (`12`): tag expr unary.
-local TAG_EXPR_UNARY = 12;
-
-/// Constant `TAG_EXPR_BINARY` (`13`): tag expr binary.
-local TAG_EXPR_BINARY = 13;
-
-/// Constant `TAG_EXPR_IF` (`14`): tag expr if.
-local TAG_EXPR_IF = 14;
-
-/// Constant `TAG_EXPR_TUPLE` (`15`): tag expr tuple.
-local TAG_EXPR_TUPLE = 15;
-
-/// Constant `TAG_EXPR_CALL` (`16`): tag expr call.
-local TAG_EXPR_CALL = 16;
-
-/// Constant `TAG_EXPR_LET` (`17`): tag expr let.
-local TAG_EXPR_LET = 17;
+/// Module-local numeric and discriminant constants.
+local K = {
+  #byte_mask -> 255,
+  #byte_base -> 256,
+  #sign_bit_8 -> 128,
+  #tag_val_tuple -> 3,
+  #tag_expr_val -> 10,
+  #tag_expr_var -> 11,
+  #tag_expr_unary -> 12,
+  #tag_expr_binary -> 13,
+  #tag_expr_if -> 14,
+  #tag_expr_tuple -> 15,
+  #tag_expr_call -> 16,
+  #tag_expr_let -> 17,
+};
 
 /// Framed `Domain::Cert` BLAKE3 tag for canonical theory expression digests.
 THEORY_EXPR_HASH_TAG = "zed.check.theories.expr.v1";
@@ -81,11 +61,11 @@ int_to_signed_bytes_le(n: int) -> [int] {
       initial .out: [int] = [];
       initial done = false;
       while !done;
-      b = bitAnd(cur, BYTE_MASK);
-      nxt = cur div BYTE_BASE;
+      b = bitAnd(cur, K[#byte_mask]);
+      nxt = cur div K[#byte_base];
       out1 = out.push(b);
       if nxt == 0 {
-        out' = if b >= SIGN_BIT_8 then out1.push(0) else out1;
+        out' = if b >= K[#sign_bit_8] then out1.push(0) else out1;
         done' = true;
       } else {
         out' = out1;
@@ -98,11 +78,11 @@ int_to_signed_bytes_le(n: int) -> [int] {
       initial .out: [int] = [];
       initial done = false;
       while !done;
-      b = bitAnd(cur, BYTE_MASK);
-      nxt = (cur - b) div BYTE_BASE;
+      b = bitAnd(cur, K[#byte_mask]);
+      nxt = (cur - b) div K[#byte_base];
       out1 = out.push(b);
       if nxt == -1 {
-        out' = if b < SIGN_BIT_8 then out1.push(BYTE_MASK) else out1;
+        out' = if b < K[#sign_bit_8] then out1.push(K[#byte_mask]) else out1;
         done' = true;
       } else {
         out' = out1;
@@ -141,7 +121,7 @@ local hash_val_step(h: Hasher, v: TheoryVal, interner: StringInterner, rest: [Di
   #bool(b) -> (h.write_tag(0).write_tag(if b then 1 else 0), rest),
   #int(n) -> (h.write_tag(1).write_bytes(int_to_signed_bytes_le(n)), rest),
   #atom(a) -> (h.write_tag(2).write_str(sym_or_under(interner, a)), rest),
-  #tuple(xs) -> (h.write_tag(TAG_VAL_TUPLE).write_u64(xs.len), push_val_items_rev(rest, xs)),
+  #tuple(xs) -> (h.write_tag(K[#tag_val_tuple]).write_u64(xs.len), push_val_items_rev(rest, xs)),
 };
 
 /// Computes one hash step for a [TheoryExpr].
@@ -149,24 +129,24 @@ local hash_expr_step(h: Hasher, node: TheoryExpr, interner: StringInterner, rest
   Hasher,
   [DigestItem],
 ) = match node {
-  #val(v) -> (h.write_tag(TAG_EXPR_VAL), rest.push(#val(v))),
-  #var(s) -> (h.write_tag(TAG_EXPR_VAR).write_str(sym_or_under(interner, s)), rest),
-  #unary(u) -> (h.write_tag(TAG_EXPR_UNARY).write_tag(theory_unop_tag(u.op)), rest.push(#expr(u.arg))),
+  #val(v) -> (h.write_tag(K[#tag_expr_val]), rest.push(#val(v))),
+  #var(s) -> (h.write_tag(K[#tag_expr_var]).write_str(sym_or_under(interner, s)), rest),
+  #unary(u) -> (h.write_tag(K[#tag_expr_unary]).write_tag(theory_unop_tag(u.op)), rest.push(#expr(u.arg))),
   #binary(b) -> (
-    h.write_tag(TAG_EXPR_BINARY).write_tag(theory_binop_tag(b.op)),
+    h.write_tag(K[#tag_expr_binary]).write_tag(theory_binop_tag(b.op)),
     rest.push(#expr(b.rhs)).push(#expr(b.lhs)),
   ),
   #ifExpr(ie) -> (
-    h.write_tag(TAG_EXPR_IF),
+    h.write_tag(K[#tag_expr_if]),
     rest.push(#expr(ie.else_branch)).push(#expr(ie.then_branch)).push(#expr(ie.cond)),
   ),
-  #tuple(xs) -> (h.write_tag(TAG_EXPR_TUPLE).write_u64(xs.len), push_expr_items_rev(rest, xs)),
+  #tuple(xs) -> (h.write_tag(K[#tag_expr_tuple]).write_u64(xs.len), push_expr_items_rev(rest, xs)),
   #call(c) -> (
-    h.write_tag(TAG_EXPR_CALL).write_str(sym_or_under(interner, c.func)).write_u64(c.args.len),
+    h.write_tag(K[#tag_expr_call]).write_str(sym_or_under(interner, c.func)).write_u64(c.args.len),
     push_expr_items_rev(rest, c.args),
   ),
   #letExpr(lt) -> (
-    h.write_tag(TAG_EXPR_LET).write_str(sym_or_under(interner, lt.name)),
+    h.write_tag(K[#tag_expr_let]).write_str(sym_or_under(interner, lt.name)),
     rest.push(#expr(lt.body)).push(#expr(lt.value)),
   ),
 };

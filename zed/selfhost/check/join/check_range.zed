@@ -31,7 +31,7 @@ type RangeAlgebraOp = #union | #intersect | #diff;
 ///
 /// ## Fields
 /// - [env]: Updated `CheckEnv`.
-/// - [plan]: Checked [IntervalOverlapPlan], or `#none` on rejection.
+/// - [plan]: Checked `IntervalOverlapPlan`, or `#none` on rejection.
 /// - [ty]: Result `TypeId`.
 struct IntervalCallOut { env: CheckEnv, plan: IntervalOverlapPlan | #none, ty: TypeId }
 

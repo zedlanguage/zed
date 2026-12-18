@@ -20,17 +20,8 @@ import syntax.ast.decl_annot.{Annot};
 import syntax.ast.expr_ops.{CallArg};
 import syntax.ast.ty_pat.{TypeFacet};
 
-/// ASCII double quote byte (`"`).
-local ASCII_QUOTE = 34;
-
-/// Unsigned 32-bit integer upper bound.
-local U32_MAX = 4294967295;
-
-/// 32-bit and 64-bit ABI scalar sizes in bytes.
-local SIZE_32 = 4;
-
-/// Constant `SIZE_64` (`8`): size 64.
-local SIZE_64 = 8;
+/// Module-local numeric and discriminant constants.
+local K = { #ascii_quote -> 34, #u32_max -> 4294967295, #size_32 -> 4, #size_64 -> 8 };
 
 /// Parsed struct-level FFI annotations (`@foreign`, `@packed`, `@align`, `@erased`, `@layout`).
 struct ParsedStructAnnots {
@@ -52,10 +43,10 @@ local rstr(it: StringInterner, sym: SymId) -> Utf8String = match interner_resolv
 trim_quotes(raw: Utf8String) -> Utf8String {
   n = raw.byte_len;
   if n >= 2
-    && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_QUOTE
-    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_QUOTE { str_slice_bytes(raw, 1, n - 1) } else {
-    raw
-  }
+    && (raw.byte_at(0) else #outOfBounds -> 0) == K[#ascii_quote]
+    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == K[#ascii_quote] {
+    str_slice_bytes(raw, 1, n - 1)
+  } else { raw }
 }
 
 /// Parses a `u32` integer argument from `@packed(n)` or `@align(n)`.
@@ -73,7 +64,7 @@ local parse_u32_annot_arg(
       eid -> match arena_expr(ast, eid) {
         #int(sym) -> match parse_int_lexeme(rstr(it, sym)) {
           #none -> #none,
-          v -> if v >= 0 && v <= U32_MAX then v else #none,
+          v -> if v >= 0 && v <= K[#u32_max] then v else #none,
         },
         _ -> #none,
       },
@@ -339,9 +330,11 @@ local ast_name_c_layout(ctx: AstLayoutCtx, path: [SymId], label: Utf8String, spa
     nm = rstr(ctx.interner, last);
     if nm == "bool" || nm == "i8" || nm == "u8" { #ok((1, 1)) } else if nm == "i16" || nm == "u16" {
       #ok((2, 2))
-    } else if nm == "i32" || nm == "u32" || nm == "f32" { #ok((SIZE_32, SIZE_32)) } else if nm == "i64"
+    } else if nm == "i32" || nm == "u32" || nm == "f32" { #ok((K[#size_32], K[#size_32])) } else if nm
+      == "i64"
       || nm == "u64"
-      || nm == "f64" { #ok((SIZE_64, if SIZE_64 < ma then SIZE_64 else ma)) } else if nm == "isize"
+      || nm == "f64" { #ok((K[#size_64], if K[#size_64] < ma then K[#size_64] else ma)) } else if nm
+      == "isize"
       || nm == "usize" { #ok((ps, pa)) } else if nm == "c_long" || nm == "c_ulong" {
       cl = ffi_target_c_long_size(ctx.target);
       #ok((cl, cl))
@@ -452,7 +445,7 @@ ast_type_c_layout(ctx: AstLayoutCtx, tid: int, label: Utf8String, span: Span) ->
         ast_unrep_err(span, label, "generic type `" ++ nm ++ "(...)` is not C11-representable")
       }
     } else { #ok((ps, pa)) },
-    #atom(_) -> #ok((SIZE_32, SIZE_32)),
+    #atom(_) -> #ok((K[#size_32], K[#size_32])),
     #or(ms) -> {
       non_atoms = loop i {
         initial .acc: [int] = [];
@@ -472,9 +465,9 @@ ast_type_c_layout(ctx: AstLayoutCtx, tid: int, label: Utf8String, span: Span) ->
           acc' = acc.push(m);
         };
       }.acc;
-      if non_atoms.len == 0 { #ok((SIZE_32, SIZE_32)) } else if non_atoms.len == 1 {
+      if non_atoms.len == 0 { #ok((K[#size_32], K[#size_32])) } else if non_atoms.len == 1 {
         ast_type_c_layout(ctx, non_atoms[0] else #outOfBounds -> -1, label, span)
-      } else { #ok((SIZE_32, SIZE_32)) }
+      } else { #ok((K[#size_32], K[#size_32])) }
     },
     _ -> ast_compound_c_layout(ctx, tid, label, span),
   }

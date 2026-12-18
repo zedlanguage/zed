@@ -215,7 +215,7 @@ struct ApproxAnnotSpec {
 /// - [spec]: Validated contract.
 ///
 /// ## Returns
-/// [ApproxBounds] record.
+/// `ApproxBounds` record.
 approx_spec_bounds(spec: ApproxAnnotSpec) -> ApproxBounds = approx_bounds_new(spec.rel_err, spec.abs_err);
 
 /// Precision level produced by [spec].
@@ -224,7 +224,7 @@ approx_spec_bounds(spec: ApproxAnnotSpec) -> ApproxBounds = approx_bounds_new(sp
 /// - [spec]: Validated contract.
 ///
 /// ## Returns
-/// `#approx(bounds)` [PrecisionLevel].
+/// `#approx(bounds)` `PrecisionLevel`.
 approx_spec_precision(spec: ApproxAnnotSpec) -> PrecisionLevel = #approx(approx_spec_bounds(spec));
 
 /// Allowed pointwise error `absErr + relErr * |exact|` for exact reference [exact].
@@ -317,7 +317,7 @@ approx_report_empty() -> ApproxReport = ApproxReport(
   by_decl: Map(),
 );
 
-/// Records a discharged [CheckedApproxSite] into [rep], returning `(next_rep, BudgetVerdict)`.
+/// Records a discharged `CheckedApproxSite` into [rep], returning `(next_rep, BudgetVerdict)`.
 ///
 /// ## Params
 /// - [rep]: Current report.

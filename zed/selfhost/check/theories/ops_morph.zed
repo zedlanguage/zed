@@ -142,12 +142,7 @@ elaborate_theory_op(
     };
   }.acc;
   if matches.len == 0 {
-    joined = loop i {
-      initial .s = "";
-      while i < fields.len;
-      f = fields[i] else #outOfBounds -> "";
-      s' = if i == 0 then f else s ++ "/" ++ f;
-    }.s;
+    joined = fields.concat("/");
     me = ErrMissingMember(
       model: sym_str(interner, carrier),
       theory: "in-scope theory",

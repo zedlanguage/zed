@@ -25,7 +25,7 @@ import syntax.ast.decl_annot.{Annot, BindTarget};
 import syntax.ast.expr_ops.{CallArg, Param, RecordField};
 import syntax.ast.ids.{DeclId, ExprId};
 
-/// Pushes annotation argument expressions under the appropriate [SpecContext].
+/// Pushes annotation argument expressions under the appropriate `SpecContext`.
 push_annot_tasks(
   stack: [WalkTask],
   annots: [Annot],
@@ -372,7 +372,7 @@ map_iife_arg_slots(params: [Param], args: [CallArg]) -> ([int | #none], [int | #
   (fin.p2a, fin.a2p)
 }
 
-/// Re-exports [body_spec_context] for callers importing `walk.call_purity`.
+/// Re-exports `body_spec_context` for callers importing `walk.call_purity`.
 call_purity_body_ctx(annots: [Annot], interner: StringInterner) -> SpecContext | #none = body_spec_context(
   annots,
   interner,

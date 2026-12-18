@@ -81,7 +81,7 @@ local fmt_shape_dims(sh: AdShape) -> Utf8String {
 /// - [#directionalScale]: Computes `(U_dy / U_dx_i) * U_seed_i` and checks agreement across all slots.
 type JvpUnitMode = #strictSameUnit | #directionalScale;
 
-/// Validates physical units on `jvp(f, x, dx)` and derives the tangent output [QuantityType].
+/// Validates physical units on `jvp(f, x, dx)` and derives the tangent output `QuantityType`.
 ///
 /// ## Params
 /// - [env]: Physical-unit checking environment.

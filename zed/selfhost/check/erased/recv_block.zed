@@ -14,7 +14,7 @@ import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
 /// Projection step collected while peeling an expression chain inside a block.
 local type BlockRecvStep = #field(SymId) | #method(SymId) | #index;
 
-/// Merges an explicit annotation [RecvKind] with an inferred RHS [RecvKind].
+/// Merges an explicit annotation `RecvKind` with an inferred RHS `RecvKind`.
 local merge_block_bind_kind(explicit: RecvKind | #none, inferred: RecvKind | #none) -> RecvKind
   | #none = match explicit {
   #anonRecord -> match inferred { #none -> #anonRecord, inf -> inf },
@@ -34,7 +34,7 @@ local lookup_block_type_target(
   _ -> idx.top_type_targets.get(sym.raw) else #notFound -> #none,
 };
 
-/// Resolves AST type `ty_id` to a [RecvKind] honoring block-local `struct` and `type` declarations.
+/// Resolves AST type `ty_id` to a `RecvKind` honoring block-local `struct` and `type` declarations.
 local resolve_block_ty(
   ast: AstArena,
   idx: ErasedIndex,
@@ -181,7 +181,7 @@ local unwind_block_recv_steps(ast: AstArena, root: ExprId) -> (ExprId, [BlockRec
   (unw.cur, unw.steps)
 }
 
-/// Resolves the [RecvKind] of an expression [root] inside a block with local [b_types] and [b_vars].
+/// Resolves the `RecvKind` of an expression [root] inside a block with local [b_types] and [b_vars].
 local resolve_block_expr_kind(
   ast: AstArena,
   idx: ErasedIndex,
@@ -316,7 +316,7 @@ local step_block_stmt_recv(
   _ -> (b_types, b_vars, false),
 };
 
-/// Sequentially resolves the [RecvKind] of a block expression [root], honoring block-local `struct`, `type`,
+/// Sequentially resolves the `RecvKind` of a block expression [root], honoring block-local `struct`, `type`,
 /// and local bindings without mutating [st] (`R6-R9-U2`).
 resolve_block_recv_kind(ast: AstArena, idx: ErasedIndex, st: WalkState, root: ExprId) -> RecvKind
   | #none = match arena_expr(ast, root) {

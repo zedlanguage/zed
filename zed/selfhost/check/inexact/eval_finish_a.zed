@@ -345,7 +345,7 @@ finish_bind_local(
 /// - [syms]: Target variable symbols.
 ///
 /// ## Returns
-/// Updated [EvalState].
+/// Updated `EvalState`.
 finish_bind_multi(st: EvalState, syms: [SymId]) -> EvalState {
   (vs1, val) = pop_val(st.vals);
   loop i {
@@ -402,7 +402,7 @@ finish_record_return(table: PrecisionTable, st: EvalState, count: int) -> (Preci
 /// - [mark]: Target undo length.
 ///
 /// ## Returns
-/// Restored [EvalState].
+/// Restored `EvalState`.
 exit_scope(st: EvalState, mark: int) -> EvalState {
   u0 = st.undo;
   loc0 = st.locals;

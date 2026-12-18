@@ -36,7 +36,7 @@ import verify.fptaylor.model.{BothBudget, FpBinOp, FpFmaOp, FpInputOp};
 /// Local alias for semantic `TypeId`.
 local type SemTypeId = ty_node.TypeId;
 
-/// Converts an [ErrorBoundRefusal] into `(BudgetVerdict, next_diags)`.
+/// Converts an `ErrorBoundRefusal` into `(BudgetVerdict, next_diags)`.
 ///
 /// ## Params
 /// - [refusal]: Refusal payload.

@@ -114,7 +114,7 @@ lower_ast_linalg_type(
 /// - [kids]: Discarded child expression handles.
 ///
 /// ## Returns
-/// Updated [LinalgEvalCtx].
+/// Updated `LinalgEvalCtx`.
 local enter_discard(ctx: LinalgEvalCtx, kids: [ExprId]) -> LinalgEvalCtx {
   w = loop {
     initial i = kids.len - 1;
@@ -135,7 +135,7 @@ local enter_discard(ctx: LinalgEvalCtx, kids: [ExprId]) -> LinalgEvalCtx {
 /// - [params]: Parameter declarations.
 ///
 /// ## Returns
-/// Updated [LinalgEvalCtx].
+/// Updated `LinalgEvalCtx`.
 bind_params_and_defaults(
   ctx: LinalgEvalCtx,
   ast: AstArena,
@@ -170,7 +170,7 @@ bind_params_and_defaults(
 /// - [value]: Initializer expression.
 ///
 /// ## Returns
-/// Updated [LinalgEvalCtx].
+/// Updated `LinalgEvalCtx`.
 local push_bind(
   ctx: LinalgEvalCtx,
   ast: AstArena,
@@ -200,7 +200,7 @@ local push_bind(
 /// - [stmt]: Surface AST statement.
 ///
 /// ## Returns
-/// Updated [LinalgEvalCtx].
+/// Updated `LinalgEvalCtx`.
 push_stmt(ctx: LinalgEvalCtx, ast: AstArena, ast_it: AstInterner, stmt: Stmt) -> LinalgEvalCtx = match stmt {
   #bind(b) -> push_bind(ctx, ast, ast_it, b.targets, b.ty, b.value),
   #initial(ini) -> match ini.target {
@@ -244,7 +244,7 @@ push_stmt(ctx: LinalgEvalCtx, ast: AstArena, ast_it: AstInterner, stmt: Stmt) ->
 /// - [raw_id]: Local declaration handle.
 ///
 /// ## Returns
-/// Updated [LinalgEvalCtx].
+/// Updated `LinalgEvalCtx`.
 enter_decl(ctx: LinalgEvalCtx, ast: AstArena, ast_it: AstInterner, raw_id: DeclId) -> LinalgEvalCtx {
   id = unwrap_decl_id(ast, raw_id);
   match arena_decl(ast, id) {
@@ -297,7 +297,7 @@ collect_call_args(args: [CallArg], ast_it: AstInterner) -> ([ExprId], [Utf8Strin
 /// - [expr]: Compound AST expression node.
 ///
 /// ## Returns
-/// Updated [LinalgEvalCtx].
+/// Updated `LinalgEvalCtx`.
 enter_expr_discard_forms(ctx: LinalgEvalCtx, ast_it: AstInterner, expr: Expr) -> LinalgEvalCtx = match expr {
   #field(f) -> enter_discard(ctx, [f.receiver]),
   #safeField(f) -> enter_discard(ctx, [f.receiver]),
@@ -389,7 +389,7 @@ enter_expr_discard_forms(ctx: LinalgEvalCtx, ast_it: AstInterner, expr: Expr) ->
 /// - [sp]: Call span.
 ///
 /// ## Returns
-/// Updated [LinalgEvalCtx].
+/// Updated `LinalgEvalCtx`.
 enter_call_args(
   ctx: LinalgEvalCtx,
   eid: ExprId,

@@ -157,7 +157,7 @@ local lower_expr_dag(
 }
 
 /// Lowers one expression directly against its enclosing function's bounded parameters and verifies it with
-/// `verify.fptaylor` via [check_lowered_dag].
+/// `verify.fptaylor` via `check_lowered_dag`.
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
@@ -170,7 +170,7 @@ local lower_expr_dag(
 /// - [target]: Target expression handle.
 /// - [carrier]: Detected numeric carrier.
 /// - [spec]: Validated `@approx` contract.
-/// - [report]: Current [ApproxReport].
+/// - [report]: Current `ApproxReport`.
 ///
 /// ## Returns
 /// `(next_report, BudgetVerdict)` pair.

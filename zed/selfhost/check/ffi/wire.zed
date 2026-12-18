@@ -42,7 +42,7 @@ local I32_MAX = 2147483647;
 /// Synthetic parameter name tag offset for unnamed `@foreign` arrow parameters.
 local FOREIGN_ANON_PARAM_BASE = 4026531840;
 
-/// Returns the default compile-host [FfiTargetAbi] (`#sysVAmd64`).
+/// Returns the default compile-host `FfiTargetAbi` (`#sysVAmd64`).
 host_target_abi() -> FfiTargetAbi = #sysVAmd64;
 
 /// Lowers FFI built-in scalar surface names (`isize`, `usize`, `Fd`) into [arena].

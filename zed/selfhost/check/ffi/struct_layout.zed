@@ -39,7 +39,7 @@ struct FfiRuntimeField {
   bit_width: int | #none,
 }
 
-/// Post-erasure verified C ABI layout report for an [FfiStructSpec].
+/// Post-erasure verified C ABI layout report for an `FfiStructSpec`.
 struct FfiStructLayoutReport {
   struct_name: SymId,
   size: int,
@@ -399,7 +399,7 @@ local collect_ffi_fields(
   (res.cur, res.rt_fields, res.er_fields, res.plan_inputs, res.vs)
 }
 
-/// Verifies an [FfiStructSpec], stripping `@erased` ghost fields to `0` runtime bytes.
+/// Verifies an `FfiStructSpec`, stripping `@erased` ghost fields to `0` runtime bytes.
 verify_ffi_struct(
   spec: FfiStructSpec,
   arena: TypeArena,

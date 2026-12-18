@@ -170,7 +170,7 @@ index_is_top_impure_sym(idx: ErasedIndex, interner: StringInterner, sym: SymId) 
   }
 }
 
-/// Returns the [SpecContext] established by declaration annotations [annots], or `#none`.
+/// Returns the `SpecContext` established by declaration annotations [annots], or `#none`.
 body_spec_context(annots: [Annot], interner: StringInterner) -> SpecContext | #none = loop i {
   initial .found: SpecContext | #none = #none;
   while i < annots.len && found is #none;

@@ -40,7 +40,7 @@ type ApproxWork = #wDecl(DeclId, ApproxCtx) | #wExpr(ExprId, ApproxCtx) | #pushC
 /// - [target]: Target expression handle.
 ///
 /// ## Returns
-/// Updated [ApproxChecker].
+/// Updated `ApproxChecker`.
 process_annot_list(
   c: ApproxChecker,
   kind: ApproxSiteKind,
@@ -173,7 +173,7 @@ local top_owner_ctx(
 /// - [ctx]: Active context.
 ///
 /// ## Returns
-/// Updated [ApproxChecker].
+/// Updated `ApproxChecker`.
 local reject_target_annots(
   c: ApproxChecker,
   kind: ApproxSiteKind,

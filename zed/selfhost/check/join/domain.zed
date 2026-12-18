@@ -288,14 +288,14 @@ local compute_output_finite(
 /// ## Params
 /// - [arena]: Active `TypeArena`.
 /// - [interner]: Shared `StringInterner`.
-/// - [syms]: Pre-interned [JoinAtomSyms].
-/// - [left]: Left [JoinInput].
-/// - [right]: Right [JoinInput].
+/// - [syms]: Pre-interned `JoinAtomSyms`.
+/// - [left]: Left `JoinInput`.
+/// - [right]: Right `JoinInput`.
 /// - [policy]: Region policy triple.
 /// - [call_span]: Call source span.
 ///
 /// ## Returns
-/// [Join3CheckOutcome] with checked plan or rejection diagnostic.
+/// `Join3CheckOutcome` with checked plan or rejection diagnostic.
 check_binary_join3_with_syms(
   arena: TypeArena,
   interner: StringInterner,
@@ -365,8 +365,8 @@ check_binary_join3_with_syms(
 /// ## Params
 /// - [arena]: Active `TypeArena`.
 /// - [interner]: Active `StringInterner` (returns updated interner).
-/// - [left]: Left [JoinInput].
-/// - [right]: Right [JoinInput].
+/// - [left]: Left `JoinInput`.
+/// - [right]: Right `JoinInput`.
 /// - [policy]: Region policy triple.
 /// - [call_span]: Call source span.
 ///

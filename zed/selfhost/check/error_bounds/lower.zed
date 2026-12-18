@@ -141,7 +141,7 @@ local format_witness(w: [(Utf8String, Rat)]) -> Utf8String {
   }
 }
 
-/// Converts an [ErrorBoundRefusal] into a structured `DiagDoc`.
+/// Converts an `ErrorBoundRefusal` into a structured `DiagDoc`.
 refusal_to_diag(refusal: ErrorBoundRefusal) -> DiagDoc = match refusal {
   #invalidBudget(info) -> {
     n1 = "budget must be a positive compile-time constant at least the carrier unit roundoff u ";
@@ -188,7 +188,7 @@ local type LowerStep = #eval(ExprId)
   | #finishBinary(BinOp, Span)
   | #finishCall(Utf8String, int, Span);
 
-/// Threaded state for lowering one function body into a [LoweredNumericDag].
+/// Threaded state for lowering one function body into a `LoweredNumericDag`.
 local struct LowerState {
   env: Map(int, int),
   undo: [(int, int | #none)],
@@ -430,7 +430,7 @@ local seed_lower_params(
   (init.env, init.nodes, init.err)
 }
 
-/// Lowers one function body into a [LoweredNumericDag] iteratively.
+/// Lowers one function body into a `LoweredNumericDag` iteratively.
 lower_fn_body(
   ast: AstArena,
   it: StringInterner,

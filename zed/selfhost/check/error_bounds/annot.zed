@@ -178,7 +178,7 @@ collect_approx_annots(ast: AstArena, it: StringInterner, did: DeclId) -> ([Annot
   (res.out, res.cur)
 }
 
-/// Infers the [NumericCarrier] for return type [ret_ty] in [arena].
+/// Infers the `NumericCarrier` for return type [ret_ty] in [arena].
 infer_fn_carrier(arena: TypeArena, ret_ty: TypeId | #none, span: Span) -> #ok(NumericCarrier)
   | #err(ErrorBoundRefusal) = match ret_ty {
   #none -> #err(
