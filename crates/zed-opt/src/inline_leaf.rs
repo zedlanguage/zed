@@ -26,8 +26,11 @@ pub(crate) mod inline_restitute_guard;
 /// leaf callee to qualify for direct-call inlining.
 pub const MAX_LEAF_INLINE_NODES: usize = 24;
 
-/// Maximum total cloned nodes added to any single caller function per round.
+/// Maximum total cloned nodes added to any single caller function per round (cold sites).
 pub const MAX_INLINED_NODES_PER_FUNC: usize = 512;
+
+/// Dedicated hot-loop (`Theta` depth > 0) per-caller cloned node budget per round.
+pub const MAX_HOT_INLINED_NODES_PER_FUNC: usize = 1024;
 
 /// Maximum number of bottom-up inlining rounds (handles 2-level wrappers such
 /// as `f -> g -> leaf` while remaining strictly bounded and terminating).
@@ -131,35 +134,41 @@ pub(crate) fn leaf_inline_cost(module: &ZirModule, fid: FuncId) -> Option<usize>
     Some(total_nodes)
 }
 
-fn collect_func_regions(module: &ZirModule, root: RegionId) -> Vec<RegionId> {
+fn collect_func_regions(module: &ZirModule, root: RegionId) -> Vec<(RegionId, usize)> {
     let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(rid) = stack.pop() {
-        out.push(rid);
+    let mut stack = vec![(root, 0usize)];
+    while let Some((rid, depth)) = stack.pop() {
+        out.push((rid, depth));
         let Some(reg) = module.regions.get(rid) else {
             continue;
         };
+        let base_depth = depth + usize::from(reg.kind == zed_zir::RegionKind::ThetaBody);
         for &nid in &reg.nodes {
             if let Some(node) = module.nodes.get(nid) {
                 match node.kind {
-                    NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => stack.push(body),
+                    NodeKind::Theta { body } => stack.push((body, base_depth + 1)),
+                    NodeKind::Lambda { body, .. } => stack.push((body, base_depth)),
                     NodeKind::Gamma { branches }
                     | NodeKind::ParBool { branches, .. }
                     | NodeKind::ParFork { branches, .. }
                     | NodeKind::DagSchedule {
                         chunks: branches, ..
-                    } => stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[])),
+                    } => {
+                        for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                            stack.push((br, base_depth));
+                        }
+                    }
                     NodeKind::ElseHandle {
                         body,
                         arms,
                         default_arm,
                     } => {
-                        stack.push(body);
+                        stack.push((body, base_depth));
                         for arm in module.else_arms(arms).unwrap_or(&[]) {
-                            stack.push(arm.handler);
+                            stack.push((arm.handler, base_depth));
                         }
                         if let Some(def) = default_arm {
-                            stack.push(def);
+                            stack.push((def, base_depth));
                         }
                     }
                     _ => {}
@@ -167,6 +176,7 @@ fn collect_func_regions(module: &ZirModule, root: RegionId) -> Vec<RegionId> {
             }
         }
     }
+    out.sort_by_key(|&(_, d)| std::cmp::Reverse(d));
     out
 }
 
@@ -178,76 +188,90 @@ struct InlineSite {
     outputs: Vec<ValueId>,
 }
 
+fn try_build_inline_site(
+    module: &ZirModule,
+    caller_fid: FuncId,
+    rid: RegionId,
+    nid: NodeId,
+    leaf_costs: &[Option<usize>],
+    gamma_sources: &zed_hash::FastHashSet<NodeId>,
+) -> Option<(InlineSite, usize)> {
+    let NodeKind::Apply {
+        target: ApplyTarget::Direct(callee_fid),
+    } = module.nodes.get(nid)?.kind
+    else {
+        return None;
+    };
+    if callee_fid == caller_fid {
+        return None;
+    }
+    let cost = leaf_costs.get(callee_fid.index()).copied().flatten()?;
+    let callee_def = module.funcs.get(callee_fid)?;
+    let callee_reg = module.regions.get(callee_def.body)?;
+    let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
+    let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
+    if inputs.len() != callee_reg.params.len()
+        || outputs.len() != callee_reg.results.len()
+        || inline_restitute_guard::breaks_call_restitution(
+            module,
+            rid,
+            nid,
+            callee_def.body,
+            &inputs,
+            &outputs,
+            gamma_sources,
+        )
+    {
+        return None;
+    }
+    Some((
+        InlineSite {
+            region: rid,
+            call_nid: nid,
+            callee_body: callee_def.body,
+            inputs,
+            outputs,
+        },
+        cost,
+    ))
+}
+
 fn collect_inline_sites(
     module: &ZirModule,
     leaf_costs: &[Option<usize>],
 ) -> (Vec<InlineSite>, usize) {
-    let mut sites = Vec::new();
-    let mut callers_updated = 0usize;
+    let (mut sites, mut callers_updated) = (Vec::new(), 0usize);
     for (caller_fid, fdef) in module.funcs.iter_enumerated() {
         if module.is_cryptosafe_func(caller_fid) {
             continue;
         }
-        let mut added_nodes = 0usize;
-        let mut caller_touched = false;
-        for rid in collect_func_regions(module, fdef.body) {
+        let (mut cold_added, mut hot_added, mut touched) = (0usize, 0usize, false);
+        for (rid, loop_depth) in collect_func_regions(module, fdef.body) {
             let Some(reg) = module.regions.get(rid) else {
                 continue;
             };
             let gamma_sources =
                 inline_restitute_guard::collect_region_gamma_guard_sources(module, rid, &reg.nodes);
             for &nid in &reg.nodes {
-                let Some(NodeKind::Apply {
-                    target: ApplyTarget::Direct(callee_fid),
-                }) = module.nodes.get(nid).map(|n| n.kind)
+                let Some((site, cost)) =
+                    try_build_inline_site(module, caller_fid, rid, nid, leaf_costs, &gamma_sources)
                 else {
                     continue;
                 };
-                if callee_fid == caller_fid {
+                let (used, cap) = if loop_depth > 0 {
+                    (&mut hot_added, MAX_HOT_INLINED_NODES_PER_FUNC)
+                } else {
+                    (&mut cold_added, MAX_INLINED_NODES_PER_FUNC)
+                };
+                if *used + cost > cap {
                     continue;
                 }
-                let Some(cost) = leaf_costs.get(callee_fid.index()).copied().flatten() else {
-                    continue;
-                };
-                if added_nodes + cost > MAX_INLINED_NODES_PER_FUNC {
-                    continue;
-                }
-                let Some(callee_def) = module.funcs.get(callee_fid) else {
-                    continue;
-                };
-                let Some(callee_reg) = module.regions.get(callee_def.body) else {
-                    continue;
-                };
-                let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
-                let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
-                if inputs.len() != callee_reg.params.len()
-                    || outputs.len() != callee_reg.results.len()
-                    || inline_restitute_guard::breaks_call_restitution(
-                        module,
-                        rid,
-                        nid,
-                        callee_def.body,
-                        &inputs,
-                        &outputs,
-                        &gamma_sources,
-                    )
-                {
-                    continue;
-                }
-                added_nodes += cost;
-                caller_touched = true;
-                sites.push(InlineSite {
-                    region: rid,
-                    call_nid: nid,
-                    callee_body: callee_def.body,
-                    inputs,
-                    outputs,
-                });
+                *used += cost;
+                touched = true;
+                sites.push(site);
             }
         }
-        if caller_touched {
-            callers_updated += 1;
-        }
+        callers_updated += usize::from(touched);
     }
     (sites, callers_updated)
 }
@@ -317,6 +341,158 @@ pub fn inline_small_leaf_calls(module: &mut ZirModule) -> InlineLeafReport {
         report.callers_updated += callers;
     }
     report
+}
+
+pub(crate) fn parse_agg_make(
+    module: &ZirModule,
+    make_nid: zed_zir::NodeId,
+) -> Option<(crate::loop_record_sroa::AggShape, Vec<ValueId>)> {
+    let kind = module.nodes.get(make_nid)?.kind;
+    let ins = module.node_inputs(make_nid)?;
+    match kind {
+        NodeKind::Prim(zed_zir::PrimOp::TupleMake)
+            if !ins.is_empty() && ins.len() <= crate::loop_record_sroa::MAX_RECORD_SROA_FIELDS =>
+        {
+            Some((
+                crate::loop_record_sroa::AggShape::Tuple(ins.len()),
+                ins.to_vec(),
+            ))
+        }
+        NodeKind::Prim(zed_zir::PrimOp::RecordMake)
+            if ins.len() >= 2
+                && ins.len().is_multiple_of(2)
+                && ins.len() / 2 <= crate::loop_record_sroa::MAX_RECORD_SROA_FIELDS =>
+        {
+            let mut keys = Vec::with_capacity(ins.len() / 2);
+            let mut vals = Vec::with_capacity(ins.len() / 2);
+            let mut seen = zed_hash::FastHashSet::default();
+            for pair in ins.as_chunks::<2>().0 {
+                let sym = crate::theta_unpack_state::extract_const_atom(module, pair[0])?;
+                if !seen.insert(sym) {
+                    return None;
+                }
+                keys.push(sym);
+                vals.push(pair[1]);
+            }
+            Some((crate::loop_record_sroa::AggShape::Record(keys), vals))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn lookup_agg_field(
+    shape: &crate::loop_record_sroa::AggShape,
+    vals: &[ValueId],
+    kind: NodeKind,
+) -> Option<ValueId> {
+    match (shape, kind) {
+        (
+            crate::loop_record_sroa::AggShape::Tuple(n),
+            NodeKind::Prim(zed_zir::PrimOp::TupleGet(i)),
+        ) if (i as usize) < *n => Some(vals[i as usize]),
+        (
+            crate::loop_record_sroa::AggShape::Record(keys),
+            NodeKind::Prim(zed_zir::PrimOp::RecordGet(sym)),
+        ) => keys.iter().position(|&k| k == sym).map(|idx| vals[idx]),
+        _ => None,
+    }
+}
+
+pub(crate) fn body_has_load_param(module: &ZirModule, body_rid: RegionId) -> bool {
+    let mut stack = vec![(body_rid, false)];
+    while let Some((rid, _)) = stack.pop() {
+        for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            let Some(node) = module.nodes.get(nid) else {
+                continue;
+            };
+            if matches!(node.kind, NodeKind::LoadParam { .. }) {
+                return true;
+            }
+            crate::wave_o8_util::push_child_regions(module, node.kind, false, &mut stack);
+        }
+    }
+    false
+}
+
+pub(crate) fn theta_field_facts(
+    module: &ZirModule,
+    init_val: ValueId,
+    shape: &crate::loop_record_sroa::AggShape,
+) -> Option<Vec<zed_zir::EdgeFact>> {
+    use crate::loop_record_sroa::AggShape;
+    match (shape, &module.edge_fact(init_val)?.ty) {
+        (AggShape::Tuple(n), zed_zir::ZirType::Tuple(tys)) if tys.len() == *n => {
+            Some(tys.iter().cloned().map(zed_zir::EdgeFact::typed).collect())
+        }
+        (AggShape::Record(keys), zed_zir::ZirType::Record(fields))
+            if fields.len() == keys.len() =>
+        {
+            keys.iter()
+                .map(|&s| {
+                    fields
+                        .iter()
+                        .find(|(k, _)| *k == s)
+                        .map(|(_, t)| zed_zir::EdgeFact::typed(t.clone()))
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod hot_cov_tests {
+    use super::*;
+    use zed_intern::SymId;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec, RegionKind, ZirType};
+    type TRes = Result<(), Box<dyn std::error::Error>>;
+    #[test]
+    fn hot_theta_leaf_and_sroa_helpers_cov() -> TRes {
+        let mut m = ZirModule::new();
+        let (sp, fi, fb) = (
+            Span::synthetic(),
+            EdgeFact::typed(ZirType::Int),
+            EdgeFact::typed(ZirType::Bool),
+        );
+        let mut mb = ModuleBuilder::new();
+        let (_, r, ps) = mb.begin_function(SymId(9), &[ParamSpec::new(fi.clone())], true, sp)?;
+        let (tb, _) = mb.create_region(RegionKind::ThetaBody, &[ParamSpec::new(fi.clone())])?;
+        let (_, lp) = mb.emit_load_param(tb, 0, fi.clone(), sp)?;
+        let (_, c) = mb.emit_const(tb, ConstVal::Bool(false), fb, sp)?;
+        mb.set_region_results(tb, &[c, lp])?;
+        let (_, to) = mb.emit_theta(r, tb, &[ps[0]], &[fi], sp)?;
+        mb.set_region_results(r, &to)?;
+        let mut m2 = mb.finish();
+        assert!(
+            body_has_load_param(&m2, tb)
+                && crate::loop_record_sroa::sroa_loop_records(&mut m2)?.record_makes_eliminated
+                    == 0
+        );
+        assert_eq!(
+            lookup_agg_field(
+                &crate::loop_record_sroa::AggShape::Tuple(1),
+                &[ps[0]],
+                NodeKind::Prim(PrimOp::TupleGet(0))
+            ),
+            Some(ps[0])
+        );
+        let oob_c = crate::inline_small_else::ThetaCommit {
+            parent_rid: RegionId(999),
+            theta_nid: NodeId(999),
+            body_rid: RegionId(999),
+            new_ins: &[],
+            new_outs: &[ValueId(999)],
+            new_params: vec![ValueId(999)],
+            new_results: vec![],
+            pre_nodes: &[],
+            post_nodes: &[],
+            proj_map: &zed_hash::FastHashMap::default(),
+            dead_nodes: &[],
+        };
+        crate::inline_small_else::commit_theta_sroa(&mut m, oob_c, &mut None);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

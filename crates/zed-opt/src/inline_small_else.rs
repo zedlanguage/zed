@@ -138,6 +138,158 @@ pub(crate) fn build_special_func_mask(module: &ZirModule) -> Vec<bool> {
     special
 }
 
+pub(crate) struct ThetaCommit<'a> {
+    pub(crate) parent_rid: RegionId,
+    pub(crate) theta_nid: zed_zir::NodeId,
+    pub(crate) body_rid: RegionId,
+    pub(crate) new_ins: &'a [ValueId],
+    pub(crate) new_outs: &'a [ValueId],
+    pub(crate) new_params: Vec<ValueId>,
+    pub(crate) new_results: Vec<ValueId>,
+    pub(crate) pre_nodes: &'a [zed_zir::NodeId],
+    pub(crate) post_nodes: &'a [zed_zir::NodeId],
+    pub(crate) proj_map: &'a FastHashMap<ValueId, ValueId>,
+    pub(crate) dead_nodes: &'a [zed_zir::NodeId],
+}
+
+pub(crate) fn emit_sroa_node(
+    module: &mut ZirModule,
+    region: RegionId,
+    kind: NodeKind,
+    inputs: &[ValueId],
+    out_fact: zed_zir::EdgeFact,
+    span: zed_span::Span,
+) -> (zed_zir::NodeId, ValueId) {
+    let nid = zed_zir::NodeId(u32::try_from(module.nodes.len()).unwrap_or(u32::MAX));
+    let in_span = crate::wave_o8_util::push_value_pool(module, inputs);
+    let ov = crate::wave_o8_util::alloc_value(
+        module,
+        region,
+        zed_zir::ValueOrigin::NodeOutput {
+            node: nid,
+            index: 0,
+        },
+        out_fact,
+    );
+    let out_span = crate::wave_o8_util::push_value_pool(module, &[ov]);
+    let pushed = module.nodes.push(zed_zir::Node {
+        region,
+        kind,
+        inputs: in_span,
+        outputs: out_span,
+    });
+    module.node_spans.push(span);
+    (pushed, ov)
+}
+
+pub(crate) fn emit_theta_recon(
+    module: &mut ZirModule,
+    parent_rid: RegionId,
+    shape: &crate::loop_record_sroa::AggShape,
+    slot_exits: Vec<ValueId>,
+    old_out: ValueId,
+    span: zed_span::Span,
+    post_nodes: &mut Vec<zed_zir::NodeId>,
+) {
+    use crate::loop_record_sroa::AggShape;
+    let (rkind, args) = match shape {
+        AggShape::Tuple(_) => (NodeKind::Prim(zed_zir::PrimOp::TupleMake), slot_exits),
+        AggShape::Record(ks) => {
+            let mut a = Vec::with_capacity(ks.len() * 2);
+            for (&sym, ev) in ks.iter().zip(slot_exits) {
+                let cid = module.consts.push(zed_zir::ConstVal::Atom(sym));
+                let (kn, kv) = emit_sroa_node(
+                    module,
+                    parent_rid,
+                    NodeKind::Const(cid),
+                    &[],
+                    zed_zir::EdgeFact::typed(zed_zir::ZirType::Atom(Some(sym))),
+                    span,
+                );
+                post_nodes.push(kn);
+                a.extend([kv, ev]);
+            }
+            (NodeKind::Prim(zed_zir::PrimOp::RecordMake), a)
+        }
+    };
+    let in_sp = crate::wave_o8_util::push_value_pool(module, &args);
+    let out_sp = crate::wave_o8_util::push_value_pool(module, &[old_out]);
+    let rnid = module.nodes.push(zed_zir::Node {
+        region: parent_rid,
+        kind: rkind,
+        inputs: in_sp,
+        outputs: out_sp,
+    });
+    module.node_spans.push(span);
+    if let Some(d) = module.values.get_mut(old_out) {
+        (d.region, d.origin) = (
+            parent_rid,
+            zed_zir::ValueOrigin::NodeOutput {
+                node: rnid,
+                index: 0,
+            },
+        );
+    }
+    post_nodes.push(rnid);
+}
+
+pub(crate) fn commit_theta_sroa(
+    module: &mut ZirModule,
+    c: ThetaCommit<'_>,
+    unit_cid: &mut Option<zed_zir::ConstId>,
+) {
+    for (i, &v) in c.new_params.iter().enumerate() {
+        if let Some(d) = module.values.get_mut(v) {
+            d.origin = zed_zir::ValueOrigin::RegionParam {
+                region: c.body_rid,
+                index: i as u32,
+            };
+        }
+    }
+    for (i, &v) in c.new_outs.iter().enumerate() {
+        if let Some(d) = module.values.get_mut(v) {
+            d.origin = zed_zir::ValueOrigin::NodeOutput {
+                node: c.theta_nid,
+                index: i as u32,
+            };
+        }
+    }
+    let in_sp = crate::wave_o8_util::push_value_pool(module, c.new_ins);
+    let out_sp = crate::wave_o8_util::push_value_pool(module, c.new_outs);
+    if let Some(tn) = module.nodes.get_mut(c.theta_nid) {
+        (tn.inputs, tn.outputs) = (in_sp, out_sp);
+    }
+    if let Some(br) = module.regions.get_mut(c.body_rid) {
+        br.params = c.new_params;
+        br.results = c
+            .new_results
+            .into_iter()
+            .map(|v| c.proj_map.get(&v).copied().unwrap_or(v))
+            .collect();
+    }
+    if !c.proj_map.is_empty() {
+        crate::wave_o8_util::rewrite_uses_map_in_region_tree(module, c.body_rid, c.proj_map);
+    }
+    let cid = *unit_cid.get_or_insert_with(|| module.consts.push(zed_zir::ConstVal::Unit));
+    for &nid in c.dead_nodes {
+        crate::loop_record_sroa::neutralize_dead_node(module, nid, cid);
+    }
+    if let Some(pr) = module.regions.get_mut(c.parent_rid) {
+        let mut rebuilt =
+            Vec::with_capacity(pr.nodes.len() + c.pre_nodes.len() + c.post_nodes.len());
+        for &nid in &pr.nodes {
+            if nid == c.theta_nid {
+                rebuilt.extend_from_slice(c.pre_nodes);
+                rebuilt.push(c.theta_nid);
+                rebuilt.extend_from_slice(c.post_nodes);
+            } else {
+                rebuilt.push(nid);
+            }
+        }
+        pr.nodes = rebuilt;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,17 +410,18 @@ mod tests {
         let mut work = Vec::new();
         push_else_handle_regions(&zir, r0, arm_span, Some(r1), &mut work);
         assert_eq!(work, vec![r0, r1, r1]);
-        let cloned = clone_else_handle(&mut zir, r0, arm_span, Some(r1), &FastHashMap::default());
+        let m0 = FastHashMap::default();
+        let c1 = clone_else_handle(&mut zir, r0, arm_span, Some(r1), &m0);
+        let c2 = clone_else_handle(&mut zir, r0, arm_span, None, &m0);
         assert!(matches!(
-            cloned,
+            c1,
             Some(NodeKind::ElseHandle {
                 default_arm: Some(_),
                 ..
             })
         ));
-        let cloned_none = clone_else_handle(&mut zir, r0, arm_span, None, &FastHashMap::default());
         assert!(matches!(
-            cloned_none,
+            c2,
             Some(NodeKind::ElseHandle {
                 default_arm: None,
                 ..
@@ -276,10 +429,67 @@ mod tests {
         ));
         let bad = RegionId(999);
         assert!(
-            clone_else_handle(&mut zir, bad, arm_span, None, &FastHashMap::default()).is_none()
+            clone_else_handle(&mut zir, bad, arm_span, None, &m0).is_none()
+                && clone_else_handle(&mut zir, r0, arm_span, Some(bad), &m0).is_none()
+        );
+    }
+
+    #[test]
+    fn theta_sroa_nested_record_tuple() -> Result<(), Box<dyn std::error::Error>> {
+        use zed_intern::SymId as S;
+        use zed_zir::{
+            ConstVal as C, EdgeFact as E, ModuleBuilder as B, ParamSpec as P, PrimOp as O,
+            RegionKind as K, ZirType as T,
+        };
+        let (sp, fi, fb, ka, kb) = (
+            zed_span::Span::synthetic(),
+            E::typed(T::Int),
+            E::typed(T::Bool),
+            S(10),
+            S(11),
+        );
+        let tt = T::Tuple(vec![T::Int, T::Int]);
+        let (ft, fr, mut mb) = (
+            E::typed(tt.clone()),
+            E::typed(T::Record(vec![(ka, tt), (kb, T::Int)])),
+            B::new(),
+        );
+        let (_, r, ps) = mb.begin_function(S(1), &[P::new(fr.clone())], true, sp)?;
+        let (tb, tp) = mb.create_region(K::ThetaBody, &[P::new(fr.clone())])?;
+        let ta = mb
+            .emit_prim(tb, O::RecordGet(ka), &[tp[0]], ft.clone(), sp)?
+            .1;
+        let t0 = mb.emit_prim(tb, O::TupleGet(0), &[ta], fi.clone(), sp)?.1;
+        let t1 = mb.emit_prim(tb, O::TupleGet(1), &[ta], fi.clone(), sp)?.1;
+        let vb = mb.emit_prim(tb, O::RecordGet(kb), &[tp[0]], fi, sp)?.1;
+        let nt = mb.emit_prim(tb, O::TupleMake, &[t1, t0], ft, sp)?.1;
+        let cka = mb
+            .emit_const(tb, C::Atom(ka), E::typed(T::Atom(Some(ka))), sp)?
+            .1;
+        let ckb = mb
+            .emit_const(tb, C::Atom(kb), E::typed(T::Atom(Some(kb))), sp)?
+            .1;
+        let nr = mb
+            .emit_prim(tb, O::RecordMake, &[cka, nt, ckb, vb], fr.clone(), sp)?
+            .1;
+        let cond = mb.emit_const(tb, C::Bool(false), fb, sp)?.1;
+        mb.set_region_results(tb, &[cond, nr])?;
+        let to = mb.emit_theta(r, tb, &[ps[0]], &[fr], sp)?.1;
+        mb.set_region_results(r, &to)?;
+        let mut m = mb.finish();
+        let rep = crate::loop_record_sroa::sroa_loop_records(&mut m)?;
+        assert!(
+            rep.record_makes_eliminated >= 2
+                && m.regions.get(tb).map(|x| x.params.len()) == Some(3)
         );
         assert!(
-            clone_else_handle(&mut zir, r0, arm_span, Some(bad), &FastHashMap::default()).is_none()
+            crate::inline_leaf::theta_field_facts(
+                &m,
+                ps[0],
+                &crate::loop_record_sroa::AggShape::Tuple(9)
+            )
+            .is_none()
         );
+        Ok(())
     }
 }

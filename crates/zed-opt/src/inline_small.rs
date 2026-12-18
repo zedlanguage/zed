@@ -5,7 +5,7 @@
 
 use zed_ds::Id;
 use zed_hash::FastHashMap;
-use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, RegionKind, ValueId, ZirModule};
+use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
 use crate::inline_leaf::inline_restitute_guard::{
     breaks_call_restitution_with_subst, collect_region_gamma_guard_sources,
@@ -94,6 +94,8 @@ struct InlineEnv<'a> {
     eligibility: Vec<CalleeEligibility>,
     module_budget: usize,
     module_growth: usize,
+    hot_module_budget: usize,
+    hot_module_growth: usize,
 }
 
 fn build_call_graph(module: &ZirModule) -> (Vec<Vec<usize>>, Vec<bool>) {
@@ -195,35 +197,12 @@ fn tarjan_recursive_mask(adj: &[Vec<usize>], has_self: &[bool]) -> Vec<bool> {
     recursive
 }
 
-fn collect_func_regions_with_theta(module: &ZirModule, body: RegionId) -> Vec<(RegionId, bool)> {
-    let mut out = Vec::new();
-    let mut work = vec![(body, false)];
-    while let Some((rid, in_theta)) = work.pop() {
-        out.push((rid, in_theta));
-        if let Some(reg) = module.regions.get(rid) {
-            let child_in_theta = in_theta || reg.kind == RegionKind::ThetaBody;
-            for &nid in &reg.nodes {
-                if let Some(node) = module.nodes.get(nid) {
-                    let mut kids = Vec::new();
-                    push_child_regions(module, node.kind, &mut kids);
-                    for k in kids {
-                        let next_theta =
-                            child_in_theta || matches!(node.kind, NodeKind::Theta { .. });
-                        work.push((k, next_theta));
-                    }
-                }
-            }
-        }
-    }
-    out.sort_by_key(|&(_, in_theta)| !in_theta);
-    out
-}
-
 fn check_call_eligible(
     env: &InlineEnv<'_>,
     caller_idx: usize,
     callee_idx: usize,
     caller_growth: usize,
+    loop_depth: usize,
     stats: &mut InlineSmallStats,
 ) -> Option<usize> {
     if callee_idx >= env.eligibility.len() || callee_idx == caller_idx {
@@ -255,9 +234,12 @@ fn check_call_eligible(
             return None;
         }
     };
-    if env.module_growth + node_count > env.module_budget
-        || caller_growth + node_count > env.cfg.max_caller_growth
-    {
+    let mod_over = if loop_depth > 0 {
+        env.hot_module_growth + node_count > env.hot_module_budget
+    } else {
+        env.module_growth + node_count > env.module_budget
+    };
+    if mod_over || caller_growth + node_count > env.cfg.max_caller_growth {
         stats.skipped_budget += 1;
         return None;
     }
@@ -296,7 +278,7 @@ fn inline_calls_in_region(
     module: &mut ZirModule,
     caller_idx: usize,
     rid: RegionId,
-    in_theta: bool,
+    loop_depth: usize,
     env: &mut InlineEnv<'_>,
     caller_growth: &mut usize,
     stats: &mut InlineSmallStats,
@@ -319,9 +301,14 @@ fn inline_calls_in_region(
             new_nodes.push(nid);
             continue;
         };
-        let Some(node_count) =
-            check_call_eligible(env, caller_idx, callee_fid.index(), *caller_growth, stats)
-        else {
+        let Some(node_count) = check_call_eligible(
+            env,
+            caller_idx,
+            callee_fid.index(),
+            *caller_growth,
+            loop_depth,
+            stats,
+        ) else {
             new_nodes.push(nid);
             continue;
         };
@@ -340,10 +327,14 @@ fn inline_calls_in_region(
             subst.insert(old_o, new_r);
         }
         new_nodes.extend(cloned);
-        env.module_growth += node_count;
+        if loop_depth > 0 {
+            env.hot_module_growth += node_count;
+        } else {
+            env.module_growth += node_count;
+        }
         *caller_growth += node_count;
         stats.inlined_calls += 1;
-        stats.inlined_in_theta += usize::from(in_theta);
+        stats.inlined_in_theta += usize::from(loop_depth > 0);
         changed = true;
     }
 
@@ -354,6 +345,59 @@ fn inline_calls_in_region(
         apply_subst_in_region_tree(module, rid, &subst);
     }
     changed
+}
+
+fn run_inline_phase(
+    module: &mut ZirModule,
+    bottom_up: &[usize],
+    special: &[bool],
+    hot_only: bool,
+    env: &mut InlineEnv<'_>,
+    caller_growths: &mut [usize],
+    stats: &mut InlineSmallStats,
+) {
+    for &caller_idx in bottom_up {
+        let fid = FuncId(caller_idx as u32);
+        let Some(caller_body) = module.funcs.get(fid).map(|f| f.body) else {
+            continue;
+        };
+        let mut caller_changed = false;
+        for (rid, depth) in
+            crate::inline_small_theta::collect_func_regions_by_depth(module, caller_body)
+        {
+            if (depth > 0) != hot_only {
+                continue;
+            }
+            caller_changed |= inline_calls_in_region(
+                module,
+                caller_idx,
+                rid,
+                depth,
+                env,
+                &mut caller_growths[caller_idx],
+                stats,
+            );
+        }
+        if caller_changed {
+            if env.cfg.fold_projections {
+                fold_projections_and_dce_in_func(module, caller_body, stats);
+            }
+            let (rec, sp) = (env.recursive[caller_idx], special[caller_idx]);
+            let prev_c = matches!(
+                env.eligibility[caller_idx],
+                CalleeEligibility::Eligible(_, true)
+            );
+            env.eligibility[caller_idx] =
+                match crate::inline_small_theta::classify_callee_theta_aware(
+                    module, fid, rec, sp, env.cfg,
+                ) {
+                    CalleeEligibility::Eligible(n, c) => {
+                        CalleeEligibility::Eligible(n, c || prev_c)
+                    }
+                    other => other,
+                };
+        }
+    }
 }
 
 /// Runs deterministic `O(V + E)` small pure non-recursive helper inlining and
@@ -397,49 +441,32 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
         eligibility,
         module_budget,
         module_growth: 0,
+        hot_module_budget: module_budget,
+        hot_module_growth: 0,
     };
     let mut caller_growths = vec![0usize; func_count];
 
-    for _pass in 0..2 {
+    for _pass in 0..3 {
         let before_inlined = stats.inlined_calls;
-        for &caller_idx in &bottom_up {
-            let fid = FuncId(caller_idx as u32);
-            let Some(caller_body) = module.funcs.get(fid).map(|f| f.body) else {
-                continue;
+        for hot_only in [true, false] {
+            let has_budget = if hot_only {
+                env.hot_module_growth < env.hot_module_budget
+            } else {
+                env.module_growth < env.module_budget
             };
-            let mut caller_changed = false;
-            for (rid, in_theta) in collect_func_regions_with_theta(module, caller_body) {
-                caller_changed |= inline_calls_in_region(
+            if has_budget {
+                run_inline_phase(
                     module,
-                    caller_idx,
-                    rid,
-                    in_theta,
+                    &bottom_up,
+                    &special,
+                    hot_only,
                     &mut env,
-                    &mut caller_growths[caller_idx],
+                    &mut caller_growths,
                     &mut stats,
                 );
             }
-            if caller_changed {
-                if cfg.fold_projections {
-                    fold_projections_and_dce_in_func(module, caller_body, &mut stats);
-                }
-                let (rec, sp) = (env.recursive[caller_idx], special[caller_idx]);
-                let prev_c = matches!(
-                    env.eligibility[caller_idx],
-                    CalleeEligibility::Eligible(_, true)
-                );
-                env.eligibility[caller_idx] =
-                    match crate::inline_small_theta::classify_callee_theta_aware(
-                        module, fid, rec, sp, cfg,
-                    ) {
-                        CalleeEligibility::Eligible(n, c) => {
-                            CalleeEligibility::Eligible(n, c || prev_c)
-                        }
-                        other => other,
-                    };
-            }
         }
-        if stats.inlined_calls == before_inlined || env.module_growth >= env.module_budget {
+        if stats.inlined_calls == before_inlined {
             break;
         }
     }

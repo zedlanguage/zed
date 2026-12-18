@@ -341,10 +341,25 @@ pub(crate) fn fold_projections_and_dce_in_func(
     stats: &mut InlineSmallStats,
 ) {
     let all_regions = collect_all_regions(module, body);
+    for _ in 0..2 {
+        let before = stats.folded_tuple_gets + stats.folded_record_gets + stats.dce_removed;
+        fold_projections_once(module, body, &all_regions, stats);
+        if stats.folded_tuple_gets + stats.folded_record_gets + stats.dce_removed == before {
+            break;
+        }
+    }
+}
+
+fn fold_projections_once(
+    module: &mut ZirModule,
+    body: RegionId,
+    all_regions: &[RegionId],
+    stats: &mut InlineSmallStats,
+) {
     let mut subst: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let mut folded_nodes: FastHashSet<NodeId> = FastHashSet::default();
 
-    for &rid in &all_regions {
+    for &rid in all_regions {
         let nodes = module
             .regions
             .get(rid)
@@ -401,7 +416,7 @@ pub(crate) fn fold_projections_and_dce_in_func(
     if !subst.is_empty() {
         apply_subst_in_region_tree(module, body, &subst);
     }
-    prune_dead_tuple_record_nodes(module, &all_regions, &folded_nodes, stats);
+    prune_dead_tuple_record_nodes(module, all_regions, &folded_nodes, stats);
 }
 
 pub(crate) fn commit_inlined_module(module: &mut ZirModule) {

@@ -155,7 +155,10 @@ fn inline_leaf_covers_else_default_ddg_skip_cryptosafe_and_special_guards() -> T
 #[test]
 fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
     let (mut m, lf, _) = build_leaf(false, false)?;
-    assert_eq!(collect_func_regions(&m, RegionId(999)), vec![RegionId(999)]);
+    assert_eq!(
+        collect_func_regions(&m, RegionId(999)),
+        vec![(RegionId(999), 0)]
+    );
     let lb = m.funcs.get(lf).unwrap().body;
     let saved = std::mem::take(&mut m.regions.get_mut(lb).unwrap().params);
     assert_eq!(inline_small_leaf_calls(&mut m).calls_inlined, 0);

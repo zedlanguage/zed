@@ -1,8 +1,5 @@
-//! General loop-result and branch-result `RecordMake` / `RecordGet` Scalar
-//! Replacement of Aggregates (SROA) pass (`O(V + E)` per bounded pass).
-//!
-//! Performs direct `RecordMake`/`RecordGet` SROA and `Gamma`-result record
-//! scalarization (`1..=MAX_RECORD_SROA_FIELDS`), skipping `@cryptosafe` regions.
+//! General direct, `Gamma`-result, and multi-level `Theta` loop-carried
+//! `RecordMake`/`TupleMake` Scalar Replacement of Aggregates (SROA) pass (`O(V + E)`).
 
 #![forbid(unsafe_code)]
 
@@ -17,23 +14,21 @@ use zed_zir::{
 };
 
 use crate::int_interval_prop::{prim_int_bounds, zir_int_closed_i128};
-use crate::theta_unpack_state::extract_const_atom;
 use crate::wave_o8_util::{
     alloc_value, compute_region_preorder_and_crypto, push_child_regions, push_value_pool,
     rewrite_uses_in_region_tree, rewrite_uses_map_in_region_tree,
 };
 
-/// Maximum number of live projected record fields scalarized across a `Gamma`.
+/// Maximum scalarized fields across a `Gamma` join or a `Theta` loop's carried state.
 pub const MAX_RECORD_SROA_FIELDS: usize = 16;
 const MAX_SROA_PASSES: usize = 4;
 
-/// Summary counters returned by [`sroa_loop_records`] and
-/// [`sroa_loop_records_validated`].
+/// Summary counters returned by [`sroa_loop_records`] and [`sroa_loop_records_validated`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoopRecordSroaReport {
-    /// Number of `PrimOp::RecordGet` projections folded to direct field values.
+    /// Number of `RecordGet`/`TupleGet` projections folded to direct field values.
     pub record_gets_folded: usize,
-    /// Number of dead `PrimOp::RecordMake` allocations eliminated.
+    /// Number of dead `RecordMake`/`TupleMake` allocations eliminated.
     pub record_makes_eliminated: usize,
     /// Number of `NodeKind::Gamma` record joins scalarized into direct outputs.
     pub gammas_split: usize,
@@ -47,6 +42,12 @@ impl LoopRecordSroaReport {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum AggShape {
+    Tuple(usize),
+    Record(Vec<SymId>),
+}
+
 struct GammaRecordPlan {
     gamma_nid: NodeId,
     rec_out: ValueId,
@@ -57,22 +58,24 @@ struct GammaRecordPlan {
     projs: Vec<(RegionId, NodeId, ValueId, usize)>,
 }
 
-/// Validates `module`, runs [`sroa_loop_records_validated`], and re-validates
-/// when any rewrite occurred.
+/// Validates `module`, runs [`sroa_loop_records_validated`] with fail-closed rollback,
+/// and re-validates when any rewrite occurred.
 ///
 /// # Errors
 /// Returns [`ZirError`] if input or output ZIR fails structural validation.
 pub fn sroa_loop_records(module: &mut ZirModule) -> Result<LoopRecordSroaReport, ZirError> {
     validate_module(module)?;
-    let report = sroa_loop_records_validated(module);
+    let mut candidate = module.clone();
+    let report = sroa_loop_records_validated(&mut candidate);
     if report.changed() {
-        validate_module(module)?;
+        validate_module(&candidate)?;
+        *module = candidate;
     }
     Ok(report)
 }
 
-/// Runs general `RecordMake` / `RecordGet` and `Gamma`-record SROA on an
-/// already-validated [`ZirModule`].
+/// Runs direct, `Gamma`-result, and multi-level `Theta` loop-carried record/tuple
+/// SROA on an already-validated [`ZirModule`].
 pub fn sroa_loop_records_validated(module: &mut ZirModule) -> LoopRecordSroaReport {
     let mut report = LoopRecordSroaReport::default();
     let mut unit_cid: Option<ConstId> = None;
@@ -83,17 +86,33 @@ pub fn sroa_loop_records_validated(module: &mut ZirModule) -> LoopRecordSroaRepo
             if in_crypto[rid.index()] {
                 continue;
             }
-            sroa_direct_record_makes_in_region(module, rid, &in_crypto, &mut unit_cid, &mut report);
+            sroa_direct_makes_in_region(module, rid, &in_crypto, &mut unit_cid, &mut report);
             let nodes = module
                 .regions
                 .get(rid)
                 .map_or_else(Vec::new, |r| r.nodes.clone());
             for nid in nodes {
-                if let Some(NodeKind::Gamma { branches }) = module.nodes.get(nid).map(|n| n.kind)
-                    && let Some(plan) = analyze_gamma_record(module, rid, nid, branches, &in_crypto)
-                {
-                    let cid = *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
-                    apply_gamma_record_sroa(module, rid, plan, cid, &mut report);
+                match module.nodes.get(nid).map(|n| n.kind) {
+                    Some(NodeKind::Gamma { branches }) => {
+                        if let Some(plan) =
+                            analyze_gamma_record(module, rid, nid, branches, &in_crypto)
+                        {
+                            let cid =
+                                *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
+                            apply_gamma_record_sroa(module, rid, plan, cid, &mut report);
+                        }
+                    }
+                    Some(NodeKind::Theta { body }) => {
+                        crate::inline_small_theta::sroa_theta_aggregates(
+                            module,
+                            rid,
+                            nid,
+                            body,
+                            &mut unit_cid,
+                            &mut report,
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -107,7 +126,7 @@ pub fn sroa_loop_records_validated(module: &mut ZirModule) -> LoopRecordSroaRepo
     report
 }
 
-const fn repr_conflict(a: ValueRepr, b: ValueRepr) -> bool {
+pub(crate) const fn repr_conflict(a: ValueRepr, b: ValueRepr) -> bool {
     matches!(
         (a, b),
         (ValueRepr::HeapRc, ValueRepr::UnboxedScalar)
@@ -115,44 +134,25 @@ const fn repr_conflict(a: ValueRepr, b: ValueRepr) -> bool {
     )
 }
 
-fn val_repr(module: &ZirModule, vid: ValueId) -> ValueRepr {
+pub(crate) fn val_repr(module: &ZirModule, vid: ValueId) -> ValueRepr {
     module
         .edge_fact(vid)
         .map_or(ValueRepr::Mixed, EdgeFact::value_repr)
 }
 
-fn parse_record_make_fields(module: &ZirModule, make_nid: NodeId) -> Option<Vec<(SymId, ValueId)>> {
-    let ins = module.node_inputs(make_nid)?;
-    if !ins.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut fields = Vec::with_capacity(ins.len() / 2);
-    let mut seen = FastHashSet::default();
-    for pair in ins.as_chunks::<2>().0 {
-        let sym = extract_const_atom(module, pair[0])?;
-        if !seen.insert(sym) {
-            return None;
-        }
-        fields.push((sym, pair[1]));
-    }
-    Some(fields)
-}
+type DirectMakeMap = FastHashMap<ValueId, (NodeId, AggShape, Vec<ValueId>)>;
 
-fn lookup_field(fields: &[(SymId, ValueId)], sym: SymId) -> Option<ValueId> {
-    fields.iter().find(|&&(k, _)| k == sym).map(|&(_, v)| v)
-}
-
-type DirectMakeMap = FastHashMap<ValueId, (NodeId, Vec<(SymId, ValueId)>)>;
-
-fn scan_direct_record_uses(
+fn scan_direct_uses(
     module: &ZirModule,
     parent_rid: RegionId,
     in_crypto: &[bool],
     makes: &DirectMakeMap,
 ) -> (Vec<(NodeId, ValueId, ValueId)>, FastHashSet<ValueId>) {
-    let mut foldable = Vec::new();
-    let mut escaping = FastHashSet::default();
-    let mut stack = vec![(parent_rid, false)];
+    let (mut foldable, mut escaping, mut stack) = (
+        Vec::new(),
+        FastHashSet::default(),
+        vec![(parent_rid, false)],
+    );
     while let Some((rid, _)) = stack.pop() {
         let Some(reg) = module.regions.get(rid) else {
             continue;
@@ -168,14 +168,13 @@ fn scan_direct_record_uses(
             };
             let ins = module.node_inputs(nid).unwrap_or(&[]);
             if !in_crypto[rid.index()]
-                && let &[rec_val] = ins
-                && let Some((_, fields)) = makes.get(&rec_val)
-                && let NodeKind::Prim(PrimOp::RecordGet(sym)) = node.kind
+                && let &[agg_val] = ins
+                && let Some((_, shape, vals)) = makes.get(&agg_val)
                 && let Some(&[out_vid]) = module.node_outputs(nid)
-                && let Some(field_val) = lookup_field(fields, sym)
-                && !repr_conflict(val_repr(module, field_val), val_repr(module, out_vid))
+                && let Some(fv) = crate::inline_leaf::lookup_agg_field(shape, vals, node.kind)
+                && !repr_conflict(val_repr(module, fv), val_repr(module, out_vid))
             {
-                foldable.push((nid, out_vid, field_val));
+                foldable.push((nid, out_vid, fv));
             } else {
                 for &v in ins {
                     if makes.contains_key(&v) {
@@ -189,7 +188,7 @@ fn scan_direct_record_uses(
     (foldable, escaping)
 }
 
-fn sroa_direct_record_makes_in_region(
+fn sroa_direct_makes_in_region(
     module: &mut ZirModule,
     parent_rid: RegionId,
     in_crypto: &[bool],
@@ -203,24 +202,22 @@ fn sroa_direct_record_makes_in_region(
         .get(parent_rid)
         .map_or_else(Vec::new, |r| r.nodes.clone());
     for nid in nodes {
-        if module.nodes.get(nid).map(|n| n.kind) == Some(NodeKind::Prim(PrimOp::RecordMake))
-            && let Some(&[rec_val]) = module.node_outputs(nid)
-            && let Some(fields) = parse_record_make_fields(module, nid)
+        if let Some(&[agg_val]) = module.node_outputs(nid)
+            && let Some((shape, vals)) = crate::inline_leaf::parse_agg_make(module, nid)
         {
-            makes.insert(rec_val, (nid, fields));
-            make_order.push((nid, rec_val));
+            makes.insert(agg_val, (nid, shape, vals));
+            make_order.push((nid, agg_val));
         }
     }
-    let (foldable, escaping) = if makes.is_empty() {
+    if makes.is_empty() {
         return;
-    } else {
-        scan_direct_record_uses(module, parent_rid, in_crypto, &makes)
-    };
+    }
+    let (foldable, escaping) = scan_direct_uses(module, parent_rid, in_crypto, &makes);
     let mut repl: FastHashMap<ValueId, ValueId> = FastHashMap::default();
-    for (nid, out_vid, field_val) in foldable {
+    for (nid, out_vid, fv) in foldable {
         let cid = *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
         neutralize_dead_node(module, nid, cid);
-        repl.insert(out_vid, field_val);
+        repl.insert(out_vid, fv);
         report.record_gets_folded += 1;
     }
     if !repl.is_empty() {
@@ -236,8 +233,8 @@ fn sroa_direct_record_makes_in_region(
             .collect();
         rewrite_uses_map_in_region_tree(module, parent_rid, &flat);
     }
-    for (make_nid, rec_val) in make_order {
-        if !escaping.contains(&rec_val) {
+    for (make_nid, agg_val) in make_order {
+        if !escaping.contains(&agg_val) {
             let cid = *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
             neutralize_dead_node(module, make_nid, cid);
             report.record_makes_eliminated += 1;
@@ -327,16 +324,16 @@ fn collect_branch_records(
         else {
             return None;
         };
-        if def.region != br
-            || module.nodes.get(make_nid)?.kind != NodeKind::Prim(PrimOp::RecordMake)
-            || count_uses_in_subtree(module, br, br_res) != 1
-        {
+        if def.region != br || count_uses_in_subtree(module, br, br_res) != 1 {
             return None;
         }
-        let fields = parse_record_make_fields(module, make_nid)?;
+        let (AggShape::Record(keys), vals) = crate::inline_leaf::parse_agg_make(module, make_nid)?
+        else {
+            return None;
+        };
         let elems = live_syms
             .iter()
-            .map(|&sym| lookup_field(&fields, sym))
+            .map(|&s| keys.iter().position(|&k| k == s).map(|i| vals[i]))
             .collect::<Option<Vec<_>>>()?;
         make_nids.push(make_nid);
         br_elems.push(elems);
@@ -412,22 +409,17 @@ fn analyze_gamma_record(
         collect_gamma_record_consumers(module, parent_rid, rec_out, in_crypto)?;
     let (make_nids, br_elems) = collect_branch_records(module, &brs, &live_syms)?;
     let elem_facts: Vec<EdgeFact> = (0..live_syms.len())
-        .map(|slot| build_slot_fact(module, &br_elems, slot))
+        .map(|s| build_slot_fact(module, &br_elems, s))
         .collect();
-    for (slot, ef) in elem_facts.iter().enumerate() {
-        if br_elems
+    let bad_br = elem_facts.iter().enumerate().any(|(s, ef)| {
+        br_elems
             .iter()
-            .any(|es| repr_conflict(ef.value_repr(), val_repr(module, es[slot])))
-        {
-            return None;
-        }
-    }
-    if projs.iter().any(|&(_, _, out_vid, slot)| {
-        repr_conflict(elem_facts[slot].value_repr(), val_repr(module, out_vid))
-    }) {
-        return None;
-    }
-    Some(GammaRecordPlan {
+            .any(|es| repr_conflict(ef.value_repr(), val_repr(module, es[s])))
+    });
+    let bad_pr = projs
+        .iter()
+        .any(|&(_, _, ov, s)| repr_conflict(elem_facts[s].value_repr(), val_repr(module, ov)));
+    (!bad_br && !bad_pr).then_some(GammaRecordPlan {
         gamma_nid,
         rec_out,
         branches: brs,
@@ -438,13 +430,13 @@ fn analyze_gamma_record(
     })
 }
 
-fn set_edge_fact(module: &mut ZirModule, vid: ValueId, fact: EdgeFact) {
+pub(crate) fn set_edge_fact(module: &mut ZirModule, vid: ValueId, fact: EdgeFact) {
     if let Some(ef) = module.edge_facts.get_mut(vid.index()) {
         *ef = fact;
     }
 }
 
-fn neutralize_dead_node(module: &mut ZirModule, nid: NodeId, unit_cid: ConstId) {
+pub(crate) fn neutralize_dead_node(module: &mut ZirModule, nid: NodeId, unit_cid: ConstId) {
     let outs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
     if let Some(node) = module.nodes.get_mut(nid) {
         node.kind = NodeKind::Const(unit_cid);

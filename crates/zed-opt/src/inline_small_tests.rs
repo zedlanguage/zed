@@ -451,3 +451,42 @@ fn inline_small_and_leaf_inline_passthrough_wrapper_and_preserve_restitution()
     assert_eq!(rc.restitute_count(), 2);
     Ok(())
 }
+
+#[test]
+fn hot_theta_loop_inlining_not_starved_by_cold_siblings() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (mut it, sp, mut mb) = (Interner::new(), Span::synthetic(), ModuleBuilder::new());
+    let fi = EdgeFact::typed(ZirType::Int);
+    let fb = EdgeFact::typed(ZirType::Bool);
+    let ps1 = [ParamSpec::new(fi.clone())];
+    let (f_leaf, r_leaf, lp) = mb.begin_function(it.intern("leaf_inc"), &ps1, false, sp)?;
+    let (_, c1) = mb.emit_const(r_leaf, ConstVal::Int(1.into()), fi.clone(), sp)?;
+    let (_, add) = mb.emit_prim(r_leaf, PrimOp::Add, &[lp[0], c1], fi.clone(), sp)?;
+    mb.set_region_results(r_leaf, &[add])?;
+    for k in 0..84 {
+        let (_, rc, cp) = mb.begin_function(it.intern(&format!("cold_{k}")), &ps1, false, sp)?;
+        let o1 = call1(&mut mb, rc, f_leaf, cp[0], sp);
+        let o2 = call1(&mut mb, rc, f_leaf, o1, sp);
+        mb.set_region_results(rc, &[o2])?;
+    }
+    let (f_hot, r_hot, hp) = mb.begin_function(it.intern("hot_main"), &ps1, true, sp)?;
+    let (tb, tp) = mb.create_region(RegionKind::ThetaBody, &ps1)?;
+    let next = call1(&mut mb, tb, f_leaf, tp[0], sp);
+    let (_, cond) = mb.emit_const(tb, ConstVal::Bool(false), fb, sp)?;
+    mb.set_region_results(tb, &[cond, next])?;
+    let (_, to) = mb.emit_theta(r_hot, tb, &[hp[0]], &[fi], sp)?;
+    mb.set_region_results(r_hot, &to)?;
+    mb.set_entry(f_hot);
+    let mut zir = mb.finish();
+    let cfg = InlineSmallConfig {
+        max_module_growth: 16,
+        ..InlineSmallConfig::default()
+    };
+    let mut zir_leaf = zir.clone();
+    assert!(inline_small_leaf_calls(&mut zir_leaf).calls_inlined >= 1);
+    let st = inline_small_helpers(&mut zir, &cfg);
+    assert_eq!(st.inlined_in_theta, 1);
+    assert!(st.skipped_budget > 0);
+    validate_module(&zir)?;
+    Ok(())
+}
