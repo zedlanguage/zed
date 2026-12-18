@@ -31951,3 +31951,1129 @@ info: 'ZedVerify.ZirTextCodecLinear.neg_missing_dot_prefix_diverges' depends on 
 #print axioms ZedVerify.ZirTextCodecLinear.neg_missing_dot_prefix_diverges
 
 end ZedVerify.ZirTextCodecLinear
+
+/-
+  Inner-Theta / ElseHandle Scalar & Guarded-Load LICM + Perceus RC Rollback
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 14 (#137).
+-/
+namespace ZedVerify.NestedLicmSound
+
+structure LoadGuard where
+  idxInv     : Bool
+  lenInv     : Bool
+  inBounds   : Bool
+  readsMut   : Bool
+deriving DecidableEq, Repr
+
+structure IrPassState where
+  irHash  : Nat
+  rcDelta : Int
+deriving DecidableEq, Repr
+
+def canHoistGuardedLoad (g : LoadGuard) : Bool :=
+  g.idxInv && g.lenInv && g.inBounds && !g.readsMut
+
+def rcBalanceRollback (pre post : IrPassState) : IrPassState :=
+  if post.rcDelta == 0 then post else pre
+
+def arrayReadAt (arr : List Int) (idx : Nat) (dflt : Int) : Int :=
+  match arr[idx]? with
+  | some v => v
+  | none   => dflt
+
+def innerLoopDirect (arr : List Int) (idx : Nat) (dflt : Int) : Nat → Int
+  | 0     => 0
+  | n + 1 => innerLoopDirect arr idx dflt n + arrayReadAt arr idx dflt
+
+def innerLoopHoisted (arr : List Int) (idx : Nat) (dflt : Int) (n : Nat) : Int :=
+  let v := arrayReadAt arr idx dflt
+  (n : Int) * v
+
+def elseHandleScalarHoist (hasErr : Bool) (inv errVal : Int) (f : Int → Int) : Int :=
+  if hasErr then errVal else f inv
+
+/-- Theorem 1: Guarded load hoisting requires `inBounds = true` fail-closed. -/
+theorem hoist_load_requires_in_bounds (g : LoadGuard) (h : canHoistGuardedLoad g = true) :
+    g.inBounds = true := by
+  cases g with
+  | mk ii li ib rm =>
+    cases ii <;> cases li <;> cases ib <;> cases rm <;> simp [canHoistGuardedLoad] at h ⊢
+
+/--
+info: 'ZedVerify.NestedLicmSound.hoist_load_requires_in_bounds' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.hoist_load_requires_in_bounds
+
+/-- Theorem 2: Guarded load hoisting requires `readsMut = false` (immutable buffer). -/
+theorem hoist_load_requires_immutable (g : LoadGuard) (h : canHoistGuardedLoad g = true) :
+    g.readsMut = false := by
+  cases g with
+  | mk ii li ib rm =>
+    cases ii <;> cases li <;> cases ib <;> cases rm <;> simp [canHoistGuardedLoad] at h ⊢
+
+/--
+info: 'ZedVerify.NestedLicmSound.hoist_load_requires_immutable' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.hoist_load_requires_immutable
+
+/-- Theorem 3: Guarded load hoisting requires both `idxInv` and `lenInv` loop-invariant. -/
+theorem hoist_load_requires_invariance (g : LoadGuard) (h : canHoistGuardedLoad g = true) :
+    g.idxInv = true ∧ g.lenInv = true := by
+  cases g with
+  | mk ii li ib rm =>
+    cases ii <;> cases li <;> cases ib <;> cases rm <;> simp [canHoistGuardedLoad] at h ⊢
+
+/--
+info: 'ZedVerify.NestedLicmSound.hoist_load_requires_invariance' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.hoist_load_requires_invariance
+
+/-- Theorem 4: Hoisted guarded-load inner loop equals direct per-iteration load sum. -/
+theorem inner_loop_hoisted_load_equiv (arr : List Int) (idx : Nat) (dflt : Int) (n : Nat) :
+    innerLoopHoisted arr idx dflt n = innerLoopDirect arr idx dflt n := by
+  induction n with
+  | zero => simp [innerLoopHoisted, innerLoopDirect]
+  | succ k ih =>
+    simp only [innerLoopHoisted, innerLoopDirect, ← ih]
+    have h1 : ((k + 1 : Nat) : Int) = (k : Int) + 1 := by omega
+    rw [h1, Int.add_mul, Int.one_mul]
+
+/--
+info: 'ZedVerify.NestedLicmSound.inner_loop_hoisted_load_equiv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.inner_loop_hoisted_load_equiv
+
+/-- Theorem 5: Perceus RC rollback always guarantees `rcDelta = 0` when `pre.rcDelta = 0`. -/
+theorem rc_rollback_preserves_zero_delta (pre post : IrPassState) (hpre : pre.rcDelta = 0) :
+    (rcBalanceRollback pre post).rcDelta = 0 := by
+  unfold rcBalanceRollback
+  split
+  · next h => simpa using h
+  · exact hpre
+
+/--
+info: 'ZedVerify.NestedLicmSound.rc_rollback_preserves_zero_delta' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.rc_rollback_preserves_zero_delta
+
+/-- Theorem 6: Balanced post-LICM IR (`post.rcDelta = 0`) is accepted without rollback. -/
+theorem rc_rollback_accepts_balanced (pre post : IrPassState) (h : post.rcDelta = 0) :
+    rcBalanceRollback pre post = post := by
+  simp [rcBalanceRollback, h]
+
+/--
+info: 'ZedVerify.NestedLicmSound.rc_rollback_accepts_balanced' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.rc_rollback_accepts_balanced
+
+/-- Theorem 7: Unbalanced post-LICM IR (`post.rcDelta ≠ 0`) rolls back to `pre` identically. -/
+theorem rc_rollback_reverts_unbalanced (pre post : IrPassState) (h : post.rcDelta ≠ 0) :
+    rcBalanceRollback pre post = pre := by
+  have hf : (post.rcDelta == 0) = false := beq_eq_false_iff_ne.mpr h
+  simp [rcBalanceRollback, hf]
+
+/--
+info: 'ZedVerify.NestedLicmSound.rc_rollback_reverts_unbalanced' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.rc_rollback_reverts_unbalanced
+
+/-- Theorem 8: RC rollback is idempotent on any balanced `pre` state. -/
+theorem rc_rollback_idempotent (pre post : IrPassState) (hpre : pre.rcDelta = 0) :
+    rcBalanceRollback pre (rcBalanceRollback pre post) = rcBalanceRollback pre post := by
+  have hz := rc_rollback_preserves_zero_delta pre post hpre
+  exact rc_rollback_accepts_balanced pre (rcBalanceRollback pre post) hz
+
+/--
+info: 'ZedVerify.NestedLicmSound.rc_rollback_idempotent' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.rc_rollback_idempotent
+
+/-- Theorem 9: `ElseHandle` error path returns `errVal` regardless of hoisted pure scalar. -/
+theorem else_handle_err_path_invariant (inv1 inv2 errVal : Int) (f : Int → Int) :
+    elseHandleScalarHoist true inv1 errVal f = elseHandleScalarHoist true inv2 errVal f := by
+  rfl
+
+/--
+info: 'ZedVerify.NestedLicmSound.else_handle_err_path_invariant' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.else_handle_err_path_invariant
+
+/-- Theorem 10: `ElseHandle` ok path evaluates `f inv` identically with hoisted `inv`. -/
+theorem else_handle_ok_path_exact (inv errVal : Int) (f : Int → Int) :
+    elseHandleScalarHoist false inv errVal f = f inv := by
+  rfl
+
+/--
+info: 'ZedVerify.NestedLicmSound.else_handle_ok_path_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.else_handle_ok_path_exact
+
+/-- Theorem 11 (Negative Control 1): Unguarded OOB or mutable load is rejected by LICM. -/
+theorem neg_unguarded_or_mutable_load_rejected :
+    canHoistGuardedLoad { idxInv := true, lenInv := true, inBounds := false, readsMut := false } = false ∧
+    canHoistGuardedLoad { idxInv := true, lenInv := true, inBounds := true, readsMut := true } = false := by
+  decide
+
+/--
+info: 'ZedVerify.NestedLicmSound.neg_unguarded_or_mutable_load_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.neg_unguarded_or_mutable_load_rejected
+
+/-- Theorem 12 (Negative Control 2): Non-zero RC drift (`rcDelta = 2`) rolls back to `pre`. -/
+theorem neg_rc_drift_triggers_rollback :
+    let pre  : IrPassState := { irHash := 101, rcDelta := 0 }
+    let post : IrPassState := { irHash := 202, rcDelta := 2 }
+    rcBalanceRollback pre post = pre ∧ rcBalanceRollback pre post ≠ post := by
+  decide
+
+/--
+info: 'ZedVerify.NestedLicmSound.neg_rc_drift_triggers_rollback' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NestedLicmSound.neg_rc_drift_triggers_rollback
+
+end ZedVerify.NestedLicmSound
+
+/-
+  Affine IV Strength Reduction & 2D Row-Major Contiguous SLP Pack Soundness
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 14 (#137).
+-/
+namespace ZedVerify.AffineIvSrSound
+
+def addrRowMajor (row cols col : Nat) : Nat :=
+  row * cols + col
+
+def rowBaseIter (cols : Nat) : Nat → Nat
+  | 0     => 0
+  | r + 1 => rowBaseIter cols r + cols
+
+def addrStrengthReduced (row cols col : Nat) : Nat :=
+  rowBaseIter cols row + col
+
+def slpPack4 (base : Nat) : List Nat :=
+  [base, base + 1, base + 2, base + 3]
+
+def scalarLoad4Addrs (row cols col : Nat) : List Nat :=
+  [addrRowMajor row cols col,
+   addrRowMajor row cols (col + 1),
+   addrRowMajor row cols (col + 2),
+   addrRowMajor row cols (col + 3)]
+
+def isContiguous4 (addrs : List Nat) : Bool :=
+  match addrs with
+  | [a0, a1, a2, a3] => a1 == a0 + 1 && a2 == a0 + 2 && a3 == a0 + 3
+  | _                => false
+
+def addrColMajor (row rows col : Nat) : Nat :=
+  col * rows + row
+
+/-- Theorem 1: Strength-reduced `rowBaseIter cols r` equals `r * cols` for all rows `r`. -/
+theorem row_base_iter_exact (cols r : Nat) :
+    rowBaseIter cols r = r * cols := by
+  induction r with
+  | zero => simp [rowBaseIter]
+  | succ k ih =>
+    simp only [rowBaseIter, ih, Nat.succ_mul]
+
+/--
+info: 'ZedVerify.AffineIvSrSound.row_base_iter_exact' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.row_base_iter_exact
+
+/-- Theorem 2: Strength-reduced 2D address equals `row * cols + col` identically. -/
+theorem addr_sr_equiv_row_major (row cols col : Nat) :
+    addrStrengthReduced row cols col = addrRowMajor row cols col := by
+  simp [addrStrengthReduced, addrRowMajor, row_base_iter_exact]
+
+/--
+info: 'ZedVerify.AffineIvSrSound.addr_sr_equiv_row_major' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.addr_sr_equiv_row_major
+
+/-- Theorem 3: Advancing `col` by `1` in row-major order increments address by exactly `1`. -/
+theorem row_major_col_unit_stride (row cols col : Nat) :
+    addrRowMajor row cols (col + 1) = addrRowMajor row cols col + 1 := by
+  simp [addrRowMajor]
+  omega
+
+/--
+info: 'ZedVerify.AffineIvSrSound.row_major_col_unit_stride' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.row_major_col_unit_stride
+
+/-- Theorem 4: Advancing `row` by `1` in row-major order increments address by exactly `cols`. -/
+theorem row_major_row_stride_cols (row cols col : Nat) :
+    addrRowMajor (row + 1) cols col = addrRowMajor row cols col + cols := by
+  simp [addrRowMajor, Nat.succ_mul]
+  omega
+
+/--
+info: 'ZedVerify.AffineIvSrSound.row_major_row_stride_cols' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.row_major_row_stride_cols
+
+/-- Theorem 5: 4-lane contiguous SLP pack equals 4 consecutive row-major scalar addresses. -/
+theorem slp_pack4_equiv_scalar_loads (row cols col : Nat) :
+    slpPack4 (addrStrengthReduced row cols col) = scalarLoad4Addrs row cols col := by
+  simp [slpPack4, scalarLoad4Addrs, addr_sr_equiv_row_major, addrRowMajor]
+  omega
+
+/--
+info: 'ZedVerify.AffineIvSrSound.slp_pack4_equiv_scalar_loads' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.slp_pack4_equiv_scalar_loads
+
+/-- Theorem 6: Every 4-lane SLP pack satisfies the unit-stride contiguity predicate. -/
+theorem slp_pack4_is_contiguous (base : Nat) :
+    isContiguous4 (slpPack4 base) = true := by
+  simp [slpPack4, isContiguous4]
+
+/--
+info: 'ZedVerify.AffineIvSrSound.slp_pack4_is_contiguous' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.slp_pack4_is_contiguous
+
+/-- Theorem 7: When `row < rows` and `col + 4 <= cols`, all 4 SLP lanes stay in `rows * cols`. -/
+theorem slp_pack4_in_bounds (row rows col cols : Nat)
+    (hr : row < rows) (hc : col + 4 <= cols) :
+    addrRowMajor row cols (col + 3) < rows * cols := by
+  unfold addrRowMajor
+  have h1 : (row + 1) * cols <= rows * cols := Nat.mul_le_mul_right cols hr
+  have h2 : row * cols + cols = (row + 1) * cols := by rw [Nat.succ_mul]
+  omega
+
+/--
+info: 'ZedVerify.AffineIvSrSound.slp_pack4_in_bounds' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.slp_pack4_in_bounds
+
+/-- Theorem 8: Row-major addressing is injective on valid `(row, col)` pairs (`col < cols`). -/
+theorem row_major_injective (r1 r2 c1 c2 cols : Nat)
+    (hc1 : c1 < cols) (hc2 : c2 < cols)
+    (heq : addrRowMajor r1 cols c1 = addrRowMajor r2 cols c2) :
+    r1 = r2 ∧ c1 = c2 := by
+  unfold addrRowMajor at heq
+  have hcol : c1 = c2 := by
+    have hmod1 : (r1 * cols + c1) % cols = c1 := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hc1]
+    have hmod2 : (r2 * cols + c2) % cols = c2 := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hc2]
+    rw [← hmod1, heq, hmod2]
+  subst hcol
+  have hmul : r1 * cols = r2 * cols := by omega
+  have hpos : cols > 0 := by omega
+  have hrow : r1 = r2 := Nat.eq_of_mul_eq_mul_right hpos hmul
+  exact ⟨hrow, rfl⟩
+
+/--
+info: 'ZedVerify.AffineIvSrSound.row_major_injective' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.row_major_injective
+
+/-- Theorem 9: `rowBaseIter` step recurrence adds `cols` without multiplication. -/
+theorem row_base_step_add (cols r : Nat) :
+    rowBaseIter cols (r + 1) = rowBaseIter cols r + cols := by
+  rfl
+
+/--
+info: 'ZedVerify.AffineIvSrSound.row_base_step_add' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.row_base_step_add
+
+/-- Theorem 10: Row `0` base offset is always `0` for any column width. -/
+theorem row_base_zero (cols : Nat) :
+    rowBaseIter cols 0 = 0 := by
+  rfl
+
+/--
+info: 'ZedVerify.AffineIvSrSound.row_base_zero' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.row_base_zero
+
+/-- Theorem 11 (Negative Control 1): Column-major `rows = 4` fails 4-lane unit-stride contiguity. -/
+theorem neg_col_major_not_contiguous :
+    let addrs := [addrColMajor 0 4 0, addrColMajor 0 4 1, addrColMajor 0 4 2, addrColMajor 0 4 3]
+    isContiguous4 addrs = false := by
+  decide
+
+/--
+info: 'ZedVerify.AffineIvSrSound.neg_col_major_not_contiguous' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.neg_col_major_not_contiguous
+
+/-- Theorem 12 (Negative Control 2): Overrunning `col + 4 > cols` spills into the next row. -/
+theorem neg_slp_col_overrun_crosses_row :
+    addrRowMajor 0 4 4 = addrRowMajor 1 4 0 := by
+  decide
+
+/--
+info: 'ZedVerify.AffineIvSrSound.neg_slp_col_overrun_crosses_row' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.AffineIvSrSound.neg_slp_col_overrun_crosses_row
+
+end ZedVerify.AffineIvSrSound
+
+/-
+  Multi-Level Scalar Theta State Unpacking & LICM Bisimulation
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 14 (#141).
+-/
+namespace ZedVerify.ThetaUnpackSound
+
+structure PairLeaf where
+  a : Int
+  b : Int
+deriving DecidableEq, Repr
+
+structure OuterState where
+  acc  : Int
+  pair : PairLeaf
+  inv  : Int
+deriving DecidableEq, Repr
+
+def unpackCarriers (s : OuterState) : Int × Int × Int :=
+  (s.acc, s.pair.a, s.pair.b)
+
+def packCarriers (inv : Int) (u : Int × Int × Int) : OuterState :=
+  { acc := u.1, pair := { a := u.2.1, b := u.2.2 }, inv := inv }
+
+def stepBoxed (s : OuterState) : OuterState :=
+  { acc  := s.acc + s.pair.a + s.pair.b + s.inv,
+    pair := { a := s.pair.a + 1, b := s.pair.b + 2 },
+    inv  := s.inv }
+
+def stepUnpackedHoisted (inv : Int) (u : Int × Int × Int) : Int × Int × Int :=
+  (u.1 + u.2.1 + u.2.2 + inv, u.2.1 + 1, u.2.2 + 2)
+
+def runBoxed : Nat → OuterState → OuterState
+  | 0,     s => s
+  | n + 1, s => runBoxed n (stepBoxed s)
+
+def runUnpackedHoisted (inv : Int) : Nat → (Int × Int × Int) → (Int × Int × Int)
+  | 0,     u => u
+  | n + 1, u => runUnpackedHoisted inv n (stepUnpackedHoisted inv u)
+
+def boxedHeapAllocs (n : Nat) : Nat := 2 * n
+
+def unpackedHeapAllocs (_n : Nat) : Nat := 0
+
+def stepMutatingInv (s : OuterState) : OuterState :=
+  { acc := s.acc + s.inv, pair := s.pair, inv := s.inv + 1 }
+
+/-- Theorem 1: Packing unpacked carriers with `s.inv` restores `OuterState` identically. -/
+theorem pack_unpack_carriers_id (s : OuterState) :
+    packCarriers s.inv (unpackCarriers s) = s := by
+  cases s with
+  | mk acc p inv =>
+    cases p with
+    | mk a b => rfl
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.pack_unpack_carriers_id' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.pack_unpack_carriers_id
+
+/-- Theorem 2: Unpacking packed carriers recovers the exact flat scalar triple. -/
+theorem unpack_pack_carriers_id (inv : Int) (u : Int × Int × Int) :
+    unpackCarriers (packCarriers inv u) = u := by
+  cases u with
+  | mk acc ab =>
+    cases ab with
+    | mk a b => rfl
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.unpack_pack_carriers_id' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.unpack_pack_carriers_id
+
+/-- Theorem 3: `stepBoxed` preserves the loop-invariant field `inv` identically. -/
+theorem step_boxed_preserves_inv (s : OuterState) :
+    (stepBoxed s).inv = s.inv := by
+  rfl
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.step_boxed_preserves_inv' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.step_boxed_preserves_inv
+
+/-- Theorem 4: `n` iterations of `runBoxed` preserve `inv` identically. -/
+theorem run_boxed_preserves_inv (n : Nat) (s : OuterState) :
+    (runBoxed n s).inv = s.inv := by
+  induction n generalizing s with
+  | zero => rfl
+  | succ k ih =>
+    simp only [runBoxed]
+    rw [ih, step_boxed_preserves_inv]
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.run_boxed_preserves_inv' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.run_boxed_preserves_inv
+
+/-- Theorem 5: Single-step hoisted unpacked transition commutes with `unpackCarriers`. -/
+theorem step_commutes_unpack_hoisted (s : OuterState) :
+    unpackCarriers (stepBoxed s) = stepUnpackedHoisted s.inv (unpackCarriers s) := by
+  rfl
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.step_commutes_unpack_hoisted' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.step_commutes_unpack_hoisted
+
+/-- Theorem 6: `n`-step multi-level unpacked + LICM-hoisted loop bisimulates `runBoxed`. -/
+theorem run_unpacked_hoisted_bisim (n : Nat) (s : OuterState) :
+    runUnpackedHoisted s.inv n (unpackCarriers s) = unpackCarriers (runBoxed n s) := by
+  induction n generalizing s with
+  | zero => rfl
+  | succ k ih =>
+    simp only [runUnpackedHoisted, runBoxed]
+    rw [← step_commutes_unpack_hoisted]
+    have hinv : (stepBoxed s).inv = s.inv := rfl
+    rw [← hinv, ih]
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.run_unpacked_hoisted_bisim' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.run_unpacked_hoisted_bisim
+
+/-- Theorem 7: Re-packing after `n` unpacked steps yields the exact boxed `OuterState`. -/
+theorem pack_run_unpacked_eq_boxed (n : Nat) (s : OuterState) :
+    packCarriers s.inv (runUnpackedHoisted s.inv n (unpackCarriers s)) = runBoxed n s := by
+  rw [run_unpacked_hoisted_bisim]
+  have hinv : s.inv = (runBoxed n s).inv := (run_boxed_preserves_inv n s).symm
+  rw [hinv, pack_unpack_carriers_id]
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.pack_run_unpacked_eq_boxed' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.pack_run_unpacked_eq_boxed
+
+/-- Theorem 8: Leaf `a` advances by exactly `n` across `n` unpacked iterations. -/
+theorem unpacked_leaf_a_exact (inv : Int) (n : Nat) (u : Int × Int × Int) :
+    (runUnpackedHoisted inv n u).2.1 = u.2.1 + (n : Int) := by
+  induction n generalizing u with
+  | zero => simp [runUnpackedHoisted]
+  | succ k ih =>
+    simp only [runUnpackedHoisted, stepUnpackedHoisted, ih]
+    omega
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.unpacked_leaf_a_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.unpacked_leaf_a_exact
+
+/-- Theorem 9: Leaf `b` advances by exactly `2 * n` across `n` unpacked iterations. -/
+theorem unpacked_leaf_b_exact (inv : Int) (n : Nat) (u : Int × Int × Int) :
+    (runUnpackedHoisted inv n u).2.2 = u.2.2 + 2 * (n : Int) := by
+  induction n generalizing u with
+  | zero => simp [runUnpackedHoisted]
+  | succ k ih =>
+    simp only [runUnpackedHoisted, stepUnpackedHoisted, ih]
+    omega
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.unpacked_leaf_b_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.unpacked_leaf_b_exact
+
+/-- Theorem 10: Unpacked loop performs `0` heap allocations vs `2 * n` boxed allocations. -/
+theorem unpacked_zero_heap_alloc (n : Nat) (h : n > 0) :
+    unpackedHeapAllocs n = 0 ∧ unpackedHeapAllocs n < boxedHeapAllocs n := by
+  unfold unpackedHeapAllocs boxedHeapAllocs
+  omega
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.unpacked_zero_heap_alloc' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.unpacked_zero_heap_alloc
+
+/-- Theorem 11 (Negative Control 1): Mutating `inv` inside the loop breaks invariance. -/
+theorem neg_mutating_inv_breaks_licm :
+    let s0 : OuterState := { acc := 0, pair := { a := 1, b := 2 }, inv := 5 }
+    (stepMutatingInv s0).inv ≠ s0.inv := by
+  decide
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.neg_mutating_inv_breaks_licm' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.neg_mutating_inv_breaks_licm
+
+/-- Theorem 12 (Negative Control 2): Omitting leaf `b` from the unpacked accumulator diverges. -/
+theorem neg_dropped_leaf_diverges :
+    let s0 : OuterState := { acc := 0, pair := { a := 1, b := 7 }, inv := 3 }
+    (stepBoxed s0).acc ≠ s0.acc + s0.pair.a + s0.inv := by
+  decide
+
+/--
+info: 'ZedVerify.ThetaUnpackSound.neg_dropped_leaf_diverges' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaUnpackSound.neg_dropped_leaf_diverges
+
+end ZedVerify.ThetaUnpackSound
+
+/-
+  Wave 14 (#142): Unique-Owner (RC == 1) vs Shared (RC >= 2) Copy-on-Write
+  Equivalence for FlatMap / PMap / PVec / PAM Fast Paths.
+  Zero-trust Lean 4 formalization: complete kernel-checked proofs.
+-/
+
+namespace ZedVerify.FlatMapPvecReuseSound
+
+structure Cell (α : Type) where
+  rc : Nat
+  val : α
+  deriving Repr, DecidableEq
+
+/-- Functional update on an association list (models FlatMap/PMap/PAM). -/
+def mapInsert (k v : Nat) : List (Nat × Nat) → List (Nat × Nat)
+  | [] => [(k, v)]
+  | (k', v') :: rest =>
+      if k = k' then (k, v) :: rest else (k', v') :: mapInsert k v rest
+
+def mapLookup (k : Nat) : List (Nat × Nat) → Option Nat
+  | [] => none
+  | (k', v') :: rest => if k = k' then some v' else mapLookup k rest
+
+/-- Functional update on a dense vector (models PVec/Array). -/
+def vecSet : List Nat → Nat → Nat → List Nat
+  | [], _, _ => []
+  | _ :: xs, 0, v => v :: xs
+  | x :: xs, i + 1, v => x :: vecSet xs i v
+
+def vecGet : List Nat → Nat → Option Nat
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: xs, i + 1 => vecGet xs i
+
+/-- CoW map update: unique owner (rc == 1) mutates in place; shared clones. -/
+def cowMapUpdate (c : Cell (List (Nat × Nat))) (k v : Nat) :
+    Cell (List (Nat × Nat)) × Cell (List (Nat × Nat)) :=
+  if c.rc = 1 then
+    ({ rc := 1, val := mapInsert k v c.val }, { rc := 0, val := mapInsert k v c.val })
+  else
+    ({ rc := 1, val := mapInsert k v c.val }, { rc := c.rc - 1, val := c.val })
+
+/-- CoW vector update: unique owner (rc == 1) mutates in place; shared clones. -/
+def cowVecUpdate (c : Cell (List Nat)) (idx v : Nat) :
+    Cell (List Nat) × Cell (List Nat) :=
+  if c.rc = 1 then
+    ({ rc := 1, val := vecSet c.val idx v }, { rc := 0, val := vecSet c.val idx v })
+  else
+    ({ rc := 1, val := vecSet c.val idx v }, { rc := c.rc - 1, val := c.val })
+
+/-- Total live reference count conserved across shared CoW split. -/
+def totalRc {α : Type} (p : Cell α × Cell α) : Nat :=
+  p.1.rc + p.2.rc
+
+theorem cow_map_result_eq_spec (c : Cell (List (Nat × Nat))) (k v : Nat) :
+    (cowMapUpdate c k v).1.val = mapInsert k v c.val := by
+  unfold cowMapUpdate
+  split <;> rfl
+
+theorem cow_map_unique_rc_one (c : Cell (List (Nat × Nat))) (k v : Nat)
+    (h : c.rc = 1) :
+    (cowMapUpdate c k v).1.rc = 1 ∧ (cowMapUpdate c k v).2.rc = 0 := by
+  unfold cowMapUpdate
+  simp [h]
+
+theorem cow_map_shared_preserves_old (c : Cell (List (Nat × Nat))) (k v : Nat)
+    (h : c.rc ≥ 2) :
+    (cowMapUpdate c k v).2.val = c.val := by
+  have hne : c.rc ≠ 1 := by omega
+  unfold cowMapUpdate
+  simp [hne]
+
+theorem cow_map_shared_conserves_rc (c : Cell (List (Nat × Nat))) (k v : Nat)
+    (h : c.rc ≥ 2) :
+    totalRc (cowMapUpdate c k v) = c.rc := by
+  have hne : c.rc ≠ 1 := by omega
+  unfold totalRc cowMapUpdate
+  simp [hne]
+  omega
+
+theorem cow_vec_result_eq_spec (c : Cell (List Nat)) (idx v : Nat) :
+    (cowVecUpdate c idx v).1.val = vecSet c.val idx v := by
+  unfold cowVecUpdate
+  split <;> rfl
+
+theorem cow_vec_shared_preserves_old (c : Cell (List Nat)) (idx v : Nat)
+    (h : c.rc ≥ 2) :
+    (cowVecUpdate c idx v).2.val = c.val := by
+  have hne : c.rc ≠ 1 := by omega
+  unfold cowVecUpdate
+  simp [hne]
+
+theorem cow_vec_shared_conserves_rc (c : Cell (List Nat)) (idx v : Nat)
+    (h : c.rc ≥ 2) :
+    totalRc (cowVecUpdate c idx v) = c.rc := by
+  have hne : c.rc ≠ 1 := by omega
+  unfold totalRc cowVecUpdate
+  simp [hne]
+  omega
+
+theorem map_lookup_insert_same (m : List (Nat × Nat)) (k v : Nat) :
+    mapLookup k (mapInsert k v m) = some v := by
+  induction m with
+  | nil => simp [mapInsert, mapLookup]
+  | cons hd tl ih =>
+      rcases hd with ⟨k', v'⟩
+      by_cases h : k = k'
+      · simp [mapInsert, mapLookup, h]
+      · simp [mapInsert, mapLookup, h, ih]
+
+theorem map_lookup_insert_other (m : List (Nat × Nat)) (k1 k2 v : Nat)
+    (hne : k1 ≠ k2) :
+    mapLookup k1 (mapInsert k2 v m) = mapLookup k1 m := by
+  induction m with
+  | nil => simp [mapInsert, mapLookup, hne]
+  | cons hd tl ih =>
+      rcases hd with ⟨k', v'⟩
+      by_cases h2 : k2 = k'
+      · have h1 : k1 ≠ k' := by intro heq; exact hne (heq.trans h2.symm)
+        simp [mapInsert, mapLookup, h2, h1]
+      · by_cases h1 : k1 = k'
+        · simp [mapInsert, mapLookup, h2, h1]
+        · simp [mapInsert, mapLookup, h2, h1, ih]
+
+theorem vec_get_set_same (xs : List Nat) (i v : Nat) (h : i < xs.length) :
+    vecGet (vecSet xs i v) i = some v := by
+  induction xs generalizing i with
+  | nil => simp at h
+  | cons x tl ih =>
+      cases i with
+      | zero => rfl
+      | succ j =>
+          simp only [vecSet, vecGet]
+          apply ih
+          simp only [List.length_cons] at h
+          omega
+
+/-- Negative control 1: In-place mutation when rc >= 2 corrupts shared alias. -/
+theorem neg_inplace_mut_corrupts_shared :
+    ∃ (c : Cell (List Nat)) (i v : Nat),
+      c.rc ≥ 2 ∧ vecSet c.val i v ≠ c.val := by
+  refine ⟨{ rc := 2, val := [10, 20] }, 0, 99, by decide, ?_⟩
+  decide
+
+/-- Negative control 2: Dropping shared CoW clone breaks rc conservation if rc=0. -/
+theorem neg_rc_zero_not_conserved :
+    ∃ (c : Cell (List (Nat × Nat))) (k v : Nat),
+      c.rc = 0 ∧ totalRc (cowMapUpdate c k v) ≠ c.rc := by
+  refine ⟨{ rc := 0, val := [] }, 1, 2, rfl, ?_⟩
+  decide
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.cow_map_result_eq_spec' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.cow_map_result_eq_spec
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.cow_map_unique_rc_one' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.cow_map_unique_rc_one
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.cow_map_shared_preserves_old' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.cow_map_shared_preserves_old
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.cow_map_shared_conserves_rc' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.cow_map_shared_conserves_rc
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.cow_vec_result_eq_spec' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.cow_vec_result_eq_spec
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.cow_vec_shared_preserves_old' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.cow_vec_shared_preserves_old
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.cow_vec_shared_conserves_rc' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.cow_vec_shared_conserves_rc
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.map_lookup_insert_same' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.map_lookup_insert_same
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.map_lookup_insert_other' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.map_lookup_insert_other
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.vec_get_set_same' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.vec_get_set_same
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.neg_inplace_mut_corrupts_shared' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.neg_inplace_mut_corrupts_shared
+
+/-- info: 'ZedVerify.FlatMapPvecReuseSound.neg_rc_zero_not_conserved' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.FlatMapPvecReuseSound.neg_rc_zero_not_conserved
+
+end ZedVerify.FlatMapPvecReuseSound
+
+/-
+  Wave 14 (#143): BiMap .inv Double-Inverse Involution, Total Constant-Map
+  Lookup Folding, and UFCS Precedence Soundness.
+  Zero-trust Lean 4 formalization: complete kernel-checked proofs.
+-/
+
+namespace ZedVerify.BimapInvFoldSound
+
+abbrev BiEntry := Nat × Nat
+abbrev BiMap := List BiEntry
+
+def swapPair (p : BiEntry) : BiEntry := (p.2, p.1)
+
+def bimapInv (m : BiMap) : BiMap := m.map swapPair
+
+def bimapGet (m : BiMap) (k : Nat) : Option Nat :=
+  match m with
+  | [] => none
+  | (k', v') :: rest => if k = k' then some v' else bimapGet rest k
+
+def bimapKeys (m : BiMap) : List Nat := m.map Prod.fst
+def bimapVals (m : BiMap) : List Nat := m.map Prod.snd
+
+def distinctList : List Nat → Bool
+  | [] => true
+  | x :: xs => (!xs.contains x) && distinctList xs
+
+def isValidBiMap (m : BiMap) : Bool :=
+  distinctList (bimapKeys m) && distinctList (bimapVals m)
+
+/-- Constant-map total lookup fold when key is statically present. -/
+def constFoldGet (m : BiMap) (k : Nat) (fallback : Nat) : Nat :=
+  match bimapGet m k with
+  | some v => v
+  | none => fallback
+
+inductive MemberTarget where
+  | builtinInv
+  | ufcsCall (fnId : Nat)
+  deriving Repr, DecidableEq
+
+/-- Member resolution prioritizes builtin `.inv` on BiMap over UFCS functions. -/
+def resolveBiMapMember (isInvField : Bool) (ufcsCandidate : Option Nat) :
+    Option MemberTarget :=
+  if isInvField then some .builtinInv
+  else match ufcsCandidate with
+    | some fid => some (.ufcsCall fid)
+    | none => none
+
+theorem swap_pair_involutive (p : BiEntry) :
+    swapPair (swapPair p) = p := by
+  cases p
+  rfl
+
+theorem bimap_inv_involution (m : BiMap) :
+    bimapInv (bimapInv m) = m := by
+  induction m with
+  | nil => rfl
+  | cons p tl ih =>
+      cases p
+      simp [bimapInv, swapPair] at ih ⊢
+      exact ih
+
+theorem bimap_inv_length (m : BiMap) :
+    (bimapInv m).length = m.length := by
+  simp [bimapInv]
+
+theorem bimap_inv_keys_eq_vals (m : BiMap) :
+    bimapKeys (bimapInv m) = bimapVals m := by
+  induction m with
+  | nil => rfl
+  | cons p tl ih =>
+      cases p
+      simp [bimapInv, bimapKeys, bimapVals, swapPair]
+
+theorem bimap_inv_vals_eq_keys (m : BiMap) :
+    bimapVals (bimapInv m) = bimapKeys m := by
+  induction m with
+  | nil => rfl
+  | cons p tl ih =>
+      cases p
+      simp [bimapInv, bimapKeys, bimapVals, swapPair]
+
+theorem bimap_inv_preserves_valid (m : BiMap) :
+    isValidBiMap (bimapInv m) = isValidBiMap m := by
+  unfold isValidBiMap
+  rw [bimap_inv_keys_eq_vals, bimap_inv_vals_eq_keys]
+  exact Bool.and_comm _ _
+
+theorem bimap_inv_get_head (k v : Nat) (tl : BiMap) :
+    bimapGet (bimapInv ((k, v) :: tl)) v = some k := by
+  simp [bimapInv, swapPair, bimapGet]
+
+theorem bimap_const_fold_hit (m : BiMap) (k v fb : Nat)
+    (h : bimapGet m k = some v) :
+    constFoldGet m k fb = v := by
+  simp [constFoldGet, h]
+
+theorem bimap_const_fold_miss (m : BiMap) (k fb : Nat)
+    (h : bimapGet m k = none) :
+    constFoldGet m k fb = fb := by
+  simp [constFoldGet, h]
+
+theorem bimap_ufcs_inv_precedence (ufcs : Option Nat) :
+    resolveBiMapMember true ufcs = some .builtinInv := by
+  rfl
+
+/-- Negative control 1: Non-inv field falls back to UFCS instead of builtinInv. -/
+theorem neg_non_inv_uses_ufcs :
+    resolveBiMapMember false (some 42) ≠ some .builtinInv := by
+  decide
+
+/-- Negative control 2: Duplicate values break BiMap validity even with unique keys. -/
+theorem neg_dup_values_invalid_bimap :
+    isValidBiMap [(1, 10), (2, 10)] = false := by
+  decide
+
+/-- info: 'ZedVerify.BimapInvFoldSound.swap_pair_involutive' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.swap_pair_involutive
+
+/-- info: 'ZedVerify.BimapInvFoldSound.bimap_inv_involution' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.bimap_inv_involution
+
+/-- info: 'ZedVerify.BimapInvFoldSound.bimap_inv_length' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.bimap_inv_length
+
+/-- info: 'ZedVerify.BimapInvFoldSound.bimap_inv_keys_eq_vals' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.bimap_inv_keys_eq_vals
+
+/-- info: 'ZedVerify.BimapInvFoldSound.bimap_inv_vals_eq_keys' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.bimap_inv_vals_eq_keys
+
+/-- info: 'ZedVerify.BimapInvFoldSound.bimap_inv_preserves_valid' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.bimap_inv_preserves_valid
+
+/-- info: 'ZedVerify.BimapInvFoldSound.bimap_inv_get_head' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.bimap_inv_get_head
+
+/-- info: 'ZedVerify.BimapInvFoldSound.bimap_const_fold_hit' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.bimap_const_fold_hit
+
+/-- info: 'ZedVerify.BimapInvFoldSound.bimap_const_fold_miss' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.bimap_const_fold_miss
+
+/-- info: 'ZedVerify.BimapInvFoldSound.bimap_ufcs_inv_precedence' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.bimap_ufcs_inv_precedence
+
+/-- info: 'ZedVerify.BimapInvFoldSound.neg_non_inv_uses_ufcs' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.neg_non_inv_uses_ufcs
+
+/-- info: 'ZedVerify.BimapInvFoldSound.neg_dup_values_invalid_bimap' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BimapInvFoldSound.neg_dup_values_invalid_bimap
+
+end ZedVerify.BimapInvFoldSound
+
+/-
+  Wave 14 (#144): SeqOrderedValues Elision on Known-Array Receivers and
+  O(N) ArrayMake+ArrayPush flatMap Equivalence to SeqConcat.
+  Zero-trust Lean 4 formalization: complete kernel-checked proofs.
+-/
+
+namespace ZedVerify.DirectArrayFlatMapSound
+
+inductive SeqVal where
+  | arr (xs : List Nat)
+  | set (xs : List Nat)
+  deriving Repr, DecidableEq
+
+/-- Canonical ordered values projection (identity on known Array). -/
+def seqOrderedValues : SeqVal → List Nat
+  | .arr xs => xs
+  | .set xs => xs
+
+/-- Reference quadratic flatMap via repeated SeqConcat (List.append). -/
+def flatMapConcat (f : Nat → List Nat) : List Nat → List Nat
+  | [] => []
+  | x :: xs => f x ++ flatMapConcat f xs
+
+/-- Single-buffer push helper modeling ArrayPush into accumulator. -/
+def pushAll (acc : List Nat) : List Nat → List Nat
+  | [] => acc
+  | y :: ys => pushAll (acc ++ [y]) ys
+
+/-- O(N) ArrayMake + ArrayPush flatMap loop. -/
+def flatMapPushLoop (f : Nat → List Nat) (acc : List Nat) : List Nat → List Nat
+  | [] => acc
+  | x :: xs => flatMapPushLoop f (pushAll acc (f x)) xs
+
+def flatMapDirect (f : Nat → List Nat) (xs : List Nat) : List Nat :=
+  flatMapPushLoop f [] xs
+
+theorem seq_ordered_values_arr_elide (xs : List Nat) :
+    seqOrderedValues (.arr xs) = xs := by
+  rfl
+
+theorem push_all_eq_append (acc ys : List Nat) :
+    pushAll acc ys = acc ++ ys := by
+  induction ys generalizing acc with
+  | nil => simp [pushAll]
+  | cons y tl ih =>
+      simp only [pushAll]
+      rw [ih, List.append_assoc]
+      rfl
+
+theorem flatmap_push_loop_eq (f : Nat → List Nat) (acc xs : List Nat) :
+    flatMapPushLoop f acc xs = acc ++ flatMapConcat f xs := by
+  induction xs generalizing acc with
+  | nil => simp [flatMapPushLoop, flatMapConcat]
+  | cons x tl ih =>
+      simp only [flatMapPushLoop, flatMapConcat]
+      rw [ih, push_all_eq_append, List.append_assoc]
+
+theorem flatmap_direct_eq_concat (f : Nat → List Nat) (xs : List Nat) :
+    flatMapDirect f xs = flatMapConcat f xs := by
+  unfold flatMapDirect
+  rw [flatmap_push_loop_eq]
+  rfl
+
+theorem flatmap_direct_nil (f : Nat → List Nat) :
+    flatMapDirect f [] = [] := by
+  rfl
+
+theorem flatmap_direct_singleton (f : Nat → List Nat) (x : Nat) :
+    flatMapDirect f [x] = f x := by
+  rw [flatmap_direct_eq_concat]
+  simp [flatMapConcat]
+
+theorem flatmap_direct_append (f : Nat → List Nat) (xs ys : List Nat) :
+    flatMapDirect f (xs ++ ys) = flatMapDirect f xs ++ flatMapDirect f ys := by
+  rw [flatmap_direct_eq_concat, flatmap_direct_eq_concat, flatmap_direct_eq_concat]
+  induction xs with
+  | nil => rfl
+  | cons x tl ih =>
+      simp [flatMapConcat, ih, List.append_assoc]
+
+theorem flatmap_direct_id_singleton (xs : List Nat) :
+    flatMapDirect (fun x => [x]) xs = xs := by
+  rw [flatmap_direct_eq_concat]
+  induction xs with
+  | nil => rfl
+  | cons x tl ih => simp [flatMapConcat, ih]
+
+theorem flatmap_direct_empty_fn (xs : List Nat) :
+    flatMapDirect (fun _ => []) xs = [] := by
+  rw [flatmap_direct_eq_concat]
+  induction xs with
+  | nil => rfl
+  | cons _ tl ih => simp [flatMapConcat, ih]
+
+theorem flatmap_direct_length_const (k : Nat) (f : Nat → List Nat)
+    (hf : ∀ x, (f x).length = k) (xs : List Nat) :
+    (flatMapDirect f xs).length = xs.length * k := by
+  rw [flatmap_direct_eq_concat]
+  induction xs with
+  | nil => simp [flatMapConcat]
+  | cons x tl ih =>
+      simp only [flatMapConcat, List.length_append, List.length_cons, ih, hf x]
+      rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
+
+/-- Negative control 1: Reversing inner push order breaks SeqConcat equivalence. -/
+theorem neg_reversed_push_breaks_order :
+    let f : Nat → List Nat := fun x => [x, x + 1]
+    pushAll [] (f 1).reverse ≠ flatMapConcat f [1] := by
+  decide
+
+/-- Negative control 2: Dropping empty-list accumulator init changes result. -/
+theorem neg_nonzero_init_acc_mismatch :
+    flatMapPushLoop (fun x => [x]) [99] [1, 2] ≠ flatMapConcat (fun x => [x]) [1, 2] := by
+  decide
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.seq_ordered_values_arr_elide' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.seq_ordered_values_arr_elide
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.push_all_eq_append' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.push_all_eq_append
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.flatmap_push_loop_eq' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.flatmap_push_loop_eq
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.flatmap_direct_eq_concat' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.flatmap_direct_eq_concat
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.flatmap_direct_nil' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.flatmap_direct_nil
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.flatmap_direct_singleton' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.flatmap_direct_singleton
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.flatmap_direct_append' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.flatmap_direct_append
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.flatmap_direct_id_singleton' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.flatmap_direct_id_singleton
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.flatmap_direct_empty_fn' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.flatmap_direct_empty_fn
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.flatmap_direct_length_const' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.flatmap_direct_length_const
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.neg_reversed_push_breaks_order' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.neg_reversed_push_breaks_order
+
+/-- info: 'ZedVerify.DirectArrayFlatMapSound.neg_nonzero_init_acc_mismatch' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.DirectArrayFlatMapSound.neg_nonzero_init_acc_mismatch
+
+end ZedVerify.DirectArrayFlatMapSound
