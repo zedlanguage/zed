@@ -431,7 +431,7 @@ fn emit_site(
 ) -> NodeId {
     match kind {
         SiteKind::Deforest(plan) => {
-            emit_deforested_theta(module, region_orders, e, dst_r, *plan, sc)
+            emit_deforested_theta(module, region_orders, e, dst_r, plan, sc)
         }
         SiteKind::TrmcStage(plan) => {
             emit_fused_trmc_stage(module, region_orders, e, dst_r, plan, sc)

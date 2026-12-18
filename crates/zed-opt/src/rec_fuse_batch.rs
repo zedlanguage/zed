@@ -277,7 +277,7 @@ fn match_deforest_at(
     else {
         return None;
     };
-    let cons = idx.folds[cons_fid.index()]?;
+    let cons = idx.folds[cons_fid.index()].as_ref()?;
     let mid_val = module.node_inputs(cons_call).unwrap_or(&[])[cons.list_slot];
     let ValueOrigin::NodeOutput {
         node: prod_call,
@@ -301,13 +301,9 @@ fn match_deforest_at(
         && prod.nil_tag == cons.nil_tag
         && !(prod.effect == OptEffect::MayFailPure && cons.effect == OptEffect::MayFailPure)
         && (prod.effect == OptEffect::TotalPure
-            || is_strictly_forced_in_region(
-                module,
-                &idx.region_orders,
-                cons.rec_br,
-                cons.hd_val,
-                next_acc,
-            ))
+            || cons.hd_val.is_some_and(|hv| {
+                is_strictly_forced_in_region(module, &idx.region_orders, cons.rec_br, hv, next_acc)
+            }))
         && co.intervening_order_ok(
             module,
             &idx.func_impure,
@@ -325,7 +321,7 @@ fn match_deforest_at(
         cons_call,
         mid_val,
         prod,
-        cons,
+        cons: cons.clone(),
     })
 }
 
@@ -371,13 +367,15 @@ fn match_trmc_stage_at(
         && s1.nil_tag == s2.trmc.nil_tag
         && !(s1.effect == OptEffect::MayFailPure && s2.trmc.effect == OptEffect::MayFailPure)
         && (s1.effect == OptEffect::TotalPure
-            || is_strictly_forced_in_region(
-                module,
-                &idx.region_orders,
-                s2.trmc.rec_br,
-                s2.hd_val,
-                s2_new_hd,
-            ))
+            || s2.hd_val.is_some_and(|hv| {
+                is_strictly_forced_in_region(
+                    module,
+                    &idx.region_orders,
+                    s2.trmc.rec_br,
+                    hv,
+                    s2_new_hd,
+                )
+            }))
         && co.intervening_order_ok(module, &idx.func_impure, order, s1_call, s2_call, s1.effect);
     ok.then(|| TrmcStageCand {
         caller_func,

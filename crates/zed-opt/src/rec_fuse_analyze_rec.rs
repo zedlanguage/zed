@@ -136,7 +136,7 @@ fn find_cons_tail_node(
         let lp = g_fwds.iter().position(|&v| v == breg.params[0])?;
         module.regions.as_slice()[rec_br.index()].params[lp]
     };
-    let (_, _, tl_node, tl_val) =
+    let (_, tl_node, tl_val) =
         extract_cons_unpack(module, &idx.region_orders, rec_br, xs_fwd, call_node)?;
     (module.node_inputs(call_node).and_then(|ins| ins.first()) == Some(&tl_val)).then_some(tl_node)
 }
@@ -227,7 +227,7 @@ pub(crate) fn detect_fold_consumer(
         return None;
     };
     let brs = module.gamma_branches(branches).unwrap_or(&[]);
-    if reg.params.len() != 2
+    if reg.params.len() < 2
         || reg.results.len() != 1
         || region_has_meta(module, idx, body)
         || raw_eff == OptEffect::Impure
@@ -259,11 +259,14 @@ pub(crate) fn detect_fold_consumer(
             raw_eff,
         ) {
             if raw_eff == OptEffect::MayFailPure {
-                let ex: &[NodeId] = match opt_nil {
-                    Some((nc, _)) => &[nc, info.hd_node, info.tl_node],
-                    None => &[info.hd_node, info.tl_node],
-                };
-                info.effect = region_effect(module, &idx.func_impure, body, Some(fid), ex);
+                let mut ex = vec![info.tl_node];
+                if let Some(hn) = info.hd_node {
+                    ex.push(hn);
+                }
+                if let Some((nc, _)) = opt_nil {
+                    ex.push(nc);
+                }
+                info.effect = region_effect(module, &idx.func_impure, body, Some(fid), &ex);
             }
             return Some(info);
         }
@@ -293,28 +296,32 @@ fn match_fold_branches(
         &module.regions.as_slice()[base_br.index()],
         &module.regions.as_slice()[rec_br.index()],
     );
-    let (xs_fwd, base_acc_param, rec_acc_param) = resolve_opt_fold_gamma(
-        module,
-        &idx.use_counts,
-        reg,
-        gamma_node,
-        base_reg,
-        rec_reg,
-        list_slot,
-    )?;
+    let (xs_fwd, base_acc_param, rec_acc_param, base_extra_params, rec_extra_params, captured) =
+        resolve_opt_fold_gamma(
+            module,
+            &idx.use_counts,
+            reg,
+            gamma_node,
+            base_reg,
+            rec_reg,
+            list_slot,
+        )?;
     let &tail_call = topo_nodes(&idx.region_orders, rec_br).last()?;
-    let (hd_node, hd_val, tl_node, tl_val) =
+    let (hd, tl_node, tl_val) =
         extract_cons_unpack(module, &idx.region_orders, rec_br, xs_fwd, tail_call)?;
+    let want_xs_uses = u32::from(captured) + 1 + u32::from(hd.is_some());
     let tc_ins = module.node_inputs(tail_call).unwrap_or(&[]);
-    let ok = !region_has_self(module, fid, base_br)
+    let ok = idx.use_counts[xs_fwd.index()] == want_xs_uses
+        && !region_has_self(module, fid, base_br)
         && base_reg.results.len() == 1
         && matches!(
             module.nodes.as_slice()[tail_call.index()].kind,
             NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
         )
         && module.node_outputs(tail_call) == Some(&[rec_reg.results[0]])
-        && tc_ins.len() == 2
+        && tc_ins.len() == reg.params.len()
         && tc_ins[list_slot] == tl_val
+        && &tc_ins[2..] == rec_extra_params.as_slice()
         && idx.use_counts[tl_val.index()] == 1;
     ok.then_some(OptFoldFunc {
         body,
@@ -325,14 +332,20 @@ fn match_fold_branches(
         nil_tag,
         base_acc_param,
         rec_acc_param,
-        hd_node,
-        hd_val,
+        base_extra_params,
+        rec_extra_params,
+        hd_node: hd.map(|(n, _)| n),
+        hd_val: hd.map(|(_, v)| v),
         tl_node,
         tail_call,
         effect,
     })
 }
 
+#[expect(
+    clippy::type_complexity,
+    reason = "returns cons scrutinee, base/rec acc params, base/rec extra params, and capture flag"
+)]
 fn resolve_opt_fold_gamma(
     module: &ZirModule,
     use_counts: &[u32],
@@ -341,24 +354,41 @@ fn resolve_opt_fold_gamma(
     base_reg: &zed_zir::Region,
     rec_reg: &zed_zir::Region,
     list_slot: usize,
-) -> Option<(ValueId, ValueId, ValueId)> {
+) -> Option<(ValueId, ValueId, ValueId, Vec<ValueId>, Vec<ValueId>, bool)> {
     let acc_slot = 1 - list_slot;
     let (xs_p, acc_p) = (reg.params[list_slot], reg.params[acc_slot]);
     let g_fwds = &module.node_inputs(gamma_node).unwrap_or(&[])[1..];
     if g_fwds.is_empty() {
-        let ok = base_reg.params.is_empty()
-            && rec_reg.params.is_empty()
-            && use_counts[xs_p.index()] == 3;
-        return ok.then_some((xs_p, acc_p, acc_p));
+        let ok = base_reg.params.is_empty() && rec_reg.params.is_empty();
+        let ex = reg.params[2..].to_vec();
+        return ok.then(|| (xs_p, acc_p, acc_p, ex.clone(), ex, true));
     }
-    if g_fwds.len() != 2 || use_counts[xs_p.index()] != 2 || use_counts[acc_p.index()] != 1 {
+    if g_fwds.len() != reg.params.len()
+        || use_counts[xs_p.index()] != 2
+        || use_counts[acc_p.index()] != 1
+        || reg.params[2..].iter().any(|&p| use_counts[p.index()] != 1)
+    {
         return None;
     }
     let lp = g_fwds.iter().position(|&v| v == xs_p)?;
     let ap = g_fwds.iter().position(|&v| v == acc_p)?;
-    let ok =
-        use_counts[base_reg.params[lp].index()] == 0 && use_counts[rec_reg.params[lp].index()] == 2;
-    ok.then_some((rec_reg.params[lp], base_reg.params[ap], rec_reg.params[ap]))
+    if use_counts[base_reg.params[lp].index()] != 0 {
+        return None;
+    }
+    let (mut bex, mut rex) = (Vec::with_capacity(reg.params.len() - 2), Vec::new());
+    for &ep in &reg.params[2..] {
+        let pos = g_fwds.iter().position(|&v| v == ep)?;
+        bex.push(base_reg.params[pos]);
+        rex.push(rec_reg.params[pos]);
+    }
+    Some((
+        rec_reg.params[lp],
+        base_reg.params[ap],
+        rec_reg.params[ap],
+        bex,
+        rex,
+        false,
+    ))
 }
 
 pub(crate) fn detect_trmc_stage2(
@@ -372,27 +402,28 @@ pub(crate) fn detect_trmc_stage2(
     if !nil_dispatch_body_ok(module, &idx.use_counts, trmc.body, pred_node, opt_nil) {
         return None;
     }
-    let (base_reg, rec_reg) = (
-        &module.regions.as_slice()[trmc.base_br.index()],
-        &module.regions.as_slice()[trmc.rec_br.index()],
-    );
-    let (xs_fwd, base_extra_params, rec_extra_params, tail_extras) = resolve_opt_stage2_gamma(
-        module,
-        &idx.use_counts,
-        body_reg,
-        trmc.gamma_node,
-        base_reg,
-        rec_reg,
-    )?;
-    let (hd_node, hd_val, tl_node, tl_val) = extract_cons_unpack(
+    let regs = module.regions.as_slice();
+    let (base_reg, rec_reg) = (&regs[trmc.base_br.index()], &regs[trmc.rec_br.index()]);
+    let (xs_fwd, base_extra_params, rec_extra_params, tail_extras, captured) =
+        resolve_opt_stage2_gamma(
+            module,
+            &idx.use_counts,
+            body_reg,
+            trmc.gamma_node,
+            base_reg,
+            rec_reg,
+        )?;
+    let (hd, tl_node, tl_val) = extract_cons_unpack(
         module,
         &idx.region_orders,
         trmc.rec_br,
         xs_fwd,
         trmc.call_node,
     )?;
+    let want_xs_uses = u32::from(captured) + 1 + u32::from(hd.is_some());
     let call_ins = module.node_inputs(trmc.call_node).unwrap_or(&[]);
-    let ok = nil_tag == trmc.nil_tag
+    let ok = idx.use_counts[xs_fwd.index()] == want_xs_uses
+        && nil_tag == trmc.nil_tag
         && usize::from(is_eq) == trmc.base_bi
         && call_ins.len() == body_reg.params.len()
         && call_ins[0] == tl_val
@@ -402,22 +433,24 @@ pub(crate) fn detect_trmc_stage2(
         let mut trmc = trmc;
         if trmc.effect == OptEffect::MayFailPure {
             let base_nil = module.regions.as_slice()[trmc.base_br.index()].nodes[0];
-            let mut ex = vec![base_nil, hd_node, tl_node];
-            if let Some((nc, _)) = opt_nil {
-                ex.push(nc);
-            }
-            let fid = module
-                .funcs
-                .iter_enumerated()
-                .find_map(|(f, fd)| (fd.body == trmc.body).then_some(f));
-            trmc.effect = region_effect(module, &idx.func_impure, trmc.body, fid, &ex);
+            let mut ex = vec![base_nil, tl_node];
+            ex.extend(hd.map(|(n, _)| n));
+            ex.extend(opt_nil.map(|(n, _)| n));
+            let sf = match module.nodes.as_slice()[trmc.call_node.index()].kind {
+                NodeKind::Apply {
+                    target: ApplyTarget::Direct(f),
+                    ..
+                } => Some(f),
+                _ => None,
+            };
+            trmc.effect = region_effect(module, &idx.func_impure, trmc.body, sf, &ex);
         }
         OptTrmcStage2 {
             trmc,
             base_extra_params,
             rec_extra_params,
-            hd_node,
-            hd_val,
+            hd_node: hd.map(|(n, _)| n),
+            hd_val: hd.map(|(_, v)| v),
             tl_node,
         }
     })
@@ -425,7 +458,7 @@ pub(crate) fn detect_trmc_stage2(
 
 #[expect(
     clippy::type_complexity,
-    reason = "returns cons scrutinee, base/rec extra params, and expected tail args"
+    reason = "returns cons scrutinee, base/rec extra params, expected tail args, and capture flag"
 )]
 fn resolve_opt_stage2_gamma<'a>(
     module: &ZirModule,
@@ -434,19 +467,18 @@ fn resolve_opt_stage2_gamma<'a>(
     gamma_node: NodeId,
     base_reg: &'a zed_zir::Region,
     rec_reg: &'a zed_zir::Region,
-) -> Option<(ValueId, Vec<ValueId>, Vec<ValueId>, &'a [ValueId])> {
+) -> Option<(ValueId, Vec<ValueId>, Vec<ValueId>, &'a [ValueId], bool)> {
     let g_fwds = &module.node_inputs(gamma_node).unwrap_or(&[])[1..];
     let xs_p = body_reg.params[0];
     if g_fwds.is_empty() {
-        let ok = base_reg.params.is_empty()
-            && rec_reg.params.is_empty()
-            && use_counts[xs_p.index()] == 3;
+        let ok = base_reg.params.is_empty() && rec_reg.params.is_empty();
         return ok.then(|| {
             (
                 xs_p,
                 body_reg.params[1..].to_vec(),
                 body_reg.params[1..].to_vec(),
                 &body_reg.params[1..],
+                true,
             )
         });
     }
@@ -455,14 +487,14 @@ fn resolve_opt_stage2_gamma<'a>(
         && body_reg.params[1..]
             .iter()
             .all(|&p| use_counts[p.index()] == 1)
-        && use_counts[base_reg.params[0].index()] == 0
-        && use_counts[rec_reg.params[0].index()] == 2;
+        && use_counts[base_reg.params[0].index()] == 0;
     ok.then(|| {
         (
             rec_reg.params[0],
             base_reg.params[1..].to_vec(),
             rec_reg.params[1..].to_vec(),
             &rec_reg.params[1..],
+            false,
         )
     })
 }

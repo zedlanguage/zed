@@ -21,6 +21,8 @@ mod tests_builders;
 #[cfg(test)]
 mod tests_edges;
 #[cfg(test)]
+mod tests_else_sc;
+#[cfg(test)]
 mod tests_guards;
 
 use zed_ds::Id;

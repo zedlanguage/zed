@@ -7,7 +7,8 @@
 //!   straight-line chain links directly into `m_0`'s `Theta` body with zero `state_id`
 //!   dispatch and zero extra loop-carried slots.
 //! - **General Mutual-SCC Path**: fuses `{m_0..m_{k-1}}` into ONE `Theta` with
-//!   type-matched shared parameter slots + `Gamma` state dispatch and `cont_flag`.
+//!   edge-coalesced typed shared parameter slots (`<= 32`), `Gamma`/`ElseHandle`
+//!   tail exits, and `Gamma` state dispatch + `cont_flag`.
 //!
 //! Emits a self-contained [`ContifySccCert`] verified independently by
 //! [`zed_verify::verify_contify_scc_cert`].
@@ -26,6 +27,9 @@ use crate::contify_scc_lower::lower_contify_sccs;
 
 /// Default upper bound on combined ZIR nodes per contified SCC (protects `< 1 MB` ELF budget).
 pub const DEFAULT_MAX_SCC_NODES: usize = 2048;
+
+/// Maximum shared parameter slots carried by a single contified `Theta` loop.
+pub const DEFAULT_MAX_SCC_SLOTS: usize = 32;
 
 /// Configuration for [`contify_scc_module`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,3 +177,10 @@ pub fn contify_scc_module(
 #[cfg(test)]
 #[path = "contify_scc_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "contify_scc_cov_extra_tests.rs"]
+mod cov_extra_tests;
+#[cfg(test)]
+#[path = "contify_scc_tail_spill_tests.rs"]
+mod tail_spill_tests;

@@ -15,9 +15,12 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashSet;
 use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
-use super::clone::const_i64_of;
+use crate::inline_small_clone::push_child_regions;
+
+use super::clone::{collect_subtree_regions, const_i64_of};
 use super::role_scan::value_in_keypaths;
 
 /// Maximum AST/region nesting depth when checking induction steps and affine keys.
@@ -300,21 +303,26 @@ pub(super) fn mid_escapes_region(
     {
         return true;
     }
+    let sub_regs: FastHashSet<RegionId> =
+        collect_subtree_regions(module, rid).into_iter().collect();
+    let lambda_regs = collect_lambda_subregions(module, &sub_regs);
     for &orid in all_regions {
         if orid == rid {
             continue;
         }
-        let Some(oreg) = module.regions.get(orid) else {
-            continue;
-        };
+        let oreg = &module.regions.as_slice()[orid.0 as usize];
         if oreg.results.contains(&mid) {
             return true;
         }
+        let in_safe_sub = sub_regs.contains(&orid) && !lambda_regs.contains(&orid);
         for &on in &oreg.nodes {
-            if !matches!(module.nodes.get(on).map(|x| x.kind), Some(NodeKind::Return))
-                && module.node_inputs(on).unwrap_or(&[]).contains(&mid)
-                && !is_else_body_region(module, rid, orid)
+            let kind = module.nodes.as_slice()[on.0 as usize].kind;
+            if matches!(kind, NodeKind::Return)
+                || !module.node_inputs(on).unwrap_or(&[]).contains(&mid)
             {
+                continue;
+            }
+            if !in_safe_sub || !is_safe_nested_coll_use(kind) {
                 return true;
             }
         }
@@ -322,19 +330,45 @@ pub(super) fn mid_escapes_region(
     false
 }
 
-fn is_else_body_region(module: &ZirModule, parent_rid: RegionId, sub_rid: RegionId) -> bool {
-    module.regions.get(parent_rid).is_some_and(|reg| {
-        reg.nodes.iter().any(|&n| {
-            matches!(
-                module.nodes.get(n).map(|x| x.kind),
-                Some(NodeKind::ElseHandle { body, .. }) if body == sub_rid
+fn is_safe_nested_coll_use(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Theta { .. }
+            | NodeKind::Gamma { .. }
+            | NodeKind::Prim(
+                PrimOp::ArrayGet
+                    | PrimOp::ArrayLen
+                    | PrimOp::MapGet
+                    | PrimOp::MapValues
+                    | PrimOp::MapKeys
+                    | PrimOp::SeqOrderedValues
+                    | PrimOp::MapContains
+                    | PrimOp::SetContains
+                    | PrimOp::MapLen
+                    | PrimOp::SetLen
+                    | PrimOp::ParFold
             )
-        })
-    })
+    )
 }
 
-/// Lists direct consumer nodes of `mid` inside `rid` (including `ElseHandle`
-/// nodes whose body references `mid`).
+fn collect_lambda_subregions(
+    module: &ZirModule,
+    sub_regs: &FastHashSet<RegionId>,
+) -> FastHashSet<RegionId> {
+    let mut out = FastHashSet::default();
+    for &rid in sub_regs {
+        let reg = &module.regions.as_slice()[rid.0 as usize];
+        for &nid in &reg.nodes {
+            if let Some(NodeKind::Lambda { body, .. }) = module.nodes.get(nid).map(|n| n.kind) {
+                out.extend(collect_subtree_regions(module, body));
+            }
+        }
+    }
+    out
+}
+
+/// Lists direct consumer nodes of `mid` inside `rid` (including `ElseHandle`,
+/// `Gamma`, and `Theta` nodes whose descendant regions lexically capture `mid`).
 pub(super) fn collect_direct_uses_in_region(
     module: &ZirModule,
     rid: RegionId,
@@ -347,22 +381,36 @@ pub(super) fn collect_direct_uses_in_region(
         if matches!(kind, NodeKind::Return) {
             continue;
         }
-        let direct = module.node_inputs(nid).unwrap_or(&[]).contains(&mid);
-        let in_else =
-            matches!(kind, NodeKind::ElseHandle { body, .. } if region_uses_val(module, body, mid));
-        if direct || in_else {
+        if node_subtree_uses_val(module, nid, mid) {
             out.push(nid);
         }
     }
     Some(out)
 }
 
-fn region_uses_val(module: &ZirModule, rid: RegionId, target: ValueId) -> bool {
-    module.regions.get(rid).is_some_and(|r| {
-        r.nodes
-            .iter()
-            .any(|&n| module.node_inputs(n).unwrap_or(&[]).contains(&target))
-    })
+fn node_subtree_uses_val(module: &ZirModule, nid: NodeId, target: ValueId) -> bool {
+    if module.node_inputs(nid).unwrap_or(&[]).contains(&target) {
+        return true;
+    }
+    let node = &module.nodes.as_slice()[nid.0 as usize];
+    let mut work = Vec::new();
+    push_child_regions(module, node.kind, &mut work);
+    while let Some(crid) = work.pop() {
+        let creg = &module.regions.as_slice()[crid.0 as usize];
+        if creg.results.contains(&target) {
+            return true;
+        }
+        for &cn in &creg.nodes {
+            let cnode = &module.nodes.as_slice()[cn.0 as usize];
+            if !matches!(cnode.kind, NodeKind::Return)
+                && module.node_inputs(cn).unwrap_or(&[]).contains(&target)
+            {
+                return true;
+            }
+            push_child_regions(module, cnode.kind, &mut work);
+        }
+    }
+    false
 }
 
 /// Returns `true` when `val` is defined strictly before `before_node` in `rid`
@@ -382,9 +430,7 @@ pub(super) fn value_available_before(
     match vdata.origin {
         ValueOrigin::RegionParam { .. } => true,
         ValueOrigin::NodeOutput { node, .. } => {
-            let Some(reg) = module.regions.get(rid) else {
-                return false;
-            };
+            let reg = &module.regions.as_slice()[rid.0 as usize];
             let p_val = reg.nodes.iter().position(|&n| n == node);
             let p_lim = reg.nodes.iter().position(|&n| n == before_node);
             matches!((p_val, p_lim), (Some(a), Some(b)) if a < b)

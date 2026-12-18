@@ -180,11 +180,58 @@ struct LevelTallies {
     secret_count: usize,
 }
 
-fn resolve_node_device(
+/// Checks whether forking `prelim`'s nontrivial CPU tasks across `lanes` beats
+/// sequential execution after accounting for fork/join barrier overhead and
+/// cross-worker payload transfer latency.
+fn is_cpu_level_fork_profitable(
+    prelim: &[(usize, Option<FixedAssign>)],
+    metrics: &NodeMetrics,
+    profile: &PlacementProfile,
+    cpu_nontrivial: usize,
+) -> bool {
+    if cpu_nontrivial < 2 || profile.cpu_workers <= 1 {
+        return false;
+    }
+    let lanes = profile
+        .cpu_workers
+        .min(u32::try_from(cpu_nontrivial).unwrap_or(u32::MAX));
+    let mut sim: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::with_capacity(lanes as usize);
+    for lane in 0..lanes {
+        sim.push(Reverse((0u64, lane)));
+    }
+    let mut serial_work = 0u64;
+    let mut par_makespan = 0u64;
+    for &(idx, ref fixed) in prelim {
+        if fixed.is_some() {
+            continue;
+        }
+        let w = metrics.work_us[idx];
+        serial_work = serial_work.saturating_add(w);
+        let Reverse((ready, lane)) = sim.pop().unwrap_or(Reverse((0, 0)));
+        let comm = if lane == 0 {
+            0
+        } else {
+            (metrics.transfer_bytes[idx] / 16_384).min(16)
+        };
+        let finish = ready.saturating_add(w).saturating_add(comm);
+        sim.push(Reverse((finish, lane)));
+        par_makespan = par_makespan.max(finish);
+    }
+    let fork_sync = profile.tau_fork_us / 2;
+    par_makespan.saturating_add(fork_sync) < serial_work
+}
+
+struct NodeDispatch {
     edge_rank: DdgEdgeRank,
     work_us: u64,
-    fixed: Option<FixedAssign>,
+    is_vectorizable: bool,
+    demoted_overhead: bool,
     use_cpu_parallel: bool,
+}
+
+fn resolve_node_device(
+    d: NodeDispatch,
+    fixed: Option<FixedAssign>,
     heap: &mut BinaryHeap<Reverse<(u64, u32)>>,
     tallies: &mut LevelTallies,
 ) -> (DeviceAssignment, ExecStrategy, PlacementReason) {
@@ -200,13 +247,13 @@ fn resolve_node_device(
         }
         return (dev, strat, rsn);
     }
-    if use_cpu_parallel {
+    if d.use_cpu_parallel {
         let Reverse((ready, lane)) = heap.pop().unwrap_or(Reverse((0, 0)));
-        let finish = ready.saturating_add(work_us);
+        let finish = ready.saturating_add(d.work_us);
         heap.push(Reverse((finish, lane)));
         tallies.par_end = tallies.par_end.max(finish);
         tallies.cpu_par_count += 1;
-        let strat = match edge_rank {
+        let strat = match d.edge_rank {
             DdgEdgeRank::Tier1Static => ExecStrategy::StaticHeftList,
             DdgEdgeRank::Tier2DisjointWrite { .. } => ExecStrategy::KeypathPartition,
             _ => ExecStrategy::HeartbeatWorkStealing,
@@ -217,12 +264,18 @@ fn resolve_node_device(
             PlacementReason::AntichainHeftParallel,
         );
     }
-    tallies.serial_end = tallies.serial_end.saturating_add(work_us);
-    (
-        DeviceAssignment::CpuSerial,
-        ExecStrategy::SerialInline,
-        PlacementReason::SingleTaskLevelSerial,
-    )
+    tallies.serial_end = tallies.serial_end.saturating_add(d.work_us);
+    let strat = if d.is_vectorizable {
+        ExecStrategy::CanonicalTreeSimd
+    } else {
+        ExecStrategy::SerialInline
+    };
+    let reason = if d.demoted_overhead {
+        PlacementReason::BelowForkQuantumInline
+    } else {
+        PlacementReason::SingleTaskLevelSerial
+    };
+    (DeviceAssignment::CpuSerial, strat, reason)
 }
 
 fn schedule_antichain_level(
@@ -249,7 +302,8 @@ fn schedule_antichain_level(
         }
         prelim.push((idx, fixed));
     }
-    let use_cpu_parallel = cpu_nontrivial >= 2;
+    let use_cpu_parallel = is_cpu_level_fork_profitable(&prelim, metrics, profile, cpu_nontrivial);
+    let demoted_overhead = cpu_nontrivial >= 2 && !use_cpu_parallel;
     let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::new();
     if use_cpu_parallel {
         let lanes = profile
@@ -266,14 +320,14 @@ fn schedule_antichain_level(
         let w = metrics.work_us[idx];
         tallies.total_work = tallies.total_work.saturating_add(w);
         tallies.max_work = tallies.max_work.max(w);
-        let (device, strategy, reason) = resolve_node_device(
-            r.edge_rank,
-            w,
-            fixed,
+        let disp = NodeDispatch {
+            edge_rank: r.edge_rank,
+            work_us: w,
+            is_vectorizable: sets.vectorizable.contains(&r.value),
+            demoted_overhead,
             use_cpu_parallel,
-            &mut heap,
-            &mut tallies,
-        );
+        };
+        let (device, strategy, reason) = resolve_node_device(disp, fixed, &mut heap, &mut tallies);
         placements.push(NodePlacement {
             value: r.value,
             level,

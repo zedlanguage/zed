@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
+use zed_hash::FastHashMap;
 use zed_intern::Interner;
 
 use crate::error::ZirError;
@@ -13,7 +14,7 @@ use crate::ir::{
 };
 
 use super::meta::{remap_dag_schedules, remap_metadata_and_plans};
-use super::tables::RemapTables;
+use super::tables::{ConstValRef, RemapTables};
 use super::{Reachability, TreeShakeStats};
 
 /// Rebuilds a strictly compact [`ZirModule`] containing only entities marked
@@ -80,7 +81,9 @@ fn rebuild_regions(
         }
         let mut nodes = Vec::with_capacity(reg.nodes.len());
         for &nid in &reg.nodes {
-            nodes.push(maps.live_node(nid));
+            if let Some(new_nid) = maps.nodes.get(nid.index()).copied().flatten() {
+                nodes.push(new_nid);
+            }
         }
         let mut results = Vec::with_capacity(reg.results.len());
         for &vid in &reg.results {
@@ -96,12 +99,50 @@ fn rebuild_regions(
     Ok(())
 }
 
+struct ConstDedup<'a> {
+    by_cid: Vec<Option<ConstId>>,
+    by_val: FastHashMap<ConstValRef<'a>, ConstId>,
+}
+
+impl<'a> ConstDedup<'a> {
+    fn new(const_count: usize) -> Self {
+        Self {
+            by_cid: vec![None; const_count],
+            by_val: FastHashMap::default(),
+        }
+    }
+
+    fn remap_or_insert(
+        &mut self,
+        module: &'a ZirModule,
+        cid: ConstId,
+        shaken: &mut ZirModule,
+    ) -> Result<ConstId, ZirError> {
+        let val = module.consts.get(cid).ok_or(ZirError::ConstOutOfBounds {
+            constant: cid,
+            count: module.consts.len(),
+        })?;
+        if let Some(existing) = self.by_cid[cid.index()] {
+            return Ok(existing);
+        }
+        if let Some(&dedup_cid) = self.by_val.get(&ConstValRef(val)) {
+            self.by_cid[cid.index()] = Some(dedup_cid);
+            return Ok(dedup_cid);
+        }
+        let new_cid = ConstId(u32::try_from(shaken.consts.len()).unwrap_or(u32::MAX));
+        let _ = shaken.consts.try_push(val.clone());
+        self.by_cid[cid.index()] = Some(new_cid);
+        self.by_val.insert(ConstValRef(val), new_cid);
+        Ok(new_cid)
+    }
+}
+
 fn rebuild_nodes(
     module: &ZirModule,
     maps: &RemapTables,
     shaken: &mut ZirModule,
 ) -> Result<(), ZirError> {
-    let mut const_remap: Vec<Option<ConstId>> = vec![None; module.consts.len()];
+    let mut const_dedup = ConstDedup::new(module.consts.len());
     for (nid, node) in module.nodes.iter_enumerated() {
         if maps.nodes[nid.index()].is_none() {
             continue;
@@ -109,7 +150,7 @@ fn rebuild_nodes(
         let region = maps.remap_region(node.region)?;
         let inputs = copy_value_span(module, node.inputs, maps, &mut shaken.value_pool)?;
         let outputs = copy_value_span(module, node.outputs, maps, &mut shaken.value_pool)?;
-        let kind = remap_node_kind(module, node.kind, maps, &mut const_remap, shaken)?;
+        let kind = remap_node_kind(module, node.kind, maps, &mut const_dedup, shaken)?;
         let _ = shaken.nodes.try_push(Node {
             region,
             kind,
@@ -121,20 +162,17 @@ fn rebuild_nodes(
     Ok(())
 }
 
-fn remap_node_kind(
-    module: &ZirModule,
+fn remap_node_kind<'a>(
+    module: &'a ZirModule,
     kind: NodeKind,
     maps: &RemapTables,
-    const_remap: &mut [Option<ConstId>],
+    const_dedup: &mut ConstDedup<'a>,
     shaken: &mut ZirModule,
 ) -> Result<NodeKind, ZirError> {
     match kind {
-        NodeKind::Const(cid) => Ok(NodeKind::Const(remap_or_insert_const(
-            module,
-            cid,
-            const_remap,
-            shaken,
-        )?)),
+        NodeKind::Const(cid) => Ok(NodeKind::Const(
+            const_dedup.remap_or_insert(module, cid, shaken)?,
+        )),
         NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
         } => Ok(NodeKind::Apply {
@@ -251,25 +289,6 @@ fn remap_else_handle(
         arms: IdSpan::new(start, len),
         default_arm: new_default,
     }
-}
-
-fn remap_or_insert_const(
-    module: &ZirModule,
-    cid: ConstId,
-    const_remap: &mut [Option<ConstId>],
-    shaken: &mut ZirModule,
-) -> Result<ConstId, ZirError> {
-    let val = module.consts.get(cid).ok_or(ZirError::ConstOutOfBounds {
-        constant: cid,
-        count: module.consts.len(),
-    })?;
-    if let Some(existing) = const_remap[cid.index()] {
-        return Ok(existing);
-    }
-    let new_cid = ConstId(u32::try_from(shaken.consts.len()).unwrap_or(u32::MAX));
-    let _ = shaken.consts.try_push(val.clone());
-    const_remap[cid.index()] = Some(new_cid);
-    Ok(new_cid)
 }
 
 fn copy_value_span(

@@ -280,7 +280,7 @@ fn check_node_fuse_safe(
     }
 }
 
-fn apply_is_fuse_safe(
+pub(crate) fn apply_is_fuse_safe(
     module: &ZirModule,
     idx: &VerifyIndex,
     nid: NodeId,
@@ -294,7 +294,7 @@ fn apply_is_fuse_safe(
         ApplyTarget::Indirect => node_ins(module, nid)
             .first()
             .copied()
-            .and_then(|callee| lambda_body_of(module, idx, callee))
+            .and_then(|callee| super::analyze_high::callee_lambda_body_of(module, idx, callee))
             .is_some_and(|body| region_cannot_fail(module, idx, body)),
     }
 }

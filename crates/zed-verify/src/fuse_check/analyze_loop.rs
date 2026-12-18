@@ -149,6 +149,18 @@ pub(crate) fn match_source_read(
         }
     }
     let (elem_get_nid, elem_val) = found?;
+    if !is_range
+        && idx.use_count(src) == 2
+        && let Some(seq_nid) = idx.producer(src)
+        && matches!(
+            module.nodes.get(seq_nid).map(|n| n.kind),
+            Some(NodeKind::Prim(PrimOp::SeqOrderedValues))
+        )
+        && let &[inner_src] = node_ins(module, seq_nid)
+        && value_is_loop_invariant(module, idx, body, inner_src)
+    {
+        return Some((inner_src, elem_get_nid, elem_val, false, 1));
+    }
     Some((src, elem_get_nid, elem_val, is_range, 2))
 }
 

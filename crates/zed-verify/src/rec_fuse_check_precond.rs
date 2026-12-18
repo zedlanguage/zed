@@ -35,11 +35,8 @@ pub(crate) struct PrecondCtx<'a> {
 /// Observable effect classification of an RVSDG region subtree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum EffectKind {
-    /// Guaranteed total and side-effect-free (cannot diverge, emit failure atoms, or do I/O).
     TotalPure,
-    /// Pure value-domain computation that may emit failure atoms or diverge (e.g. `Div`, `Theta`).
     MayFailPure,
-    /// Impure, state-bearing, early-returning, or opaque indirect-call computation.
     Impure,
 }
 
@@ -59,7 +56,7 @@ pub(crate) struct TrmcListFuncInfo {
 }
 
 /// Verified structure of a tail-recursive list-folding consumer function.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct FoldConsumerInfo {
     pub(crate) body: RegionId,
     pub(crate) base_br: RegionId,
@@ -67,8 +64,10 @@ pub(crate) struct FoldConsumerInfo {
     pub(crate) acc_slot: usize,
     pub(crate) base_acc_param: ValueId,
     pub(crate) rec_acc_param: ValueId,
-    pub(crate) hd_node: NodeId,
-    pub(crate) hd_val: ValueId,
+    pub(crate) base_extra_params: Vec<ValueId>,
+    pub(crate) rec_extra_params: Vec<ValueId>,
+    pub(crate) hd_node: Option<NodeId>,
+    pub(crate) hd_val: Option<ValueId>,
     pub(crate) tl_node: NodeId,
     pub(crate) tail_call: NodeId,
     pub(crate) effect: EffectKind,
@@ -80,13 +79,13 @@ pub(crate) struct TrmcStage2Info {
     pub(crate) trmc: TrmcListFuncInfo,
     pub(crate) base_extra_params: Vec<ValueId>,
     pub(crate) rec_extra_params: Vec<ValueId>,
-    pub(crate) hd_node: NodeId,
-    pub(crate) hd_val: ValueId,
+    pub(crate) hd_node: Option<NodeId>,
+    pub(crate) hd_val: Option<ValueId>,
     pub(crate) tl_node: NodeId,
 }
 
 /// Verified plan for replaying [`super::RecFuseKind::RecDeforest`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct DeforestPlan {
     pub(crate) caller_func: FuncId,
     pub(crate) caller_region: RegionId,
@@ -289,6 +288,11 @@ fn keys_uniform_orderable(module: &ZirModule, ins: &[ValueId], step: usize) -> b
 fn classify_prim_effect(module: &ZirModule, nid: NodeId, op: PrimOp) -> EffectKind {
     let ins = module.node_inputs(nid).unwrap_or(&[]);
     let ty = |i: usize| ins.get(i).and_then(|&v| module.edge_fact(v)).map(|f| &f.ty);
+    let is_num = |t: &ZirType| matches!(t, ZirType::Int | ZirType::F32 | ZirType::F64);
+    let is_ord = |t: &ZirType| is_num(t) || matches!(t, ZirType::Str);
+    let is_eq = |t: &ZirType| is_ord(t) || matches!(t, ZirType::Bool | ZirType::Unit);
+    let same =
+        |p: &dyn Fn(&ZirType) -> bool| ins.len() == 2 && ty(0).is_some_and(p) && ty(0) == ty(1);
     let total = match op {
         PrimOp::TupleMake | PrimOp::ArrayMake | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom => true,
         PrimOp::RecordMake => {
@@ -297,23 +301,15 @@ fn classify_prim_effect(module: &ZirModule, nid: NodeId, op: PrimOp) -> EffectKi
         }
         PrimOp::MapMake => ins.len().is_multiple_of(2) && keys_uniform_orderable(module, ins, 2),
         PrimOp::SetMake => keys_uniform_orderable(module, ins, 1),
-        PrimOp::Add | PrimOp::Sub | PrimOp::Mul => {
-            ins.len() == 2
-                && matches!(ty(0), Some(t @ (ZirType::Int | ZirType::F32 | ZirType::F64)) if ty(1) == Some(t))
-        }
-        PrimOp::Neg | PrimOp::Abs => {
-            ins.len() == 1 && matches!(ty(0), Some(ZirType::Int | ZirType::F32 | ZirType::F64))
-        }
+        PrimOp::Add | PrimOp::Sub | PrimOp::Mul => same(&is_num),
+        PrimOp::Neg | PrimOp::Abs => ins.len() == 1 && ty(0).is_some_and(is_num),
         PrimOp::Eq | PrimOp::Ne => {
             ins.len() == 2
                 && (val_is_const_or_atom(module, ins[0])
                     || val_is_const_or_atom(module, ins[1])
-                    || matches!(ty(0), Some(t @ (ZirType::Int | ZirType::Bool | ZirType::F32 | ZirType::F64 | ZirType::Str | ZirType::Unit)) if ty(1) == Some(t)))
+                    || same(&is_eq))
         }
-        PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
-            ins.len() == 2
-                && matches!(ty(0), Some(t @ (ZirType::Int | ZirType::F32 | ZirType::F64 | ZirType::Str)) if ty(1) == Some(t))
-        }
+        PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => same(&is_ord),
         PrimOp::And | PrimOp::Or | PrimOp::Xor => {
             ins.len() == 2 && matches!((ty(0), ty(1)), (Some(ZirType::Bool), Some(ZirType::Bool)))
         }

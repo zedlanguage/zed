@@ -1,18 +1,25 @@
-//! Deterministic-chain cycle detection and typed shared-slot allocation for `contify_scc`.
+//! Deterministic-chain cycle detection, edge-coalesced typed shared-slot allocation,
+//! and stateful-thread result slot mapping for `contify_scc`.
 
-use zed_ds::Id;
-use zed_hash::FastHashSet;
+#![forbid(unsafe_code)]
+
+use zed_ds::{DenseMap, Id};
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
-use zed_zir::{DomainSummary, EdgeFact, FuncId, IntInterval, ValueRepr, ZirModule, ZirType};
+use zed_zir::{
+    ApplyTarget, DomainSummary, EdgeFact, FuncId, IntInterval, NodeKind, RegionId, ValueId,
+    ValueRepr, ZirModule, ZirType,
+};
 
-use crate::contify_scc_analyze::FuncTailInfo;
+use crate::contify_scc::DEFAULT_MAX_SCC_SLOTS;
+use crate::contify_scc_analyze::{FuncTailInfo, find_strict_tail_node};
 
 pub(crate) fn detect_deterministic_chain(
     infos: &[FuncTailInfo],
     members: &[FuncId],
     member_set: &FastHashSet<FuncId>,
 ) -> Option<Vec<FuncId>> {
-    // Identify unconditional link functions: no tail gamma, no base return, exactly 1 tail callee in SCC.
+    // Identify unconditional link functions: no tail gamma/else, no base return, 1 intra tail call.
     let mut next_of: Vec<Option<FuncId>> = Vec::with_capacity(members.len());
     let mut header_idx: Option<usize> = None;
     for (idx, &fid) in members.iter().enumerate() {
@@ -35,8 +42,6 @@ pub(crate) fn detect_deterministic_chain(
     let h_idx = header_idx?;
     let header = members[h_idx];
     let h_info = &infos[header.index()];
-    // Header must have at least one base return and all intra-SCC tail calls must go to
-    // a single next node `first_link` (or `header` itself).
     if !h_info.has_base_return {
         return None;
     }
@@ -105,30 +110,48 @@ pub(crate) fn unify_result_facts(
     Some(unified)
 }
 
+/// Builds edge-coalesced typed shared parameter slots (`<= DEFAULT_MAX_SCC_SLOTS`)
+/// for a `StateMachine` SCC, aligning pass-through parameters along intra-SCC tail
+/// edges into identical slots to eliminate register shuffles and unlock LICM.
 pub(crate) fn build_shared_slots(
     module: &ZirModule,
     members: &[FuncId],
 ) -> Option<(Vec<EdgeFact>, Vec<Vec<usize>>)> {
+    let affinity = collect_param_affinity(module, members);
     let mut slots: Vec<EdgeFact> = Vec::new();
     let mut param_slots: Vec<Vec<usize>> = Vec::with_capacity(members.len());
 
-    for &fid in members {
+    for (m_idx, &fid) in members.iter().enumerate() {
         let reg = module.regions.get(module.funcs.get(fid)?.body)?;
         let mut used = vec![false; slots.len()];
         let mut mapping = Vec::with_capacity(reg.params.len());
-        for &pv in &reg.params {
+        for (p_idx, &pv) in reg.params.iter().enumerate() {
             let fact = clean_slot_fact(module.edge_fact(pv));
             let repr = fact.value_repr();
-            let reuse = slots
-                .iter()
-                .enumerate()
-                .position(|(idx, sf)| !used[idx] && sf.ty == fact.ty && sf.value_repr() == repr);
+            let preferred = find_affinity_slot(
+                &affinity,
+                (m_idx, p_idx),
+                &param_slots,
+                &slots,
+                &used,
+                &fact.ty,
+                repr,
+            );
+            let reuse = preferred.or_else(|| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .position(|(idx, sf)| !used[idx] && sf.ty == fact.ty && sf.value_repr() == repr)
+            });
             if let Some(slot_idx) = reuse {
                 slots[slot_idx] = join_slot_fact(&slots[slot_idx], &fact);
                 used[slot_idx] = true;
                 mapping.push(slot_idx);
             } else {
                 let slot_idx = slots.len();
+                if slot_idx >= DEFAULT_MAX_SCC_SLOTS {
+                    return None;
+                }
                 slots.push(fact);
                 used.push(true);
                 mapping.push(slot_idx);
@@ -137,17 +160,199 @@ pub(crate) fn build_shared_slots(
         param_slots.push(mapping);
     }
 
-    // If a HeapRc slot is unused by at least one member, widen it with Unit so entry
-    // wrappers can pass a Unit sentinel without triggering BoundaryReprMismatch.
     for (s_idx, sf) in slots.iter_mut().enumerate() {
-        if sf.value_repr() == ValueRepr::HeapRc {
-            let used_by_all = param_slots.iter().all(|m| m.contains(&s_idx));
-            if !used_by_all {
-                sf.ty = ZirType::Union(vec![sf.ty.clone(), ZirType::Unit]);
-            }
+        let used_by_all = param_slots.iter().all(|m| m.contains(&s_idx));
+        if matches!(sf.ty, ZirType::State(_)) && !used_by_all {
+            return None;
+        }
+        if sf.value_repr() == ValueRepr::HeapRc && !used_by_all {
+            sf.ty = ZirType::Union(vec![sf.ty.clone(), ZirType::Unit]);
         }
     }
     Some((slots, param_slots))
+}
+
+/// Maps each `ZirType::State(sym)` result in `result_facts` to its unique shared
+/// parameter slot so linear state tokens never require `Const` sentinels or duplicate
+/// `exit_params`. Fails closed (`None`) if any `State` result has no matching slot.
+pub(crate) fn map_result_state_slots(
+    shared_slots: &[EdgeFact],
+    param_slots: &[Vec<usize>],
+    result_facts: &[EdgeFact],
+) -> Option<Vec<Option<usize>>> {
+    let mut claimed = vec![false; shared_slots.len()];
+    let mut out = Vec::with_capacity(result_facts.len());
+    for rf in result_facts {
+        if let ZirType::State(sym) = rf.ty {
+            let slot_idx = shared_slots.iter().enumerate().position(|(idx, sf)| {
+                !claimed[idx]
+                    && sf.ty == ZirType::State(sym)
+                    && param_slots.iter().all(|m| m.contains(&idx))
+            })?;
+            claimed[slot_idx] = true;
+            out.push(Some(slot_idx));
+        } else {
+            out.push(None);
+        }
+    }
+    Some(out)
+}
+
+type AffinityMap = FastHashMap<(usize, usize), Vec<(usize, usize)>>;
+
+fn find_affinity_slot(
+    affinity: &AffinityMap,
+    key: (usize, usize),
+    param_slots: &[Vec<usize>],
+    slots: &[EdgeFact],
+    used: &[bool],
+    ty: &ZirType,
+    repr: ValueRepr,
+) -> Option<usize> {
+    let neighbors = affinity.get(&key)?;
+    for &(other_m, other_p) in neighbors {
+        if other_m >= key.0 {
+            continue;
+        }
+        let Some(&s_idx) = param_slots.get(other_m).and_then(|m| m.get(other_p)) else {
+            continue;
+        };
+        if s_idx < used.len()
+            && !used[s_idx]
+            && slots[s_idx].ty == *ty
+            && slots[s_idx].value_repr() == repr
+        {
+            return Some(s_idx);
+        }
+    }
+    None
+}
+
+fn collect_param_affinity(module: &ZirModule, members: &[FuncId]) -> AffinityMap {
+    let mut member_idx: FastHashMap<FuncId, usize> = FastHashMap::default();
+    for (idx, &fid) in members.iter().enumerate() {
+        member_idx.insert(fid, idx);
+    }
+    let mut affinity: AffinityMap = FastHashMap::default();
+    for (u_idx, &u_fid) in members.iter().enumerate() {
+        let Some(fdef) = module.funcs.get(u_fid) else {
+            continue;
+        };
+        let Some(root_reg) = module.regions.get(fdef.body) else {
+            continue;
+        };
+        let mut val_param: DenseMap<ValueId, usize> = DenseMap::with_capacity(module.values.len());
+        for (p_idx, &pv) in root_reg.params.iter().enumerate() {
+            val_param.insert(pv, p_idx);
+        }
+        collect_func_tail_affinity(
+            module,
+            fdef.body,
+            u_idx,
+            &member_idx,
+            &mut val_param,
+            &mut affinity,
+        );
+    }
+    affinity
+}
+
+fn collect_func_tail_affinity(
+    module: &ZirModule,
+    root: RegionId,
+    u_idx: usize,
+    member_idx: &FastHashMap<FuncId, usize>,
+    val_param: &mut DenseMap<ValueId, usize>,
+    affinity: &mut AffinityMap,
+) {
+    let mut stack = vec![root];
+    while let Some(rid) = stack.pop() {
+        let Some(reg) = module.regions.get(rid) else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            if let Some(node) = module.nodes.get(nid)
+                && let NodeKind::LoadParam { index } = node.kind
+                && let Some(&orig_pv) = reg.params.get(index as usize)
+                && let Some(&p_idx) = val_param.get(orig_pv)
+                && let Some(&out_v) = module.node_outputs(nid).and_then(|o| o.first())
+            {
+                val_param.insert(out_v, p_idx);
+            }
+        }
+        let Some(tail_nid) = find_strict_tail_node(module, rid) else {
+            continue;
+        };
+        let Some(tail_node) = module.nodes.get(tail_nid) else {
+            continue;
+        };
+        match tail_node.kind {
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(callee),
+            } => {
+                if let Some(&v_idx) = member_idx.get(&callee) {
+                    for (arg_idx, &arg_v) in module
+                        .node_inputs(tail_nid)
+                        .unwrap_or(&[])
+                        .iter()
+                        .enumerate()
+                    {
+                        if let Some(&u_pidx) = val_param.get(arg_v) {
+                            affinity
+                                .entry((v_idx, arg_idx))
+                                .or_default()
+                                .push((u_idx, u_pidx));
+                            affinity
+                                .entry((u_idx, u_pidx))
+                                .or_default()
+                                .push((v_idx, arg_idx));
+                        }
+                    }
+                }
+            }
+            NodeKind::Gamma { branches } => {
+                let fwd = module
+                    .node_inputs(tail_nid)
+                    .and_then(|s| s.get(1..))
+                    .unwrap_or(&[]);
+                for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                    propagate_forwarded_params(module, br, fwd, 0, val_param);
+                    stack.push(br);
+                }
+            }
+            NodeKind::ElseHandle {
+                arms, default_arm, ..
+            } => {
+                let fwd = module.node_inputs(tail_nid).unwrap_or(&[]);
+                for arm in module.else_arms(arms).unwrap_or(&[]) {
+                    propagate_forwarded_params(module, arm.handler, fwd, 1, val_param);
+                    stack.push(arm.handler);
+                }
+                if let Some(d) = default_arm {
+                    propagate_forwarded_params(module, d, fwd, 1, val_param);
+                    stack.push(d);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn propagate_forwarded_params(
+    module: &ZirModule,
+    child: RegionId,
+    fwd: &[ValueId],
+    param_offset: usize,
+    val_param: &mut DenseMap<ValueId, usize>,
+) {
+    let Some(creg) = module.regions.get(child) else {
+        return;
+    };
+    for (&fv, &cpv) in fwd.iter().zip(creg.params.iter().skip(param_offset)) {
+        if let Some(&p_idx) = val_param.get(fv) {
+            val_param.insert(cpv, p_idx);
+        }
+    }
 }
 
 pub(crate) fn clean_slot_fact(fact: Option<&EdgeFact>) -> EdgeFact {

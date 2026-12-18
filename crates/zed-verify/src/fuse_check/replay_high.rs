@@ -130,6 +130,10 @@ fn prepare_high_consumer<'a>(
             pred_arity,
             ..
         } => prepare_high_discard(module, batch, hn, chain, *pred_fn, *pred_arity, span),
+        HighOp::WhereMap { .. } => Err(FuseCheckError::ReplayMismatch {
+            step: step_idx,
+            reason: "WhereMap cannot act as a vertical fusion consumer",
+        }),
     }
 }
 

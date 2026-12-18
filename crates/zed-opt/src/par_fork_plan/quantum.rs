@@ -1,6 +1,7 @@
 //! Post-fusion/post-vectorization work-quantum estimation, `ForkMode`
-//! admission (`tau_fork >= 30 us`), and cheap-first inline filtering for flat
-//! N-ary `ParBool` (`R7-02b/par-fork-plan`, `design/05-05 §3.4–§3.5`).
+//! admission (`tau_fork >= 30 us`), grain-size profitability, and cheap-first
+//! inline filtering for flat N-ary `ParBool` (`R7-02b/par-fork-plan`,
+//! `design/05-05 §3.4–§3.5`).
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +11,9 @@ use zed_zir::{CostHint, ForkMode, NodeKind, PrimOp, RegionId, WorkQuantum, ZirMo
 
 /// Minimum normative parallel fork threshold in microseconds (`design/05-05 §3.4`).
 pub const MIN_TAU_FORK_US: u32 = 30;
+
+/// Target oversubscription multiplier per worker for balanced work-stealing chunks.
+const WORKSTEAL_CHUNKS_PER_WORKER: usize = 4;
 
 /// Fallback direct-call quantum when a callee function or body region is absent.
 pub(crate) const DEFAULT_CALL_QUANTUM: WorkQuantum = WorkQuantum {
@@ -29,6 +33,35 @@ pub struct ParBoolFilterPlan {
     pub parallel_tail: Vec<usize>,
     /// Final fork mode for `parallel_tail` (`ForkMode::Inline` when `< 2` expensive operands).
     pub fork_mode: ForkMode,
+}
+
+/// Computes a deterministic grain size (items per parallel chunk) for a loop or
+/// reduction of `total_items` independent iterations, each taking approximately
+/// `per_item_work_us` microseconds on `worker_count` logical workers.
+///
+/// Guarantees zero over-forking on small workloads: returns `total_items`
+/// (single sequential chunk) whenever `worker_count <= 1` or `total_items`
+/// cannot form at least two chunks of work `>= tau_fork_us.max(MIN_TAU_FORK_US)`.
+#[must_use]
+pub fn estimate_fork_grain_size(
+    total_items: usize,
+    per_item_work_us: u32,
+    tau_fork_us: u32,
+    worker_count: u32,
+) -> usize {
+    if total_items <= 1 || worker_count <= 1 {
+        return total_items;
+    }
+    let thresh = tau_fork_us.max(MIN_TAU_FORK_US);
+    let item_us = per_item_work_us.max(1);
+    let min_chunk = thresh.div_ceil(item_us) as usize;
+    if total_items < min_chunk.saturating_mul(2) {
+        return total_items;
+    }
+    let target_chunks = (worker_count as usize)
+        .saturating_mul(WORKSTEAL_CHUNKS_PER_WORKER)
+        .max(2);
+    total_items.div_ceil(target_chunks).max(min_chunk)
 }
 
 /// Estimates [`WorkQuantum`] for every region in `module` via a single
@@ -103,9 +136,10 @@ pub fn classify_fork_mode(
 /// Applies cheap-first inline filtering to flat N-ary `ParBool` operands.
 ///
 /// Operands proved cheaper than `tau_fork_us` (`work_ub_us < tau && !super_constant`)
-/// are hoisted into `inline_prefix` so fast short-circuits pay zero fork overhead.
-/// Under `@cryptosafe` (`full_scan == true` or `is_cryptosafe`), all operands remain
-/// strictly inline (never parallel early-cancel).
+/// are hoisted into `inline_prefix` sorted by ascending `(work_ub_us, index)` so
+/// fast short-circuits pay zero fork overhead. Under `@cryptosafe`
+/// (`full_scan == true` or `is_cryptosafe`), all operands remain strictly inline
+/// in original order (never parallel early-cancel).
 #[must_use]
 pub fn filter_par_bool_cheap_first(
     branch_quanta: &[WorkQuantum],
@@ -132,6 +166,7 @@ pub fn filter_par_bool_cheap_first(
             tail_quanta.push(q);
         }
     }
+    inline_prefix.sort_unstable_by_key(|&i| (branch_quanta[i].work_ub_us, i));
     if parallel_tail.len() < 2 {
         inline_prefix.append(&mut parallel_tail);
         return ParBoolFilterPlan {
@@ -421,5 +456,37 @@ fn push_direct_region_children(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grain_size_stays_sequential_on_small_loops_and_balances_heavy_workloads() {
+        assert_eq!(estimate_fork_grain_size(0, 1, MIN_TAU_FORK_US, 4), 0);
+        assert_eq!(estimate_fork_grain_size(1, 100, MIN_TAU_FORK_US, 4), 1);
+        assert_eq!(estimate_fork_grain_size(1000, 10, MIN_TAU_FORK_US, 1), 1000);
+        assert_eq!(estimate_fork_grain_size(50, 1, MIN_TAU_FORK_US, 4), 50);
+        assert_eq!(estimate_fork_grain_size(60, 1, MIN_TAU_FORK_US, 4), 30);
+        assert_eq!(
+            estimate_fork_grain_size(16_000, 1, MIN_TAU_FORK_US, 4),
+            1_000
+        );
+    }
+
+    #[test]
+    fn cheap_first_filter_orders_inline_prefix_by_ascending_work() {
+        let qs = [
+            WorkQuantum::constant(20, 25, 0),
+            WorkQuantum::constant(80, 90, 0),
+            WorkQuantum::constant(2, 4, 0),
+            WorkQuantum::constant(60, 70, 0),
+        ];
+        let plan = filter_par_bool_cheap_first(&qs, MIN_TAU_FORK_US, false, false);
+        assert_eq!(plan.inline_prefix, vec![2, 0]);
+        assert_eq!(plan.parallel_tail, vec![1, 3]);
+        assert_eq!(plan.fork_mode, ForkMode::Always);
     }
 }

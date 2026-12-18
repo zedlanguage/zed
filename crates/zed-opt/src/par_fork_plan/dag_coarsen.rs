@@ -88,8 +88,7 @@ pub fn coarsen_and_schedule_dag(
     let (adj, preds, mut topo) = build_and_topo_sort(n, &graph.edges)?;
     let b_level = compute_upward_levels(&graph.tasks, &adj, &topo);
 
-    // A predecessor has at least its successor's rank. Stable ties retain
-    // the original topological order even for zero-cost edges and tasks.
+    // Stable sort by downward b-level preserves topological order on ties.
     topo.sort_by_key(|&u| Reverse(b_level[u]));
     let (mut task_to_chunk, mut chunk_tasks, mut chunk_quanta) =
         coarsen_chains_and_levels(&graph.tasks, &adj, &preds, &topo, thresh);
@@ -106,11 +105,9 @@ pub fn coarsen_and_schedule_dag(
     }
 
     let c_count = chunk_tasks.len();
-    // Phase 2: Minimal transitive-reduced quotient DAG (`O(C + E)` via `[u64; 4]` bitsets).
     let (c_adj, reduced_edges) = build_reduced_chunk_dag(c_count, graph, &task_to_chunk)?;
     debug_assert!(validate_dag_acyclic_and_transitive_reduced(0, c_count, &reduced_edges).is_ok());
 
-    // Phase 3: Deterministic HEFT upward ranks, LPT ranks, and virtual lane assignment.
     let (heft_rank, lpt_rank, heft_lane, est_finish) = compute_heft_lpt_schedule(
         &chunk_quanta,
         &c_adj,
@@ -190,10 +187,8 @@ fn compute_upward_levels(tasks: &[DagTaskNode], adj: &[Vec<usize>], topo: &[usiz
     b_level
 }
 
-/// Coarsens sub-quantum sequential chains (`outdeg(u)==1 && indeg(v)==1`) and
-/// adjacent topological-level leaves into chunks of work `>= thresh`, strictly
-/// preserving acyclicity because every merged group is a contiguous interval
-/// in topological order or a single-entry/single-exit chain!
+/// Coarsens sub-quantum 1-to-1 chains and same-depth siblings to `>= thresh`,
+/// preserving acyclicity.
 fn coarsen_chains_and_levels(
     tasks: &[DagTaskNode],
     adj: &[Vec<usize>],
@@ -205,8 +200,7 @@ fn coarsen_chains_and_levels(
     let mut task_to_chunk = vec![usize::MAX; n];
     let mut chunk_tasks: Vec<Vec<usize>> = Vec::new();
     let mut chunk_quanta: Vec<WorkQuantum> = Vec::new();
-    // Compute topological layer `depth[v] = max_{u in preds[v]} (depth[u] + 1)`
-    // so horizontal sibling merges inside the SAME depth layer NEVER introduce cycles!
+    // Depth layers ensure same-layer horizontal merges stay acyclic.
     let mut depth = vec![0u32; n];
     for &u in topo {
         let d = depth[u] + 1;
@@ -219,7 +213,7 @@ fn coarsen_chains_and_levels(
 
     for &u in topo {
         let q = tasks[u].quantum;
-        // 1. Vertical merge along strict 1-to-1 single-entry/single-exit chains below quantum.
+        // 1. Vertical merge along sub-quantum 1-to-1 chains.
         if preds[u].len() == 1 {
             let p = preds[u][0];
             let pc = task_to_chunk[p];
@@ -231,7 +225,6 @@ fn coarsen_chains_and_levels(
                 task_to_chunk[u] = pc;
                 chunk_tasks[pc].push(u);
                 chunk_quanta[pc] = chunk_quanta[pc].saturating_add(q);
-                // Close layer slot if `p` was previously open for horizontal merging.
                 let pd = depth[p] as usize;
                 if open_layer_chunk.get(pd).copied().flatten() == Some(pc) {
                     open_layer_chunk[pd] = None;
@@ -239,7 +232,7 @@ fn coarsen_chains_and_levels(
                 continue;
             }
         }
-        // 2. Horizontal merge of sub-quantum independent siblings at the SAME topological layer.
+        // 2. Horizontal merge of sub-quantum same-layer siblings.
         let d = depth[u] as usize;
         if d >= open_layer_chunk.len() {
             open_layer_chunk.resize(d + 1, None);
@@ -270,8 +263,7 @@ fn coarsen_chains_and_levels(
     (task_to_chunk, chunk_tasks, chunk_quanta)
 }
 
-/// Deterministically compresses `> max_chunks` chunks into `<= max_chunks`
-/// contiguous topological buckets in `O(V)` time, guaranteeing strict acyclicity.
+/// Compresses `> max_chunks` into `<= max_chunks` work-balanced topological buckets (`O(V)`).
 fn compress_chunks_to_cap(
     tasks: &[DagTaskNode],
     task_to_chunk: &mut [usize],
@@ -280,19 +272,31 @@ fn compress_chunks_to_cap(
     topo: &[usize],
     max_chunks: usize,
 ) {
-    let total_tasks = topo.len();
-    let bucket_size = total_tasks.div_ceil(max_chunks).max(1);
-    let mut new_tasks: Vec<Vec<usize>> = Vec::with_capacity(max_chunks);
-    let mut new_quanta: Vec<WorkQuantum> = Vec::with_capacity(max_chunks);
+    let total_work: u64 = topo.iter().fold(0u64, |acc, &t| {
+        acc.saturating_add(u64::from(tasks[t].quantum.work_ub_us.max(1)))
+    });
+    let target_work = total_work.div_ceil(max_chunks as u64).max(1);
+    let mut new_tasks = vec![Vec::new()];
+    let mut new_quanta = vec![WorkQuantum::ZERO];
+    let (mut cur_work, mut b) = (0u64, 0usize);
     for (pos, &t) in topo.iter().enumerate() {
-        let b = (pos / bucket_size).min(max_chunks - 1);
-        while new_tasks.len() <= b {
+        let w = u64::from(tasks[t].quantum.work_ub_us.max(1));
+        let rem_tasks = topo.len() - pos;
+        let rem_buckets = max_chunks - b;
+        if !new_tasks[b].is_empty()
+            && b + 1 < max_chunks
+            && (cur_work.saturating_add(w) > target_work && cur_work >= target_work / 2
+                || rem_tasks == rem_buckets - 1)
+        {
+            b += 1;
+            cur_work = 0;
             new_tasks.push(Vec::new());
             new_quanta.push(WorkQuantum::ZERO);
         }
         task_to_chunk[t] = b;
         new_tasks[b].push(t);
         new_quanta[b] = new_quanta[b].saturating_add(tasks[t].quantum);
+        cur_work = cur_work.saturating_add(w);
     }
     *chunk_tasks = new_tasks;
     *chunk_quanta = new_quanta;
@@ -434,14 +438,7 @@ fn compute_heft_lpt_schedule(
         for (lane, &avail) in lane_avail.iter().enumerate() {
             let ready_t = preds[u]
                 .iter()
-                .map(|&(p, cost)| {
-                    est_finish[p]
-                        + if heft_lane[p] as usize == lane {
-                            0
-                        } else {
-                            cost
-                        }
-                })
+                .map(|&(p, c)| est_finish[p] + if heft_lane[p] as usize == lane { 0 } else { c })
                 .max()
                 .unwrap_or(0);
             let eft = avail.max(ready_t).saturating_add(w);
@@ -466,15 +463,21 @@ fn choose_dag_fork_mode(
     if chunks.len() < 2 || total_work_us <= critical_path_us {
         return ForkMode::Inline;
     }
-    let off_critical_work = total_work_us.saturating_sub(critical_path_us);
-    if off_critical_work < u64::from(thresh) {
+    let first_lane = chunks[0].heft_lane;
+    if !chunks.iter().any(|c| c.heft_lane != first_lane) {
         return ForkMode::Inline;
     }
-    let always_heavy = chunks
+    let makespan_us = chunks.iter().map(|c| c.est_finish_us).max().unwrap_or(0);
+    let net_savings = total_work_us.saturating_sub(makespan_us);
+    let off_critical_work = total_work_us.saturating_sub(critical_path_us);
+    if off_critical_work < u64::from(thresh) || net_savings < u64::from(thresh) {
+        return ForkMode::Inline;
+    }
+    let heavy = chunks
         .iter()
         .filter(|c| c.quantum.work_lb_us >= thresh)
         .count();
-    if always_heavy >= 2 {
+    if heavy >= 2 {
         ForkMode::Always
     } else {
         ForkMode::Guarded
@@ -487,3 +490,7 @@ fn bitset_or(dst: &mut [u64; 4], src: &[u64; 4]) {
         *d |= *s;
     }
 }
+
+#[cfg(test)]
+#[path = "dag_coarsen_tests.rs"]
+mod dag_coarsen_tests;

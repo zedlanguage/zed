@@ -24,6 +24,7 @@ use super::guards::{
     LayoutFlags, reindex_is_strictly_order_preserving, remap_layout_flags,
     value_exclusively_consumed,
 };
+use super::prune::keypath_source_uses;
 use super::{FuseConfig, FusionDirection, PendingFusion};
 
 pub(crate) struct ProducerChain<'a> {
@@ -68,6 +69,8 @@ pub(crate) fn run_vertical_fusion_sweep(
         if hn.op.consumer_builder_kind() != Some(target_builder)
             || batch.is_dead(hn.node)
             || is_claimed(&claimed, hn.node)
+            || (target_builder == BuilderKind::Appender
+                && deferred_to_downstream_consumer(module, idx, view, hn, batch))
         {
             continue;
         }
@@ -77,6 +80,31 @@ pub(crate) fn run_vertical_fusion_sweep(
         }
     }
     out
+}
+
+fn deferred_to_downstream_consumer(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    view: &ModuleFuseView,
+    hn: &super::analyze::HighNode,
+    batch: &RewriteBatch,
+) -> bool {
+    let v = hn.out_val;
+    if view.loops.iter().any(|cl| {
+        cl.region == hn.region
+            && cl.src == v
+            && !batch.is_dead(cl.outer_node)
+            && value_exclusively_consumed(idx, v, cl.src_internal_uses)
+    }) {
+        return true;
+    }
+    view.high_nodes.iter().any(|other| {
+        other.node != hn.node
+            && other.region == hn.region
+            && other.op.src() == v
+            && !batch.is_dead(other.node)
+            && value_exclusively_consumed(idx, v, 1 + keypath_source_uses(module, other.out_val, v))
+    })
 }
 
 pub(crate) fn is_claimed(claimed: &[bool], nid: NodeId) -> bool {
@@ -104,7 +132,7 @@ pub(crate) fn loop_len_and_guard_exclusive(idx: &ModuleIndex, cl: &CountedLoop) 
 /// consumed, same-region, unclaimed fusible producers in `O(chain_len)`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "producer-chain walker threads module, index, view, region, start value/uses, claimed mask, and batch"
+    reason = "producer-chain walker threads module, index, view, region, start, and batch"
 )]
 pub(crate) fn collect_producer_chain<'a>(
     module: &ZirModule,
@@ -145,7 +173,7 @@ pub(crate) fn collect_producer_chain<'a>(
             cur_uses = pl.src_internal_uses;
             continue;
         }
-        if let Some(next_src) = try_step_high_producer(
+        if let Some((next_src, next_uses)) = try_step_high_producer(
             module,
             view,
             rid,
@@ -158,7 +186,7 @@ pub(crate) fn collect_producer_chain<'a>(
             &mut rev_stages,
         ) {
             cur_val = next_src;
-            cur_uses = 1;
+            cur_uses = next_uses;
             continue;
         }
         break;
@@ -196,7 +224,7 @@ fn try_step_high_producer<'a>(
     order_preserving: &mut bool,
     producer_nodes: &mut Vec<NodeId>,
     rev_stages: &mut Vec<ProducerStage<'a>>,
-) -> Option<ValueId> {
+) -> Option<(ValueId, u32)> {
     let ph = view.high_for_val(cur_val)?;
     if ph.region != rid || batch.is_dead(ph.node) || is_claimed(claimed, ph.node) {
         return None;
@@ -221,7 +249,7 @@ fn try_step_high_producer<'a>(
                 affine_stride_ok: flags.linear_stride_eligible,
                 is_array_out: matches!(ph.out_fact.ty, zed_zir::ZirType::Array(_)),
             });
-            Some(*src)
+            Some((*src, 1 + keypath_source_uses(module, ph.out_val, *src)))
         }
         HighOp::Discard {
             src,
@@ -234,7 +262,22 @@ fn try_step_high_producer<'a>(
                 pred_arity: *pred_arity,
                 is_array_out: matches!(ph.out_fact.ty, zed_zir::ZirType::Array(_)),
             });
-            Some(*src)
+            Some((*src, 1 + keypath_source_uses(module, ph.out_val, *src)))
+        }
+        HighOp::WhereMap {
+            src,
+            map_fn,
+            map_arity,
+            skip_sym,
+        } => {
+            producer_nodes.push(ph.node);
+            rev_stages.push(ProducerStage::HighWhereMap {
+                map_fn: *map_fn,
+                map_arity: *map_arity,
+                skip_sym: *skip_sym,
+                is_array_out: matches!(ph.out_fact.ty, zed_zir::ZirType::Array(_)),
+            });
+            Some((*src, 1 + keypath_source_uses(module, ph.out_val, *src)))
         }
         HighOp::Group { .. } | HighOp::PrefixScan { .. } => None,
     }
@@ -269,6 +312,11 @@ fn verify_stage_properties(stages: &[ProducerStage<'_>]) -> Option<(bool, bool, 
             }
             ProducerStage::HighDiscard {
                 pred_arity,
+                is_array_out,
+                ..
+            }
+            | ProducerStage::HighWhereMap {
+                map_arity: pred_arity,
                 is_array_out,
                 ..
             } => {

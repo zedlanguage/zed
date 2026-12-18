@@ -40,7 +40,7 @@ pub(crate) struct OptTrmcFunc {
 }
 
 /// Detected tail-recursive list-folding consumer function.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct OptFoldFunc {
     pub(crate) body: RegionId,
     pub(crate) base_br: RegionId,
@@ -50,8 +50,10 @@ pub(crate) struct OptFoldFunc {
     pub(crate) nil_tag: SymId,
     pub(crate) base_acc_param: ValueId,
     pub(crate) rec_acc_param: ValueId,
-    pub(crate) hd_node: NodeId,
-    pub(crate) hd_val: ValueId,
+    pub(crate) base_extra_params: Vec<ValueId>,
+    pub(crate) rec_extra_params: Vec<ValueId>,
+    pub(crate) hd_node: Option<NodeId>,
+    pub(crate) hd_val: Option<ValueId>,
     pub(crate) tl_node: NodeId,
     pub(crate) tail_call: NodeId,
     pub(crate) effect: OptEffect,
@@ -63,13 +65,13 @@ pub(crate) struct OptTrmcStage2 {
     pub(crate) trmc: OptTrmcFunc,
     pub(crate) base_extra_params: Vec<ValueId>,
     pub(crate) rec_extra_params: Vec<ValueId>,
-    pub(crate) hd_node: NodeId,
-    pub(crate) hd_val: ValueId,
+    pub(crate) hd_node: Option<NodeId>,
+    pub(crate) hd_val: Option<ValueId>,
     pub(crate) tl_node: NodeId,
 }
 
 /// Matched `RecDeforest` rewrite site.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct DeforestCand {
     pub(crate) caller_func: FuncId,
     pub(crate) caller_region: RegionId,
@@ -394,13 +396,17 @@ pub(crate) fn nil_dispatch_body_ok(
     }
 }
 
+#[expect(
+    clippy::type_complexity,
+    reason = "returns optional head TupleGet(0) and required tail TupleGet(1) node/value pairs"
+)]
 pub(crate) fn extract_cons_unpack(
     module: &ZirModule,
     region_orders: &[Vec<NodeId>],
     br: RegionId,
     xs_fwd: ValueId,
     allowed_tl: NodeId,
-) -> Option<(NodeId, ValueId, NodeId, ValueId)> {
+) -> Option<(Option<(NodeId, ValueId)>, NodeId, ValueId)> {
     let (mut hd, mut tl) = (None, None);
     for &nid in topo_nodes(region_orders, br) {
         if module.node_inputs(nid).unwrap_or(&[]).contains(&xs_fwd) {
@@ -412,6 +418,6 @@ pub(crate) fn extract_cons_unpack(
             }
         }
     }
-    let ((hn, hv), (tn, tv)) = (hd?, tl?);
-    (!region_uses_except(module, br, tv, Some(allowed_tl))).then_some((hn, hv, tn, tv))
+    let (tn, tv) = tl?;
+    (!region_uses_except(module, br, tv, Some(allowed_tl))).then_some((hd, tn, tv))
 }

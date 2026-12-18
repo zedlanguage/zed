@@ -84,7 +84,7 @@ fn find_structural_cons_tail(
         return None;
     }
     let xs = resolve_cons_xs_param(ctx.module, body, info.gamma_node, info.rec_br)?;
-    let (_, _, tl_n, tl_v) = extract_cons_unpack(
+    let (_, tl_n, tl_v) = extract_cons_unpack(
         ctx.module,
         ctx.region_orders,
         info.rec_br,
@@ -309,14 +309,17 @@ pub(crate) fn nil_dispatch_body_ok(
     }
 }
 
-/// Locates unique `TupleGet(0/1, xs_fwd)` in `br` with zero extra uses of `tl_val`.
+#[expect(
+    clippy::type_complexity,
+    reason = "optional head and required tail TupleGet pairs"
+)]
 pub(crate) fn extract_cons_unpack(
     module: &ZirModule,
     region_orders: &[Vec<NodeId>],
     br: RegionId,
     xs_fwd: ValueId,
     allowed_tl_consumer: NodeId,
-) -> Option<(NodeId, ValueId, NodeId, ValueId)> {
+) -> Option<(Option<(NodeId, ValueId)>, NodeId, ValueId)> {
     let (mut hd, mut tl) = (None, None);
     for &nid in topo_nodes(region_orders, br) {
         if module.node_inputs(nid).unwrap_or(&[]).contains(&xs_fwd) {
@@ -328,9 +331,9 @@ pub(crate) fn extract_cons_unpack(
             }
         }
     }
-    let ((hd_n, hd_v), (tl_n, tl_v)) = (hd?, tl?);
+    let (tl_n, tl_v) = tl?;
     (!region_uses_val_except(module, br, tl_v, Some(allowed_tl_consumer)))
-        .then_some((hd_n, hd_v, tl_n, tl_v))
+        .then_some((hd, tl_n, tl_v))
 }
 
 /// Verifies all soundness preconditions for [`RecFuseWitness::TrmcStageFuse`].
@@ -446,12 +449,11 @@ fn verify_trmc_stage2_func(
     })?;
     if s2.trmc.effect == EffectKind::MayFailPure {
         let base_nil = ctx.module.regions.as_slice()[s2.trmc.base_br.index()].nodes[0];
-        let ex: &[NodeId] = match opt_nil {
-            Some((nc, _)) => &[base_nil, nc, s2.hd_node, s2.tl_node],
-            None => &[base_nil, s2.hd_node, s2.tl_node],
-        };
+        let mut ex = vec![base_nil, s2.tl_node];
+        ex.extend(s2.hd_node);
+        ex.extend(opt_nil.map(|(nc, _)| nc));
         s2.trmc.effect =
-            classify_region_effect(ctx.module, ctx.func_impure, s2.trmc.body, Some(fid), ex)
+            classify_region_effect(ctx.module, ctx.func_impure, s2.trmc.body, Some(fid), &ex)
                 .unwrap_or(s2.trmc.effect);
     }
     Ok(s2)
@@ -462,38 +464,28 @@ fn match_trmc_stage2_struct(
     trmc: TrmcListFuncInfo,
     body_reg: &zed_zir::Region,
 ) -> Option<TrmcStage2Info> {
-    let (module, use_counts) = (ctx.module, ctx.use_counts);
-    let (base_reg, rec_reg) = (
-        &module.regions.as_slice()[trmc.base_br.index()],
-        &module.regions.as_slice()[trmc.rec_br.index()],
+    let (m, uc) = (ctx.module, ctx.use_counts);
+    let (br, rr) = (
+        &m.regions.as_slice()[trmc.base_br.index()],
+        &m.regions.as_slice()[trmc.rec_br.index()],
     );
-    let (xs_fwd, base_extra_params, rec_extra_params, tail_extras) =
-        resolve_trmc_stage2_gamma_params(
-            module,
-            use_counts,
-            body_reg,
-            trmc.gamma_node,
-            base_reg,
-            rec_reg,
-        )?;
-    let (hd_node, hd_val, tl_node, tl_val) = extract_cons_unpack(
-        module,
-        ctx.region_orders,
-        trmc.rec_br,
-        xs_fwd,
-        trmc.call_node,
-    )?;
-    let call_ins = module.node_inputs(trmc.call_node).unwrap_or(&[]);
-    let ok = call_ins.len() == body_reg.params.len()
+    let (xs_fwd, base_extra_params, rec_extra_params, tail_extras, captured) =
+        resolve_trmc_stage2_gamma_params(m, uc, body_reg, trmc.gamma_node, br, rr)?;
+    let (hd, tl_node, tl_val) =
+        extract_cons_unpack(m, ctx.region_orders, trmc.rec_br, xs_fwd, trmc.call_node)?;
+    let want_xs_uses = u32::from(captured) + 1 + u32::from(hd.is_some());
+    let call_ins = m.node_inputs(trmc.call_node).unwrap_or(&[]);
+    let ok = uc[xs_fwd.index()] == want_xs_uses
+        && call_ins.len() == body_reg.params.len()
         && call_ins[0] == tl_val
         && call_ins[1..] == *tail_extras
-        && use_counts[tl_val.index()] == 1;
+        && uc[tl_val.index()] == 1;
     ok.then_some(TrmcStage2Info {
         trmc,
         base_extra_params,
         rec_extra_params,
-        hd_node,
-        hd_val,
+        hd_node: hd.map(|(n, _)| n),
+        hd_val: hd.map(|(_, v)| v),
         tl_node,
     })
 }

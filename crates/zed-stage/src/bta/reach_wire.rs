@@ -375,6 +375,9 @@ impl<'a> ValueWireState<'a> {
         self.wire_branch_list(brs, fwd, outs, work, mem);
         if let Some(s) = scrut {
             for (k, &ov) in outs.iter().enumerate() {
+                if self.is_gamma_invariant_fwd(brs, fwd.len(), k) {
+                    continue;
+                }
                 self.add_dep(ov, s, work, mem);
                 let returned_as_data = brs.iter().any(|&br_rid| {
                     self.module
@@ -406,8 +409,11 @@ impl<'a> ValueWireState<'a> {
         let nexts = breg.results.get(1..).unwrap_or(&[]);
         for ((&iv, &bp), (&ov, &nv)) in ins.iter().zip(&breg.params).zip(outs.iter().zip(nexts)) {
             self.add_dep(bp, iv, work, mem);
-            self.add_dep(bp, nv, work, mem);
             self.add_dep(ov, iv, work, mem);
+            if nv == bp {
+                continue;
+            }
+            self.add_dep(bp, nv, work, mem);
             self.add_dep(ov, nv, work, mem);
             if let Some(cv) = cont {
                 self.add_dep(bp, cv, work, mem);

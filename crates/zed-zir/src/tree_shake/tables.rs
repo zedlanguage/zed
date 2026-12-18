@@ -1,13 +1,61 @@
-//! Dense old-to-new arena handle lookup tables for [`crate::tree_shake`].
+//! Dense old-to-new arena handle lookup tables and canonical constant keys
+//! for [`crate::tree_shake`].
 
 #![forbid(unsafe_code)]
+
+use std::hash::{Hash, Hasher};
 
 use zed_ds::Id;
 
 use crate::error::ZirError;
-use crate::ir::{FuncId, NodeId, RegionId, ValueId, ValueOrigin, ZirModule};
+use crate::ir::{ConstVal, FuncId, NodeId, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use super::Reachability;
+
+/// Zero-copy hashable reference key for deduplicating identical [`ConstVal`]
+/// entries in `O(1)` amortized time during constant-pool compaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ConstValRef<'a>(pub(super) &'a ConstVal);
+
+impl Hash for ConstValRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.0 {
+            ConstVal::Unit => 0u8.hash(state),
+            ConstVal::Bool(b) => {
+                1u8.hash(state);
+                b.hash(state);
+            }
+            ConstVal::Int(i) => {
+                2u8.hash(state);
+                i.hash(state);
+            }
+            ConstVal::Rat(r) => {
+                3u8.hash(state);
+                r.hash(state);
+            }
+            ConstVal::F64(f) => {
+                4u8.hash(state);
+                f.hash(state);
+            }
+            ConstVal::F32(f) => {
+                5u8.hash(state);
+                f.hash(state);
+            }
+            ConstVal::Str(s) => {
+                6u8.hash(state);
+                s.hash(state);
+            }
+            ConstVal::Bytes(bs) => {
+                7u8.hash(state);
+                bs.hash(state);
+            }
+            ConstVal::Atom(sym) => {
+                8u8.hash(state);
+                sym.hash(state);
+            }
+        }
+    }
+}
 
 /// Dense old-to-new handle lookup tables built in `O(F + R + N + V)`.
 pub(super) struct RemapTables {
@@ -158,4 +206,78 @@ fn build_value_remap(
         next += 1;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use zed_intern::Interner;
+    use zed_num::{CanonF32, CanonF64, Int, Rat};
+
+    use super::*;
+    use crate::ir::{Region, RegionKind, ValueDef};
+
+    #[test]
+    fn const_val_ref_hashes_and_distinguishes_all_variants() {
+        let mut interner = Interner::new();
+        let sym = interner.intern("k");
+        let Ok(rat) = Rat::new(Int::from(1), Int::from(3)) else {
+            return;
+        };
+        let vals = [
+            ConstVal::Unit,
+            ConstVal::Bool(true),
+            ConstVal::Int(Int::from(7)),
+            ConstVal::Rat(rat),
+            ConstVal::F64(CanonF64::new(0.0)),
+            ConstVal::F64(CanonF64::new(-0.0)),
+            ConstVal::F32(CanonF32::new(1.5)),
+            ConstVal::Str("s".to_owned()),
+            ConstVal::Bytes(vec![1, 2]),
+            ConstVal::Atom(sym),
+        ];
+        let mut set: HashSet<ConstValRef<'_>> = HashSet::new();
+        for v in &vals {
+            assert!(set.insert(ConstValRef(v)));
+        }
+        assert_eq!(set.len(), vals.len());
+        for v in &vals {
+            assert!(!set.insert(ConstValRef(v)));
+        }
+    }
+
+    #[test]
+    fn build_value_remap_rejects_out_of_bounds_node_output() {
+        let mut module = ZirModule::new();
+        let region = module.regions.push(Region {
+            kind: RegionKind::Function,
+            params: Vec::new(),
+            nodes: Vec::new(),
+            results: Vec::new(),
+        });
+        let _ = module.values.push(ValueDef {
+            region,
+            origin: ValueOrigin::NodeOutput {
+                node: NodeId(99),
+                index: 0,
+            },
+            name: None,
+        });
+        let reach = Reachability {
+            funcs: Vec::new(),
+            regions: vec![true],
+            nodes: Vec::new(),
+            live_funcs: 0,
+            live_regions: 1,
+            live_nodes: 0,
+        };
+        assert!(matches!(
+            RemapTables::build(&module, &reach),
+            Err(ZirError::NodeOutOfBounds {
+                node: NodeId(99),
+                count: 0,
+            })
+        ));
+    }
 }

@@ -380,6 +380,16 @@ pub(crate) fn match_gt_zero_node(
             NodeKind::Prim(PrimOp::Lt) => {
                 const_int_node(module, ins[0], 0).is_some() && ins[1] == len_val
             }
+            NodeKind::Prim(PrimOp::Ne) => {
+                (ins[0] == len_val && const_int_node(module, ins[1], 0).is_some())
+                    || (const_int_node(module, ins[0], 0).is_some() && ins[1] == len_val)
+            }
+            NodeKind::Prim(PrimOp::Ge) => {
+                ins[0] == len_val && const_int_node(module, ins[1], 1).is_some()
+            }
+            NodeKind::Prim(PrimOp::Le) => {
+                const_int_node(module, ins[0], 1).is_some() && ins[1] == len_val
+            }
             _ => false,
         };
     ok.then_some(node)
@@ -390,7 +400,9 @@ pub(crate) fn const_int_node(module: &ZirModule, v: ValueId, expected: i64) -> O
         ValueOrigin::NodeOutput { node, index: 0 }
             if matches!(
                 module.nodes.as_slice()[node.index()].kind,
-                NodeKind::Const(cid) if module.consts.as_slice()[cid.index()] == ConstVal::Int(Int::from(expected))
+                NodeKind::Const(cid)
+                    if module.consts.as_slice()[cid.index()]
+                        == ConstVal::Int(Int::from(expected))
             ) =>
         {
             Some(node)

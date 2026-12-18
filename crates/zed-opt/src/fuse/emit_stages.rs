@@ -6,6 +6,7 @@
 //! `Vec<OpenFrame>` stack (zero native recursion).
 
 use zed_hash::FxHashMap;
+use zed_intern::SymId;
 use zed_span::Span;
 use zed_zir::{
     EdgeFact, NodeKind, NodeRemapInfo, PrimOp, RegionId, RegionKind, ValueId, ZirModule, ZirType,
@@ -34,6 +35,12 @@ pub(crate) enum ProducerStage<'a> {
     HighDiscard {
         pred_fn: ValueId,
         pred_arity: usize,
+        is_array_out: bool,
+    },
+    HighWhereMap {
+        map_fn: ValueId,
+        map_arity: usize,
+        skip_sym: SymId,
         is_array_out: bool,
     },
 }
@@ -86,7 +93,7 @@ pub(crate) struct StageCursor {
 /// returning the updated accumulator values for the enclosing `Theta` loop.
 #[expect(
     clippy::too_many_arguments,
-    reason = "iterative stage emitter threads module, batch, index, body region, ordinal idx, logical key, elem, accs, stages, terminal, and span"
+    reason = "iterative stage emitter threads module, batch, index, cursor, stages, and span"
 )]
 pub(crate) fn emit_pipeline_body(
     module: &mut ZirModule,
@@ -168,6 +175,14 @@ fn apply_one_stage(
             pred_arity,
             ..
         } => emit_high_discard_stage(module, batch, idx, *pred_fn, *pred_arity, cur, span),
+        ProducerStage::HighWhereMap {
+            map_fn,
+            map_arity,
+            skip_sym,
+            ..
+        } => emit_high_where_map_stage(
+            module, batch, idx, *map_fn, *map_arity, *skip_sym, cur, span,
+        ),
     }
 }
 
@@ -203,6 +218,64 @@ fn emit_high_discard_stage(
         keep_br,
     });
     cur.region = keep_br;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whereMap stage emitter threads module, batch, index, lambda, arity, skip atom, cursor, and span"
+)]
+fn emit_high_where_map_stage(
+    module: &mut ZirModule,
+    batch: &mut RewriteBatch,
+    idx: &ModuleIndex,
+    map_fn: ValueId,
+    map_arity: usize,
+    skip_sym: SymId,
+    cur: &mut StageCursor,
+    span: Span,
+) {
+    let args: &[ValueId] = if map_arity == 2 {
+        &[cur.key, cur.elem]
+    } else {
+        &[cur.elem]
+    };
+    let mapped = eval_lambda_in_region(
+        module,
+        batch,
+        idx,
+        cur.region,
+        map_fn,
+        args,
+        EdgeFact::default(),
+        span,
+    );
+    let (_, is_skip) = batch.emit_prim(
+        module,
+        cur.region,
+        None,
+        PrimOp::AtomIs(skip_sym),
+        &[mapped],
+        EdgeFact::typed(ZirType::Bool),
+        span,
+    );
+    let (_, keep_cond) = batch.emit_prim(
+        module,
+        cur.region,
+        None,
+        PrimOp::Not,
+        &[is_skip],
+        EdgeFact::typed(ZirType::Bool),
+        span,
+    );
+    let (skip_br, keep_br) = open_filter_branches(module, batch, &cur.accs);
+    cur.frames.push(OpenFrame::FilterGamma {
+        parent_region: cur.region,
+        sel: keep_cond,
+        skip_br,
+        keep_br,
+    });
+    cur.region = keep_br;
+    cur.elem = mapped;
 }
 
 fn unwind_open_frames(

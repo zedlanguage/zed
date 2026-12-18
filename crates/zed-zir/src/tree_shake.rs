@@ -1,16 +1,19 @@
 //! Post-specialization iterative `O(V + E)` interprocedural IR tree-shaking for
 //! [`ZirModule`] (`R9-04b/tree-shake-zir-core`, `design/05-01 §1.11`).
 //!
-//! Traces all functions transitively reachable from an explicit root set
-//! ([`TreeShakeRoots::EntryAndExported`] or [`TreeShakeRoots::Explicit`]) across
-//! every nested RVSDG region (`Lambda`, `Gamma`, `Theta`, `ElseHandle`,
-//! `ParBool`, `ParFork`, `DagSchedule`) and dynamic-patch `update_lambda`
-//! handles, then densely compacts and remaps all arenas, flat pools, parallel
-//! tables, and attached plans while preserving [`crate::validate_module`],
+//! Traces all functions, closures, constants, and regions transitively reachable
+//! from an explicit root set ([`TreeShakeRoots::EntryAndExported`] or
+//! [`TreeShakeRoots::Explicit`]) across every nested RVSDG region (`Lambda`,
+//! `Gamma`, `Theta`, `ElseHandle`, `ParBool`, `ParFork`, `DagSchedule`) and
+//! dynamic-patch `update_lambda` handles, prunes dead pure nodes (`Const`,
+//! `Lambda`, `LoadParam`) and dead/duplicate constant-pool entries, then densely
+//! compacts and remaps all arenas, flat pools, parallel tables, and attached
+//! plans while preserving [`crate::validate_module`],
 //! [`crate::alpha_hash_module`], and Perceus RC balance.
 
 #![forbid(unsafe_code)]
 
+mod demand;
 mod meta;
 mod rebuild;
 mod tables;
@@ -19,11 +22,12 @@ use zed_ds::Id;
 use zed_intern::Interner;
 
 use crate::error::ZirError;
-use crate::ir::{ApplyTarget, FuncId, IdSpan, NodeKind, RegionId, ZirModule};
+use crate::ir::{FuncId, IdSpan, RegionId, ZirModule};
 use crate::patch_dynamic::DynamicPatchSpec;
 use crate::rc_insert::{ModuleRcPlan, RcPlanError, plan_module_rc};
 use crate::rc_verify::verify_rc_balance;
 
+use self::demand::{DemandWalker, consts_need_compaction};
 use self::rebuild::rebuild_shaken_module;
 
 /// Root-set selection policy for post-specialization IR tree-shaking.
@@ -118,6 +122,7 @@ pub fn tree_shake_module_with_interner(
     if reach.live_funcs == funcs_before
         && reach.live_regions == module.regions.len()
         && reach.live_nodes == module.nodes.len()
+        && !consts_need_compaction(module, &reach)?
     {
         let func_remap = module
             .funcs
@@ -191,26 +196,14 @@ fn compute_reachability(
     let patch_callees = build_region_patch_callees(module)?;
     let extra_callees = build_extra_callees(module)?;
 
-    let mut region_stack: Vec<RegionId> = Vec::new();
-    while let Some(fid) = func_queue.pop() {
-        let fdef = module.funcs.get(fid).ok_or(ZirError::FuncOutOfBounds {
-            func: fid,
-            count: f_count,
-        })?;
-        if let Some(callees) = extra_callees.get(fid.index()) {
-            for &cfid in callees {
-                enqueue_func(cfid, f_count, &mut reach, &mut func_queue)?;
-            }
-        }
-        region_stack.push(fdef.body);
-        walk_region_worklist(
-            module,
-            &patch_callees,
-            &mut reach,
-            &mut region_stack,
-            &mut func_queue,
-        )?;
-    }
+    let mut walker = DemandWalker::new(
+        module,
+        &patch_callees,
+        &extra_callees,
+        &mut reach,
+        func_queue,
+    );
+    walker.run()?;
     Ok(reach)
 }
 
@@ -267,7 +260,7 @@ fn seed_root_funcs(
     Ok(())
 }
 
-fn enqueue_func(
+pub(super) fn enqueue_func(
     fid: FuncId,
     func_count: usize,
     reach: &mut Reachability,
@@ -381,102 +374,6 @@ fn record_dynamic_patch_callee(
             by_region.resize_with(module.regions.len(), Vec::new);
         }
         by_region[r_idx].push(callee);
-    }
-    Ok(())
-}
-
-fn walk_region_worklist(
-    module: &ZirModule,
-    patch_callees: &[Vec<FuncId>],
-    reach: &mut Reachability,
-    region_stack: &mut Vec<RegionId>,
-    func_queue: &mut Vec<FuncId>,
-) -> Result<(), ZirError> {
-    let f_count = module.funcs.len();
-    let r_count = module.regions.len();
-    let n_count = module.nodes.len();
-
-    while let Some(rid) = region_stack.pop() {
-        let reg = module.regions.get(rid).ok_or(ZirError::RegionOutOfBounds {
-            region: rid,
-            count: r_count,
-        })?;
-        if reach.regions[rid.index()] {
-            continue;
-        }
-        reach.regions[rid.index()] = true;
-        reach.live_regions += 1;
-
-        if let Some(callees) = patch_callees.get(rid.index()) {
-            for &callee in callees {
-                enqueue_func(callee, f_count, reach, func_queue)?;
-            }
-        }
-
-        for &nid in &reg.nodes {
-            let node = module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
-                node: nid,
-                count: n_count,
-            })?;
-            if !reach.nodes[nid.index()] {
-                reach.nodes[nid.index()] = true;
-                reach.live_nodes += 1;
-            }
-            if let NodeKind::Apply {
-                target: ApplyTarget::Direct(callee),
-            } = node.kind
-            {
-                enqueue_func(callee, f_count, reach, func_queue)?;
-            }
-            push_child_regions(module, node.kind, region_stack)?;
-        }
-    }
-    Ok(())
-}
-
-fn push_child_regions(
-    module: &ZirModule,
-    kind: NodeKind,
-    region_stack: &mut Vec<RegionId>,
-) -> Result<(), ZirError> {
-    match kind {
-        NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => region_stack.push(body),
-        NodeKind::Gamma { branches }
-        | NodeKind::ParBool { branches, .. }
-        | NodeKind::ParFork { branches, .. }
-        | NodeKind::DagSchedule {
-            chunks: branches, ..
-        } => {
-            let slice = checked_region_slice(module, branches)?;
-            region_stack.extend_from_slice(slice);
-        }
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            region_stack.push(body);
-            let arm_slice = module
-                .else_arms(arms)
-                .ok_or(ZirError::PoolRangeOutOfBounds {
-                    pool: "else_arm_pool",
-                    start: arms.start,
-                    len: arms.len,
-                    pool_len: module.else_arm_pool.len(),
-                })?;
-            for arm in arm_slice {
-                region_stack.push(arm.handler);
-            }
-            if let Some(def_region) = default_arm {
-                region_stack.push(def_region);
-            }
-        }
-        NodeKind::Const(_)
-        | NodeKind::Prim(_)
-        | NodeKind::Apply { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::LoadParam { .. }
-        | NodeKind::Return => {}
     }
     Ok(())
 }

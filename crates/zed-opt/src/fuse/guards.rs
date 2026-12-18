@@ -88,18 +88,21 @@ pub(crate) fn reindex_is_strictly_order_preserving(
     src: ValueId,
     info: &NodeRemapInfo,
 ) -> bool {
+    if matches!(
+        info.cert.as_ref().map(|c| &c.detail),
+        Some(ZirWitnessDetail::Identity)
+    ) {
+        return true;
+    }
     let src_has_int_keys = matches!(
         module.edge_fact(src).map(|f| &f.ty),
         Some(ZirType::Array(_) | ZirType::Range(_))
     );
-    if !src_has_int_keys {
-        return false;
-    }
-    match info.cert.as_ref().map(|c| &c.detail) {
-        Some(ZirWitnessDetail::Identity) => true,
-        Some(ZirWitnessDetail::MonotoneIntAffine { slope, .. }) => slope.is_positive(),
-        _ => false,
-    }
+    src_has_int_keys
+        && matches!(
+            info.cert.as_ref().map(|c| &c.detail),
+            Some(ZirWitnessDetail::MonotoneIntAffine { slope, .. }) if slope.is_positive()
+        )
 }
 
 /// Returns `true` iff `scan_nid` (`PrimOp::PrefixScan`) may be lowered into a
@@ -383,7 +386,7 @@ fn node_is_fuse_safe(
     }
 }
 
-fn apply_is_fuse_safe(
+pub(crate) fn apply_is_fuse_safe(
     module: &ZirModule,
     idx: &ModuleIndex,
     nid: NodeId,
@@ -397,12 +400,17 @@ fn apply_is_fuse_safe(
         ApplyTarget::Indirect => node_ins(module, nid)
             .first()
             .copied()
-            .and_then(|callee| lambda_body_of(module, idx, callee))
+            .and_then(|callee| super::analyze_high::callee_lambda_body_of(module, idx, callee))
             .is_some_and(|body| fuse_region_cannot_fail(module, idx, body)),
     }
 }
 
-fn prim_is_fuse_safe(module: &ZirModule, idx: &ModuleIndex, nid: NodeId, op: PrimOp) -> bool {
+pub(crate) fn prim_is_fuse_safe(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    nid: NodeId,
+    op: PrimOp,
+) -> bool {
     if matches!(
         op,
         PrimOp::Reindex | PrimOp::Group | PrimOp::Discard | PrimOp::Classes

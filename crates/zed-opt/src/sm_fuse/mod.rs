@@ -22,6 +22,8 @@ mod tests_cov;
 mod tests_neg;
 #[cfg(test)]
 mod tests_neg_extra;
+#[cfg(test)]
+mod tests_reversed_sc;
 
 use zed_intern::Interner;
 use zed_verify::{SmFuseCert, SmFuseCertSpec, build_sm_fuse_cert, verify_sm_fuse_cert};

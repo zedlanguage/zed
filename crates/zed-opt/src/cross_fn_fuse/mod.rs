@@ -14,8 +14,12 @@ mod clone;
 mod hoist;
 mod hoist_consumer;
 mod hoist_emit;
+mod hoist_intra;
+#[cfg(test)]
+mod hoist_intra_cov_tests;
 mod hoist_map;
 mod hoist_map_emit;
+mod hoist_map_entries;
 mod hoist_map_match;
 mod hoist_map_pipe;
 mod hoist_parfold;
@@ -25,6 +29,8 @@ mod hoist_set;
 mod hoist_slice;
 mod hoist_zip;
 mod lower;
+#[cfg(test)]
+mod map_entries_cov_tests;
 #[cfg(test)]
 mod map_fuse_tests;
 mod map_key_injective;

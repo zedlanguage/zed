@@ -259,7 +259,7 @@ pub(crate) fn shake_deduplicated_residual(
     let (mut shaken, stats) = tree_shake_module(&res.residual_module, &roots)?;
     let consts_removed = prune_unreachable_consts(&mut shaken);
     if stats.funcs_removed == 0 && stats.regions_removed == 0 && stats.nodes_removed == 0 {
-        if consts_removed > 0 {
+        if consts_removed > 0 || shaken.consts.len() != res.residual_module.consts.len() {
             res.residual_module = shaken;
         }
         return Ok((res, dedup));

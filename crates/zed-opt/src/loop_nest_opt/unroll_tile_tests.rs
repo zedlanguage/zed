@@ -214,3 +214,100 @@ fn unroll_tile_and_guarded_else_negative_paths() -> Res {
     assert!(!commit_or_rollback(&mut bad, m2, true));
     Ok(())
 }
+
+#[test]
+fn unroll_tile_enforces_subtree_node_subregion_and_module_budgets() -> Res {
+    // 1. Body exceeding MAX_UNROLL_BODY_NODES (36) is skipped.
+    let mut t_big = Tb::new();
+    let (rb, pvb) = t_big.entry("big_body", &[f_arr_f64(), f_int()])?;
+    let c0b = t_big.ci(rb, 0)?;
+    let z0b = t_big
+        .b
+        .emit_const(rb, ConstVal::F64(CanonF64::new(0.0)), f_f64(), t_big.sp)?
+        .1;
+    let (tbb, tpb) = t_big.reg(RegionKind::ThetaBody, &[f_int(), f_f64()])?;
+    let mut acc = tpb[1];
+    let elem = t_big.pf(tbb, PrimOp::ArrayGet, &[pvb[0], tpb[0]], f_f64())?;
+    for _ in 0..38 {
+        acc = t_big.pf(tbb, PrimOp::Add, &[acc, elem], f_f64())?;
+    }
+    let oneb = t_big.ci(tbb, 1)?;
+    let ivb = t_big.pi(tbb, PrimOp::Add, &[tpb[0], oneb])?;
+    let contb = t_big.pb(tbb, PrimOp::Lt, &[ivb, pvb[1]])?;
+    t_big.b.set_region_results(tbb, &[contb, ivb, acc])?;
+    let ob = t_big.th(rb, tbb, &[c0b, z0b], &[f_int(), f_f64()])?;
+    t_big.b.set_region_results(rb, &[ob[1]])?;
+    let mut m_big = t_big.b.finish();
+    assert_eq!(unroll_inner_counted_thetas(&mut m_big)?, 0);
+
+    // 2. Body exceeding MAX_UNROLL_SUBREGIONS (4) via 2 ElseHandle pairs (5 subregions) is skipped.
+    let mut t_sub = Tb::new();
+    let (rs, pvs) = t_sub.entry("sub_cap", &[f_arr_f64(), f_int()])?;
+    let c0s = t_sub.ci(rs, 0)?;
+    let z0s = t_sub
+        .b
+        .emit_const(rs, ConstVal::F64(CanonF64::new(0.0)), f_f64(), t_sub.sp)?
+        .1;
+    let (tbs, tps) = t_sub.reg(RegionKind::ThetaBody, &[f_int(), f_f64()])?;
+    let mut acc_s = tps[1];
+    for _ in 0..2 {
+        let (eb, eps) = t_sub.reg(RegionKind::ElseBody, &[f_arr_f64(), f_int()])?;
+        let got = t_sub.pf(eb, PrimOp::ArrayGet, &[eps[0], eps[1]], f_f64())?;
+        t_sub.b.set_region_results(eb, &[got])?;
+        let (eh, _) = t_sub.reg(RegionKind::ElseHandler, &[f_int(), f_arr_f64(), f_int()])?;
+        let z = t_sub
+            .b
+            .emit_const(eh, ConstVal::F64(CanonF64::new(0.0)), f_f64(), t_sub.sp)?
+            .1;
+        t_sub.b.set_region_results(eh, &[z])?;
+        let g = t_sub.eh1(tbs, eb, "outOfBounds", eh, &[pvs[0], tps[0]], f_f64())?;
+        acc_s = t_sub.pf(tbs, PrimOp::Add, &[acc_s, g], f_f64())?;
+    }
+    let ones = t_sub.ci(tbs, 1)?;
+    let ivs = t_sub.pi(tbs, PrimOp::Add, &[tps[0], ones])?;
+    let conts = t_sub.pb(tbs, PrimOp::Lt, &[ivs, pvs[1]])?;
+    t_sub.b.set_region_results(tbs, &[conts, ivs, acc_s])?;
+    let os = t_sub.th(rs, tbs, &[c0s, z0s], &[f_int(), f_f64()])?;
+    t_sub.b.set_region_results(rs, &[os[1]])?;
+    let mut m_sub = t_sub.b.finish();
+    assert_eq!(unroll_inner_counted_thetas(&mut m_sub)?, 0);
+
+    // 3. Large module (> 2048 nodes) activates LARGE_MODULE_UNROLL_EXPANDED_NODES (96):
+    //    only a bounded subset of 6 identical dot loops is unrolled, and the result stays valid.
+    let mut t_lm = Tb::new();
+    let (rl, pvl) = t_lm.entry("large_mod", &[f_arr_f64(), f_arr_f64(), f_int()])?;
+    let c0l = t_lm.ci(rl, 0)?;
+    let mut acc_l = t_lm
+        .b
+        .emit_const(rl, ConstVal::F64(CanonF64::new(0.0)), f_f64(), t_lm.sp)?
+        .1;
+    // Pad module past LARGE_MODULE_NODE_CAP (2048).
+    let mut pad = pvl[2];
+    let one_pad = t_lm.ci(rl, 1)?;
+    for _ in 0..2060 {
+        pad = t_lm.pi(rl, PrimOp::Add, &[pad, one_pad])?;
+    }
+    let _ = pad;
+    for _ in 0..6 {
+        let (tbl, tpl) = t_lm.reg(RegionKind::ThetaBody, &[f_int(), f_f64()])?;
+        let ai = t_lm.pf(tbl, PrimOp::ArrayGet, &[pvl[0], tpl[0]], f_f64())?;
+        let bi = t_lm.pf(tbl, PrimOp::ArrayGet, &[pvl[1], tpl[0]], f_f64())?;
+        let prod = t_lm.pf(tbl, PrimOp::Mul, &[ai, bi], f_f64())?;
+        let an = t_lm.pf(tbl, PrimOp::Add, &[tpl[1], prod], f_f64())?;
+        let onel = t_lm.ci(tbl, 1)?;
+        let ivl = t_lm.pi(tbl, PrimOp::Add, &[tpl[0], onel])?;
+        let contl = t_lm.pb(tbl, PrimOp::Lt, &[ivl, pvl[2]])?;
+        t_lm.b.set_region_results(tbl, &[contl, ivl, an])?;
+        let ol = t_lm.th(rl, tbl, &[c0l, acc_l], &[f_int(), f_f64()])?;
+        acc_l = ol[1];
+    }
+    t_lm.b.set_region_results(rl, &[acc_l])?;
+    let mut m_lm = t_lm.b.finish();
+    let unrolled = unroll_inner_counted_thetas(&mut m_lm)?;
+    assert!(
+        (1..6).contains(&unrolled),
+        "expected large-module budget to cap unrolling between 1 and 5 of 6 loops, got {unrolled}"
+    );
+    validate_module(&m_lm)?;
+    Ok(())
+}

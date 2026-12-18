@@ -330,6 +330,42 @@ pub(crate) fn widened_exit_facts(res_facts: &[EdgeFact]) -> Vec<EdgeFact> {
         .collect()
 }
 
+/// Builds widened `Theta` exit-carrier facts for all non-`State` results.
+pub(crate) fn non_state_exit_facts(
+    res_facts: &[EdgeFact],
+    state_slots: &[Option<usize>],
+) -> Vec<EdgeFact> {
+    let filtered: Vec<EdgeFact> = res_facts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| state_slots.get(*i).copied().flatten().is_none())
+        .map(|(_, f)| f.clone())
+        .collect();
+    widened_exit_facts(&filtered)
+}
+
+/// Reassembles final function results from `Theta` outputs, taking linear
+/// `State(_)` results from their shared parameter slot and all other results
+/// from the dedicated exit-carrier slice.
+pub(crate) fn assemble_theta_results(
+    theta_outs: &[ValueId],
+    slot_offset: usize,
+    exit_offset: usize,
+    state_slots: &[Option<usize>],
+) -> Vec<ValueId> {
+    let mut out = Vec::with_capacity(state_slots.len());
+    let mut exit_cursor = exit_offset;
+    for &slot_opt in state_slots {
+        if let Some(s_idx) = slot_opt {
+            out.push(theta_outs[slot_offset + s_idx]);
+        } else {
+            out.push(theta_outs[exit_cursor]);
+            exit_cursor += 1;
+        }
+    }
+    out
+}
+
 pub(crate) fn emit_sentinel(
     b: &mut ModuleBuilder,
     rid: RegionId,
@@ -339,6 +375,10 @@ pub(crate) fn emit_sentinel(
     let (cv, cf) = match &fact.ty {
         ZirType::Unit => (ConstVal::Unit, EdgeFact::typed(ZirType::Unit)),
         ZirType::Bool => (ConstVal::Bool(false), EdgeFact::typed(ZirType::Bool)),
+        ZirType::Atom(Some(sym)) => (
+            ConstVal::Atom(*sym),
+            EdgeFact::typed(ZirType::Atom(Some(*sym))),
+        ),
         ZirType::Int => {
             if fact.value_repr() == ValueRepr::UnboxedScalar {
                 let k = fact
@@ -364,6 +404,12 @@ pub(crate) fn emit_sentinel(
             ConstVal::F32(CanonF32::new(0.0)),
             EdgeFact::typed(ZirType::F32),
         ),
+        ZirType::State(_) => {
+            return Err(ZirError::RegionOutOfBounds {
+                region: rid,
+                count: 0,
+            });
+        }
         _ => (ConstVal::Unit, EdgeFact::typed(ZirType::Unit)),
     };
     Ok(b.emit_const(rid, cv, cf, span)?.1)

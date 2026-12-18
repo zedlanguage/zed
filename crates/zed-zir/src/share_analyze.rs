@@ -12,9 +12,10 @@ use crate::ir::{
     ApplyTarget, FuncId, NodeId, NodeKind, PortOp, PrimOp, RegionId, ValueId, ZirModule,
 };
 use crate::par_fork_io::{try_for_each_par_boundary_val, try_for_each_par_or_dag_io_edge};
-use crate::share::{FuncShareSummary, ShareError, ShareMode, SharePlan, ShareRoots};
+use crate::rc_borrow::value_needs_rc;
+use crate::share::{FuncShareSummary, PromoteSite, ShareError, ShareMode, SharePlan, ShareRoots};
 use crate::share_graph::{RegionShareMeta, build_region_share_meta, crosses_parallel_boundary};
-use crate::share_lift::emit_lambda_nesting_edges;
+use crate::share_lift::{emit_lambda_nesting_edges, has_any_sharing_seed};
 use crate::share_prim::{prim_slot_aliases, value_may_hold_payload_atom};
 use crate::share_promote::collect_required_promote_sites;
 use crate::validate::validate_module;
@@ -25,11 +26,16 @@ pub fn analyze_share(module: &ZirModule, roots: &ShareRoots) -> Result<SharePlan
     roots.validate(module)?;
 
     let meta = build_region_share_meta(module, roots);
+    if !has_any_sharing_seed(module, roots, &meta) {
+        let modes = vec![ShareMode::Local; module.values.len()];
+        return Ok(materialize_plan(module, &meta, &modes, Vec::new()));
+    }
     let mut solver = ShareSolver::new(module, roots, &meta);
     solver.seed_roots();
     solver.collect_constraints();
     let modes = solver.solve_monotone();
-    Ok(materialize_plan(module, roots, &meta, &modes))
+    let promotes = collect_required_promote_sites(module, roots, &meta, &modes);
+    Ok(materialize_plan(module, &meta, &modes, promotes))
 }
 
 struct ShareSolver<'a> {
@@ -237,17 +243,18 @@ impl<'a> ShareSolver<'a> {
             if self.roots.parallel_regions.contains(&body) {
                 self.seed(lam_val);
             }
-            for &fp in breg.params.iter().take(param_count) {
-                self.link_bi(lam_val, fp);
+            for &v in breg.params.iter().take(param_count).chain(&breg.results) {
+                if value_needs_rc(self.module, v) {
+                    self.link_bi(lam_val, v);
+                }
             }
             for (j, &cap) in inputs.iter().enumerate() {
-                self.link_dir(lam_val, cap);
+                if value_needs_rc(self.module, cap) {
+                    self.link_dir(lam_val, cap);
+                }
                 for &cap_param in breg.params.iter().skip(param_count + j).take(1) {
                     self.link_bi(cap, cap_param);
                 }
-            }
-            for &res in &breg.results {
-                self.link_bi(lam_val, res);
             }
         }
     }
@@ -270,11 +277,10 @@ impl<'a> ShareSolver<'a> {
 
     fn wire_indirect_apply(&mut self, inputs: &[ValueId], outputs: &[ValueId]) {
         for &callee in inputs.iter().take(1) {
-            for &arg in inputs.iter().skip(1) {
-                self.link_bi(callee, arg);
-            }
-            for &out in outputs {
-                self.link_bi(callee, out);
+            for &v in inputs.iter().skip(1).chain(outputs) {
+                if value_needs_rc(self.module, v) {
+                    self.link_bi(callee, v);
+                }
             }
         }
     }
@@ -448,9 +454,9 @@ pub(crate) fn else_handler_regions(
 
 fn materialize_plan(
     module: &ZirModule,
-    roots: &ShareRoots,
     meta: &RegionShareMeta,
     modes: &[ShareMode],
+    promote_to_atomic: Vec<PromoteSite>,
 ) -> SharePlan {
     let mut value_modes = DenseMap::with_capacity(module.values.len());
     for (idx, &m) in modes.iter().enumerate() {
@@ -478,7 +484,6 @@ fn materialize_plan(
     for (idx, &par) in meta.region_parallel.iter().enumerate() {
         region_parallel.insert(RegionId(idx as u32), par);
     }
-    let promote_to_atomic = collect_required_promote_sites(module, roots, meta, modes);
     let mut plan = SharePlan {
         value_modes,
         func_summaries,

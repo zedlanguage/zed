@@ -3,8 +3,9 @@
 //!
 //! Scans straight-line pure acyclic ZIR regions (`Function`, `ThetaBody`,
 //! `GammaBranch`, `Lambda`) for isomorphic 2-lane (`f64x2`/`i64x2`) and
-//! 4-lane (`f32x4`/`i32x4`/`f64x4` when `vector_bits >= 256`) trees of
-//! independent side-effect-free arithmetic operations while enforcing:
+//! 4-lane (`f32x4`/`i32x4`/`f64x4`/`i64x4` when `vector_bits >= 256`) trees of
+//! independent side-effect-free arithmetic operations and contiguous loads/stores
+//! while enforcing:
 //! - **Zero FMA contraction**: `a * b + c` remains separate `Mul` and `Add`
 //!   packs (bit-identical IEEE-754 results for `-0.0`, subnormals, `±Inf`, `NaN`).
 //! - **Zero reassociation**: lane operand order is never reordered.
@@ -19,7 +20,9 @@
 #![forbid(unsafe_code)]
 
 mod analyze;
+mod iso;
 mod mem;
+mod score;
 
 use zed_hash::{FastHashSet, Hasher};
 use zed_num::Int;
@@ -63,14 +66,14 @@ pub enum SlpOp {
     BitOr,
     /// Bitwise XOR on machine-word `i64`.
     BitXor,
-    /// Contiguous 2-lane `FlatF64`/`FlatI64` element vector load.
+    /// Contiguous 2-lane or 4-lane `FlatF64`/`FlatI64` element vector load.
     VecLoad,
-    /// Contiguous 2-lane `FlatF64`/`FlatI64` element vector store.
+    /// Contiguous 2-lane or 4-lane `FlatF64`/`FlatI64` element vector store.
     VecStore,
 }
 
 impl SlpOp {
-    /// Operand arity (`1` for unary `Sqrt`/`Neg`/`Abs`, `2` for binary ops).
+    /// Operand arity (`1` for unary `Sqrt`/`Neg`/`Abs`, `2` for binary ops, `3` for `VecStore`).
     #[inline]
     #[must_use]
     pub const fn arity(self) -> usize {
@@ -441,3 +444,6 @@ pub(super) fn i64_proved_no_overflow(
 #[cfg(test)]
 #[path = "slp_vec_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod iso_mem_tests;

@@ -47,18 +47,18 @@ pub(crate) fn check_guards(
             reason: SkipReason::FuelBoundedLoop,
         });
     }
-    let mut regions_to_check = vec![consumer.body_region];
+    let mut regions_to_check = vec![(consumer.body_region, consumer.access.elem_node)];
     for st in stages {
-        regions_to_check.push(st.body_region);
+        regions_to_check.push((st.body_region, st.access.elem_node));
     }
-    for rid in regions_to_check {
+    for (rid, elem_nid) in regions_to_check {
         if config.respect_par_boundaries && region_tree_has_par_boundary(module, rid) {
             return Err(StreamBridgeSkip {
                 node: outer,
                 reason: SkipReason::ParTemporalBoundary,
             });
         }
-        if region_tree_has_effect(module, idx, rid) {
+        if region_tree_has_effect(module, idx, rid, Some(elem_nid)) {
             return Err(StreamBridgeSkip {
                 node: outer,
                 reason: SkipReason::EffectfulPredicate,
@@ -153,7 +153,12 @@ fn region_tree_has_par_boundary(module: &ZirModule, root: RegionId) -> bool {
     false
 }
 
-fn region_tree_has_effect(module: &ZirModule, idx: &ModuleIndex, root: RegionId) -> bool {
+fn region_tree_has_effect(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    root: RegionId,
+    allowed_elem: Option<NodeId>,
+) -> bool {
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
         for (nid, node) in module
@@ -163,6 +168,9 @@ fn region_tree_has_effect(module: &ZirModule, idx: &ModuleIndex, root: RegionId)
             .flat_map(|r| r.nodes.iter().copied())
             .filter_map(|nid| module.nodes.get(nid).map(|n| (nid, n)))
         {
+            if allowed_elem == Some(nid) {
+                continue;
+            }
             if matches!(
                 node.kind,
                 NodeKind::PortCall { .. } | NodeKind::Apply { .. }

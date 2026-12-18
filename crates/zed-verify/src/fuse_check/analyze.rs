@@ -1,20 +1,20 @@
 //! Independent `O(V + E)` counted-loop and High-ZIR certificate node analyzer.
 
 use zed_ds::Id;
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_zir::{EdgeFact, NodeId, NodeKind, NodeRemapInfo, Region, RegionId, ValueId, ZirModule};
 
 use crate::cert::BuilderKind;
 
 use super::analyze_high::analyze_high_node;
 use super::analyze_loop::{
-    body_uses_idx_outside_skip, find_sole_theta_in_region, match_induction_step,
-    match_len_positive_guard, match_source_read,
+    body_uses_idx_outside_skip, match_induction_step, match_len_positive_guard, match_source_read,
 };
 use super::guards::{
     check_region_fuse_safe, const_i64_val, first_impure_node, proved_positive_int,
 };
 use super::index::{VerifyIndex, gamma_brs, node_ins, node_outs};
+use super::prune::{unwrap_non_atom_guards, validate_guarded_branches, value_outside_regions};
 use super::roles::classify_loop_role;
 use super::roles_ext::MergerOrderKind;
 use super::{FuseCheckContext, FuseCheckError};
@@ -125,6 +125,12 @@ pub(crate) enum HighOp {
         pred_fn: ValueId,
         pred_arity: usize,
     },
+    WhereMap {
+        src: ValueId,
+        map_fn: ValueId,
+        map_arity: usize,
+        skip_sym: SymId,
+    },
     Group {
         src: ValueId,
         key_fn: ValueId,
@@ -139,11 +145,12 @@ pub(crate) enum HighOp {
 }
 
 impl HighOp {
-    pub(crate) const fn consumer_builder_kind(&self) -> BuilderKind {
+    pub(crate) const fn consumer_builder_kind(&self) -> Option<BuilderKind> {
         match self {
-            Self::Reindex { .. } | Self::Discard { .. } => BuilderKind::Appender,
-            Self::PrefixScan { .. } => BuilderKind::Merger,
-            Self::Group { .. } => BuilderKind::GroupMerger,
+            Self::Reindex { .. } | Self::Discard { .. } => Some(BuilderKind::Appender),
+            Self::PrefixScan { .. } => Some(BuilderKind::Merger),
+            Self::Group { .. } => Some(BuilderKind::GroupMerger),
+            Self::WhereMap { .. } => None,
         }
     }
 
@@ -151,6 +158,7 @@ impl HighOp {
         match self {
             Self::Reindex { src, .. }
             | Self::Discard { src, .. }
+            | Self::WhereMap { src, .. }
             | Self::Group { src, .. }
             | Self::PrefixScan { src, .. } => *src,
         }
@@ -206,6 +214,7 @@ pub(crate) fn analyze_cert_node(
                 theta_nid: nid,
                 body,
                 expected_len: None,
+                len_param: None,
                 guard_val: None,
                 override_outs: None,
             };
@@ -236,11 +245,12 @@ struct ThetaSite {
     theta_nid: NodeId,
     body: RegionId,
     expected_len: Option<ValueId>,
+    len_param: Option<ValueId>,
     guard_val: Option<ValueId>,
     override_outs: Option<Vec<ValueId>>,
 }
 
-fn replay_err(step: usize, reason: &'static str) -> FuseCheckError {
+pub(crate) fn replay_err(step: usize, reason: &'static str) -> FuseCheckError {
     FuseCheckError::ReplayMismatch { step, reason }
 }
 
@@ -258,12 +268,13 @@ fn analyze_guarded_loop(
     branches: zed_zir::IdSpan,
     step_idx: usize,
 ) -> Result<CountedLoop, FuseCheckError> {
-    let brs = gamma_brs(module, branches);
-    let g_in = node_ins(module, gamma_nid);
-    if brs.len() != 2 || g_in.len() != 1 {
+    let unwrapped = unwrap_non_atom_guards(module, idx, gamma_nid, branches);
+    let brs = gamma_brs(module, unwrapped.inner_branches);
+    let g_in = node_ins(module, unwrapped.inner_gamma);
+    if brs.len() != 2 || !(g_in.len() == 1 || g_in.len() == 2) {
         return Err(replay_err(
             step_idx,
-            "guarded loop Gamma must have 2 branches and 1 selector",
+            "guarded loop Gamma must have 2 branches and 1-2 inputs",
         ));
     }
     let g_outs = node_outs(module, gamma_nid).to_vec();
@@ -276,34 +287,8 @@ fn analyze_guarded_loop(
     let Some(expected_len) = match_len_positive_guard(module, idx, cond_nid) else {
         return Err(replay_err(step_idx, "missing 0 < len loop guard"));
     };
-    let (Some(empty_br), Some(loop_br)) = (module.regions.get(brs[0]), module.regions.get(brs[1]))
-    else {
-        return Err(replay_err(step_idx, "missing empty or loop branch"));
-    };
-    if !empty_br.params.is_empty()
-        || !loop_br.params.is_empty()
-        || empty_br.results.len() != g_outs.len()
-        || loop_br.results.len() != g_outs.len()
-        || !empty_br
-            .nodes
-            .iter()
-            .all(|&n| matches!(module.nodes.get(n).map(|x| x.kind), Some(NodeKind::Return)))
-    {
-        return Err(replay_err(
-            step_idx,
-            "guarded loop empty/loop branch shape mismatch",
-        ));
-    }
-    let Some((theta_nid, theta_body)) = find_sole_theta_in_region(module, loop_br) else {
-        return Err(replay_err(step_idx, "loop branch lacks sole Theta"));
-    };
-    let t_outs = node_outs(module, theta_nid);
-    if t_outs.len() != g_outs.len() + 1 || loop_br.results.as_slice() != &t_outs[1..] {
-        return Err(replay_err(
-            step_idx,
-            "loop branch results do not forward Theta accumulators",
-        ));
-    }
+    let (empty_br, theta_nid, theta_body, len_param) =
+        validate_guarded_branches(module, brs, g_in, &g_outs, expected_len, step_idx)?;
     let site = ThetaSite {
         rid,
         outer_node: gamma_nid,
@@ -311,15 +296,26 @@ fn analyze_guarded_loop(
         theta_nid,
         body: theta_body,
         expected_len: Some(expected_len),
+        len_param,
         guard_val: Some(g_in[0]),
         override_outs: Some(g_outs),
     };
-    let cl = analyze_theta_core(module, idx, interner, site, step_idx)?;
-    if empty_br.results.as_slice() != cl.acc_inits.as_slice() {
+    let mut cl = analyze_theta_core(module, idx, interner, site, step_idx)?;
+    if empty_br.results.as_slice() != cl.acc_inits.as_slice()
+        || !cl
+            .acc_inits
+            .iter()
+            .all(|&v| value_outside_regions(module, v, &unwrapped.unwrapped_regions))
+    {
         return Err(replay_err(
             step_idx,
             "empty branch results do not match Theta initial accumulators",
         ));
+    }
+    for (v, ret_v) in unwrapped.checked_vals {
+        if v == cl.src {
+            cl.src_internal_uses += 1 + u32::from(ret_v);
+        }
     }
     Ok(cl)
 }
@@ -424,7 +420,7 @@ fn extract_theta_induction_and_source(
     step_idx: usize,
 ) -> Result<InductionParts, FuseCheckError> {
     let idx_param = reg.params[0];
-    let Some((next_i_nid, one_nid, cont_nid, len_val)) =
+    let Some((next_i_nid, one_nid, cont_nid, bound_val)) =
         match_induction_step(module, idx, site.body, reg, idx_param)
     else {
         return Err(replay_err(
@@ -432,12 +428,17 @@ fn extract_theta_induction_and_source(
             "Theta induction step is not i + 1 < len",
         ));
     };
-    if site.expected_len.is_some_and(|exp| exp != len_val) {
-        return Err(replay_err(
-            step_idx,
-            "Theta bound does not match empty-guard length",
-        ));
-    }
+    let len_val = if let Some(exp) = site.expected_len {
+        if bound_val != exp && site.len_param != Some(bound_val) {
+            return Err(replay_err(
+                step_idx,
+                "Theta bound does not match empty-guard length",
+            ));
+        }
+        exp
+    } else {
+        bound_val
+    };
     let Some((src, elem_get_nid, elem_val, _, src_internal_uses)) =
         match_source_read(module, idx, site.body, reg, idx_param, len_val)
     else {

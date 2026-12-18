@@ -3,6 +3,7 @@
 use zed_ds::Id;
 
 use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, PortOp, PrimOp, RegionId, ValueId};
+use crate::rc_borrow::value_needs_rc;
 use crate::share::ShareError;
 use crate::share_analyze::{else_catch_hub, else_handler_regions};
 use crate::share_prim::{prim_slot_aliases, value_may_hold_payload_atom};
@@ -140,7 +141,7 @@ impl VerifyCtx<'_> {
                 self.require_shared(body, Some(nid), lam_val, "lambda with parallel body")?;
             }
             for &fp in breg.params.iter().take(param_count) {
-                if self.mode(lam_val) != self.mode(fp) {
+                if value_needs_rc(self.module, fp) && self.mode(lam_val) != self.mode(fp) {
                     return Err(ShareError::ClosureShareMismatch {
                         node: nid,
                         lhs: lam_val,
@@ -150,7 +151,10 @@ impl VerifyCtx<'_> {
                 }
             }
             for (j, &cap) in inputs.iter().enumerate() {
-                if self.mode(lam_val).is_shared() && self.mode(cap).is_local() {
+                if value_needs_rc(self.module, cap)
+                    && self.mode(lam_val).is_shared()
+                    && self.mode(cap).is_local()
+                {
                     return Err(ShareError::ClosureShareMismatch {
                         node: nid,
                         lhs: lam_val,
@@ -170,7 +174,7 @@ impl VerifyCtx<'_> {
                 }
             }
             for &res in &breg.results {
-                if self.mode(lam_val) != self.mode(res) {
+                if value_needs_rc(self.module, res) && self.mode(lam_val) != self.mode(res) {
                     return Err(ShareError::ClosureShareMismatch {
                         node: nid,
                         lhs: lam_val,
@@ -229,7 +233,7 @@ impl VerifyCtx<'_> {
         for &callee in inputs.iter().take(1) {
             let cm = self.mode(callee);
             for &arg in inputs.iter().skip(1) {
-                if self.mode(arg) != cm {
+                if value_needs_rc(self.module, arg) && self.mode(arg) != cm {
                     return Err(ShareError::ClosureShareMismatch {
                         node: nid,
                         lhs: callee,
@@ -239,7 +243,7 @@ impl VerifyCtx<'_> {
                 }
             }
             for &out in outputs {
-                if self.mode(out) != cm {
+                if value_needs_rc(self.module, out) && self.mode(out) != cm {
                     return Err(ShareError::ClosureShareMismatch {
                         node: nid,
                         lhs: callee,

@@ -7,6 +7,7 @@
 use zed_verify::TraceOrderCert;
 use zed_zir::{CpuTierSpec, IntrinsicId, TargetArch, ZirModule, cpu_feat};
 
+use crate::slp_vec::{SlpConfig, SlpModulePlan, plan_strict_ieee_slp};
 use crate::vectorize::{
     LoopVecPlan, SimdElemKind, SimdIsaKind, SimdTargetSpec, SlpPackPlan, VecError,
     plan_module_loop_vectorization, plan_module_slp_packs,
@@ -28,8 +29,18 @@ pub struct TierVectorPlan {
     pub active_intrinsics: Vec<IntrinsicId>,
     /// Per-tier loop vectorization plan (`None` on scalar-only targets).
     pub loop_plan: Option<LoopVecPlan>,
-    /// Per-tier SLP isomorphic pack plan (`None` on scalar-only targets).
+    /// Per-tier legacy SLP isomorphic pack plan (`None` on scalar-only targets).
     pub slp_plan: Option<SlpPackPlan>,
+    /// Per-tier strict-IEEE horizontal SLP plan (`None` on scalar-only or disallowed targets).
+    pub strict_slp_plan: Option<SlpModulePlan>,
+}
+
+/// Builds a strict-IEEE [`SlpConfig`] for `tier` with explicit global `@cryptosafe` flag.
+#[must_use]
+pub fn slp_config_for_tier(tier: &CpuTierSpec, is_cryptosafe: bool) -> SlpConfig {
+    let mut target = simd_target_for_tier(tier);
+    target.is_cryptosafe_target = is_cryptosafe;
+    SlpConfig::for_target(target)
 }
 
 /// Maps a [`CpuTierSpec`] to the exact [`SimdTargetSpec`] used by `zed-opt`.
@@ -134,9 +145,10 @@ pub fn plan_tier_vectorization(
         .collect();
     let allow_simd =
         target_spec.isa != SimdIsaKind::ScalarOnly && (!eff_crypto || tier.ct_dit_active);
-    let (loop_plan, slp_plan) = if !allow_simd {
-        (None, None)
+    let (loop_plan, slp_plan, strict_slp_plan) = if !allow_simd {
+        (None, None, None)
     } else {
+        let strict_cfg = slp_config_for_tier(tier, is_cryptosafe);
         (
             Some(plan_module_loop_vectorization(
                 module,
@@ -146,6 +158,7 @@ pub fn plan_tier_vectorization(
                 eff_crypto,
             )?),
             Some(plan_module_slp_packs(module, target_spec, eff_crypto)?),
+            Some(plan_strict_ieee_slp(module, &strict_cfg)?),
         )
     };
     Ok(TierVectorPlan {
@@ -156,6 +169,7 @@ pub fn plan_tier_vectorization(
         active_intrinsics,
         loop_plan,
         slp_plan,
+        strict_slp_plan,
     })
 }
 

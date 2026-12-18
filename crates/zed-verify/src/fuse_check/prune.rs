@@ -1,9 +1,15 @@
 //! `O(V + E)` iterative orphaned-pure-definition cleanup for fusion replay.
 
 use zed_ds::Id;
-use zed_zir::{NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{
+    IdSpan, NodeId, NodeKind, PrimOp, Purity, Region, RegionId, ValueId, ValueOrigin, ZirModule,
+};
 
-use super::index::{EditBatch, collect_child_regions, node_ins, node_outs};
+use super::analyze::replay_err;
+use super::analyze_loop::find_sole_theta_in_region;
+use super::error::FuseCheckError;
+use super::guards::type_admits_atom;
+use super::index::{EditBatch, VerifyIndex, collect_child_regions, gamma_brs, node_ins, node_outs};
 pub(crate) use super::unique_alias::{
     downgrade_shared_container_aliases, find_multi_use_unique_values,
 };
@@ -218,6 +224,8 @@ fn is_orphan_prunable(module: &ZirModule, nid: NodeId) -> bool {
                     | PrimOp::TupleMake
                     | PrimOp::RecordMake
                     | PrimOp::RangeMake { .. }
+                    | PrimOp::SeqOrderedValues
+                    | PrimOp::IsAnyAtom
             ),
             _ => false,
         }
@@ -247,4 +255,197 @@ fn enqueue_region(rid: RegionId, visited: &mut [bool], queue: &mut Vec<RegionId>
         *slot = true;
         queue.push(rid);
     }
+}
+
+pub(crate) struct UnwrappedGuard {
+    pub(crate) inner_gamma: NodeId,
+    pub(crate) inner_branches: IdSpan,
+    pub(crate) checked_vals: Vec<(ValueId, bool)>,
+    pub(crate) unwrapped_regions: Vec<RegionId>,
+}
+
+pub(crate) fn unwrap_non_atom_guards(
+    module: &ZirModule,
+    idx: &VerifyIndex,
+    gamma_nid: NodeId,
+    branches: IdSpan,
+) -> UnwrappedGuard {
+    let mut cur_gamma = gamma_nid;
+    let mut cur_branches = branches;
+    let mut checked_vals = Vec::new();
+    let mut unwrapped_regions = Vec::new();
+    for _ in 0..4 {
+        let Some((v, ret_v, false_br, next_gamma, next_branches)) =
+            step_non_atom_guard(module, idx, cur_gamma, cur_branches)
+        else {
+            break;
+        };
+        checked_vals.push((v, ret_v));
+        unwrapped_regions.push(false_br);
+        cur_gamma = next_gamma;
+        cur_branches = next_branches;
+    }
+    UnwrappedGuard {
+        inner_gamma: cur_gamma,
+        inner_branches: cur_branches,
+        checked_vals,
+        unwrapped_regions,
+    }
+}
+
+fn step_non_atom_guard(
+    module: &ZirModule,
+    idx: &VerifyIndex,
+    gamma_nid: NodeId,
+    branches: IdSpan,
+) -> Option<(ValueId, bool, RegionId, NodeId, IdSpan)> {
+    let brs = gamma_brs(module, branches);
+    let g_in = node_ins(module, gamma_nid);
+    let g_outs = node_outs(module, gamma_nid);
+    if brs.len() != 2 || g_in.len() != 1 || idx.use_count(g_in[0]) != 1 {
+        return None;
+    }
+    let sel_nid = idx.producer(g_in[0])?;
+    if !matches!(
+        module.nodes.get(sel_nid).map(|n| n.kind),
+        Some(NodeKind::Prim(PrimOp::IsAnyAtom))
+    ) {
+        return None;
+    }
+    let &[v] = node_ins(module, sel_nid) else {
+        return None;
+    };
+    if !module
+        .edge_fact(v)
+        .is_some_and(|f| !type_admits_atom(&f.ty))
+    {
+        return None;
+    }
+    let (false_br, true_br) = (module.regions.get(brs[0])?, module.regions.get(brs[1])?);
+    if !false_br.params.is_empty()
+        || !true_br.params.is_empty()
+        || true_br.results.len() != g_outs.len()
+        || !true_br
+            .nodes
+            .iter()
+            .all(|&n| matches!(module.nodes.get(n).map(|x| x.kind), Some(NodeKind::Return)))
+    {
+        return None;
+    }
+    let (next_gamma, next_brs) = find_sole_setup_gamma(module, false_br)?;
+    if false_br.results.as_slice() != node_outs(module, next_gamma) {
+        return None;
+    }
+    Some((
+        v,
+        true_br.results.as_slice() == [v],
+        brs[0],
+        next_gamma,
+        next_brs,
+    ))
+}
+
+fn find_sole_setup_gamma(module: &ZirModule, reg: &Region) -> Option<(NodeId, IdSpan)> {
+    let mut found = None;
+    for &nid in &reg.nodes {
+        match module.nodes.get(nid)?.kind {
+            NodeKind::Gamma { branches } => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((nid, branches));
+            }
+            NodeKind::Return | NodeKind::Const(_) | NodeKind::LoadParam { .. } => {}
+            NodeKind::Prim(
+                PrimOp::IsAnyAtom
+                | PrimOp::SeqOrderedValues
+                | PrimOp::ArrayLen
+                | PrimOp::RangeLen
+                | PrimOp::Lt,
+            ) => {}
+            _ => return None,
+        }
+    }
+    found
+}
+
+pub(crate) fn value_outside_regions(
+    module: &ZirModule,
+    v: ValueId,
+    forbidden: &[RegionId],
+) -> bool {
+    if forbidden.is_empty() {
+        return true;
+    }
+    let Some(vd) = module.values.get(v) else {
+        return false;
+    };
+    let def_reg = match vd.origin {
+        ValueOrigin::RegionParam { region, .. } => region,
+        ValueOrigin::NodeOutput { node, .. } => match module.nodes.get(node) {
+            Some(n) => n.region,
+            None => return false,
+        },
+    };
+    !forbidden.contains(&def_reg)
+}
+
+pub(crate) fn validate_guarded_branches<'a>(
+    module: &'a ZirModule,
+    brs: &[RegionId],
+    g_in: &[ValueId],
+    g_outs: &[ValueId],
+    expected_len: ValueId,
+    step_idx: usize,
+) -> Result<(&'a zed_zir::Region, NodeId, RegionId, Option<ValueId>), FuseCheckError> {
+    let (Some(empty_br), Some(loop_br)) = (module.regions.get(brs[0]), module.regions.get(brs[1]))
+    else {
+        return Err(FuseCheckError::ReplayMismatch {
+            step: step_idx,
+            reason: "missing empty or loop branch",
+        });
+    };
+    let len_param = if g_in.len() == 2 {
+        if g_in[1] != expected_len || empty_br.params.len() != 1 || loop_br.params.len() != 1 {
+            return Err(replay_err(
+                step_idx,
+                "guarded loop length-param Gamma shape mismatch",
+            ));
+        }
+        Some(loop_br.params[0])
+    } else if !empty_br.params.is_empty() || !loop_br.params.is_empty() {
+        return Err(replay_err(
+            step_idx,
+            "guarded loop empty/loop branch shape mismatch",
+        ));
+    } else {
+        None
+    };
+    let empty_ret_only = empty_br
+        .nodes
+        .iter()
+        .all(|&n| matches!(module.nodes.get(n).map(|x| x.kind), Some(NodeKind::Return)));
+    if empty_br.results.len() != g_outs.len()
+        || loop_br.results.len() != g_outs.len()
+        || !empty_ret_only
+    {
+        return Err(replay_err(
+            step_idx,
+            "guarded loop empty/loop branch shape mismatch",
+        ));
+    }
+    let Some((theta_nid, theta_body)) = find_sole_theta_in_region(module, loop_br) else {
+        return Err(FuseCheckError::ReplayMismatch {
+            step: step_idx,
+            reason: "loop branch lacks sole Theta",
+        });
+    };
+    let t_outs = node_outs(module, theta_nid);
+    if t_outs.len() != g_outs.len() + 1 || loop_br.results.as_slice() != &t_outs[1..] {
+        return Err(replay_err(
+            step_idx,
+            "loop branch results do not forward Theta accumulators",
+        ));
+    }
+    Ok((empty_br, theta_nid, theta_body, len_param))
 }

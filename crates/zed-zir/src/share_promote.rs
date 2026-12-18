@@ -16,6 +16,7 @@ struct PromoteCtx<'a> {
     modes: &'a [ShareMode],
     deepest_shared_lambdas: &'a [Option<(u32, NodeId, ValueId)>],
     seen_par_outer: FastHashSet<(RegionId, ValueId)>,
+    seen_lam_outer: FastHashSet<(NodeId, ValueId)>,
 }
 
 impl PromoteCtx<'_> {
@@ -49,15 +50,18 @@ impl PromoteCtx<'_> {
         if crosses_parallel_boundary(self.module, self.meta, rid, val) {
             self.push_parallel_boundary_sites(rid, node, slot, val, sites);
         }
-        if self
-            .meta
-            .deepest_shared_crossed_lambda(self.module, self.deepest_shared_lambdas, rid, val)
-            .is_some()
+        if let Some((lam_nid, _lam_val)) = self.meta.deepest_shared_crossed_lambda(
+            self.module,
+            self.deepest_shared_lambdas,
+            rid,
+            val,
+        ) && self.seen_lam_outer.insert((lam_nid, val))
         {
+            let lam_region = self.module.nodes.get(lam_nid).map_or(rid, |n| n.region);
             sites.push(PromoteSite {
-                region: rid,
-                node,
-                slot,
+                region: lam_region,
+                node: Some(lam_nid),
+                slot: OUTER_REF_SLOT,
                 value: val,
                 kind: PromoteKind::SharedLambdaCapture,
             });
@@ -282,6 +286,7 @@ pub(crate) fn collect_required_promote_sites(
         modes,
         deepest_shared_lambdas: &deepest_shared_lambdas,
         seen_par_outer: FastHashSet::default(),
+        seen_lam_outer: FastHashSet::default(),
     };
     let mut sites: Vec<PromoteSite> = Vec::new();
     for (nid, _) in module.nodes.iter_enumerated() {

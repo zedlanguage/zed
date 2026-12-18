@@ -173,11 +173,17 @@ fn step_stage_props(
             pred_arity,
             is_array_out,
             ..
+        }
+        | ProducerStage::HighWhereMap {
+            node,
+            map_arity: pred_arity,
+            is_array_out,
+            ..
         } => {
             if *pred_arity == 2 && !*key_ok {
                 return Err(FuseCheckError::KeyValidityViolation {
                     node: *node,
-                    reason: "2-arg HighDiscard predicate requires valid logical keys",
+                    reason: "2-arg HighDiscard/HighWhereMap requires valid logical keys",
                 });
             }
             *idx_ok = false;
@@ -191,24 +197,37 @@ fn step_stage_props(
             info,
             is_array_out,
             ..
-        } => {
-            if !*key_ok {
-                return Err(FuseCheckError::KeyValidityViolation {
-                    node: *node,
-                    reason: "HighReindex requires valid logical keys from upstream",
-                });
-            }
-            let is_id = info
-                .cert
-                .as_ref()
-                .is_some_and(|c| matches!(c.detail, ZirWitnessDetail::Identity));
-            if !is_id {
-                *idx_ok = false;
-                if *is_array_out {
-                    *key_ok = false;
-                }
-            }
+        } => step_reindex_props(*node, info, *is_array_out, idx_ok, key_ok)?,
+    }
+    Ok(())
+}
+
+fn step_reindex_props(
+    node: NodeId,
+    info: &zed_zir::NodeRemapInfo,
+    is_array_out: bool,
+    idx_ok: &mut bool,
+    key_ok: &mut bool,
+) -> Result<(), FuseCheckError> {
+    if !*key_ok {
+        return Err(FuseCheckError::KeyValidityViolation {
+            node,
+            reason: "HighReindex requires valid logical keys from upstream",
+        });
+    }
+    let is_id = info
+        .cert
+        .as_ref()
+        .is_some_and(|c| matches!(c.detail, ZirWitnessDetail::Identity));
+    if !is_id {
+        *idx_ok = false;
+        if is_array_out {
+            *key_ok = false;
         }
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "cov_tests.rs"]
+mod cov_tests;

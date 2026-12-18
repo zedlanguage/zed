@@ -3,13 +3,10 @@
 //!
 //! Strictly TCB-isolated: depends ONLY on Layer-0/1 primitives (`zed-ds`,
 //! `zed-hash`, `zed-intern`, `zed-zir`) and NEVER on `zed-opt` or `zed-codegen`.
-//! Re-validates structural ZIR invariants, α-invariant BLAKE3 digests, SCC
-//! strong connectivity in `before`, preservation of function signatures,
-//! presence of the fused `Theta` loop, and absence of remaining intra-SCC tail
-//! `Apply` edges in `after`.
 
 #![forbid(unsafe_code)]
 
+use crate::Grade;
 use crate::contify_scc_preserve::{RegionEquivScratch, verify_region_equiv};
 use thiserror::Error;
 use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
@@ -20,16 +17,13 @@ use zed_zir::{
     alpha_hash_module, validate_module,
 };
 
-use crate::Grade;
-
 /// Domain-separation version tag for [`ContifySccCert`] BLAKE3 commitments.
 pub const CONTIFY_SCC_CERT_HASH_TAG: &str = "zed.opt.contify_scc_cert.v1";
 
 /// Lowering strategy applied to a mutually tail-recursive SCC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContifySccKind {
-    /// Unconditional cycle `m_0 -> m_1 -> ... -> m_{k-1} -> m_0` fused into one
-    /// straight-line `Theta` loop with zero `state_id` dispatch branch.
+    /// Unconditional cycle fused into one straight-line `Theta` loop.
     DeterministicChain,
     /// General branching mutual-SCC fused into one `Theta` with `Gamma` state dispatch.
     StateMachine,
@@ -63,8 +57,7 @@ pub struct ContifySccGroupCert {
     pub result_count: u32,
 }
 
-/// Self-contained verifiable certificate binding `before_digest -> after_digest`
-/// to every contified mutual tail-call SCC.
+/// Verifiable certificate binding `before_digest -> after_digest` to contified SCCs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContifySccCert {
     /// α-invariant BLAKE3 digest of the input [`ZirModule`].
@@ -101,13 +94,13 @@ pub enum ContifySccCheckError {
     /// Certificate digest or metadata commitment mismatch.
     #[error("contify-scc certificate mismatch: {reason}")]
     CertMismatch {
-        /// Specific integrity check that failed.
+        /// Failed integrity check.
         reason: &'static str,
     },
     /// Structural verification of `(before -> after)` failed.
     #[error("contify-scc transition mismatch: {reason}")]
     TransitionMismatch {
-        /// Specific structural invariant that failed.
+        /// Failed structural invariant.
         reason: &'static str,
     },
 }
@@ -141,9 +134,7 @@ pub fn compute_contify_scc_cert_digest(
 /// Independently verifies `cert` against `(before -> after)` using only Layer-0/1 primitives.
 ///
 /// # Errors
-/// Returns [`ContifySccCheckError`] fail-closed if ZIR is invalid, any digest disagrees,
-/// any group is not a valid mutual tail-call SCC in `before`, or any intra-SCC tail `Apply`
-/// remains inside the fused `Theta` loop in `after`.
+/// Returns [`ContifySccCheckError`] fail-closed on invalid ZIR, digest, or SCC mismatch.
 pub fn verify_contify_scc_cert(
     before: &ZirModule,
     after: &ZirModule,
@@ -152,7 +143,6 @@ pub fn verify_contify_scc_cert(
 ) -> Result<ContifySccAuditReport, ContifySccCheckError> {
     validate_module(before)?;
     validate_module(after)?;
-
     let actual_before = alpha_hash_module(before, interner)?;
     if cert.before_digest != actual_before {
         return Err(cert_err("before_digest does not match input module"));
@@ -161,9 +151,9 @@ pub fn verify_contify_scc_cert(
     if cert.after_digest != actual_after {
         return Err(cert_err("after_digest does not match contified module"));
     }
-    let expected_digest =
+    let expected =
         compute_contify_scc_cert_digest(cert.before_digest, cert.after_digest, &cert.groups);
-    if cert.cert_digest != expected_digest {
+    if cert.cert_digest != expected {
         return Err(cert_err("cert_digest commitment mismatch"));
     }
 
@@ -182,10 +172,8 @@ pub fn verify_contify_scc_cert(
         });
     }
 
-    let mut seen_global = FastHashSet::default();
-    let mut seen_fused = FastHashSet::default();
+    let (mut seen_global, mut seen_fused) = (FastHashSet::default(), FastHashSet::default());
     let (mut funcs_fused, mut chain_cycles, mut state_machines) = (0usize, 0usize, 0usize);
-
     for group in &cert.groups {
         verify_group(before, after, group, &mut seen_global, &mut seen_fused)?;
         funcs_fused += group.members.len();
@@ -195,7 +183,6 @@ pub fn verify_contify_scc_cert(
         }
     }
     verify_module_preservation(before, after, &seen_global)?;
-
     Ok(ContifySccAuditReport {
         groups_verified: cert.groups.len(),
         funcs_fused,
@@ -234,7 +221,6 @@ fn verify_group(
             ));
         }
     }
-
     verify_before_scc_connectivity(before, group, &member_set)?;
     verify_after_fused_structure(before, after, group, &member_set, seen_fused)
 }
@@ -251,17 +237,25 @@ fn func_body_region<'a>(
         .ok_or(ContifySccCheckError::TransitionMismatch { reason })
 }
 
+type FuncBodyPair<'a> = (
+    (&'a zed_zir::FuncDef, &'a Region),
+    (&'a zed_zir::FuncDef, &'a Region),
+);
+
 fn func_body_pair<'a>(
     before: &'a ZirModule,
     after: &'a ZirModule,
     fid: FuncId,
     reason: &'static str,
-) -> Result<(&'a Region, &'a Region), ContifySccCheckError> {
+) -> Result<FuncBodyPair<'a>, ContifySccCheckError> {
     let b = before
         .funcs
         .get(fid)
-        .and_then(|f| before.regions.get(f.body));
-    let a = after.funcs.get(fid).and_then(|f| after.regions.get(f.body));
+        .and_then(|f| before.regions.get(f.body).map(|r| (f, r)));
+    let a = after
+        .funcs
+        .get(fid)
+        .and_then(|f| after.regions.get(f.body).map(|r| (f, r)));
     b.zip(a)
         .ok_or(ContifySccCheckError::TransitionMismatch { reason })
 }
@@ -274,15 +268,13 @@ fn verify_before_scc_connectivity(
     let k = group.members.len();
     let mut gb = DiGraphBuilder::with_nodes(k);
     for (i, &fid) in group.members.iter().enumerate() {
-        let (body_id, reg) =
-            func_body_region(before, fid, "missing function body region in before module")?;
+        let (body_id, reg) = func_body_region(before, fid, "missing function body in before")?;
         if reg.results.len() != group.result_count as usize {
             return Err(cert_err(
                 "SCC member result arity disagrees with cert.result_count",
             ));
         }
-        let callees = collect_tail_direct_callees(before, body_id);
-        for callee in callees {
+        for callee in collect_tail_direct_callees(before, body_id) {
             if member_set.contains(&callee)
                 && let Some(j) = group.members.iter().position(|&m| m == callee)
             {
@@ -314,24 +306,22 @@ fn verify_after_fused_structure(
     }
     if !member_set.contains(&group.fused_func) && before.funcs.get(group.fused_func).is_some() {
         return Err(trans_err(
-            "fused_func points to an unrelated pre-existing function",
+            "fused_func points to unrelated pre-existing func",
         ));
     }
     let mut non_fused = member_set.clone();
     non_fused.remove(&group.fused_func);
     for &fid in &group.members {
-        let (br, ar) = func_body_pair(before, after, fid, "missing body region")?;
-        if let (Some(bf), Some(af)) = (before.funcs.get(fid), after.funcs.get(fid)) {
-            if bf.name != af.name
-                || bf.exported != af.exported
-                || br.params.len() != ar.params.len()
-                || br.results.len() != ar.results.len()
-            {
-                return Err(trans_err("SCC member signature or export changed"));
-            }
-            if scan_region_tree(after, af.body, &non_fused).1 > 0 {
-                return Err(trans_err("intra-SCC Apply remains in SCC member"));
-            }
+        let ((bf, br), (af, ar)) = func_body_pair(before, after, fid, "missing body region")?;
+        if bf.name != af.name
+            || bf.exported != af.exported
+            || br.params.len() != ar.params.len()
+            || br.results.len() != ar.results.len()
+        {
+            return Err(trans_err("SCC member signature or export changed"));
+        }
+        if scan_region_tree(after, af.body, &non_fused).1 > 0 {
+            return Err(trans_err("intra-SCC Apply remains in SCC member"));
         }
     }
     let Some(fused_def) = after.funcs.get(group.fused_func) else {
@@ -339,9 +329,7 @@ fn verify_after_fused_structure(
     };
     let (theta_count, intra_scc_applies) = scan_region_tree(after, fused_def.body, member_set);
     if theta_count == 0 {
-        return Err(trans_err(
-            "fused_func does not contain a synthesized Theta loop",
-        ));
+        return Err(trans_err("fused_func missing synthesized Theta loop"));
     }
     if intra_scc_applies > 0 {
         return Err(trans_err("intra-SCC Apply nodes remain inside fused_func"));
@@ -364,9 +352,19 @@ fn collect_tail_direct_callees(module: &ZirModule, root: RegionId) -> Vec<FuncId
                     target: ApplyTarget::Direct(callee),
                 } => out.push(callee),
                 NodeKind::Gamma { branches } => {
-                    for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                        stack.push(br);
-                    }
+                    stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
+                }
+                NodeKind::ElseHandle {
+                    arms, default_arm, ..
+                } => {
+                    stack.extend(
+                        module
+                            .else_arms(arms)
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|a| a.handler),
+                    );
+                    stack.extend(default_arm);
                 }
                 _ => {}
             }
@@ -376,16 +374,14 @@ fn collect_tail_direct_callees(module: &ZirModule, root: RegionId) -> Vec<FuncId
 }
 
 fn find_tail_producer(module: &ZirModule, rid: RegionId, results: &[ValueId]) -> Option<NodeId> {
-    let first = *results.first()?;
-    let def = module.values.get(first)?;
+    let def = results.first().and_then(|&v| module.values.get(v))?;
     if def.region != rid {
         return None;
     }
     let zed_zir::ValueOrigin::NodeOutput { node, .. } = def.origin else {
         return None;
     };
-    let outs = module.node_outputs(node)?;
-    if outs == results { Some(node) } else { None }
+    (module.node_outputs(node) == Some(results)).then_some(node)
 }
 
 fn scan_region_tree(
@@ -393,8 +389,7 @@ fn scan_region_tree(
     root: RegionId,
     member_set: &FastHashSet<FuncId>,
 ) -> (usize, usize) {
-    let mut thetas = 0usize;
-    let mut intra_applies = 0usize;
+    let (mut thetas, mut intra_applies) = (0usize, 0usize);
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
         let Some(reg) = module.regions.get(rid) else {
@@ -414,11 +409,7 @@ fn scan_region_tree(
                 | NodeKind::ParFork { branches, .. }
                 | NodeKind::DagSchedule {
                     chunks: branches, ..
-                } => {
-                    for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                        stack.push(br);
-                    }
-                }
+                } => stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[])),
                 NodeKind::Lambda { body, .. } => stack.push(body),
                 NodeKind::ElseHandle {
                     body,
@@ -426,18 +417,18 @@ fn scan_region_tree(
                     default_arm,
                 } => {
                     stack.push(body);
-                    for arm in module.else_arms(arms).unwrap_or(&[]) {
-                        stack.push(arm.handler);
-                    }
-                    if let Some(d) = default_arm {
-                        stack.push(d);
-                    }
+                    stack.extend(
+                        module
+                            .else_arms(arms)
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|a| a.handler),
+                    );
+                    stack.extend(default_arm);
                 }
                 NodeKind::Apply {
                     target: ApplyTarget::Direct(callee),
-                } if member_set.contains(&callee) => {
-                    intra_applies += 1;
-                }
+                } if member_set.contains(&callee) => intra_applies += 1,
                 _ => {}
             }
         }
@@ -454,9 +445,7 @@ fn verify_module_preservation(
         || before.cryptosafe_funcs != after.cryptosafe_funcs
         || before.memoized_funcs != after.memoized_funcs
     {
-        return Err(trans_err(
-            "module entry or security/memo metadata changed during contify-scc",
-        ));
+        return Err(trans_err("module entry or security/memo metadata changed"));
     }
     if after.funcs.len() < before.funcs.len() {
         return Err(trans_err("functions dropped during contify-scc"));
@@ -470,15 +459,14 @@ fn verify_module_preservation(
         if seen_global.contains(&fid) {
             continue;
         }
-        let (breg, areg) = func_body_pair(before, after, fid, "non-SCC function body missing")?;
+        let ((_, breg), (_, areg)) =
+            func_body_pair(before, after, fid, "non-SCC function body missing")?;
         if bf.name != af.name
             || bf.exported != af.exported
             || breg.params.len() != areg.params.len()
             || breg.results.len() != areg.results.len()
         {
-            return Err(trans_err(
-                "non-SCC function signature or export changed during contify-scc",
-            ));
+            return Err(trans_err("non-SCC function signature or export changed"));
         }
         verify_region_equiv(before, after, bf.body, af.body, &mut scratch)?;
     }

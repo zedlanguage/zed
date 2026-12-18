@@ -33,13 +33,29 @@ use super::{LoopEmit, LoopNestOptReport, node_output_facts};
 /// Unroll factor for pure innermost counted `Theta` loops.
 pub const INNER_UNROLL_FACTOR: usize = 4;
 
-/// Maximum `ThetaBody` node count eligible for 4x unrolling (keeps AOT ELF `< 1 MB`).
-const MAX_UNROLL_BODY_NODES: usize = 48;
+/// Maximum full-subtree `ThetaBody` node count eligible for 4x unrolling (keeps AOT ELF `< 1 MB`).
+const MAX_UNROLL_BODY_NODES: usize = 36;
+
+/// Tighter full-subtree `ThetaBody` node cap for large multi-file modules (`> 2048` nodes).
+const LARGE_MODULE_UNROLL_BODY_NODES: usize = 18;
+
+/// Maximum owned subregions inside an unrolled `ThetaBody` (prevents 6x duplication of branchy loops).
+const MAX_UNROLL_SUBREGIONS: usize = 4;
+
+/// Module size threshold above which tighter unroll expansion caps apply.
+const LARGE_MODULE_NODE_CAP: usize = 2048;
+
+/// Module-wide net ZIR node expansion budget across all 4x-unrolled loops.
+const MAX_UNROLL_EXPANDED_NODES_PER_MODULE: usize = 512;
+
+/// Tighter module-wide net ZIR node expansion budget for large multi-file modules.
+const LARGE_MODULE_UNROLL_EXPANDED_NODES: usize = 96;
 
 struct UnrollCand {
     parent_rid: RegionId,
     theta_nid: NodeId,
     body_rid: RegionId,
+    body_nodes: usize,
     iv_slot: usize,
     limit_outer: ValueId,
     limit_fact: EdgeFact,
@@ -60,6 +76,17 @@ pub fn unroll_inner_counted_thetas(module: &mut ZirModule) -> Result<usize, ZirE
 }
 
 pub(crate) fn unroll_inner_in_place(module: &mut ZirModule, report: &mut LoopNestOptReport) {
+    let large_mod = module.nodes.len() > LARGE_MODULE_NODE_CAP;
+    let body_cap = if large_mod {
+        LARGE_MODULE_UNROLL_BODY_NODES
+    } else {
+        MAX_UNROLL_BODY_NODES
+    };
+    let expand_cap = if large_mod {
+        LARGE_MODULE_UNROLL_EXPANDED_NODES
+    } else {
+        MAX_UNROLL_EXPANDED_NODES_PER_MODULE
+    };
     let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
     let mut cands = Vec::new();
     for parent_rid in preorder {
@@ -69,7 +96,9 @@ pub(crate) fn unroll_inner_in_place(module: &mut ZirModule, report: &mut LoopNes
             };
             let is_crypto = in_crypto.get(parent_rid.index()).copied().unwrap_or(false)
                 || in_crypto.get(body.index()).copied().unwrap_or(false);
-            if !is_crypto && let Some(c) = match_unroll_candidate(module, parent_rid, nid, body) {
+            if !is_crypto
+                && let Some(c) = match_unroll_candidate(module, parent_rid, nid, body, body_cap)
+            {
                 cands.push(c);
             }
         }
@@ -77,26 +106,44 @@ pub(crate) fn unroll_inner_in_place(module: &mut ZirModule, report: &mut LoopNes
     if cands.is_empty() {
         return;
     }
+    // Prioritize smallest tight numeric kernels deterministically under the module-wide budget.
+    cands.sort_by_key(|c| (c.body_nodes, c.theta_nid));
     let idx = ModuleIndex::build(module);
     let mut batch = RewriteBatch::new(module, usize::MAX);
+    let mut expanded_nodes = 0usize;
     for c in cands {
+        let added = (INNER_UNROLL_FACTOR + 1).saturating_mul(c.body_nodes);
+        if expanded_nodes.saturating_add(added) > expand_cap {
+            continue;
+        }
         rewrite_theta_unroll4(module, &idx, &mut batch, &c);
+        expanded_nodes += added;
         report.inner_loops_unrolled += 1;
     }
-    if let Ok(compacted) = compact_module(module, &mut batch) {
+    if report.inner_loops_unrolled > 0
+        && let Ok(compacted) = compact_module(module, &mut batch)
+    {
         *module = compacted;
     }
 }
 
-fn body_is_innermost_numeric(module: &ZirModule, body_rid: RegionId) -> bool {
-    let n_nodes = module.regions.get(body_rid).map_or(0, |r| r.nodes.len());
-    if !(3..=MAX_UNROLL_BODY_NODES).contains(&n_nodes) {
-        return false;
-    }
-    let mut has_work = false;
+fn body_is_innermost_numeric(
+    module: &ZirModule,
+    body_rid: RegionId,
+    body_cap: usize,
+) -> Option<usize> {
+    let (mut total_nodes, mut sub_regions, mut has_work) = (0usize, 0usize, false);
     let mut stack = vec![body_rid];
     while let Some(rid) = stack.pop() {
+        sub_regions += 1;
+        if sub_regions > MAX_UNROLL_SUBREGIONS {
+            return None;
+        }
         for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            total_nodes += 1;
+            if total_nodes > body_cap {
+                return None;
+            }
             let Some(node) = module.nodes.get(nid) else {
                 continue;
             };
@@ -107,7 +154,7 @@ fn body_is_innermost_numeric(module: &ZirModule, body_rid: RegionId) -> bool {
                     | NodeKind::Apply { .. }
                     | NodeKind::Lambda { .. }
             ) {
-                return false;
+                return None;
             }
             if matches!(
                 node.kind,
@@ -124,7 +171,7 @@ fn body_is_innermost_numeric(module: &ZirModule, body_rid: RegionId) -> bool {
             push_owned_child_regions(module, node.kind, &mut stack);
         }
     }
-    has_work
+    (has_work && total_nodes >= 3).then_some(total_nodes)
 }
 
 fn match_unroll_candidate(
@@ -132,8 +179,10 @@ fn match_unroll_candidate(
     parent_rid: RegionId,
     theta_nid: NodeId,
     body_rid: RegionId,
+    body_cap: usize,
 ) -> Option<UnrollCand> {
-    if !body_is_innermost_numeric(module, body_rid) || !region_subtree_is_pure(module, body_rid) {
+    let body_nodes = body_is_innermost_numeric(module, body_rid, body_cap)?;
+    if !region_subtree_is_pure(module, body_rid) {
         return None;
     }
     let breg = module.regions.get(body_rid)?;
@@ -164,6 +213,7 @@ fn match_unroll_candidate(
         parent_rid,
         theta_nid,
         body_rid,
+        body_nodes,
         iv_slot,
         limit_outer,
         limit_fact,
@@ -251,59 +301,11 @@ fn rewrite_theta_unroll4(
     let theta_outs = module.node_outputs(c.theta_nid).unwrap_or(&[]).to_vec();
     let out_facts = node_output_facts(module, c.theta_nid);
 
-    // Pre-loop guard: `limit > 3 && iv_init < limit - 3`.
-    let (lim_m3, can_quad) = {
-        let mut em = LoopEmit::new(module, batch, sp);
-        let three = em.c_int(c.parent_rid, Some(c.theta_nid), 3);
-        let gt3 = em.prim(
-            c.parent_rid,
-            Some(c.theta_nid),
-            PrimOp::Gt,
-            &[c.limit_outer, three],
-            EdgeFact::typed(ZirType::Bool),
-        );
-        let lm3 = em.prim(
-            c.parent_rid,
-            Some(c.theta_nid),
-            PrimOp::Sub,
-            &[c.limit_outer, three],
-            c.limit_fact.clone(),
-        );
-        let iv_lt = em.prim(
-            c.parent_rid,
-            Some(c.theta_nid),
-            PrimOp::Lt,
-            &[theta_ins[c.iv_slot], lm3],
-            EdgeFact::typed(ZirType::Bool),
-        );
-        let cq = em.prim(
-            c.parent_rid,
-            Some(c.theta_nid),
-            PrimOp::And,
-            &[gt3, iv_lt],
-            EdgeFact::typed(ZirType::Bool),
-        );
-        (lm3, cq)
-    };
+    let (lim_m3, can_quad) = emit_unroll_preloop_guard(module, batch, c, theta_ins[c.iv_slot], sp);
 
     // False branch (`0..3` trips): cloned original scalar `Theta`.
-    let (br_scalar, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
-    let scalar_body = clone_region_tree(
-        batch,
-        module,
-        idx,
-        c.body_rid,
-        RegionKind::ThetaBody,
-        &FxHashMap::default(),
-    );
-    let sc_outs = LoopEmit::new(module, batch, sp).theta(
-        br_scalar,
-        None,
-        scalar_body,
-        &theta_ins,
-        &out_facts,
-    );
-    set_region_results(module, br_scalar, sc_outs);
+    let br_scalar =
+        emit_scalar_theta_branch(module, idx, batch, c.body_rid, &theta_ins, &out_facts, sp);
 
     // True branch (`>= 4` trips): 4x unrolled `Theta` + guarded `0..3` scalar tail.
     let (br_quad, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
@@ -319,18 +321,7 @@ fn rewrite_theta_unroll4(
     );
     let (br_done, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
     set_region_results(module, br_done, q_outs.clone());
-    let (br_tail, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
-    let tail_body = clone_region_tree(
-        batch,
-        module,
-        idx,
-        c.body_rid,
-        RegionKind::ThetaBody,
-        &FxHashMap::default(),
-    );
-    let tail_outs =
-        LoopEmit::new(module, batch, sp).theta(br_tail, None, tail_body, &q_outs, &out_facts);
-    set_region_results(module, br_tail, tail_outs);
+    let br_tail = emit_scalar_theta_branch(module, idx, batch, c.body_rid, &q_outs, &out_facts, sp);
     let quad_final = LoopEmit::new(module, batch, sp).gamma2(
         br_quad,
         None,
@@ -351,4 +342,61 @@ fn rewrite_theta_unroll4(
         batch.substitute(old_o, new_o);
     }
     batch.mark_dead(c.theta_nid);
+}
+
+fn emit_unroll_preloop_guard(
+    module: &mut ZirModule,
+    batch: &mut RewriteBatch,
+    c: &UnrollCand,
+    iv_init: ValueId,
+    sp: Span,
+) -> (ValueId, ValueId) {
+    let mut em = LoopEmit::new(module, batch, sp);
+    let three = em.c_int(c.parent_rid, Some(c.theta_nid), 3);
+    let gt3 = em.prim(
+        c.parent_rid,
+        Some(c.theta_nid),
+        PrimOp::Gt,
+        &[c.limit_outer, three],
+        EdgeFact::typed(ZirType::Bool),
+    );
+    let lm3 = em.prim(
+        c.parent_rid,
+        Some(c.theta_nid),
+        PrimOp::Sub,
+        &[c.limit_outer, three],
+        c.limit_fact.clone(),
+    );
+    let iv_lt = em.prim(
+        c.parent_rid,
+        Some(c.theta_nid),
+        PrimOp::Lt,
+        &[iv_init, lm3],
+        EdgeFact::typed(ZirType::Bool),
+    );
+    let cq = em.prim(
+        c.parent_rid,
+        Some(c.theta_nid),
+        PrimOp::And,
+        &[gt3, iv_lt],
+        EdgeFact::typed(ZirType::Bool),
+    );
+    (lm3, cq)
+}
+
+fn emit_scalar_theta_branch(
+    module: &mut ZirModule,
+    idx: &ModuleIndex,
+    batch: &mut RewriteBatch,
+    body_rid: RegionId,
+    theta_ins: &[ValueId],
+    out_facts: &[EdgeFact],
+    sp: Span,
+) -> RegionId {
+    let (br, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
+    let empty = FxHashMap::default();
+    let body = clone_region_tree(batch, module, idx, body_rid, RegionKind::ThetaBody, &empty);
+    let outs = LoopEmit::new(module, batch, sp).theta(br, None, body, theta_ins, out_facts);
+    set_region_results(module, br, outs);
+    br
 }

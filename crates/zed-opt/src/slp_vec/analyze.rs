@@ -1,5 +1,5 @@
-//! Internal `O(V + E)` region analysis, safety guards, and tree-level
-//! profitability scorer for [`super::plan_strict_ieee_slp`].
+//! Internal `O(V + E)` region analysis and safety guards for
+//! [`super::plan_strict_ieee_slp`].
 
 #![forbid(unsafe_code)]
 
@@ -11,12 +11,14 @@ use zed_zir::{
 
 use crate::vectorize::SimdElemKind;
 
-type BucketMap = FastHashMap<(u32, SlpOp, SimdElemKind), Vec<(NodeId, ValueId)>>;
-
-use super::{
-    MAX_SLP_LANES, MAX_SLP_TREE_DEPTH, SlpConfig, SlpCostBreakdown, SlpOp, SlpTreePack,
-    i64_proved_no_overflow,
+use super::iso::{
+    EligibleInfo, EligibleMap, build_use_map, grow_bottom_up, pack_isomorphic_remaining,
+    seed_from_mem_loads,
 };
+use super::score::{filter_acyclic_packs, score_and_emit};
+use super::{MAX_SLP_LANES, SlpConfig, SlpOp, SlpTreePack, i64_proved_no_overflow};
+
+type BucketMap = FastHashMap<(u32, SlpOp, SimdElemKind), Vec<(NodeId, ValueId)>>;
 
 #[derive(Default)]
 pub(super) struct PlanAcc {
@@ -136,53 +138,6 @@ fn compute_topo_depths(module: &ZirModule, rid: RegionId, nodes: &[NodeId]) -> V
     depths
 }
 
-fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
-    while parent[x] != x {
-        parent[x] = parent[parent[x]];
-        x = parent[x];
-    }
-    x
-}
-
-fn uf_union(parent: &mut [usize], a: usize, b: usize) {
-    let (ra, rb) = (uf_find(parent, a), uf_find(parent, b));
-    if ra != rb {
-        parent[rb] = ra;
-    }
-}
-
-fn is_const_val(module: &ZirModule, vid: ValueId) -> bool {
-    let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|vd| vd.origin)
-    else {
-        return false;
-    };
-    matches!(
-        module.nodes.get(node).map(|n| n.kind),
-        Some(NodeKind::Const(_))
-    )
-}
-
-fn all_const_lanes(module: &ZirModule, lanes: &[ValueId]) -> bool {
-    !lanes.is_empty() && lanes.iter().all(|&vid| is_const_val(module, vid))
-}
-
-fn lanes_from_same_pack(
-    lanes: &[ValueId],
-    val_to_pack: &FastHashMap<ValueId, (usize, usize)>,
-) -> Option<usize> {
-    let &(first_p, first_l) = val_to_pack.get(lanes.first()?)?;
-    if first_l != 0 {
-        return None;
-    }
-    for (i, &vid) in lanes.iter().enumerate() {
-        let &(p, l) = val_to_pack.get(&vid)?;
-        if p != first_p || l != i {
-            return None;
-        }
-    }
-    Some(first_p)
-}
-
 pub(super) fn plan_region_slp(
     module: &ZirModule,
     rid: RegionId,
@@ -202,9 +157,10 @@ pub(super) fn plan_region_slp(
     }
     let secret = propagate_secret(module, rid, &cfg.secret_values);
     let depths = compute_topo_depths(module, rid, &reg.nodes);
-    let mut buckets: BucketMap = FastHashMap::default();
-    let mut keys: Vec<(u32, SlpOp, SimdElemKind)> = Vec::new();
+    let mut node_depth: FastHashMap<NodeId, u32> = FastHashMap::default();
+    let mut eligible: EligibleMap = FastHashMap::default();
     for (idx, &nid) in reg.nodes.iter().enumerate() {
+        node_depth.insert(nid, depths[idx]);
         collect_candidate(
             module,
             nid,
@@ -213,20 +169,102 @@ pub(super) fn plan_region_slp(
             reg_crypto,
             &secret,
             non_affine,
-            &mut buckets,
-            &mut keys,
+            &mut eligible,
             acc,
         );
     }
-    keys.sort_unstable();
-    let mut cands = super::mem::collect_vec_load_cands(
+    let load_cands = super::mem::collect_vec_load_cands(
         module, reg, &depths, cfg, reg_crypto, &secret, non_affine, acc,
     );
-    cands.extend(build_cand_packs(cfg, &keys, &mut buckets, acc));
-    cands.extend(super::mem::collect_vec_store_cands(
+    let store_cands = super::mem::collect_vec_store_cands(
         module, reg, &depths, cfg, reg_crypto, &secret, non_affine, acc,
-    ));
+    );
+    let arith_cands = match_arith_packs(
+        module,
+        rid,
+        cfg,
+        &reg.nodes,
+        &eligible,
+        &node_depth,
+        &load_cands,
+        &store_cands,
+        acc,
+    );
+    let mut cands = load_cands;
+    cands.extend(arith_cands);
+    cands.extend(store_cands);
+    cands.sort_unstable_by_key(|cp| {
+        (
+            cp.topo_depth,
+            cp.op.tag(),
+            cp.elem.tag(),
+            cp.nodes.first().copied().map_or(0, |n| n.0),
+        )
+    });
+    let cands = filter_acyclic_packs(module, rid, cands);
     score_and_emit(module, rid, cfg, &cands, acc);
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal arithmetic matcher")]
+fn match_arith_packs(
+    module: &ZirModule,
+    rid: RegionId,
+    cfg: &SlpConfig,
+    reg_nodes: &[NodeId],
+    eligible: &EligibleMap,
+    node_depth: &FastHashMap<NodeId, u32>,
+    load_cands: &[CandPack],
+    store_cands: &[CandPack],
+    acc: &mut PlanAcc,
+) -> Vec<CandPack> {
+    let Some(reg) = module.regions.get(rid) else {
+        return Vec::new();
+    };
+    let (uses_of, use_cnt) = build_use_map(module, reg);
+    let mut claimed: FastHashSet<NodeId> = FastHashSet::default();
+    for cp in load_cands.iter().chain(store_cands.iter()) {
+        claimed.extend(cp.nodes.iter().copied());
+    }
+    let mut arith_cands = Vec::new();
+    for sp in store_cands {
+        grow_bottom_up(
+            module,
+            rid,
+            cfg,
+            sp,
+            eligible,
+            node_depth,
+            &mut claimed,
+            &mut arith_cands,
+        );
+    }
+    seed_from_mem_loads(
+        module,
+        rid,
+        cfg,
+        load_cands,
+        eligible,
+        node_depth,
+        &uses_of,
+        &mut claimed,
+        &mut arith_cands,
+    );
+    pack_isomorphic_remaining(
+        module,
+        rid,
+        cfg,
+        reg_nodes,
+        eligible,
+        node_depth,
+        &uses_of,
+        &use_cnt,
+        &mut claimed,
+        &mut arith_cands,
+    );
+    arith_cands.extend(pack_fallback_buckets(
+        cfg, reg_nodes, eligible, &claimed, acc,
+    ));
+    arith_cands
 }
 
 #[expect(
@@ -241,8 +279,7 @@ fn collect_candidate(
     reg_crypto: bool,
     secret: &FastHashSet<ValueId>,
     non_affine: &FastHashSet<NodeId>,
-    buckets: &mut BucketMap,
-    keys: &mut Vec<(u32, SlpOp, SimdElemKind)>,
+    eligible: &mut EligibleMap,
     acc: &mut PlanAcc,
 ) {
     let Some(&[out_vid]) = module.node_outputs(nid) else {
@@ -287,24 +324,45 @@ fn collect_candidate(
         acc.skipped_nodes += 1;
         return;
     }
-    let key = (depth, op, elem);
-    buckets
-        .entry(key)
-        .or_insert_with(|| {
-            keys.push(key);
-            Vec::new()
-        })
-        .push((nid, out_vid));
+    eligible.insert(
+        nid,
+        EligibleInfo {
+            depth,
+            op,
+            elem,
+            out: out_vid,
+        },
+    );
 }
 
-fn build_cand_packs(
+fn pack_fallback_buckets(
     cfg: &SlpConfig,
-    keys: &[(u32, SlpOp, SimdElemKind)],
-    buckets: &mut BucketMap,
+    reg_nodes: &[NodeId],
+    eligible: &EligibleMap,
+    claimed: &FastHashSet<NodeId>,
     acc: &mut PlanAcc,
 ) -> Vec<CandPack> {
+    let mut buckets: BucketMap = FastHashMap::default();
+    let mut keys: Vec<(u32, SlpOp, SimdElemKind)> = Vec::new();
+    for &nid in reg_nodes {
+        if claimed.contains(&nid) {
+            continue;
+        }
+        let Some(info) = eligible.get(&nid) else {
+            continue;
+        };
+        let key = (info.depth, info.op, info.elem);
+        buckets
+            .entry(key)
+            .or_insert_with(|| {
+                keys.push(key);
+                Vec::new()
+            })
+            .push((nid, info.out));
+    }
+    keys.sort_unstable();
     let mut cands = Vec::new();
-    for &key in keys {
+    for key in keys {
         if let Some(items) = buckets.get_mut(&key) {
             items.sort_unstable_by_key(|&(nid, _)| nid);
             let max_lanes = cfg.target.lanes_for(key.2).min(MAX_SLP_LANES);
@@ -330,157 +388,4 @@ fn build_cand_packs(
         }
     }
     cands
-}
-
-fn score_and_emit(
-    module: &ZirModule,
-    rid: RegionId,
-    cfg: &SlpConfig,
-    cands: &[CandPack],
-    acc: &mut PlanAcc,
-) {
-    if cands.is_empty() {
-        return;
-    }
-    let mut val_to_pack: FastHashMap<ValueId, (usize, usize)> = FastHashMap::default();
-    let mut packed_set: FastHashSet<NodeId> = FastHashSet::default();
-    for (pi, cp) in cands.iter().enumerate() {
-        for (li, &vid) in cp.outputs.iter().enumerate() {
-            val_to_pack.insert(vid, (pi, li));
-        }
-        packed_set.extend(cp.nodes.iter().copied());
-    }
-    let mut scalar_uses = FastHashSet::default();
-    if let Some(reg) = module.regions.get(rid) {
-        scalar_uses.extend(reg.results.iter().copied());
-        let mut work = Vec::new();
-        for &nid in &reg.nodes {
-            if !packed_set.contains(&nid) {
-                scalar_uses.extend(module.node_inputs(nid).unwrap_or(&[]).iter().copied());
-                super::mem::visit_nested_uses(module, nid, &mut work, |iv| {
-                    scalar_uses.insert(iv);
-                });
-            }
-        }
-    }
-    let mut parent: Vec<usize> = (0..cands.len()).collect();
-    let max_span = cfg.max_tree_depth.min(MAX_SLP_TREE_DEPTH) as u32;
-    let costs: Vec<SlpCostBreakdown> = cands
-        .iter()
-        .enumerate()
-        .map(|(pi, cp)| {
-            score_one_pack(
-                module,
-                pi,
-                cp,
-                cands,
-                max_span,
-                &val_to_pack,
-                &scalar_uses,
-                &mut parent,
-            )
-        })
-        .collect();
-    emit_profitable_trees(rid, cfg, cands, &costs, &mut parent, acc);
-}
-
-#[expect(clippy::too_many_arguments, reason = "internal pack cost scorer")]
-fn score_one_pack(
-    module: &ZirModule,
-    pi: usize,
-    cp: &CandPack,
-    cands: &[CandPack],
-    max_span: u32,
-    val_to_pack: &FastHashMap<ValueId, (usize, usize)>,
-    scalar_uses: &FastHashSet<ValueId>,
-    parent: &mut [usize],
-) -> SlpCostBreakdown {
-    let mut insert_cost = 0u32;
-    let mut prev_lanes: Option<Vec<ValueId>> = None;
-    let slot_range = match cp.op {
-        SlpOp::VecLoad => 0..0,
-        SlpOp::VecStore => 2..3,
-        _ => 0..cp.op.arity(),
-    };
-    for slot in slot_range {
-        let lanes: Vec<ValueId> = cp
-            .nodes
-            .iter()
-            .filter_map(|&nid| {
-                module
-                    .node_inputs(nid)
-                    .and_then(|ins| ins.get(slot).copied())
-            })
-            .collect();
-        if prev_lanes.as_deref() == Some(lanes.as_slice()) {
-            continue;
-        }
-        if let Some(prod_p) = lanes_from_same_pack(&lanes, val_to_pack)
-            && cp.topo_depth.saturating_sub(cands[prod_p].topo_depth) <= max_span
-        {
-            uf_union(parent, pi, prod_p);
-        } else if lanes.windows(2).all(|w| w[0] == w[1]) || all_const_lanes(module, &lanes) {
-            insert_cost += 1;
-        } else {
-            insert_cost += cp.lanes as u32;
-        }
-        prev_lanes = Some(lanes);
-    }
-    let extract_cost = if cp.op == SlpOp::VecStore {
-        0
-    } else {
-        cp.outputs
-            .iter()
-            .filter(|v| scalar_uses.contains(v))
-            .count() as u32
-    };
-    let sc = (cp.lanes as u32).saturating_mul(cp.op.scalar_unit_cost());
-    SlpCostBreakdown::new(sc, cp.op.scalar_unit_cost(), insert_cost, extract_cost)
-}
-
-fn emit_profitable_trees(
-    rid: RegionId,
-    cfg: &SlpConfig,
-    cands: &[CandPack],
-    costs: &[SlpCostBreakdown],
-    parent: &mut [usize],
-    acc: &mut PlanAcc,
-) {
-    let mut sums: FastHashMap<usize, (u32, u32, u32, u32)> = FastHashMap::default();
-    for (pi, c) in costs.iter().enumerate() {
-        let e = sums.entry(uf_find(parent, pi)).or_insert((0, 0, 0, 0));
-        e.0 += c.scalar_cost;
-        e.1 += c.vector_cost;
-        e.2 += c.insert_cost;
-        e.3 += c.extract_cost;
-    }
-    let mut groups: FastHashMap<usize, u32> = FastHashMap::default();
-    let mut next_g = 0u32;
-    for (pi, cp) in cands.iter().enumerate() {
-        let root = uf_find(parent, pi);
-        let &(sc, vc, ic, ec) = sums.get(&root).unwrap_or(&(0, 0, 0, 0));
-        if SlpCostBreakdown::new(sc, vc, ic, ec).net_savings >= cfg.min_profit_margin {
-            let grp = *groups.entry(root).or_insert_with(|| {
-                let g = next_g;
-                next_g += 1;
-                g
-            });
-            acc.packs.push(SlpTreePack {
-                pack_id: acc.packs.len() as u32,
-                region: rid,
-                topo_depth: cp.topo_depth,
-                op: cp.op,
-                elem: cp.elem,
-                lanes: cp.lanes as u8,
-                nodes: cp.nodes.clone(),
-                outputs: cp.outputs.clone(),
-                tree_group: grp,
-                cost: costs[pi],
-            });
-            acc.packed_nodes += cp.lanes;
-        } else {
-            acc.rejected_unprofitable += 1;
-            acc.skipped_nodes += cp.lanes;
-        }
-    }
 }

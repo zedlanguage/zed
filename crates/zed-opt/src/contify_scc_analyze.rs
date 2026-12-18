@@ -10,9 +10,10 @@ use zed_zir::{
     ApplyTarget, EdgeFact, FuncId, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule,
 };
 
-use crate::contify_scc::ContifySccConfig;
+use crate::contify_scc::{ContifySccConfig, DEFAULT_MAX_SCC_SLOTS};
 use crate::contify_scc_slots::{
-    build_shared_slots, clean_slot_fact, detect_deterministic_chain, unify_result_facts,
+    build_shared_slots, clean_slot_fact, detect_deterministic_chain, map_result_state_slots,
+    unify_result_facts,
 };
 
 /// Analyzed, eligible mutually tail-recursive SCC ready for lowering.
@@ -259,6 +260,21 @@ fn collect_tail_region_info(module: &ZirModule, root: RegionId, info: &mut FuncT
                         tail_stack.push(br);
                     }
                 }
+                Some(NodeKind::ElseHandle {
+                    arms, default_arm, ..
+                }) => {
+                    // `body` runs inside the handler frame (not tail position; intra-SCC calls in
+                    // `body` fail closed via `all_intra != tail_intra`). Handler arms run after
+                    // catching the failure atom and are true tail positions.
+                    info.has_tail_gamma = true;
+                    info.has_base_return = true;
+                    for arm in module.else_arms(arms).unwrap_or(&[]) {
+                        tail_stack.push(arm.handler);
+                    }
+                    if let Some(d) = default_arm {
+                        tail_stack.push(d);
+                    }
+                }
                 _ => {}
             },
             None => {
@@ -271,7 +287,8 @@ fn collect_tail_region_info(module: &ZirModule, root: RegionId, info: &mut FuncT
 }
 
 /// Returns the producing `NodeId` if `rid.results` are exclusively the outputs of a single
-/// `Apply(Direct)` or `Gamma` node in `rid` with no other uses in `rid` (except `Return`).
+/// `Apply(Direct)`, `Gamma`, or `ElseHandle` node in `rid` with no other uses in `rid`
+/// (except `Return`).
 pub(crate) fn find_strict_tail_node(module: &ZirModule, rid: RegionId) -> Option<NodeId> {
     let reg = module.regions.get(rid)?;
     let first = *reg.results.first()?;
@@ -288,6 +305,7 @@ pub(crate) fn find_strict_tail_node(module: &ZirModule, rid: RegionId) -> Option
         NodeKind::Apply {
             target: ApplyTarget::Direct(_)
         } | NodeKind::Gamma { .. }
+            | NodeKind::ElseHandle { .. }
     ) {
         return None;
     }
@@ -372,12 +390,16 @@ fn evaluate_scc(
     if let Some(ordered) = detect_deterministic_chain(infos, &members, &member_set) {
         let m0 = ordered[0];
         let m0_reg = module.regions.get(module.funcs.get(m0)?.body)?;
+        if m0_reg.params.len() > DEFAULT_MAX_SCC_SLOTS {
+            return None;
+        }
         let shared_slots: Vec<EdgeFact> = m0_reg
             .params
             .iter()
             .map(|&pv| clean_slot_fact(module.edge_fact(pv)))
             .collect();
         let param_slots = vec![(0..shared_slots.len()).collect()];
+        let _ = map_result_state_slots(&shared_slots, &param_slots, &res_facts)?;
         return Some(SccPlan {
             kind: ContifySccKind::DeterministicChain,
             members: ordered,
@@ -388,8 +410,9 @@ fn evaluate_scc(
         });
     }
 
-    // General state-machine path: build shared typed parameter slots.
+    // General state-machine path: build edge-coalesced shared typed parameter slots.
     let (shared_slots, param_slots) = build_shared_slots(module, &members)?;
+    let _ = map_result_state_slots(&shared_slots, &param_slots, &res_facts)?;
     let entry_func = members[0];
     Some(SccPlan {
         kind: ContifySccKind::StateMachine,

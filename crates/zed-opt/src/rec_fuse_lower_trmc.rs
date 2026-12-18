@@ -267,7 +267,9 @@ fn emit_opt_trmc_rec(
         .iter()
         .map(|&v| e.map_val(&scratch.vmap, v))
         .collect();
-    scratch.vmap.insert(c.stage2.hd_val, elem1);
+    if let Some(hv) = c.stage2.hd_val {
+        scratch.vmap.insert(hv, elem1);
+    }
     for (&op, &np) in c
         .stage2
         .rec_extra_params
@@ -277,7 +279,7 @@ fn emit_opt_trmc_rec(
         scratch.vmap.insert(op, np);
     }
     for &nid in topo_nodes(region_orders, c.stage2.trmc.rec_br) {
-        if nid != c.stage2.hd_node
+        if Some(nid) != c.stage2.hd_node
             && nid != c.stage2.tl_node
             && nid != c.stage2.trmc.call_node
             && nid != c.stage2.trmc.ctor_node

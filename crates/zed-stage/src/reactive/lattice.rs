@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 
 use zed_ds::Id;
-use zed_zir::{NodeId, NodeKind, RegionId, ValueId, ZirModule, validate_module};
+use zed_zir::{ApplyTarget, NodeId, NodeKind, RegionId, ValueId, ZirModule, validate_module};
 
 use super::cost::{
     compute_downstream_costs, compute_region_meta, compute_region_topo_orders,
@@ -14,8 +14,8 @@ use super::cost::{
 };
 use super::model::{ChangeStratum, ReactivePlanError, WaveRootSpec};
 use super::seed::{
-    ValueState, build_value_consumers, collect_child_regions, seed_initial_facts,
-    validate_root_spec,
+    ValueState, build_value_consumers, collect_child_regions, propagate_direct_apply,
+    seed_initial_facts, validate_root_spec,
 };
 
 /// Derived structural, stratum, taint, and downstream-cost tables for a [`ZirModule`].
@@ -256,6 +256,13 @@ fn propagate_node_outputs(
         NodeKind::Lambda { body, .. } => {
             propagate_lambda(
                 module, body, outputs, node_s, node_sec, node_unt, vals, wl, changed,
+            );
+        }
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(callee),
+        } => {
+            propagate_direct_apply(
+                module, callee, inputs, outputs, node_s, node_sec, node_unt, vals, changed,
             );
         }
         NodeKind::ElseHandle { .. }

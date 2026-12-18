@@ -1,8 +1,9 @@
 //! Consecutive `FlatF64`/`FlatI64` vector load/store pack discovery (`O(V + E)`).
 //!
-//! Recognizes adjacent `PrimOp::ArrayGet` pairs and linear 2-step `PrimOp::ArraySet`
-//! chains at consecutive indices (`k, k + 1` or `base + k, base + k + 1`) while
-//! strictly excluding `@cryptosafe` regions and `#secret`-tainted values.
+//! Recognizes adjacent 2-lane and 4-lane `PrimOp::ArrayGet` groups and linear
+//! 2-step or 4-step `PrimOp::ArraySet` chains at consecutive indices (`k..k+w`,
+//! `base + k..base + k + w`, or `row + (k + c)`) while strictly excluding
+//! `@cryptosafe` regions and `#secret`-tainted values.
 
 #![forbid(unsafe_code)]
 
@@ -16,15 +17,19 @@ use crate::vectorize::SimdElemKind;
 use super::analyze::{CandPack, PlanAcc};
 use super::{MAX_SLP_LANES, SlpConfig, SlpOp};
 
-/// Canonical base of an array index expression (`Const` or `base + offset`).
+const MAX_IDX_HOPS: usize = 4;
+
+/// Canonical base of an array index expression (`Const`, `base + off`, or `a + b + off`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum IndexBase {
     Const,
     Rel(ValueId),
+    Sum(ValueId, ValueId),
 }
 
 type LoadBucketKey = (ValueId, IndexBase, SimdElemKind);
-type LoadBucketMap = FastHashMap<LoadBucketKey, Vec<(i64, u32, NodeId, ValueId)>>;
+type LoadItem = (i64, u32, NodeId, ValueId);
+type LoadBucketMap = FastHashMap<LoadBucketKey, Vec<LoadItem>>;
 
 fn const_i64_of(module: &ZirModule, vid: ValueId) -> Option<i64> {
     if let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|v| v.origin)
@@ -36,35 +41,75 @@ fn const_i64_of(module: &ZirModule, vid: ValueId) -> Option<i64> {
     None
 }
 
-/// Decomposes an index `ValueId` into `(base, offset)` in `O(1)`.
-pub(super) fn classify_index(module: &ZirModule, vid: ValueId) -> (IndexBase, i64) {
-    if let Some(k) = const_i64_of(module, vid) {
-        return (IndexBase::Const, k);
-    }
-    if let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|v| v.origin)
-        && let Some(kind) = module.nodes.get(node).map(|n| n.kind)
-        && let Some(&[a, b]) = module.node_inputs(node)
-    {
+fn peel_const_offset(module: &ZirModule, mut vid: ValueId) -> (ValueId, i64) {
+    let mut off = 0i64;
+    for _ in 0..MAX_IDX_HOPS {
+        let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|v| v.origin)
+        else {
+            break;
+        };
+        let (Some(kind), Some(&[a, b])) = (
+            module.nodes.get(node).map(|n| n.kind),
+            module.node_inputs(node),
+        ) else {
+            break;
+        };
         match kind {
             NodeKind::Prim(PrimOp::Add) => {
-                if let Some(k) = const_i64_of(module, b) {
-                    return (IndexBase::Rel(a), k);
+                if let Some(k) = const_i64_of(module, b)
+                    && let Some(next_off) = off.checked_add(k)
+                {
+                    vid = a;
+                    off = next_off;
+                    continue;
                 }
-                if let Some(k) = const_i64_of(module, a) {
-                    return (IndexBase::Rel(b), k);
+                if let Some(k) = const_i64_of(module, a)
+                    && let Some(next_off) = off.checked_add(k)
+                {
+                    vid = b;
+                    off = next_off;
+                    continue;
                 }
             }
             NodeKind::Prim(PrimOp::Sub) => {
                 if let Some(k) = const_i64_of(module, b)
-                    && let Some(neg) = k.checked_neg()
+                    && let Some(next_off) = off.checked_sub(k)
                 {
-                    return (IndexBase::Rel(a), neg);
+                    vid = a;
+                    off = next_off;
+                    continue;
                 }
             }
             _ => {}
         }
+        break;
     }
-    (IndexBase::Rel(vid), 0)
+    (vid, off)
+}
+
+/// Decomposes an index `ValueId` into `(base, offset)` in bounded `O(1)`.
+pub(super) fn classify_index(module: &ZirModule, vid: ValueId) -> (IndexBase, i64) {
+    let (base_v, off) = peel_const_offset(module, vid);
+    if let Some(k) = const_i64_of(module, base_v)
+        && let Some(total) = k.checked_add(off)
+    {
+        return (IndexBase::Const, total);
+    }
+    if let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(base_v).map(|v| v.origin)
+        && matches!(
+            module.nodes.get(node).map(|n| n.kind),
+            Some(NodeKind::Prim(PrimOp::Add))
+        )
+        && let Some(&[a, b]) = module.node_inputs(node)
+    {
+        let (ba, oa) = peel_const_offset(module, a);
+        let (bb, ob) = peel_const_offset(module, b);
+        if let Some(total) = off.checked_add(oa).and_then(|s| s.checked_add(ob)) {
+            let (lo, hi) = if ba <= bb { (ba, bb) } else { (bb, ba) };
+            return (IndexBase::Sum(lo, hi), total);
+        }
+    }
+    (IndexBase::Rel(base_v), off)
 }
 
 fn flat_elem_of(ty: &ZirType) -> Option<SimdElemKind> {
@@ -75,12 +120,14 @@ fn flat_elem_of(ty: &ZirType) -> Option<SimdElemKind> {
     }
 }
 
-fn mem_target_supports(cfg: &SlpConfig, elem: SimdElemKind) -> bool {
-    let max_lanes = cfg.target.lanes_for(elem).min(MAX_SLP_LANES);
-    !(elem == SimdElemKind::F64 && !cfg.target.supports_f64) && max_lanes >= 2
+fn mem_target_max_lanes(cfg: &SlpConfig, elem: SimdElemKind) -> usize {
+    if elem == SimdElemKind::F64 && !cfg.target.supports_f64 {
+        return 0;
+    }
+    cfg.target.lanes_for(elem).min(MAX_SLP_LANES)
 }
 
-/// Collects consecutive 2-lane `FlatF64`/`FlatI64` `ArrayGet` packs in `rid`.
+/// Collects consecutive 2-lane and 4-lane `FlatF64`/`FlatI64` `ArrayGet` packs in `rid`.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal memory candidate collector"
@@ -123,7 +170,7 @@ pub(super) fn collect_vec_load_cands(
             acc.skipped_nodes += 1;
             continue;
         }
-        if !mem_target_supports(cfg, elem) {
+        if mem_target_max_lanes(cfg, elem) < 2 {
             acc.skipped_nodes += 1;
             continue;
         }
@@ -140,33 +187,83 @@ pub(super) fn collect_vec_load_cands(
             })
             .push((off, depths[idx], nid, out_vid));
     }
-    pair_consecutive_loads(keys, &mut buckets)
+    pack_consecutive_loads(cfg, keys, &mut buckets)
 }
 
-fn pair_consecutive_loads(
+fn try_take_run(
+    items: &[LoadItem],
+    used: &mut [bool],
+    start: usize,
+    width: usize,
+) -> Option<[usize; 4]> {
+    let base_off = items[start].0;
+    let mut picks = [0usize; 4];
+    picks[0] = start;
+    let mut found = 1usize;
+    let mut j = start + 1;
+    while j < items.len() && found < width {
+        let want = base_off.checked_add(found as i64)?;
+        if items[j].0 > want {
+            return None;
+        }
+        if !used[j] && items[j].0 == want {
+            picks[found] = j;
+            found += 1;
+        }
+        j += 1;
+    }
+    if found == width {
+        for &idx in &picks[..width] {
+            used[idx] = true;
+        }
+        Some(picks)
+    } else {
+        None
+    }
+}
+
+fn pack_consecutive_loads(
+    cfg: &SlpConfig,
     mut keys: Vec<LoadBucketKey>,
     buckets: &mut LoadBucketMap,
 ) -> Vec<CandPack> {
     keys.sort_unstable();
     let mut cands = Vec::new();
     for key in keys {
-        if let Some(items) = buckets.get_mut(&key) {
-            items.sort_unstable_by_key(|&(off, _, nid, _)| (off, nid));
-            let mut i = 0usize;
-            while i + 1 < items.len() {
-                if items[i + 1].0 == items[i].0.saturating_add(1) {
-                    cands.push(CandPack {
-                        topo_depth: items[i].1.max(items[i + 1].1),
-                        op: SlpOp::VecLoad,
-                        elem: key.2,
-                        lanes: 2,
-                        nodes: vec![items[i].2, items[i + 1].2],
-                        outputs: vec![items[i].3, items[i + 1].3],
-                    });
-                    i += 2;
-                } else {
-                    i += 1;
+        let max_lanes = mem_target_max_lanes(cfg, key.2);
+        let Some(items) = buckets.get_mut(&key) else {
+            continue;
+        };
+        items.sort_unstable_by_key(|&(off, _, nid, _)| (off, nid));
+        let mut used = vec![false; items.len()];
+        for i in 0..items.len() {
+            if used[i] {
+                continue;
+            }
+            let picked = if max_lanes >= 4 {
+                try_take_run(items, &mut used, i, 4)
+                    .map(|p| (4usize, p))
+                    .or_else(|| try_take_run(items, &mut used, i, 2).map(|p| (2usize, p)))
+            } else {
+                try_take_run(items, &mut used, i, 2).map(|p| (2usize, p))
+            };
+            if let Some((w, idxs)) = picked {
+                let mut depth = 0u32;
+                let mut nodes = Vec::with_capacity(w);
+                let mut outputs = Vec::with_capacity(w);
+                for &k in &idxs[..w] {
+                    depth = depth.max(items[k].1);
+                    nodes.push(items[k].2);
+                    outputs.push(items[k].3);
                 }
+                cands.push(CandPack {
+                    topo_depth: depth,
+                    op: SlpOp::VecLoad,
+                    elem: key.2,
+                    lanes: w,
+                    nodes,
+                    outputs,
+                });
             }
         }
     }
@@ -190,42 +287,85 @@ fn count_region_uses(module: &ZirModule, reg: &zed_zir::Region) -> FastHashMap<V
     uses
 }
 
-fn match_store_pair(
-    module: &ZirModule,
-    use_counts: &FastHashMap<ValueId, usize>,
-    n0: NodeId,
-    n1: NodeId,
-) -> Option<(
-    ValueId,
-    ValueId,
-    ValueId,
-    ValueId,
-    ValueId,
-    ValueId,
-    ValueId,
-)> {
-    let is_set = |n| {
-        matches!(
-            module.nodes.get(n).map(|x| x.kind),
-            Some(NodeKind::Prim(PrimOp::ArraySet))
-        )
-    };
-    if !is_set(n0) || !is_set(n1) {
-        return None;
-    }
-    let (Some(&[arr0, idx0, val0]), Some(&[arr1_in, idx1, val1]), Some(&[arr1]), Some(&[arr2])) = (
-        module.node_inputs(n0),
-        module.node_inputs(n1),
-        module.node_outputs(n0),
-        module.node_outputs(n1),
-    ) else {
-        return None;
-    };
-    (arr1_in == arr1 && use_counts.get(&arr1).copied().unwrap_or(0) == 1)
-        .then_some((arr0, idx0, val0, arr1, idx1, val1, arr2))
+struct StoreStep {
+    node: NodeId,
+    arr_in: ValueId,
+    idx: ValueId,
+    val: ValueId,
+    arr_out: ValueId,
+    elem: SimdElemKind,
+    base: IndexBase,
+    off: i64,
 }
 
-/// Collects linear 2-step consecutive `FlatF64`/`FlatI64` `ArraySet` packs in `rid`.
+fn decode_store_step(module: &ZirModule, nid: NodeId) -> Option<StoreStep> {
+    if !matches!(
+        module.nodes.get(nid).map(|x| x.kind),
+        Some(NodeKind::Prim(PrimOp::ArraySet))
+    ) {
+        return None;
+    }
+    let (Some(&[arr_in, idx, val]), Some(&[arr_out])) =
+        (module.node_inputs(nid), module.node_outputs(nid))
+    else {
+        return None;
+    };
+    let elem = module.edge_fact(val).and_then(|f| flat_elem_of(&f.ty))?;
+    let (base, off) = classify_index(module, idx);
+    Some(StoreStep {
+        node: nid,
+        arr_in,
+        idx,
+        val,
+        arr_out,
+        elem,
+        base,
+        off,
+    })
+}
+
+fn match_store_chain(
+    module: &ZirModule,
+    use_counts: &FastHashMap<ValueId, usize>,
+    slice: &[NodeId],
+    non_affine: &FastHashSet<NodeId>,
+) -> Option<Vec<StoreStep>> {
+    let mut steps = Vec::with_capacity(slice.len());
+    for &nid in slice {
+        if non_affine.contains(&nid) {
+            return None;
+        }
+        steps.push(decode_store_step(module, nid)?);
+    }
+    let first = steps.first()?;
+    if first.base == IndexBase::Const && first.off < 0 {
+        return None;
+    }
+    for k in 1..steps.len() {
+        let prev = &steps[k - 1];
+        let cur = &steps[k];
+        if cur.arr_in != prev.arr_out
+            || use_counts.get(&prev.arr_out).copied().unwrap_or(0) != 1
+            || cur.elem != first.elem
+            || cur.base != first.base
+            || cur.off != prev.off.checked_add(1)?
+        {
+            return None;
+        }
+    }
+    Some(steps)
+}
+
+fn chain_has_secret(steps: &[StoreStep], secret: &FastHashSet<ValueId>) -> bool {
+    steps.iter().any(|s| {
+        secret.contains(&s.arr_in)
+            || secret.contains(&s.idx)
+            || secret.contains(&s.val)
+            || secret.contains(&s.arr_out)
+    })
+}
+
+/// Collects linear 2-step and 4-step consecutive `FlatF64`/`FlatI64` `ArraySet` packs in `rid`.
 #[expect(clippy::too_many_arguments, reason = "internal store chain collector")]
 pub(super) fn collect_vec_store_cands(
     module: &ZirModule,
@@ -241,51 +381,36 @@ pub(super) fn collect_vec_store_cands(
     let mut cands = Vec::new();
     let mut i = 0usize;
     while i + 1 < reg.nodes.len() {
-        let (n0, n1) = (reg.nodes[i], reg.nodes[i + 1]);
-        let Some((arr0, idx0, val0, arr1, idx1, val1, arr2)) =
-            match_store_pair(module, &use_counts, n0, n1)
-        else {
-            i += 1;
-            continue;
-        };
-        let (Some(e0), Some(e1)) = (
-            module.edge_fact(val0).and_then(|f| flat_elem_of(&f.ty)),
-            module.edge_fact(val1).and_then(|f| flat_elem_of(&f.ty)),
-        ) else {
-            i += 1;
-            continue;
-        };
-        if e0 != e1 || non_affine.contains(&n0) || non_affine.contains(&n1) {
-            i += 1;
-            continue;
-        }
-        let any_sec = [arr0, idx0, val0, arr1, idx1, val1, arr2]
-            .iter()
-            .any(|v| secret.contains(v));
-        if reg_crypto || any_sec {
-            acc.rejected_cryptosafe += 2;
-            acc.skipped_nodes += 2;
-            i += 2;
-            continue;
-        }
-        let ((b0, o0), (b1, o1)) = (classify_index(module, idx0), classify_index(module, idx1));
-        if b0 == b1
-            && !(b0 == IndexBase::Const && o0 < 0)
-            && o1 == o0.saturating_add(1)
-            && mem_target_supports(cfg, e0)
-        {
-            cands.push(CandPack {
-                topo_depth: depths[i + 1],
-                op: SlpOp::VecStore,
-                elem: e0,
-                lanes: 2,
-                nodes: vec![n0, n1],
-                outputs: vec![arr1, arr2],
-            });
-            i += 2;
+        let chain4 = if i + 3 < reg.nodes.len() {
+            match_store_chain(module, &use_counts, &reg.nodes[i..i + 4], non_affine)
+                .filter(|st| mem_target_max_lanes(cfg, st[0].elem) >= 4)
         } else {
+            None
+        };
+        let chain = chain4.or_else(|| {
+            match_store_chain(module, &use_counts, &reg.nodes[i..i + 2], non_affine)
+                .filter(|st| mem_target_max_lanes(cfg, st[0].elem) >= 2)
+        });
+        let Some(steps) = chain else {
             i += 1;
+            continue;
+        };
+        let w = steps.len();
+        if reg_crypto || chain_has_secret(&steps, secret) {
+            acc.rejected_cryptosafe += w;
+            acc.skipped_nodes += w;
+            i += w;
+            continue;
         }
+        cands.push(CandPack {
+            topo_depth: depths[i + w - 1],
+            op: SlpOp::VecStore,
+            elem: steps[0].elem,
+            lanes: w,
+            nodes: steps.iter().map(|s| s.node).collect(),
+            outputs: steps.iter().map(|s| s.arr_out).collect(),
+        });
+        i += w;
     }
     cands
 }

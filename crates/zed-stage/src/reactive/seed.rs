@@ -156,7 +156,6 @@ fn seed_param_and_value_facts(
         }
     }
     let wave_stratum = ChangeStratum::WaveReactive(spec.wave_depth);
-    let has_wave_roots = !spec.wave_values.is_empty();
     for (rid, reg) in module.regions.iter_enumerated() {
         let in_crypto = region_in_crypto.get(rid.index()).copied().unwrap_or(false);
         match reg.kind {
@@ -169,11 +168,7 @@ fn seed_param_and_value_facts(
                         continue;
                     }
                     let seed = if is_called && !spec.init_once_values.contains(&p) {
-                        if has_wave_roots {
-                            wave_stratum
-                        } else {
-                            ChangeStratum::LoopInvariant(0)
-                        }
+                        ChangeStratum::LoopInvariant(0)
                     } else {
                         ChangeStratum::InitOnce
                     };
@@ -336,4 +331,47 @@ pub(super) fn collect_child_regions(module: &ZirModule, kind: NodeKind) -> Vec<R
         | NodeKind::Return => {}
     }
     regions
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "propagates direct Apply outputs and call-site wave/taint args to callee params"
+)]
+pub(super) fn propagate_direct_apply(
+    module: &ZirModule,
+    callee: FuncId,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    node_s: ChangeStratum,
+    node_sec: bool,
+    node_unt: bool,
+    vals: &mut ValueState,
+    changed: &mut Vec<ValueId>,
+) {
+    for &ov in outputs {
+        vals.bump(ov, node_s, node_sec, node_unt, changed);
+    }
+    let Some(creg) = module
+        .funcs
+        .get(callee)
+        .and_then(|f| module.regions.get(f.body))
+    else {
+        return;
+    };
+    for (slot, &pvid) in creg.params.iter().enumerate() {
+        let Some(&arg) = inputs.get(slot) else {
+            continue;
+        };
+        let call_s = match vals.strata[arg.index()] {
+            s @ (ChangeStratum::WaveReactive(_) | ChangeStratum::HotTransient) => s,
+            _ => ChangeStratum::Static,
+        };
+        vals.bump(
+            pvid,
+            call_s,
+            vals.secret[arg.index()] | node_sec,
+            vals.untrusted[arg.index()] | node_unt,
+            changed,
+        );
+    }
 }

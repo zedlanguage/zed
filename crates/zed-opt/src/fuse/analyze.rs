@@ -5,7 +5,7 @@
 //! High-ZIR morphism/scan combinators (`Reindex`, `Discard`, `Group`, `PrefixScan`).
 
 use zed_ds::Id;
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_verify::BuilderKind;
 use zed_zir::{EdgeFact, NodeId, NodeKind, NodeRemapInfo, RegionId, ValueId, ZirModule};
 
@@ -20,6 +20,7 @@ use super::analyze_loop::{
 };
 use super::analyze_roles::classify_loop_role;
 use super::guards::{const_i64_val, proved_positive_int, region_is_fuse_safe};
+use super::prune::{unwrap_non_atom_guards, value_outside_regions};
 
 /// Structural descriptor of a `FilterMap` [`AppShape`] stage.
 pub(crate) struct FilterMapShape {
@@ -160,6 +161,12 @@ pub(crate) enum HighOp {
         pred_fn: ValueId,
         pred_arity: usize,
     },
+    WhereMap {
+        src: ValueId,
+        map_fn: ValueId,
+        map_arity: usize,
+        skip_sym: SymId,
+    },
     Group {
         src: ValueId,
         key_fn: ValueId,
@@ -274,6 +281,7 @@ fn try_analyze_counted_loop(
                 theta_nid: nid,
                 body,
                 expected_len: None,
+                len_param: None,
                 guard_val: None,
                 override_outs: None,
             };
@@ -300,27 +308,33 @@ fn analyze_guarded_loop(
     pos: usize,
     branches: zed_zir::IdSpan,
 ) -> Option<CountedLoop> {
-    let brs = gamma_brs(module, branches);
-    let g_in = node_ins(module, gamma_nid);
-    if brs.len() != 2 || g_in.len() != 1 {
+    let unwrapped = unwrap_non_atom_guards(module, idx, gamma_nid, branches);
+    let brs = gamma_brs(module, unwrapped.inner_branches);
+    let g_in = node_ins(module, unwrapped.inner_gamma);
+    if brs.len() != 2 || !(g_in.len() == 1 || g_in.len() == 2) {
         return None;
     }
     let g_outs = node_outs(module, gamma_nid).to_vec();
     let cond_nid = idx.producer(g_in[0])?;
     let expected_len = match_len_positive_guard(module, idx, cond_nid)?;
-
     let (empty_br, loop_br) = (module.regions.get(brs[0])?, module.regions.get(brs[1])?);
-    if !empty_br.params.is_empty()
-        || !loop_br.params.is_empty()
-        || empty_br.results.len() != g_outs.len()
+    let len_param = if g_in.len() == 2 {
+        if g_in[1] != expected_len || empty_br.params.len() != 1 || loop_br.params.len() != 1 {
+            return None;
+        }
+        Some(loop_br.params[0])
+    } else {
+        if !empty_br.params.is_empty() || !loop_br.params.is_empty() {
+            return None;
+        }
+        None
+    };
+    if empty_br.results.len() != g_outs.len()
         || loop_br.results.len() != g_outs.len()
-    {
-        return None;
-    }
-    if !empty_br
-        .nodes
-        .iter()
-        .all(|&n| matches!(module.nodes.get(n).map(|x| x.kind), Some(NodeKind::Return)))
+        || !empty_br
+            .nodes
+            .iter()
+            .all(|&n| matches!(module.nodes.get(n).map(|x| x.kind), Some(NodeKind::Return)))
     {
         return None;
     }
@@ -336,11 +350,25 @@ fn analyze_guarded_loop(
         theta_nid,
         body: theta_body,
         expected_len: Some(expected_len),
+        len_param,
         guard_val: Some(g_in[0]),
         override_outs: Some(g_outs),
     };
-    let cl = analyze_theta_core(module, idx, interner, config, site)?;
-    (empty_br.results.as_slice() == cl.acc_inits.as_slice()).then_some(cl)
+    let mut cl = analyze_theta_core(module, idx, interner, config, site)?;
+    if empty_br.results.as_slice() != cl.acc_inits.as_slice()
+        || !cl
+            .acc_inits
+            .iter()
+            .all(|&v| value_outside_regions(module, v, &unwrapped.unwrapped_regions))
+    {
+        return None;
+    }
+    for (v, ret_v) in unwrapped.checked_vals {
+        if v == cl.src {
+            cl.src_internal_uses += 1 + u32::from(ret_v);
+        }
+    }
+    Some(cl)
 }
 
 struct ThetaSite {
@@ -350,6 +378,7 @@ struct ThetaSite {
     theta_nid: NodeId,
     body: RegionId,
     expected_len: Option<ValueId>,
+    len_param: Option<ValueId>,
     guard_val: Option<ValueId>,
     override_outs: Option<Vec<ValueId>>,
 }
@@ -378,11 +407,16 @@ fn analyze_theta_core(
 ) -> Option<CountedLoop> {
     let (t_in, t_out, reg) = validate_theta_header(module, idx, &site)?;
     let idx_param = reg.params[0];
-    let (next_i_nid, one_nid, cont_nid, len_val) =
+    let (next_i_nid, one_nid, cont_nid, bound_val) =
         match_induction_step(module, idx, site.body, reg, idx_param)?;
-    if site.expected_len.is_some_and(|exp| exp != len_val) {
-        return None;
-    }
+    let len_val = if let Some(exp) = site.expected_len {
+        if bound_val != exp && site.len_param != Some(bound_val) {
+            return None;
+        }
+        exp
+    } else {
+        bound_val
+    };
     let (src, elem_get_nid, elem_val, _is_range, src_internal_uses) =
         match_source_read(module, idx, site.body, reg, idx_param, len_val)?;
 

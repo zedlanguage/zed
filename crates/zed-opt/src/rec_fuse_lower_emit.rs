@@ -15,17 +15,18 @@ pub(crate) fn emit_opt_deforest_theta(
     region_orders: &[Vec<NodeId>],
     e: &mut OptEmitter,
     dst_r: RegionId,
-    c: DeforestCand,
+    c: &DeforestCand,
     scratch: &mut OptCloneScratch,
 ) -> NodeId {
     let sp = Span::synthetic();
     let prod_ins = module.node_inputs(c.prod_call).unwrap_or(&[]);
     let cons_ins = module.node_inputs(c.cons_call).unwrap_or(&[]);
     let init_acc = e.map_val(&scratch.vmap, cons_ins[c.cons.acc_slot]);
-    let k = prod_ins.len();
+    let (k, m) = (prod_ins.len(), cons_ins.len().saturating_sub(2));
 
     let mut inits: Vec<ValueId> = prod_ins
         .iter()
+        .chain(cons_ins[2..].iter())
         .map(|&v| e.map_val(&scratch.vmap, v))
         .collect();
     inits.push(init_acc);
@@ -34,15 +35,18 @@ pub(crate) fn emit_opt_deforest_theta(
         .regions
         .get(c.prod.body)
         .map_or(&[][..], |r| r.params.as_slice());
-    let acc_fact = module
+    let orig_cons_params = module
         .regions
         .get(c.cons.body)
-        .and_then(|r| r.params.get(c.cons.acc_slot))
+        .map_or(&[][..], |r| r.params.as_slice());
+    let acc_fact = orig_cons_params
+        .get(c.cons.acc_slot)
         .and_then(|&v| module.edge_fact(v))
         .cloned()
         .unwrap_or_default();
     let mut theta_facts: Vec<EdgeFact> = orig_prod_params
         .iter()
+        .chain(orig_cons_params[2..].iter())
         .map(|&pv| module.edge_fact(pv).cloned().unwrap_or_default())
         .collect();
     theta_facts.push(acc_fact);
@@ -58,12 +62,22 @@ pub(crate) fn emit_opt_deforest_theta(
         }
         clone_node_opt(module, region_orders, e, tb, nid, scratch);
     }
-    let g_outs =
-        emit_opt_deforest_gamma(module, region_orders, e, tb, &tp, &theta_facts, c, scratch);
+    let g_outs = emit_opt_deforest_gamma(
+        module,
+        region_orders,
+        e,
+        tb,
+        &tp,
+        &theta_facts,
+        k,
+        m,
+        c,
+        scratch,
+    );
     e.set_region_results(tb, &g_outs);
     let (theta_nid, theta_outs) = e.emit_theta(dst_r, tb, &inits, &theta_facts, sp);
     if let Some(&orig_out) = module.node_outputs(c.cons_call).and_then(|o| o.first()) {
-        scratch.vmap.insert(orig_out, theta_outs[k]);
+        scratch.vmap.insert(orig_out, theta_outs[k + m]);
     }
     scratch.nmap.insert(c.cons_call, theta_nid);
     theta_nid
@@ -80,10 +94,11 @@ fn emit_opt_deforest_gamma(
     tb: RegionId,
     tp: &[ValueId],
     theta_facts: &[EdgeFact],
-    c: DeforestCand,
+    k: usize,
+    m: usize,
+    c: &DeforestCand,
     scratch: &mut OptCloneScratch,
 ) -> Vec<ValueId> {
-    let k = tp.len() - 1;
     let pg_ins = module.node_inputs(c.prod.gamma_node).unwrap_or(&[]);
     let mapped_pred = e.map_val(&scratch.vmap, pg_ins[0]);
     let mapped_fwds: Vec<ValueId> = pg_ins[1..]
@@ -102,10 +117,28 @@ fn emit_opt_deforest_gamma(
     g_facts.extend(theta_facts.iter().cloned());
 
     let mut built_brs = [RegionId(0); 2];
-    built_brs[c.prod.base_bi] =
-        emit_deforest_base(module, region_orders, e, &g_specs, fwd_len, k, c, scratch);
-    built_brs[c.prod.rec_bi] =
-        emit_deforest_rec(module, region_orders, e, &g_specs, fwd_len, k, c, scratch);
+    built_brs[c.prod.base_bi] = emit_deforest_base(
+        module,
+        region_orders,
+        e,
+        &g_specs,
+        fwd_len,
+        k,
+        m,
+        c,
+        scratch,
+    );
+    built_brs[c.prod.rec_bi] = emit_deforest_rec(
+        module,
+        region_orders,
+        e,
+        &g_specs,
+        fwd_len,
+        k,
+        m,
+        c,
+        scratch,
+    );
     e.emit_gamma(
         tb,
         mapped_pred,
@@ -125,12 +158,23 @@ fn emit_deforest_base(
     g_specs: &[ParamSpec],
     fwd_len: usize,
     k: usize,
-    c: DeforestCand,
+    m: usize,
+    c: &DeforestCand,
     scratch: &mut OptCloneScratch,
 ) -> RegionId {
     let sp = Span::synthetic();
     let (nb, bp) = e.create_region(RegionKind::GammaBranch, g_specs);
-    scratch.vmap.insert(c.cons.base_acc_param, bp[fwd_len + k]);
+    for (&op, &np) in c
+        .cons
+        .base_extra_params
+        .iter()
+        .zip(bp[fwd_len + k..fwd_len + k + m].iter())
+    {
+        scratch.vmap.insert(op, np);
+    }
+    scratch
+        .vmap
+        .insert(c.cons.base_acc_param, bp[fwd_len + k + m]);
     for &nid in topo_nodes(region_orders, c.cons.base_br) {
         clone_node_opt(module, region_orders, e, nb, nid, scratch);
     }
@@ -147,9 +191,9 @@ fn emit_deforest_base(
         EdgeFact::typed(ZirType::Bool),
         sp,
     );
-    let mut b_res = Vec::with_capacity(k + 2);
+    let mut b_res = Vec::with_capacity(k + m + 2);
     b_res.push(cont_f);
-    b_res.extend_from_slice(&bp[fwd_len..fwd_len + k]);
+    b_res.extend_from_slice(&bp[fwd_len..fwd_len + k + m]);
     b_res.push(base_res);
     e.set_region_results(nb, &b_res);
     nb
@@ -166,7 +210,8 @@ fn emit_deforest_rec(
     g_specs: &[ParamSpec],
     fwd_len: usize,
     k: usize,
-    c: DeforestCand,
+    m: usize,
+    c: &DeforestCand,
     scratch: &mut OptCloneScratch,
 ) -> RegionId {
     let sp = Span::synthetic();
@@ -191,10 +236,22 @@ fn emit_deforest_rec(
         .iter()
         .map(|&v| e.map_val(&scratch.vmap, v))
         .collect();
-    scratch.vmap.insert(c.cons.hd_val, elem);
-    scratch.vmap.insert(c.cons.rec_acc_param, rp[fwd_len + k]);
+    if let Some(hv) = c.cons.hd_val {
+        scratch.vmap.insert(hv, elem);
+    }
+    for (&op, &np) in c
+        .cons
+        .rec_extra_params
+        .iter()
+        .zip(rp[fwd_len + k..fwd_len + k + m].iter())
+    {
+        scratch.vmap.insert(op, np);
+    }
+    scratch
+        .vmap
+        .insert(c.cons.rec_acc_param, rp[fwd_len + k + m]);
     for &nid in topo_nodes(region_orders, c.cons.rec_br) {
-        if nid != c.cons.hd_node && nid != c.cons.tl_node && nid != c.cons.tail_call {
+        if Some(nid) != c.cons.hd_node && nid != c.cons.tl_node && nid != c.cons.tail_call {
             clone_node_opt(module, region_orders, e, nr, nid, scratch);
         }
     }
@@ -203,9 +260,10 @@ fn emit_deforest_rec(
         module.node_inputs(c.cons.tail_call).unwrap_or(&[])[c.cons.acc_slot],
     );
     let (_, cont_t) = e.emit_const(nr, ConstVal::Bool(true), EdgeFact::typed(ZirType::Bool), sp);
-    let mut r_res = Vec::with_capacity(k + 2);
+    let mut r_res = Vec::with_capacity(k + m + 2);
     r_res.push(cont_t);
     r_res.extend_from_slice(&next_prod);
+    r_res.extend_from_slice(&rp[fwd_len + k..fwd_len + k + m]);
     r_res.push(next_acc);
     e.set_region_results(nr, &r_res);
     nr

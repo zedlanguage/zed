@@ -184,8 +184,14 @@ pub(crate) fn verify_direct_call_pair(
             (Some(n1), Some(n2)) => {
                 n1.region == caller_region
                     && n2.region == caller_region
-                    && matches!(n1.kind, NodeKind::Apply { target: ApplyTarget::Direct(f) } if f == first_func)
-                    && matches!(n2.kind, NodeKind::Apply { target: ApplyTarget::Direct(f) } if f == second_func)
+                    && matches!(
+                        n1.kind,
+                        NodeKind::Apply { target: ApplyTarget::Direct(f) } if f == first_func
+                    )
+                    && matches!(
+                        n2.kind,
+                        NodeKind::Apply { target: ApplyTarget::Direct(f) } if f == second_func
+                    )
             }
             _ => false,
         }
@@ -257,7 +263,7 @@ pub(crate) fn verify_deforest_precond(
         prod.nil_tag,
         step_index,
     )?;
-    check_deforest_failure_safety(ctx, prod, cons, step_index)?;
+    check_deforest_failure_safety(ctx, prod, &cons, step_index)?;
     check_caller_pair_order_pos(
         ctx.module,
         ctx.region_orders,
@@ -282,7 +288,7 @@ pub(crate) fn verify_deforest_precond(
 fn check_deforest_failure_safety(
     ctx: PrecondCtx<'_>,
     prod: super::precond::TrmcListFuncInfo,
-    cons: FoldConsumerInfo,
+    cons: &FoldConsumerInfo,
     step_index: usize,
 ) -> Result<(), RecFuseCheckError> {
     if prod.effect == EffectKind::MayFailPure && cons.effect == EffectKind::MayFailPure {
@@ -293,13 +299,9 @@ fn check_deforest_failure_safety(
     }
     let next_acc = ctx.module.node_inputs(cons.tail_call).unwrap_or(&[])[cons.acc_slot];
     if prod.effect != EffectKind::TotalPure
-        && !is_strictly_forced_in_region(
-            ctx.module,
-            ctx.region_orders,
-            cons.rec_br,
-            cons.hd_val,
-            next_acc,
-        )
+        && !cons.hd_val.is_some_and(|hv| {
+            is_strictly_forced_in_region(ctx.module, ctx.region_orders, cons.rec_br, hv, next_acc)
+        })
     {
         return Err(RecFuseCheckError::FailureOrderViolation {
             step_index,
@@ -323,13 +325,15 @@ pub(crate) fn check_trmc_stage_failure_safety(
     }
     let s2_new_hd = ctx.module.node_inputs(stage2.trmc.ctor_node).unwrap_or(&[])[0];
     if stage1.effect != EffectKind::TotalPure
-        && !is_strictly_forced_in_region(
-            ctx.module,
-            ctx.region_orders,
-            stage2.trmc.rec_br,
-            stage2.hd_val,
-            s2_new_hd,
-        )
+        && !stage2.hd_val.is_some_and(|hv| {
+            is_strictly_forced_in_region(
+                ctx.module,
+                ctx.region_orders,
+                stage2.trmc.rec_br,
+                hv,
+                s2_new_hd,
+            )
+        })
     {
         return Err(RecFuseCheckError::FailureOrderViolation {
             step_index,
@@ -378,12 +382,15 @@ fn verify_fold_consumer_func(
             )
         })?;
     if raw_eff == EffectKind::MayFailPure {
-        let exempt: &[NodeId] = match opt_nil {
-            Some((nil_n, _)) => &[nil_n, info.hd_node, info.tl_node],
-            None => &[info.hd_node, info.tl_node],
-        };
+        let mut ex = vec![info.tl_node];
+        if let Some(hn) = info.hd_node {
+            ex.push(hn);
+        }
+        if let Some((nil_n, _)) = opt_nil {
+            ex.push(nil_n);
+        }
         info.effect =
-            classify_region_effect(m, ctx.func_impure, body, Some(fid), exempt).unwrap_or(raw_eff);
+            classify_region_effect(m, ctx.func_impure, body, Some(fid), &ex).unwrap_or(raw_eff);
     }
     Ok(info)
 }
@@ -400,7 +407,7 @@ fn match_fold_header(
         return None;
     };
     let brs = m.gamma_branches(branches).unwrap_or(&[]);
-    let ok = reg.params.len() == 2
+    let ok = reg.params.len() >= 2
         && reg.results.len() == 1
         && !region_has_metadata(m, body, ctx.remap_index, ctx.keypath_regions)
         && brs.len() == 2
@@ -431,22 +438,26 @@ fn match_fold_branches(
         &m.regions.as_slice()[base_br.index()],
         &m.regions.as_slice()[rec_br.index()],
     );
-    let (xs_fwd, base_acc_param, rec_acc_param) = super::emit_deforest::resolve_fold_gamma_params(
-        m, use_counts, reg, gamma_node, base_reg, rec_reg, list_slot,
-    )?;
+    let (xs_fwd, base_acc_param, rec_acc_param, base_extra_params, rec_extra_params, captured) =
+        super::emit_deforest::resolve_fold_gamma_params(
+            m, use_counts, reg, gamma_node, base_reg, rec_reg, list_slot,
+        )?;
     let &tail_call = topo_nodes(ctx.region_orders, rec_br).last()?;
-    let (hd_node, hd_val, tl_node, tl_val) =
+    let (hd, tl_node, tl_val) =
         extract_cons_unpack(m, ctx.region_orders, rec_br, xs_fwd, tail_call)?;
+    let want_xs_uses = u32::from(captured) + 1 + u32::from(hd.is_some());
     let tc_ins = m.node_inputs(tail_call).unwrap_or(&[]);
-    let ok = !region_has_self_call(m, fid, base_br)
+    let ok = use_counts[xs_fwd.index()] == want_xs_uses
+        && !region_has_self_call(m, fid, base_br)
         && base_reg.results.len() == 1
         && matches!(
             m.nodes.as_slice()[tail_call.index()].kind,
             NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
         )
         && m.node_outputs(tail_call) == Some(&[rec_reg.results[0]])
-        && tc_ins.len() == 2
+        && tc_ins.len() == reg.params.len()
         && tc_ins[list_slot] == tl_val
+        && &tc_ins[2..] == rec_extra_params.as_slice()
         && use_counts[tl_val.index()] == 1;
     ok.then_some(FoldConsumerInfo {
         body,
@@ -455,8 +466,10 @@ fn match_fold_branches(
         acc_slot,
         base_acc_param,
         rec_acc_param,
-        hd_node,
-        hd_val,
+        base_extra_params,
+        rec_extra_params,
+        hd_node: hd.map(|(n, _)| n),
+        hd_val: hd.map(|(_, v)| v),
         tl_node,
         tail_call,
         effect,

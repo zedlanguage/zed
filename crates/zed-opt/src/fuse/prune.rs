@@ -9,10 +9,13 @@
 
 use zed_ds::Id;
 use zed_zir::{
-    AliasClass, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule,
+    AliasClass, IdSpan, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule,
 };
 
-use crate::laws::index::RewriteBatch;
+use crate::laws::guards::type_admits_atom;
+use crate::laws::index::{ModuleIndex, RewriteBatch};
+
+use super::analyze_loop::{gamma_brs, node_ins, node_outs};
 
 /// Cascade-deletes pure, non-failing definitions transitively orphaned by nodes
 /// already marked dead in `batch`, strictly in `O(V + E)` time.
@@ -222,6 +225,8 @@ fn is_orphan_prunable(module: &ZirModule, nid: NodeId) -> bool {
                     | PrimOp::TupleMake
                     | PrimOp::RecordMake
                     | PrimOp::RangeMake { .. }
+                    | PrimOp::SeqOrderedValues
+                    | PrimOp::IsAnyAtom
             ),
             _ => false,
         })
@@ -277,3 +282,153 @@ fn push_child_regions(
 pub(crate) fn collect_child_regions(module: &ZirModule, nid: NodeId, out: &mut Vec<RegionId>) {
     crate::laws::purity_cache::for_each_child_region(module, nid, |cr| out.push(cr));
 }
+
+/// Result of unwrapping 0..=4 statically-false `Gamma(IsAnyAtom(v))` wrappers
+/// around a guarded counted loop.
+pub(crate) struct UnwrappedGuard {
+    pub(crate) inner_gamma: NodeId,
+    pub(crate) inner_branches: IdSpan,
+    pub(crate) checked_vals: Vec<(ValueId, bool)>,
+    pub(crate) unwrapped_regions: Vec<RegionId>,
+}
+
+pub(crate) fn unwrap_non_atom_guards(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    gamma_nid: NodeId,
+    branches: IdSpan,
+) -> UnwrappedGuard {
+    let mut cur_gamma = gamma_nid;
+    let mut cur_branches = branches;
+    let mut checked_vals = Vec::new();
+    let mut unwrapped_regions = Vec::new();
+    for _ in 0..4 {
+        let Some((v, ret_v, false_br, next_gamma, next_branches)) =
+            step_non_atom_guard(module, idx, cur_gamma, cur_branches)
+        else {
+            break;
+        };
+        checked_vals.push((v, ret_v));
+        unwrapped_regions.push(false_br);
+        cur_gamma = next_gamma;
+        cur_branches = next_branches;
+    }
+    UnwrappedGuard {
+        inner_gamma: cur_gamma,
+        inner_branches: cur_branches,
+        checked_vals,
+        unwrapped_regions,
+    }
+}
+
+fn step_non_atom_guard(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    gamma_nid: NodeId,
+    branches: IdSpan,
+) -> Option<(ValueId, bool, RegionId, NodeId, IdSpan)> {
+    let brs = gamma_brs(module, branches);
+    let g_in = node_ins(module, gamma_nid);
+    let g_outs = node_outs(module, gamma_nid);
+    if brs.len() != 2 || g_in.len() != 1 || !idx.is_single_use(g_in[0]) {
+        return None;
+    }
+    let sel_nid = idx.producer(g_in[0])?;
+    if !matches!(
+        module.nodes.get(sel_nid).map(|n| n.kind),
+        Some(NodeKind::Prim(PrimOp::IsAnyAtom))
+    ) {
+        return None;
+    }
+    let &[v] = node_ins(module, sel_nid) else {
+        return None;
+    };
+    if !module
+        .edge_fact(v)
+        .is_some_and(|f| !type_admits_atom(&f.ty))
+    {
+        return None;
+    }
+    let (false_br, true_br) = (module.regions.get(brs[0])?, module.regions.get(brs[1])?);
+    if !false_br.params.is_empty()
+        || !true_br.params.is_empty()
+        || true_br.results.len() != g_outs.len()
+        || !true_br
+            .nodes
+            .iter()
+            .all(|&n| matches!(module.nodes.get(n).map(|x| x.kind), Some(NodeKind::Return)))
+    {
+        return None;
+    }
+    let (next_gamma, next_brs) = find_sole_setup_gamma(module, false_br)?;
+    if false_br.results.as_slice() != node_outs(module, next_gamma) {
+        return None;
+    }
+    Some((
+        v,
+        true_br.results.as_slice() == [v],
+        brs[0],
+        next_gamma,
+        next_brs,
+    ))
+}
+
+fn find_sole_setup_gamma(module: &ZirModule, reg: &zed_zir::Region) -> Option<(NodeId, IdSpan)> {
+    let mut found = None;
+    for &nid in &reg.nodes {
+        match module.nodes.get(nid)?.kind {
+            NodeKind::Gamma { branches } => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((nid, branches));
+            }
+            NodeKind::Return | NodeKind::Const(_) | NodeKind::LoadParam { .. } => {}
+            NodeKind::Prim(
+                PrimOp::IsAnyAtom
+                | PrimOp::SeqOrderedValues
+                | PrimOp::ArrayLen
+                | PrimOp::RangeLen
+                | PrimOp::Lt,
+            ) => {}
+            _ => return None,
+        }
+    }
+    found
+}
+
+pub(crate) fn value_outside_regions(
+    module: &ZirModule,
+    v: ValueId,
+    forbidden: &[RegionId],
+) -> bool {
+    if forbidden.is_empty() {
+        return true;
+    }
+    let Some(vd) = module.values.get(v) else {
+        return false;
+    };
+    let def_reg = match vd.origin {
+        ValueOrigin::RegionParam { region, .. } => region,
+        ValueOrigin::NodeOutput { node, .. } => match module.nodes.get(node) {
+            Some(n) => n.region,
+            None => return false,
+        },
+    };
+    !forbidden.contains(&def_reg)
+}
+
+pub(crate) fn keypath_source_uses(module: &ZirModule, out_val: ValueId, src: ValueId) -> u32 {
+    u32::try_from(
+        module
+            .keypaths
+            .iter()
+            .filter(|kp| kp.value == out_val && kp.source == Some(src))
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+#[path = "cov_tests.rs"]
+mod cov_tests;

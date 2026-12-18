@@ -23,6 +23,7 @@ use super::clone::{
     topo_reorder_region_nodes,
 };
 use super::hoist::hoist_stream_producers_in_tree_with_sym;
+use super::hoist_intra::try_hoist_intra_proc_maps_sets;
 use super::hoist_set::theta_owns_builder_op;
 use super::simplify::simplify_region_tree;
 use super::sites::{FusionCluster, find_caller_fusion_clusters};
@@ -161,6 +162,7 @@ fn process_caller_fusions(
             fallback_queue,
         );
     }
+    try_hoist_intra_proc_maps_sets(work, interner, caller_fid, fa, cfg, stats);
 }
 
 #[cfg(test)]

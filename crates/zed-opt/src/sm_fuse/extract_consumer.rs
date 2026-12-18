@@ -172,8 +172,55 @@ fn parse_consumer_continuation(
                 cont_only_nodes: cont_only,
             }));
         }
+        // Form 2b: Reversed short-circuit Gamma(alive, [br_false -> false, br_true -> Lt(idx_next, len)])
+        if brs.len() == 2
+            && !ins.is_empty()
+            && let (Some(br0), Some(br1)) = (module.regions.get(brs[0]), module.regions.get(brs[1]))
+            && br0.results.len() == 1
+            && br1.results.len() == 1
+            && is_const_bool(module, br0.results[0], false)
+            && is_pure_pred_region(module, brs[1])
+            && let Some(rnid) = defining_node(module, br1.results[0])
+            && is_lt_len_resolved(module, rnid, idx_next, len_vals, &br1.params, &ins[1..])
+        {
+            cont_only.insert(rnid);
+            let (init_alive, init_alive_region) = extract_init_alive(module, guard_pred, len_vals);
+            return Some(Some(EarlyExitSpec {
+                alive_next: ins[0],
+                alive_region: None,
+                init_alive,
+                init_alive_region,
+                cont_only_nodes: cont_only,
+            }));
+        }
     }
     None
+}
+
+fn resolve_br_val(v: ValueId, params: &[ValueId], fwd: &[ValueId]) -> ValueId {
+    params
+        .iter()
+        .position(|&p| p == v)
+        .and_then(|i| fwd.get(i).copied())
+        .unwrap_or(v)
+}
+
+fn is_lt_len_resolved(
+    module: &ZirModule,
+    nid: NodeId,
+    idx_next: ValueId,
+    len_vals: &FastHashSet<ValueId>,
+    br_params: &[ValueId],
+    fwd: &[ValueId],
+) -> bool {
+    let Some(node) = module.nodes.get(nid) else {
+        return false;
+    };
+    let ins = module.node_inputs(nid).unwrap_or(&[]);
+    matches!(node.kind, NodeKind::Prim(PrimOp::Lt))
+        && ins.len() == 2
+        && resolve_br_val(ins[0], br_params, fwd) == idx_next
+        && len_vals.contains(&resolve_br_val(ins[1], br_params, fwd))
 }
 
 fn is_pure_pred_region(module: &ZirModule, rid: RegionId) -> bool {
@@ -214,15 +261,48 @@ fn extract_init_alive(
         && let Some(brs) = module.gamma_branches(branches)
         && brs.len() == 2
         && !ins.is_empty()
-        && defining_node(module, ins[0]).is_some_and(|n| is_init_len_guard(module, n, len_vals))
-        && let Some(br1) = module.regions.get(brs[1])
+        && let (Some(br0), Some(br1)) = (module.regions.get(brs[0]), module.regions.get(brs[1]))
+        && br0.results.len() == 1
         && br1.results.len() == 1
         && is_pure_pred_region(module, brs[1])
     {
-        let reg = (!br1.nodes.is_empty()).then(|| (brs[1], ins[1..].to_vec()));
-        return (Some(br1.results[0]), reg);
+        if defining_node(module, ins[0]).is_some_and(|n| is_init_len_guard(module, n, len_vals)) {
+            let reg = (!br1.nodes.is_empty()).then(|| (brs[1], ins[1..].to_vec()));
+            return (Some(br1.results[0]), reg);
+        }
+        if is_const_bool(module, br0.results[0], false)
+            && defining_node(module, br1.results[0]).is_some_and(|n| {
+                is_init_len_guard_resolved(module, n, len_vals, &br1.params, &ins[1..])
+            })
+        {
+            return (Some(ins[0]), None);
+        }
     }
     (None, None)
+}
+
+fn is_init_len_guard_resolved(
+    module: &ZirModule,
+    nid: NodeId,
+    len_vals: &FastHashSet<ValueId>,
+    br_params: &[ValueId],
+    fwd: &[ValueId],
+) -> bool {
+    let Some(node) = module.nodes.get(nid) else {
+        return false;
+    };
+    let ins = module.node_inputs(nid).unwrap_or(&[]);
+    if ins.len() != 2 {
+        return false;
+    }
+    let a = resolve_br_val(ins[0], br_params, fwd);
+    let b = resolve_br_val(ins[1], br_params, fwd);
+    (matches!(node.kind, NodeKind::Prim(PrimOp::Lt))
+        && is_const_int(module, a, 0)
+        && len_vals.contains(&b))
+        || (matches!(node.kind, NodeKind::Prim(PrimOp::Gt))
+            && len_vals.contains(&a)
+            && is_const_int(module, b, 0))
 }
 
 fn is_init_len_guard(module: &ZirModule, nid: NodeId, len_vals: &FastHashSet<ValueId>) -> bool {

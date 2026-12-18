@@ -252,6 +252,11 @@ pub(super) fn extract_source_access(
             {
                 elem_hit = Some((nid, ins[0], outs[0]));
             }
+            NodeKind::ElseHandle { body: eb, .. } if outs.len() == 1 && elem_hit.is_none() => {
+                if let Some(raw_src) = unwrap_else_elem_get(module, idx, eb, idx_param) {
+                    elem_hit = Some((nid, raw_src, outs[0]));
+                }
+            }
             NodeKind::Prim(PrimOp::Add)
                 if ins.len() == 2
                     && ins[0] == idx_param
@@ -279,6 +284,26 @@ pub(super) fn extract_source_access(
         idx_param,
         step_node: step_nid,
     })
+}
+
+fn unwrap_else_elem_get(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    eb: RegionId,
+    idx_param: ValueId,
+) -> Option<ValueId> {
+    let eb_res = region_results(module, eb);
+    if eb_res.len() != 1 || region_nodes(module, eb).len() != 1 {
+        return None;
+    }
+    let get_nid = idx.producer(eb_res[0])?;
+    let gins = node_ins(module, get_nid);
+    (matches!(
+        node_kind(module, get_nid),
+        NodeKind::Prim(PrimOp::ArrayGet | PrimOp::BytesGet | PrimOp::RangeGet)
+    ) && gins.len() == 2
+        && gins[1] == idx_param)
+        .then_some(gins[0])
 }
 
 pub(super) fn resolve_theta_param(

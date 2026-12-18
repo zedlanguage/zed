@@ -137,7 +137,7 @@ fn emit_cand(
     sc: &mut OptCloneScratch,
 ) -> NodeId {
     match cand {
-        FusionCandidate::Deforest(c) => emit_opt_deforest_theta(module, orders, e, dst_r, *c, sc),
+        FusionCandidate::Deforest(c) => emit_opt_deforest_theta(module, orders, e, dst_r, c, sc),
         FusionCandidate::TrmcStage(c) => emit_opt_trmc_stage(module, orders, e, dst_r, c, sc),
         FusionCandidate::ThetaStream(c) => emit_opt_stream_theta(module, orders, e, dst_r, *c, sc),
         FusionCandidate::ReindexMap(c) => {

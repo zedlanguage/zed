@@ -18,6 +18,7 @@ use super::emit_stages::{ProducerStage, emit_pipeline_body};
 use super::emit_terminal::{GroupTerminalSpec, ScanTerminalSpec, TerminalBuilder};
 use super::emit_vertical::{ProducerChain, collect_producer_chain, mark_claimed};
 use super::guards::{reindex_is_strictly_order_preserving, remap_layout_flags};
+use super::prune::keypath_source_uses;
 use super::{FusionDirection, PendingFusion};
 
 type PreparedHigh<'a> = (
@@ -37,8 +38,16 @@ pub(crate) fn try_fuse_high_consumer(
     claimed: &mut [bool],
     batch: &mut RewriteBatch,
 ) -> Option<PendingFusion> {
-    let mut chain =
-        collect_producer_chain(module, idx, view, hn.region, hn.op.src(), 1, claimed, batch)?;
+    let mut chain = collect_producer_chain(
+        module,
+        idx,
+        view,
+        hn.region,
+        hn.op.src(),
+        1 + keypath_source_uses(module, hn.out_val, hn.op.src()),
+        claimed,
+        batch,
+    )?;
     source_kind_of(module, batch.resolve(chain.root_src))?;
     let anchor = hn.node;
     let span = node_span(module, anchor);
@@ -140,6 +149,7 @@ fn prepare_high_consumer<'a>(
             pred_arity,
             ..
         } => prepare_high_discard(module, batch, hn, chain, *pred_fn, *pred_arity, span),
+        HighOp::WhereMap { .. } => None,
     }
 }
 

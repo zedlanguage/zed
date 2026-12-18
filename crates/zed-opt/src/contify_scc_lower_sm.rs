@@ -1,175 +1,53 @@
-//! General state-machine `Theta` + K-way `Gamma` dispatch lowering for `contify_scc`.
+//! Tail-region lowering engine for `contify_scc` (`Gamma`, `ElseHandle`,
+//! intra-SCC tail jumps, and linear `State` exits).
 
-use zed_ds::{DenseMap, Id};
+#![forbid(unsafe_code)]
+
+use zed_ds::DenseMap;
 use zed_span::Span;
 use zed_verify::ContifySccKind;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, FuncId, ModuleBuilder, NodeKind, ParamSpec, RegionId,
-    RegionKind, ValueId, ZirError, ZirModule, ZirType,
+    ApplyTarget, ConstVal, EdgeFact, ElseArm, FuncId, IdSpan, ModuleBuilder, NodeId, NodeKind,
+    RegionId, RegionKind, ValueId, ZirError, ZirModule, ZirType,
 };
 
 use crate::contify_scc_analyze::{SccPlan, find_strict_tail_node};
 use crate::contify_scc_clone::{
-    bind_slice, clone_node_normal, emit_sentinel, emit_state_const, get_func, get_node, get_region,
-    map_inputs, region_param_specs, state_tag_fact, widened_exit_facts,
+    bind_slice, clone_node_normal, emit_state_const, get_node, get_region, map_inputs,
+    region_param_specs,
 };
 use crate::contify_scc_lower::inline_straight_line_body;
-
-pub(crate) fn lower_state_machine_scc(
-    module: &ZirModule,
-    b: &mut ModuleBuilder,
-    plan: &SccPlan,
-    fused_fid: FuncId,
-    fused_body: RegionId,
-    fused_params: &[ValueId],
-    fn_regions: &[(RegionId, Vec<ValueId>)],
-) -> Result<(), ZirError> {
-    let sp = get_func(module, plan.entry_func)?.span;
-    let exit_facts = widened_exit_facts(&plan.result_facts);
-
-    let mut theta_in = Vec::with_capacity(fused_params.len() + exit_facts.len());
-    theta_in.extend_from_slice(fused_params);
-    for ef in &exit_facts {
-        emit_sentinel(b, fused_body, ef, sp).map(|v| theta_in.push(v))?;
-    }
-
-    let mut carried_facts = Vec::with_capacity(1 + plan.shared_slots.len() + exit_facts.len());
-    carried_facts.push(state_tag_fact(plan.members.len()));
-    carried_facts.extend(plan.shared_slots.iter().cloned());
-    carried_facts.extend(exit_facts.iter().cloned());
-
-    let theta_specs: Vec<ParamSpec> = carried_facts.iter().cloned().map(ParamSpec::new).collect();
-    let mut body_res_facts = Vec::with_capacity(1 + carried_facts.len());
-    body_res_facts.push(EdgeFact::typed(ZirType::Bool));
-    body_res_facts.extend(carried_facts.iter().cloned());
-
-    b.create_region(RegionKind::ThetaBody, &theta_specs)
-        .and_then(|(theta_body, theta_params)| {
-            let ctx = LoopTailCtx {
-                plan,
-                state_param: Some(theta_params[0]),
-                slot_params: theta_params[1..1 + plan.shared_slots.len()].to_vec(),
-                exit_params: theta_params[1 + plan.shared_slots.len()..].to_vec(),
-                body_res_facts: body_res_facts.clone(),
-                span: sp,
-            };
-            lower_sm_branches(module, b, &ctx)
-                .and_then(|branches| {
-                    b.emit_gamma(
-                        theta_body,
-                        theta_params[0],
-                        &[],
-                        &branches,
-                        &body_res_facts,
-                        sp,
-                    )
-                })
-                .and_then(|(_, gamma_outs)| b.set_region_results(theta_body, &gamma_outs))
-                .and_then(|()| b.emit_theta(fused_body, theta_body, &theta_in, &carried_facts, sp))
-                .and_then(|(_, theta_outs)| {
-                    b.set_region_results(fused_body, &theta_outs[1 + plan.shared_slots.len()..])
-                })
-                .and_then(|()| {
-                    plan.members
-                        .iter()
-                        .enumerate()
-                        .try_for_each(|(m_idx, &fid)| {
-                            emit_state_machine_wrapper(
-                                module,
-                                b,
-                                plan,
-                                fused_fid,
-                                m_idx,
-                                fid,
-                                &fn_regions[fid.index()],
-                            )
-                        })
-                })
-        })
-}
-
-fn lower_sm_branches(
-    module: &ZirModule,
-    b: &mut ModuleBuilder,
-    ctx: &LoopTailCtx<'_>,
-) -> Result<Vec<RegionId>, ZirError> {
-    let mut branches = Vec::with_capacity(ctx.plan.members.len());
-    ctx.plan
-        .members
-        .iter()
-        .enumerate()
-        .try_for_each(|(m_idx, &fid)| {
-            b.create_region(RegionKind::GammaBranch, &[])
-                .and_then(|(br_rid, _)| {
-                    get_func(module, fid)
-                        .and_then(|f| get_region(module, f.body).map(|r| (f.body, &r.params)))
-                        .and_then(|(orig_body, orig_params)| {
-                            let mut vmap = DenseMap::with_capacity(module.values.len());
-                            for (p_idx, &orig_pv) in orig_params.iter().enumerate() {
-                                vmap.insert(
-                                    orig_pv,
-                                    ctx.slot_params[ctx.plan.param_slots[m_idx][p_idx]],
-                                );
-                            }
-                            lower_region_tail(module, b, orig_body, br_rid, ctx, vmap)
-                                .map(|()| branches.push(br_rid))
-                        })
-                })
-        })
-        .map(|()| branches)
-}
-
-fn emit_state_machine_wrapper(
-    module: &ZirModule,
-    b: &mut ModuleBuilder,
-    plan: &SccPlan,
-    fused_fid: FuncId,
-    m_idx: usize,
-    fid: FuncId,
-    dst: &(RegionId, Vec<ValueId>),
-) -> Result<(), ZirError> {
-    let (m_dst, ref m_params) = *dst;
-    get_func(module, fid).and_then(|f| {
-        let m_sp = f.span;
-        let mut args = Vec::with_capacity(1 + plan.shared_slots.len());
-        emit_state_const(b, m_dst, plan.members.len(), m_idx, m_sp).and_then(|st| {
-            args.push(st);
-            let mut slot_vals: Vec<Option<ValueId>> = vec![None; plan.shared_slots.len()];
-            for (p_idx, &pv) in m_params.iter().enumerate() {
-                slot_vals[plan.param_slots[m_idx][p_idx]] = Some(pv);
-            }
-            slot_vals
-                .into_iter()
-                .enumerate()
-                .try_for_each(|(s_idx, sv_opt)| match sv_opt {
-                    Some(v) => {
-                        args.push(v);
-                        Ok(())
-                    }
-                    None => emit_sentinel(b, m_dst, &plan.shared_slots[s_idx], m_sp)
-                        .map(|v| args.push(v)),
-                })
-                .and_then(|()| {
-                    b.emit_apply(
-                        m_dst,
-                        ApplyTarget::Direct(fused_fid),
-                        &args,
-                        &plan.result_facts,
-                        m_sp,
-                    )
-                })
-                .and_then(|(_, call_outs)| b.set_region_results(m_dst, &call_outs))
-        })
-    })
-}
 
 pub(crate) struct LoopTailCtx<'a> {
     pub(crate) plan: &'a SccPlan,
     pub(crate) state_param: Option<ValueId>,
     pub(crate) slot_params: Vec<ValueId>,
     pub(crate) exit_params: Vec<ValueId>,
+    pub(crate) result_state_slots: Vec<Option<usize>>,
     pub(crate) body_res_facts: Vec<EdgeFact>,
     pub(crate) span: Span,
+}
+
+impl LoopTailCtx<'_> {
+    fn exit0_pos(&self) -> usize {
+        1 + usize::from(self.state_param.is_some()) + self.slot_params.len()
+    }
+}
+
+fn rotate_exit0_front<T: Clone>(items: &[T], exit0_pos: usize) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    out.push(items[exit0_pos].clone());
+    out.extend_from_slice(&items[..exit0_pos]);
+    out.extend_from_slice(&items[exit0_pos + 1..]);
+    out
+}
+
+fn unrotate_exit0_back<T: Clone>(items: &[T], exit0_pos: usize) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    out.extend_from_slice(&items[1..=exit0_pos]);
+    out.push(items[0].clone());
+    out.extend_from_slice(&items[exit0_pos + 1..]);
+    out
 }
 
 enum TailTask {
@@ -177,6 +55,7 @@ enum TailTask {
         src_rid: RegionId,
         dst_rid: RegionId,
         vmap: DenseMap<ValueId, ValueId>,
+        rotate_front: bool,
     },
     FinishGamma {
         dst_rid: RegionId,
@@ -184,6 +63,16 @@ enum TailTask {
         fwd: Vec<ValueId>,
         branches: Vec<RegionId>,
         span: Span,
+        rotate_front: bool,
+    },
+    FinishElseHandle {
+        dst_rid: RegionId,
+        body: RegionId,
+        arms: Vec<ElseArm>,
+        default_arm: Option<RegionId>,
+        fwd: Vec<ValueId>,
+        span: Span,
+        rotate_front: bool,
     },
 }
 
@@ -195,124 +84,203 @@ pub(crate) fn lower_region_tail(
     ctx: &LoopTailCtx<'_>,
     root_vmap: DenseMap<ValueId, ValueId>,
 ) -> Result<(), ZirError> {
+    let exit0 = ctx.exit0_pos();
     let mut stack = vec![TailTask::Lower {
         src_rid: root_src,
         dst_rid: root_dst,
         vmap: root_vmap,
+        rotate_front: false,
     }];
     while let Some(task) = stack.pop() {
-        let step = match task {
+        match task {
             TailTask::FinishGamma {
                 dst_rid,
                 pred,
                 fwd,
                 branches,
                 span,
-            } => b
-                .emit_gamma(dst_rid, pred, &fwd, &branches, &ctx.body_res_facts, span)
-                .and_then(|(_, outs)| b.set_region_results(dst_rid, &outs)),
+                rotate_front,
+            } => {
+                let facts = if rotate_front {
+                    rotate_exit0_front(&ctx.body_res_facts, exit0)
+                } else {
+                    ctx.body_res_facts.clone()
+                };
+                let (_, outs) = b.emit_gamma(dst_rid, pred, &fwd, &branches, &facts, span)?;
+                b.set_region_results(dst_rid, &outs)?;
+            }
+            TailTask::FinishElseHandle {
+                dst_rid,
+                body,
+                arms,
+                default_arm,
+                fwd,
+                span,
+                rotate_front,
+            } => {
+                let eh_facts = rotate_exit0_front(&ctx.body_res_facts, exit0);
+                let (_, outs) =
+                    b.emit_else_handle(dst_rid, body, &arms, default_arm, &fwd, &eh_facts, span)?;
+                if rotate_front {
+                    b.set_region_results(dst_rid, &outs)?;
+                } else {
+                    let restored = unrotate_exit0_back(&outs, exit0);
+                    b.set_region_results(dst_rid, &restored)?;
+                }
+            }
             TailTask::Lower {
                 src_rid,
                 dst_rid,
                 mut vmap,
-            } => lower_one_tail_region(module, b, src_rid, dst_rid, ctx, &mut vmap, &mut stack),
-        };
-        step?;
+                rotate_front,
+            } => lower_one_tail_region(
+                module,
+                b,
+                (src_rid, dst_rid, rotate_front),
+                ctx,
+                &mut vmap,
+                &mut stack,
+            )?,
+        }
     }
     Ok(())
+}
+
+enum TailDispatch {
+    Apply(FuncId),
+    Gamma(IdSpan),
+    ElseHandle(RegionId, IdSpan, Option<RegionId>),
+}
+
+fn classify_tail(
+    module: &ZirModule,
+    src_rid: RegionId,
+    ctx: &LoopTailCtx<'_>,
+) -> Option<(NodeId, TailDispatch)> {
+    let nid = find_strict_tail_node(module, src_rid)?;
+    match module.nodes.get(nid)?.kind {
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(c),
+        } if ctx.plan.members.contains(&c) => Some((nid, TailDispatch::Apply(c))),
+        NodeKind::Gamma { branches } => Some((nid, TailDispatch::Gamma(branches))),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => Some((nid, TailDispatch::ElseHandle(body, arms, default_arm))),
+        _ => None,
+    }
 }
 
 fn lower_one_tail_region(
     module: &ZirModule,
     b: &mut ModuleBuilder,
-    src_rid: RegionId,
-    dst_rid: RegionId,
+    target: (RegionId, RegionId, bool),
     ctx: &LoopTailCtx<'_>,
     vmap: &mut DenseMap<ValueId, ValueId>,
     stack: &mut Vec<TailTask>,
 ) -> Result<(), ZirError> {
-    get_region(module, src_rid).and_then(|src_reg| {
-        let tail_nid = find_strict_tail_node(module, src_rid);
-        let tail_kind = tail_nid.and_then(|nid| module.nodes.get(nid).map(|n| n.kind));
-        let is_scc_tail = matches!(
-            tail_kind,
-            Some(NodeKind::Apply {
-                target: ApplyTarget::Direct(c)
-            }) if ctx.plan.members.contains(&c)
-        ) || matches!(tail_kind, Some(NodeKind::Gamma { .. }));
-
-        let skip_nid = if is_scc_tail { tail_nid } else { None };
-        src_reg
-            .nodes
-            .iter()
-            .copied()
-            .try_for_each(|nid| {
-                if Some(nid) == skip_nid {
-                    return Ok(());
-                }
-                get_node(module, nid).and_then(|node| {
-                    if matches!(node.kind, NodeKind::Return) {
-                        return Ok(());
-                    }
-                    if let NodeKind::LoadParam { index } = node.kind {
-                        if let Some(&orig_pv) = src_reg.params.get(index as usize)
-                            && let Some(&mapped) = vmap.get(orig_pv)
-                            && let Some(&out_v) = module.node_outputs(nid).and_then(|o| o.first())
-                        {
-                            vmap.insert(out_v, mapped);
-                        }
-                        return Ok(());
-                    }
-                    clone_node_normal(module, b, dst_rid, nid, vmap)
-                })
-            })
-            .and_then(|()| {
-                if let (Some(tnid), Some(tkind)) = (skip_nid, tail_kind) {
-                    let sp = module.node_span(tnid).unwrap_or(ctx.span);
-                    match tkind {
-                        NodeKind::Apply {
-                            target: ApplyTarget::Direct(callee),
-                        } => {
-                            let raw_args = map_inputs(module, tnid, vmap);
-                            emit_tail_jump(module, b, dst_rid, callee, raw_args, ctx, sp)
-                        }
-                        NodeKind::Gamma { branches } => {
-                            push_tail_gamma(module, b, dst_rid, tnid, branches, vmap, stack, sp)
-                        }
-                        _ => Ok(()),
-                    }
-                } else {
-                    emit_tail_exit(b, dst_rid, &src_reg.results, vmap, ctx)
-                }
-            })
-    })
+    let (src_rid, dst_rid, rotate_front) = target;
+    let src_reg = get_region(module, src_rid)?;
+    let tail = classify_tail(module, src_rid, ctx);
+    let skip_nid = tail.as_ref().map(|(nid, _)| *nid);
+    for &nid in &src_reg.nodes {
+        if Some(nid) == skip_nid {
+            continue;
+        }
+        let node = get_node(module, nid)?;
+        if let NodeKind::LoadParam { index } = node.kind {
+            if let Some(&orig_pv) = src_reg.params.get(index as usize)
+                && let Some(&mapped) = vmap.get(orig_pv)
+                && let Some(&out_v) = module.node_outputs(nid).and_then(|o| o.first())
+            {
+                vmap.insert(out_v, mapped);
+            }
+            continue;
+        }
+        clone_node_normal(module, b, dst_rid, nid, vmap)?;
+    }
+    match tail {
+        Some((tnid, TailDispatch::Apply(callee))) => {
+            let sp = module.node_span(tnid).unwrap_or(ctx.span);
+            let raw_args = map_inputs(module, tnid, vmap);
+            emit_tail_jump(
+                module,
+                b,
+                (dst_rid, rotate_front),
+                callee,
+                raw_args,
+                ctx,
+                sp,
+            )
+        }
+        Some((tnid, TailDispatch::Gamma(branches))) => {
+            let sp = module.node_span(tnid).unwrap_or(ctx.span);
+            push_tail_gamma(
+                module,
+                b,
+                (dst_rid, rotate_front),
+                tnid,
+                branches,
+                vmap,
+                stack,
+                sp,
+            )
+        }
+        Some((tnid, TailDispatch::ElseHandle(body, arms, default_arm))) => {
+            let sp = module.node_span(tnid).unwrap_or(ctx.span);
+            push_tail_else_handle(
+                module,
+                b,
+                (dst_rid, rotate_front),
+                tnid,
+                (body, arms, default_arm),
+                vmap,
+                stack,
+                sp,
+            )
+        }
+        None => emit_tail_exit(b, (dst_rid, rotate_front), &src_reg.results, vmap, ctx),
+    }
 }
 
 fn emit_tail_exit(
     b: &mut ModuleBuilder,
-    dst_rid: RegionId,
+    target: (RegionId, bool),
     src_results: &[ValueId],
     vmap: &DenseMap<ValueId, ValueId>,
     ctx: &LoopTailCtx<'_>,
 ) -> Result<(), ZirError> {
-    b.emit_const(
+    let (dst_rid, rotate_front) = target;
+    let (_, cont_false) = b.emit_const(
         dst_rid,
         ConstVal::Bool(false),
         EdgeFact::typed(ZirType::Bool),
         ctx.span,
-    )
-    .and_then(|(_, cont_false)| {
-        let mut res = Vec::with_capacity(ctx.body_res_facts.len());
-        res.push(cont_false);
-        if let Some(sp_v) = ctx.state_param {
-            res.push(sp_v);
+    )?;
+    let mut res = Vec::with_capacity(ctx.body_res_facts.len());
+    res.push(cont_false);
+    if let Some(sp_v) = ctx.state_param {
+        res.push(sp_v);
+    }
+    let mut next_slots = ctx.slot_params.clone();
+    let mut non_state_res = Vec::with_capacity(ctx.exit_params.len());
+    for (i, &rv) in src_results.iter().enumerate() {
+        let mapped = vmap.get(rv).copied().unwrap_or(rv);
+        if let Some(s_idx) = ctx.result_state_slots.get(i).copied().flatten() {
+            next_slots[s_idx] = mapped;
+        } else {
+            non_state_res.push(mapped);
         }
-        res.extend_from_slice(&ctx.slot_params);
-        for &rv in src_results {
-            res.push(vmap.get(rv).copied().unwrap_or(rv));
-        }
+    }
+    res.extend_from_slice(&next_slots);
+    res.extend_from_slice(&non_state_res);
+    if rotate_front {
+        let rotated = rotate_exit0_front(&res, ctx.exit0_pos());
+        b.set_region_results(dst_rid, &rotated)
+    } else {
         b.set_region_results(dst_rid, &res)
-    })
+    }
 }
 
 #[expect(
@@ -322,104 +290,183 @@ fn emit_tail_exit(
 fn push_tail_gamma(
     module: &ZirModule,
     b: &mut ModuleBuilder,
-    dst_rid: RegionId,
-    tnid: zed_zir::NodeId,
-    branches: zed_zir::IdSpan,
+    target: (RegionId, bool),
+    tnid: NodeId,
+    branches: IdSpan,
     vmap: &DenseMap<ValueId, ValueId>,
     stack: &mut Vec<TailTask>,
     sp: Span,
 ) -> Result<(), ZirError> {
+    let (dst_rid, rotate_front) = target;
     let ins = map_inputs(module, tnid, vmap);
     let pred = ins[0];
     let fwd = ins[1..].to_vec();
     let orig_brs = module.gamma_branches(branches).unwrap_or(&[]);
     let mut new_brs = Vec::with_capacity(orig_brs.len());
     let mut br_tasks = Vec::with_capacity(orig_brs.len());
-    orig_brs
-        .iter()
-        .copied()
-        .try_for_each(|orig_br| {
-            get_region(module, orig_br).and_then(|orig_br_reg| {
-                let specs = region_param_specs(module, &orig_br_reg.params);
-                b.create_region(RegionKind::GammaBranch, &specs)
-                    .map(|(new_br, new_ps)| {
-                        let mut br_vmap = vmap.clone();
-                        bind_slice(&mut br_vmap, &orig_br_reg.params, &new_ps);
-                        new_brs.push(new_br);
-                        br_tasks.push(TailTask::Lower {
-                            src_rid: orig_br,
-                            dst_rid: new_br,
-                            vmap: br_vmap,
-                        });
-                    })
-            })
-        })
-        .map(|()| {
-            stack.push(TailTask::FinishGamma {
-                dst_rid,
-                pred,
-                fwd,
-                branches: new_brs,
-                span: sp,
-            });
-            for t in br_tasks.into_iter().rev() {
-                stack.push(t);
-            }
-        })
+    for &orig_br in orig_brs {
+        let (new_br, task) = make_tail_child_task(
+            module,
+            b,
+            orig_br,
+            RegionKind::GammaBranch,
+            vmap,
+            rotate_front,
+        )?;
+        new_brs.push(new_br);
+        br_tasks.push(task);
+    }
+    stack.push(TailTask::FinishGamma {
+        dst_rid,
+        pred,
+        fwd,
+        branches: new_brs,
+        span: sp,
+        rotate_front,
+    });
+    for t in br_tasks.into_iter().rev() {
+        stack.push(t);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tail else-handle lowering threads builder, target region, vmap, and worklist"
+)]
+fn push_tail_else_handle(
+    module: &ZirModule,
+    b: &mut ModuleBuilder,
+    target: (RegionId, bool),
+    tnid: NodeId,
+    parts: (RegionId, IdSpan, Option<RegionId>),
+    vmap: &DenseMap<ValueId, ValueId>,
+    stack: &mut Vec<TailTask>,
+    sp: Span,
+) -> Result<(), ZirError> {
+    let (dst_rid, rotate_front) = target;
+    let (orig_body, orig_arms_span, orig_def) = parts;
+    let fwd = map_inputs(module, tnid, vmap);
+    let mut tasks = Vec::new();
+
+    let (new_body, body_task) =
+        make_tail_child_task(module, b, orig_body, RegionKind::ElseBody, vmap, true)?;
+    tasks.push(body_task);
+
+    let orig_arms = module.else_arms(orig_arms_span).unwrap_or(&[]);
+    let mut new_arms = Vec::with_capacity(orig_arms.len());
+    for arm in orig_arms {
+        let (new_h, t) =
+            make_tail_child_task(module, b, arm.handler, RegionKind::ElseHandler, vmap, true)?;
+        new_arms.push(ElseArm {
+            atom: arm.atom,
+            handler: new_h,
+        });
+        tasks.push(t);
+    }
+
+    let new_def = match orig_def {
+        Some(d) => {
+            let (nd, t) = make_tail_child_task(module, b, d, RegionKind::ElseHandler, vmap, true)?;
+            tasks.push(t);
+            Some(nd)
+        }
+        None => None,
+    };
+
+    stack.push(TailTask::FinishElseHandle {
+        dst_rid,
+        body: new_body,
+        arms: new_arms,
+        default_arm: new_def,
+        fwd,
+        span: sp,
+        rotate_front,
+    });
+    for t in tasks.into_iter().rev() {
+        stack.push(t);
+    }
+    Ok(())
+}
+
+fn make_tail_child_task(
+    module: &ZirModule,
+    b: &mut ModuleBuilder,
+    src_rid: RegionId,
+    kind: RegionKind,
+    vmap: &DenseMap<ValueId, ValueId>,
+    rotate_front: bool,
+) -> Result<(RegionId, TailTask), ZirError> {
+    let src_reg = get_region(module, src_rid)?;
+    let specs = region_param_specs(module, &src_reg.params);
+    let (dst_rid, new_ps) = b.create_region(kind, &specs)?;
+    let mut child_vmap = vmap.clone();
+    bind_slice(&mut child_vmap, &src_reg.params, &new_ps);
+    Ok((
+        dst_rid,
+        TailTask::Lower {
+            src_rid,
+            dst_rid,
+            vmap: child_vmap,
+            rotate_front,
+        },
+    ))
 }
 
 fn emit_tail_jump(
     module: &ZirModule,
     b: &mut ModuleBuilder,
-    dst_rid: RegionId,
+    target: (RegionId, bool),
     callee: FuncId,
     args: Vec<ValueId>,
     ctx: &LoopTailCtx<'_>,
     span: Span,
 ) -> Result<(), ZirError> {
-    b.emit_const(
+    let (dst_rid, rotate_front) = target;
+    let (_, cont_true) = b.emit_const(
         dst_rid,
         ConstVal::Bool(true),
         EdgeFact::typed(ZirType::Bool),
         span,
-    )
-    .and_then(|(_, cont_true)| {
-        let mut res = Vec::with_capacity(ctx.body_res_facts.len());
-        res.push(cont_true);
-        let fill = match ctx.plan.kind {
-            ContifySccKind::DeterministicChain => {
-                let next_args = if callee == ctx.plan.members[0] {
-                    Ok(args)
-                } else {
-                    ctx.plan.members[1..].iter().try_fold(args, |cur, &lf| {
-                        inline_straight_line_body(module, b, lf, dst_rid, &cur)
-                    })
-                };
-                next_args.map(|na| {
-                    res.extend_from_slice(&na);
-                    res.extend_from_slice(&ctx.exit_params);
-                })
+    )?;
+    let mut res = Vec::with_capacity(ctx.body_res_facts.len());
+    res.push(cont_true);
+    match ctx.plan.kind {
+        ContifySccKind::DeterministicChain => {
+            let next_args = if callee == ctx.plan.members[0] {
+                args
+            } else {
+                let mut cur = args;
+                for &lf in &ctx.plan.members[1..] {
+                    cur = inline_straight_line_body(module, b, lf, dst_rid, &cur)?;
+                }
+                cur
+            };
+            res.extend_from_slice(&next_args);
+            res.extend_from_slice(&ctx.exit_params);
+        }
+        ContifySccKind::StateMachine => {
+            let target_idx = ctx
+                .plan
+                .members
+                .iter()
+                .position(|&m| m == callee)
+                .unwrap_or(0);
+            let next_state =
+                emit_state_const(b, dst_rid, ctx.plan.members.len(), target_idx, span)?;
+            res.push(next_state);
+            let mut next_slots = ctx.slot_params.clone();
+            for (p_idx, &arg) in args.iter().enumerate() {
+                next_slots[ctx.plan.param_slots[target_idx][p_idx]] = arg;
             }
-            ContifySccKind::StateMachine => {
-                let target_idx = ctx
-                    .plan
-                    .members
-                    .iter()
-                    .position(|&m| m == callee)
-                    .unwrap_or(0);
-                emit_state_const(b, dst_rid, ctx.plan.members.len(), target_idx, span).map(
-                    |next_state| {
-                        res.push(next_state);
-                        let mut next_slots = ctx.slot_params.clone();
-                        for (p_idx, &arg) in args.iter().enumerate() {
-                            next_slots[ctx.plan.param_slots[target_idx][p_idx]] = arg;
-                        }
-                        res.extend_from_slice(&next_slots);
-                        res.extend_from_slice(&ctx.exit_params);
-                    },
-                )
-            }
-        };
-        fill.and_then(|()| b.set_region_results(dst_rid, &res))
-    })
+            res.extend_from_slice(&next_slots);
+            res.extend_from_slice(&ctx.exit_params);
+        }
+    }
+    if rotate_front {
+        let rotated = rotate_exit0_front(&res, ctx.exit0_pos());
+        b.set_region_results(dst_rid, &rotated)
+    } else {
+        b.set_region_results(dst_rid, &res)
+    }
 }

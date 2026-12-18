@@ -204,7 +204,9 @@ fn is_commutative_int_fold(
         && module.edge_fact(cons.next_acc).map(|ef| &ef.ty) == Some(&ZirType::Int)
         && matches!(
             module.nodes.as_slice()[comb_n.index()].kind,
-            NodeKind::Prim(PrimOp::Add | PrimOp::Mul | PrimOp::BitXor)
+            NodeKind::Prim(
+                PrimOp::Add | PrimOp::Mul | PrimOp::BitXor | PrimOp::BitAnd | PrimOp::BitOr
+            )
         )
         && (cins == [cons.acc_param, cons.elem_val] || cins == [cons.elem_val, cons.acc_param])
         && !region_uses_except(module, cons.body, cons.acc_param, Some(comb_n))

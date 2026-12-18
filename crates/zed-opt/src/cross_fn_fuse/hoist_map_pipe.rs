@@ -16,14 +16,13 @@ use zed_zir::{
 use crate::inline_small_clone::alloc_value_pub;
 
 use super::clone::{collect_subtree_regions, const_i64_of, push_value_slice};
-use super::hoist::{
-    GuardedOuter, find_sole_theta_only, region_has_only_consts, subtree_is_pure_no_load_param,
-};
+use super::hoist::{GuardedOuter, region_has_only_consts, subtree_is_pure_no_load_param};
 use super::hoist_consumer::collect_body_elem_reads;
 use super::hoist_emit::{
     rewrite_guarded_outer, splice_node_inputs, splice_node_outputs, splice_one_for_many,
     splice_region_params,
 };
+use super::hoist_intra::{find_sole_theta_with_pure_setup, val_used_in_subtree};
 use super::hoist_map::{clone_flat_node, collect_map_get_reads};
 use super::hoist_map_emit::{CollBuilderProducer, finalize_coll_rewrite};
 use super::hoist_map_match::{collect_direct_uses_in_region, mid_escapes_region};
@@ -112,10 +111,17 @@ fn match_map_transform_consumer(
     );
     let (pre_len_nid, pre_cmp_nid, _) =
         match_consumer_pre_guard(module, prod.region, keys_v, g_ins[0])?;
+    let keys_uses = collect_direct_uses_in_region(module, prod.region, keys_v)?;
+    if !keys_uses
+        .iter()
+        .all(|&u| u == gamma_nid || u == pre_len_nid)
+    {
+        return None;
+    }
     if !region_has_only_consts(module, br_z) {
         return None;
     }
-    let (cons_theta, cons_body) = find_sole_theta_only(module, br_r)?;
+    let (cons_theta, cons_body) = find_sole_theta_with_pure_setup(module, br_r)?;
     if !subtree_is_pure_no_load_param(module, cons_body, pure_funcs) {
         return None;
     }
@@ -160,7 +166,10 @@ fn match_map_transform_consumer(
         }
         let (ov, bp) = (res_br(rreg, t_ins[s]), breg.params[s]);
         if breg.results.get(1 + s) != Some(&bp) {
-            return None;
+            if val_used_in_subtree(module, cons_body, bp) {
+                return None;
+            }
+            continue;
         }
         if ov == keys_v {
             keys_aliases.insert(bp);

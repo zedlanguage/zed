@@ -404,7 +404,11 @@ fn collect_live_residual_calls(
                             out.push((caller, callee));
                         }
                     }
-                    NodeKind::Gamma { branches } => {
+                    NodeKind::Gamma { branches }
+                    | NodeKind::ParFork { branches, .. }
+                    | NodeKind::DagSchedule {
+                        chunks: branches, ..
+                    } => {
                         rstack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
                     }
                     NodeKind::ParBool { branches, .. } => {
@@ -454,4 +458,31 @@ pub(crate) fn compute_wave_digest(settled: &[SettledSpecFacts]) -> Digest {
         h.write_digest(s.settled_digest);
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_check::effects::{ExternalEffects, FactSummary};
+    use zed_intern::Interner;
+
+    use super::FactGuardPred;
+
+    #[test]
+    fn fact_guard_pred_matches_all_variants() {
+        let mut interner = Interner::new();
+        let cap = interner.intern("net.read");
+        let facet = interner.intern("pure");
+        let taint = interner.intern("untrusted");
+        let mut facts = FactSummary::empty();
+        facts.effects = ExternalEffects::READ_WRITE;
+        facts.capability_grants.push(cap);
+        facts.facets.push(facet);
+        facts.taints.push(taint);
+        assert!(FactGuardPred::WritesExternal.matches(&facts));
+        assert!(FactGuardPred::ReadsExternal.matches(&facts));
+        assert!(!FactGuardPred::IsPure.matches(&facts));
+        assert!(FactGuardPred::HasCapabilityGrant(cap).matches(&facts));
+        assert!(FactGuardPred::HasFacet(facet).matches(&facts));
+        assert!(FactGuardPred::HasTaint(taint).matches(&facts));
+    }
 }

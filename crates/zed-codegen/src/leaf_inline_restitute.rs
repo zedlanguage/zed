@@ -3,10 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ApplyTarget, EdgeFact, IdSpan, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId,
-    ValueOrigin, ZirModule, ZirType,
+    AliasClass, ApplyTarget, EdgeFact, ElseArm, IdSpan, Node, NodeId, NodeKind, PrimOp, Region,
+    RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 pub(super) fn resolve_subst(subst: &FastHashMap<ValueId, ValueId>, mut vid: ValueId) -> ValueId {
@@ -271,6 +272,162 @@ pub(super) fn breaks_call_restitution_with_subst(
         call_outputs,
         gamma_guard_sources,
     )
+}
+
+pub(super) fn empty_region(kind: RegionKind) -> Region {
+    Region {
+        kind,
+        params: vec![],
+        nodes: vec![],
+        results: vec![],
+    }
+}
+
+fn clone_region(
+    zir: &mut ZirModule,
+    old_rid: RegionId,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
+) -> RegionId {
+    let old = zir
+        .regions
+        .get(old_rid)
+        .cloned()
+        .unwrap_or_else(|| empty_region(RegionKind::GammaBranch));
+    let new_rid = zir.regions.push(empty_region(old.kind));
+    let new_params = old
+        .params
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let orig = ValueOrigin::RegionParam {
+                region: new_rid,
+                index: i as u32,
+            };
+            clone_val(zir, vmap, p, new_rid, orig)
+        })
+        .collect();
+    let new_nodes = old
+        .nodes
+        .into_iter()
+        .map(|n| clone_node_into(zir, n, new_rid, vmap))
+        .collect();
+    let new_res = old
+        .results
+        .into_iter()
+        .map(|v| vmap.get(&v).copied().unwrap_or(v))
+        .collect();
+    if let Some(r) = zir.regions.get_mut(new_rid) {
+        (r.params, r.nodes, r.results) = (new_params, new_nodes, new_res);
+    }
+    new_rid
+}
+
+fn clone_node_kind(
+    zir: &mut ZirModule,
+    kind: NodeKind,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
+) -> NodeKind {
+    match kind {
+        NodeKind::Gamma { branches } => {
+            let old = zir.gamma_branches(branches).unwrap_or(&[]).to_vec();
+            let new_brs: Vec<RegionId> = old
+                .into_iter()
+                .map(|b| clone_region(zir, b, vmap))
+                .collect();
+            let (s, l) = (zir.region_pool.len() as u32, new_brs.len() as u32);
+            zir.region_pool.extend(new_brs);
+            NodeKind::Gamma {
+                branches: IdSpan::new(s, l),
+            }
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            let new_body = clone_region(zir, body, vmap);
+            let old = zir.else_arms(arms).unwrap_or(&[]).to_vec();
+            let new_arms: Vec<ElseArm> = old
+                .into_iter()
+                .map(|a| ElseArm {
+                    atom: a.atom,
+                    handler: clone_region(zir, a.handler, vmap),
+                })
+                .collect();
+            let new_def = default_arm.map(|d| clone_region(zir, d, vmap));
+            let (s, l) = (zir.else_arm_pool.len() as u32, new_arms.len() as u32);
+            zir.else_arm_pool.extend(new_arms);
+            NodeKind::ElseHandle {
+                body: new_body,
+                arms: IdSpan::new(s, l),
+                default_arm: new_def,
+            }
+        }
+        other => other,
+    }
+}
+
+pub(super) fn clone_node_into(
+    zir: &mut ZirModule,
+    old_nid: NodeId,
+    target_rid: RegionId,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
+) -> NodeId {
+    let old_kind = zir
+        .nodes
+        .get(old_nid)
+        .map_or(NodeKind::Prim(PrimOp::Not), |n| n.kind);
+    let old_span = zir
+        .node_spans
+        .get(old_nid.index())
+        .copied()
+        .unwrap_or_else(zed_span::Span::synthetic);
+    let ins = zir.node_inputs(old_nid).unwrap_or(&[]).to_vec();
+    let outs = zir.node_outputs(old_nid).unwrap_or(&[]).to_vec();
+    let new_kind = clone_node_kind(zir, old_kind, vmap);
+    let (is, il) = (zir.value_pool.len() as u32, ins.len() as u32);
+    zir.value_pool
+        .extend(ins.into_iter().map(|v| vmap.get(&v).copied().unwrap_or(v)));
+    let nid = zir.nodes.push(Node {
+        region: target_rid,
+        kind: new_kind,
+        inputs: IdSpan::new(is, il),
+        outputs: IdSpan::EMPTY,
+    });
+    zir.node_spans.push(old_span);
+    let (os, ol) = (zir.value_pool.len() as u32, outs.len() as u32);
+    for (i, ov) in outs.into_iter().enumerate() {
+        let orig = ValueOrigin::NodeOutput {
+            node: nid,
+            index: i as u32,
+        };
+        let nv = clone_val(zir, vmap, ov, target_rid, orig);
+        zir.value_pool.push(nv);
+    }
+    if let Some(n) = zir.nodes.get_mut(nid) {
+        n.outputs = IdSpan::new(os, ol);
+    }
+    nid
+}
+
+fn clone_val(
+    zir: &mut ZirModule,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
+    old: ValueId,
+    region: RegionId,
+    origin: ValueOrigin,
+) -> ValueId {
+    let name = zir.values.get(old).and_then(|d| d.name);
+    let mut fact = zir.edge_facts.get(old.index()).cloned().unwrap_or_default();
+    fact.alias = AliasClass::Unknown;
+    let nv = zir.values.push(ValueDef {
+        region,
+        origin,
+        name,
+    });
+    zir.edge_facts.push(fact);
+    vmap.insert(old, nv);
+    nv
 }
 
 #[cfg(test)]

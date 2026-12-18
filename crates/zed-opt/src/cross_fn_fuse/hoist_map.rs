@@ -15,10 +15,12 @@ use zed_zir::{
 use super::clone::push_value_slice;
 use crate::inline_small_clone::alloc_value_pub;
 
+use super::hoist_intra::try_fuse_else_wrapped_parfold;
 use super::hoist_map_emit::{
     CollBuilderProducer, CollEmitKind, emit_post_atom_gamma, emit_post_else_gamma,
     finalize_coll_rewrite, rewrite_coll_producer,
 };
+use super::hoist_map_entries::try_fuse_map_entries_fold;
 pub(super) use super::hoist_map_match::{
     collect_direct_uses_in_region, match_coll_builder_producer, mid_escapes_region,
     value_available_before,
@@ -62,8 +64,13 @@ pub(super) fn try_hoist_map_producer(
     }
     let consumers = collect_direct_uses_in_region(module, rid, prod.mid_val).unwrap_or_default();
     if consumers.len() == 2 {
-        return try_fuse_map_pipeline(module, root, regions, &prod, &consumers, pure_funcs)
-            .then_some(MapFuseOutcome::Pipeline);
+        if try_fuse_map_pipeline(module, root, regions, &prod, &consumers, pure_funcs) {
+            return Some(MapFuseOutcome::Pipeline);
+        }
+        return try_fuse_map_entries_fold(
+            module, root, regions, uses, &prod, &consumers, pure_funcs,
+        )
+        .then_some(MapFuseOutcome::InjectiveStream);
     }
     if consumers.len() != 1 {
         return None;
@@ -81,8 +88,13 @@ pub(super) fn try_hoist_map_producer(
             body,
             arms,
             default_arm: None,
-        } => try_fuse_else_map_get(module, root, &prod, use_nid, body, arms)
-            .then_some(MapFuseOutcome::PointQuery),
+        } => {
+            if try_fuse_else_map_get(module, root, &prod, use_nid, body, arms) {
+                Some(MapFuseOutcome::PointQuery)
+            } else {
+                try_fuse_else_wrapped_parfold(module, root, &prod, use_nid, body, arms, false)
+            }
+        }
         NodeKind::Prim(PrimOp::MapLen) => try_fuse_count_len(module, root, &prod, use_nid)
             .then_some(MapFuseOutcome::InjectiveStream),
         NodeKind::Prim(op @ (PrimOp::MapKeys | PrimOp::MapValues | PrimOp::SeqOrderedValues)) => {
@@ -216,13 +228,35 @@ fn try_fuse_else_map_get(
         return false;
     };
     let gins = module.node_inputs(get_nid).unwrap_or(&[]);
-    if !breg.nodes.iter().all(|&n| n == get_nid) || gins.len() != 2 || gins[0] != prod.mid_val {
+    if !breg.nodes.iter().all(|&n| {
+        n == get_nid
+            || matches!(
+                module.nodes.get(n).map(|x| x.kind),
+                Some(NodeKind::Const(_))
+            )
+    }) || gins.len() != 2
+        || gins[0] != prod.mid_val
+    {
         return false;
     }
-    let query = gins[1];
-    if !value_available_before(module, prod.region, query, prod.outer_node) {
-        return false;
-    }
+    let q_in_body = module.values.get(gins[1]).is_some_and(|v| v.region == body);
+    let (query, q_const_node) =
+        if !q_in_body && value_available_before(module, prod.region, gins[1], prod.outer_node) {
+            (gins[1], None)
+        } else if let Some(ValueOrigin::NodeOutput { node: cn, index: 0 }) =
+            module.values.get(gins[1]).map(|v| v.origin)
+            && let Some(NodeKind::Const(cid)) = module.nodes.get(cn).map(|n| n.kind)
+            && let Some(cval) = module.consts.get(cid).cloned()
+        {
+            let cty = module
+                .edge_fact(gins[1])
+                .map(|f| f.ty.clone())
+                .unwrap_or(ZirType::Int);
+            let (qn, qv) = emit_const_in(module, prod.region, cval, cty);
+            (qv, Some(qn))
+        } else {
+            return false;
+        };
     let out_v = module.node_outputs(else_nid).unwrap_or(&[])[0];
     let val_fact = module.edge_fact(out_v).cloned().unwrap_or_default();
     let Some((zv_n, zv_v)) = emit_scalar_zero_const(module, prod.region, &val_fact.ty) else {
@@ -253,11 +287,15 @@ fn try_fuse_else_map_get(
     };
     let dead: FastHashSet<NodeId> = [prod.init_make_node, else_nid].into_iter().collect();
     let subst: FastHashMap<ValueId, ValueId> = [(out_v, post_v)].into_iter().collect();
+    let mut pre = vec![f_n, zv_n];
+    if let Some(qn) = q_const_node {
+        pre.push(qn);
+    }
     finalize_coll_rewrite(
         module,
         (root, prod.region),
         prod.outer_node,
-        &[f_n, zv_n],
+        &pre,
         &[post_g],
         &dead,
         &subst,

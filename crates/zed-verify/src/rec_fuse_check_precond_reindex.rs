@@ -200,7 +200,7 @@ fn verify_src_map_and_key_fn(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "verifies Reindex/MapValues wiring, single-use intermediate, bijective cert, and Entry-10 is_affine guard"
+    reason = "verifies Reindex/MapValues wiring, single-use, bijective cert, and affine guard"
 )]
 fn verify_bijection_and_affine_guard<'a>(
     module: &'a ZirModule,
@@ -321,7 +321,9 @@ fn verify_commutative_int_fold_consumer(
         && module.edge_fact(cons.next_acc).map(|ef| &ef.ty) == Some(&ZirType::Int)
         && matches!(
             module.nodes.as_slice()[comb_n.index()].kind,
-            NodeKind::Prim(PrimOp::Add | PrimOp::Mul | PrimOp::BitXor)
+            NodeKind::Prim(
+                PrimOp::Add | PrimOp::Mul | PrimOp::BitXor | PrimOp::BitAnd | PrimOp::BitOr
+            )
         )
         && (comb_ins == [cons.acc_param, cons.elem_val]
             || comb_ins == [cons.elem_val, cons.acc_param])
@@ -350,11 +352,17 @@ pub(crate) fn match_fold_loop_counter(
     if module.nodes.as_slice()[next_idx_n.index()].region != body
         || module.nodes.as_slice()[next_idx_n.index()].kind != NodeKind::Prim(PrimOp::Add)
         || add_ins.len() != 2
-        || add_ins[0] != idx_p
     {
         return None;
     }
-    let one_node = const_int_node(module, add_ins[1], 1)?;
+    let one_v = if add_ins[0] == idx_p {
+        add_ins[1]
+    } else if add_ins[1] == idx_p {
+        add_ins[0]
+    } else {
+        return None;
+    };
+    let one_node = const_int_node(module, one_v, 1)?;
     let ValueOrigin::NodeOutput {
         node: cont_n,
         index: 0,
@@ -362,11 +370,15 @@ pub(crate) fn match_fold_loop_counter(
     else {
         return None;
     };
+    let cont_ok = match module.nodes.as_slice()[cont_n.index()].kind {
+        NodeKind::Prim(PrimOp::Lt) => module.node_inputs(cont_n) == Some(&[next_idx_v, len_p]),
+        NodeKind::Prim(PrimOp::Gt) => module.node_inputs(cont_n) == Some(&[len_p, next_idx_v]),
+        _ => false,
+    };
     (module.nodes.as_slice()[one_node.index()].region == body
         && module.nodes.as_slice()[cont_n.index()].region == body
-        && module.nodes.as_slice()[cont_n.index()].kind == NodeKind::Prim(PrimOp::Lt)
-        && module.node_inputs(cont_n) == Some(&[next_idx_v, len_p])
-        && use_counts[add_ins[1].index()] == 1
+        && cont_ok
+        && use_counts[one_v.index()] == 1
         && use_counts[next_idx_v.index()] == 2
         && use_counts[cont_v.index()] == 1)
         .then_some([one_node, next_idx_n, cont_n])

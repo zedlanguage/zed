@@ -284,6 +284,16 @@ pub(crate) fn match_gt_zero(module: &ZirModule, pred_v: ValueId, len_v: ValueId)
             NodeKind::Prim(PrimOp::Lt) => {
                 const_int_node(module, ins[0], 0).is_some() && ins[1] == len_v
             }
+            NodeKind::Prim(PrimOp::Ne) => {
+                (ins[0] == len_v && const_int_node(module, ins[1], 0).is_some())
+                    || (const_int_node(module, ins[0], 0).is_some() && ins[1] == len_v)
+            }
+            NodeKind::Prim(PrimOp::Ge) => {
+                ins[0] == len_v && const_int_node(module, ins[1], 1).is_some()
+            }
+            NodeKind::Prim(PrimOp::Le) => {
+                const_int_node(module, ins[0], 1).is_some() && ins[1] == len_v
+            }
             _ => false,
         };
     ok.then_some(node)
@@ -294,7 +304,9 @@ fn const_int_node(module: &ZirModule, v: ValueId, expected: i64) -> Option<NodeI
         ValueOrigin::NodeOutput { node, index: 0 }
             if matches!(
                 module.nodes.as_slice()[node.index()].kind,
-                NodeKind::Const(cid) if module.consts.as_slice()[cid.index()] == ConstVal::Int(Int::from(expected))
+                NodeKind::Const(cid)
+                    if module.consts.as_slice()[cid.index()]
+                        == ConstVal::Int(Int::from(expected))
             ) =>
         {
             Some(node)
@@ -392,11 +404,17 @@ fn match_fold_counter(
     if module.nodes.as_slice()[next_idx_n.index()].region != body
         || module.nodes.as_slice()[next_idx_n.index()].kind != NodeKind::Prim(PrimOp::Add)
         || add_ins.len() != 2
-        || add_ins[0] != idx_p
     {
         return None;
     }
-    let one_n = const_int_node(module, add_ins[1], 1)?;
+    let one_v = if add_ins[0] == idx_p {
+        add_ins[1]
+    } else if add_ins[1] == idx_p {
+        add_ins[0]
+    } else {
+        return None;
+    };
+    let one_n = const_int_node(module, one_v, 1)?;
     let ValueOrigin::NodeOutput {
         node: cont_n,
         index: 0,
@@ -404,12 +422,63 @@ fn match_fold_counter(
     else {
         return None;
     };
+    let cont_ok = match module.nodes.as_slice()[cont_n.index()].kind {
+        NodeKind::Prim(PrimOp::Lt) => module.node_inputs(cont_n) == Some(&[next_idx_v, len_p]),
+        NodeKind::Prim(PrimOp::Gt) => module.node_inputs(cont_n) == Some(&[len_p, next_idx_v]),
+        _ => false,
+    };
     (module.nodes.as_slice()[one_n.index()].region == body
         && module.nodes.as_slice()[cont_n.index()].region == body
-        && module.nodes.as_slice()[cont_n.index()].kind == NodeKind::Prim(PrimOp::Lt)
-        && module.node_inputs(cont_n) == Some(&[next_idx_v, len_p])
-        && use_counts[add_ins[1].index()] == 1
+        && cont_ok
+        && use_counts[one_v.index()] == 1
         && use_counts[next_idx_v.index()] == 2
         && use_counts[cont_v.index()] == 1)
         .then_some([one_n, next_idx_n, cont_n])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{match_fold_counter, match_gt_zero};
+    use zed_ds::Id;
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ValueId, ZirType};
+
+    #[test]
+    fn guard_and_counter_commuted_variants() {
+        let sp = Span::synthetic();
+        let (fi, fb) = (
+            EdgeFact::typed(ZirType::Int),
+            EdgeFact::typed(ZirType::Bool),
+        );
+        let (mut int, mut b) = (Interner::new(), ModuleBuilder::new());
+        let ps = [ParamSpec::new(fi.clone()), ParamSpec::new(fi.clone())];
+        let (_, body, p) = b
+            .begin_function(int.intern("f"), &ps, true, sp)
+            .unwrap_or_default();
+        let val = |r: Result<(_, ValueId), _>| r.map_or(ValueId(0), |x| x.1);
+        let z0 = val(b.emit_const(body, ConstVal::Int(Int::from(0)), fi.clone(), sp));
+        let o1 = val(b.emit_const(body, ConstVal::Int(Int::from(1)), fi.clone(), sp));
+        let g1 = val(b.emit_prim(body, PrimOp::Ne, &[p[0], z0], fb.clone(), sp));
+        let g2 = val(b.emit_prim(body, PrimOp::Ne, &[z0, p[0]], fb.clone(), sp));
+        let g3 = val(b.emit_prim(body, PrimOp::Ge, &[p[0], o1], fb.clone(), sp));
+        let g4 = val(b.emit_prim(body, PrimOp::Le, &[o1, p[0]], fb.clone(), sp));
+        let g5 = val(b.emit_prim(body, PrimOp::Eq, &[p[0], z0], fb.clone(), sp));
+        let c1 = val(b.emit_const(body, ConstVal::Int(Int::from(1)), fi.clone(), sp));
+        let nx = val(b.emit_prim(body, PrimOp::Add, &[c1, p[1]], fi.clone(), sp));
+        let bad_nx = val(b.emit_prim(body, PrimOp::Add, &[c1, c1], fi, sp));
+        let ct = val(b.emit_prim(body, PrimOp::Gt, &[p[0], nx], fb.clone(), sp));
+        let bad_ct = val(b.emit_prim(body, PrimOp::Eq, &[nx, p[0]], fb, sp));
+        let _ = b.set_region_results(body, &[ct]);
+        let m = b.finish();
+        assert!(match_gt_zero(&m, g1, p[0]).is_some() && match_gt_zero(&m, g2, p[0]).is_some());
+        assert!(match_gt_zero(&m, g3, p[0]).is_some() && match_gt_zero(&m, g4, p[0]).is_some());
+        assert!(match_gt_zero(&m, g5, p[0]).is_none());
+        let mut uses = vec![1u32; m.values.len()];
+        uses[nx.index()] = 2;
+        assert!(match_fold_counter(&m, body, &uses, p[1], p[0], ct, nx).is_some());
+        assert!(match_fold_counter(&m, body, &uses, p[1], p[0], ct, bad_nx).is_none());
+        assert!(match_fold_counter(&m, body, &uses, p[1], p[0], bad_ct, nx).is_none());
+    }
 }

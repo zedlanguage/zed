@@ -3,6 +3,7 @@
 
 use crate::facts::ZirType;
 use crate::ir::{PrimOp, ValueId, ZirModule};
+use crate::rc_borrow::value_needs_rc;
 
 /// Exhaustive classification of whether operand `slot` of `op` statically aliases
 /// with or stores values into/out of `op`'s output (zero wildcard fallback so new
@@ -197,7 +198,9 @@ pub(crate) fn value_may_be_function(module: &ZirModule, val: ValueId) -> bool {
 
 /// Type-aware aliasing check for operand `slot` of `op` with output `out`.
 ///
-/// Accounts for:
+/// Unboxed scalars (`!value_needs_rc`) carry zero heap allocation and zero RC,
+/// so they never create heap aliasing between containers and projections.
+/// For heap/mixed values, accounts for:
 /// 1. Static container/projection/wrap/callback aliasing (`prim_aliases_slot`),
 /// 2. `PrimOp::Add` rope concatenation (`RopeConcat(a, b)`) on `Str`/`Unknown`,
 /// 3. `PrimOp::MapGet` on `Set` returning the `key` (slot 1) directly,
@@ -211,12 +214,15 @@ pub(crate) fn prim_slot_aliases(
     out: ValueId,
     slot: usize,
 ) -> bool {
-    if prim_aliases_slot(op, slot) {
-        return true;
-    }
     let Some(&inp) = inputs.get(slot) else {
         return false;
     };
+    if !value_needs_rc(module, inp) || !value_needs_rc(module, out) {
+        return false;
+    }
+    if prim_aliases_slot(op, slot) {
+        return true;
+    }
     if matches!(op, PrimOp::Add) && (value_may_be_str(module, inp) || value_may_be_str(module, out))
     {
         return true;

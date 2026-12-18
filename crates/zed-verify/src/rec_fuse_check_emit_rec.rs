@@ -271,7 +271,9 @@ fn emit_trmc_stage_rec_br(
         .iter()
         .map(|&v| e.map_val(&scratch.vmap, v))
         .collect();
-    scratch.vmap.insert(plan.stage2.hd_val, elem1);
+    if let Some(hv) = plan.stage2.hd_val {
+        scratch.vmap.insert(hv, elem1);
+    }
     for (&op, &np) in plan
         .stage2
         .rec_extra_params
@@ -281,7 +283,7 @@ fn emit_trmc_stage_rec_br(
         scratch.vmap.insert(op, np);
     }
     for &nid in topo_nodes(region_orders, plan.stage2.trmc.rec_br) {
-        if nid != plan.stage2.hd_node
+        if Some(nid) != plan.stage2.hd_node
             && nid != plan.stage2.tl_node
             && nid != plan.stage2.trmc.call_node
             && nid != plan.stage2.trmc.ctor_node
@@ -404,7 +406,7 @@ pub(crate) fn resolve_cons_xs_param(
 /// for a TRMC stage-2 `Gamma` supporting both forwarded and lexically captured branches.
 #[expect(
     clippy::type_complexity,
-    reason = "returns cons scrutinee, base/rec extra parameter lists, and expected recursive tail args"
+    reason = "returns cons scrutinee, base/rec extra params, expected tail args, and capture flag"
 )]
 pub(crate) fn resolve_trmc_stage2_gamma_params<'a>(
     module: &ZirModule,
@@ -413,19 +415,18 @@ pub(crate) fn resolve_trmc_stage2_gamma_params<'a>(
     gamma_node: NodeId,
     base_reg: &'a Region,
     rec_reg: &'a Region,
-) -> Option<(ValueId, Vec<ValueId>, Vec<ValueId>, &'a [ValueId])> {
+) -> Option<(ValueId, Vec<ValueId>, Vec<ValueId>, &'a [ValueId], bool)> {
     let g_fwds = &module.node_inputs(gamma_node).unwrap_or(&[])[1..];
     let xs_p = body_reg.params[0];
     if g_fwds.is_empty() {
-        let ok = base_reg.params.is_empty()
-            && rec_reg.params.is_empty()
-            && use_counts[xs_p.index()] == 3;
+        let ok = base_reg.params.is_empty() && rec_reg.params.is_empty();
         return ok.then(|| {
             (
                 xs_p,
                 body_reg.params[1..].to_vec(),
                 body_reg.params[1..].to_vec(),
                 &body_reg.params[1..],
+                true,
             )
         });
     }
@@ -434,14 +435,14 @@ pub(crate) fn resolve_trmc_stage2_gamma_params<'a>(
         && body_reg.params[1..]
             .iter()
             .all(|&p| use_counts[p.index()] == 1)
-        && use_counts[base_reg.params[0].index()] == 0
-        && use_counts[rec_reg.params[0].index()] == 2;
+        && use_counts[base_reg.params[0].index()] == 0;
     ok.then(|| {
         (
             rec_reg.params[0],
             base_reg.params[1..].to_vec(),
             rec_reg.params[1..].to_vec(),
             &rec_reg.params[1..],
+            false,
         )
     })
 }

@@ -16,6 +16,7 @@ use zed_zir::{
 use super::clone::const_i64_of;
 use super::hoist::CountedStreamConsumer;
 use super::hoist_consumer::match_counted_stream_consumer;
+use super::hoist_intra::try_fuse_else_wrapped_parfold;
 use super::hoist_map::{
     MapFuseOutcome, collect_direct_uses_in_region, match_coll_builder_producer, mid_escapes_region,
     try_fuse_contains, try_fuse_count_len,
@@ -67,6 +68,11 @@ pub(super) fn try_hoist_set_producer(
         NodeKind::Prim(PrimOp::SeqOrderedValues | PrimOp::MapKeys) => try_fuse_projected_stream(
             module, root, regions, uses, &prod, use_nid, false, pure_funcs, empty_sym,
         ),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm: None,
+        } => try_fuse_else_wrapped_parfold(module, root, &prod, use_nid, body, arms, true),
         _ => None,
     }
 }
@@ -157,6 +163,15 @@ pub(super) fn try_fuse_projected_stream(
             Some(NodeKind::Gamma { .. })
         )
     })?;
+    if !proj_uses.iter().all(|&u| {
+        u == loop_nid
+            || matches!(
+                module.nodes.get(u).map(|n| n.kind),
+                Some(NodeKind::Prim(PrimOp::ArrayLen))
+            )
+    }) {
+        return None;
+    }
     let cons =
         match_counted_stream_consumer(module, uses, prod.region, proj_v, loop_nid, pure_funcs)?;
     if cons.uses_idx || cons.acc_slots.len() != 1 {
@@ -208,7 +223,7 @@ pub(super) fn try_fuse_projected_stream(
     clippy::too_many_arguments,
     reason = "splices ParFold accumulator and ElseHandle empty fallback for projected Map/Set stream"
 )]
-fn fuse_projected_parfold(
+pub(super) fn fuse_projected_parfold(
     module: &mut ZirModule,
     root: RegionId,
     prod: &CollBuilderProducer,
@@ -444,7 +459,7 @@ fn fuse_projected_bare_parfold(
     Some(outcome)
 }
 
-fn decode_parfold_op(module: &ZirModule, v: ValueId) -> Option<u8> {
+pub(super) fn decode_parfold_op(module: &ZirModule, v: ValueId) -> Option<u8> {
     let raw = const_i64_of(module, v)?;
     ParFoldFlags::decode(raw)
         .map(|f| f.op)
@@ -468,25 +483,11 @@ pub(super) fn emit_scalar_zero_const(
     rid: RegionId,
     ty: &ZirType,
 ) -> Option<(NodeId, ValueId)> {
-    match unwrap_fallible_scalar_ty(ty) {
-        ZirType::Int | ZirType::Unknown => Some(emit_const_in(
-            module,
-            rid,
-            ConstVal::Int(Int::from(0)),
-            ZirType::Int,
-        )),
-        ZirType::F64 => Some(emit_const_in(
-            module,
-            rid,
-            ConstVal::F64(CanonF64::new(0.0)),
-            ZirType::F64,
-        )),
-        ZirType::Bool => Some(emit_const_in(
-            module,
-            rid,
-            ConstVal::Bool(false),
-            ZirType::Bool,
-        )),
-        _ => None,
-    }
+    let (cv, ct) = match unwrap_fallible_scalar_ty(ty) {
+        ZirType::Int | ZirType::Unknown => (ConstVal::Int(Int::from(0)), ZirType::Int),
+        ZirType::F64 => (ConstVal::F64(CanonF64::new(0.0)), ZirType::F64),
+        ZirType::Bool => (ConstVal::Bool(false), ZirType::Bool),
+        _ => return None,
+    };
+    Some(emit_const_in(module, rid, cv, ct))
 }

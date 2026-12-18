@@ -125,7 +125,12 @@ fn collect_sorted_consumers<'a>(
                 theta_consumers.push(cl);
             }
             AnalyzedNode::High(hn) => {
-                let inferred = hn.op.consumer_builder_kind();
+                let Some(inferred) = hn.op.consumer_builder_kind() else {
+                    return Err(FuseCheckError::ReplayMismatch {
+                        step: 0,
+                        reason: "High-ZIR op cannot act as a vertical fusion consumer",
+                    });
+                };
                 if inferred != fusion.builder {
                     return Err(FuseCheckError::BuilderMismatch {
                         declared: fusion.builder,
@@ -151,7 +156,7 @@ struct ChainAccum<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "vertical chain walker threads module, index, producers, region, start source, uses, claimed set, and step index"
+    reason = "vertical chain walker threads module, index, producers, region, start, and step"
 )]
 fn collect_vertical_chain<'a>(
     before: &ZirModule,
@@ -245,6 +250,17 @@ fn step_chain_producer<'a>(
     }
 }
 
+pub(crate) fn keypath_source_uses(module: &ZirModule, out_val: ValueId, src: ValueId) -> u32 {
+    u32::try_from(
+        module
+            .keypaths
+            .iter()
+            .filter(|kp| kp.value == out_val && kp.source == Some(src))
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
 fn step_high_producer<'a>(
     before: &ZirModule,
     rid: RegionId,
@@ -280,7 +296,7 @@ fn step_high_producer<'a>(
                 affine_stride_ok: flags.linear_stride_eligible,
                 is_array_out: matches!(ph.out_fact.ty, ZirType::Array(_)),
             });
-            Ok((*src, 1))
+            Ok((*src, 1 + keypath_source_uses(before, ph.out_val, *src)))
         }
         HighOp::Discard {
             src,
@@ -294,7 +310,23 @@ fn step_high_producer<'a>(
                 pred_arity: *pred_arity,
                 is_array_out: matches!(ph.out_fact.ty, ZirType::Array(_)),
             });
-            Ok((*src, 1))
+            Ok((*src, 1 + keypath_source_uses(before, ph.out_val, *src)))
+        }
+        HighOp::WhereMap {
+            src,
+            map_fn,
+            map_arity,
+            skip_sym,
+        } => {
+            acc.producer_nodes.push(ph.node);
+            acc.rev_stages.push(ProducerStage::HighWhereMap {
+                node: ph.node,
+                map_fn: *map_fn,
+                map_arity: *map_arity,
+                skip_sym: *skip_sym,
+                is_array_out: matches!(ph.out_fact.ty, ZirType::Array(_)),
+            });
+            Ok((*src, 1 + keypath_source_uses(before, ph.out_val, *src)))
         }
         HighOp::Group { .. } | HighOp::PrefixScan { .. } => Err(FuseCheckError::ReplayMismatch {
             step: step_idx,

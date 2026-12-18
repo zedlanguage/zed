@@ -82,18 +82,21 @@ pub(crate) fn reindex_is_strictly_order_preserving(
     src: ValueId,
     info: &NodeRemapInfo,
 ) -> bool {
+    if matches!(
+        info.cert.as_ref().map(|c| &c.detail),
+        Some(ZirWitnessDetail::Identity)
+    ) {
+        return true;
+    }
     let src_has_int_keys = matches!(
         module.edge_fact(src).map(|f| &f.ty),
         Some(ZirType::Array(_) | ZirType::Range(_))
     );
-    if !src_has_int_keys {
-        return false;
-    }
-    match info.cert.as_ref().map(|c| &c.detail) {
-        Some(ZirWitnessDetail::Identity) => true,
-        Some(ZirWitnessDetail::MonotoneIntAffine { slope, .. }) => slope.is_positive(),
-        _ => false,
-    }
+    src_has_int_keys
+        && matches!(
+            info.cert.as_ref().map(|c| &c.detail),
+            Some(ZirWitnessDetail::MonotoneIntAffine { slope, .. }) if slope.is_positive()
+        )
 }
 
 /// Iteratively returns `true` iff `ty` contains an IEEE float (`f64`/`f32`).
@@ -243,7 +246,10 @@ pub(crate) fn check_prefix_scan_sound(
             if has_float {
                 return Err(FuseCheckError::StrictFloatDeterminism {
                     node: scan_nid,
-                    reason: "cannot sequentialize #canonicalTree/#parallel IEEE float PrefixScan under strict determinism",
+                    reason: concat!(
+                        "cannot sequentialize #canonicalTree/#parallel ",
+                        "IEEE float PrefixScan under strict determinism",
+                    ),
                 });
             }
         }

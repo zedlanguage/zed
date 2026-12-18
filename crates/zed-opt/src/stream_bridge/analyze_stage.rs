@@ -1,6 +1,8 @@
 //! Stage (`.map` / `.where` / `.whereMap`) and consumer (`.fold` / `.any` / `.all` / `.none` / `.find`)
 //! structural recognizers for `UMP-8D` stream pipelines.
 
+#![forbid(unsafe_code)]
+
 use zed_hash::FxHashSet;
 use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
@@ -207,6 +209,54 @@ type ShortCircuitInfo = (
     Vec<NodeId>,
 );
 
+fn extract_sc_pair(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    cont_nid: NodeId,
+) -> Option<(ValueId, NodeId)> {
+    let ins = node_ins(module, cont_nid);
+    match node_kind(module, cont_nid) {
+        NodeKind::Prim(PrimOp::And) if ins.len() == 2 => {
+            for (k, b) in [(ins[0], ins[1]), (ins[1], ins[0])] {
+                if let Some(bn) = idx.producer(b)
+                    && node_kind(module, bn) == NodeKind::Prim(PrimOp::Lt)
+                {
+                    return Some((k, bn));
+                }
+            }
+            None
+        }
+        NodeKind::Gamma { branches } if !ins.is_empty() => {
+            let brs = gamma_brs(module, branches);
+            if brs.len() != 2 {
+                return None;
+            }
+            let (r0, r1) = (
+                region_results(module, brs[0]),
+                region_results(module, brs[1]),
+            );
+            if r0.len() != 1
+                || r1.len() != 1
+                || !matches!(idx.const_of(module, r0[0]), Some(ConstVal::Bool(false)))
+            {
+                return None;
+            }
+            if let Some(bn) = idx.producer(ins[0])
+                && node_kind(module, bn) == NodeKind::Prim(PrimOp::Lt)
+            {
+                return Some((r1[0], bn));
+            }
+            if let Some(bn) = idx.producer(r1[0])
+                && node_kind(module, bn) == NodeKind::Prim(PrimOp::Lt)
+            {
+                return Some((ins[0], bn));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn classify_short_circuit(
     module: &ZirModule,
     idx: &ModuleIndex,
@@ -215,18 +265,10 @@ fn classify_short_circuit(
     results: &[ValueId],
     cont_nid: NodeId,
 ) -> Option<ShortCircuitInfo> {
-    let and_ins = node_ins(module, cont_nid);
-    if node_kind(module, cont_nid) != NodeKind::Prim(PrimOp::And) || and_ins.len() != 2 {
-        return None;
-    }
-    let (keep_val, bounds_val) = (and_ins[0], and_ins[1]);
-    let bounds_nid = idx.producer(bounds_val)?;
+    let (keep_val, bounds_nid) = extract_sc_pair(module, idx, cont_nid)?;
     let ConstVal::Bool(init_bool) = *idx.const_of(module, *theta_inputs.get(1)?)? else {
         return None;
     };
-    if node_kind(module, bounds_nid) != NodeKind::Prim(PrimOp::Lt) {
-        return None;
-    }
     let extra = vec![bounds_nid];
     if !init_bool {
         classify_sc_false_init(module, idx, theta_inputs, params, results, keep_val, extra)

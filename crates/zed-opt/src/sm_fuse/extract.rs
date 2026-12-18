@@ -152,6 +152,21 @@ pub(crate) struct UnwrappedLoop {
     pub gamma_param_map: Vec<(ValueId, ValueId)>,
 }
 
+fn same_const_val(module: &ZirModule, a: ValueId, b: ValueId) -> bool {
+    let (Some(na), Some(nb)) = (defining_node(module, a), defining_node(module, b)) else {
+        return false;
+    };
+    match (
+        module.nodes.get(na).map(|n| n.kind),
+        module.nodes.get(nb).map(|n| n.kind),
+    ) {
+        (Some(NodeKind::Const(ca)), Some(NodeKind::Const(cb))) => {
+            module.const_val(ca) == module.const_val(cb)
+        }
+        _ => false,
+    }
+}
+
 fn resolve_gamma_param(v: ValueId, br_params: &[ValueId], gamma_ins: &[ValueId]) -> ValueId {
     if let Some(pos) = br_params.iter().position(|&p| p == v)
         && let Some(&outer) = gamma_ins.get(pos + 1)
@@ -188,7 +203,12 @@ pub(crate) fn unwrap_loop_node(module: &ZirModule, outer_nid: NodeId) -> Option<
             else {
                 return None;
             };
-            if !br0.nodes.is_empty() {
+            if !br0.nodes.iter().all(|&n| {
+                matches!(
+                    module.nodes.get(n).map(|x| x.kind),
+                    Some(NodeKind::Const(_))
+                )
+            }) {
                 return None;
             }
             let mut thetas = br1.nodes.iter().copied().filter(|&n| {
@@ -215,7 +235,7 @@ pub(crate) fn unwrap_loop_node(module: &ZirModule, outer_nid: NodeId) -> Option<
             for (i, &r1) in br1.results.iter().enumerate() {
                 let slot = theta_outs.iter().position(|&v| v == r1)?;
                 let br0_v = resolve_gamma_param(br0.results[i], &br0.params, gamma_ins);
-                if br0_v != init_values[slot] {
+                if br0_v != init_values[slot] && !same_const_val(module, br0_v, init_values[slot]) {
                     return None;
                 }
                 map.push(slot);

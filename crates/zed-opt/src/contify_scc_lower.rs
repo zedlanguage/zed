@@ -6,6 +6,7 @@
 
 use zed_ds::{DenseMap, Id};
 use zed_hash::FastHashMap;
+use zed_span::Span;
 use zed_verify::{ContifySccGroupCert, ContifySccKind};
 use zed_zir::{
     ApplyTarget, EdgeFact, FuncId, ModuleBuilder, NodeKind, ParamSpec, RegionId, RegionKind,
@@ -14,10 +15,12 @@ use zed_zir::{
 
 use crate::contify_scc_analyze::{SccPlan, find_strict_tail_node};
 use crate::contify_scc_clone::{
-    bind_slice, clone_node_normal, clone_region_normal, emit_sentinel, get_func, get_node,
-    get_region, map_inputs, region_param_specs, state_tag_fact, widened_exit_facts,
+    assemble_theta_results, bind_slice, clone_node_normal, clone_region_normal, emit_sentinel,
+    emit_state_const, get_func, get_node, get_region, map_inputs, non_state_exit_facts,
+    region_param_specs, state_tag_fact,
 };
-use crate::contify_scc_lower_sm::{LoopTailCtx, lower_region_tail, lower_state_machine_scc};
+use crate::contify_scc_lower_sm::{LoopTailCtx, lower_region_tail};
+use crate::contify_scc_slots::map_result_state_slots;
 
 /// Rebuilds `module` with every SCC in `plans` contified into a single `Theta` loop.
 pub(crate) fn lower_contify_sccs(
@@ -57,13 +60,7 @@ pub(crate) fn lower_contify_sccs(
                 lower_chain_scc(module, &mut b, plan, &fn_regions)?;
             }
             ContifySccKind::StateMachine => {
-                let (fused_body, ref fused_params) =
-                    plan_fused_region[p_idx]
-                        .clone()
-                        .ok_or(ZirError::RegionOutOfBounds {
-                            region: RegionId(0),
-                            count: 0,
-                        })?;
+                let (fused_body, ref fused_params) = plan_fused_region[p_idx];
                 lower_state_machine_scc(
                     module,
                     &mut b,
@@ -93,7 +90,7 @@ pub(crate) fn lower_contify_sccs(
 type FusedDeclTuple = (
     Vec<(RegionId, Vec<ValueId>)>,
     Vec<FuncId>,
-    Vec<Option<(RegionId, Vec<ValueId>)>>,
+    Vec<(RegionId, Vec<ValueId>)>,
 );
 
 fn declare_funcs_and_fused(
@@ -109,7 +106,7 @@ fn declare_funcs_and_fused(
         fn_regions.push((body, params));
     }
     let mut plan_fused_func = Vec::with_capacity(plans.len());
-    let mut plan_fused_region = vec![None; plans.len()];
+    let mut plan_fused_region = vec![(RegionId(0), Vec::new()); plans.len()];
     for (p_idx, plan) in plans.iter().enumerate() {
         if plan.kind == ContifySccKind::DeterministicChain {
             plan_fused_func.push(plan.entry_func);
@@ -123,7 +120,7 @@ fn declare_funcs_and_fused(
             let (fused_fid, body, params) =
                 b.begin_function(entry_def.name, &specs, false, entry_def.span)?;
             plan_fused_func.push(fused_fid);
-            plan_fused_region[p_idx] = Some((body, params));
+            plan_fused_region[p_idx] = (body, params);
         }
     }
     Ok((fn_regions, plan_fused_func, plan_fused_region))
@@ -150,15 +147,17 @@ fn lower_chain_scc(
     fn_regions: &[(RegionId, Vec<ValueId>)],
 ) -> Result<(), ZirError> {
     let m0 = plan.members[0];
-    let sp = get_func(module, m0)?.span;
+    let m0_def = get_func(module, m0)?;
+    let sp = m0_def.span;
     let (m0_dst_body, ref m0_dst_params) = fn_regions[m0.index()];
-    let exit_facts = widened_exit_facts(&plan.result_facts);
+    let result_state_slots =
+        map_result_state_slots(&plan.shared_slots, &plan.param_slots, &plan.result_facts)
+            .unwrap_or_default();
+    let exit_facts = non_state_exit_facts(&plan.result_facts, &result_state_slots);
 
     let mut theta_in = Vec::with_capacity(m0_dst_params.len() + exit_facts.len());
     theta_in.extend_from_slice(m0_dst_params);
-    for ef in &exit_facts {
-        theta_in.push(emit_sentinel(b, m0_dst_body, ef, sp)?);
-    }
+    push_exit_sentinels(b, m0_dst_body, &exit_facts, sp, &mut theta_in)?;
 
     let mut carried_facts = Vec::with_capacity(plan.shared_slots.len() + exit_facts.len());
     carried_facts.extend(plan.shared_slots.iter().cloned());
@@ -176,11 +175,12 @@ fn lower_chain_scc(
         state_param: None,
         slot_params: theta_params[..plan.shared_slots.len()].to_vec(),
         exit_params: theta_params[plan.shared_slots.len()..].to_vec(),
+        result_state_slots: result_state_slots.clone(),
         body_res_facts,
         span: sp,
     };
 
-    let m0_orig_body = get_func(module, m0)?.body;
+    let m0_orig_body = m0_def.body;
     let mut vmap = DenseMap::with_capacity(module.values.len());
     bind_slice(
         &mut vmap,
@@ -190,7 +190,9 @@ fn lower_chain_scc(
     lower_region_tail(module, b, m0_orig_body, theta_body, &ctx, vmap)?;
 
     let (_, theta_outs) = b.emit_theta(m0_dst_body, theta_body, &theta_in, &carried_facts, sp)?;
-    b.set_region_results(m0_dst_body, &theta_outs[plan.shared_slots.len()..])?;
+    let final_outs =
+        assemble_theta_results(&theta_outs, 0, plan.shared_slots.len(), &result_state_slots);
+    b.set_region_results(m0_dst_body, &final_outs)?;
 
     for idx in 1..plan.members.len() {
         let mi = plan.members[idx];
@@ -210,6 +212,131 @@ fn lower_chain_scc(
         b.set_region_results(mi_dst, &call_outs)?;
     }
     Ok(())
+}
+
+fn lower_state_machine_scc(
+    module: &ZirModule,
+    b: &mut ModuleBuilder,
+    plan: &SccPlan,
+    fused_fid: FuncId,
+    fused_body: RegionId,
+    fused_params: &[ValueId],
+    fn_regions: &[(RegionId, Vec<ValueId>)],
+) -> Result<(), ZirError> {
+    let sp = get_func(module, plan.entry_func)?.span;
+    let result_state_slots =
+        map_result_state_slots(&plan.shared_slots, &plan.param_slots, &plan.result_facts)
+            .unwrap_or_default();
+    let exit_facts = non_state_exit_facts(&plan.result_facts, &result_state_slots);
+
+    let mut theta_in = Vec::with_capacity(fused_params.len() + exit_facts.len());
+    theta_in.extend_from_slice(fused_params);
+    push_exit_sentinels(b, fused_body, &exit_facts, sp, &mut theta_in)?;
+
+    let mut carried_facts = Vec::with_capacity(1 + plan.shared_slots.len() + exit_facts.len());
+    carried_facts.push(state_tag_fact(plan.members.len()));
+    carried_facts.extend(plan.shared_slots.iter().cloned());
+    carried_facts.extend(exit_facts.iter().cloned());
+
+    let theta_specs: Vec<ParamSpec> = carried_facts.iter().cloned().map(ParamSpec::new).collect();
+    let mut body_res_facts = Vec::with_capacity(1 + carried_facts.len());
+    body_res_facts.push(EdgeFact::typed(ZirType::Bool));
+    body_res_facts.extend(carried_facts.iter().cloned());
+
+    let (theta_body, theta_params) = b.create_region(RegionKind::ThetaBody, &theta_specs)?;
+    let ctx = LoopTailCtx {
+        plan,
+        state_param: Some(theta_params[0]),
+        slot_params: theta_params[1..1 + plan.shared_slots.len()].to_vec(),
+        exit_params: theta_params[1 + plan.shared_slots.len()..].to_vec(),
+        result_state_slots: result_state_slots.clone(),
+        body_res_facts: body_res_facts.clone(),
+        span: sp,
+    };
+    let branches = lower_sm_branches(module, b, &ctx)?;
+    let (_, gamma_outs) = b.emit_gamma(
+        theta_body,
+        theta_params[0],
+        &[],
+        &branches,
+        &body_res_facts,
+        sp,
+    )?;
+    b.set_region_results(theta_body, &gamma_outs)?;
+    let (_, theta_outs) = b.emit_theta(fused_body, theta_body, &theta_in, &carried_facts, sp)?;
+    let final_outs = assemble_theta_results(
+        &theta_outs,
+        1,
+        1 + plan.shared_slots.len(),
+        &result_state_slots,
+    );
+    b.set_region_results(fused_body, &final_outs)?;
+
+    for (m_idx, &fid) in plan.members.iter().enumerate() {
+        emit_state_machine_wrapper(
+            module,
+            b,
+            plan,
+            fused_fid,
+            m_idx,
+            fid,
+            &fn_regions[fid.index()],
+        )?;
+    }
+    Ok(())
+}
+
+fn lower_sm_branches(
+    module: &ZirModule,
+    b: &mut ModuleBuilder,
+    ctx: &LoopTailCtx<'_>,
+) -> Result<Vec<RegionId>, ZirError> {
+    let mut branches = Vec::with_capacity(ctx.plan.members.len());
+    for (m_idx, &fid) in ctx.plan.members.iter().enumerate() {
+        let (br_rid, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let orig_body = get_func(module, fid)?.body;
+        let orig_params = &get_region(module, orig_body)?.params;
+        let mut vmap = DenseMap::with_capacity(module.values.len());
+        for (p_idx, &orig_pv) in orig_params.iter().enumerate() {
+            vmap.insert(orig_pv, ctx.slot_params[ctx.plan.param_slots[m_idx][p_idx]]);
+        }
+        lower_region_tail(module, b, orig_body, br_rid, ctx, vmap)?;
+        branches.push(br_rid);
+    }
+    Ok(branches)
+}
+
+fn emit_state_machine_wrapper(
+    module: &ZirModule,
+    b: &mut ModuleBuilder,
+    plan: &SccPlan,
+    fused_fid: FuncId,
+    m_idx: usize,
+    fid: FuncId,
+    dst: &(RegionId, Vec<ValueId>),
+) -> Result<(), ZirError> {
+    let (m_dst, ref m_params) = *dst;
+    let m_sp = get_func(module, fid)?.span;
+    let mut args = Vec::with_capacity(1 + plan.shared_slots.len());
+    args.push(emit_state_const(b, m_dst, plan.members.len(), m_idx, m_sp)?);
+    let mut slot_vals: Vec<Option<ValueId>> = vec![None; plan.shared_slots.len()];
+    for (p_idx, &pv) in m_params.iter().enumerate() {
+        slot_vals[plan.param_slots[m_idx][p_idx]] = Some(pv);
+    }
+    for (s_idx, sv_opt) in slot_vals.into_iter().enumerate() {
+        match sv_opt {
+            Some(v) => args.push(v),
+            None => args.push(emit_sentinel(b, m_dst, &plan.shared_slots[s_idx], m_sp)?),
+        }
+    }
+    let (_, call_outs) = b.emit_apply(
+        m_dst,
+        ApplyTarget::Direct(fused_fid),
+        &args,
+        &plan.result_facts,
+        m_sp,
+    )?;
+    b.set_region_results(m_dst, &call_outs)
 }
 
 pub(crate) fn inline_straight_line_body(
@@ -249,4 +376,17 @@ pub(crate) fn inline_straight_line_body(
         Some(tnid) => Ok(map_inputs(module, tnid, &vmap)),
         None => Ok(Vec::new()),
     }
+}
+
+fn push_exit_sentinels(
+    b: &mut ModuleBuilder,
+    rid: RegionId,
+    exit_facts: &[EdgeFact],
+    sp: Span,
+    out: &mut Vec<ValueId>,
+) -> Result<(), ZirError> {
+    for ef in exit_facts {
+        out.push(emit_sentinel(b, rid, ef, sp)?);
+    }
+    Ok(())
 }
