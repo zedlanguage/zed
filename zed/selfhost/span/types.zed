@@ -38,14 +38,14 @@ span_int_to_dec(n: int) -> Utf8String {
     // Pop digits from most-significant to least-significant into UTF-8 text.
     loop {
       initial i = digits.len - 1;
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       while i >= 0;
       // Mask to `0..=15` and guard `< 10` so `from_codepoint` is statically total.
       d = bitAnd(digits[i] else #outOfBounds -> 0, K[#span_nibble_mask]);
       ch = from_codepoint(if d < K[#span_dec_base] then K[#span_ascii_zero] + d else K[#span_ascii_zero]);
-      out' = out ++ ch;
+      parts' = parts.push(ch);
       i' = i - 1;
-    }.out
+    }.parts.concat("")
   }
 }
 

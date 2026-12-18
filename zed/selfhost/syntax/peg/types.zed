@@ -296,11 +296,11 @@ peg_int_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == PEG_I64_MIN {
     cur' = cur div PEG_DEC_BASE;
   }.rev;
   body = loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < digits.len;
     d = digits[digits.len - 1 - i] else #outOfBounds -> 0;
-    out' = out ++ from_codepoint(PEG_ASCII_DIGIT_0 + bitAnd(d, PEG_NIBBLE_MASK));
-  }.out;
+    parts' = parts.push(from_codepoint(PEG_ASCII_DIGIT_0 + bitAnd(d, PEG_NIBBLE_MASK)));
+  }.parts.concat("");
   if neg then "-" ++ body else body
 };
 

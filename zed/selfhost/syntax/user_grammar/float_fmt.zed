@@ -123,7 +123,7 @@ local dragon4_digits(r0: int, s: int, mp0: int, mm0: int, even: bool) -> Utf8Str
   initial r = r0;
   initial mp = mp0;
   initial mm = mm0;
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   initial done = false;
   while !done;
   r10 = r * DEC_BASE;
@@ -134,7 +134,7 @@ local dragon4_digits(r0: int, s: int, mp0: int, mm0: int, even: bool) -> Utf8Str
   tc1 = if even then rem <= mm10 else rem < mm10;
   tc2 = if even then rem + mp10 >= s else rem + mp10 > s;
   if !tc1 && !tc2 {
-    out' = out ++ digit_char(q);
+    parts' = parts.push(digit_char(q));
     r' = rem;
     mp' = mp10;
     mm' = mm10;
@@ -144,10 +144,10 @@ local dragon4_digits(r0: int, s: int, mp0: int, mm0: int, even: bool) -> Utf8Str
       1,
     )
       > s { q + 1 } else if bitAnd(q, 1) == 0 { q } else { q + 1 };
-    out' = out ++ digit_char(last);
+    parts' = parts.push(digit_char(last));
     done' = true;
   };
-}.out;
+}.parts.concat("");
 
 /// Maps decimal digit [d] (`0..=9`) to its ASCII string.
 ///

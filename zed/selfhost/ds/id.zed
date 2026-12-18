@@ -119,14 +119,14 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
   // Concatenate digit characters in most-significant-first order.
   body = loop {
     initial i = digits.len - 1;
-    initial .acc = "";
+    initial .parts: [Utf8String] = [];
     while i >= 0;
     d = digits[i] else #outOfBounds -> 0;
     cp = K[#ds_ascii_zero] + d;
     ch = if d >= 0 && d <= K[#ds_dec_max_digit] && cp is int[0..=127] then from_codepoint(cp) else "0";
-    acc' = acc ++ ch;
+    parts' = parts.push(ch);
     i' = i - 1;
-  }.acc;
+  }.parts.concat("");
   if neg then "-" ++ body else body
 };
 

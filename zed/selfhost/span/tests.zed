@@ -52,10 +52,10 @@ import span.types.{
 /// Concatenated string.
 local repeat_str(s: Utf8String, count: int) -> Utf8String {
   loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < count;
-    out' = out ++ s;
-  }.out
+    parts' = parts.push(s);
+  }.parts.concat("")
 }
 
 /// Checks whether [haystack] contains [needle] as an exact byte substring.

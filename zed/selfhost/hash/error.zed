@@ -34,13 +34,13 @@ hash_int_to_dec(n: int) -> Utf8String {
     // Emit ASCII `'0'..'9'` from most-significant digit down.
     loop {
       initial i = digits.len - 1;
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       while i >= 0;
       d = bitAnd(digits[i] else #outOfBounds -> 0, K[#hash_nibble_mask]);
       ch = from_codepoint(if d < K[#hash_dec_base] then K[#hash_ascii_zero] + d else K[#hash_ascii_zero]);
-      out' = out ++ ch;
+      parts' = parts.push(ch);
       i' = i - 1;
-    }.out
+    }.parts.concat("")
   }
 }
 

@@ -328,12 +328,13 @@ error_hex_upper4(n: int) -> Utf8String {
   }.rev;
   loop {
     initial i = digits.len - 1;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i >= 0;
     v = bitAnd(digits[i] else #outOfBounds -> 0, HEX_NIBBLE_MASK);
-    out' = out ++ from_codepoint(if v < HEX_ALPHA_MIN then ASCII_DIGIT_0 + v else ASCII_UPPER_A_OFFSET + v);
+    ch = from_codepoint(if v < HEX_ALPHA_MIN then ASCII_DIGIT_0 + v else ASCII_UPPER_A_OFFSET + v);
+    parts' = parts.push(ch);
     i' = i - 1;
-  }.out
+  }.parts.concat("")
 }
 
 /// Returns `true` when a scalar must be shown as `U+HHHH` in diagnostics rather than printed raw.

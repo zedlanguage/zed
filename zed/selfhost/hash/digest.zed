@@ -100,11 +100,11 @@ Digest.to_hex -> Utf8String {
   d = this;
   // Append two lowercase hex characters for each of the 32 digest bytes.
   loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < K[#digest_byte_len];
     b = d.bytes[i] else #outOfBounds -> 0;
-    out' = out ++ hash_byte_to_hex(b);
-  }.out
+    parts' = parts.push(hash_byte_to_hex(b));
+  }.parts.concat("")
 }
 
 /// Formats the first 8 bytes of this [Digest] as a lowercase 16-character hex prefix.
@@ -117,11 +117,11 @@ Digest.to_short_hex -> Utf8String {
   d = this;
   // Format bytes `0..8` matching `&digest.to_hex()[..16]`.
   loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < K[#digest_short_hex_len];
     b = d.bytes[i] else #outOfBounds -> 0;
-    out' = out ++ hash_byte_to_hex(b);
-  }.out
+    parts' = parts.push(hash_byte_to_hex(b));
+  }.parts.concat("")
 }
 
 /// Formats this [Digest] as a lowercase 64-character hexadecimal string.

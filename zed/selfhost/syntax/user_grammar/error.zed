@@ -413,9 +413,9 @@ local hex_u32_lower(v: int) -> Utf8String = if v <= 0 { "0" } else {
   }.acc;
   loop {
     initial k = rev.len - 1;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while k >= 0;
-    out' = out ++ hex_nib(rev[k] else #outOfBounds -> 0);
+    parts' = parts.push(hex_nib(rev[k] else #outOfBounds -> 0));
     k' = k - 1;
-  }.out
+  }.parts.concat("")
 };

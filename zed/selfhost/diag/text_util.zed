@@ -156,11 +156,11 @@ diag_int_dec(n: int) -> Utf8String {
       rem' = rem div K[#tu_dec_base];
     }.ds;
     loop i {
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       while i < rev.len;
       d = rev[rev.len - 1 - i] else #outOfBounds -> 0;
-      out' = out ++ from_codepoint(K[#tu_ascii_zero] + bitAnd(d, K[#tu_nibble_mask]));
-    }.out
+      parts' = parts.push(from_codepoint(K[#tu_ascii_zero] + bitAnd(d, K[#tu_nibble_mask])));
+    }.parts.concat("")
   }
 }
 
@@ -205,11 +205,11 @@ int_to_hex_upper(n: int) -> Utf8String {
       rem' = shr(rem, K[#tu_nibble_shift]);
     }.ds;
     loop i {
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       while i < rev.len;
       d = rev[rev.len - 1 - i] else #outOfBounds -> 0;
-      out' = out ++ hex_nibble_upper(d);
-    }.out
+      parts' = parts.push(hex_nibble_upper(d));
+    }.parts.concat("")
   }
 }
 

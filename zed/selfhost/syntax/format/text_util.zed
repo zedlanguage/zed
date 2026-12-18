@@ -412,16 +412,16 @@ local unicode_escape_text(cp: int) -> Utf8String {
   body = loop {
     initial shift = digits - 1;
     initial started = false;
-    initial .acc = "";
+    initial .parts: [Utf8String] = [];
     while shift >= 0;
     sh = shift * 4;
     nib = if sh >= 0 then bitAnd(shr(cp, sh), 15) else 0;
     if nib != 0 || started || shift < 4 {
       started' = true;
-      acc' = acc ++ hex_upper_digit(nib);
+      parts' = parts.push(hex_upper_digit(nib));
     };
     shift' = shift - 1;
-  }.acc;
+  }.parts.concat("");
   "\\u{" ++ body ++ "}"
 }
 
