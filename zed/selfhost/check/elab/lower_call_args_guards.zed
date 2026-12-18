@@ -247,7 +247,7 @@ build_remaining_bubbles(bubbles: [AtomBubblePolicy], guarded: [int]) -> [AtomBub
   initial .out = bubbles;
   while i < guarded.len;
   slot = guarded[i] else #outOfBounds -> -1;
-  out' = if slot >= 0 && slot < out.len { out.set(slot, #none) else #outOfBounds -> out } else { out };
+  out' = if slot >= 0 && slot < out.len { out.set(slot, #none) else #outOfBounds -> [] } else { out };
 }.out;
 
 /// Binds Phase-1 explicit argument values into [ctx]'s lexical scope for Phase-2 dependent defaults.

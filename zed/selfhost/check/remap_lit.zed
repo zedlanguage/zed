@@ -173,19 +173,20 @@ local const_lit_key(lit: ConstLit) -> Utf8String = match lit {
   #clInt(n) -> "I" ++ int_to_str(n),
   #clStr(s) -> "S" ++ int_to_str(s.byte_len) ++ ":" ++ s,
   #clAtom(s) -> "A" ++ int_to_str(s.raw),
-  #clTuple(xs) -> loop i {
-    initial .acc = "T(";
-    while i < xs.len;
-    el = xs[i] else #outOfBounds -> #clUnit;
-    seg = match el {
-      #clInt(n) -> "I" ++ int_to_str(n),
-      #clBool(b) -> if b then "B1" else "B0",
-      #clAtom(s) -> "A" ++ int_to_str(s.raw),
-      #clStr(s) -> "S" ++ s,
-      _ -> "U",
-    };
-    acc' = acc ++ seg ++ ",";
-  }.acc
+  #clTuple(xs) -> "T("
+    ++ loop i {
+      initial .parts: [Utf8String] = [];
+      while i < xs.len;
+      el = xs[i] else #outOfBounds -> #clUnit;
+      seg = match el {
+        #clInt(n) -> "I" ++ int_to_str(n),
+        #clBool(b) -> if b then "B1" else "B0",
+        #clAtom(s) -> "A" ++ int_to_str(s.raw),
+        #clStr(s) -> "S" ++ s,
+        _ -> "U",
+      };
+      parts' = parts.push(seg ++ ",");
+    }.parts.concat("")
     ++ ")",
 };
 

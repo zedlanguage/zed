@@ -333,7 +333,11 @@ rs_mark_forced_cone(st: RegionState, targets: [int]) -> (RegionState, int) {
     } else {
       f' = set_int(f, idx, stamp);
       deps = match st.locals[idx] { #outOfBounds -> ei, loc -> loc.deps };
-      stack' = srest ++ deps;
+      stack' = loop di {
+        initial .sk = srest;
+        while di < deps.len;
+        sk' = match deps[di] { #outOfBounds -> sk, d -> sk.push(d) };
+      }.sk;
     };
   }.f;
   (st with { cur_stamp = stamp, forced_stamp = fs }, stamp)

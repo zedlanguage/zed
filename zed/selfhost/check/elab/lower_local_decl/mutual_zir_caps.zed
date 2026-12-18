@@ -119,8 +119,8 @@ local sort_int_ids(xs: [int]) -> [int] = loop i {
     while j >= 0 && go;
     cur = get_int_or(a, j, 0);
     if cur > key {
-      a1 = a.set(j + 1, cur) else #outOfBounds -> a;
-      a' = a1.set(j, key) else #outOfBounds -> a1;
+      a1 = a.set(j + 1, cur) else #outOfBounds -> [];
+      a' = a1.set(j, key) else #outOfBounds -> [];
       j' = j - 1;
     } else {
       go' = false;

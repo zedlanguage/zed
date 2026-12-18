@@ -94,7 +94,11 @@ collect_struct_deps(
           stk' = rest.push(elem);
         },
         #or(arms) -> {
-          stk' = rest ++ arms;
+          stk' = loop ai {
+            initial .s = rest;
+            while ai < arms.len;
+            s' = match arms[ai] { #outOfBounds -> s, arm -> s.push(arm) };
+          }.s;
         },
         _ -> {
           stk' = rest;

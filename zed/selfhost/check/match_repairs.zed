@@ -157,12 +157,11 @@ synthesize_non_exhaustive_repairs(
       prefix = arm_insert_prefix(source, match_span, arms, insert_span);
       out0: [RepairOption] = if witnesses.len == 0 { [] } else {
         joined = loop i {
-          initial .s = "";
+          initial .parts: [Utf8String] = [];
           while i < witnesses.len;
           w = witnesses[i] else #outOfBounds -> "_";
-          sep = if i == 0 then "" else ", ";
-          s' = s ++ sep ++ w ++ " -> " ++ default_val;
-        }.s;
+          parts' = parts.push(w ++ " -> " ++ default_val);
+        }.parts.concat(", ");
         desc_s = if witnesses.len == 1 {
           "add missing arm `" ++ (witnesses[0] else #outOfBounds -> "_") ++ " -> " ++ default_val ++ "`"
         } else { "add missing arms `" ++ joined ++ "`" };
@@ -213,7 +212,7 @@ synthesize_guarded_or_split_repair(
               #none -> #none,
               b_txt -> {
                 st = loop i {
-                  initial .s = "";
+                  initial .parts: [Utf8String] = [];
                   initial .ok = true;
                   while i < alts.len && ok;
                   alt = alts[i] else #outOfBounds -> -1;
@@ -223,12 +222,11 @@ synthesize_guarded_or_split_repair(
                       ok' = false;
                     },
                     at -> {
-                      sep = if i == 0 then "" else ", ";
-                      s' = s ++ sep ++ at ++ " where " ++ g_txt ++ " -> " ++ b_txt;
+                      parts' = parts.push(at ++ " where " ++ g_txt ++ " -> " ++ b_txt);
                     },
                   };
                 };
-                if st.ok then st.s else #none
+                if st.ok then st.parts.concat(", ") else #none
               },
             },
           },

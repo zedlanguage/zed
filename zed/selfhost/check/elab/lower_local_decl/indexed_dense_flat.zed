@@ -148,7 +148,9 @@ local lower_flat_steps(
     #expr(ek) -> match lower_expr_iter(ctx, ek.expr) {
       #err(e) -> #err(e),
       #ok((c1, kv)) -> {
-        kvals1 = kvals.set(step.axis, kv) else #outOfBounds -> kvals;
+        kvals1 = if step.axis >= 0 && step.axis < kvals.len {
+          kvals.set(step.axis, kv) else #outOfBounds -> []
+        } else { kvals };
         if step_idx + 1 >= sched.len { lower_flat_leaf(c1, buf_fact, geo, value, kvals1, buf, span) } else {
           lower_flat_step_inner(c1, name, buf_fact, geo, keys, sched, step_idx + 1, value, kvals1, buf, span)
         }
@@ -194,7 +196,9 @@ local lower_flat_step_inner(
     #expr(ek) -> match lower_expr_iter(ctx, ek.expr) {
       #err(e) -> #err(e),
       #ok((c1, kv)) -> {
-        kvals1 = kvals.set(step.axis, kv) else #outOfBounds -> kvals;
+        kvals1 = if step.axis >= 0 && step.axis < kvals.len {
+          kvals.set(step.axis, kv) else #outOfBounds -> []
+        } else { kvals };
         lower_flat_leaf(c1, buf_fact, geo, value, kvals1, buf, span)
       },
     },
@@ -286,7 +290,9 @@ local lower_flat_bound_step(
       #notFound -> c6,
       k_def -> zir_bind_def(c6, k_def, k_sym, p_k),
     };
-    kvals1 = kvals.set(step.axis, p_k) else #outOfBounds -> kvals;
+    kvals1 = if step.axis >= 0 && step.axis < kvals.len {
+      kvals.set(step.axis, p_k) else #outOfBounds -> []
+    } else { kvals };
     body_res = if step_idx + 1 >= sched.len {
       lower_flat_leaf(c7, buf_fact, geo, value, kvals1, p_buf, span)
     } else {
@@ -354,7 +360,9 @@ local lower_flat_bound_leaf(
       #notFound -> c6,
       k_def -> zir_bind_def(c6, k_def, k_sym, p_k),
     };
-    kvals1 = kvals.set(step.axis, p_k) else #outOfBounds -> kvals;
+    kvals1 = if step.axis >= 0 && step.axis < kvals.len {
+      kvals.set(step.axis, p_k) else #outOfBounds -> []
+    } else { kvals };
     match lower_flat_leaf(c7, buf_fact, geo, value, kvals1, p_buf, span) {
       #err(e) -> #err(e),
       #ok((c8, next_buf)) -> finish_flat_bound_theta(

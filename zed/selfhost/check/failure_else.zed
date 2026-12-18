@@ -172,20 +172,15 @@ build_return_widen_repair(
   tags: [SymId],
   escaped_atom_strs: [Utf8String],
 ) -> RepairOption {
-  suffix = if escaped_atom_strs.len > 0 {
-    loop i {
-      initial .s = "";
-      while i < escaped_atom_strs.len;
-      s' = s ++ " | " ++ (escaped_atom_strs[i] else #outOfBounds -> "#error");
-    }.s
-  } else {
-    loop i {
-      initial .s = "";
+  suffix = if escaped_atom_strs.len > 0 { " | " ++ escaped_atom_strs.concat(" | ") } else if tags.len > 0 {
+    parts = loop i {
+      initial .acc: [Utf8String] = [];
       while i < tags.len;
       t = tags[i] else #outOfBounds -> SymId(raw: -1);
-      s' = s ++ " | #" ++ (interner_resolve(interner, t) else #none -> "error");
-    }.s
-  };
+      acc' = acc.push("#" ++ (interner_resolve(interner, t) else #none -> "error"));
+    }.acc;
+    " | " ++ parts.concat(" | ")
+  } else { "" };
   needs_parens = match s5a_slice_span(source, ret_sp) {
     #none -> false,
     txt -> s5a_str_contains(txt, "->") || s5a_str_contains(txt, "\\"),

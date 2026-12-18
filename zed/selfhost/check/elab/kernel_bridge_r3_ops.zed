@@ -158,7 +158,7 @@ emit_kseq_slice(ctx: KernelLowerer, mode: KSeqSliceMode, src: TermId, arg: TermI
   },
 };
 
-/// Emits atom-guarded `Term::Discard` for `.filter(pred)` on arrays or sets.
+/// Emits atom-guarded `Term::Discard` for `.where(pred)` on arrays or sets.
 ///
 /// Mirrors `emit_kseq_filter` in `kernel_bridge_r3_ops.rs`.
 emit_kseq_filter(

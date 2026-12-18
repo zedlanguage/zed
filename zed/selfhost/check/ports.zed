@@ -288,13 +288,12 @@ check_push_ack_bubbling(check: PushAckCheck, interner: StringInterner) -> (
     if unhandled.len == 0 { (it_out, #ok([])) } else {
       pname = match interner_resolve(it_out, check.port.name) { #none -> "port", s -> s };
       joined = loop i {
-        initial .s = "";
+        initial .parts: [Utf8String] = [];
         while i < unhandled.len;
         a = unhandled[i] else #outOfBounds -> SymId(raw: 0);
         aname = match interner_resolve(it_out, a) { #none -> "error", x -> x };
-        tok = "#" ++ aname;
-        s' = if i == 0 then tok else s ++ " | " ++ tok;
-      }.s;
+        parts' = parts.push("#" ++ aname);
+      }.parts.concat(" | ");
       ins_end = span_new(check.push_span.file, check.push_span.end, check.push_span.end);
       bind_start = span_new(check.push_span.file, check.push_span.start, check.push_span.start);
       msg = "unread failing push acknowledgment on port `" ++ pname ++ "` may bubble " ++ joined;

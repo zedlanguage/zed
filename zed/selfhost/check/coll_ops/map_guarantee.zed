@@ -25,7 +25,7 @@ is_exact_singleton_type(arena: TypeArena, ty: TypeId) -> bool {
     initial .stack: [TypeId] = [ty];
     initial .ok = true;
     while stack.len > 0 && ok;
-    (st0, cur) = stack.pop() else #empty -> (stack, def_id);
+    (st0, cur) = stack.pop() else #empty -> ([], def_id);
     match arena_get(arena, cur) {
       #unit -> {
         stack' = st0;
@@ -249,7 +249,7 @@ static_const_map_key_tag(ast: AstArena, interner: StringInterner, eid0: ExprId) 
     } else #none,
     #tuple(es) -> {
       st = loop i {
-        initial .acc = "";
+        initial .parts: [Utf8String] = [];
         initial .ok = true;
         while i < es.len && ok;
         sub = es[i] else #outOfBounds -> -1;
@@ -265,11 +265,11 @@ static_const_map_key_tag(ast: AstArena, interner: StringInterner, eid0: ExprId) 
             ok' = false;
           },
           s -> {
-            acc' = if i == 0 then s else acc ++ "," ++ s;
+            parts' = parts.push(s);
           },
         };
       };
-      if !st.ok then #none else "t(" ++ st.acc ++ ")"
+      if !st.ok then #none else "t(" ++ st.parts.concat(",") ++ ")"
     },
     _ -> #none,
   }

@@ -69,7 +69,7 @@ local push_verified_repair(
   }
 };
 
-/// Finds first byte offset of [needle] inside [haystack] starting at [from], or `-1`.
+/// Finds first byte offset of [needle] inside [haystack] starting at [from], or `-1` (zero allocs).
 local find_substr(haystack: Utf8String, needle: Utf8String, from: int) -> int {
   n = haystack.byte_len;
   m = needle.byte_len;
@@ -78,7 +78,16 @@ local find_substr(haystack: Utf8String, needle: Utf8String, from: int) -> int {
       initial i = from;
       initial .found = -1;
       while found < 0 && i + m <= n;
-      if utf8_byte_slice(haystack, i, i + m) == needle {
+      eq = loop k {
+        initial .ok = true;
+        while ok && k < m;
+        hb = haystack.byte_at(i + k) else #outOfBounds -> -1;
+        nb = needle.byte_at(k) else #outOfBounds -> -2;
+        if hb != nb {
+          ok' = false;
+        };
+      }.ok;
+      if eq {
         found' = i;
       };
       i' = i + 1;

@@ -176,11 +176,11 @@ collect_for_port_syms(
   body: ExprId,
 ) -> [SymId] {
   r0: [ExprId] = [body];
-  r1: [ExprId] = match guard { #none -> r0, g -> r0 ++ [g] };
+  r1: [ExprId] = match guard { #none -> r0, g -> r0.push(g) };
   roots = loop i {
     initial .acc: [ExprId] = r1;
     while i < gens.len;
-    acc' = match gens[i] { #outOfBounds -> acc, g -> acc ++ [g.iter] };
+    acc' = match gens[i] { #outOfBounds -> acc, g -> acc.push(g.iter) };
   }.acc;
   loop i {
     initial .seen: Set(int) = Set();

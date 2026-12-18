@@ -296,7 +296,7 @@ local bfs_reach(n: int, graph: [[int]]) -> [bool] {
       w = get_int_or(nbrs, j, -1);
       already = v[w] else #outOfBounds -> true;
       if !already {
-        v' = v.set(w, true) else #outOfBounds -> v;
+        v' = v.set(w, true) else #outOfBounds -> [];
         st' = st.push(w);
       };
     };

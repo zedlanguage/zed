@@ -132,7 +132,7 @@ collect_arrow_arms(arena: TypeArena, ty: TypeId) -> [([TypeId], TypeId)] {
     initial .seen: Set(int) = Set();
     initial .out: [([TypeId], TypeId)] = [];
     while stack.len > 0;
-    (st0, cur) = stack.pop() else #empty -> (stack, arena.never);
+    (st0, cur) = stack.pop() else #empty -> ([], arena.never);
     head = peel_mu_head(arena, cur);
     if head.raw in seen {
       stack' = st0;

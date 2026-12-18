@@ -83,12 +83,7 @@ format_as_into_helpers(checked: CheckedAsInto, reduced: bool) -> Utf8String {
 
 /// Formats comma-separated helper parameter binders `(k0, ..., kn, v)`.
 local build_helper_param_list(key_binders: [Utf8String], val_binder: Utf8String) -> Utf8String {
-  ks = loop i {
-    initial .acc = "";
-    while i < key_binders.len;
-    k = key_binders[i] else #outOfBounds -> "_k";
-    acc' = if i == 0 then k else acc ++ ", " ++ k;
-  }.acc;
+  ks = key_binders.concat(", ");
   if ks.len == 0 then val_binder else ks ++ ", " ++ val_binder
 }
 
@@ -97,13 +92,13 @@ local format_key_body(levels: [IntoKeyLevel]) -> Utf8String {
   if levels.len == 0 { "0" } else if levels.len == 1 {
     (levels[0] else #outOfBounds -> IntoKeyLevel(expr: "0", is_residue: false)).expr
   } else {
-    inner = loop i {
-      initial .acc = "";
+    parts = loop i {
+      initial .acc: [Utf8String] = [];
       while i < levels.len;
       e = (levels[i] else #outOfBounds -> IntoKeyLevel(expr: "0", is_residue: false)).expr;
-      acc' = if i == 0 then e else acc ++ ", " ++ e;
+      acc' = acc.push(e);
     }.acc;
-    "(" ++ inner ++ ")"
+    "(" ++ parts.concat(", ") ++ ")"
   }
 }
 
@@ -114,19 +109,19 @@ local build_reduced_key_parts(
   out_count: int,
 ) -> Utf8String {
   base = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < levels.len;
     e = (levels[i] else #outOfBounds -> IntoKeyLevel(expr: "0", is_residue: false)).expr;
-    acc' = if i == 0 then e else acc ++ ", " ++ e;
+    acc' = acc.push(e);
   }.acc;
-  loop i {
+  loop {
     initial .acc = base;
     initial idx = out_count;
     while idx < key_binders.len;
     k = key_binders[idx] else #outOfBounds -> "_k";
-    acc' = if acc.len == 0 then k else acc ++ ", " ++ k;
+    acc' = acc.push(k);
     idx' = idx + 1;
-  }.acc
+  }.acc.concat(", ")
 }
 
 /// Lowers [checked] with pre-lowered [zir_cert] into a validated `ZirModule` (with key + value helper

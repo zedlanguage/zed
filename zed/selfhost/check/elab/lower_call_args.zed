@@ -102,7 +102,7 @@ plan_call_phase_full(
   }.acc;
   (filled1, expl0, next0) = match receiver {
     #none -> (filled0, [], 0),
-    rv -> if total_slots > 0 { (filled0.set(0, true) else #outOfBounds -> filled0, [(0, rv)], 1) } else {
+    rv -> if total_slots > 0 { (filled0.set(0, true) else #outOfBounds -> [], [(0, rv)], 1) } else {
       (filled0, [], 0)
     },
   };
@@ -126,8 +126,8 @@ plan_call_phase_full(
         (slot_opt, np_a) = resolve_call_arg_slot(params, param_offset, filled, next_pos, a.label);
         (f_a, e_a) = match slot_opt {
           #none -> (filled, expl),
-          s -> if s < total_slots {
-            (filled.set(s, true) else #outOfBounds -> filled, expl.push((s, src)))
+          s -> if s >= 0 && s < total_slots {
+            (filled.set(s, true) else #outOfBounds -> [], expl.push((s, src)))
           } else { (filled, expl) },
         };
         (np_a, f_a, e_a)

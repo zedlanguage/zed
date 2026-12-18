@@ -215,11 +215,10 @@ check_infix_precedence(
 format_fn_sig_brief(sig: FnSig, it: StringInterner) -> Utf8String {
   nm = interner_resolve_or_empty(it, sig.name);
   ps = loop i {
-    initial .s = "";
+    initial .parts: [Utf8String] = [];
     while i < sig.params.len;
     p = sig.params[i] else #outOfBounds -> dummy_param_sig();
-    pn = interner_resolve_or_empty(it, p.name);
-    s' = if i == 0 then pn else s ++ ", " ++ pn;
-  }.s;
+    parts' = parts.push(interner_resolve_or_empty(it, p.name));
+  }.parts.concat(", ");
   nm ++ "(" ++ ps ++ ")"
 }

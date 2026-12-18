@@ -53,17 +53,17 @@ poly_parse_mono(key: Utf8String) -> [(int, int)] = if key.byte_len == 0 { [] } e
 
 /// Canonicalizes a sorted list of `(raw, exp)` pairs into a monomial key string.
 local encode_mono(pairs: [(int, int)]) -> Utf8String = loop i {
-  initial .s = "";
+  initial .parts: [Utf8String] = [];
   while i < pairs.len;
   match pairs[i] {
     #outOfBounds -> {
       break;
     },
     pe -> {
-      s' = s ++ poly_fmt_int(pe[0]) ++ "^" ++ poly_fmt_int(pe[1]) ++ ";";
+      parts' = parts.push(poly_fmt_int(pe[0]) ++ "^" ++ poly_fmt_int(pe[1]) ++ ";");
     },
   };
-}.s;
+}.parts.concat("");
 
 /// Merges two sorted monomial `(raw, exp)` factor lists.
 local mul_monos(a: [(int, int)], b: [(int, int)]) -> [(int, int)] {

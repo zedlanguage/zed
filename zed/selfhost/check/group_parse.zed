@@ -204,7 +204,7 @@ local parse_in_spec(file: FileId, in_slice: Utf8String, it0: StringInterner) -> 
   #ok(pair) -> {
     (it1, parts) = pair;
     if parts.len < 2 { #err("expected `<key> -> <val>` binder pattern after `as`") } else {
-      (key_parts, val_seg) = parts.pop() else #empty -> (parts, "");
+      (key_parts, val_seg) = parts.pop() else #empty -> ([], "");
       match parse_ident_sym(val_seg, it1) {
         #err(m) -> #err(m),
         #ok(vp) -> {
@@ -263,7 +263,7 @@ local parse_out_spec(file: FileId, out_slice: Utf8String, it0: StringInterner) -
   #ok(pair) -> {
     (it1, parts) = pair;
     if parts.len < 2 { #err("expected `<out_key> -> <out_val>` pattern after `into`") } else {
-      (key_parts, val_seg) = parts.pop() else #empty -> (parts, "");
+      (key_parts, val_seg) = parts.pop() else #empty -> ([], "");
       match split_reduction_suffix(file, val_seg, it1) {
         #err(m) -> #err(m),
         #ok(rp) -> {

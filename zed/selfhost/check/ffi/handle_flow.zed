@@ -136,12 +136,7 @@ local check_fin_contract(
     };
   }.acc;
   if missing.len == 0 { v1 } else {
-    joined = loop i {
-      initial .s = "";
-      while i < missing.len;
-      m = missing[i] else #outOfBounds -> "";
-      s' = if i == 0 then m else s ++ " | " ++ m;
-    }.s;
+    joined = missing.concat(" | ");
     msg = "fallible C finalizer `" ++ fname ++ "` failure atom(s) " ++ joined ++ " must be handled";
     push_contract_err(contracts, it, v1, cidx, span, msg)
   }

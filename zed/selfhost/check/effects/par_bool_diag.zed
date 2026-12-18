@@ -106,37 +106,13 @@ local attach_after_repair(
   if verify_repair_opt(opt, source, insert_at) then diag_with_repair(doc, opt) else doc
 };
 
-/// Replaces all non-overlapping occurrences of ASCII needle [pat] in [src] with [rep].
-local replace_str(src: Utf8String, pat: Utf8String, rep: Utf8String) -> (Utf8String, bool) {
-  n = src.byte_len;
-  pn = pat.byte_len;
-  if pn == 0 || n < pn { (src, false) } else {
-    st = loop {
-      initial i = 0;
-      initial .parts: [Utf8String] = [];
-      initial .seg_start = 0;
-      initial .hit = false;
-      while i < n;
-      if i + pn <= n && (utf8_byte_slice(src, i, i + pn) else #none -> "") == pat {
-        p1 = if i > seg_start { parts.push(utf8_byte_slice(src, seg_start, i) else #none -> "") } else {
-          parts
-        };
-        parts' = p1.push(rep);
-        seg_start' = i + pn;
-        hit' = true;
-        i' = i + pn;
-      } else {
-        i' = i + 1;
-      };
-    };
-    if !st.hit { (src, false) } else {
-      ps = if st.seg_start < n {
-        st.parts.push(utf8_byte_slice(src, st.seg_start, n) else #none -> "")
-      } else { st.parts };
-      (ps.concat(""), true)
-    }
-  }
-}
+/// Replaces all non-overlapping occurrences of [pat] in [src] with [rep] in single-pass $O(n)$ time.
+local replace_str(src: Utf8String, pat: Utf8String, rep: Utf8String) -> (Utf8String, bool) = if pat.byte_len
+  == 0
+  || src.byte_len < pat.byte_len { (src, false) } else {
+  parts = src.split(pat);
+  if parts.len <= 1 then (src, false) else (parts.concat(rep), true)
+};
 
 /// Builds a verified replacement repair converting `&&&`/`|||` to `&&`/`||`.
 local build_sequential_bool_repair(src: Utf8String, span: Span, op: ParBoolOp) -> RepairOption | #none {

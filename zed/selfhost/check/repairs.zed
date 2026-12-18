@@ -125,11 +125,11 @@ format_else_tag_pat(it: StringInterner, tags: [SymId]) -> Utf8String {
     "#" ++ interner_resolve_or_empty(it, tags[0] else #outOfBounds -> SymId(raw: 0))
   } else {
     inner = loop i {
-      initial .s = "";
+      initial .parts: [Utf8String] = [];
       while i < tags.len;
       nm = interner_resolve_or_empty(it, tags[i] else #outOfBounds -> SymId(raw: 0));
-      s' = if i == 0 then "#" ++ nm else s ++ " | #" ++ nm;
-    }.s;
+      parts' = parts.push("#" ++ nm);
+    }.parts.concat(" | ");
     "(" ++ inner ++ ")"
   }
 }
@@ -181,12 +181,15 @@ synthesize_failure_repairs(
       #none -> out2,
       ret_sp -> {
         end_sp = span_new(ret_sp.file, ret_sp.end, ret_sp.end);
-        suf = loop i {
-          initial .s = "";
-          while i < req.unhandled_tags.len;
-          nm = interner_resolve_or_empty(it, req.unhandled_tags[i] else #outOfBounds -> SymId(raw: 0));
-          s' = s ++ " | #" ++ nm;
-        }.s;
+        suf = if req.unhandled_tags.len == 0 { "" } else {
+          parts = loop i {
+            initial .acc: [Utf8String] = [];
+            while i < req.unhandled_tags.len;
+            nm = interner_resolve_or_empty(it, req.unhandled_tags[i] else #outOfBounds -> SymId(raw: 0));
+            acc' = acc.push("#" ++ nm);
+          }.acc;
+          " | " ++ parts.concat(" | ")
+        };
         wopt = repair_with_safety(
           repair_single(end_sp, suf, "widen return type with `" ++ suf ++ "`"),
           #apiChanging,

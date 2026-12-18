@@ -160,7 +160,7 @@ format_graph_edges(g: SizeChangeGraph) -> Utf8String = if g.edges.len == 0 {
   "no parameter descent edges"
 } else {
   loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < g.edges.len;
     match g.edges[i] {
       #outOfBounds -> {
@@ -169,10 +169,10 @@ format_graph_edges(g: SizeChangeGraph) -> Utf8String = if g.edges.len == 0 {
       e -> {
         op = if e.rel is #strict then "<" else "<=";
         part = "p" ++ fmt_nat(e.dst_param) ++ " " ++ op ++ " p" ++ fmt_nat(e.src_param);
-        out' = if i == 0 then part else out ++ ", " ++ part;
+        parts' = parts.push(part);
       },
     };
-  }.out
+  }.parts.concat(", ")
 };
 
 /// Emits `@total` and `@preallocated` violation diagnostics for [member].

@@ -160,7 +160,7 @@ split_kernel_phase_bubbles(
         (pa1, pp1, po1) = match mt {
           #none -> (pre_a, pre_p, post_p),
           t -> if !atom_bubble_is_none(pol) {
-            (pre_a.push(t), pre_p.push(pol), post_p.set(slot, #none) else #outOfBounds -> post_p)
+            (pre_a.push(t), pre_p.push(pol), post_p.set(slot, #none) else #outOfBounds -> [])
           } else { (pre_a, pre_p, post_p) },
         };
         pre_a' = pa1;

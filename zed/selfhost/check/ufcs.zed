@@ -254,13 +254,12 @@ local emit_no_match(
 ) -> TypeEnv {
   nm = interner_resolve_or_empty(it, site.callee_name);
   arg_s = loop i {
-    initial .s = "";
+    initial .parts: [Utf8String] = [];
     while i < args.len;
     a = args[i]
       else #outOfBounds -> ResolvedCallArg(expr_id: -1, ty: env.arena.never, label: #none, span: site.span);
-    t = format_type(env.arena, it, a.ty.raw);
-    s' = if i == 0 then t else s ++ ", " ++ t;
-  }.s;
+    parts' = parts.push(format_type(env.arena, it, a.ty.raw));
+  }.parts.concat(", ");
   d0 = diag_error(
     e_no_matching_overload(),
     site.span,

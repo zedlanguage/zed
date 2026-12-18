@@ -276,30 +276,31 @@ local acc_merge_items(
 
 /// Builds a canonical key string for deduplicating identical imports.
 local import_visit_key(imp: TheoryImport) -> Utf8String {
-  s1 = loop i {
-    initial .out = diag_int_dec(imp.base.raw) ++ "|";
+  ops = loop i {
+    initial .parts: [Utf8String] = [];
     while i < imp.op_renames.len;
     match imp.op_renames[i] {
       #outOfBounds -> {
         break;
       },
       p -> {
-        out' = out ++ diag_int_dec(p[0].raw) ++ ":" ++ diag_int_dec(p[1].raw) ++ ",";
+        parts' = parts.push(diag_int_dec(p[0].raw) ++ ":" ++ diag_int_dec(p[1].raw) ++ ",");
       },
     };
-  }.out;
-  loop i {
-    initial .out = s1 ++ "|";
+  }.parts.concat("");
+  laws = loop i {
+    initial .parts: [Utf8String] = [];
     while i < imp.law_renames.len;
     match imp.law_renames[i] {
       #outOfBounds -> {
         break;
       },
       p -> {
-        out' = out ++ diag_int_dec(p[0].raw) ++ ":" ++ diag_int_dec(p[1].raw) ++ ",";
+        parts' = parts.push(diag_int_dec(p[0].raw) ++ ":" ++ diag_int_dec(p[1].raw) ++ ",");
       },
     };
-  }.out
+  }.parts.concat("");
+  diag_int_dec(imp.base.raw) ++ "|" ++ ops ++ "|" ++ laws
 }
 
 /// Converts a symbol pair list to a `Map(int, SymId)`.

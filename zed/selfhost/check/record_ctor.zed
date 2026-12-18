@@ -39,11 +39,11 @@ type WithTreeResult = #ok([(SymId, WithNode)]) | #err([(Span, Utf8String)]);
 
 /// Formats a dotted field update path (`c.x.y`) for error messages.
 local format_update_path(path: [SymId], it: StringInterner) -> Utf8String = loop i {
-  initial .s = "";
+  initial .parts: [Utf8String] = [];
   while i < path.len;
   seg = interner_resolve_or_empty(it, path[i] else #outOfBounds -> SymId(raw: 0));
-  s' = if i == 0 then seg else s ++ "." ++ seg;
-}.s;
+  parts' = parts.push(seg);
+}.parts.concat(".");
 
 /// Appends [child_idx] onto [parent] (`-1` means root list) in `(nodes, roots)`.
 local push_temp_child(nodes: [(SymId, TempWithNode)], roots: [int], parent: int, child_idx: int) -> (

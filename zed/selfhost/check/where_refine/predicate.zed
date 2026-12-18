@@ -133,7 +133,11 @@ where_expr_vars(expr: WhereExpr) -> [SymId] = loop {
         stk' = rest.push(it.target);
       },
       #call(c) -> {
-        stk' = rest ++ c.args;
+        stk' = loop ai {
+          initial .s = rest;
+          while ai < c.args.len;
+          s' = match c.args[ai] { #outOfBounds -> s, a -> s.push(a) };
+        }.s;
       },
       _ -> {
         stk' = rest;

@@ -388,7 +388,7 @@ unescape_string_lit(raw: Utf8String) -> Utf8String | #none = decode_string_liter
 parse_rat_lit(raw: Utf8String) -> Rat | #none {
   bs0 = strip_underscores(raw);
   bs = if bs0.len > 0 && (bs0[bs0.len - 1] else #outOfBounds -> 0) == 114 {
-    (b_rest, _) = bs0.pop() else #empty -> (bs0, 0);
+    (b_rest, _) = bs0.pop() else #empty -> ([], 0);
     b_rest
   } else { bs0 };
   if bs.len == 0 { #none } else {

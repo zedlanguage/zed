@@ -73,7 +73,17 @@ local dot_follows_binder_start(text: Utf8String, dot: int) -> bool {
   if j == 0 { true } else {
     pb = text.byte_at(j - 1) else #outOfBounds -> 0;
     if pb is int[40, 44, 58, 123] { true } else if j >= K[#initial_kw_len] {
-      (utf8_byte_slice(text, j - K[#initial_kw_len], j) else #none -> "") == "initial"
+      kw = "initial";
+      base = j - K[#initial_kw_len];
+      loop k {
+        initial .ok = true;
+        while ok && k < K[#initial_kw_len];
+        tb = text.byte_at(base + k) else #outOfBounds -> -1;
+        kb = kw.byte_at(k) else #outOfBounds -> -2;
+        if tb != kb {
+          ok' = false;
+        };
+      }.ok
     } else { false }
   }
 }

@@ -77,11 +77,11 @@ local fail_unknown(st: LowerState, span: Span, msg: Utf8String) -> LowerState = 
 
 /// Joins a symbol path with `.` for error messages.
 local join_path(it: StringInterner, path: [SymId]) -> Utf8String = loop i {
-  initial .s = "";
+  initial .parts: [Utf8String] = [];
   while i < path.len;
   seg = match interner_resolve(it, path[i] else #outOfBounds -> SymId(raw: 0)) { #none -> "?", x -> x };
-  s' = if i == 0 then seg else s ++ "." ++ seg;
-}.s;
+  parts' = parts.push(seg);
+}.parts.concat(".");
 
 /// Resolves and lowers a named AST type path (`int`, `u8`, alias, struct, or type parameter).
 local lower_named(

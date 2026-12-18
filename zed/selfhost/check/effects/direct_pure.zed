@@ -228,7 +228,11 @@ is_known_pure_record_type(arena: TypeArena, root: TypeId) -> bool {
           stack' = srest.push(body);
         },
         #union(members) -> {
-          stack' = srest ++ members;
+          stack' = loop mi {
+            initial .sk = srest;
+            while mi < members.len;
+            sk' = match members[mi] { #outOfBounds -> sk, m -> sk.push(m) };
+          }.sk;
         },
         #atom(_) -> {
           stack' = srest;

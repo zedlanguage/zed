@@ -311,11 +311,11 @@ finish_match(
       exp_ty = match st.mode { #check(t) -> t, #synth -> e_w.arena.any };
       reps = synthesize_non_exhaustive_repairs(e_w.arena, source, sp, st.arms, wits, exp_ty);
       wit_str = loop i {
-        initial .s = "";
+        initial .parts: [Utf8String] = [];
         while i < wits.len;
         w = wits[i] else #outOfBounds -> "_";
-        s' = if i == 0 then "`" ++ w ++ "`" else s ++ ", `" ++ w ++ "`";
-      }.s;
+        parts' = parts.push("`" ++ w ++ "`");
+      }.parts.concat(", ");
       msg = if wit_str.byte_len > 0 { "non-exhaustive match: missing cases " ++ wit_str } else {
         "non-exhaustive match"
       };

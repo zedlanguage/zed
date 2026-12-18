@@ -8,6 +8,13 @@ import intern.interner.{SymId};
 import syntax.ast.{AstArena, arena_ty};
 import syntax.ast.ids.{DeclId};
 
+/// Appends every element of [src] onto [dst] in amortized $O(|src|)$ (`RC=1` safe).
+local push_all_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .s = dst;
+  while i < src.len;
+  s' = match src[i] { #outOfBounds -> s, x -> s.push(x) };
+}.s;
+
 /// Collects direct type references from [ty_id] and returns `(has_direct_arrow, referenced_names)`.
 local collect_type_arrow_deps(ast: AstArena, ty_id: int) -> (bool, [SymId]) {
   res = loop {
@@ -49,7 +56,7 @@ local collect_type_arrow_deps(ast: AstArena, ty_id: int) -> (bool, [SymId]) {
             stk' = rest.push(e);
           },
           #tuple(xs) -> {
-            stk' = rest ++ xs;
+            stk' = push_all_ints(rest, xs);
           },
           #record(fs) -> {
             stk' = loop i {
@@ -59,10 +66,10 @@ local collect_type_arrow_deps(ast: AstArena, ty_id: int) -> (bool, [SymId]) {
             }.s;
           },
           #or(xs) -> {
-            stk' = rest ++ xs;
+            stk' = push_all_ints(rest, xs);
           },
           #and(xs) -> {
-            stk' = rest ++ xs;
+            stk' = push_all_ints(rest, xs);
           },
           #not(x) -> {
             stk' = rest.push(x);

@@ -71,7 +71,7 @@ scalar_ring_bases_valid(bases: [ScalarRingBase], main_lo: int, lag: int) -> bool
         b -> if b.index < first || b.index >= main_lo { (seen, false) } else {
           slot = b.index - first;
           already = seen[slot] else #outOfBounds -> true;
-          if already { (seen, false) } else { (seen.set(slot, true) else #outOfBounds -> seen, true) }
+          if already { (seen, false) } else { (seen.set(slot, true) else #outOfBounds -> [], true) }
         },
       };
       seen' = s1;
