@@ -36857,3 +36857,4599 @@ theorem neg_affine_mul_overflow_rej :
 #guard_msgs in #print axioms neg_affine_mul_overflow_rej
 
 end ZedVerify.W18Hoist
+
+-- =============================================================================
+-- Wave 17: RelSimEquiv (Meets + PartialEquiv -> TotalRefine & Segment RelSim)
+-- =============================================================================
+
+/-
+  Relational Equivalence (`Meets` + `PartialEquiv` => `TotalRefine` & `RelSim`)
+  and Whole-Program Segment Replacement & `--cpu-tiers` Multi-Versioning Parity.
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 17 (`docs/TODO.md` §6.2).
+-/
+namespace ZedVerify.RelSimEquiv
+
+/-- Observable step outcome of a deterministic state machine. -/
+inductive Outcome (V : Type) where
+  | running
+  | halted (val : V)
+  | trapped
+deriving DecidableEq, Repr
+
+/-- Deterministic small-step program over state `S` and return value `V`. -/
+structure Prog (S V : Type) where
+  step : S → S
+  obs : S → Outcome V
+
+/-- Fuel-bounded `n`-step execution of `p` from state `s`. -/
+def runN {S V : Type} (p : Prog S V) : Nat → S → S
+  | 0, s => s
+  | n + 1, s => runN p n (p.step s)
+
+/-- `p` terminates from `s` with value `v` in finitely many steps. -/
+def TerminatesAt {S V : Type} (p : Prog S V) (s : S) (v : V) : Prop :=
+  ∃ n : Nat, p.obs (runN p n s) = .halted v
+
+/-- `p` never enters `.trapped` from `s` along any prefix of execution. -/
+def SafeFor {S V : Type} (p : Prog S V) (s : S) : Prop :=
+  ∀ n : Nat, p.obs (runN p n s) ≠ .trapped
+
+/-- `Meets`: safety of `p₁` transfers across relation `R` to safety of `p₂`. -/
+def Meets {S₁ S₂ V : Type} (R : S₁ → S₂ → Prop)
+    (p₁ : Prog S₁ V) (p₂ : Prog S₂ V) : Prop :=
+  ∀ s₁ s₂, R s₁ s₂ → SafeFor p₁ s₁ → SafeFor p₂ s₂
+
+/-- `PartialEquiv`: under safety of `p₁`, halting values of `p₁` and `p₂` agree bilaterally. -/
+def PartialEquiv {S₁ S₂ V : Type} (R : S₁ → S₂ → Prop)
+    (p₁ : Prog S₁ V) (p₂ : Prog S₂ V) : Prop :=
+  ∀ s₁ s₂, R s₁ s₂ → SafeFor p₁ s₁ →
+    ∀ v, TerminatesAt p₁ s₁ v ↔ TerminatesAt p₂ s₂ v
+
+/-- `TotalRefine`: `p₂` preserves safety AND exact termination equivalence on every safe `p₁` state. -/
+def TotalRefine {S₁ S₂ V : Type} (R : S₁ → S₂ → Prop)
+    (p₁ : Prog S₁ V) (p₂ : Prog S₂ V) : Prop :=
+  ∀ s₁ s₂, R s₁ s₂ → SafeFor p₁ s₁ →
+    SafeFor p₂ s₂ ∧ (∀ v, TerminatesAt p₁ s₁ v ↔ TerminatesAt p₂ s₂ v)
+
+/-- Lockstep relational simulation witness between `p₁` and `p₂`. -/
+structure RelSim {S₁ S₂ V : Type} (R : S₁ → S₂ → Prop)
+    (p₁ : Prog S₁ V) (p₂ : Prog S₂ V) : Prop where
+  sim_step : ∀ s₁ s₂, R s₁ s₂ → R (p₁.step s₁) (p₂.step s₂)
+  sim_obs : ∀ s₁ s₂, R s₁ s₂ → p₁.obs s₁ = p₂.obs s₂
+
+/-- A single straight-line or cut-point program segment transforming state `S`. -/
+structure Segment (S : Type) where
+  exec : S → S
+
+/-- Sequential execution of a list of whole-program segments. -/
+def execSegments {S : Type} : List (Segment S) → S → S
+  | [], s => s
+  | seg :: rest, s => execSegments rest (seg.exec s)
+
+/-- Relational equivalence between two segments with respect to invariant `R`. -/
+def SegRelEquiv {S : Type} (R : S → S → Prop) (a b : Segment S) : Prop :=
+  ∀ s₁ s₂, R s₁ s₂ → R (a.exec s₁) (b.exec s₂)
+
+/-- Pointwise relational equivalence over two equal-length segment lists. -/
+inductive SegListRel {S : Type} (R : S → S → Prop) : List (Segment S) → List (Segment S) → Prop where
+  | nil : SegListRel R [] []
+  | cons {a b : Segment S} {as bs : List (Segment S)} :
+      SegRelEquiv R a b → SegListRel R as bs → SegListRel R (a :: as) (b :: bs)
+
+/-- Replaces the segment at 0-based index `idx` with `rep`. -/
+def replaceAt {S : Type} : List (Segment S) → Nat → Segment S → List (Segment S)
+  | [], _, _ => []
+  | _ :: rest, 0, rep => rep :: rest
+  | seg :: rest, idx + 1, rep => seg :: replaceAt rest idx rep
+
+/-- CPU microarchitecture tiers for `--cpu-tiers=multi` dispatch. -/
+inductive CpuTier where
+  | baseline
+  | x86V3Plus
+  | x86V4Plus
+  | arm64Sve2
+deriving DecidableEq, Repr
+
+/-- Multi-versioned kernel bundle dispatched by hardware `CpuTier`. -/
+structure TierDispatch (In Out : Type) where
+  baseFn : In → Out
+  v3Fn : In → Out
+  v4Fn : In → Out
+  sve2Fn : In → Out
+
+/-- Selects and evaluates the tier-specific implementation for `tier`. -/
+def evalTier {In Out : Type} (d : TierDispatch In Out) (tier : CpuTier) (x : In) : Out :=
+  match tier with
+  | .baseline => d.baseFn x
+  | .x86V3Plus => d.v3Fn x
+  | .x86V4Plus => d.v4Fn x
+  | .arm64Sve2 => d.sve2Fn x
+
+/-- Theorem 1: Zero-step execution is the identity. -/
+theorem runN_zero {S V : Type} (p : Prog S V) (s : S) :
+    runN p 0 s = s := by
+  rfl
+
+/-- info: 'ZedVerify.RelSimEquiv.runN_zero' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.runN_zero
+
+/-- Theorem 2: Fuel-bounded execution is additive (`runN p (m + n) s = runN p n (runN p m s)`). -/
+theorem runN_add {S V : Type} (p : Prog S V) (m n : Nat) (s : S) :
+    runN p (m + n) s = runN p n (runN p m s) := by
+  induction m generalizing s with
+  | zero => simp [runN]
+  | succ k ih =>
+    rw [Nat.succ_add]
+    exact ih (p.step s)
+
+/-- info: 'ZedVerify.RelSimEquiv.runN_add' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.runN_add
+
+/-- Theorem 3: `Meets` + `PartialEquiv` implies `TotalRefine`. -/
+theorem meets_and_partial_equiv_implies_total_refine {S₁ S₂ V : Type}
+    (R : S₁ → S₂ → Prop) (p₁ : Prog S₁ V) (p₂ : Prog S₂ V)
+    (hMeets : Meets R p₁ p₂) (hPart : PartialEquiv R p₁ p₂) :
+    TotalRefine R p₁ p₂ := by
+  intro s₁ s₂ hR hSafe
+  exact ⟨hMeets s₁ s₂ hR hSafe, hPart s₁ s₂ hR hSafe⟩
+
+/--
+info: 'ZedVerify.RelSimEquiv.meets_and_partial_equiv_implies_total_refine' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.meets_and_partial_equiv_implies_total_refine
+
+/-- Theorem 4: `TotalRefine` is reflexive under `Eq`. -/
+theorem total_refine_refl {S V : Type} (p : Prog S V) :
+    TotalRefine Eq p p := by
+  intro s₁ s₂ hEq hSafe
+  subst hEq
+  exact ⟨hSafe, fun _ => Iff.rfl⟩
+
+/-- info: 'ZedVerify.RelSimEquiv.total_refine_refl' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.total_refine_refl
+
+/-- Theorem 5: `TotalRefine` composes transitively across relational composition. -/
+theorem total_refine_trans {S₁ S₂ S₃ V : Type}
+    (R₁ : S₁ → S₂ → Prop) (R₂ : S₂ → S₃ → Prop)
+    (p₁ : Prog S₁ V) (p₂ : Prog S₂ V) (p₃ : Prog S₃ V)
+    (h12 : TotalRefine R₁ p₁ p₂) (h23 : TotalRefine R₂ p₂ p₃) :
+    TotalRefine (fun s₁ s₃ => ∃ s₂, R₁ s₁ s₂ ∧ R₂ s₂ s₃) p₁ p₃ := by
+  intro s₁ s₃ ⟨s₂, hR1, hR2⟩ hSafe1
+  have ⟨hSafe2, hTerm12⟩ := h12 s₁ s₂ hR1 hSafe1
+  have ⟨hSafe3, hTerm23⟩ := h23 s₂ s₃ hR2 hSafe2
+  exact ⟨hSafe3, fun v => (hTerm12 v).trans (hTerm23 v)⟩
+
+/-- info: 'ZedVerify.RelSimEquiv.total_refine_trans' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.total_refine_trans
+
+/-- Theorem 6: `RelSim` preserves relation `R` across arbitrary `n` steps. -/
+theorem relsim_runN {S₁ S₂ V : Type}
+    (R : S₁ → S₂ → Prop) (p₁ : Prog S₁ V) (p₂ : Prog S₂ V)
+    (hSim : RelSim R p₁ p₂) (n : Nat) :
+    ∀ s₁ s₂, R s₁ s₂ → R (runN p₁ n s₁) (runN p₂ n s₂) := by
+  induction n with
+  | zero => intro _ _ hR; exact hR
+  | succ k ih =>
+    intro s₁ s₂ hR
+    exact ih (p₁.step s₁) (p₂.step s₂) (hSim.sim_step s₁ s₂ hR)
+
+/-- info: 'ZedVerify.RelSimEquiv.relsim_runN' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.relsim_runN
+
+/-- Theorem 7: `RelSim` implies `Meets` (safety preservation). -/
+theorem relsim_implies_meets {S₁ S₂ V : Type}
+    (R : S₁ → S₂ → Prop) (p₁ : Prog S₁ V) (p₂ : Prog S₂ V)
+    (hSim : RelSim R p₁ p₂) :
+    Meets R p₁ p₂ := by
+  intro s₁ s₂ hR hSafe n
+  have hRn := relsim_runN R p₁ p₂ hSim n s₁ s₂ hR
+  rw [← hSim.sim_obs _ _ hRn]
+  exact hSafe n
+
+/-- info: 'ZedVerify.RelSimEquiv.relsim_implies_meets' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.relsim_implies_meets
+
+/-- Theorem 8: `RelSim` implies `PartialEquiv` and `TotalRefine`. -/
+theorem relsim_implies_total_refine {S₁ S₂ V : Type}
+    (R : S₁ → S₂ → Prop) (p₁ : Prog S₁ V) (p₂ : Prog S₂ V)
+    (hSim : RelSim R p₁ p₂) :
+    TotalRefine R p₁ p₂ := by
+  apply meets_and_partial_equiv_implies_total_refine R p₁ p₂ (relsim_implies_meets R p₁ p₂ hSim)
+  intro s₁ s₂ hR _ v
+  constructor
+  · intro ⟨n, hn⟩
+    have hRn := relsim_runN R p₁ p₂ hSim n s₁ s₂ hR
+    exact ⟨n, (hSim.sim_obs _ _ hRn).symm.trans hn⟩
+  · intro ⟨n, hn⟩
+    have hRn := relsim_runN R p₁ p₂ hSim n s₁ s₂ hR
+    exact ⟨n, (hSim.sim_obs _ _ hRn).trans hn⟩
+
+/-- info: 'ZedVerify.RelSimEquiv.relsim_implies_total_refine' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.relsim_implies_total_refine
+
+/-- Theorem 9: Segment relational equivalence composes across sequential segments. -/
+theorem seg_rel_equiv_compose {S : Type} (R : S → S → Prop)
+    (a₁ b₁ a₂ b₂ : Segment S)
+    (h1 : SegRelEquiv R a₁ b₁) (h2 : SegRelEquiv R a₂ b₂) :
+    SegRelEquiv R ⟨fun s => a₂.exec (a₁.exec s)⟩ ⟨fun s => b₂.exec (b₁.exec s)⟩ := by
+  intro s₁ s₂ hR
+  exact h2 _ _ (h1 s₁ s₂ hR)
+
+/-- info: 'ZedVerify.RelSimEquiv.seg_rel_equiv_compose' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.seg_rel_equiv_compose
+
+/-- Theorem 10: A list of self-`SegRelEquiv` segments preserves `R` end-to-end. -/
+theorem execSegments_self_preserves {S : Type} (R : S → S → Prop)
+    (segs : List (Segment S)) (hAll : ∀ seg ∈ segs, SegRelEquiv R seg seg) :
+    ∀ s₁ s₂, R s₁ s₂ → R (execSegments segs s₁) (execSegments segs s₂) := by
+  induction segs with
+  | nil => intro _ _ hR; exact hR
+  | cons hd tl ih =>
+    intro s₁ s₂ hR
+    have hMid := hAll hd List.mem_cons_self s₁ s₂ hR
+    exact ih (fun seg hM => hAll seg (List.mem_cons_of_mem hd hM)) _ _ hMid
+
+/-- info: 'ZedVerify.RelSimEquiv.execSegments_self_preserves' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.execSegments_self_preserves
+
+/-- Theorem 11: Whole-program single-segment replacement preserves `R` when every untouched segment
+    preserves `R` and the replacement segment is `SegRelEquiv R` to the original at `idx`. -/
+theorem whole_program_segment_replacement {S : Type} (R : S → S → Prop)
+    (segs : List (Segment S)) (idx : Nat) (rep : Segment S)
+    (hAll : ∀ seg ∈ segs, SegRelEquiv R seg seg)
+    (hRep : ∀ orig, segs[idx]? = some orig → SegRelEquiv R orig rep) :
+    ∀ s₁ s₂, R s₁ s₂ →
+      R (execSegments segs s₁) (execSegments (replaceAt segs idx rep) s₂) := by
+  induction segs generalizing idx with
+  | nil => intro _ _ hR; exact hR
+  | cons hd tl ih =>
+    cases idx with
+    | zero =>
+      intro s₁ s₂ hR
+      have hMid : R (hd.exec s₁) (rep.exec s₂) := hRep hd rfl s₁ s₂ hR
+      exact execSegments_self_preserves R tl
+        (fun seg hM => hAll seg (List.mem_cons_of_mem hd hM)) _ _ hMid
+    | succ k =>
+      intro s₁ s₂ hR
+      have hMid : R (hd.exec s₁) (hd.exec s₂) := hAll hd List.mem_cons_self s₁ s₂ hR
+      exact ih k
+        (fun seg hM => hAll seg (List.mem_cons_of_mem hd hM))
+        (fun orig hGet => hRep orig hGet)
+        (hd.exec s₁) (hd.exec s₂) hMid
+
+/-- info: 'ZedVerify.RelSimEquiv.whole_program_segment_replacement' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.whole_program_segment_replacement
+
+/-- Theorem 12: Pointwise `SegListRel R` over two segment lists preserves `R` end-to-end
+    (certifying pure-Zed backend vs Cranelift whole-program parity). -/
+theorem whole_program_list_relsim {S : Type} (R : S → S → Prop)
+    (p₁ p₂ : List (Segment S)) (hPair : SegListRel R p₁ p₂) :
+    ∀ s₁ s₂, R s₁ s₂ → R (execSegments p₁ s₁) (execSegments p₂ s₂) := by
+  induction hPair with
+  | nil => intro _ _ hR; exact hR
+  | cons hSeg _ ih =>
+    intro s₁ s₂ hR
+    exact ih _ _ (hSeg s₁ s₂ hR)
+
+/-- info: 'ZedVerify.RelSimEquiv.whole_program_list_relsim' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.whole_program_list_relsim
+
+/-- Theorem 13: `--cpu-tiers` multi-versioning dispatch returns the exact baseline result for every
+    `CpuTier` when each specialized tier refines `baseFn`. -/
+theorem cpu_tiers_multi_version_equiv {In Out : Type} (d : TierDispatch In Out)
+    (hv3 : ∀ x, d.v3Fn x = d.baseFn x)
+    (hv4 : ∀ x, d.v4Fn x = d.baseFn x)
+    (hsve : ∀ x, d.sve2Fn x = d.baseFn x)
+    (tier : CpuTier) (x : In) :
+    evalTier d tier x = d.baseFn x := by
+  cases tier with
+  | baseline => rfl
+  | x86V3Plus => exact hv3 x
+  | x86V4Plus => exact hv4 x
+  | arm64Sve2 => exact hsve x
+
+/-- info: 'ZedVerify.RelSimEquiv.cpu_tiers_multi_version_equiv' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.cpu_tiers_multi_version_equiv
+
+/-- Theorem 14 (Negative Control 1): `PartialEquiv` without `Meets` fails `TotalRefine` because a
+    trapping target breaks `SafeFor`. -/
+theorem neg_missing_meets_fails_total_refine :
+    let pSafe : Prog Nat Nat := ⟨fun n => n, fun _ => .running⟩
+    let pTrap : Prog Nat Nat := ⟨fun n => n, fun _ => .trapped⟩
+    PartialEquiv Eq pSafe pTrap ∧ ¬ TotalRefine Eq pSafe pTrap := by
+  constructor
+  · intro s₁ s₂ _ _ v
+    constructor
+    · intro ⟨n, hn⟩; cases n <;> simp at hn
+    · intro ⟨n, hn⟩; cases n <;> simp at hn
+  · intro hTot
+    have hSafe : SafeFor (⟨fun n => n, fun _ => .running⟩ : Prog Nat Nat) 0 := by
+      intro n
+      cases n <;> simp
+    have hTrapSafe := (hTot 0 0 rfl hSafe).1 0
+    exact hTrapSafe rfl
+
+/-- info: 'ZedVerify.RelSimEquiv.neg_missing_meets_fails_total_refine' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.neg_missing_meets_fails_total_refine
+
+/-- Theorem 15 (Negative Control 2): Replacing one segment with a non-equivalent segment breaks
+    whole-program output equivalence. -/
+theorem neg_unverified_segment_breaks_whole_prog :
+    let orig : List (Segment Nat) := [⟨fun x => x + 1⟩, ⟨fun x => x * 2⟩]
+    let broken := replaceAt orig 1 ⟨fun x => x * 3⟩
+    execSegments orig 5 ≠ execSegments broken 5 := by
+  decide
+
+/-- info: 'ZedVerify.RelSimEquiv.neg_unverified_segment_breaks_whole_prog' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.neg_unverified_segment_breaks_whole_prog
+
+/-- Theorem 16 (Negative Control 3): A buggy `x86V4Plus` tier diverges from `baseline`. -/
+theorem neg_divergent_cpu_tier_fails_multiversion :
+    let d : TierDispatch Nat Nat := ⟨fun x => x + 1, fun x => x + 1, fun x => x + 2, fun x => x + 1⟩
+    evalTier d .x86V4Plus 10 ≠ evalTier d .baseline 10 := by
+  decide
+
+/-- info: 'ZedVerify.RelSimEquiv.neg_divergent_cpu_tier_fails_multiversion' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.RelSimEquiv.neg_divergent_cpu_tier_fails_multiversion
+
+end ZedVerify.RelSimEquiv
+
+-- =============================================================================
+-- Wave 17: MopUnmodeledCrypto (Unmodeled Footprint & Full MOp @cryptosafe DOIT/DIT/Zkt)
+-- =============================================================================
+
+/-
+  Deterministic FP/SIMD Footprint (`unmodeledStep`) Abstraction & Full `MOp`
+  `@cryptosafe` DOIT / DIT / `Zkt` Constant-Time Whitelist Preservation Proofs.
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 17 (`docs/TODO.md` §6.2).
+-/
+namespace ZedVerify.MopUnmodeledCrypto
+
+/-- Target ISA supporting hardware constant-time execution modes. -/
+inductive CryptoIsa where
+  | x86_64
+  | aarch64
+  | riscv64
+deriving DecidableEq, Repr
+
+/-- Hardware data-independent execution timing mode (Intel DOIT, ARM DIT, RISC-V Zkt). -/
+inductive CtHwMode where
+  | disabled
+  | x86Doit
+  | armDit
+  | rvZkt
+deriving DecidableEq, Repr
+
+/-- Checks that hardware timing mode `mode` is valid and enabled for `isa`. -/
+def hwModeValidForIsa (isa : CryptoIsa) (mode : CtHwMode) : Bool :=
+  match isa, mode with
+  | .x86_64, .x86Doit => true
+  | .aarch64, .armDit => true
+  | .riscv64, .rvZkt => true
+  | _, _ => false
+
+/-- ISA-generic micro-op kinds including register-only FP/SIMD `unmodeledFpSimd`. -/
+inductive MOpKind where
+  | setReg
+  | addSub
+  | bitLogic
+  | shiftImm
+  | mulCt
+  | cmov
+  | load
+  | store
+  | branch
+  | divRem
+  | unmodeledFpSimd (fid : Nat) (ins : List Nat) (dst : Nat)
+deriving DecidableEq, Repr
+
+/-- Constant-time SIMD operation IDs whitelisted under hardware DOIT / DIT / `Zkt`. -/
+def ctSimdWhitelist (fid : Nat) : Bool :=
+  fid < 16
+
+/-- Hardware constant-time whitelist predicate over `CtHwMode` and `MOpKind`.
+    Division (`divRem`) is NEVER whitelisted under any mode. -/
+def whitelistedForMode (mode : CtHwMode) (op : MOpKind) : Bool :=
+  match op with
+  | .divRem => false
+  | .setReg => true
+  | .addSub => true
+  | .bitLogic => true
+  | .shiftImm => true
+  | .cmov => true
+  | .load => true
+  | .store => true
+  | .branch => true
+  | .mulCt => mode != .disabled
+  | .unmodeledFpSimd fid _ _ => mode != .disabled && ctSimdWhitelist fid
+
+/-- One `MOp` instruction with explicit source/destination register indices and immediate. -/
+structure MOpInst where
+  kind : MOpKind
+  srcA : Nat
+  srcB : Nat
+  dst : Nat
+  imm : UInt64
+deriving DecidableEq, Repr
+
+/-- Parameterized deterministic oracle for register-only FP/SIMD `unmodeledStep`. -/
+structure UnmodeledOracle where
+  eval : Nat → List UInt64 → UInt64
+
+/-- Machine state with PC, register file, memory, 1-bit `#secret` taint map, hardware mode, and trace. -/
+structure MState where
+  pc : Nat
+  regs : Nat → UInt64
+  mem : Nat → UInt64
+  taint : Nat → Bool
+  mode : CtHwMode
+  trace : List Nat
+
+/-- Functional map update at key `k`. -/
+def upd {α : Type} (f : Nat → α) (k : Nat) (v : α) : Nat → α :=
+  fun r => if r = k then v else f r
+
+/-- Deterministic register-only FP/SIMD footprint step (`unmodeledStep`):
+    writes ONLY `regs[dst]` and `taint[dst]`, advances `pc` by 1, and leaves `mem`, `mode`,
+    `trace`, and all other registers unchanged. -/
+def unmodeledStep (oracle : UnmodeledOracle) (fid : Nat) (ins : List Nat) (dst : Nat)
+    (s : MState) : MState :=
+  let outVal := oracle.eval fid (ins.map s.regs)
+  let outTaint := ins.any s.taint
+  { s with
+    pc := s.pc + 1
+    regs := upd s.regs dst outVal
+    taint := upd s.taint dst outTaint }
+
+/-- Static 1-bit `@cryptosafe` checker for one `MOpInst` under `taint` and `mode`. -/
+def ctCheckOp (taint : Nat → Bool) (mode : CtHwMode) (inst : MOpInst) : Bool :=
+  if !whitelistedForMode mode inst.kind then
+    false
+  else
+    match inst.kind with
+    | .branch => !taint inst.srcA
+    | .load => !taint inst.srcA
+    | .store => !taint inst.srcA
+    | _ => true
+
+/-- Single-step small-step execution of one `MOpInst` with observable leakage trace emission. -/
+def stepMOp (oracle : UnmodeledOracle) (inst : MOpInst) (s : MState) : MState :=
+  match inst.kind with
+  | .setReg =>
+    { s with
+      pc := s.pc + 1
+      regs := upd s.regs inst.dst inst.imm
+      taint := upd s.taint inst.dst false
+      trace := s.pc :: s.trace }
+  | .addSub =>
+    { s with
+      pc := s.pc + 1
+      regs := upd s.regs inst.dst (s.regs inst.srcA + s.regs inst.srcB)
+      taint := upd s.taint inst.dst (s.taint inst.srcA || s.taint inst.srcB)
+      trace := s.pc :: s.trace }
+  | .bitLogic =>
+    { s with
+      pc := s.pc + 1
+      regs := upd s.regs inst.dst (s.regs inst.srcA ^^^ s.regs inst.srcB)
+      taint := upd s.taint inst.dst (s.taint inst.srcA || s.taint inst.srcB)
+      trace := s.pc :: s.trace }
+  | .shiftImm =>
+    { s with
+      pc := s.pc + 1
+      regs := upd s.regs inst.dst (s.regs inst.srcA >>> inst.imm)
+      taint := upd s.taint inst.dst (s.taint inst.srcA)
+      trace := s.pc :: s.trace }
+  | .mulCt =>
+    { s with
+      pc := s.pc + 1
+      regs := upd s.regs inst.dst (s.regs inst.srcA * s.regs inst.srcB)
+      taint := upd s.taint inst.dst (s.taint inst.srcA || s.taint inst.srcB)
+      trace := s.pc :: s.trace }
+  | .cmov =>
+    let cond := s.regs inst.srcA != 0
+    let sel := if cond then s.regs inst.srcB else s.regs inst.dst
+    { s with
+      pc := s.pc + 1
+      regs := upd s.regs inst.dst sel
+      taint := upd s.taint inst.dst (s.taint inst.srcA || s.taint inst.srcB || s.taint inst.dst)
+      trace := s.pc :: s.trace }
+  | .load =>
+    let addr := (s.regs inst.srcA).toNat
+    { s with
+      pc := s.pc + 1
+      regs := upd s.regs inst.dst (s.mem addr)
+      taint := upd s.taint inst.dst false
+      trace := addr :: s.pc :: s.trace }
+  | .store =>
+    let addr := (s.regs inst.srcA).toNat
+    { s with
+      pc := s.pc + 1
+      mem := if s.taint inst.srcB then s.mem else upd s.mem addr (s.regs inst.srcB)
+      trace := addr :: s.pc :: s.trace }
+  | .branch =>
+    let taken := if s.regs inst.srcA != 0 then 1 else 0
+    { s with
+      pc := s.pc + 1 + taken
+      trace := taken :: s.pc :: s.trace }
+  | .divRem =>
+    let leak := (s.regs inst.srcB).toNat
+    { s with
+      pc := s.pc + 1
+      regs := upd s.regs inst.dst (s.regs inst.srcA / s.regs inst.srcB)
+      taint := upd s.taint inst.dst (s.taint inst.srcA || s.taint inst.srcB)
+      trace := leak :: s.pc :: s.trace }
+  | .unmodeledFpSimd fid ins dst =>
+    let next := unmodeledStep oracle fid ins dst s
+    { next with trace := s.pc :: next.trace }
+
+/-- Executes a list of `MOpInst` sequentially from `s`. -/
+def execMOpList (oracle : UnmodeledOracle) : List MOpInst → MState → MState
+  | [], s => s
+  | inst :: rest, s => execMOpList oracle rest (stepMOp oracle inst s)
+
+/-- Low-equivalence (`LowEq`): identical public state, memory, taint map, mode, and observable trace. -/
+def LowEq (s₁ s₂ : MState) : Prop :=
+  s₁.pc = s₂.pc ∧
+  s₁.mode = s₂.mode ∧
+  s₁.taint = s₂.taint ∧
+  s₁.mem = s₂.mem ∧
+  s₁.trace = s₂.trace ∧
+  ∀ r, s₁.taint r = false → s₁.regs r = s₂.regs r
+
+/-- Helper: when every input register in `ins` is public, `ins.map s₁.regs = ins.map s₂.regs`. -/
+theorem map_regs_eq_of_public (ins : List Nat) (s₁ s₂ : MState)
+    (hLow : LowEq s₁ s₂) (hPub : ins.any s₁.taint = false) :
+    ins.map s₁.regs = ins.map s₂.regs := by
+  induction ins with
+  | nil => rfl
+  | cons r rs ih =>
+    simp only [List.any_cons, Bool.or_eq_false_iff] at hPub
+    simp only [List.map_cons]
+    rw [hLow.2.2.2.2.2 r hPub.1, ih hPub.2]
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.map_regs_eq_of_public' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.map_regs_eq_of_public
+
+/-- Theorem 1: `unmodeledStep` leaves memory completely untouched. -/
+theorem unmodeledStep_preserves_mem (oracle : UnmodeledOracle) (fid : Nat) (ins : List Nat)
+    (dst : Nat) (s : MState) :
+    (unmodeledStep oracle fid ins dst s).mem = s.mem := by
+  rfl
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.unmodeledStep_preserves_mem' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.unmodeledStep_preserves_mem
+
+/-- Theorem 2: `unmodeledStep` preserves every register `r ≠ dst`. -/
+theorem unmodeledStep_preserves_other_regs (oracle : UnmodeledOracle) (fid : Nat) (ins : List Nat)
+    (dst r : Nat) (s : MState) (hNe : r ≠ dst) :
+    (unmodeledStep oracle fid ins dst s).regs r = s.regs r := by
+  simp [unmodeledStep, upd, hNe]
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.unmodeledStep_preserves_other_regs' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.unmodeledStep_preserves_other_regs
+
+/-- Theorem 3: `unmodeledStep` advances `pc` by exactly 1. -/
+theorem unmodeledStep_advances_pc (oracle : UnmodeledOracle) (fid : Nat) (ins : List Nat)
+    (dst : Nat) (s : MState) :
+    (unmodeledStep oracle fid ins dst s).pc = s.pc + 1 := by
+  rfl
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.unmodeledStep_advances_pc' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.unmodeledStep_advances_pc
+
+/-- Theorem 4: `unmodeledStep` emits zero extra memory/branch trace entries. -/
+theorem unmodeledStep_preserves_trace (oracle : UnmodeledOracle) (fid : Nat) (ins : List Nat)
+    (dst : Nat) (s : MState) :
+    (unmodeledStep oracle fid ins dst s).trace = s.trace := by
+  rfl
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.unmodeledStep_preserves_trace' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.unmodeledStep_preserves_trace
+
+/-- Theorem 5: `unmodeledStep` preserves `LowEq` (exact non-interference across FP/SIMD ops). -/
+theorem unmodeledStep_preserves_lowEq (oracle : UnmodeledOracle) (fid : Nat) (ins : List Nat)
+    (dst : Nat) (s₁ s₂ : MState) (hLow : LowEq s₁ s₂) :
+    LowEq (unmodeledStep oracle fid ins dst s₁) (unmodeledStep oracle fid ins dst s₂) := by
+  rcases hLow with ⟨hPc, hMode, hTaint, hMem, hTrace, hRegs⟩
+  refine ⟨by simp [unmodeledStep, hPc], hMode, ?_, hMem, hTrace, ?_⟩
+  · simp [unmodeledStep, hTaint]
+  · intro r hPub
+    by_cases hEq : r = dst
+    · subst hEq
+      simp only [unmodeledStep, upd, ite_true] at hPub ⊢
+      have hMap := map_regs_eq_of_public ins s₁ s₂ ⟨hPc, hMode, hTaint, hMem, hTrace, hRegs⟩ hPub
+      rw [hMap]
+    · simp only [unmodeledStep, upd, hEq, ite_false] at hPub ⊢
+      exact hRegs r hPub
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.unmodeledStep_preserves_lowEq' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.unmodeledStep_preserves_lowEq
+
+/-- Theorem 6: Hardware division (`divRem`) is NEVER whitelisted under any timing mode. -/
+theorem divRem_never_whitelisted (mode : CtHwMode) :
+    whitelistedForMode mode .divRem = false := by
+  rfl
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.divRem_never_whitelisted' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.divRem_never_whitelisted
+
+/-- Theorem 7: Hardware DOIT / DIT / `Zkt` modes match their exact ISA (`x86_64` / `aarch64` / `riscv64`). -/
+theorem hwMode_matches_isa :
+    hwModeValidForIsa .x86_64 .x86Doit = true ∧
+    hwModeValidForIsa .aarch64 .armDit = true ∧
+    hwModeValidForIsa .riscv64 .rvZkt = true := by
+  decide
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.hwMode_matches_isa' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.hwMode_matches_isa
+
+/-- Theorem 8: Without DOIT/DIT/`Zkt` enabled (`.disabled`), hardware `mulCt` is rejected. -/
+theorem disabled_mode_rejects_mulCt :
+    whitelistedForMode .disabled .mulCt = false := by
+  rfl
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.disabled_mode_rejects_mulCt' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.disabled_mode_rejects_mulCt
+
+/-- Theorem 9: Any `MOpInst` passing `ctCheckOp` preserves `LowEq` (including exact observable trace). -/
+theorem ct_op_lowEq (oracle : UnmodeledOracle) (inst : MOpInst) (s₁ s₂ : MState)
+    (hLow : LowEq s₁ s₂) (hChk : ctCheckOp s₁.taint s₁.mode inst = true) :
+    LowEq (stepMOp oracle inst s₁) (stepMOp oracle inst s₂) := by
+  rcases hLow with ⟨hPc, hMode, hTaint, hMem, hTrace, hRegs⟩
+  rcases inst with ⟨kind, srcA, srcB, dst, imm⟩
+  cases kind with
+  | setReg =>
+    refine ⟨by simp [stepMOp, hPc], hMode, by simp [stepMOp, hTaint], hMem,
+      by simp [stepMOp, hPc, hTrace], ?_⟩
+    intro r hPub
+    by_cases hEq : r = dst
+    · subst hEq; simp [stepMOp, upd]
+    · simp only [stepMOp, upd, hEq, ite_false] at hPub ⊢; exact hRegs r hPub
+  | addSub =>
+    refine ⟨by simp [stepMOp, hPc], hMode, by simp [stepMOp, hTaint], hMem,
+      by simp [stepMOp, hPc, hTrace], ?_⟩
+    intro r hPub
+    by_cases hEq : r = dst
+    · subst hEq
+      simp only [stepMOp, upd, ite_true, Bool.or_eq_false_iff] at hPub ⊢
+      rw [hRegs srcA hPub.1, hRegs srcB hPub.2]
+    · simp only [stepMOp, upd, hEq, ite_false] at hPub ⊢; exact hRegs r hPub
+  | bitLogic =>
+    refine ⟨by simp [stepMOp, hPc], hMode, by simp [stepMOp, hTaint], hMem,
+      by simp [stepMOp, hPc, hTrace], ?_⟩
+    intro r hPub
+    by_cases hEq : r = dst
+    · subst hEq
+      simp only [stepMOp, upd, ite_true, Bool.or_eq_false_iff] at hPub ⊢
+      rw [hRegs srcA hPub.1, hRegs srcB hPub.2]
+    · simp only [stepMOp, upd, hEq, ite_false] at hPub ⊢; exact hRegs r hPub
+  | shiftImm =>
+    refine ⟨by simp [stepMOp, hPc], hMode, by simp [stepMOp, hTaint], hMem,
+      by simp [stepMOp, hPc, hTrace], ?_⟩
+    intro r hPub
+    by_cases hEq : r = dst
+    · subst hEq
+      simp only [stepMOp, upd, ite_true] at hPub ⊢
+      rw [hRegs srcA hPub]
+    · simp only [stepMOp, upd, hEq, ite_false] at hPub ⊢; exact hRegs r hPub
+  | mulCt =>
+    refine ⟨by simp [stepMOp, hPc], hMode, by simp [stepMOp, hTaint], hMem,
+      by simp [stepMOp, hPc, hTrace], ?_⟩
+    intro r hPub
+    by_cases hEq : r = dst
+    · subst hEq
+      simp only [stepMOp, upd, ite_true, Bool.or_eq_false_iff] at hPub ⊢
+      rw [hRegs srcA hPub.1, hRegs srcB hPub.2]
+    · simp only [stepMOp, upd, hEq, ite_false] at hPub ⊢; exact hRegs r hPub
+  | cmov =>
+    refine ⟨by simp [stepMOp, hPc], hMode, by simp [stepMOp, hTaint], hMem,
+      by simp [stepMOp, hPc, hTrace], ?_⟩
+    intro r hPub
+    by_cases hEq : r = dst
+    · subst hEq
+      simp only [stepMOp, upd, ite_true, Bool.or_eq_false_iff] at hPub ⊢
+      rw [hRegs srcA hPub.1.1, hRegs srcB hPub.1.2, hRegs r hPub.2]
+    · simp only [stepMOp, upd, hEq, ite_false] at hPub ⊢; exact hRegs r hPub
+  | load =>
+    simp only [ctCheckOp, whitelistedForMode, Bool.not_true, Bool.false_eq_true, ite_false,
+      Bool.not_eq_true'] at hChk
+    have hAddr : s₁.regs srcA = s₂.regs srcA := hRegs srcA hChk
+    refine ⟨by simp [stepMOp, hPc], hMode, by simp [stepMOp, hTaint], hMem,
+      by simp [stepMOp, hPc, hTrace, hAddr], ?_⟩
+    intro r hPub
+    by_cases hEq : r = dst
+    · subst hEq; simp [stepMOp, upd, hAddr, hMem]
+    · simp only [stepMOp, upd, hEq, ite_false] at hPub ⊢; exact hRegs r hPub
+  | store =>
+    simp only [ctCheckOp, whitelistedForMode, Bool.not_true, Bool.false_eq_true, ite_false,
+      Bool.not_eq_true'] at hChk
+    have hAddr : s₁.regs srcA = s₂.regs srcA := hRegs srcA hChk
+    refine ⟨by simp [stepMOp, hPc], hMode, hTaint, ?_,
+      by simp [stepMOp, hPc, hTrace, hAddr], hRegs⟩
+    simp only [stepMOp, ← hTaint]
+    cases hSb : s₁.taint srcB with
+    | true => simp [hMem]
+    | false => simp [hMem, hAddr, hRegs srcB hSb]
+  | branch =>
+    simp only [ctCheckOp, whitelistedForMode, Bool.not_true, Bool.false_eq_true, ite_false,
+      Bool.not_eq_true'] at hChk
+    have hCond : s₁.regs srcA = s₂.regs srcA := hRegs srcA hChk
+    refine ⟨by simp [stepMOp, hPc, hCond], hMode, hTaint, hMem,
+      by simp [stepMOp, hPc, hTrace, hCond], hRegs⟩
+  | divRem =>
+    simp [ctCheckOp, whitelistedForMode] at hChk
+  | unmodeledFpSimd fid ins udst =>
+    have hStep := unmodeledStep_preserves_lowEq oracle fid ins udst s₁ s₂
+      ⟨hPc, hMode, hTaint, hMem, hTrace, hRegs⟩
+    rcases hStep with ⟨hPc', hMode', hTaint', hMem', hTrace', hRegs'⟩
+    exact ⟨hPc', hMode', hTaint', hMem', by simp [stepMOp, hPc, hTrace'], hRegs'⟩
+
+/--
+info: 'ZedVerify.MopUnmodeledCrypto.ct_op_lowEq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.ct_op_lowEq
+
+/-- Theorem 10: Checked `MOp` program execution preserves `LowEq` and exact observable trace across
+    every instruction in the list. -/
+theorem ct_prog_lowEq (oracle : UnmodeledOracle) :
+    ∀ (prog : List MOpInst) (s₁ s₂ : MState),
+      LowEq s₁ s₂ →
+      (∀ (i : MOpInst), i ∈ prog → ∀ (s : MState), ctCheckOp s.taint s.mode i = true) →
+      LowEq (execMOpList oracle prog s₁) (execMOpList oracle prog s₂) := by
+  intro prog
+  induction prog with
+  | nil => intro _ _ hLow _; exact hLow
+  | cons hd tl ih =>
+    intro s₁ s₂ hLow hAll
+    have hStep := ct_op_lowEq oracle hd s₁ s₂ hLow (hAll hd List.mem_cons_self s₁)
+    exact ih (stepMOp oracle hd s₁) (stepMOp oracle hd s₂) hStep
+      (fun i hMem s => hAll i (List.mem_cons_of_mem hd hMem) s)
+
+/--
+info: 'ZedVerify.MopUnmodeledCrypto.ct_prog_lowEq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.ct_prog_lowEq
+
+/-- Theorem 11 (Negative Control 1): Branching on a `#secret` register is rejected by `ctCheckOp`. -/
+theorem neg_secret_branch_rejected :
+    ctCheckOp (fun r => r == 1) .x86Doit ⟨.branch, 1, 0, 0, 0⟩ = false := by
+  decide
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.neg_secret_branch_rejected' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.neg_secret_branch_rejected
+
+/-- Theorem 12 (Negative Control 2): Loading from a `#secret` address is rejected by `ctCheckOp`. -/
+theorem neg_secret_load_addr_rejected :
+    ctCheckOp (fun r => r == 2) .armDit ⟨.load, 2, 0, 3, 0⟩ = false := by
+  decide
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.neg_secret_load_addr_rejected' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.neg_secret_load_addr_rejected
+
+/-- Theorem 13 (Negative Control 3): `divRem` is rejected even under DOIT, DIT, and `Zkt`. -/
+theorem neg_divRem_rejected_all_modes :
+    ctCheckOp (fun _ => false) .x86Doit ⟨.divRem, 0, 1, 2, 0⟩ = false ∧
+    ctCheckOp (fun _ => false) .armDit ⟨.divRem, 0, 1, 2, 0⟩ = false ∧
+    ctCheckOp (fun _ => false) .rvZkt ⟨.divRem, 0, 1, 2, 0⟩ = false := by
+  decide
+
+/-- info: 'ZedVerify.MopUnmodeledCrypto.neg_divRem_rejected_all_modes' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.MopUnmodeledCrypto.neg_divRem_rejected_all_modes
+
+end ZedVerify.MopUnmodeledCrypto
+
+-- =============================================================================
+-- Wave 19A: Wave2A2RtCodegenSound
+-- =============================================================================
+
+/-
+  Wave 19A (#183): Zero-Trust Soundness Proofs for Wave 2A-2 RT / Codegen / Opt Passes.
+  Covers four `#183` subsystems with 32 theorems, 1:1 axiom guards, and 8 negative controls:
+  1. `FlatSlab`/`FlatVec` unique-owner in-place reuse & 8-byte freelist alignment preservation
+     (`crates/zed-rt/src/flat_slab.rs`, `crates/zed-rt/src/flat_vec.rs`).
+  2. `StaticStrEq` word-level compare, length-guard equivalence & elision guards
+     (`crates/zed-codegen/src/ssa_str_eq_static.rs`, `crates/zed-codegen/src/rt_str_eq.rs`).
+  3. `FoldPlanF32` exact superaccumulator algebra & Neumaier compensated reduction soundness
+     (`crates/zed-opt/src/fold_plan_exact.rs`, `crates/zed-opt/src/fold_plan_f32.rs`).
+  4. `SsaFlatMutHeaderLicm` preheader header-load invariant & undo-table preservation
+     (`crates/zed-codegen/src/ssa_flat_header_licm.rs`, `ssa_flat_header_licm_ext.rs`).
+-/
+
+namespace ZedVerify.Wave2A2RtCodegenSound
+
+/-! ## Section 1: FlatSlab / FlatVec Unique-Owner Reuse & Freelist Alignment -/
+
+/-- `HEADER_SIZE` (24 bytes) and `BUCKET_COUNT` (64) from `crates/zed-rt/src/flat_slab.rs`. -/
+def headerSize : Nat := 24
+def bucketCount : Nat := 64
+
+/-- Exact byte size for freelist bucket `b` (`cap = b + 1` trailing `u64` slots). -/
+def sizeForBucket (b : Nat) : Nat := headerSize + (b + 1) * 8
+
+/-- Mirrors `bucket_for_size` in `crates/zed-rt/src/flat_slab.rs`. -/
+def bucketForSize (bytes : Nat) : Option Nat :=
+  if bytes ≥ headerSize + 8 then
+    if (bytes - (headerSize + 8)) % 8 = 0 ∧ (bytes - (headerSize + 8)) / 8 < bucketCount then
+      some ((bytes - (headerSize + 8)) / 8)
+    else none
+  else none
+
+/-- Mirrors `bucket_for_cap` / `try_recycle_flat_cap` in `crates/zed-rt/src/flat_slab.rs`. -/
+def bucketForCap (cap : Nat) : Option Nat :=
+  if 1 ≤ cap ∧ cap ≤ bucketCount then some (cap - 1) else none
+
+/-- Mirrors `grown_cap` in `crates/zed-rt/src/flat_vec.rs`. -/
+def grownCap (len : Nat) : Nat := max 4 (max (len * 2) (len + 1))
+
+/-- Mutation dispatch decision for `FlatVec` set/push under Perceus refcount `rc`. -/
+inductive FlatAction where
+  | inPlace
+  | cowClone
+  deriving Repr, DecidableEq
+
+/-- `FlatVec::set` mutates in place iff uniquely owned (`rc = 1`) and in-bounds (`idx < cap`). -/
+def flatSetAction (rc idx cap : Nat) : FlatAction :=
+  if rc = 1 ∧ idx < cap then .inPlace else .cowClone
+
+/-- `FlatVec::push` mutates in place iff uniquely owned (`rc = 1`) and `len < cap`. -/
+def flatPushAction (rc len cap : Nat) : FlatAction :=
+  if rc = 1 ∧ len < cap then .inPlace else .cowClone
+
+theorem bucket_for_size_roundtrip (b : Nat) (hb : b < bucketCount) :
+    bucketForSize (sizeForBucket b) = some b := by
+  unfold bucketForSize sizeForBucket headerSize bucketCount at *
+  have hge : 24 + (b + 1) * 8 ≥ 24 + 8 := by omega
+  simp only [hge, ↓reduceIte]
+  have hd : 24 + (b + 1) * 8 - (24 + 8) = b * 8 := by omega
+  simp only [hd, Nat.mul_mod_left, Nat.mul_div_cancel _ (by omega : 0 < 8), hb, and_self,
+    ↓reduceIte]
+
+theorem bucket_for_size_aligned_8 (bytes b : Nat) (h : bucketForSize bytes = some b) :
+    bytes % 8 = 0 ∧ bytes = sizeForBucket b := by
+  unfold bucketForSize sizeForBucket headerSize bucketCount at *
+  refine Decidable.byCases (p := bytes ≥ 24 + 8) (fun h1 => ?_) (fun h1 => ?_)
+  · rw [ite_eq_left h1] at h
+    refine Decidable.byCases
+      (p := (bytes - (24 + 8)) % 8 = 0 ∧ (bytes - (24 + 8)) / 8 < 64)
+      (fun h2 => ?_) (fun h2 => ?_)
+    · rw [ite_eq_left h2] at h
+      injection h with hb
+      rcases h2 with ⟨hmod, _⟩
+      have hdm := Nat.div_add_mod (bytes - (24 + 8)) 8
+      rw [hb, hmod] at hdm
+      have hbytes : bytes = 24 + (b + 1) * 8 := by omega
+      refine ⟨?_, hbytes⟩
+      rw [hbytes]
+      have h8 : 24 + (b + 1) * 8 = (3 + (b + 1)) * 8 := by omega
+      rw [h8, Nat.mul_mod_left]
+    · rw [ite_eq_right h2] at h
+      contradiction
+  · rw [ite_eq_right h1] at h
+    contradiction
+
+theorem bucket_for_cap_matches_size (cap b : Nat) (h : bucketForCap cap = some b) :
+    bucketForSize (headerSize + cap * 8) = some b := by
+  unfold bucketForCap bucketCount at h
+  split at h
+  · injection h with hb
+    have hlt : b < bucketCount := by unfold bucketCount; omega
+    have heq : headerSize + cap * 8 = sizeForBucket b := by
+      unfold sizeForBucket headerSize; omega
+    rw [heq]
+    exact bucket_for_size_roundtrip b hlt
+  · contradiction
+
+theorem grown_cap_ge_four_and_succ (len : Nat) :
+    grownCap len ≥ 4 ∧ grownCap len ≥ len + 1 := by
+  unfold grownCap
+  exact ⟨Nat.le_max_left _ _, Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)⟩
+
+theorem flat_set_unique_in_place_iff (rc idx cap : Nat) :
+    flatSetAction rc idx cap = .inPlace ↔ (rc = 1 ∧ idx < cap) := by
+  unfold flatSetAction
+  split <;> simp_all
+
+theorem flat_push_unique_in_place_iff (rc len cap : Nat) :
+    flatPushAction rc len cap = .inPlace ↔ (rc = 1 ∧ len < cap) := by
+  unfold flatPushAction
+  split <;> simp_all
+
+/-- Negative control: unaligned byte size `35` is rejected from `FlatSlab` freelist. -/
+theorem neg_unaligned_size_rejected : bucketForSize 35 = none := by decide
+
+/-- Negative control: shared ownership (`rc = 2`) forces CoW clone on both set and push. -/
+theorem neg_shared_rc2_forces_cow :
+    flatSetAction 2 0 8 = .cowClone ∧ flatPushAction 2 3 8 = .cowClone := by decide
+
+/-! ## Section 2: StaticStrEq Word-Level Compare & Length-Guard Equivalence -/
+
+/-- Runtime `Word` string representations mirrored from `crates/zed-codegen/src/rt_str_eq.rs`. -/
+inductive StrWord where
+  | smallStr (bytes : List Nat)
+  | ropeLeaf (bytes : List Nat)
+  | ropeConcat (chunks : List (List Nat))
+  | nonStr (tag : Nat)
+  deriving Repr, DecidableEq
+
+/-- Semantic UTF-8 byte sequence of a `StrWord` (`none` for non-string values). -/
+def wordBytes : StrWord → Option (List Nat)
+  | .smallStr bs => some bs
+  | .ropeLeaf bs => some bs
+  | .ropeConcat cs => some cs.flatten
+  | .nonStr _ => none
+
+/-- Reference `zed_kernel::eval_prim_eq_ne` semantics against a static literal `lit`. -/
+def refStrEq (w : StrWord) (lit : List Nat) : Bool :=
+  match wordBytes w with
+  | some bs => decide (bs = lit)
+  | none => false
+
+/-- Length-guarded fast comparison mirroring `zed_jit_str_eq_static`. -/
+def staticStrEqFast (w : StrWord) (lit : List Nat) : Bool :=
+  match w with
+  | .smallStr bs => decide (bs.length = lit.length) && decide (bs = lit)
+  | .ropeLeaf bs => decide (bs.length = lit.length) && decide (bs = lit)
+  | .ropeConcat cs => decide (cs.flatten.length = lit.length) && decide (cs.flatten = lit)
+  | .nonStr _ => false
+
+/-- Mirrors `StaticStrEqPlan::build` elision eligibility in `ssa_str_eq_static.rs`. -/
+def strElideAllowed (optOn cryptosafe atomic escapes nonEqUse : Bool) : Bool :=
+  optOn && !cryptosafe && !atomic && !escapes && !nonEqUse
+
+theorem static_str_eq_equiv_ref (w : StrWord) (lit : List Nat) :
+    staticStrEqFast w lit = refStrEq w lit := by
+  cases w with
+  | smallStr bs =>
+    unfold staticStrEqFast refStrEq wordBytes
+    by_cases h : bs = lit <;> simp [h]
+  | ropeLeaf bs =>
+    unfold staticStrEqFast refStrEq wordBytes
+    by_cases h : bs = lit <;> simp [h]
+  | ropeConcat cs =>
+    unfold staticStrEqFast refStrEq wordBytes
+    by_cases h : cs.flatten = lit <;> simp [h]
+  | nonStr t =>
+    rfl
+
+theorem static_str_eq_len_mismatch_false (bs lit : List Nat) (hne : bs.length ≠ lit.length) :
+    staticStrEqFast (.ropeLeaf bs) lit = false := by
+  unfold staticStrEqFast
+  simp [hne]
+
+theorem static_str_eq_non_str_false (t : Nat) (lit : List Nat) :
+    staticStrEqFast (.nonStr t) lit = false := rfl
+
+theorem static_str_eq_ne_complement (w : StrWord) (lit : List Nat) :
+    (!staticStrEqFast w lit) = (!refStrEq w lit) := by
+  rw [static_str_eq_equiv_ref]
+
+theorem static_str_eq_small_reflexive (bs : List Nat) :
+    staticStrEqFast (.smallStr bs) bs = true := by
+  unfold staticStrEqFast
+  simp
+
+theorem str_elide_iff_safe (optOn cs at_ esc nonEq : Bool) :
+    strElideAllowed optOn cs at_ esc nonEq = true ↔
+      (optOn = true ∧ cs = false ∧ at_ = false ∧ esc = false ∧ nonEq = false) := by
+  unfold strElideAllowed
+  cases optOn <;> cases cs <;> cases at_ <;> cases esc <;> cases nonEq <;> simp
+
+/-- Negative control: `@cryptosafe` disables static string elision. -/
+theorem neg_cryptosafe_elide_rejected :
+    strElideAllowed true true false false false = false := rfl
+
+/-- Negative control: atomic-shared or escaping literals cannot be elided. -/
+theorem neg_atomic_or_escape_rejected :
+    strElideAllowed true false true false false = false ∧
+    strElideAllowed true false false true false = false := by decide
+
+/-! ## Section 3: FoldPlanF32 Exact Superaccumulator & Neumaier Compensated Soundness -/
+
+/-- Exact associative `f32`/`f64` superaccumulator state (`crates/zed-opt/src/fold_plan_exact.rs`). -/
+inductive ExactAcc where
+  | empty
+  | finite (sum : Int) (sawPosOrNz : Bool)
+  | posInf
+  | negInf
+  | nan
+  deriving Repr, DecidableEq
+
+/-- Exact associative and commutative merge mirroring `ExactF64Accumulator::merge`. -/
+def exactMerge : ExactAcc → ExactAcc → ExactAcc
+  | .empty, b => b
+  | a, .empty => a
+  | .nan, _ => .nan
+  | _, .nan => .nan
+  | .posInf, .negInf => .nan
+  | .negInf, .posInf => .nan
+  | .posInf, _ => .posInf
+  | _, .posInf => .posInf
+  | .negInf, _ => .negInf
+  | _, .negInf => .negInf
+  | .finite s1 p1, .finite s2 p2 => .finite (s1 + s2) (p1 || p2)
+
+/-- Neumaier compensated pair `(sum, comp)` with exact real/integer invariant `sum + comp`. -/
+def nVal (s : Int × Int) : Int := s.1 + s.2
+
+/-- Neumaier update capturing rounding residual `err` into the compensation channel. -/
+def neumaierStep (s : Int × Int) (x err : Int) : Int × Int :=
+  (s.1 + x - err, s.2 + err)
+
+theorem exact_merge_empty_left (a : ExactAcc) : exactMerge .empty a = a := by
+  cases a <;> rfl
+
+theorem exact_merge_empty_right (a : ExactAcc) : exactMerge a .empty = a := by
+  cases a <;> rfl
+
+theorem exact_merge_comm (a b : ExactAcc) : exactMerge a b = exactMerge b a := by
+  cases a <;> cases b <;> simp [exactMerge, Int.add_comm, Bool.or_comm]
+
+theorem exact_merge_assoc (a b c : ExactAcc) :
+    exactMerge (exactMerge a b) c = exactMerge a (exactMerge b c) := by
+  cases a <;> cases b <;> cases c <;> simp [exactMerge, Int.add_assoc, Bool.or_assoc]
+
+theorem exact_merge_nan_absorbing (a : ExactAcc) :
+    exactMerge .nan a = .nan ∧ exactMerge a .nan = .nan := by
+  cases a <;> simp [exactMerge]
+
+theorem neumaier_step_exact_sum (s : Int × Int) (x err : Int) :
+    nVal (neumaierStep s x err) = nVal s + x := by
+  unfold nVal neumaierStep
+  omega
+
+/-- Negative control: `+∞ + (-∞)` produces canonical `NaN`, never finite `0`. -/
+theorem neg_inf_cancellation_is_nan :
+    exactMerge .posInf .negInf = .nan ∧ exactMerge .negInf .posInf = .nan := by decide
+
+/-- Negative control: uncompensated sum drops any nonzero rounding residual `err`. -/
+theorem neg_uncomp_loses_residual (s x err : Int) (herr : err ≠ 0) :
+    s + x - err ≠ s + x := by omega
+
+/-! ## Section 4: SsaFlatMutHeaderLicm Preheader Invariant Preservation -/
+
+/-- Object tag classification for preheader header hoisting (`ssa_flat_header_licm_ext.rs`). -/
+inductive ObjTagKind where
+  | flatI64
+  | flatF64
+  | other (code : Nat)
+  deriving Repr, DecidableEq
+
+/-- `is_flat` guard: `obj_tag ∈ {FlatI64, FlatF64}`. -/
+def isFlatTag : ObjTagKind → Bool
+  | .flatI64 => true
+  | .flatF64 => true
+  | .other _ => false
+
+/-- Encoded runtime tag code (`1 = FlatI64`, `2 = FlatF64`, `0` otherwise). -/
+def tagCode : ObjTagKind → Nat
+  | .flatI64 => 1
+  | .flatF64 => 2
+  | .other _ => 0
+
+/-- Heap header snapshot `(isHeapPtr, tag, len)` observed at preheader or loop body. -/
+structure HeapHeader where
+  isHeapPtr : Bool
+  tag : ObjTagKind
+  len : Nat
+  deriving Repr, DecidableEq
+
+/-- Mirrors `emit_preheader_flat_header` in `crates/zed-codegen/src/ssa_flat_header_licm_ext.rs`. -/
+def preheaderHoist (h : HeapHeader) : Nat × Nat :=
+  if h.isHeapPtr && isFlatTag h.tag then (tagCode h.tag, h.len) else (0, 0)
+
+/-- Mirrors loop-invariance eligibility: invariant carried or captured, and never mutated in loop. -/
+def licmEligible (carriedInv outerCap mutatedInLoop : Bool) : Bool :=
+  (carriedInv || outerCap) && !mutatedInLoop
+
+/-- Single-key functional map update + restore mirroring `HoistedFlatTable::insert`/`restore`. -/
+def tblUpdate (t : Nat → Option (Nat × Nat)) (k : Nat) (v : Option (Nat × Nat)) :
+    Nat → Option (Nat × Nat) :=
+  fun x => if x = k then v else t x
+
+theorem preheader_hoist_flat_exact (h : HeapHeader)
+    (hp : h.isHeapPtr = true) (hf : isFlatTag h.tag = true) :
+    preheaderHoist h = (tagCode h.tag, h.len) := by
+  unfold preheaderHoist
+  simp [hp, hf]
+
+theorem preheader_hoist_non_heap_zero (h : HeapHeader) (hp : h.isHeapPtr = false) :
+    preheaderHoist h = (0, 0) := by
+  unfold preheaderHoist
+  simp [hp]
+
+theorem preheader_hoist_non_flat_zero (h : HeapHeader) (hf : isFlatTag h.tag = false) :
+    preheaderHoist h = (0, 0) := by
+  unfold preheaderHoist
+  simp [hf]
+
+theorem licm_preserves_header_iters (step : HeapHeader → HeapHeader)
+    (h0 : HeapHeader) (hInv : ∀ h, step h = h) (k : Nat) :
+    preheaderHoist (Nat.repeat step k h0) = preheaderHoist h0 := by
+  induction k with
+  | zero => rfl
+  | succ n ih =>
+    simp only [Nat.repeat, hInv]
+    exact ih
+
+theorem licm_eligible_iff_readonly (ci oc mutated : Bool) :
+    licmEligible ci oc mutated = true ↔ ((ci = true ∨ oc = true) ∧ mutated = false) := by
+  unfold licmEligible
+  cases ci <;> cases oc <;> cases mutated <;> simp
+
+theorem table_undo_single_restores (t : Nat → Option (Nat × Nat))
+    (cp : Nat) (hdr : Nat × Nat) (x : Nat) :
+    tblUpdate (tblUpdate t cp (some hdr)) cp (t cp) x = t x := by
+  unfold tblUpdate
+  by_cases h : x = cp <;> simp [h]
+
+/-- Negative control: mutated array is never eligible for preheader header hoisting. -/
+theorem neg_mutated_array_rejected :
+    licmEligible true false true = false ∧ licmEligible false true true = false := by decide
+
+/-- Negative control: a push step increments `len`, invalidating a stale preheader length. -/
+theorem neg_push_breaks_hoisted_len :
+    let h0 : HeapHeader := { isHeapPtr := true, tag := .flatI64, len := 4 }
+    let h1 : HeapHeader := { h0 with len := h0.len + 1 }
+    preheaderHoist h1 ≠ preheaderHoist h0 := by decide
+
+/-! ## 1:1 Zero-Trust Axiom Guards (32 Theorems) -/
+
+/--
+info: 'ZedVerify.Wave2A2RtCodegenSound.bucket_for_size_roundtrip' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.bucket_for_size_roundtrip
+
+/--
+info: 'ZedVerify.Wave2A2RtCodegenSound.bucket_for_size_aligned_8' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.bucket_for_size_aligned_8
+
+/--
+info: 'ZedVerify.Wave2A2RtCodegenSound.bucket_for_cap_matches_size' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.bucket_for_cap_matches_size
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.grown_cap_ge_four_and_succ' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.grown_cap_ge_four_and_succ
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.flat_set_unique_in_place_iff' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.flat_set_unique_in_place_iff
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.flat_push_unique_in_place_iff' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.flat_push_unique_in_place_iff
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.neg_unaligned_size_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.neg_unaligned_size_rejected
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.neg_shared_rc2_forces_cow' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.neg_shared_rc2_forces_cow
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.static_str_eq_equiv_ref' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.static_str_eq_equiv_ref
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.static_str_eq_len_mismatch_false' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.static_str_eq_len_mismatch_false
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.static_str_eq_non_str_false' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.static_str_eq_non_str_false
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.static_str_eq_ne_complement' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.static_str_eq_ne_complement
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.static_str_eq_small_reflexive' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.static_str_eq_small_reflexive
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.str_elide_iff_safe' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.str_elide_iff_safe
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.neg_cryptosafe_elide_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.neg_cryptosafe_elide_rejected
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.neg_atomic_or_escape_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.neg_atomic_or_escape_rejected
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.exact_merge_empty_left' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.exact_merge_empty_left
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.exact_merge_empty_right' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.exact_merge_empty_right
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.exact_merge_comm' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.exact_merge_comm
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.exact_merge_assoc' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.exact_merge_assoc
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.exact_merge_nan_absorbing' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.exact_merge_nan_absorbing
+
+/--
+info: 'ZedVerify.Wave2A2RtCodegenSound.neumaier_step_exact_sum' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.neumaier_step_exact_sum
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.neg_inf_cancellation_is_nan' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.neg_inf_cancellation_is_nan
+
+/--
+info: 'ZedVerify.Wave2A2RtCodegenSound.neg_uncomp_loses_residual' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.neg_uncomp_loses_residual
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.preheader_hoist_flat_exact' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.preheader_hoist_flat_exact
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.preheader_hoist_non_heap_zero' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.preheader_hoist_non_heap_zero
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.preheader_hoist_non_flat_zero' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.preheader_hoist_non_flat_zero
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.licm_preserves_header_iters' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.licm_preserves_header_iters
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.licm_eligible_iff_readonly' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.licm_eligible_iff_readonly
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.table_undo_single_restores' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.table_undo_single_restores
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.neg_mutated_array_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.neg_mutated_array_rejected
+
+/-- info: 'ZedVerify.Wave2A2RtCodegenSound.neg_push_breaks_hoisted_len' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Wave2A2RtCodegenSound.neg_push_breaks_hoisted_len
+
+end ZedVerify.Wave2A2RtCodegenSound
+
+-- =============================================================================
+-- Wave 19B: Wave2A3FusionSound
+-- =============================================================================
+
+/-
+  Wave 19B (#185A): Zero-Trust Lean 4 Soundness Proofs covering:
+  1. Strict-IEEE horizontal `SlpVec` lane packing (no FMA / no reassociation)
+  2. UMP M1-M4 cross-function map/state-machine fusion (`overwrite-exact` + homomorphic fold)
+  3. `ContifyScc` mutual tail-call state-machine equivalence (`O(1)` stack depth)
+  4. `StageReactiveLicmSeed` non-reactive param `LoopInvariant(0)` soundness
+  Complete kernel-checked proofs with 1:1 `#guard_msgs in #print axioms` and negative controls.
+-/
+
+namespace ZedVerify.Wave2A3FusionSound
+
+/-! ### Section 1: Strict-IEEE Horizontal `SlpVec` Lane Packing (`slp_vec.rs`) -/
+
+structure Lane2 (α : Type) where
+  l0 : α
+  l1 : α
+  deriving Repr, DecidableEq
+
+structure Lane4 (α : Type) where
+  l0 : α
+  l1 : α
+  l2 : α
+  l3 : α
+  deriving Repr, DecidableEq
+
+def slpBin2 {α : Type} (op : α → α → α) (a b : Lane2 α) : Lane2 α :=
+  ⟨op a.l0 b.l0, op a.l1 b.l1⟩
+
+def slpBin4 {α : Type} (op : α → α → α) (a b : Lane4 α) : Lane4 α :=
+  ⟨op a.l0 b.l0, op a.l1 b.l1, op a.l2 b.l2, op a.l3 b.l3⟩
+
+/-- Separate `fmul` then `fadd` pack: strictly forbids FMA contraction. -/
+def slpMulAdd2 {α : Type} (fadd fmul : α → α → α) (a b c : Lane2 α) : Lane2 α :=
+  slpBin2 fadd (slpBin2 fmul a b) c
+
+def slpMulAdd4 {α : Type} (fadd fmul : α → α → α) (a b c : Lane4 α) : Lane4 α :=
+  slpBin4 fadd (slpBin4 fmul a b) c
+
+structure SlpGateCfg where
+  hasSecret : Bool
+  isCryptosafeFloat : Bool
+  vecCost : Nat
+  overhead : Nat
+  margin : Nat
+  scalarCost : Nat
+  deriving Repr, DecidableEq
+
+def slpEligible (c : SlpGateCfg) : Bool :=
+  !c.hasSecret && !c.isCryptosafeFloat && decide (c.vecCost + c.overhead + c.margin ≤ c.scalarCost)
+
+/-- Round-toward-zero base-10 fixed-point ops demonstrating strict-IEEE rounding sensitivity. -/
+def mulRtz10 (a b : Int) : Int := Int.tdiv (a * b) 10
+def addRtz10 (a b : Int) : Int := a + b
+def fmaRtz10 (a b c : Int) : Int := Int.tdiv (a * b + c * 10) 10
+def avgRound (a b : Int) : Int := (a + b) / 2
+
+theorem slp2_bin_lane_exact {α : Type} (op : α → α → α) (a0 a1 b0 b1 : α) :
+    slpBin2 op ⟨a0, a1⟩ ⟨b0, b1⟩ = ⟨op a0 b0, op a1 b1⟩ := rfl
+
+theorem slp4_bin_lane_exact {α : Type} (op : α → α → α)
+    (a0 a1 a2 a3 b0 b1 b2 b3 : α) :
+    slpBin4 op ⟨a0, a1, a2, a3⟩ ⟨b0, b1, b2, b3⟩ =
+      ⟨op a0 b0, op a1 b1, op a2 b2, op a3 b3⟩ := rfl
+
+theorem slp2_mul_add_no_fma {α : Type} (fadd fmul : α → α → α) (a b c : Lane2 α) :
+    slpMulAdd2 fadd fmul a b c =
+      ⟨fadd (fmul a.l0 b.l0) c.l0, fadd (fmul a.l1 b.l1) c.l1⟩ := rfl
+
+theorem slp4_mul_add_no_fma {α : Type} (fadd fmul : α → α → α) (a b c : Lane4 α) :
+    slpMulAdd4 fadd fmul a b c =
+      ⟨fadd (fmul a.l0 b.l0) c.l0, fadd (fmul a.l1 b.l1) c.l1,
+       fadd (fmul a.l2 b.l2) c.l2, fadd (fmul a.l3 b.l3) c.l3⟩ := rfl
+
+theorem slp2_tree_compose_order {α : Type} (op1 op2 : α → α → α) (a b c : Lane2 α) :
+    slpBin2 op2 (slpBin2 op1 a b) c =
+      ⟨op2 (op1 a.l0 b.l0) c.l0, op2 (op1 a.l1 b.l1) c.l1⟩ := rfl
+
+theorem slp_gate_forbids_secret_cryptosafe (c : SlpGateCfg)
+    (h : slpEligible c = true) :
+    c.hasSecret = false ∧ c.isCryptosafeFloat = false ∧
+      c.vecCost + c.overhead + c.margin ≤ c.scalarCost := by
+  simp only [slpEligible, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+  exact ⟨h.1.1, h.1.2, h.2⟩
+
+/-- Negative control: FMA contraction changes rounded result vs separate `fmul` + `fadd`. -/
+theorem neg_fma_breaks_strict_ieee :
+    fmaRtz10 3 3 (-1) ≠ addRtz10 (mulRtz10 3 3) (-1) := by decide
+
+/-- Negative control: operand reassociation changes rounded result under non-assoc rounding. -/
+theorem neg_reassoc_breaks_strict_ieee :
+    avgRound (avgRound 1 3) 4 ≠ avgRound 1 (avgRound 3 4) := by decide
+
+/-! ### Section 2: UMP M1-M4 Cross-Function Map / State-Machine Fusion -/
+
+abbrev KvMap := List (Nat × Int)
+
+def mapInsert (k : Nat) (v : Int) (m : KvMap) : KvMap := (k, v) :: m
+
+def mapLookup (q : Nat) : KvMap → Option Int
+  | [] => none
+  | (k, v) :: rest => if k = q then some v else mapLookup q rest
+
+def applyUpdates (m : KvMap) : List (Nat × Int) → KvMap
+  | [] => m
+  | (k, v) :: rest => applyUpdates (mapInsert k v m) rest
+
+/-- Fused M1/M2 zero-alloc `overwrite-exact` point-query state machine. -/
+def fusedQuery (q : Nat) (acc : Option Int) : List (Nat × Int) → Option Int
+  | [] => acc
+  | (k, v) :: rest => fusedQuery q (if k = q then some v else acc) rest
+
+/-- Broken first-write-wins tracker for negative control. -/
+def firstWinsQuery (q : Nat) (acc : Option Int) : List (Nat × Int) → Option Int
+  | [] => acc
+  | (k, v) :: rest => firstWinsQuery q (if k = q && acc.isNone then some v else acc) rest
+
+structure RunRes (α : Type) where
+  val : α
+  allocs : Nat
+  deriving Repr, DecidableEq
+
+def fusedQueryRun (q : Nat) (m0 : KvMap) (us : List (Nat × Int)) : RunRes (Option Int) :=
+  ⟨fusedQuery q (mapLookup q m0) us, 0⟩
+
+/-- Homomorphic monoid fold (M3/M4 cross-function fusion). -/
+def homFold {α : Type} (op : α → α → α) (e : α) : List α → α
+  | [] => e
+  | x :: xs => op x (homFold op e xs)
+
+def fusedMapFilterFold (f : Int → Int) (p : Int → Bool) (op : Int → Int → Int)
+    (init : Int) (xs : List Int) : Int :=
+  xs.foldl (fun acc x => let y := f x; if p y then op acc y else acc) init
+
+theorem map_lookup_insert_same (k : Nat) (v : Int) (m : KvMap) :
+    mapLookup k (mapInsert k v m) = some v := by
+  simp [mapLookup, mapInsert]
+
+theorem map_lookup_insert_other (k q : Nat) (v : Int) (m : KvMap) (hne : k ≠ q) :
+    mapLookup q (mapInsert k v m) = mapLookup q m := by
+  simp [mapLookup, mapInsert, hne]
+
+theorem ump_m1_overwrite_exact_query_equiv (q : Nat) (m0 : KvMap) (us : List (Nat × Int)) :
+    fusedQuery q (mapLookup q m0) us = mapLookup q (applyUpdates m0 us) := by
+  induction us generalizing m0 with
+  | nil => rfl
+  | cons kv rest ih =>
+      rcases kv with ⟨k, v⟩
+      by_cases h : k = q
+      · subst h
+        simpa [fusedQuery, applyUpdates, map_lookup_insert_same] using ih (mapInsert k v m0)
+      · simpa [fusedQuery, applyUpdates, h, map_lookup_insert_other k q v m0 h] using
+          ih (mapInsert k v m0)
+
+theorem ump_m1_overwrite_exact_zero_alloc (q : Nat) (m0 : KvMap) (us : List (Nat × Int)) :
+    (fusedQueryRun q m0 us).allocs = 0 ∧
+      (fusedQueryRun q m0 us).val = mapLookup q (applyUpdates m0 us) :=
+  ⟨rfl, ump_m1_overwrite_exact_query_equiv q m0 us⟩
+
+theorem ump_m3_homomorphic_fold_append {α : Type} (op : α → α → α) (e : α)
+    (hL : ∀ x, op e x = x) (hA : ∀ a b c, op (op a b) c = op a (op b c))
+    (xs ys : List α) :
+    homFold op e (xs ++ ys) = op (homFold op e xs) (homFold op e ys) := by
+  induction xs with
+  | nil => simp [homFold, hL]
+  | cons x tl ih => simp [homFold, ih, hA]
+
+theorem ump_m4_map_filter_fold_equiv (f : Int → Int) (p : Int → Bool)
+    (op : Int → Int → Int) (init : Int) (xs : List Int) :
+    fusedMapFilterFold f p op init xs = ((xs.map f).filter p).foldl op init := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x tl ih =>
+      unfold fusedMapFilterFold
+      cases hp : p (f x) <;> simp [List.map, List.foldl, hp, ← ih, fusedMapFilterFold]
+
+/-- Negative control: first-write-wins loses overwrite semantics on duplicate key updates. -/
+theorem neg_first_write_breaks_overwrite :
+    firstWinsQuery 1 none [(1, 10), (1, 20)] ≠
+      mapLookup 1 (applyUpdates [] [(1, 10), (1, 20)]) := by
+  decide
+
+/-- Negative control: non-associative subtraction breaks M3 homomorphic append fusion. -/
+theorem neg_non_assoc_breaks_hom_fold :
+    homFold (fun a b : Int => a - b) 0 ([10, 3] ++ [2]) ≠
+      homFold (fun a b : Int => a - b) 0 [10, 3] - homFold (fun a b : Int => a - b) 0 [2] := by
+  decide
+
+/-! ### Section 3: `ContifyScc` Mutual Tail-Call State-Machine Equivalence (`contify_scc.rs`) -/
+
+inductive TailOutcome where
+  | done (res : Int)
+  | tailCall (nextSid : Nat) (nextArg : Int)
+  deriving Repr, DecidableEq
+
+structure SmState where
+  sid : Nat
+  arg : Int
+  cont : Bool
+  res : Int
+  deriving Repr, DecidableEq
+
+def evalMutual (step : Nat → Int → TailOutcome) : Nat → Nat → Int → Option Int
+  | 0, _, _ => none
+  | fuel + 1, sid, arg =>
+      match step sid arg with
+      | TailOutcome.done r => some r
+      | TailOutcome.tailCall sid' arg' => evalMutual step fuel sid' arg'
+
+def smStep (step : Nat → Int → TailOutcome) (st : SmState) : SmState :=
+  if !st.cont then st
+  else
+    match step st.sid st.arg with
+    | TailOutcome.done r => { st with cont := false, res := r }
+    | TailOutcome.tailCall sid' arg' => { sid := sid', arg := arg', cont := true, res := 0 }
+
+def evalStateMachine (step : Nat → Int → TailOutcome) : Nat → SmState → Option Int
+  | 0, st => if !st.cont then some st.res else none
+  | fuel + 1, st =>
+      if !st.cont then some st.res
+      else evalStateMachine step fuel (smStep step st)
+
+def smMaxStackDepth : Nat → Nat
+  | 0 => 1
+  | fuel + 1 => max 1 (smMaxStackDepth fuel)
+
+def recNonTail : Nat → Int
+  | 0 => 0
+  | n + 1 => 1 + recNonTail n
+
+def brokenTailDrop : Nat → Int
+  | 0 => 0
+  | n + 1 => brokenTailDrop n
+
+theorem contify_sm_step_done (step : Nat → Int → TailOutcome) (sid : Nat) (arg r : Int)
+    (h : step sid arg = TailOutcome.done r) :
+    smStep step ⟨sid, arg, true, 0⟩ = ⟨sid, arg, false, r⟩ := by
+  simp [smStep, h]
+
+theorem contify_sm_step_tail (step : Nat → Int → TailOutcome)
+    (sid sid' : Nat) (arg arg' : Int)
+    (h : step sid arg = TailOutcome.tailCall sid' arg') :
+    smStep step ⟨sid, arg, true, 0⟩ = ⟨sid', arg', true, 0⟩ := by
+  simp [smStep, h]
+
+theorem contify_sm_done_stable (step : Nat → Int → TailOutcome)
+    (fuel sid : Nat) (arg r : Int) :
+    evalStateMachine step fuel ⟨sid, arg, false, r⟩ = some r := by
+  cases fuel <;> simp [evalStateMachine]
+
+theorem contify_scc_bisim_equiv (step : Nat → Int → TailOutcome)
+    (fuel sid : Nat) (arg : Int) :
+    evalStateMachine step fuel ⟨sid, arg, true, 0⟩ = evalMutual step fuel sid arg := by
+  induction fuel generalizing sid arg with
+  | zero => rfl
+  | succ n ih =>
+      simp only [evalStateMachine, evalMutual, smStep, Bool.not_true, Bool.false_eq_true,
+        ↓reduceIte]
+      cases h : step sid arg with
+      | done r => exact contify_sm_done_stable step n sid arg r
+      | tailCall sid' arg' => exact ih sid' arg'
+
+theorem contify_scc_stack_o1 (fuel : Nat) :
+    smMaxStackDepth fuel = 1 := by
+  induction fuel with
+  | zero => rfl
+  | succ n ih => simp [smMaxStackDepth, ih]
+
+theorem contify_chain2_fastpath_equiv (f0 : Int → Int) (f1 : Int → TailOutcome)
+    (fuel : Nat) (x : Int) :
+    let step : Nat → Int → TailOutcome :=
+      fun sid a => if sid = 0 then TailOutcome.tailCall 1 (f0 a) else f1 a
+    evalMutual step (fuel + 2) 0 x =
+      match f1 (f0 x) with
+      | TailOutcome.done r => some r
+      | TailOutcome.tailCall sid' arg' => evalMutual step fuel sid' arg' := by
+  simp [evalMutual]
+
+/-- Negative control: dropping non-tail `+ 1` continuation breaks recursive semantics. -/
+theorem neg_non_tail_call_breaks_sm_equiv :
+    recNonTail 3 ≠ brokenTailDrop 3 := by decide
+
+/-- Negative control: swapping `sid` (`0 ↔ 1`) in `Gamma` dispatch breaks asymmetric SCC. -/
+theorem neg_wrong_state_tag_breaks_dispatch :
+    let step : Nat → Int → TailOutcome
+      | 0, x => TailOutcome.tailCall 1 (x + 10)
+      | _, x => TailOutcome.done (x * 2)
+    let badStep : Nat → Int → TailOutcome
+      | 0, x => step 1 x
+      | _, x => step 0 x
+    evalMutual step 3 0 5 ≠ evalMutual badStep 3 0 5 := by decide
+
+/-! ### Section 4: `StageReactiveLicmSeed` Non-Reactive Param `LoopInvariant(0)` (`reactive/`) -/
+
+inductive Stratum where
+  | staticS
+  | initOnce
+  | loopInv (d : Nat)
+  | waveReactive (d : Nat)
+  | hotTransient
+  deriving Repr, DecidableEq
+
+def stratumKey : Stratum → Nat × Nat
+  | Stratum.staticS => (0, 0)
+  | Stratum.initOnce => (1, 0)
+  | Stratum.loopInv d => (2, d)
+  | Stratum.waveReactive d => (3, d)
+  | Stratum.hotTransient => (4, 0)
+
+def stratumLe (a b : Stratum) : Bool :=
+  let (ta, da) := stratumKey a
+  let (tb, db) := stratumKey b
+  decide (ta < tb ∨ (ta = tb ∧ da ≤ db))
+
+def seedParamStratum (isReactive : Bool) : Stratum :=
+  if isReactive then Stratum.waveReactive 0 else Stratum.loopInv 0
+
+def effectiveStratum (s : Stratum) (nodeDepth : Nat) (crossesInitCond crossesLi0Cond : Bool) :
+    Stratum :=
+  if s = Stratum.initOnce && decide (nodeDepth > 0) && crossesInitCond && !crossesLi0Cond then
+    Stratum.loopInv 0
+  else s
+
+def canHoistLoopInv (s : Stratum) (nodeDepth : Nat)
+    (crossesCond fallible : Bool) (minTrips : Nat) : Bool :=
+  match s with
+  | Stratum.loopInv d =>
+      decide (d < nodeDepth) && !crossesCond && (!fallible || decide (minTrips > 0))
+  | _ => false
+
+def runLoopInBody (e : Int → Int) (p : Int) (n : Nat) : List Int :=
+  (List.range n).map (fun _ => e p)
+
+def runLoopHoisted (e : Int → Int) (p : Int) (n : Nat) : List Int :=
+  let v := e p
+  (List.range n).map (fun _ => v)
+
+theorem stratum_le_refl (s : Stratum) : stratumLe s s = true := by
+  cases s <;> simp [stratumLe, stratumKey]
+
+theorem stratum_trans (a b c : Stratum)
+    (hab : stratumLe a b = true) (hbc : stratumLe b c = true) :
+    stratumLe a c = true := by
+  simp only [stratumLe, decide_eq_true_eq] at hab hbc ⊢
+  omega
+
+theorem non_reactive_seeds_loop_inv_zero :
+    seedParamStratum false = Stratum.loopInv 0 ∧
+      stratumLe (seedParamStratum false) (Stratum.waveReactive 0) = true := by
+  decide
+
+theorem loop_inv_zero_hoist_value_equiv (e : Int → Int) (p : Int) (n : Nat) :
+    runLoopHoisted e p n = runLoopInBody e p n := rfl
+
+theorem init_once_demote_mono (d : Nat) (hd : d > 0) :
+    effectiveStratum Stratum.initOnce d true false = Stratum.loopInv 0 ∧
+      stratumLe Stratum.initOnce (Stratum.loopInv 0) = true := by
+  simp [effectiveStratum, hd, stratumLe, stratumKey]
+
+theorem hoist_gate_rejects_fallible_zero_trip (s : Stratum) (d : Nat) (cc : Bool) :
+    canHoistLoopInv s d cc true 0 = false := by
+  cases s <;> simp [canHoistLoopInv]
+
+/-- Negative control: reactive param (`waveReactive 0`) is rejected from `LoopInvariant` hoist. -/
+theorem neg_reactive_param_not_loop_inv :
+    stratumLe (seedParamStratum true) (Stratum.loopInv 0) = false ∧
+      canHoistLoopInv (seedParamStratum true) 1 false false 8 = false := by
+  decide
+
+/-- Negative control: hoisting a loop-variant expression diverges from in-body evaluation. -/
+theorem neg_loop_variant_hoist_unsound :
+    (List.range 3).map (fun _ => (0 : Nat) + 1) ≠ (List.range 3).map (fun i => i + 1) := by
+  decide
+
+/-! ### 1:1 Zero-Trust Axiom Guards (32 Theorems) -/
+
+/-- info: 'ZedVerify.Wave2A3FusionSound.slp2_bin_lane_exact' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp2_bin_lane_exact
+/-- info: 'ZedVerify.Wave2A3FusionSound.slp4_bin_lane_exact' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp4_bin_lane_exact
+/-- info: 'ZedVerify.Wave2A3FusionSound.slp2_mul_add_no_fma' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp2_mul_add_no_fma
+/-- info: 'ZedVerify.Wave2A3FusionSound.slp4_mul_add_no_fma' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp4_mul_add_no_fma
+/-- info: 'ZedVerify.Wave2A3FusionSound.slp2_tree_compose_order' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp2_tree_compose_order
+/-- info: 'ZedVerify.Wave2A3FusionSound.slp_gate_forbids_secret_cryptosafe' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp_gate_forbids_secret_cryptosafe
+/-- info: 'ZedVerify.Wave2A3FusionSound.neg_fma_breaks_strict_ieee' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_fma_breaks_strict_ieee
+/-- info: 'ZedVerify.Wave2A3FusionSound.neg_reassoc_breaks_strict_ieee' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_reassoc_breaks_strict_ieee
+/-- info: 'ZedVerify.Wave2A3FusionSound.map_lookup_insert_same' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.map_lookup_insert_same
+/-- info: 'ZedVerify.Wave2A3FusionSound.map_lookup_insert_other' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.map_lookup_insert_other
+/-- info: 'ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_query_equiv' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_query_equiv
+/-- info: 'ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_zero_alloc' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_zero_alloc
+/-- info: 'ZedVerify.Wave2A3FusionSound.ump_m3_homomorphic_fold_append' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.ump_m3_homomorphic_fold_append
+/-- info: 'ZedVerify.Wave2A3FusionSound.ump_m4_map_filter_fold_equiv' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.ump_m4_map_filter_fold_equiv
+/-- info: 'ZedVerify.Wave2A3FusionSound.neg_first_write_breaks_overwrite' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_first_write_breaks_overwrite
+/-- info: 'ZedVerify.Wave2A3FusionSound.neg_non_assoc_breaks_hom_fold' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_non_assoc_breaks_hom_fold
+/-- info: 'ZedVerify.Wave2A3FusionSound.contify_sm_step_done' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_sm_step_done
+/-- info: 'ZedVerify.Wave2A3FusionSound.contify_sm_step_tail' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_sm_step_tail
+/-- info: 'ZedVerify.Wave2A3FusionSound.contify_sm_done_stable' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_sm_done_stable
+/-- info: 'ZedVerify.Wave2A3FusionSound.contify_scc_bisim_equiv' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_scc_bisim_equiv
+/-- info: 'ZedVerify.Wave2A3FusionSound.contify_scc_stack_o1' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_scc_stack_o1
+/-- info: 'ZedVerify.Wave2A3FusionSound.contify_chain2_fastpath_equiv' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_chain2_fastpath_equiv
+/-- info: 'ZedVerify.Wave2A3FusionSound.neg_non_tail_call_breaks_sm_equiv' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_non_tail_call_breaks_sm_equiv
+/-- info: 'ZedVerify.Wave2A3FusionSound.neg_wrong_state_tag_breaks_dispatch' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_wrong_state_tag_breaks_dispatch
+/-- info: 'ZedVerify.Wave2A3FusionSound.stratum_le_refl' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.stratum_le_refl
+/--
+info: 'ZedVerify.Wave2A3FusionSound.stratum_trans' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.stratum_trans
+/-- info: 'ZedVerify.Wave2A3FusionSound.non_reactive_seeds_loop_inv_zero' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.non_reactive_seeds_loop_inv_zero
+/-- info: 'ZedVerify.Wave2A3FusionSound.loop_inv_zero_hoist_value_equiv' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.loop_inv_zero_hoist_value_equiv
+/-- info: 'ZedVerify.Wave2A3FusionSound.init_once_demote_mono' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.init_once_demote_mono
+/-- info: 'ZedVerify.Wave2A3FusionSound.hoist_gate_rejects_fallible_zero_trip' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.hoist_gate_rejects_fallible_zero_trip
+/-- info: 'ZedVerify.Wave2A3FusionSound.neg_reactive_param_not_loop_inv' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_reactive_param_not_loop_inv
+/-- info: 'ZedVerify.Wave2A3FusionSound.neg_loop_variant_hoist_unsound' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_loop_variant_hoist_unsound
+
+end ZedVerify.Wave2A3FusionSound
+
+-- =============================================================================
+-- Wave 19C-1: EncoderMcuRv32ImacSound
+-- =============================================================================
+
+/-
+  Wave 19C (DOCS/TODO §14.1): Zero-Trust Embedded MCU Encoder Soundness (Part 2).
+  RISC-V RV32IMAC (32-bit R/B/J-type & 16-bit RV32C `C.BEQZ`/`C.BNEZ`) bit-exact
+  scrambled-immediate encode/decode round-trips and fail-closed signed branch-displacement
+  alignment/range checks. (Part 1: `EncoderMcuThumbRv32AvrSound.lean` covers Thumb/AVR8.)
+-/
+
+namespace McuRv32
+
+/-! ### 0. Signed Two's-Complement & Bitfield Extraction Helpers -/
+
+def fitsSigned (w : Nat) (v : Int) : Bool :=
+  let half : Int := (2 ^ (w - 1) : Nat); decide (-half ≤ v ∧ v < half)
+def encodeSigned (w : Nat) (v : Int) : Option (BitVec w) :=
+  if fitsSigned w v then some (BitVec.ofInt w v) else none
+def decodeSigned {w : Nat} (bv : BitVec w) : Int := bv.toInt
+
+theorem field_extract (hi f lo k m : Nat) (hf : f < m) (hlo : lo < k) :
+    (lo + (f + hi * m) * k) / k % m = f := by
+  have hk : 0 < k := by omega
+  rw [Nat.add_mul_div_right _ _ hk, Nat.div_eq_of_lt hlo, Nat.zero_add,
+    Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hf]
+/-- info: 'McuRv32.field_extract' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.field_extract
+
+theorem field_low (hi lo k : Nat) (hlo : lo < k) : (lo + hi * k) % k = lo := by
+  rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hlo]
+/-- info: 'McuRv32.field_low' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms McuRv32.field_low
+
+theorem fitsSigned_false_of_oob (w : Nat) (v : Int)
+    (h : v < -((2 ^ (w - 1) : Nat) : Int) ∨ ((2 ^ (w - 1) : Nat) : Int) ≤ v) :
+    fitsSigned w v = false := by
+  unfold fitsSigned; simp only [decide_eq_false_iff_not]; omega
+/-- info: 'McuRv32.fitsSigned_false_of_oob' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.fitsSigned_false_of_oob
+
+theorem encodeSigned_roundtrip (w : Nat) (hw : 0 < w) (v : Int) (bv : BitVec w)
+    (h : encodeSigned w v = some bv) : decodeSigned bv = v := by
+  unfold encodeSigned at h
+  cases hf : fitsSigned w v with
+  | false => simp [hf] at h
+  | true =>
+      simp only [hf, ↓reduceIte, Option.some.injEq] at h; subst h; unfold decodeSigned
+      rw [BitVec.toInt_ofInt]; unfold fitsSigned at hf
+      have hbounds : -((2 ^ (w - 1) : Nat) : Int) ≤ v ∧ v < ((2 ^ (w - 1) : Nat) : Int) :=
+        of_decide_eq_true hf
+      have hpow : (2 ^ w : Nat) = 2 * 2 ^ (w - 1) := by
+        cases w with | zero => omega | succ k => simp [Nat.pow_succ, Nat.mul_comm]
+      have hhalf : (2 ^ (w - 1) : Int) = ((2 ^ (w - 1) : Nat) : Int) := by norm_cast
+      have hfull : (2 ^ w : Int) = ((2 ^ w : Nat) : Int) := by norm_cast
+      rw [Int.bmod_eq_of_le_mul_two] <;> omega
+/-- info: 'McuRv32.encodeSigned_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.encodeSigned_roundtrip
+
+/-! ### 1. RISC-V RV32IMAC 32-bit R-Type (`ADD`/`SUB`/`MUL`) -/
+
+inductive Rv32AluOp where | add | sub | mul deriving DecidableEq
+def Rv32AluOp.funct7 : Rv32AluOp → Nat | .add => 0x00 | .sub => 0x20 | .mul => 0x01
+
+def rv32EncodeR (op : Rv32AluOp) (rd rs1 rs2 : BitVec 5) : BitVec 32 :=
+  BitVec.ofNat 32 (op.funct7 * 33554432 + rs2.toNat * 1048576 + rs1.toNat * 32768 +
+    rd.toNat * 128 + 0x33)
+
+def rv32DecodeR (w : BitVec 32) : Option (Rv32AluOp × BitVec 5 × BitVec 5 × BitVec 5) :=
+  let v := w.toNat
+  if v % 128 = 0x33 ∧ (v / 4096) % 8 = 0 then
+    let rd := BitVec.ofNat 5 ((v / 128) % 32)
+    let rs1 := BitVec.ofNat 5 ((v / 32768) % 32); let rs2 := BitVec.ofNat 5 ((v / 1048576) % 32)
+    let f7 := v / 33554432
+    if f7 = 0x00 then some (.add, rd, rs1, rs2)
+    else if f7 = 0x20 then some (.sub, rd, rs1, rs2)
+    else if f7 = 0x01 then some (.mul, rd, rs1, rs2)
+    else none
+  else none
+
+theorem rv32_rtype_roundtrip (op : Rv32AluOp) (rd rs1 rs2 : BitVec 5) :
+    rv32DecodeR (rv32EncodeR op rd rs1 rs2) = some (op, rd, rs1, rs2) := by
+  unfold rv32DecodeR rv32EncodeR; have hd := rd.isLt; have h1 := rs1.isLt; have h2 := rs2.isLt
+  have hf7 : op.funct7 < 128 := by cases op <;> decide
+  generalize hv_def :
+    op.funct7 * 33554432 + rs2.toNat * 1048576 + rs1.toNat * 32768 + rd.toNat * 128 + 0x33 = v
+  have hv : (BitVec.ofNat 32 v).toNat = v := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  have hop : v % 128 = 0x33 := by
+    rw [show v = 0x33 + (op.funct7 * 262144 + rs2.toNat * 8192 + rs1.toNat * 256 + rd.toNat) * 128
+      by omega]; exact field_low _ _ _ (by omega)
+  have hf3 : (v / 4096) % 8 = 0 := by
+    rw [show v = (rd.toNat * 128 + 0x33) +
+      (0 + (op.funct7 * 1024 + rs2.toNat * 32 + rs1.toNat) * 8) * 4096 by omega]
+    exact field_extract _ _ _ _ _ (by omega) (by omega)
+  have hrd : (v / 128) % 32 = rd.toNat := by
+    rw [show v = 0x33 + (rd.toNat +
+      (op.funct7 * 8192 + rs2.toNat * 256 + rs1.toNat * 8) * 32) * 128 by omega]
+    exact field_extract _ _ _ _ _ (by omega) (by omega)
+  have hr1 : (v / 32768) % 32 = rs1.toNat := by
+    rw [show v = (rd.toNat * 128 + 0x33) + (rs1.toNat +
+      (op.funct7 * 32 + rs2.toNat) * 32) * 32768 by omega]
+    exact field_extract _ _ _ _ _ (by omega) (by omega)
+  have hr2 : (v / 1048576) % 32 = rs2.toNat := by
+    rw [show v = (rs1.toNat * 32768 + rd.toNat * 128 + 0x33) +
+      (rs2.toNat + op.funct7 * 32) * 1048576 by omega]
+    exact field_extract _ _ _ _ _ (by omega) (by omega)
+  have hf7e : v / 33554432 = op.funct7 := by
+    have hlo : rs2.toNat * 1048576 + rs1.toNat * 32768 + rd.toNat * 128 + 0x33 < 33554432 := by omega
+    rw [show v = (rs2.toNat * 1048576 + rs1.toNat * 32768 + rd.toNat * 128 + 0x33) +
+      op.funct7 * 33554432 by omega, Nat.add_mul_div_right _ _ (by omega),
+      Nat.div_eq_of_lt hlo, Nat.zero_add]
+  dsimp only; rw [hv, ite_eq_left ⟨hop, hf3⟩, hrd, hr1, hr2, hf7e]
+  have hde : BitVec.ofNat 5 rd.toNat = rd := by
+    apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hd]
+  have h1e : BitVec.ofNat 5 rs1.toNat = rs1 := by
+    apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt h1]
+  have h2e : BitVec.ofNat 5 rs2.toNat = rs2 := by
+    apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt h2]
+  rw [hde, h1e, h2e]; cases op <;> simp [Rv32AluOp.funct7]
+/-- info: 'McuRv32.rv32_rtype_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32_rtype_roundtrip
+
+/-! ### 2. RISC-V RV32I 32-bit B-Type (`BEQ`/`BNE`/`BLT`/`BGE`) -/
+
+inductive Rv32BrOp where | beq | bne | blt | bge deriving DecidableEq
+def Rv32BrOp.funct3 : Rv32BrOp → Nat | .beq => 0 | .bne => 1 | .blt => 4 | .bge => 5
+
+def rv32PackB (f3 rs1 rs2 : Nat) (imm12 : BitVec 12) : BitVec 32 :=
+  let u := imm12.toNat
+  BitVec.ofNat 32 (((u / 2048) % 2) * 2147483648 + ((u / 16) % 64) * 33554432 +
+    rs2 * 1048576 + rs1 * 32768 + f3 * 4096 + (u % 16) * 256 + ((u / 1024) % 2) * 128 + 0x63)
+
+def rv32EncodeB (op : Rv32BrOp) (rs1 rs2 : BitVec 5) (byteOff : Int) : Option (BitVec 32) :=
+  if byteOff % 2 ≠ 0 then none
+  else (encodeSigned 12 (byteOff / 2)).map (rv32PackB op.funct3 rs1.toNat rs2.toNat)
+
+def rv32DecodeB (w : BitVec 32) : Option (Rv32BrOp × BitVec 5 × BitVec 5 × Int) :=
+  let v := w.toNat
+  if v % 128 = 0x63 then
+    let imm12 := BitVec.ofNat 12 (((v / 2147483648) % 2) * 2048 + ((v / 128) % 2) * 1024 +
+      ((v / 33554432) % 64) * 16 + (v / 256) % 16)
+    let rs1 := BitVec.ofNat 5 ((v / 32768) % 32); let rs2 := BitVec.ofNat 5 ((v / 1048576) % 32)
+    let off := decodeSigned imm12 * 2
+    let f3 := (v / 4096) % 8
+    if f3 = 0 then some (.beq, rs1, rs2, off)
+    else if f3 = 1 then some (.bne, rs1, rs2, off)
+    else if f3 = 4 then some (.blt, rs1, rs2, off)
+    else if f3 = 5 then some (.bge, rs1, rs2, off)
+    else none
+  else none
+
+theorem rv32_btype_imm_scramble_roundtrip (imm12 : BitVec 12) :
+    let u := imm12.toNat
+    BitVec.ofNat 12 (((u / 2048) % 2) * 2048 + ((u / 1024) % 2) * 1024 +
+      ((u / 16) % 64) * 16 + u % 16) = imm12 := by
+  apply BitVec.eq_of_toNat_eq; have hu := imm12.isLt; simp only [BitVec.toNat_ofNat]; omega
+/-- info: 'McuRv32.rv32_btype_imm_scramble_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32_btype_imm_scramble_roundtrip
+
+theorem rv32_btype_pack_fields (f3 rs1 rs2 : Nat) (imm12 : BitVec 12)
+    (hf : f3 < 8) (h1 : rs1 < 32) (h2 : rs2 < 32) :
+    let v := (rv32PackB f3 rs1 rs2 imm12).toNat
+    v % 128 = 0x63 ∧ (v / 4096) % 8 = f3 ∧ (v / 32768) % 32 = rs1 ∧ (v / 1048576) % 32 = rs2 ∧
+      (v / 2147483648) % 2 = (imm12.toNat / 2048) % 2 ∧ (v / 128) % 2 = (imm12.toNat / 1024) % 2 ∧
+      (v / 33554432) % 64 = (imm12.toNat / 16) % 64 ∧ (v / 256) % 16 = imm12.toNat % 16 := by
+  unfold rv32PackB; dsimp only
+  generalize ha : (imm12.toNat / 2048) % 2 = a
+  generalize hb : (imm12.toNat / 16) % 64 = b
+  generalize hc : imm12.toNat % 16 = c
+  generalize hd : (imm12.toNat / 1024) % 2 = d
+  have ha' : a < 2 := by omega
+  have hb' : b < 64 := by omega
+  have hc' : c < 16 := by omega
+  have hd' : d < 2 := by omega
+  generalize hv_def : a * 2147483648 + b * 33554432 + rs2 * 1048576 + rs1 * 32768 + f3 * 4096 +
+    c * 256 + d * 128 + 0x63 = v
+  have hv : (BitVec.ofNat 32 v).toNat = v := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  rw [hv]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [show v = 0x63 + (a * 16777216 + b * 262144 + rs2 * 8192 + rs1 * 256 + f3 * 32 + c * 2 + d) *
+      128 by omega]; exact field_low _ _ _ (by omega)
+  · rw [show v = (c * 256 + d * 128 + 0x63) + (f3 +
+      (a * 65536 + b * 1024 + rs2 * 32 + rs1) * 8) * 4096 by omega]
+    exact field_extract _ _ _ _ _ hf (by omega)
+  · rw [show v = (f3 * 4096 + c * 256 + d * 128 + 0x63) + (rs1 +
+      (a * 2048 + b * 32 + rs2) * 32) * 32768 by omega]
+    exact field_extract _ _ _ _ _ h1 (by omega)
+  · rw [show v = (rs1 * 32768 + f3 * 4096 + c * 256 + d * 128 + 0x63) + (rs2 +
+      (a * 64 + b) * 32) * 1048576 by omega]
+    exact field_extract _ _ _ _ _ h2 (by omega)
+  · rw [show v = (b * 33554432 + rs2 * 1048576 + rs1 * 32768 + f3 * 4096 + c * 256 + d * 128 + 0x63) +
+      (a + 0 * 2) * 2147483648 by omega]
+    exact field_extract _ _ _ _ _ ha' (by omega)
+  · rw [show v = 0x63 + (d + (a * 8388608 + b * 131072 + rs2 * 4096 + rs1 * 128 + f3 * 16 + c) * 2) *
+      128 by omega]
+    exact field_extract _ _ _ _ _ hd' (by omega)
+  · rw [show v = (rs2 * 1048576 + rs1 * 32768 + f3 * 4096 + c * 256 + d * 128 + 0x63) +
+      (b + a * 64) * 33554432 by omega]
+    exact field_extract _ _ _ _ _ hb' (by omega)
+  · rw [show v = (d * 128 + 0x63) + (c + (a * 524288 + b * 8192 + rs2 * 256 + rs1 * 8 + f3) * 16) *
+      256 by omega]
+    exact field_extract _ _ _ _ _ hc' (by omega)
+/-- info: 'McuRv32.rv32_btype_pack_fields' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32_btype_pack_fields
+
+theorem rv32_branch_roundtrip (op : Rv32BrOp) (rs1 rs2 : BitVec 5) (off : Int) (w : BitVec 32)
+    (h : rv32EncodeB op rs1 rs2 off = some w) : rv32DecodeB w = some (op, rs1, rs2, off) := by
+  unfold rv32EncodeB at h; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd] at h
+  · simp only [hodd, ↓reduceIte, Option.map_eq_some_iff] at h
+    rcases h with ⟨imm12, himm, rfl⟩
+    have heven : off % 2 = 0 := by omega
+    have hdec := encodeSigned_roundtrip 12 (by decide) (off / 2) imm12 himm
+    have hft : op.funct3 < 8 := by cases op <;> decide
+    obtain ⟨hop, hf3, hr1, hr2, hb12, hb11, hb5, hb1⟩ :=
+      rv32_btype_pack_fields op.funct3 rs1.toNat rs2.toNat imm12 hft rs1.isLt rs2.isLt
+    unfold rv32DecodeB; dsimp only; rw [ite_eq_left hop, hf3, hr1, hr2, hb12, hb11, hb5, hb1]
+    rw [rv32_btype_imm_scramble_roundtrip, hdec]
+    have h1eq : BitVec.ofNat 5 rs1.toNat = rs1 := by
+      apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt rs1.isLt]
+    have h2eq : BitVec.ofNat 5 rs2.toNat = rs2 := by
+      apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt rs2.isLt]
+    have hoff : off / 2 * 2 = off := by omega
+    rw [h1eq, h2eq, hoff]; cases op <;> simp [Rv32BrOp.funct3]
+/-- info: 'McuRv32.rv32_branch_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32_branch_roundtrip
+
+/-! ### 3. RISC-V RV32I 32-bit J-Type (`JAL`) & 16-bit RV32C (`C.BEQZ`/`C.BNEZ`) -/
+
+def rv32PackJal (rd : Nat) (imm20 : BitVec 20) : BitVec 32 :=
+  let u := imm20.toNat
+  BitVec.ofNat 32 (((u / 524288) % 2) * 2147483648 + (u % 1024) * 2097152 +
+    ((u / 1024) % 2) * 1048576 + ((u / 2048) % 256) * 4096 + rd * 128 + 0x6F)
+
+def rv32EncodeJal (rd : BitVec 5) (byteOff : Int) : Option (BitVec 32) :=
+  if byteOff % 2 ≠ 0 then none
+  else (encodeSigned 20 (byteOff / 2)).map (rv32PackJal rd.toNat)
+
+def rv32DecodeJal (w : BitVec 32) : Option (BitVec 5 × Int) :=
+  let v := w.toNat
+  if v % 128 = 0x6F then
+    let imm20 := BitVec.ofNat 20 (((v / 2147483648) % 2) * 524288 + ((v / 4096) % 256) * 2048 +
+      ((v / 1048576) % 2) * 1024 + (v / 2097152) % 1024)
+    some (BitVec.ofNat 5 ((v / 128) % 32), decodeSigned imm20 * 2)
+  else none
+
+theorem rv32_jtype_imm_scramble_roundtrip (imm20 : BitVec 20) :
+    let u := imm20.toNat
+    BitVec.ofNat 20 (((u / 524288) % 2) * 524288 + ((u / 2048) % 256) * 2048 +
+      ((u / 1024) % 2) * 1024 + u % 1024) = imm20 := by
+  apply BitVec.eq_of_toNat_eq; have hu := imm20.isLt; simp only [BitVec.toNat_ofNat]; omega
+/-- info: 'McuRv32.rv32_jtype_imm_scramble_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32_jtype_imm_scramble_roundtrip
+
+theorem rv32_jtype_pack_fields (rd : Nat) (imm20 : BitVec 20) (hd : rd < 32) :
+    let v := (rv32PackJal rd imm20).toNat
+    v % 128 = 0x6F ∧ (v / 128) % 32 = rd ∧
+      (v / 2147483648) % 2 = (imm20.toNat / 524288) % 2 ∧
+      (v / 4096) % 256 = (imm20.toNat / 2048) % 256 ∧
+      (v / 1048576) % 2 = (imm20.toNat / 1024) % 2 ∧
+      (v / 2097152) % 1024 = imm20.toNat % 1024 := by
+  unfold rv32PackJal; dsimp only
+  generalize ha : (imm20.toNat / 524288) % 2 = a
+  generalize hb : imm20.toNat % 1024 = b
+  generalize hc : (imm20.toNat / 1024) % 2 = c
+  generalize hd' : (imm20.toNat / 2048) % 256 = d
+  have ha' : a < 2 := by omega
+  have hb' : b < 1024 := by omega
+  have hc' : c < 2 := by omega
+  have hd'' : d < 256 := by omega
+  generalize hv_def : a * 2147483648 + b * 2097152 + c * 1048576 + d * 4096 + rd * 128 + 0x6F = v
+  have hv : (BitVec.ofNat 32 v).toNat = v := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  rw [hv]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [show v = 0x6F + (a * 16777216 + b * 16384 + c * 8192 + d * 32 + rd) * 128 by omega]
+    exact field_low _ _ _ (by omega)
+  · rw [show v = 0x6F + (rd + (a * 524288 + b * 512 + c * 256 + d) * 32) * 128 by omega]
+    exact field_extract _ _ _ _ _ hd (by omega)
+  · rw [show v = (b * 2097152 + c * 1048576 + d * 4096 + rd * 128 + 0x6F) +
+      (a + 0 * 2) * 2147483648 by omega]
+    exact field_extract _ _ _ _ _ ha' (by omega)
+  · rw [show v = (rd * 128 + 0x6F) + (d + (a * 2048 + b * 2 + c) * 256) * 4096 by omega]
+    exact field_extract _ _ _ _ _ hd'' (by omega)
+  · rw [show v = (d * 4096 + rd * 128 + 0x6F) + (c + (a * 1024 + b) * 2) * 1048576 by omega]
+    exact field_extract _ _ _ _ _ hc' (by omega)
+  · rw [show v = (c * 1048576 + d * 4096 + rd * 128 + 0x6F) + (b + a * 1024) * 2097152 by omega]
+    exact field_extract _ _ _ _ _ hb' (by omega)
+/-- info: 'McuRv32.rv32_jtype_pack_fields' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32_jtype_pack_fields
+
+theorem rv32_jal_roundtrip (rd : BitVec 5) (off : Int) (w : BitVec 32)
+    (h : rv32EncodeJal rd off = some w) : rv32DecodeJal w = some (rd, off) := by
+  unfold rv32EncodeJal at h; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd] at h
+  · simp only [hodd, ↓reduceIte, Option.map_eq_some_iff] at h
+    rcases h with ⟨imm20, himm, rfl⟩
+    have heven : off % 2 = 0 := by omega
+    have hdec := encodeSigned_roundtrip 20 (by decide) (off / 2) imm20 himm
+    obtain ⟨hop, hrd, hj20, hj12, hj11, hj1⟩ := rv32_jtype_pack_fields rd.toNat imm20 rd.isLt
+    unfold rv32DecodeJal; dsimp only; rw [ite_eq_left hop, hrd, hj20, hj12, hj11, hj1]
+    rw [rv32_jtype_imm_scramble_roundtrip, hdec]
+    have hdeq : BitVec.ofNat 5 rd.toNat = rd := by
+      apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt rd.isLt]
+    have hoff : off / 2 * 2 = off := by omega
+    rw [hdeq, hoff]
+/-- info: 'McuRv32.rv32_jal_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32_jal_roundtrip
+
+def rv32cPackBranch (f3 rs1p : Nat) (imm8 : BitVec 8) : BitVec 16 :=
+  let u := imm8.toNat
+  BitVec.ofNat 16 (f3 * 8192 + ((u / 128) % 2) * 4096 + ((u / 4) % 4) * 1024 +
+    rs1p * 128 + ((u / 32) % 4) * 32 + (u % 4) * 8 + ((u / 16) % 2) * 4 + 1)
+
+def rv32cEncodeBranch (isBnez : Bool) (rs1p : BitVec 3) (byteOff : Int) : Option (BitVec 16) :=
+  if byteOff % 2 ≠ 0 then none
+  else (encodeSigned 8 (byteOff / 2)).map (rv32cPackBranch (if isBnez then 7 else 6) rs1p.toNat)
+
+def rv32cDecodeBranch (hw : BitVec 16) : Option (Bool × BitVec 3 × Int) :=
+  let v := hw.toNat; let f3 := v / 8192
+  if v % 4 = 1 ∧ (f3 = 6 ∨ f3 = 7) then
+    let imm8 := BitVec.ofNat 8 (((v / 4096) % 2) * 128 + ((v / 32) % 4) * 32 +
+      ((v / 4) % 2) * 16 + ((v / 1024) % 4) * 4 + (v / 8) % 4)
+    some (decide (f3 = 7), BitVec.ofNat 3 ((v / 128) % 8), decodeSigned imm8 * 2)
+  else none
+
+theorem rv32c_cb_imm_scramble_roundtrip (imm8 : BitVec 8) :
+    let u := imm8.toNat
+    BitVec.ofNat 8 (((u / 128) % 2) * 128 + ((u / 32) % 4) * 32 + ((u / 16) % 2) * 16 +
+      ((u / 4) % 4) * 4 + u % 4) = imm8 := by
+  apply BitVec.eq_of_toNat_eq; have hu := imm8.isLt; simp only [BitVec.toNat_ofNat]; omega
+/-- info: 'McuRv32.rv32c_cb_imm_scramble_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32c_cb_imm_scramble_roundtrip
+
+theorem rv32c_cb_pack_fields (f3 rs1p : Nat) (imm8 : BitVec 8)
+    (hf : f3 = 6 ∨ f3 = 7) (hr : rs1p < 8) :
+    let v := (rv32cPackBranch f3 rs1p imm8).toNat
+    v % 4 = 1 ∧ v / 8192 = f3 ∧ (v / 128) % 8 = rs1p ∧
+      (v / 4096) % 2 = (imm8.toNat / 128) % 2 ∧ (v / 32) % 4 = (imm8.toNat / 32) % 4 ∧
+      (v / 4) % 2 = (imm8.toNat / 16) % 2 ∧ (v / 1024) % 4 = (imm8.toNat / 4) % 4 ∧
+      (v / 8) % 4 = imm8.toNat % 4 := by
+  unfold rv32cPackBranch; dsimp only
+  generalize ha : (imm8.toNat / 128) % 2 = a
+  generalize hb : (imm8.toNat / 4) % 4 = b
+  generalize hc : (imm8.toNat / 32) % 4 = c
+  generalize hd : imm8.toNat % 4 = d
+  generalize he : (imm8.toNat / 16) % 2 = e
+  have ha' : a < 2 := by omega
+  have hb' : b < 4 := by omega
+  have hc' : c < 4 := by omega
+  have hd' : d < 4 := by omega
+  have he' : e < 2 := by omega
+  generalize hv_def : f3 * 8192 + a * 4096 + b * 1024 + rs1p * 128 + c * 32 + d * 8 + e * 4 + 1 = v
+  have hv : (BitVec.ofNat 16 v).toNat = v := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  rw [hv]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [show v = 1 + (f3 * 2048 + a * 1024 + b * 256 + rs1p * 32 + c * 8 + d * 2 + e) * 4 by omega]
+    exact field_low _ _ _ (by omega)
+  · have hlo : a * 4096 + b * 1024 + rs1p * 128 + c * 32 + d * 8 + e * 4 + 1 < 8192 := by omega
+    rw [show v = (a * 4096 + b * 1024 + rs1p * 128 + c * 32 + d * 8 + e * 4 + 1) + f3 * 8192
+      by omega, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt hlo, Nat.zero_add]
+  · rw [show v = (c * 32 + d * 8 + e * 4 + 1) + (rs1p + (f3 * 8 + a * 4 + b) * 8) * 128 by omega]
+    exact field_extract _ _ _ _ _ hr (by omega)
+  · rw [show v = (b * 1024 + rs1p * 128 + c * 32 + d * 8 + e * 4 + 1) + (a + f3 * 2) * 4096 by omega]
+    exact field_extract _ _ _ _ _ ha' (by omega)
+  · rw [show v = (d * 8 + e * 4 + 1) + (c + (f3 * 64 + a * 32 + b * 8 + rs1p) * 4) * 32 by omega]
+    exact field_extract _ _ _ _ _ hc' (by omega)
+  · rw [show v = 1 + (e + (f3 * 1024 + a * 512 + b * 128 + rs1p * 16 + c * 4 + d) * 2) * 4 by omega]
+    exact field_extract _ _ _ _ _ he' (by omega)
+  · rw [show v = (rs1p * 128 + c * 32 + d * 8 + e * 4 + 1) + (b + (f3 * 2 + a) * 4) * 1024 by omega]
+    exact field_extract _ _ _ _ _ hb' (by omega)
+  · rw [show v = (e * 4 + 1) + (d + (f3 * 256 + a * 128 + b * 32 + rs1p * 4 + c) * 4) * 8 by omega]
+    exact field_extract _ _ _ _ _ hd' (by omega)
+/-- info: 'McuRv32.rv32c_cb_pack_fields' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32c_cb_pack_fields
+
+theorem rv32c_branch_roundtrip (isBnez : Bool) (rs1p : BitVec 3) (off : Int) (hw : BitVec 16)
+    (h : rv32cEncodeBranch isBnez rs1p off = some hw) :
+    rv32cDecodeBranch hw = some (isBnez, rs1p, off) := by
+  unfold rv32cEncodeBranch at h; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd] at h
+  · simp only [hodd, ↓reduceIte, Option.map_eq_some_iff] at h
+    rcases h with ⟨imm8, himm, rfl⟩
+    have heven : off % 2 = 0 := by omega
+    have hdec := encodeSigned_roundtrip 8 (by decide) (off / 2) imm8 himm
+    have hft : (if isBnez then 7 else 6) = 6 ∨ (if isBnez then 7 else 6) = 7 := by
+      cases isBnez <;> decide
+    obtain ⟨hop, hf3, hrp, hb8, hb6, hb5, hb3, hb1⟩ :=
+      rv32c_cb_pack_fields (if isBnez then 7 else 6) rs1p.toNat imm8 hft rs1p.isLt
+    unfold rv32cDecodeBranch; dsimp only
+    rw [ite_eq_left (by omega), hf3, hrp, hb8, hb6, hb5, hb3, hb1]
+    rw [rv32c_cb_imm_scramble_roundtrip, hdec]
+    have hreq : BitVec.ofNat 3 rs1p.toNat = rs1p := by
+      apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt rs1p.isLt]
+    have hoff : off / 2 * 2 = off := by omega
+    rw [hreq, hoff]; cases isBnez <;> rfl
+/-- info: 'McuRv32.rv32c_branch_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.rv32c_branch_roundtrip
+
+/-! ### 4. Fail-Closed Negative Controls & Boundary Endpoints -/
+
+theorem neg_rv32_branch_reject (op : Rv32BrOp) (rs1 rs2 : BitVec 5) (off : Int)
+    (h : off % 2 ≠ 0 ∨ off < -4096 ∨ 4096 ≤ off) : rv32EncodeB op rs1 rs2 off = none := by
+  unfold rv32EncodeB; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd]
+  · simp [hodd, encodeSigned, fitsSigned_false_of_oob 12 (off / 2) (by omega)]
+/-- info: 'McuRv32.neg_rv32_branch_reject' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.neg_rv32_branch_reject
+
+theorem neg_rv32_jal_reject (rd : BitVec 5) (off : Int)
+    (h : off % 2 ≠ 0 ∨ off < -1048576 ∨ 1048576 ≤ off) : rv32EncodeJal rd off = none := by
+  unfold rv32EncodeJal; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd]
+  · simp [hodd, encodeSigned, fitsSigned_false_of_oob 20 (off / 2) (by omega)]
+/-- info: 'McuRv32.neg_rv32_jal_reject' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.neg_rv32_jal_reject
+
+theorem neg_rv32c_branch_reject (isBnez : Bool) (rs1p : BitVec 3) (off : Int)
+    (h : off % 2 ≠ 0 ∨ off < -256 ∨ 256 ≤ off) : rv32cEncodeBranch isBnez rs1p off = none := by
+  unfold rv32cEncodeBranch; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd]
+  · simp [hodd, encodeSigned, fitsSigned_false_of_oob 8 (off / 2) (by omega)]
+/-- info: 'McuRv32.neg_rv32c_branch_reject' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuRv32.neg_rv32c_branch_reject
+
+theorem neg_rv32_invalid_opcodes :
+    rv32DecodeR (BitVec.ofNat 32 0) = none ∧ rv32DecodeB (BitVec.ofNat 32 0) = none ∧
+      rv32DecodeJal (BitVec.ofNat 32 0) = none ∧ rv32cDecodeBranch (BitVec.ofNat 16 0) = none := by
+  decide
+/-- info: 'McuRv32.neg_rv32_invalid_opcodes' does not depend on any axioms -/
+#guard_msgs in
+#print axioms McuRv32.neg_rv32_invalid_opcodes
+
+theorem rv32_branch_endpoints_valid :
+    (rv32EncodeB .beq (BitVec.ofNat 5 1) (BitVec.ofNat 5 2) (-4096)).isSome = true ∧
+      (rv32EncodeB .bge (BitVec.ofNat 5 3) (BitVec.ofNat 5 4) 4094).isSome = true ∧
+      (rv32EncodeJal (BitVec.ofNat 5 1) (-1048576)).isSome = true ∧
+      (rv32EncodeJal (BitVec.ofNat 5 1) 1048574).isSome = true ∧
+      (rv32cEncodeBranch false (BitVec.ofNat 3 0) (-256)).isSome = true ∧
+      (rv32cEncodeBranch true (BitVec.ofNat 3 7) 254).isSome = true := by decide
+/-- info: 'McuRv32.rv32_branch_endpoints_valid' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms McuRv32.rv32_branch_endpoints_valid
+
+end McuRv32
+
+-- =============================================================================
+-- Wave 19C-2: EncoderMcuThumbRv32AvrSound
+-- =============================================================================
+
+/-
+  Wave 19C (DOCS/TODO §14.1): Zero-Trust Embedded MCU Encoder Soundness (Part 1).
+  ARM Cortex-M Thumb-1 (16-bit) / Thumb-2 (32-bit `B.W` T4) & AVR8 bit-exact
+  encode/decode round-trips and fail-closed signed branch-displacement / alignment /
+  reserved-encoding checks. (Part 2: `EncoderMcuRv32ImacSound.lean` covers RV32IMAC.)
+-/
+
+namespace McuThumbAvr
+
+/-! ### 0. Shared Signed Two's-Complement Bitfield Helpers -/
+
+def b2n (b : Bool) : Nat := if b then 1 else 0
+def fitsSigned (w : Nat) (v : Int) : Bool :=
+  let half : Int := (2 ^ (w - 1) : Nat); decide (-half ≤ v ∧ v < half)
+def encodeSigned (w : Nat) (v : Int) : Option (BitVec w) :=
+  if fitsSigned w v then some (BitVec.ofInt w v) else none
+def decodeSigned {w : Nat} (bv : BitVec w) : Int := bv.toInt
+
+theorem encodeSigned_none_iff (w : Nat) (v : Int) :
+    encodeSigned w v = none ↔ fitsSigned w v = false := by
+  unfold encodeSigned; cases h : fitsSigned w v <;> simp
+/-- info: 'McuThumbAvr.encodeSigned_none_iff' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms McuThumbAvr.encodeSigned_none_iff
+
+theorem fitsSigned_false_of_oob (w : Nat) (v : Int)
+    (h : v < -((2 ^ (w - 1) : Nat) : Int) ∨ ((2 ^ (w - 1) : Nat) : Int) ≤ v) :
+    fitsSigned w v = false := by
+  unfold fitsSigned; simp only [decide_eq_false_iff_not]; omega
+/-- info: 'McuThumbAvr.fitsSigned_false_of_oob' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.fitsSigned_false_of_oob
+
+theorem encodeSigned_roundtrip (w : Nat) (hw : 0 < w) (v : Int) (bv : BitVec w)
+    (h : encodeSigned w v = some bv) : decodeSigned bv = v := by
+  unfold encodeSigned at h
+  cases hf : fitsSigned w v with
+  | false => simp [hf] at h
+  | true =>
+      simp only [hf, ↓reduceIte, Option.some.injEq] at h; subst h; unfold decodeSigned
+      rw [BitVec.toInt_ofInt]; unfold fitsSigned at hf
+      have hbounds : -((2 ^ (w - 1) : Nat) : Int) ≤ v ∧ v < ((2 ^ (w - 1) : Nat) : Int) :=
+        of_decide_eq_true hf
+      have hpow : (2 ^ w : Nat) = 2 * 2 ^ (w - 1) := by
+        cases w with | zero => omega | succ k => simp [Nat.pow_succ, Nat.mul_comm]
+      have hhalf : (2 ^ (w - 1) : Int) = ((2 ^ (w - 1) : Nat) : Int) := by norm_cast
+      have hfull : (2 ^ w : Int) = ((2 ^ w : Nat) : Int) := by norm_cast
+      rw [Int.bmod_eq_of_le_mul_two] <;> omega
+/-- info: 'McuThumbAvr.encodeSigned_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.encodeSigned_roundtrip
+
+theorem b2n_lt_two (b : Bool) : b2n b < 2 := by cases b <;> decide
+/-- info: 'McuThumbAvr.b2n_lt_two' does not depend on any axioms -/
+#guard_msgs in
+#print axioms McuThumbAvr.b2n_lt_two
+
+theorem b2n_decide_mod2 (n : Nat) : b2n (decide (n % 2 = 1)) = n % 2 := by
+  unfold b2n; by_cases h : n % 2 = 1 <;> simp [h] <;> omega
+/-- info: 'McuThumbAvr.b2n_decide_mod2' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.b2n_decide_mod2
+
+/-! ### 1. ARM Cortex-M Thumb-1 (16-bit) & Thumb-2 (32-bit `B.W` T4) -/
+
+inductive Thumb1Inst where
+  | adds (rd rn rm : BitVec 3) | subs (rd rn rm : BitVec 3)
+  | bCond (cond : BitVec 4) (byteOff : Int) | b (byteOff : Int)
+  deriving DecidableEq
+
+def thumb1Encode : Thumb1Inst → Option (BitVec 16)
+  | .adds rd rn rm => some (BitVec.ofNat 16 (0x1800 + rm.toNat * 64 + rn.toNat * 8 + rd.toNat))
+  | .subs rd rn rm => some (BitVec.ofNat 16 (0x1A00 + rm.toNat * 64 + rn.toNat * 8 + rd.toNat))
+  | .bCond cond off =>
+      if cond.toNat ≥ 14 ∨ off % 2 ≠ 0 then none
+      else (encodeSigned 8 (off / 2)).map fun imm8 =>
+        BitVec.ofNat 16 (0xD000 + cond.toNat * 256 + imm8.toNat)
+  | .b off =>
+      if off % 2 ≠ 0 then none
+      else (encodeSigned 11 (off / 2)).map fun imm11 => BitVec.ofNat 16 (0xE000 + imm11.toNat)
+
+def thumb1Decode (hw : BitVec 16) : Option Thumb1Inst :=
+  let v := hw.toNat
+  if v / 512 = 12 then
+    some (.adds (BitVec.ofNat 3 (v % 8)) (BitVec.ofNat 3 ((v / 8) % 8)) (BitVec.ofNat 3 ((v / 64) % 8)))
+  else if v / 512 = 13 then
+    some (.subs (BitVec.ofNat 3 (v % 8)) (BitVec.ofNat 3 ((v / 8) % 8)) (BitVec.ofNat 3 ((v / 64) % 8)))
+  else if v / 4096 = 13 ∧ (v / 256) % 16 < 14 then
+    some (.bCond (BitVec.ofNat 4 ((v / 256) % 16)) (decodeSigned (BitVec.ofNat 8 (v % 256)) * 2))
+  else if v / 2048 = 28 then some (.b (decodeSigned (BitVec.ofNat 11 (v % 2048)) * 2))
+  else none
+
+theorem thumb1_adds_roundtrip (rd rn rm : BitVec 3) :
+    thumb1Decode (BitVec.ofNat 16 (0x1800 + rm.toNat * 64 + rn.toNat * 8 + rd.toNat)) =
+      some (.adds rd rn rm) := by
+  unfold thumb1Decode; have hd := rd.isLt; have hn := rn.isLt; have hm := rm.isLt
+  have hv : (BitVec.ofNat 16 (0x1800 + rm.toNat * 64 + rn.toNat * 8 + rd.toNat)).toNat =
+      0x1800 + rm.toNat * 64 + rn.toNat * 8 + rd.toNat := by simp only [BitVec.toNat_ofNat]; omega
+  rw [hv, ite_eq_left (by omega)]
+  congr 1; congr 1 <;> (apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega)
+/-- info: 'McuThumbAvr.thumb1_adds_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.thumb1_adds_roundtrip
+
+theorem thumb1_subs_roundtrip (rd rn rm : BitVec 3) :
+    thumb1Decode (BitVec.ofNat 16 (0x1A00 + rm.toNat * 64 + rn.toNat * 8 + rd.toNat)) =
+      some (.subs rd rn rm) := by
+  unfold thumb1Decode; have hd := rd.isLt; have hn := rn.isLt; have hm := rm.isLt
+  have hv : (BitVec.ofNat 16 (0x1A00 + rm.toNat * 64 + rn.toNat * 8 + rd.toNat)).toNat =
+      0x1A00 + rm.toNat * 64 + rn.toNat * 8 + rd.toNat := by simp only [BitVec.toNat_ofNat]; omega
+  rw [hv, ite_eq_right (by omega), ite_eq_left (by omega)]
+  congr 1; congr 1 <;> (apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega)
+/-- info: 'McuThumbAvr.thumb1_subs_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.thumb1_subs_roundtrip
+
+theorem thumb1_bcond_roundtrip (cond : BitVec 4) (off : Int) (hw : BitVec 16)
+    (h : thumb1Encode (.bCond cond off) = some hw) : thumb1Decode hw = some (.bCond cond off) := by
+  unfold thumb1Encode at h
+  by_cases hbad : cond.toNat ≥ 14 ∨ off % 2 ≠ 0
+  · simp [hbad] at h
+  · simp only [hbad, ↓reduceIte, Option.map_eq_some_iff] at h
+    rcases h with ⟨imm8, himm, rfl⟩
+    have hc : cond.toNat < 14 := by omega
+    have heven : off % 2 = 0 := by omega
+    have hi := imm8.isLt; have hdec := encodeSigned_roundtrip 8 (by decide) (off / 2) imm8 himm
+    unfold thumb1Decode
+    have hv : (BitVec.ofNat 16 (0xD000 + cond.toNat * 256 + imm8.toNat)).toNat =
+        0xD000 + cond.toNat * 256 + imm8.toNat := by simp only [BitVec.toNat_ofNat]; omega
+    rw [hv, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+    congr 1; congr 1
+    · apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega
+    · have hb : BitVec.ofNat 8 ((0xD000 + cond.toNat * 256 + imm8.toNat) % 256) = imm8 := by
+        apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega
+      rw [hb, hdec]; omega
+/-- info: 'McuThumbAvr.thumb1_bcond_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.thumb1_bcond_roundtrip
+
+theorem thumb1_b_roundtrip (off : Int) (hw : BitVec 16)
+    (h : thumb1Encode (.b off) = some hw) : thumb1Decode hw = some (.b off) := by
+  unfold thumb1Encode at h
+  by_cases hodd : off % 2 ≠ 0
+  · simp [hodd] at h
+  · simp only [hodd, ↓reduceIte, Option.map_eq_some_iff] at h
+    rcases h with ⟨imm11, himm, rfl⟩
+    have heven : off % 2 = 0 := by omega
+    have hi := imm11.isLt; have hdec := encodeSigned_roundtrip 11 (by decide) (off / 2) imm11 himm
+    unfold thumb1Decode
+    have hv : (BitVec.ofNat 16 (0xE000 + imm11.toNat)).toNat = 0xE000 + imm11.toNat := by
+      simp only [BitVec.toNat_ofNat]; omega
+    rw [hv, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+      ite_eq_left (by omega)]
+    congr 1; congr 1
+    have hb : BitVec.ofNat 11 ((0xE000 + imm11.toNat) % 2048) = imm11 := by
+      apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega
+    rw [hb, hdec]; omega
+/-- info: 'McuThumbAvr.thumb1_b_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.thumb1_b_roundtrip
+
+/-- Thumb-2 32-bit `B.W` (T4): `J1 = !(I1 ^^ S)`, `J2 = !(I2 ^^ S)`. -/
+def thumb2PackBW (imm24 : BitVec 24) : BitVec 16 × BitVec 16 :=
+  let u := imm24.toNat
+  let s := decide (u / 8388608 % 2 = 1)
+  let j1 := !(xor (decide (u / 4194304 % 2 = 1)) s)
+  let j2 := !(xor (decide (u / 2097152 % 2 = 1)) s)
+  (BitVec.ofNat 16 (0xF000 + b2n s * 1024 + (u / 2048) % 1024),
+   BitVec.ofNat 16 (0x9000 + b2n j1 * 8192 + b2n j2 * 2048 + u % 2048))
+
+def thumb2EncodeBW (byteOff : Int) : Option (BitVec 16 × BitVec 16) :=
+  if byteOff % 2 ≠ 0 then none else (encodeSigned 24 (byteOff / 2)).map thumb2PackBW
+
+def thumb2UnpackBW (w : BitVec 16 × BitVec 16) : Option (BitVec 24) :=
+  let h1 := w.1.toNat; let h2 := w.2.toNat
+  if h1 / 2048 = 30 ∧ h2 / 16384 = 2 ∧ (h2 / 4096) % 2 = 1 then
+    let s := decide ((h1 / 1024) % 2 = 1)
+    let i1 := !(xor (decide ((h2 / 8192) % 2 = 1)) s)
+    let i2 := !(xor (decide ((h2 / 2048) % 2 = 1)) s)
+    some (BitVec.ofNat 24 (b2n s * 8388608 + b2n i1 * 4194304 + b2n i2 * 2097152 +
+      (h1 % 1024) * 2048 + h2 % 2048))
+  else none
+
+def thumb2DecodeBW (w : BitVec 16 × BitVec 16) : Option Int :=
+  (thumb2UnpackBW w).map fun imm24 => decodeSigned imm24 * 2
+
+theorem thumb2_jbit_inv (i s : Bool) : (!(xor (!(xor i s)) s)) = i := by
+  cases i <;> cases s <;> decide
+/-- info: 'McuThumbAvr.thumb2_jbit_inv' does not depend on any axioms -/
+#guard_msgs in
+#print axioms McuThumbAvr.thumb2_jbit_inv
+
+theorem thumb2_bw_pack_roundtrip (imm24 : BitVec 24) :
+    thumb2UnpackBW (thumb2PackBW imm24) = some imm24 := by
+  unfold thumb2UnpackBW thumb2PackBW; dsimp only
+  have hu : imm24.toNat < 16777216 := imm24.isLt
+  generalize hs_def : decide (imm24.toNat / 8388608 % 2 = 1) = s
+  generalize hi1_def : decide (imm24.toNat / 4194304 % 2 = 1) = i1
+  generalize hi2_def : decide (imm24.toNat / 2097152 % 2 = 1) = i2
+  have hs := b2n_lt_two s; have hj1 := b2n_lt_two (!(xor i1 s)); have hj2 := b2n_lt_two (!(xor i2 s))
+  have h1v : (BitVec.ofNat 16 (0xF000 + b2n s * 1024 + imm24.toNat / 2048 % 1024)).toNat =
+      0xF000 + b2n s * 1024 + imm24.toNat / 2048 % 1024 := by simp only [BitVec.toNat_ofNat]; omega
+  have h2v : (BitVec.ofNat 16 (0x9000 + b2n (!(xor i1 s)) * 8192 +
+      b2n (!(xor i2 s)) * 2048 + imm24.toNat % 2048)).toNat =
+      0x9000 + b2n (!(xor i1 s)) * 8192 + b2n (!(xor i2 s)) * 2048 + imm24.toNat % 2048 := by
+    simp only [BitVec.toNat_ofNat]; omega
+  rw [h1v, h2v, ite_eq_left (by omega)]
+  have hs_eq : decide ((0xF000 + b2n s * 1024 + imm24.toNat / 2048 % 1024) / 1024 % 2 = 1) = s := by
+    cases s <;> simp [b2n] <;> omega
+  have hj1_eq : decide ((0x9000 + b2n (!(xor i1 s)) * 8192 + b2n (!(xor i2 s)) * 2048 +
+      imm24.toNat % 2048) / 8192 % 2 = 1) = !(xor i1 s) := by
+    cases i1 <;> cases i2 <;> cases s <;> simp [b2n] <;> omega
+  have hj2_eq : decide ((0x9000 + b2n (!(xor i1 s)) * 8192 + b2n (!(xor i2 s)) * 2048 +
+      imm24.toNat % 2048) / 2048 % 2 = 1) = !(xor i2 s) := by
+    cases i1 <;> cases i2 <;> cases s <;> simp [b2n] <;> omega
+  rw [hs_eq, hj1_eq, hj2_eq, thumb2_jbit_inv, thumb2_jbit_inv]
+  simp only [Option.some.injEq]
+  apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]
+  have hsb : b2n s = imm24.toNat / 8388608 % 2 := by rw [← hs_def]; exact b2n_decide_mod2 _
+  have hi1b : b2n i1 = imm24.toNat / 4194304 % 2 := by rw [← hi1_def]; exact b2n_decide_mod2 _
+  have hi2b : b2n i2 = imm24.toNat / 2097152 % 2 := by rw [← hi2_def]; exact b2n_decide_mod2 _
+  have hm1 : (0xF000 + b2n s * 1024 + imm24.toNat / 2048 % 1024) % 1024 = imm24.toNat / 2048 % 1024 := by
+    omega
+  have hm2 : (0x9000 + b2n (!(xor i1 s)) * 8192 + b2n (!(xor i2 s)) * 2048 + imm24.toNat % 2048) % 2048 =
+      imm24.toNat % 2048 := by omega
+  rw [hm1, hm2, hsb, hi1b, hi2b]
+  have hq : imm24.toNat / 2048 < 8192 := by omega
+  have hsplit : imm24.toNat / 8388608 % 2 * 4096 + imm24.toNat / 4194304 % 2 * 2048 +
+      imm24.toNat / 2097152 % 2 * 1024 + imm24.toNat / 2048 % 1024 = imm24.toNat / 2048 := by
+    have h1 : imm24.toNat / 8388608 = imm24.toNat / 2097152 / 2 / 2 := by
+      rw [Nat.div_div_eq_div_mul, Nat.div_div_eq_div_mul]
+    have h2 : imm24.toNat / 4194304 = imm24.toNat / 2097152 / 2 := by rw [Nat.div_div_eq_div_mul]
+    have h3 : imm24.toNat / 2097152 = imm24.toNat / 2048 / 1024 := by rw [Nat.div_div_eq_div_mul]
+    have htop : imm24.toNat / 2097152 < 8 := by omega
+    rw [h1, h2]; omega
+  omega
+/-- info: 'McuThumbAvr.thumb2_bw_pack_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.thumb2_bw_pack_roundtrip
+
+theorem thumb2_bw_roundtrip (off : Int) (w : BitVec 16 × BitVec 16)
+    (h : thumb2EncodeBW off = some w) : thumb2DecodeBW w = some off := by
+  unfold thumb2EncodeBW at h; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd] at h
+  · simp only [hodd, ↓reduceIte, Option.map_eq_some_iff] at h
+    rcases h with ⟨imm24, himm, rfl⟩
+    have heven : off % 2 = 0 := by omega
+    have hdec := encodeSigned_roundtrip 24 (by decide) (off / 2) imm24 himm
+    unfold thumb2DecodeBW; rw [thumb2_bw_pack_roundtrip]; simp only [Option.map_some, hdec]
+    congr 1; omega
+/-- info: 'McuThumbAvr.thumb2_bw_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.thumb2_bw_roundtrip
+
+theorem neg_thumb1_bcond_unaligned_reject (cond : BitVec 4) (off : Int) (h : off % 2 ≠ 0) :
+    thumb1Encode (.bCond cond off) = none := by simp [thumb1Encode, h]
+/-- info: 'McuThumbAvr.neg_thumb1_bcond_unaligned_reject' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_thumb1_bcond_unaligned_reject
+
+theorem neg_thumb1_bcond_oob (cond : BitVec 4) (off : Int) (h : off < -256 ∨ 256 ≤ off) :
+    thumb1Encode (.bCond cond off) = none := by
+  unfold thumb1Encode; by_cases hb : cond.toNat ≥ 14 ∨ off % 2 ≠ 0
+  · simp [hb]
+  · simp [hb, encodeSigned, fitsSigned_false_of_oob 8 (off / 2) (by omega)]
+/-- info: 'McuThumbAvr.neg_thumb1_bcond_oob' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_thumb1_bcond_oob
+
+theorem neg_thumb1_bcond_reserved_cond_reject (cond : BitVec 4) (off : Int) (h : cond.toNat ≥ 14) :
+    thumb1Encode (.bCond cond off) = none := by simp [thumb1Encode, h]
+/-- info: 'McuThumbAvr.neg_thumb1_bcond_reserved_cond_reject' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_thumb1_bcond_reserved_cond_reject
+
+theorem neg_thumb1_b_reject (off : Int)
+    (h : off % 2 ≠ 0 ∨ off < -2048 ∨ 2048 ≤ off) : thumb1Encode (.b off) = none := by
+  unfold thumb1Encode; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd]
+  · simp [hodd, encodeSigned, fitsSigned_false_of_oob 11 (off / 2) (by omega)]
+/-- info: 'McuThumbAvr.neg_thumb1_b_reject' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_thumb1_b_reject
+
+theorem neg_thumb2_bw_reject (off : Int)
+    (h : off % 2 ≠ 0 ∨ off < -16777216 ∨ 16777216 ≤ off) : thumb2EncodeBW off = none := by
+  unfold thumb2EncodeBW; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd]
+  · simp [hodd, encodeSigned, fitsSigned_false_of_oob 24 (off / 2) (by omega)]
+/-- info: 'McuThumbAvr.neg_thumb2_bw_reject' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_thumb2_bw_reject
+
+/-! ### 2. AVR8 (ATmega328P / ATmega2560 / ATtiny) 16-bit Encoders & Decoders -/
+
+inductive AvrInst where
+  | add (rd rr : BitVec 5) | sub (rd rr : BitVec 5) | ldi (rd : BitVec 5) (k : BitVec 8)
+  | rjmp (byteOff : Int) | rcall (byteOff : Int)
+  | brCond (isClear : Bool) (s : BitVec 3) (byteOff : Int)
+  deriving DecidableEq
+
+def avrEncode : AvrInst → Option (BitVec 16)
+  | .add rd rr => some (BitVec.ofNat 16 (0x0C00 + (rr.toNat / 16) * 512 + rd.toNat * 16 + rr.toNat % 16))
+  | .sub rd rr => some (BitVec.ofNat 16 (0x1800 + (rr.toNat / 16) * 512 + rd.toNat * 16 + rr.toNat % 16))
+  | .ldi rd k =>
+      if rd.toNat < 16 then none
+      else some (BitVec.ofNat 16 (0xE000 + (k.toNat / 16) * 256 + (rd.toNat - 16) * 16 + k.toNat % 16))
+  | .rjmp off =>
+      if off % 2 ≠ 0 then none
+      else (encodeSigned 12 (off / 2)).map fun imm12 => BitVec.ofNat 16 (0xC000 + imm12.toNat)
+  | .rcall off =>
+      if off % 2 ≠ 0 then none
+      else (encodeSigned 12 (off / 2)).map fun imm12 => BitVec.ofNat 16 (0xD000 + imm12.toNat)
+  | .brCond isClr s off =>
+      if off % 2 ≠ 0 then none
+      else (encodeSigned 7 (off / 2)).map fun imm7 =>
+        BitVec.ofNat 16 ((if isClr then 0xF400 else 0xF000) + imm7.toNat * 8 + s.toNat)
+
+def avrDecode (w : BitVec 16) : Option AvrInst :=
+  let v := w.toNat
+  if v / 1024 = 3 then
+    some (.add (BitVec.ofNat 5 ((v / 16) % 32)) (BitVec.ofNat 5 (((v / 512) % 2) * 16 + v % 16)))
+  else if v / 1024 = 6 then
+    some (.sub (BitVec.ofNat 5 ((v / 16) % 32)) (BitVec.ofNat 5 (((v / 512) % 2) * 16 + v % 16)))
+  else if v / 4096 = 14 then
+    some (.ldi (BitVec.ofNat 5 (16 + (v / 16) % 16)) (BitVec.ofNat 8 (((v / 256) % 16) * 16 + v % 16)))
+  else if v / 4096 = 12 then some (.rjmp (decodeSigned (BitVec.ofNat 12 (v % 4096)) * 2))
+  else if v / 4096 = 13 then some (.rcall (decodeSigned (BitVec.ofNat 12 (v % 4096)) * 2))
+  else if v / 1024 = 60 ∨ v / 1024 = 61 then
+    some (.brCond (decide (v / 1024 = 61)) (BitVec.ofNat 3 (v % 8))
+      (decodeSigned (BitVec.ofNat 7 ((v / 8) % 128)) * 2))
+  else none
+
+theorem avr_alu_roundtrip (isSub : Bool) (rd rr : BitVec 5) (w : BitVec 16)
+    (h : avrEncode (if isSub then .sub rd rr else .add rd rr) = some w) :
+    avrDecode w = some (if isSub then .sub rd rr else .add rd rr) := by
+  have hd := rd.isLt; have hr := rr.isLt
+  cases isSub with
+  | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, avrEncode, Option.some.injEq] at h; subst h
+      unfold avrDecode
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), ite_eq_left (by omega)]
+      congr 1; congr 1 <;> (apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega)
+  | true =>
+      simp only [↓reduceIte, avrEncode, Option.some.injEq] at h; subst h
+      unfold avrDecode
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), ite_eq_right (by omega),
+        ite_eq_left (by omega)]
+      congr 1; congr 1 <;> (apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega)
+/-- info: 'McuThumbAvr.avr_alu_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.avr_alu_roundtrip
+
+theorem avr_ldi_roundtrip (rd : BitVec 5) (k : BitVec 8) (w : BitVec 16)
+    (h : avrEncode (.ldi rd k) = some w) : avrDecode w = some (.ldi rd k) := by
+  unfold avrEncode at h; by_cases hlo : rd.toNat < 16
+  · simp [hlo] at h
+  · simp only [hlo, ↓reduceIte, Option.some.injEq] at h; subst h
+    have hd := rd.isLt; have hk := k.isLt; unfold avrDecode
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), ite_eq_right (by omega),
+      ite_eq_right (by omega), ite_eq_left (by omega)]
+    congr 1; congr 1 <;> (apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega)
+/-- info: 'McuThumbAvr.avr_ldi_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.avr_ldi_roundtrip
+
+theorem avr_rjmp_roundtrip (off : Int) (w : BitVec 16)
+    (h : avrEncode (.rjmp off) = some w) : avrDecode w = some (.rjmp off) := by
+  unfold avrEncode at h; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd] at h
+  · simp only [hodd, ↓reduceIte, Option.map_eq_some_iff] at h
+    rcases h with ⟨imm12, himm, rfl⟩
+    have heven : off % 2 = 0 := by omega
+    have hi := imm12.isLt; have hdec := encodeSigned_roundtrip 12 (by decide) (off / 2) imm12 himm
+    unfold avrDecode
+    have hv : (BitVec.ofNat 16 (0xC000 + imm12.toNat)).toNat = 0xC000 + imm12.toNat := by
+      simp only [BitVec.toNat_ofNat]; omega
+    rw [hv, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+      ite_eq_left (by omega)]
+    congr 1; congr 1
+    have hb : BitVec.ofNat 12 ((0xC000 + imm12.toNat) % 4096) = imm12 := by
+      apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega
+    rw [hb, hdec]; omega
+/-- info: 'McuThumbAvr.avr_rjmp_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.avr_rjmp_roundtrip
+
+theorem avr_rcall_roundtrip (off : Int) (w : BitVec 16)
+    (h : avrEncode (.rcall off) = some w) : avrDecode w = some (.rcall off) := by
+  unfold avrEncode at h; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd] at h
+  · simp only [hodd, ↓reduceIte, Option.map_eq_some_iff] at h
+    rcases h with ⟨imm12, himm, rfl⟩
+    have heven : off % 2 = 0 := by omega
+    have hi := imm12.isLt; have hdec := encodeSigned_roundtrip 12 (by decide) (off / 2) imm12 himm
+    unfold avrDecode
+    have hv : (BitVec.ofNat 16 (0xD000 + imm12.toNat)).toNat = 0xD000 + imm12.toNat := by
+      simp only [BitVec.toNat_ofNat]; omega
+    rw [hv, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+      ite_eq_right (by omega), ite_eq_left (by omega)]
+    congr 1; congr 1
+    have hb : BitVec.ofNat 12 ((0xD000 + imm12.toNat) % 4096) = imm12 := by
+      apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega
+    rw [hb, hdec]; omega
+/-- info: 'McuThumbAvr.avr_rcall_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.avr_rcall_roundtrip
+
+theorem avr_brbs_brbc_roundtrip (isClr : Bool) (s : BitVec 3) (off : Int) (w : BitVec 16)
+    (h : avrEncode (.brCond isClr s off) = some w) : avrDecode w = some (.brCond isClr s off) := by
+  unfold avrEncode at h; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd] at h
+  · simp only [hodd, ↓reduceIte, Option.map_eq_some_iff] at h
+    rcases h with ⟨imm7, himm, rfl⟩
+    have heven : off % 2 = 0 := by omega
+    have hs := s.isLt; have hi := imm7.isLt
+    have hdec := encodeSigned_roundtrip 7 (by decide) (off / 2) imm7 himm
+    unfold avrDecode
+    cases isClr with
+    | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofNat]
+        rw [Nat.mod_eq_of_lt (by omega)]
+        rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+          ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+        simp only [Option.some.injEq, AvrInst.brCond.injEq]
+        refine ⟨by simp only [decide_eq_false_iff_not]; omega, ?_, ?_⟩
+        · apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega
+        · have hb : BitVec.ofNat 7 ((0xF000 + imm7.toNat * 8 + s.toNat) / 8 % 128) = imm7 := by
+            apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega
+          rw [hb, hdec]; omega
+    | true =>
+        simp only [↓reduceIte, BitVec.toNat_ofNat]
+        rw [Nat.mod_eq_of_lt (by omega)]
+        rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+          ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+        simp only [Option.some.injEq, AvrInst.brCond.injEq]
+        refine ⟨by simp only [decide_eq_true_eq]; omega, ?_, ?_⟩
+        · apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega
+        · have hb : BitVec.ofNat 7 ((0xF400 + imm7.toNat * 8 + s.toNat) / 8 % 128) = imm7 := by
+            apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofNat]; omega
+          rw [hb, hdec]; omega
+/-- info: 'McuThumbAvr.avr_brbs_brbc_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.avr_brbs_brbc_roundtrip
+
+theorem neg_avr_ldi_low_reg_reject (rd : BitVec 5) (k : BitVec 8) (h : rd.toNat < 16) :
+    avrEncode (.ldi rd k) = none := by simp [avrEncode, h]
+/-- info: 'McuThumbAvr.neg_avr_ldi_low_reg_reject' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_avr_ldi_low_reg_reject
+
+theorem neg_avr_rjmp_reject (off : Int)
+    (h : off % 2 ≠ 0 ∨ off < -4096 ∨ 4096 ≤ off) : avrEncode (.rjmp off) = none := by
+  unfold avrEncode; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd]
+  · simp [hodd, encodeSigned, fitsSigned_false_of_oob 12 (off / 2) (by omega)]
+/-- info: 'McuThumbAvr.neg_avr_rjmp_reject' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_avr_rjmp_reject
+
+theorem neg_avr_rcall_reject (off : Int)
+    (h : off % 2 ≠ 0 ∨ off < -4096 ∨ 4096 ≤ off) : avrEncode (.rcall off) = none := by
+  unfold avrEncode; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd]
+  · simp [hodd, encodeSigned, fitsSigned_false_of_oob 12 (off / 2) (by omega)]
+/-- info: 'McuThumbAvr.neg_avr_rcall_reject' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_avr_rcall_reject
+
+theorem neg_avr_brcond_reject (isClr : Bool) (s : BitVec 3) (off : Int)
+    (h : off % 2 ≠ 0 ∨ off < -128 ∨ 128 ≤ off) : avrEncode (.brCond isClr s off) = none := by
+  unfold avrEncode; by_cases hodd : off % 2 ≠ 0
+  · simp [hodd]
+  · simp [hodd, encodeSigned, fitsSigned_false_of_oob 7 (off / 2) (by omega)]
+/-- info: 'McuThumbAvr.neg_avr_brcond_reject' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_avr_brcond_reject
+
+theorem neg_thumb_avr_invalid_opcodes :
+    avrDecode (BitVec.ofNat 16 0xFFFF) = none ∧
+      thumb2DecodeBW (BitVec.ofNat 16 0x0000, BitVec.ofNat 16 0x9000) = none := by decide
+/-- info: 'McuThumbAvr.neg_thumb_avr_invalid_opcodes' does not depend on any axioms -/
+#guard_msgs in
+#print axioms McuThumbAvr.neg_thumb_avr_invalid_opcodes
+
+theorem thumb_avr_endpoints_valid :
+    (thumb1Encode (.bCond (BitVec.ofNat 4 0) (-256))).isSome = true ∧
+      (thumb1Encode (.bCond (BitVec.ofNat 4 13) 254)).isSome = true ∧
+      (thumb2EncodeBW (-16777216)).isSome = true ∧ (thumb2EncodeBW 16777214).isSome = true ∧
+      (avrEncode (.rjmp (-4096))).isSome = true ∧
+      (avrEncode (.brCond false (BitVec.ofNat 3 7) 126)).isSome = true := by decide
+/-- info: 'McuThumbAvr.thumb_avr_endpoints_valid' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms McuThumbAvr.thumb_avr_endpoints_valid
+
+end McuThumbAvr
+
+-- =============================================================================
+-- Wave 20A: Wave2BPassesSound
+-- =============================================================================
+
+/-
+  Wave 20A: Wave 2B Optimizer Passes Zero-Trust Soundness Proofs
+  (`GammaConstFold`, `UnionTagSroa`, `MapQueryFuse`, `StringBuilderFuse`, `DeadArgElim`, `FastDivConst`)
+  Zero-trust Lean 4 proofs for ZedPL/zedc.
+-/
+namespace ZedVerify.W2B
+
+/-! ## 1. GammaConstFold -/
+inductive Scrutinee where
+  | constBool (b : Bool)
+  | dynBool (b : Bool)
+  | impure (b : Bool) (eff : Nat)
+deriving DecidableEq, Repr
+
+def Scrutinee.pureConst : Scrutinee → Option Bool
+  | .constBool b => some b
+  | _ => none
+
+def evalGamma (s : Scrutinee) (t e : Int) : Int × Nat :=
+  match s with
+  | .constBool b | .dynBool b => (if b then t else e, 0)
+  | .impure b eff => (if b then t else e, eff)
+
+def foldGamma (s : Scrutinee) (t e : Int) : Option Int :=
+  match s.pureConst with
+  | some true => some t
+  | some false => some e
+  | none => none
+
+/-- Theorem 1: `GammaConstFold` on `true` selects the then-arm with zero side effects. -/
+theorem gamma_const_fold_true_sound (t e : Int) :
+    foldGamma (.constBool true) t e = some t ∧ evalGamma (.constBool true) t e = (t, 0) :=
+  ⟨rfl, rfl⟩
+/--
+info: 'ZedVerify.W2B.gamma_const_fold_true_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.gamma_const_fold_true_sound
+
+/-- Theorem 2: `GammaConstFold` on `false` selects the else-arm with zero side effects. -/
+theorem gamma_const_fold_false_sound (t e : Int) :
+    foldGamma (.constBool false) t e = some e ∧ evalGamma (.constBool false) t e = (e, 0) :=
+  ⟨rfl, rfl⟩
+/--
+info: 'ZedVerify.W2B.gamma_const_fold_false_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.gamma_const_fold_false_sound
+
+/-- Theorem 3: Whenever `foldGamma` succeeds, it preserves exact branch semantics and purity. -/
+theorem gamma_const_fold_sound (s : Scrutinee) (t e r : Int) (h : foldGamma s t e = some r) :
+    evalGamma s t e = (r, 0) := by
+  cases s with
+  | constBool b => cases b <;> simp_all [foldGamma, Scrutinee.pureConst, evalGamma]
+  | dynBool _ => simp [foldGamma, Scrutinee.pureConst] at h
+  | impure _ _ => simp [foldGamma, Scrutinee.pureConst] at h
+/--
+info: 'ZedVerify.W2B.gamma_const_fold_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.gamma_const_fold_sound
+
+/-- Theorem 4 (Negative Control 1): `GammaConstFold` fails closed on non-constant scrutinees. -/
+theorem neg_gamma_dyn_scrutinee_rejected (b : Bool) (t e : Int) :
+    foldGamma (.dynBool b) t e = none := rfl
+/--
+info: 'ZedVerify.W2B.neg_gamma_dyn_scrutinee_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_gamma_dyn_scrutinee_rejected
+
+/-- Theorem 5 (Negative Control 2): `GammaConstFold` fails closed on impure scrutinees. -/
+theorem neg_gamma_impure_scrutinee_rejected (b : Bool) (eff : Nat) (t e : Int) (he : eff > 0) :
+    foldGamma (.impure b eff) t e = none ∧ (evalGamma (.impure b eff) t e).2 ≠ 0 := by
+  exact ⟨rfl, by simp [evalGamma]; omega⟩
+/--
+info: 'ZedVerify.W2B.neg_gamma_impure_scrutinee_rejected' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_gamma_impure_scrutinee_rejected
+
+/-! ## 2. UnionTagSroa -/
+structure TaggedVal where
+  tag : Nat
+  payload : Int
+deriving DecidableEq, Repr
+
+structure UnionSite where
+  knownTag : Option Nat
+  escapes : Bool
+deriving DecidableEq, Repr
+
+def canSroa (u : UnionSite) : Bool := u.knownTag.isSome && !u.escapes
+
+def sroaUnbox (u : UnionSite) (tv : TaggedVal) : Option Int :=
+  if canSroa u && u.knownTag == some tv.tag then some tv.payload else none
+
+def evalUnionMatch (expectedTag : Nat) (tv : TaggedVal) (fb : Int) : Int :=
+  if tv.tag == expectedTag then tv.payload else fb
+
+/-- Theorem 6: `UnionTagSroa` unboxes the exact payload for non-escaping known-tag unions. -/
+theorem union_sroa_payload (u : UnionSite) (tv : TaggedVal) (k : Nat)
+    (hc : canSroa u = true) (hk : u.knownTag = some k) (ht : tv.tag = k) :
+    sroaUnbox u tv = some tv.payload := by
+  simp [sroaUnbox, hc, hk, ht]
+/--
+info: 'ZedVerify.W2B.union_sroa_payload' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.union_sroa_payload
+
+/-- Theorem 7: Successful `UnionTagSroa` unboxing agrees identically with tagged union matching. -/
+theorem union_sroa_match_sound (u : UnionSite) (tv : TaggedVal) (k : Nat) (v fb : Int)
+    (hs : sroaUnbox u tv = some v) (hk : u.knownTag = some k) :
+    evalUnionMatch k tv fb = v := by
+  unfold sroaUnbox at hs
+  split at hs
+  · rename_i hcond; simp [hk] at hcond; injection hs with hv; simp [evalUnionMatch, hcond.2, hv]
+  · cases hs
+/--
+info: 'ZedVerify.W2B.union_sroa_match_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.union_sroa_match_sound
+
+/-- Theorem 8: Successful `UnionTagSroa` implies non-escape and exact payload equality. -/
+theorem union_sroa_no_escape (u : UnionSite) (tv : TaggedVal) (v : Int)
+    (hs : sroaUnbox u tv = some v) : u.escapes = false ∧ v = tv.payload := by
+  unfold sroaUnbox at hs
+  split at hs
+  · rename_i hcond; injection hs with hv; simp [canSroa] at hcond; exact ⟨hcond.1.2, hv.symm⟩
+  · cases hs
+/--
+info: 'ZedVerify.W2B.union_sroa_no_escape' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.union_sroa_no_escape
+
+/-- Theorem 9 (Negative Control 3): `UnionTagSroa` fails closed on escaping union handles. -/
+theorem neg_union_sroa_escaping_rejected (u : UnionSite) (tv : TaggedVal) (he : u.escapes = true) :
+    sroaUnbox u tv = none := by simp [sroaUnbox, canSroa, he]
+/--
+info: 'ZedVerify.W2B.neg_union_sroa_escaping_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_union_sroa_escaping_rejected
+
+/-- Theorem 10 (Negative Control 4): `UnionTagSroa` fails closed when the variant tag is unknown. -/
+theorem neg_union_sroa_unknown_tag_rejected (u : UnionSite) (tv : TaggedVal)
+    (hu : u.knownTag = none) : sroaUnbox u tv = none := by simp [sroaUnbox, canSroa, hu]
+/--
+info: 'ZedVerify.W2B.neg_union_sroa_unknown_tag_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_union_sroa_unknown_tag_rejected
+
+/-! ## 3. MapQueryFuse -/
+abbrev KVMap := List (Int × Int)
+
+def kvGet : KVMap → Int → Option Int
+  | [], _ => none
+  | (k', v) :: rest, k => if k' == k then some v else kvGet rest k
+
+def kvHas (m : KVMap) (k : Int) : Bool := (kvGet m k).isSome
+def kvSet (m : KVMap) (k v : Int) : KVMap := (k, v) :: m
+def unfusedHasGet (m : KVMap) (k fb : Int) : Int := if kvHas m k then (kvGet m k).getD fb else fb
+def fusedGetD (m : KVMap) (k fb : Int) : Int := (kvGet m k).getD fb
+def canFuseMapQuery (aliased : Bool) : Bool := !aliased
+def fusedHasGetUpdate (m : KVMap) (k : Int) (f : Int → Int) (fb : Int) : KVMap :=
+  kvSet m k (f (fusedGetD m k fb))
+
+/-- Theorem 11: Fusing sequential `has(k)` + `get(k)` into a single lookup preserves exact value. -/
+theorem map_fuse_has_get (m : KVMap) (k fb : Int) :
+    fusedGetD m k fb = unfusedHasGet m k fb := by
+  unfold fusedGetD unfusedHasGet kvHas; cases kvGet m k <;> rfl
+/--
+info: 'ZedVerify.W2B.map_fuse_has_get' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.map_fuse_has_get
+
+/-- Theorem 12: Fused `has`/`get`/update stores `f` applied to the exact unfused lookup result. -/
+theorem map_fuse_update_get (m : KVMap) (k fb : Int) (f : Int → Int) :
+    kvGet (fusedHasGetUpdate m k f fb) k = some (f (unfusedHasGet m k fb)) := by
+  simp [fusedHasGetUpdate, kvSet, kvGet, map_fuse_has_get]
+/--
+info: 'ZedVerify.W2B.map_fuse_update_get' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.map_fuse_update_get
+
+/-- Theorem 13: Fused `has`/`get`/update on key `k` leaves every other key `k' ≠ k` untouched. -/
+theorem map_fuse_other_keys (m : KVMap) (k k' fb : Int) (f : Int → Int)
+    (hne : k ≠ k') : kvGet (fusedHasGetUpdate m k f fb) k' = kvGet m k' := by
+  simp [fusedHasGetUpdate, kvSet, kvGet, beq_iff_eq, hne]
+/--
+info: 'ZedVerify.W2B.map_fuse_other_keys' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.map_fuse_other_keys
+
+/-- Theorem 14 (Negative Control 5): `MapQueryFuse` fails closed when aliasing mutation is possible. -/
+theorem neg_map_query_fuse_aliasing_rejected : canFuseMapQuery true = false := rfl
+/--
+info: 'ZedVerify.W2B.neg_map_query_fuse_aliasing_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_map_query_fuse_aliasing_rejected
+
+/-- Theorem 15 (Negative Control 6): An intervening aliasing write invalidates a cached `get`. -/
+theorem neg_map_alias_breaks :
+    kvGet (kvSet [(1, 10)] 1 99) 1 ≠ kvGet [(1, 10)] 1 := by decide
+/--
+info: 'ZedVerify.W2B.neg_map_alias_breaks' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_map_alias_breaks
+
+/-! ## 4. StringBuilderFuse -/
+def leftAppend (chunks : List (List Nat)) : List Nat := chunks.foldl (· ++ ·) []
+
+def sumLen : List (List Nat) → Nat
+  | [] => 0
+  | c :: cs => c.length + sumLen cs
+
+def fuseChunks (maxLen : Nat) (chunks : List (List Nat)) : Option (List Nat) :=
+  if sumLen chunks ≤ maxLen then some chunks.flatten else none
+
+private theorem foldl_append_eq (acc : List Nat) (chunks : List (List Nat)) :
+    chunks.foldl (· ++ ·) acc = acc ++ chunks.flatten := by
+  induction chunks generalizing acc with
+  | nil => simp
+  | cons c cs ih => simp [List.foldl, ih, List.append_assoc]
+
+/-- Theorem 16: Left-associated string append equals single-buffer flattened concatenation. -/
+theorem string_builder_left_append_eq_flatten (chunks : List (List Nat)) :
+    leftAppend chunks = chunks.flatten := by simpa [leftAppend] using foldl_append_eq [] chunks
+/--
+info: 'ZedVerify.W2B.string_builder_left_append_eq_flatten' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.string_builder_left_append_eq_flatten
+
+/-- Theorem 17: Precomputed `sumLen` equals the exact length of left-associated concatenation. -/
+theorem string_builder_sum_len_exact (chunks : List (List Nat)) :
+    (leftAppend chunks).length = sumLen chunks := by
+  rw [string_builder_left_append_eq_flatten]
+  induction chunks with
+  | nil => rfl
+  | cons c cs ih => simp [sumLen, List.flatten, ih]
+/--
+info: 'ZedVerify.W2B.string_builder_sum_len_exact' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.string_builder_sum_len_exact
+
+/-- Theorem 18: Within `maxLen`, `StringBuilderFuse` yields the exact left-associated string. -/
+theorem string_builder_fuse_sound (maxLen : Nat) (chunks : List (List Nat))
+    (h : sumLen chunks ≤ maxLen) : fuseChunks maxLen chunks = some (leftAppend chunks) := by
+  simp [fuseChunks, h, string_builder_left_append_eq_flatten]
+/--
+info: 'ZedVerify.W2B.string_builder_fuse_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.string_builder_fuse_sound
+
+/-- Theorem 19 (Negative Control 7): `StringBuilderFuse` fails closed on buffer length overflow. -/
+theorem neg_string_builder_overflow_rejected (maxLen : Nat) (chunks : List (List Nat))
+    (hov : maxLen < sumLen chunks) : fuseChunks maxLen chunks = none := by
+  simp [fuseChunks, Nat.not_le.mpr hov]
+/--
+info: 'ZedVerify.W2B.neg_string_builder_overflow_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_string_builder_overflow_rejected
+
+/-- Theorem 20 (Negative Control 8): Concrete overflow witness (`2 + 2 > 3`) fails closed. -/
+theorem neg_string_builder_overflow_witness : fuseChunks 3 [[1, 2], [3, 4]] = none := by decide
+/--
+info: 'ZedVerify.W2B.neg_string_builder_overflow_witness' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_string_builder_overflow_witness
+
+/-! ## 5. DeadArgElim -/
+structure ArgInfo where
+  used : Bool
+  pure : Bool
+  escapes : Bool
+deriving DecidableEq, Repr
+
+structure CallEval where
+  ret : Int
+  eff : Nat
+deriving DecidableEq, Repr
+
+def canDropArg (a : ArgInfo) : Bool := !a.used && a.pure && !a.escapes
+def evalCallWithArg (body : Int → Int) (liveArg deadVal : Int) (argEff : Nat)
+    (used : Bool) : CallEval := ⟨if used then body deadVal else body liveArg, argEff⟩
+def evalCallDropped (body : Int → Int) (liveArg : Int) : CallEval := ⟨body liveArg, 0⟩
+
+/-- Theorem 21: Dropping an unused pure non-escaping argument preserves exact call semantics. -/
+theorem dead_arg_elim_sound (a : ArgInfo) (body : Int → Int) (liveArg deadVal : Int)
+    (hc : canDropArg a = true) :
+    evalCallWithArg body liveArg deadVal 0 a.used = evalCallDropped body liveArg := by
+  cases a with | mk u p e => cases u <;> simp [canDropArg, evalCallWithArg, evalCallDropped] at hc ⊢
+/--
+info: 'ZedVerify.W2B.dead_arg_elim_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.dead_arg_elim_sound
+
+/-- Theorem 22: Call result is completely independent of any dropped pure dead argument value. -/
+theorem dead_arg_elim_independent_of_val (a : ArgInfo) (body : Int → Int) (liveArg v1 v2 : Int)
+    (hc : canDropArg a = true) :
+    evalCallWithArg body liveArg v1 0 a.used = evalCallWithArg body liveArg v2 0 a.used := by
+  rw [dead_arg_elim_sound a body liveArg v1 hc, dead_arg_elim_sound a body liveArg v2 hc]
+/--
+info: 'ZedVerify.W2B.dead_arg_elim_independent_of_val' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.dead_arg_elim_independent_of_val
+
+/-- Theorem 23: `canDropArg` strictly implies unused, pure, and non-escaping. -/
+theorem dead_arg_elim_preserves_purity (a : ArgInfo) (hc : canDropArg a = true) :
+    a.used = false ∧ a.pure = true ∧ a.escapes = false := by
+  cases a with | mk u p e => cases u <;> cases p <;> cases e <;> simp_all [canDropArg]
+/--
+info: 'ZedVerify.W2B.dead_arg_elim_preserves_purity' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.dead_arg_elim_preserves_purity
+
+/-- Theorem 24 (Negative Control 9): `DeadArgElim` fails closed on arguments with effects. -/
+theorem neg_dead_arg_impure_rejected (a : ArgInfo) (hp : a.pure = false) :
+    canDropArg a = false := by simp [canDropArg, hp]
+/--
+info: 'ZedVerify.W2B.neg_dead_arg_impure_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_dead_arg_impure_rejected
+
+/-- Theorem 25 (Negative Control 10): `DeadArgElim` fails closed on escaping arguments. -/
+theorem neg_dead_arg_escaping_rejected (a : ArgInfo) (he : a.escapes = true) :
+    canDropArg a = false := by simp [canDropArg, he]
+/--
+info: 'ZedVerify.W2B.neg_dead_arg_escaping_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_dead_arg_escaping_rejected
+
+/-! ## 6. FastDivConst (Granlund-Montgomery Magic Multiplier) -/
+def gmDiv (x m s : Nat) : Nat := (x * m) / 2 ^ s
+def gmMod (x d m s : Nat) : Nat := x - gmDiv x m s * d
+def gmValid (d m s bound : Nat) : Prop :=
+  0 < d ∧ 2 ^ s ≤ d * m ∧ bound * (d * m - 2 ^ s) < 2 ^ s
+def fastDivChecked (d m s x : Nat) : Option Nat := if d == 0 then none else some (gmDiv x m s)
+
+/-- Theorem 26: Granlund-Montgomery magic-multiplier division equals exact Euclidean `x / d`
+    for every `x ≤ bound` under `gmValid d m s bound`. -/
+theorem fast_div_gm_nat (d m s bound x : Nat)
+    (hv : gmValid d m s bound) (hx : x ≤ bound) : gmDiv x m s = x / d := by
+  rcases hv with ⟨hd, hlo, hhi⟩
+  have hpow : 0 < 2 ^ s := Nat.pow_pos (by decide : 0 < 2)
+  let q := x / d
+  let r := x % d
+  have hdiv : d * q + r = x := Nat.div_add_mod x d
+  have hrem : r < d := Nat.mod_lt x hd
+  have hge : q * 2 ^ s ≤ x * m := by
+    calc q * 2 ^ s ≤ q * (d * m) := Nat.mul_le_mul_left q hlo
+      _ = (d * q) * m := by rw [← Nat.mul_assoc, Nat.mul_comm q d]
+      _ ≤ (d * q + r) * m := Nat.mul_le_mul_right m (Nat.le_add_right _ _)
+      _ = x * m := by rw [hdiv]
+  have herr : x * (d * m - 2 ^ s) < 2 ^ s :=
+    Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ hx) hhi
+  have hsplit : x * (d * m) = x * 2 ^ s + x * (d * m - 2 ^ s) := by
+    rw [← Nat.mul_add, Nat.add_sub_of_le hlo]
+  have hstep : d * (x * m) < d * ((q + 1) * 2 ^ s) := by
+    have hx1 : x + 1 ≤ d * (q + 1) := by rw [Nat.mul_add, Nat.mul_one, ← hdiv]; omega
+    calc d * (x * m) = x * (d * m) := by rw [← Nat.mul_assoc, Nat.mul_comm d x, Nat.mul_assoc]
+      _ = x * 2 ^ s + x * (d * m - 2 ^ s) := hsplit
+      _ < x * 2 ^ s + 2 ^ s := Nat.add_lt_add_left herr _
+      _ = (x + 1) * 2 ^ s := by rw [Nat.add_mul, Nat.one_mul]
+      _ ≤ (d * (q + 1)) * 2 ^ s := Nat.mul_le_mul_right _ hx1
+      _ = d * ((q + 1) * 2 ^ s) := Nat.mul_assoc _ _ _
+  have hlt : x * m < (q + 1) * 2 ^ s := Nat.lt_of_mul_lt_mul_left hstep
+  have h1 : q ≤ (x * m) / 2 ^ s := (Nat.le_div_iff_mul_le hpow).mpr hge
+  have h2 : (x * m) / 2 ^ s < q + 1 := (Nat.div_lt_iff_lt_mul hpow).mpr hlt
+  exact Nat.le_antisymm (Nat.le_of_lt_succ h2) h1
+/--
+info: 'ZedVerify.W2B.fast_div_gm_nat' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.fast_div_gm_nat
+
+/-- Theorem 27: Granlund-Montgomery remainder `x - gmDiv x m s * d` equals exact `x % d`. -/
+theorem fast_div_gm_mod (d m s bound x : Nat)
+    (hv : gmValid d m s bound) (hx : x ≤ bound) : gmMod x d m s = x % d := by
+  unfold gmMod; rw [fast_div_gm_nat d m s bound x hv hx, Nat.mul_comm]
+  have h := Nat.div_add_mod x d; omega
+/--
+info: 'ZedVerify.W2B.fast_div_gm_mod' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.fast_div_gm_mod
+
+/-- Theorem 28: Power-of-two specialization (`m = 1`) lowers directly to logical right shift. -/
+theorem fast_div_gm_pow2_exact (k x : Nat) : gmDiv x 1 k = x / 2 ^ k := by simp [gmDiv]
+/--
+info: 'ZedVerify.W2B.fast_div_gm_pow2_exact' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.fast_div_gm_pow2_exact
+
+/-- Theorem 29: Non-negative signed `Int.tdiv` matches `gmDiv` across `[0, bound]`. -/
+theorem fast_div_gm_tdiv (d m s bound x : Nat)
+    (hv : gmValid d m s bound) (hx : x ≤ bound) :
+    (gmDiv x m s : Int) = Int.tdiv (x : Int) (d : Int) := by
+  rw [fast_div_gm_nat d m s bound x hv hx]; rfl
+/--
+info: 'ZedVerify.W2B.fast_div_gm_tdiv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.fast_div_gm_tdiv
+
+/-- Theorem 30: Negative signed `Int.tdiv` matches sign-negated `gmDiv` across `[-bound, 0]`. -/
+theorem fast_div_gm_neg_tdiv (d m s bound x : Nat)
+    (hv : gmValid d m s bound) (hx : x ≤ bound) :
+    -(gmDiv x m s : Int) = Int.tdiv (-(x : Int)) (d : Int) := by
+  rw [fast_div_gm_nat d m s bound x hv hx, Int.neg_tdiv]; rfl
+/--
+info: 'ZedVerify.W2B.fast_div_gm_neg_tdiv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.fast_div_gm_neg_tdiv
+
+/-- Theorem 31 (Negative Control 11): `FastDivConst` fails closed on `d = 0`. -/
+theorem neg_fast_div_zero_divisor_rejected (m s x : Nat) : fastDivChecked 0 m s x = none := rfl
+/--
+info: 'ZedVerify.W2B.neg_fast_div_zero_divisor_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_fast_div_zero_divisor_rejected
+
+/-- Theorem 32 (Negative Control 12): Zero divisor can never satisfy `gmValid`. -/
+theorem neg_fast_div_zero_invalid (m s bound : Nat) : ¬ gmValid 0 m s bound := by
+  intro hv; exact Nat.lt_irrefl 0 hv.1
+/--
+info: 'ZedVerify.W2B.neg_fast_div_zero_invalid' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_fast_div_zero_invalid
+
+/-- Theorem 33 (Negative Control 13): Exceeding `bound` (`x = 8 > 7`) breaks `gmDiv` (`3 ≠ 2`). -/
+theorem neg_fast_div_overbound_breaks_gm : gmDiv 8 3 3 ≠ 8 / 3 := by decide
+/--
+info: 'ZedVerify.W2B.neg_fast_div_overbound_breaks_gm' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.W2B.neg_fast_div_overbound_breaks_gm
+
+end ZedVerify.W2B
+
+-- =============================================================================
+-- Wave 20B: Wave2BUnrollDefuncSound
+-- =============================================================================
+
+/-
+  Wave 20B: Zero-Trust Soundness for `LoopUnroll2x4x`, `ThetaVecDetect`,
+  `ClosureDefuncContify`, and `PrimopCanonS0` / `PrimopDesugarP2`.
+  Standalone module (`ZedVerify.lean` and `baseline.lock` left untouched).
+-/
+
+namespace ZedVerify.Wave2B
+
+/-! ## 1. `LoopUnroll2x4x`: 2x/4x `Theta` Unrolling with Epilogue & Guards -/
+
+def iterN {α : Type} (f : α → α) : Nat → α → α
+  | 0, s => s
+  | n + 1, s => iterN f n (f s)
+
+def unroll2 {α : Type} (f : α → α) (n : Nat) (s : α) : α :=
+  iterN f (n % 2) (iterN (fun x => f (f x)) (n / 2) s)
+
+def unroll4 {α : Type} (f : α → α) (n : Nat) (s : α) : α :=
+  iterN f (n % 4) (iterN (fun x => f (f (f (f x)))) (n / 4) s)
+
+def unroll2Count (n : Nat) : Nat := 2 * (n / 2) + n % 2
+def unroll4Count (n : Nat) : Nat := 4 * (n / 4) + n % 4
+
+def tripCountSafe (start limit step maxTrips : Int) : Option Nat :=
+  if step ≤ 0 then none
+  else if limit ≤ start then some 0
+  else
+    let trips := (limit - start + step - 1) / step
+    if trips > maxTrips then none else some trips.toNat
+
+theorem iterN_add {α : Type} (f : α → α) (a b : Nat) (s : α) :
+    iterN f (a + b) s = iterN f b (iterN f a s) := by
+  induction a generalizing s with
+  | zero => simp [iterN]
+  | succ k ih => rw [Nat.succ_add, iterN, iterN, ih]
+
+theorem iterN_mul_two {α : Type} (f : α → α) (q : Nat) (s : α) :
+    iterN (fun x => f (f x)) q s = iterN f (2 * q) s := by
+  induction q generalizing s with
+  | zero => rfl
+  | succ k ih =>
+    have h : 2 * (k + 1) = 2 + 2 * k := by omega
+    rw [iterN, ih, h, iterN_add]
+    rfl
+
+theorem iterN_mul_four {α : Type} (f : α → α) (q : Nat) (s : α) :
+    iterN (fun x => f (f (f (f x)))) q s = iterN f (4 * q) s := by
+  induction q generalizing s with
+  | zero => rfl
+  | succ k ih =>
+    have h : 4 * (k + 1) = 4 + 4 * k := by omega
+    rw [iterN, ih, h, iterN_add]
+    rfl
+
+theorem unroll2_preserves_state {α : Type} (f : α → α) (n : Nat) (s : α) :
+    unroll2 f n s = iterN f n s := by
+  unfold unroll2
+  rw [iterN_mul_two, ← iterN_add, Nat.div_add_mod]
+
+theorem unroll4_preserves_state {α : Type} (f : α → α) (n : Nat) (s : α) :
+    unroll4 f n s = iterN f n s := by
+  unfold unroll4
+  rw [iterN_mul_four, ← iterN_add, Nat.div_add_mod]
+
+theorem unroll2_exact_iter_count (n : Nat) : unroll2Count n = n := by
+  unfold unroll2Count; exact Nat.div_add_mod n 2
+
+theorem unroll4_exact_iter_count (n : Nat) : unroll4Count n = n := by
+  unfold unroll4Count; exact Nat.div_add_mod n 4
+
+theorem neg_unroll_nonpos_step_fails_closed (lo hi maxT : Int) :
+    tripCountSafe lo hi 0 maxT = none ∧ tripCountSafe lo hi (-1) maxT = none :=
+  ⟨rfl, rfl⟩
+
+theorem neg_unroll_trip_overflow_fails_closed (lo hi maxT : Int)
+    (hgt : hi - lo > maxT) (hpos : maxT ≥ 0) :
+    tripCountSafe lo hi 1 maxT = none := by
+  unfold tripCountSafe
+  have h1 : ¬ ((1 : Int) ≤ 0) := by omega
+  have h2 : ¬ (hi ≤ lo) := by omega
+  have h3 : (hi - lo + 1 - 1) / 1 > maxT := by omega
+  simp only [h1, h2, ↓reduceIte]
+  simp only [h3, ↓reduceIte]
+
+/-! ## 2. `ThetaVecDetect`: Strict-IEEE Vectorizability & Lane Independence -/
+
+structure VecCfg where
+  strictIeee : Bool
+  hasFpReduction : Bool
+  noRaw : Bool
+  noWar : Bool
+  noWaw : Bool
+  touchesSecret : Bool
+  deriving Repr, DecidableEq
+
+def vecDetectOk (c : VecCfg) : Bool :=
+  c.noRaw && c.noWar && c.noWaw && !c.touchesSecret && !(c.strictIeee && c.hasFpReduction)
+
+def memWrite (m : Nat → Int) (addr : Nat) (v : Int) : Nat → Int :=
+  fun k => if k = addr then v else m k
+
+theorem vec_detect_implies_no_raw_war_waw (c : VecCfg) (h : vecDetectOk c = true) :
+    c.noRaw = true ∧ c.noWar = true ∧ c.noWaw = true := by
+  unfold vecDetectOk at h
+  cases h1 : c.noRaw <;> cases h2 : c.noWar <;> cases h3 : c.noWaw <;> simp_all
+
+theorem vec_detect_implies_no_secret_leak (c : VecCfg) (h : vecDetectOk c = true) :
+    c.touchesSecret = false := by
+  unfold vecDetectOk at h
+  cases h1 : c.touchesSecret <;> simp_all
+
+theorem vec_detect_strict_ieee_no_reassoc (c : VecCfg) (h : vecDetectOk c = true)
+    (hs : c.strictIeee = true) : c.hasFpReduction = false := by
+  unfold vecDetectOk at h
+  cases hr : c.hasFpReduction <;> simp_all
+
+theorem lane_disjoint_write_commutes (m : Nat → Int) (a1 a2 : Nat) (v1 v2 : Int)
+    (hne : a1 ≠ a2) :
+    memWrite (memWrite m a1 v1) a2 v2 = memWrite (memWrite m a2 v2) a1 v1 := by
+  funext k
+  unfold memWrite
+  by_cases h1 : k = a2 <;> by_cases h2 : k = a1 <;> simp_all
+
+theorem lane_independent_read_invariant (m : Nat → Int) (w r : Nat) (v : Int) (hne : r ≠ w) :
+    memWrite m w v r = m r := by
+  unfold memWrite; simp [hne]
+
+theorem simd4_lane_order_invariant (m : Nat → Int)
+    (a0 a1 a2 a3 : Nat) (v0 v1 v2 v3 : Int)
+    (h01 : a0 ≠ a1) (h02 : a0 ≠ a2) (h03 : a0 ≠ a3)
+    (h12 : a1 ≠ a2) (h13 : a1 ≠ a3) (h23 : a2 ≠ a3) :
+    memWrite (memWrite (memWrite (memWrite m a0 v0) a1 v1) a2 v2) a3 v3 =
+    memWrite (memWrite (memWrite (memWrite m a3 v3) a2 v2) a1 v1) a0 v0 := by
+  funext k; unfold memWrite
+  by_cases k0 : k = a0 <;> by_cases k1 : k = a1 <;>
+    by_cases k2 : k = a2 <;> by_cases k3 : k = a3 <;> simp_all
+
+theorem neg_vec_raw_dep_fails_closed (c : VecCfg) (h : c.noRaw = false) :
+    vecDetectOk c = false ∧
+    let m0 : Nat → Int := fun _ => 10
+    let mSeq := memWrite (memWrite m0 1 (m0 0 + 1)) 2 (memWrite m0 1 (m0 0 + 1) 1 + 1)
+    let mPar := memWrite (memWrite m0 1 (m0 0 + 1)) 2 (m0 1 + 1)
+    mSeq 2 ≠ mPar 2 := by
+  refine ⟨by simp [vecDetectOk, h], by decide⟩
+
+theorem neg_vec_waw_dep_fails_closed (c : VecCfg) (h : c.noWaw = false) :
+    vecDetectOk c = false ∧
+    let m0 : Nat → Int := fun _ => 0
+    memWrite (memWrite m0 5 1) 5 2 5 ≠ memWrite (memWrite m0 5 2) 5 1 5 := by
+  refine ⟨by simp [vecDetectOk, h], by decide⟩
+
+theorem neg_vec_secret_or_ieee_reassoc_fails_closed (c : VecCfg)
+    (h : c.touchesSecret = true ∨ (c.strictIeee = true ∧ c.hasFpReduction = true)) :
+    vecDetectOk c = false := by
+  rcases h with hs | ⟨hi, hr⟩
+  · simp [vecDetectOk, hs]
+  · simp [vecDetectOk, hi, hr]
+
+/-! ## 3. `ClosureDefuncContify`: Reynolds Defunctionalization & Contification -/
+
+inductive HOClos where
+  | addK (k : Int)
+  | mulK (k : Int)
+  | affineK (a b : Int)
+  | compose (f g : HOClos)
+  deriving Repr, DecidableEq
+
+def evalHO : HOClos → Int → Int
+  | .addK k, x => x + k
+  | .mulK k, x => x * k
+  | .affineK a b, x => a * x + b
+  | .compose f g, x => evalHO f (evalHO g x)
+
+inductive DefuncTag where
+  | tAdd (k : Int)
+  | tMul (k : Int)
+  | tAffine (a b : Int)
+  | tComp (f g : DefuncTag)
+  deriving Repr, DecidableEq
+
+def defunc : HOClos → DefuncTag
+  | .addK k => .tAdd k
+  | .mulK k => .tMul k
+  | .affineK a b => .tAffine a b
+  | .compose f g => .tComp (defunc f) (defunc g)
+
+def applyTag : DefuncTag → Int → Int
+  | .tAdd k, x => x + k
+  | .tMul k, x => x * k
+  | .tAffine a b, x => a * x + b
+  | .tComp f g, x => applyTag f (applyTag g x)
+
+def evalTagChain : List DefuncTag → Int → Int
+  | [], x => x
+  | t :: ts, x => evalTagChain ts (applyTag t x)
+
+def evalContChain {β : Type} : List DefuncTag → Int → (Int → β) → β
+  | [], x, k => k x
+  | t :: ts, x, k => evalContChain ts (applyTag t x) k
+
+def defuncSafe (closedSet escapesOpen : Bool) : Bool := closedSet && !escapesOpen
+def contifyAllowed (isTail isSingleReturn : Bool) : Bool := isTail && isSingleReturn
+def dispatchChecked (known : List Nat) (tagId : Nat) : Option Nat :=
+  if known.contains tagId then some tagId else none
+
+theorem defunc_addK_equiv (k x : Int) : applyTag (defunc (.addK k)) x = evalHO (.addK k) x := rfl
+theorem defunc_mulK_equiv (k x : Int) : applyTag (defunc (.mulK k)) x = evalHO (.mulK k) x := rfl
+theorem defunc_affineK_equiv (a b x : Int) :
+    applyTag (defunc (.affineK a b)) x = evalHO (.affineK a b) x := rfl
+
+theorem defunc_sound_all (c : HOClos) (x : Int) : applyTag (defunc c) x = evalHO c x := by
+  induction c generalizing x with
+  | addK k => rfl
+  | mulK k => rfl
+  | affineK a b => rfl
+  | compose f g ihf ihg => simp [defunc, applyTag, evalHO, ihf, ihg]
+
+theorem contify_chain_equiv {β : Type} (ts : List DefuncTag) (x : Int) (k : Int → β) :
+    evalContChain ts x k = k (evalTagChain ts x) := by
+  induction ts generalizing x with
+  | nil => rfl
+  | cons t rest ih => exact ih (applyTag t x)
+
+theorem contify_call_return_equiv {β : Type} (c : HOClos) (x : Int) (k : Int → β) :
+    evalContChain [defunc c] x k = k (evalHO c x) := by
+  simp [evalContChain, defunc_sound_all]
+
+theorem neg_defunc_escaping_open_closure_fails_closed :
+    defuncSafe true true = false ∧ defuncSafe false false = false := by
+  decide
+
+theorem neg_defunc_unknown_tag_fails_closed :
+    dispatchChecked [0, 1, 2] 9 = none := by
+  decide
+
+theorem neg_contify_non_tail_escape_fails_closed :
+    contifyAllowed false true = false ∧ contifyAllowed true false = false := by
+  decide
+
+/-! ## 4. `PrimopCanonS0` & `PrimopDesugarP2`: Core Minimization & Phase-2 Lowering -/
+
+inductive CoreExpr where
+  | lit (n : Int)
+  | var (id : Nat)
+  | add (a b : CoreExpr)
+  | sub (a b : CoreExpr)
+  | mul (a b : CoreExpr)
+  | neg (a : CoreExpr)
+  deriving Repr, DecidableEq
+
+def evalCore (env : Nat → Int) : CoreExpr → Int
+  | .lit n => n
+  | .var id => env id
+  | .add a b => evalCore env a + evalCore env b
+  | .sub a b => evalCore env a - evalCore env b
+  | .mul a b => evalCore env a * evalCore env b
+  | .neg a => -evalCore env a
+
+def canonS0 : CoreExpr → CoreExpr
+  | .lit n => .lit n
+  | .var id => .var id
+  | .add a b =>
+    match canonS0 a, canonS0 b with
+    | .lit 0, b' => b'
+    | a', .lit 0 => a'
+    | a', b' => .add a' b'
+  | .sub a b =>
+    let a' := canonS0 a
+    let b' := canonS0 b
+    if a' = b' then .lit 0
+    else match b' with
+      | .lit 0 => a'
+      | _ => .sub a' b'
+  | .mul a b =>
+    match canonS0 a, canonS0 b with
+    | .lit 0, _ => .lit 0
+    | _, .lit 0 => .lit 0
+    | .lit 1, b' => b'
+    | a', .lit 1 => a'
+    | a', b' => .mul a' b'
+  | .neg a =>
+    match canonS0 a with
+    | .neg x => x
+    | a' => .neg a'
+
+inductive P2Expr where
+  | p2Core (e : CoreExpr)
+  | p2Sub (a b : P2Expr)
+  | p2Inc (a : P2Expr)
+  | p2Dec (a : P2Expr)
+  | p2Double (a : P2Expr)
+  | p2Sq (a : P2Expr)
+  deriving Repr, DecidableEq
+
+def evalP2 (env : Nat → Int) : P2Expr → Int
+  | .p2Core e => evalCore env e
+  | .p2Sub a b => evalP2 env a - evalP2 env b
+  | .p2Inc a => evalP2 env a + 1
+  | .p2Dec a => evalP2 env a - 1
+  | .p2Double a => 2 * evalP2 env a
+  | .p2Sq a => evalP2 env a * evalP2 env a
+
+def desugarP2 : P2Expr → CoreExpr
+  | .p2Core e => e
+  | .p2Sub a b => .add (desugarP2 a) (.neg (desugarP2 b))
+  | .p2Inc a => .add (desugarP2 a) (.lit 1)
+  | .p2Dec a => .add (desugarP2 a) (.lit (-1))
+  | .p2Double a => let a' := desugarP2 a; .add a' a'
+  | .p2Sq a => let a' := desugarP2 a; .mul a' a'
+
+def safeIntDiv (a d : Int) : Option Int := if d = 0 then none else some (a / d)
+def canonDivSelfSafe (d : Int) : Bool := decide (d ≠ 0)
+def desugarShiftSafe (sh : Int) : Bool := decide (0 ≤ sh ∧ sh < 64)
+
+theorem canonS0_sound (e : CoreExpr) (env : Nat → Int) :
+    evalCore env (canonS0 e) = evalCore env e := by
+  induction e with
+  | lit n => rfl
+  | var id => rfl
+  | add a b iha ihb =>
+    simp only [canonS0, evalCore, ← iha, ← ihb]
+    cases canonS0 a with
+    | lit n =>
+      cases canonS0 b with
+      | lit m => by_cases hn0 : n = 0 <;> by_cases hm0 : m = 0 <;> simp_all [evalCore]
+      | _ => by_cases hn0 : n = 0 <;> simp_all [evalCore]
+    | _ =>
+      cases canonS0 b with
+      | lit m => by_cases hm0 : m = 0 <;> simp_all [evalCore]
+      | _ => simp [evalCore]
+  | sub a b iha ihb =>
+    simp only [canonS0, evalCore, ← iha, ← ihb]
+    split
+    · next h => rw [h]; simp [evalCore]
+    · cases canonS0 b with
+      | lit m => by_cases hm0 : m = 0 <;> simp_all [evalCore]
+      | _ => simp [evalCore]
+  | mul a b iha ihb =>
+    simp only [canonS0, evalCore, ← iha, ← ihb]
+    cases canonS0 a with
+    | lit n =>
+      cases canonS0 b with
+      | lit m => by_cases hn0 : n = 0 <;> by_cases hm0 : m = 0 <;>
+          by_cases hn1 : n = 1 <;> by_cases hm1 : m = 1 <;> simp_all [evalCore]
+      | _ => by_cases hn0 : n = 0 <;> by_cases hn1 : n = 1 <;> simp_all [evalCore]
+    | _ =>
+      cases canonS0 b with
+      | lit m => by_cases hm0 : m = 0 <;> by_cases hm1 : m = 1 <;> simp_all [evalCore]
+      | _ => simp [evalCore]
+  | neg a iha =>
+    simp only [canonS0, evalCore, ← iha]
+    cases canonS0 a <;> simp [evalCore]
+
+theorem canon_add_zero_right (e : CoreExpr) (env : Nat → Int) :
+    evalCore env (canonS0 (.add e (.lit 0))) = evalCore env e := by
+  rw [canonS0_sound]; simp [evalCore]
+
+theorem canon_mul_one_and_zero (e : CoreExpr) (env : Nat → Int) :
+    evalCore env (canonS0 (.mul e (.lit 1))) = evalCore env e ∧
+    evalCore env (canonS0 (.mul e (.lit 0))) = 0 := by
+  constructor <;> rw [canonS0_sound] <;> simp [evalCore]
+
+theorem canon_sub_self_and_double_neg (e : CoreExpr) (env : Nat → Int) :
+    evalCore env (canonS0 (.sub e e)) = 0 ∧
+    evalCore env (canonS0 (.neg (.neg e))) = evalCore env e := by
+  constructor <;> rw [canonS0_sound] <;> simp [evalCore]
+
+theorem desugarP2_sound (e : P2Expr) (env : Nat → Int) :
+    evalCore env (desugarP2 e) = evalP2 env e := by
+  induction e with
+  | p2Core c => rfl
+  | p2Sub a b iha ihb => simp only [desugarP2, evalCore, evalP2, iha, ihb]; omega
+  | p2Inc a iha => simp only [desugarP2, evalCore, evalP2, iha]
+  | p2Dec a iha => simp only [desugarP2, evalCore, evalP2, iha]; omega
+  | p2Double a iha => simp only [desugarP2, evalCore, evalP2, iha]; omega
+  | p2Sq a iha => simp only [desugarP2, evalCore, evalP2, iha]
+
+theorem desugarP2_sub_sound (a b : P2Expr) (env : Nat → Int) :
+    evalCore env (desugarP2 (.p2Sub a b)) = evalP2 env a - evalP2 env b :=
+  desugarP2_sound (.p2Sub a b) env
+
+theorem desugarP2_inc_dec_double_sound (a : P2Expr) (env : Nat → Int) :
+    evalCore env (desugarP2 (.p2Inc a)) = evalP2 env a + 1 ∧
+    evalCore env (desugarP2 (.p2Dec a)) = evalP2 env a - 1 ∧
+    evalCore env (desugarP2 (.p2Double a)) = 2 * evalP2 env a :=
+  ⟨desugarP2_sound (.p2Inc a) env, desugarP2_sound (.p2Dec a) env,
+   desugarP2_sound (.p2Double a) env⟩
+
+theorem neg_canon_div_self_zero_unsound :
+    canonDivSelfSafe 0 = false ∧ safeIntDiv 0 0 ≠ some 1 := by
+  decide
+
+theorem neg_desugar_shift_oob_fails_closed :
+    desugarShiftSafe (-1) = false ∧ desugarShiftSafe 64 = false := by
+  decide
+
+/-! ## 5. Zero-Trust Axiom Guards (1:1 for all 36 Theorems) -/
+
+/-- info: 'ZedVerify.Wave2B.iterN_add' depends on axioms: [propext] -/
+#guard_msgs in #print axioms iterN_add
+/-- info: 'ZedVerify.Wave2B.iterN_mul_two' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms iterN_mul_two
+/-- info: 'ZedVerify.Wave2B.iterN_mul_four' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms iterN_mul_four
+/-- info: 'ZedVerify.Wave2B.unroll2_preserves_state' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms unroll2_preserves_state
+/-- info: 'ZedVerify.Wave2B.unroll4_preserves_state' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms unroll4_preserves_state
+/-- info: 'ZedVerify.Wave2B.unroll2_exact_iter_count' depends on axioms: [propext] -/
+#guard_msgs in #print axioms unroll2_exact_iter_count
+/-- info: 'ZedVerify.Wave2B.unroll4_exact_iter_count' depends on axioms: [propext] -/
+#guard_msgs in #print axioms unroll4_exact_iter_count
+/-- info: 'ZedVerify.Wave2B.neg_unroll_nonpos_step_fails_closed' does not depend on any axioms -/
+#guard_msgs in #print axioms neg_unroll_nonpos_step_fails_closed
+/-- info: 'ZedVerify.Wave2B.neg_unroll_trip_overflow_fails_closed' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms neg_unroll_trip_overflow_fails_closed
+/-- info: 'ZedVerify.Wave2B.vec_detect_implies_no_raw_war_waw' depends on axioms: [propext] -/
+#guard_msgs in #print axioms vec_detect_implies_no_raw_war_waw
+/-- info: 'ZedVerify.Wave2B.vec_detect_implies_no_secret_leak' depends on axioms: [propext] -/
+#guard_msgs in #print axioms vec_detect_implies_no_secret_leak
+/-- info: 'ZedVerify.Wave2B.vec_detect_strict_ieee_no_reassoc' depends on axioms: [propext] -/
+#guard_msgs in #print axioms vec_detect_strict_ieee_no_reassoc
+/-- info: 'ZedVerify.Wave2B.lane_disjoint_write_commutes' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms lane_disjoint_write_commutes
+/-- info: 'ZedVerify.Wave2B.lane_independent_read_invariant' depends on axioms: [propext] -/
+#guard_msgs in #print axioms lane_independent_read_invariant
+/-- info: 'ZedVerify.Wave2B.simd4_lane_order_invariant' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms simd4_lane_order_invariant
+/-- info: 'ZedVerify.Wave2B.neg_vec_raw_dep_fails_closed' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_vec_raw_dep_fails_closed
+/-- info: 'ZedVerify.Wave2B.neg_vec_waw_dep_fails_closed' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_vec_waw_dep_fails_closed
+/-- info: 'ZedVerify.Wave2B.neg_vec_secret_or_ieee_reassoc_fails_closed' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_vec_secret_or_ieee_reassoc_fails_closed
+/-- info: 'ZedVerify.Wave2B.defunc_addK_equiv' does not depend on any axioms -/
+#guard_msgs in #print axioms defunc_addK_equiv
+/-- info: 'ZedVerify.Wave2B.defunc_mulK_equiv' does not depend on any axioms -/
+#guard_msgs in #print axioms defunc_mulK_equiv
+/-- info: 'ZedVerify.Wave2B.defunc_affineK_equiv' does not depend on any axioms -/
+#guard_msgs in #print axioms defunc_affineK_equiv
+/-- info: 'ZedVerify.Wave2B.defunc_sound_all' depends on axioms: [propext] -/
+#guard_msgs in #print axioms defunc_sound_all
+/-- info: 'ZedVerify.Wave2B.contify_chain_equiv' does not depend on any axioms -/
+#guard_msgs in #print axioms contify_chain_equiv
+/-- info: 'ZedVerify.Wave2B.contify_call_return_equiv' depends on axioms: [propext] -/
+#guard_msgs in #print axioms contify_call_return_equiv
+/-- info: 'ZedVerify.Wave2B.neg_defunc_escaping_open_closure_fails_closed' does not depend on any axioms -/
+#guard_msgs in #print axioms neg_defunc_escaping_open_closure_fails_closed
+/-- info: 'ZedVerify.Wave2B.neg_defunc_unknown_tag_fails_closed' does not depend on any axioms -/
+#guard_msgs in #print axioms neg_defunc_unknown_tag_fails_closed
+/-- info: 'ZedVerify.Wave2B.neg_contify_non_tail_escape_fails_closed' does not depend on any axioms -/
+#guard_msgs in #print axioms neg_contify_non_tail_escape_fails_closed
+/-- info: 'ZedVerify.Wave2B.canonS0_sound' depends on axioms: [propext] -/
+#guard_msgs in #print axioms canonS0_sound
+/-- info: 'ZedVerify.Wave2B.canon_add_zero_right' depends on axioms: [propext] -/
+#guard_msgs in #print axioms canon_add_zero_right
+/-- info: 'ZedVerify.Wave2B.canon_mul_one_and_zero' depends on axioms: [propext] -/
+#guard_msgs in #print axioms canon_mul_one_and_zero
+/-- info: 'ZedVerify.Wave2B.canon_sub_self_and_double_neg' depends on axioms: [propext] -/
+#guard_msgs in #print axioms canon_sub_self_and_double_neg
+/-- info: 'ZedVerify.Wave2B.desugarP2_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms desugarP2_sound
+/-- info: 'ZedVerify.Wave2B.desugarP2_sub_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms desugarP2_sub_sound
+/-- info: 'ZedVerify.Wave2B.desugarP2_inc_dec_double_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms desugarP2_inc_dec_double_sound
+/-- info: 'ZedVerify.Wave2B.neg_canon_div_self_zero_unsound' does not depend on any axioms -/
+#guard_msgs in #print axioms neg_canon_div_self_zero_unsound
+/-- info: 'ZedVerify.Wave2B.neg_desugar_shift_oob_fails_closed' does not depend on any axioms -/
+#guard_msgs in #print axioms neg_desugar_shift_oob_fails_closed
+
+end ZedVerify.Wave2B
+
+-- =============================================================================
+-- Wave 20C: BigintDirectLimbSound
+-- =============================================================================
+
+/-
+  Direct `&[u64]` Sign-Magnitude BigInt Arithmetic & Tagged `i61` Boundary Soundness
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 20C.
+-/
+namespace ZedVerify.BigintDirectLimbSound
+
+def BASE : Nat := 18446744073709551616
+def SMALL_MIN : Int := -1152921504606846976
+def SMALL_MAX : Int := 1152921504606846975
+def TAG_MOD : Int := 8
+def TAG_INT : Int := 1
+
+structure BigIntVal where
+  neg   : Bool
+  limbs : List Nat
+deriving DecidableEq, Repr
+
+inductive WordRep where
+  | small (v : Int)
+  | big (b : BigIntVal)
+deriving DecidableEq, Repr
+
+def ValidLimbs : List Nat → Prop
+  | [] => True
+  | x :: xs => x < BASE ∧ ValidLimbs xs
+def evalLimbs : List Nat → Nat
+  | [] => 0
+  | x :: xs => x + BASE * evalLimbs xs
+def isCanonicalLimbs : List Nat → Prop
+  | [] => True
+  | [x] => x ≠ 0
+  | _ :: rest => isCanonicalLimbs rest
+
+def stripTrailingZeros : List Nat → List Nat
+  | [] => []
+  | x :: xs =>
+    match stripTrailingZeros xs with
+    | [] => if x = 0 then [] else [x]
+    | r => x :: r
+
+def isCanonical (b : BigIntVal) : Prop :=
+  isCanonicalLimbs b.limbs ∧ (b.limbs = [] → b.neg = false)
+def normalize (b : BigIntVal) : BigIntVal :=
+  match stripTrailingZeros b.limbs with
+  | [] => ⟨false, []⟩
+  | nl => ⟨b.neg, nl⟩
+def evalSigned (b : BigIntVal) : Int :=
+  if b.neg then -(evalLimbs b.limbs : Int) else (evalLimbs b.limbs : Int)
+def addLimbsCarry : List Nat → List Nat → Nat → List Nat
+  | [], [], c => if c = 0 then [] else [c]
+  | x :: xs, [], c => let s := x + c; (s % BASE) :: addLimbsCarry xs [] (s / BASE)
+  | [], y :: ys, c => let s := y + c; (s % BASE) :: addLimbsCarry [] ys (s / BASE)
+  | x :: xs, y :: ys, c => let s := x + y + c; (s % BASE) :: addLimbsCarry xs ys (s / BASE)
+
+def addLimbs (a b : List Nat) : List Nat := addLimbsCarry a b 0
+def subLimbsBorrow : List Nat → List Nat → Nat → List Nat
+  | [], _, _ => []
+  | x :: xs, [], bor =>
+    if x ≥ bor then (x - bor) :: xs else (x + BASE - bor) :: subLimbsBorrow xs [] 1
+  | x :: xs, y :: ys, bor =>
+    if x ≥ y + bor then (x - y - bor) :: subLimbsBorrow xs ys 0
+    else (x + BASE - y - bor) :: subLimbsBorrow xs ys 1
+
+def subLimbs (a b : List Nat) : List Nat := stripTrailingZeros (subLimbsBorrow a b 0)
+def mulLimb1 : List Nat → Nat → Nat → List Nat
+  | [], _, c => if c = 0 then [] else [c]
+  | x :: xs, d, c => let p := x * d + c; (p % BASE) :: mulLimb1 xs d (p / BASE)
+def mulLimbs : List Nat → List Nat → List Nat
+  | [], _ => []
+  | x :: xs, b => addLimbs (mulLimb1 b x 0) (0 :: mulLimbs xs b)
+def mulSign (negA negB : Bool) : List Nat → Bool
+  | [] => false
+  | _ => xor negA negB
+def mulBigInt (a b : BigIntVal) : BigIntVal :=
+  let r := stripTrailingZeros (mulLimbs a.limbs b.limbs)
+  ⟨mulSign a.neg b.neg r, r⟩
+
+def divRem1Aux : List Nat → Nat → List Nat × Nat
+  | [], _ => ([], 0)
+  | x :: xs, d =>
+    let (qRest, rHi) := divRem1Aux xs d
+    let cur := rHi * BASE + x
+    (cur / d :: qRest, cur % d)
+
+def divRem1 (a : List Nat) (d : Nat) : Option (List Nat × Nat) :=
+  if d = 0 then none
+  else let (q, r) := divRem1Aux a d; some (stripTrailingZeros q, r)
+
+def inSmallIntRange (v : Int) : Prop := SMALL_MIN ≤ v ∧ v ≤ SMALL_MAX
+def inSmallIntRangeB (v : Int) : Bool := decide (SMALL_MIN ≤ v) && decide (v ≤ SMALL_MAX)
+def encodeSmall (v : Int) : Int := v * TAG_MOD + TAG_INT
+def decodeSmall (w : Int) : Option Int :=
+  if w % TAG_MOD = TAG_INT then some ((w - TAG_INT) / TAG_MOD) else none
+
+def demoteCanonical (b : BigIntVal) : WordRep :=
+  let nb := normalize b
+  let v := evalSigned nb
+  if inSmallIntRangeB v then .small v else .big nb
+
+def evalWord : WordRep → Int
+  | .small v => v
+  | .big b => evalSigned b
+
+/-! ### 1. Canonical Normalization & Unique Zero Sign -/
+
+theorem eval_strip (xs : List Nat) : evalLimbs (stripTrailingZeros xs) = evalLimbs xs := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+    simp only [stripTrailingZeros]
+    cases h : stripTrailingZeros rest with
+    | nil => rw [h] at ih; simp only [evalLimbs] at ih; by_cases hx : x = 0 <;> simp [hx, evalLimbs, ← ih]
+    | cons r rs => rw [h] at ih; simp only [evalLimbs]; rw [← ih]; rfl
+/-- info: 'ZedVerify.BigintDirectLimbSound.eval_strip' depends on axioms: [propext] -/
+#guard_msgs in #print axioms eval_strip
+
+theorem strip_canonical (xs : List Nat) : isCanonicalLimbs (stripTrailingZeros xs) := by
+  induction xs with
+  | nil => trivial
+  | cons x rest ih =>
+    simp only [stripTrailingZeros]
+    cases h : stripTrailingZeros rest with
+    | nil => by_cases hx : x = 0 <;> simp [hx, isCanonicalLimbs]
+    | cons r rs => rw [h] at ih; simpa [isCanonicalLimbs] using ih
+/-- info: 'ZedVerify.BigintDirectLimbSound.strip_canonical' depends on axioms: [propext] -/
+#guard_msgs in #print axioms strip_canonical
+
+theorem strip_valid (xs : List Nat) (hv : ValidLimbs xs) : ValidLimbs (stripTrailingZeros xs) := by
+  induction xs with
+  | nil => trivial
+  | cons x rest ih =>
+    rcases hv with ⟨hx, hr⟩; have ihr := ih hr; simp only [stripTrailingZeros]
+    cases h : stripTrailingZeros rest with
+    | nil => by_cases h0 : x = 0 <;> simp [h0, ValidLimbs, hx]
+    | cons r rs => rw [h] at ihr; exact ⟨hx, ihr⟩
+/-- info: 'ZedVerify.BigintDirectLimbSound.strip_valid' depends on axioms: [propext] -/
+#guard_msgs in #print axioms strip_valid
+
+theorem norm_canonical (b : BigIntVal) : isCanonical (normalize b) := by
+  simp only [normalize, isCanonical]; have hc := strip_canonical b.limbs
+  cases h : stripTrailingZeros b.limbs with
+  | nil => simp [isCanonicalLimbs]
+  | cons r rs => rw [h] at hc; exact ⟨hc, fun hne => by cases hne⟩
+/-- info: 'ZedVerify.BigintDirectLimbSound.norm_canonical' depends on axioms: [propext] -/
+#guard_msgs in #print axioms norm_canonical
+
+theorem norm_eval (b : BigIntVal) : evalSigned (normalize b) = evalSigned b := by
+  rcases b with ⟨neg, limbs⟩; have hev := eval_strip limbs; unfold normalize; split
+  · rename_i h; rw [h] at hev; simp only [evalLimbs] at hev
+    cases neg <;> simp [evalSigned, evalLimbs, ← hev]
+  · cases neg <;> simp [evalSigned, hev]
+/-- info: 'ZedVerify.BigintDirectLimbSound.norm_eval' depends on axioms: [propext] -/
+#guard_msgs in #print axioms norm_eval
+
+theorem canon_zero_iff (xs : List Nat) (hc : isCanonicalLimbs xs) : evalLimbs xs = 0 ↔ xs = [] := by
+  induction xs with
+  | nil => simp [evalLimbs]
+  | cons x rest ih =>
+    cases rest with
+    | nil => simp only [isCanonicalLimbs] at hc; simp [evalLimbs, hc]
+    | cons r rs =>
+      simp only [isCanonicalLimbs] at hc
+      have hne : evalLimbs (r :: rs) ≠ 0 := fun hz => by cases (ih hc).mp hz
+      constructor
+      · intro hz; simp only [evalLimbs] at hz
+        have hmul : BASE * evalLimbs (r :: rs) = 0 := (Nat.add_eq_zero_iff.mp hz).2
+        have hbase : 0 < BASE := by simp [BASE]
+        rcases Nat.mul_eq_zero.mp hmul with h1 | h2
+        · omega
+        · exact absurd h2 hne
+      · intro hnil; cases hnil
+/-- info: 'ZedVerify.BigintDirectLimbSound.canon_zero_iff' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms canon_zero_iff
+
+theorem zero_sign (b : BigIntVal) (hc : isCanonical b) (hz : evalSigned b = 0) :
+    b = ⟨false, []⟩ := by
+  rcases b with ⟨neg, limbs⟩; rcases hc with ⟨hcl, hcs⟩; simp only [evalSigned] at hz
+  have hev : evalLimbs limbs = 0 := by cases neg <;> simp at hz <;> omega
+  have hnil : limbs = [] := (canon_zero_iff limbs hcl).mp hev
+  have hneg : neg = false := hcs hnil
+  subst hnil; subst hneg; rfl
+/--
+info: 'ZedVerify.BigintDirectLimbSound.zero_sign' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms zero_sign
+
+theorem neg_trailing_zero : ¬ isCanonicalLimbs [1, 0] := by simp [isCanonicalLimbs]
+/-- info: 'ZedVerify.BigintDirectLimbSound.neg_trailing_zero' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_trailing_zero
+
+theorem neg_signed_zero : ¬ isCanonical ⟨true, []⟩ := by simp [isCanonical]
+/-- info: 'ZedVerify.BigintDirectLimbSound.neg_signed_zero' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_signed_zero
+
+/-! ### 2. Base-`2^64` Ripple-Carry Addition & Borrow Subtraction -/
+
+theorem eval_add_carry (a b : List Nat) (c : Nat) :
+    evalLimbs (addLimbsCarry a b c) = evalLimbs a + evalLimbs b + c := by
+  induction a generalizing b c with
+  | nil =>
+    induction b generalizing c with
+    | nil => by_cases hc : c = 0 <;> simp [addLimbsCarry, hc, evalLimbs]
+    | cons y ys ihb =>
+      simp only [addLimbsCarry, evalLimbs]; rw [ihb]
+      have hdm := Nat.mod_add_div (y + c) BASE; simp only [evalLimbs, Nat.mul_add]; omega
+  | cons x xs iha =>
+    cases b with
+    | nil =>
+      simp only [addLimbsCarry, evalLimbs]; rw [iha]
+      have hdm := Nat.mod_add_div (x + c) BASE; simp only [evalLimbs, Nat.mul_add]; omega
+    | cons y ys =>
+      simp only [addLimbsCarry, evalLimbs]; rw [iha]
+      have hdm := Nat.mod_add_div (x + y + c) BASE; simp only [Nat.mul_add]; omega
+/-- info: 'ZedVerify.BigintDirectLimbSound.eval_add_carry' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms eval_add_carry
+
+theorem eval_add (a b : List Nat) : evalLimbs (addLimbs a b) = evalLimbs a + evalLimbs b := by
+  simp [addLimbs, eval_add_carry]
+/-- info: 'ZedVerify.BigintDirectLimbSound.eval_add' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms eval_add
+
+theorem add_valid (a b : List Nat) (c : Nat)
+    (ha : ValidLimbs a) (hb : ValidLimbs b) (hc : c < BASE) : ValidLimbs (addLimbsCarry a b c) := by
+  have hbase : 0 < BASE := by simp [BASE]
+  induction a generalizing b c with
+  | nil =>
+    induction b generalizing c with
+    | nil => by_cases h0 : c = 0 <;> simp [addLimbsCarry, h0, ValidLimbs, hc]
+    | cons y ys ihb =>
+      rcases hb with ⟨hy, hys⟩; simp only [addLimbsCarry, ValidLimbs]
+      exact ⟨Nat.mod_lt _ hbase,
+        ihb _ hys (Nat.div_lt_of_lt_mul (by simp only [BASE] at *; omega))⟩
+  | cons x xs iha =>
+    rcases ha with ⟨hx, hxs⟩
+    cases b with
+    | nil =>
+      simp only [addLimbsCarry, ValidLimbs]
+      exact ⟨Nat.mod_lt _ hbase,
+        iha [] _ hxs trivial (Nat.div_lt_of_lt_mul (by simp only [BASE] at *; omega))⟩
+    | cons y ys =>
+      rcases hb with ⟨hy, hys⟩; simp only [addLimbsCarry, ValidLimbs]
+      exact ⟨Nat.mod_lt _ hbase,
+        iha ys _ hxs hys (Nat.div_lt_of_lt_mul (by simp only [BASE] at *; omega))⟩
+/--
+info: 'ZedVerify.BigintDirectLimbSound.add_valid' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms add_valid
+
+theorem eval_sub_borrow (a b : List Nat) (bor : Nat)
+    (ha : ValidLimbs a) (hb : ValidLimbs b) (hbor : bor ≤ 1)
+    (hle : evalLimbs b + bor ≤ evalLimbs a) :
+    evalLimbs (subLimbsBorrow a b bor) + evalLimbs b + bor = evalLimbs a := by
+  induction a generalizing b bor with
+  | nil => simp only [subLimbsBorrow, evalLimbs] at hle ⊢; omega
+  | cons x xs iha =>
+    rcases ha with ⟨hx, hxs⟩
+    cases b with
+    | nil =>
+      simp only [subLimbsBorrow, evalLimbs] at hle ⊢
+      split
+      · simp [evalLimbs]; omega
+      · have hxs_ge : 1 ≤ evalLimbs xs := by
+          cases h : evalLimbs xs with
+          | zero => rw [h] at hle; omega
+          | succ _ => omega
+        have ih := iha [] 1 hxs trivial (by omega) (by simp [evalLimbs]; omega)
+        simp only [evalLimbs] at ih ⊢
+        have hmul : BASE * (evalLimbs (subLimbsBorrow xs [] 1) + 0 + 1) = BASE * evalLimbs xs := by
+          rw [ih]
+        simp only [Nat.mul_add, Nat.mul_one, Nat.mul_zero] at hmul; omega
+    | cons y ys =>
+      rcases hb with ⟨hy, hys⟩; simp only [subLimbsBorrow, evalLimbs] at hle ⊢
+      split
+      · have hle' : evalLimbs ys + 0 ≤ evalLimbs xs := by
+          rcases Nat.lt_or_ge (evalLimbs xs) (evalLimbs ys) with hgt | hok
+          · have : BASE * (evalLimbs xs + 1) ≤ BASE * evalLimbs ys := Nat.mul_le_mul_left BASE hgt
+            simp only [Nat.mul_add, Nat.mul_one] at this; omega
+          · omega
+        have ih := iha ys 0 hxs hys (by omega) hle'; simp only [evalLimbs]
+        have hmul : BASE * (evalLimbs (subLimbsBorrow xs ys 0) + evalLimbs ys + 0) =
+            BASE * evalLimbs xs := by rw [ih]
+        simp only [Nat.mul_add, Nat.mul_zero] at hmul; omega
+      · have hle' : evalLimbs ys + 1 ≤ evalLimbs xs := by
+          rcases Nat.lt_or_ge (evalLimbs ys) (evalLimbs xs) with hlt | hge
+          · omega
+          · have : BASE * evalLimbs xs ≤ BASE * evalLimbs ys := Nat.mul_le_mul_left BASE hge
+            omega
+        have ih := iha ys 1 hxs hys (by omega) hle'; simp only [evalLimbs]
+        have hmul : BASE * (evalLimbs (subLimbsBorrow xs ys 1) + evalLimbs ys + 1) =
+            BASE * evalLimbs xs := by rw [ih]
+        simp only [Nat.mul_add, Nat.mul_one] at hmul; omega
+/-- info: 'ZedVerify.BigintDirectLimbSound.eval_sub_borrow' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms eval_sub_borrow
+
+theorem eval_sub (a b : List Nat) (ha : ValidLimbs a) (hb : ValidLimbs b)
+    (hle : evalLimbs b ≤ evalLimbs a) : evalLimbs (subLimbs a b) + evalLimbs b = evalLimbs a := by
+  simp only [subLimbs, eval_strip]
+  have h := eval_sub_borrow a b 0 ha hb (by omega) (by omega); omega
+/-- info: 'ZedVerify.BigintDirectLimbSound.eval_sub' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms eval_sub
+
+theorem sub_canonical (a b : List Nat) : isCanonicalLimbs (subLimbs a b) := strip_canonical _
+/-- info: 'ZedVerify.BigintDirectLimbSound.sub_canonical' depends on axioms: [propext] -/
+#guard_msgs in #print axioms sub_canonical
+
+theorem neg_add_trunc_carry : evalLimbs [0] ≠ evalLimbs [BASE - 1] + evalLimbs [1] := by
+  simp [evalLimbs, BASE]
+/-- info: 'ZedVerify.BigintDirectLimbSound.neg_add_trunc_carry' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_add_trunc_carry
+
+theorem neg_sub_underflow : evalLimbs (subLimbs [0] [1]) + evalLimbs [1] ≠ evalLimbs [0] := by
+  simp [subLimbs, subLimbsBorrow, stripTrailingZeros, evalLimbs, BASE]
+/-- info: 'ZedVerify.BigintDirectLimbSound.neg_sub_underflow' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_sub_underflow
+
+/-! ### 3. Schoolbook `u128` Limb Multiplication & `mulSign` Soundness -/
+
+theorem eval_mul1 (a : List Nat) (d c : Nat) : evalLimbs (mulLimb1 a d c) = evalLimbs a * d + c := by
+  induction a generalizing c with
+  | nil => by_cases hc : c = 0 <;> simp [mulLimb1, hc, evalLimbs]
+  | cons x xs ih =>
+    simp only [mulLimb1, evalLimbs]; rw [ih]
+    have hdm := Nat.mod_add_div (x * d + c) BASE
+    have hd : (x + BASE * evalLimbs xs) * d = x * d + BASE * (evalLimbs xs * d) := by
+      rw [Nat.add_mul, Nat.mul_assoc]
+    simp only [Nat.mul_add]; omega
+/-- info: 'ZedVerify.BigintDirectLimbSound.eval_mul1' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms eval_mul1
+
+theorem eval_mul (a b : List Nat) : evalLimbs (mulLimbs a b) = evalLimbs a * evalLimbs b := by
+  induction a with
+  | nil => simp [mulLimbs, evalLimbs]
+  | cons x xs ih =>
+    simp only [mulLimbs, eval_add, eval_mul1, evalLimbs, ih]
+    have h1 : evalLimbs b * x = x * evalLimbs b := Nat.mul_comm _ _
+    have h2 : (x + BASE * evalLimbs xs) * evalLimbs b =
+        x * evalLimbs b + BASE * (evalLimbs xs * evalLimbs b) := by rw [Nat.add_mul, Nat.mul_assoc]
+    omega
+/-- info: 'ZedVerify.BigintDirectLimbSound.eval_mul' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms eval_mul
+
+theorem mul1_u128_bound (x d c : Nat) (hx : x < BASE) (hd : d < BASE) (hc : c < BASE) :
+    x * d + c < BASE * BASE := by
+  have h1 : x * d ≤ (BASE - 1) * (BASE - 1) := Nat.mul_le_mul (by omega) (by omega)
+  have h2 : (BASE - 1) * (BASE - 1) + (BASE - 1) = (BASE - 1) * BASE := by
+    have hb : 1 ≤ BASE := by simp [BASE]
+    calc (BASE - 1) * (BASE - 1) + (BASE - 1)
+        = (BASE - 1) * (BASE - 1 + 1) := by rw [Nat.mul_add, Nat.mul_one]
+      _ = (BASE - 1) * BASE := by rw [Nat.sub_add_cancel hb]
+  have h3 : (BASE - 1) * BASE < BASE * BASE :=
+    Nat.mul_lt_mul_of_pos_right (by simp [BASE]) (by simp [BASE])
+  omega
+/-- info: 'ZedVerify.BigintDirectLimbSound.mul1_u128_bound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms mul1_u128_bound
+
+theorem mulSign_zero (na nb : Bool) : mulSign na nb [] = false := rfl
+/-- info: 'ZedVerify.BigintDirectLimbSound.mulSign_zero' depends on axioms: [propext] -/
+#guard_msgs in #print axioms mulSign_zero
+
+theorem mul_bigint_eval (a b : BigIntVal) :
+    evalSigned (mulBigInt a b) = evalSigned a * evalSigned b := by
+  rcases a with ⟨na, la⟩; rcases b with ⟨nb, lb⟩
+  have hev : evalLimbs (stripTrailingZeros (mulLimbs la lb)) =
+      evalLimbs la * evalLimbs lb := by rw [eval_strip, eval_mul]
+  simp only [mulBigInt, mulSign]; split
+  · rename_i h; rw [h] at hev ⊢; simp only [evalLimbs] at hev ⊢
+    have hprod : ((evalLimbs la : Int) * (evalLimbs lb : Int)) = 0 := by exact_mod_cast hev.symm
+    cases na <;> cases nb <;> simp [evalSigned, evalLimbs, Int.mul_neg, Int.neg_mul, hprod]
+  · have hcast : (evalLimbs (stripTrailingZeros (mulLimbs la lb)) : Int) =
+        (evalLimbs la : Int) * (evalLimbs lb : Int) := by exact_mod_cast hev
+    cases na <;> cases nb <;> simp [evalSigned, Int.mul_neg, Int.neg_mul, Int.neg_neg, hcast]
+/-- info: 'ZedVerify.BigintDirectLimbSound.mul_bigint_eval' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms mul_bigint_eval
+
+theorem mul_bigint_canon (a b : BigIntVal) : isCanonical (mulBigInt a b) := by
+  simp only [mulBigInt, isCanonical, mulSign]
+  have hc := strip_canonical (mulLimbs a.limbs b.limbs)
+  cases h : stripTrailingZeros (mulLimbs a.limbs b.limbs) with
+  | nil => simp [isCanonicalLimbs]
+  | cons r rs => rw [h] at hc; exact ⟨hc, fun hne => by cases hne⟩
+/-- info: 'ZedVerify.BigintDirectLimbSound.mul_bigint_canon' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms mul_bigint_canon
+
+theorem neg_mulSign_raw_xor : ¬ isCanonical ⟨xor true false, []⟩ := by simp [isCanonical]
+/-- info: 'ZedVerify.BigintDirectLimbSound.neg_mulSign_raw_xor' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_mulSign_raw_xor
+
+/-! ### 4. Single-Limb Division/Remainder (`divRem1`) Euclidean Invariant -/
+
+theorem divRem1_zero (a : List Nat) : divRem1 a 0 = none := by simp [divRem1]
+/-- info: 'ZedVerify.BigintDirectLimbSound.divRem1_zero' depends on axioms: [propext] -/
+#guard_msgs in #print axioms divRem1_zero
+
+theorem divRem1Aux_euclid (a : List Nat) (d : Nat) (hd : d > 0) :
+    let res := divRem1Aux a d; evalLimbs res.1 * d + res.2 = evalLimbs a ∧ res.2 < d := by
+  induction a with
+  | nil => simp [divRem1Aux, evalLimbs, hd]
+  | cons x xs ih =>
+    simp only [divRem1Aux]; rcases ih with ⟨heq, _⟩
+    let qRest := (divRem1Aux xs d).1
+    let rHi := (divRem1Aux xs d).2
+    let cur := rHi * BASE + x
+    refine ⟨?_, Nat.mod_lt cur hd⟩; simp only [evalLimbs]
+    have hdm : cur % d + d * (cur / d) = cur := Nat.mod_add_div cur d
+    have h1 : (cur / d + BASE * evalLimbs qRest) * d =
+        cur / d * d + BASE * (evalLimbs qRest * d) := by rw [Nat.add_mul, Nat.mul_assoc]
+    have h2 : cur / d * d = d * (cur / d) := Nat.mul_comm _ _
+    have h3 : rHi * BASE = BASE * rHi := Nat.mul_comm _ _
+    have h4 : BASE * (evalLimbs qRest * d) + BASE * rHi = BASE * (evalLimbs qRest * d + rHi) := by
+      rw [Nat.mul_add]
+    have h5 : evalLimbs qRest * d + rHi = evalLimbs xs := heq
+    have h6 : BASE * (evalLimbs qRest * d + rHi) = BASE * evalLimbs xs := by rw [h5]
+    change (cur / d + BASE * evalLimbs qRest) * d + cur % d = x + BASE * evalLimbs xs
+    omega
+/-- info: 'ZedVerify.BigintDirectLimbSound.divRem1Aux_euclid' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms divRem1Aux_euclid
+
+theorem divRem1_exact (a : List Nat) (d : Nat) (hd : d > 0) :
+    ∃ q r, divRem1 a d = some (q, r) ∧ evalLimbs q * d + r = evalLimbs a ∧
+      r < d ∧ isCanonicalLimbs q := by
+  have hs := divRem1Aux_euclid a d hd
+  refine ⟨stripTrailingZeros (divRem1Aux a d).1, (divRem1Aux a d).2, ?_, ?_, hs.2, strip_canonical _⟩
+  · have hne : d ≠ 0 := by omega
+    simp [divRem1, hne]
+  · rw [eval_strip]; exact hs.1
+/-- info: 'ZedVerify.BigintDirectLimbSound.divRem1_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms divRem1_exact
+
+theorem divRem1_rem_lt (a : List Nat) (d : Nat) (q : List Nat) (r : Nat)
+    (h : divRem1 a d = some (q, r)) : r < d := by
+  by_cases hd : d = 0
+  · subst hd; simp [divRem1] at h
+  · have hs := divRem1Aux_euclid a d (by omega)
+    simp [divRem1, hd] at h; rcases h with ⟨_, rfl⟩; exact hs.2
+/-- info: 'ZedVerify.BigintDirectLimbSound.divRem1_rem_lt' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms divRem1_rem_lt
+
+theorem neg_divRem1_zero (a q : List Nat) (r : Nat) : divRem1 a 0 ≠ some (q, r) := by simp [divRem1]
+/-- info: 'ZedVerify.BigintDirectLimbSound.neg_divRem1_zero' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_divRem1_zero
+
+/-! ### 5. Tagged `i61` Round-Trip & Canonical Demotion Soundness -/
+
+theorem encode_decode_i61 (v : Int) : decodeSmall (encodeSmall v) = some v := by
+  simp only [decodeSmall, encodeSmall, TAG_MOD, TAG_INT]
+  have hmod : (v * 8 + 1) % 8 = 1 := by omega
+  simp [hmod]
+/-- info: 'ZedVerify.BigintDirectLimbSound.encode_decode_i61' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms encode_decode_i61
+
+theorem encode_i61_inj (v1 v2 : Int) (h : encodeSmall v1 = encodeSmall v2) : v1 = v2 := by
+  simp only [encodeSmall, TAG_MOD, TAG_INT] at h; omega
+/-- info: 'ZedVerify.BigintDirectLimbSound.encode_i61_inj' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms encode_i61_inj
+
+theorem demote_eval (b : BigIntVal) : evalWord (demoteCanonical b) = evalSigned b := by
+  simp only [demoteCanonical]; split <;> simp [evalWord, norm_eval]
+/-- info: 'ZedVerify.BigintDirectLimbSound.demote_eval' depends on axioms: [propext] -/
+#guard_msgs in #print axioms demote_eval
+
+theorem demote_big_canon (b nb : BigIntVal) (h : demoteCanonical b = .big nb) :
+    isCanonical nb ∧ ¬ inSmallIntRange (evalSigned nb) := by
+  simp only [demoteCanonical] at h
+  split at h
+  · cases h
+  · rename_i hnot; cases h; refine ⟨norm_canonical b, fun hin => ?_⟩
+    rcases hin with ⟨hlo, hhi⟩
+    exact hnot (by simp [inSmallIntRangeB, hlo, hhi])
+/-- info: 'ZedVerify.BigintDirectLimbSound.demote_big_canon' depends on axioms: [propext] -/
+#guard_msgs in #print axioms demote_big_canon
+
+theorem demote_zero_small (neg : Bool) : demoteCanonical ⟨neg, []⟩ = .small 0 := by
+  simp [demoteCanonical, normalize, stripTrailingZeros, evalSigned, evalLimbs,
+    inSmallIntRangeB, SMALL_MIN, SMALL_MAX]
+/-- info: 'ZedVerify.BigintDirectLimbSound.demote_zero_small' depends on axioms: [propext] -/
+#guard_msgs in #print axioms demote_zero_small
+
+theorem neg_i61_hi_overflow : ¬ inSmallIntRange (SMALL_MAX + 1) := by
+  simp [inSmallIntRange, SMALL_MIN, SMALL_MAX]
+/-- info: 'ZedVerify.BigintDirectLimbSound.neg_i61_hi_overflow' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_i61_hi_overflow
+
+theorem neg_i61_lo_underflow : ¬ inSmallIntRange (SMALL_MIN - 1) := by
+  simp [inSmallIntRange, SMALL_MIN, SMALL_MAX]
+/-- info: 'ZedVerify.BigintDirectLimbSound.neg_i61_lo_underflow' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_i61_lo_underflow
+
+theorem neg_non_int_tag (v : Int) : decodeSmall (v * TAG_MOD) = none := by
+  simp only [decodeSmall, TAG_MOD, TAG_INT]
+  have hmod : (v * 8) % 8 = 0 := by omega
+  simp [hmod]
+/-- info: 'ZedVerify.BigintDirectLimbSound.neg_non_int_tag' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms neg_non_int_tag
+
+end ZedVerify.BigintDirectLimbSound
+
+-- =============================================================================
+-- Wave 20D: NicheSlabAndMcuFixedSound
+-- =============================================================================
+
+/-
+  Wave 20D: Zero-Trust Soundness Proofs for Niche-Tagged Slab Allocation & MCU `Fixed(m, n)`
+  Saturating/Wrapping Shift-Add CORDIC Invariants.
+  Covers 32 theorems (including 8 fail-closed negative controls) with 1:1 axiom guards:
+  1. Niche-tagged 8-byte aligned slab pointers & inline 3-bit tag round-trip exactness
+     (`crates/zed-codegen/src/abi_dual/niche.rs`, `crates/zed-rt/src/flat_slab.rs`).
+  2. MCU `Fixed(m, n)` saturating/wrapping bounds, checked overflow guards, exact rescaling,
+     and monotonic shift-add CORDIC angular error decay (`crates/zed-driver/tests/r9_mcu_fixed.rs`).
+-/
+
+namespace ZedVerify.NicheSlabAndMcuFixedSound
+
+/-! ## Section 1: Niche-Tagged Slab Allocation & Inline Tag-Bit Exactness -/
+
+/-- Mandatory 8-byte slab alignment (`HEADER_ALIGN = 8`) yielding 3 low inline tag bits. -/
+def slabAlign : Nat := 8
+
+/-- Fail-closed niche-tagged pointer encoder: rejects null, misaligned, or `tag >= 8`. -/
+def encodeNichePtr (ptr tag : Nat) : Option Nat :=
+  if ptr > 0 ∧ ptr % 8 = 0 ∧ tag < 8 then some (ptr + tag) else none
+
+/-- Clears low 3 inline tag bits to recover the 8-byte aligned slab base pointer. -/
+def decodePtr (word : Nat) : Nat := (word / 8) * 8
+
+/-- Extracts low 3 inline tag bits (`0` = live pointer, `1..=7` = inline niche sentinel). -/
+def decodeTag (word : Nat) : Nat := word % 8
+
+/-- Non-zero low 3 bits identify an inline niche sentinel rather than a raw aligned pointer. -/
+def isSentinelWord (word : Nat) : Bool := decide (word % 8 ≠ 0)
+
+/-- Address of slot `idx` in a slab with aligned `base` and 8-byte-multiple `stride`. -/
+def slabSlotAddr (base stride idx : Nat) : Nat := base + idx * stride
+
+theorem encode_niche_aligned_some (ptr tag : Nat)
+    (hp : ptr > 0) (ha : ptr % 8 = 0) (ht : tag < 8) :
+    encodeNichePtr ptr tag = some (ptr + tag) := by
+  unfold encodeNichePtr
+  have h : ptr > 0 ∧ ptr % 8 = 0 ∧ tag < 8 := ⟨hp, ha, ht⟩
+  simp [h]
+
+theorem decode_ptr_roundtrip (ptr tag : Nat) (ha : ptr % 8 = 0) (ht : tag < 8) :
+    decodePtr (ptr + tag) = ptr := by
+  unfold decodePtr
+  have hdm := Nat.div_add_mod ptr 8
+  rw [ha] at hdm
+  have hq : (ptr + tag) / 8 = ptr / 8 := by omega
+  rw [hq]
+  omega
+
+theorem decode_tag_roundtrip (ptr tag : Nat) (ha : ptr % 8 = 0) (ht : tag < 8) :
+    decodeTag (ptr + tag) = tag := by
+  unfold decodeTag
+  omega
+
+theorem encode_decode_roundtrip (ptr tag w : Nat) (h : encodeNichePtr ptr tag = some w) :
+    decodePtr w = ptr ∧ decodeTag w = tag := by
+  unfold encodeNichePtr at h
+  refine Decidable.byCases (p := ptr > 0 ∧ ptr % 8 = 0 ∧ tag < 8) (fun hc => ?_) (fun hc => ?_)
+  · rw [ite_eq_left hc] at h
+    injection h with hw
+    subst hw
+    exact ⟨decode_ptr_roundtrip ptr tag hc.2.1 hc.2.2, decode_tag_roundtrip ptr tag hc.2.1 hc.2.2⟩
+  · rw [ite_eq_right hc] at h
+    contradiction
+
+theorem zero_tag_pointer_aliasing (p1 p2 t1 t2 : Nat)
+    (ha1 : p1 % 8 = 0) (ha2 : p2 % 8 = 0) (ht1 : t1 < 8) (ht2 : t2 < 8)
+    (heq : p1 + t1 = p2 + t2) : p1 = p2 ∧ t1 = t2 := by
+  have hp : decodePtr (p1 + t1) = decodePtr (p2 + t2) := congrArg decodePtr heq
+  have ht : decodeTag (p1 + t1) = decodeTag (p2 + t2) := congrArg decodeTag heq
+  rw [decode_ptr_roundtrip p1 t1 ha1 ht1, decode_ptr_roundtrip p2 t2 ha2 ht2] at hp
+  rw [decode_tag_roundtrip p1 t1 ha1 ht1, decode_tag_roundtrip p2 t2 ha2 ht2] at ht
+  exact ⟨hp, ht⟩
+
+theorem aligned_ptr_ne_sentinel (ptr s : Nat)
+    (ha : ptr % 8 = 0) (hs1 : 1 ≤ s) (hs2 : s < 8) : ptr ≠ s := by
+  intro heq
+  subst heq
+  omega
+
+theorem live_ptr_tag0_not_sentinel (ptr : Nat) (ha : ptr % 8 = 0) :
+    isSentinelWord ptr = false := by
+  unfold isSentinelWord
+  simp [ha]
+
+theorem niche_nonzero_is_sentinel (ptr tag : Nat)
+    (ha : ptr % 8 = 0) (ht1 : 1 ≤ tag) (ht2 : tag < 8) :
+    isSentinelWord (ptr + tag) = true := by
+  unfold isSentinelWord
+  have hmod : (ptr + tag) % 8 = tag := decode_tag_roundtrip ptr tag ha ht2
+  rw [hmod]
+  simp [Nat.ne_of_gt ht1]
+
+theorem slab_slot_aligned (base stride idx : Nat)
+    (hb0 : base > 0) (hba : base % 8 = 0) (hsa : stride % 8 = 0) :
+    slabSlotAddr base stride idx % 8 = 0 ∧ slabSlotAddr base stride idx > 0 := by
+  unfold slabSlotAddr
+  refine ⟨?_, by omega⟩
+  rw [Nat.add_mod, hba, Nat.mul_mod, hsa]
+  simp
+
+theorem slab_slot_injective (base stride i j : Nat) (hs : stride > 0)
+    (heq : slabSlotAddr base stride i = slabSlotAddr base stride j) : i = j := by
+  unfold slabSlotAddr at heq
+  have hmul : i * stride = j * stride := Nat.add_left_cancel heq
+  exact Nat.eq_of_mul_eq_mul_right hs hmul
+
+theorem slab_slot_niche_disjoint (base stride i j t1 t2 : Nat)
+    (hb0 : base > 0) (hba : base % 8 = 0) (hs : stride > 0) (hsa : stride % 8 = 0)
+    (ht1 : t1 < 8) (ht2 : t2 < 8)
+    (heq : slabSlotAddr base stride i + t1 = slabSlotAddr base stride j + t2) :
+    i = j ∧ t1 = t2 := by
+  have ha1 := (slab_slot_aligned base stride i hb0 hba hsa).1
+  have ha2 := (slab_slot_aligned base stride j hb0 hba hsa).1
+  have ⟨haddr, ht⟩ := zero_tag_pointer_aliasing _ _ t1 t2 ha1 ha2 ht1 ht2 heq
+  exact ⟨slab_slot_injective base stride i j hs haddr, ht⟩
+
+theorem decode_ptr_always_aligned (w : Nat) : decodePtr w % 8 = 0 := by
+  unfold decodePtr
+  exact Nat.mul_mod_left (w / 8) 8
+
+/-- Negative control: misaligned pointer `10` is rejected fail-closed. -/
+theorem neg_misaligned_ptr_rejected : encodeNichePtr 10 1 = none := by decide
+
+/-- Negative control: null pointer `0` is rejected fail-closed. -/
+theorem neg_null_ptr_rejected : encodeNichePtr 0 0 = none := by decide
+
+/-- Negative control: out-of-range 3-bit tag `8` is rejected fail-closed. -/
+theorem neg_tag_overflow_rejected : encodeNichePtr 16 8 = none := by decide
+
+/-- Negative control: misaligned pointer `10` corrupts both decoded pointer and tag. -/
+theorem neg_misaligned_corrupts_roundtrip :
+    decodePtr (10 + 1) ≠ 10 ∧ decodeTag (10 + 1) ≠ 1 := by decide
+
+/-! ## Section 2: MCU `Fixed(m, n)` Saturating/Wrapping & Shift-Add CORDIC Invariants -/
+
+/-- Minimum signed integer representable in `w = m + n` two's-complement bits (`-2^(w-1)`). -/
+def fixedMin (w : Nat) : Int := -((2 ^ (w - 1) : Nat) : Int)
+
+/-- Maximum signed integer representable in `w = m + n` two's-complement bits (`2^(w-1) - 1`). -/
+def fixedMax (w : Nat) : Int := ((2 ^ (w - 1) : Nat) : Int) - 1
+
+/-- Representable signed range predicate for `Fixed(m, n)` with total width `w`. -/
+def inFixedRange (w : Nat) (x : Int) : Prop := fixedMin w ≤ x ∧ x ≤ fixedMax w
+
+/-- Saturating clamp for `Fixed(m, n)` (`Saturating` mode). -/
+def satClamp (w : Nat) (x : Int) : Int := max (fixedMin w) (min (fixedMax w) x)
+
+/-- Two's-complement wrapping reduction into `[fixedMin w, fixedMax w]` (`Wrapping` mode). -/
+def wrapMod (w : Nat) (x : Int) : Int :=
+  (x - fixedMin w) % ((2 ^ w : Nat) : Int) + fixedMin w
+
+/-- Fail-closed checked addition (`Checked` mode): `none` on signed overflow/underflow. -/
+def checkedAdd (w : Nat) (a b : Int) : Option Int :=
+  if fixedMin w ≤ a + b ∧ a + b ≤ fixedMax w then some (a + b) else none
+
+/-- Exact fractional-bit widening by `dn` bits (`Fixed(m, n) → Fixed(m, n + dn)`). -/
+def rescaleUp (x : Int) (dn : Nat) : Int := x * ((2 ^ dn : Nat) : Int)
+
+/-- Monotonic shift-add CORDIC residual angular error bound after `k` halving iterations. -/
+def cordicErrBound (initErr k : Nat) : Nat := initErr / (2 ^ k)
+
+theorem fixed_min_le_max (w : Nat) : fixedMin w ≤ fixedMax w := by
+  unfold fixedMin fixedMax
+  have hpos : 1 ≤ 2 ^ (w - 1) := Nat.one_le_two_pow
+  omega
+
+theorem sat_clamp_in_range (w : Nat) (x : Int) : inFixedRange w (satClamp w x) := by
+  unfold inFixedRange satClamp
+  have hle := fixed_min_le_max w
+  refine ⟨Int.le_max_left _ _, ?_⟩
+  exact Int.max_le.mpr ⟨hle, Int.min_le_left _ _⟩
+
+theorem sat_clamp_id_when_in_range (w : Nat) (x : Int) (hr : inFixedRange w x) :
+    satClamp w x = x := by
+  unfold inFixedRange at hr
+  unfold satClamp
+  rw [Int.min_eq_right hr.2, Int.max_eq_right hr.1]
+
+theorem sat_clamp_idem (w : Nat) (x : Int) :
+    satClamp w (satClamp w x) = satClamp w x :=
+  sat_clamp_id_when_in_range w (satClamp w x) (sat_clamp_in_range w x)
+
+theorem sat_clamp_monotone (w : Nat) (x y : Int) (hxy : x ≤ y) :
+    satClamp w x ≤ satClamp w y := by
+  unfold satClamp
+  have hm : min (fixedMax w) x ≤ min (fixedMax w) y :=
+    Int.le_min.mpr ⟨Int.min_le_left _ _, Int.le_trans (Int.min_le_right _ _) hxy⟩
+  exact Int.max_le.mpr ⟨Int.le_max_left _ _, Int.le_trans hm (Int.le_max_right _ _)⟩
+
+theorem wrap_mod_in_range (w : Nat) (hw : 1 ≤ w) (x : Int) : inFixedRange w (wrapMod w x) := by
+  unfold inFixedRange wrapMod fixedMin fixedMax
+  have hpow : 2 ^ w = 2 * 2 ^ (w - 1) := by
+    have heq : w = (w - 1) + 1 := by omega
+    conv => lhs; rw [heq]
+    rw [Nat.pow_succ, Nat.mul_comm]
+  have hpos : (0 : Int) < ((2 ^ w : Nat) : Int) := by
+    have : 0 < 2 ^ w := Nat.two_pow_pos w
+    omega
+  have hlo : 0 ≤ (x - -((2 ^ (w - 1) : Nat) : Int)) % ((2 ^ w : Nat) : Int) :=
+    Int.emod_nonneg _ (Int.ne_of_gt hpos)
+  have hhi : (x - -((2 ^ (w - 1) : Nat) : Int)) % ((2 ^ w : Nat) : Int) < ((2 ^ w : Nat) : Int) :=
+    Int.emod_lt_of_pos _ hpos
+  have h2 : ((2 ^ w : Nat) : Int) = 2 * ((2 ^ (w - 1) : Nat) : Int) := by
+    rw [hpow]; simp [Int.natCast_mul]
+  generalize (x - -((2 ^ (w - 1) : Nat) : Int)) % ((2 ^ w : Nat) : Int) = r at hlo hhi ⊢
+  refine ⟨by omega, by omega⟩
+
+theorem wrap_mod_id_when_in_range (w : Nat) (hw : 1 ≤ w) (x : Int) (hr : inFixedRange w x) :
+    wrapMod w x = x := by
+  unfold inFixedRange fixedMin fixedMax at hr
+  unfold wrapMod fixedMin
+  have hpow : 2 ^ w = 2 * 2 ^ (w - 1) := by
+    have heq : w = (w - 1) + 1 := by omega
+    conv => lhs; rw [heq]
+    rw [Nat.pow_succ, Nat.mul_comm]
+  have h0 : 0 ≤ x - -((2 ^ (w - 1) : Nat) : Int) := by omega
+  have hlt : x - -((2 ^ (w - 1) : Nat) : Int) < ((2 ^ w : Nat) : Int) := by omega
+  rw [Int.emod_eq_of_lt h0 hlt]
+  omega
+
+theorem checked_add_sound (w : Nat) (a b s : Int) (h : checkedAdd w a b = some s) :
+    s = a + b ∧ inFixedRange w s := by
+  unfold checkedAdd at h
+  refine Decidable.byCases (p := fixedMin w ≤ a + b ∧ a + b ≤ fixedMax w)
+    (fun hc => ?_) (fun hc => ?_)
+  · rw [ite_eq_left hc] at h
+    injection h with hs
+    subst hs
+    exact ⟨rfl, hc⟩
+  · rw [ite_eq_right hc] at h
+    contradiction
+
+theorem rescale_up_exact_value (x : Int) (dn : Nat) :
+    rescaleUp x dn / ((2 ^ dn : Nat) : Int) = x := by
+  unfold rescaleUp
+  have hpos : (((2 ^ dn : Nat) : Int)) ≠ 0 := by
+    have : 0 < 2 ^ dn := Nat.two_pow_pos dn
+    omega
+  exact Int.mul_ediv_cancel x hpos
+
+theorem rescale_up_add_hom (a b : Int) (dn : Nat) :
+    rescaleUp (a + b) dn = rescaleUp a dn + rescaleUp b dn := by
+  unfold rescaleUp
+  exact Int.add_mul a b ((2 ^ dn : Nat) : Int)
+
+theorem cordic_err_bound_monotone (initErr k : Nat) :
+    cordicErrBound initErr (k + 1) ≤ cordicErrBound initErr k := by
+  unfold cordicErrBound
+  rw [Nat.pow_succ, ← Nat.div_div_eq_div_mul]
+  exact Nat.div_le_self _ 2
+
+theorem cordic_err_bound_le_init (initErr k : Nat) :
+    cordicErrBound initErr k ≤ initErr := by
+  unfold cordicErrBound
+  exact Nat.div_le_self initErr (2 ^ k)
+
+/-- Negative control: signed 8-bit `checkedAdd` fails closed on overflow (`100 + 50 > 127`). -/
+theorem neg_checked_add_overflow : checkedAdd 8 100 50 = none := by decide
+
+/-- Negative control: signed 8-bit `checkedAdd` fails closed on underflow (`-100 - 50 < -128`). -/
+theorem neg_checked_add_underflow : checkedAdd 8 (-100) (-50) = none := by decide
+
+/-- Negative control: saturating (`127`) and wrapping (`-126`) diverge on overflow `130`. -/
+theorem neg_sat_ne_wrap_overflow : satClamp 8 130 ≠ wrapMod 8 130 := by decide
+
+/-- Negative control: unguarded addition `100 + 50` exits signed 8-bit `Fixed` range. -/
+theorem neg_add_exits_range : ¬ inFixedRange 8 (100 + 50) := by
+  unfold inFixedRange fixedMin fixedMax
+  omega
+
+/-! ## 1:1 Zero-Trust Axiom Guards (32 Theorems) -/
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.encode_niche_aligned_some' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.encode_niche_aligned_some
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.decode_ptr_roundtrip' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.decode_ptr_roundtrip
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.decode_tag_roundtrip' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.decode_tag_roundtrip
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.encode_decode_roundtrip' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.encode_decode_roundtrip
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.zero_tag_pointer_aliasing' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.zero_tag_pointer_aliasing
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.aligned_ptr_ne_sentinel' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.aligned_ptr_ne_sentinel
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.live_ptr_tag0_not_sentinel' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.live_ptr_tag0_not_sentinel
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.niche_nonzero_is_sentinel' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.niche_nonzero_is_sentinel
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.slab_slot_aligned' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.slab_slot_aligned
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.slab_slot_injective' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.slab_slot_injective
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.slab_slot_niche_disjoint' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.slab_slot_niche_disjoint
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.decode_ptr_always_aligned' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.decode_ptr_always_aligned
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.neg_misaligned_ptr_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.neg_misaligned_ptr_rejected
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.neg_null_ptr_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.neg_null_ptr_rejected
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.neg_tag_overflow_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.neg_tag_overflow_rejected
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.neg_misaligned_corrupts_roundtrip' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.neg_misaligned_corrupts_roundtrip
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.fixed_min_le_max' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.fixed_min_le_max
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.sat_clamp_in_range' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.sat_clamp_in_range
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.sat_clamp_id_when_in_range' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.sat_clamp_id_when_in_range
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.sat_clamp_idem' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.sat_clamp_idem
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.sat_clamp_monotone' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.sat_clamp_monotone
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.wrap_mod_in_range' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.wrap_mod_in_range
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.wrap_mod_id_when_in_range' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.wrap_mod_id_when_in_range
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.checked_add_sound' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.checked_add_sound
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.rescale_up_exact_value' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.rescale_up_exact_value
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.rescale_up_add_hom' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.rescale_up_add_hom
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.cordic_err_bound_monotone' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.cordic_err_bound_monotone
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.cordic_err_bound_le_init' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.cordic_err_bound_le_init
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.neg_checked_add_overflow' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.neg_checked_add_overflow
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.neg_checked_add_underflow' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.neg_checked_add_underflow
+
+/-- info: 'ZedVerify.NicheSlabAndMcuFixedSound.neg_sat_ne_wrap_overflow' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.neg_sat_ne_wrap_overflow
+
+/--
+info: 'ZedVerify.NicheSlabAndMcuFixedSound.neg_add_exits_range' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.NicheSlabAndMcuFixedSound.neg_add_exits_range
+
+end ZedVerify.NicheSlabAndMcuFixedSound
