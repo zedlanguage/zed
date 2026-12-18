@@ -8,7 +8,7 @@ use crate::congruence::Congruence;
 use crate::finite_set::FiniteSet;
 use crate::float_interval::{FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16};
 use crate::interval::Interval;
-use crate::product_ops::{congruences_disjoint, lattice_subset_of_finite};
+use crate::product_ops::{congruences_disjoint, lattice_subset_of_finite, reduce_finite_hull};
 use crate::refusal::DomainRefusal;
 
 /// Reduced product of an exact [`Interval`] and [`Congruence`].
@@ -36,6 +36,17 @@ impl DomainProduct {
             return Self {
                 interval: tight,
                 congruence,
+            };
+        }
+        if congruence.is_top() {
+            let tight = Interval::Range { lo, hi };
+            let tight_cong = match tight.as_singleton() {
+                Some(v) => Congruence::singleton(v.clone()),
+                None => congruence,
+            };
+            return Self {
+                interval: tight,
+                congruence: tight_cong,
             };
         }
         let m = &congruence.modulus;
@@ -128,16 +139,8 @@ impl IntDomain {
                 finite,
             });
         };
-        let filtered =
-            set.filter(|x| reduced_ic.interval.contains(x) && reduced_ic.congruence.contains(x));
-        let (Some(min), Some(max)) = (filtered.min(), filtered.max()) else {
-            return None;
-        };
-        let tight_iv = Interval::closed(Bound::Finite(min.clone()), Bound::Finite(max.clone()));
-        let mut tight_cong = Congruence::singleton(min.clone());
-        for elem in filtered.iter().skip(1) {
-            tight_cong = tight_cong.join(&Congruence::singleton(elem.clone()));
-        }
+        let (tight_iv, tight_cong, filtered) =
+            reduce_finite_hull(&reduced_ic.interval, &reduced_ic.congruence, set)?;
         Some(Self {
             interval: tight_iv,
             congruence: tight_cong,
@@ -178,18 +181,11 @@ impl IntDomain {
     pub fn is_subset_of(&self, other: &Self) -> bool {
         match (&self.finite, &other.finite) {
             (Some(s1), Some(s2)) => s1.is_subset_of(s2),
-            (Some(s1), None) => {
+            (Some(_), None) | (None, None) => {
                 self.interval.is_subset_of(&other.interval)
                     && self.congruence.is_subset_of(&other.congruence)
-                    && s1
-                        .iter()
-                        .all(|x| other.interval.contains(x) && other.congruence.contains(x))
             }
             (None, Some(s2)) => lattice_subset_of_finite(&self.interval, &self.congruence, s2),
-            (None, None) => {
-                self.interval.is_subset_of(&other.interval)
-                    && self.congruence.is_subset_of(&other.congruence)
-            }
         }
     }
 
@@ -273,7 +269,7 @@ impl IntDomain {
         let finite = self
             .finite
             .as_ref()
-            .map(|s| FiniteSet::from_elements(s.iter().map(Int::neg)));
+            .map(|s| FiniteSet::from_sorted_unique_vec(s.iter().rev().map(Int::neg).collect()));
         Self {
             interval,
             congruence,

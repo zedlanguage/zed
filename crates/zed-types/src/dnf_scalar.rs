@@ -9,7 +9,7 @@ use crate::error::TypeRefusal;
 use crate::float_domain::{
     FloatKind, bf16_to_key, f16_to_key, f32_to_key, f64_to_key, merge_key_ranges,
 };
-use crate::int_set::{IntSpan, merge_int_spans};
+use crate::int_set::{IntSpan, merge_int_spans, merge_sorted_int_spans};
 
 /// Closed exact Boolean representation of a single IEEE float precision carrier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,12 +57,54 @@ impl FloatSet {
         merge_key_ranges(&mut self.ranges);
     }
 
-    /// Exact union `self | other` in `O((n + m) log(n + m))`.
+    /// Exact union `self | other` in `O(n + m)` via sorted two-pointer merge.
     #[must_use]
-    pub fn union(mut self, other: Self) -> Self {
-        self.push_unmerged(other);
-        self.finish_merge();
-        self
+    pub fn union(self, other: Self) -> Self {
+        let may_nan = self.may_nan || other.may_nan;
+        if self.ranges.is_empty() {
+            return Self {
+                ranges: other.ranges,
+                may_nan,
+            };
+        }
+        if other.ranges.is_empty() {
+            return Self {
+                ranges: self.ranges,
+                may_nan,
+            };
+        }
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len() + other.ranges.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.ranges.len() || j < other.ranges.len() {
+            let next = match (self.ranges.get(i), other.ranges.get(j)) {
+                (Some(&a), Some(&b)) if a.0 <= b.0 => {
+                    i += 1;
+                    a
+                }
+                (_, Some(&b)) => {
+                    j += 1;
+                    b
+                }
+                (Some(&a), None) => {
+                    i += 1;
+                    a
+                }
+                (None, None) => break,
+            };
+            if let Some(last) = out.last_mut()
+                && next.0 <= last.1.saturating_add(1)
+            {
+                if next.1 > last.1 {
+                    last.1 = next.1;
+                }
+            } else {
+                out.push(next);
+            }
+        }
+        Self {
+            ranges: out,
+            may_nan,
+        }
     }
 
     /// Exact intersection `self & other` in `O(n + m)`.
@@ -212,10 +254,13 @@ impl IntSet {
         }
     }
 
-    /// Exact union `self | other`.
+    /// Exact union `self | other` (`O(|a| + |b|)` two-pointer merge on pure spans).
     #[must_use]
     pub fn union(self, other: Self) -> Self {
-        Self::union_many([self, other])
+        match (self, other) {
+            (Self::Pure(a), Self::Pure(b)) => Self::Pure(merge_sorted_int_spans(a, b)),
+            (a, b) => Self::union_many([a, b]),
+        }
     }
 
     /// Exact complement `ℤ \ self`.

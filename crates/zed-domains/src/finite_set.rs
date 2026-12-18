@@ -88,6 +88,13 @@ impl<T: Ord> FiniteSet<T> {
         Self::from_vec(iter.into_iter().collect())
     }
 
+    /// Constructs a canonical finite set from a strictly ascending unique `Vec` in `O(1)`.
+    #[must_use]
+    pub(crate) fn from_sorted_unique_vec(elems: Vec<T>) -> Self {
+        debug_assert!(elems.windows(2).all(|w| w[0] < w[1]));
+        Self { elems }
+    }
+
     /// Returns `true` when `value` is a member of `self` (`O(log n)`).
     #[must_use]
     pub fn contains(&self, value: &T) -> bool {

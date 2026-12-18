@@ -71,6 +71,18 @@ pub(crate) fn quick_subtype_pair(arena: &TypeArena, sub: TypeId, sup: TypeId) ->
         (TypeNode::Atom(_), TypeNode::AtomPayload { .. })
         | (TypeNode::AtomPayload { .. }, TypeNode::Atom(_)) => Some(false),
         (TypeNode::AnyAtom, TypeNode::Atom(_) | TypeNode::AtomPayload { .. }) => Some(false),
+        (
+            TypeNode::BiMap {
+                key: k1,
+                val: v1,
+                total: t1,
+            },
+            TypeNode::BiMap {
+                key: k2,
+                val: v2,
+                total: t2,
+            },
+        ) if k1 == k2 && v1 == v2 && (*t1 || !*t2) => Some(true),
         _ => None,
     }
 }
@@ -192,8 +204,12 @@ impl PureIntCoverIndex {
         if upper == 0 {
             return false;
         }
-        let mut stack = vec![(1usize, 0usize, self.size)];
-        while let Some((node, l, r)) = stack.pop() {
+        let mut stack = [(0usize, 0usize, 0usize); 64];
+        let mut sp = 1usize;
+        stack[0] = (1, 0, self.size);
+        while sp > 0 {
+            sp -= 1;
+            let (node, l, r) = stack[sp];
             if l >= upper || self.max_hi[node] < *hi {
                 continue;
             }
@@ -202,9 +218,11 @@ impl PureIntCoverIndex {
             }
             let mid = (l + r) / 2;
             if mid < upper {
-                stack.push((2 * node + 1, mid, r));
+                stack[sp] = (2 * node + 1, mid, r);
+                sp += 1;
             }
-            stack.push((2 * node, l, mid));
+            stack[sp] = (2 * node, l, mid);
+            sp += 1;
         }
         false
     }
@@ -218,8 +236,12 @@ impl PureIntCoverIndex {
         if upper == 0 {
             return;
         }
-        let mut stack = vec![(1usize, 0usize, self.size)];
-        while let Some((node, l, r)) = stack.pop() {
+        let mut stack = [(0usize, 0usize, 0usize); 64];
+        let mut sp = 1usize;
+        stack[0] = (1, 0, self.size);
+        while sp > 0 {
+            sp -= 1;
+            let (node, l, r) = stack[sp];
             if l >= upper || self.max_hi[node] < *hi {
                 continue;
             }
@@ -229,9 +251,11 @@ impl PureIntCoverIndex {
             }
             let mid = (l + r) / 2;
             if mid < upper {
-                stack.push((2 * node + 1, mid, r));
+                stack[sp] = (2 * node + 1, mid, r);
+                sp += 1;
             }
-            stack.push((2 * node, l, mid));
+            stack[sp] = (2 * node, l, mid);
+            sp += 1;
         }
     }
 }

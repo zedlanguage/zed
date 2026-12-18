@@ -140,3 +140,56 @@ impl IntDomain {
         Self::reduce(interval, congruence, None)
     }
 }
+
+/// Filters `set` against `(interval, congruence)` in `O(log |set| + |window|)`
+/// and computes its exact `(interval, congruence)` hull with early-exit GCD.
+pub(crate) fn reduce_finite_hull(
+    interval: &Interval,
+    congruence: &Congruence,
+    set: FiniteSet<Int>,
+) -> Option<(Interval, Congruence, FiniteSet<Int>)> {
+    let filtered = if interval.is_top() && congruence.is_top() {
+        set
+    } else {
+        let slice = set.as_slice();
+        let start = match interval.lo() {
+            Some(Bound::Finite(a)) => slice.partition_point(|x| x < a),
+            _ => 0,
+        };
+        let end = match interval.hi() {
+            Some(Bound::Finite(b)) => slice.partition_point(|x| x <= b),
+            _ => slice.len(),
+        };
+        let windowed = &slice[start..end.max(start)];
+        if congruence.is_top() {
+            FiniteSet::from_sorted_unique_vec(windowed.to_vec())
+        } else {
+            FiniteSet::from_sorted_unique_vec(
+                windowed
+                    .iter()
+                    .filter(|x| congruence.contains(x))
+                    .cloned()
+                    .collect(),
+            )
+        }
+    };
+    let (Some(min), Some(max)) = (filtered.min(), filtered.max()) else {
+        return None;
+    };
+    let tight_iv = Interval::closed(Bound::Finite(min.clone()), Bound::Finite(max.clone()));
+    let mut g = Int::zero();
+    for elem in filtered.iter().skip(1) {
+        g = zed_num::gcd(&g, &elem.sub(min));
+        if g == Int::one() {
+            break;
+        }
+    }
+    let tight_cong = if g.is_zero() {
+        Congruence::singleton(min.clone())
+    } else if g == Int::one() {
+        Congruence::top()
+    } else {
+        Congruence::new(g, min.clone())
+    };
+    Some((tight_iv, tight_cong, filtered))
+}

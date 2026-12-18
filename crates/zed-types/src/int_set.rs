@@ -237,3 +237,37 @@ fn push_domain_as_spans(d: &IntDomain, out: &mut Vec<IntSpan>) {
         out.push(span);
     }
 }
+
+/// Merges two already-sorted disjoint non-adjacent [`IntSpan`] vectors in `O(|a| + |b|)`.
+#[must_use]
+pub(crate) fn merge_sorted_int_spans(a: Vec<IntSpan>, b: Vec<IntSpan>) -> Vec<IntSpan> {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    let mut out: Vec<IntSpan> = Vec::with_capacity(a.len() + b.len());
+    let mut ia = a.into_iter().peekable();
+    let mut ib = b.into_iter().peekable();
+    while ia.peek().is_some() || ib.peek().is_some() {
+        let take_a = match (ia.peek(), ib.peek()) {
+            (Some(x), Some(y)) => x.lo <= y.lo,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let Some(next) = (if take_a { ia.next() } else { ib.next() }) else {
+            break;
+        };
+        if let Some(last) = out.last_mut()
+            && bounds_adjacent_or_overlap(&last.hi, &next.lo)
+        {
+            if next.hi > last.hi {
+                last.hi = next.hi;
+            }
+        } else {
+            out.push(next);
+        }
+    }
+    out
+}

@@ -83,6 +83,8 @@ impl Congruence {
     pub fn contains(&self, value: &Int) -> bool {
         if self.modulus.is_zero() {
             *value == self.residue
+        } else if self.is_top() {
+            true
         } else {
             value
                 .rem_positive(&self.modulus)
@@ -93,7 +95,7 @@ impl Congruence {
     /// Returns `true` when every integer satisfying `self` also satisfies `other`.
     #[must_use]
     pub fn is_subset_of(&self, other: &Self) -> bool {
-        if other.is_top() {
+        if other.is_top() || self == other {
             return true;
         }
         if other.is_singleton() {
@@ -113,6 +115,12 @@ impl Congruence {
     /// `join(a mod m1, b mod m2) = (a mod gcd(m1, m2, |a - b|))`.
     #[must_use]
     pub fn join(&self, other: &Self) -> Self {
+        if self.is_top() || other.is_top() {
+            return Self::top();
+        }
+        if self == other {
+            return self.clone();
+        }
         let g12 = gcd(&self.modulus, &other.modulus);
         let diff = self.residue.sub(&other.residue).abs();
         let m = gcd(&g12, &diff);
@@ -131,6 +139,13 @@ impl Congruence {
         }
         if other.is_singleton() {
             return Ok(self.contains(&other.residue).then(|| other.clone()));
+        }
+        if self.is_top() && max_bits >= 1 && other.modulus.bit_len() <= max_bits {
+            return Ok(Some(other.clone()));
+        }
+        if (other.is_top() && max_bits >= 1 || self == other) && self.modulus.bit_len() <= max_bits
+        {
+            return Ok(Some(self.clone()));
         }
         match crt(
             &self.residue,
@@ -165,6 +180,9 @@ impl Congruence {
     /// Exact forward addition `self + other`.
     #[must_use]
     pub fn add(&self, other: &Self) -> Self {
+        if self.is_top() || other.is_top() {
+            return Self::top();
+        }
         let m = gcd(&self.modulus, &other.modulus);
         Self::new(m, self.residue.add(&other.residue))
     }

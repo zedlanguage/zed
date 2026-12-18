@@ -1,7 +1,7 @@
 //! Semantic subtyping (`sub <: sup ⇔ is_empty(sub \ sup)`), equivalence, and
 //! disjointness session APIs built on [`EmptyEngine`].
 
-use crate::arena::{TypeArena, TypeId};
+use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::CarrierMask;
 use crate::empty::EmptyEngine;
 use crate::empty_fast::{quick_empty_check, quick_subtype_pair};
@@ -153,6 +153,16 @@ pub(crate) fn try_zero_alloc_subtype(arena: &TypeArena, sub: TypeId, sup: TypeId
         && quick_empty_check(arena, sub) == Some(false)
     {
         return Some(false);
+    }
+    if let Some(TypeNode::Union(members)) = arena.get(sup)
+        && members.binary_search(&sub).is_ok()
+    {
+        return Some(true);
+    }
+    if let Some(TypeNode::Inter(members)) = arena.get(sub)
+        && members.binary_search(&sup).is_ok()
+    {
+        return Some(true);
     }
     quick_subtype_pair(arena, sub, sup)
 }
