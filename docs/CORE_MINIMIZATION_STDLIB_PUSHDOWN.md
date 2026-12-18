@@ -1,7 +1,7 @@
 # §9.2 Core Minimization & Standard-Library Pushdown via `S0` Partial Evaluation
 
 > **Status:** Authoritative Post-Retirement Execution Blueprint (`docs/TODO.md` §9.2 — **FIRST priority immediately after Rust retirement**, strictly before §9.5 full-swarm speed/benchmark sprint and §§10–14).  
-> **Baseline Audited:** `ZedPL/zedc` `origin/main` (`8fe8e129`) & `ZedPL/libzed` (`src/` 35 domains) · Lean 4 formal baseline: **`955` zero-trust theorems**, **`955` `#guard_msgs in #print axioms` guards**, **`1,055` definitions** (`lean --trust=0 -DwarningAsError=true`, `v4.36.0`).
+> **Baseline Audited:** `ZedPL/zedc` `origin/main` (`1cdf5bad5`) & `ZedPL/libzed` (`src/` 35 domains) · Lean 4 formal baseline: **`1,327` zero-trust theorems**, **`1,327` `#guard_msgs in #print axioms` guards**, **`1,358` definitions** (`lean --trust=0 -DwarningAsError=true`, `v4.36.0`).
 
 ---
 
@@ -62,7 +62,7 @@ ZIR's structured RVSDG graph retains all **13 `NodeKind` variants** (`crates/zed
 
 - **Perceus & UMP Ownership Calculus:** `RcOp` (`6` variants in `crates/zed-zir/src/rc_model.rs`: `Dup`, `Drop`, `TryReuse`, `Restitute`, `DismantleTake`, `DropResidual`), `StaticCard` (`Scalar`, `Borrowed`, `Unique`, `KnownShared`, `Dynamic`) & `StaticPlacement` (`Register`, `StackLocal`, `RegionArena`, `Heap`) in `crates/zed-zir/src/memory_plan.rs`, `OutcomeDisjointRestitution`, and the poisoned-heap runtime oracle (`ZED_RT_ASSERT_UNIQUE=1` in `crates/zed-rt/src/heap_unique_drop.rs`).
 - **Minimal Raw Runtime Substrate:** Heap/slab allocator (`heap.rs`, `heap_api.rs`, `heap_raw.rs`, `heap_atomic.rs`), stack-safe iterative destructor (`iter_drop.rs`, `iter_drop_raw.rs`), flat unboxed numeric/inline storage (`flat_vec_ops.rs`, `word_small.rs`), work-stealing `HeartbeatScheduler` & `CancelGroup` (`heartbeat_{ctx,clock,deque}.rs`, `cancel_group.rs`), FFI process isolation (`ffi_isolate/`, `ffi_runtime_dl.rs`), and OS capability adapters (`zed/lib/arch/{linux,macos,windows,wasi,ffi_bridge}.zed`).
-- **Security, Verification & Backends:** Total RVSDG taint noninterference, `@cryptosafe` constant-time lowering (`PSTATE.DIT` / Intel `DOIT` + return wiping), tiny-TCB `zed-verify` + Lean 4 (`verify/lean/ZedVerify.lean`, `955` theorems / `955` guards / `1,055` defs), and the 7-target pure-Zed backend + built-in linkers (`zed/backend/`).
+- **Security, Verification & Backends:** Total RVSDG taint noninterference, `@cryptosafe` constant-time lowering (`PSTATE.DIT` / Intel `DOIT` + return wiping), tiny-TCB `zed-verify` + Lean 4 (`verify/lean/ZedVerify.lean`, `1,327` theorems / `1,327` guards / `1,358` defs), and the 7-target pure-Zed backend + built-in linkers (`zed/backend/`).
 
 ---
 
@@ -139,7 +139,7 @@ Each wave decomposes into **strictly pairwise-disjoint worker scopes** so multip
 
 - **Worker A (`.zedi` Embedded Prelude Loader):** Wire pure-Zed selfhost `zed/selfhost/driver/zedi_cache.zed` to load precompiled `.zedi` ZIR summaries for `zed/prelude/*.zed` at startup (`$ZED_CACHE_DIR/zedi_v1/`) with `ZediWorkspaceCutoff`.
 - **Worker B (`SpecFanoutGate` Pure-Zed Parity):** Mirror `crates/zed-stage/src/mix/spec_call/fanout_gate.rs` (`LARGE_CALLEE_MIN_NODES = 12`, `MAX_LOW_YIELD_CLONES = 2`, `BodyMetrics`) into `zed/selfhost/stage/mix/fanout_gate.zed` with Core-0 PMU compile-time regression tests.
-- **Exit Gate:** `stage2 == stage3` bit-identical; warm compile time on 146-module selfhost suite improves or stays $`\le 1.00\times`$; `xtask check-lean-gate` (`955` theorems/guards, `1,055` defs).
+- **Exit Gate:** `stage2 == stage3` bit-identical; warm compile time on 146-module selfhost suite improves or stays $`\le 1.00\times`$; `xtask check-lean-gate` (`1,327` theorems/guards, `1,358` defs).
 
 ### Wave M2 — Collection Combinators, `Range`/`Seq`, `BiMap` & `IntervalSet`
 
@@ -171,4 +171,4 @@ Each wave decomposes into **strictly pairwise-disjoint worker scopes** so multip
 
 - **Worker A (DBSP & `ZSet`):** Delete `DbspApply`, `Join3`, `JoinDiff`, `JoinNWay`, `Keypath*`, `StoreOp`, `RtCompile` (`10` `PrimOp`s) and `zed/selfhost/{rt,codegen,driver}/*dbsp*.zed` (`5,005` LOC), consolidating into pure-Zed `zed/prelude/dbsp.zed` + `libzed/src/dataframe/`.
 - **Worker B (`EventLoop` & TLS/Net Consolidation):** Delete `zed/selfhost/rt/tls_{chain,record,tcp}.zed` (`1,234` LOC), routing all TLS 1.3, HTTP/1–3, WebSocket, and `EventLoop` reactors through `zed/lib/net/` & `libzed/src/sys/event_loop/` over minimal OS capability ports (`zed/lib/arch/`).
-- **Worker C (Final Axiomatic Audit & Lockstep Sign-Off):** Verify total ZIR `PrimOp` count is `<= 57` (target `~52`), run the full 146-module pure-Zed verification/benchmark/parity suite, confirm hermetic `stage1 -> stage2 == stage3` + Wheeler DDC bit-identity, confirm `xtask check-lean-gate` (`955` theorems/guards, `1,055` defs), and hand off cleanly to **§9.5 Full-Swarm Speed, Benchmark & Tiny-Binary Sprint**.
+- **Worker C (Final Axiomatic Audit & Lockstep Sign-Off):** Verify total ZIR `PrimOp` count is `<= 57` (target `~52`), run the full 146-module pure-Zed verification/benchmark/parity suite, confirm hermetic `stage1 -> stage2 == stage3` + Wheeler DDC bit-identity, confirm `xtask check-lean-gate` (`1,327` theorems/guards, `1,358` defs), and hand off cleanly to **§9.5 Full-Swarm Speed, Benchmark & Tiny-Binary Sprint**.
