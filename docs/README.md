@@ -4,6 +4,11 @@ This directory holds engineering documents, release notes, audit reports, intera
 
 Long-form conceptual guides and walkthroughs live in the canonical **[`ZedPL/zedc` GitHub Wiki](https://github.com/ZedPL/zedc/wiki)** (`https://github.com/ZedPL/zedc.wiki.git`) rather than being duplicated in this repository.
 
+**Current Ground-Truth Status on `main`:**
+- **Coverage & Formal Soundness:** **`22/22` Rust crates closed** (`>= 95.00%` unrounded R/F/L coverage) and **`955` zero-trust Lean 4 theorems** (`955` `#guard_msgs in #print axioms` guards, `1,055` definitions, `lean --trust=0 -DwarningAsError=true`, `v4.36.0`).
+- **Agent & Editor Tooling (`#110`):** LSP-backed MCP `2024-11-05` server (`zedc mcp`) exposing **19 tools** (7 core compiler/skill tools + **12 `lsp_*` semantic tools**), `resources/*` (`zed://prompt/authoring`, `zed://skills/index`, `zed://skills/<topic>`), and `prompts/*` (`zed-authoring`, `zed-skill`) serving [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md) and embedded compiler skills.
+- **Performance Waves (`#111`–`#119`):** `118.59x` multi-level nested-record `Theta` SROA + loop-depth hot inlining, `42.53x` serial `ParBool` fast path + 64B cache-padded `HeartbeatDeque` + zero-copy tiled wavefront, `12.33x` inline 112-bit register `SmallStr`/`SmallBytes` slicing, 2-instruction Lemire `fastmod` + `bv_peephole` + branchless CMOV widening, algebraic-union tree reuse pool (`0` extra heap bytes) & `#owned` promotion, and unconditional inline `FlatVec.len` & unboxed `emit_array_get_fast`.
+
 ---
 
 ## GitHub Wiki Guides (`ZedPL/zedc` Wiki, Simplest to Deepest)
@@ -25,7 +30,9 @@ Long-form conceptual guides and walkthroughs live in the canonical **[`ZedPL/zed
 | --- | --- |
 | [`BOOTSTRAPPING.md`](BOOTSTRAPPING.md) | Step-by-step `v0.0.1` self-rebuild, hermetic `stage2 == stage3` fixpoint, Wheeler DDC, and 7-target cross-compilation commands. |
 | [`RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md) | `v0.0.1` multi-platform release summary, artifact matrix, and checksum verification instructions. |
-| [`TODO.md`](TODO.md) | Active pre-`v0.0.1` and post-retirement engineering backlog. |
+| [`TODO.md`](TODO.md) | Active pre-`v0.0.1` and post-retirement engineering backlog (`§9.1 -> §9.2 -> §9.5 -> §10.0`). |
+| [`CORE_MINIMIZATION_STDLIB_PUSHDOWN.md`](CORE_MINIMIZATION_STDLIB_PUSHDOWN.md) | §9.2 blueprint: shrinking ZIR `PrimOp` `129 -> ~52` and pushing `~46,500+` LOC into pure-Zed `zed/prelude/` & `ZedPL/libzed` via `S0` PE + UMP. |
+| [`TWO_AXIS_COMPILER_SPECIALIZATION.md`](TWO_AXIS_COMPILER_SPECIALIZATION.md) | §10.0 spec: `CompilerBuild = HostSpec × CompilerTargetProfile` `S0` specialization (zero `#ifdef`, `0 B` pruned backends/linkers/CLI subsystems). |
 | [`OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md`](OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md) | Middle-end optimizer, fusion, and backend lowering audit and implementation plan. |
 | [`OPTIMIZER_COMPARATIVE_AUDIT.md`](OPTIMIZER_COMPARATIVE_AUDIT.md) | Comparative audit of Zed's optimization and lowering passes against baseline targets. |
 | [`POST_RETIREMENT_CI_PLAN.md`](POST_RETIREMENT_CI_PLAN.md) | CI and release-verification architecture after Rust bootstrap retirement. |
