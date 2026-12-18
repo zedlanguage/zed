@@ -1,0 +1,146 @@
+//! SIMD lowering admission for `BytesGet`/`StrByteAt`, `LoopNestOptReport` with 4x unrolling, and rollback.
+//!
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/par_vec_plan.rs
+//!
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/mod.rs (`commit_or_rollback` and `inner_loops_unrolled`).
+//!
+//! ## Invariants
+//! - [is_simd_step_prim_v2] accepts `#arrayGet`, `#arrayLen`, `#bytesGet`, and `#strByteAt` alongside pure
+//!   arithmetic, bitwise, comparison, and boolean primitives.
+//! - [commit_or_rollback] validates any transformed `ZirModule` and rolls back fail-closed on error.
+
+import zir.arr.{get_int};
+import zir.ir.{Node, Region, ZirModule, zir_region_pool_slice};
+import zir.ir_ops.{PrimOp, id_span_empty};
+import zir.validate.{validate_module};
+
+/// Summary counters for nested-loop optimization including 4x inner-`Theta` unrolling
+/// (`LoopNestOptReportV2`).
+///
+/// ## Fields
+/// - [thetas_inspected]: Total non-`@cryptosafe` `Theta` loops inspected.
+/// - [cryptosafe_skipped]: `Theta` loops skipped due to `@cryptosafe` isolation.
+/// - [iv_mod_strength_reduced]: Unit-stride `Mod` sites replaced by wraparound counters.
+/// - [iv_mod_guarded_unswitched]: `Mod` loops unswitched under a runtime `u > 0` branch.
+/// - [nested_reductions_hoisted]: Invariant inner `Theta` reductions hoisted to outer pre-headers.
+/// - [nested_zero_trip_guarded]: Hoisted inner reductions wrapped in an `outer_trips > 0` guard.
+/// - [data_parallel_loops]: Loops classified as `#dataParallel`.
+/// - [simd_reduction_loops]: Loops classified as `#simdReduction`.
+/// - [inner_loops_unrolled]: Innermost counted numeric/array `Theta` loops unrolled by 4x.
+/// - [changed]: `true` iff at least one structural ZIR rewrite committed cleanly.
+struct LoopNestOptReportV2 {
+  thetas_inspected: int,
+  cryptosafe_skipped: int,
+  iv_mod_strength_reduced: int,
+  iv_mod_guarded_unswitched: int,
+  nested_reductions_hoisted: int,
+  nested_zero_trip_guarded: int,
+  data_parallel_loops: int,
+  simd_reduction_loops: int,
+  inner_loops_unrolled: int,
+  changed: bool,
+}
+
+/// Constructs a zero-initialized [LoopNestOptReportV2].
+loop_nest_opt_report_v2_empty() -> LoopNestOptReportV2 = LoopNestOptReportV2(
+  thetas_inspected: 0,
+  cryptosafe_skipped: 0,
+  iv_mod_strength_reduced: 0,
+  iv_mod_guarded_unswitched: 0,
+  nested_reductions_hoisted: 0,
+  nested_zero_trip_guarded: 0,
+  data_parallel_loops: 0,
+  simd_reduction_loops: 0,
+  inner_loops_unrolled: 0,
+  changed: false,
+);
+
+/// Validates [work] when [changed] is `true`, returning `(work, true)` or rolling back to `(before, false)`.
+///
+/// Mirrors `crates/zed-opt/src/loop_nest_opt/mod.rs::commit_or_rollback`.
+commit_or_rollback(work: ZirModule, before: ZirModule, changed: bool) -> (ZirModule, bool) = if changed {
+  match validate_module(work) { #ok -> (work, true), #err(_) -> (before, false) }
+} else { (work, true) };
+
+/// Returns `true` iff [op] is lowerable inside a SIMD reduction step (`body_is_simd_lowerable`).
+///
+/// Mirrors `crates/zed-opt/src/loop_nest_opt/par_vec_plan.rs` including `#bytesGet` and `#strByteAt`.
+is_simd_step_prim_v2(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #neg -> true,
+  #abs -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #shl -> true,
+  #shr -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #arrayGet -> true,
+  #arrayLen -> true,
+  #bytesGet -> true,
+  #strByteAt -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff every node in [body_rid] and nested `Gamma` arms is SIMD-lowerable.
+///
+/// Mirrors `crates/zed-opt/src/loop_nest_opt/par_vec_plan.rs::body_is_simd_lowerable`.
+body_is_simd_lowerable(module: ZirModule, body_rid: int) -> bool {
+  def_reg = Region(kind: #function, params: [], nodes: [], results: []);
+  def_nd = Node(region: -1, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty());
+  empty_i: [int] = [];
+  loop {
+    initial stack: [int] = [body_rid];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, rid) = stack.pop() else #empty -> (empty_i, -1);
+    reg = module.regions[rid] else #outOfBounds -> def_reg;
+    step = loop i {
+      initial .st = rest;
+      initial .row_ok = true;
+      while i < reg.nodes.len && row_ok;
+      nid = get_int(reg.nodes, i, -1);
+      nd = module.nodes[nid] else #outOfBounds -> def_nd;
+      (nst, nok) = match nd.kind {
+        #constVal(_) -> (st, true),
+        #loadParam(_) -> (st, true),
+        #returnNode -> (st, true),
+        #prim(op) -> (st, is_simd_step_prim_v2(op)),
+        #gamma(brs_sp) -> {
+          brs = match zir_region_pool_slice(module, brs_sp) { #some(xs) -> xs, #none -> [] };
+          st1 = loop j {
+            initial .s = st;
+            while j < brs.len;
+            s' = s.push(get_int(brs, j, -1));
+          }.s;
+          (st1, true)
+        },
+        _ -> (st, false),
+      };
+      st' = nst;
+      row_ok' = nok;
+    };
+    stack' = step.st;
+    ok' = step.row_ok;
+  }.ok
+}
+
+/// Self-test verifying `BytesGet`/`StrByteAt` SIMD admission and fail-closed rejection of `Div`.
+par_vec_plan_self_test() -> bool {
+  is_simd_step_prim_v2(#arrayGet)
+    && is_simd_step_prim_v2(#bytesGet)
+    && is_simd_step_prim_v2(#strByteAt)
+    && !is_simd_step_prim_v2(#div)
+} test { par_vec_plan_self_test() -> true }

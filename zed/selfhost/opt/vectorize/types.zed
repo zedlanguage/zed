@@ -11,6 +11,10 @@
 //!   matching `i128::to_le_bytes()`.
 
 import hash.digest.{Digest};
+import intern.interner.{sym_id};
+import zir.arr.{get_int};
+import zir.ir.{Node, Region, ZirModule, zir_else_arms};
+import zir.ir_ops.{ElseArm, id_span_empty};
 
 /// Canonical BLAKE3 domain tag for [LoopVecPlan] digests (`VECTORIZE_PLAN_DOMAIN`).
 ///
@@ -399,3 +403,71 @@ int_to_i128_le_bytes(v: int) -> [int] {
     cur' = shr(cur, 8);
   }.out
 }
+
+/// Returns `true` iff handler region [hrid] contains only pure scalar constants, params, or returns.
+local guarded_load_handler_ok(module: ZirModule, hrid: int) -> bool = if hrid < 0
+  || hrid >= module.regions.len { false } else {
+  def_reg = Region(kind: #function, params: [], nodes: [], results: []);
+  def_nd = Node(region: -1, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty());
+  hreg = module.regions[hrid] else #outOfBounds -> def_reg;
+  loop i {
+    initial .ok = true;
+    while i < hreg.nodes.len && ok;
+    hnid = get_int(hreg.nodes, i, -1);
+    nd = module.nodes[hnid] else #outOfBounds -> def_nd;
+    ok' = match nd.kind { #constVal(_) -> true, #loadParam(_) -> true, #returnNode -> true, _ -> false };
+  }.ok
+};
+
+/// Returns `true` iff `ElseHandle` node [nid] is a pure guarded scalar load (`is_guarded_scalar_load_else`).
+///
+/// Mirrors `crates/zed-opt/src/vectorize/types.rs::is_guarded_scalar_load_else`: accepts a body containing
+/// only `LoadParam`, `Const`, `Return`, index arithmetic (`Add`/`Sub`/`Mul`), and at least one scalar load
+/// (`ArrayGet`/`BytesGet`/`StrByteAt`), paired with non-empty pure fallback arms.
+is_guarded_scalar_load_else(module: ZirModule, nid: int) -> bool = if nid < 0 || nid >= module.nodes.len {
+  false
+} else {
+  def_reg = Region(kind: #function, params: [], nodes: [], results: []);
+  def_nd = Node(region: -1, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty());
+  nd = module.nodes[nid] else #outOfBounds -> def_nd;
+  match nd.kind {
+    #elseHandle(body, arms_sp, def_arm) -> {
+      breg = module.regions[body] else #outOfBounds -> def_reg;
+      scan = loop i {
+        initial .ok = true;
+        initial .has_load = false;
+        while i < breg.nodes.len && ok;
+        bnid = get_int(breg.nodes, i, -1);
+        bnd = module.nodes[bnid] else #outOfBounds -> def_nd;
+        (nok, nload) = match bnd.kind {
+          #loadParam(_) -> (true, has_load),
+          #constVal(_) -> (true, has_load),
+          #returnNode -> (true, has_load),
+          #prim(#arrayGet) -> (true, true),
+          #prim(#bytesGet) -> (true, true),
+          #prim(#strByteAt) -> (true, true),
+          #prim(#add) -> (true, has_load),
+          #prim(#sub) -> (true, has_load),
+          #prim(#mul) -> (true, has_load),
+          _ -> (false, has_load),
+        };
+        ok' = nok;
+        has_load' = nload;
+      };
+      def_a = ElseArm(atom: sym_id(0), handler: -1);
+      arms_ok = match zir_else_arms(module, arms_sp) {
+        #some(sl) -> sl.len > 0
+          && loop j {
+            initial .ok = true;
+            while j < sl.len && ok;
+            arm = sl[j] else #outOfBounds -> def_a;
+            ok' = guarded_load_handler_ok(module, arm.handler);
+          }.ok,
+        #none -> false,
+      };
+      def_ok = match def_arm { #some(dr) -> guarded_load_handler_ok(module, dr), #none -> true };
+      scan.ok && scan.has_load && arms_ok && def_ok
+    },
+    _ -> false,
+  }
+};

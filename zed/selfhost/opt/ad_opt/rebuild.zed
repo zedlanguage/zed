@@ -59,6 +59,7 @@ local K = { #zero -> 0, #one -> 1, #invalid -> -1 };
 local struct RebuildFilter {
   aliases: Map(int, int),
   dead_nodes: Map(int, bool),
+  const_overrides: Map(int, ConstVal),
   crypto_regs: [bool],
   par_fork_plan_idx: Map(int, int),
 }
@@ -295,6 +296,51 @@ emit_copied_node(
   }
 }
 
+/// Copies one live node [nid] (or emits its folded constant override) into [dst_rid].
+local copy_one_node(
+  src: ZirModule,
+  cb: AdBuilder,
+  dst_rid: int,
+  nid: int,
+  kind: NodeKind,
+  orig_in: [int],
+  out_facts: [EdgeFact],
+  sp: Span,
+  vm: Map(int, int),
+  flt: RebuildFilter,
+  wl: [CopyJob],
+  is_crypto: bool,
+) -> CopyNodeOut {
+  if flt.const_overrides.contains(nid) {
+    cv: ConstVal = flt.const_overrides[nid] else #notFound -> #unit;
+    first = out_facts[K[#zero]] else #outOfBounds -> edge_fact_unknown();
+    ec = ad_builder_emit_const(cb, dst_rid, cv, first, sp);
+    CopyNodeOut(builder: ec.builder, outs: [ec.val], worklist: wl)
+  } else {
+    in_step = loop j {
+      initial .b_in = cb;
+      initial .mapped: [int] = [];
+      while j < orig_in.len;
+      lk = lookup_mapped_val(b_in, vm, flt.aliases, get_int(orig_in, j, K[#invalid]));
+      b_in' = lk.builder;
+      mapped' = mapped.push(lk.val);
+    };
+    emit_copied_node(
+      src,
+      in_step.b_in,
+      dst_rid,
+      nid,
+      kind,
+      in_step.mapped,
+      out_facts,
+      sp,
+      wl,
+      is_crypto,
+      flt.par_fork_plan_idx,
+    )
+  }
+}
+
 /// Copies one region [job] while filtering dead nodes and substituting aliases in [flt].
 local copy_region_filtered(
   src: ZirModule,
@@ -323,14 +369,6 @@ local copy_region_filtered(
       sp = match zir_node_span(src, nid) { #none -> span_synthetic(), #some(s) -> s };
       orig_in: [int] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
       orig_out: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
-      in_step = loop j {
-        initial .b_in = cb;
-        initial .mapped: [int] = [];
-        while j < orig_in.len;
-        lk = lookup_mapped_val(b_in, vm, flt.aliases, get_int(orig_in, j, K[#invalid]));
-        b_in' = lk.builder;
-        mapped' = mapped.push(lk.val);
-      };
       out_facts = loop j {
         initial .fs: [EdgeFact] = [];
         while j < orig_out.len;
@@ -338,19 +376,7 @@ local copy_region_filtered(
         ef = match zir_edge_fact(src, ov) { #none -> edge_fact_unknown(), #some(f) -> f };
         fs' = fs.push(ef);
       }.fs;
-      em = emit_copied_node(
-        src,
-        in_step.b_in,
-        job.dst_rid,
-        nid,
-        nd.kind,
-        in_step.mapped,
-        out_facts,
-        sp,
-        wl,
-        is_crypto,
-        flt.par_fork_plan_idx,
-      );
+      em = copy_one_node(src, cb, job.dst_rid, nid, nd.kind, orig_in, out_facts, sp, vm, flt, wl, is_crypto);
       vm' = loop j {
         initial .m = vm;
         while j < orig_out.len && j < em.outs.len;
@@ -374,11 +400,12 @@ local copy_region_filtered(
   .worklist = body.wl;
 }
 
-/// Rebuilds [src] into a fresh `AdBuilder` using precomputed [crypto_regs] and `O(1)` `ParForkPlan` lookup.
-rebuild_module_with_crypto(
+/// Rebuilds [src] into a fresh `AdBuilder` applying [aliases], [const_overrides], and [dead_nodes].
+rebuild_module_with_overrides(
   src: ZirModule,
   aliases: Map(int, int),
   dead_nodes: Map(int, bool),
+  const_overrides: Map(int, ConstVal),
   crypto_regs: [bool],
 ) -> AdBuilder {
   seeded = loop f {
@@ -399,7 +426,13 @@ rebuild_module_with_crypto(
     tier_variants = src.tier_variants,
   };
   b0 = b_entry with { inner = b_entry.inner with { module = m_tags } };
-  flt = RebuildFilter(aliases:, dead_nodes:, crypto_regs:, par_fork_plan_idx: build_par_fork_plan_index(src));
+  flt = RebuildFilter(
+    aliases:,
+    dead_nodes:,
+    const_overrides:,
+    crypto_regs:,
+    par_fork_plan_idx: build_par_fork_plan_index(src),
+  );
   empty_jobs: [CopyJob] = [];
   def_job = CopyJob(orig_rid: K[#invalid], dst_rid: K[#invalid], dst_params: []);
   loop {
@@ -413,6 +446,17 @@ rebuild_module_with_crypto(
     vm' = st.val_map;
     wl' = st.worklist;
   }.cb
+}
+
+/// Rebuilds [src] into a fresh `AdBuilder` using precomputed [crypto_regs] and empty `const_overrides`.
+rebuild_module_with_crypto(
+  src: ZirModule,
+  aliases: Map(int, int),
+  dead_nodes: Map(int, bool),
+  crypto_regs: [bool],
+) -> AdBuilder {
+  empty_ov: Map(int, ConstVal) = Map();
+  rebuild_module_with_overrides(src, aliases, dead_nodes, empty_ov, crypto_regs)
 }
 
 /// Rebuilds [src] into a fresh `AdBuilder` applying [aliases] and skipping [dead_nodes].

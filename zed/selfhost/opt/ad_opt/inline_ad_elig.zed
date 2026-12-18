@@ -1,0 +1,223 @@
+//! Eligibility, purity, bounded-size (`<= 128` nodes), and non-recursion checks for AD callee inlining.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/inline_ad.rs (`collect_eligible_ad_callees`, `is_pure_bounded_callee`,
+//! `is_recursive`, `has_eligible_call_site`, `can_inline_call_arity`).
+
+import intern.interner.{sym_id};
+import opt.ad_opt.builder.{empty_zir_region};
+import span.types.{span_synthetic};
+import zir.arr.{get_bool, get_int};
+import zir.ir.{
+  FuncDef,
+  Node,
+  ZirModule,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+import zir.ir_ops.{id_span_empty};
+
+/// Lower bound of synthetic AD symbol raw IDs (`0x7000_0000`).
+local AD_SYNTH_SYM_LO = 1879048192;
+
+/// Upper bound of synthetic AD symbol raw IDs (`0x7FFF_FFFF`).
+local AD_SYNTH_SYM_HI = 2147483647;
+
+/// Maximum node count for an AD callee eligible for inlining (`128`).
+local MAX_INLINE_AD_NODES = 128;
+
+/// Returns a default empty `FuncDef` sentinel.
+inline_empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+
+/// Returns a default empty `Node` sentinel.
+inline_empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Returns `true` iff [fid] is a lowered AD site or synthetic AD function (`is_ad_candidate`).
+local is_ad_candidate(src: ZirModule, fid: int) -> bool {
+  in_sites = loop i {
+    initial .hit = false;
+    while i < src.ad_sites.len && !hit;
+    hit' = match src.ad_sites[i] { #outOfBounds -> false, s -> s.lowered && s.func == fid };
+  }.hit;
+  if in_sites { true } else {
+    fd = src.funcs[fid] else #outOfBounds -> inline_empty_func();
+    fd.name.raw >= AD_SYNTH_SYM_LO && fd.name.raw <= AD_SYNTH_SYM_HI
+  }
+}
+
+/// Returns `true` iff [root] is a pure, bounded (`<= 128` nodes), non-`@cryptosafe` callee subtree.
+local is_pure_bounded_callee(src: ZirModule, root: int, crypto_set: Map(int, bool)) -> bool {
+  empty_i: [int] = [];
+  loop {
+    initial stack: [int] = [root];
+    initial total_nodes = 0;
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, rid) = stack.pop() else #empty -> (empty_i, -1);
+    reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
+    n_tot = total_nodes + reg.nodes.len;
+    if n_tot > MAX_INLINE_AD_NODES {
+      ok' = false;
+      stack' = rest;
+    } else {
+      total_nodes' = n_tot;
+      step = loop i {
+        initial .st = rest;
+        initial .row_ok = true;
+        while i < reg.nodes.len && row_ok;
+        nid = get_int(reg.nodes, i, -1);
+        outs = match zir_node_outputs(src, nid) { #some(xs) -> xs, #none -> [] };
+        pure = loop j {
+          initial .p = true;
+          while j < outs.len && p;
+          p' = match zir_edge_fact(src, get_int(outs, j, -1)) {
+            #some(f) -> f.purity is #pure,
+            #none -> false,
+          };
+        }.p;
+        if !pure {
+          row_ok' = false;
+        } else {
+          nd = src.nodes[nid] else #outOfBounds -> inline_empty_node();
+          (nst, nok) = match nd.kind {
+            #constVal(_) -> (st, true),
+            #prim(_) -> (st, true),
+            #apply(#direct(sub)) -> (st, !(crypto_set[sub] else #notFound -> false)),
+            #gamma(brs_sp) -> {
+              brs = match zir_region_pool_slice(src, brs_sp) { #some(xs) -> xs, #none -> [] };
+              st1 = loop j {
+                initial .s = st;
+                while j < brs.len;
+                s' = s.push(get_int(brs, j, -1));
+              }.s;
+              (st1, true)
+            },
+            #theta(body) -> (st.push(body), true),
+            #lambda(body, _, _) -> (st.push(body), true),
+            _ -> (st, false),
+          };
+          st' = nst;
+          row_ok' = nok;
+        };
+      };
+      stack' = step.st;
+      ok' = step.row_ok;
+    };
+  }.ok
+}
+
+/// Returns `true` iff [root] directly or transitively calls itself (`is_recursive`).
+local is_recursive(src: ZirModule, root: int) -> bool {
+  empty_i: [int] = [];
+  loop {
+    initial fstack: [int] = [root];
+    initial visited: Map(int, bool) = Map();
+    initial .rec = false;
+    while fstack.len > 0 && !rec;
+    (frest, fid) = fstack.pop() else #empty -> (empty_i, -1);
+    fd = src.funcs[fid] else #outOfBounds -> inline_empty_func();
+    inner = loop {
+      initial rstack: [int] = [fd.body];
+      initial .fs = frest;
+      initial .vis = visited;
+      initial .hit = false;
+      while rstack.len > 0 && !hit;
+      (rrest, rid) = rstack.pop() else #empty -> (empty_i, -1);
+      reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
+      step = loop i {
+        initial .rs = rrest;
+        initial .cfs = fs;
+        initial .cvis = vis;
+        initial .chit = false;
+        while i < reg.nodes.len && !chit;
+        nid = get_int(reg.nodes, i, -1);
+        nd = src.nodes[nid] else #outOfBounds -> inline_empty_node();
+        (nrs, ncfs, ncvis, nchit) = match nd.kind {
+          #apply(#direct(sub)) -> if sub == root { (rs, cfs, cvis, true) } else if !(cvis[sub]
+            else #notFound -> false) { (rs, cfs.push(sub), cvis.set(sub, true), false) } else {
+            (rs, cfs, cvis, false)
+          },
+          #gamma(brs_sp) -> {
+            brs = match zir_region_pool_slice(src, brs_sp) { #some(xs) -> xs, #none -> [] };
+            rs1 = loop j {
+              initial .s = rs;
+              while j < brs.len;
+              s' = s.push(get_int(brs, j, -1));
+            }.s;
+            (rs1, cfs, cvis, false)
+          },
+          #theta(body) -> (rs.push(body), cfs, cvis, false),
+          #lambda(body, _, _) -> (rs.push(body), cfs, cvis, false),
+          _ -> (rs, cfs, cvis, false),
+        };
+        rs' = nrs;
+        cfs' = ncfs;
+        cvis' = ncvis;
+        chit' = nchit;
+      };
+      rstack' = step.rs;
+      fs' = step.cfs;
+      vis' = step.cvis;
+      hit' = step.chit;
+    };
+    fstack' = inner.fs;
+    visited' = inner.vis;
+    rec' = inner.hit;
+  }.rec
+}
+
+/// Returns `true` iff direct call [call_nid] matches [callee]'s parameter and result arity.
+can_inline_call_arity(src: ZirModule, call_nid: int, callee: int) -> bool {
+  fd = src.funcs[callee] else #outOfBounds -> inline_empty_func();
+  cbody = src.regions[fd.body] else #outOfBounds -> empty_zir_region();
+  ins = match zir_node_inputs(src, call_nid) { #some(xs) -> xs, #none -> [] };
+  outs = match zir_node_outputs(src, call_nid) { #some(xs) -> xs, #none -> [] };
+  ins.len == cbody.params.len && outs.len == cbody.results.len
+}
+
+/// Collects the set of eligible pure non-recursive AD callees (`collect_eligible_ad_callees`).
+collect_eligible_ad_callees(src: ZirModule, crypto_regs: [bool]) -> Map(int, bool) {
+  crypto_set = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < src.cryptosafe_funcs.len;
+    m' = m.set(get_int(src.cryptosafe_funcs, i, -1), true);
+  }.m;
+  loop fid {
+    initial .out: Map(int, bool) = Map();
+    while fid < src.funcs.len;
+    fd = src.funcs[fid] else #outOfBounds -> inline_empty_func();
+    skip = !is_ad_candidate(src, fid)
+      || (crypto_set[fid] else #notFound -> false)
+      || get_bool(crypto_regs, fd.body, false);
+    if !skip && is_pure_bounded_callee(src, fd.body, crypto_set) && !is_recursive(src, fid) {
+      out' = out.set(fid, true);
+    };
+  }.out
+}
+
+/// Returns `true` iff any non-`@cryptosafe` region contains an eligible direct AD call site.
+has_eligible_call_site(src: ZirModule, eligible: Map(int, bool), crypto_regs: [bool]) -> bool {
+  loop rid {
+    initial .hit = false;
+    while rid < src.regions.len && !hit;
+    if !get_bool(crypto_regs, rid, false) {
+      reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
+      hit' = loop i {
+        initial .h = false;
+        while i < reg.nodes.len && !h;
+        nid = get_int(reg.nodes, i, -1);
+        nd = src.nodes[nid] else #outOfBounds -> inline_empty_node();
+        h' = match nd.kind {
+          #apply(#direct(c)) -> (eligible[c] else #notFound -> false) && can_inline_call_arity(src, nid, c),
+          _ -> false,
+        };
+      }.h;
+    };
+  }.hit
+}

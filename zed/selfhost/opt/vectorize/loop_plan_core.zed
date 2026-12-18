@@ -13,7 +13,7 @@ import ds.id.{fill_ints, set_int};
 import hash.digest.{Digest, digest_zero};
 import intern.interner.{sym_id};
 import num.int.convert.{U64_MAX};
-import opt.vectorize.types.{VecProofBasis};
+import opt.vectorize.types.{VecProofBasis, is_guarded_scalar_load_else};
 import span.types.{span_synthetic};
 import zir.arr.{get_int};
 import zir.ddg_rank.{ValueDdgRank, VersionRank};
@@ -330,7 +330,9 @@ local summarize_region_local(
       },
       #portCall(_, _) -> s1 with { has_impure = true, has_unsupported_ctrl = true },
       #apply(_) -> s1 with { has_unsupported_ctrl = true },
-      #elseHandle(_, _, _) -> s1 with { has_unsupported_ctrl = true },
+      #elseHandle(_, _, _) -> if is_guarded_scalar_load_else(module, nid) then s1 else s1 with {
+        has_unsupported_ctrl = true,
+      },
       #lambda(_, _, _) -> s1 with { has_unsupported_ctrl = true },
       #parBool(_, _, _) -> s1 with { has_unsupported_ctrl = true },
       #parFork(_, _, _, _) -> s1 with { has_unsupported_ctrl = true },

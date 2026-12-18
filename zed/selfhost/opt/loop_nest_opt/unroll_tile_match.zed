@@ -1,0 +1,282 @@
+//! Candidate matching, purity, and preorder traversal for deterministic 4x inner-`Theta` unrolling.
+//!
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/unroll_tile.rs (`UnrollCand`, `body_is_innermost_numeric`,
+//! `match_unroll_candidate`, `resolve_invariant_limit`).
+
+import opt.vectorize.loop_plan_core.{push_child_regions};
+import zir.arr.{get_int};
+import zir.facts.{EdgeFact, ZirType};
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.hash.util.{default_node, default_region, default_value_def};
+import zir.ir.{FuncDef, Region, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+/// Maximum `ThetaBody` node count eligible for 4x unrolling (`MAX_UNROLL_BODY_NODES`).
+local MAX_UNROLL_BODY_NODES = 48;
+
+/// Matched innermost counted `Theta` loop candidate for deterministic 4x unrolling.
+struct UnrollCand {
+  parent_rid: int,
+  theta_nid: int,
+  body_rid: int,
+  iv_slot: int,
+  limit_outer: int,
+  limit_fact: EdgeFact,
+}
+
+/// Returns a default empty `FuncDef` sentinel.
+local empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+
+/// Returns `true` iff [ty] is an exact integer carrier (`#int`).
+local is_exact_int_carrier(ty: ZirType) -> bool = match ty { #int -> true, _ -> false };
+
+/// Peels `#loadParam(index)` chains back to the defining region parameter `ValueId`.
+local peel_load_param(m: ZirModule, vid: int) -> int {
+  if vid < 0 || vid >= m.values.len { vid } else {
+    vd = m.values[vid] else #outOfBounds -> default_value_def();
+    match vd.origin {
+      #nodeOutput(nid, _) -> {
+        nd = m.nodes[nid] else #outOfBounds -> default_node();
+        match nd.kind {
+          #loadParam(idx) -> {
+            reg = m.regions[nd.region] else #outOfBounds -> default_region();
+            get_int(reg.params, idx, vid)
+          },
+          _ -> vid,
+        }
+      },
+      #regionParam(_, _) -> vid,
+    }
+  }
+}
+
+/// Returns `true` iff [vid] is defined by a `#constVal(#int(1))` node.
+local is_const_int_one(m: ZirModule, vid: int) -> bool {
+  if vid < 0 || vid >= m.values.len { false } else {
+    vd = m.values[vid] else #outOfBounds -> default_value_def();
+    match vd.origin {
+      #nodeOutput(nid, _) -> {
+        nd = m.nodes[nid] else #outOfBounds -> default_node();
+        match nd.kind {
+          #constVal(cid) -> match zir_const_val(m, cid) { #some(#int(k)) -> k == 1, _ -> false },
+          _ -> false,
+        }
+      },
+      #regionParam(_, _) -> false,
+    }
+  }
+}
+
+/// Returns `true` iff [next_v] inside [body_rid] computes `bp + 1` or `1 + bp`.
+local is_unit_increment_of(m: ZirModule, body_rid: int, bp: int, next_v: int) -> bool {
+  if next_v < 0 || next_v >= m.values.len { false } else {
+    vd = m.values[next_v] else #outOfBounds -> default_value_def();
+    match vd.origin {
+      #nodeOutput(nid, _) -> {
+        nd = m.nodes[nid] else #outOfBounds -> default_node();
+        is_add = nd.region == body_rid && match nd.kind { #prim(#add) -> true, _ -> false };
+        if !is_add { false } else {
+          ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+          if ins.len != 2 { false } else {
+            a = get_int(ins, 0, -1);
+            b = get_int(ins, 1, -1);
+            peel_load_param(m, a) == bp && is_const_int_one(m, b)
+              || peel_load_param(m, b) == bp && is_const_int_one(m, a)
+          }
+        }
+      },
+      #regionParam(_, _) -> false,
+    }
+  }
+}
+
+/// Returns `true` iff [body_rid] is an innermost numeric/array loop body (`3..=48` nodes).
+local body_is_innermost_numeric(m: ZirModule, body_rid: int) -> bool {
+  breg = m.regions[body_rid] else #outOfBounds -> default_region();
+  n_nodes = breg.nodes.len;
+  if n_nodes < 3 || n_nodes > MAX_UNROLL_BODY_NODES { false } else {
+    empty_i: [int] = [];
+    walk = loop {
+      initial stack: [int] = [body_rid];
+      initial .ok = true;
+      initial .has_work = false;
+      while stack.len > 0 && ok;
+      (rest, rid) = stack.pop() else #empty -> (empty_i, -1);
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      step = loop i {
+        initial .st = rest;
+        initial .row_ok = true;
+        initial .work = has_work;
+        while i < reg.nodes.len && row_ok;
+        nid = get_int(reg.nodes, i, -1);
+        nd = m.nodes[nid] else #outOfBounds -> default_node();
+        forbidden = match nd.kind {
+          #theta(_) -> true,
+          #portCall(_, _) -> true,
+          #apply(_) -> true,
+          #lambda(_, _, _) -> true,
+          _ -> false,
+        };
+        if forbidden {
+          row_ok' = false;
+        } else {
+          is_work = match nd.kind {
+            #prim(#arrayGet) -> true,
+            #prim(#arraySet) -> true,
+            #prim(#bytesGet) -> true,
+            #prim(#strByteAt) -> true,
+            #prim(#mul) -> true,
+            _ -> false,
+          };
+          if is_work {
+            work' = true;
+          };
+          st' = push_child_regions(m, nd.kind, st);
+        };
+      };
+      stack' = step.st;
+      ok' = step.row_ok;
+      has_work' = step.work;
+    };
+    walk.ok && walk.has_work
+  }
+}
+
+/// Returns `true` iff every node output in [root_rid] and its nested child regions is `#pure`.
+local region_subtree_is_pure(m: ZirModule, root_rid: int) -> bool {
+  empty_i: [int] = [];
+  loop {
+    initial stack: [int] = [root_rid];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, rid) = stack.pop() else #empty -> (empty_i, -1);
+    reg = m.regions[rid] else #outOfBounds -> default_region();
+    step = loop i {
+      initial .st = rest;
+      initial .row_ok = true;
+      while i < reg.nodes.len && row_ok;
+      nid = get_int(reg.nodes, i, -1);
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      outs_pure = loop j {
+        initial .p = true;
+        while j < outs.len && p;
+        v = get_int(outs, j, -1);
+        p' = match zir_edge_fact(m, v) { #some(ef) -> ef.purity is #pure, #none -> false };
+      }.p;
+      if !outs_pure {
+        row_ok' = false;
+      } else {
+        st' = push_child_regions(m, nd.kind, st);
+      };
+    };
+    stack' = step.st;
+    ok' = step.row_ok;
+  }.ok
+}
+
+/// Resolves loop-invariant upper bound [rhs] to its outer `ValueId` (`-1` if not invariant).
+local resolve_invariant_limit(m: ZirModule, body_rid: int, breg: Region, theta_ins: [int], rhs: int) -> int {
+  peeled = peel_load_param(m, rhs);
+  pos = loop i {
+    initial .hit = -1;
+    while i < breg.params.len && hit < 0;
+    if get_int(breg.params, i, -1) == peeled {
+      hit' = i;
+    };
+  }.hit;
+  if pos >= 0 {
+    is_pass = peel_load_param(m, get_int(breg.results, 1 + pos, -1)) == peeled;
+    if is_pass then get_int(theta_ins, pos, -1) else -1
+  } else if rhs >= 0 && rhs < m.values.len {
+    vd = m.values[rhs] else #outOfBounds -> default_value_def();
+    if vd.region != body_rid then rhs else -1
+  } else { -1 }
+}
+
+/// Attempts to match `Theta` node [theta_nid] in [parent_rid] as a 4x-unrollable counted loop.
+match_unroll_candidate(m: ZirModule, parent_rid: int, theta_nid: int, body_rid: int) -> #none
+  | #some(UnrollCand) {
+  if !body_is_innermost_numeric(m, body_rid) || !region_subtree_is_pure(m, body_rid) { #none } else {
+    breg = m.regions[body_rid] else #outOfBounds -> default_region();
+    theta_ins = match zir_node_inputs(m, theta_nid) { #some(xs) -> xs, #none -> [] };
+    cont_v = get_int(breg.results, 0, -1);
+    if cont_v < 0 || cont_v >= m.values.len { #none } else {
+      vd = m.values[cont_v] else #outOfBounds -> default_value_def();
+      match vd.origin {
+        #nodeOutput(cmp_nid, _) -> {
+          cmp_nd = m.nodes[cmp_nid] else #outOfBounds -> default_node();
+          is_lt = cmp_nd.region == body_rid && match cmp_nd.kind { #prim(#lt) -> true, _ -> false };
+          cmp_ins = match zir_node_inputs(m, cmp_nid) { #some(xs) -> xs, #none -> [] };
+          if !is_lt || cmp_ins.len != 2 { #none } else {
+            lhs = get_int(cmp_ins, 0, -1);
+            rhs = get_int(cmp_ins, 1, -1);
+            iv_slot = loop slot {
+              initial .hit = -1;
+              while slot < breg.params.len && hit < 0;
+              bp = get_int(breg.params, slot, -1);
+              next_v = get_int(breg.results, 1 + slot, -1);
+              ty_ok = match zir_edge_fact(m, bp) { #some(f) -> is_exact_int_carrier(f.ty), #none -> false };
+              if ty_ok && is_unit_increment_of(m, body_rid, bp, next_v) && next_v == lhs {
+                hit' = slot;
+              };
+            }.hit;
+            if iv_slot < 0 { #none } else {
+              lim = resolve_invariant_limit(m, body_rid, breg, theta_ins, rhs);
+              if lim < 0 { #none } else {
+                match zir_edge_fact(m, lim) {
+                  #some(lf) -> if is_exact_int_carrier(lf.ty) {
+                    #some(
+                      UnrollCand(
+                        parent_rid:,
+                        theta_nid:,
+                        body_rid:,
+                        iv_slot:,
+                        limit_outer: lim,
+                        limit_fact: lf,
+                      ),
+                    )
+                  } else { #none },
+                  #none -> #none,
+                }
+              }
+            }
+          }
+        },
+        #regionParam(_, _) -> #none,
+      }
+    }
+  }
+}
+
+/// Computes iterative region preorder across all functions in [m].
+unroll_region_preorder(m: ZirModule) -> [int] {
+  seed = loop f {
+    initial .s: [int] = [];
+    while f < m.funcs.len;
+    fd = m.funcs[m.funcs.len - 1 - f] else #outOfBounds -> empty_func();
+    s' = s.push(fd.body);
+  }.s;
+  empty_i: [int] = [];
+  loop {
+    initial stack = seed;
+    initial seen: Map(int, bool) = Map();
+    initial .order: [int] = [];
+    while stack.len > 0;
+    (rest, rid) = stack.pop() else #empty -> (empty_i, -1);
+    if rid < 0 || rid >= m.regions.len || (seen[rid] else #notFound -> false) {
+      stack' = rest;
+    } else {
+      seen' = seen.set(rid, true);
+      order' = order.push(rid);
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      stack' = loop i {
+        initial .st = rest;
+        while i < reg.nodes.len;
+        nid = get_int(reg.nodes, reg.nodes.len - 1 - i, -1);
+        nd = m.nodes[nid] else #outOfBounds -> default_node();
+        st' = push_child_regions(m, nd.kind, st);
+      }.st;
+    };
+  }.order
+}

@@ -10,6 +10,8 @@
 //! - [is_dce_safe_node] permits elimination only when all outputs carry `#pure` purity and the opcode is
 //!   total and side-effect-free.
 
+import opt.ad_opt.builder.{empty_zir_region};
+import opt.ad_opt.cleanup_cse.{build_cse_key, can_reuse_val, const_key_of, try_fold_const_prim};
 import opt.ad_opt.cleanup_pred.{
   any_atom_union,
   extract_record_key_sym,
@@ -47,7 +49,10 @@ local empty_zir_node() -> Node = Node(
 /// - [stats]: Running `AdOptStats` counters.
 struct RegionFoldState {
   aliases: Map(int, int),
+  const_overrides: Map(int, ConstVal),
   consts: Map(int, ConstVal),
+  const_dedup: Map(int, int),
+  cse: Map(int, int),
   tuples: Map(int, [int]),
   records: Map(int, Map(int, int)),
   negs: Map(int, int),
@@ -260,6 +265,74 @@ local simplify_scalar_prim(
   },
 };
 
+/// Records and deduplicates a `ConstVal` node output [out] within the current region.
+local try_alias_const(
+  src: ZirModule,
+  cid: int,
+  out: int,
+  reg_vals: Map(int, bool),
+  st: RegionFoldState,
+) -> RegionFoldState = match zir_const_val(src, cid) {
+  #none -> st,
+  #some(cv) -> match const_key_of(cv) {
+    #some(ck) -> if st.const_dedup.contains(ck) {
+      prev = st.const_dedup[ck] else #notFound -> -1;
+      if can_reuse_val(src, reg_vals, prev, out) { st with { aliases = st.aliases.set(out, prev) } } else {
+        st with { consts = st.consts.set(out, cv) }
+      }
+    } else { st with { consts = st.consts.set(out, cv), const_dedup = st.const_dedup.set(ck, out) } },
+    #none -> st with { consts = st.consts.set(out, cv) },
+  },
+};
+
+/// Runs forward constant/algebraic/CSE folding over all nodes in one region [rid].
+analyze_region_fwd(
+  src: ZirModule,
+  rid: int,
+  is_crypto: bool,
+  rcfg: AdOptConfig,
+  aliases: Map(int, int),
+  const_overrides: Map(int, ConstVal),
+  stats: AdOptStats,
+) -> RegionFoldState {
+  reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
+  rv0 = loop j {
+    initial .m: Map(int, bool) = Map();
+    while j < reg.params.len;
+    m' = m.set(get_int(reg.params, j, -1), true);
+  }.m;
+  empty_c: Map(int, ConstVal) = Map();
+  empty_cd: Map(int, int) = Map();
+  empty_cse: Map(int, int) = Map();
+  empty_t: Map(int, [int]) = Map();
+  empty_r: Map(int, Map(int, int)) = Map();
+  empty_n: Map(int, int) = Map();
+  loop j {
+    initial rv = rv0;
+    initial .st = RegionFoldState(
+      aliases:,
+      const_overrides:,
+      consts: empty_c,
+      const_dedup: empty_cd,
+      cse: empty_cse,
+      tuples: empty_t,
+      records: empty_r,
+      negs: empty_n,
+      stats:,
+    );
+    while j < reg.nodes.len;
+    nid = get_int(reg.nodes, j, -1);
+    outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+    rv1 = loop k {
+      initial .m = rv;
+      while k < outs.len;
+      m' = m.set(get_int(outs, k, -1), true);
+    }.m;
+    rv' = rv1;
+    st' = if is_crypto { st } else { try_alias_node(src, nid, rcfg, rv1, st) };
+  }.st
+}
+
 /// Inspects node [nid] to record constants/tuples or fold scalar identities and tuple projections.
 ///
 /// Mirrors `cleanup::try_alias_node`.
@@ -286,10 +359,7 @@ try_alias_node(
   if outs.len == 0 { st } else {
     out = get_int(outs, 0, -1);
     match nd.kind {
-      #constVal(cid) -> match zir_const_val(src, cid) {
-        #none -> st,
-        #some(cv) -> st with { consts = st.consts.set(out, cv) },
-      },
+      #constVal(cid) -> try_alias_const(src, cid, out, reg_vals, st),
       #prim(op) -> match op {
         #tupleMake -> {
           resolved = loop i {
@@ -344,18 +414,79 @@ try_alias_node(
             }
           } else { st }
         } else { st },
-        _ -> {
-          sim = simplify_scalar_prim(src, op, ins, out, config.mode, reg_vals, st);
-          if sim.target >= 0 {
-            st with {
-              aliases = st.aliases.set(out, sim.target),
-              negs = sim.negs,
-              stats = st.stats with { identities_folded = st.stats.identities_folded + 1 },
-            }
-          } else { st with { negs = sim.negs } }
-        },
+        _ -> try_alias_scalar(src, nid, op, ins, out, config, reg_vals, st),
       },
       _ -> st,
+    }
+  }
+}
+
+/// Applies algebraic identity, finite/checked constant folding, and IEEE-safe pure CSE (`try_alias_scalar`).
+local try_alias_scalar(
+  src: ZirModule,
+  nid: int,
+  op: PrimOp,
+  ins: [int],
+  out: int,
+  config: AdOptConfig,
+  reg_vals: Map(int, bool),
+  st: RegionFoldState,
+) -> RegionFoldState {
+  sim = simplify_scalar_prim(src, op, ins, out, config.mode, reg_vals, st);
+  st1 = st with { negs = sim.negs };
+  if sim.target >= 0 {
+    st1 with {
+      aliases = st1.aliases.set(out, sim.target),
+      stats = st1.stats with { identities_folded = st1.stats.identities_folded + 1 },
+    }
+  } else {
+    resolved = loop i {
+      initial .rs: [int] = [];
+      while i < ins.len;
+      rs' = rs.push(resolve_alias(st1.aliases, get_int(ins, i, -1)));
+    }.rs;
+    match try_fold_const_prim(src, op, resolved, out, st1.consts) {
+      #some(cv) -> match const_key_of(cv) {
+        #some(ck) -> if st1.const_dedup.contains(ck) {
+          prev = st1.const_dedup[ck] else #notFound -> -1;
+          if can_reuse_val(src, reg_vals, prev, out) {
+            st1 with {
+              aliases = st1.aliases.set(out, prev),
+              stats = st1.stats with { identities_folded = st1.stats.identities_folded + 1 },
+            }
+          } else {
+            st1 with {
+              const_overrides = st1.const_overrides.set(nid, cv),
+              consts = st1.consts.set(out, cv),
+              stats = st1.stats with { identities_folded = st1.stats.identities_folded + 1 },
+            }
+          }
+        } else {
+          st1 with {
+            const_overrides = st1.const_overrides.set(nid, cv),
+            consts = st1.consts.set(out, cv),
+            const_dedup = st1.const_dedup.set(ck, out),
+            stats = st1.stats with { identities_folded = st1.stats.identities_folded + 1 },
+          }
+        },
+        #none -> st1 with {
+          const_overrides = st1.const_overrides.set(nid, cv),
+          consts = st1.consts.set(out, cv),
+          stats = st1.stats with { identities_folded = st1.stats.identities_folded + 1 },
+        },
+      },
+      #none -> match build_cse_key(src, op, resolved, out, config.mode, st1.consts) {
+        #some(key) -> if st1.cse.contains(key) {
+          prev = st1.cse[key] else #notFound -> -1;
+          if can_reuse_val(src, reg_vals, prev, out) {
+            st1 with {
+              aliases = st1.aliases.set(out, prev),
+              stats = st1.stats with { identities_folded = st1.stats.identities_folded + 1 },
+            }
+          } else { st1 }
+        } else { st1 with { cse = st1.cse.set(key, out) } },
+        #none -> st1,
+      },
     }
   }
 }

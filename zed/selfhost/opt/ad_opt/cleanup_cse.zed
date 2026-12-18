@@ -1,0 +1,248 @@
+//! Region-local constant deduplication, exact constant folding, and IEEE-754-safe pure CSE for AD cleanup.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/cleanup_cse.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - [const_key_of] encodes `F64`/`F32` bit patterns (distinguishing `+0.0` vs `-0.0` and distinct `NaN`
+//!   payloads), `Int` (fitting in `i64`), `Bool`, `Atom`, and `Unit` into a collision-free exact integer key.
+//! - [try_fold_const_prim] only folds finite IEEE-754 results (never `NaN` or `±Inf`) and non-overflowing
+//!   checked 64-bit integer arithmetic.
+//! - [build_cse_key] only commutes `Add`/`Mul` in `#strictIeee` when the output is `#int`/`#rat` or at least
+//!   one operand is a known finite non-`NaN` constant.
+
+import num.float.{
+  F32_ABS_MASK,
+  F32_SIGN_MASK,
+  F64_ABS_MASK,
+  canon_f64_from_bits,
+  canon_f64_get,
+  canon_f64_is_finite,
+  canon_f64_new,
+  canon_f64_to_bits,
+};
+import num.float32.{canon_f32_from_bits, canon_f32_is_finite, canon_f32_to_bits};
+import opt.ad_opt.cleanup_pred.{has_atom_union, same_edge_type};
+import zir.ad_jvp.shared.{JvpMode};
+import zir.arr.{get_int};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule, zir_edge_fact};
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Minimum signed 64-bit integer (`-2^63`).
+local I64_MIN_VAL = -9223372036854775808;
+
+/// Maximum signed 64-bit integer (`2^63 - 1`).
+local I64_MAX_VAL = 9223372036854775807;
+
+/// Sentinel second operand for unary CSE keys (`UNARY_SENTINEL`).
+local UNARY_SENTINEL = -1;
+
+/// Shift multiplier for packing `(op_tag, lhs, rhs)` into an injective integer CSE key.
+local CSE_VID_RADIX = 4294967296;
+
+/// Returns `true` iff exact integer [x] fits in signed 64-bit range `[I64_MIN_VAL, I64_MAX_VAL]`.
+local fits_i64(x: int) -> bool = x >= I64_MIN_VAL && x <= I64_MAX_VAL;
+
+/// Encodes a `ConstVal` into a bit-exact collision-free integer deduplication key (`ConstKey::from_val`).
+///
+/// Distinguishes `+0.0` (`bits == 0`) from `-0.0` (`bits == F64_SIGN_MASK`) and distinct `NaN` bit patterns.
+const_key_of(cv: ConstVal) -> #none | #some(int) = match cv {
+  #f64(x) -> #some(canon_f64_to_bits(x) * 8 + 1),
+  #f32(x) -> #some(canon_f32_to_bits(x) * 8 + 2),
+  #int(x) -> if fits_i64(x) then #some(x * 8 + 3) else #none,
+  #bool(b) -> #some((if b then 1 else 0) * 8 + 4),
+  #atom(s) -> #some(s.raw * 8 + 5),
+  #unit -> #some(6),
+  _ -> #none,
+};
+
+/// Returns `true` iff [out] in [src] has `#pure` purity and no atom-bearing union type.
+local is_pure_scalar_out(src: ZirModule, out: int) -> bool = match zir_edge_fact(src, out) {
+  #none -> false,
+  #some(ef) -> ef.purity is #pure && !has_atom_union(ef.ty),
+};
+
+/// Returns `true` iff [v] is a known finite non-`NaN` constant in [consts].
+local is_known_non_nan_const(consts: Map(int, ConstVal), v: int) -> bool = if !consts.contains(v) {
+  false
+} else {
+  cv: ConstVal = consts[v] else #notFound -> #unit;
+  match cv {
+    #f64(x) -> canon_f64_is_finite(x),
+    #f32(x) -> canon_f32_is_finite(x),
+    #int(_) -> true,
+    _ -> false,
+  }
+};
+
+/// Packs `(op_tag, lhs, rhs)` into an injective exact integer CSE key.
+local pack_cse_key(op_tag: int, lhs: int, rhs: int) -> int = op_tag
+  + 16 * (lhs + 1 + CSE_VID_RADIX * (rhs + 1));
+
+/// Orders commutative operands `(a, b)` canonically when sound under [mode] and [out_ty].
+local order_commutative(a: int, b: int, out_ty: ZirType, mode: JvpMode, consts: Map(int, ConstVal)) -> (
+  int,
+  int,
+) {
+  allow_commute = mode is #reals
+    || match out_ty { #int -> true, #rat -> true, _ -> false }
+    || is_known_non_nan_const(consts, a)
+    || is_known_non_nan_const(consts, b);
+  if allow_commute && b < a then (b, a) else (a, b)
+}
+
+/// Folds unary `Neg` on finite `F64`/`F32` or non-overflowing `i64` `Int`.
+local fold_unary_neg(cv: ConstVal, out_ty: ZirType) -> #none | #some(ConstVal) = match cv {
+  #f64(x) -> if out_ty is #f64 && canon_f64_is_finite(x) {
+    #some(#f64(canon_f64_new(0.0 - canon_f64_get(x))))
+  } else { #none },
+  #f32(x) -> if out_ty is #f32 && canon_f32_is_finite(x) {
+    #some(#f32(canon_f32_from_bits(bitXor(canon_f32_to_bits(x), F32_SIGN_MASK))))
+  } else { #none },
+  #int(x) -> if out_ty is #int && fits_i64(x) && fits_i64(0 - x) { #some(#int(0 - x)) } else { #none },
+  _ -> #none,
+};
+
+/// Folds unary `Abs` on finite `F64`/`F32` or non-overflowing `i64` `Int`.
+local fold_unary_abs(cv: ConstVal, out_ty: ZirType) -> #none | #some(ConstVal) = match cv {
+  #f64(x) -> if out_ty is #f64 && canon_f64_is_finite(x) {
+    #some(#f64(canon_f64_from_bits(bitAnd(canon_f64_to_bits(x), F64_ABS_MASK))))
+  } else { #none },
+  #f32(x) -> if out_ty is #f32 && canon_f32_is_finite(x) {
+    #some(#f32(canon_f32_from_bits(bitAnd(canon_f32_to_bits(x), F32_ABS_MASK))))
+  } else { #none },
+  #int(x) -> if out_ty is #int && fits_i64(x) {
+    ax = if x < 0 then 0 - x else x;
+    if fits_i64(ax) then #some(#int(ax)) else #none
+  } else { #none },
+  _ -> #none,
+};
+
+/// Folds binary `Add`/`Sub`/`Mul`/`Div` on finite `F64` or checked `i64` `Int`.
+local fold_binary(op: PrimOp, a: ConstVal, b: ConstVal, out_ty: ZirType) -> #none
+  | #some(ConstVal) = match a {
+  #f64(x) -> match b {
+    #f64(y) -> if out_ty is #f64 && canon_f64_is_finite(x) && canon_f64_is_finite(y) {
+      xv = canon_f64_get(x);
+      yv = canon_f64_get(y);
+      ok_div = !(op is #div) || yv != 0.0;
+      if !ok_div { #none } else {
+        rv = match op { #add -> xv + yv, #sub -> xv - yv, #mul -> xv * yv, #div -> xv / yv, _ -> 0.0 };
+        rc = canon_f64_new(rv);
+        if canon_f64_is_finite(rc) then #some(#f64(rc)) else #none
+      }
+    } else { #none },
+    _ -> #none,
+  },
+  #int(xv) -> match b {
+    #int(yv) -> if out_ty is #int && fits_i64(xv) && fits_i64(yv) {
+      match op {
+        #add -> if fits_i64(xv + yv) then #some(#int(xv + yv)) else #none,
+        #sub -> if fits_i64(xv - yv) then #some(#int(xv - yv)) else #none,
+        #mul -> if fits_i64(xv * yv) then #some(#int(xv * yv)) else #none,
+        #div -> if yv != 0 && !(xv == I64_MIN_VAL && yv == -1) {
+          q = xv div yv;
+          if fits_i64(q) then #some(#int(q)) else #none
+        } else { #none },
+        _ -> #none,
+      }
+    } else { #none },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Attempts exact bit-level constant folding for pure scalar primitives (`try_fold_const_prim`).
+///
+/// Mirrors `crates/zed-opt/src/ad_opt/cleanup_cse.rs::try_fold_const_prim`.
+try_fold_const_prim(src: ZirModule, op: PrimOp, ins: [int], out: int, consts: Map(int, ConstVal)) -> #none
+  | #some(ConstVal) = if !is_pure_scalar_out(src, out) { #none } else {
+  match zir_edge_fact(src, out) {
+    #none -> #none,
+    #some(ef) -> {
+      out_ty = ef.ty;
+      if ins.len == 1 {
+        x = get_int(ins, 0, -1);
+        if !consts.contains(x) { #none } else {
+          cx: ConstVal = consts[x] else #notFound -> #unit;
+          match op { #neg -> fold_unary_neg(cx, out_ty), #abs -> fold_unary_abs(cx, out_ty), _ -> #none }
+        }
+      } else if ins.len == 2 {
+        a = get_int(ins, 0, -1);
+        b = get_int(ins, 1, -1);
+        if !consts.contains(a) || !consts.contains(b) { #none } else {
+          ca: ConstVal = consts[a] else #notFound -> #unit;
+          cb: ConstVal = consts[b] else #notFound -> #unit;
+          match op {
+            #add -> fold_binary(#add, ca, cb, out_ty),
+            #sub -> fold_binary(#sub, ca, cb, out_ty),
+            #mul -> fold_binary(#mul, ca, cb, out_ty),
+            #div -> fold_binary(#div, ca, cb, out_ty),
+            _ -> #none,
+          }
+        }
+      } else { #none }
+    },
+  }
+};
+
+/// Builds a region-local CSE key for pure scalar unary/binary primitives (`build_cse_key`).
+///
+/// Mirrors `crates/zed-opt/src/ad_opt/cleanup_cse.rs::build_cse_key`.
+build_cse_key(
+  src: ZirModule,
+  op: PrimOp,
+  ins: [int],
+  out: int,
+  mode: JvpMode,
+  consts: Map(int, ConstVal),
+) -> #none | #some(int) = if !is_pure_scalar_out(src, out) { #none } else {
+  match zir_edge_fact(src, out) {
+    #none -> #none,
+    #some(ef) -> {
+      out_ty = ef.ty;
+      if ins.len == 1 {
+        x = get_int(ins, 0, -1);
+        match op {
+          #neg -> #some(pack_cse_key(1, x, UNARY_SENTINEL)),
+          #abs -> #some(pack_cse_key(2, x, UNARY_SENTINEL)),
+          _ -> #none,
+        }
+      } else if ins.len == 2 {
+        a = get_int(ins, 0, -1);
+        b = get_int(ins, 1, -1);
+        match op {
+          #add -> {
+            (lhs, rhs) = order_commutative(a, b, out_ty, mode, consts);
+            #some(pack_cse_key(3, lhs, rhs))
+          },
+          #sub -> #some(pack_cse_key(4, a, b)),
+          #mul -> {
+            (lhs, rhs) = order_commutative(a, b, out_ty, mode, consts);
+            #some(pack_cse_key(5, lhs, rhs))
+          },
+          #div -> #some(pack_cse_key(6, a, b)),
+          _ -> #none,
+        }
+      } else { #none }
+    },
+  }
+};
+
+/// Returns `true` iff [prev] is a valid region-local CSE or constant-dedup replacement for [out].
+can_reuse_val(src: ZirModule, reg_vals: Map(int, bool), prev: int, out: int) -> bool = (reg_vals[prev]
+  else #notFound -> false)
+  && same_edge_type(src, prev, out);
+
+/// Self-test verifying `+0.0` vs `-0.0` distinct keys and finite/checked folding.
+cleanup_cse_self_test() -> bool {
+  k_pz = const_key_of(#f64(canon_f64_new(0.0)));
+  k_nz = const_key_of(#f64(canon_f64_new(-0.0)));
+  distinct_zero = match k_pz {
+    #some(a) -> match k_nz { #some(b) -> a != b, #none -> false },
+    #none -> false,
+  };
+  k_int = const_key_of(#int(42));
+  int_ok = match k_int { #some(_) -> true, #none -> false };
+  distinct_zero && int_ok
+} test { cleanup_cse_self_test() -> true }

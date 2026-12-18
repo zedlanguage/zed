@@ -1,0 +1,96 @@
+//! Contiguous `FlatF64`/`FlatI64` 128-bit SIMD vector load/store matching and legality guards.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_slp/mem.rs (`flat_carrier_of`, `has_intervening_mem_write`,
+//! `collect_cg_load_cands`, `collect_cg_store_cands`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Only 2-lane 64-bit carriers (`#f64x2` / `#i64x2`) are eligible for contiguous 128-bit flat loads/stores.
+//! - `@cryptosafe` regions fail closed (`slp_mem_op_legal` returns `false`).
+//! - Any intervening `#arraySet` between two candidate loads blocks load-pair fusion fail-closed.
+
+import codegen.abi_map.{ValRepr};
+import codegen.s3_core.zir_nav.{s3_node_at};
+import codegen.ssa_slp.{SlpCarrier};
+import codegen.ssa_slp.plan_deps.{
+  SLP_MEM_COST,
+  SlpIndexBase,
+  SlpMemOp,
+  slp_indices_consecutive,
+  slp_mem_op_legal,
+};
+import zir.arr.{get_int};
+import zir.ir.{ZirModule};
+
+/// Maps an unboxed scalar [ValRepr] to its 128-bit flat-array SLP carrier (`flat_carrier_of`).
+slp_flat_carrier_of(repr: ValRepr) -> #none | #some(SlpCarrier) = match repr {
+  #unboxedF64 -> #some(#f64x2),
+  #unboxedI64 -> #some(#i64x2),
+  _ -> #none,
+};
+
+/// Returns `true` iff any node in `node_order[lo..=hi]` is a `PrimOp::ArraySet` memory write.
+///
+/// Mirrors `crates/zed-codegen/src/ssa_slp/mem.rs::has_intervening_mem_write`.
+slp_has_intervening_mem_write(zir: ZirModule, node_order: [int], lo: int, hi: int) -> bool {
+  a = if lo < hi then lo else hi;
+  b = if lo < hi then hi else lo;
+  start = if a < 0 then 0 else a;
+  end = if b >= node_order.len then node_order.len - 1 else b;
+  loop i {
+    initial pos = start;
+    initial .hit = false;
+    while pos <= end && !hit;
+    nid = get_int(node_order, pos, -1);
+    if nid >= 0 && nid < zir.nodes.len {
+      hit' = match s3_node_at(zir, nid).kind { #prim(#arraySet) -> true, _ -> false };
+    };
+    pos' = pos + 1;
+  }.hit
+}
+
+/// Returns `true` iff fusing two contiguous `FlatF64`/`FlatI64` loads is legal and profitable.
+slp_can_fuse_load_pair(
+  carrier: SlpCarrier,
+  is_cryptosafe: bool,
+  same_arr: bool,
+  b0: SlpIndexBase,
+  o0: int,
+  b1: SlpIndexBase,
+  o1: int,
+  intervening_write: bool,
+) -> bool = same_arr
+  && !intervening_write
+  && slp_mem_op_legal(carrier, is_cryptosafe)
+  && slp_indices_consecutive(b0, o0, b1, o1);
+
+/// Returns `true` iff fusing two chained `ArraySet` stores `(s0 -> s1)` is legal and profitable.
+slp_can_fuse_store_pair(
+  carrier: SlpCarrier,
+  is_cryptosafe: bool,
+  chained_arr: bool,
+  b0: SlpIndexBase,
+  o0: int,
+  b1: SlpIndexBase,
+  o1: int,
+) -> bool = chained_arr
+  && slp_mem_op_legal(carrier, is_cryptosafe)
+  && slp_indices_consecutive(b0, o0, b1, o1);
+
+/// Returns the scalar-vs-vector savings proxy (`2 * cost - cost`) for a 2-lane memory pack [op].
+slp_mem_pack_savings(op: SlpMemOp) -> int = SLP_MEM_COST(op);
+
+/// Self-test verifying flat carrier mapping, load/store fusion legality, and `@cryptosafe` isolation.
+ssa_slp_mem_self_test() -> bool {
+  c1 = match slp_flat_carrier_of(#unboxedF64) { #some(#f64x2) -> true, _ -> false };
+  c2 = match slp_flat_carrier_of(#unboxedI64) { #some(#i64x2) -> true, _ -> false };
+  c3 = match slp_flat_carrier_of(#boxedWord) { #none -> true, _ -> false };
+  c_ok = c1 && c2 && c3;
+  l_ok = slp_can_fuse_load_pair(#f64x2, false, true, #constBase, 0, #constBase, 1, false)
+    && !slp_can_fuse_load_pair(#f64x2, false, true, #constBase, 0, #constBase, 1, true)
+    && !slp_can_fuse_load_pair(#f64x2, true, true, #constBase, 0, #constBase, 1, false);
+  s_ok = slp_can_fuse_store_pair(#i64x2, false, true, #relBase(3), 4, #relBase(3), 5)
+    && !slp_can_fuse_store_pair(#i64x2, false, false, #relBase(3), 4, #relBase(3), 5)
+    && slp_mem_pack_savings(#vecLoad) == 5
+    && slp_mem_pack_savings(#vecStore) == 6;
+  c_ok && l_ok && s_ok
+} test { ssa_slp_mem_self_test() -> true }

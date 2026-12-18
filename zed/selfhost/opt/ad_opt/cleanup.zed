@@ -13,8 +13,9 @@
 
 import intern.interner.{sym_id};
 import opt.ad_opt.builder.{ad_builder_finish, empty_zir_region};
-import opt.ad_opt.cleanup_fold.{RegionFoldState, is_dce_safe_node, try_alias_node};
-import opt.ad_opt.rebuild.{rebuild_module_into_builder, resolve_alias};
+import opt.ad_opt.cleanup_fold.{analyze_region_fwd, is_dce_safe_node};
+import opt.ad_opt.inline_ad.{inline_ad_callees};
+import opt.ad_opt.rebuild.{rebuild_module_with_overrides, resolve_alias};
 import opt.ad_opt.types.{AdOptConfig, AdOptError, AdOptResult, AdOptStats, ad_opt_stats_new};
 import opt.laws.cryptosafe.{build_cryptosafe_regions};
 import span.types.{span_synthetic};
@@ -29,6 +30,7 @@ import zir.ir.{
   zir_region_pool_slice,
 };
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, id_span_empty};
+import zir.error.{ZirError};
 import zir.validate.{validate_module};
 
 /// Returns a default empty `FuncDef` sentinel for safe out-of-bounds reads.
@@ -169,6 +171,7 @@ local mark_dead_nodes_in_region(
   rid: int,
   is_crypto: bool,
   aliases: Map(int, int),
+  const_overrides: Map(int, ConstVal),
   live: Map(int, bool),
   dead_nodes: Map(int, bool),
   stats: AdOptStats,
@@ -200,12 +203,14 @@ local mark_dead_nodes_in_region(
       }.hit;
       must_keep = is_crypto || !is_dce_safe_node(src, nid) || any_live;
       if must_keep {
-        ins: [int] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
-        lv' = loop j {
-          initial .l = lv;
-          while j < ins.len;
-          l' = l.set(resolve_alias(aliases, get_int(ins, j, -1)), true);
-        }.l;
+        if !const_overrides.contains(nid) {
+          ins: [int] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
+          lv' = loop j {
+            initial .l = lv;
+            while j < ins.len;
+            l' = l.set(resolve_alias(aliases, get_int(ins, j, -1)), true);
+          }.l;
+        };
       } else {
         dn' = dn.set(nid, true);
         st' = st with { dead_nodes_eliminated = st.dead_nodes_eliminated + 1 };
@@ -325,54 +330,26 @@ local compute_reals_regions(src: ZirModule) -> Map(int, bool) {
 ///
 /// ## Returns
 /// Record with `.aliases`, `.dead_nodes`, and updated `.stats`.
-local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) -> {
+local analyze_module(src: ZirModule, crypto_r: [bool], config: AdOptConfig, stats0: AdOptStats) -> {
   aliases: Map(int, int),
+  const_overrides: Map(int, ConstVal),
   dead_nodes: Map(int, bool),
   stats: AdOptStats,
 } {
-  crypto_r = build_cryptosafe_regions(src);
   scoped = src.ad_sites.len > 0;
   empty_rr: Map(int, bool) = Map();
   reals_r = if scoped && config.mode is #reals { compute_reals_regions(src) } else { empty_rr };
   fwd = loop rid {
     initial .aliases: Map(int, int) = Map();
+    initial .const_overrides: Map(int, ConstVal) = Map();
     initial .stats = stats0;
     while rid < src.regions.len;
     is_crypto = get_bool(crypto_r, rid, false);
     use_r = !is_crypto && config.mode is #reals && (!scoped || (reals_r[rid] else #notFound -> false));
     rcfg = config with { mode = if use_r { #reals } else { #strictIeee } };
-    reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
-    rv0 = loop j {
-      initial .m: Map(int, bool) = Map();
-      while j < reg.params.len;
-      m' = m.set(get_int(reg.params, j, -1), true);
-    }.m;
-    empty_c: Map(int, ConstVal) = Map();
-    empty_t: Map(int, [int]) = Map();
-    empty_r: Map(int, Map(int, int)) = Map();
-    empty_n: Map(int, int) = Map();
-    reg_step = loop j {
-      initial rv = rv0;
-      initial .st = RegionFoldState(
-        aliases:,
-        consts: empty_c,
-        tuples: empty_t,
-        records: empty_r,
-        negs: empty_n,
-        stats:,
-      );
-      while j < reg.nodes.len;
-      nid = get_int(reg.nodes, j, -1);
-      outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
-      rv1 = loop k {
-        initial .m = rv;
-        while k < outs.len;
-        m' = m.set(get_int(outs, k, -1), true);
-      }.m;
-      rv' = rv1;
-      st' = if is_crypto { st } else { try_alias_node(src, nid, rcfg, rv1, st) };
-    }.st;
+    reg_step = analyze_region_fwd(src, rid, is_crypto, rcfg, aliases, const_overrides, stats);
     aliases' = reg_step.aliases;
+    const_overrides' = reg_step.const_overrides;
     stats' = reg_step.stats;
   };
   if config.eliminate_dead_nodes {
@@ -383,13 +360,23 @@ local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) ->
       initial .st = fwd.stats;
       while i < postorder.len;
       rid = get_int(postorder, i, -1);
-      step = mark_dead_nodes_in_region(src, rid, get_bool(crypto_r, rid, false), fwd.aliases, lv, dn, st);
+      step = mark_dead_nodes_in_region(
+        src,
+        rid,
+        get_bool(crypto_r, rid, false),
+        fwd.aliases,
+        fwd.const_overrides,
+        lv,
+        dn,
+        st,
+      );
       lv' = step.live;
       dn' = step.dead_nodes;
       st' = step.stats;
     };
     {
       .aliases = fwd.aliases;
+      .const_overrides = fwd.const_overrides;
       .dead_nodes = dce.dn;
       .stats = dce.st;
     }
@@ -397,35 +384,66 @@ local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) ->
     empty_dn: Map(int, bool) = Map();
     {
       .aliases = fwd.aliases;
+      .const_overrides = fwd.const_overrides;
       .dead_nodes = empty_dn;
       .stats = fwd.stats;
     }
   }
 }
 
+/// Runs one forward fold + CSE + DCE + rebuild pass (`run_cleanup_pass`).
+local run_cleanup_pass(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) -> AdOptResult
+  | #invalidZir(ZirError) {
+  crypto_r = build_cryptosafe_regions(src);
+  an = analyze_module(src, crypto_r, config, stats0);
+  b = rebuild_module_with_overrides(src, an.aliases, an.dead_nodes, an.const_overrides, crypto_r);
+  match ad_builder_finish(b) { #err(e) -> #invalidZir(e), out -> AdOptResult(module: out, stats: an.stats) }
+}
+
 /// Simplifies AD-generated RVSDG ZIR in strictly iterative $O(V + E)$ time (`optimize_ad_module`).
 ///
-/// Preserves all top-level `FuncId`s 1-to-1 and validates both input and output modules fail-closed.
-///
-/// ## Params
-/// - [module]: Input `ZirModule`.
-/// - [config]: Active `AdOptConfig`.
-///
-/// ## Returns
-/// Optimized `AdOptResult` or `AdOptError`.
+/// Runs cleanup, up to 2 rounds of pure AD callee inlining (`inline_ad_callees`) with re-cleanup, preserves
+/// all top-level `FuncId`s 1-to-1, and validates input and output modules fail-closed.
 optimize_ad_module(module: ZirModule, config: AdOptConfig) -> AdOptResult
   | AdOptError = match validate_module(module) {
   #err(e) -> #invalidZir(e),
-  #ok -> {
-    stats0 = ad_opt_stats_new(module.nodes.len);
-    an = analyze_module(module, config, stats0);
-    b = rebuild_module_into_builder(module, an.aliases, an.dead_nodes);
-    match ad_builder_finish(b) {
-      #err(e) -> #invalidZir(e),
-      out -> match validate_module(out) {
-        #err(e) -> #invalidZir(e),
-        #ok -> AdOptResult(module: out, stats: an.stats with { nodes_after = out.nodes.len }),
-      },
-    }
+  #ok -> match run_cleanup_pass(module, config, ad_opt_stats_new(module.nodes.len)) {
+    #invalidZir(e) -> #invalidZir(e),
+    r0 -> {
+      step = loop round {
+        initial .cur = r0.module;
+        initial .st = r0.stats;
+        initial .err: #none | #some(AdOptError) = #none;
+        initial .done = false;
+        while round < 2 && !done;
+        crypto_r = build_cryptosafe_regions(cur);
+        match inline_ad_callees(cur, crypto_r) {
+          #none -> {
+            done' = true;
+          },
+          #invalidZir(e) -> {
+            err' = #some(#invalidZir(e));
+            done' = true;
+          },
+          #some(inlined) -> match run_cleanup_pass(inlined, config, st) {
+            #invalidZir(e) -> {
+              err' = #some(#invalidZir(e));
+              done' = true;
+            },
+            r1 -> {
+              cur' = r1.module;
+              st' = r1.stats;
+            },
+          },
+        };
+      };
+      match step.err {
+        #some(e) -> e,
+        #none -> match validate_module(step.cur) {
+          #err(e) -> #invalidZir(e),
+          #ok -> AdOptResult(module: step.cur, stats: step.st with { nodes_after = step.cur.nodes.len }),
+        },
+      }
+    },
   },
 };

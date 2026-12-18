@@ -1,0 +1,488 @@
+//! Strictly iterative `O(V + E)` pure AD callee inliner for `optimize_ad_module`.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/inline_ad.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Inlines small (`<= 128` nodes), pure, non-recursive AD-generated functions (`ad_sites` or synthetic AD
+//!   symbols in `0x7000_0000..=0x7FFF_FFFF`) at direct call sites in non-`@cryptosafe` regions (up to 64
+//!   sites per round).
+//! - Preserves all top-level `FuncId`s 1-to-1 and RVSDG scoping via per-site value maps.
+
+import intern.interner.{sym_id};
+import opt.ad_opt.builder.{
+  AdBuilder,
+  CopyJob,
+  ad_builder_begin_function,
+  ad_builder_create_region,
+  ad_builder_emit_apply,
+  ad_builder_emit_const,
+  ad_builder_emit_else_handle,
+  ad_builder_emit_gamma,
+  ad_builder_emit_lambda,
+  ad_builder_emit_load_param,
+  ad_builder_emit_port_call,
+  ad_builder_emit_prim,
+  ad_builder_emit_return,
+  ad_builder_emit_theta,
+  ad_builder_finish,
+  ad_builder_latch_err,
+  ad_builder_new,
+  ad_builder_set_entry,
+  ad_builder_set_region_results,
+  empty_zir_region,
+  region_param_specs,
+};
+import opt.ad_opt.inline_ad_elig.{
+  can_inline_call_arity,
+  collect_eligible_ad_callees,
+  has_eligible_call_site,
+  inline_empty_func,
+  inline_empty_node,
+};
+import opt.ad_opt.rebuild_par.{build_par_fork_plan_index, emit_copied_par_or_dag};
+import zir.error.{ZirError};
+import span.types.{Span, span_synthetic};
+import zir.arr.{get_bool, get_int};
+import zir.facts.{EdgeFact, edge_fact_unknown};
+import zir.ir.{
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_node_span,
+  zir_region_pool_slice,
+};
+import zir.ir_ops.{IdSpan, ConstVal, ElseArm, NodeKind, OptRegionId};
+
+/// Maximum call sites inlined in a single round (`64`).
+local MAX_INLINE_AD_SITES = 64;
+
+/// Scoped region-copy worklist item pairing a source region with its destination region and scope index.
+struct ScopedCopyJob { orig_rid: int, dst_rid: int, dst_params: [int], scope: int }
+
+/// Iterative state threaded through pure AD callee inlining (`InlineState`).
+struct InlineState {
+  builder: AdBuilder,
+  scopes: [Map(int, int)],
+  worklist: [ScopedCopyJob],
+  inlined_sites: int,
+}
+
+/// Resolves [orig] through scope map [smap], latching `ValueOutOfBounds` on miss.
+local lookup_scoped(b: AdBuilder, smap: Map(int, int), orig: int) -> {
+  builder: AdBuilder,
+  val: int,
+} = if smap.contains(orig) {
+  {
+    .builder = b;
+    .val = smap[orig] else #notFound -> 0;
+  }
+} else {
+  {
+    .builder = ad_builder_latch_err(b, #valueOutOfBounds(orig, smap.len));
+    .val = 0;
+  }
+};
+
+/// Allocates a destination child region and pushes a [ScopedCopyJob] under [scope].
+local alloc_scoped_child(src: ZirModule, st: InlineState, orig_rid: int, scope: int) -> {
+  state: InlineState,
+  dst_rid: int,
+} {
+  orig_reg = src.regions[orig_rid] else #outOfBounds -> empty_zir_region();
+  cr = ad_builder_create_region(st.builder, orig_reg.kind, region_param_specs(src, orig_rid));
+  job = ScopedCopyJob(orig_rid:, dst_rid: cr.region_id, dst_params: cr.params, scope:);
+  .state = st with { builder = cr.builder, worklist = st.worklist.push(job) };
+  .dst_rid = cr.region_id;
+}
+
+/// Emits a scoped `ElseHandle` node inside [dst_rid] under [scope].
+local emit_scoped_else(
+  src: ZirModule,
+  st: InlineState,
+  dst_rid: int,
+  body: int,
+  arms_sp: IdSpan,
+  def_arm: OptRegionId,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  sp: Span,
+  scope: int,
+) -> { state: InlineState, outs: [int] } {
+  ac_b = alloc_scoped_child(src, st, body, scope);
+  def_a = ElseArm(atom: sym_id(0), handler: 0);
+  arms: [ElseArm] = match zir_else_arms(src, arms_sp) { #some(xs) -> xs, #none -> [] };
+  al = loop i {
+    initial .cs = ac_b.state;
+    initial .narms: [ElseArm] = [];
+    while i < arms.len;
+    arm = arms[i] else #outOfBounds -> def_a;
+    ac = alloc_scoped_child(src, cs, arm.handler, scope);
+    cs' = ac.state;
+    narms' = narms.push(ElseArm(atom: arm.atom, handler: ac.dst_rid));
+  };
+  (cs2, ndef) = match def_arm {
+    #none -> (al.cs, #none),
+    #some(dr) -> {
+      acd = alloc_scoped_child(src, al.cs, dr, scope);
+      (acd.state, #some(acd.dst_rid))
+    },
+  };
+  em = ad_builder_emit_else_handle(
+    cs2.builder,
+    dst_rid,
+    ac_b.dst_rid,
+    al.narms,
+    ndef,
+    mapped_in,
+    out_facts,
+    sp,
+  );
+  .state = cs2 with { builder = em.builder };
+  .outs = em.outs;
+}
+
+/// Emits one compound control-flow node (`Lambda`/`Theta`/`Gamma`/`ElseHandle`/`Par*`) under [scope].
+local emit_scoped_ctrl(
+  src: ZirModule,
+  st: InlineState,
+  dst_rid: int,
+  orig_nid: int,
+  kind: NodeKind,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  first: EdgeFact,
+  sp: Span,
+  scope: int,
+  is_crypto: bool,
+  pf_idx: Map(int, int),
+) -> { state: InlineState, outs: [int] } = match kind {
+  #lambda(body, pc, rc) -> {
+    ac = alloc_scoped_child(src, st, body, scope);
+    em = ad_builder_emit_lambda(ac.state.builder, dst_rid, ac.dst_rid, pc, rc, mapped_in, first, sp);
+    .state = ac.state with { builder = em.builder };
+    .outs = [em.val];
+  },
+  #theta(body) -> {
+    ac = alloc_scoped_child(src, st, body, scope);
+    em = ad_builder_emit_theta(ac.state.builder, dst_rid, ac.dst_rid, mapped_in, out_facts, sp);
+    .state = ac.state with { builder = em.builder };
+    .outs = em.outs;
+  },
+  #gamma(brs_sp) -> {
+    brs = match zir_region_pool_slice(src, brs_sp) { #some(xs) -> xs, #none -> [] };
+    al = loop i {
+      initial .cs = st;
+      initial .nbs: [int] = [];
+      while i < brs.len;
+      ac = alloc_scoped_child(src, cs, get_int(brs, i, -1), scope);
+      cs' = ac.state;
+      nbs' = nbs.push(ac.dst_rid);
+    };
+    pred = get_int(mapped_in, 0, 0);
+    caps = loop i {
+      initial .xs: [int] = [];
+      while i + 1 < mapped_in.len;
+      xs' = xs.push(get_int(mapped_in, i + 1, 0));
+    }.xs;
+    em = ad_builder_emit_gamma(al.cs.builder, dst_rid, pred, caps, al.nbs, out_facts, sp);
+    .state = al.cs with { builder = em.builder };
+    .outs = em.outs;
+  },
+  #elseHandle(body, arms_sp, def_arm) -> {
+    r = emit_scoped_else(src, st, dst_rid, body, arms_sp, def_arm, mapped_in, out_facts, sp, scope);
+    .state = r.state;
+    .outs = r.outs;
+  },
+  _ -> {
+    tmp: [CopyJob] = [];
+    em = emit_copied_par_or_dag(
+      src,
+      st.builder,
+      dst_rid,
+      orig_nid,
+      kind,
+      mapped_in,
+      out_facts,
+      sp,
+      tmp,
+      is_crypto,
+      pf_idx,
+    );
+    def_j = CopyJob(orig_rid: -1, dst_rid: -1, dst_params: []);
+    wl2 = loop i {
+      initial .w = st.worklist;
+      while i < em.worklist.len;
+      j = em.worklist[i] else #outOfBounds -> def_j;
+      w' = w.push(ScopedCopyJob(orig_rid: j.orig_rid, dst_rid: j.dst_rid, dst_params: j.dst_params, scope:));
+    }.w;
+    .state = st with { builder = em.builder, worklist = wl2 };
+    .outs = em.outs;
+  },
+};
+
+/// Emits one non-inlined node inside [dst_rid] under [scope].
+local emit_scoped_node(
+  src: ZirModule,
+  st: InlineState,
+  dst_rid: int,
+  orig_nid: int,
+  kind: NodeKind,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  sp: Span,
+  scope: int,
+  is_crypto: bool,
+  pf_idx: Map(int, int),
+) -> { state: InlineState, outs: [int] } {
+  first = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+  match kind {
+    #constVal(cid) -> {
+      cv: ConstVal = match zir_const_val(src, cid) { #some(c) -> c, #none -> #unit };
+      em = ad_builder_emit_const(st.builder, dst_rid, cv, first, sp);
+      {
+        .state = st with { builder = em.builder };
+        .outs = [em.val];
+      }
+    },
+    #prim(op) -> {
+      em = ad_builder_emit_prim(st.builder, dst_rid, op, mapped_in, first, sp);
+      {
+        .state = st with { builder = em.builder };
+        .outs = [em.val];
+      }
+    },
+    #loadParam(idx) -> {
+      em = ad_builder_emit_load_param(st.builder, dst_rid, idx, first, sp);
+      {
+        .state = st with { builder = em.builder };
+        .outs = [em.val];
+      }
+    },
+    #returnNode -> {
+      .state = st with { builder = ad_builder_emit_return(st.builder, dst_rid, mapped_in, sp) };
+      .outs = [];
+    },
+    #apply(target) -> {
+      em = ad_builder_emit_apply(st.builder, dst_rid, target, mapped_in, out_facts, sp);
+      {
+        .state = st with { builder = em.builder };
+        .outs = em.outs;
+      }
+    },
+    #portCall(port, op) -> {
+      em = ad_builder_emit_port_call(st.builder, dst_rid, port, op, mapped_in, out_facts, sp);
+      {
+        .state = st with { builder = em.builder };
+        .outs = em.outs;
+      }
+    },
+    _ -> {
+      res = emit_scoped_ctrl(
+        src,
+        st,
+        dst_rid,
+        orig_nid,
+        kind,
+        mapped_in,
+        out_facts,
+        first,
+        sp,
+        scope,
+        is_crypto,
+        pf_idx,
+      );
+      .state = res.state;
+      .outs = res.outs;
+    },
+  }
+}
+
+/// Inserts `(orig_out[i] -> dst_outs[i])` into `st.scopes[scope]`.
+local bind_scope_outs(st: InlineState, scope: int, orig_out: [int], dst_outs: [int]) -> InlineState {
+  empty_m: Map(int, int) = Map();
+  cur_m = st.scopes[scope] else #outOfBounds -> empty_m;
+  upd_m = loop i {
+    initial .m = cur_m;
+    while i < orig_out.len && i < dst_outs.len;
+    m' = m.set(get_int(orig_out, i, -1), get_int(dst_outs, i, -1));
+  }.m;
+  empty_sc: [Map(int, int)] = [];
+  st with { scopes = st.scopes.set(scope, upd_m) else #outOfBounds -> empty_sc }
+}
+
+/// Maps [orig_in] through `st.scopes[scope]` and returns updated builder + mapped inputs.
+local map_scope_inputs(st: InlineState, scope: int, orig_in: [int]) -> { builder: AdBuilder, mapped: [int] } {
+  empty_m: Map(int, int) = Map();
+  smap = st.scopes[scope] else #outOfBounds -> empty_m;
+  loop i {
+    initial .builder = st.builder;
+    initial .mapped: [int] = [];
+    while i < orig_in.len;
+    lk = lookup_scoped(builder, smap, get_int(orig_in, i, -1));
+    builder' = lk.builder;
+    mapped' = mapped.push(lk.val);
+  }
+}
+
+/// Inlines pure AD callee [callee] body into [dst_rid] using a fresh per-site scope map.
+local inline_callee_body(
+  src: ZirModule,
+  st: InlineState,
+  dst_rid: int,
+  callee: int,
+  args: [int],
+  pf_idx: Map(int, int),
+) -> { state: InlineState, outs: [int] } {
+  fd = src.funcs[callee] else #outOfBounds -> inline_empty_func();
+  cbody = src.regions[fd.body] else #outOfBounds -> empty_zir_region();
+  cscope = st.scopes.len;
+  cm0 = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < cbody.params.len && i < args.len;
+    m' = m.set(get_int(cbody.params, i, -1), get_int(args, i, -1));
+  }.m;
+  st0 = st with { scopes = st.scopes.push(cm0) };
+  st1 = loop i {
+    initial .cs = st0;
+    while i < cbody.nodes.len;
+    cnid = get_int(cbody.nodes, i, -1);
+    nd = src.nodes[cnid] else #outOfBounds -> inline_empty_node();
+    sp = match zir_node_span(src, cnid) { #some(s) -> s, #none -> span_synthetic() };
+    orig_in = match zir_node_inputs(src, cnid) { #some(xs) -> xs, #none -> [] };
+    orig_out = match zir_node_outputs(src, cnid) { #some(xs) -> xs, #none -> [] };
+    mi = map_scope_inputs(cs, cscope, orig_in);
+    of = loop j {
+      initial .fs: [EdgeFact] = [];
+      while j < orig_out.len;
+      fs' = fs.push(
+        match zir_edge_fact(src, get_int(orig_out, j, -1)) { #some(f) -> f, #none -> edge_fact_unknown() },
+      );
+    }.fs;
+    em = emit_scoped_node(
+      src,
+      cs with { builder = mi.builder },
+      dst_rid,
+      cnid,
+      nd.kind,
+      mi.mapped,
+      of,
+      sp,
+      cscope,
+      false,
+      pf_idx,
+    );
+    cs' = bind_scope_outs(em.state, cscope, orig_out, em.outs);
+  }.cs;
+  res = map_scope_inputs(st1, cscope, cbody.results);
+  .state = st1 with { builder = res.builder };
+  .outs = res.mapped;
+}
+
+/// Copies one region [job], inlining eligible direct AD calls when `!is_crypto`.
+local copy_region_inlining(
+  src: ZirModule,
+  st: InlineState,
+  job: ScopedCopyJob,
+  eligible: Map(int, bool),
+  crypto_regs: [bool],
+  pf_idx: Map(int, int),
+) -> InlineState {
+  orig_reg = src.regions[job.orig_rid] else #outOfBounds -> empty_zir_region();
+  st0 = bind_scope_outs(st, job.scope, orig_reg.params, job.dst_params);
+  is_crypto = get_bool(crypto_regs, job.orig_rid, false);
+  st1 = loop i {
+    initial .cs = st0;
+    while i < orig_reg.nodes.len;
+    nid = get_int(orig_reg.nodes, i, -1);
+    nd = src.nodes[nid] else #outOfBounds -> inline_empty_node();
+    sp = match zir_node_span(src, nid) { #some(s) -> s, #none -> span_synthetic() };
+    orig_in = match zir_node_inputs(src, nid) { #some(xs) -> xs, #none -> [] };
+    orig_out = match zir_node_outputs(src, nid) { #some(xs) -> xs, #none -> [] };
+    mi = map_scope_inputs(cs, job.scope, orig_in);
+    cs_in = cs with { builder = mi.builder };
+    callee = match nd.kind {
+      #apply(#direct(c)) -> if !is_crypto
+        && cs_in.inlined_sites < MAX_INLINE_AD_SITES
+        && (eligible[c] else #notFound -> false)
+        && can_inline_call_arity(src, nid, c) { c } else { -1 },
+      _ -> -1,
+    };
+    cs' = if callee >= 0 {
+      inl = inline_callee_body(src, cs_in, job.dst_rid, callee, mi.mapped, pf_idx);
+      bind_scope_outs(
+        inl.state with { inlined_sites = inl.state.inlined_sites + 1 },
+        job.scope,
+        orig_out,
+        inl.outs,
+      )
+    } else {
+      of = loop j {
+        initial .fs: [EdgeFact] = [];
+        while j < orig_out.len;
+        fs' = fs.push(
+          match zir_edge_fact(src, get_int(orig_out, j, -1)) { #some(f) -> f, #none -> edge_fact_unknown() },
+        );
+      }.fs;
+      em = emit_scoped_node(
+        src,
+        cs_in,
+        job.dst_rid,
+        nid,
+        nd.kind,
+        mi.mapped,
+        of,
+        sp,
+        job.scope,
+        is_crypto,
+        pf_idx,
+      );
+      bind_scope_outs(em.state, job.scope, orig_out, em.outs)
+    };
+  }.cs;
+  res = map_scope_inputs(st1, job.scope, orig_reg.results);
+  st1 with { builder = ad_builder_set_region_results(res.builder, job.dst_rid, res.mapped) }
+}
+
+/// Inlines eligible small pure AD callees at non-`@cryptosafe` direct call sites (`inline_ad_callees`).
+inline_ad_callees(src: ZirModule, crypto_regs: [bool]) -> #none | #some(ZirModule) | #invalidZir(ZirError) {
+  eligible = collect_eligible_ad_callees(src, crypto_regs);
+  if eligible.len == 0 || !has_eligible_call_site(src, eligible, crypto_regs) { #none } else {
+    seeded = loop f {
+      initial .cb = ad_builder_new();
+      initial .wl: [ScopedCopyJob] = [];
+      while f < src.funcs.len;
+      fd = src.funcs[f] else #outOfBounds -> inline_empty_func();
+      specs = region_param_specs(src, fd.body);
+      bf = ad_builder_begin_function(cb, fd.name, specs, fd.exported, fd.span);
+      cb' = bf.builder;
+      wl' = wl.push(
+        ScopedCopyJob(orig_rid: fd.body, dst_rid: bf.body_region, dst_params: bf.params, scope: 0),
+      );
+    };
+    b_entry = match src.entry { #none -> seeded.cb, #some(ef) -> ad_builder_set_entry(seeded.cb, ef) };
+    m_tags = b_entry.inner.module with {
+      intrinsics = src.intrinsics,
+      cryptosafe_funcs = src.cryptosafe_funcs,
+      cpu_tiers = src.cpu_tiers,
+      tier_variants = src.tier_variants,
+      ad_sites = src.ad_sites,
+    };
+    b0 = b_entry with { inner = b_entry.inner with { module = m_tags } };
+    empty_sc: Map(int, int) = Map();
+    pf_idx = build_par_fork_plan_index(src);
+    empty_jobs: [ScopedCopyJob] = [];
+    def_j = ScopedCopyJob(orig_rid: -1, dst_rid: -1, dst_params: [], scope: 0);
+    fin = loop {
+      initial .st = InlineState(builder: b0, scopes: [empty_sc], worklist: seeded.wl, inlined_sites: 0);
+      while st.worklist.len > 0;
+      (rest, job) = st.worklist.pop() else #empty -> (empty_jobs, def_j);
+      st' = copy_region_inlining(src, st with { worklist = rest }, job, eligible, crypto_regs, pf_idx);
+    }.st;
+    if fin.inlined_sites == 0 { #none } else {
+      match ad_builder_finish(fin.builder) { #err(e) -> #invalidZir(e), out -> #some(out) }
+    }
+  }
+}
