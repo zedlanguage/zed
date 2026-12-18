@@ -71,30 +71,7 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         P::BitNot => Some(22),
         P::Shl => Some(23),
         P::Shr => Some(24),
-        P::TupleMake | P::TupleGet(_) | P::ArrayMake | P::ArrayGet | P::ArrayLen => None,
-        P::ArraySlice | P::AtomWrap(_) | P::AtomTag | P::AtomPayload | P::AtomIs(_) => None,
-        P::IsAnyAtom | P::RecordMake | P::RecordGet(_) | P::RecordWith(_) => None,
-        P::ArrayPush | P::ArrayPop | P::ArraySet | P::ArrayConcat => None,
-        P::MapMake | P::MapGet | P::MapSet | P::MapRemove | P::MapLen => None,
-        P::MapContains | P::MapKeys | P::MapValues | P::SetMake | P::SetInsert => None,
-        P::SetRemove | P::SetContains | P::SetLen | P::SetUnion | P::SetInter => None,
-        P::SetDiff | P::BytesMake | P::BytesLen | P::BytesGet | P::BytesSlice => None,
-        P::BytesConcat | P::RangeMake { .. } | P::RangeMakeOpen | P::RangeLen => None,
-        P::RangeGet | P::RangeContains | P::RangeSlice | P::Reindex | P::Group => None,
-        P::Discard | P::MapInverse | P::MapImage | P::Classes | P::SeqMake => None,
-        P::SeqConcat | P::SeqSlice | P::SeqSliceByKey | P::SeqSort | P::SeqChunkBy => None,
-        P::SeqRangeSummary | P::SeqOrderedValues | P::PrefixScan | P::Join3 | P::JoinDiff => None,
-        P::JoinNWay | P::BoxAllocZeroed | P::WriteHoleSlot | P::TargetHasIntrinsic(_) => None,
-        P::StrFromCodepoint | P::StrCharAt | P::StrSlice | P::StrByteAt | P::StrLen => None,
-        P::StrByteLen | P::StrBytes | P::StrFromBytes | P::StrCodepoints | P::StrSplit => None,
-        P::StrLower | P::StrUpper | P::StrTrim | P::StrNfc | P::StrNfd => None,
-        P::StrNfkc | P::StrNfkd | P::CastToInt | P::CastToF64 | P::CastToF32 => None,
-        P::CastFloatFormat | P::CastToStr | P::CastF32ToStr | P::CodecApply | P::ParFold => None,
-        P::DbspApply | P::CollPatch | P::KeypathShow | P::KeypathOrigin | P::KeypathShard => None,
-        P::KeypathOriginShow | P::KeypathEntries | P::RtCompile | P::GrammarParse => None,
-        P::GrammarSerialize | P::GrammarParseRecover | P::StoreOp | P::CollPartWin | P::StrJoin => {
-            None
-        }
+        _ => None,
     };
     code.ok_or_else(|| CodegenError::Backend(format!("unhandled non-scalar PrimOp: {op:?}")))
 }
@@ -230,6 +207,14 @@ pub fn emit_prim<M: Module>(
         PrimOp::ArrayGet => emit_array_get(fl, inputs, out_repr, opt.elide_bounds),
         PrimOp::ArrayLen => emit_array_len(fl, inputs, out_repr),
         PrimOp::ArraySlice => emit_array_slice(fl, inputs, out_repr),
+        PrimOp::StrSlice => crate::coll_ops::emit_small_inline_slice_fast(
+            fl,
+            inputs,
+            fl.mctx.rt.str_ops.slice,
+            zed_rt::tag::SMALL_STR,
+            true,
+            out_repr,
+        ),
         PrimOp::AtomWrap(sym) => emit_atom_wrap(fl, sym.0, inputs, opt.reuse_from),
         PrimOp::AtomTag => emit_unary_rt_word(fl, inputs, fl.mctx.rt.atom_tag, out_repr),
         PrimOp::AtomPayload => emit_unary_rt_word(fl, inputs, fl.mctx.rt.atom_payload, out_repr),

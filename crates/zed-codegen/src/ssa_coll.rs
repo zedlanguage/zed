@@ -91,6 +91,17 @@ pub(crate) fn emit_word_seq_alloc<M: Module>(
     SsaVal::Word(res[0], res[1])
 }
 
+fn call_rt_word<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    sym: ClifFuncId,
+    args: &[Value],
+) -> (Value, Value) {
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+    let call = fl.builder.ins().call(callee, args);
+    let r = fl.builder.inst_results(call);
+    (r[0], r[1])
+}
+
 fn emit_tuple_get_slow<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     tup_vid: Option<ValueId>,
@@ -105,13 +116,7 @@ fn emit_tuple_get_slow<M: Module>(
     } else {
         fl.mctx.rt.tuple_get
     };
-    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(callee, &[fl.ctx_val, atoms_ptr, tt, tp, idx_v]);
-    let r = fl.builder.inst_results(call);
-    (r[0], r[1])
+    call_rt_word(fl, sym, &[fl.ctx_val, atoms_ptr, tt, tp, idx_v])
 }
 
 pub(crate) fn emit_tuple_get<M: Module>(
@@ -194,9 +199,9 @@ pub(crate) fn emit_array_get<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
     out_repr: ValRepr,
-    elide_bounds: bool,
+    elide: bool,
 ) -> SsaVal {
-    emit_array_get_fast(fl, inputs, out_repr, elide_bounds)
+    emit_array_get_fast(fl, inputs, out_repr, elide)
 }
 
 pub(crate) fn emit_array_get_slow<M: Module>(
@@ -208,29 +213,18 @@ pub(crate) fn emit_array_get_slow<M: Module>(
     elide_bounds: bool,
 ) -> SsaVal {
     let (rt, rp) = if elide_bounds && let SsaVal::I64(idx_i64) = idx_v {
-        let callee = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.array_get_unchecked, fl.builder.func);
-        let call = fl
-            .builder
-            .ins()
-            .call(callee, &[fl.ctx_val, ct, cp, idx_i64]);
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
+        call_rt_word(
+            fl,
+            fl.mctx.rt.array_get_unchecked,
+            &[fl.ctx_val, ct, cp, idx_i64],
+        )
     } else {
-        let (it, ip) = box_to_word(&mut fl.builder, idx_v);
-        let atoms_ptr = fl.atoms_ptr_val();
-        let callee = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.array_get, fl.builder.func);
-        let call = fl
-            .builder
-            .ins()
-            .call(callee, &[fl.ctx_val, atoms_ptr, ct, cp, it, ip]);
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
+        let ((it, ip), atoms_ptr) = (box_to_word(&mut fl.builder, idx_v), fl.atoms_ptr_val());
+        call_rt_word(
+            fl,
+            fl.mctx.rt.array_get,
+            &[fl.ctx_val, atoms_ptr, ct, cp, it, ip],
+        )
     };
     unbox_owned_word(fl, out_repr, rt, rp)
 }
@@ -255,18 +249,11 @@ pub(crate) fn emit_array_slice<M: Module>(
     let (st, sp) = box_to_word(&mut fl.builder, sv);
     let (et, ep) = box_to_word(&mut fl.builder, ev);
     let atoms_ptr = fl.atoms_ptr_val();
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.array_slice, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(callee, &[fl.ctx_val, atoms_ptr, at, ap, st, sp, et, ep]);
-    let (rt, rp) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
+    let (rt, rp) = call_rt_word(
+        fl,
+        fl.mctx.rt.array_slice,
+        &[fl.ctx_val, atoms_ptr, at, ap, st, sp, et, ep],
+    );
     unbox_owned_word(fl, out_repr, rt, rp)
 }
 
@@ -279,15 +266,7 @@ pub(crate) fn emit_unary_rt_word<M: Module>(
     let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (wt, wp) = box_to_word(&mut fl.builder, val);
     let atoms_ptr = fl.atoms_ptr_val();
-    let callee = fl.mctx.clif.declare_func_in_func(rt_sym, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(callee, &[fl.ctx_val, atoms_ptr, wt, wp]);
-    let (rt, rp) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
+    let (rt, rp) = call_rt_word(fl, rt_sym, &[fl.ctx_val, atoms_ptr, wt, wp]);
     unbox_owned_word(fl, out_repr, rt, rp)
 }
 
@@ -339,18 +318,16 @@ pub(crate) fn emit_atom_is<M: Module>(
         return emit_atom_is_fast(fl, atom_id, val, out_repr);
     }
     let raw_bool = match val {
-        SsaVal::Unit | SsaVal::Bool(_) | SsaVal::I64(_) | SsaVal::F32(_) | SsaVal::F64(_) => {
-            fl.builder.ins().iconst(types::I8, 0)
-        }
+        SsaVal::Unit
+        | SsaVal::Bool(_)
+        | SsaVal::I64(_)
+        | SsaVal::F32(_)
+        | SsaVal::F64(_)
+        | SsaVal::NichedPtr(_, _) => fl.builder.ins().iconst(types::I8, 0),
         SsaVal::Atom(p) => fl
             .builder
             .ins()
             .icmp_imm_s(IntCC::Equal, p, i64::from(atom_id)),
-        SsaVal::NichedPtr(raw, sentinel) => {
-            return crate::ssa_niche_pair::emit_niched_pair_atom_is(
-                fl, raw, sentinel, atom_id, out_repr,
-            );
-        }
         SsaVal::Word(wt, wp)
             if atom_id < INTERNAL_RESOURCE_TAG
                 && crate::ssa_flat_mut::in_direct_loop_or_small_module(fl) =>
@@ -384,16 +361,7 @@ pub(crate) fn emit_is_any_atom<M: Module>(
         SsaVal::NichedPtr(raw, _) => {
             return crate::ssa_niche_pair::emit_niched_pair_is_any_atom(fl, raw, out_repr);
         }
-        SsaVal::Word(wt, wp) => {
-            let callee = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
-            let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
-            let id = fl.builder.inst_results(call)[0];
-            let neg1 = fl.builder.ins().iconst(types::I64, -1);
-            fl.builder.ins().icmp(IntCC::NotEqual, id, neg1)
-        }
+        SsaVal::Word(wt, wp) => emit_is_any_atom_word(fl, wt, wp),
     };
     convert_repr(&mut fl.builder, SsaVal::Bool(raw_bool), out_repr)
 }
@@ -442,13 +410,7 @@ pub(crate) fn emit_record_get_slow<M: Module>(
     } else {
         fl.mctx.rt.record_get
     };
-    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(callee, &[fl.ctx_val, atoms_ptr, rt, rp, fid]);
-    let r = fl.builder.inst_results(call);
-    (r[0], r[1])
+    call_rt_word(fl, sym, &[fl.ctx_val, atoms_ptr, rt, rp, fid])
 }
 
 pub(crate) fn emit_record_get<M: Module>(
@@ -471,16 +433,11 @@ pub(crate) fn emit_record_with_slow<M: Module>(
 ) -> (Value, Value) {
     let fid = fl.builder.ins().iconst(types::I32, i64::from(field_id));
     let atoms_ptr = fl.atoms_ptr_val();
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.record_with, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(callee, &[fl.ctx_val, atoms_ptr, bt, bp, fid, vt, vp]);
-    let r = fl.builder.inst_results(call);
-    (r[0], r[1])
+    call_rt_word(
+        fl,
+        fl.mctx.rt.record_with,
+        &[fl.ctx_val, atoms_ptr, bt, bp, fid, vt, vp],
+    )
 }
 
 pub(crate) fn emit_record_with<M: Module>(
@@ -490,4 +447,49 @@ pub(crate) fn emit_record_with<M: Module>(
     out_repr: ValRepr,
 ) -> SsaVal {
     crate::ssa_flat_mut::emit_record_with_fast(fl, inputs, field_id, out_repr)
+}
+
+fn emit_is_any_atom_word<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    wt: Value,
+    wp: Value,
+) -> Value {
+    let (slow, fast, merge) = (
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+    );
+    fl.builder.set_cold_block(slow);
+    fl.builder.append_block_param(merge, types::I8);
+    let is_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, wt, tag::HEAP_PTR as i64);
+    fl.builder.ins().brif(is_heap, slow, &[], fast, &[]);
+    fl.builder.switch_to_block(fast);
+    fl.builder.seal_block(fast);
+    let is_atom = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, wt, tag::ATOM as i64);
+    let ok = fl.builder.ins().icmp_imm_s(
+        IntCC::NotEqual,
+        wp,
+        i64::from(zed_rt::abi::PAR_BOOL_CANCELLED_ATOM),
+    );
+    let fast_res = fl.builder.ins().band(is_atom, ok);
+    fl.builder.ins().jump(merge, &[BlockArg::Value(fast_res)]);
+    fl.builder.switch_to_block(slow);
+    fl.builder.seal_block(slow);
+    let sym = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
+    let call = fl.builder.ins().call(sym, &[fl.ctx_val, wt, wp]);
+    let id = fl.builder.inst_results(call)[0];
+    let slow_res = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, id, -1);
+    fl.builder.ins().jump(merge, &[BlockArg::Value(slow_res)]);
+    fl.builder.switch_to_block(merge);
+    fl.builder.seal_block(merge);
+    fl.builder.block_params(merge)[0]
 }
