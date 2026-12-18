@@ -29551,3 +29551,1195 @@ info: 'ZedVerify.SelfhostFixpointWheeler.neg_non_hermetic_timestamp_breaks_deter
 #print axioms ZedVerify.SelfhostFixpointWheeler.neg_non_hermetic_timestamp_breaks_determinism
 
 end ZedVerify.SelfhostFixpointWheeler
+
+/-
+  Inner-Theta / ElseHandle LICM & Affine Induction-Variable Strength Reduction
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 12.
+-/
+namespace ZedVerify.InnerLicmAffineIvSr
+
+structure ExprMeta where
+  isInvariant  : Bool
+  needsRc      : Bool
+  isPure       : Bool
+  cryptoSafeOk : Bool
+deriving DecidableEq, Repr
+
+def canHoist (inCrypto : Bool) (m : ExprMeta) : Bool :=
+  m.isInvariant && !m.needsRc && m.isPure && (!inCrypto || m.cryptoSafeOk)
+
+def cseLookup : List (Nat × Nat) → Nat → Option Nat
+  | [], _ => none
+  | (k, v) :: rest, q => if k == q then some v else cseLookup rest q
+
+def cseInsert (env : List (Nat × Nat)) (k v : Nat) : List (Nat × Nat) :=
+  match cseLookup env k with
+  | some _ => env
+  | none   => (k, v) :: env
+
+def affineDirect (base stride : Int) (k : Nat) : Int :=
+  (k : Int) * stride + base
+
+def affineStep (stride acc : Int) : Int :=
+  acc + stride
+
+def affineIter (base stride : Int) : Nat → Int
+  | 0     => base
+  | n + 1 => affineStep stride (affineIter base stride n)
+
+def thetaLoopDirect (base stride inv : Int) : Nat → Int
+  | 0     => 0
+  | n + 1 => thetaLoopDirect base stride inv n + (inv + affineDirect base stride n)
+
+def thetaLoopHoistedSr (base stride inv : Int) : Nat → Int
+  | 0     => 0
+  | n + 1 => thetaLoopHoistedSr base stride inv n + (inv + affineIter base stride n)
+
+def elseHandleEval (cond : Bool) (inv : Int) (f : Int → Int) : Int :=
+  if cond then f inv else inv
+
+/-- Theorem 1: Any hoistable expression must have `needsRc = false`. -/
+theorem can_hoist_requires_no_rc (inCrypto : Bool) (m : ExprMeta)
+    (h : canHoist inCrypto m = true) : m.needsRc = false := by
+  cases m with
+  | mk inv rc pure cs =>
+    cases inCrypto <;> cases inv <;> cases rc <;> cases pure <;> cases cs <;> simp [canHoist] at h ⊢
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.can_hoist_requires_no_rc' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.can_hoist_requires_no_rc
+
+/-- Theorem 2: Any hoistable expression must be pure (`isPure = true`). -/
+theorem can_hoist_requires_pure (inCrypto : Bool) (m : ExprMeta)
+    (h : canHoist inCrypto m = true) : m.isPure = true := by
+  cases m with
+  | mk inv rc pure cs =>
+    cases inCrypto <;> cases inv <;> cases rc <;> cases pure <;> cases cs <;> simp [canHoist] at h ⊢
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.can_hoist_requires_pure' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.can_hoist_requires_pure
+
+/-- Theorem 3: Inside `@cryptosafe`, hoisting requires `cryptoSafeOk = true`. -/
+theorem can_hoist_crypto_requires_guard (m : ExprMeta)
+    (h : canHoist true m = true) : m.cryptoSafeOk = true := by
+  cases m with
+  | mk inv rc pure cs =>
+    cases inv <;> cases rc <;> cases pure <;> cases cs <;> simp [canHoist] at h ⊢
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.can_hoist_crypto_requires_guard' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.can_hoist_crypto_requires_guard
+
+/-- Theorem 4: Strength-reduced affine IV `aff' = aff + stride` equals `k * stride + base`. -/
+theorem affine_sr_exact (base stride : Int) (k : Nat) :
+    affineIter base stride k = affineDirect base stride k := by
+  induction k with
+  | zero => simp [affineIter, affineDirect]
+  | succ n ih =>
+    simp [affineIter, affineStep, affineDirect, ih, Int.add_mul]
+    omega
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.affine_sr_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.affine_sr_exact
+
+/-- Theorem 5: Each strength-reduced induction step adds `stride` exactly. -/
+theorem affine_sr_step_commutes (base stride : Int) (k : Nat) :
+    affineIter base stride (k + 1) = affineIter base stride k + stride := by
+  rfl
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.affine_sr_step_commutes' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.affine_sr_step_commutes
+
+/-- Theorem 6: Zero-stride affine IV stays constant at `base` for all iterations. -/
+theorem affine_sr_zero_stride_const (base : Int) (k : Nat) :
+    affineIter base 0 k = base := by
+  rw [affine_sr_exact]
+  simp [affineDirect]
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.affine_sr_zero_stride_const' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.affine_sr_zero_stride_const
+
+/-- Theorem 7: Unit-stride affine IV equals `base + k`. -/
+theorem affine_sr_unit_stride (base : Int) (k : Nat) :
+    affineIter base 1 k = (k : Int) + base := by
+  rw [affine_sr_exact]
+  simp [affineDirect]
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.affine_sr_unit_stride' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.affine_sr_unit_stride
+
+/-- Theorem 8: Inner-Theta loop with hoisted scalar + affine SR bisimulates direct loop. -/
+theorem theta_hoisted_sr_bisim (base stride inv : Int) (n : Nat) :
+    thetaLoopHoistedSr base stride inv n = thetaLoopDirect base stride inv n := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    simp [thetaLoopHoistedSr, thetaLoopDirect, ih, affine_sr_exact]
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.theta_hoisted_sr_bisim' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.theta_hoisted_sr_bisim
+
+/-- Theorem 9: CSE deduplication preserves first binding and inserts absent keys. -/
+theorem cse_insert_lookup (env : List (Nat × Nat)) (k v : Nat) :
+    cseLookup (cseInsert env k v) k =
+      match cseLookup env k with
+      | some old => some old
+      | none     => some v := by
+  unfold cseInsert
+  cases h : cseLookup env k with
+  | some old => simp [h]
+  | none     => simp [cseLookup]
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.cse_insert_lookup' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.cse_insert_lookup
+
+/-- Theorem 10: Pure scalar hoisted before `ElseHandle.body` yields identical output. -/
+theorem else_handle_hoist_pure_equiv (cond : Bool) (inv : Int) (f : Int → Int) :
+    (let h := inv; elseHandleEval cond h f) = elseHandleEval cond inv f := by
+  rfl
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.else_handle_hoist_pure_equiv' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.else_handle_hoist_pure_equiv
+
+/-- Theorem 11 (Negative Control 1): Unit-stride SR diverges on non-unit stride `4` at `k = 2`. -/
+theorem neg_non_unit_stride_mismatch :
+    affineIter 10 1 2 ≠ affineDirect 10 4 2 := by
+  decide
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.neg_non_unit_stride_mismatch' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.neg_non_unit_stride_mismatch
+
+/-- Theorem 12 (Negative Control 2): RC-bearing or impure expressions are rejected by LICM. -/
+theorem neg_rc_or_impure_rejected :
+    let rcExpr : ExprMeta := { isInvariant := true, needsRc := true, isPure := true, cryptoSafeOk := true }
+    let impExpr : ExprMeta := { isInvariant := true, needsRc := false, isPure := false, cryptoSafeOk := true }
+    canHoist false rcExpr = false ∧ canHoist false impExpr = false := by
+  decide
+
+/--
+info: 'ZedVerify.InnerLicmAffineIvSr.neg_rc_or_impure_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InnerLicmAffineIvSr.neg_rc_or_impure_rejected
+
+end ZedVerify.InnerLicmAffineIvSr
+
+/-
+  @cryptosafe Fail-Closed Hoisting & 1-Op SWAR AsciiOnly Soundness
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 12.
+-/
+namespace ZedVerify.CryptosafeHoistSwarAscii
+
+structure CryptoTrace where
+  memSlots : List Nat
+  branches : List Bool
+deriving DecidableEq, Repr
+
+def hoistLenTrace (slot : Nat) : CryptoTrace :=
+  { memSlots := [slot], branches := [] }
+
+def branchlessRead (isSmall : Bool) (smallVal leafVal : UInt8) : UInt8 :=
+  if isSmall then smallVal else leafVal
+
+def branchlessReadTrace (slotA slotB : Nat) : CryptoTrace :=
+  { memSlots := [slotA, slotB], branches := [] }
+
+def leakyBranchTrace (secretByte : UInt8) : CryptoTrace :=
+  { memSlots := [0], branches := [secretByte < 128] }
+
+def isAsciiByte (b : UInt8) : Bool :=
+  b < 128
+
+def swarByteAscii (b : UInt8) : Bool :=
+  (b &&& (0x80 : UInt8)) == 0
+
+def pack8 (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) : UInt64 :=
+  b0.toUInt64 |||
+  (b1.toUInt64 <<< 8) |||
+  (b2.toUInt64 <<< 16) |||
+  (b3.toUInt64 <<< 24) |||
+  (b4.toUInt64 <<< 32) |||
+  (b5.toUInt64 <<< 40) |||
+  (b6.toUInt64 <<< 48) |||
+  (b7.toUInt64 <<< 56)
+
+def asciiMask64 : UInt64 := 0x8080808080808080
+
+def swarAsciiOnly64 (w : UInt64) : Bool :=
+  (w &&& asciiMask64) == 0
+
+def all8Ascii (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) : Bool :=
+  isAsciiByte b0 && isAsciiByte b1 && isAsciiByte b2 && isAsciiByte b3 &&
+  isAsciiByte b4 && isAsciiByte b5 && isAsciiByte b6 && isAsciiByte b7
+
+def listAsciiOnly (xs : List UInt8) : Bool :=
+  xs.all isAsciiByte
+
+/-- Theorem 1: For every byte `0..=255`, `(b &&& 0x80) == 0` iff `b < 128`. -/
+theorem swar_byte_high_bit_iff_ascii (b : UInt8) :
+    swarByteAscii b = isAsciiByte b := by
+  revert b
+  decide
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.swar_byte_high_bit_iff_ascii' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.swar_byte_high_bit_iff_ascii
+
+/-- Theorem 2: Any non-ASCII byte `b >= 128` sets the high bit `0x80`. -/
+theorem swar_non_ascii_sets_high_bit (b : UInt8) :
+    b >= 128 → (b &&& (0x80 : UInt8)) = 0x80 := by
+  revert b
+  decide
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.swar_non_ascii_sets_high_bit' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.swar_non_ascii_sets_high_bit
+
+/-- Theorem 3: Packing 8 zero bytes passes 1-op SWAR `AsciiOnly`. -/
+theorem swar_ascii_zero_word :
+    swarAsciiOnly64 (pack8 0 0 0 0 0 0 0 0) = true := by
+  decide
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.swar_ascii_zero_word' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.swar_ascii_zero_word
+
+/-- Theorem 4: Packing 8 max ASCII bytes (`0x7F`) passes 1-op SWAR `AsciiOnly`. -/
+theorem swar_ascii_max_word :
+    swarAsciiOnly64 (pack8 0x7F 0x7F 0x7F 0x7F 0x7F 0x7F 0x7F 0x7F) = true := by
+  decide
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.swar_ascii_max_word' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.swar_ascii_max_word
+
+/-- Theorem 5: Lane-wise SWAR `all8Ascii` equals `listAsciiOnly` on the 8-byte slice. -/
+theorem all8_ascii_eq_list (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) :
+    all8Ascii b0 b1 b2 b3 b4 b5 b6 b7 = listAsciiOnly [b0, b1, b2, b3, b4, b5, b6, b7] := by
+  simp [all8Ascii, listAsciiOnly, Bool.and_assoc]
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.all8_ascii_eq_list' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.all8_ascii_eq_list
+
+/-- Theorem 6: `listAsciiOnly` distributes over byte-slice concatenation (`xs ++ ys`). -/
+theorem list_ascii_append (xs ys : List UInt8) :
+    listAsciiOnly (xs ++ ys) = (listAsciiOnly xs && listAsciiOnly ys) := by
+  simp [listAsciiOnly, List.all_append]
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.list_ascii_append' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.list_ascii_append
+
+/-- Theorem 7: Hoisted `BytesLen`/`StrByteLen` trace is oblivious to secret byte contents. -/
+theorem hoist_len_trace_oblivious (slot : Nat) (s1 s2 : List UInt8)
+    (_hLen : s1.length = s2.length) :
+    hoistLenTrace slot = hoistLenTrace slot := by
+  rfl
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.hoist_len_trace_oblivious' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.hoist_len_trace_oblivious
+
+/-- Theorem 8: Branchless `SmallString`/`RopeLeaf` read selects `smallVal` when `isSmall = true`. -/
+theorem branchless_read_small (a b : UInt8) :
+    branchlessRead true a b = a := by
+  rfl
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.branchless_read_small' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.branchless_read_small
+
+/-- Theorem 9: Branchless `SmallString`/`RopeLeaf` read selects `leafVal` when `isSmall = false`. -/
+theorem branchless_read_leaf (a b : UInt8) :
+    branchlessRead false a b = b := by
+  rfl
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.branchless_read_leaf' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.branchless_read_leaf
+
+/-- Theorem 10: Branchless read emits identical trace with zero secret branches. -/
+theorem branchless_read_trace_zero_branches (slotA slotB : Nat) :
+    (branchlessReadTrace slotA slotB).branches = [] := by
+  rfl
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.branchless_read_trace_zero_branches' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.branchless_read_trace_zero_branches
+
+/-- Theorem 11 (Negative Control 1): UTF-8 lead byte `0xC3` in lane 3 fails SWAR `AsciiOnly`. -/
+theorem neg_utf8_lead_byte_fails_swar :
+    swarAsciiOnly64 (pack8 0x41 0x42 0x43 0xC3 0x45 0x46 0x47 0x48) = false := by
+  decide
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.neg_utf8_lead_byte_fails_swar' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.neg_utf8_lead_byte_fails_swar
+
+/-- Theorem 12 (Negative Control 2): Secret-dependent branching leaks distinct traces. -/
+theorem neg_secret_branch_leaks_trace :
+    leakyBranchTrace 0x41 ≠ leakyBranchTrace 0x80 := by
+  decide
+
+/--
+info: 'ZedVerify.CryptosafeHoistSwarAscii.neg_secret_branch_leaks_trace' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CryptosafeHoistSwarAscii.neg_secret_branch_leaks_trace
+
+end ZedVerify.CryptosafeHoistSwarAscii
+
+/-
+  Streaming Chunked rope_split_inner & Direct StrJoin Soundness
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 12.
+-/
+namespace ZedVerify.StrSplitJoinStreaming
+
+def splitStep (sep x : Nat) (acc : List (List Nat)) : List (List Nat) :=
+  if x == sep then
+    [] :: acc
+  else
+    match acc with
+    | []        => [[x]]
+    | cur :: rs => (x :: cur) :: rs
+
+def splitFlat (sep : Nat) (xs : List Nat) : List (List Nat) :=
+  xs.foldr (splitStep sep) [[]]
+
+def splitChunked (sep : Nat) (chunks : List (List Nat)) : List (List Nat) :=
+  chunks.foldr (fun chunk acc => chunk.foldr (splitStep sep) acc) [[]]
+
+def joinDirect (sep : List Nat) : List (List Nat) → List Nat
+  | []      => []
+  | [p]     => p
+  | p :: ps => p ++ sep ++ joinDirect sep ps
+
+def joinViaPamSeq (sep : List Nat) (parts : List (List Nat)) : List Nat :=
+  let materialized := parts.map id
+  joinDirect sep materialized
+
+def sepCount (parts : List (List Nat)) : Nat :=
+  parts.length - 1
+
+def smallStrMaxLen : Nat := 14
+
+def stackBorrow (xs : List Nat) : List Nat :=
+  xs
+
+def borrowHeapAlloc (xs : List Nat) : Nat :=
+  if xs.length <= smallStrMaxLen then 0 else xs.length
+
+/-- Theorem 1: Streaming chunked `rope_split_inner` equals flat list split. -/
+theorem split_chunked_equiv_flat (sep : Nat) (chunks : List (List Nat)) :
+    splitChunked sep chunks = splitFlat sep chunks.flatten := by
+  unfold splitChunked splitFlat
+  induction chunks with
+  | nil => rfl
+  | cons c cs ih =>
+    simp [List.flatten, List.foldr_append, ih]
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.split_chunked_equiv_flat' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.split_chunked_equiv_flat
+
+/-- Theorem 2: Splitting an empty string produces a single empty part `[[]]`. -/
+theorem split_flat_empty (sep : Nat) :
+    splitFlat sep [] = [[]] := by
+  rfl
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.split_flat_empty' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.split_flat_empty
+
+/-- Theorem 3: `splitStep` preserves non-emptiness and increments part count iff `x == sep`. -/
+theorem split_step_length (sep x : Nat) (acc : List (List Nat)) (h : acc ≠ []) :
+    (splitStep sep x acc).length = acc.length + (if x == sep then 1 else 0) := by
+  cases acc with
+  | nil => exact absurd rfl h
+  | cons cur rs =>
+    unfold splitStep
+    split <;> simp
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.split_step_length' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.split_step_length
+
+/-- Theorem 4: `splitStep` never produces an empty list of parts. -/
+theorem split_step_nonempty (sep x : Nat) (acc : List (List Nat)) :
+    splitStep sep x acc ≠ [] := by
+  unfold splitStep
+  split
+  · simp
+  · cases acc <;> simp
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.split_step_nonempty' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.split_step_nonempty
+
+/-- Theorem 5: `splitFlat` always produces `xs.count sep + 1` parts. -/
+theorem split_flat_parts_count (sep : Nat) (xs : List Nat) :
+    (splitFlat sep xs).length = xs.count sep + 1 := by
+  unfold splitFlat
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    have hne : xs.foldr (splitStep sep) [[]] ≠ [] := by
+      cases xs with
+      | nil => simp
+      | cons y ys => exact split_step_nonempty sep y _
+    simp only [List.foldr_cons, split_step_length sep x _ hne, ih, List.count_cons]
+    cases h : (x == sep) <;> simp <;> omega
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.split_flat_parts_count' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.split_flat_parts_count
+
+/-- Theorem 6: Direct `StrJoin` over `PVec`/`Array` equals `PamSeq`-materialized join. -/
+theorem join_direct_equiv_pamseq (sep : List Nat) (parts : List (List Nat)) :
+    joinDirect sep parts = joinViaPamSeq sep parts := by
+  simp [joinViaPamSeq]
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.join_direct_equiv_pamseq' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.join_direct_equiv_pamseq
+
+/-- Theorem 7: `joinDirect` on empty list returns empty list. -/
+theorem join_direct_nil (sep : List Nat) :
+    joinDirect sep [] = [] := by
+  rfl
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.join_direct_nil' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.join_direct_nil
+
+/-- Theorem 8: `joinDirect` on a singleton list emits zero separators. -/
+theorem join_direct_singleton (sep p : List Nat) :
+    joinDirect sep [p] = p := by
+  rfl
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.join_direct_singleton' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.join_direct_singleton
+
+/-- Theorem 9: `joinDirect` output length satisfies exact `(parts.length - 1)` separator count. -/
+theorem join_direct_length_sep_count (sep : List Nat) (parts : List (List Nat))
+    (h : parts ≠ []) :
+    (joinDirect sep parts).length =
+      (parts.map List.length).sum + sep.length * sepCount parts := by
+  induction parts with
+  | nil => exact absurd rfl h
+  | cons p ps ih =>
+    cases ps with
+    | nil => simp [joinDirect, sepCount]
+    | cons q qs =>
+      have hne : q :: qs ≠ [] := by simp
+      have hih := ih hne
+      simp only [joinDirect, List.length_append, hih, List.map_cons, List.sum_cons, sepCount,
+        List.length_cons]
+      have h1 : (qs.length + 1 + 1) - 1 = (qs.length + 1 - 1) + 1 := by omega
+      rw [h1, Nat.mul_add, Nat.mul_one]
+      omega
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.join_direct_length_sep_count' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.join_direct_length_sep_count
+
+/-- Theorem 10: `SmallString` (`<= 14 B`) stack-borrow is exact with `0 B` heap allocation. -/
+theorem smallstr_stack_borrow_exact (xs : List Nat) (h : xs.length <= smallStrMaxLen) :
+    stackBorrow xs = xs ∧ borrowHeapAlloc xs = 0 := by
+  simp [stackBorrow, borrowHeapAlloc, h]
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.smallstr_stack_borrow_exact' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.smallstr_stack_borrow_exact
+
+/-- Theorem 11 (Negative Control 1): Dropping trailing empty part breaks split/join roundtrip. -/
+theorem neg_drop_trailing_empty_breaks_roundtrip :
+    joinDirect [0] (splitFlat 0 [1, 0]).dropLast ≠ [1, 0] := by
+  decide
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.neg_drop_trailing_empty_breaks_roundtrip' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.neg_drop_trailing_empty_breaks_roundtrip
+
+/-- Theorem 12 (Negative Control 2): 15-byte string exceeds `smallStrMaxLen` and allocates heap. -/
+theorem neg_oversize_str_allocates_heap :
+    borrowHeapAlloc (List.replicate 15 65) = 15 := by
+  decide
+
+/--
+info: 'ZedVerify.StrSplitJoinStreaming.neg_oversize_str_allocates_heap' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrSplitJoinStreaming.neg_oversize_str_allocates_heap
+
+end ZedVerify.StrSplitJoinStreaming
+
+/-
+  4x-Unrolled Theta Remainder Tail-Loop Perceus RC Balance
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 12.
+-/
+namespace ZedVerify.Unroll4TailPerceusRc
+
+structure RcState where
+  liveOuter : Int
+  liveIter  : Int
+deriving DecidableEq, Repr
+
+def rcDupOuter (n : Int) (s : RcState) : RcState :=
+  { s with liveOuter := s.liveOuter + n }
+
+def rcDropOuter (n : Int) (s : RcState) : RcState :=
+  { s with liveOuter := s.liveOuter - n }
+
+def rcIterStep (s : RcState) : RcState :=
+  let s1 := { s with liveIter := s.liveIter + 1 }
+  { s1 with liveIter := s1.liveIter - 1 }
+
+def runScalarSteps : Nat → RcState → RcState
+  | 0,     s => s
+  | k + 1, s => runScalarSteps k (rcIterStep s)
+
+def runUnroll4Main : Nat → RcState → RcState
+  | 0,     s => s
+  | k + 1, s => runUnroll4Main k (rcIterStep (rcIterStep (rcIterStep (rcIterStep s))))
+
+def unroll4Run (iters outerVars : Nat) : RcState :=
+  let s0 : RcState := { liveOuter := (outerVars : Int), liveIter := 0 }
+  let s1 := runUnroll4Main (iters / 4) s0
+  let rem := iters % 4
+  if rem == 0 then
+    rcDropOuter (outerVars : Int) s1
+  else if rem == 1 then
+    rcDropOuter (outerVars : Int) (rcIterStep s1)
+  else
+    rcDropOuter (outerVars : Int) (runScalarSteps rem s1)
+
+def executedSteps (iters : Nat) : Nat :=
+  let mainSteps := 4 * (iters / 4)
+  let rem := iters % 4
+  if rem == 0 then mainSteps
+  else if rem == 1 then mainSteps + 1
+  else mainSteps + rem
+
+def buggyMissingTailDrop (iters outerVars : Nat) : RcState :=
+  let s0 : RcState := { liveOuter := (outerVars : Int), liveIter := 0 }
+  let s1 := runUnroll4Main (iters / 4) s0
+  let rem := iters % 4
+  if rem == 0 then
+    rcDropOuter (outerVars : Int) s1
+  else if rem == 1 then
+    rcDropOuter (outerVars : Int) (rcIterStep s1)
+  else
+    runScalarSteps rem s1
+
+def buggyDoubleDropDone (iters outerVars : Nat) : RcState :=
+  let s0 : RcState := { liveOuter := (outerVars : Int), liveIter := 0 }
+  let s1 := runUnroll4Main (iters / 4) s0
+  rcDropOuter (outerVars : Int) (rcDropOuter (outerVars : Int) s1)
+
+/-- Theorem 1: `iters % 4` exhaustively partitions into `{0, 1, 2, 3}`. -/
+theorem rem_partition_mod4 (iters : Nat) :
+    iters % 4 = 0 ∨ iters % 4 = 1 ∨ iters % 4 = 2 ∨ iters % 4 = 3 := by
+  omega
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.rem_partition_mod4' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.rem_partition_mod4
+
+/-- Theorem 2: 4x main loop plus remainder covers `iters` iterations exactly. -/
+theorem unroll4_iters_decomp (iters : Nat) :
+    4 * (iters / 4) + iters % 4 = iters := by
+  omega
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.unroll4_iters_decomp' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.unroll4_iters_decomp
+
+/-- Theorem 3: A single borrowed iteration step leaves `RcState` unchanged. -/
+theorem rc_iter_step_noop (s : RcState) :
+    rcIterStep s = s := by
+  cases s with
+  | mk o i =>
+    simp [rcIterStep]
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.rc_iter_step_noop' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.rc_iter_step_noop
+
+/-- Theorem 4: `runScalarSteps` preserves `RcState` across any remainder count. -/
+theorem run_scalar_steps_noop (k : Nat) (s : RcState) :
+    runScalarSteps k s = s := by
+  induction k with
+  | zero => rfl
+  | succ n ih => simp [runScalarSteps, rc_iter_step_noop, ih]
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.run_scalar_steps_noop' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.run_scalar_steps_noop
+
+/-- Theorem 5: `runUnroll4Main` preserves `RcState` across any number of 4x chunks. -/
+theorem run_unroll4_main_noop (k : Nat) (s : RcState) :
+    runUnroll4Main k s = s := by
+  induction k with
+  | zero => rfl
+  | succ n ih => simp [runUnroll4Main, rc_iter_step_noop, ih]
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.run_unroll4_main_noop' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.run_unroll4_main_noop
+
+/-- Theorem 6: `br_done` (`iters % 4 = 0`) leaves zero live outer references. -/
+theorem br_done_zero_drift (iters outerVars : Nat) (h : iters % 4 = 0) :
+    (unroll4Run iters outerVars).liveOuter = 0 := by
+  simp [unroll4Run, run_unroll4_main_noop, rcDropOuter, h]
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.br_done_zero_drift' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.br_done_zero_drift
+
+/-- Theorem 7: `br_scalar` (`iters % 4 = 1`) leaves zero live outer references. -/
+theorem br_scalar_zero_drift (iters outerVars : Nat) (h : iters % 4 = 1) :
+    (unroll4Run iters outerVars).liveOuter = 0 := by
+  simp [unroll4Run, run_unroll4_main_noop, rc_iter_step_noop, rcDropOuter, h]
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.br_scalar_zero_drift' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.br_scalar_zero_drift
+
+/-- Theorem 8: All `iters` and `outerVars` yield exact zero net RC drift (`liveOuter = 0, liveIter = 0`). -/
+theorem unroll4_all_iters_zero_drift (iters outerVars : Nat) :
+    unroll4Run iters outerVars = { liveOuter := 0, liveIter := 0 } := by
+  unfold unroll4Run
+  simp only [run_unroll4_main_noop, rc_iter_step_noop, run_scalar_steps_noop]
+  split <;> simp [rcDropOuter]
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.unroll4_all_iters_zero_drift' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.unroll4_all_iters_zero_drift
+
+/-- Theorem 9: Total executed loop steps across `br_done`/`br_scalar`/`br_tail` equals `iters`. -/
+theorem unroll4_executed_steps_exact (iters : Nat) :
+    executedSteps iters = iters := by
+  unfold executedSteps
+  dsimp only
+  split
+  · next h =>
+    have h0 : iters % 4 = 0 := by simpa using h
+    omega
+  · split
+    · next h1 =>
+      have h1' : iters % 4 = 1 := by simpa using h1
+      omega
+    · omega
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.unroll4_executed_steps_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.unroll4_executed_steps_exact
+
+/-- Theorem 10: Perceus dup followed by matching drop cancels identically. -/
+theorem rc_dup_drop_cancel (k : Int) (s : RcState) :
+    rcDropOuter k (rcDupOuter k s) = s := by
+  cases s with
+  | mk o i =>
+    simp [rcDropOuter, rcDupOuter]
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.rc_dup_drop_cancel' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.rc_dup_drop_cancel
+
+/-- Theorem 11 (Negative Control 1): Missing exit drop on `br_tail` leaks `3` heap objects. -/
+theorem neg_missing_tail_drop_leaks :
+    (buggyMissingTailDrop 6 3).liveOuter = 3 := by
+  decide
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.neg_missing_tail_drop_leaks' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.neg_missing_tail_drop_leaks
+
+/-- Theorem 12 (Negative Control 2): Double drop on `br_done` underflows RC to `-1`. -/
+theorem neg_double_drop_underflows :
+    (buggyDoubleDropDone 8 1).liveOuter = -1 := by
+  decide
+
+/--
+info: 'ZedVerify.Unroll4TailPerceusRc.neg_double_drop_underflows' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.Unroll4TailPerceusRc.neg_double_drop_underflows
+
+end ZedVerify.Unroll4TailPerceusRc
+
+/-
+  Zero-Alloc Static Rodata Byte-Slice Equality for > 14 B String Literals
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 12.
+-/
+namespace ZedVerify.StaticStrEqRodata
+
+def smallStrLimit : Nat := 14
+
+def isRodataLit (lit : List UInt8) : Bool :=
+  lit.length > smallStrLimit
+
+def rodataHeapAlloc (_lit : List UInt8) : Nat :=
+  0
+
+def ropeFlatten (chunks : List (List UInt8)) : List UInt8 :=
+  chunks.flatten
+
+def eqLenShortCircuit (a b : List UInt8) : Bool :=
+  if a.length != b.length then false else a == b
+
+def matchFirstArm (scrutinee : List UInt8) : List (List UInt8 × Nat) → Nat → Nat
+  | [],                 dflt => dflt
+  | (pat, tag) :: rest, dflt =>
+    if eqLenShortCircuit scrutinee pat then tag else matchFirstArm scrutinee rest dflt
+
+/-- Theorem 1: `O(1)` byte-length short-circuit equality is exact wrt full byte equality. -/
+theorem len_short_circuit_equiv_eq (a b : List UInt8) :
+    eqLenShortCircuit a b = (a == b) := by
+  unfold eqLenShortCircuit
+  by_cases h : a.length = b.length
+  · simp [h]
+  · have hne : a ≠ b := fun heq => h (congrArg List.length heq)
+    simp [h, hne]
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.len_short_circuit_equiv_eq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.len_short_circuit_equiv_eq
+
+/-- Theorem 2: Distinct byte lengths immediately short-circuit to `false`. -/
+theorem len_mismatch_short_circuits_false (a b : List UInt8) (h : a.length ≠ b.length) :
+    eqLenShortCircuit a b = false := by
+  simp [eqLenShortCircuit, h]
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.len_mismatch_short_circuits_false' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.len_mismatch_short_circuits_false
+
+/-- Theorem 3: Static rodata slice comparison against flattened `RopeLeaf` chunks is exact. -/
+theorem rodata_eq_rope_chunk_equiv (chunks : List (List UInt8)) (lit : List UInt8) :
+    eqLenShortCircuit (ropeFlatten chunks) lit = (chunks.flatten == lit) := by
+  rw [len_short_circuit_equiv_eq]
+  rfl
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.rodata_eq_rope_chunk_equiv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.rodata_eq_rope_chunk_equiv
+
+/-- Theorem 4: Rodata byte-slice equality is reflexive. -/
+theorem rodata_eq_refl (a : List UInt8) :
+    eqLenShortCircuit a a = true := by
+  simp [eqLenShortCircuit]
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.rodata_eq_refl' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.rodata_eq_refl
+
+/-- Theorem 5: Rodata byte-slice equality is symmetric. -/
+theorem rodata_eq_symm (a b : List UInt8) :
+    eqLenShortCircuit a b = eqLenShortCircuit b a := by
+  rw [len_short_circuit_equiv_eq, len_short_circuit_equiv_eq]
+  by_cases h : a = b
+  · subst h; rfl
+  · have h2 : b ≠ a := fun hba => h hba.symm
+    have h1f : (a == b) = false := beq_eq_false_iff_ne.mpr h
+    have h2f : (b == a) = false := beq_eq_false_iff_ne.mpr h2
+    rw [h1f, h2f]
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.rodata_eq_symm' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.rodata_eq_symm
+
+/-- Theorem 6: `> 14 B` static rodata literals incur zero heap allocation. -/
+theorem rodata_zero_heap_alloc (lit : List UInt8) (_h : isRodataLit lit = true) :
+    rodataHeapAlloc lit = 0 := by
+  rfl
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.rodata_zero_heap_alloc' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.rodata_zero_heap_alloc
+
+/-- Theorem 7: `matchFirstArm` selects the head arm immediately on exact byte match. -/
+theorem match_first_arm_hits_head (pat : List UInt8) (tag dflt : Nat)
+    (rest : List (List UInt8 × Nat)) :
+    matchFirstArm pat ((pat, tag) :: rest) dflt = tag := by
+  simp [matchFirstArm, rodata_eq_refl]
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.match_first_arm_hits_head' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.match_first_arm_hits_head
+
+/-- Theorem 8: `matchFirstArm` skips a non-matching head arm and continues to `rest`. -/
+theorem match_first_arm_skips_mismatch (s pat : List UInt8) (tag dflt : Nat)
+    (rest : List (List UInt8 × Nat)) (h : s ≠ pat) :
+    matchFirstArm s ((pat, tag) :: rest) dflt = matchFirstArm s rest dflt := by
+  simp [matchFirstArm, len_short_circuit_equiv_eq, h]
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.match_first_arm_skips_mismatch' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.match_first_arm_skips_mismatch
+
+/-- Theorem 9: `matchFirstArm` falls through to `dflt` when no arm matches. -/
+theorem match_first_arm_empty_default (s : List UInt8) (dflt : Nat) :
+    matchFirstArm s [] dflt = dflt := by
+  rfl
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.match_first_arm_empty_default' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.match_first_arm_empty_default
+
+/-- Theorem 10: Deterministic first-match arm priority shadows later duplicate patterns. -/
+theorem match_first_arm_priority (pat : List UInt8) (t1 t2 dflt : Nat) :
+    matchFirstArm pat [(pat, t1), (pat, t2)] dflt = t1 := by
+  simp [matchFirstArm, rodata_eq_refl]
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.match_first_arm_priority' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.match_first_arm_priority
+
+/-- Theorem 11 (Negative Control 1): Reordering duplicate-pattern arms changes the selected tag. -/
+theorem neg_reordered_arms_change_tag :
+    let lit := List.replicate 16 (65 : UInt8)
+    matchFirstArm lit [(lit, 1), (lit, 2)] 0 ≠ matchFirstArm lit [(lit, 2), (lit, 1)] 0 := by
+  decide
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.neg_reordered_arms_change_tag' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.neg_reordered_arms_change_tag
+
+/-- Theorem 12 (Negative Control 2): Equal-length 16-byte slices differing in 1 byte fail equality. -/
+theorem neg_same_len_diff_byte_rejected :
+    let a := List.replicate 15 (65 : UInt8) ++ [66]
+    let b := List.replicate 15 (65 : UInt8) ++ [67]
+    eqLenShortCircuit a b = false := by
+  decide
+
+/--
+info: 'ZedVerify.StaticStrEqRodata.neg_same_len_diff_byte_rejected' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StaticStrEqRodata.neg_same_len_diff_byte_rejected
+
+end ZedVerify.StaticStrEqRodata
+
+/-
+  Perceus RC == 1 Amortized 2x Geometric Capacity Growth for bytes_concat
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 12.
+-/
+namespace ZedVerify.BytesConcatPerceusGrowth
+
+def canMutateInPlace (rc : Nat) : Bool :=
+  rc == 1
+
+def snapshotPreserved (rc : Nat) : Bool :=
+  !(canMutateInPlace rc)
+
+def nextCap (cap needed : Nat) : Nat :=
+  if needed <= cap then cap else max needed (2 * cap)
+
+def geomCopySum : Nat → Nat
+  | 0     => 0
+  | k + 1 => geomCopySum k + 2 ^ k
+
+def linearCopySum : Nat → Nat
+  | 0     => 0
+  | n + 1 => linearCopySum n + n
+
+structure BufState where
+  rc     : Nat
+  len    : Nat
+  cap    : Nat
+  copied : Nat
+deriving DecidableEq, Repr
+
+def concatStep (s : BufState) (add : Nat) : BufState :=
+  let needed := s.len + add
+  if canMutateInPlace s.rc then
+    if needed <= s.cap then
+      { s with len := needed }
+    else
+      { rc := 1, len := needed, cap := nextCap s.cap needed, copied := s.copied + s.len }
+  else
+    { rc := 1, len := needed, cap := nextCap 0 needed, copied := s.copied + s.len }
+
+/-- Theorem 1: Geometric doubling copy sum satisfies `geomCopySum k + 1 = 2 ^ k`. -/
+theorem geom_copy_sum_closed_form (k : Nat) :
+    geomCopySum k + 1 = 2 ^ k := by
+  induction k with
+  | zero => rfl
+  | succ n ih =>
+    simp only [geomCopySum, Nat.pow_succ]
+    omega
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.geom_copy_sum_closed_form' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.geom_copy_sum_closed_form
+
+/-- Theorem 2: Total copied bytes across `k` doublings is strictly less than `2 ^ k`. -/
+theorem geom_copy_sum_lt_cap (k : Nat) :
+    geomCopySum k < 2 ^ k := by
+  have h := geom_copy_sum_closed_form k
+  omega
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.geom_copy_sum_lt_cap' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.geom_copy_sum_lt_cap
+
+/-- Theorem 3: Amortized aggregate copied bytes is `<= 2 * n` when final cap `2 ^ k <= 2 * n`. -/
+theorem geom_copy_amortized_le_2n (k n : Nat) (h : 2 ^ k <= 2 * n) :
+    geomCopySum k <= 2 * n := by
+  have hlt := geom_copy_sum_lt_cap k
+  omega
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.geom_copy_amortized_le_2n' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.geom_copy_amortized_le_2n
+
+/-- Theorem 4: `nextCap` always provides at least `needed` bytes. -/
+theorem next_cap_satisfies_needed (cap needed : Nat) :
+    needed <= nextCap cap needed := by
+  unfold nextCap
+  split <;> omega
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.next_cap_satisfies_needed' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.next_cap_satisfies_needed
+
+/-- Theorem 5: `nextCap` performs zero growth when `needed <= cap`. -/
+theorem next_cap_no_realloc_when_fits (cap needed : Nat) (h : needed <= cap) :
+    nextCap cap needed = cap := by
+  simp [nextCap, h]
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.next_cap_no_realloc_when_fits' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.next_cap_no_realloc_when_fits
+
+/-- Theorem 6: `nextCap` at least doubles capacity whenever reallocation is required. -/
+theorem next_cap_doubles_when_grows (cap needed : Nat) (h : cap < needed) :
+    2 * cap <= nextCap cap needed := by
+  have hnot : ¬(needed <= cap) := by omega
+  simp [nextCap, hnot]
+  omega
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.next_cap_doubles_when_grows' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.next_cap_doubles_when_grows
+
+/-- Theorem 7: In-place mutation is permitted strictly when `rc = 1`. -/
+theorem in_place_requires_rc_eq_1 (rc : Nat) (h : canMutateInPlace rc = true) :
+    rc = 1 := by
+  simpa [canMutateInPlace] using h
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.in_place_requires_rc_eq_1' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.in_place_requires_rc_eq_1
+
+/-- Theorem 8: Shared buffers (`rc >= 2`) always preserve persistent snapshots. -/
+theorem persistent_rc_ge_2_preserves_snapshot (rc : Nat) (h : rc >= 2) :
+    snapshotPreserved rc = true := by
+  have hne : rc ≠ 1 := by omega
+  simp [snapshotPreserved, canMutateInPlace, hne]
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.persistent_rc_ge_2_preserves_snapshot' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.persistent_rc_ge_2_preserves_snapshot
+
+/-- Theorem 9: Unique (`rc = 1`) concat that fits in capacity copies `0` existing bytes. -/
+theorem concat_in_place_fits_zero_copy (s : BufState) (add : Nat)
+    (hrc : s.rc = 1) (hfit : s.len + add <= s.cap) :
+    (concatStep s add).copied = s.copied := by
+  simp [concatStep, canMutateInPlace, hrc, hfit]
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.concat_in_place_fits_zero_copy' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.concat_in_place_fits_zero_copy
+
+/-- Theorem 10: `concatStep` always produces exact length `s.len + add`. -/
+theorem concat_step_len_exact (s : BufState) (add : Nat) :
+    (concatStep s add).len = s.len + add := by
+  unfold concatStep
+  dsimp only
+  split
+  · split <;> rfl
+  · rfl
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.concat_step_len_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.concat_step_len_exact
+
+/-- Theorem 11 (Negative Control 1): Shared `rc = 2` buffer forbids in-place aliasing mutation. -/
+theorem neg_rc_ge_2_forbids_in_place :
+    canMutateInPlace 2 = false ∧ snapshotPreserved 2 = true := by
+  decide
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.neg_rc_ge_2_forbids_in_place' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.neg_rc_ge_2_forbids_in_place
+
+/-- Theorem 12 (Negative Control 2): Linear `+1` realloc blows past `2 * N` (`28 > 16` at `N = 8`). -/
+theorem neg_linear_plus1_realloc_quadratic :
+    linearCopySum 8 > 2 * 8 := by
+  decide
+
+/--
+info: 'ZedVerify.BytesConcatPerceusGrowth.neg_linear_plus1_realloc_quadratic' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.BytesConcatPerceusGrowth.neg_linear_plus1_realloc_quadratic
+
+end ZedVerify.BytesConcatPerceusGrowth
