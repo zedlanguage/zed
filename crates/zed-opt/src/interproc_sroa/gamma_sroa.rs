@@ -241,11 +241,9 @@ fn check_gamma_cap_uses(
         let mut projs = Vec::new();
         for use_site in &scan.val_uses[pv.index()] {
             match *use_site {
-                ValUse::RegionResult => {
-                    for (ridx, &rv) in reg.results.iter().enumerate() {
-                        if rv == pv && !dep_outs.contains(&ridx) {
-                            dep_outs.push(ridx);
-                        }
+                ValUse::RegionResult { region, result_idx } => {
+                    if region == br && !dep_outs.contains(&result_idx) {
+                        dep_outs.push(result_idx);
                     }
                 }
                 ValUse::NodeInput {

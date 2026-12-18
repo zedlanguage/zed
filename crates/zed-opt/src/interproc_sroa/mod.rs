@@ -37,7 +37,7 @@ use zed_verify::{
 use zed_zir::{ZirError, ZirModule, validate_module};
 
 /// Maximum fixed-point rounds for `Theta`/`Gamma` loop-carried Record SROA.
-const MAX_LOOP_SROA_ROUNDS: usize = 4;
+const MAX_LOOP_SROA_ROUNDS: usize = 8;
 
 /// Configuration for [`sroa_interproc_aggregates`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -10,6 +10,7 @@ use zed_zir::{
     Region, RegionId, ValueDef, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
+use super::record_util::ctrl_child_regions;
 use super::scan::{ModuleScan, scan_module};
 
 /// Maximum total RVSDG nodes in a callee eligible for `Theta`-body inlining.
@@ -50,21 +51,38 @@ fn find_theta_inline_candidates(
             let NodeKind::Theta { body } = module.nodes.as_slice()[nid.index()].kind else {
                 continue;
             };
-            if scan.in_crypto[body.index()] {
-                continue;
-            }
-            for &cnid in &module.regions.as_slice()[body.index()].nodes {
-                if let NodeKind::Apply {
-                    target: ApplyTarget::Direct(callee_fid),
-                } = module.nodes.as_slice()[cnid.index()].kind
-                    && is_eligible_theta_callee(module, scan, body, cnid, callee_fid)
-                {
-                    out.push((body, cnid, callee_fid));
-                }
-            }
+            collect_theta_region_calls(module, scan, body, &mut out);
         }
     }
     out
+}
+
+fn collect_theta_region_calls(
+    module: &ZirModule,
+    scan: &ModuleScan,
+    rid: RegionId,
+    out: &mut Vec<(RegionId, NodeId, FuncId)>,
+) {
+    if scan.in_crypto[rid.index()] {
+        return;
+    }
+    for &cnid in &module.regions.as_slice()[rid.index()].nodes {
+        match module.nodes.as_slice()[cnid.index()].kind {
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(callee_fid),
+            } => {
+                if is_eligible_theta_callee(module, scan, rid, cnid, callee_fid) {
+                    out.push((rid, cnid, callee_fid));
+                }
+            }
+            NodeKind::Gamma { .. } | NodeKind::ElseHandle { .. } => {
+                for child in ctrl_child_regions(module, cnid).unwrap_or_default() {
+                    collect_theta_region_calls(module, scan, child, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn is_eligible_theta_callee(

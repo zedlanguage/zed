@@ -19,7 +19,10 @@ pub(crate) enum ValUse {
         node: NodeId,
         input_idx: usize,
     },
-    RegionResult,
+    RegionResult {
+        region: RegionId,
+        result_idx: usize,
+    },
 }
 
 pub(crate) struct ModuleScan {
@@ -49,8 +52,11 @@ pub(crate) fn scan_module(module: &ZirModule, closed_world: bool) -> ModuleScan 
     let mut val_uses = vec![Vec::new(); module.values.len()];
     let mut calls_to = vec![Vec::new(); nf];
     for (rid, reg) in module.regions.iter_enumerated() {
-        for &rv in &reg.results {
-            val_uses[rv.index()].push(ValUse::RegionResult);
+        for (result_idx, &rv) in reg.results.iter().enumerate() {
+            val_uses[rv.index()].push(ValUse::RegionResult {
+                region: rid,
+                result_idx,
+            });
         }
         for &nid in &reg.nodes {
             for (input_idx, &iv) in module.node_inputs(nid).unwrap_or(&[]).iter().enumerate() {

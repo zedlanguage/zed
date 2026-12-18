@@ -226,8 +226,13 @@ pub(crate) fn materialize_record_expr(
         } => {
             let slot = *out_idx as usize;
             for (child_rid, child_expr) in branches {
-                let child_scalars =
-                    materialize_record_expr(module, child_expr, &[], field_facts, maybe_dead);
+                let child_scalars = materialize_record_expr(
+                    module,
+                    child_expr,
+                    known_scalars,
+                    field_facts,
+                    maybe_dead,
+                );
                 if let Some(reg) = module.regions.get_mut(*child_rid) {
                     reg.results.splice(slot..=slot, child_scalars);
                 }
@@ -348,6 +353,7 @@ pub(crate) fn decompose_record_expr(
         vid,
         out_idx,
         fields,
+        known_rec,
         depth,
         used_ctrls,
         local_ctrls,
@@ -365,6 +371,7 @@ fn decompose_multi_branch(
     vid: ValueId,
     out_idx: u32,
     fields: &[SymId],
+    known_rec: Option<ValueId>,
     depth: usize,
     used_ctrls: &FastHashSet<NodeId>,
     local_ctrls: &mut FastHashSet<NodeId>,
@@ -389,7 +396,7 @@ fn decompose_multi_branch(
             child_rid,
             child_vid,
             fields,
-            None,
+            known_rec,
             depth + 1,
             used_ctrls,
             local_ctrls,
@@ -403,7 +410,55 @@ fn decompose_multi_branch(
     })
 }
 
-fn ctrl_child_regions(module: &ZirModule, nid: NodeId) -> Option<Vec<RegionId>> {
+pub(crate) fn collect_expr_uses(
+    module: &ZirModule,
+    scan: &ModuleScan,
+    expr: &RecordExpr,
+    branch_slots: &mut FastHashSet<(RegionId, usize)>,
+    with_nodes: &mut FastHashSet<NodeId>,
+) -> bool {
+    match expr {
+        RecordExpr::KnownParam | RecordExpr::Make { .. } => true,
+        RecordExpr::With { with_nid, base, .. } => {
+            let uses_param = expr_uses_known_param(base);
+            if uses_param {
+                let Some(outs) = module.node_outputs(*with_nid) else {
+                    return false;
+                };
+                if outs.is_empty() || scan.val_uses[outs[0].index()].len() != 1 {
+                    return false;
+                }
+                with_nodes.insert(*with_nid);
+            }
+            collect_expr_uses(module, scan, base, branch_slots, with_nodes)
+        }
+        RecordExpr::MultiBranch {
+            out_idx, branches, ..
+        } => {
+            let slot = *out_idx as usize;
+            for (child_rid, child_expr) in branches {
+                branch_slots.insert((*child_rid, slot));
+                if !collect_expr_uses(module, scan, child_expr, branch_slots, with_nodes) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn expr_uses_known_param(expr: &RecordExpr) -> bool {
+    match expr {
+        RecordExpr::KnownParam => true,
+        RecordExpr::Make { .. } => false,
+        RecordExpr::With { base, .. } => expr_uses_known_param(base),
+        RecordExpr::MultiBranch { branches, .. } => {
+            branches.iter().any(|(_, b)| expr_uses_known_param(b))
+        }
+    }
+}
+
+pub(crate) fn ctrl_child_regions(module: &ZirModule, nid: NodeId) -> Option<Vec<RegionId>> {
     match module.nodes.as_slice()[nid.index()].kind {
         NodeKind::Gamma { branches } => Some(module.gamma_branches(branches)?.to_vec()),
         NodeKind::ElseHandle {

@@ -96,33 +96,14 @@ fn walk_return_source(
         return None;
     };
     if let Some(shape) = extract_shape_from_make(module, nid) {
-        if matches!(shape, SroaAggShape::Map(_)) || shape.field_count() > max_fields {
-            return None;
-        }
-        if let Some(prev) = expected_shape.as_ref() {
-            if *prev != shape {
-                return None;
-            }
-        } else {
-            *field_facts = vec![None; shape.field_count()];
-            *expected_shape = Some(shape.clone());
-        }
-        let field_vals = extract_canonical_field_vals(module, nid, &shape);
-        for (slot, &fv) in field_facts.iter_mut().zip(&field_vals) {
-            let fact = module.edge_fact(fv).cloned().unwrap_or_default();
-            merge_field_fact(slot, fact)?;
-        }
-        return Some(ReturnSource::DirectMake {
-            make_nid: nid,
-            field_vals,
-        });
+        return match_direct_make(module, nid, shape, max_fields, expected_shape, field_facts);
     }
     if def.region != parent_rid
         || used_ctrls.contains(&nid)
         || local_ctrls.contains(&nid)
         || !matches!(
             scan.val_uses[vid.index()].as_slice(),
-            [ValUse::RegionResult]
+            [ValUse::RegionResult { .. }]
         )
     {
         return None;
@@ -155,6 +136,36 @@ fn walk_return_source(
         out_idx,
         children,
     }))
+}
+
+fn match_direct_make(
+    module: &ZirModule,
+    nid: NodeId,
+    shape: SroaAggShape,
+    max_fields: usize,
+    expected_shape: &mut Option<SroaAggShape>,
+    field_facts: &mut Vec<Option<EdgeFact>>,
+) -> Option<ReturnSource> {
+    if matches!(shape, SroaAggShape::Map(_)) || shape.field_count() > max_fields {
+        return None;
+    }
+    if let Some(prev) = expected_shape.as_ref() {
+        if *prev != shape {
+            return None;
+        }
+    } else {
+        *field_facts = vec![None; shape.field_count()];
+        *expected_shape = Some(shape.clone());
+    }
+    let field_vals = extract_canonical_field_vals(module, nid, &shape);
+    for (slot, &fv) in field_facts.iter_mut().zip(&field_vals) {
+        let fact = module.edge_fact(fv).cloned().unwrap_or_default();
+        merge_field_fact(slot, fact)?;
+    }
+    Some(ReturnSource::DirectMake {
+        make_nid: nid,
+        field_vals,
+    })
 }
 
 fn collect_ctrl_child_regions(module: &ZirModule, nid: NodeId) -> Option<Vec<RegionId>> {
