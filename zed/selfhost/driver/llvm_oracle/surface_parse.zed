@@ -14,14 +14,8 @@ import resolve.deps.text.{is_ascii_digit, str_byte, str_slice_bytes, str_trim};
 import rt.word_atoms.{canon_nan_bits, i64_max, i64_min};
 import types.arena_node.{TypeId};
 
-/// Decimal radix (`10`) and significant-digit parsing limits.
-local DEC_RADIX = 10;
-
-/// Maximum decimal significant digits retained before sticky rounding.
-local MAX_SIG_DIGITS = 775;
-
-/// Cap on parsed decimal exponent magnitude to prevent overflow.
-local MAX_EXP_MAG = 1000000;
+/// File-local numeric constants.
+local K = { #decRadix -> 10, #maxSigDigits -> 775, #maxExpMag -> 1000000 };
 
 /// IEEE 754 binary64 decimal overflow/underflow exponent cutoffs and packing parameters.
 local IEEE_F64 = {
@@ -57,7 +51,7 @@ struct RecEntry { sym_id: int, val_tok: Utf8String, field_ty: TypeId | #none }
 local int_pow10(exp: int) -> Int {
   loop {
     initial e = if exp > 0 then exp else 0;
-    initial base = int_from_zed(DEC_RADIX);
+    initial base = int_from_zed(K[#decRadix]);
     initial .acc = int_one();
     while e > 0;
     acc' = if bitAnd(e, 1) == 1 then int_mul(acc, base) else acc;
@@ -117,8 +111,8 @@ local struct MantissaScan {
 /// ## Returns
 /// Populated [MantissaScan].
 local scan_decimal_mantissa(tok: Utf8String, start: int) -> MantissaScan {
-  ten = int_from_zed(DEC_RADIX);
-  cap = MAX_SIG_DIGITS;
+  ten = int_from_zed(K[#decRadix]);
+  cap = K[#maxSigDigits];
   st = loop {
     initial .pos = start;
     initial .ok = true;
@@ -202,7 +196,7 @@ local parse_decimal_exponent(tok: Utf8String, pos: int) -> #some(int) | #none {
         db = str_byte(tok, p);
         if is_ascii_digit(db) {
           digits' = digits + 1;
-          mag' = if mag < MAX_EXP_MAG then mag * DEC_RADIX + (db - SURF_BYTE[#zero]) else MAX_EXP_MAG;
+          mag' = if mag < K[#maxExpMag] then mag * K[#decRadix] + (db - SURF_BYTE[#zero]) else K[#maxExpMag];
           p' = p + 1;
         } else {
           ok' = false;
@@ -226,7 +220,7 @@ local parse_decimal_exponent(tok: Utf8String, pos: int) -> #some(int) | #none {
 /// Unsigned 64-bit IEEE-754 bit pattern.
 local decimal_to_f64_bits(neg: bool, mant: Int, sig_cnt: int, e10: int, sticky: bool) -> int {
   (m2, d2, e2) = if sticky {
-    (int_add(int_mul(mant, int_from_zed(DEC_RADIX)), int_one()), sig_cnt + 1, e10 - 1)
+    (int_add(int_mul(mant, int_from_zed(K[#decRadix])), int_one()), sig_cnt + 1, e10 - 1)
   } else { (mant, sig_cnt, e10) };
   dec_hi = e2 + d2;
   dec_lo = dec_hi - 1;

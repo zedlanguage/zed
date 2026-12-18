@@ -26,11 +26,15 @@ import resolve.deps.text.{
 };
 import zir.arr.{get_str};
 
-/// ASCII carriage-return (`'\r'`) and line-feed (`'\n'`) bytes.
-local BYTE_CR = 13;
-
-/// ASCII line-feed (`'\n'`) byte.
-local BYTE_LF = 10;
+/// File-local numeric constants.
+local K = {
+  #byteCr -> 13,
+  #byteLf -> 10,
+  #asciiCaseDelta -> 32,
+  #asciiUnderscore -> 95,
+  #asciiMax -> 127,
+  #asciiLim -> 128,
+};
 
 /// Sanitizes [raw] into a valid lowercase Zed identifier (`[a-z_][a-z0-9_]*`, `'r'` prefix if empty/digit).
 ///
@@ -43,18 +47,6 @@ local BYTE_LF = 10;
 /// Sanitized Zed identifier string.
 local CODEGEN_ASCII = { #quote -> 34, #dollar -> 36, #backslash -> 92 };
 
-/// Named constant `ASCII_CASE_DELTA`.
-local ASCII_CASE_DELTA = 32;
-
-/// Named constant `ASCII_UNDERSCORE`.
-local ASCII_UNDERSCORE = 95;
-
-/// Named constant `ASCII_MAX`.
-local ASCII_MAX = 127;
-
-/// Named constant `ASCII_LIM`.
-local ASCII_LIM = 128;
-
 /// Helper `sanitize_ident`.
 sanitize_ident(raw: Utf8String) -> Utf8String {
   s = loop {
@@ -62,10 +54,10 @@ sanitize_ident(raw: Utf8String) -> Utf8String {
     initial .out = "";
     while i < raw.byte_len;
     b = str_byte(raw, i);
-    if b < ASCII_LIM {
+    if b < K[#asciiLim] {
       piece = if is_ascii_alnum(b) {
-        c = if is_ascii_upper(b) then b + ASCII_CASE_DELTA else b;
-        from_codepoint(if c >= 0 && c <= ASCII_MAX then c else ASCII_UNDERSCORE)
+        c = if is_ascii_upper(b) then b + K[#asciiCaseDelta] else b;
+        from_codepoint(if c >= 0 && c <= K[#asciiMax] && c <= 127 then c else 95)
       } else { "_" };
       out' = out ++ piece;
       i' = i + 1;
@@ -84,7 +76,7 @@ local sanitize_comment_line(raw: Utf8String) -> Utf8String = loop {
   initial .out = "";
   while i < raw.byte_len;
   b = str_byte(raw, i);
-  if b == BYTE_CR || b == BYTE_LF {
+  if b == K[#byteCr] || b == K[#byteLf] {
     out' = out ++ " ";
     i' = i + 1;
   } else {
@@ -116,7 +108,7 @@ escape_zed_string_lit(raw: Utf8String) -> Utf8String = loop {
   } else if b == CODEGEN_ASCII[#dollar] {
     out' = out ++ "\\$";
     i' = i + 1;
-  } else if b == BYTE_CR || b == BYTE_LF {
+  } else if b == K[#byteCr] || b == K[#byteLf] {
     out' = out ++ " ";
     i' = i + 1;
   } else {

@@ -1,0 +1,309 @@
+//! Release middle-end bridge for UMP-8 universal multi-carrier deforestation (`opt.carrier_fuse`, Law M5),
+//! multi-stage streaming codec fusion (`opt.codec_fuse`, Law M6), stream-to-carrier bridge planning
+//! (`opt.stream_bridge`), and tiny-TCB `Grade::Proved` certification (`verify.carrier_codec_cert_check`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/ump8_carrier_codec_pass.rs in pure `DotAssign` Zed
+//! (`PortCaps = []`).
+//!
+//! Strictly Release-only and fail-closed: bypassed on `#meOff`, `#meDebug`, `!allow_rec_transform` (`@fuel`),
+//! or non-empty `cryptosafe_funcs` (`@cryptosafe`). Any missing, tampered, or non-`#proved` certificate on a
+//! rewritten module is rejected fail-closed without mutating the caller's module or RC plan.
+
+import driver.middle_end.ump8_stream_bridge_gate as u8_gate;
+import driver.s2_core.types.{DriverError};
+import hash.digest.{Digest};
+import intern.interner.{StringInterner};
+import opt.carrier_fuse_guards.{
+  CarrierFuseConfig,
+  CarrierFuseStats,
+  carrier_fuse_default_config,
+  carrier_fuse_empty_stats,
+};
+import opt.codec_fuse.{CarrierCodecOptResult, optimize_carrier_and_codec_module};
+import opt.codec_fuse_types.{
+  CodecFuseConfig,
+  CodecFuseStats,
+  codec_fuse_default_config,
+  codec_fuse_empty_stats,
+};
+import opt.stream_bridge.{StreamBridgeChain};
+import verify.carrier_codec_cert.{CarrierCodecCertError, CarrierCodecFusionCert};
+import verify.carrier_codec_cert_check.{verify_carrier_codec_cert};
+import verify.grade.{Grade};
+import zir.error_show.{zir_error_show};
+import zir.ir.{ZirModule};
+import zir.rc_alias.{apply_alias_facts};
+import zir.rc_insert.{plan_module_rc};
+import zir.rc_model.{ModuleRcPlan};
+import zir.rc_model_show.{rc_plan_error_show};
+import zir.rc_verify.{verify_rc_balance};
+import zir.validate.{validate_module};
+
+/// Re-exported optimization level accepted by UMP-8.
+type MiddleEndLevel = u8_gate.MiddleEndLevel;
+
+/// Re-exported Stage-1 `opt.stream_bridge` summary counters.
+type StreamBridgeSummary = u8_gate.StreamBridgeSummary;
+
+/// Returns a zeroed [StreamBridgeSummary].
+stream_bridge_summary_empty() -> StreamBridgeSummary = u8_gate.stream_bridge_summary_empty();
+
+/// Returns `true` iff the Release-only UMP-8 pass is permitted to run for [level], [allow_rec_transform], and
+/// [cryptosafe_count].
+ump8_pass_can_run(
+  level: MiddleEndLevel,
+  allow_rec_transform: bool,
+  cryptosafe_count: int,
+) -> bool = u8_gate.ump8_pass_can_run(level, allow_rec_transform, cryptosafe_count);
+
+/// Evaluates Stage-1 `opt.stream_bridge` over [chains] in `O(n)` linear time.
+evaluate_stream_bridge_chains(
+  chains: [StreamBridgeChain],
+) -> StreamBridgeSummary = u8_gate.evaluate_stream_bridge_chains(chains);
+
+/// Enforces `#proved` on an independently verified certificate [grade].
+local ensure_proved_grade(grade: Grade) -> #ok | #err(DriverError) = match grade {
+  #proved -> #ok,
+  _ -> #err(#errOpt("ump8_carrier_codec_pass: non-Proved certification grade rejected")),
+};
+
+/// Candidate UMP-8 optimization + certificate bundle evaluated fail-closed by
+/// [run_ump8_carrier_codec_pass_with].
+///
+/// ## Fields
+/// - [opt_res]: Combined Law M5 (`carrier_fuse`) + Law M6 (`codec_fuse`) module output and telemetry.
+/// - [bridge]: Stage-1 `opt.stream_bridge` summary counters.
+/// - [cert]: Optional `CarrierCodecFusionCert` binding pre-ZIR to post-ZIR.
+/// - [cert_grade]: Claimed verification `Grade` (must be `#proved` when `cert` is verified).
+/// - [require_cert]: When `true`, any changed rewrite with `cert = #none` is rejected fail-closed.
+struct Ump8PassCandidate {
+  opt_res: CarrierCodecOptResult,
+  bridge: StreamBridgeSummary,
+  cert: #none | #some(CarrierCodecFusionCert),
+  cert_grade: Grade,
+  require_cert: bool,
+}
+
+/// Output of [run_ump8_carrier_codec_pass] containing the accepted module, balanced RC plan, and telemetry.
+///
+/// ## Fields
+/// - [module]: Resulting `ZirModule` (unchanged when bypassed or no rewrites applied).
+/// - [rc]: Re-planned and balance-verified `ModuleRcPlan`.
+/// - [bridge]: Stage-1 `opt.stream_bridge` analysis counts.
+/// - [carrier]: Stage-2 `opt.carrier_fuse` (Law M5) telemetry counters.
+/// - [codec]: Stage-3 `opt.codec_fuse` (Law M6) telemetry counters.
+/// - [cert_digest]: Verified BLAKE3-256 certificate digest when certified at `#proved`, else `#none`.
+/// - [changed]: `true` iff a certified UMP-8 rewrite replaced the input module.
+struct Ump8PassOutput {
+  module: ZirModule,
+  rc: ModuleRcPlan,
+  bridge: StreamBridgeSummary,
+  carrier: CarrierFuseStats,
+  codec: CodecFuseStats,
+  cert_digest: #none | #some(Digest),
+  changed: bool,
+}
+
+/// Formats a [CarrierCodecCertError] into a concise fail-closed diagnostic string.
+local format_carrier_codec_err(err: CarrierCodecCertError) -> Utf8String = match err {
+  #invalidZir(e) -> "invalid ZIR: " ++ zir_error_show(e),
+  #certDigestMismatch(msg) -> "cert digest mismatch: " ++ msg,
+  #preDigestMismatch -> "pre-ZIR digest mismatch",
+  #postDigestMismatch -> "post-ZIR digest mismatch",
+  #emptyOrTrivialChain(_) -> "empty or trivial stage chain",
+  #stageCycleOrOrderInvalid(_, _) -> "stage chain cycle or order invalid",
+  #duplicateStageId(_) -> "duplicate or out-of-range stage id",
+  #bufferEscapes(_, msg) -> "elided buffer escapes: " ++ msg,
+  #cryptosafeViolation(_) -> "cryptosafe isolation violation",
+  #impurePortInChain(_) -> "impure port call in fused chain",
+  #errorOrderMismatch(_) -> "fallible error-order mismatch",
+  #fuelBudgetViolation(_, _) -> "fuel budget violation",
+  #postAllocStillPresent(_) -> "post-ZIR still allocates elided carrier",
+  #invalidNodeOrValueRef(_) -> "invalid node or value reference",
+};
+
+/// Plans Perceus RC ops, applies alias facts, and verifies RC balance over [m].
+local plan_and_verify_opt_rc(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan))
+  | #err(DriverError) = match plan_module_rc(m) {
+  #err(e) -> #err(#errCodegen(rc_plan_error_show(e))),
+  #ok(rc) -> {
+    m_aliased = apply_alias_facts(m, rc);
+    match verify_rc_balance(m_aliased, rc) {
+      #err(e) -> #err(#errCodegen(rc_plan_error_show(e))),
+      #ok -> #ok((m_aliased, rc)),
+    }
+  },
+};
+
+/// Validates ZIR invariants and re-plans + verifies Perceus RC balance for [candidate].
+local finalize_ump8_candidate(candidate: ZirModule) -> #ok((ZirModule, ModuleRcPlan))
+  | #err(DriverError) = match validate_module(candidate) {
+  #err(e) -> #err(#errOpt(zir_error_show(e))),
+  #ok -> plan_and_verify_opt_rc(candidate),
+};
+
+/// Builds an unchanged no-op [Ump8PassOutput] carrying [opt], [rc], and [bridge] telemetry.
+local unchanged_output(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  bridge: StreamBridgeSummary,
+  carrier: CarrierFuseStats,
+  codec: CodecFuseStats,
+) -> Ump8PassOutput = Ump8PassOutput(
+  module: opt,
+  rc:,
+  bridge:,
+  carrier:,
+  codec:,
+  cert_digest: #none,
+  changed: false,
+);
+
+/// Verifies an optional `CarrierCodecFusionCert` fail-closed at `Grade::Proved`.
+local check_ump8_cert(
+  pre_mod: ZirModule,
+  post_mod: ZirModule,
+  interner: StringInterner,
+  cand: Ump8PassCandidate,
+) -> #ok(#none | #some(Digest)) | #err(DriverError) = match cand.cert {
+  #none -> if cand.require_cert { #err(#errOpt("ump8 carrier_codec_cert missing for changed module")) } else {
+    #ok(#none)
+  },
+  #some(cert) -> match verify_carrier_codec_cert(pre_mod, post_mod, interner, cert) {
+    #rejected(e) -> #err(#errOpt("ump8 carrier_codec_cert rejected: " ++ format_carrier_codec_err(e))),
+    #proved(digest) -> match ensure_proved_grade(cand.cert_grade) {
+      #err(e) -> #err(e),
+      #ok -> #ok(#some(digest)),
+    },
+  },
+};
+
+/// Executes the UMP-8 boundary certification and Perceus RC finalization gate on a precomputed
+/// [Ump8PassCandidate] (injectable entry point for fail-closed tamper and grade-mismatch tests).
+///
+/// ## Params
+/// - [opt]: Pre-UMP-8 `ZirModule`.
+/// - [rc]: Pre-UMP-8 balanced `ModuleRcPlan`.
+/// - [interner]: String interner.
+/// - [level]: Active `MiddleEndLevel`.
+/// - [allow_rec_transform]: `false` when `@fuel(n)` bounds prohibit reshaping.
+/// - [cand]: Precomputed [Ump8PassCandidate] bundle.
+///
+/// ## Returns
+/// `#ok(Ump8PassOutput)` or `#err(DriverError)` (fail-closed on any cert, grade, ZIR, or RC violation).
+run_ump8_carrier_codec_pass_with(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  interner: StringInterner,
+  level: MiddleEndLevel,
+  allow_rec_transform: bool,
+  cand: Ump8PassCandidate,
+) -> #ok(Ump8PassOutput) | #err(DriverError) = if !ump8_pass_can_run(
+  level,
+  allow_rec_transform,
+  opt.cryptosafe_funcs.len,
+) {
+  #ok(
+    unchanged_output(
+      opt,
+      rc,
+      stream_bridge_summary_empty(),
+      carrier_fuse_empty_stats(),
+      codec_fuse_empty_stats(),
+    ),
+  )
+} else if !(cand.opt_res.carrier.changed || cand.opt_res.codec.changed) {
+  #ok(unchanged_output(opt, rc, cand.bridge, cand.opt_res.carrier.stats, cand.opt_res.codec.stats))
+} else {
+  match check_ump8_cert(opt, cand.opt_res.module, interner, cand) {
+    #err(e) -> #err(e),
+    #ok(digest_opt) -> match finalize_ump8_candidate(cand.opt_res.module) {
+      #err(e) -> #err(e),
+      #ok((final_mod, new_rc)) -> #ok(
+        Ump8PassOutput(
+          module: final_mod,
+          rc: new_rc,
+          bridge: cand.bridge,
+          carrier: cand.opt_res.carrier.stats,
+          codec: cand.opt_res.codec.stats,
+          cert_digest: digest_opt,
+          changed: true,
+        ),
+      ),
+    },
+  }
+};
+
+/// Runs the full 3-stage Release-only UMP-8 pass (`stream_bridge` -> `carrier_fuse` Law M5 -> `codec_fuse`
+/// Law M6 -> RC finalization) with explicit configs and optional candidate stream-bridge chains.
+///
+/// ## Params
+/// - [opt]: Pre-UMP-8 `ZirModule`.
+/// - [rc]: Pre-UMP-8 balanced `ModuleRcPlan`.
+/// - [interner]: String interner.
+/// - [level]: Active `MiddleEndLevel`.
+/// - [allow_rec_transform]: `false` when `@fuel(n)` bounds prohibit reshaping.
+/// - [chains]: Optional Stage-1 `StreamBridgeChain` descriptors.
+/// - [c_cfg]: Stage-2 `CarrierFuseConfig`.
+/// - [k_cfg]: Stage-3 `CodecFuseConfig`.
+///
+/// ## Returns
+/// `#ok(Ump8PassOutput)` or `#err(DriverError)`.
+run_ump8_carrier_codec_pass_with_config(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  interner: StringInterner,
+  level: MiddleEndLevel,
+  allow_rec_transform: bool,
+  chains: [StreamBridgeChain],
+  c_cfg: CarrierFuseConfig,
+  k_cfg: CodecFuseConfig,
+) -> #ok(Ump8PassOutput) | #err(DriverError) = if !ump8_pass_can_run(
+  level,
+  allow_rec_transform,
+  opt.cryptosafe_funcs.len,
+) {
+  #ok(
+    unchanged_output(
+      opt,
+      rc,
+      stream_bridge_summary_empty(),
+      carrier_fuse_empty_stats(),
+      codec_fuse_empty_stats(),
+    ),
+  )
+} else {
+  bridge = evaluate_stream_bridge_chains(chains);
+  opt_res = optimize_carrier_and_codec_module(opt, c_cfg, k_cfg);
+  cand = Ump8PassCandidate(opt_res:, bridge:, cert: #none, cert_grade: #proved, require_cert: false);
+  run_ump8_carrier_codec_pass_with(opt, rc, interner, level, allow_rec_transform, cand)
+};
+
+/// Runs the 3-stage Release-only UMP-8 pass (`stream_bridge` -> `carrier_fuse` Law M5 -> `codec_fuse` Law M6
+/// -> RC finalization) under default Release configurations.
+///
+/// ## Params
+/// - [opt]: Pre-UMP-8 `ZirModule`.
+/// - [rc]: Pre-UMP-8 balanced `ModuleRcPlan`.
+/// - [interner]: String interner.
+/// - [level]: Active `MiddleEndLevel`.
+/// - [allow_rec_transform]: `false` when `@fuel(n)` bounds prohibit reshaping.
+///
+/// ## Returns
+/// `#ok(Ump8PassOutput)` or `#err(DriverError)`.
+run_ump8_carrier_codec_pass(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  interner: StringInterner,
+  level: MiddleEndLevel,
+  allow_rec_transform: bool,
+) -> #ok(Ump8PassOutput) | #err(DriverError) = run_ump8_carrier_codec_pass_with_config(
+  opt,
+  rc,
+  interner,
+  level,
+  allow_rec_transform,
+  [],
+  carrier_fuse_default_config(),
+  codec_fuse_default_config(),
+);

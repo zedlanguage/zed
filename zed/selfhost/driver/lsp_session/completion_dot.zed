@@ -11,23 +11,15 @@ import driver.lsp_session.completion.{
 };
 import driver.s1_core.text.{str_ends_with, str_starts_with};
 
-/// Module constant/helper `ASCII_DOT`.
-local ASCII_DOT = 46;
-
-/// Module constant/helper `ASCII_SLASH`.
-local ASCII_SLASH = 47;
-
-/// Module constant/helper `FIELD_DEPTH`.
-local FIELD_DEPTH = 0;
-
-/// Module constant/helper `METHOD_DEPTH`.
-local METHOD_DEPTH = 1;
-
-/// Module constant/helper `MODULE_EXPORT_DEPTH`.
-local MODULE_EXPORT_DEPTH = 2;
-
-/// Module constant/helper `NO_POS`.
-local NO_POS = -1;
+/// File-local numeric constants.
+local K = {
+  #asciiDot -> 46,
+  #asciiSlash -> 47,
+  #fieldDepth -> 0,
+  #methodDepth -> 1,
+  #moduleExportDepth -> 2,
+  #noPos -> -1,
+};
 
 /// Lightweight descriptor of one field or method available on a receiver `struct` type.
 struct DotMemberSpec { name: Utf8String, is_method: bool, detail: Utf8String, type_matches_expected: bool }
@@ -53,7 +45,7 @@ build_dot_member_completions(members: [DotMemberSpec], prefix: Utf8String) -> [L
         kind: CompletionItemKind = if m.is_method { #compMethod } else { #compField };
         prio = completion_sort_priority(
           m.type_matches_expected,
-          if m.is_method { METHOD_DEPTH } else { FIELD_DEPTH },
+          if m.is_method { K[#methodDepth] } else { K[#fieldDepth] },
         );
         out.push(
           LspCompletionItem(
@@ -98,7 +90,7 @@ complete_unit_qualifier_members(exports: [UnitExportSpec], prefix: Utf8String) -
     out' = match exports[i] {
       #outOfBounds -> out,
       ex -> if !ex.is_local && (prefix == "" || str_starts_with(ex.name, prefix)) {
-        prio = completion_sort_priority(ex.type_matches_expected, MODULE_EXPORT_DEPTH);
+        prio = completion_sort_priority(ex.type_matches_expected, K[#moduleExportDepth]);
         out.push(
           LspCompletionItem(
             label: ex.name,
@@ -119,10 +111,10 @@ complete_unit_qualifier_members(exports: [UnitExportSpec], prefix: Utf8String) -
 extract_dot_member_prefix(line_prefix: Utf8String) -> #none | #some(Utf8String) {
   n = line_prefix.byte_len;
   st = loop i {
-    initial .dot_pos = NO_POS;
+    initial .dot_pos = K[#noPos];
     while i < n;
     b = line_prefix.byte_at(i) else #outOfBounds -> 0;
-    if b == ASCII_DOT {
+    if b == K[#asciiDot] {
       dot_pos' = i;
     };
   };
@@ -135,10 +127,10 @@ uri_matches_stem(uri: Utf8String, stem: Utf8String) -> bool {
   if uri == suffix { true } else {
     n = uri.byte_len;
     fin = loop i {
-      initial .last_slash = NO_POS;
+      initial .last_slash = K[#noPos];
       while i < n;
       b = uri.byte_at(i) else #outOfBounds -> 0;
-      if b == ASCII_SLASH {
+      if b == K[#asciiSlash] {
         last_slash' = i;
       };
     };

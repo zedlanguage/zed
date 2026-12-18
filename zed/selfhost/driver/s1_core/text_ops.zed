@@ -5,29 +5,17 @@
 
 import ds.id.{int_to_str};
 
-/// ASCII case delta between uppercase `'A'` and lowercase `'a'`.
-local ASCII_CASE_DELTA = 32;
-
-/// ASCII line-feed (`'\n'`) and carriage-return (`'\r'`) bytes.
-local BYTE_LF = 10;
-
-/// ASCII carriage-return (`'\r'`) byte.
-local BYTE_CR = 13;
-
-/// ASCII `'0'` byte and decimal radix (`10`).
-local ASCII_ZERO = 48;
-
-/// Decimal radix (`10`) and hex nibble cutoff.
-local DEC_RADIX = 10;
-
-/// ASCII `'a' - 10` offset for lowercase hex digits.
-local ASCII_HEX_LOWER_BASE = 87;
-
-/// Bit shift and mask for 4-bit hex nibbles.
-local NIBBLE_SHIFT = 4;
-
-/// 4-bit nibble mask (`15`).
-local NIBBLE_MASK = 15;
+/// File-local numeric constants.
+local K = {
+  #asciiCaseDelta -> 32,
+  #byteLf -> 10,
+  #byteCr -> 13,
+  #asciiZero -> 48,
+  #decRadix -> 10,
+  #asciiHexLowerBase -> 87,
+  #nibbleShift -> 4,
+  #nibbleMask -> 15,
+};
 
 /// HTML-escaped ASCII punctuation byte codes.
 local HTML_BYTE = { #amp -> 38, #lt -> 60, #gt -> 62, #quote -> 34, #apos -> 39 };
@@ -77,7 +65,7 @@ str_to_lower_ascii_impl(s: Utf8String) -> Utf8String {
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
     if b is int[65..=90] {
-      low = b + ASCII_CASE_DELTA;
+      low = b + K[#asciiCaseDelta];
       ch = if low is int[97..=122] then from_codepoint(low) else "";
       acc' = acc ++ bytes_slice_str_impl(bs, start, i) ++ ch;
       start' = i + 1;
@@ -97,15 +85,15 @@ str_split_lines_impl(s: Utf8String) -> [Utf8String] {
       initial .start = 0;
       initial .out: [Utf8String] = [];
       while i < n;
-      if (bs[i] else #outOfBounds -> 0) == BYTE_LF {
-        end = if i > start && (bs[i - 1] else #outOfBounds -> 0) == BYTE_CR then i - 1 else i;
+      if (bs[i] else #outOfBounds -> 0) == K[#byteLf] {
+        end = if i > start && (bs[i - 1] else #outOfBounds -> 0) == K[#byteCr] then i - 1 else i;
         out' = out.push(bytes_slice_str_impl(bs, start, end));
         start' = i + 1;
       };
       i' = i + 1;
     };
     if st.start < n {
-      end = if (bs[n - 1] else #outOfBounds -> 0) == BYTE_CR then n - 1 else n;
+      end = if (bs[n - 1] else #outOfBounds -> 0) == K[#byteCr] then n - 1 else n;
       st.out.push(bytes_slice_str_impl(bs, st.start, end))
     } else { st.out }
   }
@@ -123,7 +111,7 @@ parse_uint_ascii_impl(s: Utf8String) -> int | #none {
       if !(b is int[48..=57]) {
         ok' = false;
       } else {
-        acc' = acc * DEC_RADIX + (b - ASCII_ZERO);
+        acc' = acc * K[#decRadix] + (b - K[#asciiZero]);
       };
     };
     if st.ok then st.acc else #none
@@ -186,13 +174,14 @@ xml_escape_impl(s: Utf8String) -> Utf8String {
 dec_str_impl(n: int) -> Utf8String = int_to_str(n);
 
 /// Formats a nibble `0..=15` as a single lowercase hex character with statically narrowed scalar domain.
-local hex_nibble_char(n: int) -> Utf8String = if n >= 0 && n <= NIBBLE_MASK {
-  from_codepoint(if n < DEC_RADIX then ASCII_ZERO + n else ASCII_HEX_LOWER_BASE + n)
-} else { "0" };
+local hex_nibble_char(n: int) -> Utf8String {
+  cp = if n < K[#decRadix] then K[#asciiZero] + n else K[#asciiHexLowerBase] + n;
+  if n >= 0 && n <= K[#nibbleMask] && cp >= 0 && cp <= 127 then from_codepoint(cp) else "0"
+}
 
 /// Formats a byte `0..=255` as two lowercase hex digits.
 hex_byte_lower_impl(b: int) -> Utf8String {
-  hi = bitAnd(shr(b, NIBBLE_SHIFT), NIBBLE_MASK);
-  lo = bitAnd(b, NIBBLE_MASK);
+  hi = bitAnd(shr(b, K[#nibbleShift]), K[#nibbleMask]);
+  lo = bitAnd(b, K[#nibbleMask]);
   hex_nibble_char(hi) ++ hex_nibble_char(lo)
 }

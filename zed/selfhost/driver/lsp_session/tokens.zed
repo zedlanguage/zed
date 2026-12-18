@@ -9,17 +9,8 @@ import span.types.{byte_pos_new, file_id_new};
 import syntax.lexer.{lex_recovering};
 import syntax.token.{TokenKind};
 
-/// UTF-8 byte thresholds for UTF-16 code-unit counting.
-local UTF8_SURROGATE_MIN = 240;
-
-/// Exclusive upper bound of 7-bit ASCII bytes.
-local ASCII_LIMIT = 128;
-
-/// Lower bound of UTF-8 multi-byte lead bytes.
-local UTF8_LEAD_MIN = 192;
-
-/// ASCII line-feed (`'\n'`) byte.
-local BYTE_LF = 10;
+/// File-local numeric constants.
+local K = { #utf8SurrogateMin -> 240, #asciiLimit -> 128, #utf8LeadMin -> 192, #byteLf -> 10 };
 
 /// LSP semantic token type legend indices.
 local SEM_TOK = {
@@ -80,9 +71,9 @@ local count_utf16_units(bs: Bytes, start: int, end: int) -> int {
       initial .cnt = 0;
       while i < end;
       b = bs[i] else #outOfBounds -> 0;
-      if b >= UTF8_SURROGATE_MIN {
+      if b >= K[#utf8SurrogateMin] {
         cnt' = cnt + 2;
-      } else if b < ASCII_LIMIT || b >= UTF8_LEAD_MIN {
+      } else if b < K[#asciiLimit] || b >= K[#utf8LeadMin] {
         cnt' = cnt + 1;
       };
       i' = i + 1;
@@ -95,7 +86,7 @@ local utf16_col_before(bs: Bytes, byte_off: int) -> int {
   clamped = if byte_off < 0 { 0 } else if byte_off > bs.len { bs.len } else { byte_off };
   line_start = loop {
     initial .p = clamped;
-    while p > 0 && (bs[p - 1] else #outOfBounds -> 0) != BYTE_LF;
+    while p > 0 && (bs[p - 1] else #outOfBounds -> 0) != K[#byteLf];
     p' = p - 1;
   }.p;
   count_utf16_units(bs, line_start, clamped)

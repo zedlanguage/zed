@@ -38,14 +38,8 @@ import zir.ir.{ZirModule};
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 import zir.rc_insert.{plan_module_rc};
 
-/// Sentinel invalid index.
-local INVALID_IDX = -1;
-
-/// Sample integer constant used in synthetic ZIR fixtures.
-local SAMPLE_VAL = 42;
-
-/// Width exceeding `MAX_TAIL_RETURN_REGS` (`3`).
-local WIDE_RETURN_ARITY = 4;
+/// File-local numeric constants.
+local K = { #invalidIdx -> -1, #sampleVal -> 42, #wideReturnArity -> 4 };
 
 /// Shared dummy span for synthetic ZIR fixtures.
 local dummy_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
@@ -54,7 +48,7 @@ local dummy_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(r
 local unwrap_v(res: (ModuleBuilder, int, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
   ModuleBuilder,
   ValueId,
-) = match res { #err(_) -> (fb, INVALID_IDX), (b1, _, v) -> (b1, v) };
+) = match res { #err(_) -> (fb, K[#invalidIdx]), (b1, _, v) -> (b1, v) };
 
 /// Unwraps a fallible `builder_begin_function` call.
 local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
@@ -62,7 +56,7 @@ local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirErro
   FuncId,
   RegionId,
   [ValueId],
-) = match res { #err(_) -> (fb, INVALID_IDX, INVALID_IDX, []), (b1, f, r, ps) -> (b1, f, r, ps) };
+) = match res { #err(_) -> (fb, K[#invalidIdx], K[#invalidIdx], []), (b1, f, r, ps) -> (b1, f, r, ps) };
 
 /// Unwraps a fallible `builder_emit_apply` call.
 local unwrap_apply(res: (ModuleBuilder, int, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
@@ -79,7 +73,7 @@ local build_leaf_and_caller(ret_arity: int) -> (ZirModule, FuncId, FuncId) {
   f_int = edge_fact_typed(#int);
   b0 = builder_new();
   (b1, f_leaf, r_leaf, _) = unwrap_fn(builder_begin_function(b0, s_leaf, [], false, sp), b0);
-  (b2, c0) = unwrap_v(builder_emit_const(b1, r_leaf, #int(SAMPLE_VAL), f_int, sp), b1);
+  (b2, c0) = unwrap_v(builder_emit_const(b1, r_leaf, #int(K[#sampleVal]), f_int, sp), b1);
   rets = loop i {
     initial .acc: [ValueId] = [];
     while i < ret_arity;
@@ -107,7 +101,7 @@ local build_tiny_valid_mod(mark_crypto: bool) -> (ZirModule, StringInterner) {
     builder_begin_function(b0, s_main, [param_spec_typed(#none, #int)], true, sp),
     b0,
   );
-  p0 = ps[0] else #outOfBounds -> INVALID_IDX;
+  p0 = ps[0] else #outOfBounds -> K[#invalidIdx];
   b2 = match builder_set_region_results(b1, r_main, [p0]) { #err(_) -> b1, ok -> ok };
   b3 = if mark_crypto { builder_record_cryptosafe(b2, f_main) } else { b2 };
   (builder_finish(builder_set_entry(b3, f_main)), it0)
@@ -140,9 +134,9 @@ test_count_distinct_funcs() -> bool {
 /// Verifies `region_contains_apply`, `is_leaf_multi_return_safe`, and `has_incompatible_return_abi`.
 test_leaf_and_return_abi_guards() -> bool {
   (m_ok, f_leaf_ok, f_caller_ok) = build_leaf_and_caller(MAX_TAIL_RETURN_REGS);
-  (m_wide, f_leaf_wide, _) = build_leaf_and_caller(WIDE_RETURN_ARITY);
-  leaf_body = match m_ok.funcs[f_leaf_ok] { #outOfBounds -> INVALID_IDX, fn_rec -> fn_rec.body };
-  caller_body = match m_ok.funcs[f_caller_ok] { #outOfBounds -> INVALID_IDX, fn_rec -> fn_rec.body };
+  (m_wide, f_leaf_wide, _) = build_leaf_and_caller(K[#wideReturnArity]);
+  leaf_body = match m_ok.funcs[f_leaf_ok] { #outOfBounds -> K[#invalidIdx], fn_rec -> fn_rec.body };
+  caller_body = match m_ok.funcs[f_caller_ok] { #outOfBounds -> K[#invalidIdx], fn_rec -> fn_rec.body };
   no_apply_leaf = !region_contains_apply(m_ok, leaf_body);
   has_apply_caller = region_contains_apply(m_ok, caller_body);
   leaf_safe = is_leaf_multi_return_safe(m_ok, f_leaf_ok, MAX_TAIL_RETURN_REGS);

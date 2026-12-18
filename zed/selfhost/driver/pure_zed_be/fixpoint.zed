@@ -8,23 +8,15 @@ import hash.hasher.{hasher_new};
 /// File suffix for binary fixpoint attestation sidecars.
 local SIDECAR_SUFFIX = ".fixpoint.blake3";
 
-/// ASCII line-feed byte (`\n`).
-local ASCII_LF = 10;
-
-/// ASCII equals byte (`=`).
-local ASCII_EQ = 61;
-
-/// ASCII digit `'0'` byte.
-local ASCII_ZERO = 48;
-
-/// ASCII digit `'9'` byte.
-local ASCII_NINE = 57;
-
-/// Decimal radix base (`10`).
-local DEC_BASE = 10;
-
-/// Sentinel index for not-found byte positions.
-local NO_POS = -1;
+/// File-local numeric constants.
+local K = {
+  #asciiLf -> 10,
+  #asciiEq -> 61,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #decBase -> 10,
+  #noPos -> -1,
+};
 
 /// Cryptographic attestation comparing Stage-2 and Stage-3 self-hosted binaries.
 struct BootstrapFixpointAttestation {
@@ -85,19 +77,19 @@ fixpoint_sidecar_text(att: BootstrapFixpointAttestation) -> Utf8String = "stage2
 /// Parses a non-negative decimal integer from [s], returning `-1` on invalid input.
 local parse_nat_strict(s: Utf8String) -> int {
   n = s.byte_len;
-  if n == 0 { NO_POS } else {
+  if n == 0 { K[#noPos] } else {
     fin = loop i {
       initial .acc = 0;
       initial .ok = true;
       while ok && i < n;
       b = s.byte_at(i) else #outOfBounds -> 0;
-      if b >= ASCII_ZERO && b <= ASCII_NINE {
-        acc' = acc * DEC_BASE + (b - ASCII_ZERO);
+      if b >= K[#asciiZero] && b <= K[#asciiNine] {
+        acc' = acc * K[#decBase] + (b - K[#asciiZero]);
       } else {
         ok' = false;
       };
     };
-    if fin.ok { fin.acc } else { NO_POS }
+    if fin.ok { fin.acc } else { K[#noPos] }
   }
 }
 
@@ -108,13 +100,13 @@ parse_fixpoint_sidecar(body: Utf8String) -> ParsedFixpointSidecar {
     initial pos = 0;
     initial .s2h = "";
     initial .s3h = "";
-    initial .s2b = NO_POS;
-    initial .s3b = NO_POS;
+    initial .s2b = K[#noPos];
+    initial .s3b = K[#noPos];
     initial .ver = false;
     while pos < n && step < n;
-    end_p = find_byte_from(body, pos, ASCII_LF);
+    end_p = find_byte_from(body, pos, K[#asciiLf]);
     line_end = if end_p < 0 { n } else { end_p };
-    eq_p = find_byte_in_range(body, pos, line_end, ASCII_EQ);
+    eq_p = find_byte_in_range(body, pos, line_end, K[#asciiEq]);
     if eq_p > pos {
       k = body.slice(pos, eq_p);
       v = body.slice(eq_p + 1, line_end);
@@ -146,7 +138,7 @@ local find_byte_from(s: Utf8String, start: int, target: int) -> int {
   n = s.byte_len;
   fin = loop step {
     initial pos = start;
-    initial .found = NO_POS;
+    initial .found = K[#noPos];
     while found < 0 && pos < n && step < n;
     b = s.byte_at(pos) else #outOfBounds -> 0;
     if b == target {
@@ -161,7 +153,7 @@ local find_byte_from(s: Utf8String, start: int, target: int) -> int {
 local find_byte_in_range(s: Utf8String, start: int, end_excl: int, target: int) -> int {
   fin = loop step {
     initial pos = start;
-    initial .found = NO_POS;
+    initial .found = K[#noPos];
     while found < 0 && pos < end_excl && step < end_excl;
     b = s.byte_at(pos) else #outOfBounds -> 0;
     if b == target {

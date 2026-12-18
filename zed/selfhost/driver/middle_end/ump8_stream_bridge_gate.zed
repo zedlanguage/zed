@@ -1,0 +1,63 @@
+//! Lightweight Stage-1 Release/isolation gate and `opt.stream_bridge` chain evaluator for UMP-8.
+//!
+//! Mirrors the Release-only (`#meRelease`), `@fuel` (`allow_rec_transform`), and `@cryptosafe`
+//! (`cryptosafe_count == 0`) guard plus `O(n)` Stage-1 stream-to-carrier bridge elision accounting from
+//! `crates/zed-driver/src/middle_end/ump8_carrier_codec_pass.rs` without pulling in full RC/DDG graphs.
+
+import opt.stream_bridge.{StreamBridgeChain, analyze_stream_bridge, stream_bridge_is_elided};
+
+/// Optimization level accepted by UMP-8 (structurally identical to `driver.middle_end.guard.MiddleEndLevel`).
+type MiddleEndLevel = #meOff | #meDebug | #meRelease;
+
+/// Summary counters from Stage-1 `opt.stream_bridge` chain analysis.
+///
+/// ## Fields
+/// - [chains_analyzed]: Total candidate `StreamBridgeChain` pipelines inspected.
+/// - [chains_elided]: Pipelines proved eligible for `#elidedFusedStream` zero-allocation fusion.
+/// - [chains_fallback]: Pipelines conservatively kept materialized (`#fallbackMaterialized`).
+struct StreamBridgeSummary { chains_analyzed: int, chains_elided: int, chains_fallback: int }
+
+/// Returns a zeroed [StreamBridgeSummary].
+stream_bridge_summary_empty() -> StreamBridgeSummary = StreamBridgeSummary(
+  chains_analyzed: 0,
+  chains_elided: 0,
+  chains_fallback: 0,
+);
+
+/// Returns `true` iff the Release-only UMP-8 pass is permitted to run: `#meRelease`, `allow_rec_transform`
+/// (`@fuel`-free), and zero `@cryptosafe` functions.
+///
+/// ## Params
+/// - [level]: Active middle-end optimization level.
+/// - [allow_rec_transform]: `false` when `@fuel(n)` bounds prohibit reshaping.
+/// - [cryptosafe_count]: Number of `@cryptosafe` functions in the module.
+///
+/// ## Returns
+/// `true` iff UMP-8 may run.
+ump8_pass_can_run(level: MiddleEndLevel, allow_rec_transform: bool, cryptosafe_count: int) -> bool = level
+  == #meRelease
+  && allow_rec_transform
+  && cryptosafe_count == 0;
+
+/// Evaluates Stage-1 `opt.stream_bridge` over [chains] in `O(n)` linear time without allocating per-chain
+/// intermediate collections.
+///
+/// ## Params
+/// - [chains]: Candidate `StreamBridgeChain` descriptors.
+///
+/// ## Returns
+/// Aggregated [StreamBridgeSummary] counts.
+evaluate_stream_bridge_chains(chains: [StreamBridgeChain]) -> StreamBridgeSummary {
+  r = loop i {
+    initial .elided = 0;
+    initial .fallback = 0;
+    while i < chains.len;
+    is_elided = match chains[i] {
+      #outOfBounds -> false,
+      ch -> stream_bridge_is_elided(analyze_stream_bridge(ch)),
+    };
+    elided' = if is_elided then elided + 1 else elided;
+    fallback' = if is_elided then fallback else fallback + 1;
+  };
+  StreamBridgeSummary(chains_analyzed: chains.len, chains_elided: r.elided, chains_fallback: r.fallback)
+}

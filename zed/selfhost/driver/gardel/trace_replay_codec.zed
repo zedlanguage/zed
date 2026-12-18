@@ -6,77 +6,33 @@ import diag.text_util.{diag_int_dec, json_quote_str};
 import driver.gardel.trace_replay.{CanonicalTrace, TraceEventRecord, compute_trace_digest};
 import resolve.deps.text.{str_join};
 
-/// Module constant/helper `ASCII_TAB`.
-local ASCII_TAB = 9;
-
-/// Module constant/helper `ASCII_LF`.
-local ASCII_LF = 10;
-
-/// Module constant/helper `ASCII_CR`.
-local ASCII_CR = 13;
-
-/// Module constant/helper `ASCII_SPACE`.
-local ASCII_SPACE = 32;
-
-/// Module constant/helper `ASCII_QUOTE`.
-local ASCII_QUOTE = 34;
-
-/// Module constant/helper `ASCII_COMMA`.
-local ASCII_COMMA = 44;
-
-/// Module constant/helper `ASCII_MINUS`.
-local ASCII_MINUS = 45;
-
-/// Module constant/helper `ASCII_ZERO`.
-local ASCII_ZERO = 48;
-
-/// Module constant/helper `ASCII_NINE`.
-local ASCII_NINE = 57;
-
-/// Module constant/helper `ASCII_COLON`.
-local ASCII_COLON = 58;
-
-/// Module constant/helper `ASCII_UPPER_A`.
-local ASCII_UPPER_A = 65;
-
-/// Module constant/helper `ASCII_UPPER_F`.
-local ASCII_UPPER_F = 70;
-
-/// Module constant/helper `ASCII_BACKSLASH`.
-local ASCII_BACKSLASH = 92;
-
-/// Module constant/helper `ASCII_LOWER_A`.
-local ASCII_LOWER_A = 97;
-
-/// Module constant/helper `ASCII_LOWER_F`.
-local ASCII_LOWER_F = 102;
-
-/// Module constant/helper `ASCII_LOWER_N`.
-local ASCII_LOWER_N = 110;
-
-/// Module constant/helper `ASCII_LOWER_R`.
-local ASCII_LOWER_R = 114;
-
-/// Module constant/helper `ASCII_LOWER_T`.
-local ASCII_LOWER_T = 116;
-
-/// Module constant/helper `ASCII_LBRACE`.
-local ASCII_LBRACE = 123;
-
-/// Module constant/helper `ASCII_RBRACE`.
-local ASCII_RBRACE = 125;
-
-/// Module constant/helper `ASCII_MAX`.
-local ASCII_MAX = 127;
-
-/// Module constant/helper `HEX_ALPHA_OFFSET`.
-local HEX_ALPHA_OFFSET = 10;
-
-/// Module constant/helper `HEX_SHIFT`.
-local HEX_SHIFT = 16;
-
-/// Module constant/helper `DEC_BASE`.
-local DEC_BASE = 10;
+/// File-local numeric constants.
+local K = {
+  #asciiTab -> 9,
+  #asciiLf -> 10,
+  #asciiCr -> 13,
+  #asciiSpace -> 32,
+  #asciiQuote -> 34,
+  #asciiComma -> 44,
+  #asciiMinus -> 45,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiColon -> 58,
+  #asciiUpperA -> 65,
+  #asciiUpperF -> 70,
+  #asciiBackslash -> 92,
+  #asciiLowerA -> 97,
+  #asciiLowerF -> 102,
+  #asciiLowerN -> 110,
+  #asciiLowerR -> 114,
+  #asciiLowerT -> 116,
+  #asciiLbrace -> 123,
+  #asciiRbrace -> 125,
+  #asciiMax -> 127,
+  #hexAlphaOffset -> 10,
+  #hexShift -> 16,
+  #decBase -> 10,
+};
 
 /// Module constant/helper `TRACE_SCHEMA_V1`.
 local TRACE_SCHEMA_V1 = "zedc.trace.v1";
@@ -167,10 +123,10 @@ encode_trace_jsonl(tr: CanonicalTrace) -> Utf8String {
 }
 
 /// Decodes one ASCII hex nibble (`0..=15`) or returns `-1` if invalid.
-hex_nibble(b: int) -> int = if b >= ASCII_ZERO && b <= ASCII_NINE { b - ASCII_ZERO } else if b
-  >= ASCII_LOWER_A
-  && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + HEX_ALPHA_OFFSET } else if b >= ASCII_UPPER_A
-  && b <= ASCII_UPPER_F { b - ASCII_UPPER_A + HEX_ALPHA_OFFSET } else { -1 };
+hex_nibble(b: int) -> int = if b >= K[#asciiZero] && b <= K[#asciiNine] { b - K[#asciiZero] } else if b
+  >= K[#asciiLowerA]
+  && b <= K[#asciiLowerF] { b - K[#asciiLowerA] + K[#hexAlphaOffset] } else if b >= K[#asciiUpperA]
+  && b <= K[#asciiUpperF] { b - K[#asciiUpperA] + K[#hexAlphaOffset] } else { -1 };
 
 /// Decodes an even-length hex string [hex] into byte values (`0..=255`), or `#none` on error.
 hex_to_bytes(hex: Utf8String) -> [int] | #none {
@@ -188,7 +144,7 @@ hex_to_bytes(hex: Utf8String) -> [int] | #none {
       if hi < 0 || lo < 0 {
         ok' = false;
       } else {
-        out' = out.push(hi * HEX_SHIFT + lo);
+        out' = out.push(hi * K[#hexShift] + lo);
       };
     };
     if fin.ok { fin.out } else { #none }
@@ -203,7 +159,7 @@ local skip_ws(s: Utf8String, start: int) -> int {
     initial done = false;
     while !done && pos < n && step < n;
     b = s.byte_at(pos) else #outOfBounds -> 0;
-    if b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_CR || b == ASCII_LF {
+    if b == K[#asciiSpace] || b == K[#asciiTab] || b == K[#asciiCr] || b == K[#asciiLf] {
       pos' = pos + 1;
     } else {
       done' = true;
@@ -216,7 +172,7 @@ local skip_ws(s: Utf8String, start: int) -> int {
 local parse_json_str(s: Utf8String, start: int) -> StrParseOut {
   n = s.len();
   b0 = s.byte_at(start) else #outOfBounds -> 0;
-  if b0 != ASCII_QUOTE { StrParseOut(ok: false, text: "", next_idx: start) } else {
+  if b0 != K[#asciiQuote] { StrParseOut(ok: false, text: "", next_idx: start) } else {
     fin = loop step {
       initial .pos = start + 1;
       initial .acc = "";
@@ -224,20 +180,21 @@ local parse_json_str(s: Utf8String, start: int) -> StrParseOut {
       initial done = false;
       while !done && pos < n && step < n;
       b = s.byte_at(pos) else #outOfBounds -> 0;
-      if b == ASCII_QUOTE {
+      if b == K[#asciiQuote] {
         ok' = true;
         pos' = pos + 1;
         done' = true;
-      } else if b == ASCII_BACKSLASH {
+      } else if b == K[#asciiBackslash] {
         esc = s.byte_at(pos + 1) else #outOfBounds -> 0;
-        ch = if esc == ASCII_LOWER_N { "\n" } else if esc == ASCII_LOWER_R { "\r" } else if esc
-          == ASCII_LOWER_T { "\t" } else if esc == ASCII_QUOTE { "\"" } else if esc == ASCII_BACKSLASH {
-          "\\"
-        } else { from_codepoint(if esc >= 0 && esc <= ASCII_MAX { esc } else { ASCII_SPACE }) };
+        ch = if esc == K[#asciiLowerN] { "\n" } else if esc == K[#asciiLowerR] { "\r" } else if esc
+          == K[#asciiLowerT] { "\t" } else if esc == K[#asciiQuote] { "\"" } else if esc
+          == K[#asciiBackslash] { "\\" } else {
+          from_codepoint(if esc >= 0 && esc <= K[#asciiMax] { esc } else { K[#asciiSpace] })
+        };
         acc' = acc ++ ch;
         pos' = pos + 2;
       } else {
-        c = if b >= 0 && b <= ASCII_MAX { b } else { ASCII_SPACE };
+        c = if b >= 0 && b <= K[#asciiMax] { b } else { K[#asciiSpace] };
         acc' = acc ++ from_codepoint(c);
         pos' = pos + 1;
       };
@@ -255,15 +212,15 @@ local parse_json_bare(s: Utf8String, start: int) -> StrParseOut {
     initial done = false;
     while !done && pos < n && step < n;
     b = s.byte_at(pos) else #outOfBounds -> 0;
-    if b == ASCII_COMMA
-      || b == ASCII_RBRACE
-      || b == ASCII_SPACE
-      || b == ASCII_TAB
-      || b == ASCII_CR
-      || b == ASCII_LF {
+    if b == K[#asciiComma]
+      || b == K[#asciiRbrace]
+      || b == K[#asciiSpace]
+      || b == K[#asciiTab]
+      || b == K[#asciiCr]
+      || b == K[#asciiLf] {
       done' = true;
     } else {
-      c = if b >= 0 && b <= ASCII_MAX { b } else { ASCII_SPACE };
+      c = if b >= 0 && b <= K[#asciiMax] { b } else { K[#asciiSpace] };
       acc' = acc ++ from_codepoint(c);
       pos' = pos + 1;
     };
@@ -275,7 +232,7 @@ local parse_json_bare(s: Utf8String, start: int) -> StrParseOut {
 parse_flat_json_obj(line: Utf8String) -> FlatJsonResult {
   p0 = skip_ws(line, 0);
   b0 = line.byte_at(p0) else #outOfBounds -> 0;
-  if b0 != ASCII_LBRACE { FlatJsonResult(ok: false, fields: [], error: "expected opening '{'") } else {
+  if b0 != K[#asciiLbrace] { FlatJsonResult(ok: false, fields: [], error: "expected opening '{'") } else {
     n = line.len();
     fin = loop step {
       initial .pos = skip_ws(line, p0 + 1);
@@ -285,7 +242,7 @@ parse_flat_json_obj(line: Utf8String) -> FlatJsonResult {
       initial done = false;
       while !done && ok && pos < n && step < n;
       cur = line.byte_at(pos) else #outOfBounds -> 0;
-      if cur == ASCII_RBRACE {
+      if cur == K[#asciiRbrace] {
         done' = true;
       } else {
         ks = parse_json_str(line, pos);
@@ -295,13 +252,13 @@ parse_flat_json_obj(line: Utf8String) -> FlatJsonResult {
         } else {
           pc = skip_ws(line, ks.next_idx);
           bc = line.byte_at(pc) else #outOfBounds -> 0;
-          if bc != ASCII_COLON {
+          if bc != K[#asciiColon] {
             ok' = false;
             err' = "expected ':' after key";
           } else {
             pv = skip_ws(line, pc + 1);
             bv = line.byte_at(pv) else #outOfBounds -> 0;
-            vs = if bv == ASCII_QUOTE { parse_json_str(line, pv) } else { parse_json_bare(line, pv) };
+            vs = if bv == K[#asciiQuote] { parse_json_str(line, pv) } else { parse_json_bare(line, pv) };
             if !vs.ok {
               ok' = false;
               err' = "invalid JSON value";
@@ -309,9 +266,9 @@ parse_flat_json_obj(line: Utf8String) -> FlatJsonResult {
               fields' = fields.push(JsonKv(key: ks.text, val: vs.text));
               pn = skip_ws(line, vs.next_idx);
               bn = line.byte_at(pn) else #outOfBounds -> 0;
-              if bn == ASCII_COMMA {
+              if bn == K[#asciiComma] {
                 pos' = skip_ws(line, pn + 1);
-              } else if bn == ASCII_RBRACE {
+              } else if bn == K[#asciiRbrace] {
                 pos' = pn;
                 done' = true;
               } else {
@@ -342,7 +299,7 @@ parse_dec_int(s: Utf8String) -> int | #none {
   n = s.len();
   if n == 0 { #none } else {
     first = s.byte_at(0) else #outOfBounds -> 0;
-    neg = first == ASCII_MINUS;
+    neg = first == K[#asciiMinus];
     start = if neg { 1 } else { 0 };
     if start >= n { #none } else {
       fin = loop i {
@@ -351,8 +308,8 @@ parse_dec_int(s: Utf8String) -> int | #none {
         initial .ok = true;
         while ok && pos < n && i < n;
         b = s.byte_at(pos) else #outOfBounds -> 0;
-        if b >= ASCII_ZERO && b <= ASCII_NINE {
-          acc' = acc * DEC_BASE + (b - ASCII_ZERO);
+        if b >= K[#asciiZero] && b <= K[#asciiNine] {
+          acc' = acc * K[#decBase] + (b - K[#asciiZero]);
           pos' = pos + 1;
         } else {
           ok' = false;

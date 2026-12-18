@@ -11,11 +11,8 @@ local TRACE_DOMAIN_TAG = "zedc.trace.v1";
 /// Module constant/helper `REPLAY_CHECK_SCHEMA`.
 local REPLAY_CHECK_SCHEMA = "zedc.replay_check.v1";
 
-/// Module constant/helper `NO_EVENT_SEQ`.
-local NO_EVENT_SEQ = -1;
-
-/// Module constant/helper `ZERO_LIVE_OBJECTS`.
-local ZERO_LIVE_OBJECTS = 0;
+/// File-local numeric constants.
+local K = { #noEventSeq -> -1, #zeroLiveObjects -> 0 };
 
 /// One recorded port event inside a canonical JSONL trace.
 ///
@@ -169,7 +166,7 @@ compare_trace_events(
     divs.push(
       TraceDivergence(
         kind: "event_count",
-        seq: NO_EVENT_SEQ,
+        seq: K[#noEventSeq],
         expected: diag_int_dec(expected.len),
         actual: diag_int_dec(actual.len),
       ),
@@ -216,24 +213,24 @@ compare_trace_events(
 /// Structured [TraceCheckReport] recording all divergences and match status.
 replay_check_trace(expected: CanonicalTrace, actual: CanonicalTrace) -> TraceCheckReport {
   d0: [TraceDivergence] = [];
-  d1 = check_field_eq(d0, "return_value", NO_EVENT_SEQ, expected.return_canonical, actual.return_canonical);
-  d2 = check_field_eq(d1, "stdout", NO_EVENT_SEQ, expected.stdout_text, actual.stdout_text);
-  d3 = check_field_eq(d2, "stderr", NO_EVENT_SEQ, expected.stderr_text, actual.stderr_text);
-  d4 = if actual.live_objects != ZERO_LIVE_OBJECTS {
+  d1 = check_field_eq(d0, "return_value", K[#noEventSeq], expected.return_canonical, actual.return_canonical);
+  d2 = check_field_eq(d1, "stdout", K[#noEventSeq], expected.stdout_text, actual.stdout_text);
+  d3 = check_field_eq(d2, "stderr", K[#noEventSeq], expected.stderr_text, actual.stderr_text);
+  d4 = if actual.live_objects != K[#zeroLiveObjects] {
     d3.push(
       TraceDivergence(
         kind: "live_objects",
-        seq: NO_EVENT_SEQ,
-        expected: diag_int_dec(ZERO_LIVE_OBJECTS),
+        seq: K[#noEventSeq],
+        expected: diag_int_dec(K[#zeroLiveObjects]),
         actual: diag_int_dec(actual.live_objects),
       ),
     )
   } else { d3 };
-  d5 = check_field_eq(d4, "merkle_root", NO_EVENT_SEQ, expected.merkle_root, actual.merkle_root);
-  d6 = check_field_eq(d5, "chain_tip", NO_EVENT_SEQ, expected.chain_tip, actual.chain_tip);
+  d5 = check_field_eq(d4, "merkle_root", K[#noEventSeq], expected.merkle_root, actual.merkle_root);
+  d6 = check_field_eq(d5, "chain_tip", K[#noEventSeq], expected.chain_tip, actual.chain_tip);
   divs = compare_trace_events(expected.events, actual.events, d6);
   verified = if expected.events.len < actual.events.len { expected.events.len } else { actual.events.len };
-  matched = divs.len == ZERO_LIVE_OBJECTS && actual.live_objects == ZERO_LIVE_OBJECTS;
+  matched = divs.len == K[#zeroLiveObjects] && actual.live_objects == K[#zeroLiveObjects];
   TraceCheckReport(
     matched:,
     events_verified: verified,

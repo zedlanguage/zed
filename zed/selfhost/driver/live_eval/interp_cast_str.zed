@@ -310,20 +310,14 @@ local eval_str_lower(args: [LiveVal], remaining_mem: int) -> #ok(LiveVal) | #err
   }
 }
 
-/// Named constant `ASCII_UPPER_A`.
-local ASCII_UPPER_A = 65;
-
-/// Named constant `ASCII_UPPER_Z`.
-local ASCII_UPPER_Z = 90;
-
-/// Named constant `ASCII_LOWER_A`.
-local ASCII_LOWER_A = 97;
-
-/// Named constant `ASCII_LOWER_Z`.
-local ASCII_LOWER_Z = 122;
-
-/// Named constant `ASCII_CASE_DELTA`.
-local ASCII_CASE_DELTA = 32;
+/// File-local numeric constants.
+local K = {
+  #asciiUpperA -> 65,
+  #asciiUpperZ -> 90,
+  #asciiLowerA -> 97,
+  #asciiLowerZ -> 122,
+  #asciiCaseDelta -> 32,
+};
 
 /// Converts ASCII lowercase letters to uppercase.
 local str_to_upper_ascii(s: Utf8String) -> Utf8String {
@@ -334,9 +328,11 @@ local str_to_upper_ascii(s: Utf8String) -> Utf8String {
     initial .acc = "";
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
-    if b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z {
-      up = b - ASCII_CASE_DELTA;
-      ch = if up >= ASCII_UPPER_A && up <= ASCII_UPPER_Z then from_codepoint(up) else "";
+    if b >= K[#asciiLowerA] && b <= K[#asciiLowerZ] {
+      up = b - K[#asciiCaseDelta];
+      ch = if up >= K[#asciiUpperA] && up <= K[#asciiUpperZ] && up >= 0 && up <= 127 then from_codepoint(
+        up,
+      ) else "";
       acc' = acc ++ bytes_slice_str(bs, start, i) ++ ch;
       start' = i + 1;
     };

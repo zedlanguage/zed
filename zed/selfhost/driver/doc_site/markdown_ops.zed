@@ -17,14 +17,8 @@ import driver.s1_core.text.{
   str_trim_start,
 };
 
-/// Minimum delimiter run for thematic breaks (`---`, `***`, `___`).
-local MIN_THEMATIC_RUN = 3;
-
-/// Maximum ATX heading level (`######`).
-local MAX_HEADING_LEVEL = 6;
-
-/// Maximum digits allowed in an ordered Markdown list marker.
-local MAX_OL_DIGITS = 9;
+/// File-local numeric constants.
+local K = { #minThematicRun -> 3, #maxHeadingLevel -> 6, #maxOlDigits -> 9 };
 
 /// ASCII byte constants for Markdown block scanning.
 local BLK_BYTE = {
@@ -211,13 +205,13 @@ is_thematic_break(trimmed: Utf8String) -> bool {
       };
     };
   };
-  st.ok && st.count >= MIN_THEMATIC_RUN
+  st.ok && st.count >= K[#minThematicRun]
 }
 
 /// Attempts to parse an ATX heading (`#`..`######`).
 try_atx_heading(trimmed: Utf8String) -> MdBlock | #none {
   level = count_leading_byte(trimmed, BLK_BYTE[#hash]);
-  if level < 1 || level > MAX_HEADING_LEVEL { #none } else {
+  if level < 1 || level > K[#maxHeadingLevel] { #none } else {
     rest = str_slice_byte(trimmed, level, trimmed.byte_len);
     rb = rest.bytes();
     b0 = rb[0] else #outOfBounds -> 0;
@@ -371,7 +365,7 @@ detect_list_marker(line: Utf8String) -> ListMarker | #none {
       d' = d + 1;
     }.d;
     if digits > 0
-      && digits <= MAX_OL_DIGITS
+      && digits <= K[#maxOlDigits]
       && digits + 1 < bs.len
       && ((bs[digits] else #outOfBounds -> 0) == BLK_BYTE[#dot]
         || (bs[digits] else #outOfBounds -> 0) == BLK_BYTE[#rparen])

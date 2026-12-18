@@ -79,11 +79,8 @@ local INTERP_ASCII = {
   #del -> 127,
 };
 
-/// Named constant `HEX_DIGIT_ZERO`.
-local HEX_DIGIT_ZERO = 48;
-
-/// Named constant `HEX_ALPHA_BASE`.
-local HEX_ALPHA_BASE = 87;
+/// File-local numeric constants.
+local K = { #hexDigitZero -> 48, #hexAlphaBase -> 87 };
 
 /// Formats lowercase hex without leading zeros for `\u{...}` escapes.
 local int_to_hex_lower_compact(n: int) -> Utf8String = if n <= 0 { "0" } else {
@@ -92,8 +89,8 @@ local int_to_hex_lower_compact(n: int) -> Utf8String = if n <= 0 { "0" } else {
     initial .acc = "";
     while rem > 0;
     d = bitAnd(rem, 15);
-    cp = if d >= 0 && d <= 9 then HEX_DIGIT_ZERO + d else if d >= 10 && d <= 15 then HEX_ALPHA_BASE
-      + d else HEX_DIGIT_ZERO;
+    cp = if d >= 0 && d <= 9 then K[#hexDigitZero] + d else if d >= 10 && d <= 15 then K[#hexAlphaBase]
+      + d else K[#hexDigitZero];
     acc' = from_codepoint(cp) ++ acc;
     rem' = shr(rem, 4);
   }.acc

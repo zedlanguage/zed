@@ -13,41 +13,21 @@ import resolve.scope_graph.{ScopeGraph, capture_conflict_as_str};
 import resolve.scope_graph_capture.{would_capture_rename};
 import syntax.ast.ids.{ExprId};
 
-/// Module constant/helper `ASCII_TAB`.
-local ASCII_TAB = 9;
-
-/// Module constant/helper `ASCII_LF`.
-local ASCII_LF = 10;
-
-/// Module constant/helper `ASCII_CR`.
-local ASCII_CR = 13;
-
-/// Module constant/helper `ASCII_SPACE`.
-local ASCII_SPACE = 32;
-
-/// Module constant/helper `ASCII_ZERO`.
-local ASCII_ZERO = 48;
-
-/// Module constant/helper `ASCII_NINE`.
-local ASCII_NINE = 57;
-
-/// Module constant/helper `ASCII_UPPER_A`.
-local ASCII_UPPER_A = 65;
-
-/// Module constant/helper `ASCII_UPPER_Z`.
-local ASCII_UPPER_Z = 90;
-
-/// Module constant/helper `ASCII_UNDERSCORE`.
-local ASCII_UNDERSCORE = 95;
-
-/// Module constant/helper `ASCII_LOWER_A`.
-local ASCII_LOWER_A = 97;
-
-/// Module constant/helper `ASCII_LOWER_Z`.
-local ASCII_LOWER_Z = 122;
-
-/// Module constant/helper `NO_POS`.
-local NO_POS = -1;
+/// File-local numeric constants.
+local K = {
+  #asciiTab -> 9,
+  #asciiLf -> 10,
+  #asciiCr -> 13,
+  #asciiSpace -> 32,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiUpperA -> 65,
+  #asciiUpperZ -> 90,
+  #asciiUnderscore -> 95,
+  #asciiLowerA -> 97,
+  #asciiLowerZ -> 122,
+  #noPos -> -1,
+};
 
 /// Byte range `(start, end)` of a leading identifier token.
 struct IdentByteSpan { start: int, end: int }
@@ -56,10 +36,10 @@ struct IdentByteSpan { start: int, end: int }
 struct LabeledFieldSite { span_start: int, span_end: int, field_name: Utf8String, is_shorthand: bool }
 
 /// Returns `true` iff ASCII byte [b] is valid inside a Zed identifier.
-local is_ident_char(b: int) -> bool = b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z
-  || b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
-  || b >= ASCII_ZERO && b <= ASCII_NINE
-  || b == ASCII_UNDERSCORE;
+local is_ident_char(b: int) -> bool = b >= K[#asciiLowerA] && b <= K[#asciiLowerZ]
+  || b >= K[#asciiUpperA] && b <= K[#asciiUpperZ]
+  || b >= K[#asciiZero] && b <= K[#asciiNine]
+  || b == K[#asciiUnderscore];
 
 /// Finds the leading identifier span inside `source[span_start..span_end]`, or `#none`.
 find_leading_ident_span(source: Utf8String, span_start: int, span_end: int) -> IdentByteSpan | #none {
@@ -71,7 +51,7 @@ find_leading_ident_span(source: Utf8String, span_start: int, span_end: int) -> I
     initial done = false;
     while !done && pos < hi && step < hi;
     b = source.byte_at(pos) else #outOfBounds -> 0;
-    if b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR {
+    if b == K[#asciiSpace] || b == K[#asciiTab] || b == K[#asciiLf] || b == K[#asciiCr] {
       pos' = pos + 1;
     } else {
       done' = true;
@@ -161,8 +141,8 @@ collect_member_rename_edits(
   st = loop i {
     initial .edits: [ByteEdit] = [];
     while i < expr_ids.len && i < expr_ends.len;
-    eid = expr_ids[i] else #outOfBounds -> NO_POS;
-    end_off = expr_ends[i] else #outOfBounds -> NO_POS;
+    eid = expr_ids[i] else #outOfBounds -> K[#noPos];
+    end_off = expr_ends[i] else #outOfBounds -> K[#noPos];
     if eid >= 0 && end_off >= old_len {
       ok = match member_res_table_get(table, eid) {
         #some(#memberStructField(_, _, fname, _, _)) -> fname.raw == target_member.raw,

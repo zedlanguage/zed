@@ -7,11 +7,8 @@ import diag.text_util.{diag_int_dec, json_quote_str};
 /// Module constant/helper `CURSOR_SCHEMA`.
 local CURSOR_SCHEMA = "zedc.cursor.v1";
 
-/// Module constant/helper `ROOT_PARENT`.
-local ROOT_PARENT = -1;
-
-/// Module constant/helper `ROOT_POS`.
-local ROOT_POS = 0;
+/// File-local numeric constants.
+local K = { #rootParent -> -1, #rootPos -> 0 };
 
 /// Visibility-tagged declaration entry projected into a public-only [AstCursor].
 struct AstDeclSlot { kind: Utf8String, name: Utf8String, summary: Utf8String, is_local: bool }
@@ -34,7 +31,7 @@ ast_cursor_from_slots(root_name: Utf8String, slots: [AstDeclSlot], include_priva
       #outOfBounds -> nodes,
       s -> if include_private || !s.is_local {
         nodes.push(
-          AstCursorNode(kind: s.kind, name: s.name, summary: s.summary, parent: ROOT_POS, children: []),
+          AstCursorNode(kind: s.kind, name: s.name, summary: s.summary, parent: K[#rootPos], children: []),
         )
       } else { nodes },
     };
@@ -51,14 +48,14 @@ ast_cursor_from_slots(root_name: Utf8String, slots: [AstDeclSlot], include_priva
     kind: "module",
     name: root_name,
     summary: "ast cursor",
-    parent: ROOT_PARENT,
+    parent: K[#rootParent],
     children: fin.ids,
   );
-  AstCursor(nodes: [root] ++ fin.nodes, pos: ROOT_POS)
+  AstCursor(nodes: [root] ++ fin.nodes, pos: K[#rootPos])
 }
 
 /// Resets [c] to the root module node.
-ast_cursor_root(c: AstCursor) -> AstCursor = AstCursor(nodes: c.nodes, pos: ROOT_POS);
+ast_cursor_root(c: AstCursor) -> AstCursor = AstCursor(nodes: c.nodes, pos: K[#rootPos]);
 
 /// Moves [c] to its [child_idx]-th visible child, or `#none` if out of bounds.
 ast_cursor_child(c: AstCursor, child_idx: int) -> AstCursor | #none = match c.nodes[c.pos] {
@@ -75,9 +72,9 @@ ast_cursor_parent(c: AstCursor) -> AstCursor | #none = match c.nodes[c.pos] {
 /// Finds the position of [target] inside [ids], or `-1` if absent.
 local index_of_id(ids: [int], target: int) -> int {
   fin = loop i {
-    initial .found = ROOT_PARENT;
+    initial .found = K[#rootParent];
     while found < 0 && i < ids.len;
-    v = ids[i] else #outOfBounds -> ROOT_PARENT;
+    v = ids[i] else #outOfBounds -> K[#rootParent];
     if v == target {
       found' = i;
     };
@@ -120,7 +117,7 @@ ast_cursor_prev_sibling(c: AstCursor) -> AstCursor | #none = match c.nodes[c.pos
 /// Finds the first visible node in [c] with exact [name] and focuses it, or `#none`.
 ast_cursor_find_by_name(c: AstCursor, name: Utf8String) -> AstCursor | #none {
   fin = loop i {
-    initial .found = ROOT_PARENT;
+    initial .found = K[#rootParent];
     while found < 0 && i < c.nodes.len;
     found' = match c.nodes[i] { #outOfBounds -> found, n -> if n.name == name { i } else { found } };
   };

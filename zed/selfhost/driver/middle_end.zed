@@ -15,6 +15,7 @@ import driver.middle_end.reuse_fuse_pass as rf_pass;
 import driver.middle_end.runner as runner;
 import driver.middle_end.strategy_driver as strat;
 import driver.middle_end.stream_fuse_pass as sf_pass;
+import driver.middle_end.ump8_carrier_codec_pass as ump8_pass;
 import driver.middle_end.vector_par_helpers as vp_helpers;
 import driver.middle_end.vector_par_pass as vp_pass;
 import driver.remarks.{RemarkFilter};
@@ -27,6 +28,7 @@ import verify.egraph_verify.types.{EGraphCert};
 import verify.grade.{Grade};
 import verify.trace_order_types.{TraceOrderCert};
 import zir.ir.{ZirModule};
+import zir.rc_model.{ModuleRcPlan};
 
 /// Re-exported optimization level of the driver middle end (`zed_driver::MiddleEndLevel`).
 type MiddleEndLevel = me_guard.MiddleEndLevel;
@@ -69,6 +71,15 @@ type MiddleEndOutput = runner.MiddleEndOutput;
 
 /// Re-exported combined output of [run_middle_end_and_ddg].
 type MiddleEndDdgOutput = runner.MiddleEndDdgOutput;
+
+/// Re-exported UMP-8 Stage-1 `opt.stream_bridge` summary counters.
+type StreamBridgeSummary = ump8_pass.StreamBridgeSummary;
+
+/// Re-exported UMP-8 candidate bundle for injectable certification tests.
+type Ump8PassCandidate = ump8_pass.Ump8PassCandidate;
+
+/// Re-exported UMP-8 pass output bundle.
+type Ump8PassOutput = ump8_pass.Ump8PassOutput;
 
 /// Compilation configuration mirroring `zed_driver::CompileConfig`.
 ///
@@ -302,6 +313,29 @@ run_stream_fuse_pass(m: ZirModule) -> #ok((ZirModule, sf_pass.StreamFusePassRepo
 /// `#ok(ReuseFuseOutcome)` or `#err(DriverError)`.
 run_reuse_fuse_pass(m: ZirModule, interner: StringInterner) -> #ok(rf_pass.ReuseFuseOutcome)
   | #err(DriverError) = rf_pass.run_reuse_fuse_pass(m, interner);
+
+/// Returns `true` iff the Release-only UMP-8 pass is permitted to run for [level], [allow_rec_transform], and
+/// [cryptosafe_count].
+ump8_pass_can_run(
+  level: MiddleEndLevel,
+  allow_rec_transform: bool,
+  cryptosafe_count: int,
+) -> bool = ump8_pass.ump8_pass_can_run(level, allow_rec_transform, cryptosafe_count);
+
+/// Runs the Release-only UMP-8 multi-carrier deforestation + streaming codec fusion pass directly over [opt].
+run_ump8_carrier_codec_pass(
+  opt: ZirModule,
+  rc: ModuleRcPlan,
+  interner: StringInterner,
+  level: MiddleEndLevel,
+  allow_rec_transform: bool,
+) -> #ok(Ump8PassOutput) | #err(DriverError) = ump8_pass.run_ump8_carrier_codec_pass(
+  opt,
+  rc,
+  interner,
+  level,
+  allow_rec_transform,
+);
 
 /// Returns the minimum parallel fork work-quantum threshold in microseconds (`30`).
 middle_end_min_tau_fork_us() -> int = vp_helpers.min_tau_fork_us();

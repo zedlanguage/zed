@@ -26,14 +26,8 @@ import zir.ir_ids.{ValueId};
 import zir.ir_ops.{IdSpan};
 import zir.theta.{theta_retention_frames, theta_step_count_min_steps};
 
-/// Default e-graph saturation iteration and node-budget encoding for strategy digesting.
-local EGRAPH_SAT_ITERS = 5;
-
-/// Default e-graph node budget encoding for strategy digesting.
-local EGRAPH_NODE_BUDGET = 64;
-
-/// Total number of strategy dependency buckets scanned during validation.
-local STRATEGY_BUCKET_COUNT = 24;
+/// File-local numeric constants.
+local K = { #egraphSatIters -> 5, #egraphNodeBudget -> 64, #strategyBucketCount -> 24 };
 
 /// Returns `1 << shift` when `shift >= 0`, else `0`.
 local bit_mask(shift: int) -> int = if shift >= 0 then shl(1, shift) else 0;
@@ -99,14 +93,14 @@ validate_opt_strategy_plan(mode: OptStrategyMode, stages: [OptStageId]) -> #ok(D
           #osmR7EGraphSpeed -> st.h
             .write_u64(2)
             .write_u8(2)
-            .write_u8(EGRAPH_SAT_ITERS)
-            .write_u32(EGRAPH_NODE_BUDGET)
+            .write_u8(K[#egraphSatIters])
+            .write_u32(K[#egraphNodeBudget])
             .write_bool(true),
           #osmR9PureZedBackend -> st.h
             .write_u64(2)
             .write_u8(2)
-            .write_u8(EGRAPH_SAT_ITERS)
-            .write_u32(EGRAPH_NODE_BUDGET)
+            .write_u8(K[#egraphSatIters])
+            .write_u32(K[#egraphNodeBudget])
             .write_bool(true),
           _ -> st.h.write_u64(1).write_u8(2),
         };
@@ -229,7 +223,7 @@ count_validated_stage_unlocks(stages: [OptStageId], cryptosafe: bool) -> #ok(int
   if st.err { #err(strat_err("non-cryptosafe proof unlock in @cryptosafe plan")) } else {
     cnt = loop b {
       initial .c = 0;
-      while b < STRATEGY_BUCKET_COUNT;
+      while b < K[#strategyBucketCount];
       if bitAnd(st.mask, shl(1, b)) != 0 {
         c' = c + 1;
       };

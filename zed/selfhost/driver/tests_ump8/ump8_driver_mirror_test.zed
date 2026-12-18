@@ -1,0 +1,275 @@
+//! Pure-Zed parity and fail-closed unit tests for `driver.middle_end.ump8_carrier_codec_pass`.
+//!
+//! Exercises Release-vs-Off/Debug gating, `@fuel` and `@cryptosafe` bypass, Stage-1 `opt.stream_bridge`
+//! elision vs. fallback accounting, and fail-closed certification rejection on missing, tampered, or
+//! non-`#proved` `CarrierCodecFusionCert` bundles.
+
+import driver.middle_end.ump8_carrier_codec_pass.{
+  Ump8PassCandidate,
+  evaluate_stream_bridge_chains,
+  run_ump8_carrier_codec_pass,
+  run_ump8_carrier_codec_pass_with,
+  stream_bridge_summary_empty,
+  ump8_pass_can_run,
+};
+
+import hash.digest.{digest_from_bytes};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import opt.carrier_fuse_guards.{CarrierFuseResult, carrier_fuse_empty_stats};
+import opt.codec_fuse.{CarrierCodecOptResult};
+import opt.codec_fuse_types.{CodecFuseResult, codec_fuse_empty_stats};
+import opt.stream_bridge.{StreamBridgeChain, stream_bridge_ctx_default};
+import span.types.{BytePos, FileId, Span, span_new};
+import verify.carrier_codec_cert.{FusionStageWitness, build_carrier_codec_cert};
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_record_cryptosafe,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_typed,
+};
+
+import zir.builder_emit.{builder_emit_const};
+import zir.error.{ZirError};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.rc_insert.{plan_module_rc};
+
+/// File-local numeric constants.
+local K = { #invalidIdx -> -1, #sampleVal -> 7, #rangeEnd -> 16, #passChecksum -> 42 };
+
+/// Shared dummy span for synthetic ZIR fixtures.
+local dummy_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+
+/// Unwraps a fallible `builder_begin_function` call.
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, K[#invalidIdx], K[#invalidIdx], []), (b1, f, r, ps) -> (b1, f, r, ps) };
+
+/// Unwraps a fallible single-output builder call.
+local unwrap_v(res: (ModuleBuilder, NodeId, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  ValueId,
+) = match res { #err(_) -> (fb, K[#invalidIdx], K[#invalidIdx]), (b1, nid, v) -> (b1, nid, v) };
+
+/// Builds a valid minimal 1-function ZIR module (optionally marked `@cryptosafe`) returning a pair of
+/// constant node IDs for certificate stage witnesses.
+local build_valid_mod(mark_crypto: bool) -> (
+  ZirModule,
+  StringInterner,
+  FuncId,
+  RegionId,
+  NodeId,
+  NodeId,
+  ValueId,
+) {
+  sp = dummy_span();
+  (it0, s_main) = interner_intern(interner_new(), "ump8_main");
+  f_int = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, f_main, r_main, ps) = unwrap_fn(
+    builder_begin_function(b0, s_main, [param_spec_typed(#none, #int)], true, sp),
+    b0,
+  );
+  p0 = ps[0] else #outOfBounds -> K[#invalidIdx];
+  (b2, n0, _) = unwrap_v(builder_emit_const(b1, r_main, #int(K[#sampleVal]), f_int, sp), b1);
+  (b3, n1, v1) = unwrap_v(builder_emit_const(b2, r_main, #int(K[#sampleVal] + 1), f_int, sp), b2);
+  b4 = match builder_set_region_results(b3, r_main, [v1]) { #err(_) -> b3, ok -> ok };
+  b5 = if mark_crypto { builder_record_cryptosafe(b4, f_main) } else { b4 };
+  (builder_finish(builder_set_entry(b5, f_main)), it0, f_main, r_main, n0, n1, p0)
+}
+
+/// Builds a sample elidable or escaping `StreamBridgeChain` for Stage-1 bridge tests.
+local make_bridge_chain(escapes: bool) -> StreamBridgeChain {
+  ctx = stream_bridge_ctx_default() with { escapes = escapes };
+  StreamBridgeChain(
+    source: #range(0, K[#rangeEnd], false),
+    stages: [#mapStage(#addConst(1), #pure)],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx:,
+  )
+}
+
+/// Verifies `ump8_pass_can_run` across `#meRelease`, `#meDebug`, `#meOff`, `@fuel`, and `@cryptosafe`.
+test_ump8_release_off_debug_fuel_crypto_gates() -> bool {
+  rel_ok = ump8_pass_can_run(#meRelease, true, 0);
+  off_skip = !ump8_pass_can_run(#meOff, true, 0);
+  dbg_skip = !ump8_pass_can_run(#meDebug, true, 0);
+  fuel_skip = !ump8_pass_can_run(#meRelease, false, 0);
+  crypto_skip = !ump8_pass_can_run(#meRelease, true, 1);
+  rel_ok && off_skip && dbg_skip && fuel_skip && crypto_skip
+}
+
+/// Verifies Stage-1 `evaluate_stream_bridge_chains` counts elided vs. fallback chains accurately.
+test_ump8_stream_bridge_stage1_elision() -> bool {
+  chains = [make_bridge_chain(false), make_bridge_chain(true), make_bridge_chain(false)];
+  summary = evaluate_stream_bridge_chains(chains);
+  summary.chains_analyzed == 3 && summary.chains_elided == 2 && summary.chains_fallback == 1
+}
+
+/// Verifies `run_ump8_carrier_codec_pass` respects `#meOff`, `#meDebug`, `@fuel`, `@cryptosafe`, and
+/// `#meRelease` without mutating unrelated modules.
+test_ump8_pass_gating_and_cryptosafe_bypass() -> bool {
+  (m, interner, _, _, _, _, _) = build_valid_mod(false);
+  (m_crypto, it_crypto, _, _, _, _, _) = build_valid_mod(true);
+  match plan_module_rc(m) {
+    #err(_) -> false,
+    #ok(rc) -> match plan_module_rc(m_crypto) {
+      #err(_) -> false,
+      #ok(rc_crypto) -> {
+        off_ok = match run_ump8_carrier_codec_pass(m, rc, interner, #meOff, true) {
+          #ok(out) -> !out.changed,
+          #err(_) -> false,
+        };
+        dbg_ok = match run_ump8_carrier_codec_pass(m, rc, interner, #meDebug, true) {
+          #ok(out) -> !out.changed,
+          #err(_) -> false,
+        };
+        fuel_ok = match run_ump8_carrier_codec_pass(m, rc, interner, #meRelease, false) {
+          #ok(out) -> !out.changed,
+          #err(_) -> false,
+        };
+        crypto_ok = match run_ump8_carrier_codec_pass(m_crypto, rc_crypto, it_crypto, #meRelease, true) {
+          #ok(out) -> !out.changed,
+          #err(_) -> false,
+        };
+        rel_ok = match run_ump8_carrier_codec_pass(m, rc, interner, #meRelease, true) {
+          #ok(out) -> !out.changed,
+          #err(_) -> false,
+        };
+        off_ok && dbg_ok && fuel_ok && crypto_ok && rel_ok
+      },
+    },
+  }
+}
+
+/// Builds a canonical 2-stage acyclic witness list for fail-closed certificate tests.
+local make_two_stage_witnesses(n0: NodeId, n1: NodeId, p0: ValueId) -> [FusionStageWitness] = [
+  FusionStageWitness(
+    stage_id: 0,
+    carrier: #array,
+    op_kind: #producer,
+    pre_node: n0,
+    in_edge: p0,
+    out_edge: p0,
+    next_stage: 1,
+    may_fail: false,
+    error_atoms: [],
+    fuel_cost: 0,
+  ),
+  FusionStageWitness(
+    stage_id: 1,
+    carrier: #array,
+    op_kind: #foldConsumer,
+    pre_node: n1,
+    in_edge: p0,
+    out_edge: p0,
+    next_stage: K[#invalidIdx],
+    may_fail: false,
+    error_atoms: [],
+    fuel_cost: 0,
+  ),
+];
+
+/// Verifies fail-closed rejection on missing, tampered, and non-`#proved` `CarrierCodecFusionCert`, and
+/// acceptance on a valid `#proved` certificate.
+test_ump8_fail_closed_cert_tamper_and_grade() -> bool {
+  (m, interner, f_id, r_id, n0, n1, p0) = build_valid_mod(false);
+  match plan_module_rc(m) {
+    #err(_) -> false,
+    #ok(rc) -> {
+      changed_opt = CarrierCodecOptResult(
+        module: m,
+        carrier: CarrierFuseResult(
+          module: m,
+          stats: carrier_fuse_empty_stats() with { loops_fused = 1 },
+          changed: true,
+          last_reject: #none,
+        ),
+        codec: CodecFuseResult(
+          module: m,
+          stats: codec_fuse_empty_stats(),
+          changed: false,
+          last_reject: #none,
+        ),
+      );
+      missing_rejected = {
+        cand = Ump8PassCandidate(
+          opt_res: changed_opt,
+          bridge: stream_bridge_summary_empty(),
+          cert: #none,
+          cert_grade: #proved,
+          require_cert: true,
+        );
+        match run_ump8_carrier_codec_pass_with(m, rc, interner, #meRelease, true, cand) {
+          #err(_) -> true,
+          #ok(_) -> false,
+        }
+      };
+      stages = make_two_stage_witnesses(n0, n1, p0);
+      match build_carrier_codec_cert(m, m, interner, f_id, r_id, stages, [], [], 0, 0) {
+        #err(_) -> false,
+        #ok(valid_cert) -> {
+          tamper_cert = valid_cert with { cert_digest = digest_from_bytes([0, 0, 0, 0]) };
+          tamper_rejected = {
+            cand = Ump8PassCandidate(
+              opt_res: changed_opt,
+              bridge: stream_bridge_summary_empty(),
+              cert: #some(tamper_cert),
+              cert_grade: #proved,
+              require_cert: true,
+            );
+            match run_ump8_carrier_codec_pass_with(m, rc, interner, #meRelease, true, cand) {
+              #err(_) -> true,
+              #ok(_) -> false,
+            }
+          };
+          non_proved_rejected = {
+            cand = Ump8PassCandidate(
+              opt_res: changed_opt,
+              bridge: stream_bridge_summary_empty(),
+              cert: #some(valid_cert),
+              cert_grade: #assumed,
+              require_cert: true,
+            );
+            match run_ump8_carrier_codec_pass_with(m, rc, interner, #meRelease, true, cand) {
+              #err(_) -> true,
+              #ok(_) -> false,
+            }
+          };
+          valid_accepted = {
+            cand = Ump8PassCandidate(
+              opt_res: changed_opt,
+              bridge: stream_bridge_summary_empty(),
+              cert: #some(valid_cert),
+              cert_grade: #proved,
+              require_cert: true,
+            );
+            match run_ump8_carrier_codec_pass_with(m, rc, interner, #meRelease, true, cand) {
+              #ok(out) -> out.changed && match out.cert_digest { #some(_) -> true, #none -> false },
+              #err(_) -> false,
+            }
+          };
+          missing_rejected && tamper_rejected && non_proved_rejected && valid_accepted
+        },
+      }
+    },
+  }
+}
+
+/// Entry point for 4-way differential parity (`--interp == --opt off == --opt release == AOT ELF`).
+main() -> int {
+  ok = test_ump8_release_off_debug_fuel_crypto_gates()
+    && test_ump8_stream_bridge_stage1_elision()
+    && test_ump8_pass_gating_and_cryptosafe_bypass()
+    && test_ump8_fail_closed_cert_tamper_and_grade();
+  if ok then K[#passChecksum] else 0
+}

@@ -4,44 +4,22 @@
 
 import diag.text_util.{diag_int_dec};
 
-/// Module constant/helper `I8_MIN`.
-local I8_MIN = -128;
-
-/// Module constant/helper `I8_MAX`.
-local I8_MAX = 127;
-
-/// Module constant/helper `U8_MAX`.
-local U8_MAX = 255;
-
-/// Module constant/helper `I16_MIN`.
-local I16_MIN = -32768;
-
-/// Module constant/helper `I16_MAX`.
-local I16_MAX = 32767;
-
-/// Module constant/helper `U16_MAX`.
-local U16_MAX = 65535;
-
-/// Module constant/helper `I32_MIN`.
-local I32_MIN = -2147483648;
-
-/// Module constant/helper `I32_MAX`.
-local I32_MAX = 2147483647;
-
-/// Module constant/helper `U32_MAX`.
-local U32_MAX = 4294967295;
-
-/// Module constant/helper `BYTES_1`.
-local BYTES_1 = 1;
-
-/// Module constant/helper `BYTES_2`.
-local BYTES_2 = 2;
-
-/// Module constant/helper `BYTES_4`.
-local BYTES_4 = 4;
-
-/// Module constant/helper `BYTES_8`.
-local BYTES_8 = 8;
+/// File-local numeric constants.
+local K = {
+  #i8Min -> -128,
+  #i8Max -> 127,
+  #u8Max -> 255,
+  #i16Min -> -32768,
+  #i16Max -> 32767,
+  #u16Max -> 65535,
+  #i32Min -> -2147483648,
+  #i32Max -> 2147483647,
+  #u32Max -> 4294967295,
+  #bytes1 -> 1,
+  #bytes2 -> 2,
+  #bytes4 -> 4,
+  #bytes8 -> 8,
+};
 
 /// Compatibility classification verdict (`#compatible` or `#breaking`).
 type CompatClass = #compatible | #breaking;
@@ -96,21 +74,21 @@ type CompatType = #any
 fixed_int_bounds(name: Utf8String) -> CompatIntRange | #none = if name == "int" {
   CompatIntRange(has_lo: false, lo: 0, has_hi: false, hi: 0, c_bytes: 0)
 } else if name == "i8" {
-  CompatIntRange(has_lo: true, lo: I8_MIN, has_hi: true, hi: I8_MAX, c_bytes: BYTES_1)
+  CompatIntRange(has_lo: true, lo: K[#i8Min], has_hi: true, hi: K[#i8Max], c_bytes: K[#bytes1])
 } else if name == "u8" {
-  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: U8_MAX, c_bytes: BYTES_1)
+  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: K[#u8Max], c_bytes: K[#bytes1])
 } else if name == "i16" {
-  CompatIntRange(has_lo: true, lo: I16_MIN, has_hi: true, hi: I16_MAX, c_bytes: BYTES_2)
+  CompatIntRange(has_lo: true, lo: K[#i16Min], has_hi: true, hi: K[#i16Max], c_bytes: K[#bytes2])
 } else if name == "u16" {
-  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: U16_MAX, c_bytes: BYTES_2)
+  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: K[#u16Max], c_bytes: K[#bytes2])
 } else if name == "i32" || name == "Fd" {
-  CompatIntRange(has_lo: true, lo: I32_MIN, has_hi: true, hi: I32_MAX, c_bytes: BYTES_4)
+  CompatIntRange(has_lo: true, lo: K[#i32Min], has_hi: true, hi: K[#i32Max], c_bytes: K[#bytes4])
 } else if name == "u32" {
-  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: U32_MAX, c_bytes: BYTES_4)
+  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: K[#u32Max], c_bytes: K[#bytes4])
 } else if name == "i64" || name == "isize" {
-  CompatIntRange(has_lo: false, lo: 0, has_hi: false, hi: 0, c_bytes: BYTES_8)
+  CompatIntRange(has_lo: false, lo: 0, has_hi: false, hi: 0, c_bytes: K[#bytes8])
 } else if name == "u64" || name == "usize" {
-  CompatIntRange(has_lo: true, lo: 0, has_hi: false, hi: 0, c_bytes: BYTES_8)
+  CompatIntRange(has_lo: true, lo: 0, has_hi: false, hi: 0, c_bytes: K[#bytes8])
 } else { #none };
 
 /// Returns `true` iff [sub] is a sub-interval of [sup] (`sub <: sup`).
@@ -160,9 +138,9 @@ local compat_union_display(arms: [CompatType]) -> Utf8String {
 
 /// Returns the C ABI `(size, align)` of primitive scalar [CompatType] values, or `#none`.
 compat_type_c_abi_layout(t: CompatType) -> CompatAbiLayout | #none = match t {
-  #bool -> CompatAbiLayout(size: BYTES_1, align: BYTES_1),
-  #f32 -> CompatAbiLayout(size: BYTES_4, align: BYTES_4),
-  #f64 -> CompatAbiLayout(size: BYTES_8, align: BYTES_8),
+  #bool -> CompatAbiLayout(size: K[#bytes1], align: K[#bytes1]),
+  #f32 -> CompatAbiLayout(size: K[#bytes4], align: K[#bytes4]),
+  #f64 -> CompatAbiLayout(size: K[#bytes8], align: K[#bytes8]),
   #intRange(r) -> if r.c_bytes > 0 { CompatAbiLayout(size: r.c_bytes, align: r.c_bytes) } else { #none },
   _ -> #none,
 };

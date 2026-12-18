@@ -42,20 +42,14 @@ local IEEE_BITS = {
   #f64_to_f32_sticky_mask -> 268435455,
 };
 
-/// Binary32 minimum normal exponent (`-126`).
-local F32_EXP_MIN = -126;
-
-/// Binary32 minimum subnormal exponent (`-150`).
-local F32_SUBNORM_MIN = -150;
-
-/// Binary64-to-binary32 subnormal right-shift base (`-97`).
-local F32_SUBNORM_SHIFT_BASE = -97;
-
-/// Series iteration bounds and mathematical constants for `ln` / `exp` approximations.
-local LN_SERIES_TERMS = 14;
-
-/// Taylor series iteration bound for `exp(r)`.
-local EXP_SERIES_TERMS = 20;
+/// File-local numeric constants.
+local K = {
+  #f32ExpMin -> -126,
+  #f32SubnormMin -> -150,
+  #f32SubnormShiftBase -> -97,
+  #lnSeriesTerms -> 14,
+  #expSeriesTerms -> 20,
+};
 
 /// Natural logarithm of 2 (`ln(2)`).
 local LN_2 = 0.6931471805599453;
@@ -142,7 +136,7 @@ local f64_round_to_f32_bits(x: f64) -> int {
     if frac != 0 then CANON_F32_NAN_BITS else bitOr(sign, F32_POS_INF_BITS)
   } else if exp == 0 && frac == 0 { sign } else {
     unb = exp - IEEE_BITS[#f64_exp_bias];
-    if unb > IEEE_BITS[#f32_exp_max] { bitOr(sign, F32_POS_INF_BITS) } else if unb >= F32_EXP_MIN {
+    if unb > IEEE_BITS[#f32_exp_max] { bitOr(sign, F32_POS_INF_BITS) } else if unb >= K[#f32ExpMin] {
       q0 = shr(frac, IEEE_BITS[#f64_to_f32_q_shift]);
       guard = bitAnd(shr(frac, IEEE_BITS[#f64_to_f32_g_shift]), 1) != 0;
       sticky = bitAnd(frac, IEEE_BITS[#f64_to_f32_sticky_mask]) != 0;
@@ -155,9 +149,10 @@ local f64_round_to_f32_bits(x: f64) -> int {
           shl(e1, IEEE_BITS[#f32_exp_shift]),
         )
       } else { bitOr(sign, bitOr(shl(unb + IEEE_BITS[#f32_exp_bias], IEEE_BITS[#f32_exp_shift]), q1)) }
-    } else if unb >= F32_SUBNORM_MIN {
+    } else if unb >= K[#f32SubnormMin] {
       sig = bitOr(shl(1, IEEE_BITS[#f64_exp_shift]), frac);
-      sh = F32_SUBNORM_SHIFT_BASE - unb;
+      sh_raw = K[#f32SubnormShiftBase] - unb;
+      sh = if sh_raw >= 1 then sh_raw else 1;
       q0 = shr(sig, sh);
       guard = bitAnd(shr(sig, sh - 1), 1) != 0;
       sticky = bitAnd(sig, shl(1, sh - 1) - 1) != 0;
@@ -238,7 +233,7 @@ local f64_ln_pos(a: f64) -> f64 {
   series = loop k {
     initial .acc = 0.0;
     initial term = t;
-    while k < LN_SERIES_TERMS;
+    while k < K[#lnSeriesTerms];
     denom = int_to_f64_round(int_from_zed(2 * k + 1));
     acc' = acc + term / denom;
     term' = term * t2;
@@ -255,7 +250,7 @@ local f64_exp_finite(y: f64) -> f64 {
     poly = loop n {
       initial .acc = 1.0;
       initial term = 1.0;
-      while n < EXP_SERIES_TERMS;
+      while n < K[#expSeriesTerms];
       d = int_to_f64_round(int_from_zed(n + 1));
       nxt = term * r / d;
       acc' = acc + nxt;

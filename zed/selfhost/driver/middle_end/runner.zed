@@ -13,6 +13,7 @@ import driver.middle_end.reactive_port_types.{port_retention_profile_balanced};
 import driver.middle_end.reuse_fuse_pass as rf_pass;
 import driver.middle_end.strategy_driver as strat;
 import driver.middle_end.stream_fuse_pass as sf_pass;
+import driver.middle_end.ump8_carrier_codec_pass as ump8_pass;
 import driver.middle_end.vector_par_pass as vp_pass;
 import driver.middle_end.cross_fn_fuse_pass.{can_run_cross_fn_fuse_pass};
 import driver.ml_pass.{run_ml_pushdown_planners};
@@ -156,6 +157,7 @@ local run_post_reuse_subpasses(
   opt2: ZirModule,
   rc2: ModuleRcPlan,
   interner: StringInterner,
+  allow_rec_transform: bool,
   needs_rc1: bool,
   certs: [eg_pass.EGraphCertEntry],
   rep2: me_guard.MiddleEndReport,
@@ -180,14 +182,17 @@ local run_post_reuse_subpasses(
             stream_fuse_certs_verified = sf.certs_verified,
             stream_stages_eliminated = sf.stages_eliminated,
           };
-          match vp_pass.run_vector_par_passes(opt4, interner, rep4) {
+          match ump8_pass.run_ump8_carrier_codec_pass(opt4, rc3, interner, #meRelease, allow_rec_transform) {
             #err(e) -> #err(e),
-            #ok((opt5, promoted, rep5)) -> if needs_rc1 || promoted {
-              match validate_and_plan_rc(opt5) {
-                #err(e) -> #err(e),
-                #ok((opt6, rc6)) -> #ok((opt6, rc6, certs, rep5)),
-              }
-            } else { #ok((opt5, rc3, certs, rep5)) },
+            #ok(u8) -> match vp_pass.run_vector_par_passes(u8.module, interner, rep4) {
+              #err(e) -> #err(e),
+              #ok((opt5, promoted, rep5)) -> if needs_rc1 || promoted {
+                match validate_and_plan_rc(opt5) {
+                  #err(e) -> #err(e),
+                  #ok((opt6, rc6)) -> #ok((opt6, rc6, certs, rep5)),
+                }
+              } else { #ok((opt5, u8.rc, certs, rep5)) },
+            },
           }
         },
       }
@@ -259,7 +264,7 @@ local run_release_subpasses(
         #ok(rf) -> {
           rep2 = rf_pass.record_report(rep1, rf.stats);
           (opt2, rc2) = match rf.replaced { #some(p) -> p, #none -> (opt1, rc0) };
-          run_post_reuse_subpasses(opt2, rc2, interner, needs_rc1, eg.certs, rep2)
+          run_post_reuse_subpasses(opt2, rc2, interner, allow_rec_transform, needs_rc1, eg.certs, rep2)
         },
       }
     },

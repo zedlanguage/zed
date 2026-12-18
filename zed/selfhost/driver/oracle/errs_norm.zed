@@ -18,17 +18,8 @@ local ERR_BYTE = {
   #rbrace -> 125,
 };
 
-/// Upper bound (exclusive) of 7-bit ASCII bytes.
-local ASCII_LIMIT = 128;
-
-/// Prefix byte lengths for `errs(#`, `errs(`, and `errs` tokens.
-local PREFIX_LEN_ERRS_HASH = 7;
-
-/// Prefix byte length for `errs(` token.
-local PREFIX_LEN_ERRS_OPEN = 6;
-
-/// Prefix byte length for `errs` token.
-local PREFIX_LEN_ERRS_SHORT = 5;
+/// File-local numeric constants.
+local K = { #asciiLimit -> 128, #prefixLenErrsHash -> 7, #prefixLenErrsOpen -> 6, #prefixLenErrsShort -> 5 };
 
 /// Active `#errs` map-payload frame tracked on the bottom-up rewrite stack.
 local struct ErrsFrame {
@@ -172,7 +163,7 @@ normalize_errs_set_canonical(canon: Utf8String, errs_id: int) -> Utf8String {
     while i < clen;
     b = str_byte(canon, i);
     if in_str {
-      if b < ASCII_LIMIT {
+      if b < K[#asciiLimit] {
         out' = out ++ str_slice_bytes(canon, i, i + 1);
         in_str' = esc || b != ERR_BYTE[#quote];
         esc' = !esc && b == ERR_BYTE[#bslash];
@@ -242,7 +233,7 @@ normalize_any_canon(s: Utf8String) -> Utf8String {
     while i < slen;
     b = str_byte(s, i);
     if in_str {
-      if b < ASCII_LIMIT {
+      if b < K[#asciiLimit] {
         out' = out ++ str_slice_bytes(s, i, i + 1);
         in_str' = esc || b != ERR_BYTE[#quote];
         esc' = !esc && b == ERR_BYTE[#bslash];
@@ -260,15 +251,15 @@ normalize_any_canon(s: Utf8String) -> Utf8String {
     } else if str_starts_with_at(s, i, "array:[") {
       out' = out ++ "tuple:(";
       stack' = stack.push(#afArr);
-      i' = i + PREFIX_LEN_ERRS_HASH;
+      i' = i + K[#prefixLenErrsHash];
     } else if str_starts_with_at(s, i, "set:{}") {
       out' = out ++ "map:{}";
-      i' = i + PREFIX_LEN_ERRS_OPEN;
+      i' = i + K[#prefixLenErrsOpen];
     } else if str_starts_with_at(s, i, "set:{") {
       out1 = out ++ "map:{";
       out' = out1;
       stack' = stack.push(#afSet(out1.byte_len));
-      i' = i + PREFIX_LEN_ERRS_SHORT;
+      i' = i + K[#prefixLenErrsShort];
     } else if b is int[40, 91, 123] {
       out' = out ++ str_slice_bytes(s, i, i + 1);
       stack' = stack.push(#afPlain);

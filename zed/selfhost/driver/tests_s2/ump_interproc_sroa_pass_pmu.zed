@@ -26,11 +26,8 @@ import zir.facts.{edge_fact_typed};
 import zir.ir.{ZirModule};
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
-/// Sentinel invalid index.
-local INVALID_IDX = -1;
-
-/// Default benchmark probe size for `main`.
-local PROBE_N = 64;
+/// File-local numeric constants.
+local K = { #invalidIdx -> -1, #probeN -> 64 };
 
 /// Shared dummy span for synthetic ZIR fixtures.
 local dummy_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
@@ -39,7 +36,7 @@ local dummy_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(r
 local unwrap_v(res: (ModuleBuilder, int, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
   ModuleBuilder,
   ValueId,
-) = match res { #err(_) -> (fb, INVALID_IDX), (b1, _, v) -> (b1, v) };
+) = match res { #err(_) -> (fb, K[#invalidIdx]), (b1, _, v) -> (b1, v) };
 
 /// Unwraps a fallible `builder_begin_function` call.
 local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
@@ -47,7 +44,7 @@ local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirErro
   FuncId,
   RegionId,
   [ValueId],
-) = match res { #err(_) -> (fb, INVALID_IDX, INVALID_IDX, []), (b1, f, r, ps) -> (b1, f, r, ps) };
+) = match res { #err(_) -> (fb, K[#invalidIdx], K[#invalidIdx], []), (b1, f, r, ps) -> (b1, f, r, ps) };
 
 /// Builds a synthetic single-region leaf `ZirModule` containing `n` integer-constant nodes.
 local build_linear_leaf_module(n: int) -> (ZirModule, RegionId) {
@@ -58,7 +55,7 @@ local build_linear_leaf_module(n: int) -> (ZirModule, RegionId) {
   (b1, f_id, r_id, _) = unwrap_fn(builder_begin_function(b0, s_fn, [], true, sp), b0);
   res = loop i {
     initial .b = b1;
-    initial .last = INVALID_IDX;
+    initial .last = K[#invalidIdx];
     while i < n;
     (b_next, v) = unwrap_v(builder_emit_const(b, r_id, #int(i), f_int, sp), b);
     b' = b_next;
@@ -123,8 +120,8 @@ bench_zero_neg_unexpected_alloc(n: int) -> int {
 
 /// Entry point exercising both `O(1)` and `O(n)` mirror probes for 4-way differential parity.
 main() -> int {
-  g = bench_o1_can_run_and_abi_gate(PROBE_N);
-  c = bench_alloc_count_distinct_funcs_linear(PROBE_N);
-  r = bench_alloc_region_contains_apply_linear(PROBE_N);
+  g = bench_o1_can_run_and_abi_gate(K[#probeN]);
+  c = bench_alloc_count_distinct_funcs_linear(K[#probeN]);
+  r = bench_alloc_region_contains_apply_linear(K[#probeN]);
   g + c + r
 }

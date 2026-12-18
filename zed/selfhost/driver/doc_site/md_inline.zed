@@ -25,11 +25,8 @@ import driver.s1_core.text.{
 import ds.id.{set_bool};
 import syntax.lexer.scanner.{utf8_char_at};
 
-/// Maximum nesting depth for recursive inline Markdown frames.
-local MAX_INLINE_DEPTH = 12;
-
-/// Byte length of trailing two-space hard break (`"  \n"`).
-local HARD_BREAK_LEN = 3;
+/// File-local numeric constants.
+local K = { #maxInlineDepth -> 12, #hardBreakLen -> 3 };
 
 /// Delimiter slot indices for inline emphasis and strikethrough (`*`, `**`, `_`, `__`, `~~`).
 local DELIM_SLOT = { #star -> 0, #star2 -> 1, #under -> 2, #under2 -> 3, #tilde2 -> 4 };
@@ -154,7 +151,7 @@ parse_inlines(src: Utf8String) -> [MdInline] {
       #empty -> {
         stk' = [];
       },
-      (rest, fr) -> if fr.depth > MAX_INLINE_DEPTH {
+      (rest, fr) -> if fr.depth > K[#maxInlineDepth] {
         done_nodes: [MdInline] = [#text(fr.src)];
         (stk2, root_out) = finish_inl_frame(rest, fr.kind, done_nodes);
         stk' = stk2;
@@ -321,7 +318,7 @@ local step_inline_frame(rest: [InlFrame], fr: InlFrame) -> [InlFrame] {
     && i + 2 < fr.bs.len
     && (fr.bs[i + 1] else #outOfBounds -> 0) == INL_BYTE[#space]
     && (fr.bs[i + 2] else #outOfBounds -> 0) == INL_BYTE[#lf] {
-    rest.push(push_inline_node(fr, #hardBreak, i + HARD_BREAK_LEN))
+    rest.push(push_inline_node(fr, #hardBreak, i + K[#hardBreakLen]))
   } else {
     (_, clen) = utf8_char_at(fr.bs, i);
     step = if clen > 0 then clen else 1;
