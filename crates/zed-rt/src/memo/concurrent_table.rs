@@ -147,6 +147,7 @@ impl AtomicSlot {
         self.state.store(SLOT_PUBLISHED, Ordering::Release);
     }
 
+    #[inline]
     pub(super) fn key_matches(&self, expected: [u64; 4]) -> bool {
         self.key[0].load(Ordering::Relaxed) == expected[0]
             && self.key[1].load(Ordering::Relaxed) == expected[1]
@@ -163,6 +164,7 @@ impl AtomicSlot {
         ])
     }
 
+    #[inline]
     pub(super) fn read_hit(&self) -> ConcurrentHit<'_> {
         let word = Word {
             tag: self.word_tag.load(Ordering::Relaxed),
@@ -178,7 +180,7 @@ impl AtomicSlot {
             word,
             value_digest,
             self.epoch.load(Ordering::Relaxed),
-            self.last_access.load(Ordering::SeqCst),
+            self.last_access.load(Ordering::Acquire),
         )
     }
 

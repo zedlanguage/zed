@@ -232,3 +232,35 @@ pub(crate) fn record_net_send(
         }
     }
 }
+
+/// Returns the exact encoded wire length for v2 events and a tight estimate for v3.
+pub(crate) fn encoded_event_len(ev: &ReplayEvent) -> usize {
+    use ReplayEvent as E;
+    match ev {
+        E::StdinRead { line } => 2 + line.as_ref().map_or(0, |s| 8 + s.len()),
+        E::FileRead { path, content } => {
+            10 + path.len() + content.as_ref().map_or(0, |b| 8 + b.len())
+        }
+        E::ClockNow(_) => 17,
+        E::StdoutWrite { bytes } | E::StderrWrite { bytes } => 9 + bytes.len(),
+        E::FileWrite { path, bytes } => 17 + path.len() + bytes.len(),
+        E::PortError {
+            op, target, detail, ..
+        } => 26 + op.len() + target.len() + detail.len(),
+        E::BudgetExceeded { op, target, .. } => 33 + op.len() + target.len(),
+        E::WriteError {
+            op,
+            target,
+            bytes,
+            capability,
+            detail,
+            ..
+        } => 42 + op.len() + target.len() + bytes.len() + capability.len() + detail.len(),
+        E::PermissionError {
+            op,
+            capability,
+            target,
+        } => 25 + op.len() + capability.len() + target.len(),
+        _ => 96,
+    }
+}

@@ -154,6 +154,7 @@ impl MemoArena {
     }
 
     /// Zero-allocation read-only lookup borrowing the cached value on `heap`.
+    #[inline]
     pub fn get_ref<'a>(
         &'a self,
         heap: &'a RtHeap,
@@ -169,6 +170,7 @@ impl MemoArena {
     }
 
     /// Zero-allocation lookup updating hit/miss telemetry and `last_accessed_epoch`.
+    #[inline]
     pub fn get_and_touch<'a>(
         &'a mut self,
         heap: &'a RtHeap,
@@ -182,7 +184,9 @@ impl MemoArena {
         };
         self.stats.hits += 1;
         let entry = &mut self.entries[entry_idx];
-        entry.last_accessed_epoch = current_epoch;
+        if entry.last_accessed_epoch != current_epoch {
+            entry.last_accessed_epoch = current_epoch;
+        }
         let meta = entry.meta();
         let wref = entry.value.as_ref(heap)?;
         Ok(Some((wref, meta)))
@@ -328,6 +332,7 @@ impl MemoArena {
         Ok(self.entries[self.entries.len() - 1].meta())
     }
 
+    #[inline]
     pub(super) fn check_heap_binding(&self, heap: &RtHeap) -> Result<(), MemoError> {
         if self.heap_id != 0 && self.heap_id != heap.heap_id() {
             return Err(MemoError::HeapMismatch);
@@ -350,6 +355,7 @@ impl MemoArena {
         }
     }
 
+    #[inline]
     pub(super) fn find_entry_idx(&self, key: FactAddr) -> Option<usize> {
         if self.indices.is_empty() {
             return None;

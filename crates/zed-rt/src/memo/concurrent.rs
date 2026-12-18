@@ -154,6 +154,7 @@ impl ConcurrentMemoArena {
     ///
     /// Readers take no mutex but may spin briefly if the probed slot is
     /// currently being published.
+    #[inline]
     #[must_use]
     pub fn get(&self, key: FactAddr) -> Option<ConcurrentHit<'_>> {
         self.probe_read(key, None)
@@ -164,6 +165,7 @@ impl ConcurrentMemoArena {
     ///
     /// Readers take no mutex but may spin briefly if the probed slot is
     /// currently being published or migrated.
+    #[inline]
     #[must_use]
     pub fn get_and_touch(&self, key: FactAddr, current_epoch: u64) -> Option<ConcurrentHit<'_>> {
         self.probe_read(key, Some(current_epoch))
@@ -225,6 +227,9 @@ impl ConcurrentMemoArena {
 
     fn touch_or_forward(&self, slot: &AtomicSlot, mut st: u8, ep: u64, lvl: usize) -> bool {
         if st < SLOT_MIGRATING {
+            if slot.last_access.load(Ordering::Acquire) >= ep {
+                return false;
+            }
             slot.last_access.fetch_max(ep, Ordering::SeqCst);
             st = slot.state.load(Ordering::SeqCst);
             if st < SLOT_MIGRATING {

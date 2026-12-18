@@ -231,8 +231,18 @@ impl ReplayLog {
     }
 
     fn encode_with_header(&self, header: &[u8; 8]) -> Vec<u8> {
-        let est_per_event = if header == &REPLAY_HEADER_V3 { 96 } else { 24 };
-        let mut out = Vec::with_capacity(33 + self.events.len().saturating_mul(est_per_event));
+        let overhead =
+            17 + if self.initial_monotonic_ns.is_some() {
+                8
+            } else {
+                0
+            } + if header == &REPLAY_HEADER_V3 { 8 } else { 0 };
+        let body: usize = self
+            .events
+            .iter()
+            .map(crate::replay_ext_rec::encoded_event_len)
+            .fold(0, usize::saturating_add);
+        let mut out = Vec::with_capacity(overhead + body);
         out.extend_from_slice(header);
         match self.initial_monotonic_ns {
             Some(ns) => {
@@ -261,36 +271,37 @@ impl ReplayLog {
     pub fn decode_with_version(bytes: &[u8]) -> Result<(Self, ReplayFormatVersion), PortError> {
         let mut dec = Decoder::new(bytes);
         let header = dec.read_fixed::<8>("missing replay magic header")?;
-        let (version, initial_monotonic_ns) = if header == REPLAY_HEADER_V3 {
-            let init = if dec.read_flag("missing initial_monotonic_ns presence flag")? {
-                Some(dec.read_u64("truncated initial_monotonic_ns")?)
+        let (version, initial_monotonic_ns) =
+            if header == REPLAY_HEADER_V3 || header == REPLAY_MAGIC_V2 {
+                let init = if dec.read_flag("missing initial_monotonic_ns presence flag")? {
+                    Some(dec.read_u64("truncated initial_monotonic_ns")?)
+                } else {
+                    None
+                };
+                let ver = if header == REPLAY_HEADER_V3 {
+                    ReplayFormatVersion::V3
+                } else {
+                    ReplayFormatVersion::V2
+                };
+                (ver, init)
+            } else if header == REPLAY_MAGIC_V1 {
+                (ReplayFormatVersion::V1, None)
             } else {
-                None
+                return Err(PortError::CorruptReplayLog {
+                    offset: 0,
+                    detail: "invalid replay magic header",
+                });
             };
-            (ReplayFormatVersion::V3, init)
-        } else if header == REPLAY_MAGIC_V2 {
-            let init = if dec.read_flag("missing initial_monotonic_ns presence flag")? {
-                Some(dec.read_u64("truncated initial_monotonic_ns")?)
-            } else {
-                None
-            };
-            (ReplayFormatVersion::V2, init)
-        } else if header == REPLAY_MAGIC_V1 {
-            (ReplayFormatVersion::V1, None)
-        } else {
-            return Err(PortError::CorruptReplayLog {
-                offset: 0,
-                detail: "invalid replay magic header",
-            });
-        };
         let count_u64 = dec.read_u64("missing event count")?;
-        let count = usize::try_from(count_u64)
-            .ok()
-            .filter(|&c| c <= dec.remaining())
-            .ok_or(PortError::CorruptReplayLog {
-                offset: dec.pos,
-                detail: "declared event count exceeds remaining input",
-            })?;
+        let count = match usize::try_from(count_u64) {
+            Ok(c) if c <= dec.remaining() => c,
+            _ => {
+                return Err(PortError::CorruptReplayLog {
+                    offset: dec.pos,
+                    detail: "declared event count exceeds remaining input",
+                });
+            }
+        };
         let allow_v3 = version == ReplayFormatVersion::V3;
         let mut events = Vec::with_capacity(count.min(dec.remaining() / 2));
         for _ in 0..count {

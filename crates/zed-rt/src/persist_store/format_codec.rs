@@ -179,6 +179,24 @@ fn decode_col_type(cur: &mut Cursor<'_>) -> Result<StoreColType, PersistError> {
     }
 }
 
+pub(crate) fn encoded_row_len(row: &StoreRow) -> usize {
+    let mut len = 4usize;
+    for (col, val) in row.columns() {
+        len += 4 + col.len() + encoded_value_len(val);
+    }
+    len
+}
+
+fn encoded_value_len(val: &StoreValue) -> usize {
+    match val {
+        StoreValue::Null => 1,
+        StoreValue::Bool(_) => 2,
+        StoreValue::Int(_) | StoreValue::F64(_) | StoreValue::Timestamp(_) => 9,
+        StoreValue::Utf8(s) => 5 + s.len(),
+        StoreValue::Bytes(b) => 5 + b.len(),
+    }
+}
+
 pub(crate) fn encode_row(row: &StoreRow, out: &mut Vec<u8>) {
     out.extend_from_slice(&(row.columns().len() as u32).to_le_bytes());
     for (col, val) in row.columns() {

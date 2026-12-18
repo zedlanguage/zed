@@ -101,6 +101,9 @@ pub struct DbspPlanHandle {
     pending: Vec<Batch>,
     phase: Phase,
     epoch: u64,
+    has_rings: bool,
+    deltas_dirty: bool,
+    prepared_noop: bool,
 }
 
 impl CompiledDbspPlan {
@@ -114,6 +117,10 @@ impl CompiledDbspPlan {
                 nodes.push(NodeState::Stateless);
             }
         }
+        let has_rings = self.ops.iter().enumerate().any(|(i, op)| {
+            self.canonical[i].index() == i
+                && matches!(op, PlanOp::Delay { .. } | PlanOp::WaveWindow { .. })
+        });
         let arrangements = self.arranged.iter().map(|&a| a.then(Staged::new)).collect();
         Ok(DbspPlanHandle {
             plan: self.clone(),
@@ -124,6 +131,9 @@ impl CompiledDbspPlan {
             pending: vec![ZBatch::empty(); self.input_nodes.len()],
             phase: Phase::Open,
             epoch: 0,
+            has_rings,
+            deltas_dirty: false,
+            prepared_noop: false,
         })
     }
 }
@@ -170,6 +180,9 @@ impl DbspPlanHandle {
                 reason: "input batch count must equal plan input port count",
             });
         }
+        if inputs.iter().all(ZBatch::is_empty) {
+            return Ok(());
+        }
         let mut sums = Vec::new();
         for (i, delta) in inputs.iter().enumerate() {
             if !delta.is_empty() && !self.pending[i].is_empty() {
@@ -199,13 +212,35 @@ impl DbspPlanHandle {
                 reason: "input port out of range",
             })?;
         if !delta.is_empty() {
-            *slot = slot.add(delta)?;
+            if slot.is_empty() {
+                slot.clone_from(delta);
+            } else {
+                *slot = slot.add(delta)?;
+            }
         }
         Ok(())
     }
 
     /// Evaluates the open epoch; see [`Self::prepare_with`].
     pub fn prepare(&mut self) -> Result<StepOutputs<'_>, DbspError> {
+        if self.phase == Phase::Prepared {
+            return Err(phase_err(
+                "step already prepared; commit or roll back first",
+            ));
+        }
+        if !self.has_rings && !self.has_pending() {
+            if self.deltas_dirty {
+                for slot in &mut self.deltas {
+                    if !slot.is_empty() {
+                        *slot = ZBatch::empty();
+                    }
+                }
+                self.deltas_dirty = false;
+            }
+            self.prepared_noop = true;
+            self.phase = Phase::Prepared;
+            return Ok(self.outputs());
+        }
         self.prepare_with(&mut |_| StepControl::Continue)
     }
 
@@ -245,6 +280,12 @@ impl DbspPlanHandle {
         if self.phase != Phase::Prepared {
             return Err(phase_err("commit requires a successful prepare"));
         }
+        if self.prepared_noop {
+            self.prepared_noop = false;
+            self.epoch = self.epoch.saturating_add(1);
+            self.phase = Phase::Open;
+            return Ok(self.outputs());
+        }
         for node in &mut self.nodes {
             node.commit();
         }
@@ -261,6 +302,11 @@ impl DbspPlanHandle {
 
     /// Discards every staged root, pending input, and scratch delta (infallible).
     pub fn rollback(&mut self) {
+        if self.prepared_noop {
+            self.prepared_noop = false;
+            self.phase = Phase::Open;
+            return;
+        }
         for node in &mut self.nodes {
             node.rollback();
         }
@@ -273,6 +319,7 @@ impl DbspPlanHandle {
         for slot in self.pending.iter_mut().chain(self.deltas.iter_mut()) {
             *slot = ZBatch::empty();
         }
+        self.deltas_dirty = false;
         self.phase = Phase::Open;
     }
 
@@ -351,8 +398,11 @@ impl DbspPlanHandle {
                 &prev[cn(seeds).index()],
             )?,
         };
-        if let Some(arr) = &mut arrangements[i] {
-            arr.stage_integrate(&out)?;
+        if !out.is_empty() {
+            self.deltas_dirty = true;
+            if let Some(arr) = &mut arrangements[i] {
+                arr.stage_integrate(&out)?;
+            }
         }
         cur[0] = out;
         Ok(())

@@ -59,6 +59,9 @@ pub fn eval_zset_filter(
     if batch.is_empty() {
         return Ok(ZBatch::empty());
     }
+    if pred_tag == FILTER_ALWAYS_TRUE {
+        return Ok(batch.clone());
+    }
     let mut out = Vec::with_capacity(batch.len());
     for e in batch.entries() {
         let keep = match pred_tag {
@@ -97,31 +100,28 @@ pub fn eval_zset_map(
     if batch.is_empty() {
         return Ok(ZBatch::empty());
     }
+    if map_tag == MAP_IDENTITY {
+        return Ok(batch.clone());
+    }
+    let ovf = || ZSetError::WeightOverflow;
     let mut mapped = Vec::with_capacity(batch.len());
     for e in batch.entries() {
         let (k, v) = match map_tag {
-            MAP_IDENTITY => (e.key, e.val),
-            MAP_ADD_VAL => (
-                e.key,
-                e.val.checked_add(param).ok_or(ZSetError::WeightOverflow)?,
-            ),
-            MAP_MUL_VAL => (
-                e.key,
-                e.val.checked_mul(param).ok_or(ZSetError::WeightOverflow)?,
-            ),
-            MAP_ADD_KEY => (
-                e.key.checked_add(param).ok_or(ZSetError::WeightOverflow)?,
-                e.val,
-            ),
-            MAP_MUL_KEY => (
-                e.key.checked_mul(param).ok_or(ZSetError::WeightOverflow)?,
-                e.val,
-            ),
+            MAP_ADD_VAL => (e.key, e.val.checked_add(param).ok_or_else(ovf)?),
+            MAP_MUL_VAL => (e.key, e.val.checked_mul(param).ok_or_else(ovf)?),
+            MAP_ADD_KEY => (e.key.checked_add(param).ok_or_else(ovf)?, e.val),
+            MAP_MUL_KEY => (e.key.checked_mul(param).ok_or_else(ovf)?, e.val),
             _ => (e.key.rem_euclid(param), e.val),
         };
         mapped.push(ZEntry::new(k, v, e.weight));
     }
-    Ok(ZBatch::from_unsorted(mapped)?)
+    let order_preserving = matches!(map_tag, MAP_ADD_VAL | MAP_ADD_KEY)
+        || (matches!(map_tag, MAP_MUL_VAL | MAP_MUL_KEY) && param > 0);
+    if order_preserving {
+        Ok(ZBatch::from_canonical_vec(mapped))
+    } else {
+        Ok(ZBatch::from_unsorted(mapped)?)
+    }
 }
 
 /// Typed stateful DBSP object stored inside a generational [`DbspRegistry`] slot.

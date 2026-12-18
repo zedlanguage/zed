@@ -142,6 +142,7 @@ fn invalid_state() -> DbspError {
 }
 
 fn project_rows(rows: Batch2, proj: JoinProjection, out: &mut Vec<ZEntry<i64, i64>>) {
+    out.reserve(rows.len());
     for e in rows.into_entries() {
         let (l, r) = e.val;
         out.push(ZEntry::new(
@@ -175,6 +176,9 @@ pub(crate) fn join_delta(
     if !dr.is_empty() {
         project_rows(la.current().stream_join_right(dr)?, proj, &mut rows);
     }
+    if rows.is_empty() {
+        return Ok(ZBatch::empty());
+    }
     Ok(ZBatch::from_unsorted(rows)?)
 }
 
@@ -199,10 +203,17 @@ pub(crate) fn stage_ring(
     let NodeState::Ring { ring, pending } = state else {
         return Err(invalid_state());
     };
+    let oldest = ring.peek_oldest();
+    if input.is_empty() && oldest.is_empty() {
+        if !pending.is_empty() {
+            *pending = ZBatch::empty();
+        }
+        return Ok(ZBatch::empty());
+    }
     let out = if window {
-        input.sub(ring.peek_oldest())?
+        input.sub(oldest)?
     } else {
-        ring.peek_oldest().clone()
+        oldest.clone()
     };
     pending.clone_from(input);
     Ok(out)

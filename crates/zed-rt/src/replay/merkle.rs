@@ -3,8 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt::Write as _;
-
 use thiserror::Error;
 
 use crate::port_mock::codec_v3::encode_v3_event;
@@ -144,20 +142,45 @@ pub fn compute_replay_genesis(
 ) -> [u8; 32] {
     let mut h = new_hasher(key);
     h.update(DOMAIN_GENESIS);
-    match initial_monotonic_ns {
-        Some(ns) => {
-            h.update(&[1]);
-            h.update(&ns.to_le_bytes());
-        }
-        None => {
-            h.update(&[0]);
-        }
+    if let Some(ns) = initial_monotonic_ns {
+        h.update(&[1]);
+        h.update(&ns.to_le_bytes());
+    } else {
+        h.update(&[0]);
     }
     *h.finalize().as_bytes()
 }
 
+#[inline]
+fn hash_merkle_leaf(leaf: &[u8; 32], key: Option<&[u8; 32]>) -> [u8; 32] {
+    let mut h = new_hasher(key);
+    h.update(DOMAIN_LEAF);
+    h.update(leaf);
+    *h.finalize().as_bytes()
+}
+
+fn fold_merkle_layer_in_place(cur: &mut Vec<[u8; 32]>, key: Option<&[u8; 32]>) -> [u8; 32] {
+    if cur.is_empty() {
+        return compute_replay_genesis(None, key);
+    }
+    while cur.len() > 1 {
+        let len = cur.len();
+        let mut out = 0;
+        for idx in (0..len).step_by(2) {
+            let mut h = new_hasher(key);
+            h.update(DOMAIN_NODE);
+            h.update(&cur[idx]);
+            h.update(&cur[(idx + 1).min(len - 1)]);
+            cur[out] = *h.finalize().as_bytes();
+            out += 1;
+        }
+        cur.truncate(out);
+    }
+    cur[0]
+}
+
 /// Computes the domain-separated balanced binary BLAKE3 Merkle root over `leaves`
-/// in strictly iterative `O(N)` time and `O(N)` scratch space.
+/// in strictly iterative `O(N)` time and `O(N)` in-place scratch space.
 #[must_use]
 pub fn compute_replay_merkle_root(leaves: &[[u8; 32]], key: Option<&[u8; 32]>) -> [u8; 32] {
     if leaves.is_empty() {
@@ -165,32 +188,9 @@ pub fn compute_replay_merkle_root(leaves: &[[u8; 32]], key: Option<&[u8; 32]>) -
     }
     let mut cur = Vec::with_capacity(leaves.len());
     for leaf in leaves {
-        let mut h = new_hasher(key);
-        h.update(DOMAIN_LEAF);
-        h.update(leaf);
-        cur.push(*h.finalize().as_bytes());
+        cur.push(hash_merkle_leaf(leaf, key));
     }
-    let mut next = Vec::with_capacity(cur.len().div_ceil(2));
-    while cur.len() > 1 {
-        next.clear();
-        let mut idx = 0;
-        while idx < cur.len() {
-            let left = &cur[idx];
-            let right = if idx + 1 < cur.len() {
-                &cur[idx + 1]
-            } else {
-                left
-            };
-            let mut h = new_hasher(key);
-            h.update(DOMAIN_NODE);
-            h.update(left);
-            h.update(right);
-            next.push(*h.finalize().as_bytes());
-            idx += 2;
-        }
-        std::mem::swap(&mut cur, &mut next);
-    }
-    cur[0]
+    fold_merkle_layer_in_place(&mut cur, key)
 }
 
 fn encode_event_canonical(out: &mut Vec<u8>, ev: &ReplayEvent) {
@@ -353,12 +353,12 @@ pub fn verify_replay_merkle_chain(
             return Err(ReplayMerkleError::StepHashMismatch { index: idx });
         }
         expected_prev = step;
-        leaves.push(step);
+        leaves.push(hash_merkle_leaf(&step, key));
     }
     if expected_prev != chain.chain_tip {
         return Err(ReplayMerkleError::ChainTipMismatch);
     }
-    if compute_replay_merkle_root(&leaves, key) != chain.merkle_root {
+    if fold_merkle_layer_in_place(&mut leaves, key) != chain.merkle_root {
         return Err(ReplayMerkleError::MerkleRootMismatch);
     }
     Ok(())
@@ -367,11 +367,13 @@ pub fn verify_replay_merkle_chain(
 /// Encodes a 32-byte BLAKE3 digest as lowercase 64-character hex.
 #[must_use]
 pub fn digest_hex(digest: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
-    out
+    String::from_utf8(buf.to_vec()).unwrap_or_default()
 }
 
 impl ReplayMerkleChain {
@@ -392,10 +394,10 @@ impl ReplayMerkleChain {
                 prev_hash,
                 step_hash,
             });
-            leaves.push(step_hash);
+            leaves.push(hash_merkle_leaf(&step_hash, key));
             prev_hash = step_hash;
         }
-        let merkle_root = compute_replay_merkle_root(&leaves, key);
+        let merkle_root = fold_merkle_layer_in_place(&mut leaves, key);
         Self {
             magic: REPLAY_MERKLE_MAGIC_V3,
             event_count: events.len() as u64,
@@ -455,13 +457,15 @@ impl ReplayMerkleChain {
         }
         let event_count = u64::from_le_bytes(read_arr::<8>(bytes, 8)?);
         let rem = bytes.len() - HEADER_WIRE_BYTES;
-        let count = usize::try_from(event_count)
-            .ok()
-            .filter(|&c| c.checked_mul(ENTRY_WIRE_BYTES) == Some(rem))
-            .ok_or(ReplayMerkleError::WireCorrupt {
-                offset: HEADER_WIRE_BYTES,
-                detail: "entry count mismatches wire length",
-            })?;
+        let count = match usize::try_from(event_count) {
+            Ok(c) if c.checked_mul(ENTRY_WIRE_BYTES) == Some(rem) => c,
+            _ => {
+                return Err(ReplayMerkleError::WireCorrupt {
+                    offset: HEADER_WIRE_BYTES,
+                    detail: "entry count mismatches wire length",
+                });
+            }
+        };
         let mut entries = Vec::with_capacity(count);
         for i in 0..count {
             let p = HEADER_WIRE_BYTES + i * ENTRY_WIRE_BYTES;

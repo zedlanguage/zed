@@ -128,6 +128,10 @@ impl<K: Clone + Ord, V: Clone + Ord> ZDifferentiator<K, V> {
     /// Computes `D(s)[t] = current - prev` with checked `i64` arithmetic; on error,
     /// `prev` remains unmodified.
     pub fn step(&mut self, current: ZBatch<K, V>) -> Result<ZBatch<K, V>, DbspError> {
+        if current.is_empty() && self.prev.peek_oldest().is_empty() {
+            let _ = self.prev.step(current);
+            return Ok(ZBatch::empty());
+        }
         let delta = current.sub(self.prev.peek_oldest())?;
         let _ = self.prev.step(current);
         Ok(delta)
@@ -173,6 +177,9 @@ impl<K, V> ZIntegrator<K, V> {
 impl<K: Clone + Ord, V: Clone + Ord> ZIntegrator<K, V> {
     /// Integrates `delta` into `self` with strong exception safety on overflow or OOM.
     pub fn step(&mut self, delta: &ZBatch<K, V>) -> Result<(), DbspError> {
+        if delta.is_empty() {
+            return Ok(());
+        }
         self.state.integrate(delta)?;
         Ok(())
     }
@@ -183,6 +190,9 @@ impl<K: Clone + Ord, V: Clone + Ord> ZIntegrator<K, V> {
         delta: &ZBatch<K, V>,
         budget: &mut PamBudget,
     ) -> Result<(), DbspError> {
+        if delta.is_empty() {
+            return Ok(());
+        }
         self.state.integrate_budgeted(delta, budget)?;
         Ok(())
     }
@@ -242,6 +252,9 @@ impl<K: Clone + Ord, V: Clone + Ord> DbspDistinctPipeline<K, V> {
     /// Steps a pre-differentiated delta `Δ[t]` through `diff_distinct -> I`,
     /// returning the output distinct delta with strong exception safety.
     pub fn step_delta(&mut self, delta: &ZBatch<K, V>) -> Result<ZBatch<K, V>, DbspError> {
+        if delta.is_empty() {
+            return Ok(ZBatch::empty());
+        }
         let mut next_trace = self.distinct_trace.share()?;
         let out_delta = next_trace.diff_distinct(delta)?;
         self.output.step(&out_delta)?;
@@ -304,6 +317,9 @@ impl<K: Clone + Ord, V: Clone + Ord> DbspKWayJoinCircuit<K, V> {
                 reason: "k-way join delta slice length does not match circuit arity",
             });
         }
+        if deltas.iter().all(ZBatch::is_empty) {
+            return Ok(ZBatch::empty());
+        }
         for (i, delta) in deltas.iter().enumerate() {
             if let Err(err) = self.rels[i].stage_delta(delta) {
                 self.rollback_prefix(i);
@@ -326,5 +342,49 @@ impl<K: Clone + Ord, V: Clone + Ord> DbspKWayJoinCircuit<K, V> {
             rel.commit()?;
         }
         Ok(delta_out)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::zset::ZEntry;
+
+    #[test]
+    fn delay_diff_integ_distinct_kway_fastpath_and_edges() {
+        assert!(ZDelay::<i64, i64>::new(0).is_err());
+        let mut del = ZDelay::<i64, i64>::new(2).unwrap();
+        let b1 = ZBatch::from_unsorted([ZEntry::new(1, 2, 1)]).unwrap();
+        assert_eq!(del.depth(), 2);
+        assert_eq!(del.step_count(), 0);
+        assert!(del.step(b1.clone()).is_empty());
+        assert_eq!(del.slots_oldest_first().len(), 2);
+        assert_eq!(del.step_count(), 1);
+        let mut diff = ZDifferentiator::<i64, i64>::default();
+        assert!(diff.step(ZBatch::empty()).unwrap().is_empty());
+        let max_b = ZBatch::from_unsorted([ZEntry::new(1, 2, i64::MAX)]).unwrap();
+        let neg_b = ZBatch::from_unsorted([ZEntry::new(1, 2, -1)]).unwrap();
+        assert!(!diff.step(neg_b).unwrap().is_empty());
+        assert!(diff.step(max_b).is_err());
+        let mut integ = ZIntegrator::<i64, i64>::default();
+        integ.step(&ZBatch::empty()).unwrap();
+        let mut budget = PamBudget::new();
+        integ.step_budgeted(&ZBatch::empty(), &mut budget).unwrap();
+        integ.step_budgeted(&b1, &mut budget).unwrap();
+        assert_eq!(integ.snapshot().unwrap().to_batch(), integ.to_batch());
+        let mut dist = DbspDistinctPipeline::<i64, i64>::default();
+        assert!(dist.step_delta(&ZBatch::empty()).unwrap().is_empty());
+        assert!(!dist.step_delta(&b1).unwrap().is_empty());
+        assert!(!dist.output_state().to_batch().is_empty());
+        assert!(DbspKWayJoinCircuit::<i64, i64>::new(0).is_err());
+        let mut kway = DbspKWayJoinCircuit::<i64, i64>::new(2).unwrap();
+        assert_eq!(kway.arity(), 2);
+        assert!(kway.output_state().to_batch().is_empty());
+        assert!(kway.step_deltas(&[ZBatch::empty()]).is_err());
+        assert!(
+            kway.step_deltas(&[ZBatch::empty(), ZBatch::empty()])
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -10,6 +10,7 @@ use crate::store_schema::StoreRow;
 use super::error::PersistError;
 use super::format_codec::{
     Cursor, decode_row, decode_versioned_schema, encode_row, encode_str, encode_versioned_schema,
+    encoded_row_len,
 };
 use super::schema::VersionedSchema;
 
@@ -91,7 +92,18 @@ pub(crate) fn encode_snapshot(
     let mut schema_blob = Vec::new();
     encode_versioned_schema(schema, &mut schema_blob);
 
-    let mut out = Vec::with_capacity(128 + schema_blob.len() + rows.len() * 48);
+    let mut total_pages_bytes = 0usize;
+    let mut max_page_bytes = 0usize;
+    for chunk in rows.chunks(per_page) {
+        let mut p_len = 4usize;
+        for &(key, _, row) in chunk {
+            p_len += 4 + key.len() + 8 + encoded_row_len(row);
+        }
+        max_page_bytes = max_page_bytes.max(p_len);
+        total_pages_bytes += 4 + 4 + p_len + BLAKE3_LEN;
+    }
+    let header_len = 8 + 8 + 8 + 32 + 4 + 8 + 4 + schema_blob.len() + BLAKE3_LEN;
+    let mut out = Vec::with_capacity(header_len + total_pages_bytes);
     out.extend_from_slice(SNAPSHOT_MAGIC);
     out.extend_from_slice(&schema.version().to_le_bytes());
     out.extend_from_slice(&generation.to_le_bytes());
@@ -103,7 +115,7 @@ pub(crate) fn encode_snapshot(
     let header_hash = *blake3::hash(&out).as_bytes();
     out.extend_from_slice(&header_hash);
 
-    let mut page_buf = Vec::new();
+    let mut page_buf = Vec::with_capacity(max_page_bytes);
     for (page_idx, chunk) in rows.chunks(per_page).enumerate() {
         page_buf.clear();
         page_buf.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
@@ -262,7 +274,14 @@ pub(crate) fn encode_wal_commit_frame(
     prev_frame_hash: [u8; 32],
     writes: &BTreeMap<String, WalOp>,
 ) -> (Vec<u8>, [u8; 32]) {
-    let mut frame = Vec::with_capacity(FRAME_FIXED_HEADER_LEN + 4 + writes.len() * 64 + BLAKE3_LEN);
+    let mut payload_bytes = 4usize;
+    for (key, op) in writes {
+        payload_bytes += 1 + 4 + key.len();
+        if let WalOp::Put(row) = op {
+            payload_bytes += encoded_row_len(row);
+        }
+    }
+    let mut frame = Vec::with_capacity(FRAME_FIXED_HEADER_LEN + payload_bytes + BLAKE3_LEN);
     frame.extend_from_slice(FRAME_MAGIC);
     frame.push(FRAME_KIND_COMMIT);
     frame.extend_from_slice(&generation.to_le_bytes());
