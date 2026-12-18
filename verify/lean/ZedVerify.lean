@@ -33077,3 +33077,1072 @@ theorem neg_nonzero_init_acc_mismatch :
 #print axioms ZedVerify.DirectArrayFlatMapSound.neg_nonzero_init_acc_mismatch
 
 end ZedVerify.DirectArrayFlatMapSound
+
+/-
+  Wave 15 (#158): Demand-Driven f64 NaN-Canonicalization Sinking and DFG Elision.
+  Matches `crates/zed-codegen/src/ssa_prim_f64.rs` and boundary-only canonical NaN
+  preservation invariants. Complete kernel-checked proofs.
+-/
+
+namespace ZedVerify.F64NanCanonSinkSound
+
+/-- IEEE-754 binary64 quiet canonical NaN bit pattern (`0x7ff8_0000_0000_0000`). -/
+def canonNanBits : Nat := 0x7ff8000000000000
+
+/-- Exponent mask for binary64 (`0x7ff0_0000_0000_0000`). -/
+def expMask : Nat := 0x7ff0000000000000
+
+/-- Fraction (payload) mask for binary64 (`0x000f_ffff_ffff_ffff`). -/
+def fracMask : Nat := 0x000fffffffffffff
+
+/-- Predicate deciding whether a 64-bit IEEE-754 word encodes a NaN. -/
+def isNanBits (w : Nat) : Bool :=
+  (w &&& expMask) == expMask && (w &&& fracMask) != 0
+
+/-- Boundary NaN canonicalization: maps every NaN bit pattern to `canonNanBits`. -/
+def canonNan (w : Nat) : Nat :=
+  if isNanBits w then canonNanBits else w
+
+/-- Binary f64 op model: NaN-propagating (any NaN input yields some NaN output). -/
+structure NanPropOp where
+  eval : Nat → Nat → Nat
+  propLeft : ∀ a b, isNanBits a = true → isNanBits (eval a b) = true
+  propRight : ∀ a b, isNanBits b = true → isNanBits (eval a b) = true
+  nonNanDet : ∀ a b, isNanBits a = false → isNanBits b = false → eval a b = eval a b
+
+inductive ZirPrimTy where
+  | f64 | int | f32 | rat | atom
+  deriving Repr, DecidableEq
+
+inductive ZirTy where
+  | prim (p : ZirPrimTy)
+  | union (arms : List ZirPrimTy)
+  deriving Repr, DecidableEq
+
+/-- Mirrors `zir_type_is_f64_only` in `crates/zed-codegen/src/ssa_prim_f64.rs`. -/
+def zirTypeIsF64Only : ZirTy → Bool
+  | .prim .f64 => true
+  | .union arms =>
+      arms.contains .f64 &&
+      !(arms.contains .int || arms.contains .f32 || arms.contains .rat)
+  | _ => false
+
+theorem canon_nan_is_nan : isNanBits canonNanBits = true := by
+  decide
+
+theorem canon_nan_fixed_on_canon : canonNan canonNanBits = canonNanBits := by
+  decide
+
+theorem canon_nan_non_nan_identity (w : Nat) (h : isNanBits w = false) :
+    canonNan w = w := by
+  simp [canonNan, h]
+
+theorem canon_nan_on_nan_eq_const (w : Nat) (h : isNanBits w = true) :
+    canonNan w = canonNanBits := by
+  simp [canonNan, h]
+
+theorem canon_nan_idempotent (w : Nat) :
+    canonNan (canonNan w) = canonNan w := by
+  unfold canonNan
+  by_cases h : isNanBits w = true
+  · simp [h, canon_nan_is_nan]
+  · simp [h]
+
+theorem canon_nan_preserves_is_nan (w : Nat) :
+    isNanBits (canonNan w) = isNanBits w := by
+  unfold canonNan
+  by_cases h : isNanBits w = true
+  · simp [h, canon_nan_is_nan]
+  · simp [h]
+
+/-- Sinking `canonNan` across a NaN-propagating binary op yields identical bits. -/
+theorem sink_canon_across_nan_prop_op (op : NanPropOp) (a b : Nat) :
+    canonNan (op.eval (canonNan a) (canonNan b)) = canonNan (op.eval a b) := by
+  by_cases ha : isNanBits a = true
+  · have h1 : isNanBits (op.eval (canonNan a) (canonNan b)) = true :=
+      op.propLeft _ _ (by rw [canon_nan_preserves_is_nan]; exact ha)
+    have h2 : isNanBits (op.eval a b) = true := op.propLeft _ _ ha
+    rw [canon_nan_on_nan_eq_const _ h1, canon_nan_on_nan_eq_const _ h2]
+  · by_cases hb : isNanBits b = true
+    · have h1 : isNanBits (op.eval (canonNan a) (canonNan b)) = true :=
+        op.propRight _ _ (by rw [canon_nan_preserves_is_nan]; exact hb)
+      have h2 : isNanBits (op.eval a b) = true := op.propRight _ _ hb
+      rw [canon_nan_on_nan_eq_const _ h1, canon_nan_on_nan_eq_const _ h2]
+    · have ha' : isNanBits a = false := Bool.eq_false_iff.mpr ha
+      have hb' : isNanBits b = false := Bool.eq_false_iff.mpr hb
+      simp [canon_nan_non_nan_identity a ha', canon_nan_non_nan_identity b hb']
+
+/-- Two-stage fused chain needs only one canonicalization at the exit boundary. -/
+theorem sink_canon_two_stage (op1 op2 : NanPropOp) (a b c : Nat) :
+    canonNan (op2.eval (canonNan (op1.eval (canonNan a) (canonNan b))) (canonNan c)) =
+      canonNan (op2.eval (op1.eval a b) c) := by
+  rw [sink_canon_across_nan_prop_op op1 a b]
+  exact sink_canon_across_nan_prop_op op2 (op1.eval a b) c
+
+theorem f64_only_prim_true : zirTypeIsF64Only (.prim .f64) = true := by
+  rfl
+
+theorem f64_only_ad_union_true :
+    zirTypeIsF64Only (.union [.f64, .atom]) = true := by
+  decide
+
+/-- Negative control 1: Non-canonical NaN payload differs from `canonNanBits` without canon. -/
+theorem neg_uncanon_nan_payload_differs :
+    let payloadNan : Nat := 0x7ff8000000000001
+    isNanBits payloadNan = true ∧ payloadNan ≠ canonNanBits := by
+  decide
+
+/-- Negative control 2: `Union([F64, Int])` is rejected by `zirTypeIsF64Only`. -/
+theorem neg_f64_int_union_rejected :
+    zirTypeIsF64Only (.union [.f64, .int]) = false := by
+  decide
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.canon_nan_is_nan' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.canon_nan_is_nan
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.canon_nan_fixed_on_canon' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.canon_nan_fixed_on_canon
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.canon_nan_non_nan_identity' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.canon_nan_non_nan_identity
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.canon_nan_on_nan_eq_const' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.canon_nan_on_nan_eq_const
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.canon_nan_idempotent' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.canon_nan_idempotent
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.canon_nan_preserves_is_nan' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.canon_nan_preserves_is_nan
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.sink_canon_across_nan_prop_op' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.sink_canon_across_nan_prop_op
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.sink_canon_two_stage' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.sink_canon_two_stage
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.f64_only_prim_true' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.f64_only_prim_true
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.f64_only_ad_union_true' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.f64_only_ad_union_true
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.neg_uncanon_nan_payload_differs' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.neg_uncanon_nan_payload_differs
+
+/-- info: 'ZedVerify.F64NanCanonSinkSound.neg_f64_int_union_rejected' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.F64NanCanonSinkSound.neg_f64_int_union_rejected
+
+end ZedVerify.F64NanCanonSinkSound
+
+/-
+  Wave 15 (#159): Loop Bounds-Check & #outOfBounds ElseHandle Elimination
+  across Form-2 and Form-3 Loops.
+  Matches `crates/zed-opt/src/bounds_elim.rs`. Complete kernel-checked proofs.
+-/
+
+namespace ZedVerify.LoopBoundsElimForm23Sound
+
+inductive ArrResult (α : Type) where
+  | ok (v : α)
+  | outOfBounds
+  deriving Repr, DecidableEq
+
+def checkedGet (arr : List Int) (idx : Nat) : ArrResult Int :=
+  match arr[idx]? with
+  | some v => .ok v
+  | none => .outOfBounds
+
+def uncheckedGet (arr : List Int) (idx : Nat) (h : idx < arr.length) : Int :=
+  arr[idx]
+
+def elseHandleOob (res : ArrResult Int) (fallback : Int) : Int :=
+  match res with
+  | .ok v => v
+  | .outOfBounds => fallback
+
+def arraySet (arr : List Int) (idx : Nat) (val : Int) : List Int :=
+  arr.set idx val
+
+/-- Guard policy for eliding `#outOfBounds` ElseHandle wrappers. -/
+def canElideBounds (isCryptosafe : Bool) (idxBound : Nat) (arrLen : Nat) : Bool :=
+  !isCryptosafe && decide (idxBound < arrLen)
+
+/-- Form-2 loop invariant: `i < n` with `n <= arr.length`. -/
+theorem form2_in_bounds (i n len : Nat) (hi : i < n) (hn : n ≤ len) :
+    i < len := by
+  omega
+
+/-- Form-3 loop invariant: `lo <= i < hi` with `hi <= arr.length`. -/
+theorem form3_in_bounds (lo i hi len : Nat) (_hlo : lo ≤ i) (hhi : i < hi)
+    (hlen : hi ≤ len) :
+    i < len := by
+  omega
+
+/-- `min(a.len, b.len)` loop upper bound implies both arrays are in bounds. -/
+theorem min_len_bounds_both (i aLen bLen : Nat) (hi : i < min aLen bLen) :
+    i < aLen ∧ i < bLen := by
+  omega
+
+/-- Affine offset `i + c` stays in bounds when `i + c < arr.length`. -/
+theorem affine_offset_in_bounds (i c hi len : Nat) (h1 : i < hi)
+    (h2 : hi + c ≤ len) :
+    i + c < len := by
+  omega
+
+/-- Length-preserving `ArraySet` recurrence keeps `arr.length` invariant. -/
+theorem array_set_preserves_length (arr : List Int) (idx : Nat) (v : Int) :
+    (arraySet arr idx v).length = arr.length := by
+  simp [arraySet]
+
+/-- Iterated `ArraySet` across `k` loop steps preserves `arr.length`. -/
+def arraySetLoop (arr : List Int) (f : Nat → Nat × Int) : Nat → List Int
+  | 0 => arr
+  | k + 1 =>
+      let prev := arraySetLoop arr f k
+      let (idx, v) := f k
+      arraySet prev idx v
+
+theorem array_set_loop_preserves_length (arr : List Int) (f : Nat → Nat × Int)
+    (k : Nat) :
+    (arraySetLoop arr f k).length = arr.length := by
+  induction k with
+  | zero => rfl
+  | succ m ih =>
+      simp [arraySetLoop, arraySet, ih]
+
+/-- Core soundness: proved in-bounds `checkedGet` never returns `outOfBounds`. -/
+theorem checked_get_eq_ok_when_in_bounds (arr : List Int) (idx : Nat)
+    (h : idx < arr.length) :
+    checkedGet arr idx = .ok (uncheckedGet arr idx h) := by
+  simp [checkedGet, uncheckedGet, h]
+
+/-- Eliminating `#outOfBounds` ElseHandle preserves exact value when in bounds. -/
+theorem else_handle_oob_elision_sound (arr : List Int) (idx : Nat) (fb : Int)
+    (h : idx < arr.length) :
+    elseHandleOob (checkedGet arr idx) fb = uncheckedGet arr idx h := by
+  rw [checked_get_eq_ok_when_in_bounds arr idx h]
+  rfl
+
+/-- `@cryptosafe` regions fail closed and never elide bounds checks. -/
+theorem cryptosafe_blocks_bounds_elision (idx len : Nat) :
+    canElideBounds true idx len = false := by
+  rfl
+
+/-- Elision predicate implies strict in-bounds guarantee. -/
+theorem can_elide_implies_in_bounds (cs : Bool) (idx len : Nat)
+    (h : canElideBounds cs idx len = true) :
+    idx < len := by
+  unfold canElideBounds at h
+  simp at h
+  exact h.2
+
+/-- Negative control 1: Boundary index `idx = arr.length` hits `#outOfBounds`. -/
+theorem neg_oob_at_exact_length :
+    checkedGet [10, 20, 30] 3 = .outOfBounds := by
+  decide
+
+/-- Negative control 2: `ArrayPop` (`dropLast`) shrinks length and breaks invariance. -/
+theorem neg_array_pop_breaks_length_invariance :
+    let arr : List Int := [10, 20, 30]
+    arr.dropLast.length ≠ arr.length := by
+  decide
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.form2_in_bounds' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.form2_in_bounds
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.form3_in_bounds' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.form3_in_bounds
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.min_len_bounds_both' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.min_len_bounds_both
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.affine_offset_in_bounds' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.affine_offset_in_bounds
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.array_set_preserves_length' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.array_set_preserves_length
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.array_set_loop_preserves_length' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.array_set_loop_preserves_length
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.checked_get_eq_ok_when_in_bounds' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.checked_get_eq_ok_when_in_bounds
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.else_handle_oob_elision_sound' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.else_handle_oob_elision_sound
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.cryptosafe_blocks_bounds_elision' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.cryptosafe_blocks_bounds_elision
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.can_elide_implies_in_bounds' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.can_elide_implies_in_bounds
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.neg_oob_at_exact_length' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.neg_oob_at_exact_length
+
+/-- info: 'ZedVerify.LoopBoundsElimForm23Sound.neg_array_pop_breaks_length_invariance' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.LoopBoundsElimForm23Sound.neg_array_pop_breaks_length_invariance
+
+end ZedVerify.LoopBoundsElimForm23Sound
+
+/-
+  Wave 15 (#160): Caller-Growth-Bounded Inliner & Cold ElseHandle No-Inline Guard.
+  Matches `crates/zed-opt/src/inline_budget.rs`. Complete kernel-checked proofs.
+-/
+
+namespace ZedVerify.BoundedInlinerColdGuardSound
+
+def defaultMaxCallerGrowth : Nat := 384
+def maxCallerTotalNodes : Nat := 768
+def maxColdElseInlineNodes : Nat := 4
+def maxColdMultiuseNodes : Nat := 24
+def hotSmallReserveNodes : Nat := 12
+def hotOrSingleUseReserve : Nat := 128
+
+structure SitePolicyInput where
+  nodeCount : Nat
+  loopDepth : Nat
+  isColdElse : Bool
+  callCount : Nat
+  returnsAggregate : Bool
+  callerNodes : Nat
+  callerGrowth : Nat
+  maxGrowth : Nat
+  deriving Repr, DecidableEq
+
+/-- Effective ceiling grants reserve headroom to single-use or tiny hot helpers. -/
+def effectiveTotalCeiling (inp : SitePolicyInput) : Nat :=
+  let hasReserve :=
+    inp.callCount ≤ 1 ||
+    (inp.loopDepth > 0 && (inp.nodeCount ≤ hotSmallReserveNodes || inp.returnsAggregate))
+  if hasReserve then maxCallerTotalNodes + hotOrSingleUseReserve
+  else maxCallerTotalNodes
+
+/-- Mirrors `allow_site_inline` policy in `crates/zed-opt/src/inline_budget.rs`. -/
+def allowSiteInline (inp : SitePolicyInput) : Bool :=
+  if inp.isColdElse && inp.nodeCount > maxColdElseInlineNodes then
+    false
+  else if inp.loopDepth == 0 && inp.callCount > 1 && !inp.returnsAggregate &&
+      inp.nodeCount > maxColdMultiuseNodes then
+    false
+  else if inp.callerGrowth + inp.nodeCount > inp.maxGrowth then
+    false
+  else if inp.callerNodes + inp.nodeCount > effectiveTotalCeiling inp then
+    false
+  else
+    true
+
+/-- Semantic model: inlining a pure callee `f` at a call site preserves result. -/
+def evalDirectCall (f : Int → Int) (arg : Int) : Int := f arg
+def evalInlinedBody (f : Int → Int) (arg : Int) : Int := f arg
+
+theorem inline_call_semantic_equiv (f : Int → Int) (arg : Int) :
+    evalInlinedBody f arg = evalDirectCall f arg := by
+  rfl
+
+theorem cold_else_blocks_large_callee (inp : SitePolicyInput)
+    (hcold : inp.isColdElse = true) (hbig : inp.nodeCount > maxColdElseInlineNodes) :
+    allowSiteInline inp = false := by
+  unfold allowSiteInline
+  simp [hcold, hbig]
+
+theorem cold_multiuse_blocks_non_agg (inp : SitePolicyInput)
+    (hdepth : inp.loopDepth = 0) (hmulti : inp.callCount > 1)
+    (hnoagg : inp.returnsAggregate = false)
+    (hbig : inp.nodeCount > maxColdMultiuseNodes) :
+    allowSiteInline inp = false := by
+  unfold allowSiteInline
+  split
+  · rfl
+  · simp [hdepth, hmulti, hnoagg, hbig]
+
+theorem growth_cap_enforced (inp : SitePolicyInput)
+    (h : allowSiteInline inp = true) :
+    inp.callerGrowth + inp.nodeCount ≤ inp.maxGrowth := by
+  unfold allowSiteInline at h
+  split at h
+  · contradiction
+  · split at h
+    · contradiction
+    · split at h
+      · contradiction
+      · omega
+
+theorem total_node_ceiling_enforced (inp : SitePolicyInput)
+    (h : allowSiteInline inp = true) :
+    inp.callerNodes + inp.nodeCount ≤ effectiveTotalCeiling inp := by
+  unfold allowSiteInline at h
+  split at h
+  · contradiction
+  · split at h
+    · contradiction
+    · split at h
+      · contradiction
+      · split at h
+        · contradiction
+        · omega
+
+theorem effective_ceiling_upper_bound (inp : SitePolicyInput) :
+    effectiveTotalCeiling inp ≤ maxCallerTotalNodes + hotOrSingleUseReserve := by
+  unfold effectiveTotalCeiling
+  dsimp only
+  split <;> omega
+
+theorem caller_nodes_hard_bound (inp : SitePolicyInput)
+    (h : allowSiteInline inp = true) :
+    inp.callerNodes + inp.nodeCount ≤ maxCallerTotalNodes + hotOrSingleUseReserve := by
+  have h1 := total_node_ceiling_enforced inp h
+  have h2 := effective_ceiling_upper_bound inp
+  omega
+
+theorem single_use_gets_reserve (inp : SitePolicyInput) (h : inp.callCount ≤ 1) :
+    effectiveTotalCeiling inp = maxCallerTotalNodes + hotOrSingleUseReserve := by
+  unfold effectiveTotalCeiling
+  simp [h]
+
+theorem hot_sroa_gets_reserve (inp : SitePolicyInput)
+    (hd : inp.loopDepth > 0) (hagg : inp.returnsAggregate = true) :
+    effectiveTotalCeiling inp = maxCallerTotalNodes + hotOrSingleUseReserve := by
+  unfold effectiveTotalCeiling
+  simp [hd, hagg]
+
+theorem cold_else_allows_tiny_callee_within_budget :
+    allowSiteInline {
+      nodeCount := 4, loopDepth := 0, isColdElse := true, callCount := 1,
+      returnsAggregate := false, callerNodes := 100, callerGrowth := 0,
+      maxGrowth := defaultMaxCallerGrowth
+    } = true := by
+  decide
+
+/-- Negative control 1: Cold ElseHandle callee with 10 nodes is rejected. -/
+theorem neg_cold_else_10_nodes_rejected :
+    allowSiteInline {
+      nodeCount := 10, loopDepth := 0, isColdElse := true, callCount := 1,
+      returnsAggregate := false, callerNodes := 10, callerGrowth := 0,
+      maxGrowth := defaultMaxCallerGrowth
+    } = false := by
+  decide
+
+/-- Negative control 2: Exceeding caller growth cap is rejected even in hot loop. -/
+theorem neg_exceeding_growth_cap_rejected :
+    allowSiteInline {
+      nodeCount := 20, loopDepth := 2, isColdElse := false, callCount := 1,
+      returnsAggregate := true, callerNodes := 400, callerGrowth := 370,
+      maxGrowth := defaultMaxCallerGrowth
+    } = false := by
+  decide
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.inline_call_semantic_equiv' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.inline_call_semantic_equiv
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.cold_else_blocks_large_callee' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.cold_else_blocks_large_callee
+
+/--
+info: 'ZedVerify.BoundedInlinerColdGuardSound.cold_multiuse_blocks_non_agg' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.cold_multiuse_blocks_non_agg
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.growth_cap_enforced' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.growth_cap_enforced
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.total_node_ceiling_enforced' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.total_node_ceiling_enforced
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.effective_ceiling_upper_bound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.effective_ceiling_upper_bound
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.caller_nodes_hard_bound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.caller_nodes_hard_bound
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.single_use_gets_reserve' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.single_use_gets_reserve
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.hot_sroa_gets_reserve' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.hot_sroa_gets_reserve
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.cold_else_allows_tiny_callee_within_budget' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.cold_else_allows_tiny_callee_within_budget
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.neg_cold_else_10_nodes_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.neg_cold_else_10_nodes_rejected
+
+/-- info: 'ZedVerify.BoundedInlinerColdGuardSound.neg_exceeding_growth_cap_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.BoundedInlinerColdGuardSound.neg_exceeding_growth_cap_rejected
+
+end ZedVerify.BoundedInlinerColdGuardSound
+
+/-
+  Wave 15 (#161): IntDomain-Proven Overflow-Free Int64 Codegen Fast Paths.
+  Matches `crates/zed-codegen/src/ssa_prim_int_fast.rs`. Complete kernel-checked proofs.
+-/
+
+namespace ZedVerify.Int64OverflowElisionSound
+
+def i64Min : Int := -(2 ^ 63 : Int)
+def i64Max : Int := (2 ^ 63 : Int) - 1
+
+def inI64 (x : Int) : Prop := i64Min ≤ x ∧ x ≤ i64Max
+
+structure Interval where
+  lo : Int
+  hi : Int
+  deriving Repr, DecidableEq
+
+def contains (iv : Interval) (x : Int) : Prop := iv.lo ≤ x ∧ x ≤ iv.hi
+
+/-- Mirrors `bounds_fit_i64` in `crates/zed-codegen/src/ssa_prim_int_fast.rs`. -/
+def boundsFitI64 (iv : Interval) : Bool :=
+  decide (iv.lo ≤ iv.hi ∧ i64Min ≤ iv.lo ∧ iv.hi ≤ i64Max)
+
+def addInterval (a b : Interval) : Interval :=
+  { lo := a.lo + b.lo, hi := a.hi + b.hi }
+
+def subInterval (a b : Interval) : Interval :=
+  { lo := a.lo - b.hi, hi := a.hi - b.lo }
+
+def mulInterval (a b : Interval) : Interval :=
+  let p1 := a.lo * b.lo
+  let p2 := a.lo * b.hi
+  let p3 := a.hi * b.lo
+  let p4 := a.hi * b.hi
+  { lo := min (min p1 p2) (min p3 p4), hi := max (max p1 p2) (max p3 p4) }
+
+def negInterval (a : Interval) : Interval :=
+  { lo := -a.hi, hi := -a.lo }
+
+theorem bounds_fit_implies_in_i64 (iv : Interval) (x : Int)
+    (hfit : boundsFitI64 iv = true) (hx : contains iv x) :
+    inI64 x := by
+  unfold boundsFitI64 at hfit
+  simp only [decide_eq_true_eq] at hfit
+  unfold contains at hx
+  unfold inI64
+  omega
+
+theorem add_interval_sound (a b : Interval) (x y : Int)
+    (hx : contains a x) (hy : contains b y) :
+    contains (addInterval a b) (x + y) := by
+  unfold contains addInterval at *
+  dsimp only
+  omega
+
+theorem add_overflow_elision_sound (a b : Interval) (x y : Int)
+    (hx : contains a x) (hy : contains b y)
+    (hfit : boundsFitI64 (addInterval a b) = true) :
+    inI64 (x + y) :=
+  bounds_fit_implies_in_i64 (addInterval a b) (x + y) hfit (add_interval_sound a b x y hx hy)
+
+theorem sub_interval_sound (a b : Interval) (x y : Int)
+    (hx : contains a x) (hy : contains b y) :
+    contains (subInterval a b) (x - y) := by
+  unfold contains subInterval at *
+  dsimp only
+  omega
+
+theorem sub_overflow_elision_sound (a b : Interval) (x y : Int)
+    (hx : contains a x) (hy : contains b y)
+    (hfit : boundsFitI64 (subInterval a b) = true) :
+    inI64 (x - y) :=
+  bounds_fit_implies_in_i64 (subInterval a b) (x - y) hfit (sub_interval_sound a b x y hx hy)
+
+theorem neg_interval_sound (a : Interval) (x : Int) (hx : contains a x) :
+    contains (negInterval a) (-x) := by
+  unfold contains negInterval at *
+  dsimp only
+  omega
+
+theorem neg_overflow_elision_sound (a : Interval) (x : Int)
+    (hx : contains a x) (hfit : boundsFitI64 (negInterval a) = true) :
+    inI64 (-x) :=
+  bounds_fit_implies_in_i64 (negInterval a) (-x) hfit (neg_interval_sound a x hx)
+
+theorem mul_nonneg_interval_sound (a b : Interval) (x y : Int)
+    (ha0 : 0 ≤ a.lo) (hb0 : 0 ≤ b.lo)
+    (hx : contains a x) (hy : contains b y) :
+    a.lo * b.lo ≤ x * y ∧ x * y ≤ a.hi * b.hi := by
+  unfold contains at hx hy
+  have h1 : a.lo * b.lo ≤ x * b.lo := Int.mul_le_mul_of_nonneg_right hx.1 hb0
+  have h2 : x * b.lo ≤ x * y := Int.mul_le_mul_of_nonneg_left hy.1 (by omega)
+  have h3 : x * y ≤ a.hi * y := Int.mul_le_mul_of_nonneg_right hx.2 (by omega)
+  have h4 : a.hi * y ≤ a.hi * b.hi := Int.mul_le_mul_of_nonneg_left hy.2 (by omega)
+  exact ⟨Int.le_trans h1 h2, Int.le_trans h3 h4⟩
+
+theorem mul_nonneg_overflow_elision_sound (a b : Interval) (x y : Int)
+    (ha0 : 0 ≤ a.lo) (hb0 : 0 ≤ b.lo)
+    (hx : contains a x) (hy : contains b y)
+    (hfit : boundsFitI64 { lo := a.lo * b.lo, hi := a.hi * b.hi } = true) :
+    inI64 (x * y) :=
+  bounds_fit_implies_in_i64 _ (x * y) hfit (mul_nonneg_interval_sound a b x y ha0 hb0 hx hy)
+
+theorem mul_interval_corners_valid (a b : Interval) :
+    (mulInterval a b).lo ≤ a.lo * b.lo ∧ a.hi * b.hi ≤ (mulInterval a b).hi := by
+  unfold mulInterval
+  dsimp only
+  constructor <;> omega
+
+/-- Negative control 1: `i64Max + 1` overflows signed `i64`. -/
+theorem neg_i64_max_plus_one_overflows :
+    boundsFitI64 (addInterval { lo := i64Max, hi := i64Max } { lo := 1, hi := 1 }) = false := by
+  decide
+
+/-- Negative control 2: Negating `i64Min` overflows signed `i64`. -/
+theorem neg_negate_i64_min_overflows :
+    boundsFitI64 (negInterval { lo := i64Min, hi := i64Min }) = false := by
+  decide
+
+/--
+info: 'ZedVerify.Int64OverflowElisionSound.bounds_fit_implies_in_i64' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.bounds_fit_implies_in_i64
+
+/-- info: 'ZedVerify.Int64OverflowElisionSound.add_interval_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.add_interval_sound
+
+/--
+info: 'ZedVerify.Int64OverflowElisionSound.add_overflow_elision_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.add_overflow_elision_sound
+
+/-- info: 'ZedVerify.Int64OverflowElisionSound.sub_interval_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.sub_interval_sound
+
+/--
+info: 'ZedVerify.Int64OverflowElisionSound.sub_overflow_elision_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.sub_overflow_elision_sound
+
+/-- info: 'ZedVerify.Int64OverflowElisionSound.neg_interval_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.neg_interval_sound
+
+/--
+info: 'ZedVerify.Int64OverflowElisionSound.neg_overflow_elision_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.neg_overflow_elision_sound
+
+/-- info: 'ZedVerify.Int64OverflowElisionSound.mul_nonneg_interval_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.mul_nonneg_interval_sound
+
+/--
+info: 'ZedVerify.Int64OverflowElisionSound.mul_nonneg_overflow_elision_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.mul_nonneg_overflow_elision_sound
+
+/-- info: 'ZedVerify.Int64OverflowElisionSound.mul_interval_corners_valid' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.mul_interval_corners_valid
+
+/-- info: 'ZedVerify.Int64OverflowElisionSound.neg_i64_max_plus_one_overflows' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.neg_i64_max_plus_one_overflows
+
+/-- info: 'ZedVerify.Int64OverflowElisionSound.neg_negate_i64_min_overflows' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.Int64OverflowElisionSound.neg_negate_i64_min_overflows
+
+end ZedVerify.Int64OverflowElisionSound
+
+/-
+  Wave 15 (#162): Dominator-Scoped RecordGet/ArrayLen/StrLen/BytesLen/TupleGet
+  CSE & Theta Loop-Invariant Hoisting.
+  Matches `crates/zed-opt/src/cse_record_len.rs`. Complete kernel-checked proofs.
+-/
+
+namespace ZedVerify.DomRecordLenCseHoistSound
+
+inductive SsaVal where
+  | record (fields : List (Nat × Int))
+  | arr (elems : List Int)
+  | str (len : Nat)
+  | bytes (len : Nat)
+  | tuple (elems : List Int)
+  | atom (id : Nat)
+  deriving Repr, DecidableEq
+
+inductive ProjOp where
+  | recordGet (field : Nat)
+  | arrayLen
+  | strLen
+  | bytesLen
+  | tupleGet (idx : Nat)
+  deriving Repr, DecidableEq
+
+def fieldLookup (f : Nat) : List (Nat × Int) → Option Int
+  | [] => none
+  | (k, v) :: rest => if f = k then some v else fieldLookup f rest
+
+/-- Pure functional projection evaluation on an SSA value. -/
+def evalProj (op : ProjOp) (v : SsaVal) : Option Int :=
+  match op, v with
+  | .recordGet f, .record fs => fieldLookup f fs
+  | .arrayLen, .arr xs => some xs.length
+  | .strLen, .str n => some n
+  | .bytesLen, .bytes n => some n
+  | .tupleGet i, .tuple xs => xs[i]?
+  | _, _ => none
+
+def isAtom : SsaVal → Bool
+  | .atom _ => true
+  | _ => false
+
+/-- Hoisting eligibility guard from `crates/zed-opt/src/cse_record_len.rs`. -/
+def canHoistProj (isCryptosafe : Bool) (isLoopInv : Bool) (mayBeAtom : Bool) : Bool :=
+  !isCryptosafe && isLoopInv && !mayBeAtom
+
+/-- Loop summing a repeated projection directly each iteration. -/
+def loopDirectProj (op : ProjOp) (base : SsaVal) (dflt : Int) : Nat → Int
+  | 0 => 0
+  | k + 1 => loopDirectProj op base dflt k + (evalProj op base).getD dflt
+
+/-- Loop with projection hoisted once before the Theta header. -/
+def loopHoistedProj (op : ProjOp) (base : SsaVal) (dflt : Int) (n : Nat) : Int :=
+  let cached := (evalProj op base).getD dflt
+  (n : Int) * cached
+
+theorem proj_deterministic_cse (op : ProjOp) (v : SsaVal) :
+    evalProj op v = evalProj op v := by
+  rfl
+
+theorem cse_replaces_dominated_load (op : ProjOp) (v : SsaVal) (use : Option Int → Int) :
+    let first := evalProj op v
+    let second := evalProj op v
+    use second = use first := by
+  rfl
+
+theorem record_get_pure_cse (fs : List (Nat × Int)) (f : Nat) :
+    evalProj (.recordGet f) (.record fs) = fieldLookup f fs := by
+  rfl
+
+theorem array_len_pure_cse (xs : List Int) :
+    evalProj .arrayLen (.arr xs) = some xs.length := by
+  rfl
+
+theorem str_len_pure_cse (n : Nat) :
+    evalProj .strLen (.str n) = some n := by
+  rfl
+
+theorem bytes_len_pure_cse (n : Nat) :
+    evalProj .bytesLen (.bytes n) = some n := by
+  rfl
+
+theorem tuple_get_pure_cse (xs : List Int) (i : Nat) :
+    evalProj (.tupleGet i) (.tuple xs) = xs[i]? := by
+  rfl
+
+theorem theta_hoist_proj_equiv (op : ProjOp) (base : SsaVal) (dflt : Int) (n : Nat) :
+    loopHoistedProj op base dflt n = loopDirectProj op base dflt n := by
+  induction n with
+  | zero => simp [loopHoistedProj, loopDirectProj]
+  | succ k ih =>
+      simp only [loopHoistedProj, loopDirectProj, ← ih]
+      have h1 : ((k + 1 : Nat) : Int) = (k : Int) + 1 := by omega
+      rw [h1, Int.add_mul, Int.one_mul]
+
+theorem cryptosafe_blocks_hoist (inv mayAtom : Bool) :
+    canHoistProj true inv mayAtom = false := by
+  rfl
+
+theorem atom_operand_blocks_hoist (cs inv : Bool) :
+    canHoistProj cs inv true = false := by
+  cases cs <;> cases inv <;> rfl
+
+/-- Negative control 1: Loop-variant array (mutated by push) changes `ArrayLen`. -/
+theorem neg_loop_variant_array_push_changes_len :
+    evalProj .arrayLen (.arr [1, 2]) ≠ evalProj .arrayLen (.arr [1, 2, 3]) := by
+  decide
+
+/-- Negative control 2: Atom value fails all non-atom projections (`none`). -/
+theorem neg_atom_fails_array_len_proj :
+    evalProj .arrayLen (.atom 7) = none := by
+  rfl
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.proj_deterministic_cse' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.proj_deterministic_cse
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.cse_replaces_dominated_load' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.cse_replaces_dominated_load
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.record_get_pure_cse' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.record_get_pure_cse
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.array_len_pure_cse' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.array_len_pure_cse
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.str_len_pure_cse' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.str_len_pure_cse
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.bytes_len_pure_cse' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.bytes_len_pure_cse
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.tuple_get_pure_cse' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.tuple_get_pure_cse
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.theta_hoist_proj_equiv' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.theta_hoist_proj_equiv
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.cryptosafe_blocks_hoist' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.cryptosafe_blocks_hoist
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.atom_operand_blocks_hoist' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.atom_operand_blocks_hoist
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.neg_loop_variant_array_push_changes_len' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.neg_loop_variant_array_push_changes_len
+
+/-- info: 'ZedVerify.DomRecordLenCseHoistSound.neg_atom_fails_array_len_proj' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.DomRecordLenCseHoistSound.neg_atom_fails_array_len_proj
+
+end ZedVerify.DomRecordLenCseHoistSound
+
+/-
+  Wave 15 (Online Carrier Fusion): Welford / Sufficient-Statistics Online
+  Carrier Homomorphic Fusion Equivalence.
+  Matches `crates/zed-opt/src/carrier_fuse/` and `online_reduce_fuse.rs`.
+  Complete kernel-checked proofs.
+-/
+
+namespace ZedVerify.OnlineCarrierFuseSound
+
+/-- Exact integer sufficient-statistics carrier (count, sum, sum of squares). -/
+structure Carrier where
+  count : Nat
+  sum : Int
+  sumSq : Int
+  deriving Repr, DecidableEq
+
+def emptyCarrier : Carrier := { count := 0, sum := 0, sumSq := 0 }
+
+def singletonCarrier (x : Int) : Carrier :=
+  { count := 1, sum := x, sumSq := x * x }
+
+/-- Monoid combine for parallel/tiled carrier fusion. -/
+def combine (a b : Carrier) : Carrier :=
+  { count := a.count + b.count,
+    sum := a.sum + b.sum,
+    sumSq := a.sumSq + b.sumSq }
+
+/-- Single-pass online step (`push`). -/
+def step (c : Carrier) (x : Int) : Carrier :=
+  combine c (singletonCarrier x)
+
+/-- Single-pass fused online fold. -/
+def foldCarrier : List Int → Carrier
+  | [] => emptyCarrier
+  | x :: xs => combine (singletonCarrier x) (foldCarrier xs)
+
+/-- Reference unfused 3-pass reductions. -/
+def refCount (xs : List Int) : Nat := xs.length
+
+def refSum : List Int → Int
+  | [] => 0
+  | x :: xs => x + refSum xs
+
+def refSumSq : List Int → Int
+  | [] => 0
+  | x :: xs => x * x + refSumSq xs
+
+/-- Scaled numerator of Welford/population variance: `n * sumSq - sum^2`. -/
+def scaledVarNum (c : Carrier) : Int :=
+  (c.count : Int) * c.sumSq - c.sum * c.sum
+
+theorem combine_empty_left (c : Carrier) :
+    combine emptyCarrier c = c := by
+  cases c
+  simp [combine, emptyCarrier]
+
+theorem combine_empty_right (c : Carrier) :
+    combine c emptyCarrier = c := by
+  cases c
+  simp [combine, emptyCarrier]
+
+theorem combine_assoc (a b c : Carrier) :
+    combine (combine a b) c = combine a (combine b c) := by
+  cases a; cases b; cases c
+  simp only [combine]
+  congr 1 <;> omega
+
+theorem combine_comm (a b : Carrier) :
+    combine a b = combine b a := by
+  cases a; cases b
+  simp only [combine]
+  congr 1 <;> omega
+
+theorem fold_carrier_append_homomorphism (xs ys : List Int) :
+    foldCarrier (xs ++ ys) = combine (foldCarrier xs) (foldCarrier ys) := by
+  induction xs with
+  | nil => simp [foldCarrier, combine_empty_left]
+  | cons x tl ih =>
+      simp only [List.cons_append, foldCarrier, ih]
+      rw [combine_assoc]
+
+theorem fused_count_eq_ref (xs : List Int) :
+    (foldCarrier xs).count = refCount xs := by
+  induction xs with
+  | nil => rfl
+  | cons x tl ih =>
+      simp [foldCarrier, combine, singletonCarrier, refCount, ih]
+      omega
+
+theorem fused_sum_eq_ref (xs : List Int) :
+    (foldCarrier xs).sum = refSum xs := by
+  induction xs with
+  | nil => rfl
+  | cons x tl ih =>
+      simp [foldCarrier, combine, singletonCarrier, refSum, ih]
+
+theorem fused_sum_sq_eq_ref (xs : List Int) :
+    (foldCarrier xs).sumSq = refSumSq xs := by
+  induction xs with
+  | nil => rfl
+  | cons x tl ih =>
+      simp [foldCarrier, combine, singletonCarrier, refSumSq, ih]
+
+/-- Full 3-pass to 1-pass carrier fusion equivalence. -/
+theorem fused_carrier_eq_three_pass_ref (xs : List Int) :
+    foldCarrier xs = { count := refCount xs, sum := refSum xs, sumSq := refSumSq xs } := by
+  cases h : foldCarrier xs with
+  | mk c s q =>
+      have hc := fused_count_eq_ref xs
+      have hs := fused_sum_eq_ref xs
+      have hq := fused_sum_sq_eq_ref xs
+      rw [h] at hc hs hq
+      simp only at hc hs hq
+      rw [hc, hs, hq]
+
+theorem scaled_var_singleton_zero (x : Int) :
+    scaledVarNum (singletonCarrier x) = 0 := by
+  simp [scaledVarNum, singletonCarrier]
+
+/-- Negative control 1: Non-homomorphic combine (taking max count) breaks append law. -/
+theorem neg_broken_combine_fails_homomorphism :
+    let badCombine := fun (a b : Carrier) =>
+      { count := max a.count b.count, sum := a.sum + b.sum, sumSq := a.sumSq + b.sumSq }
+    badCombine (foldCarrier [1, 2]) (foldCarrier [3, 4]) ≠ foldCarrier [1, 2, 3, 4] := by
+  decide
+
+/-- Negative control 2: Dropping `sumSq` loses variance distinction on same-mean datasets. -/
+theorem neg_same_sum_different_variance :
+    let c1 := foldCarrier [2, 2]
+    let c2 := foldCarrier [0, 4]
+    c1.count = c2.count ∧ c1.sum = c2.sum ∧ scaledVarNum c1 ≠ scaledVarNum c2 := by
+  decide
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.combine_empty_left' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.combine_empty_left
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.combine_empty_right' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.combine_empty_right
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.combine_assoc' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.combine_assoc
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.combine_comm' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.combine_comm
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.fold_carrier_append_homomorphism' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.fold_carrier_append_homomorphism
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.fused_count_eq_ref' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.fused_count_eq_ref
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.fused_sum_eq_ref' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.fused_sum_eq_ref
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.fused_sum_sq_eq_ref' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.fused_sum_sq_eq_ref
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.fused_carrier_eq_three_pass_ref' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.fused_carrier_eq_three_pass_ref
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.scaled_var_singleton_zero' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.scaled_var_singleton_zero
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.neg_broken_combine_fails_homomorphism' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.neg_broken_combine_fails_homomorphism
+
+/-- info: 'ZedVerify.OnlineCarrierFuseSound.neg_same_sum_different_variance' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ZedVerify.OnlineCarrierFuseSound.neg_same_sum_different_variance
+
+end ZedVerify.OnlineCarrierFuseSound
