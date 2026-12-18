@@ -38,10 +38,20 @@ pub fn verify_value_hole_parity(
     prog: ValueHoleProgram,
 ) -> Result<ReuseParityReport, ReuseOptError> {
     let ref_res = eval_trmc_reference(input, prog);
-    let mut cells = build_input_chain(input, if prog.input_unique { 1 } else { 2 });
+    let rc = if prog.input_unique { 1 } else { 2 };
+    let len = input.len();
+    let mut cells: Vec<ValueHoleNode> = input
+        .iter()
+        .enumerate()
+        .map(|(i, &head)| ValueHoleNode {
+            head,
+            tail: (i + 1 < len).then_some(i + 1),
+            rc,
+        })
+        .collect();
     let head = (!input.is_empty()).then_some(0usize);
     let opt_res = eval_trmc_value_hole(&mut cells, head, prog);
-    check_value_hole_outcomes(input.len(), prog, &ref_res, &opt_res)
+    check_value_hole_outcomes(len, prog, &ref_res, &opt_res)
 }
 
 pub(super) fn check_value_hole_outcomes(
@@ -98,19 +108,6 @@ pub fn verify_reuse_module_invariants(
     Ok(res)
 }
 
-fn build_input_chain(input: &[i64], rc: isize) -> Vec<ValueHoleNode> {
-    let len = input.len();
-    input
-        .iter()
-        .enumerate()
-        .map(|(i, &head)| ValueHoleNode {
-            head,
-            tail: (i + 1 < len).then_some(i + 1),
-            rc,
-        })
-        .collect()
-}
-
 #[derive(Clone, Copy)]
 enum DropLoc {
     Entry(usize),
@@ -149,6 +146,15 @@ pub(super) fn strengthen_pure_gamma_reuses(
     Ok(added)
 }
 
+#[derive(Clone, Copy)]
+struct PoolEntry {
+    value: ValueId,
+    layout: ReuseLayout,
+    loc: DropLoc,
+    holds_children: bool,
+    dismantled: bool,
+}
+
 fn pair_region(
     module: &ZirModule,
     rid: RegionId,
@@ -161,12 +167,16 @@ fn pair_region(
     let Some(order) = rc_plan.regions.get(rid).map(|r| r.node_order.clone()) else {
         return false;
     };
-    let mut pool: Vec<(ValueId, ReuseLayout, DropLoc)> = Vec::new();
-    let entry_ops = rc_plan
+    let mut pool: Vec<PoolEntry> = Vec::new();
+    let (mut rem_entry, mut rem_post, mut added) =
+        (Vec::new(), BTreeMap::<NodeId, Vec<usize>>::new(), false);
+    for (idx, &op) in rc_plan
         .regions
         .get(rid)
-        .map_or(&[][..], |r| r.entry_ops.as_slice());
-    for (idx, &op) in entry_ops.iter().enumerate() {
+        .map_or(&[][..], |r| r.entry_ops.as_slice())
+        .iter()
+        .enumerate()
+    {
         push_cand(
             op,
             DropLoc::Entry(idx),
@@ -177,34 +187,32 @@ fn pair_region(
             &mut pool,
         );
     }
-    let (mut rem_entry, mut rem_post, mut added) =
-        (Vec::new(), BTreeMap::<NodeId, Vec<usize>>::new(), false);
     for &nid in &order {
         let Some(node) = module.nodes.get(nid) else {
             continue;
         };
         let ins = module.node_inputs(nid).unwrap_or(&[]);
         if let Some(t_lay) = alloc_layout(module, nid)
-            && !rc_plan
+            && rc_plan
                 .node(nid)
-                .is_some_and(|n| n.pre.iter().any(|op| matches!(op, RcOp::TryReuse { .. })))
+                .is_some_and(|n| !n.pre.iter().any(|op| matches!(op, RcOp::TryReuse { .. })))
             && out_needs_rc(module, nid)
             && let Some(pos) = pool
                 .iter()
-                .rposition(|(v, lay, _)| lay.is_compatible(t_lay) && !ins.contains(v))
+                .rposition(|e| e.layout.is_compatible(t_lay) && !ins.contains(&e.value))
         {
-            let (from, from_layout, loc) = pool.swap_remove(pos);
+            let entry = pool.swap_remove(pos);
             if let Some(nops) = rc_plan.node_ops.get_mut(nid) {
                 nops.pre.push(RcOp::TryReuse {
-                    from,
+                    from: entry.value,
                     target_node: nid,
                 });
             }
-            match loc {
+            match entry.loc {
                 DropLoc::Entry(i) => rem_entry.push(i),
                 DropLoc::Post(sn, i) => rem_post.entry(sn).or_default().push(i),
             }
-            record_site(plan, rid, from, nid, from_layout, t_lay, scope);
+            record_site(plan, rid, entry, nid, t_lay, scope);
             added = true;
         }
         update_pool(module, node.kind, ins, &mut pool);
@@ -223,25 +231,16 @@ fn pair_region(
         }
     }
     if added {
-        compact_removed_drops(rc_plan, rid, &mut rem_entry, rem_post);
-    }
-    added
-}
-
-fn compact_removed_drops(
-    rc_plan: &mut ModuleRcPlan,
-    rid: RegionId,
-    rem_entry: &mut [usize],
-    rem_post: BTreeMap<NodeId, Vec<usize>>,
-) {
-    if let Some(rp) = rc_plan.regions.get_mut(rid) {
-        remove_sorted(&mut rp.entry_ops, rem_entry);
-    }
-    for (sn, mut idxs) in rem_post {
-        if let Some(nops) = rc_plan.node_ops.get_mut(sn) {
-            remove_sorted(&mut nops.post, &mut idxs);
+        if let Some(rp) = rc_plan.regions.get_mut(rid) {
+            remove_sorted(&mut rp.entry_ops, &mut rem_entry);
+        }
+        for (sn, mut idxs) in rem_post {
+            if let Some(nops) = rc_plan.node_ops.get_mut(sn) {
+                remove_sorted(&mut nops.post, &mut idxs);
+            }
         }
     }
+    added
 }
 
 fn push_cand(
@@ -251,63 +250,82 @@ fn push_cand(
     layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
     frame_vals: &[bool],
     rc_plan: &ModuleRcPlan,
-    pool: &mut Vec<(ValueId, ReuseLayout, DropLoc)>,
+    pool: &mut Vec<PoolEntry>,
 ) {
-    let RcOp::Drop(v) = op else { return };
+    let (v, holds_children, dismantled) = match op {
+        RcOp::Drop(v) => (v, true, false),
+        RcOp::DropResidual {
+            agg,
+            remaining_mask,
+        } => {
+            let unique = rc_plan.alias(agg) == AliasClass::Unique;
+            (agg, remaining_mask != 0 || !unique, true)
+        }
+        _ => return,
+    };
     if matches!(rc_plan.alias(v), AliasClass::Shared | AliasClass::Borrowed)
         || frame_vals.get(v.index()).copied().unwrap_or(false)
         || rc_plan.callee_restitute.is_restitutable_value(rid, v)
     {
         return;
     }
-    if let Some(lay) = layouts.get(v).copied().flatten() {
-        pool.push((v, lay, loc));
+    if let Some(layout) = layouts.get(v).copied().flatten() {
+        pool.push(PoolEntry {
+            value: v,
+            layout,
+            loc,
+            holds_children,
+            dismantled,
+        });
     }
 }
 
-fn update_pool(
-    module: &ZirModule,
-    kind: NodeKind,
-    ins: &[ValueId],
-    pool: &mut Vec<(ValueId, ReuseLayout, DropLoc)>,
-) {
+const fn is_cow_mutator_prim(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::ArrayPush
+            | PrimOp::ArrayPop
+            | PrimOp::ArraySet
+            | PrimOp::ArrayConcat
+            | PrimOp::MapSet
+            | PrimOp::MapRemove
+            | PrimOp::SetInsert
+            | PrimOp::SetRemove
+            | PrimOp::RecordWith(_)
+            | PrimOp::SeqConcat
+            | PrimOp::BytesConcat
+            | PrimOp::StoreOp
+    )
+}
+
+fn update_pool(module: &ZirModule, kind: NodeKind, ins: &[ValueId], pool: &mut Vec<PoolEntry>) {
     match kind {
         NodeKind::Gamma { branches } if is_pure_total_gamma(module, branches) => {
-            pool.retain(|(v, _, _)| !ins.contains(v));
+            pool.retain(|e| !ins.contains(&e.value));
         }
         NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return => {}
-        NodeKind::Prim(op)
-            if !matches!(
-                op,
-                PrimOp::ArrayPush
-                    | PrimOp::ArrayPop
-                    | PrimOp::ArraySet
-                    | PrimOp::ArrayConcat
-                    | PrimOp::MapSet
-                    | PrimOp::MapRemove
-                    | PrimOp::SetInsert
-                    | PrimOp::SetRemove
-                    | PrimOp::RecordWith
-                    | PrimOp::SeqConcat
-                    | PrimOp::BytesConcat
-                    | PrimOp::StoreOp
-            ) => {}
+        NodeKind::Prim(op) if !is_cow_mutator_prim(op) => {}
+        NodeKind::Prim(_) => pool.retain(|e| !e.holds_children),
         _ => pool.clear(),
     }
 }
 
 fn is_pure_total_gamma(module: &ZirModule, branches: IdSpan) -> bool {
+    let pure_node = |n: &zed_zir::Node| {
+        matches!(
+            n.kind,
+            NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return
+        ) || matches!(
+            n.kind,
+            NodeKind::Prim(op) if !is_fallible_kind(n.kind) && !is_cow_mutator_prim(op)
+        )
+    };
     module.gamma_branches(branches).is_some_and(|brs| {
         brs.iter().all(|&rid| {
-            module.regions.get(rid).is_some_and(|reg| {
-                reg.nodes.iter().all(|&nid| {
-                    module.nodes.get(nid).is_some_and(|n| {
-                        matches!(
-                            n.kind,
-                            NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return
-                        ) || (matches!(n.kind, NodeKind::Prim(_)) && !is_fallible_kind(n.kind))
-                    })
-                })
+            module.regions.get(rid).is_some_and(|r| {
+                r.nodes
+                    .iter()
+                    .all(|&nid| module.nodes.get(nid).is_some_and(pure_node))
             })
         })
     })
@@ -329,38 +347,36 @@ fn out_needs_rc(module: &ZirModule, nid: NodeId) -> bool {
         .node_outputs(nid)
         .and_then(|o| o.first().copied())
         .is_some_and(|out| {
-            module.edge_fact(out).is_none_or(|f| {
-                !matches!(
-                    f.ty,
-                    ZirType::Bool | ZirType::F64 | ZirType::F32 | ZirType::Unit | ZirType::Never
-                )
-            })
+            !matches!(
+                module.edge_fact(out).map(|f| &f.ty),
+                Some(ZirType::Bool | ZirType::F64 | ZirType::F32 | ZirType::Unit)
+            )
         })
 }
 
 fn record_site(
     plan: &mut ReuseLoopPlan,
     region: RegionId,
-    from: ValueId,
+    entry: PoolEntry,
     target_node: NodeId,
-    from_layout: ReuseLayout,
     target_layout: ReuseLayout,
     scope: ReuseScope,
 ) {
     plan.reuse_sites.push(ReuseSitePlan {
         region,
-        from,
+        from: entry.value,
         target_node,
-        from_layout,
+        from_layout: entry.layout,
         target_layout,
-        size_class: from_layout.size_class(),
+        size_class: entry.layout.size_class(),
         scope,
         dispatch: ReuseDispatchKind::DynamicCheckRcOne,
-        composes_with_dismantle: false,
+        composes_with_dismantle: entry.dismantled,
         respects_restitution: false,
     });
     plan.stats.total_reuse_sites += 1;
     plan.stats.dynamic_rc_reuses += 1;
+    plan.stats.dismantle_composed_reuses += usize::from(entry.dismantled);
     match scope {
         ReuseScope::ThetaLoop => plan.stats.theta_loop_reuses += 1,
         ReuseScope::RecursiveFunc => plan.stats.recursive_func_reuses += 1,
@@ -369,47 +385,41 @@ fn record_site(
 }
 
 fn remove_sorted(ops: &mut Vec<RcOp>, idxs: &mut [usize]) {
-    if idxs.is_empty() {
-        return;
-    }
     idxs.sort_unstable();
-    let (mut rem, mut cur) = (0usize, 0usize);
-    ops.retain(|_| {
-        while rem < idxs.len() && idxs[rem] < cur {
-            rem += 1;
+    let mut prev = None;
+    for &i in idxs.iter().rev() {
+        if prev != Some(i) && i < ops.len() {
+            ops.remove(i);
+            prev = Some(i);
         }
-        let drop_it = rem < idxs.len() && idxs[rem] == cur;
-        cur += 1;
-        !drop_it
-    });
+    }
 }
 
 fn compute_scopes(module: &ZirModule) -> Vec<ReuseScope> {
     let (r_len, f_len) = (module.regions.len(), module.funcs.len());
-    let (mut owner, mut in_theta, mut stack) = (vec![None; r_len], vec![false; r_len], Vec::new());
-    for (fid, func) in module.funcs.iter_enumerated() {
-        stack.push((func.body, fid, false));
-    }
+    let (mut owner, mut in_theta) = (vec![None; r_len], vec![false; r_len]);
+    let mut stack: Vec<_> = module
+        .funcs
+        .iter_enumerated()
+        .map(|(fid, f)| (f.body, fid, false))
+        .collect();
     while let Some((rid, fid, th)) = stack.pop() {
-        if rid.index() >= r_len || owner[rid.index()].is_some() {
+        let Some(reg) = module.regions.get(rid) else {
+            continue;
+        };
+        if owner[rid.index()].is_some() {
             continue;
         }
+        let is_th = th || reg.kind == RegionKind::ThetaBody;
         owner[rid.index()] = Some(fid);
-        let is_th = th
-            || module
-                .regions
-                .get(rid)
-                .is_some_and(|r| r.kind == RegionKind::ThetaBody);
         in_theta[rid.index()] = is_th;
-        if let Some(reg) = module.regions.get(rid) {
-            for &nid in &reg.nodes {
-                if let Some(n) = module.nodes.get(nid) {
-                    push_children(module, n.kind, fid, is_th, &mut stack);
-                }
+        for &nid in &reg.nodes {
+            if let Some(n) = module.nodes.get(nid) {
+                push_children(module, n.kind, fid, is_th, &mut stack);
             }
         }
     }
-    let mut gb = DiGraphBuilder::with_nodes(f_len);
+    let mut cg_b = DiGraphBuilder::with_nodes(f_len);
     for (_, n) in module.nodes.iter_enumerated() {
         if let NodeKind::Apply {
             target: ApplyTarget::Direct(c),
@@ -417,16 +427,14 @@ fn compute_scopes(module: &ZirModule) -> Vec<ReuseScope> {
             && let Some(caller) = owner.get(n.region.index()).copied().flatten()
             && c.index() < f_len
         {
-            gb.add_edge(DsNodeId(caller.0), DsNodeId(c.0));
+            cg_b.add_edge(DsNodeId(caller.0), DsNodeId(c.0));
         }
     }
-    let cg = gb.build();
+    let cg = cg_b.build();
     let mut rec = vec![false; f_len];
     for comp in &tarjan_scc(&cg).components {
         if comp.len() > 1 || comp.first().is_some_and(|&u| cg.successors(u).contains(&u)) {
-            for &u in comp {
-                rec[u.index()] = true;
-            }
+            comp.iter().for_each(|&u| rec[u.index()] = true);
         }
     }
     (0..r_len)
@@ -457,9 +465,13 @@ fn push_children(
         | NodeKind::DagSchedule {
             chunks: branches, ..
         } => {
-            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                stack.push((br, fid, th));
-            }
+            stack.extend(
+                module
+                    .gamma_branches(branches)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&b| (b, fid, th)),
+            );
         }
         NodeKind::ElseHandle {
             body,
@@ -467,9 +479,13 @@ fn push_children(
             default_arm,
         } => {
             stack.push((body, fid, th));
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                stack.push((arm.handler, fid, th));
-            }
+            stack.extend(
+                module
+                    .else_arms(arms)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|a| (a.handler, fid, th)),
+            );
             if let Some(d) = default_arm {
                 stack.push((d, fid, th));
             }

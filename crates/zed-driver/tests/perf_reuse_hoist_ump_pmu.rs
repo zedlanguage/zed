@@ -41,25 +41,26 @@ const LINEAR_WORK_CAP: f64 = if cfg!(debug_assertions) {
 const REUSE_GAMMA_THETA_SRC: &str = r#"
 step_pair(n: int[0..=100000]) -> int {
   res = loop i {
-    initial .acc = (0, 1);
+    initial .acc: (int, int) = (0, 1);
     while i < n;
-    a = acc.0;
-    b = acc.1;
+    (a, b) = acc;
     next_a = if (i mod 2) == 0 then a + 3 else a + 1;
     acc' = (next_a, b + 1);
   };
-  res.acc.0 + res.acc.1
+  (ra, rb) = res.acc;
+  ra + rb
 }
 
 aliased_vs_unique() -> int {
   orig = (10, 20);
+  (o0, o1) = orig;
   // Shared (RC > 1): updating must preserve `orig` intact.
-  copy_a = (orig.0 + 5, orig.1);
-  copy_b = (orig.0, orig.1 + 7);
+  (ca0, _) = (o0 + 5, o1);
+  (_, cb1) = (o0, o1 + 7);
   // Unique (RC == 1) through pure Gamma arm:
-  u = (1, 2);
-  u2 = if u.0 < u.1 then (u.0 + 10, u.1 + 20) else (u.0, u.1);
-  orig.0 + orig.1 + copy_a.0 + copy_b.1 + u2.0 + u2.1
+  (u0, u1) = (1, 2);
+  (r0, r1) = if u0 < u1 then (u0 + 10, u1 + 20) else (u0, u1);
+  o0 + o1 + ca0 + cb1 + r0 + r1
 }
 
 @cryptosafe
@@ -132,7 +133,9 @@ fn verify_four_way_int(tag: &str, src: &str, expected: i64) -> TestRes {
         "zed_reuse_hoist_aot_{tag}_{}_{seq}",
         std::process::id()
     ));
-    let built = build_aot(&unit, &BuildConfig::new(&out_bin))?;
+    let mut cfg = BuildConfig::new(&out_bin);
+    cfg.strip = true;
+    let built = build_aot(&unit, &cfg)?;
     let elf_bytes = fs::read(&built.binary.path)?;
     let audit = check_standalone_elf(
         &elf_bytes,
@@ -141,7 +144,7 @@ fn verify_four_way_int(tag: &str, src: &str, expected: i64) -> TestRes {
     )?;
     assert_eq!(audit.debug_bytes, 0, "[{tag}] stripped ELF has debug bytes");
     assert!(
-        extract_elf_rpaths(&elf_bytes).is_empty(),
+        extract_elf_rpaths(&elf_bytes)?.is_empty(),
         "[{tag}] stripped ELF has RPATH entries"
     );
     assert!(
@@ -190,17 +193,18 @@ impl CompiledFn {
 
     fn sym(&self, name: &str) -> Result<SymId, Box<dyn Error>> {
         self.interner
-            .lookup(name)
+            .get(name)
             .ok_or_else(|| format!("missing symbol {name}").into())
     }
 
     fn call_i64(&self, ctx: &mut RtContext, sym: SymId, arg: i64) -> i64 {
-        let w = OwnedWord::from_small_int(arg);
-        let out = self
-            .jit
-            .call_by_name_owned(ctx, sym, &[w])
-            .unwrap_or_else(|e| panic!("JIT call failed: {e}"));
-        let v = out.as_small_int().unwrap_or(0);
+        let w = OwnedWord::int(arg);
+        let res = self.jit.call_by_name_owned(sym, ctx, &[&w]);
+        assert!(res.is_ok(), "JIT call failed: {:?}", res.err());
+        let Ok(out) = res else {
+            return 0;
+        };
+        let v = out.as_int().unwrap_or(0);
         let _ = ctx.heap.release(out);
         v
     }

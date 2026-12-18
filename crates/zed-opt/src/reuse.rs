@@ -379,20 +379,36 @@ mod tests {
             EdgeFact::typed(ZirType::Int),
             EdgeFact::typed(ZirType::Bool),
         );
-        let ftup = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]));
+        let mut ftup = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]));
+        ftup.alias = AliasClass::Unique;
         let mut b = ModuleBuilder::new();
-        let (fid, r_fn, ps) =
-            b.begin_function(intr.intern("step"), &[ftup.clone(), fb], true, sp)?;
+        let (fid, r_fn, ps) = b.begin_function(
+            intr.intern("step"),
+            &[
+                zed_zir::ParamSpec::new(fi.clone()),
+                zed_zir::ParamSpec::new(fi.clone()),
+                zed_zir::ParamSpec::new(fb),
+            ],
+            true,
+            sp,
+        )?;
         b.set_entry(fid);
-        let (_, x0) = b.emit_prim(r_fn, PrimOp::TupleGet(0), &[ps[0]], fi.clone(), sp)?;
-        let (_, x1) = b.emit_prim(r_fn, PrimOp::TupleGet(1), &[ps[0]], fi.clone(), sp)?;
-        let (b0, p0) = b.create_region(RegionKind::GammaBranch, &[fi.clone()])?;
+        let (_, tup) = b.emit_prim(r_fn, PrimOp::TupleMake, &[ps[0], ps[1]], ftup.clone(), sp)?;
+        let (_, x0) = b.emit_prim(r_fn, PrimOp::TupleGet(0), &[tup], fi.clone(), sp)?;
+        let (_, x1) = b.emit_prim(r_fn, PrimOp::TupleGet(1), &[tup], fi.clone(), sp)?;
+        let (b0, p0) = b.create_region(
+            RegionKind::GammaBranch,
+            &[zed_zir::ParamSpec::new(fi.clone())],
+        )?;
         let (_, c1) = b.emit_const(b0, ConstVal::Int(Int::from(1i64)), fi.clone(), sp)?;
         let (_, inc) = b.emit_prim(b0, PrimOp::Add, &[p0[0], c1], fi.clone(), sp)?;
         b.set_region_results(b0, &[inc])?;
-        let (b1, p1) = b.create_region(RegionKind::GammaBranch, &[fi.clone()])?;
+        let (b1, p1) = b.create_region(
+            RegionKind::GammaBranch,
+            &[zed_zir::ParamSpec::new(fi.clone())],
+        )?;
         b.set_region_results(b1, &[p1[0]])?;
-        let (_, g_outs) = b.emit_gamma(r_fn, ps[1], &[x0], &[b0, b1], &[fi], sp)?;
+        let (_, g_outs) = b.emit_gamma(r_fn, ps[2], &[x0], &[b0, b1], &[fi], sp)?;
         let (_, rebuilt) = b.emit_prim(r_fn, PrimOp::TupleMake, &[g_outs[0], x1], ftup, sp)?;
         b.set_region_results(r_fn, &[rebuilt])?;
         let m = b.finish();
@@ -400,7 +416,7 @@ mod tests {
         assert!(res.stats.total_reuses >= 1);
 
         let mut cs_mod = m;
-        cs_mod.cryptosafe_funcs.insert(fid);
+        cs_mod.cryptosafe_funcs.push(fid);
         let cs_res = optimize_reuse(&cs_mod, &intr, &ReuseOptConfig::release())?;
         assert_eq!(cs_res.stats.trmc_lowered, 0);
         Ok(())
@@ -417,16 +433,24 @@ mod tests {
         let mut f_bs = EdgeFact::typed(ZirType::Bytes);
         f_bs.alias = AliasClass::Unique;
         let mut b = ModuleBuilder::new();
-        let (fid, r_fn, ps) = b.begin_function(intr.intern("loop_inv"), &[fi.clone()], true, sp)?;
+        let (fid, r_fn, ps) = b.begin_function(
+            intr.intern("loop_inv"),
+            &[zed_zir::ParamSpec::new(fi.clone())],
+            true,
+            sp,
+        )?;
         b.set_entry(fid);
-        let (r_th, tps) = b.create_region(RegionKind::ThetaBody, &[fi.clone()])?;
+        let (r_th, tps) = b.create_region(
+            RegionKind::ThetaBody,
+            &[zed_zir::ParamSpec::new(fi.clone())],
+        )?;
         let (_, c0) = b.emit_const(r_th, ConstVal::Int(Int::from(0i64)), fi.clone(), sp)?;
         let (_, bs) = b.emit_prim(r_th, PrimOp::BytesMake, &[], f_bs, sp)?;
         let (_, blen) = b.emit_prim(r_th, PrimOp::BytesLen, &[bs], fi.clone(), sp)?;
         let (_, next) = b.emit_prim(r_th, PrimOp::Add, &[tps[0], blen], fi.clone(), sp)?;
         let (_, cond) = b.emit_prim(r_th, PrimOp::Lt, &[next, c0], fb, sp)?;
         b.set_region_results(r_th, &[cond, next])?;
-        let (_, th_outs) = b.emit_theta(r_fn, &[ps[0]], r_th, &[fi], sp)?;
+        let (_, th_outs) = b.emit_theta(r_fn, r_th, &[ps[0]], &[fi], sp)?;
         b.set_region_results(r_fn, &th_outs)?;
         let out = hoist_pure_invariants(&b.finish())?;
         assert!(out.report.hoisted_loop_invariant >= 2);

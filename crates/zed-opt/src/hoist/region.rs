@@ -267,7 +267,7 @@ const fn is_total_scalar_or_agg_prim(op: PrimOp) -> bool {
             | P::AtomIs(_)
             | P::IsAnyAtom
             | P::RecordMake
-            | P::RecordWith
+            | P::RecordWith(_)
             | P::CastToF64
             | P::CastToF32
             | P::CastFloatFormat
@@ -415,7 +415,8 @@ mod tests {
         assert_ne!(d0, d1);
         assert!(!is_fallible_kind(NodeKind::Const(zed_zir::ConstId(0))));
         assert!(is_fallible_kind(NodeKind::Return));
-        assert!(!is_fallible_kind(NodeKind::Prim(PrimOp::RecordWith)));
+        let sym = zed_intern::Interner::new().intern("f");
+        assert!(!is_fallible_kind(NodeKind::Prim(PrimOp::RecordWith(sym))));
         assert!(!is_fallible_kind(NodeKind::Prim(PrimOp::BytesMake)));
         assert!(is_fallible_kind(NodeKind::Prim(PrimOp::BoxAllocZeroed)));
         assert!(is_fallible_kind(NodeKind::Prim(PrimOp::WriteHoleSlot)));
