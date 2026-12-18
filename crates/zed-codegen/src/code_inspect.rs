@@ -5,8 +5,13 @@
 //! zero exposure to runtime user values, and zero impact on `zed-aot-rt` or AOT
 //! binary size.
 
+#![forbid(unsafe_code)]
+
 #[path = "ssa_fast_loop_opt_clif.rs"]
 pub(crate) mod clif_opt;
+pub(crate) mod clif_opt_peephole;
+#[cfg(test)]
+mod clif_opt_peephole_tests;
 #[cfg(test)]
 #[path = "ssa_fast_loop_opt_clif_tests.rs"]
 mod clif_opt_tests;
@@ -126,6 +131,7 @@ pub(crate) fn define_and_capture_top<M: Module>(
 ) -> Result<(), CodegenError> {
     if mctx.opt.enabled {
         clif_opt::optimize_clif_function(&mut ctx.func);
+        clif_opt_peephole::optimize_clif_peepholes(&mut ctx.func);
     }
     if let Some(buf) = &mut mctx.clif_dump {
         let _ = writeln!(
