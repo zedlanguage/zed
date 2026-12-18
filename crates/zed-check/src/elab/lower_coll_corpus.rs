@@ -305,6 +305,19 @@ fn emit_zir_first_or_last(
     })
 }
 
+fn is_direct_str_join_array(ty: &ZirType) -> bool {
+    match ty {
+        ZirType::Array(_) => true,
+        ZirType::Union(members) => {
+            members.iter().any(|m| matches!(m, ZirType::Array(_)))
+                && members
+                    .iter()
+                    .all(|m| matches!(m, ZirType::Array(_) | ZirType::Atom(_)))
+        }
+        _ => false,
+    }
+}
+
 fn emit_zir_str_join(
     ctx: &mut ZirLowerer<'_>,
     coll: ValueId,
@@ -313,16 +326,25 @@ fn emit_zir_str_join(
     span: Span,
 ) -> ValueId {
     let reg = ctx.cur_region;
+    let direct_array = ctx
+        .builder
+        .module()
+        .edge_fact(coll)
+        .is_some_and(|f| is_direct_str_join_array(&f.ty));
     guard_non_atom(ctx, reg, coll, fact, span, |c, br0| {
         guard_non_atom(c, br0, sep, fact, span, |c1, br| {
-            let arr = c1.emit_prim(
-                br,
-                PrimOp::SeqOrderedValues,
-                &[coll],
-                EdgeFact::typed(ZirType::Array(Box::new(ZirType::Str))),
-                span,
-            );
-            c1.emit_prim(br, PrimOp::StrJoin, &[arr, sep], fact.clone(), span)
+            let seq = if direct_array {
+                coll
+            } else {
+                c1.emit_prim(
+                    br,
+                    PrimOp::SeqOrderedValues,
+                    &[coll],
+                    EdgeFact::typed(ZirType::Array(Box::new(ZirType::Str))),
+                    span,
+                )
+            };
+            c1.emit_prim(br, PrimOp::StrJoin, &[seq, sep], fact.clone(), span)
         })
     })
 }

@@ -415,3 +415,20 @@ main() -> int {
     }
     Ok(())
 }
+
+#[test]
+fn str_join_direct_array_union_and_non_array_fallback() -> TestRes {
+    let src = r#"
+join_arr(xs: [Utf8String], sep: Utf8String) -> Utf8String = xs.concat(sep);
+join_union(xs: [Utf8String] | #none, sep: Utf8String) -> Utf8String | #none = xs.concat(sep);
+main() -> int {
+  a = join_arr(["a", "b"], ",");
+  u = join_union(["x", "y"], ",") else #none -> "";
+  s = Set("a", "b").concat(",");
+  m = { 1 -> "k", 2 -> "v" }.concat(",");
+  a.byte_len + u.byte_len + s.byte_len + m.byte_len
+}
+"#;
+    let _ = check_and_elab(src)?;
+    Ok(())
+}

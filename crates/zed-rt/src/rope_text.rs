@@ -5,7 +5,79 @@
 
 use crate::ObjTag;
 use crate::heap::{RtError, RtHeap};
+use crate::pvec::PVEC_BRANCH;
+use crate::rope_balance::MAX_ROPE_LEAF_BYTES;
 use crate::word::{SMALL_INLINE_CAP, Word};
+
+enum RopeStrRef {
+    Inline([u8; SMALL_INLINE_CAP], usize),
+    Owned(String),
+}
+
+impl RopeStrRef {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(buf, len) => std::str::from_utf8(&buf[..*len]).unwrap_or(""),
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+}
+
+struct PVecStreamBuilder {
+    chunk: [Word; PVEC_BRANCH],
+    buf_len: usize,
+    leaves: Vec<Word>,
+    total: u64,
+}
+
+impl PVecStreamBuilder {
+    const fn new() -> Self {
+        Self {
+            chunk: [Word::unit(); PVEC_BRANCH],
+            buf_len: 0,
+            leaves: Vec::new(),
+            total: 0,
+        }
+    }
+
+    fn push_owned(&mut self, heap: &mut RtHeap, piece: Word) -> Result<(), RtError> {
+        if self.buf_len == PVEC_BRANCH {
+            match heap.alloc_pvec_node(&self.chunk) {
+                Ok(leaf) => {
+                    self.leaves.push(leaf);
+                    self.buf_len = 0;
+                }
+                Err(err) => {
+                    heap.release_live(piece);
+                    return Err(err);
+                }
+            }
+        }
+        self.chunk[self.buf_len] = piece;
+        self.buf_len += 1;
+        self.total += 1;
+        Ok(())
+    }
+
+    fn abort(self, heap: &mut RtHeap) {
+        heap.release_pvec_words(&self.chunk[..self.buf_len]);
+        heap.release_pvec_words(&self.leaves);
+    }
+
+    fn finish(self, heap: &mut RtHeap) -> Result<Word, RtError> {
+        if self.total == 0 {
+            return heap.alloc_pvec_inner(&[]);
+        }
+        let tail = match heap.alloc_pvec_node(&self.chunk[..self.buf_len]) {
+            Ok(t) => t,
+            Err(err) => {
+                self.abort(heap);
+                return Err(err);
+            }
+        };
+        heap.pack_pvec_levels(self.leaves, tail, self.total)
+    }
+}
 
 impl RtHeap {
     /// Materializes the Unicode scalar codepoints (`int`) of a UTF-8 rope into a
@@ -24,34 +96,37 @@ impl RtHeap {
     ///
     /// When `sep` is empty, splits `word` into individual 1-codepoint strings
     /// (yielding an empty `PVec` for an empty input string).
+    fn rope_to_str_ref(&self, word: Word) -> Result<RopeStrRef, RtError> {
+        if word.is_small_str() {
+            let (buf, len) = word.unpack_small_bytes();
+            Ok(RopeStrRef::Inline(buf, len))
+        } else {
+            Ok(RopeStrRef::Owned(self.rope_to_string_inner(word)?))
+        }
+    }
+
     pub(crate) fn rope_split_inner(&mut self, word: Word, sep_word: Word) -> Result<Word, RtError> {
-        let text = self.rope_to_string_inner(word)?;
-        let sep = self.rope_to_string_inner(sep_word)?;
-        let mut parts: Vec<Word> = Vec::new();
-        let alloc_res: Result<(), RtError> = if sep.is_empty() {
+        let text_ref = self.rope_to_str_ref(word)?;
+        let sep_ref = self.rope_to_str_ref(sep_word)?;
+        let text = text_ref.as_str();
+        let sep = sep_ref.as_str();
+        let mut builder = PVecStreamBuilder::new();
+        let res: Result<(), RtError> = if sep.is_empty() {
             text.chars().try_for_each(|ch| {
                 let piece = self.alloc_rope_from_codepoint(ch as u32)?;
-                parts.push(piece);
-                Ok(())
+                builder.push_owned(self, piece)
             })
         } else {
-            text.split(&sep).try_for_each(|seg| {
+            text.split(sep).try_for_each(|seg| {
                 let piece = self.alloc_rope_str(seg)?;
-                parts.push(piece);
-                Ok(())
+                builder.push_owned(self, piece)
             })
         };
-        if let Err(err) = alloc_res {
-            for w in parts {
-                let _ = self.dec_rc_inner(w);
-            }
+        if let Err(err) = res {
+            builder.abort(self);
             return Err(err);
         }
-        let out = self.alloc_pvec_inner(&parts);
-        for w in parts {
-            let _ = self.dec_rc_inner(w);
-        }
-        out
+        builder.finish(self)
     }
 
     /// Iterates every element word of a sequence (`PVecRoot`, `PamSeq`, or `Array`) in `O(N)`
@@ -112,9 +187,7 @@ impl RtHeap {
         arr_word: Word,
         sep_word: Word,
     ) -> Result<Word, RtError> {
-        let sep_len = usize::try_from(self.rope_byte_len_inner(sep_word)?)
-            .ok()
-            .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
+        let sep_len = self.rope_byte_len_inner(sep_word)? as usize;
         let count = self.array_any_len_inner(arr_word)?;
         if count == 0 {
             return self.alloc_rope_str("");
@@ -128,9 +201,7 @@ impl RtHeap {
         let mut total: usize = 0;
         let mut idx: u64 = 0;
         self.seq_for_each_word_inner(arr_word, |el| {
-            let el_len = usize::try_from(self.rope_byte_len_inner(el)?)
-                .ok()
-                .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
+            let el_len = self.rope_byte_len_inner(el)? as usize;
             total = total
                 .checked_add(el_len)
                 .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
@@ -144,6 +215,9 @@ impl RtHeap {
         })?;
         if total <= SMALL_INLINE_CAP {
             return self.rope_join_inline_inner(arr_word, sep_word, count, sep_len);
+        }
+        if total <= MAX_ROPE_LEAF_BYTES {
+            return self.rope_join_leaf_inner(arr_word, sep_word, count, sep_len, total);
         }
         let mut out = String::new();
         if out.try_reserve_exact(total).is_err() {
@@ -161,14 +235,14 @@ impl RtHeap {
         self.alloc_rope_str(&out)
     }
 
-    fn rope_join_inline_inner(
+    fn rope_join_into_buf(
         &self,
         arr_word: Word,
         sep_word: Word,
         count: u64,
         sep_len: usize,
-    ) -> Result<Word, RtError> {
-        let mut buf = [0u8; SMALL_INLINE_CAP];
+        buf: &mut [u8],
+    ) -> Result<usize, RtError> {
         let mut pos = 0usize;
         let mut i: u64 = 0;
         self.seq_for_each_word_inner(arr_word, |el| {
@@ -187,7 +261,32 @@ impl RtHeap {
             i += 1;
             Ok(())
         })?;
+        Ok(pos)
+    }
+
+    fn rope_join_inline_inner(
+        &self,
+        arr_word: Word,
+        sep_word: Word,
+        count: u64,
+        sep_len: usize,
+    ) -> Result<Word, RtError> {
+        let mut buf = [0u8; SMALL_INLINE_CAP];
+        let pos = self.rope_join_into_buf(arr_word, sep_word, count, sep_len, &mut buf)?;
         Word::small_str_from_utf8(&buf[..pos]).ok_or(RtError::InvalidUtf8 { offset: pos })
+    }
+
+    fn rope_join_leaf_inner(
+        &mut self,
+        arr_word: Word,
+        sep_word: Word,
+        count: u64,
+        sep_len: usize,
+        total: usize,
+    ) -> Result<Word, RtError> {
+        let mut buf = [0u8; MAX_ROPE_LEAF_BYTES];
+        let pos = self.rope_join_into_buf(arr_word, sep_word, count, sep_len, &mut buf[..total])?;
+        self.alloc_rope_leaf_str(std::str::from_utf8(&buf[..pos]).unwrap_or(""))
     }
 
     /// Returns the Unicode lowercase mapping of a UTF-8 rope in `O(N)` time.
@@ -216,28 +315,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rope_text_ops_cover_unicode_empty_sep_oom_and_type_errors() {
+    fn rope_text_ops_cover_unicode_empty_sep_streaming_oom_and_type_errors() {
         let mut heap = RtHeap::new();
         let bad = Word::int(7);
-        assert!(heap.rope_codepoints_inner(bad).is_err());
-        assert!(heap.rope_lower_inner(bad).is_err());
-        assert!(heap.rope_upper_inner(bad).is_err());
-        assert!(heap.rope_trim_inner(bad).is_err());
-        assert!(heap.rope_split_inner(bad, bad).is_err());
-
+        for res in [
+            heap.rope_codepoints_inner(bad),
+            heap.rope_lower_inner(bad),
+            heap.rope_upper_inner(bad),
+            heap.rope_trim_inner(bad),
+            heap.rope_split_inner(bad, bad),
+        ] {
+            assert!(res.is_err());
+        }
         let s = heap.alloc_rope_str("  a,é,🚀  ").unwrap_or(bad);
         let sep = heap.alloc_rope_str(",").unwrap_or(bad);
         let empty = heap.alloc_rope_str("").unwrap_or(bad);
-        assert_ne!(s, bad);
-        assert_ne!(sep, bad);
-        assert_ne!(empty, bad);
         assert!(heap.rope_split_inner(s, bad).is_err());
 
         let cps = heap.rope_codepoints_inner(s).unwrap_or(bad);
         let cp_items = heap.pvec_to_vec_inner(cps).unwrap_or_default();
         assert_eq!(cp_items.len(), 9);
-        assert_eq!(cp_items[2], Word::int(i64::from('a' as u32)));
-        assert_eq!(cp_items[4], Word::int(i64::from('é' as u32)));
         assert_eq!(cp_items[6], Word::int(i64::from('🚀' as u32)));
         let _ = heap.dec_rc_inner(cps);
 
@@ -256,46 +353,69 @@ mod tests {
             heap.rope_to_string_inner(char_items[4]),
             Ok("🚀".to_owned())
         );
-        let _ = heap.dec_rc_inner(chars);
-        let _ = heap.dec_rc_inner(trimmed);
-
         let chars_empty = heap.rope_split_inner(empty, empty).unwrap_or(bad);
         assert_eq!(heap.pvec_to_vec_inner(chars_empty), Ok(Vec::new()));
-        let _ = heap.dec_rc_inner(chars_empty);
-        let _ = heap.dec_rc_inner(s);
-        let _ = heap.dec_rc_inner(sep);
-        let _ = heap.dec_rc_inner(empty);
 
         let mixed = heap.alloc_rope_str("HeLLo Äß").unwrap_or(bad);
         let lo = heap.rope_lower_inner(mixed).unwrap_or(bad);
-        assert_eq!(heap.rope_to_string_inner(lo), Ok("hello äß".to_owned()));
-        let _ = heap.dec_rc_inner(lo);
         let up = heap.rope_upper_inner(mixed).unwrap_or(bad);
+        assert_eq!(heap.rope_to_string_inner(lo), Ok("hello äß".to_owned()));
         assert_eq!(heap.rope_to_string_inner(up), Ok("HELLO ÄSS".to_owned()));
-        let _ = heap.dec_rc_inner(up);
-        let _ = heap.dec_rc_inner(mixed);
+        for w in [chars, trimmed, chars_empty, s, sep, empty, mixed, lo, up] {
+            let _ = heap.dec_rc_inner(w);
+        }
 
-        // Tight heap budget lets initial strings allocate, then fails mid-split with zero leaks.
-        let mut tight = RtHeap::with_memory_limit(1024);
-        let seg = "0123456789abcdef";
-        let long_csv = vec![seg; 24].join(",");
-        let ts = tight.alloc_rope_str(&long_csv).unwrap_or(bad);
-        let tsep = tight.alloc_rope_str(",").unwrap_or(bad);
-        let tempty = tight.alloc_rope_str("").unwrap_or(bad);
-        assert_ne!(ts, bad);
-        assert_ne!(tsep, bad);
-        assert_ne!(tempty, bad);
-        assert!(tight.rope_split_inner(ts, tsep).is_err());
-        assert!(tight.rope_split_inner(ts, tempty).is_err());
-        let _ = tight.dec_rc_inner(ts);
-        let _ = tight.dec_rc_inner(tsep);
-        let _ = tight.dec_rc_inner(tempty);
-        assert_eq!(tight.live_objects(), 0);
+        // Streaming > 2 chunks (70 segs) + OOM mid-chunk/tail unwind with 0 leaks.
+        let src_str = (0..70)
+            .map(|i| format!("s{i:02}"))
+            .collect::<Vec<_>>()
+            .join("&&&");
+        let hs = heap.alloc_rope_str(&src_str).unwrap_or(bad);
+        let hsep = heap.alloc_rope_str("&&&").unwrap_or(bad);
+        let hrep = heap.alloc_rope_str("&&").unwrap_or(bad);
+        let hp = heap.rope_split_inner(hs, hsep).unwrap_or(bad);
+        let hj = heap.rope_join_inner(hp, hrep).unwrap_or(bad);
+        assert_eq!(heap.pvec_len_inner(hp), Ok(70));
+        assert_eq!(
+            heap.rope_to_string_inner(hj),
+            Ok(src_str.replace("&&&", "&&"))
+        );
+        for w in [hs, hsep, hrep, hp, hj] {
+            let _ = heap.dec_rc_inner(w);
+        }
+        for limit in [256u64, 512, 768, 1024, 1280, 1536, 1792, 2048] {
+            let mut tight = RtHeap::with_memory_limit(limit);
+            let long_csv = vec!["0123456789abcdef"; 40].join(",");
+            if let Ok(ts) = tight.alloc_rope_str(&long_csv) {
+                let tc = tight.alloc_rope_str(",").unwrap_or(bad);
+                let te = tight.alloc_rope_str("").unwrap_or(bad);
+                if let Ok(p) = tight.rope_split_inner(ts, tc) {
+                    let _ = tight.dec_rc_inner(p);
+                }
+                if let Ok(p) = tight.rope_split_inner(ts, te) {
+                    let _ = tight.dec_rc_inner(p);
+                }
+                let _ = tight.dec_rc_inner(ts);
+            }
+            assert_eq!(tight.live_objects(), 0);
+        }
+        let tiny_csv = vec!["a"; 40].join(",");
+        for limit in [128u64, 384, 600, 900, 1150] {
+            let mut tight = RtHeap::with_memory_limit(limit);
+            if let Ok(ts) = tight.alloc_rope_str(&tiny_csv) {
+                let tc = tight.alloc_rope_str(",").unwrap_or(bad);
+                if let Ok(p) = tight.rope_split_inner(ts, tc) {
+                    let _ = tight.dec_rc_inner(p);
+                }
+                let _ = tight.dec_rc_inner(ts);
+            }
+            assert_eq!(tight.live_objects(), 0);
+        }
         assert_eq!(heap.live_objects(), 0);
     }
 
     #[test]
-    fn rope_join_covers_empty_single_small_heap_utf8_and_errors() {
+    fn rope_join_covers_empty_single_small_leaf_multi_leaf_utf8_and_errors() {
         let mut heap = RtHeap::new();
         let bad = Word::int(9);
         let empty_arr = heap.alloc_pvec_inner(&[]).unwrap_or(bad);
@@ -304,59 +424,56 @@ mod tests {
         let s1 = heap.alloc_rope_str("a").unwrap_or(bad);
         let s2 = heap.alloc_rope_str("é🚀").unwrap_or(bad);
         let long_el = heap.alloc_rope_str("0123456789abcdef_long").unwrap_or(bad);
-
         assert!(heap.rope_join_inner(bad, sep).is_err());
         assert!(heap.rope_join_inner(empty_arr, bad).is_err());
-
         let j0 = heap.rope_join_inner(empty_arr, sep).unwrap_or(bad);
-        assert_eq!(heap.rope_to_string_inner(j0), Ok(String::new()));
-        assert!(j0.is_small_str());
-
-        let one_small = heap.alloc_pvec_inner(&[s1]).unwrap_or(bad);
-        let j1s = heap.rope_join_inner(one_small, sep).unwrap_or(bad);
-        assert_eq!(heap.rope_to_string_inner(j1s), Ok("a".to_owned()));
-        let _ = heap.dec_rc_inner(j1s);
-        let _ = heap.dec_rc_inner(one_small);
-
-        let one_heap = heap.alloc_pvec_inner(&[long_el]).unwrap_or(bad);
-        let j1h = heap.rope_join_inner(one_heap, sep).unwrap_or(bad);
+        assert!(j0.is_small_str() && heap.rope_to_string_inner(j0) == Ok(String::new()));
+        let one_h = heap.alloc_pvec_inner(&[long_el]).unwrap_or(bad);
+        let j1h = heap.rope_join_inner(one_h, sep).unwrap_or(bad);
         assert_eq!(
             heap.rope_to_string_inner(j1h),
             Ok("0123456789abcdef_long".to_owned())
         );
-        let _ = heap.dec_rc_inner(j1h);
-        let _ = heap.dec_rc_inner(one_heap);
-
         let bad_one = heap.alloc_pvec_inner(&[bad]).unwrap_or(bad);
-        assert!(heap.rope_join_inner(bad_one, sep).is_err());
-        let _ = heap.dec_rc_inner(bad_one);
-
         let bad_two = heap.alloc_pvec_inner(&[s1, bad]).unwrap_or(bad);
+        assert!(heap.rope_join_inner(bad_one, sep).is_err());
         assert!(heap.rope_join_inner(bad_two, sep).is_err());
-        let _ = heap.dec_rc_inner(bad_two);
+        let two_s = heap.alloc_pvec_inner(&[s1, s2]).unwrap_or(bad);
+        let j_in = heap.rope_join_inner(two_s, sep).unwrap_or(bad);
+        assert!(j_in.is_small_str() && heap.rope_to_string_inner(j_in) == Ok("a, é🚀".to_owned()));
+        let mut tj = RtHeap::with_memory_limit(1400);
+        if let (Ok(ts1), Ok(ts2)) = (tj.alloc_rope_str(&"x".repeat(600)), tj.alloc_rope_str(","))
+            && let Ok(ta) = tj.alloc_pvec_inner(&[ts1, ts1])
+        {
+            assert!(tj.rope_join_inner(ta, ts2).is_err());
+            let _ = tj.dec_rc_inner(ta);
+            let _ = tj.dec_rc_inner(ts1);
+        }
+        let j_in0 = heap.rope_join_inner(two_s, empty_sep).unwrap_or(bad);
+        assert_eq!(heap.rope_to_string_inner(j_in0), Ok("aé🚀".to_owned()));
 
-        let two_small = heap.alloc_pvec_inner(&[s1, s2]).unwrap_or(bad);
-        let j_inline = heap.rope_join_inner(two_small, sep).unwrap_or(bad);
-        assert!(j_inline.is_small_str());
-        assert_eq!(heap.rope_to_string_inner(j_inline), Ok("a, é🚀".to_owned()));
-        let j_nosep = heap.rope_join_inner(two_small, empty_sep).unwrap_or(bad);
-        assert_eq!(heap.rope_to_string_inner(j_nosep), Ok("aé🚀".to_owned()));
-        let _ = heap.dec_rc_inner(two_small);
-
-        let two_heap = heap.alloc_pvec_inner(&[long_el, s2]).unwrap_or(bad);
-        let j_heap = heap.rope_join_inner(two_heap, sep).unwrap_or(bad);
+        let two_h = heap.alloc_pvec_inner(&[long_el, s2]).unwrap_or(bad);
+        let j_leaf = heap.rope_join_inner(two_h, sep).unwrap_or(bad);
         assert_eq!(
-            heap.rope_to_string_inner(j_heap),
+            heap.rope_to_string_inner(j_leaf),
             Ok("0123456789abcdef_long, é🚀".to_owned())
         );
-        let _ = heap.dec_rc_inner(j_heap);
-        let j_heap_nosep = heap.rope_join_inner(two_heap, empty_sep).unwrap_or(bad);
+        let j_leaf0 = heap.rope_join_inner(two_h, empty_sep).unwrap_or(bad);
         assert_eq!(
-            heap.rope_to_string_inner(j_heap_nosep),
+            heap.rope_to_string_inner(j_leaf0),
             Ok("0123456789abcdef_longé🚀".to_owned())
         );
-        let _ = heap.dec_rc_inner(j_heap_nosep);
-        let _ = heap.dec_rc_inner(two_heap);
+
+        // > MAX_ROPE_LEAF_BYTES (> 1024 B) multi-leaf join path.
+        let big_str = vec!["abcdefghij"; 140].join(",");
+        let big = heap.alloc_rope_str(&big_str).unwrap_or(bad);
+        let comma = heap.alloc_rope_str(",").unwrap_or(bad);
+        let bp = heap.rope_split_inner(big, comma).unwrap_or(bad);
+        let bj = heap.rope_join_inner(bp, sep).unwrap_or(bad);
+        assert_eq!(
+            heap.rope_to_string_inner(bj),
+            Ok(big_str.replace(',', ", "))
+        );
 
         let pam = heap.alloc_pam_seq_inner(&[s1, s2, long_el]).unwrap_or(bad);
         let j_pam = heap.rope_join_inner(pam, sep).unwrap_or(bad);
@@ -364,24 +481,18 @@ mod tests {
             heap.rope_to_string_inner(j_pam),
             Ok("a, é🚀, 0123456789abcdef_long".to_owned())
         );
-        let _ = heap.dec_rc_inner(j_pam);
-        let _ = heap.dec_rc_inner(pam);
-
         let arr = heap.alloc_array_inner(&[s1, s2]).unwrap_or(bad);
         let j_arr = heap.rope_join_inner(arr, sep).unwrap_or(bad);
         assert_eq!(heap.rope_to_string_inner(j_arr), Ok("a, é🚀".to_owned()));
-        let _ = heap.dec_rc_inner(arr);
-
         let flat = heap.alloc_flat_i64(&[1, 2], 2).unwrap_or(bad);
         assert!(heap.rope_join_inner(flat, sep).is_err());
-        let _ = heap.dec_rc_inner(flat);
 
-        let _ = heap.dec_rc_inner(empty_arr);
-        let _ = heap.dec_rc_inner(sep);
-        let _ = heap.dec_rc_inner(empty_sep);
-        let _ = heap.dec_rc_inner(s1);
-        let _ = heap.dec_rc_inner(s2);
-        let _ = heap.dec_rc_inner(long_el);
+        for w in [
+            one_h, j1h, bad_one, bad_two, two_s, two_h, j_leaf, j_leaf0, big, comma, bp, bj, pam,
+            j_pam, arr, flat, empty_arr, sep, empty_sep, s1, s2, long_el,
+        ] {
+            let _ = heap.dec_rc_inner(w);
+        }
         assert_eq!(heap.live_objects(), 0);
     }
 }

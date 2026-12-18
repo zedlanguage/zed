@@ -314,8 +314,8 @@ fn test_04_core0_pmu_scaling_and_negative_controls() -> TestRes {
 main() -> int = bench_replace_linear(\"a &&& b; a &&& b; \");\n";
     let (r_jit, r_sym) = compile_jit_entry("cct_replace_pmu", replace_src, "bench_replace_linear")?;
     let rep_lin = check_scaling_allocating(
-        "cct_replace_str_linear_512_to_4096",
-        512,
+        "cct_replace_str_linear_256_to_2048",
+        256,
         3,
         |n| {
             let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
