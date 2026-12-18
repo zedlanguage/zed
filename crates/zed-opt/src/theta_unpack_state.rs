@@ -28,10 +28,10 @@ use crate::theta_unpack_rewrite::unpack_single_theta;
 use crate::wave_o8_util::{compute_region_preorder_and_crypto, push_child_regions};
 
 /// Maximum aggregate arity unpacked per `Theta` carried state slot.
-pub const MAX_UNPACK_ARITY: usize = 16;
+pub const MAX_UNPACK_ARITY: usize = 32;
 
 /// Maximum bounded unpack passes to unwrap nested packed aggregates/frames.
-const MAX_UNPACK_PASSES: usize = 3;
+const MAX_UNPACK_PASSES: usize = 4;
 
 /// Summary metrics returned by [`unpack_theta_aggregate_state`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

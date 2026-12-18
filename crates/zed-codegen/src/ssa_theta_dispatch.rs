@@ -14,6 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "ssa_theta_high_arity.rs"]
+pub(crate) mod high_arity;
+
 use cranelift_codegen::ir::{Block, InstBuilder, types};
 use cranelift_module::Module;
 use zed_hash::FastHashSet;
@@ -399,7 +402,13 @@ pub(crate) fn try_emit_state_machine_theta<M: Module>(
         return Ok(Some(res));
     }
     let Some(plan) = match_state_machine_theta(fl, body, &body_params) else {
-        return Ok(None);
+        return high_arity::try_emit_high_arity_scalar_theta(
+            fl,
+            body,
+            inputs,
+            outputs,
+            &body_params,
+        );
     };
     let param_reprs: Vec<ValRepr> = body_params.iter().map(|&p| fl.mctx.opt.repr(p)).collect();
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();

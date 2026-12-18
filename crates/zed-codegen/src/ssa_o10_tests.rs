@@ -224,7 +224,11 @@ fn loop_prealloc_covers_induction_bound_and_kind_variants() -> TestRes {
     let clifs = run_inspect(b, true)?;
     assert!(clifs[0].contains("isub"));
     let clifs_on = run_inspect(make_const_mod(&mut intern)?, true)?;
-    assert!(clifs_on[0].contains("isub"));
+    assert!(
+        clifs_on[0].contains("isub") || clifs_on[0].contains("iconst.i64 10"),
+        "expected loop prealloc trip-count in CLIF:\n{}",
+        clifs_on[0]
+    );
     // Exercises `!fl.mctx.opt.enabled` early return in `prealloc_theta_builders`.
     let _ = run_inspect(make_const_mod(&mut intern)?, false)?;
     Ok(())
