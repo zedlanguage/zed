@@ -142,10 +142,10 @@ local mark_self_call_varying(env: EvalEnv, info: FnParamInfo, args: [CallArg], v
       arg -> {
         slot = match_arg_param_slot(info, arg, idx);
         if slot < 0 || slot >= n { (seen, v) } else {
-          seen1 = seen.set(slot, true) else #outOfBounds -> seen;
+          seen1 = seen.set(slot, true) else #outOfBounds -> [];
           expected_def = info.param_defs[slot] else #outOfBounds -> INVALID_SLOT();
           v1 = if arg_passes_through_param(env, arg, expected_def) { v } else {
-            v.set(slot, true) else #outOfBounds -> v
+            v.set(slot, true) else #outOfBounds -> []
           };
           (seen1, v1)
         }
@@ -156,7 +156,7 @@ local mark_self_call_varying(env: EvalEnv, info: FnParamInfo, args: [CallArg], v
     initial .out = st.v;
     while slot < n;
     was_seen = st.seen[slot] else #outOfBounds -> false;
-    out' = if was_seen then out else out.set(slot, true) else #outOfBounds -> out;
+    out' = if was_seen then out else out.set(slot, true) else #outOfBounds -> [];
   }.out
 }
 
@@ -291,7 +291,7 @@ local mark_zir_self_call(ins: [ValueId], param_idx: Map(int, int), varying: [boo
       val = ins[i] else #outOfBounds -> INVALID_SLOT();
       match param_idx.get(val) { #notFound -> false, pi -> pi == i }
     } else { false };
-    v' = if same then v else v.set(i, true) else #outOfBounds -> v;
+    v' = if same then v else v.set(i, true) else #outOfBounds -> [];
   }.v
 }
 

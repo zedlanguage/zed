@@ -19,8 +19,10 @@ import num.rat.{Rat, rat_zero};
 
 /// Replaces the slot at [id] in [va] with [replacement] in `O(1)` at Perceus `RC=1`.
 local replace_slot(va: ValArena, id: ValId, replacement: ValNode) -> ValArena {
-  nodes1 = va.nodes.set(id.raw, replacement) else #outOfBounds -> va.nodes;
-  ValArena(nodes: nodes1)
+  if id.raw < 0 || id.raw >= va.nodes.len { va } else {
+    nodes1 = va.nodes.set(id.raw, replacement) else #outOfBounds -> [];
+    ValArena(nodes: nodes1)
+  }
 }
 
 /// Moves the parameter list and captures out of [cl], returning `(extracted, emptied_with_same_body)`.

@@ -22,8 +22,8 @@ bench_alloc_stage_cache_buckets_linear(n: int) -> int {
     initial .b = init_b;
     initial .filled = 0;
     while i < cnt;
-    b0 = z.bytes.set(6, i mod K[#byte_mod]) else #outOfBounds -> z.bytes;
-    b1 = b0.set(1, i div K[#byte_mod] mod K[#byte_mod]) else #outOfBounds -> b0;
+    b0: [int] = z.bytes.set(6, i mod K[#byte_mod]) else #outOfBounds -> [];
+    b1: [int] = b0.set(1, i div K[#byte_mod] mod K[#byte_mod]) else #outOfBounds -> [];
     d = z with { bytes = b1 };
     (bn, fn1) = bucket_put_slot(b, filled, d, i);
     b' = bn;
