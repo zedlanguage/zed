@@ -389,6 +389,27 @@ pub(super) fn node_ins(module: &ZirModule, nid: NodeId) -> &[ValueId] {
     module.node_inputs(nid).unwrap_or(&[])
 }
 
+/// Returns the [`CarrierKind`] if `val` is an empty carrier constructor or constant.
+pub(super) fn is_empty_carrier(
+    module: &ZirModule,
+    idx: &UseDefIndex,
+    val: ValueId,
+) -> Option<CarrierKind> {
+    let nid = idx.def_of(val)?;
+    let empty_ins = module.node_inputs(nid).is_some_and(<[ValueId]>::is_empty);
+    match node_kind(module, nid) {
+        Some(NodeKind::Prim(PrimOp::BytesMake)) if empty_ins => Some(CarrierKind::Bytes),
+        Some(NodeKind::Prim(PrimOp::ArrayMake)) if empty_ins => Some(CarrierKind::Array),
+        Some(NodeKind::Prim(PrimOp::SeqMake)) if empty_ins => Some(CarrierKind::Seq),
+        Some(NodeKind::Const(cid)) => match module.const_val(cid) {
+            Some(ConstVal::Bytes(bs)) if bs.is_empty() => Some(CarrierKind::Bytes),
+            Some(ConstVal::Str(s)) if s.is_empty() => Some(CarrierKind::Utf8String),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Returns the first output [`ValueId`] of `nid`, if any.
 #[inline]
 pub(super) fn node_out0(module: &ZirModule, nid: NodeId) -> Option<ValueId> {

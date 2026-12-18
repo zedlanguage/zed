@@ -82,6 +82,22 @@ impl ZirEmit {
         self.take(res, ());
     }
 
+    pub(super) fn gamma_multi(
+        &mut self,
+        region: RegionId,
+        pred: ValueId,
+        ins: &[ValueId],
+        branches: &[RegionId],
+        out_facts: &[EdgeFact],
+        span: Span,
+    ) -> Vec<ValueId> {
+        let res = self
+            .b
+            .emit_gamma(region, pred, ins, branches, out_facts, span)
+            .map(|(_, vs)| vs);
+        self.take(res, Vec::new())
+    }
+
     pub(super) fn gamma(
         &mut self,
         region: RegionId,
@@ -91,11 +107,10 @@ impl ZirEmit {
         out_facts: &[EdgeFact],
         span: Span,
     ) -> ValueId {
-        let res = self
-            .b
-            .emit_gamma(region, pred, ins, branches, out_facts, span)
-            .map(|(_, vs)| vs.first().copied().unwrap_or_else(|| ValueId::from_u32(0)));
-        self.take(res, ValueId::from_u32(0))
+        self.gamma_multi(region, pred, ins, branches, out_facts, span)
+            .first()
+            .copied()
+            .unwrap_or_else(|| ValueId::from_u32(0))
     }
 
     pub(super) fn theta(
@@ -370,10 +385,16 @@ fn prune_region_pass(module: &mut ZirModule, idx: &UseDefIndex, rid: RegionId) -
 
 fn is_dead_removable(module: &ZirModule, idx: &UseDefIndex, nid: NodeId) -> bool {
     let removable = classify_carrier_op(module, nid).is_some()
-        || matches!(
-            module.nodes.get(nid).map(|n| n.kind),
-            Some(NodeKind::Theta { .. } | NodeKind::Const(_))
-        );
+        || match module.nodes.get(nid).map(|n| n.kind) {
+            Some(NodeKind::Theta { body }) => super::analysis::is_pure_region(module, body),
+            Some(NodeKind::Gamma { branches }) => module
+                .gamma_branches(branches)
+                .unwrap_or(&[])
+                .iter()
+                .all(|&br| super::analysis::is_pure_region(module, br)),
+            Some(NodeKind::Const(_)) => true,
+            _ => false,
+        };
     removable
         && module.node_outputs(nid).is_some_and(|outs| {
             !outs.is_empty()

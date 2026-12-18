@@ -35,6 +35,9 @@ use zed_zir::{FuncId, NodeId, RegionId, ZirError, ZirModule, validate_module};
 
 mod algebraic;
 mod analysis;
+mod fanout;
+mod fanout_guarded;
+mod fanout_guarded_emit;
 mod hoist;
 mod hoist_emit;
 mod rewrite;

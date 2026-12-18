@@ -38,7 +38,7 @@ pub use guard::unsupported_table;
 use guard::{
     optimize_and_check, reemit_ddg_and_replan_rc, run_ad_opt_pass, run_contify_scc_pass,
     run_reactive_and_stream_passes, run_rec_dp_pass, run_unsupported_table_path,
-    run_wave_o8_and_loop_nest_passes,
+    run_wave_o8_fusion_and_loop_nests,
 };
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
@@ -479,14 +479,8 @@ fn run_egraph_and_fusion_passes(
     needs_rc |= allow && zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
     needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
     let had_ddg = !opt.ddg_ranks.is_empty();
-    needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;
-    needs_rc |= run_wave_o8_and_loop_nest_passes(opt, report)?;
-    report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
-    if needs_rc {
-        reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;
-    }
-    ump8_carrier_codec_pass::run_pass(opt, rc, interner, allow, report)
-        .and_then(|_| ump_interproc_sroa_pass::run_pass(opt, rc, interner, allow, report))
+    run_wave_o8_fusion_and_loop_nests(opt, rc, interner, allow, had_ddg, needs_rc, report)?;
+    ump_interproc_sroa_pass::run_pass(opt, rc, interner, allow, report)
         .and_then(|_| ump_rc_spec_pass::run_ump_rc_spec_pass(opt, rc, interner, allow, report))?;
     Ok(eg.certs)
 }

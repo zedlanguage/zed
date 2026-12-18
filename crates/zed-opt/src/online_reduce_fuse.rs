@@ -20,8 +20,9 @@
 mod kernel;
 
 pub use self::kernel::{
-    AttnOperands, EpilogueOperands, attention_fused, attention_reference, epilogue_norm_fused,
-    epilogue_norm_reference,
+    AttnOperands, EpilogueOperands, StreamingStats, WelfordStats, attention_fused,
+    attention_reference, epilogue_norm_fused, epilogue_norm_reference, streaming_stats_fused,
+    streaming_stats_reference, welford_stats_fused,
 };
 
 use zed_hash::Digest;
@@ -115,13 +116,9 @@ pub fn plan_reduce_fusion(
     })
 }
 
-/// Loop-invariant arrays read at the loop index directly inside `body`.
+/// Loop-invariant arrays read at the loop index anywhere in `body` (including nested `Gamma` arms).
 fn indexed_buffers(view: &MlView<'_>, body: RegionId) -> Vec<ValueId> {
-    let nodes = view
-        .m
-        .regions
-        .get(body)
-        .map_or(&[][..], |r| r.nodes.as_slice());
+    let nodes = view.subtree_nodes(body);
     let mut out: Vec<ValueId> = nodes
         .iter()
         .filter_map(|&n| view.m.node_outputs(n)?.first().copied())

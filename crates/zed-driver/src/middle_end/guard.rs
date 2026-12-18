@@ -177,7 +177,7 @@ pub(super) fn run_rec_dp_pass(
     Ok(())
 }
 
-pub(super) fn run_wave_o8_and_loop_nest_passes(
+pub(super) fn run_wave_o8_pre_fusion_passes(
     opt: &mut ZirModule,
     report: &mut MiddleEndReport,
 ) -> Result<bool, DriverError> {
@@ -195,7 +195,13 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
         certify_and_verify_middle_end_pass(MiddleEndPassKind::WaveO8, &before_o8, opt, o8_changes)?;
         report.cert_steps += 1;
     }
-    drop(before_o8);
+    Ok(rs.changed() | ad.changed() | (gs.gammas_split > 0) | (o8_changes > 0))
+}
+
+pub(super) fn run_loop_nest_passes(
+    opt: &mut ZirModule,
+    report: &mut MiddleEndReport,
+) -> Result<bool, DriverError> {
     let ln = zed_opt::optimize_loop_nests(opt, zed_opt::OptLevel::Release);
     report.nested_reductions_hoisted = ln.report.nested_reductions_hoisted;
     report.iv_mod_strength_reduced = ln.report.iv_mod_strength_reduced;
@@ -214,7 +220,41 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
         report.cert_steps += 1;
         *opt = ln.module;
     }
-    Ok(rs.changed() | ad.changed() | (gs.gammas_split > 0) | (o8_changes > 0) | ln.report.changed)
+    Ok(ln.report.changed)
+}
+
+pub(super) fn run_wave_o8_fusion_and_loop_nests(
+    opt: &mut ZirModule,
+    rc: &mut zed_zir::ModuleRcPlan,
+    interner: &Interner,
+    allow: bool,
+    had_ddg: bool,
+    mut needs_rc: bool,
+    report: &mut MiddleEndReport,
+) -> Result<(), DriverError> {
+    needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;
+    needs_rc |= run_wave_o8_pre_fusion_passes(opt, report)?;
+    if needs_rc {
+        reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;
+        needs_rc = false;
+    }
+    let _ = super::ump8_carrier_codec_pass::run_pass(opt, rc, interner, allow, report)?;
+    needs_rc |= run_loop_nest_passes(opt, report)?;
+    report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
+    if needs_rc {
+        reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn run_wave_o8_and_loop_nest_passes(
+    opt: &mut ZirModule,
+    report: &mut MiddleEndReport,
+) -> Result<bool, DriverError> {
+    let a = run_wave_o8_pre_fusion_passes(opt, report)?;
+    let b = run_loop_nest_passes(opt, report)?;
+    Ok(a | b)
 }
 fn reemit_ddg_and_rc(
     opt: &mut ZirModule,

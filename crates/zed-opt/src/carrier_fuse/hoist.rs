@@ -9,13 +9,11 @@
 
 use zed_hash::FxHashSet;
 use zed_num::Int;
-use zed_zir::{
-    ConstVal, FuncId, NodeId, NodeKind, PrimOp, Region, RegionId, ValueId, ZirError, ZirModule,
-};
+use zed_zir::{FuncId, NodeId, NodeKind, PrimOp, Region, RegionId, ValueId, ZirError, ZirModule};
 
 use super::analysis::{
     EscapeVerdict, UseDefIndex, check_non_escaping, const_int_of, is_ascii_codepoint_expr,
-    is_pure_region, is_str_edge, node_ins, node_kind, node_out0,
+    is_empty_carrier, is_pure_region, is_str_edge, node_ins, node_kind, node_out0,
 };
 use super::hoist_emit::emit_fused_stream_theta;
 use super::{CarrierFuseReport, CarrierKind, SkipReason, SkippedCarrierSite};
@@ -63,9 +61,33 @@ pub(super) fn hoist_producer_consumer_carriers(
             if seen_thetas.contains(&nid) {
                 continue;
             }
+            if super::fanout_guarded::try_fuse_guarded_fanout(
+                module,
+                &idx,
+                func,
+                root_region,
+                nid,
+                &mut seen_thetas,
+                report,
+            )? {
+                fused_any = true;
+                break;
+            }
             let Some(prod) = match_producer_theta(module, &idx, nid) else {
                 continue;
             };
+            if super::fanout::try_fuse_fanout(
+                module,
+                &idx,
+                func,
+                root_region,
+                &prod,
+                &mut seen_thetas,
+                report,
+            )? {
+                fused_any = true;
+                break;
+            }
             let Some(cons) = match_consumer_for_producer(module, &idx, func, &prod, report) else {
                 continue;
             };
@@ -152,7 +174,7 @@ fn match_producer_theta(
     })
 }
 
-fn match_counted_iv(
+pub(super) fn match_counted_iv(
     module: &ZirModule,
     idx: &UseDefIndex,
     theta_ins: &[ValueId],
@@ -194,7 +216,7 @@ fn resolve_invariant_in_theta(
     Some(val)
 }
 
-fn match_carrier_append(
+pub(super) fn match_carrier_append(
     module: &ZirModule,
     idx: &UseDefIndex,
     theta_ins: &[ValueId],
@@ -253,22 +275,6 @@ fn match_carrier_append(
         }
     }
     None
-}
-
-fn is_empty_carrier(module: &ZirModule, idx: &UseDefIndex, val: ValueId) -> Option<CarrierKind> {
-    let nid = idx.def_of(val)?;
-    let empty_ins = module.node_inputs(nid).is_some_and(<[ValueId]>::is_empty);
-    match node_kind(module, nid) {
-        Some(NodeKind::Prim(PrimOp::BytesMake)) if empty_ins => Some(CarrierKind::Bytes),
-        Some(NodeKind::Prim(PrimOp::ArrayMake)) if empty_ins => Some(CarrierKind::Array),
-        Some(NodeKind::Prim(PrimOp::SeqMake)) if empty_ins => Some(CarrierKind::Seq),
-        Some(NodeKind::Const(cid)) => match module.const_val(cid) {
-            Some(ConstVal::Bytes(bs)) if bs.is_empty() => Some(CarrierKind::Bytes),
-            Some(ConstVal::Str(s)) if s.is_empty() => Some(CarrierKind::Utf8String),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 fn extract_singleton_elem(
@@ -390,7 +396,7 @@ fn find_len_and_consumer_theta(
     clippy::too_many_arguments,
     reason = "consumer get matcher validates carrier kind, ASCII safety, induction var, and skip reporting"
 )]
-fn match_consumer_get(
+pub(super) fn match_consumer_get(
     module: &ZirModule,
     idx: &UseDefIndex,
     func: FuncId,
@@ -439,7 +445,7 @@ fn match_consumer_get(
         .flatten()
 }
 
-fn find_bridge_or_direct(
+pub(super) fn find_bridge_or_direct(
     module: &ZirModule,
     idx: &UseDefIndex,
     func: FuncId,

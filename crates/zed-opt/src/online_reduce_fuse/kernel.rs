@@ -261,3 +261,93 @@ pub fn epilogue_norm_fused(op: &EpilogueOperands<'_>, act: &dyn Fn(f64) -> f64) 
     epilogue_norm_fused_into(op, act, &mut h, &mut out);
     out
 }
+
+/// Horizontal-fanout streaming summary (`sum`, `min`, `max`, `count`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamingStats {
+    /// Strict left-to-right IEEE-754 sum (`0.0` when empty).
+    pub sum: f64,
+    /// Strict left-to-right minimum (`+Inf` when empty).
+    pub min: f64,
+    /// Strict left-to-right maximum (`-Inf` when empty).
+    pub max: f64,
+    /// Element count.
+    pub count: u64,
+}
+
+const fn min_select(x: f64, m: f64) -> f64 {
+    if x < m { x } else { m }
+}
+
+/// Unfused 4-pass reference computing `(sum, min, max, count)` over `xs`.
+#[must_use]
+pub fn streaming_stats_reference(xs: &[f64]) -> StreamingStats {
+    let sum = xs.iter().fold(0.0, |a, &x| a + x);
+    let min = xs.iter().fold(f64::INFINITY, |m, &x| min_select(x, m));
+    let max = xs.iter().fold(f64::NEG_INFINITY, |m, &x| max_select(x, m));
+    let count = xs.len() as u64;
+    StreamingStats {
+        sum,
+        min,
+        max,
+        count,
+    }
+}
+
+/// Single-pass zero-allocation horizontal-fanout reduction computing
+/// `(sum, min, max, count)` in exact left-to-right order (bit-identical to
+/// [`streaming_stats_reference`]).
+#[must_use]
+pub fn streaming_stats_fused(xs: &[f64]) -> StreamingStats {
+    let mut sum = 0.0;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut count = 0_u64;
+    for &x in xs {
+        sum += x;
+        min = min_select(x, min);
+        max = max_select(x, max);
+        count += 1;
+    }
+    StreamingStats {
+        sum,
+        min,
+        max,
+        count,
+    }
+}
+
+/// Single-pass Welford online statistics summary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WelfordStats {
+    /// Sample count.
+    pub count: u64,
+    /// Online running mean (`0.0` when empty).
+    pub mean: f64,
+    /// Sum of squared deviations from the running mean (`M2`).
+    pub m2: f64,
+    /// Population variance (`m2 / count`, `0.0` when empty).
+    pub variance: f64,
+}
+
+/// Single-pass zero-allocation Welford online mean/variance reduction.
+#[must_use]
+pub fn welford_stats_fused(xs: &[f64]) -> WelfordStats {
+    let mut count = 0_u64;
+    let mut mean = 0.0;
+    let mut m2 = 0.0;
+    for &x in xs {
+        count += 1;
+        let delta = x - mean;
+        mean += delta / (count as f64);
+        let delta2 = x - mean;
+        m2 += delta * delta2;
+    }
+    let variance = if count == 0 { 0.0 } else { m2 / (count as f64) };
+    WelfordStats {
+        count,
+        mean,
+        m2,
+        variance,
+    }
+}

@@ -11,7 +11,8 @@ use zed_zir::{
 use super::{
     AttnOperands, EpilogueOperands, ReduceFuseConfig, attention_fused, attention_reference,
     body_of, builder_of, classify, epilogue_norm_fused, epilogue_norm_reference, indexed_buffers,
-    is_max_select, levels, plan_reduce_fusion, uses_exp,
+    is_max_select, levels, plan_reduce_fusion, streaming_stats_fused, streaming_stats_reference,
+    uses_exp, welford_stats_fused,
 };
 use crate::ml_view::MlView;
 
@@ -412,4 +413,35 @@ fn builder_of_and_ml_view_cover_direct_apply_const_acc_and_forwarded_gamma() {
     assert!(v_exp.loops_feeding(eo2[0], 0).is_empty());
     assert!(v_exp.loop_of(eo2[0]).is_none());
     assert!(v_exp.loop_of(ValueId(99_999)).is_none());
+}
+
+#[test]
+fn streaming_stats_and_welford_single_pass_parity() {
+    let cases: &[&[f64]] = &[
+        &[],
+        &[4.25],
+        &[-0.0, 0.0, -3.5, 7.25, 1.5, -9.0, 2.75],
+        &[10.0, 10.0, 10.0, 10.0],
+    ];
+    for &xs in cases {
+        let r = streaming_stats_reference(xs);
+        let f = streaming_stats_fused(xs);
+        assert_eq!(r.sum.to_bits(), f.sum.to_bits());
+        assert_eq!(r.min.to_bits(), f.min.to_bits());
+        assert_eq!(r.max.to_bits(), f.max.to_bits());
+        assert_eq!(r.count, f.count);
+        let w = welford_stats_fused(xs);
+        assert_eq!(w.count, xs.len() as u64);
+        if xs.is_empty() {
+            assert_eq!((w.mean, w.m2, w.variance), (0.0, 0.0, 0.0));
+        } else {
+            let ref_mean = r.sum / (xs.len() as f64);
+            let ref_var = xs
+                .iter()
+                .fold(0.0, |a, &x| a + (x - ref_mean) * (x - ref_mean))
+                / (xs.len() as f64);
+            assert!((w.mean - ref_mean).abs() <= 1e-12);
+            assert!((w.variance - ref_var).abs() <= 1e-12);
+        }
+    }
 }

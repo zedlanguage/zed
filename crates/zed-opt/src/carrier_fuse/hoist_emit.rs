@@ -15,15 +15,25 @@ use super::hoist::{ConsumerInfo, ProducerInfo};
 use super::rewrite::{ZirEmit, make_cert, replace_value_in_tree, splice_tail_before};
 use super::{CarrierFuseReport, CarrierKind, ElidedCarrierPlan};
 
-struct NodeSnap {
+pub(super) struct BranchSnap {
+    params: Vec<(ValueId, EdgeFact)>,
+    snaps: FxHashMap<ValueId, NodeSnap>,
+    results: Vec<ValueId>,
+}
+
+pub(super) struct NodeSnap {
     kind: NodeKind,
     const_val: Option<ConstVal>,
     inputs: Vec<ValueId>,
+    gamma_branches: Vec<BranchSnap>,
     out_fact: EdgeFact,
     span: Span,
 }
 
-fn snapshot_region_defs(module: &ZirModule, rid: RegionId) -> FxHashMap<ValueId, NodeSnap> {
+pub(super) fn snapshot_region_defs(
+    module: &ZirModule,
+    rid: RegionId,
+) -> FxHashMap<ValueId, NodeSnap> {
     let mut map = FxHashMap::default();
     let nodes = module
         .regions
@@ -37,12 +47,35 @@ fn snapshot_region_defs(module: &ZirModule, rid: RegionId) -> FxHashMap<ValueId,
                 NodeKind::Const(cid) => module.const_val(cid).cloned(),
                 _ => None,
             };
+            let gamma_branches = match node.kind {
+                NodeKind::Gamma { branches } => module
+                    .gamma_branches(branches)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&br| {
+                        let reg = module.regions.get(br);
+                        let params = reg
+                            .map_or(&[][..], |r| r.params.as_slice())
+                            .iter()
+                            .map(|&p| (p, module.edge_fact(p).cloned().unwrap_or_default()))
+                            .collect();
+                        let results = reg.map_or_else(Vec::new, |r| r.results.clone());
+                        BranchSnap {
+                            params,
+                            snaps: snapshot_region_defs(module, br),
+                            results,
+                        }
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
             map.insert(
                 out_v,
                 NodeSnap {
                     kind: node.kind,
                     const_val,
                     inputs: module.node_inputs(nid).unwrap_or(&[]).to_vec(),
+                    gamma_branches,
                     out_fact: module.edge_fact(out_v).cloned().unwrap_or_default(),
                     span: module.node_span(nid).unwrap_or_else(Span::synthetic),
                 },
@@ -241,7 +274,7 @@ fn build_fused_results(
     results
 }
 
-fn record_fused_cert(
+pub(super) fn record_fused_cert(
     func: FuncId,
     prod: &ProducerInfo,
     cons: &ConsumerInfo,
@@ -260,7 +293,7 @@ fn record_fused_cert(
     report.certs.push(make_cert(func, prod.carrier, plan));
 }
 
-fn clone_snap(
+pub(super) fn clone_snap(
     e: &mut ZirEmit,
     snaps: &FxHashMap<ValueId, NodeSnap>,
     val: ValueId,
@@ -283,6 +316,36 @@ fn clone_snap(
             e.c_const(dst_region, cval, snap.out_fact.clone(), snap.span)
         }
         NodeKind::Prim(op) => e.prim(dst_region, op, &new_ins, snap.out_fact.clone(), snap.span),
+        NodeKind::Gamma { .. } if !new_ins.is_empty() && !snap.gamma_branches.is_empty() => {
+            let mut new_branches = Vec::with_capacity(snap.gamma_branches.len());
+            for br in &snap.gamma_branches {
+                let specs: Vec<ParamSpec> = br
+                    .params
+                    .iter()
+                    .map(|(_, fact)| ParamSpec::new(fact.clone()))
+                    .collect();
+                let (new_br, br_params) = e.region(RegionKind::GammaBranch, &specs);
+                let mut bmap = vmap.clone();
+                for ((old_p, _), &new_p) in br.params.iter().zip(&br_params) {
+                    bmap.insert(*old_p, new_p);
+                }
+                let new_res: Vec<ValueId> = br
+                    .results
+                    .iter()
+                    .map(|&r| clone_snap(e, &br.snaps, r, new_br, &mut bmap))
+                    .collect();
+                e.set_results(new_br, &new_res);
+                new_branches.push(new_br);
+            }
+            e.gamma(
+                dst_region,
+                new_ins[0],
+                &new_ins[1..],
+                &new_branches,
+                std::slice::from_ref(&snap.out_fact),
+                snap.span,
+            )
+        }
         _ => val,
     };
     vmap.insert(val, new_out);

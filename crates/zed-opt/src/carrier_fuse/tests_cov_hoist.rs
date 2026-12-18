@@ -15,7 +15,7 @@ use zed_zir::{
 use super::analysis::{UseDefIndex, bounded_int_range, is_ascii_known, is_pure_region};
 use super::rewrite::ZirEmit;
 use super::tests_cov::emit_valid_bytes_producer;
-use super::{CarrierFuseConfig, fuse_carriers};
+use super::{CarrierFuseConfig, fuse_carriers, verify_carrier_fuse_cert};
 
 type Res = Result<(), Box<dyn Error>>;
 const SP: Span = Span::synthetic();
@@ -321,5 +321,108 @@ fn hoist_extra_edge_cases_for_full_branch_closure() -> Res {
     let mut m = b.finish();
     let rep = fuse_carriers(&mut m, &mut interner, CarrierFuseConfig::default())?;
     assert_eq!(rep.stats.bytes_streams_fused, 0);
+    Ok(())
+}
+
+fn farr_int() -> EdgeFact {
+    EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)))
+}
+
+#[test]
+fn horizontal_fanout_fuses_sum_and_gamma_max_into_single_theta() -> Res {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let fname = interner.intern("fanout_sum_max");
+    let (root, rparams) = b.create_region(RegionKind::Function, &[ParamSpec::new(fi())])?;
+    let (_, c0) = b.emit_const(root, ConstVal::Int(Int::from(0)), fi(), SP)?;
+    let (_, empty_arr) = b.emit_prim(root, PrimOp::ArrayMake, &[], farr_int(), SP)?;
+
+    // Producer: build [0..n) via ArrayPush
+    let (pb, pp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[
+            ParamSpec::new(fi()),
+            ParamSpec::new(farr_int()),
+            ParamSpec::new(fi()),
+        ],
+    )?;
+    let (_, p1) = b.emit_const(pb, ConstVal::Int(Int::from(1)), fi(), SP)?;
+    let (_, piv) = b.emit_prim(pb, PrimOp::Add, &[pp[0], p1], fi(), SP)?;
+    let (_, plt) = b.emit_prim(pb, PrimOp::Lt, &[piv, pp[2]], fb(), SP)?;
+    let (_, ppush) = b.emit_prim(pb, PrimOp::ArrayPush, &[pp[1], pp[0]], farr_int(), SP)?;
+    b.set_region_results(pb, &[plt, piv, ppush, pp[2]])?;
+    let (_, p_outs) = b.emit_theta(
+        root,
+        pb,
+        &[c0, empty_arr, rparams[0]],
+        &[fi(), farr_int(), fi()],
+        SP,
+    )?;
+    let arr_v = p_outs[1];
+    let (_, len_v) = b.emit_prim(root, PrimOp::ArrayLen, &[arr_v], fi(), SP)?;
+
+    // Consumer 1: sum(arr)
+    let (c1b, c1p) = b.create_region(
+        RegionKind::ThetaBody,
+        &[
+            ParamSpec::new(fi()),
+            ParamSpec::new(farr_int()),
+            ParamSpec::new(fi()),
+            ParamSpec::new(fi()),
+        ],
+    )?;
+    let (_, k1) = b.emit_const(c1b, ConstVal::Int(Int::from(1)), fi(), SP)?;
+    let (_, i1) = b.emit_prim(c1b, PrimOp::Add, &[c1p[0], k1], fi(), SP)?;
+    let (_, lt1) = b.emit_prim(c1b, PrimOp::Lt, &[i1, c1p[2]], fb(), SP)?;
+    let (_, g1) = b.emit_prim(c1b, PrimOp::ArrayGet, &[c1p[1], c1p[0]], fi(), SP)?;
+    let (_, s1) = b.emit_prim(c1b, PrimOp::Add, &[c1p[3], g1], fi(), SP)?;
+    b.set_region_results(c1b, &[lt1, i1, c1p[1], c1p[2], s1])?;
+    let (_, c1_outs) = b.emit_theta(
+        root,
+        c1b,
+        &[c0, arr_v, len_v, c0],
+        &[fi(), farr_int(), fi(), fi()],
+        SP,
+    )?;
+
+    // Consumer 2: max(arr) via Gamma branch inside Theta body
+    let (c2b, c2p) = b.create_region(
+        RegionKind::ThetaBody,
+        &[
+            ParamSpec::new(fi()),
+            ParamSpec::new(farr_int()),
+            ParamSpec::new(fi()),
+            ParamSpec::new(fi()),
+        ],
+    )?;
+    let (_, k2) = b.emit_const(c2b, ConstVal::Int(Int::from(1)), fi(), SP)?;
+    let (_, i2) = b.emit_prim(c2b, PrimOp::Add, &[c2p[0], k2], fi(), SP)?;
+    let (_, lt2) = b.emit_prim(c2b, PrimOp::Lt, &[i2, c2p[2]], fb(), SP)?;
+    let (_, g2) = b.emit_prim(c2b, PrimOp::ArrayGet, &[c2p[1], c2p[0]], fi(), SP)?;
+    let (_, gt2) = b.emit_prim(c2b, PrimOp::Gt, &[g2, c2p[3]], fb(), SP)?;
+    let g_specs = [ParamSpec::new(fi()), ParamSpec::new(fi())];
+    let (bf, bpf) = b.create_region(RegionKind::GammaBranch, &g_specs)?;
+    b.set_region_results(bf, &[bpf[1]])?;
+    let (bt, bpt) = b.create_region(RegionKind::GammaBranch, &g_specs)?;
+    b.set_region_results(bt, &[bpt[0]])?;
+    let (_, mx2) = b.emit_gamma(c2b, gt2, &[g2, c2p[3]], &[bf, bt], &[fi()], SP)?;
+    b.set_region_results(c2b, &[lt2, i2, c2p[1], c2p[2], mx2[0]])?;
+    let (_, c2_outs) = b.emit_theta(
+        root,
+        c2b,
+        &[c0, arr_v, len_v, c0],
+        &[fi(), farr_int(), fi(), fi()],
+        SP,
+    )?;
+
+    let (_, total) = b.emit_prim(root, PrimOp::Add, &[c1_outs[3], c2_outs[3]], fi(), SP)?;
+    b.set_region_results(root, &[total])?;
+    b.add_function(fname, root, true, SP)?;
+    let mut m = b.finish();
+
+    let rep = fuse_carriers(&mut m, &mut interner, CarrierFuseConfig::release())?;
+    assert_eq!(rep.stats.array_seq_streams_fused, 2);
+    assert_eq!(rep.certs.len(), 2);
+    assert!(rep.certs.iter().all(verify_carrier_fuse_cert));
     Ok(())
 }
