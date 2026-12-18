@@ -212,12 +212,11 @@ size_eq(a: SizeExpr, b: SizeExpr) -> bool = match a {
 /// Formatted string.
 nl_display(nl: NonLinearSize) -> Utf8String = match nl {
   #product(factors) -> loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < factors.len();
-    sep = if i > 0 then " * " else "";
     fac = factors[i] else #outOfBounds -> size_from_int(0);
-    out' = out ++ sep ++ "(" ++ size_display(fac) ++ ")";
-  }.out,
+    parts' = parts.push("(" ++ size_display(fac) ++ ")");
+  }.parts.concat(" * "),
   #sum(lhs, subtract, rhs) -> {
     op = if subtract then "-" else "+";
     "(" ++ size_display(lhs) ++ " " ++ op ++ " " ++ size_display(rhs) ++ ")"

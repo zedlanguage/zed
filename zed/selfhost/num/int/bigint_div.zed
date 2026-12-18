@@ -203,23 +203,23 @@ limbs_to_dec(xs: [int]) -> Utf8String {
     }.rev;
     // Emit top chunk unpadded, and every lower chunk zero-padded to exactly 9 digits.
     loop i {
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       while i < chunks.len;
       idx = chunks.len - 1 - i;
       c = limb_at(chunks, idx);
       part = int_dec_str(c);
       if i == 0 {
-        out' = part;
+        parts' = parts.push(part);
       } else {
         pad_len = DEC_CHUNK_DIGITS - part.byte_len;
         pad = loop p {
-          initial .s = "";
+          initial .zs: [Utf8String] = [];
           while p < pad_len;
-          s' = s ++ "0";
-        }.s;
-        out' = out ++ pad ++ part;
+          zs' = zs.push("0");
+        }.zs.concat("");
+        parts' = parts.push(pad ++ part);
       };
-    }.out
+    }.parts.concat("")
   }
 }
 

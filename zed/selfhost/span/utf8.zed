@@ -182,8 +182,8 @@ local has_cr_byte(bs: Bytes) -> bool {
 /// and heap bytes.
 ///
 /// Mirrors `zed_span::line_index::normalize_crlf_alloc`: slices each contiguous `\r`-free segment via $O(1)$
-/// zero-copy `Bytes.slice`, converts only that segment to `Utf8String`, and concatenates onto a balanced Rope
-/// via `++` ($O(1)$-amortized per chunk) to avoid quadratic buffer copying.
+/// zero-copy `Bytes.slice`, collects segments into a `[Utf8String]` array, and joins once via `.concat("\n")`
+/// in strict $O(N)$ time and heap bytes without quadratic copying.
 ///
 /// ## Params
 /// - [bs]: Raw UTF-8 bytes known to contain at least one `\r` (`0x0D`) byte.
@@ -192,11 +192,11 @@ local has_cr_byte(bs: Bytes) -> bool {
 /// Normalized `Utf8String` with all line breaks encoded as `\n`.
 local normalize_crlf_alloc(bs: Bytes) -> Utf8String {
   n = bs.len;
-  // Walk byte-by-byte, flushing each maximal `\r`-free segment onto a Rope accumulator in O(N) total.
+  // Walk byte-by-byte, pushing each maximal `\r`-free segment onto a chunk buffer in O(N) total.
   st = loop {
     initial i = 0;
     initial .seg_start = 0;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < n;
     b = bs.get(i) else #outOfBounds -> 0;
     if b == K[#utf8_ascii_cr] {
@@ -205,18 +205,18 @@ local normalize_crlf_alloc(bs: Bytes) -> Utf8String {
       // Consume both bytes of `\r\n`, or just the lone `\r`.
       next_is_lf = i + 1 < n && (bs.get(i + 1) else #outOfBounds -> 0) == K[#utf8_ascii_lf];
       next_i = if next_is_lf then i + K[#utf8_crlf_len] else i + 1;
-      out' = out ++ seg ++ "\n";
+      parts' = parts.push(seg);
       seg_start' = next_i;
       i' = next_i;
     } else {
       i' = i + 1;
     };
   };
-  // Append the final trailing segment `[seg_start, n)` after the last `\r`.
+  // Append the final trailing segment `[seg_start, n)` after the last `\r` and join once with `\n`.
   tail = if st.seg_start < n { str_from_bytes(bs.slice(st.seg_start, n)) else #badEncoding -> "" } else {
     ""
   };
-  st.out ++ tail
+  st.parts.push(tail).concat("\n")
 }
 
 /// Normalizes `\r\n` and standalone `\r` line endings to `\n`, preserving copy-on-write provenance via

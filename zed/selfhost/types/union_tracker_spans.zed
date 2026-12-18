@@ -398,28 +398,24 @@ or_alt_shadowed_by_prev_lits(pats: PatArena, prev_alts: [int], alt: int) -> bool
     }.all_hit
   },
   #rats(rats) -> {
-    er: [Rat] = [];
+    erm: Map((int, int), bool) = {};
     dummy = rat_from_int(0);
     prev_r = loop i {
       while i < prev_alts.len;
-      initial .acc = er;
+      initial .acc = erm;
       (_, rs) = collect_top_or_lits(pats, prev_alts[i] else #outOfBounds -> -1);
       acc' = loop k {
-        initial .out = acc;
+        initial .m = acc;
         while k < rs.len;
-        out' = out.push(rs[k] else #outOfBounds -> dummy);
-      }.out;
+        rk = rs[k] else #outOfBounds -> dummy;
+        m' = m.set((rk.num, rk.den), true);
+      }.m;
     }.acc;
     loop i {
       while i < rats.len;
       initial .all_hit = true;
       r = rats[i] else #outOfBounds -> dummy;
-      hit = loop j {
-        while j < prev_r.len;
-        initial .eq = false;
-        eq' = eq || rat_eq(prev_r[j] else #outOfBounds -> dummy, r);
-      }.eq;
-      all_hit' = all_hit && hit;
+      all_hit' = all_hit && prev_r.contains((r.num, r.den));
     }.all_hit
   },
 };

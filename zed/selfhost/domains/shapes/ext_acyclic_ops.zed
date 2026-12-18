@@ -339,14 +339,7 @@ local scale_iv_rat(iv: Interval, coeff: Rat) -> (BoundRat, BoundRat) {
 /// - [b]: Right bound.
 ///
 /// ## Returns
-/// Sum [BoundRat].
-local brat_add(a: BoundRat, b: BoundRat) -> BoundRat = match a {
-  #negInf -> #negInf,
-  #posInf -> #posInf,
-  #fin(ra) -> match b { #negInf -> #negInf, #posInf -> #posInf, #fin(rb) -> #fin(r: rat_add(ra, rb)) },
-};
-
-/// Propagates interval bounds across one constraint row for every variable appearing in it.
+/// Sum [BoundRat]. Propagates interval bounds across one constraint row for every variable appearing in it.
 ///
 /// ## Params
 /// - [bounds]: Current intervals.
@@ -354,31 +347,54 @@ local brat_add(a: BoundRat, b: BoundRat) -> BoundRat = match a {
 ///
 /// ## Returns
 /// `#ok(bounds:, changed:)` or `#unsat`.
+local other_bound_sum(fin_sum: Rat, inf_cnt: int, cur: BoundRat) -> BoundRat = match cur {
+  #fin(r) -> if inf_cnt == 0 then #fin(r: rat_sub(fin_sum, r)) else #negInf,
+  _ -> if inf_cnt == 1 then #fin(r: fin_sum) else #negInf,
+};
+
+local update_bound_agg(fin_sum: Rat, inf_cnt: int, old_b: BoundRat, new_b: BoundRat) -> (Rat, int) {
+  (f1, c1) = match old_b { #fin(r) -> (rat_sub(fin_sum, r), inf_cnt), _ -> (fin_sum, inf_cnt - 1) };
+  match new_b { #fin(r) -> (rat_add(f1, r), c1), _ -> (f1, c1 + 1) }
+}
+
 propagate_row(bounds: [Interval], row: LinearConstraint) -> #ok(bounds: [Interval], changed: bool) | #unsat {
   use_upper = row.op == #eq || row.op == #le || row.op == #lt;
   use_lower = row.op == #eq || row.op == #ge || row.op == #gt;
   up_op: CmpOp = if row.op == #lt then #lt else #le;
   lo_op: CmpOp = if row.op == #gt then #gt else #ge;
+  def_t = LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
+  pre = loop j {
+    initial .tlo: [BoundRat] = [];
+    initial .thi: [BoundRat] = [];
+    initial .flo = rat_zero();
+    initial .fhi = rat_zero();
+    initial .ilo = 0;
+    initial .ihi = 0;
+    while j < row.terms.len();
+    tj = row.terms[j] else #outOfBounds -> def_t;
+    (s_lo, s_hi) = scale_iv_rat(bounds[tj.var.raw] else #outOfBounds -> iv_top(), tj.coeff);
+    tlo' = tlo.push(s_lo);
+    thi' = thi.push(s_hi);
+    (flo', ilo') = match s_lo { #fin(r) -> (rat_add(flo, r), ilo), _ -> (flo, ilo + 1) };
+    (fhi', ihi') = match s_hi { #fin(r) -> (rat_add(fhi, r), ihi), _ -> (fhi, ihi + 1) };
+  };
   st = loop k {
     initial .b = bounds;
+    initial .flo = pre.flo;
+    initial .fhi = pre.fhi;
+    initial .ilo = pre.ilo;
+    initial .ihi = pre.ihi;
     initial .ch = false;
     initial .bad = false;
     while k < row.terms.len() && !bad;
-    tk = row.terms[k] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
-    others = loop j {
-      initial .olo: BoundRat = #fin(r: rat_zero());
-      initial .ohi: BoundRat = #fin(r: rat_zero());
-      while j < row.terms.len();
-      if j != k {
-        tj = row.terms[j] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
-        (s_lo, s_hi) = scale_iv_rat(b[tj.var.raw] else #outOfBounds -> iv_top(), tj.coeff);
-        olo' = brat_add(olo, s_lo);
-        ohi' = brat_add(ohi, s_hi);
-      };
-    };
+    tk = row.terms[k] else #outOfBounds -> def_t;
+    cur_lo = pre.tlo[k] else #outOfBounds -> #negInf;
+    cur_hi = pre.thi[k] else #outOfBounds -> #posInf;
+    olo = other_bound_sum(flo, ilo, cur_lo);
+    ohi = other_bound_sum(fhi, ihi, cur_hi);
     old_v = b[tk.var.raw] else #outOfBounds -> iv_top();
     r1 = if use_upper {
-      match others.olo { #fin(ol) -> tighten_unary(b, tk, up_op, rat_sub(row.rhs, ol)), _ -> #ok(bounds: b) }
+      match olo { #fin(ol) -> tighten_unary(b, tk, up_op, rat_sub(row.rhs, ol)), _ -> #ok(bounds: b) }
     } else { #ok(bounds: b) };
     match r1 {
       #unsat -> {
@@ -386,10 +402,7 @@ propagate_row(bounds: [Interval], row: LinearConstraint) -> #ok(bounds: [Interva
       },
       #ok(nb1) -> {
         r2 = if use_lower {
-          match others.ohi {
-            #fin(oh) -> tighten_unary(nb1, tk, lo_op, rat_sub(row.rhs, oh)),
-            _ -> #ok(bounds: nb1),
-          }
+          match ohi { #fin(oh) -> tighten_unary(nb1, tk, lo_op, rat_sub(row.rhs, oh)), _ -> #ok(bounds: nb1) }
         } else { #ok(bounds: nb1) };
         match r2 {
           #unsat -> {
@@ -399,6 +412,9 @@ propagate_row(bounds: [Interval], row: LinearConstraint) -> #ok(bounds: [Interva
             new_v = nb2[tk.var.raw] else #outOfBounds -> iv_top();
             if !iv_eq(new_v, old_v) {
               ch' = true;
+              (ns_lo, ns_hi) = scale_iv_rat(new_v, tk.coeff);
+              (flo', ilo') = update_bound_agg(flo, ilo, cur_lo, ns_lo);
+              (fhi', ihi') = update_bound_agg(fhi, ihi, cur_hi, ns_hi);
             };
             b' = nb2;
           },

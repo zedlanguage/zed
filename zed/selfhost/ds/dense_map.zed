@@ -4,6 +4,7 @@
 //! lazy factory insertion (`get_or_insert_with`), deterministic ascending-ID iteration, and semantic equality
 //! independent of trailing vacant slot capacity.
 
+import ds.error.{DsError};
 import ds.id.{set_bool, set_int, set_str, u32_max};
 
 /// Dense side-table mapping zero-based `u32` handles to optional `int` values.
@@ -188,6 +189,26 @@ dense_map_get_or_insert_with(m: DenseMap, id: int, f: () -> int) -> (DenseMap, i
   && id < m.present.len
   && (m.present[id] else #outOfBounds -> false) { (m, m.values[id] else #outOfBounds -> 0) } else {
   // Compute factory value once and store it via dense_map_insert.
+  val = f();
+  (m2, _prev) = dense_map_insert(m, id, val);
+  (m2, val)
+};
+
+/// Fallible variant of [dense_map_get_or_insert_with] that rejects negative or `u32::MAX` sentinel handles
+/// without invoking [f].
+///
+/// Mirrors `DenseMap::try_get_or_insert_with` in `crates/zed-ds/src/arena.rs`.
+///
+/// ## Params
+/// - [m]: Owned dense map.
+/// - [id]: Zero-based handle index.
+/// - [f]: Zero-argument factory invoked only when [id] is valid and absent.
+///
+/// ## Returns
+/// Pair `(next_map, val)` on success, or `#capacityOverflow("dense_map")` when [id] is out of range.
+dense_map_try_get_or_insert_with(m: DenseMap, id: int, f: () -> int) -> (DenseMap, int) | DsError = if id < 0
+  || id >= u32_max() { #capacityOverflow("dense_map") } else if id < m.present.len
+  && (m.present[id] else #outOfBounds -> false) { (m, m.values[id] else #outOfBounds -> 0) } else {
   val = f();
   (m2, _prev) = dense_map_insert(m, id, val);
   (m2, val)

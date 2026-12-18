@@ -400,7 +400,11 @@ arena_inter(arena: TypeArena, members: [TypeId]) -> ArenaId {
     } else {
       match arena_get(arena, id) {
         #inter(children) -> {
-          stack' = s0 ++ children;
+          stack' = loop ci {
+            initial .acc: [TypeId] = s0;
+            while ci < children.len;
+            acc' = acc.push(children[ci] else #outOfBounds -> def_id);
+          }.acc;
         },
         _ -> {
           stack' = s0;

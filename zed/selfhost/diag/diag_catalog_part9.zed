@@ -243,10 +243,10 @@ local blob_part9_c5() -> Utf8String = "E_CRYPTOSAFE_SECRET_ALLOC\tSecret-depende
 local blob_part9_c6() -> Utf8String = "W_DEPRECATED_FILTER\tDeprecated `.filter` collection metho"
   ++ "d\tW\t`.filter` is deprecated in favor of canonical `.where`; a behavior-preserving repair"
   ++ " rewrites `.filter` to `.where`.\tdesign/03-core-calculus-and-semantics/03-collections-and-"
-  ++ "remapping.md \u{00a7}3\txs.filter(x -> x > 0)\txs.where(x -> x > 0)\tP\nW_WHERE_MATCH_E"
+  ++ "remapping.md \u{00a7}3.3\txs.filter(x -> x > 0)\txs.where(x -> x > 0)\tB\nW_WHERE_MATCH_E"
   ++ "MPTY\t`for ... where match` has no matching arms\tW\tA `for ... where match` comprehensio"
   ++ "n has no matching arms or only unreachable arms and always evaluates to `[]`.\tdesign/03-co"
-  ++ "re-calculus-and-semantics/03-collections-and-remapping.md \u{00a7}3\tfor x in xs where mat"
+  ++ "re-calculus-and-semantics/03-collections-and-remapping.md \u{00a7}3.3\tfor x in xs where mat"
   ++ "ch x { }\tAdd at least one matching arm or replace the empty comprehension with `[]`.\tL\n";
 
 /// Returns all 49 offline `RuleExplain` entries in catalog part 9.

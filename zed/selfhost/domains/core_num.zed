@@ -74,16 +74,22 @@ int_to_str(n: int) -> Utf8String = if n == 0 then "0" else if n < 0 then "-"
 
 local K = { #ascii_zero -> 48, #decimal_base -> 10, #bit_len_limb_bits -> 64 };
 
-local nat_to_str(n: int) -> Utf8String = loop {
-  // Accumulate least-significant decimal digits right-to-left.
-  initial rem = n;
-  initial .out: Utf8String = "";
-  while rem > 0;
-  digit = rem mod K[#decimal_base];
-  ch = from_codepoint(K[#ascii_zero] + digit);
-  out' = ch ++ out;
-  rem' = rem div K[#decimal_base];
-}.out;
+local nat_to_str(n: int) -> Utf8String {
+  rev = loop {
+    // Accumulate least-significant decimal digits in O(d).
+    initial rem = n;
+    initial .ds: [Utf8String] = [];
+    while rem > 0;
+    digit = rem mod K[#decimal_base];
+    ds' = ds.push(from_codepoint(K[#ascii_zero] + digit));
+    rem' = rem div K[#decimal_base];
+  }.ds;
+  loop i {
+    initial .parts: [Utf8String] = [];
+    while i < rev.len;
+    parts' = parts.push(rev[rev.len - 1 - i] else #outOfBounds -> "0");
+  }.parts.concat("")
+}
 
 /// Computes the exact binary bit length $\lfloor \log_2 |n| \rfloor + 1$ (`0` for `0`).
 ///

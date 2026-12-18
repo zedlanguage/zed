@@ -64,12 +64,11 @@ local outer_affine_key(oa: OptOuterAffine) -> Utf8String = if !oa.has { "N" } el
 /// Canonical length-prefixed array string.
 local int_arr_key(xs: [int]) -> Utf8String {
   body = loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < xs.len();
     v = xs[i] else #outOfBounds -> 0;
-    sep = if i > 0 then "," else "";
-    out' = out ++ sep ++ int_to_dec(v);
-  }.out;
+    parts' = parts.push(int_to_dec(v));
+  }.parts.concat(",");
   "[" ++ int_to_dec(xs.len()) ++ ":" ++ body ++ "]"
 }
 
@@ -82,12 +81,11 @@ local int_arr_key(xs: [int]) -> Utf8String {
 /// Canonical length-prefixed expression list string.
 local expr_arr_key(es: [KeyExpr]) -> Utf8String {
   body = loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < es.len();
     e = es[i] else #outOfBounds -> #constInt(n: 0);
-    sep = if i > 0 then "," else "";
-    out' = out ++ sep ++ key_expr_canon_key(e);
-  }.out;
+    parts' = parts.push(key_expr_canon_key(e));
+  }.parts.concat(",");
   "[" ++ int_to_dec(es.len()) ++ ":" ++ body ++ "]"
 }
 
@@ -100,12 +98,11 @@ local expr_arr_key(es: [KeyExpr]) -> Utf8String {
 /// Canonical length-prefixed term list string.
 local int_terms_key(ts: [IntTerm]) -> Utf8String {
   body = loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < ts.len();
     t = ts[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
-    sep = if i > 0 then "," else "";
-    out' = out ++ sep ++ int_to_dec(t.coord) ++ "*" ++ int_to_dec(t.coeff);
-  }.out;
+    parts' = parts.push(int_to_dec(t.coord) ++ "*" ++ int_to_dec(t.coeff));
+  }.parts.concat(",");
   "[" ++ int_to_dec(ts.len()) ++ ":" ++ body ++ "]"
 }
 
@@ -118,12 +115,11 @@ local int_terms_key(ts: [IntTerm]) -> Utf8String {
 /// Canonical length-prefixed rational term list string.
 local rat_terms_key(ts: [RatTerm]) -> Utf8String {
   body = loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < ts.len();
     t = ts[i] else #outOfBounds -> RatTerm(coord: 0, coeff: rat_zero());
-    sep = if i > 0 then "," else "";
-    out' = out ++ sep ++ int_to_dec(t.coord) ++ "*" ++ rat_to_dec(t.coeff);
-  }.out;
+    parts' = parts.push(int_to_dec(t.coord) ++ "*" ++ rat_to_dec(t.coeff));
+  }.parts.concat(",");
   "[" ++ int_to_dec(ts.len()) ++ ":" ++ body ++ "]"
 }
 
@@ -136,15 +132,14 @@ local rat_terms_key(ts: [RatTerm]) -> Utf8String {
 /// Canonical length-prefixed branch list string.
 local branches_key(brs: [PieceBranch]) -> Utf8String {
   body = loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < brs.len();
     seg = match brs[i] {
       #outOfBounds -> "",
       br -> interval_key(br.domain) ++ "=>" ++ key_expr_canon_key(br.expr),
     };
-    sep = if i > 0 then ";" else "";
-    out' = out ++ sep ++ seg;
-  }.out;
+    parts' = parts.push(seg);
+  }.parts.concat(";");
   "[" ++ int_to_dec(brs.len()) ++ ":" ++ body ++ "]"
 }
 

@@ -1,0 +1,80 @@
+//! 4-way differential parity workload for `selfhost.domains`, `selfhost.hash`, `selfhost.intern`,
+//! `selfhost.ds`, and `selfhost.types.bimap`.
+
+import domains.congruence.{cong_add, cong_contains, cong_meet_default, cong_new};
+import domains.interval.{iv_closed, iv_contains};
+import domains.low_float_round.{low_float_round_ratio_f64_bits};
+import ds.dense_map.{dense_map_new, dense_map_try_get_or_insert_with};
+import ds.id.{u32_max};
+import hash.digest.{digest_eq};
+import hash.hasher.{hasher_hash_str};
+import intern.interner.{interner_intern, interner_len, interner_new, sym_id};
+import intern.sym_map.{sym_map_new, sym_map_try_get_or_insert_with};
+import num.float.{F64_POS_INF_BITS};
+import types.bimap.{bimap_inv_involution, bimap_is_empty_checked, bimap_is_subtype_checked};
+import types.core_rt.fmt_num.{int_to_str, join_strs};
+
+/// Exercises `selfhost.types.bimap` soundness and `O(n)` `join_strs`.
+///
+/// ## Returns
+/// `1` when all checks pass, `0` otherwise.
+check_bimap_and_fmt() -> int {
+  bm = { key: 1, val: 2, total: true };
+  bm_ok = bimap_inv_involution(bm)
+    && bimap_is_empty_checked(true, false, false, true, false)
+    && !bimap_is_empty_checked(true, true, true, false, false)
+    && bimap_is_subtype_checked(false, true, false, true, true, true, true, true)
+    && bimap_is_subtype_checked(true, true, true, false, false, false, false, false);
+  str_ok = join_strs([int_to_str(10), int_to_str(20), int_to_str(30)], ",") == "10,20,30";
+  if bm_ok && str_ok then 1 else 0
+}
+
+/// Exercises `selfhost.domains` interval + congruence product and `#f128` saturate overflow parity.
+///
+/// ## Returns
+/// `1` when all checks pass, `0` otherwise.
+check_domains_product() -> int {
+  iv = iv_closed(#finite(v: 0), #finite(v: 20));
+  c1 = cong_new(4, 1);
+  c2 = cong_new(6, 5);
+  meet_ok = match cong_meet_default(c1, c2) {
+    #some(c) -> c.modulus == 12 && c.residue == 5 && cong_contains(c, 17) && iv_contains(iv, 17),
+    _ -> false,
+  };
+  sum_c = cong_add(c1, c2);
+  add_ok = sum_c.modulus == 2 && sum_c.residue == 0;
+  // `#f128` ratio exceeding `f64::MAX` must return `+Inf` even under `#saturate`.
+  huge = shl(1, 1025);
+  f128_inf_ok = low_float_round_ratio_f64_bits(#f128, huge, 1, false, #saturate) == F64_POS_INF_BITS;
+  if meet_ok && add_ok && f128_inf_ok then 1 else 0
+}
+
+/// Exercises `selfhost.hash`, `selfhost.intern`, and `selfhost.ds` parity invariants.
+///
+/// ## Returns
+/// `1` when all checks pass, `0` otherwise.
+check_hash_intern_ds() -> int {
+  d1 = hasher_hash_str(#source, "zed-foundations-audit");
+  d2 = hasher_hash_str(#source, "zed-foundations-audit");
+  d3 = hasher_hash_str(#source, "zed-foundations-other");
+  hash_ok = digest_eq(d1, d2) && !digest_eq(d1, d3);
+  (it1, s1) = interner_intern(interner_new(), "alpha");
+  (it2, s2) = interner_intern(it1, "beta");
+  (it3, s3) = interner_intern(it2, "alpha");
+  intern_ok = interner_len(it3) == 2 && s1.raw == s3.raw && s1.raw != s2.raw;
+  sm_ok = match sym_map_try_get_or_insert_with(sym_map_new(), sym_id(u32_max()), () -> 99) {
+    #none -> true,
+    _ -> false,
+  };
+  dm_ok = match dense_map_try_get_or_insert_with(dense_map_new(), u32_max(), () -> 99) {
+    #capacityOverflow(_) -> true,
+    _ -> false,
+  };
+  if hash_ok && intern_ok && sm_ok && dm_ok then 1 else 0
+}
+
+/// Entrypoint returning `111` when all three foundational parity groups pass.
+///
+/// ## Returns
+/// `111` (`100 * bimap + 10 * domains + hash_intern_ds`).
+main() -> int = check_bimap_and_fmt() * 100 + check_domains_product() * 10 + check_hash_intern_ds();

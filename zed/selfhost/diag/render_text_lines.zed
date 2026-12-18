@@ -145,7 +145,7 @@ local render_window_with_underlines(
     ++ "\n";
   blank_gutter = repeat_str(" ", gutter_w) ++ " " ++ p.gutter ++ "|" ++ p.reset ++ " ";
   loop i {
-    initial .out = src_row;
+    initial .rows: [Utf8String] = [src_row];
     while i < spans.len;
     row = match spans[i] {
       #outOfBounds -> "",
@@ -176,8 +176,8 @@ local render_window_with_underlines(
         },
       },
     };
-    out' = out ++ row;
-  }.out
+    rows' = rows.push(row);
+  }.rows.concat("")
 }
 
 /// Partitions long-line labels into non-clamping bounded windows (`C1-01`/`A1-17`).

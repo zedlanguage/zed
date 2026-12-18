@@ -113,57 +113,39 @@ local bool_cmp(a: bool, b: bool) -> int {
   if a == b { 0 } else if b { -1 } else { 1 }
 }
 
-/// Lexicographically compares two `[FacetArg]` lists element-by-element.
-///
-/// ## Params
-/// - [xs]: first argument list.
-/// - [ys]: second argument list.
-///
-/// ## Returns
-/// `-1` if `xs < ys`, `0` if equal, or `1` if `xs > ys`.
-local facet_arg_list_cmp(xs: [FacetArg], ys: [FacetArg]) -> int {
+local type CmpFrame = #pair(FacetArg, FacetArg) | #str(Utf8String, Utf8String) | #len(int, int);
+
+local push_list_cmp(stk: [CmpFrame], xs: [FacetArg], ys: [FacetArg]) -> [CmpFrame] {
   lim = min(xs.len, ys.len);
-  // Compare elements pairwise until the first differing index or shorter end.
-  ord = loop {
-    initial i = 0;
-    initial .res = 0;
-    while i < lim && res == 0;
-    ex = xs[i] else #outOfBounds -> #unit;
-    ey = ys[i] else #outOfBounds -> #unit;
-    i' = i + 1;
-    res' = facet_arg_cmp(ex, ey);
-  }.res;
-  if ord != 0 { ord } else { int_cmp(xs.len, ys.len) }
+  s1 = if xs.len != ys.len then stk.push(#len(xs.len, ys.len)) else stk;
+  loop i {
+    initial .out: [CmpFrame] = s1;
+    while i < lim;
+    idx = lim - 1 - i;
+    ex = xs[idx] else #outOfBounds -> #unit;
+    ey = ys[idx] else #outOfBounds -> #unit;
+    out' = out.push(#pair(ex, ey));
+  }.out
 }
 
-/// Lexicographically compares two `[FacetNamedField]` lists by `(key, val)`.
-///
-/// ## Params
-/// - [xs]: first named field list.
-/// - [ys]: second named field list.
-///
-/// ## Returns
-/// `-1` if `xs < ys`, `0` if equal, or `1` if `xs > ys`.
-local facet_arg_named_cmp(xs: [FacetNamedField], ys: [FacetNamedField]) -> int {
+local push_named_cmp(stk: [CmpFrame], xs: [FacetNamedField], ys: [FacetNamedField]) -> [CmpFrame] {
   lim = min(xs.len, ys.len);
   def_f = FacetNamedField(key: "", val: #unit);
-  // Compare each `(key, val)` pair lexicographically: key first, then value.
-  ord = loop {
-    initial i = 0;
-    initial .res = 0;
-    while i < lim && res == 0;
-    fx = xs[i] else #outOfBounds -> def_f;
-    fy = ys[i] else #outOfBounds -> def_f;
-    kc = str_cmp(fx.key, fy.key);
-    i' = i + 1;
-    res' = if kc != 0 { kc } else { facet_arg_cmp(fx.val, fy.val) };
-  }.res;
-  if ord != 0 { ord } else { int_cmp(xs.len, ys.len) }
+  s1 = if xs.len != ys.len then stk.push(#len(xs.len, ys.len)) else stk;
+  loop i {
+    initial .out: [CmpFrame] = s1;
+    while i < lim;
+    idx = lim - 1 - i;
+    fx = xs[idx] else #outOfBounds -> def_f;
+    fy = ys[idx] else #outOfBounds -> def_f;
+    out' = out.push(#pair(fx.val, fy.val)).push(#str(fx.key, fy.key));
+  }.out
 }
 
 /// Canonical total order on [FacetArg] matching Rust's derived `Ord` (`-1`, `0`, or `1`).
 ///
-/// Orders first by variant discriminant `0..=7`, then lexicographically by payload.
+/// Orders first by variant discriminant `0..=7`, then lexicographically by payload using an explicit
+/// iterative stack with zero recursion.
 ///
 /// ## Params
 /// - [a]: first facet argument.
@@ -171,22 +153,62 @@ local facet_arg_named_cmp(xs: [FacetNamedField], ys: [FacetNamedField]) -> int {
 ///
 /// ## Returns
 /// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
-facet_arg_cmp(a: FacetArg, b: FacetArg) -> int {
-  ta = facet_arg_tag(a);
-  tb = facet_arg_tag(b);
-  if ta != tb { int_cmp(ta, tb) } else {
-    match a {
-      #unit -> 0,
-      #bool(ba) -> match b { #bool(bb) -> bool_cmp(ba, bb), _ -> 0 },
-      #int(na) -> match b { #int(nb) -> int_cmp(na, nb), _ -> 0 },
-      #atom(sa) -> match b { #atom(sb) -> str_cmp(sa, sb), _ -> 0 },
-      #str(sa) -> match b { #str(sb) -> str_cmp(sa, sb), _ -> 0 },
-      #latticeElem(ea) -> match b { #latticeElem(eb) -> int_cmp(ea, eb), _ -> 0 },
-      #list(xs) -> match b { #list(ys) -> facet_arg_list_cmp(xs, ys), _ -> 0 },
-      #named(xs) -> match b { #named(ys) -> facet_arg_named_cmp(xs, ys), _ -> 0 },
-    }
-  }
-}
+facet_arg_cmp(a: FacetArg, b: FacetArg) -> int = loop {
+  initial .stk: [CmpFrame] = [#pair(a, b)];
+  initial .res = 0;
+  while stk.len > 0 && res == 0;
+  (s0, frame) = match stk.pop() { #empty -> ([], #len(0, 0)), p -> p };
+  match frame {
+    #len(la, lb) -> {
+      stk' = s0;
+      res' = int_cmp(la, lb);
+    },
+    #str(sa, sb) -> {
+      stk' = s0;
+      res' = str_cmp(sa, sb);
+    },
+    #pair(pa, pb) -> {
+      ta = facet_arg_tag(pa);
+      tb = facet_arg_tag(pb);
+      if ta != tb {
+        stk' = s0;
+        res' = int_cmp(ta, tb);
+      } else {
+        match pa {
+          #unit -> {
+            stk' = s0;
+          },
+          #bool(ba) -> {
+            stk' = s0;
+            res' = match pb { #bool(bb) -> bool_cmp(ba, bb), _ -> 0 };
+          },
+          #int(na) -> {
+            stk' = s0;
+            res' = match pb { #int(nb) -> int_cmp(na, nb), _ -> 0 };
+          },
+          #atom(sa) -> {
+            stk' = s0;
+            res' = match pb { #atom(sb) -> str_cmp(sa, sb), _ -> 0 };
+          },
+          #str(sa) -> {
+            stk' = s0;
+            res' = match pb { #str(sb) -> str_cmp(sa, sb), _ -> 0 };
+          },
+          #latticeElem(ea) -> {
+            stk' = s0;
+            res' = match pb { #latticeElem(eb) -> int_cmp(ea, eb), _ -> 0 };
+          },
+          #list(xs) -> {
+            stk' = match pb { #list(ys) -> push_list_cmp(s0, xs, ys), _ -> s0 };
+          },
+          #named(xs) -> {
+            stk' = match pb { #named(ys) -> push_named_cmp(s0, xs, ys), _ -> s0 };
+          },
+        };
+      };
+    },
+  };
+}.res;
 
 /// Structural equality on [FacetArg] matching Rust's derived `PartialEq`/`Eq`.
 ///

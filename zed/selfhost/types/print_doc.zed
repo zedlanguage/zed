@@ -30,43 +30,45 @@ import types.print.tydoc_pool.{
 ///
 /// ## Returns
 /// Precedence level `0`.
-prec_mu() -> int = 0;
+local PREC = { #mu -> 0, #arrow -> 1, #union -> 2, #inter -> 3, #diff -> 4, #not -> 5, #atom -> 6 };
+
+prec_mu() -> int = PREC[#mu];
 
 /// Operator precedence for function and morphism arrows `A -> B` (`1`).
 ///
 /// ## Returns
 /// Precedence level `1`.
-prec_arrow() -> int = 1;
+prec_arrow() -> int = PREC[#arrow];
 
 /// Operator precedence for unions `A | B` (`2`).
 ///
 /// ## Returns
 /// Precedence level `2`.
-prec_union() -> int = 2;
+prec_union() -> int = PREC[#union];
 
 /// Operator precedence for intersections `A & B` (`3`).
 ///
 /// ## Returns
 /// Precedence level `3`.
-prec_inter() -> int = 3;
+prec_inter() -> int = PREC[#inter];
 
 /// Operator precedence for set differences `A \ B` (`4`).
 ///
 /// ## Returns
 /// Precedence level `4`.
-prec_diff() -> int = 4;
+prec_diff() -> int = PREC[#diff];
 
 /// Operator precedence for prefix negation `!A` (`5`).
 ///
 /// ## Returns
 /// Precedence level `5`.
-prec_not() -> int = 5;
+prec_not() -> int = PREC[#not];
 
 /// Operator precedence for atomic and delimited forms (`6`, highest).
 ///
 /// ## Returns
 /// Precedence level `6`.
-prec_atom() -> int = 6;
+prec_atom() -> int = PREC[#atom];
 
 /// Paired pool node handle and surface precedence level on the printer stack.
 ///
@@ -159,11 +161,10 @@ type_diff_doc_summary(diff: TypeDiffDoc) -> Utf8String = match diff.verdict {
   } else {
     extras = loop i {
       while i < diff.extra_carriers.len;
-      initial .acc = "";
+      initial .parts: [Utf8String] = [];
       c = diff.extra_carriers[i] else #outOfBounds -> -1;
-      cname = carrier_name(carrier_at(c));
-      acc' = if i == 0 then cname else acc ++ ", " ++ cname;
-    }.acc;
+      parts' = parts.push(carrier_name(carrier_at(c)));
+    }.parts.concat(", ");
     "expected `"
       ++ diff.expected
       ++ "`, found `"

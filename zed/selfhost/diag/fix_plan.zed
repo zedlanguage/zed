@@ -235,7 +235,7 @@ fix_plan_render_plain(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String
     ++ diag_int_dec(plan.diagnostics_without_repairs)
     ++ " diagnostics without repairs\n";
   loop idx {
-    initial .out = header;
+    initial .chunks: [Utf8String] = [header];
     while idx < plan.entries.len;
     chunk = match plan.entries[idx] {
       #outOfBounds -> "",
@@ -252,7 +252,7 @@ fix_plan_render_plain(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String
           ++ diag_int_dec(item.repair.edits.len)
           ++ " edit(s))\n";
         loop ei {
-          initial .acc = line1;
+          initial .parts: [Utf8String] = [line1];
           while ei < item.repair.edits.len;
           eline = match item.repair.edits[ei] {
             #outOfBounds -> "",
@@ -269,12 +269,12 @@ fix_plan_render_plain(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String
               loc_prefix ++ sanitize_inline(edit.replacement) ++ "`\n"
             },
           };
-          acc' = acc ++ eline;
-        }.acc
+          parts' = parts.push(eline);
+        }.parts.concat("")
       },
     };
-    out' = out ++ chunk;
-  }.out
+    chunks' = chunks.push(chunk);
+  }.chunks.concat("")
 }
 
 /// Renders [plan] as a deterministic RFC 8259 JSON object.
@@ -289,10 +289,8 @@ fix_plan_render_plain(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String
 /// Deterministic JSON object string.
 fix_plan_render_json(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String {
   entries_json = loop idx {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while idx < plan.entries.len;
-    // Comma-separate entries; the first entry has no leading comma.
-    sep = if idx > 0 then "," else "";
     piece = match plan.entries[idx] {
       #outOfBounds -> "",
       item -> "{\"diag_index\":"
@@ -307,8 +305,8 @@ fix_plan_render_json(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String 
         ++ render_repair_json(item.repair, sources)
         ++ "}",
     };
-    out' = out ++ sep ++ piece;
-  }.out;
+    parts' = parts.push(piece);
+  }.parts.concat(",");
   "{\"max_safety\":"
     ++ json_quote_str(repair_safety_as_str(plan.max_safety))
     ++ ",\"skipped_repairs\":"

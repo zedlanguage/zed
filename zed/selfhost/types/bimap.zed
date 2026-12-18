@@ -177,3 +177,69 @@ bimap_format(key_str: Utf8String, val_str: Utf8String, total: bool) -> Utf8Strin
   ("int", "Utf8String", true) -> "int <-> Utf8String",
   ("int", "Utf8String", false) -> "int <->? Utf8String",
 }
+
+/// Decides self-emptiness of a finite [BiMapType] accounting for infinite key or value domains.
+///
+/// Mirrors `crates/zed-types/src/empty_map.rs`: because every `BiMap` value is finite, a total bijection
+/// whose key or value domain is infinite (e.g. `int <-> int`) is uninhabited (`true`), in addition to the
+/// one-side-empty case.
+///
+/// ## Params
+/// - [total]: Whether the bijective map is total (`K <-> V`).
+/// - [key_empty]: Whether the key domain `K` is empty (`never`).
+/// - [val_empty]: Whether the value domain `V` is empty (`never`).
+/// - [key_inf]: Whether the key domain `K` is provably infinite.
+/// - [val_inf]: Whether the value domain `V` is provably infinite.
+///
+/// ## Returns
+/// `true` iff no finite bijection can inhabit the type.
+bimap_is_empty_checked(
+  total: bool,
+  key_empty: bool,
+  val_empty: bool,
+  key_inf: bool,
+  val_inf: bool,
+) -> bool = total && (key_empty != val_empty || key_inf || val_inf) test {
+  (true, false, false, true, false) -> true,
+  (true, false, false, false, true) -> true,
+  (false, false, false, true, true) -> false,
+  (true, true, true, false, false) -> false,
+  (true, true, false, false, false) -> true,
+  (true, false, false, false, false) -> false,
+}
+
+/// Decides subtyping `lhs <: rhs` between two [BiMapType] nodes including uninhabited LHS and empty-map-only
+/// equivalence (`never <->? never <: never <-> never`).
+///
+/// Mirrors `crates/zed-types/src/empty_map.rs`.
+///
+/// ## Params
+/// - [lhs_total]: Whether LHS is total.
+/// - [rhs_total]: Whether RHS is total.
+/// - [lhs_empty]: Whether LHS is uninhabited (`bimap_is_empty_checked`).
+/// - [k_sub]: `K1 <: K2`.
+/// - [v_sub]: `V1 <: V2`.
+/// - [k_sup]: `K2 <: K1`.
+/// - [v_sup]: `V2 <: V1`.
+/// - [empty_map_only]: `true` when both LHS and RHS denote only the empty bijection `{}` (both domains
+///   empty).
+///
+/// ## Returns
+/// `true` iff `lhs <: rhs`.
+bimap_is_subtype_checked(
+  lhs_total: bool,
+  rhs_total: bool,
+  lhs_empty: bool,
+  k_sub: bool,
+  v_sub: bool,
+  k_sup: bool,
+  v_sup: bool,
+  empty_map_only: bool,
+) -> bool = if lhs_empty || empty_map_only { true } else {
+  bimap_is_subtype(lhs_total, rhs_total, k_sub, v_sub, k_sup, v_sup)
+} test {
+  (true, true, true, false, false, false, false, false) -> true,
+  (false, true, false, true, true, true, true, true) -> true,
+  (false, true, false, true, true, true, true, false) -> false,
+  (true, true, false, true, true, true, true, false) -> true,
+}

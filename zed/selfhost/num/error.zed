@@ -124,13 +124,13 @@ int_dec_str(n: int) -> Utf8String {
     }.digits;
     // Emit collected digits from most-significant to least-significant.
     loop i {
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       while i < rev.len;
       idx = rev.len - 1 - i;
       d = rev[idx] else #outOfBounds -> 0;
       ch = from_codepoint(ASCII_DIGIT_0 + bitAnd(d, NIBBLE_MASK));
-      out' = out ++ ch;
-    }.out
+      parts' = parts.push(ch);
+    }.parts.concat("")
   }
 }
 

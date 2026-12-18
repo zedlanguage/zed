@@ -122,7 +122,7 @@ local render_labels_section(diag: DiagDoc, sources: SourceMap, p: Palette) -> Ut
   sorted = sort_indexed_labels(raw);
   loop {
     initial i = 0;
-    initial .out = "";
+    initial .chunks: [Utf8String] = [];
     while i < sorted.len;
     fid = match sorted[i] { #outOfBounds -> file_id_new(0), il -> il.label.span.file };
     grp_end = loop {
@@ -141,9 +141,9 @@ local render_labels_section(diag: DiagDoc, sources: SourceMap, p: Palette) -> Ut
       #none -> "",
       sf -> render_file_label_group(diag.severity, grp_labels, sf, p),
     };
-    out' = out ++ chunk;
+    chunks' = chunks.push(chunk);
     i' = grp_end;
-  }.out
+  }.chunks.concat("")
 }
 
 /// Renders one complete [DiagDoc] using palette [p].

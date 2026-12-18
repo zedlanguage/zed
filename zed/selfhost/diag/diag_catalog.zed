@@ -1,7 +1,7 @@
 //! Offline diagnostic rule catalog (`design/04-07 §6–§7`) powering `zedc explain [--json] <rule-id>` and
 //! agent self-service rule lookup.
 //!
-//! Mirrors `crates/zed-diag/src/diag_catalog.rs` 1-to-1: merges all 393 rules across `part1a`..`part9`, sorts
+//! Mirrors `crates/zed-diag/src/diag_catalog.rs` 1-to-1: merges all 395 rules across `part1a`..`part9`, sorts
 //! them in strict ASCII `code` order, exposes an `O(1)` open-addressed ASCII-case-insensitive lookup index
 //! ([RuleCatalog] / `RuleIndex`), and renders deterministic RFC 8259 JSON arrays.
 
@@ -21,10 +21,10 @@ import diag.diag_catalog_part9.{rules_part9};
 import diag.diag_catalog_types.{RuleExplain, rule_explain_new, rule_explain_render_json};
 import diag.text_util.{str_cmp_bytes};
 
-/// Pre-built sorted 393-rule diagnostic catalog paired with its `O(1)` open-addressed `RuleIndex`.
+/// Pre-built sorted 395-rule diagnostic catalog paired with its `O(1)` open-addressed `RuleIndex`.
 ///
 /// ## Fields
-/// - [rules]: Strictly ASCII-sorted 393-element array of `RuleExplain` records.
+/// - [rules]: Strictly ASCII-sorted 395-element array of `RuleExplain` records.
 /// - [index]: Open-addressed power-of-2 ASCII-case-insensitive `RuleIndex` aligned with [rules].
 struct RuleCatalog { rules: [RuleExplain], index: RuleIndex }
 
@@ -140,15 +140,15 @@ local rules_parts_5_to_9() -> [RuleExplain] = rules_part5()
   ++ rules_part8()
   ++ rules_part9();
 
-/// Returns the complete statically sorted offline rule catalog (all 393 rules).
+/// Returns the complete statically sorted offline rule catalog (all 395 rules).
 ///
 /// Mirrors `crates/zed-diag/src/diag_catalog.rs::all_rules`.
 ///
 /// ## Returns
-/// 393-element ASCII-sorted array of `RuleExplain` entries.
+/// 395-element ASCII-sorted array of `RuleExplain` entries.
 all_rules() -> [RuleExplain] = sort_rules_by_code(rules_parts_1_to_4() ++ rules_parts_5_to_9());
 
-/// Builds the complete sorted 393-rule [RuleCatalog] with its `O(1)` open-addressed `RuleIndex`.
+/// Builds the complete sorted 395-rule [RuleCatalog] with its `O(1)` open-addressed `RuleIndex`.
 ///
 /// ## Returns
 /// Pre-indexed [RuleCatalog] ready for zero-allocation `O(1)` rule lookups.
@@ -200,7 +200,7 @@ lookup_rule(code: Utf8String) -> RuleExplain | #none {
   match rule_catalog_lookup(cat, code) { #notFound -> #none, found -> found }
 }
 
-/// Renders the entire 393-rule offline catalog as a deterministic RFC 8259 JSON array.
+/// Renders the entire 395-rule offline catalog as a deterministic RFC 8259 JSON array.
 ///
 /// Mirrors `crates/zed-diag/src/diag_catalog.rs::render_all_rules_json` byte-for-byte.
 ///

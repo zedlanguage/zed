@@ -29,16 +29,21 @@ int_to_str(n: int) -> Utf8String {
   if n == 0 { "0" } else {
     neg = n < 0;
     mag = abs(n);
-    // Extract digits least-significant first by prepending onto `out`.
-    body = loop {
+    // Extract digits least-significant first into a chunk buffer, then reverse and join in O(d).
+    rev = loop {
       initial cur = mag;
-      initial .out: Utf8String = "";
+      initial .ds: [Utf8String] = [];
       while cur > 0;
       d = cur mod 10;
       cur' = cur div 10;
-      out' = digit_str(d) ++ out;
-    }.out;
-    if neg { "-" ++ body } else { body }
+      ds' = ds.push(digit_str(d));
+    }.ds;
+    body = loop i {
+      initial .parts: [Utf8String] = if neg { ["-"] } else { [] };
+      while i < rev.len;
+      parts' = parts.push(rev[rev.len - 1 - i] else #outOfBounds -> "0");
+    }.parts.concat("");
+    body
   }
 }
 
@@ -61,14 +66,4 @@ bool_to_str(b: bool) -> Utf8String {
 ///
 /// ## Returns
 /// Concatenated string (empty when [parts] is empty).
-join_strs(parts: [Utf8String], sep: Utf8String) -> Utf8String {
-  // Put `sep` between consecutive parts, not before the first one.
-  loop {
-    initial i = 0;
-    initial .out: Utf8String = "";
-    while i < parts.len;
-    p = parts[i] else #outOfBounds -> "";
-    i' = i + 1;
-    out' = if i == 0 { p } else { out ++ sep ++ p };
-  }.out
-}
+join_strs(parts: [Utf8String], sep: Utf8String) -> Utf8String = parts.concat(sep);

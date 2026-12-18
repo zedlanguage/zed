@@ -220,6 +220,27 @@ sym_map_get_or_insert_with(m: SymMap, id: SymId, f: () -> int) -> (SymMap, int) 
   (m2, val)
 };
 
+/// Fallible variant of [sym_map_get_or_insert_with] rejecting negative or `u32::MAX` sentinel ids without
+/// invoking [f].
+///
+/// Mirrors `SymMap::get_or_insert_with` sentinel validation in `crates/zed-intern/src/sym_map.rs`.
+///
+/// ## Params
+/// - [m]: Owned symbol map.
+/// - [id]: Target [SymId] key.
+/// - [f]: Lazy factory invoked only when [id] is valid and absent.
+///
+/// ## Returns
+/// Pair `(next_map, val)` on success, or `#none` when [id] is negative or `u32::MAX`.
+sym_map_try_get_or_insert_with(m: SymMap, id: SymId, f: () -> int) -> (SymMap, int) | #none = if id.raw < 0
+  || id.raw >= u32_max() { #none } else if sym_map_contains_key(m, id) {
+  (m, m.values[id.raw] else #outOfBounds -> 0)
+} else {
+  val = f();
+  (m2, _prev) = sym_map_insert(m, id, val);
+  (m2, val)
+};
+
 /// Creates a [SymMapIter] positioned at the first slot of [m].
 ///
 /// Mirrors `SymMap::iter`.

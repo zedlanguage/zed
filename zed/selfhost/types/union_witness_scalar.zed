@@ -284,20 +284,23 @@ local pick_fresh_str(interner: StringInterner, excluded: Map(int, bool)) -> Utf8
 /// Fresh canonical `Rat`.
 local pick_fresh_rat(excluded: [Rat]) -> Rat {
   dummy = rat_from_int(0);
+  em: Map(int, bool) = {};
+  seen = loop i {
+    initial .m = em;
+    while i < excluded.len;
+    r = excluded[i] else #outOfBounds -> dummy;
+    if r.den == 1 && r.num >= 0 {
+      m' = m.set(r.num, true);
+    };
+  }.m;
   loop {
     initial k = 0;
     initial .found = false;
     initial .ans = dummy;
     while !found;
-    cand = rat_from_int(k);
-    hit = loop i {
-      while i < excluded.len;
-      initial .eq = false;
-      eq' = eq || rat_eq(excluded[i] else #outOfBounds -> dummy, cand);
-    }.eq;
-    if !hit {
+    if !seen.contains(k) {
       found' = true;
-      ans' = cand;
+      ans' = rat_from_int(k);
     } else {
       k' = k + 1;
     };

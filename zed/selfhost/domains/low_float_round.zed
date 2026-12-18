@@ -307,7 +307,7 @@ low_float_round_ratio_f64_bits(
   neg: bool,
   overflow: OverflowMode,
 ) -> int {
-  if fmt is #f128 { low_float_encode_ratio(#f64, num, den, neg, overflow) } else {
+  if fmt is #f128 { low_float_encode_ratio(#f64, num, den, neg, #nonSaturate) } else {
     bits = low_float_encode_ratio(fmt, num, den, neg, overflow);
     low_float_decode_f64_bits(fmt, bits)
   }

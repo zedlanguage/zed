@@ -28,10 +28,9 @@ import types.float_domain.{FloatDomain, float_domain_is_top, float_kind_name};
 /// Joined decimal list such as `"1, 2, 3"`.
 join_int_dec(elems: [int]) -> Utf8String = loop i {
   while i < elems.len;
-  initial .acc = "";
-  part = int_to_str(elems[i] else #outOfBounds -> 0);
-  acc' = if i == 0 then part else acc ++ ", " ++ part;
-}.acc;
+  initial .parts: [Utf8String] = [];
+  parts' = parts.push(int_to_str(elems[i] else #outOfBounds -> 0));
+}.parts.concat(", ");
 
 /// Formats a canonical `IntDomain` in Zed surface type syntax.
 ///

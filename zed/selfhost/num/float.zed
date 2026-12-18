@@ -31,14 +31,25 @@ import num.consts.{
 import num.error.{Ord, ord_cmp_int};
 import num.radix.{RadixEntry, lsd_radix_sort};
 
+/// Total singleton-key IEEE 754 bit-pattern and mask table for `f64` and `f32`.
+FLOAT_BITS = {
+  #canonF64Nan -> 9221120237041090560,
+  #canonF32Nan -> 2143289344,
+  #f64PosInf -> 9218868437227405312,
+  #f32PosInf -> 2139095040,
+  #f32SignMask -> 2147483648,
+  #f32AbsMask -> 2147483647,
+  #f32AllMask -> 4294967295,
+};
+
 /// Canonical quiet NaN bit pattern for IEEE 754 `f64` (`0x7ff8_0000_0000_0000`).
-CANON_F64_NAN_BITS = 9221120237041090560;
+CANON_F64_NAN_BITS = FLOAT_BITS[#canonF64Nan];
 
 /// Canonical quiet NaN bit pattern for IEEE 754 `f32` (`0x7fc0_0000`).
-CANON_F32_NAN_BITS = 2143289344;
+CANON_F32_NAN_BITS = FLOAT_BITS[#canonF32Nan];
 
 /// Positive infinity bit pattern for IEEE 754 `f64` (`0x7ff0_0000_0000_0000`).
-F64_POS_INF_BITS = 9218868437227405312;
+F64_POS_INF_BITS = FLOAT_BITS[#f64PosInf];
 
 /// Sign bit mask for IEEE 754 `f64` (`2^63`).
 F64_SIGN_MASK = shl(1, 63);
@@ -53,16 +64,16 @@ F64_ALL_MASK = shl(1, 64) - 1;
 F64_FRAC_MASK = shl(1, F64_FRAC_BITS) - 1;
 
 /// Positive infinity bit pattern for IEEE 754 `f32` (`0x7f80_0000`).
-F32_POS_INF_BITS = 2139095040;
+F32_POS_INF_BITS = FLOAT_BITS[#f32PosInf];
 
 /// Sign bit mask for IEEE 754 `f32` (`2^31`).
-F32_SIGN_MASK = 2147483648;
+F32_SIGN_MASK = FLOAT_BITS[#f32SignMask];
 
 /// Lower 31-bit magnitude mask for IEEE 754 `f32` (`2^31 - 1`).
-F32_ABS_MASK = 2147483647;
+F32_ABS_MASK = FLOAT_BITS[#f32AbsMask];
 
 /// Full 32-bit unsigned mask (`2^32 - 1`).
-F32_ALL_MASK = 4294967295;
+F32_ALL_MASK = FLOAT_BITS[#f32AllMask];
 
 /// Fine-grained IEEE 754 floating-point classification mirroring `FloatClass`.
 ///

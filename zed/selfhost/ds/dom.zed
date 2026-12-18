@@ -381,9 +381,7 @@ dom_strictly_dominates(dom: Dominators, a: NodeId, b: NodeId) -> bool = a.raw !=
 ///
 /// ## Returns
 /// Slice of vertices whose immediate dominator is [u].
-dom_children(dom: Dominators, u: NodeId) -> [NodeId] = if u.raw < 0 || u.raw + 1 >= dom.dom_offsets.len {
-  []
-} else {
+dom_children(dom: Dominators, u: NodeId) -> [NodeId] = if u.raw < 0 || u.raw >= dom.idom.len { [] } else {
   start = dom.dom_offsets[u.raw] else #outOfBounds -> 0;
   end = dom.dom_offsets[u.raw + 1] else #outOfBounds -> start;
   dom.dom_children.slice(start, end)

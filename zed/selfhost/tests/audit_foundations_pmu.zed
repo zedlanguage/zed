@@ -1,0 +1,64 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling workloads for foundational `zed/selfhost/` directories.
+//!
+//! - [bench_intern_hash_linear]: linear `O(n)` `MustAllocate` workload over `intern` + `hash` + `types`.
+//! - [bench_domains_num_zero_alloc]: zero-allocation (`0 -> 0 B`) `ExpectZero` workload over `domains` +
+//!   `num`.
+
+import domains.congruence.{cong_contains, cong_new};
+import hash.hasher.{hasher_hash_str};
+import intern.interner.{interner_intern, interner_len, interner_new};
+import num.float.{F64_POS_INF_BITS};
+import types.core_rt.fmt_num.{int_to_str};
+
+/// Linear `O(n)` `MustAllocate` benchmark: interns `n` distinct keys and computes a domain-separated BLAKE3
+/// digest for each key in strict `O(n)` time and heap bytes.
+///
+/// ## Params
+/// - [n]: Number of keys to intern and hash (`1x -> 8x` scaling parameter).
+///
+/// ## Returns
+/// Positive checksum confirming all `n` keys were interned and hashed.
+bench_intern_hash_linear(n: int) -> int {
+  st = loop i {
+    initial .it = interner_new();
+    initial .acc = 0;
+    while i < n;
+    key = "k_" ++ int_to_str(i);
+    (it2, sid) = interner_intern(it, key);
+    dig = hasher_hash_str(#source, key);
+    b0 = dig.bytes[0] else #outOfBounds -> 0;
+    it' = it2;
+    acc' = acc + sid.raw + b0;
+  };
+  interner_len(st.it) + st.acc
+}
+
+/// Zero-allocation (`ExpectZero`) `1x -> 8x` scaling benchmark over scalar `domains.congruence` and `num`
+/// operations (`0 -> 0 B` heap bytes).
+///
+/// ## Params
+/// - [n]: Iteration count (`1x -> 8x` scaling parameter).
+///
+/// ## Returns
+/// Positive scalar checksum over `n` congruence checks.
+bench_domains_num_zero_alloc(n: int) -> int {
+  st = loop i {
+    initial .acc = 0;
+    while i < n;
+    c = cong_new(12, i);
+    hit = if cong_contains(c, i + 24) then 1 else 0;
+    mask = bitAnd(F64_POS_INF_BITS + i, 255);
+    acc' = acc + hit + mask;
+  };
+  st.acc
+}
+
+/// Smoke entrypoint verifying both PMU kernels return positive deterministic checksums.
+///
+/// ## Returns
+/// `1` when both kernels succeed, `0` otherwise.
+main() -> int {
+  a = bench_intern_hash_linear(16);
+  b = bench_domains_num_zero_alloc(16);
+  if a > 0 && b > 0 then 1 else 0
+}

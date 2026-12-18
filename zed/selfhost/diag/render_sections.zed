@@ -148,7 +148,7 @@ render_derivation_section(diag: DiagDoc, sources: SourceMap, p: Palette) -> Utf8
     body = loop {
       // Steps keep their original 1-based numbers even when the leading ones are omitted.
       initial idx = omitted;
-      initial .out = header;
+      initial .parts: [Utf8String] = [header];
       while idx < total;
       num = idx + 1;
       step_line = match diag.derivation[idx] {
@@ -170,9 +170,9 @@ render_derivation_section(diag: DiagDoc, sources: SourceMap, p: Palette) -> Utf8
           loc_prefix ++ sanitize_inline(step.message) ++ "\n"
         },
       };
-      out' = out ++ step_line;
+      parts' = parts.push(step_line);
       idx' = idx + 1;
-    }.out;
+    }.parts.concat("");
     // The omission footer goes after the printed steps.
     if omitted > 0 {
       body ++ "    ... (additional lines not shown: " ++ diag_int_dec(omitted) ++ ")\n"

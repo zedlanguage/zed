@@ -205,7 +205,7 @@ local format_escaped_str(s: Utf8String) -> Utf8String {
   body = loop {
     initial pos = 0;
     while pos < s.byte_len;
-    initial .acc = "";
+    initial .parts: [Utf8String] = [];
     decoded = utf8_decode_at(s, pos);
     cp = decoded.cp;
     piece = if cp == 0 { "\\0" } else if cp == K[#uw_ascii_tab] { "\\t" } else if cp == K[#uw_ascii_lf] {
@@ -216,9 +216,9 @@ local format_escaped_str(s: Utf8String) -> Utf8String {
       high = if cp >= K[#uw_hex_base] then hex_nibble_lower(cp div K[#uw_hex_base]) else "";
       "\\u{" ++ high ++ hex_nibble_lower(cp) ++ "}"
     } else { scalar_to_str(cp) };
-    acc' = acc ++ piece;
+    parts' = parts.push(piece);
     pos' = pos + decoded.width;
-  }.acc;
+  }.parts.concat("");
   "\"" ++ body ++ "\""
 }
 
@@ -271,9 +271,9 @@ local rat_pattern(r: Rat) -> Utf8String = if r.den == 1 { int_to_str(r.num) ++ "
     frac = int_to_str(scaled.digits mod scale else #divByZero -> 0);
     pad = loop i {
       while i + frac.len < scaled.places;
-      initial .s = "";
-      s' = s ++ "0";
-    }.s;
+      initial .ps: [Utf8String] = [];
+      ps' = ps.push("0");
+    }.ps.concat("");
     sign = if r.num < 0 then "-" else "";
     sign ++ whole ++ "." ++ pad ++ frac ++ "r"
   }
@@ -415,7 +415,7 @@ format_witness(arena: TypeArena, interner: StringInterner, witness: TypeWitness)
   ef: [FmtStep] = [];
   loop {
     initial work: [FmtStep] = [#visit(witness.root)];
-    initial .buf = "";
+    initial .chunks: [Utf8String] = [];
     while work.len > 0;
     (wrest, step) = work.pop() else #empty -> (ef, #str(""));
     // Each step appends text now and may schedule child steps.
@@ -425,6 +425,6 @@ format_witness(arena: TypeArena, interner: StringInterner, witness: TypeWitness)
       #visit(idx) -> visit_fmt(arena, interner, witness, idx, wrest),
     };
     work' = v.work;
-    buf' = buf ++ v.text;
-  }.buf
+    chunks' = chunks.push(v.text);
+  }.chunks.concat("")
 }

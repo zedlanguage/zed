@@ -393,15 +393,15 @@ aff_eq(a: AffineSize, b: AffineSize) -> bool = if a.constant != b.constant || a.
 /// Human-readable display string (`"s0 + 2*s1 - 3"`, `"0"`, etc.).
 aff_display(a: AffineSize) -> Utf8String = if a.terms.len() == 0 { int_to_dec(a.constant) } else {
   body = loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < a.terms.len();
     t = a.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
     prefix = if i > 0 { if t.coeff < 0 then " - " else " + " } else if t.coeff < 0 { "-" } else { "" };
     mag = abs(t.coeff);
     vstr = size_var_display(t.var);
     piece = if mag == 1 then vstr else int_to_dec(mag) ++ "*" ++ vstr;
-    out' = out ++ prefix ++ piece;
-  }.out;
+    parts' = parts.push(prefix ++ piece);
+  }.parts.concat("");
   if a.constant == 0 { body } else if a.constant < 0 { body ++ " - " ++ int_to_dec(abs(a.constant)) } else {
     body ++ " + " ++ int_to_dec(a.constant)
   }

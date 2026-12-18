@@ -4,6 +4,10 @@
 //! Mirrors `crates/zed-num/src/packed_int/codecs.rs` in pure Zed with `O(n)` linear-time packing/unpacking
 //! and Perceus `RC=1` in-place buffer updates.
 
+local T158_I64_MIN = -shl(1, 63);
+
+local T158_I64_MAX = shl(1, 63) - 1;
+
 /// Error raised by packed-bit integer and sub-byte float codecs.
 ///
 /// ## Variants
@@ -349,7 +353,7 @@ dot_t1_58_2bit(packed_w: [int], act: [int]) -> int | PackedIntError {
       acc' = if code == 1 then acc + x else if code == 2 then acc - x else acc;
       ok' = valid;
     };
-    if st.ok then st.acc else #outOfRange
+    if st.ok && st.acc >= T158_I64_MIN && st.acc <= T158_I64_MAX then st.acc else #outOfRange
   }
 }
 

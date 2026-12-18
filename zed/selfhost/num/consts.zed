@@ -297,50 +297,69 @@ FMT_TAG_SATURATE_BIT = 128;
 /// Packed format tag format-ID mask (`0x7F = 127`).
 FMT_TAG_ID_MASK = 127;
 
+/// Total singleton-key wire-tag map for all 15 floating-point formats (`0..=14`).
+FMT_TAG = {
+  #f128 -> 0,
+  #f64 -> 1,
+  #f32 -> 2,
+  #tf32 -> 3,
+  #f16 -> 4,
+  #bf16 -> 5,
+  #f8e4m3 -> 6,
+  #f8e4m3fn -> 7,
+  #f8e4m3fnuz -> 8,
+  #f8e5m2 -> 9,
+  #f8e5m2fnuz -> 10,
+  #f6e2m3 -> 11,
+  #f6e3m2 -> 12,
+  #f4e2m1 -> 13,
+  #e8m0 -> 14,
+};
+
 /// Wire tag for `f128` (`0`).
-FMT_TAG_F128 = 0;
+FMT_TAG_F128 = FMT_TAG[#f128];
 
 /// Wire tag for `f64` (`1`).
-FMT_TAG_F64 = 1;
+FMT_TAG_F64 = FMT_TAG[#f64];
 
 /// Wire tag for `f32` (`2`).
-FMT_TAG_F32 = 2;
+FMT_TAG_F32 = FMT_TAG[#f32];
 
 /// Wire tag for `tf32` (`3`).
-FMT_TAG_TF32 = 3;
+FMT_TAG_TF32 = FMT_TAG[#tf32];
 
 /// Wire tag for `f16` (`4`).
-FMT_TAG_F16 = 4;
+FMT_TAG_F16 = FMT_TAG[#f16];
 
 /// Wire tag for `bf16` (`5`).
-FMT_TAG_BF16 = 5;
+FMT_TAG_BF16 = FMT_TAG[#bf16];
 
 /// Wire tag for `f8e4m3` (`6`).
-FMT_TAG_F8E4M3 = 6;
+FMT_TAG_F8E4M3 = FMT_TAG[#f8e4m3];
 
 /// Wire tag for `f8e4m3fn` (`7`).
-FMT_TAG_F8E4M3FN = 7;
+FMT_TAG_F8E4M3FN = FMT_TAG[#f8e4m3fn];
 
 /// Wire tag for `f8e4m3fnuz` (`8`).
-FMT_TAG_F8E4M3FNUZ = 8;
+FMT_TAG_F8E4M3FNUZ = FMT_TAG[#f8e4m3fnuz];
 
 /// Wire tag for `f8e5m2` (`9`).
-FMT_TAG_F8E5M2 = 9;
+FMT_TAG_F8E5M2 = FMT_TAG[#f8e5m2];
 
 /// Wire tag for `f8e5m2fnuz` (`10`).
-FMT_TAG_F8E5M2FNUZ = 10;
+FMT_TAG_F8E5M2FNUZ = FMT_TAG[#f8e5m2fnuz];
 
 /// Wire tag for `f6e2m3` (`11`).
-FMT_TAG_F6E2M3 = 11;
+FMT_TAG_F6E2M3 = FMT_TAG[#f6e2m3];
 
 /// Wire tag for `f6e3m2` (`12`).
-FMT_TAG_F6E3M2 = 12;
+FMT_TAG_F6E3M2 = FMT_TAG[#f6e3m2];
 
 /// Wire tag for `f4e2m1` (`13`).
-FMT_TAG_F4E2M1 = 13;
+FMT_TAG_F4E2M1 = FMT_TAG[#f4e2m1];
 
 /// Wire tag for `e8m0` (`14`).
-FMT_TAG_E8M0 = 14;
+FMT_TAG_E8M0 = FMT_TAG[#e8m0];
 
 // --- 7. Rational Sorting Constants ---
 

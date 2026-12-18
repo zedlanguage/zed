@@ -1,0 +1,48 @@
+//! 4-way differential parity workload for `selfhost.types` (carrier union/intersection/subtyping and `BiMap`
+//! involution, emptiness, and subtyping soundness).
+
+import types.bimap.{
+  bimap_classify_inverse_lookup,
+  bimap_classify_lookup,
+  bimap_format,
+  bimap_inv_involution,
+  bimap_is_empty_checked,
+  bimap_is_subtype_checked,
+};
+import types.carrier.{
+  carrier_mask_contains,
+  carrier_mask_diff,
+  carrier_mask_eq,
+  carrier_mask_from_carrier,
+  carrier_mask_inter,
+  carrier_mask_is_empty,
+  carrier_mask_union,
+};
+
+/// Exercises `selfhost.types` carrier union, intersection, absorption subtyping, and `BiMap` invariants.
+///
+/// ## Returns
+/// `1` when all checks pass, `0` otherwise.
+main() -> int {
+  m_int = carrier_mask_from_carrier(#int);
+  m_bool = carrier_mask_from_carrier(#bool);
+  m_u = carrier_mask_union(m_int, m_bool);
+  m_i = carrier_mask_inter(m_u, m_int);
+  // Lattice absorption: `int & (int | bool) == int` and `int \ (int | bool) == empty`.
+  sub_ok = carrier_mask_eq(m_i, m_int)
+    && carrier_mask_is_empty(carrier_mask_diff(m_i, m_u))
+    && carrier_mask_contains(m_u, #int)
+    && carrier_mask_contains(m_u, #bool)
+    && !carrier_mask_contains(m_i, #bool);
+  bm = { key: 1, val: 2, total: true };
+  fwd_ok = match bimap_classify_lookup(bm, true, false) { #total(v) -> v == 2, _ -> false };
+  inv_ok = match bimap_classify_inverse_lookup(bm, true, false) { #total(k) -> k == 1, _ -> false };
+  bm_ok = bimap_inv_involution(bm)
+    && fwd_ok
+    && inv_ok
+    && bimap_format("int", "bool", true) == "int <-> bool"
+    && bimap_is_empty_checked(true, false, false, true, false)
+    && !bimap_is_empty_checked(false, false, false, true, true)
+    && bimap_is_subtype_checked(false, true, false, true, true, true, true, true);
+  if sub_ok && bm_ok then 1 else 0
+}

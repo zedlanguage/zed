@@ -65,10 +65,10 @@ local pow10(n: int) -> int = loop i {
 /// ## Returns
 /// A string of [n] `0` characters.
 local zeros(n: int) -> Utf8String = loop i {
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   while i < n;
-  out' = out ++ "0";
-}.out;
+  parts' = parts.push("0");
+}.parts.concat("");
 
 /// Decodes the finite non-zero IEEE value with biased exponent [biased] and fraction [frac].
 ///
@@ -261,12 +261,12 @@ local digits_to_dec_str(digits: [int], k: int) -> Utf8String {
   n = digits.len;
   // Emit the digits, inserting the point before index `k` when it falls strictly inside.
   body = loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < n;
     d = digits[i] else #outOfBounds -> 0;
     dot = if i == k && k > 0 then "." else "";
-    out' = out ++ dot ++ from_codepoint(ASCII_DIGIT_0 + bitAnd(d, NIBBLE_MASK));
-  }.out;
+    parts' = parts.push(dot ++ from_codepoint(ASCII_DIGIT_0 + bitAnd(d, NIBBLE_MASK)));
+  }.parts.concat("");
   if k <= 0 then "0." ++ zeros(0 - k) ++ body else if k >= n then body ++ zeros(k - n) else body
 }
 
